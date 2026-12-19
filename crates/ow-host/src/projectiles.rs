@@ -31,15 +31,18 @@
 //!     parallel stacks (`WEAPON_PROJECTILES.md:70`), Slag `2.0x` damage multiplier (UVHM `3.0x` unmodelled), and
 //!     non-flesh entries of [`element_surface_multiplier`] (flesh fire `1.5x` and corrosive `0.9x` noted live in
 //!     `WEAPON_PROJECTILES.md:102`).
-//!   - Ballistic grenade pool ([`GrenadePool`], [`GrenadeDelivery`], [`GrenadeSpec`], [`grenade_aoe_damage`]; lane WD1
+//!   - Ballistic grenade pool ([`GrenadePool`], [`GrenadeDelivery`], [`GrenadeArchetype`], [`GrenadePayload`],
+//!     [`GrenadeSpec`], [`GrenadeSignal`], [`ActiveGrenadeVisual`], [`grenade_aoe_damage`]; lanes WD1 / WB-3
 //!     host stand-in, UNVERIFIED in the running game).
+//!   - Anatomical weakpoint crit spheres ([`PawnCritTarget`], [`trace_against_targets`], [`ray_intersect_crit_spheres`];
+//!     lane WB-3 host stand-in, UNVERIFIED in the running game).
 
 use ow_combat::firing::{
     DOT_PERIOD, Falloff, Offset, dot_advance, dot_finish, pattern_offset, radius_damage_scale, radius_status_scale,
     spread_offset,
 };
 use ow_core::DetMap;
-use ow_core::num::{cos_f64, sin_f64, sqrt_f64};
+use ow_core::num::{atan2_f64, cos_f64, sin_f64, sqrt_f64};
 use ow_core::rand::{CrtStream, GameRng, frand_f32};
 use ow_core::units::Rotator;
 use ow_object::ids::ObjRef;
@@ -220,18 +223,126 @@ pub struct ProjectileStepReport {
     pub expired_ids: Vec<u64>,
 }
 
-/// Traces a segment `origin -> origin + dir * distance` against `collision` and `targets` (skipping `owner_pawn`),
-/// expanding both the world brush sweep and pawn bounds by `extent_uu` when `extent_uu > 0.0` (wide `TraceExtent`,
-/// `WEAPON_PROJECTILES.md:77`, UNVERIFIED).
-pub fn sweep_segment_world_and_pawns(
+/// Wraps a [`PawnTarget`] with optional world-space anatomical crit-zone spheres `(center_uu, radius_uu)`
+/// (e.g. Bullymong face, Loader eye & shoulder joints; `UNVERIFIED` host stand-in).
+///
+/// When `crit_spheres` is empty, hit detection falls back cleanly to `target.head_zone_fraction`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PawnCritTarget {
+    pub target: PawnTarget,
+    /// Optional world-space `(center_uu, radius_uu)` anatomical weakpoints (`UNVERIFIED` host stand-in).
+    /// When empty, hit detection falls back to `target.head_zone_fraction`.
+    pub crit_spheres: Vec<([f32; 3], f32)>,
+}
+
+impl PawnCritTarget {
+    /// Creates a [`PawnCritTarget`] with empty `crit_spheres` (falling back to `target.head_zone_fraction`).
+    pub fn from_target(target: PawnTarget) -> Self {
+        Self {
+            target,
+            crit_spheres: Vec::new(),
+        }
+    }
+
+    /// Attaches world-space `(center_uu, radius_uu)` anatomical crit-zone spheres (`UNVERIFIED` host stand-in).
+    pub fn with_crit_spheres(mut self, crit_spheres: Vec<([f32; 3], f32)>) -> Self {
+        self.crit_spheres = crit_spheres;
+        self
+    }
+}
+
+impl From<PawnTarget> for PawnCritTarget {
+    fn from(target: PawnTarget) -> Self {
+        Self::from_target(target)
+    }
+}
+
+/// Tests a ray `(origin, unit dir)` up to `max_dist` against world-space anatomical weakpoint spheres
+/// `(center_uu, radius_uu)` expanded by `extra_extent_uu` (`UNVERIFIED` host stand-in).
+///
+/// Returns the nearest hit `(distance, hit_point, outward_normal, sphere_index)` with `distance < max_dist`,
+/// ignoring non-finite or non-positive-radius spheres.
+pub fn ray_intersect_crit_spheres(
+    origin: V3,
+    dir: V3,
+    max_dist: f64,
+    crit_spheres: &[([f32; 3], f32)],
+    extra_extent_uu: f64,
+) -> Option<(f64, V3, V3, usize)> {
+    if !(is_finite(origin) && is_finite(dir) && max_dist.is_finite() && max_dist > 0.0) {
+        return None;
+    }
+    let ext = if extra_extent_uu.is_finite() && extra_extent_uu > 0.0 {
+        extra_extent_uu
+    } else {
+        0.0
+    };
+    let mut best_dist = max_dist;
+    let mut best: Option<(f64, V3, V3, usize)> = None;
+    for (idx, &(center_f32, radius_f32)) in crit_spheres.iter().enumerate() {
+        if !(is_finite_f3(center_f32) && radius_f32.is_finite() && radius_f32 > 0.0) {
+            continue;
+        }
+        let center = [
+            f64::from(center_f32[0]),
+            f64::from(center_f32[1]),
+            f64::from(center_f32[2]),
+        ];
+        let r = f64::from(radius_f32) + ext;
+        if !(r.is_finite() && r > 0.0) {
+            continue;
+        }
+        let m = sub(origin, center);
+        let b = dot(m, dir);
+        let c = dot(m, m) - r * r;
+        if c > 0.0 && b > 0.0 {
+            continue;
+        }
+        let disc = b * b - c;
+        if !disc.is_finite() || disc < 0.0 {
+            continue;
+        }
+        let t = if c <= 0.0 {
+            0.0
+        } else {
+            let root = -b - sqrt_f64(disc);
+            if root > 0.0 { root } else { 0.0 }
+        };
+        if !t.is_finite() || t >= best_dist {
+            continue;
+        }
+        let point = add(origin, scale(dir, t));
+        if !is_finite(point) {
+            continue;
+        }
+        let normal = normalize(sub(point, center)).unwrap_or_else(|| scale(dir, -1.0));
+        best_dist = t;
+        best = Some((t, point, normal, idx));
+    }
+    best
+}
+
+fn target_pair_plain(target: &PawnTarget) -> (&PawnTarget, &[([f32; 3], f32)]) {
+    (target, &[])
+}
+
+fn target_pair_crit(target: &PawnCritTarget) -> (&PawnTarget, &[([f32; 3], f32)]) {
+    (&target.target, target.crit_spheres.as_slice())
+}
+
+fn sweep_segment_impl<T, F>(
     collision: &CollisionWorld,
-    targets: &[PawnTarget],
+    targets: &[T],
+    as_target: F,
     origin: V3,
     dir: V3,
     distance: f64,
     extent_uu: f64,
     owner_pawn: Option<ObjRef>,
-) -> Option<TraceTarget> {
+) -> Option<TraceTarget>
+where
+    F: Fn(&T) -> (&PawnTarget, &[([f32; 3], f32)]),
+{
     if !(is_finite(origin) && is_finite(dir) && distance.is_finite() && distance > 0.0) {
         return None;
     }
@@ -256,14 +367,45 @@ pub fn sweep_segment_world_and_pawns(
         None => (distance, None),
     };
 
-    for target in targets {
+    for entry in targets {
+        let (target, crit_spheres) = as_target(entry);
         if owner_pawn == Some(target.pawn) || !is_finite(target.location) {
             continue;
         }
         let expanded = expand_shape(target.shape, ext);
-        if let Some((d, point, normal)) = ray_intersect_shape(origin, dir, best_dist, target.location, expanded)
-            && d < best_dist
-        {
+        let body_hit = ray_intersect_shape(origin, dir, best_dist, target.location, expanded)
+            .filter(|(d, _, _)| *d < best_dist);
+
+        if !crit_spheres.is_empty() {
+            // Anatomical weakpoint spheres override the coarse `head_zone_fraction` band (`UNVERIFIED` host model).
+            if let Some((d_s, pt_s, n_s, _sphere_idx)) =
+                ray_intersect_crit_spheres(origin, dir, best_dist, crit_spheres, ext)
+            {
+                let bone_name = target
+                    .head_bone
+                    .clone()
+                    .or_else(|| Some("CritZone".to_string()));
+                best_dist = d_s;
+                best = Some(TraceTarget::Pawn(PawnShotHit {
+                    pawn: target.pawn,
+                    point: pt_s,
+                    normal: n_s,
+                    distance: d_s,
+                    is_crit: true,
+                    bone_name,
+                }));
+            } else if let Some((d_body, pt_body, n_body)) = body_hit {
+                best_dist = d_body;
+                best = Some(TraceTarget::Pawn(PawnShotHit {
+                    pawn: target.pawn,
+                    point: pt_body,
+                    normal: n_body,
+                    distance: d_body,
+                    is_crit: false,
+                    bone_name: None,
+                }));
+            }
+        } else if let Some((d, point, normal)) = body_hit {
             let half_h = target.shape.half_height();
             let frac = if target.head_zone_fraction.is_finite() {
                 target.head_zone_fraction.clamp(0.0, 1.0)
@@ -285,6 +427,36 @@ pub fn sweep_segment_world_and_pawns(
         }
     }
     best
+}
+
+/// Traces a segment `origin -> origin + dir * distance` against `collision` and `targets` (skipping `owner_pawn`),
+/// expanding both the world brush sweep and pawn bounds by `extent_uu` when `extent_uu > 0.0` (wide `TraceExtent`,
+/// `WEAPON_PROJECTILES.md:77`, UNVERIFIED).
+pub fn sweep_segment_world_and_pawns(
+    collision: &CollisionWorld,
+    targets: &[PawnTarget],
+    origin: V3,
+    dir: V3,
+    distance: f64,
+    extent_uu: f64,
+    owner_pawn: Option<ObjRef>,
+) -> Option<TraceTarget> {
+    sweep_segment_impl(collision, targets, target_pair_plain, origin, dir, distance, extent_uu, owner_pawn)
+}
+
+/// Traces a segment `origin -> origin + dir * distance` against `collision` and anatomical [`PawnCritTarget`]s
+/// (skipping `owner_pawn`), checking each target's world-space `crit_spheres` and falling back to
+/// `head_zone_fraction` when `crit_spheres` is empty (`UNVERIFIED` host stand-in).
+pub fn trace_against_targets(
+    collision: &CollisionWorld,
+    targets: &[PawnCritTarget],
+    origin: V3,
+    dir: V3,
+    distance: f64,
+    extent_uu: f64,
+    owner_pawn: Option<ObjRef>,
+) -> Option<TraceTarget> {
+    sweep_segment_impl(collision, targets, target_pair_crit, origin, dir, distance, extent_uu, owner_pawn)
 }
 
 fn expand_shape(shape: Shape, extra: f64) -> Shape {
@@ -312,7 +484,7 @@ fn target_cylinder_radius(shape: Shape) -> f64 {
 /// Evaluates `Behavior_Explode` splash damage (`ow_combat::firing::radius_damage_scale`) across all `targets` within
 /// `spec.radius` (excluding `owner_pawn`).
 #[allow(clippy::too_many_arguments)]
-fn evaluate_splash(
+fn evaluate_splash_impl<T, F>(
     projectile_id: u64,
     kind: ProjectileKind,
     origin: V3,
@@ -320,13 +492,17 @@ fn evaluate_splash(
     base_splash_damage: f64,
     status: Option<StatusEffectSpec>,
     owner_pawn: Option<ObjRef>,
-    targets: &[PawnTarget],
+    targets: &[T],
+    as_target: F,
     out_hits: &mut Vec<SplashHitEvent>,
-) {
+) where
+    F: Fn(&T) -> (&PawnTarget, &[([f32; 3], f32)]),
+{
     if !(spec.radius.is_finite() && spec.radius > 0.0 && base_splash_damage.is_finite() && base_splash_damage >= 0.0) {
         return;
     }
-    for target in targets {
+    for entry in targets {
+        let (target, _) = as_target(entry);
         if owner_pawn == Some(target.pawn) || !is_finite(target.location) {
             continue;
         }
@@ -356,6 +532,32 @@ fn evaluate_splash(
             owner_pawn,
         });
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_splash(
+    projectile_id: u64,
+    kind: ProjectileKind,
+    origin: V3,
+    spec: &SplashSpec,
+    base_splash_damage: f64,
+    status: Option<StatusEffectSpec>,
+    owner_pawn: Option<ObjRef>,
+    targets: &[PawnTarget],
+    out_hits: &mut Vec<SplashHitEvent>,
+) {
+    evaluate_splash_impl(
+        projectile_id,
+        kind,
+        origin,
+        spec,
+        base_splash_damage,
+        status,
+        owner_pawn,
+        targets,
+        target_pair_plain,
+        out_hits,
+    );
 }
 
 /// Computes one pellet's combined pattern + spread offset in rotator units (`WEAPON_PROJECTILES.md` section 3,
@@ -468,6 +670,74 @@ impl ProjectileWorld {
         collision: &CollisionWorld,
         pawn_targets: &[PawnTarget],
     ) -> SpawnShotReport {
+        self.spawn_shot_impl(
+            profile,
+            origin,
+            view,
+            pellet_count,
+            spread_degrees,
+            damage_per_pellet,
+            owner_pawn,
+            pattern_index,
+            rng,
+            collision,
+            pawn_targets,
+            target_pair_plain,
+        )
+    }
+
+    /// Spawns one weapon shot's pellets against [`PawnCritTarget`]s supporting anatomical `crit_spheres`
+    /// (`UNVERIFIED` host stand-in; falls back to `head_zone_fraction` when `crit_spheres` is empty).
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_shot_with_crit(
+        &mut self,
+        profile: &WeaponFiringProfile,
+        origin: V3,
+        view: Rotator,
+        pellet_count: usize,
+        spread_degrees: f64,
+        damage_per_pellet: f64,
+        owner_pawn: Option<ObjRef>,
+        pattern_index: &mut i32,
+        rng: &mut GameRng,
+        collision: &CollisionWorld,
+        pawn_targets: &[PawnCritTarget],
+    ) -> SpawnShotReport {
+        self.spawn_shot_impl(
+            profile,
+            origin,
+            view,
+            pellet_count,
+            spread_degrees,
+            damage_per_pellet,
+            owner_pawn,
+            pattern_index,
+            rng,
+            collision,
+            pawn_targets,
+            target_pair_crit,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_shot_impl<T, F>(
+        &mut self,
+        profile: &WeaponFiringProfile,
+        origin: V3,
+        view: Rotator,
+        pellet_count: usize,
+        spread_degrees: f64,
+        damage_per_pellet: f64,
+        owner_pawn: Option<ObjRef>,
+        pattern_index: &mut i32,
+        rng: &mut GameRng,
+        collision: &CollisionWorld,
+        pawn_targets: &[T],
+        as_target: F,
+    ) -> SpawnShotReport
+    where
+        F: Fn(&T) -> (&PawnTarget, &[([f32; 3], f32)]),
+    {
         let mut report = SpawnShotReport::default();
         if !is_finite(origin) {
             return report;
@@ -499,9 +769,10 @@ impl ProjectileWorld {
             match profile.fire_kind {
                 WeaponFireKind::InstantHit | WeaponFireKind::Beam => {
                     let id = self.alloc_id();
-                    let hit = sweep_segment_world_and_pawns(
+                    let hit = sweep_segment_impl(
                         collision,
                         pawn_targets,
+                        &as_target,
                         origin,
                         dir,
                         range,
@@ -513,7 +784,7 @@ impl ProjectileWorld {
                     let (end_point, direct_hit) = match hit {
                         Some(TraceTarget::Pawn(ph)) => {
                             if let Some(spec) = profile.impact_splash {
-                                evaluate_splash(
+                                evaluate_splash_impl(
                                     id,
                                     ProjectileKind::LightBullet,
                                     ph.point,
@@ -522,6 +793,7 @@ impl ProjectileWorld {
                                     profile.status,
                                     owner_pawn,
                                     pawn_targets,
+                                    &as_target,
                                     &mut splash_hits,
                                 );
                                 explosion_vfx = Some(ExplosionVfxEvent {
@@ -552,7 +824,7 @@ impl ProjectileWorld {
                         }
                         Some(TraceTarget::World(wh)) => {
                             if let Some(spec) = profile.impact_splash {
-                                evaluate_splash(
+                                evaluate_splash_impl(
                                     id,
                                     ProjectileKind::LightBullet,
                                     wh.point,
@@ -561,6 +833,7 @@ impl ProjectileWorld {
                                     profile.status,
                                     owner_pawn,
                                     pawn_targets,
+                                    &as_target,
                                     &mut splash_hits,
                                 );
                                 explosion_vfx = Some(ExplosionVfxEvent {
@@ -756,6 +1029,32 @@ impl ProjectileWorld {
         pawn_targets: &[PawnTarget],
         rng: &mut GameRng,
     ) -> ProjectileStepReport {
+        self.step_impl(dt, collision_world, pawn_targets, target_pair_plain, rng)
+    }
+
+    /// Advances every active projectile against [`PawnCritTarget`]s supporting anatomical `crit_spheres`
+    /// (`UNVERIFIED` host stand-in; falls back to `head_zone_fraction` when `crit_spheres` is empty).
+    pub fn step_with_crit(
+        &mut self,
+        dt: f64,
+        collision_world: &CollisionWorld,
+        pawn_targets: &[PawnCritTarget],
+        rng: &mut GameRng,
+    ) -> ProjectileStepReport {
+        self.step_impl(dt, collision_world, pawn_targets, target_pair_crit, rng)
+    }
+
+    fn step_impl<T, F>(
+        &mut self,
+        dt: f64,
+        collision_world: &CollisionWorld,
+        pawn_targets: &[T],
+        as_target: F,
+        rng: &mut GameRng,
+    ) -> ProjectileStepReport
+    where
+        F: Fn(&T) -> (&PawnTarget, &[([f32; 3], f32)]),
+    {
         let mut report = ProjectileStepReport::default();
         if !(dt.is_finite() && dt > 0.0) {
             return report;
@@ -807,9 +1106,10 @@ impl ProjectileWorld {
             let seg_len = length(seg);
             let hit = if seg_len > 1e-9 {
                 let dir = scale(seg, 1.0 / seg_len);
-                sweep_segment_world_and_pawns(
+                sweep_segment_impl(
                     collision_world,
                     pawn_targets,
+                    &as_target,
                     p.prev_pos,
                     dir,
                     seg_len,
@@ -854,7 +1154,7 @@ impl ProjectileWorld {
                         }
                         if let Some(spec) = p.splash {
                             let splash_dmg = p.splash_damage_override.unwrap_or(p.damage * spec.damage_scale);
-                            evaluate_splash(
+                            evaluate_splash_impl(
                                 p.id,
                                 p.kind,
                                 wh.point,
@@ -863,6 +1163,7 @@ impl ProjectileWorld {
                                 p.status,
                                 p.owner_pawn,
                                 pawn_targets,
+                                &as_target,
                                 &mut report.splash_hits,
                             );
                             report.explosions.push(ExplosionVfxEvent {
@@ -896,7 +1197,7 @@ impl ProjectileWorld {
                         }
                         if let Some(spec) = p.splash {
                             let splash_dmg = p.splash_damage_override.unwrap_or(p.damage * spec.damage_scale);
-                            evaluate_splash(
+                            evaluate_splash_impl(
                                 p.id,
                                 p.kind,
                                 ph.point,
@@ -905,6 +1206,7 @@ impl ProjectileWorld {
                                 p.status,
                                 p.owner_pawn,
                                 pawn_targets,
+                                &as_target,
                                 &mut report.splash_hits,
                             );
                             report.explosions.push(ExplosionVfxEvent {
@@ -1366,7 +1668,43 @@ pub const GRENADE_SINGULARITY_DEFAULT_RADIUS_UU: f32 = 550.0;
 pub const GRENADE_SINGULARITY_DEFAULT_IMPULSE_UU_S: f32 = 900.0;
 
 /// Default Singularity pull lead time before blast detonation, seconds (host stand-in, UNVERIFIED).
-pub const GRENADE_SINGULARITY_DEFAULT_LEAD_S: f32 = 0.55;
+pub const GRENADE_SINGULARITY_DEFAULT_LEAD_S: f32 = 0.65;
+
+/// Upright pop height for a deployed `BouncingBetty` spin-mine after fuse expiry, uu (host stand-in, UNVERIFIED).
+pub const GRENADE_BOUNCING_BETTY_POP_HEIGHT_UU: f32 = 48.0;
+
+/// Total active spin duration for a default `BouncingBetty` (`6 * 0.4 s = 2.4 s`), seconds (host stand-in, UNVERIFIED).
+pub const GRENADE_BOUNCING_BETTY_SPIN_DURATION_S: f32 = 2.4;
+
+/// Radial pulse burst cadence for a spinning `BouncingBetty`, seconds (host stand-in, UNVERIFIED).
+pub const GRENADE_BOUNCING_BETTY_PULSE_INTERVAL_S: f32 = 0.4;
+
+/// Default number of radial pulse bursts emitted by a `BouncingBetty` before despawning (host stand-in, UNVERIFIED).
+pub const GRENADE_BOUNCING_BETTY_DEFAULT_PULSES: u8 = 6;
+
+/// Hard upper bound on radial pulses emitted by one `BouncingBetty` grenade (host bound, UNVERIFIED).
+pub const MAX_BOUNCING_BETTY_PULSES: u8 = 12;
+
+/// Yaw spin rate of a deployed upright `BouncingBetty` canister, rad/s (host stand-in, UNVERIFIED).
+pub const GRENADE_BOUNCING_BETTY_SPIN_RATE_RAD_S: f32 = 11.0;
+
+/// Default radial blast radius for a `BouncingBetty` pulse, uu (host stand-in, UNVERIFIED).
+pub const GRENADE_BOUNCING_BETTY_DEFAULT_RADIUS_UU: f32 = 360.0;
+
+/// Default radial outward momentum per `BouncingBetty` pulse, uu/s (host stand-in, UNVERIFIED).
+pub const GRENADE_BOUNCING_BETTY_DEFAULT_MOMENTUM_UU_S: f32 = 600.0;
+
+/// Default number of homing heal trails signaled by a `Transfusion` grenade (host stand-in, UNVERIFIED).
+pub const GRENADE_TRANSFUSION_DEFAULT_ORBS: u8 = 4;
+
+/// Default fraction of grenade card damage converted to per-orb Transfusion healing (host stand-in, UNVERIFIED).
+pub const GRENADE_TRANSFUSION_HEAL_FRACTION: f32 = 0.25;
+
+/// Nominal pitch tumble rate for airborne grenades, rad/s (host visual stand-in, UNVERIFIED).
+const GRENADE_TUMBLE_PITCH_RAD_S: f32 = 8.0;
+
+/// Nominal roll tumble rate for airborne grenades, rad/s (host visual stand-in, UNVERIFIED).
+const GRENADE_TUMBLE_ROLL_RAD_S: f32 = 5.5;
 
 /// Maximum substep interval used inside [`GrenadePool::step`] so coarse `dt` calls still bounce accurately.
 const GRENADE_MAX_SUBSTEP_S: f32 = 0.05;
@@ -1390,6 +1728,201 @@ pub enum GrenadeDelivery {
     Rubberized,
 }
 
+impl GrenadeDelivery {
+    /// Parses an explicit delivery keyword from a grenade mod name or delivery tag (`UNVERIFIED` host stand-in).
+    ///
+    /// Returns `None` when no delivery keyword appears (never aliasing `"bouncing"` to `Mirv`).
+    pub fn parse_mod_name_or_hint(name: &str) -> Option<Self> {
+        let lower = name.trim().to_ascii_lowercase();
+        if lower.contains("longbow") {
+            Some(Self::Longbow)
+        } else if lower.contains("homing") {
+            Some(Self::Homing)
+        } else if lower.contains("rubberized") {
+            Some(Self::Rubberized)
+        } else if lower.contains("lobbed") {
+            Some(Self::Lobbed)
+        } else if lower.contains("standard") {
+            Some(Self::Standard)
+        } else {
+            None
+        }
+    }
+
+    /// Classifies a grenade delivery method from a mod name or delivery hint, defaulting to [`Self::Lobbed`]
+    /// (`UNVERIFIED` host stand-in).
+    pub fn from_mod_name_or_hint(name: &str) -> Self {
+        Self::parse_mod_name_or_hint(name).unwrap_or(Self::Lobbed)
+    }
+}
+
+/// High-level Borderlands 2 grenade mod payload archetype (`UNVERIFIED` host stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum GrenadeArchetype {
+    /// Plain explosive / elemental frag grenade.
+    #[default]
+    Standard,
+    /// Multi-child MIRV / cluster grenade (splits into sub-grenades on detonation).
+    Mirv,
+    /// Bouncing Betty / Bonny spin-mine (pops upright after fuse expiry and emits radial elemental pulses).
+    BouncingBetty,
+    /// Singularity / Quasar grenade (emits pre-blast inward pull impulse before detonation).
+    Singularity,
+    /// Transfusion / Leech grenade (emits homing crimson health trails back to thrower on detonation).
+    Transfusion,
+    /// Area-of-Effect / Elemental Nova grenade (Tesla, Corrosive Cloud, Fire Burst, Storm Front).
+    AreaOfEffect,
+}
+
+impl GrenadeArchetype {
+    /// Convenience alias for [`GrenadeArchetype::AreaOfEffect`] (`UNVERIFIED` host stand-in).
+    pub const NOVA: Self = Self::AreaOfEffect;
+
+    /// Classifies a Borderlands 2 grenade mod archetype from its display name, part path, or delivery/payload hint
+    /// (`UNVERIFIED` host stand-in).
+    ///
+    /// Classification rules:
+    /// - `"bouncing"` / `"betty"` / `"bonny"` -> [`Self::BouncingBetty`]
+    /// - `"singularity"` / `"quasar"` -> [`Self::Singularity`]
+    /// - `"transfusion"` / `"leech"` -> [`Self::Transfusion`]
+    /// - `"mirv"` / `"bonus package"` / `"cluster"` -> [`Self::Mirv`]
+    /// - `"nova"` / `"aoe"` / `"area of effect"` / `"areaeffect"` / `"tesla"` / `"cloud"` / `"storm front"` -> [`Self::AreaOfEffect`]
+    /// - anything else -> [`Self::Standard`]
+    pub fn from_mod_name_or_hint(name: &str) -> Self {
+        let lower = name.trim().to_ascii_lowercase();
+        if lower.contains("bouncing") || lower.contains("betty") || lower.contains("bonny") {
+            Self::BouncingBetty
+        } else if lower.contains("singularity") || lower.contains("quasar") {
+            Self::Singularity
+        } else if lower.contains("transfusion") || lower.contains("leech") {
+            Self::Transfusion
+        } else if lower.contains("mirv")
+            || lower.contains("bonus package")
+            || lower.contains("bonus_package")
+            || lower.contains("cluster")
+        {
+            Self::Mirv
+        } else if lower.contains("nova")
+            || lower.contains("aoe")
+            || lower.contains("area of effect")
+            || lower.contains("areaeffect")
+            || lower.contains("area_effect")
+            || lower.contains("area_affect")
+            || lower.contains("tesla")
+            || lower.contains("cloud")
+            || lower.contains("storm front")
+            || lower.contains("storm_front")
+            || lower.contains("stormfront")
+        {
+            Self::AreaOfEffect
+        } else {
+            Self::Standard
+        }
+    }
+
+    /// Maps a [`GrenadePayload`] to its corresponding [`GrenadeArchetype`].
+    pub const fn from_payload(payload: GrenadePayload) -> Self {
+        match payload {
+            GrenadePayload::Standard => Self::Standard,
+            GrenadePayload::Mirv { .. } => Self::Mirv,
+            GrenadePayload::BouncingBetty { .. } => Self::BouncingBetty,
+            GrenadePayload::Singularity { .. } => Self::Singularity,
+            GrenadePayload::Transfusion { .. } => Self::Transfusion,
+            GrenadePayload::ElementalNova { .. } => Self::AreaOfEffect,
+        }
+    }
+
+    /// Builds a sanitized default [`GrenadePayload`] for this archetype using stats from `spec`
+    /// (`UNVERIFIED` host stand-in).
+    pub fn default_payload(self, spec: &GrenadeSpec) -> GrenadePayload {
+        self.default_payload_with_hint("", spec)
+    }
+
+    /// Builds a sanitized default [`GrenadePayload`] for this archetype using `spec` and optional element hints from
+    /// `name` (e.g. `"Tesla"` / `"Storm Front"` -> Shock, `"Cloud"` -> Corrosive when `spec.element` is non-elemental;
+    /// `UNVERIFIED` host stand-in).
+    pub fn default_payload_with_hint(self, name: &str, spec: &GrenadeSpec) -> GrenadePayload {
+        let clean = spec.sanitized();
+        let radius = if clean.blast_radius_uu > 0.0 {
+            clean.blast_radius_uu
+        } else {
+            GRENADE_BOUNCING_BETTY_DEFAULT_RADIUS_UU
+        };
+        match self {
+            Self::Standard => GrenadePayload::Standard,
+            Self::Mirv => GrenadePayload::Mirv {
+                child_count: if clean.child_count > 0 {
+                    clean.child_count.clamp(1, MAX_GRENADE_CHILDREN)
+                } else {
+                    4
+                },
+            }
+            .sanitized(),
+            Self::BouncingBetty => GrenadePayload::BouncingBetty {
+                pulse_count: GRENADE_BOUNCING_BETTY_DEFAULT_PULSES,
+                pulse_interval_s: GRENADE_BOUNCING_BETTY_PULSE_INTERVAL_S,
+                pop_height_uu: GRENADE_BOUNCING_BETTY_POP_HEIGHT_UU,
+                pulse_radius_uu: radius,
+                pulse_momentum_uu_s: GRENADE_BOUNCING_BETTY_DEFAULT_MOMENTUM_UU_S,
+            }
+            .sanitized(),
+            Self::Singularity => GrenadePayload::Singularity {
+                pull_radius_uu: GRENADE_SINGULARITY_DEFAULT_RADIUS_UU.max(radius),
+                pull_impulse_uu_s: GRENADE_SINGULARITY_DEFAULT_IMPULSE_UU_S,
+                pull_lead_time_s: GRENADE_SINGULARITY_DEFAULT_LEAD_S,
+            }
+            .sanitized(),
+            Self::Transfusion => GrenadePayload::Transfusion {
+                orb_count: if clean.child_count > 0 {
+                    clean.child_count.clamp(1, MAX_TRANSFUSION_ORBS)
+                } else {
+                    GRENADE_TRANSFUSION_DEFAULT_ORBS
+                },
+                heal_per_orb: (clean.damage * GRENADE_TRANSFUSION_HEAL_FRACTION).max(15.0),
+            }
+            .sanitized(),
+            Self::AreaOfEffect => {
+                let elem = match vfx_element_to_damage(clean.element) {
+                    DamageElement::Fire
+                    | DamageElement::Shock
+                    | DamageElement::Corrosive
+                    | DamageElement::Slag => vfx_element_to_damage(clean.element),
+                    DamageElement::Normal | DamageElement::Explosive => {
+                        let lower = name.trim().to_ascii_lowercase();
+                        if lower.contains("tesla")
+                            || lower.contains("storm front")
+                            || lower.contains("storm_front")
+                            || lower.contains("stormfront")
+                            || lower.contains("shock")
+                        {
+                            DamageElement::Shock
+                        } else if lower.contains("corrosive") || lower.contains("cloud") {
+                            DamageElement::Corrosive
+                        } else if lower.contains("slag") {
+                            DamageElement::Slag
+                        } else {
+                            DamageElement::Fire
+                        }
+                    }
+                };
+                let default_dur = default_status_duration_s(elem) as f32;
+                GrenadePayload::ElementalNova {
+                    element: elem,
+                    nova_radius_uu: radius.max(420.0),
+                    status_dps: if elem == DamageElement::Slag {
+                        0.0
+                    } else {
+                        (clean.damage * 0.35).max(0.0)
+                    },
+                    status_duration_s: default_dur,
+                }
+                .sanitized()
+            }
+        }
+    }
+}
+
 /// Grenade detonation payload archetype (`UNVERIFIED` host stand-in for BL2 grenade mod payloads).
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -1399,13 +1932,23 @@ pub enum GrenadePayload {
     Standard,
     /// Splits into `child_count` (`1..=MAX_GRENADE_CHILDREN`) child grenades on detonation (`UNVERIFIED`).
     Mirv { child_count: u8 },
-    /// Emits an inward pull impulse signal `pull_lead_time_s` before blast detonation (`UNVERIFIED`).
+    /// After fuse expiry, pops upright (`+pop_height_uu`, default `+48 uu`), spins in place for
+    /// `pulse_count * pulse_interval_s` (`~2.4 s` default), emitting `pulse_count` (`6` default) radial elemental
+    /// pulse bursts (`0.4 s` cadence) with momentum before despawning cleanly (`UNVERIFIED` host stand-in).
+    BouncingBetty {
+        pulse_count: u8,
+        pulse_interval_s: f32,
+        pop_height_uu: f32,
+        pulse_radius_uu: f32,
+        pulse_momentum_uu_s: f32,
+    },
+    /// Emits an inward pull impulse signal `pull_lead_time_s` (`~0.65 s` default) before blast detonation (`UNVERIFIED`).
     Singularity {
         pull_radius_uu: f32,
         pull_impulse_uu_s: f32,
         pull_lead_time_s: f32,
     },
-    /// Emits a healing-orb spawn signal on detonation (`orb_count <= MAX_TRANSFUSION_ORBS`; `UNVERIFIED`).
+    /// Emits a healing-orb / crimson trail spawn signal on detonation (`orb_count <= MAX_TRANSFUSION_ORBS`; `UNVERIFIED`).
     Transfusion { orb_count: u8, heal_per_orb: f32 },
     /// Emits an elemental nova burst (`Fire`, `Shock`, `Corrosive`, or `Slag`) with status DoT/Slag data
     /// (`UNVERIFIED`).
@@ -1418,12 +1961,61 @@ pub enum GrenadePayload {
 }
 
 impl GrenadePayload {
+    /// Default Bouncing Betty payload (`6` pulses at `0.4 s` cadence = `2.4 s`, `+48 uu` upright pop; `UNVERIFIED`).
+    pub const fn bouncing_betty_default() -> Self {
+        Self::BouncingBetty {
+            pulse_count: GRENADE_BOUNCING_BETTY_DEFAULT_PULSES,
+            pulse_interval_s: GRENADE_BOUNCING_BETTY_PULSE_INTERVAL_S,
+            pop_height_uu: GRENADE_BOUNCING_BETTY_POP_HEIGHT_UU,
+            pulse_radius_uu: GRENADE_BOUNCING_BETTY_DEFAULT_RADIUS_UU,
+            pulse_momentum_uu_s: GRENADE_BOUNCING_BETTY_DEFAULT_MOMENTUM_UU_S,
+        }
+    }
+
+    /// Default Singularity payload (`0.65 s` pre-blast pull lead time; `UNVERIFIED`).
+    pub const fn singularity_default() -> Self {
+        Self::Singularity {
+            pull_radius_uu: GRENADE_SINGULARITY_DEFAULT_RADIUS_UU,
+            pull_impulse_uu_s: GRENADE_SINGULARITY_DEFAULT_IMPULSE_UU_S,
+            pull_lead_time_s: GRENADE_SINGULARITY_DEFAULT_LEAD_S,
+        }
+    }
+
     /// Returns a finite, clamped copy of this payload (`UNVERIFIED`).
     pub fn sanitized(self) -> Self {
         match self {
             Self::Standard => Self::Standard,
             Self::Mirv { child_count } => Self::Mirv {
                 child_count: child_count.clamp(1, MAX_GRENADE_CHILDREN),
+            },
+            Self::BouncingBetty {
+                pulse_count,
+                pulse_interval_s,
+                pop_height_uu,
+                pulse_radius_uu,
+                pulse_momentum_uu_s,
+            } => Self::BouncingBetty {
+                pulse_count: pulse_count.clamp(1, MAX_BOUNCING_BETTY_PULSES),
+                pulse_interval_s: if pulse_interval_s.is_finite() && pulse_interval_s > 0.0 {
+                    pulse_interval_s.clamp(0.05, 5.0)
+                } else {
+                    GRENADE_BOUNCING_BETTY_PULSE_INTERVAL_S
+                },
+                pop_height_uu: if pop_height_uu.is_finite() && pop_height_uu >= 0.0 {
+                    pop_height_uu.clamp(0.0, 256.0)
+                } else {
+                    GRENADE_BOUNCING_BETTY_POP_HEIGHT_UU
+                },
+                pulse_radius_uu: if pulse_radius_uu.is_finite() && pulse_radius_uu > 0.0 {
+                    pulse_radius_uu.clamp(32.0, 2500.0)
+                } else {
+                    GRENADE_BOUNCING_BETTY_DEFAULT_RADIUS_UU
+                },
+                pulse_momentum_uu_s: if pulse_momentum_uu_s.is_finite() && pulse_momentum_uu_s >= 0.0 {
+                    pulse_momentum_uu_s.clamp(0.0, 10_000.0)
+                } else {
+                    GRENADE_BOUNCING_BETTY_DEFAULT_MOMENTUM_UU_S
+                },
             },
             Self::Singularity {
                 pull_radius_uu,
@@ -1467,12 +2059,7 @@ impl GrenadePayload {
                     | DamageElement::Slag => element,
                     DamageElement::Normal | DamageElement::Explosive => DamageElement::Fire,
                 };
-                let default_dur = match valid_element {
-                    DamageElement::Fire => 5.0,
-                    DamageElement::Shock => 2.0,
-                    DamageElement::Corrosive | DamageElement::Slag => 8.0,
-                    _ => 5.0,
-                };
+                let default_dur = default_status_duration_s(valid_element) as f32;
                 Self::ElementalNova {
                     element: valid_element,
                     nova_radius_uu: if nova_radius_uu.is_finite() && nova_radius_uu > 0.0 {
@@ -1498,7 +2085,7 @@ impl GrenadePayload {
     }
 }
 
-fn damage_element_to_vfx(element: DamageElement) -> VfxElement {
+const fn damage_element_to_vfx(element: DamageElement) -> VfxElement {
     match element {
         DamageElement::Normal => VfxElement::Kinetic,
         DamageElement::Fire => VfxElement::Fire,
@@ -1506,6 +2093,26 @@ fn damage_element_to_vfx(element: DamageElement) -> VfxElement {
         DamageElement::Corrosive => VfxElement::Corrosive,
         DamageElement::Slag => VfxElement::Slag,
         DamageElement::Explosive => VfxElement::Explosive,
+    }
+}
+
+const fn vfx_element_to_damage(element: VfxElement) -> DamageElement {
+    match element {
+        VfxElement::Kinetic => DamageElement::Normal,
+        VfxElement::Fire => DamageElement::Fire,
+        VfxElement::Shock => DamageElement::Shock,
+        VfxElement::Corrosive => DamageElement::Corrosive,
+        VfxElement::Slag => DamageElement::Slag,
+        VfxElement::Explosive => DamageElement::Explosive,
+    }
+}
+
+const fn default_status_duration_s(element: DamageElement) -> f64 {
+    match element {
+        DamageElement::Fire => 5.0,
+        DamageElement::Shock => 2.0,
+        DamageElement::Corrosive | DamageElement::Slag => 8.0,
+        DamageElement::Normal | DamageElement::Explosive => 0.0,
     }
 }
 
@@ -1567,6 +2174,109 @@ impl GrenadeArchetypeSpec {
         self.falloff_edge_scale = edge_scale;
         self
     }
+
+    /// Builds a complete, sanitized [`GrenadeArchetypeSpec`] from a grenade mod name/hint and base stats
+    /// (`UNVERIFIED` host stand-in).
+    ///
+    /// Classifies payload via [`GrenadeArchetype::from_mod_name_or_hint`]; applies any explicit delivery keyword via
+    /// [`GrenadeDelivery::parse_mod_name_or_hint`] (otherwise preserves `base.delivery`, clearing legacy
+    /// `GrenadeDelivery::Mirv` aliasing when the classified archetype is [`GrenadeArchetype::BouncingBetty`]).
+    pub fn from_mod_name_and_spec(name: &str, mut base: GrenadeSpec) -> Self {
+        let archetype = GrenadeArchetype::from_mod_name_or_hint(name);
+        if let Some(delivery) = GrenadeDelivery::parse_mod_name_or_hint(name) {
+            base.delivery = delivery;
+        } else if archetype == GrenadeArchetype::BouncingBetty && base.delivery == GrenadeDelivery::Mirv {
+            base.delivery = GrenadeDelivery::Lobbed;
+        }
+        let payload = archetype.default_payload_with_hint(name, &base);
+        Self {
+            base,
+            payload,
+            use_distance_falloff: false,
+            falloff_edge_scale: GRENADE_AOE_EDGE_FALLOFF,
+        }
+        .sanitized()
+    }
+}
+
+/// Unified actionable gameplay & VFX signal emitted by [`GrenadePool::step_with_signals`] (`UNVERIFIED` host stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GrenadeSignal {
+    /// Emitted `~0.65 s` (or configured `pull_lead_time_s`) before Singularity detonation so enemies visibly yank
+    /// inward right before the blast (`UNVERIFIED`).
+    SingularityPull {
+        center_uu: [f32; 3],
+        radius_uu: f32,
+        pull_strength: f32,
+    },
+    /// Emitted on Transfusion detonation/hit so the host spawns `child_count` homing crimson health trails back to
+    /// the thrower carrying `heal_amount` total healing (`UNVERIFIED`).
+    TransfusionTrail {
+        origin_uu: [f32; 3],
+        heal_amount: f32,
+        child_count: u8,
+    },
+    /// Emitted on Elemental Nova / Area-of-Effect grenade detonation (`UNVERIFIED`).
+    NovaBurst {
+        center_uu: [f32; 3],
+        radius_uu: f32,
+        element: DamageElement,
+        damage: f32,
+    },
+    /// Emitted on each radial pulse of a deployed upright spinning Bouncing Betty mine (`UNVERIFIED`).
+    BouncingBettyPulse {
+        center_uu: [f32; 3],
+        radius_uu: f32,
+        element: DamageElement,
+        damage: f32,
+        spin_yaw_rad: f32,
+    },
+}
+
+/// One indexed target hit by a deployed Bouncing Betty radial pulse (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GrenadePulseTargetHit {
+    pub target_index: usize,
+    pub distance_uu: f32,
+    pub damage: f32,
+    pub momentum_uu_s: [f32; 3],
+    pub element: DamageElement,
+}
+
+/// Detailed Bouncing Betty pulse burst record emitted by [`GrenadePool::step_with_signals`] (`UNVERIFIED`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BouncingBettyPulseSignal {
+    pub grenade_id: u64,
+    pub center_uu: [f32; 3],
+    pub radius_uu: f32,
+    pub element: DamageElement,
+    pub damage: f32,
+    pub spin_yaw_rad: f32,
+    pub pulse_index: u8,
+    pub pulses_remaining: u8,
+    pub target_hits: Vec<GrenadePulseTargetHit>,
+}
+
+/// 3D render visual descriptor for one live grenade returned by [`GrenadePool::active_grenade_visuals`] so `drawer.rs`
+/// can render tumbling 3D grenade canisters & upright spinning Bouncing Betty mines (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ActiveGrenadeVisual {
+    pub id: u64,
+    pub pos_uu: [f32; 3],
+    pub vel_uu_s: [f32; 3],
+    /// Euler orientation `[pitch_rad, yaw_rad, roll_rad]` in radians (tumbles in flight; upright `[0, spin_yaw_rad, 0]`
+    /// while a deployed Bouncing Betty is spinning).
+    pub orientation_rad: [f32; 3],
+    pub archetype: GrenadeArchetype,
+    pub delivery: GrenadeDelivery,
+    pub element: VfxElement,
+    pub is_child: bool,
+    pub landed: bool,
+    /// True while a deployed Bouncing Betty mine has popped upright and is spinning & pulsing in place.
+    pub is_spinning_betty: bool,
+    pub fuse_remaining_s: f32,
+    pub age_s: f32,
 }
 
 /// Inward pull velocity impulse emitted for one target by a `Singularity` grenade before detonation (`UNVERIFIED`).
@@ -1607,7 +2317,8 @@ pub struct ElementalNovaSignal {
     pub status_duration_s: f32,
 }
 
-/// Combined output of [`GrenadePool::step_with_signals`] (`UNVERIFIED` host stand-in).
+/// Combined output of [`GrenadePool::step_with_signals`] and [`GrenadePool::step_with_signals_for_pawns`]
+/// (`UNVERIFIED` host stand-in).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct GrenadeStepReport {
     pub detonations: Vec<GrenadeDetonationEvent>,
@@ -1615,6 +2326,13 @@ pub struct GrenadeStepReport {
     pub transfusion_spawns: Vec<TransfusionSpawnSignal>,
     pub elemental_novas: Vec<ElementalNovaSignal>,
     pub spawned_child_count: usize,
+    /// Unified actionable signals (`SingularityPull`, `TransfusionTrail`, `NovaBurst`, `BouncingBettyPulse`;
+    /// `UNVERIFIED` host stand-in).
+    pub signals: Vec<GrenadeSignal>,
+    /// Detailed per-pulse records with indexed radial damage & momentum for deployed Bouncing Betty mines (`UNVERIFIED`).
+    pub bouncing_betty_pulses: Vec<BouncingBettyPulseSignal>,
+    /// Full [`SplashHitEvent`] list populated by [`GrenadePool::step_with_signals_for_pawns`] (`UNVERIFIED`).
+    pub splash_hits: Vec<SplashHitEvent>,
 }
 
 /// Configuration of a thrown grenade (`UNVERIFIED` host stand-in).
@@ -1680,10 +2398,27 @@ pub struct ActiveGrenade {
     /// Deferred Longbow look ray `(origin, unit_dir)` resolved against the first `step` trace callback when
     /// [`GrenadePool::throw_grenade`] was called without an immediate world trace.
     longbow_ray: Option<([f32; 3], [f32; 3])>,
-    /// Optional grenade payload archetype (`Standard`, `Mirv`, `Singularity`, `Transfusion`, `ElementalNova`).
+    /// Optional grenade payload archetype (`Standard`, `Mirv`, `BouncingBetty`, `Singularity`, `Transfusion`,
+    /// `ElementalNova`).
     payload: GrenadePayload,
     /// True once a `Singularity` grenade has emitted its pre-blast inward pull impulse signal.
     singularity_pulled: bool,
+    /// Elapsed lifetime in seconds (`UNVERIFIED` host stand-in).
+    age_s: f32,
+    /// Euler orientation `[pitch_rad, yaw_rad, roll_rad]` in radians (`UNVERIFIED` host stand-in).
+    orientation_rad: [f32; 3],
+    /// True once a `BouncingBetty` mine's initial fuse has expired and it popped upright to spin & pulse (`UNVERIFIED`).
+    betty_active: bool,
+    /// Remaining radial pulses for an active `BouncingBetty` mine (`UNVERIFIED`).
+    betty_pulses_remaining: u8,
+    /// Number of radial pulses emitted so far by an active `BouncingBetty` mine (`UNVERIFIED`).
+    betty_pulses_emitted: u8,
+    /// Countdown timer to the next `BouncingBetty` radial pulse, seconds (`UNVERIFIED`).
+    betty_pulse_timer_s: f32,
+    /// Whether distance falloff is enabled for splash evaluation (`UNVERIFIED`).
+    use_distance_falloff: bool,
+    /// Outer edge splash scale when `use_distance_falloff` is true (`UNVERIFIED`).
+    falloff_edge_scale: f32,
 }
 
 impl ActiveGrenade {
@@ -1695,6 +2430,38 @@ impl ActiveGrenade {
     /// Configured payload archetype for this active grenade (`UNVERIFIED` host stand-in).
     pub const fn payload(&self) -> GrenadePayload {
         self.payload
+    }
+
+    /// High-level archetype of this active grenade (honouring legacy `GrenadeDelivery::Mirv` when payload is
+    /// `Standard`; `UNVERIFIED` host stand-in).
+    pub const fn archetype(&self) -> GrenadeArchetype {
+        match self.payload {
+            GrenadePayload::Standard => match self.spec.delivery {
+                GrenadeDelivery::Mirv => GrenadeArchetype::Mirv,
+                _ => GrenadeArchetype::Standard,
+            },
+            other => GrenadeArchetype::from_payload(other),
+        }
+    }
+
+    /// Current Euler orientation `[pitch_rad, yaw_rad, roll_rad]` in radians (`UNVERIFIED` host stand-in).
+    pub const fn orientation_rad(&self) -> [f32; 3] {
+        self.orientation_rad
+    }
+
+    /// Elapsed lifetime in seconds (`UNVERIFIED` host stand-in).
+    pub const fn age_s(&self) -> f32 {
+        self.age_s
+    }
+
+    /// True while a deployed `BouncingBetty` grenade has popped upright and is actively spinning & pulsing (`UNVERIFIED`).
+    pub const fn is_spinning_betty(&self) -> bool {
+        self.betty_active
+    }
+
+    /// Remaining radial pulses on a deployed `BouncingBetty` grenade (`0` when not spinning; `UNVERIFIED`).
+    pub const fn betty_pulses_remaining(&self) -> u8 {
+        self.betty_pulses_remaining
     }
 }
 
@@ -1752,6 +2519,51 @@ fn clamp_grenade_vel_f3(v: [f32; 3]) -> [f32; 3] {
     } else {
         v
     }
+}
+
+fn wrap_angle_tau_f32(angle: f32) -> f32 {
+    if !angle.is_finite() {
+        return 0.0;
+    }
+    let wrapped = angle % std::f32::consts::TAU;
+    if wrapped < 0.0 {
+        wrapped + std::f32::consts::TAU
+    } else {
+        wrapped
+    }
+}
+
+fn yaw_from_xy_f32(x: f32, y: f32) -> f32 {
+    if !(x.is_finite() && y.is_finite()) {
+        return 0.0;
+    }
+    if x * x + y * y <= 1e-8 {
+        return 0.0;
+    }
+    wrap_angle_tau_f32(atan2_f64(f64::from(y), f64::from(x)) as f32)
+}
+
+fn grenade_element_status_spec(element: DamageElement, base_damage: f32) -> Option<StatusEffectSpec> {
+    if !element.has_status_effect() {
+        return None;
+    }
+    let duration_s = default_status_duration_s(element);
+    if duration_s <= 0.0 {
+        return None;
+    }
+    let dps = if element == DamageElement::Slag {
+        0.0
+    } else if base_damage.is_finite() && base_damage > 0.0 {
+        f64::from(base_damage) * 0.25
+    } else {
+        0.0
+    };
+    Some(StatusEffectSpec {
+        element,
+        dps,
+        duration_s,
+        base_chance: 0.45,
+    })
 }
 
 /// Computes an inward Singularity pull velocity impulse `(vx, vy, vz)` uu/s for a target at `target_pos`
@@ -2074,6 +2886,7 @@ impl GrenadePool {
         if !is_finite_f3(pos) || !is_finite_f3(vel) {
             return None;
         }
+        let init_yaw = yaw_from_xy_f32(unit_dir[0], unit_dir[1]);
 
         Some(self.push_bounded(ActiveGrenade {
             id,
@@ -2088,6 +2901,14 @@ impl GrenadePool {
             longbow_ray,
             payload,
             singularity_pulled: false,
+            age_s: 0.0,
+            orientation_rad: [0.0, init_yaw, 0.0],
+            betty_active: false,
+            betty_pulses_remaining: 0,
+            betty_pulses_emitted: 0,
+            betty_pulse_timer_s: 0.0,
+            use_distance_falloff: clean.use_distance_falloff,
+            falloff_edge_scale: clean.falloff_edge_scale,
         }))
     }
 
@@ -2136,6 +2957,23 @@ impl GrenadePool {
         Some(id)
     }
 
+    /// Classifies a grenade mod by name/hint via [`GrenadeArchetypeSpec::from_mod_name_and_spec`] and throws it
+    /// with immediate `Longbow` ray resolution (`UNVERIFIED` host stand-in).
+    pub fn throw_mod_with_trace<F>(
+        &mut self,
+        origin: [f32; 3],
+        dir: [f32; 3],
+        mod_name_or_hint: &str,
+        base: GrenadeSpec,
+        trace_fn: F,
+    ) -> Option<u64>
+    where
+        F: Fn([f32; 3], [f32; 3]) -> Option<([f32; 3], [f32; 3])>,
+    {
+        let archetype = GrenadeArchetypeSpec::from_mod_name_and_spec(mod_name_or_hint, base);
+        self.throw_archetype_with_trace(origin, dir, archetype, trace_fn)
+    }
+
     fn resolve_longbow_position<F>(
         g: &mut ActiveGrenade,
         ray_origin: [f32; 3],
@@ -2164,8 +3002,8 @@ impl GrenadePool {
     /// Advances all active grenades by `dt` seconds with NaN/Inf/dt guards, optional homing target positions, and
     /// an optional world geometry trace callback `trace_fn(from, to) -> Option<(hit_pos, hit_normal)>`.
     ///
-    /// Returns every [`GrenadeDetonationEvent`] triggered during this step (including MIRV child detonations if `dt`
-    /// spans past their `0.45 s` fuse).
+    /// Returns every [`GrenadeDetonationEvent`] triggered during this step (including MIRV child detonations and
+    /// Bouncing Betty radial pulses).
     pub fn step<F>(
         &mut self,
         dt: f32,
@@ -2178,14 +3016,53 @@ impl GrenadePool {
         self.step_with_signals(dt, target_positions, trace_fn).detonations
     }
 
-    /// Advances all active grenades by `dt` seconds and returns detonations together with payload archetype
-    /// signals (`Singularity` pull impulses, `Transfusion` healing-orb spawns, `ElementalNova` bursts, and MIRV
-    /// child spawn count; `UNVERIFIED` host stand-in).
+    /// Advances all active grenades by `dt` seconds and returns detonations together with unified [`GrenadeSignal`]
+    /// entries (`SingularityPull`, `TransfusionTrail`, `NovaBurst`, `BouncingBettyPulse`), per-archetype structured
+    /// records, and MIRV child spawn count (`UNVERIFIED` host stand-in).
     pub fn step_with_signals<F>(
         &mut self,
         dt: f32,
         target_positions: &[[f32; 3]],
         trace_fn: F,
+    ) -> GrenadeStepReport
+    where
+        F: Fn([f32; 3], [f32; 3]) -> Option<([f32; 3], [f32; 3])>,
+    {
+        self.step_with_signals_impl(dt, target_positions, None, &trace_fn)
+    }
+
+    /// Advances all active grenades against [`PawnTarget`]s (excluding `owner_pawn`), returning all signals plus
+    /// populated [`SplashHitEvent`]s (elemental damage, radial momentum, and status) for every detonation and
+    /// deployed Bouncing Betty radial pulse (`UNVERIFIED` host stand-in).
+    pub fn step_with_signals_for_pawns<F>(
+        &mut self,
+        dt: f32,
+        pawn_targets: &[PawnTarget],
+        owner_pawn: Option<ObjRef>,
+        trace_fn: F,
+    ) -> GrenadeStepReport
+    where
+        F: Fn([f32; 3], [f32; 3]) -> Option<([f32; 3], [f32; 3])>,
+    {
+        let target_positions: Vec<[f32; 3]> = pawn_targets
+            .iter()
+            .map(|t| {
+                if owner_pawn == Some(t.pawn) || !is_finite(t.location) {
+                    [f32::NAN; 3]
+                } else {
+                    [t.location[0] as f32, t.location[1] as f32, t.location[2] as f32]
+                }
+            })
+            .collect();
+        self.step_with_signals_impl(dt, &target_positions, Some((pawn_targets, owner_pawn)), &trace_fn)
+    }
+
+    fn step_with_signals_impl<F>(
+        &mut self,
+        dt: f32,
+        target_positions: &[[f32; 3]],
+        pawn_targets: Option<(&[PawnTarget], Option<ObjRef>)>,
+        trace_fn: &F,
     ) -> GrenadeStepReport
     where
         F: Fn([f32; 3], [f32; 3]) -> Option<([f32; 3], [f32; 3])>,
@@ -2201,16 +3078,17 @@ impl GrenadePool {
             let step_dt = remaining.min(GRENADE_MAX_SUBSTEP_S);
             remaining -= step_dt;
             substeps += 1;
-            self.step_substep(step_dt, target_positions, &trace_fn, &mut report);
+            self.step_substep_impl(step_dt, target_positions, pawn_targets, trace_fn, &mut report);
         }
 
         report
     }
 
-    fn step_substep<F>(
+    fn step_substep_impl<F>(
         &mut self,
         step_dt: f32,
         target_positions: &[[f32; 3]],
+        pawn_targets: Option<(&[PawnTarget], Option<ObjRef>)>,
         trace_fn: &F,
         report: &mut GrenadeStepReport,
     ) where
@@ -2218,13 +3096,141 @@ impl GrenadePool {
     {
         let current = std::mem::take(&mut self.grenades);
         let mut survivors = Vec::with_capacity(current.len());
-        let mut mirv_spawns: Vec<([f32; 3], GrenadeSpec, u8)> = Vec::new();
+        let mut mirv_spawns: Vec<([f32; 3], GrenadeSpec, u8, bool, f32)> = Vec::new();
 
         for mut g in current {
             if !is_finite_f3(g.pos) || !is_finite_f3(g.vel) || !g.fuse_remaining_s.is_finite() {
                 continue;
             }
             g.vel = clamp_grenade_vel_f3(g.vel);
+            g.age_s += step_dt;
+
+            // Deployed Bouncing Betty spin-mine phase: spins upright in place emitting radial elemental pulses
+            // (`6` pulses @ `0.4 s` cadence = `2.4 s` default; `UNVERIFIED` host stand-in).
+            if g.betty_active {
+                let (pulse_interval_s, pulse_radius_uu, pulse_momentum_uu_s) = match g.payload {
+                    GrenadePayload::BouncingBetty {
+                        pulse_interval_s,
+                        pulse_radius_uu,
+                        pulse_momentum_uu_s,
+                        ..
+                    } => (pulse_interval_s, pulse_radius_uu, pulse_momentum_uu_s),
+                    _ => (
+                        GRENADE_BOUNCING_BETTY_PULSE_INTERVAL_S,
+                        g.spec.blast_radius_uu.max(GRENADE_BOUNCING_BETTY_DEFAULT_RADIUS_UU),
+                        GRENADE_BOUNCING_BETTY_DEFAULT_MOMENTUM_UU_S,
+                    ),
+                };
+                g.landed = true;
+                g.vel = [0.0, 0.0, 0.0];
+                g.orientation_rad = [
+                    0.0,
+                    wrap_angle_tau_f32(g.orientation_rad[1] + GRENADE_BOUNCING_BETTY_SPIN_RATE_RAD_S * step_dt),
+                    0.0,
+                ];
+                g.betty_pulse_timer_s -= step_dt;
+                g.fuse_remaining_s = (g.fuse_remaining_s - step_dt).max(0.0);
+
+                if g.betty_pulse_timer_s <= 1e-4 {
+                    let pulse_elem = vfx_element_to_damage(g.spec.element);
+                    let spin_yaw_rad = g.orientation_rad[1];
+                    let pulse_index = g.betty_pulses_emitted;
+                    g.betty_pulses_remaining = g.betty_pulses_remaining.saturating_sub(1);
+                    g.betty_pulses_emitted = g.betty_pulses_emitted.saturating_add(1);
+
+                    let det_ev = GrenadeDetonationEvent {
+                        pos: g.pos,
+                        blast_radius_uu: pulse_radius_uu,
+                        damage: g.spec.damage,
+                        element: g.spec.element,
+                        shake_intensity: detonation_shake_intensity(pulse_radius_uu, true),
+                        is_child: g.is_child,
+                    };
+                    report.detonations.push(det_ev);
+
+                    let mut target_hits = Vec::new();
+                    for (target_index, &tpos) in target_positions.iter().enumerate() {
+                        if !is_finite_f3(tpos) {
+                            continue;
+                        }
+                        let dmg = grenade_aoe_damage_with_falloff(
+                            &det_ev,
+                            tpos,
+                            !g.use_distance_falloff,
+                            g.falloff_edge_scale,
+                        );
+                        if dmg > 0.0 {
+                            let delta = [tpos[0] - g.pos[0], tpos[1] - g.pos[1], tpos[2] - g.pos[2]];
+                            let dist = len_f3(delta);
+                            let dir = normalize_f3(delta).unwrap_or([0.0, 0.0, 1.0]);
+                            let dmg_scale = if g.spec.damage > 0.0 {
+                                (dmg / g.spec.damage).clamp(0.0, 1.0)
+                            } else {
+                                1.0
+                            };
+                            let mom_mag = pulse_momentum_uu_s * dmg_scale;
+                            let momentum_uu_s =
+                                clamp_grenade_vel_f3([dir[0] * mom_mag, dir[1] * mom_mag, dir[2] * mom_mag]);
+                            target_hits.push(GrenadePulseTargetHit {
+                                target_index,
+                                distance_uu: dist,
+                                damage: dmg,
+                                momentum_uu_s,
+                                element: pulse_elem,
+                            });
+                        }
+                    }
+
+                    report.signals.push(GrenadeSignal::BouncingBettyPulse {
+                        center_uu: g.pos,
+                        radius_uu: pulse_radius_uu,
+                        element: pulse_elem,
+                        damage: g.spec.damage,
+                        spin_yaw_rad,
+                    });
+                    report.bouncing_betty_pulses.push(BouncingBettyPulseSignal {
+                        grenade_id: g.id,
+                        center_uu: g.pos,
+                        radius_uu: pulse_radius_uu,
+                        element: pulse_elem,
+                        damage: g.spec.damage,
+                        spin_yaw_rad,
+                        pulse_index,
+                        pulses_remaining: g.betty_pulses_remaining,
+                        target_hits,
+                    });
+
+                    if let Some((pawns, owner)) = pawn_targets {
+                        let splash_spec = SplashSpec {
+                            radius: f64::from(pulse_radius_uu),
+                            damage_scale: 1.0,
+                            full_damage: !g.use_distance_falloff,
+                            falloff: EXPLOSIVE_FALLOFF,
+                            momentum: f64::from(pulse_momentum_uu_s),
+                            element: pulse_elem,
+                        };
+                        evaluate_splash(
+                            g.id,
+                            ProjectileKind::ThrownWeapon,
+                            [f64::from(g.pos[0]), f64::from(g.pos[1]), f64::from(g.pos[2])],
+                            &splash_spec,
+                            f64::from(g.spec.damage),
+                            grenade_element_status_spec(pulse_elem, g.spec.damage),
+                            owner,
+                            pawns,
+                            &mut report.splash_hits,
+                        );
+                    }
+
+                    if g.betty_pulses_remaining > 0 {
+                        g.betty_pulse_timer_s = (g.betty_pulse_timer_s + pulse_interval_s).max(1e-3);
+                        survivors.push(g);
+                    }
+                } else {
+                    survivors.push(g);
+                }
+                continue;
+            }
 
             // Resolve deferred Longbow look-ray teleport against the world trace callback on first step.
             if let Some((ray_origin, ray_dir)) = g.longbow_ray.take() {
@@ -2403,6 +3409,19 @@ impl GrenadePool {
                 } else {
                     g.pos = next;
                 }
+
+                // Tumble airborne/bouncing grenades smoothly so `active_grenade_visuals` provides live 3D orientation.
+                if !g.landed {
+                    let speed = len_f3(g.vel);
+                    let tumble_scale = (speed / 900.0).clamp(0.25, 2.0);
+                    g.orientation_rad[0] =
+                        wrap_angle_tau_f32(g.orientation_rad[0] + GRENADE_TUMBLE_PITCH_RAD_S * tumble_scale * step_dt);
+                    if g.vel[0] * g.vel[0] + g.vel[1] * g.vel[1] > 1.0 {
+                        g.orientation_rad[1] = yaw_from_xy_f32(g.vel[0], g.vel[1]);
+                    }
+                    g.orientation_rad[2] =
+                        wrap_angle_tau_f32(g.orientation_rad[2] + GRENADE_TUMBLE_ROLL_RAD_S * tumble_scale * step_dt);
+                }
             }
 
             if detonate_immediately {
@@ -2439,10 +3458,47 @@ impl GrenadePool {
                     pull_radius_uu,
                     target_impulses,
                 });
+                report.signals.push(GrenadeSignal::SingularityPull {
+                    center_uu: g.pos,
+                    radius_uu: pull_radius_uu,
+                    pull_strength: pull_impulse_uu_s,
+                });
             }
 
             // Small numeric margin (0.1 ms) so whole-step f32 fuses (e.g. 2.0 s at 60 Hz) never detonate 1 tick late.
             if g.fuse_remaining_s <= 1e-4 {
+                // Bouncing Betty transitions from ballistic fuse expiry into upright spinning pulse phase (`+48 uu` pop).
+                if !g.is_child
+                    && let GrenadePayload::BouncingBetty {
+                        pulse_count,
+                        pulse_interval_s,
+                        pop_height_uu,
+                        ..
+                    } = g.payload
+                {
+                    let pop_top = [g.pos[0], g.pos[1], g.pos[2] + pop_height_uu];
+                    let pop_z = if pop_height_uu > 0.0
+                        && let Some((hit_pos, _)) = trace_fn(g.pos, pop_top)
+                        && is_finite_f3(hit_pos)
+                    {
+                        (hit_pos[2] - 4.0).max(g.pos[2])
+                    } else {
+                        pop_top[2]
+                    };
+                    let pulses = pulse_count.clamp(1, MAX_BOUNCING_BETTY_PULSES);
+                    g.pos[2] = pop_z;
+                    g.vel = [0.0, 0.0, 0.0];
+                    g.landed = true;
+                    g.orientation_rad = [0.0, 0.0, 0.0];
+                    g.betty_active = true;
+                    g.betty_pulses_remaining = pulses;
+                    g.betty_pulses_emitted = 0;
+                    g.betty_pulse_timer_s = pulse_interval_s;
+                    g.fuse_remaining_s = f32::from(pulses) * pulse_interval_s;
+                    survivors.push(g);
+                    continue;
+                }
+
                 report.detonations.push(GrenadeDetonationEvent {
                     pos: g.pos,
                     blast_radius_uu: g.spec.blast_radius_uu,
@@ -2451,21 +3507,86 @@ impl GrenadePool {
                     shake_intensity: detonation_shake_intensity(g.spec.blast_radius_uu, g.is_child),
                     is_child: g.is_child,
                 });
+
+                if let Some((pawns, owner)) = pawn_targets {
+                    let (splash_radius, splash_elem, splash_status) = match g.payload {
+                        GrenadePayload::ElementalNova {
+                            element,
+                            nova_radius_uu,
+                            status_dps,
+                            status_duration_s,
+                        } if !g.is_child => (
+                            nova_radius_uu.max(g.spec.blast_radius_uu),
+                            element,
+                            Some(StatusEffectSpec {
+                                element,
+                                dps: f64::from(status_dps),
+                                duration_s: f64::from(status_duration_s),
+                                base_chance: 1.0,
+                            }),
+                        ),
+                        _ => {
+                            let elem = vfx_element_to_damage(g.spec.element);
+                            (
+                                g.spec.blast_radius_uu,
+                                elem,
+                                grenade_element_status_spec(elem, g.spec.damage),
+                            )
+                        }
+                    };
+                    let splash_spec = SplashSpec {
+                        radius: f64::from(splash_radius),
+                        damage_scale: 1.0,
+                        full_damage: !g.use_distance_falloff,
+                        falloff: EXPLOSIVE_FALLOFF,
+                        momentum: 0.0,
+                        element: splash_elem,
+                    };
+                    evaluate_splash(
+                        g.id,
+                        ProjectileKind::ThrownWeapon,
+                        [f64::from(g.pos[0]), f64::from(g.pos[1]), f64::from(g.pos[2])],
+                        &splash_spec,
+                        f64::from(g.spec.damage),
+                        splash_status,
+                        owner,
+                        pawns,
+                        &mut report.splash_hits,
+                    );
+                }
+
                 if !g.is_child {
                     match g.payload {
                         GrenadePayload::Mirv { child_count } => {
-                            mirv_spawns.push((g.pos, g.spec, child_count.clamp(1, MAX_GRENADE_CHILDREN)));
+                            mirv_spawns.push((
+                                g.pos,
+                                g.spec,
+                                child_count.clamp(1, MAX_GRENADE_CHILDREN),
+                                g.use_distance_falloff,
+                                g.falloff_edge_scale,
+                            ));
                         }
                         GrenadePayload::Transfusion {
                             orb_count,
                             heal_per_orb,
                         } => {
+                            let clamped_orbs = orb_count.clamp(1, MAX_TRANSFUSION_ORBS);
+                            let total_heal = if heal_per_orb.is_finite() && heal_per_orb > 0.0 {
+                                heal_per_orb * f32::from(clamped_orbs)
+                            } else {
+                                0.0
+                            };
                             report.transfusion_spawns.push(TransfusionSpawnSignal {
                                 grenade_id: g.id,
                                 origin: g.pos,
-                                orb_count: orb_count.clamp(1, MAX_TRANSFUSION_ORBS),
+                                orb_count: clamped_orbs,
                                 heal_per_orb,
                                 blast_radius_uu: g.spec.blast_radius_uu,
+                            });
+                            report.signals.push(GrenadeSignal::TransfusionTrail {
+                                origin_uu: g.pos,
+                                heal_amount: total_heal,
+                                child_count: clamped_orbs,
                             });
                         }
                         GrenadePayload::ElementalNova {
@@ -2483,10 +3604,23 @@ impl GrenadePool {
                                 status_dps,
                                 status_duration_s,
                             });
+                            report.signals.push(GrenadeSignal::NovaBurst {
+                                center_uu: g.pos,
+                                radius_uu: nova_radius_uu,
+                                element,
+                                damage: g.spec.damage,
+                            });
                         }
+                        GrenadePayload::BouncingBetty { .. } => {}
                         GrenadePayload::Standard | GrenadePayload::Singularity { .. } => {
                             if g.spec.delivery == GrenadeDelivery::Mirv {
-                                mirv_spawns.push((g.pos, g.spec, g.spec.child_count.clamp(2, 6)));
+                                mirv_spawns.push((
+                                    g.pos,
+                                    g.spec,
+                                    g.spec.child_count.clamp(2, 6),
+                                    g.use_distance_falloff,
+                                    g.falloff_edge_scale,
+                                ));
                             }
                         }
                     }
@@ -2498,7 +3632,7 @@ impl GrenadePool {
 
         self.grenades = survivors;
 
-        for (origin, parent_spec, child_count) in mirv_spawns {
+        for (origin, parent_spec, child_count, use_distance_falloff, falloff_edge_scale) in mirv_spawns {
             let count = child_count.min(MAX_GRENADE_CHILDREN);
             let child_spec = GrenadeSpec {
                 damage: parent_spec.damage * GRENADE_MIRV_CHILD_DAMAGE_SCALE,
@@ -2534,6 +3668,14 @@ impl GrenadePool {
                     longbow_ray: None,
                     payload: GrenadePayload::Standard,
                     singularity_pulled: false,
+                    age_s: 0.0,
+                    orientation_rad: [0.0, wrap_angle_tau_f32(theta as f32), 0.0],
+                    betty_active: false,
+                    betty_pulses_remaining: 0,
+                    betty_pulses_emitted: 0,
+                    betty_pulse_timer_s: 0.0,
+                    use_distance_falloff,
+                    falloff_edge_scale,
                 });
                 report.spawned_child_count += 1;
             }
@@ -2545,6 +3687,29 @@ impl GrenadePool {
         self.grenades
             .iter()
             .map(|g| (g.pos, g.spec.element, g.is_child))
+            .collect()
+    }
+
+    /// Detailed 3D visual descriptors `(pos, vel, orientation, archetype, spinning state)` for all currently active
+    /// grenades so `drawer.rs` can render 3D tumbling grenade canisters & upright spinning Bouncing Betty mines
+    /// (`UNVERIFIED` host stand-in).
+    pub fn active_grenade_visuals(&self) -> Vec<ActiveGrenadeVisual> {
+        self.grenades
+            .iter()
+            .map(|g| ActiveGrenadeVisual {
+                id: g.id,
+                pos_uu: g.pos,
+                vel_uu_s: g.vel,
+                orientation_rad: g.orientation_rad,
+                archetype: g.archetype(),
+                delivery: g.spec.delivery,
+                element: g.spec.element,
+                is_child: g.is_child,
+                landed: g.landed,
+                is_spinning_betty: g.betty_active,
+                fuse_remaining_s: g.fuse_remaining_s,
+                age_s: g.age_s,
+            })
             .collect()
     }
 }
@@ -3611,5 +4776,610 @@ mod tests {
         assert!(flight_ticks >= 5, "gyrojet should fly multiple ticks before impact");
         assert!(saw_direct, "gyrojet must deliver direct hit on impact");
         assert!(saw_splash, "gyrojet must trigger splash hit on impact");
+    }
+
+    #[test]
+    fn bouncing_betty_pops_upright_spins_six_pulses_with_elemental_damage_momentum_and_despawns() {
+        let mut pool = GrenadePool::new().with_floor_z(0.0);
+        let mut spec = GrenadeArchetypeSpec::default()
+            .with_delivery(GrenadeDelivery::Longbow)
+            .with_payload(GrenadePayload::bouncing_betty_default());
+        spec.base.damage = 180.0;
+        spec.base.blast_radius_uu = 360.0;
+        spec.base.fuse_time_s = 0.5;
+        spec.base.element = VfxElement::Corrosive;
+
+        let id = pool
+            .throw_archetype_with_trace([0.0, 0.0, 20.0], [1.0, 0.0, 0.0], spec, |_, _| {
+                Some(([402.0, 0.0, 20.0], [-1.0, 0.0, 0.0]))
+            })
+            .expect("bouncing betty thrown");
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool.active()[0].id, id);
+        assert_eq!(pool.active()[0].archetype(), GrenadeArchetype::BouncingBetty);
+        assert!(!pool.active()[0].is_spinning_betty());
+        let pre_pop_z = pool.active()[0].pos[2];
+
+        let refs = synth_obj_refs(3);
+        let (owner_pawn, near_enemy, far_enemy) = (refs[0], refs[1], refs[2]);
+        let pawns = [
+            PawnTarget::cylinder(owner_pawn, [420.0, 0.0, 68.0], 20.0, 44.0),
+            PawnTarget::cylinder(near_enemy, [520.0, 0.0, 68.0], 20.0, 44.0),
+            PawnTarget::cylinder(far_enemy, [1200.0, 0.0, 68.0], 20.0, 44.0),
+        ];
+
+        // Before fuse expiry (0.45 s < 0.50 s): still not popped, no pulses or detonations.
+        let r_pre = pool.step_with_signals_for_pawns(0.45, &pawns, Some(owner_pawn), |_, _| None);
+        assert!(r_pre.detonations.is_empty());
+        assert!(r_pre.signals.is_empty());
+        assert!(r_pre.bouncing_betty_pulses.is_empty());
+        assert!(r_pre.splash_hits.is_empty());
+        assert!(!pool.active()[0].is_spinning_betty());
+
+        // Cross fuse expiry (0.05 s -> t = 0.50 s): pops upright by +48 uu and enters spinning phase cleanly.
+        let r_pop = pool.step_with_signals_for_pawns(0.05, &pawns, Some(owner_pawn), |_, _| None);
+        assert!(r_pop.detonations.is_empty(), "popping upright should start spin phase, not despawn");
+        assert_eq!(pool.len(), 1);
+        let g = &pool.active()[0];
+        assert!(g.is_spinning_betty());
+        assert_eq!(g.betty_pulses_remaining(), GRENADE_BOUNCING_BETTY_DEFAULT_PULSES);
+        assert!(
+            (g.pos[2] - (pre_pop_z + GRENADE_BOUNCING_BETTY_POP_HEIGHT_UU)).abs() < 1e-3,
+            "expected +48 uu upright pop, got z={}",
+            g.pos[2]
+        );
+        assert_eq!(g.orientation_rad()[0], 0.0);
+        assert_eq!(g.orientation_rad()[2], 0.0);
+
+        // Step at 60 Hz over 2.5 s: verify 6 radial pulses at ~0.4 s cadence = 2.4 s, then clean despawn.
+        let dt = 1.0 / 60.0;
+        let mut elapsed = 0.0f32;
+        let mut pulse_times = Vec::new();
+        let mut pulse_yaws = Vec::new();
+        let mut total_detonations = 0usize;
+        let mut total_pulse_records = 0usize;
+        let mut total_splash_hits = 0usize;
+        for _ in 0..160 {
+            elapsed += dt;
+            let rep = pool.step_with_signals_for_pawns(dt, &pawns, Some(owner_pawn), |_, _| None);
+            total_detonations += rep.detonations.len();
+            total_pulse_records += rep.bouncing_betty_pulses.len();
+            total_splash_hits += rep.splash_hits.len();
+            for sig in &rep.signals {
+                if let GrenadeSignal::BouncingBettyPulse {
+                    center_uu,
+                    radius_uu,
+                    element,
+                    damage,
+                    spin_yaw_rad,
+                } = *sig
+                {
+                    assert!((center_uu[2] - (pre_pop_z + 48.0)).abs() < 1e-3);
+                    assert!((radius_uu - 360.0).abs() < 1e-3);
+                    assert_eq!(element, DamageElement::Corrosive);
+                    assert!((damage - 180.0).abs() < 1e-3);
+                    assert!((0.0..std::f32::consts::TAU).contains(&spin_yaw_rad));
+                    pulse_times.push(elapsed);
+                    pulse_yaws.push(spin_yaw_rad);
+                }
+            }
+            for rec in &rep.bouncing_betty_pulses {
+                assert_eq!(rec.element, DamageElement::Corrosive);
+                assert_eq!(rec.target_hits.len(), 1, "only near_enemy is in range (owner excluded)");
+                assert_eq!(rec.target_hits[0].target_index, 1);
+                assert!((rec.target_hits[0].damage - 180.0).abs() < 1e-3);
+                assert!(rec.target_hits[0].momentum_uu_s[0] > 500.0, "radial momentum pushes +X");
+            }
+            for sh in &rep.splash_hits {
+                assert_eq!(sh.target, near_enemy);
+                assert_eq!(sh.element, DamageElement::Corrosive);
+                assert!((sh.damage - 180.0).abs() < 1e-3);
+                assert!(sh.momentum[0] > 500.0);
+                assert!(sh.status.is_some());
+            }
+        }
+        assert_eq!(pulse_times.len(), 6, "Bouncing Betty must emit exactly 6 radial pulses");
+        assert_eq!(total_detonations, 6);
+        assert_eq!(total_pulse_records, 6);
+        assert_eq!(total_splash_hits, 6);
+        assert!(pool.is_empty(), "Bouncing Betty must despawn cleanly after final pulse");
+        for i in 0..6 {
+            let expected_t = (i as f32 + 1.0) * GRENADE_BOUNCING_BETTY_PULSE_INTERVAL_S;
+            assert!(
+                (pulse_times[i] - expected_t).abs() <= dt + 1e-3,
+                "pulse {i} fired at {} instead of ~{expected_t}",
+                pulse_times[i]
+            );
+        }
+        // All 6 pulses occur at distinct spin yaw orientations.
+        for i in 0..pulse_yaws.len() {
+            for j in (i + 1)..pulse_yaws.len() {
+                assert!(
+                    (pulse_yaws[i] - pulse_yaws[j]).abs() > 0.05,
+                    "pulses {i} and {j} should have distinct spin yaws"
+                );
+            }
+        }
+
+        // Ceiling clamp during pop + coarse single dt=3.0 step emits all 6 pulses and despawns cleanly.
+        let mut coarse_pool = GrenadePool::new();
+        spec.base.fuse_time_s = 0.2;
+        coarse_pool.throw_archetype_with_trace([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], spec, |_, _| {
+            Some(([100.0, 0.0, 10.0], [0.0, 0.0, 1.0]))
+        });
+        let ceiling_z = 34.0;
+        let coarse_rep = coarse_pool.step_with_signals(3.0, &[], |from, to| {
+            if to[2] > ceiling_z && from[2] < ceiling_z {
+                Some(([from[0], from[1], ceiling_z], [0.0, 0.0, -1.0]))
+            } else {
+                None
+            }
+        });
+        assert_eq!(coarse_rep.bouncing_betty_pulses.len(), 6);
+        assert!(coarse_rep.bouncing_betty_pulses[0].center_uu[2] <= ceiling_z);
+        assert!(coarse_pool.is_empty());
+
+        // Sanitization clamps invalid BouncingBetty fields cleanly.
+        let dirty = GrenadePayload::BouncingBetty {
+            pulse_count: 0,
+            pulse_interval_s: f32::NAN,
+            pop_height_uu: -10.0,
+            pulse_radius_uu: f32::INFINITY,
+            pulse_momentum_uu_s: f32::NAN,
+        }
+        .sanitized();
+        assert_eq!(
+            dirty,
+            GrenadePayload::BouncingBetty {
+                pulse_count: 1,
+                pulse_interval_s: GRENADE_BOUNCING_BETTY_PULSE_INTERVAL_S,
+                pop_height_uu: GRENADE_BOUNCING_BETTY_POP_HEIGHT_UU,
+                pulse_radius_uu: GRENADE_BOUNCING_BETTY_DEFAULT_RADIUS_UU,
+                pulse_momentum_uu_s: GRENADE_BOUNCING_BETTY_DEFAULT_MOMENTUM_UU_S,
+            }
+        );
+    }
+
+    #[test]
+    fn grenade_archetype_from_mod_name_or_hint_classifies_all_archetypes_and_deliveries() {
+        // Bouncing Betty variants (never aliased to MIRV!).
+        for name in [
+            "Bouncing Betty",
+            "Lobbed Bouncing Bonny",
+            "Longbow Bouncing",
+            "Grenade_BouncingBetty",
+            "Betty",
+            "BONNY",
+        ] {
+            assert_eq!(
+                GrenadeArchetype::from_mod_name_or_hint(name),
+                GrenadeArchetype::BouncingBetty,
+                "failed to classify {name} as BouncingBetty"
+            );
+        }
+
+        // Singularity / Quasar.
+        for name in ["Lobbed Singularity", "Longbow Quasar", "Homing Singularity"] {
+            assert_eq!(
+                GrenadeArchetype::from_mod_name_or_hint(name),
+                GrenadeArchetype::Singularity,
+                "failed to classify {name} as Singularity"
+            );
+        }
+
+        // Transfusion / Leech.
+        for name in ["Homing Transfusion", "Sticky Homing Leech", "Lobbed Leech"] {
+            assert_eq!(
+                GrenadeArchetype::from_mod_name_or_hint(name),
+                GrenadeArchetype::Transfusion,
+                "failed to classify {name} as Transfusion"
+            );
+        }
+
+        // MIRV / Bonus Package / Cluster.
+        for name in ["Lobbed MIRV", "Homing Bonus Package", "Cluster Grenade", "Payload_Bonus_Package"] {
+            assert_eq!(
+                GrenadeArchetype::from_mod_name_or_hint(name),
+                GrenadeArchetype::Mirv,
+                "failed to classify {name} as Mirv"
+            );
+        }
+
+        // Nova / AoE / Tesla / Cloud / Storm Front.
+        for name in [
+            "Fire Nova",
+            "AoE Grenade",
+            "Area of Effect",
+            "Lobbed Tesla",
+            "Corrosive Cloud",
+            "Longbow Storm Front",
+            "GD_GrenadeMods.Payload.Payload_AreaEffect",
+        ] {
+            assert_eq!(
+                GrenadeArchetype::from_mod_name_or_hint(name),
+                GrenadeArchetype::AreaOfEffect,
+                "failed to classify {name} as AreaOfEffect"
+            );
+            assert_eq!(GrenadeArchetype::from_mod_name_or_hint(name), GrenadeArchetype::NOVA);
+        }
+
+        // Default -> Standard.
+        for name in ["", "   ", "Standard Frag", "Rubberized Explosive", "Lobbed Grenade"] {
+            assert_eq!(
+                GrenadeArchetype::from_mod_name_or_hint(name),
+                GrenadeArchetype::Standard,
+                "failed to classify {name} as Standard"
+            );
+        }
+
+        // Delivery parsing never aliases Bouncing Betty to Mirv.
+        assert_eq!(GrenadeDelivery::from_mod_name_or_hint("Bouncing Betty"), GrenadeDelivery::Lobbed);
+        assert_eq!(GrenadeDelivery::from_mod_name_or_hint("Longbow Bouncing Betty"), GrenadeDelivery::Longbow);
+        assert_eq!(GrenadeDelivery::from_mod_name_or_hint("Homing Transfusion"), GrenadeDelivery::Homing);
+        assert_eq!(GrenadeDelivery::from_mod_name_or_hint("Rubberized Quasar"), GrenadeDelivery::Rubberized);
+
+        // `from_mod_name_and_spec` clears legacy Mirv delivery aliasing on Bouncing Betty and maps Storm Front to Shock Nova.
+        let mut legacy_betty = GrenadeSpec::default();
+        legacy_betty.delivery = GrenadeDelivery::Mirv;
+        let built_betty = GrenadeArchetypeSpec::from_mod_name_and_spec("Bouncing Betty", legacy_betty);
+        assert_eq!(built_betty.base.delivery, GrenadeDelivery::Lobbed);
+        assert!(matches!(built_betty.payload, GrenadePayload::BouncingBetty { .. }));
+
+        let storm = GrenadeArchetypeSpec::from_mod_name_and_spec("Longbow Storm Front", GrenadeSpec::default());
+        assert_eq!(storm.base.delivery, GrenadeDelivery::Longbow);
+        assert_eq!(storm.base.element, VfxElement::Shock);
+        assert!(matches!(
+            storm.payload,
+            GrenadePayload::ElementalNova { element: DamageElement::Shock, .. }
+        ));
+
+        // `throw_mod_with_trace` spawns the classified archetype end to end.
+        let mut pool = GrenadePool::new();
+        pool.throw_mod_with_trace(
+            [0.0, 0.0, 50.0],
+            [1.0, 0.0, 0.0],
+            "Longbow Bouncing Bonny",
+            GrenadeSpec::default(),
+            |_, _| Some(([300.0, 0.0, 50.0], [-1.0, 0.0, 0.0])),
+        )
+        .expect("mod grenade thrown");
+        assert_eq!(pool.active()[0].archetype(), GrenadeArchetype::BouncingBetty);
+        assert_eq!(pool.active()[0].spec.delivery, GrenadeDelivery::Longbow);
+    }
+
+    #[test]
+    fn step_with_signals_emits_singularity_065s_lead_transfusion_trail_and_nova_burst() {
+        // 1. Default Singularity emits `GrenadeSignal::SingularityPull` ~0.65 s before detonation.
+        assert!((GRENADE_SINGULARITY_DEFAULT_LEAD_S - 0.65).abs() < 1e-6);
+        let mut pool = GrenadePool::new().with_floor_z(0.0);
+        let mut sing = GrenadeArchetypeSpec::default()
+            .with_delivery(GrenadeDelivery::Longbow)
+            .with_payload(GrenadePayload::singularity_default());
+        sing.base.fuse_time_s = 1.5;
+        pool.throw_archetype_with_trace([0.0, 0.0, 80.0], [1.0, 0.0, 0.0], sing, |_, _| {
+            Some(([302.0, 0.0, 80.0], [-1.0, 0.0, 0.0]))
+        })
+        .expect("singularity thrown");
+
+        let enemies = [[450.0, 0.0, 80.0]];
+        // After 0.80 s -> 0.70 s remaining (> 0.65 s lead): no pull signal yet.
+        let s1 = pool.step_with_signals(0.80, &enemies, |_, _| None);
+        assert!(s1.signals.is_empty());
+        assert!(s1.detonations.is_empty());
+
+        // Next 0.10 s -> 0.60 s remaining (<= 0.65 s lead): emits `SingularityPull` before detonation!
+        let s2 = pool.step_with_signals(0.10, &enemies, |_, _| None);
+        assert!(s2.detonations.is_empty(), "SingularityPull must fire ~0.65 s before blast");
+        assert_eq!(s2.signals.len(), 1);
+        match s2.signals[0] {
+            GrenadeSignal::SingularityPull {
+                center_uu,
+                radius_uu,
+                pull_strength,
+            } => {
+                assert!((center_uu[0] - 300.0).abs() < 1e-2);
+                assert!((radius_uu - GRENADE_SINGULARITY_DEFAULT_RADIUS_UU).abs() < 1e-3);
+                assert!((pull_strength - GRENADE_SINGULARITY_DEFAULT_IMPULSE_UU_S).abs() < 1e-3);
+            }
+            other => panic!("expected SingularityPull signal, got {other:?}"),
+        }
+
+        // Remaining 0.65 s -> detonation occurs cleanly with no duplicate pull signal.
+        let s3 = pool.step_with_signals(0.65, &enemies, |_, _| None);
+        assert_eq!(s3.detonations.len(), 1);
+        assert!(s3.signals.is_empty());
+
+        // 2. Transfusion emits `GrenadeSignal::TransfusionTrail` with total heal and child_count.
+        let mut trans = GrenadeArchetypeSpec::default()
+            .with_delivery(GrenadeDelivery::Longbow)
+            .with_payload(GrenadePayload::Transfusion {
+                orb_count: 5,
+                heal_per_orb: 40.0,
+            });
+        trans.base.fuse_time_s = 0.2;
+        pool.throw_archetype_with_trace([0.0, 0.0, 60.0], [1.0, 0.0, 0.0], trans, |_, _| {
+            Some(([202.0, 0.0, 60.0], [-1.0, 0.0, 0.0]))
+        })
+        .expect("transfusion thrown");
+        let rt = pool.step_with_signals(0.25, &enemies, |_, _| None);
+        assert_eq!(rt.detonations.len(), 1);
+        assert_eq!(rt.signals.len(), 1);
+        assert_eq!(
+            rt.signals[0],
+            GrenadeSignal::TransfusionTrail {
+                origin_uu: [200.0, 0.0, 60.0],
+                heal_amount: 200.0,
+                child_count: 5,
+            }
+        );
+
+        // 3. ElementalNova emits `GrenadeSignal::NovaBurst`.
+        let mut nova = GrenadeArchetypeSpec::default()
+            .with_delivery(GrenadeDelivery::Longbow)
+            .with_payload(GrenadePayload::ElementalNova {
+                element: DamageElement::Shock,
+                nova_radius_uu: 480.0,
+                status_dps: 70.0,
+                status_duration_s: 2.0,
+            });
+        nova.base.damage = 310.0;
+        nova.base.fuse_time_s = 0.15;
+        pool.throw_archetype_with_trace([0.0, 0.0, 60.0], [1.0, 0.0, 0.0], nova, |_, _| {
+            Some(([152.0, 0.0, 60.0], [-1.0, 0.0, 0.0]))
+        })
+        .expect("nova thrown");
+        let rn = pool.step_with_signals(0.20, &[], |_, _| None);
+        assert_eq!(rn.detonations.len(), 1);
+        assert_eq!(rn.signals.len(), 1);
+        assert_eq!(
+            rn.signals[0],
+            GrenadeSignal::NovaBurst {
+                center_uu: [150.0, 0.0, 60.0],
+                radius_uu: 480.0,
+                element: DamageElement::Shock,
+                damage: 310.0,
+            }
+        );
+    }
+
+    #[test]
+    fn active_grenade_visuals_reports_tumbling_orientation_archetype_and_spinning_betty() {
+        let mut pool = GrenadePool::new().with_floor_z(-1000.0);
+
+        // 1. Lobbed Standard grenade tumbles through air.
+        let std_id = pool
+            .throw_grenade([0.0, 0.0, 120.0], [1.0, 0.5, 0.0], GrenadeSpec::default())
+            .expect("standard thrown");
+
+        // 2. Longbow Bouncing Betty deploys upright and spins.
+        let mut betty_spec = GrenadeArchetypeSpec::default()
+            .with_delivery(GrenadeDelivery::Longbow)
+            .with_payload(GrenadePayload::bouncing_betty_default());
+        betty_spec.base.fuse_time_s = 0.1;
+        let betty_id = pool
+            .throw_archetype_with_trace([0.0, 0.0, 50.0], [1.0, 0.0, 0.0], betty_spec, |_, _| {
+                Some(([250.0, 0.0, 50.0], [-1.0, 0.0, 0.0]))
+            })
+            .expect("betty thrown");
+
+        // 3. Legacy `GrenadeDelivery::Mirv` reports `GrenadeArchetype::Mirv`.
+        let mut mirv_spec = GrenadeSpec::default();
+        mirv_spec.delivery = GrenadeDelivery::Mirv;
+        mirv_spec.fuse_time_s = 2.0;
+        let mirv_id = pool
+            .throw_grenade([0.0, 0.0, 120.0], [0.0, 1.0, 0.0], mirv_spec)
+            .expect("mirv thrown");
+
+        let v0 = pool.active_grenade_visuals();
+        assert_eq!(v0.len(), 3);
+        let std_v0 = v0.iter().find(|v| v.id == std_id).unwrap();
+        assert_eq!(std_v0.archetype, GrenadeArchetype::Standard);
+        assert!(!std_v0.is_spinning_betty);
+        let mirv_v0 = v0.iter().find(|v| v.id == mirv_id).unwrap();
+        assert_eq!(mirv_v0.archetype, GrenadeArchetype::Mirv);
+
+        // Step 0.15 s -> Standard tumbles, Bouncing Betty pops upright and starts spinning.
+        let _ = pool.step_with_signals(0.15, &[], |_, _| None);
+        let v1 = pool.active_grenade_visuals();
+        let std_v1 = v1.iter().find(|v| v.id == std_id).unwrap();
+        assert!(std_v1.orientation_rad[0] > 0.1, "flying grenade must tumble in pitch");
+        assert!(std_v1.orientation_rad[2] > 0.1, "flying grenade must tumble in roll");
+        assert!(std_v1.age_s >= 0.14);
+
+        let betty_v1 = v1.iter().find(|v| v.id == betty_id).unwrap();
+        assert_eq!(betty_v1.archetype, GrenadeArchetype::BouncingBetty);
+        assert!(betty_v1.is_spinning_betty);
+        assert_eq!(betty_v1.orientation_rad[0], 0.0);
+        assert_eq!(betty_v1.orientation_rad[2], 0.0);
+        assert!((betty_v1.pos_uu[2] - 98.0).abs() < 1e-2, "betty should sit at 50 + 48 = 98 uu");
+
+        // Another 0.05 s -> spinning Betty yaw advances cleanly.
+        let _ = pool.step_with_signals(0.05, &[], |_, _| None);
+        let v2 = pool.active_grenade_visuals();
+        let betty_v2 = v2.iter().find(|v| v.id == betty_id).unwrap();
+        assert!(betty_v2.is_spinning_betty);
+        assert!(
+            (betty_v2.orientation_rad[1] - betty_v1.orientation_rad[1]).abs() > 0.2,
+            "spinning Bouncing Betty yaw must advance each tick"
+        );
+    }
+
+    #[test]
+    fn anatomical_crit_spheres_hit_detection_and_head_zone_fallback() {
+        let refs = synth_obj_refs(3);
+        let (loader_pawn, bullymong_pawn, bandit_pawn) = (refs[0], refs[1], refs[2]);
+        let empty = CollisionWorld::new(Vec::new());
+
+        // 1. Loader with interior central red eye + two protruding shoulder joint weakpoints.
+        let loader = PawnCritTarget::from_target(
+            PawnTarget::cylinder(loader_pawn, [500.0, 0.0, 50.0], 34.0, 80.0)
+                .with_head_zone(0.25, Some("Eye".to_string())),
+        )
+        .with_crit_spheres(vec![
+            ([500.0, 0.0, 60.0], 12.0),   // central eye (interior to cylinder)
+            ([500.0, 44.0, 95.0], 12.0),  // left shoulder joint (protrudes past r=34)
+            ([500.0, -44.0, 95.0], 12.0), // right shoulder joint (protrudes past r=34)
+        ]);
+        let loader_targets = [loader.clone()];
+
+        // Center eye shot -> CRIT even though outer cylinder surface is at x = 466.
+        let eye_hit = trace_against_targets(
+            &empty,
+            &loader_targets,
+            [0.0, 0.0, 60.0],
+            [1.0, 0.0, 0.0],
+            1000.0,
+            0.0,
+            None,
+        );
+        match eye_hit {
+            Some(TraceTarget::Pawn(ph)) => {
+                assert_eq!(ph.pawn, loader_pawn);
+                assert!(ph.is_crit, "Loader eye crit sphere must register crit");
+                assert_eq!(ph.bone_name.as_deref(), Some("Eye"));
+                assert!((ph.distance - 488.0).abs() < 1e-3);
+            }
+            other => panic!("expected Loader eye crit hit, got {other:?}"),
+        }
+
+        // Protruding shoulder joint shot at y=44 (outside cylinder radius 34) -> CRIT!
+        let shoulder_hit = trace_against_targets(
+            &empty,
+            &loader_targets,
+            [0.0, 44.0, 95.0],
+            [1.0, 0.0, 0.0],
+            1000.0,
+            0.0,
+            None,
+        );
+        match shoulder_hit {
+            Some(TraceTarget::Pawn(ph)) => {
+                assert_eq!(ph.pawn, loader_pawn);
+                assert!(ph.is_crit, "Loader shoulder joint crit sphere must register crit");
+            }
+            other => panic!("expected Loader shoulder crit hit, got {other:?}"),
+        }
+
+        // Top-of-chassis shot at z=120 (inside old top-25% head_zone_fraction, but outside all crit_spheres) -> body hit (NOT crit!).
+        let chassis_hit = trace_against_targets(
+            &empty,
+            &loader_targets,
+            [0.0, 0.0, 120.0],
+            [1.0, 0.0, 0.0],
+            1000.0,
+            0.0,
+            None,
+        );
+        match chassis_hit {
+            Some(TraceTarget::Pawn(ph)) => {
+                assert_eq!(ph.pawn, loader_pawn);
+                assert!(!ph.is_crit, "chassis outside anatomical crit_spheres must not crit");
+                assert!(ph.bone_name.is_none());
+            }
+            other => panic!("expected Loader chassis body hit, got {other:?}"),
+        }
+
+        // Wall brush in front of Loader eye blocks the crit sphere cleanly.
+        let walled = CollisionWorld::new(vec![wall_brush_at_x(300.0, 1)]);
+        let blocked = trace_against_targets(
+            &walled,
+            &loader_targets,
+            [0.0, 0.0, 60.0],
+            [1.0, 0.0, 0.0],
+            1000.0,
+            0.0,
+            None,
+        );
+        assert!(matches!(blocked, Some(TraceTarget::World(_))), "wall must occlude crit sphere");
+
+        // 2. Flying `LightBullet` projectile hitting Bullymong face sphere via `ProjectileWorld::spawn_shot_with_crit` + `step_with_crit`.
+        let bullymong = PawnCritTarget::from_target(
+            PawnTarget::cylinder(bullymong_pawn, [400.0, 0.0, 60.0], 38.0, 75.0)
+                .with_head_zone(0.25, Some("Face".to_string())),
+        )
+        .with_crit_spheres(vec![([368.0, 0.0, 82.0], 16.0)]);
+        let bully_targets = [bullymong];
+
+        let mut pw = ProjectileWorld::new();
+        let mut rng = GameRng::from_world_seed(11, ParityMode::Off);
+        let mut pat = 0;
+        let mut prof = WeaponFiringProfile::default_hitscan();
+        prof.fire_kind = WeaponFireKind::LightBullet;
+        prof.speed_uu_s = 12_000.0;
+
+        pw.spawn_shot_with_crit(
+            &prof,
+            [0.0, 0.0, 82.0],
+            Rotator::default(),
+            1,
+            0.0,
+            100.0,
+            None,
+            &mut pat,
+            &mut rng,
+            &empty,
+            &bully_targets,
+        );
+        let step_face = pw.step_with_crit(0.05, &empty, &bully_targets, &mut rng);
+        assert_eq!(step_face.direct_hits.len(), 1);
+        assert!(step_face.direct_hits[0].is_crit, "flying bullet hitting Bullymong face must crit");
+        assert_eq!(step_face.direct_hits[0].bone_name.as_deref(), Some("Face"));
+
+        // Lower torso flying bullet misses face sphere -> body hit, non-crit.
+        pw.spawn_shot_with_crit(
+            &prof,
+            [0.0, 0.0, 30.0],
+            Rotator::default(),
+            1,
+            0.0,
+            100.0,
+            None,
+            &mut pat,
+            &mut rng,
+            &empty,
+            &bully_targets,
+        );
+        let step_torso = pw.step_with_crit(0.05, &empty, &bully_targets, &mut rng);
+        assert_eq!(step_torso.direct_hits.len(), 1);
+        assert!(!step_torso.direct_hits[0].is_crit, "torso hit below Bullymong face must not crit");
+
+        // 3. Empty `crit_spheres` falls back cleanly to `head_zone_fraction` (top 25% crits, mid-torso does not).
+        let bandit = PawnCritTarget::from_target(PawnTarget::cylinder(bandit_pawn, [300.0, 0.0, 50.0], 24.0, 80.0));
+        assert!(bandit.crit_spheres.is_empty());
+        let bandit_targets = [bandit];
+
+        let bandit_head = trace_against_targets(
+            &empty,
+            &bandit_targets,
+            [0.0, 0.0, 120.0],
+            [1.0, 0.0, 0.0],
+            1000.0,
+            0.0,
+            None,
+        );
+        assert!(matches!(bandit_head, Some(TraceTarget::Pawn(ph)) if ph.is_crit));
+
+        let bandit_chest = trace_against_targets(
+            &empty,
+            &bandit_targets,
+            [0.0, 0.0, 50.0],
+            [1.0, 0.0, 0.0],
+            1000.0,
+            0.0,
+            None,
+        );
+        assert!(matches!(bandit_chest, Some(TraceTarget::Pawn(ph)) if !ph.is_crit));
+
+        // 4. NaN / non-positive radius spheres are safely ignored without false crits or NaN hits.
+        assert!(
+            ray_intersect_crit_spheres(
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                1000.0,
+                &[([f32::NAN, 0.0, 0.0], 20.0), ([100.0, 0.0, 0.0], -5.0), ([100.0, 0.0, 0.0], 0.0)],
+                0.0,
+            )
+            .is_none()
+        );
     }
 }

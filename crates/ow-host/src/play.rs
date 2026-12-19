@@ -4043,21 +4043,33 @@ impl PlayWorld {
         }
         .sanitized();
 
+        let mod_hint = self
+            .inventory
+            .equipped_gear[GearSlotKind::GrenadeMod.index()]
+            .as_ref()
+            .map(|item| format!("{} {}", item.title, g.delivery_tag))
+            .unwrap_or_else(|| g.delivery_tag.clone());
         const RAY_SHAPE: Shape = Shape::Cylinder { radius: 4.0, half_height: 4.0 };
         let world = &self.world;
-        let thrown = self.grenade_pool.throw_grenade_with_trace(origin, dir, spec, |from, to| {
-            let start = [f64::from(from[0]), f64::from(from[1]), f64::from(from[2])];
-            let end = [f64::from(to[0]), f64::from(to[1]), f64::from(to[2])];
-            let tr = world.trace(&RAY_SHAPE, start, end);
-            if tr.blocked() && !tr.start_solid {
-                Some((
-                    [tr.end[0] as f32, tr.end[1] as f32, tr.end[2] as f32],
-                    [tr.normal[0] as f32, tr.normal[1] as f32, tr.normal[2] as f32],
-                ))
-            } else {
-                None
-            }
-        });
+        let thrown = self.grenade_pool.throw_mod_with_trace(
+            origin,
+            dir,
+            &mod_hint,
+            spec,
+            |from, to| {
+                let start = [f64::from(from[0]), f64::from(from[1]), f64::from(from[2])];
+                let end = [f64::from(to[0]), f64::from(to[1]), f64::from(to[2])];
+                let tr = world.trace(&RAY_SHAPE, start, end);
+                if tr.blocked() && !tr.start_solid {
+                    Some((
+                        [tr.end[0] as f32, tr.end[1] as f32, tr.end[2] as f32],
+                        [tr.normal[0] as f32, tr.normal[1] as f32, tr.normal[2] as f32],
+                    ))
+                } else {
+                    None
+                }
+            },
+        );
         if thrown.is_some() {
             self.grenade_count = self.grenade_count.saturating_sub(1);
             self.grenade_throw_timer_s = GRENADE_THROW_ANIM_DURATION_S;
@@ -4099,19 +4111,22 @@ impl PlayWorld {
         }
         const RAY_SHAPE: Shape = Shape::Cylinder { radius: 4.0, half_height: 4.0 };
         let world = &self.world;
-        let detonations = self.grenade_pool.step(dt, &enemy_positions, |from, to| {
-            let start = [f64::from(from[0]), f64::from(from[1]), f64::from(from[2])];
-            let end = [f64::from(to[0]), f64::from(to[1]), f64::from(to[2])];
-            let tr = world.trace(&RAY_SHAPE, start, end);
-            if tr.blocked() && !tr.start_solid {
-                Some((
-                    [tr.end[0] as f32, tr.end[1] as f32, tr.end[2] as f32],
-                    [tr.normal[0] as f32, tr.normal[1] as f32, tr.normal[2] as f32],
-                ))
-            } else {
-                None
-            }
-        });
+        let report = self
+            .grenade_pool
+            .step_with_signals(dt, &enemy_positions, |from, to| {
+                let start = [f64::from(from[0]), f64::from(from[1]), f64::from(from[2])];
+                let end = [f64::from(to[0]), f64::from(to[1]), f64::from(to[2])];
+                let tr = world.trace(&RAY_SHAPE, start, end);
+                if tr.blocked() && !tr.start_solid {
+                    Some((
+                        [tr.end[0] as f32, tr.end[1] as f32, tr.end[2] as f32],
+                        [tr.normal[0] as f32, tr.normal[1] as f32, tr.normal[2] as f32],
+                    ))
+                } else {
+                    None
+                }
+            });
+        let detonations = report.detonations;
         let next_bounces: u32 = self
             .grenade_pool
             .active()
@@ -4213,6 +4228,44 @@ impl PlayWorld {
                         Some(loc),
                     );
                 }
+            }
+        }
+        // Handle WB-3 grenade mod archetype signals: Bouncing Betty pop cue, Singularity pull VFX,
+        // and Transfusion heal orbs (`report.detonations` above already handles pulse/nova AoE
+        // damage and primary burst VFX without double-applying; UNVERIFIED host stand-in).
+        for _pulse in &report.bouncing_betty_pulses {
+            self.push_audio_cue(PlayAudioCue::GrenadeBounce);
+        }
+        for pull in &report.singularity_pulls {
+            let pulled_positions: Vec<[f32; 3]> = pull
+                .target_impulses
+                .iter()
+                .filter_map(|imp| enemy_positions.get(imp.target_index).copied())
+                .collect();
+            self.pending_maya_vfx.push(MayaVfxEvent::ConvergePull {
+                center: pull.origin,
+                pull_radius_uu: pull.pull_radius_uu,
+                pulled_positions,
+            });
+        }
+        let player_eye = self.mover.eye();
+        let player_pos_f32 = [player_eye[0] as f32, player_eye[1] as f32, player_eye[2] as f32];
+        for trans in &report.transfusion_spawns {
+            let r_sq = trans.blast_radius_uu.max(1.0) * trans.blast_radius_uu.max(1.0);
+            let hit_enemy = enemy_positions.iter().any(|p| {
+                let dx = p[0] - trans.origin[0];
+                let dy = p[1] - trans.origin[1];
+                let dz = p[2] - trans.origin[2];
+                dx * dx + dy * dy + dz * dz <= r_sq
+            });
+            if hit_enemy {
+                let heal = trans.heal_per_orb.max(0.0) * f32::from(trans.orb_count.max(1));
+                self.heal_host_player(heal);
+                self.pending_maya_vfx.push(MayaVfxEvent::SweetReleaseOrbs {
+                    origin: trans.origin,
+                    target: player_pos_f32,
+                    orb_count: usize::from(trans.orb_count.max(1)),
+                });
             }
         }
     }

@@ -266,6 +266,35 @@ pub fn arms_origin_offset_for_weapon(
     ]
 }
 
+/// Camera-space forward (`+X`) pull in uu at mid-reload (`reload_frac == 0.5`) so Maya's left mag-swap hand
+/// and tilted weapon stay framed inside the viewport during [`ArmsAction::Reload`]
+/// (**UNVERIFIED** host framing calibration).
+pub const RELOAD_FRAMING_LIFT_FORWARD_UU: f32 = 2.0;
+
+/// Camera-space upward (`+Z`) lift in uu at mid-reload (`reload_frac == 0.5`) so Maya's left mag-swap hand
+/// does not dip below the bottom screen edge during [`ArmsAction::Reload`]
+/// (**UNVERIFIED** host framing calibration).
+pub const RELOAD_FRAMING_LIFT_UP_UU: f32 = 4.8;
+
+/// Computes the smooth camera-space framing lift `[dx_fwd, dy_right, dz_up]` uu applied ONLY while
+/// [`ArmsAction::Reload`] is active (`sin(pi * reload_frac)` envelope: exact `[0.0; 3]` at `0.0`, `1.0`,
+/// out-of-range, and non-finite inputs, peaking mid-reload at `[+2.0, 0.0, +4.8]` uu;
+/// **UNVERIFIED** host framing calibration).
+pub fn reload_framing_lift_offset(reload_frac: f32) -> [f32; 3] {
+    if !reload_frac.is_finite() || reload_frac <= 0.0 || reload_frac >= 1.0 {
+        return [0.0; 3];
+    }
+    let env = ow_core::num::sin_f64(std::f64::consts::PI * f64::from(reload_frac)).clamp(0.0, 1.0);
+    if !(env.is_finite() && env > 1e-6) {
+        return [0.0; 3];
+    }
+    [
+        (f64::from(RELOAD_FRAMING_LIFT_FORWARD_UU) * env) as f32,
+        0.0,
+        (f64::from(RELOAD_FRAMING_LIFT_UP_UU) * env) as f32,
+    ]
+}
+
 /// Full cooked `SkeletalMeshSocket` transform (bone name, relative translation, relative rotation, and relative
 /// scale) used to attach a first-person weapon mesh to Maya's arms skeleton
 /// (`Char_Siren.Hands_Siren.SkeletalMeshSocket_0` `"Weapon"` on `R_Weapon_Bone`; **UNVERIFIED** in the running game).
@@ -1930,6 +1959,36 @@ impl Arms {
         }
     }
 
+    /// Returns `(active_action, elapsed_sec, duration_sec)` for the currently playing first-person arms action
+    /// (`(ArmsAction::Idle, 0.0, 0.0)` when idle or when unarmed suppresses weapon actions), so
+    /// [`crate::viewmodel::LoadoutVisuals::sync_action_animation`] can sample synchronized cooked weapon bone
+    /// clips in lockstep with Maya's arms.
+    pub fn active_action_anim_state(&self) -> (ArmsAction, f64, f64) {
+        if self.active_action == ArmsAction::Idle
+            || (self.unarmed && matches!(self.active_action, ArmsAction::Fire | ArmsAction::Reload))
+        {
+            return (ArmsAction::Idle, 0.0, 0.0);
+        }
+        let (elapsed, duration) = if self.native_clips.is_some() {
+            (self.native_action_elapsed, self.native_action_duration)
+        } else if self.procedural {
+            (self.proc_action_elapsed, self.proc_action_duration)
+        } else {
+            (self.tree_action_elapsed, self.tree_action_duration)
+        };
+        let clean_elapsed = if elapsed.is_finite() && elapsed >= 0.0 {
+            elapsed
+        } else {
+            0.0
+        };
+        let clean_duration = if duration.is_finite() && duration > 0.0 {
+            duration
+        } else {
+            0.0
+        };
+        (self.active_action, clean_elapsed, clean_duration)
+    }
+
     /// Returns Maya's active first-person Phaselock hand-FX & tattoo-glow presentation state while
     /// [`ArmsAction::PhaselockCast`] or [`ArmsAction::PhaselockMiss`] is playing, or `None` otherwise
     /// (`docs/verification/NATIVE_PHASELOCK_PRESENTATION.md` section 3, **UNVERIFIED** live).
@@ -2992,9 +3051,21 @@ impl ArmsLayer {
         )
     }
 
+    /// Smooth camera-space framing lift `[dx_fwd, dy_right, dz_up]` uu applied ONLY while armed and actively
+    /// playing [`ArmsAction::Reload`] (`[0.0; 3]` otherwise; **UNVERIFIED** host framing calibration).
+    pub fn active_reload_framing_lift(&self) -> [f32; 3] {
+        if self.arms.is_unarmed() {
+            return [0.0; 3];
+        }
+        match self.arms.active_reload_progress() {
+            Some(frac) => reload_framing_lift_offset(frac),
+            None => [0.0; 3],
+        }
+    }
+
     /// Combined camera-space `(pos_uu, [pitch, yaw, roll]_rad)` offset applied by [`ArmsLayer::encode`]:
-    /// `origin_offset + self.feel_offset` (NO duplicate undamped `ViewModelSway`; `PlayWorld` owns the single
-    /// ADS-damped sway baked into `feel_offset`).
+    /// `origin_offset + reload_framing_lift + self.feel_offset` (NO duplicate undamped `ViewModelSway`;
+    /// `PlayWorld` owns the single ADS-damped sway baked into `feel_offset`).
     pub fn combined_camera_offset(&self) -> ([f32; 3], [f32; 3]) {
         let origin_offset = if self.arms.has_native_clips() || self.player_view_offset_override.is_some()
         {
@@ -3002,11 +3073,12 @@ impl ArmsLayer {
         } else {
             [0.0; 3]
         };
+        let reload_lift = self.active_reload_framing_lift();
         (
             [
-                origin_offset[0] + self.feel_offset.0[0],
-                origin_offset[1] + self.feel_offset.0[1],
-                origin_offset[2] + self.feel_offset.0[2],
+                origin_offset[0] + reload_lift[0] + self.feel_offset.0[0],
+                origin_offset[1] + reload_lift[1] + self.feel_offset.0[1],
+                origin_offset[2] + reload_lift[2] + self.feel_offset.0[2],
             ],
             self.feel_offset.1,
         )
@@ -3347,6 +3419,12 @@ impl ArmsLayer {
         self.arms.active_action()
     }
 
+    /// Returns `(active_action, elapsed_sec, duration_sec)` for the currently playing first-person arms action
+    /// so `drawer.rs` can forward it directly into [`crate::viewmodel::LoadoutVisuals::sync_action_animation`].
+    pub fn active_action_anim_state(&self) -> (ArmsAction, f64, f64) {
+        self.arms.active_action_anim_state()
+    }
+
     /// Replaces the action-to-slot/clip table on the underlying arms.
     pub fn set_action_map(&mut self, map: ArmsActionMap) {
         self.arms.set_action_map(map);
@@ -3466,24 +3544,30 @@ impl ArmsLayer {
             return None;
         }
 
-        let origin_offset = if self.arms.has_native_clips() || self.player_view_offset_override.is_some()
-        {
-            let mut off = self.effective_arms_origin_offset();
-            let ads = self.arms.ads_blend();
-            if !self.arms.is_unarmed()
-                && ads > 1e-4
-                && self.player_view_offset_override.is_none()
-            {
-                let fam_off = arms_origin_offset(self.arms.weapon_family(), false, None);
-                let inv_ads = 1.0 - ads;
-                for axis in 0..3 {
-                    off[axis] = fam_off[axis] + (off[axis] - fam_off[axis]) * inv_ads;
+        let base_origin_offset =
+            if self.arms.has_native_clips() || self.player_view_offset_override.is_some() {
+                let mut off = self.effective_arms_origin_offset();
+                let ads = self.arms.ads_blend();
+                if !self.arms.is_unarmed()
+                    && ads > 1e-4
+                    && self.player_view_offset_override.is_none()
+                {
+                    let fam_off = arms_origin_offset(self.arms.weapon_family(), false, None);
+                    let inv_ads = 1.0 - ads;
+                    for axis in 0..3 {
+                        off[axis] = fam_off[axis] + (off[axis] - fam_off[axis]) * inv_ads;
+                    }
                 }
-            }
-            off
-        } else {
-            [0.0; 3]
-        };
+                off
+            } else {
+                [0.0; 3]
+            };
+        let reload_lift = self.active_reload_framing_lift();
+        let origin_offset = [
+            base_origin_offset[0] + reload_lift[0],
+            base_origin_offset[1] + reload_lift[1],
+            base_origin_offset[2] + reload_lift[2],
+        ];
 
         let align_aff = self.arms.weapon_alignment_camera_affine(origin_offset);
         let has_origin = origin_offset != [0.0; 3];
@@ -5296,5 +5380,163 @@ mod phaselock_arms_tests {
             wyaw.abs() < 0.05 && wpitch.abs() < 0.05 && wroll.abs() < 0.05,
             "ADS Sight_Walk_F must stay dead-straight: yaw={wyaw:?} pitch={wpitch:?} roll={wroll:?}"
         );
+    }
+
+    #[test]
+    fn reload_framing_lift_peaks_mid_reload_zeros_at_ends_and_is_nan_safe() {
+        assert_eq!(reload_framing_lift_offset(0.0), [0.0; 3]);
+        assert_eq!(reload_framing_lift_offset(1.0), [0.0; 3]);
+        assert_eq!(reload_framing_lift_offset(-0.25), [0.0; 3]);
+        assert_eq!(reload_framing_lift_offset(1.25), [0.0; 3]);
+        assert_eq!(reload_framing_lift_offset(f32::NAN), [0.0; 3]);
+        assert_eq!(reload_framing_lift_offset(f32::INFINITY), [0.0; 3]);
+        assert_eq!(reload_framing_lift_offset(f32::NEG_INFINITY), [0.0; 3]);
+
+        let peak = reload_framing_lift_offset(0.5);
+        assert!(
+            (peak[0] - RELOAD_FRAMING_LIFT_FORWARD_UU).abs() < 1e-5,
+            "peak forward lift must match RELOAD_FRAMING_LIFT_FORWARD_UU, got {:?}",
+            peak
+        );
+        assert_eq!(peak[1], 0.0);
+        assert!(
+            (peak[2] - RELOAD_FRAMING_LIFT_UP_UU).abs() < 1e-5
+                && (3.5..=5.0).contains(&peak[2]),
+            "peak vertical lift must sit in 3.5..=5.0 uu, got {:?}",
+            peak
+        );
+
+        let low = reload_framing_lift_offset(0.2);
+        let high = reload_framing_lift_offset(0.8);
+        assert!(
+            low[2] > 2.0 && high[2] > 2.0 && low[0] > 1.0 && high[0] > 1.0,
+            "reload lift must stay substantial across 0.2..=0.8: low={low:?}, high={high:?}"
+        );
+        assert!(
+            peak[2] > low[2] && peak[2] > high[2],
+            "reload lift must peak mid-reload: peak={peak:?}, low={low:?}, high={high:?}"
+        );
+        assert!(
+            (low[2] - high[2]).abs() < 1e-4 && (low[0] - high[0]).abs() < 1e-4,
+            "sine envelope must be symmetric around 0.5: low={low:?}, high={high:?}"
+        );
+    }
+
+    #[test]
+    fn arms_layer_reload_framing_lift_and_active_action_anim_state_lifecycle() {
+        use ow_core::num::sqrt_f64;
+
+        let id = [0.0f32, 0.0, 0.0, 1.0];
+        let mesh = SkeletalMesh::new(
+            vec![
+                Bone::new("Camera", None, BoneTransform::new(id, [0.0; 3])),
+                Bone::new("L_Hand", Some(0), BoneTransform::new(id, [28.0, -4.0, -14.0])),
+                Bone::new("R_Weapon_Bone", Some(0), BoneTransform::new(id, [34.0, 6.0, -10.0])),
+            ],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let skeleton = Skeleton::new(&mesh).expect("skeleton");
+        let make_const = |name: &str, frames: usize| -> BoundClip {
+            BoundClip::new(
+                name,
+                30.0,
+                frames,
+                vec![
+                    Some(vec![BoneTransform::new(id, [0.0; 3]); frames]),
+                    Some(vec![BoneTransform::new(id, [28.0, -4.0, -14.0]); frames]),
+                    Some(vec![BoneTransform::new(id, [34.0, 6.0, -10.0]); frames]),
+                ],
+            )
+        };
+        let mut by_family = DetMap::new();
+        by_family.insert(
+            WeaponFamily::Pistol,
+            NativeWeaponClips {
+                idle: Some(make_const("Pistol_Idle", 4)),
+                fire: Some(NativeFireClip::Full(make_const("Pistol_Fire", 9))),
+                reload: Some(make_const("Pistol_Reload", 37)),
+                ..NativeWeaponClips::default()
+            },
+        );
+        let arms = Arms::from_native_clips(
+            mesh,
+            skeleton,
+            TreeDef::empty("Syn.WA6"),
+            ClipLibrary::new(),
+            Vec::new(),
+            0,
+            NativeHandsClips {
+                by_family,
+                anim_set_count: 1,
+                sequence_count: 3,
+                ..NativeHandsClips::default()
+            },
+        )
+        .expect("native arms");
+        let mut layer = ArmsLayer::new(arms);
+        let view = ViewPose {
+            eye: [0.0; 3],
+            rotation: Rotator::default(),
+            fly: false,
+        };
+
+        // 1. Idle: zero anim state and zero reload lift.
+        assert_eq!(layer.active_action_anim_state(), (ArmsAction::Idle, 0.0, 0.0));
+        assert_eq!(layer.active_reload_framing_lift(), [0.0; 3]);
+        let idle_pose = layer.arms_mut().advance_steps(1, 1.0 / 60.0).unwrap();
+        let idle_place = layer.compute_placement_for_pose(&idle_pose, &view).unwrap();
+        let idle_l_hand = idle_pose.model[1].then(&idle_place).translation;
+        let idle_weap = idle_pose.model[2].then(&idle_place).translation;
+
+        // 2. Fire: reports Fire elapsed/duration cleanly and applies ZERO reload framing lift.
+        let _ = layer.trigger_action(ArmsAction::Fire).unwrap();
+        let _ = layer.arms_mut().advance_steps(6, 1.0 / 60.0).unwrap();
+        let (act, elapsed, duration) = layer.active_action_anim_state();
+        assert_eq!(act, ArmsAction::Fire);
+        assert!(elapsed > 0.05 && duration > elapsed);
+        assert_eq!(layer.active_reload_framing_lift(), [0.0; 3]);
+
+        // 3. Reload: mid-reload reports (Reload, elapsed, duration) and lifts L_Hand + R_Weapon_Bone rigidly.
+        let _ = layer.trigger_reload_with_duration(1.2).unwrap();
+        assert_eq!(layer.active_reload_framing_lift(), [0.0; 3]);
+        let rel_pose = layer.arms_mut().advance_steps(36, 1.0 / 60.0).unwrap(); // t = 0.6s -> frac = 0.5
+        let (ract, relapsed, rdur) = layer.active_action_anim_state();
+        assert_eq!(ract, ArmsAction::Reload);
+        assert!((relapsed - 0.6).abs() < 1e-3 && (rdur - 1.2).abs() < 1e-3);
+        let lift = layer.active_reload_framing_lift();
+        assert!(
+            (lift[0] - RELOAD_FRAMING_LIFT_FORWARD_UU).abs() < 1e-3
+                && (lift[2] - RELOAD_FRAMING_LIFT_UP_UU).abs() < 1e-3,
+            "mid-reload must apply full reload framing lift, got {lift:?}"
+        );
+        let rel_place = layer.compute_placement_for_pose(&rel_pose, &view).unwrap();
+        let rel_l_hand = rel_pose.model[1].then(&rel_place).translation;
+        let rel_weap = rel_pose.model[2].then(&rel_place).translation;
+        assert!(
+            ((rel_l_hand[2] - idle_l_hand[2]) - f64::from(RELOAD_FRAMING_LIFT_UP_UU)).abs() < 1e-2,
+            "L_Hand must lift upward during mid-reload: idle={idle_l_hand:?} rel={rel_l_hand:?}"
+        );
+        assert!(
+            ((rel_l_hand[0] - idle_l_hand[0]) - f64::from(RELOAD_FRAMING_LIFT_FORWARD_UU)).abs() < 1e-2,
+            "L_Hand must pull forward during mid-reload: idle={idle_l_hand:?} rel={rel_l_hand:?}"
+        );
+        let dist = |a: [f64; 3], b: [f64; 3]| {
+            let dx = a[0] - b[0];
+            let dy = a[1] - b[1];
+            let dz = a[2] - b[2];
+            sqrt_f64(dx * dx + dy * dy + dz * dz)
+        };
+        assert!(
+            (dist(idle_l_hand, idle_weap) - dist(rel_l_hand, rel_weap)).abs() < 1e-5,
+            "reload framing lift must move arms and weapon rigidly with zero detachment"
+        );
+
+        // 4. Reload end: returns cleanly to Idle with zero lift.
+        let _ = layer.arms_mut().advance_steps(45, 1.0 / 60.0).unwrap();
+        assert_eq!(layer.active_action_anim_state(), (ArmsAction::Idle, 0.0, 0.0));
+        assert_eq!(layer.active_reload_framing_lift(), [0.0; 3]);
     }
 }

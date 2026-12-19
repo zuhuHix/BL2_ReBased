@@ -2,12 +2,686 @@
 //! Extracted from `play.rs` without behaviour change (AI-assisted (Antigravity / Gemini 4 Neon)).
 
 use super::*;
+use ow_core::num::pow_f64;
+use ow_save::model::{
+    BADASS_STAT_COUNT, MAX_CARD_TEXT_LINES, MAX_GEAR, MAX_GEAR_STATS, MAX_MARKUP_LEN,
+    MAX_PARTS_PER_ITEM, MAX_STR_LEN, MAX_VECTOR_OVERRIDES, MAX_WEAPONS, SaveGearDetail,
+    SaveGearRecord, SaveGearSlotKind, SaveGearStatRow, SaveItemMark, SaveWeaponDetail,
+    SaveWeaponRecord,
+};
+
+use crate::inventory::{BackpackItem, ItemMark};
+use crate::loadout::GestaltParts;
+use crate::vendor_movie::BlackMarketSduRow;
+use crate::weapon_firing_data::SplashSpec;
+
+/// Canonical Black Market SDU category for each of the 6 gun ammo pool slots in `AMMO_POOL_KEYS`
+/// order (`[Pistol, SMG, AssaultRifle, Shotgun, SniperRifle, Launcher]`; `UNVERIFIED`).
+const AMMO_SDU_KINDS: [BlackMarketSduKind; 6] = [
+    BlackMarketSduKind::Pistol,
+    BlackMarketSduKind::Smg,
+    BlackMarketSduKind::AssaultRifle,
+    BlackMarketSduKind::Shotgun,
+    BlackMarketSduKind::Sniper,
+    BlackMarketSduKind::RocketLauncher,
+];
+
+fn truncate_save_str(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_owned()
+}
+
+const fn item_mark_to_save(mark: ItemMark) -> SaveItemMark {
+    match mark {
+        ItemMark::None => SaveItemMark::None,
+        ItemMark::Favorite => SaveItemMark::Favorite,
+        ItemMark::Junk => SaveItemMark::Junk,
+    }
+}
+
+const fn save_mark_to_item(mark: SaveItemMark) -> ItemMark {
+    match mark {
+        SaveItemMark::None => ItemMark::None,
+        SaveItemMark::Favorite => ItemMark::Favorite,
+        SaveItemMark::Junk => ItemMark::Junk,
+    }
+}
+
+const fn gear_slot_to_save(kind: GearSlotKind) -> SaveGearSlotKind {
+    match kind {
+        GearSlotKind::Shield => SaveGearSlotKind::Shield,
+        GearSlotKind::GrenadeMod => SaveGearSlotKind::GrenadeMod,
+        GearSlotKind::ClassMod => SaveGearSlotKind::ClassMod,
+        GearSlotKind::Relic => SaveGearSlotKind::Relic,
+    }
+}
+
+const fn save_gear_slot_to_host(kind: SaveGearSlotKind) -> GearSlotKind {
+    match kind {
+        SaveGearSlotKind::Shield => GearSlotKind::Shield,
+        SaveGearSlotKind::GrenadeMod => GearSlotKind::GrenadeMod,
+        SaveGearSlotKind::ClassMod => GearSlotKind::ClassMod,
+        SaveGearSlotKind::Relic => GearSlotKind::Relic,
+    }
+}
+
+const fn weapon_family_to_u8(family: WeaponFamily) -> u8 {
+    match family {
+        WeaponFamily::Pistol => 0,
+        WeaponFamily::Smg => 1,
+        WeaponFamily::AssaultRifle => 2,
+        WeaponFamily::Shotgun => 3,
+        WeaponFamily::SniperRifle => 4,
+        WeaponFamily::Launcher => 5,
+    }
+}
+
+fn weapon_family_from_save(raw: u8, def_path: &str, bal_path: &str) -> WeaponFamily {
+    match raw {
+        0 => WeaponFamily::Pistol,
+        1 => WeaponFamily::Smg,
+        2 => WeaponFamily::AssaultRifle,
+        3 => WeaponFamily::Shotgun,
+        4 => WeaponFamily::SniperRifle,
+        5 => WeaponFamily::Launcher,
+        _ => WeaponFamily::try_infer_from_path(def_path)
+            .or_else(|| WeaponFamily::try_infer_from_path(bal_path))
+            .unwrap_or(WeaponFamily::Pistol),
+    }
+}
+
+const fn weapon_fire_kind_to_u8(kind: WeaponFireKind) -> u8 {
+    match kind {
+        WeaponFireKind::InstantHit => 0,
+        WeaponFireKind::LightBullet => 1,
+        WeaponFireKind::RocketProjectile => 2,
+        WeaponFireKind::Beam => 3,
+    }
+}
+
+const fn weapon_fire_kind_from_u8(raw: u8) -> WeaponFireKind {
+    match raw {
+        1 => WeaponFireKind::LightBullet,
+        2 => WeaponFireKind::RocketProjectile,
+        3 => WeaponFireKind::Beam,
+        _ => WeaponFireKind::InstantHit,
+    }
+}
+
+fn finite_f64_or(v: f64, fallback: f64) -> f64 {
+    if v.is_finite() { v } else { fallback }
+}
+
+fn finite_f32_or(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() { v } else { fallback }
+}
+
+fn is_grenade_pool_key(key: &str) -> bool {
+    let norm = key.trim().to_ascii_lowercase();
+    norm == "grenade"
+        || norm == "grenades"
+        || norm == "ammo_grenade"
+        || norm == "ammo_grenades"
+        || norm.contains("grenade")
+}
+
+fn resolve_weapon_ammo_pool(key: &str) -> Option<(usize, WeaponFamily, BlackMarketSduKind)> {
+    if let Some((idx, fam)) = ammo_pool_key_index(key) {
+        return Some((idx, fam, AMMO_SDU_KINDS[idx]));
+    }
+    let norm = key.trim().to_ascii_lowercase();
+    let idx = if norm == "ammo_pistol" || norm.contains("pistol") {
+        0
+    } else if norm == "ammo_smg" || norm.contains("smg") {
+        1
+    } else if norm == "ammo_assaultrifle"
+        || norm == "ammo_assault_rifle"
+        || norm.contains("assault")
+        || norm.contains("combat_rifle")
+    {
+        2
+    } else if norm == "ammo_shotgun" || norm.contains("shotgun") {
+        3
+    } else if norm == "ammo_sniper"
+        || norm == "ammo_sniperrifle"
+        || norm == "ammo_sniper_rifle"
+        || norm.contains("sniper")
+    {
+        4
+    } else if norm == "ammo_launcher"
+        || norm == "ammo_rocket"
+        || norm.contains("rocket")
+        || norm.contains("launcher")
+    {
+        5
+    } else {
+        return None;
+    };
+    Some((idx, WeaponFamily::ALL[idx], AMMO_SDU_KINDS[idx]))
+}
+
+/// Converts a live [`LoadoutSlot`] into a validated [`SaveWeaponRecord`] with full `OWHD` stats,
+/// magazine count, card/elemental metadata, and 3D Gestalt recipe (lane WA-10; **UNVERIFIED** host
+/// stand-in).
+fn loadout_slot_to_save_weapon(
+    slot: &LoadoutSlot,
+    equipped_slot: Option<u8>,
+    mark: ItemMark,
+    live_in_clip: Option<i32>,
+) -> SaveWeaponRecord {
+    let fp = &slot.stats.firing_profile;
+    let in_clip = live_in_clip.or_else(|| slot.gun.ammo().map(|a| a.in_clip));
+    let mut detail = SaveWeaponDetail::default();
+    detail.damage = finite_f64_or(slot.stats.damage, 10.0).max(0.0);
+    detail.fire_interval = finite_f64_or(slot.stats.fire_interval, 0.25).max(1e-4);
+    detail.projectiles = slot.stats.projectiles.filter(|v| v.is_finite() && *v > 0.0);
+    detail.range = slot.stats.range.filter(|v| v.is_finite() && *v > 0.0);
+    detail.automatic_burst_count = slot.stats.automatic_burst_count.max(0);
+    detail.burst_interval = finite_f64_or(slot.stats.burst_interval, 0.0).max(0.0);
+    detail.spread_degrees = finite_f64_or(slot.stats.spread_degrees, 0.0).max(0.0);
+    detail.clip_size = slot.stats.clip_size.filter(|&c| c > 0);
+    detail.shot_cost = slot.stats.shot_cost;
+    detail.reload_time = slot.stats.reload_time.filter(|v| v.is_finite() && *v > 0.0);
+    detail.reload_complete_percent =
+        finite_f64_or(slot.stats.reload_complete_percent, crate::weapon::DEFAULT_RELOAD_COMPLETE_PERCENT)
+            .clamp(0.01, 1.0);
+    detail.in_clip = in_clip;
+    detail.card_element = slot
+        .card_element
+        .as_deref()
+        .map(|s| truncate_save_str(s, MAX_STR_LEN));
+    detail.card_status_dps = slot.card_status_dps.filter(|v| v.is_finite() && *v >= 0.0);
+    detail.card_status_chance = slot.card_status_chance.filter(|v| v.is_finite() && *v >= 0.0);
+    detail.card_accuracy = slot.card_accuracy.filter(|v| v.is_finite() && *v >= 0.0);
+    detail.card_text_lines = slot
+        .card_text_lines
+        .iter()
+        .take(MAX_CARD_TEXT_LINES)
+        .map(|s| truncate_save_str(s, MAX_STR_LEN))
+        .collect();
+    detail.card_fun_stats_markup = slot
+        .card_fun_stats_markup
+        .as_deref()
+        .map(|s| truncate_save_str(s, MAX_MARKUP_LEN));
+    detail.mission_weapon = slot.mission_weapon;
+    detail.grade_index = slot.grade_index;
+    detail.gestalt_def_path = slot
+        .gestalt_def_path
+        .as_deref()
+        .map(|s| truncate_save_str(s, MAX_STR_LEN));
+    detail.nongestalt_meshes = slot
+        .nongestalt_meshes
+        .iter()
+        .take(MAX_PARTS_PER_ITEM)
+        .map(|s| truncate_save_str(s, MAX_STR_LEN))
+        .collect();
+    detail.skin_material_path = slot
+        .skin_material_path
+        .as_deref()
+        .map(|s| truncate_save_str(s, MAX_STR_LEN));
+    detail.part_vector_overrides = slot
+        .part_vector_overrides
+        .iter()
+        .filter(|(_, rgba)| rgba.iter().all(|c| c.is_finite()))
+        .take(MAX_VECTOR_OVERRIDES)
+        .map(|(name, rgba)| (truncate_save_str(name, MAX_STR_LEN), *rgba))
+        .collect();
+    detail.fire_kind = weapon_fire_kind_to_u8(fp.fire_kind);
+    detail.speed_uu_s = finite_f64_or(fp.speed_uu_s, 0.0).max(0.0);
+    detail.air_friction = finite_f64_or(fp.air_friction, 0.0);
+    detail.gravity_scale = finite_f64_or(fp.gravity_scale, 0.0);
+    detail.trace_extent_uu = finite_f64_or(fp.trace_extent_uu, 0.0).max(0.0);
+    detail.max_lifetime_s = finite_f64_or(fp.max_lifetime_s, 5.0).max(0.05);
+    detail.zoom_fire_interval_scale = finite_f64_or(fp.zoom_fire_interval_scale, 1.0).clamp(0.05, 10.0);
+    detail.zoom_spread_scale = finite_f64_or(fp.zoom_spread_scale, 1.0).clamp(0.0, 10.0);
+    detail.zoomed_recoil_anim_scale = finite_f64_or(fp.zoomed_recoil_anim_scale, 0.1).max(0.0);
+    if let Some(sp) = fp.impact_splash.as_ref() {
+        detail.splash_radius = Some(finite_f64_or(sp.radius, 256.0).max(1.0));
+        detail.splash_damage_scale = finite_f64_or(sp.damage_scale, 1.0).max(0.0);
+        detail.splash_full_damage = sp.full_damage;
+    }
+
+    let mut rec = SaveWeaponRecord::default();
+    rec.balance_path = truncate_save_str(slot.balance_path.as_deref().unwrap_or(""), MAX_STR_LEN);
+    rec.definition_path = truncate_save_str(slot.weapon_type_path.as_deref().unwrap_or(""), MAX_STR_LEN);
+    rec.manufacturer = truncate_save_str(&slot.manufacturer, MAX_STR_LEN);
+    rec.title = truncate_save_str(&slot.display_name, MAX_STR_LEN);
+    rec.weapon_family = weapon_family_to_u8(slot.weapon_type);
+    rec.level = slot.level.clamp(MIN_LEVEL, MAX_LEVEL);
+    rec.rarity_name = truncate_save_str(&slot.rarity_name, MAX_STR_LEN);
+    rec.monetary_value = slot.monetary_value;
+    rec.part_paths = slot
+        .gestalt_fragments
+        .iter()
+        .take(MAX_PARTS_PER_ITEM)
+        .map(|s| truncate_save_str(s, MAX_STR_LEN))
+        .collect();
+    rec.equipped_slot = equipped_slot;
+    rec.mark = item_mark_to_save(mark);
+    rec.detail = Some(detail);
+    rec
+}
+
+/// Reconstructs a playable [`LoadoutSlot`] from a persisted [`SaveWeaponRecord`] (using full
+/// `OWHD` details when present, or deterministic level-scaled fallback stats for legacy v1 records;
+/// lane WA-10, **UNVERIFIED** host stand-in).
+fn save_weapon_to_loadout_slot(rec: &SaveWeaponRecord) -> LoadoutSlot {
+    let family = weapon_family_from_save(rec.weapon_family, &rec.definition_path, &rec.balance_path);
+    let level = rec.level.clamp(MIN_LEVEL, MAX_LEVEL);
+    let manufacturer = if rec.manufacturer.trim().is_empty() {
+        "Unknown".to_string()
+    } else {
+        rec.manufacturer.clone()
+    };
+    let display_name = if rec.title.trim().is_empty() {
+        family.label().to_string()
+    } else {
+        rec.title.clone()
+    };
+    let rarity_name = if rec.rarity_name.trim().is_empty() {
+        "Common".to_string()
+    } else {
+        rec.rarity_name.clone()
+    };
+
+    if let Some(ref d) = rec.detail {
+        let damage = finite_f64_or(d.damage, 10.0).max(0.0);
+        let fire_interval = if d.fire_interval.is_finite() && d.fire_interval > 0.0 {
+            d.fire_interval
+        } else {
+            0.25
+        };
+        let projectiles = d.projectiles.filter(|v| v.is_finite() && *v > 0.0);
+        let range = d.range.filter(|v| v.is_finite() && *v > 0.0);
+        let mut stats = WeaponStats::new(damage, fire_interval, projectiles, range);
+        stats.automatic_burst_count = d.automatic_burst_count.max(0);
+        stats.burst_interval = finite_f64_or(d.burst_interval, 0.0).max(0.0);
+        stats.spread_degrees = finite_f64_or(d.spread_degrees, 0.0).max(0.0);
+        stats.clip_size = d.clip_size.filter(|&c| c > 0);
+        stats.shot_cost = d.shot_cost.max(0);
+        stats.reload_time = d.reload_time.filter(|v| v.is_finite() && *v > 0.0);
+        stats.reload_complete_percent = if d.reload_complete_percent.is_finite()
+            && d.reload_complete_percent > 0.0
+            && d.reload_complete_percent <= 1.0
+        {
+            d.reload_complete_percent
+        } else {
+            crate::weapon::DEFAULT_RELOAD_COMPLETE_PERCENT
+        };
+        stats.initial_clip = match (d.in_clip, stats.clip_size) {
+            (Some(c), Some(max_c)) => Some(c.clamp(0, max_c)),
+            (_, Some(max_c)) => Some(max_c),
+            _ => None,
+        };
+        stats.initial_total_ammo = None;
+
+        // Reconstruct WeaponFiringProfile before LoadoutSlot::new so Gun inherits both exact
+        // firing profile and family kick tuning cleanly.
+        let mut profile = WeaponFiringProfile::default_hitscan();
+        let mfr_hint = if !manufacturer.eq_ignore_ascii_case("Unknown") {
+            manufacturer.as_str()
+        } else {
+            rec.definition_path.as_str()
+        };
+        profile.quirks = ManufacturerQuirks::for_manufacturer_name(mfr_hint);
+        if let Some(elem) = d.card_element.as_deref().map(DamageElement::from_str_lossy) {
+            profile.element = elem;
+        }
+        let status_dps = d
+            .card_status_dps
+            .map(f64::from)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0);
+        let status_chance = d
+            .card_status_chance
+            .map(|c| (f64::from(c) / 100.0).clamp(0.0, 1.0))
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0);
+        if profile.element.has_status_effect() && (status_chance > 0.0 || status_dps > 0.0) {
+            let duration_s = default_status_duration_s(profile.element);
+            if duration_s > 0.0 {
+                profile.status = Some(StatusEffectSpec {
+                    element: profile.element,
+                    dps: status_dps,
+                    duration_s,
+                    base_chance: status_chance,
+                });
+            }
+        }
+        profile.fire_kind = weapon_fire_kind_from_u8(d.fire_kind);
+        profile.speed_uu_s = finite_f64_or(d.speed_uu_s, 0.0).max(0.0);
+        profile.air_friction = finite_f64_or(d.air_friction, 0.0);
+        profile.gravity_scale = finite_f64_or(d.gravity_scale, 0.0);
+        profile.trace_extent_uu = finite_f64_or(d.trace_extent_uu, 0.0).max(0.0);
+        if let Some(rng) = stats.range {
+            profile.max_range_uu = rng;
+        }
+        if d.max_lifetime_s.is_finite() && d.max_lifetime_s > 0.0 {
+            profile.max_lifetime_s = d.max_lifetime_s;
+        }
+        profile.reload_complete_percent = stats.reload_complete_percent;
+        if d.zoom_fire_interval_scale.is_finite() && d.zoom_fire_interval_scale > 0.0 {
+            profile.zoom_fire_interval_scale = d.zoom_fire_interval_scale;
+        }
+        if d.zoom_spread_scale.is_finite() && d.zoom_spread_scale >= 0.0 {
+            profile.zoom_spread_scale = d.zoom_spread_scale;
+        }
+        if d.zoomed_recoil_anim_scale.is_finite() && d.zoomed_recoil_anim_scale >= 0.0 {
+            profile.zoomed_recoil_anim_scale = d.zoomed_recoil_anim_scale;
+        }
+        if let Some(sr) = d.splash_radius.filter(|v| v.is_finite() && *v > 0.0) {
+            let mut sp = SplashSpec::default();
+            sp.radius = sr;
+            sp.damage_scale = finite_f64_or(d.splash_damage_scale, 1.0).max(0.0);
+            sp.full_damage = d.splash_full_damage;
+            sp.element = if profile.element == DamageElement::Normal {
+                DamageElement::Explosive
+            } else {
+                profile.element
+            };
+            profile.impact_splash = Some(sp);
+        }
+        stats.firing_profile = profile;
+
+        let mut gestalt = GestaltParts::default();
+        gestalt.gestalt_def_path = d.gestalt_def_path.clone();
+        gestalt.gestalt_fragments = rec.part_paths.clone();
+        gestalt.nongestalt_meshes = d.nongestalt_meshes.clone();
+        gestalt.skin_material_path = d.skin_material_path.clone();
+        gestalt.part_vector_overrides = d.part_vector_overrides.clone();
+
+        let mut slot = LoadoutSlot::new(
+            display_name,
+            manufacturer,
+            family,
+            rarity_name,
+            level,
+            stats,
+            gestalt,
+        );
+        slot.balance_path = (!rec.balance_path.is_empty()).then(|| rec.balance_path.clone());
+        slot.weapon_type_path =
+            (!rec.definition_path.is_empty()).then(|| rec.definition_path.clone());
+        slot.monetary_value = rec.monetary_value.max(0);
+        slot.card_element = d.card_element.clone();
+        slot.card_status_dps = d.card_status_dps;
+        slot.card_status_chance = d.card_status_chance;
+        slot.card_accuracy = d.card_accuracy;
+        slot.card_text_lines = d.card_text_lines.clone();
+        slot.card_fun_stats_markup = d.card_fun_stats_markup.clone();
+        slot.mission_weapon = d.mission_weapon;
+        slot.grade_index = d.grade_index;
+        return slot;
+    }
+
+    // Legacy `OWSV` v1 weapon record without `OWHD` detail: synthesize playable level-scaled stats
+    // using `ow_core::num::pow_f64` (`UNVERIFIED` fallback).
+    let scale = pow_f64(1.13, f64::from(level.saturating_sub(1)));
+    let (base_dmg, fire_interval, clip_size, reload_time, spread, pellets) = match family {
+        WeaponFamily::Pistol => (18.0, 0.22, 12, 1.5, 2.2, None),
+        WeaponFamily::Smg => (12.0, 0.11, 28, 1.9, 3.0, None),
+        WeaponFamily::AssaultRifle => (20.0, 0.15, 24, 2.4, 2.5, None),
+        WeaponFamily::Shotgun => (14.0, 0.75, 6, 2.2, 7.5, Some(8.0)),
+        WeaponFamily::SniperRifle => (65.0, 0.85, 6, 2.8, 0.6, None),
+        WeaponFamily::Launcher => (120.0, 1.40, 3, 4.2, 2.0, None),
+    };
+    let mut stats = WeaponStats::new((base_dmg * scale).round().max(1.0), fire_interval, pellets, None);
+    stats.clip_size = Some(clip_size);
+    stats.initial_clip = Some(clip_size);
+    stats.reload_time = Some(reload_time);
+    stats.spread_degrees = spread;
+
+    let mut gestalt = GestaltParts::default();
+    gestalt.gestalt_fragments = rec.part_paths.clone();
+
+    let mut slot = LoadoutSlot::new(
+        display_name,
+        manufacturer,
+        family,
+        rarity_name,
+        level,
+        stats,
+        gestalt,
+    );
+    slot.balance_path = (!rec.balance_path.is_empty()).then(|| rec.balance_path.clone());
+    slot.weapon_type_path = (!rec.definition_path.is_empty()).then(|| rec.definition_path.clone());
+    if rec.monetary_value > 0 {
+        slot.monetary_value = rec.monetary_value;
+    }
+    let profile = fallback_firing_profile_for_slot(&slot);
+    slot.stats.firing_profile = profile;
+    slot
+}
+
+/// Converts a live [`GearItem`] into a validated [`SaveGearRecord`] with full `OWHD` stat rows,
+/// metadata, and 3D [`GearVisualSpec`] (lane WA-10; **UNVERIFIED** host stand-in).
+fn gear_item_to_save_gear(gear: &GearItem, equipped: bool) -> SaveGearRecord {
+    let mut detail = SaveGearDetail::default();
+    detail.stats = gear
+        .stats
+        .iter()
+        .take(MAX_GEAR_STATS)
+        .map(|row| {
+            let mut s = SaveGearStatRow::default();
+            s.key = truncate_save_str(&row.key, MAX_STR_LEN);
+            s.label = truncate_save_str(&row.label, MAX_STR_LEN);
+            s.value = finite_f32_or(row.value, 0.0);
+            s.display = truncate_save_str(&row.display, MAX_STR_LEN);
+            s.decimals = row.decimals;
+            s.higher_is_better = row.higher_is_better;
+            s
+        })
+        .collect();
+    detail.flavor = gear
+        .flavor
+        .as_deref()
+        .map(|s| truncate_save_str(s, MAX_STR_LEN));
+    detail.grade_index = gear.grade_index;
+    detail.element = gear
+        .element
+        .as_deref()
+        .map(|s| truncate_save_str(s, MAX_STR_LEN));
+    detail.fun_stats_markup = gear
+        .fun_stats_markup
+        .as_deref()
+        .map(|s| truncate_save_str(s, MAX_MARKUP_LEN));
+    detail.gestalt_def_path = gear
+        .visual
+        .gestalt_def_path
+        .as_deref()
+        .map(|s| truncate_save_str(s, MAX_STR_LEN));
+    detail.gestalt_mesh_path = gear
+        .visual
+        .gestalt_mesh_path
+        .as_deref()
+        .map(|s| truncate_save_str(s, MAX_STR_LEN));
+    detail.skeletal_mesh_path = gear
+        .visual
+        .skeletal_mesh_path
+        .as_deref()
+        .map(|s| truncate_save_str(s, MAX_STR_LEN));
+    detail.material_path = gear
+        .visual
+        .material_path
+        .as_deref()
+        .map(|s| truncate_save_str(s, MAX_STR_LEN));
+
+    let mut rec = SaveGearRecord::default();
+    rec.slot_kind = gear_slot_to_save(gear.slot);
+    rec.balance_path = truncate_save_str(gear.balance_path.as_deref().unwrap_or(""), MAX_STR_LEN);
+    rec.definition_path =
+        truncate_save_str(gear.definition_path.as_deref().unwrap_or(""), MAX_STR_LEN);
+    rec.manufacturer = truncate_save_str(&gear.manufacturer, MAX_STR_LEN);
+    rec.title = truncate_save_str(&gear.title, MAX_STR_LEN);
+    rec.level = gear.level.clamp(MIN_LEVEL, MAX_LEVEL);
+    rec.rarity_name = truncate_save_str(&gear.rarity_name, MAX_STR_LEN);
+    rec.monetary_value = gear.monetary_value;
+    rec.part_paths = gear
+        .visual
+        .gestalt_fragments
+        .iter()
+        .take(MAX_PARTS_PER_ITEM)
+        .map(|s| truncate_save_str(s, MAX_STR_LEN))
+        .collect();
+    rec.equipped = equipped;
+    rec.mark = item_mark_to_save(gear.mark);
+    rec.detail = Some(detail);
+    rec
+}
+
+/// Reconstructs a [`GearItem`] from a persisted [`SaveGearRecord`] (using full `OWHD` details when
+/// present, or deterministic level-scaled fallback stats for legacy v1 records; lane WA-10,
+/// **UNVERIFIED** host stand-in).
+fn save_gear_to_gear_item(rec: &SaveGearRecord, id: u64) -> GearItem {
+    let slot = save_gear_slot_to_host(rec.slot_kind);
+    let level = rec.level.clamp(MIN_LEVEL, MAX_LEVEL);
+    let manufacturer = if rec.manufacturer.trim().is_empty() {
+        "Unknown".to_string()
+    } else {
+        rec.manufacturer.clone()
+    };
+    let title = if rec.title.trim().is_empty() {
+        slot.label().to_string()
+    } else {
+        rec.title.clone()
+    };
+    let rarity_name = if rec.rarity_name.trim().is_empty() {
+        "Common".to_string()
+    } else {
+        rec.rarity_name.clone()
+    };
+
+    if let Some(ref d) = rec.detail {
+        let stats: Vec<GearStatRow> = d
+            .stats
+            .iter()
+            .map(|row| {
+                GearStatRow::new(
+                    row.key.clone(),
+                    row.label.clone(),
+                    finite_f32_or(row.value, 0.0),
+                    row.display.clone(),
+                    row.decimals,
+                    row.higher_is_better,
+                )
+            })
+            .collect();
+        let visual = if d.gestalt_def_path.is_some()
+            || d.gestalt_mesh_path.is_some()
+            || !rec.part_paths.is_empty()
+            || d.skeletal_mesh_path.is_some()
+            || d.material_path.is_some()
+        {
+            GearVisualSpec {
+                gestalt_def_path: d.gestalt_def_path.clone(),
+                gestalt_mesh_path: d.gestalt_mesh_path.clone(),
+                gestalt_fragments: rec.part_paths.clone(),
+                skeletal_mesh_path: d.skeletal_mesh_path.clone(),
+                material_path: d.material_path.clone(),
+            }
+        } else {
+            GearVisualSpec::default_for_gear(slot, &manufacturer, &rarity_name)
+        };
+        let mut item = GearItem::new(
+            id,
+            slot,
+            title,
+            manufacturer,
+            rarity_name,
+            level,
+            rec.monetary_value,
+            stats,
+            d.flavor.clone(),
+        )
+        .with_visual(visual)
+        .with_element(d.element.clone())
+        .with_fun_stats_markup(d.fun_stats_markup.clone())
+        .with_balance_path((!rec.balance_path.is_empty()).then(|| rec.balance_path.clone()))
+        .with_definition_path(
+            (!rec.definition_path.is_empty()).then(|| rec.definition_path.clone()),
+        )
+        .with_grade_index(d.grade_index);
+        item.mark = save_mark_to_item(rec.mark);
+        return item;
+    }
+
+    // Legacy `OWSV` v1 gear record without `OWHD` detail: derive clean fallback stats (`UNVERIFIED`).
+    let scale = pow_f64(1.13, f64::from(level.saturating_sub(1))) as f32;
+    let stats = match slot {
+        GearSlotKind::Shield => {
+            let cap = (75.0 * scale).round().max(1.0);
+            let rate = (18.0 * scale).round().max(1.0);
+            vec![
+                GearStatRow::new("Capacity", "Capacity", cap, format!("{}", cap as i32), 0, Some(true)),
+                GearStatRow::new(
+                    "RechargeRate",
+                    "Recharge Rate",
+                    rate,
+                    format!("{}", rate as i32),
+                    0,
+                    Some(true),
+                ),
+                GearStatRow::new("RechargeDelay", "Recharge Delay", 2.8, "2.8", 1, Some(false)),
+            ]
+        }
+        GearSlotKind::GrenadeMod => {
+            let dmg = (90.0 * scale).round().max(1.0);
+            vec![
+                GearStatRow::new("Damage", "Grenade Damage", dmg, format!("{}", dmg as i32), 0, Some(true)),
+                GearStatRow::new("BlastRadius", "Blast Radius", 450.0, "450", 0, Some(true)),
+                GearStatRow::new("FuseTime", "Fuse Time", 1.6, "1.6", 1, Some(false)),
+            ]
+        }
+        GearSlotKind::ClassMod | GearSlotKind::Relic => Vec::new(),
+    };
+    let mut visual = GearVisualSpec::default_for_gear(slot, &manufacturer, &rarity_name);
+    if !rec.part_paths.is_empty() {
+        visual.gestalt_fragments = rec.part_paths.clone();
+    }
+    let mut item = GearItem::new(
+        id,
+        slot,
+        title,
+        manufacturer,
+        rarity_name,
+        level,
+        rec.monetary_value,
+        stats,
+        None,
+    )
+    .with_visual(visual)
+    .with_balance_path((!rec.balance_path.is_empty()).then(|| rec.balance_path.clone()))
+    .with_definition_path((!rec.definition_path.is_empty()).then(|| rec.definition_path.clone()));
+    item.mark = save_mark_to_item(rec.mark);
+    item
+}
 
 impl PlayWorld {
-    /// Exports live `PlayWorld` progression, wallet, ammo pools, skills, Sanctuary mission status,
-    /// backpack capacity, active weapon slot, and visited teleporters into an `OWSV` v1
-    /// [`PlayerSaveGame`] snapshot (lane WAB-INT, AI-assisted (Antigravity / Gemini 4 Neon);
-    /// **UNVERIFIED** host stand-in).
+    /// Updates one Black Market SDU catalog row to `tier` (preserving `max_tier >= tier`) and
+    /// returns the resulting SDU capacity (lane WA-10; **UNVERIFIED** host stand-in).
+    fn set_black_market_sdu_tier(&mut self, kind: BlackMarketSduKind, tier: u8) -> u32 {
+        let max_tier = kind.default_max_tier().max(tier);
+        let updated = BlackMarketSduRow::new(kind, tier, max_tier);
+        let cap = updated.current_capacity;
+        if let Some(row) = self.black_market.rows.iter_mut().find(|r| r.kind == kind) {
+            *row = updated;
+        } else {
+            self.black_market.rows.push(updated);
+        }
+        cap
+    }
+
+    /// Exports live `PlayWorld` progression, wallet, ammo pools & SDUs (including grenades &
+    /// backpack), equipped & backpack weapons, equipped & backpack gear, Favorite/Junk marks,
+    /// skills, Badass Rank & tokens, Sanctuary/campaign missions, active weapon slot, and visited
+    /// teleporters into an `OWSV` v1 (+ `OWHD`) [`PlayerSaveGame`] snapshot (lanes WAB-INT /
+    /// WA-10, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
     pub fn export_host_save(&self, slot_id: u32, map_name: &str) -> PlayerSaveGame {
         let level = self
             .sanctuary_mission
@@ -39,15 +713,84 @@ impl PlayWorld {
         save.wallet.eridium = self.player_eridium;
         save.wallet.seraph_crystals = 0;
         save.wallet.torgue_tokens = 0;
+
+        // Export all 6 gun ammo pools with real Black Market SDU tiers + Grenade pool/SDU.
         save.ammo_pools = AMMO_POOL_KEYS
             .iter()
             .enumerate()
             .map(|(i, key)| {
                 let cap = self.ammo_caps[i].max(0) as u32;
                 let cur = (self.ammo_reserves[i].max(0) as u32).min(cap);
-                SaveAmmoPool::new(*key, cur, cap, 0)
+                let sdu_tier = self
+                    .black_market
+                    .row(AMMO_SDU_KINDS[i])
+                    .map_or(0, |r| r.current_tier);
+                SaveAmmoPool::new(*key, cur, cap, sdu_tier)
             })
             .collect();
+        let grenade_sdu = self
+            .black_market
+            .row(BlackMarketSduKind::Grenade)
+            .map_or(0, |r| r.current_tier);
+        let grenade_max = self.grenade_max;
+        let grenade_cur = self.grenade_count.min(grenade_max);
+        save.ammo_pools
+            .push(SaveAmmoPool::new("Grenade", grenade_cur, grenade_max, grenade_sdu));
+
+        // Export equipped weapons (preserving quick-slot index, live magazine count, and mark)
+        // followed by all backpack weapons (preserving order and mark).
+        if let Some(loadout) = self.loadout.as_ref() {
+            let active_idx = loadout.active_index();
+            for (idx, slot) in loadout.slots.iter().enumerate().take(MAX_LOADOUT_SLOTS) {
+                if save.weapons.len() >= MAX_WEAPONS {
+                    break;
+                }
+                let live_in_clip = if idx == active_idx {
+                    self.gun.ammo().map(|a| a.in_clip)
+                } else {
+                    None
+                };
+                let mark = self.inventory.equipped_weapon_marks[idx];
+                save.weapons.push(loadout_slot_to_save_weapon(
+                    slot,
+                    Some(idx as u8),
+                    mark,
+                    live_in_clip,
+                ));
+            }
+        }
+        for item in &self.inventory.backpack {
+            if let BackpackItem::Weapon { slot, mark, .. } = item {
+                if save.weapons.len() >= MAX_WEAPONS {
+                    break;
+                }
+                save.weapons
+                    .push(loadout_slot_to_save_weapon(slot, None, *mark, None));
+            }
+        }
+
+        // Export equipped gear (Shield, GrenadeMod, ClassMod, Relic) and backpack gear items.
+        let mut seen_equipped_gear = [false; 4];
+        for gear in self.inventory.equipped_gear.iter().flatten() {
+            if save.gear.len() >= MAX_GEAR {
+                break;
+            }
+            let kind_idx = gear.slot.index();
+            if seen_equipped_gear[kind_idx] {
+                continue;
+            }
+            seen_equipped_gear[kind_idx] = true;
+            save.gear.push(gear_item_to_save_gear(gear, true));
+        }
+        for item in &self.inventory.backpack {
+            if let BackpackItem::Gear(gear) = item {
+                if save.gear.len() >= MAX_GEAR {
+                    break;
+                }
+                save.gear.push(gear_item_to_save_gear(gear, false));
+            }
+        }
+
         save.skills = self.saved_skill_allocations.clone();
         if let Some((stage, tracked)) = self
             .sanctuary_mission
@@ -107,15 +850,38 @@ impl PlayWorld {
         } else {
             0.0
         };
-        save.world.last_map_name = last_map_name;
-        save.world.last_travel_station = self.last_travel_station.clone();
+        let view_bar_rank = self.badass_rank_view.as_ref().map_or(0, |v| v.badass_rank);
+        let view_bar_tokens = self.badass_rank_view.as_ref().map_or(0, |v| v.badass_tokens);
+        let mut badass_stat_bonuses_pct = [0.0_f32; BADASS_STAT_COUNT];
+        for (i, stat) in BadassStat::ALL.iter().enumerate() {
+            let pct = self.badass_rank.tokens_spent.get_pct(*stat);
+            badass_stat_bonuses_pct[i] = if pct.is_finite() && pct >= 0.0 {
+                pct.clamp(0.0, 500.0)
+            } else {
+                0.0
+            };
+        }
+
+        save.world.last_map_name = truncate_save_str(&last_map_name, MAX_STR_LEN);
+        save.world.last_travel_station = truncate_save_str(&self.last_travel_station, MAX_STR_LEN);
         save.world.visited_teleporters = self.visited_teleporters.clone();
         save.world.playthrough_index = 0;
         save.world.backpack_capacity = self.inventory.capacity() as u32;
+        save.world.backpack_sdu_level = self
+            .black_market
+            .row(BlackMarketSduKind::Backpack)
+            .map_or(0, |r| r.current_tier);
+        save.world.bank_sdu_level = self
+            .black_market
+            .row(BlackMarketSduKind::Bank)
+            .map_or(0, |r| r.current_tier);
         save.world.active_weapon_slot = active_weapon_slot;
         save.world.play_time_seconds = play_time_seconds;
-        save.world.badass_rank = 0;
-        save.world.badass_tokens = 0;
+        save.world.badass_rank = self.badass_rank.rank.max(view_bar_rank);
+        save.world.badass_tokens = view_bar_tokens;
+        save.world.badass_bonuses_enabled = self.badass_rank.enabled;
+        save.world.badass_stat_bonuses_pct = badass_stat_bonuses_pct;
+
         // Persist opening-campaign progression (`OWCM`, lane STORY-C3, AI-assisted
         // (Antigravity / Gemini 4 Neon); UNVERIFIED host stand-in).
         if let Some(ec) = self.early_campaign.as_ref() {
@@ -133,14 +899,18 @@ impl PlayWorld {
         save
     }
 
-    /// Restores `PlayWorld` progression, wallet, ammo pools, skills, Sanctuary mission status,
-    /// backpack capacity, active weapon slot, and visited teleporters from an `OWSV` v1
-    /// [`PlayerSaveGame`] following [`PlayerSaveGame::canonical_load_order`] (lane WAB-INT,
-    /// AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+    /// Restores `PlayWorld` progression, wallet, ammo pools & SDUs, equipped & backpack weapons,
+    /// equipped & backpack gear, Favorite/Junk marks, skills, Badass Rank & tokens, Sanctuary &
+    /// campaign mission status, backpack capacity, active weapon slot, and visited teleporters from
+    /// an `OWSV` v1 (+ optional `OWHD`) [`PlayerSaveGame`] following
+    /// [`PlayerSaveGame::canonical_load_order`] (lanes WAB-INT / WA-10, AI-assisted (Antigravity /
+    /// Gemini 4 Neon); **UNVERIFIED** host stand-in).
     pub fn import_host_save(&mut self, save: &PlayerSaveGame) {
         let had_campaign_profile = self.campaign_start_profile.is_some();
         let mut normalized = save.clone();
         normalized.normalize_for_load();
+        let mut restored_grenade_state: Option<(u32, u32, u8)> = None;
+
         for stage in PlayerSaveGame::canonical_load_order() {
             match stage {
                 LoadStage::IdentityAndLevel => {
@@ -176,6 +946,32 @@ impl PlayWorld {
                     if let Some(director) = self.world_encounters.as_mut() {
                         director.set_enemy_level(self.player_level.max(1));
                     }
+
+                    // Restore Badass Rank profile & Challenges tab counters before gear recompute.
+                    self.badass_rank.rank = normalized.world.badass_rank;
+                    self.badass_rank.enabled = normalized.world.badass_bonuses_enabled;
+                    for (i, stat) in BadassStat::ALL.iter().enumerate() {
+                        let pct = normalized.world.badass_stat_bonuses_pct[i];
+                        *self.badass_rank.tokens_spent.get_pct_mut(*stat) =
+                            if pct.is_finite() && pct >= 0.0 {
+                                pct.clamp(0.0, 500.0)
+                            } else {
+                                0.0
+                            };
+                    }
+                    if self.badass_rank_view.is_some()
+                        || normalized.world.badass_rank > 0
+                        || normalized.world.badass_tokens > 0
+                        || !normalized.world.badass_bonuses_enabled
+                    {
+                        let mut view = self.badass_rank_view.take().unwrap_or_default();
+                        view.badass_rank = normalized.world.badass_rank;
+                        view.badass_tokens = normalized.world.badass_tokens;
+                        view.bonus_stats_enabled = normalized.world.badass_bonuses_enabled;
+                        self.badass_rank_view = Some(view);
+                        self.badass_rank_revision = self.badass_rank_revision.wrapping_add(1);
+                    }
+
                     self.sync_skill_runtime_profile();
                     if let Some(mission) = self.sanctuary_mission.as_mut() {
                         let xp_pct = ((self.player_experience.rem_euclid(1000)) / 10) as u8;
@@ -188,13 +984,35 @@ impl PlayWorld {
                 LoadStage::WalletAndSdu => {
                     self.player_money = normalized.wallet.money;
                     self.player_eridium = normalized.wallet.eridium;
-                    if normalized.world.backpack_capacity > 0 {
-                        let cap = (normalized.world.backpack_capacity as usize)
+                    let bp_tier = normalized.world.backpack_sdu_level;
+                    let bp_sdu_cap =
+                        self.set_black_market_sdu_tier(BlackMarketSduKind::Backpack, bp_tier);
+                    let _ = self.set_black_market_sdu_tier(
+                        BlackMarketSduKind::Bank,
+                        normalized.world.bank_sdu_level,
+                    );
+                    let target_cap = normalized
+                        .world
+                        .backpack_capacity
+                        .max(if bp_tier > 0 { bp_sdu_cap } else { 0 });
+                    if target_cap > 0 {
+                        let cap = (target_cap as usize)
                             .clamp(DEFAULT_BACKPACK_CAPACITY, MAX_BACKPACK_CAPACITY);
                         if cap > self.inventory.capacity() {
                             let _ = self.inventory.upgrade_capacity(cap - self.inventory.capacity());
                         } else {
                             self.inventory.capacity = cap;
+                        }
+                        if bp_tier == 0 && cap > DEFAULT_BACKPACK_CAPACITY {
+                            let step = BlackMarketSduKind::Backpack.capacity_step() as usize;
+                            let inferred = ((cap - DEFAULT_BACKPACK_CAPACITY) / step.max(1))
+                                .min(usize::from(u8::MAX)) as u8;
+                            if inferred > 0 {
+                                let _ = self.set_black_market_sdu_tier(
+                                    BlackMarketSduKind::Backpack,
+                                    inferred,
+                                );
+                            }
                         }
                     }
                 }
@@ -208,26 +1026,238 @@ impl PlayWorld {
                     }
                 }
                 LoadStage::EquippedAndBackpackItems => {
-                    let target_slot = usize::from(normalized.world.active_weapon_slot);
-                    if let Some(loadout) = self.loadout.as_mut()
-                        && target_slot < loadout.len()
-                    {
-                        loadout.select_key((target_slot + 1) as u8);
-                        if let Some(slot) = loadout.active_slot() {
-                            self.gun = slot.gun.clone();
-                            self.pending_gun_swap = Some(slot.gun.clone());
+                    let mut inventory_mutated = false;
+
+                    // 1. Weapons: restore equipped loadout slots + backpack weapons when present,
+                    //    preserving existing starter loadout for legacy empty-weapon saves.
+                    if !normalized.weapons.is_empty() {
+                        let mut equipped_records: Vec<(u8, LoadoutSlot, ItemMark, Option<i32>)> =
+                            Vec::new();
+                        let mut backpack_weapons: Vec<(LoadoutSlot, ItemMark)> = Vec::new();
+                        for rec in &normalized.weapons {
+                            let slot = save_weapon_to_loadout_slot(rec);
+                            let mark = save_mark_to_item(rec.mark);
+                            let saved_clip = rec.detail.as_ref().and_then(|d| d.in_clip);
+                            if let Some(eq_slot) =
+                                rec.equipped_slot.filter(|&s| usize::from(s) < MAX_LOADOUT_SLOTS)
+                            {
+                                if !equipped_records.iter().any(|(s, ..)| *s == eq_slot) {
+                                    equipped_records.push((eq_slot, slot, mark, saved_clip));
+                                } else {
+                                    backpack_weapons.push((slot, mark));
+                                }
+                            } else {
+                                backpack_weapons.push((slot, mark));
+                            }
                         }
-                        self.sync_ads_weapon_optic();
+                        equipped_records.sort_by_key(|(s, ..)| *s);
+
+                        if !equipped_records.is_empty() {
+                            let desired_orig_slot = normalized.world.active_weapon_slot;
+                            let active_dense_idx = equipped_records
+                                .iter()
+                                .position(|(orig, ..)| *orig == desired_orig_slot)
+                                .unwrap_or_else(|| {
+                                    usize::from(desired_orig_slot)
+                                        .min(equipped_records.len().saturating_sub(1))
+                                });
+                            self.inventory.equipped_weapon_marks = [ItemMark::None; 4];
+                            let mut slots = Vec::with_capacity(equipped_records.len());
+                            let mut saved_clips = Vec::with_capacity(equipped_records.len());
+                            for (dense_idx, (_orig, mut slot, mark, saved_clip)) in
+                                equipped_records.into_iter().enumerate()
+                            {
+                                self.inventory.equipped_weapon_marks[dense_idx] = mark;
+                                let reserve = self.ammo_reserves[family_index(slot.weapon_type)].max(0);
+                                if let Some(ammo) = slot.gun.ammo() {
+                                    let in_clip = saved_clip
+                                        .unwrap_or(ammo.in_clip)
+                                        .clamp(0, ammo.clip_size);
+                                    slot.gun.sync_ammo(in_clip, Some(in_clip.saturating_add(reserve)));
+                                }
+                                slots.push(slot);
+                                saved_clips.push(saved_clip);
+                            }
+                            let mut new_loadout = PlayLoadout::new(slots);
+                            new_loadout.select_slot(active_dense_idx);
+                            let needed_unlocked = new_loadout.len().clamp(1, MAX_LOADOUT_SLOTS);
+                            if self.inventory.slots_unlocked < needed_unlocked {
+                                self.inventory.slots_unlocked = needed_unlocked;
+                            }
+                            self.loadout = Some(new_loadout);
+                            self.loadout_revision = self.loadout_revision.saturating_add(1);
+                            self.sync_active_weapon_skill_modifiers();
+                            if let Some(loadout) = self.loadout.as_mut() {
+                                for (slot, saved_clip) in
+                                    loadout.slots.iter_mut().zip(saved_clips.into_iter())
+                                {
+                                    if let (Some(clip), Some(ammo)) = (saved_clip, slot.gun.ammo()) {
+                                        let clamped = clip.clamp(0, ammo.clip_size);
+                                        let reserve = self.ammo_reserves
+                                            [family_index(slot.weapon_type)]
+                                            .max(0);
+                                        slot.gun
+                                            .sync_ammo(clamped, Some(clamped.saturating_add(reserve)));
+                                    }
+                                }
+                            }
+                            if let Some(slot) = self.loadout.as_ref().and_then(PlayLoadout::active_slot)
+                            {
+                                self.gun = slot.gun.clone();
+                                self.pending_gun_swap = Some(slot.gun.clone());
+                                if let (Some(hud), Some(ammo)) =
+                                    (self.last_hud.as_mut(), self.gun.ammo())
+                                {
+                                    hud.ammo_in_clip = Some(ammo.in_clip);
+                                    hud.ammo_clip_size = Some(ammo.clip_size);
+                                    hud.ammo_total = ammo.total_ammo;
+                                }
+                            }
+                            self.sync_ads_weapon_optic();
+                        } else {
+                            let target_slot = usize::from(normalized.world.active_weapon_slot);
+                            if let Some(loadout) = self.loadout.as_mut()
+                                && target_slot < loadout.len()
+                            {
+                                loadout.select_key((target_slot + 1) as u8);
+                                if let Some(slot) = loadout.active_slot() {
+                                    self.gun = slot.gun.clone();
+                                    self.pending_gun_swap = Some(slot.gun.clone());
+                                }
+                                self.sync_ads_weapon_optic();
+                            }
+                        }
+
+                        // Replace backpack weapons while preserving any non-weapon gear until
+                        // the gear restoration pass below handles it.
+                        self.inventory.backpack.retain(|item| !item.is_weapon());
+                        for (slot, mark) in backpack_weapons {
+                            if self.inventory.backpack.len() >= self.inventory.capacity {
+                                break;
+                            }
+                            let id = self.inventory.alloc_id();
+                            self.inventory.backpack.push(BackpackItem::Weapon {
+                                id,
+                                slot: Box::new(slot),
+                                mark,
+                            });
+                        }
+                        inventory_mutated = true;
+                    } else {
+                        // Legacy save with empty `weapons`: preserve starter loadout, apply active slot.
+                        let target_slot = usize::from(normalized.world.active_weapon_slot);
+                        if let Some(loadout) = self.loadout.as_mut()
+                            && target_slot < loadout.len()
+                        {
+                            loadout.select_key((target_slot + 1) as u8);
+                            if let Some(slot) = loadout.active_slot() {
+                                self.gun = slot.gun.clone();
+                                self.pending_gun_swap = Some(slot.gun.clone());
+                            }
+                            self.sync_ads_weapon_optic();
+                        }
+                    }
+
+                    // 2. Gear: restore equipped Shield/GrenadeMod/ClassMod/Relic + backpack gear
+                    //    when present, preserving existing starter gear for legacy empty-gear saves.
+                    if !normalized.gear.is_empty() {
+                        self.inventory.equipped_gear = [None, None, None, None];
+                        self.inventory.backpack.retain(BackpackItem::is_weapon);
+                        for rec in &normalized.gear {
+                            let id = self.inventory.alloc_id();
+                            let item = save_gear_to_gear_item(rec, id);
+                            if rec.equipped {
+                                let idx = item.slot.index();
+                                self.inventory.equipped_gear[idx] = Some(item);
+                            } else if self.inventory.backpack.len() < self.inventory.capacity {
+                                self.inventory.backpack.push(BackpackItem::Gear(item));
+                            }
+                        }
+                        inventory_mutated = true;
+
+                        self.last_equipped_shield_id = None;
+                        if self.inventory.equipped_gear[GearSlotKind::Shield.index()].is_some() {
+                            self.sync_equipped_shield_base_stats(true);
+                        } else {
+                            self.host_base_max_shield = 0.0;
+                            self.host_max_shield = 0.0;
+                            self.host_shield = 0.0;
+                            self.host_shield_delay_timer = 0.0;
+                        }
+                        self.recompute_equipped_gear_stats(true);
+                        if let Some(hud) = self.last_hud.as_mut() {
+                            hud.shield = Some(self.host_shield);
+                            hud.max_shield = Some(self.host_max_shield);
+                        }
+                    } else {
+                        // Recompute gear stats so restored Badass Rank bonuses apply to starter gear.
+                        self.recompute_equipped_gear_stats(true);
+                    }
+
+                    if inventory_mutated {
+                        self.inventory.pending_equip_source_id = None;
+                        self.inventory.pending_equip_target_slot = None;
+                        self.inventory.pending_equip_gear_slot = None;
+                        self.inventory.compare_active = false;
+                        if self.inventory.backpack.is_empty() {
+                            self.inventory.backpack_cursor = 0;
+                            self.inventory.backpack_scroll = 0;
+                        } else {
+                            let last = self.inventory.backpack.len() - 1;
+                            self.inventory.backpack_cursor =
+                                self.inventory.backpack_cursor.min(last);
+                            self.inventory.backpack_scroll = self
+                                .inventory
+                                .backpack_scroll
+                                .min(self.inventory.backpack_cursor);
+                        }
+                        self.inventory.revision = self.inventory.revision.saturating_add(1).max(1);
                     }
                 }
                 LoadStage::AmmoPools => {
                     for pool in &normalized.ammo_pools {
-                        if let Some((idx, fam)) = ammo_pool_key_index(&pool.pool_key) {
-                            let cap = pool.max.min(i32::MAX as u32) as i32;
-                            let cur = pool.current.min(pool.max).min(i32::MAX as u32) as i32;
+                        if is_grenade_pool_key(&pool.pool_key) {
+                            let sdu_cap = self.set_black_market_sdu_tier(
+                                BlackMarketSduKind::Grenade,
+                                pool.sdu_level,
+                            );
+                            let gear_bonus =
+                                u32::from(self.equipped_gear_stats.grenade.max_grenades_bonus);
+                            let target_max = if pool.sdu_level > 0 {
+                                pool.max
+                                    .max(sdu_cap.saturating_add(gear_bonus))
+                                    .clamp(1, 30)
+                            } else if pool.max > 0 {
+                                pool.max.clamp(1, 30)
+                            } else {
+                                0
+                            };
+                            let target_cur = pool.current.min(target_max);
+                            self.grenade_max = target_max;
+                            self.grenade_count = target_cur;
+                            self.inventory.set_grenades(
+                                i32::try_from(target_cur).unwrap_or(0),
+                                i32::try_from(target_max).unwrap_or(0),
+                            );
+                            restored_grenade_state = Some((target_cur, target_max, pool.sdu_level));
+                        } else if let Some((idx, fam, sdu_kind)) =
+                            resolve_weapon_ammo_pool(&pool.pool_key)
+                        {
+                            let sdu_cap = self.set_black_market_sdu_tier(sdu_kind, pool.sdu_level);
+                            let raw_cap = pool.max.min(i32::MAX as u32) as i32;
+                            let sdu_cap_i32 = sdu_cap.min(i32::MAX as u32) as i32;
+                            let cap = if pool.sdu_level > 0 {
+                                raw_cap.max(sdu_cap_i32)
+                            } else {
+                                raw_cap
+                            };
                             if cap > 0 {
                                 self.ammo_caps[idx] = cap;
                             }
+                            let cur = pool
+                                .current
+                                .min(self.ammo_caps[idx].max(0) as u32)
+                                .min(i32::MAX as u32) as i32;
                             self.ammo_reserves[idx] = cur.clamp(0, self.ammo_caps[idx]);
                             self.apply_ammo_reserve_to_loadout(fam);
                         }
@@ -305,15 +1335,18 @@ impl PlayWorld {
                 }
             }
         }
-        // Reconcile `campaign_start_profile` with the imported save (lane PARITY-WIRE, UNVERIFIED):
+        // Reconcile `campaign_start_profile` with the imported save (lanes PARITY-WIRE / WA-10,
+        // UNVERIFIED):
         // - A fresh opening New Game handoff from `Menumap_P` -> `Glacial_P` keeps Chapter 1's Lv 1
-        //   profile (`80 HP`, `0` shield, `0/0` grenades, `$0`, `0` Eridium).
+        //   profile (`90 HP`, `0` shield, `0/0` grenades, `$0`, `0` Eridium).
         // - Any progressed / continued save clears `campaign_start_profile` and restores
-        //   level-scaled vitals & grenades so a continued save is never pinned to Chapter 1 stats.
+        //   level-scaled vitals while preserving restored equipped shields & grenade SDU caps.
         let is_fresh_new_game_opening = normalized.character.level <= 1
             && normalized.character.experience == 0
             && normalized.wallet.money == 0
             && normalized.wallet.eridium == 0
+            && normalized.weapons.is_empty()
+            && normalized.gear.is_empty()
             && normalized.campaign.chapter == ow_save::CampaignChapter::WindshearWaste
             && !normalized.campaign.new_game_intro_completed
             && !normalized
@@ -330,19 +1363,63 @@ impl PlayWorld {
                 .max(crate::hud_movie::PLAY_FALLBACK_HEALTH);
             self.host_max_health = restored_hp;
             self.host_health = restored_hp;
-            self.host_base_max_shield = crate::hud_movie::PLAY_FALLBACK_SHIELD;
-            let restored_shield = (self.host_base_max_shield
-                * self.live_skill_mods.shield_capacity_multiplier())
-            .max(1.0);
-            self.host_max_shield = restored_shield;
-            self.host_shield = restored_shield;
-            self.sync_equipped_shield_base_stats(true);
-            self.recompute_equipped_gear_stats(true);
-            let default_grenades = crate::hud_movie::PLAY_FALLBACK_GRENADES;
-            self.grenade_max = default_grenades;
-            self.grenade_count = default_grenades;
-            let g_i32 = i32::try_from(default_grenades).unwrap_or(3);
-            self.inventory.set_grenades(g_i32, g_i32);
+            if self.inventory.equipped_gear[GearSlotKind::Shield.index()].is_some() {
+                self.last_equipped_shield_id = None;
+                self.sync_equipped_shield_base_stats(true);
+                self.recompute_equipped_gear_stats(true);
+            } else if normalized.gear.is_empty() {
+                self.host_base_max_shield = crate::hud_movie::PLAY_FALLBACK_SHIELD;
+                let restored_shield = (self.host_base_max_shield
+                    * self.live_skill_mods.shield_capacity_multiplier())
+                .max(1.0);
+                self.host_max_shield = restored_shield;
+                self.host_shield = restored_shield;
+                self.sync_equipped_shield_base_stats(true);
+                self.recompute_equipped_gear_stats(true);
+            } else {
+                self.host_base_max_shield = 0.0;
+                self.host_max_shield = 0.0;
+                self.host_shield = 0.0;
+                self.host_shield_delay_timer = 0.0;
+                self.recompute_equipped_gear_stats(true);
+            }
+            // Preserve restored grenade SDU capacity & count instead of overwriting with
+            // `PLAY_FALLBACK_GRENADES` (lane WA-10).
+            match restored_grenade_state {
+                Some((cur, max, sdu_level)) if max > 0 || sdu_level > 0 => {
+                    let sdu_cap = self
+                        .black_market
+                        .row(BlackMarketSduKind::Grenade)
+                        .map_or(crate::hud_movie::PLAY_FALLBACK_GRENADES, |r| {
+                            r.current_capacity
+                        });
+                    let gear_bonus =
+                        u32::from(self.equipped_gear_stats.grenade.max_grenades_bonus);
+                    let eff_max = if sdu_level > 0 {
+                        max.max(sdu_cap.saturating_add(gear_bonus)).clamp(1, 30)
+                    } else {
+                        max.clamp(1, 30)
+                    };
+                    let eff_cur = cur.min(eff_max);
+                    self.grenade_max = eff_max;
+                    self.grenade_count = eff_cur;
+                    self.inventory.set_grenades(
+                        i32::try_from(eff_cur).unwrap_or(0),
+                        i32::try_from(eff_max).unwrap_or(3),
+                    );
+                }
+                _ => {
+                    let gear_bonus =
+                        u32::from(self.equipped_gear_stats.grenade.max_grenades_bonus);
+                    let default_grenades = crate::hud_movie::PLAY_FALLBACK_GRENADES
+                        .saturating_add(gear_bonus)
+                        .clamp(1, 30);
+                    self.grenade_max = default_grenades;
+                    self.grenade_count = default_grenades;
+                    let g_i32 = i32::try_from(default_grenades).unwrap_or(3);
+                    self.inventory.set_grenades(g_i32, g_i32);
+                }
+            }
             if let Some(hud) = self.last_hud.as_mut() {
                 hud.health = Some(self.host_health);
                 hud.max_health = Some(self.host_max_health);
@@ -1869,3 +2946,835 @@ pub const INVENTORY_SWAY_MAX_PITCH_DEG: f32 = 0.9;
 pub(super) const INVENTORY_SWAY_DAMP_RATE: f32 = 12.0;
 /// Minimum closed-inventory presented frames before idle background pre-warm slices begin.
 pub(super) const INVENTORY_PREWARM_START_FRAME: u64 = 5;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::movement::collide::Brush;
+    use ow_save::model::{HOST_DETAIL_SECTION_MAGIC, decode_host_session};
+
+    fn test_world() -> CollisionWorld {
+        let lo = [-2000.0, -2000.0, -100.0];
+        let hi = [2000.0, 2000.0, 0.0];
+        let mut pts = Vec::with_capacity(8);
+        for i in 0..8 {
+            pts.push([
+                if i & 4 == 0 { lo[0] } else { hi[0] },
+                if i & 2 == 0 { lo[1] } else { hi[1] },
+                if i & 1 == 0 { lo[2] } else { hi[2] },
+            ]);
+        }
+        CollisionWorld::new(vec![Brush::from_hull(&pts, &[], 0).expect("floor brush")])
+    }
+
+    fn test_mover() -> Mover {
+        Mover::spawn(MovementParams::maya(), [0.0, 0.0, 100.0], Rotator::new(0, 0, 0))
+    }
+
+    fn make_synthetic_weapon(
+        title: &str,
+        manufacturer: &str,
+        family: WeaponFamily,
+        rarity: &str,
+        level: u32,
+        damage: f64,
+        fire_interval: f64,
+        clip_size: i32,
+        in_clip: i32,
+        reload_time: f64,
+        projectiles: Option<f64>,
+        element: Option<&str>,
+    ) -> LoadoutSlot {
+        let mut stats = WeaponStats::new(damage, fire_interval, projectiles, Some(15_000.0));
+        stats.clip_size = Some(clip_size);
+        stats.initial_clip = Some(in_clip);
+        stats.reload_time = Some(reload_time);
+        stats.spread_degrees = 1.6;
+        stats.shot_cost = 1;
+        stats.automatic_burst_count = if manufacturer.eq_ignore_ascii_case("SynthDahl") {
+            3
+        } else {
+            0
+        };
+        let mut fp = WeaponFiringProfile::default_hitscan();
+        fp.fire_kind = if family == WeaponFamily::Launcher {
+            WeaponFireKind::RocketProjectile
+        } else {
+            WeaponFireKind::LightBullet
+        };
+        fp.speed_uu_s = 4_800.0;
+        fp.air_friction = -4.0;
+        fp.trace_extent_uu = 3.5;
+        fp.max_range_uu = 15_000.0;
+        if let Some(el) = element {
+            fp.element = DamageElement::from_str_lossy(el);
+            if fp.element.has_status_effect() {
+                fp.status = Some(StatusEffectSpec {
+                    element: fp.element,
+                    dps: 32.5,
+                    duration_s: default_status_duration_s(fp.element),
+                    base_chance: 0.18,
+                });
+            }
+        }
+        if family == WeaponFamily::Pistol {
+            let mut sp = SplashSpec::default();
+            sp.radius = 160.0;
+            sp.damage_scale = 0.8;
+            sp.full_damage = true;
+            sp.element = fp.element;
+            fp.impact_splash = Some(sp);
+        }
+        stats.firing_profile = fp;
+
+        let mut gestalt = GestaltParts::default();
+        gestalt.gestalt_def_path = Some(format!("Synth_Weap.GestaltDef_{}", family.label().replace(' ', "")));
+        gestalt.gestalt_fragments = vec![
+            format!("Synth_{}_Body", family.label().replace(' ', "")),
+            format!("Synth_{}_Barrel", family.label().replace(' ', "")),
+        ];
+        gestalt.nongestalt_meshes = vec!["Synth_Weap.Extra_Sight".to_string()];
+        gestalt.skin_material_path = Some(format!("Synth_Weap.Mat_{rarity}"));
+        gestalt.part_vector_overrides = vec![("p_EmissiveColor".to_string(), [0.9, 0.3, 0.1, 1.0])];
+
+        let mut slot = LoadoutSlot::new(
+            title,
+            manufacturer,
+            family,
+            rarity,
+            level,
+            stats,
+            gestalt,
+        );
+        slot.balance_path = Some(format!("Synth_Weap.Balance.{title}"));
+        slot.weapon_type_path = Some(format!("Synth_Weap.Type.{title}"));
+        slot.monetary_value = 1_450 + (level as i32 * 50);
+        slot.card_element = element.map(str::to_string);
+        slot.card_status_dps = element.map(|_| 32.5);
+        slot.card_status_chance = element.map(|_| 18.0);
+        slot.card_accuracy = Some(91.5);
+        slot.card_text_lines = vec![
+            "+50% Critical Hit Damage".to_string(),
+            "2.0x Weapon Zoom".to_string(),
+        ];
+        slot.card_fun_stats_markup =
+            Some("<font color=\"#FF5500\">Synth Special Trait</font>".to_string());
+        slot.grade_index = 3;
+        slot
+    }
+
+    fn make_synthetic_shield(title: &str, capacity: f32, rate: f32, delay: f32, mark: ItemMark) -> GearItem {
+        let visual = GearVisualSpec {
+            gestalt_def_path: Some("Synth_Gear.GestaltDef_Shield".to_string()),
+            gestalt_mesh_path: Some("Synth_Gear.GestaltMesh_Shield".to_string()),
+            gestalt_fragments: vec!["Synth_Shield_Body".to_string(), "Synth_Shield_Battery".to_string()],
+            skeletal_mesh_path: None,
+            material_path: Some("Synth_Gear.Mat_Shield_Blue".to_string()),
+        };
+        let mut item = GearItem::new(
+            0,
+            GearSlotKind::Shield,
+            title,
+            "SynthMfg_Shield",
+            "Rare",
+            14,
+            1_620,
+            vec![
+                GearStatRow::new("Capacity", "Capacity", capacity, format!("{}", capacity as i32), 0, Some(true)),
+                GearStatRow::new("RechargeRate", "Recharge Rate", rate, format!("{}", rate as i32), 0, Some(true)),
+                GearStatRow::new(
+                    "RechargeDelay",
+                    "Recharge Delay",
+                    delay,
+                    ow_core::fmt::fmt_f(f64::from(delay), 1),
+                    1,
+                    Some(false),
+                ),
+            ],
+            Some("Synth Nova Flavor".to_string()),
+        )
+        .with_visual(visual)
+        .with_element(Some("shock".to_string()))
+        .with_fun_stats_markup(Some("<font color=\"#44AAFF\">Releases Shock Nova</font>".to_string()))
+        .with_balance_path(Some("Synth_Gear.Balance.Shield_01".to_string()))
+        .with_definition_path(Some("Synth_Gear.Def.Shield_01".to_string()))
+        .with_grade_index(4);
+        item.mark = mark;
+        item
+    }
+
+    #[test]
+    fn wa10_full_save_load_round_trip_preserves_weapons_backpack_gear_marks_sdus_and_badass_rank() {
+        let pistol = make_synthetic_weapon(
+            "Synth_Blaze_Pistol",
+            "SynthMaliwan",
+            WeaponFamily::Pistol,
+            "Epic",
+            15,
+            142.0,
+            0.18,
+            14,
+            7,
+            1.4,
+            None,
+            Some("fire"),
+        );
+        let smg = make_synthetic_weapon(
+            "Synth_Acid_SMG",
+            "SynthDahl",
+            WeaponFamily::Smg,
+            "Rare",
+            14,
+            68.0,
+            0.11,
+            32,
+            22,
+            1.8,
+            None,
+            Some("corrosive"),
+        );
+        let shotgun = make_synthetic_weapon(
+            "Synth_Scatter_SG",
+            "SynthJakobs",
+            WeaponFamily::Shotgun,
+            "Legendary",
+            15,
+            54.0,
+            0.65,
+            6,
+            4,
+            2.1,
+            Some(8.0),
+            None,
+        );
+        let bp_sniper = make_synthetic_weapon(
+            "Synth_Longshot_SR",
+            "SynthVladof",
+            WeaponFamily::SniperRifle,
+            "Rare",
+            13,
+            310.0,
+            0.75,
+            8,
+            8,
+            2.5,
+            None,
+            Some("shock"),
+        );
+        let bp_launcher = make_synthetic_weapon(
+            "Synth_Boom_RL",
+            "SynthTorgue",
+            WeaponFamily::Launcher,
+            "Uncommon",
+            12,
+            890.0,
+            1.35,
+            3,
+            2,
+            3.9,
+            None,
+            Some("explosive"),
+        );
+
+        let mut loadout = PlayLoadout::new(vec![pistol.clone(), smg.clone(), shotgun.clone()]);
+        loadout.select_slot(1); // SMG active!
+
+        let mut inv = InventoryState::new();
+        inv.equipped_weapon_marks = [ItemMark::Favorite, ItemMark::None, ItemMark::Junk, ItemMark::None];
+
+        let mut eq_shield = make_synthetic_shield("Synth_Aegis_680", 680.0, 120.0, 2.1, ItemMark::Favorite);
+        eq_shield.id = inv.alloc_id();
+        let mut eq_grenade = GearItem::new(
+            inv.alloc_id(),
+            GearSlotKind::GrenadeMod,
+            "Synth_Storm_Mod",
+            "SynthMfg_G",
+            "Rare",
+            14,
+            980,
+            vec![
+                GearStatRow::new("Damage", "Grenade Damage", 320.0, "320", 0, Some(true)),
+                GearStatRow::new("BlastRadius", "Blast Radius", 510.0, "510", 0, Some(true)),
+                GearStatRow::new("FuseTime", "Fuse Time", 1.2, "1.2", 1, Some(false)),
+                GearStatRow::new("MaxGrenades", "Max Grenades", 2.0, "+2", 0, Some(true)),
+            ],
+            Some("Lobbed Shock".to_string()),
+        )
+        .with_element(Some("shock".to_string()))
+        .with_balance_path(Some("Synth_Gear.Balance.Grenade_01".to_string()));
+        eq_grenade.mark = ItemMark::None;
+
+        let mut eq_com = GearItem::new(
+            inv.alloc_id(),
+            GearSlotKind::ClassMod,
+            "Synth_Chrono_COM",
+            "SynthMfg_C",
+            "Epic",
+            15,
+            1_440,
+            vec![
+                GearStatRow::new("CooldownRate", "Cooldown Rate", 15.0, "+15%", 0, Some(true)),
+                GearStatRow::new("SkillBonus", "+3 SynthWard", 3.0, "+3", 0, Some(true)),
+            ],
+            None,
+        )
+        .with_balance_path(Some("Synth_Gear.Balance.COM_01".to_string()));
+        eq_com.mark = ItemMark::Favorite;
+
+        let mut eq_relic = GearItem::new(
+            inv.alloc_id(),
+            GearSlotKind::Relic,
+            "Synth_Vitality_Relic",
+            "SynthMfg_R",
+            "Rare",
+            15,
+            1_120,
+            vec![GearStatRow::new("MaxHealth", "Max Health", 18.0, "+18%", 0, Some(true))],
+            None,
+        )
+        .with_balance_path(Some("Synth_Gear.Balance.Relic_01".to_string()));
+        eq_relic.mark = ItemMark::None;
+
+        inv.equipped_gear = [Some(eq_shield), Some(eq_grenade), Some(eq_com), Some(eq_relic)];
+
+        let bp_sniper_id = inv.add_weapon_to_backpack(bp_sniper.clone()).expect("bp sniper");
+        let bp_launcher_id = inv.add_weapon_to_backpack(bp_launcher.clone()).expect("bp launcher");
+        for item in &mut inv.backpack {
+            if item.id() == bp_sniper_id {
+                item.set_mark(ItemMark::Favorite);
+            } else if item.id() == bp_launcher_id {
+                item.set_mark(ItemMark::Junk);
+            }
+        }
+        let bp_shield = make_synthetic_shield("Synth_Backup_Shield", 390.0, 75.0, 2.9, ItemMark::Junk);
+        let mut bp_relic = GearItem::new(
+            0,
+            GearSlotKind::Relic,
+            "Synth_Backup_Relic",
+            "SynthMfg_R2",
+            "Uncommon",
+            12,
+            510,
+            vec![GearStatRow::new("FireRate", "Fire Rate", 9.0, "+9%", 0, Some(true))],
+            None,
+        );
+        bp_relic.mark = ItemMark::Favorite;
+        inv.add_gear_to_backpack(bp_shield).expect("bp shield");
+        inv.add_gear_to_backpack(bp_relic).expect("bp relic");
+
+        let mut bar = BadassRankProfile::default();
+        bar.rank = 750;
+        bar.enabled = true;
+        bar.spend_token(BadassStat::GunDamage);
+        bar.spend_token(BadassStat::GunDamage);
+        bar.spend_token(BadassStat::ShieldCapacity);
+        bar.spend_token(BadassStat::GrenadeDamage);
+        bar.spend_token(BadassStat::CriticalDamage);
+
+        let mut src = PlayWorld::new(
+            test_world(),
+            test_mover(),
+            None,
+            Rc::new(RefCell::new(PlayStats::default())),
+        )
+        .with_map_name("Sanctuary_P")
+        .with_loadout(loadout)
+        .with_inventory(inv)
+        .with_money(18_450)
+        .with_eridium(80)
+        .with_badass_rank(bar.clone());
+        src.player_level = 15;
+        src.player_experience = 55_000;
+        src.badass_rank_view = Some(BadassRankTabView {
+            badass_rank: 750,
+            badass_tokens: 6,
+            bonus_stats_enabled: true,
+            ..BadassRankTabView::default()
+        });
+
+        // Upgrade Black Market SDUs (Backpack tier 2 -> 18, Bank tier 1 -> 8, Pistol tier 2 -> 400,
+        // SMG tier 1 -> 480, Grenade tier 3 -> 6 base + 2 from GrenadeMod = 8 max).
+        let _ = src.set_black_market_sdu_tier(BlackMarketSduKind::Backpack, 2);
+        let _ = src.inventory.upgrade_capacity(6); // 12 -> 18
+        let _ = src.set_black_market_sdu_tier(BlackMarketSduKind::Bank, 1);
+        let pistol_cap = src.set_black_market_sdu_tier(BlackMarketSduKind::Pistol, 2) as i32;
+        src.ammo_caps[0] = pistol_cap;
+        src.ammo_reserves[0] = 265;
+        src.apply_ammo_reserve_to_loadout(WeaponFamily::Pistol);
+        let smg_cap = src.set_black_market_sdu_tier(BlackMarketSduKind::Smg, 1) as i32;
+        src.ammo_caps[1] = smg_cap;
+        src.ammo_reserves[1] = 311;
+        src.apply_ammo_reserve_to_loadout(WeaponFamily::Smg);
+        let _ = src.set_black_market_sdu_tier(BlackMarketSduKind::Grenade, 3);
+        src.grenade_max = 8;
+        src.grenade_count = 5;
+        src.inventory.set_grenades(5, 8);
+
+        let exported = src.export_host_save(4, "Sanctuary_P");
+        assert_eq!(exported.weapons.len(), 5, "3 equipped + 2 backpack weapons");
+        assert_eq!(exported.gear.len(), 6, "4 equipped + 2 backpack gear items");
+        assert_eq!(exported.world.badass_rank, 750);
+        assert_eq!(exported.world.badass_tokens, 6);
+        assert_eq!(exported.world.backpack_sdu_level, 2);
+        assert_eq!(exported.world.bank_sdu_level, 1);
+        assert_eq!(exported.world.backpack_capacity, 18);
+        assert!(
+            exported
+                .ammo_pools
+                .iter()
+                .any(|p| p.pool_key == "Grenade" && p.current == 5 && p.max == 8 && p.sdu_level == 3)
+        );
+
+        let encoded = exported.encode_host_session().expect("encode full save");
+        assert!(
+            encoded
+                .windows(HOST_DETAIL_SECTION_MAGIC.len())
+                .any(|w| w == HOST_DETAIL_SECTION_MAGIC),
+            "full host save must include OWHD extension"
+        );
+        let decoded = decode_host_session(&encoded).expect("decode full save");
+        assert_eq!(decoded, exported);
+
+        // Import into a completely fresh PlayWorld with empty defaults.
+        let mut dst = PlayWorld::new(
+            test_world(),
+            test_mover(),
+            None,
+            Rc::new(RefCell::new(PlayStats::default())),
+        )
+        .with_map_name("Sanctuary_P");
+        let rev_before = dst.loadout_revision();
+        dst.import_host_save(&decoded);
+
+        // 1. Equipped loadout, active slot, loadout_revision bump, magazine counts, marks, and visuals.
+        assert!(
+            dst.loadout_revision() > rev_before,
+            "import_host_save must bump loadout_revision for PlayDrawer 3D upload"
+        );
+        let dst_lo = dst.loadout().expect("restored PlayLoadout");
+        assert_eq!(dst_lo.len(), 3);
+        assert_eq!(dst_lo.active_index(), 1);
+        assert_eq!(dst_lo.slots[0].display_name, "Synth_Blaze_Pistol");
+        assert_eq!(dst_lo.slots[0].manufacturer, "SynthMaliwan");
+        assert_eq!(dst_lo.slots[0].weapon_type, WeaponFamily::Pistol);
+        assert_eq!(dst_lo.slots[0].rarity_name, "Epic");
+        assert_eq!(dst_lo.slots[0].level, 15);
+        assert!((dst_lo.slots[0].stats.damage - 142.0).abs() < 1e-6);
+        assert!((dst_lo.slots[0].stats.fire_interval - 0.18).abs() < 1e-6);
+        assert_eq!(dst_lo.slots[0].stats.clip_size, Some(14));
+        assert_eq!(dst_lo.slots[0].gun.ammo().map(|a| a.in_clip), Some(7));
+        assert_eq!(dst_lo.slots[0].card_element.as_deref(), Some("fire"));
+        assert_eq!(dst_lo.slots[0].card_text_lines.len(), 2);
+        assert_eq!(dst_lo.slots[0].gestalt_fragments, pistol.gestalt_fragments);
+        assert_eq!(dst_lo.slots[0].gestalt_def_path, pistol.gestalt_def_path);
+        assert_eq!(dst_lo.slots[0].skin_material_path, pistol.skin_material_path);
+        assert_eq!(dst_lo.slots[0].part_vector_overrides, pistol.part_vector_overrides);
+        assert_eq!(dst_lo.slots[0].stats.firing_profile.fire_kind, WeaponFireKind::LightBullet);
+        assert!(dst_lo.slots[0].stats.firing_profile.impact_splash.is_some());
+
+        assert_eq!(dst_lo.slots[1].display_name, "Synth_Acid_SMG");
+        assert_eq!(dst_lo.slots[1].gun.ammo().map(|a| a.in_clip), Some(22));
+        assert_eq!(dst.gun.ammo().map(|a| a.in_clip), Some(22));
+        assert_eq!(dst_lo.slots[2].display_name, "Synth_Scatter_SG");
+        assert_eq!(dst_lo.slots[2].stats.projectiles, Some(8.0));
+        assert_eq!(dst_lo.slots[2].gun.ammo().map(|a| a.in_clip), Some(4));
+
+        assert_eq!(
+            dst.inventory().equipped_weapon_marks,
+            [ItemMark::Favorite, ItemMark::None, ItemMark::Junk, ItemMark::None]
+        );
+
+        // 2. Backpack weapons & gear + Favorite/Junk marks.
+        let bp_weapons: Vec<_> = dst
+            .inventory()
+            .backpack
+            .iter()
+            .filter_map(|item| match item {
+                BackpackItem::Weapon { slot, mark, .. } => Some((slot.display_name.as_str(), *mark)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            bp_weapons,
+            vec![
+                ("Synth_Longshot_SR", ItemMark::Favorite),
+                ("Synth_Boom_RL", ItemMark::Junk),
+            ]
+        );
+        let bp_gear: Vec<_> = dst
+            .inventory()
+            .backpack
+            .iter()
+            .filter_map(|item| match item {
+                BackpackItem::Gear(g) => Some((g.title.as_str(), g.slot, g.mark)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            bp_gear,
+            vec![
+                ("Synth_Backup_Shield", GearSlotKind::Shield, ItemMark::Junk),
+                ("Synth_Backup_Relic", GearSlotKind::Relic, ItemMark::Favorite),
+            ]
+        );
+
+        // 3. Equipped gear slots & live combat stat propagation (Shield, GrenadeMod, COM, Relic).
+        let restored_shield = dst.inventory().equipped_gear[GearSlotKind::Shield.index()]
+            .as_ref()
+            .expect("equipped shield restored");
+        assert_eq!(restored_shield.title, "Synth_Aegis_680");
+        assert_eq!(restored_shield.mark, ItemMark::Favorite);
+        assert_eq!(restored_shield.visual.gestalt_fragments.len(), 2);
+        // 680 base shield * (1 + 1% BAR ShieldCapacity) = 686.8!
+        assert!(
+            dst.host_max_shield() > 680.0,
+            "restored shield + Badass Rank bonus must update live host_max_shield, got {}",
+            dst.host_max_shield()
+        );
+        assert!((dst.host_shield_recharge_delay() - 2.1).abs() < 1e-3);
+        assert!(
+            dst.equipped_gear_stats().cooldown_rate_bonus > 0.14,
+            "restored Class Mod cooldown bonus must be active"
+        );
+        assert!(
+            dst.equipped_gear_stats().max_health_bonus > 0.17,
+            "restored Relic max health bonus must be active"
+        );
+        assert_eq!(dst.equipped_gear_stats().grenade.max_grenades_bonus, 2);
+
+        // 4. Upgraded SDUs, ammo caps/reserves, and grenades.
+        assert_eq!(dst.inventory().capacity(), 18);
+        assert_eq!(dst.black_market().row(BlackMarketSduKind::Backpack).unwrap().current_tier, 2);
+        assert_eq!(dst.black_market().row(BlackMarketSduKind::Bank).unwrap().current_tier, 1);
+        assert_eq!(dst.black_market().row(BlackMarketSduKind::Pistol).unwrap().current_tier, 2);
+        assert_eq!(dst.ammo_caps[0], 400);
+        assert_eq!(dst.ammo_reserves[0], 265);
+        assert_eq!(dst.black_market().row(BlackMarketSduKind::Smg).unwrap().current_tier, 1);
+        assert_eq!(dst.ammo_caps[1], 480);
+        assert_eq!(dst.ammo_reserves[1], 311);
+        assert_eq!(dst.black_market().row(BlackMarketSduKind::Grenade).unwrap().current_tier, 3);
+        assert_eq!(dst.grenade_max(), 8);
+        assert_eq!(dst.grenade_count, 5);
+        assert_eq!(dst.inventory().grenade_count, 5);
+        assert_eq!(dst.inventory().grenade_cap, 8);
+
+        // 5. Badass Rank, Tokens, toggle, and spent bonuses.
+        assert_eq!(dst.badass_rank().rank, 750);
+        assert!(dst.badass_rank().enabled);
+        assert!(
+            (dst.badass_rank().tokens_spent.gun_damage_pct - bar.tokens_spent.gun_damage_pct).abs()
+                < 1e-5
+        );
+        assert!(
+            (dst.badass_rank().tokens_spent.critical_damage_pct
+                - bar.tokens_spent.critical_damage_pct)
+                .abs()
+                < 1e-5
+        );
+        let dst_bar_view = dst.badass_rank_view().expect("badass_rank_view restored");
+        assert_eq!(dst_bar_view.badass_rank, 750);
+        assert_eq!(dst_bar_view.badass_tokens, 6);
+        assert!(dst_bar_view.bonus_stats_enabled);
+
+        // 6. Second re-export is lossless (idempotent across map travel / restart).
+        let reexported = dst.export_host_save(4, "Sanctuary_P");
+        assert_eq!(reexported.weapons, exported.weapons);
+        assert_eq!(reexported.gear, exported.gear);
+        assert_eq!(reexported.ammo_pools, exported.ammo_pools);
+        assert_eq!(reexported.world.badass_rank, exported.world.badass_rank);
+        assert_eq!(reexported.world.badass_tokens, exported.world.badass_tokens);
+        assert_eq!(reexported.world.backpack_sdu_level, exported.world.backpack_sdu_level);
+        assert_eq!(reexported.world.bank_sdu_level, exported.world.bank_sdu_level);
+        assert_eq!(
+            reexported.world.badass_stat_bonuses_pct,
+            exported.world.badass_stat_bonuses_pct
+        );
+    }
+
+    #[test]
+    fn wa10_continue_over_glacial_campaign_profile_preserves_grenade_sdu_and_equipped_shield() {
+        let mut src = PlayWorld::new(
+            test_world(),
+            test_mover(),
+            None,
+            Rc::new(RefCell::new(PlayStats::default())),
+        )
+        .with_map_name("Sanctuary_P")
+        .with_money(5_000)
+        .with_eridium(25);
+        src.player_level = 16;
+        src.player_experience = 60_000;
+        let mut shield = make_synthetic_shield("Synth_Titan_550", 550.0, 95.0, 2.4, ItemMark::Favorite);
+        shield.id = src.inventory.alloc_id();
+        src.inventory.equipped_gear[GearSlotKind::Shield.index()] = Some(shield);
+        let _ = src.set_black_market_sdu_tier(BlackMarketSduKind::Grenade, 3); // base 3 + 3 = 6
+        src.grenade_max = 6;
+        src.grenade_count = 4;
+        src.inventory.set_grenades(4, 6);
+
+        let exported = src.export_host_save(2, "Sanctuary_P");
+        let bytes = exported.encode_host_session().expect("encode");
+        let decoded = decode_host_session(&bytes).expect("decode");
+
+        // Import into a PlayWorld that started with Glacial_P's Lv 1 / 0 shield / 0 grenade profile.
+        let mut dst = PlayWorld::new(
+            test_world(),
+            test_mover(),
+            None,
+            Rc::new(RefCell::new(PlayStats::default())),
+        )
+        .with_map_name("Glacial_P")
+        .with_campaign_start_profile(&CampaignStartProfile::for_map("Glacial_P"));
+        assert!(dst.campaign_start_profile().is_some());
+        assert_eq!(dst.grenade_max(), 0);
+        assert!((dst.host_max_shield()).abs() < 1e-3);
+
+        dst.import_host_save(&decoded);
+        assert!(dst.campaign_start_profile().is_none());
+        assert_eq!(
+            dst.grenade_max(),
+            6,
+            "Grenade SDU tier 3 max (6) must NOT be overwritten with PLAY_FALLBACK_GRENADES (3)"
+        );
+        assert_eq!(dst.grenade_count, 4);
+        assert_eq!(dst.inventory().grenade_count, 4);
+        assert_eq!(dst.inventory().grenade_cap, 6);
+        assert!(
+            (dst.host_max_shield() - 550.0).abs() < 1e-2,
+            "Equipped 550 shield must NOT be overwritten with PLAY_FALLBACK_SHIELD, got {}",
+            dst.host_max_shield()
+        );
+    }
+
+    #[test]
+    fn wa10_legacy_empty_weapons_and_gear_save_preserves_starter_loadout_and_gear() {
+        let starter_pistol = make_synthetic_weapon(
+            "Synth_Starter_One",
+            "SynthDahl",
+            WeaponFamily::Pistol,
+            "Common",
+            8,
+            30.0,
+            0.22,
+            12,
+            12,
+            1.4,
+            None,
+            None,
+        );
+        let starter_smg = make_synthetic_weapon(
+            "Synth_Starter_Two",
+            "SynthMaliwan",
+            WeaponFamily::Smg,
+            "Uncommon",
+            8,
+            22.0,
+            0.12,
+            28,
+            28,
+            1.8,
+            None,
+            Some("fire"),
+        );
+
+        let mut dst = PlayWorld::new(
+            test_world(),
+            test_mover(),
+            None,
+            Rc::new(RefCell::new(PlayStats::default())),
+        )
+        .with_loadout(PlayLoadout::new(vec![starter_pistol, starter_smg]))
+        .with_inventory(InventoryState::with_starter_items(8, Vec::new()));
+
+        let mut legacy = PlayerSaveGame::new(1);
+        legacy.character.level = 12;
+        legacy.character.experience = 24_000;
+        legacy.wallet.money = 3_456;
+        legacy.world.active_weapon_slot = 1;
+        legacy.world.backpack_capacity = 15;
+        assert!(legacy.weapons.is_empty());
+        assert!(legacy.gear.is_empty());
+        assert!(!legacy.has_host_detail_extension());
+
+        let bytes = legacy.encode_host_session().expect("encode legacy");
+        assert!(
+            !bytes
+                .windows(HOST_DETAIL_SECTION_MAGIC.len())
+                .any(|w| w == HOST_DETAIL_SECTION_MAGIC)
+        );
+        let decoded = decode_host_session(&bytes).expect("decode legacy");
+        dst.import_host_save(&decoded);
+
+        // Starter loadout and starter equipped gear must stay intact!
+        let lo = dst.loadout().expect("starter loadout preserved");
+        assert_eq!(lo.len(), 2);
+        assert_eq!(lo.active_index(), 1);
+        assert_eq!(lo.slots[0].display_name, "Synth_Starter_One");
+        assert_eq!(lo.slots[1].display_name, "Synth_Starter_Two");
+        assert!(dst.inventory().equipped_gear[GearSlotKind::Shield.index()].is_some());
+        assert!(dst.inventory().equipped_gear[GearSlotKind::GrenadeMod.index()].is_some());
+        assert!(dst.inventory().equipped_gear[GearSlotKind::ClassMod.index()].is_some());
+        assert!(dst.inventory().equipped_gear[GearSlotKind::Relic.index()].is_some());
+        assert_eq!(dst.player_level(), 12);
+        assert_eq!(dst.player_money(), 3_456);
+        assert_eq!(dst.inventory().capacity(), 15);
+    }
+
+    #[test]
+    fn wa10_legacy_v1_core_weapons_and_gear_without_owhd_reconstruct_cleanly() {
+        let mut save = PlayerSaveGame::new(5);
+        save.character.level = 10;
+        save.world.active_weapon_slot = 2; // sparse slot 2 -> remaps to dense index 1!
+
+        let mut w0 = SaveWeaponRecord::default();
+        w0.title = "Synth_Legacy_Pistol".to_string();
+        w0.manufacturer = "SynthMfg_A".to_string();
+        w0.weapon_family = 0;
+        w0.level = 10;
+        w0.rarity_name = "Blue".to_string();
+        w0.monetary_value = 600;
+        w0.equipped_slot = Some(0);
+        w0.mark = SaveItemMark::Favorite;
+        save.weapons.push(w0);
+
+        let mut w2 = SaveWeaponRecord::default();
+        w2.title = "Synth_Legacy_Shotgun".to_string();
+        w2.manufacturer = "SynthMfg_B".to_string();
+        w2.weapon_family = 3;
+        w2.level = 10;
+        w2.rarity_name = "Purple".to_string();
+        w2.monetary_value = 900;
+        w2.equipped_slot = Some(2);
+        w2.mark = SaveItemMark::Junk;
+        save.weapons.push(w2);
+
+        let mut g0 = SaveGearRecord::default();
+        g0.slot_kind = SaveGearSlotKind::Shield;
+        g0.title = "Synth_Legacy_Shield".to_string();
+        g0.manufacturer = "SynthMfg_S".to_string();
+        g0.level = 10;
+        g0.rarity_name = "Green".to_string();
+        g0.monetary_value = 450;
+        g0.equipped = true;
+        g0.mark = SaveItemMark::Favorite;
+        save.gear.push(g0);
+
+        assert!(!save.has_host_detail_extension());
+        let bytes = save.encode_host_session().expect("encode legacy v1");
+        let decoded = decode_host_session(&bytes).expect("decode legacy v1");
+
+        let mut dst = PlayWorld::new(
+            test_world(),
+            test_mover(),
+            None,
+            Rc::new(RefCell::new(PlayStats::default())),
+        );
+        dst.import_host_save(&decoded);
+
+        let lo = dst.loadout().expect("reconstructed loadout");
+        assert_eq!(lo.len(), 2);
+        assert_eq!(lo.active_index(), 1, "sparse active_weapon_slot 2 must map to dense index 1");
+        assert_eq!(lo.slots[0].display_name, "Synth_Legacy_Pistol");
+        assert_eq!(lo.slots[1].display_name, "Synth_Legacy_Shotgun");
+        assert_eq!(lo.slots[1].weapon_type, WeaponFamily::Shotgun);
+        assert_eq!(lo.slots[1].stats.projectiles, Some(8.0));
+        assert_eq!(dst.inventory().equipped_weapon_marks[0], ItemMark::Favorite);
+        assert_eq!(dst.inventory().equipped_weapon_marks[1], ItemMark::Junk);
+        let sh = dst.inventory().equipped_gear[GearSlotKind::Shield.index()]
+            .as_ref()
+            .expect("legacy shield restored");
+        assert_eq!(sh.title, "Synth_Legacy_Shield");
+        assert_eq!(sh.mark, ItemMark::Favorite);
+        assert!(dst.host_max_shield() > 100.0);
+    }
+
+    #[test]
+    fn wa10_menumap_continue_handoff_preserves_full_loadout_gear_sdus_and_badass_rank() {
+        use crate::pause_movie::FRONT_END_MENU_MAP_NAME;
+
+        let gun = make_synthetic_weapon(
+            "Synth_Carryover_Rifle",
+            "SynthVladof",
+            WeaponFamily::AssaultRifle,
+            "Epic",
+            18,
+            195.0,
+            0.13,
+            30,
+            19,
+            2.2,
+            None,
+            Some("slag"),
+        );
+        let mut src_inv = InventoryState::new();
+        src_inv.equipped_weapon_marks[0] = ItemMark::Favorite;
+        let mut sh = make_synthetic_shield("Synth_Carryover_Shield", 740.0, 140.0, 1.9, ItemMark::Favorite);
+        sh.id = src_inv.alloc_id();
+        src_inv.equipped_gear[GearSlotKind::Shield.index()] = Some(sh);
+
+        let mut src = PlayWorld::new(
+            test_world(),
+            test_mover(),
+            None,
+            Rc::new(RefCell::new(PlayStats::default())),
+        )
+        .with_map_name("SouthernShelf_P")
+        .with_loadout(PlayLoadout::new(vec![gun]))
+        .with_inventory(src_inv)
+        .with_money(7_777)
+        .with_eridium(33);
+        src.player_level = 18;
+        src.badass_rank.rank = 999;
+        src.badass_rank.spend_token(BadassStat::GunDamage);
+        src.badass_rank_view = Some(BadassRankTabView {
+            badass_rank: 999,
+            badass_tokens: 5,
+            bonus_stats_enabled: true,
+            ..BadassRankTabView::default()
+        });
+        let _ = src.set_black_market_sdu_tier(BlackMarketSduKind::Grenade, 2);
+        src.grenade_max = 5;
+        src.grenade_count = 4;
+        src.inventory.set_grenades(4, 5);
+
+        let disk_save = decode_host_session(
+            &src.export_host_save(3, "SouthernShelf_P")
+                .encode_host_session()
+                .expect("encode"),
+        )
+        .expect("decode");
+
+        // Menumap_P starts with NO loadout and empty inventory; ContinueSession imports then
+        // re-exports carryover via ActionBridge.
+        let bridge = ActionBridge::default();
+        let mut menumap = PlayWorld::new(
+            test_world(),
+            test_mover(),
+            None,
+            Rc::new(RefCell::new(PlayStats::default())),
+        )
+        .with_action_bridge(bridge.clone())
+        .with_map_name(FRONT_END_MENU_MAP_NAME)
+        .with_front_end_open(true, true, 3, Some("Lv 18 Maya".to_string()))
+        .with_pending_continue_save(Some(disk_save));
+        assert!(menumap.loadout().is_none());
+
+        menumap.execute_front_end_action(FrontEndMenuAction::ContinueSession { save_slot: 3 });
+        let carryover = bridge
+            .take_session_save()
+            .expect("Menumap ContinueSession must export carryover save");
+        assert_eq!(carryover.weapons.len(), 1);
+        assert_eq!(carryover.weapons[0].title, "Synth_Carryover_Rifle");
+        assert_eq!(carryover.weapons[0].mark, SaveItemMark::Favorite);
+        assert_eq!(carryover.gear.len(), 1);
+        assert_eq!(carryover.gear[0].title, "Synth_Carryover_Shield");
+        assert_eq!(carryover.world.badass_rank, 999);
+        assert_eq!(carryover.world.badass_tokens, 5);
+        assert!(
+            carryover
+                .ammo_pools
+                .iter()
+                .any(|p| p.pool_key == "Grenade" && p.current == 4 && p.max == 5 && p.sdu_level == 2)
+        );
+    }
+}

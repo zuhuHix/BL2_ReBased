@@ -113,6 +113,12 @@ pub const FLAG_GLACIAL_GATE_UNLOCKED: &str = "glacial_gate_unlocked";
 pub const FLAG_KNUCKLE_DRAGGER_DEFEATED_ALIAS: &str = "knuckle_dragger_defeated";
 /// Chapter 1 Windshear Waste exit unlocked flag (`UNVERIFIED` host stand-in).
 pub const FLAG_GLACIAL_EXIT_UNLOCKED: &str = "glacial_exit_unlocked";
+/// Chapter 2 Liar's Berg opening bandit raid cleared flag (`UNVERIFIED` host stand-in).
+pub const FLAG_LIARS_BERG_CLEARED: &str = "liars_berg_cleared";
+/// Chapter 2 Sir Hammerlock met & Claptrap eye-repair beat completed flag (`UNVERIFIED` host stand-in).
+pub const FLAG_HAMMERLOCK_MET: &str = "hammerlock_met";
+/// Chapter 2 Captain Flynt ship elevator lever activated flag (`UNVERIFIED` host stand-in).
+pub const FLAG_FLYNT_ELEVATOR_ACTIVATED: &str = "flynt_elevator_activated";
 /// Chapter 2 Captain Flynt defeated short alias flag (`UNVERIFIED` host stand-in).
 pub const FLAG_CAPTAIN_FLYNT_DEFEATED_ALIAS: &str = "captain_flynt_defeated";
 /// Chapter 2 Southern Shelf exit unlocked flag (`UNVERIFIED` host stand-in).
@@ -191,6 +197,8 @@ pub const DOOR_TAG_GLACIAL_SIDE_DOOR: &str = "glacial_side_door";
 pub const DOOR_TAG_LIARS_BERG_BARRIER: &str = "liars_berg_barrier";
 /// Chapter 2 Boom & Bewm arena exit gate door tag (`UNVERIFIED` host stand-in).
 pub const DOOR_TAG_BOOM_BEWM_GATE: &str = "boom_bewm_gate";
+/// Chapter 2 Captain Flynt ship elevator door/platform tag (`UNVERIFIED` host stand-in).
+pub const DOOR_TAG_FLYNT_ELEVATOR: &str = "flynt_ship_elevator";
 
 /// Maximum `[E]` interaction range in Unreal units (matches `PLAYER_INTERACTION_DISTANCE`).
 pub const STORY_INTERACT_RANGE_UU: f32 = PLAYER_INTERACTION_DISTANCE;
@@ -538,8 +546,8 @@ const NPC_TALK_ANIM_SEC: f32 = 2.5;
 const INTERACT_AIM_DOT_MIN: f64 = 0.25;
 /// Close-range proximity distance (uu) allowing `[E]` interact regardless of exact pitch (`UNVERIFIED`).
 const INTERACT_CLOSE_PROXIMITY_UU: f64 = 180.0;
-/// Number of Bullymongs in Chapter 2's Liar's Berg opening wave (`UNVERIFIED`).
-const LIARS_BERG_BULLYMONG_WAVE_COUNT: u32 = 3;
+/// Number of Bandits in Chapter 2's Liar's Berg opening raid wave (`UNVERIFIED`).
+const LIARS_BERG_BANDIT_WAVE_COUNT: u32 = 3;
 /// Destructible HP for Chapter 2's Liar's Berg electric fence fuse box (`UNVERIFIED`).
 const LIARS_BERG_FUSE_BOX_HP: f32 = 100.0;
 /// Destructible HP for Chapter 2's hostile Big Bertha cannon turret (`UNVERIFIED`).
@@ -5691,8 +5699,31 @@ impl EarlyCampaignController {
 
         // Preserve caller-supplied / cooked portals when present; otherwise seed spawn-anchored
         // stand-in portals for known opening-campaign maps so transitions remain reachable.
+        // For Chapter 1 (`Glacial_P`), enforce that any forward portal to `SouthernShelf_P` stays
+        // strictly gated on `FLAG_CLAPTRAP_EYE_RETURNED` (or `FLAG_GLACIAL_EXIT_UNLOCKED`), never
+        // unlocking prematurely on `FLAG_KNUCKLE_DRAGGER_DEFEATED` before returning Claptrap's eye.
         let portals = if portals.portals().is_empty() {
             build_spawn_anchored_portals(mode, origin, spawn_yaw)
+        } else if mode == MapMode::Chapter1Glacial {
+            let normalized: Vec<LevelTravelPortal> = portals
+                .portals()
+                .iter()
+                .cloned()
+                .map(|mut p| {
+                    if p.destination_map.eq_ignore_ascii_case("SouthernShelf_P") {
+                        let already_eye_gated = p.locked_by_story_flag.as_deref().is_some_and(|f| {
+                            f.eq_ignore_ascii_case(FLAG_CLAPTRAP_EYE_RETURNED)
+                                || f.eq_ignore_ascii_case(FLAG_GLACIAL_EXIT_UNLOCKED)
+                        });
+                        if !already_eye_gated {
+                            p.locked_by_story_flag = Some(FLAG_CLAPTRAP_EYE_RETURNED.to_string());
+                            p.locked_hint = Some("Return Claptrap's Eye".to_string());
+                        }
+                    }
+                    p
+                })
+                .collect();
+            LevelTravelPortalSet::new(normalized)
         } else {
             portals
         };
@@ -5752,7 +5783,14 @@ impl EarlyCampaignController {
         let eye_returned = save.has_story_flag(FLAG_CLAPTRAP_EYE_RETURNED)
             || save.has_story_flag(FLAG_GLACIAL_EXIT_UNLOCKED)
             || save.mission_status(MISSION_BLINDSIDED) == MissionSaveStatus::Completed;
-        let claptrap_blinded = mode == MapMode::Chapter1Glacial && eye_rip_done && !eye_returned;
+        let claptrap_blinded = match mode {
+            MapMode::Chapter1Glacial => eye_rip_done && !eye_returned,
+            MapMode::Chapter2SouthernShelf => {
+                !save.has_story_flag(FLAG_LIARS_BERG_CLEARED)
+                    && !save.has_story_flag(FLAG_HAMMERLOCK_MET)
+            }
+            _ => false,
+        };
         let pistol_cabinet_unlocked = mode != MapMode::Chapter1Glacial || eye_rip_done;
 
         let followed_ch1 = save
@@ -5763,8 +5801,14 @@ impl EarlyCampaignController {
                     .iter()
                     .any(|o| o.eq_ignore_ascii_case("follow_claptrap"))
             });
-        let glacial_escort_stage = if mode != MapMode::Chapter1Glacial || eye_rip_done || followed_ch1
-        {
+        let past_shelter_ch1 = eye_rip_done
+            || followed_ch1
+            || eye_returned
+            || save.has_story_flag(FLAG_GLACIAL_GATE_UNLOCKED)
+            || save.has_story_flag(FLAG_KNUCKLE_DRAGGER_DEFEATED)
+            || save.has_story_flag(FLAG_CLAPTRAP_EYE_PICKED_UP)
+            || save.is_boss_defeated(BOSS_ID_KNUCKLE_DRAGGER);
+        let glacial_escort_stage = if mode != MapMode::Chapter1Glacial || past_shelter_ch1 {
             GlacialEscortStage::Completed
         } else if fresh_glacial_opening {
             GlacialEscortStage::Opening
@@ -6053,24 +6097,24 @@ impl EarlyCampaignController {
                 hl.feet_pos_uu = pos;
                 hl.home_pos_uu = pos;
             }
-            // Anchor Liar's Berg Bullymong attackers around Sir Hammerlock's town position so the
+            // Anchor Liar's Berg Bandit attackers around Sir Hammerlock's town position so the
             // opening defense fight takes place in Liar's Berg instead of blocking the arrival cave
             // (**UNVERIFIED** host placement).
             let berg_yaw = yaw_toward_f32(pos, self.spawn_origin_uu, self.spawn_yaw_rad);
-            if let Some(m1) = self.actors.iter_mut().find(|a| a.id == "liars_berg_monglet_1") {
+            if let Some(b1) = self.actors.iter_mut().find(|a| a.id == "liars_berg_bandit_1") {
                 let p = anchor_yaw(pos, berg_yaw, [420.0, -170.0, 0.0]);
-                m1.feet_pos_uu = p;
-                m1.home_pos_uu = p;
+                b1.feet_pos_uu = p;
+                b1.home_pos_uu = p;
             }
-            if let Some(m2) = self.actors.iter_mut().find(|a| a.id == "liars_berg_monglet_2") {
+            if let Some(b2) = self.actors.iter_mut().find(|a| a.id == "liars_berg_bandit_2") {
                 let p = anchor_yaw(pos, berg_yaw, [460.0, 175.0, 0.0]);
-                m2.feet_pos_uu = p;
-                m2.home_pos_uu = p;
+                b2.feet_pos_uu = p;
+                b2.home_pos_uu = p;
             }
-            if let Some(ad) = self.actors.iter_mut().find(|a| a.id == "liars_berg_adult_1") {
+            if let Some(b3) = self.actors.iter_mut().find(|a| a.id == "liars_berg_bandit_3") {
                 let p = anchor_yaw(pos, berg_yaw, [600.0, 0.0, 0.0]);
-                ad.feet_pos_uu = p;
-                ad.home_pos_uu = p;
+                b3.feet_pos_uu = p;
+                b3.home_pos_uu = p;
             }
             // Place Claptrap beside Hammerlock in Liar's Berg (or by the ship portal once Flynt is
             // already defeated in a continued save), unless a cooked `Pawn_ClapTrap_Ep2` anchor
@@ -6154,16 +6198,21 @@ impl EarlyCampaignController {
                 .find(|it| it.id.eq_ignore_ascii_case(INTERACTABLE_FLYNT_ELEVATOR_LEVER))
             {
                 lever.position_uu = pos;
+                lever.target_door_tag = Some(DOOR_TAG_FLYNT_ELEVATOR.to_string());
+                lever.auto_open_door = true;
             } else {
-                self.interactables.push(
-                    StoryInteractable::power_switch(
-                        INTERACTABLE_FLYNT_ELEVATOR_LEVER,
-                        "Elevator Lever",
-                        pos,
-                        None,
-                    )
-                    .with_prompt("[E] Operate Elevator Lever"),
-                );
+                let mut lever = StoryInteractable::power_switch(
+                    INTERACTABLE_FLYNT_ELEVATOR_LEVER,
+                    "Elevator Lever",
+                    pos,
+                    Some(DOOR_TAG_FLYNT_ELEVATOR.to_string()),
+                )
+                .with_prompt("[E] Operate Elevator Lever")
+                .with_auto_open_door(true);
+                if self.save.has_story_flag(FLAG_FLYNT_ELEVATOR_ACTIVATED) {
+                    lever.state = StoryInteractableState::Activated;
+                }
+                self.interactables.push(lever);
             }
         }
 
@@ -6505,7 +6554,7 @@ impl EarlyCampaignController {
                     }) {
                         return Some((
                             enemy.feet_pos_uu,
-                            "Clear Bullymongs at Liar's Berg".to_string(),
+                            "Clear Bandits at Liar's Berg".to_string(),
                         ));
                     }
                 }
@@ -6641,6 +6690,11 @@ impl EarlyCampaignController {
                 StoryInteractableKind::PowerSwitch
                     if item.state == StoryInteractableState::Ready =>
                 {
+                    if item.id.eq_ignore_ascii_case(INTERACTABLE_FLYNT_ELEVATOR_LEVER)
+                        && !self.save.is_boss_defeated(BOSS_ID_BOOM_BEWM)
+                    {
+                        continue;
+                    }
                     beacons.push(LootBeamVisual {
                         position: item.position_uu,
                         color_rgb: [0.16, 0.80, 1.0],
@@ -7701,18 +7755,19 @@ impl EarlyCampaignController {
                 // 4. Barge exit gate (`"windshear_exit_gate"`): bind ALL real `DropshipDoorFront`
                 //    leaves near `LevelTravelStation_1` / `SouthernShelf_P` portal, NEVER
                 //    non-colliding `HyperionContainerDoor` debris (`InterpActor_34`).
+                //    Strictly gated on returning Claptrap's eye (`FLAG_CLAPTRAP_EYE_RETURNED` /
+                //    `FLAG_GLACIAL_EXIT_UNLOCKED`), NEVER on `FLAG_KNUCKLE_DRAGGER_DEFEATED`.
                 if let Some(exit_pos) = self
                     .portal_position_for_destination("SouthernShelf_P")
                     .or_else(|| self.cooked_ch1_anchors.knuckle_dragger)
                 {
                     let exit_open = self.save.has_story_flag(FLAG_GLACIAL_EXIT_UNLOCKED)
-                        || self.save.has_story_flag(FLAG_CLAPTRAP_EYE_RETURNED)
-                        || self.save.has_story_flag(FLAG_KNUCKLE_DRAGGER_DEFEATED);
+                        || self.save.has_story_flag(FLAG_CLAPTRAP_EYE_RETURNED);
                     let lock = if exit_open {
                         DoorLockState::Unlocked
                     } else {
                         DoorLockState::LockedByStory {
-                            reason: "Recover Claptrap's Eye".to_string(),
+                            reason: "Return Claptrap's Eye".to_string(),
                         }
                     };
                     let _ = bind_matching_story_door(
@@ -7749,7 +7804,7 @@ impl EarlyCampaignController {
                             active: barrier_active,
                         },
                         &["CorrugatedGateHoles"],
-                        &[],
+                        &["Elevator", "Lift", "BrewstersElevator", "ShipLift"],
                         true,
                         false,
                     );
@@ -7776,7 +7831,32 @@ impl EarlyCampaignController {
                         DOOR_TAG_BOOM_BEWM_GATE,
                         lock,
                         &["FlyntMainGateDestroyed", "CorrugatedGateMed"],
-                        &[],
+                        &["Elevator", "Lift", "BrewstersElevator", "ShipLift"],
+                        true,
+                        false,
+                    );
+                }
+                if let Some(lever_pos) = self.cooked_ch2_anchors.flynt_elevator_lever.or_else(|| {
+                    self.interactables
+                        .get_by_id(INTERACTABLE_FLYNT_ELEVATOR_LEVER)
+                        .map(|it| it.position_uu)
+                }) {
+                    let elevator_open = self.save.has_story_flag(FLAG_FLYNT_ELEVATOR_ACTIVATED);
+                    let lock = if elevator_open {
+                        DoorLockState::Unlocked
+                    } else {
+                        DoorLockState::LockedByStory {
+                            reason: "Operate Elevator Lever".to_string(),
+                        }
+                    };
+                    let _ = bind_matching_story_door(
+                        doors,
+                        lever_pos,
+                        2_800.0,
+                        DOOR_TAG_FLYNT_ELEVATOR,
+                        lock,
+                        &["Elevator", "Lift", "BrewstersElevator", "ShipLift", "Gate"],
+                        &["CorrugatedGateHoles", "FlyntMainGateDestroyed", "CorrugatedGateMed"],
                         true,
                         false,
                     );
@@ -9183,10 +9263,137 @@ impl EarlyCampaignController {
             BlindExitStage::ThroughBackExit => {
                 if wp_empty {
                     self.blind_exit_stage = BlindExitStage::Done;
+                    // Once Blind Claptrap has cleared the Back Exit into Frostbite Crevasse,
+                    // route him cleanly along cooked `WillowAIMoveNode`s down to the player-side
+                    // approach node outside `windshear_exit_gate` while the player fights Knuckle
+                    // Dragger so he arrives organically without teleporting on eye pickup
+                    // (`UNVERIFIED` host choreography).
+                    if !self.cooked_ch1_anchors.move_nodes_slice().is_empty()
+                        && let Some(barge_wait) = self.resolve_glacial_barge_wait_pos(doors, None)
+                    {
+                        self.route_claptrap_to(barge_wait);
+                    }
                 }
             }
             BlindExitStage::Inactive | BlindExitStage::Done => {}
         }
+    }
+
+    /// Computes a safe, player-approach-side wait coordinate outside Chapter 1's locked Hyperion
+    /// Barge exit (`"windshear_exit_gate"`) via a gate-blocked BFS over cooked `WillowAIMoveNode`s
+    /// starting near Knuckle Dragger's arena (`>= 160 uu` outside any barge gate leaf; falls back
+    /// to a 220 uu offset toward Knuckle Dragger when no cooked move nodes are loaded; `UNVERIFIED`).
+    fn resolve_glacial_barge_wait_pos(
+        &self,
+        doors: &DoorsState,
+        ref_pos_opt: Option<[f32; 3]>,
+    ) -> Option<[f32; 3]> {
+        let gate_centers: Vec<[f32; 3]> = doors
+            .doors()
+            .iter()
+            .filter(|d| d.story_tag.as_deref() == Some("windshear_exit_gate"))
+            .map(door_rest_center)
+            .filter(|p| is_finite_vec3(*p))
+            .collect();
+        let portal_pos = self.portal_position_for_destination("SouthernShelf_P");
+        let barge_pos = gate_centers.first().copied().or(portal_pos)?;
+        let kd_ref = self
+            .cooked_ch1_anchors
+            .knuckle_dragger
+            .or(ref_pos_opt)
+            .unwrap_or(barge_pos);
+        let move_nodes = self.cooked_ch1_anchors.move_nodes_slice();
+        let seg_hits_gate = |a: [f32; 3], b: [f32; 3]| -> bool {
+            gate_centers.iter().any(|&g| {
+                let abx = f64::from(b[0] - a[0]);
+                let aby = f64::from(b[1] - a[1]);
+                let ab2 = abx * abx + aby * aby;
+                let t = if ab2 > 1e-6 {
+                    ((f64::from(g[0] - a[0]) * abx + f64::from(g[1] - a[1]) * aby) / ab2)
+                        .clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let cx = f64::from(a[0]) + abx * t;
+                let cy = f64::from(a[1]) + aby * t;
+                let dx = cx - f64::from(g[0]);
+                let dy = cy - f64::from(g[1]);
+                let dz = f64::from(a[2] + (b[2] - a[2]) * t as f32 - g[2]);
+                dx * dx + dy * dy <= 260.0 * 260.0 && dz.abs() <= 400.0
+            })
+        };
+        let min_gate_dist_sq = |p: [f32; 3]| -> f64 {
+            if gate_centers.is_empty() {
+                dist_sq_f64(p, barge_pos).unwrap_or(f64::INFINITY)
+            } else {
+                gate_centers
+                    .iter()
+                    .filter_map(|&g| dist_sq_f64(p, g))
+                    .fold(f64::INFINITY, f64::min)
+            }
+        };
+        let mut best_reachable: Option<([f32; 3], f64)> = None;
+        if !move_nodes.is_empty() {
+            let start_idx = move_nodes
+                .iter()
+                .enumerate()
+                .filter(|(_, n)| is_finite_vec3(n.location_uu))
+                .min_by(|(_, a), (_, b)| {
+                    let da = dist_sq_f64(a.location_uu, kd_ref).unwrap_or(f64::INFINITY);
+                    let db = dist_sq_f64(b.location_uu, kd_ref).unwrap_or(f64::INFINITY);
+                    da.total_cmp(&db)
+                })
+                .map(|(i, _)| i);
+            if let Some(s_idx) = start_idx {
+                let mut visited = vec![false; move_nodes.len()];
+                let mut queue = VecDeque::new();
+                visited[s_idx] = true;
+                queue.push_back(s_idx);
+                while let Some(u) = queue.pop_front() {
+                    let pu = move_nodes[u].location_uu;
+                    let gd2 = min_gate_dist_sq(pu);
+                    if gd2 >= 160.0 * 160.0 && best_reachable.is_none_or(|(_, bd2)| gd2 < bd2) {
+                        best_reachable = Some((pu, gd2));
+                    }
+                    // Traverse both explicit cooked links and walkable ramp proximity neighbors
+                    // (`<= 850 uu`, `|dz| <= 320 uu`), blocking any edge that crosses a locked
+                    // barge gate leaf.
+                    for (v, node_v) in move_nodes.iter().enumerate() {
+                        if visited[v] || !is_finite_vec3(node_v.location_uu) {
+                            continue;
+                        }
+                        let pv = node_v.location_uu;
+                        let linked = move_nodes[u]
+                            .next_indices_slice()
+                            .iter()
+                            .chain(move_nodes[u].prev_indices_slice().iter())
+                            .any(|&idx| usize::from(idx) == v);
+                        let dz = (pv[2] - pu[2]).abs();
+                        let near_walkable = dz <= 320.0
+                            && dist_sq_f64(pu, pv).is_some_and(|d2| d2 <= 850.0 * 850.0);
+                        if (linked || near_walkable) && !seg_hits_gate(pu, pv) {
+                            visited[v] = true;
+                            queue.push_back(v);
+                        }
+                    }
+                }
+            }
+        }
+        let dest = best_reachable.map(|(p, _)| p).unwrap_or_else(|| {
+            let dx = f64::from(kd_ref[0] - barge_pos[0]);
+            let dy = f64::from(kd_ref[1] - barge_pos[1]);
+            let len = sqrt_f64(dx * dx + dy * dy);
+            if len.is_finite() && len > 1.0 {
+                [
+                    barge_pos[0] + (dx / len * 220.0) as f32,
+                    barge_pos[1] + (dy / len * 220.0) as f32,
+                    barge_pos[2],
+                ]
+            } else {
+                barge_pos
+            }
+        });
+        Some(dest)
     }
 
     fn trigger_glacial_echo_handover(
@@ -9314,16 +9521,21 @@ impl EarlyCampaignController {
                 }
             }
             MapMode::Chapter2SouthernShelf => {
-                // Re-apply already-disabled barrier / unlocked Boom Bewm gate on reload.
+                // Re-apply already-disabled barrier / unlocked Boom Bewm gate / Flynt elevator on reload.
                 if self.save.has_story_flag(FLAG_LIARS_BERG_POWER_ON) {
                     doors.disable_barrier_by_fuse_box(INTERACTABLE_LIARS_BERG_FUSE_BOX);
                     doors.unlock_by_tag(DOOR_TAG_LIARS_BERG_BARRIER);
+                    let _ = doors.set_open_by_tag(DOOR_TAG_LIARS_BERG_BARRIER, true);
                 }
                 if self.save.is_boss_defeated(BOSS_ID_BOOM_BEWM)
                     || self.save.has_story_flag(FLAG_BOOM_BEWM_DEFEATED)
                 {
                     doors.unlock_by_tag(DOOR_TAG_BOOM_BEWM_GATE);
                     let _ = doors.set_open_by_tag(DOOR_TAG_BOOM_BEWM_GATE, true);
+                }
+                if self.save.has_story_flag(FLAG_FLYNT_ELEVATOR_ACTIVATED) {
+                    doors.unlock_by_tag(DOOR_TAG_FLYNT_ELEVATOR);
+                    let _ = doors.set_open_by_tag(DOOR_TAG_FLYNT_ELEVATOR, true);
                 }
 
                 if self.save.mission_status(MISSION_CLEANING_UP_THE_BERG)
@@ -9333,13 +9545,13 @@ impl EarlyCampaignController {
                     self.queue_dialog_and_echo(
                         "Sir Hammerlock",
                         "Echo-SirHammerlock",
-                        "[UNVERIFIED] Sir Hammerlock reports Bullymongs attacking Liar's Berg.",
+                        "[UNVERIFIED] Sir Hammerlock reports Captain Flynt's bandits raiding Liar's Berg.",
                         DialogDelivery { is_echo: true, priority: 80, duration_sec: 3.5 },
                     );
                     self.trigger_mission_fanfare(
                         MissionFanfareKind::Accepted,
                         "CLEANING UP THE BERG",
-                        Some("Clear Bullymong attackers in Liar's Berg"),
+                        Some("Clear raiding bandits in Liar's Berg"),
                     );
                 }
             }
@@ -9895,6 +10107,7 @@ impl EarlyCampaignController {
             && !self.is_hud_booted()
             && !self.claptrap_greeted_player
             && !self.has_completed_objective(MISSION_MY_FIRST_GUN, "follow_claptrap");
+        let ready_to_return_claptrap_eye = self.is_ready_to_return_claptrap_eye();
         let mut emit_rummage_pos: Option<[f32; 3]> = None;
         let mut attack_sfx: Vec<StoryWorldSfxEvent> = Vec::new();
 
@@ -10131,7 +10344,14 @@ impl EarlyCampaignController {
                 let claptrap_in_opening = is_claptrap
                     && self.mode == MapMode::Chapter1Glacial
                     && !matches!(self.opening_phase, OpeningCinematicPhase::Complete);
-                if claptrap_front_door_scanning || claptrap_in_opening {
+                let waiting_for_eye_return = is_claptrap
+                    && ready_to_return_claptrap_eye
+                    && player_pos_valid
+                    && dist_sq_f64(actor.feet_pos_uu, player_pos_uu).is_some_and(|d2| {
+                        d2 <= f64::from(STORY_INTERACT_RANGE_UU)
+                            * f64::from(STORY_INTERACT_RANGE_UU)
+                    });
+                if claptrap_front_door_scanning || claptrap_in_opening || waiting_for_eye_return {
                     actor.waiting_for_player = false;
                 } else if player_too_far || waiting_at_rendezvous {
                     actor.waiting_for_player = true;
@@ -10243,7 +10463,8 @@ impl EarlyCampaignController {
                     claptrap_ch1_rummaging && is_claptrap && !moving;
                 let claptrap_is_blind = is_claptrap
                     && self.claptrap_blinded
-                    && !self.save.has_story_flag(FLAG_CLAPTRAP_EYE_RETURNED);
+                    && (self.mode != MapMode::Chapter1Glacial
+                        || !self.save.has_story_flag(FLAG_CLAPTRAP_EYE_RETURNED));
                 if !moving
                     && !waiting_at_closed_door
                     && !claptrap_front_door_scanning
@@ -10556,6 +10777,7 @@ impl EarlyCampaignController {
                     self.save.mark_story_flag(FLAG_KNUCKLE_DRAGGER_DEFEATED);
                     self.save.mark_story_flag(FLAG_KNUCKLE_DRAGGER_DEFEATED_ALIAS);
                     self.save.mark_story_flag(FLAG_CLAPTRAP_EYE_PICKED_UP);
+                    self.glacial_escort_stage = GlacialEscortStage::Completed;
                     let eye_pos_opt = self
                         .interactables
                         .get_by_id(INTERACTABLE_CLAPTRAP_EYE)
@@ -10585,131 +10807,36 @@ impl EarlyCampaignController {
                         DialogDelivery { is_echo: true, priority: 92, duration_sec: 4.0 },
                         Some(VO_EP1_EYE_RECOVERED),
                     );
-                    // Stage Claptrap down on the player-approach side of the Hyperion Barge exit
-                    // (`windshear_exit_gate`) once the player recovers his eye in Frostbite
-                    // Crevasse, by running a gate-blocked BFS over cooked `WillowAIMoveNode`s
-                    // starting from Knuckle Dragger's arena and picking the reachable node
-                    // closest to (but >= 160 uu outside) any locked `windshear_exit_gate` leaf.
-                    // Turning in his eye then opens the barge gate right behind him (`UNVERIFIED`
-                    // host stand-in placement).
-                    if self.mode == MapMode::Chapter1Glacial {
-                        let gate_centers: Vec<[f32; 3]> = doors
-                            .doors()
-                            .iter()
-                            .filter(|d| d.story_tag.as_deref() == Some("windshear_exit_gate"))
-                            .map(door_rest_center)
-                            .filter(|p| is_finite_vec3(*p))
-                            .collect();
-                        let portal_pos = self.portal_position_for_destination("SouthernShelf_P");
-                        if let Some(barge_pos) = gate_centers.first().copied().or(portal_pos) {
-                            let kd_ref = self
-                                .cooked_ch1_anchors
-                                .knuckle_dragger
-                                .or(eye_pos_opt)
-                                .unwrap_or(barge_pos);
-                            let move_nodes = self.cooked_ch1_anchors.move_nodes_slice();
-                            let seg_hits_gate = |a: [f32; 3], b: [f32; 3]| -> bool {
-                                gate_centers.iter().any(|&g| {
-                                    let abx = f64::from(b[0] - a[0]);
-                                    let aby = f64::from(b[1] - a[1]);
-                                    let ab2 = abx * abx + aby * aby;
-                                    let t = if ab2 > 1e-6 {
-                                        ((f64::from(g[0] - a[0]) * abx
-                                            + f64::from(g[1] - a[1]) * aby)
-                                            / ab2)
-                                            .clamp(0.0, 1.0)
-                                    } else {
-                                        0.0
-                                    };
-                                    let cx = f64::from(a[0]) + abx * t;
-                                    let cy = f64::from(a[1]) + aby * t;
-                                    let dx = cx - f64::from(g[0]);
-                                    let dy = cy - f64::from(g[1]);
-                                    let dz = f64::from(a[2] + (b[2] - a[2]) * t as f32 - g[2]);
-                                    dx * dx + dy * dy <= 260.0 * 260.0 && dz.abs() <= 400.0
-                                })
-                            };
-                            let min_gate_dist_sq = |p: [f32; 3]| -> f64 {
-                                if gate_centers.is_empty() {
-                                    dist_sq_f64(p, barge_pos).unwrap_or(f64::INFINITY)
-                                } else {
-                                    gate_centers
-                                        .iter()
-                                        .filter_map(|&g| dist_sq_f64(p, g))
-                                        .fold(f64::INFINITY, f64::min)
-                                }
-                            };
-                            let mut best_reachable: Option<([f32; 3], f64)> = None;
-                            if !move_nodes.is_empty() {
-                                let start_idx = move_nodes
-                                    .iter()
-                                    .enumerate()
-                                    .filter(|(_, n)| is_finite_vec3(n.location_uu))
-                                    .min_by(|(_, a), (_, b)| {
-                                        let da = dist_sq_f64(a.location_uu, kd_ref)
-                                            .unwrap_or(f64::INFINITY);
-                                        let db = dist_sq_f64(b.location_uu, kd_ref)
-                                            .unwrap_or(f64::INFINITY);
-                                        da.total_cmp(&db)
-                                    })
-                                    .map(|(i, _)| i);
-                                if let Some(s_idx) = start_idx {
-                                    let mut visited = vec![false; move_nodes.len()];
-                                    let mut queue = std::collections::VecDeque::new();
-                                    visited[s_idx] = true;
-                                    queue.push_back(s_idx);
-                                    while let Some(u) = queue.pop_front() {
-                                        let pu = move_nodes[u].location_uu;
-                                        let gd2 = min_gate_dist_sq(pu);
-                                        if gd2 >= 160.0 * 160.0
-                                            && best_reachable.is_none_or(|(_, bd2)| gd2 < bd2)
-                                        {
-                                            best_reachable = Some((pu, gd2));
-                                        }
-                                        // Traverse both explicit cooked links and walkable ramp
-                                        // proximity neighbors (`<= 850 uu`, `|dz| <= 320 uu`),
-                                        // blocking any edge that crosses a locked barge gate leaf.
-                                        for (v, node_v) in move_nodes.iter().enumerate() {
-                                            if visited[v] || !is_finite_vec3(node_v.location_uu) {
-                                                continue;
-                                            }
-                                            let pv = node_v.location_uu;
-                                            let linked = move_nodes[u]
-                                                .next_indices_slice()
-                                                .iter()
-                                                .chain(move_nodes[u].prev_indices_slice().iter())
-                                                .any(|&idx| usize::from(idx) == v);
-                                            let dz = (pv[2] - pu[2]).abs();
-                                            let near_walkable = dz <= 320.0
-                                                && dist_sq_f64(pu, pv)
-                                                    .is_some_and(|d2| d2 <= 850.0 * 850.0);
-                                            if (linked || near_walkable) && !seg_hits_gate(pu, pv) {
-                                                visited[v] = true;
-                                                queue.push_back(v);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            let dest = best_reachable.map(|(p, _)| p).unwrap_or_else(|| {
-                                let dx = f64::from(kd_ref[0] - barge_pos[0]);
-                                let dy = f64::from(kd_ref[1] - barge_pos[1]);
-                                let len = sqrt_f64(dx * dx + dy * dy);
-                                if len.is_finite() && len > 1.0 {
-                                    [
-                                        barge_pos[0] + (dx / len * 220.0) as f32,
-                                        barge_pos[1] + (dy / len * 220.0) as f32,
-                                        barge_pos[2],
-                                    ]
-                                } else {
-                                    barge_pos
-                                }
-                            });
+                    // Route Claptrap down to the player-approach side of the Hyperion Barge exit
+                    // (`windshear_exit_gate`) along cooked `WillowAIMoveNode`s once the player
+                    // recovers his eye (only snapping when no cooked move nodes exist in synthetic
+                    // tests). Turning in his eye then opens the barge gate right behind him
+                    // (`UNVERIFIED` host choreography).
+                    if self.mode == MapMode::Chapter1Glacial
+                        && let Some(dest) = self.resolve_glacial_barge_wait_pos(doors, eye_pos_opt)
+                    {
+                        let kd_ref = self
+                            .cooked_ch1_anchors
+                            .knuckle_dragger
+                            .or(eye_pos_opt)
+                            .unwrap_or(dest);
+                        if self.cooked_ch1_anchors.move_nodes_slice().is_empty() {
                             if let Some(ct) = self.actors.iter_mut().find(|a| a.id == "claptrap") {
                                 ct.visible = true;
                                 ct.feet_pos_uu = dest;
                                 ct.move_waypoints_uu.clear();
                                 ct.yaw_rad = yaw_toward_f32(dest, kd_ref, ct.yaw_rad);
+                            }
+                        } else {
+                            if let Some(ct) = self.actors.iter_mut().find(|a| a.id == "claptrap") {
+                                ct.visible = true;
+                            }
+                            let already_near_dest = self
+                                .actor_position("claptrap")
+                                .and_then(|pos| xy_dist_sq(pos, dest))
+                                .is_some_and(|d2| d2 <= 160.0 * 160.0);
+                            if !already_near_dest {
+                                self.route_claptrap_to(dest);
                             }
                         }
                     }
@@ -10835,6 +10962,47 @@ impl EarlyCampaignController {
                             });
                         self.pending_kismet_signals
                             .push(StoryKismetSignal::RemoteEvent("glacial_gate_open".to_string()));
+                    } else if id.eq_ignore_ascii_case(INTERACTABLE_FLYNT_ELEVATOR_LEVER) {
+                        self.save.mark_story_flag(FLAG_FLYNT_ELEVATOR_ACTIVATED);
+                        doors.unlock_by_tag(DOOR_TAG_FLYNT_ELEVATOR);
+                        let _ = doors.set_open_by_tag(DOOR_TAG_FLYNT_ELEVATOR, true);
+                        if !unlocked_door_tags
+                            .iter()
+                            .any(|t| t.eq_ignore_ascii_case(DOOR_TAG_FLYNT_ELEVATOR))
+                        {
+                            unlocked_door_tags.push(DOOR_TAG_FLYNT_ELEVATOR.to_string());
+                        }
+                        if let Some(lever_pos) = self
+                            .interactables
+                            .get_by_id(INTERACTABLE_FLYNT_ELEVATOR_LEVER)
+                            .map(|it| it.position_uu)
+                        {
+                            self.pending_world_sfx.push(StoryWorldSfxEvent {
+                                event_name: POWER_SWITCH_CONFIRM_SFX,
+                                position_uu: lever_pos,
+                                gain: 0.85,
+                                max_distance_uu: 1_800.0,
+                            });
+                            self.pending_world_sfx.push(StoryWorldSfxEvent {
+                                event_name: METAL_GATE_OPEN_SFX,
+                                position_uu: lever_pos,
+                                gain: 0.88,
+                                max_distance_uu: 3_600.0,
+                            });
+                        }
+                        self.queue_dialog_and_echo(
+                            "Claptrap",
+                            "Echo-Claptrap",
+                            "[UNVERIFIED] Captain Flynt's ship elevator engages, clearing the ascent to the upper deck.",
+                            DialogDelivery { is_echo: true, priority: 84, duration_sec: 3.0 },
+                        );
+                        self.pending_kismet_signals
+                            .push(StoryKismetSignal::InteractableActivated {
+                                tag: INTERACTABLE_FLYNT_ELEVATOR_LEVER.to_string(),
+                            });
+                        self.pending_kismet_signals.push(StoryKismetSignal::RemoteEvent(
+                            "flynt_elevator_activated".to_string(),
+                        ));
                     }
                     EarlyCampaignInteractKind::FlippedPowerSwitch
                 };
@@ -10915,13 +11083,8 @@ impl EarlyCampaignController {
                     unlocked_door_tags.push("windshear_exit_gate".to_string());
                     if let Some(portal_pos) = self.portal_position_for_destination("SouthernShelf_P") {
                         let dest = anchor_yaw(portal_pos, self.spawn_yaw_rad, [-120.0, -70.0, 0.0]);
-                        let route = reconstruct_move_node_path(
-                            self.cooked_ch1_anchors.move_nodes_slice(),
-                            ct_pos,
-                            dest,
-                        );
+                        self.route_claptrap_to(dest);
                         if let Some(ct) = self.actors.iter_mut().find(|a| a.id == "claptrap") {
-                            ct.set_move_path(route);
                             ct.talk_timer_sec = NPC_TALK_ANIM_SEC;
                         }
                     }
@@ -10954,20 +11117,16 @@ impl EarlyCampaignController {
             (MapMode::Chapter2SouthernShelf, "sir_hammerlock") => {
                 let berg_status = self.save.mission_status(MISSION_CLEANING_UP_THE_BERG);
                 let minion_status = self.save.mission_status(MISSION_BEST_MINION_EVER);
+                let hl_pos = self.actors[actor_idx].feet_pos_uu;
                 if berg_status == MissionSaveStatus::ReadyToTurnIn {
                     self.complete_single_objective(
                         MISSION_CLEANING_UP_THE_BERG,
                         "talk_to_hammerlock",
                     );
                     self.save.complete_mission(MISSION_CLEANING_UP_THE_BERG);
+                    self.save.mark_story_flag(FLAG_LIARS_BERG_CLEARED);
                     self.save.unlock_fast_travel("Station_LiarsBerg");
-                    let hl_pos = self.actors[actor_idx].feet_pos_uu;
-                    self.pending_world_sfx.push(StoryWorldSfxEvent {
-                        event_name: WWISE_SEQ_EP02_HAMMERLOCK_EYE_FIX,
-                        position_uu: hl_pos,
-                        gain: 0.88,
-                        max_distance_uu: 3_000.0,
-                    });
+                    let _ = self.trigger_hammerlock_eye_repair(hl_pos);
                     grant_starter_shield = true;
                     xp_reward = 250;
                     cash_reward = 120;
@@ -10985,6 +11144,7 @@ impl EarlyCampaignController {
                 } else if berg_status == MissionSaveStatus::Completed
                     && minion_status == MissionSaveStatus::NotStarted
                 {
+                    let _ = self.trigger_hammerlock_eye_repair(hl_pos);
                     self.save.start_mission(MISSION_BEST_MINION_EVER, true);
                     self.trigger_mission_fanfare(
                         MissionFanfareKind::Accepted,
@@ -10996,6 +11156,13 @@ impl EarlyCampaignController {
                         "Echo-SirHammerlock",
                         "[UNVERIFIED] Sir Hammerlock outlines the route past Boom, Bewm, and Captain Flynt.",
                         DialogDelivery { is_echo: true, priority: 88, duration_sec: 3.5 },
+                    );
+                } else if self.trigger_hammerlock_eye_repair(hl_pos) {
+                    self.queue_dialog_and_echo(
+                        "Sir Hammerlock",
+                        "Echo-SirHammerlock",
+                        "[UNVERIFIED] Sir Hammerlock repairs Claptrap's optics and asks the Vault Hunter to clear Flynt's bandits from Liar's Berg.",
+                        DialogDelivery { is_echo: false, priority: 86, duration_sec: 3.5 },
                     );
                 } else {
                     self.queue_dialog_and_echo(
@@ -11055,6 +11222,25 @@ impl EarlyCampaignController {
         }
     }
 
+    /// One-shot Chapter 2 Sir Hammerlock eye-repair beat: unblinds Claptrap, marks
+    /// [`FLAG_HAMMERLOCK_MET`], and emits [`WWISE_SEQ_EP02_HAMMERLOCK_EYE_FIX`] once
+    /// (`UNVERIFIED` host stand-in).
+    fn trigger_hammerlock_eye_repair(&mut self, pos_uu: [f32; 3]) -> bool {
+        let newly_met = self.save.mark_story_flag(FLAG_HAMMERLOCK_MET);
+        let was_blind = self.claptrap_blinded;
+        self.claptrap_blinded = false;
+        if newly_met || was_blind {
+            self.pending_world_sfx.push(StoryWorldSfxEvent {
+                event_name: WWISE_SEQ_EP02_HAMMERLOCK_EYE_FIX,
+                position_uu: pos_uu,
+                gain: 0.88,
+                max_distance_uu: 3_000.0,
+            });
+            return true;
+        }
+        false
+    }
+
     fn on_interactable_destroyed(
         &mut self,
         id: &str,
@@ -11068,6 +11254,7 @@ impl EarlyCampaignController {
             self.save.mark_story_flag(FLAG_LIARS_BERG_POWER_ON);
             doors.disable_barrier_by_fuse_box(INTERACTABLE_LIARS_BERG_FUSE_BOX);
             doors.unlock_by_tag(DOOR_TAG_LIARS_BERG_BARRIER);
+            let _ = doors.set_open_by_tag(DOOR_TAG_LIARS_BERG_BARRIER, true);
             if let Some(fuse_pos) = self
                 .interactables
                 .get_by_id(INTERACTABLE_LIARS_BERG_FUSE_BOX)
@@ -11250,11 +11437,14 @@ impl EarlyCampaignController {
                         MISSION_CLEANING_UP_THE_BERG,
                         "clear_liars_berg",
                         1u32,
-                        LIARS_BERG_BULLYMONG_WAVE_COUNT,
+                        LIARS_BERG_BANDIT_WAVE_COUNT,
                     );
                     if completed {
+                        self.save.mark_story_flag(FLAG_LIARS_BERG_CLEARED);
                         self.save
                             .mark_mission_ready_to_turn_in(MISSION_CLEANING_UP_THE_BERG);
+                        let hl_pos = self.actor_position("sir_hammerlock").unwrap_or(pos);
+                        let _ = self.trigger_hammerlock_eye_repair(hl_pos);
                         self.trigger_mission_fanfare(
                             MissionFanfareKind::ReadyToTurnIn,
                             "CLEANING UP THE BERG",
@@ -11811,7 +12001,7 @@ impl EarlyCampaignController {
                     } else {
                         MissionTrackerLine::new(
                             format!(
-                                "Clear Bullymongs at Liar's Berg ({kills}/{LIARS_BERG_BULLYMONG_WAVE_COUNT})"
+                                "Clear Bandits at Liar's Berg ({kills}/{LIARS_BERG_BANDIT_WAVE_COUNT})"
                             ),
                             false,
                             false,
@@ -11962,6 +12152,7 @@ fn init_chapter1_glacial(
     }
     let gate_flipped = save.has_story_flag(FLAG_GLACIAL_GATE_UNLOCKED);
     let eye_collected = save.has_story_flag(FLAG_CLAPTRAP_EYE_RETURNED)
+        || save.has_story_flag(FLAG_GLACIAL_EXIT_UNLOCKED)
         || save.mission_status(MISSION_BLINDSIDED) == MissionSaveStatus::Completed;
     let kd_defeated = save.is_boss_defeated(BOSS_ID_KNUCKLE_DRAGGER)
         || save.has_story_flag(FLAG_KNUCKLE_DRAGGER_DEFEATED)
@@ -12123,12 +12314,16 @@ fn init_chapter2_southern_shelf(
     let berg_cleared = matches!(
         save.mission_status(MISSION_CLEANING_UP_THE_BERG),
         MissionSaveStatus::ReadyToTurnIn | MissionSaveStatus::Completed
-    );
+    ) || save.has_story_flag(FLAG_LIARS_BERG_CLEARED);
+    if berg_cleared {
+        save.mark_story_flag(FLAG_LIARS_BERG_CLEARED);
+    }
     let fuse_destroyed = save.has_story_flag(FLAG_LIARS_BERG_POWER_ON);
     if save.mission_status(MISSION_CLEANING_UP_THE_BERG) == MissionSaveStatus::Completed
         || fuse_destroyed
     {
         save.record_boss_intro_shown(BOSS_ID_SIR_HAMMERLOCK);
+        save.mark_story_flag(FLAG_HAMMERLOCK_MET);
     }
     let boom_bewm_defeated = save.is_boss_defeated(BOSS_ID_BOOM_BEWM)
         || save.has_story_flag(FLAG_BOOM_BEWM_DEFEATED);
@@ -12164,16 +12359,17 @@ fn init_chapter2_southern_shelf(
         3u32,
     ));
 
-    // Liar's Berg Bullymong wave (2 Monglets + 1 Adult = 3).
+    // Liar's Berg Bandit raid wave (1 Bandit Psycho + 2 Bandit Marauders = 3; Captain Flynt's
+    // raiding party in *Cleaning Up the Berg*; `UNVERIFIED` host stand-in placement & vitals).
     let wave_alive = !berg_cleared;
     actors.push(ManagedStoryActor::hostile(
-        "liars_berg_monglet_1",
-        StoryActorArchetype::BullymongMonglet,
+        "liars_berg_bandit_1",
+        StoryActorArchetype::BanditPsycho,
         anchor_yaw(origin, spawn_yaw_rad, [740.0, -140.0, 0.0]),
         face_player_yaw,
         ActorVitals {
             level: 2,
-            max_health: bl2_p1_enemy_max_health(2, BULLYMONG_MONGLET_HEALTH_MULT),
+            max_health: bl2_p1_enemy_max_health(2, BANDIT_PSYCHO_HEALTH_MULT),
             max_shield: 0.0,
         },
         None,
@@ -12182,13 +12378,13 @@ fn init_chapter2_southern_shelf(
         wave_alive,
     ));
     actors.push(ManagedStoryActor::hostile(
-        "liars_berg_monglet_2",
-        StoryActorArchetype::BullymongMonglet,
+        "liars_berg_bandit_2",
+        StoryActorArchetype::BanditMarauder,
         anchor_yaw(origin, spawn_yaw_rad, [780.0, 150.0, 0.0]),
         face_player_yaw,
         ActorVitals {
             level: 2,
-            max_health: bl2_p1_enemy_max_health(2, BULLYMONG_MONGLET_HEALTH_MULT),
+            max_health: bl2_p1_enemy_max_health(2, BANDIT_MARAUDER_HEALTH_MULT),
             max_shield: 0.0,
         },
         None,
@@ -12197,14 +12393,14 @@ fn init_chapter2_southern_shelf(
         wave_alive,
     ));
     actors.push(ManagedStoryActor::hostile(
-        "liars_berg_adult_1",
-        StoryActorArchetype::BullymongAdult,
+        "liars_berg_bandit_3",
+        StoryActorArchetype::BanditMarauder,
         anchor_yaw(origin, spawn_yaw_rad, [920.0, 0.0, 0.0]),
         face_player_yaw,
         ActorVitals {
             level: 3,
-            max_health: bl2_p1_enemy_max_health(3, BULLYMONG_ADULT_HEALTH_MULT),
-            max_shield: 0.0,
+            max_health: bl2_p1_enemy_max_health(3, BANDIT_MARAUDER_HEALTH_MULT),
+            max_shield: 20.0,
         },
         None,
         Some("liars_berg_wave"),
@@ -12212,19 +12408,35 @@ fn init_chapter2_southern_shelf(
         wave_alive,
     ));
 
-    // Liar's Berg electric fence fuse box (`DestructibleFuseBox`).
+    // Liar's Berg electric fence fuse box (`DestructibleFuseBox`, auto-opens `DOOR_TAG_LIARS_BERG_BARRIER`).
     let mut fuse_box = StoryInteractable::destructible_fuse_box(
         INTERACTABLE_LIARS_BERG_FUSE_BOX,
         "Electric Fence Fuse Box",
         anchor_yaw(origin, spawn_yaw_rad, [1280.0, 140.0, 60.0]),
         LIARS_BERG_FUSE_BOX_HP,
         Some(DOOR_TAG_LIARS_BERG_BARRIER.to_string()),
-    );
+    )
+    .with_auto_open_door(true);
     if fuse_destroyed {
         fuse_box.health = 0.0;
         fuse_box.state = StoryInteractableState::Destroyed;
     }
     interactables.push(fuse_box);
+
+    // Captain Flynt's ship elevator lever (`PowerSwitch` driving `DOOR_TAG_FLYNT_ELEVATOR`;
+    // overridden by cooked `GenericFloorLever` anchor when available; `UNVERIFIED` stand-in).
+    let mut elevator_lever = StoryInteractable::power_switch(
+        INTERACTABLE_FLYNT_ELEVATOR_LEVER,
+        "Elevator Lever",
+        anchor_yaw(origin, spawn_yaw_rad, [2680.0, 120.0, 60.0]),
+        Some(DOOR_TAG_FLYNT_ELEVATOR.to_string()),
+    )
+    .with_prompt("[E] Operate Elevator Lever")
+    .with_auto_open_door(true);
+    if save.has_story_flag(FLAG_FLYNT_ELEVATOR_ACTIVATED) {
+        elevator_lever.state = StoryInteractableState::Activated;
+    }
+    interactables.push(elevator_lever);
 
     // Hostile `"big_bertha_turret"` (`CannonTurret`, `player_operable = false`, 360-deg swivel
     // arc aligned with `BOSS_INTRO_TRIGGER_RANGE_UU` so it never shells the player before Boom &
@@ -12530,9 +12742,9 @@ fn build_spawn_anchored_portals(
                 anchor_yaw(origin, spawn_yaw_rad, [2200.0, 0.0, 40.0]),
                 DEFAULT_LEVEL_TRAVEL_TRIGGER_RADIUS_UU,
                 true,
-                Some(FLAG_KNUCKLE_DRAGGER_DEFEATED.to_string()),
+                Some(FLAG_CLAPTRAP_EYE_RETURNED.to_string()),
             )
-            .with_locked_hint("Recover Claptrap's Eye"),
+            .with_locked_hint("Return Claptrap's Eye"),
         ],
         MapMode::Chapter2SouthernShelf => vec![
             LevelTravelPortal::new(
@@ -14052,13 +14264,31 @@ mod tests {
             decoded_save.active_mission_id
         );
 
-        // Also test reload AFTER eye recovery: unlocked portal stays unlocked bit-for-bit!
+        // Also test reload AFTER eye pickup vs eye return: portal stays LOCKED after eye pickup
+        // until Claptrap receives his eye, then unlocked portal stays unlocked bit-for-bit!
         let eye_pos = reloaded
             .interactables()
             .get_by_id(INTERACTABLE_CLAPTRAP_EYE)
             .unwrap()
             .position_uu;
         let _ = reloaded.interact(eye_pos, [1.0, 0.0, 0.0], &mut doors);
+        let portal_pos_pre = reloaded
+            .portals()
+            .find_portal("GlacialToWaterfront")
+            .unwrap()
+            .position;
+        let locked_pre_return = reloaded
+            .interact(portal_pos_pre, [1.0, 0.0, 0.0], &mut doors)
+            .expect("portal locked before returning Claptrap's eye");
+        assert_eq!(locked_pre_return.kind, EarlyCampaignInteractKind::PortalLocked);
+
+        // Return eye to Claptrap -> unlocks portal and persists across save/reload!
+        let ct_pos = reloaded.actor_position("claptrap").unwrap();
+        let _ = reloaded.interact(
+            [ct_pos[0] - 40.0, ct_pos[1], ct_pos[2]],
+            [1.0, 0.0, 0.0],
+            &mut doors,
+        );
         let kv2 = encode_campaign_kv(reloaded.save_state());
         let decoded2 = decode_campaign_kv(&kv2).expect("decode post-eye KV");
         let map2 = decoded2.current_map.clone();
@@ -14385,8 +14615,8 @@ mod tests {
         partial_ch2.advance_mission_objective(
             MISSION_CLEANING_UP_THE_BERG,
             "clear_liars_berg",
-            LIARS_BERG_BULLYMONG_WAVE_COUNT,
-            LIARS_BERG_BULLYMONG_WAVE_COUNT,
+            LIARS_BERG_BANDIT_WAVE_COUNT,
+            LIARS_BERG_BANDIT_WAVE_COUNT,
         );
         partial_ch2.record_boss_defeated(BOSS_ID_CAPTAIN_FLYNT);
         let ch2_partial = EarlyCampaignController::for_map(
@@ -15557,13 +15787,13 @@ mod tests {
             ..Default::default()
         });
 
-        // Liar's Berg Bullymongs must be anchored near Hammerlock (not back at spawn origin).
-        let monglet = ch2
+        // Liar's Berg raiding Bandits must be anchored near Hammerlock (not back at spawn origin).
+        let bandit = ch2
             .actors
             .iter()
-            .find(|a| a.id == "liars_berg_monglet_1")
+            .find(|a| a.id == "liars_berg_bandit_1")
             .unwrap();
-        let d_to_hl = sqrt_f64(dist_sq_f64(monglet.feet_pos_uu, syn_hl).unwrap());
+        let d_to_hl = sqrt_f64(dist_sq_f64(bandit.feet_pos_uu, syn_hl).unwrap());
         assert!(d_to_hl < 700.0, "Liar's Berg wave must anchor near Hammerlock, got {d_to_hl}");
 
         // First step binds both untagged scene doors automatically.
@@ -16298,11 +16528,22 @@ mod tests {
             MissionSaveStatus::Completed
         );
 
-        // Activate Southern Shelf exit portal -> produces travel target!
+        // Verify Southern Shelf exit portal stays locked until Claptrap's eye is returned,
+        // then return Claptrap's eye and activate Southern Shelf exit portal!
         let portal_pos = ctrl
             .portal_position_for_destination("SouthernShelf_P")
             .expect("SouthernShelf_P portal");
         let _ = ctrl.step(1.0, portal_pos, spawn_yaw, &mut doors);
+        let pre_return_out = ctrl
+            .interact(portal_pos, [1.0, 0.0, 0.0], &mut doors)
+            .expect("Southern Shelf portal locked before returning eye");
+        assert_eq!(pre_return_out.kind, EarlyCampaignInteractKind::PortalLocked);
+
+        let ct_pos = ctrl.actor_position("claptrap").expect("Claptrap present");
+        let ret_out = ctrl
+            .interact([ct_pos[0] - 40.0, ct_pos[1], ct_pos[2]], [1.0, 0.0, 0.0], &mut doors)
+            .expect("return eye to Claptrap");
+        assert_eq!(ret_out.kind, EarlyCampaignInteractKind::TalkedToNpc);
         let travel_out = ctrl
             .interact(portal_pos, [1.0, 0.0, 0.0], &mut doors)
             .expect("activate Southern Shelf portal");
@@ -20307,6 +20548,581 @@ mod tests {
         assert!(
             debris_after.story_tag.is_none(),
             "InterpActor_34 debris must stay unbound throughout Frostbite Crevasse progression"
+        );
+    }
+
+    #[test]
+    fn ch2_fuse_box_destroys_and_reloads_barrier_open_while_non_interactive() {
+        use ow_assets::scene::ExportKey;
+        use crate::doors::DoorMotion;
+        use crate::frame::Affine;
+
+        let origin = [0.0f32, 0.0, 100.0];
+        let syn_fuse = [1280.0f32, 140.0, 160.0];
+        let make_barrier = || Door {
+            key: ExportKey { level: 0, export: 401 },
+            path: "SynSS.PersistentLevel.CorrugatedGateHoles_0".to_string(),
+            mesh: "prop_gates.Meshes.CorrugatedGateHoles".to_string(),
+            display_name: "Gate".to_string(),
+            rest_affine: Affine::IDENTITY,
+            local_min: [-40.0, -180.0, 0.0],
+            local_max: [40.0, 180.0, 220.0],
+            motion: DoorMotion::Slide {
+                delta_local: [0.0, 0.0, 200.0],
+            },
+            travel_seconds: 0.6,
+            phase: DoorPhase::Closed,
+            progress: 0.0,
+            collision_source: None,
+            collision_enabled: true,
+            world_min: [syn_fuse[0] + 60.0, syn_fuse[1] - 180.0, syn_fuse[2]],
+            world_max: [syn_fuse[0] + 140.0, syn_fuse[1] + 180.0, syn_fuse[2] + 220.0],
+            rest_world_min: [syn_fuse[0] + 60.0, syn_fuse[1] - 180.0, syn_fuse[2]],
+            rest_world_max: [syn_fuse[0] + 140.0, syn_fuse[1] + 180.0, syn_fuse[2] + 220.0],
+            lock_state: DoorLockState::Unlocked,
+            story_tag: None,
+            attachments: Vec::new(),
+        };
+
+        let mut doors = DoorsState::from_doors(vec![make_barrier()]);
+        let mut ch2 = EarlyCampaignController::for_map(
+            "SouthernShelf_P",
+            origin,
+            CampaignSaveState::default(),
+            LevelTravelPortalSet::empty(),
+        );
+        let fuse_item = ch2
+            .interactables()
+            .get_by_id(INTERACTABLE_LIARS_BERG_FUSE_BOX)
+            .expect("fuse box seeded");
+        assert!(
+            fuse_item.auto_open_door,
+            "INTERACTABLE_LIARS_BERG_FUSE_BOX must set auto_open_door = true"
+        );
+        let fuse_pos = fuse_item.position_uu;
+
+        // First step binds the barrier door and makes story doors non-interactive to `[E]`.
+        let _ = ch2.step(0.05, origin, 0.0, &mut doors);
+        let bound_barrier = doors
+            .door_by_tag(DOOR_TAG_LIARS_BERG_BARRIER)
+            .expect("barrier door auto-bound");
+        assert!(bound_barrier.is_locked());
+        assert_eq!(bound_barrier.phase, DoorPhase::Closed);
+        assert_eq!(doors.try_toggle_index(0), None);
+
+        // Shoot fuse box -> sets FLAG_LIARS_BERG_POWER_ON, unlocks AND opens the barrier!
+        let dmg = ch2.apply_weapon_damage_at(fuse_pos, 60.0, 200.0, &mut doors);
+        assert!(
+            dmg.destroyed_interactable_ids
+                .iter()
+                .any(|id| id == INTERACTABLE_LIARS_BERG_FUSE_BOX)
+        );
+        assert!(ch2.save_state().has_story_flag(FLAG_LIARS_BERG_POWER_ON));
+        let opened_barrier = doors
+            .door_by_tag(DOOR_TAG_LIARS_BERG_BARRIER)
+            .expect("barrier present");
+        assert!(!opened_barrier.is_locked());
+        assert!(
+            opened_barrier.phase.is_open_or_opening(),
+            "destroying fuse box must auto-open non-interactive liars_berg_barrier"
+        );
+
+        // Save & reload onto a fresh closed DoorsState -> emit_map_entry_events unlocks AND opens it!
+        let kv = encode_campaign_kv(ch2.save_state());
+        let restored = decode_campaign_kv(&kv).expect("decode save");
+        let mut reload_doors = DoorsState::from_doors(vec![make_barrier()]);
+        let mut ch2_reload = EarlyCampaignController::for_map(
+            "SouthernShelf_P",
+            origin,
+            restored,
+            LevelTravelPortalSet::empty(),
+        );
+        let _ = ch2_reload.step(0.05, origin, 0.0, &mut reload_doors);
+        let reloaded_barrier = reload_doors
+            .door_by_tag(DOOR_TAG_LIARS_BERG_BARRIER)
+            .expect("barrier bound on reload");
+        assert!(!reloaded_barrier.is_locked());
+        assert!(
+            reloaded_barrier.phase.is_open_or_opening(),
+            "reloading SouthernShelf_P with FLAG_LIARS_BERG_POWER_ON must re-open liars_berg_barrier"
+        );
+    }
+
+    #[test]
+    fn ch2_liars_berg_spawns_bandits_and_blind_claptrap_repaired_by_hammerlock() {
+        let origin = [0.0f32, 0.0, 100.0];
+        let mut doors = DoorsState::empty();
+
+        // Carry over `FLAG_CLAPTRAP_EYE_RETURNED` from Chapter 1 to prove fresh Chapter 2 arrival
+        // STILL starts Claptrap in `BlindIdle` next to Hammerlock until Hammerlock repairs him!
+        let mut ch1_carry = CampaignSaveState::new_game_opening();
+        ch1_carry.mark_story_flag(FLAG_CLAPTRAP_EYE_RETURNED);
+        ch1_carry.mark_story_flag(FLAG_GLACIAL_EXIT_UNLOCKED);
+
+        // Path A: Talk to Sir Hammerlock before clearing Liar's Berg.
+        let mut ch2_a = EarlyCampaignController::for_map(
+            "SouthernShelf_P",
+            origin,
+            ch1_carry.clone(),
+            LevelTravelPortalSet::empty(),
+        );
+        assert!(
+            ch2_a.is_claptrap_blinded(),
+            "Claptrap must start blinded on fresh SouthernShelf_P arrival"
+        );
+        let f1 = ch2_a.step(0.05, origin, 0.0, &mut doors);
+        let ct_pose = f1
+            .actors
+            .iter()
+            .find(|a| a.id == "claptrap")
+            .expect("Claptrap spawned");
+        assert_eq!(
+            ct_pose.anim_role,
+            StoryAnimRole::BlindIdle,
+            "fresh SouthernShelf_P Claptrap must play BlindIdle beside Hammerlock"
+        );
+
+        let berg_raiders: Vec<_> = f1
+            .actors
+            .iter()
+            .filter(|a| a.hostile && a.alive && a.id.starts_with("liars_berg_bandit_"))
+            .collect();
+        assert_eq!(berg_raiders.len(), 3, "Liar's Berg opening raid must spawn 3 bandits");
+        assert!(
+            berg_raiders.iter().all(|a| matches!(
+                a.archetype,
+                StoryActorArchetype::BanditPsycho | StoryActorArchetype::BanditMarauder
+            )),
+            "Liar's Berg raiders must be BanditPsycho / BanditMarauder (not Bullymongs)"
+        );
+        assert!(
+            !f1.actors.iter().any(|a| matches!(
+                a.archetype,
+                StoryActorArchetype::BullymongMonglet | StoryActorArchetype::BullymongAdult
+            )),
+            "Liar's Berg opening fight must not spawn Bullymongs"
+        );
+
+        let hl_pos = ch2_a.actor_position("sir_hammerlock").expect("Hammerlock");
+        let talk_out = ch2_a
+            .interact([hl_pos[0] - 50.0, hl_pos[1], hl_pos[2]], [1.0, 0.0, 0.0], &mut doors)
+            .expect("talk to Hammerlock");
+        assert_eq!(talk_out.kind, EarlyCampaignInteractKind::TalkedToNpc);
+        assert!(ch2_a.save_state().has_story_flag(FLAG_HAMMERLOCK_MET));
+        assert!(
+            !ch2_a.is_claptrap_blinded(),
+            "talking to Hammerlock must unblind Claptrap"
+        );
+        let f_repaired = ch2_a.step(0.05, origin, 0.0, &mut doors);
+        assert!(
+            f_repaired
+                .world_sfx_events
+                .iter()
+                .any(|s| s.event_name == WWISE_SEQ_EP02_HAMMERLOCK_EYE_FIX),
+            "Hammerlock eye-repair beat must emit WWISE_SEQ_EP02_HAMMERLOCK_EYE_FIX"
+        );
+        assert_ne!(
+            f_repaired
+                .actors
+                .iter()
+                .find(|a| a.id == "claptrap")
+                .unwrap()
+                .anim_role,
+            StoryAnimRole::BlindIdle
+        );
+
+        // Path B: Clear all 3 Bandits without talking to Hammerlock first -> clears Liar's Berg,
+        // triggers eye-repair beat once, and reload stays unblinded.
+        let mut ch2_b = EarlyCampaignController::for_map(
+            "SouthernShelf_P",
+            origin,
+            ch1_carry,
+            LevelTravelPortalSet::empty(),
+        );
+        let f_b1 = ch2_b.step(0.05, origin, 0.0, &mut doors);
+        assert!(ch2_b.is_claptrap_blinded());
+        for pos in f_b1
+            .actors
+            .iter()
+            .filter(|a| a.id.starts_with("liars_berg_bandit_"))
+            .map(|a| a.feet_pos_uu)
+        {
+            let _ = ch2_b.apply_weapon_damage_at(pos, 50.0, 500.0, &mut doors);
+        }
+        assert!(ch2_b.save_state().has_story_flag(FLAG_LIARS_BERG_CLEARED));
+        assert!(ch2_b.save_state().has_story_flag(FLAG_HAMMERLOCK_MET));
+        assert!(!ch2_b.is_claptrap_blinded());
+        let f_b2 = ch2_b.step(0.05, origin, 0.0, &mut doors);
+        assert_eq!(
+            f_b2.world_sfx_events
+                .iter()
+                .filter(|s| s.event_name == WWISE_SEQ_EP02_HAMMERLOCK_EYE_FIX)
+                .count(),
+            1
+        );
+
+        let kv = encode_campaign_kv(ch2_b.save_state());
+        let restored = decode_campaign_kv(&kv).expect("decode post-repair save");
+        let ch2_reloaded = EarlyCampaignController::for_map(
+            "SouthernShelf_P",
+            origin,
+            restored,
+            LevelTravelPortalSet::empty(),
+        );
+        assert!(
+            !ch2_reloaded.is_claptrap_blinded(),
+            "reloading after FLAG_LIARS_BERG_CLEARED / FLAG_HAMMERLOCK_MET must keep Claptrap unblinded"
+        );
+    }
+
+    #[test]
+    fn ch2_flynt_elevator_lever_binds_and_actuates_elevator_door_with_fallback() {
+        use ow_assets::scene::ExportKey;
+        use crate::doors::DoorMotion;
+        use crate::frame::Affine;
+
+        let origin = [0.0f32, 0.0, 100.0];
+        let syn_lever = [2850.0f32, 340.0, 120.0];
+        let make_elevator = || Door {
+            key: ExportKey { level: 0, export: 409 },
+            path: "SynSS.PersistentLevel.FlyntShipElevator_0".to_string(),
+            mesh: "Prop_Ship.Meshes.FlyntShipElevator".to_string(),
+            display_name: "Elevator".to_string(),
+            rest_affine: Affine::IDENTITY,
+            local_min: [-120.0, -120.0, 0.0],
+            local_max: [120.0, 120.0, 200.0],
+            motion: DoorMotion::Slide {
+                delta_local: [0.0, 0.0, 220.0],
+            },
+            travel_seconds: 0.8,
+            phase: DoorPhase::Closed,
+            progress: 0.0,
+            collision_source: None,
+            collision_enabled: true,
+            world_min: [syn_lever[0] + 100.0, syn_lever[1] - 120.0, syn_lever[2]],
+            world_max: [syn_lever[0] + 340.0, syn_lever[1] + 120.0, syn_lever[2] + 200.0],
+            rest_world_min: [syn_lever[0] + 100.0, syn_lever[1] - 120.0, syn_lever[2]],
+            rest_world_max: [syn_lever[0] + 340.0, syn_lever[1] + 120.0, syn_lever[2] + 200.0],
+            lock_state: DoorLockState::Unlocked,
+            story_tag: None,
+            attachments: Vec::new(),
+        };
+
+        let mut doors = DoorsState::from_doors(vec![make_elevator()]);
+        let mut ch2 = EarlyCampaignController::for_map(
+            "SouthernShelf_P",
+            origin,
+            CampaignSaveState::default(),
+            LevelTravelPortalSet::empty(),
+        )
+        .with_cooked_chapter2_anchors(CookedChapter2Anchors {
+            flynt_elevator_lever: Some(syn_lever),
+            ..Default::default()
+        });
+
+        let lever = ch2
+            .interactables()
+            .get_by_id(INTERACTABLE_FLYNT_ELEVATOR_LEVER)
+            .expect("Flynt elevator lever present");
+        assert_eq!(lever.target_door_tag.as_deref(), Some(DOOR_TAG_FLYNT_ELEVATOR));
+        assert!(lever.auto_open_door);
+
+        // First step binds the elevator door as locked & closed.
+        let _ = ch2.step(0.05, origin, 0.0, &mut doors);
+        let bound_elev = doors
+            .door_by_tag(DOOR_TAG_FLYNT_ELEVATOR)
+            .expect("Flynt ship elevator auto-bound");
+        assert!(bound_elev.is_locked());
+        assert_eq!(bound_elev.phase, DoorPhase::Closed);
+
+        // Pull lever -> sets flag, unlocks & opens elevator door, emits lever SFX & status feedback!
+        let pull_out = ch2
+            .interact([syn_lever[0] - 40.0, syn_lever[1], syn_lever[2]], [1.0, 0.0, 0.0], &mut doors)
+            .expect("operate Flynt elevator lever");
+        assert_eq!(pull_out.kind, EarlyCampaignInteractKind::FlippedPowerSwitch);
+        assert!(
+            pull_out
+                .unlocked_door_tags
+                .iter()
+                .any(|t| t == DOOR_TAG_FLYNT_ELEVATOR)
+        );
+        assert!(ch2.save_state().has_story_flag(FLAG_FLYNT_ELEVATOR_ACTIVATED));
+        let actuated_elev = doors
+            .door_by_tag(DOOR_TAG_FLYNT_ELEVATOR)
+            .expect("elevator present");
+        assert!(!actuated_elev.is_locked());
+        assert!(actuated_elev.phase.is_open_or_opening());
+
+        let f_pull = ch2.step(0.05, syn_lever, 0.0, &mut doors);
+        assert!(
+            f_pull
+                .world_sfx_events
+                .iter()
+                .any(|s| s.event_name == POWER_SWITCH_CONFIRM_SFX)
+        );
+        assert!(
+            f_pull
+                .world_sfx_events
+                .iter()
+                .any(|s| s.event_name == METAL_GATE_OPEN_SFX)
+        );
+        assert!(
+            !f_pull.dialog_requests.is_empty(),
+            "elevator lever must emit status feedback"
+        );
+
+        // Reload with FLAG_FLYNT_ELEVATOR_ACTIVATED -> re-unlocks & opens elevator door.
+        let kv = encode_campaign_kv(ch2.save_state());
+        let restored = decode_campaign_kv(&kv).expect("decode elevator save");
+        let mut reload_doors = DoorsState::from_doors(vec![make_elevator()]);
+        let mut ch2_reload = EarlyCampaignController::for_map(
+            "SouthernShelf_P",
+            origin,
+            restored,
+            LevelTravelPortalSet::empty(),
+        )
+        .with_cooked_chapter2_anchors(CookedChapter2Anchors {
+            flynt_elevator_lever: Some(syn_lever),
+            ..Default::default()
+        });
+        let _ = ch2_reload.step(0.05, origin, 0.0, &mut reload_doors);
+        let rel_elev = reload_doors
+            .door_by_tag(DOOR_TAG_FLYNT_ELEVATOR)
+            .expect("elevator bound on reload");
+        assert!(!rel_elev.is_locked() && rel_elev.phase.is_open_or_opening());
+
+        // Synthetic fallback: no elevator door in DoorsState still succeeds cleanly without panic.
+        let mut empty_doors = DoorsState::empty();
+        let mut ch2_no_door = EarlyCampaignController::for_map(
+            "SouthernShelf_P",
+            origin,
+            CampaignSaveState::default(),
+            LevelTravelPortalSet::empty(),
+        )
+        .with_cooked_chapter2_anchors(CookedChapter2Anchors {
+            flynt_elevator_lever: Some(syn_lever),
+            ..Default::default()
+        });
+        let _ = ch2_no_door.step(0.05, origin, 0.0, &mut empty_doors);
+        let fb_out = ch2_no_door
+            .interact(
+                [syn_lever[0] - 40.0, syn_lever[1], syn_lever[2]],
+                [1.0, 0.0, 0.0],
+                &mut empty_doors,
+            )
+            .expect("lever activates cleanly even without elevator door");
+        assert_eq!(fb_out.kind, EarlyCampaignInteractKind::FlippedPowerSwitch);
+    }
+
+    #[test]
+    fn ch1_barge_gate_and_portal_stay_locked_until_eye_returned_and_claptrap_routes_without_teleport() {
+        use ow_assets::scene::ExportKey;
+        use crate::doors::DoorMotion;
+        use crate::frame::Affine;
+
+        let origin = [0.0f32, 0.0, 0.0];
+        let ct_start = [1000.0f32, 0.0, 0.0];
+        let kd_pos = [1600.0f32, 0.0, 0.0];
+        let barge_wait = [2100.0f32, 0.0, 0.0];
+        let gate_pos = [2450.0f32, 0.0, 0.0];
+        let portal_pos = [2600.0f32, 0.0, 0.0];
+
+        // Synthetic cooked WillowAIMoveNode chain from BackExit -> Crevasse -> BargeWait.
+        let mut move_nodes = [CookedAiMoveNode::default(); MAX_CHAPTER1_MOVE_NODES];
+        let mut set_node = |idx: usize, loc: [f32; 3], prev: Option<u16>, next: Option<u16>| {
+            let mut n = CookedAiMoveNode {
+                location_uu: loc,
+                yaw_rad: 0.0,
+                is_ai_move_node: true,
+                next_indices: [0; MAX_MOVE_NODE_NEXT_LINKS],
+                next_count: 0,
+                prev_indices: [0; MAX_MOVE_NODE_PREV_LINKS],
+                prev_count: 0,
+            };
+            if let Some(p) = prev {
+                n.prev_indices[0] = p;
+                n.prev_count = 1;
+            }
+            if let Some(nx) = next {
+                n.next_indices[0] = nx;
+                n.next_count = 1;
+            }
+            move_nodes[idx] = n;
+        };
+        set_node(0, ct_start, None, Some(1));
+        set_node(1, [1300.0, 0.0, 0.0], Some(0), Some(2));
+        set_node(2, kd_pos, Some(1), Some(3));
+        set_node(3, [1850.0, 0.0, 0.0], Some(2), Some(4));
+        set_node(4, barge_wait, Some(3), None);
+
+        let anchors = CookedChapter1Anchors {
+            knuckle_dragger: Some(kd_pos),
+            move_nodes,
+            move_node_count: 5,
+            ..Default::default()
+        };
+
+        // Pass a portal initially gated on the legacy `FLAG_KNUCKLE_DRAGGER_DEFEATED` to verify
+        // `for_map_with_yaw` normalizes it strictly to `FLAG_CLAPTRAP_EYE_RETURNED`!
+        let portals = LevelTravelPortalSet::new(vec![LevelTravelPortal::new(
+            "GlacialToWaterfront",
+            "Travel to Southern Shelf",
+            "Glacial_P",
+            "SouthernShelf_P",
+            "SouthernShelfFromGlacial",
+            portal_pos,
+            260.0,
+            true,
+            Some(FLAG_KNUCKLE_DRAGGER_DEFEATED.to_string()),
+        )]);
+
+        let make_barge_door = || Door {
+            key: ExportKey { level: 0, export: 501 },
+            path: "Glacial_P.PersistentLevel.BargeDoor_0".to_string(),
+            mesh: "Prop_Ship.Meshes.DropshipDoorFront".to_string(),
+            display_name: "Door".to_string(),
+            rest_affine: Affine::IDENTITY,
+            local_min: [-20.0, -100.0, 0.0],
+            local_max: [20.0, 100.0, 200.0],
+            motion: DoorMotion::Slide {
+                delta_local: [0.0, 180.0, 0.0],
+            },
+            travel_seconds: 0.6,
+            phase: DoorPhase::Closed,
+            progress: 0.0,
+            collision_source: None,
+            collision_enabled: true,
+            world_min: [gate_pos[0] - 20.0, gate_pos[1] - 100.0, gate_pos[2]],
+            world_max: [gate_pos[0] + 20.0, gate_pos[1] + 100.0, gate_pos[2] + 200.0],
+            rest_world_min: [gate_pos[0] - 20.0, gate_pos[1] - 100.0, gate_pos[2]],
+            rest_world_max: [gate_pos[0] + 20.0, gate_pos[1] + 100.0, gate_pos[2] + 200.0],
+            lock_state: DoorLockState::Unlocked,
+            story_tag: None,
+            attachments: Vec::new(),
+        };
+        let mut doors = DoorsState::from_doors(vec![make_barge_door()]);
+
+        let mut save = CampaignSaveState::new_game_opening();
+        save.mark_story_flag(FLAG_HUD_BOOTED);
+        save.mark_story_flag(FLAG_EYE_RIP_COMPLETED);
+        save.mark_story_flag(FLAG_GOT_FIRST_GUN);
+        save.mark_story_flag(FLAG_FIRST_GUN_LOOTED);
+        save.mark_story_flag(FLAG_GLACIAL_GATE_UNLOCKED);
+
+        let mut ctrl = EarlyCampaignController::for_map(
+            "Glacial_P",
+            origin,
+            save,
+            portals,
+        )
+        .with_cooked_chapter1_anchors(anchors);
+        if let Some(ct) = ctrl.actors.iter_mut().find(|a| a.id == "claptrap") {
+            ct.feet_pos_uu = ct_start;
+            ct.home_pos_uu = ct_start;
+            ct.move_waypoints_uu.clear();
+        }
+        let _ = ctrl.step(0.05, kd_pos, 0.0, &mut doors);
+        assert!(
+            doors
+                .door_by_tag("windshear_exit_gate")
+                .expect("barge door bound")
+                .is_locked()
+        );
+
+        // Defeat Knuckle Dragger and pick up Claptrap's Eye (sets FLAG_KNUCKLE_DRAGGER_DEFEATED
+        // + FLAG_CLAPTRAP_EYE_PICKED_UP, NOT FLAG_CLAPTRAP_EYE_RETURNED).
+        let _ = ctrl.apply_weapon_damage_at(kd_pos, 120.0, 9_999.0, &mut doors);
+        let eye_pos = ctrl
+            .interactables()
+            .get_by_id(INTERACTABLE_CLAPTRAP_EYE)
+            .expect("eye dropped")
+            .position_uu;
+        let _ = ctrl
+            .interact(eye_pos, [1.0, 0.0, 0.0], &mut doors)
+            .expect("pick up eye");
+        assert!(ctrl.save_state().has_story_flag(FLAG_KNUCKLE_DRAGGER_DEFEATED));
+        assert!(ctrl.save_state().has_story_flag(FLAG_CLAPTRAP_EYE_PICKED_UP));
+        assert!(!ctrl.save_state().has_story_flag(FLAG_CLAPTRAP_EYE_RETURNED));
+
+        // 1. Both barge exit gate and SouthernShelf_P portal MUST stay LOCKED before eye return!
+        assert!(
+            doors.door_by_tag("windshear_exit_gate").unwrap().is_locked(),
+            "windshear_exit_gate must stay locked before FLAG_CLAPTRAP_EYE_RETURNED"
+        );
+        let locked_portal = ctrl
+            .interact(portal_pos, [1.0, 0.0, 0.0], &mut doors)
+            .expect("locked portal outcome");
+        assert_eq!(
+            locked_portal.kind,
+            EarlyCampaignInteractKind::PortalLocked,
+            "GlacialToWaterfront must stay locked until FLAG_CLAPTRAP_EYE_RETURNED"
+        );
+
+        // Also verify reload with ONLY FLAG_KNUCKLE_DRAGGER_DEFEATED keeps windshear_exit_gate locked!
+        let mut reload_doors = DoorsState::from_doors(vec![make_barge_door()]);
+        let mut reloaded = EarlyCampaignController::for_map(
+            "Glacial_P",
+            origin,
+            ctrl.save_state().clone(),
+            LevelTravelPortalSet::empty(),
+        )
+        .with_cooked_chapter1_anchors(anchors);
+        let _ = reloaded.step(0.05, kd_pos, 0.0, &mut reload_doors);
+        assert!(
+            reload_doors
+                .door_by_tag("windshear_exit_gate")
+                .expect("barge door bound on reload")
+                .is_locked(),
+            "reloading with FLAG_KNUCKLE_DRAGGER_DEFEATED alone must NOT unlock windshear_exit_gate"
+        );
+
+        // 2. Claptrap must NOT teleport to `barge_wait` on eye pickup — he routes along cooked nodes!
+        let ct_after_pickup = ctrl.actor_position("claptrap").unwrap();
+        assert_eq!(
+            ct_after_pickup, ct_start,
+            "eye pickup must NOT teleport Claptrap when cooked WillowAIMoveNodes exist"
+        );
+        assert!(
+            !ctrl
+                .actors
+                .iter()
+                .find(|a| a.id == "claptrap")
+                .unwrap()
+                .move_waypoints_uu
+                .is_empty(),
+            "Claptrap must have move waypoints routed via route_claptrap_to(...)"
+        );
+
+        // Step until Claptrap walks organically to `barge_wait`.
+        for _ in 0..80 {
+            let ct_now = ctrl.actor_position("claptrap").unwrap();
+            let _ = ctrl.step(0.1, [ct_now[0] - 400.0, ct_now[1], ct_now[2]], 0.0, &mut doors);
+        }
+        let ct_arrived = ctrl.actor_position("claptrap").unwrap();
+        let d_barge = sqrt_f64(dist_sq_f64(ct_arrived, barge_wait).unwrap());
+        assert!(
+            d_barge <= 100.0,
+            "Claptrap must walk cleanly along move nodes to barge wait node (dist={d_barge})"
+        );
+
+        // 3. Returning Claptrap's eye sets FLAG_CLAPTRAP_EYE_RETURNED and unlocks BOTH gate & portal!
+        let ret = ctrl
+            .interact([ct_arrived[0] - 40.0, ct_arrived[1], ct_arrived[2]], [1.0, 0.0, 0.0], &mut doors)
+            .expect("return Claptrap's eye");
+        assert_eq!(ret.kind, EarlyCampaignInteractKind::TalkedToNpc);
+        assert!(ctrl.save_state().has_story_flag(FLAG_CLAPTRAP_EYE_RETURNED));
+        let open_gate = doors.door_by_tag("windshear_exit_gate").unwrap();
+        assert!(!open_gate.is_locked() && open_gate.phase.is_open_or_opening());
+        let unlocked_portal = ctrl
+            .interact(portal_pos, [1.0, 0.0, 0.0], &mut doors)
+            .expect("travel to SouthernShelf_P after eye return");
+        assert_eq!(unlocked_portal.kind, EarlyCampaignInteractKind::ActivatedLevelTravel);
+        assert_eq!(
+            unlocked_portal
+                .level_travel
+                .as_ref()
+                .map(|t| t.destination_map.as_str()),
+            Some("SouthernShelf_P")
         );
     }
 }

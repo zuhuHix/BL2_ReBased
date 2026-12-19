@@ -17,7 +17,7 @@
 use std::sync::OnceLock;
 
 use ow_assets::texture::TextureAsset;
-use ow_core::num::{exp_f64, pow_f32, sqrt_f64};
+use ow_core::num::{exp_f64, pow_f32};
 
 use crate::frame::Mat4;
 pub use crate::ink::DEFAULT_WORLD_INK_STRENGTH;
@@ -77,26 +77,40 @@ pub const BLOOM_COMPOSITE_SCALE_GAIN: f32 = 0.72;
 /// Minimum effective bloom luminance threshold (**UNVERIFIED** safety clamp so diffuse walls do not bloom).
 pub const MIN_EFFECTIVE_BLOOM_THRESHOLD: f32 = 0.90;
 
-/// Distance (uu) beyond which volumetric/height fog begins softly attenuating world comic ink
-/// outlines (**UNVERIFIED** live calibration).
+/// Distance (uu) beyond which primary volumetric/height fog begins softly attenuating world comic
+/// ink outlines (**UNVERIFIED** live calibration).
 pub const FOG_INK_START_UU: f32 = 550.0;
+/// Foreground protection floor (uu) for secondary fog and far-distance dissolve so foreground
+/// silhouettes (`< 500 uu`) stay 100% razor-crisp even when a cooked height-fog layer starts at
+/// `StartDistance = 0.0` (e.g. `Glacial_P.HeightFog_0`; **UNVERIFIED** live calibration).
+pub const FOG_INK_FOREGROUND_PROTECT_UU: f32 = 500.0;
 /// Physical optical-depth multiplier (`<= 1.0`) for world fog-ink softening (**UNVERIFIED** live
-/// calibration; preserves crisp combat/boss-card silhouettes at `z <= 960 uu` under Glacial fog).
-pub const FOG_INK_OPTICAL_SCALE: f32 = 0.65;
+/// calibration; raised from `0.65` to `0.95` so distant fogged outlines dissolve in physical
+/// lockstep with scene fog while `< 500 uu` foreground silhouettes stay 100% crisp).
+pub const FOG_INK_OPTICAL_SCALE: f32 = 0.95;
+/// Power curve exponent applied to `(1.0 - combined_fog_t)` when attenuating world comic ink into
+/// combined primary + secondary + horizon fog (**UNVERIFIED** live calibration).
+pub const FOG_INK_POWER_EXPONENT: f32 = 2.2;
 /// Maximum linear depth (uu) evaluated by world fog-ink attenuation (`< WILLOW_INK_SKY_DEPTH_UU`;
 /// **UNVERIFIED** live calibration).
 pub const FOG_INK_MAX_DEPTH_UU: f32 = 64_000.0;
 /// Distance (uu) where the smooth mid-far horizon fog-ink dissolve begins (`1.0` inside;
 /// **UNVERIFIED** live calibration).
 pub const FOG_INK_HORIZON_START_UU: f32 = 1_200.0;
-/// Distance (uu) where the smooth mid-far horizon fog-ink dissolve reaches its atmospheric floor so
+/// Distance (uu) where the smooth mid-far horizon fog-ink dissolve reaches full dissolve so
 /// distant fogged glacier ridges, masts, wreckage ribs, and ice peaks dissolve cleanly into horizon
 /// haze without dark outlines (**UNVERIFIED** live calibration).
 pub const FOG_INK_HORIZON_END_UU: f32 = 4_200.0;
-/// Atmospheric floor for distant fogged world ink attenuation when `fog_ink_density > 0`
-/// (`0.04` falls below BL2's `244/255` alpha-test cutoff in `apply_bl2_ink`, dissolving distant
-/// fogged silhouettes cleanly; **UNVERIFIED** live calibration; zero effect when `fog_ink_density == 0`).
+/// Legacy atmospheric floor constant retained for API compatibility (`0.04` falls below BL2's
+/// `244/255` alpha-test cutoff in `apply_bl2_ink`; **UNVERIFIED** live calibration).
 pub const FOG_INK_ATMOSPHERIC_FLOOR: f32 = 0.04;
+/// Minimum primary fog density (`1/uu`) where the default `1200..4200 uu` horizon dissolve begins
+/// ramping in when no explicit `set_fog_ink_far_dissolve` range is configured (`Sanctuary_P`
+/// `~4e-6` stays strictly `0.0`; **UNVERIFIED** live calibration).
+const FOG_INK_IMPLICIT_HORIZON_MIN_DENSITY: f32 = 3.0e-5;
+/// Primary fog density (`1/uu`) where the default `1200..4200 uu` horizon dissolve reaches weight
+/// `1.0` (`Glacial_P` `>= 1.8e-4` hits full weight; **UNVERIFIED** live calibration).
+const FOG_INK_IMPLICIT_HORIZON_FULL_DENSITY: f32 = 1.0e-4;
 
 /// Offscreen half-resolution reverse-Z SSAO target format (`Rg16Float`): stores `.r = ao in [0, 1]`
 /// and `.g = linear view-space depth in uu` (`0.0` sentinel for sky) so the resolve pass executes a
@@ -158,9 +172,10 @@ const BLOOM_PARAMS_BYTES: u64 = 32;
 /// Bytes of `SsaoParams` uniform (`2 x vec4<f32>`).
 const SSAO_PARAMS_BYTES: u64 = 32;
 
-/// Bytes of `ResolveParams` uniform (`14 x vec4<f32>`: 8 HDR/grade/ink rows + 2 inventory backdrop
-/// rows + 4 FFYL/bleed-out/New-U tunnel/ReRez post-process rows).
-const RESOLVE_PARAMS_BYTES: u64 = 224;
+/// Bytes of `ResolveParams` uniform (`16 x vec4<f32>` = 256 bytes: 8 HDR/grade/ink rows + 2
+/// inventory backdrop rows + 4 FFYL/bleed-out/New-U tunnel/ReRez rows + 2 dual-fog ink & fast
+/// 4-tap iGPU ink rows).
+const RESOLVE_PARAMS_BYTES: u64 = 256;
 
 /// Default post-tonemap world brightness gain while the Inventory / Compare overlay is open (`UNVERIFIED`).
 pub const DEFAULT_INVENTORY_WORLD_GAIN: f32 = 0.60;
@@ -415,6 +430,12 @@ struct ResolveParams {
     down_flash: vec4<f32>,
     // x = new_u_tunnel_alpha (0..1), y = new_u_tunnel_time (sec), z = rerez_flash_alpha (0..1), w = unused (UNVERIFIED)
     down_tunnel: vec4<f32>,
+    // x = secondary_fog_ink_density (1/uu), y = secondary_fog_ink_start (uu),
+    // z = secondary_fog_ink_max_opacity (0..1), w = fast_ink_4tap (0 = 8-tap dGPU, 1 = 4-tap iGPU) (UNVERIFIED)
+    fog_ink_secondary: vec4<f32>,
+    // x = linear_fog_ink_start (uu), y = linear_fog_ink_end (uu, > x enables),
+    // z = linear_fog_ink_weight (0..1), w = unused (UNVERIFIED)
+    fog_ink_dissolve: vec4<f32>,
 };
 
 @group(0) @binding(0) var scene_color: texture_2d<f32>;
@@ -983,37 +1004,78 @@ fn fs_resolve(in: VsOut) -> @location(0) vec4<f32> {
         rgb = mix(max(rgb, vec3<f32>(0.0)), max(dof_rgb, vec3<f32>(0.0)), dof_blur);
     }
     var ink_alpha = 0.0;
+    var z_world: f32 = 64000.0;
+    var has_z_world = false;
     if (is_vm) {
         // Foreground viewmodel pixel: skip world-depth Willow ink and run BL2's two-sided
         // FForegroundEdgeDetectionPostProcessBlendPixelShader on `vm_depth_tex` (UNVERIFIED live).
         ink_alpha = compute_bl2_foreground_ink_alpha(vm_c, vm_max_c, d_vm, 1.0, pp.size_near_ink.w);
     } else {
-        ink_alpha = compute_bl2_ink_alpha(
-            c,
-            max_c,
-            d_c,
-            pp.size_near_ink.x,
-            pp.size_near_ink.y,
-            pp.size_near_ink.z,
-            pp.size_near_ink.w,
-            pp.ink_proj_weights.x,
-            pp.ink_proj_weights.y,
-            pp.ink_proj_weights.z,
-            pp.ink_proj_weights.w,
-        );
-        let fog_ink_density = max(pp.grade_params.w, 0.0);
-        if (fog_ink_density > 1e-6 && d_c > 1e-6) {
+        if (pp.fog_ink_secondary.w > 0.5) {
+            ink_alpha = compute_bl2_ink_alpha_4tap(
+                c,
+                max_c,
+                d_c,
+                pp.size_near_ink.z,
+                pp.size_near_ink.w,
+            );
+        } else {
+            ink_alpha = compute_bl2_ink_alpha(
+                c,
+                max_c,
+                d_c,
+                pp.size_near_ink.x,
+                pp.size_near_ink.y,
+                pp.size_near_ink.z,
+                pp.size_near_ink.w,
+                pp.ink_proj_weights.x,
+                pp.ink_proj_weights.y,
+                pp.ink_proj_weights.z,
+                pp.ink_proj_weights.w,
+            );
+        }
+        // Dual-fog + far-horizon comic ink dissolve (gated on `ink_alpha > 1e-4` so flat interior
+        // pixels pay zero division / exp / pow cost; UNVERIFIED live calibration):
+        // combines primary Beer-Lambert (`0.95` optical scale past `550 uu`), optional secondary
+        // height-fog slab (`max(start, 500 uu)`, clamped to `max_opacity`), and optional linear
+        // horizon dissolve (`linear_start..linear_end`) via transmittance product and attenuates
+        // `ink_alpha *= pow(1.0 - combined_fog_t, 2.2)`.
+        let fog_1_d = max(pp.grade_params.w, 0.0);
+        let fog_2_d = max(pp.fog_ink_secondary.x, 0.0);
+        let fog_2_start = max(pp.fog_ink_secondary.y, 500.0);
+        let fog_2_max_op = clamp(pp.fog_ink_secondary.z, 0.0, 1.0);
+        let lin_start = max(pp.fog_ink_dissolve.x, 0.0);
+        let lin_end = max(pp.fog_ink_dissolve.y, 0.0);
+        let lin_weight = clamp(pp.fog_ink_dissolve.z, 0.0, 1.0);
+        let has_lin = lin_end > lin_start && lin_end > 1e-3 && lin_weight > 1e-4;
+        let has_fog_ink = fog_1_d > 1e-6 || (fog_2_d > 1e-6 && fog_2_max_op > 1e-6) || has_lin;
+        if (ink_alpha > 1e-4 && d_c > 1e-6 && has_fog_ink) {
             let z_ink = min(pp.size_near_ink.z / d_c, 64000.0);
-            // Two-part fog-ink attenuation: physical optical depth past 550 uu keeps near/boss-card
-            // silhouettes crisp (`>= 0.80` at `z <= 960 uu` for Glacial fog densities) while the
-            // tightened mid-far horizon dissolve (`1200..4200 uu`, `h * sqrt(h)`) drops distant
-            // fogged glacier ridges, antenna masts, wreckage ribs, and ice peaks down to `0.04`
-            // (zero effect when fog_ink_density == 0; UNVERIFIED live calibration).
-            let z_fog_ink = max(z_ink - 550.0, 0.0);
-            let optical_atten = exp(-min(fog_ink_density * z_fog_ink * 0.65, 20.0));
-            let h_base = 1.0 - smoothstep(1200.0, 4200.0, z_ink);
-            let horizon_dissolve = h_base * sqrt(max(h_base, 0.0));
-            let fog_ink_atten = clamp(optical_atten * mix(0.04, 1.0, horizon_dissolve), 0.04, 1.0);
+            z_world = z_ink;
+            has_z_world = true;
+            var fog_t1 = 0.0;
+            if (fog_1_d > 1e-6) {
+                let z_fog_1 = max(z_ink - 550.0, 0.0);
+                let tau_1 = min(fog_1_d * z_fog_1 * 0.95, 20.0);
+                fog_t1 = 1.0 - exp(-tau_1);
+            }
+            var fog_t2 = 0.0;
+            if (fog_2_d > 1e-6 && fog_2_max_op > 1e-6) {
+                let z_fog_2 = max(z_ink - fog_2_start, 0.0);
+                let tau_2 = min(fog_2_d * z_fog_2 * 0.95, 20.0);
+                fog_t2 = min(1.0 - exp(-tau_2), fog_2_max_op);
+            }
+            var combined_fog_t = 1.0 - (1.0 - fog_t1) * (1.0 - fog_t2);
+            if (has_lin) {
+                let lin_t = clamp((z_ink - lin_start) / max(lin_end - lin_start, 1.0), 0.0, 1.0) * lin_weight;
+                combined_fog_t = 1.0 - (1.0 - combined_fog_t) * (1.0 - lin_t);
+            }
+            let one_minus_fog = clamp(1.0 - combined_fog_t, 0.0, 1.0);
+            let fog_ink_atten = select(
+                pow(max(one_minus_fog, 1e-6), 2.2),
+                0.0,
+                one_minus_fog <= 1e-4,
+            );
             ink_alpha = ink_alpha * fog_ink_atten;
         }
     }
@@ -1036,15 +1098,20 @@ fn fs_resolve(in: VsOut) -> @location(0) vec4<f32> {
             // Foreground viewmodel skips world SSAO and world is_sky exposure cleanly.
             scene_hdr = scene_hdr * pp.bloom_tint_exp.w;
         } else if (!is_sky) {
-            let z_c = min(pp.size_near_ink.z / d_c, 12000.0);
             var ao = 1.0;
-            if (pp.flags.z > 1e-4 && z_c < 2800.0) {
-                let ao_raw = sample_ssao_bilateral(in.uv, z_c);
-                // Attenuate SSAO gently on already-dark shadow pixels so recessed overhangs and
-                // doorways retain crisp contact shading without blacking out (UNVERIFIED).
-                let hdr_luma = dot(scene_hdr, vec3<f32>(0.2126, 0.7152, 0.0722));
-                let ao_luma_scale = mix(0.35, 1.0, smoothstep(0.002, 0.06, hdr_luma));
-                ao = 1.0 - (1.0 - ao_raw) * ao_luma_scale;
+            if (pp.flags.z > 1e-4) {
+                if (!has_z_world) {
+                    z_world = min(pp.size_near_ink.z / d_c, 64000.0);
+                }
+                let z_c = min(z_world, 12000.0);
+                if (z_c < 2800.0) {
+                    let ao_raw = sample_ssao_bilateral(in.uv, z_c);
+                    // Attenuate SSAO gently on already-dark shadow pixels so recessed overhangs and
+                    // doorways retain crisp contact shading without blacking out (UNVERIFIED).
+                    let hdr_luma = dot(scene_hdr, vec3<f32>(0.2126, 0.7152, 0.0722));
+                    let ao_luma_scale = mix(0.35, 1.0, smoothstep(0.002, 0.06, hdr_luma));
+                    ao = 1.0 - (1.0 - ao_raw) * ao_luma_scale;
+                }
             }
             scene_hdr = scene_hdr * ao * pp.bloom_tint_exp.w;
         } else {
@@ -1395,7 +1462,7 @@ impl DownPostProcessParams {
     }
 }
 
-/// GPU uniform layout for the final HDR resolve pass (`14 x vec4<f32>` = 224 bytes), matching
+/// GPU uniform layout for the final HDR resolve pass (`16 x vec4<f32>` = 256 bytes), matching
 /// `struct ResolveParams` in WGSL (**UNVERIFIED** host visual approximation; AI-assisted
 /// (Antigravity / Gemini 4 Neon)).
 #[repr(C)]
@@ -1419,10 +1486,14 @@ pub struct ResolveParams {
     pub down_flash: [f32; 4],
     /// `[new_u_tunnel_alpha, new_u_tunnel_time, rerez_flash_alpha, 0.0]` (New-U wormhole + ReRez bloom).
     pub down_tunnel: [f32; 4],
+    /// `[secondary_fog_ink_density, secondary_fog_ink_start, secondary_fog_ink_max_opacity, fast_ink_4tap]`.
+    pub fog_ink_secondary: [f32; 4],
+    /// `[linear_fog_ink_start, linear_fog_ink_end, linear_fog_ink_weight, 0.0]`.
+    pub fog_ink_dissolve: [f32; 4],
 }
 
 impl ResolveParams {
-    /// Serializes this `#[repr(C)]` uniform block into little-endian GPU buffer bytes (`224` bytes).
+    /// Serializes this `#[repr(C)]` uniform block into little-endian GPU buffer bytes (`256` bytes).
     pub fn to_le_bytes(&self) -> [u8; RESOLVE_PARAMS_BYTES as usize] {
         let rows = [
             self.size_near_ink,
@@ -1439,6 +1510,8 @@ impl ResolveParams {
             self.down_edge,
             self.down_flash,
             self.down_tunnel,
+            self.fog_ink_secondary,
+            self.fog_ink_dissolve,
         ];
         let mut out = [0u8; RESOLVE_PARAMS_BYTES as usize];
         let mut idx = 0usize;
@@ -1480,9 +1553,31 @@ pub struct PostProcessConfig {
     pub render_scale: f32,
     /// Comic ink outline strength (`0.0` disables ink outlines).
     pub ink_strength: f32,
-    /// Active volumetric/height fog density (`1/uu`) used to dissolve distant comic ink outlines
-    /// smoothly into dense atmospheric fog (`0.0` disables fog-based ink fade; **UNVERIFIED**).
+    /// Active primary volumetric/height fog density (`1/uu`) used to dissolve distant comic ink
+    /// outlines smoothly into dense atmospheric fog (`0.0` disables primary fog ink fade;
+    /// **UNVERIFIED**).
     pub ink_fog_density: f32,
+    /// Optional secondary stacked height-fog layer density (`1/uu`, e.g. `Glacial_P`'s dense low
+    /// blizzard slab; `0.0` disables secondary fog ink dissolve; **UNVERIFIED**).
+    pub secondary_fog_ink_density: f32,
+    /// Start distance (uu) for the optional secondary height-fog ink layer (effective floor
+    /// [`FOG_INK_FOREGROUND_PROTECT_UU`] = `500 uu` so foreground silhouettes stay razor-crisp;
+    /// **UNVERIFIED**).
+    pub secondary_fog_ink_start: f32,
+    /// Maximum Beer-Lambert opacity cap (`0.0..=1.0`) for the optional secondary fog ink layer
+    /// (defaults to `1.0` when [`Self::secondary_fog_ink_density`] is set directly; **UNVERIFIED**).
+    pub secondary_fog_ink_max_opacity: f32,
+    /// Optional far-distance linear horizon ink dissolve start distance (uu; active when
+    /// `linear_fog_ink_end > linear_fog_ink_start`; **UNVERIFIED**).
+    pub linear_fog_ink_start: f32,
+    /// Optional far-distance linear horizon ink dissolve end distance (uu; `0.0` disables explicit
+    /// far dissolve, keeping `Sanctuary_P` crisp while allowing `SouthernShelf_P` distant ridges
+    /// to dissolve even when exponential fog density is `0.0`; **UNVERIFIED**).
+    pub linear_fog_ink_end: f32,
+    /// Fast 4-tap cardinal cross Sobel mode for integrated GPUs (`true` halves depth texture reads
+    /// from 8 to 4 while `false` uses the full 8-tap 3x3 Sobel; toggled automatically by
+    /// [`PostProcessPass::set_integrated_gpu_profile`]; **UNVERIFIED** host performance toggle).
+    pub fast_ink_4tap: bool,
     /// Pre-tonemap HDR exposure gain for world geometry.
     pub hdr_exposure_gain: f32,
     /// Pre-tonemap HDR exposure gain for sky pixels.
@@ -1504,6 +1599,12 @@ impl Default for PostProcessConfig {
             render_scale: DEFAULT_RENDER_SCALE,
             ink_strength: DEFAULT_WORLD_INK_STRENGTH,
             ink_fog_density: 0.0,
+            secondary_fog_ink_density: 0.0,
+            secondary_fog_ink_start: 0.0,
+            secondary_fog_ink_max_opacity: 1.0,
+            linear_fog_ink_start: 0.0,
+            linear_fog_ink_end: 0.0,
+            fast_ink_4tap: false,
             hdr_exposure_gain: DEFAULT_HDR_EXPOSURE_GAIN,
             sky_exposure_gain: DEFAULT_SKY_EXPOSURE_GAIN,
             inventory_backdrop: InventoryBackdropParams::disabled(),
@@ -1700,23 +1801,139 @@ pub fn eval_flut_blender_grade_gamma(c0: [f32; 3], settings: &PostProcessSetting
     c4
 }
 
-/// CPU mirror of the WGSL two-part world fog-ink attenuation (`fs_resolve`):
-/// `clamp(exp(-min(fog_ink_density * max(z - 550, 0) * 0.65, 20)) * mix(0.04, 1.0, h * sqrt(h)), 0.04, 1.0)`
-/// where `h = 1 - smoothstep(1200, 4200, z)`, `z = min(z_ink_uu, 64000.0)`, and exact `1.0` when
-/// `fog_ink_density <= 1e-6` (**UNVERIFIED** live).
-pub fn eval_fog_ink_attenuation(z_ink_uu: f32, fog_ink_density: f32) -> f32 {
-    if !fog_ink_density.is_finite() || fog_ink_density <= 1e-6 || !z_ink_uu.is_finite() || z_ink_uu <= 0.0 {
+fn smoothstep_f32(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Resolves effective `(linear_start_uu, linear_end_uu, dissolve_weight)` for far-distance horizon
+/// comic-ink dissolve, shared identically by [`pack_resolve_params_with_ink`] and
+/// [`eval_dual_fog_ink_attenuation`] (**UNVERIFIED** live calibration).
+///
+/// - Explicit `linear_end_uu > linear_start_uu` takes priority and works even when exponential fog
+///   density is `0.0` (e.g. `SouthernShelf_P` distant ridges), while protecting `< 500 uu`
+///   foreground silhouettes whenever `linear_end_uu > 500.0`.
+/// - When no explicit far range is set, dense primary fog (`> 3e-5`, e.g. `Glacial_P`) ramps
+///   smoothly into the `1200..4200 uu` horizon dissolve, while near-zero fog (`Sanctuary_P`
+///   `~4e-6` or `0.0`) stays strictly `0.0`.
+fn resolve_fog_ink_dissolve_params(
+    primary_density: f32,
+    linear_start_uu: f32,
+    linear_end_uu: f32,
+) -> (f32, f32, f32) {
+    let raw_start = if linear_start_uu.is_finite() && linear_start_uu > 0.0 {
+        linear_start_uu.clamp(0.0, FOG_INK_MAX_DEPTH_UU)
+    } else {
+        0.0
+    };
+    let raw_end = if linear_end_uu.is_finite() && linear_end_uu > 0.0 {
+        linear_end_uu.clamp(0.0, FOG_INK_MAX_DEPTH_UU)
+    } else {
+        0.0
+    };
+    if raw_end > raw_start && raw_end > 1e-3 {
+        let eff_start = if raw_end > FOG_INK_FOREGROUND_PROTECT_UU {
+            raw_start.max(FOG_INK_FOREGROUND_PROTECT_UU)
+        } else {
+            raw_start
+        };
+        if raw_end > eff_start {
+            return (eff_start, raw_end, 1.0);
+        }
+    }
+    if primary_density.is_finite() && primary_density > FOG_INK_IMPLICIT_HORIZON_MIN_DENSITY {
+        let weight = smoothstep_f32(
+            FOG_INK_IMPLICIT_HORIZON_MIN_DENSITY,
+            FOG_INK_IMPLICIT_HORIZON_FULL_DENSITY,
+            primary_density,
+        );
+        if weight > 1e-4 {
+            return (FOG_INK_HORIZON_START_UU, FOG_INK_HORIZON_END_UU, weight);
+        }
+    }
+    (0.0, 0.0, 0.0)
+}
+
+/// CPU mirror of the WGSL dual-fog + far-horizon comic ink dissolve (`fs_resolve`):
+/// combines primary Beer-Lambert optical depth (`FOG_INK_OPTICAL_SCALE = 0.95` past `550 uu`),
+/// optional secondary height-fog Beer-Lambert optical depth (`max(secondary_start_uu, 500 uu)`,
+/// clamped to `secondary_max_opacity`), and optional far-distance linear horizon dissolve via
+/// exact transmittance product, then attenuates via `pow(1.0 - combined_fog_t, 2.2)`
+/// (**UNVERIFIED** live calibration; exact `1.0` when all fog/dissolve parameters are `0.0`).
+#[allow(clippy::too_many_arguments)]
+pub fn eval_dual_fog_ink_attenuation(
+    z_ink_uu: f32,
+    primary_density: f32,
+    secondary_density: f32,
+    secondary_start_uu: f32,
+    secondary_max_opacity: f32,
+    linear_start_uu: f32,
+    linear_end_uu: f32,
+) -> f32 {
+    if !z_ink_uu.is_finite() || z_ink_uu <= 0.0 {
         return 1.0;
     }
+    let fog_1_d = if primary_density.is_finite() && primary_density > 0.0 {
+        primary_density.clamp(0.0, 0.01)
+    } else {
+        0.0
+    };
+    let fog_2_d = if secondary_density.is_finite() && secondary_density > 0.0 {
+        secondary_density.clamp(0.0, 0.01)
+    } else {
+        0.0
+    };
+    let fog_2_max_op = if secondary_max_opacity.is_finite() && secondary_max_opacity > 0.0 {
+        secondary_max_opacity.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let fog_2_start = if secondary_start_uu.is_finite() && secondary_start_uu > 0.0 {
+        secondary_start_uu
+            .clamp(0.0, FOG_INK_MAX_DEPTH_UU)
+            .max(FOG_INK_FOREGROUND_PROTECT_UU)
+    } else {
+        FOG_INK_FOREGROUND_PROTECT_UU
+    };
+    let (lin_start, lin_end, lin_weight) =
+        resolve_fog_ink_dissolve_params(fog_1_d, linear_start_uu, linear_end_uu);
+    let has_lin = lin_end > lin_start && lin_end > 1e-3 && lin_weight > 1e-4;
+    if fog_1_d <= 1e-6 && !(fog_2_d > 1e-6 && fog_2_max_op > 1e-6) && !has_lin {
+        return 1.0;
+    }
+
     let z = z_ink_uu.min(FOG_INK_MAX_DEPTH_UU);
-    let z_fog = (z - FOG_INK_START_UU).max(0.0);
-    let tau = (f64::from(fog_ink_density) * f64::from(z_fog) * f64::from(FOG_INK_OPTICAL_SCALE)).min(20.0);
-    let optical_atten = exp_f64(-tau) as f32;
-    let t = ((z - FOG_INK_HORIZON_START_UU) / (FOG_INK_HORIZON_END_UU - FOG_INK_HORIZON_START_UU)).clamp(0.0, 1.0);
-    let h_base = (1.0 - t * t * (3.0 - 2.0 * t)).max(0.0);
-    let horizon_dissolve = h_base * (sqrt_f64(f64::from(h_base)) as f32);
-    let dissolve_mix = FOG_INK_ATMOSPHERIC_FLOOR + (1.0 - FOG_INK_ATMOSPHERIC_FLOOR) * horizon_dissolve;
-    (optical_atten * dissolve_mix).clamp(FOG_INK_ATMOSPHERIC_FLOOR, 1.0)
+    let fog_t1 = if fog_1_d > 1e-6 {
+        let z_fog_1 = (z - FOG_INK_START_UU).max(0.0);
+        let tau_1 = (f64::from(fog_1_d) * f64::from(z_fog_1) * f64::from(FOG_INK_OPTICAL_SCALE)).min(20.0);
+        (1.0 - exp_f64(-tau_1)) as f32
+    } else {
+        0.0
+    };
+    let fog_t2 = if fog_2_d > 1e-6 && fog_2_max_op > 1e-6 {
+        let z_fog_2 = (z - fog_2_start).max(0.0);
+        let tau_2 = (f64::from(fog_2_d) * f64::from(z_fog_2) * f64::from(FOG_INK_OPTICAL_SCALE)).min(20.0);
+        ((1.0 - exp_f64(-tau_2)) as f32).min(fog_2_max_op)
+    } else {
+        0.0
+    };
+    let mut combined_fog_t = 1.0 - (1.0 - fog_t1) * (1.0 - fog_t2);
+    if has_lin {
+        let lin_t = ((z - lin_start) / (lin_end - lin_start).max(1.0)).clamp(0.0, 1.0) * lin_weight;
+        combined_fog_t = 1.0 - (1.0 - combined_fog_t) * (1.0 - lin_t);
+    }
+    let one_minus_fog = (1.0 - combined_fog_t).clamp(0.0, 1.0);
+    if one_minus_fog <= 1e-4 {
+        0.0
+    } else {
+        pow_f32(one_minus_fog.max(1e-6), FOG_INK_POWER_EXPONENT).clamp(0.0, 1.0)
+    }
+}
+
+/// CPU mirror of primary-only world fog-ink attenuation (`fs_resolve`) delegating to
+/// [`eval_dual_fog_ink_attenuation`] (**UNVERIFIED** live; exact `1.0` when `fog_ink_density <= 1e-6`).
+pub fn eval_fog_ink_attenuation(z_ink_uu: f32, fog_ink_density: f32) -> f32 {
+    eval_dual_fog_ink_attenuation(z_ink_uu, fog_ink_density, 0.0, 0.0, 0.0, 0.0, 0.0)
 }
 
 /// CPU mirror of the WGSL always-on gameplay `Vignette_Gray` corner falloff (`eval_gameplay_vignette`;
@@ -1809,7 +2026,7 @@ pub fn pack_bloom_params(
     out
 }
 
-/// Packs `ResolveParams` (`224` bytes) for the final HDR resolve pass using default-FOV [`InkParams`].
+/// Packs `ResolveParams` (`256` bytes) for the final HDR resolve pass using default-FOV [`InkParams`].
 pub fn pack_resolve_params(
     size: (u32, u32),
     near_plane: f32,
@@ -1820,9 +2037,10 @@ pub fn pack_resolve_params(
     pack_resolve_params_with_ink(ink, config, has_lut)
 }
 
-/// Packs `ResolveParams` (`224` bytes) for the final HDR resolve pass with explicit [`InkParams`]
+/// Packs `ResolveParams` (`256` bytes) for the final HDR resolve pass with explicit [`InkParams`]
 /// (carrying exact view-projection half-extents `inv_fx`/`inv_fy`, `near_plane`, comic ink weights,
-/// optional [`InventoryBackdropParams`], and optional [`DownPostProcessParams`]).
+/// optional [`InventoryBackdropParams`], optional [`DownPostProcessParams`], dual-fog ink dissolve
+/// parameters, and integrated-GPU 4-tap fast ink flag).
 pub fn pack_resolve_params_with_ink(
     ink: InkParams,
     config: &PostProcessConfig,
@@ -1856,6 +2074,38 @@ pub fn pack_resolve_params_with_ink(
     } else {
         0.0
     };
+    let raw_sec_density = if config.secondary_fog_ink_density.is_finite()
+        && config.secondary_fog_ink_density > 0.0
+    {
+        config.secondary_fog_ink_density.clamp(0.0, 0.01)
+    } else {
+        0.0
+    };
+    let raw_sec_max_op = if config.secondary_fog_ink_max_opacity.is_finite()
+        && config.secondary_fog_ink_max_opacity > 0.0
+    {
+        config.secondary_fog_ink_max_opacity.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let (sec_density, sec_start, sec_max_op) = if raw_sec_density > 1e-6 && raw_sec_max_op > 1e-6 {
+        let start = if config.secondary_fog_ink_start.is_finite()
+            && config.secondary_fog_ink_start > 0.0
+        {
+            config.secondary_fog_ink_start.clamp(0.0, FOG_INK_MAX_DEPTH_UU)
+        } else {
+            0.0
+        };
+        (raw_sec_density, start, raw_sec_max_op)
+    } else {
+        (0.0, 0.0, 0.0)
+    };
+    let fast_ink_flag = if config.fast_ink_4tap { 1.0 } else { 0.0 };
+    let (lin_start, lin_end, lin_weight) = resolve_fog_ink_dissolve_params(
+        ink_fog_density,
+        config.linear_fog_ink_start,
+        config.linear_fog_ink_end,
+    );
     let params = ResolveParams {
         size_near_ink: [ink.width as f32, ink.height as f32, ink.near_plane, ink.strength],
         flags: [hdr_flag, lut_flag, ssao, bloom_scale],
@@ -1891,6 +2141,8 @@ pub fn pack_resolve_params_with_ink(
             down.rerez_flash_alpha,
             0.0,
         ],
+        fog_ink_secondary: [sec_density, sec_start, sec_max_op, fast_ink_flag],
+        fog_ink_dissolve: [lin_start, lin_end, lin_weight, 0.0],
     };
     params.to_le_bytes()
 }
@@ -2395,14 +2647,93 @@ impl PostProcessPass {
         self.config.down_post_process = params.sanitized();
     }
 
-    /// Sets active volumetric/height fog density (`1/uu`) for dissolving distant comic ink outlines
-    /// into heavy fog (`0.0` disables; **UNVERIFIED**).
+    /// Sets active primary volumetric/height fog density (`1/uu`) for dissolving distant comic ink
+    /// outlines into heavy fog (`0.0` disables; **UNVERIFIED**).
     pub fn set_ink_fog_density(&mut self, density: f32) {
         self.config.ink_fog_density = if density.is_finite() && density > 0.0 {
             density.clamp(0.0, 0.01)
         } else {
             0.0
         };
+    }
+
+    /// Sets optional secondary stacked height-fog ink dissolve parameters (`density` in `1/uu`,
+    /// `start_uu` in UE3 uu with effective foreground floor [`FOG_INK_FOREGROUND_PROTECT_UU`], and
+    /// Beer-Lambert `max_opacity` in `0.0..=1.0`; passing `density <= 0.0` or `max_opacity <= 0.0`
+    /// disables secondary fog ink dissolve; **UNVERIFIED**).
+    pub fn set_secondary_fog_ink_params(&mut self, density: f32, start_uu: f32, max_opacity: f32) {
+        if density.is_finite()
+            && density > 0.0
+            && max_opacity.is_finite()
+            && max_opacity > 0.0
+        {
+            self.config.secondary_fog_ink_density = density.clamp(0.0, 0.01);
+            self.config.secondary_fog_ink_start = if start_uu.is_finite() && start_uu > 0.0 {
+                start_uu.clamp(0.0, FOG_INK_MAX_DEPTH_UU)
+            } else {
+                0.0
+            };
+            self.config.secondary_fog_ink_max_opacity = max_opacity.clamp(0.0, 1.0);
+        } else {
+            self.config.secondary_fog_ink_density = 0.0;
+            self.config.secondary_fog_ink_start = 0.0;
+            self.config.secondary_fog_ink_max_opacity = 0.0;
+        }
+    }
+
+    /// Current secondary fog ink dissolve parameters `(density, start_uu, max_opacity)`.
+    pub fn secondary_fog_ink_params(&self) -> (f32, f32, f32) {
+        if self.config.secondary_fog_ink_density > 0.0
+            && self.config.secondary_fog_ink_max_opacity > 0.0
+        {
+            (
+                self.config.secondary_fog_ink_density,
+                self.config.secondary_fog_ink_start,
+                self.config.secondary_fog_ink_max_opacity,
+            )
+        } else {
+            (0.0, 0.0, 0.0)
+        }
+    }
+
+    /// Sets optional far-distance linear horizon ink dissolve range `(start_uu, end_uu)` so
+    /// distant ridges dissolve cleanly even when exponential fog density is `0.0` (e.g.
+    /// `SouthernShelf_P`; passing `end_uu <= start_uu` or `end_uu <= 0.0` disables explicit far
+    /// dissolve; **UNVERIFIED**).
+    pub fn set_fog_ink_far_dissolve(&mut self, start_uu: f32, end_uu: f32) {
+        if start_uu.is_finite() && end_uu.is_finite() && end_uu > start_uu && end_uu > 1e-3 {
+            let start = start_uu.clamp(0.0, FOG_INK_MAX_DEPTH_UU);
+            let end = end_uu.clamp(0.0, FOG_INK_MAX_DEPTH_UU);
+            if end > start {
+                self.config.linear_fog_ink_start = start;
+                self.config.linear_fog_ink_end = end;
+                return;
+            }
+        }
+        self.config.linear_fog_ink_start = 0.0;
+        self.config.linear_fog_ink_end = 0.0;
+    }
+
+    /// Current explicit far-distance linear horizon ink dissolve range `(start_uu, end_uu)`.
+    pub fn fog_ink_far_dissolve(&self) -> (f32, f32) {
+        if self.config.linear_fog_ink_end > self.config.linear_fog_ink_start
+            && self.config.linear_fog_ink_end > 1e-3
+        {
+            (self.config.linear_fog_ink_start, self.config.linear_fog_ink_end)
+        } else {
+            (0.0, 0.0)
+        }
+    }
+
+    /// Enables or disables the fast 4-tap cardinal cross Sobel comic ink path (`true` halves depth
+    /// texture bandwidth on integrated GPUs; `false` restores full 8-tap Sobel; **UNVERIFIED**).
+    pub fn set_fast_ink_4tap(&mut self, enabled: bool) {
+        self.config.fast_ink_4tap = enabled;
+    }
+
+    /// Whether the fast 4-tap cardinal cross Sobel comic ink path is active.
+    pub fn fast_ink_4tap(&self) -> bool {
+        self.config.fast_ink_4tap
     }
 
     /// Sets the internal 3D render scale (clamped to `0.5..=1.0`; non-finite falls back to `1.0`;
@@ -2450,10 +2781,10 @@ impl PostProcessPass {
     }
 
     /// Applies the integrated/software GPU (`true`: `0.75x` internal 3D render scale unless
-    /// overridden by `OW_RENDER_SCALE`, SSAO and the 3-pass bloom chain skipped while keeping
-    /// BL2 tonemap, grading, and comic ink intact) or discrete GPU (`false`: `1.0x` unless
-    /// overridden by `OW_RENDER_SCALE`, SSAO and bloom enabled) post-process profile (**UNVERIFIED**
-    /// host performance profile).
+    /// overridden by `OW_RENDER_SCALE`, SSAO and the 3-pass bloom chain skipped, fast 4-tap
+    /// cardinal cross Sobel ink enabled while keeping BL2 tonemap, grading, and comic ink intact)
+    /// or discrete GPU (`false`: `1.0x` unless overridden by `OW_RENDER_SCALE`, SSAO, bloom, and
+    /// full 8-tap Sobel ink enabled) post-process profile (**UNVERIFIED** host performance profile).
     pub fn set_integrated_gpu_profile(&mut self, integrated: bool) {
         let base_scale = if integrated {
             INTEGRATED_GPU_RENDER_SCALE
@@ -2463,6 +2794,7 @@ impl PostProcessPass {
         self.config.render_scale = env_render_scale_override().unwrap_or(base_scale);
         self.config.ssao_enabled = !integrated;
         self.config.bloom_enabled = !integrated;
+        self.config.fast_ink_4tap = integrated;
     }
 
     /// Current allocated offscreen HDR/depth scene texture dimensions, if initialized.
@@ -3990,9 +4322,9 @@ mod down_post_process_tests {
         assert_eq!(
             std::mem::size_of::<ResolveParams>(),
             RESOLVE_PARAMS_BYTES as usize,
-            "Rust #[repr(C)] ResolveParams must exactly match RESOLVE_PARAMS_BYTES (224)"
+            "Rust #[repr(C)] ResolveParams must exactly match RESOLVE_PARAMS_BYTES (256)"
         );
-        assert_eq!(RESOLVE_PARAMS_BYTES, 224);
+        assert_eq!(RESOLVE_PARAMS_BYTES, 256);
         assert_eq!(RESOLVE_PARAMS_BYTES % 16, 0, "uniform block must stay 16-byte aligned");
 
         let mut cfg = PostProcessConfig::default();
@@ -5161,21 +5493,30 @@ mod l8_viewmodel_ink_vignette_fog_tests {
             "fog-ink depth clamp must reach 64000 uu for distant horizon mountains"
         );
         assert!(
-            wgsl.contains("smoothstep(1200.0, 4200.0, z_ink)"),
-            "mid-far horizon fog-ink dissolve must span 1200..4200 uu"
+            wgsl.contains("fog_ink_secondary: vec4<f32>"),
+            "ResolveParams must expose secondary fog ink & fast 4-tap uniform row"
         );
         assert!(
-            wgsl.contains("clamp(optical_atten * mix(0.04, 1.0, horizon_dissolve), 0.04, 1.0)"),
-            "distant fogged silhouettes must dissolve down to 0.04 atmospheric floor"
+            wgsl.contains("fog_ink_dissolve: vec4<f32>"),
+            "ResolveParams must expose far-distance linear horizon dissolve uniform row"
+        );
+        assert!(
+            wgsl.contains("compute_bl2_ink_alpha_4tap("),
+            "fs_resolve must dispatch fast 4-tap cardinal ink on iGPU profile"
+        );
+        assert!(
+            wgsl.contains("pow(max(one_minus_fog, 1e-6), 2.2)"),
+            "dual-fog ink dissolve must attenuate via pow(1 - combined_fog_t, 2.2)"
         );
         assert!(crate::ink::WILLOW_FOREGROUND_INK_NEAR_UU > 0.0);
+        assert!((FOG_INK_OPTICAL_SCALE - 0.95).abs() < 1e-6);
 
-        // Fog-ink attenuation:
-        // - z <= 550 uu -> exact 1.0
-        // - fog_density == 0.0 -> exact 1.0 at all depths
-        // - z = 960 uu (boss titlecard KD hold) -> >= 0.80 for Glacial fog densities (0.00018..0.0005)
-        // - z = 2500 uu -> softens smoothly across tightened 1200..4200 uu transition
-        // - z >= 4200 uu (distant cliffs, masts, wreckage & peaks) -> dissolves to 0.04 floor
+        // Fog-ink attenuation (`FOG_INK_OPTICAL_SCALE = 0.95`, `pow(1 - combined_fog_t, 2.2)`):
+        // - z <= 550 uu -> exact 1.0 (100% razor-crisp foreground)
+        // - fog_density == 0.0 -> exact 1.0 at all depths (Sanctuary crisp & unchanged)
+        // - z = 960 uu -> retains strong charcoal silhouette (0.64..=0.90 across Glacial densities)
+        // - z = 2500 uu -> strongly softens fogged distant wreckage (<= 0.20)
+        // - z >= 4200 uu (distant cliffs, masts, wreckage & peaks) -> dissolves cleanly to 0.0
         assert_eq!(eval_fog_ink_attenuation(400.0, 0.0005), 1.0);
         assert_eq!(eval_fog_ink_attenuation(550.0, 0.0005), 1.0);
         assert_eq!(eval_fog_ink_attenuation(960.0, 0.0), 1.0);
@@ -5186,23 +5527,23 @@ mod l8_viewmodel_ink_vignette_fog_tests {
         for density in [0.00018f32, 0.00025, 0.0004, 0.0005] {
             let att_kd = eval_fog_ink_attenuation(960.0, density);
             assert!(
-                (0.80..=1.0).contains(&att_kd),
-                "z=960 uu (boss titlecard KD hold) with Glacial density={density} must keep >= 0.80 ink attenuation, got {att_kd}"
+                (0.64..=0.90).contains(&att_kd),
+                "z=960 uu with Glacial density={density} must keep strong ink attenuation (0.64..=0.90), got {att_kd}"
             );
             let att_mid = eval_fog_ink_attenuation(2_500.0, density);
             assert!(
-                (0.20..=0.50).contains(&att_mid),
-                "z=2500 uu with Glacial density={density} must soften smoothly in 0.20..=0.50, got {att_mid}"
+                att_mid <= 0.20,
+                "z=2500 uu with Glacial density={density} must strongly attenuate fogged wreckage (<= 0.20), got {att_mid}"
             );
             for far_z in [4_200.0f32, 6_500.0, 8_000.0, 25_000.0, 60_000.0] {
                 let far = eval_fog_ink_attenuation(far_z, density);
                 assert!(
-                    (far - FOG_INK_ATMOSPHERIC_FLOOR).abs() < 1e-5,
-                    "distant cliff/mast at z={far_z} uu with density={density} must dissolve to 0.04 floor, got {far}"
+                    far <= FOG_INK_ATMOSPHERIC_FLOOR,
+                    "distant cliff/mast at z={far_z} uu with density={density} must dissolve cleanly (<= 0.04), got {far}"
                 );
             }
         }
-        // Smooth monotonic falloff across the tightened horizon dissolve band (1200..4200 uu).
+        // Smooth monotonic falloff across the horizon dissolve band (1200..4200 uu).
         let att_1200 = eval_fog_ink_attenuation(1_200.0, 0.00025);
         let att_2000 = eval_fog_ink_attenuation(2_000.0, 0.00025);
         let att_3000 = eval_fog_ink_attenuation(3_000.0, 0.00025);
@@ -5211,7 +5552,7 @@ mod l8_viewmodel_ink_vignette_fog_tests {
         assert!(
             att_1200 > att_2000 && att_2000 > att_3000 && att_3000 > att_3800 && att_3800 >= att_4200
         );
-        assert!((att_4200 - FOG_INK_ATMOSPHERIC_FLOOR).abs() < 1e-5);
+        assert_eq!(att_4200, 0.0);
 
         // Un-crushed HDR bloom composite scale: 0.72x multiplier capped at MAX_EFFECTIVE_BLOOM_SCALE (0.95).
         let mut bloom_s = PostProcessSettings::default();
@@ -5657,16 +5998,16 @@ fn fs(@builtin(position) pos: vec4<f32>) -> FsOut {
         let effective_atten =
             1.0 - (f32::from(actor_silhouette[0]) / f32::from(actor_interior[0].max(1)));
         assert!(
-            (0.55..=0.80).contains(&effective_atten),
-            "world silhouette at z=960 uu with fog_ink_density=0.0005 must keep strong charcoal ink (0.55..=0.80), got {effective_atten:?} (sil={actor_silhouette:?}, interior={actor_interior:?})"
+            (0.44..=0.70).contains(&effective_atten),
+            "world silhouette at z=960 uu with fog_ink_density=0.0005 must keep strong charcoal ink (0.44..=0.70), got {effective_atten:?} (sil={actor_silhouette:?}, interior={actor_interior:?})"
         );
         let wreck_interior = px(&img, 58, 48);
         let wreck_silhouette = px(&img, 63, 48);
         let wreck_atten =
             1.0 - (f32::from(wreck_silhouette[0]) / f32::from(wreck_interior[0].max(1)));
         assert!(
-            (0.35..=0.65).contains(&wreck_atten) && wreck_atten < effective_atten,
-            "mid-far rib at z=1800 uu with fog_ink_density=0.0005 must soften gently below near ink, got {wreck_atten:?} (sil={wreck_silhouette:?}, interior={wreck_interior:?})"
+            (0.08..=0.25).contains(&wreck_atten) && wreck_atten < effective_atten,
+            "mid-far rib at z=1800 uu with fog_ink_density=0.0005 must strongly soften below near ink (0.08..=0.25), got {wreck_atten:?} (sil={wreck_silhouette:?}, interior={wreck_interior:?})"
         );
         let mountain_interior = px(&img, 58, 16);
         let mountain_silhouette = px(&img, 63, 16);
@@ -6019,5 +6360,380 @@ mod w7_5_bind_group_cache_and_igpu_bloom_tests {
             packed_bloom_scale, 0.0,
             "disabling bloom must pack flags.w = 0.0 so fs_resolve skips bloom_tex sampling"
         );
+    }
+}
+
+#[cfg(test)]
+mod wa4_ink_dual_fog_tests {
+    //! Wave A Lane WA-4 synthetic unit and headless GPU tests verifying:
+    //! 1. `ResolveParams` 256-byte (`16 x vec4<f32>`) uniform alignment & packing for dual-fog ink
+    //!    and iGPU 4-tap fast ink toggle.
+    //! 2. Dual-fog + far-horizon comic ink dissolve (`pow(1 - combined_fog_t, 2.2)`,
+    //!    `FOG_INK_OPTICAL_SCALE = 0.95`) strongly attenuates distant `1500..2500 uu` fogged
+    //!    outlines while keeping foreground `200 uu` silhouettes `>= 0.95` and `Sanctuary_P`
+    //!    visually crisp and unchanged.
+    //! 3. `set_integrated_gpu_profile(true)` enables 4-tap fast ink & `false` restores 8-tap ink,
+    //!    with live `wgpu` shader compilation, pipeline creation, and pixel readback proof.
+    //!
+    //! AI-assisted (Antigravity / Gemini 4 Neon).
+
+    use super::*;
+    use crate::executor::block_on;
+
+    fn read_word(bytes: &[u8], idx: usize) -> f32 {
+        f32::from_le_bytes(bytes[idx * 4..idx * 4 + 4].try_into().unwrap())
+    }
+
+    fn headless_gpu() -> Option<(
+        wgpu::Device,
+        wgpu::Queue,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    )> {
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .ok()
+        .or_else(|| {
+            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+            .ok()
+        })?;
+        let (device, queue) =
+            block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()?;
+        let errors = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = std::sync::Arc::clone(&errors);
+        device.on_uncaptured_error(std::sync::Arc::new(move |e: wgpu::Error| {
+            if let Ok(mut list) = sink.lock() {
+                list.push(e.to_string());
+            }
+        }));
+        Some((device, queue, errors))
+    }
+
+    fn readback_rgba8(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        tex: &wgpu::Texture,
+        w: u32,
+        h: u32,
+    ) -> Vec<u8> {
+        let unpadded = w * 4;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded = unpadded.div_ceil(align) * align;
+        let buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("wa4 readback"),
+            size: (padded * h) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&Default::default());
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        queue.submit([enc.finish()]);
+        let slice = buf.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().unwrap().unwrap();
+        let data = slice.get_mapped_range().unwrap();
+        let mut out = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h as usize {
+            let src_off = y * padded as usize;
+            let dst_off = y * unpadded as usize;
+            out[dst_off..dst_off + unpadded as usize]
+                .copy_from_slice(&data[src_off..src_off + unpadded as usize]);
+        }
+        drop(data);
+        buf.unmap();
+        out
+    }
+
+    #[test]
+    fn resolve_params_256_byte_alignment_and_dual_fog_uniform_packing() {
+        assert_eq!(std::mem::size_of::<ResolveParams>(), 256);
+        assert_eq!(RESOLVE_PARAMS_BYTES, 256);
+        assert_eq!(std::mem::size_of::<ResolveParams>() % 16, 0);
+
+        // Default config packs zero secondary fog, zero far dissolve, and 8-tap (fast_ink_4tap = 0).
+        let mut cfg = PostProcessConfig::default();
+        let def_bytes = pack_resolve_params((1280, 720), 10.0, &cfg, false);
+        assert_eq!(def_bytes.len(), 256);
+        for idx in 56..64 {
+            assert_eq!(read_word(&def_bytes, idx), 0.0, "default word {idx} must be 0.0");
+        }
+
+        // Active secondary fog + explicit far dissolve + iGPU 4-tap flag pack into rows 14..15.
+        cfg.secondary_fog_ink_density = 0.00045;
+        cfg.secondary_fog_ink_start = 350.0;
+        cfg.secondary_fog_ink_max_opacity = 0.85;
+        cfg.linear_fog_ink_start = 1_400.0;
+        cfg.linear_fog_ink_end = 4_200.0;
+        cfg.fast_ink_4tap = true;
+        let active_bytes = pack_resolve_params((1280, 720), 10.0, &cfg, false);
+        assert!((read_word(&active_bytes, 56) - 0.00045).abs() < 1e-7);
+        assert!((read_word(&active_bytes, 57) - 350.0).abs() < 1e-5);
+        assert!((read_word(&active_bytes, 58) - 0.85).abs() < 1e-6);
+        assert_eq!(read_word(&active_bytes, 59), 1.0);
+        assert!((read_word(&active_bytes, 60) - 1_400.0).abs() < 1e-4);
+        assert!((read_word(&active_bytes, 61) - 4_200.0).abs() < 1e-4);
+        assert_eq!(read_word(&active_bytes, 62), 1.0);
+        assert_eq!(read_word(&active_bytes, 63), 0.0);
+
+        // Non-finite and out-of-range inputs sanitize cleanly without emitting NaN/Inf.
+        cfg.secondary_fog_ink_density = f32::NAN;
+        cfg.secondary_fog_ink_start = f32::INFINITY;
+        cfg.secondary_fog_ink_max_opacity = -3.0;
+        cfg.linear_fog_ink_start = f32::NAN;
+        cfg.linear_fog_ink_end = f32::INFINITY;
+        cfg.fast_ink_4tap = false;
+        let bad_bytes = pack_resolve_params((1280, 720), 10.0, &cfg, false);
+        for idx in 56..64 {
+            let v = read_word(&bad_bytes, idx);
+            assert!(v.is_finite() && v == 0.0, "sanitized word {idx} must be finite 0.0, got {v}");
+        }
+    }
+
+    #[test]
+    fn dual_fog_ink_dissolve_attenuates_distant_wreckage_and_preserves_foreground_and_sanctuary() {
+        // 1. Glacial_P dual-fog (primary 0.00025 + dense low blizzard secondary slab 0.00045 @ start 0.0,
+        //    max_opacity 0.85): foreground 200 uu & < 500 uu stay >= 0.95 (exact 1.0), while distant
+        //    1500..2500 uu Hyperion wreckage outlines dissolve strongly!
+        let fg_200 = eval_dual_fog_ink_attenuation(200.0, 0.00025, 0.00045, 0.0, 0.85, 0.0, 0.0);
+        let fg_499 = eval_dual_fog_ink_attenuation(499.0, 0.00025, 0.00045, 0.0, 0.85, 0.0, 0.0);
+        let mid_1500 = eval_dual_fog_ink_attenuation(1_500.0, 0.00025, 0.00045, 0.0, 0.85, 0.0, 0.0);
+        let far_2200 = eval_dual_fog_ink_attenuation(2_200.0, 0.00025, 0.00045, 0.0, 0.85, 0.0, 0.0);
+        let far_2500 = eval_dual_fog_ink_attenuation(2_500.0, 0.00025, 0.00045, 0.0, 0.85, 0.0, 0.0);
+        assert!(fg_200 >= 0.95 && (fg_200 - 1.0).abs() < 1e-6, "foreground 200 uu must stay >= 0.95, got {fg_200}");
+        assert!(fg_499 >= 0.95 && (fg_499 - 1.0).abs() < 1e-6, "foreground 499 uu must stay >= 0.95, got {fg_499}");
+        assert!(mid_1500 <= 0.25, "1500 uu dual-fogged wreckage must attenuate strongly (<= 0.25), got {mid_1500}");
+        assert!(far_2200 <= 0.06, "2200 uu dual-fogged wreckage must dissolve near cutoff (<= 0.06), got {far_2200}");
+        assert!(far_2500 <= 0.03, "2500 uu dual-fogged wreckage must dissolve completely (<= 0.03), got {far_2500}");
+        assert!(fg_200 > mid_1500 && mid_1500 > far_2200 && far_2200 > far_2500);
+
+        // 2. SouthernShelf_P linear far-horizon dissolve (primary = 0.0, secondary = 0.0,
+        //    linear_fog_ink_start = 1400 uu, linear_fog_ink_end = 4200 uu): dissolves distant ridges
+        //    even when exponential fog density is 0.0 while keeping foreground 200 uu at 1.0!
+        let ss_200 = eval_dual_fog_ink_attenuation(200.0, 0.0, 0.0, 0.0, 0.0, 1_400.0, 4_200.0);
+        let ss_1400 = eval_dual_fog_ink_attenuation(1_400.0, 0.0, 0.0, 0.0, 0.0, 1_400.0, 4_200.0);
+        let ss_2500 = eval_dual_fog_ink_attenuation(2_500.0, 0.0, 0.0, 0.0, 0.0, 1_400.0, 4_200.0);
+        let ss_4200 = eval_dual_fog_ink_attenuation(4_200.0, 0.0, 0.0, 0.0, 0.0, 1_400.0, 4_200.0);
+        assert_eq!(ss_200, 1.0);
+        assert_eq!(ss_1400, 1.0);
+        assert!(ss_2500 < 0.40, "SouthernShelf 2500 uu ridge must soften strongly, got {ss_2500}");
+        assert_eq!(ss_4200, 0.0, "SouthernShelf 4200 uu ridge must dissolve completely");
+
+        // 3. Sanctuary_P (zero or near-zero ~4e-6 fog, no secondary, no linear dissolve): crisp & unchanged!
+        for z in [200.0f32, 960.0, 1_500.0, 2_500.0, 4_200.0] {
+            assert_eq!(eval_dual_fog_ink_attenuation(z, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0), 1.0);
+        }
+        assert!(eval_dual_fog_ink_attenuation(200.0, 4.0e-6, 0.0, 0.0, 0.0, 0.0, 0.0) >= 0.999);
+        assert!(eval_dual_fog_ink_attenuation(2_500.0, 4.0e-6, 0.0, 0.0, 0.0, 0.0, 0.0) >= 0.98);
+        assert!(eval_dual_fog_ink_attenuation(4_200.0, 4.0e-6, 0.0, 0.0, 0.0, 0.0, 0.0) >= 0.96);
+
+        // 4. Secondary-only max_opacity cap bounds far attenuation cleanly.
+        let capped = eval_dual_fog_ink_attenuation(20_000.0, 0.0, 0.005, 500.0, 0.50, 0.0, 0.0);
+        let expected_capped = pow_f32(0.50, FOG_INK_POWER_EXPONENT);
+        assert!(
+            (capped - expected_capped).abs() < 1e-4,
+            "secondary max_opacity=0.50 must bound far attenuation to pow(0.5, 2.2)={expected_capped}, got {capped}"
+        );
+    }
+
+    #[test]
+    fn integrated_gpu_profile_toggles_4tap_fast_ink_and_dual_fog_resolves_on_gpu() {
+        let Some((device, queue, errors)) = headless_gpu() else {
+            return;
+        };
+
+        // Compile both sRGB and unorm resolve shaders / pipelines with zero validation errors.
+        let _unorm_pass =
+            PostProcessPass::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm).unwrap();
+        let mut pass =
+            PostProcessPass::new(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
+
+        // 1. Default discrete profile uses 8-tap Sobel; integrated profile enables 4-tap & restores 8-tap.
+        assert!(!pass.fast_ink_4tap(), "default discrete profile must use 8-tap Sobel");
+        assert_eq!(pass.secondary_fog_ink_params(), (0.0, 0.0, 0.0));
+        assert_eq!(pass.fog_ink_far_dissolve(), (0.0, 0.0));
+
+        pass.set_integrated_gpu_profile(true);
+        assert!(pass.fast_ink_4tap(), "set_integrated_gpu_profile(true) must enable 4-tap fast ink");
+        assert!(!pass.ssao_enabled());
+        assert!(!pass.bloom_enabled());
+
+        pass.set_integrated_gpu_profile(false);
+        assert!(!pass.fast_ink_4tap(), "set_integrated_gpu_profile(false) must restore 8-tap ink");
+        assert!(pass.ssao_enabled());
+        assert!(pass.bloom_enabled());
+
+        // Setters sanitize cleanly.
+        pass.set_secondary_fog_ink_params(0.00045, 0.0, 0.85);
+        assert_eq!(pass.secondary_fog_ink_params(), (0.00045, 0.0, 0.85));
+        pass.set_fog_ink_far_dissolve(1_400.0, 4_200.0);
+        assert_eq!(pass.fog_ink_far_dissolve(), (1_400.0, 4_200.0));
+        pass.set_secondary_fog_ink_params(0.0, 100.0, 0.85);
+        assert_eq!(pass.secondary_fog_ink_params(), (0.0, 0.0, 0.0));
+        pass.set_fog_ink_far_dissolve(3_000.0, 2_000.0);
+        assert_eq!(pass.fog_ink_far_dissolve(), (0.0, 0.0));
+
+        // 2. Live GPU readback: two vertical silhouette bands against sky:
+        //    - Bottom half (y >= 48): foreground z = 200 uu (left) vs sky (right)
+        //    - Top half (y < 48): distant fogged wreckage z = 2200 uu (left) vs sky (right)
+        const SCENE_WGSL: &str = r#"
+@vertex
+fn vs(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {
+    let x = f32((idx & 1u) << 2u) - 1.0;
+    let y = f32((idx & 2u) << 1u) - 1.0;
+    return vec4<f32>(x, y, 0.0, 1.0);
+}
+struct FsOut { @location(0) color: vec4<f32>, @builtin(frag_depth) depth: f32 };
+@fragment
+fn fs(@builtin(position) pos: vec4<f32>) -> FsOut {
+    var out: FsOut;
+    out.color = vec4<f32>(0.55, 0.55, 0.55, 1.0);
+    let z = select(200.0, 2200.0, pos.y < 48.0);
+    out.depth = select(0.0, 10.0 / z, pos.x < 64.0);
+    return out;
+}
+"#;
+        let (w, h) = (128u32, 96u32);
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("wa4 scene"),
+            source: wgpu::ShaderSource::Wgsl(SCENE_WGSL.into()),
+        });
+        let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("wa4 scene pipe"),
+            layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("wa4 scene layout"),
+                bind_group_layouts: &[],
+                immediate_size: 0,
+            })),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: SCENE_HDR_FORMAT,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let out_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("wa4 out"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let out_view = out_tex.create_view(&Default::default());
+        let vp = crate::frame::perspective_reverse_z_infinite(70.0, w as f32 / h as f32, 10.0)
+            .unwrap();
+
+        let mut pp = PostProcessSettings::default();
+        pp.enable_bloom = false;
+        *pass.config_mut() = PostProcessConfig::hdr(pp);
+        pass.config_mut().ssao_strength = 0.0;
+        pass.config_mut().ink_strength = DEFAULT_WORLD_INK_STRENGTH;
+        pass.set_ink_fog_density(0.00025);
+        pass.set_secondary_fog_ink_params(0.00045, 0.0, 0.85);
+        pass.set_render_scale(1.0);
+
+        for fast_4tap in [false, true] {
+            pass.set_fast_ink_4tap(fast_4tap);
+            let (hdr_c, hdr_d) = pass.begin_scene(&device, w, h);
+            let mut enc = device.create_command_encoder(&Default::default());
+            {
+                let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("wa4 seed"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &hdr_c,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &hdr_d,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(0.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    ..Default::default()
+                });
+                rp.set_pipeline(&pipe);
+                rp.draw(0..3, 0..1);
+            }
+            pass.encode_resolve(&device, &queue, &mut enc, &out_view, (w, h), &vp, 10.0);
+            queue.submit([enc.finish()]);
+            let img = readback_rgba8(&device, &queue, &out_tex, w, h);
+            let luma = |x: u32, y: u32| -> u8 { img[((y * w + x) * 4) as usize] };
+
+            let fg_interior = luma(50, 72);
+            let fg_edge = luma(63, 72);
+            let fg_darken = 1.0 - f32::from(fg_edge) / f32::from(fg_interior.max(1));
+            assert!(
+                fg_darken >= 0.70,
+                "fast_4tap={fast_4tap}: foreground 200 uu silhouette must keep full charcoal ink, got darken={fg_darken} (edge={fg_edge}, int={fg_interior})"
+            );
+
+            let far_interior = luma(50, 24);
+            let far_edge = luma(63, 24);
+            let far_darken = 1.0 - f32::from(far_edge) / f32::from(far_interior.max(1));
+            assert!(
+                far_darken <= 0.05,
+                "fast_4tap={fast_4tap}: distant 2200 uu dual-fogged wreckage must dissolve cleanly (<= 0.05), got darken={far_darken} (edge={far_edge}, int={far_interior})"
+            );
+        }
+
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
     }
 }
