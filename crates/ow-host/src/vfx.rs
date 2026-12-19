@@ -1,9 +1,12 @@
 //! Owner: lane G2-TEXTURED-SKINNED-GPU (Track G Wave 1), upgraded by lane P2-ANIMSEQ-AND-3D-PHASELOCK (Track P
-//! Wave 1) and lane WA4-ELEMENTAL-VFX-AND-3D-GROUND-LOOT. Self-contained `wgpu 30.0.1` clean-room VFX renderer
-//! for glowing 3D gameplay effects:
-//! - Quad pipeline: kinetic & elemental bullet tracers, muzzle flashes, impact sparks, ballistic tumbling brass
-//!   shell casings, expanding elemental nova burst rings, enemy status DoT particles, and Borderlands rarity loot
-//!   pillars (`Depth32Float`, reverse-Z `Greater`, depth-write OFF, additive blending).
+//! Wave 1), lane WA4-ELEMENTAL-VFX-AND-3D-GROUND-LOOT, and lane WB-8-COMBAT-IMPACT-VFX. Self-contained
+//! `wgpu 30.0.1` clean-room VFX renderer for glowing and alpha-blended 3D gameplay effects:
+//! - Quad pipelines: kinetic & elemental bullet tracers, muzzle flashes, surface-aware impact bursts (crimson
+//!   blood splatter & mist, snow/ice puffs & crystalline chips, crackling cyan shield rings, orange-white armor
+//!   ricochets, stone/wood/metal dust & sparks), Torgue gyrojet rocket exhaust & smoke trails, bounded 64-slot
+//!   persistent surface impact decals (bullet holes, scorch rings, blood splats, ice cracks), ballistic tumbling
+//!   brass shell casings, expanding elemental nova burst rings, enemy status DoT particles, and Borderlands rarity
+//!   loot pillars (`Depth32Float`, reverse-Z `Greater`, depth-write OFF, additive & alpha blending).
 //! - 3D Phaselock vortex pipeline: procedural 3D UV-sphere inner energy core, two counter-rotating tilted 3D
 //!   toroidal energy tether rings, and outer translucent containment bubble sphere with animated WGSL Fresnel and
 //!   helical Siren plasma bands (`Depth32Float`, reverse-Z `GreaterEqual`, depth-write OFF, tuned additive blending).
@@ -11,10 +14,11 @@
 //! AI-assisted (Antigravity / Gemini 4 Neon). Decision:
 //! `docs/decisions/2026-12/2026-12-08-07-native-animseq-and-3d-phaselock.md`.
 //!
-//! **Status: UNVERIFIED.** Procedural quad shapes, beam widths, elemental HDR palettes, brass casing ballistics,
-//! nova ring expansions, status-tick particle drift, spark trajectories, colours, fade timings, and the 3D
-//! Phaselock vortex mesh/shader are clean-room host visual approximations; Borderlands 2's Cascade particle
-//! systems and shaders are not read here (AGENTS.md rule 7).
+//! **Status: UNVERIFIED.** Procedural quad shapes, beam widths, elemental HDR palettes, surface impact particle
+//! profiles, persistent decal ring buffer timings/shapes, rocket smoke plumes, brass casing ballistics, nova ring
+//! expansions, status-tick particle drift, spark trajectories, colours, fade timings, and the 3D Phaselock vortex
+//! mesh/shader are clean-room host visual approximations; Borderlands 2's Cascade particle systems, DecalMaterials,
+//! and shaders are not read here (AGENTS.md rule 7).
 
 use ow_core::num::{cos_f64, sin_f64, sqrt_f64};
 use wgpu::util::DeviceExt;
@@ -214,6 +218,62 @@ pub const fn element_color_rgb(element: VfxElement) -> [f32; 3] {
     element.element_color_rgb()
 }
 
+/// Fixed capacity of the persistent surface impact decal ring buffer (**UNVERIFIED** host polish).
+pub const MAX_IMPACT_DECALS: usize = 64;
+/// Lifetime in seconds for persistent surface impact decals (**UNVERIFIED** host polish).
+pub const DECAY_LIFETIME_SEC: f32 = 18.0;
+/// Smooth fade-out window in seconds over the end of an impact decal's lifetime (**UNVERIFIED** host polish).
+pub const IMPACT_DECAL_FADE_OUT_SEC: f32 = 3.0;
+/// World-space offset along the hit surface normal in uu to prevent Z-fighting (**UNVERIFIED** host polish).
+pub const IMPACT_DECAL_NORMAL_BIAS_UU: f32 = 1.5;
+/// Default warm-amber linear HDR exhaust core tint for Torgue gyrojets & rockets (**UNVERIFIED** host approximation).
+const DEFAULT_ROCKET_FLAME_RGB: [f32; 3] = [3.40, 1.75, 0.35];
+
+/// Surface material category for surface-aware combat impact VFX (crimson blood splatter, snow/ice puffs,
+/// crackling shield rings, armor ricochets, and material-appropriate dust/sparks).
+///
+/// **Status: UNVERIFIED** clean-room host visual approximation; Borderlands 2's `PhysicalMaterial` /
+/// `ImpactEffect` lookup tables are not read here (AGENTS.md rule 7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ImpactSurfaceKind {
+    #[default]
+    Metal,
+    Stone,
+    Snow,
+    Ice,
+    Flesh,
+    Armor,
+    Shield,
+    Wood,
+}
+
+impl ImpactSurfaceKind {
+    /// Suggested persistent surface decal kind for a static impact on `self` (`None` for energy shields;
+    /// **UNVERIFIED** host polish).
+    pub const fn default_decal_kind(self) -> Option<ImpactDecalKind> {
+        match self {
+            ImpactSurfaceKind::Flesh => Some(ImpactDecalKind::BloodSplat),
+            ImpactSurfaceKind::Snow | ImpactSurfaceKind::Ice => Some(ImpactDecalKind::IceCrack),
+            ImpactSurfaceKind::Metal
+            | ImpactSurfaceKind::Stone
+            | ImpactSurfaceKind::Armor
+            | ImpactSurfaceKind::Wood => Some(ImpactDecalKind::BulletHole),
+            ImpactSurfaceKind::Shield => None,
+        }
+    }
+}
+
+/// Procedural surface impact decal style for the bounded 64-slot persistent decal ring buffer.
+///
+/// **Status: UNVERIFIED** clean-room host polish; Borderlands 2's `DecalMaterial` assets are not read here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ImpactDecalKind {
+    BulletHole,
+    ScorchRing,
+    BloodSplat,
+    IceCrack,
+}
+
 const SHAPE_TRACER: f32 = 0.0;
 const SHAPE_MUZZLE: f32 = 1.0;
 const SHAPE_SPARK: f32 = 2.0;
@@ -235,8 +295,15 @@ const SHAPE_GROUND_SHADOW: f32 = 16.0;
 const SHAPE_TENDRIL_ARC: f32 = 17.0;
 const SHAPE_ACID_CLOUD: f32 = 18.0;
 const SHAPE_HEALING_ORB: f32 = 19.0;
+const SHAPE_BLOOD_SPLATTER: f32 = 20.0;
+const SHAPE_SHIELD_RING: f32 = 21.0;
+const SHAPE_DECAL_BULLET_HOLE: f32 = 22.0;
+const SHAPE_DECAL_SCORCH_RING: f32 = 23.0;
+const SHAPE_DECAL_BLOOD_SPLAT: f32 = 24.0;
+const SHAPE_DECAL_ICE_CRACK: f32 = 25.0;
 
 const _: () = assert!(MAX_AMBIENT_QUADS <= MAX_VFX_QUADS);
+const _: () = assert!(MAX_IMPACT_DECALS <= MAX_VFX_QUADS);
 
 const PART_CORE_SPHERE: f32 = 0.0;
 const PART_RING_A: f32 = 1.0;
@@ -257,7 +324,9 @@ struct VertexIn {
     // x = shape id (0 tracer, 1 muzzle starburst, 2 impact spark, 3 loot beam, 4 loot gem,
     // 5 smoke wisp, 6 dust mote, 7 holo wisp, 8 brass casing, 9 nova ring, 10 status particle,
     // 11 snowflake crystal, 12 snow gust wisp, 13 flame plume, 14 drip droplet, 15 beacon flare,
-    // 16 ground shadow, 17 Siren tendril arc, 18 Cloud Kill acid mist, 19 Sweet Release healing orb),
+    // 16 ground shadow, 17 Siren tendril arc, 18 Cloud Kill acid mist, 19 Sweet Release healing orb,
+    // 20 blood splatter, 21 hexagonal shield ring, 22 bullet-hole decal, 23 scorch-ring decal,
+    // 24 blood-splat decal, 25 ice-crack decal),
     // y = animation phase / rotation angle
     @location(3) style: vec2<f32>,
 };
@@ -279,6 +348,10 @@ fn vs_main(v: VertexIn) -> VertexOut {
     // to clear slight terrain undulations without bleeding through vertical occluders).
     if (v.style.x > 15.5 && v.style.x < 16.5 && out.clip.w > 2.0) {
         out.clip.z *= 1.0 + min(0.025, 12.0 / out.clip.w);
+    } else if (v.style.x > 21.5 && out.clip.w > 2.0) {
+        // Persistent surface impact decals (shapes 22..=25) already sit +1.5 uu along surface normal;
+        // add a small distance-scaled reverse-Z pull to stay Z-fighting-free at long range (UNVERIFIED).
+        out.clip.z *= 1.0 + min(0.008, 3.0 / out.clip.w);
     }
     out.uv = v.uv;
     out.color = v.color;
@@ -542,7 +615,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         mask = clamp(mist + bubble * radial, 0.0, 1.0);
         let toxic_core = vec3<f32>(1.45, 3.45, 0.42);
         rgb = mix(in.color.rgb, toxic_core, clamp(bubble * 0.85 + (1.0 - r) * 0.25, 0.0, 1.0));
-    } else {
+    } else if (shape < 19.5) {
         // Sweet Release homing magenta-pink healing orb with radiant rose-white heart core (UNVERIFIED).
         if (r >= 0.96) {
             discard;
@@ -556,6 +629,117 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         mask = clamp((core + bloom + halo) * pulse * edge, 0.0, 1.0);
         let heart = vec3<f32>(3.35, 1.95, 2.85);
         rgb = mix(in.color.rgb, heart, clamp(core * 0.72, 0.0, 1.0));
+    } else if (shape < 20.5) {
+        // Organic crimson blood splatter droplet / mist burst with irregular radial lobes & zero square edge (UNVERIFIED).
+        if (r >= 0.98) {
+            discard;
+        }
+        let ang = select(0.0, atan2(uv.y, uv.x), r > 1e-5) + phase;
+        let lobe_a = sin(ang * 3.0 + phase * 1.7) * 0.20;
+        let lobe_b = cos(ang * 5.0 - phase * 2.3) * 0.13;
+        let lobe_c = sin(ang * 7.0 + phase * 0.9) * 0.07;
+        let organic_r = r / max(0.62 + lobe_a + lobe_b + lobe_c, 0.28);
+        let body = 1.0 - smoothstep(0.42, 0.96, organic_r);
+        let wet_core = exp(-r * r * 6.5) * 0.45;
+        let outer_cut = 1.0 - smoothstep(0.72, 0.98, r);
+        mask = clamp((body * 0.92 + wet_core) * outer_cut, 0.0, 1.0);
+        let deep_blood = in.color.rgb * 0.58;
+        rgb = mix(in.color.rgb, deep_blood, clamp(wet_core * 0.85, 0.0, 1.0));
+    } else if (shape < 21.5) {
+        // Crackling electric-cyan hexagonal shield impact ring with honeycomb energy lattice & spark crest (UNVERIFIED).
+        if (r >= 0.98) {
+            discard;
+        }
+        let ang = select(0.0, atan2(uv.y, uv.x), r > 1e-5);
+        let hex_mod = 0.92 + 0.08 * cos(ang * 6.0 + phase);
+        let hr = r / hex_mod;
+        let crest = exp(-((hr - 0.78) * (hr - 0.78)) * 72.0);
+        let inner_glow = exp(-((hr - 0.52) * (hr - 0.52)) * 14.0) * 0.45;
+        let p = uv * 7.5;
+        let g1 = abs(sin(p.x * 1.7320508));
+        let g2 = abs(sin(p.x * 0.8660254 + p.y * 1.5));
+        let g3 = abs(sin(-p.x * 0.8660254 + p.y * 1.5));
+        let hex_edge = 1.0 - smoothstep(0.08, 0.28, min(g1, min(g2, g3)));
+        let crackle = 0.72 + 0.28 * sin(ang * 12.0 - phase * 9.0);
+        let disc_cut = 1.0 - smoothstep(0.84, 0.98, r);
+        let hex_fill = hex_edge * (1.0 - smoothstep(0.55, 0.88, hr)) * 0.75;
+        mask = clamp((crest + inner_glow + hex_fill) * crackle * disc_cut, 0.0, 1.0);
+        let hot_arc = vec3<f32>(0.85, 2.85, 3.80);
+        rgb = mix(in.color.rgb, hot_arc, clamp(crest * 0.75 + hex_fill * 0.35, 0.0, 1.0));
+    } else if (shape < 22.5) {
+        // Persistent BulletHole decal: dark recessed crater + jagged radial stress cracks + metallic scorch rim (UNVERIFIED).
+        if (r >= 0.96) {
+            discard;
+        }
+        let ang = select(0.0, atan2(uv.y, uv.x), r > 1e-5) + phase;
+        let jag = 1.0 + 0.14 * sin(ang * 5.0 + phase * 2.1) + 0.08 * cos(ang * 9.0 - phase * 1.3);
+        let jr = r / max(jag, 0.5);
+        let crater = 1.0 - smoothstep(0.24, 0.44, jr);
+        let rim = exp(-((jr - 0.44) * (jr - 0.44)) * 95.0);
+        let scorch = (1.0 - smoothstep(0.32, 0.92, jr)) * 0.68;
+        let crack_wave = pow(abs(cos(ang * 3.5 + sin(r * 6.0 + phase) * 0.4)), 18.0);
+        let cracks = crack_wave * smoothstep(0.25, 0.42, r) * (1.0 - smoothstep(0.55, 0.90, r)) * 0.65;
+        let outer_cut = 1.0 - smoothstep(0.78, 0.96, r);
+        mask = clamp((crater * 0.96 + rim * 0.72 + scorch + cracks) * outer_cut, 0.0, 1.0);
+        let crater_col = vec3<f32>(0.015, 0.015, 0.017);
+        let scorch_col = vec3<f32>(0.045, 0.040, 0.036);
+        let rim_col = in.color.rgb;
+        rgb = mix(scorch_col, crater_col, clamp(crater + cracks * 0.5, 0.0, 1.0));
+        rgb = mix(rgb, rim_col, clamp(rim * 0.78, 0.0, 1.0));
+    } else if (shape < 23.5) {
+        // Persistent ScorchRing decal: charred radial blast crater + soot rays + subtle cooling ember edge (UNVERIFIED).
+        if (r >= 0.98) {
+            discard;
+        }
+        let ang = select(0.0, atan2(uv.y, uv.x), r > 1e-5) + phase;
+        let rays = 0.76 + 0.16 * sin(ang * 7.0 + phase) + 0.08 * cos(ang * 13.0 - phase * 1.9);
+        let rr = r / max(rays, 0.45);
+        let blast_core = (1.0 - smoothstep(0.18, 0.68, rr)) * 0.78;
+        let char_ring = exp(-((rr - 0.62) * (rr - 0.62)) * 24.0) * 0.92;
+        let soot_fade = (1.0 - smoothstep(0.45, 0.96, rr)) * 0.52;
+        let outer_cut = 1.0 - smoothstep(0.80, 0.98, r);
+        mask = clamp((blast_core + char_ring + soot_fade) * outer_cut, 0.0, 1.0);
+        let soot_dark = vec3<f32>(0.018, 0.016, 0.015);
+        let ash_mid = vec3<f32>(0.065, 0.055, 0.048);
+        let ember_hint = in.color.rgb * exp(-((rr - 0.54) * (rr - 0.54)) * 38.0) * 0.28;
+        rgb = mix(ash_mid, soot_dark, clamp(char_ring * 0.8 + blast_core * 0.4, 0.0, 1.0)) + ember_hint;
+    } else if (shape < 24.5) {
+        // Persistent BloodSplat decal: organic multi-lobe dark-crimson spatter + satellite droplets (UNVERIFIED).
+        if (r >= 0.98) {
+            discard;
+        }
+        let ang = select(0.0, atan2(uv.y, uv.x), r > 1e-5) + phase;
+        let lobes = 0.64
+            + 0.20 * sin(ang * 3.0 + phase * 1.3)
+            + 0.14 * cos(ang * 5.0 - phase * 2.1)
+            + 0.09 * sin(ang * 8.0 + phase * 0.7);
+        let lr = r / max(lobes, 0.28);
+        let main_splat = 1.0 - smoothstep(0.56, 0.82, lr);
+        let sat_ang = sin(ang * 6.0 + phase * 3.1);
+        let sat_r = exp(-((r - 0.78) * (r - 0.78)) * 120.0);
+        let satellites = smoothstep(0.72, 0.94, sat_ang) * sat_r * 0.90;
+        let outer_cut = 1.0 - smoothstep(0.84, 0.98, r);
+        mask = clamp((main_splat * 0.92 + satellites) * outer_cut, 0.0, 1.0);
+        let center_pool = 1.0 - smoothstep(0.10, 0.62, lr);
+        let dark_crimson = in.color.rgb * 0.42;
+        rgb = mix(in.color.rgb, dark_crimson, clamp(center_pool * 0.75, 0.0, 1.0));
+    } else {
+        // Persistent IceCrack decal: frosted crystalline radial fracture lines + pale icy impact core (UNVERIFIED).
+        if (r >= 0.98) {
+            discard;
+        }
+        let ang = select(0.0, atan2(uv.y, uv.x), r > 1e-5) + phase;
+        let crack_a = pow(abs(cos(ang * 3.0 + sin(r * 5.0 + phase) * 0.25)), 24.0);
+        let crack_b = pow(abs(sin(ang * 5.0 - r * 3.2 + phase * 1.7)), 32.0) * 0.75;
+        let ring_fracture = exp(-((r - 0.48) * (r - 0.48)) * 75.0) * (0.65 + 0.35 * sin(ang * 6.0 + phase));
+        let frost_core = (1.0 - smoothstep(0.08, 0.56, r)) * 0.68;
+        let frost_halo = (1.0 - smoothstep(0.32, 0.92, r)) * 0.28;
+        let radial_lines = (crack_a + crack_b) * (1.0 - smoothstep(0.55, 0.96, r));
+        let outer_cut = 1.0 - smoothstep(0.82, 0.98, r);
+        mask = clamp((frost_core + frost_halo + radial_lines * 0.92 + ring_fracture * 0.62) * outer_cut, 0.0, 1.0);
+        let frost_white = vec3<f32>(0.88, 0.96, 1.00);
+        let crack_highlight = clamp(radial_lines * 0.75 + ring_fracture * 0.55 + frost_core * 0.35, 0.0, 1.0);
+        rgb = mix(in.color.rgb, frost_white, crack_highlight);
     }
 
     rgb = max(rgb, vec3<f32>(0.0));
@@ -1305,7 +1489,7 @@ struct ShellCasing {
 }
 
 /// Expanding (or inward-contracting singularity) glowing shockwave ring for Phaselock / Converge /
-/// Helios / Ruin / Explosive splashes (**UNVERIFIED** host approximation).
+/// Helios / Ruin / Explosive splashes and surface-aligned hexagonal shield hits (**UNVERIFIED** host approximation).
 #[derive(Debug, Clone, Copy)]
 struct BurstRingEffect {
     center: [f32; 3],
@@ -1315,6 +1499,96 @@ struct BurstRingEffect {
     age: f32,
     duration: f32,
     inward: bool,
+    shape: f32,
+    surface_normal: Option<[f32; 3]>,
+}
+
+/// Alpha-blended surface combat particle (crimson blood droplets & mist, snow/ice puffs & chips,
+/// stone/wood/metal dust clouds, and Torgue rocket exhaust smoke; **UNVERIFIED** host approximation).
+#[derive(Debug, Clone, Copy)]
+struct CombatAlphaParticle {
+    position: [f32; 3],
+    velocity: [f32; 3],
+    gravity_z: f32,
+    drag: f32,
+    start_half_size: f32,
+    end_half_size: f32,
+    color: [f32; 3],
+    base_alpha: f32,
+    roll_rad: f32,
+    angular_vel: f32,
+    shape: f32,
+    phase_seed: f32,
+    age: f32,
+    duration: f32,
+}
+
+/// Persistent surface-oriented impact decal stored in [`ImpactDecalRing`] (**UNVERIFIED** host polish).
+#[derive(Debug, Clone, Copy)]
+struct ImpactDecal {
+    position: [f32; 3],
+    normal: [f32; 3],
+    radius_uu: f32,
+    kind: ImpactDecalKind,
+    roll_rad: f32,
+    phase_seed: f32,
+    age: f32,
+    duration: f32,
+}
+
+/// Fixed-capacity 64-slot ring buffer of persistent surface impact decals (**UNVERIFIED** host polish).
+#[derive(Debug, Clone)]
+struct ImpactDecalRing {
+    slots: [Option<ImpactDecal>; MAX_IMPACT_DECALS],
+    cursor: usize,
+}
+
+impl Default for ImpactDecalRing {
+    fn default() -> Self {
+        Self {
+            slots: [None; MAX_IMPACT_DECALS],
+            cursor: 0,
+        }
+    }
+}
+
+impl ImpactDecalRing {
+    fn clear(&mut self) {
+        self.slots = [None; MAX_IMPACT_DECALS];
+        self.cursor = 0;
+    }
+
+    fn is_empty(&self) -> bool {
+        self.slots.iter().all(Option::is_none)
+    }
+
+    fn len(&self) -> usize {
+        self.slots.iter().filter(|s| s.is_some()).count()
+    }
+
+    fn push(&mut self, decal: ImpactDecal) {
+        self.slots[self.cursor] = Some(decal);
+        self.cursor = (self.cursor + 1) % MAX_IMPACT_DECALS;
+    }
+
+    fn step(&mut self, dt: f32) {
+        for slot in &mut self.slots {
+            if let Some(d) = slot.as_mut() {
+                d.age += dt;
+                if !d.age.is_finite() || d.age >= d.duration {
+                    *slot = None;
+                }
+            }
+        }
+    }
+
+    /// Iterates active decals from oldest slot to newest slot for deterministic back-to-front compositing.
+    fn iter_oldest_first(&self) -> impl Iterator<Item = &ImpactDecal> {
+        let start = self.cursor;
+        (0..MAX_IMPACT_DECALS).filter_map(move |offset| {
+            self.slots[(start + offset) % MAX_IMPACT_DECALS].as_ref()
+        })
+    }
 }
 
 /// Motion kind for a Siren energy tendril / arc ribbon (**UNVERIFIED** host approximation).
@@ -1455,6 +1729,8 @@ pub struct VfxState {
     acid_clouds: Vec<AcidCloudEffect>,
     healing_orbs: Vec<SweetReleaseOrbEffect>,
     status_particles: Vec<StatusParticleEffect>,
+    combat_alpha_particles: Vec<CombatAlphaParticle>,
+    impact_decals: ImpactDecalRing,
     phaselock: Option<PhaselockOrb>,
     loot_beams: Vec<LootBeamVisual>,
 }
@@ -1475,6 +1751,8 @@ impl VfxState {
         self.acid_clouds.clear();
         self.healing_orbs.clear();
         self.status_particles.clear();
+        self.combat_alpha_particles.clear();
+        self.impact_decals.clear();
         self.phaselock = None;
         self.loot_beams.clear();
         self.elapsed = 0.0;
@@ -1496,6 +1774,8 @@ impl VfxState {
             && self.acid_clouds.is_empty()
             && self.healing_orbs.is_empty()
             && self.status_particles.is_empty()
+            && self.combat_alpha_particles.is_empty()
+            && self.impact_decals.is_empty()
             && self.phaselock.is_none()
             && self.loot_beams.is_empty()
     }
@@ -1534,6 +1814,16 @@ impl VfxState {
 
     pub fn status_particle_count(&self) -> usize {
         self.status_particles.len()
+    }
+
+    /// Number of active alpha-blended surface impact & rocket smoke particles.
+    pub fn combat_alpha_particle_count(&self) -> usize {
+        self.combat_alpha_particles.len()
+    }
+
+    /// Number of active persistent surface impact decals in the 64-slot ring buffer.
+    pub fn impact_decal_count(&self) -> usize {
+        self.impact_decals.len()
     }
 
     pub fn phaselock_orb(&self) -> Option<&PhaselockOrb> {
@@ -1646,6 +1936,22 @@ impl VfxState {
             p.velocity[2] += p.accel_z * dt;
             is_finite_3(p.position) && is_finite_3(p.velocity)
         });
+        self.combat_alpha_particles.retain_mut(|p| {
+            p.age += dt;
+            if p.age >= p.duration {
+                return false;
+            }
+            let damping = (1.0 - p.drag * dt).max(0.0);
+            p.velocity[0] *= damping;
+            p.velocity[1] *= damping;
+            p.velocity[2] = p.velocity[2] * damping + p.gravity_z * dt;
+            p.position[0] += p.velocity[0] * dt;
+            p.position[1] += p.velocity[1] * dt;
+            p.position[2] += p.velocity[2] * dt;
+            p.roll_rad += p.angular_vel * dt;
+            is_finite_3(p.position) && is_finite_3(p.velocity) && p.roll_rad.is_finite()
+        });
+        self.impact_decals.step(dt);
         if let Some(orb) = self.phaselock.as_mut() {
             orb.remaining -= dt;
             if !orb.remaining.is_finite() || orb.remaining <= 0.0 {
@@ -1906,6 +2212,8 @@ impl VfxState {
             age: 0.0,
             duration: DEFAULT_BURST_RING_DURATION,
             inward: false,
+            shape: SHAPE_NOVA_RING,
+            surface_normal: None,
         });
 
         let speed_base = (f64::from(radius) * 1.45).clamp(75.0, 520.0);
@@ -2052,7 +2360,510 @@ impl VfxState {
             age: 0.0,
             duration,
             inward,
+            shape: SHAPE_NOVA_RING,
+            surface_normal: None,
         });
+    }
+
+    fn push_combat_alpha_particle(&mut self, particle: CombatAlphaParticle) {
+        if !is_finite_3(particle.position)
+            || !is_finite_3(particle.velocity)
+            || !is_non_negative_3(particle.color)
+            || !particle.gravity_z.is_finite()
+            || !particle.drag.is_finite()
+            || !particle.start_half_size.is_finite()
+            || particle.start_half_size <= 0.0
+            || !particle.end_half_size.is_finite()
+            || particle.end_half_size <= 0.0
+            || !particle.base_alpha.is_finite()
+            || particle.base_alpha <= 0.0
+            || !particle.roll_rad.is_finite()
+            || !particle.angular_vel.is_finite()
+            || !particle.shape.is_finite()
+            || !particle.phase_seed.is_finite()
+            || !particle.duration.is_finite()
+            || particle.duration <= 0.0
+        {
+            return;
+        }
+        if self.combat_alpha_particles.len() >= MAX_VFX_QUADS {
+            self.combat_alpha_particles.remove(0);
+        }
+        self.combat_alpha_particles.push(particle);
+    }
+
+    fn push_spark(&mut self, spark: SparkEffect) {
+        if !is_finite_3(spark.position)
+            || !is_finite_3(spark.velocity)
+            || !is_non_negative_3(spark.color)
+            || !spark.half_size.is_finite()
+            || spark.half_size <= 0.0
+            || !spark.duration.is_finite()
+            || spark.duration <= 0.0
+        {
+            return;
+        }
+        if self.sparks.len() >= MAX_VFX_QUADS {
+            self.sparks.remove(0);
+        }
+        self.sparks.push(spark);
+    }
+
+    /// Emits a deterministic cone of alpha-blended surface impact particles (`[colors[0], colors[1]]` alternating).
+    #[allow(clippy::too_many_arguments)]
+    fn emit_alpha_cone(
+        &mut self,
+        pos: [f32; 3],
+        n: [f64; 3],
+        t1: [f64; 3],
+        t2: [f64; 3],
+        count: usize,
+        shape: f32,
+        colors: [[f32; 3]; 2],
+        elev_range: (f64, f64),
+        speed_range: (f64, f64),
+        gravity_z: f32,
+        drag: f32,
+        start_sz_range: (f32, f32),
+        end_sz_range: (f32, f32),
+        base_alpha: f32,
+        spin_range: f32,
+        dur_range: (f32, f32),
+    ) {
+        if count == 0 {
+            return;
+        }
+        for i in 0..count {
+            let az = (i as f64 / count as f64) * std::f64::consts::TAU
+                + f64::from(self.next_unit()) * 0.60;
+            let elev = elev_range.0 + f64::from(self.next_unit()) * (elev_range.1 - elev_range.0);
+            let speed = speed_range.0 + f64::from(self.next_unit()) * (speed_range.1 - speed_range.0);
+            let (sa, ca) = (sin_f64(az), cos_f64(az));
+            let radial = sqrt_f64((1.0 - elev * elev).max(0.0));
+            let d = [
+                n[0] * elev + (t1[0] * ca + t2[0] * sa) * radial,
+                n[1] * elev + (t1[1] * ca + t2[1] * sa) * radial,
+                n[2] * elev + (t1[2] * ca + t2[2] * sa) * radial,
+            ];
+            let start_sz = start_sz_range.0 + self.next_unit() * (start_sz_range.1 - start_sz_range.0);
+            let end_sz = end_sz_range.0 + self.next_unit() * (end_sz_range.1 - end_sz_range.0);
+            let roll = self.next_unit() * std::f32::consts::TAU;
+            let spin = (self.next_unit() - 0.5) * spin_range;
+            let phase_seed = self.next_unit() * std::f32::consts::TAU;
+            let duration = dur_range.0 + self.next_unit() * (dur_range.1 - dur_range.0);
+            self.push_combat_alpha_particle(CombatAlphaParticle {
+                position: pos,
+                velocity: [
+                    (d[0] * speed) as f32,
+                    (d[1] * speed) as f32,
+                    (d[2] * speed) as f32,
+                ],
+                gravity_z,
+                drag,
+                start_half_size: start_sz,
+                end_half_size: end_sz,
+                color: colors[i % 2],
+                base_alpha,
+                roll_rad: roll,
+                angular_vel: spin,
+                shape,
+                phase_seed,
+                age: 0.0,
+                duration,
+            });
+        }
+    }
+
+    /// Emits a deterministic cone of additive impact sparks (`[colors[0], colors[1]]` alternating).
+    #[allow(clippy::too_many_arguments)]
+    fn emit_spark_cone(
+        &mut self,
+        pos: [f32; 3],
+        n: [f64; 3],
+        t1: [f64; 3],
+        t2: [f64; 3],
+        count: usize,
+        colors: [[f32; 3]; 2],
+        elev_range: (f64, f64),
+        speed_range: (f64, f64),
+        half_size_range: (f32, f32),
+        dur_range: (f32, f32),
+    ) {
+        if count == 0 {
+            return;
+        }
+        for i in 0..count {
+            let az = (i as f64 / count as f64) * std::f64::consts::TAU
+                + f64::from(self.next_unit()) * 0.50;
+            let elev = elev_range.0 + f64::from(self.next_unit()) * (elev_range.1 - elev_range.0);
+            let speed = speed_range.0 + f64::from(self.next_unit()) * (speed_range.1 - speed_range.0);
+            let (sa, ca) = (sin_f64(az), cos_f64(az));
+            let radial = sqrt_f64((1.0 - elev * elev).max(0.0));
+            let d = [
+                n[0] * elev + (t1[0] * ca + t2[0] * sa) * radial,
+                n[1] * elev + (t1[1] * ca + t2[1] * sa) * radial,
+                n[2] * elev + (t1[2] * ca + t2[2] * sa) * radial,
+            ];
+            let dur = dur_range.0 + self.next_unit() * (dur_range.1 - dur_range.0);
+            let half_size =
+                half_size_range.0 + self.next_unit() * (half_size_range.1 - half_size_range.0);
+            self.push_spark(SparkEffect {
+                position: pos,
+                velocity: [
+                    (d[0] * speed) as f32,
+                    (d[1] * speed) as f32,
+                    (d[2] * speed) as f32,
+                ],
+                half_size,
+                color: colors[i % 2],
+                age: 0.0,
+                duration: dur,
+            });
+        }
+    }
+
+    /// Spawns surface-aware combat impact particles at `pos` oriented around `normal`:
+    /// - [`ImpactSurfaceKind::Flesh`]: directional crimson/dark-red blood droplets + fine mist burst
+    ///   (`SHAPE_BLOOD_SPLATTER`) arcing outward with gravity;
+    /// - [`ImpactSurfaceKind::Snow`] / [`ImpactSurfaceKind::Ice`]: powdery white-cyan snow/ice puff plumes
+    ///   + crystalline chips instead of yellow metallic sparks;
+    /// - [`ImpactSurfaceKind::Shield`]: crackling electric-cyan hexagonal ripple ring (`SHAPE_SHIELD_RING`)
+    ///   + electric spark burst;
+    /// - [`ImpactSurfaceKind::Armor`]: bright orange-white high-velocity armor ricochet sparks + scorch wisps;
+    /// - [`ImpactSurfaceKind::Metal`] / [`ImpactSurfaceKind::Stone`] / [`ImpactSurfaceKind::Wood`]: crisp
+    ///   material-appropriate dust plumes & spark bursts.
+    ///
+    /// Optional `element_color_rgb` tints elemental sparks / adds subtle elemental accent sparks without
+    /// erasing surface identity. Rejects non-finite coordinates/normals or negative/non-finite
+    /// `element_color_rgb` (`false`). A zero-length normal falls back to `+Z` (**UNVERIFIED** host approximation).
+    pub fn spawn_surface_impact(
+        &mut self,
+        pos: [f32; 3],
+        normal: [f32; 3],
+        surface: ImpactSurfaceKind,
+        element_color_rgb: Option<[f32; 3]>,
+    ) -> bool {
+        if !is_finite_3(pos) || !is_finite_3(normal) {
+            return false;
+        }
+        if let Some(elem) = element_color_rgb
+            && !is_non_negative_3(elem)
+        {
+            return false;
+        }
+        let elem_bright = element_color_rgb.filter(|c| c[0].max(c[1]).max(c[2]) > 0.005);
+
+        let n = normalize_or_default(normal, [0.0, 0.0, 1.0]);
+        let (t1, t2) = orthonormal_basis(n);
+        let n_f32 = [n[0] as f32, n[1] as f32, n[2] as f32];
+
+        match surface {
+            ImpactSurfaceKind::Flesh => {
+                // Directional crimson/dark-red blood droplets arcing under gravity + fine crimson mist.
+                self.emit_alpha_cone(
+                    pos, n, t1, t2, 7, SHAPE_BLOOD_SPLATTER,
+                    [[0.78, 0.045, 0.035], [0.44, 0.022, 0.020]],
+                    (0.25, 0.85), (95.0, 235.0), -560.0, 0.55,
+                    (2.6, 4.8), (4.2, 6.8), 0.92, 9.0, (0.28, 0.44),
+                );
+                self.emit_alpha_cone(
+                    pos, n, t1, t2, 3, SHAPE_BLOOD_SPLATTER,
+                    [[0.50, 0.025, 0.024], [0.42, 0.020, 0.020]],
+                    (0.35, 0.85), (35.0, 80.0), -90.0, 3.2,
+                    (4.8, 6.8), (13.5, 17.5), 0.54, 2.8, (0.30, 0.46),
+                );
+                if let Some(elem) = elem_bright {
+                    self.emit_spark_cone(
+                        pos, n, t1, t2, 3, [elem, elem], (0.30, 0.85), (75.0, 160.0), (1.6, 2.7), (0.16, 0.24),
+                    );
+                }
+            }
+            ImpactSurfaceKind::Snow => {
+                // Powdery white-cyan snow puff plumes + crystalline chips (zero yellow metallic sparks).
+                self.emit_alpha_cone(
+                    pos, n, t1, t2, 5, SHAPE_SMOKE_WISP,
+                    [[0.76, 0.88, 0.96], [0.85, 0.93, 0.98]],
+                    (0.40, 0.90), (45.0, 115.0), -110.0, 2.8,
+                    (4.5, 7.0), (14.0, 22.0), 0.68, 2.4, (0.36, 0.58),
+                );
+                self.emit_alpha_cone(
+                    pos, n, t1, t2, 5, SHAPE_SNOWFLAKE,
+                    [[0.72, 0.92, 1.00], [0.82, 0.95, 1.00]],
+                    (0.30, 0.85), (85.0, 185.0), -380.0, 0.9,
+                    (2.0, 3.6), (1.6, 2.8), 0.88, 11.0, (0.26, 0.42),
+                );
+                if let Some(elem) = elem_bright {
+                    self.emit_spark_cone(
+                        pos, n, t1, t2, 3, [elem, elem], (0.35, 0.85), (75.0, 150.0), (1.5, 2.5), (0.15, 0.23),
+                    );
+                }
+            }
+            ImpactSurfaceKind::Ice => {
+                // Shattering glacial cyan crystal chips + frosted vapor puffs + cyan specular glints.
+                self.emit_alpha_cone(
+                    pos, n, t1, t2, 7, SHAPE_SNOWFLAKE,
+                    [[0.55, 0.92, 1.05], [0.80, 0.96, 1.05]],
+                    (0.22, 0.84), (110.0, 240.0), -480.0, 0.45,
+                    (2.2, 3.8), (1.8, 3.0), 0.94, 14.0, (0.26, 0.44),
+                );
+                self.emit_alpha_cone(
+                    pos, n, t1, t2, 3, SHAPE_SMOKE_WISP,
+                    [[0.62, 0.86, 0.98], [0.72, 0.90, 1.00]],
+                    (0.35, 0.85), (35.0, 85.0), -75.0, 2.6,
+                    (4.0, 6.0), (13.0, 17.0), 0.56, 2.0, (0.34, 0.50),
+                );
+                let glint = elem_bright.unwrap_or([0.55, 1.45, 2.20]);
+                self.emit_spark_cone(
+                    pos, n, t1, t2, 3, [glint, glint], (0.30, 0.85), (95.0, 185.0), (1.4, 2.3), (0.14, 0.22),
+                );
+            }
+            ImpactSurfaceKind::Shield => {
+                // Crackling electric-cyan hexagonal energy ring aligned to hit normal + electric sparks.
+                let shield_cyan = [0.32, 2.25, 3.65];
+                let ring_rgb = match elem_bright {
+                    Some(elem) => blend_rgb(shield_cyan, elem, 0.35),
+                    None => shield_cyan,
+                };
+                let phase_seed = self.next_unit() * std::f32::consts::TAU;
+                if self.burst_rings.len() >= MAX_VFX_QUADS / 4 {
+                    self.burst_rings.remove(0);
+                }
+                self.burst_rings.push(BurstRingEffect {
+                    center: pos,
+                    max_radius: 28.0,
+                    color: ring_rgb,
+                    phase_seed,
+                    age: 0.0,
+                    duration: 0.28,
+                    inward: false,
+                    shape: SHAPE_SHIELD_RING,
+                    surface_normal: Some(n_f32),
+                });
+                self.emit_spark_cone(
+                    pos, n, t1, t2, 8, [ring_rgb, [0.70, 2.75, 3.90]],
+                    (0.15, 0.75), (105.0, 245.0), (1.8, 3.2), (0.16, 0.28),
+                );
+            }
+            ImpactSurfaceKind::Armor => {
+                // Bright orange-white high-velocity armor ricochet sparks + metallic scorch wisps.
+                let c0 = match elem_bright {
+                    Some(elem) => blend_rgb([3.85, 2.95, 1.65], elem, 0.45),
+                    None => [3.85, 2.95, 1.65],
+                };
+                let c1 = match elem_bright {
+                    Some(elem) => blend_rgb([3.65, 1.65, 0.32], elem, 0.45),
+                    None => [3.65, 1.65, 0.32],
+                };
+                self.emit_spark_cone(
+                    pos, n, t1, t2, 10, [c0, c1], (0.12, 0.70), (135.0, 290.0), (1.9, 3.4), (0.16, 0.27),
+                );
+                self.emit_alpha_cone(
+                    pos, n, t1, t2, 2, SHAPE_SMOKE_WISP,
+                    [[0.24, 0.22, 0.20], [0.28, 0.25, 0.22]],
+                    (0.40, 0.85), (28.0, 66.0), -60.0, 2.8,
+                    (3.2, 4.0), (9.5, 11.5), 0.42, 3.0, (0.24, 0.36),
+                );
+            }
+            ImpactSurfaceKind::Metal => {
+                // Crisp golden-steel metallic spark burst + fine steel-grey smoke wisps.
+                let colors = match elem_bright {
+                    Some(elem) => [elem, elem],
+                    None => [[3.20, 2.15, 0.78], [3.50, 2.65, 1.25]],
+                };
+                self.emit_spark_cone(
+                    pos, n, t1, t2, 8, colors, (0.20, 0.75), (100.0, 240.0), (1.6, 3.0),
+                    (DEFAULT_SPARK_DURATION * 0.78, DEFAULT_SPARK_DURATION * 1.22),
+                );
+                self.emit_alpha_cone(
+                    pos, n, t1, t2, 2, SHAPE_SMOKE_WISP,
+                    [[0.32, 0.34, 0.38], [0.28, 0.30, 0.34]],
+                    (0.35, 0.85), (30.0, 72.0), -70.0, 2.8,
+                    (3.5, 4.2), (10.5, 12.5), 0.38, 2.5, (0.26, 0.38),
+                );
+            }
+            ImpactSurfaceKind::Stone => {
+                // Warm dusty mineral plumes + short gritty flint sparks.
+                self.emit_alpha_cone(
+                    pos, n, t1, t2, 5, SHAPE_SMOKE_WISP,
+                    [[0.54, 0.50, 0.44], [0.38, 0.35, 0.31]],
+                    (0.32, 0.87), (35.0, 95.0), -125.0, 2.7,
+                    (4.0, 6.2), (13.5, 18.5), 0.62, 2.6, (0.34, 0.52),
+                );
+                let spark = elem_bright.unwrap_or([2.20, 1.55, 0.75]);
+                self.emit_spark_cone(
+                    pos, n, t1, t2, 4, [spark, spark], (0.25, 0.80), (80.0, 175.0), (1.4, 2.5), (0.14, 0.22),
+                );
+            }
+            ImpactSurfaceKind::Wood => {
+                // Warm ochre/timber sawdust plumes + small friction sparks.
+                self.emit_alpha_cone(
+                    pos, n, t1, t2, 5, SHAPE_SMOKE_WISP,
+                    [[0.56, 0.38, 0.20], [0.38, 0.24, 0.12]],
+                    (0.30, 0.85), (35.0, 95.0), -140.0, 2.6,
+                    (3.5, 5.6), (12.0, 16.5), 0.58, 3.2, (0.32, 0.48),
+                );
+                let spark = elem_bright.unwrap_or([2.10, 1.35, 0.48]);
+                self.emit_spark_cone(
+                    pos, n, t1, t2, 3, [spark, spark], (0.25, 0.80), (70.0, 150.0), (1.3, 2.2), (0.13, 0.21),
+                );
+            }
+        }
+        true
+    }
+
+    /// Inserts a persistent surface-oriented impact decal into the bounded 64-slot ring buffer
+    /// ([`MAX_IMPACT_DECALS`] slots, [`DECAY_LIFETIME_SEC`] lifetime with smooth [`IMPACT_DECAL_FADE_OUT_SEC`]
+    /// fade-out tail; **UNVERIFIED** host polish).
+    ///
+    /// Rejects non-finite coordinates/normals or non-positive/non-finite `radius_uu` (`false`). A zero-length
+    /// `normal` falls back cleanly to `+Z`.
+    pub fn spawn_impact_decal(
+        &mut self,
+        pos: [f32; 3],
+        normal: [f32; 3],
+        radius_uu: f32,
+        kind: ImpactDecalKind,
+    ) -> bool {
+        if !is_finite_3(pos)
+            || !is_finite_3(normal)
+            || !radius_uu.is_finite()
+            || radius_uu <= 0.0
+        {
+            return false;
+        }
+        let n = normalize_or_default(normal, [0.0, 0.0, 1.0]);
+        let unit_normal = [n[0] as f32, n[1] as f32, n[2] as f32];
+        if !is_finite_3(unit_normal) {
+            return false;
+        }
+        let roll_rad = self.next_unit() * std::f32::consts::TAU;
+        let phase_seed = self.next_unit() * std::f32::consts::TAU;
+        self.impact_decals.push(ImpactDecal {
+            position: pos,
+            normal: unit_normal,
+            radius_uu: radius_uu.clamp(1.0, 260.0),
+            kind,
+            roll_rad,
+            phase_seed,
+            age: 0.0,
+            duration: DECAY_LIFETIME_SEC,
+        });
+        true
+    }
+
+    /// Spawns a Torgue gyrojet / rocket launcher thruster trail sample at `pos` traveling along `vel_dir`,
+    /// emitting a glowing HDR amber/elemental exhaust core + trailing ember (additive) and expanding
+    /// smoky-grey drift puffs (alpha-blended) behind the thruster nozzle (**UNVERIFIED** host approximation).
+    ///
+    /// Rejects non-finite coordinates/directions or negative/non-finite `flame_rgb` (`false`). A zero-length
+    /// `vel_dir` falls back cleanly to `+X`; a dark/zero `flame_rgb` defaults to warm Torgue amber.
+    pub fn spawn_rocket_smoke_puff(
+        &mut self,
+        pos: [f32; 3],
+        vel_dir: [f32; 3],
+        flame_rgb: [f32; 3],
+    ) -> bool {
+        if !is_finite_3(pos) || !is_finite_3(vel_dir) || !is_non_negative_3(flame_rgb) {
+            return false;
+        }
+        let dir = normalize_or_default(vel_dir, [1.0, 0.0, 0.0]);
+        let (t1, t2) = orthonormal_basis(dir);
+        let core_rgb = if flame_rgb[0].max(flame_rgb[1]).max(flame_rgb[2]) > 0.005 {
+            flame_rgb
+        } else {
+            DEFAULT_ROCKET_FLAME_RGB
+        };
+
+        let behind = |dist: f64| -> [f32; 3] {
+            [
+                (f64::from(pos[0]) - dir[0] * dist) as f32,
+                (f64::from(pos[1]) - dir[1] * dist) as f32,
+                (f64::from(pos[2]) - dir[2] * dist) as f32,
+            ]
+        };
+
+        // 1. Glowing amber/elemental exhaust core right behind the nozzle.
+        let core_pos = behind(2.5);
+        let core_size = 5.2 + self.next_unit() * 1.6;
+        let core_dur = 0.09 + self.next_unit() * 0.04;
+        self.push_spark(SparkEffect {
+            position: core_pos,
+            velocity: [
+                (-dir[0] * 35.0) as f32,
+                (-dir[1] * 35.0) as f32,
+                (-dir[2] * 35.0) as f32,
+            ],
+            half_size: core_size,
+            color: core_rgb,
+            age: 0.0,
+            duration: core_dur,
+        });
+
+        // 2. Trailing hot thruster ember spark.
+        let ember_ang = f64::from(self.next_unit()) * std::f64::consts::TAU;
+        let (es, ec) = (sin_f64(ember_ang), cos_f64(ember_ang));
+        let ember_back = 65.0 + f64::from(self.next_unit()) * 55.0;
+        let ember_lat = 12.0 + f64::from(self.next_unit()) * 22.0;
+        let ember_size = 2.0 + self.next_unit() * 1.0;
+        let ember_dur = 0.14 + self.next_unit() * 0.08;
+        self.push_spark(SparkEffect {
+            position: behind(4.0),
+            velocity: [
+                (-dir[0] * ember_back + (t1[0] * ec + t2[0] * es) * ember_lat) as f32,
+                (-dir[1] * ember_back + (t1[1] * ec + t2[1] * es) * ember_lat) as f32,
+                (-dir[2] * ember_back + (t1[2] * ec + t2[2] * es) * ember_lat) as f32,
+            ],
+            half_size: ember_size,
+            color: core_rgb,
+            age: 0.0,
+            duration: ember_dur,
+        });
+
+        // 3. Expanding smoky-grey drift puffs (near exhaust-lit plume + trailing contrail billow).
+        let smoke_tint_warm = [
+            (0.42 + core_rgb[0].min(4.0) * 0.03).clamp(0.0, 0.72),
+            (0.43 + core_rgb[1].min(4.0) * 0.025).clamp(0.0, 0.72),
+            (0.46 + core_rgb[2].min(4.0) * 0.02).clamp(0.0, 0.72),
+        ];
+        for (idx, (back_dist, start_sz, end_sz, dur_base, alpha, color, rise_z, drag)) in [
+            (6.0_f64, 5.5_f32, 19.0_f32, 0.55_f32, 0.54_f32, smoke_tint_warm, 36.0_f32, 2.4_f32),
+            (11.0_f64, 7.2_f32, 25.0_f32, 0.72_f32, 0.38_f32, [0.34, 0.35, 0.38], 28.0_f32, 2.8_f32),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let ang = f64::from(self.next_unit()) * std::f64::consts::TAU + idx as f64 * 2.1;
+            let (sa, ca) = (sin_f64(ang), cos_f64(ang));
+            let back_spd = 22.0 + f64::from(self.next_unit()) * 26.0;
+            let lat_spd = 10.0 + f64::from(self.next_unit()) * 14.0;
+            let roll = self.next_unit() * std::f32::consts::TAU;
+            let spin = (self.next_unit() - 0.5) * 2.8;
+            let phase_seed = self.next_unit() * std::f32::consts::TAU;
+            let duration = dur_base + self.next_unit() * 0.28;
+            let sz0 = start_sz + self.next_unit() * 1.8;
+            let sz1 = end_sz + self.next_unit() * 5.0;
+            self.push_combat_alpha_particle(CombatAlphaParticle {
+                position: behind(back_dist),
+                velocity: [
+                    (-dir[0] * back_spd + (t1[0] * ca + t2[0] * sa) * lat_spd) as f32,
+                    (-dir[1] * back_spd + (t1[1] * ca + t2[1] * sa) * lat_spd) as f32,
+                    (-dir[2] * back_spd + (t1[2] * ca + t2[2] * sa) * lat_spd) as f32,
+                ],
+                gravity_z: rise_z,
+                drag,
+                start_half_size: sz0,
+                end_half_size: sz1,
+                color,
+                base_alpha: alpha,
+                roll_rad: roll,
+                angular_vel: spin,
+                shape: SHAPE_SMOKE_WISP,
+                phase_seed,
+                age: 0.0,
+                duration,
+            });
+        }
+        true
     }
 
     fn push_tendril(&mut self, tendril: TendrilArcEffect) {
@@ -2553,6 +3364,16 @@ fn is_non_negative_3(v: [f32; 3]) -> bool {
         && v[2] >= 0.0
 }
 
+fn blend_rgb(base: [f32; 3], accent: [f32; 3], factor: f32) -> [f32; 3] {
+    let t = factor.clamp(0.0, 1.0);
+    let inv = 1.0 - t;
+    [
+        base[0] * inv + accent[0] * t,
+        base[1] * inv + accent[1] * t,
+        base[2] * inv + accent[2] * t,
+    ]
+}
+
 fn normalize_f64(v: [f64; 3]) -> Option<[f64; 3]> {
     let len_sq = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
     if !len_sq.is_finite() || len_sq <= 1e-12 {
@@ -2790,6 +3611,79 @@ fn push_horizontal_quad(
     *quads += 1;
 }
 
+/// Pushes a quad oriented onto the plane perpendicular to `normal`, displaced by
+/// `pos + normalize(normal) * normal_bias_uu`, with deterministic orthonormal tangent/bitangent basis
+/// (safe for vertical normals `(0, 0, ±1)` and zero-length fallback; **UNVERIFIED**).
+#[allow(clippy::too_many_arguments)]
+fn push_surface_quad(
+    out: &mut Vec<u8>,
+    quads: &mut usize,
+    cap: usize,
+    position: [f32; 3],
+    normal: [f32; 3],
+    normal_bias_uu: f32,
+    radius_uu: f32,
+    roll_rad: f32,
+    color: [f32; 4],
+    style: [f32; 2],
+) {
+    if *quads >= cap
+        || !is_finite_3(position)
+        || !is_finite_3(normal)
+        || !normal_bias_uu.is_finite()
+        || !radius_uu.is_finite()
+        || radius_uu <= 0.0
+        || !roll_rad.is_finite()
+        || !style[0].is_finite()
+        || !style[1].is_finite()
+    {
+        return;
+    }
+    let Some(color) = sanitize_glow_color(color) else {
+        return;
+    };
+    let n = normalize_or_default(normal, [0.0, 0.0, 1.0]);
+    let (t1, t2) = orthonormal_basis(n);
+    let (sr, cr) = (sin_f64(f64::from(roll_rad)), cos_f64(f64::from(roll_rad)));
+    let r = f64::from(radius_uu);
+    let axis_u = [
+        (t1[0] * cr + t2[0] * sr) * r,
+        (t1[1] * cr + t2[1] * sr) * r,
+        (t1[2] * cr + t2[2] * sr) * r,
+    ];
+    let axis_v = [
+        (-t1[0] * sr + t2[0] * cr) * r,
+        (-t1[1] * sr + t2[1] * cr) * r,
+        (-t1[2] * sr + t2[2] * cr) * r,
+    ];
+    let bias = f64::from(normal_bias_uu);
+    let c = [
+        f64::from(position[0]) + n[0] * bias,
+        f64::from(position[1]) + n[1] * bias,
+        f64::from(position[2]) + n[2] * bias,
+    ];
+    let corner = |sx: f64, sy: f64| -> [f32; 3] {
+        [
+            (c[0] + axis_u[0] * sx + axis_v[0] * sy) as f32,
+            (c[1] + axis_u[1] * sx + axis_v[1] * sy) as f32,
+            (c[2] + axis_u[2] * sx + axis_v[2] * sy) as f32,
+        ]
+    };
+    let corners = [
+        (corner(-1.0, -1.0), [-1.0, -1.0]),
+        (corner(1.0, -1.0), [1.0, -1.0]),
+        (corner(1.0, 1.0), [1.0, 1.0]),
+        (corner(-1.0, 1.0), [-1.0, 1.0]),
+    ];
+    if corners.iter().any(|(p, _)| !is_finite_3(*p)) {
+        return;
+    }
+    for (p, uv) in corners {
+        push_vertex(out, p, uv, color, style);
+    }
+    *quads += 1;
+}
+
 /// Deterministically builds little-endian GPU vertex bytes and quad count for active quad VFX in `state`
 /// (muzzle flashes, bullet tracers, elemental nova rings, brass shell casings, status particles, impact sparks,
 /// and Borderlands rarity loot beams), strictly capped at [`MAX_VFX_QUADS`].
@@ -2905,14 +3799,29 @@ pub fn build_vfx_vertices(
             (inv * inv).clamp(0.0, 1.0)
         };
         let phase = ring.phase_seed + state.elapsed * 3.0;
-        push_horizontal_quad(
-            &mut bytes,
-            &mut quads,
-            ring.center,
-            radius,
-            [ring.color[0], ring.color[1], ring.color[2], alpha * 0.95],
-            [SHAPE_NOVA_RING, phase],
-        );
+        if let Some(surface_n) = ring.surface_normal {
+            push_surface_quad(
+                &mut bytes,
+                &mut quads,
+                MAX_VFX_QUADS,
+                ring.center,
+                surface_n,
+                IMPACT_DECAL_NORMAL_BIAS_UU,
+                radius,
+                ring.phase_seed,
+                [ring.color[0], ring.color[1], ring.color[2], alpha * 0.95],
+                [ring.shape, phase],
+            );
+        } else {
+            push_horizontal_quad(
+                &mut bytes,
+                &mut quads,
+                ring.center,
+                radius,
+                [ring.color[0], ring.color[1], ring.color[2], alpha * 0.95],
+                [ring.shape, phase],
+            );
+        }
         if quads >= MAX_VFX_QUADS {
             break;
         }
@@ -2925,7 +3834,7 @@ pub fn build_vfx_vertices(
             up,
             ring.phase_seed,
             [ring.color[0], ring.color[1], ring.color[2], alpha * 0.62],
-            [SHAPE_NOVA_RING, phase + 1.1],
+            [ring.shape, phase + 1.1],
         );
     }
 
@@ -3170,6 +4079,107 @@ pub fn build_vfx_vertices(
     Ok((bytes, quads))
 }
 
+/// Deterministically builds little-endian GPU vertex bytes and quad count for active alpha-blended surface
+/// combat VFX in `state` (blood splatter droplets & mist, snow/ice puffs & chips, stone/wood/metal dust,
+/// and Torgue rocket smoke puffs), strictly capped at [`MAX_VFX_QUADS`].
+pub fn build_combat_alpha_vfx_vertices(
+    camera_pos: [f32; 3],
+    camera_right: [f32; 3],
+    camera_up: [f32; 3],
+    state: &VfxState,
+) -> Result<(Vec<u8>, usize), String> {
+    if !is_finite_3(camera_pos) || !is_finite_3(camera_right) || !is_finite_3(camera_up) {
+        return Err("combat alpha VFX camera vectors must be finite".into());
+    }
+    let right = normalize_f64([
+        f64::from(camera_right[0]),
+        f64::from(camera_right[1]),
+        f64::from(camera_right[2]),
+    ])
+    .ok_or_else(|| "combat alpha VFX camera_right must be non-zero".to_string())?;
+    let up = normalize_f64([
+        f64::from(camera_up[0]),
+        f64::from(camera_up[1]),
+        f64::from(camera_up[2]),
+    ])
+    .ok_or_else(|| "combat alpha VFX camera_up must be non-zero".to_string())?;
+
+    if state.combat_alpha_particles.is_empty() {
+        return Ok((Vec::new(), 0));
+    }
+
+    let est_quads = state.combat_alpha_particles.len().min(MAX_VFX_QUADS);
+    let mut bytes = Vec::with_capacity(est_quads * 4 * VFX_VERTEX_BYTES);
+    let mut quads = 0usize;
+
+    for p in &state.combat_alpha_particles {
+        if quads >= MAX_VFX_QUADS {
+            break;
+        }
+        let t = (p.age / p.duration).clamp(0.0, 1.0);
+        let fade_in = (t / 0.08).clamp(0.0, 1.0);
+        let inv = 1.0 - t;
+        let fade_out = inv * sqrt_f64(f64::from(inv.max(0.0))) as f32;
+        let alpha = (p.base_alpha * fade_in * fade_out).clamp(0.0, 1.0);
+        let half_size = p.start_half_size + (p.end_half_size - p.start_half_size) * t;
+        let phase = p.phase_seed + state.elapsed * 1.8;
+        push_billboard(
+            &mut bytes,
+            &mut quads,
+            p.position,
+            half_size,
+            right,
+            up,
+            p.roll_rad,
+            [p.color[0], p.color[1], p.color[2], alpha],
+            [p.shape, phase],
+        );
+    }
+
+    Ok((bytes, quads))
+}
+
+/// Deterministically builds little-endian GPU vertex bytes and quad count for active persistent surface
+/// impact decals in `state`'s 64-slot ring buffer, oriented onto each hit surface normal at
+/// `pos + normal * 1.5` uu with smooth fade-out over the final `3.0 s` (**UNVERIFIED** host polish).
+pub fn build_impact_decal_vertices(state: &VfxState) -> (Vec<u8>, usize) {
+    if state.impact_decals.is_empty() {
+        return (Vec::new(), 0);
+    }
+    let mut bytes = Vec::with_capacity(state.impact_decals.len() * 4 * VFX_VERTEX_BYTES);
+    let mut quads = 0usize;
+
+    for d in state.impact_decals.iter_oldest_first() {
+        if quads >= MAX_IMPACT_DECALS {
+            break;
+        }
+        let remaining = (d.duration - d.age).max(0.0);
+        let fade_t = (remaining / IMPACT_DECAL_FADE_OUT_SEC).clamp(0.0, 1.0);
+        let fade = fade_t * fade_t * (3.0 - 2.0 * fade_t);
+        let (shape, color_rgb, base_alpha) = match d.kind {
+            ImpactDecalKind::BulletHole => (SHAPE_DECAL_BULLET_HOLE, [0.38, 0.34, 0.28], 0.94_f32),
+            ImpactDecalKind::ScorchRing => (SHAPE_DECAL_SCORCH_RING, [0.85, 0.36, 0.10], 0.92_f32),
+            ImpactDecalKind::BloodSplat => (SHAPE_DECAL_BLOOD_SPLAT, [0.56, 0.028, 0.025], 0.90_f32),
+            ImpactDecalKind::IceCrack => (SHAPE_DECAL_ICE_CRACK, [0.58, 0.88, 0.98], 0.88_f32),
+        };
+        let alpha = (base_alpha * fade).clamp(0.0, 1.0);
+        push_surface_quad(
+            &mut bytes,
+            &mut quads,
+            MAX_IMPACT_DECALS,
+            d.position,
+            d.normal,
+            IMPACT_DECAL_NORMAL_BIAS_UU,
+            d.radius_uu,
+            d.roll_rad,
+            [color_rgb[0], color_rgb[1], color_rgb[2], alpha],
+            [shape, d.phase_seed],
+        );
+    }
+
+    (bytes, quads)
+}
+
 /// Deterministically builds little-endian GPU vertex bytes and quad counts for active ambient particles in
 /// `ambient` split into `(alpha_bytes, alpha_quads, additive_bytes, additive_quads)`, strictly bounded by
 /// [`MAX_AMBIENT_QUADS`].
@@ -3408,6 +4418,10 @@ pub struct VfxRenderer {
     quad_vertex_buffer: wgpu::Buffer,
     quad_index_buffer: wgpu::Buffer,
     active_quad_index_count: u32,
+    combat_alpha_vertex_buffer: wgpu::Buffer,
+    active_combat_alpha_index_count: u32,
+    decal_vertex_buffer: wgpu::Buffer,
+    active_decal_index_count: u32,
     ambient_alpha_vertex_buffer: wgpu::Buffer,
     ambient_add_vertex_buffer: wgpu::Buffer,
     active_ambient_alpha_index_count: u32,
@@ -3600,6 +4614,20 @@ impl VfxRenderer {
             mapped_at_creation: false,
         });
 
+        let combat_alpha_vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("vfx combat alpha quad vertices"),
+            size: (MAX_VFX_VERTICES * VFX_VERTEX_BYTES) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let decal_vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("vfx impact decal vertices"),
+            size: (MAX_IMPACT_DECALS * 4 * VFX_VERTEX_BYTES) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
         let ambient_buf_bytes = (MAX_AMBIENT_QUADS * 4 * VFX_VERTEX_BYTES) as u64;
         let ambient_alpha_vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("vfx ambient alpha quad vertices"),
@@ -3741,6 +4769,10 @@ impl VfxRenderer {
             quad_vertex_buffer,
             quad_index_buffer,
             active_quad_index_count: 0,
+            combat_alpha_vertex_buffer,
+            active_combat_alpha_index_count: 0,
+            decal_vertex_buffer,
+            active_decal_index_count: 0,
             ambient_alpha_vertex_buffer,
             ambient_add_vertex_buffer,
             active_ambient_alpha_index_count: 0,
@@ -3759,6 +4791,16 @@ impl VfxRenderer {
     /// Number of active quad VFX (tracers, muzzle flashes, sparks) currently staged for [`Self::draw`].
     pub fn active_quad_count(&self) -> usize {
         (self.active_quad_index_count / 6) as usize
+    }
+
+    /// Number of active alpha-blended surface impact & rocket smoke quads currently staged for [`Self::draw`].
+    pub fn active_combat_alpha_quad_count(&self) -> usize {
+        (self.active_combat_alpha_index_count / 6) as usize
+    }
+
+    /// Number of active persistent surface impact decal quads currently staged for [`Self::draw`].
+    pub fn active_impact_decal_count(&self) -> usize {
+        (self.active_decal_index_count / 6) as usize
     }
 
     /// Number of active alpha-blended ambient steam/smoke quads currently staged for [`Self::draw`].
@@ -3844,6 +4886,9 @@ impl VfxRenderer {
         }
         let (vertex_bytes, quad_count) =
             build_vfx_vertices(camera_pos, camera_right, camera_up, state)?;
+        let (combat_alpha_bytes, combat_alpha_quads) =
+            build_combat_alpha_vfx_vertices(camera_pos, camera_right, camera_up, state)?;
+        let (decal_bytes, decal_quads) = build_impact_decal_vertices(state);
 
         let mut mat_bytes = Vec::with_capacity(GLOBALS_BYTES as usize);
         for v in view_proj.cols.iter().flatten() {
@@ -3854,6 +4899,14 @@ impl VfxRenderer {
             queue.write_buffer(&self.quad_vertex_buffer, 0, &vertex_bytes);
         }
         self.active_quad_index_count = u32::try_from(quad_count * 6).unwrap_or(0);
+        if !combat_alpha_bytes.is_empty() {
+            queue.write_buffer(&self.combat_alpha_vertex_buffer, 0, &combat_alpha_bytes);
+        }
+        self.active_combat_alpha_index_count = u32::try_from(combat_alpha_quads * 6).unwrap_or(0);
+        if !decal_bytes.is_empty() {
+            queue.write_buffer(&self.decal_vertex_buffer, 0, &decal_bytes);
+        }
+        self.active_decal_index_count = u32::try_from(decal_quads * 6).unwrap_or(0);
 
         let (mut alpha_bytes, mut alpha_n, mut add_bytes, mut add_n) = if let Some(amb) = ambient
             && !amb.is_empty()
@@ -3899,14 +4952,27 @@ impl VfxRenderer {
         }
 
         Ok(quad_count
+            + combat_alpha_quads
+            + decal_quads
             + usize::from(self.phaselock_active)
             + ambient_alpha_quads
             + ambient_add_quads)
     }
 
-    /// Draws all staged ambient atmospheric wisps, 3D Phaselock vortex geometry, and additive quad VFX into an
-    /// active scene render pass (`Depth32Float`, reverse-Z). Safe no-op when nothing is staged.
+    /// Draws all staged persistent impact decals, ambient atmospheric wisps, alpha-blended surface impact
+    /// plumes, 3D Phaselock vortex geometry, and additive quad VFX into an active scene render pass
+    /// (`Depth32Float`, reverse-Z). Safe no-op when nothing is staged.
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
+        if self.active_decal_index_count > 0 {
+            pass.set_pipeline(&self.alpha_quad_pipeline);
+            pass.set_bind_group(0, &self.quad_globals_group, &[]);
+            pass.set_vertex_buffer(0, self.decal_vertex_buffer.slice(..));
+            pass.set_index_buffer(
+                self.quad_index_buffer.slice(..),
+                wgpu::IndexFormat::Uint32,
+            );
+            pass.draw_indexed(0..self.active_decal_index_count, 0, 0..1);
+        }
         if self.active_ambient_alpha_index_count > 0 {
             pass.set_pipeline(&self.alpha_quad_pipeline);
             pass.set_bind_group(0, &self.quad_globals_group, &[]);
@@ -3916,6 +4982,16 @@ impl VfxRenderer {
                 wgpu::IndexFormat::Uint32,
             );
             pass.draw_indexed(0..self.active_ambient_alpha_index_count, 0, 0..1);
+        }
+        if self.active_combat_alpha_index_count > 0 {
+            pass.set_pipeline(&self.alpha_quad_pipeline);
+            pass.set_bind_group(0, &self.quad_globals_group, &[]);
+            pass.set_vertex_buffer(0, self.combat_alpha_vertex_buffer.slice(..));
+            pass.set_index_buffer(
+                self.quad_index_buffer.slice(..),
+                wgpu::IndexFormat::Uint32,
+            );
+            pass.draw_indexed(0..self.active_combat_alpha_index_count, 0, 0..1);
         }
         if self.phaselock_active && self.phaselock_index_count > 0 {
             pass.set_pipeline(&self.phaselock_pipeline);
