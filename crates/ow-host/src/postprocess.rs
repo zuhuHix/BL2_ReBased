@@ -74,12 +74,19 @@ pub const MIN_EFFECTIVE_BLOOM_THRESHOLD: f32 = 0.90;
 
 /// Distance (uu) beyond which volumetric/height fog begins softly attenuating world comic ink
 /// outlines (**UNVERIFIED** live calibration).
-pub const FOG_INK_START_UU: f32 = 600.0;
+pub const FOG_INK_START_UU: f32 = 550.0;
 /// Physical optical-depth multiplier (`<= 1.0`) for world fog-ink softening (**UNVERIFIED** live
-/// calibration; replaces the earlier unverified `5.5x` erase that dissolved mid-range actors).
+/// calibration; preserves crisp combat/midground silhouettes at `z <= 1400 uu` under Glacial fog).
 pub const FOG_INK_OPTICAL_SCALE: f32 = 0.65;
-/// Lower bound on fog-ink attenuation so distant silhouettes retain subtle readability (**UNVERIFIED**).
-pub const FOG_INK_MIN_ATTENUATION: f32 = 0.35;
+/// Maximum linear depth (uu) evaluated by world fog-ink attenuation (`< WILLOW_INK_SKY_DEPTH_UU`;
+/// **UNVERIFIED** live calibration).
+pub const FOG_INK_MAX_DEPTH_UU: f32 = 64_000.0;
+/// Distance (uu) where the smooth far-horizon fog-ink dissolve begins (`1.0` inside; **UNVERIFIED**
+/// live calibration).
+pub const FOG_INK_HORIZON_START_UU: f32 = 2_200.0;
+/// Distance (uu) where the smooth far-horizon fog-ink dissolve reaches `0.0` so distant fogged
+/// mountains and horizon silhouettes against the sky draw zero black ink (**UNVERIFIED** live).
+pub const FOG_INK_HORIZON_END_UU: f32 = 4_800.0;
 
 /// Offscreen half-resolution reverse-Z SSAO target format (`Rg16Float`): stores `.r = ao in [0, 1]`
 /// and `.g = linear view-space depth in uu` (`0.0` sentinel for sky) so the resolve pass executes a
@@ -520,15 +527,16 @@ fn apply_flut_blender_grade(c0: vec3<f32>) -> vec3<f32> {
 }
 
 // Always-on gameplay Vignette_Gray corner falloff (mirroring WillowScenePostProcess.UberPostProcessEffect_0
-// VignetteBrightness = 0.3: radial + subtle top-corner weighting targeting TL/TC ~ 0.84-0.88 while keeping
-// center luminance at exact 1.0; gated OFF when menu_backdrop or FFYL/down overrides are active; UNVERIFIED).
+// VignetteBrightness = 0.3: outer radial + top-corner darkening keeping center r <= 0.35 strictly 1.0
+// while strengthening corner falloff ~10-12% toward Real02/Real05 TL/TC ~ 0.85-0.88; gated OFF when
+// menu_backdrop or FFYL/down overrides are active; UNVERIFIED).
 fn eval_gameplay_vignette(uv: vec2<f32>) -> f32 {
     let d = (uv - vec2<f32>(0.5, 0.5)) * vec2<f32>(2.0, 2.0);
     let r2 = dot(d, d);
-    let radial = smoothstep(0.25, 2.0, r2);
+    let radial = smoothstep(0.30, 2.0, r2);
     let top_weight = clamp(1.0 - uv.y * 1.4, 0.0, 1.0);
     let top_corner = top_weight * smoothstep(0.15, 1.0, d.x * d.x);
-    let vig_dark = clamp(radial * 0.16 + top_corner * 0.06, 0.0, 0.30);
+    let vig_dark = clamp(radial * 0.20 + top_corner * 0.11, 0.0, 0.36);
     return 1.0 - vig_dark;
 }
 
@@ -985,12 +993,16 @@ fn fs_resolve(in: VsOut) -> @location(0) vec4<f32> {
         );
         let fog_ink_density = max(pp.grade_params.w, 0.0);
         if (fog_ink_density > 1e-6 && d_c > 1e-6) {
-            let z_ink = min(pp.size_near_ink.z / d_c, 12000.0);
-            // Physical-optical-depth comic ink softening past 600 uu (`<= 1.0x`, floored at 0.35)
-            // so mid-distance actors (~1300 uu) keep crisp Willow ink while distant peaks soften
-            // gently into fog (zero effect when fog_ink_density == 0; UNVERIFIED live calibration).
-            let z_fog_ink = max(z_ink - 600.0, 0.0);
-            let fog_ink_atten = clamp(exp(-min(fog_ink_density * z_fog_ink * 0.65, 20.0)), 0.35, 1.0);
+            let z_ink = min(pp.size_near_ink.z / d_c, 64000.0);
+            // Two-part fog-ink attenuation: physical optical depth past 550 uu keeps near/midground
+            // combat silhouettes crisp (`>= 0.72` at `z <= 1400 uu` for Glacial fog densities) while
+            // the smooth far-horizon dissolve (`2200..4800 uu`) reaches 0.0 with no floor so distant
+            // fogged mountains and sky silhouettes draw zero black ink (zero effect when
+            // fog_ink_density == 0; UNVERIFIED live calibration).
+            let z_fog_ink = max(z_ink - 550.0, 0.0);
+            let optical_atten = exp(-min(fog_ink_density * z_fog_ink * 0.65, 20.0));
+            let horizon_dissolve = 1.0 - smoothstep(2200.0, 4800.0, z_ink);
+            let fog_ink_atten = clamp(optical_atten * horizon_dissolve, 0.0, 1.0);
             ink_alpha = ink_alpha * fog_ink_atten;
         }
     }
@@ -1623,20 +1635,25 @@ pub fn eval_flut_blender_grade_gamma(c0: [f32; 3], settings: &PostProcessSetting
     c4
 }
 
-/// CPU mirror of the WGSL physical-optical-depth world fog-ink attenuation (`fs_resolve`):
-/// `clamp(exp(-min(fog_ink_density * max(z - 600, 0) * 0.65, 20)), 0.35, 1.0)` (**UNVERIFIED** live).
+/// CPU mirror of the WGSL two-part world fog-ink attenuation (`fs_resolve`):
+/// `clamp(exp(-min(fog_ink_density * max(z - 550, 0) * 0.65, 20)) * (1 - smoothstep(2200, 4800, z)), 0, 1)`
+/// with `z = min(z_ink_uu, 64000.0)` and exact `1.0` when `fog_ink_density <= 1e-6` (**UNVERIFIED** live).
 pub fn eval_fog_ink_attenuation(z_ink_uu: f32, fog_ink_density: f32) -> f32 {
     if !fog_ink_density.is_finite() || fog_ink_density <= 1e-6 || !z_ink_uu.is_finite() || z_ink_uu <= 0.0 {
         return 1.0;
     }
-    let z = z_ink_uu.min(12_000.0);
+    let z = z_ink_uu.min(FOG_INK_MAX_DEPTH_UU);
     let z_fog = (z - FOG_INK_START_UU).max(0.0);
     let tau = (f64::from(fog_ink_density) * f64::from(z_fog) * f64::from(FOG_INK_OPTICAL_SCALE)).min(20.0);
-    (exp_f64(-tau) as f32).clamp(FOG_INK_MIN_ATTENUATION, 1.0)
+    let optical_atten = exp_f64(-tau) as f32;
+    let t = ((z - FOG_INK_HORIZON_START_UU) / (FOG_INK_HORIZON_END_UU - FOG_INK_HORIZON_START_UU)).clamp(0.0, 1.0);
+    let horizon_dissolve = 1.0 - t * t * (3.0 - 2.0 * t);
+    (optical_atten * horizon_dissolve).clamp(0.0, 1.0)
 }
 
 /// CPU mirror of the WGSL always-on gameplay `Vignette_Gray` corner falloff (`eval_gameplay_vignette`;
-/// **UNVERIFIED** live calibration targeting `TL/TC ~ 0.84-0.88` with exact `1.0` at center).
+/// **UNVERIFIED** live calibration keeping center `r <= 0.35` strictly `1.0` while darkening corners
+/// ~10-12% over Loop 8 toward `Real02`/`Real05` `TL/TC`).
 pub fn eval_gameplay_vignette(uv: [f32; 2]) -> f32 {
     let smooth = |edge0: f32, edge1: f32, x: f32| -> f32 {
         let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
@@ -1645,10 +1662,10 @@ pub fn eval_gameplay_vignette(uv: [f32; 2]) -> f32 {
     let dx = (uv[0] - 0.5) * 2.0;
     let dy = (uv[1] - 0.5) * 2.0;
     let r2 = dx * dx + dy * dy;
-    let radial = smooth(0.25, 2.0, r2);
+    let radial = smooth(0.30, 2.0, r2);
     let top_weight = (1.0 - uv[1] * 1.4).clamp(0.0, 1.0);
     let top_corner = top_weight * smooth(0.15, 1.0, dx * dx);
-    let vig_dark = (radial * 0.16 + top_corner * 0.06).clamp(0.0, 0.30);
+    let vig_dark = (radial * 0.20 + top_corner * 0.11).clamp(0.0, 0.36);
     1.0 - vig_dark
 }
 
@@ -4733,12 +4750,14 @@ fn fs_b(@builtin(position) pos: vec4<f32>) -> FsOut {
 
 #[cfg(test)]
 mod l8_viewmodel_ink_vignette_fog_tests {
-    //! Loop 8 Lane L8-1 unit & headless GPU readback tests proving:
+    //! Loop 8/9 unit & headless GPU readback tests proving:
     //! 1. Foreground viewmodel (`d_vm > 1e-6`) receives zero world-depth ink bleed / zero sky
     //!    exposure shift and crisp two-sided `FForegroundEdgeDetection` contour ink.
-    //! 2. Physical-optical-depth fog-ink attenuation preserves `>= 0.55` ink at `z = 1350 uu`.
-    //! 3. Always-on gameplay `Vignette_Gray` darkens corners (`TL/TC ~ 0.82-0.90`) while leaving
-    //!    center luminance at exact `1.0`, and gates off cleanly under menu/FFYL overrides.
+    //! 2. Two-part fog-ink attenuation preserves `>= 0.72` ink at `z <= 1400 uu` under Glacial fog
+    //!    while dissolving smoothly to `0.0` (`<= 0.02` at `z >= 5500 uu`) with zero distant-mountain
+    //!    black ink and exact `1.0` when `fog_ink_density == 0.0`.
+    //! 3. Always-on gameplay `Vignette_Gray` darkens corners (`TL/TC ~ 0.75-0.85`) while leaving
+    //!    center (`r <= 0.35`) at exact `1.0`, and gates off cleanly under menu/FFYL overrides.
     //!
     //! AI-assisted (Antigravity / Gemini 4 Neon).
 
@@ -4843,24 +4862,87 @@ mod l8_viewmodel_ink_vignette_fog_tests {
             !wgsl.contains("z_fog_ink * 5.5"),
             "legacy 5.5x fog-ink erase multiplier must be completely removed"
         );
+        assert!(
+            !wgsl.contains("), 0.35, 1.0)"),
+            "Loop 8 0.35 fog-ink floor must be removed so distant mountains dissolve cleanly"
+        );
+        assert!(
+            wgsl.contains("min(pp.size_near_ink.z / d_c, 64000.0)"),
+            "fog-ink depth clamp must reach 64000 uu for distant horizon mountains"
+        );
         assert!(crate::ink::WILLOW_FOREGROUND_INK_NEAR_UU > 0.0);
 
-        // Fog-ink attenuation at mid-range Knuckle Dragger distance (z = 1350 uu) stays >= 0.55.
-        assert_eq!(eval_fog_ink_attenuation(500.0, 0.0005), 1.0);
+        // Fog-ink attenuation:
+        // - z <= 550 uu -> exact 1.0
+        // - fog_density == 0.0 -> exact 1.0 at all depths
+        // - z = 1350..1400 uu (mid-range KD / Claptrap) -> >= 0.72 for Glacial fog densities (0.00018..0.0005)
+        // - z >= 5500 uu (distant fogged horizon mountains) -> <= 0.02 (zero mountain black ink!)
+        assert_eq!(eval_fog_ink_attenuation(400.0, 0.0005), 1.0);
+        assert_eq!(eval_fog_ink_attenuation(550.0, 0.0005), 1.0);
         assert_eq!(eval_fog_ink_attenuation(1350.0, 0.0), 1.0);
-        for density in [0.00025f32, 0.0004, 0.0005, 0.001] {
-            let att = eval_fog_ink_attenuation(1350.0, density);
+        assert_eq!(eval_fog_ink_attenuation(6000.0, 0.0), 1.0);
+        assert_eq!(eval_fog_ink_attenuation(60_000.0, 0.0), 1.0);
+        for density in [0.00018f32, 0.00025, 0.0004, 0.0005] {
+            let att_kd = eval_fog_ink_attenuation(1350.0, density);
             assert!(
-                att >= 0.55 && att <= 1.0,
-                "z=1350 uu with density={density} must keep >= 0.55 ink attenuation, got {att}"
+                (0.72..=1.0).contains(&att_kd),
+                "z=1350 uu with Glacial density={density} must keep >= 0.72 ink attenuation, got {att_kd}"
+            );
+            let att_mid = eval_fog_ink_attenuation(1400.0, density);
+            assert!(
+                (0.72..=1.0).contains(&att_mid),
+                "z=1400 uu with Glacial density={density} must keep >= 0.72 ink attenuation, got {att_mid}"
+            );
+            for far_z in [5_500.0f32, 8_000.0, 25_000.0, 60_000.0] {
+                let far = eval_fog_ink_attenuation(far_z, density);
+                assert!(
+                    far <= 0.02,
+                    "distant mountain at z={far_z} uu with density={density} must dissolve <= 0.02, got {far}"
+                );
+            }
+        }
+        // Smooth monotonic falloff across the far-horizon dissolve band (2200..4800 uu).
+        let att_2200 = eval_fog_ink_attenuation(2_200.0, 0.00025);
+        let att_3500 = eval_fog_ink_attenuation(3_500.0, 0.00025);
+        let att_4500 = eval_fog_ink_attenuation(4_500.0, 0.00025);
+        let att_4800 = eval_fog_ink_attenuation(4_800.0, 0.00025);
+        assert!(att_2200 > att_3500 && att_3500 > att_4500 && att_4500 > att_4800);
+        assert!(
+            1.0 - att_4500 > crate::ink::WILLOW_INK_DARKEN_CUTOFF,
+            "by z=4500 uu ink_alpha must fall below BL2's 244/255 alpha-test cutoff (att={att_4500})"
+        );
+        assert_eq!(att_4800, 0.0);
+
+        // Always-on gameplay vignette: strictly 1.0 throughout center (r <= 0.35 in NDC),
+        // left-right symmetric, and strengthened corner falloff (TL/TC in 0.75..=0.85, extreme
+        // top corners <= 0.72, inset top-left ROI ~ 0.76..0.81).
+        for uv in [
+            [0.50f32, 0.50],
+            [0.50 + 0.175, 0.50], // r = 0.35 right
+            [0.50 - 0.175, 0.50], // r = 0.35 left
+            [0.50, 0.50 + 0.175], // r = 0.35 bottom
+            [0.50, 0.50 - 0.175], // r = 0.35 top
+            [0.50 + 0.12, 0.50 - 0.12], // r = 0.339 diagonal
+            [0.50 - 0.12, 0.50 + 0.12],
+        ] {
+            assert_eq!(
+                eval_gameplay_vignette(uv),
+                1.0,
+                "center r <= 0.35 must stay strictly 1.0 at uv={uv:?}"
             );
         }
-        // Distant mountains fade gently to the 0.35 floor without dissolving to 0.
-        let far = eval_fog_ink_attenuation(8000.0, 0.0008);
-        assert!((far - FOG_INK_MIN_ATTENUATION).abs() < 1e-6, "far peak floor: {far}");
-
-        // Always-on gameplay vignette: exact 1.0 at center, TL/TC in [0.82, 0.90], left-right symmetric.
-        assert_eq!(eval_gameplay_vignette([0.5, 0.5]), 1.0);
+        let tl_extreme = eval_gameplay_vignette([0.0, 0.0]);
+        let tr_extreme = eval_gameplay_vignette([1.0, 0.0]);
+        let bl_extreme = eval_gameplay_vignette([0.0, 1.0]);
+        assert!((tl_extreme - tr_extreme).abs() < 1e-6);
+        assert!(
+            (0.66..=0.74).contains(&tl_extreme),
+            "extreme top corner must darken ~10-12% past Loop 8's 0.78, got {tl_extreme}"
+        );
+        assert!(
+            (0.76..=0.82).contains(&bl_extreme),
+            "extreme bottom corner must darken subtly, got {bl_extreme}"
+        );
         for (tl_uv, tc_uv) in [
             ([0.05, 0.05], [0.50, 0.05]),
             ([0.08, 0.08], [0.50, 0.08]),
@@ -4872,8 +4954,8 @@ mod l8_viewmodel_ink_vignette_fog_tests {
             assert!((tl - tr).abs() < 1e-6, "left-right symmetry failed at {tl_uv:?}");
             let ratio = tl / tc;
             assert!(
-                (0.82..=0.90).contains(&ratio),
-                "TL/TC at {tl_uv:?} must land in 0.82..=0.90, got {ratio} (tl={tl}, tc={tc})"
+                (0.75..=0.85).contains(&ratio),
+                "TL/TC at {tl_uv:?} must land in 0.75..=0.85, got {ratio} (tl={tl}, tc={tc})"
             );
         }
     }
@@ -5129,8 +5211,9 @@ fn fs(@builtin(position) pos: vec4<f32>) -> FsOut {
             panic!("no GPU or software adapter available");
         };
 
-        // Part A: World actor silhouette at z = 1350 uu with fog_ink_density = 0.0005 keeps >= 0.55
-        // ink attenuation (dark crisp silhouette, NOT washed out by the old 5.5x erase!).
+        // Part A: World actor silhouette at z = 1350 uu (bottom band y >= 48) keeps crisp >= 0.70
+        // ink attenuation under fog (`fog_ink_density = 0.0005`), while a distant fogged horizon
+        // mountain at z = 6000 uu (top band y < 48) dissolves cleanly to ZERO black ink!
         const ACTOR_WGSL: &str = r#"
 @vertex
 fn vs(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {
@@ -5143,8 +5226,10 @@ struct FsOut { @location(0) color: vec4<f32>, @builtin(frag_depth) depth: f32 };
 fn fs(@builtin(position) pos: vec4<f32>) -> FsOut {
     var out: FsOut;
     out.color = vec4<f32>(0.55, 0.55, 0.55, 1.0);
-    // Mid-distance actor (z = 1350 uu) on left half bordering sky (d = 0) on right half.
-    out.depth = select(0.0, 10.0 / 1350.0, pos.x < 64.0);
+    // Top half (y < 48): distant fogged snow mountain (z = 6000 uu) on left bordering sky (d = 0) on right.
+    // Bottom half (y >= 48): mid-distance combat actor (z = 1350 uu) on left bordering sky (d = 0) on right.
+    let z = select(1350.0, 6000.0, pos.y < 48.0);
+    out.depth = select(0.0, 10.0 / z, pos.x < 64.0);
     return out;
 }
 "#;
@@ -5247,18 +5332,24 @@ fn fs(@builtin(position) pos: vec4<f32>) -> FsOut {
             let off = ((y * w + x) * 4) as usize;
             [buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]
         };
-        let actor_interior = px(&img, 48, 48);
-        let actor_silhouette = px(&img, 63, 48);
+        let actor_interior = px(&img, 48, 72);
+        let actor_silhouette = px(&img, 63, 72);
         let effective_atten =
             1.0 - (f32::from(actor_silhouette[0]) / f32::from(actor_interior[0].max(1)));
         assert!(
-            effective_atten >= 0.55,
-            "world silhouette at z=1350 uu with fog_ink_density=0.0005 must keep >= 0.55 ink attenuation, got {effective_atten:?} (sil={actor_silhouette:?}, interior={actor_interior:?})"
+            effective_atten >= 0.70,
+            "world silhouette at z=1350 uu with fog_ink_density=0.0005 must keep >= 0.70 ink attenuation, got {effective_atten:?} (sil={actor_silhouette:?}, interior={actor_interior:?})"
+        );
+        let mountain_interior = px(&img, 48, 24);
+        let mountain_silhouette = px(&img, 63, 24);
+        assert!(
+            mountain_silhouette[0].abs_diff(mountain_interior[0]) <= 3,
+            "distant horizon mountain at z=6000 uu under fog must draw ZERO black ink: sil={mountain_silhouette:?}, interior={mountain_interior:?}"
         );
 
         // Part B: Uniform HDR sky/backdrop readback verifies always-on gameplay Vignette_Gray:
-        // TL/TC in 0.82..=0.90 while center luminance stays unchanged (~1.0), and gates OFF cleanly
-        // when InventoryBackdropParams (with vignette=0, gain=1) is active!
+        // TL/TC in 0.75..=0.84 while center luminance stays unchanged (~1.0), and gates OFF cleanly
+        // when InventoryBackdropParams or FFYL/DownPostProcessParams is active!
         pass.config_mut().ink_strength = 0.0;
         let run_uniform = |pass: &mut PostProcessPass, bd: InventoryBackdropParams| -> Vec<u8> {
             let (hc, hd) = pass.begin_scene(&device, w, h);
@@ -5305,8 +5396,8 @@ fn fs(@builtin(position) pos: vec4<f32>) -> FsOut {
         let center_luma = luma(px(&gameplay, w / 2, h / 2));
         let tl_over_tc = tl_luma / tc_luma;
         assert!(
-            (0.82..=0.90).contains(&tl_over_tc),
-            "always-on gameplay vignette TL/TC must fall in 0.82..=0.90, got {tl_over_tc:?} (tl={tl_luma:?}, tc={tc_luma:?}, center={center_luma:?})"
+            (0.75..=0.84).contains(&tl_over_tc),
+            "always-on gameplay vignette TL/TC must fall in 0.75..=0.84, got {tl_over_tc:?} (tl={tl_luma:?}, tc={tc_luma:?}, center={center_luma:?})"
         );
 
         // When menu backdrop override is active (with its own vignette=0, gain=1), gameplay vignette gates OFF!
@@ -5328,6 +5419,21 @@ fn fs(@builtin(position) pos: vec4<f32>) -> FsOut {
             (gated_tl - gated_center).abs() <= 2.5,
             "menu backdrop override must gate off gameplay vignette: gated_tl={gated_tl:?} gated_center={gated_center:?}"
         );
+
+        // When FFYL/down post-process is active (with minimal world_gain delta, zero tunnel),
+        // always-on gameplay vignette ALSO gates OFF cleanly!
+        pass.set_down_post_process(DownPostProcessParams {
+            world_gain: 0.999,
+            ..DownPostProcessParams::default()
+        });
+        let ffyl_off = run_uniform(&mut pass, InventoryBackdropParams::disabled());
+        let ffyl_center = luma(px(&ffyl_off, w / 2, h / 2));
+        let ffyl_tl = luma(px(&ffyl_off, 8, 6));
+        assert!(
+            (ffyl_tl - ffyl_center).abs() <= 2.5,
+            "FFYL/down override must gate off gameplay vignette: ffyl_tl={ffyl_tl:?} ffyl_center={ffyl_center:?}"
+        );
+        pass.set_down_post_process(DownPostProcessParams::default());
 
         assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
     }
