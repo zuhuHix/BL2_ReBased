@@ -81,12 +81,15 @@ pub const FOG_INK_OPTICAL_SCALE: f32 = 0.65;
 /// Maximum linear depth (uu) evaluated by world fog-ink attenuation (`< WILLOW_INK_SKY_DEPTH_UU`;
 /// **UNVERIFIED** live calibration).
 pub const FOG_INK_MAX_DEPTH_UU: f32 = 64_000.0;
-/// Distance (uu) where the smooth mid-far wreckage/horizon fog-ink dissolve begins (`1.0` inside;
+/// Distance (uu) where the smooth mid-far horizon fog-ink dissolve begins (`1.0` inside;
 /// **UNVERIFIED** live calibration).
-pub const FOG_INK_HORIZON_START_UU: f32 = 1_050.0;
-/// Distance (uu) where the smooth mid-far wreckage/horizon fog-ink dissolve reaches `0.0` so far
-/// fogged wreckage ribs and distant mountains against the sky draw zero black ink (**UNVERIFIED** live).
-pub const FOG_INK_HORIZON_END_UU: f32 = 2_350.0;
+pub const FOG_INK_HORIZON_START_UU: f32 = 1_400.0;
+/// Distance (uu) where the smooth mid-far horizon fog-ink dissolve reaches its atmospheric floor so
+/// distant ice cliffs and wind turbines keep subtle delicate charcoal outlines (**UNVERIFIED** live).
+pub const FOG_INK_HORIZON_END_UU: f32 = 6_500.0;
+/// Subtle atmospheric floor for distant fogged world ink attenuation when `fog_ink_density > 0`
+/// (**UNVERIFIED** live calibration; zero effect when `fog_ink_density == 0`).
+pub const FOG_INK_ATMOSPHERIC_FLOOR: f32 = 0.18;
 
 /// Offscreen half-resolution reverse-Z SSAO target format (`Rg16Float`): stores `.r = ao in [0, 1]`
 /// and `.g = linear view-space depth in uu` (`0.0` sentinel for sky) so the resolve pass executes a
@@ -996,15 +999,14 @@ fn fs_resolve(in: VsOut) -> @location(0) vec4<f32> {
             let z_ink = min(pp.size_near_ink.z / d_c, 64000.0);
             // Two-part fog-ink attenuation: physical optical depth past 550 uu keeps near/boss-card
             // silhouettes crisp (`>= 0.80` at `z <= 960 uu` for Glacial fog densities) while the
-            // smooth mid-far/horizon dissolve (`1050..2350 uu`, `h * sqrt(h)`) softens mid-far
-            // wreckage ribs (`~0.16..0.21` at `z = 1800 uu`) and reaches 0.0 at `z >= 2350 uu` so
-            // far wreckage and fogged mountains draw zero black ink (zero effect when
-            // fog_ink_density == 0; UNVERIFIED live calibration).
+            // widened mid-far horizon dissolve (`1400..6500 uu`, `h * sqrt(h)`) preserves subtle
+            // delicate charcoal outlines on distant ice cliffs and wind turbines via a `0.18`
+            // atmospheric floor (zero effect when fog_ink_density == 0; UNVERIFIED live calibration).
             let z_fog_ink = max(z_ink - 550.0, 0.0);
             let optical_atten = exp(-min(fog_ink_density * z_fog_ink * 0.65, 20.0));
-            let h_base = 1.0 - smoothstep(1050.0, 2350.0, z_ink);
+            let h_base = 1.0 - smoothstep(1400.0, 6500.0, z_ink);
             let horizon_dissolve = h_base * sqrt(max(h_base, 0.0));
-            let fog_ink_atten = clamp(optical_atten * horizon_dissolve, 0.0, 1.0);
+            let fog_ink_atten = clamp(optical_atten * mix(0.22, 1.0, horizon_dissolve), 0.18, 1.0);
             ink_alpha = ink_alpha * fog_ink_atten;
         }
     }
@@ -1670,8 +1672,8 @@ pub fn eval_flut_blender_grade_gamma(c0: [f32; 3], settings: &PostProcessSetting
 }
 
 /// CPU mirror of the WGSL two-part world fog-ink attenuation (`fs_resolve`):
-/// `clamp(exp(-min(fog_ink_density * max(z - 550, 0) * 0.65, 20)) * h * sqrt(h), 0, 1)` where
-/// `h = 1 - smoothstep(1050, 2350, z)`, `z = min(z_ink_uu, 64000.0)`, and exact `1.0` when
+/// `clamp(exp(-min(fog_ink_density * max(z - 550, 0) * 0.65, 20)) * mix(0.22, 1.0, h * sqrt(h)), 0.18, 1.0)`
+/// where `h = 1 - smoothstep(1400, 6500, z)`, `z = min(z_ink_uu, 64000.0)`, and exact `1.0` when
 /// `fog_ink_density <= 1e-6` (**UNVERIFIED** live).
 pub fn eval_fog_ink_attenuation(z_ink_uu: f32, fog_ink_density: f32) -> f32 {
     if !fog_ink_density.is_finite() || fog_ink_density <= 1e-6 || !z_ink_uu.is_finite() || z_ink_uu <= 0.0 {
@@ -1684,7 +1686,8 @@ pub fn eval_fog_ink_attenuation(z_ink_uu: f32, fog_ink_density: f32) -> f32 {
     let t = ((z - FOG_INK_HORIZON_START_UU) / (FOG_INK_HORIZON_END_UU - FOG_INK_HORIZON_START_UU)).clamp(0.0, 1.0);
     let h_base = (1.0 - t * t * (3.0 - 2.0 * t)).max(0.0);
     let horizon_dissolve = h_base * (sqrt_f64(f64::from(h_base)) as f32);
-    (optical_atten * horizon_dissolve).clamp(0.0, 1.0)
+    let dissolve_mix = 0.22 + (1.0 - 0.22) * horizon_dissolve;
+    (optical_atten * dissolve_mix).clamp(FOG_INK_ATMOSPHERIC_FLOOR, 1.0)
 }
 
 /// CPU mirror of the WGSL always-on gameplay `Vignette_Gray` corner falloff (`eval_gameplay_vignette`;
@@ -4983,8 +4986,12 @@ mod l8_viewmodel_ink_vignette_fog_tests {
             "fog-ink depth clamp must reach 64000 uu for distant horizon mountains"
         );
         assert!(
-            wgsl.contains("smoothstep(1050.0, 2350.0, z_ink)"),
-            "mid-far wreckage/horizon fog-ink dissolve must span 1050..2350 uu"
+            wgsl.contains("smoothstep(1400.0, 6500.0, z_ink)"),
+            "mid-far horizon fog-ink dissolve must span 1400..6500 uu"
+        );
+        assert!(
+            wgsl.contains("clamp(optical_atten * mix(0.22, 1.0, horizon_dissolve), 0.18, 1.0)"),
+            "distant fogged silhouettes must preserve subtle 0.18 atmospheric ink floor"
         );
         assert!(crate::ink::WILLOW_FOREGROUND_INK_NEAR_UU > 0.0);
 
@@ -4992,9 +4999,8 @@ mod l8_viewmodel_ink_vignette_fog_tests {
         // - z <= 550 uu -> exact 1.0
         // - fog_density == 0.0 -> exact 1.0 at all depths
         // - z = 960 uu (boss titlecard KD hold) -> >= 0.80 for Glacial fog densities (0.00018..0.0005)
-        // - z = 1350 uu -> softens smoothly into mid-far transition
-        // - z = 1800 uu (mid-far wreckage ribs) -> <= 0.30 (soft misty silhouettes)
-        // - z >= 2350 uu (far wreckage & mountains) -> exact 0.0
+        // - z = 2500 uu -> softens smoothly across widened 1400..6500 uu transition
+        // - z >= 6500 uu (distant cliffs & turbines) -> settles at subtle 0.18 atmospheric floor
         assert_eq!(eval_fog_ink_attenuation(400.0, 0.0005), 1.0);
         assert_eq!(eval_fog_ink_attenuation(550.0, 0.0005), 1.0);
         assert_eq!(eval_fog_ink_attenuation(960.0, 0.0), 1.0);
@@ -5008,38 +5014,29 @@ mod l8_viewmodel_ink_vignette_fog_tests {
                 (0.80..=1.0).contains(&att_kd),
                 "z=960 uu (boss titlecard KD hold) with Glacial density={density} must keep >= 0.80 ink attenuation, got {att_kd}"
             );
-            let att_mid = eval_fog_ink_attenuation(1_350.0, density);
+            let att_mid = eval_fog_ink_attenuation(2_500.0, density);
             assert!(
-                (0.60..=0.76).contains(&att_mid),
-                "z=1350 uu with Glacial density={density} must soften smoothly in 0.60..=0.76, got {att_mid}"
+                (0.45..=0.80).contains(&att_mid),
+                "z=2500 uu with Glacial density={density} must soften smoothly in 0.45..=0.80, got {att_mid}"
             );
-            let att_wreck = eval_fog_ink_attenuation(1_800.0, density);
-            assert!(
-                (0.12..=0.30).contains(&att_wreck),
-                "z=1800 uu (mid-far wreckage ribs) with Glacial density={density} must soften <= 0.30, got {att_wreck}"
-            );
-            for far_z in [2_350.0f32, 2_400.0, 5_500.0, 8_000.0, 25_000.0, 60_000.0] {
+            for far_z in [6_500.0f32, 8_000.0, 25_000.0, 60_000.0] {
                 let far = eval_fog_ink_attenuation(far_z, density);
-                assert_eq!(
-                    far, 0.0,
-                    "far wreckage/mountain at z={far_z} uu with density={density} must dissolve to exact 0.0, got {far}"
+                assert!(
+                    (0.18 - 1e-6..=0.22 + 1e-6).contains(&far),
+                    "distant cliff/turbine at z={far_z} uu with density={density} must preserve subtle 0.18..0.22 floor, got {far}"
                 );
             }
         }
-        // Smooth monotonic falloff across the mid-far/horizon dissolve band (1050..2350 uu).
-        let att_1050 = eval_fog_ink_attenuation(1_050.0, 0.00025);
-        let att_1350 = eval_fog_ink_attenuation(1_350.0, 0.00025);
-        let att_1800 = eval_fog_ink_attenuation(1_800.0, 0.00025);
-        let att_2100 = eval_fog_ink_attenuation(2_100.0, 0.00025);
-        let att_2350 = eval_fog_ink_attenuation(2_350.0, 0.00025);
+        // Smooth monotonic falloff across the widened horizon dissolve band (1400..6500 uu).
+        let att_1400 = eval_fog_ink_attenuation(1_400.0, 0.00025);
+        let att_2500 = eval_fog_ink_attenuation(2_500.0, 0.00025);
+        let att_4000 = eval_fog_ink_attenuation(4_000.0, 0.00025);
+        let att_5500 = eval_fog_ink_attenuation(5_500.0, 0.00025);
+        let att_6500 = eval_fog_ink_attenuation(6_500.0, 0.00025);
         assert!(
-            att_1050 > att_1350 && att_1350 > att_1800 && att_1800 > att_2100 && att_2100 > att_2350
+            att_1400 > att_2500 && att_2500 > att_4000 && att_4000 > att_5500 && att_5500 >= att_6500
         );
-        assert!(
-            1.0 - att_2100 > crate::ink::WILLOW_INK_DARKEN_CUTOFF,
-            "by z=2100 uu ink_alpha must fall below BL2's 244/255 alpha-test cutoff (att={att_2100})"
-        );
-        assert_eq!(att_2350, 0.0);
+        assert!((att_6500 - FOG_INK_ATMOSPHERIC_FLOOR).abs() < 1e-5);
 
         // Always-on gameplay vignette: strictly 1.0 throughout center (r <= 0.35 in NDC),
         // left-right symmetric, and final corner calibration (~5-6% darker than Loop 9 at extreme
@@ -5292,10 +5289,10 @@ fn fs(@builtin(position) pos: vec4<f32>) -> FsOut {
             [buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]
         };
 
-        // Without VM depth isolation: background world cliff bleeds black ink right across x=79 on the pistol!
+        // Without VM depth isolation: background world cliff bleeds dark charcoal ink across x=79 on the pistol!
         let unisolated = run(&mut pass, false);
         assert!(
-            px(&unisolated, 79, 60)[0] < 15,
+            px(&unisolated, 79, 60)[0] < 70,
             "control without vm_depth must reproduce world-ink bleed at x=79: {:?}",
             px(&unisolated, 79, 60)
         );
@@ -5318,15 +5315,17 @@ fn fs(@builtin(position) pos: vec4<f32>) -> FsOut {
             vm_over_world_sky[0].abs_diff(vm_left_interior[0]) <= 3,
             "VM pixel over world sky must keep uniform world exposure (not sky_exposure): over_sky={vm_over_world_sky:?} interior={vm_left_interior:?}"
         );
-        // 3. Crisp FForegroundEdgeDetection Y=0 silhouette ink along VM outer contour (x=48)!
+        // 3. Crisp FForegroundEdgeDetection charcoal silhouette ink along VM outer contour (x=48)!
         assert!(
-            vm_outer_contour[0] <= 5 && vm_outer_contour[1] <= 5 && vm_outer_contour[2] <= 5,
-            "VM outer silhouette at x=48 must receive crisp Y=0 foreground ink: {vm_outer_contour:?}"
+            (35..=70).contains(&vm_outer_contour[0])
+                && (35..=70).contains(&vm_outer_contour[1])
+                && (35..=70).contains(&vm_outer_contour[2]),
+            "VM outer silhouette at x=48 must receive tinted charcoal foreground ink (no #000000 crush): {vm_outer_contour:?}"
         );
         // 4. World pixels outside the viewmodel STILL receive normal world-depth Willow ink!
         assert!(
-            world_cliff_above_vm[0] < 15,
-            "world silhouette above VM (y=15, x=79) must keep world Willow ink: {world_cliff_above_vm:?}"
+            (35..=70).contains(&world_cliff_above_vm[0]),
+            "world silhouette above VM (y=15, x=79) must keep world Willow charcoal ink: {world_cliff_above_vm:?}"
         );
 
         assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
@@ -5340,9 +5339,9 @@ fn fs(@builtin(position) pos: vec4<f32>) -> FsOut {
         };
 
         // Part A: Three-band depth readback under fog (`fog_ink_density = 0.0005`):
-        // - Bottom band (y >= 64): boss titlecard KD hold at z = 960 uu keeps crisp >= 0.80 ink.
-        // - Middle band (32 <= y < 64): mid-far wreckage rib at z = 1800 uu softens to <= 0.30.
-        // - Top band (y < 32): far wreckage/mountain at z = 2400 uu dissolves cleanly to ZERO black ink!
+        // - Bottom band (y >= 64): boss titlecard KD hold at z = 960 uu keeps strong charcoal ink.
+        // - Middle band (32 <= y < 64): mid-far rib at z = 1800 uu softens gently.
+        // - Top band (y < 32): distant cliff/turbine at z = 6800 uu retains subtle atmospheric ink floor (~0.18).
         const ACTOR_WGSL: &str = r#"
 @vertex
 fn vs(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {
@@ -5355,12 +5354,12 @@ struct FsOut { @location(0) color: vec4<f32>, @builtin(frag_depth) depth: f32 };
 fn fs(@builtin(position) pos: vec4<f32>) -> FsOut {
     var out: FsOut;
     out.color = vec4<f32>(0.55, 0.55, 0.55, 1.0);
-    // Top band (y < 32): far wreckage/mountain (z = 2400 uu) on left bordering sky (d = 0) on right.
-    // Middle band (32 <= y < 64): mid-far wreckage rib (z = 1800 uu) on left bordering sky on right.
+    // Top band (y < 32): distant cliff/turbine (z = 6800 uu) on left bordering sky (d = 0) on right.
+    // Middle band (32 <= y < 64): mid-far rib (z = 1800 uu) on left bordering sky on right.
     // Bottom band (y >= 64): boss titlecard KD hold (z = 960 uu) on left bordering sky on right.
     var z = 960.0;
     if (pos.y < 32.0) {
-        z = 2400.0;
+        z = 6800.0;
     } else if (pos.y < 64.0) {
         z = 1800.0;
     }
@@ -5472,22 +5471,24 @@ fn fs(@builtin(position) pos: vec4<f32>) -> FsOut {
         let effective_atten =
             1.0 - (f32::from(actor_silhouette[0]) / f32::from(actor_interior[0].max(1)));
         assert!(
-            effective_atten >= 0.80,
-            "world silhouette at z=960 uu with fog_ink_density=0.0005 must keep >= 0.80 ink attenuation, got {effective_atten:?} (sil={actor_silhouette:?}, interior={actor_interior:?})"
+            (0.55..=0.80).contains(&effective_atten),
+            "world silhouette at z=960 uu with fog_ink_density=0.0005 must keep strong charcoal ink (0.55..=0.80), got {effective_atten:?} (sil={actor_silhouette:?}, interior={actor_interior:?})"
         );
         let wreck_interior = px(&img, 58, 48);
         let wreck_silhouette = px(&img, 63, 48);
         let wreck_atten =
             1.0 - (f32::from(wreck_silhouette[0]) / f32::from(wreck_interior[0].max(1)));
         assert!(
-            (0.08..=0.30).contains(&wreck_atten),
-            "mid-far wreckage rib at z=1800 uu with fog_ink_density=0.0005 must soften to 0.08..=0.30, got {wreck_atten:?} (sil={wreck_silhouette:?}, interior={wreck_interior:?})"
+            (0.35..=0.65).contains(&wreck_atten) && wreck_atten < effective_atten,
+            "mid-far rib at z=1800 uu with fog_ink_density=0.0005 must soften gently below near ink, got {wreck_atten:?} (sil={wreck_silhouette:?}, interior={wreck_interior:?})"
         );
         let mountain_interior = px(&img, 58, 16);
         let mountain_silhouette = px(&img, 63, 16);
+        let mountain_atten =
+            1.0 - (f32::from(mountain_silhouette[0]) / f32::from(mountain_interior[0].max(1)));
         assert!(
-            mountain_silhouette[0].abs_diff(mountain_interior[0]) <= 3,
-            "far wreckage/mountain at z=2400 uu under fog must draw ZERO black ink: sil={mountain_silhouette:?}, interior={mountain_interior:?}"
+            (0.08..=0.22).contains(&mountain_atten),
+            "distant cliff/turbine at z=6800 uu under fog must retain subtle charcoal outline (0.08..=0.22), got {mountain_atten:?} (sil={mountain_silhouette:?}, interior={mountain_interior:?})"
         );
 
         // Part B: Uniform HDR sky/backdrop readback verifies always-on gameplay Vignette_Gray:

@@ -113,6 +113,17 @@ pub const MATERIAL_FLAG_MASTER_WORLD_VCOLOR: u32 = 1 << 3;
 pub const MATERIAL_FLAG_GRAFITTO_DECAL: u32 = 1 << 4;
 /// Base path for BL2's shared world environment master shader.
 pub const MASTER_WORLD_PATH: &str = "Common_Materials.Environment.Master_World";
+/// Base path for BL2's shared interactive switch/button master shader (`Prop_Switches.Materials.Mati_Button_*`,
+/// `GD_GenericSwitches.Materials.Mati_ButtonGlow`).
+pub const MASTER_SWITCH_PATH: &str = "Common_Materials.Environment.Master_Switch";
+/// HDR-calibrated linear neon emerald-green emissive drive for `GenericButton` ready-state switch
+/// domes (`p_SwitchState >= 0.5`, `p_EmissiveBrightness = 10.0`), clearing `fs_main`'s soft rolloff
+/// and `TBloomGather`'s `1.0` linear threshold (`UNVERIFIED` live calibration).
+pub const SWITCH_DOME_GREEN_EMISSIVE: [f32; 3] = [0.06, 4.20, 0.10];
+/// HDR-calibrated linear neon crimson-red emissive drive for `GenericButton` locked/inactive switch
+/// domes (`p_SwitchState < 0.5`, `p_EmissiveBrightness = 10.0`), clearing `fs_main`'s soft rolloff
+/// and `TBloomGather`'s `1.0` linear threshold (`UNVERIFIED` live calibration).
+pub const SWITCH_DOME_RED_EMISSIVE: [f32; 3] = [5.20, 0.12, 0.05];
 /// Roland's HQ holographic map table material (`Prop_Electronics.Materials.Mat_WorldMap`).
 pub const MAT_WORLD_MAP_PATH: &str = "Prop_Electronics.Materials.Mat_WorldMap";
 /// 3-channel mask atlas for [`MAT_WORLD_MAP_PATH`] (R=land/contours, G=grid, B=markers).
@@ -4813,6 +4824,77 @@ pub fn resolve_diffuse_tint(path: &str, info: &MaterialInfo) -> [f32; 3] {
     [1.0, 1.0, 1.0]
 }
 
+/// Whether `slot_path` names a glowing power-breaker / `GenericButton` dome material
+/// (`Prop_Switches.*Mati_Button_GreenGlow`, `Prop_Switches.*Mati_Button_RedGlow`, or
+/// `GD_GenericSwitches.*Mati_ButtonGlow`), whose `Master_Switch` graph drives constant dome
+/// emissive over a stub `p_emissive` texture (`UNVERIFIED` host approximation).
+pub fn is_switch_dome_emissive_slot(slot_path: &str) -> bool {
+    let short = strip_package_prefix(slot_path);
+    short.eq_ignore_ascii_case("Prop_Switches.Materials.Mati_Button_GreenGlow")
+        || short.eq_ignore_ascii_case("Prop_Switches.Mati_Button_GreenGlow")
+        || short.eq_ignore_ascii_case("Prop_Switches.Materials.Mati_Button_RedGlow")
+        || short.eq_ignore_ascii_case("Prop_Switches.Mati_Button_RedGlow")
+        || short.eq_ignore_ascii_case("GD_GenericSwitches.Materials.Mati_ButtonGlow")
+        || short.eq_ignore_ascii_case("GD_GenericSwitches.Mati_ButtonGlow")
+}
+
+/// Resolves bloom-calibrated linear RGB emissive for `Common_Materials.Environment.Master_Switch`
+/// power-breaker dome indicator materials (`Mati_Button_GreenGlow`, `Mati_Button_RedGlow`,
+/// `Mati_ButtonGlow`), whose cooked graph drives constant dome emissive from `sw_Emissive` /
+/// `sw_Glow`, `p_SwitchState`, `p_EmissiveBrightness`, and `p_GlowColor` even when `p_emissive`
+/// remains a stub texture (`UNVERIFIED` host calibration). Returns `None` for non-switch materials.
+fn resolve_switch_dome_emissive_color(path: &str, info: &MaterialInfo) -> Option<[f32; 3]> {
+    let is_dome_slot = is_switch_dome_emissive_slot(path);
+    let is_master_switch = info
+        .base
+        .as_deref()
+        .map(strip_package_prefix)
+        .is_some_and(|b| b.eq_ignore_ascii_case(MASTER_SWITCH_PATH));
+    let sw_emissive = info.static_switch("sw_Emissive");
+    let sw_glow = info.static_switch("sw_Glow");
+    if !is_dome_slot && !(is_master_switch && sw_glow == Some(true)) {
+        return None;
+    }
+    if sw_emissive == Some(false) && sw_glow != Some(true) {
+        return Some([0.0, 0.0, 0.0]);
+    }
+    if sw_glow == Some(true) {
+        let glow_scale = info
+            .scalar("p_GlowScale")
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(1.0)
+            .clamp(0.25, 4.0);
+        if let Some(rgb) = info.vector("p_GlowColor").and_then(valid_rgb)
+            && rgb[0].max(rgb[1]).max(rgb[2]) > 0.01
+        {
+            return Some([
+                (rgb[0] * glow_scale).min(8.0),
+                (rgb[1] * glow_scale).min(8.0),
+                (rgb[2] * glow_scale).min(8.0),
+            ]);
+        }
+        return Some(SWITCH_DOME_GREEN_EMISSIVE);
+    }
+    let brightness = match info.scalar("p_EmissiveBrightness") {
+        Some(v) if v.is_finite() && v <= 0.0 => return Some([0.0, 0.0, 0.0]),
+        Some(v) if v.is_finite() => v,
+        _ => 10.0,
+    };
+    let scale = (brightness / 10.0).clamp(0.25, 2.0);
+    let short_lower = strip_package_prefix(path).to_ascii_lowercase();
+    let is_green = if let Some(state) = info.scalar("p_SwitchState").filter(|v| v.is_finite()) {
+        state >= 0.5
+    } else {
+        !short_lower.ends_with("redglow")
+    };
+    let base = if is_green {
+        SWITCH_DOME_GREEN_EMISSIVE
+    } else {
+        SWITCH_DOME_RED_EMISSIVE
+    };
+    Some([base[0] * scale, base[1] * scale, base[2] * scale])
+}
+
 /// Resolves linear RGB emissive colour/multiplier for `path` (default `[0.0, 0.0, 0.0]`; UNVERIFIED host
 /// approximation).
 pub fn resolve_emissive_color(path: &str, info: &MaterialInfo) -> [f32; 3] {
@@ -4823,6 +4905,9 @@ pub fn resolve_emissive_color(path: &str, info: &MaterialInfo) -> [f32; 3] {
         return rgb;
     }
     if let Some(rgb) = inspected_unlit_constant_color(path, info) {
+        return rgb;
+    }
+    if let Some(rgb) = resolve_switch_dome_emissive_color(path, info) {
         return rgb;
     }
     if let Some(actual_base) = info.base.as_deref().map(strip_package_prefix)
@@ -6089,5 +6174,95 @@ mod s2_3_tests {
         // Unpacked regular specular power stays non-Master_World.
         assert_eq!(unpack_specular_power_and_master_world(32.0), (32.0, false));
         assert_eq!(unpack_specular_power_and_master_world(-32.0), (32.0, false));
+    }
+
+    #[test]
+    fn generic_button_switch_dome_resolves_bloom_ready_emissive_luminance_above_one() {
+        let linear_luma = |rgb: [f32; 3]| 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+        // Roll-off mirror of `render.rs` `fs_main`: `raw / (1 + 0.15 * raw)`.
+        let hdr_rolloff = |rgb: [f32; 3]| rgb.map(|c| c / (1.0 + c * 0.15));
+
+        // 1. Ready-state green breaker dome (`p_SwitchState = 1.0`, `p_EmissiveBrightness = 10.0`,
+        //    `sw_Emissive = true`, no non-stub emissive texture).
+        let mut green_info = MaterialInfo::empty();
+        green_info.base = Some(MASTER_SWITCH_PATH.into());
+        green_info.static_switches = vec![("sw_Emissive".into(), true), ("sw_Glow".into(), false)];
+        green_info.scalars = vec![
+            ("p_SwitchState".into(), 1.0),
+            ("p_EmissiveBrightness".into(), 10.0),
+        ];
+        let green = resolve_emissive_color(
+            "Glacial_Dynamic:Prop_Switches.Materials.Mati_Button_GreenGlow",
+            &green_info,
+        );
+        let green_out = hdr_rolloff(green);
+        assert!(
+            green[1] > green[0] * 10.0 && green[1] > green[2] * 10.0,
+            "green switch dome must be strongly emerald-dominant: {green:?}"
+        );
+        assert!(
+            linear_luma(green) > 1.0 && linear_luma(green_out) > 1.0,
+            "green switch dome emissive luminance must exceed TBloomGather 1.0 threshold: raw={green:?}, out={green_out:?}"
+        );
+        assert!(is_switch_dome_emissive_slot(
+            "Glacial_Dynamic:Prop_Switches.Materials.Mati_Button_GreenGlow"
+        ));
+        assert!(is_switch_dome_emissive_slot("Prop_Switches.Mati_Button_GreenGlow"));
+
+        // 2. Inactive/locked red breaker dome (`p_SwitchState = 0.0`, `p_EmissiveBrightness = 10.0`).
+        let mut red_info = green_info.clone();
+        red_info.scalars = vec![
+            ("p_SwitchState".into(), 0.0),
+            ("p_EmissiveBrightness".into(), 10.0),
+        ];
+        let red = resolve_emissive_color("Prop_Switches.Materials.Mati_Button_RedGlow", &red_info);
+        let red_out = hdr_rolloff(red);
+        assert!(
+            red[0] > red[1] * 10.0 && red[0] > red[2] * 10.0,
+            "red switch dome must be strongly crimson-dominant: {red:?}"
+        );
+        assert!(
+            linear_luma(red) > 1.0 && red_out[0] > 1.0,
+            "red switch dome emissive must exceed TBloomGather 1.0 threshold: raw={red:?}, out={red_out:?}"
+        );
+
+        // 3. `GD_GenericSwitches.Materials.Mati_ButtonGlow` (`sw_Glow = true`, cooked `p_GlowColor`).
+        let mut glow_info = MaterialInfo::empty();
+        glow_info.base = Some(MASTER_SWITCH_PATH.into());
+        glow_info.static_switches = vec![("sw_Emissive".into(), false), ("sw_Glow".into(), true)];
+        glow_info.vectors = vec![("p_GlowColor".into(), [0.0, 3.0, 0.0, 1.0])];
+        glow_info.scalars = vec![("p_GlowScale".into(), 1.0)];
+        let glow = resolve_emissive_color(
+            "GD_GenericSwitches.Materials.Mati_ButtonGlow",
+            &glow_info,
+        );
+        assert!(
+            linear_luma(hdr_rolloff(glow)) > 1.0 && glow[1] >= 3.0,
+            "sw_Glow button glow must honor cooked p_GlowColor > 1.0 linear: {glow:?}"
+        );
+
+        // 4. Switch housing (`Mati_Button_Dim`, `sw_Emissive = false`, `p_EmissiveBrightness = 0.0`)
+        //    and unrelated non-switch materials without emissive textures stay strictly [0, 0, 0].
+        let mut dim_info = MaterialInfo::empty();
+        dim_info.base = Some(MASTER_SWITCH_PATH.into());
+        dim_info.static_switches = vec![("sw_Emissive".into(), false), ("sw_Glow".into(), false)];
+        dim_info.scalars = vec![
+            ("p_SwitchState".into(), 1.0),
+            ("p_EmissiveBrightness".into(), 0.0),
+        ];
+        assert_eq!(
+            resolve_emissive_color("Prop_Switches.Materials.Mati_Button_Dim", &dim_info),
+            [0.0, 0.0, 0.0]
+        );
+        assert!(!is_switch_dome_emissive_slot("Prop_Switches.Materials.Mati_Button_Dim"));
+
+        let mut non_switch = MaterialInfo::empty();
+        non_switch.base = Some(MASTER_WORLD_PATH.into());
+        non_switch.scalars = vec![("p_EmissiveBrightness".into(), 10.0)];
+        assert_eq!(
+            resolve_emissive_color("Synth.IndustrialWall", &non_switch),
+            [0.0, 0.0, 0.0]
+        );
+        assert!(!is_switch_dome_emissive_slot("Synth.IndustrialWall"));
     }
 }

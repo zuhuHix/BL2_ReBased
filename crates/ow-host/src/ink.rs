@@ -52,7 +52,13 @@ pub const WILLOW_INK_V_AXIS_COEFF: f32 = 1.2;
 pub const WILLOW_INK_V_DIAG_COEFF: f32 = 1.2;
 /// Linear depth ceiling (uu) at or above which ink is suppressed as sky (`z_c >= 65000.0`).
 pub const WILLOW_INK_SKY_DEPTH_UU: f32 = 65_000.0;
-/// Maximum multiplicative factor (`1.0 - edge <= 244 / 255`) that applies ink darkening; pixels above
+/// Minimum multiplicative darkening factor applied at full ink alpha so comic strokes stay soft
+/// tinted charcoal rather than crushing to pure `#000000` (`UNVERIFIED` live calibration).
+pub const WILLOW_INK_MIN_FACTOR: f32 = 0.14;
+/// Ink alpha gain inside [`apply_bl2_ink`] / [`apply_willow_ink_rgb`] before mixing toward
+/// [`WILLOW_INK_MIN_FACTOR`] (`UNVERIFIED` live calibration).
+pub const WILLOW_INK_ALPHA_SCALE: f32 = 0.88;
+/// Maximum multiplicative factor (`factor <= 244 / 255`) that applies ink darkening; pixels above
 /// this threshold remain untouched, eliminating gentle sloped-floor banding (`UNVERIFIED` live calibration).
 pub const WILLOW_INK_DARKEN_CUTOFF: f32 = 244.0 / 255.0;
 /// Default first-person viewmodel reverse-Z near plane (uu) for `FForegroundEdgeDetection`
@@ -138,13 +144,14 @@ fn compute_bl2_ink_alpha(
     let gy = (1.2 * rel_bl + 1.2 * rel_b + 1.2 * rel_br)
            - (1.2 * rel_tl + 1.2 * rel_t + 1.2 * rel_tr);
     let g = sqrt(gx * gx + gy * gy);
-    let edge = smoothstep(0.1, 1.0, g);
+    let edge = smoothstep(0.18, 1.25, g);
     return clamp(edge * strength, 0.0, 1.0);
 }
 
-// Multiplicative darkening with BL2's 244/255 alpha-test cutoff (eliminates faint floor banding).
+// Multiplicative darkening floored at 0.14 (tinted charcoal, never #000000 crush) with BL2's
+// 244/255 alpha-test cutoff (eliminates faint floor banding; UNVERIFIED live calibration).
 fn apply_bl2_ink(rgb: vec3<f32>, ink_alpha: f32) -> vec3<f32> {
-    let factor = clamp(1.0 - ink_alpha, 0.0, 1.0);
+    let factor = mix(1.0, 0.14, clamp(ink_alpha * 0.88, 0.0, 1.0));
     if (factor > (244.0 / 255.0)) {
         return rgb;
     }
@@ -258,7 +265,7 @@ pub fn eval_willow_ink_edge(z_c: f32, z_neighbors_3x3: [f32; 8], strength: f32) 
     let gy = (v_diag * r_bl + v_axis * r_b + v_diag * r_br)
         - (v_diag * r_tl + v_axis * r_t + v_diag * r_tr);
     let g = sqrt_f64(gx * gx + gy * gy) as f32;
-    let u = ((g - 0.1) / (1.0 - 0.1)).clamp(0.0, 1.0);
+    let u = ((g - 0.18) / (1.25 - 0.18)).clamp(0.0, 1.0);
     let edge = u * u * (3.0 - 2.0 * u);
     (edge * strength).clamp(0.0, 1.0)
 }
@@ -307,11 +314,14 @@ pub fn eval_willow_foreground_ink_edge(z_c: f32, z_neighbors_3x3: [f32; 8], stre
     (edge * strength).clamp(0.0, 1.0)
 }
 
-/// CPU mirror of [`apply_bl2_ink`]: multiplicatively darkens `rgb` by `1.0 - edge` when
-/// `1.0 - edge <= 244.0 / 255.0`, leaving weaker gradients untouched (**UNVERIFIED**).
+/// CPU mirror of [`apply_bl2_ink`]: multiplicatively darkens `rgb` by
+/// `mix(1.0, 0.14, clamp(edge * 0.88, 0.0, 1.0))` when `factor <= 244.0 / 255.0`, keeping full-edge
+/// strokes tinted charcoal instead of `#000000` crush while leaving weaker gradients untouched
+/// (**UNVERIFIED**).
 pub fn apply_willow_ink_rgb(rgb: [f32; 3], edge: f32) -> [f32; 3] {
     let factor = if edge.is_finite() {
-        (1.0 - edge).clamp(0.0, 1.0)
+        let t = (edge * WILLOW_INK_ALPHA_SCALE).clamp(0.0, 1.0);
+        1.0 + (WILLOW_INK_MIN_FACTOR - 1.0) * t
     } else {
         1.0
     };
@@ -716,7 +726,8 @@ mod tests {
         assert!(standalone.contains("fn apply_bl2_ink"));
         assert!(standalone.contains("z_c >= 65000.0"));
         assert!(standalone.contains("244.0 / 255.0"));
-        assert!(standalone.contains("smoothstep(0.1, 1.0, g)"));
+        assert!(standalone.contains("smoothstep(0.18, 1.25, g)"));
+        assert!(standalone.contains("mix(1.0, 0.14, clamp(ink_alpha * 0.88, 0.0, 1.0))"));
 
         let start = BL2_INK_HELPERS_WGSL
             .find("fn compute_bl2_ink_alpha(")
@@ -751,7 +762,15 @@ mod tests {
         let bg = eval_willow_ink_edge(600.0, [300.0, 600.0, 600.0, 300.0, 600.0, 300.0, 600.0, 600.0], 1.0);
         assert_eq!(fg, 1.0, "foreground silhouette edge must saturate to 1.0");
         assert_eq!(bg, 0.0, "background side of silhouette must receive zero halo");
-        assert_eq!(apply_willow_ink_rgb([0.8, 0.7, 0.6], fg), [0.0, 0.0, 0.0]);
+        let fg_rgb = apply_willow_ink_rgb([0.8, 0.7, 0.6], fg);
+        let full_factor = 1.0 + (WILLOW_INK_MIN_FACTOR - 1.0) * WILLOW_INK_ALPHA_SCALE;
+        assert!(
+            (fg_rgb[0] - 0.8 * full_factor).abs() < 1e-5
+                && (fg_rgb[1] - 0.7 * full_factor).abs() < 1e-5
+                && (fg_rgb[2] - 0.6 * full_factor).abs() < 1e-5
+                && fg_rgb[0] > 0.15,
+            "full ink stroke must hold tinted charcoal floor instead of #000000 crush: {fg_rgb:?}"
+        );
         assert_eq!(apply_willow_ink_rgb([0.8, 0.7, 0.6], bg), [0.8, 0.7, 0.6]);
 
         // 3. Steep 90-deg receding architectural corner (front wall z=200 meeting receding side wall at ±2 px):
@@ -761,9 +780,9 @@ mod tests {
             [200.0, 200.0, 212.0, 200.0, 212.0, 200.0, 200.0, 212.0],
             1.0,
         );
-        assert!(corner_edge > 0.70, "90-deg corner must produce strong ink edge, got {corner_edge}");
+        assert!(corner_edge > 0.45, "90-deg corner must produce strong ink edge, got {corner_edge}");
         let corner_rgb = apply_willow_ink_rgb([0.8, 0.8, 0.8], corner_edge);
-        assert!(corner_rgb[0] < 0.25, "90-deg corner must darken multiplicatively: {corner_rgb:?}");
+        assert!(corner_rgb[0] < 0.55, "90-deg corner must darken multiplicatively: {corner_rgb:?}");
 
         // 4. Flat sloped floor (eye height 70 uu, horizontal look, 1280x720, vfov=70 deg):
         //    every row below horizon stays above 244/255 cutoff -> zero floor banding!
@@ -1085,8 +1104,8 @@ fn fs_scene(@builtin(position) pos: vec4<f32>) -> FsOut {
             "flat wall interior must stay bright un-inked (~191), got {wall_interior:?}"
         );
         assert!(
-            wall_sky_edge[0] < 30,
-            "foreground wall edge bordering sky must receive crisp dark ink, got {wall_sky_edge:?}"
+            (36..=58).contains(&wall_sky_edge[0]),
+            "foreground wall edge bordering sky must receive tinted charcoal ink (no #000000 crush), got {wall_sky_edge:?}"
         );
 
         // 2. Clean 90-degree corner outlining at x=79 (just left of the x=80 corner where z_r jumps).
@@ -1100,7 +1119,10 @@ fn fs_scene(@builtin(position) pos: vec4<f32>) -> FsOut {
         //    foreground side (x=119) is inked, background side (x=121) has ZERO halo!
         let sil_fg = px(119, 44);
         let sil_bg = px(121, 44);
-        assert!(sil_fg[0] < 30, "foreground silhouette side must be inked: {sil_fg:?}");
+        assert!(
+            (36..=58).contains(&sil_fg[0]),
+            "foreground silhouette side must be inked to tinted charcoal (no #000000 crush): {sil_fg:?}"
+        );
         assert!(
             sil_bg[0].abs_diff(wall_interior[0]) <= 2,
             "background silhouette side must have zero halo: bg={sil_bg:?}, interior={wall_interior:?}"
@@ -1175,14 +1197,21 @@ fn fs_scene(@builtin(position) pos: vec4<f32>) -> FsOut {
         assert_eq!(eval_willow_foreground_ink_edge(25.0, [25.0; 8], 1.0), 0.0);
 
         // 3. Outer contour of Maya's fingers/pistol (z = 25 uu) bordering background (0.0 -> 65536 uu)
-        //    saturates to 1.0 -> pure Y = 0 Willow silhouette ink!
+        //    saturates to 1.0 -> soft tinted charcoal Willow silhouette ink (no #000000 crush)!
         let outer = eval_willow_foreground_ink_edge(
             25.0,
             [25.0, 25.0, 0.0, 25.0, 0.0, 25.0, 25.0, 0.0],
             1.0,
         );
         assert_eq!(outer, 1.0, "viewmodel outer contour must saturate to 1.0");
-        assert_eq!(apply_willow_ink_rgb([0.75, 0.65, 0.55], outer), [0.0, 0.0, 0.0]);
+        let outer_rgb = apply_willow_ink_rgb([0.75, 0.65, 0.55], outer);
+        let full_factor = 1.0 + (WILLOW_INK_MIN_FACTOR - 1.0) * WILLOW_INK_ALPHA_SCALE;
+        assert!(
+            (outer_rgb[0] - 0.75 * full_factor).abs() < 1e-5
+                && (outer_rgb[1] - 0.65 * full_factor).abs() < 1e-5
+                && (outer_rgb[2] - 0.55 * full_factor).abs() < 1e-5,
+            "viewmodel outer contour must apply charcoal floor factor {full_factor}: {outer_rgb:?}"
+        );
 
         // 4. Two-sided internal depth step: unlike world one-sided ink, a farther pistol surface
         //    (z = 30 uu) bordering a closer thumb/finger (z = 22 uu) STILL produces crisp ink!
@@ -1510,14 +1539,14 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {{
 
         // Flat interior of viewmodel slab stays un-inked (~204).
         assert!(px(48, 40) >= 200, "flat VM interior must stay bright, got {}", px(48, 40));
-        // Outer contour of viewmodel (x=32, x=95) gets crisp Y=0 Willow ink!
-        assert!(px(32, 40) <= 5, "left outer VM silhouette must be Y=0 ink, got {}", px(32, 40));
-        assert!(px(95, 40) <= 5, "right outer VM silhouette must be Y=0 ink, got {}", px(95, 40));
+        // Outer contour of viewmodel (x=32, x=95) gets tinted charcoal Willow ink (~50, never #000000)!
+        assert!((40..=62).contains(&px(32, 40)), "left outer VM silhouette must be charcoal ink, got {}", px(32, 40));
+        assert!((40..=62).contains(&px(95, 40)), "right outer VM silhouette must be charcoal ink, got {}", px(95, 40));
         // Background just outside VM (x=30) has zero foreground ink.
         assert!(px(30, 40) >= 200, "background outside VM must stay un-inked, got {}", px(30, 40));
         // Two-sided internal depth step at x=64 outlines BOTH x=63 (closer) and x=65 (farther)!
-        assert!(px(63, 40) <= 10, "closer side of internal VM step must be inked, got {}", px(63, 40));
-        assert!(px(65, 40) <= 10, "farther side of internal VM step must be inked (two-sided), got {}", px(65, 40));
+        assert!((40..=68).contains(&px(63, 40)), "closer side of internal VM step must be charcoal-inked, got {}", px(63, 40));
+        assert!((40..=68).contains(&px(65, 40)), "farther side of internal VM step must be charcoal-inked (two-sided), got {}", px(65, 40));
 
         drop(data);
         readback.unmap();
