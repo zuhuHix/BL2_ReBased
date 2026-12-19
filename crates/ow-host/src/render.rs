@@ -728,7 +728,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         }
         var shaded_n = unit;
         var n_tangent_z = 1.0;
-        if (material.flags.z > 0.0) {
+        if (material.flags.z > 0.0 && material.flags.y <= 0.5) {
             let map_xy = (normal_texel.xy * 2.0 - 1.0) * material.flags.z;
             let map_z = max(normal_texel.z * 2.0 - 1.0, 0.001);
             let n_ts = normalize(vec3<f32>(map_xy, map_z));
@@ -741,16 +741,12 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         if (view_len > 1e-6) {
             view_dir = view_raw / view_len;
         }
-        let ndotv = clamp(dot(shaded_n, view_dir), 0.0, 1.0);
-        let one_minus_nv = 1.0 - ndotv;
-        let one_minus_nv2 = one_minus_nv * one_minus_nv;
-        let fresnel_schlick = 0.04 + 0.96 * (one_minus_nv2 * one_minus_nv2 * one_minus_nv);
-        let reflect_dir = reflect(-view_dir, shaded_n);
         var spec_albedo = max(specular_texel * material.specular.rgb, vec3<f32>(0.0));
         // Compiled `Prop_Glacier.Materials.Mat_FrozenLake` shader (`material.flags.y > 0.5` on non-sky):
-        // World-space multi-octave XY tiling (main 360 uu + rotated 145 uu detail) for 80% deep parallax R
-        // layer + 20% top RGB layer so large UV0 [0..1] ice plates retain crisp glacial frost/crack detail,
-        // plus real `OverrideVertexColors` shoreline snow mask, grazing Fresnel sky-reflection lift,
+        // World-space multi-octave XY tiling (main 360 uu + rotated 145 uu detail) for deep parallax R
+        // layer, top RGB layer, and world-tiled `Prop_Skybox.MoveMe.Ice_Nrm` normal perturbation,
+        // expanded fracture/frost micro-contrast around the ~0.082 linear median, real
+        // `OverrideVertexColors` shoreline snow mask, normal+glaze-modulated grazing Fresnel glints,
         // specular sheen variation, and `p_GlowColor` ice glow (UNVERIFIED live calibration).
         if (material.flags.y > 0.5) {
             let w_scale_main = 1.0 / 360.0;
@@ -774,38 +770,6 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                 dp2.x * 0.5 + dp2.y * 0.8660254,
             ) * w_scale_det;
 
-            let v_ts = view_to_tangent_space(unit, view_dir, dp1, dp2, dw1_main, dw2_main);
-            let par_xy = clamp(v_ts.xy / max(v_ts.z, 0.35), vec2<f32>(-0.35), vec2<f32>(0.35));
-            let uv_deep_main = uv_main - 0.14 * par_xy;
-            let uv_deep_det = uv_det - 0.19 * vec2<f32>(
-                par_xy.x * 0.8660254 - par_xy.y * 0.5,
-                par_xy.x * 0.5 + par_xy.y * 0.8660254,
-            );
-
-            let ice_top_main = textureSampleGrad(colour, colour_sampler, uv_main, dw1_main, dw2_main).rgb;
-            let ice_top_det = textureSampleGrad(colour, colour_sampler, uv_det, dw1_det, dw2_det).rgb;
-            let ice_top = mix(ice_top_main, ice_top_det, 0.36);
-
-            let deep_main_r = textureSampleGrad(colour, colour_sampler, uv_deep_main, dw1_main, dw2_main).r;
-            let deep_det_r = textureSampleGrad(colour, colour_sampler, uv_deep_det, dw1_det, dw2_det).r;
-            let ice_deep_r = mix(deep_main_r, deep_det_r, 0.42);
-
-            let frost_cracks = frozen_lake_frost_detail(w_pos_xy);
-            let frost_patch = frost_cracks.x;
-            let crack_vein = frost_cracks.y;
-
-            let raw_ice = mix(vec3<f32>(ice_deep_r), ice_top, 0.22);
-            // Crisp icy crack & frost contrast from parallax depth delta + multi-octave texture variance (UNVERIFIED).
-            let tex_crack = clamp(
-                abs(ice_top_main.r - deep_main_r) * 1.8 + abs(ice_top_det.r - deep_det_r) * 1.1,
-                0.0,
-                0.45,
-            );
-            let depth_contrast = clamp(0.84 + 0.52 * smoothstep(0.08, 0.45, ice_deep_r), 0.78, 1.32);
-            let frost_mod = (0.86 + 0.24 * frost_patch) * depth_contrast;
-            let crack_frost_tint = vec3<f32>(0.78, 0.90, 1.0) * (crack_vein * 0.07 + tex_crack * 0.26);
-            let ice_col = max((raw_ice * frost_mod + crack_frost_tint) * material.color.rgb, vec3<f32>(0.01));
-
             var snow_mask = 0.0;
             var vc_blue = 0.0;
             if (in.vcolor_flag > 0.5) {
@@ -820,18 +784,95 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                 vc_blue = in.vcolor.b;
             }
             let ice_mask = 1.0 - snow_mask;
+
+            if (material.flags.z > 0.0) {
+                // World-tiled `Prop_Skybox.MoveMe.Ice_Nrm` across the large ice plate so faceted
+                // glacial normal breakup drives specular glints and Fresnel reflection instead of
+                // stretched UV0 [0..1] (UNVERIFIED live calibration).
+                let nrm_main = textureSampleGrad(normal_map, colour_sampler, uv_main, dw1_main, dw2_main).xyz;
+                let nrm_det = textureSampleGrad(normal_map, colour_sampler, uv_det, dw1_det, dw2_det).xyz;
+                let xy_main = nrm_main.xy * 2.0 - 1.0;
+                let xy_det_raw = nrm_det.xy * 2.0 - 1.0;
+                // Rotate detail normal XY by -30 deg back into `uv_main` tangent basis.
+                let xy_det = vec2<f32>(
+                    xy_det_raw.x * 0.8660254 + xy_det_raw.y * 0.5,
+                    -xy_det_raw.x * 0.5 + xy_det_raw.y * 0.8660254,
+                );
+                let nrm_strength = material.flags.z * mix(0.35, 1.45, ice_mask);
+                let xy_comb = clamp((xy_main * 0.85 + xy_det * 0.55) * nrm_strength, vec2<f32>(-1.5), vec2<f32>(1.5));
+                let z_comb = max(min(nrm_main.z, nrm_det.z) * 2.0 - 1.0, 0.18);
+                let n_ts = normalize(vec3<f32>(xy_comb, z_comb));
+                n_tangent_z = clamp(n_ts.z, 0.0, 1.0);
+                let nrm_packed = n_ts * 0.5 + 0.5;
+                // Scale `dw*_main` by 360.0 to avoid `max_sq <= 1e-8` underflow at close range while
+                // keeping the exact same normalized world-space tangent/bitangent basis (UNVERIFIED).
+                shaded_n = perturb_normal(unit, dp1, dp2, dw1_main * 360.0, dw2_main * 360.0, nrm_packed, 1.0);
+            }
+
+            let v_ts = view_to_tangent_space(unit, view_dir, dp1, dp2, dw1_main * 360.0, dw2_main * 360.0);
+            let par_xy = clamp(v_ts.xy / max(v_ts.z, 0.35), vec2<f32>(-0.35), vec2<f32>(0.35));
+            let uv_deep_main = uv_main - 0.14 * par_xy;
+            let uv_deep_det = uv_det - 0.19 * vec2<f32>(
+                par_xy.x * 0.8660254 - par_xy.y * 0.5,
+                par_xy.x * 0.5 + par_xy.y * 0.8660254,
+            );
+
+            let ice_top_main = textureSampleGrad(colour, colour_sampler, uv_main, dw1_main, dw2_main).rgb;
+            let ice_top_det = textureSampleGrad(colour, colour_sampler, uv_det, dw1_det, dw2_det).rgb;
+            let ice_top = mix(ice_top_main, ice_top_det, 0.36);
+
+            let deep_main_r = textureSampleGrad(colour, colour_sampler, uv_deep_main, dw1_main, dw2_main).r;
+            let deep_det_r = textureSampleGrad(colour, colour_sampler, uv_deep_det, dw1_det, dw2_det).r;
+            let ice_deep_r = mix(deep_main_r, deep_det_r, 0.36);
+
+            let frost_cracks = frozen_lake_frost_detail(w_pos_xy);
+            let frost_patch = frost_cracks.x;
+            let crack_vein = frost_cracks.y;
+
+            // Expand tight cooked `FrozenLake` linear R IQR (~0.066..0.109, median ~0.082) into deep
+            // glacial fractures vs pale crystalline frost ridges; soft-compress only above 0.20 so
+            // open ice stays cleanly below shoreline snow albedo (UNVERIFIED live calibration).
+            let crack_contrast = clamp((ice_deep_r - 0.082) * 3.8 + 0.082, 0.015, 0.35);
+            let deep_shaped = select(crack_contrast, 0.20 + (crack_contrast - 0.20) * 0.25, crack_contrast > 0.20);
+            let top_contrast = clamp(
+                (ice_top - vec3<f32>(0.082)) * 1.8 + vec3<f32>(0.082),
+                vec3<f32>(0.015),
+                vec3<f32>(0.65),
+            );
+            let raw_ice = mix(vec3<f32>(deep_shaped), top_contrast, 0.24);
+            // Crisp icy crack & frost contrast from parallax depth delta + multi-octave texture variance (UNVERIFIED).
+            let tex_crack = clamp(
+                abs(ice_top_main.r - deep_main_r) * 4.2 + abs(ice_top_det.r - deep_det_r) * 2.6,
+                0.0,
+                0.45,
+            );
+            let frost_mod = 0.74 + 0.38 * frost_patch;
+            let crack_frost_tint = vec3<f32>(0.76, 0.88, 1.0) * (crack_vein * 0.11 + tex_crack * 0.34);
+            let ice_col = max((raw_ice * frost_mod + crack_frost_tint) * material.color.rgb, vec3<f32>(0.012));
+
             let has_snow_col = dot(material.snow.rgb, material.snow.rgb) > 1e-6;
             let snow_base = select(vec3<f32>(0.32, 0.35, 0.38), material.snow.rgb, has_snow_col);
             let lake_grain = (sin(in.world_pos.x * 0.13) * sin(in.world_pos.y * 0.13)) * 0.035;
             let snow_col = max(snow_base * (1.0 + lake_grain), vec3<f32>(0.0));
             base_rgb = mix(ice_col, snow_col, snow_mask);
-            // Smooth glazed ice carries crisp specular sheen; frosted patches and shoreline snow stay matte (UNVERIFIED).
-            let glaze = clamp(1.0 - frost_patch * 0.65 - crack_vein * 0.35, 0.25, 1.0);
-            let ice_spec = max(spec_albedo, vec3<f32>(0.18, 0.22, 0.28)) * (0.55 + 0.90 * glaze);
+            // Smooth glazed dark ice carries crisp specular sheen; frosted patches, ridges, and shoreline
+            // snow stay matte pale frost (UNVERIFIED).
+            let frost_cover = clamp(
+                frost_patch * 0.58 + crack_vein * 0.55 + smoothstep(0.10, 0.22, deep_shaped) * 0.45,
+                0.0,
+                1.0,
+            );
+            let glaze = clamp(1.0 - frost_cover, 0.0, 1.0);
+            let ice_spec = max(spec_albedo, vec3<f32>(0.22, 0.26, 0.34)) * (0.20 + 1.35 * glaze);
             spec_albedo = mix(ice_spec, vec3<f32>(0.08, 0.08, 0.08), snow_mask * 0.75);
-            // Subtle grazing Fresnel sky-reflection lift across clear glacial ice (UNVERIFIED).
-            let lake_fresnel = clamp(0.14 + 0.38 * pow(one_minus_nv, 3.0), 0.14, 0.52);
-            let sky_refl = globals.sky_upper.rgb * globals.params.x * (lake_fresnel * (0.72 + 0.48 * glaze) * ice_mask);
+            // Grazing Fresnel sky-reflection modulated strictly by world-tiled `Ice_Nrm` perturbed
+            // `ndotv` + `reflect_dir.z` and the glaze mask (zero uniform pedestal wash; UNVERIFIED).
+            let lake_ndotv = clamp(dot(shaded_n, view_dir), 0.0, 1.0);
+            let lake_one_minus_nv = 1.0 - lake_ndotv;
+            let lake_reflect_dir = reflect(-view_dir, shaded_n);
+            let sky_facet = smoothstep(0.05, 0.75, lake_reflect_dir.z);
+            let lake_fresnel = clamp(pow(lake_one_minus_nv, 4.0) * 0.34 * sky_facet, 0.0, 0.32);
+            let sky_refl = globals.sky_upper.rgb * globals.params.x * (lake_fresnel * (glaze * glaze) * ice_mask);
             let ice_glow = vec3<f32>(0.0792, 0.1801, 0.2431) * (vc_blue * ice_mask);
             lake_extra_emissive = sky_refl + ice_glow;
         } else if (material.snow.w > 0.0) {
@@ -852,11 +893,17 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             base_rgb = mix(base_rgb, snow_rgb, snow_mask);
             spec_albedo = mix(spec_albedo, vec3<f32>(0.08, 0.08, 0.08), snow_mask * 0.65);
         }
+        let ndotv = clamp(dot(shaded_n, view_dir), 0.0, 1.0);
+        let one_minus_nv = 1.0 - ndotv;
+        let one_minus_nv2 = one_minus_nv * one_minus_nv;
+        let fresnel_schlick = 0.04 + 0.96 * (one_minus_nv2 * one_minus_nv2 * one_minus_nv);
+        let reflect_dir = reflect(-view_dir, shaded_n);
         let spec_power = clamp(material.specular.w, 4.0, 128.0);
         let spec_norm = (spec_power + 8.0) / 25.1327412;
         let fresnel_factor = mix(fresnel_schlick, 0.25 + 0.75 * fresnel_schlick, material.emissive.w);
 
         let has_lm = in.l2.w > 0.5;
+        let sun_occluded = in.l3.w > 2.5;
         // Exact compiled D3D9 quadratic SkyLight hemisphere (0.25 each at horizon N.z = 0).
         let n_up = 0.5 * shaded_n.z + 0.5;
         let n_down = 0.5 - 0.5 * shaded_n.z;
@@ -866,7 +913,9 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         if (has_lm) {
             // Exact compiled BL2 BasePass directional lightmap:
             // c0_lin = static/environment bounce (never tinted by GBXDominantLightmapDiffuseColor),
-            // c1_lin = dominant sun/moon bounce (tinted by lightmap_tint).
+            // c1_lin = dominant sun/moon bounce (tinted by lightmap_tint on outdoor/unoccluded meshes;
+            // gated to subtle neutral ambient bounce when DominantDirectionalLight is in IrrelevantLights
+            // so warm indoor firelight never mixes with twilight-blue bounce into magenta; UNVERIFIED).
             var c0_lin = vec3<f32>(0.0);
             var c1_lin = vec3<f32>(0.0);
             if (in.l2.w > 1.5) {
@@ -877,7 +926,9 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                 c1_lin = in.s1 * in.l3.xyz;
             }
             let lm_normal_weight = clamp(n_tangent_z * n_tangent_z, 0.0, 1.0);
-            indirect = (c0_lin + c1_lin * globals.lightmap_tint.rgb) * lm_normal_weight;
+            let c1_luma = dot(c1_lin, vec3<f32>(0.299, 0.587, 0.114));
+            let c1_eff = select(c1_lin * globals.lightmap_tint.rgb, vec3<f32>(c1_luma * 0.12), sun_occluded);
+            indirect = (c0_lin + c1_eff) * lm_normal_weight;
         }
         // Keep dim/shaded cool-twilight indoor walls in arctic slate-blue instead of double-multiplying
         // blue/indigo lightmaps or dark sky bounce into violet through ACES toe; warm interiors
@@ -903,7 +954,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             }
         }
         var visible = 1.0;
-        if (in.l3.w > 2.5) {
+        if (sun_occluded) {
             visible = 0.0;
         } else if (in.l3.w > 1.5) {
             visible = smoothstep(0.5 - DISTANCE_FIELD_HALF_WIDTH, 0.5 + DISTANCE_FIELD_HALF_WIDTH, shadow_texel);
@@ -6832,9 +6883,10 @@ mod perf_gpu_tests {
         assert_eq!(read_f32(&gb_none, 58), 0.0);
         assert_eq!(read_f32(&gb_none, 59), 0.0);
 
-        // 5. SHADER applies lightmap_tint ONLY to c1 (never c0), removes lm_warmth hack,
-        //    keeps fog bypass, and selects dynamic sky_col cleanly.
-        assert!(SHADER.contains("indirect = (c0_lin + c1_lin * globals.lightmap_tint.rgb) * lm_normal_weight;"));
+        // 5. SHADER applies lightmap_tint ONLY to c1 (never c0), gates c1 on sun_occluded,
+        //    removes lm_warmth hack, keeps fog bypass, and selects dynamic sky_col cleanly.
+        assert!(SHADER.contains("let c1_eff = select(c1_lin * globals.lightmap_tint.rgb, vec3<f32>(c1_luma * 0.12), sun_occluded);"));
+        assert!(SHADER.contains("indirect = (c0_lin + c1_eff) * lm_normal_weight;"));
         assert!(!SHADER.contains("lm_warmth"), "obsolete lm_warmth heuristic must be removed");
         assert!(SHADER.contains("let allow_fog = material.sky.w < 0.5;"));
         assert!(SHADER.contains("let sky_col = select(material.sky.x, globals.fog2_extra.z, globals.fog2_extra.w > 0.5);"));
@@ -7004,10 +7056,13 @@ mod perf_gpu_tests {
         assert!(SHADER.contains("out.s1 = pow(unpack4x8unorm(v.samples.y).zyx, vec3<f32>(2.2));"));
         assert!(SHADER.contains("out.vcolor = unpack4x8unorm(v.samples.z).zyxw;"));
         assert!(SHADER.contains("out.vcolor_flag = f32(v.samples.w);"));
-        assert!(SHADER.contains("indirect = (c0_lin + c1_lin * globals.lightmap_tint.rgb) * lm_normal_weight;"));
-        assert!(SHADER.contains("let raw_ice = mix(vec3<f32>(ice_deep_r), ice_top, 0.22);"));
+        assert!(SHADER.contains("let sun_occluded = in.l3.w > 2.5;"));
+        assert!(SHADER.contains("let c1_eff = select(c1_lin * globals.lightmap_tint.rgb, vec3<f32>(c1_luma * 0.12), sun_occluded);"));
+        assert!(SHADER.contains("indirect = (c0_lin + c1_eff) * lm_normal_weight;"));
+        assert!(SHADER.contains("let crack_contrast = clamp((ice_deep_r - 0.082) * 3.8 + 0.082, 0.015, 0.35);"));
+        assert!(SHADER.contains("textureSampleGrad(normal_map, colour_sampler, uv_main, dw1_main, dw2_main)"));
         assert!(SHADER.contains("frozen_lake_frost_detail(w_pos_xy)"));
-        assert!(SHADER.contains("if (in.l3.w > 2.5) {\n            visible = 0.0;"));
+        assert!(SHADER.contains("if (sun_occluded) {\n            visible = 0.0;"));
 
         // 2. Mathematical parity check: fire-lit FLightMap1D ice slab (c0 only, c1 = 0) stays 100% warm
         //    automatically under cool twilight lightmap_tint without lm_warmth heuristics.
@@ -7954,6 +8009,489 @@ mod perf_gpu_tests {
         assert!(
             std_y >= 6.0,
             "Large world-space Mat_FrozenLake plate must show visible frost/crack detail (stdY >= 6.0), got stdY={std_y:?} (meanY={mean_y:?})"
+        );
+        assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
+    }
+
+    #[test]
+    fn frozen_lake_world_normal_contrast_and_sun_occluded_c1_gate_gpu() {
+        use crate::draw::{
+            Batch, BatchKey, DiffuseCandidate, DrawPlan, Instance, InstanceLight, LightMode,
+            LightingSlot, MeshData, SectionRange, ShadowMode, Vertex, instances_world_bounds,
+        };
+        use crate::frame::Placement;
+        use ow_core::units::Rotator;
+
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .ok()
+        .or_else(|| {
+            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+            .ok()
+        });
+        let Some(adapter) = adapter else {
+            return;
+        };
+        let Ok((device, queue)) =
+            block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        else {
+            return;
+        };
+        let errors = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&errors);
+        device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
+            if let Ok(mut list) = sink.lock() {
+                list.push(e.to_string());
+            }
+        }));
+
+        let build_rgba_tex = |width: u32, height: u32, pixels: &[u8]| -> Result<TextureAsset, String> {
+            use ow_package::package::Package;
+            use ow_package::testkit::{PackageBuilder, words};
+            let byte_len = u32::try_from(pixels.len()).map_err(|_| "pixel size overflow")?;
+            let mut b = PackageBuilder::new_empty();
+            b.names(["None"]);
+            let class = b.add_import("Core", "Class", 0, "Texture2D");
+            let mut payload = words(&[0]);
+            let detail = b.fname("EPixelFormat", 0);
+            let value = b.fname("PF_A8R8G8B8", 0);
+            payload.extend(b.tag_detail("Format", "ByteProperty", &detail, &value));
+            payload.extend(b.none());
+            payload.extend(vec![0u8; 16]);
+            payload.extend(words(&[1, 0, byte_len, byte_len, 0]));
+            payload.extend_from_slice(pixels);
+            payload.extend(words(&[width, height]));
+            b.add_export(class, "Probe", payload);
+            let package = Package::from_decoded(Default::default(), "probe".into(), b.build())
+                .map_err(|e| e.to_string())?;
+            ow_assets::texture::read_texture(
+                &package,
+                1,
+                4,
+                &ow_package::props::NoArrayTypes,
+                std::path::Path::new("."),
+            )
+            .map_err(|e| e.to_string())
+        };
+        let solid_tex = |bgra: [u8; 4]| -> Result<TextureAsset, String> {
+            build_rgba_tex(4, 4, &bgra.repeat(16))
+        };
+
+        // (a) Mat_FrozenLake with tight low-contrast 0.066..0.109 linear-R synthetic FrozenLake
+        //     texture (sRGB R in 73..=93, median ~81) + world-tiled faceted synthetic Ice_Nrm:
+        //     must achieve stdY >= 9.0, mean horizontal gradient dx >= 0.85, and measurably
+        //     richer facet variance than a flat normal map.
+        let large_plate = {
+            let verts = [
+                ([-4000.0, -3000.0, 0.0], [0.0, 0.0]),
+                ([4000.0, -3000.0, 0.0], [1.0, 0.0]),
+                ([4000.0, 3000.0, 0.0], [1.0, 1.0]),
+                ([-4000.0, 3000.0, 0.0], [0.0, 1.0]),
+            ]
+            .map(|(position, uv)| Vertex {
+                position,
+                normal: [0.0, 0.0, 1.0],
+                uv,
+                lightmap_uv: uv,
+            })
+            .to_vec();
+            MeshData {
+                path: "Synth.LargeIcePlateLowContrast".into(),
+                vertices: verts,
+                indices: vec![0, 2, 1, 0, 3, 2],
+                sections: vec![SectionRange {
+                    first_index: 0,
+                    index_count: 6,
+                }],
+                lightmap_uvs: true,
+            }
+        };
+        // Low-contrast 32x32 ice tile: R strictly in 73..=93 sRGB (~0.066..0.109 linear, median ~0.082).
+        let low_contrast_ice_tex = || -> Result<TextureAsset, String> {
+            let mut data = Vec::with_capacity(32 * 32 * 4);
+            for y in 0..32u32 {
+                for x in 0..32u32 {
+                    let ridge = x == y || (x + y) % 16 == 0 || ((x / 4 + y / 4) % 2 == 0 && (x % 4 == 0 || y % 4 == 0));
+                    let pocket = ((x / 4 + y / 4) % 2) == 1;
+                    let r: u8 = if ridge {
+                        93
+                    } else if pocket {
+                        73
+                    } else {
+                        81
+                    };
+                    let g = r.saturating_add(24);
+                    let b = r.saturating_add(58);
+                    data.extend_from_slice(&[b, g, r, 255]);
+                }
+            }
+            build_rgba_tex(32, 32, &data)
+        };
+        // Synthetic faceted crystal normal map (BGRA -> RGBA: R=nx, G=ny, B=nz).
+        let faceted_ice_nrm_tex = || -> Result<TextureAsset, String> {
+            let mut data = Vec::with_capacity(32 * 32 * 4);
+            for y in 0..32u32 {
+                for x in 0..32u32 {
+                    let cell = (x / 4) * 7 + (y / 4) * 13;
+                    let nx: u8 = match cell % 4 {
+                        0 => 64,
+                        1 => 192,
+                        2 => 88,
+                        _ => 168,
+                    };
+                    let ny: u8 = match (cell / 2) % 4 {
+                        0 => 188,
+                        1 => 72,
+                        2 => 164,
+                        _ => 92,
+                    };
+                    let nz: u8 = 232;
+                    data.extend_from_slice(&[nz, ny, nx, 255]);
+                }
+            }
+            build_rgba_tex(32, 32, &data)
+        };
+        let render_low_contrast_lake = |use_faceted_nrm: bool| -> Vec<u8> {
+            let mut lake_mat = constant_slot(
+                crate::material::MAT_FROZEN_LAKE_PATH,
+                [1.0, 1.0, 1.0],
+                Blend::Opaque,
+            );
+            lake_mat.constant = None;
+            lake_mat.diffuse = vec![DiffuseCandidate {
+                path: crate::material::MAT_FROZEN_LAKE_TEXTURE.into(),
+                priority: 100,
+                stub: false,
+            }];
+            lake_mat.normal_candidates = vec![DiffuseCandidate {
+                path: "Synth.Ice_Nrm".into(),
+                priority: 100,
+                stub: false,
+            }];
+            lake_mat.diffuse_tint = [1.0, 1.0, 1.0];
+            lake_mat.snow_overlay = [0.32, 0.35, 0.38, 0.65];
+            let plate_affine = Placement::new([0.0; 3], Rotator::default(), 1.0, [1.0; 3])
+                .affine()
+                .unwrap();
+            let plate_instances = vec![Instance::new(&plate_affine)];
+            let plate_bounds = instances_world_bounds(large_plate.local_bounds(), &plate_instances);
+            let plate_plan = DrawPlan {
+                meshes: vec![large_plate.clone()],
+                slots: vec![lake_mat],
+                lightings: vec![LightingSlot {
+                    textures: [None, None],
+                    shadow: None,
+                    samples: None,
+                    override_colors: Some(vec![[40, 128, 0, 255]; 4]),
+                }],
+                batches: vec![Batch {
+                    key: BatchKey {
+                        mesh: 0,
+                        section: 0,
+                        material: Some(0),
+                        lighting: Some(0),
+                        two_sided: true,
+                        mirrored: false,
+                    },
+                    instances: plate_instances,
+                    bounds: plate_bounds,
+                }],
+                dynamic_placements: DetMap::new(),
+                stats: Default::default(),
+            };
+            let lake_light = Lighting {
+                sun_direction: [0.55, 0.25, 0.80],
+                sun: [0.40, 0.48, 0.68],
+                sky_upper: [0.22, 0.32, 0.56],
+                sky_lower: [0.08, 0.12, 0.20],
+                exposure: 0.95,
+                fog: FogParams::disabled(),
+            };
+            let mut lake_src = |path: &str| -> Result<TextureAsset, String> {
+                if path == crate::material::MAT_FROZEN_LAKE_TEXTURE {
+                    low_contrast_ice_tex()
+                } else if path == "Synth.Ice_Nrm" {
+                    if use_faceted_nrm {
+                        faceted_ice_nrm_tex()
+                    } else {
+                        solid_tex([255, 128, 128, 255])
+                    }
+                } else {
+                    Err(format!("unexpected {path}"))
+                }
+            };
+            let mut lake_r = SceneRenderer::new(
+                &device,
+                &queue,
+                wgpu::TextureFormat::Rgba8UnormSrgb,
+                &plate_plan,
+                lake_light,
+                &mut lake_src,
+            )
+            .expect("low-contrast Mat_FrozenLake renderer");
+            lake_r.set_ink_outlines(false);
+            let cam = FlyCamera::at(
+                [-450.0, 0.0, 180.0],
+                Rotator {
+                    pitch: -6500,
+                    yaw: 0,
+                    roll: 0,
+                },
+            );
+            let vp = cam.view_projection(96, 96).unwrap();
+            lake_r
+                .capture(&device, &queue, (96, 96), &vp, cam.position)
+                .expect("low-contrast Mat_FrozenLake capture")
+        };
+
+        let rgba_faceted = render_low_contrast_lake(true);
+        let rgba_flat = render_low_contrast_lake(false);
+        let measure_ice_stats = |rgba: &[u8]| -> (f64, f64, f64) {
+            let mut lumas = Vec::new();
+            let mut dx_sum = 0.0f64;
+            let mut dx_count = 0usize;
+            for py in 32..84usize {
+                for px in 16..80usize {
+                    let off = (py * 96 + px) * 4;
+                    let y = 0.299 * f64::from(rgba[off])
+                        + 0.587 * f64::from(rgba[off + 1])
+                        + 0.114 * f64::from(rgba[off + 2]);
+                    lumas.push(y);
+                    if px + 1 < 80 {
+                        let off_r = (py * 96 + (px + 1)) * 4;
+                        let yr = 0.299 * f64::from(rgba[off_r])
+                            + 0.587 * f64::from(rgba[off_r + 1])
+                            + 0.114 * f64::from(rgba[off_r + 2]);
+                        dx_sum += (yr - y).abs();
+                        dx_count += 1;
+                    }
+                }
+            }
+            let mean_y = lumas.iter().sum::<f64>() / (lumas.len() as f64);
+            let var_y = lumas
+                .iter()
+                .map(|&y| {
+                    let d = y - mean_y;
+                    d * d
+                })
+                .sum::<f64>()
+                / (lumas.len() as f64);
+            (mean_y, sqrt_f64(var_y), dx_sum / (dx_count as f64))
+        };
+        let (mean_f, std_f, dx_f) = measure_ice_stats(&rgba_faceted);
+        let (_, std_flat, _) = measure_ice_stats(&rgba_flat);
+        let mut max_nrm_diff = 0u8;
+        for py in 32..84usize {
+            for px in 16..80usize {
+                let off = (py * 96 + px) * 4;
+                for ch in 0..3 {
+                    max_nrm_diff = max_nrm_diff.max(rgba_faceted[off + ch].abs_diff(rgba_flat[off + ch]));
+                }
+            }
+        }
+        assert!(
+            std_f >= 9.0,
+            "Low-contrast 0.066..0.109 Mat_FrozenLake + world-tiled Ice_Nrm must reach stdY >= 9.0, got stdY={std_f:?} (meanY={mean_f:?}, dx={dx_f:?})"
+        );
+        assert!(
+            dx_f >= 0.85,
+            "Low-contrast 0.066..0.109 Mat_FrozenLake + world-tiled Ice_Nrm must reach dx >= 0.85, got dx={dx_f:?} (stdY={std_f:?})"
+        );
+        assert!(
+            max_nrm_diff >= 8 && std_f > std_flat,
+            "World-tiled Ice_Nrm must perturb facets and increase variance over flat normal: max_diff={max_nrm_diff}, std_faceted={std_f:?}, std_flat={std_flat:?}"
+        );
+
+        // (b) sun_occluded c1_lin bounce gate under twilight lightmap_tint:
+        //     Warm firelight c0_lin = (1.5, 0.45, 0.15) + strong c1_lin under twilight blue
+        //     lightmap_tint must stay strictly warm orange (R > G > B, G - B >= 10, Hue in 15..45 deg,
+        //     NOT magenta 340 deg) when ShadowMode::Occluded, while ShadowMode::None preserves
+        //     full outdoor c1_lin * lightmap_tint and dim indoor cool metal stays readable blue.
+        let wall_quad = {
+            let verts = [
+                ([0.0, -100.0, -100.0], [0.0, 0.0]),
+                ([0.0, 100.0, -100.0], [1.0, 0.0]),
+                ([0.0, 100.0, 100.0], [1.0, 1.0]),
+                ([0.0, -100.0, 100.0], [0.0, 1.0]),
+            ]
+            .map(|(position, uv)| Vertex {
+                position,
+                normal: [-1.0, 0.0, 0.0],
+                uv,
+                lightmap_uv: uv,
+            })
+            .to_vec();
+            MeshData {
+                path: "Synth.CabinetWall".into(),
+                vertices: verts,
+                indices: vec![0, 1, 2, 0, 2, 3],
+                sections: vec![SectionRange {
+                    first_index: 0,
+                    index_count: 6,
+                }],
+                lightmap_uvs: true,
+            }
+        };
+        let (tw_tint, sky_tw) = compute_daynight_lightmap_tint([0.05, 0.25, 2.0], [0.01, 0.08, 0.7]);
+        let render_c1_wall = |shadow_mode: ShadowMode,
+                              c0_scale: [f32; 3],
+                              c1_scale: [f32; 3],
+                              albedo_bgra: [u8; 4],
+                              exposure: f32|
+         -> [u8; 4] {
+            let mut fog = FogParams::disabled();
+            fog.lightmap_tint = Some(tw_tint);
+            fog.sky_twilight_weight = sky_tw;
+            let lgt = Lighting {
+                sun_direction: [-1.0, 0.0, 0.0],
+                sun: [0.0; 3],
+                sky_upper: [0.0; 3],
+                sky_lower: [0.0; 3],
+                exposure,
+                fog,
+            };
+            let affine = Placement::new([200.0, 0.0, 0.0], Rotator::default(), 1.0, [1.0; 3])
+                .affine()
+                .unwrap();
+            let mut inst = Instance::new(&affine);
+            inst.light = InstanceLight {
+                mode: LightMode::Vertex,
+                scales: [c0_scale, c1_scale],
+                shadow: shadow_mode,
+                ..Default::default()
+            };
+            let instances = vec![inst];
+            let bounds = instances_world_bounds(wall_quad.local_bounds(), &instances);
+            let slot = LightingSlot {
+                textures: [None, None],
+                shadow: None,
+                samples: Some(vec![[255, 255, 255, 0, 255, 255, 255, 0]; 4]),
+                override_colors: None,
+            };
+            let mut mat = constant_slot("Synth.WallMat", [1.0, 1.0, 1.0], Blend::Opaque);
+            mat.diffuse = vec![DiffuseCandidate {
+                path: "Tex.WallMat".into(),
+                priority: 100,
+                stub: false,
+            }];
+            let plan = DrawPlan {
+                meshes: vec![wall_quad.clone()],
+                slots: vec![mat],
+                lightings: vec![slot],
+                batches: vec![Batch {
+                    key: BatchKey {
+                        mesh: 0,
+                        section: 0,
+                        material: Some(0),
+                        lighting: Some(0),
+                        two_sided: true,
+                        mirrored: false,
+                    },
+                    instances,
+                    bounds,
+                }],
+                dynamic_placements: DetMap::new(),
+                stats: Default::default(),
+            };
+            let mut src = |_: &str| solid_tex(albedo_bgra);
+            let mut r = SceneRenderer::new(
+                &device,
+                &queue,
+                wgpu::TextureFormat::Rgba8UnormSrgb,
+                &plan,
+                lgt,
+                &mut src,
+            )
+            .expect("c1 bounce gate wall renderer");
+            r.set_ink_outlines(false);
+            let cam = FlyCamera::at([0.0; 3], Rotator::default());
+            let vp = cam.view_projection(32, 32).unwrap();
+            let rgba = r.capture(&device, &queue, (32, 32), &vp, [0.0; 3]).unwrap();
+            let px = &rgba[(16 * 32 + 16) * 4..][..4];
+            [px[0], px[1], px[2], px[3]]
+        };
+        let srgb_hue_deg = |px: [u8; 4]| -> f32 {
+            let r = f32::from(px[0]);
+            let g = f32::from(px[1]);
+            let b = f32::from(px[2]);
+            let max_c = r.max(g).max(b);
+            let min_c = r.min(g).min(b);
+            let delta = max_c - min_c;
+            if delta <= 1e-4 {
+                return 0.0;
+            }
+            let h = if (max_c - r).abs() < 1e-4 {
+                60.0 * (((g - b) / delta).rem_euclid(6.0))
+            } else if (max_c - g).abs() < 1e-4 {
+                60.0 * (((b - r) / delta) + 2.0)
+            } else {
+                60.0 * (((r - g) / delta) + 4.0)
+            };
+            h.rem_euclid(360.0)
+        };
+
+        // Warm firelight c0_lin = (1.5, 0.45, 0.15) + strong cool DominantBouncemap c1_lin = (0.7, 0.9, 1.4).
+        let warm_occ_white = render_c1_wall(
+            ShadowMode::Occluded,
+            [1.5, 0.45, 0.15],
+            [0.7, 0.9, 1.4],
+            [255, 255, 255, 255],
+            0.3589,
+        );
+        let warm_unocc_white = render_c1_wall(
+            ShadowMode::None,
+            [1.5, 0.45, 0.15],
+            [0.7, 0.9, 1.4],
+            [255, 255, 255, 255],
+            0.3589,
+        );
+        let warm_hue_white = srgb_hue_deg(warm_occ_white);
+        assert!(
+            warm_occ_white[0] > warm_occ_white[1]
+                && warm_occ_white[1] >= warm_occ_white[2].saturating_add(10)
+                && (15.0..=45.0).contains(&warm_hue_white),
+            "sun_occluded warm firelight wall must stay strictly orange (R > G >= B+10, H in 15..45 deg), got px={warm_occ_white:?} H={warm_hue_white:?}"
+        );
+        assert!(
+            warm_unocc_white[2] > warm_occ_white[2] + 35,
+            "Outdoor unoccluded mesh must keep full c1_lin * lightmap_tint bounce: unocc={warm_unocc_white:?} occ={warm_occ_white:?}"
+        );
+
+        // Same warm firelight on a cool blue-tinted ice wall albedo (BGRA [165, 145, 115, 255]).
+        let warm_occ_ice = render_c1_wall(
+            ShadowMode::Occluded,
+            [1.5, 0.45, 0.15],
+            [0.7, 0.9, 1.4],
+            [165, 145, 115, 255],
+            0.3589,
+        );
+        let warm_hue_ice = srgb_hue_deg(warm_occ_ice);
+        assert!(
+            warm_occ_ice[0] > warm_occ_ice[1]
+                && warm_occ_ice[1] >= warm_occ_ice[2].saturating_add(10)
+                && (15.0..=45.0).contains(&warm_hue_ice),
+            "sun_occluded cool-albedo ice wall under firelight must stay warm orange out of magenta, got px={warm_occ_ice:?} H={warm_hue_ice:?}"
+        );
+
+        // Dim indoor cool metal wall (04_switch): c0_lin = (0.04, 0.08, 0.16) + c1_lin = (0.15, 0.25, 0.45)
+        // stays clearly readable and cool blue (B > G > R).
+        let cool_occ_metal = render_c1_wall(
+            ShadowMode::Occluded,
+            [0.04, 0.08, 0.16],
+            [0.15, 0.25, 0.45],
+            [160, 160, 160, 255],
+            0.85,
+        );
+        assert!(
+            cool_occ_metal[2] >= 55 && cool_occ_metal[2] > cool_occ_metal[1] && cool_occ_metal[1] > cool_occ_metal[0],
+            "sun_occluded dim cool indoor metal wall must stay readable cool blue (B > G > R), got {cool_occ_metal:?}"
         );
         assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
     }
