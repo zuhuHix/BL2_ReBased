@@ -397,11 +397,27 @@ const WEAK_PRUNE_SLACK: usize = 16;
 /// Upper bound on in-flight retries (after a leader panic or mid-read size mismatch) before decoding directly.
 const MAX_IN_FLIGHT_RETRIES: usize = 2;
 
+/// Small files (at or below 256 KiB, covering all synthetic `.upk` test fixtures) include a full FNV-1a
+/// content fingerprint in [`PackageCacheKey`] so rapid in-place same-size rewrites within one filesystem
+/// `mtime` clock tick (e.g., Windows NTFS's ~15.6 ms granularity) never serve stale cached packages.
+/// Multi-megabyte cooked game packages skip the fingerprint read on cache hits.
+const SMALL_FILE_FINGERPRINT_LIMIT: u64 = 256 * 1024;
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct PackageCacheKey {
     path: PathBuf,
     file_len: u64,
     modified_nanos: i128,
+    content_hash: u64,
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3_u64);
+    }
+    hash
 }
 
 fn system_time_to_nanos(time: SystemTime) -> i128 {
@@ -419,11 +435,22 @@ fn cache_key_for(path: &Path, source: &Path) -> Option<PackageCacheKey> {
     if !meta.is_file() {
         return None;
     }
+    let file_len = meta.len();
     let modified = meta.modified().ok()?;
+    let content_hash = if file_len <= SMALL_FILE_FINGERPRINT_LIMIT {
+        let raw = std::fs::read(path).ok()?;
+        if raw.len() as u64 != file_len {
+            return None;
+        }
+        fnv1a_64(&raw)
+    } else {
+        0
+    };
     Some(PackageCacheKey {
         path: source.to_path_buf(),
-        file_len: meta.len(),
+        file_len,
         modified_nanos: system_time_to_nanos(modified),
+        content_hash,
     })
 }
 
@@ -553,10 +580,13 @@ impl CacheState {
             return;
         }
 
-        // Remove stale entries for the same normalized path (older size/mtime) from both structures.
+        // Remove stale entries for the same normalized path (older or equal mtime) from both structures.
+        // Never let a slower, older leader evict a strictly newer entry for the same path.
         let mut i = 0;
         while i < self.recent.len() {
-            if self.recent[i].key.path == key.path {
+            if self.recent[i].key.path == key.path
+                && self.recent[i].key.modified_nanos <= key.modified_nanos
+            {
                 if let Some(stale) = self.recent.remove(i) {
                     self.recent_bytes = self.recent_bytes.saturating_sub(stale.bytes);
                     self.weak.remove(&stale.key);
@@ -573,14 +603,16 @@ impl CacheState {
                     path: key.path.clone(),
                     file_len: 0,
                     modified_nanos: i128::MIN,
+                    content_hash: 0,
                 }..=PackageCacheKey {
                     path: key.path.clone(),
                     file_len: u64::MAX,
                     modified_nanos: i128::MAX,
+                    content_hash: u64::MAX,
                 },
             )
             .map(|(k, _)| k.clone())
-            .filter(|k| k != key)
+            .filter(|k| k != key && k.modified_nanos <= key.modified_nanos)
             .collect();
         for stale_key in stale_weak_keys {
             self.weak.remove(&stale_key);
@@ -1762,5 +1794,30 @@ mod tests {
             (0, 0, 0, 0),
             "in-flight load started before clear() must not repopulate the cleared cache"
         );
+    }
+
+    #[test]
+    fn load_cache_same_size_rapid_rewrite_invalidates_within_same_mtime_tick() {
+        let dir = CacheScratchDir::new("ntfs-same-size-rewrite");
+        let path = dir.write_synthetic("Mutate.upk", "ExportA", vec![0x11; 64]);
+        let cache = PackageLoadCache::new(4, 1024 * 1024);
+
+        let p1 = cache.load(&path).unwrap();
+        assert_eq!(p1.find_export("ExportA").unwrap(), Some(1));
+        assert_eq!(cache.decode_count(), 1);
+
+        // Immediate same-length overwrite at the exact same path (can share Windows NTFS's ~15.6 ms mtime tick).
+        let path2 = dir.write_synthetic("Mutate.upk", "ExportB", vec![0x22; 64]);
+        assert_eq!(path, path2);
+        let p2 = cache.load(&path).unwrap();
+        assert_eq!(p2.find_export("ExportB").unwrap(), Some(1));
+        assert_eq!(p2.find_export("ExportA").unwrap(), None);
+        assert!(!Arc::ptr_eq(&p1, &p2));
+        assert_eq!(cache.decode_count(), 2);
+
+        // Repeat load of unchanged content must hit the cache cleanly.
+        let p3 = cache.load(&path).unwrap();
+        assert!(Arc::ptr_eq(&p2, &p3));
+        assert_eq!(cache.decode_count(), 2);
     }
 }
