@@ -46,6 +46,21 @@ pub const DEFAULT_BACKPACK_CAPACITY: usize = 12;
 /// BL2 maximum expandable backpack capacity (`12` base + `9 * 3` Black Market SDUs = `39`; **UNVERIFIED**).
 pub const MAX_BACKPACK_CAPACITY: usize = 39;
 
+/// Sanctuary Bank Vault base capacity before any Black Market Bank SDU upgrades (`6` slots; **UNVERIFIED**).
+pub const BANK_BASE_CAPACITY: usize = 6;
+
+/// Sanctuary Bank Vault slot gain per Bank SDU tier (`+3` slots/tier across tiers `0..=6` -> `6..=24`; **UNVERIFIED**).
+pub const BANK_SLOTS_PER_SDU: usize = 3;
+
+/// Maximum Sanctuary Bank Vault SDU upgrade tier (`0..=6`, reaching `24` slots; **UNVERIFIED**).
+pub const BANK_MAX_SDU_TIER: u8 = 6;
+
+/// Maximum Sanctuary Bank Vault capacity (`6` base + `6 * 3` SDU slots = `24`; **UNVERIFIED**).
+pub const BANK_MAX_CAPACITY: usize = 24;
+
+/// Claptrap's Secret Stash fixed cross-character transfer capacity (`4` slots; **UNVERIFIED**).
+pub const SECRET_STASH_CAPACITY: usize = 4;
+
 /// Default starter Eridium balance so the player can test Crazy Earl's Backpack SDU immediately (**UNVERIFIED**).
 pub const DEFAULT_STARTING_ERIDIUM: u32 = 8;
 
@@ -495,6 +510,13 @@ impl BackpackItem {
         match self {
             BackpackItem::Weapon { mark, .. } => *mark = next,
             BackpackItem::Gear(g) => g.mark = next,
+        }
+    }
+
+    pub(crate) fn set_id(&mut self, next_id: u64) {
+        match self {
+            BackpackItem::Weapon { id, .. } => *id = next_id,
+            BackpackItem::Gear(g) => g.id = next_id,
         }
     }
 }
@@ -3043,6 +3065,572 @@ impl InventoryState {
             inspect_zoom: self.inspect_zoom,
             selected_empty_backpack_slot,
         })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Sanctuary Bank Vault & Claptrap's Secret Stash (UNVERIFIED)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Failure reason returned by [`BankVault`] and [`SecretStash`] deposit/withdraw operations
+/// (**UNVERIFIED** host transfer error taxonomy).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageTransferError {
+    /// Destination storage container (`BankVault` or `SecretStash`) is already at capacity.
+    StorageFull { capacity: usize },
+    /// Destination player backpack is already at capacity.
+    BackpackFull { capacity: usize },
+    /// Requested item index or item ID does not exist in the source container.
+    ItemNotFound,
+}
+
+impl std::fmt::Display for StorageTransferError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StorageTransferError::StorageFull { capacity } => {
+                write!(f, "storage is full ({capacity}/{capacity})")
+            }
+            StorageTransferError::BackpackFull { capacity } => {
+                write!(f, "backpack is full ({capacity}/{capacity})")
+            }
+            StorageTransferError::ItemNotFound => write!(f, "item not found"),
+        }
+    }
+}
+
+impl std::error::Error for StorageTransferError {}
+
+fn storage_id_occupied(items: &[BackpackItem], id: u64) -> bool {
+    id == 0 || id <= MAX_LOADOUT_SLOTS as u64 || items.iter().any(|item| item.id() == id)
+}
+
+fn next_unique_storage_id(items: &[BackpackItem], preferred: u64) -> u64 {
+    if !storage_id_occupied(items, preferred) {
+        return preferred;
+    }
+    let max_existing = items
+        .iter()
+        .map(BackpackItem::id)
+        .max()
+        .unwrap_or(MAX_LOADOUT_SLOTS as u64)
+        .max(99);
+    max_existing.saturating_add(1)
+}
+
+fn inventory_id_occupied(inventory: &InventoryState, id: u64) -> bool {
+    id == 0
+        || id <= MAX_LOADOUT_SLOTS as u64
+        || inventory.equipped_gear.iter().flatten().any(|g| g.id == id)
+        || inventory.backpack.iter().any(|b| b.id() == id)
+}
+
+fn deposit_item_from_backpack(
+    storage: &mut Vec<BackpackItem>,
+    capacity: usize,
+    full_toast: &str,
+    inventory: &mut InventoryState,
+    backpack_index: usize,
+) -> Result<u64, StorageTransferError> {
+    if backpack_index >= inventory.backpack.len() {
+        return Err(StorageTransferError::ItemNotFound);
+    }
+    if storage.len() >= capacity {
+        inventory.set_toast(full_toast, true);
+        return Err(StorageTransferError::StorageFull { capacity });
+    }
+    let Some(mut item) = inventory.remove_backpack_at(backpack_index) else {
+        return Err(StorageTransferError::ItemNotFound);
+    };
+    let final_id = next_unique_storage_id(storage, item.id());
+    item.set_id(final_id);
+    storage.push(item);
+    Ok(final_id)
+}
+
+fn withdraw_item_to_backpack(
+    storage: &mut Vec<BackpackItem>,
+    inventory: &mut InventoryState,
+    slot_index: usize,
+) -> Result<u64, StorageTransferError> {
+    if slot_index >= storage.len() {
+        return Err(StorageTransferError::ItemNotFound);
+    }
+    if inventory.is_full() {
+        inventory.set_toast("BACKPACK FULL", true);
+        return Err(StorageTransferError::BackpackFull {
+            capacity: inventory.capacity(),
+        });
+    }
+    let mut item = storage.remove(slot_index);
+    let final_id = if inventory_id_occupied(inventory, item.id()) {
+        loop {
+            let fresh = inventory.alloc_id();
+            if !inventory_id_occupied(inventory, fresh) {
+                break fresh;
+            }
+        }
+    } else {
+        let kept = item.id();
+        if kept >= inventory.next_item_id {
+            inventory.next_item_id = kept.saturating_add(1);
+        }
+        kept
+    };
+    item.set_id(final_id);
+    inventory.backpack.push(item);
+    inventory.clamp_backpack_cursor();
+    inventory.bump_revision();
+    Ok(final_id)
+}
+
+fn build_storage_item_cards(items: &[BackpackItem]) -> Vec<InventoryItemCardView> {
+    items
+        .iter()
+        .map(|item| match item {
+            BackpackItem::Weapon { id, slot, mark } => {
+                weapon_card_view(*id, slot, *mark, false, false, None)
+            }
+            BackpackItem::Gear(gear) => gear_card_view(gear, false, None),
+        })
+        .collect()
+}
+
+/// Sanctuary Bank Vault storage (`6` base slots scaling up to `24` slots across Bank SDU tiers
+/// `0..=6`; **UNVERIFIED** host storage model).
+///
+/// Preserves complete [`LoadoutSlot`] / [`GearItem`] payloads and [`ItemMark`] (`Favorite`/`Junk`)
+/// state across transfers with strict capacity guards and zero item duplication or loss on error.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BankVault {
+    sdu_tier: u8,
+    capacity: usize,
+    items: Vec<BackpackItem>,
+    selected_index: usize,
+    revision: u64,
+}
+
+impl Default for BankVault {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BankVault {
+    /// Computes Bank Vault slot capacity for Black Market Bank SDU `tier` (`0..=6` -> `6..=24`;
+    /// **UNVERIFIED**).
+    pub const fn capacity_for_sdu_tier(tier: u8) -> usize {
+        let clamped = if tier > BANK_MAX_SDU_TIER {
+            BANK_MAX_SDU_TIER
+        } else {
+            tier
+        };
+        let cap = BANK_BASE_CAPACITY + (clamped as usize) * BANK_SLOTS_PER_SDU;
+        if cap > BANK_MAX_CAPACITY {
+            BANK_MAX_CAPACITY
+        } else {
+            cap
+        }
+    }
+
+    /// Creates an empty Sanctuary Bank Vault at SDU tier `0` (`6` slots).
+    pub fn new() -> Self {
+        Self::with_sdu_tier(0)
+    }
+
+    /// Creates an empty Sanctuary Bank Vault initialized at Bank SDU `tier` (`0..=6`).
+    pub fn with_sdu_tier(tier: u8) -> Self {
+        let clamped = tier.min(BANK_MAX_SDU_TIER);
+        Self {
+            sdu_tier: clamped,
+            capacity: Self::capacity_for_sdu_tier(clamped),
+            items: Vec::new(),
+            selected_index: 0,
+            revision: 1,
+        }
+    }
+
+    fn bump_revision(&mut self) {
+        self.revision = self.revision.saturating_add(1).max(1);
+    }
+
+    fn clamp_selection(&mut self) {
+        if self.items.is_empty() {
+            self.selected_index = 0;
+        } else if self.selected_index >= self.items.len() {
+            self.selected_index = self.items.len() - 1;
+        }
+    }
+
+    /// Current Black Market Bank SDU tier (`0..=6`).
+    pub const fn sdu_tier(&self) -> u8 {
+        self.sdu_tier
+    }
+
+    /// Maximum Black Market Bank SDU tier (`6`).
+    pub const fn max_sdu_tier(&self) -> u8 {
+        BANK_MAX_SDU_TIER
+    }
+
+    /// Current total vault slot capacity (`6..=24`).
+    pub const fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Number of items currently stored in the Bank Vault.
+    pub fn used(&self) -> usize {
+        self.items.len()
+    }
+
+    /// Remaining empty slots in the Bank Vault.
+    pub fn free_slots(&self) -> usize {
+        self.capacity.saturating_sub(self.items.len())
+    }
+
+    /// True when the Bank Vault contains no items.
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    /// True when the Bank Vault has reached its current slot capacity.
+    pub fn is_full(&self) -> bool {
+        self.items.len() >= self.capacity
+    }
+
+    /// Read-only slice of all items currently stored in the Bank Vault.
+    pub fn items(&self) -> &[BackpackItem] {
+        &self.items
+    }
+
+    /// Currently highlighted slot index inside the Bank Vault (`0` when empty).
+    pub const fn selected_index(&self) -> usize {
+        self.selected_index
+    }
+
+    /// Currently highlighted stored item, if any.
+    pub fn selected_item(&self) -> Option<&BackpackItem> {
+        self.items.get(self.selected_index)
+    }
+
+    /// Strictly monotonic revision counter bumped on every vault state mutation.
+    pub const fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Moves the Bank Vault selection cursor by `delta` (`-1` up, `+1` down), clamping at ends.
+    pub fn move_selection(&mut self, delta: isize) -> bool {
+        if self.items.is_empty() || delta == 0 {
+            return false;
+        }
+        let max_idx = self.items.len() - 1;
+        let next = (self.selected_index as isize)
+            .saturating_add(delta)
+            .clamp(0, max_idx as isize) as usize;
+        self.select_index(next)
+    }
+
+    /// Selects stored vault slot `idx`. Returns `true` only when selection changed.
+    pub fn select_index(&mut self, idx: usize) -> bool {
+        if idx >= self.items.len() || self.selected_index == idx {
+            return false;
+        }
+        self.selected_index = idx;
+        self.bump_revision();
+        true
+    }
+
+    /// Purchases/applies one Black Market Bank SDU upgrade tier (`0..=6`), expanding capacity by
+    /// `+3` slots up to [`BANK_MAX_CAPACITY`] (`24`). Returns slots gained (`0` if already maxed).
+    pub fn upgrade_sdu(&mut self) -> usize {
+        if self.sdu_tier >= BANK_MAX_SDU_TIER {
+            return 0;
+        }
+        let before = self.capacity;
+        self.sdu_tier = self.sdu_tier.saturating_add(1).min(BANK_MAX_SDU_TIER);
+        self.capacity = Self::capacity_for_sdu_tier(self.sdu_tier).max(before);
+        let gained = self.capacity.saturating_sub(before);
+        if gained > 0 {
+            self.bump_revision();
+        }
+        gained
+    }
+
+    /// Explicitly sets the Bank SDU tier (`0..=6`), updating capacity to `6 + tier * 3` without
+    /// discarding any already stored items. Returns the resulting capacity.
+    pub fn set_sdu_tier(&mut self, tier: u8) -> usize {
+        let clamped = tier.min(BANK_MAX_SDU_TIER);
+        let next_cap = Self::capacity_for_sdu_tier(clamped);
+        if self.sdu_tier != clamped || self.capacity != next_cap {
+            self.sdu_tier = clamped;
+            self.capacity = next_cap;
+            self.bump_revision();
+        }
+        self.capacity
+    }
+
+    /// Expands Bank Vault capacity directly by `delta` slots, clamped at [`BANK_MAX_CAPACITY`]
+    /// (`24`), and synchronizes `sdu_tier`. Returns slots gained (`0` if already at max).
+    pub fn upgrade_capacity(&mut self, delta: usize) -> usize {
+        let before = self.capacity;
+        self.capacity = self.capacity.saturating_add(delta).min(BANK_MAX_CAPACITY);
+        let gained = self.capacity.saturating_sub(before);
+        if gained > 0 {
+            let derived_tier = self
+                .capacity
+                .saturating_sub(BANK_BASE_CAPACITY)
+                / BANK_SLOTS_PER_SDU;
+            self.sdu_tier = derived_tier.min(usize::from(BANK_MAX_SDU_TIER)) as u8;
+            self.bump_revision();
+        }
+        gained
+    }
+
+    /// Atomically moves `inventory.backpack[backpack_index]` into the Bank Vault, preserving its
+    /// full weapon/gear struct and `Favorite`/`Junk` mark. Fails cleanly with zero duplication or
+    /// loss if the Bank Vault is full or `backpack_index` is invalid (`UNVERIFIED`).
+    pub fn deposit_from_backpack(
+        &mut self,
+        inventory: &mut InventoryState,
+        backpack_index: usize,
+    ) -> Result<u64, StorageTransferError> {
+        let id = deposit_item_from_backpack(
+            &mut self.items,
+            self.capacity,
+            "BANK FULL",
+            inventory,
+            backpack_index,
+        )?;
+        self.clamp_selection();
+        self.bump_revision();
+        Ok(id)
+    }
+
+    /// Atomically moves the backpack item matching `item_id` into the Bank Vault (`UNVERIFIED`).
+    pub fn deposit_from_backpack_by_id(
+        &mut self,
+        inventory: &mut InventoryState,
+        item_id: u64,
+    ) -> Result<u64, StorageTransferError> {
+        let bp_idx = inventory
+            .backpack
+            .iter()
+            .position(|item| item.id() == item_id)
+            .ok_or(StorageTransferError::ItemNotFound)?;
+        self.deposit_from_backpack(inventory, bp_idx)
+    }
+
+    /// Atomically moves `self.items[slot_index]` from the Bank Vault back into `inventory.backpack`,
+    /// preserving its full weapon/gear struct and `Favorite`/`Junk` mark. Fails cleanly with zero
+    /// duplication or loss if `inventory` is full or `slot_index` is invalid (`UNVERIFIED`).
+    pub fn withdraw_to_backpack(
+        &mut self,
+        inventory: &mut InventoryState,
+        slot_index: usize,
+    ) -> Result<u64, StorageTransferError> {
+        let id = withdraw_item_to_backpack(&mut self.items, inventory, slot_index)?;
+        self.clamp_selection();
+        self.bump_revision();
+        Ok(id)
+    }
+
+    /// Atomically withdraws the stored Bank Vault item matching `item_id` into `inventory.backpack`
+    /// (`UNVERIFIED`).
+    pub fn withdraw_to_backpack_by_id(
+        &mut self,
+        inventory: &mut InventoryState,
+        item_id: u64,
+    ) -> Result<u64, StorageTransferError> {
+        let slot_index = self
+            .items
+            .iter()
+            .position(|item| item.id() == item_id)
+            .ok_or(StorageTransferError::ItemNotFound)?;
+        self.withdraw_to_backpack(inventory, slot_index)
+    }
+
+    /// Projects stored Bank Vault items into plain-data [`InventoryItemCardView`] cards for UI
+    /// rendering (`UNVERIFIED`).
+    pub fn build_item_cards(&self) -> Vec<InventoryItemCardView> {
+        build_storage_item_cards(&self.items)
+    }
+}
+
+/// Claptrap's Secret Stash (`4` fixed cross-character transfer slots; **UNVERIFIED** host storage
+/// model).
+///
+/// Transfers full [`BackpackItem`] weapons and gear (including [`ItemMark`] `Favorite`/`Junk` flags)
+/// between different Vault Hunter [`InventoryState`]s while guaranteeing unique monotonic IDs and
+/// zero item duplication or loss on failed transfers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SecretStash {
+    items: Vec<BackpackItem>,
+    selected_index: usize,
+    revision: u64,
+}
+
+impl Default for SecretStash {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SecretStash {
+    /// Creates an empty 4-slot Claptrap's Secret Stash.
+    pub fn new() -> Self {
+        Self {
+            items: Vec::new(),
+            selected_index: 0,
+            revision: 1,
+        }
+    }
+
+    fn bump_revision(&mut self) {
+        self.revision = self.revision.saturating_add(1).max(1);
+    }
+
+    fn clamp_selection(&mut self) {
+        if self.items.is_empty() {
+            self.selected_index = 0;
+        } else if self.selected_index >= self.items.len() {
+            self.selected_index = self.items.len() - 1;
+        }
+    }
+
+    /// Fixed slot capacity of Claptrap's Secret Stash (`4`).
+    pub const fn capacity(&self) -> usize {
+        SECRET_STASH_CAPACITY
+    }
+
+    /// Number of items currently stored in the Secret Stash (`0..=4`).
+    pub fn used(&self) -> usize {
+        self.items.len()
+    }
+
+    /// Remaining free slots in the Secret Stash (`0..=4`).
+    pub fn free_slots(&self) -> usize {
+        SECRET_STASH_CAPACITY.saturating_sub(self.items.len())
+    }
+
+    /// True when the Secret Stash contains no items.
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    /// True when all `4` cross-character slots are occupied.
+    pub fn is_full(&self) -> bool {
+        self.items.len() >= SECRET_STASH_CAPACITY
+    }
+
+    /// Read-only slice of all items stored in the Secret Stash.
+    pub fn items(&self) -> &[BackpackItem] {
+        &self.items
+    }
+
+    /// Currently highlighted slot index inside the Secret Stash (`0` when empty).
+    pub const fn selected_index(&self) -> usize {
+        self.selected_index
+    }
+
+    /// Currently highlighted stored item, if any.
+    pub fn selected_item(&self) -> Option<&BackpackItem> {
+        self.items.get(self.selected_index)
+    }
+
+    /// Strictly monotonic revision counter bumped on every Secret Stash mutation.
+    pub const fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Moves the Secret Stash selection cursor by `delta` (`-1` up, `+1` down), clamping at ends.
+    pub fn move_selection(&mut self, delta: isize) -> bool {
+        if self.items.is_empty() || delta == 0 {
+            return false;
+        }
+        let max_idx = self.items.len() - 1;
+        let next = (self.selected_index as isize)
+            .saturating_add(delta)
+            .clamp(0, max_idx as isize) as usize;
+        self.select_index(next)
+    }
+
+    /// Selects Secret Stash slot `idx`. Returns `true` only when selection changed.
+    pub fn select_index(&mut self, idx: usize) -> bool {
+        if idx >= self.items.len() || self.selected_index == idx {
+            return false;
+        }
+        self.selected_index = idx;
+        self.bump_revision();
+        true
+    }
+
+    /// Atomically moves `inventory.backpack[backpack_index]` into Claptrap's Secret Stash,
+    /// preserving its weapon/gear struct and `Favorite`/`Junk` mark. Fails cleanly with zero
+    /// duplication or loss if all `4` slots are full or `backpack_index` is invalid (`UNVERIFIED`).
+    pub fn deposit_from_backpack(
+        &mut self,
+        inventory: &mut InventoryState,
+        backpack_index: usize,
+    ) -> Result<u64, StorageTransferError> {
+        let id = deposit_item_from_backpack(
+            &mut self.items,
+            SECRET_STASH_CAPACITY,
+            "SECRET STASH FULL",
+            inventory,
+            backpack_index,
+        )?;
+        self.clamp_selection();
+        self.bump_revision();
+        Ok(id)
+    }
+
+    /// Atomically moves the backpack item matching `item_id` into Claptrap's Secret Stash
+    /// (`UNVERIFIED`).
+    pub fn deposit_from_backpack_by_id(
+        &mut self,
+        inventory: &mut InventoryState,
+        item_id: u64,
+    ) -> Result<u64, StorageTransferError> {
+        let bp_idx = inventory
+            .backpack
+            .iter()
+            .position(|item| item.id() == item_id)
+            .ok_or(StorageTransferError::ItemNotFound)?;
+        self.deposit_from_backpack(inventory, bp_idx)
+    }
+
+    /// Atomically moves `self.items[slot_index]` from Claptrap's Secret Stash into `inventory.backpack`
+    /// (safe across different Vault Hunter inventories, preventing ID collisions while preserving
+    /// weapon/gear payloads and `Favorite`/`Junk` marks; `UNVERIFIED`).
+    pub fn withdraw_to_backpack(
+        &mut self,
+        inventory: &mut InventoryState,
+        slot_index: usize,
+    ) -> Result<u64, StorageTransferError> {
+        let id = withdraw_item_to_backpack(&mut self.items, inventory, slot_index)?;
+        self.clamp_selection();
+        self.bump_revision();
+        Ok(id)
+    }
+
+    /// Atomically withdraws the Secret Stash item matching `item_id` into `inventory.backpack`
+    /// (`UNVERIFIED`).
+    pub fn withdraw_to_backpack_by_id(
+        &mut self,
+        inventory: &mut InventoryState,
+        item_id: u64,
+    ) -> Result<u64, StorageTransferError> {
+        let slot_index = self
+            .items
+            .iter()
+            .position(|item| item.id() == item_id)
+            .ok_or(StorageTransferError::ItemNotFound)?;
+        self.withdraw_to_backpack(inventory, slot_index)
+    }
+
+    /// Projects stored Secret Stash items into plain-data [`InventoryItemCardView`] cards for UI
+    /// rendering (`UNVERIFIED`).
+    pub fn build_item_cards(&self) -> Vec<InventoryItemCardView> {
+        build_storage_item_cards(&self.items)
     }
 }
 

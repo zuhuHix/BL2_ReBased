@@ -15,6 +15,9 @@ const _: fn() = || {
     is_send::<BackpackItem>();
     is_send::<DroppedInventoryItem>();
     is_send::<InventoryActionOutcome>();
+    is_send::<BankVault>();
+    is_send::<SecretStash>();
+    is_send::<StorageTransferError>();
 };
 
 fn synth_weapon(
@@ -1395,4 +1398,323 @@ fn with_campaign_profile_and_apply_rolled_gear_for_profile_honor_all_four_maps()
     sanc_legacy.apply_rolled_gear(full_rolled);
     assert_eq!(sanc_from_profile.equipped_gear, sanc_legacy.equipped_gear);
     assert_eq!(sanc_from_profile.backpack, sanc_legacy.backpack);
+}
+
+#[test]
+fn sanctuary_bank_vault_sdu_scaling_roundtrip_marks_and_zero_loss_guards() {
+    let mut vault = BankVault::new();
+    assert_eq!(vault.sdu_tier(), 0);
+    assert_eq!(vault.capacity(), BANK_BASE_CAPACITY);
+    assert_eq!(vault.capacity(), 6);
+    assert_eq!(vault.used(), 0);
+    assert_eq!(vault.free_slots(), 6);
+    assert!(vault.is_empty());
+    assert!(!vault.is_full());
+
+    // Seed backpack with 7 items (weapons + gear with Favorite/Junk marks).
+    let mut inv = InventoryState::new();
+    let mut fav_weapon = synth_weapon(
+        "Vault Rifle",
+        "Dahl",
+        WeaponFamily::AssaultRifle,
+        "Epic",
+        12,
+        410,
+        64.0,
+        None,
+        0.14,
+        2.3,
+        32,
+    );
+    fav_weapon.card_element = Some("shock".to_string());
+    let fav_id = inv.add_weapon_to_backpack(fav_weapon).unwrap();
+    inv.backpack
+        .iter_mut()
+        .find(|i| i.id() == fav_id)
+        .unwrap()
+        .set_mark(ItemMark::Favorite);
+
+    let mut junk_gear = synth_gear(
+        0,
+        GearSlotKind::Shield,
+        "Vault Shield",
+        "Pangolin",
+        "Rare",
+        11,
+        280,
+    );
+    junk_gear.mark = ItemMark::Junk;
+    let junk_id = inv.add_gear_to_backpack(junk_gear).unwrap();
+
+    let mut extra_ids = Vec::new();
+    for i in 0..5 {
+        let id = inv
+            .add_weapon_to_backpack(synth_weapon(
+                &format!("VaultGun{i}"),
+                "Vladof",
+                WeaponFamily::Pistol,
+                "Uncommon",
+                10,
+                120 + i * 15,
+                32.0,
+                None,
+                0.2,
+                1.9,
+                14,
+            ))
+            .unwrap();
+        extra_ids.push(id);
+    }
+    assert_eq!(inv.used(), 7);
+
+    // Deposit 6 items into the 6-slot Bank Vault -> vault becomes full, backpack drops to 1.
+    let stored_fav = vault.deposit_from_backpack_by_id(&mut inv, fav_id).unwrap();
+    let stored_junk = vault.deposit_from_backpack_by_id(&mut inv, junk_id).unwrap();
+    for &id in &extra_ids[..4] {
+        assert!(vault.deposit_from_backpack_by_id(&mut inv, id).is_ok());
+    }
+    assert!(vault.is_full());
+    assert_eq!(vault.used(), 6);
+    assert_eq!(inv.used(), 1);
+    assert_eq!(vault.items()[0].mark(), ItemMark::Favorite);
+    assert_eq!(vault.items()[1].mark(), ItemMark::Junk);
+
+    // 7th deposit fails cleanly with StorageFull and leaves item untouched in backpack (zero loss/duplication).
+    let err = vault
+        .deposit_from_backpack_by_id(&mut inv, extra_ids[4])
+        .unwrap_err();
+    assert_eq!(err, StorageTransferError::StorageFull { capacity: 6 });
+    assert_eq!(vault.used(), 6);
+    assert_eq!(inv.used(), 1);
+    assert_eq!(inv.backpack[0].id(), extra_ids[4]);
+
+    // Invalid ID/index errors leave both containers untouched.
+    assert_eq!(
+        vault.deposit_from_backpack(&mut inv, 99),
+        Err(StorageTransferError::ItemNotFound)
+    );
+    assert_eq!(
+        vault.withdraw_to_backpack(&mut inv, 99),
+        Err(StorageTransferError::ItemNotFound)
+    );
+
+    // Upgrade Bank SDU tier 0 -> 1 (+3 slots -> 9) and deposit the 7th item cleanly!
+    assert_eq!(vault.upgrade_sdu(), 3);
+    assert_eq!(vault.sdu_tier(), 1);
+    assert_eq!(vault.capacity(), 9);
+    assert!(vault.deposit_from_backpack_by_id(&mut inv, extra_ids[4]).is_ok());
+    assert_eq!(vault.used(), 7);
+    assert_eq!(inv.used(), 0);
+
+    // Scale remaining Bank SDU tiers 2..=6 -> 12, 15, 18, 21, 24, then clamp cleanly at 24.
+    for (expected_tier, expected_cap) in [(2, 12), (3, 15), (4, 18), (5, 21), (6, 24)] {
+        assert_eq!(vault.upgrade_sdu(), BANK_SLOTS_PER_SDU);
+        assert_eq!(vault.sdu_tier(), expected_tier);
+        assert_eq!(vault.capacity(), expected_cap);
+    }
+    assert_eq!(vault.capacity(), BANK_MAX_CAPACITY);
+    assert_eq!(vault.upgrade_sdu(), 0, "tier 6 / 24 slots must clamp cleanly");
+
+    // Fill backpack to capacity -> withdraw fails with BackpackFull, zero loss in vault!
+    for i in 0..inv.capacity() {
+        let _ = inv
+            .add_weapon_to_backpack(synth_weapon(
+                &format!("Filler{i}"),
+                "Bandit",
+                WeaponFamily::Smg,
+                "Common",
+                8,
+                30,
+                14.0,
+                None,
+                0.15,
+                2.5,
+                30,
+            ))
+            .unwrap();
+    }
+    assert!(inv.is_full());
+    let vault_used_before = vault.used();
+    let full_err = vault
+        .withdraw_to_backpack_by_id(&mut inv, stored_fav)
+        .unwrap_err();
+    assert_eq!(
+        full_err,
+        StorageTransferError::BackpackFull {
+            capacity: inv.capacity()
+        }
+    );
+    assert_eq!(vault.used(), vault_used_before);
+    assert!(vault.items().iter().any(|i| i.id() == stored_fav));
+
+    // Free two backpack slots and withdraw Favorite weapon + Junk shield -> verify full preservation!
+    let _ = inv.remove_backpack_at(0);
+    let _ = inv.remove_backpack_at(0);
+    let back_fav_id = vault.withdraw_to_backpack_by_id(&mut inv, stored_fav).unwrap();
+    let back_junk_id = vault.withdraw_to_backpack_by_id(&mut inv, stored_junk).unwrap();
+    assert_eq!(vault.used(), 5);
+
+    let withdrawn_weapon = inv
+        .backpack
+        .iter()
+        .find(|i| i.id() == back_fav_id)
+        .expect("withdrawn favorite weapon");
+    assert_eq!(withdrawn_weapon.title(), "Dahl Vault Rifle");
+    assert_eq!(withdrawn_weapon.mark(), ItemMark::Favorite);
+    assert_eq!(withdrawn_weapon.monetary_value(), 410);
+    assert_eq!(withdrawn_weapon.level(), 12);
+
+    let withdrawn_gear = inv
+        .backpack
+        .iter()
+        .find(|i| i.id() == back_junk_id)
+        .expect("withdrawn junk shield");
+    assert_eq!(withdrawn_gear.title(), "Vault Shield");
+    assert_eq!(withdrawn_gear.mark(), ItemMark::Junk);
+    assert_eq!(withdrawn_gear.gear_slot(), Some(GearSlotKind::Shield));
+    assert_eq!(withdrawn_gear.monetary_value(), 280);
+
+    // Cards projection works cleanly for UI rendering.
+    let cards = vault.build_item_cards();
+    assert_eq!(cards.len(), vault.used());
+}
+
+#[test]
+fn claptrap_secret_stash_four_slots_cross_character_transfer_and_zero_loss() {
+    let mut stash = SecretStash::new();
+    assert_eq!(stash.capacity(), SECRET_STASH_CAPACITY);
+    assert_eq!(stash.capacity(), 4);
+    assert!(stash.is_empty());
+
+    // Character A prepares 5 items (weapons + gear with marks).
+    let mut char_a = InventoryState::new();
+    let mut a_ids = Vec::new();
+    for i in 0..4 {
+        let id = char_a
+            .add_weapon_to_backpack(synth_weapon(
+                &format!("TwinkGun{i}"),
+                "Jakobs",
+                WeaponFamily::Shotgun,
+                "Rare",
+                15,
+                500 + i * 50,
+                95.0,
+                Some(6.0),
+                0.7,
+                2.4,
+                4,
+            ))
+            .unwrap();
+        if i == 0 {
+            char_a
+                .backpack
+                .iter_mut()
+                .find(|item| item.id() == id)
+                .unwrap()
+                .set_mark(ItemMark::Favorite);
+        }
+        a_ids.push(id);
+    }
+    let fifth_gear_id = char_a
+        .add_gear_to_backpack(synth_gear(
+            0,
+            GearSlotKind::Relic,
+            "Overflow Relic",
+            "Eridian",
+            "Epic",
+            15,
+            600,
+        ))
+        .unwrap();
+
+    // Deposit 4 items to fill Claptrap's 4-slot Secret Stash.
+    let mut stashed_ids = Vec::new();
+    for &id in &a_ids {
+        let sid = stash.deposit_from_backpack_by_id(&mut char_a, id).unwrap();
+        stashed_ids.push(sid);
+    }
+    assert!(stash.is_full());
+    assert_eq!(stash.used(), 4);
+    assert_eq!(stash.free_slots(), 0);
+    assert_eq!(char_a.used(), 1);
+
+    // 5th deposit is refused with StorageFull { capacity: 4 } without losing or duplicating the relic.
+    let overflow_err = stash
+        .deposit_from_backpack_by_id(&mut char_a, fifth_gear_id)
+        .unwrap_err();
+    assert_eq!(overflow_err, StorageTransferError::StorageFull { capacity: 4 });
+    assert_eq!(stash.used(), 4);
+    assert_eq!(char_a.used(), 1);
+    assert_eq!(char_a.backpack[0].id(), fifth_gear_id);
+
+    // Character B starts with overlapping monotonic IDs (`100..104`) already in their backpack!
+    let mut char_b = InventoryState::new();
+    for i in 0..4 {
+        let _ = char_b
+            .add_weapon_to_backpack(synth_weapon(
+                &format!("CharBGun{i}"),
+                "Maliwan",
+                WeaponFamily::Smg,
+                "Uncommon",
+                9,
+                120,
+                28.0,
+                None,
+                0.12,
+                2.1,
+                24,
+            ))
+            .unwrap();
+    }
+    assert_eq!(char_b.used(), 4);
+
+    // Withdraw all 4 items from Secret Stash into Character B -> zero ID collisions, marks preserved!
+    for sid in stashed_ids {
+        let transferred_id = stash.withdraw_to_backpack_by_id(&mut char_b, sid).unwrap();
+        assert!(char_b.backpack.iter().any(|item| item.id() == transferred_id));
+    }
+    assert!(stash.is_empty());
+    assert_eq!(char_b.used(), 8);
+
+    // Verify all 8 IDs in Character B's backpack are strictly unique and Favorite mark survived!
+    let mut unique_ids = std::collections::BTreeSet::new();
+    for item in &char_b.backpack {
+        assert!(unique_ids.insert(item.id()), "duplicate ID {} after cross-char transfer", item.id());
+    }
+    let fav_shotgun = char_b
+        .backpack
+        .iter()
+        .find(|item| item.title() == "Jakobs TwinkGun0")
+        .expect("transferred favorite shotgun");
+    assert_eq!(fav_shotgun.mark(), ItemMark::Favorite);
+    assert_eq!(fav_shotgun.level(), 15);
+    assert_eq!(fav_shotgun.monetary_value(), 500);
+
+    // Deposit 1 item back into stash, fill Character B's backpack, confirm BackpackFull leaves stash intact.
+    let back_sid = stash.deposit_from_backpack(&mut char_b, 0).unwrap();
+    assert_eq!(stash.used(), 1);
+    while !char_b.is_full() {
+        let _ = char_b
+            .add_weapon_to_backpack(synth_weapon(
+                "Pad",
+                "Tediore",
+                WeaponFamily::Pistol,
+                "Common",
+                5,
+                20,
+                10.0,
+                None,
+                0.2,
+                1.5,
+                10,
+            ))
+            .unwrap();
+    }
+    assert_eq!(
+        stash.withdraw_to_backpack_by_id(&mut char_b, back_sid),
+        Err(StorageTransferError::BackpackFull {
+            capacity: char_b.capacity()
+        })
+    );
+    assert_eq!(stash.used(), 1);
 }
