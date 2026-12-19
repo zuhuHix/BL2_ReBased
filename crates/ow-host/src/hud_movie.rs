@@ -5296,6 +5296,26 @@ impl Bl2HudDriver {
                                 )?;
                                 let text_w = self.get_number(player, &format!("{inner}.text.textWidth"))?;
                                 if text_w.is_finite() && text_w > 0.0 {
+                                    // Widen the right-anchored textfield before drawing so
+                                    // long `ObjectiveComplete` fanfare strings never clip or
+                                    // wrap mid-word under the minimap (`UNVERIFIED` live).
+                                    let cur_w = self.get_number(player, &format!("{inner}.text._width"))?;
+                                    if cur_w.is_finite() && cur_w > 0.0 && cur_w < text_w + 4.0 {
+                                        let target_w = text_w + 8.0;
+                                        let cur_x = self.get_number(player, &format!("{inner}.text._x"))?;
+                                        if cur_x.is_finite() {
+                                            self.set_number(
+                                                player,
+                                                &format!("{inner}.text._x"),
+                                                cur_x - (target_w - cur_w),
+                                            )?;
+                                        }
+                                        self.set_number(
+                                            player,
+                                            &format!("{inner}.text._width"),
+                                            target_w,
+                                        )?;
+                                    }
                                     self.set_number(
                                         player,
                                         &format!("{inner}.textbkgd._width"),
