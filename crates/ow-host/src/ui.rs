@@ -783,44 +783,63 @@ impl Hud3dWarp {
 
     /// Default Borderlands 2 gameplay HUD perspective warp (**UNVERIFIED** live; exact homography
     /// math from `docs/verification/HUD_PARITY.md`, `docs/verification/HUD_MINIMAP.md`, &
-    /// `tools/hud_overlay/hud_warp.js`, top-right cluster rects measured from `UI_HUD/HUD.swf`
-    /// post-`1.095x` stage layout):
-    /// - Bottom-left cluster (Health / Shield / Action Skill): `+25.0 deg`, origin `x = 120.0`,
-    ///   stage rect `[0.0, 618.0, 440.0, 720.0]`.
-    /// - Bottom-right cluster (Ammo / Grenades): `-25.0 deg`, origin `x = 1160.0`,
-    ///   stage rect `[840.0, 618.0, 1280.0, 720.0]`.
-    /// - Top-right minimap & ECHO caller (`minimapEcho`): `-20.0 deg`, origin `x = 1160.0`,
-    ///   stage rect `[900.0, 0.0, 1280.0, 140.0]`.
-    /// - Top-right mission tracker & fanfare (`MissionNotifications`): `-25.0 deg`, origin `x = 1160.0`,
-    ///   stage rect `[720.0, 140.0, 1280.0, 420.0]`.
+    /// `tools/hud_overlay/hud_warp.js`, 5 non-overlapping cluster rects measured from
+    /// `UI_HUD/HUD.swf` post-`1.095x` stage layout):
+    /// - Region 0 — Bottom-left main (`p1.health` / `p1.shield`): `+25.0 deg`, origin `x = 120.0`,
+    ///   stage rect `[0.0, 618.0, 390.0, 720.0]` (clears `p1.levelClassMod` `411.0` & `p1.xpbar`
+    ///   `419.3` by `21-29 px`).
+    /// - Region 1 — Bottom-right (`p1.bullets` / `p1.grenades`): `-25.0 deg`, origin `x = 1160.0`,
+    ///   stage rect `[890.0, 618.0, 1280.0, 720.0]` (mirror-symmetric; clears `p1.xpbar` `858.4`
+    ///   by `31.6 px`).
+    /// - Region 2 — Top-right upper (`minimapEcho` + `echo`): `-22.0 deg`, origin `x = 1160.0`,
+    ///   stage rect `[930.0, 0.0, 1280.0, 132.0]` (clears `p1.bossModule` `903.7` &
+    ///   `p1.WorldDiscovery` `893.3`).
+    /// - Region 3 — Top-right lower (`minimapEcho` bottom + `MissionNotifications` `Mod1..6`,
+    ///   ECHO on/off, `Complete 1.4x`): `-22.0 deg`, origin `x = 1160.0`, stage rect
+    ///   `[720.0, 132.0, 1280.0, 396.0]` (identical `-22 deg` plane to Region 2 -> zero horizontal
+    ///   seam at `y = 132`; clears `p1.reload` icon `x <= 709.6` & text `y >= 397.6`).
+    /// - Region 4 — Bottom-left upper (`p1.character` Action Skill icon + `flaskBuff`):
+    ///   `+25.0 deg`, origin `x = 120.0`, stage rect `[0.0, 560.0, 180.0, 618.0]` (identical
+    ///   `+25 deg` plane to Region 0 -> zero horizontal seam at `y = 618`; clears subtitles
+    ///   `x >= 230` & `p1.init` `x >= 297.7`).
     ///
-    /// Bottom clusters start at `y0 = 618.0` (raised from `572.0`; **UNVERIFIED**) so expanded
-    /// 2-3 line top-down BL2 subtitles (`x = 230..1050, y = 532..615`) and `p1.init` (`BOOT SEQUENCE
-    /// INITIATED` / `WEAPON DISPLAY MODULE`, `y ~ 445..508`) composite 100% flat and un-sheared
-    /// alongside the center crosshair, XP bar (`y = 661..670`), top-center enemy target bar
-    /// (`p1.ring`), and boss bar (`p1.bossModule`), while `p1.health` (`y = 650`), `p1.shield`
-    /// (`y >= 618`), and `p1.bullets` (`y >= 640`) keep their full 3D warp.
+    /// Keeps `BL_main` at index `0` (`stage_rect[1] == 618.0`) so expanded 2-3 line top-down BL2
+    /// subtitles (`x = 230..1050, y = 532..615`), `p1.init` (`y ~ 445..508`), center crosshair,
+    /// `p1.xpbar` (`x = 419.3..858.4`), `p1.levelClassMod` (`x = 411.0..779.8`), `p1.ring`,
+    /// `p1.bossModule`, `p1.WorldDiscovery`, and `p1.reload` composite 100% flat and un-sheared.
     pub fn default_bl2_gameplay() -> Self {
         Self::from_regions(&[
+            // 0: Bottom-left main (health / shield): clears levelClassMod (411.0) & xpbar (419.3) by 21-29 px.
             HudWarpRegion {
                 angle_deg: 25.0,
                 origin_x_stage: 120.0,
-                stage_rect: [0.0, 618.0, 440.0, 720.0],
+                stage_rect: [0.0, 618.0, 390.0, 720.0],
             },
+            // 1: Bottom-right (bullets / grenades): mirror-symmetric; clears xpbar (858.4) by 31.6 px.
             HudWarpRegion {
                 angle_deg: -25.0,
                 origin_x_stage: 1160.0,
-                stage_rect: [840.0, 618.0, 1280.0, 720.0],
+                stage_rect: [890.0, 618.0, 1280.0, 720.0],
             },
+            // 2: Top-right upper (minimapEcho + echo): clears bossModule (903.7) & WorldDiscovery (893.3).
             HudWarpRegion {
-                angle_deg: -20.0,
+                angle_deg: -22.0,
                 origin_x_stage: 1160.0,
-                stage_rect: [900.0, 0.0, 1280.0, 140.0],
+                stage_rect: [930.0, 0.0, 1280.0, 132.0],
             },
+            // 3: Top-right lower (minimapEcho bottom + MissionNotifications Mod1..6, ECHO on/off, Complete 1.4x):
+            //    identical -22 deg plane to region 2 -> ZERO horizontal seam at y=132; clears reload icon (x<=709.6) & text (y>=397.6).
             HudWarpRegion {
-                angle_deg: -25.0,
+                angle_deg: -22.0,
                 origin_x_stage: 1160.0,
-                stage_rect: [720.0, 140.0, 1280.0, 420.0],
+                stage_rect: [720.0, 132.0, 1280.0, 396.0],
+            },
+            // 4: Bottom-left upper (p1.character Siren icon + flaskBuff): identical +25 deg plane to region 0 ->
+            //    ZERO horizontal seam at y=618; clears subtitles (x>=230) & p1.init (x>=297.7).
+            HudWarpRegion {
+                angle_deg: 25.0,
+                origin_x_stage: 120.0,
+                stage_rect: [0.0, 560.0, 180.0, 618.0],
             },
         ])
     }
@@ -3871,6 +3890,31 @@ fn premul_srgb_to_linear(tex: vec4<f32>) -> vec4<f32> {
     return vec4<f32>(lin_base + lin_extra, alpha);
 }
 
+fn same_plane(a: HudWarpRegionUniform, b: HudWarpRegionUniform) -> bool {
+    let eps = vec3<f32>(1e-5);
+    return all(abs(a.back_row0.xyz - b.back_row0.xyz) < eps)
+        && all(abs(a.back_row1.xyz - b.back_row1.xyz) < eps)
+        && all(abs(a.back_row2.xyz - b.back_row2.xyz) < eps);
+}
+
+fn in_same_plane_sibling(k: u32, pt: vec2<f32>, count: u32) -> bool {
+    let reg_k = hud_warp.regions[k];
+    for (var j: u32 = 0u; j < count; j = j + 1u) {
+        if (j == k) {
+            continue;
+        }
+        let reg_j = hud_warp.regions[j];
+        if (!same_plane(reg_k, reg_j)) {
+            continue;
+        }
+        let r = reg_j.src_uv_rect;
+        if (pt.x >= r.x && pt.x < r.z && pt.y >= r.y && pt.y < r.w) {
+            return true;
+        }
+    }
+    return false;
+}
+
 fn eval_hud_warp_sample(uv: vec2<f32>, texel: vec2<f32>, pixel_uv: vec2<f32>) -> vec4<f32> {
     let count = min(hud_warp.counts.x, MAX_HUD_WARP_REGIONS);
     var in_any_source = false;
@@ -3902,18 +3946,33 @@ fn eval_hud_warp_sample(uv: vec2<f32>, texel: vec2<f32>, pixel_uv: vec2<f32>) ->
             dot(reg.back_row1.xyz, p) / hz,
         );
         let rect = reg.src_uv_rect;
-        let dx = min(src_uv.x - rect.x, rect.z - src_uv.x);
-        let dy = min(src_uv.y - rect.y, rect.w - src_uv.y);
-        if (dx <= 0.0 || dy <= 0.0) {
+        if (src_uv.x < rect.x || src_uv.x >= rect.z || src_uv.y < rect.y || src_uv.y >= rect.w) {
             continue;
         }
+        let has_top = in_same_plane_sibling(k, vec2<f32>(src_uv.x, rect.y - half_texel.y), count);
+        let has_bot = in_same_plane_sibling(k, vec2<f32>(src_uv.x, rect.w + half_texel.y), count);
+        let has_left = in_same_plane_sibling(k, vec2<f32>(rect.x - half_texel.x, src_uv.y), count);
+        let has_right = in_same_plane_sibling(k, vec2<f32>(rect.z + half_texel.x, src_uv.y), count);
+
+        let dx_l = select(src_uv.x - rect.x, 1.0, has_left);
+        let dx_r = select(rect.z - src_uv.x, 1.0, has_right);
+        let dy_t = select(src_uv.y - rect.y, 1.0, has_top);
+        let dy_b = select(rect.w - src_uv.y, 1.0, has_bot);
+        let dx = min(dx_l, dx_r);
+        let dy = min(dy_t, dy_b);
         let coverage = smoothstep(0.0, feather.x, dx) * smoothstep(0.0, feather.y, dy);
         if (coverage <= 0.0) {
             continue;
         }
         let mid_uv = (rect.xy + rect.zw) * 0.5;
-        let min_uv = min(rect.xy + half_texel, mid_uv);
-        let max_uv = max(rect.zw - half_texel, mid_uv);
+        let min_uv = vec2<f32>(
+            select(min(rect.x + half_texel.x, mid_uv.x), rect.x, has_left),
+            select(min(rect.y + half_texel.y, mid_uv.y), rect.y, has_top),
+        );
+        let max_uv = vec2<f32>(
+            select(max(rect.z - half_texel.x, mid_uv.x), rect.z, has_right),
+            select(max(rect.w - half_texel.y, mid_uv.y), rect.w, has_bot),
+        );
         let clamped_uv = clamp(src_uv, min_uv, max_uv);
         let w_sample = textureSampleLevel(ui_texture, ui_sampler, clamped_uv, 0.0) * coverage;
         out_color = w_sample + out_color * (1.0 - clamp(w_sample.a, 0.0, 1.0));
@@ -5829,35 +5888,46 @@ mod stage_layout_tests {
 
         let warp = Hud3dWarp::default_bl2_gameplay();
         assert!(warp.is_active());
-        assert_eq!(warp.regions().len(), 4);
+        assert_eq!(warp.regions().len(), 5);
         assert!((warp.scale() - 1.095).abs() < 1e-6);
 
         let left = &warp.regions()[0];
         let right = &warp.regions()[1];
-        let minimap = &warp.regions()[2];
-        let mission = &warp.regions()[3];
+        let tr_top = &warp.regions()[2];
+        let tr_mid = &warp.regions()[3];
+        let bl_skill = &warp.regions()[4];
         assert_eq!(left.region.angle_deg, 25.0);
         assert_eq!(left.region.origin_x_stage, 120.0);
-        assert_eq!(left.region.stage_rect, [0.0, 618.0, 440.0, 720.0]);
+        assert_eq!(left.region.stage_rect, [0.0, 618.0, 390.0, 720.0]);
         assert_eq!(right.region.angle_deg, -25.0);
         assert_eq!(right.region.origin_x_stage, 1160.0);
-        assert_eq!(right.region.stage_rect, [840.0, 618.0, 1280.0, 720.0]);
-        assert_eq!(minimap.region.angle_deg, -20.0);
-        assert_eq!(minimap.region.origin_x_stage, 1160.0);
-        assert_eq!(minimap.region.stage_rect, [900.0, 0.0, 1280.0, 140.0]);
-        assert_eq!(mission.region.angle_deg, -25.0);
-        assert_eq!(mission.region.origin_x_stage, 1160.0);
-        assert_eq!(mission.region.stage_rect, [720.0, 140.0, 1280.0, 420.0]);
+        assert_eq!(right.region.stage_rect, [890.0, 618.0, 1280.0, 720.0]);
+        assert_eq!(tr_top.region.angle_deg, -22.0);
+        assert_eq!(tr_top.region.origin_x_stage, 1160.0);
+        assert_eq!(tr_top.region.stage_rect, [930.0, 0.0, 1280.0, 132.0]);
+        assert_eq!(tr_mid.region.angle_deg, -22.0);
+        assert_eq!(tr_mid.region.origin_x_stage, 1160.0);
+        assert_eq!(tr_mid.region.stage_rect, [720.0, 132.0, 1280.0, 396.0]);
+        assert_eq!(bl_skill.region.angle_deg, 25.0);
+        assert_eq!(bl_skill.region.origin_x_stage, 120.0);
+        assert_eq!(bl_skill.region.stage_rect, [0.0, 560.0, 180.0, 618.0]);
 
-        // Center HUD landmarks (crosshair, XP bar, top-center enemy target bar, boss bar), the
-        // `p1.init` bootup center band (`y = 445..508`), AND the expanded top-down subtitle band
-        // (`x = 230..1050, y = 532..615`) must stay outside all warped source rects so they
-        // composite 100% unturned, un-sheared, and pixel-exact.
-        let unturned_stage_pts: [(f64, f64); 14] = [
+        // Center HUD landmarks (crosshair, XP bar, `p1.levelClassMod`, top-center enemy target bar,
+        // boss bar, `p1.WorldDiscovery`, `p1.reload`), the `p1.init` bootup center band
+        // (`y = 445..508`), AND the expanded top-down subtitle band (`x = 230..1050, y = 532..615`)
+        // must stay outside all warped source rects so they composite 100% unturned and un-sheared.
+        let unturned_stage_pts: [(f64, f64); 21] = [
             (640.0, 360.0),  // crosshair
-            (640.0, 690.0),  // XP bar
+            (640.0, 690.0),  // XP bar center
+            (411.0, 670.0),  // p1.levelClassMod left edge
+            (419.3, 665.0),  // p1.xpbar left edge
+            (858.4, 665.0),  // p1.xpbar right edge
             (640.0, 90.0),   // top-center target bar (p1.ring)
-            (640.0, 140.0),  // boss bar (p1.bossModule)
+            (640.0, 140.0),  // center below boss bar
+            (903.7, 30.0),   // p1.bossModule right edge
+            (893.3, 80.0),   // p1.WorldDiscovery right edge
+            (709.0, 390.0),  // p1.reload icon right edge
+            (900.0, 400.0),  // p1.reload text band
             (360.0, 445.0),  // p1.init left edge top
             (360.0, 500.0),  // p1.init left edge mid
             (360.0, 508.0),  // p1.init cyan bar bottom
@@ -5880,30 +5950,35 @@ mod stage_layout_tests {
             }
         }
 
-        // Top-right minimap (`-20 deg`) and mission tracker (`-25 deg`) must be warped cleanly.
+        // Top-right minimap (`tr_top`) and mission tracker (`tr_mid`) share the `-22 deg` plane,
+        // and `bl_skill` shares `+25 deg` with bottom-left `left`.
         assert!(
-            minimap.contains_src_uv(1150.0 / 1280.0, 80.0 / 720.0),
-            "minimap center must sit inside minimapEcho warp region"
+            tr_top.contains_src_uv(1150.0 / 1280.0, 80.0 / 720.0),
+            "minimap center must sit inside top-right upper warp region"
         );
         assert!(
-            mission.contains_src_uv(1100.0 / 1280.0, 200.0 / 720.0),
-            "mission tracker must sit inside MissionNotifications warp region"
+            tr_mid.contains_src_uv(1100.0 / 1280.0, 200.0 / 720.0),
+            "mission tracker must sit inside top-right lower warp region"
         );
-        let (_, mm_top_outer) = minimap.forward_uv(1240.0 / 1280.0, 20.0 / 720.0).unwrap();
-        let (_, mm_bot_outer) = minimap.forward_uv(1240.0 / 1280.0, 120.0 / 720.0).unwrap();
-        let (_, mm_top_inner) = minimap.forward_uv(940.0 / 1280.0, 20.0 / 720.0).unwrap();
-        let (_, mm_bot_inner) = minimap.forward_uv(940.0 / 1280.0, 120.0 / 720.0).unwrap();
+        assert!(
+            bl_skill.contains_src_uv(60.0 / 1280.0, 595.0 / 720.0),
+            "p1.character action skill icon must sit inside bottom-left upper warp region"
+        );
+        let (_, mm_top_outer) = tr_top.forward_uv(1240.0 / 1280.0, 20.0 / 720.0).unwrap();
+        let (_, mm_bot_outer) = tr_top.forward_uv(1240.0 / 1280.0, 120.0 / 720.0).unwrap();
+        let (_, mm_top_inner) = tr_top.forward_uv(940.0 / 1280.0, 20.0 / 720.0).unwrap();
+        let (_, mm_bot_inner) = tr_top.forward_uv(940.0 / 1280.0, 120.0 / 720.0).unwrap();
         assert!(
             (mm_bot_outer - mm_top_outer) > (mm_bot_inner - mm_top_inner) + 0.005,
-            "minimapEcho (-20 deg) must taper toward screen center"
+            "top-right upper (-22 deg) must taper toward screen center"
         );
-        let (_, ms_top_outer) = mission.forward_uv(1240.0 / 1280.0, 160.0 / 720.0).unwrap();
-        let (_, ms_bot_outer) = mission.forward_uv(1240.0 / 1280.0, 380.0 / 720.0).unwrap();
-        let (_, ms_top_inner) = mission.forward_uv(760.0 / 1280.0, 160.0 / 720.0).unwrap();
-        let (_, ms_bot_inner) = mission.forward_uv(760.0 / 1280.0, 380.0 / 720.0).unwrap();
+        let (_, ms_top_outer) = tr_mid.forward_uv(1240.0 / 1280.0, 160.0 / 720.0).unwrap();
+        let (_, ms_bot_outer) = tr_mid.forward_uv(1240.0 / 1280.0, 380.0 / 720.0).unwrap();
+        let (_, ms_top_inner) = tr_mid.forward_uv(760.0 / 1280.0, 160.0 / 720.0).unwrap();
+        let (_, ms_bot_inner) = tr_mid.forward_uv(760.0 / 1280.0, 380.0 / 720.0).unwrap();
         assert!(
             (ms_bot_outer - ms_top_outer) > (ms_bot_inner - ms_top_inner) + 0.01,
-            "MissionNotifications (-25 deg) must taper toward screen center"
+            "top-right lower (-22 deg) must taper toward screen center"
         );
 
         // Exact forward/inverse round-trip (< 1e-4, and < 1e-9 in f64) plus agreement with
@@ -5990,25 +6065,39 @@ mod stage_layout_tests {
     #[test]
     fn w5_3_hud_3d_warp_keeps_top_right_minimap_echo_and_mission_modules_seam_free() {
         let warp = Hud3dWarp::default_bl2_gameplay();
-        let minimap = &warp.regions()[2];
-        let mission = &warp.regions()[3];
+        let bl_main = &warp.regions()[0];
+        let tr_top = &warp.regions()[2];
+        let tr_mid = &warp.regions()[3];
+        let bl_skill = &warp.regions()[4];
 
-        // All `MissionNotifications` `Module1..4` bands (`y = 143..245`, `x = 760..1240`) —
-        // including points straddling the legacy `x = 1020` and `y = 225` seams — must fall
-        // strictly inside the single unbroken `-25 deg` mission plane.
-        let mission_ys = [143.0_f64, 167.0, 173.0, 191.0, 215.0, 224.0, 225.0, 226.0, 245.0];
-        let mission_xs = [760.0_f64, 920.0, 1019.0, 1020.0, 1021.0, 1160.0, 1240.0];
+        // L-shaped pairs `(tr_top, tr_mid)` and `(bl_main, bl_skill)` MUST share identical
+        // `fwd_uv` and `back_uv` homographies so internal shared edges (`y=132`, `y=618`) have
+        // 0.000 px geometric jump.
+        for i in 0..9 {
+            assert!(
+                (tr_top.fwd_uv[i] - tr_mid.fwd_uv[i]).abs() < 1e-12
+                    && (tr_top.back_uv[i] - tr_mid.back_uv[i]).abs() < 1e-12,
+                "tr_top and tr_mid must share identical -22 deg homography at entry {i}"
+            );
+            assert!(
+                (bl_main.fwd_uv[i] - bl_skill.fwd_uv[i]).abs() < 1e-12
+                    && (bl_main.back_uv[i] - bl_skill.back_uv[i]).abs() < 1e-12,
+                "bl_main and bl_skill must share identical +25 deg homography at entry {i}"
+            );
+        }
+
+        // All `MissionNotifications` `Mod1..6` (ECHO off, ECHO on +100.7 px, and `Complete 1.4x`,
+        // `x = 720..1278`, `y = 135..394`) — including points straddling legacy `x = 1020` and
+        // `y = 225` — must fall strictly inside `tr_mid` (`regions[3]`).
+        let mission_ys = [135.0_f64, 143.0, 167.0, 173.0, 191.0, 215.0, 224.0, 225.0, 226.0, 317.0, 394.0];
+        let mission_xs = [720.0_f64, 760.0, 920.0, 1019.0, 1020.0, 1021.0, 1160.0, 1278.0];
         for &sy in &mission_ys {
             for &sx in &mission_xs {
                 let u = sx / 1280.0;
                 let v = sy / 720.0;
                 assert!(
-                    mission.contains_src_uv(u, v),
-                    "mission module point ({sx}, {sy}) must sit inside -25 deg mission plane"
-                );
-                assert!(
-                    !minimap.contains_src_uv(u, v),
-                    "mission module point ({sx}, {sy}) must not fall into -20 deg minimap plane"
+                    tr_mid.contains_src_uv(u, v),
+                    "mission module point ({sx}, {sy}) must sit inside tr_mid -22 deg plane"
                 );
                 for (idx, reg) in warp.regions().iter().enumerate() {
                     assert_eq!(
@@ -6020,44 +6109,79 @@ mod stage_layout_tests {
             }
         }
 
-        // `minimapEcho` (minimap + ECHO caller popup at `y = 0..140`, `x = 900..1280`) must sit
-        // strictly inside the `-20 deg` minimap plane with no seam slicing at `x = 1020`.
-        let minimap_ys = [4.0_f64, 48.0, 80.0, 120.0, 139.0];
-        let minimap_xs = [900.0_f64, 960.0, 1019.0, 1020.0, 1021.0, 1160.0, 1279.5];
+        // All of `minimapEcho` (`minimap` + `echo` portrait/caller name, `x = 960..1270`,
+        // `y = 10..149`) sits strictly inside the unified `-22 deg` union `tr_top U tr_mid`
+        // (exactly one region owns every point, with zero gap at `y = 132.0`).
+        let minimap_ys = [10.0_f64, 48.0, 80.0, 131.5, 132.0, 132.5, 140.0, 149.0];
+        let minimap_xs = [960.0_f64, 1019.0, 1020.0, 1021.0, 1160.0, 1270.0];
         for &sy in &minimap_ys {
             for &sx in &minimap_xs {
                 let u = sx / 1280.0;
                 let v = sy / 720.0;
+                let in_top = tr_top.contains_src_uv(u, v);
+                let in_mid = tr_mid.contains_src_uv(u, v);
                 assert!(
-                    minimap.contains_src_uv(u, v),
-                    "minimapEcho point ({sx}, {sy}) must sit inside -20 deg minimap plane"
-                );
-                assert!(
-                    !mission.contains_src_uv(u, v),
-                    "minimapEcho point ({sx}, {sy}) must not spill into -25 deg mission plane"
+                    in_top ^ in_mid,
+                    "minimapEcho point ({sx}, {sy}) must belong to exactly one of tr_top/tr_mid"
                 );
             }
         }
 
-        // Continuity across the legacy seams (`x = 1020` in both top-right planes and `y = 225`
-        // inside `MissionNotifications`): adjacent 1 px samples project smoothly with no shear jump.
-        let (mu_l, mv_l) = minimap.forward_uv(1019.5 / 1280.0, 80.0 / 720.0).unwrap();
-        let (mu_r, mv_r) = minimap.forward_uv(1020.5 / 1280.0, 80.0 / 720.0).unwrap();
+        // `WorldDiscovery` (`x = 385..893, y = 24..125`), `bossModule` (`x = 315..904, y = 1..63`),
+        // and `reload` (`x = 667..709, y = 386..432`; `x = 706..1089, y = 398..458`) must stay
+        // completely unwarped (outside all 5 regions).
+        let flat_check_boxes: [(&str, [f64; 3], [f64; 3]); 4] = [
+            ("WorldDiscovery", [385.0, 640.0, 893.0], [24.0, 75.0, 125.0]),
+            ("bossModule", [315.0, 640.0, 904.0], [1.0, 32.0, 63.0]),
+            ("reload_icon", [667.0, 688.0, 709.0], [386.0, 410.0, 432.0]),
+            ("reload_text", [706.0, 900.0, 1089.0], [398.0, 428.0, 458.0]),
+        ];
+        for (name, xs, ys) in flat_check_boxes {
+            for &sy in &ys {
+                for &sx in &xs {
+                    let u = sx / 1280.0;
+                    let v = sy / 720.0;
+                    for (idx, reg) in warp.regions().iter().enumerate() {
+                        assert!(
+                            !reg.contains_src_uv(u, v),
+                            "{name} point ({sx}, {sy}) must stay flat (hit warp region {idx})"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Continuity across `x = 1020`, `y = 132` (`tr_top` -> `tr_mid`), `y = 225`, and `y = 618`
+        // (`bl_skill` -> `bl_main`): adjacent samples project smoothly with zero shear jump.
+        let (mu_l, mv_l) = tr_top.forward_uv(1019.5 / 1280.0, 80.0 / 720.0).unwrap();
+        let (mu_r, mv_r) = tr_top.forward_uv(1020.5 / 1280.0, 80.0 / 720.0).unwrap();
         assert!(
             (mu_r - mu_l).abs() < 0.003 && (mv_r - mv_l).abs() < 0.003,
-            "minimapEcho must be continuous across x=1020: ({mu_l}, {mv_l}) vs ({mu_r}, {mv_r})"
+            "tr_top must be continuous across x=1020: ({mu_l}, {mv_l}) vs ({mu_r}, {mv_r})"
         );
-        let (su_l, sv_l) = mission.forward_uv(1019.5 / 1280.0, 180.0 / 720.0).unwrap();
-        let (su_r, sv_r) = mission.forward_uv(1020.5 / 1280.0, 180.0 / 720.0).unwrap();
+        let (su_l, sv_l) = tr_mid.forward_uv(1019.5 / 1280.0, 180.0 / 720.0).unwrap();
+        let (su_r, sv_r) = tr_mid.forward_uv(1020.5 / 1280.0, 180.0 / 720.0).unwrap();
         assert!(
             (su_r - su_l).abs() < 0.003 && (sv_r - sv_l).abs() < 0.003,
-            "MissionNotifications must be continuous across x=1020: ({su_l}, {sv_l}) vs ({su_r}, {sv_r})"
+            "tr_mid must be continuous across x=1020: ({su_l}, {sv_l}) vs ({su_r}, {sv_r})"
         );
-        let (yu_t, yv_t) = mission.forward_uv(1050.0 / 1280.0, 224.5 / 720.0).unwrap();
-        let (yu_b, yv_b) = mission.forward_uv(1050.0 / 1280.0, 225.5 / 720.0).unwrap();
+        let (tu_t, tv_t) = tr_top.forward_uv(1100.0 / 1280.0, 132.0 / 720.0).unwrap();
+        let (tu_b, tv_b) = tr_mid.forward_uv(1100.0 / 1280.0, 132.0 / 720.0).unwrap();
+        assert!(
+            (tu_b - tu_t).abs() < 1e-12 && (tv_b - tv_t).abs() < 1e-12,
+            "tr_top and tr_mid must match identically at y=132: ({tu_t}, {tv_t}) vs ({tu_b}, {tv_b})"
+        );
+        let (yu_t, yv_t) = tr_mid.forward_uv(1050.0 / 1280.0, 224.5 / 720.0).unwrap();
+        let (yu_b, yv_b) = tr_mid.forward_uv(1050.0 / 1280.0, 225.5 / 720.0).unwrap();
         assert!(
             (yu_b - yu_t).abs() < 0.003 && (yv_b - yv_t).abs() < 0.003,
             "MissionNotifications must be continuous across y=225: ({yu_t}, {yv_t}) vs ({yu_b}, {yv_b})"
+        );
+        let (bu_t, bv_t) = bl_skill.forward_uv(60.0 / 1280.0, 618.0 / 720.0).unwrap();
+        let (bu_b, bv_b) = bl_main.forward_uv(60.0 / 1280.0, 618.0 / 720.0).unwrap();
+        assert!(
+            (bu_b - bu_t).abs() < 1e-12 && (bv_b - bv_t).abs() < 1e-12,
+            "bl_skill and bl_main must match identically at y=618: ({bu_t}, {bv_t}) vs ({bu_b}, {bv_b})"
         );
     }
 
@@ -6179,8 +6303,8 @@ mod stage_layout_tests {
 
         // Build synthetic HUD texture (painted differently in center, left cluster, right cluster):
         // - Center crosshair band: bright green [0, 255, 0, 255]
-        // - Left cluster rect [0, 572, 440, 720]: solid red [255, 0, 0, 255]
-        // - Right cluster rect [840, 572, 1280, 720]: solid cyan [0, 255, 255, 255]
+        // - Left cluster rect [0, 618, 390, 720]: solid red [255, 0, 0, 255]
+        // - Right cluster rect [890, 618, 1280, 720]: solid cyan [0, 255, 255, 255]
         let make_hud_tex = |src_w: u32, src_h: u32| {
             let tex = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("synthetic hud warp source"),
@@ -6202,9 +6326,9 @@ mod stage_layout_tests {
                 for x in 0..src_w {
                     let sx = ((x as f32) + 0.5) / (src_w as f32) * HUD_WARP_STAGE_WIDTH;
                     let idx = ((y * src_w + x) * 4) as usize;
-                    let rgba = if sx < 440.0 && sy >= 618.0 {
+                    let rgba = if sx < 390.0 && sy >= 618.0 {
                         [255, 0, 0, 255]
-                    } else if sx >= 840.0 && sy >= 618.0 {
+                    } else if sx >= 890.0 && sy >= 618.0 {
                         [0, 255, 255, 255]
                     } else if (sx - 640.0).abs() < 60.0 && (sy - 360.0).abs() < 60.0 {
                         [0, 255, 0, 255]
@@ -6344,14 +6468,14 @@ mod stage_layout_tests {
                     right_mid[0] < 10 && right_mid[1] > 240 && right_mid[2] > 240,
                     "{fmt:?} {label} right cluster={right_mid:?}"
                 );
-                // Bottom-inner corner of the original unwarped left rect (x=420, y=710) lies
-                // below the tapered bottom trapezoid edge (~y=667) and MUST stay black (zero ghost).
-                let vacated_left = sample_px(420.0, 710.0);
+                // Bottom-inner corner of the original unwarped left rect (x=375, y=710) lies
+                // below the tapered bottom trapezoid edge (~y=675) and MUST stay black (zero ghost).
+                let vacated_left = sample_px(375.0, 710.0);
                 assert!(
                     vacated_left[0] < 10 && vacated_left[1] < 10 && vacated_left[2] < 10,
                     "{fmt:?} {label} vacated left corner must have no ghost double-image, got {vacated_left:?}"
                 );
-                let vacated_right = sample_px(860.0, 710.0);
+                let vacated_right = sample_px(905.0, 710.0);
                 assert!(
                     vacated_right[0] < 10 && vacated_right[1] < 10 && vacated_right[2] < 10,
                     "{fmt:?} {label} vacated right corner must have no ghost double-image, got {vacated_right:?}"
@@ -6388,6 +6512,327 @@ mod stage_layout_tests {
             validation_err.is_none(),
             "expected 0 wgpu validation errors in hud warp pipeline, got {validation_err:?}"
         );
+    }
+
+    /// Helper: renders a `1280x720` RGBA8 source buffer through `UiCompositor::encode_hud_warped`
+    /// onto a `1280x720` transparent target (`Rgba8Unorm`) and returns `(rgba_rows, bytes_per_row)`
+    /// plus `None` if no wgpu adapter/device is available on this machine.
+    fn render_hud_warp_1280x720_readback(
+        src_pixels: &[u8],
+        src_w: u32,
+        src_h: u32,
+        warp: &Hud3dWarp,
+    ) -> Option<(Vec<u8>, u32)> {
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = crate::executor::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .ok()
+        .or_else(|| {
+            crate::executor::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+            .ok()
+        })?;
+        let (device, queue) =
+            crate::executor::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("ui hud warp pixel readback regression test"),
+                required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+                ..Default::default()
+            }))
+            .ok()?;
+
+        let validation_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let (dst_w, dst_h) = (1280u32, 720u32);
+        let fmt = wgpu::TextureFormat::Rgba8Unorm;
+
+        let src_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("hud warp regression source"),
+            size: wgpu::Extent3d {
+                width: src_w,
+                height: src_h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: fmt,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            src_tex.as_image_copy(),
+            src_pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(src_w * 4),
+                rows_per_image: Some(src_h),
+            },
+            wgpu::Extent3d {
+                width: src_w,
+                height: src_h,
+                depth_or_array_layers: 1,
+            },
+        );
+        let src_view = src_tex.create_view(&Default::default());
+
+        let dst_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("hud warp regression target"),
+            size: wgpu::Extent3d {
+                width: dst_w,
+                height: dst_h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: fmt,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let dst_view = dst_tex.create_view(&Default::default());
+
+        let compositor = UiCompositor::new(&device, fmt);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let _clear = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("clear hud warp regression target"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &dst_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+        }
+        compositor.encode_hud_warped(&mut encoder, &dst_view, &src_view, warp);
+
+        let bpr = (dst_w * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+            * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("hud warp regression readback"),
+            size: u64::from(bpr) * u64::from(dst_h),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            dst_tex.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bpr),
+                    rows_per_image: Some(dst_h),
+                },
+            },
+            wgpu::Extent3d {
+                width: dst_w,
+                height: dst_h,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit([encoder.finish()]);
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().unwrap().unwrap();
+        let bytes = slice.get_mapped_range().unwrap().to_vec();
+        staging.unmap();
+
+        let validation_err = crate::executor::block_on(validation_scope.pop());
+        assert!(
+            validation_err.is_none(),
+            "expected 0 wgpu validation errors, got {validation_err:?}"
+        );
+        Some((bytes, bpr))
+    }
+
+    #[test]
+    fn wgpu_hud_warp_xp_bar_and_level_class_mod_zero_clipping() {
+        let warp = Hud3dWarp::default_bl2_gameplay();
+        let (w, h) = (1280u32, 720u32);
+        let mut src = vec![0u8; (w * h * 4) as usize];
+        // Paint solid cyan across `p1.levelClassMod U p1.xpbar` (`x = 411..859, y = 657..710`).
+        for y in 657u32..710u32 {
+            for x in 411u32..859u32 {
+                let off = ((y * w + x) * 4) as usize;
+                src[off..off + 4].copy_from_slice(&[0, 255, 255, 255]);
+            }
+        }
+        let Some((dst, bpr)) = render_hud_warp_1280x720_readback(&src, w, h, &warp) else {
+            return;
+        };
+        let px_at = |x: u32, y: u32| -> [u8; 4] {
+            let off = (y * bpr + x * 4) as usize;
+            [dst[off], dst[off + 1], dst[off + 2], dst[off + 3]]
+        };
+
+        // Every pixel inside `[412..858, 658..686]` MUST remain solid cyan at its exact unwarped
+        // coordinates (0 px clipped on left or right).
+        for y in 658u32..686u32 {
+            for x in 412u32..858u32 {
+                let p = px_at(x, y);
+                assert!(
+                    p[0] <= 5 && p[1] >= 250 && p[2] >= 250 && p[3] >= 250,
+                    "XP bar pixel ({x}, {y}) was clipped or warped: {p:?}"
+                );
+            }
+        }
+
+        // Zero cyan pixels may appear in the upward projection zones (`y = 605..645`,
+        // `x = 400..455` on the left and `x = 825..880` on the right).
+        for y in 605u32..645u32 {
+            for x in (400u32..455u32).chain(825u32..880u32) {
+                let p = px_at(x, y);
+                assert!(
+                    p[1] <= 5 && p[2] <= 5 && p[3] <= 5,
+                    "unexpected upward-projected cyan pixel at ({x}, {y}): {p:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wgpu_hud_warp_top_right_zero_shear_and_shared_edge_zero_hairline_seam() {
+        let warp = Hud3dWarp::default_bl2_gameplay();
+        let tr_top = &warp.regions()[2];
+        let tr_mid = &warp.regions()[3];
+        let bl_skill = &warp.regions()[4];
+
+        for scale_mult in [1u32, 2u32] {
+            let (sw, sh) = (1280u32 * scale_mult, 720u32 * scale_mult);
+            let mut src = vec![0u8; (sw * sh * 4) as usize];
+            let mut paint_stage_rect = |x0: u32, y0: u32, x1: u32, y1: u32, rgba: [u8; 4]| {
+                for y in (y0 * scale_mult)..(y1 * scale_mult) {
+                    for x in (x0 * scale_mult)..(x1 * scale_mult) {
+                        let off = ((y * sw + x) * 4) as usize;
+                        src[off..off + 4].copy_from_slice(&rgba);
+                    }
+                }
+            };
+            // 1. Solid yellow across "Flip power breaker switch" (`x = 760..1260, y = 172..192`).
+            paint_stage_rect(760, 172, 1260, 192, [255, 255, 0, 255]);
+            // 2. Solid magenta across `minimapEcho` (`x = 960..1265, y = 100..149`, crossing `y = 132`).
+            paint_stage_rect(960, 100, 1265, 149, [255, 0, 255, 255]);
+            // 3. Solid green across `p1.character` (`x = 25..100, y = 580..630`, crossing `y = 618`).
+            paint_stage_rect(25, 580, 100, 630, [0, 255, 0, 255]);
+
+            let Some((dst, bpr)) = render_hud_warp_1280x720_readback(&src, sw, sh, &warp) else {
+                return;
+            };
+            let px_at = |x: u32, y: u32| -> [u8; 4] {
+                let off = (y * bpr + x * 4) as usize;
+                [dst[off], dst[off + 1], dst[off + 2], dst[off + 3]]
+            };
+
+            // 1a. Zero flat yellow pixels left behind at `x = 950..=1020, y = 175`.
+            for x in 950u32..=1020u32 {
+                let p = px_at(x, 175);
+                assert!(
+                    p[0] <= 5 && p[1] <= 5 && p[3] <= 5,
+                    "{scale_mult}x flat yellow ghost leaked at ({x}, 175): {p:?}"
+                );
+            }
+
+            // 1b. Along the projected image of `(x = 770..=1250, y = 182)`, projected Y decreases
+            // monotonically across legacy `x_screen = 1005` and every sampled pixel is solid yellow.
+            let mut prev_py: Option<f64> = None;
+            let mut crossed_legacy_1005 = false;
+            for sx in (770u32..=1250u32).step_by(2) {
+                let (ou, ov) = tr_mid
+                    .forward_uv(f64::from(sx) / 1280.0, 182.0 / 720.0)
+                    .expect("forward_uv inside MissionNotifications");
+                let px = ou * 1280.0;
+                let py = ov * 720.0;
+                if let Some(prev) = prev_py {
+                    assert!(
+                        py < prev,
+                        "{scale_mult}x projected Y must decrease monotonically at sx={sx}: py={py:?} vs prev={prev:?}"
+                    );
+                }
+                prev_py = Some(py);
+                if px >= 1004.0 && px <= 1007.0 {
+                    crossed_legacy_1005 = true;
+                }
+                let p = px_at(px.floor().clamp(0.0, 1279.0) as u32, py.floor().clamp(0.0, 719.0) as u32);
+                assert!(
+                    p[0] >= 250 && p[1] >= 250 && p[2] <= 5 && p[3] >= 250,
+                    "{scale_mult}x yellow mission bar broken at sx={sx} -> ({px:?}, {py:?}): {p:?}"
+                );
+            }
+            assert!(crossed_legacy_1005, "sweep must cross legacy x_screen = 1005");
+
+            // 1c. Directly verify measured yellow vertical centroid across `x_screen = 960..=1050`
+            // (straddling `x = 1005`) is monotonic with no vertical shear step (> 1.0 px).
+            let mut prev_centroid: Option<f64> = None;
+            for x in 960u32..=1050u32 {
+                let mut sum_y = 0.0_f64;
+                let mut count = 0u32;
+                for y in 165u32..=220u32 {
+                    let p = px_at(x, y);
+                    if p[0] >= 200 && p[1] >= 200 && p[2] <= 20 && p[3] >= 200 {
+                        sum_y += f64::from(y);
+                        count += 1;
+                    }
+                }
+                assert!(
+                    count >= 14,
+                    "{scale_mult}x yellow mission bar too thin at x_screen={x}: {count} px"
+                );
+                let centroid = sum_y / f64::from(count);
+                if let Some(prev) = prev_centroid {
+                    assert!(
+                        centroid <= prev + 0.35 && (prev - centroid).abs() <= 1.0,
+                        "{scale_mult}x yellow shear jump at x_screen={x}: centroid={centroid:?} vs prev={prev:?}"
+                    );
+                }
+                prev_centroid = Some(centroid);
+            }
+
+            // 2a. Zero transparent/dark 1 px hairline seam along projected `y_tex = 132.0`
+            // (`x_tex = 980..=1250`, shared internal edge of `tr_top` and `tr_mid`).
+            for sx in 980u32..=1250u32 {
+                let (ou, ov) = tr_top
+                    .forward_uv(f64::from(sx) / 1280.0, 132.0 / 720.0)
+                    .expect("forward_uv on y=132 shared edge");
+                let px = (ou * 1280.0).floor().clamp(0.0, 1279.0) as u32;
+                let py_center = (ov * 720.0).floor().clamp(1.0, 718.0) as u32;
+                for py in (py_center - 1)..=(py_center + 1) {
+                    let p = px_at(px, py);
+                    assert!(
+                        p[0] >= 250 && p[1] <= 5 && p[2] >= 250 && p[3] >= 250,
+                        "{scale_mult}x hairline seam along y_tex=132 at sx={sx} -> ({px}, {py}): {p:?}"
+                    );
+                }
+            }
+
+            // 2b. Zero transparent/dark 1 px hairline seam along projected `y_tex = 618.0`
+            // (`x_tex = 35..=95`, shared internal edge of `bl_skill` and `bl_main`).
+            for sx in 35u32..=95u32 {
+                let (ou, ov) = bl_skill
+                    .forward_uv(f64::from(sx) / 1280.0, 618.0 / 720.0)
+                    .expect("forward_uv on y=618 shared edge");
+                let px = (ou * 1280.0).floor().clamp(0.0, 1279.0) as u32;
+                let py_center = (ov * 720.0).floor().clamp(1.0, 718.0) as u32;
+                for py in (py_center - 1)..=(py_center + 1) {
+                    let p = px_at(px, py);
+                    assert!(
+                        p[0] <= 5 && p[1] >= 250 && p[2] <= 5 && p[3] >= 250,
+                        "{scale_mult}x hairline seam along y_tex=618 at sx={sx} -> ({px}, {py}): {p:?}"
+                    );
+                }
+            }
+        }
     }
 }
 
