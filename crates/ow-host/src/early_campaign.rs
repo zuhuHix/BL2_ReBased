@@ -7576,8 +7576,8 @@ impl EarlyCampaignController {
                     exit_door_lock(),
                     &["SlateBoulder"],
                     &[],
-                    true,
                     false,
+                    true,
                 );
                 if boulder_bound && self.save.has_story_flag(FLAG_GLACIAL_GATE_UNLOCKED) {
                     doors.unlock_by_tag(DOOR_TAG_GLACIAL_CREVASSE_BOULDER);
