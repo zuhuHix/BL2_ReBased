@@ -263,12 +263,6 @@ pub(crate) fn check(condition: bool, error: AssetError) -> Result<(), AssetError
     if condition { Ok(()) } else { Err(error) }
 }
 
-/// A little-endian `u16` at the cursor (C++ `u16`).
-pub(crate) fn read_u16(r: &mut Reader<'_>) -> Result<u16, AssetError> {
-    let b = r.take(2)?;
-    Ok(u16::from_le_bytes([b[0], b[1]]))
-}
-
 /// A finite `f32` at the cursor (C++ `real`).
 pub(crate) fn real(r: &mut Reader<'_>) -> Result<f32, AssetError> {
     let value = f32::from_bits(r.u32()?);
