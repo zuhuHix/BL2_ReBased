@@ -39,6 +39,12 @@ pub fn fallback_firing_profile_for_slot(slot: &LoadoutSlot) -> WeaponFiringProfi
 /// Attaches `profile` to `slot.stats` and rebuilds `slot.gun` while preserving any current magazine/reserve ammo.
 pub fn attach_firing_profile_to_slot(slot: &mut LoadoutSlot, profile: WeaponFiringProfile) {
     let prev_ammo = slot.gun.ammo();
+    if profile.reload_complete_percent.is_finite()
+        && profile.reload_complete_percent > 0.0
+        && profile.reload_complete_percent <= 1.0
+    {
+        slot.stats.reload_complete_percent = profile.reload_complete_percent;
+    }
     slot.stats.firing_profile = profile;
     let mut gun = Gun::new(Ok(slot.stats.clone()));
     if let Some(a) = prev_ammo {
@@ -307,10 +313,105 @@ pub fn resolve_slot_parts_from_package(pkg: &Package, slot: &LoadoutSlot) -> (Op
     (found_barrel, found_elem)
 }
 
+/// Resolves all additional equipped `WeaponPartDefinition` object paths (`Body`, `Grip`, `Sight`, `Stock`/`Exhaust`,
+/// `Accessory1`, `Accessory2`) for a rolled [`LoadoutSlot`] from `pkg` so cooked `WeaponProjectileSpeedMultiplier`,
+/// Launcher `WeaponRocketSpeed` upgrades, Dahl `ZoomWeaponAttributeEffects` burst bonuses, and Tediore unique throw
+/// variants evaluate across the full weapon assembly.
+pub fn resolve_slot_extra_parts_from_package(pkg: &Package, slot: &LoadoutSlot) -> Vec<String> {
+    const EXTRA_SLOTS: [&str; 6] = [
+        "BodyPartData",
+        "GripPartData",
+        "SightPartData",
+        "StockPartData",
+        "Accessory1PartData",
+        "Accessory2PartData",
+    ];
+    let typer = part_list_typer();
+    let mut per_slot: [Vec<String>; 6] = Default::default();
+
+    if let Some(mut cur_path) = slot.balance_path.clone() {
+        for _ in 0..4 {
+            let Some(bal_idx) = find_export_ci(pkg, &cur_path) else {
+                break;
+            };
+            let Some(bal_entries) = read_entries_with_typer(pkg, bal_idx, &typer) else {
+                break;
+            };
+            let mut level_slots: [Vec<String>; 6] = Default::default();
+            if let Some(PropValue::Struct { fields, .. }) = bal_entries
+                .iter()
+                .find(|e| e.name.eq_ignore_ascii_case("RuntimePartListCollection"))
+                .map(|e| &e.value)
+            {
+                for (i, field_name) in EXTRA_SLOTS.iter().enumerate() {
+                    if per_slot[i].is_empty() {
+                        collect_weighted_part_paths(pkg, fields, field_name, &mut level_slots[i]);
+                    }
+                }
+            }
+            if let Some(PropValue::Object(r)) = bal_entries
+                .iter()
+                .find(|e| e.name.eq_ignore_ascii_case("WeaponPartListCollection"))
+                .map(|e| &e.value)
+                && *r != 0
+                && let Ok(coll_path) = pkg.path_of(*r)
+                && let Some(coll_idx) = find_export_ci(pkg, &coll_path)
+                && let Some(coll_entries) = read_entries_with_typer(pkg, coll_idx, &typer)
+            {
+                for (i, field_name) in EXTRA_SLOTS.iter().enumerate() {
+                    if per_slot[i].is_empty() {
+                        collect_weighted_part_paths(pkg, &coll_entries, field_name, &mut level_slots[i]);
+                    }
+                }
+            }
+            for (i, lvl) in level_slots.into_iter().enumerate() {
+                if per_slot[i].is_empty() {
+                    per_slot[i] = lvl;
+                }
+            }
+            if per_slot.iter().all(|v| !v.is_empty()) {
+                break;
+            }
+            let next_base = bal_entries
+                .iter()
+                .find(|e| e.name.eq_ignore_ascii_case("BaseDefinition"))
+                .and_then(|e| match e.value {
+                    PropValue::Object(r) if r != 0 => pkg.path_of(r).ok(),
+                    _ => None,
+                });
+            match next_base {
+                Some(b) if !b.eq_ignore_ascii_case(&cur_path) => cur_path = b,
+                _ => break,
+            }
+        }
+    }
+
+    let mut resolved: Vec<String> = Vec::new();
+    for candidates in per_slot {
+        let picked = if candidates.len() == 1 {
+            Some(candidates[0].clone())
+        } else if !candidates.is_empty() {
+            candidates
+                .iter()
+                .find(|p| part_matches_slot_fragments(pkg, p, slot))
+                .cloned()
+        } else {
+            None
+        };
+        if let Some(p) = picked
+            && !resolved.iter().any(|existing| existing.eq_ignore_ascii_case(&p))
+        {
+            resolved.push(p);
+        }
+    }
+    resolved
+}
+
 pub(super) fn slot_query<'a>(
     slot: &'a LoadoutSlot,
     barrel_part: Option<&'a str>,
     elemental_part: Option<&'a str>,
+    extra_parts: Vec<&'a str>,
 ) -> WeaponPackageQuery<'a> {
     let elem_hint = slot.card_element.as_deref().map(DamageElement::from_str_lossy);
     let status_dps = slot
@@ -331,6 +432,7 @@ pub(super) fn slot_query<'a>(
     let mut q = WeaponPackageQuery::new(slot.weapon_type_path.as_deref().unwrap_or(""));
     q.barrel_part = barrel_part;
     q.elemental_part = elemental_part;
+    q.extra_parts = extra_parts;
     q.manufacturer = Some(slot.manufacturer.as_str());
     q.element_hint = elem_hint;
     q.card_damage = slot.stats.damage;
@@ -349,19 +451,25 @@ pub fn extract_slot_firing_profile_from_packages(
     startup_pkg: Option<&Package>,
     explicit_parts: Option<&[(String, String)]>,
 ) -> WeaponFiringProfile {
-    let (explicit_barrel, explicit_elem) = match explicit_parts {
-        Some(parts) => (
-            parts
-                .iter()
-                .find(|(s, _)| s.eq_ignore_ascii_case("Barrel"))
-                .map(|(_, p)| p.clone()),
-            parts
-                .iter()
-                .find(|(s, _)| s.eq_ignore_ascii_case("Elemental"))
-                .map(|(_, p)| p.clone()),
-        ),
-        None => (None, None),
-    };
+    let (explicit_barrel, explicit_elem, mut extra_parts_owned): (Option<String>, Option<String>, Vec<String>) =
+        match explicit_parts {
+            Some(parts) => (
+                parts
+                    .iter()
+                    .find(|(s, _)| s.eq_ignore_ascii_case("Barrel"))
+                    .map(|(_, p)| p.clone()),
+                parts
+                    .iter()
+                    .find(|(s, _)| s.eq_ignore_ascii_case("Elemental"))
+                    .map(|(_, p)| p.clone()),
+                parts
+                    .iter()
+                    .filter(|(s, _)| !s.eq_ignore_ascii_case("Barrel") && !s.eq_ignore_ascii_case("Elemental"))
+                    .map(|(_, p)| p.clone())
+                    .collect(),
+            ),
+            None => (None, None, Vec::new()),
+        };
 
     let (mut barrel, mut elem) = (explicit_barrel, explicit_elem);
     if barrel.is_none() || (elem.is_none() && slot.card_element.is_some()) {
@@ -386,7 +494,25 @@ pub fn extract_slot_firing_profile_from_packages(
         }
     }
 
-    let query = slot_query(slot, barrel.as_deref(), elem.as_deref());
+    if explicit_parts.is_none() {
+        for p in resolve_slot_extra_parts_from_package(primary_pkg, slot) {
+            if !extra_parts_owned.iter().any(|existing| existing.eq_ignore_ascii_case(&p)) {
+                extra_parts_owned.push(p);
+            }
+        }
+        if let Some(sp) = startup_pkg
+            && !std::ptr::eq(primary_pkg, sp)
+        {
+            for p in resolve_slot_extra_parts_from_package(sp, slot) {
+                if !extra_parts_owned.iter().any(|existing| existing.eq_ignore_ascii_case(&p)) {
+                    extra_parts_owned.push(p);
+                }
+            }
+        }
+    }
+
+    let extra_refs: Vec<&str> = extra_parts_owned.iter().map(String::as_str).collect();
+    let query = slot_query(slot, barrel.as_deref(), elem.as_deref(), extra_refs);
     let defaults = startup_pkg.or(Some(primary_pkg));
     let mut profile = extract_firing_profile_from_package_objects(primary_pkg, defaults, &query);
 
@@ -405,6 +531,18 @@ pub fn extract_slot_firing_profile_from_packages(
             if (profile.max_range_uu - default_hitscan.max_range_uu).abs() < 1e-6 {
                 profile.max_range_uu = base.max_range_uu;
             }
+            if (profile.reload_complete_percent - default_hitscan.reload_complete_percent).abs() < 1e-6 {
+                profile.reload_complete_percent = base.reload_complete_percent;
+            }
+            if (profile.zoomed_recoil_anim_scale - default_hitscan.zoomed_recoil_anim_scale).abs() < 1e-6 {
+                profile.zoomed_recoil_anim_scale = base.zoomed_recoil_anim_scale;
+            }
+            if (profile.zoom_fire_interval_scale - 1.0).abs() < 1e-6 {
+                profile.zoom_fire_interval_scale = base.zoom_fire_interval_scale;
+            }
+            if (profile.zoom_spread_scale - 1.0).abs() < 1e-6 {
+                profile.zoom_spread_scale = base.zoom_spread_scale;
+            }
             if profile.quirks.dahl_ads_burst_count == 0 {
                 profile.quirks.dahl_ads_burst_count = base.quirks.dahl_ads_burst_count;
             }
@@ -421,12 +559,14 @@ pub fn extract_slot_firing_profile_from_packages(
                 || !profile.pattern.lines.is_empty()
                 || profile.trace_extent_uu > 0.0
                 || profile.air_friction != 0.0
+                || profile.acceleration_uu_s2 != [0.0; 3]
                 || profile.max_bounces > 0;
             if !primary_had_custom_fm {
                 profile.fire_kind = base.fire_kind;
                 profile.speed_uu_s = base.speed_uu_s;
                 profile.air_friction = base.air_friction;
                 profile.gravity_scale = base.gravity_scale;
+                profile.acceleration_uu_s2 = base.acceleration_uu_s2;
                 profile.trace_extent_uu = base.trace_extent_uu;
                 profile.max_lifetime_s = base.max_lifetime_s;
                 profile.pattern = base.pattern;
@@ -516,8 +656,59 @@ pub fn populate_loadout_firing_profiles(
     }
 }
 
+fn evaluate_weapon_spec_card_from_package(
+    startup_path: &std::path::Path,
+    pkg: &Package,
+    spec: &WeaponSpec,
+) -> Option<ow_items::cards::WeaponCard> {
+    use ow_items::cards::{CardText, weapon_card};
+    use ow_items::merge::RollData;
+    use ow_items::registry::{CensusInput, Holder, PathHolders};
+    use ow_items::stats::{StatsData, WeaponRecipe};
+
+    let root = startup_path
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let mut input = CensusInput::new(root);
+    input.files.push(startup_path.to_path_buf());
+    for idx in 1..=pkg.exports.len() {
+        let Ok(export_i32) = i32::try_from(idx) else {
+            break;
+        };
+        let Ok(path) = pkg.path_of(export_i32) else {
+            continue;
+        };
+        if path.is_empty() {
+            continue;
+        }
+        let class_name = export_class_short_name(pkg, export_i32);
+        let holder = Holder::new(startup_path.to_path_buf(), class_name, export_i32);
+        input.paths.push(PathHolders::new(path, vec![holder]));
+    }
+
+    let roll_data = RollData::new(&input).ok()?;
+    let stats_data = StatsData::new(&roll_data);
+    let mut recipe = WeaponRecipe::new(&spec.definition);
+    if let Some(bal) = spec.balance.as_deref() {
+        recipe = recipe.with_balance(bal);
+    }
+    if let Some(mfr) = spec.manufacturer.as_deref() {
+        recipe = recipe.with_manufacturer(mfr);
+    }
+    for (slot, part) in &spec.parts {
+        recipe = recipe.with_part(slot, part);
+    }
+    recipe = recipe.with_names(spec.prefix.as_deref(), spec.title.as_deref());
+    let level = i64::from(spec.level.max(1));
+    weapon_card(&stats_data, &recipe, level, &CardText::default()).ok()
+}
+
 /// Extracts a [`WeaponFiringProfile`] for a standalone `--weapon FILE` [`WeaponSpec`] from `Startup.upk` (falling back
 /// cleanly to manufacturer quirks + hitscan when packages are absent).
+///
+/// Evaluates `WeaponProjectileSpeedMultiplier` (including Launcher `WeaponRocketSpeed` upgrades and part modifiers),
+/// `element_hint`, `status_dps`, `status_chance`, and `status_duration_s` across all equipped parts in `spec`.
 pub fn extract_weapon_spec_firing_profile(
     cooked_or_install: &std::path::Path,
     spec: &WeaponSpec,
@@ -533,25 +724,154 @@ pub fn extract_weapon_spec_firing_profile(
         .iter()
         .find(|(s, _)| s.eq_ignore_ascii_case("Elemental"))
         .map(|(_, p)| p.as_str());
+    let mut extra_parts: Vec<&str> = spec
+        .parts
+        .iter()
+        .filter(|(s, _)| !s.eq_ignore_ascii_case("Barrel") && !s.eq_ignore_ascii_case("Elemental"))
+        .map(|(_, p)| p.as_str())
+        .collect();
+    if let Some(prefix) = spec.prefix.as_deref() {
+        extra_parts.push(prefix);
+    }
+    if let Some(title) = spec.title.as_deref() {
+        extra_parts.push(title);
+    }
+
+    let inferred_elem = elem
+        .map(DamageElement::from_str_lossy)
+        .filter(|e| *e != DamageElement::Normal)
+        .or_else(|| {
+            spec.balance
+                .as_deref()
+                .map(DamageElement::from_str_lossy)
+                .filter(|e| *e != DamageElement::Normal)
+        })
+        .or_else(|| (stats.firing_profile.element != DamageElement::Normal).then_some(stats.firing_profile.element));
+
     let mut query = WeaponPackageQuery::new(&spec.definition);
     query.barrel_part = barrel;
     query.elemental_part = elem;
+    query.extra_parts = extra_parts;
     query.manufacturer = spec.manufacturer.as_deref();
+    query.element_hint = inferred_elem;
     query.card_damage = stats.damage;
+    if let Some(st) = stats.firing_profile.status {
+        query.status_dps = st.dps;
+        query.status_chance = st.base_chance;
+        query.status_duration_s = st.duration_s;
+    }
+
     if let Some(startup_path) =
         crate::loadout::discover_weapon_packages(cooked_or_install, WeaponRegistryScope::BaseStartupOnly)
             .into_iter()
             .next()
         && let Ok(pkg) = Package::load(&startup_path)
     {
+        if let Some(card) = evaluate_weapon_spec_card_from_package(&startup_path, &pkg, spec) {
+            if let Some(card_elem) = card
+                .element
+                .as_deref()
+                .map(DamageElement::from_str_lossy)
+                .filter(|e| *e != DamageElement::Normal)
+            {
+                query.element_hint = Some(card_elem);
+            }
+            if let Some(ref st) = card.status {
+                if let Some(dps) = st.status_dps
+                    && dps.is_finite()
+                    && dps >= 0.0
+                {
+                    query.status_dps = dps;
+                }
+                if let Some(ch) = st.status_chance
+                    && ch.is_finite()
+                    && ch > 0.0
+                {
+                    query.status_chance = (ch / 100.0).clamp(0.0, 1.0);
+                }
+                let dur = st
+                    .status_duration
+                    .filter(|d| d.is_finite() && *d > 0.0)
+                    .or_else(|| query.element_hint.map(default_status_duration_s))
+                    .unwrap_or(0.0);
+                if dur > 0.0 {
+                    query.status_duration_s = dur;
+                }
+            }
+            if let Some(card_mult) = card.speed_multiplier
+                && card_mult.is_finite()
+                && card_mult > 0.0
+            {
+                let cooked_mult = crate::weapon_firing_data::evaluate_projectile_speed_multiplier_from_package(
+                    &pkg,
+                    Some(&pkg),
+                    &query,
+                );
+                if cooked_mult.is_finite() && cooked_mult > 0.0 {
+                    query.speed_multiplier = card_mult / cooked_mult;
+                }
+            }
+        }
         return extract_firing_profile_from_package_objects(&pkg, Some(&pkg), &query);
     }
+
     let mut fallback = WeaponFiringProfile::default_hitscan();
     if let Some(mfr) = spec.manufacturer.as_deref() {
         fallback.quirks = ManufacturerQuirks::for_manufacturer_name(mfr);
     } else {
         fallback.quirks = ManufacturerQuirks::for_manufacturer_name(&spec.definition);
     }
+    if let Some(e) = inferred_elem {
+        fallback.element = e;
+    }
+    if let Some(st) = stats.firing_profile.status {
+        fallback.status = Some(st);
+    }
     fallback
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_weapon_spec_fallback_propagates_element_status_and_reload_complete_percent() {
+        let mut stats = WeaponStats::new(50.0, 0.2, Some(1.0), Some(10_000.0));
+        stats.firing_profile.element = DamageElement::Shock;
+        stats.firing_profile.status = Some(StatusEffectSpec {
+            element: DamageElement::Shock,
+            dps: 22.5,
+            duration_s: 2.0,
+            base_chance: 0.18,
+        });
+        let mut spec = WeaponSpec::default();
+        spec.definition = "GD_Weap_Pistol.A_Weapons.WeaponType_Maliwan_Pistol".to_string();
+        spec.manufacturer = Some("Maliwan".to_string());
+        spec.parts = vec![(
+            "Elemental".to_string(),
+            "GD_Weap_Pistol.elemental.Pistol_Elemental_Shock".to_string(),
+        )];
+        spec.level = 8;
+        let prof = extract_weapon_spec_firing_profile(std::path::Path::new("nonexistent_dir"), &spec, &stats);
+        assert_eq!(prof.element, DamageElement::Shock);
+        let st = prof.status.expect("status carried onto fallback");
+        assert!((st.dps - 22.5).abs() < 1e-6);
+        assert!((st.base_chance - 0.18).abs() < 1e-6);
+        assert!((st.duration_s - 2.0).abs() < 1e-6);
+
+        let mut slot = LoadoutSlot::new(
+            "Test Pistol",
+            "Maliwan",
+            WeaponFamily::Pistol,
+            "Common",
+            8,
+            stats,
+            Default::default(),
+        );
+        let mut custom_prof = WeaponFiringProfile::default_hitscan();
+        custom_prof.reload_complete_percent = 0.60;
+        attach_firing_profile_to_slot(&mut slot, custom_prof);
+        assert!((slot.stats.reload_complete_percent - 0.60).abs() < 1e-6);
+    }
 }
 

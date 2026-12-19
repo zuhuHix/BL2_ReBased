@@ -362,6 +362,9 @@ impl WeaponEvaluator {
         let clip_size = read_optional_int_lenient(space, object, "ClipSize").filter(|c| *c > 0);
         let shot_cost = read_optional_int_lenient(space, object, "ShotCost").unwrap_or(1);
         let reload_time = read_optional_finite_float_lenient(space, object, "ReloadTime").filter(|t| *t > 0.0);
+        let reload_complete_percent = read_optional_finite_float_lenient(space, object, "ReloadCompletePercent")
+            .filter(|p| *p > 0.0 && *p <= 1.0)
+            .unwrap_or(DEFAULT_RELOAD_COMPLETE_PERCENT);
         let notifications_not_applied = self
             .notified
             .borrow()
@@ -385,7 +388,7 @@ impl WeaponEvaluator {
             clip_size,
             shot_cost,
             reload_time,
-            reload_complete_percent: DEFAULT_RELOAD_COMPLETE_PERCENT,
+            reload_complete_percent,
             initial_clip: clip_size,
             initial_total_ammo: None,
             weapon_object: None,
@@ -2521,38 +2524,42 @@ pub const MELEE_KNOCKBACK_UU: f32 = MELEE_KNOCKBACK_VELOCITY_UU_PER_S;
 /// after Maya went down; `docs/verification/CONTROLS.md`).
 pub const MELEE_USABLE_WHILE_DOWNED: bool = true;
 
-/// Computes Borderlands 2's horizontal camera FOV at full ADS zoom using the live-confirmed vertical tangent-scale
-/// formula (`docs/verification/WEAPON_VISUALS.md` section 24, `OpenWillowMovement::AimedFov`):
+/// Computes Borderlands 2's horizontal camera FOV at full ADS zoom while preserving BL2's exact vertical-tangent
+/// magnification ratio `tan(zoom_fov_deg / 2) / tan(70° / 2)` relative to the caller's horizontal hip FOV
+/// `base_fov_deg` (`docs/verification/WEAPON_VISUALS.md` section 24):
 ///
-/// Scales `zoom_fov_deg` in tangent space by `tan(LiveDefaultFov / 2) / tan(70 / 2) * tan(fov_setting / 2) / tan(90 / 2)`
-/// as a vertical angle, then widens by viewport `aspect` into the horizontal camera angle:
-/// - AR (`zoom = 45°`, `aspect = 16/9`, `setting = 90°`) -> `~80.4°` horizontal (live 4° turn: `~79.5°`)
-/// - Shotgun (`zoom = 60°`, `aspect = 16/9`, `setting = 90°`) -> `~99.3°` horizontal (live 4° turn: `~98.5°`)
-/// - Falls back to `fallback_deg` when any angle is outside `(1, 180)` or non-finite, or `aspect <= 0`.
+/// `target_hfov_deg = 2.0 * atan(tan(base_fov_deg / 2) * tan(zoom_fov_deg / 2) / tan(70° / 2))`
 ///
-/// **Status (`AGENTS.md` rule 7):** Confirmed at 1280x720, setting 90, zoom 45 & 60 (`WEAPON_VISUALS.md` section 24);
-/// scaling with other FOV settings, aspects, or other zoom values is **UNVERIFIED**.
+/// Because `base_fov_deg` is already a horizontal FOV at viewport `aspect`, scaling its tangent by
+/// `tan(zoom_fov_deg / 2) / tan(70° / 2)` preserves BL2's exact magnification across every aspect ratio and hip FOV
+/// without the 110° baseline mismatch that previously caused Shotguns (`60°`) to zoom OUT at `base_fov_deg = 90°`:
+/// - At `base_fov_deg = 90°`: Shotgun (`60°`) -> `~79.0°` (`1.21x`), Pistol (`50°`) -> `~67.3°` (`1.50x`),
+///   AR/SMG/Launcher (`45°`) -> `~61.2°` (`1.69x`), Jakobs Sniper (`32°`) -> `~44.6°` (`2.44x`).
+/// - At BL2's 16:9 horizontal hip FOV (`~109.9°`, matching `77.552°` vertical at 16:9): AR (`45°`) -> `~80.4°`
+///   and Shotgun (`60°`) -> `~99.3°` (matching live 4° turn captures in `WEAPON_VISUALS.md` section 24).
+/// - Clamped strictly `< base_fov_deg` whenever `zoom_fov_deg < 70°`; falls back to `fallback_deg` when any angle
+///   is outside `(1, 180)` or non-finite, or `aspect <= 0`.
 pub fn aimed_fov_deg_vertical_tangent(
     zoom_fov_deg: f32,
     aspect: f32,
-    bl2_fov_setting_deg: f32,
+    base_fov_deg: f32,
     fallback_deg: f32,
 ) -> f32 {
     let is_angle = |deg: f32| deg.is_finite() && deg > 1.0 && deg < 180.0;
     if !is_angle(zoom_fov_deg)
-        || !is_angle(bl2_fov_setting_deg)
+        || !is_angle(base_fov_deg)
         || !aspect.is_finite()
         || aspect <= 0.0
     {
         return fallback_deg;
     }
     let tan_half = |deg: f64| tan_f64(deg.to_radians() * 0.5);
-    let scale = (tan_half(f64::from(BL2_LIVE_DEFAULT_FOV_DEG))
-        / tan_half(f64::from(BL2_GLOBAL_DEFAULT_FOV_DEG)))
-        * (tan_half(f64::from(bl2_fov_setting_deg))
-            / tan_half(f64::from(BL2_REFERENCE_FOV_SETTING_DEG)));
-    let horiz_rad = 2.0 * atan_f64(tan_half(f64::from(zoom_fov_deg)) * scale * f64::from(aspect));
-    let deg = horiz_rad.to_degrees() as f32;
+    let ratio = tan_half(f64::from(zoom_fov_deg)) / tan_half(f64::from(BL2_GLOBAL_DEFAULT_FOV_DEG));
+    let horiz_rad = 2.0 * atan_f64(tan_half(f64::from(base_fov_deg)) * ratio);
+    let mut deg = horiz_rad.to_degrees() as f32;
+    if zoom_fov_deg < BL2_GLOBAL_DEFAULT_FOV_DEG && deg >= base_fov_deg {
+        deg = (base_fov_deg - 1e-3).max(1.0);
+    }
     if is_angle(deg) {
         deg
     } else {
@@ -2780,7 +2787,18 @@ pub fn sight_zoom_grade_increase(family: WeaponFamily, sight_part_hint: Option<&
 /// - `Pistol_Sight_Hyperion` (`grade = 18`): `14.970°`
 /// - `SG_Sight_Hyperion` (`grade = 18`): `17.964°`
 pub fn zoom_fov_for_sight(family: WeaponFamily, sight_part_hint: Option<&str>) -> f32 {
-    let base = AdsState::default_zoom_fov(family);
+    zoom_fov_for_sight_and_manufacturer(family, None, sight_part_hint)
+}
+
+/// Computes exact Borderlands 2 `WillowWeapon.ZoomedEndFOV` in degrees using per-manufacturer Sniper base FOVs
+/// (Hyperion `30°`, Jakobs `32°`, Maliwan `34°`, Dahl `36°`, Vladof `38°`; cooked `Startup.upk`) divided by
+/// `1.0 + 0.13 * GradeIncrease`, clamped to `10.0..=120.0`.
+pub fn zoom_fov_for_sight_and_manufacturer(
+    family: WeaponFamily,
+    manufacturer: Option<&str>,
+    sight_part_hint: Option<&str>,
+) -> f32 {
+    let base = AdsState::default_zoom_fov_for_manufacturer(family, manufacturer);
     let grade = sight_zoom_grade_increase(family, sight_part_hint);
     let divisor = 1.0 + WEAPON_ZOOM_FOV_GRADE_SLOPE * (grade as f32);
     let fov = base / divisor;
@@ -2788,6 +2806,16 @@ pub fn zoom_fov_for_sight(family: WeaponFamily, sight_part_hint: Option<&str>) -
         fov.clamp(10.0, 120.0)
     } else {
         base
+    }
+}
+
+/// Returns `ZoomedRecoilAnimScale` for a weapon manufacturer (`0.9` for Maliwan per `WEAPON_VISUALS.md` section 23;
+/// class default `0.1` otherwise).
+pub fn zoomed_recoil_anim_scale_for_manufacturer(manufacturer: Option<&str>) -> f32 {
+    if manufacturer.is_some_and(|m| m.to_ascii_lowercase().contains("maliwan")) {
+        MALIWAN_ZOOMED_RECOIL_ANIM_SCALE
+    } else {
+        DEFAULT_ZOOMED_RECOIL_ANIM_SCALE
     }
 }
 
@@ -2947,9 +2975,10 @@ impl AdsState {
 
     /// Default ADS zoom FOV (`WeaponTypeDefinition.ZoomedEndFOV`) in degrees for each Borderlands 2 weapon family.
     ///
-    /// Confirmed in running `Borderlands2.exe` (2026-12-13 `bl-sdk` live probe across 25+ loaded
+    /// Confirmed in running `Borderlands2.exe` (2026-12-13 `bl-sdk` live probe & cooked `Startup.upk` across all 33
     /// `WeaponTypeDefinition`s): Shotgun `60.0`, Pistol `50.0`, AssaultRifle `45.0`, Smg `45.0`,
-    /// Launcher `45.0`, SniperRifle `30.0..=34.0` (Jakobs `32.0`, Hyperion `30.0`, Maliwan `34.0`).
+    /// Launcher `45.0`, SniperRifle `30.0..=38.0` (Jakobs default `32.0`; use [`Self::default_zoom_fov_for_manufacturer`]
+    /// for per-brand Sniper base FOVs).
     pub const fn default_zoom_fov(family: WeaponFamily) -> f32 {
         match family {
             WeaponFamily::SniperRifle => 32.0,
@@ -2959,6 +2988,28 @@ impl AdsState {
             WeaponFamily::Pistol => 50.0,
             WeaponFamily::Shotgun => 60.0,
         }
+    }
+
+    /// Default ADS zoom FOV (`WeaponTypeDefinition.ZoomedEndFOV`) in degrees with per-manufacturer Sniper base FOVs
+    /// from cooked `Startup.upk` (Hyperion `30°`, Jakobs `32°`, Maliwan `34°`, Dahl `36°`, Vladof `38°`).
+    pub fn default_zoom_fov_for_manufacturer(family: WeaponFamily, manufacturer: Option<&str>) -> f32 {
+        if family == WeaponFamily::SniperRifle
+            && let Some(raw) = manufacturer
+        {
+            let lower = raw.trim().to_ascii_lowercase();
+            if lower.contains("hyperion") {
+                return 30.0;
+            } else if lower.contains("jakobs") {
+                return 32.0;
+            } else if lower.contains("maliwan") {
+                return 34.0;
+            } else if lower.contains("dahl") {
+                return 36.0;
+            } else if lower.contains("vladof") {
+                return 38.0;
+            }
+        }
+        Self::default_zoom_fov(family)
     }
 
     /// ADS zoom FOV in degrees when a weapon mounts a [`WeaponOpticKind::MagnifyingScope`].
@@ -3134,6 +3185,12 @@ impl AdsState {
         self.zoomed_recoil_anim_scale
     }
 
+    /// Sets `ZoomedRecoilAnimScale` from a weapon manufacturer name (`0.9` Maliwan, `0.1` default;
+    /// `WEAPON_VISUALS.md` section 23).
+    pub fn set_manufacturer_recoil_scale(&mut self, manufacturer: Option<&str>) {
+        self.set_zoomed_recoil_anim_scale(zoomed_recoil_anim_scale_for_manufacturer(manufacturer));
+    }
+
     /// Linear `ZoomEffect` in `0.0..=1.0` over `ZoomTime` (`0.20 s`, `NATIVE_WEAPON_TRIGGER_AMMO.md` section 4A).
     pub fn zoom_effect(&self) -> f32 {
         if self.blend.is_finite() {
@@ -3149,8 +3206,14 @@ impl AdsState {
         1.0 - self.zoom_effect()
     }
 
-    /// Target horizontal world FOV at full ADS using Borderlands 2's live-confirmed vertical tangent-scale formula
-    /// ([`aimed_fov_deg_vertical_tangent`]; `WEAPON_VISUALS.md` section 24).
+    /// Clamped dynamic accuracy-pool cone scale `(1.0 - ZoomEffect).clamp(0.0, 1.0)` for ADS spread wiring
+    /// alongside `PlayWorld::effective_ads_spread_multiplier`.
+    pub fn dynamic_accuracy_pool_scale(&self) -> f32 {
+        (1.0 - self.zoom_effect()).clamp(0.0, 1.0)
+    }
+
+    /// Target horizontal world FOV at full ADS using Borderlands 2's vertical tangent-scale formula anchored to
+    /// `base_fov_deg` ([`aimed_fov_deg_vertical_tangent`]; `WEAPON_VISUALS.md` section 24).
     pub fn aimed_fov_deg_vertical_tangent(&self, base_fov_deg: f32, aspect: f32) -> f32 {
         let base = if base_fov_deg.is_finite() && base_fov_deg > 1.0 && base_fov_deg < 180.0 {
             base_fov_deg
@@ -3161,7 +3224,7 @@ impl AdsState {
     }
 
     /// Effective horizontal FOV in degrees for an explicit viewport `aspect`, following Borderlands 2's confirmed
-    /// `ZoomedFOVLerpPct = 0.35` hold-then-narrow curve and live-confirmed vertical tangent-scale target
+    /// `ZoomedFOVLerpPct = 0.35` hold-then-narrow curve and vertical tangent-scale target
     /// ([`aimed_fov_deg_vertical_tangent`]; `WEAPON_VISUALS.md` section 24).
     pub fn effective_fov_deg_with_aspect(&self, base_fov_deg: f32, aspect: f32) -> f32 {
         let base = if base_fov_deg.is_finite() && base_fov_deg > 0.0 {
@@ -3178,10 +3241,27 @@ impl AdsState {
     }
 
     /// Effective horizontal FOV in degrees at default 16:9 aspect (`BL2_DEFAULT_ASPECT_RATIO`), following
-    /// Borderlands 2's confirmed `ZoomedFOVLerpPct = 0.35` curve and vertical tangent-scale `AimedFov` target
-    /// (`docs/verification/WEAPON_VISUALS.md` section 24: `~80.4°` AR `45°`, `~99.3°` Shotgun `60°` at `90°` hip).
+    /// Borderlands 2's confirmed `ZoomedFOVLerpPct = 0.35` curve and `70°`-baseline vertical tangent-scale target
+    /// (every family with `zoom_fov_deg < 70°` zooms IN strictly below `base_fov_deg`).
     pub fn effective_fov_deg(&self, base_fov_deg: f32) -> f32 {
         self.effective_fov_deg_with_aspect(base_fov_deg, BL2_DEFAULT_ASPECT_RATIO)
+    }
+
+    /// UE3 `FOVScale` mouse sensitivity multiplier `tan(effective_fov / 2) / tan(base_fov / 2)` clamped to
+    /// `0.05..=1.0`, so aiming down sights smoothly slows camera turn rate proportional to optical magnification.
+    pub fn fov_sensitivity_scale(&self, base_fov_deg: f64) -> f64 {
+        let base = if base_fov_deg.is_finite() && base_fov_deg > 1.0 && base_fov_deg < 180.0 {
+            base_fov_deg
+        } else {
+            f64::from(BL2_REFERENCE_FOV_SETTING_DEG)
+        };
+        let eff = f64::from(self.effective_fov_deg(base as f32));
+        let denom = tan_f64(base.to_radians() * 0.5);
+        let numer = tan_f64(eff.to_radians() * 0.5);
+        if !(denom.is_finite() && numer.is_finite() && denom > 1e-6) {
+            return 1.0;
+        }
+        (numer / denom).clamp(0.05, 1.0)
     }
 
     /// Controller `GetFOVAngle()` in BL2's native un-widened angle space (`BL2_GLOBAL_DEFAULT_FOV_DEG = 70.0°` at
@@ -4704,21 +4784,42 @@ mod firing_profile_tests {
     #[test]
     fn p3_aimed_fov_vertical_tangent_matches_live_4deg_turn_measurements() {
         let wide = 16.0_f32 / 9.0;
-        // Live 4-degree turn measurements (`WEAPON_VISUALS.md` section 24):
-        // AR (zoom 45) -> ~80.4 deg horizontal; Shotgun (zoom 60) -> ~99.3 deg horizontal at 90 deg setting.
-        let ar_fov = aimed_fov_deg_vertical_tangent(45.0, wide, 90.0, 90.0);
-        let sg_fov = aimed_fov_deg_vertical_tangent(60.0, wide, 90.0, 90.0);
+        // BL2 70-degree tangent baseline (`2 * atan(tan(base/2) * tan(zoom/2) / tan(70/2))`):
+        // At PlayWorld's 90 deg horizontal hip FOV, ALL families zoom IN at BL2's true magnification ratios
+        // (AR 45 deg -> ~61.22 deg = 1.69x, Pistol 50 deg -> ~67.32 deg = 1.50x, Shotgun 60 deg -> ~79.01 deg = 1.21x).
+        let ar_fov_90 = aimed_fov_deg_vertical_tangent(45.0, wide, 90.0, 90.0);
+        let sg_fov_90 = aimed_fov_deg_vertical_tangent(60.0, wide, 90.0, 90.0);
+        let pistol_fov_90 = aimed_fov_deg_vertical_tangent(50.0, wide, 90.0, 90.0);
         assert!(
-            (ar_fov - 80.38).abs() < 0.2,
-            "AR 45 deg zoom must map to ~80.4 deg horiz at 16:9, got {ar_fov}"
+            (ar_fov_90 - 61.22).abs() < 0.2,
+            "AR 45 deg zoom at 90 deg hip must map to ~61.22 deg horiz (1.69x), got {ar_fov_90}"
         );
         assert!(
-            (sg_fov - 99.32).abs() < 0.2,
-            "Shotgun 60 deg zoom must map to ~99.3 deg horiz at 16:9, got {sg_fov}"
+            (pistol_fov_90 - 67.32).abs() < 0.2,
+            "Pistol 50 deg zoom at 90 deg hip must map to ~67.32 deg horiz (1.50x), got {pistol_fov_90}"
         );
-        // Narrower aspect narrows aimed FOV; lower FOV setting narrows aimed FOV.
-        assert!(aimed_fov_deg_vertical_tangent(45.0, 4.0 / 3.0, 90.0, 90.0) < ar_fov);
-        assert!(aimed_fov_deg_vertical_tangent(45.0, wide, 70.0, 70.0) < ar_fov);
+        assert!(
+            (sg_fov_90 - 79.01).abs() < 0.2 && sg_fov_90 < 90.0,
+            "Shotgun 60 deg zoom at 90 deg hip must zoom IN to ~79.01 deg horiz (1.21x), got {sg_fov_90}"
+        );
+        // At BL2's 16:9 horizontal hip FOV (~109.9 deg, matching live vertical 77.552 deg at 16:9),
+        // the same 70-degree tangent baseline reproduces the live 4-degree turn measurements
+        // (`WEAPON_VISUALS.md` section 24: AR ~80.4 deg, Shotgun ~99.3 deg).
+        let bl2_16x9_hip_hfov = (2.0
+            * atan_f64(tan_f64(f64::from(BL2_LIVE_DEFAULT_FOV_DEG).to_radians() * 0.5) * f64::from(wide)))
+            .to_degrees() as f32;
+        let ar_fov_110 = aimed_fov_deg_vertical_tangent(45.0, wide, bl2_16x9_hip_hfov, bl2_16x9_hip_hfov);
+        let sg_fov_110 = aimed_fov_deg_vertical_tangent(60.0, wide, bl2_16x9_hip_hfov, bl2_16x9_hip_hfov);
+        assert!(
+            (ar_fov_110 - 80.38).abs() < 0.2,
+            "AR 45 deg zoom at BL2 16:9 hip ({bl2_16x9_hip_hfov}) must match live ~80.4 deg, got {ar_fov_110}"
+        );
+        assert!(
+            (sg_fov_110 - 99.32).abs() < 0.2 && sg_fov_110 < bl2_16x9_hip_hfov,
+            "Shotgun 60 deg zoom at BL2 16:9 hip ({bl2_16x9_hip_hfov}) must match live ~99.3 deg, got {sg_fov_110}"
+        );
+        // Lower hip FOV setting narrows aimed FOV proportionally.
+        assert!(aimed_fov_deg_vertical_tangent(45.0, wide, 70.0, 70.0) < ar_fov_90);
         // Unusable inputs fall back cleanly.
         assert_eq!(aimed_fov_deg_vertical_tangent(f32::NAN, wide, 90.0, 88.0), 88.0);
         assert_eq!(aimed_fov_deg_vertical_tangent(0.5, wide, 90.0, 88.0), 88.0);
@@ -4727,12 +4828,13 @@ mod firing_profile_tests {
         let mut ar_ads = AdsState::new(WeaponFamily::AssaultRifle);
         ar_ads.set_aiming(true);
         ar_ads.step(0.25);
-        assert!((ar_ads.effective_fov_deg(90.0) - ar_fov).abs() < 1e-3);
+        assert!((ar_ads.effective_fov_deg(90.0) - ar_fov_90).abs() < 1e-3);
 
         let mut sg_ads = AdsState::new(WeaponFamily::Shotgun);
         sg_ads.set_aiming(true);
         sg_ads.step(0.25);
-        assert!((sg_ads.effective_fov_deg(90.0) - sg_fov).abs() < 1e-3);
+        assert!((sg_ads.effective_fov_deg(90.0) - sg_fov_90).abs() < 1e-3);
+        assert!(sg_ads.effective_fov_deg(90.0) < 90.0);
     }
 
     #[test]
@@ -4800,6 +4902,58 @@ mod firing_profile_tests {
             "ADS/hip kick ratio must match fov_ratio * zoom_multiplier ({}), got {ratio}",
             expected_fov_ratio * 1.4
         );
+    }
+
+    #[test]
+    fn ads_fov_strictly_zooms_in_for_all_6_families() {
+        let families = [
+            WeaponFamily::Pistol,
+            WeaponFamily::Smg,
+            WeaponFamily::Shotgun,
+            WeaponFamily::AssaultRifle,
+            WeaponFamily::SniperRifle,
+            WeaponFamily::Launcher,
+        ];
+
+        for base_fov in [90.0_f32, 110.0_f32] {
+            for family in families {
+                let mut ads = AdsState::new(family);
+                // Hip-fire: sensitivity scale == 1.0, dynamic accuracy pool scale == 1.0.
+                assert!((ads.fov_sensitivity_scale(f64::from(base_fov)) - 1.0).abs() < 1e-6);
+                assert!((ads.dynamic_accuracy_pool_scale() - 1.0).abs() < 1e-6);
+
+                ads.set_aiming(true);
+                ads.step(0.25);
+                assert!((ads.blend - 1.0).abs() < 1e-5);
+                assert!((ads.dynamic_accuracy_pool_scale() - 0.0).abs() < 1e-6);
+
+                let eff = ads.effective_fov_deg(base_fov);
+                assert!(
+                    eff < base_fov,
+                    "{family:?} at base_fov={base_fov} must strictly zoom IN, got eff={eff}"
+                );
+                let sens = ads.fov_sensitivity_scale(f64::from(base_fov));
+                let expected_sens = (tan_f64(f64::from(eff).to_radians() * 0.5)
+                    / tan_f64(f64::from(base_fov).to_radians() * 0.5))
+                .clamp(0.05, 1.0);
+                assert!(
+                    (sens - expected_sens).abs() < 1e-6,
+                    "{family:?} sensitivity scale mismatch: got {sens}, expected {expected_sens}"
+                );
+                assert!(sens < 1.0 && sens >= 0.05);
+            }
+        }
+
+        // Per-manufacturer Sniper default ZoomedEndFOV (cooked Startup.upk):
+        assert_eq!(AdsState::default_zoom_fov_for_manufacturer(WeaponFamily::SniperRifle, Some("Hyperion")), 30.0);
+        assert_eq!(AdsState::default_zoom_fov_for_manufacturer(WeaponFamily::SniperRifle, Some("Jakobs")), 32.0);
+        assert_eq!(AdsState::default_zoom_fov_for_manufacturer(WeaponFamily::SniperRifle, Some("Maliwan")), 34.0);
+        assert_eq!(AdsState::default_zoom_fov_for_manufacturer(WeaponFamily::SniperRifle, Some("Dahl")), 36.0);
+        assert_eq!(AdsState::default_zoom_fov_for_manufacturer(WeaponFamily::SniperRifle, Some("Vladof")), 38.0);
+
+        // Maliwan zoomed recoil anim scale helper = 0.9; others = 0.1.
+        assert!((zoomed_recoil_anim_scale_for_manufacturer(Some("Maliwan")) - 0.9).abs() < 1e-6);
+        assert!((zoomed_recoil_anim_scale_for_manufacturer(Some("Dahl")) - 0.1).abs() < 1e-6);
     }
 }
 

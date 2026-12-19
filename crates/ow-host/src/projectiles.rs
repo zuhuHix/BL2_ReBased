@@ -105,6 +105,9 @@ pub struct ActiveProjectile {
     pub vel: V3,
     pub air_friction: f64,
     pub gravity_uu_s2: f64,
+    /// Constant world-space acceleration `[ax, ay, az]` in `uu/s^2` (`FiringModeDefinition.Acceleration`, e.g.
+    /// Hail `Z = -1300`, Fibber `Z = -800`, Tinderbox `Z = -200`, Longbow `Z = -180`).
+    pub acceleration_uu_s2: V3,
     pub trace_extent_uu: f64,
     pub damage: f64,
     pub element: DamageElement,
@@ -623,6 +626,11 @@ impl ProjectileWorld {
                         } else {
                             0.0
                         },
+                        acceleration_uu_s2: if is_finite(profile.acceleration_uu_s2) {
+                            profile.acceleration_uu_s2
+                        } else {
+                            [0.0; 3]
+                        },
                         trace_extent_uu: if profile.trace_extent_uu.is_finite() && profile.trace_extent_uu > 0.0 {
                             profile.trace_extent_uu
                         } else {
@@ -695,26 +703,31 @@ impl ProjectileWorld {
         } else {
             element
         };
+        let mut vel = scale(dir, speed);
+        if spec.upward_velocity_bonus.is_finite() {
+            vel[2] += spec.upward_velocity_bonus;
+        }
         let id = self.alloc_id();
         let proj = ActiveProjectile {
             id,
             kind: ProjectileKind::ThrownWeapon,
             pos: origin,
             prev_pos: origin,
-            vel: scale(dir, speed),
+            vel,
             air_friction: 0.0,
             gravity_uu_s2: if spec.gravity_scale.is_finite() {
                 spec.gravity_scale * GRAVITY_BASE_UU_S2
             } else {
                 crate::weapon_firing_data::DEFAULT_TEDIORE_GRAVITY_SCALE * GRAVITY_BASE_UU_S2
             },
+            acceleration_uu_s2: [0.0; 3],
             trace_extent_uu: 0.0,
             damage: direct_damage,
             element: throw_element,
             splash: Some(SplashSpec {
                 radius: splash_radius,
                 damage_scale: 1.0,
-                full_damage: false,
+                full_damage: spec.full_damage,
                 falloff: EXPLOSIVE_FALLOFF,
                 momentum: 0.0,
                 element: throw_element,
@@ -762,7 +775,13 @@ impl ProjectileWorld {
             if drag.is_finite() {
                 p.vel = scale(p.vel, drag);
             }
-            // 2. Gravity (`WEAPON_PROJECTILES.md:61`, confirmed live for Tediore throws; 0 for bullets/rockets).
+            // 2. Gravity (`WEAPON_PROJECTILES.md:61`, confirmed live for Tediore throws; 0 for bullets/rockets)
+            //    and constant `FiringModeDefinition.Acceleration` (e.g. Hail Z=-1300, Fibber Z=-800).
+            if is_finite(p.acceleration_uu_s2) {
+                p.vel[0] += p.acceleration_uu_s2[0] * dt;
+                p.vel[1] += p.acceleration_uu_s2[1] * dt;
+                p.vel[2] += p.acceleration_uu_s2[2] * dt;
+            }
             p.vel[2] -= p.gravity_uu_s2 * dt;
 
             // Clamp speed to sane finite cap so negative AirFriction gyrojets never overflow.
@@ -937,6 +956,7 @@ impl ProjectileWorld {
                         vel: scale(child_dir, speed_now),
                         air_friction: p.air_friction,
                         gravity_uu_s2: p.gravity_uu_s2,
+                        acceleration_uu_s2: p.acceleration_uu_s2,
                         trace_extent_uu: p.trace_extent_uu,
                         damage: p.damage,
                         element: p.element,
@@ -3532,5 +3552,64 @@ mod tests {
         assert!((rocket_splash_damage_falloff(300.0, 225.0, 250.0, true, None) - 300.0).abs() < 1e-6);
         assert_eq!(rocket_splash_damage_falloff(300.0, 260.0, 250.0, false, None), 0.0);
         assert_eq!(rocket_splash_damage_falloff(f64::NAN, 10.0, 250.0, false, None), 0.0);
+    }
+
+    #[test]
+    fn torgue_gyrojet_acceleration_and_splash() {
+        // Synthetic Torgue Pistol gyrojet: LightBullet, speed=800 uu/s, AirFriction=-8.0, splash radius=90 uu.
+        let mut prof = WeaponFiringProfile::default_hitscan();
+        prof.fire_kind = WeaponFireKind::LightBullet;
+        prof.speed_uu_s = 800.0;
+        prof.air_friction = -8.0;
+        prof.element = DamageElement::Explosive;
+        prof.impact_splash = Some(SplashSpec {
+            radius: 90.0,
+            damage_scale: 1.0,
+            full_damage: true,
+            falloff: EXPLOSIVE_FALLOFF,
+            momentum: 1000.0,
+            element: DamageElement::Explosive,
+        });
+
+        let mut pw = ProjectileWorld::new();
+        let cw = CollisionWorld::new(Vec::new());
+        let target_pawn = synth_obj_refs(1)[0];
+        let targets = [PawnTarget {
+            pawn: target_pawn,
+            location: [600.0, 0.0, 50.0],
+            shape: Shape::Cylinder { radius: 34.0, half_height: 88.0 },
+            head_zone_fraction: 0.25,
+            head_bone: Some("Head".to_string()),
+        }];
+        let mut rng = GameRng::from_world_seed(42, ParityMode::Off);
+        let mut pat = 0;
+
+        let spawned = pw.spawn_shot(&prof, [0.0, 0.0, 50.0], Rotator::default(), 1, 0.0, 100.0, None, &mut pat, &mut rng, &cw, &targets);
+        assert_eq!(spawned.spawned_ids.len(), 1);
+        let mut prev_speed = pw.active()[0].vel[0];
+        assert!((prev_speed - 800.0).abs() < 1e-6);
+
+        let dt = 1.0 / 60.0;
+        let mut saw_direct = false;
+        let mut saw_splash = false;
+        let mut flight_ticks = 0u32;
+        for _ in 0..120 {
+            let rep = pw.step(dt, &cw, &targets, &mut rng);
+            if !rep.direct_hits.is_empty() || !rep.splash_hits.is_empty() {
+                saw_direct = rep.direct_hits.iter().any(|h| h.target == Some(target_pawn));
+                saw_splash = rep.splash_hits.iter().any(|h| h.target == target_pawn && (h.damage - 100.0).abs() < 1e-6);
+                break;
+            }
+            let cur_speed = pw.active()[0].vel[0];
+            assert!(
+                cur_speed > prev_speed * (1.0 + 7.99 * dt),
+                "gyrojet speed must accelerate each tick with AirFriction=-8 (prev={prev_speed}, cur={cur_speed})"
+            );
+            prev_speed = cur_speed;
+            flight_ticks += 1;
+        }
+        assert!(flight_ticks >= 5, "gyrojet should fly multiple ticks before impact");
+        assert!(saw_direct, "gyrojet must deliver direct hit on impact");
+        assert!(saw_splash, "gyrojet must trigger splash hit on impact");
     }
 }
