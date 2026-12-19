@@ -2657,7 +2657,7 @@ mod tests {
         );
         let right_clear = px(220, 72);
         assert!(
-            right_clear[2] > right_clear[0] + 40,
+            u16::from(right_clear[2]) > u16::from(right_clear[0]) + 40,
             "center-right viewport must remain unobstructed for live 3D boss, got {:?}",
             right_clear
         );
@@ -2666,7 +2666,7 @@ mod tests {
         for y in 55..115 {
             for x in 30..110 {
                 let p = px(x, y);
-                if p[0] > 180 && p[0] > p[2] + 80 {
+                if p[0] > 180 && u16::from(p[0]) > u16::from(p[2]) + 80 {
                     warm_title_pixels += 1;
                 }
             }

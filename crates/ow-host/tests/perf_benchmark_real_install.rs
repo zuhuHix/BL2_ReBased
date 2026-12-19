@@ -744,7 +744,12 @@ fn real_install_startup_and_collision_perf_benchmark() {
     let sanctuary_pkg = measure_cold_and_repeat_package_load("Sanctuary_P.upk", &sanctuary_path);
 
     // 2. Scene open (`DefStore::open` + `Scene::load_at` on Glacial_P) and `CollisionWorld` construction.
-    Package::clear_load_cache();
+    {
+        let _cache_guard = PACKAGE_CACHE_BENCH_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Package::clear_load_cache();
+    }
     let (map_name, map_file) =
         sanctuary::resolve_map(&cooked, "Glacial_P").expect("resolve Glacial_P map package");
 
