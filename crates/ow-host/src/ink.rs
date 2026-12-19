@@ -144,7 +144,7 @@ fn compute_bl2_ink_alpha(
     let gy = (1.2 * rel_bl + 1.2 * rel_b + 1.2 * rel_br)
            - (1.2 * rel_tl + 1.2 * rel_t + 1.2 * rel_tr);
     let g = sqrt(gx * gx + gy * gy);
-    let edge = smoothstep(0.18, 1.25, g);
+    let edge = smoothstep(0.22, 1.28, g);
     return clamp(edge * strength, 0.0, 1.0);
 }
 
@@ -265,7 +265,7 @@ pub fn eval_willow_ink_edge(z_c: f32, z_neighbors_3x3: [f32; 8], strength: f32) 
     let gy = (v_diag * r_bl + v_axis * r_b + v_diag * r_br)
         - (v_diag * r_tl + v_axis * r_t + v_diag * r_tr);
     let g = sqrt_f64(gx * gx + gy * gy) as f32;
-    let u = ((g - 0.18) / (1.25 - 0.18)).clamp(0.0, 1.0);
+    let u = ((g - 0.22) / (1.28 - 0.22)).clamp(0.0, 1.0);
     let edge = u * u * (3.0 - 2.0 * u);
     (edge * strength).clamp(0.0, 1.0)
 }
@@ -726,7 +726,7 @@ mod tests {
         assert!(standalone.contains("fn apply_bl2_ink"));
         assert!(standalone.contains("z_c >= 65000.0"));
         assert!(standalone.contains("244.0 / 255.0"));
-        assert!(standalone.contains("smoothstep(0.18, 1.25, g)"));
+        assert!(standalone.contains("smoothstep(0.22, 1.28, g)"));
         assert!(standalone.contains("mix(1.0, 0.14, clamp(ink_alpha * 0.88, 0.0, 1.0))"));
 
         let start = BL2_INK_HELPERS_WGSL
@@ -783,6 +783,18 @@ mod tests {
         assert!(corner_edge > 0.45, "90-deg corner must produce strong ink edge, got {corner_edge}");
         let corner_rgb = apply_willow_ink_rgb([0.8, 0.8, 0.8], corner_edge);
         assert!(corner_rgb[0] < 0.55, "90-deg corner must darken multiplicatively: {corner_rgb:?}");
+
+        // 3b. Subtle micro rock-crease depth ripples (~1.7% relative jump, g ~ 0.20) stay cleanly
+        //     below the 0.22 smoothstep floor so rocky hillsides avoid dark crease chatter.
+        let micro_crease = eval_willow_ink_edge(
+            400.0,
+            [400.0, 400.0, 406.5, 400.0, 406.5, 400.0, 400.0, 406.5],
+            1.0,
+        );
+        assert_eq!(
+            micro_crease, 0.0,
+            "subtle micro rock-crease depth ripple must stay un-inked, got {micro_crease}"
+        );
 
         // 4. Flat sloped floor (eye height 70 uu, horizontal look, 1280x720, vfov=70 deg):
         //    every row below horizon stays above 244/255 cutoff -> zero floor banding!

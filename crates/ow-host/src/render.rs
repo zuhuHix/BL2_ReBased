@@ -673,30 +673,50 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         // observation 2026-12-15; formula UNVERIFIED; zero effect when fog_max == 0.0).
         let sky = strip_sky.rgb * material.sky.y;
         let cloud_colour = strip_cloud.rgb * material.sky.y * material.sky.z;
-        let coverage = clamp(cloud * material.sky.w, 0.0, 1.0);
-        var sky_rgb = mix(sky, cloud_colour, coverage);
+        let sky_twilight = clamp(globals.lightmap_tint.w, 0.0, 1.0);
+        // Daytime skies (`sky_twilight < 0.15`) display rich bright sunlit clouds using the lifted
+        // `SKY_CLOUD_CAP_SCALE` (0.58), while Glacial twilight smoothly tempers cloud opacity and
+        // brightness to keep moody arctic dusk clouds authentic (UNVERIFIED live calibration).
+        let twilight_cloud_scale = mix(1.0, 0.28, smoothstep(0.05, 0.35, sky_twilight));
+        let coverage = clamp(cloud * material.sky.w * twilight_cloud_scale, 0.0, 1.0);
+        let day_cloud_boost = mix(1.28, 1.0, smoothstep(0.05, 0.35, sky_twilight));
+        var sky_rgb = mix(sky, cloud_colour * day_cloud_boost, coverage);
         // When a dynamic Day/Night twilight cycle is active (`lightmap_tint.w > 0`), harmonize the
         // cooked sky-strip zenith & upper dome with the live twilight skylight chromaticity so the
-        // upper sky matches real Borderlands 2's vibrant arctic twilight instead of flat slate-grey
-        // (zero effect on static maps such as Sanctuary_P where lightmap_tint.w == 0; UNVERIFIED).
-        let sky_twilight = clamp(globals.lightmap_tint.w, 0.0, 1.0);
+        // upper sky matches real Borderlands 2's vibrant arctic sapphire-blue twilight without
+        // lavender cast (zero effect on static maps where lightmap_tint.w == 0; UNVERIFIED).
         if (sky_twilight > 0.0) {
             let sky_luma = max(dot(sky_rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.05);
             let twilight_hue = clamp(globals.lightmap_tint.rgb, vec3<f32>(0.05), vec3<f32>(1.6));
-            // Cool periwinkle twilight sky zenith matching live BL2 Glacial_P (~[78, 135, 231]).
-            let twilight_sky = vec3<f32>(twilight_hue.r * 0.98, twilight_hue.g * 0.85, twilight_hue.b * 1.18)
+            // Clean arctic sapphire twilight sky zenith without lavender R-excess (UNVERIFIED).
+            let twilight_sky = vec3<f32>(twilight_hue.r * 0.80, twilight_hue.g * 1.02, twilight_hue.b * 1.16)
                 * (sky_luma * 1.16);
             sky_rgb = mix(sky_rgb, twilight_sky, sky_twilight * 0.78);
+        }
+        let to_sky = in.world_pos - globals.camera_pos.xyz;
+        let sky_len = length(to_sky);
+        var ray_dir = vec3<f32>(1.0, 0.0, 0.0);
+        if (sky_len > 1e-4) {
+            ray_dir = to_sky / sky_len;
+        }
+        // Soft daytime sun forward-scatter glow & solar disc halo for daytime skies (`sky_twilight == 0`
+        // with active directional sun; strictly zero under Glacial twilight; UNVERIFIED live calibration).
+        if (sky_twilight <= 0.001) {
+            let sun_dir_len = length(globals.sun_dir.xyz);
+            let sun_peak = max(globals.sun.r, max(globals.sun.g, globals.sun.b));
+            if (sun_dir_len > 1e-4 && sun_peak > 1e-3 && ray_dir.z > -0.15) {
+                let sun_dir = globals.sun_dir.xyz / sun_dir_len;
+                let cos_sun = max(dot(ray_dir, sun_dir), 0.0);
+                let sun_halo = pow(cos_sun, 18.0) * 0.34 + pow(cos_sun, 160.0) * 0.85;
+                let horizon_gate = smoothstep(-0.12, 0.08, ray_dir.z);
+                let sun_tint = clamp(globals.sun.rgb * globals.params.x, vec3<f32>(0.25), vec3<f32>(1.35));
+                let glow_col = mix(vec3<f32>(0.92, 0.96, 1.0), sun_tint * vec3<f32>(1.08, 1.04, 0.96), 0.45);
+                sky_rgb = sky_rgb + glow_col * (sun_halo * horizon_gate * (1.0 - coverage * 0.45));
+            }
         }
         let fog_max_sky = clamp(globals.sky_upper.w, 0.0, 1.0);
         let fog2_max_sky = clamp(globals.fog2_color_max.w, 0.0, 1.0);
         if (fog_max_sky > 0.0 || fog2_max_sky > 0.0) {
-            let to_sky = in.world_pos - globals.camera_pos.xyz;
-            let sky_len = length(to_sky);
-            var ray_dir = vec3<f32>(1.0, 0.0, 0.0);
-            if (sky_len > 1e-4) {
-                ray_dir = to_sky / sky_len;
-            }
             let sky_end_z = globals.camera_pos.z + ray_dir.z * SKY_FOG_DIST;
             let sky_fog = eval_combined_height_fog(globals.camera_pos.z, sky_end_z, SKY_FOG_DIST, ray_dir);
             let is_linear_only = globals.params.y <= 0.0 && fog2_max_sky <= 0.0;
@@ -707,7 +727,16 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             );
             let sky_factor = clamp(sky_fog.factor * zenith_clear, 0.0, 0.98);
             if (sky_factor > 0.0) {
-                sky_rgb = mix(sky_rgb, sky_fog.color, sky_factor);
+                var horizon_fog_col = sky_fog.color;
+                if (sky_twilight <= 0.001 && !is_linear_only) {
+                    // Luminous cyan horizon lift for cool arctic daytime height fog (`twilight == 0`,
+                    // e.g. SouthernShelf_P); leaves Glacial twilight and warm fog invariant (UNVERIFIED).
+                    let cool_fog = clamp(horizon_fog_col.b - horizon_fog_col.r * 0.85, 0.0, 1.0);
+                    let arctic_lift = 1.0
+                        + smoothstep(0.04, 0.25, cool_fog) * 0.22 * (1.0 - smoothstep(0.05, 0.42, ray_dir.z));
+                    horizon_fog_col = horizon_fog_col * arctic_lift;
+                }
+                sky_rgb = mix(sky_rgb, horizon_fog_col, sky_factor);
             }
         }
         return vec4<f32>(sky_rgb, 1.0);
@@ -728,13 +757,15 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     if (is_grafitto_decal) {
         // Allowlisted `Prop_Decals.DMat_GrafittoBurrito` inverse-luminance dark-ink graffiti decal
         // (`SANCTUARY_SCENE_IMPORT_GAPS.md` round 3: white-backed Modulate atlas converted to crisp
-        // alpha-blended dark navy-charcoal ink with smooth edge cutoff; UNVERIFIED).
+        // alpha-blended deep charcoal ink with tightened high-contrast edge ramp so sunlit walls do
+        // not wash strokes out to olive-grey; UNVERIFIED).
         let tex_luma = dot(texel.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
-        let ink_cov = clamp((1.0 - tex_luma) * 6.0, 0.0, 0.85);
-        if (ink_cov < 0.04) {
+        let raw_ink = clamp(1.0 - tex_luma, 0.0, 1.0);
+        if (raw_ink < 0.035) {
             discard;
         }
-        base_rgb = vec3<f32>(0.008, 0.014, 0.024);
+        let ink_cov = smoothstep(0.035, 0.28, raw_ink) * 0.96;
+        base_rgb = vec3<f32>(0.0025, 0.0032, 0.0045);
         out_alpha = ink_cov;
     } else if (is_world_map) {
         // 3-channel mask colorization for Roland's HQ holographic map table (`WorldMap_Comp` uploaded
@@ -886,8 +917,11 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                 0.48,
             );
             let frost_mod = 0.42 + 0.66 * frost_patch;
-            let crack_frost_tint = vec3<f32>(0.84, 0.94, 1.0) * (crack_vein * 0.26 + tex_crack * 0.48);
-            let ice_col = max((raw_ice * frost_mod + crack_frost_tint) * material.color.rgb, vec3<f32>(0.008));
+            // Add luminous crystalline icy cyan-white frost veins *after* dark-blue `material.color.rgb`
+            // modulation so fractured ice cracks stay crisp under twilight lighting (UNVERIFIED).
+            let crack_frost_tint =
+                vec3<f32>(0.84, 0.94, 1.0) * ((crack_vein * 0.26 + tex_crack * 0.48) * 0.45);
+            let ice_col = max(raw_ice * frost_mod * material.color.rgb + crack_frost_tint, vec3<f32>(0.008));
 
             let has_snow_col = dot(material.snow.rgb, material.snow.rgb) > 1e-6;
             let snow_base = select(vec3<f32>(0.32, 0.35, 0.38), material.snow.rgb, has_snow_col);
@@ -4803,6 +4837,7 @@ impl SceneRenderer {
     /// GPU light buffer and caches the full slice for automatic per-frame frustum culling.
     pub fn set_dynamic_lights(&mut self, queue: &wgpu::Queue, lights: &[DynamicLight]) {
         let _ = self.update_dynamic_lights(queue, lights);
+        self.sync_terrain_dynamic_lights_and_twilight(queue);
     }
 
     /// Number of active dynamic point/spot lights currently uploaded to the GPU.
@@ -4892,6 +4927,9 @@ impl SceneRenderer {
         );
         queue.write_buffer(&self.lights_buffer, 0, pack_scratch);
         self.dynamic_light_count.store(active, Ordering::Relaxed);
+        if let Some(terrain) = &mut self.terrain {
+            terrain.write_dynamic_lights_packed(queue, pack_scratch, active);
+        }
         *last_cull_camera = cam_snapshot;
         *dirty = false;
         active
@@ -4920,6 +4958,9 @@ impl SceneRenderer {
                     );
                     queue.write_buffer(&self.lights_buffer, 0, &cache.pack_scratch);
                     self.dynamic_light_count.store(active, Ordering::Relaxed);
+                    if let Some(terrain) = &mut self.terrain {
+                        terrain.write_dynamic_lights_packed(queue, &cache.pack_scratch, active);
+                    }
                     cache.dirty = false;
                     cache.last_cull_camera = cam_snapshot;
                 }
@@ -4942,11 +4983,41 @@ impl SceneRenderer {
     /// Attaches or detaches a [`TerrainRenderer`] drawn in the main opaque scene render pass.
     pub fn set_terrain(&mut self, terrain: Option<TerrainRenderer>) {
         self.terrain = terrain;
+        if self.terrain.is_some() {
+            let cache = self.light_cache.get_mut().unwrap_or_else(|e| e.into_inner());
+            if cache.initialized {
+                cache.dirty = true;
+            }
+        }
     }
 
     /// Currently attached [`TerrainRenderer`], if any.
     pub fn terrain(&self) -> Option<&TerrainRenderer> {
         self.terrain.as_ref()
+    }
+
+    /// Mutable reference to the currently attached [`TerrainRenderer`], if any, allowing callers
+    /// such as `play/drawer.rs` to forward per-frame dynamic lights and twilight state directly.
+    pub fn terrain_mut(&mut self) -> Option<&mut TerrainRenderer> {
+        self.terrain.as_mut()
+    }
+
+    /// Synchronizes the attached [`TerrainRenderer`]'s twilight near-fog guard weight and packed
+    /// dynamic point/spot lights from this `SceneRenderer`'s current lighting and light cache
+    /// (**UNVERIFIED** host integration helper).
+    pub fn sync_terrain_dynamic_lights_and_twilight(&mut self, queue: &wgpu::Queue) {
+        let Some(terrain) = &mut self.terrain else {
+            return;
+        };
+        let twilight = if self.lighting.fog.sky_twilight_weight.is_finite() {
+            self.lighting.fog.sky_twilight_weight.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        terrain.set_twilight_weight(twilight);
+        let cache = self.light_cache.get_mut().unwrap_or_else(|e| e.into_inner());
+        let active = self.dynamic_light_count.load(Ordering::Relaxed);
+        terrain.write_dynamic_lights_packed(queue, &cache.pack_scratch, active);
     }
 
     /// Attaches or detaches a [`BspRenderer`] drawn in the main opaque scene render pass.
@@ -5149,15 +5220,21 @@ impl SceneRenderer {
             0,
             &globals_bytes_with_sky_time(view_proj, eye, &self.lighting, sky_tod),
         );
-        if let Some(terrain) = &self.terrain
+        if let Some(terrain) = &mut self.terrain
             && terrain.mesh_count() > 0
         {
+            let twilight = if self.lighting.fog.sky_twilight_weight.is_finite() {
+                self.lighting.fog.sky_twilight_weight.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            terrain.set_twilight_weight(twilight);
             let cam = TerrainCameraUniform {
                 view_proj: *view_proj,
                 camera_pos: eye,
             };
             let light = self.lighting.to_terrain_uniform();
-            let _ = terrain.update_uniforms(queue, &cam, &light);
+            let _ = terrain.update_uniforms_with_twilight(queue, &cam, &light, twilight);
         }
         if let Some(bsp) = &self.bsp
             && bsp.batch_count() > 0
@@ -5983,6 +6060,7 @@ impl Drawer for SceneDrawer {
             .map_err(|e| format!("uploading terrain: {e}"))?;
             let stats = terrain.stats();
             renderer.set_terrain(Some(terrain));
+            renderer.sync_terrain_dynamic_lights_and_twilight(queue);
             (stats.meshes, stats.triangles)
         } else {
             (0, 0)
@@ -9579,6 +9657,255 @@ mod perf_gpu_tests {
             non_switch[0] <= 2 && non_switch[1] <= 2 && non_switch[2] <= 2,
             "non-switch material with stub-only p_emissive must remain dark, got {non_switch:?}"
         );
+        assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
+    }
+
+    #[test]
+    fn wave4_daytime_clouds_sun_glow_twilight_sky_ice_cracks_and_terrain_sync_gpu() {
+        use crate::draw::{
+            Batch, BatchKey, DrawPlan, Instance, MeshData, SectionRange, Vertex,
+            instances_world_bounds,
+        };
+        use crate::frame::Placement;
+        use crate::lighting::{DynamicLight, DynamicLightKind};
+        use ow_core::units::Rotator;
+
+        // 1. WGSL contract checks for Wave 4 sky, graffiti, and FrozenLake crack fixes.
+        assert!(
+            SHADER.contains("vec3<f32>(twilight_hue.r * 0.80, twilight_hue.g * 1.02, twilight_hue.b * 1.16)"),
+            "Glacial twilight sky must use lavender-free arctic sapphire weights (0.80, 1.02, 1.16)"
+        );
+        assert!(
+            SHADER.contains("raw_ice * frost_mod * material.color.rgb + crack_frost_tint"),
+            "Mat_FrozenLake crack_frost_tint must be added after dark-blue material.color modulation"
+        );
+
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .ok()
+        .or_else(|| {
+            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+            .ok()
+        });
+        let Some(adapter) = adapter else {
+            return;
+        };
+        let Ok((device, queue)) =
+            block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        else {
+            return;
+        };
+        let errors = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&errors);
+        device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
+            if let Ok(mut list) = sink.lock() {
+                list.push(e.to_string());
+            }
+        }));
+
+        let build_rgba_tex = |width: u32, height: u32, pixels: &[u8]| -> Result<TextureAsset, String> {
+            use ow_package::package::Package;
+            use ow_package::testkit::{PackageBuilder, words};
+            let byte_len = u32::try_from(pixels.len()).map_err(|_| "pixel size overflow")?;
+            let mut b = PackageBuilder::new_empty();
+            b.names(["None"]);
+            let class = b.add_import("Core", "Class", 0, "Texture2D");
+            let mut payload = words(&[0]);
+            let detail = b.fname("EPixelFormat", 0);
+            let value = b.fname("PF_A8R8G8B8", 0);
+            payload.extend(b.tag_detail("Format", "ByteProperty", &detail, &value));
+            payload.extend(b.none());
+            payload.extend(vec![0u8; 16]);
+            payload.extend(words(&[1, 0, byte_len, byte_len, 0]));
+            payload.extend_from_slice(pixels);
+            payload.extend(words(&[width, height]));
+            b.add_export(class, "Probe", payload);
+            let package = Package::from_decoded(Default::default(), "probe".into(), b.build())
+                .map_err(|e| e.to_string())?;
+            ow_assets::texture::read_texture(&package, 1, 4, &ow_package::props::NoArrayTypes, std::path::Path::new("."))
+                .map_err(|e| e.to_string())
+        };
+        let solid_tex = |bgra: [u8; 4]| -> Result<TextureAsset, String> {
+            build_rgba_tex(4, 4, &bgra.repeat(16))
+        };
+
+        // 2. Daytime bright clouds & sun forward-scatter glow vs Glacial lavender-free twilight sky.
+        let mk_vert = |y: f32, z: f32, u: f32, v: f32| Vertex {
+            position: [0.0, y, z],
+            normal: [-1.0, 0.0, 0.0],
+            uv: [u, v],
+            lightmap_uv: [0.0; 2],
+        };
+        let half_w = 300.0;
+        let z_bot = -200.0;
+        let z_top = 260.0;
+        let sky_quad = MeshData {
+            path: "Synth.Wave4SkyQuad".into(),
+            vertices: vec![
+                mk_vert(-half_w, z_bot, 0.0, 1.0),
+                mk_vert(half_w, z_bot, 1.0, 1.0),
+                mk_vert(half_w, z_top, 1.0, 0.0),
+                mk_vert(-half_w, z_top, 0.0, 0.0),
+            ],
+            indices: vec![0, 1, 2, 0, 2, 3],
+            sections: vec![SectionRange { first_index: 0, index_count: 6 }],
+            lightmap_uvs: false,
+        };
+        let mut sky_slot = constant_slot("Synth.Wave4Sky", [1.0; 3], Blend::Opaque);
+        sky_slot.constant = None;
+        sky_slot.unlit = true;
+        sky_slot.sky = Some(SkyInputs {
+            strip: "Tex.SkyStrip".into(),
+            clouds: "Tex.SkyClouds".into(),
+            time_of_day: 128.0,
+            sky_brightness: 1.0,
+            cloud_brightness: 1.0,
+            cloud_cap_opacity: 1.0,
+        });
+        let sky_affine = Placement::new([200.0, 0.0, 20.0], Rotator::default(), 1.0, [1.0; 3])
+            .affine()
+            .unwrap();
+        let sky_insts = vec![Instance::new(&sky_affine)];
+        let sky_bounds = instances_world_bounds(sky_quad.local_bounds(), &sky_insts);
+        let sky_plan = DrawPlan {
+            meshes: vec![sky_quad],
+            slots: vec![sky_slot],
+            lightings: Vec::new(),
+            batches: vec![Batch {
+                key: BatchKey {
+                    mesh: 0,
+                    section: 0,
+                    material: Some(0),
+                    lighting: None,
+                    two_sided: true,
+                    mirrored: false,
+                },
+                instances: sky_insts,
+                bounds: sky_bounds,
+            }],
+            dynamic_placements: DetMap::new(),
+            stats: Default::default(),
+        };
+        // Strip: top rows = mid blue sky, bottom row (`SKY_HORIZON_ROW = 0.95`) = bright white cloud tint.
+        let strip_tex = || {
+            let mut px = Vec::with_capacity(4 * 16 * 4);
+            for y in 0..16u32 {
+                let bgra = if y >= 14 { [245, 242, 235, 255] } else { [170, 105, 55, 255] };
+                for _ in 0..4 {
+                    px.extend_from_slice(&bgra);
+                }
+            }
+            build_rgba_tex(4, 16, &px)
+        };
+        let render_sky = |lighting: Lighting| -> [u8; 4] {
+            let mut src = |p: &str| {
+                if p == "Tex.SkyStrip" {
+                    strip_tex()
+                } else {
+                    // Dense cloud mask (`R = 255` -> `cloud = 1.0`).
+                    solid_tex([255, 255, 255, 255])
+                }
+            };
+            let mut r = SceneRenderer::new(
+                &device,
+                &queue,
+                wgpu::TextureFormat::Rgba8UnormSrgb,
+                &sky_plan,
+                lighting,
+                &mut src,
+            )
+            .expect("wave4 sky renderer");
+            r.set_ink_outlines(false);
+            let cam = FlyCamera::at([0.0; 3], Rotator::default());
+            let vp = cam.view_projection(48, 48).unwrap();
+            let rgba = r.capture(&device, &queue, (48, 48), &vp, [0.0; 3]).unwrap();
+            let px = &rgba[(16 * 48 + 24) * 4..][..4];
+            [px[0], px[1], px[2], px[3]]
+        };
+
+        let day_toward_sun = Lighting {
+            sun_direction: [0.96, 0.0, 0.28],
+            sun: [1.0, 0.96, 0.88],
+            sky_upper: [0.25, 0.40, 0.65],
+            sky_lower: [0.1, 0.1, 0.1],
+            exposure: 1.0,
+            fog: FogParams::disabled(),
+        };
+        let day_away_sun = Lighting {
+            sun_direction: [-0.96, 0.0, 0.28],
+            ..day_toward_sun
+        };
+        let mut tw_fog = FogParams::disabled();
+        tw_fog.lightmap_tint = Some([0.45, 0.62, 1.0]);
+        tw_fog.sky_twilight_weight = 0.85;
+        let twilight_sky = Lighting {
+            fog: tw_fog,
+            ..day_toward_sun
+        };
+        let px_day_sun = render_sky(day_toward_sun);
+        let px_day_away = render_sky(day_away_sun);
+        let px_twilight = render_sky(twilight_sky);
+        assert!(
+            px_day_away[0] >= 170 && px_day_away[1] >= 180 && px_day_away[2] >= 200,
+            "daytime sunlit cloud cap (SKY_CLOUD_CAP_SCALE=0.58) must render bright sweeping clouds, got {px_day_away:?}"
+        );
+        assert!(
+            px_day_sun[0] > px_day_away[0].saturating_add(15),
+            "daytime sky looking toward sun must add forward-scatter solar halo glow: sun={px_day_sun:?} away={px_day_away:?}"
+        );
+        assert!(
+            px_twilight[2] > px_twilight[1] && px_twilight[1] > px_twilight[0].saturating_add(12),
+            "Glacial twilight sky must stay clean arctic blue-cyan (B > G > R, no lavender cast), got {px_twilight:?}"
+        );
+
+        // 3. SceneRenderer::terrain_mut() and sync_terrain_dynamic_lights_and_twilight() forward
+        //    both dynamic lights and twilight weight into TerrainRenderer.
+        let mut tex_src = |_: &str| solid_tex([180, 180, 180, 255]);
+        let mut r = SceneRenderer::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            &sky_plan,
+            twilight_sky,
+            &mut tex_src,
+        )
+        .expect("wave4 terrain sync renderer");
+        let terrain = TerrainRenderer::from_meshes(
+            &device,
+            &queue,
+            r.scene_color_format(),
+            &[],
+            &mut tex_src,
+        )
+        .expect("synthetic TerrainRenderer");
+        r.set_terrain(Some(terrain));
+        assert!(r.terrain_mut().is_some());
+        let test_light = DynamicLight {
+            level: "Synth".into(),
+            path: "Transient.Wave4Lamp".into(),
+            kind: DynamicLightKind::Point,
+            position: [220.0, 0.0, 40.0],
+            direction: [0.0, 0.0, -1.0],
+            color: [1.0, 0.6, 0.2],
+            brightness: 4.0,
+            radius: 500.0,
+            falloff_exponent: 2.0,
+            inner_cone_deg: 0.0,
+            outer_cone_deg: 44.0,
+            is_static_baked: false,
+        };
+        r.set_dynamic_lights(&queue, &[test_light]);
+        r.sync_terrain_dynamic_lights_and_twilight(&queue);
+        let t_ref = r.terrain().expect("attached terrain");
+        assert_eq!(t_ref.dynamic_light_count(), 1);
+        assert!((t_ref.twilight_weight() - 0.85).abs() < 1e-5);
         assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
     }
 }
