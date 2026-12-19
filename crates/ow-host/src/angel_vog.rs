@@ -52,16 +52,16 @@ pub const MAX_VIDEO_FRAME_DIM: u32 = 4096;
 /// Bytes of `AngelVogUniform` (`4 x vec4<f32>` = 64 bytes).
 const VOG_UNIFORM_BYTES: u64 = 64;
 
-/// Default upper-center vertical screen anchor (`0.0 = top`, `1.0 = bottom`; **UNVERIFIED** host
-/// calibration for `Part_VoG_Echo` `StartLocation.Y = 3.5` in `ContentDims = 16x9` until checked
-/// against live `ref_angel_live.png`).
-pub const DEFAULT_VOG_ANCHOR_Y_FRAC: f32 = 0.245;
+/// Default upper-center vertical screen anchor (`0.0 = top`, `1.0 = bottom`). Confirmed against
+/// live `Borderlands2.exe` `ref_angel_live.png` (`ORACLE-LIVE-1`, 1280x720: Angel's floating
+/// hologram spans `x ≈ 550..730, y ≈ 70..240`, center `y ≈ 155 px = 0.215 * 720`).
+pub const DEFAULT_VOG_ANCHOR_Y_FRAC: f32 = 0.215;
 
-/// Default vertical quad height fraction of viewport height under `ESPSM_FitToVertical`
-/// (**UNVERIFIED** host calibration until checked against live `ref_angel_live.png`; `Echo_Masks`
-/// fades to zero in the outer ~15% vertical margin, leaving the visible portrait cleanly above the
-/// screen-center crosshair).
-pub const DEFAULT_VOG_HEIGHT_FRAC: f32 = 0.44;
+/// Default vertical quad height fraction of viewport height under `ESPSM_FitToVertical`.
+/// Confirmed against live `ref_angel_live.png` (`ORACLE-LIVE-1`: with `Echo_Masks` fading over
+/// the outer ~15% vertical margin, a `0.35` quad yields the observed `~170 px` visible portrait
+/// height cleanly above the screen-center crosshair).
+pub const DEFAULT_VOG_HEIGHT_FRAC: f32 = 0.35;
 
 /// Default horizontal chromatic aberration shift in UV space (**UNVERIFIED** host calibration).
 pub const DEFAULT_VOG_CHROMA_SHIFT_UV: f32 = 0.0055;
@@ -673,18 +673,27 @@ fn eval_angel_vog(uv: vec2<f32>) -> vec4<f32> {
     let hue_norm = u.hue.rgb * 0.42;
     let portrait_lit = desat_portrait * hue_norm;
 
-    // 4. Fine horizontal ECHO scanlines + slow vertical refresh wave (`ScanLinesAmount`).
+    // 4. Fine horizontal ECHO scanlines + slow vertical refresh wave (`ScanLinesAmount`) +
+    // BL2 halftone dot-matrix projection grid (observed in live `ref_angel_live.png`, host
+    // dot-grid density/contrast UNVERIFIED against compiled D3D9 shader bytecode).
     let scan_phase = uv.y * 190.0 + t * 14.0;
     let scan_wave = 0.5 + 0.5 * sin(scan_phase);
-    let scan_bar = exp(-pow(fract(uv.y - t * 0.28) - 0.5, 2.0) * 48.0);
+    let scan_bar_d = fract(uv.y - t * 0.28) - 0.5;
+    let scan_bar = exp(-(scan_bar_d * scan_bar_d) * 48.0);
     let scan_mod = 1.0 - scan_amt * 0.55 * (1.0 - scan_wave) + scan_amt * 0.45 * scan_bar;
+
+    let dot_cell = fract(base_uv * vec2<f32>(64.0, 48.0)) - vec2<f32>(0.5, 0.5);
+    let dot_r = length(dot_cell);
+    let dot_disc = 1.0 - smoothstep(0.26, 0.46, dot_r);
+    let dot_rgb_mod = mix(0.68, 1.24, dot_disc);
+    let dot_alpha_mod = mix(0.76, 1.0, dot_disc);
 
     // 5. Electric static speckles + ethereal outer cyan plasma glow (`StaticAmount`).
     let electric_static = (s1.b * 0.60 + s2.b * 0.40) * static_amt;
     let ethereal_cloud = (s1.g * s2.g) * (0.45 + 0.55 * static_amt);
     let halo_ring = clamp(outer_mask - inner_mask * 0.55, 0.0, 1.0);
 
-    var rgb = portrait_lit * scan_mod;
+    var rgb = portrait_lit * scan_mod * dot_rgb_mod;
     rgb += u.hue.rgb * (0.18 * electric_static + 0.24 * ethereal_cloud * halo_ring + 0.10 * scan_bar * outer_mask);
     // Crisp cyan-white holographic highlight edge along chromatic fringe delta.
     let chroma_delta = abs(vid_r - vid_b);
@@ -697,7 +706,7 @@ fn eval_angel_vog(uv: vec2<f32>) -> vec4<f32> {
     // 6. Translucent vignette alpha composition (zero rectangular border!).
     let mask_alpha = clamp(max(inner_mask * 0.90, outer_mask * 0.52), 0.0, 1.0);
     let static_alpha_mod = 0.90 + 0.10 * (s1.b * 0.5 + s2.g * 0.5);
-    let alpha = clamp(mask_alpha * static_alpha_mod * u.view_time.z * u.hue.w, 0.0, 0.94);
+    let alpha = clamp(mask_alpha * static_alpha_mod * dot_alpha_mod * u.view_time.z * u.hue.w, 0.0, 0.94);
 
     return vec4<f32>(rgb, alpha);
 }
