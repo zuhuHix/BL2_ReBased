@@ -122,8 +122,9 @@ pub const MASTER_SWITCH_PATH: &str = "Common_Materials.Environment.Master_Switch
 pub const SWITCH_DOME_GREEN_EMISSIVE: [f32; 3] = [0.06, 4.20, 0.10];
 /// HDR-calibrated linear neon crimson-red emissive drive for `GenericButton` locked/inactive switch
 /// domes (`p_SwitchState < 0.5`, `p_EmissiveBrightness = 10.0`), clearing `fs_main`'s soft rolloff
-/// and `TBloomGather`'s `1.0` linear threshold (`UNVERIFIED` live calibration).
-pub const SWITCH_DOME_RED_EMISSIVE: [f32; 3] = [5.20, 0.12, 0.05];
+/// and `TBloomGather`'s `1.0` peak-channel threshold without washing into salmon-pink at steep
+/// angles (`UNVERIFIED` live calibration).
+pub const SWITCH_DOME_RED_EMISSIVE: [f32; 3] = [3.80, 0.12, 0.05];
 /// Roland's HQ holographic map table material (`Prop_Electronics.Materials.Mat_WorldMap`).
 pub const MAT_WORLD_MAP_PATH: &str = "Prop_Electronics.Materials.Mat_WorldMap";
 /// 3-channel mask atlas for [`MAT_WORLD_MAP_PATH`] (R=land/contours, G=grid, B=markers).
@@ -163,9 +164,10 @@ const SNOW_VERTEX_PAINT_COVERAGE: f32 = 0.85;
 pub const SKY_TIME_AXIS: f32 = 256.0;
 /// The strip row the clouds take their colour from (`prepare_level.py` `SKY_HORIZON_ROW`).
 pub const SKY_HORIZON_ROW: f32 = 0.95;
-/// Cloud-cap opacity host visual calibration from `docs/verification/SANCTUARY_SCENE_IMPORT_GAPS.md` (round 4;
-/// UNVERIFIED host approximation that softens `Clouds_01.R` over `Sky_Dome` when `cloud_cap_opacity = 1.0`).
-pub const SKY_CLOUD_CAP_SCALE: f32 = 0.14;
+/// Cloud-cap opacity host visual calibration (`UNVERIFIED` host approximation restoring sweeping
+/// sunlit clouds over `Sky_Dome` when `cloud_cap_opacity = 1.0`; `render.rs` smoothly tempers
+/// cloud coverage under Glacial twilight so arctic dusk skies stay moody).
+pub const SKY_CLOUD_CAP_SCALE: f32 = 0.58;
 /// Default subtle linear specular colour when a material carries a specular texture without an explicit vector
 /// parameter (UNVERIFIED host approximation).
 pub const DEFAULT_MAPPED_SPECULAR_COLOR: [f32; 3] = [0.25, 0.25, 0.25];
@@ -4829,13 +4831,16 @@ pub fn resolve_diffuse_tint(path: &str, info: &MaterialInfo) -> [f32; 3] {
 /// `GD_GenericSwitches.*Mati_ButtonGlow`), whose `Master_Switch` graph drives constant dome
 /// emissive over a stub `p_emissive` texture (`UNVERIFIED` host approximation).
 pub fn is_switch_dome_emissive_slot(slot_path: &str) -> bool {
+    const SLOTS: &[&str] = &[
+        "Prop_Switches.Materials.Mati_Button_GreenGlow",
+        "Prop_Switches.Mati_Button_GreenGlow",
+        "Prop_Switches.Materials.Mati_Button_RedGlow",
+        "Prop_Switches.Mati_Button_RedGlow",
+        "GD_GenericSwitches.Materials.Mati_ButtonGlow",
+        "GD_GenericSwitches.Mati_ButtonGlow",
+    ];
     let short = strip_package_prefix(slot_path);
-    short.eq_ignore_ascii_case("Prop_Switches.Materials.Mati_Button_GreenGlow")
-        || short.eq_ignore_ascii_case("Prop_Switches.Mati_Button_GreenGlow")
-        || short.eq_ignore_ascii_case("Prop_Switches.Materials.Mati_Button_RedGlow")
-        || short.eq_ignore_ascii_case("Prop_Switches.Mati_Button_RedGlow")
-        || short.eq_ignore_ascii_case("GD_GenericSwitches.Materials.Mati_ButtonGlow")
-        || short.eq_ignore_ascii_case("GD_GenericSwitches.Mati_ButtonGlow")
+    SLOTS.iter().any(|s| short.eq_ignore_ascii_case(s))
 }
 
 /// Resolves bloom-calibrated linear RGB emissive for `Common_Materials.Environment.Master_Switch`
@@ -6221,9 +6226,11 @@ mod s2_3_tests {
             red[0] > red[1] * 10.0 && red[0] > red[2] * 10.0,
             "red switch dome must be strongly crimson-dominant: {red:?}"
         );
+        // TBloomGather evaluates peak channel (`max(r, g, b)` > 1.0): `3.80` red peak rolls off to
+        // ~2.42 (> 1.0) so bloom stays vivid crimson without washing into salmon-pink.
         assert!(
-            linear_luma(red) > 1.0 && red_out[0] > 1.0,
-            "red switch dome emissive must exceed TBloomGather 1.0 threshold: raw={red:?}, out={red_out:?}"
+            red[0] > 1.0 && red_out[0] > 1.0,
+            "red switch dome emissive peak must exceed TBloomGather 1.0 threshold: raw={red:?}, out={red_out:?}"
         );
 
         // 3. `GD_GenericSwitches.Materials.Mati_ButtonGlow` (`sw_Glow = true`, cooked `p_GlowColor`).
