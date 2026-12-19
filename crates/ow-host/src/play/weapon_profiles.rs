@@ -2,9 +2,125 @@
 //! Extracted from `play.rs` without behaviour change (AI-assisted (Antigravity / Gemini 4 Neon)).
 
 use super::*;
+use crate::weapon_firing_data::{
+    DEFAULT_LIGHT_BULLET_SPEED_UU_S, DEFAULT_MAX_RANGE_UU, DEFAULT_PROJECTILE_LIFETIME_S,
+    DEFAULT_ROCKET_SPEED_UU_S, SplashSpec,
+};
 
-/// Builds a clean fallback [`WeaponFiringProfile`] from a [`LoadoutSlot`]'s manufacturer and card metadata when no
-/// cooked `.upk` packages are available (e.g. synthetic tests; manufacturer quirks & default durations **UNVERIFIED**).
+/// Sanitizes every numeric parameter on `profile` to finite, physically valid bounds so procedural or
+/// fallback weapons never propagate `NaN`/`Inf` into projectile or combat simulation (**UNVERIFIED**
+/// host safety bounds).
+pub fn sanitize_firing_profile(mut profile: WeaponFiringProfile) -> WeaponFiringProfile {
+    profile.speed_uu_s = match profile.fire_kind {
+        WeaponFireKind::InstantHit | WeaponFireKind::Beam => {
+            if profile.speed_uu_s.is_finite() && profile.speed_uu_s >= 0.0 {
+                profile.speed_uu_s
+            } else {
+                0.0
+            }
+        }
+        WeaponFireKind::LightBullet => {
+            if profile.speed_uu_s.is_finite() && profile.speed_uu_s > 0.0 {
+                profile.speed_uu_s
+            } else {
+                DEFAULT_LIGHT_BULLET_SPEED_UU_S
+            }
+        }
+        WeaponFireKind::RocketProjectile => {
+            if profile.speed_uu_s.is_finite() && profile.speed_uu_s > 0.0 {
+                profile.speed_uu_s
+            } else {
+                DEFAULT_ROCKET_SPEED_UU_S
+            }
+        }
+    };
+    profile.air_friction = if profile.air_friction.is_finite() {
+        profile.air_friction.clamp(-50.0, 50.0)
+    } else {
+        0.0
+    };
+    profile.gravity_scale = if profile.gravity_scale.is_finite() {
+        profile.gravity_scale.clamp(0.0, 10.0)
+    } else {
+        0.0
+    };
+    for a in &mut profile.acceleration_uu_s2 {
+        if !a.is_finite() {
+            *a = 0.0;
+        }
+    }
+    profile.trace_extent_uu = if profile.trace_extent_uu.is_finite() {
+        profile.trace_extent_uu.clamp(0.0, 200.0)
+    } else {
+        0.0
+    };
+    profile.max_range_uu = if profile.max_range_uu.is_finite() && profile.max_range_uu > 0.0 {
+        profile.max_range_uu
+    } else {
+        DEFAULT_MAX_RANGE_UU
+    };
+    profile.max_lifetime_s = if profile.max_lifetime_s.is_finite() && profile.max_lifetime_s > 0.0 {
+        profile.max_lifetime_s
+    } else {
+        DEFAULT_PROJECTILE_LIFETIME_S
+    };
+    profile.reload_complete_percent = if profile.reload_complete_percent.is_finite()
+        && profile.reload_complete_percent > 0.0
+        && profile.reload_complete_percent <= 1.0
+    {
+        profile.reload_complete_percent
+    } else {
+        0.75
+    };
+    profile.zoomed_recoil_anim_scale = if profile.zoomed_recoil_anim_scale.is_finite() {
+        profile.zoomed_recoil_anim_scale.clamp(0.0, 2.0)
+    } else {
+        0.1
+    };
+    profile.zoom_fire_interval_scale =
+        if profile.zoom_fire_interval_scale.is_finite() && profile.zoom_fire_interval_scale > 0.0 {
+            profile.zoom_fire_interval_scale.clamp(0.1, 4.0)
+        } else {
+            1.0
+        };
+    profile.zoom_spread_scale = if profile.zoom_spread_scale.is_finite() && profile.zoom_spread_scale > 0.0 {
+        profile.zoom_spread_scale.clamp(0.05, 4.0)
+    } else {
+        1.0
+    };
+    profile.status = profile.status.and_then(|mut st| {
+        if !st.element.has_status_effect() || !st.duration_s.is_finite() || st.duration_s <= 0.0 {
+            return None;
+        }
+        st.dps = if st.dps.is_finite() && st.dps >= 0.0 { st.dps } else { 0.0 };
+        st.base_chance = if st.base_chance.is_finite() {
+            st.base_chance.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if st.base_chance <= 0.0 && st.dps <= 0.0 {
+            return None;
+        }
+        Some(st)
+    });
+    profile.impact_splash = profile.impact_splash.map(|mut sp| {
+        if !sp.radius.is_finite() || sp.radius <= 0.0 {
+            sp.radius = 256.0;
+        }
+        if !sp.damage_scale.is_finite() || sp.damage_scale < 0.0 {
+            sp.damage_scale = 1.0;
+        }
+        if !sp.momentum.is_finite() || sp.momentum < 0.0 {
+            sp.momentum = 0.0;
+        }
+        sp
+    });
+    profile
+}
+
+/// Builds a clean fallback [`WeaponFiringProfile`] from a [`LoadoutSlot`]'s manufacturer, weapon family,
+/// and card metadata when no cooked `.upk` packages are available (e.g. procedural boss drops and
+/// synthetic tests; manufacturer quirks, splash defaults, and status durations **UNVERIFIED**).
 pub fn fallback_firing_profile_for_slot(slot: &LoadoutSlot) -> WeaponFiringProfile {
     let mut profile = WeaponFiringProfile::default_hitscan();
     let mfr_hint = if !slot.manufacturer.trim().is_empty() && !slot.manufacturer.eq_ignore_ascii_case("Unknown") {
@@ -13,6 +129,9 @@ pub fn fallback_firing_profile_for_slot(slot: &LoadoutSlot) -> WeaponFiringProfi
         slot.weapon_type_path.as_deref().unwrap_or("")
     };
     profile.quirks = ManufacturerQuirks::for_manufacturer_name(mfr_hint);
+    if let Some(range) = slot.stats.range.filter(|r| r.is_finite() && *r > 0.0) {
+        profile.max_range_uu = range;
+    }
     if let Some(elem) = slot.card_element.as_deref().map(DamageElement::from_str_lossy) {
         profile.element = elem;
     }
@@ -33,24 +152,175 @@ pub fn fallback_firing_profile_for_slot(slot: &LoadoutSlot) -> WeaponFiringProfi
             });
         }
     }
-    profile
+    if slot.weapon_type == WeaponFamily::Launcher {
+        let splash_element = if profile.element == DamageElement::Normal {
+            DamageElement::Explosive
+        } else {
+            profile.element
+        };
+        profile.fire_kind = WeaponFireKind::RocketProjectile;
+        profile.speed_uu_s = DEFAULT_ROCKET_SPEED_UU_S;
+        profile.impact_splash = Some(SplashSpec {
+            radius: 256.0,
+            damage_scale: 1.0,
+            full_damage: false,
+            falloff: ow_combat::firing::Falloff::default(),
+            momentum: 320.0,
+            element: splash_element,
+        });
+    } else if profile.element == DamageElement::Explosive {
+        if mfr_hint.to_ascii_lowercase().contains("torgue") {
+            profile.fire_kind = WeaponFireKind::LightBullet;
+            profile.speed_uu_s = 1_200.0;
+            profile.air_friction = -6.0;
+        }
+        profile.impact_splash = Some(SplashSpec {
+            radius: 120.0,
+            damage_scale: 0.85,
+            full_damage: false,
+            falloff: ow_combat::firing::Falloff::default(),
+            momentum: 180.0,
+            element: DamageElement::Explosive,
+        });
+    }
+    sanitize_firing_profile(profile)
 }
 
-/// Attaches `profile` to `slot.stats` and rebuilds `slot.gun` while preserving any current magazine/reserve ammo.
+/// Attaches a sanitized `profile` to `slot.stats` and rebuilds `slot.gun` while preserving any current
+/// magazine/reserve ammo and guarding against non-finite stats.
 pub fn attach_firing_profile_to_slot(slot: &mut LoadoutSlot, profile: WeaponFiringProfile) {
+    let profile = sanitize_firing_profile(profile);
     let prev_ammo = slot.gun.ammo();
-    if profile.reload_complete_percent.is_finite()
-        && profile.reload_complete_percent > 0.0
-        && profile.reload_complete_percent <= 1.0
-    {
-        slot.stats.reload_complete_percent = profile.reload_complete_percent;
+    if !slot.stats.damage.is_finite() || slot.stats.damage <= 0.0 {
+        slot.stats.damage = 1.0;
     }
+    if !slot.stats.fire_interval.is_finite() || slot.stats.fire_interval <= 0.0 {
+        slot.stats.fire_interval = 0.2;
+    }
+    if let Some(p) = slot.stats.projectiles
+        && (!p.is_finite() || p < 1.0)
+    {
+        slot.stats.projectiles = Some(1.0);
+    }
+    if let Some(r) = slot.stats.range
+        && (!r.is_finite() || r <= 0.0)
+    {
+        slot.stats.range = Some(DEFAULT_MAX_RANGE_UU);
+    }
+    if !slot.stats.spread_degrees.is_finite() || slot.stats.spread_degrees < 0.0 {
+        slot.stats.spread_degrees = 0.0;
+    }
+    if let Some(rt) = slot.stats.reload_time
+        && (!rt.is_finite() || rt <= 0.0)
+    {
+        slot.stats.reload_time = Some(crate::weapon::DEFAULT_RELOAD_TIME);
+    }
+    if let Some(cs) = slot.stats.clip_size
+        && cs < 1
+    {
+        slot.stats.clip_size = Some(1);
+    }
+    slot.stats.reload_complete_percent = profile.reload_complete_percent;
     slot.stats.firing_profile = profile;
     let mut gun = Gun::new(Ok(slot.stats.clone()));
     if let Some(a) = prev_ammo {
         gun.sync_ammo(a.in_clip, a.total_ammo);
     }
     slot.gun = gun;
+}
+
+/// Convenience helper for `play.rs` integration: computes [`fallback_firing_profile_for_slot`] and
+/// attaches it to `slot` in place (**UNVERIFIED** fallback profile).
+#[allow(dead_code)]
+pub fn apply_fallback_firing_profile(slot: &mut LoadoutSlot) {
+    let profile = fallback_firing_profile_for_slot(slot);
+    attach_firing_profile_to_slot(slot, profile);
+}
+
+/// Validates that a rolled/procedural [`LoadoutSlot`] carries valid, finite stats (`damage`,
+/// `fire_rate` via `fire_interval`, `mag_size` via `clip_size`, `reload_time`, `accuracy` /
+/// `spread_degrees`, `pellet_count` via `projectiles`, and consistent `element` / `firing_profile`).
+#[allow(dead_code)]
+pub fn validate_weapon_slot_profile(slot: &LoadoutSlot) -> Result<(), &'static str> {
+    let ws = &slot.stats;
+    if !ws.damage.is_finite() || ws.damage <= 0.0 {
+        return Err("weapon damage must be finite and positive");
+    }
+    if !ws.fire_interval.is_finite() || ws.fire_interval <= 0.0 {
+        return Err("weapon fire_interval must be finite and positive");
+    }
+    let fire_rate = 1.0 / ws.fire_interval;
+    if !fire_rate.is_finite() || fire_rate <= 0.0 {
+        return Err("weapon fire_rate must be finite and positive");
+    }
+    match ws.clip_size {
+        Some(mag) if mag >= 1 => {}
+        _ => return Err("weapon mag_size (clip_size) must be >= 1"),
+    }
+    match ws.reload_time {
+        Some(rt) if rt.is_finite() && rt > 0.0 => {}
+        _ => return Err("weapon reload_time must be finite and positive"),
+    }
+    if !ws.spread_degrees.is_finite() || ws.spread_degrees < 0.0 {
+        return Err("weapon spread_degrees must be finite and non-negative");
+    }
+    if let Some(acc) = slot.card_accuracy
+        && (!acc.is_finite() || !(0.0..=100.0).contains(&acc))
+    {
+        return Err("weapon card_accuracy must be finite in 0..=100");
+    }
+    match ws.projectiles {
+        Some(p) if p.is_finite() && p >= 1.0 => {}
+        _ => return Err("weapon pellet_count (projectiles) must be finite and >= 1"),
+    }
+    let fp = &ws.firing_profile;
+    let expected_elem = slot
+        .card_element
+        .as_deref()
+        .map(DamageElement::from_str_lossy)
+        .unwrap_or(DamageElement::Normal);
+    if fp.element != expected_elem {
+        return Err("weapon firing_profile element does not match card_element");
+    }
+    if !fp.speed_uu_s.is_finite()
+        || fp.speed_uu_s < 0.0
+        || !fp.air_friction.is_finite()
+        || !fp.gravity_scale.is_finite()
+        || fp.gravity_scale < 0.0
+        || !fp.acceleration_uu_s2.iter().all(|c| c.is_finite())
+        || !fp.trace_extent_uu.is_finite()
+        || fp.trace_extent_uu < 0.0
+        || !fp.max_range_uu.is_finite()
+        || fp.max_range_uu <= 0.0
+        || !fp.max_lifetime_s.is_finite()
+        || fp.max_lifetime_s <= 0.0
+        || !fp.reload_complete_percent.is_finite()
+        || !(0.0..=1.0).contains(&fp.reload_complete_percent)
+        || fp.reload_complete_percent <= 0.0
+    {
+        return Err("weapon firing_profile contains invalid or non-finite parameters");
+    }
+    if let Some(st) = fp.status
+        && (!st.dps.is_finite()
+            || st.dps < 0.0
+            || !st.duration_s.is_finite()
+            || st.duration_s <= 0.0
+            || !st.base_chance.is_finite()
+            || !(0.0..=1.0).contains(&st.base_chance))
+    {
+        return Err("weapon status effect spec contains invalid or non-finite parameters");
+    }
+    if let Some(sp) = fp.impact_splash
+        && (!sp.radius.is_finite()
+            || sp.radius <= 0.0
+            || !sp.damage_scale.is_finite()
+            || sp.damage_scale < 0.0
+            || !sp.momentum.is_finite()
+            || sp.momentum < 0.0)
+    {
+        return Err("weapon impact_splash spec contains invalid or non-finite parameters");
+    }
+    Ok(())
 }
 
 pub(super) fn part_list_typer() -> SchemaTyper {
@@ -872,6 +1142,118 @@ mod tests {
         custom_prof.reload_complete_percent = 0.60;
         attach_firing_profile_to_slot(&mut slot, custom_prof);
         assert!((slot.stats.reload_complete_percent - 0.60).abs() < 1e-6);
+    }
+
+    #[test]
+    fn sanitize_and_fallback_weapon_profiles_handle_launchers_explosive_torgue_and_non_finite_inputs() {
+        // 1. Launcher fallback yields RocketProjectile + splash with finite positive speed.
+        let mut launcher_stats = WeaponStats::new(180.0, 1.35, Some(1.0), Some(8500.0));
+        launcher_stats.clip_size = Some(4);
+        launcher_stats.reload_time = Some(3.8);
+        let mut launcher = LoadoutSlot::new(
+            "Synth Rocket Tube",
+            "Vladof",
+            WeaponFamily::Launcher,
+            "Rare",
+            10,
+            launcher_stats,
+            Default::default(),
+        );
+        launcher.card_accuracy = Some(78.0);
+        apply_fallback_firing_profile(&mut launcher);
+        assert_eq!(launcher.stats.firing_profile.fire_kind, WeaponFireKind::RocketProjectile);
+        assert!(launcher.stats.firing_profile.speed_uu_s >= DEFAULT_ROCKET_SPEED_UU_S - 1.0);
+        assert!(launcher.stats.firing_profile.impact_splash.is_some());
+        validate_weapon_slot_profile(&launcher).expect("valid launcher profile");
+
+        // 2. Torgue explosive pistol yields LightBullet with gyrojet air_friction and explosive splash.
+        let mut torgue_stats = WeaponStats::new(62.0, 0.28, Some(1.0), Some(5200.0));
+        torgue_stats.clip_size = Some(10);
+        torgue_stats.reload_time = Some(2.1);
+        let mut torgue = LoadoutSlot::new(
+            "Synth Ordnance Pistol",
+            "Torgue",
+            WeaponFamily::Pistol,
+            "Epic",
+            10,
+            torgue_stats,
+            Default::default(),
+        );
+        torgue.card_element = Some("explosive".to_string());
+        torgue.card_accuracy = Some(83.0);
+        apply_fallback_firing_profile(&mut torgue);
+        assert_eq!(torgue.stats.firing_profile.fire_kind, WeaponFireKind::LightBullet);
+        assert_eq!(torgue.stats.firing_profile.element, DamageElement::Explosive);
+        assert!(torgue.stats.firing_profile.air_friction < 0.0);
+        let splash = torgue.stats.firing_profile.impact_splash.expect("torgue explosive splash");
+        assert_eq!(splash.element, DamageElement::Explosive);
+        validate_weapon_slot_profile(&torgue).expect("valid torgue profile");
+
+        // 3. Non-finite firing profile and stats sanitize cleanly through attach_firing_profile_to_slot.
+        let mut bad_prof = WeaponFiringProfile::default_hitscan();
+        bad_prof.fire_kind = WeaponFireKind::LightBullet;
+        bad_prof.speed_uu_s = f64::NAN;
+        bad_prof.air_friction = f64::INFINITY;
+        bad_prof.gravity_scale = f64::NEG_INFINITY;
+        bad_prof.max_range_uu = -10.0;
+        bad_prof.max_lifetime_s = f64::NAN;
+        bad_prof.reload_complete_percent = f64::NAN;
+        bad_prof.status = Some(StatusEffectSpec {
+            element: DamageElement::Fire,
+            dps: f64::NAN,
+            duration_s: -1.0,
+            base_chance: f64::INFINITY,
+        });
+        let sanitized = sanitize_firing_profile(bad_prof);
+        assert!(sanitized.speed_uu_s.is_finite() && sanitized.speed_uu_s > 0.0);
+        assert!(sanitized.air_friction.is_finite());
+        assert!(sanitized.gravity_scale.is_finite() && sanitized.gravity_scale >= 0.0);
+        assert!(sanitized.max_range_uu.is_finite() && sanitized.max_range_uu > 0.0);
+        assert!(sanitized.max_lifetime_s.is_finite() && sanitized.max_lifetime_s > 0.0);
+        assert!((sanitized.reload_complete_percent - 0.75).abs() < 1e-6);
+        assert!(sanitized.status.is_none());
+
+        // 4. Validator catches malformed weapon stats cleanly.
+        let mut broken = torgue.clone();
+        broken.stats.damage = f64::NAN;
+        assert!(validate_weapon_slot_profile(&broken).is_err());
+    }
+
+    #[test]
+    fn procedural_boss_loot_weapons_pass_weapon_profile_validation_across_levels() {
+        use crate::loot::{BossLootPoolKind, LootPickupKind, roll_boss_pool_drops, roll_boss_signature_drop};
+
+        for pool in [
+            BossLootPoolKind::KnuckleDragger,
+            BossLootPoolKind::BoomBewm,
+            BossLootPoolKind::CaptainFlynt,
+            BossLootPoolKind::BadassEnemy,
+            BossLootPoolKind::WeaponChest,
+        ] {
+            for &lvl in &[1u32, 5, 10, 30] {
+                let drops = roll_boss_pool_drops(pool, lvl, 0xABCD_0001 + u64::from(lvl));
+                for entry in &drops {
+                    if let LootPickupKind::Weapon { slot } = &entry.kind {
+                        validate_weapon_slot_profile(slot).unwrap_or_else(|err| {
+                            panic!(
+                                "pool {:?} level {} weapon {:?} failed profile validation: {err}",
+                                pool, lvl, slot.display_name
+                            )
+                        });
+                    }
+                }
+                if let Some((LootPickupKind::Weapon { slot }, _)) =
+                    roll_boss_signature_drop(pool, lvl, 0xFACE_0001)
+                {
+                    validate_weapon_slot_profile(&slot).unwrap_or_else(|err| {
+                        panic!(
+                            "signature weapon {:?} level {} failed profile validation: {err}",
+                            pool, lvl
+                        )
+                    });
+                }
+            }
+        }
     }
 }
 
