@@ -67,8 +67,8 @@ use crate::skills_movie::{
 };
 use crate::titlecard_textures::TitleCardTextureRenderer;
 use crate::ui::{
-    CachedLayerRef, DEFAULT_VIEWPORT_SIZE, Hud3dWarp, HudWarpRegion, Menu3dTilt, RuffleMoviePlayer,
-    UiCompositor, UiScaleMode, recommended_ui_render_size, rewrite_swf_stage_rect,
+    CachedLayerRef, DEFAULT_VIEWPORT_SIZE, Hud3dWarp, Menu3dTilt, RuffleMoviePlayer, UiCompositor,
+    UiScaleMode, recommended_ui_render_size, rewrite_swf_stage_rect,
 };
 use crate::vendor_movie::{
     Bl2VendorMovieDriver, VENDOR_STAGE_HEIGHT, VENDOR_STAGE_WIDTH, VendorClickAction,
@@ -1783,40 +1783,13 @@ impl WindowedUiLayer {
         recommended_ui_render_size(target_size.0, target_size.1, self.is_integrated_gpu)
     }
 
-    /// Gameplay BL2 HUD 3D perspective warp used by [`WindowedUiLayer`]:
-    /// - Bottom-left (`p1.health` / `p1.shield` / `p1.character`, `+25 deg`, `y >= 618.0`): kept cleanly
-    ///   below both the expanded top-down subtitle band (`x = 230..1050, y = 532..615`) and `p1.init`
-    ///   (`BOOT SEQUENCE INITIATED` / `WEAPON DISPLAY MODULE`, `y ~= 445..508`) so neither shears,
-    ///   while `p1.health` (`y = 650`) and `p1.shield` (`y >= 618`) keep their full 3D warp.
-    /// - Bottom-right (`p1.bullets` / `p1.grenades`, `-25 deg`, `y >= 618.0`): kept cleanly below
-    ///   `p1.tools` / `p1.toolsSecondary` interaction prompts (`y ~= 420..515`), `p1.init`, and
-    ///   expanded 2-3 line subtitles, while `p1.bullets` (`y >= 640`) keeps its full 3D warp.
-    /// - Top-right `minimapEcho` (`[1020.0, 0.0, 1280.0, 225.0]`, `-20 deg`).
-    /// - Mid-right `MissionNotifications` (`[920.0, 225.0, 1280.0, 460.0]`, `-25 deg`).
-    /// (**UNVERIFIED** against Scaleform's internal 3D matrices.)
+    /// Gameplay BL2 HUD 3D perspective warp used by [`WindowedUiLayer`].
+    ///
+    /// Delegates directly to [`Hud3dWarp::default_bl2_gameplay`] as the single source of truth so
+    /// the windowed host and [`crate::ui`] share the exact 5-region seamless layout
+    /// (**UNVERIFIED** against Scaleform's internal 3D matrices).
     pub fn gameplay_hud_warp() -> Hud3dWarp {
-        Hud3dWarp::from_regions(&[
-            HudWarpRegion {
-                angle_deg: 25.0,
-                origin_x_stage: 120.0,
-                stage_rect: [0.0, 618.0, 440.0, 720.0],
-            },
-            HudWarpRegion {
-                angle_deg: -25.0,
-                origin_x_stage: 1160.0,
-                stage_rect: [860.0, 618.0, 1280.0, 720.0],
-            },
-            HudWarpRegion {
-                angle_deg: -20.0,
-                origin_x_stage: 1160.0,
-                stage_rect: [1020.0, 0.0, 1280.0, 225.0],
-            },
-            HudWarpRegion {
-                angle_deg: -25.0,
-                origin_x_stage: 1160.0,
-                stage_rect: [920.0, 225.0, 1280.0, 460.0],
-            },
-        ])
+        Hud3dWarp::default_bl2_gameplay()
     }
 
     /// Active GPU 3D perspective [`Hud3dWarp`] configured for `UI_HUD/HUD.swf`.
@@ -7255,19 +7228,23 @@ mod tests {
         assert_eq!(layer.ui_render_size((1280, 720)), (1280, 720));
         assert_eq!(layer.ui_render_size((1920, 1080)), (1920, 1080));
 
-        // Default BL2 gameplay Hud3dWarp warps bottom-left (+25 deg), bottom-right (-25 deg),
-        // top-right `minimapEcho` (-20 deg), and mid-right `MissionNotifications` (-25 deg)
-        // while keeping center crosshair, bottom XP bar, `p1.init` (`y ~= 445..545`), `p1.ring`,
-        // and `p1.bossModule` unturned.
+        // Default BL2 gameplay Hud3dWarp uses the exact 5-region layout from
+        // `Hud3dWarp::default_bl2_gameplay()`: bottom-left (`+25 deg` L-shape covering health,
+        // shield, and `p1.character` action skill icon), bottom-right (`-25 deg` bullets/grenades),
+        // and top-right (`-22 deg` L-shape covering `minimapEcho` + `MissionNotifications`), while
+        // keeping center crosshair, `p1.xpbar`, `p1.levelClassMod`, `p1.init`, subtitles,
+        // `p1.ring`, `p1.bossModule`, `p1.WorldDiscovery`, and `p1.reload` unturned.
         let warp = layer.hud_warp();
         assert!(warp.is_active());
-        assert_eq!(warp.regions().len(), 4);
+        assert_eq!(warp, &Hud3dWarp::default_bl2_gameplay());
+        assert_eq!(warp.regions().len(), 5);
         let in_any_warp = |sx: f64, sy: f64| -> bool {
             let u = sx / 1280.0;
             let v = sy / 720.0;
             warp.regions().iter().any(|r| r.contains_src_uv(u, v))
         };
-        assert!(in_any_warp(160.0, 650.0), "bottom-left health/shield/action-skill must warp");
+        assert!(in_any_warp(160.0, 650.0), "bottom-left health/shield must warp");
+        assert!(in_any_warp(60.0, 595.0), "bottom-left p1.character Siren action skill icon must warp");
         assert!(in_any_warp(1120.0, 650.0), "bottom-right ammo/grenades must warp");
         assert!(!in_any_warp(300.0, 600.0), "expanded subtitle left band must stay unturned above y0=618");
         assert!(!in_any_warp(980.0, 600.0), "expanded subtitle right band must stay unturned above y0=618");
@@ -7275,6 +7252,8 @@ mod tests {
         assert!(in_any_warp(1100.0, 340.0), "mid-right MissionNotifications must warp");
         assert!(!in_any_warp(640.0, 360.0), "center crosshair must stay unturned");
         assert!(!in_any_warp(640.0, 690.0), "bottom center XP bar must stay unturned");
+        assert!(!in_any_warp(411.0, 670.0), "p1.levelClassMod left edge must stay unturned");
+        assert!(!in_any_warp(858.0, 670.0), "p1.xpbar right edge must stay unturned");
         assert!(!in_any_warp(640.0, 220.0), "p1.ring top-center enemy bar must stay unturned");
         assert!(!in_any_warp(640.0, 70.0), "p1.bossModule top boss bar must stay unturned");
         assert!(
@@ -7526,24 +7505,31 @@ mod tests {
     fn gameplay_hud_warp_clears_p1_init_band_and_warps_minimap_and_missions() {
         let warp = WindowedUiLayer::gameplay_hud_warp();
         assert!(warp.is_active());
-        assert_eq!(warp.regions().len(), 4);
+        assert_eq!(warp, Hud3dWarp::default_bl2_gameplay());
+        assert_eq!(warp.regions().len(), 5);
 
-        // Verify bottom-left and bottom-right y0 == 618.0 so both the expanded top-down subtitle
-        // band (x = 230..1050, y = 532..615) and p1.init (y ~= 445..508) never shear, while bottom
-        // HUD p1.health (y = 650), p1.shield (y >= 618), and p1.bullets (y >= 640) keep full warp.
+        // Verify the exact 5-region seamless layout:
+        // - Region 0 (BL main, +25 deg): [0, 618, 390, 720]
+        // - Region 1 (BR, -25 deg): [890, 618, 1280, 720]
+        // - Region 2 (TR upper, -22 deg): [930, 0, 1280, 132]
+        // - Region 3 (TR lower, -22 deg): [720, 132, 1280, 396]
+        // - Region 4 (BL upper, +25 deg): [0, 560, 180, 618]
         let bl = &warp.regions()[0].region;
         let br = &warp.regions()[1].region;
-        let minimap = &warp.regions()[2].region;
-        let missions = &warp.regions()[3].region;
+        let tr_top = &warp.regions()[2].region;
+        let tr_mid = &warp.regions()[3].region;
+        let bl_skill = &warp.regions()[4].region;
 
         assert_eq!(bl.angle_deg, 25.0);
-        assert_eq!(bl.stage_rect, [0.0, 618.0, 440.0, 720.0]);
+        assert_eq!(bl.stage_rect, [0.0, 618.0, 390.0, 720.0]);
         assert_eq!(br.angle_deg, -25.0);
-        assert_eq!(br.stage_rect, [860.0, 618.0, 1280.0, 720.0]);
-        assert_eq!(minimap.angle_deg, -20.0);
-        assert_eq!(minimap.stage_rect, [1020.0, 0.0, 1280.0, 225.0]);
-        assert_eq!(missions.angle_deg, -25.0);
-        assert_eq!(missions.stage_rect, [920.0, 225.0, 1280.0, 460.0]);
+        assert_eq!(br.stage_rect, [890.0, 618.0, 1280.0, 720.0]);
+        assert_eq!(tr_top.angle_deg, -22.0);
+        assert_eq!(tr_top.stage_rect, [930.0, 0.0, 1280.0, 132.0]);
+        assert_eq!(tr_mid.angle_deg, -22.0);
+        assert_eq!(tr_mid.stage_rect, [720.0, 132.0, 1280.0, 396.0]);
+        assert_eq!(bl_skill.angle_deg, 25.0);
+        assert_eq!(bl_skill.stage_rect, [0.0, 560.0, 180.0, 618.0]);
 
         let in_any_warp = |sx: f64, sy: f64| -> bool {
             let u = sx / 1280.0;
@@ -7552,8 +7538,8 @@ mod tests {
         };
 
         // Sweep across p1.init's vertical band y = 445..=508 on the left/center columns (x <= 910),
-        // the expanded top-down subtitle band (x = 230..=1050, y = 532..=615), and the full 1280
-        // width on y = 465..=615: zero warp overlap anywhere.
+        // the expanded top-down subtitle band (x = 230..=1050, y = 532..=615), the full width on
+        // y = 465..=555, and x >= 230 on y = 560..=615: zero warp overlap anywhere.
         for y in (445..=508).step_by(10) {
             for x in [40.0, 160.0, 320.0, 440.0, 640.0, 880.0] {
                 assert!(
@@ -7570,7 +7556,7 @@ mod tests {
                 );
             }
         }
-        for y in (465..=615).step_by(15) {
+        for y in (465..=555).step_by(15) {
             for x in [120.0, 640.0, 1000.0, 1240.0] {
                 assert!(
                     !in_any_warp(x, f64::from(y)),
@@ -7578,10 +7564,35 @@ mod tests {
                 );
             }
         }
-        // Bottom HUD bars keep their full 3D warp (p1.shield y>=618, p1.health y=650, p1.bullets y>=640).
+        for y in (560..=615).step_by(15) {
+            for x in [230.0, 640.0, 1000.0, 1240.0] {
+                assert!(
+                    !in_any_warp(x, f64::from(y)),
+                    "subtitle safe gap ({x}, {y}) must stay unturned"
+                );
+            }
+        }
+        // `p1.levelClassMod` (411..780, 667..710) & `p1.xpbar` (419..858, 657..688) stay 100% flat.
+        for y in [658.0, 672.0, 705.0] {
+            for x in [411.0, 419.3, 640.0, 858.4] {
+                assert!(
+                    !in_any_warp(x, y),
+                    "XP bar / levelClassMod point ({x}, {y}) must stay completely flat"
+                );
+            }
+        }
+        // Bottom HUD bars and `p1.character` (x = 20..102, y = 577..628) warp seamlessly.
         assert!(in_any_warp(140.0, 622.0), "p1.shield must stay inside bottom-left warp");
         assert!(in_any_warp(140.0, 665.0), "p1.health must stay inside bottom-left warp");
         assert!(in_any_warp(1120.0, 655.0), "p1.bullets must stay inside bottom-right warp");
+        for y in [577.0, 600.0, 617.5, 618.0, 618.5, 628.0] {
+            for x in [20.0, 60.0, 102.0] {
+                assert!(
+                    in_any_warp(x, y),
+                    "p1.character point ({x}, {y}) must warp seamlessly across y=618"
+                );
+            }
+        }
     }
 
     #[test]
@@ -7698,12 +7709,12 @@ mod tests {
             "active boss_intro_card must force high-priority HUD animation refresh"
         );
 
-        // Clearing boss_intro_card restores normal 4-region gameplay Hud3dWarp.
+        // Clearing boss_intro_card restores normal 5-region gameplay Hud3dWarp.
         snap.boss_intro_card = None;
         layer.sync_from_play_snapshot(&snap);
         assert!(!layer.is_boss_intro_active());
         assert!(layer.effective_hud_warp().is_active());
-        assert_eq!(layer.effective_hud_warp().regions().len(), 4);
+        assert_eq!(layer.effective_hud_warp().regions().len(), 5);
     }
 
     #[test]
