@@ -106,17 +106,66 @@ pub const MAP_FALLBACK_TOOLTIP_HINT: &str =
 const MAP_TOOLTIP_DEFAULT_HEX: &str = "#A4E8F3";
 const MAP_TOOLTIP_LEADING: i32 = -2;
 
+/// Maximum absolute world coordinate accepted by map projection before clamping (`UNVERIFIED` host
+/// safety bound preventing `f32`/`f64` overflow when sanitizing runtime positions).
+pub const MAX_MAP_WORLD_COORD: f64 = 1.0e7;
+
+/// Default world-space edge length of one fog-of-war exploration cell in Unreal units (`UNVERIFIED`
+/// host grid granularity).
+pub const DEFAULT_FOG_CELL_WORLD_SIZE: f64 = 512.0;
+
+/// Default circular fog-of-war reveal radius in grid cells around the player (`UNVERIFIED`).
+pub const DEFAULT_FOG_REVEAL_RADIUS_CELLS: i32 = 2;
+
+/// Maximum circular fog-of-war reveal radius in grid cells (`UNVERIFIED` host allocation guard).
+pub const MAX_FOG_REVEAL_RADIUS_CELLS: i32 = 16;
+
 // ------------------------------------------------------------------------------------------------ pure projection & clamping helpers
+
+/// Sanitizes world XY `(x, y)` by mapping non-finite (`NaN`/`Inf`) inputs to `0.0` and clamping
+/// finite coordinates to `[-MAX_MAP_WORLD_COORD, MAX_MAP_WORLD_COORD]` (`UNVERIFIED` host guard).
+pub fn sanitize_world_xy(x: f64, y: f64) -> [f64; 2] {
+    let clamp_one = |v: f64| {
+        if v.is_finite() {
+            v.clamp(-MAX_MAP_WORLD_COORD, MAX_MAP_WORLD_COORD)
+        } else {
+            0.0
+        }
+    };
+    [clamp_one(x), clamp_one(y)]
+}
 
 /// Projects world XY `(x, y)` relative to the tactical map volume `centre` into unscaled map
 /// movie units (`movie_x = (y - cy) / 128`, `movie_y = -(x - cx) / 128`). Non-finite inputs
 /// sanitize cleanly to `0.0`.
 pub fn movie_point(x: f64, y: f64, centre: [f64; 2]) -> [f64; 2] {
-    let sx = if x.is_finite() { x } else { 0.0 };
-    let sy = if y.is_finite() { y } else { 0.0 };
-    let cx = if centre[0].is_finite() { centre[0] } else { 0.0 };
-    let cy = if centre[1].is_finite() { centre[1] } else { 0.0 };
+    let [sx, sy] = sanitize_world_xy(x, y);
+    let [cx, cy] = sanitize_world_xy(centre[0], centre[1]);
     [(sy - cy) / UU_PER_MOVIE_UNIT, -(sx - cx) / UU_PER_MOVIE_UNIT]
+}
+
+/// Clamps an unscaled map-movie point `[u, v]` inside `rect` when `rect` has valid finite bounds,
+/// sanitizing non-finite inputs to `0.0`. Returns `(clamped_point, was_clamped)` (`UNVERIFIED`).
+pub fn clamp_movie_point_to_bounds(point: [f64; 2], rect: Option<ClipBounds>) -> ([f64; 2], bool) {
+    let u_in = if point[0].is_finite() { point[0] } else { 0.0 };
+    let v_in = if point[1].is_finite() { point[1] } else { 0.0 };
+    let non_finite = !point[0].is_finite() || !point[1].is_finite();
+    let Some(r) = rect else {
+        return ([u_in, v_in], non_finite);
+    };
+    if !(r.x_min.is_finite()
+        && r.x_max.is_finite()
+        && r.y_min.is_finite()
+        && r.y_max.is_finite()
+        && r.x_max > r.x_min
+        && r.y_max > r.y_min)
+    {
+        return ([u_in, v_in], non_finite);
+    }
+    let u = u_in.clamp(r.x_min, r.x_max);
+    let v = v_in.clamp(r.y_min, r.y_max);
+    let clamped = non_finite || (u - u_in).abs() > 1.0e-9 || (v - v_in).abs() > 1.0e-9;
+    ([u, v], clamped)
 }
 
 /// Clamps map scale percentage into `[MAP_MIN_SCALE, MAP_MAX_SCALE]` (non-finite -> `MAP_MIN_SCALE`).
@@ -126,6 +175,43 @@ pub fn clamp_map_scale(scale: f64) -> f64 {
     } else {
         scale.clamp(MAP_MIN_SCALE, MAP_MAX_SCALE)
     }
+}
+
+/// Smoothly interpolates between `current_scale` and `target_scale` by `alpha` (`0.0..=1.0`),
+/// sanitizing non-finite inputs and clamping the result to `[MAP_MIN_SCALE, MAP_MAX_SCALE]`
+/// (`UNVERIFIED` host smoothing helper).
+pub fn smooth_zoom_scale(current_scale: f64, target_scale: f64, alpha: f64) -> f64 {
+    let cur = clamp_map_scale(current_scale);
+    let tgt = clamp_map_scale(target_scale);
+    let t = if alpha.is_finite() {
+        alpha.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    clamp_map_scale(cur + (tgt - cur) * t)
+}
+
+/// Smoothly interpolates `current_pan` toward `target_pan` by `alpha` (`0.0..=1.0`) and clamps
+/// the resulting offset to `rect` at `scale_percent` (`UNVERIFIED` host smoothing helper).
+pub fn smooth_pan_clamped(
+    current_pan: [f64; 2],
+    target_pan: [f64; 2],
+    alpha: f64,
+    player_movie: [f64; 2],
+    rect: Option<ClipBounds>,
+    scale_percent: f64,
+) -> [f64; 2] {
+    let cx = if current_pan[0].is_finite() { current_pan[0] } else { 0.0 };
+    let cy = if current_pan[1].is_finite() { current_pan[1] } else { 0.0 };
+    let tx = if target_pan[0].is_finite() { target_pan[0] } else { cx };
+    let ty = if target_pan[1].is_finite() { target_pan[1] } else { cy };
+    let t = if alpha.is_finite() {
+        alpha.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let blended = [cx + (tx - cx) * t, cy + (ty - cy) * t];
+    clamp_pan(blended, player_movie, rect, scale_percent)
 }
 
 /// Computes one pan step as a fraction of the map's current pixel size
@@ -207,6 +293,424 @@ pub fn format_map_tooltip_html(existing_html: &str, hint_text: &str) -> String {
     )
 }
 
+// ------------------------------------------------------------------------------------------------ typed POI markers & fog-of-war grid (UNVERIFIED)
+
+/// Rich typed point-of-interest marker categories supported by [`Bl2MapDriver`] across Sanctuary,
+/// Southern Shelf, Windshear Waste (`Glacial_P`), and any other runtime-loaded zone (`UNVERIFIED`
+/// host taxonomy; positions and labels are always runtime-supplied, never hardcoded).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MapPoiKind {
+    FastTravel,
+    QuickChange,
+    GunVendor,
+    MedVendor,
+    AmmoVendor,
+    BlackMarket,
+    MissionWaypoint,
+    MissionTurnIn,
+    Player,
+    BossArena,
+}
+
+impl MapPoiKind {
+    /// All 10 supported typed POI kinds in deterministic order.
+    pub const ALL: [MapPoiKind; 10] = [
+        MapPoiKind::FastTravel,
+        MapPoiKind::QuickChange,
+        MapPoiKind::GunVendor,
+        MapPoiKind::MedVendor,
+        MapPoiKind::AmmoVendor,
+        MapPoiKind::BlackMarket,
+        MapPoiKind::MissionWaypoint,
+        MapPoiKind::MissionTurnIn,
+        MapPoiKind::Player,
+        MapPoiKind::BossArena,
+    ];
+
+    /// Scaleform `StatusMenuMap` landmark sprite frame label for this POI kind (`UNVERIFIED`).
+    pub const fn landmark_frame(self) -> &'static str {
+        match self {
+            MapPoiKind::FastTravel => "rstation",
+            MapPoiKind::QuickChange => "customization",
+            MapPoiKind::GunVendor | MapPoiKind::AmmoVendor | MapPoiKind::BlackMarket => "shop",
+            MapPoiKind::MedVendor => "health",
+            MapPoiKind::MissionWaypoint | MapPoiKind::BossArena => "objective",
+            MapPoiKind::MissionTurnIn => "missionComplete",
+            MapPoiKind::Player => "player",
+        }
+    }
+
+    /// Scaleform `map.addLandmark` template name (`"players"` vs `"landmarks"`; `UNVERIFIED`).
+    pub const fn landmark_template(self) -> &'static str {
+        match self {
+            MapPoiKind::Player => "players",
+            _ => "landmarks",
+        }
+    }
+
+    /// Short own-words fallback display label used when a runtime POI carries an empty label
+    /// (`UNVERIFIED` host fallback).
+    pub const fn fallback_label(self) -> &'static str {
+        match self {
+            MapPoiKind::FastTravel => "Fast Travel",
+            MapPoiKind::QuickChange => "Quick Change",
+            MapPoiKind::GunVendor => "Weapons Vendor",
+            MapPoiKind::MedVendor => "Medical Vendor",
+            MapPoiKind::AmmoVendor => "Ammo Vendor",
+            MapPoiKind::BlackMarket => "Black Market",
+            MapPoiKind::MissionWaypoint => "Mission Waypoint",
+            MapPoiKind::MissionTurnIn => "Mission Turn-In",
+            MapPoiKind::Player => "Player",
+            MapPoiKind::BossArena => "Boss Arena",
+        }
+    }
+
+    /// Short own-words category prefix for hover/selection tooltip readouts (`UNVERIFIED`).
+    pub const fn category_tag(self) -> &'static str {
+        match self {
+            MapPoiKind::FastTravel => "Travel",
+            MapPoiKind::QuickChange => "Customize",
+            MapPoiKind::GunVendor
+            | MapPoiKind::MedVendor
+            | MapPoiKind::AmmoVendor
+            | MapPoiKind::BlackMarket => "Vendor",
+            MapPoiKind::MissionWaypoint | MapPoiKind::MissionTurnIn => "Mission",
+            MapPoiKind::Player => "Self",
+            MapPoiKind::BossArena => "Encounter",
+        }
+    }
+
+    /// Stable lowercase key used for deterministic clip naming and hashing.
+    pub const fn kind_key(self) -> &'static str {
+        match self {
+            MapPoiKind::FastTravel => "fasttravel",
+            MapPoiKind::QuickChange => "quickchange",
+            MapPoiKind::GunVendor => "gunvendor",
+            MapPoiKind::MedVendor => "medvendor",
+            MapPoiKind::AmmoVendor => "ammovendor",
+            MapPoiKind::BlackMarket => "blackmarket",
+            MapPoiKind::MissionWaypoint => "missionwaypoint",
+            MapPoiKind::MissionTurnIn => "missionturnin",
+            MapPoiKind::Player => "player",
+            MapPoiKind::BossArena => "bossarena",
+        }
+    }
+
+    /// Parses a runtime landmark kind string into a [`MapPoiKind`] (`UNVERIFIED`).
+    pub fn from_kind_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "fasttravel" | "fast_travel" | "rstation" => Some(MapPoiKind::FastTravel),
+            "quickchange" | "quick_change" | "customize" | "customization" => {
+                Some(MapPoiKind::QuickChange)
+            }
+            "gunvendor" | "gun_vendor" | "guns" | "shop" => Some(MapPoiKind::GunVendor),
+            "medvendor" | "med_vendor" | "health" => Some(MapPoiKind::MedVendor),
+            "ammovendor" | "ammo_vendor" | "ammo" => Some(MapPoiKind::AmmoVendor),
+            "blackmarket" | "black_market" => Some(MapPoiKind::BlackMarket),
+            "missionwaypoint" | "mission_waypoint" | "objective" | "eligible" => {
+                Some(MapPoiKind::MissionWaypoint)
+            }
+            "missionturnin" | "mission_turn_in" | "turnin" | "missioncomplete" => {
+                Some(MapPoiKind::MissionTurnIn)
+            }
+            "player" => Some(MapPoiKind::Player),
+            "bossarena" | "boss_arena" | "boss" => Some(MapPoiKind::BossArena),
+            _ => None,
+        }
+    }
+}
+
+/// One runtime-supplied typed map POI marker (`UNVERIFIED`; zero hardcoded map coordinates).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MapPoiMarker {
+    pub id: String,
+    pub kind: MapPoiKind,
+    pub label: String,
+    pub subtitle: String,
+    pub world_position: [f32; 3],
+    pub yaw_deg: f32,
+}
+
+impl MapPoiMarker {
+    /// Creates a typed POI marker from runtime-supplied world coordinates, sanitizing any `NaN`/`Inf`
+    /// coordinates cleanly to `0.0` and clamping extreme finite values into `[-MAX_MAP_WORLD_COORD, MAX_MAP_WORLD_COORD]`.
+    pub fn new(
+        id: impl Into<String>,
+        kind: MapPoiKind,
+        label: impl Into<String>,
+        world_position: [f32; 3],
+    ) -> Self {
+        let [sx, sy] = sanitize_world_xy(f64::from(world_position[0]), f64::from(world_position[1]));
+        let sz = if world_position[2].is_finite() {
+            f64::from(world_position[2]).clamp(-MAX_MAP_WORLD_COORD, MAX_MAP_WORLD_COORD) as f32
+        } else {
+            0.0
+        };
+        Self {
+            id: id.into(),
+            kind,
+            label: label.into(),
+            subtitle: String::new(),
+            world_position: [sx as f32, sy as f32, sz],
+            yaw_deg: 0.0,
+        }
+    }
+
+    /// Attaches an optional runtime-supplied tooltip subtitle (e.g. objective status or vendor note).
+    pub fn with_subtitle(mut self, subtitle: impl Into<String>) -> Self {
+        self.subtitle = subtitle.into();
+        self
+    }
+
+    /// Sets the marker's directional yaw in degrees (sanitizing non-finite inputs to `0.0`).
+    pub fn with_yaw_deg(mut self, yaw_deg: f32) -> Self {
+        self.yaw_deg = if yaw_deg.is_finite() { yaw_deg } else { 0.0 };
+        self
+    }
+
+    /// Runtime label if non-empty, otherwise [`MapPoiKind::fallback_label`].
+    pub fn effective_label(&self) -> &str {
+        let trimmed = self.label.trim();
+        if trimmed.is_empty() {
+            self.kind.fallback_label()
+        } else {
+            trimmed
+        }
+    }
+
+    /// Sanitized world XY coordinates (`NaN`/`Inf` -> `0.0`, clamped to `MAX_MAP_WORLD_COORD`).
+    pub fn sanitized_world_xy(&self) -> [f64; 2] {
+        sanitize_world_xy(
+            f64::from(self.world_position[0]),
+            f64::from(self.world_position[1]),
+        )
+    }
+
+    /// Plain-text hover/selection tooltip readout (`UNVERIFIED` own-words formatting).
+    pub fn tooltip_text(&self) -> String {
+        let label = self.effective_label();
+        let sub = self.subtitle.trim();
+        let tag = self.kind.category_tag();
+        if sub.is_empty() {
+            format!("[{tag}] {label}")
+        } else {
+            format!("[{tag}] {label} - {sub}")
+        }
+    }
+
+    /// Escaped Flash `$WillowBody` HTML tooltip readout (`UNVERIFIED`).
+    pub fn tooltip_html(&self) -> String {
+        format_map_tooltip_html("", &self.tooltip_text())
+    }
+}
+
+/// Projected map-movie and `map.landmarkContainer` coordinates for one typed [`MapPoiMarker`]
+/// (`UNVERIFIED` host projection used for hover/selection hit-testing and tooltip readout).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProjectedPoiMarker {
+    pub id: String,
+    pub kind: MapPoiKind,
+    pub label: String,
+    pub subtitle: String,
+    pub movie_pos: [f64; 2],
+    pub clip_pos: [f64; 2],
+    pub clamped_to_bounds: bool,
+}
+
+impl ProjectedPoiMarker {
+    /// Plain-text hover/selection tooltip readout for this projected POI (`UNVERIFIED`).
+    pub fn tooltip_text(&self) -> String {
+        let label = if self.label.trim().is_empty() {
+            self.kind.fallback_label()
+        } else {
+            self.label.trim()
+        };
+        let sub = self.subtitle.trim();
+        let tag = self.kind.category_tag();
+        if sub.is_empty() {
+            format!("[{tag}] {label}")
+        } else {
+            format!("[{tag}] {label} - {sub}")
+        }
+    }
+}
+
+/// Finds the nearest projected POI within `pick_radius` (in `landmarkContainer` pixel coordinates)
+/// of `cursor_clip` without using `sqrt` (`crate_edges_test.py` N3 clean; `UNVERIFIED`).
+pub fn find_nearest_poi_within<'a>(
+    projected: &'a [ProjectedPoiMarker],
+    cursor_clip: [f64; 2],
+    pick_radius: f64,
+) -> Option<&'a ProjectedPoiMarker> {
+    if !cursor_clip[0].is_finite()
+        || !cursor_clip[1].is_finite()
+        || !pick_radius.is_finite()
+        || pick_radius <= 0.0
+    {
+        return None;
+    }
+    let max_d2 = pick_radius * pick_radius;
+    if !max_d2.is_finite() {
+        return None;
+    }
+    let mut best: Option<(&'a ProjectedPoiMarker, f64)> = None;
+    for poi in projected {
+        if !poi.clip_pos[0].is_finite() || !poi.clip_pos[1].is_finite() {
+            continue;
+        }
+        let dx = poi.clip_pos[0] - cursor_clip[0];
+        let dy = poi.clip_pos[1] - cursor_clip[1];
+        let d2 = dx * dx + dy * dy;
+        if !d2.is_finite() || d2 > max_d2 {
+            continue;
+        }
+        let take = match best {
+            None => true,
+            Some((_, best_d2)) => d2 < best_d2,
+        };
+        if take {
+            best = Some((poi, d2));
+        }
+    }
+    best.map(|(poi, _)| poi)
+}
+
+/// Deterministic grid-based fog-of-war exploration tracker that records visited world cells in a
+/// `BTreeSet` (`crate_edges_test.py` N7 clean) and resets cleanly on map change (`UNVERIFIED`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FogOfWarGrid {
+    map_id: String,
+    cell_size: f64,
+    visited: BTreeSet<(i32, i32)>,
+    total_tracked_cells: u32,
+}
+
+impl Default for FogOfWarGrid {
+    fn default() -> Self {
+        Self::new("", DEFAULT_FOG_CELL_WORLD_SIZE)
+    }
+}
+
+impl FogOfWarGrid {
+    /// Creates a new empty fog-of-war grid for `map_id` with positive finite `cell_size` (falling
+    /// back to [`DEFAULT_FOG_CELL_WORLD_SIZE`] when `cell_size` is non-finite or `<= 0.0`).
+    pub fn new(map_id: impl Into<String>, cell_size: f64) -> Self {
+        let size = if cell_size.is_finite() && cell_size >= 1.0 {
+            cell_size
+        } else {
+            DEFAULT_FOG_CELL_WORLD_SIZE
+        };
+        Self {
+            map_id: map_id.into().trim().to_string(),
+            cell_size: size,
+            visited: BTreeSet::new(),
+            total_tracked_cells: 0,
+        }
+    }
+
+    /// Map identifier this exploration grid currently tracks.
+    pub fn map_id(&self) -> &str {
+        &self.map_id
+    }
+
+    /// World-space size of one grid cell in Unreal units.
+    pub const fn cell_size(&self) -> f64 {
+        self.cell_size
+    }
+
+    /// Clears visited cells and updates `map_id` whenever `next_map_id` differs (case-insensitively)
+    /// from the active map. Returns `true` if a reset occurred.
+    pub fn reset_for_map(&mut self, next_map_id: impl Into<String>) -> bool {
+        let next = next_map_id.into().trim().to_string();
+        if self.map_id.eq_ignore_ascii_case(&next) {
+            return false;
+        }
+        self.map_id = next;
+        self.visited.clear();
+        true
+    }
+
+    /// Unconditionally clears all revealed cells for the current map.
+    pub fn clear(&mut self) {
+        self.visited.clear();
+    }
+
+    /// Maps finite world XY coordinates `(world_x, world_y)` to a deterministic grid cell `(gx, gy)`.
+    /// Returns `None` for `NaN`/`Inf` inputs.
+    pub fn world_to_cell(&self, world_x: f64, world_y: f64) -> Option<(i32, i32)> {
+        if !world_x.is_finite() || !world_y.is_finite() {
+            return None;
+        }
+        let cx = world_x.clamp(-MAX_MAP_WORLD_COORD, MAX_MAP_WORLD_COORD);
+        let cy = world_y.clamp(-MAX_MAP_WORLD_COORD, MAX_MAP_WORLD_COORD);
+        let gx = (cx / self.cell_size).floor();
+        let gy = (cy / self.cell_size).floor();
+        if !gx.is_finite() || !gy.is_finite() {
+            return None;
+        }
+        let ix = gx.clamp(f64::from(i32::MIN + 64), f64::from(i32::MAX - 64)) as i32;
+        let iy = gy.clamp(f64::from(i32::MIN + 64), f64::from(i32::MAX - 64)) as i32;
+        Some((ix, iy))
+    }
+
+    /// Reveals all grid cells within circular `radius_cells` (`0..=MAX_FOG_REVEAL_RADIUS_CELLS`)
+    /// around `(world_x, world_y)`. Returns the count of newly discovered cells (0 on non-finite
+    /// coordinates or already-visited regions).
+    pub fn reveal_at_world(&mut self, world_x: f64, world_y: f64, radius_cells: i32) -> usize {
+        let Some((cx, cy)) = self.world_to_cell(world_x, world_y) else {
+            return 0;
+        };
+        let r = radius_cells.clamp(0, MAX_FOG_REVEAL_RADIUS_CELLS);
+        let r2 = r.saturating_mul(r);
+        let mut newly_revealed = 0usize;
+        for dx in -r..=r {
+            for dy in -r..=r {
+                if dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy)) <= r2
+                    && self.visited.insert((cx.saturating_add(dx), cy.saturating_add(dy)))
+                {
+                    newly_revealed += 1;
+                }
+            }
+        }
+        newly_revealed
+    }
+
+    /// True if the cell containing `(world_x, world_y)` has been revealed (`false` on non-finite).
+    pub fn is_world_revealed(&self, world_x: f64, world_y: f64) -> bool {
+        self.world_to_cell(world_x, world_y)
+            .is_some_and(|cell| self.visited.contains(&cell))
+    }
+
+    /// True if `cell` has been revealed.
+    pub fn is_cell_revealed(&self, cell: (i32, i32)) -> bool {
+        self.visited.contains(&cell)
+    }
+
+    /// Total distinct cells revealed on the current map.
+    pub fn revealed_cell_count(&self) -> usize {
+        self.visited.len()
+    }
+
+    /// Deterministic ordered set of all revealed `(gx, gy)` grid cells.
+    pub fn visited_cells(&self) -> &BTreeSet<(i32, i32)> {
+        &self.visited
+    }
+
+    /// Configures the expected total explorable cell count for [`Self::discovery_percent`].
+    pub fn set_total_tracked_cells(&mut self, total: u32) {
+        self.total_tracked_cells = total;
+    }
+
+    /// Integer map discovery completion percentage (`0..=100`, or `0` when total is unset).
+    pub fn discovery_percent(&self) -> u32 {
+        if self.total_tracked_cells == 0 {
+            return 0;
+        }
+        let revealed = (self.visited.len() as u64).min(u64::from(self.total_tracked_cells));
+        ((revealed * 100) / u64::from(self.total_tracked_cells)).min(100) as u32
+    }
+}
+
 // ------------------------------------------------------------------------------------------------ public metadata & hit types
 
 /// Lightweight tactical map metadata extracted from [`TacticalMapBundle`] (without cloning SWF bytes).
@@ -269,7 +773,34 @@ struct MapSyncKey {
     pan_steps: [i32; 2],
     legend_visible: bool,
     extra_landmarks_hash: u64,
+    typed_pois_hash: u64,
+    active_tooltip_hash: u64,
     name_hash: u64,
+}
+
+fn hash_typed_pois(pois: &[MapPoiMarker]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    for poi in pois {
+        mix(&mut h, poi.id.as_bytes());
+        mix(&mut h, &[0xff]);
+        mix(&mut h, poi.kind.kind_key().as_bytes());
+        mix(&mut h, &[0xfe]);
+        mix(&mut h, poi.label.as_bytes());
+        mix(&mut h, &[0xfd]);
+        mix(&mut h, poi.subtitle.as_bytes());
+        mix(&mut h, &[0xfc]);
+        for c in poi.world_position {
+            mix(&mut h, &quantize_tenths(c).to_le_bytes());
+        }
+        mix(&mut h, &quantize_tenths(poi.yaw_deg).to_le_bytes());
+    }
+    h
 }
 
 fn fnv1a_str(s: &str) -> u64 {
@@ -328,7 +859,15 @@ pub struct Bl2MapDriver {
     last_pan_steps: [i32; 2],
     displayed_legend: bool,
     displayed_name: Option<String>,
+    displayed_tooltip: Option<String>,
     placed_landmarks: BTreeMap<String, String>,
+    typed_pois: Vec<MapPoiMarker>,
+    projected_pois: Vec<ProjectedPoiMarker>,
+    hovered_poi_id: Option<String>,
+    selected_poi_id: Option<String>,
+    fog_grid: FogOfWarGrid,
+    fog_reveal_radius_cells: i32,
+    active_map_key: String,
     hovered_nav_tab: Option<usize>,
     hit_rects: Vec<MapHitRect>,
     last_sync_key: Option<MapSyncKey>,
@@ -346,6 +885,7 @@ impl Bl2MapDriver {
 
     /// Creates a new driver from explicit [`MapMovieMetadata`] (useful for synthetic tests).
     pub fn from_metadata(movie: MovieHandle, meta: MapMovieMetadata) -> Self {
+        let initial_map_key = meta.display_name.trim().to_string();
         Self {
             movie,
             meta,
@@ -362,7 +902,15 @@ impl Bl2MapDriver {
             last_pan_steps: [0, 0],
             displayed_legend: false,
             displayed_name: None,
+            displayed_tooltip: None,
             placed_landmarks: BTreeMap::new(),
+            typed_pois: Vec::new(),
+            projected_pois: Vec::new(),
+            hovered_poi_id: None,
+            selected_poi_id: None,
+            fog_grid: FogOfWarGrid::new(&initial_map_key, DEFAULT_FOG_CELL_WORLD_SIZE),
+            fog_reveal_radius_cells: DEFAULT_FOG_REVEAL_RADIUS_CELLS,
+            active_map_key: initial_map_key,
             hovered_nav_tab: None,
             hit_rects: Vec::new(),
             last_sync_key: None,
@@ -430,6 +978,192 @@ impl Bl2MapDriver {
     /// Currently hovered header navigation tab index (`0..5`), if any.
     pub const fn hovered_nav_tab(&self) -> Option<usize> {
         self.hovered_nav_tab
+    }
+
+    /// Replaces the runtime-supplied typed POI markers displayed on this map (`UNVERIFIED`).
+    /// Returns `true` if the POI list changed.
+    pub fn set_typed_pois(&mut self, pois: Vec<MapPoiMarker>) -> bool {
+        if self.typed_pois == pois {
+            return false;
+        }
+        self.typed_pois = pois;
+        if let Some(ref hid) = self.hovered_poi_id
+            && !self.typed_pois.iter().any(|p| p.id == *hid)
+        {
+            self.hovered_poi_id = None;
+        }
+        if let Some(ref sid) = self.selected_poi_id
+            && !self.typed_pois.iter().any(|p| p.id == *sid)
+        {
+            self.selected_poi_id = None;
+        }
+        self.settle_frames_remaining = self.settle_frames_remaining.max(2);
+        true
+    }
+
+    /// Currently registered runtime-supplied typed POI markers.
+    pub fn typed_pois(&self) -> &[MapPoiMarker] {
+        &self.typed_pois
+    }
+
+    /// Most recently projected typed POI markers in map-movie and `landmarkContainer` space.
+    pub fn projected_pois(&self) -> &[ProjectedPoiMarker] {
+        &self.projected_pois
+    }
+
+    /// Sets the currently hovered typed POI by `id` (or clears hover on `None`). Returns `true`
+    /// when hover state changed (`UNVERIFIED`).
+    pub fn set_hovered_poi(&mut self, poi_id: Option<&str>) -> bool {
+        let next = poi_id
+            .filter(|id| !id.is_empty() && self.typed_pois.iter().any(|p| p.id == *id))
+            .map(str::to_string);
+        if self.hovered_poi_id == next {
+            return false;
+        }
+        self.hovered_poi_id = next;
+        self.settle_frames_remaining = self.settle_frames_remaining.max(1);
+        true
+    }
+
+    /// Sets the currently selected typed POI by `id` (or clears selection on `None`). Returns
+    /// `true` when selection state changed (`UNVERIFIED`).
+    pub fn set_selected_poi(&mut self, poi_id: Option<&str>) -> bool {
+        let next = poi_id
+            .filter(|id| !id.is_empty() && self.typed_pois.iter().any(|p| p.id == *id))
+            .map(str::to_string);
+        if self.selected_poi_id == next {
+            return false;
+        }
+        self.selected_poi_id = next;
+        self.settle_frames_remaining = self.settle_frames_remaining.max(1);
+        true
+    }
+
+    /// Hover-picks the nearest projected typed POI within `pick_radius` of `(clip_x, clip_y)` in
+    /// `map.landmarkContainer` coordinates (`UNVERIFIED`).
+    pub fn hover_poi_at_clip(
+        &mut self,
+        clip_x: f64,
+        clip_y: f64,
+        pick_radius: f64,
+    ) -> Option<&ProjectedPoiMarker> {
+        let picked_id = find_nearest_poi_within(&self.projected_pois, [clip_x, clip_y], pick_radius)
+            .map(|p| p.id.clone());
+        let _ = self.set_hovered_poi(picked_id.as_deref());
+        self.hovered_poi()
+    }
+
+    /// Selection-picks the nearest projected typed POI within `pick_radius` of `(clip_x, clip_y)`
+    /// in `map.landmarkContainer` coordinates (`UNVERIFIED`).
+    pub fn select_poi_at_clip(
+        &mut self,
+        clip_x: f64,
+        clip_y: f64,
+        pick_radius: f64,
+    ) -> Option<&ProjectedPoiMarker> {
+        let picked_id = find_nearest_poi_within(&self.projected_pois, [clip_x, clip_y], pick_radius)
+            .map(|p| p.id.clone());
+        let _ = self.set_selected_poi(picked_id.as_deref());
+        self.selected_poi()
+    }
+
+    /// Returns the currently hovered projected POI, if any.
+    pub fn hovered_poi(&self) -> Option<&ProjectedPoiMarker> {
+        let id = self.hovered_poi_id.as_deref()?;
+        self.projected_pois.iter().find(|p| p.id == id)
+    }
+
+    /// Returns the currently selected projected POI, if any.
+    pub fn selected_poi(&self) -> Option<&ProjectedPoiMarker> {
+        let id = self.selected_poi_id.as_deref()?;
+        self.projected_pois.iter().find(|p| p.id == id)
+    }
+
+    /// Active hover/selection POI tooltip readout (hover takes priority over selection; `UNVERIFIED`).
+    pub fn active_poi_tooltip_text(&self) -> Option<String> {
+        let active_id = self
+            .hovered_poi_id
+            .as_deref()
+            .or(self.selected_poi_id.as_deref())?;
+        if let Some(proj) = self.projected_pois.iter().find(|p| p.id == active_id) {
+            return Some(proj.tooltip_text());
+        }
+        self.typed_pois
+            .iter()
+            .find(|p| p.id == active_id)
+            .map(MapPoiMarker::tooltip_text)
+    }
+
+    /// Deterministic fog-of-war exploration reveal grid for the active map (`UNVERIFIED`).
+    pub fn fog_of_war(&self) -> &FogOfWarGrid {
+        &self.fog_grid
+    }
+
+    /// Mutable reference to the fog-of-war exploration grid (`UNVERIFIED`).
+    pub fn fog_of_war_mut(&mut self) -> &mut FogOfWarGrid {
+        &mut self.fog_grid
+    }
+
+    /// Sets the circular fog-of-war reveal radius in grid cells (clamped to `0..=MAX_FOG_REVEAL_RADIUS_CELLS`).
+    pub fn set_fog_reveal_radius_cells(&mut self, radius_cells: i32) {
+        self.fog_reveal_radius_cells = radius_cells.clamp(0, MAX_FOG_REVEAL_RADIUS_CELLS);
+    }
+
+    /// Reveals fog-of-war cells around world XY `(world_x, world_y)` using the configured reveal
+    /// radius. Returns the number of newly discovered cells (`UNVERIFIED`).
+    pub fn reveal_fog_at_world(&mut self, world_x: f64, world_y: f64) -> usize {
+        self.fog_grid
+            .reveal_at_world(world_x, world_y, self.fog_reveal_radius_cells)
+    }
+
+    /// Smoothly blends `view_scale` and `view_pan` toward `(target_scale, target_pan)` with full
+    /// NaN/Inf guards and `map_rect` bounds clamping (`UNVERIFIED`).
+    pub fn apply_smooth_zoom_pan(
+        &mut self,
+        target_scale: f64,
+        target_pan: [f64; 2],
+        alpha: f64,
+        player_world_xy: [f64; 2],
+    ) {
+        let centre = [f64::from(self.meta.centre[0]), f64::from(self.meta.centre[1])];
+        let player_mv = movie_point(player_world_xy[0], player_world_xy[1], centre);
+        let next_scale = smooth_zoom_scale(self.view_scale, target_scale, alpha);
+        let scale_ratio = next_scale / self.view_scale.max(1.0);
+        let scaled_current_pan = if scale_ratio.is_finite() {
+            [self.view_pan[0] * scale_ratio, self.view_pan[1] * scale_ratio]
+        } else {
+            self.view_pan
+        };
+        self.view_scale = next_scale;
+        self.view_pan = smooth_pan_clamped(
+            scaled_current_pan,
+            target_pan,
+            alpha,
+            player_mv,
+            self.map_rect,
+            self.view_scale,
+        );
+    }
+
+    /// Resets per-map exploration fog, POI projections, hover/selection, and zoom/pan state cleanly
+    /// when transitioning to a new map (`UNVERIFIED`).
+    pub fn reset_for_map_change(&mut self, new_meta: MapMovieMetadata) {
+        let next_key = new_meta.display_name.trim().to_string();
+        self.meta = new_meta;
+        self.active_map_key = next_key.clone();
+        self.fog_grid = FogOfWarGrid::new(&next_key, self.fog_grid.cell_size());
+        self.typed_pois.clear();
+        self.projected_pois.clear();
+        self.hovered_poi_id = None;
+        self.selected_poi_id = None;
+        self.view_scale = MAP_MIN_SCALE;
+        self.view_pan = [0.0, 0.0];
+        self.last_pan_steps = [0, 0];
+        self.map_rect = None;
+        self.displayed_name = None;
+        self.displayed_tooltip = None;
+        self.last_sync_key = None;
+        self.settle_frames_remaining = MAP_SETTLE_FRAMES;
     }
 
     /// Hit-tests `1280x720` stage coordinates `(stage_x, stage_y)` against live projected `getBounds`
@@ -513,6 +1247,10 @@ impl Bl2MapDriver {
 
         let map_view = tabs.map();
         let display_name = self.effective_display_name(map_view);
+        let active_tip_hash = self
+            .active_poi_tooltip_text()
+            .as_deref()
+            .map_or(0, fnv1a_str);
         let sync_key = MapSyncKey {
             player_x_tenths: quantize_tenths(map_view.player_position[0]),
             player_y_tenths: quantize_tenths(map_view.player_position[1]),
@@ -525,6 +1263,8 @@ impl Bl2MapDriver {
             pan_steps: tabs.map_pan_steps(),
             legend_visible: tabs.map_legend_visible(),
             extra_landmarks_hash: hash_extra_landmarks(map_view),
+            typed_pois_hash: hash_typed_pois(&self.typed_pois),
+            active_tooltip_hash: active_tip_hash,
             name_hash: fnv1a_str(&display_name),
         };
 
@@ -812,9 +1552,27 @@ impl Bl2MapDriver {
     ) -> Result<(), MovieError> {
         let map_view = tabs.map();
 
+        if !display_name.is_empty() && !self.active_map_key.eq_ignore_ascii_case(display_name) {
+            if !self.active_map_key.is_empty() {
+                let _ = self.fog_grid.reset_for_map(display_name);
+            } else {
+                self.fog_grid = FogOfWarGrid::new(display_name, self.fog_grid.cell_size());
+            }
+            self.active_map_key = display_name.to_string();
+        }
+
         if !display_name.is_empty() && self.displayed_name.as_deref() != Some(display_name) {
             self.set_map_header_name(player, display_name)?;
             self.displayed_name = Some(display_name.to_string());
+        }
+
+        // Reveal fog-of-war cells around finite live player coordinates (`UNVERIFIED`).
+        if map_view.player_position[0].is_finite() && map_view.player_position[1].is_finite() {
+            let _ = self.fog_grid.reveal_at_world(
+                f64::from(map_view.player_position[0]),
+                f64::from(map_view.player_position[1]),
+                self.fog_reveal_radius_cells,
+            );
         }
 
         // 1. Scale change (keeping point under crosshairs fixed, matching `map.js:132-136`).
@@ -926,6 +1684,45 @@ impl Bl2MapDriver {
             seen.insert(key);
         }
 
+        // Rich runtime-supplied typed POI markers (`UNVERIFIED`), bounds-clamped to `map_rect`.
+        self.projected_pois.clear();
+        let typed_snapshot: Vec<MapPoiMarker> = self.typed_pois.clone();
+        for (idx, poi) in typed_snapshot.iter().enumerate() {
+            let [wx, wy] = poi.sanitized_world_xy();
+            let raw_mv = movie_point(wx, wy, centre);
+            let (mv, clamped_to_bounds) = clamp_movie_point_to_bounds(raw_mv, self.map_rect);
+            let lx = map_x + mv[0] * scale_factor - offset_x;
+            let ly = map_y + mv[1] * scale_factor - offset_y;
+            self.projected_pois.push(ProjectedPoiMarker {
+                id: poi.id.clone(),
+                kind: poi.kind,
+                label: poi.effective_label().to_string(),
+                subtitle: poi.subtitle.clone(),
+                movie_pos: mv,
+                clip_pos: [lx, ly],
+                clamped_to_bounds,
+            });
+            let key = format!("poi_{}_{idx}", poi.kind.kind_key());
+            let rot = if poi.yaw_deg.is_finite() {
+                f64::from(poi.yaw_deg)
+            } else {
+                0.0
+            };
+            let inserted = self.upsert_landmark(
+                player,
+                &key,
+                poi.kind.landmark_template(),
+                lx,
+                ly,
+                rot,
+                poi.kind.landmark_frame(),
+            )?;
+            if poi.kind != MapPoiKind::Player {
+                inserted_non_player |= inserted;
+            }
+            seen.insert(key);
+        }
+
         // Player arrow placed last so it renders on top of map icons and rotates with Maya's yaw.
         // If any new non-player landmark was inserted above, re-add the player arrow so it gets
         // `getNextHighestDepth()` above the newly added clips too.
@@ -973,6 +1770,18 @@ impl Bl2MapDriver {
         if want_legend != self.displayed_legend {
             let _ = self.invoke_raw(player, "map.toggleLegend", &[]);
             self.displayed_legend = want_legend;
+        }
+
+        // 6. Hover/selection POI tooltip readout (falls back cleanly to `MAP_FALLBACK_TOOLTIP_HINT`).
+        let want_tooltip = self.active_poi_tooltip_text();
+        if want_tooltip != self.displayed_tooltip {
+            let text = want_tooltip
+                .as_deref()
+                .unwrap_or(MAP_FALLBACK_TOOLTIP_HINT);
+            let tip_html = format_map_tooltip_html("", text);
+            self.set_bool(player, "tooltips.tooltips.html", true)?;
+            self.set_string(player, "tooltips.tooltips.htmlText", &tip_html)?;
+            self.displayed_tooltip = want_tooltip;
         }
         Ok(())
     }
@@ -1572,6 +2381,168 @@ mod tests {
         }
         assert!(saw_err, "map driver must fail cleanly after MAP_PREWARM_FRAMES");
         assert!(!driver.is_booted());
+    }
+
+    #[test]
+    fn typed_pois_nan_clamping_smooth_zoom_pan_and_fog_of_war_behave_deterministically() {
+        // Every typed POI kind maps cleanly to a frame, template, category, and fallback label.
+        for kind in MapPoiKind::ALL {
+            assert!(!kind.landmark_frame().is_empty());
+            assert!(!kind.fallback_label().is_empty());
+            assert!(!kind.category_tag().is_empty());
+            assert_eq!(MapPoiKind::from_kind_str(kind.kind_key()), Some(kind));
+        }
+        assert_eq!(MapPoiKind::Player.landmark_template(), "players");
+        assert_eq!(MapPoiKind::FastTravel.landmark_template(), "landmarks");
+        assert_eq!(MapPoiKind::BlackMarket.category_tag(), "Vendor");
+        assert_eq!(MapPoiKind::BossArena.category_tag(), "Encounter");
+
+        // NaN/Inf and extreme world coordinates sanitize and clamp cleanly.
+        let bad_poi = MapPoiMarker::new(
+            "bad",
+            MapPoiKind::BossArena,
+            "",
+            [f32::NAN, f32::INFINITY, f32::NEG_INFINITY],
+        )
+        .with_yaw_deg(f32::NAN);
+        assert_eq!(bad_poi.world_position, [0.0, 0.0, 0.0]);
+        assert_eq!(bad_poi.yaw_deg, 0.0);
+        assert_eq!(bad_poi.effective_label(), "Boss Arena");
+        assert_eq!(bad_poi.tooltip_text(), "[Encounter] Boss Arena");
+
+        let bounds = ClipBounds {
+            x_min: -50.0,
+            y_min: -40.0,
+            x_max: 50.0,
+            y_max: 40.0,
+        };
+        let (clamped_pt, was_clamped) = clamp_movie_point_to_bounds([120.0, -90.0], Some(bounds));
+        assert!(was_clamped);
+        assert_eq!(clamped_pt, [50.0, -40.0]);
+        let (nan_pt, nan_clamped) =
+            clamp_movie_point_to_bounds([f64::NAN, f64::INFINITY], Some(bounds));
+        assert!(nan_clamped);
+        assert_eq!(nan_pt, [0.0, 0.0]);
+
+        // Smooth zoom & pan clamping with NaN/Inf guards.
+        assert!((smooth_zoom_scale(135.0, 235.0, 0.5) - 185.0).abs() < 1e-9);
+        assert_eq!(smooth_zoom_scale(f64::NAN, 999.0, 1.0), MAP_MAX_SCALE);
+        assert_eq!(smooth_zoom_scale(200.0, f64::INFINITY, 0.5), 167.5);
+        let smoothed_pan = smooth_pan_clamped(
+            [0.0, 0.0],
+            [500.0, -500.0],
+            0.5,
+            [0.0, 0.0],
+            Some(bounds),
+            200.0,
+        );
+        // At 200% scale, bounds [-50..50, -40..40] clamp pan to [-100..100, -80..80].
+        assert_eq!(smoothed_pan, [100.0, -80.0]);
+
+        // Fog-of-war deterministic reveal & clean reset on map change.
+        let mut fog = FogOfWarGrid::new("SynthZoneA", 512.0);
+        fog.set_total_tracked_cells(25);
+        assert_eq!(fog.reveal_at_world(f64::NAN, 0.0, 2), 0);
+        assert_eq!(fog.revealed_cell_count(), 0);
+        let first_reveal = fog.reveal_at_world(100.0, 100.0, 1);
+        assert_eq!(first_reveal, 5, "radius 1 Manhattan circle has 5 cells");
+        assert!(fog.is_world_revealed(100.0, 100.0));
+        assert_eq!(fog.discovery_percent(), 20);
+        // Re-visiting the same position reveals 0 new cells.
+        assert_eq!(fog.reveal_at_world(100.0, 100.0, 1), 0);
+        // Same map name (different case) does not reset.
+        assert!(!fog.reset_for_map("synthzonea"));
+        assert_eq!(fog.revealed_cell_count(), 5);
+        // Switching to a different map resets cleanly.
+        assert!(fog.reset_for_map("SynthZoneB"));
+        assert_eq!(fog.revealed_cell_count(), 0);
+        assert!(!fog.is_world_revealed(100.0, 100.0));
+    }
+
+    #[test]
+    fn synthetic_map_driver_syncs_typed_pois_tooltips_fog_and_map_reset() {
+        let swf = build_synthetic_map_status_menu_swf();
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new("UI_StatusMenu/StatusMenu.swf", swf))
+            .expect("load synthetic map SWF");
+
+        let meta = MapMovieMetadata {
+            display_name: "Synth Zone A".to_string(),
+            movie_url: "/ package/UI_TacticalMap_Synth/SynthA_P".to_string(),
+            centre: [0.0, 0.0],
+            fog_blobs: Vec::new(),
+            landmarks: Vec::new(),
+        };
+        let mut driver = Bl2MapDriver::from_metadata(handle, meta);
+        driver.set_typed_pois(vec![
+            MapPoiMarker::new("ft_0", MapPoiKind::FastTravel, "Central Station", [256.0, 512.0, 0.0])
+                .with_subtitle("Travel Network"),
+            MapPoiMarker::new("qc_0", MapPoiKind::QuickChange, "Style Terminal", [512.0, 256.0, 0.0]),
+            MapPoiMarker::new("gun_0", MapPoiKind::GunVendor, "Arms Machine", [128.0, 128.0, 0.0]),
+            MapPoiMarker::new("med_0", MapPoiKind::MedVendor, "Med Machine", [640.0, 128.0, 0.0]),
+            MapPoiMarker::new("ammo_0", MapPoiKind::AmmoVendor, "Munitions Machine", [768.0, 128.0, 0.0]),
+            MapPoiMarker::new("bm_0", MapPoiKind::BlackMarket, "SDU Counter", [384.0, 384.0, 0.0]),
+            MapPoiMarker::new("wp_0", MapPoiKind::MissionWaypoint, "Signal Relay", [896.0, 256.0, 0.0]),
+            MapPoiMarker::new("ti_0", MapPoiKind::MissionTurnIn, "Mission Board", [0.0, 256.0, 0.0]),
+            MapPoiMarker::new("boss_0", MapPoiKind::BossArena, "Arena Gate", [1024.0, 512.0, 0.0]),
+        ]);
+
+        let mut tabs = StatusMenuTabState::default();
+        tabs.set_active_tab(StatusMenuTab::Map);
+        tabs.set_map_live_pose("Synth Zone A".to_string(), [128.0, 256.0, 0.0], 45.0);
+
+        for _ in 0..8 {
+            if driver.tick(&mut player, &tabs, 1.0 / 30.0).unwrap() {
+                break;
+            }
+        }
+        assert!(driver.is_booted());
+        assert_eq!(driver.projected_pois().len(), 9);
+        assert_eq!(driver.placed_landmark_count(), 10, "9 typed POIs + player arrow");
+        assert!(driver.fog_of_war().revealed_cell_count() > 0);
+        assert!(driver.fog_of_war().is_world_revealed(128.0, 256.0));
+
+        // Pick the FastTravel POI at its projected clip coords and confirm tooltip pushes to SWF.
+        let ft_pos = driver.projected_pois()[0].clip_pos;
+        let hovered = driver.hover_poi_at_clip(ft_pos[0], ft_pos[1], 12.0).unwrap();
+        assert_eq!(hovered.id, "ft_0");
+        assert_eq!(hovered.tooltip_text(), "[Travel] Central Station - Travel Network");
+        assert!(driver.tick(&mut player, &tabs, 1.0 / 30.0).unwrap());
+        match player.get_variable(handle, "tooltips.tooltips.htmlText").unwrap() {
+            AsValue::String(html) => {
+                assert!(html.contains("[Travel] Central Station - Travel Network"), "got {html}");
+            }
+            other => panic!("expected tooltip string, got {other:?}"),
+        }
+
+        // Smooth zoom/pan helper respects finite clamping.
+        driver.apply_smooth_zoom_pan(250.0, [20.0, -15.0], 0.5, [128.0, 256.0]);
+        assert!(driver.view_scale() > MAP_MIN_SCALE);
+        assert!(driver.view_scale() <= MAP_MAX_SCALE);
+
+        // Settle and verify 0 AVM1 calls on idle ticks even with typed POIs active.
+        for _ in 0..usize::from(MAP_SETTLE_FRAMES) + 2 {
+            let _ = driver.tick(&mut player, &tabs, 1.0 / 30.0).unwrap();
+        }
+        let settled_calls = driver.avm_calls_total();
+        for _ in 0..4 {
+            assert!(driver.sync_after_advance(&mut player, &tabs).unwrap());
+        }
+        assert_eq!(driver.avm_calls_total(), settled_calls);
+
+        // Map transition resets fog-of-war, POIs, and zoom cleanly.
+        driver.reset_for_map_change(MapMovieMetadata {
+            display_name: "Synth Zone B".to_string(),
+            movie_url: "/ package/UI_TacticalMap_Synth/SynthB_P".to_string(),
+            centre: [0.0, 0.0],
+            fog_blobs: Vec::new(),
+            landmarks: Vec::new(),
+        });
+        assert_eq!(driver.fog_of_war().map_id(), "Synth Zone B");
+        assert_eq!(driver.fog_of_war().revealed_cell_count(), 0);
+        assert!(driver.typed_pois().is_empty());
+        assert_eq!(driver.view_scale(), MAP_MIN_SCALE);
     }
 
     /// Real-install GPU visual proof: boots Borderlands 2's real `UI_StatusMenu.StatusMenu`
