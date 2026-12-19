@@ -288,35 +288,107 @@ impl BadassBonusStat {
     pub const fn name(self) -> &'static str {
         DEFAULT_BADASS_BONUS_STAT_NAMES[self.index()]
     }
+
+    /// Maps this 14-stat Badass Bonus entry onto the 10-stat [`crate::loadout::BadassStat`]
+    /// combat profile when applicable (`None` for the 4 non-combat stats not yet modeled in
+    /// `BadassRankProfile`; `UNVERIFIED`).
+    pub const fn to_loadout_stat(self) -> Option<crate::loadout::BadassStat> {
+        match self {
+            BadassBonusStat::MaximumHealth => Some(crate::loadout::BadassStat::MaxHealth),
+            BadassBonusStat::ShieldCapacity => Some(crate::loadout::BadassStat::ShieldCapacity),
+            BadassBonusStat::ShieldRechargeRate => {
+                Some(crate::loadout::BadassStat::ShieldRechargeRate)
+            }
+            BadassBonusStat::MeleeDamage => Some(crate::loadout::BadassStat::MeleeDamage),
+            BadassBonusStat::GrenadeDamage => Some(crate::loadout::BadassStat::GrenadeDamage),
+            BadassBonusStat::GunDamage => Some(crate::loadout::BadassStat::GunDamage),
+            BadassBonusStat::FireRate => Some(crate::loadout::BadassStat::FireRate),
+            BadassBonusStat::ReloadSpeed => Some(crate::loadout::BadassStat::ReloadSpeed),
+            BadassBonusStat::ElementalEffectChance => {
+                Some(crate::loadout::BadassStat::ElementalEffectChance)
+            }
+            BadassBonusStat::CriticalHitDamage => {
+                Some(crate::loadout::BadassStat::CriticalDamage)
+            }
+            BadassBonusStat::ShieldRechargeDelay
+            | BadassBonusStat::GunAccuracy
+            | BadassBonusStat::RecoilReduction
+            | BadassBonusStat::ElementalEffectDamage => None,
+        }
+    }
+
+    /// Converts a combat [`crate::loadout::BadassStat`] into its canonical [`BadassBonusStat`].
+    pub const fn from_loadout_stat(stat: crate::loadout::BadassStat) -> Self {
+        match stat {
+            crate::loadout::BadassStat::GunDamage => BadassBonusStat::GunDamage,
+            crate::loadout::BadassStat::FireRate => BadassBonusStat::FireRate,
+            crate::loadout::BadassStat::ReloadSpeed => BadassBonusStat::ReloadSpeed,
+            crate::loadout::BadassStat::ShieldCapacity => BadassBonusStat::ShieldCapacity,
+            crate::loadout::BadassStat::ShieldRechargeRate => BadassBonusStat::ShieldRechargeRate,
+            crate::loadout::BadassStat::MaxHealth => BadassBonusStat::MaximumHealth,
+            crate::loadout::BadassStat::ElementalEffectChance => {
+                BadassBonusStat::ElementalEffectChance
+            }
+            crate::loadout::BadassStat::MeleeDamage => BadassBonusStat::MeleeDamage,
+            crate::loadout::BadassStat::GrenadeDamage => BadassBonusStat::GrenadeDamage,
+            crate::loadout::BadassStat::CriticalDamage => BadassBonusStat::CriticalHitDamage,
+        }
+    }
+}
+
+/// Alias for [`BadassBonusStat`] used by the 5-choice Badass Token redemption UI flow (`UNVERIFIED`).
+pub type BadassStat = BadassBonusStat;
+
+/// Smooth power-curve scale factor and exponent (`5.0 * n^1.8`) governing cumulative Badass Rank
+/// milestones required for each Badass Token (`UNVERIFIED` stand-in matching BL2's `n^1.8` growth).
+pub const BADASS_TOKEN_POWER_SCALE: f64 = 5.0;
+pub const BADASS_TOKEN_POWER_EXPONENT: f64 = 1.8;
+
+/// Number of deterministic stat choices presented per Badass Token redemption offer (`UNVERIFIED`).
+pub const BADASS_REDEEM_CHOICE_COUNT: usize = 5;
+
+fn badass_rank_threshold_raw_f64(token_number: u32) -> f64 {
+    if token_number == 0 {
+        return 0.0;
+    }
+    let raw = BADASS_TOKEN_POWER_SCALE
+        * ow_core::num::pow_f64(f64::from(token_number), BADASS_TOKEN_POWER_EXPONENT);
+    if raw.is_finite() {
+        raw.round()
+    } else {
+        f64::INFINITY
+    }
 }
 
 /// Computes the cumulative Badass Rank threshold required to earn `token_number` (`1`-based)
-/// using overflow-safe integer math (`UNVERIFIED` deterministic progression curve).
-pub const fn badass_rank_threshold_for_token(token_number: u32) -> u32 {
+/// using BL2's smooth power-curve progression (`round(5.0 * n^1.8)` via `ow_core::num::pow_f64`,
+/// giving token 1 -> 5, token 2 -> 17, token 3 -> 36, token 4 -> 61, token 5 -> 91; `UNVERIFIED`).
+pub fn badass_rank_threshold_for_token(token_number: u32) -> u32 {
     if token_number == 0 {
         return 0;
     }
-    let n = token_number as u128;
-    // Monotonic quadratic growth: token 1 -> 5, token 2 -> 14, token 3 -> 27, token 4 -> 44, ...
-    let raw = n * 5 + (n - 1) * n * 2;
-    if raw > u32::MAX as u128 {
+    let raw = badass_rank_threshold_raw_f64(token_number);
+    if !raw.is_finite() || raw >= f64::from(u32::MAX) {
         u32::MAX
+    } else if raw <= 0.0 {
+        0
     } else {
         raw as u32
     }
 }
 
 /// Computes total lifetime Badass Tokens earned for `badass_rank` via deterministic binary search
-/// matching [`badass_rank_threshold_for_token`] (`UNVERIFIED`, overflow-safe O(1)).
-pub const fn badass_tokens_earned_for_rank(badass_rank: u32) -> u32 {
-    if badass_rank < badass_rank_threshold_for_token(1) {
+/// matching [`badass_rank_threshold_for_token`] (`UNVERIFIED`, overflow-safe O(log N)).
+pub fn badass_tokens_earned_for_rank(badass_rank: u32) -> u32 {
+    let target = f64::from(badass_rank);
+    if target < badass_rank_threshold_raw_f64(1) {
         return 0;
     }
     let mut lo: u32 = 1;
-    let mut hi: u32 = 65_535;
+    let mut hi: u32 = 100_000;
     while lo < hi {
         let mid = lo + (hi - lo + 1) / 2;
-        if badass_rank_threshold_for_token(mid) <= badass_rank {
+        if badass_rank_threshold_raw_f64(mid) <= target {
             lo = mid;
         } else {
             hi = mid - 1;
@@ -441,6 +513,39 @@ impl TrackedChallenge {
         )
     }
 
+    /// Creates a 5-tier [`TrackedChallenge`] from a runtime-extracted `Startup.upk`
+    /// [`ow_assets::challenges::ExtractedChallengeDef`] (padding missing tiers cleanly with the
+    /// last goal and `0` reward points when a definition defines fewer than 5 tiers; `UNVERIFIED`).
+    pub fn from_extracted_def(def: &ow_assets::challenges::ExtractedChallengeDef) -> Self {
+        let mut thresholds = [1u32; CHALLENGE_TIER_COUNT];
+        let mut rewards = [0u32; CHALLENGE_TIER_COUNT];
+        let mut last_goal = 1u32;
+        for idx in 0..CHALLENGE_TIER_COUNT {
+            if let Some(level) = def.levels.get(idx) {
+                let goal = level.goal_value.max(last_goal);
+                thresholds[idx] = goal;
+                rewards[idx] = level.reward_points;
+                last_goal = goal;
+            } else {
+                thresholds[idx] = last_goal;
+                rewards[idx] = 0;
+            }
+        }
+        let id = if def.object_path.trim().is_empty() {
+            def.name.clone()
+        } else {
+            def.object_path.clone()
+        };
+        Self::new(
+            id,
+            def.name.clone(),
+            def.category.clone(),
+            def.description.clone(),
+            thresholds,
+            rewards,
+        )
+    }
+
     /// True once all 5 tiers have been completed.
     pub const fn is_completed(&self) -> bool {
         (self.completed_tiers as usize) >= CHALLENGE_TIER_COUNT
@@ -518,6 +623,63 @@ pub struct BadassTokenRedemption {
     pub tokens_remaining: u32,
 }
 
+/// One candidate stat choice displayed inside the 5-choice Badass Token redemption modal
+/// (`UNVERIFIED` host UI model).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BadassRedeemOffer {
+    pub stat: BadassStat,
+    pub current_bonus_tenths: i32,
+    pub delta_tenths: i32,
+    pub next_bonus_tenths: i32,
+}
+
+/// Interactive 5-choice Badass Token redemption modal UI state (`UNVERIFIED`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BadassTokenRedeemModal {
+    pub open: bool,
+    pub choices: Vec<BadassRedeemOffer>,
+    pub selected_index: usize,
+}
+
+impl BadassTokenRedeemModal {
+    /// Currently highlighted stat offer while the modal is open.
+    pub fn selected_offer(&self) -> Option<&BadassRedeemOffer> {
+        if !self.open {
+            return None;
+        }
+        self.choices.get(self.selected_index)
+    }
+
+    /// Formats the 5-choice redemption offer as Flash-escaped `$WillowBody` HTML (`UNVERIFIED`).
+    pub fn format_flash_html(&self) -> String {
+        if !self.open || self.choices.is_empty() {
+            return String::new();
+        }
+        let mut lines = Vec::with_capacity(self.choices.len() + 1);
+        lines.push("<font color=\"#FFD100\"><b>REDEEM BADASS TOKEN</b></font>".to_string());
+        for (idx, offer) in self.choices.iter().enumerate() {
+            let selected = idx == self.selected_index;
+            let prefix = if selected { "&gt; " } else { "  " };
+            let color = if selected { "#FFD100" } else { COLOR_ENABLED_TEXT };
+            let cur = format_bonus_tenths(offer.current_bonus_tenths);
+            let delta = format_bonus_tenths(offer.delta_tenths);
+            let next = format_bonus_tenths(offer.next_bonus_tenths);
+            lines.push(format!(
+                "<font color=\"{color}\">{prefix}[{}] {} ({} -&gt; {}, {})</font>",
+                idx + 1,
+                escape_flash_html(offer.stat.name()),
+                escape_flash_html(&cur),
+                escape_flash_html(&next),
+                escape_flash_html(&delta),
+            ));
+        }
+        format!(
+            "<textformat leading=\"-1\"><font face=\"$WillowBody\" size=\"14\">{}</font></textformat>",
+            lines.join("\n")
+        )
+    }
+}
+
 /// Deterministic vertical-slice Challenge & Badass Rank tracker producing [`BadassRankTabView`]
 /// snapshots for [`Bl2ChallengesDriver`] (`UNVERIFIED`, overflow-safe, zero game payloads).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -529,6 +691,7 @@ pub struct ChallengeTracker {
     bonus_stats_enabled: bool,
     stat_redeem_counts: [u32; 14],
     challenges: Vec<TrackedChallenge>,
+    redeem_modal: BadassTokenRedeemModal,
 }
 
 impl Default for ChallengeTracker {
@@ -554,6 +717,7 @@ impl ChallengeTracker {
             bonus_stats_enabled: true,
             stat_redeem_counts: [0; 14],
             challenges,
+            redeem_modal: BadassTokenRedeemModal::default(),
         }
     }
 
@@ -567,7 +731,21 @@ impl ChallengeTracker {
             bonus_stats_enabled: true,
             stat_redeem_counts: [0; 14],
             challenges: Vec::new(),
+            redeem_modal: BadassTokenRedeemModal::default(),
         }
+    }
+
+    /// Creates a tracker hydrated from runtime-extracted `Startup.upk` challenge definitions
+    /// (`UNVERIFIED`).
+    pub fn from_extracted_challenges(
+        area_name: impl Into<String>,
+        defs: &[ow_assets::challenges::ExtractedChallengeDef],
+    ) -> Self {
+        let mut tracker = Self::empty(area_name);
+        for def in defs {
+            let _ = tracker.add_challenge(TrackedChallenge::from_extracted_def(def));
+        }
+        tracker
     }
 
     /// Area name associated with this tracker (e.g. runtime-supplied zone display name).
@@ -597,6 +775,17 @@ impl ChallengeTracker {
         delta: u32,
     ) -> Option<ChallengeProgressUpdate> {
         self.record_progress_by_id(kind.id(), delta)
+    }
+
+    /// Records progress on the tracked challenge matching `challenge_id`, automatically
+    /// accumulating Badass Rank across BL2's 5 challenge ranks (`1/5..5/5`) and minting Badass
+    /// Tokens on BAR power-curve milestones (`UNVERIFIED`).
+    pub fn record_challenge_progress(
+        &mut self,
+        challenge_id: &str,
+        delta: u32,
+    ) -> Option<ChallengeProgressUpdate> {
+        self.record_progress_by_id(challenge_id, delta)
     }
 
     /// Records progress on the tracked challenge matching `challenge_id`, automatically
@@ -655,6 +844,141 @@ impl ChallengeTracker {
     pub fn toggle_bonus_stats(&mut self) -> bool {
         self.bonus_stats_enabled = !self.bonus_stats_enabled;
         self.bonus_stats_enabled
+    }
+
+    /// Live Badass Bonus toggle (`[Q] Toggle Bonus Stats`; clean alias for
+    /// [`Self::toggle_bonus_stats`], `UNVERIFIED`).
+    pub fn toggle_bonuses(&mut self) -> bool {
+        self.toggle_bonus_stats()
+    }
+
+    /// Cumulative Badass Rank needed to earn the next Badass Token (`UNVERIFIED`).
+    pub fn next_token_bar_threshold(&self) -> u32 {
+        badass_rank_threshold_for_token(self.tokens_earned_total.saturating_add(1))
+    }
+
+    /// Progress (`0..=100`) between the previous Badass Token threshold and the next one
+    /// (`UNVERIFIED`).
+    pub fn progress_to_next_token_percent(&self) -> u32 {
+        let prev = badass_rank_threshold_for_token(self.tokens_earned_total);
+        let next = self.next_token_bar_threshold();
+        if next <= prev {
+            return 100;
+        }
+        let span = u64::from(next.saturating_sub(prev)).max(1);
+        let cur = u64::from(self.badass_rank.saturating_sub(prev)).min(span);
+        ((cur * 100) / span).min(100) as u32
+    }
+
+    /// Opens the deterministic 5-choice Badass Token redemption UI modal when at least 1 unspent
+    /// Badass Token is available (`false` when 0 tokens remain; `UNVERIFIED`).
+    pub fn open_redeem_token(&mut self) -> bool {
+        if self.badass_tokens_available() == 0 {
+            self.redeem_modal.open = false;
+            self.redeem_modal.choices.clear();
+            self.redeem_modal.selected_index = 0;
+            return false;
+        }
+        if self.redeem_modal.open && !self.redeem_modal.choices.is_empty() {
+            return true;
+        }
+        let stats = self.deterministic_token_choices(BADASS_REDEEM_CHOICE_COUNT);
+        self.redeem_modal.choices = stats
+            .into_iter()
+            .map(|stat| {
+                let count = self.stat_redeem_counts[stat.index()];
+                let current_bonus_tenths = badass_bonus_tenths_for_redemptions(count);
+                let next_bonus_tenths =
+                    badass_bonus_tenths_for_redemptions(count.saturating_add(1));
+                BadassRedeemOffer {
+                    stat,
+                    current_bonus_tenths,
+                    delta_tenths: next_bonus_tenths.saturating_sub(current_bonus_tenths),
+                    next_bonus_tenths,
+                }
+            })
+            .collect();
+        self.redeem_modal.selected_index = 0;
+        self.redeem_modal.open = !self.redeem_modal.choices.is_empty();
+        self.redeem_modal.open
+    }
+
+    /// Cancels and closes the Badass Token redemption modal without spending a token (`UNVERIFIED`).
+    pub fn close_redeem_token(&mut self) -> bool {
+        if !self.redeem_modal.open {
+            return false;
+        }
+        self.redeem_modal.open = false;
+        self.redeem_modal.choices.clear();
+        self.redeem_modal.selected_index = 0;
+        true
+    }
+
+    /// True while the 5-choice Badass Token redemption modal is open (`UNVERIFIED`).
+    pub const fn is_redeem_modal_open(&self) -> bool {
+        self.redeem_modal.open
+    }
+
+    /// Read-only view of the active Badass Token redemption modal state (`UNVERIFIED`).
+    pub fn redeem_modal(&self) -> &BadassTokenRedeemModal {
+        &self.redeem_modal
+    }
+
+    /// Active 5-choice stat offers while the redemption modal is open (empty when closed).
+    pub fn redeem_choices(&self) -> &[BadassRedeemOffer] {
+        &self.redeem_modal.choices
+    }
+
+    /// Zero-based selected offer index inside [`Self::redeem_choices`].
+    pub const fn selected_redeem_choice(&self) -> usize {
+        self.redeem_modal.selected_index
+    }
+
+    /// Selects offer `idx` (`0..choices.len()`) inside the open 5-choice Badass Token redemption
+    /// modal (`false` when modal is closed or `idx` is out of range; `UNVERIFIED`).
+    pub fn select_redeem_choice(&mut self, idx: usize) -> bool {
+        if !self.redeem_modal.open || idx >= self.redeem_modal.choices.len() {
+            return false;
+        }
+        self.redeem_modal.selected_index = idx;
+        true
+    }
+
+    /// Moves the redemption modal highlight by `delta` (`-1` up, `+1` down), clamping cleanly to
+    /// `0..choices.len()` (`UNVERIFIED`).
+    pub fn move_redeem_choice(&mut self, delta: isize) -> bool {
+        if !self.redeem_modal.open || self.redeem_modal.choices.is_empty() || delta == 0 {
+            return false;
+        }
+        let max_idx = self.redeem_modal.choices.len().saturating_sub(1);
+        let next = (self.redeem_modal.selected_index as isize)
+            .saturating_add(delta)
+            .clamp(0, max_idx as isize) as usize;
+        if next == self.redeem_modal.selected_index {
+            return false;
+        }
+        self.redeem_modal.selected_index = next;
+        true
+    }
+
+    /// Confirms the highlighted choice in the open 5-choice Badass Token redemption modal,
+    /// spending 1 Badass Token, boosting the chosen [`BadassStat`] via diminishing returns,
+    /// closing the modal, and returning `Some(stat)` (`None` if modal is closed or no tokens
+    /// remain; `UNVERIFIED`).
+    pub fn confirm_redeem_choice(&mut self) -> Option<BadassStat> {
+        if !self.redeem_modal.open {
+            return None;
+        }
+        let chosen = self
+            .redeem_modal
+            .choices
+            .get(self.redeem_modal.selected_index)
+            .map(|offer| offer.stat);
+        self.redeem_modal.open = false;
+        self.redeem_modal.choices.clear();
+        self.redeem_modal.selected_index = 0;
+        let stat = chosen?;
+        self.redeem_token(stat).map(|red| red.stat)
     }
 
     /// Number of Badass Tokens redeemed into `stat`.
@@ -747,6 +1071,27 @@ impl ChallengeTracker {
             challenges_completed,
             challenges_total,
             challenges,
+        }
+    }
+
+    /// Pushes this tracker's [`BadassRankTabView`] snapshot into `tabs` with zero revision churn
+    /// when unchanged (`UNVERIFIED`).
+    pub fn sync_to_tab_state(&self, tabs: &mut StatusMenuTabState) -> bool {
+        tabs.set_badass_rank(self.to_tab_view())
+    }
+
+    /// Synchronizes live Badass Rank, toggle state, and redeemed combat stat percentages into a
+    /// [`crate::loadout::BadassRankProfile`] so `PlayWorld` stat recalculation picks up redeemed
+    /// tokens immediately (`UNVERIFIED`).
+    pub fn sync_to_badass_profile(&self, profile: &mut crate::loadout::BadassRankProfile) {
+        profile.enabled = self.bonus_stats_enabled;
+        profile.rank = self.badass_rank;
+        for stat in BadassBonusStat::ALL {
+            if let Some(combat_stat) = stat.to_loadout_stat() {
+                let pct = (f64::from(self.raw_stat_bonus_tenths(stat)) / 10.0).clamp(0.0, 500.0)
+                    as f32;
+                *profile.tokens_spent.get_pct_mut(combat_stat) = pct;
+            }
         }
     }
 }
@@ -979,6 +1324,7 @@ struct ChallengesSyncKey {
     view_hash: u64,
     active_panel: ChallengesSubPanel,
     selected_challenge: usize,
+    redeem_serial: u64,
 }
 
 fn hash_badass_view(view: &BadassRankTabView) -> u64 {
@@ -1028,6 +1374,8 @@ pub struct Bl2ChallengesDriver {
     list_top: usize,
     hovered_nav_tab: Option<usize>,
     hit_rects: Vec<ChallengesHitRect>,
+    redeem_modal: Option<BadassTokenRedeemModal>,
+    redeem_serial: u64,
     last_sync_key: Option<ChallengesSyncKey>,
     last_panel: Option<ChallengesSubPanel>,
     settle_frames_remaining: u8,
@@ -1048,6 +1396,8 @@ impl Bl2ChallengesDriver {
             list_top: 0,
             hovered_nav_tab: None,
             hit_rects: Vec::new(),
+            redeem_modal: None,
+            redeem_serial: 0,
             last_sync_key: None,
             last_panel: None,
             settle_frames_remaining: 0,
@@ -1100,6 +1450,27 @@ impl Bl2ChallengesDriver {
     /// Currently hovered header navigation tab index (`0..5`), if any.
     pub const fn hovered_nav_tab(&self) -> Option<usize> {
         self.hovered_nav_tab
+    }
+
+    /// Updates the displayed 5-choice Badass Token redemption modal state on this driver, bumping
+    /// its dirty key ONLY when the modal visibility, choices, or selection actually changed
+    /// (zero idle churn; `UNVERIFIED`).
+    pub fn set_redeem_modal(&mut self, modal: Option<&BadassTokenRedeemModal>) -> bool {
+        let next = modal.filter(|m| m.open && !m.choices.is_empty()).cloned();
+        if self.redeem_modal == next {
+            return false;
+        }
+        self.redeem_modal = next;
+        self.redeem_serial = self.redeem_serial.wrapping_add(1);
+        self.settle_frames_remaining = self.settle_frames_remaining.max(2);
+        true
+    }
+
+    /// True while a 5-choice Badass Token redemption modal is active on this driver (`UNVERIFIED`).
+    pub fn is_redeem_modal_open(&self) -> bool {
+        self.redeem_modal
+            .as_ref()
+            .is_some_and(|m| m.open && !m.choices.is_empty())
     }
 
     /// Hit-tests `1280x720` stage coordinates `(stage_x, stage_y)` against live projected `getBounds`
@@ -1174,6 +1545,7 @@ impl Bl2ChallengesDriver {
             view_hash: hash_badass_view(tabs.badass_rank()),
             active_panel: tabs.challenges_panel(),
             selected_challenge: tabs.challenge_selected_index(),
+            redeem_serial: self.redeem_serial,
         };
         let state_changed = self.last_sync_key != Some(sync_key);
         if !state_changed && self.settle_frames_remaining == 0 {
@@ -1404,7 +1776,17 @@ impl Bl2ChallengesDriver {
             view.badass_tokens == 0,
         );
         let _ = self.set_bool(player, "challenges.badassPanel.minigames._visible", false);
-        let _ = self.set_bool(player, "challenges.badassPanel.bonusMessage._visible", false);
+        let redeem_html = self
+            .redeem_modal
+            .as_ref()
+            .filter(|m| m.open && !m.choices.is_empty())
+            .map(BadassTokenRedeemModal::format_flash_html);
+        if let Some(ref html) = redeem_html {
+            let _ = self.set_bool(player, "challenges.badassPanel.bonusMessage._visible", true);
+            let _ = self.set_html_text(player, "challenges.badassPanel.bonusMessage", html);
+        } else {
+            let _ = self.set_bool(player, "challenges.badassPanel.bonusMessage._visible", false);
+        }
         let _ = self.set_bool(player, "challenges.badassPanel.training._visible", false);
 
         // 2. Right panel: `challenges.challengesPanel` (Challenges header, grouped list, description).
@@ -1617,8 +1999,15 @@ impl Bl2ChallengesDriver {
         }
         let _ = self.set_bool(player, "challenges.challengesPanel.prestige._visible", false);
 
-        // 3. Footer tooltip bar (`[Q]` toggle + `[Escape]` Close).
-        let tip_html = format_challenges_tooltip_html(view);
+        // 3. Footer tooltip bar (`[Q]` toggle + `[Escape]` Close, or redemption modal controls).
+        let tip_html = if self.is_redeem_modal_open() {
+            format!(
+                "<textformat leading=\"{CHALLENGES_TOOLTIP_LEADING}\"><p align=\"center\"><font face=\"$WillowBody\" size=\"15\" color=\"{COLOR_TOOLTIP_TEXT}\">{}</font></p></textformat>",
+                escape_flash_html("[Up/Down] Choose Stat    [Enter] Confirm    [Escape] Cancel")
+            )
+        } else {
+            format_challenges_tooltip_html(view)
+        };
         self.set_html_text(player, "tooltips.tooltips", &tip_html)?;
         Ok(())
     }
@@ -2430,6 +2819,147 @@ mod tests {
         assert!(driver.is_booted());
         // 6 distinct categories + 6 challenges = 12 grouped rows.
         assert_eq!(driver.rows().len(), 12);
+    }
+
+    #[test]
+    fn challenge_tracker_power_curve_5_rank_progression_redeem_modal_and_toggle_bonuses() {
+        // 1. Verify smooth power-curve BAR milestones (`round(5.0 * n^1.8)`).
+        assert_eq!(badass_rank_threshold_for_token(1), 5);
+        assert_eq!(badass_rank_threshold_for_token(2), 17);
+        assert_eq!(badass_rank_threshold_for_token(3), 36);
+        assert_eq!(badass_rank_threshold_for_token(4), 61);
+        assert_eq!(badass_rank_threshold_for_token(5), 91);
+        assert_eq!(badass_tokens_earned_for_rank(90), 4);
+        assert_eq!(badass_tokens_earned_for_rank(91), 5);
+
+        let mut tracker = ChallengeTracker::new_vertical_slice("Synth Zone");
+        assert!(!tracker.open_redeem_token(), "cannot open modal with 0 tokens");
+        assert!(!tracker.select_redeem_choice(0));
+        assert_eq!(tracker.confirm_redeem_choice(), None);
+
+        // 2. Advance a challenge step-by-step across all 5 BL2 ranks (`1/5..5/5`).
+        //    PhaselockKills thresholds: [3, 15, 45, 120, 250], rewards: [1, 5, 10, 25, 50].
+        let id = VerticalSliceChallengeKind::PhaselockKills.id();
+        let steps: [(u32, u8, u32, u32, bool); 5] = [
+            (3, 1, 1, 1, false),    // tier 1/5: BAR 1 (0 tokens)
+            (12, 2, 5, 6, false),   // tier 2/5: BAR 6 (1 token)
+            (30, 3, 10, 16, false), // tier 3/5: BAR 16 (still 1 token, next at 17)
+            (75, 4, 25, 41, false), // tier 4/5: BAR 41 (3 tokens)
+            (130, 5, 50, 91, true), // tier 5/5: BAR 91 (5 tokens)
+        ];
+        for (delta, expected_tier, expected_pts, expected_bar, expected_done) in steps {
+            let upd = tracker
+                .record_challenge_progress(id, delta)
+                .expect("known challenge id must update");
+            assert_eq!(upd.tiers_unlocked, 1);
+            assert_eq!(upd.new_tier, expected_tier);
+            assert_eq!(upd.rank_points_earned, expected_pts);
+            assert_eq!(upd.completed, expected_done);
+            assert_eq!(tracker.badass_rank(), expected_bar);
+        }
+        assert_eq!(tracker.badass_tokens_available(), 5);
+        assert_eq!(tracker.next_token_bar_threshold(), badass_rank_threshold_for_token(6));
+        assert_eq!(tracker.record_challenge_progress("unknown_challenge", 5), None);
+
+        // 3. Deterministic 5-choice redemption UI state: open, select, confirm, cancel.
+        assert!(tracker.open_redeem_token());
+        assert!(tracker.is_redeem_modal_open());
+        assert_eq!(tracker.redeem_choices().len(), BADASS_REDEEM_CHOICE_COUNT);
+        // All 5 choices must be distinct stats.
+        let mut distinct = std::collections::BTreeSet::new();
+        for offer in tracker.redeem_choices() {
+            assert!(distinct.insert(offer.stat), "duplicate stat in 5-choice offer");
+            assert_eq!(offer.current_bonus_tenths, 0);
+            assert_eq!(offer.delta_tenths, 10);
+            assert_eq!(offer.next_bonus_tenths, 10);
+        }
+        assert!(!tracker.select_redeem_choice(99), "out-of-range choice rejected");
+        assert!(tracker.select_redeem_choice(2));
+        assert_eq!(tracker.selected_redeem_choice(), 2);
+        assert!(tracker.move_redeem_choice(1));
+        assert_eq!(tracker.selected_redeem_choice(), 3);
+        let expected_stat = tracker.redeem_choices()[3].stat;
+
+        let chosen = tracker
+            .confirm_redeem_choice()
+            .expect("confirming open modal spends 1 token");
+        assert_eq!(chosen, expected_stat);
+        assert!(!tracker.is_redeem_modal_open());
+        assert_eq!(tracker.badass_tokens_available(), 4);
+        assert_eq!(tracker.badass_tokens_spent(), 1);
+        assert_eq!(tracker.raw_stat_bonus_tenths(chosen), 10);
+        assert_eq!(tracker.effective_stat_bonus_tenths(chosen), 10);
+        assert_eq!(
+            tracker.confirm_redeem_choice(),
+            None,
+            "second confirm without reopening must be a no-op"
+        );
+
+        // Cancel modal without spending a token.
+        assert!(tracker.open_redeem_token());
+        assert!(tracker.close_redeem_token());
+        assert!(!tracker.is_redeem_modal_open());
+        assert_eq!(tracker.badass_tokens_available(), 4);
+
+        // 4. Live `toggle_bonuses()` zeroes effective bonuses while keeping raw progress, and
+        //    `sync_to_badass_profile` propagates to `loadout::BadassRankProfile`.
+        assert!(!tracker.toggle_bonuses());
+        assert!(!tracker.bonus_stats_enabled());
+        assert_eq!(tracker.effective_stat_bonus_tenths(chosen), 0);
+        assert_eq!(tracker.raw_stat_bonus_tenths(chosen), 10);
+        let mut profile = crate::loadout::BadassRankProfile::default();
+        tracker.sync_to_badass_profile(&mut profile);
+        assert!(!profile.enabled);
+        assert_eq!(profile.rank, 91);
+        assert!(tracker.toggle_bonuses());
+        assert_eq!(tracker.effective_stat_bonus_tenths(chosen), 10);
+        tracker.sync_to_badass_profile(&mut profile);
+        assert!(profile.enabled);
+
+        // 5. Driver renders active 5-choice redemption modal & settles cleanly with 0 idle AVM1 calls.
+        assert!(tracker.open_redeem_token());
+        let swf = build_synthetic_challenges_status_menu_swf();
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new("UI_StatusMenu/RedeemModal.swf", swf))
+            .expect("load synthetic challenges SWF");
+        let mut driver = Bl2ChallengesDriver::new(handle);
+        let mut tabs = StatusMenuTabState::default();
+        tabs.set_active_tab(StatusMenuTab::BadassRank);
+        assert!(tracker.sync_to_tab_state(&mut tabs));
+        assert!(driver.set_redeem_modal(Some(tracker.redeem_modal())));
+        for _ in 0..8 {
+            if driver.tick(&mut player, &tabs, 1.0 / 30.0).unwrap() {
+                break;
+            }
+        }
+        assert!(driver.is_booted());
+        assert_eq!(
+            player
+                .get_variable(handle, "challenges.badassPanel.bonusMessage._visible")
+                .unwrap(),
+            AsValue::Bool(true)
+        );
+        for _ in 0..usize::from(CHALLENGES_SETTLE_FRAMES) + 4 {
+            let _ = driver.tick(&mut player, &tabs, 1.0 / 30.0).unwrap();
+        }
+        let settled_calls = driver.avm_calls_total();
+        for _ in 0..4 {
+            assert!(driver.sync_after_advance(&mut player, &tabs).unwrap());
+        }
+        assert_eq!(driver.avm_calls_total(), settled_calls);
+
+        // Confirming & closing hides bonusMessage cleanly on next tick.
+        assert!(tracker.confirm_redeem_choice().is_some());
+        let _ = tracker.sync_to_tab_state(&mut tabs);
+        assert!(driver.set_redeem_modal(Some(tracker.redeem_modal())));
+        assert!(driver.tick(&mut player, &tabs, 1.0 / 30.0).unwrap());
+        assert_eq!(
+            player
+                .get_variable(handle, "challenges.badassPanel.bonusMessage._visible")
+                .unwrap(),
+            AsValue::Bool(false)
+        );
     }
 
     /// Real-install GPU visual proof: boots Borderlands 2's real `UI_StatusMenu.StatusMenu`

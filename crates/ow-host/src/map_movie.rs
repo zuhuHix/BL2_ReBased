@@ -177,6 +177,63 @@ pub fn clamp_map_scale(scale: f64) -> f64 {
     }
 }
 
+/// Fallback pan pixel bound used when an unscaled `map_rect` has not been measured yet
+/// (`UNVERIFIED` host safety bound preventing unbounded pan drift).
+pub const MAX_FALLBACK_MAP_PAN_PX: f64 = 4096.0;
+
+/// Steps `current_scale` geometrically by `delta` zoom increments (`MAP_ZOOM_FACTOR^delta` via
+/// `ow_core::num::pow_f64`), sanitizing `NaN`/`Inf` inputs and clamping the result to
+/// `[MAP_MIN_SCALE, MAP_MAX_SCALE]` (`UNVERIFIED`).
+pub fn step_zoom_scale(current_scale: f64, delta: f64) -> f64 {
+    let cur = clamp_map_scale(current_scale);
+    if !delta.is_finite() || delta.abs() <= 1.0e-9 {
+        return cur;
+    }
+    let clamped_delta = delta.clamp(-16.0, 16.0);
+    let factor = ow_core::num::pow_f64(MAP_ZOOM_FACTOR, clamped_delta);
+    if !factor.is_finite() || factor <= 0.0 {
+        return cur;
+    }
+    clamp_map_scale(cur * factor)
+}
+
+/// Clamps `pan` against `rect` via [`clamp_pan`] when `rect` is present and valid, or into
+/// `[-MAX_FALLBACK_MAP_PAN_PX, MAX_FALLBACK_MAP_PAN_PX]` when `rect` is absent, sanitizing any
+/// `NaN`/`Inf` inputs cleanly to `0.0` (`UNVERIFIED`).
+pub fn clamp_pan_bounded(
+    pan: [f64; 2],
+    player_movie: [f64; 2],
+    rect: Option<ClipBounds>,
+    scale_percent: f64,
+) -> [f64; 2] {
+    let clamped = clamp_pan(pan, player_movie, rect, scale_percent);
+    let has_valid_rect = rect.is_some_and(|r| {
+        r.x_min.is_finite()
+            && r.x_max.is_finite()
+            && r.y_min.is_finite()
+            && r.y_max.is_finite()
+            && r.x_max > r.x_min
+            && r.y_max > r.y_min
+    });
+    if has_valid_rect {
+        clamped
+    } else {
+        [
+            clamped[0].clamp(-MAX_FALLBACK_MAP_PAN_PX, MAX_FALLBACK_MAP_PAN_PX),
+            clamped[1].clamp(-MAX_FALLBACK_MAP_PAN_PX, MAX_FALLBACK_MAP_PAN_PX),
+        ]
+    }
+}
+
+/// True when a dynamic landmark kind string represents a mission objective, turn-in, or new
+/// mission marker (`UNVERIFIED`).
+pub fn is_mission_landmark_kind(kind: &str) -> bool {
+    matches!(
+        kind.trim().to_ascii_lowercase().as_str(),
+        "eligible" | "turnin" | "objective" | "missionnew" | "missioncomplete"
+    )
+}
+
 /// Smoothly interpolates between `current_scale` and `target_scale` by `alpha` (`0.0..=1.0`),
 /// sanitizing non-finite inputs and clamping the result to `[MAP_MIN_SCALE, MAP_MAX_SCALE]`
 /// (`UNVERIFIED` host smoothing helper).
@@ -418,6 +475,21 @@ impl MapPoiKind {
             _ => None,
         }
     }
+
+    /// True when this POI kind represents a mission objective or turn-in marker (`UNVERIFIED`).
+    pub const fn is_mission_marker(self) -> bool {
+        matches!(self, MapPoiKind::MissionWaypoint | MapPoiKind::MissionTurnIn)
+    }
+}
+
+/// Summary row for the Tactical Map Legend (`[Q]` toggle) listing active icon categories and
+/// marker counts (`UNVERIFIED` host legend projection).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MapLegendEntry {
+    pub kind: MapPoiKind,
+    pub frame: &'static str,
+    pub label: &'static str,
+    pub count: usize,
 }
 
 /// One runtime-supplied typed map POI marker (`UNVERIFIED`; zero hardcoded map coordinates).
@@ -776,6 +848,8 @@ struct MapSyncKey {
     typed_pois_hash: u64,
     active_tooltip_hash: u64,
     name_hash: u64,
+    driver_view_serial: u64,
+    marker_visibility_mask: u8,
 }
 
 fn hash_typed_pois(pois: &[MapPoiMarker]) -> u64 {
@@ -856,6 +930,11 @@ pub struct Bl2MapDriver {
     map_rect: Option<ClipBounds>,
     view_scale: f64,
     view_pan: [f64; 2],
+    last_player_movie: [f64; 2],
+    last_tab_scale_tenths: Option<i32>,
+    driver_view_serial: u64,
+    show_mission_markers: bool,
+    show_player_arrow: bool,
     last_pan_steps: [i32; 2],
     displayed_legend: bool,
     displayed_name: Option<String>,
@@ -899,6 +978,11 @@ impl Bl2MapDriver {
             map_rect: None,
             view_scale: MAP_MIN_SCALE,
             view_pan: [0.0, 0.0],
+            last_player_movie: [0.0, 0.0],
+            last_tab_scale_tenths: None,
+            driver_view_serial: 0,
+            show_mission_markers: true,
+            show_player_arrow: true,
             last_pan_steps: [0, 0],
             displayed_legend: false,
             displayed_name: None,
@@ -1127,6 +1211,7 @@ impl Bl2MapDriver {
     ) {
         let centre = [f64::from(self.meta.centre[0]), f64::from(self.meta.centre[1])];
         let player_mv = movie_point(player_world_xy[0], player_world_xy[1], centre);
+        self.last_player_movie = player_mv;
         let next_scale = smooth_zoom_scale(self.view_scale, target_scale, alpha);
         let scale_ratio = next_scale / self.view_scale.max(1.0);
         let scaled_current_pan = if scale_ratio.is_finite() {
@@ -1134,15 +1219,209 @@ impl Bl2MapDriver {
         } else {
             self.view_pan
         };
-        self.view_scale = next_scale;
-        self.view_pan = smooth_pan_clamped(
+        let next_pan = smooth_pan_clamped(
             scaled_current_pan,
             target_pan,
             alpha,
             player_mv,
             self.map_rect,
+            next_scale,
+        );
+        let changed = (next_scale - self.view_scale).abs() > 1.0e-6
+            || (next_pan[0] - self.view_pan[0]).abs() > 1.0e-6
+            || (next_pan[1] - self.view_pan[1]).abs() > 1.0e-6;
+        self.view_scale = next_scale;
+        self.view_pan = next_pan;
+        if changed {
+            self.driver_view_serial = self.driver_view_serial.wrapping_add(1);
+            self.settle_frames_remaining = self.settle_frames_remaining.max(2);
+        }
+    }
+
+    /// Configures or clears the unscaled map rectangle used for pan clamping, re-clamping
+    /// `view_pan` safely when bounds are updated (`UNVERIFIED`).
+    pub fn set_map_rect(&mut self, rect: Option<ClipBounds>) {
+        let valid_rect = rect.filter(|r| {
+            r.x_min.is_finite()
+                && r.x_max.is_finite()
+                && r.y_min.is_finite()
+                && r.y_max.is_finite()
+                && r.x_max > r.x_min
+                && r.y_max > r.y_min
+        });
+        self.map_rect = valid_rect;
+        let clamped = clamp_pan_bounded(
+            self.view_pan,
+            self.last_player_movie,
+            self.map_rect,
             self.view_scale,
         );
+        if (clamped[0] - self.view_pan[0]).abs() > 1.0e-6
+            || (clamped[1] - self.view_pan[1]).abs() > 1.0e-6
+        {
+            self.view_pan = clamped;
+            self.driver_view_serial = self.driver_view_serial.wrapping_add(1);
+            self.settle_frames_remaining = self.settle_frames_remaining.max(2);
+        }
+    }
+
+    /// Interactive NaN-safe zoom helper scaling `view_scale` by `MAP_ZOOM_FACTOR^delta`, bounded
+    /// to `[MAP_MIN_SCALE, MAP_MAX_SCALE]` and scaling/clamping `view_pan` proportionally so the
+    /// centered map point stays anchored. Returns `true` only when zoom actually changed (zero
+    /// idle Ruffle churn; `UNVERIFIED`).
+    pub fn zoom_step(&mut self, delta: f64) -> bool {
+        let next_scale = step_zoom_scale(self.view_scale, delta);
+        if (next_scale - self.view_scale).abs() <= 1.0e-6 {
+            return false;
+        }
+        let k = next_scale / self.view_scale.max(1.0);
+        let scaled_pan = if k.is_finite() {
+            [self.view_pan[0] * k, self.view_pan[1] * k]
+        } else {
+            self.view_pan
+        };
+        self.view_scale = next_scale;
+        self.view_pan = clamp_pan_bounded(
+            scaled_pan,
+            self.last_player_movie,
+            self.map_rect,
+            self.view_scale,
+        );
+        self.driver_view_serial = self.driver_view_serial.wrapping_add(1);
+        self.settle_frames_remaining = self.settle_frames_remaining.max(2);
+        true
+    }
+
+    /// Interactive NaN-safe pan helper translating `view_pan` by `(dx, dy)` pixels and clamping to
+    /// `map_rect` (or `±MAX_FALLBACK_MAP_PAN_PX` when `map_rect` is unset). Returns `true` only
+    /// when pan offset actually changed (zero idle Ruffle churn; `UNVERIFIED`).
+    pub fn pan_by(&mut self, dx: f64, dy: f64) -> bool {
+        let sx = if dx.is_finite() { dx } else { 0.0 };
+        let sy = if dy.is_finite() { dy } else { 0.0 };
+        if sx.abs() <= 1.0e-9 && sy.abs() <= 1.0e-9 {
+            return false;
+        }
+        let candidate = [self.view_pan[0] + sx, self.view_pan[1] + sy];
+        let clamped = clamp_pan_bounded(
+            candidate,
+            self.last_player_movie,
+            self.map_rect,
+            self.view_scale,
+        );
+        if (clamped[0] - self.view_pan[0]).abs() <= 1.0e-6
+            && (clamped[1] - self.view_pan[1]).abs() <= 1.0e-6
+        {
+            return false;
+        }
+        self.view_pan = clamped;
+        self.driver_view_serial = self.driver_view_serial.wrapping_add(1);
+        self.settle_frames_remaining = self.settle_frames_remaining.max(2);
+        true
+    }
+
+    /// Re-centers the Tactical Map pan offset onto the live player position (`view_pan = [0, 0]`)
+    /// while preserving the current zoom scale. Returns `true` only if the map was panned off
+    /// center (zero idle Ruffle churn; `UNVERIFIED`).
+    pub fn center_on_player(&mut self) -> bool {
+        if self.view_pan[0].abs() <= 1.0e-6 && self.view_pan[1].abs() <= 1.0e-6 {
+            return false;
+        }
+        self.view_pan = [0.0, 0.0];
+        self.driver_view_serial = self.driver_view_serial.wrapping_add(1);
+        self.settle_frames_remaining = self.settle_frames_remaining.max(2);
+        true
+    }
+
+    /// Resets both Tactical Map zoom (`MAP_MIN_SCALE`) and pan (`[0.0, 0.0]`) back to the default
+    /// player-centered overview. Returns `true` only when scale or pan changed (zero idle Ruffle
+    /// churn; `UNVERIFIED`).
+    pub fn reset_view(&mut self) -> bool {
+        let scale_changed = (self.view_scale - MAP_MIN_SCALE).abs() > 1.0e-6;
+        let pan_changed = self.view_pan[0].abs() > 1.0e-6 || self.view_pan[1].abs() > 1.0e-6;
+        if !scale_changed && !pan_changed {
+            return false;
+        }
+        self.view_scale = MAP_MIN_SCALE;
+        self.view_pan = [0.0, 0.0];
+        self.driver_view_serial = self.driver_view_serial.wrapping_add(1);
+        self.settle_frames_remaining = self.settle_frames_remaining.max(2);
+        true
+    }
+
+    /// True when mission waypoint / turn-in markers are visible on the Tactical Map (`UNVERIFIED`).
+    pub const fn mission_markers_visible(&self) -> bool {
+        self.show_mission_markers
+    }
+
+    /// Shows or hides mission waypoint / turn-in markers cleanly with zero idle churn (`UNVERIFIED`).
+    pub fn set_mission_markers_visible(&mut self, visible: bool) -> bool {
+        if self.show_mission_markers == visible {
+            return false;
+        }
+        self.show_mission_markers = visible;
+        self.settle_frames_remaining = self.settle_frames_remaining.max(2);
+        true
+    }
+
+    /// True when the directional yellow player arrow is visible above map landmarks (`UNVERIFIED`).
+    pub const fn player_arrow_visible(&self) -> bool {
+        self.show_player_arrow
+    }
+
+    /// Shows or hides the directional player arrow cleanly with zero idle churn (`UNVERIFIED`).
+    pub fn set_player_arrow_visible(&mut self, visible: bool) -> bool {
+        if self.show_player_arrow == visible {
+            return false;
+        }
+        self.show_player_arrow = visible;
+        self.settle_frames_remaining = self.settle_frames_remaining.max(2);
+        true
+    }
+
+    /// Returns all currently projected Fast-Travel station POIs on this map (`UNVERIFIED`).
+    pub fn fast_travel_pois(&self) -> Vec<&ProjectedPoiMarker> {
+        self.projected_pois
+            .iter()
+            .filter(|poi| poi.kind == MapPoiKind::FastTravel)
+            .collect()
+    }
+
+    /// Builds deterministic Tactical Map legend summary rows across active static landmarks, typed
+    /// POIs, and the directional player arrow (`UNVERIFIED`).
+    pub fn legend_entries(&self) -> Vec<MapLegendEntry> {
+        let mut counts: BTreeMap<MapPoiKind, usize> = BTreeMap::new();
+        if self.show_player_arrow {
+            *counts.entry(MapPoiKind::Player).or_insert(0) += 1;
+        }
+        for lm in &self.meta.landmarks {
+            if let Some(kind) = MapPoiKind::from_kind_str(lm.kind.as_str()) {
+                if kind.is_mission_marker() && !self.show_mission_markers {
+                    continue;
+                }
+                *counts.entry(kind).or_insert(0) += 1;
+            }
+        }
+        for poi in &self.typed_pois {
+            if poi.kind.is_mission_marker() && !self.show_mission_markers {
+                continue;
+            }
+            if poi.kind == MapPoiKind::Player && !self.show_player_arrow {
+                continue;
+            }
+            *counts.entry(poi.kind).or_insert(0) += 1;
+        }
+        MapPoiKind::ALL
+            .into_iter()
+            .filter_map(|kind| {
+                let count = counts.get(&kind).copied().unwrap_or(0);
+                (count > 0).then_some(MapLegendEntry {
+                    kind,
+                    frame: kind.landmark_frame(),
+                    label: kind.fallback_label(),
+                    count,
+                })
+            })
+            .collect()
     }
 
     /// Resets per-map exploration fog, POI projections, hover/selection, and zoom/pan state cleanly
@@ -1158,6 +1437,9 @@ impl Bl2MapDriver {
         self.selected_poi_id = None;
         self.view_scale = MAP_MIN_SCALE;
         self.view_pan = [0.0, 0.0];
+        self.last_player_movie = [0.0, 0.0];
+        self.last_tab_scale_tenths = None;
+        self.driver_view_serial = self.driver_view_serial.wrapping_add(1);
         self.last_pan_steps = [0, 0];
         self.map_rect = None;
         self.displayed_name = None;
@@ -1251,6 +1533,8 @@ impl Bl2MapDriver {
             .active_poi_tooltip_text()
             .as_deref()
             .map_or(0, fnv1a_str);
+        let marker_visibility_mask =
+            u8::from(self.show_mission_markers) | (u8::from(self.show_player_arrow) << 1);
         let sync_key = MapSyncKey {
             player_x_tenths: quantize_tenths(map_view.player_position[0]),
             player_y_tenths: quantize_tenths(map_view.player_position[1]),
@@ -1266,6 +1550,8 @@ impl Bl2MapDriver {
             typed_pois_hash: hash_typed_pois(&self.typed_pois),
             active_tooltip_hash: active_tip_hash,
             name_hash: fnv1a_str(&display_name),
+            driver_view_serial: self.driver_view_serial,
+            marker_visibility_mask,
         };
 
         let state_changed = self.last_sync_key != Some(sync_key);
@@ -1575,9 +1861,17 @@ impl Bl2MapDriver {
             );
         }
 
-        // 1. Scale change (keeping point under crosshairs fixed, matching `map.js:132-136`).
+        // 1. Scale change from `StatusMenuTabState` (preserving direct driver `zoom_step`/`reset_view`
+        //    changes whenever `tabs.map().zoom_percent` did not change, and keeping point under
+        //    crosshairs fixed, matching `map.js:132-136`).
         let target_scale = clamp_map_scale(f64::from(map_view.zoom_percent));
-        if (target_scale - self.view_scale).abs() > 1.0e-4 {
+        let tab_scale_tenths = (target_scale * 10.0).round() as i32;
+        let adopt_tab_scale = match self.last_tab_scale_tenths {
+            Some(prev) => prev != tab_scale_tenths,
+            None => self.driver_view_serial == 0,
+        };
+        self.last_tab_scale_tenths = Some(tab_scale_tenths);
+        if adopt_tab_scale && (target_scale - self.view_scale).abs() > 1.0e-4 {
             let k = target_scale / self.view_scale.max(1.0);
             self.view_scale = target_scale;
             if k.is_finite() {
@@ -1617,7 +1911,8 @@ impl Bl2MapDriver {
         let player_x = f64::from(map_view.player_position[0]);
         let player_y = f64::from(map_view.player_position[1]);
         let player_mv = movie_point(player_x, player_y, centre);
-        self.view_pan = clamp_pan(self.view_pan, player_mv, self.map_rect, self.view_scale);
+        self.last_player_movie = player_mv;
+        self.view_pan = clamp_pan_bounded(self.view_pan, player_mv, self.map_rect, self.view_scale);
 
         let scale_factor = self.view_scale / 100.0;
         let map_x = self.view_centre[0] - player_mv[0] * scale_factor + self.view_pan[0];
@@ -1631,9 +1926,9 @@ impl Bl2MapDriver {
             self.set_number(player, "map.mapPlaceholder._y", map_y)?;
         }
 
-        // 4. Place/update bundle landmarks + extra live `MapTabView` landmarks, then Maya's yellow
-        //    directional player arrow LAST so `getNextHighestDepth()` keeps it cleanly above every
-        //    vending / objective icon inside `map.landmarkContainer` (`07_real_status_map.png`).
+        // 4. Place/update static landmarks, then dynamic/typed non-mission POIs, then mission
+        //    markers (above vendors), then Maya's yellow directional player arrow LAST so
+        //    `getNextHighestDepth()` keeps it unobstructed above every icon (`07_real_status_map.png`).
         let _ = self.set_bool(player, "map.crosshairs._visible", false);
         let lc_x = self.get_number(player, "map.landmarkContainer._x")?;
         let lc_y = self.get_number(player, "map.landmarkContainer._y")?;
@@ -1642,10 +1937,12 @@ impl Bl2MapDriver {
 
         let mut seen = BTreeSet::new();
         let mut inserted_non_player = false;
+        let mut deferred_mission_marks: Vec<(String, &'static str, f64, f64, f64, &'static str)> =
+            Vec::new();
 
         // Static extracted landmarks from `TacticalMapBundle`
         let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
-        let static_marks: Vec<(String, &'static str, [f32; 3])> = self
+        let static_marks: Vec<(String, &'static str, [f32; 3], bool)> = self
             .meta
             .landmarks
             .iter()
@@ -1654,16 +1951,28 @@ impl Bl2MapDriver {
                 let idx = counts.entry(kind_str).or_insert(0);
                 let key = format!("{kind_str}{idx}");
                 *idx += 1;
-                (key, lm.kind.landmark_frame(), lm.location)
+                (
+                    key,
+                    lm.kind.landmark_frame(),
+                    lm.location,
+                    is_mission_landmark_kind(kind_str),
+                )
             })
             .collect();
-        for (key, frame, loc) in static_marks {
+        for (key, frame, loc, is_mission) in static_marks {
+            if is_mission && !self.show_mission_markers {
+                continue;
+            }
             let [u, v] = movie_point(f64::from(loc[0]), f64::from(loc[1]), centre);
             let lx = map_x + u * scale_factor - offset_x;
             let ly = map_y + v * scale_factor - offset_y;
-            inserted_non_player |=
-                self.upsert_landmark(player, &key, "landmarks", lx, ly, 0.0, frame)?;
-            seen.insert(key);
+            if is_mission {
+                deferred_mission_marks.push((key, "landmarks", lx, ly, 0.0, frame));
+            } else {
+                inserted_non_player |=
+                    self.upsert_landmark(player, &key, "landmarks", lx, ly, 0.0, frame)?;
+                seen.insert(key);
+            }
         }
 
         // Dynamic landmarks from `MapTabView` (e.g. quest objective / turn-in markers)
@@ -1672,6 +1981,10 @@ impl Bl2MapDriver {
             let Some(frame) = landmark_frame_for_kind(&lm.kind) else {
                 continue;
             };
+            let is_mission = is_mission_landmark_kind(&lm.kind);
+            if is_mission && !self.show_mission_markers {
+                continue;
+            }
             let kind_key = lm.kind.trim().to_ascii_lowercase();
             let idx = dyn_counts.entry(kind_key.clone()).or_insert(0);
             let key = format!("dyn_{kind_key}{idx}");
@@ -1679,12 +1992,18 @@ impl Bl2MapDriver {
             let [u, v] = movie_point(f64::from(lm.position[0]), f64::from(lm.position[1]), centre);
             let lx = map_x + u * scale_factor - offset_x;
             let ly = map_y + v * scale_factor - offset_y;
-            inserted_non_player |=
-                self.upsert_landmark(player, &key, "landmarks", lx, ly, 0.0, frame)?;
-            seen.insert(key);
+            if is_mission {
+                deferred_mission_marks.push((key, "landmarks", lx, ly, 0.0, frame));
+            } else {
+                inserted_non_player |=
+                    self.upsert_landmark(player, &key, "landmarks", lx, ly, 0.0, frame)?;
+                seen.insert(key);
+            }
         }
 
         // Rich runtime-supplied typed POI markers (`UNVERIFIED`), bounds-clamped to `map_rect`.
+        // Preserve `self.typed_pois` order inside `self.projected_pois`, while upserting mission
+        // markers after non-mission POIs for clean depth ordering above vendor icons.
         self.projected_pois.clear();
         let typed_snapshot: Vec<MapPoiMarker> = self.typed_pois.clone();
         for (idx, poi) in typed_snapshot.iter().enumerate() {
@@ -1702,56 +2021,82 @@ impl Bl2MapDriver {
                 clip_pos: [lx, ly],
                 clamped_to_bounds,
             });
+            if poi.kind.is_mission_marker() && !self.show_mission_markers {
+                continue;
+            }
+            if poi.kind == MapPoiKind::Player && !self.show_player_arrow {
+                continue;
+            }
             let key = format!("poi_{}_{idx}", poi.kind.kind_key());
             let rot = if poi.yaw_deg.is_finite() {
                 f64::from(poi.yaw_deg)
             } else {
                 0.0
             };
-            let inserted = self.upsert_landmark(
-                player,
-                &key,
-                poi.kind.landmark_template(),
-                lx,
-                ly,
-                rot,
-                poi.kind.landmark_frame(),
-            )?;
-            if poi.kind != MapPoiKind::Player {
-                inserted_non_player |= inserted;
+            if poi.kind.is_mission_marker() {
+                deferred_mission_marks.push((
+                    key,
+                    poi.kind.landmark_template(),
+                    lx,
+                    ly,
+                    rot,
+                    poi.kind.landmark_frame(),
+                ));
+            } else {
+                let inserted = self.upsert_landmark(
+                    player,
+                    &key,
+                    poi.kind.landmark_template(),
+                    lx,
+                    ly,
+                    rot,
+                    poi.kind.landmark_frame(),
+                )?;
+                if poi.kind != MapPoiKind::Player {
+                    inserted_non_player |= inserted;
+                }
+                seen.insert(key);
             }
+        }
+
+        // Upsert mission markers above static/vendor icons so active objective diamonds stay readable.
+        for (key, template, lx, ly, rot, frame) in deferred_mission_marks {
+            inserted_non_player |=
+                self.upsert_landmark(player, &key, template, lx, ly, rot, frame)?;
             seen.insert(key);
         }
 
         // Player arrow placed last so it renders on top of map icons and rotates with Maya's yaw.
         // If any new non-player landmark was inserted above, re-add the player arrow so it gets
         // `getNextHighestDepth()` above the newly added clips too.
-        if inserted_non_player
-            && let Some(prev_player) = self.placed_landmarks.remove("player")
-        {
-            let _ = self.invoke_raw(
+        if self.show_player_arrow {
+            if inserted_non_player
+                && let Some(prev_player) = self.placed_landmarks.remove("player")
+            {
+                let _ = self.invoke_raw(
+                    player,
+                    "map.removeLandmark",
+                    &[AsValue::String(prev_player)],
+                );
+            }
+            let yaw_deg = if map_view.compass_heading_deg.is_finite() {
+                f64::from(map_view.compass_heading_deg)
+            } else {
+                0.0
+            };
+            let p_screen_x = map_x + player_mv[0] * scale_factor - offset_x;
+            let p_screen_y = map_y + player_mv[1] * scale_factor - offset_y;
+            let _ = self.upsert_landmark(
                 player,
-                "map.removeLandmark",
-                &[AsValue::String(prev_player)],
-            );
+                "player",
+                "players",
+                p_screen_x,
+                p_screen_y,
+                yaw_deg,
+                "player",
+            )?;
+            seen.insert("player".to_string());
         }
-        let yaw_deg = if map_view.compass_heading_deg.is_finite() {
-            f64::from(map_view.compass_heading_deg)
-        } else {
-            0.0
-        };
-        let p_screen_x = map_x + player_mv[0] * scale_factor - offset_x;
-        let p_screen_y = map_y + player_mv[1] * scale_factor - offset_y;
-        let _ = self.upsert_landmark(
-            player,
-            "player",
-            "players",
-            p_screen_x,
-            p_screen_y,
-            yaw_deg,
-            "player",
-        )?;
-        seen.insert("player".to_string());
 
         // Remove stale landmark clips no longer present.
         let stale: Vec<(String, String)> = self
@@ -2543,6 +2888,141 @@ mod tests {
         assert_eq!(driver.fog_of_war().revealed_cell_count(), 0);
         assert!(driver.typed_pois().is_empty());
         assert_eq!(driver.view_scale(), MAP_MIN_SCALE);
+    }
+
+    #[test]
+    fn interactive_pan_zoom_clamping_center_reset_visibility_and_zero_idle_churn() {
+        // Pure helpers guard NaN/Inf and enforce bounded zoom/pan.
+        assert_eq!(step_zoom_scale(MAP_MIN_SCALE, f64::NAN), MAP_MIN_SCALE);
+        assert_eq!(step_zoom_scale(MAP_MIN_SCALE, f64::INFINITY), MAP_MIN_SCALE);
+        assert_eq!(step_zoom_scale(MAP_MIN_SCALE, 0.0), MAP_MIN_SCALE);
+        assert_eq!(step_zoom_scale(MAP_MIN_SCALE, 50.0), MAP_MAX_SCALE);
+        assert_eq!(step_zoom_scale(MAP_MAX_SCALE, -50.0), MAP_MIN_SCALE);
+        assert_eq!(
+            clamp_pan_bounded([1.0e9, -1.0e9], [0.0, 0.0], None, MAP_MIN_SCALE),
+            [MAX_FALLBACK_MAP_PAN_PX, -MAX_FALLBACK_MAP_PAN_PX]
+        );
+        assert_eq!(
+            clamp_pan_bounded([f64::NAN, f64::NEG_INFINITY], [0.0, 0.0], None, MAP_MIN_SCALE),
+            [0.0, 0.0]
+        );
+
+        let swf = build_synthetic_map_status_menu_swf();
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new("UI_StatusMenu/MapPolish.swf", swf))
+            .expect("load synthetic map SWF");
+
+        let meta = MapMovieMetadata {
+            display_name: "Synth Basin".to_string(),
+            movie_url: "/ package/UI_TacticalMap_Synth/Basin_P".to_string(),
+            centre: [0.0, 0.0],
+            fog_blobs: Vec::new(),
+            landmarks: vec![MapLandmark {
+                kind: MapLandmarkKind::Shop,
+                location: [128.0, 128.0, 0.0],
+                definition: "Synth.Shop".to_string(),
+                source: "Basin_P:Shop0".to_string(),
+            }],
+        };
+        let mut driver = Bl2MapDriver::from_metadata(handle, meta);
+        driver.set_map_rect(Some(ClipBounds {
+            x_min: -100.0,
+            y_min: -80.0,
+            x_max: 100.0,
+            y_max: 80.0,
+        }));
+        driver.set_typed_pois(vec![
+            MapPoiMarker::new("ft_basin", MapPoiKind::FastTravel, "Basin Station", [256.0, 0.0, 0.0]),
+            MapPoiMarker::new("wp_basin", MapPoiKind::MissionWaypoint, "Signal Beacon", [0.0, 256.0, 0.0]),
+        ]);
+
+        let mut tabs = StatusMenuTabState::default();
+        tabs.set_active_tab(StatusMenuTab::Map);
+        tabs.set_map_live_pose("Synth Basin".to_string(), [0.0, 0.0, 0.0], 90.0);
+
+        for _ in 0..8 {
+            if driver.tick(&mut player, &tabs, 1.0 / 30.0).unwrap() {
+                break;
+            }
+        }
+        assert!(driver.is_booted());
+        // 1 shop + 1 fast travel + 1 mission waypoint + 1 player arrow = 4 landmarks.
+        assert_eq!(driver.placed_landmark_count(), 4);
+        assert_eq!(driver.fast_travel_pois().len(), 1);
+        assert_eq!(driver.fast_travel_pois()[0].id, "ft_basin");
+        let legend = driver.legend_entries();
+        assert!(legend.iter().any(|e| e.kind == MapPoiKind::FastTravel && e.count == 1));
+        assert!(legend.iter().any(|e| e.kind == MapPoiKind::MissionWaypoint && e.count == 1));
+        assert!(legend.iter().any(|e| e.kind == MapPoiKind::Player && e.count == 1));
+
+        // NaN/Inf zoom & pan inputs are ignored cleanly.
+        assert!(!driver.zoom_step(f64::NAN));
+        assert!(!driver.zoom_step(f64::INFINITY));
+        assert!(!driver.zoom_step(-1.0), "already at MAP_MIN_SCALE");
+        assert!(!driver.pan_by(f64::NAN, f64::NEG_INFINITY));
+        assert!(!driver.center_on_player(), "already centered on player");
+        assert!(!driver.reset_view(), "already at default scale and center");
+
+        // Zoom in 2 steps and clamp at MAP_MAX_SCALE on oversized positive step.
+        assert!(driver.zoom_step(2.0));
+        let zoomed_scale = driver.view_scale();
+        assert!(zoomed_scale > MAP_MIN_SCALE + 40.0 && zoomed_scale < MAP_MAX_SCALE);
+        assert!(driver.zoom_step(20.0));
+        assert_eq!(driver.view_scale(), MAP_MAX_SCALE);
+        assert!(!driver.zoom_step(1.0), "clamped at MAP_MAX_SCALE -> zero churn");
+
+        // Pan beyond map_rect bounds clamps cleanly without NaN or overflow.
+        assert!(driver.pan_by(9999.0, -9999.0));
+        let expected_hi_x = 100.0 * (MAP_MAX_SCALE / 100.0);
+        let expected_lo_y = -80.0 * (MAP_MAX_SCALE / 100.0);
+        assert!((driver.view_pan()[0] - expected_hi_x).abs() < 1e-6);
+        assert!((driver.view_pan()[1] - expected_lo_y).abs() < 1e-6);
+        assert!(!driver.pan_by(10.0, -10.0), "pinned at corner -> zero churn");
+
+        // `center_on_player()` zeroes pan while keeping current zoom scale!
+        assert!(driver.center_on_player());
+        assert_eq!(driver.view_pan(), [0.0, 0.0]);
+        assert_eq!(driver.view_scale(), MAP_MAX_SCALE);
+        assert!(!driver.center_on_player(), "second center is a zero-churn no-op");
+
+        // `reset_view()` restores default zoom scale and zero pan!
+        assert!(driver.pan_by(25.0, -15.0));
+        assert!(driver.reset_view());
+        assert_eq!(driver.view_scale(), MAP_MIN_SCALE);
+        assert_eq!(driver.view_pan(), [0.0, 0.0]);
+        assert!(!driver.reset_view());
+
+        // Mission-marker and player-arrow visibility toggles cleanly add/remove clips.
+        assert!(driver.set_mission_markers_visible(false));
+        assert!(driver.tick(&mut player, &tabs, 1.0 / 30.0).unwrap());
+        assert_eq!(driver.placed_landmark_count(), 3, "mission waypoint hidden");
+        assert!(driver.set_player_arrow_visible(false));
+        assert!(driver.tick(&mut player, &tabs, 1.0 / 30.0).unwrap());
+        assert_eq!(driver.placed_landmark_count(), 2, "player arrow hidden too");
+        assert!(driver.set_mission_markers_visible(true));
+        assert!(driver.set_player_arrow_visible(true));
+        assert!(driver.tick(&mut player, &tabs, 1.0 / 30.0).unwrap());
+        assert_eq!(driver.placed_landmark_count(), 4, "all landmarks restored with player on top");
+        assert_eq!(
+            player.get_variable(handle, "map.crosshairs._visible").unwrap(),
+            AsValue::Bool(false)
+        );
+
+        // Settle and confirm 0 AVM1 calls on idle ticks!
+        for _ in 0..usize::from(MAP_SETTLE_FRAMES) + 3 {
+            let _ = driver.tick(&mut player, &tabs, 1.0 / 30.0).unwrap();
+        }
+        assert!(!driver.needs_settle_frames());
+        let settled_calls = driver.avm_calls_total();
+        for _ in 0..5 {
+            assert!(driver.sync_after_advance(&mut player, &tabs).unwrap());
+        }
+        assert_eq!(
+            driver.avm_calls_total(),
+            settled_calls,
+            "idle map frame must issue 0 AVM1 calls after interactive polish"
+        );
     }
 
     /// Real-install GPU visual proof: boots Borderlands 2's real `UI_StatusMenu.StatusMenu`

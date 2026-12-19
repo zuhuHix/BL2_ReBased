@@ -30,12 +30,13 @@
 
 use std::collections::BTreeMap;
 
-use ow_assets::mission_log::{MissionLogBundle, MissionPresentation};
+use ow_assets::mission_log::{MissionDifficultyThresholds, MissionLogBundle, MissionPresentation};
 use ow_ui::movie::{AsValue, MovieError, MovieHandle, MoviePlayer};
 
 use crate::inventory_movie::escape_flash_html;
 use crate::inventory_movie::status_tabs::{
-    MissionLogTabView, StatusMenuTab, StatusMenuTabState, point_in_rect,
+    MissionEntryView, MissionLogTabView, MissionObjectiveView, StatusMenuTab, StatusMenuTabState,
+    point_in_rect,
 };
 use crate::ui::{ClipBounds, Menu3dTilt, RuffleMoviePlayer};
 
@@ -872,6 +873,535 @@ pub const fn mission_difficulty_label(diff_frame: &str) -> &'static str {
     }
 }
 
+/// Returns the short Title-Case difficulty tag (`"Trivial"`, `"Normal"`, `"Tough"`, `"Hard"`,
+/// `"Impossible"`) corresponding to a `difficultybar` frame label (`UNVERIFIED` host formatting).
+pub const fn mission_difficulty_tag(diff_frame: &str) -> &'static str {
+    match diff_frame.as_bytes() {
+        b"trivial" => "Trivial",
+        b"normal" => "Normal",
+        b"tough" => "Tough",
+        b"hard" => "Hard",
+        b"impossible" => "Impossible",
+        _ => "Normal",
+    }
+}
+
+/// Evaluates the short Title-Case difficulty tag (`"Trivial"`, `"Normal"`, `"Tough"`, `"Hard"`,
+/// `"Impossible"`) for `mission_level` relative to `player_level` using `thresholds` (`UNVERIFIED`).
+pub fn mission_difficulty_tag_for_levels(
+    mission_level: u32,
+    player_level: u32,
+    thresholds: &MissionDifficultyThresholds,
+) -> &'static str {
+    let m_lvl = i32::try_from(mission_level.max(1)).unwrap_or(i32::MAX);
+    let p_lvl = i32::try_from(player_level.max(1)).unwrap_or(i32::MAX);
+    mission_difficulty_tag(thresholds.difficulty_frame(m_lvl, p_lvl))
+}
+
+/// Structured preview snapshot for the currently selected Mission Log entry, combining checklist,
+/// difficulty tag, level, XP/Cash/Item reward preview, and active waypoint badge (`UNVERIFIED`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissionDetailPreview {
+    pub mission_id: String,
+    pub title: String,
+    pub summary: String,
+    pub status: MissionStatus,
+    pub is_tracked: bool,
+    pub is_plot: bool,
+    pub level: u32,
+    pub difficulty_frame: &'static str,
+    pub difficulty_tag: &'static str,
+    pub difficulty_label: &'static str,
+    pub difficulty_color_hex: &'static str,
+    pub checklist: MissionStageChecklist,
+    pub reward_preview: MissionRewardPreview,
+    pub waypoint_badge: MissionActiveWaypointBadge,
+}
+
+impl MissionDetailPreview {
+    /// Builds a [`MissionDetailPreview`] for `mission` relative to `player_level` and `bundle`
+    /// (`UNVERIFIED`).
+    pub fn from_mission(
+        mission: &MissionRecord,
+        player_level: u32,
+        bundle: &MissionLogBundle,
+        reward_item: Option<MissionRewardItemPreview>,
+    ) -> Self {
+        let m_lvl = i32::try_from(mission.level.max(1)).unwrap_or(i32::MAX);
+        let p_lvl = i32::try_from(player_level.max(1)).unwrap_or(i32::MAX);
+        let difficulty_frame = bundle.difficulty.difficulty_frame(m_lvl, p_lvl);
+        let mut reward_preview = MissionRewardPreview::from_mission(mission);
+        if let Some(item) = reward_item {
+            reward_preview.item = Some(item);
+        }
+        Self {
+            mission_id: mission.id.clone(),
+            title: mission.name.clone(),
+            summary: mission.summary.clone(),
+            status: mission.status,
+            is_tracked: mission.tracked,
+            is_plot: mission.plot,
+            level: mission.level.max(1),
+            difficulty_frame,
+            difficulty_tag: mission_difficulty_tag(difficulty_frame),
+            difficulty_label: mission_difficulty_label(difficulty_frame),
+            difficulty_color_hex: mission_difficulty_color_hex(difficulty_frame),
+            checklist: MissionStageChecklist::from_objectives(&mission.objectives),
+            reward_preview,
+            waypoint_badge: mission_waypoint_badge(mission),
+        }
+    }
+}
+
+/// Returns true when a mission with `status` can be marked as the active tracked HUD objective.
+pub const fn mission_status_is_trackable(status: MissionStatus) -> bool {
+    matches!(
+        status,
+        MissionStatus::Active | MissionStatus::RequiredDone | MissionStatus::TurnIn
+    )
+}
+
+/// Interactive `[L]` Mission Log state controller supporting active-mission switching, completed
+/// mission filtering, difficulty/reward/checklist previews, and clean empty-list handling
+/// (`UNVERIFIED` host controller; zero game-derived payloads).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissionLogController {
+    missions: Vec<MissionRecord>,
+    player_level: u32,
+    xp_percent: u8,
+    selected_id: Option<String>,
+    filter_completed: bool,
+    reward_items: BTreeMap<String, MissionRewardItemPreview>,
+    revision: u64,
+}
+
+impl Default for MissionLogController {
+    fn default() -> Self {
+        Self::empty(1, 0)
+    }
+}
+
+impl MissionLogController {
+    /// Creates an empty `[L]` Mission Log controller (`UNVERIFIED`).
+    pub fn empty(player_level: u32, xp_percent: u8) -> Self {
+        Self {
+            missions: Vec::new(),
+            player_level: player_level.max(1),
+            xp_percent: xp_percent.min(100),
+            selected_id: None,
+            filter_completed: false,
+            reward_items: BTreeMap::new(),
+            revision: 1,
+        }
+    }
+
+    /// Creates a `[L]` Mission Log controller seeded with `missions`, selecting the currently
+    /// tracked visible mission or the first visible entry (`UNVERIFIED`).
+    pub fn new(missions: Vec<MissionRecord>, player_level: u32, xp_percent: u8) -> Self {
+        let mut ctrl = Self {
+            missions,
+            player_level: player_level.max(1),
+            xp_percent: xp_percent.min(100),
+            selected_id: None,
+            filter_completed: false,
+            reward_items: BTreeMap::new(),
+            revision: 1,
+        };
+        ctrl.ensure_valid_selection();
+        ctrl
+    }
+
+    fn bump_revision(&mut self) {
+        self.revision = self.revision.wrapping_add(1).max(1);
+    }
+
+    /// Strictly monotonic revision incremented only when visible Mission Log state changes.
+    pub const fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Current player level used for difficulty tag calculation.
+    pub const fn player_level(&self) -> u32 {
+        self.player_level
+    }
+
+    /// Current player XP bar fill percentage (`0..=100`).
+    pub const fn xp_percent(&self) -> u8 {
+        self.xp_percent
+    }
+
+    /// Updates player level and XP percentage, bumping `revision` only when changed.
+    pub fn set_player_progress(&mut self, player_level: u32, xp_percent: u8) -> bool {
+        let next_lvl = player_level.max(1);
+        let next_pct = xp_percent.min(100);
+        if self.player_level == next_lvl && self.xp_percent == next_pct {
+            return false;
+        }
+        self.player_level = next_lvl;
+        self.xp_percent = next_pct;
+        self.bump_revision();
+        true
+    }
+
+    /// Replaces the tracked mission list, preserving current selection if still visible.
+    pub fn set_missions(&mut self, missions: Vec<MissionRecord>) -> bool {
+        if self.missions == missions {
+            return false;
+        }
+        self.missions = missions;
+        self.ensure_valid_selection();
+        self.bump_revision();
+        true
+    }
+
+    /// All mission records held by this controller (including filtered/not-started rows).
+    pub fn missions(&self) -> &[MissionRecord] {
+        &self.missions
+    }
+
+    /// True when completed missions are currently hidden from the selectable list.
+    pub const fn filter_completed(&self) -> bool {
+        self.filter_completed
+    }
+
+    /// Attaches or clears an optional item reward preview keyed by mission ID or title.
+    pub fn set_reward_item(
+        &mut self,
+        mission_key: impl Into<String>,
+        item: Option<MissionRewardItemPreview>,
+    ) {
+        let key = mission_key.into();
+        let changed = match item {
+            Some(preview) => {
+                if self.reward_items.get(&key) == Some(&preview) {
+                    false
+                } else {
+                    self.reward_items.insert(key, preview);
+                    true
+                }
+            }
+            None => self.reward_items.remove(&key).is_some(),
+        };
+        if changed {
+            self.bump_revision();
+        }
+    }
+
+    /// Visible missions in BL2 display order (TurnIn -> Active/RequiredDone -> Complete unless
+    /// `filter_completed` -> Failed; excludes `NotStarted`).
+    pub fn visible_missions(&self) -> Vec<&MissionRecord> {
+        let mut out = Vec::with_capacity(self.missions.len());
+        for m in &self.missions {
+            if m.status == MissionStatus::TurnIn {
+                out.push(m);
+            }
+        }
+        for m in &self.missions {
+            if matches!(m.status, MissionStatus::Active | MissionStatus::RequiredDone) {
+                out.push(m);
+            }
+        }
+        if !self.filter_completed {
+            for m in &self.missions {
+                if m.status == MissionStatus::Complete {
+                    out.push(m);
+                }
+            }
+        }
+        for m in &self.missions {
+            if m.status == MissionStatus::Failed {
+                out.push(m);
+            }
+        }
+        out
+    }
+
+    /// True when no missions are visible under the current filter.
+    pub fn is_empty(&self) -> bool {
+        self.visible_missions().is_empty()
+    }
+
+    /// Clean empty-list placeholder message (`UNVERIFIED` own-words text).
+    pub fn empty_state_label(&self) -> &'static str {
+        if self.filter_completed
+            && self
+                .missions
+                .iter()
+                .any(|m| m.status == MissionStatus::Complete)
+        {
+            "No active missions"
+        } else {
+            "No missions in log"
+        }
+    }
+
+    fn mission_key(mission: &MissionRecord) -> &str {
+        if mission.id.is_empty() {
+            mission.name.as_str()
+        } else {
+            mission.id.as_str()
+        }
+    }
+
+    fn ensure_valid_selection(&mut self) {
+        let visible = self.visible_missions();
+        if visible.is_empty() {
+            self.selected_id = None;
+            return;
+        }
+        if let Some(ref cur_id) = self.selected_id
+            && visible.iter().any(|m| Self::mission_key(m) == cur_id.as_str())
+        {
+            return;
+        }
+        let fallback = visible
+            .iter()
+            .find(|m| m.tracked)
+            .or_else(|| visible.first())
+            .map(|m| Self::mission_key(m).to_string());
+        self.selected_id = fallback;
+    }
+
+    /// Zero-based index of the currently selected mission inside [`Self::visible_missions`].
+    pub fn selected_index(&self) -> Option<usize> {
+        let sel_id = self.selected_id.as_deref()?;
+        self.visible_missions()
+            .iter()
+            .position(|m| Self::mission_key(m) == sel_id)
+    }
+
+    /// Currently highlighted visible mission, if any.
+    pub fn selected_mission(&self) -> Option<&MissionRecord> {
+        let sel_id = self.selected_id.as_deref()?;
+        self.visible_missions()
+            .into_iter()
+            .find(|m| Self::mission_key(m) == sel_id)
+    }
+
+    /// Currently tracked active mission (the HUD objective/waypoint target), if any.
+    pub fn tracked_mission(&self) -> Option<&MissionRecord> {
+        self.missions
+            .iter()
+            .find(|m| m.tracked && mission_status_is_trackable(m.status))
+    }
+
+    /// Moves selection down to the next visible mission (clamped at list end; safe on empty list).
+    /// Returns `true` and bumps `revision` only when selection changed (`UNVERIFIED`).
+    pub fn select_next(&mut self) -> bool {
+        let visible = self.visible_missions();
+        if visible.is_empty() {
+            self.selected_id = None;
+            return false;
+        }
+        let cur = self
+            .selected_id
+            .as_deref()
+            .and_then(|id| visible.iter().position(|m| Self::mission_key(m) == id));
+        let next_idx = match cur {
+            Some(i) if i + 1 < visible.len() => i + 1,
+            Some(_) => return false,
+            None => 0,
+        };
+        self.selected_id = Some(Self::mission_key(visible[next_idx]).to_string());
+        self.bump_revision();
+        true
+    }
+
+    /// Moves selection up to the previous visible mission (clamped at index 0; safe on empty list).
+    /// Returns `true` and bumps `revision` only when selection changed (`UNVERIFIED`).
+    pub fn select_prev(&mut self) -> bool {
+        let visible = self.visible_missions();
+        if visible.is_empty() {
+            self.selected_id = None;
+            return false;
+        }
+        let cur = self
+            .selected_id
+            .as_deref()
+            .and_then(|id| visible.iter().position(|m| Self::mission_key(m) == id));
+        let next_idx = match cur {
+            Some(i) if i > 0 => i - 1,
+            Some(_) => return false,
+            None => 0,
+        };
+        self.selected_id = Some(Self::mission_key(visible[next_idx]).to_string());
+        self.bump_revision();
+        true
+    }
+
+    /// Selects a visible mission by its 0-based visible index. Returns `true` if changed.
+    pub fn select_by_index(&mut self, visible_index: usize) -> bool {
+        let visible = self.visible_missions();
+        let Some(target) = visible.get(visible_index) else {
+            return false;
+        };
+        let next_key = Self::mission_key(target).to_string();
+        if self.selected_id.as_deref() == Some(next_key.as_str()) {
+            return false;
+        }
+        self.selected_id = Some(next_key);
+        self.bump_revision();
+        true
+    }
+
+    /// Selects a visible mission by its `source_index` (e.g. from mouse hit-testing).
+    pub fn select_by_source_index(&mut self, source_index: usize) -> bool {
+        let visible = self.visible_missions();
+        let Some(target) = visible.iter().find(|m| m.source_index == source_index) else {
+            return false;
+        };
+        let next_key = Self::mission_key(target).to_string();
+        if self.selected_id.as_deref() == Some(next_key.as_str()) {
+            return false;
+        }
+        self.selected_id = Some(next_key);
+        self.bump_revision();
+        true
+    }
+
+    /// Selects a visible mission by `mission_id` (matching `id` or `name`).
+    pub fn select_by_id(&mut self, mission_id: &str) -> bool {
+        let visible = self.visible_missions();
+        let Some(target) = visible
+            .iter()
+            .find(|m| m.id == mission_id || m.name.eq_ignore_ascii_case(mission_id))
+        else {
+            return false;
+        };
+        let next_key = Self::mission_key(target).to_string();
+        if self.selected_id.as_deref() == Some(next_key.as_str()) {
+            return false;
+        }
+        self.selected_id = Some(next_key);
+        self.bump_revision();
+        true
+    }
+
+    /// Marks the currently selected mission as the active tracked HUD objective/waypoint
+    /// (clearing `tracked` on all other missions) and returns its mission ID (`None` if empty or
+    /// if the selected mission is completed/failed/not started; `UNVERIFIED`).
+    pub fn activate_selected_mission(&mut self) -> Option<String> {
+        let target_key = self.selected_mission().and_then(|m| {
+            mission_status_is_trackable(m.status).then(|| Self::mission_key(m).to_string())
+        })?;
+        let mut changed = false;
+        for m in &mut self.missions {
+            let want = Self::mission_key(m) == target_key.as_str();
+            if m.tracked != want {
+                m.tracked = want;
+                changed = true;
+            }
+        }
+        if changed {
+            self.bump_revision();
+        }
+        Some(target_key)
+    }
+
+    /// Selects and immediately activates an active mission by `mission_id` (for direct row click;
+    /// `UNVERIFIED`).
+    pub fn activate_mission_by_id(&mut self, mission_id: &str) -> Option<String> {
+        let _ = self.select_by_id(mission_id);
+        let sel = self.selected_mission()?;
+        if sel.id != mission_id && !sel.name.eq_ignore_ascii_case(mission_id) {
+            return None;
+        }
+        self.activate_selected_mission()
+    }
+
+    /// Toggles whether completed missions are hidden from the Mission Log list, re-clamping
+    /// selection cleanly onto a remaining mission (or `None` when empty), and returns the new
+    /// `filter_completed` state (`UNVERIFIED`).
+    pub fn toggle_filter_completed(&mut self) -> bool {
+        self.filter_completed = !self.filter_completed;
+        self.ensure_valid_selection();
+        self.bump_revision();
+        self.filter_completed
+    }
+
+    /// Builds a [`MissionDetailPreview`] (checklist, difficulty tag, level, XP/Cash/Item rewards,
+    /// and waypoint badge) for the currently selected visible mission (`UNVERIFIED`).
+    pub fn selected_detail_preview(&self, bundle: &MissionLogBundle) -> Option<MissionDetailPreview> {
+        let mission = self.selected_mission()?;
+        let item = self
+            .reward_items
+            .get(&mission.id)
+            .or_else(|| self.reward_items.get(&mission.name))
+            .cloned();
+        Some(MissionDetailPreview::from_mission(
+            mission,
+            self.player_level,
+            bundle,
+            item,
+        ))
+    }
+
+    /// Projects this controller's visible missions and currently selected/tracked mission details
+    /// into a [`MissionLogTabView`] for [`StatusMenuTabState`] and [`Bl2MissionsDriver`]
+    /// (`UNVERIFIED`).
+    pub fn to_tab_view(&self) -> MissionLogTabView {
+        let visible = self.visible_missions();
+        let detail_src = self.selected_mission().or_else(|| self.tracked_mission());
+        let (title, summary, level, xp, credits, objectives) = match detail_src {
+            Some(m) => {
+                let objs = m
+                    .objectives
+                    .iter()
+                    .map(|o| {
+                        let count = o.count.max(1);
+                        let prog = if o.done { count } else { o.progress.min(count) };
+                        MissionObjectiveView {
+                            label: o.text.clone(),
+                            completed: o.done || prog >= count,
+                            optional: o.optional,
+                            progress: Some((prog, count)),
+                        }
+                    })
+                    .collect();
+                (
+                    m.name.clone(),
+                    m.summary.clone(),
+                    m.level.max(1),
+                    m.xp,
+                    m.credits,
+                    objs,
+                )
+            }
+            None => (String::new(), String::new(), 1, 0, 0, Vec::new()),
+        };
+        let tracked_missions = visible
+            .into_iter()
+            .map(|m| MissionEntryView {
+                title: m.name.clone(),
+                level: m.level.max(1),
+                completed: m.status == MissionStatus::Complete,
+                tracked: m.tracked,
+            })
+            .collect();
+        MissionLogTabView {
+            active_mission_title: title,
+            active_mission_summary: summary,
+            active_mission_level: level,
+            active_mission_reward_xp: xp,
+            active_mission_reward_credits: credits,
+            objectives,
+            tracked_missions,
+            player_level: self.player_level,
+            xp_percent: self.xp_percent,
+        }
+    }
+
+    /// Synchronizes this controller's Mission Log view and selected index into `tabs` with zero
+    /// revision churn when unchanged (`UNVERIFIED`).
+    pub fn sync_to_tab_state(&self, tabs: &mut StatusMenuTabState) -> bool {
+        let mut changed = tabs.set_mission_log(self.to_tab_view());
+        if let Some(sel_idx) = self.selected_index() {
+            changed |= tabs.select_mission_index(sel_idx);
+        }
+        changed
+    }
+}
+
 /// Formats `missions.selections.missionHeaderText` matching live `Borderlands2.exe`
 /// `MY MISSIONS (Region)` (`06_real_status_missions.png`, 2026-12-12).
 pub fn mission_list_header(bundle: &MissionLogBundle) -> String {
@@ -902,6 +1432,16 @@ fn format_divider_row_text(bundle: &MissionLogBundle, divider_label: &str) -> St
 /// `Borderlands2.exe` `06_real_status_missions.png` (2026-12-12; host fallback region grouping
 /// when no per-mission region metadata is supplied remains `UNVERIFIED`).
 pub fn build_mission_rows(missions: &[MissionRecord], bundle: &MissionLogBundle) -> Vec<MissionRow> {
+    build_mission_rows_filtered(missions, bundle, false)
+}
+
+/// Groups missions like [`build_mission_rows`], optionally hiding `MissionStatus::Complete` rows
+/// when `hide_completed` is `true` (`UNVERIFIED` host filter toggle).
+pub fn build_mission_rows_filtered(
+    missions: &[MissionRecord],
+    bundle: &MissionLogBundle,
+    hide_completed: bool,
+) -> Vec<MissionRow> {
     let mut rows = Vec::new();
 
     // Active region group (`Sanctuary`): ready-to-turn-in missions first, then active missions.
@@ -937,6 +1477,9 @@ pub fn build_mission_rows(missions: &[MissionRecord], bundle: &MissionLogBundle)
         ("failed", &bundle.strings.divider_failed, MissionStatus::Failed),
     ];
     for (key, divider_label, status) in trailing_groups {
+        if hide_completed && status == MissionStatus::Complete {
+            continue;
+        }
         let mut any = false;
         for m in missions {
             if m.status == status {
@@ -1349,6 +1892,7 @@ struct MissionsSyncKey {
     selected_index: usize,
     scroll_seq: u64,
     extra_detail_serial: u64,
+    filter_completed: bool,
 }
 
 fn hash_mission_view(view: &MissionLogTabView) -> u64 {
@@ -1405,6 +1949,13 @@ pub struct Bl2MissionsDriver {
     hovered_nav_tab: Option<usize>,
     hit_rects: Vec<MissionsHitRect>,
     reward_items: BTreeMap<String, MissionRewardItemPreview>,
+    filter_completed: bool,
+    cached_missions: Vec<MissionRecord>,
+    selected_row_idx: Option<usize>,
+    driver_selected_source: Option<usize>,
+    last_tab_selected_index: Option<usize>,
+    tracked_override_source: Option<usize>,
+    last_player_level: u32,
     extra_detail_serial: u64,
     last_sync_key: Option<MissionsSyncKey>,
     settle_frames_remaining: u8,
@@ -1433,6 +1984,13 @@ impl Bl2MissionsDriver {
             hovered_nav_tab: Option::None,
             hit_rects: Vec::new(),
             reward_items: BTreeMap::new(),
+            filter_completed: false,
+            cached_missions: Vec::new(),
+            selected_row_idx: None,
+            driver_selected_source: None,
+            last_tab_selected_index: None,
+            tracked_override_source: None,
+            last_player_level: 1,
             extra_detail_serial: 0,
             last_sync_key: None,
             settle_frames_remaining: 0,
@@ -1516,6 +2074,165 @@ impl Bl2MissionsDriver {
         preview
     }
 
+    /// True when completed missions are currently hidden in the Mission Log list (`UNVERIFIED`).
+    pub const fn filter_completed(&self) -> bool {
+        self.filter_completed
+    }
+
+    /// Toggles hiding completed missions (`MissionStatus::Complete`) in the Mission Log list and
+    /// schedules a single dirty re-sync on the next frame (`UNVERIFIED`).
+    pub fn toggle_filter_completed(&mut self) -> bool {
+        self.filter_completed = !self.filter_completed;
+        self.extra_detail_serial = self.extra_detail_serial.wrapping_add(1);
+        self.settle_frames_remaining = self.settle_frames_remaining.max(2);
+        self.filter_completed
+    }
+
+    /// Moves selection down to the next mission row in `self.rows` (skipping category dividers;
+    /// safe on empty lists). Returns `true` only when selection changed (`UNVERIFIED`).
+    pub fn select_next(&mut self) -> bool {
+        if self.rows.is_empty() {
+            return false;
+        }
+        let cur = self
+            .selected_row_idx
+            .filter(|&i| i < self.rows.len() && self.rows[i].is_mission());
+        let next = match cur {
+            Some(from) => {
+                let moved = move_mission_row_selection(&self.rows, from, 1);
+                if moved == from {
+                    return false;
+                }
+                moved
+            }
+            None => match self.rows.iter().position(MissionRow::is_mission) {
+                Some(first) => first,
+                None => return false,
+            },
+        };
+        self.selected_row_idx = Some(next);
+        self.driver_selected_source = self.rows[next].source_index();
+        self.extra_detail_serial = self.extra_detail_serial.wrapping_add(1);
+        self.settle_frames_remaining = self.settle_frames_remaining.max(2);
+        true
+    }
+
+    /// Moves selection up to the previous mission row in `self.rows` (skipping category dividers;
+    /// safe on empty lists). Returns `true` only when selection changed (`UNVERIFIED`).
+    pub fn select_prev(&mut self) -> bool {
+        if self.rows.is_empty() {
+            return false;
+        }
+        let cur = self
+            .selected_row_idx
+            .filter(|&i| i < self.rows.len() && self.rows[i].is_mission());
+        let next = match cur {
+            Some(from) => {
+                let moved = move_mission_row_selection(&self.rows, from, -1);
+                if moved == from {
+                    return false;
+                }
+                moved
+            }
+            None => match self.rows.iter().position(MissionRow::is_mission) {
+                Some(first) => first,
+                None => return false,
+            },
+        };
+        self.selected_row_idx = Some(next);
+        self.driver_selected_source = self.rows[next].source_index();
+        self.extra_detail_serial = self.extra_detail_serial.wrapping_add(1);
+        self.settle_frames_remaining = self.settle_frames_remaining.max(2);
+        true
+    }
+
+    /// Selects a visible mission row directly by `source_index` (e.g. from mouse click). Returns
+    /// `true` when selection changed (`UNVERIFIED`).
+    pub fn select_by_source_index(&mut self, source_index: usize) -> bool {
+        let Some(row_idx) = self
+            .rows
+            .iter()
+            .position(|r| r.source_index() == Some(source_index))
+        else {
+            return false;
+        };
+        if self.selected_row_idx == Some(row_idx)
+            && self.driver_selected_source == Some(source_index)
+        {
+            return false;
+        }
+        self.selected_row_idx = Some(row_idx);
+        self.driver_selected_source = Some(source_index);
+        self.extra_detail_serial = self.extra_detail_serial.wrapping_add(1);
+        self.settle_frames_remaining = self.settle_frames_remaining.max(2);
+        true
+    }
+
+    /// Marks the currently selected active mission as tracked (clearing `tracked` on other rows)
+    /// and returns its mission title so `play.rs` / `play/menus.rs` can immediately update the HUD
+    /// objective and waypoint (`None` when the list is empty or a completed/failed mission is
+    /// selected; `UNVERIFIED`).
+    pub fn activate_selected_mission(&mut self) -> Option<String> {
+        let source_index = self
+            .selected_row_idx
+            .and_then(|idx| self.rows.get(idx))
+            .and_then(MissionRow::source_index)
+            .or(self.driver_selected_source)?;
+        let title = {
+            let mission = self
+                .cached_missions
+                .iter()
+                .find(|m| m.source_index == source_index)?;
+            if !mission_status_is_trackable(mission.status) {
+                return None;
+            }
+            mission.name.clone()
+        };
+        for m in &mut self.cached_missions {
+            m.tracked = m.source_index == source_index;
+        }
+        self.tracked_override_source = Some(source_index);
+        self.extra_detail_serial = self.extra_detail_serial.wrapping_add(1);
+        self.settle_frames_remaining = self.settle_frames_remaining.max(2);
+        Some(title)
+    }
+
+    /// Currently selected mission record cached by the driver, if any (`UNVERIFIED`).
+    pub fn selected_mission(&self) -> Option<&MissionRecord> {
+        let source_index = self
+            .selected_row_idx
+            .and_then(|idx| self.rows.get(idx))
+            .and_then(MissionRow::source_index)
+            .or(self.driver_selected_source)?;
+        self.cached_missions
+            .iter()
+            .find(|m| m.source_index == source_index)
+    }
+
+    /// Currently tracked active mission cached by the driver, if any (`UNVERIFIED`).
+    pub fn tracked_mission(&self) -> Option<&MissionRecord> {
+        self.cached_missions
+            .iter()
+            .find(|m| m.tracked && mission_status_is_trackable(m.status))
+    }
+
+    /// Structured detail preview (checklist, difficulty tag, level, XP/Cash/Item reward preview,
+    /// and waypoint badge) for the currently selected mission (`UNVERIFIED`).
+    pub fn selected_detail_preview(&self) -> Option<MissionDetailPreview> {
+        let mission = self.selected_mission()?;
+        let item = self
+            .reward_items
+            .get(&mission.id)
+            .or_else(|| self.reward_items.get(&mission.name))
+            .cloned();
+        Some(MissionDetailPreview::from_mission(
+            mission,
+            self.last_player_level,
+            &self.bundle,
+            item,
+        ))
+    }
+
     /// Hit-tests `1280x720` stage coordinates `(stage_x, stage_y)` against live projected `getBounds`
     /// targets (`header.pcCloseButton`, `header.nav1..nav5`, and visible mission list rows).
     pub fn hit_test(&self, stage_x: f32, stage_y: f32) -> Option<MissionsHitTarget> {
@@ -1584,12 +2301,28 @@ impl Bl2MissionsDriver {
             return Ok(false);
         }
 
+        let view_hash = hash_mission_view(tabs.mission_log());
+        let tab_selected = tabs.mission_selected_index();
+        if self.last_tab_selected_index != Some(tab_selected) {
+            if self.last_tab_selected_index.is_some() {
+                self.driver_selected_source = None;
+            }
+            self.last_tab_selected_index = Some(tab_selected);
+        }
+        if let Some(prev) = self.last_sync_key
+            && prev.view_hash != view_hash
+        {
+            self.tracked_override_source = None;
+        }
+        let effective_selected = self.driver_selected_source.unwrap_or(tab_selected);
+
         let (scroll_seq, scroll_total) = tabs.mission_description_scroll();
         let sync_key = MissionsSyncKey {
-            view_hash: hash_mission_view(tabs.mission_log()),
-            selected_index: tabs.mission_selected_index(),
+            view_hash,
+            selected_index: effective_selected,
             scroll_seq,
             extra_detail_serial: self.extra_detail_serial,
+            filter_completed: self.filter_completed,
         };
 
         let state_changed = self.last_sync_key != Some(sync_key);
@@ -1608,6 +2341,7 @@ impl Bl2MissionsDriver {
                 prev.view_hash == sync_key.view_hash
                     && prev.selected_index == sync_key.selected_index
                     && prev.extra_detail_serial == sync_key.extra_detail_serial
+                    && prev.filter_completed == sync_key.filter_completed
                     && prev.scroll_seq != sync_key.scroll_seq
             });
             if only_scroll && scroll_seq != self.last_scroll_seq {
@@ -1618,8 +2352,17 @@ impl Bl2MissionsDriver {
                 self.last_scroll_seq = scroll_seq;
                 self.last_scroll_total = scroll_total;
             } else {
-                let records = mission_records_from_tab_view(tabs.mission_log());
-                self.sync_records(player, &records, tabs.mission_log(), tabs.mission_selected_index())?;
+                let mut records = mission_records_from_tab_view(tabs.mission_log());
+                if let Some(tracked_src) = self.tracked_override_source
+                    && records
+                        .iter()
+                        .any(|m| m.source_index == tracked_src && mission_status_is_trackable(m.status))
+                {
+                    for m in &mut records {
+                        m.tracked = m.source_index == tracked_src;
+                    }
+                }
+                self.sync_records(player, &records, tabs.mission_log(), effective_selected)?;
                 self.last_scroll_seq = scroll_seq;
                 self.last_scroll_total = scroll_total;
                 self.refresh_hit_targets(player)?;
@@ -1763,14 +2506,21 @@ impl Bl2MissionsDriver {
         view: &MissionLogTabView,
         selected_source_index: usize,
     ) -> Result<(), MovieError> {
+        self.last_player_level = view.player_level.max(1);
         let listed: Vec<&MissionRecord> = all_missions
             .iter()
-            .filter(|m| m.status != MissionStatus::NotStarted)
+            .filter(|m| {
+                m.status != MissionStatus::NotStarted
+                    && (!self.filter_completed || m.status != MissionStatus::Complete)
+            })
             .collect();
 
         if listed.is_empty() {
             self.invoke_raw(player, "gotoNoMissions", &[])?;
             self.rows.clear();
+            self.cached_missions.clear();
+            self.selected_row_idx = None;
+            self.driver_selected_source = None;
             self.list_top = 0;
             self.can_scroll = false;
             self.render_general(player, view)?;
@@ -1799,7 +2549,7 @@ impl Bl2MissionsDriver {
         self.set_html_text(player, "missions.selections.missionHeaderText", &header_html)?;
 
         let listed_owned: Vec<MissionRecord> = listed.into_iter().cloned().collect();
-        self.rows = build_mission_rows(&listed_owned, &self.bundle);
+        self.rows = build_mission_rows_filtered(&listed_owned, &self.bundle, self.filter_completed);
 
         // Locate selected row matching `selected_source_index`, falling back to tracked or first mission.
         let selected_row = self
@@ -1814,6 +2564,8 @@ impl Bl2MissionsDriver {
                 })
             })
             .or_else(|| self.rows.iter().position(MissionRow::is_mission));
+        self.selected_row_idx = selected_row;
+        self.cached_missions = listed_owned.clone();
 
         self.render_list(player, &listed_owned, selected_row)?;
 
@@ -3319,5 +4071,332 @@ mod tests {
         assert_eq!(clamped.len(), 2);
         assert!(clamped.iter().all(|l| l.chars().count() <= 24));
         assert!(clamped[1].ends_with("..."));
+    }
+
+    #[test]
+    fn mission_log_controller_active_switching_completed_filter_difficulty_rewards_and_empty_handling() {
+        let bundle = sample_bundle();
+
+        // 1. Empty list handling must never panic and returns clean empty state.
+        let mut empty_ctrl = MissionLogController::empty(8, 35);
+        assert!(empty_ctrl.is_empty());
+        assert_eq!(empty_ctrl.empty_state_label(), "No missions in log");
+        assert!(!empty_ctrl.select_next());
+        assert!(!empty_ctrl.select_prev());
+        assert_eq!(empty_ctrl.activate_selected_mission(), None);
+        assert!(empty_ctrl.selected_detail_preview(&bundle).is_none());
+        let empty_view = empty_ctrl.to_tab_view();
+        assert!(empty_view.tracked_missions.is_empty());
+        assert!(empty_view.active_mission_title.is_empty());
+
+        // 2. Populated controller with Trivial (Lv 5), Normal (Lv 8), Tough (Lv 9), Completed, and NotStarted.
+        let missions = vec![
+            MissionRecord {
+                id: "m_active_norm".to_string(),
+                source_index: 0,
+                name: "Synth Patrol".to_string(),
+                status: MissionStatus::Active,
+                plot: true,
+                summary: "Sweep the synth perimeter.".to_string(),
+                description: "Clear every beacon.".to_string(),
+                turn_in_description: None,
+                teaser: None,
+                turn_in: "Commander".to_string(),
+                level: 8,
+                xp: 420,
+                credits: 150,
+                tracked: true,
+                has_sets: true,
+                objectives: vec![
+                    MissionObjectiveRecord {
+                        text: "Activate relay".to_string(),
+                        progress: 1,
+                        count: 2,
+                        done: false,
+                        optional: false,
+                    },
+                    MissionObjectiveRecord {
+                        text: "Scan shock conduit".to_string(),
+                        progress: 1,
+                        count: 1,
+                        done: true,
+                        optional: true,
+                    },
+                ],
+            },
+            MissionRecord {
+                id: "m_active_tough".to_string(),
+                source_index: 1,
+                name: "Synth Ridge Assault".to_string(),
+                status: MissionStatus::Active,
+                plot: false,
+                summary: "Secure the upper ridge.".to_string(),
+                description: "Hold the ridge beacon.".to_string(),
+                turn_in_description: None,
+                teaser: None,
+                turn_in: "Scout".to_string(),
+                level: 9,
+                xp: 650,
+                credits: 240,
+                tracked: false,
+                has_sets: true,
+                objectives: vec![MissionObjectiveRecord {
+                    text: "Defeat defenders".to_string(),
+                    progress: 0,
+                    count: 4,
+                    done: false,
+                    optional: false,
+                }],
+            },
+            MissionRecord {
+                id: "m_turnin_triv".to_string(),
+                source_index: 2,
+                name: "Synth Calibration".to_string(),
+                status: MissionStatus::TurnIn,
+                plot: false,
+                summary: "Report back to the console.".to_string(),
+                description: "Calibration complete.".to_string(),
+                turn_in_description: Some("Claim your reward.".to_string()),
+                teaser: None,
+                turn_in: "Quartermaster".to_string(),
+                level: 5,
+                xp: 180,
+                credits: 75,
+                tracked: false,
+                has_sets: true,
+                objectives: Vec::new(),
+            },
+            MissionRecord {
+                id: "m_done".to_string(),
+                source_index: 3,
+                name: "Synth Arrival".to_string(),
+                status: MissionStatus::Complete,
+                plot: true,
+                summary: "Completed intro.".to_string(),
+                description: "Already finished.".to_string(),
+                turn_in_description: None,
+                teaser: None,
+                turn_in: "Guide".to_string(),
+                level: 2,
+                xp: 90,
+                credits: 25,
+                tracked: false,
+                has_sets: true,
+                objectives: Vec::new(),
+            },
+            MissionRecord {
+                id: "m_hidden".to_string(),
+                source_index: 4,
+                name: "Synth Future".to_string(),
+                status: MissionStatus::NotStarted,
+                plot: false,
+                summary: String::new(),
+                description: String::new(),
+                turn_in_description: None,
+                teaser: None,
+                turn_in: String::new(),
+                level: 12,
+                xp: 900,
+                credits: 500,
+                tracked: false,
+                has_sets: false,
+                objectives: Vec::new(),
+            },
+        ];
+
+        let mut ctrl = MissionLogController::new(missions, 8, 55);
+        ctrl.set_reward_item(
+            "m_active_tough",
+            Some(MissionRewardItemPreview {
+                title: "Synth Carbine".to_string(),
+                rarity_name: "Rare".to_string(),
+                rarity_color_hex: "#3399FF".to_string(),
+                item_type: "Assault Rifle".to_string(),
+                level: 9,
+            }),
+        );
+
+        // Visible order: TurnIn (0), Active Norm (1), Active Tough (2), Complete (3); NotStarted excluded.
+        assert_eq!(ctrl.visible_missions().len(), 4);
+        assert_eq!(ctrl.selected_mission().unwrap().id, "m_active_norm");
+        assert_eq!(ctrl.selected_index(), Some(1));
+
+        let norm_preview = ctrl.selected_detail_preview(&bundle).unwrap();
+        assert_eq!(norm_preview.difficulty_tag, "Normal");
+        assert_eq!(norm_preview.level, 8);
+        assert_eq!(norm_preview.reward_preview.xp, 420);
+        assert_eq!(norm_preview.reward_preview.credits, 150);
+        assert_eq!(norm_preview.checklist.required_progress(), (0, 1));
+        assert_eq!(norm_preview.checklist.optional_progress(), (1, 1));
+        assert_eq!(norm_preview.waypoint_badge.badge_text, "* TRACKED");
+
+        // Move up to TurnIn (Trivial, Lv 5 vs Player Lv 8).
+        assert!(ctrl.select_prev());
+        assert_eq!(ctrl.selected_mission().unwrap().id, "m_turnin_triv");
+        assert!(!ctrl.select_prev(), "clamps at index 0");
+        let triv_preview = ctrl.selected_detail_preview(&bundle).unwrap();
+        assert_eq!(triv_preview.difficulty_tag, "Trivial");
+
+        // Move down twice to Active Tough (Lv 9 vs Player Lv 8) and activate it.
+        assert!(ctrl.select_next());
+        assert!(ctrl.select_next());
+        assert_eq!(ctrl.selected_mission().unwrap().id, "m_active_tough");
+        let activated = ctrl.activate_selected_mission();
+        assert_eq!(activated.as_deref(), Some("m_active_tough"));
+        assert_eq!(ctrl.tracked_mission().unwrap().id, "m_active_tough");
+        assert!(!ctrl.missions().iter().find(|m| m.id == "m_active_norm").unwrap().tracked);
+        let tough_preview = ctrl.selected_detail_preview(&bundle).unwrap();
+        assert_eq!(tough_preview.difficulty_tag, "Tough");
+        assert_eq!(tough_preview.reward_preview.xp, 650);
+        assert_eq!(tough_preview.reward_preview.credits, 240);
+        assert!(tough_preview.reward_preview.item.is_some());
+        assert!(tough_preview.is_tracked);
+
+        // Selecting Completed mission refuses activation (cannot track completed missions).
+        assert!(ctrl.select_next());
+        assert_eq!(ctrl.selected_mission().unwrap().id, "m_done");
+        assert!(!ctrl.select_next(), "clamps at last visible entry");
+        assert_eq!(ctrl.activate_selected_mission(), None);
+        assert_eq!(ctrl.tracked_mission().unwrap().id, "m_active_tough");
+
+        // Toggling completed filter hides `m_done` and snaps selection back to the tracked active mission!
+        assert!(ctrl.toggle_filter_completed());
+        assert_eq!(ctrl.visible_missions().len(), 3);
+        assert!(ctrl.visible_missions().iter().all(|m| m.status != MissionStatus::Complete));
+        assert_eq!(ctrl.selected_mission().unwrap().id, "m_active_tough");
+
+        // Toggling filter back restores `m_done`.
+        assert!(!ctrl.toggle_filter_completed());
+        assert_eq!(ctrl.visible_missions().len(), 4);
+
+        // Filter hides ALL entries cleanly when only completed missions exist.
+        let mut done_only = MissionLogController::new(
+            vec![MissionRecord {
+                id: "m_only_done".to_string(),
+                source_index: 0,
+                name: "Synth Finished".to_string(),
+                status: MissionStatus::Complete,
+                plot: false,
+                summary: "Done.".to_string(),
+                description: "Done.".to_string(),
+                turn_in_description: None,
+                teaser: None,
+                turn_in: String::new(),
+                level: 4,
+                xp: 100,
+                credits: 50,
+                tracked: false,
+                has_sets: true,
+                objectives: Vec::new(),
+            }],
+            8,
+            10,
+        );
+        assert!(done_only.toggle_filter_completed());
+        assert!(done_only.is_empty());
+        assert_eq!(done_only.empty_state_label(), "No active missions");
+        assert_eq!(done_only.activate_selected_mission(), None);
+    }
+
+    #[test]
+    fn missions_driver_interactive_switching_completed_filter_and_zero_idle_churn() {
+        let swf = build_synthetic_missions_status_menu_swf();
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new("UI_StatusMenu/InteractiveMissions.swf", swf))
+            .expect("load synthetic missionlog SWF");
+
+        let mut driver = Bl2MissionsDriver::new(handle, sample_bundle());
+        let mut tabs = StatusMenuTabState::default();
+        tabs.set_active_tab(StatusMenuTab::MissionLog);
+        tabs.set_mission_log(MissionLogTabView {
+            active_mission_title: "Synth Alpha".to_string(),
+            active_mission_summary: "Inspect the testing range.".to_string(),
+            active_mission_level: 8,
+            active_mission_reward_xp: 395,
+            active_mission_reward_credits: 120,
+            objectives: vec![MissionObjectiveView {
+                label: "Reach the marker".to_string(),
+                completed: false,
+                optional: false,
+                progress: Some((1, 3)),
+            }],
+            tracked_missions: vec![
+                MissionEntryView {
+                    title: "Synth Alpha".to_string(),
+                    level: 8,
+                    completed: false,
+                    tracked: true,
+                },
+                MissionEntryView {
+                    title: "Synth Beta".to_string(),
+                    level: 10,
+                    completed: false,
+                    tracked: false,
+                },
+                MissionEntryView {
+                    title: "Synth Gamma Done".to_string(),
+                    level: 4,
+                    completed: true,
+                    tracked: false,
+                },
+            ],
+            player_level: 8,
+            xp_percent: 45,
+        });
+
+        for _ in 0..8 {
+            if driver.tick(&mut player, &tabs, 1.0 / 30.0).unwrap() {
+                break;
+            }
+        }
+        assert!(driver.is_booted());
+        // Region divider + 2 active + Completed divider + 1 completed = 5 rows.
+        assert_eq!(driver.rows().len(), 5);
+        assert_eq!(driver.selected_mission().unwrap().name, "Synth Alpha");
+
+        // Driver `select_next()` moves to Synth Beta and `activate_selected_mission()` tracks it!
+        assert!(driver.select_next());
+        let activated = driver.activate_selected_mission();
+        assert_eq!(activated.as_deref(), Some("Synth Beta"));
+        assert!(driver.tick(&mut player, &tabs, 1.0 / 30.0).unwrap());
+        assert_eq!(
+            player.get_variable(handle, "rec_active_slot").unwrap(),
+            AsValue::Number(3.0),
+            "slot 1 = divider, slot 2 = Alpha, slot 3 = newly tracked Beta"
+        );
+        let preview = driver.selected_detail_preview().unwrap();
+        assert_eq!(preview.title, "Synth Beta");
+        assert_eq!(preview.difficulty_tag, "Tough");
+        assert!(preview.is_tracked);
+
+        // Moving to Completed row skips Completed divider cleanly, and activate returns None.
+        assert!(driver.select_next());
+        assert_eq!(driver.selected_mission().unwrap().name, "Synth Gamma Done");
+        assert_eq!(driver.activate_selected_mission(), None);
+
+        // `select_prev()` jumps back over the Completed divider to Synth Beta.
+        assert!(driver.select_prev());
+        assert_eq!(driver.selected_mission().unwrap().name, "Synth Beta");
+
+        // `toggle_filter_completed()` hides Completed divider and row (5 -> 3 rows).
+        assert!(driver.toggle_filter_completed());
+        assert!(driver.tick(&mut player, &tabs, 1.0 / 30.0).unwrap());
+        assert_eq!(driver.rows().len(), 3, "only Region divider + 2 active missions");
+
+        // Settle and verify 0 AVM1 calls while idle!
+        for _ in 0..usize::from(MISSIONS_SETTLE_FRAMES) + 3 {
+            let _ = driver.tick(&mut player, &tabs, 1.0 / 30.0).unwrap();
+        }
+        assert!(!driver.needs_settle_frames());
+        let settled_calls = driver.avm_calls_total();
+        for _ in 0..4 {
+            assert!(driver.sync_after_advance(&mut player, &tabs).unwrap());
+        }
+        assert_eq!(
+            driver.avm_calls_total(),
+            settled_calls,
+            "filtered missionlog must issue 0 AVM1 calls once settled"
+        );
     }
 }
