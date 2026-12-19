@@ -6685,16 +6685,19 @@ impl EarlyCampaignController {
                             actor.move_waypoints_uu.pop_front();
                             continue;
                         }
+                        let start_z = actor.feet_pos_uu[2];
+                        let horiz_ok = dz.abs() <= 480.0;
                         if dist <= NPC_ARRIVE_DIST_UU
-                            || (xy_dist <= NPC_ARRIVE_DIST_UU && dz.abs() <= 520.0)
+                            || (xy_dist <= NPC_ARRIVE_DIST_UU && horiz_ok)
                         {
                             // Preserve grounded Z when popping horizontally across a steep/elevated
-                            // move node (`180..520 uu`, matching `snap_story_actor_feet_z_with_recovery`)
-                            // so terrain snap and waypoint arrival never oscillate (UNVERIFIED).
-                            actor.feet_pos_uu = if dist <= NPC_ARRIVE_DIST_UU {
+                            // move node (`|dz| <= 480 uu`, matching `snap_story_actor_feet_z_with_recovery`)
+                            // so terrain snap and waypoint arrival never oscillate or escape probe bounds
+                            // (`[-140, +90]` / `[-480, +40]`; UNVERIFIED).
+                            actor.feet_pos_uu = if dz.abs() <= 40.0 {
                                 target
                             } else {
-                                [target[0], target[1], actor.feet_pos_uu[2]]
+                                [target[0], target[1], start_z]
                             };
                             actor.move_waypoints_uu.pop_front();
                             continue;
@@ -6704,32 +6707,36 @@ impl EarlyCampaignController {
                             moving = true;
                             break;
                         }
-                        // When a waypoint sits well above/below the snapped ground (`|dz| <= 520 uu`),
-                        // advance horizontally at full speed so ground-snapped actors never stall
-                        // fighting vertical delta against `sync_actor_grounded_z` (UNVERIFIED).
-                        let advance_dist = if xy_dist > 1e-6 && dz.abs() <= 520.0 {
-                            xy_dist
-                        } else {
-                            dist
-                        };
+                        // When a waypoint sits within the `480 uu` recovery probe bound, advance
+                        // horizontally at full speed and clamp single-step Z drift to `±40 uu`
+                        // (strictly inside `snap_story_actor_feet_z_with_recovery`'s `[-140, +90]`
+                        // primary probe window) so actors can never step above or below floor probes
+                        // (UNVERIFIED).
+                        let horiz_mode = xy_dist > 1e-6 && horiz_ok;
+                        let advance_dist = if horiz_mode { xy_dist } else { dist };
                         let step = remaining_step.min(advance_dist);
                         let frac = step / advance_dist;
+                        let dz_step = if horiz_mode {
+                            (dz * frac).clamp(-40.0, 40.0)
+                        } else {
+                            dz * frac
+                        };
                         actor.feet_pos_uu = [
                             (f64::from(actor.feet_pos_uu[0]) + dx * frac) as f32,
                             (f64::from(actor.feet_pos_uu[1]) + dy * frac) as f32,
-                            (f64::from(actor.feet_pos_uu[2]) + dz * frac) as f32,
+                            (f64::from(start_z) + dz_step) as f32,
                         ];
                         actor.yaw_rad = yaw_toward_f32(actor.feet_pos_uu, target, actor.yaw_rad);
                         remaining_step = (remaining_step - step).max(0.0);
                         let rem_xy = (xy_dist - xy_dist * frac).max(0.0);
                         let rem_3d = (dist - dist * frac).max(0.0);
                         if rem_3d <= NPC_ARRIVE_DIST_UU
-                            || (rem_xy <= NPC_ARRIVE_DIST_UU && dz.abs() <= 520.0)
+                            || (rem_xy <= NPC_ARRIVE_DIST_UU && horiz_ok)
                         {
-                            actor.feet_pos_uu = if rem_3d <= NPC_ARRIVE_DIST_UU {
+                            actor.feet_pos_uu = if !horiz_mode || dz.abs() <= 40.0 {
                                 target
                             } else {
-                                [target[0], target[1], actor.feet_pos_uu[2]]
+                                [target[0], target[1], start_z]
                             };
                             actor.move_waypoints_uu.pop_front();
                             moving = !actor.move_waypoints_uu.is_empty();
@@ -14893,28 +14900,47 @@ mod tests {
             LevelTravelPortalSet::default(),
         );
         ctrl.skip_opening_cinematic();
-        // Place Claptrap at (0, 0, 0) with a waypoint elevated +350 uu above the snapped floor
-        // (inside the 480 uu recovery probe bound, > old 180 uu Z-arrival cutoff).
+        // Model PlayWorld's exact `snap_story_actor_feet_z_with_recovery` probe bounds against a
+        // flat floor at `z = 0.0`: primary `[feet_z - 140, feet_z + 90]`, recovery `[feet_z - 480, feet_z + 40]`.
+        let snap_floor_z = |feet_z: f32| -> f32 {
+            let floor = 0.0_f32;
+            let in_primary = floor >= feet_z - 140.0 && floor <= feet_z + 90.0;
+            let in_recovery = floor >= feet_z - 480.0 && floor <= feet_z + 40.0;
+            if in_primary || in_recovery { floor } else { feet_z }
+        };
+        // Cover BOTH elevated (`+480 uu`) AND sunken (`-350 uu`) waypoints in sequence.
         if let Some(ct) = ctrl.actors.iter_mut().find(|a| a.id == "claptrap") {
             ct.feet_pos_uu = [0.0, 0.0, 0.0];
             ct.move_waypoints_uu.clear();
-            ct.move_waypoints_uu.push_back([120.0, 0.0, 350.0]);
-            ct.move_waypoints_uu.push_back([240.0, 0.0, 0.0]);
+            ct.move_waypoints_uu.push_back([120.0, 0.0, 480.0]);
+            ct.move_waypoints_uu.push_back([240.0, 0.0, -350.0]);
+            ct.move_waypoints_uu.push_back([360.0, 0.0, 0.0]);
         }
-        for _ in 0..40 {
-            let _ = ctrl.step(0.1, [120.0, 0.0, 0.0], 0.0, &mut doors);
-            // Simulate PlayWorld's per-frame ground-snap pulling feet Z back to floor 0.0.
-            let _ = ctrl.sync_actor_grounded_z("claptrap", 0.0);
+        for step_idx in 0..60 {
+            let ct_x = ctrl.actor_position("claptrap").unwrap()[0];
+            let _ = ctrl.step(0.1, [ct_x, 0.0, 0.0], 0.0, &mut doors);
+            // Assert grounded Z BEFORE `sync_actor_grounded_z` stays strictly inside primary probe bounds!
+            let z_before_snap = ctrl.actor_position("claptrap").unwrap()[2];
+            assert!(
+                z_before_snap.abs() <= 45.0,
+                "step {step_idx}: Claptrap Z drifted outside safe ±45 uu window before ground snap: z={z_before_snap:?}"
+            );
+            let snapped = snap_floor_z(z_before_snap);
+            assert!(
+                snapped.abs() <= 1e-3,
+                "step {step_idx}: probe-bounded snap missed floor z=0.0 from z_before_snap={z_before_snap:?}"
+            );
+            let _ = ctrl.sync_actor_grounded_z("claptrap", snapped);
         }
         let ct = ctrl.actors.iter().find(|a| a.id == "claptrap").unwrap();
         assert!(
             ct.move_waypoints_uu.is_empty(),
-            "Claptrap must pop elevated (+350 uu) waypoint without Z-snap oscillation; remaining={:?}",
+            "Claptrap must pop both +480 uu and -350 uu waypoints without Z-snap oscillation; remaining={:?}",
             ct.move_waypoints_uu
         );
         assert!(
-            ct.feet_pos_uu[0] >= 230.0 && ct.feet_pos_uu[2].abs() <= 15.0,
-            "Claptrap must pass elevated (+350 uu) waypoint and reach/pass grounded target; pos={:?}",
+            ct.feet_pos_uu[0] >= 350.0 && ct.feet_pos_uu[2].abs() <= 1e-3,
+            "Claptrap must reach/pass grounded target; pos={:?}",
             ct.feet_pos_uu
         );
     }

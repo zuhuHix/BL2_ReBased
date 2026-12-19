@@ -16,7 +16,7 @@ Live playtesting on `Glacial_P` and visual parity grading across `Glacial_P`, `S
 Adopt the cooked-package-driven fixes across `ow-assets` and `ow-host`:
 
 - **Parsing & collision**:
-  - Decode `WillowAIMoveNode.NextNodes` as `ArrayProperty<StructProperty:AIMoveNodeLink>` in `crates/ow-host/src/early_campaign.rs`, cap `PreviousNodes` shortcut links (`1,800 uu`), and preserve grounded `feet_pos_uu[2]` on horizontal arrival (`|dz| <= 520 uu`) matching the bounded `480 uu` recovery probe.
+  - Decode `WillowAIMoveNode.NextNodes` as `ArrayProperty<StructProperty:AIMoveNodeLink>` in `crates/ow-host/src/early_campaign.rs`, cap `PreviousNodes` shortcut links (`1,800 uu`), clamp single-step horizontal-mode Z drift to `±40 uu`, and preserve grounded `feet_pos_uu[2]` on horizontal arrival (`|dz| <= 480 uu`) matching the bounded `480 uu` recovery probe.
   - Default omitted `FiringModeDefinition.FireType` to `WeaponFireKind::LightBullet`, evaluate `WeaponProjectileSpeedMultiplier` + Launcher `WeaponRocketSpeed`, extract `PHYS_Falling` `GravityScaling`, light-bullet `Acceleration`, `ZoomWeaponAttributeEffects` (`WeaponAutomaticBurstCount`, `WeaponFireInterval`, `WeaponSpread`), `ReloadCompletePercent`, and standard `Tediore` reload throws (`UpwardVelocityBonus`, `bDisableRadiusDamageFalloff`) in `crates/ow-host/src/weapon_firing_data.rs`.
   - Add strictly-valid outer half-spaces (`d = max_v dot(n, v)`) for 4 horizontal 45° octant bevels and 3 per-vertex outward bisectors in `Brush::from_triangle` (`crates/ow-assets/src/movement/collide.rs`), eliminating rotated-doorway miter spikes without weakening penetration checks.
 - **Gameplay, viewmodels, 3D loot, HUD & rendering**:

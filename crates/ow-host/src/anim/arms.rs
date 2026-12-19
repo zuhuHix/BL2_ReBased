@@ -4311,20 +4311,25 @@ mod phaselock_arms_tests {
     fn intro_camera_delta_relative_to_standing_end_pose_approaches_zero_at_clip_end() {
         let id = [0.0f32, 0.0, 0.0, 1.0];
         // Unarmed idle has a static -30 deg pitch bias (simulating the bias seen when referencing unarmed_idle!).
-        let half_neg30 = (-15.0_f32).to_radians();
+        let half_neg30 = (-15.0_f64).to_radians();
         let biased_idle_rot = [
             0.0,
-            ow_core::num::sin_f32(half_neg30),
+            ow_core::num::sin_f64(half_neg30) as f32,
             0.0,
-            ow_core::num::cos_f32(half_neg30),
+            ow_core::num::cos_f64(half_neg30) as f32,
         ];
         let end_pos = [9.4f32, -2.1, -0.4];
         let start_pos = [3.4f32, -26.1, -125.4];
         // Standing end pose has identity rotation; start pose has +30 deg pitch / +20 deg yaw / -10 deg roll.
         let q_axis = |axis: [f32; 3], deg: f32| -> [f32; 4] {
-            let h = (deg * 0.5).to_radians();
-            let s = ow_core::num::sin_f32(h);
-            [axis[0] * s, axis[1] * s, axis[2] * s, ow_core::num::cos_f32(h)]
+            let h = f64::from(deg * 0.5).to_radians();
+            let s = ow_core::num::sin_f64(h) as f32;
+            [
+                axis[0] * s,
+                axis[1] * s,
+                axis[2] * s,
+                ow_core::num::cos_f64(h) as f32,
+            ]
         };
         let q_mul_f32 = |a: [f32; 4], b: [f32; 4]| -> [f32; 4] {
             [
@@ -4367,9 +4372,9 @@ mod phaselock_arms_tests {
                         start_rot[2] * (1.0 - u),
                         dot * (1.0 - u) + u,
                     ];
-                    let len = ow_core::num::sqrt_f32(
+                    let len = ow_core::num::sqrt_f64(f64::from(
                         raw[0] * raw[0] + raw[1] * raw[1] + raw[2] * raw[2] + raw[3] * raw[3],
-                    );
+                    )) as f32;
                     [raw[0] / len, raw[1] / len, raw[2] / len, raw[3] / len]
                 };
                 BoneTransform::new(rot, pos)
