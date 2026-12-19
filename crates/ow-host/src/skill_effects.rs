@@ -1,8 +1,9 @@
 //! Owner: lane SM2-SKILLS-LIVE-AND-POLISH (`lane/sm2-live-maya-skill-effects-and-card-polish`);
 //! extended by lane WC3-VAULT-HUNTER-PROFILES-AND-CLASS-MODIFIERS
 //! (`lane/wc3-vault-hunter-profiles-and-class-modifiers`), lane PHASE-C1
-//! (`lane/phase-c1-six-vh-action-skills`), and lane W1-MAYA-SKILLS
-//! (`lane/w1-maya-skills-3-tree-parity`).
+//! (`lane/phase-c1-six-vh-action-skills`), lane W1-MAYA-SKILLS
+//! (`lane/w1-maya-skills-3-tree-parity`), and lane WB-2
+//! (`lane/wb-2-phaselock-skills-crit-multipliers`).
 //! Data-driven live skill effect modifiers, multi-class [`VaultHunterCombatProfile`] baselines, and
 //! deterministic 6-Vault-Hunter [`ActionSkillRuntime`] state machines for `ow-host --play`, computed
 //! dynamically at runtime from [`MayaSkillTreeState`] / extracted skill tree stat descriptions
@@ -33,8 +34,13 @@
 //!   across classes), all 6 Vault Hunter [`ActionSkillRuntime`] state-machine timings/ranges/damages/events
 //!   (Phaselock whiff refund, Sabre Turret fire cadence & early recall refund, Gunzerking buffs/regen/DR,
 //!   Decepti0n cloak ambush scaling & shock blast, Deathtrap chase/attack & Anarchy stack hooks, Buzz Axe
-//!   Rampage melee scaling/DR/kill heal), [`GenericSkillBonusSummary`] percentage folding, and `MIN_*`/`MAX_*`
-//!   host guardrails remain **UNVERIFIED** in the running game.
+//!   Rampage melee scaling/DR/kill heal), [`GenericSkillBonusSummary`] percentage folding, `MIN_*`/`MAX_*`
+//!   host guardrails, unliftable-boss Phaselock direct-damage & shorter-cooldown fallback, unified
+//!   `Converge`/`Helios`/`Ruin`/`Cloud Kill`/`Sweet Release` event evaluators, BL2 Normal/TVHM/UVHM
+//!   elemental × surface × Slag × Type A/B critical-hit multiplier tables & shield-overflow splitter
+//!   (except NVHM Flesh Fire `1.5x` & Corrosive `0.9x` noted in `WEAPON_PROJECTILES.md:102`, base `2.0x`
+//!   crit multiplier in `NATIVE_COMBAT_GROUNDWORK.md` section 3.4, and `Mind's Eye` linear grade scaling),
+//!   and deterministic melee lunge / knockback helpers remain **UNVERIFIED** in the running game.
 
 use std::collections::BTreeSet;
 
@@ -44,10 +50,12 @@ use ow_core::num::{atan2_f64, cos_f64, pow_f64, sin_f64, sqrt_f64};
 
 use crate::inventory_movie::status_tabs::MayaSkillTreeState;
 use crate::pause_movie::VaultHunterClass;
+use crate::projectiles::TargetSurface;
 use crate::weapon::WeaponSkillModifiers;
+use crate::weapon_firing_data::DamageElement;
 
 /// Clean-room verification record cited by this module.
-pub const RECORD: &str = "crates/ow-skills/src/phaselock.rs; docs/verification/NATIVE_ATTRIBUTES.md; docs/verification/NATIVE_PROGRESSION.md; docs/verification/NATIVE_SKILL_BEHAVIOURS.md; docs/verification/NATIVE_SKILL_EFFECTS_AND_CONSTRAINTS.md; docs/verification/PHASELOCK_STOCK_DATA.md; lane SM2-SKILLS-LIVE-AND-POLISH; lane WC3-VAULT-HUNTER-PROFILES-AND-CLASS-MODIFIERS; lane PHASE-C1; lane W1-MAYA-SKILLS";
+pub const RECORD: &str = "crates/ow-skills/src/phaselock.rs; docs/verification/NATIVE_ATTRIBUTES.md; docs/verification/NATIVE_COMBAT_GROUNDWORK.md; docs/verification/NATIVE_DAMAGE_DEATH.md; docs/verification/NATIVE_PROGRESSION.md; docs/verification/NATIVE_SKILL_BEHAVIOURS.md; docs/verification/NATIVE_SKILL_EFFECTS_AND_CONSTRAINTS.md; docs/verification/PHASELOCK_STOCK_DATA.md; docs/verification/WEAPON_PROJECTILES.md; lane SM2-SKILLS-LIVE-AND-POLISH; lane WC3-VAULT-HUNTER-PROFILES-AND-CLASS-MODIFIERS; lane PHASE-C1; lane W1-MAYA-SKILLS; lane WB-2";
 
 /// Safe lower/upper bounds for sanitized skill multipliers (**UNVERIFIED** host guardrails).
 const MIN_STAT_MULTIPLIER: f32 = 0.1;
@@ -323,6 +331,18 @@ pub enum MayaElement {
     Shock,
     Corrosive,
     Fire,
+}
+
+impl MayaElement {
+    /// Converts this Maya skill element channel to the host-wide [`DamageElement`].
+    pub const fn to_damage_element(self) -> DamageElement {
+        match self {
+            Self::Slag => DamageElement::Slag,
+            Self::Shock => DamageElement::Shock,
+            Self::Corrosive => DamageElement::Corrosive,
+            Self::Fire => DamageElement::Fire,
+        }
+    }
 }
 
 /// Canonical identifier for all 30 skills across Maya's Motion (10), Harmony (10), and Cataclysm (10) trees.
@@ -3663,6 +3683,129 @@ impl ActionSkillRuntime {
         events
     }
 
+    /// Activates Maya's Phaselock against classified enemies (`StandardLiftable` vs `UnliftableBoss`;
+    /// `UNVERIFIED` host stand-in, lane WB-2).
+    ///
+    /// - Standard enemies (Bandits, Bullymongs, Monglets, Skags, Loaders) enter [`ActionSkillPhase::Active`]
+    ///   for full `5.0 s + Suspension` (+ `Thoughtlock`) duration with `Wreck`/`Chain Reaction`/`Elated`
+    ///   active and `Converge`/`Helios`/`Ruin` queued.
+    /// - Unliftable bosses (e.g., Knuckle Dragger, Captain Flynt, Boom Bewm) receive BL2's instant direct
+    ///   Phaselock burst damage, trigger `Converge`/`Helios`/`Ruin` immediately, and transition straight into
+    ///   [`ActionSkillPhase::Cooldown`] with a shorter cooldown (`PHASELOCK_BOSS_COOLDOWN_SCALE`; `UNVERIFIED`).
+    /// - When no alive enemy is in `PHASELOCK_RANGE_UU`, enters the `3.0 s` whiff cooldown and returns `None`.
+    pub fn activate_phaselock_classified(
+        &mut self,
+        player_pos: [f32; 3],
+        enemies: &[PhaselockEnemySample],
+        maya_mods: Option<&LiveMayaSkillModifiers>,
+    ) -> Option<PhaselockCastPlan> {
+        if self.phase != ActionSkillPhase::Ready
+            || self.profile.archetype != ActionSkillArchetype::Phaselock
+        {
+            return None;
+        }
+        if let Some(m) = maya_mods {
+            self.set_maya_modifiers(*m);
+        }
+
+        let pos = sanitize_pos(player_pos);
+        let mods = self.cached_maya_mods;
+        let full_cooldown = mods.phaselock_cooldown(self.profile.base_action_cooldown_sec);
+
+        let mut best: Option<(PhaselockEnemySample, f32)> = None;
+        for &enemy in enemies {
+            if !enemy.alive || !is_finite_pos(enemy.position) {
+                continue;
+            }
+            let dist = distance_3d(pos, enemy.position);
+            if !dist.is_finite() || dist > crate::loadout::PHASELOCK_RANGE_UU {
+                continue;
+            }
+            let replace = match best {
+                None => true,
+                Some((prev, best_dist)) => {
+                    dist < best_dist || (dist == best_dist && enemy.id < prev.id)
+                }
+            };
+            if replace {
+                best = Some((enemy, dist));
+            }
+        }
+
+        let Some((target, _)) = best else {
+            let whiff_cd = PHASELOCK_WHIFF_COOLDOWN_SEC.min(full_cooldown);
+            self.phase = ActionSkillPhase::Cooldown;
+            self.active_duration_sec = mods.phaselock_duration(self.profile.base_action_duration_sec);
+            self.active_remaining_sec = 0.0;
+            self.cooldown_duration_sec = full_cooldown;
+            self.cooldown_remaining_sec = whiff_cd;
+            self.phaselock_target_id = None;
+            self.phaselock_initial_burst_emitted = false;
+            self.phaselock_charmed = false;
+            return None;
+        };
+
+        let plan = eval_phaselock_cast(
+            &mods,
+            target,
+            self.player_level,
+            self.profile.base_action_duration_sec,
+            self.profile.base_action_cooldown_sec,
+            enemies,
+        );
+
+        if plan.is_active_hold() {
+            self.phase = ActionSkillPhase::Active;
+            self.active_duration_sec = plan.hold_duration_sec;
+            self.active_remaining_sec = plan.hold_duration_sec;
+            self.cooldown_duration_sec = plan.cooldown_sec;
+            self.cooldown_remaining_sec = 0.0;
+            self.phaselock_target_id = Some(plan.target_id);
+            self.phaselock_initial_burst_emitted = true;
+            self.phaselock_charmed = plan.charms_target;
+            if plan.charms_target {
+                self.pending_maya_events
+                    .push(MayaCombatEvent::ThoughtlockCharmStarted {
+                        target_id: plan.target_id,
+                        threat_priority_bonus: THOUGHTLOCK_THREAT_PRIORITY_ADD,
+                    });
+            }
+        } else {
+            // Unliftable boss fallback: instant burst + immediate Converge/Helios/Ruin + shorter cooldown (UNVERIFIED).
+            self.phase = ActionSkillPhase::Cooldown;
+            self.active_duration_sec = mods.phaselock_duration(self.profile.base_action_duration_sec);
+            self.active_remaining_sec = 0.0;
+            self.cooldown_duration_sec = full_cooldown;
+            self.cooldown_remaining_sec = plan.cooldown_sec;
+            self.phaselock_target_id = None;
+            self.phaselock_initial_burst_emitted = false;
+            self.phaselock_charmed = false;
+        }
+
+        if let Some(conv) = mods.converge_singularity_payload(self.player_level) {
+            self.pending_maya_events
+                .push(MayaCombatEvent::ConvergeSingularity {
+                    target_id: plan.target_id,
+                    payload: conv,
+                });
+        }
+        if let Some(helios) = mods.helios_nova_payload(self.player_level) {
+            self.pending_maya_events.push(MayaCombatEvent::HeliosFireNova {
+                target_id: plan.target_id,
+                payload: helios,
+            });
+        }
+        if let Some(ruin) = mods.ruin_payload(self.player_level) {
+            self.pending_maya_events
+                .push(MayaCombatEvent::RuinElementalCombo {
+                    target_id: plan.target_id,
+                    payload: ruin,
+                });
+        }
+
+        Some(plan)
+    }
+
     /// Triggers Maya's Cloud Kill corrosive acid zone on a gun hit when `mods.cloud_kill_rank > 0`
     /// and the `7.0 s` Cloud Kill cooldown is ready (`UNVERIFIED` host stand-in).
     pub fn trigger_cloud_kill(
@@ -4239,6 +4382,1284 @@ fn find_nearest_alive_enemy(
     best
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Wave B Lane WB-2: Complete Maya Phaselock Skill Pipeline (Boss Direct-Damage Fallback & Event Evaluators),
+// Authoritative BL2 Elemental / Shield / Armor / Slag / Crit Multipliers & Shield-Overflow Splitter,
+// and Deterministic Melee Lunge & Knockback Helpers (ALL UNVERIFIED unless noted)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Base level-1 instant direct Phaselock burst damage dealt to unliftable bosses (`10 * 20.0 = 200.0`,
+/// mirroring `10 * PlayerMeleeDamage` in `NATIVE_SKILL_BEHAVIOURS.md` section 1.8 scaled by `1.13^(level - 1)`;
+/// `UNVERIFIED` host stand-in).
+pub const PHASELOCK_BOSS_BASE_DAMAGE_LV1: f32 = 200.0;
+/// Shorter cooldown multiplier applied when Phaselock strikes an unliftable boss (`0.50x` of the full
+/// Quicken-adjusted cooldown, starting immediately with no lift hold; `UNVERIFIED` host stand-in).
+pub const PHASELOCK_BOSS_COOLDOWN_SCALE: f32 = 0.50;
+/// Standard Phaselock vertical lift offset above a lifted enemy's ground position, uu (`UNVERIFIED` host stand-in).
+pub const PHASELOCK_LIFT_HEIGHT_UU: f32 = 120.0;
+/// Level-1 base Converge shockwave damage (`8.0 * 1.16 = 9.28`, scaled by `1.13^(level - 1)`; `UNVERIFIED`).
+pub const CONVERGE_BASE_DAMAGE_LV1: f32 = 9.28;
+/// Base inward pull speed for `Converge` singularity vectors, uu/s (`UNVERIFIED` host stand-in).
+pub const CONVERGE_BASE_PULL_SPEED_UU_S: f32 = 900.0;
+/// Hard speed cap for `Converge` inward pull vectors, uu/s (`UNVERIFIED` host guardrail).
+pub const CONVERGE_MAX_PULL_SPEED_UU_S: f32 = 1_200.0;
+/// Upward un-grounding lift added to `Converge` pull vectors on liftable targets, uu/s (`UNVERIFIED`).
+pub const CONVERGE_PULL_UPLIFT_UU_S: f32 = 120.0;
+/// Level-1 base Ruin per-element burst damage scaled by `1.13^(level - 1)` (`UNVERIFIED` host stand-in).
+pub const RUIN_BASE_PULSE_DAMAGE_LV1: f32 = 32.0;
+/// Level-1 base Ruin elemental status DPS scaled by `1.13^(level - 1)` (`UNVERIFIED` host stand-in).
+pub const RUIN_BASE_STATUS_DPS_LV1: f32 = 12.0;
+/// Default elemental status durations (seconds) emitted by Phaselock/Cataclysm evaluators (`UNVERIFIED`,
+/// except Slag `8.0 s` observed in `WEAPON_PROJECTILES.md` section 4).
+pub const PHASELOCK_FIRE_STATUS_DURATION_SEC: f32 = 5.0;
+pub const PHASELOCK_SHOCK_STATUS_DURATION_SEC: f32 = 2.0;
+pub const PHASELOCK_CORROSIVE_STATUS_DURATION_SEC: f32 = 8.0;
+pub const PHASELOCK_SLAG_STATUS_DURATION_SEC: f32 = 8.0;
+
+/// Default melee lunge acquisition range, uu (`~200 uu` BL2 melee lunge feel; `UNVERIFIED` host stand-in).
+pub const MELEE_LUNGE_DEFAULT_RANGE_UU: f32 = 200.0;
+/// Minimum standoff distance left between player and target during a melee lunge, uu (`UNVERIFIED`).
+pub const MELEE_LUNGE_MIN_STANDOFF_UU: f32 = 72.0;
+/// Maximum forward displacement of a single melee lunge dash, uu (`UNVERIFIED` host guardrail).
+pub const MELEE_LUNGE_MAX_STEP_UU: f32 = 160.0;
+/// Minimum look-direction dot product (`cos(45 deg)`) required to snap a melee lunge onto a target (`UNVERIFIED`).
+pub const MELEE_LUNGE_CONE_MIN_DOT: f32 = 0.707_106_77;
+/// Maximum vertical height delta allowed for a grounded melee lunge target, uu (`UNVERIFIED`).
+pub const MELEE_LUNGE_MAX_VERTICAL_DELTA_UU: f32 = 140.0;
+/// Duration over which a melee lunge dash executes inside the `0.30 s` melee windup, seconds (`UNVERIFIED`).
+pub const MELEE_LUNGE_DURATION_SEC: f32 = 0.14;
+/// Hard 3D speed cap for [`compute_knockback_velocity`], uu/s (`UNVERIFIED` host guardrail).
+pub const MAX_KNOCKBACK_SPEED_UU_S: f32 = 1_400.0;
+/// Hard vertical lift cap for [`compute_knockback_velocity`], uu/s (`UNVERIFIED` host guardrail).
+pub const MAX_KNOCKBACK_UPLIFT_UU_S: f32 = 600.0;
+
+/// Whether a Phaselock target can be lifted/suspended in midair or triggers BL2's unliftable boss
+/// instant-damage fallback (`NATIVE_SKILL_BEHAVIOURS.md` section 1.8; `UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum PhaselockTargetKind {
+    /// Standard enemy (Bandits, Psychos, Marauders, Bullymongs, Monglets, Skags, Loaders):
+    /// receives full Phaselock lift/freeze duration (`5.0 s + Suspension` bonus, or Thoughtlock charm).
+    #[default]
+    StandardLiftable,
+    /// Unliftable boss or heavy target (e.g., Knuckle Dragger, Boom Bewm, Captain Flynt):
+    /// takes instant direct Phaselock burst damage, triggers `Converge`/`Helios`/`Ruin` immediately,
+    /// and starts a shorter cooldown (`UNVERIFIED`).
+    UnliftableBoss,
+}
+
+/// Classifies an enemy target for Maya's Phaselock lift vs unliftable boss fallback using either
+/// an explicit `is_boss` flag or canonical enemy archetype/path hint (`UNVERIFIED` host heuristic).
+pub fn classify_phaselock_target(is_boss: bool, actor_hint: &str) -> PhaselockTargetKind {
+    if is_boss {
+        return PhaselockTargetKind::UnliftableBoss;
+    }
+    let lower = actor_hint.trim().to_ascii_lowercase();
+    let compact = strip_separators(&lower);
+    if compact.contains("knuckledragger")
+        || compact.contains("captainflynt")
+        || compact.contains("boombewm")
+        || compact.contains("popdefboom")
+        || compact.contains("bossflynt")
+        || compact.contains("flyntboss")
+        || compact.contains("primalbeastboss")
+        || compact.contains("constructor")
+        || compact.contains("terramorphous")
+        || compact.contains("bnk3r")
+        || compact.contains("thewarrior")
+        || lower.contains("boss_")
+        || lower.contains("_boss")
+        || lower == "flynt"
+        || lower == "boom"
+        || lower == "bewm"
+    {
+        PhaselockTargetKind::UnliftableBoss
+    } else {
+        PhaselockTargetKind::StandardLiftable
+    }
+}
+
+/// Lightweight enemy snapshot consumed by Maya's unified Phaselock pipeline and radial skill
+/// evaluators (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PhaselockEnemySample {
+    pub id: u32,
+    pub position: [f32; 3],
+    pub alive: bool,
+    pub target_kind: PhaselockTargetKind,
+}
+
+impl PhaselockEnemySample {
+    pub const fn new(
+        id: u32,
+        position: [f32; 3],
+        alive: bool,
+        target_kind: PhaselockTargetKind,
+    ) -> Self {
+        Self {
+            id,
+            position,
+            alive,
+            target_kind,
+        }
+    }
+}
+
+/// One elemental burst + status application emitted by Maya's `Helios`, `Ruin`, or `Cloud Kill`
+/// evaluators (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PhaselockElementalApplication {
+    pub element: DamageElement,
+    pub burst_damage: f32,
+    pub status_dps: f32,
+    pub status_duration_sec: f32,
+    /// Status application probability in `0.0..=1.0` (`1.0` for guaranteed Helios/Ruin procs).
+    pub status_chance: f32,
+    /// Delay after cast in seconds (`0.0` for immediate boss fallback / Cloud Kill ticks).
+    pub delay_sec: f32,
+}
+
+/// Per-target singularity pull vector and radial damage produced by [`eval_converge_pull`] (`UNVERIFIED`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ConvergeTargetPull {
+    pub target_id: u32,
+    pub distance_uu: f32,
+    /// Bounded inward pull velocity `[vx, vy, vz]` in uu/s (`[0.0; 3]` for unliftable boss neighbors).
+    pub pull_velocity_uu_s: [f32; 3],
+    /// Bounded radial singularity shockwave damage scaled by `1.13^(level - 1)` and rank.
+    pub damage: f32,
+}
+
+/// Complete `Converge` singularity evaluation result (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConvergePullEvent {
+    pub center: [f32; 3],
+    pub radius_uu: f32,
+    pub delay_sec: f32,
+    pub with_thoughtlock: bool,
+    pub pulls: Vec<ConvergeTargetPull>,
+}
+
+/// One affected target inside a radial Cataclysm burst (`Helios`, `Ruin`, `Cloud Kill`; `UNVERIFIED`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RadialSkillHit {
+    pub target_id: u32,
+    pub distance_uu: f32,
+    /// Falloff multiplier in `0.0..=1.0` (`1.0` for Cataclysm no-falloff bursts).
+    pub falloff_scale: f32,
+}
+
+/// Unified radial burst payload emitted by [`eval_helios_burst`], [`eval_ruin_burst`], and
+/// [`eval_cloud_kill_tick`] (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RadialSkillBurstEvent {
+    pub center: [f32; 3],
+    pub radius_uu: f32,
+    pub delay_sec: f32,
+    pub applications: Vec<PhaselockElementalApplication>,
+    pub hits: Vec<RadialSkillHit>,
+}
+
+/// Unified `Sweet Release` healing-orb spawn event emitted when a Phaselocked enemy dies (`UNVERIFIED`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SweetReleaseEvent {
+    pub origin: [f32; 3],
+    pub target: [f32; 3],
+    pub orb_count: u8,
+    pub heal_per_orb: f32,
+    pub total_heal: f32,
+    pub orb_speed_uu_s: f32,
+    pub lifespan_sec: f32,
+    pub search_radius_uu: f32,
+}
+
+/// Complete unified Phaselock cast outcome covering standard enemy lift/freeze (`5.0 s + Suspension`),
+/// unliftable boss instant direct-damage fallback + shorter cooldown, `Wreck`/`Chain Reaction`/`Elated`
+/// gating, and `Converge`/`Helios`/`Ruin` radial bursts (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PhaselockCastPlan {
+    pub target_id: u32,
+    pub target_kind: PhaselockTargetKind,
+    /// True when a standard target is physically lifted & frozen in the orb.
+    pub lifts_target: bool,
+    /// True when `Thoughtlock` charms a standard target instead of lifting it (`false` on bosses).
+    pub charms_target: bool,
+    /// World-space Phaselock orb center (lifted `+120 uu` in Z for lifted standard targets, target
+    /// center for Thoughtlock charm or unliftable boss instant burst).
+    pub orb_position: [f32; 3],
+    /// Active lift/charm hold duration in seconds (`5.0 s + Suspension` for standard targets; `0.0` for bosses).
+    pub hold_duration_sec: f32,
+    /// Cooldown duration in seconds (Quicken-adjusted full cooldown for liftable enemies; shorter
+    /// `PHASELOCK_BOSS_COOLDOWN_SCALE * full_cooldown` for unliftable bosses).
+    pub cooldown_sec: f32,
+    /// Fraction of full cooldown refunded (`0.0` for standard lift; `~0.50` for unliftable boss fallback).
+    pub refunded_cooldown_frac: f32,
+    /// Instant direct Phaselock burst damage dealt to `target_id` (`0.0` for liftable enemies;
+    /// `PHASELOCK_BOSS_BASE_DAMAGE_LV1 * 1.13^(level - 1)` for unliftable bosses).
+    pub direct_burst_damage: f32,
+    /// Active `Wreck` `(gun_damage_bonus, fire_rate_bonus)` while Phaselock holds a target.
+    pub wreck_bonuses: (f32, f32),
+    /// Active `Chain Reaction` ricochet probability while Phaselock holds a target.
+    pub chain_reaction_chance: f32,
+    /// Active `Elated` max-health regeneration fraction/sec while Phaselock holds a target.
+    pub elated_health_regen_pct: f32,
+    /// `Converge` singularity pull & radial shockwave (`None` if untrained).
+    pub converge: Option<ConvergePullEvent>,
+    /// `Helios` incendiary nova (`None` if untrained).
+    pub helios: Option<RadialSkillBurstEvent>,
+    /// `Ruin` Slag / Shock / Corrosive burst (`None` if untrained; Fire stays in `self.helios` so
+    /// callers iterating both never double-apply Helios damage).
+    pub ruin: Option<RadialSkillBurstEvent>,
+}
+
+impl PhaselockCastPlan {
+    /// True when Phaselock holds or charms the target for `hold_duration_sec > 0.0`.
+    pub const fn is_active_hold(&self) -> bool {
+        self.lifts_target || self.charms_target
+    }
+
+    /// Returns all combined elemental applications across `Helios` (`Fire`) and `Ruin` (`Slag`,
+    /// `Shock`, `Corrosive`) in deterministic order with no duplicate Fire channel.
+    pub fn all_elemental_applications(&self) -> Vec<PhaselockElementalApplication> {
+        let mut out = Vec::new();
+        if let Some(helios) = self.helios.as_ref() {
+            out.extend(helios.applications.iter().copied());
+        }
+        if let Some(ruin) = self.ruin.as_ref() {
+            out.extend(ruin.applications.iter().copied());
+        }
+        out
+    }
+}
+
+/// Level-scaled instant direct Phaselock burst damage dealt to an unliftable boss
+/// (`PHASELOCK_BOSS_BASE_DAMAGE_LV1 * 1.13^(level - 1)`; `UNVERIFIED` host stand-in).
+pub fn phaselock_boss_direct_damage(player_level: u8) -> f32 {
+    level_scaled_skill_damage(PHASELOCK_BOSS_BASE_DAMAGE_LV1, player_level)
+}
+
+/// Shorter cooldown duration started immediately when Phaselock strikes an unliftable boss
+/// (`PHASELOCK_BOSS_COOLDOWN_SCALE * mods.phaselock_cooldown(base_cooldown_sec)`; `UNVERIFIED`).
+pub fn phaselock_boss_cooldown(mods: &LiveMayaSkillModifiers, base_cooldown_sec: f32) -> f32 {
+    let full = mods.phaselock_cooldown(base_cooldown_sec);
+    let scaled = full * PHASELOCK_BOSS_COOLDOWN_SCALE;
+    if scaled.is_finite() {
+        scaled.clamp(MIN_PHASELOCK_COOLDOWN_SEC.min(full), full)
+    } else {
+        full
+    }
+}
+
+/// Evaluates Maya's `Converge` singularity pull vectors and bounded radial damage around `center`
+/// (`UNVERIFIED` host stand-in).
+///
+/// Damage scales smoothly by `1.13^(player_level - 1)` and effective skill rank (`1.0x` at rank 1,
+/// `+0.25x` per additional rank). Unliftable boss neighbors take radial damage with `[0.0; 3]` pull
+/// displacement so bosses are never yanked off their arenas.
+pub fn eval_converge_pull(
+    mods: &LiveMayaSkillModifiers,
+    primary_target_id: Option<u32>,
+    center: [f32; 3],
+    player_level: u8,
+    enemies: &[PhaselockEnemySample],
+    immediate: bool,
+) -> Option<ConvergePullEvent> {
+    let rank = mods.effective_rank(MayaSkillId::Converge);
+    if rank == 0 || !is_finite_pos(center) {
+        return None;
+    }
+    let radius_uu = CONVERGE_PULL_RADIUS_UU;
+    let rank_scale = 1.0 + 0.25 * f32::from(rank.saturating_sub(1));
+    let damage = (level_scaled_skill_damage(CONVERGE_BASE_DAMAGE_LV1, player_level) * rank_scale)
+        .clamp(0.0, MAX_ACTION_SKILL_DAMAGE);
+    let mut pulls = Vec::new();
+    for &enemy in enemies {
+        if !enemy.alive || Some(enemy.id) == primary_target_id || !is_finite_pos(enemy.position) {
+            continue;
+        }
+        let dist = distance_3d(enemy.position, center);
+        if !dist.is_finite() || dist > radius_uu {
+            continue;
+        }
+        let pull_velocity_uu_s = if enemy.target_kind == PhaselockTargetKind::UnliftableBoss || dist <= 1e-3 {
+            [0.0, 0.0, 0.0]
+        } else {
+            let dx = f64::from(center[0]) - f64::from(enemy.position[0]);
+            let dy = f64::from(center[1]) - f64::from(enemy.position[1]);
+            let dz = f64::from(center[2]) - f64::from(enemy.position[2]);
+            let d = sqrt_f64(dx * dx + dy * dy + dz * dz);
+            if !d.is_finite() || d <= 1e-6 {
+                [0.0, 0.0, 0.0]
+            } else {
+                let proximity = (1.0 - f64::from(dist / radius_uu)).clamp(0.0, 1.0);
+                let speed = f64::from(CONVERGE_BASE_PULL_SPEED_UU_S) * (0.45 + 0.55 * proximity);
+                let mut vx = (dx / d) * speed;
+                let mut vy = (dy / d) * speed;
+                let mut vz = (dz / d) * speed + f64::from(CONVERGE_PULL_UPLIFT_UU_S);
+                let total = sqrt_f64(vx * vx + vy * vy + vz * vz);
+                let cap = f64::from(CONVERGE_MAX_PULL_SPEED_UU_S);
+                if total.is_finite() && total > cap {
+                    let s = cap / total;
+                    vx *= s;
+                    vy *= s;
+                    vz *= s;
+                }
+                if vx.is_finite() && vy.is_finite() && vz.is_finite() {
+                    [vx as f32, vy as f32, vz as f32]
+                } else {
+                    [0.0, 0.0, 0.0]
+                }
+            }
+        };
+        pulls.push(ConvergeTargetPull {
+            target_id: enemy.id,
+            distance_uu: dist,
+            pull_velocity_uu_s,
+            damage,
+        });
+    }
+    pulls.sort_by(|a, b| {
+        a.distance_uu
+            .total_cmp(&b.distance_uu)
+            .then_with(|| a.target_id.cmp(&b.target_id))
+    });
+    Some(ConvergePullEvent {
+        center,
+        radius_uu,
+        delay_sec: if immediate { 0.0 } else { CONVERGE_DELAY_SEC },
+        with_thoughtlock: mods.thoughtlock_active(),
+        pulls,
+    })
+}
+
+fn collect_radial_hits(
+    center: [f32; 3],
+    radius_uu: f32,
+    enemies: &[PhaselockEnemySample],
+) -> Vec<RadialSkillHit> {
+    let mut hits = Vec::new();
+    for &enemy in enemies {
+        if !enemy.alive || !is_finite_pos(enemy.position) {
+            continue;
+        }
+        let dist = distance_3d(center, enemy.position);
+        if !dist.is_finite() || dist > radius_uu {
+            continue;
+        }
+        hits.push(RadialSkillHit {
+            target_id: enemy.id,
+            distance_uu: dist,
+            falloff_scale: 1.0,
+        });
+    }
+    hits.sort_by(|a, b| {
+        a.distance_uu
+            .total_cmp(&b.distance_uu)
+            .then_with(|| a.target_id.cmp(&b.target_id))
+    });
+    hits
+}
+
+/// Evaluates Maya's `Helios` fiery nova radial burst and guaranteed Burn status application scaled
+/// smoothly by `1.13^(player_level - 1)` and Helios rank (`0..=5`; `UNVERIFIED` host stand-in).
+pub fn eval_helios_burst(
+    mods: &LiveMayaSkillModifiers,
+    center: [f32; 3],
+    player_level: u8,
+    enemies: &[PhaselockEnemySample],
+    immediate: bool,
+) -> Option<RadialSkillBurstEvent> {
+    let rank = mods.effective_rank(MayaSkillId::Helios);
+    if rank == 0 || !is_finite_pos(center) {
+        return None;
+    }
+    let delay_sec = if immediate { 0.0 } else { HELIOS_DELAY_SEC };
+    let burst_damage = (level_scaled_skill_damage(HELIOS_BASE_BURST_DAMAGE, player_level)
+        * f32::from(rank))
+    .clamp(0.0, MAX_ACTION_SKILL_DAMAGE);
+    let status_dps = (burst_damage * 0.35).clamp(0.0, MAX_ACTION_SKILL_DAMAGE);
+    Some(RadialSkillBurstEvent {
+        center,
+        radius_uu: HELIOS_RADIUS_UU,
+        delay_sec,
+        applications: vec![PhaselockElementalApplication {
+            element: DamageElement::Fire,
+            burst_damage,
+            status_dps,
+            status_duration_sec: PHASELOCK_FIRE_STATUS_DURATION_SEC,
+            status_chance: 1.0,
+            delay_sec,
+        }],
+        hits: collect_radial_hits(center, HELIOS_RADIUS_UU, enemies),
+    })
+}
+
+fn eval_ruin_burst_inner(
+    mods: &LiveMayaSkillModifiers,
+    center: [f32; 3],
+    player_level: u8,
+    enemies: &[PhaselockEnemySample],
+    immediate: bool,
+    include_companion_helios_fire: bool,
+) -> Option<RadialSkillBurstEvent> {
+    let rank = mods.effective_rank(MayaSkillId::Ruin);
+    if rank == 0 || !is_finite_pos(center) {
+        return None;
+    }
+    let rank_scale = 1.0 + 0.25 * f32::from(rank.saturating_sub(1));
+    let pulse_damage = (level_scaled_skill_damage(RUIN_BASE_PULSE_DAMAGE_LV1, player_level)
+        * rank_scale)
+    .clamp(0.0, MAX_ACTION_SKILL_DAMAGE);
+    let status_dps = (level_scaled_skill_damage(RUIN_BASE_STATUS_DPS_LV1, player_level)
+        * rank_scale)
+    .clamp(0.0, MAX_ACTION_SKILL_DAMAGE);
+
+    let mut applications = Vec::with_capacity(4);
+    if include_companion_helios_fire {
+        let helios_rank = mods.effective_rank(MayaSkillId::Helios);
+        if helios_rank > 0 {
+            let fire_dmg = (level_scaled_skill_damage(HELIOS_BASE_BURST_DAMAGE, player_level)
+                * f32::from(helios_rank))
+            .clamp(0.0, MAX_ACTION_SKILL_DAMAGE);
+            applications.push(PhaselockElementalApplication {
+                element: DamageElement::Fire,
+                burst_damage: fire_dmg,
+                status_dps: (fire_dmg * 0.35).clamp(0.0, MAX_ACTION_SKILL_DAMAGE),
+                status_duration_sec: PHASELOCK_FIRE_STATUS_DURATION_SEC,
+                status_chance: 1.0,
+                delay_sec: if immediate { 0.0 } else { HELIOS_DELAY_SEC },
+            });
+        }
+    }
+    applications.push(PhaselockElementalApplication {
+        element: DamageElement::Slag,
+        burst_damage: pulse_damage,
+        status_dps: 0.0,
+        status_duration_sec: PHASELOCK_SLAG_STATUS_DURATION_SEC,
+        status_chance: 1.0,
+        delay_sec: if immediate { 0.0 } else { RUIN_PULSE_DELAYS_SEC[0] },
+    });
+    applications.push(PhaselockElementalApplication {
+        element: DamageElement::Shock,
+        burst_damage: pulse_damage,
+        status_dps,
+        status_duration_sec: PHASELOCK_SHOCK_STATUS_DURATION_SEC,
+        status_chance: 1.0,
+        delay_sec: if immediate { 0.0 } else { RUIN_PULSE_DELAYS_SEC[1] },
+    });
+    applications.push(PhaselockElementalApplication {
+        element: DamageElement::Corrosive,
+        burst_damage: pulse_damage,
+        status_dps,
+        status_duration_sec: PHASELOCK_CORROSIVE_STATUS_DURATION_SEC,
+        status_chance: 1.0,
+        delay_sec: if immediate { 0.0 } else { RUIN_PULSE_DELAYS_SEC[2] },
+    });
+
+    Some(RadialSkillBurstEvent {
+        center,
+        radius_uu: RUIN_RADIUS_UU,
+        delay_sec: if immediate { 0.0 } else { RUIN_PULSE_DELAYS_SEC[0] },
+        applications,
+        hits: collect_radial_hits(center, RUIN_RADIUS_UU, enemies),
+    })
+}
+
+/// Evaluates Maya's `Ruin` multi-elemental Phaselock burst (`Slag`, `Shock`, `Corrosive`, plus
+/// companion `Fire` when `Helios` is also trained) scaled smoothly by `1.13^(player_level - 1)`
+/// and skill rank (`0..=5`; `UNVERIFIED` host stand-in).
+pub fn eval_ruin_burst(
+    mods: &LiveMayaSkillModifiers,
+    center: [f32; 3],
+    player_level: u8,
+    enemies: &[PhaselockEnemySample],
+    immediate: bool,
+) -> Option<RadialSkillBurstEvent> {
+    eval_ruin_burst_inner(mods, center, player_level, enemies, immediate, true)
+}
+
+/// Evaluates one corrosive damage tick of Maya's `Cloud Kill` acid cloud around `center`, scaled
+/// smoothly by `1.13^(player_level - 1)` and rank (`0..=5`; `UNVERIFIED` host stand-in).
+pub fn eval_cloud_kill_tick(
+    mods: &LiveMayaSkillModifiers,
+    center: [f32; 3],
+    player_level: u8,
+    tick_dt_sec: f32,
+    enemies: &[PhaselockEnemySample],
+) -> Option<RadialSkillBurstEvent> {
+    if mods.effective_rank(MayaSkillId::CloudKill) == 0
+        || !is_finite_pos(center)
+        || !tick_dt_sec.is_finite()
+        || tick_dt_sec <= 0.0
+    {
+        return None;
+    }
+    let dt = tick_dt_sec.clamp(0.0, CLOUD_KILL_DURATION_SEC);
+    let dps = mods.cloud_kill_dps(player_level);
+    if !dps.is_finite() || dps <= 0.0 {
+        return None;
+    }
+    let tick_damage = (dps * dt).clamp(0.0, MAX_ACTION_SKILL_DAMAGE);
+    Some(RadialSkillBurstEvent {
+        center,
+        radius_uu: CLOUD_KILL_RADIUS_UU,
+        delay_sec: 0.0,
+        applications: vec![PhaselockElementalApplication {
+            element: DamageElement::Corrosive,
+            burst_damage: tick_damage,
+            status_dps: dps,
+            status_duration_sec: 3.0,
+            status_chance: 0.50,
+            delay_sec: 0.0,
+        }],
+        hits: collect_radial_hits(center, CLOUD_KILL_RADIUS_UU, enemies),
+    })
+}
+
+/// Evaluates Maya's `Sweet Release` life-orb healing burst spawned when a Phaselocked enemy dies
+/// (`1..=5` orbs matching invested rank, each healing `15%` of missing health, total capped at
+/// missing health; `UNVERIFIED` host stand-in).
+pub fn eval_sweet_release_orbs(
+    mods: &LiveMayaSkillModifiers,
+    dead_target_pos: [f32; 3],
+    player_pos: [f32; 3],
+    player_health: f32,
+    player_max_health: f32,
+) -> Option<SweetReleaseEvent> {
+    let rank = mods.effective_rank(MayaSkillId::SweetRelease);
+    if rank == 0
+        || !is_finite_pos(dead_target_pos)
+        || !is_finite_pos(player_pos)
+        || !player_health.is_finite()
+        || !player_max_health.is_finite()
+        || player_max_health <= 0.0
+    {
+        return None;
+    }
+    let orb_count = rank.clamp(1, 11);
+    let clamped_max = player_max_health.clamp(0.0, MAX_BASE_HEALTH);
+    let clamped_hp = player_health.clamp(0.0, clamped_max);
+    let missing = (clamped_max - clamped_hp).max(0.0);
+    let heal_per_orb = (missing * SWEET_RELEASE_HEAL_MISSING_PCT).clamp(0.0, clamped_max);
+    let total_heal = (heal_per_orb * f32::from(orb_count)).clamp(0.0, missing);
+    Some(SweetReleaseEvent {
+        origin: dead_target_pos,
+        target: player_pos,
+        orb_count,
+        heal_per_orb,
+        total_heal,
+        orb_speed_uu_s: SWEET_RELEASE_ORB_SPEED_UU_S,
+        lifespan_sec: SWEET_RELEASE_ORB_LIFESPAN_SEC,
+        search_radius_uu: SWEET_RELEASE_SEARCH_RADIUS_UU,
+    })
+}
+
+/// Evaluates Maya's complete Phaselock cast pipeline against `target`, unifying:
+/// - Standard enemy lift/freeze (`5.0 s + Suspension` bonus, or `Thoughtlock` charm) with `Wreck`,
+///   `Chain Reaction`, and `Elated` active gating.
+/// - Unliftable boss fallback (Knuckle Dragger, Captain Flynt, Boom Bewm, etc.): instant direct
+///   Phaselock burst damage + immediate `Converge`/`Helios`/`Ruin` triggers + shorter cooldown.
+///
+/// `UNVERIFIED` host stand-in.
+pub fn eval_phaselock_cast(
+    mods: &LiveMayaSkillModifiers,
+    target: PhaselockEnemySample,
+    player_level: u8,
+    base_duration_sec: f32,
+    base_cooldown_sec: f32,
+    nearby_enemies: &[PhaselockEnemySample],
+) -> PhaselockCastPlan {
+    let clean_pos = sanitize_pos(target.position);
+    let full_cooldown = mods.phaselock_cooldown(base_cooldown_sec);
+
+    match target.target_kind {
+        PhaselockTargetKind::StandardLiftable => {
+            let charms = mods.thoughtlock_active();
+            let lifts = !charms;
+            let orb_position = if lifts {
+                [clean_pos[0], clean_pos[1], clean_pos[2] + PHASELOCK_LIFT_HEIGHT_UU]
+            } else {
+                clean_pos
+            };
+            let hold_duration_sec = mods.phaselock_duration(base_duration_sec);
+            let converge = eval_converge_pull(
+                mods,
+                Some(target.id),
+                orb_position,
+                player_level,
+                nearby_enemies,
+                false,
+            );
+            let helios = eval_helios_burst(mods, orb_position, player_level, nearby_enemies, false);
+            let ruin = eval_ruin_burst_inner(
+                mods,
+                orb_position,
+                player_level,
+                nearby_enemies,
+                false,
+                false,
+            );
+            PhaselockCastPlan {
+                target_id: target.id,
+                target_kind: PhaselockTargetKind::StandardLiftable,
+                lifts_target: lifts,
+                charms_target: charms,
+                orb_position,
+                hold_duration_sec,
+                cooldown_sec: full_cooldown,
+                refunded_cooldown_frac: 0.0,
+                direct_burst_damage: 0.0,
+                wreck_bonuses: mods.active_wreck_bonuses(true),
+                chain_reaction_chance: mods.chain_reaction_ricochet_chance(true),
+                elated_health_regen_pct: sanitize_f32(mods.phaselock_health_regen_pct, 0.0)
+                    .clamp(0.0, 1.0),
+                converge,
+                helios,
+                ruin,
+            }
+        }
+        PhaselockTargetKind::UnliftableBoss => {
+            let boss_cd = phaselock_boss_cooldown(mods, base_cooldown_sec);
+            let refunded = if full_cooldown > 0.0 {
+                ((full_cooldown - boss_cd) / full_cooldown).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let direct_burst_damage = phaselock_boss_direct_damage(player_level);
+            let converge = eval_converge_pull(
+                mods,
+                Some(target.id),
+                clean_pos,
+                player_level,
+                nearby_enemies,
+                true,
+            );
+            let helios = eval_helios_burst(mods, clean_pos, player_level, nearby_enemies, true);
+            let ruin = eval_ruin_burst_inner(
+                mods,
+                clean_pos,
+                player_level,
+                nearby_enemies,
+                true,
+                false,
+            );
+            PhaselockCastPlan {
+                target_id: target.id,
+                target_kind: PhaselockTargetKind::UnliftableBoss,
+                lifts_target: false,
+                charms_target: false,
+                orb_position: clean_pos,
+                hold_duration_sec: 0.0,
+                cooldown_sec: boss_cd,
+                refunded_cooldown_frac: refunded,
+                direct_burst_damage,
+                wreck_bonuses: (0.0, 0.0),
+                chain_reaction_chance: 0.0,
+                elated_health_regen_pct: 0.0,
+                converge,
+                helios,
+                ruin,
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// BL2 Elemental × Defense Matrix, Slag Amplification, Type A/B Crit Scaling & Shield-Overflow Splitter
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Borderlands 2 playthrough difficulty tier controlling elemental surface matching and Slag
+/// amplification (`UNVERIFIED` except NVHM Flesh Fire `1.5x` & Corrosive `0.9x` noted in
+/// `docs/verification/WEAPON_PROJECTILES.md:102`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum Bl2PlaythroughMode {
+    #[default]
+    Normal,
+    Tvhm,
+    Uvhm,
+}
+
+/// Parameterized Slag damage amplification multipliers (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Bl2SlagConfig {
+    /// Multiplier for non-Slag damage against a slagged target (`2.0x` Normal/TVHM, `3.0x` UVHM).
+    pub non_slag_mult: f32,
+    /// Multiplier for Slag damage against an already-slagged target (`1.0x` Normal/TVHM, `1.5x` UVHM).
+    pub slag_vs_slag_mult: f32,
+}
+
+impl Bl2SlagConfig {
+    /// Returns Borderlands 2's canonical Slag amplification configuration for `mode` (`UNVERIFIED`).
+    pub const fn for_mode(mode: Bl2PlaythroughMode) -> Self {
+        match mode {
+            Bl2PlaythroughMode::Normal | Bl2PlaythroughMode::Tvhm => Self {
+                non_slag_mult: 2.0,
+                slag_vs_slag_mult: 1.0,
+            },
+            Bl2PlaythroughMode::Uvhm => Self {
+                non_slag_mult: 3.0,
+                slag_vs_slag_mult: 1.5,
+            },
+        }
+    }
+}
+
+/// Critical hit parameters modeling BL2's Type A (additive) and Type B (multiplicative) critical
+/// hit bonuses (`UNVERIFIED` except base `2.0x` crit multiplier in `NATIVE_COMBAT_GROUNDWORK.md`
+/// section 3.4 and live `Mind's Eye` linear grade scaling).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Bl2CritParams {
+    pub is_crit: bool,
+    /// Anatomical base critical hit multiplier (`2.0` default for bullets and melee).
+    pub base_crit_mult: f32,
+    /// Additive weapon card / barrel critical bonus fraction (Type A, e.g. `+1.0` for `+100%` sniper).
+    pub weapon_crit_bonus_type_a: f32,
+    /// Additive skill / Class Mod / Badass Rank critical bonus fraction (Type A, e.g. Mind's Eye `+0.25`).
+    pub skill_crit_bonus_type_a: f32,
+    /// Multiplicative Type B critical bonus fraction (e.g. `+0.15` Jakobs innate crit bonus).
+    pub multiplicative_crit_bonus_type_b: f32,
+    /// Optional BL2 weapon-class critical hit penalty divisor (`1.0` default; e.g. `1.2` for vanilla AR `-20%`).
+    pub crit_penalty_divisor: f32,
+}
+
+impl Default for Bl2CritParams {
+    fn default() -> Self {
+        Self {
+            is_crit: false,
+            base_crit_mult: 2.0,
+            weapon_crit_bonus_type_a: 0.0,
+            skill_crit_bonus_type_a: 0.0,
+            multiplicative_crit_bonus_type_b: 0.0,
+            crit_penalty_divisor: 1.0,
+        }
+    }
+}
+
+impl Bl2CritParams {
+    /// Convenience constructor for a non-critical hit (`1.0x`).
+    pub const fn non_crit() -> Self {
+        Self {
+            is_crit: false,
+            base_crit_mult: 2.0,
+            weapon_crit_bonus_type_a: 0.0,
+            skill_crit_bonus_type_a: 0.0,
+            multiplicative_crit_bonus_type_b: 0.0,
+            crit_penalty_divisor: 1.0,
+        }
+    }
+
+    /// Convenience constructor for a standard critical hit (`base = 2.0`) with weapon Type A,
+    /// skill Type A, and optional Type B bonuses.
+    pub const fn crit(
+        weapon_crit_bonus_type_a: f32,
+        skill_crit_bonus_type_a: f32,
+        multiplicative_crit_bonus_type_b: f32,
+    ) -> Self {
+        Self {
+            is_crit: true,
+            base_crit_mult: 2.0,
+            weapon_crit_bonus_type_a,
+            skill_crit_bonus_type_a,
+            multiplicative_crit_bonus_type_b,
+            crit_penalty_divisor: 1.0,
+        }
+    }
+}
+
+/// Complete input bundle for [`eval_bl2_damage_multiplier`] (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Bl2DamageMultiplierInput {
+    pub mode: Bl2PlaythroughMode,
+    pub element: DamageElement,
+    pub surface: TargetSurface,
+    pub target_slagged: bool,
+    /// Optional explicit Slag amplification override (`None` uses [`Bl2SlagConfig::for_mode`]).
+    pub slag_override: Option<Bl2SlagConfig>,
+    pub crit: Bl2CritParams,
+    /// True for lingering elemental status DoT ticks (cannot critically strike in BL2).
+    pub is_status_dot: bool,
+}
+
+/// Decomposed damage multiplier breakdown returned by [`eval_bl2_damage_multiplier`] (`UNVERIFIED`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Bl2DamageMultiplierBreakdown {
+    pub surface_mult: f32,
+    pub slag_mult: f32,
+    pub crit_mult: f32,
+    pub total_mult: f32,
+}
+
+/// Authoritative 6 × 3 Borderlands 2 Elemental × Defense surface multiplier table across Normal
+/// (NVHM) and TVHM/UVHM modes.
+///
+/// Verification status: NVHM Flesh Fire (`1.5x`) and Corrosive (`0.9x`) match live notes in
+/// `docs/verification/WEAPON_PROJECTILES.md:102`; all other NVHM/TVHM/UVHM cells are **UNVERIFIED**
+/// in the running game.
+pub const fn bl2_element_surface_multiplier(
+    mode: Bl2PlaythroughMode,
+    element: DamageElement,
+    surface: TargetSurface,
+) -> f32 {
+    match mode {
+        Bl2PlaythroughMode::Normal => match (element, surface) {
+            (DamageElement::Normal, TargetSurface::Flesh) => 1.0,
+            (DamageElement::Normal, TargetSurface::Shield) => 1.0,
+            (DamageElement::Normal, TargetSurface::Armor) => 0.8,
+            (DamageElement::Fire, TargetSurface::Flesh) => 1.5,
+            (DamageElement::Fire, TargetSurface::Shield) => 0.75,
+            (DamageElement::Fire, TargetSurface::Armor) => 0.75,
+            (DamageElement::Shock, TargetSurface::Flesh) => 1.0,
+            (DamageElement::Shock, TargetSurface::Shield) => 2.0,
+            (DamageElement::Shock, TargetSurface::Armor) => 1.0,
+            (DamageElement::Corrosive, TargetSurface::Flesh) => 0.9,
+            (DamageElement::Corrosive, TargetSurface::Shield) => 0.75,
+            (DamageElement::Corrosive, TargetSurface::Armor) => 1.5,
+            (DamageElement::Slag, TargetSurface::Flesh) => 1.0,
+            (DamageElement::Slag, TargetSurface::Shield) => 1.0,
+            (DamageElement::Slag, TargetSurface::Armor) => 1.0,
+            (DamageElement::Explosive, TargetSurface::Flesh) => 1.0,
+            (DamageElement::Explosive, TargetSurface::Shield) => 0.8,
+            (DamageElement::Explosive, TargetSurface::Armor) => 1.0,
+        },
+        Bl2PlaythroughMode::Tvhm | Bl2PlaythroughMode::Uvhm => match (element, surface) {
+            (DamageElement::Normal, TargetSurface::Flesh) => 1.0,
+            (DamageElement::Normal, TargetSurface::Shield) => 1.0,
+            (DamageElement::Normal, TargetSurface::Armor) => 0.8,
+            (DamageElement::Fire, TargetSurface::Flesh) => 1.75,
+            (DamageElement::Fire, TargetSurface::Shield) => 0.4,
+            (DamageElement::Fire, TargetSurface::Armor) => 0.4,
+            (DamageElement::Shock, TargetSurface::Flesh) => 1.0,
+            (DamageElement::Shock, TargetSurface::Shield) => 2.5,
+            (DamageElement::Shock, TargetSurface::Armor) => 1.0,
+            (DamageElement::Corrosive, TargetSurface::Flesh) => 0.6,
+            (DamageElement::Corrosive, TargetSurface::Shield) => 0.4,
+            (DamageElement::Corrosive, TargetSurface::Armor) => 1.75,
+            (DamageElement::Slag, TargetSurface::Flesh) => 1.0,
+            (DamageElement::Slag, TargetSurface::Shield) => 1.0,
+            (DamageElement::Slag, TargetSurface::Armor) => 1.0,
+            (DamageElement::Explosive, TargetSurface::Flesh) => 1.0,
+            (DamageElement::Explosive, TargetSurface::Shield) => 0.8,
+            (DamageElement::Explosive, TargetSurface::Armor) => 1.0,
+        },
+    }
+}
+
+/// Evaluates BL2's Slag amplification multiplier (`1.0` when not slagged; `2.0x` non-Slag / `1.0x`
+/// Slag-vs-Slag in Normal/TVHM; `3.0x` non-Slag / `1.5x` Slag-vs-Slag in UVHM; cleanly
+/// overridable via `override_cfg`; `UNVERIFIED`).
+pub fn bl2_slag_multiplier(
+    mode: Bl2PlaythroughMode,
+    element: DamageElement,
+    target_slagged: bool,
+    override_cfg: Option<Bl2SlagConfig>,
+) -> f32 {
+    if !target_slagged {
+        return 1.0;
+    }
+    let cfg = override_cfg.unwrap_or_else(|| Bl2SlagConfig::for_mode(mode));
+    let raw = if element == DamageElement::Slag {
+        cfg.slag_vs_slag_mult
+    } else {
+        cfg.non_slag_mult
+    };
+    sanitize_positive_clamped(raw, 1.0, MIN_STAT_MULTIPLIER, MAX_STAT_MULTIPLIER)
+}
+
+/// Evaluates BL2's critical hit multiplier combining `base_crit_mult`, additive Type A weapon +
+/// skill bonuses, multiplicative Type B bonus, and optional weapon-class penalty divisor
+/// (`UNVERIFIED` beyond base `2.0x` and live `Mind's Eye` linear grade scaling).
+///
+/// Status DoT ticks (`is_status_dot == true`) and non-crits (`!crit.is_crit`) always return `1.0`.
+pub fn bl2_crit_multiplier(crit: Bl2CritParams, is_status_dot: bool) -> f32 {
+    if !crit.is_crit || is_status_dot {
+        return 1.0;
+    }
+    let base = sanitize_positive_clamped(crit.base_crit_mult, 2.0, 0.1, 20.0);
+    let type_a_weapon = sanitize_f32(crit.weapon_crit_bonus_type_a, 0.0).clamp(-0.9, 20.0);
+    let type_a_skill = sanitize_f32(crit.skill_crit_bonus_type_a, 0.0).clamp(-0.9, 20.0);
+    let type_a_mult = (1.0 + type_a_weapon + type_a_skill).clamp(0.1, 40.0);
+    let type_b_mult = (1.0 + sanitize_f32(crit.multiplicative_crit_bonus_type_b, 0.0).clamp(-0.9, 20.0))
+        .clamp(0.1, 20.0);
+    let divisor = sanitize_positive_clamped(crit.crit_penalty_divisor, 1.0, 0.1, 10.0);
+    let raw = (base * type_a_mult * type_b_mult) / divisor;
+    if raw.is_finite() {
+        raw.clamp(0.1, 100.0)
+    } else {
+        base
+    }
+}
+
+/// Authoritative BL2 damage multiplier evaluator combining Elemental × Defense surface scaling
+/// (`Normal`/`TVHM`/`UVHM`), Slag amplification, and Type A/B critical-hit scaling (`UNVERIFIED`
+/// host stand-in).
+pub fn eval_bl2_damage_multiplier(input: Bl2DamageMultiplierInput) -> Bl2DamageMultiplierBreakdown {
+    let surface_mult = bl2_element_surface_multiplier(input.mode, input.element, input.surface);
+    let slag_mult = bl2_slag_multiplier(
+        input.mode,
+        input.element,
+        input.target_slagged,
+        input.slag_override,
+    );
+    let crit_mult = bl2_crit_multiplier(input.crit, input.is_status_dot);
+    let raw_total = surface_mult * slag_mult * crit_mult;
+    let total_mult = if raw_total.is_finite() {
+        raw_total.clamp(0.0, 1_000.0)
+    } else {
+        1.0
+    };
+    Bl2DamageMultiplierBreakdown {
+        surface_mult,
+        slag_mult,
+        crit_mult,
+        total_mult,
+    }
+}
+
+/// Output of [`apply_damage_through_shield_and_armor`] detailing shield absorption, unconsumed
+/// overflow fraction carried into Flesh/Armor, and remaining defensive pools (`UNVERIFIED`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShieldArmorDamageSplit {
+    /// Damage absorbed by the target's Shield layer (`0.0` if unshielded or bypassed).
+    pub shield_damage: f32,
+    /// Full post-multiplier damage dealt to the underlying Flesh/Armor health pool (uncapped for
+    /// floating damage readout).
+    pub health_damage: f32,
+    /// Actual health points deducted from `health_current` (`health_damage.min(health_current)`).
+    pub applied_health_damage: f32,
+    /// Combined damage displayed (`shield_damage + health_damage`).
+    pub total_damage: f32,
+    pub remaining_shield: f32,
+    pub remaining_health: f32,
+    /// Fraction of the pre-surface shot (`0.0..=1.0`) left unconsumed after the shield layer.
+    pub overflow_fraction: f32,
+    pub shield_broken: bool,
+    pub killed: bool,
+    pub shield_mult: f32,
+    pub health_surface_mult: f32,
+    pub slag_mult: f32,
+    pub crit_mult: f32,
+}
+
+/// Splits a single incoming hit cleanly across a target's Shield layer and underlying Flesh/Armor
+/// health pool using BL2's two-stage overflow rule (`NATIVE_DAMAGE_DEATH.md` steps 10 & 12;
+/// `UNVERIFIED` host stand-in).
+///
+/// When a massive Shock shot breaks a target's shield with the `2.0x` (Normal) / `2.5x` (TVHM/UVHM)
+/// Shield multiplier, ONLY the remaining unconsumed raw damage fraction
+/// `(effective_shield_dmg - shield_absorbed) / shield_mult` carries into the target's underlying
+/// `Flesh` or `Armor` pool with that underlying surface's multiplier.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_damage_through_shield_and_armor(
+    raw_damage: f32,
+    element: DamageElement,
+    mode: Bl2PlaythroughMode,
+    shield_current: f32,
+    health_current: f32,
+    underlying_surface: TargetSurface,
+    target_slagged: bool,
+    crit: Bl2CritParams,
+    is_status_dot: bool,
+    bypasses_shield: bool,
+) -> ShieldArmorDamageSplit {
+    let shield_start = if shield_current.is_finite() {
+        shield_current.clamp(0.0, MAX_BASE_HEALTH * 100.0)
+    } else {
+        0.0
+    };
+    let health_start = if health_current.is_finite() {
+        health_current.clamp(0.0, MAX_BASE_HEALTH * 100.0)
+    } else {
+        0.0
+    };
+    let shield_mult = bl2_element_surface_multiplier(mode, element, TargetSurface::Shield);
+    let health_surface_mult = bl2_element_surface_multiplier(mode, element, underlying_surface);
+    let slag_mult = bl2_slag_multiplier(mode, element, target_slagged, None);
+    let crit_mult = bl2_crit_multiplier(crit, is_status_dot);
+
+    if !raw_damage.is_finite() || raw_damage <= 0.0 {
+        return ShieldArmorDamageSplit {
+            shield_damage: 0.0,
+            health_damage: 0.0,
+            applied_health_damage: 0.0,
+            total_damage: 0.0,
+            remaining_shield: shield_start,
+            remaining_health: health_start,
+            overflow_fraction: 0.0,
+            shield_broken: false,
+            killed: false,
+            shield_mult,
+            health_surface_mult,
+            slag_mult,
+            crit_mult,
+        };
+    }
+
+    let pre_surface_damage = (raw_damage * slag_mult * crit_mult).clamp(0.0, MAX_ACTION_SKILL_DAMAGE * 10.0);
+
+    let mut remaining_shield = shield_start;
+    let mut shield_damage = 0.0f32;
+    let mut shield_broken = false;
+    let mut overflow_fraction = 1.0f32;
+    let mut remaining_pre_surface = pre_surface_damage;
+
+    if !bypasses_shield && shield_start > 0.0 {
+        let effective_shield_dmg = pre_surface_damage * shield_mult;
+        if effective_shield_dmg <= shield_start {
+            shield_damage = effective_shield_dmg;
+            remaining_shield = (shield_start - effective_shield_dmg).max(0.0);
+            shield_broken = remaining_shield <= 1e-6;
+            if shield_broken {
+                remaining_shield = 0.0;
+            }
+            overflow_fraction = 0.0;
+            remaining_pre_surface = 0.0;
+        } else {
+            shield_damage = shield_start;
+            remaining_shield = 0.0;
+            shield_broken = true;
+            if effective_shield_dmg > 0.0 && shield_mult > 0.0 {
+                let unabsorbed_effective = (effective_shield_dmg - shield_start).max(0.0);
+                overflow_fraction = (unabsorbed_effective / effective_shield_dmg).clamp(0.0, 1.0);
+                remaining_pre_surface = (unabsorbed_effective / shield_mult).max(0.0);
+            } else {
+                overflow_fraction = 0.0;
+                remaining_pre_surface = 0.0;
+            }
+        }
+    }
+
+    let mut health_damage = 0.0f32;
+    let mut applied_health_damage = 0.0f32;
+    let mut remaining_health = health_start;
+    if remaining_pre_surface > 0.0 && health_start > 0.0 {
+        let eff_health = (remaining_pre_surface * health_surface_mult)
+            .clamp(0.0, MAX_ACTION_SKILL_DAMAGE * 10.0);
+        health_damage = eff_health;
+        applied_health_damage = eff_health.min(health_start);
+        remaining_health = (health_start - applied_health_damage).max(0.0);
+        if remaining_health <= 1e-6 {
+            remaining_health = 0.0;
+        }
+    }
+    let killed = health_start > 0.0 && remaining_health <= 0.0;
+    let total_damage = (shield_damage + health_damage).clamp(0.0, MAX_ACTION_SKILL_DAMAGE * 10.0);
+
+    ShieldArmorDamageSplit {
+        shield_damage,
+        health_damage,
+        applied_health_damage,
+        total_damage,
+        remaining_shield,
+        remaining_health,
+        overflow_fraction,
+        shield_broken,
+        killed,
+        shield_mult,
+        health_surface_mult,
+        slag_mult,
+        crit_mult,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Deterministic Melee Lunge Assist & Physical Knockback Vector Helpers (UNVERIFIED host stand-ins)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Candidate enemy target inspected by [`compute_melee_lunge_step`] (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MeleeLungeTarget {
+    pub id: u32,
+    pub position: [f32; 3],
+    pub radius_uu: f32,
+    pub alive: bool,
+}
+
+impl MeleeLungeTarget {
+    /// Creates a candidate with BL2's default `36.0 uu` enemy capsule radius (`UNVERIFIED`).
+    pub const fn new(id: u32, position: [f32; 3], alive: bool) -> Self {
+        Self {
+            id,
+            position,
+            radius_uu: 36.0,
+            alive,
+        }
+    }
+}
+
+/// Deterministic short forward melee lunge step toward an aimed enemy (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MeleeLungeStep {
+    pub target_id: u32,
+    /// World-space horizontal displacement `[dx, dy, 0.0]` in Unreal units.
+    pub delta_uu: [f32; 3],
+    /// Equivalent launch velocity `[vx, vy, 0.0]` in uu/s over `duration_sec`.
+    pub velocity_uu_s: [f32; 3],
+    pub duration_sec: f32,
+    pub target_distance_uu: f32,
+    pub aim_dot: f32,
+}
+
+/// Selects the best centered alive enemy inside the player's aiming cone within
+/// `max_lunge_range_uu` (`~200 uu`) and returns a bounded, standoff-safe forward lunge step
+/// (`UNVERIFIED` host stand-in).
+///
+/// Ignores dead targets, non-finite coordinates, targets behind or outside the `45°` half-angle
+/// aim cone, targets with excessive vertical offset (`> 140 uu`), and targets beyond range.
+pub fn compute_melee_lunge_step(
+    player_pos: [f32; 3],
+    look_dir: [f32; 3],
+    targets: &[MeleeLungeTarget],
+    max_lunge_range_uu: f32,
+) -> Option<MeleeLungeStep> {
+    if !is_finite_pos(player_pos)
+        || !is_finite_pos(look_dir)
+        || !max_lunge_range_uu.is_finite()
+        || max_lunge_range_uu <= 0.0
+    {
+        return None;
+    }
+    let lx = f64::from(look_dir[0]);
+    let ly = f64::from(look_dir[1]);
+    let lz = f64::from(look_dir[2]);
+    let look_len = sqrt_f64(lx * lx + ly * ly + lz * lz);
+    if !look_len.is_finite() || look_len <= 1e-6 {
+        return None;
+    }
+    let nx = lx / look_len;
+    let ny = ly / look_len;
+    let nz = lz / look_len;
+    let max_range = f64::from(max_lunge_range_uu.clamp(1.0, 600.0));
+
+    let mut best: Option<(MeleeLungeTarget, f64, f64, f64)> = None;
+    for &t in targets {
+        if !t.alive || !is_finite_pos(t.position) {
+            continue;
+        }
+        let dx = f64::from(t.position[0]) - f64::from(player_pos[0]);
+        let dy = f64::from(t.position[1]) - f64::from(player_pos[1]);
+        let dz = f64::from(t.position[2]) - f64::from(player_pos[2]);
+        if dz.abs() > f64::from(MELEE_LUNGE_MAX_VERTICAL_DELTA_UU) {
+            continue;
+        }
+        let dist = sqrt_f64(dx * dx + dy * dy + dz * dz);
+        if !dist.is_finite() || dist > max_range {
+            continue;
+        }
+        let aim_dot = if dist <= 1e-4 {
+            1.0
+        } else {
+            (dx * nx + dy * ny + dz * nz) / dist
+        };
+        if !aim_dot.is_finite() || aim_dot < f64::from(MELEE_LUNGE_CONE_MIN_DOT) {
+            continue;
+        }
+        // Favor enemies closest to the crosshair center, breaking ties toward nearer targets then lowest id.
+        let score = aim_dot - 0.15 * (dist / max_range);
+        let replace = match best {
+            None => true,
+            Some((prev, prev_score, _, _)) => {
+                score > prev_score || ((score - prev_score).abs() <= 1e-12 && t.id < prev.id)
+            }
+        };
+        if replace {
+            best = Some((t, score, dist, aim_dot));
+        }
+    }
+
+    let (chosen, _, dist, aim_dot) = best?;
+    let dx = f64::from(chosen.position[0]) - f64::from(player_pos[0]);
+    let dy = f64::from(chosen.position[1]) - f64::from(player_pos[1]);
+    let horiz = sqrt_f64(dx * dx + dy * dy);
+    let target_radius = sanitize_f32(chosen.radius_uu, 36.0).clamp(0.0, 120.0);
+    let standoff = (36.0 + target_radius).clamp(MELEE_LUNGE_MIN_STANDOFF_UU, 160.0);
+    let step_dist = if horiz.is_finite() {
+        (horiz - f64::from(standoff))
+            .max(0.0)
+            .min(f64::from(MELEE_LUNGE_MAX_STEP_UU))
+    } else {
+        0.0
+    };
+    let delta_uu = if horiz.is_finite() && horiz > 1e-4 && step_dist > 0.0 {
+        let sx = (dx / horiz) * step_dist;
+        let sy = (dy / horiz) * step_dist;
+        if sx.is_finite() && sy.is_finite() {
+            [sx as f32, sy as f32, 0.0]
+        } else {
+            [0.0, 0.0, 0.0]
+        }
+    } else {
+        [0.0, 0.0, 0.0]
+    };
+    let velocity_uu_s = [
+        delta_uu[0] / MELEE_LUNGE_DURATION_SEC,
+        delta_uu[1] / MELEE_LUNGE_DURATION_SEC,
+        0.0,
+    ];
+    Some(MeleeLungeStep {
+        target_id: chosen.id,
+        delta_uu,
+        velocity_uu_s,
+        duration_sec: MELEE_LUNGE_DURATION_SEC,
+        target_distance_uu: dist as f32,
+        aim_dot: aim_dot.clamp(-1.0, 1.0) as f32,
+    })
+}
+
+/// Computes a deterministic, NaN-safe, speed-capped knockback velocity `[vx, vy, vz]` in uu/s
+/// pushing `target_pos` horizontally away from `origin` at `force_uu_s` with vertical launch
+/// `up_lift_uu_s` (`UNVERIFIED` host stand-in).
+///
+/// Coincident `origin == target_pos` yields zero horizontal impulse (only clamped `up_lift_uu_s`),
+/// and non-finite coordinates yield `[0.0, 0.0, 0.0]`. Total 3D speed is capped at
+/// [`MAX_KNOCKBACK_SPEED_UU_S`].
+pub fn compute_knockback_velocity(
+    origin: [f32; 3],
+    target_pos: [f32; 3],
+    force_uu_s: f32,
+    up_lift_uu_s: f32,
+) -> [f32; 3] {
+    if !is_finite_pos(origin) || !is_finite_pos(target_pos) {
+        return [0.0, 0.0, 0.0];
+    }
+    let force = if force_uu_s.is_finite() {
+        force_uu_s.clamp(0.0, MAX_KNOCKBACK_SPEED_UU_S)
+    } else {
+        0.0
+    };
+    let lift = if up_lift_uu_s.is_finite() {
+        up_lift_uu_s.clamp(-MAX_KNOCKBACK_UPLIFT_UU_S, MAX_KNOCKBACK_UPLIFT_UU_S)
+    } else {
+        0.0
+    };
+    if force == 0.0 && lift == 0.0 {
+        return [0.0, 0.0, 0.0];
+    }
+    let dx = f64::from(target_pos[0]) - f64::from(origin[0]);
+    let dy = f64::from(target_pos[1]) - f64::from(origin[1]);
+    let horiz = sqrt_f64(dx * dx + dy * dy);
+    let (mut vx, mut vy) = if horiz.is_finite() && horiz > 1e-6 {
+        ((dx / horiz) * f64::from(force), (dy / horiz) * f64::from(force))
+    } else {
+        (0.0, 0.0)
+    };
+    let mut vz = f64::from(lift);
+    let speed = sqrt_f64(vx * vx + vy * vy + vz * vz);
+    if !speed.is_finite() {
+        return [0.0, 0.0, 0.0];
+    }
+    let cap = f64::from(MAX_KNOCKBACK_SPEED_UU_S);
+    if speed > cap {
+        let scale = cap / speed;
+        vx *= scale;
+        vy *= scale;
+        vz *= scale;
+    }
+    if vx.is_finite() && vy.is_finite() && vz.is_finite() {
+        [vx as f32, vy as f32, vz as f32]
+    } else {
+        [0.0, 0.0, 0.0]
+    }
+}
+
 // Compile-time Send guarantee so `ActionBridge` can move modifiers across UI/sim thread boundaries.
 const _: fn() = || {
     fn is_send<T: Send>() {}
@@ -4272,6 +5693,23 @@ const _: fn() = || {
     is_send::<BlightPhoenixPulse>();
     is_send::<ScornPayload>();
     is_send::<MayaCombatEvent>();
+    is_send::<PhaselockTargetKind>();
+    is_send::<PhaselockEnemySample>();
+    is_send::<PhaselockElementalApplication>();
+    is_send::<ConvergeTargetPull>();
+    is_send::<ConvergePullEvent>();
+    is_send::<RadialSkillHit>();
+    is_send::<RadialSkillBurstEvent>();
+    is_send::<SweetReleaseEvent>();
+    is_send::<PhaselockCastPlan>();
+    is_send::<Bl2PlaythroughMode>();
+    is_send::<Bl2SlagConfig>();
+    is_send::<Bl2CritParams>();
+    is_send::<Bl2DamageMultiplierInput>();
+    is_send::<Bl2DamageMultiplierBreakdown>();
+    is_send::<ShieldArmorDamageSplit>();
+    is_send::<MeleeLungeTarget>();
+    is_send::<MeleeLungeStep>();
 };
 
 #[cfg(test)]
@@ -5960,5 +7398,734 @@ mod tests {
         assert_eq!(rt.try_res_ally(5), Some(MayaCombatEvent::ResReviveAlly { ally_id: 5 }));
         assert_eq!(rt.phase(), ActionSkillPhase::Cooldown);
         assert!(rt.scorn_cooldown_remaining_sec() == 0.0);
+    }
+
+    #[test]
+    fn wb2_phaselock_standard_lift_suspension_vs_unliftable_boss_instant_damage_and_shorter_cooldown() {
+        // 1. Target classification separates standard enemies from early-campaign & raid bosses.
+        for standard in [
+            "Bandit_Marauder",
+            "Psycho_Melee",
+            "Bullymong_Adult",
+            "Bullymong_Monglet",
+            "Skag_Pup",
+            "Loader_Gun",
+        ] {
+            assert_eq!(
+                classify_phaselock_target(false, standard),
+                PhaselockTargetKind::StandardLiftable,
+                "expected liftable target for {standard:?}"
+            );
+        }
+        for boss in [
+            "Boss_KnuckleDragger",
+            "Knuckle Dragger",
+            "Captain Flynt",
+            "boss_flynt",
+            "Boom Bewm",
+            "PopDef_Boom",
+            "Badass_Constructor",
+        ] {
+            assert_eq!(
+                classify_phaselock_target(false, boss),
+                PhaselockTargetKind::UnliftableBoss,
+                "expected unliftable boss for {boss:?}"
+            );
+        }
+        assert_eq!(
+            classify_phaselock_target(true, "Synthetic_Heavy"),
+            PhaselockTargetKind::UnliftableBoss
+        );
+
+        let build = LiveMayaSkillModifiers::from_maya_ranks(
+            true,
+            &[
+                (MayaSkillId::Suspension, 5), // +2.5 s -> 7.5 s hold
+                (MayaSkillId::Quicken, 5),    // +30% cooldown rate -> 13 / 1.3 = 10.0 s
+                (MayaSkillId::Converge, 1),
+                (MayaSkillId::Wreck, 5),
+                (MayaSkillId::Elated, 5),
+                (MayaSkillId::Helios, 5),
+                (MayaSkillId::ChainReaction, 5),
+                (MayaSkillId::Ruin, 1),
+            ],
+        );
+
+        let bandit = PhaselockEnemySample::new(
+            101,
+            [350.0, 0.0, 10.0],
+            true,
+            PhaselockTargetKind::StandardLiftable,
+        );
+        let neighbor = PhaselockEnemySample::new(
+            102,
+            [550.0, 100.0, 10.0],
+            true,
+            PhaselockTargetKind::StandardLiftable,
+        );
+        let knuckledragger = PhaselockEnemySample::new(
+            201,
+            [400.0, 0.0, 10.0],
+            true,
+            PhaselockTargetKind::UnliftableBoss,
+        );
+
+        // 2. Standard enemy: full lift + Suspension extension (7.5 s), Wreck/Chain Reaction active, 0 instant boss damage.
+        let lift_plan = eval_phaselock_cast(&build, bandit, 12, 5.0, 13.0, &[bandit, neighbor]);
+        assert!(lift_plan.lifts_target);
+        assert!(!lift_plan.charms_target);
+        assert!(lift_plan.is_active_hold());
+        assert!((lift_plan.hold_duration_sec - 7.5).abs() < 1e-4);
+        assert!((lift_plan.cooldown_sec - 10.0).abs() < 1e-4);
+        assert_eq!(lift_plan.refunded_cooldown_frac, 0.0);
+        assert_eq!(lift_plan.direct_burst_damage, 0.0);
+        assert!((lift_plan.orb_position[2] - (10.0 + PHASELOCK_LIFT_HEIGHT_UU)).abs() < 1e-4);
+        assert!(lift_plan.wreck_bonuses.0 > 0.0 && lift_plan.wreck_bonuses.1 > 0.0);
+        assert!((lift_plan.chain_reaction_chance - 0.40).abs() < 1e-5);
+        assert!(lift_plan.elated_health_regen_pct > 0.0);
+        assert!(lift_plan.converge.is_some());
+        assert!(lift_plan.helios.is_some());
+        assert!(lift_plan.ruin.is_some());
+        let all_elems: Vec<DamageElement> = lift_plan
+            .all_elemental_applications()
+            .into_iter()
+            .map(|a| a.element)
+            .collect();
+        assert_eq!(
+            all_elems,
+            vec![
+                DamageElement::Fire,
+                DamageElement::Slag,
+                DamageElement::Shock,
+                DamageElement::Corrosive,
+            ]
+        );
+
+        // 3. Unliftable boss (Knuckle Dragger / Flynt / Boom Bewm): instant direct burst + immediate Converge/Helios/Ruin + shorter cooldown!
+        let boss_plan = eval_phaselock_cast(
+            &build,
+            knuckledragger,
+            12,
+            5.0,
+            13.0,
+            &[knuckledragger, neighbor],
+        );
+        assert!(!boss_plan.lifts_target);
+        assert!(!boss_plan.charms_target);
+        assert!(!boss_plan.is_active_hold());
+        assert_eq!(boss_plan.hold_duration_sec, 0.0);
+        assert_eq!(boss_plan.orb_position, knuckledragger.position);
+        assert!(
+            (boss_plan.direct_burst_damage - phaselock_boss_direct_damage(12)).abs() < 1e-3,
+            "unexpected boss burst: {:?}",
+            boss_plan.direct_burst_damage
+        );
+        assert!(boss_plan.direct_burst_damage > PHASELOCK_BOSS_BASE_DAMAGE_LV1);
+        assert!((boss_plan.cooldown_sec - 5.0).abs() < 1e-4);
+        assert!(boss_plan.cooldown_sec < lift_plan.cooldown_sec);
+        assert!((boss_plan.refunded_cooldown_frac - 0.50).abs() < 1e-5);
+        assert_eq!(boss_plan.wreck_bonuses, (0.0, 0.0));
+        assert_eq!(boss_plan.chain_reaction_chance, 0.0);
+        assert_eq!(boss_plan.converge.as_ref().expect("boss converge").delay_sec, 0.0);
+        assert_eq!(boss_plan.helios.as_ref().expect("boss helios").delay_sec, 0.0);
+        assert_eq!(boss_plan.ruin.as_ref().expect("boss ruin").delay_sec, 0.0);
+        assert!(boss_plan
+            .all_elemental_applications()
+            .iter()
+            .all(|a| a.delay_sec == 0.0));
+
+        // 4. Thoughtlock charms liftable targets (no Z lift) but never charms unliftable bosses.
+        let tl_build = LiveMayaSkillModifiers::from_maya_ranks(true, &[(MayaSkillId::Thoughtlock, 1)]);
+        let tl_bandit = eval_phaselock_cast(&tl_build, bandit, 10, 5.0, 13.0, &[bandit]);
+        assert!(!tl_bandit.lifts_target && tl_bandit.charms_target && tl_bandit.is_active_hold());
+        assert!((tl_bandit.hold_duration_sec - 9.0).abs() < 1e-4);
+        let tl_boss = eval_phaselock_cast(&tl_build, knuckledragger, 10, 5.0, 13.0, &[knuckledragger]);
+        assert!(!tl_boss.charms_target && !tl_boss.lifts_target && tl_boss.direct_burst_damage > 0.0);
+
+        // 5. ActionSkillRuntime::activate_phaselock_classified end-to-end (liftable -> Active, boss -> shorter Cooldown, whiff -> 3s).
+        let mut rt = ActionSkillRuntime::for_class(VaultHunterClass::Siren);
+        rt.set_player_level(12);
+        rt.set_maya_modifiers(build);
+
+        // Standard enemy enters Active for 7.5 s.
+        let act_std = rt
+            .activate_phaselock_classified([0.0; 3], &[bandit, neighbor], None)
+            .expect("standard phaselock");
+        assert_eq!(act_std.target_id, 101);
+        assert_eq!(rt.phase(), ActionSkillPhase::Active);
+        assert!((rt.active_remaining_sec() - 7.5).abs() < 1e-4);
+        assert_eq!(rt.phaselock_target_id(), Some(101));
+        let _ = rt.drain_maya_events();
+
+        // Advance past 7.5 s hold + 10.0 s cooldown -> Ready.
+        let _ = rt.tick(7.5, [0.0; 3], &[], None);
+        assert_eq!(rt.phase(), ActionSkillPhase::Cooldown);
+        assert!((rt.cooldown_remaining_sec() - 10.0).abs() < 1e-4);
+        let _ = rt.tick(10.0, [0.0; 3], &[], None);
+        assert_eq!(rt.phase(), ActionSkillPhase::Ready);
+
+        // Boss enemy enters Cooldown immediately with 5.0 s shorter cooldown & queues Converge/Helios/Ruin.
+        let act_boss = rt
+            .activate_phaselock_classified([0.0; 3], &[knuckledragger, neighbor], None)
+            .expect("boss phaselock fallback");
+        assert_eq!(act_boss.target_id, 201);
+        assert_eq!(rt.phase(), ActionSkillPhase::Cooldown);
+        assert_eq!(rt.phaselock_target_id(), None);
+        assert!((rt.cooldown_remaining_sec() - 5.0).abs() < 1e-4);
+        let boss_evs = rt.drain_maya_events();
+        assert!(boss_evs.iter().any(|e| matches!(e, MayaCombatEvent::ConvergeSingularity { target_id: 201, .. })));
+        assert!(boss_evs.iter().any(|e| matches!(e, MayaCombatEvent::HeliosFireNova { target_id: 201, .. })));
+        assert!(boss_evs.iter().any(|e| matches!(e, MayaCombatEvent::RuinElementalCombo { target_id: 201, .. })));
+
+        // Advance 5.0 s -> Ready again (faster than standard 10.0 s!).
+        let _ = rt.tick(5.0, [0.0; 3], &[], None);
+        assert_eq!(rt.phase(), ActionSkillPhase::Ready);
+
+        // Whiff with empty enemy slice -> returns None and enters 3.0 s partial cooldown.
+        assert!(rt.activate_phaselock_classified([0.0; 3], &[], None).is_none());
+        assert_eq!(rt.phase(), ActionSkillPhase::Cooldown);
+        assert!((rt.cooldown_remaining_sec() - PHASELOCK_WHIFF_COOLDOWN_SEC).abs() < 1e-4);
+    }
+
+    #[test]
+    fn wb2_converge_helios_ruin_cloud_kill_and_sweet_release_scale_across_ranks_0_to_5_and_levels_1_to_50() {
+        let center = [100.0, 200.0, 20.0];
+        let enemies = [
+            PhaselockEnemySample::new(1, center, true, PhaselockTargetKind::StandardLiftable), // primary locked
+            PhaselockEnemySample::new(2, [300.0, 200.0, 20.0], true, PhaselockTargetKind::StandardLiftable), // 200 uu
+            PhaselockEnemySample::new(3, [100.0, 500.0, 20.0], true, PhaselockTargetKind::UnliftableBoss), // 300 uu boss
+            PhaselockEnemySample::new(4, [950.0, 200.0, 20.0], true, PhaselockTargetKind::StandardLiftable), // 850 uu out of range
+            PhaselockEnemySample::new(5, [200.0, 200.0, 20.0], false, PhaselockTargetKind::StandardLiftable), // dead
+        ];
+
+        // Rank 0 returns None for all evaluators.
+        let neutral = LiveMayaSkillModifiers::default();
+        assert!(eval_converge_pull(&neutral, Some(1), center, 10, &enemies, false).is_none());
+        assert!(eval_helios_burst(&neutral, center, 10, &enemies, false).is_none());
+        assert!(eval_ruin_burst(&neutral, center, 10, &enemies, false).is_none());
+        assert!(eval_cloud_kill_tick(&neutral, center, 10, 0.5, &enemies).is_none());
+        assert!(eval_sweet_release_orbs(&neutral, center, [0.0; 3], 100.0, 400.0).is_none());
+
+        // Rank scaling sweep (ranks 1..=5) at fixed level 10.
+        let mut prev_conv = 0.0f32;
+        let mut prev_helios = 0.0f32;
+        let mut prev_ruin = 0.0f32;
+        let mut prev_ck = 0.0f32;
+        let mut prev_sr_heal = 0.0f32;
+        for rank in 1u8..=5 {
+            let mods = LiveMayaSkillModifiers {
+                converge_rank: rank,
+                helios_rank: rank,
+                ruin_rank: rank,
+                cloud_kill_rank: rank,
+                sweet_release_rank: rank,
+                ..LiveMayaSkillModifiers::default()
+            };
+
+            let conv = eval_converge_pull(&mods, Some(1), center, 10, &enemies, false).expect("converge");
+            // Includes IDs 2 and 3; excludes primary 1, out-of-range 4, and dead 5.
+            assert_eq!(conv.pulls.len(), 2);
+            assert_eq!(conv.pulls[0].target_id, 2);
+            assert_eq!(conv.pulls[1].target_id, 3);
+            // Liftable neighbor 2 pulled strictly inward (-X toward center 100 from 300) and capped.
+            let v2 = conv.pulls[0].pull_velocity_uu_s;
+            assert!(v2[0] < 0.0 && v2[2] > 0.0);
+            let speed2 = sqrt_f64(
+                f64::from(v2[0]) * f64::from(v2[0])
+                    + f64::from(v2[1]) * f64::from(v2[1])
+                    + f64::from(v2[2]) * f64::from(v2[2]),
+            ) as f32;
+            assert!(speed2.is_finite() && speed2 <= CONVERGE_MAX_PULL_SPEED_UU_S + 1e-2);
+            // Unliftable boss neighbor 3 receives radial damage with zero pull displacement.
+            assert_eq!(conv.pulls[1].pull_velocity_uu_s, [0.0, 0.0, 0.0]);
+            assert!(conv.pulls[0].damage > prev_conv);
+            prev_conv = conv.pulls[0].damage;
+
+            let helios = eval_helios_burst(&mods, center, 10, &enemies, false).expect("helios");
+            assert_eq!(helios.applications.len(), 1);
+            assert_eq!(helios.applications[0].element, DamageElement::Fire);
+            assert_eq!(helios.hits.len(), 3); // IDs 1, 2, 3 within 650 uu
+            assert!(helios.applications[0].burst_damage > prev_helios);
+            prev_helios = helios.applications[0].burst_damage;
+
+            let ruin = eval_ruin_burst(&mods, center, 10, &enemies, false).expect("ruin");
+            let elems: Vec<DamageElement> = ruin.applications.iter().map(|a| a.element).collect();
+            assert_eq!(
+                elems,
+                vec![
+                    DamageElement::Fire,
+                    DamageElement::Slag,
+                    DamageElement::Shock,
+                    DamageElement::Corrosive,
+                ]
+            );
+            let shock_dmg = ruin.applications[2].burst_damage;
+            assert!(shock_dmg > prev_ruin);
+            prev_ruin = shock_dmg;
+
+            let ck = eval_cloud_kill_tick(&mods, center, 10, 0.5, &enemies).expect("cloud kill");
+            assert_eq!(ck.applications[0].element, DamageElement::Corrosive);
+            assert_eq!(ck.hits.len(), 2); // IDs 1 (0 uu) & 2 (200 uu) inside 250 uu; boss 3 at 300 uu excluded
+            assert!(ck.applications[0].burst_damage > prev_ck);
+            prev_ck = ck.applications[0].burst_damage;
+
+            let sr = eval_sweet_release_orbs(&mods, center, [0.0; 3], 100.0, 500.0).expect("sweet release");
+            assert_eq!(sr.orb_count, rank);
+            assert!((sr.heal_per_orb - 60.0).abs() < 1e-4);
+            assert!(sr.total_heal > prev_sr_heal && sr.total_heal <= 400.0);
+            prev_sr_heal = sr.total_heal;
+        }
+
+        // Level scaling sweep (levels 1..=50) follows exact 1.13^(level - 1) curve.
+        let mods_l = LiveMayaSkillModifiers::from_maya_ranks(
+            true,
+            &[
+                (MayaSkillId::Converge, 1),
+                (MayaSkillId::Helios, 3),
+                (MayaSkillId::Ruin, 1),
+                (MayaSkillId::CloudKill, 1),
+            ],
+        );
+        let levels = [1u8, 5, 10, 20, 35, 50];
+        let conv_l1 = eval_converge_pull(&mods_l, Some(1), center, 1, &enemies, false)
+            .unwrap()
+            .pulls[0]
+            .damage;
+        let helios_l1 = eval_helios_burst(&mods_l, center, 1, &enemies, false)
+            .unwrap()
+            .applications[0]
+            .burst_damage;
+        let ruin_l1 = eval_ruin_burst(&mods_l, center, 1, &enemies, false)
+            .unwrap()
+            .applications[1]
+            .burst_damage;
+        let ck_l1 = eval_cloud_kill_tick(&mods_l, center, 1, 0.5, &enemies)
+            .unwrap()
+            .applications[0]
+            .burst_damage;
+        let boss_l1 = phaselock_boss_direct_damage(1);
+
+        let mut last_ruin = 0.0f32;
+        for lvl in levels {
+            let expected_scale = pow_f64(LEVEL_SCALING_BASE, f64::from(lvl - 1)) as f32;
+            let conv_dmg = eval_converge_pull(&mods_l, Some(1), center, lvl, &enemies, false)
+                .unwrap()
+                .pulls[0]
+                .damage;
+            let helios_dmg = eval_helios_burst(&mods_l, center, lvl, &enemies, false)
+                .unwrap()
+                .applications[0]
+                .burst_damage;
+            let ruin_dmg = eval_ruin_burst(&mods_l, center, lvl, &enemies, false)
+                .unwrap()
+                .applications[1]
+                .burst_damage;
+            let ck_dmg = eval_cloud_kill_tick(&mods_l, center, lvl, 0.5, &enemies)
+                .unwrap()
+                .applications[0]
+                .burst_damage;
+            let boss_dmg = phaselock_boss_direct_damage(lvl);
+
+            assert!(((conv_dmg / conv_l1) - expected_scale).abs() / expected_scale < 1e-4);
+            assert!(((helios_dmg / helios_l1) - expected_scale).abs() / expected_scale < 1e-4);
+            assert!(((ruin_dmg / ruin_l1) - expected_scale).abs() / expected_scale < 1e-4);
+            assert!(((ck_dmg / ck_l1) - expected_scale).abs() / expected_scale < 1e-4);
+            assert!(((boss_dmg / boss_l1) - expected_scale).abs() / expected_scale < 1e-4);
+            assert!(ruin_dmg > last_ruin);
+            last_ruin = ruin_dmg;
+        }
+    }
+
+    #[test]
+    fn wb2_bl2_full_elemental_defense_matrix_slag_and_type_a_b_crit_multipliers() {
+        // Complete 6 x 3 Normal Mode (NVHM) matrix.
+        let normal_expected = [
+            (DamageElement::Normal, TargetSurface::Flesh, 1.0),
+            (DamageElement::Normal, TargetSurface::Shield, 1.0),
+            (DamageElement::Normal, TargetSurface::Armor, 0.8),
+            (DamageElement::Fire, TargetSurface::Flesh, 1.5),
+            (DamageElement::Fire, TargetSurface::Shield, 0.75),
+            (DamageElement::Fire, TargetSurface::Armor, 0.75),
+            (DamageElement::Shock, TargetSurface::Flesh, 1.0),
+            (DamageElement::Shock, TargetSurface::Shield, 2.0),
+            (DamageElement::Shock, TargetSurface::Armor, 1.0),
+            (DamageElement::Corrosive, TargetSurface::Flesh, 0.9),
+            (DamageElement::Corrosive, TargetSurface::Shield, 0.75),
+            (DamageElement::Corrosive, TargetSurface::Armor, 1.5),
+            (DamageElement::Slag, TargetSurface::Flesh, 1.0),
+            (DamageElement::Slag, TargetSurface::Shield, 1.0),
+            (DamageElement::Slag, TargetSurface::Armor, 1.0),
+            (DamageElement::Explosive, TargetSurface::Flesh, 1.0),
+            (DamageElement::Explosive, TargetSurface::Shield, 0.8),
+            (DamageElement::Explosive, TargetSurface::Armor, 1.0),
+        ];
+        for (elem, surf, want) in normal_expected {
+            let got = bl2_element_surface_multiplier(Bl2PlaythroughMode::Normal, elem, surf);
+            assert!(
+                (got - want).abs() < 1e-6,
+                "Normal {elem:?} vs {surf:?}: got {got:?}, want {want:?}"
+            );
+        }
+
+        // Complete 6 x 3 TVHM / UVHM matrix.
+        let tvhm_expected = [
+            (DamageElement::Normal, TargetSurface::Flesh, 1.0),
+            (DamageElement::Normal, TargetSurface::Shield, 1.0),
+            (DamageElement::Normal, TargetSurface::Armor, 0.8),
+            (DamageElement::Fire, TargetSurface::Flesh, 1.75),
+            (DamageElement::Fire, TargetSurface::Shield, 0.4),
+            (DamageElement::Fire, TargetSurface::Armor, 0.4),
+            (DamageElement::Shock, TargetSurface::Flesh, 1.0),
+            (DamageElement::Shock, TargetSurface::Shield, 2.5),
+            (DamageElement::Shock, TargetSurface::Armor, 1.0),
+            (DamageElement::Corrosive, TargetSurface::Flesh, 0.6),
+            (DamageElement::Corrosive, TargetSurface::Shield, 0.4),
+            (DamageElement::Corrosive, TargetSurface::Armor, 1.75),
+            (DamageElement::Slag, TargetSurface::Flesh, 1.0),
+            (DamageElement::Slag, TargetSurface::Shield, 1.0),
+            (DamageElement::Slag, TargetSurface::Armor, 1.0),
+            (DamageElement::Explosive, TargetSurface::Flesh, 1.0),
+            (DamageElement::Explosive, TargetSurface::Shield, 0.8),
+            (DamageElement::Explosive, TargetSurface::Armor, 1.0),
+        ];
+        for mode in [Bl2PlaythroughMode::Tvhm, Bl2PlaythroughMode::Uvhm] {
+            for (elem, surf, want) in tvhm_expected {
+                let got = bl2_element_surface_multiplier(mode, elem, surf);
+                assert!(
+                    (got - want).abs() < 1e-6,
+                    "{mode:?} {elem:?} vs {surf:?}: got {got:?}, want {want:?}"
+                );
+            }
+        }
+
+        // Key tactical inequalities: Fire > Flesh, Shock > Shield, Corrosive > Armor, Explosive > Normal vs Armor.
+        assert!(
+            bl2_element_surface_multiplier(Bl2PlaythroughMode::Normal, DamageElement::Fire, TargetSurface::Flesh)
+                > bl2_element_surface_multiplier(Bl2PlaythroughMode::Normal, DamageElement::Normal, TargetSurface::Flesh)
+        );
+        assert!(
+            bl2_element_surface_multiplier(Bl2PlaythroughMode::Normal, DamageElement::Shock, TargetSurface::Shield)
+                > bl2_element_surface_multiplier(Bl2PlaythroughMode::Normal, DamageElement::Fire, TargetSurface::Shield)
+        );
+        assert!(
+            bl2_element_surface_multiplier(Bl2PlaythroughMode::Normal, DamageElement::Corrosive, TargetSurface::Armor)
+                > bl2_element_surface_multiplier(Bl2PlaythroughMode::Normal, DamageElement::Explosive, TargetSurface::Armor)
+        );
+        assert!(
+            bl2_element_surface_multiplier(Bl2PlaythroughMode::Normal, DamageElement::Explosive, TargetSurface::Armor)
+                > bl2_element_surface_multiplier(Bl2PlaythroughMode::Normal, DamageElement::Normal, TargetSurface::Armor)
+        );
+
+        // Slag amplification: 2.0x non-Slag / 1.0x Slag-vs-Slag in Normal & TVHM; 3.0x / 1.5x in UVHM.
+        for elem in [
+            DamageElement::Normal,
+            DamageElement::Fire,
+            DamageElement::Shock,
+            DamageElement::Corrosive,
+            DamageElement::Explosive,
+        ] {
+            assert_eq!(bl2_slag_multiplier(Bl2PlaythroughMode::Normal, elem, false, None), 1.0);
+            assert_eq!(bl2_slag_multiplier(Bl2PlaythroughMode::Normal, elem, true, None), 2.0);
+            assert_eq!(bl2_slag_multiplier(Bl2PlaythroughMode::Tvhm, elem, true, None), 2.0);
+            assert_eq!(bl2_slag_multiplier(Bl2PlaythroughMode::Uvhm, elem, true, None), 3.0);
+        }
+        assert_eq!(bl2_slag_multiplier(Bl2PlaythroughMode::Normal, DamageElement::Slag, true, None), 1.0);
+        assert_eq!(bl2_slag_multiplier(Bl2PlaythroughMode::Tvhm, DamageElement::Slag, true, None), 1.0);
+        assert_eq!(bl2_slag_multiplier(Bl2PlaythroughMode::Uvhm, DamageElement::Slag, true, None), 1.5);
+        // Parameterized custom override.
+        let custom_slag = Bl2SlagConfig {
+            non_slag_mult: 2.5,
+            slag_vs_slag_mult: 1.25,
+        };
+        assert_eq!(
+            bl2_slag_multiplier(Bl2PlaythroughMode::Normal, DamageElement::Fire, true, Some(custom_slag)),
+            2.5
+        );
+        assert_eq!(
+            bl2_slag_multiplier(Bl2PlaythroughMode::Normal, DamageElement::Slag, true, Some(custom_slag)),
+            1.25
+        );
+
+        // Type A (additive) vs Type B (multiplicative) critical hit math + DoT non-crit rule.
+        assert_eq!(bl2_crit_multiplier(Bl2CritParams::non_crit(), false), 1.0);
+        assert_eq!(bl2_crit_multiplier(Bl2CritParams::crit(1.0, 0.25, 0.15), true), 1.0);
+        assert!((bl2_crit_multiplier(Bl2CritParams::crit(0.0, 0.0, 0.0), false) - 2.0).abs() < 1e-6);
+        // Sniper (+100% Type A) + Mind's Eye g5 (+25% Type A) + Jakobs (+15% Type B) = 2 * 2.25 * 1.15 = 5.175.
+        let sniper_crit = Bl2CritParams::crit(1.0, 0.25, 0.15);
+        assert!((bl2_crit_multiplier(sniper_crit, false) - 5.175).abs() < 1e-5);
+        // AR -20% crit penalty divisor (1.2): 2.0 / 1.2 = 1.6666667.
+        let ar_crit = Bl2CritParams {
+            is_crit: true,
+            crit_penalty_divisor: 1.2,
+            ..Bl2CritParams::default()
+        };
+        assert!((bl2_crit_multiplier(ar_crit, false) - (2.0 / 1.2)).abs() < 1e-5);
+
+        // Full eval_bl2_damage_multiplier: Slagged Fire crit on Flesh in Normal = 1.5 * 2.0 * 5.175 = 15.525.
+        let breakdown = eval_bl2_damage_multiplier(Bl2DamageMultiplierInput {
+            mode: Bl2PlaythroughMode::Normal,
+            element: DamageElement::Fire,
+            surface: TargetSurface::Flesh,
+            target_slagged: true,
+            slag_override: None,
+            crit: sniper_crit,
+            is_status_dot: false,
+        });
+        assert!((breakdown.surface_mult - 1.5).abs() < 1e-6);
+        assert!((breakdown.slag_mult - 2.0).abs() < 1e-6);
+        assert!((breakdown.crit_mult - 5.175).abs() < 1e-5);
+        assert!((breakdown.total_mult - 15.525).abs() < 1e-4);
+
+        // NaN/Inf crit parameters sanitize cleanly without producing non-finite output.
+        let bad_crit = Bl2CritParams {
+            is_crit: true,
+            base_crit_mult: f32::NAN,
+            weapon_crit_bonus_type_a: f32::INFINITY,
+            skill_crit_bonus_type_a: f32::NEG_INFINITY,
+            multiplicative_crit_bonus_type_b: f32::NAN,
+            crit_penalty_divisor: 0.0,
+        };
+        let sanitized = bl2_crit_multiplier(bad_crit, false);
+        assert!(sanitized.is_finite() && (sanitized - 2.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn wb2_shield_overflow_splitter_carries_only_unconsumed_damage_into_flesh_and_armor() {
+        // 1. Shock shot breaks shield (2.0x) and carries ONLY unconsumed raw fraction into Flesh (1.0x).
+        // Raw 100 -> 200 effective shield dmg vs 120 shield -> 60% consumed, 40% (raw 40) overflows to Flesh -> 40 health dmg!
+        let shock_split = apply_damage_through_shield_and_armor(
+            100.0,
+            DamageElement::Shock,
+            Bl2PlaythroughMode::Normal,
+            120.0,
+            200.0,
+            TargetSurface::Flesh,
+            false,
+            Bl2CritParams::non_crit(),
+            false,
+            false,
+        );
+        assert!(shock_split.shield_broken);
+        assert!(!shock_split.killed);
+        assert!((shock_split.shield_damage - 120.0).abs() < 1e-4);
+        assert!((shock_split.overflow_fraction - 0.40).abs() < 1e-5);
+        assert!((shock_split.health_damage - 40.0).abs() < 1e-4);
+        assert!((shock_split.remaining_shield - 0.0).abs() < 1e-6);
+        assert!((shock_split.remaining_health - 160.0).abs() < 1e-4);
+        assert!((shock_split.total_damage - 160.0).abs() < 1e-4);
+
+        // 2. Fire shot breaks small shield (0.75x) and overflows remaining 60% raw into Flesh (1.50x).
+        // Raw 100 -> 75 effective shield dmg vs 30 shield -> 45 / 0.75 = 60 raw left -> 60 * 1.50 = 90 Flesh dmg!
+        let fire_split = apply_damage_through_shield_and_armor(
+            100.0,
+            DamageElement::Fire,
+            Bl2PlaythroughMode::Normal,
+            30.0,
+            200.0,
+            TargetSurface::Flesh,
+            false,
+            Bl2CritParams::non_crit(),
+            false,
+            false,
+        );
+        assert!(fire_split.shield_broken);
+        assert!((fire_split.shield_damage - 30.0).abs() < 1e-4);
+        assert!((fire_split.overflow_fraction - 0.60).abs() < 1e-5);
+        assert!((fire_split.health_damage - 90.0).abs() < 1e-4);
+        assert!((fire_split.remaining_health - 110.0).abs() < 1e-4);
+
+        // 3. Corrosive shot breaks shield (0.75x) and overflows into Armor (1.50x).
+        // Raw 100 -> 75 effective shield dmg vs 60 shield -> 15 / 0.75 = 20 raw left -> 20 * 1.50 = 30 Armor dmg!
+        let corr_split = apply_damage_through_shield_and_armor(
+            100.0,
+            DamageElement::Corrosive,
+            Bl2PlaythroughMode::Normal,
+            60.0,
+            200.0,
+            TargetSurface::Armor,
+            false,
+            Bl2CritParams::non_crit(),
+            false,
+            false,
+        );
+        assert!(corr_split.shield_broken);
+        assert!((corr_split.shield_damage - 60.0).abs() < 1e-4);
+        assert!((corr_split.overflow_fraction - 0.20).abs() < 1e-5);
+        assert!((corr_split.health_damage - 30.0).abs() < 1e-4);
+        assert!((corr_split.remaining_health - 170.0).abs() < 1e-4);
+
+        // 4. TVHM Shock + Slag + Crit overflow into Armor: raw 100 * 2.0 (slag) * 2.0 (crit) = 400 pre-surface.
+        // Effective shield dmg = 400 * 2.5 = 1000 vs 250 shield -> 750 / 2.5 = 300 pre-surface left -> 300 * 1.0 = 300 Armor dmg!
+        let tvhm_split = apply_damage_through_shield_and_armor(
+            100.0,
+            DamageElement::Shock,
+            Bl2PlaythroughMode::Tvhm,
+            250.0,
+            500.0,
+            TargetSurface::Armor,
+            true,
+            Bl2CritParams::crit(0.0, 0.0, 0.0),
+            false,
+            false,
+        );
+        assert!(tvhm_split.shield_broken);
+        assert!((tvhm_split.shield_damage - 250.0).abs() < 1e-4);
+        assert!((tvhm_split.overflow_fraction - 0.75).abs() < 1e-5);
+        assert!((tvhm_split.health_damage - 300.0).abs() < 1e-3);
+        assert!((tvhm_split.remaining_health - 200.0).abs() < 1e-3);
+
+        // 5. Partial shield hit (no overflow) and shield-bypassing hit (Trespasser).
+        let partial = apply_damage_through_shield_and_armor(
+            40.0,
+            DamageElement::Shock,
+            Bl2PlaythroughMode::Normal,
+            100.0,
+            200.0,
+            TargetSurface::Flesh,
+            false,
+            Bl2CritParams::non_crit(),
+            false,
+            false,
+        );
+        assert!(!partial.shield_broken);
+        assert_eq!(partial.overflow_fraction, 0.0);
+        assert_eq!(partial.health_damage, 0.0);
+        assert!((partial.remaining_shield - 20.0).abs() < 1e-4);
+
+        let bypass = apply_damage_through_shield_and_armor(
+            100.0,
+            DamageElement::Fire,
+            Bl2PlaythroughMode::Normal,
+            500.0,
+            100.0,
+            TargetSurface::Flesh,
+            false,
+            Bl2CritParams::non_crit(),
+            false,
+            true,
+        );
+        assert!(!bypass.shield_broken);
+        assert!(bypass.killed);
+        assert_eq!(bypass.shield_damage, 0.0);
+        assert!((bypass.remaining_shield - 500.0).abs() < 1e-4);
+        assert!((bypass.health_damage - 150.0).abs() < 1e-4);
+        assert!((bypass.applied_health_damage - 100.0).abs() < 1e-4);
+        assert_eq!(bypass.remaining_health, 0.0);
+
+        // 6. Non-finite / zero damage leaves pools intact.
+        for bad in [0.0, -50.0, f32::NAN, f32::INFINITY] {
+            let safe = apply_damage_through_shield_and_armor(
+                bad,
+                DamageElement::Normal,
+                Bl2PlaythroughMode::Normal,
+                80.0,
+                120.0,
+                TargetSurface::Flesh,
+                false,
+                Bl2CritParams::non_crit(),
+                false,
+                false,
+            );
+            assert_eq!(safe.total_damage, 0.0);
+            assert_eq!(safe.remaining_shield, 80.0);
+            assert_eq!(safe.remaining_health, 120.0);
+            assert!(!safe.shield_broken && !safe.killed);
+        }
+    }
+
+    #[test]
+    fn wb2_melee_lunge_cone_selection_and_knockback_velocity_clamping() {
+        let player_pos = [0.0, 0.0, 0.0];
+        let look_dir = [1.0, 0.0, 0.0];
+
+        // 1. Ignores behind, outside-cone, too-far, too-high, and dead targets.
+        let invalid_targets = [
+            MeleeLungeTarget::new(1, [-120.0, 0.0, 0.0], true),   // behind player
+            MeleeLungeTarget::new(2, [80.0, 140.0, 0.0], true),   // > 60 deg off-axis
+            MeleeLungeTarget::new(3, [250.0, 0.0, 0.0], true),    // beyond 200 uu range
+            MeleeLungeTarget::new(4, [120.0, 0.0, 180.0], true),  // > 140 uu vertical delta
+            MeleeLungeTarget::new(5, [120.0, 0.0, 0.0], false),   // dead
+        ];
+        assert!(compute_melee_lunge_step(
+            player_pos,
+            look_dir,
+            &invalid_targets,
+            MELEE_LUNGE_DEFAULT_RANGE_UU,
+        )
+        .is_none());
+
+        // 2. Picks centered enemy over closer off-center enemy inside the aiming cone.
+        let mixed_targets = [
+            MeleeLungeTarget::new(10, [110.0, 65.0, 0.0], true),  // ~30.6 deg off-axis, ~128 uu
+            MeleeLungeTarget::new(20, [160.0, 0.0, 0.0], true),   // 0 deg centered, 160 uu -> winner!
+            MeleeLungeTarget::new(30, [-50.0, 0.0, 0.0], true),   // behind
+            MeleeLungeTarget::new(40, [260.0, 0.0, 0.0], true),   // too far
+        ];
+        let step = compute_melee_lunge_step(
+            player_pos,
+            look_dir,
+            &mixed_targets,
+            MELEE_LUNGE_DEFAULT_RANGE_UU,
+        )
+        .expect("centered lunge target");
+        assert_eq!(step.target_id, 20);
+        // Standoff = 36 + 36 = 72 uu -> lunge forward by 160 - 72 = 88 uu on +X.
+        assert!((step.delta_uu[0] - 88.0).abs() < 1e-4);
+        assert!(step.delta_uu[1].abs() < 1e-5);
+        assert_eq!(step.delta_uu[2], 0.0);
+        assert!((step.aim_dot - 1.0).abs() < 1e-5);
+        assert!((step.velocity_uu_s[0] - (88.0 / MELEE_LUNGE_DURATION_SEC)).abs() < 1e-2);
+
+        // 3. Point-blank enemy within standoff returns zero displacement without clipping inside target.
+        let point_blank = [MeleeLungeTarget::new(50, [50.0, 0.0, 0.0], true)];
+        let pb_step = compute_melee_lunge_step(
+            player_pos,
+            look_dir,
+            &point_blank,
+            MELEE_LUNGE_DEFAULT_RANGE_UU,
+        )
+        .expect("point-blank lunge target");
+        assert_eq!(pb_step.target_id, 50);
+        assert_eq!(pb_step.delta_uu, [0.0, 0.0, 0.0]);
+
+        // 4. NaN / zero look_dir / non-positive range return None safely.
+        assert!(compute_melee_lunge_step(player_pos, [0.0, 0.0, 0.0], &mixed_targets, 200.0).is_none());
+        assert!(compute_melee_lunge_step(player_pos, [f32::NAN, 0.0, 0.0], &mixed_targets, 200.0).is_none());
+        assert!(compute_melee_lunge_step([f32::INFINITY, 0.0, 0.0], look_dir, &mixed_targets, 200.0).is_none());
+        assert!(compute_melee_lunge_step(player_pos, look_dir, &mixed_targets, 0.0).is_none());
+        assert!(compute_melee_lunge_step(player_pos, look_dir, &mixed_targets, f32::NAN).is_none());
+
+        // 5. Knockback velocity pushes away from origin with lift and caps total 3D speed safely.
+        let kb = compute_knockback_velocity([0.0, 0.0, 0.0], [30.0, 40.0, 0.0], 500.0, 220.0);
+        assert!((kb[0] - 300.0).abs() < 1e-3);
+        assert!((kb[1] - 400.0).abs() < 1e-3);
+        assert!((kb[2] - 220.0).abs() < 1e-3);
+
+        // Huge force + lift gets clamped cleanly to MAX_KNOCKBACK_SPEED_UU_S.
+        let clamped = compute_knockback_velocity([0.0, 0.0, 0.0], [10.0, 0.0, 0.0], 50_000.0, 20_000.0);
+        let speed = sqrt_f64(
+            f64::from(clamped[0]) * f64::from(clamped[0])
+                + f64::from(clamped[1]) * f64::from(clamped[1])
+                + f64::from(clamped[2]) * f64::from(clamped[2]),
+        ) as f32;
+        assert!(clamped.iter().all(|c| c.is_finite()));
+        assert!(speed <= MAX_KNOCKBACK_SPEED_UU_S + 1e-2, "speed exceeded cap: {speed:?}");
+        assert!(clamped[0] > 0.0 && clamped[2] > 0.0);
+
+        // Coincident origin == target yields pure vertical lift (no NaN, no horizontal bias).
+        let same_pt = compute_knockback_velocity([10.0, 20.0, 5.0], [10.0, 20.0, 5.0], 400.0, 250.0);
+        assert_eq!(same_pt, [0.0, 0.0, 250.0]);
+
+        // Non-finite inputs return finite zeroed/sanitized vectors.
+        assert_eq!(
+            compute_knockback_velocity([f32::NAN, 0.0, 0.0], [10.0, 0.0, 0.0], 500.0, 200.0),
+            [0.0, 0.0, 0.0]
+        );
+        assert_eq!(
+            compute_knockback_velocity([0.0, 0.0, 0.0], [f32::INFINITY, 0.0, 0.0], 500.0, 200.0),
+            [0.0, 0.0, 0.0]
+        );
+        let nan_force = compute_knockback_velocity([0.0, 0.0, 0.0], [10.0, 0.0, 0.0], f32::NAN, f32::NEG_INFINITY);
+        assert_eq!(nan_force, [0.0, 0.0, 0.0]);
     }
 }
