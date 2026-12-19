@@ -10,6 +10,8 @@
 //! conversion). [`Overlay`] draws them in one pass over the frame (load, no depth), and [`paint`] paints the same
 //! rectangles into a screenshot's pixels, since the scene capture draws the scene only.
 
+use std::borrow::Cow;
+
 use ow_assets::swf_movie::ScopeSwfBundle;
 use ow_core::fmt::fmt_f;
 use ow_core::num::{cos_f64, pow_f64, sin_f64, sqrt_f64};
@@ -464,17 +466,7 @@ pub fn rects_interact_prompt(width: u32, height: u32, prompt: &str) -> Vec<Rect>
     let max_banner_w = (w * 0.72).max(pad_x * 2.0 + key_w + gap + char_adv * 4.0);
     let max_label_w = (max_banner_w - pad_x * 2.0 - key_w - gap).max(0.0);
     let max_label_chars = ((max_label_w + scale) / char_adv).floor().max(0.0) as usize;
-    let fitted_label: String = if label.chars().count() > max_label_chars {
-        if max_label_chars >= 4 {
-            let mut s: String = label.chars().take(max_label_chars - 3).collect();
-            s.push_str("...");
-            s
-        } else {
-            label.chars().take(max_label_chars).collect()
-        }
-    } else {
-        label.to_string()
-    };
+    let fitted_label = fit_text(label, max_label_chars);
     let label_w = if fitted_label.is_empty() {
         0.0
     } else {
@@ -491,7 +483,8 @@ pub fn rects_interact_prompt(width: u32, height: u32, prompt: &str) -> Vec<Rect>
     let y0 = (cy - banner_h * 0.5).max(8.0);
     let y1 = (cy + banner_h * 0.5).min(h - 8.0);
 
-    let mut out = Vec::with_capacity(64);
+    let est_glyph_chars = keycap.map_or(0, str::len) + fitted_label.len();
+    let mut out = Vec::with_capacity(64 + est_glyph_chars * 8);
     // Dark slate backdrop with crisp Borderlands cyan accent borders and amber left bar.
     out.push(Rect::new(x0, y0, x1, y1, PROMPT_BANNER_BG));
     out.push(Rect::new(x0, y0, x1, y0 + 2.0, PROMPT_BANNER_BORDER));
@@ -516,31 +509,40 @@ pub fn rects_interact_prompt(width: u32, height: u32, prompt: &str) -> Vec<Rect>
     out
 }
 
-fn fit_text(text: &str, max_chars: usize) -> String {
+fn fit_text(text: &str, max_chars: usize) -> Cow<'_, str> {
     if text.chars().count() <= max_chars {
-        return text.to_string();
+        return Cow::Borrowed(text);
     }
     if max_chars >= 4 {
         let mut s: String = text.chars().take(max_chars - 3).collect();
         s.push_str("...");
-        s
+        Cow::Owned(s)
     } else {
-        text.chars().take(max_chars).collect()
+        Cow::Owned(text.chars().take(max_chars).collect())
     }
 }
 
-fn clamp_rects_to_viewport(rects: &mut Vec<OverlayRect>, width: u32, height: u32) {
-    let (w, h) = (width as f32, height as f32);
-    rects.retain_mut(|r| {
+fn clamp_rects_from(rects: &mut Vec<OverlayRect>, start: usize, w: f32, h: f32) {
+    let mut write = start;
+    for read in start..rects.len() {
+        let mut r = rects[read];
         if !(r.x0.is_finite() && r.y0.is_finite() && r.x1.is_finite() && r.y1.is_finite()) {
-            return false;
+            continue;
         }
         r.x0 = r.x0.clamp(0.0, w);
         r.x1 = r.x1.clamp(0.0, w);
         r.y0 = r.y0.clamp(0.0, h);
         r.y1 = r.y1.clamp(0.0, h);
-        r.x1 > r.x0 && r.y1 > r.y0
-    });
+        if r.x1 > r.x0 && r.y1 > r.y0 {
+            rects[write] = r;
+            write += 1;
+        }
+    }
+    rects.truncate(write);
+}
+
+fn clamp_rects_to_viewport(rects: &mut Vec<OverlayRect>, width: u32, height: u32) {
+    clamp_rects_from(rects, 0, width as f32, height as f32);
 }
 
 /// Projects a world-space 3D position through `vp` into top-left screen pixels (`0..width`, `0..height`),
@@ -989,7 +991,7 @@ pub fn rects_dialog_subtitle(width: u32, height: u32, subtitle: &DialogSubtitleV
         None
     } else {
         let max_sp_chars = ((inner_max_w + speaker_scale) / speaker_char_adv).floor().max(1.0) as usize;
-        Some(fit_text(&format!("{speaker_trimmed}:"), max_sp_chars))
+        Some(fit_text(&format!("{speaker_trimmed}:"), max_sp_chars).into_owned())
     };
 
     let mut content_w: f32 = 0.0;
@@ -1841,7 +1843,7 @@ fn wrap_lines(text: &str, max_chars: usize, max_lines: usize) -> Vec<String> {
     if max_chars == 0 || max_lines == 0 {
         return Vec::new();
     }
-    let mut lines = Vec::new();
+    let mut lines = Vec::with_capacity(max_lines.min(16));
     let mut current = String::new();
     for word in text.split_whitespace() {
         let add_len = if current.is_empty() {
@@ -1862,7 +1864,7 @@ fn wrap_lines(text: &str, max_chars: usize, max_lines: usize) -> Vec<String> {
                 }
             }
             if word.chars().count() > max_chars {
-                current = fit_text(word, max_chars);
+                current = fit_text(word, max_chars).into_owned();
             } else {
                 current.push_str(word);
             }
@@ -2795,13 +2797,12 @@ pub fn rects_first_person(
 
     let (w, h) = (width as f32, height as f32);
     let (cx, cy) = (w / 2.0, h / 2.0);
-    let mut out = vec![
-        // Subtle crisp center crosshair (4 ticks).
-        Rect::new(cx - 8.0, cy - 1.0, cx - 3.0, cy + 1.0, WHITE),
-        Rect::new(cx + 3.0, cy - 1.0, cx + 8.0, cy + 1.0, WHITE),
-        Rect::new(cx - 1.0, cy - 8.0, cx + 1.0, cy - 3.0, WHITE),
-        Rect::new(cx - 1.0, cy + 3.0, cx + 1.0, cy + 8.0, WHITE),
-    ];
+    let mut out = Vec::with_capacity(if loadout_hud.is_some() { 256 } else { 16 });
+    // Subtle crisp center crosshair (4 ticks).
+    out.push(Rect::new(cx - 8.0, cy - 1.0, cx - 3.0, cy + 1.0, WHITE));
+    out.push(Rect::new(cx + 3.0, cy - 1.0, cx + 8.0, cy + 1.0, WHITE));
+    out.push(Rect::new(cx - 1.0, cy - 8.0, cx + 1.0, cy - 3.0, WHITE));
+    out.push(Rect::new(cx - 1.0, cy + 3.0, cx + 1.0, cy + 8.0, WHITE));
 
     if !has_3d_viewmodel {
         out.push(Rect::new(0.62 * w, 0.80 * h, 0.82 * w, h, BODY));
@@ -2924,6 +2925,7 @@ pub fn rects_with_hud(
     if width == 0 || height == 0 {
         return out;
     }
+    out.reserve(6);
     let (w, h) = (width as f32, height as f32);
     let bar_w = (w * 0.18).clamp(80.0, 240.0);
     let x0 = (w * 0.03).clamp(12.0, 48.0);
@@ -2970,15 +2972,14 @@ pub fn rects(width: u32, height: u32, shot: Option<&ShotView>, view_proj: &Mat4)
         return Vec::new();
     }
     let (cx, cy) = (w / 2.0, h / 2.0);
-    let mut out = vec![
-        Rect::new(cx - 9.0, cy - 1.0, cx - 3.0, cy + 1.0, WHITE),
-        Rect::new(cx + 3.0, cy - 1.0, cx + 9.0, cy + 1.0, WHITE),
-        Rect::new(cx - 1.0, cy - 9.0, cx + 1.0, cy - 3.0, WHITE),
-        Rect::new(cx - 1.0, cy + 3.0, cx + 1.0, cy + 9.0, WHITE),
-        // The weapon placeholder: a body at the lower right and a barrel toward the centre.
-        Rect::new(0.62 * w, 0.80 * h, 0.82 * w, h, BODY),
-        Rect::new(0.58 * w, 0.76 * h, 0.66 * w, 0.82 * h, BARREL),
-    ];
+    let mut out = Vec::with_capacity(8);
+    out.push(Rect::new(cx - 9.0, cy - 1.0, cx - 3.0, cy + 1.0, WHITE));
+    out.push(Rect::new(cx + 3.0, cy - 1.0, cx + 9.0, cy + 1.0, WHITE));
+    out.push(Rect::new(cx - 1.0, cy - 9.0, cx + 1.0, cy - 3.0, WHITE));
+    out.push(Rect::new(cx - 1.0, cy + 3.0, cx + 1.0, cy + 9.0, WHITE));
+    // The weapon placeholder: a body at the lower right and a barrel toward the centre.
+    out.push(Rect::new(0.62 * w, 0.80 * h, 0.82 * w, h, BODY));
+    out.push(Rect::new(0.58 * w, 0.76 * h, 0.66 * w, 0.82 * h, BARREL));
     let Some(shot) = shot else { return out };
     if shot.this_frame {
         out.push(Rect::new(0.555 * w, 0.725 * h, 0.595 * w, 0.775 * h, FLASH));
@@ -3412,20 +3413,19 @@ impl OverlayRenderer {
     /// Appends the top-right live rotating Borderlands-style minimap quads
     /// (**UNVERIFIED** host stand-in presentation).
     pub fn push_minimap(&mut self, viewport: (u32, u32), state: &MinimapOverlayState) {
-        self.rects.extend(rects_minimap(viewport.0, viewport.1, state));
+        push_minimap_into(&mut self.rects, viewport.0, viewport.1, state);
     }
 
     /// Appends crisp diagonal reticle hitmarker quads around screen center
     /// (**UNVERIFIED** host stand-in presentation).
     pub fn push_hitmarker(&mut self, viewport: (u32, u32), state: &HitmarkerOverlayState) {
-        self.rects.extend(rects_hitmarker(viewport.0, viewport.1, state));
+        push_hitmarker_into(&mut self.rects, viewport.0, viewport.1, state);
     }
 
     /// Appends directional incoming-damage warning chevrons around the reticle ring
     /// (**UNVERIFIED** host stand-in presentation).
     pub fn push_directional_damage(&mut self, viewport: (u32, u32), arcs: &[DirectionalDamageArc]) {
-        self.rects
-            .extend(rects_directional_damage(viewport.0, viewport.1, arcs));
+        push_directional_damage_into(&mut self.rects, viewport.0, viewport.1, arcs);
     }
 
     /// Appends floating `+XP` kill popups near the bottom-center XP bar and an optional golden-orange
@@ -3436,8 +3436,7 @@ impl OverlayRenderer {
         popups: &[XpPopupEntry],
         level_up: Option<&LevelUpBannerState>,
     ) {
-        self.rects
-            .extend(rects_xp_and_level_up(viewport.0, viewport.1, popups, level_up));
+        push_xp_and_level_up_above_into(&mut self.rects, viewport.0, viewport.1, popups, level_up, None);
     }
 
     /// Variant of [`Self::push_xp_and_level_up`] that keeps floating `+XP` popups cleanly above
@@ -3450,32 +3449,33 @@ impl OverlayRenderer {
         level_up: Option<&LevelUpBannerState>,
         subtitle_top_y: Option<f32>,
     ) {
-        self.rects.extend(rects_xp_and_level_up_above(
+        push_xp_and_level_up_above_into(
+            &mut self.rects,
             viewport.0,
             viewport.1,
             popups,
             level_up,
             subtitle_top_y,
-        ));
+        );
     }
 
     /// Appends a Borderlands-style full-screen scoped optic reticle overlay
     /// (**UNVERIFIED** host stand-in presentation).
     pub fn push_scope_overlay(&mut self, viewport: (u32, u32), state: &ScopeOverlayState) {
-        self.rects.extend(rects_scope_overlay(viewport.0, viewport.1, state));
+        push_scope_overlay_into(&mut self.rects, viewport.0, viewport.1, state);
     }
 
     /// Appends a Borderlands-style freeze-frame graphic-novel boss intro splash card
     /// (lane STORY-D2; **UNVERIFIED** host stand-in presentation).
     pub fn push_boss_intro_card(&mut self, viewport: (u32, u32), view: &BossIntroCardView) {
-        self.rects.extend(rects_boss_intro_card(viewport.0, viewport.1, view));
+        push_boss_intro_card_into(&mut self.rects, viewport.0, viewport.1, view);
     }
 
     /// Appends a BL2-styled 3D world-space mission waypoint diamond reticle (or edge-clamped
     /// directional chevron when off-screen) with distance readout beneath it
     /// (lane L6-4; **UNVERIFIED** host HUD stand-in).
     pub fn push_world_waypoint_diamond(&mut self, vp: [f32; 2], wp: &WorldWaypointOverlayView) {
-        self.rects.extend(rects_world_waypoint_diamond(vp, wp));
+        push_world_waypoint_diamond_into(&mut self.rects, vp, wp);
     }
 }
 
@@ -3601,13 +3601,19 @@ fn push_radar_elevation_caret(out: &mut Vec<Rect>, cx: f32, cy: f32, up: bool, s
 /// and behind maps to the bottom. Non-finite blips are skipped, non-finite player state returns empty, and
 /// `radar_range_uu <= 0` safely omits blip projection without dividing by zero.
 pub fn rects_minimap(width: u32, height: u32, state: &MinimapOverlayState) -> Vec<Rect> {
+    let mut out = Vec::new();
+    push_minimap_into(&mut out, width, height, state);
+    out
+}
+
+fn push_minimap_into(out: &mut Vec<Rect>, width: u32, height: u32, state: &MinimapOverlayState) {
     if !state.visible
         || width == 0
         || height == 0
         || !state.player_pos.iter().all(|v| v.is_finite())
         || !state.player_yaw_rad.is_finite()
     {
-        return Vec::new();
+        return;
     }
 
     let (w, h) = (width as f32, height as f32);
@@ -3627,7 +3633,8 @@ pub fn rects_minimap(width: u32, height: u32, state: &MinimapOverlayState) -> Ve
     let cy = y0 + actual_h * 0.5;
     let half_map = actual_w.min(actual_h) * 0.5;
 
-    let mut out = Vec::with_capacity(256 + state.blips.len().min(MAX_MINIMAP_BLIPS) * 12);
+    let start_len = out.len();
+    out.reserve(256 + state.blips.len().min(MAX_MINIMAP_BLIPS) * 12);
 
     // 1. Sleek translucent dark-blue ECHO slate interior + subtle radar rings & cardinal ticks.
     out.push(Rect::new(x0, y0, x1, y1, MINIMAP_BG));
@@ -3635,7 +3642,7 @@ pub fn rects_minimap(width: u32, height: u32, state: &MinimapOverlayState) -> Ve
     let inner_inset = (2.0 * vp_scale).clamp(1.0, 2.5);
     if actual_w > inner_inset * 2.0 + 4.0 && actual_h > inner_inset * 2.0 + 4.0 {
         push_frame_outline(
-            &mut out,
+            out,
             x0 + inner_inset,
             y0 + inner_inset,
             x1 - inner_inset,
@@ -3651,8 +3658,8 @@ pub fn rects_minimap(width: u32, height: u32, state: &MinimapOverlayState) -> Ve
     // Subtle range rings (inner 50% ring + outer radar rim ring) & subtle cardinal rim ticks.
     let outer_ring_r = (half_map - 12.0 * vp_scale).max(6.0);
     let inner_ring_r = outer_ring_r * 0.52;
-    push_radar_circle_ring(&mut out, cx, cy, inner_ring_r, 1.0 * vp_scale, 36, MINIMAP_GRID);
-    push_radar_circle_ring(&mut out, cx, cy, outer_ring_r, 1.2 * vp_scale, 48, MINIMAP_RING);
+    push_radar_circle_ring(out, cx, cy, inner_ring_r, 1.0 * vp_scale, 36, MINIMAP_GRID);
+    push_radar_circle_ring(out, cx, cy, outer_ring_r, 1.2 * vp_scale, 48, MINIMAP_RING);
     let tick_len = (4.0 * vp_scale).clamp(2.0, 5.0);
     let tick_half = (0.75 * vp_scale).clamp(0.5, 1.0);
     out.push(Rect::new(cx - tick_half, y0 + 3.0, cx + tick_half, y0 + 3.0 + tick_len, MINIMAP_RING));
@@ -3662,7 +3669,7 @@ pub fn rects_minimap(width: u32, height: u32, state: &MinimapOverlayState) -> Ve
 
     // Thin crisp cyan-blue BL2 ECHO border + sleek corner brackets.
     let border_t = (1.5 * vp_scale).clamp(1.0, 2.0);
-    push_frame_outline(&mut out, x0, y0, x1, y1, border_t, MINIMAP_BORDER);
+    push_frame_outline(out, x0, y0, x1, y1, border_t, MINIMAP_BORDER);
     let bracket_len = (12.0 * vp_scale).min(actual_w * 0.20);
     let bracket_t = (2.0 * vp_scale).clamp(1.0, 3.0);
     // All 4 sleek luminous ECHO corner brackets.
@@ -3702,7 +3709,7 @@ pub fn rects_minimap(width: u32, height: u32, state: &MinimapOverlayState) -> Ve
             MINIMAP_NORTH_BG,
         ));
         push_frame_outline(
-            &mut out,
+            out,
             nx - n_w * 0.5 - pad_n,
             ny - n_h * 0.5 - pad_n,
             nx + n_w * 0.5 + pad_n,
@@ -3710,7 +3717,7 @@ pub fn rects_minimap(width: u32, height: u32, state: &MinimapOverlayState) -> Ve
             1.0,
             MINIMAP_BORDER,
         );
-        push_bitmap_text(&mut out, nx - n_w * 0.5, ny - n_h * 0.5, n_scale, "N", MINIMAP_NORTH_FG);
+        push_bitmap_text(out, nx - n_w * 0.5, ny - n_h * 0.5, n_scale, "N", MINIMAP_NORTH_FG);
     }
 
     // 3. World-space-to-heading-rotated blips clamped smoothly to the circular radar rim.
@@ -3753,7 +3760,7 @@ pub fn rects_minimap(width: u32, height: u32, state: &MinimapOverlayState) -> Ve
             match blip.kind {
                 MinimapBlipKind::Enemy => {
                     let r = (3.4 * vp_scale).clamp(2.2, 5.5);
-                    push_radar_dot(&mut out, bx, by, r, MINIMAP_BLIP_ENEMY, MINIMAP_BLIP_OUTLINE);
+                    push_radar_dot(out, bx, by, r, MINIMAP_BLIP_ENEMY, MINIMAP_BLIP_OUTLINE);
                     if dz.is_finite() && dz.abs() > MINIMAP_ELEVATION_THRESHOLD_UU {
                         let up = dz > 0.0;
                         let elev_y = if up {
@@ -3761,29 +3768,29 @@ pub fn rects_minimap(width: u32, height: u32, state: &MinimapOverlayState) -> Ve
                         } else {
                             by + r + 2.6 * vp_scale
                         };
-                        push_radar_elevation_caret(&mut out, bx, elev_y, up, vp_scale);
+                        push_radar_elevation_caret(out, bx, elev_y, up, vp_scale);
                     }
                 }
                 MinimapBlipKind::FriendlyNpc => {
                     let r = (3.2 * vp_scale).clamp(2.0, 5.0);
-                    push_radar_dot(&mut out, bx, by, r, MINIMAP_BLIP_FRIENDLY, MINIMAP_BLIP_OUTLINE);
+                    push_radar_dot(out, bx, by, r, MINIMAP_BLIP_FRIENDLY, MINIMAP_BLIP_OUTLINE);
                 }
                 MinimapBlipKind::Vendor => {
                     let half = (3.6 * vp_scale).clamp(2.4, 5.5);
-                    push_radar_square(&mut out, bx, by, half, MINIMAP_BLIP_VENDOR, MINIMAP_BLIP_OUTLINE);
+                    push_radar_square(out, bx, by, half, MINIMAP_BLIP_VENDOR, MINIMAP_BLIP_OUTLINE);
                 }
                 MinimapBlipKind::FastTravel => {
                     let half = (4.4 * vp_scale).clamp(2.8, 6.5);
-                    push_radar_diamond(&mut out, bx, by, half, MINIMAP_BLIP_FAST_TRAVEL, MINIMAP_BLIP_OUTLINE);
+                    push_radar_diamond(out, bx, by, half, MINIMAP_BLIP_FAST_TRAVEL, MINIMAP_BLIP_OUTLINE);
                 }
                 MinimapBlipKind::MissionObjective => {
                     let half = (5.0 * vp_scale).clamp(3.2, 7.5);
-                    push_radar_diamond(&mut out, bx, by, half, MINIMAP_BLIP_OBJECTIVE, MINIMAP_BLIP_OUTLINE);
+                    push_radar_diamond(out, bx, by, half, MINIMAP_BLIP_OBJECTIVE, MINIMAP_BLIP_OUTLINE);
                 }
                 MinimapBlipKind::LootRare => {
                     let half = (4.2 * vp_scale).clamp(2.6, 6.5);
                     push_radar_star(
-                        &mut out,
+                        out,
                         bx,
                         by,
                         half,
@@ -3795,7 +3802,7 @@ pub fn rects_minimap(width: u32, height: u32, state: &MinimapOverlayState) -> Ve
                 MinimapBlipKind::LootLegendary => {
                     let half = (4.8 * vp_scale).clamp(3.0, 7.2);
                     push_radar_star(
-                        &mut out,
+                        out,
                         bx,
                         by,
                         half,
@@ -3806,7 +3813,7 @@ pub fn rects_minimap(width: u32, height: u32, state: &MinimapOverlayState) -> Ve
                 }
                 MinimapBlipKind::TurretOrCompanion => {
                     let half = (3.8 * vp_scale).clamp(2.4, 6.0);
-                    push_radar_chevron_up(&mut out, bx, by, half, MINIMAP_BLIP_COMPANION, MINIMAP_BLIP_OUTLINE);
+                    push_radar_chevron_up(out, bx, by, half, MINIMAP_BLIP_COMPANION, MINIMAP_BLIP_OUTLINE);
                 }
             }
             rendered += 1;
@@ -3816,7 +3823,7 @@ pub fn rects_minimap(width: u32, height: u32, state: &MinimapOverlayState) -> Ve
     // 4. Centered player directional chevron pointing up (drawn last so it stays readable over nearby blips).
     let player_half = (5.6 * vp_scale).clamp(3.5, 8.5);
     push_radar_chevron_up(
-        &mut out,
+        out,
         cx,
         cy,
         player_half,
@@ -3826,8 +3833,7 @@ pub fn rects_minimap(width: u32, height: u32, state: &MinimapOverlayState) -> Ve
 
     // Lane UI-PARITY-C: intentionally omit any raw package-stem footer strip (`SOUTHERNSHELF_P`,
     // `SANCTUARY_P`, etc.) below the minimap so the top-right ECHO radar stays sleek and uncluttered.
-    clamp_rects_to_viewport(&mut out, width, height);
-    out
+    clamp_rects_from(out, start_len, w, h);
 }
 
 fn push_diagonal_tick(
@@ -3886,13 +3892,19 @@ fn push_diagonal_tick(
 /// Draws 4 diagonal ticks (white on normal hit, vivid red + wider flare on `is_crit`, double-tick outer
 /// accent on `is_kill`, optional elemental tint), fading smoothly by `state.alpha.clamp(0.0, 1.0)`.
 pub fn rects_hitmarker(width: u32, height: u32, state: &HitmarkerOverlayState) -> Vec<Rect> {
+    let mut out = Vec::new();
+    push_hitmarker_into(&mut out, width, height, state);
+    out
+}
+
+fn push_hitmarker_into(out: &mut Vec<Rect>, width: u32, height: u32, state: &HitmarkerOverlayState) {
     if width == 0 || height == 0 || !state.alpha.is_finite() || state.alpha <= 0.0 {
-        return Vec::new();
+        return;
     }
     let alpha_f = state.alpha.clamp(0.0, 1.0);
     let alpha_u8 = scale_alpha(255, alpha_f);
     if alpha_u8 == 0 {
-        return Vec::new();
+        return;
     }
 
     let (w, h) = (width as f32, height as f32);
@@ -3927,12 +3939,13 @@ pub fn rects_hitmarker(width: u32, height: u32, state: &HitmarkerOverlayState) -
         (6.5 * scale, 14.5 * scale, 1.05 * scale)
     };
 
-    let mut out = Vec::with_capacity(if state.is_kill { 160 } else { 96 });
+    let start_len = out.len();
+    out.reserve(if state.is_kill { 160 } else { 96 });
     let dirs = [(-1.0_f32, -1.0_f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)];
 
     for (dx, dy) in dirs {
         push_diagonal_tick(
-            &mut out,
+            out,
             cx,
             cy,
             dx,
@@ -3949,7 +3962,7 @@ pub fn rects_hitmarker(width: u32, height: u32, state: &HitmarkerOverlayState) -
         {
             let tip_col = [elem[0], elem[1], elem[2], alpha_u8];
             push_diagonal_tick(
-                &mut out,
+                out,
                 cx,
                 cy,
                 dx,
@@ -3972,7 +3985,7 @@ pub fn rects_hitmarker(width: u32, height: u32, state: &HitmarkerOverlayState) -
             let k_inner = outer_r + 3.5 * scale;
             let k_outer = outer_r + 9.5 * scale;
             push_diagonal_tick(
-                &mut out,
+                out,
                 cx,
                 cy,
                 dx,
@@ -3986,8 +3999,7 @@ pub fn rects_hitmarker(width: u32, height: u32, state: &HitmarkerOverlayState) -
         }
     }
 
-    clamp_rects_to_viewport(&mut out, width, height);
-    out
+    clamp_rects_from(out, start_len, w, h);
 }
 
 /// Builds curved/segmented directional damage indicator chevrons around the screen-center reticle ring
@@ -3997,8 +4009,19 @@ pub fn rects_hitmarker(width: u32, height: u32, state: &HitmarkerOverlayState) -
 /// `relative_yaw_rad`: `0` = ahead/top, `PI` = behind/bottom, `+PI/2` = right, `-PI/2` = left.
 /// Shield hits tint blue-cyan; health hits tint vivid crimson red.
 pub fn rects_directional_damage(width: u32, height: u32, arcs: &[DirectionalDamageArc]) -> Vec<Rect> {
+    let mut out = Vec::new();
+    push_directional_damage_into(&mut out, width, height, arcs);
+    out
+}
+
+fn push_directional_damage_into(
+    out: &mut Vec<Rect>,
+    width: u32,
+    height: u32,
+    arcs: &[DirectionalDamageArc],
+) {
     if width == 0 || height == 0 || arcs.is_empty() {
-        return Vec::new();
+        return;
     }
     let (w, h) = (width as f32, height as f32);
     let (cx, cy) = (w * 0.5, h * 0.5);
@@ -4006,7 +4029,8 @@ pub fn rects_directional_damage(width: u32, height: u32, arcs: &[DirectionalDama
     let ring_radius = (110.0 * scale).min(w * 0.42).min(h * 0.42).max(20.0);
     let half_span_rad = 0.40_f64;
 
-    let mut out = Vec::with_capacity(arcs.len().min(MAX_DIRECTIONAL_DAMAGE_ARCS) * 28);
+    let start_len = out.len();
+    out.reserve(arcs.len().min(MAX_DIRECTIONAL_DAMAGE_ARCS) * 28);
     let mut rendered = 0usize;
 
     for arc in arcs {
@@ -4061,8 +4085,7 @@ pub fn rects_directional_damage(width: u32, height: u32, arcs: &[DirectionalDama
         rendered += 1;
     }
 
-    clamp_rects_to_viewport(&mut out, width, height);
-    out
+    clamp_rects_from(out, start_len, w, h);
 }
 
 /// Builds floating `+XP` kill popups near the bottom-center XP bar and an optional celebratory
@@ -4087,12 +4110,26 @@ pub fn rects_xp_and_level_up_above(
     level_up: Option<&LevelUpBannerState>,
     subtitle_top_y: Option<f32>,
 ) -> Vec<Rect> {
+    let mut out = Vec::new();
+    push_xp_and_level_up_above_into(&mut out, width, height, popups, level_up, subtitle_top_y);
+    out
+}
+
+fn push_xp_and_level_up_above_into(
+    out: &mut Vec<Rect>,
+    width: u32,
+    height: u32,
+    popups: &[XpPopupEntry],
+    level_up: Option<&LevelUpBannerState>,
+    subtitle_top_y: Option<f32>,
+) {
     if width == 0 || height == 0 {
-        return Vec::new();
+        return;
     }
     let (w, h) = (width as f32, height as f32);
     let vp_scale = (h / 720.0).clamp(0.6, 1.5);
-    let mut out = Vec::with_capacity(popups.len().min(MAX_XP_POPUPS) * 40 + if level_up.is_some() { 160 } else { 0 });
+    let start_len = out.len();
+    out.reserve(popups.len().min(MAX_XP_POPUPS) * 40 + if level_up.is_some() { 160 } else { 0 });
 
     // 1. Floating `+XP` popups rising gently near bottom-center XP bar (lifted above active
     //    subtitle banner when present so `+XP` never collides with dialogue text). Renders clean
@@ -4162,17 +4199,18 @@ pub fn rects_xp_and_level_up_above(
 
         let num_part = format!("+{xp_amount}");
         let suffix_part = " XP";
-        let full_text = format!("{num_part}{suffix_part}");
-        let total_w = text_width_5x7(&full_text, xp_scale);
+        let num_chars = num_part.chars().count();
+        let total_chars = num_chars + suffix_part.len();
+        let total_w = (total_chars as f32) * 6.0 * xp_scale - xp_scale;
 
         let cyan_col = [XP_POPUP_CYAN_RGB[0], XP_POPUP_CYAN_RGB[1], XP_POPUP_CYAN_RGB[2], text_a];
         let gold_col = [XP_POPUP_GOLD_RGB[0], XP_POPUP_GOLD_RGB[1], XP_POPUP_GOLD_RGB[2], text_a];
 
         let tx = ((w - total_w) * 0.5).clamp(4.0, (w - total_w - 4.0).max(4.0));
         let ty = py0 + ((py1 - py0) - xp_glyph_h) * 0.5;
-        push_shadowed_bitmap_text(&mut out, tx, ty, xp_scale, &num_part, gold_col);
-        let suffix_x = tx + (num_part.chars().count() as f32) * 6.0 * xp_scale;
-        push_shadowed_bitmap_text(&mut out, suffix_x, ty, xp_scale, suffix_part, cyan_col);
+        push_shadowed_bitmap_text(out, tx, ty, xp_scale, &num_part, gold_col);
+        let suffix_x = tx + (num_chars as f32) * 6.0 * xp_scale;
+        push_shadowed_bitmap_text(out, suffix_x, ty, xp_scale, suffix_part, cyan_col);
     }
 
     // 2. Celebratory golden-orange "LEVEL UP! — LEVEL {N}" banner across upper-center screen.
@@ -4253,18 +4291,17 @@ pub fn rects_xp_and_level_up_above(
 
             let tx = bx0 + ((bx1 - bx0) - title_w) * 0.5;
             let ty = by0 + pad_y;
-            push_shadowed_bitmap_text(&mut out, tx, ty, title_scale, &title_fit, gold_col);
+            push_shadowed_bitmap_text(out, tx, ty, title_scale, &title_fit, gold_col);
 
             if lu.skill_point_awarded {
                 let sx = bx0 + ((bx1 - bx0) - sub_w) * 0.5;
                 let sy = ty + title_h + sub_gap;
-                push_shadowed_bitmap_text(&mut out, sx, sy, sub_scale, sub_raw, skill_col);
+                push_shadowed_bitmap_text(out, sx, sy, sub_scale, sub_raw, skill_col);
             }
         }
     }
 
-    clamp_rects_to_viewport(&mut out, width, height);
-    out
+    clamp_rects_from(out, start_len, w, h);
 }
 
 /// Emits a hollow stepped BL2-styled diamond frame centered at `(cx, cy)`
@@ -4346,6 +4383,16 @@ fn push_waypoint_edge_chevron(
 /// Returns an empty vector when `vp` is invalid/zero, any coordinate/distance is non-finite, or
 /// `wp.distance_m < 3.0` (so the reticle never clutters close-up interaction prompts).
 pub fn rects_world_waypoint_diamond(vp: [f32; 2], wp: &WorldWaypointOverlayView) -> Vec<OverlayRect> {
+    let mut out = Vec::new();
+    push_world_waypoint_diamond_into(&mut out, vp, wp);
+    out
+}
+
+fn push_world_waypoint_diamond_into(
+    out: &mut Vec<OverlayRect>,
+    vp: [f32; 2],
+    wp: &WorldWaypointOverlayView,
+) {
     let (w, h) = (vp[0], vp[1]);
     if !w.is_finite()
         || !h.is_finite()
@@ -4356,7 +4403,7 @@ pub fn rects_world_waypoint_diamond(vp: [f32; 2], wp: &WorldWaypointOverlayView)
         || !wp.distance_m.is_finite()
         || wp.distance_m < WORLD_WAYPOINT_MIN_DISTANCE_M
     {
-        return Vec::new();
+        return;
     }
 
     let vp_scale = (h / 720.0).clamp(0.5, 2.5);
@@ -4425,11 +4472,14 @@ pub fn rects_world_waypoint_diamond(vp: [f32; 2], wp: &WorldWaypointOverlayView)
         (WORLD_WAYPOINT_PRIMARY_CYAN, WORLD_WAYPOINT_PRIMARY_GOLD)
     };
 
-    let mut out = Vec::with_capacity(140);
+    let trimmed_label = wp.label.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let est_label_rects = trimmed_label.map_or(0, |s| s.len().min(24) * 16 + 4);
+    let start_len = out.len();
+    out.reserve(160 + est_label_rects);
 
     // 1. Nested hollow BL2 diamond reticle + equatorial wing ticks + bright center pip.
     push_hollow_waypoint_diamond(
-        &mut out,
+        out,
         cx,
         cy,
         outer_half,
@@ -4470,7 +4520,7 @@ pub fn rects_world_waypoint_diamond(vp: [f32; 2], wp: &WorldWaypointOverlayView)
         ring_col,
     ));
 
-    push_radar_diamond(&mut out, cx, cy, inner_half, inner_col, WORLD_WAYPOINT_OUTLINE);
+    push_radar_diamond(out, cx, cy, inner_half, inner_col, WORLD_WAYPOINT_OUTLINE);
     out.push(Rect::new(
         cx - pip_half,
         cy - pip_half,
@@ -4483,7 +4533,7 @@ pub fn rects_world_waypoint_diamond(vp: [f32; 2], wp: &WorldWaypointOverlayView)
     if let Some((ux, uy)) = edge_dir {
         let chev_dist = outer_half + 10.5 * vp_scale;
         push_waypoint_edge_chevron(
-            &mut out,
+            out,
             cx + ux * chev_dist,
             cy + uy * chev_dist,
             ux,
@@ -4512,7 +4562,7 @@ pub fn rects_world_waypoint_diamond(vp: [f32; 2], wp: &WorldWaypointOverlayView)
     let dx0 = (cx - pill_w * 0.5).clamp(4.0, (w - 4.0 - pill_w).max(4.0));
     out.push(Rect::new(dx0, dy0, dx0 + pill_w, dy0 + pill_h, WORLD_WAYPOINT_DIST_BG));
     push_shadowed_bitmap_text(
-        &mut out,
+        out,
         dx0 + dist_pad_x,
         dy0 + dist_pad_y,
         dist_scale,
@@ -4521,43 +4571,30 @@ pub fn rects_world_waypoint_diamond(vp: [f32; 2], wp: &WorldWaypointOverlayView)
     );
 
     // 4. Optional short label cleanly centered above the diamond when supplied.
-    if let Some(ref raw_label) = wp.label {
-        let trimmed = raw_label.trim();
-        if !trimmed.is_empty() {
-            let lbl_fit = fit_text(trimmed, 24);
-            let lbl_scale = (1.15 * vp_scale).clamp(0.9, 2.0);
-            let lbl_w = text_width_5x7(&lbl_fit, lbl_scale);
-            let lbl_h = 7.0 * lbl_scale;
-            let lbl_pad_x = 4.0 * vp_scale;
-            let lbl_pad_y = 2.0 * vp_scale;
-            let lbl_pw = lbl_w + lbl_pad_x * 2.0;
-            let lbl_ph = lbl_h + lbl_pad_y * 2.0;
-            let ly0 = (cy - outer_half - 5.0 * vp_scale - lbl_ph).max(4.0);
-            let lx0 = (cx - lbl_pw * 0.5).clamp(4.0, (w - 4.0 - lbl_pw).max(4.0));
-            out.push(Rect::new(lx0, ly0, lx0 + lbl_pw, ly0 + lbl_ph, WORLD_WAYPOINT_DIST_BG));
-            push_shadowed_bitmap_text(
-                &mut out,
-                lx0 + lbl_pad_x,
-                ly0 + lbl_pad_y,
-                lbl_scale,
-                &lbl_fit,
-                WORLD_WAYPOINT_LABEL_TEXT,
-            );
-        }
+    if let Some(trimmed) = trimmed_label {
+        let lbl_fit = fit_text(trimmed, 24);
+        let lbl_scale = (1.15 * vp_scale).clamp(0.9, 2.0);
+        let lbl_w = text_width_5x7(&lbl_fit, lbl_scale);
+        let lbl_h = 7.0 * lbl_scale;
+        let lbl_pad_x = 4.0 * vp_scale;
+        let lbl_pad_y = 2.0 * vp_scale;
+        let lbl_pw = lbl_w + lbl_pad_x * 2.0;
+        let lbl_ph = lbl_h + lbl_pad_y * 2.0;
+        let ly0 = (cy - outer_half - 5.0 * vp_scale - lbl_ph).max(4.0);
+        let lx0 = (cx - lbl_pw * 0.5).clamp(4.0, (w - 4.0 - lbl_pw).max(4.0));
+        out.push(Rect::new(lx0, ly0, lx0 + lbl_pw, ly0 + lbl_ph, WORLD_WAYPOINT_DIST_BG));
+        push_shadowed_bitmap_text(
+            out,
+            lx0 + lbl_pad_x,
+            ly0 + lbl_pad_y,
+            lbl_scale,
+            &lbl_fit,
+            WORLD_WAYPOINT_LABEL_TEXT,
+        );
     }
 
-    // Clamp every emitted rectangle strictly inside `[0..=w] x [0..=h]`.
-    out.retain_mut(|r| {
-        if !r.x0.is_finite() || !r.y0.is_finite() || !r.x1.is_finite() || !r.y1.is_finite() {
-            return false;
-        }
-        r.x0 = r.x0.clamp(0.0, w);
-        r.x1 = r.x1.clamp(0.0, w);
-        r.y0 = r.y0.clamp(0.0, h);
-        r.y1 = r.y1.clamp(0.0, h);
-        r.x1 > r.x0 && r.y1 > r.y0
-    });
-    out
+    // Clamp every newly emitted rectangle strictly inside `[0..=w] x [0..=h]`.
+    clamp_rects_from(out, start_len, w, h);
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -4681,19 +4718,25 @@ fn push_scope_radial_tick(
 /// - bottom-right in-lens zoom magnification readout (`"{}.{}X"` via integer tenths) and a right-bezel
 ///   vertical segmented ammo gauge driven by `state.ammo_ratio.clamp(0.0, 1.0)`.
 pub fn rects_scope_overlay(width: u32, height: u32, state: &ScopeOverlayState) -> Vec<Rect> {
+    let mut out = Vec::new();
+    push_scope_overlay_into(&mut out, width, height, state);
+    out
+}
+
+fn push_scope_overlay_into(out: &mut Vec<Rect>, width: u32, height: u32, state: &ScopeOverlayState) {
     if width == 0 || height == 0 || !state.alpha.is_finite() || state.alpha <= 0.01 {
-        return Vec::new();
+        return;
     }
     let alpha_f = state.alpha.clamp(0.0, 1.0);
     if scale_alpha(255, alpha_f) == 0 {
-        return Vec::new();
+        return;
     }
 
     let (w, h) = (width as f32, height as f32);
     let (cx, cy) = (w * 0.5, h * 0.5);
     let radius = w.min(h) * SCOPE_APERTURE_RADIUS_FRAC;
     if !radius.is_finite() || radius <= 0.0 {
-        return Vec::new();
+        return;
     }
 
     let elem_rgb = state.element_rgb.and_then(|rgb| {
@@ -4770,7 +4813,8 @@ pub fn rects_scope_overlay(width: u32, height: u32, state: &ScopeOverlayState) -
         scale_alpha(255, alpha_f),
     ];
 
-    let mut out = Vec::with_capacity(512);
+    let start_len = out.len();
+    out.reserve(512);
 
     // 1. Dark outer scope housing vignette framing a smooth circular viewing aperture.
     // Cosine-spaced scanline bands subdivide poles finely where dx/dy is large so the lens
@@ -4820,15 +4864,15 @@ pub fn rects_scope_overlay(width: u32, height: u32, state: &ScopeOverlayState) -
     }
 
     if radius < 10.0 {
-        clamp_rects_to_viewport(&mut out, width, height);
-        return out;
+        clamp_rects_from(out, start_len, w, h);
+        return;
     }
 
     let scale = (radius / 310.0).clamp(0.25, 1.8);
 
     // 2. Inner lens rim & manufacturer bezel accents along the aperture perimeter.
     push_scope_ring_segments(
-        &mut out,
+        out,
         cx,
         cy,
         radius,
@@ -4839,7 +4883,7 @@ pub fn rects_scope_overlay(width: u32, height: u32, state: &ScopeOverlayState) -
     );
     let rim_r = radius * 0.984;
     push_scope_ring_segments(
-        &mut out,
+        out,
         cx,
         cy,
         rim_r,
@@ -4849,7 +4893,7 @@ pub fn rects_scope_overlay(width: u32, height: u32, state: &ScopeOverlayState) -
         rim_glow_col,
     );
     push_scope_ring_segments(
-        &mut out,
+        out,
         cx,
         cy,
         rim_r,
@@ -4870,7 +4914,7 @@ pub fn rects_scope_overlay(width: u32, height: u32, state: &ScopeOverlayState) -
         ScopeReticleStyle::HyperionTech => {
             for &ang in &diag_angles {
                 push_scope_radial_tick(
-                    &mut out,
+                    out,
                     cx,
                     cy,
                     ang,
@@ -4898,7 +4942,7 @@ pub fn rects_scope_overlay(width: u32, height: u32, state: &ScopeOverlayState) -
         ScopeReticleStyle::MaliwanElemental => {
             // Sleek secondary elemental inner rim arc highlights.
             push_scope_ring_segments(
-                &mut out,
+                out,
                 cx,
                 cy,
                 radius * 0.952,
@@ -4917,7 +4961,7 @@ pub fn rects_scope_overlay(width: u32, height: u32, state: &ScopeOverlayState) -
         ScopeReticleStyle::JakobsClassic => {
             // Classic double antique-brass perimeter ring.
             push_scope_ring_segments(
-                &mut out,
+                out,
                 cx,
                 cy,
                 radius * 0.956,
@@ -4932,7 +4976,7 @@ pub fn rects_scope_overlay(width: u32, height: u32, state: &ScopeOverlayState) -
             for k in 0..12 {
                 let ang = (k as f64 / 12.0) * std::f64::consts::TAU;
                 push_scope_radial_tick(
-                    &mut out,
+                    out,
                     cx,
                     cy,
                     ang,
@@ -4952,7 +4996,7 @@ pub fn rects_scope_overlay(width: u32, height: u32, state: &ScopeOverlayState) -
                 std::f64::consts::FRAC_PI_2 + 0.16,
             ] {
                 push_scope_radial_tick(
-                    &mut out,
+                    out,
                     cx,
                     cy,
                     ang,
@@ -4975,7 +5019,7 @@ pub fn rects_scope_overlay(width: u32, height: u32, state: &ScopeOverlayState) -
             // Chunky hazard-amber diagonal bezel clamps.
             for &ang in &diag_angles {
                 push_scope_radial_tick(
-                    &mut out,
+                    out,
                     cx,
                     cy,
                     ang,
@@ -4989,7 +5033,7 @@ pub fn rects_scope_overlay(width: u32, height: u32, state: &ScopeOverlayState) -
         ScopeReticleStyle::StandardCrosshair => {
             for &ang in &diag_angles {
                 push_scope_radial_tick(
-                    &mut out,
+                    out,
                     cx,
                     cy,
                     ang,
@@ -5275,11 +5319,10 @@ pub fn rects_scope_overlay(width: u32, height: u32, state: &ScopeOverlayState) -
         out.push(Rect::new(px0, py0, px1, py1, pill_bg));
         out.push(Rect::new(px0, py0, px1, py0 + (1.2 * scale).clamp(0.8, 2.0), rim_col));
         out.push(Rect::new(px0, py0, px0 + (2.5 * scale).clamp(1.2, 3.8), py1, rim_col));
-        push_shadowed_bitmap_text(&mut out, px0 + pad_x, py0 + pad_y, z_scale, &zoom_text, accent_col);
+        push_shadowed_bitmap_text(out, px0 + pad_x, py0 + pad_y, z_scale, &zoom_text, accent_col);
     }
 
-    clamp_rects_to_viewport(&mut out, width, height);
-    out
+    clamp_rects_from(out, start_len, w, h);
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -5803,6 +5846,12 @@ fn push_boss_title_text(
 /// Strictly clamps all emitted [`Rect`] coordinates inside `[0, width] x [0, height]` and returns an
 /// empty `Vec` on zero viewport, blank title, or non-finite / out-of-range progress.
 pub fn rects_boss_intro_card(width: u32, height: u32, view: &BossIntroCardView) -> Vec<Rect> {
+    let mut out = Vec::new();
+    push_boss_intro_card_into(&mut out, width, height, view);
+    out
+}
+
+fn push_boss_intro_card_into(out: &mut Vec<Rect>, width: u32, height: u32, view: &BossIntroCardView) {
     let clean_title = view.title.trim();
     if width == 0
         || height == 0
@@ -5810,7 +5859,7 @@ pub fn rects_boss_intro_card(width: u32, height: u32, view: &BossIntroCardView) 
         || !view.progress.is_finite()
         || !(0.0..=1.0).contains(&view.progress)
     {
-        return Vec::new();
+        return;
     }
 
     let choreo = boss_intro_choreography(view.progress);
@@ -5818,7 +5867,7 @@ pub fn rects_boss_intro_card(width: u32, height: u32, view: &BossIntroCardView) 
         && scale_alpha(255, choreo.title_alpha) == 0
         && scale_alpha(255, choreo.flavor_alpha) == 0
     {
-        return Vec::new();
+        return;
     }
 
     let (w, h) = (width as f32, height as f32);
@@ -5897,7 +5946,8 @@ pub fn rects_boss_intro_card(width: u32, height: u32, view: &BossIntroCardView) 
         scale_alpha(255, flavor_alpha_f),
     ];
 
-    let mut out = Vec::with_capacity(512);
+    let start_len = out.len();
+    out.reserve(512);
 
     // 1. Subtle freeze-frame comic wash so the frozen boss stays readable behind the splash card.
     let freeze_f = if view.freeze_alpha.is_finite() {
@@ -5981,7 +6031,7 @@ pub fn rects_boss_intro_card(width: u32, height: u32, view: &BossIntroCardView) 
     let fitted_tagline = if has_tagline {
         fit_text(&upper_tagline, max_tag_chars)
     } else {
-        String::new()
+        Cow::Borrowed("")
     };
     let tag_w = text_width_5x7(&fitted_tagline, tag_scale);
     let tag_h = 7.0 * tag_scale;
@@ -5997,8 +6047,8 @@ pub fn rects_boss_intro_card(width: u32, height: u32, view: &BossIntroCardView) 
         .min(h - bar_h_full.min(h * 0.15))
         .max(banner_y0);
     if banner_y1 <= banner_y0 {
-        clamp_rects_to_viewport(&mut out, width, height);
-        return out;
+        clamp_rects_from(out, start_len, w, h);
+        return;
     }
 
     // Staged horizontal choreography driven by `boss_intro_choreography(view.progress)`.
@@ -6020,7 +6070,7 @@ pub fn rects_boss_intro_card(width: u32, height: u32, view: &BossIntroCardView) 
 
         // Offset heavy comic-ink drop-plate behind the banner.
         push_slanted_slab(
-            &mut out,
+            out,
             x0_top + drop_off_x,
             x1_top + flare_w + drop_off_x,
             x0_bot + drop_off_x,
@@ -6033,7 +6083,7 @@ pub fn rects_boss_intro_card(width: u32, height: u32, view: &BossIntroCardView) 
 
         // Saturated primary accent slash extending past the slanted right cut.
         push_slanted_slab(
-            &mut out,
+            out,
             x0_top - (2.0 * vp_scale).clamp(1.0, 4.0),
             x1_top + flare_w,
             x0_bot - (2.0 * vp_scale).clamp(1.0, 4.0),
@@ -6046,7 +6096,7 @@ pub fn rects_boss_intro_card(width: u32, height: u32, view: &BossIntroCardView) 
 
         // Crisp secondary highlight slash tucked along the slanted leading edge.
         push_slanted_slab(
-            &mut out,
+            out,
             x1_top - bevel_w,
             x1_top + bevel_w,
             x1_bot - bevel_w,
@@ -6059,7 +6109,7 @@ pub fn rects_boss_intro_card(width: u32, height: u32, view: &BossIntroCardView) 
 
         // Main deep-ink slanted banner body.
         push_slanted_slab(
-            &mut out,
+            out,
             x0_top,
             x1_top,
             x0_bot,
@@ -6072,7 +6122,7 @@ pub fn rects_boss_intro_card(width: u32, height: u32, view: &BossIntroCardView) 
 
         // Bold left anchor accent stripe + razor secondary inner edge.
         push_slanted_slab(
-            &mut out,
+            out,
             x0_top,
             x0_top + left_stripe_w,
             x0_bot,
@@ -6084,7 +6134,7 @@ pub fn rects_boss_intro_card(width: u32, height: u32, view: &BossIntroCardView) 
         );
         let inner_trim = (2.5 * vp_scale).clamp(1.0, 4.5);
         push_slanted_slab(
-            &mut out,
+            out,
             x0_top + left_stripe_w,
             x0_top + left_stripe_w + inner_trim,
             x0_bot + left_stripe_w,
@@ -6121,7 +6171,7 @@ pub fn rects_boss_intro_card(width: u32, height: u32, view: &BossIntroCardView) 
         let title_x = x0_bot + left_stripe_w + pad_x;
         let title_y = banner_y0 + ((banner_y1 - banner_y0) - title_h) * 0.5;
         push_boss_title_text(
-            &mut out,
+            out,
             title_x,
             title_y,
             title_scale,
@@ -6152,7 +6202,7 @@ pub fn rects_boss_intro_card(width: u32, height: u32, view: &BossIntroCardView) 
         let t_drop = (4.0 * vp_scale).clamp(1.5, 7.0);
 
         push_slanted_slab(
-            &mut out,
+            out,
             tx0_top + t_drop,
             tx1_top + t_drop,
             tx0_bot + t_drop,
@@ -6163,7 +6213,7 @@ pub fn rects_boss_intro_card(width: u32, height: u32, view: &BossIntroCardView) 
             tag_drop_col,
         );
         push_slanted_slab(
-            &mut out,
+            out,
             tx0_top,
             tx1_top,
             tx0_bot,
@@ -6174,7 +6224,7 @@ pub fn rects_boss_intro_card(width: u32, height: u32, view: &BossIntroCardView) 
             tag_bg_col,
         );
         push_slanted_slab(
-            &mut out,
+            out,
             tx0_top,
             tx0_top + tag_tab_w,
             tx0_bot,
@@ -6191,14 +6241,13 @@ pub fn rects_boss_intro_card(width: u32, height: u32, view: &BossIntroCardView) 
             || palette.tagline_text_rgb[1] > 128
             || palette.tagline_text_rgb[2] > 128;
         if light_tagline_text {
-            push_shadowed_bitmap_text(&mut out, tag_text_x, tag_text_y, tag_scale, &fitted_tagline, tag_text_col);
+            push_shadowed_bitmap_text(out, tag_text_x, tag_text_y, tag_scale, &fitted_tagline, tag_text_col);
         } else {
-            push_bitmap_text(&mut out, tag_text_x, tag_text_y, tag_scale, &fitted_tagline, tag_text_col);
+            push_bitmap_text(out, tag_text_x, tag_text_y, tag_scale, &fitted_tagline, tag_text_col);
         }
     }
 
-    clamp_rects_to_viewport(&mut out, width, height);
-    out
+    clamp_rects_from(out, start_len, w, h);
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -10273,5 +10322,53 @@ mod wf1_scope_driver_tests {
             "unexpected wgpu validation errors: {:?}",
             errors.lock().unwrap()
         );
+    }
+
+    #[test]
+    fn wa3_overlay_renderer_direct_push_matches_rects_helpers_without_clobbering_prefix() {
+        let wp = WorldWaypointOverlayView {
+            screen_x: 640.0,
+            screen_y: 360.0,
+            distance_m: 42.0,
+            on_screen: true,
+            label: Some("Synth Objective".to_string()),
+            is_optional: false,
+        };
+        let mm = MinimapOverlayState {
+            visible: true,
+            player_pos: [0.0, 0.0, 0.0],
+            player_yaw_rad: 0.25,
+            radar_range_uu: 3000.0,
+            area_label: String::new(),
+            blips: vec![MinimapBlip {
+                world_pos: [1200.0, 400.0, 0.0],
+                kind: MinimapBlipKind::MissionObjective,
+                host_label: None,
+            }],
+        };
+        let hm = HitmarkerOverlayState {
+            alpha: 0.8,
+            is_crit: true,
+            is_kill: false,
+            element_rgb: None,
+        };
+        let prefix = Rect::new(1.0, 2.0, 10.0, 12.0, [255, 255, 255, 255]);
+
+        let mut list = OverlayRenderer::with_capacity(512);
+        list.push_rect(prefix);
+        list.push_world_waypoint_diamond([1280.0, 720.0], &wp);
+        list.push_minimap((1280, 720), &mm);
+        list.push_hitmarker((1280, 720), &hm);
+
+        let mut expected = vec![prefix];
+        expected.extend(rects_world_waypoint_diamond([1280.0, 720.0], &wp));
+        expected.extend(rects_minimap(1280, 720, &mm));
+        expected.extend(rects_hitmarker(1280, 720, &hm));
+
+        assert_eq!(list.rects(), expected.as_slice());
+
+        // `fit_text` borrows zero-alloc when fitting and truncates with `...` when overflowing.
+        assert!(matches!(fit_text("Synth Short", 24), Cow::Borrowed("Synth Short")));
+        assert_eq!(fit_text("Synth Overflowing Label Text", 10).as_ref(), "Synth O...");
     }
 }
