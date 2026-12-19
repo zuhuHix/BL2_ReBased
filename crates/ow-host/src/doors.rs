@@ -953,6 +953,20 @@ pub fn is_door_candidate(placement: &Placement) -> bool {
         return !mesh_short.contains("frame") && !mesh_short.contains("bottom");
     }
 
+    // Explicit elevator/lift override checked BEFORE generic "ship" exclusions so ship/cargo
+    // elevator platforms and gates (e.g. Captain Flynt's ship elevator) remain discoverable while
+    // frames, forklifts, signs, lights, and panels stay excluded (UNVERIFIED heuristic).
+    if (mesh_short.contains("elevator") || mesh_short.contains("lift"))
+        && !mesh_short.contains("frame")
+        && !mesh_short.contains("forklift")
+        && !mesh_short.contains("sign")
+        && !mesh_short.contains("light")
+        && !mesh_short.contains("lamp")
+        && !mesh_short.contains("panel")
+    {
+        return true;
+    }
+
     // Exclusions: giant sky/ship/windmill/fan/sign/light/crane/elevator/prop/menu-backdrop movers
     // and corrugated wall panels (`CorrugatePanel_03` must not match `"gate"`).
     const EXCLUDE: &[&str] = &[
@@ -1392,6 +1406,8 @@ pub fn derive_door_display_name(mesh: &str) -> String {
         "Hatch".to_string()
     } else if lower.contains("vault") {
         "Vault Door".to_string()
+    } else if lower.contains("elevator") || lower.contains("lift") {
+        "Elevator".to_string()
     } else if lower.contains("gate") {
         "Gate".to_string()
     } else {
@@ -1433,6 +1449,8 @@ pub fn infer_door_motion(
         || lower.contains("shutter")
         || lower.contains("hatch")
         || lower.contains("blast")
+        || lower.contains("elevator")
+        || lower.contains("lift")
         || lower.contains("flyntmaingate")
         || (lower.contains("gate")
             && !is_cellbars
@@ -1829,6 +1847,7 @@ impl StoryInteractable {
         } else {
             100.0
         };
+        let auto_open_door = target_door_tag.is_some();
         Self {
             id: id.into(),
             display_name: display_name.into(),
@@ -1840,7 +1859,7 @@ impl StoryInteractable {
             health: hp,
             max_health: hp,
             target_door_tag,
-            auto_open_door: false,
+            auto_open_door,
             item_tag: None,
             repeatable: false,
             turret: None,
@@ -2522,8 +2541,7 @@ pub fn seed_early_game_story_interactables(map_stem: &str) -> StoryInteractables
                 [1450.0, -240.0, 140.0],
                 Some("claptrap_eye".to_string()),
             )
-            .with_prompt("[E] Pick Up Claptrap's Eye")
-            .with_target_door_tag("windshear_exit_gate"),
+            .with_prompt("[E] Pick Up Claptrap's Eye"),
         ],
         "southernshelf_p" => vec![
             // UNVERIFIED host stand-in positions for Liar's Berg, Boom Bewm, and Flynt's ship.
@@ -2533,7 +2551,8 @@ pub fn seed_early_game_story_interactables(map_stem: &str) -> StoryInteractables
                 [1350.0, 320.0, 190.0],
                 100.0,
                 Some("liars_berg_barrier".to_string()),
-            ),
+            )
+            .with_auto_open_door(true),
             StoryInteractable::power_switch(
                 "town_power_switch",
                 "Breaker",
@@ -4527,5 +4546,92 @@ mod p3_door_parity_tests {
         assert!(is_door_candidate(&make_placement("Prop_Ship.Meshes.DropshipDoorFront")));
         assert!(!is_door_candidate(&make_placement("Prop_Ship.Meshes.DropshipDoorBottom")));
         assert!(!is_door_candidate(&make_placement("Prop_Metal.Meshes.CorrugatePanel_03")));
+    }
+
+    #[test]
+    fn liars_berg_fuse_box_auto_opens_powered_barrier_and_elevator_doors_discover_vertically() {
+        // 1. Seeded `liars_berg_fuse_box` defaults `auto_open_door = true` and opens its
+        //    non-interactive `PoweredBarrier` door automatically upon destruction (no softlock!).
+        let shelf = seed_early_game_story_interactables("SouthernShelf_P");
+        let seeded_fuse = shelf
+            .get_by_id("liars_berg_fuse_box")
+            .expect("liars_berg_fuse_box seeded");
+        assert!(seeded_fuse.auto_open_door);
+        assert_eq!(
+            seeded_fuse.target_door_tag.as_deref(),
+            Some("liars_berg_barrier")
+        );
+
+        let barrier = super::story_tests::synthetic_story_door(
+            301,
+            "Electric Barrier Gate",
+            500.0,
+            "liars_berg_barrier",
+            DoorLockState::PoweredBarrier {
+                fuse_box_id: "liars_berg_fuse_box".to_string(),
+                active: true,
+            },
+        );
+        let mut doors = DoorsState::from_doors(vec![barrier]);
+        doors.set_story_doors_non_interactive();
+        assert!(doors.doors()[0].is_locked());
+        assert_eq!(doors.doors()[0].phase, DoorPhase::Closed);
+
+        let fuse_box = StoryInteractable::destructible_fuse_box(
+            "liars_berg_fuse_box",
+            "Electric Fence Fuse Box",
+            [200.0, 0.0, 120.0],
+            100.0,
+            Some("liars_berg_barrier".to_string()),
+        );
+        assert!(fuse_box.auto_open_door);
+        let mut story = StoryInteractablesState::from_items(vec![fuse_box]);
+        let ev = story
+            .apply_damage("liars_berg_fuse_box", 120.0)
+            .expect("lethal damage destroys fuse box");
+        let cues = apply_events_to_doors(&[ev], &mut doors);
+        assert_eq!(cues, vec![DoorAudioCue::Open]);
+        assert!(!doors.doors()[0].is_locked());
+        assert!(
+            doors.doors()[0].phase.is_open_or_opening(),
+            "non-interactive powered barrier must auto-open when fuse box is destroyed"
+        );
+
+        // 2. Elevator/lift `InterpActor`s discover as vertical-sliding `"Elevator"` doors while
+        //    excluding frames and forklifts.
+        let make_placement = |mesh: &str| Placement {
+            path: "TheWorld.PersistentLevel.InterpActor_Elev.StaticMeshComponent_0".into(),
+            owner_class: "Engine.InterpActor".into(),
+            mesh: mesh.into(),
+            pose: attached_pose([0.0, 0.0, 0.0]),
+            hidden: HiddenFlags::default(),
+            materials: Vec::new(),
+        };
+        assert!(is_door_candidate(&make_placement(
+            "Prop_Ship.Meshes.FlyntShipElevator"
+        )));
+        assert!(is_door_candidate(&make_placement(
+            "Prop_Lift.Meshes.BrewstersElevator"
+        )));
+        assert!(!is_door_candidate(&make_placement(
+            "Prop_Lift.Meshes.ElevatorFrame"
+        )));
+        assert!(!is_door_candidate(&make_placement(
+            "Prop_Industrial.Meshes.Forklift"
+        )));
+        assert_eq!(
+            derive_door_display_name("Prop_Ship.Meshes.FlyntShipElevator"),
+            "Elevator"
+        );
+        let motion = infer_door_motion(
+            "Prop_Ship.Meshes.FlyntShipElevator",
+            [-120.0, -120.0, 0.0],
+            [120.0, 120.0, 200.0],
+            &Affine::IDENTITY,
+        );
+        assert!(
+            matches!(motion, DoorMotion::Slide { delta_local } if delta_local[2] > 100.0),
+            "elevator door motion must slide vertically along +Z, got {motion:?}"
+        );
     }
 }
