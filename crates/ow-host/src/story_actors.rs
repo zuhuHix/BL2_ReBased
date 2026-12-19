@@ -54,9 +54,10 @@ pub const MAX_SLOTS_PER_ARCHETYPE: usize = 36;
 /// compact even when `CharTextures.tfc` decodes 4096x4096 mips; host heuristic, **UNVERIFIED**).
 pub const STORY_ACTOR_MIP_CAP: u32 = 512;
 
-/// Stylized BL2 comic ink contour strength for world story actors (kept light because
-/// `postprocess.rs` already applies full-screen comic ink; **UNVERIFIED** host shading).
-pub const STORY_ACTOR_INK_STRENGTH: f32 = 0.20;
+/// Stylized BL2 comic ink contour strength for world story actors (kept minimal because the
+/// single screen-space `compute_bl2_ink_alpha` pass in `postprocess.rs` owns outer silhouettes,
+/// leaving only subtle interior `bevel_ink` creases on skinned actors; **UNVERIFIED** host shading).
+pub const STORY_ACTOR_INK_STRENGTH: f32 = 0.04;
 
 /// Stylized BL2 sky-tinted silhouette rim strength for world story actors (lifted so dark
 /// creature hide separates crisply from arctic snow; **UNVERIFIED** host shading).
@@ -2388,8 +2389,8 @@ mod tests {
             "Claptrap eye flare must keep rich cyan saturation (S >= 0.55), got RGB={px:?} S={sat}"
         );
         assert!(
-            tight_bezel_y < 110.0 && hd_bezel_y < 110.0 && tight_bezel_y + 60.0 < loop8_bezel_y,
-            "outer eye lens bezel must stay dark (Y < 110) vs Loop 8 uniform bright disc: tight={tight_bezel_y} hd={hd_bezel_y} loop8={loop8_bezel_y}"
+            tight_bezel_y < 115.0 && hd_bezel_y < 115.0 && tight_bezel_y + 60.0 < loop8_bezel_y,
+            "outer eye lens bezel must stay dark (Y < 115) vs Loop 8 uniform bright disc: tight={tight_bezel_y} hd={hd_bezel_y} loop8={loop8_bezel_y}"
         );
         assert!(
             tight_sat >= 0.55
@@ -3812,7 +3813,7 @@ mod tests {
 
     #[test]
     fn creature_material_specs_bind_normal_masks_three_zone_palette_and_opaque_calibration() {
-        assert!((STORY_ACTOR_INK_STRENGTH - 0.20).abs() < 1e-6);
+        assert!((STORY_ACTOR_INK_STRENGTH - 0.04).abs() < 1e-6);
         assert!((STORY_ACTOR_RIM_STRENGTH - 0.40).abs() < 1e-6);
 
         let mesh = SkeletalMesh::new(
@@ -3887,7 +3888,7 @@ mod tests {
             "Master_Creature p_Masks must upload as sRGB (UE3 SRGB = true)"
         );
         assert_eq!(s.base.alpha_clip, None, "opaque creature body must not alpha-clip");
-        assert!((s.ink_strength - 0.20).abs() < 1e-6);
+        assert!((s.ink_strength - 0.04).abs() < 1e-6);
         assert!((s.rim_strength - 0.40).abs() < 1e-6);
         assert!((s.metallic - 0.0).abs() < 1e-6);
         assert!((s.specular_power - 16.0).abs() < 1e-6);

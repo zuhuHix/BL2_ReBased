@@ -293,6 +293,7 @@ impl StoryActorArchetype {
                     "Anim_Claptrap.Anim_Opening_Sequence_V3",
                     "Anim_Glacial.Anim_Glacial_Claptrap",
                     "Anim_IntroShared.Anim_IntroShared_Claptrap",
+                    "Anim_SouthernShelf.Anim_Claptrap",
                     "Anim_Sanctuary.Anim_Claptrap",
                 ],
             },
@@ -441,6 +442,7 @@ impl StoryActorArchetype {
                 anim_sets: &[
                     "Anim_Bandits.Base_Bandits",
                     "Anim_SouthernShelf.Anim_Cannon_Bandit",
+                    "Anim_SouthernShelf.Anim_BoomBoom",
                 ],
             },
             Self::BossBewm => StoryActorSearchHints {
@@ -456,6 +458,7 @@ impl StoryActorArchetype {
                 anim_sets: &[
                     "Anim_Bandits.Base_Bandits",
                     "Anim_SouthernShelf.Anim_Cannon_Bandit",
+                    "Anim_SouthernShelf.Anim_BoomBoom",
                 ],
             },
             Self::BossCaptainFlynt => StoryActorSearchHints {
@@ -465,7 +468,11 @@ impl StoryActorArchetype {
                     "Char_Nomad.Materials.Mati_NomadFlint",
                     "Char_Nomad.Materials.Mati_NomadRed",
                 ],
-                anim_sets: &["Anim_Nomad.Base_Nomad", "Anim_Nomad.Flynt"],
+                anim_sets: &[
+                    "Anim_Nomad.Base_Nomad",
+                    "Anim_Nomad.Flynt",
+                    "Anim_SouthernShelf.Anim_Flynt",
+                ],
             },
             Self::Moxxi => StoryActorSearchHints {
                 packages: &[
@@ -4172,26 +4179,55 @@ fn discover_candidate_anim_sets(
 /// Only accept a dedicated title sequence from the requested set. An unrelated shot
 /// or attack in the same set is not a fallback for a missing title track.
 fn title_card_candidate(set: &str, name: &str, hints: &[&str]) -> bool {
-    let Some(subject) = path_leaf(set).strip_prefix("anim_") else {
+    let lower_leaf = path_leaf(set).to_ascii_lowercase();
+    let Some(subject) = lower_leaf.strip_prefix("anim_") else {
         return false;
     };
-    if !hints.iter().any(|hint| hint.eq_ignore_ascii_case(set)) {
+    if subject.is_empty() || !hints.iter().any(|hint| hint.eq_ignore_ascii_case(set)) {
         return false;
     }
     let lower_name = name.to_ascii_lowercase();
-    let Some(suffix) = lower_name.strip_prefix("titlecard_") else {
+    // Accept both `TitleCard_<subject>` prefixes (e.g. `Titlecard_Knuckledragger`) and
+    // cooked `<subject>_Titlecard` suffixes (e.g. `BoomBoom_Titlecard`, `LittleBoom_Titlecard`,
+    // `Flynt_Titlecard`, `Hammerlock_Titlecard`; UNVERIFIED host classification).
+    let Some(clip_subject) = lower_name
+        .strip_prefix("titlecard_")
+        .or_else(|| lower_name.strip_suffix("_titlecard"))
+    else {
         return false;
     };
-    if suffix == subject {
+    if clip_subject.is_empty() {
+        return false;
+    }
+    if clip_subject == subject {
         return true;
     }
-    // Map-scoped actor AnimSets (e.g. `Anim_Glacial.Anim_Glacial_Claptrap`) can carry co-starring
-    // boss title cards (e.g. `Titlecard_Knuckledragger_Claptrap`) whose trailing actor token
-    // matches the set's actor token (`claptrap`).
-    if let Some((_, set_actor)) = subject.rsplit_once('_')
-        && let Some((_, clip_actor)) = suffix.rsplit_once('_')
+    // Map-scoped or shared actor AnimSets (e.g. `Anim_Glacial.Anim_Glacial_Claptrap` or
+    // `Anim_SouthernShelf.Anim_Claptrap`) can carry co-starring boss title cards
+    // (e.g. `Titlecard_Knuckledragger_Claptrap`) whose trailing actor token matches the set's
+    // actor token (`claptrap`).
+    let set_actor = subject.rsplit_once('_').map_or(subject, |(_, actor)| actor);
+    if let Some((_, clip_actor)) = clip_subject.rsplit_once('_')
+        && !set_actor.is_empty()
+        && set_actor == clip_actor
     {
-        return !set_actor.is_empty() && set_actor == clip_actor;
+        return true;
+    }
+    // Shared boss sets whose single subject token is a root or doubled name (e.g.
+    // `Anim_BoomBoom` carrying `LittleBoom_Titlecard`) match `<prefix><root>_titlecard`
+    // without admitting unrelated subjects.
+    if subject.is_ascii() && !subject.contains('_') && !clip_subject.contains('_') {
+        if subject.len() >= 3 && clip_subject.ends_with(subject) {
+            return true;
+        }
+        let half = subject.len() / 2;
+        if subject.len() >= 6
+            && subject.len().is_multiple_of(2)
+            && subject[..half] == subject[half..]
+            && clip_subject.ends_with(&subject[..half])
+        {
+            return true;
+        }
     }
     false
 }
@@ -5485,11 +5521,89 @@ mod tests {
     fn title_track_matches_only_its_hinted_set_and_never_combat() {
         let hints = &["Synthetic.Anim_Titan"];
         assert!(title_card_candidate("synthetic.anim_titan", "TitleCard_Titan", hints));
+        assert!(title_card_candidate("synthetic.anim_titan", "Titan_Titlecard", hints));
         assert!(!title_card_candidate("synthetic.anim_titan", "Shot_1", hints));
         assert!(!title_card_candidate("synthetic.anim_titan", "Titlecard_Other", hints));
+        assert!(!title_card_candidate("synthetic.anim_titan", "Other_Titlecard", hints));
+        assert!(!title_card_candidate("synthetic.anim_titan", "_Titlecard", hints));
         assert!(!title_card_candidate("other.anim_titan", "Titlecard_Titan", hints));
+        assert!(!title_card_candidate("other.anim_titan", "Titan_Titlecard", hints));
         assert_eq!(classify_story_anim_role("Titlecard_Titan"), None);
+        assert_eq!(classify_story_anim_role("Titan_Titlecard"), None);
         assert!(!StoryAnimRole::ALL.contains(&StoryAnimRole::TitleCard));
+    }
+
+    #[test]
+    fn title_card_suffix_matches_southern_shelf_sets_and_partner_variants() {
+        // Synthetic doubled-root shared set (mirrors Anim_BoomBoom carrying BoomBoom & LittleBoom).
+        let twin_hints = &["Synthetic.Anim_TwinTwin"];
+        assert!(title_card_candidate("synthetic.anim_twintwin", "TwinTwin_Titlecard", twin_hints));
+        assert!(title_card_candidate("synthetic.anim_twintwin", "MiniTwin_Titlecard", twin_hints));
+        assert!(!title_card_candidate("synthetic.anim_twintwin", "Other_Titlecard", twin_hints));
+        assert!(!title_card_candidate("synthetic.anim_twintwin", "Titlecard_Other", twin_hints));
+        assert!(!title_card_candidate("other.anim_twintwin", "TwinTwin_Titlecard", twin_hints));
+
+        // Southern Shelf archetypes wire the dedicated Anim_SouthernShelf sets and match their
+        // cooked `*_Titlecard` clips without matching unrelated subjects or mismatched sets.
+        let boom_hints = StoryActorArchetype::BossBoom.mesh_search_hints().anim_sets;
+        let bewm_hints = StoryActorArchetype::BossBewm.mesh_search_hints().anim_sets;
+        let flynt_hints = StoryActorArchetype::BossCaptainFlynt.mesh_search_hints().anim_sets;
+        let hammer_hints = StoryActorArchetype::SirHammerlock.mesh_search_hints().anim_sets;
+        let clap_hints = StoryActorArchetype::Claptrap.mesh_search_hints().anim_sets;
+
+        assert!(boom_hints.contains(&"Anim_SouthernShelf.Anim_BoomBoom"));
+        assert!(bewm_hints.contains(&"Anim_SouthernShelf.Anim_BoomBoom"));
+        assert!(flynt_hints.contains(&"Anim_SouthernShelf.Anim_Flynt"));
+        assert!(hammer_hints.contains(&"Anim_SouthernShelf.Anim_Hammerlock"));
+        assert!(clap_hints.contains(&"Anim_SouthernShelf.Anim_Claptrap"));
+
+        assert!(title_card_candidate(
+            "anim_southernshelf.anim_boomboom",
+            "BoomBoom_Titlecard",
+            boom_hints,
+        ));
+        assert!(title_card_candidate(
+            "anim_southernshelf.anim_boomboom",
+            "LittleBoom_Titlecard",
+            bewm_hints,
+        ));
+        assert!(title_card_candidate(
+            "anim_southernshelf.anim_flynt",
+            "Flynt_Titlecard",
+            flynt_hints,
+        ));
+        assert!(title_card_candidate(
+            "anim_southernshelf.anim_hammerlock",
+            "Hammerlock_Titlecard",
+            hammer_hints,
+        ));
+        assert!(title_card_candidate(
+            "anim_southernshelf.anim_claptrap",
+            "Claptrap_Titlecard",
+            clap_hints,
+        ));
+        assert!(!title_card_candidate(
+            "anim_southernshelf.anim_flynt",
+            "Hammerlock_Titlecard",
+            flynt_hints,
+        ));
+        assert!(!title_card_candidate(
+            "anim_southernshelf.anim_flynt",
+            "Flynt_Titlecard",
+            boom_hints,
+        ));
+        for clip in [
+            "BoomBoom_Titlecard",
+            "LittleBoom_Titlecard",
+            "Flynt_Titlecard",
+            "Hammerlock_Titlecard",
+        ] {
+            assert_eq!(
+                classify_story_anim_role(clip),
+                None,
+                "{clip} must never classify as a combat/gameplay role"
+            );
+        }
     }
 
     #[test]
