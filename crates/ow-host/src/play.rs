@@ -1364,7 +1364,11 @@ impl PlayWorld {
             sanctuary_mission: None,
             sanctuary_mission_synced_rev: 0,
             sanctuary_range: SanctuaryRangeCombatState::empty(),
-            host_down: HostPlayDownRuntime::default(),
+            host_down: {
+                let mut down = HostPlayDownRuntime::default();
+                down.set_respawn_station(spawn_location, spawn_rotation);
+                down
+            },
             host_down_health_override: false,
             host_down_owns_constraints: false,
             status_toast: None,
@@ -9357,8 +9361,9 @@ impl Simulation for PlayWorld {
                 self.sync_perched_container_pickups_at(now_s);
             }
 
-            let effective_fire_held = held && !unarmed_start_of_step;
-            let effective_reload = actions.reload && !unarmed_start_of_step;
+            let boss_card_blocking_fire = self.last_boss_intro_card_id.is_some();
+            let effective_fire_held = held && !unarmed_start_of_step && !boss_card_blocking_fire;
+            let effective_reload = actions.reload && !unarmed_start_of_step && !boss_card_blocking_fire;
             let handle_gun_locally = self.gameplay.is_none()
                 || gun_uses_projectile_pipeline(&self.gun)
                 || (!self.sanctuary_range.combatants().is_empty() && self.gun.stats().is_ok());

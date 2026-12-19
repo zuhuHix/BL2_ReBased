@@ -170,6 +170,9 @@ pub const DOOR_TAG_GLACIAL_COURTYARD_GATE: &str = "glacial_courtyard_gate";
 /// Chapter 1 Claptrap's Place back exit door tag (`BanditDoorVar2Door` leading to Frostbite
 /// Crevasse; `UNVERIFIED` host stand-in).
 pub const DOOR_TAG_GLACIAL_BACK_EXIT: &str = "glacial_back_exit";
+/// Chapter 1 Frostbite Crevasse scripted canyon boulder blockade (`SlateBoulder_02_SimpleCollision`
+/// `Engine.InterpActor` cleared when `BLINDSIDED` opens the crevasse approach; `UNVERIFIED` host stand-in).
+pub const DOOR_TAG_GLACIAL_CREVASSE_BOULDER: &str = "glacial_crevasse_boulder";
 /// Alias for [`DOOR_TAG_GLACIAL_BACK_EXIT`] (`InterpActor_18` rear shelter exit door).
 pub const DOOR_TAG_GLACIAL_EXIT_DOOR: &str = DOOR_TAG_GLACIAL_BACK_EXIT;
 /// Chapter 1 Claptrap's Place front entrance door tag (`BanditDoorVar2Door`, stays LOCKED until
@@ -7556,6 +7559,30 @@ impl EarlyCampaignController {
                         false,
                     );
                 }
+                // 3b. Frostbite Crevasse scripted canyon boulder blockade (`SlateBoulder*`
+                //     `Engine.InterpActor`): bind and hold closed until Blind Claptrap unlocks the
+                //     Back Exit into Frostbite Crevasse (`FLAG_GLACIAL_GATE_UNLOCKED`), then clear
+                //     it cleanly so the player can walk all the way to Knuckle Dragger (`UNVERIFIED`).
+                let boulder_anchor = self
+                    .cooked_ch1_anchors
+                    .knuckle_dragger
+                    .or(sw_pos)
+                    .unwrap_or(self.spawn_origin_uu);
+                let boulder_bound = bind_matching_story_door(
+                    doors,
+                    boulder_anchor,
+                    25_000.0,
+                    DOOR_TAG_GLACIAL_CREVASSE_BOULDER,
+                    exit_door_lock(),
+                    &["SlateBoulder"],
+                    &[],
+                    true,
+                    false,
+                );
+                if boulder_bound && self.save.has_story_flag(FLAG_GLACIAL_GATE_UNLOCKED) {
+                    doors.unlock_by_tag(DOOR_TAG_GLACIAL_CREVASSE_BOULDER);
+                    let _ = doors.set_open_by_tag(DOOR_TAG_GLACIAL_CREVASSE_BOULDER, true);
+                }
 
                 // 4. Barge exit gate (`"windshear_exit_gate"`): bind ALL real `DropshipDoorFront`
                 //    leaves near `LevelTravelStation_1` / `SouthernShelf_P` portal, NEVER
@@ -8979,11 +9006,13 @@ impl EarlyCampaignController {
                 let near_back = near_tag(doors, DOOR_TAG_GLACIAL_BACK_EXIT) || wp_empty;
                 if near_back {
                     self.unlock_and_open_blind_exit_door(doors, DOOR_TAG_GLACIAL_BACK_EXIT);
+                    self.unlock_and_open_blind_exit_door(doors, DOOR_TAG_GLACIAL_CREVASSE_BOULDER);
                     self.blind_exit_stage = BlindExitStage::WaitingBackExitOpen;
                 }
             }
             BlindExitStage::WaitingBackExitOpen => {
                 self.unlock_and_open_blind_exit_door(doors, DOOR_TAG_GLACIAL_BACK_EXIT);
+                self.unlock_and_open_blind_exit_door(doors, DOOR_TAG_GLACIAL_CREVASSE_BOULDER);
                 if door_clear(doors, DOOR_TAG_GLACIAL_BACK_EXIT) {
                     if !self.save.has_story_flag(FLAG_GLACIAL_GATE_UNLOCKED) {
                         self.save.mark_story_flag(FLAG_GLACIAL_GATE_UNLOCKED);
@@ -10365,11 +10394,11 @@ impl EarlyCampaignController {
                     self.save.mark_story_flag(FLAG_KNUCKLE_DRAGGER_DEFEATED);
                     self.save.mark_story_flag(FLAG_KNUCKLE_DRAGGER_DEFEATED_ALIAS);
                     self.save.mark_story_flag(FLAG_CLAPTRAP_EYE_PICKED_UP);
-                    if let Some(eye_pos) = self
+                    let eye_pos_opt = self
                         .interactables
                         .get_by_id(INTERACTABLE_CLAPTRAP_EYE)
-                        .map(|it| it.position_uu)
-                    {
+                        .map(|it| it.position_uu);
+                    if let Some(eye_pos) = eye_pos_opt {
                         self.pending_world_sfx.push(StoryWorldSfxEvent {
                             event_name: CLAPTRAP_EYE_PICKUP_SFX,
                             position_uu: eye_pos,
@@ -10394,6 +10423,134 @@ impl EarlyCampaignController {
                         DialogDelivery { is_echo: true, priority: 92, duration_sec: 4.0 },
                         Some(VO_EP1_EYE_RECOVERED),
                     );
+                    // Stage Claptrap down on the player-approach side of the Hyperion Barge exit
+                    // (`windshear_exit_gate`) once the player recovers his eye in Frostbite
+                    // Crevasse, by running a gate-blocked BFS over cooked `WillowAIMoveNode`s
+                    // starting from Knuckle Dragger's arena and picking the reachable node
+                    // closest to (but >= 160 uu outside) any locked `windshear_exit_gate` leaf.
+                    // Turning in his eye then opens the barge gate right behind him (`UNVERIFIED`
+                    // host stand-in placement).
+                    if self.mode == MapMode::Chapter1Glacial {
+                        let gate_centers: Vec<[f32; 3]> = doors
+                            .doors()
+                            .iter()
+                            .filter(|d| d.story_tag.as_deref() == Some("windshear_exit_gate"))
+                            .map(door_rest_center)
+                            .filter(|p| is_finite_vec3(*p))
+                            .collect();
+                        let portal_pos = self.portal_position_for_destination("SouthernShelf_P");
+                        if let Some(barge_pos) = gate_centers.first().copied().or(portal_pos) {
+                            let kd_ref = self
+                                .cooked_ch1_anchors
+                                .knuckle_dragger
+                                .or(eye_pos_opt)
+                                .unwrap_or(barge_pos);
+                            let move_nodes = self.cooked_ch1_anchors.move_nodes_slice();
+                            let seg_hits_gate = |a: [f32; 3], b: [f32; 3]| -> bool {
+                                gate_centers.iter().any(|&g| {
+                                    let abx = f64::from(b[0] - a[0]);
+                                    let aby = f64::from(b[1] - a[1]);
+                                    let ab2 = abx * abx + aby * aby;
+                                    let t = if ab2 > 1e-6 {
+                                        ((f64::from(g[0] - a[0]) * abx
+                                            + f64::from(g[1] - a[1]) * aby)
+                                            / ab2)
+                                            .clamp(0.0, 1.0)
+                                    } else {
+                                        0.0
+                                    };
+                                    let cx = f64::from(a[0]) + abx * t;
+                                    let cy = f64::from(a[1]) + aby * t;
+                                    let dx = cx - f64::from(g[0]);
+                                    let dy = cy - f64::from(g[1]);
+                                    let dz = f64::from(a[2] + (b[2] - a[2]) * t as f32 - g[2]);
+                                    dx * dx + dy * dy <= 260.0 * 260.0 && dz.abs() <= 400.0
+                                })
+                            };
+                            let min_gate_dist_sq = |p: [f32; 3]| -> f64 {
+                                if gate_centers.is_empty() {
+                                    dist_sq_f64(p, barge_pos).unwrap_or(f64::INFINITY)
+                                } else {
+                                    gate_centers
+                                        .iter()
+                                        .filter_map(|&g| dist_sq_f64(p, g))
+                                        .fold(f64::INFINITY, f64::min)
+                                }
+                            };
+                            let mut best_reachable: Option<([f32; 3], f64)> = None;
+                            if !move_nodes.is_empty() {
+                                let start_idx = move_nodes
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, n)| is_finite_vec3(n.location_uu))
+                                    .min_by(|(_, a), (_, b)| {
+                                        let da = dist_sq_f64(a.location_uu, kd_ref)
+                                            .unwrap_or(f64::INFINITY);
+                                        let db = dist_sq_f64(b.location_uu, kd_ref)
+                                            .unwrap_or(f64::INFINITY);
+                                        da.total_cmp(&db)
+                                    })
+                                    .map(|(i, _)| i);
+                                if let Some(s_idx) = start_idx {
+                                    let mut visited = vec![false; move_nodes.len()];
+                                    let mut queue = std::collections::VecDeque::new();
+                                    visited[s_idx] = true;
+                                    queue.push_back(s_idx);
+                                    while let Some(u) = queue.pop_front() {
+                                        let pu = move_nodes[u].location_uu;
+                                        let gd2 = min_gate_dist_sq(pu);
+                                        if gd2 >= 160.0 * 160.0
+                                            && best_reachable.is_none_or(|(_, bd2)| gd2 < bd2)
+                                        {
+                                            best_reachable = Some((pu, gd2));
+                                        }
+                                        // Traverse both explicit cooked links and walkable ramp
+                                        // proximity neighbors (`<= 850 uu`, `|dz| <= 320 uu`),
+                                        // blocking any edge that crosses a locked barge gate leaf.
+                                        for (v, node_v) in move_nodes.iter().enumerate() {
+                                            if visited[v] || !is_finite_vec3(node_v.location_uu) {
+                                                continue;
+                                            }
+                                            let pv = node_v.location_uu;
+                                            let linked = move_nodes[u]
+                                                .next_indices_slice()
+                                                .iter()
+                                                .chain(move_nodes[u].prev_indices_slice().iter())
+                                                .any(|&idx| usize::from(idx) == v);
+                                            let dz = (pv[2] - pu[2]).abs();
+                                            let near_walkable = dz <= 320.0
+                                                && dist_sq_f64(pu, pv)
+                                                    .is_some_and(|d2| d2 <= 850.0 * 850.0);
+                                            if (linked || near_walkable) && !seg_hits_gate(pu, pv) {
+                                                visited[v] = true;
+                                                queue.push_back(v);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            let dest = best_reachable.map(|(p, _)| p).unwrap_or_else(|| {
+                                let dx = f64::from(kd_ref[0] - barge_pos[0]);
+                                let dy = f64::from(kd_ref[1] - barge_pos[1]);
+                                let len = sqrt_f64(dx * dx + dy * dy);
+                                if len.is_finite() && len > 1.0 {
+                                    [
+                                        barge_pos[0] + (dx / len * 220.0) as f32,
+                                        barge_pos[1] + (dy / len * 220.0) as f32,
+                                        barge_pos[2],
+                                    ]
+                                } else {
+                                    barge_pos
+                                }
+                            });
+                            if let Some(ct) = self.actors.iter_mut().find(|a| a.id == "claptrap") {
+                                ct.visible = true;
+                                ct.feet_pos_uu = dest;
+                                ct.move_waypoints_uu.clear();
+                                ct.yaw_rad = yaw_toward_f32(dest, kd_ref, ct.yaw_rad);
+                            }
+                        }
+                    }
                     self.pending_kismet_signals
                         .push(StoryKismetSignal::InteractableActivated {
                             tag: INTERACTABLE_CLAPTRAP_EYE.to_string(),

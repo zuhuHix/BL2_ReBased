@@ -537,6 +537,36 @@ impl Bot {
                 (raw_dyaw, false)
             };
 
+            // If an unlocked closed door blocks our path within 220 uu (e.g. Frostbite Crevasse
+            // entrance gate `InterpActor_2`), aim at it and press `[E]` just like a player!
+            if tick % 20 == 0 {
+                let blocking_unlocked_door = self
+                    .sim
+                    .doors()
+                    .doors()
+                    .iter()
+                    .find(|d| {
+                        !d.is_locked()
+                            && d.phase == DoorPhase::Closed
+                            && d.collision_enabled
+                            && xy_dist(feet, door_rest_center(d)) <= 220.0
+                    })
+                    .map(door_rest_center);
+                if let Some(d_center) = blocking_unlocked_door {
+                    let _ = self.aim_at(d_center, None, 25);
+                    let _ = self.press_interact();
+                    for _ in 0..45 {
+                        let s = self.step_idle();
+                        if on_tick(&self.sim, &s) {
+                            return true;
+                        }
+                    }
+                    stuck_count = 0;
+                    evade_ticks = 0;
+                    continue;
+                }
+            }
+
             let mut input = PlayInput::default();
             input.forward = steer_dyaw.abs() < 14_000;
             input.fast = sprint && evade_ticks == 0 && steer_dyaw.abs() < 8_000 && !do_jump;
@@ -2032,6 +2062,7 @@ fn glacial_full_playthrough_end_to_end_bot() {
 
     // 5d. Pick up Claptrap's dropped eye (`INTERACTABLE_CLAPTRAP_EYE`) if present, then walk back
     //     to Claptrap -> verify `[E] Return Claptrap's Eye` prompt appears -> interact -> `BLINDSIDED` complete!
+    let mut eye_collected = false;
     if let Some(eye_pos) = bot
         .sim
         .early_campaign()
@@ -2041,9 +2072,37 @@ fn glacial_full_playthrough_end_to_end_bot() {
         .filter(|it| it.state == StoryInteractableState::Ready)
         .map(|it| it.position_uu)
     {
-        let _ = bot.walk_to_with_observer(&move_nodes, eye_pos, 115.0, true, 3600, |_, _| false);
-        let _ = bot.aim_at([eye_pos[0], eye_pos[1], eye_pos[2] + 25.0], None, 40);
-        let _ = bot.press_interact();
+        let reached_eye =
+            bot.walk_to_with_observer(&move_nodes, eye_pos, 110.0, true, 3600, |_, _| false);
+        for attempt in 0..10 {
+            let aim_eye_snap = bot.aim_at(eye_pos, None, 30);
+            let _ = bot.press_interact();
+            let _after_eye = bot.step_idle();
+            let collected_now = bot
+                .sim
+                .early_campaign()
+                .unwrap()
+                .interactables()
+                .get_by_id(INTERACTABLE_CLAPTRAP_EYE)
+                .is_some_and(|it| it.state == StoryInteractableState::Collected);
+            if collected_now {
+                eye_collected = true;
+                println!(
+                    "  [DIAG Phase 5d] picked up Claptrap's Eye on attempt {} (reached_eye={reached_eye}, prompt={:?}, player={:?})",
+                    attempt + 1,
+                    aim_eye_snap.interact_prompt,
+                    bot.player_feet()
+                );
+                break;
+            }
+        }
+        if !eye_collected {
+            println!(
+                "  [DIAG Phase 5d] FAILED to collect Claptrap's Eye! reached_eye={reached_eye}, eye_pos={eye_pos:?}, player={:?}, last_prompt={:?}",
+                bot.player_feet(),
+                bot.last_snap.interact_prompt
+            );
+        }
     }
 
     let ct_return_pos = bot
@@ -2052,6 +2111,10 @@ fn glacial_full_playthrough_end_to_end_bot() {
         .unwrap()
         .actor_position("claptrap")
         .expect("Claptrap present for eye return");
+    println!(
+        "  [DIAG Phase 5d] walking to Claptrap for eye turn-in: eye_collected={eye_collected}, ct_return_pos={ct_return_pos:?}, player={:?}",
+        bot.player_feet()
+    );
     let reached_ct_return = bot.walk_to_with_observer(
         &move_nodes,
         ct_return_pos,
