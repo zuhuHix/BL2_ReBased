@@ -43,7 +43,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use ow_core::num::{cos_f64, sin_f64, sqrt_f64, tan_f64};
+use ow_core::num::{acos_f64, cos_f64, sin_f64, sqrt_f64, tan_f64};
 use ow_core::units::Rotator;
 use ow_core::{DetSet, NotYet, ParityMode};
 use ow_inventory::equip::ExternalOutcome;
@@ -3741,6 +3741,643 @@ fn roll_container_drop_kinds(
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Lane W2-HUD-INTERACT: Multi-Category Interactable Prompt Arbiter (UNVERIFIED host stand-in)
+//
+// AI-assisted (Antigravity / Gemini 4 Neon).
+//
+// **UNVERIFIED host stand-in scope (AGENTS.md rules 4 & 7):**
+// - Category scoring weights, default interaction ranges, cone thresholds, priority tie-biases, and
+//   crosshair-angle / distance hysteresis margins are clean-room host stand-ins designed to disambiguate
+//   clustered Sanctuary and Southern Shelf interactables (NPC + vending machine + loot chest + ground
+//   loot) without frame-to-frame prompt flicker. None of these constants have been confirmed in the
+//   running `Borderlands2.exe`.
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Default crosshair-angle weight for [`InteractPromptArbiter`] scoring (**UNVERIFIED** host stand-in).
+pub const DEFAULT_INTERACT_ANGLE_WEIGHT: f32 = 1.0;
+
+/// Default proximity weight for [`InteractPromptArbiter`] scoring (**UNVERIFIED** host stand-in).
+pub const DEFAULT_INTERACT_DISTANCE_WEIGHT: f32 = 0.35;
+
+/// Default score stickiness bonus awarded to the previously active candidate while it stays valid,
+/// preventing frame-to-frame prompt flicker on overlapping boundaries (**UNVERIFIED** host stand-in).
+pub const DEFAULT_INTERACT_HYSTERESIS_SCORE_BONUS: f32 = 0.06;
+
+/// Default range grace margin (uu) keeping the active prompt alive when hovering on the range edge
+/// (**UNVERIFIED** host stand-in).
+pub const DEFAULT_INTERACT_HYSTERESIS_RANGE_GRACE_UU: f32 = 18.0;
+
+/// Default aim-cone cosine grace margin keeping the active prompt alive when hovering on the cone rim
+/// (**UNVERIFIED** host stand-in).
+pub const DEFAULT_INTERACT_HYSTERESIS_CONE_GRACE_DOT: f32 = 0.035;
+
+/// Default global hard cap on multi-category interactable arbitration range (uu; **UNVERIFIED**).
+pub const DEFAULT_INTERACT_GLOBAL_MAX_RANGE_UU: f32 = 450.0;
+
+/// Default secondary hold duration (seconds) for hold-to-equip / secondary hold actions (**UNVERIFIED**).
+pub const DEFAULT_INTERACT_HOLD_DURATION_SEC: f32 = 0.45;
+
+/// Category of a world interactable arbitrated by [`InteractPromptArbiter`] (**UNVERIFIED** host model).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum InteractCandidateKind {
+    NpcTalk,
+    FastTravel,
+    QuickChange,
+    VendingMachine,
+    BlackMarket,
+    LootContainer,
+    LootPickup,
+    SwitchOrLever,
+    Door,
+    ReviveAlly,
+}
+
+impl InteractCandidateKind {
+    /// Own-words default action label shown after `[E]` when a candidate leaves `action_label` empty
+    /// (**UNVERIFIED** host stand-in).
+    pub const fn default_action_label(self) -> &'static str {
+        match self {
+            Self::NpcTalk => "Talk",
+            Self::FastTravel => "Travel",
+            Self::QuickChange => "Customize",
+            Self::VendingMachine => "Shop",
+            Self::BlackMarket => "Black Market",
+            Self::LootContainer => "Open",
+            Self::LootPickup => "Pick Up",
+            Self::SwitchOrLever => "Use",
+            Self::Door => "Open",
+            Self::ReviveAlly => "Revive",
+        }
+    }
+
+    /// Default interaction reach in Unreal units (**UNVERIFIED** host stand-in).
+    pub const fn default_max_range_uu(self) -> f32 {
+        match self {
+            Self::LootPickup => DEFAULT_PICKUP_RANGE,
+            Self::NpcTalk => 260.0,
+            Self::FastTravel => 260.0,
+            Self::QuickChange => 260.0,
+            Self::VendingMachine => 260.0,
+            Self::BlackMarket => 260.0,
+            Self::LootContainer => 220.0,
+            Self::SwitchOrLever => 240.0,
+            Self::Door => 240.0,
+            Self::ReviveAlly => 250.0,
+        }
+    }
+
+    /// Default minimum forward-cone dot product required to highlight this category (**UNVERIFIED**).
+    pub const fn default_aim_cone_min_dot(self) -> f32 {
+        match self {
+            Self::LootPickup => 0.84,
+            Self::LootContainer => LOOT_CONTAINER_AIM_CONE_MIN_DOT,
+            Self::NpcTalk
+            | Self::FastTravel
+            | Self::QuickChange
+            | Self::VendingMachine
+            | Self::BlackMarket
+            | Self::SwitchOrLever
+            | Self::Door
+            | Self::ReviveAlly => 0.80,
+        }
+    }
+
+    /// Small deterministic tie-bias when two clustered interactables sit at nearly identical distance
+    /// and crosshair angle (**UNVERIFIED** host stand-in). Kept intentionally small (`<= 0.06`) so
+    /// aiming directly at any other interactable cleanly overrides the bias.
+    pub const fn priority_bonus(self) -> f32 {
+        match self {
+            Self::ReviveAlly => 0.06,
+            Self::NpcTalk => 0.03,
+            Self::FastTravel | Self::QuickChange => 0.025,
+            Self::VendingMachine | Self::BlackMarket => 0.02,
+            Self::SwitchOrLever | Self::Door => 0.015,
+            Self::LootContainer => 0.01,
+            Self::LootPickup => 0.0,
+        }
+    }
+
+    /// Suggested `p1.tools` frame label hint for [`crate::hud_movie::UsePromptState`] (**UNVERIFIED**).
+    pub const fn hud_frame_hint(self) -> &'static str {
+        match self {
+            Self::NpcTalk => "talk",
+            Self::FastTravel => "computer",
+            Self::QuickChange => "use",
+            Self::VendingMachine | Self::BlackMarket => "shop",
+            Self::LootContainer | Self::Door => "open",
+            Self::LootPickup => "pickup",
+            Self::SwitchOrLever => "use",
+            Self::ReviveAlly => "heal",
+        }
+    }
+}
+
+/// Optional secondary hold-action prompt attached to an [`InteractCandidate`]
+/// (e.g., `[Hold E] Equip` alongside primary `[E] Pick Up`; **UNVERIFIED** host stand-in).
+#[derive(Debug, Clone, PartialEq)]
+pub struct InteractHoldHint {
+    pub key_label: String,
+    pub action_label: String,
+    pub hold_duration_sec: f32,
+}
+
+impl InteractHoldHint {
+    /// Constructs a secondary hold-action hint, sanitizing non-finite or non-positive durations.
+    pub fn new(
+        key_label: impl Into<String>,
+        action_label: impl Into<String>,
+        hold_duration_sec: f32,
+    ) -> Self {
+        let dur = if hold_duration_sec.is_finite() && hold_duration_sec > 0.0 {
+            hold_duration_sec.clamp(0.1, 5.0)
+        } else {
+            DEFAULT_INTERACT_HOLD_DURATION_SEC
+        };
+        Self {
+            key_label: key_label.into(),
+            action_label: action_label.into(),
+            hold_duration_sec: dur,
+        }
+    }
+
+    /// Standard ground-gear secondary hold hint (`[Hold E] Equip`; **UNVERIFIED**).
+    pub fn equip_weapon() -> Self {
+        Self::new("Hold E", "Equip", DEFAULT_INTERACT_HOLD_DURATION_SEC)
+    }
+
+    /// Formats the hold hint as `"[Hold E] Equip"` (or sanitized custom key/action text).
+    pub fn format_prompt(&self) -> String {
+        let key = self.key_label.trim();
+        let action = self.action_label.trim();
+        let key = if key.is_empty() { "Hold E" } else { key };
+        let action = if action.is_empty() { "Equip" } else { action };
+        format!("[{key}] {action}")
+    }
+}
+
+/// One candidate interactable passed into [`InteractPromptArbiter::select`] (**UNVERIFIED** host model).
+#[derive(Debug, Clone, PartialEq)]
+pub struct InteractCandidate {
+    /// Caller-assigned stable identifier used for frame-to-frame hysteresis tracking.
+    pub id: u64,
+    pub kind: InteractCandidateKind,
+    pub world_pos: [f32; 3],
+    /// Optional vertical aim offset (uu) above `world_pos` (for example chest center or NPC torso).
+    pub aim_height_offset_uu: f32,
+    /// Optional bounding radius (uu) extending reach slightly from `world_pos` center.
+    pub interact_radius_uu: f32,
+    /// Optional per-candidate range override (uu); `None` uses [`InteractCandidateKind::default_max_range_uu`].
+    pub max_range_uu: Option<f32>,
+    /// Optional per-candidate aim-cone cosine override; `None` uses [`InteractCandidateKind::default_aim_cone_min_dot`].
+    pub min_cone_dot: Option<f32>,
+    /// Primary keycap label (default `"E"`).
+    pub key_label: String,
+    /// Primary action verb (default from [`InteractCandidateKind::default_action_label`]).
+    pub action_label: String,
+    /// Optional subject name (e.g., NPC or station name) carried alongside the formatted prompt.
+    pub subject_label: Option<String>,
+    /// Optional secondary hold-action hint (e.g., `[Hold E] Equip` on ground gear).
+    pub secondary_hold: Option<InteractHoldHint>,
+    /// Disabled candidates are skipped without clearing hysteresis on other valid candidates.
+    pub enabled: bool,
+}
+
+impl InteractCandidate {
+    /// Constructs an enabled candidate with category defaults.
+    pub fn new(id: u64, kind: InteractCandidateKind, world_pos: [f32; 3]) -> Self {
+        Self {
+            id,
+            kind,
+            world_pos,
+            aim_height_offset_uu: 0.0,
+            interact_radius_uu: 0.0,
+            max_range_uu: None,
+            min_cone_dot: None,
+            key_label: "E".to_string(),
+            action_label: kind.default_action_label().to_string(),
+            subject_label: None,
+            secondary_hold: None,
+            enabled: true,
+        }
+    }
+
+    pub fn with_action_label(mut self, action_label: impl Into<String>) -> Self {
+        self.action_label = action_label.into();
+        self
+    }
+
+    pub fn with_key_label(mut self, key_label: impl Into<String>) -> Self {
+        self.key_label = key_label.into();
+        self
+    }
+
+    pub fn with_subject_label(mut self, subject_label: impl Into<String>) -> Self {
+        let trimmed = subject_label.into();
+        self.subject_label = (!trimmed.trim().is_empty()).then_some(trimmed);
+        self
+    }
+
+    pub fn with_secondary_hold(mut self, hold: InteractHoldHint) -> Self {
+        self.secondary_hold = Some(hold);
+        self
+    }
+
+    pub fn with_aim_height_offset(mut self, offset_uu: f32) -> Self {
+        self.aim_height_offset_uu = offset_uu;
+        self
+    }
+
+    pub fn with_interact_radius(mut self, radius_uu: f32) -> Self {
+        self.interact_radius_uu = radius_uu;
+        self
+    }
+
+    pub fn with_max_range(mut self, max_range_uu: f32) -> Self {
+        self.max_range_uu = Some(max_range_uu);
+        self
+    }
+
+    pub fn with_min_cone_dot(mut self, min_cone_dot: f32) -> Self {
+        self.min_cone_dot = Some(min_cone_dot);
+        self
+    }
+
+    pub fn with_enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+
+    /// Formats the primary prompt string (e.g., `"[E] Pick Up"` or `"[E] Talk"`).
+    pub fn format_primary_prompt(&self) -> String {
+        let key = self.key_label.trim();
+        let key = if key.is_empty() { "E" } else { key };
+        let action = self.action_label.trim();
+        let action = if action.is_empty() {
+            self.kind.default_action_label()
+        } else {
+            action
+        };
+        format!("[{key}] {action}")
+    }
+
+    /// Formats the optional secondary hold-action prompt (e.g., `Some("[Hold E] Equip")`).
+    pub fn format_secondary_prompt(&self) -> Option<String> {
+        self.secondary_hold.as_ref().map(InteractHoldHint::format_prompt)
+    }
+
+    /// Formats the combined primary + optional secondary hold prompt
+    /// (e.g., `"[E] Pick Up / [Hold E] Equip"` when a secondary hold hint is present).
+    pub fn format_combined_prompt(&self) -> String {
+        let primary = self.format_primary_prompt();
+        match self.format_secondary_prompt() {
+            Some(sec) => format!("{primary} / {sec}"),
+            None => primary,
+        }
+    }
+}
+
+/// Tuning parameters for [`InteractPromptArbiter`] (**UNVERIFIED** host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InteractArbiterConfig {
+    pub angle_weight: f32,
+    pub distance_weight: f32,
+    pub hysteresis_score_bonus: f32,
+    pub hysteresis_range_grace_uu: f32,
+    pub hysteresis_cone_grace_dot: f32,
+    pub global_max_range_uu: f32,
+}
+
+impl Default for InteractArbiterConfig {
+    fn default() -> Self {
+        Self {
+            angle_weight: DEFAULT_INTERACT_ANGLE_WEIGHT,
+            distance_weight: DEFAULT_INTERACT_DISTANCE_WEIGHT,
+            hysteresis_score_bonus: DEFAULT_INTERACT_HYSTERESIS_SCORE_BONUS,
+            hysteresis_range_grace_uu: DEFAULT_INTERACT_HYSTERESIS_RANGE_GRACE_UU,
+            hysteresis_cone_grace_dot: DEFAULT_INTERACT_HYSTERESIS_CONE_GRACE_DOT,
+            global_max_range_uu: DEFAULT_INTERACT_GLOBAL_MAX_RANGE_UU,
+        }
+    }
+}
+
+impl InteractArbiterConfig {
+    /// Replaces any non-finite or out-of-range parameter with its safe finite default.
+    pub fn sanitize(&self) -> Self {
+        let def = Self::default();
+        Self {
+            angle_weight: if self.angle_weight.is_finite() && self.angle_weight >= 0.0 {
+                self.angle_weight
+            } else {
+                def.angle_weight
+            },
+            distance_weight: if self.distance_weight.is_finite() && self.distance_weight >= 0.0 {
+                self.distance_weight
+            } else {
+                def.distance_weight
+            },
+            hysteresis_score_bonus: if self.hysteresis_score_bonus.is_finite()
+                && self.hysteresis_score_bonus >= 0.0
+            {
+                self.hysteresis_score_bonus
+            } else {
+                def.hysteresis_score_bonus
+            },
+            hysteresis_range_grace_uu: if self.hysteresis_range_grace_uu.is_finite()
+                && self.hysteresis_range_grace_uu >= 0.0
+            {
+                self.hysteresis_range_grace_uu
+            } else {
+                def.hysteresis_range_grace_uu
+            },
+            hysteresis_cone_grace_dot: if self.hysteresis_cone_grace_dot.is_finite()
+                && self.hysteresis_cone_grace_dot >= 0.0
+            {
+                self.hysteresis_cone_grace_dot.min(0.5)
+            } else {
+                def.hysteresis_cone_grace_dot
+            },
+            global_max_range_uu: if self.global_max_range_uu.is_finite()
+                && self.global_max_range_uu > 0.0
+            {
+                self.global_max_range_uu
+            } else {
+                def.global_max_range_uu
+            },
+        }
+    }
+}
+
+/// Winning interactable selected by [`InteractPromptArbiter::select`] (**UNVERIFIED** host stand-in).
+#[derive(Debug, Clone, PartialEq)]
+pub struct InteractArbitrationResult {
+    pub id: u64,
+    pub kind: InteractCandidateKind,
+    pub distance_uu: f32,
+    pub aim_dot: f32,
+    pub score: f32,
+    /// `true` when this candidate kept focus specifically due to hysteresis over a higher raw-score rival.
+    pub retained_via_hysteresis: bool,
+    pub primary_prompt: String,
+    pub secondary_prompt: Option<String>,
+    pub combined_prompt: String,
+    pub subject_label: Option<String>,
+    pub hud_frame_hint: &'static str,
+}
+
+/// Stateful multi-category interactable prompt arbiter with crosshair-angle and distance hysteresis
+/// (**UNVERIFIED** host stand-in).
+#[derive(Debug, Clone, Default)]
+pub struct InteractPromptArbiter {
+    config: InteractArbiterConfig,
+    active_id: Option<u64>,
+    active_kind: Option<InteractCandidateKind>,
+}
+
+impl InteractPromptArbiter {
+    /// Creates an arbiter with default [`InteractArbiterConfig`] (**UNVERIFIED**).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates an arbiter with sanitized custom [`InteractArbiterConfig`] (**UNVERIFIED**).
+    pub fn with_config(config: InteractArbiterConfig) -> Self {
+        Self {
+            config: config.sanitize(),
+            active_id: None,
+            active_kind: None,
+        }
+    }
+
+    /// Current sanitized arbiter configuration.
+    pub fn config(&self) -> InteractArbiterConfig {
+        self.config
+    }
+
+    /// Previously selected candidate id currently holding hysteresis focus, if any.
+    pub fn active_id(&self) -> Option<u64> {
+        self.active_id
+    }
+
+    /// Previously selected candidate category currently holding hysteresis focus, if any.
+    pub fn active_kind(&self) -> Option<InteractCandidateKind> {
+        self.active_kind
+    }
+
+    /// Clears stored hysteresis focus (e.g., on map transition or menu open).
+    pub fn reset(&mut self) {
+        self.active_id = None;
+        self.active_kind = None;
+    }
+
+    /// Convenience wrapper accepting a validated [`AimPose`].
+    pub fn select_from_aim_pose(
+        &mut self,
+        pose: AimPose,
+        candidates: &[InteractCandidate],
+    ) -> Option<InteractArbitrationResult> {
+        if pose.validate().is_err() {
+            self.reset();
+            return None;
+        }
+        let fwd = pose.forward();
+        self.select(
+            [pose.eye[0] as f32, pose.eye[1] as f32, pose.eye[2] as f32],
+            [fwd[0] as f32, fwd[1] as f32, fwd[2] as f32],
+            candidates,
+        )
+    }
+
+    /// Arbitrates `candidates` against `(eye, forward)` using crosshair alignment, distance, category
+    /// priority tie-bias, and frame-to-frame hysteresis on the previously selected candidate.
+    ///
+    /// Returns `None` and clears active focus on non-finite `eye`/`forward`, zero-length `forward`, or
+    /// when no enabled candidate with finite coordinates falls within range and aim cone.
+    pub fn select(
+        &mut self,
+        eye: [f32; 3],
+        forward: [f32; 3],
+        candidates: &[InteractCandidate],
+    ) -> Option<InteractArbitrationResult> {
+        if !eye.iter().all(|c| c.is_finite()) || !forward.iter().all(|c| c.is_finite()) {
+            self.reset();
+            return None;
+        }
+        let fwd_d = [f64::from(forward[0]), f64::from(forward[1]), f64::from(forward[2])];
+        let fwd_len_sq = fwd_d[0] * fwd_d[0] + fwd_d[1] * fwd_d[1] + fwd_d[2] * fwd_d[2];
+        if !fwd_len_sq.is_finite() || fwd_len_sq <= 1e-12 {
+            self.reset();
+            return None;
+        }
+        let inv_fwd = 1.0 / sqrt_f64(fwd_len_sq);
+        let fwd = [fwd_d[0] * inv_fwd, fwd_d[1] * inv_fwd, fwd_d[2] * inv_fwd];
+
+        let cfg = self.config.sanitize();
+        let global_max = f64::from(cfg.global_max_range_uu);
+
+        #[derive(Clone, Copy)]
+        struct ScoredCandidate<'a> {
+            cand: &'a InteractCandidate,
+            distance: f64,
+            aim_dot: f64,
+            raw_score: f64,
+            total_score: f64,
+            is_prev: bool,
+        }
+
+        let mut best: Option<ScoredCandidate<'_>> = None;
+        let mut best_raw_non_prev: Option<f64> = None;
+
+        for cand in candidates {
+            if !cand.enabled || !cand.world_pos.iter().all(|c| c.is_finite()) {
+                continue;
+            }
+            let raw_max_range = cand
+                .max_range_uu
+                .unwrap_or_else(|| cand.kind.default_max_range_uu());
+            if !raw_max_range.is_finite() || raw_max_range <= 0.0 {
+                continue;
+            }
+            let max_range = f64::from(raw_max_range).min(global_max);
+
+            let radius = if cand.interact_radius_uu.is_finite() && cand.interact_radius_uu > 0.0 {
+                f64::from(cand.interact_radius_uu).min(global_max)
+            } else {
+                0.0
+            };
+            let aim_offset_z = if cand.aim_height_offset_uu.is_finite() {
+                f64::from(cand.aim_height_offset_uu)
+            } else {
+                0.0
+            };
+
+            let raw_min_dot = cand
+                .min_cone_dot
+                .unwrap_or_else(|| cand.kind.default_aim_cone_min_dot());
+            if !raw_min_dot.is_finite() {
+                continue;
+            }
+            let min_dot = f64::from(raw_min_dot).clamp(-1.0, 1.0);
+
+            let is_prev = self.active_id == Some(cand.id);
+            let range_limit =
+                max_range + radius + if is_prev { f64::from(cfg.hysteresis_range_grace_uu) } else { 0.0 };
+            let min_dot_eff = (min_dot
+                - if is_prev {
+                    f64::from(cfg.hysteresis_cone_grace_dot)
+                } else {
+                    0.0
+                })
+            .clamp(-1.0, 1.0);
+
+            let dx = f64::from(cand.world_pos[0]) - f64::from(eye[0]);
+            let dy = f64::from(cand.world_pos[1]) - f64::from(eye[1]);
+            let dz = f64::from(cand.world_pos[2]) - f64::from(eye[2]);
+            let dist_sq = dx * dx + dy * dy + dz * dz;
+            if !dist_sq.is_finite() {
+                continue;
+            }
+            let dist = sqrt_f64(dist_sq);
+            if !dist.is_finite() || dist > range_limit {
+                continue;
+            }
+
+            let aim_dot = if dist <= 1e-4 {
+                1.0
+            } else {
+                let dot_base = (dx * fwd[0] + dy * fwd[1] + dz * fwd[2]) / dist;
+                let dz_aim = dz + aim_offset_z;
+                let aim_sq = dx * dx + dy * dy + dz_aim * dz_aim;
+                let dot_aim = if aim_offset_z != 0.0 && aim_sq > 1e-8 && aim_sq.is_finite() {
+                    (dx * fwd[0] + dy * fwd[1] + dz_aim * fwd[2]) / sqrt_f64(aim_sq)
+                } else {
+                    dot_base
+                };
+                dot_base.max(dot_aim).clamp(-1.0, 1.0)
+            };
+            if !aim_dot.is_finite() || aim_dot < min_dot_eff {
+                continue;
+            }
+
+            let surface_dist = (dist - radius).max(0.0);
+            let dist_term = 1.0 - (surface_dist / global_max).clamp(0.0, 1.0);
+            // Linear angular alignment (1.0 at 0 deg .. 0.0 at 90 deg) avoids cosine compression near
+            // crosshair center so turning deliberately onto an adjacent interactable breaks hysteresis cleanly.
+            let angle_rad = acos_f64(aim_dot.clamp(-1.0, 1.0));
+            let angle_term = (1.0 - angle_rad / std::f64::consts::FRAC_PI_2).clamp(0.0, 1.0);
+            let raw_score = f64::from(cfg.angle_weight) * angle_term
+                + f64::from(cfg.distance_weight) * dist_term
+                + f64::from(cand.kind.priority_bonus());
+            let total_score = raw_score
+                + if is_prev {
+                    f64::from(cfg.hysteresis_score_bonus)
+                } else {
+                    0.0
+                };
+            if !raw_score.is_finite() || !total_score.is_finite() {
+                continue;
+            }
+
+            if !is_prev {
+                best_raw_non_prev = Some(match best_raw_non_prev {
+                    Some(prev_best) => prev_best.max(raw_score),
+                    None => raw_score,
+                });
+            }
+
+            let scored = ScoredCandidate {
+                cand,
+                distance: dist,
+                aim_dot,
+                raw_score,
+                total_score,
+                is_prev,
+            };
+
+            let better = match best {
+                None => true,
+                Some(cur) => {
+                    scored.total_score > cur.total_score
+                        || (scored.total_score == cur.total_score
+                            && (scored.aim_dot > cur.aim_dot
+                                || (scored.aim_dot == cur.aim_dot
+                                    && (scored.distance < cur.distance
+                                        || (scored.distance == cur.distance
+                                            && scored.cand.id < cur.cand.id)))))
+                }
+            };
+            if better {
+                best = Some(scored);
+            }
+        }
+
+        let Some(winner) = best else {
+            self.reset();
+            return None;
+        };
+
+        self.active_id = Some(winner.cand.id);
+        self.active_kind = Some(winner.cand.kind);
+        let retained_via_hysteresis = winner.is_prev
+            && best_raw_non_prev.is_some_and(|rival_raw| rival_raw > winner.raw_score);
+
+        Some(InteractArbitrationResult {
+            id: winner.cand.id,
+            kind: winner.cand.kind,
+            distance_uu: winner.distance as f32,
+            aim_dot: winner.aim_dot as f32,
+            score: winner.total_score as f32,
+            retained_via_hysteresis,
+            primary_prompt: winner.cand.format_primary_prompt(),
+            secondary_prompt: winner.cand.format_secondary_prompt(),
+            combined_prompt: winner.cand.format_combined_prompt(),
+            subject_label: winner.cand.subject_label.clone(),
+            hud_frame_hint: winner.cand.kind.hud_frame_hint(),
+        })
+    }
+}
+
 #[cfg(test)]
 mod loot_container_tests {
     use std::path::{Path, PathBuf};
@@ -4489,5 +5126,154 @@ mod loot_container_tests {
             reg.nearest_closed_smashable_on_segment([0.0, 0.0, 35.0], [160.0, 0.0, 35.0], 85.0),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod multi_interact_arbiter_tests {
+    use super::*;
+
+    #[test]
+    fn arbiter_disambiguates_clustered_npc_vending_machine_and_chest_by_crosshair() {
+        let mut arbiter = InteractPromptArbiter::new();
+        let eye = [0.0, 0.0, 64.0];
+        let candidates = [
+            InteractCandidate::new(10, InteractCandidateKind::NpcTalk, [150.0, 0.0, 64.0])
+                .with_subject_label("Shopkeeper"),
+            InteractCandidate::new(20, InteractCandidateKind::VendingMachine, [145.0, 52.0, 64.0])
+                .with_subject_label("Gun Machine"),
+            InteractCandidate::new(30, InteractCandidateKind::LootContainer, [145.0, -52.0, 40.0])
+                .with_aim_height_offset(24.0)
+                .with_subject_label("Weapon Chest"),
+        ];
+
+        // Looking straight ahead selects NPC.
+        let pick_npc = arbiter.select(eye, [1.0, 0.0, 0.0], &candidates).expect("npc selected");
+        assert_eq!(pick_npc.id, 10);
+        assert_eq!(pick_npc.kind, InteractCandidateKind::NpcTalk);
+        assert_eq!(pick_npc.primary_prompt, "[E] Talk");
+        assert_eq!(pick_npc.hud_frame_hint, "talk");
+
+        // Turning clearly toward the vending machine selects it cleanly.
+        let pick_shop = arbiter
+            .select(eye, [0.92, 0.39, 0.0], &candidates)
+            .expect("vending machine selected");
+        assert_eq!(pick_shop.id, 20);
+        assert_eq!(pick_shop.kind, InteractCandidateKind::VendingMachine);
+        assert_eq!(pick_shop.primary_prompt, "[E] Shop");
+        assert_eq!(pick_shop.hud_frame_hint, "shop");
+
+        // Turning clearly toward the loot chest selects it cleanly.
+        let pick_chest = arbiter
+            .select(eye, [0.92, -0.39, 0.0], &candidates)
+            .expect("loot chest selected");
+        assert_eq!(pick_chest.id, 30);
+        assert_eq!(pick_chest.kind, InteractCandidateKind::LootContainer);
+        assert_eq!(pick_chest.primary_prompt, "[E] Open");
+        assert_eq!(pick_chest.hud_frame_hint, "open");
+    }
+
+    #[test]
+    fn arbiter_hysteresis_prevents_boundary_flicker_between_clustered_targets() {
+        let mut arbiter = InteractPromptArbiter::new();
+        let eye = [0.0, 0.0, 0.0];
+        let candidates = [
+            InteractCandidate::new(1, InteractCandidateKind::VendingMachine, [160.0, -24.0, 0.0]),
+            InteractCandidate::new(2, InteractCandidateKind::BlackMarket, [160.0, 24.0, 0.0]),
+        ];
+
+        // Aim slightly toward candidate 1 first.
+        let first = arbiter.select(eye, [1.0, -0.15, 0.0], &candidates).unwrap();
+        assert_eq!(first.id, 1);
+        assert!(!first.retained_via_hysteresis);
+
+        // Nudge slightly past the midpoint toward candidate 2: hysteresis retains candidate 1 without flicker.
+        let nudged = arbiter.select(eye, [1.0, 0.04, 0.0], &candidates).unwrap();
+        assert_eq!(nudged.id, 1);
+        assert!(nudged.retained_via_hysteresis);
+
+        // Deliberate turn onto candidate 2 breaks hysteresis cleanly.
+        let switched = arbiter.select(eye, [0.95, 0.30, 0.0], &candidates).unwrap();
+        assert_eq!(switched.id, 2);
+        assert!(!switched.retained_via_hysteresis);
+    }
+
+    #[test]
+    fn arbiter_formats_primary_and_secondary_hold_equip_hints() {
+        let mut arbiter = InteractPromptArbiter::new();
+        let pickup = InteractCandidate::new(42, InteractCandidateKind::LootPickup, [120.0, 0.0, 0.0])
+            .with_subject_label("Synthetic Repeater")
+            .with_secondary_hold(InteractHoldHint::equip_weapon());
+
+        let picked = arbiter
+            .select([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], &[pickup])
+            .expect("pickup selected");
+        assert_eq!(picked.primary_prompt, "[E] Pick Up");
+        assert_eq!(picked.secondary_prompt.as_deref(), Some("[Hold E] Equip"));
+        assert_eq!(picked.combined_prompt, "[E] Pick Up / [Hold E] Equip");
+        assert_eq!(picked.hud_frame_hint, "pickup");
+    }
+
+    #[test]
+    fn arbiter_sanitizes_nan_inf_and_zero_rays_without_panic() {
+        let mut arbiter = InteractPromptArbiter::new();
+        let valid = InteractCandidate::new(7, InteractCandidateKind::FastTravel, [120.0, 0.0, 0.0]);
+        let bad_pos =
+            InteractCandidate::new(8, InteractCandidateKind::QuickChange, [f32::NAN, 0.0, 0.0]);
+        let bad_range = InteractCandidate::new(9, InteractCandidateKind::Door, [100.0, 0.0, 0.0])
+            .with_max_range(f32::INFINITY);
+        let bad_cone =
+            InteractCandidate::new(11, InteractCandidateKind::SwitchOrLever, [100.0, 0.0, 0.0])
+                .with_min_cone_dot(f32::NAN);
+
+        // Invalid eye/forward returns None and clears focus.
+        assert!(arbiter.select([f32::NAN, 0.0, 0.0], [1.0, 0.0, 0.0], &[valid.clone()]).is_none());
+        assert!(arbiter.select([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], &[valid.clone()]).is_none());
+        assert!(arbiter.select([0.0, 0.0, 0.0], [f32::INFINITY, 0.0, 0.0], &[valid.clone()]).is_none());
+
+        // Malformed candidates are skipped while the finite valid candidate still wins.
+        let picked = arbiter
+            .select([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], &[bad_pos, bad_range, bad_cone, valid])
+            .expect("valid candidate wins over NaN/Inf candidates");
+        assert_eq!(picked.id, 7);
+        assert_eq!(picked.kind, InteractCandidateKind::FastTravel);
+        assert!(picked.distance_uu.is_finite() && picked.aim_dot.is_finite() && picked.score.is_finite());
+    }
+
+    #[test]
+    fn arbiter_covers_all_ten_categories_and_revive_priority_tie_break() {
+        let all_kinds = [
+            InteractCandidateKind::NpcTalk,
+            InteractCandidateKind::FastTravel,
+            InteractCandidateKind::QuickChange,
+            InteractCandidateKind::VendingMachine,
+            InteractCandidateKind::BlackMarket,
+            InteractCandidateKind::LootContainer,
+            InteractCandidateKind::LootPickup,
+            InteractCandidateKind::SwitchOrLever,
+            InteractCandidateKind::Door,
+            InteractCandidateKind::ReviveAlly,
+        ];
+        for kind in all_kinds {
+            assert!(!kind.default_action_label().is_empty());
+            assert!(kind.default_max_range_uu().is_finite() && kind.default_max_range_uu() > 0.0);
+            assert!((-1.0..=1.0).contains(&kind.default_aim_cone_min_dot()));
+            assert!(!kind.hud_frame_hint().is_empty());
+        }
+
+        // Co-located pickup and downed ally: ReviveAlly wins exact overlap.
+        let mut arbiter = InteractPromptArbiter::new();
+        let res = arbiter
+            .select(
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                &[
+                    InteractCandidate::new(1, InteractCandidateKind::LootPickup, [100.0, 0.0, 0.0]),
+                    InteractCandidate::new(2, InteractCandidateKind::ReviveAlly, [100.0, 0.0, 0.0]),
+                ],
+            )
+            .expect("revive wins overlap");
+        assert_eq!(res.kind, InteractCandidateKind::ReviveAlly);
+        assert_eq!(res.primary_prompt, "[E] Revive");
     }
 }
