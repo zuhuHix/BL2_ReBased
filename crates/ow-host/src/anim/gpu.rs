@@ -5110,11 +5110,12 @@ pub(crate) mod sky_balance_tests {
             !SHADER.contains("globals.rim_color"),
             "skinned fragment shader must never read host-invented RimShader_Color"
         );
-        // Narrowed foreground HDR-blue fog tempering (`0.04..0.22`) matching render.rs/terrain_draw.rs.
+        // Decoupled HDR-blue fog clamping + widened combat-range character fog attenuation (`0.08..0.58`).
         assert!(
-            SHADER.contains("let near_weight = fog_guard * (1.0 - smoothstep(0.04, 0.22, fog.factor));")
+            SHADER.contains("let near_weight = fog_guard * (1.0 - smoothstep(0.08, 0.58, fog.factor));")
+                && SHADER.contains("let fog_rgb = mix(fog.color, clamped_fog_rgb, fog_guard);")
                 && SHADER.contains("max(fog.color.r, fog.color.g) * 1.15 - 0.55"),
-            "skinned fragment shader must use narrowed foreground HDR-blue fog tempering"
+            "skinned fragment shader must decouple HDR-blue fog clamping and attenuate combat-range character fog"
         );
         assert_eq!(DEFAULT_SKINNED_RIM_STRENGTH, 0.0);
         assert_eq!(DEFAULT_WEAPON_RIM_STRENGTH, 0.0);

@@ -4353,8 +4353,13 @@ mod tests {
         b.build()
     }
 
+    static WEAPON_CACHE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn cached_repeat_extraction_returns_identical_profiles_with_zero_reparse() {
+        let _guard = WEAPON_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let tmp = TempDirGuard::new("cache-hit");
         let sub = tmp.path().join("sub");
         std::fs::create_dir_all(&sub).unwrap();
@@ -4416,6 +4421,9 @@ mod tests {
 
     #[test]
     fn small_file_same_size_rewrite_invalidates_cache_cleanly() {
+        let _guard = WEAPON_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let tmp = TempDirGuard::new("rewrite");
         let pkg_path = tmp.path().join("SynthSameSize.upk");
 
@@ -4468,6 +4476,9 @@ mod tests {
 
     #[test]
     fn parallel_catalog_extraction_matches_sequential_identically() {
+        let _guard = WEAPON_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let raw = build_synthetic_multi_weapon_bytes(0.0, 36);
         let pkg = Package::from_bytes(PathBuf::from("SynthParallel36.upk"), "SynthParallel36".to_string(), &raw)
             .expect("parse synthetic 36-weapon package");
@@ -4529,6 +4540,9 @@ mod tests {
 
     #[test]
     fn index_queries_bounded_eviction_and_concurrent_access_stay_consistent() {
+        let _guard = WEAPON_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let tmp = TempDirGuard::new("concurrent-bound");
         clear_weapon_firing_cache();
         Package::clear_load_cache();

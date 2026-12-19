@@ -2309,7 +2309,8 @@ fn find_texture2d_export(pkg: &Package, candidates: &[&str]) -> Option<i32> {
             if !obj.name.is_empty()
                 && !obj.name.contains('.')
                 && (obj.name.len() < leaf_len
-                    || !obj.name[obj.name.len() - leaf_len..].eq_ignore_ascii_case(&leaf))
+                    || !obj.name.as_bytes()[obj.name.len() - leaf_len..]
+                        .eq_ignore_ascii_case(leaf.as_bytes()))
             {
                 continue;
             }

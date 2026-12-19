@@ -7284,7 +7284,7 @@ mod perf_gpu_tests {
         );
         assert!(SHADER.contains("let is_static_baked = dl.cone_params.z > 0.5;"));
         assert!(SHADER.contains("if (has_lm && is_static_baked) {"));
-        assert!(SHADER.contains("let static_exposed = static_sum * (globals.params.x * 0.50);"));
+        assert!(SHADER.contains("let static_exposed = static_sum * (globals.params.x * 0.16);"));
 
         // 2. Chroma-preserving diffuse highlight shoulder leaves outdoor twilight snow bit-for-bit untouched
         //    while compressing hot fire-barrel white ice slabs to warm amber (R > G > B) with Y <= 190.
