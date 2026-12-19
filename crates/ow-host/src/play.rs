@@ -85,8 +85,9 @@ use crate::down::{
 };
 use crate::draw::DrawPlan;
 use crate::early_campaign::{
-    CookedChapter1Anchors, CookedChapter2Anchors, CookedChapter3Anchors, EarlyCampaignActorPose,
-    EarlyCampaignController, EarlyCampaignTravelTarget, StoryAttackKind, StoryHostileAttack,
+    CookedChapter1Anchors, CookedChapter2Anchors, CookedChapter3Anchors, CookedSanctuaryAnchors,
+    EarlyCampaignActorPose, EarlyCampaignController, EarlyCampaignTravelTarget, StoryAttackKind,
+    StoryHostileAttack,
 };
 use crate::fast_travel_movie::{
     FastTravelAction, FastTravelClickTarget, FastTravelLocationEntry, FastTravelMenuState,
@@ -176,13 +177,13 @@ use crate::sanctuary_slice::{
 };
 use crate::sim::{
     DrivingVehicleHudSnapshot, GameplayStop, HostCommand, HudSnapshot, InventoryMouseCommand,
-    LoadoutHudView, PlayActions, PlayInput, ShotVfxEvent, ShotView, SimError, Simulation, Snapshot,
-    StatusMenuAction, UiSnapshot, ViewPose, WorldAudioCue,
+    LoadoutHudView, MayaVfxEvent, PlayActions, PlayInput, ShotVfxEvent, ShotView, SimError,
+    Simulation, Snapshot, StatusMenuAction, UiSnapshot, ViewPose, WorldAudioCue,
 };
 use crate::skill_effects::{
     ActionSkillPhase as SkillEffectsActionSkillPhase,
     ActionSkillRuntime as SkillEffectsActionSkillRuntime, LiveMayaSkillModifiers,
-    VaultHunterCombatProfile,
+    MayaCombatEvent, VaultHunterCombatProfile,
 };
 use crate::story_actors::StoryActorDrawInstance;
 use crate::terrain_draw::TerrainRenderer;
@@ -191,9 +192,10 @@ use crate::vehicles::{
     VehicleWorldManager,
 };
 use crate::vendor_movie::{
-    VendorAmmoPanelSnapshot, VendorAmmoPoolEntry, VendorCardDetail, VendorCardStat,
-    VendorClickAction, VendorCompareArrow, VendorFunStatLine, VendorHealthShieldSnapshot,
-    VendorMovieDetails, VendorMovieTab, VendorVisualLayout,
+    BlackMarketCatalog, BlackMarketPurchaseError, BlackMarketSduKind, VendorAmmoPanelSnapshot,
+    VendorAmmoPoolEntry, VendorCardDetail, VendorCardStat, VendorClickAction, VendorCompareArrow,
+    VendorFunStatLine, VendorHealthShieldSnapshot, VendorMovieDetails, VendorMovieTab,
+    VendorVisualLayout,
 };
 use crate::vendors::{
     BuyBackItemKind, VendorItemKind, VendorOverlayView, VendorPage, VendorTransactionContext,
@@ -885,6 +887,27 @@ pub struct PlayWorld {
     /// Dynamically discovered Chapter 3 (`Ice_P`) landmark anchors read from the loaded
     /// `Scene`'s packages at runtime (lane PERF-4; **UNVERIFIED**).
     cooked_ch3_anchors: Option<CookedChapter3Anchors>,
+    /// Dynamically discovered Sanctuary hub NPC & patrol anchors (`discover_cooked_sanctuary_anchors_from_scene`;
+    /// lane W3-INTEGRATION-HOST, **UNVERIFIED**).
+    cooked_sanctuary_anchors: Option<CookedSanctuaryAnchors>,
+    /// Last active boss-intro titlecard `boss_id` for bank-verified Ch.1/Ch.2 Wwise titlecard sting dedup
+    /// (`titlecard_sfx_events`; lane W3-INTEGRATION-HOST, **UNVERIFIED**).
+    last_boss_intro_card_id: Option<String>,
+    /// True once the flavor-text secondary Wwise sting fired for `last_boss_intro_card_id` (**UNVERIFIED**).
+    last_boss_intro_flavortext_played: bool,
+    /// Crazy Earl's Sanctuary Black Market 9-row Eridium SDU catalog (`vendor_movie::BlackMarketCatalog`;
+    /// lane W3-INTEGRATION-HOST, **UNVERIFIED**).
+    black_market: BlackMarketCatalog,
+    /// Currently selected row index (`0..black_market.rows.len()`) while Crazy Earl's Black Market is open.
+    black_market_selected_index: usize,
+    /// Transient `(message, is_error)` status toast shown inside Crazy Earl's Black Market overlay.
+    black_market_toast: Option<(String, bool)>,
+    /// Queued Maya Siren Phaselock & 3-tree capstone 3D VFX events drained into `Snapshot::maya_vfx_events`
+    /// (lane W3-INTEGRATION-HOST, **UNVERIFIED**).
+    pending_maya_vfx: Vec<MayaVfxEvent>,
+    /// Center of the most recently spawned Cloud Kill corrosive cloud so each new zone triggers
+    /// `VfxState::spawn_cloud_kill` exactly once (**UNVERIFIED**).
+    last_cloud_kill_center: Option<[f32; 3]>,
     /// Pre-rolled cooked Level 1 Common Dahl `Basic Repeater` (`Pistol_Dahl_Starter`) held in
     /// reserve for zero-hitch Chapter 1 `Ep1_WeaponLocker` pickup when starting unarmed
     /// (lane REAL-PARITY-UNARMED-ANCHORS; **UNVERIFIED**).
@@ -1434,6 +1457,14 @@ impl PlayWorld {
             cooked_ch1_anchors: None,
             cooked_ch2_anchors: None,
             cooked_ch3_anchors: None,
+            cooked_sanctuary_anchors: None,
+            last_boss_intro_card_id: None,
+            last_boss_intro_flavortext_played: false,
+            black_market: BlackMarketCatalog::default_sanctuary(),
+            black_market_selected_index: 0,
+            black_market_toast: None,
+            pending_maya_vfx: Vec::new(),
+            last_cloud_kill_center: None,
             pre_rolled_starter_pistol: None,
             saved_campaign_state: None,
             last_early_campaign_actors: Vec::new(),
@@ -1533,6 +1564,35 @@ impl PlayWorld {
             self.rebuild_early_campaign_for_current_map();
         }
         self
+    }
+
+    /// Attaches dynamically discovered Sanctuary (`Sanctuary_P`) cooked NPC, Firing Range, and
+    /// ambient patrol anchors to [`EarlyCampaignController`] (lane W3-INTEGRATION-HOST,
+    /// AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host placement).
+    pub fn with_cooked_sanctuary_anchors(mut self, anchors: CookedSanctuaryAnchors) -> Self {
+        self.cooked_sanctuary_anchors = Some(anchors.sanitized());
+        if self.early_campaign.is_some() {
+            self.rebuild_early_campaign_for_current_map();
+        }
+        self
+    }
+
+    /// Read-only access to Crazy Earl's Black Market Eridium SDU catalog.
+    pub fn black_market(&self) -> &BlackMarketCatalog {
+        &self.black_market
+    }
+
+    /// Mutable access to Crazy Earl's Black Market Eridium SDU catalog.
+    pub fn black_market_mut(&mut self) -> &mut BlackMarketCatalog {
+        &mut self.black_market
+    }
+
+    /// Returns `true` when Crazy Earl's `ShopKind::BlackMarket` vendor is currently open.
+    pub(super) fn is_open_vendor_black_market(&self) -> bool {
+        self.vendors
+            .open_machine_index()
+            .and_then(|idx| self.vendors.machines().get(idx))
+            .is_some_and(|m| m.kind == ow_mission::vendors::ShopKind::BlackMarket)
     }
 
     /// Attaches a runtime [`GameTextCatalog`] extracted from the user's installed Borderlands 2
@@ -1780,11 +1840,13 @@ impl PlayWorld {
         self.boss_intro_freeze_active
     }
 
-    /// Filters out generic [`WorldEncounterDirector`] Knuckle Dragger & Bullymong dens on Chapter 1's
-    /// `Glacial_P` BEFORE activation so [`EarlyCampaignController`] remains the single combat owner
-    /// (lane L5-G1; **UNVERIFIED** host ownership rule).
+    /// Filters out generic [`WorldEncounterDirector`] story-owned spawns on Chapter 1 (`Glacial_P`)
+    /// and Chapter 2 (`SouthernShelf_P`) BEFORE activation so [`EarlyCampaignController`] remains the
+    /// single combat owner (lanes L5-G1 / W3-INTEGRATION-HOST; **UNVERIFIED** host ownership rule).
     pub(super) fn strip_story_owned_glacial_world_encounters(&mut self) {
-        if !crate::ai::is_glacial_story_map(&self.map_label) {
+        if !crate::ai::is_glacial_story_map(&self.map_label)
+            && !crate::ai::is_southern_shelf_story_map(&self.map_label)
+        {
             return;
         }
         let Some(director) = self.world_encounters.as_mut() else {
@@ -1856,6 +1918,9 @@ impl PlayWorld {
         }
         if let Some(anchors) = self.cooked_ch3_anchors {
             controller = controller.with_cooked_chapter3_anchors(anchors);
+        }
+        if let Some(anchors) = self.cooked_sanctuary_anchors.clone() {
+            controller = controller.with_cooked_sanctuary_anchors(anchors);
         }
         if let Some(catalog) = self.text_catalog.clone() {
             controller = controller.with_text_catalog(catalog);
@@ -1967,6 +2032,52 @@ impl PlayWorld {
         accum.echo_caller = frame_out.echo_caller;
         accum.mission_fanfare = frame_out.mission_fanfare;
         accum.hud_bootup = frame_out.hud_bootup;
+        if let Some(card) = frame_out.boss_intro_card.as_ref() {
+            let is_new_card =
+                self.last_boss_intro_card_id.as_deref() != Some(card.boss_id.as_str());
+            if is_new_card {
+                self.last_boss_intro_card_id = Some(card.boss_id.clone());
+                self.last_boss_intro_flavortext_played = false;
+                if let Some((main_sting, _)) =
+                    crate::audio::cues::titlecard_sfx_events(&card.boss_id)
+                    && !frame_out
+                        .world_sfx_events
+                        .iter()
+                        .any(|ev| ev.event_name == main_sting)
+                {
+                    accum.story_world_sfx_events.push(
+                        crate::early_campaign::StoryWorldSfxEvent {
+                            event_name: main_sting,
+                            position_uu: player_feet,
+                            gain: 1.0,
+                            max_distance_uu: 10_000.0,
+                        },
+                    );
+                }
+            }
+            if !self.last_boss_intro_flavortext_played && card.progress >= 0.22 {
+                self.last_boss_intro_flavortext_played = true;
+                if let Some((_, flavor_sting)) =
+                    crate::audio::cues::titlecard_sfx_events(&card.boss_id)
+                    && !frame_out
+                        .world_sfx_events
+                        .iter()
+                        .any(|ev| ev.event_name == flavor_sting)
+                {
+                    accum.story_world_sfx_events.push(
+                        crate::early_campaign::StoryWorldSfxEvent {
+                            event_name: flavor_sting,
+                            position_uu: player_feet,
+                            gain: 0.95,
+                            max_distance_uu: 10_000.0,
+                        },
+                    );
+                }
+            }
+        } else {
+            self.last_boss_intro_card_id = None;
+            self.last_boss_intro_flavortext_played = false;
+        }
         accum.boss_intro_card = frame_out.boss_intro_card;
         accum.mission_tracker = frame_out.mission_tracker;
         accum.interact_prompt = frame_out.interact_prompt;
@@ -4926,6 +5037,21 @@ impl PlayWorld {
             self.sweet_release_triggered = true;
             let heal = self.host_max_health * pct;
             self.heal_host_player(heal);
+            let player_target = [
+                self.mover.location[0] as f32,
+                self.mover.location[1] as f32,
+                self.mover.location[2] as f32 + 40.0,
+            ];
+            let orb_origin = self
+                .phaselock_play
+                .orb_position
+                .unwrap_or([player_target[0] + 120.0, player_target[1], player_target[2] + 40.0]);
+            let orb_count = usize::from(self.live_skill_mods.sweet_release_rank.max(1)).min(5);
+            self.pending_maya_vfx.push(MayaVfxEvent::SweetReleaseOrbs {
+                origin: orb_origin,
+                target: player_target,
+                orb_count,
+            });
         }
     }
 
@@ -6089,6 +6215,10 @@ impl PlayWorld {
         if helios_rank > 0 {
             self.pending_elemental_bursts
                 .push((orb_position, VfxElement::Fire, 180.0));
+            self.pending_maya_vfx.push(MayaVfxEvent::HeliosFlare {
+                center: orb_position,
+                radius_uu: 180.0,
+            });
             let rank = f64::from(helios_rank);
             let burst = DirectHitEvent {
                 projectile_id: 0,
@@ -6120,6 +6250,10 @@ impl PlayWorld {
                 .push((orb_position, VfxElement::Corrosive, 210.0));
             self.pending_elemental_bursts
                 .push((orb_position, VfxElement::Slag, 230.0));
+            self.pending_maya_vfx.push(MayaVfxEvent::RuinBurst {
+                center: orb_position,
+                radius_uu: 230.0,
+            });
             let rank = f64::from(ruin_rank);
             if self.is_sanctuary_range_target(target_path) {
                 for (elem, dps) in [
@@ -6650,15 +6784,11 @@ impl PlayWorld {
         {
             ZoneMusicTrack::Combat
         } else {
-            let lower = self.map_label.trim().to_ascii_lowercase();
-            if lower.contains("glacial")
-                || lower.contains("southernshelf")
-                || lower.starts_with("ice")
-                || lower.contains("threehorns")
-            {
-                ZoneMusicTrack::Glacial
-            } else {
+            let track = crate::audio::zone_music_track_for_map(&self.map_label);
+            if track == ZoneMusicTrack::None {
                 ZoneMusicTrack::Sanctuary
+            } else {
+                track
             }
         }
     }
@@ -7023,10 +7153,187 @@ impl PlayWorld {
             }
         }
         if let Some((path, orb_position)) = locked_path {
+            self.pending_maya_vfx.push(MayaVfxEvent::PhaselockCast {
+                center: orb_position,
+                radius_uu: 38.0,
+            });
+            if self.live_skill_mods.converge_rank > 0 {
+                let pull_radius = crate::skill_effects::CONVERGE_DATA_PULL_RADIUS_UU.min(720.0);
+                let pulled: Vec<[f32; 3]> = self
+                    .last_pawn_snapshots
+                    .as_ref()
+                    .map(|snaps| {
+                        snaps
+                            .iter()
+                            .filter(|s| {
+                                s.role == PawnRole::Enemy
+                                    && !s.pose_state.is_dead()
+                                    && s.actor.path != path
+                                    && s.actor.location.iter().all(|c| c.is_finite())
+                            })
+                            .map(|s| s.actor.location)
+                            .filter(|loc| {
+                                let dx = loc[0] - orb_position[0];
+                                let dy = loc[1] - orb_position[1];
+                                let dz = loc[2] - orb_position[2];
+                                (dx * dx + dy * dy + dz * dz) <= pull_radius * pull_radius
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                self.pending_maya_vfx.push(MayaVfxEvent::ConvergePull {
+                    center: orb_position,
+                    pull_radius_uu: pull_radius,
+                    pulled_positions: pulled,
+                });
+            }
             self.sync_active_weapon_skill_modifiers();
             self.trigger_phaselock_elemental_burst(step, &path, orb_position);
+        } else if matches!(result, PhaselockCastResult::NoTarget) {
+            let fwd = [axes[0][0] as f32, axes[0][1] as f32, axes[0][2] as f32];
+            let fizzle_pos = [
+                eye_f[0] + fwd[0] * 56.0,
+                eye_f[1] + fwd[1] * 56.0,
+                eye_f[2] + fwd[2] * 56.0 - 8.0,
+            ];
+            self.pending_maya_vfx.push(MayaVfxEvent::PhaselockMiss {
+                position: fizzle_pos,
+                forward: fwd,
+            });
         }
         result
+    }
+
+    /// Drains Wave 2 [`MayaCombatEvent`]s from `self.skill_runtime.drain_maya_events()` (plus newly
+    /// spawned Cloud Kill zones) and dispatches Maya's 3-tree capstone 3D VFX (`spawn_phaselock_cast_fx`,
+    /// `spawn_converge_pull`, `spawn_helios_flare`, `spawn_cloud_kill`, `spawn_ruin_burst`,
+    /// `spawn_sweet_release_orbs`) and sustain effects into live combat (lane W3-INTEGRATION-HOST;
+    /// **UNVERIFIED** host stand-in).
+    fn drain_and_apply_maya_combat_events(
+        &mut self,
+        skill_enemies: &[(u32, [f32; 3], bool)],
+    ) {
+        let player_pos = [
+            self.mover.location[0] as f32,
+            self.mover.location[1] as f32,
+            self.mover.location[2] as f32 + 40.0,
+        ];
+        let resolve_target_pos = |target_id: u32, fallback_orb: Option<[f32; 3]>| -> [f32; 3] {
+            skill_enemies
+                .iter()
+                .find(|&&(id, _, _)| id == target_id)
+                .map(|&(_, pos, _)| pos)
+                .or(fallback_orb)
+                .unwrap_or(player_pos)
+        };
+        let fallback_orb = self.phaselock_play.orb_position;
+        for ev in self.skill_runtime.drain_maya_events() {
+            match ev {
+                MayaCombatEvent::SubSequenceRelock { new_target_id, .. } => {
+                    let center = resolve_target_pos(new_target_id, fallback_orb);
+                    self.pending_maya_vfx.push(MayaVfxEvent::PhaselockCast {
+                        center,
+                        radius_uu: 38.0,
+                    });
+                }
+                MayaCombatEvent::ConvergeSingularity { target_id, payload } => {
+                    let center = resolve_target_pos(target_id, fallback_orb);
+                    let r = payload.radius_uu.clamp(60.0, 900.0);
+                    let pulled: Vec<[f32; 3]> = skill_enemies
+                        .iter()
+                        .filter(|&&(id, _, alive)| id != target_id && alive)
+                        .map(|&(_, pos, _)| pos)
+                        .filter(|p| {
+                            let dx = p[0] - center[0];
+                            let dy = p[1] - center[1];
+                            let dz = p[2] - center[2];
+                            (dx * dx + dy * dy + dz * dz) <= r * r
+                        })
+                        .collect();
+                    self.pending_maya_vfx.push(MayaVfxEvent::ConvergePull {
+                        center,
+                        pull_radius_uu: r,
+                        pulled_positions: pulled,
+                    });
+                }
+                MayaCombatEvent::HeliosFireNova { target_id, payload } => {
+                    let center = resolve_target_pos(target_id, fallback_orb);
+                    let r = payload.radius_uu.clamp(48.0, 900.0);
+                    self.pending_elemental_bursts
+                        .push((center, VfxElement::Fire, r.min(260.0)));
+                    self.pending_maya_vfx.push(MayaVfxEvent::HeliosFlare {
+                        center,
+                        radius_uu: r,
+                    });
+                }
+                MayaCombatEvent::RuinElementalCombo { target_id, payload } => {
+                    let center = resolve_target_pos(target_id, fallback_orb);
+                    let r = payload.radius_uu.clamp(48.0, 900.0);
+                    self.pending_elemental_bursts
+                        .push((center, VfxElement::Slag, r.min(260.0)));
+                    self.pending_maya_vfx.push(MayaVfxEvent::RuinBurst {
+                        center,
+                        radius_uu: r,
+                    });
+                }
+                MayaCombatEvent::SweetReleaseOrbs { payload } => {
+                    let origin = fallback_orb.unwrap_or([
+                        player_pos[0] + 120.0,
+                        player_pos[1],
+                        player_pos[2] + 32.0,
+                    ]);
+                    self.pending_maya_vfx.push(MayaVfxEvent::SweetReleaseOrbs {
+                        origin,
+                        target: player_pos,
+                        orb_count: usize::from(payload.orb_count.max(1)),
+                    });
+                }
+                MayaCombatEvent::ScornOrbLaunched { origin, forward, .. } => {
+                    self.pending_maya_vfx
+                        .push(MayaVfxEvent::PhaselockMiss { position: origin, forward });
+                }
+                MayaCombatEvent::BackdraftShieldNova { origin, payload } => {
+                    self.pending_maya_vfx.push(MayaVfxEvent::HeliosFlare {
+                        center: origin,
+                        radius_uu: payload.radius_uu.clamp(48.0, 600.0),
+                    });
+                }
+                MayaCombatEvent::BlightPhoenixAoE { origin, payload } => {
+                    self.pending_maya_vfx.push(MayaVfxEvent::HeliosFlare {
+                        center: origin,
+                        radius_uu: payload.radius_uu.clamp(48.0, 400.0),
+                    });
+                }
+                MayaCombatEvent::LifeTapHeal { amount } => {
+                    if amount.is_finite() && amount > 0.0 {
+                        self.heal_host_player(amount);
+                    }
+                }
+                MayaCombatEvent::InertiaShieldRegen { amount } => {
+                    if amount.is_finite() && amount > 0.0 && self.host_max_shield > 0.0 {
+                        self.host_shield = (self.host_shield + amount).min(self.host_max_shield);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(zone) = self.skill_runtime.active_cloud_kill_zone() {
+            let is_new = self.last_cloud_kill_center.is_none_or(|prev| {
+                (prev[0] - zone.origin[0]).abs() > 1.0
+                    || (prev[1] - zone.origin[1]).abs() > 1.0
+                    || (prev[2] - zone.origin[2]).abs() > 1.0
+            });
+            if is_new {
+                self.last_cloud_kill_center = Some(zone.origin);
+                self.pending_maya_vfx.push(MayaVfxEvent::CloudKill {
+                    center: zone.origin,
+                    radius_uu: zone.radius_uu,
+                    duration_sec: zone.remaining_sec.max(0.5),
+                });
+            }
+        } else {
+            self.last_cloud_kill_center = None;
+        }
     }
 
     /// Keeps a host-lifted enemy suspended at `orb_position[2]` while `phaselock_play` is active, and restores its
@@ -7846,7 +8153,10 @@ impl Simulation for PlayWorld {
                     if let Some(cue) = self.vendors.close() {
                         frame_world_audio_cues.push(cue);
                     }
+                    self.black_market_toast = None;
                 } else {
+                    let is_black_market = self.is_open_vendor_black_market();
+                    let bm_len = self.black_market.rows.len();
                     let sell_len = self.loadout.as_ref().map_or(0, PlayLoadout::len) + self.inventory.used();
                     for click in vendor_clicks {
                         if !self.vendors.is_open() {
@@ -7857,17 +8167,31 @@ impl Simulation for PlayWorld {
                                 if let Some(cue) = self.vendors.close() {
                                     frame_world_audio_cues.push(cue);
                                 }
+                                self.black_market_toast = None;
                             }
                             VendorClickAction::SelectTab(tab) => {
-                                let target = match tab {
-                                    VendorMovieTab::Buy => VendorPage::Buy,
-                                    VendorMovieTab::BuyBack => VendorPage::BuyBack,
-                                    VendorMovieTab::Sell => VendorPage::Sell,
-                                };
-                                self.vendors.set_page(target);
+                                if !is_black_market {
+                                    let target = match tab {
+                                        VendorMovieTab::Buy => VendorPage::Buy,
+                                        VendorMovieTab::BuyBack => VendorPage::BuyBack,
+                                        VendorMovieTab::Sell => VendorPage::Sell,
+                                    };
+                                    self.vendors.set_page(target);
+                                }
                             }
                             VendorClickAction::SelectRow(row_idx) => {
-                                if self.vendors.selected_index() == row_idx {
+                                if is_black_market {
+                                    let clamped = row_idx.min(bm_len.saturating_sub(1));
+                                    if self.black_market_selected_index == clamped {
+                                        self.confirm_open_vendor(
+                                            &mut frame_world_audio_cues,
+                                            &mut frame_arms_action,
+                                        );
+                                    } else {
+                                        self.black_market_selected_index = clamped;
+                                        self.black_market_toast = None;
+                                    }
+                                } else if self.vendors.selected_index() == row_idx {
                                     self.confirm_open_vendor(
                                         &mut frame_world_audio_cues,
                                         &mut frame_arms_action,
@@ -7879,7 +8203,8 @@ impl Simulation for PlayWorld {
                                 }
                             }
                             VendorClickAction::SelectFeatured => {
-                                if self.vendors.page() == VendorPage::Buy
+                                if !is_black_market
+                                    && self.vendors.page() == VendorPage::Buy
                                     && let Some(feat_idx) = self
                                         .vendors
                                         .open_machine_index()
@@ -7901,12 +8226,20 @@ impl Simulation for PlayWorld {
                         }
                     }
                     if self.vendors.is_open() {
-                        if ui_tab_toggle {
+                        if ui_tab_toggle && !is_black_market {
                             let delta = if ui_nav_x < 0 { -1 } else { 1 };
                             self.vendors.cycle_tab(delta);
                         }
                         if ui_nav != 0 {
-                            self.vendors.move_selection(ui_nav, sell_len);
+                            if is_black_market && bm_len > 0 {
+                                let next = (self.black_market_selected_index as i32 + ui_nav)
+                                    .rem_euclid(bm_len as i32)
+                                    as usize;
+                                self.black_market_selected_index = next;
+                                self.black_market_toast = None;
+                            } else {
+                                self.vendors.move_selection(ui_nav, sell_len);
+                            }
                         }
                         if ui_confirm || actions.interact {
                             self.confirm_open_vendor(
@@ -9117,6 +9450,7 @@ impl Simulation for PlayWorld {
                     stats.phaselock_casts = stats.phaselock_casts.saturating_add(1);
                 }
                 self.process_skill_runtime_events(act_events, &mut frame_projectile_visuals);
+                self.drain_and_apply_maya_combat_events(&skill_enemies);
                 // Mirror-activate legacy `sanctuary_slice::ActionSkillRuntime` for non-Siren WD-INT test parity
                 // (audio/toast/heal/cast count already emitted cleanly by `process_skill_runtime_events`).
                 if active_class != VaultHunterClass::Siren {
@@ -9151,6 +9485,7 @@ impl Simulation for PlayWorld {
                     maya_mods_opt,
                 );
                 self.process_skill_runtime_events(tick_events, &mut frame_projectile_visuals);
+                self.drain_and_apply_maya_combat_events(&skill_enemies);
             }
             if active_class != VaultHunterClass::Siren {
                 // Keep legacy `action_skill` timers mirrored without double-dealing damage or double-healing.
@@ -9631,6 +9966,8 @@ impl Simulation for PlayWorld {
                         else if vendor_aim.is_some()
                             && let Some(cue) = self.vendors.open_aimed()
                         {
+                            self.black_market_selected_index = 0;
+                            self.black_market_toast = None;
                             frame_world_audio_cues.push(cue);
                             {
                                 let mut stats = self.stats.borrow_mut();
@@ -10016,12 +10353,21 @@ impl Simulation for PlayWorld {
                 stage.primary_stand_in.rotation,
             ));
         }
-        let vendor_ui = self.vendors.overlay_view_with_inventory(
-            self.player_money,
-            self.player_eridium,
-            self.loadout.as_ref(),
-            Some(&self.inventory),
-        );
+        let vendor_ui = if self.is_open_vendor_black_market() {
+            let (bm_view, _) = self.black_market.build_overlay_view(
+                self.player_eridium,
+                self.black_market_selected_index,
+                self.black_market_toast.clone(),
+            );
+            Some(bm_view)
+        } else {
+            self.vendors.overlay_view_with_inventory(
+                self.player_money,
+                self.player_eridium,
+                self.loadout.as_ref(),
+                Some(&self.inventory),
+            )
+        };
         let player_level = if self.campaign_start_profile.is_some() {
             self.player_level
         } else {
@@ -10707,6 +11053,7 @@ impl Simulation for PlayWorld {
             story_world_sfx_events,
             player_sprinting: self.sprint_blend > 0.25,
             hud_booted,
+            maya_vfx_events: std::mem::take(&mut self.pending_maya_vfx),
         })
     }
 }
@@ -13036,5 +13383,130 @@ mod ui_parity_a_enemy_gating_tests {
         let max_lead_rad = crate::viewmodel::VIEW_MODEL_MAX_LEAD_RAD;
         assert!(sway_rot[0].abs() <= max_lead_rad + 1e-5);
         assert!(sway_rot[1].abs() <= max_lead_rad + 1e-5);
+    }
+
+    #[test]
+    fn w3_integration_zone_music_shelf_dedup_black_market_and_respawn_exits() {
+        use crate::ai::{WorldEnemyKind, WorldEnemySpawnPoint, WorldEncounterDirector};
+        use crate::fast_travel_station::{
+            FastTravelStationsState, PlacedTravelStation, StationExitPoint, TravelStationKind,
+        };
+        use crate::vendors::VendorMachine;
+        use ow_mission::vendors::ShopKind;
+
+        let mover = Mover::spawn(MovementParams::maya(), [0.0, 0.0, 80.0], Rotator::default());
+        let stats = Rc::new(RefCell::new(PlayStats::default()));
+
+        // 1. SouthernShelf_P zone music resolves to SouthernShelf (not Glacial) and dedups story spawns.
+        let mut shelf_sim =
+            PlayWorld::new(CollisionWorld::new(Vec::new()), mover.clone(), None, Rc::clone(&stats))
+                .with_map_name("SouthernShelf_P");
+        assert_eq!(shelf_sim.compute_zone_music_track(), ZoneMusicTrack::SouthernShelf);
+
+        let shelf_spawns = vec![
+            WorldEnemySpawnPoint {
+                id: "Shelf_Boss_Flynt".to_string(),
+                level_name: "SouthernShelf_Combat".to_string(),
+                location: [500.0, 0.0, 80.0],
+                yaw_deg: 0.0,
+                archetype: WorldEnemyKind::BossCaptainFlynt,
+                is_boss: true,
+                den_radius_uu: 300.0,
+                max_active: 1,
+                respawn_delay_sec: 999.0,
+            },
+            WorldEnemySpawnPoint {
+                id: "Shelf_Mid_BanditCamp".to_string(),
+                level_name: "SouthernShelf_Combat".to_string(),
+                location: [900.0, 0.0, 80.0],
+                yaw_deg: 0.0,
+                archetype: WorldEnemyKind::MarauderRanged,
+                is_boss: false,
+                den_radius_uu: 300.0,
+                max_active: 2,
+                respawn_delay_sec: 30.0,
+            },
+        ];
+        shelf_sim = shelf_sim.with_world_encounters(WorldEncounterDirector::new(shelf_spawns, 42));
+        shelf_sim.strip_story_owned_glacial_world_encounters();
+        let remaining_ids: Vec<&str> = shelf_sim
+            .world_encounters
+            .as_ref()
+            .unwrap()
+            .spawns()
+            .iter()
+            .map(|s| s.id.as_str())
+            .collect();
+        assert!(
+            !remaining_ids.contains(&"Shelf_Boss_Flynt"),
+            "Captain Flynt must be deduplicated on SouthernShelf_P: {remaining_ids:?}"
+        );
+        assert!(
+            remaining_ids.contains(&"Shelf_Mid_BanditCamp"),
+            "Non-story bandit camp must remain active: {remaining_ids:?}"
+        );
+
+        // 2. FastTravelStationsState populates HostPlayDownRuntime round-robin respawn exit points.
+        let station = PlacedTravelStation {
+            level: "Synthetic".to_string(),
+            path: "Synthetic.FastTravelStation_0".to_string(),
+            kind: TravelStationKind::FastTravel,
+            travel_definition: None,
+            teleport_dest_path: None,
+            location: [0.0, 0.0, 0.0],
+            rotation: Rotator::default(),
+            draw_scale: 1.0,
+            draw_scale3d: [1.0; 3],
+            world_affine: Affine::IDENTITY,
+            world_aabb: crate::sanctuary_pillar::Aabb {
+                min: [-50.0, -50.0, 0.0],
+                max: [50.0, 50.0, 120.0],
+            },
+            can_resurrect: true,
+            touch_radius: None,
+            touch_height: None,
+            exit_points: vec![
+                StationExitPoint::new("Exit_0", [100.0, 0.0, 80.0], Rotator::default()),
+                StationExitPoint::new("Exit_1", [200.0, 0.0, 80.0], Rotator::new(0, 16384, 0)),
+            ],
+        };
+        let ft_state = FastTravelStationsState::from_stations(vec![station]);
+        let mut sanc_sim = PlayWorld::new(CollisionWorld::new(Vec::new()), mover, None, stats)
+            .with_map_name("Sanctuary_P")
+            .with_fast_travel_stations(ft_state)
+            .with_eridium(12);
+        assert_eq!(sanc_sim.host_down.respawn_exit_points().len(), 2);
+        assert_eq!(sanc_sim.host_down.next_respawn_exit_index(), 1);
+
+        // 3. Crazy Earl's Black Market uses the 9-row Eridium SDU catalog and upgrades backpack capacity.
+        let bm_machine = VendorMachine {
+            id: "Synthetic_BlackMarket".to_string(),
+            point: "Synthetic_BlackMarket_Point".to_string(),
+            kind: ShopKind::BlackMarket,
+            display_name: "Crazy Earl's Black Market".to_string(),
+            location: [100.0, 0.0, 80.0],
+            rotation: Rotator::default(),
+            world_min: [60.0, -40.0, 0.0],
+            world_max: [140.0, 40.0, 160.0],
+            stock: Vec::new(),
+            restock_count: 0,
+        };
+        sanc_sim = sanc_sim.with_vendors(VendorsState::from_machines(
+            vec![bm_machine],
+            20.0,
+            8,
+            Vec::new(),
+        ));
+        let mut cues = Vec::new();
+        sanc_sim.open_nearest_vendor(&mut cues);
+        assert!(sanc_sim.is_open_vendor_black_market());
+        assert_eq!(sanc_sim.black_market().rows.len(), 9);
+        let cap_before = sanc_sim.inventory.capacity();
+        let eridium_before = sanc_sim.player_eridium();
+        let mut arms_action = None;
+        sanc_sim.confirm_open_vendor(&mut cues, &mut arms_action);
+        assert!(sanc_sim.player_eridium() < eridium_before);
+        assert!(sanc_sim.inventory.capacity() > cap_before);
+        assert!(cues.contains(&WorldAudioCue::VendorBuy));
     }
 }
