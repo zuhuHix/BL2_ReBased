@@ -1926,6 +1926,8 @@ impl PlayWorld {
     /// actual ground-contact spawn origin with any saved [`CampaignSaveState`] and [`LevelTravelPortalSet`].
     pub(super) fn rebuild_early_campaign_for_current_map(&mut self) {
         self.boss_intro_freeze_active = false;
+        self.last_boss_intro_card_id = None;
+        self.last_boss_intro_flavortext_played = false;
         if !is_early_campaign_story_map(&self.map_label) || is_front_end_menu_map(&self.map_label) {
             self.early_campaign = None;
             self.last_early_campaign_actors.clear();
@@ -10660,6 +10662,8 @@ impl Simulation for PlayWorld {
             }
         } else if is_front_end_menu_map(&self.map_label) {
             self.boss_intro_freeze_active = false;
+            self.last_boss_intro_card_id = None;
+            self.last_boss_intro_flavortext_played = false;
             self.last_early_campaign_director_camera = None;
         }
         let world_discovery = ec_accum.world_discovery;

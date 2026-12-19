@@ -2288,7 +2288,12 @@ impl PlayWorld {
             let Some((feet_pos, archetype)) = actor_snapshot else {
                 return;
             };
-            let snapped_z = self.snap_story_actor_feet_z(feet_pos);
+            let snapped_z_raw = self.snap_story_actor_feet_z(feet_pos);
+            let snapped_z = if snapped_z_raw.is_finite() {
+                snapped_z_raw
+            } else {
+                feet_pos[2]
+            };
             let half_h = 0.5 * archetype.capsule_height_uu();
             let logical_center = [feet_pos[0], feet_pos[1], feet_pos[2] + half_h];
             let visual_center = [feet_pos[0], feet_pos[1], snapped_z + half_h];
@@ -2303,7 +2308,13 @@ impl PlayWorld {
             };
             let dmg_f32 = damage as f32;
             let mut outcome = if let Some(ec) = self.early_campaign.as_mut() {
-                ec.apply_weapon_damage_at(query_pos, query_radius, dmg_f32, &mut self.doors)
+                ec.apply_weapon_damage_to_actor(
+                    actor_id,
+                    query_pos,
+                    query_radius,
+                    dmg_f32,
+                    &mut self.doors,
+                )
             } else {
                 return;
             };
@@ -2312,7 +2323,13 @@ impl PlayWorld {
                 && direct_hit_point.is_some()
                 && let Some(ec) = self.early_campaign.as_mut()
             {
-                outcome = ec.apply_weapon_damage_at(logical_center, 24.0, dmg_f32, &mut self.doors);
+                outcome = ec.apply_weapon_damage_to_actor(
+                    actor_id,
+                    logical_center,
+                    24.0,
+                    dmg_f32,
+                    &mut self.doors,
+                );
             }
             if outcome.hit_actor_ids.is_empty() {
                 return;

@@ -7027,6 +7027,30 @@ impl EarlyCampaignController {
         damage: f32,
         doors: &mut DoorsState,
     ) -> EarlyCampaignDamageOutcome {
+        self.apply_weapon_damage_inner(None, hit_pos_uu, radius_uu, damage, doors)
+    }
+
+    /// Applies single-target weapon damage strictly to the specified hostile story actor `actor_id`
+    /// without creating an unintended splash/AoE onto neighboring actors (`UNVERIFIED` host stand-in).
+    pub fn apply_weapon_damage_to_actor(
+        &mut self,
+        actor_id: &str,
+        hit_pos_uu: [f32; 3],
+        radius_uu: f32,
+        damage: f32,
+        doors: &mut DoorsState,
+    ) -> EarlyCampaignDamageOutcome {
+        self.apply_weapon_damage_inner(Some(actor_id), hit_pos_uu, radius_uu, damage, doors)
+    }
+
+    fn apply_weapon_damage_inner(
+        &mut self,
+        target_actor_id: Option<&str>,
+        hit_pos_uu: [f32; 3],
+        radius_uu: f32,
+        damage: f32,
+        doors: &mut DoorsState,
+    ) -> EarlyCampaignDamageOutcome {
         let mut outcome = EarlyCampaignDamageOutcome::default();
         if !is_finite_vec3(hit_pos_uu)
             || !radius_uu.is_finite()
@@ -7037,27 +7061,34 @@ impl EarlyCampaignController {
             return outcome;
         }
 
-        // 1. Damage intact destructible story props (fuse boxes, cannon turrets).
-        let prop_events = self
-            .interactables
-            .apply_projectile_hit(hit_pos_uu, radius_uu, damage);
-        if !prop_events.is_empty() {
-            let _ = apply_events_to_doors(&prop_events, doors);
-            for ev in prop_events {
-                if let StoryInteractEvent::Destroyed {
-                    id,
-                    kind,
-                    target_door_tag,
-                    ..
-                } = ev
-                {
-                    outcome.destroyed_interactable_ids.push(id.clone());
-                    if let Some(tag) = target_door_tag
-                        && kind != StoryInteractableKind::CannonTurret
+        // 1. Damage intact destructible story props (fuse boxes, cannon turrets) on area queries.
+        if target_actor_id.is_none() {
+            let prop_events = self
+                .interactables
+                .apply_projectile_hit(hit_pos_uu, radius_uu, damage);
+            if !prop_events.is_empty() {
+                let _ = apply_events_to_doors(&prop_events, doors);
+                for ev in prop_events {
+                    if let StoryInteractEvent::Destroyed {
+                        id,
+                        kind,
+                        target_door_tag,
+                        ..
+                    } = ev
                     {
-                        outcome.unlocked_door_tags.push(tag);
+                        outcome.destroyed_interactable_ids.push(id.clone());
+                        if let Some(tag) = target_door_tag
+                            && kind != StoryInteractableKind::CannonTurret
+                        {
+                            outcome.unlocked_door_tags.push(tag);
+                        }
+                        self.on_interactable_destroyed(
+                            &id,
+                            kind,
+                            doors,
+                            &mut outcome.unlocked_door_tags,
+                        );
                     }
-                    self.on_interactable_destroyed(&id, kind, doors, &mut outcome.unlocked_door_tags);
                 }
             }
         }
@@ -7069,6 +7100,11 @@ impl EarlyCampaignController {
 
         for actor in &mut self.actors {
             if !actor.visible || !actor.hostile || !actor.alive {
+                continue;
+            }
+            if let Some(only_id) = target_actor_id
+                && actor.id != only_id
+            {
                 continue;
             }
             let eff_r = f64::from(radius_uu) + f64::from(actor.hit_radius_uu());
