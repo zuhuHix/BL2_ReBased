@@ -2,7 +2,8 @@
 //!
 //! AI-assisted (Antigravity / Gemini 4 Neon). Lanes `A1` (`lane/a1-wwise-audio-crates`), `WA2`
 //! (`lane/wa2-wwise-combat-shield-ffyl-and-spatial-audio`), `WD8`
-//! (`lane/wd8-combat-surface-and-ambient-audio`), and `STORY-A2` (`lane/story-a2-wwise-vo-dialog-audio`).
+//! (`lane/wd8-combat-surface-and-ambient-audio`), `STORY-A2` (`lane/story-a2-wwise-vo-dialog-audio`),
+//! and `W2-AUDIO-LOC` (`lane/w2-shelf-audio-and-localization`).
 //!
 //! Uses the three maintainer-approved audio crates (2026-12-08, `THIRD_PARTY.md`):
 //! - `ww2ogg` (`0.1.0`, `BSD-3-Clause`): converts Wwise RIFF Vorbis `.wem` blobs (`fmt ` tag `0xFFFF`) to standard
@@ -2050,12 +2051,39 @@ pub fn ambient_cue_for_map(map_name: &str) -> Option<cues::PlayAudioCue> {
         Some(cues::PlayAudioCue::SanctuaryAmbience)
     } else if lower.contains("glacial")
         || lower.contains("southernshelf")
+        || lower.contains("southern_shelf")
         || lower.starts_with("ice")
         || lower.contains("threehorns")
     {
         Some(cues::PlayAudioCue::GlacialAmbience)
     } else {
         None
+    }
+}
+
+/// Maps a Borderlands 2 map package or display name to its peaceful exploration [`cues::ZoneMusicTrack`]
+/// (**UNVERIFIED** host stand-in).
+pub fn zone_music_track_for_map(map_name: &str) -> cues::ZoneMusicTrack {
+    let trimmed = map_name.trim();
+    let stem = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    let lower = stem.to_ascii_lowercase();
+    let lower = lower.strip_suffix(".upk").unwrap_or(&lower);
+
+    if lower.contains("menumap") {
+        cues::ZoneMusicTrack::Menumap
+    } else if lower.contains("southernshelf") || lower.contains("southern_shelf") {
+        cues::ZoneMusicTrack::SouthernShelf
+    } else if lower.contains("glacial")
+        || lower == "ice_p"
+        || lower == "ice"
+        || lower.starts_with("ice_")
+        || lower.contains("threehorns")
+    {
+        cues::ZoneMusicTrack::Glacial
+    } else if lower.contains("sanctuary") {
+        cues::ZoneMusicTrack::Sanctuary
+    } else {
+        cues::ZoneMusicTrack::None
     }
 }
 
@@ -2572,5 +2600,286 @@ mod dialog_tests {
         assert!(!speaker_vo_event_candidates("Claptrap").is_empty());
         assert!(!speaker_vo_event_candidates("Sir Hammerlock").is_empty());
         assert!(speaker_vo_event_candidates("UnknownNPC").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod southern_shelf_audio_tests {
+    use super::*;
+    use crate::audio::cues::{
+        PlayAudioBridge, PlayAudioCue, TITLECARD_FLAVORTEXT_SFX_BOOM_BEWM, TITLECARD_FLAVORTEXT_SFX_FLYNT,
+        TITLECARD_FLAVORTEXT_SFX_HAMMERLOCK, TITLECARD_SFX_BOOM_BEWM, TITLECARD_SFX_FLYNT,
+        TITLECARD_SFX_HAMMERLOCK, ZoneMusicTrack,
+    };
+    use std::fs;
+    use std::path::PathBuf;
+
+    struct ShelfTempDir(PathBuf);
+
+    impl ShelfTempDir {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("ow-host-shelf-audio-{tag}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for ShelfTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn synth_pcm16_wav(sample_rate: u32, samples_i16: &[i16]) -> Vec<u8> {
+        let mut fmt_body = Vec::new();
+        fmt_body.extend_from_slice(&WAVE_FORMAT_PCM.to_le_bytes());
+        fmt_body.extend_from_slice(&1u16.to_le_bytes());
+        fmt_body.extend_from_slice(&sample_rate.to_le_bytes());
+        fmt_body.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+        fmt_body.extend_from_slice(&2u16.to_le_bytes());
+        fmt_body.extend_from_slice(&16u16.to_le_bytes());
+
+        let mut data_body = Vec::with_capacity(samples_i16.len() * 2);
+        for &s in samples_i16 {
+            data_body.extend_from_slice(&s.to_le_bytes());
+        }
+
+        let mut wave = Vec::new();
+        wave.extend_from_slice(b"WAVE");
+        wave.extend_from_slice(b"fmt ");
+        wave.extend_from_slice(&(fmt_body.len() as u32).to_le_bytes());
+        wave.extend_from_slice(&fmt_body);
+        wave.extend_from_slice(b"data");
+        wave.extend_from_slice(&(data_body.len() as u32).to_le_bytes());
+        wave.extend_from_slice(&data_body);
+
+        let mut riff = Vec::new();
+        riff.extend_from_slice(b"RIFF");
+        riff.extend_from_slice(&(wave.len() as u32).to_le_bytes());
+        riff.extend_from_slice(&wave);
+        riff
+    }
+
+    fn build_synth_banks_pck(entries: &[(&str, &[i16])]) -> Vec<u8> {
+        let bank_id = ow_assets::wwise::fnv1_32("Synth_SouthernShelf_Bank");
+        let chunk = |tag: &[u8; 4], payload: &[u8]| {
+            let mut c = Vec::with_capacity(8 + payload.len());
+            c.extend_from_slice(tag);
+            c.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            c.extend_from_slice(payload);
+            c
+        };
+        let mut bkhd = Vec::new();
+        bkhd.extend_from_slice(&62u32.to_le_bytes());
+        bkhd.extend_from_slice(&bank_id.to_le_bytes());
+
+        let mut didx = Vec::new();
+        let mut data = Vec::new();
+        let mut hirc_bodies = Vec::new();
+        let mut hirc_count = 0u32;
+        for (idx, &(ev_name, pcm)) in entries.iter().enumerate() {
+            let source_id = 7_000u32 + idx as u32;
+            let sound_id = 70_000u32 + idx as u32;
+            let action_id = 80_000u32 + idx as u32;
+            let wav = synth_pcm16_wav(48_000, pcm);
+            let offset = data.len() as u32;
+            data.extend_from_slice(&wav);
+            didx.extend_from_slice(&source_id.to_le_bytes());
+            didx.extend_from_slice(&offset.to_le_bytes());
+            didx.extend_from_slice(&(wav.len() as u32).to_le_bytes());
+
+            hirc_bodies.push(ow_assets::wwise::HIRC_SOUND);
+            hirc_bodies.extend_from_slice(&16u32.to_le_bytes());
+            hirc_bodies.extend_from_slice(&sound_id.to_le_bytes());
+            hirc_bodies.extend_from_slice(&0x0001_0001u32.to_le_bytes());
+            hirc_bodies.extend_from_slice(&0u32.to_le_bytes());
+            hirc_bodies.extend_from_slice(&source_id.to_le_bytes());
+
+            hirc_bodies.push(ow_assets::wwise::HIRC_ACTION);
+            hirc_bodies.extend_from_slice(&17u32.to_le_bytes());
+            hirc_bodies.extend_from_slice(&action_id.to_le_bytes());
+            hirc_bodies.extend_from_slice(&ow_assets::wwise::HIRC_ACTION_PLAY.to_le_bytes());
+            hirc_bodies.extend_from_slice(&sound_id.to_le_bytes());
+            hirc_bodies.extend_from_slice(&[0, 0, 4]);
+            hirc_bodies.extend_from_slice(&bank_id.to_le_bytes());
+
+            hirc_bodies.push(ow_assets::wwise::HIRC_EVENT);
+            hirc_bodies.extend_from_slice(&12u32.to_le_bytes());
+            hirc_bodies.extend_from_slice(&ow_assets::wwise::fnv1_32(ev_name).to_le_bytes());
+            hirc_bodies.extend_from_slice(&1u32.to_le_bytes());
+            hirc_bodies.extend_from_slice(&action_id.to_le_bytes());
+            hirc_count += 3;
+        }
+        let mut hirc = Vec::with_capacity(4 + hirc_bodies.len());
+        hirc.extend_from_slice(&hirc_count.to_le_bytes());
+        hirc.extend_from_slice(&hirc_bodies);
+
+        let mut bnk = Vec::new();
+        bnk.extend_from_slice(&chunk(b"BKHD", &bkhd));
+        bnk.extend_from_slice(&chunk(b"DIDX", &didx));
+        bnk.extend_from_slice(&chunk(b"DATA", &data));
+        bnk.extend_from_slice(&chunk(b"HIRC", &hirc));
+
+        let header_size = 20 + 4 + 24 + 4 + 4u32;
+        let data_offset = 8 + header_size;
+        let mut pck = Vec::new();
+        pck.extend_from_slice(b"AKPK");
+        pck.extend_from_slice(&header_size.to_le_bytes());
+        pck.extend_from_slice(&1u32.to_le_bytes());
+        pck.extend_from_slice(&4u32.to_le_bytes());
+        pck.extend_from_slice(&24u32.to_le_bytes());
+        pck.extend_from_slice(&4u32.to_le_bytes());
+        pck.extend_from_slice(&4u32.to_le_bytes());
+        pck.extend_from_slice(&0u32.to_le_bytes());
+        pck.extend_from_slice(&1u32.to_le_bytes());
+        pck.extend_from_slice(&bank_id.to_le_bytes());
+        pck.extend_from_slice(&1u32.to_le_bytes());
+        pck.extend_from_slice(&(bnk.len() as u32).to_le_bytes());
+        pck.extend_from_slice(&data_offset.to_le_bytes());
+        pck.extend_from_slice(&0u32.to_le_bytes());
+        pck.extend_from_slice(&0u32.to_le_bytes());
+        pck.extend_from_slice(&0u32.to_le_bytes());
+        pck.extend_from_slice(&bnk);
+        pck
+    }
+
+    #[test]
+    fn southern_shelf_map_routing_and_synthetic_music_and_titlecard_resolution() {
+        assert_eq!(zone_music_track_for_map("SouthernShelf_P"), ZoneMusicTrack::SouthernShelf);
+        assert_eq!(zone_music_track_for_map("southern_shelf.upk"), ZoneMusicTrack::SouthernShelf);
+        assert_eq!(zone_music_track_for_map("Glacial_P"), ZoneMusicTrack::Glacial);
+        assert_eq!(zone_music_track_for_map("Sanctuary_P"), ZoneMusicTrack::Sanctuary);
+        assert_eq!(zone_music_track_for_map("Menumap"), ZoneMusicTrack::Menumap);
+        assert_eq!(zone_music_track_for_map("Unknown_P"), ZoneMusicTrack::None);
+        assert_eq!(ambient_cue_for_map("SouthernShelf_P"), Some(PlayAudioCue::GlacialAmbience));
+        assert_eq!(ambient_cue_for_map("southern_shelf"), Some(PlayAudioCue::GlacialAmbience));
+        assert_eq!(footstep_surface_for_map("SouthernShelf_P"), FootstepSurface::Snow);
+
+        // 1. Primary Southern Shelf music + all 6 Ch.2 titlecard stings resolve and play cleanly.
+        let dir = ShelfTempDir::new("primary");
+        let pck = build_synth_banks_pck(&[
+            ("Play_Music_Act1_Southern_Shelf", &[16_000, -16_000, 16_000, -16_000]),
+            ("Play_Cin_Titlecard_Hammerlock", &[20_000, -20_000]),
+            ("Play_Cin_Titlecard_Hammerlock_FLAVORTEXT", &[12_000, -12_000]),
+            ("Play_Cin_Titlecard_BoomBoom", &[22_000, -22_000]),
+            ("Play_Cin_Titlecard_BoomBoom_FLAVORTEXT", &[14_000, -14_000]),
+            ("Play_Cin_Titlecard_Flynt", &[24_000, -24_000]),
+            ("Play_Cin_Titlecard_Flynt_FLAVORTEXT", &[15_000, -15_000]),
+        ]);
+        fs::write(dir.0.join("Audio_Banks.pck"), &pck).unwrap();
+
+        let mut bridge = PlayAudioBridge::new_headless(Some(&dir.0), 48_000, "SouthernShelf_P");
+        bridge.set_zone_music(ZoneMusicTrack::SouthernShelf);
+        bridge.update_zone_music(2.0);
+        assert_eq!(bridge.active_zone_music(), ZoneMusicTrack::SouthernShelf);
+        assert_eq!(
+            bridge.resolved_event_name(PlayAudioCue::SouthernShelfMusic),
+            Some("Ak_Play_Music_Act1_Southern_Shelf")
+        );
+
+        let mut music_buf = [0.0f32; 8];
+        bridge.engine().mixer().lock().unwrap().mix_into_stereo(&mut music_buf);
+        let peak = music_buf.iter().fold(0.0f32, |acc, &s| acc.max(s.abs()));
+        assert!(peak > 0.05 && peak <= 1.0, "expected audible SouthernShelfMusic, got peak={peak}");
+
+        for ev in [
+            TITLECARD_SFX_HAMMERLOCK,
+            TITLECARD_FLAVORTEXT_SFX_HAMMERLOCK,
+            TITLECARD_SFX_BOOM_BEWM,
+            TITLECARD_FLAVORTEXT_SFX_BOOM_BEWM,
+            TITLECARD_SFX_FLYNT,
+            TITLECARD_FLAVORTEXT_SFX_FLYNT,
+        ] {
+            assert!(
+                bridge.engine_mut().has_event_with_switches(ev, &[]),
+                "synthetic pack must resolve {ev}"
+            );
+            assert!(
+                bridge.engine_mut().play_event_with_switches(ev, &[], 0.6),
+                "synthetic pack must play {ev}"
+            );
+        }
+
+        // 2. Synthetic fallback: if Play_Music_Act1_Southern_Shelf is absent, falls back cleanly to Glacial music.
+        let dir_fb = ShelfTempDir::new("fallback");
+        let pck_fb = build_synth_banks_pck(&[
+            ("Play_Music_Act1_Glacial", &[14_000, -14_000, 14_000, -14_000]),
+        ]);
+        fs::write(dir_fb.0.join("Audio_Banks.pck"), &pck_fb).unwrap();
+
+        let mut fb_bridge = PlayAudioBridge::new_headless(Some(&dir_fb.0), 48_000, "SouthernShelf_P");
+        fb_bridge.set_zone_music(ZoneMusicTrack::SouthernShelf);
+        fb_bridge.update_zone_music(2.0);
+        assert_eq!(
+            fb_bridge.resolved_event_name(PlayAudioCue::SouthernShelfMusic),
+            Some("Ak_Play_Music_Act1_Glacial")
+        );
+    }
+
+    #[test]
+    #[ignore = "requires local Borderlands 2 installation"]
+    fn real_install_verifies_southern_shelf_music_and_ch2_titlecard_wwise_stings() {
+        let root = std::env::var_os("OPENWILLOW_BL2")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2"));
+        let cooked = ow_core::install::cooked_or_join(&root).expect("BL2 CookedPCConsole");
+        assert!(cooked.is_dir(), "BL2 CookedPCConsole not found at {}", cooked.display());
+
+        let store = WwiseAudioStore::open(&cooked).expect("open BL2 WwiseAudioStore");
+
+        // 1. Verify bank-presence of Ak_Play_Music_Act1_Southern_Shelf in SouthernShelf_P_SFX.
+        assert!(
+            store.has_event_name("Ak_Play_Music_Act1_Southern_Shelf"),
+            "Ak_Play_Music_Act1_Southern_Shelf must exist in installed Audio_Banks.pck"
+        );
+
+        // 2. Verify PlayAudioBridge activates SouthernShelfMusic cleanly on SouthernShelf_P.
+        let mut bridge = PlayAudioBridge::new_headless(Some(&cooked), 48_000, "SouthernShelf_P");
+        bridge.set_zone_music(ZoneMusicTrack::SouthernShelf);
+        bridge.update_zone_music(2.0);
+        let winning_music = bridge
+            .resolved_event_name(PlayAudioCue::SouthernShelfMusic)
+            .expect("SouthernShelfMusic must resolve a playable Southern Shelf event");
+        eprintln!("SouthernShelfMusic resolved -> {winning_music}");
+
+        // 3. Verify all 6 Chapter 2 TitleCard Wwise stings resolve through WwiseAudioStore and AudioEngine.
+        let mut engine = AudioEngine::new_headless(Some(&cooked), DEFAULT_HEADLESS_SAMPLE_RATE);
+        let titlecard_events = [
+            TITLECARD_SFX_HAMMERLOCK,
+            TITLECARD_FLAVORTEXT_SFX_HAMMERLOCK,
+            TITLECARD_SFX_BOOM_BEWM,
+            TITLECARD_FLAVORTEXT_SFX_BOOM_BEWM,
+            TITLECARD_SFX_FLYNT,
+            TITLECARD_FLAVORTEXT_SFX_FLYNT,
+        ];
+        for ev in titlecard_events {
+            let trace = store
+                .resolve_event_trace_with_switches(ev, &[])
+                .unwrap_or_else(|| panic!("{ev} failed to resolve in Audio_Banks.pck"));
+            assert!(!trace.sources.is_empty(), "{ev} resolved 0 sources");
+            assert!(engine.has_event_with_switches(ev, &[]), "AudioEngine::has_event failed for {ev}");
+
+            let wem = store.read_wem(&trace.sources[0]).expect("read_wem");
+            let hdr = parse_wem_header(&wem).expect("parse_wem_header");
+            let clip = decode_wem_to_pcm(&wem).expect("decode_wem_to_pcm");
+            assert!(clip.frame_count() > 0, "{ev} decoded zero frames");
+            assert!(clip.samples.iter().all(|s| s.is_finite()), "{ev} decoded non-finite sample");
+            assert!(
+                engine.play_event_with_switches(ev, &[], 0.6),
+                "AudioEngine::play_event_with_switches failed for {ev}"
+            );
+            eprintln!(
+                "  TITLECARD-OK {:<46} | bank={:<22} | fmt=0x{:04x} | {}Hz {}ch | frames={} | dur={}ms | peak={}",
+                ev,
+                trace.bank_name.as_deref().unwrap_or("-"),
+                hdr.format_tag,
+                clip.sample_rate,
+                clip.channels,
+                clip.frame_count(),
+                ow_core::fmt::fmt_f(clip.duration_seconds() * 1_000.0, 1),
+                ow_core::fmt::fmt_f(f64::from(clip.peak_amplitude()), 4),
+            );
+        }
     }
 }

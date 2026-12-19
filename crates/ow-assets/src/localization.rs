@@ -31,10 +31,31 @@ impl props::ArrayTyper for PawnBalanceArrayTyper {
     fn element(&self, _scope: &props::ArrayScope<'_>, property: &str) -> Option<props::ElementType> {
         if property.eq_ignore_ascii_case("PlayThroughs") {
             Some(props::ElementType::Struct("PlayThroughData".to_string()))
+        } else if property.eq_ignore_ascii_case("TransformedNames") {
+            Some(props::ElementType::Struct("TransformedNameData".to_string()))
         } else {
             None
         }
     }
+}
+
+/// Normalizes a cooked character/boss display name into a lowercase ASCII `snake_case` lookup key.
+fn normalize_character_key(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut prev_sep = true;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_sep = false;
+        } else if !prev_sep {
+            out.push('_');
+            prev_sep = true;
+        }
+    }
+    while out.ends_with('_') {
+        out.pop();
+    }
+    out
 }
 
 /// Parsed UE3 `.int` INI localization file (`[Section]` -> `key -> value`, case-insensitive).
@@ -613,9 +634,14 @@ impl MapTextCatalog {
         out
     }
 
-    /// Ingests `InteractionIconDefinition`, `WorldDiscoveryArea`, and `MissionItemDefinition`
-    /// exports from one cooked package.
+    /// Ingests `InteractionIconDefinition`, `WorldDiscoveryArea`, `MissionItemDefinition`,
+    /// `AIPawnBalanceDefinition` (`PlayThroughs[0].DisplayName` / `Title` / `TransformedNames`),
+    /// `AIClassDefinition` (`DefaultDisplayName`), `WillowDialogNameTag` (`CallerName`), and
+    /// `Prop_TitleCard_02.Textures.*` `Texture2D` exports from one cooked package.
     pub fn ingest_package(&mut self, pkg: &Package) {
+        let mut exact_balance_keys: Vec<String> = Vec::new();
+        let mut pb_records: Vec<(String, String, Vec<String>)> = Vec::new();
+
         for idx in 1..=pkg.exports.len() {
             let Ok(exp) = i32::try_from(idx) else { break };
             let Some(class_leaf) = export_class_leaf(pkg, exp) else {
@@ -687,25 +713,118 @@ impl MapTextCatalog {
                         PropertyPrefix::Ordinary.bytes(),
                         &PawnBalanceArrayTyper,
                     )
-                    && let Some(name) = pawn_balance_display_name(&stream.entries)
+                {
+                    let (primary_name, transformed_names) = pawn_balance_names(&stream.entries);
+                    let leaf = path.rsplit('.').next().unwrap_or(&path).to_ascii_lowercase();
+                    let cleaned_primary = primary_name
+                        .map(|n| strip_bl2_text_markup(&n).trim().to_string())
+                        .filter(|n| !n.is_empty());
+                    let cleaned_transformed: Vec<String> = transformed_names
+                        .into_iter()
+                        .map(|n| strip_bl2_text_markup(&n).trim().to_string())
+                        .filter(|n| !n.is_empty())
+                        .collect();
+
+                    if !leaf.is_empty() {
+                        if let Some(cleaned) = &cleaned_primary {
+                            self.boss_display_names.insert(leaf.clone(), cleaned.clone());
+                            let norm_key = normalize_character_key(cleaned);
+                            if !norm_key.is_empty() {
+                                self.boss_display_names.insert(norm_key.clone(), cleaned.clone());
+                                if !exact_balance_keys.contains(&norm_key) {
+                                    exact_balance_keys.push(norm_key);
+                                }
+                            }
+                            if let Some(after_pb) = leaf.strip_prefix("pawnbalance_")
+                                && !after_pb.is_empty()
+                            {
+                                if !exact_balance_keys.iter().any(|k| k == after_pb) {
+                                    self.boss_display_names.insert(after_pb.to_string(), cleaned.clone());
+                                }
+                                if let Some((_, short_key)) = after_pb.split_once('_')
+                                    && !short_key.is_empty()
+                                    && !exact_balance_keys.iter().any(|k| k == short_key)
+                                {
+                                    self.boss_display_names.insert(short_key.to_string(), cleaned.clone());
+                                }
+                            }
+                        }
+
+                        for tx_name in &cleaned_transformed {
+                            let tx_key = normalize_character_key(tx_name);
+                            if !tx_key.is_empty() {
+                                self.boss_display_names.insert(tx_key.clone(), tx_name.clone());
+                                if !exact_balance_keys.contains(&tx_key) {
+                                    exact_balance_keys.push(tx_key);
+                                }
+                            }
+                        }
+
+                        if let Some(after_pb) = leaf.strip_prefix("pawnbalance_")
+                            && !after_pb.is_empty()
+                            && (cleaned_primary.is_some() || !cleaned_transformed.is_empty())
+                        {
+                            pb_records.push((
+                                after_pb.to_string(),
+                                cleaned_primary.unwrap_or_default(),
+                                cleaned_transformed,
+                            ));
+                        }
+                    }
+                }
+            } else if class_leaf.eq_ignore_ascii_case("AIClassDefinition") {
+                if let Ok(path) = pkg.path_of(exp)
+                    && let Ok(stream) =
+                        props::read_tagged(pkg, exp, PropertyPrefix::Ordinary.bytes(), &NoArrayTypes)
+                    && let Some(name) = prop_string(&stream.entries, "DefaultDisplayName")
+                        .or_else(|| prop_string(&stream.entries, "Title"))
                 {
                     let cleaned = strip_bl2_text_markup(&name).trim().to_string();
                     let leaf = path.rsplit('.').next().unwrap_or(&path).to_ascii_lowercase();
                     if !leaf.is_empty() && !cleaned.is_empty() {
-                        self.boss_display_names.insert(leaf.clone(), cleaned.clone());
-                        if let Some(after_pb) = leaf.strip_prefix("pawnbalance_")
-                            && !after_pb.is_empty()
+                        self.boss_display_names
+                            .entry(leaf.clone())
+                            .or_insert_with(|| cleaned.clone());
+                        let norm_key = normalize_character_key(&cleaned);
+                        if !norm_key.is_empty() {
+                            self.boss_display_names
+                                .entry(norm_key)
+                                .or_insert_with(|| cleaned.clone());
+                        }
+                        if let Some(short) = strip_ai_class_prefix(&leaf)
+                            && !short.is_empty()
                         {
                             self.boss_display_names
-                                .entry(after_pb.to_string())
+                                .entry(short.to_string())
                                 .or_insert_with(|| cleaned.clone());
-                            if let Some((_, short_key)) = after_pb.split_once('_')
-                                && !short_key.is_empty()
-                            {
-                                self.boss_display_names
-                                    .entry(short_key.to_string())
-                                    .or_insert_with(|| cleaned.clone());
-                            }
+                        }
+                    }
+                }
+            } else if class_leaf.eq_ignore_ascii_case("WillowDialogNameTag") {
+                if let Ok(path) = pkg.path_of(exp)
+                    && let Ok(stream) =
+                        props::read_tagged(pkg, exp, PropertyPrefix::Ordinary.bytes(), &NoArrayTypes)
+                    && let Some(name) = prop_string(&stream.entries, "CallerName")
+                        .or_else(|| prop_string(&stream.entries, "NameTag"))
+                {
+                    let cleaned = strip_bl2_text_markup(&name).trim().to_string();
+                    let leaf = path.rsplit('.').next().unwrap_or(&path).to_ascii_lowercase();
+                    if !leaf.is_empty() && !cleaned.is_empty() {
+                        self.boss_display_names
+                            .entry(leaf.clone())
+                            .or_insert_with(|| cleaned.clone());
+                        let norm_key = normalize_character_key(&cleaned);
+                        if !norm_key.is_empty() {
+                            self.boss_display_names
+                                .entry(norm_key)
+                                .or_insert_with(|| cleaned.clone());
+                        }
+                        if let Some(short) = leaf.strip_prefix("dialogname_")
+                            && !short.is_empty()
+                        {
+                            self.boss_display_names
+                                .entry(short.to_string())
+                                .or_insert_with(|| cleaned.clone());
                         }
                     }
                 }
@@ -719,6 +838,30 @@ impl MapTextCatalog {
                     let leaf = path.rsplit('.').next().unwrap_or(&path).to_ascii_lowercase();
                     if !leaf.is_empty() {
                         self.titlecard_textures.insert(leaf, path);
+                    }
+                }
+            }
+        }
+
+        // Compose paired duo-boss display names dynamically when a `PawnBalance_<stem>*` export's
+        // `TransformedName` matches a sibling `PawnBalance_<stem>` export's stem with a distinct
+        // `DisplayName` (zero hardcoded names; e.g. paired pilot + companion exports).
+        for (stem_a, _, tx_list) in &pb_records {
+            for tx_name in tx_list {
+                let tx_norm = normalize_character_key(tx_name);
+                if tx_norm.is_empty() || !stem_a.starts_with(&tx_norm) {
+                    continue;
+                }
+                for (stem_b, disp_b, _) in &pb_records {
+                    if stem_b == &tx_norm && !disp_b.is_empty() && !disp_b.eq_ignore_ascii_case(tx_name) {
+                        let b_norm = normalize_character_key(disp_b);
+                        if !b_norm.is_empty() {
+                            let combo_key = format!("{tx_norm}_{b_norm}");
+                            let combo_display = format!("{tx_name} {disp_b}");
+                            self.boss_display_names
+                                .entry(combo_key)
+                                .or_insert(combo_display);
+                        }
                     }
                 }
             }
@@ -818,6 +961,23 @@ impl MapTextCatalog {
                 }
             }
             if let Some((_, v)) = best_token {
+                return Some(v);
+            }
+
+            let mut best_class_token: Option<(&str, &str)> = None;
+            for (k, v) in &self.boss_display_names {
+                let Some(after_cls) = strip_ai_class_prefix(k) else {
+                    continue;
+                };
+                let tail = after_cls.rsplit('_').next().unwrap_or(after_cls);
+                if tail.len() >= 4
+                    && lower.split('_').any(|tok| tok == tail)
+                    && best_class_token.is_none_or(|(prev_k, _)| k.len() < prev_k.len())
+                {
+                    best_class_token = Some((k.as_str(), v.as_str()));
+                }
+            }
+            if let Some((_, v)) = best_class_token {
                 return Some(v);
             }
         }
@@ -928,22 +1088,61 @@ fn export_class_leaf(pkg: &Package, exp: i32) -> Option<String> {
     Some(class_path.rsplit('.').next().unwrap_or(&class_path).to_string())
 }
 
-fn pawn_balance_display_name(entries: &[props::PropEntry]) -> Option<String> {
+fn strip_ai_class_prefix(leaf: &str) -> Option<&str> {
+    leaf.strip_prefix("charclass_")
+        .or_else(|| leaf.strip_prefix("characterclass_npc"))
+        .or_else(|| leaf.strip_prefix("characterclass_"))
+}
+
+/// Extracts `(primary_display_name, transformed_names)` from an `AIPawnBalanceDefinition` property stream.
+///
+/// Prefers `PlayThroughs[0].DisplayName`, falling back to `PlayThroughs[0].Title` and then top-level
+/// `DisplayName` / `Title`, while also collecting any non-empty `TransformedNames[*].TransformedName`.
+fn pawn_balance_names(entries: &[props::PropEntry]) -> (Option<String>, Vec<String>) {
+    let mut primary: Option<String> = None;
+    let mut transformed: Vec<String> = Vec::new();
+
     for entry in entries {
         if entry.name.eq_ignore_ascii_case("PlayThroughs")
             && let PropValue::Array(elems) = &entry.value
         {
             for elem in elems {
-                if let PropValue::Struct { fields, .. } = elem
-                    && let Some(name) = prop_string(fields, "DisplayName")
-                    && !name.trim().is_empty()
-                {
-                    return Some(name);
+                if let PropValue::Struct { fields, .. } = elem {
+                    if primary.is_none() {
+                        let cand = prop_string(fields, "DisplayName")
+                            .filter(|s| !s.trim().is_empty())
+                            .or_else(|| prop_string(fields, "Title").filter(|s| !s.trim().is_empty()));
+                        if cand.is_some() {
+                            primary = cand;
+                        }
+                    }
+                    for field in fields {
+                        if field.name.eq_ignore_ascii_case("TransformedNames")
+                            && let PropValue::Array(tx_elems) = &field.value
+                        {
+                            for tx in tx_elems {
+                                if let PropValue::Struct { fields: tx_fields, .. } = tx
+                                    && let Some(tx_name) = prop_string(tx_fields, "TransformedName")
+                                    && !tx_name.trim().is_empty()
+                                    && !transformed.iter().any(|existing| existing.eq_ignore_ascii_case(&tx_name))
+                                {
+                                    transformed.push(tx_name);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
     }
-    None
+
+    if primary.is_none() {
+        primary = prop_string(entries, "DisplayName")
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| prop_string(entries, "Title").filter(|s| !s.trim().is_empty()));
+    }
+
+    (primary, transformed)
 }
 
 fn prop_string(entries: &[props::PropEntry], name: &str) -> Option<String> {
@@ -1231,5 +1430,157 @@ Subtitles[1]=(Text=\"Follow [npc]Bot[-npc] now.\",Time=2.5)
         assert!(cat.map_text.discovery_areas.len() >= 2);
         assert!(cat.boss_display_name("knuckle_dragger").is_some_and(|s| !s.is_empty()));
         assert!(cat.map_text.titlecard_textures.contains_key("tex_tcnames_knuckledragger"));
+    }
+
+    #[test]
+    fn extracts_synthetic_title_fallback_transformed_duo_boss_and_npc_class_names() {
+        let mut b = PackageBuilder::new_empty();
+        let pkg_willow = b.add_import("Core", "Package", 0, "WillowGame");
+        let cls_pawn_bal = b.add_import("Core", "Class", pkg_willow, "AIPawnBalanceDefinition");
+        let cls_ai_class = b.add_import("Core", "Class", pkg_willow, "AIClassDefinition");
+        let cls_dialog_name = b.add_import("Core", "Class", pkg_willow, "WillowDialogNameTag");
+
+        // 1. WillowDialogNameTag lower-priority fallback (like Startup.upk) must be overridden by AIPawnBalanceDefinition.
+        let mut dn_captain = vec![0u8; PropertyPrefix::Ordinary.bytes()];
+        dn_captain.extend(b.str_tag("CallerName", "Cinder"));
+        dn_captain.extend(b.none());
+        b.add_export(cls_dialog_name, "DialogName_Cinder", dn_captain);
+
+        // 2. AIPawnBalanceDefinition using PlayThroughs[0].Title fallback when DisplayName is absent.
+        let mut pt_title = Vec::new();
+        pt_title.extend(b.str_tag("Title", "Admiral Cinder"));
+        pt_title.extend(b.none());
+        let mut pb_cinder = vec![0u8; PropertyPrefix::Ordinary.bytes()];
+        pb_cinder.extend(b.array_tag("PlayThroughs", 1, &pt_title));
+        pb_cinder.extend(b.none());
+        b.add_export(cls_pawn_bal, "PawnBalance_Cinder", pb_cinder);
+
+        // 3. Synthetic paired duo boss: PawnBalance_Clang ("Bong") + PawnBalance_ClangClang ("Big Mortar", TransformedName="Clang").
+        let mut pt_bong = Vec::new();
+        pt_bong.extend(b.str_tag("DisplayName", "Bong"));
+        pt_bong.extend(b.none());
+        let mut pb_bong = vec![0u8; PropertyPrefix::Ordinary.bytes()];
+        pb_bong.extend(b.array_tag("PlayThroughs", 1, &pt_bong));
+        pb_bong.extend(b.none());
+        b.add_export(cls_pawn_bal, "PawnBalance_Clang", pb_bong);
+
+        let mut tx_clang = Vec::new();
+        tx_clang.extend(b.str_tag("TransformedName", "Clang"));
+        tx_clang.extend(b.none());
+        let mut pt_mortar = Vec::new();
+        pt_mortar.extend(b.str_tag("DisplayName", "Big Mortar"));
+        pt_mortar.extend(b.array_tag("TransformedNames", 1, &tx_clang));
+        pt_mortar.extend(b.none());
+        let mut pb_mortar = vec![0u8; PropertyPrefix::Ordinary.bytes()];
+        pb_mortar.extend(b.array_tag("PlayThroughs", 1, &pt_mortar));
+        pb_mortar.extend(b.none());
+        b.add_export(cls_pawn_bal, "PawnBalance_ClangClang", pb_mortar);
+
+        // 4. Friendly NPC with AIClassDefinition.DefaultDisplayName (no AIPawnBalanceDefinition).
+        let mut cls_npc = vec![0u8; PropertyPrefix::Ordinary.bytes()];
+        cls_npc.extend(b.str_tag("DefaultDisplayName", "Lord Sprocket"));
+        cls_npc.extend(b.none());
+        b.add_export(cls_ai_class, "CharClass_Sprocket", cls_npc);
+
+        let raw = b.build();
+        let pkg = Package::from_bytes(PathBuf::from("SynthShelf.upk"), "SynthShelf".to_string(), &raw)
+            .expect("parse synthetic shelf pkg");
+        let map_text = MapTextCatalog::load_from_packages(&[&pkg], None);
+
+        // Title fallback works AND overrides earlier DialogNameTag ("Cinder" -> "Admiral Cinder").
+        assert_eq!(map_text.boss_display_name("admiral_cinder"), Some("Admiral Cinder"));
+        assert_eq!(map_text.boss_display_name("cinder"), Some("Admiral Cinder"));
+
+        // Duo boss names resolve individually AND as composed pair.
+        assert_eq!(map_text.boss_display_name("clang"), Some("Clang"));
+        assert_eq!(map_text.boss_display_name("bong"), Some("Bong"));
+        assert_eq!(map_text.boss_display_name("big_mortar"), Some("Big Mortar"));
+        assert_eq!(map_text.boss_display_name("clang_bong"), Some("Clang Bong"));
+
+        // Friendly NPC resolves via full normalized display name, class stem, and token match.
+        assert_eq!(map_text.boss_display_name("lord_sprocket"), Some("Lord Sprocket"));
+        assert_eq!(map_text.boss_display_name("sprocket"), Some("Lord Sprocket"));
+        assert_eq!(map_text.boss_display_name("sir_sprocket"), Some("Lord Sprocket"));
+    }
+
+    #[test]
+    #[ignore = "requires local Borderlands 2 installation"]
+    fn real_install_loads_southern_shelf_missions_and_boss_display_names() {
+        let root = std::env::var_os("OPENWILLOW_BL2")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2"));
+        let cooked = install::cooked_or_join(&root).expect("BL2 CookedPCConsole");
+        let map_pkgs: Vec<PathBuf> = ["SouthernShelf_P.upk", "SouthernShelf_Dynamic.upk"]
+            .into_iter()
+            .filter_map(|f| install::resolve(&cooked, f).ok().flatten())
+            .collect();
+        assert_eq!(map_pkgs.len(), 2, "expected both SouthernShelf_P.upk and SouthernShelf_Dynamic.upk");
+
+        let cat = GameTextCatalog::load_for_map(&cooked, &map_pkgs);
+
+        // Chapter 2 main missions from Startup.upk.
+        for mission_key in ["M_Ep2a_MoreGuns", "M_Ep2b_Henchman", "M_Ep2c_Henchman"] {
+            let title = cat
+                .missions
+                .mission_name(mission_key)
+                .unwrap_or_else(|| panic!("missing mission title for {mission_key}"));
+            assert!(!title.is_empty(), "empty mission title for {mission_key}");
+        }
+        assert!(cat.missions.objective_text("M_Ep2a_MoreGuns", "GiveEye").is_some());
+        assert!(cat.missions.objective_text("M_Ep2b_Henchman", "FusePickedUp").is_some());
+        assert!(cat.missions.objective_text("M_Ep2c_Henchman", "KillBoomBoom").is_some());
+        assert!(cat.missions.objective_text("M_Ep2c_Henchman", "KillFlynt").is_some());
+
+        // Dynamic runtime display names for Sir Hammerlock, Boom, Bewm, Boom Bewm, and Captain Flynt
+        // extracted from SouthernShelf_Dynamic.upk + Startup.upk (zero hardcoded game strings).
+        let hammerlock = cat
+            .boss_display_name("sir_hammerlock")
+            .expect("sir_hammerlock display name must resolve dynamically");
+        let boom = cat
+            .boss_display_name("boom")
+            .expect("boom display name must resolve dynamically");
+        let bewm = cat
+            .boss_display_name("bewm")
+            .expect("bewm display name must resolve dynamically");
+        let boom_bewm = cat
+            .boss_display_name("boom_bewm")
+            .expect("boom_bewm display name must resolve dynamically");
+        let flynt = cat
+            .boss_display_name("captain_flynt")
+            .expect("captain_flynt display name must resolve dynamically");
+
+        for (label, val) in [
+            ("sir_hammerlock", hammerlock),
+            ("boom", boom),
+            ("bewm", bewm),
+            ("boom_bewm", boom_bewm),
+            ("captain_flynt", flynt),
+        ] {
+            assert!(!val.is_empty(), "{label} resolved empty display name");
+        }
+        assert_ne!(boom, bewm, "boom and bewm must resolve distinct display names");
+        assert_eq!(boom_bewm, format!("{boom} {bewm}"));
+        assert_eq!(cat.boss_display_name("hammerlock"), Some(hammerlock));
+        assert_eq!(cat.boss_display_name("flynt"), Some(flynt));
+
+        // Southern Shelf discovery areas and Prop_TitleCard_02 texture exports.
+        assert!(cat.map_text.discovery_areas.len() >= 3);
+        assert!(cat.map_text.titlecard_textures.contains_key("tex_tcnames_sirhammerlock"));
+        assert!(cat.map_text.titlecard_textures.contains_key("tex_tcnames_boomboom"));
+        assert!(cat.map_text.titlecard_textures.contains_key("tex_tcnames_captainflint"));
+
+        eprintln!(
+            "SouthernShelf GameTextCatalog OK: {} missions, {} prompts, {} discovery areas, {} boss names, {} titlecard textures (hammerlock_len={}, boom_len={}, bewm_len={}, boom_bewm_len={}, flynt_len={})",
+            cat.missions.len(),
+            cat.map_text.interaction_prompts.len(),
+            cat.map_text.discovery_areas.len(),
+            cat.map_text.boss_display_names.len(),
+            cat.map_text.titlecard_textures.len(),
+            hammerlock.len(),
+            boom.len(),
+            bewm.len(),
+            boom_bewm.len(),
+            flynt.len(),
+        );
     }
 }
