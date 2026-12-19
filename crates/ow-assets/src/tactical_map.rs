@@ -65,6 +65,15 @@ const SWF_TAG_END: u16 = 0;
 const SWF_TAG_PLACE_OBJECT2: u16 = 26;
 const SWF_TAG_PLACE_OBJECT3: u16 = 70;
 
+/// Default `WillowTacticalMapVolume.UnrealUnitsPerPixel` when omitted on the cooked actor
+/// (`docs/verification/HUD_MINIMAP.md`, verified across `Glacial_P`, `Sanctuary_P`,
+/// `SouthernShelf_P`, and `Ice_P`).
+pub const DEFAULT_TACTICAL_MAP_UU_PER_PIXEL: f32 = 32.0;
+
+/// Default `WillowTacticalMapVolume.NorthOffsetInDegreesClockwise` when omitted on the cooked actor
+/// (`docs/verification/HUD_MINIMAP.md`).
+pub const DEFAULT_TACTICAL_MAP_NORTH_OFFSET_DEGREES: f32 = 0.0;
+
 // ------------------------------------------------------------------------------------------------ Errors
 
 /// Why extracting or parsing a tactical map bundle failed.
@@ -234,6 +243,19 @@ pub struct MapLandmark {
     pub source: String,
 }
 
+/// Parsed metadata from a `WillowTacticalMapVolume` actor: brush bounds world XY centre plus
+/// optional `UnrealUnitsPerPixel` (defaults to [`DEFAULT_TACTICAL_MAP_UU_PER_PIXEL`] = `32.0`)
+/// and `NorthOffsetInDegreesClockwise` (defaults to [`DEFAULT_TACTICAL_MAP_NORTH_OFFSET_DEGREES`] = `0.0`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TacticalMapVolumeMetadata {
+    /// World XY centre `[cx, cy]` (uu) of `BrushComponent.BrushAggGeom.ConvexElems` shifted by `Location`.
+    pub centre: [f32; 2],
+    /// Optional `UnrealUnitsPerPixel` property on `WillowTacticalMapVolume` (defaults to `32.0`).
+    pub unreal_units_per_pixel: f32,
+    /// Optional `NorthOffsetInDegreesClockwise` property on `WillowTacticalMapVolume` (defaults to `0.0`).
+    pub north_offset_in_degrees_clockwise: f32,
+}
+
 /// Complete extracted tactical map asset bundle ready for minimap and StatusMenu Map playback.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TacticalMapBundle {
@@ -349,6 +371,38 @@ fn find_prop<'a>(entries: &'a [PropEntry], name: &str) -> Option<&'a PropValue> 
         .rev()
         .find(|e| e.name == name)
         .map(|e| &e.value)
+}
+
+fn find_prop_ci<'a>(entries: &'a [PropEntry], name: &str) -> Option<&'a PropValue> {
+    entries
+        .iter()
+        .rev()
+        .find(|e| e.name.eq_ignore_ascii_case(name))
+        .map(|e| &e.value)
+}
+
+fn prop_value_finite_f32(val: &PropValue) -> Option<f32> {
+    match val {
+        PropValue::Float(v) if v.is_finite() => Some(*v),
+        PropValue::Int(i) => Some(*i as f32),
+        _ => None,
+    }
+}
+
+fn prop_finite_f32_ci(entries: &[PropEntry], name: &str) -> Option<f32> {
+    prop_value_finite_f32(find_prop_ci(entries, name)?)
+}
+
+/// Reads optional `UnrealUnitsPerPixel` and `NorthOffsetInDegreesClockwise` properties from a
+/// `WillowTacticalMapVolume` property stream, defaulting cleanly to `32.0` and `0.0` when omitted
+/// or invalid (`UnrealUnitsPerPixel <= 0.0` or non-finite).
+fn parse_volume_scale_and_north(actor_props: &[PropEntry]) -> (f32, f32) {
+    let uu_per_pixel = prop_finite_f32_ci(actor_props, "UnrealUnitsPerPixel")
+        .filter(|&v| v > 0.0)
+        .unwrap_or(DEFAULT_TACTICAL_MAP_UU_PER_PIXEL);
+    let north_offset = prop_finite_f32_ci(actor_props, "NorthOffsetInDegreesClockwise")
+        .unwrap_or(DEFAULT_TACTICAL_MAP_NORTH_OFFSET_DEGREES);
+    (uu_per_pixel, north_offset)
 }
 
 fn prop_object_path(package: &Package, entries: &[PropEntry], name: &str) -> Option<String> {
@@ -822,14 +876,13 @@ fn load_level_packages(
     Ok(loaded)
 }
 
-/// Computes the world XY centre of `WillowMapInfo.TacticalMapVolume`'s `BrushComponent`'s
-/// `BrushAggGeom.ConvexElems` shifted by the actor's `Location`
-/// (`tools/prepare_minimap.py::volume_centre`).
-fn compute_volume_centre(
+/// Computes the world XY centre and optional scale/north metadata (`UnrealUnitsPerPixel`,
+/// `NorthOffsetInDegreesClockwise`) of `WillowMapInfo.TacticalMapVolume`.
+fn compute_volume_metadata(
     package: &Package,
     exports: &ExportIndex,
     volume_path: &str,
-) -> Result<[f32; 2], TacticalMapError> {
+) -> Result<TacticalMapVolumeMetadata, TacticalMapError> {
     let &vol_idx = exports
         .by_path
         .get(volume_path)
@@ -846,6 +899,8 @@ fn compute_volume_centre(
             });
         }
     }
+    let (unreal_units_per_pixel, north_offset_in_degrees_clockwise) =
+        parse_volume_scale_and_north(&actor_props);
 
     let brush_path = prop_object_path(package, &actor_props, "BrushComponent").ok_or_else(|| {
         TacticalMapError::VolumeMissingBrush {
@@ -957,7 +1012,34 @@ fn compute_volume_centre(
     }
 
     let loc = prop_vector3_strict(&actor_props, "Location", volume_path)?;
-    combine_volume_centre(loc, min_x, max_x, min_y, max_y, volume_path)
+    let centre = combine_volume_centre(loc, min_x, max_x, min_y, max_y, volume_path)?;
+    Ok(TacticalMapVolumeMetadata {
+        centre,
+        unreal_units_per_pixel,
+        north_offset_in_degrees_clockwise,
+    })
+}
+
+/// Computes the world XY centre of `WillowMapInfo.TacticalMapVolume`'s `BrushComponent`'s
+/// `BrushAggGeom.ConvexElems` shifted by the actor's `Location`
+/// (`tools/prepare_minimap.py::volume_centre`).
+#[cfg(test)]
+fn compute_volume_centre(
+    package: &Package,
+    exports: &ExportIndex,
+    volume_path: &str,
+) -> Result<[f32; 2], TacticalMapError> {
+    compute_volume_metadata(package, exports, volume_path).map(|m| m.centre)
+}
+
+/// Parses [`TacticalMapVolumeMetadata`] (bounds centre plus optional `UnrealUnitsPerPixel` and
+/// `NorthOffsetInDegreesClockwise`) for a single `WillowTacticalMapVolume` export path in `package`.
+pub fn extract_tactical_map_volume_metadata(
+    package: &Package,
+    volume_path: &str,
+) -> Result<TacticalMapVolumeMetadata, TacticalMapError> {
+    let exports = ExportIndex::build(package)?;
+    compute_volume_metadata(package, &exports, volume_path)
 }
 
 fn combine_volume_centre(
@@ -1027,6 +1109,16 @@ pub fn extract_tactical_map_bundle(
     cooked: &Path,
     map_name: &str,
 ) -> Result<TacticalMapBundle, TacticalMapError> {
+    extract_tactical_map_bundle_with_metadata(cooked, map_name).map(|(bundle, _)| bundle)
+}
+
+/// Extracts both [`TacticalMapBundle`] and [`TacticalMapVolumeMetadata`] (including optional
+/// `UnrealUnitsPerPixel` and `NorthOffsetInDegreesClockwise` properties on
+/// `WillowTacticalMapVolume`) for `map_name`.
+pub fn extract_tactical_map_bundle_with_metadata(
+    cooked: &Path,
+    map_name: &str,
+) -> Result<(TacticalMapBundle, TacticalMapVolumeMetadata), TacticalMapError> {
     let stem = normalize_map_name(map_name);
     if !is_safe_package_stem(stem) {
         return Err(TacticalMapError::MissingMapInfo {
@@ -1041,7 +1133,7 @@ pub fn extract_tactical_map_bundle(
 
     let mut landmarks: Vec<MapLandmark> = Vec::new();
     let mut movie_path: Option<String> = None;
-    let mut centre: Option<[f32; 2]> = None;
+    let mut volume_meta: Option<TacticalMapVolumeMetadata> = None;
     let mut display_name: Option<String> = None;
 
     for (level_name, pkg) in &levels {
@@ -1103,7 +1195,7 @@ pub fn extract_tactical_map_bundle(
                 let Some(volume) = prop_object_path(pkg, &info_props, "TacticalMapVolume") else {
                     continue;
                 };
-                let vol_centre = compute_volume_centre(pkg, &exports, &volume)?;
+                let meta = compute_volume_metadata(pkg, &exports, &volume)?;
                 if display_name.is_none() {
                     for candidate in ["DisplayName", "FriendlyName", "LevelName"] {
                         if let Some(val) = prop_string_like(&info_props, candidate)
@@ -1115,13 +1207,13 @@ pub fn extract_tactical_map_bundle(
                     }
                 }
                 movie_path = Some(movie);
-                centre = Some(vol_centre);
+                volume_meta = Some(meta);
                 break;
             }
         }
     }
 
-    let (Some(movie_path), Some(centre)) = (movie_path, centre) else {
+    let (Some(movie_path), Some(volume_meta)) = (movie_path, volume_meta) else {
         return Err(TacticalMapError::MissingMapInfo {
             map_name: stem.to_string(),
         });
@@ -1163,15 +1255,18 @@ pub fn extract_tactical_map_bundle(
     let display_name = display_name.unwrap_or_else(|| normalize_display_name(stem));
     let movie_url = format!("/ package/{owner}/{name}");
 
-    Ok(TacticalMapBundle {
-        map_name: stem.to_string(),
-        display_name,
-        movie_url,
-        centre,
-        fog_blobs,
-        landmarks,
-        virtual_assets,
-    })
+    Ok((
+        TacticalMapBundle {
+            map_name: stem.to_string(),
+            display_name,
+            movie_url,
+            centre: volume_meta.centre,
+            fog_blobs,
+            landmarks,
+            virtual_assets,
+        },
+        volume_meta,
+    ))
 }
 
 // ------------------------------------------------------------------------------------------------ Tests
@@ -1268,6 +1363,80 @@ mod tests {
                 property: "DrawScale".to_string(),
             }
         );
+    }
+
+    #[test]
+    fn synthetic_volume_parses_optional_scale_and_north_properties_with_defaults() {
+        let build_pkg = |uu_per_pixel: Option<f32>, north_deg: Option<f32>| -> Package {
+            let mut b = PackageBuilder::new_empty();
+            let imp_engine = b.add_import("Core", "Package", 0, "Engine");
+            let imp_willow = b.add_import("Core", "Package", 0, "WillowGame");
+            let cls_vol = b.add_import("Core", "Class", imp_willow, "WillowTacticalMapVolume");
+            let cls_brush = b.add_import("Core", "Class", imp_engine, "BrushComponent");
+
+            let elem_box = fixed_box([-50.0, -100.0, 0.0], [150.0, 300.0, 10.0]);
+            let elem_tag = b.struct_tag("ElemBox", "Box", &elem_box);
+            let elem_struct = struct_body(&[elem_tag], &mut b);
+            let convex_arr = b.array_tag("ConvexElems", 1, &elem_struct);
+            let agg_struct = struct_body(&[convex_arr], &mut b);
+            let agg_tag = b.struct_tag("BrushAggGeom", "KAggregateGeom", &agg_struct);
+            let brush_payload = net_index_payload(&[agg_tag], &mut b);
+            let brush_idx = b.add_export(cls_brush, "BrushComponent_0", brush_payload);
+
+            let loc = fixed_vector(200.0, -50.0, 0.0);
+            let mut actor_tags = vec![
+                b.object_tag("BrushComponent", brush_idx),
+                b.struct_tag("Location", "Vector", &loc),
+            ];
+            if let Some(scale) = uu_per_pixel {
+                actor_tags.push(b.float_tag("UnrealUnitsPerPixel", scale));
+            }
+            if let Some(north) = north_deg {
+                actor_tags.push(b.float_tag("NorthOffsetInDegreesClockwise", north));
+            }
+            let vol_payload = net_index_payload(&actor_tags, &mut b);
+            let _ = b.add_export_with(Export::new(cls_vol, "WillowTacticalMapVolume_0", vol_payload));
+
+            let raw = b.build();
+            Package::from_bytes(PathBuf::from("SynthTacMap.upk"), "SynthTacMap".to_string(), &raw)
+                .unwrap()
+        };
+
+        // 1. Omitted scale/north default cleanly to 32.0 / 0.0.
+        let default_pkg = build_pkg(None, None);
+        let default_meta =
+            extract_tactical_map_volume_metadata(&default_pkg, "WillowTacticalMapVolume_0")
+                .expect("default tactical map metadata");
+        assert_eq!(default_meta.centre, [250.0, 50.0]);
+        assert_eq!(default_meta.unreal_units_per_pixel, DEFAULT_TACTICAL_MAP_UU_PER_PIXEL);
+        assert_eq!(
+            default_meta.north_offset_in_degrees_clockwise,
+            DEFAULT_TACTICAL_MAP_NORTH_OFFSET_DEGREES
+        );
+
+        // 2. Explicit UnrealUnitsPerPixel & NorthOffsetInDegreesClockwise are preserved.
+        let custom_pkg = build_pkg(Some(64.0), Some(-90.0));
+        let custom_meta =
+            extract_tactical_map_volume_metadata(&custom_pkg, "WillowTacticalMapVolume_0")
+                .expect("custom tactical map metadata");
+        assert_eq!(custom_meta.centre, [250.0, 50.0]);
+        assert_eq!(custom_meta.unreal_units_per_pixel, 64.0);
+        assert_eq!(custom_meta.north_offset_in_degrees_clockwise, -90.0);
+
+        // 3. Non-positive UnrealUnitsPerPixel falls back safely to 32.0 while preserving valid north offset.
+        for bad_scale in [0.0, -16.0] {
+            let bad_pkg = build_pkg(Some(bad_scale), Some(45.0));
+            let meta = extract_tactical_map_volume_metadata(&bad_pkg, "WillowTacticalMapVolume_0")
+                .expect("non-positive scale falls back safely");
+            assert_eq!(meta.unreal_units_per_pixel, DEFAULT_TACTICAL_MAP_UU_PER_PIXEL);
+            assert_eq!(meta.north_offset_in_degrees_clockwise, 45.0);
+        }
+
+        // 4. Non-finite PropValue::Float values are rejected cleanly by prop_value_finite_f32.
+        assert_eq!(prop_value_finite_f32(&PropValue::Float(f32::NAN)), None);
+        assert_eq!(prop_value_finite_f32(&PropValue::Float(f32::INFINITY)), None);
+        assert_eq!(prop_value_finite_f32(&PropValue::Int(64)), Some(64.0));
+        assert_eq!(prop_value_finite_f32(&PropValue::Float(32.0)), Some(32.0));
     }
 
     /// Builds a minimal uncompressed `FWS` SWF from a sequence of `(tag_code, tag_body)` records.

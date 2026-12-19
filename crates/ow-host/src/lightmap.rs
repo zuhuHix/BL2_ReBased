@@ -29,13 +29,28 @@
 //! per-component scale; every `ShadowMap2D` of Sanctuary carries the dominant directional light's `LightGuid`.
 //! How the game combines them is **UNVERIFIED** (the renderer's decode is a labelled fit: `crate::render`).
 
-use ow_core::OrderedMap;
+use ow_core::{DetSet, OrderedMap};
 use ow_defs::DefStore;
 use ow_object::prefix::PropertyPrefix;
 use ow_package::package::Package;
-use ow_package::props::{self, NoArrayTypes, PropEntry, PropValue};
+use ow_package::props::{
+    self, ArrayScope, ArrayTyper, ElementType, NoArrayTypes, PropEntry, PropValue,
+};
 
 use crate::scene::{ExportKey, Holder, Scene};
+
+/// Zero-allocation [`ArrayTyper`] that decodes top-level `StaticMeshComponent.IrrelevantLights` (`array<Guid>`).
+struct IrrelevantLightsTyper;
+
+impl ArrayTyper for IrrelevantLightsTyper {
+    fn element(&self, scope: &ArrayScope<'_>, property: &str) -> Option<ElementType> {
+        if scope.path.is_empty() && property == "IrrelevantLights" {
+            Some(ElementType::Struct("Guid".to_string()))
+        } else {
+            None
+        }
+    }
+}
 
 /// The coefficient slots of a texture light map.
 pub const COEFFICIENTS: usize = 3;
@@ -74,8 +89,17 @@ pub struct RawLod {
     pub shadow_maps: Vec<i32>,
     pub shadow_vertex_buffers: Vec<i32>,
     pub light_map: RawLightMap,
-    /// The count of per-vertex override colours that follow, when the flag byte says they do.
-    pub override_colors: Option<u32>,
+    /// Per-vertex override colours (`[B, G, R, A]` per vertex), when the flag byte says they follow.
+    pub override_colors: Option<Vec<[u8; 4]>>,
+}
+
+impl RawLod {
+    /// Count of per-vertex override colours, when present.
+    pub fn override_colors_count(&self) -> Option<u32> {
+        self.override_colors
+            .as_ref()
+            .and_then(|c| u32::try_from(c.len()).ok())
+    }
 }
 
 /// A bounds-checked little-endian cursor over a tail.
@@ -236,8 +260,13 @@ pub fn parse_lods(tail: &[u8], tail_at: usize) -> Result<Vec<RawLod>, String> {
                         "an override colour stream {stride} {n} {element} {count}"
                     ));
                 }
-                c.take(count * 4)?;
-                Some(u32::try_from(count).map_err(|_| "a colour count past u32")?)
+                let _ = u32::try_from(count).map_err(|_| "a colour count past u32")?;
+                let raw = c.take(count * 4)?;
+                let colors = raw
+                    .chunks_exact(4)
+                    .map(|px| [px[0], px[1], px[2], px[3]])
+                    .collect();
+                Some(colors)
             }
             b => return Err(format!("an override colour flag {b}")),
         };
@@ -293,6 +322,8 @@ pub struct ShadowMap {
 pub struct ComponentLight {
     pub light_map: Option<LightMap>,
     pub shadow: Option<ShadowMap>,
+    /// Per-vertex artist-painted override colours (`[B, G, R, A]` per LOD 0 vertex; UNVERIFIED rendering combine).
+    pub override_colors: Option<Vec<[u8; 4]>>,
 }
 
 /// What [`SceneLighting::read`] counted.
@@ -314,13 +345,16 @@ pub struct LightingCensus {
     /// A component's second (or later) shadow map of the dominant light: not used, the first one is (none on
     /// Sanctuary; review r1 of PR #365).
     pub second_sun_shadow_maps: usize,
-    /// Components whose LOD carries per-vertex override colours (counted, not read).
+    /// Components whose LOD 0 carries per-vertex override colours.
     pub override_colors: usize,
     /// Decoded meshes whose tags did not read, or whose `LightMapCoordinateIndex` is negative: no light-map UV set
     /// is known for them, so their components' light maps are not applied (first reasons in `errors`).
     pub uv_set_unread: usize,
     /// Per-vertex shadow buffers (`ShadowMap1D`), not read.
     pub shadow_vertex_buffers: usize,
+    /// Components whose `IrrelevantLights` lists the dominant directional light's `LightGuid` (and carry no
+    /// overriding sun shadow map), so direct dominant sun/moon light is occluded (`visible = 0.0`).
+    pub sun_occluded: usize,
 }
 
 /// The scene's baked lighting.
@@ -329,6 +363,9 @@ pub struct LightingCensus {
 pub struct SceneLighting {
     /// By placement key (the component's export).
     pub components: OrderedMap<ExportKey, ComponentLight>,
+    /// Placement keys whose `StaticMeshComponent.IrrelevantLights` lists the dominant directional light's
+    /// `LightGuid` (with no overriding sun shadow map), so direct dominant sun/moon light is occluded.
+    pub sun_occluded: DetSet<ExportKey>,
     /// Lighting textures by key ([`KEY_PREFIX`]), with their class and holder.
     pub textures: OrderedMap<String, (String, Holder)>,
     /// Each decoded mesh's `LightMapCoordinateIndex`; 0 where the mesh does not serialize it (UNVERIFIED default: on
@@ -344,6 +381,12 @@ pub struct SceneLighting {
 const KEPT_ERRORS: usize = 20;
 
 impl SceneLighting {
+    /// Returns `true` when placement `key` lists the dominant directional light in `IrrelevantLights`
+    /// (with no overriding sun shadow map), so direct dominant sun/moon light is fully occluded.
+    pub fn is_sun_occluded(&self, key: &ExportKey) -> bool {
+        self.sun_occluded.contains(key)
+    }
+
     /// Reads every placement's component of `scene` (loaded through `defs`); `sun_guid` is the dominant directional
     /// light's `LightGuid` ([`crate::lighting::Sun::light_guid`]), which picks the shadow map.
     pub fn read(defs: &DefStore, scene: &Scene, sun_guid: Option<[i32; 4]>) -> SceneLighting {
@@ -388,7 +431,7 @@ impl SceneLighting {
                 continue;
             };
             match out.component(defs, level.package, key.export, sun_guid) {
-                Ok(light) => {
+                Ok((light, sun_occluded)) => {
                     out.census.parsed += 1;
                     match &light.light_map {
                         Some(LightMap::Texture { .. }) => out.census.texture_light_maps += 1,
@@ -396,6 +439,10 @@ impl SceneLighting {
                         None => out.census.no_light_map += 1,
                     }
                     out.census.shadowed += usize::from(light.shadow.is_some());
+                    if sun_occluded {
+                        out.census.sun_occluded += 1;
+                        out.sun_occluded.insert(*key);
+                    }
                     out.components.insert(*key, light);
                 }
                 Err(e) => {
@@ -410,14 +457,14 @@ impl SceneLighting {
         out
     }
 
-    /// LOD 0 of component `export` of `package`.
+    /// LOD 0 of component `export` of `package`, plus whether `IrrelevantLights` occludes the dominant sun.
     fn component(
         &mut self,
         defs: &DefStore,
         package: ow_package::PackageId,
         export: i32,
         sun_guid: Option<[i32; 4]>,
-    ) -> Result<ComponentLight, String> {
+    ) -> Result<(ComponentLight, bool), String> {
         let pkg = defs.packages().get(package);
         let object = pkg.object(export).map_err(|e| e.to_string())?;
         let offset = usize::try_from(object.offset).map_err(|_| "a negative export offset")?;
@@ -426,9 +473,12 @@ impl SceneLighting {
             pkg,
             export,
             PropertyPrefix::Component.bytes(),
-            &NoArrayTypes,
+            &IrrelevantLightsTyper,
         )
         .map_err(|e| e.to_string())?;
+        let irrelevant_sun = sun_guid.is_some_and(|g| {
+            irrelevant_lights_of(&tagged.entries).contains(&g)
+        });
         let end = offset
             .checked_add(size)
             .ok_or("the export's end overflows")?;
@@ -441,7 +491,7 @@ impl SceneLighting {
             .ok_or("the tail is past the data")?;
         let lods = parse_lods(tail, tail_at)?;
         let Some(lod) = lods.first() else {
-            return Ok(ComponentLight::default());
+            return Ok((ComponentLight::default(), irrelevant_sun));
         };
         self.census.shadow_vertex_buffers += lod.shadow_vertex_buffers.len();
         self.census.override_colors += usize::from(lod.override_colors.is_some());
@@ -525,7 +575,29 @@ impl SceneLighting {
                     .unwrap_or(true),
             });
         }
-        Ok(ComponentLight { light_map, shadow })
+        let mut sun_shadow_1d = false;
+        if irrelevant_sun && shadow.is_none() && let Some(g) = sun_guid {
+            for &r in &lod.shadow_vertex_buffers {
+                if class_of(pkg, r).is_ok_and(|c| c == "ShadowMap1D")
+                    && let Ok(sm1d) =
+                        props::read_tagged(pkg, r, PropertyPrefix::Ordinary.bytes(), &NoArrayTypes)
+                    && guid_of(&sm1d.entries, "LightGuid") == Some(g)
+                {
+                    sun_shadow_1d = true;
+                    break;
+                }
+            }
+        }
+        let sun_occluded = irrelevant_sun && shadow.is_none() && !sun_shadow_1d;
+        let override_colors = lod.override_colors.clone();
+        Ok((
+            ComponentLight {
+                light_map,
+                shadow,
+                override_colors,
+            },
+            sun_occluded,
+        ))
     }
 
     /// The key of export `index` of `pkg`, which must be of class `class`; recorded with its holder.
@@ -638,5 +710,184 @@ pub fn guid_of(entries: &[PropEntry], name: &str) -> Option<[i32; 4]> {
     ])
 }
 
+/// Extracts all `(A, B, C, D)` `Guid` entries from a component's `IrrelevantLights` array property.
+///
+/// Accepts both typed `PropValue::Array` of `Guid` structs (decoded via [`IrrelevantLightsTyper`])
+/// and undecoded 16-byte-aligned `PropValue::Raw` buffers (when read with [`NoArrayTypes`]).
+pub fn irrelevant_lights_of(entries: &[PropEntry]) -> Vec<[i32; 4]> {
+    let mut out = Vec::new();
+    for entry in entries {
+        if entry.name != "IrrelevantLights" {
+            continue;
+        }
+        match &entry.value {
+            PropValue::Array(items) => {
+                for item in items {
+                    if let PropValue::Struct { fields, .. } = item
+                        && let (Some(a), Some(b), Some(c), Some(d)) = (
+                            int_of(fields, "A"),
+                            int_of(fields, "B"),
+                            int_of(fields, "C"),
+                            int_of(fields, "D"),
+                        )
+                    {
+                        out.push([a, b, c, d]);
+                    }
+                }
+            }
+            PropValue::Raw(bytes) if bytes.len() % 16 == 0 => {
+                for chunk in bytes.chunks_exact(16) {
+                    let a = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    let b = i32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+                    let c = i32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
+                    let d = i32::from_le_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]);
+                    out.push([a, b, c, d]);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Returns `true` when `entries` carries an `IrrelevantLights` GUID matching `sun_guid`.
+pub fn is_sun_irrelevant(entries: &[PropEntry], sun_guid: Option<[i32; 4]>) -> bool {
+    sun_guid.is_some_and(|g| irrelevant_lights_of(entries).contains(&g))
+}
+
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod l6_7_tests {
+    use super::*;
+
+    fn build_tail_with_override_colors(colors: &[[u8; 4]], flag: u8, stride: i32, header_n: i32, element: i32) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        // 1 LOD, 0 shadow_maps, 0 shadow_vertex_buffers, light_map type 0 (None)
+        bytes.extend_from_slice(&1i32.to_le_bytes());
+        bytes.extend_from_slice(&0i32.to_le_bytes());
+        bytes.extend_from_slice(&0i32.to_le_bytes());
+        bytes.extend_from_slice(&0i32.to_le_bytes());
+        bytes.push(flag);
+        if flag == 1 {
+            bytes.extend_from_slice(&stride.to_le_bytes());
+            bytes.extend_from_slice(&header_n.to_le_bytes());
+            bytes.extend_from_slice(&element.to_le_bytes());
+            bytes.extend_from_slice(&(colors.len() as i32).to_le_bytes());
+            for c in colors {
+                bytes.extend_from_slice(c);
+            }
+        }
+        bytes
+    }
+
+    #[test]
+    fn override_vertex_colors_round_trip_preserves_exact_bgra_bytes() {
+        let want = vec![[10, 20, 30, 255], [40, 50, 60, 128], [70, 80, 90, 0]];
+        let bytes = build_tail_with_override_colors(&want, 1, 4, 3, 4);
+        let lods = parse_lods(&bytes, 0).unwrap();
+        assert_eq!(lods.len(), 1);
+        assert_eq!(lods[0].override_colors_count(), Some(3));
+        assert_eq!(lods[0].override_colors, Some(want));
+
+        let none_bytes = build_tail_with_override_colors(&[], 0, 4, 0, 4);
+        let lods_none = parse_lods(&none_bytes, 0).unwrap();
+        assert_eq!(lods_none[0].override_colors_count(), None);
+        assert_eq!(lods_none[0].override_colors, None);
+    }
+
+    #[test]
+    fn override_vertex_colors_rejects_truncated_and_malformed_streams() {
+        let want = vec![[1, 2, 3, 4], [5, 6, 7, 8]];
+        let mut truncated = build_tail_with_override_colors(&want, 1, 4, 2, 4);
+        truncated.pop();
+        assert!(parse_lods(&truncated, 0).is_err(), "truncated color array must be refused");
+
+        let bad_stride = build_tail_with_override_colors(&want, 1, 8, 2, 4);
+        assert!(parse_lods(&bad_stride, 0).is_err());
+
+        let bad_element = build_tail_with_override_colors(&want, 1, 4, 2, 2);
+        assert!(parse_lods(&bad_element, 0).is_err());
+
+        let mismatched_count = build_tail_with_override_colors(&want, 1, 4, 3, 4);
+        assert!(parse_lods(&mismatched_count, 0).is_err());
+
+        let bad_flag = build_tail_with_override_colors(&[], 2, 4, 0, 4);
+        assert!(parse_lods(&bad_flag, 0).is_err());
+
+        let mut trailing = build_tail_with_override_colors(&want, 1, 4, 2, 4);
+        trailing.push(0);
+        assert!(parse_lods(&trailing, 0).is_err(), "unconsumed trailing byte must be refused");
+    }
+
+    #[test]
+    fn irrelevant_lights_decodes_typed_and_raw_guids_and_matches_sun() {
+        let sun = [0x11223344, 0x55667788, -0x12345678, 0x0badc0de];
+        let other = [1, 2, 3, 4];
+        let guid_struct = |g: [i32; 4]| PropValue::Struct {
+            ty: "Guid".into(),
+            fields: vec![
+                PropEntry::new("A", 0, PropValue::Int(g[0]), None),
+                PropEntry::new("B", 0, PropValue::Int(g[1]), None),
+                PropEntry::new("C", 0, PropValue::Int(g[2]), None),
+                PropEntry::new("D", 0, PropValue::Int(g[3]), None),
+            ],
+            start: 0,
+        };
+        let typed = vec![PropEntry::new(
+            "IrrelevantLights",
+            0,
+            PropValue::Array(vec![guid_struct(other), guid_struct(sun)]),
+            None,
+        )];
+        assert_eq!(irrelevant_lights_of(&typed), vec![other, sun]);
+        assert!(is_sun_irrelevant(&typed, Some(sun)));
+        assert!(!is_sun_irrelevant(&typed, Some([9, 9, 9, 9])));
+        assert!(!is_sun_irrelevant(&typed, None));
+
+        // Raw 16-byte little-endian GUID array fallback.
+        let mut raw_bytes = Vec::new();
+        for g in [other, sun] {
+            for w in g {
+                raw_bytes.extend_from_slice(&w.to_le_bytes());
+            }
+        }
+        let raw = vec![PropEntry::new(
+            "IrrelevantLights",
+            0,
+            PropValue::Raw(raw_bytes),
+            None,
+        )];
+        assert_eq!(irrelevant_lights_of(&raw), vec![other, sun]);
+        assert!(is_sun_irrelevant(&raw, Some(sun)));
+
+        // Non-16-byte-aligned raw payload is ignored rather than guessed.
+        let bad_raw = vec![PropEntry::new(
+            "IrrelevantLights",
+            0,
+            PropValue::Raw(vec![0u8; 15]),
+            None,
+        )];
+        assert!(irrelevant_lights_of(&bad_raw).is_empty());
+        assert!(!is_sun_irrelevant(&bad_raw, Some(sun)));
+    }
+
+    #[test]
+    fn irrelevant_lights_typer_scopes_to_top_level_property() {
+        let root = props::StreamRoot::new("StaticMeshComponent", None);
+        let top = ArrayScope::new("StaticMeshComponent", None, &[], &root);
+        let nested_path = vec!["Outer".to_string()];
+        let nested = ArrayScope::new("Outer", None, &nested_path, &root);
+
+        assert_eq!(
+            IrrelevantLightsTyper.element(&top, "IrrelevantLights"),
+            Some(ElementType::Struct("Guid".into()))
+        );
+        assert_eq!(
+            IrrelevantLightsTyper.element(&nested, "IrrelevantLights"),
+            None
+        );
+        assert_eq!(IrrelevantLightsTyper.element(&top, "Materials"), None);
+    }
+}

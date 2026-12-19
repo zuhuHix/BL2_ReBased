@@ -1972,6 +1972,7 @@ struct PreparedWindowedPlayMap {
     loot_container_meshes_handle: Option<ow_host::loot_meshes::LootContainerMeshLoadHandle>,
     text_catalog: Option<ow_assets::localization::GameTextCatalog>,
     cabinet_door_slots: Vec<ow_host::play::CabinetDoorSlot>,
+    generic_button_slots: Vec<ow_host::doors::GenericButtonSlot>,
     story_portals: ow_host::fast_travel_station::LevelTravelPortalSet,
     cooked_ch1_anchors: Option<ow_host::early_campaign::CookedChapter1Anchors>,
     cooked_ch2_anchors: Option<ow_host::early_campaign::CookedChapter2Anchors>,
@@ -3494,9 +3495,19 @@ fn prepare_windowed_play_map(
         ensure_combat_map_walkable_spawn(&mut mover, &collision.world, &fast_travel_stations, &map);
     }
     let world_encounters = if !is_menu_map && !is_sanctuary_hub {
+        let is_glacial_story = ow_host::ai::is_glacial_story_map(&map);
         let mut spawns =
             ow_host::ai::extract_world_enemy_spawns_from_scene(&install.cooked, &scene);
-        if spawns.is_empty() {
+        if is_glacial_story {
+            let before = spawns.len();
+            spawns = ow_host::ai::filter_story_owned_glacial_spawns(&map, spawns);
+            let filtered = before.saturating_sub(spawns.len());
+            if filtered > 0 {
+                println!(
+                    "world encounters: filtered {filtered} story-owned Glacial den/boss spawn(s) on {map} (owned by EarlyCampaignController)"
+                );
+            }
+        } else if spawns.is_empty() {
             spawns = ow_host::ai::fallback_opening_zone_spawns(&map);
         }
         if spawns.is_empty() {
@@ -3551,6 +3562,11 @@ fn prepare_windowed_play_map(
         || map.eq_ignore_ascii_case("GlacialIntro_P");
     let cabinet_door_slots = if is_glacial_ch1_map {
         ow_host::play::extract_cabinet_door_slots(&scene, Some(&collision))
+    } else {
+        Vec::new()
+    };
+    let generic_button_slots = if is_glacial_ch1_map {
+        ow_host::doors::extract_generic_button_slots(&scene)
     } else {
         Vec::new()
     };
@@ -4556,6 +4572,7 @@ fn prepare_windowed_play_map(
         loot_container_meshes_handle,
         text_catalog,
         cabinet_door_slots,
+        generic_button_slots,
         story_portals,
         cooked_ch1_anchors,
         cooked_ch2_anchors,
@@ -4639,6 +4656,7 @@ fn assemble_windowed_play_session(
         loot_container_meshes_handle,
         text_catalog,
         cabinet_door_slots,
+        generic_button_slots,
         story_portals,
         cooked_ch1_anchors,
         cooked_ch2_anchors,
@@ -4651,6 +4669,7 @@ fn assemble_windowed_play_session(
     let spawner_defs = (!window.world_pawns.is_empty()).then(|| Rc::clone(&defs_cell));
     let spawner_space = (!window.world_pawns.is_empty())
         .then(|| Rc::new(RefCell::new(ow_object::heap::ObjectSpace::new())));
+    let cabinet_item1_socket = ow_host::play::extract_cabinet_item1_socket(&scene);
     let scene_rc = Rc::new(scene);
     let library_rc = Rc::new(library);
     let baked_rc = Rc::new(baked);
@@ -5192,6 +5211,9 @@ fn assemble_windowed_play_session(
     if !fast_menu_mode {
         sim = sim.with_cooked_campaign_missions(&install.cooked);
     }
+    if let Some((pos, rot)) = cabinet_item1_socket {
+        sim = sim.with_cabinet_item1_socket(pos, rot);
+    }
     if let Some(director) = world_encounters {
         sim = sim.with_world_encounters(director);
     }
@@ -5229,6 +5251,9 @@ fn assemble_windowed_play_session(
     }
     if !cabinet_door_slots.is_empty() {
         sim = sim.with_cabinet_door_slots(cabinet_door_slots);
+    }
+    if !generic_button_slots.is_empty() {
+        sim = sim.with_generic_button_slots(generic_button_slots);
     }
     if starter_pistol_slot.is_some() {
         sim = sim.with_starter_pistol_slot(starter_pistol_slot);

@@ -919,6 +919,40 @@ pub struct PlayWorld {
     cabinet_door_slots: Vec<CabinetDoorSlot>,
     /// Last emitted `pistol_cabinet_open_frac` so GPU door updates only emit while moving.
     last_cabinet_open_frac: f32,
+    /// Cooked `Ep1_WeaponLocker` `"Item1"` socket world transform `(pos_uu, world_rot)` used to
+    /// perch the physical 3D starter pistol inside Claptrap's open cabinet (**UNVERIFIED**).
+    cabinet_item1_socket: Option<([f32; 3], Rotator)>,
+    /// Active perched 3D starter pistol pickup ID inside `self.loot` while Claptrap's
+    /// `Ep1_WeaponLocker` awaits loot/equip, cleared once equipped (**UNVERIFIED**).
+    cabinet_perched_pistol_id: Option<u64>,
+    /// Cooked `Startup.upk` viewmodel look-lead sway (`256 ru` clamp, `0.1x` ADS damping, `LeadingSpeed = 6.0`).
+    viewmodel_sway: crate::viewmodel::ViewModelSway,
+    /// Previous step `mover.view` rotator used to compute look deltas for [`Self::viewmodel_sway`].
+    prev_sway_view: Option<Rotator>,
+    /// Dynamic glowing Red/Green bulb slots of Chapter 1's `GenericButton` power breaker switch.
+    generic_button_slots: Vec<crate::doors::GenericButtonSlot>,
+    /// Last emitted `GenericButton` green-glow state (`None` before initial Frame 0 emit).
+    last_generic_button_green: Option<bool>,
+    /// True while an [`EarlyCampaignController`] boss-intro freeze-frame card is active
+    /// (`boss_intro_card.is_some() || freeze_frame_alpha > 0.5`; lane L5-G1).
+    boss_intro_freeze_active: bool,
+}
+
+/// Per-frame accumulator for [`EarlyCampaignController::step`] outputs stepped inside each fixed
+/// physics tick before generic combat runs (lane L5-G1; **UNVERIFIED** host stand-in).
+#[derive(Default)]
+struct EarlyCampaignFrameAccum {
+    world_discovery: Option<WorldDiscoveryHudState>,
+    echo_caller: Option<EchoCallerHudState>,
+    mission_fanfare: Option<MissionFanfareHudState>,
+    hud_bootup: Option<HudBootupHudState>,
+    boss_intro_card: Option<BossIntroCardView>,
+    story_dialog_requests: Vec<DialogLineRequest>,
+    story_world_sfx_events: Vec<crate::early_campaign::StoryWorldSfxEvent>,
+    mission_tracker: Option<MissionTrackerState>,
+    interact_prompt: Option<String>,
+    pistol_cabinet_open_frac: Option<f32>,
+    stepped: bool,
 }
 
 /// Dynamic door panel of a synthesized `Ep1_WeaponLocker` gun cabinet (`MedicalCabinetDoorL_03` /
@@ -965,6 +999,30 @@ pub fn extract_cabinet_door_slots(
         }
     }
     slots
+}
+
+/// Extracts the cooked world-space `(location_uu, rotation)` of `Ep1_WeaponLocker`'s `"Item1"`
+/// `SocketComponent` from `scene.interactive_object_sockets` so the physical 3D starter pistol
+/// pickup perches accurately on top of `AutoJunkPile` inside Claptrap's gun cabinet
+/// (**UNVERIFIED** against live `Borderlands2.exe`).
+pub fn extract_cabinet_item1_socket(scene: &Scene) -> Option<([f32; 3], Rotator)> {
+    let sock = scene.interactive_object_socket("Ep1_WeaponLocker", "Item1")?;
+    if !sock.world_location.iter().all(|c| c.is_finite()) {
+        return None;
+    }
+    Some((sock.world_location, sock.world_rotation))
+}
+
+/// Extracts the active objective diamond world coordinates (`[x, y, z]` in uu) from a stepped
+/// [`Snapshot`]'s minimap payload (preferring `early_campaign.active_objective_waypoint()` over
+/// lower-priority generic campaign/Sanctuary markers; **UNVERIFIED** host presentation helper for
+/// Wave 2 3D waypoint projection).
+pub fn snapshot_waypoint_world_uu(snapshot: &Snapshot) -> Option<[f32; 3]> {
+    let minimap = snapshot.minimap.as_ref()?;
+    minimap.blips.iter().rev().find_map(|b| {
+        (b.kind == MinimapBlipKind::MissionObjective && b.world_pos.iter().all(|c| c.is_finite()))
+            .then_some(b.world_pos)
+    })
 }
 
 /// Canonical 6-pool ammo keys matching `PlayWorld::ammo_reserves` (`[Pistol, SMG, AR, Shotgun, Sniper, Launcher]`).
@@ -1389,6 +1447,13 @@ impl PlayWorld {
             text_catalog: None,
             cabinet_door_slots: Vec::new(),
             last_cabinet_open_frac: -1.0,
+            cabinet_item1_socket: None,
+            cabinet_perched_pistol_id: None,
+            viewmodel_sway: crate::viewmodel::ViewModelSway::new(),
+            prev_sway_view: None,
+            generic_button_slots: Vec::new(),
+            last_generic_button_green: None,
+            boss_intro_freeze_active: false,
         }
     }
 
@@ -1414,6 +1479,7 @@ impl PlayWorld {
                 self.set_status_toast(toast.clone());
             }
             self.map_label = clean;
+            self.strip_story_owned_glacial_world_encounters();
         }
         self
     }
@@ -1484,6 +1550,81 @@ impl PlayWorld {
     pub fn with_cabinet_door_slots(mut self, slots: Vec<CabinetDoorSlot>) -> Self {
         self.cabinet_door_slots = slots;
         self.last_cabinet_open_frac = -1.0;
+        self
+    }
+
+    /// Attaches the cooked `Ep1_WeaponLocker` `"Item1"` socket world transform so the physical 3D
+    /// starter pistol pickup rests accurately on `AutoJunkPile` inside Claptrap's cabinet
+    /// (**UNVERIFIED** host presentation).
+    pub fn with_cabinet_item1_socket(
+        mut self,
+        world_pos: [f32; 3],
+        world_rot: Rotator,
+    ) -> Self {
+        if world_pos.iter().all(|c| c.is_finite()) {
+            self.cabinet_item1_socket = Some((world_pos, world_rot));
+        }
+        self
+    }
+
+    /// Returns the live perched 3D starter pistol pickup ID inside `self.loot`, when spawned in
+    /// Claptrap's `Ep1_WeaponLocker`.
+    pub fn cabinet_perched_pistol_id(&self) -> Option<u64> {
+        self.cabinet_perched_pistol_id
+    }
+
+    /// Returns the current camera view kick `(pitch_rad, yaw_rad)` from BL2's `ow_combat::firing::Kick`
+    /// (`WeaponFeel::view_kick_rad`, applied purely as a view offset on [`Self::view`] without mutating
+    /// `mover.view`, confirmed live in `WEAPON_PROJECTILES.md` section 10).
+    pub fn camera_recoil_rad(&self) -> (f32, f32) {
+        self.weapon_feel.view_kick_rad()
+    }
+
+    /// Read-only access to the active [`WeaponFeel`] (accuracy pool, `ow_combat::firing::Kick`, glow impulse).
+    pub fn weapon_feel(&self) -> &WeaponFeel {
+        &self.weapon_feel
+    }
+
+    /// Read-only access to the active [`crate::viewmodel::ViewModelSway`] look-lead sway controller.
+    pub fn viewmodel_sway(&self) -> &crate::viewmodel::ViewModelSway {
+        &self.viewmodel_sway
+    }
+
+    /// Returns the active mission objective world waypoint `[x, y, z]` (uu) from
+    /// `early_campaign.active_objective_waypoint()` (falling back to `sanctuary_mission` when no
+    /// opening-campaign controller is attached).
+    pub fn active_waypoint_world_uu(&self) -> Option<[f32; 3]> {
+        if let Some(ec) = self.early_campaign.as_ref()
+            && let Some((wp_pos, _)) = ec.active_objective_waypoint()
+            && wp_pos.iter().all(|c| c.is_finite())
+        {
+            return Some(wp_pos);
+        }
+        if let Some(mission) = self.sanctuary_mission.as_ref() {
+            let obj_loc = match mission.stage() {
+                SanctuaryFireMissionStage::NotStarted
+                | SanctuaryFireMissionStage::ReadyToTurnIn => Some(mission.giver_location()),
+                SanctuaryFireMissionStage::GoToRange
+                | SanctuaryFireMissionStage::KillTargetWithFire => Some(mission.range_center()),
+                SanctuaryFireMissionStage::Complete => None,
+            };
+            if let Some(wp_loc) = obj_loc
+                && wp_loc.iter().all(|c| c.is_finite())
+            {
+                return Some([wp_loc[0] as f32, wp_loc[1] as f32, wp_loc[2] as f32]);
+            }
+        }
+        None
+    }
+
+    /// Attaches synthesized `GenericButton` Red/Green glowing bulb slots so Chapter 1's power
+    /// breaker switch visibly flips from glowing red to glowing green (**UNVERIFIED** host hook).
+    pub fn with_generic_button_slots(
+        mut self,
+        slots: Vec<crate::doors::GenericButtonSlot>,
+    ) -> Self {
+        self.generic_button_slots = slots;
+        self.last_generic_button_green = None;
         self
     }
 
@@ -1632,14 +1773,56 @@ impl PlayWorld {
         [raw[0], raw[1], snapped_z]
     }
 
+    /// Returns `true` while an [`EarlyCampaignController`] boss-intro cinematic freeze-frame card
+    /// is active so ALL hostile subsystems and incoming projectiles freeze with 0 incoming damage
+    /// (lane L5-G1).
+    pub(super) fn is_boss_intro_freeze_active(&self) -> bool {
+        self.boss_intro_freeze_active
+    }
+
+    /// Filters out generic [`WorldEncounterDirector`] Knuckle Dragger & Bullymong dens on Chapter 1's
+    /// `Glacial_P` BEFORE activation so [`EarlyCampaignController`] remains the single combat owner
+    /// (lane L5-G1; **UNVERIFIED** host ownership rule).
+    pub(super) fn strip_story_owned_glacial_world_encounters(&mut self) {
+        if !crate::ai::is_glacial_story_map(&self.map_label) {
+            return;
+        }
+        let Some(director) = self.world_encounters.as_mut() else {
+            return;
+        };
+        let removed = director.filter_story_owned_spawns(&self.map_label);
+        if removed > 0 {
+            let live_enemies = director.enemies();
+            self.target_registry.targets.retain(|t| {
+                combat::parse_world_enemy_target_id(&t.name)
+                    .is_none_or(|id| live_enemies.contains_key(&id))
+            });
+            if !self.last_damaged_enemy_is_range
+                && let Some(id) = self.last_damaged_enemy_id
+                && !live_enemies.contains_key(&id)
+            {
+                self.last_damaged_enemy_id = None;
+                self.last_damaged_enemy_linger_sec = 0.0;
+            }
+            if let Some(id) = self.last_damaged_boss_id
+                && !live_enemies.contains_key(&id)
+            {
+                self.last_damaged_boss_id = None;
+                self.last_damaged_boss_linger_sec = 0.0;
+            }
+        }
+    }
+
     /// Builds or rebuilds [`Self::early_campaign`] for [`Self::map_label`] anchored at the player's
     /// actual ground-contact spawn origin with any saved [`CampaignSaveState`] and [`LevelTravelPortalSet`].
     pub(super) fn rebuild_early_campaign_for_current_map(&mut self) {
+        self.boss_intro_freeze_active = false;
         if !is_early_campaign_story_map(&self.map_label) || is_front_end_menu_map(&self.map_label) {
             self.early_campaign = None;
             self.last_early_campaign_actors.clear();
             return;
         }
+        self.strip_story_owned_glacial_world_encounters();
         let origin = self.early_campaign_spawn_feet_origin();
         let lower = self.map_label.trim().to_ascii_lowercase();
         let leaf = lower.rsplit(['/', '\\']).next().unwrap_or(&lower);
@@ -1702,6 +1885,98 @@ impl PlayWorld {
         }
     }
 
+    /// Advances [`Self::early_campaign`] by `ec_dt` seconds, immediately synchronizing
+    /// `self.boss_intro_freeze_active` BEFORE generic world/range combat runs on the same tick
+    /// (lane L5-G1; **UNVERIFIED** host stand-in).
+    fn step_early_campaign_slice(
+        &mut self,
+        ec_dt: f32,
+        accum: &mut EarlyCampaignFrameAccum,
+        frame_arms_action: &mut Option<ArmsAction>,
+        starter_pistol_granted_this_step: &mut bool,
+    ) {
+        if self.front_end_menu.open
+            || self.pause_menu.open
+            || is_front_end_menu_map(&self.map_label)
+        {
+            return;
+        }
+        self.ensure_early_campaign_initialized();
+        if self.early_campaign.is_none() {
+            self.boss_intro_freeze_active = false;
+            return;
+        }
+        let half_h = self.player_capsule_half_height();
+        let player_feet = [
+            self.mover.location[0] as f32,
+            self.mover.location[1] as f32,
+            (self.mover.location[2] - half_h) as f32,
+        ];
+        let player_yaw_rad =
+            (f64::from(self.mover.view.yaw) * std::f64::consts::TAU / 65536.0) as f32;
+        let mut frame_out = self
+            .early_campaign
+            .as_mut()
+            .expect("early_campaign checked above")
+            .step(ec_dt, player_feet, player_yaw_rad, &mut self.doors);
+        self.boss_intro_freeze_active =
+            frame_out.boss_intro_card.is_some() || frame_out.freeze_frame_alpha > 0.5;
+        if let Some(ec) = self.early_campaign.as_ref() {
+            self.saved_campaign_state = Some(ec.save_state().clone());
+        }
+        if frame_out.grant_starter_pistol && !*starter_pistol_granted_this_step {
+            *starter_pistol_granted_this_step = true;
+            self.ensure_starter_pistol_equipped(frame_arms_action);
+        }
+        if !frame_out.hostile_attacks.is_empty() && !self.boss_intro_freeze_active {
+            self.apply_early_campaign_hostile_attacks(&frame_out.hostile_attacks);
+        }
+        if let Some(fanfare) = frame_out.mission_fanfare.as_ref()
+            && fanfare.sequence_id > self.last_early_campaign_fanfare_seq
+        {
+            self.last_early_campaign_fanfare_seq = fanfare.sequence_id;
+            let cue = match fanfare.kind {
+                MissionFanfareKind::Completed => PlayAudioCue::MissionComplete,
+                _ => PlayAudioCue::MissionObjective,
+            };
+            self.push_audio_cue(cue);
+        }
+        if !self.quit_requested
+            && let Some(target) = frame_out.pending_level_travel.take()
+        {
+            self.trigger_early_campaign_level_travel(target);
+        }
+        for dialog in &frame_out.dialog_requests {
+            let trimmed = dialog.subtitle_text.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let reading_dur = ((trimmed.chars().count() as f32) / 18.0).clamp(3.2, 8.5);
+            let base_dur = if dialog.fallback_duration_sec.is_finite() {
+                dialog.fallback_duration_sec.clamp(3.0, 12.0)
+            } else {
+                Self::DIALOG_SUBTITLE_DURATION_SEC
+            };
+            let dur = base_dur.max(reading_dur);
+            // Preempt active subtitle when a new live story VO line triggers so captions
+            // stay 1:1 synced with VoiceOverBus instead of stalling on earlier beats.
+            self.dialog_subtitle_queue.clear();
+            self.set_dialog_subtitle(&dialog.speaker, trimmed, dur);
+        }
+        accum.world_discovery = frame_out.world_discovery;
+        accum.echo_caller = frame_out.echo_caller;
+        accum.mission_fanfare = frame_out.mission_fanfare;
+        accum.hud_bootup = frame_out.hud_bootup;
+        accum.boss_intro_card = frame_out.boss_intro_card;
+        accum.mission_tracker = frame_out.mission_tracker;
+        accum.interact_prompt = frame_out.interact_prompt;
+        accum.pistol_cabinet_open_frac = Some(frame_out.pistol_cabinet_open_frac);
+        accum.story_dialog_requests.extend(frame_out.dialog_requests);
+        accum.story_world_sfx_events.extend(frame_out.world_sfx_events);
+        self.last_early_campaign_actors = frame_out.actors;
+        accum.stepped = true;
+    }
+
     /// Ensures the player holds a usable starter pistol in loadout slot 0 when Chapter 1's pistol
     /// cabinet is looted, delegating to [`crate::early_campaign::apply_starter_pistol_cabinet_grant`]
     /// and rolling a cooked `Pistol_Dahl_Starter` from `self.cooked_dir` when unarmed (lanes STORY-C3 /
@@ -1757,7 +2032,78 @@ impl PlayWorld {
             self.sync_active_weapon_skill_modifiers();
             *frame_arms_action = Some(ArmsAction::Equip);
         }
+        self.clear_cabinet_perched_pistol();
         self.set_status_toast(grant.toast);
+    }
+
+    /// Removes any live perched starter pistol pickup from `self.loot`.
+    fn clear_cabinet_perched_pistol(&mut self) {
+        if let Some(id) = self.cabinet_perched_pistol_id.take() {
+            let _ = self.loot.remove_pickup(id);
+        }
+    }
+
+    /// Keeps a stationary, perched 3D starter pistol pickup resting at `Ep1_WeaponLocker`'s cooked
+    /// `"Item1"` socket (falling back to the cabinet anchor + synthetic vertical offset when no
+    /// socket table is attached) while the cabinet awaits looting, gated behind the cabinet doors
+    /// until opened so single-interact `[E]` cabinet scripts remain intact (**UNVERIFIED**).
+    fn sync_cabinet_perched_pistol(&mut self, cab_open_frac: f32) {
+        let cabinet_anchor = self.early_campaign.as_ref().and_then(|ec| {
+            if ec
+                .save_state()
+                .has_story_flag(crate::early_campaign::FLAG_GOT_FIRST_GUN)
+            {
+                return None;
+            }
+            ec.interactables()
+                .get_by_id(crate::early_campaign::INTERACTABLE_PISTOL_CABINET)
+                .map(|it| it.position_uu)
+        });
+        let Some(anchor_pos) = cabinet_anchor else {
+            self.clear_cabinet_perched_pistol();
+            return;
+        };
+        if !self.is_unarmed() {
+            self.clear_cabinet_perched_pistol();
+            return;
+        }
+        let id = match self.cabinet_perched_pistol_id {
+            Some(existing) if self.loot.pickups().iter().any(|p| p.id == existing) => existing,
+            _ => {
+                let (pos, rot) = if let Some((sock_pos, sock_rot)) = self.cabinet_item1_socket {
+                    (sock_pos, sock_rot)
+                } else {
+                    // Synthetic fallback offset above the cabinet anchor when socket table is absent (UNVERIFIED).
+                    ([anchor_pos[0], anchor_pos[1], anchor_pos[2] + 48.0], Rotator::default())
+                };
+                let yaw_deg = (f64::from(frame::normalize_axis(rot.yaw)) * (360.0 / 65536.0)) as f32;
+                let pitch_deg = (f64::from(frame::normalize_axis(rot.pitch)) * (360.0 / 65536.0)) as f32;
+                let display_slot = self.pre_rolled_starter_pistol.clone().unwrap_or_else(|| {
+                    let mut stats = crate::weapon::WeaponStats::new(15.0, 0.22, Some(1.0), Some(4500.0));
+                    stats.clip_size = Some(12);
+                    stats.initial_clip = Some(12);
+                    stats.reload_time = Some(1.6);
+                    let mut slot = LoadoutSlot::new(
+                        "Basic Repeater",
+                        "Dahl",
+                        WeaponFamily::Pistol,
+                        "Common",
+                        1,
+                        stats,
+                        crate::loadout::GestaltParts::default(),
+                    );
+                    slot.balance_path = Some(crate::early_campaign::STARTER_PISTOL_BALANCE_PATH.to_string());
+                    slot
+                });
+                let spawned = self
+                    .loot
+                    .spawn_perched_weapon_pickup(pos, yaw_deg, pitch_deg, display_slot);
+                self.cabinet_perched_pistol_id = Some(spawned);
+                spawned
+            }
+        };
+        let doors_closed = !cab_open_frac.is_finite() || cab_open_frac <= 0.05;
+        let _ = self.loot.set_pickup_display_gate(id, doors_closed, doors_closed);
     }
 
     /// Equips a Level 2 Pangolin starter shield into the Shield gear slot when Sir Hammerlock
@@ -1823,6 +2169,7 @@ impl PlayWorld {
             || self.is_player_downed_by_vm()
             || self.is_in_respawn_cinematic()
             || self.is_player_cloaked()
+            || self.is_boss_intro_freeze_active()
         {
             return;
         }
@@ -1840,7 +2187,13 @@ impl PlayWorld {
             } else {
                 [f64::NAN, f64::NAN, f64::NAN]
             };
-            self.apply_incoming_world_enemy_damage(atk.damage, attacker_pos);
+            self.apply_incoming_ai_enemy_damage(
+                atk.damage,
+                attacker_pos,
+                &atk.source_id,
+                "early_campaign",
+                false,
+            );
             match atk.kind {
                 StoryAttackKind::ExplosiveCannon => {
                     self.push_audio_cue(PlayAudioCue::GrenadeExplosion);
@@ -1914,7 +2267,7 @@ impl PlayWorld {
             return;
         }
         let killed_any = !outcome.defeated_actor_ids.is_empty();
-        self.trigger_hitmarker(false, killed_any, None);
+        self.trigger_hitmarker(outcome.is_critical, killed_any, None);
         if killed_any {
             self.push_audio_cue(PlayAudioCue::EnemyDeath);
         } else {
@@ -1930,11 +2283,16 @@ impl PlayWorld {
                 .saturating_add(outcome.defeated_actor_ids.len() as u64);
         }
         if outcome.total_damage_dealt > 0.0 && impact_hint.iter().all(|c| c.is_finite()) {
+            let popup_rgba = if outcome.is_critical {
+                [255, 214, 72, 255]
+            } else {
+                [255, 245, 224, 255]
+            };
             let popup = FloatingDamageView::new(
                 [impact_hint[0], impact_hint[1], impact_hint[2] + 42.0],
                 outcome.total_damage_dealt.round().max(1.0),
-                [255, 245, 224, 255],
-                false,
+                popup_rgba,
+                outcome.is_critical,
                 false,
                 0.0,
             );
@@ -2035,6 +2393,32 @@ impl PlayWorld {
                 self.loot.spawn_pickup_with_arc(origin, rest, kind, None);
             }
         }
+        for defeated_id in &outcome.defeated_actor_ids {
+            if let Some(actor) = self
+                .last_early_campaign_actors
+                .iter()
+                .find(|a| a.id == *defeated_id)
+            {
+                let tag = match actor.archetype {
+                    ow_assets::story_cast::StoryActorArchetype::BossKnuckleDragger => {
+                        "knuckledragger"
+                    }
+                    ow_assets::story_cast::StoryActorArchetype::BullymongMonglet
+                    | ow_assets::story_cast::StoryActorArchetype::BullymongAdult => "bullymong",
+                    ow_assets::story_cast::StoryActorArchetype::BanditPsycho
+                    | ow_assets::story_cast::StoryActorArchetype::BanditMarauder => "bandit",
+                    ow_assets::story_cast::StoryActorArchetype::BossBoom
+                    | ow_assets::story_cast::StoryActorArchetype::BossBewm => "boom_bewm",
+                    ow_assets::story_cast::StoryActorArchetype::BossCaptainFlynt => "captain_flynt",
+                    ow_assets::story_cast::StoryActorArchetype::SkagPup => "skag",
+                    _ => actor.id.as_str(),
+                };
+                let _ = self.campaign_missions.record_kill(tag, &self.map_label);
+                let _ = self
+                    .campaign_missions
+                    .record_kill(&actor.display_name, &self.map_label);
+            }
+        }
         if killed_any {
             self.maybe_trigger_host_second_wind();
         }
@@ -2087,8 +2471,8 @@ impl PlayWorld {
                         continue;
                     }
                     let snapped_z = self.snap_story_actor_feet_z(actor.feet_pos_uu);
-                    let torso_height = if actor.is_boss { 75.0f32 } else { 52.0f32 };
-                    let hit_r = if actor.is_boss { 96.0f64 } else { 64.0f64 };
+                    let torso_height = 0.5 * actor.archetype.capsule_height_uu();
+                    let hit_r = f64::from(crate::early_campaign::actor_cylinder_radius_uu(actor.archetype));
                     let vis_center = [
                         actor.feet_pos_uu[0],
                         actor.feet_pos_uu[1],
@@ -2114,11 +2498,12 @@ impl PlayWorld {
                         && best_ray_target.as_ref().is_none_or(|(bt, _, _)| t < *bt)
                     {
                         let logical_hit = [
-                            actor.feet_pos_uu[0],
-                            actor.feet_pos_uu[1],
-                            actor.feet_pos_uu[2] + torso_height,
+                            closest[0] as f32,
+                            closest[1] as f32,
+                            (closest[2] as f32) - snapped_z + actor.feet_pos_uu[2],
                         ];
-                        best_ray_target = Some((t, logical_hit, vis_center));
+                        let vis_hit = [closest[0] as f32, closest[1] as f32, closest[2] as f32];
+                        best_ray_target = Some((t, logical_hit, vis_hit));
                     }
                 }
                 // Check intact destructible story interactables (fuse boxes, cannon turrets).
@@ -2444,6 +2829,7 @@ impl PlayWorld {
     /// AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
     pub fn with_world_encounters(mut self, director: WorldEncounterDirector) -> Self {
         self.world_encounters = Some(director);
+        self.strip_story_owned_glacial_world_encounters();
         self
     }
 
@@ -4050,6 +4436,12 @@ impl PlayWorld {
             return;
         }
         self.outdoor_encounters_seeded = true;
+        // Chapter 1 (`Glacial_P` / Windshear Waste) opening Bullymong dens & Knuckle Dragger are
+        // exclusively owned by `EarlyCampaignController`; never reseed duplicate generic encounters
+        // into `sanctuary_range` or `WorldEncounterDirector` here (lane L5-G1).
+        if crate::ai::is_glacial_story_map(&self.map_label) {
+            return;
+        }
         // If `main.rs` (or a test) already attached a real `WorldEncounterDirector`, do not duplicate
         // synthetic enemies into `sanctuary_range`. Otherwise seed both `sanctuary_range` (for WD-INT
         // compatibility) and a fallback `WorldEncounterDirector` for the zone (`UNVERIFIED`).
@@ -4094,8 +4486,20 @@ impl PlayWorld {
                 });
             }
         }
+        let suppress_glacial_generic =
+            self.early_campaign.is_some() && crate::ai::is_glacial_story_map(&self.map_label);
         if let Some(director) = self.world_encounters.as_ref() {
             for enemy in director.enemies().values() {
+                if suppress_glacial_generic
+                    && matches!(
+                        enemy.archetype,
+                        crate::ai::WorldEnemyKind::BossKnuckleDragger
+                            | crate::ai::WorldEnemyKind::BullymongMonglet
+                            | crate::ai::WorldEnemyKind::BullymongAdult
+                    )
+                {
+                    continue;
+                }
                 if enemy.is_alive() && enemy.location.iter().all(|v| v.is_finite()) {
                     blips.push(MinimapBlip {
                         world_pos: [
@@ -4253,7 +4657,9 @@ impl PlayWorld {
                     host_label: Some(name),
                 });
             }
-            if let Some((wp_pos, wp_label)) = ec.active_objective_waypoint() {
+            if let Some((wp_pos, wp_label)) = ec.active_objective_waypoint()
+                && wp_pos.iter().all(|c| c.is_finite())
+            {
                 blips.push(MinimapBlip {
                     world_pos: wp_pos,
                     kind: MinimapBlipKind::MissionObjective,
@@ -5304,28 +5710,73 @@ impl PlayWorld {
             if let Some(sw) = sw_pos
                 && sw.iter().all(|v| v.is_finite())
             {
-                let target = [f64::from(sw[0]), f64::from(sw[1]), f64::from(sw[2]) + 42.0];
-                let mut best_stand = None;
+                let target = [f64::from(sw[0]), f64::from(sw[1]), f64::from(sw[2])];
+                let mut best_stand: Option<([f64; 3], f64)> = None;
                 let ray = Shape::Cylinder {
                     radius: 2.0,
                     half_height: 2.0,
                 };
-                for deg in [0.0f64, 45.0, 90.0, 135.0, 180.0, 225.0, 270.0, 315.0] {
-                    let rad = deg.to_radians();
-                    let cand = [
-                        target[0] + cos_f64(rad) * 120.0,
-                        target[1] + sin_f64(rad) * 120.0,
-                        f64::from(sw[2]) + self.standing_params.shape.half_height() - 28.0,
-                    ];
-                    if cand.iter().all(|v| v.is_finite()) {
-                        let tr = self.world.trace(&ray, cand, target);
-                        if !tr.start_solid && tr.fraction >= 0.98 {
-                            best_stand = Some(cand);
-                            break;
+                let body = Shape::Cylinder {
+                    radius: 22.0,
+                    half_height: 34.0,
+                };
+                let floor_z_probe = f64::from(sw[2]) - 18.0;
+                for step_i in 0..24 {
+                    let rad = (f64::from(step_i) * 15.0).to_radians();
+                    let dx = cos_f64(rad);
+                    let dy = sin_f64(rad);
+                    for dist in [105.0f64, 130.0f64, 85.0f64] {
+                        let cand = [
+                            target[0] + dx * dist,
+                            target[1] + dy * dist,
+                            floor_z_probe + self.standing_params.shape.half_height(),
+                        ];
+                        if !cand.iter().all(|v| v.is_finite()) {
+                            continue;
+                        }
+                        let body_tr = self.world.trace(&body, cand, target);
+                        if body_tr.start_solid || body_tr.fraction < 0.70 {
+                            continue;
+                        }
+                        let eye = [
+                            cand[0],
+                            cand[1],
+                            cand[2] - self.standing_params.shape.half_height()
+                                + f64::from(self.mover.base_eye_height()),
+                        ];
+                        // Check center + left/right frustum shoulders so no adjacent wall clips into the view.
+                        let right_x = -dy;
+                        let right_y = dx;
+                        let c_tr = self.world.trace(&ray, eye, target);
+                        let l_eye = [eye[0] - right_x * 34.0, eye[1] - right_y * 34.0, eye[2]];
+                        let r_eye = [eye[0] + right_x * 34.0, eye[1] + right_y * 34.0, eye[2]];
+                        let l_tr = self.world.trace(&ray, l_eye, target);
+                        let r_tr = self.world.trace(&ray, r_eye, target);
+                        let l_side = self.world.trace(&ray, eye, l_eye);
+                        let r_side = self.world.trace(&ray, eye, r_eye);
+                        if !c_tr.start_solid
+                            && c_tr.fraction >= 0.96
+                            && !l_tr.start_solid
+                            && l_tr.fraction >= 0.92
+                            && !r_tr.start_solid
+                            && r_tr.fraction >= 0.92
+                            && !l_side.start_solid
+                            && l_side.fraction >= 0.98
+                            && !r_side.start_solid
+                            && r_side.fraction >= 0.98
+                        {
+                            // Prefer the vantage with the deepest unobstructed clearance behind the camera.
+                            let back = [eye[0] + dx * 90.0, eye[1] + dy * 90.0, eye[2]];
+                            let back_tr = self.world.trace(&ray, eye, back);
+                            let score = back_tr.fraction * 100.0 + body_tr.fraction * 40.0
+                                - (dist - 105.0).abs() * 0.25;
+                            if best_stand.is_none_or(|(_, s)| score > s) {
+                                best_stand = Some((cand, score));
+                            }
                         }
                     }
                 }
-                let stand = best_stand.unwrap_or([
+                let stand = best_stand.map(|(c, _)| c).unwrap_or([
                     target[0] - 115.0,
                     target[1] - 40.0,
                     f64::from(sw[2]) + self.standing_params.shape.half_height() - 28.0,
@@ -5337,10 +5788,14 @@ impl PlayWorld {
                     self.mover.physics = Physics::Walking;
                     self.mover.lift_out_of_solid(&self.world);
                     let eye = self.mover.eye();
+                    // Aim `+34 uu` above the power-switch anchor Z (`UNVERIFIED` host capture
+                    // framing offset) so the wall-mounted glowing `GenericButton` sits cleanly
+                    // near center-frame while preserving the 3-ray frustum clearance check above.
+                    let look_target_z = f64::from(sw[2]) + 34.0;
                     let dir = [
                         (target[0] - eye[0]) as f32,
                         (target[1] - eye[1]) as f32,
-                        (target[2] - eye[2]) as f32,
+                        (look_target_z - eye[2]) as f32,
                     ];
                     let look = frame::direction_to_rotator(dir);
                     let pitch = frame::normalize_axis(look.pitch).clamp(
@@ -6018,6 +6473,7 @@ impl PlayWorld {
     fn sync_loadout_mutation(&mut self, frame_arms_action: &mut Option<ArmsAction>) {
         self.loadout_revision = self.loadout_revision.saturating_add(1);
         self.weapon_feel.kick_equip();
+        self.viewmodel_sway.reset();
         self.crosshair_bloom = 0.0;
         if let Some(slot) = self.loadout.as_ref().and_then(PlayLoadout::active_slot) {
             let fam = slot.weapon_type;
@@ -6187,6 +6643,10 @@ impl PlayWorld {
             .combatants()
             .iter()
             .any(|c| c.alive && c.hostile)
+            || self
+                .early_campaign
+                .as_ref()
+                .is_some_and(|ec| ec.has_live_hostile_within(self.mover.location, 2_200.0))
         {
             ZoneMusicTrack::Combat
         } else {
@@ -6767,6 +7227,7 @@ impl PlayWorld {
             self.sync_loadout_mutation(frame_arms_action);
         } else if outcome.active_slot_changed {
             self.weapon_feel.kick_equip();
+            self.viewmodel_sway.reset();
             self.crosshair_bloom = 0.0;
             if let Some(slot) = self.loadout.as_ref().and_then(PlayLoadout::active_slot) {
                 self.gun = slot.gun.clone();
@@ -6878,8 +7339,34 @@ impl PlayWorld {
         } else {
             self.turn
         };
-        let pitch = self.mover.view.pitch.saturating_add(turn_pitch).clamp(min_pitch, max_pitch);
-        let yaw = frame::normalize_axis(self.mover.view.yaw.wrapping_add(turn_yaw));
+        // Apply BL2 `ow_combat::firing::Kick` (`WeaponFeel.view_kick`) purely as a view offset so
+        // `mover.view` never permanently shifts and returns cleanly to original aim
+        // (`WEAPON_PROJECTILES.md` section 10, confirmed live).
+        let view_kick = self.weapon_feel.view_kick();
+        let kick_pitch_ru = if view_kick.current_pitch.is_finite() {
+            trunc_i32_f64(view_kick.current_pitch.clamp(-16_384.0, 16_384.0).round())
+        } else {
+            0
+        };
+        let kick_yaw_ru = if view_kick.current_yaw.is_finite() {
+            trunc_i32_f64(view_kick.current_yaw.clamp(-16_384.0, 16_384.0).round())
+        } else {
+            0
+        };
+        let pitch = self
+            .mover
+            .view
+            .pitch
+            .saturating_add(turn_pitch)
+            .saturating_add(kick_pitch_ru)
+            .clamp(min_pitch, max_pitch);
+        let yaw = frame::normalize_axis(
+            self.mover
+                .view
+                .yaw
+                .wrapping_add(turn_yaw)
+                .wrapping_add(kick_yaw_ru),
+        );
 
         // Apply progressive FFYL knock-down eye drop + Dutch roll and 3rd-person Bleed-Out death
         // camera pull-back/orbit (Wave 2, AI-assisted (Antigravity / Gemini 4 Neon); UNVERIFIED).
@@ -7112,6 +7599,8 @@ impl Simulation for PlayWorld {
         let mut frame_world_audio_cues: Vec<WorldAudioCue> = Vec::new();
         let mut frame_loot_updates: Vec<LootTransformUpdate> = Vec::new();
         let mut frame_status_menu_actions: Vec<StatusMenuAction> = Vec::new();
+        let mut ec_accum = EarlyCampaignFrameAccum::default();
+        let mut early_campaign_dirty_after_step = false;
         while self.accumulator >= dt && taken < MAX_STEPS_PER_FRAME && !self.finished() {
             let Some((segment, mut input)) = self.next_input() else { break };
             // Segments the cursor passed without a tick end where the previous one did.
@@ -8122,6 +8611,7 @@ impl Simulation for PlayWorld {
                 };
                 if switched {
                     self.weapon_feel.kick_equip();
+                    self.viewmodel_sway.reset();
                     self.crosshair_bloom = 0.0;
                     self.projectile_pattern_index = 0;
                     if let Some(slot) = self.loadout.as_ref().and_then(PlayLoadout::active_slot) {
@@ -8168,6 +8658,13 @@ impl Simulation for PlayWorld {
             }
             self.ads_state.set_aiming(self.ads_held);
             self.ads_state.step(DEFAULT_STEP_SECONDS);
+            let bl2_fov_deg = self.ads_state.bl2_fov_angle_deg();
+            let bl2_default_fov_deg = f64::from(crate::weapon::BL2_GLOBAL_DEFAULT_FOV_DEG);
+            let ads_zoom_effect = f64::from(self.ads_state.zoom_effect());
+            self.weapon_feel.set_fov_deg(bl2_fov_deg, bl2_default_fov_deg);
+            self.weapon_feel.set_zoom_effect(ads_zoom_effect);
+            self.gun.set_fov_deg(bl2_fov_deg, bl2_default_fov_deg);
+            self.gun.set_zoom_effect(ads_zoom_effect);
             self.sync_fleet_move_speed();
 
             let grenade_pressed =
@@ -8669,9 +9166,21 @@ impl Simulation for PlayWorld {
             }
             self.sync_fleet_move_speed();
 
+            // Step opening-campaign story state machine BEFORE generic world/range combat on each
+            // fixed tick so boss-intro cinematic freeze-frames (`boss_intro_card.is_some()` or
+            // `freeze_frame_alpha > 0.5`) gate ALL hostiles and incoming projectiles starting on
+            // the exact trigger tick (lanes STORY-C3 / L5-G1; UNVERIFIED host stand-in).
+            self.step_early_campaign_slice(
+                DEFAULT_STEP_SECONDS,
+                &mut ec_accum,
+                &mut frame_arms_action,
+                &mut starter_pistol_granted_this_step,
+            );
+            early_campaign_dirty_after_step = false;
+
             // Step open-world `WorldEncounterDirector` enemies & incoming melee/projectile combat
-            // (lane PHASE-BC-LIVE-WIRE, AI-assisted (Antigravity / Gemini 4 Neon); UNVERIFIED).
-            if self.world_encounters.is_some() {
+            // (lane PHASE-BC-LIVE-WIRE / L5-G1, AI-assisted (Antigravity / Gemini 4 Neon); UNVERIFIED).
+            if self.world_encounters.is_some() && !self.is_boss_intro_freeze_active() {
                 self.step_world_encounters_and_enemy_projectiles(
                     DEFAULT_STEP_SECONDS,
                     &mut frame_projectile_visuals,
@@ -8679,12 +9188,13 @@ impl Simulation for PlayWorld {
                 self.sync_world_encounters_snapshots_and_registry();
             }
 
-            // Step hostile Sanctuary range combatants and route attacks into HostPlayDownRuntime (lane SL3; UNVERIFIED).
-            if !self.sanctuary_range.combatants().is_empty() {
+            // Step hostile Sanctuary range combatants and route attacks into HostPlayDownRuntime (lane SL3 / L5-G1; UNVERIFIED).
+            if !self.sanctuary_range.combatants().is_empty() && !self.is_boss_intro_freeze_active() {
                 let player_alive_for_range = self.host_down.phase() == DownPhase::Alive
                     && !self.is_player_downed_by_vm()
                     && !self.is_in_respawn_cinematic()
-                    && !self.is_player_cloaked();
+                    && !self.is_player_cloaked()
+                    && !self.is_boss_intro_freeze_active();
                 let attacks = self.sanctuary_range.step(
                     DEFAULT_STEP_SECONDS,
                     self.mover.location,
@@ -8704,6 +9214,9 @@ impl Simulation for PlayWorld {
                     }
                 }
                 for atk in attacks {
+                    if self.is_boss_intro_freeze_active() {
+                        break;
+                    }
                     let prev_shield = self.host_shield;
                     let hp_before = self.host_health;
                     let attacker_pos = self
@@ -8717,6 +9230,16 @@ impl Simulation for PlayWorld {
                         &mut self.host_shield,
                         &mut self.host_health,
                         self.host_max_health,
+                    );
+                    combat::trace_incoming_combat_damage(
+                        f64::from(self.sim_time_sec),
+                        "sanctuary_range",
+                        &atk.source_id,
+                        atk.damage,
+                        self.host_health,
+                        self.host_max_health,
+                        self.host_shield,
+                        ev.entered_ffyl,
                     );
                     self.host_shield_delay_timer = self.host_shield_recharge_delay;
                     self.on_player_shield_damaged(prev_shield);
@@ -8851,7 +9374,29 @@ impl Simulation for PlayWorld {
                 let speed = sqrt_f64(vx * vx + vy * vy) as f32;
                 let grounded = self.mover.physics == Physics::Walking;
                 self.weapon_feel.step(DEFAULT_STEP_SECONDS, speed, grounded, self.ads_held);
+                let (dyaw_rad, dpitch_rad) = match self.prev_sway_view {
+                    Some(prev) => {
+                        let ru_to_rad = std::f64::consts::TAU / 65536.0;
+                        let dy = f64::from(frame::normalize_axis(
+                            self.mover.view.yaw.wrapping_sub(prev.yaw),
+                        )) * ru_to_rad;
+                        let dp = f64::from(frame::normalize_axis(
+                            self.mover.view.pitch.wrapping_sub(prev.pitch),
+                        )) * ru_to_rad;
+                        (dy as f32, dp as f32)
+                    }
+                    None => (0.0, 0.0),
+                };
+                self.prev_sway_view = Some(self.mover.view);
+                self.viewmodel_sway.step(
+                    DEFAULT_STEP_SECONDS,
+                    dyaw_rad,
+                    dpitch_rad,
+                    self.ads_state.zoom_effect(),
+                );
                 self.crosshair_bloom = (self.crosshair_bloom - 2.8 * DEFAULT_STEP_SECONDS).max(0.0);
+            } else {
+                self.prev_sway_view = Some(self.mover.view);
             }
 
             // Step interactive Sanctuary loot, Marcus, vendors, and doors AFTER `GameplayWorld` with strict `E` priority:
@@ -9016,6 +9561,9 @@ impl Simulation for PlayWorld {
                                 }
                                 interact_consumed = true;
                             } else if let Some(collected) = self.loot.collect_aimed_pickup() {
+                                if Some(collected.id) == self.cabinet_perched_pistol_id {
+                                    self.cabinet_perched_pistol_id = None;
+                                }
                                 frame_world_audio_cues.push(collected.audio_cue);
                                 match aimed_flavor {
                                     Some(StaticPickupFlavor::GrenadePickup) => {
@@ -9151,6 +9699,7 @@ impl Simulation for PlayWorld {
                         )
                     {
                         interact_consumed = true;
+                        early_campaign_dirty_after_step = true;
                     }
 
                     // Priority #8a/#8b: WD2 interactive loot containers & legacy scene loot containers.
@@ -9187,6 +9736,38 @@ impl Simulation for PlayWorld {
                         frame_loot_updates.push(u);
                     }
                 }
+                // Settled walk-over auto-pickup for Cash, Eridium, Ammo, Grenades, and Health vials
+                // (never weapons or equippable gear; UNVERIFIED host radius/settle).
+                let player_feet = [
+                    self.mover.location[0] as f32,
+                    self.mover.location[1] as f32,
+                    (self.mover.location[2] - self.mover.params.shape.half_height()) as f32,
+                ];
+                let player_hp = self.host_health;
+                let player_max_hp = self.host_max_health;
+                let grenade_count = self.grenade_count;
+                let grenade_max = self.grenade_max;
+                let ammo_needs_refill = self
+                    .ammo_reserves
+                    .iter()
+                    .zip(&self.ammo_caps)
+                    .any(|(r, c)| r < c);
+                let auto_collected = self.loot.collect_auto_pickups(
+                    player_feet,
+                    crate::loot::AUTO_PICKUP_RADIUS_UU,
+                    |pickup| match &pickup.kind {
+                        LootPickupKind::Cash { .. } => true,
+                        LootPickupKind::Health { .. } => player_hp + 0.5 < player_max_hp,
+                        LootPickupKind::Ammo { .. } => {
+                            ammo_needs_refill || grenade_count < grenade_max
+                        }
+                        LootPickupKind::Weapon { .. } | LootPickupKind::Gear { .. } => false,
+                    },
+                );
+                for collected in auto_collected {
+                    frame_world_audio_cues.push(collected.audio_cue);
+                    self.apply_collected_pickup(collected, &mut frame_arms_action);
+                }
             }
             if !self.doors.is_empty() {
                 let updates = self.doors.step(
@@ -9215,57 +9796,76 @@ impl Simulation for PlayWorld {
                 self.report_segments_before(segment.saturating_add(1));
             }
         }
-        // Step opening-campaign story state machine during live gameplay ONLY (never during
-        // Front-End `Menumap` or Pause; lane STORY-C3, AI-assisted (Antigravity / Gemini 4 Neon);
-        // UNVERIFIED host stand-in).
-        let mut world_discovery: Option<WorldDiscoveryHudState> = None;
-        let mut echo_caller: Option<EchoCallerHudState> = None;
-        let mut mission_fanfare: Option<MissionFanfareHudState> = None;
-        let mut hud_bootup: Option<HudBootupHudState> = None;
-        let mut boss_intro_card: Option<BossIntroCardView> = None;
+        // Refresh opening-campaign story presentation on sub-tick (`taken == 0`) frames or when
+        // an in-tick `[E]` interaction mutated story state after the tick's `step_early_campaign_slice`,
+        // then emit the final frame's story actor poses, pistol cabinet animation, and button bulbs
+        // (lanes STORY-C3 / L5-G1; UNVERIFIED host stand-in).
         let mut story_actors: Vec<StoryActorDrawInstance> = Vec::new();
-        let mut story_dialog_requests: Vec<DialogLineRequest> = Vec::new();
-        let mut story_world_sfx_events: Vec<crate::early_campaign::StoryWorldSfxEvent> = Vec::new();
-        let mut early_campaign_mission_tracker: Option<MissionTrackerState> = None;
-        let mut early_campaign_interact_prompt: Option<String> = None;
-
         if !self.front_end_menu.open
             && !self.pause_menu.open
             && !is_front_end_menu_map(&self.map_label)
         {
-            self.ensure_early_campaign_initialized();
+            if !ec_accum.stepped || early_campaign_dirty_after_step {
+                self.step_early_campaign_slice(
+                    0.0,
+                    &mut ec_accum,
+                    &mut frame_arms_action,
+                    &mut starter_pistol_granted_this_step,
+                );
+            }
             if self.early_campaign.is_some() {
-                // Step by the exact fixed physics ticks taken this frame (never falling back to
-                // `real_dt` on `taken == 0` sub-tick frames, which would double-count time at
-                // 120-240 Hz and accelerate hostile combat cooldowns/locomotion).
-                let ec_dt = (taken as f32) * DEFAULT_STEP_SECONDS;
-                let half_h = self.player_capsule_half_height();
-                let player_feet = [
-                    self.mover.location[0] as f32,
-                    self.mover.location[1] as f32,
-                    (self.mover.location[2] - half_h) as f32,
-                ];
-                let player_yaw_rad =
-                    (f64::from(self.mover.view.yaw) * std::f64::consts::TAU / 65536.0) as f32;
-                let mut frame_out = self
-                    .early_campaign
-                    .as_mut()
-                    .expect("early_campaign checked above")
-                    .step(ec_dt, player_feet, player_yaw_rad, &mut self.doors);
-                if let Some(ec) = self.early_campaign.as_ref() {
-                    self.saved_campaign_state = Some(ec.save_state().clone());
-                }
-                if frame_out.grant_starter_pistol && !starter_pistol_granted_this_step {
-                    self.ensure_starter_pistol_equipped(&mut frame_arms_action);
-                }
                 // Animate Chapter 1's 3D pistol cabinet doors (`MedicalCabinetDoorL_03` /
                 // `MedicalCabinetDoorR_03`) smoothly open once looted and disable their closed
                 // door collision brushes once swung clear.
-                let cab_open = if frame_out.pistol_cabinet_open_frac.is_finite() {
-                    frame_out.pistol_cabinet_open_frac.clamp(0.0, 1.0)
+                let raw_cab = ec_accum.pistol_cabinet_open_frac.unwrap_or(0.0);
+                let cab_open = if raw_cab.is_finite() {
+                    raw_cab.clamp(0.0, 1.0)
                 } else {
                     0.0
                 };
+                self.sync_cabinet_perched_pistol(cab_open);
+                if !self.generic_button_slots.is_empty() {
+                    let is_green = self
+                        .early_campaign
+                        .as_ref()
+                        .is_some_and(|ec| {
+                            ec.save_state()
+                                .has_story_flag(crate::early_campaign::FLAG_GLACIAL_GATE_UNLOCKED)
+                        });
+                    if self.last_generic_button_green != Some(is_green) {
+                        self.last_generic_button_green = Some(is_green);
+                        let hidden_mat = [
+                            [0.0, 0.0, 0.0, 0.0],
+                            [0.0, 0.0, 0.0, 0.0],
+                            [0.0, 0.0, 0.0, 0.0],
+                            [0.0, 0.0, 0.0, 1.0],
+                        ];
+                        for slot in &self.generic_button_slots {
+                            let (red_mat, green_mat) = if is_green {
+                                (hidden_mat, slot.green_rest_affine.to_engine().cols)
+                            } else {
+                                (slot.red_rest_affine.to_engine().cols, hidden_mat)
+                            };
+                            for (key, world_matrix) in
+                                [(slot.red_key, red_mat), (slot.green_key, green_mat)]
+                            {
+                                let upd = DoorTransformUpdate {
+                                    key,
+                                    world_matrix,
+                                    collision_source: None,
+                                    collision_enabled: false,
+                                };
+                                if let Some(prev) =
+                                    frame_door_updates.iter_mut().find(|p| p.key == upd.key)
+                                {
+                                    *prev = upd;
+                                } else {
+                                    frame_door_updates.push(upd);
+                                }
+                            }
+                        }
+                    }
+                }
                 if !self.cabinet_door_slots.is_empty()
                     && (cab_open - self.last_cabinet_open_frac).abs() > 1e-4
                 {
@@ -9304,61 +9904,8 @@ impl Simulation for PlayWorld {
                         }
                     }
                 }
-                if !frame_out.hostile_attacks.is_empty() {
-                    self.apply_early_campaign_hostile_attacks(&frame_out.hostile_attacks);
-                }
-                if let Some(fanfare) = frame_out.mission_fanfare.as_ref()
-                    && fanfare.sequence_id > self.last_early_campaign_fanfare_seq
-                {
-                    self.last_early_campaign_fanfare_seq = fanfare.sequence_id;
-                    let cue = match fanfare.kind {
-                        MissionFanfareKind::Completed => PlayAudioCue::MissionComplete,
-                        _ => PlayAudioCue::MissionObjective,
-                    };
-                    self.push_audio_cue(cue);
-                }
-                if !self.quit_requested
-                    && let Some(target) = frame_out.pending_level_travel.take()
-                {
-                    self.trigger_early_campaign_level_travel(target);
-                }
-                world_discovery = frame_out.world_discovery;
-                echo_caller = frame_out.echo_caller;
-                mission_fanfare = frame_out.mission_fanfare;
-                hud_bootup = frame_out.hud_bootup;
-                boss_intro_card = frame_out.boss_intro_card;
-                early_campaign_mission_tracker = frame_out.mission_tracker;
-                early_campaign_interact_prompt = frame_out.interact_prompt;
-                story_dialog_requests = frame_out.dialog_requests;
-                for dialog in &story_dialog_requests {
-                    let trimmed = dialog.subtitle_text.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    let reading_dur = ((trimmed.chars().count() as f32) / 18.0).clamp(3.2, 8.5);
-                    let base_dur = if dialog.fallback_duration_sec.is_finite() {
-                        dialog.fallback_duration_sec.clamp(3.0, 12.0)
-                    } else {
-                        Self::DIALOG_SUBTITLE_DURATION_SEC
-                    };
-                    let dur = base_dur.max(reading_dur);
-                    if self.dialog_subtitle.is_none() {
-                        self.set_dialog_subtitle(&dialog.speaker, trimmed, dur);
-                    } else {
-                        const MAX_QUEUED_SUBTITLES: usize = 8;
-                        while self.dialog_subtitle_queue.len() >= MAX_QUEUED_SUBTITLES {
-                            self.dialog_subtitle_queue.pop_front();
-                        }
-                        self.dialog_subtitle_queue.push_back((
-                            dialog.speaker.clone(),
-                            trimmed.to_string(),
-                            dur,
-                        ));
-                    }
-                }
-                story_world_sfx_events = frame_out.world_sfx_events;
-                story_actors.reserve(frame_out.actors.len());
-                for pose in &frame_out.actors {
+                story_actors.reserve(self.last_early_campaign_actors.len());
+                for pose in &self.last_early_campaign_actors {
                     let snapped_z = self.snap_story_actor_feet_z(pose.feet_pos_uu);
                     let mut inst = StoryActorDrawInstance::new(
                         pose.id.clone(),
@@ -9378,9 +9925,19 @@ impl Simulation for PlayWorld {
                     }
                     story_actors.push(inst);
                 }
-                self.last_early_campaign_actors = frame_out.actors;
             }
+        } else if is_front_end_menu_map(&self.map_label) {
+            self.boss_intro_freeze_active = false;
         }
+        let world_discovery = ec_accum.world_discovery;
+        let echo_caller = ec_accum.echo_caller;
+        let mission_fanfare = ec_accum.mission_fanfare;
+        let hud_bootup = ec_accum.hud_bootup;
+        let boss_intro_card = ec_accum.boss_intro_card;
+        let story_dialog_requests = ec_accum.story_dialog_requests;
+        let mut story_world_sfx_events = ec_accum.story_world_sfx_events;
+        let early_campaign_mission_tracker = ec_accum.mission_tracker;
+        let early_campaign_interact_prompt = ec_accum.interact_prompt;
 
         let finished = self.finished();
         if finished {
@@ -9822,12 +10379,14 @@ impl Simulation for PlayWorld {
             || self.is_in_respawn_cinematic();
         let (mut target_enemy_hud, mut boss_enemy_hud, enemy_health_bars) =
             self.select_enemy_hud_bars(view, modal_active);
-        if !modal_active && (target_enemy_hud.is_none() || boss_enemy_hud.is_none()) {
+        if !modal_active && self.early_campaign.is_some() {
+            // Story-owned boss and targeted story enemies take precedence over generic bars so a
+            // phantom generic boss bar can never mask the live story fight (lane L5-G1).
             let (ec_target, ec_boss) = self.select_early_campaign_enemy_hud_bars(view);
-            if target_enemy_hud.is_none() {
+            if ec_target.is_some() {
                 target_enemy_hud = ec_target;
             }
-            if boss_enemy_hud.is_none() {
+            if ec_boss.is_some() {
                 boss_enemy_hud = ec_boss;
             }
         }
@@ -9937,10 +10496,19 @@ impl Simulation for PlayWorld {
                 ammo_ratio: active_ammo_ratio,
             }
         });
+        let hud_booted = self
+            .early_campaign
+            .as_ref()
+            .map_or(true, |ec| ec.is_hud_booted());
         let hide_viewmodel_for_scope = self.front_end_menu.open
             || self.vehicles.is_driving()
+            || boss_intro_card.is_some()
             || (!modal_active && self.ads_state.should_hide_viewmodel());
-        let hide_hip_crosshair = !modal_active && self.ads_state.should_hide_hip_crosshair();
+        let hide_hip_crosshair = !modal_active
+            && (self.ads_state.should_hide_hip_crosshair()
+                || self.is_unarmed()
+                || boss_intro_card.is_some()
+                || !hud_booted);
         let grenade_counts = Some((self.grenade_count, self.grenade_max));
         if finished
             && self.entered_live_play
@@ -10056,6 +10624,11 @@ impl Simulation for PlayWorld {
                 .map(PlayLoadout::active_index),
             weapon_feel_offset: if self.loadout.as_ref().is_some_and(|lo| !lo.is_empty()) {
                 let (mut pos, mut rot) = self.weapon_feel.local_offset();
+                let (sway_pos, sway_rot) = self.viewmodel_sway.local_offset();
+                for i in 0..3 {
+                    pos[i] += sway_pos[i];
+                    rot[i] += sway_rot[i];
+                }
                 if self.sprint_blend > 1e-4 && self.ads_state.blend <= 0.1 {
                     let sb = self.sprint_blend;
                     pos[1] += 2.2 * sb;
@@ -10133,6 +10706,7 @@ impl Simulation for PlayWorld {
             story_dialog_requests,
             story_world_sfx_events,
             player_sprinting: self.sprint_blend > 0.25,
+            hud_booted,
         })
     }
 }
@@ -12154,5 +12728,313 @@ mod ui_parity_a_enemy_gating_tests {
                 .any(|e| e.event_name == "Ak_Play_Obj_BullyMong_Pile_Open"),
             "smashing pile must emit Ak_Play_Obj_BullyMong_Pile_Open"
         );
+    }
+
+    #[test]
+    fn weapon_fire_triggers_damped_camera_recoil_that_recovers_to_zero_without_mutating_mover_view() {
+        let mut ws = WeaponStats::new(20.0, 0.25, Some(1.0), Some(4500.0));
+        ws.clip_size = Some(12);
+        ws.initial_clip = Some(12);
+        ws.initial_total_ammo = Some(120);
+        ws.reload_time = Some(1.2);
+        let slot = LoadoutSlot::new(
+            "Synthetic Repeater",
+            "Dahl",
+            WeaponFamily::Pistol,
+            "Common",
+            1,
+            ws,
+            crate::loadout::GestaltParts::default(),
+        );
+        let initial_rot = Rotator::new(120, 4096, 0);
+        let mut sim = PlayWorld::new(
+            open_floor_world(),
+            Mover::spawn(MovementParams::maya(), [0.0, 0.0, 44.0], initial_rot),
+            None,
+            Rc::new(RefCell::new(PlayStats::default())),
+        )
+        .with_loadout(PlayLoadout::new(vec![slot]));
+
+        let dt = Duration::from_secs_f64(f64::from(DEFAULT_STEP_SECONDS));
+        assert_eq!(sim.camera_recoil_rad(), (0.0, 0.0));
+
+        // Shot 1 (hip-fire): triggers positive upward pitch kick and positive first-shot yaw micro-kick
+        // on Snapshot::view without mutating mover.view.
+        let s_fire1 = sim
+            .step(&[HostCommand::Play(PlayInput { fire: true, ..PlayInput::default() })], dt)
+            .expect("shot 1");
+        let (p1, y1) = sim.camera_recoil_rad();
+        assert!(p1 > 0.005, "pistol shot must apply upward pitch kick, got {p1}");
+        assert!(y1 > 0.0, "first shot must apply deterministic +yaw micro-kick, got {y1}");
+        assert_eq!(sim.mover.view, initial_rot, "camera recoil must never mutate mover.view");
+        let v1 = s_fire1.view.expect("view pose");
+        assert!(
+            v1.rotation.pitch > initial_rot.pitch,
+            "Snapshot view pitch ({}) must kick above mover.view.pitch ({})",
+            v1.rotation.pitch,
+            initial_rot.pitch
+        );
+
+        // Idle frames smoothly decay recoil pitch and yaw back to exact zero (~0.7 s at 14/s).
+        let mut last_snap = s_fire1;
+        for _ in 0..50 {
+            last_snap = sim
+                .step(&[HostCommand::Play(PlayInput::default())], dt)
+                .expect("recover step");
+        }
+        assert_eq!(sim.camera_recoil_rad(), (0.0, 0.0), "recoil must smoothly recover to zero");
+        assert_eq!(
+            last_snap.view.expect("recovered view").rotation,
+            initial_rot,
+            "recovered Snapshot view must match mover.view exactly"
+        );
+
+        // Shot 2: deterministic alternating horizontal yaw micro-kick flips sign (-yaw).
+        let _ = sim
+            .step(&[HostCommand::Play(PlayInput { fire: true, ..PlayInput::default() })], dt)
+            .expect("shot 2");
+        let (p2, y2) = sim.camera_recoil_rad();
+        assert!(p2 > 0.005);
+        assert!(y2 < 0.0, "second shot must alternate to -yaw micro-kick, got {y2}");
+        assert_eq!(sim.mover.view, initial_rot);
+
+        // Recover, engage ADS until blended in, then fire -> ADS recoil multiplier scales kick down.
+        for _ in 0..50 {
+            let _ = sim
+                .step(
+                    &[
+                        HostCommand::Play(PlayInput::default()),
+                        HostCommand::PlayActions(PlayActions {
+                            ads_held: Some(true),
+                            ..PlayActions::default()
+                        }),
+                    ],
+                    dt,
+                )
+                .expect("ads settle");
+        }
+        assert!(sim.ads_state.recoil_multiplier() < 1.0);
+        let _ = sim
+            .step(
+                &[
+                    HostCommand::Play(PlayInput { fire: true, ..PlayInput::default() }),
+                    HostCommand::PlayActions(PlayActions {
+                        ads_held: Some(true),
+                        ..PlayActions::default()
+                    }),
+                ],
+                dt,
+            )
+            .expect("ads shot");
+        let (p_ads, _) = sim.camera_recoil_rad();
+        assert!(
+            p_ads > 0.0 && p_ads < p1,
+            "ADS pitch kick ({p_ads}) must be strictly smaller than hip pitch kick ({p1})"
+        );
+    }
+
+    #[test]
+    fn cabinet_perched_starter_pistol_and_snapshot_waypoint_world_uu_lifecycle() {
+        use crate::early_campaign::{
+            CookedChapter1Anchors, FLAG_GOT_FIRST_GUN, STARTER_PISTOL_BALANCE_PATH,
+        };
+        use crate::loadout::{CampaignStartProfile, GestaltParts};
+
+        let mut starter_stats = WeaponStats::new(15.0, 0.20, Some(1.0), Some(5000.0));
+        starter_stats.clip_size = Some(12);
+        starter_stats.initial_clip = Some(12);
+        starter_stats.reload_time = Some(1.5);
+        let mut pre_rolled = LoadoutSlot::new(
+            "Basic Repeater",
+            "Dahl",
+            WeaponFamily::Pistol,
+            "Common",
+            1,
+            starter_stats,
+            GestaltParts::default(),
+        );
+        pre_rolled.balance_path = Some(STARTER_PISTOL_BALANCE_PATH.to_string());
+
+        let syn_cab = [420.0_f32, 0.0, 20.0];
+        let syn_sock_pos = [432.5_f32, 11.25, 68.5];
+        let syn_sock_rot = Rotator::new(4096, -2048, 0);
+        let anchors = CookedChapter1Anchors {
+            claptrap_hub: Some([480.0, 80.0, 0.0]),
+            pistol_cabinet: Some(syn_cab),
+            power_switch: Some([620.0, -120.0, 44.0]),
+            knuckle_dragger: Some([1400.0, 40.0, 0.0]),
+            ..CookedChapter1Anchors::default()
+        };
+        let profile = CampaignStartProfile::for_map("Glacial_P");
+        let mut sim = PlayWorld::new(
+            open_floor_world(),
+            Mover::spawn(MovementParams::maya(), [0.0, 0.0, 78.0], Rotator::new(0, 0, 0)),
+            None,
+            Rc::new(RefCell::new(PlayStats::default())),
+        )
+        .with_map_name("Glacial_P")
+        .with_loadout(PlayLoadout::new(Vec::new()))
+        .with_starter_pistol_slot(Some(pre_rolled.clone()))
+        .with_cooked_chapter1_anchors(anchors.clone())
+        .with_cabinet_item1_socket(syn_sock_pos, syn_sock_rot)
+        .with_campaign_start_profile(&profile);
+
+        let dt = Duration::from_secs_f64(f64::from(DEFAULT_STEP_SECONDS));
+        let s0 = sim
+            .step(&[HostCommand::Play(PlayInput::default())], dt)
+            .expect("initial step");
+
+        // 1. Perched 3D starter pistol spawns stationary at the cooked Item1 socket world transform,
+        //    with beam and aim gated while doors remain closed.
+        let pid = sim
+            .cabinet_perched_pistol_id()
+            .expect("perched starter pistol spawned inside cabinet");
+        let perched = sim
+            .loot()
+            .pickups()
+            .iter()
+            .find(|p| p.id == pid)
+            .expect("perched pickup in loot");
+        assert!(perched.perched);
+        assert!(!perched.is_airborne());
+        assert_eq!(perched.position, syn_sock_pos);
+        assert!(perched.suppress_beam);
+        assert!(perched.non_interactive);
+        assert!(s0.loot_beams.is_empty(), "closed cabinet must not leak a vertical loot beam");
+
+        // 2. Waypoint helpers forward early_campaign's active_objective_waypoint() cleanly.
+        let expected_wp = sim
+            .early_campaign()
+            .and_then(|ec| ec.active_objective_waypoint())
+            .map(|(pos, _)| pos);
+        assert!(expected_wp.is_some(), "active Chapter 1 objective must have a waypoint");
+        assert_eq!(sim.active_waypoint_world_uu(), expected_wp);
+        assert_eq!(snapshot_waypoint_world_uu(&s0), expected_wp);
+
+        // 3. Single [E] interact at the pistol cabinet still equips the starter pistol immediately
+        //    and clears the perched cabinet pickup cleanly.
+        sim.mover.location = [f64::from(syn_cab[0]) - 60.0, f64::from(syn_cab[1]), 78.0];
+        sim.mover.view = Rotator::new(0, 0, 0);
+        let s1 = sim
+            .step(
+                &[
+                    HostCommand::Play(PlayInput::default()),
+                    HostCommand::PlayActions(PlayActions {
+                        interact: true,
+                        ..PlayActions::default()
+                    }),
+                ],
+                dt,
+            )
+            .expect("loot cabinet");
+        assert!(!sim.is_unarmed());
+        assert_eq!(s1.active_weapon_slot, Some(0));
+        assert_eq!(s1.arms_action, Some(ArmsAction::Equip));
+        assert!(
+            sim.early_campaign()
+                .unwrap()
+                .save_state()
+                .has_story_flag(FLAG_GOT_FIRST_GUN)
+        );
+        assert_eq!(
+            sim.cabinet_perched_pistol_id(),
+            None,
+            "perched starter pistol must clear once player equips it"
+        );
+        assert!(
+            sim.loot().pickups().iter().all(|p| p.id != pid),
+            "perched pickup must be removed from LootWorldState on equip"
+        );
+
+        // 4. Without a cooked socket table, fallback perches at cabinet anchor + [0, 0, 48].
+        let mut fallback_sim = PlayWorld::new(
+            open_floor_world(),
+            Mover::spawn(MovementParams::maya(), [0.0, 0.0, 78.0], Rotator::new(0, 0, 0)),
+            None,
+            Rc::new(RefCell::new(PlayStats::default())),
+        )
+        .with_map_name("Glacial_P")
+        .with_loadout(PlayLoadout::new(Vec::new()))
+        .with_starter_pistol_slot(Some(pre_rolled))
+        .with_cooked_chapter1_anchors(anchors)
+        .with_campaign_start_profile(&profile);
+        let _ = fallback_sim
+            .step(&[HostCommand::Play(PlayInput::default())], dt)
+            .expect("fallback step");
+        let fb_pid = fallback_sim
+            .cabinet_perched_pistol_id()
+            .expect("fallback perched pistol");
+        let fb_pickup = fallback_sim
+            .loot()
+            .pickups()
+            .iter()
+            .find(|p| p.id == fb_pid)
+            .expect("fallback pickup");
+        assert_eq!(fb_pickup.position, [syn_cab[0], syn_cab[1], syn_cab[2] + 48.0]);
+    }
+
+    #[test]
+    fn playworld_wires_cooked_pistol_kick_and_viewmodel_sway_into_view_and_feel_offset() {
+        let mut ws = WeaponStats::new(15.0, 0.20, Some(1.0), Some(4500.0));
+        ws.clip_size = Some(12);
+        ws.initial_clip = Some(12);
+        ws.initial_total_ammo = Some(120);
+        ws.reload_time = Some(1.4);
+        let slot = LoadoutSlot::new(
+            "Basic Repeater",
+            "Dahl",
+            WeaponFamily::Pistol,
+            "Common",
+            1,
+            ws,
+            crate::loadout::GestaltParts::default(),
+        );
+        let initial_rot = Rotator::new(0, 0, 0);
+        let mut sim = PlayWorld::new(
+            open_floor_world(),
+            Mover::spawn(MovementParams::maya(), [0.0, 0.0, 44.0], initial_rot),
+            None,
+            Rc::new(RefCell::new(PlayStats::default())),
+        )
+        .with_loadout(PlayLoadout::new(vec![slot]));
+
+        let dt = Duration::from_secs_f64(f64::from(DEFAULT_STEP_SECONDS));
+
+        // 1. Verify cooked Pistol KickData on WeaponFeel & Gun, and pure view offset on PlayWorld::view.
+        assert_eq!(*sim.weapon_feel().kick_data(), crate::weapon::COOKED_PISTOL_KICK_DATA);
+        let s_fire = sim
+            .step(&[HostCommand::Play(PlayInput { fire: true, ..PlayInput::default() })], dt)
+            .expect("pistol fire");
+        assert!(sim.weapon_feel().view_kick().current_pitch > 0.0);
+        assert_eq!(sim.mover.view, initial_rot);
+        let fired_view = s_fire.view.expect("view pose");
+        assert!(fired_view.rotation.pitch > initial_rot.pitch);
+
+        // Settle cleanly back to 0 kick & original aim.
+        let mut settled = s_fire;
+        for _ in 0..50 {
+            settled = sim.step(&[HostCommand::Play(PlayInput::default())], dt).expect("settle");
+        }
+        assert_eq!(sim.camera_recoil_rad(), (0.0, 0.0));
+        assert_eq!(settled.view.expect("settled view").rotation, initial_rot);
+
+        // 2. Verify ViewModelSway clamps to 256 ru and drives Snapshot::weapon_feel_offset when turning.
+        assert!(sim.viewmodel_sway().is_at_rest());
+        let turn_snap = sim
+            .step(
+                &[HostCommand::Play(PlayInput {
+                    yaw: 4096,
+                    pitch: 2048,
+                    ..PlayInput::default()
+                })],
+                dt,
+            )
+            .expect("turn step");
+        assert!(!sim.viewmodel_sway().is_at_rest());
+        let (sway_pos, sway_rot) = turn_snap.weapon_feel_offset;
+        assert!(sway_pos[1].abs() > 0.0 || sway_rot[1].abs() > 0.0);
+        let max_lead_rad = crate::viewmodel::VIEW_MODEL_MAX_LEAD_RAD;
+        assert!(sway_rot[0].abs() <= max_lead_rad + 1e-5);
+        assert!(sway_rot[1].abs() <= max_lead_rad + 1e-5);
     }
 }

@@ -15,6 +15,7 @@
 use std::sync::OnceLock;
 
 use ow_core::fmt::fmt_f;
+use ow_assets::story_cast::StoryAnimRole;
 
 use super::*;
 
@@ -34,6 +35,10 @@ fn hud_minimap_state_from_overlay(mm: &MinimapOverlayState) -> HudMinimapState {
             }
             let kind = match blip.kind {
                 MinimapBlipKind::MissionObjective => HudMinimapIconKind::Objective,
+                MinimapBlipKind::Enemy => HudMinimapIconKind::Enemy,
+                MinimapBlipKind::FriendlyNpc | MinimapBlipKind::TurretOrCompanion => {
+                    HudMinimapIconKind::Ally
+                }
                 _ => return None,
             };
             Some(HudMinimapIcon { kind, x, y })
@@ -323,6 +328,9 @@ pub struct PlayDrawer {
     pub(super) report: Rc<RefCell<PlayDrawReport>>,
     /// Maya's first-person arms, drawn over the scene when given (lane H6-SKIN, `crate::anim::arms`).
     pub(super) arms: Option<crate::anim::arms::ArmsLayer>,
+    /// Fixed campaign clock while waking. Resume by delta so a pause cannot
+    /// fast-forward a new action on the first frame back in control.
+    arms_time: Duration,
     /// Assembled 3D Gestalt weapon slots synced with the active loadout slot and rendered into Maya's shared
     /// first-person reverse-Z depth buffer (lane G4, `crate::viewmodel::LoadoutVisuals`).
     pub(super) weapons: Option<LoadoutVisuals>,
@@ -476,6 +484,10 @@ pub struct PlayDrawer {
     pub(super) mission_fanfare: Option<crate::hud_movie::MissionFanfareHudState>,
     /// Native `p1.init` HUD bootup state from `Snapshot::hud_bootup`.
     pub(super) hud_bootup: Option<crate::hud_movie::HudBootupHudState>,
+    /// True once the ECHO HUD has booted (`Snapshot::hud_booted`).
+    pub(super) hud_booted: bool,
+    /// Projected 3D world-space mission waypoint for native `HUD.swf` `"objective clip"`.
+    pub(super) world_waypoint: Option<crate::hud_movie::WorldWaypointHudState>,
     /// Active post-respawn `Reconstruction` cost notice fallback timer when native HUD is absent (Wave 2).
     pub(super) active_respawn_notice: Option<(RespawnCostNotice, f32)>,
     /// Extracted `Startup.upk` Badass Rank / Challenges view cached for `WindowedUiLayer` sync (Wave 2).
@@ -504,6 +516,13 @@ pub struct PlayDrawer {
     pub(super) hud_skill_class: Option<Bl2HudSkillClassOverlay>,
     /// Smoothly interpolated ADS horizontal FOV in degrees (`None` when hip-firing; lane WD-INT / WD1; UNVERIFIED).
     pub(super) effective_fov_deg: Option<f32>,
+    /// Active boss title-card horizontal FOV override (`50° -> 45°` vertical FOV lead-in matching
+    /// `Glacial_Dynamic.upk` `InterpData_1` `Camera2`; `None` outside active boss title-card framing;
+    /// lanes L6-3 / L8-2; UNVERIFIED).
+    pub(super) title_card_fov_deg: Option<f64>,
+    /// Optional live `World` Matinee director camera override (pose, `FOVAngle`, fade, and color scale
+    /// from [`crate::world::matinee::MatineeRuntime::active_director_camera_state`]; lane L8-2; UNVERIFIED).
+    pub(super) matinee_director_camera: Option<crate::world::matinee::DirectorCameraState>,
     /// Live player grenade count `(current, max)` for native `UI_HUD.HUD` (lane WD-INT / WD1; UNVERIFIED).
     pub(super) grenade_counts: Option<(u32, u32)>,
     /// Active full-screen magnifying scope optic overlay state (`None` when hip-firing/iron-sighting; lane WE-INT / WE2).
@@ -582,6 +601,7 @@ impl PlayDrawer {
             ambient_vfx: None,
             vfx_renderer: None,
             vfx_sim_time: Duration::ZERO,
+            arms_time: Duration::ZERO,
             feel_offset: ([0.0; 3], [0.0; 3]),
             loadout_hud: None,
             pawns: None,
@@ -657,6 +677,8 @@ impl PlayDrawer {
             echo_caller: None,
             mission_fanfare: None,
             hud_bootup: None,
+            hud_booted: true,
+            world_waypoint: None,
             active_respawn_notice: None,
             extracted_badass_rank_view: None,
             floating_damage: Vec::new(),
@@ -671,6 +693,8 @@ impl PlayDrawer {
             combat_viewmodel_pose: CombatViewmodelPose::default(),
             hud_skill_class: None,
             effective_fov_deg: None,
+            title_card_fov_deg: None,
+            matinee_director_camera: None,
             grenade_counts: None,
             scope_overlay: None,
             hide_viewmodel_for_scope: false,
@@ -684,6 +708,23 @@ impl PlayDrawer {
             fov_deg: PLAY_DEFAULT_FOV_DEG,
             format: None,
         }
+    }
+
+    /// Sets or clears an active live `World` Matinee director camera override (from
+    /// [`crate::world::matinee::MatineeRuntime::active_director_camera_state`]; lane L8-2; **UNVERIFIED**).
+    pub fn set_matinee_director_camera(
+        &mut self,
+        state: Option<crate::world::matinee::DirectorCameraState>,
+    ) {
+        self.matinee_director_camera = state;
+    }
+
+    /// Returns the shared first-person reverse-Z depth texture view produced by Maya's most recent
+    /// arms/weapon viewmodel pass (`None` when arms are absent or not yet encoded; lane L8-2 handoff).
+    pub fn viewmodel_depth_texture_view(&self) -> Option<&wgpu::TextureView> {
+        self.arms
+            .as_ref()
+            .and_then(crate::anim::arms::ArmsLayer::depth_texture_view)
     }
 
     /// Configures the horizontal world field of view in degrees at 16:9 (`MIN_FOV_DEG..=MAX_FOV_DEG`, default
@@ -824,6 +865,7 @@ impl PlayDrawer {
         self.lighting = next_lighting;
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.set_lighting(next_lighting);
+            renderer.set_sky_time_of_day(sample.sky_time_of_day);
         }
         true
     }
@@ -1501,9 +1543,14 @@ impl PlayDrawer {
     pub(super) fn shoot(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, path: &PathBuf) -> Result<PathBuf, String> {
         let (view, size) = (self.view.ok_or("no view yet")?, self.size.ok_or("no frame yet")?);
         let active_fov_deg = self
-            .effective_fov_deg
+            .title_card_fov_deg
             .filter(|f| f.is_finite())
-            .map_or(self.fov_deg, |f| f64::from(f).clamp(MIN_RENDER_FOV_DEG, MAX_FOV_DEG));
+            .map(|f| f.clamp(MIN_RENDER_FOV_DEG, MAX_FOV_DEG))
+            .unwrap_or_else(|| {
+                self.effective_fov_deg
+                    .filter(|f| f.is_finite())
+                    .map_or(self.fov_deg, |f| f64::from(f).clamp(MIN_RENDER_FOV_DEG, MAX_FOV_DEG))
+            });
         let vp = view_projection_fov_render(&view, size.0, size.1, NEAR, active_fov_deg)
             .ok_or("the view's matrices are not finite")?;
         let _ = self.sync_frame_dynamic_lights(queue, view.eye);
@@ -1519,13 +1566,14 @@ impl PlayDrawer {
             }
         }
         if let Some(updated_slots) = self.pending_loadout_sync.take() {
+            let scene_fmt = renderer.scene_color_format();
             if self.weapons.is_none() && !updated_slots.is_empty() {
                 self.weapons = Some(LoadoutVisuals::new(Vec::new()));
             }
-            if let (Some(weapons), Some(builder), Some(format)) =
-                (&mut self.weapons, &mut self.weapon_builder, self.format)
+            if let (Some(weapons), Some(builder)) =
+                (&mut self.weapons, &mut self.weapon_builder)
             {
-                weapons.sync_slots(&updated_slots, device, queue, format, &mut **builder);
+                weapons.sync_slots(&updated_slots, device, queue, scene_fmt, &mut **builder);
                 if weapons.slot_count() == 0 {
                     if let Some(arms) = &mut self.arms {
                         arms.set_unarmed(true);
@@ -1612,10 +1660,13 @@ impl PlayDrawer {
                     st.weapon_out = false;
                 }
                 let boss_card_active = self.boss_intro_card.is_some();
+                st.hud_booted = self.hud_booted;
+                st.boss_intro_card = self.boss_intro_card.clone();
                 st.world_discovery = (!boss_card_active).then(|| self.world_discovery.clone()).flatten();
                 st.echo_caller = (!boss_card_active).then(|| self.echo_caller.clone()).flatten();
                 st.mission_fanfare = (!boss_card_active).then(|| self.mission_fanfare.clone()).flatten();
                 st.hud_bootup = (!boss_card_active).then_some(self.hud_bootup).flatten();
+                st.world_waypoint = (!boss_card_active).then_some(self.world_waypoint).flatten();
                 st.dialog_subtitle = (!boss_card_active)
                     .then(|| {
                         self.dialog_subtitle
@@ -1707,6 +1758,7 @@ impl PlayDrawer {
             self.inv_presentation.backdrop_for_tab(None, true)
         };
         let hide_viewmodel = self.hide_viewmodel_for_scope
+            || self.boss_intro_card.is_some()
             || front_end_menu.is_some()
             || inventory_ui.is_some()
             || vendor_ui.is_some()
@@ -2053,8 +2105,9 @@ impl PlayDrawer {
             {
                 if bl2_hud_ready {
                     // Rendered natively in `$WillowBody` inside `HUD.swf`; reserve its top band
-                    // (`SUB_BOTTOM_Y - SUB_H = 546.0` on 720p) so `+XP` / level-up banners lift cleanly.
-                    subtitle_top_y = Some(size.1 as f32 * (546.0 / 720.0));
+                    // (`SUB_BOTTOM_Y - SUB_H = 566.0 - 100.0 = 466.0` on 720p; **UNVERIFIED**) so
+                    // `+XP` / level-up banners lift cleanly above wide subtitles.
+                    subtitle_top_y = Some(size.1 as f32 * (466.0 / 720.0));
                 } else {
                     let sub_rects = crate::overlay::rects_dialog_subtitle(size.0, size.1, sub);
                     if let Some(bg) = sub_rects.first() {
@@ -2087,14 +2140,21 @@ impl PlayDrawer {
                 wd3.push_directional_damage(size, &self.directional_damage);
             }
             if !boss_card_active && (!self.xp_popups.is_empty() || self.level_up_banner.is_some()) {
+                let xp_above_y = xp_banner_clearance_top_y(
+                    size.1,
+                    subtitle_top_y,
+                    self.hud_bootup.is_some_and(|b| b.active),
+                );
                 wd3.push_xp_and_level_up_above(
                     size,
                     &self.xp_popups,
                     self.level_up_banner.as_ref(),
-                    subtitle_top_y,
+                    xp_above_y,
                 );
             }
-            if let Some(ref card) = self.boss_intro_card {
+            if !bl2_hud_ready
+                && let Some(ref card) = self.boss_intro_card
+            {
                 wd3.push_boss_intro_card(size, card);
             }
             r.extend(wd3.into_rects());
@@ -2487,6 +2547,97 @@ pub(super) fn strip_center_hip_crosshair_rects(rects: &mut Vec<crate::overlay::R
     });
 }
 
+/// Encodes Maya's first-person arms and attached 3D Gestalt weapon onto `hdr_target`, returning
+/// the shared first-person reverse-Z depth texture view (`arms.depth_texture_view()`) for
+/// viewmodel-aware post-process / comic-ink passes (lane L8-2 handoff for L8-1).
+#[allow(clippy::too_many_arguments)]
+fn encode_viewmodel_pass<'a>(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    enc: &mut wgpu::CommandEncoder,
+    hdr_target: &wgpu::TextureView,
+    size: (u32, u32),
+    view: &ViewPose,
+    lighting: &crate::render::Lighting,
+    feel_offset: ([f32; 3], [f32; 3]),
+    combat_viewmodel_pose: CombatViewmodelPose,
+    hide_viewmodel: bool,
+    arms: &'a mut Option<crate::anim::arms::ArmsLayer>,
+    weapons: &mut Option<LoadoutVisuals>,
+) -> Result<Option<&'a wgpu::TextureView>, String> {
+    if hide_viewmodel {
+        return Ok(None);
+    }
+    let weapon_family = weapons
+        .as_ref()
+        .map(LoadoutVisuals::active_family)
+        .unwrap_or(WeaponFamily::Pistol);
+    if let Some(arms) = arms.as_mut() {
+        let pose = combat_viewmodel_pose.sanitized();
+        let locked_arms_feel = if pose.is_neutral() {
+            feel_offset
+        } else {
+            let (dpos, drot) = crate::viewmodel::ads_rig_camera_offset(weapon_family, pose);
+            let ads_damp = (1.0 - 0.8 * pose.ads_blend).clamp(0.2, 1.0);
+            let clean = |v: f32| if v.is_finite() { v } else { 0.0 };
+            (
+                [
+                    clean(feel_offset.0[0]) * ads_damp + dpos[0],
+                    clean(feel_offset.0[1]) * ads_damp + dpos[1],
+                    clean(feel_offset.0[2]) * ads_damp + dpos[2],
+                ],
+                [
+                    clean(feel_offset.1[0]) * ads_damp + drot[0],
+                    clean(feel_offset.1[1]) * ads_damp + drot[1],
+                    clean(feel_offset.1[2]) * ads_damp + drot[2],
+                ],
+            )
+        };
+        arms.set_feel_offset(locked_arms_feel);
+        arms.encode(device, queue, enc, hdr_target, size, lighting)?;
+    }
+    let arms_unarmed = arms
+        .as_ref()
+        .is_some_and(crate::anim::arms::ArmsLayer::is_unarmed);
+    let vm_depth = arms
+        .as_ref()
+        .and_then(crate::anim::arms::ArmsLayer::depth_texture_view);
+    if !arms_unarmed
+        && let Some(weapons) = weapons.as_mut()
+        && weapons.slot_count() > 0
+    {
+        let bone = arms
+            .as_ref()
+            .and_then(crate::anim::arms::ArmsLayer::weapon_attachment);
+        let native_arms = arms
+            .as_ref()
+            .is_some_and(crate::anim::arms::ArmsLayer::has_native_clips);
+        if bone.is_none() {
+            weapons.set_combat_pose(
+                combat_viewmodel_pose.ads_blend,
+                combat_viewmodel_pose.melee_t,
+                combat_viewmodel_pose.grenade_t,
+            );
+        } else {
+            weapons.set_combat_pose(0.0, 0.0, 0.0);
+        }
+        weapons.encode_with_arms_mode(
+            device,
+            queue,
+            enc,
+            hdr_target,
+            size,
+            view,
+            lighting,
+            bone.as_ref(),
+            native_arms,
+            vm_depth,
+            feel_offset,
+        )?;
+    }
+    Ok(vm_depth)
+}
+
 /// The scene with pawns and glowing 3D VFX drawn inside its reverse-Z pass, followed by Maya's first-person arms and
 /// attached 3D Gestalt weapon sharing Maya's cleared first-person reverse-Z depth buffer (lanes H6-SKIN, H-PAWNS, G4).
 /// When `hide_viewmodel` is true (e.g. Inventory open, Front-End menu, or magnifying scope zoom), first-person arms
@@ -2592,134 +2743,262 @@ pub(super) fn draw_world(
     let draw_podium = podium_maya.ready_to_draw;
     let draw_story_actors = story_actors.has_ready_draws();
     let draw_loot_containers = loot_container_meshes.has_ready_draws();
-    if pawns.is_some()
+    let has_world_extras = pawns.is_some()
         || draw_vfx
         || draw_rerez
         || draw_podium
         || draw_story_actors
-        || draw_loot_containers
-    {
-        let vfx_ref = vfx_renderer.as_ref();
-        let rerez_ref: &RerezMayaRenderer = rerez_maya;
-        let podium_ref: &RerezMayaRenderer = podium_maya;
-        let story_actors_ref: &crate::story_actors::StoryActorLayer = story_actors;
-        let loot_containers_ref: &crate::loot_meshes::LootContainerMeshLayer = loot_container_meshes;
-        renderer.encode_with_backdrop(
+        || draw_loot_containers;
+    let vfx_ref = vfx_renderer.as_ref();
+    let rerez_ref: &RerezMayaRenderer = rerez_maya;
+    let podium_ref: &RerezMayaRenderer = podium_maya;
+    let story_actors_ref: &crate::story_actors::StoryActorLayer = story_actors;
+    let loot_containers_ref: &crate::loot_meshes::LootContainerMeshLayer = loot_container_meshes;
+    let mut vm_err: Option<String> = None;
+    // `hdr_target` is allocated at the post-process scaled resolution (e.g. `0.75x` on integrated GPUs
+    // or `OW_RENDER_SCALE < 1.0`), so `encode_viewmodel_pass` MUST draw arms/weapons and allocate
+    // their shared `Depth32Float` attachment at `vm_size`, not the unscaled swapchain `size`.
+    let vm_size = crate::postprocess::scaled_size(
+        size.0,
+        size.1,
+        renderer.post_process().render_scale(),
+    );
+    let encode_vm = |enc: &mut wgpu::CommandEncoder, hdr_target: &wgpu::TextureView| {
+        // Forward `arms.depth_texture_view()` into L8-1's post-process viewmodel-depth ink pass so
+        // world ink/SSAO never bleed onto the viewmodel and foreground edges render cleanly.
+        match encode_viewmodel_pass(
             device,
             queue,
-            encoder,
-            target,
-            size,
-            vp,
-            view.eye,
-            backdrop,
-            &mut |pass| {
-                if let Some(p) = pawns.as_ref() {
-                    p.draw(pass);
-                }
-                if draw_rerez {
-                    rerez_ref.draw(pass);
-                }
-                if draw_podium {
-                    podium_ref.draw(pass);
-                }
-                if draw_story_actors {
-                    story_actors_ref.draw(pass);
-                }
-                if draw_loot_containers {
-                    loot_containers_ref.draw(pass);
-                }
-                if draw_vfx && let Some(vfx) = vfx_ref {
-                    vfx.draw(pass);
-                }
-            },
-        );
-    } else {
-        renderer.encode_with_backdrop(
-            device,
-            queue,
-            encoder,
-            target,
-            size,
-            vp,
-            view.eye,
-            backdrop,
-            &mut |_| {},
-        );
-    }
-    if !hide_viewmodel {
-        let weapon_family = weapons
-            .as_ref()
-            .map(LoadoutVisuals::active_family)
-            .unwrap_or(WeaponFamily::Pistol);
-        if let Some(arms) = arms.as_mut() {
-            // WE-INT Locked-Rig ADS / Melee / Grenade: compose `ads_rig_camera_offset` into
-            // `ArmsLayer`'s camera-space root offset BEFORE skinning and BEFORE extracting
-            // `R_Weapon_Bone`, while keeping `LoadoutVisuals::combat_pose` neutral whenever an
-            // arms rig drives `R_Weapon_Bone` so Maya's hands AND weapon move rigidly as ONE
-            // locked unit with zero hand detachment.
-            let pose = combat_viewmodel_pose.sanitized();
-            let locked_arms_feel = if pose.is_neutral() {
-                feel_offset
-            } else {
-                let (dpos, drot) = crate::viewmodel::ads_rig_camera_offset(weapon_family, pose);
-                let ads_damp = (1.0 - 0.8 * pose.ads_blend).clamp(0.2, 1.0);
-                let clean = |v: f32| if v.is_finite() { v } else { 0.0 };
-                (
-                    [
-                        clean(feel_offset.0[0]) * ads_damp + dpos[0],
-                        clean(feel_offset.0[1]) * ads_damp + dpos[1],
-                        clean(feel_offset.0[2]) * ads_damp + dpos[2],
-                    ],
-                    [
-                        clean(feel_offset.1[0]) * ads_damp + drot[0],
-                        clean(feel_offset.1[1]) * ads_damp + drot[1],
-                        clean(feel_offset.1[2]) * ads_damp + drot[2],
-                    ],
-                )
-            };
-            arms.set_feel_offset(locked_arms_feel);
-            arms.encode(device, queue, encoder, target, size, lighting)?;
-        }
-        let arms_unarmed = arms
-            .as_ref()
-            .is_some_and(crate::anim::arms::ArmsLayer::is_unarmed);
-        if !arms_unarmed
-            && let Some(weapons) = weapons.as_mut()
-            && weapons.slot_count() > 0
-        {
-            let bone = arms.as_ref().and_then(crate::anim::arms::ArmsLayer::weapon_attachment);
-            let native_arms = arms.as_ref().is_some_and(crate::anim::arms::ArmsLayer::has_native_clips);
-            // Apply `combat_pose` directly on `LoadoutVisuals` ONLY when no arms rig drives
-            // `R_Weapon_Bone` (`bone.is_none()`). When arms are present (native `.upk` or
-            // procedural IK), `ArmsLayer` has already moved the entire arms+weapon rig rigidly
-            // together, so `weapons` stays neutral (`0.0, 0.0, 0.0`) with zero detached hands.
-            if bone.is_none() {
-                weapons.set_combat_pose(
-                    combat_viewmodel_pose.ads_blend,
-                    combat_viewmodel_pose.melee_t,
-                    combat_viewmodel_pose.grenade_t,
-                );
-            } else {
-                weapons.set_combat_pose(0.0, 0.0, 0.0);
+            enc,
+            hdr_target,
+            vm_size,
+            view,
+            lighting,
+            feel_offset,
+            combat_viewmodel_pose,
+            hide_viewmodel,
+            arms,
+            weapons,
+        ) {
+            Ok(depth) => depth.cloned(),
+            Err(err) => {
+                vm_err = Some(err);
+                None
             }
-            let depth = arms.as_ref().and_then(crate::anim::arms::ArmsLayer::depth_texture_view);
-            weapons.encode_with_arms_mode(
-                device,
-                queue,
-                encoder,
-                target,
-                size,
-                view,
-                lighting,
-                bone.as_ref(),
-                native_arms,
-                depth,
-                feel_offset,
-            )?;
         }
+    };
+    renderer.encode_with_backdrop_and_viewmodel_depth(
+        device,
+        queue,
+        encoder,
+        target,
+        size,
+        vp,
+        view.eye,
+        backdrop,
+        &mut |pass| {
+            if !has_world_extras {
+                return;
+            }
+            if let Some(p) = pawns.as_ref() {
+                p.draw(pass);
+            }
+            if draw_rerez {
+                rerez_ref.draw(pass);
+            }
+            if draw_podium {
+                podium_ref.draw(pass);
+            }
+            if draw_story_actors {
+                story_actors_ref.draw(pass);
+            }
+            if draw_loot_containers {
+                loot_containers_ref.draw(pass);
+            }
+            if draw_vfx && let Some(vfx) = vfx_ref {
+                vfx.draw(pass);
+            }
+        },
+        encode_vm,
+    );
+    if let Some(err) = vm_err {
+        return Err(err);
     }
     Ok(())
+}
+
+/// Subtle hero-left azimuth orbit (degrees) around the boss so the title card frames a heroic
+/// three-quarter angle clear of the left-side banner (**UNVERIFIED** host calibration).
+const TITLE_CARD_AZIMUTH_OFFSET_DEG: f64 = 12.0;
+/// Screen-right NDC offset placing the boss cleanly in the right half of the viewport
+/// (`x_norm = 0.62`, `x_ctr ~ 794 px` at `1280x720`, keeping left shoulder/arm `x_min >= 610 px`
+/// clear of the left-side titlecard art and grunge fade; **UNVERIFIED** host calibration).
+const TITLE_CARD_HERO_RIGHT_NDC: f64 = 0.24;
+/// Multiplier over `capsule_height_uu()` for the reared roar silhouette height (for Knuckle
+/// Dragger, `180.0 * 2.65 = 477.0 uu`, accounting for outstretched overhead claws at `~460-480 uu`
+/// above feet; **UNVERIFIED** host calibration).
+const TITLE_CARD_REARED_HEIGHT_MUL: f64 = 2.65;
+/// Vertical framing margin above/below the boss silhouette inside the letterbox bars
+/// (`frame_fraction = 1.0 - 2.0 * (BOSS_BAR_FRACTION + 0.085) = 0.60`, placing the camera at
+/// `~852-960 uu` across `50° -> 45°` VFOV instead of `1,313 uu` telephoto fog pullback while
+/// keeping raised overhead claws well clear of the top letterbox bar; **UNVERIFIED** host
+/// calibration).
+const TITLE_CARD_FRAME_PADDING: f64 = 0.085;
+/// Camera eye height as a fraction of the estimated reared silhouette (`0.56 * height`), keeping
+/// foreground raised claws well below the top letterbox bar (`y_min >= 115`) while keeping feet
+/// cleanly above the bottom bar (`y ~ 606-633`; **UNVERIFIED** host calibration).
+const TITLE_CARD_EYE_HEIGHT_FRACTION: f64 = 0.56;
+/// Cooked `Glacial_Dynamic.upk` `InterpData_1` `Camera2` (`CameraActor_4`) vertical FOV across the
+/// boss title-card hold (`50° -> 45°` vertical FOV, corresponding to `~79.3° -> ~72.7°` horizontal
+/// FOV at 16:9 so the fitted camera sits crisp at `~852-960 uu`, cutting HeightFog optical depth
+/// relative to the earlier `30°` pullback while maintaining `>= 30 px` top letterbox clearance;
+/// **UNVERIFIED** host calibration).
+const TITLE_CARD_VFOV_START_DEG: f64 = 50.0;
+const TITLE_CARD_VFOV_END_DEG: f64 = 45.0;
+
+/// Smoothly tightens camera vertical FOV from `50°` down to `45°` during the boss title-card
+/// lead-in (`0.0..=BOSS_INTRO_TITLE_IN_END`) and returns the corresponding 16:9 horizontal FOV
+/// (`~79.3° -> ~72.7°`) for [`view_projection_fov_render`] (**UNVERIFIED** host calibration).
+fn title_card_fov_deg(progress: f32) -> f64 {
+    let vfov_deg = if !progress.is_finite() {
+        TITLE_CARD_VFOV_END_DEG
+    } else {
+        let span = f64::from(crate::overlay::BOSS_INTRO_TITLE_IN_END).max(1e-4);
+        let u = (f64::from(progress) / span).clamp(0.0, 1.0);
+        let smooth = u * u * (3.0 - 2.0 * u);
+        TITLE_CARD_VFOV_START_DEG + (TITLE_CARD_VFOV_END_DEG - TITLE_CARD_VFOV_START_DEG) * smooth
+    };
+    let half_v = vfov_deg.to_radians() * 0.5;
+    (2.0 * ow_core::num::atan_f64(tan_f64(half_v) * (16.0 / 9.0)))
+        .to_degrees()
+        .clamp(MIN_RENDER_FOV_DEG, MAX_FOV_DEG)
+}
+
+/// Converts a live [`crate::world::matinee::DirectorCameraState`] into a finite-guarded
+/// `(ViewPose, Option<f64>)` (where the optional FOV is clamped to `MIN_RENDER_FOV_DEG..=MAX_FOV_DEG`;
+/// **UNVERIFIED** host handoff).
+fn view_from_director_camera(
+    base: ViewPose,
+    state: &crate::world::matinee::DirectorCameraState,
+) -> Option<(ViewPose, Option<f64>)> {
+    if !state.location.iter().all(|c| c.is_finite()) {
+        return None;
+    }
+    let fov_deg = state
+        .fov_angle_deg
+        .filter(|f| f.is_finite() && *f > 0.0)
+        .map(|f| f64::from(f).clamp(MIN_RENDER_FOV_DEG, MAX_FOV_DEG));
+    Some((
+        ViewPose {
+            eye: state.location,
+            rotation: state.rotation,
+            fly: base.fly,
+        },
+        fov_deg,
+    ))
+}
+
+/// Resolves opening wake-up camera `(eye_dz_uu, pitch_deg)` by preferring the cooked `Camera` bone
+/// displacement from [`crate::anim::arms::ArmsLayer::active_intro_camera_delta`] when finite and
+/// non-trivial, weighted by the `wake_camera_offset` ease-out envelope and falling back gracefully
+/// to [`crate::early_campaign::wake_camera_offset`] whenever the raw `Camera` bone is absent,
+/// near-zero, non-finite, or pitched outside the Claptrap-framing cone (raw `ClaptrapIntro` pitches
+/// `-24°..-36°` downward without `Behavior_AdjustCameraAnimByEyeHeight`; **UNVERIFIED** host blend).
+fn resolve_wake_camera_offset(
+    elapsed: f32,
+    intro_delta: Option<([f32; 3], Rotator)>,
+) -> (f32, f32) {
+    let (fallback_dz, fallback_pitch) = crate::early_campaign::wake_camera_offset(elapsed);
+    let wake_weight = if fallback_dz.is_finite() && fallback_dz < -1e-4 {
+        (fallback_dz / -120.0).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if wake_weight <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let Some((dpos, drot)) = intro_delta else {
+        return (fallback_dz, fallback_pitch);
+    };
+    if !dpos.iter().all(|c| c.is_finite()) {
+        return (fallback_dz, fallback_pitch);
+    }
+    let dz = if dpos[2].abs() > 1.0 && (-160.0..=20.0).contains(&dpos[2]) {
+        dpos[2] * wake_weight
+    } else {
+        fallback_dz
+    };
+    let cooked_pitch_deg = f64::from(drot.pitch) / ow_core::units::ROTATOR_UNITS_PER_DEGREE;
+    let pitch = if cooked_pitch_deg.is_finite()
+        && cooked_pitch_deg.abs() > 0.25
+        && (-4.0..=15.0).contains(&cooked_pitch_deg)
+    {
+        (cooked_pitch_deg as f32) * wake_weight
+    } else {
+        fallback_pitch
+    };
+    (dz, pitch)
+}
+
+/// Fit an estimated reared silhouette between the fully extended letterbox bars, using the same
+/// vertical projection as the scene. Cuts directly to `fit` (`~852-960 uu` at `50° -> 45°` VFOV,
+/// matching `InterpData_1` `Camera2`) so bosses triggered from across the arena never stay washed
+/// out in distant `HeightFog`. The padding (`0.085`), reared height multiplier (`2.65x`),
+/// `+12°` hero-left azimuth orbit, right NDC offset (`0.24`), and eye height (`0.56 * height`) are
+/// UNVERIFIED host estimates. This changes neither the actor transform nor the pawn's aim.
+fn title_view(mut view: ViewPose, actor: &StoryActorDrawInstance, fov: f64) -> ViewPose {
+    let [x, y, z] = actor.feet_pos_uu;
+    let dx = f64::from(x) - f64::from(view.eye[0]);
+    let dy = f64::from(y) - f64::from(view.eye[1]);
+    let distance = sqrt_f64(dx * dx + dy * dy);
+    if !distance.is_finite() || distance < 0.01 || !z.is_finite() {
+        return view;
+    }
+    let scale_mul = if actor.scale_mul.is_finite() {
+        f64::from(actor.scale_mul.max(1.0))
+    } else {
+        1.0
+    };
+    let height = f64::from(actor.archetype.capsule_height_uu()) * scale_mul * TITLE_CARD_REARED_HEIGHT_MUL;
+    let frame_fraction =
+        1.0 - 2.0 * (f64::from(crate::overlay::BOSS_BAR_FRACTION) + TITLE_CARD_FRAME_PADDING);
+    let tan_half = tan_f64(vertical_fov_deg_for_render(fov).to_radians() * 0.5);
+    if !tan_half.is_finite() || tan_half <= 1e-6 || !frame_fraction.is_finite() || frame_fraction <= 0.0 {
+        return view;
+    }
+    let fit = height / (2.0 * frame_fraction * tan_half);
+    if !fit.is_finite() {
+        return view;
+    }
+    let back_dist = fit;
+    let ux = dx / distance;
+    let uy = dy / distance;
+    let az = TITLE_CARD_AZIMUTH_OFFSET_DEG.to_radians();
+    let (sa, ca) = (ow_core::num::sin_f64(az), ow_core::num::cos_f64(az));
+    let rx = ux * ca - uy * sa;
+    let ry = ux * sa + uy * ca;
+    let next_eye = [
+        (f64::from(x) - rx * back_dist) as f32,
+        (f64::from(y) - ry * back_dist) as f32,
+        z + (height * TITLE_CARD_EYE_HEIGHT_FRACTION) as f32,
+    ];
+    if !next_eye.iter().all(|c| c.is_finite()) {
+        return view;
+    }
+    let horiz_fov = if fov.is_finite() {
+        fov.clamp(MIN_RENDER_FOV_DEG, MAX_FOV_DEG)
+    } else {
+        PLAY_DEFAULT_FOV_DEG
+    };
+    let aim_left = ow_core::num::atan_f64(
+        TITLE_CARD_HERO_RIGHT_NDC * tan_f64(horiz_fov.to_radians() * 0.5),
+    );
+    let (sl, cl) = (ow_core::num::sin_f64(-aim_left), ow_core::num::cos_f64(-aim_left));
+    let look_x = rx * cl - ry * sl;
+    let look_y = rx * sl + ry * cl;
+    view.eye = next_eye;
+    view.rotation = frame::direction_to_rotator([look_x as f32, look_y as f32, 0.0]);
+    view
 }
 
 impl Drawer for PlayDrawer {
@@ -2815,10 +3094,10 @@ impl Drawer for PlayDrawer {
         // SceneLighting/pillar/FT buffers) immediately before the first gameplay frame!
         drop(textures);
         if let Some(arms) = &mut self.arms {
-            arms.attach_with_queue(device, queue, format)?;
+            arms.attach_with_queue(device, queue, scene_fmt)?;
         }
         if let Some(weapons) = &mut self.weapons {
-            weapons.attach(device, queue, format)?;
+            weapons.attach(device, queue, scene_fmt)?;
         }
         if let Ok(vfx) = VfxRenderer::new(device, scene_fmt) {
             self.vfx_renderer = Some(vfx);
@@ -3016,9 +3295,12 @@ impl Drawer for PlayDrawer {
     }
 
     fn snapshot(&mut self, snapshot: &Snapshot) {
-        if snapshot.view.is_some() {
-            self.view = snapshot.view;
-        }
+        // The controller publishes the one-shot phase and clock in the actor
+        // pose. Never infer it from being unarmed or from HUD visibility.
+        let wake = snapshot.story_actors.iter()
+            .find(|a| a.visible && a.anim_role == StoryAnimRole::IntroDig)
+            .map(|a| a.anim_time_sec)
+            .filter(|t| t.is_finite() && *t >= 0.0);
         self.feel_offset = snapshot.weapon_feel_offset;
         self.pending_active_slot = snapshot.active_weapon_slot;
         if let Some(slot_idx) = snapshot.active_weapon_slot
@@ -3026,6 +3308,8 @@ impl Drawer for PlayDrawer {
         {
             weapons.set_active(slot_idx);
         }
+        // Sync arms stance before querying `active_intro_camera_delta()` so the cooked unarmed
+        // wake-up clip (`ClaptrapIntro`) is already active on snapshot 1.
         if let Some(arms) = &mut self.arms {
             arms.set_feel_offset(self.feel_offset);
             arms.set_sprinting(snapshot.player_sprinting);
@@ -3050,9 +3334,66 @@ impl Drawer for PlayDrawer {
             {
                 arms.set_unarmed(true);
             }
-            arms.snapshot(snapshot.view, snapshot.sim_time);
+        }
+        self.title_card_fov_deg = None;
+        if let Some(mut view) = snapshot.view {
+            if !view.fly {
+                if let Some(director_cam) = self.matinee_director_camera.as_ref()
+                    && let Some((matinee_view, matinee_fov)) =
+                        view_from_director_camera(view, director_cam)
+                {
+                    self.title_card_fov_deg = matinee_fov;
+                    view = matinee_view;
+                } else if let Some(elapsed) = wake {
+                    let intro_delta = self
+                        .arms
+                        .as_ref()
+                        .and_then(crate::anim::arms::ArmsLayer::active_intro_camera_delta);
+                    let (dz, pitch) = resolve_wake_camera_offset(elapsed, intro_delta);
+                    view.eye[2] += dz;
+                    let units = f64::from(pitch) * ow_core::units::ROTATOR_UNITS_PER_DEGREE;
+                    view.rotation.pitch = view.rotation.pitch.wrapping_add(trunc_i32_f64(units));
+                } else if let Some(card) = snapshot.boss_intro_card.as_ref()
+                    && let Some(actor) = snapshot
+                        .story_actors
+                        .iter()
+                        .find(|a| {
+                            a.visible
+                                && a.anim_role == StoryAnimRole::TitleCard
+                                && a.archetype.is_boss()
+                        })
+                        .or_else(|| {
+                            snapshot
+                                .story_actors
+                                .iter()
+                                .find(|a| a.visible && a.anim_role == StoryAnimRole::TitleCard)
+                        })
+                {
+                    let fov = title_card_fov_deg(card.progress);
+                    self.title_card_fov_deg = Some(fov);
+                    view = title_view(view, actor, fov);
+                }
+            }
+            self.view = Some(view);
+        }
+        if let Some(arms) = &mut self.arms {
+            let paused = snapshot.pause_menu.is_some() || snapshot.front_end_menu.is_some();
+            if let Some(elapsed) = wake {
+                self.arms_time = Duration::from_secs_f32(elapsed);
+            } else if !paused {
+                self.arms_time = self.arms_time.saturating_add(snapshot.sim_time.saturating_sub(self.vfx_sim_time));
+            }
+            arms.snapshot(self.view, self.arms_time);
             if let Some(action) = snapshot.arms_action
                 && let Err(err) = arms.trigger_action(action)
+            {
+                self.report.borrow_mut().arms_action_errors.push(err.to_string());
+            }
+            // Cancel only the opening slot. A melee, sprint or weapon equip
+            // started on the handoff frame must survive.
+            if wake.is_none() && !paused && arms.is_unarmed() && arms.action() == ArmsAction::Equip
+                && arms.active_action().slot.as_deref() == Some("native_unarmed_intro")
+                && let Err(err) = arms.trigger_action(ArmsAction::Idle)
             {
                 self.report.borrow_mut().arms_action_errors.push(err.to_string());
             }
@@ -3143,8 +3484,13 @@ impl Drawer for PlayDrawer {
                 .as_ref()
                 .map(|sub| sub.speaker.trim().to_string())
                 .filter(|s| !s.is_empty());
+            // Suppress generic NPC fallback bark whenever a real Wwise story VO line is queued or
+            // currently playing so Claptrap never speaks two overlapping lines simultaneously.
+            let story_vo_busy = !snapshot.story_dialog_requests.is_empty()
+                || audio.engine().active_dialog().is_some();
             if current_speaker != self.last_npc_subtitle_speaker {
-                if let Some(ref speaker) = current_speaker
+                if !story_vo_busy
+                    && let Some(ref speaker) = current_speaker
                     && let Some(voice_cue) = npc_voice_cue_for_speaker(speaker)
                 {
                     let _ = audio.try_play_npc_voice(voice_cue, now_s, listener_pos);
@@ -3385,11 +3731,15 @@ impl Drawer for PlayDrawer {
         self.echo_caller = snapshot.echo_caller.clone();
         self.mission_fanfare = snapshot.mission_fanfare.clone();
         self.hud_bootup = snapshot.hud_bootup;
+        self.hud_booted = snapshot.hud_booted;
+        self.world_waypoint = super::ui_layer::project_snapshot_waypoint_to_hud(snapshot, None);
         if let Some(ui) = self.ui.as_mut() {
             ui.set_hud_skill_class_overlay(self.hud_skill_class.clone());
             ui.set_hud_ground_loot_card(snapshot.ground_loot_card.clone());
             ui.set_front_end_open(self.front_end_menu.is_some());
             ui.set_hide_hip_crosshair(self.hide_hip_crosshair);
+            ui.set_boss_intro_active(self.boss_intro_card.is_some());
+            ui.set_world_waypoint(self.world_waypoint);
         }
         if let Some(bridge) = self.action_bridge.as_ref() {
             if let Some(hunter) = bridge.take_selected_vault_hunter()
@@ -3559,9 +3909,14 @@ impl Drawer for PlayDrawer {
         let perf_total_start = perf_log.then(Instant::now);
         let view = self.view.ok_or("the simulation gave no view")?;
         let active_fov_deg = self
-            .effective_fov_deg
+            .title_card_fov_deg
             .filter(|f| f.is_finite())
-            .map_or(self.fov_deg, |f| f64::from(f).clamp(MIN_RENDER_FOV_DEG, MAX_FOV_DEG));
+            .map(|f| f.clamp(MIN_RENDER_FOV_DEG, MAX_FOV_DEG))
+            .unwrap_or_else(|| {
+                self.effective_fov_deg
+                    .filter(|f| f.is_finite())
+                    .map_or(self.fov_deg, |f| f64::from(f).clamp(MIN_RENDER_FOV_DEG, MAX_FOV_DEG))
+            });
         let vp = view_projection_fov_render(&view, size.0, size.1, NEAR, active_fov_deg)
             .ok_or("the view's matrices are not finite")?;
         // Advance presentation-only Pandora Day/Night Matinee lighting (zero heap allocation,
@@ -3579,13 +3934,14 @@ impl Drawer for PlayDrawer {
             }
         }
         if let Some(updated_slots) = self.pending_loadout_sync.take() {
+            let scene_fmt = renderer.scene_color_format();
             if self.weapons.is_none() && !updated_slots.is_empty() {
                 self.weapons = Some(LoadoutVisuals::new(Vec::new()));
             }
-            if let (Some(weapons), Some(builder), Some(format)) =
-                (&mut self.weapons, &mut self.weapon_builder, self.format)
+            if let (Some(weapons), Some(builder)) =
+                (&mut self.weapons, &mut self.weapon_builder)
             {
-                weapons.sync_slots(&updated_slots, device, queue, format, &mut **builder);
+                weapons.sync_slots(&updated_slots, device, queue, scene_fmt, &mut **builder);
                 if weapons.slot_count() == 0 {
                     if let Some(arms) = &mut self.arms {
                         arms.set_unarmed(true);
@@ -3669,6 +4025,7 @@ impl Drawer for PlayDrawer {
             self.inv_presentation.backdrop_for_tab(None, wants_inv_3d)
         };
         let hide_viewmodel = self.hide_viewmodel_for_scope
+            || self.boss_intro_card.is_some()
             || self.front_end_menu.is_some()
             || self.inventory_ui.is_some()
             || self.vendor_ui.is_some()
@@ -3896,10 +4253,13 @@ impl Drawer for PlayDrawer {
                         st.weapon_out = false;
                     }
                     let boss_card_active = self.boss_intro_card.is_some();
+                    st.hud_booted = self.hud_booted;
+                    st.boss_intro_card = self.boss_intro_card.clone();
                     st.world_discovery = (!boss_card_active).then(|| self.world_discovery.clone()).flatten();
                     st.echo_caller = (!boss_card_active).then(|| self.echo_caller.clone()).flatten();
                     st.mission_fanfare = (!boss_card_active).then(|| self.mission_fanfare.clone()).flatten();
                     st.hud_bootup = (!boss_card_active).then_some(self.hud_bootup).flatten();
+                    st.world_waypoint = (!boss_card_active).then_some(self.world_waypoint).flatten();
                     st.dialog_subtitle = (!boss_card_active)
                         .then(|| {
                             self.dialog_subtitle
@@ -4085,7 +4445,7 @@ impl Drawer for PlayDrawer {
                     && let Some(ref sub) = self.dialog_subtitle
                 {
                     if bl2_hud_ready {
-                        subtitle_top_y = Some(size.1 as f32 * (546.0 / 720.0));
+                        subtitle_top_y = Some(size.1 as f32 * (466.0 / 720.0));
                     } else {
                         let sub_rects = crate::overlay::rects_dialog_subtitle(size.0, size.1, sub);
                         if let Some(bg) = sub_rects.first() {
@@ -4129,14 +4489,21 @@ impl Drawer for PlayDrawer {
                     if !boss_card_active
                         && (!self.xp_popups.is_empty() || self.level_up_banner.is_some())
                     {
+                        let xp_above_y = xp_banner_clearance_top_y(
+                            size.1,
+                            subtitle_top_y,
+                            self.hud_bootup.is_some_and(|b| b.active),
+                        );
                         wd3.push_xp_and_level_up_above(
                             size,
                             &self.xp_popups,
                             self.level_up_banner.as_ref(),
-                            subtitle_top_y,
+                            xp_above_y,
                         );
                     }
-                    if let Some(ref card) = self.boss_intro_card {
+                    if !bl2_hud_ready
+                        && let Some(ref card) = self.boss_intro_card
+                    {
                         wd3.push_boss_intro_card(size, card);
                     }
                     r.extend(wd3.into_rects());
@@ -4756,6 +5123,541 @@ mod tests {
             after_many[0] > after_step1[0] && after_many.iter().all(|c| c.is_finite()),
             "expected sun red channel to warm across synthetic Day/Night advance: {after_step1:?} -> {after_many:?}"
         );
+    }
+
+    #[test]
+    fn xp_banner_clearance_lifts_above_active_bootup_banner_and_wide_subtitles() {
+        // Inactive bootup forwards subtitle clearance unchanged.
+        assert_eq!(xp_banner_clearance_top_y(720, None, false), None);
+        assert_eq!(xp_banner_clearance_top_y(720, Some(466.0), false), Some(466.0));
+
+        // Active bootup (`BOOT SEQUENCE INITIATED` / `WEAPON DISPLAY MODULE`, `y ~= 445..545`)
+        // always lifts `+XP` popups above `432 / 720` even when subtitles are absent or lower.
+        let y_no_sub = xp_banner_clearance_top_y(720, None, true).expect("bootup clearance");
+        assert!((y_no_sub - 432.0).abs() < 1e-3, "got {y_no_sub}");
+        let y_with_sub = xp_banner_clearance_top_y(720, Some(466.0), true).expect("bootup clearance");
+        assert!((y_with_sub - 432.0).abs() < 1e-3, "got {y_with_sub}");
+        // If a subtitle sits even higher than `432 / 720`, keep the higher (smaller Y) bound.
+        assert_eq!(xp_banner_clearance_top_y(720, Some(400.0), true), Some(400.0));
+        // Scales proportionally at 1080p.
+        let y_1080 = xp_banner_clearance_top_y(1080, Some(699.0), true).expect("1080p clearance");
+        assert!((y_1080 - 648.0).abs() < 1e-3, "got {y_1080}");
+    }
+
+    #[test]
+    fn title_view_frames_boss_inside_letterbox_clearance_and_guards_bad_inputs() {
+        let boss = StoryActorDrawInstance {
+            id: "knuckle_dragger".to_string(),
+            archetype: ow_assets::story_cast::StoryActorArchetype::BossKnuckleDragger,
+            feet_pos_uu: [500.0, 0.0, 100.0],
+            yaw_rad: std::f32::consts::PI,
+            anim_role: StoryAnimRole::TitleCard,
+            anim_time_sec: crate::overlay::boss_title_pose_time(0.5),
+            visible: true,
+            scale_mul: 1.0,
+            emissive_tint: [0.0; 3],
+        };
+        let close_view = ViewPose {
+            eye: [340.0, 0.0, 170.0],
+            rotation: ow_core::units::Rotator { pitch: -4000, yaw: 0, roll: 0 },
+            fly: false,
+        };
+        // Smooth InterpData_1 Camera2 50 -> 45 deg vertical FOV lead-in curve (~79.3 -> ~72.7 deg
+        // horizontal FOV at 16:9), keeping fitted camera distance compact (~852-960 uu, strictly
+        // < 1,000 uu instead of the old 1,313 uu telephoto pullback) while guaranteeing >= 30 px
+        // top letterbox clearance below y = 84 (bar y = 82.8 + border) even for outstretched
+        // reared claws at z + 465 uu, and centering the boss cleanly right of x_norm = 0.60.
+        let fov_start = title_card_fov_deg(0.0);
+        let fov_mid = title_card_fov_deg(crate::overlay::BOSS_INTRO_TITLE_IN_END * 0.5);
+        let fov_hold = title_card_fov_deg(0.5);
+        assert!(
+            (vertical_fov_deg_for_render(fov_start) - 50.0).abs() < 1e-3,
+            "lead-in starts at 50 deg vertical FOV, got vfov={}",
+            vertical_fov_deg_for_render(fov_start)
+        );
+        assert!(
+            fov_mid < fov_start && fov_mid > fov_hold,
+            "lead-in FOV must tighten smoothly: start={fov_start} mid={fov_mid} hold={fov_hold}"
+        );
+        assert!(
+            (vertical_fov_deg_for_render(fov_hold) - 45.0).abs() < 1e-3,
+            "hold FOV must settle at 45 deg vertical FOV, got vfov={}",
+            vertical_fov_deg_for_render(fov_hold)
+        );
+
+        let top_bar_bottom_y = 720.0 * crate::overlay::BOSS_BAR_FRACTION;
+        let bottom_bar_top_y = 720.0 - top_bar_bottom_y;
+        // Check lead-in start (50 deg VFOV) and hold (45 deg VFOV) from BOTH close approach (160 uu)
+        // and far arena trigger distance (1,200 uu): camera must cut to ~852-960 uu (< 1,000 uu)
+        // with >= 30 px top letterbox clearance for z + 465 uu reared claws and hero center
+        // strictly right of x_norm = 0.60.
+        let far_view = ViewPose {
+            eye: [-700.0, 0.0, 170.0],
+            rotation: ow_core::units::Rotator { pitch: 0, yaw: 0, roll: 0 },
+            fly: false,
+        };
+        for &base_view in &[close_view, far_view] {
+            for &fov in &[fov_start, fov_hold] {
+                let framed = title_view(base_view, &boss, fov);
+                let dx = f64::from(boss.feet_pos_uu[0]) - f64::from(framed.eye[0]);
+                let dy = f64::from(boss.feet_pos_uu[1]) - f64::from(framed.eye[1]);
+                let dist_after = sqrt_f64(dx * dx + dy * dy);
+                assert!(
+                    dist_after >= 820.0 && dist_after <= 980.0 && dist_after < 1000.0,
+                    "boss title-card camera at fov={fov} must sit at ~852-960 uu (< 1,000 uu, not 1,313 uu), got dist={dist_after}"
+                );
+                let expected_h = 180.0 * TITLE_CARD_REARED_HEIGHT_MUL;
+                assert!(
+                    (framed.eye[2] - (100.0 + (expected_h * TITLE_CARD_EYE_HEIGHT_FRACTION) as f32)).abs() < 1e-2,
+                    "camera eye Z must target {} * reared height, got {}",
+                    TITLE_CARD_EYE_HEIGHT_FRACTION,
+                    framed.eye[2]
+                );
+                assert_eq!(framed.rotation.pitch, 0, "title_view must level pitch toward boss torso");
+                // +12 deg azimuth orbits camera off the approach axis (eye.y < 0 for +X approach).
+                assert!(
+                    framed.eye[1] < -50.0,
+                    "expected +12 deg hero-left azimuth offset to shift camera off-axis, got eye={:?}",
+                    framed.eye
+                );
+
+                // Project realistic foreground reared claw apex (z + 465 uu, 80 uu closer along
+                // approach) onto a 1280x720 viewport and verify strictly below y = 114
+                // (>= 30 px clearance below top bar border at y = 84).
+                let vp = view_projection_fov_render(&framed, 1280, 720, NEAR, fov)
+                    .expect("finite title_view projection");
+                let claw = vp.apply([
+                    boss.feet_pos_uu[0] - 80.0,
+                    boss.feet_pos_uu[1],
+                    boss.feet_pos_uu[2] + 465.0,
+                    1.0,
+                ]);
+                let claw_ndc_y = claw[1] / claw[3];
+                let claw_screen_y = (1.0 - claw_ndc_y) * 0.5 * 720.0;
+                assert!(
+                    claw_screen_y > 114.0 && claw_screen_y >= top_bar_bottom_y + 30.0,
+                    "boss reared claw apex (z+465) at fov={fov} must project strictly below y=114 (>= 30 px below y=84), got y={claw_screen_y}"
+                );
+                // Feet (including foreground foot 80 uu closer) must stay cleanly above the bottom
+                // letterbox bar (y = 637.2).
+                let fg_foot = vp.apply([
+                    boss.feet_pos_uu[0] - 80.0,
+                    boss.feet_pos_uu[1],
+                    boss.feet_pos_uu[2],
+                    1.0,
+                ]);
+                let fg_foot_y = (1.0 - fg_foot[1] / fg_foot[3]) * 0.5 * 720.0;
+                assert!(
+                    fg_foot_y < bottom_bar_top_y,
+                    "boss foreground feet at fov={fov} must sit above bottom letterbox bar ({bottom_bar_top_y}), got y={fg_foot_y}"
+                );
+                let torso = vp.apply([
+                    boss.feet_pos_uu[0],
+                    boss.feet_pos_uu[1],
+                    boss.feet_pos_uu[2] + 150.0,
+                    1.0,
+                ]);
+                let torso_ndc_x = torso[0] / torso[3];
+                let torso_x_norm = (torso_ndc_x + 1.0) * 0.5;
+                assert!(
+                    torso_x_norm > 0.60 && torso_x_norm < 0.75,
+                    "boss hero center at fov={fov} must sit cleanly right of x_norm=0.60 clear of left card, got x_norm={torso_x_norm} (ndc_x={torso_ndc_x})"
+                );
+            }
+        }
+
+        // Larger scale_mul scales the reared framing height proportionally.
+        let mut scaled_boss = boss.clone();
+        scaled_boss.scale_mul = 1.5;
+        let framed_scaled = title_view(close_view, &scaled_boss, 90.0);
+        let expected_scaled_z =
+            100.0 + (180.0 * 1.5 * TITLE_CARD_REARED_HEIGHT_MUL * TITLE_CARD_EYE_HEIGHT_FRACTION) as f32;
+        assert!(
+            (framed_scaled.eye[2] - expected_scaled_z).abs() < 1e-2,
+            "scale_mul > 1.0 must scale reared framing height, got {}",
+            framed_scaled.eye[2]
+        );
+
+        // Degenerate / non-finite positions leave view untouched.
+        let mut bad_boss = boss;
+        bad_boss.feet_pos_uu = [f32::NAN, 0.0, 100.0];
+        assert_eq!(title_view(close_view, &bad_boss, 90.0), close_view);
+    }
+
+    #[test]
+    fn wake_snapshot_offsets_camera_syncs_arms_and_cancels_intro_reach_on_handoff() {
+        use crate::anim::arms::{Arms, ArmsLayer, NativeFireClip, NativeHandsClips, NativeWeaponClips};
+        use crate::anim::pose::Skeleton;
+        use crate::anim::tree::{Child, ClipLibrary, Kind, Node, TreeDef};
+        use ow_assets::animation::BoundClip;
+        use ow_assets::skeletal::{Bone, BoneTransform, Influence, SkinSection, SkinVertex, SkeletalMesh};
+        use ow_core::OrderedMap;
+
+        let id = [0.0, 0.0, 0.0, 1.0];
+        let mesh = SkeletalMesh::new(
+            vec![
+                Bone::new("Camera", None, BoneTransform::new(id, [0.0; 3])),
+                Bone::new("R_Hand", Some(0), BoneTransform::new(id, [10.0, 0.0, 0.0])),
+            ],
+            vec![
+                SkinVertex::new([0.0, 0.0, 0.0], [0.0, 0.0], 0, vec![Influence::new(1, 1.0)]),
+                SkinVertex::new([1.0, 0.0, 0.0], [1.0, 0.0], 1, vec![Influence::new(1, 1.0)]),
+                SkinVertex::new([0.0, 1.0, 0.0], [0.0, 1.0], 2, vec![Influence::new(1, 1.0)]),
+            ],
+            vec![0, 1, 2],
+            vec![SkinSection::new(0, 0, 1)],
+            vec!["Mat".to_string()],
+        );
+        let skeleton = Skeleton::new(&mesh).expect("synthetic arms skeleton");
+        let mut nodes = OrderedMap::new();
+        nodes.insert(1, Node::new("Root", "Engine.AnimTree", Kind::Root, vec![Child::new("Child", None)]));
+        let tree = TreeDef::new("Syn.Tree", 1, nodes);
+        let make_clip = |name: &str, frames: usize, hand_x: f32| {
+            BoundClip::new(
+                name,
+                10.0,
+                frames,
+                vec![
+                    Some(vec![BoneTransform::new(id, [0.0; 3]); frames]),
+                    Some(vec![BoneTransform::new(id, [hand_x, 0.0, 0.0]); frames]),
+                ],
+            )
+        };
+        let mut by_family = DetMap::new();
+        by_family.insert(
+            WeaponFamily::Pistol,
+            NativeWeaponClips {
+                idle: Some(make_clip("Pistol_Idle", 4, 12.0)),
+                fire: Some(NativeFireClip::Full(make_clip("Pistol_Fire", 4, 70.0))),
+                reload: Some(make_clip("Pistol_Reload", 6, 85.0)),
+                equip: Some(make_clip("Pistol_Draw", 4, 55.0)),
+            },
+        );
+        let native_clips = NativeHandsClips {
+            by_family,
+            unarmed_idle: Some(make_clip("1st_Person_Unarmed_Idle", 4, 42.0)),
+            unarmed_sprint: Some(make_clip("1st_Person_Unarmed_Sprint", 4, 63.0)),
+            melee: Some(make_clip("Siren_1st_Melee", 6, 99.0)),
+            phaselock_cast: None,
+            phaselock_miss: None,
+            anim_set_count: 1,
+            sequence_count: 7,
+        };
+        let arms = Arms::from_native_clips(
+            mesh,
+            skeleton,
+            tree,
+            ClipLibrary::new(),
+            vec![[0.0, 0.0, 1.0]; 3],
+            0,
+            native_clips,
+        )
+        .expect("native arms");
+        let arms_layer = ArmsLayer::new(arms)
+            .with_unarmed_intro_clip(Some(make_clip("ClaptrapIntro", 60, 77.0)));
+
+        let plan = DrawPlan {
+            meshes: Vec::new(),
+            slots: Vec::new(),
+            lightings: Vec::new(),
+            batches: Vec::new(),
+            dynamic_placements: DetMap::new(),
+            stats: crate::draw::PlanStats::default(),
+        };
+        let dummy_tex: TextureSource = Box::new(|_| Err("unused".to_string()));
+        let mut drawer = PlayDrawer::new(
+            plan,
+            Lighting::viewer(),
+            dummy_tex,
+            None,
+            None,
+            None,
+            Rc::new(RefCell::new(PlayDrawReport::default())),
+        )
+        .with_arms(Some(arms_layer));
+
+        let base_view = ViewPose {
+            eye: [0.0, 0.0, 150.0],
+            rotation: ow_core::units::Rotator { pitch: 0, yaw: 0, roll: 0 },
+            fly: false,
+        };
+        let claptrap_waking = StoryActorDrawInstance {
+            id: "claptrap".to_string(),
+            archetype: ow_assets::story_cast::StoryActorArchetype::Claptrap,
+            feet_pos_uu: [330.0, 0.0, 0.0],
+            yaw_rad: std::f32::consts::PI,
+            anim_role: StoryAnimRole::IntroDig,
+            anim_time_sec: 0.5,
+            visible: true,
+            scale_mul: 1.0,
+            emissive_tint: [0.0; 3],
+        };
+
+        // 1. Waking snapshot applies low wake-up camera offset + pitch, syncs arms_time, and
+        //    starts the one-shot unarmed wake-up intro clip.
+        let mut snap_wake = Snapshot::default();
+        snap_wake.view = Some(base_view);
+        snap_wake.sim_time = Duration::from_secs_f32(2.0);
+        snap_wake.loadout_slots_sync = Some(Vec::new());
+        snap_wake.story_actors = vec![claptrap_waking.clone()];
+        drawer.snapshot(&snap_wake);
+
+        let waking_view = drawer.view.expect("waking view");
+        let (expected_dz, expected_pitch) = crate::early_campaign::wake_camera_offset(0.5);
+        assert!((waking_view.eye[2] - (150.0 + expected_dz)).abs() < 1e-3);
+        assert!(expected_pitch > 0.0 && waking_view.rotation.pitch > 0);
+        assert!((drawer.arms_time.as_secs_f32() - 0.5).abs() < 1e-4);
+        let arms = drawer.arms.as_ref().expect("arms");
+        assert!(arms.is_unarmed());
+        assert_eq!(arms.action(), ArmsAction::Equip);
+        assert_eq!(arms.active_action().slot.as_deref(), Some("native_unarmed_intro"));
+
+        // 2. Fly-cam view ignores the wake-up offset.
+        let mut snap_fly = snap_wake.clone();
+        snap_fly.view = Some(ViewPose { fly: true, ..base_view });
+        drawer.snapshot(&snap_fly);
+        assert_eq!(drawer.view.expect("fly view").eye[2], 150.0);
+
+        // 3. Once wake-up ends (IntroDig -> Work), camera restores cleanly and the wake-up reach
+        //    clip immediately cancels to Idle (no stuck wake-up hand on later unarmed scenes!).
+        let mut claptrap_done = claptrap_waking;
+        claptrap_done.anim_role = StoryAnimRole::Work;
+        let mut snap_done = Snapshot::default();
+        snap_done.view = Some(base_view);
+        snap_done.sim_time = Duration::from_secs_f32(2.1);
+        snap_done.loadout_slots_sync = Some(Vec::new());
+        snap_done.story_actors = vec![claptrap_done.clone()];
+        drawer.snapshot(&snap_done);
+
+        assert_eq!(drawer.view.expect("restored view"), base_view);
+        let arms = drawer.arms.as_ref().expect("arms");
+        assert_eq!(arms.action(), ArmsAction::Idle);
+        assert_eq!(arms.active_action().slot, None);
+
+        // 4. A Melee action started on the exact handoff frame must survive (not cancelled to Idle).
+        let mut snap_melee = snap_done;
+        snap_melee.sim_time = Duration::from_secs_f32(2.2);
+        snap_melee.arms_action = Some(ArmsAction::Melee);
+        drawer.snapshot(&snap_melee);
+        assert_eq!(drawer.arms.as_ref().expect("arms").action(), ArmsAction::Melee);
+    }
+
+    #[test]
+    fn wake_camera_respects_intro_camera_bone_delta_and_guards_fallback_invariants() {
+        use crate::anim::arms::{Arms, ArmsLayer, NativeFireClip, NativeHandsClips, NativeWeaponClips};
+        use crate::anim::pose::Skeleton;
+        use crate::anim::tree::{Child, ClipLibrary, Kind, Node, TreeDef};
+        use ow_assets::animation::BoundClip;
+        use ow_assets::skeletal::{Bone, BoneTransform, Influence, SkinSection, SkinVertex, SkeletalMesh};
+        use ow_core::OrderedMap;
+
+        // 1. Pure helper tests: non-trivial finite Z drives eye height weighted by wake ease-out;
+        //    mild pitch within framing cone applies cleanly; steep downward pitch (-24 deg) falls
+        //    back to wake_camera_offset pitch; non-finite / near-zero / expired inputs stay safe.
+        let (fb_dz, fb_pitch) = crate::early_campaign::wake_camera_offset(1.0);
+        assert_eq!(resolve_wake_camera_offset(1.0, None), (fb_dz, fb_pitch));
+        assert_eq!(
+            resolve_wake_camera_offset(1.0, Some(([f32::NAN, 0.0, -125.0], Rotator::new(0, 0, 0)))),
+            (fb_dz, fb_pitch)
+        );
+        // Zero / tiny delta falls back to wake_camera_offset.
+        assert_eq!(
+            resolve_wake_camera_offset(1.0, Some(([0.0, 0.0, -0.2], Rotator::new(10, 0, 0)))),
+            (fb_dz, fb_pitch)
+        );
+        // Cooked-like Z (-125.4 uu) + steep raw downward pitch (-4364 = -24 deg) uses cooked Z and
+        // preserves upward Claptrap-framing fallback pitch.
+        let (dz_cooked, pitch_guarded) = resolve_wake_camera_offset(
+            2.0,
+            Some(([23.8, -1.7, -125.4], Rotator::new(-4364, 3416, -1159))),
+        );
+        assert!((dz_cooked - (-125.4)).abs() < 1e-3, "got dz={dz_cooked}");
+        assert!((pitch_guarded - fb_pitch).abs() < 1e-3, "got pitch={pitch_guarded}");
+        // Mild upward pitch (+4.0 deg) inside framing cone is applied directly.
+        let pitch_4deg = (4.0 * ow_core::units::ROTATOR_UNITS_PER_DEGREE) as i32;
+        let (dz_mild, pitch_mild) = resolve_wake_camera_offset(
+            2.0,
+            Some(([0.0, 0.0, -110.0], Rotator::new(pitch_4deg, 0, 0))),
+        );
+        assert!((dz_mild - (-110.0)).abs() < 1e-3, "got dz={dz_mild}");
+        assert!((pitch_mild - 4.0).abs() < 0.05, "got pitch={pitch_mild}");
+        // Second-half ease-out scales cooked Z smoothly toward 0.0 and settles at 0.0 once finished.
+        let (dz_late, _) = resolve_wake_camera_offset(
+            4.125,
+            Some(([0.0, 0.0, -125.4], Rotator::new(pitch_4deg, 0, 0))),
+        );
+        assert!(dz_late < -50.0 && dz_late > -75.0, "expected midpoint ease-out, got {dz_late}");
+        assert_eq!(
+            resolve_wake_camera_offset(6.0, Some(([0.0, 0.0, -125.4], Rotator::new(pitch_4deg, 0, 0)))),
+            (0.0, 0.0)
+        );
+
+        // 2. End-to-end PlayDrawer::snapshot with a synthetic animated Camera bone (-126 uu Z):
+        //    snapshot 1 immediately syncs unarmed stance, queries active_intro_camera_delta(),
+        //    and applies the cooked Camera bone Z offset.
+        let id = [0.0, 0.0, 0.0, 1.0];
+        let mesh = SkeletalMesh::new(
+            vec![
+                Bone::new("Camera", None, BoneTransform::new(id, [0.0; 3])),
+                Bone::new("R_Hand", Some(0), BoneTransform::new(id, [10.0, 0.0, 0.0])),
+            ],
+            vec![
+                SkinVertex::new([0.0, 0.0, 0.0], [0.0, 0.0], 0, vec![Influence::new(1, 1.0)]),
+                SkinVertex::new([1.0, 0.0, 0.0], [1.0, 0.0], 1, vec![Influence::new(1, 1.0)]),
+                SkinVertex::new([0.0, 1.0, 0.0], [0.0, 1.0], 2, vec![Influence::new(1, 1.0)]),
+            ],
+            vec![0, 1, 2],
+            vec![SkinSection::new(0, 0, 1)],
+            vec!["Mat".to_string()],
+        );
+        let skeleton = Skeleton::new(&mesh).expect("synthetic arms skeleton");
+        let mut nodes = OrderedMap::new();
+        nodes.insert(1, Node::new("Root", "Engine.AnimTree", Kind::Root, vec![Child::new("Child", None)]));
+        let tree = TreeDef::new("Syn.Tree", 1, nodes);
+        let make_clip = |name: &str, frames: usize, cam_z: f32| {
+            BoundClip::new(
+                name,
+                10.0,
+                frames,
+                vec![
+                    Some(vec![BoneTransform::new(id, [0.0, 0.0, cam_z]); frames]),
+                    Some(vec![BoneTransform::new(id, [12.0, 0.0, 0.0]); frames]),
+                ],
+            )
+        };
+        let mut by_family = DetMap::new();
+        by_family.insert(
+            WeaponFamily::Pistol,
+            NativeWeaponClips {
+                idle: Some(make_clip("Pistol_Idle", 4, 0.0)),
+                fire: Some(NativeFireClip::Full(make_clip("Pistol_Fire", 4, 0.0))),
+                reload: Some(make_clip("Pistol_Reload", 6, 0.0)),
+                equip: Some(make_clip("Pistol_Draw", 4, 0.0)),
+            },
+        );
+        let native_clips = NativeHandsClips {
+            by_family,
+            unarmed_idle: Some(make_clip("1st_Person_Unarmed_Idle", 4, 0.0)),
+            unarmed_sprint: Some(make_clip("1st_Person_Unarmed_Sprint", 4, 0.0)),
+            melee: Some(make_clip("Siren_1st_Melee", 6, 0.0)),
+            phaselock_cast: None,
+            phaselock_miss: None,
+            anim_set_count: 1,
+            sequence_count: 7,
+        };
+        let arms = Arms::from_native_clips(
+            mesh,
+            skeleton,
+            tree,
+            ClipLibrary::new(),
+            vec![[0.0, 0.0, 1.0]; 3],
+            0,
+            native_clips,
+        )
+        .expect("native arms");
+        let arms_layer = ArmsLayer::new(arms)
+            .with_unarmed_intro_clip(Some(make_clip("SynthIntroCamBone", 60, -126.0)));
+
+        let plan = DrawPlan {
+            meshes: Vec::new(),
+            slots: Vec::new(),
+            lightings: Vec::new(),
+            batches: Vec::new(),
+            dynamic_placements: DetMap::new(),
+            stats: crate::draw::PlanStats::default(),
+        };
+        let dummy_tex: TextureSource = Box::new(|_| Err("unused".to_string()));
+        let mut drawer = PlayDrawer::new(
+            plan,
+            Lighting::viewer(),
+            dummy_tex,
+            None,
+            None,
+            None,
+            Rc::new(RefCell::new(PlayDrawReport::default())),
+        )
+        .with_arms(Some(arms_layer));
+        assert!(drawer.viewmodel_depth_texture_view().is_none());
+
+        let base_view = ViewPose {
+            eye: [0.0, 0.0, 150.0],
+            rotation: Rotator::new(0, 0, 0),
+            fly: false,
+        };
+        let mut snap = Snapshot::default();
+        snap.view = Some(base_view);
+        snap.sim_time = Duration::from_secs_f32(1.0);
+        snap.loadout_slots_sync = Some(Vec::new());
+        snap.story_actors = vec![StoryActorDrawInstance {
+            id: "claptrap".to_string(),
+            archetype: ow_assets::story_cast::StoryActorArchetype::Claptrap,
+            feet_pos_uu: [260.0, 0.0, 0.0],
+            yaw_rad: std::f32::consts::PI,
+            anim_role: StoryAnimRole::IntroDig,
+            anim_time_sec: 1.0,
+            visible: true,
+            scale_mul: 1.0,
+            emissive_tint: [0.0; 3],
+        }];
+        drawer.snapshot(&snap);
+        let waking_view = drawer.view.expect("waking view");
+        assert!(
+            (waking_view.eye[2] - (150.0 - 126.0)).abs() < 1e-2,
+            "expected cooked Camera bone Z=-126 to drive wake eye Z=24, got {}",
+            waking_view.eye[2]
+        );
+
+        // 3. Live Matinee director camera override takes precedence over wake/title_view when active
+        //    and clears cleanly when unset.
+        let mut synth_space = ow_object::heap::ObjectSpace::new();
+        let cam_cls = synth_space.classes.define("Engine.CameraActor", None, Vec::new()).unwrap();
+        let cam_ref = synth_space
+            .alloc(cam_cls, "SynthCam", None, ow_object::heap::Origin::Runtime)
+            .unwrap();
+        let cam_state = crate::world::matinee::DirectorCameraState {
+            view_target: cam_ref,
+            camera_group: "Camera2".to_string(),
+            transition_time: 0.0,
+            location: [420.0, -80.0, 210.0],
+            rotation: Rotator::new(100, 16384, 0),
+            fov_angle_deg: Some(45.0),
+            fade_alpha: Some(0.25),
+            color_scale: Some([1.0, 0.9, 0.8]),
+        };
+        drawer.set_matinee_director_camera(Some(cam_state));
+        drawer.snapshot(&snap);
+        let dir_view = drawer.view.expect("director view");
+        assert_eq!(dir_view.eye, [420.0, -80.0, 210.0]);
+        assert_eq!(dir_view.rotation, Rotator::new(100, 16384, 0));
+        assert_eq!(drawer.title_card_fov_deg, Some(45.0));
+        drawer.set_matinee_director_camera(None);
+    }
+
+    #[test]
+    fn viewmodel_scaled_size_matches_hdr_target_under_integrated_gpu_render_scale() {
+        // Integrated GPUs (`render_scale = 0.75`) allocate `hdr_target` at `960x540` for a
+        // `1280x720` swapchain; `draw_world` must pass the same scaled dimensions into
+        // `encode_viewmodel_pass` so `SkinnedMesh`'s `Depth32Float` matches `hdr_target`.
+        assert_eq!(crate::postprocess::scaled_size(1280, 720, 1.0), (1280, 720));
+        assert_eq!(crate::postprocess::scaled_size(1280, 720, 0.75), (960, 540));
+        assert_eq!(crate::postprocess::scaled_size(1920, 1080, 0.75), (1440, 810));
+    }
+}
+
+/// Computes the vertical ceiling (`y` in pixels) above which `+XP` popups and level-up banners
+/// should float so they never overlap either wide subtitles (`466 / 720`) or an active `p1.init`
+/// ECHO bootup banner (`BOOT SEQUENCE INITIATED` / `WEAPON DISPLAY MODULE`, `y ~= 445..545`,
+/// ceiling `432 / 720`; **UNVERIFIED** fitted host clearance).
+fn xp_banner_clearance_top_y(
+    viewport_h: u32,
+    subtitle_top_y: Option<f32>,
+    hud_bootup_active: bool,
+) -> Option<f32> {
+    if hud_bootup_active {
+        let bootup_top_y = viewport_h as f32 * (432.0 / 720.0);
+        Some(subtitle_top_y.map_or(bootup_top_y, |y| y.min(bootup_top_y)))
+    } else {
+        subtitle_top_y
     }
 }
 

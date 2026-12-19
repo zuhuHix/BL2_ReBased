@@ -1244,19 +1244,42 @@ pub fn distance_3d(a: V3, b: V3) -> f64 {
 /// Hard cap on simultaneously active grenades in [`GrenadePool`] (host bound, UNVERIFIED).
 pub const MAX_ACTIVE_GRENADES: usize = 24;
 
-/// Initial forward launch speed for lobbed / MIRV grenades, uu/s (host stand-in, UNVERIFIED).
-pub const GRENADE_LOB_FORWARD_SPEED_UU_S: f32 = 1150.0;
+/// Initial forward launch speed for lobbed / MIRV grenades, uu/s
+/// (live-confirmed `1694-1701 uu/s`, `SpeedFormula = 1700`; `docs/verification/WEAPON_PROJECTILES.md:456,534`).
+pub const GRENADE_LOB_FORWARD_SPEED_UU_S: f32 = 1700.0;
 
-/// Initial upward lob velocity bias for lobbed / MIRV grenades, uu/s (host stand-in, UNVERIFIED).
-pub const GRENADE_LOB_UP_SPEED_UU_S: f32 = 320.0;
+/// Initial upward lob velocity bias for lobbed / MIRV grenades in world Z, uu/s
+/// (`Grenade_DefaultFrag` upward bonus `270 uu/s`; `docs/verification/WEAPON_PROJECTILES.md:534`, UNVERIFIED direct view read).
+pub const GRENADE_LOB_UP_SPEED_UU_S: f32 = 270.0;
 
-/// Downward gravity acceleration applied to thrown grenades, uu/s^2 (host stand-in, UNVERIFIED).
-pub const GRENADE_GRAVITY_UU_S2: f32 = -980.0;
+/// Downward gravity acceleration applied to thrown grenades, uu/s^2
+/// (4/4 live-confirmed `-800 uu/s^2`, scale `0.8` of `1000`; `docs/verification/WEAPON_PROJECTILES.md:524`).
+pub const GRENADE_GRAVITY_UU_S2: f32 = -800.0;
 
-/// Normal bounce restitution coefficient on grenade impact (host stand-in, UNVERIFIED).
-pub const GRENADE_BOUNCE_RESTITUTION: f32 = 0.45;
+/// Normal bounce restitution coefficient on world geometry impact
+/// (4/4 live-confirmed world elasticity `0.40`; `docs/verification/WEAPON_PROJECTILES.md:514,522`).
+pub const GRENADE_BOUNCE_RESTITUTION: f32 = 0.40;
 
-/// Tangential surface friction velocity multiplier on grenade bounce (host stand-in, UNVERIFIED).
+/// Bounce restitution coefficient on damageable target impact
+/// (4/4 live-confirmed target elasticity `0.20`, no direct impact damage; `docs/verification/WEAPON_PROJECTILES.md:515,521`).
+pub const GRENADE_TARGET_BOUNCE_RESTITUTION: f32 = 0.20;
+
+/// Stock frag contact fuse started once on first world or target contact, seconds
+/// (4/4 live-confirmed `1.80-1.88 s` after first contact; `docs/verification/WEAPON_PROJECTILES.md:515,522`).
+pub const GRENADE_CONTACT_FUSE_S: f32 = 1.8;
+
+/// Stock frag maximum spawn fuse when no contact occurs, seconds
+/// (`Grenade_DefaultFrag` behaviour graph `6.0 s` spawn timer; `docs/verification/WEAPON_PROJECTILES.md:515-516,532`, UNVERIFIED live).
+pub const GRENADE_MAX_SPAWN_FUSE_S: f32 = 6.0;
+
+/// Stock frag disables radial splash damage falloff (`bDisableRadiusDamageFalloff = true`, live-confirmed
+/// `bFullDamage = true`, 7/7 pawn hits took full damage; `docs/verification/WEAPON_PROJECTILES.md:518,525`).
+pub const GRENADE_DISABLE_RADIUS_DAMAGE_FALLOFF: bool = true;
+
+/// Host stand-in collision sphere radius (uu) around damageable targets for grenade target bounces (**UNVERIFIED**).
+pub const GRENADE_TARGET_HIT_RADIUS_UU: f32 = 42.0;
+
+/// Tangential surface friction velocity multiplier on world bounce (host stand-in, UNVERIFIED).
 pub const GRENADE_BOUNCE_FRICTION: f32 = 0.78;
 
 /// Maximum instant teleport range along the look ray for `Longbow` grenades, uu (host stand-in, UNVERIFIED).
@@ -1319,7 +1342,7 @@ impl Default for GrenadeSpec {
         Self {
             damage: 120.0,
             blast_radius_uu: 380.0,
-            fuse_time_s: 1.4,
+            fuse_time_s: GRENADE_CONTACT_FUSE_S,
             element: VfxElement::Explosive,
             delivery: GrenadeDelivery::Lobbed,
             child_count: 4,
@@ -1360,9 +1383,19 @@ pub struct ActiveGrenade {
     pub is_child: bool,
     pub landed: bool,
     pub bounce_count: u8,
+    /// True once first world/target contact has armed the `spec.fuse_time_s` (`1.8 s`) contact fuse
+    /// (once-only gate; `docs/verification/WEAPON_PROJECTILES.md:515`).
+    contact_fuse_armed: bool,
     /// Deferred Longbow look ray `(origin, unit_dir)` resolved against the first `step` trace callback when
     /// [`GrenadePool::throw_grenade`] was called without an immediate world trace.
     longbow_ray: Option<([f32; 3], [f32; 3])>,
+}
+
+impl ActiveGrenade {
+    /// True once first contact has armed the stock frag contact fuse (or immediately for timed/Longbow/MIRV/Homing grenades).
+    pub const fn contact_fuse_armed(&self) -> bool {
+        self.contact_fuse_armed
+    }
 }
 
 /// Detonation event emitted when an [`ActiveGrenade`]'s fuse expires (`UNVERIFIED` host stand-in).
@@ -1403,6 +1436,73 @@ fn normalize_f3(v: [f32; 3]) -> Option<[f32; 3]> {
     }
     let out = [v[0] / l, v[1] / l, v[2] / l];
     is_finite_f3(out).then_some(out)
+}
+
+/// Earliest entry intersection of segment `prev -> next` with a sphere `(center, radius)`, returning
+/// `(t in [0, 1], hit_pos, outward_normal)` only when velocity enters the sphere (`dot(seg, normal) < 0`).
+fn segment_sphere_bounce_hit(
+    prev: [f32; 3],
+    next: [f32; 3],
+    center: [f32; 3],
+    radius: f32,
+) -> Option<(f32, [f32; 3], [f32; 3])> {
+    if !(is_finite_f3(prev) && is_finite_f3(next) && is_finite_f3(center) && radius.is_finite() && radius > 0.0) {
+        return None;
+    }
+    let dx = f64::from(next[0]) - f64::from(prev[0]);
+    let dy = f64::from(next[1]) - f64::from(prev[1]);
+    let dz = f64::from(next[2]) - f64::from(prev[2]);
+    let a = dx * dx + dy * dy + dz * dz;
+    if !a.is_finite() || a <= 1e-12 {
+        return None;
+    }
+    let mx = f64::from(prev[0]) - f64::from(center[0]);
+    let my = f64::from(prev[1]) - f64::from(center[1]);
+    let mz = f64::from(prev[2]) - f64::from(center[2]);
+    let b = mx * dx + my * dy + mz * dz;
+    let r = f64::from(radius);
+    let c = mx * mx + my * my + mz * mz - r * r;
+    if c > 0.0 && b > 0.0 {
+        return None;
+    }
+    let disc = b * b - a * c;
+    if !disc.is_finite() || disc < 0.0 {
+        return None;
+    }
+    let t = if c <= 0.0 {
+        // Already inside sphere: only trigger if still moving toward center.
+        if b < 0.0 { 0.0 } else { return None; }
+    } else {
+        (-b - sqrt_f64(disc)) / a
+    };
+    if !t.is_finite() || !(0.0..=1.0).contains(&t) {
+        return None;
+    }
+    let hit_pos = [
+        (f64::from(prev[0]) + dx * t) as f32,
+        (f64::from(prev[1]) + dy * t) as f32,
+        (f64::from(prev[2]) + dz * t) as f32,
+    ];
+    let raw_n = [
+        hit_pos[0] - center[0],
+        hit_pos[1] - center[1],
+        hit_pos[2] - center[2],
+    ];
+    let n = normalize_f3(raw_n)
+        .or_else(|| normalize_f3([-(dx as f32), -(dy as f32), -(dz as f32)]))?;
+    let seg_f = [dx as f32, dy as f32, dz as f32];
+    if dot_f3(seg_f, n) >= 0.0 {
+        return None;
+    }
+    Some((t as f32, hit_pos, n))
+}
+
+fn arm_contact_fuse(g: &mut ActiveGrenade) {
+    if !g.contact_fuse_armed {
+        g.contact_fuse_armed = true;
+        // First contact starts the contact fuse (`1.8 s` stock frag); earlier of spawn/contact timers wins.
+        g.fuse_remaining_s = g.fuse_remaining_s.min(g.spec.fuse_time_s);
+    }
 }
 
 fn detonation_shake_intensity(blast_radius_uu: f32, is_child: bool) -> f32 {
@@ -1491,9 +1591,12 @@ impl GrenadePool {
         id
     }
 
-    /// Throws a grenade from `origin` along `dir` using `spec` (`UNVERIFIED` host stand-in).
+    /// Throws a grenade from `origin` along `dir` using `spec` (stock frag ballistics confirmed live in
+    /// `docs/verification/WEAPON_PROJECTILES.md:455-485,514-547`).
     ///
-    /// - `Lobbed` / `Mirv`: launches with forward speed ~1150 uu/s + upward lob ~320 uu/s under `-980.0` uu/s^2 gravity.
+    /// - `Lobbed`: launches at `1700 uu/s` forward + `270 uu/s` upward under `-800 uu/s^2` gravity, with a
+    ///   `6.0 s` max spawn timer and once-only `spec.fuse_time_s` (`1.8 s`) contact fuse armed on first hit.
+    /// - `Mirv`: launches on the same ballistic arc with an immediate `spec.fuse_time_s` timer.
     /// - `Longbow`: teleports instantly along `dir` up to `2400 uu` (and resolves against the first hit on the next
     ///   [`GrenadePool::step`] trace callback, or immediately via [`GrenadePool::throw_grenade_with_trace`]).
     /// - `Homing`: launches forward and steers smoothly toward the nearest live target passed to [`GrenadePool::step`].
@@ -1505,8 +1608,8 @@ impl GrenadePool {
         let spec = spec.sanitized();
         let id = self.alloc_id();
 
-        let (pos, vel, landed, longbow_ray) = match spec.delivery {
-            GrenadeDelivery::Lobbed | GrenadeDelivery::Mirv => (
+        let (pos, vel, landed, longbow_ray, fuse_remaining_s, contact_fuse_armed) = match spec.delivery {
+            GrenadeDelivery::Lobbed => (
                 origin,
                 [
                     unit_dir[0] * GRENADE_LOB_FORWARD_SPEED_UU_S,
@@ -1515,6 +1618,20 @@ impl GrenadePool {
                 ],
                 false,
                 None,
+                GRENADE_MAX_SPAWN_FUSE_S,
+                false,
+            ),
+            GrenadeDelivery::Mirv => (
+                origin,
+                [
+                    unit_dir[0] * GRENADE_LOB_FORWARD_SPEED_UU_S,
+                    unit_dir[1] * GRENADE_LOB_FORWARD_SPEED_UU_S,
+                    unit_dir[2] * GRENADE_LOB_FORWARD_SPEED_UU_S + GRENADE_LOB_UP_SPEED_UU_S,
+                ],
+                false,
+                None,
+                spec.fuse_time_s,
+                true,
             ),
             GrenadeDelivery::Longbow => {
                 let end = [
@@ -1522,7 +1639,7 @@ impl GrenadePool {
                     origin[1] + unit_dir[1] * GRENADE_LONGBOW_RANGE_UU,
                     origin[2] + unit_dir[2] * GRENADE_LONGBOW_RANGE_UU,
                 ];
-                (end, [0.0, 0.0, 0.0], true, Some((origin, unit_dir)))
+                (end, [0.0, 0.0, 0.0], true, Some((origin, unit_dir)), spec.fuse_time_s, true)
             }
             GrenadeDelivery::Homing => (
                 origin,
@@ -1533,6 +1650,8 @@ impl GrenadePool {
                 ],
                 false,
                 None,
+                spec.fuse_time_s,
+                true,
             ),
         };
 
@@ -1540,11 +1659,12 @@ impl GrenadePool {
             id,
             pos,
             vel,
-            fuse_remaining_s: spec.fuse_time_s,
+            fuse_remaining_s,
             spec,
             is_child: false,
             landed,
             bounce_count: 0,
+            contact_fuse_armed,
             longbow_ray,
         }))
     }
@@ -1703,9 +1823,51 @@ impl GrenadePool {
                     continue;
                 }
 
-                if let Some((hit_pos, hit_normal)) = trace_fn(prev, next)
-                    && is_finite_f3(hit_pos)
-                {
+                // Check damageable target bounce first for ballistic grenades (0.20 restitution, no direct damage;
+                // `WEAPON_PROJECTILES.md:515,521`). Compare distance against world trace hit so nearest wins.
+                let target_hit = if matches!(g.spec.delivery, GrenadeDelivery::Lobbed | GrenadeDelivery::Mirv) {
+                    let mut best: Option<(f32, [f32; 3], [f32; 3])> = None;
+                    for &tpos in target_positions {
+                        if let Some(hit) = segment_sphere_bounce_hit(prev, next, tpos, GRENADE_TARGET_HIT_RADIUS_UU)
+                            && best.is_none_or(|(bt, _, _)| hit.0 < bt)
+                        {
+                            best = Some(hit);
+                        }
+                    }
+                    best
+                } else {
+                    None
+                };
+
+                let world_hit = trace_fn(prev, next).filter(|(hit_pos, _)| is_finite_f3(*hit_pos));
+                let use_target_hit = match (target_hit, world_hit) {
+                    (Some((_, th_pos, _)), Some((wh_pos, _))) => {
+                        let td = len_f3([th_pos[0] - prev[0], th_pos[1] - prev[1], th_pos[2] - prev[2]]);
+                        let wd = len_f3([wh_pos[0] - prev[0], wh_pos[1] - prev[1], wh_pos[2] - prev[2]]);
+                        td <= wd
+                    }
+                    (Some(_), None) => true,
+                    (None, _) => false,
+                };
+
+                if use_target_hit && let Some((_, hit_pos, n)) = target_hit {
+                    let vn = dot_f3(g.vel, n);
+                    if vn < 0.0 {
+                        let reflected = [
+                            g.vel[0] - 2.0 * n[0] * vn,
+                            g.vel[1] - 2.0 * n[1] * vn,
+                            g.vel[2] - 2.0 * n[2] * vn,
+                        ];
+                        g.vel = [
+                            reflected[0] * GRENADE_TARGET_BOUNCE_RESTITUTION,
+                            reflected[1] * GRENADE_TARGET_BOUNCE_RESTITUTION,
+                            reflected[2] * GRENADE_TARGET_BOUNCE_RESTITUTION,
+                        ];
+                    }
+                    g.pos = [hit_pos[0] + n[0], hit_pos[1] + n[1], hit_pos[2] + n[2]];
+                    g.bounce_count = g.bounce_count.saturating_add(1);
+                    arm_contact_fuse(&mut g);
+                } else if let Some((hit_pos, hit_normal)) = world_hit {
                     let n = normalize_f3(hit_normal).unwrap_or([0.0, 0.0, 1.0]);
                     let vn = dot_f3(g.vel, n);
                     if vn < 0.0 {
@@ -1722,7 +1884,8 @@ impl GrenadePool {
                     }
                     g.pos = [hit_pos[0] + n[0], hit_pos[1] + n[1], hit_pos[2] + n[2]];
                     g.bounce_count = g.bounce_count.saturating_add(1);
-                    if len_f3(g.vel) < 25.0 && n[2] > 0.5 {
+                    arm_contact_fuse(&mut g);
+                    if len_f3(g.vel) < 20.0 && n[2] > 0.5 {
                         g.vel = [0.0, 0.0, 0.0];
                         g.landed = true;
                     }
@@ -1732,8 +1895,9 @@ impl GrenadePool {
                     g.vel[1] *= GRENADE_BOUNCE_FRICTION;
                     g.vel[2] = -g.vel[2] * GRENADE_BOUNCE_RESTITUTION;
                     g.bounce_count = g.bounce_count.saturating_add(1);
+                    arm_contact_fuse(&mut g);
                     let horiz_sq = g.vel[0] * g.vel[0] + g.vel[1] * g.vel[1];
-                    if g.vel[2] < 25.0 && horiz_sq < 625.0 {
+                    if g.vel[2] < 20.0 && horiz_sq < 400.0 {
                         g.vel = [0.0, 0.0, 0.0];
                         g.landed = true;
                     }
@@ -1792,6 +1956,7 @@ impl GrenadePool {
                     is_child: true,
                     landed: false,
                     bounce_count: 0,
+                    contact_fuse_armed: true,
                     longbow_ray: None,
                 });
             }
@@ -1807,9 +1972,10 @@ impl GrenadePool {
     }
 }
 
-/// Computes linear radial splash damage for a [`GrenadeDetonationEvent`] against `target_pos` (`UNVERIFIED` host
-/// stand-in): `1.0` at blast centre falling off linearly to `0.35` at `blast_radius_uu`, and `0.0` outside or on
-/// non-finite input.
+/// Computes radial splash damage for a [`GrenadeDetonationEvent`] against `target_pos`:
+/// honours [`GRENADE_DISABLE_RADIUS_DAMAGE_FALLOFF`] (`bDisableRadiusDamageFalloff = true`, live-confirmed
+/// `bFullDamage = true` across `0..=blast_radius_uu` in `docs/verification/WEAPON_PROJECTILES.md:518,525`),
+/// returning `0.0` outside `blast_radius_uu` or on non-finite inputs.
 pub fn grenade_aoe_damage(detonation: &GrenadeDetonationEvent, target_pos: [f32; 3]) -> f32 {
     if !(detonation.damage.is_finite()
         && detonation.damage > 0.0
@@ -1829,9 +1995,13 @@ pub fn grenade_aoe_damage(detonation: &GrenadeDetonationEvent, target_pos: [f32;
     if !dist.is_finite() || dist > detonation.blast_radius_uu {
         return 0.0;
     }
-    let t = (dist / detonation.blast_radius_uu).clamp(0.0, 1.0);
-    let scale = 1.0 - t * (1.0 - GRENADE_AOE_EDGE_FALLOFF);
-    let dmg = detonation.damage * scale;
+    let dmg = if GRENADE_DISABLE_RADIUS_DAMAGE_FALLOFF {
+        detonation.damage
+    } else {
+        let t = (dist / detonation.blast_radius_uu).clamp(0.0, 1.0);
+        let scale = 1.0 - t * (1.0 - GRENADE_AOE_EDGE_FALLOFF);
+        detonation.damage * scale
+    };
     if dmg.is_finite() && dmg > 0.0 { dmg } else { 0.0 }
 }
 
@@ -2297,7 +2467,7 @@ mod tests {
         let spec = GrenadeSpec {
             damage: 250.0,
             blast_radius_uu: 400.0,
-            fuse_time_s: 2.0,
+            fuse_time_s: GRENADE_CONTACT_FUSE_S,
             element: VfxElement::Explosive,
             delivery: GrenadeDelivery::Lobbed,
             child_count: 0,
@@ -2307,37 +2477,144 @@ mod tests {
             .expect("lobbed grenade spawned");
         assert_eq!(pool.len(), 1);
         assert_eq!(pool.active()[0].id, id);
-        assert!((pool.active()[0].vel[0] - GRENADE_LOB_FORWARD_SPEED_UU_S).abs() < 1e-3);
-        assert!((pool.active()[0].vel[2] - GRENADE_LOB_UP_SPEED_UU_S).abs() < 1e-3);
+        assert!((pool.active()[0].vel[0] - 1700.0).abs() < 1e-3);
+        assert!((pool.active()[0].vel[2] - 270.0).abs() < 1e-3);
+        assert!(!pool.active()[0].contact_fuse_armed());
+        assert!((pool.active()[0].fuse_remaining_s - GRENADE_MAX_SPAWN_FUSE_S).abs() < 1e-4);
 
-        // Step through arc until at least one floor bounce occurs.
+        // Step through arc until first floor bounce arms the 1.8 s contact fuse, then through detonation.
         let mut bounced = false;
         let mut pre_bounce_vx = GRENADE_LOB_FORWARD_SPEED_UU_S;
+        let mut pre_bounce_vz = 0.0f32;
+        let mut bounce_tick = 0u32;
+        let mut detonate_tick = 0u32;
         let mut events = Vec::new();
-        for _ in 0..120 {
+        let dt = 1.0 / 60.0;
+        for tick in 1..=240u32 {
             let prev_bounces = pool.active().first().map_or(0, |g| g.bounce_count);
-            if let Some(g) = pool.active().first() {
-                if prev_bounces == 0 {
-                    pre_bounce_vx = g.vel[0];
-                }
+            if let Some(g) = pool.active().first()
+                && prev_bounces == 0
+            {
+                pre_bounce_vx = g.vel[0];
+                pre_bounce_vz = g.vel[2] + GRENADE_GRAVITY_UU_S2 * dt;
             }
-            events.extend(pool.step(1.0 / 60.0, &[], |_, _| None));
+            let step_evs = pool.step(dt, &[], |_, _| None);
+            if !step_evs.is_empty() && detonate_tick == 0 {
+                detonate_tick = tick;
+            }
+            events.extend(step_evs);
             if let Some(g) = pool.active().first()
                 && g.bounce_count > prev_bounces
                 && !bounced
             {
                 bounced = true;
-                // Friction 0.78 slowed horizontal velocity and restitution 0.45 flipped vz upward.
-                assert!((g.vel[0] - pre_bounce_vx * GRENADE_BOUNCE_FRICTION).abs() < 1e-2);
-                assert!(g.vel[2] > 0.0, "bounce must reflect vertical velocity upward");
+                bounce_tick = tick;
+                assert!(g.contact_fuse_armed());
+                assert!((g.vel[0] - pre_bounce_vx * GRENADE_BOUNCE_FRICTION).abs() < 1e-1);
+                assert!((g.vel[2] - (-pre_bounce_vz * 0.40)).abs() < 1e-1);
+                assert!((g.fuse_remaining_s - (GRENADE_CONTACT_FUSE_S - dt)).abs() < 1e-3);
             }
         }
-        assert!(bounced, "lobbed grenade must bounce off floor_z before 2.0 s fuse");
-        assert_eq!(events.len(), 1, "lobbed grenade must detonate once when fuse expires");
+        assert!(bounced, "lobbed grenade must bounce off floor_z");
+        assert_eq!(events.len(), 1, "lobbed grenade must detonate once when 1.8 s contact fuse expires");
+        let contact_to_det_s = ((detonate_tick - bounce_tick) as f32) * dt;
+        assert!(
+            (contact_to_det_s - GRENADE_CONTACT_FUSE_S).abs() <= dt + 1e-3,
+            "expected detonation ~1.8 s after first contact, got {contact_to_det_s}"
+        );
         assert!(!events[0].is_child);
         assert_eq!(events[0].element, VfxElement::Explosive);
         assert!((events[0].damage - 250.0).abs() < 1e-4);
         assert!(pool.is_empty());
+    }
+
+    #[test]
+    fn live_confirmed_frag_ballistics_world_target_bounce_and_contact_vs_spawn_fuse() {
+        // 1. Exact live-confirmed trajectory constants (WEAPON_PROJECTILES.md:455-485,514-547).
+        assert_eq!(GRENADE_LOB_FORWARD_SPEED_UU_S, 1700.0);
+        assert_eq!(GRENADE_LOB_UP_SPEED_UU_S, 270.0);
+        assert_eq!(GRENADE_GRAVITY_UU_S2, -800.0);
+        assert_eq!(GRENADE_BOUNCE_RESTITUTION, 0.40);
+        assert_eq!(GRENADE_TARGET_BOUNCE_RESTITUTION, 0.20);
+        assert_eq!(GRENADE_CONTACT_FUSE_S, 1.8);
+        assert_eq!(GRENADE_MAX_SPAWN_FUSE_S, 6.0);
+        assert!(GRENADE_DISABLE_RADIUS_DAMAGE_FALLOFF);
+
+        // Verify -800 uu/s^2 gravity slope over 0.1 s in free flight.
+        let mut sky_pool = GrenadePool::new().with_floor_z(-100_000.0);
+        sky_pool
+            .throw_grenade([0.0, 0.0, 200.0], [1.0, 0.0, 0.0], GrenadeSpec::default())
+            .expect("frag spawned");
+        let _ = sky_pool.step(0.1, &[], |_, _| None);
+        let g_air = &sky_pool.active()[0];
+        assert!((g_air.vel[0] - 1700.0).abs() < 1e-3);
+        assert!((g_air.vel[2] - (270.0 - 80.0)).abs() < 1e-3);
+        assert!(!g_air.contact_fuse_armed());
+
+        // Without any contact, open-sky frag detonates at the 6.0 s max spawn fuse.
+        assert!(sky_pool.step(5.8, &[], |_, _| None).is_empty());
+        assert_eq!(sky_pool.len(), 1);
+        let sky_det = sky_pool.step(0.15, &[], |_, _| None);
+        assert_eq!(sky_det.len(), 1);
+        assert!(sky_pool.is_empty());
+
+        // 2. Target/damageable bounce at 0.20 restitution arms the 1.8 s contact fuse once;
+        //    subsequent world bounce at 0.40 does NOT reset the fuse.
+        let mut target_pool = GrenadePool::new().with_floor_z(0.0);
+        target_pool
+            .throw_grenade([0.0, 0.0, 100.0], [1.0, 0.0, 0.0], GrenadeSpec::default())
+            .expect("target frag spawned");
+        // Place target directly ahead on the grenade's arc at x = 120.
+        let target_pos = [[120.0, 0.0, 110.0]];
+        let dt = 0.01f32;
+        let mut hit_target = false;
+        let mut elapsed = 0.0f32;
+        let mut first_contact_time = 0.0f32;
+        let mut dets = Vec::new();
+        for _ in 0..220 {
+            let pre_speed = target_pool.active().first().map_or(0.0, |g| {
+                len_f3([g.vel[0], g.vel[1], g.vel[2] + GRENADE_GRAVITY_UU_S2 * dt])
+            });
+            let prev_bounces = target_pool.active().first().map_or(0, |g| g.bounce_count);
+            elapsed += dt;
+            dets.extend(target_pool.step(dt, &target_pos, |_, _| None));
+            if !hit_target
+                && let Some(g) = target_pool.active().first()
+                && g.bounce_count > prev_bounces
+            {
+                hit_target = true;
+                first_contact_time = elapsed;
+                let post_speed = len_f3(g.vel);
+                assert!(
+                    (post_speed - pre_speed * GRENADE_TARGET_BOUNCE_RESTITUTION).abs() < 5.0,
+                    "target bounce must scale speed by 0.20 (pre={pre_speed}, post={post_speed})"
+                );
+                assert!(g.contact_fuse_armed());
+                assert!((g.fuse_remaining_s - (GRENADE_CONTACT_FUSE_S - dt)).abs() < 1e-3);
+            }
+            if !dets.is_empty() {
+                break;
+            }
+        }
+        assert!(hit_target, "grenade must bounce off damageable target");
+        assert_eq!(dets.len(), 1, "grenade must detonate 1.8 s after first contact");
+        assert!(
+            ((elapsed - first_contact_time) - GRENADE_CONTACT_FUSE_S).abs() <= dt + 1e-3,
+            "subsequent floor bounces must not reset the once-only 1.8 s contact fuse"
+        );
+
+        // 3. Earlier timer wins: late contact at t = 5.0 s leaves 1.0 s (not 1.8 s).
+        let mut late_pool = GrenadePool::new().with_floor_z(-100_000.0);
+        late_pool
+            .throw_grenade([0.0, 0.0, 200.0], [1.0, 0.0, 0.0], GrenadeSpec::default())
+            .expect("late frag spawned");
+        assert!(late_pool.step(5.0, &[], |_, _| None).is_empty());
+        // Now inject a wall hit at t = 5.01 s -> remaining spawn fuse (~0.99 s) < 1.8 s, so 6.0 s timer wins.
+        let _ = late_pool.step(0.01, &[], |_from, to| Some((to, [-1.0, 0.0, 0.0])));
+        assert!(late_pool.active()[0].contact_fuse_armed());
+        assert!(late_pool.active()[0].fuse_remaining_s < 1.05);
+        let late_det = late_pool.step(1.05, &[], |_, _| None);
+        assert_eq!(late_det.len(), 1);
     }
 
     #[test]
@@ -2452,7 +2729,8 @@ mod tests {
         assert!(pool.step(0.0, &[], |_, _| None).is_empty());
         assert_eq!(pool.len(), MAX_ACTIVE_GRENADES);
 
-        // Linear AoE falloff: 1.0 at center -> 0.675 at half-radius -> 0.35 at edge -> 0.0 outside / NaN.
+        // Stock frag has `bDisableRadiusDamageFalloff = true` (`WEAPON_PROJECTILES.md:518,525`):
+        // full damage across [0, blast_radius_uu], 0.0 outside or on NaN.
         let det = GrenadeDetonationEvent {
             pos: [100.0, 200.0, 50.0],
             blast_radius_uu: 400.0,
@@ -2462,8 +2740,8 @@ mod tests {
             is_child: false,
         };
         assert!((grenade_aoe_damage(&det, [100.0, 200.0, 50.0]) - 200.0).abs() < 1e-4);
-        assert!((grenade_aoe_damage(&det, [300.0, 200.0, 50.0]) - 135.0).abs() < 1e-4);
-        assert!((grenade_aoe_damage(&det, [500.0, 200.0, 50.0]) - 70.0).abs() < 1e-4);
+        assert!((grenade_aoe_damage(&det, [300.0, 200.0, 50.0]) - 200.0).abs() < 1e-4);
+        assert!((grenade_aoe_damage(&det, [500.0, 200.0, 50.0]) - 200.0).abs() < 1e-4);
         assert_eq!(grenade_aoe_damage(&det, [501.0, 200.0, 50.0]), 0.0);
         assert_eq!(grenade_aoe_damage(&det, [f32::NAN, 200.0, 50.0]), 0.0);
     }

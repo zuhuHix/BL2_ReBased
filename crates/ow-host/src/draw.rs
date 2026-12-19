@@ -678,6 +678,8 @@ pub enum ShadowMode {
     Factor,
     /// The texel is a distance field, thresholded at one half (UNVERIFIED reading).
     DistanceField,
+    /// Dominant directional sun/moon light is fully occluded (`visible = 0.0`, from `IrrelevantLights`).
+    Occluded,
 }
 
 /// An instance's baked lighting (module documentation).
@@ -717,8 +719,9 @@ impl Instance {
 /// What identifies a texture lighting slot: its coefficient 0 and 1 atlases and its shadow atlas.
 type LightingKey = (Option<String>, Option<String>, Option<String>);
 
-/// The lighting textures or samples a batch binds: coefficient 0 and 1 atlases (keys of
-/// [`SceneLighting::textures`]), the shadow atlas, or a per-vertex light map's samples.
+/// The lighting textures, samples, or per-instance override vertex colours a batch binds: coefficient 0 and 1
+/// atlases (keys of [`SceneLighting::textures`]), the shadow atlas, a per-vertex light map's samples, and optional
+/// per-instance `[B, G, R, A]` override vertex colours.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct LightingSlot {
@@ -726,6 +729,9 @@ pub struct LightingSlot {
     pub shadow: Option<String>,
     /// One sample per LOD 0 vertex of the batch's mesh.
     pub samples: Option<Vec<[u8; SAMPLE_BYTES]>>,
+    /// Per-instance artist-painted vertex colours (`[B, G, R, A]`), one per LOD 0 vertex of the batch's mesh
+    /// (UNVERIFIED rendering combine).
+    pub override_colors: Option<Vec<[u8; 4]>>,
 }
 
 /// One instanced draw: a mesh section and its placements, in placement order.
@@ -813,6 +819,8 @@ pub struct PlanStats {
     /// Drawn placements whose shadow map was not applied because the mesh lacks the light-map UV set (review r1 of
     /// PR #365).
     pub shadow_no_uvs: usize,
+    /// Drawn placements whose dominant directional sun/moon light is fully occluded via `IrrelevantLights`.
+    pub sun_occluded: usize,
 }
 
 impl PlanStats {
@@ -1130,13 +1138,23 @@ impl DrawPlan {
                 stats.excluded_level += 1;
                 continue;
             }
-            if p.is_hidden() {
+            // Dynamic `Engine.InterpActor` placements hidden only by actor-level `bHidden = true` (not component
+            // `HiddenGame` and not excluded by `hidden_visual_mesh`) retain a zero-scaled dynamic slot so Matinee
+            // `Visibility` tracks can unhide them in place without reallocating GPU buffers (UNVERIFIED).
+            let retain_hidden_interp = p.is_hidden()
+                && p.owner_class == "Engine.InterpActor"
+                && !p.hidden.hidden_game;
+            if p.is_hidden() && !retain_hidden_interp {
                 stats.hidden += 1;
                 continue;
             }
             let effective = scene.effective_materials(p);
             if hidden_visual_mesh(&p.mesh, &effective, &p.path, level_name, p.is_hidden()) {
-                stats.hidden_helpers += 1;
+                if retain_hidden_interp {
+                    stats.hidden += 1;
+                } else {
+                    stats.hidden_helpers += 1;
+                }
                 continue;
             }
             let mesh_id = match mesh_ids.get(&p.mesh) {
@@ -1181,6 +1199,17 @@ impl DrawPlan {
             let mirrored = affine.mirrors();
             stats.mirrored += usize::from(mirrored);
             let mut instance = Instance::new(&affine);
+            if retain_hidden_interp {
+                let o = instance.world.cols[3];
+                instance.world = Mat4 {
+                    cols: [
+                        [0.0, 0.0, 0.0, 0.0],
+                        [0.0, 0.0, 0.0, 0.0],
+                        [0.0, 0.0, 0.0, 0.0],
+                        [o[0], o[1], o[2], 1.0],
+                    ],
+                };
+            }
             let mesh = &meshes[mesh_id as usize];
             let lighting_id = match lighting.and_then(|l| l.components.get(key)) {
                 Some(light) => {
@@ -1230,10 +1259,16 @@ impl DrawPlan {
                     } else if light.shadow.is_some() {
                         stats.shadow_no_uvs += 1;
                     }
+                    if let Some(colors) = &light.override_colors
+                        && colors.len() == mesh.vertices.len()
+                    {
+                        slot.override_colors = Some(colors.clone());
+                    }
                     if slot == LightingSlot::default() {
                         None
-                    } else if slot.samples.is_some() {
-                        // Per-vertex samples belong to this component alone.
+                    } else if slot.samples.is_some() || slot.override_colors.is_some() {
+                        // Per-vertex samples and per-instance override vertex colours belong to this component alone;
+                        // keep any texture light map and shadow map on the same slot intact.
                         lightings.push(slot);
                         Some(u32::try_from(lightings.len() - 1).unwrap_or(u32::MAX))
                     } else {
@@ -1250,6 +1285,12 @@ impl DrawPlan {
                 }
                 None => None,
             };
+            if matches!(instance.light.shadow, ShadowMode::None)
+                && lighting.is_some_and(|l| l.is_sun_occluded(key))
+            {
+                instance.light.shadow = ShadowMode::Occluded;
+                stats.sun_occluded += 1;
+            }
             for (slot, range) in mesh.sections.iter().enumerate() {
                 if range.index_count == 0 {
                     stats.empty_sections += 1;
@@ -1401,3 +1442,234 @@ impl DrawPlan {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod l6_7_tests {
+    use super::*;
+    use crate::lightmap::{ComponentLight, LightMap, SceneLighting, ShadowMap};
+    use crate::scene::{
+        ActorPose, ComponentPose, HiddenFlags, MaterialStatus, MeshStatus, Placement, Scene,
+        SceneAssets, SceneMaterial, SceneMesh,
+    };
+    use ow_assets::mesh::{MeshAsset, MeshLod, MeshSection, MeshVertex};
+    use ow_core::units::Rotator;
+
+    fn synth_scene_with_three_placements() -> (Scene, ExportKey, ExportKey, ExportKey) {
+        let mut s = Scene::empty("Synth_P", SceneAssets::new(std::path::PathBuf::new()));
+        let mut lod = MeshLod::default();
+        for (pos, uv) in [
+            ([0.0, 0.0, 0.0], [0.0, 0.0]),
+            ([10.0, 0.0, 0.0], [1.0, 0.0]),
+            ([0.0, 10.0, 0.0], [0.0, 1.0]),
+        ] {
+            let mut v = MeshVertex::default();
+            v.position = pos;
+            v.normal = [0.0, 0.0, 1.0];
+            v.uvs = vec![uv, uv];
+            lod.vertices.push(v);
+        }
+        lod.indices = vec![0, 1, 2];
+        let mut sec = MeshSection::default();
+        sec.face_count = 1;
+        sec.max_vertex = 2;
+        lod.sections.push(sec);
+        let mut asset = MeshAsset::default();
+        asset.lods.push(lod);
+        s.meshes.insert("Meshes.IcePlate".into(), SceneMesh {
+            status: MeshStatus::Decoded(asset),
+            holder: None,
+            section_materials: vec![Some("Mats.Ice".into())],
+        });
+        s.materials.insert("Mats.Ice".into(), SceneMaterial {
+            class: "Engine.MaterialInstanceConstant".into(),
+            parent: None,
+            textures: Vec::new(),
+            two_sided: Some(false),
+            status: MaterialStatus::Read,
+        });
+        let pose = |x: f32| Pose::Attached {
+            actor: ActorPose {
+                location: [x, 0.0, 0.0],
+                rotation: Rotator::new(0, 0, 0),
+                draw_scale: 1.0,
+                draw_scale3d: [1.0; 3],
+            },
+            component: ComponentPose {
+                translation: [0.0; 3],
+                rotation: Rotator::new(0, 0, 0),
+                scale: 1.0,
+                scale3d: [1.0; 3],
+            },
+        };
+        let mk_p = |x: f32| Placement {
+            path: format!("TheWorld.PersistentLevel.StaticMeshActor_{x}.StaticMeshComponent_0"),
+            owner_class: "Engine.StaticMeshActor".into(),
+            mesh: "Meshes.IcePlate".into(),
+            pose: pose(x),
+            hidden: HiddenFlags { hidden_game: false, owner_hidden: false },
+            materials: Vec::new(),
+        };
+        let k1 = ExportKey { level: 0, export: 1 };
+        let k2 = ExportKey { level: 0, export: 2 };
+        let k3 = ExportKey { level: 0, export: 3 };
+        s.placements.insert(k1, mk_p(0.0));
+        s.placements.insert(k2, mk_p(100.0));
+        s.placements.insert(k3, mk_p(200.0));
+        (s, k1, k2, k3)
+    }
+
+    #[test]
+    fn lighting_slot_preserves_override_colors_alongside_texture_lightmap_and_shadow() {
+        let (s, k1, k2, k3) = synth_scene_with_three_placements();
+        let mut l = SceneLighting::default();
+        l.uv_sets.insert("Meshes.IcePlate".into(), 1);
+        let tex_lm = || LightMap::Texture {
+            textures: [Some("lightmap:Synth_P.Env".into()), Some("lightmap:Synth_P.Bounce".into()), None],
+            scales: [[1.0; 3], [2.0; 3], [0.0; 3]],
+            uv_scale: [0.5, 0.5],
+            uv_bias: [0.0, 0.0],
+        };
+        let shad = || ShadowMap {
+            texture: "lightmap:Synth_P.Shadow".into(),
+            uv_scale: [1.0, 1.0],
+            uv_bias: [0.0, 0.0],
+            shadow_factor: false,
+        };
+        let bgra = vec![[10, 20, 30, 255], [40, 50, 60, 200], [70, 80, 90, 100]];
+        // k1: texture lightmap + shadow + matching-length override_colors -> dedicated slot preserving all three!
+        l.components.insert(k1, ComponentLight {
+            light_map: Some(tex_lm()),
+            shadow: Some(shad()),
+            override_colors: Some(bgra.clone()),
+        });
+        // k2: same texture lightmap + shadow, NO override_colors -> separate shared slot with override_colors == None!
+        l.components.insert(k2, ComponentLight {
+            light_map: Some(tex_lm()),
+            shadow: Some(shad()),
+            override_colors: None,
+        });
+        // k3: override_colors ONLY (no lightmap/shadow) with wrong length (2 != 3) -> dropped cleanly (no slot).
+        l.components.insert(k3, ComponentLight {
+            light_map: None,
+            shadow: None,
+            override_colors: Some(vec![[1, 2, 3, 4]; 2]),
+        });
+
+        let plan = DrawPlan::build_lit(&s, None, Some(&l));
+        assert_eq!(plan.lightings.len(), 2);
+        let with_ov = plan.lightings.iter().find(|slot| slot.override_colors.is_some()).unwrap();
+        assert_eq!(with_ov.override_colors.as_ref(), Some(&bgra));
+        assert_eq!(with_ov.textures, [Some("lightmap:Synth_P.Env".into()), Some("lightmap:Synth_P.Bounce".into())]);
+        assert_eq!(with_ov.shadow.as_deref(), Some("lightmap:Synth_P.Shadow"));
+
+        let without_ov = plan.lightings.iter().find(|slot| slot.override_colors.is_none()).unwrap();
+        assert_eq!(without_ov.textures, with_ov.textures);
+        assert_eq!(without_ov.shadow, with_ov.shadow);
+    }
+
+    #[test]
+    fn lighting_slot_retained_for_override_colors_without_lightmap() {
+        let (s, k1, _, _) = synth_scene_with_three_placements();
+        let mut l = SceneLighting::default();
+        let bgra = vec![[255, 128, 64, 255], [10, 20, 30, 255], [0, 0, 0, 255]];
+        l.components.insert(k1, ComponentLight {
+            light_map: None,
+            shadow: None,
+            override_colors: Some(bgra.clone()),
+        });
+        let plan = DrawPlan::build_lit(&s, None, Some(&l));
+        assert_eq!(plan.lightings.len(), 1);
+        assert_eq!(plan.lightings[0].override_colors, Some(bgra));
+        assert_eq!(plan.lightings[0].textures, [None, None]);
+        assert_eq!(plan.lightings[0].shadow, None);
+    }
+
+    #[test]
+    fn b_hidden_dynamic_interp_actor_retains_zero_scaled_dynamic_slot() {
+        let (mut s, k1, k2, _) = synth_scene_with_three_placements();
+        let interp = s.placements.get_mut(&k1).unwrap();
+        interp.path = "TheWorld.PersistentLevel.InterpActor_7.StaticMeshComponent_0".into();
+        interp.owner_class = "Engine.InterpActor".into();
+        interp.hidden = HiddenFlags { hidden_game: false, owner_hidden: true };
+
+        let hidden_static = s.placements.get_mut(&k2).unwrap();
+        hidden_static.hidden = HiddenFlags { hidden_game: false, owner_hidden: true };
+
+        let plan = DrawPlan::build(&s);
+        assert!(plan.dynamic_placements.contains_key(&k1), "bHidden InterpActor must retain dynamic slot");
+        assert!(!plan.dynamic_placements.contains_key(&k2));
+        assert_eq!(plan.stats.hidden, 1, "only static hidden placement is skipped");
+        let r = plan.dynamic_placements[&k1][0];
+        let inst = plan.batches[r.batch].instances[r.instance];
+        assert_eq!(inst.world.cols[0], [0.0; 4]);
+        assert_eq!(inst.world.cols[1], [0.0; 4]);
+        assert_eq!(inst.world.cols[2], [0.0; 4]);
+    }
+
+    #[test]
+    fn sun_occluded_sets_shadow_mode_occluded_without_overriding_shadow_map() {
+        let (s, k1, k2, k3) = synth_scene_with_three_placements();
+        let mut l = SceneLighting::default();
+        l.uv_sets.insert("Meshes.IcePlate".into(), 1);
+        // k1: FLightMap1D indoor wall, no shadow map, sun_occluded -> ShadowMode::Occluded.
+        l.components.insert(
+            k1,
+            ComponentLight {
+                light_map: Some(LightMap::Vertex {
+                    samples: vec![[20, 90, 220, 0, 0, 0, 0, 0]; 3],
+                    scales: [[1.0; 3], [0.0; 3], [0.0; 3]],
+                }),
+                shadow: None,
+                override_colors: None,
+            },
+        );
+        l.sun_occluded.insert(k1);
+        // k2: has an explicit sun ShadowMap2D -> ShadowMode::DistanceField wins even if marked.
+        l.components.insert(
+            k2,
+            ComponentLight {
+                light_map: None,
+                shadow: Some(ShadowMap {
+                    texture: "lightmap:Synth_P.Shadow".into(),
+                    uv_scale: [1.0, 1.0],
+                    uv_bias: [0.0, 0.0],
+                    shadow_factor: false,
+                }),
+                override_colors: None,
+            },
+        );
+        l.sun_occluded.insert(k2);
+        // k3: outdoor placement, no shadow map, NOT sun_occluded -> ShadowMode::None.
+        l.components.insert(
+            k3,
+            ComponentLight {
+                light_map: None,
+                shadow: None,
+                override_colors: None,
+            },
+        );
+
+        let plan = DrawPlan::build_lit(&s, None, Some(&l));
+        assert_eq!(plan.stats.sun_occluded, 1);
+        assert_eq!(plan.stats.shadowed, 1);
+        assert_eq!(plan.stats.lit_vertex, 1);
+
+        let mut occluded_count = 0usize;
+        let mut df_count = 0usize;
+        let mut none_count = 0usize;
+        for b in &plan.batches {
+            for inst in &b.instances {
+                match inst.light.shadow {
+                    ShadowMode::Occluded => {
+                        assert_eq!(inst.light.mode, LightMode::Vertex);
+                        occluded_count += 1;
+                    }
+                    ShadowMode::DistanceField => df_count += 1,
+                    ShadowMode::None => none_count += 1,
+                    other => panic!("unexpected shadow mode {other:?}"),
+                }
+            }
+        }
+        assert_eq!((occluded_count, df_count, none_count), (1, 1, 1));
+    }
+}

@@ -563,6 +563,8 @@ pub struct Snapshot {
     pub story_world_sfx_events: Vec<StoryWorldSfxEvent>,
     /// True when the player is actively sprinting (drives unarmed `1st_Person_Unarmed.Sprint` hands).
     pub player_sprinting: bool,
+    /// True once the ECHO HUD has booted (always `true` outside fresh pre-ECHO `Glacial_P`).
+    pub hud_booted: bool,
 }
 
 /// Compact driving telemetry HUD snapshot emitted while the player is driving a Catch-A-Ride vehicle
@@ -673,6 +675,7 @@ impl Default for Snapshot {
             story_dialog_requests: Vec::new(),
             story_world_sfx_events: Vec::new(),
             player_sprinting: false,
+            hud_booted: true,
         }
     }
 }
@@ -939,6 +942,7 @@ impl Simulation for StubWorld {
             story_dialog_requests: Vec::new(),
             story_world_sfx_events: Vec::new(),
             player_sprinting: false,
+            hud_booted: true,
         })
     }
 }

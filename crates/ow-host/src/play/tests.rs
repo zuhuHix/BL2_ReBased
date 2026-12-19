@@ -6270,7 +6270,8 @@ fn wd_int_melee_strike_deals_level_and_roid_scaled_damage_stagger_and_cues() {
     let mut saw_impact = false;
     let mut saw_hitmarker = false;
     let mut saw_stagger = false;
-    for _ in 0..10 {
+    // Live-confirmed BL2 melee impact fires at 0.30 s (~18 ticks at 60 Hz; CONTROLS.md:74-81).
+    for _ in 0..22 {
         let snap = sim.step(&[], FRAME_60).unwrap();
         if snap.extra_audio_cues.contains(&PlayAudioCue::MeleeImpact) {
             saw_impact = true;
@@ -6318,7 +6319,10 @@ fn wd_int_ads_smoothly_zooms_fov_tightens_spread_and_updates_viewmodel_pose() {
         min_spread_mult = min_spread_mult.min(sim.ads_state().spread_multiplier());
     }
     assert!(max_ads_blend > 0.95, "ADS blend must smoothly reach ~1.0 (got {max_ads_blend})");
-    assert!(min_fov < 72.0, "ADS must smoothly narrow camera FOV from 90 deg (got {min_fov})");
+    assert!(
+        min_fov < 88.5,
+        "ADS vertical-tangent AimedFov must narrow camera FOV from 90 deg (got {min_fov})"
+    );
     assert!(
         min_spread_mult < 0.35,
         "ADS must tighten spread_multiplier toward 0.28 (got {min_spread_mult})"
@@ -7597,10 +7601,11 @@ fn phase_bc_live_wire_opening_combat_map_encounters_loot_xp_and_campaign_turn_in
         "Sanctuary_P must not alter lighting/atmosphere"
     );
 
-    // 2. Glacial_P combat map with a single Bullymong den directly ahead + synthetic campaign mission.
+    // 2. Cove_P (Southern Shelf Bay) snow combat map with a single Bullymong den directly ahead
+    //    + synthetic campaign mission (non-Glacial snow map without vehicles or Ch1 story ownership).
     let spawn = WorldEnemySpawnPoint {
-        id: "synth.glacial.den0".to_string(),
-        level_name: "Glacial_P".to_string(),
+        id: "synth.cove.den0".to_string(),
+        level_name: "Cove_P".to_string(),
         location: [420.0, 0.0, 44.0],
         yaw_deg: 180.0,
         archetype: WorldEnemyKind::BullymongMonglet,
@@ -7623,10 +7628,10 @@ fn phase_bc_live_wire_opening_combat_map_encounters_loot_xp_and_campaign_turn_in
         prerequisite_ids: Vec::new(),
         next_mission_ids: Vec::new(),
         giver_npc: "Claptrap".to_string(),
-        giver_map: "Glacial_P".to_string(),
+        giver_map: "Cove_P".to_string(),
         giver_location_uu: [80.0, 0.0, 44.0],
         turn_in_npc: "Claptrap".to_string(),
-        turn_in_map: "Glacial_P".to_string(),
+        turn_in_map: "Cove_P".to_string(),
         turn_in_location_uu: [80.0, 0.0, 44.0],
         accept_dialog_toast: "Claptrap: Clear that bullymong!".to_string(),
         ready_dialog_toast: "Claptrap: Nice shot! Come turn it in.".to_string(),
@@ -7640,7 +7645,7 @@ fn phase_bc_live_wire_opening_combat_map_encounters_loot_xp_and_campaign_turn_in
             },
             progress: 0,
             waypoint_uu: Some([420.0, 0.0, 44.0]),
-            map_name: "Glacial_P".to_string(),
+            map_name: "Cove_P".to_string(),
         }],
         reward_xp: 250,
         reward_money: 120,
@@ -7653,7 +7658,7 @@ fn phase_bc_live_wire_opening_combat_map_encounters_loot_xp_and_campaign_turn_in
     let high_dmg_slot = synthetic_test_slot(250.0, 0.15, 12, 1.5);
     let aimed_mover = Mover::spawn(MovementParams::maya(), [0.0, 0.0, 44.0], Rotator::new(0, 0, 0));
     let mut sim = PlayWorld::new(world(), aimed_mover, None, Rc::clone(&stats))
-        .with_map_name("Glacial_P")
+        .with_map_name("Cove_P")
         .with_loadout(PlayLoadout::new(vec![high_dmg_slot]))
         .with_world_encounters(director)
         .with_campaign_missions(CampaignMissionRunner::from_missions(vec![mission]));
@@ -7747,7 +7752,7 @@ fn phase_bc_live_wire_all_six_vault_hunter_action_skills_trigger_live_on_f() {
         WorldEncounterDirector::new(
             vec![WorldEnemySpawnPoint {
                 id: "synth.vh.enemy0".to_string(),
-                level_name: "Glacial_P".to_string(),
+                level_name: "Frost_P".to_string(),
                 location: [400.0, 0.0, 44.0],
                 yaw_deg: 180.0,
                 archetype: WorldEnemyKind::BossKnuckleDragger,
@@ -7765,7 +7770,7 @@ fn phase_bc_live_wire_all_six_vault_hunter_action_skills_trigger_live_on_f() {
 
     // 1. Maya (Siren): Phaselock with Helios + Ruin + Cloud Kill trigger + Fleet speed boost.
     let mut maya = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
-        .with_map_name("Glacial_P")
+        .with_map_name("Frost_P")
         .with_world_encounters(make_enemy_director());
     maya.apply_skill_modifiers(LiveMayaSkillModifiers {
         phaselock_unlocked: true,
@@ -7796,7 +7801,7 @@ fn phase_bc_live_wire_all_six_vault_hunter_action_skills_trigger_live_on_f() {
 
     // 2. Axton (Commando): Sabre Turret deploys actor proxy and auto-fires on world enemy.
     let mut axton = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
-        .with_map_name("Glacial_P")
+        .with_map_name("Frost_P")
         .with_world_encounters(make_enemy_director());
     axton.select_vault_hunter(VaultHunterClass::Commando);
     let _ = axton.step(&[], FRAME_60).unwrap();
@@ -7841,7 +7846,7 @@ fn phase_bc_live_wire_all_six_vault_hunter_action_skills_trigger_live_on_f() {
 
     // 5. Gaige (Mechromancer): Deathtrap deploys hovering companion proxy and attacks world enemy.
     let mut gaige = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
-        .with_map_name("Glacial_P")
+        .with_map_name("Frost_P")
         .with_world_encounters(make_enemy_director());
     gaige.select_vault_hunter(VaultHunterClass::Mechromancer);
     let _ = gaige.step(&[], FRAME_60).unwrap();
@@ -8180,48 +8185,73 @@ fn story_c3_glacial_live_play_emits_opening_hud_beats_ground_snapped_claptrap_an
         .with_campaign_save(CampaignSaveState::new_game_opening());
 
     let snap = sim.step(&[], FRAME_60).unwrap();
+    // Frame 1 on fresh `Glacial_P` starts pre-ECHO (no HUD chrome, no premature discovery/bootup/ECHO portrait).
+    assert!(
+        !snap.hud_booted,
+        "fresh Glacial_P Frame 1 must stay pre-ECHO until Claptrap hands over the ECHO"
+    );
+    assert!(
+        snap.world_discovery.is_none()
+            && snap.hud_bootup.is_none()
+            && snap.echo_caller.is_none()
+            && snap.mission_fanfare.is_none(),
+        "opening HUD beats must wait for Claptrap ECHO handover instead of colliding on Frame 1"
+    );
 
-    let wd = snap
-        .world_discovery
-        .as_ref()
-        .expect("Glacial_P opening frame must emit WorldDiscovery banner");
+    let frame1_snap = snap.clone();
+    assert!(
+        !frame1_snap.story_dialog_requests.is_empty(),
+        "Glacial_P opening frame must emit at least one in-person Claptrap DialogLineRequest"
+    );
+
+    // Move next to Claptrap to receive the ECHO device and boot the HUD.
+    let claptrap_pos = snap
+        .story_actors
+        .iter()
+        .find(|a| a.archetype == StoryActorArchetype::Claptrap)
+        .expect("Claptrap must be present on Glacial_P Frame 1")
+        .feet_pos_uu;
+    let mut handover_snap = snap.clone();
+    let mut got_wd = None;
+    let mut got_bootup = None;
+    let mut got_fanfare = None;
+    sim.mover.location = [
+        f64::from(claptrap_pos[0]) - 60.0,
+        f64::from(claptrap_pos[1]),
+        f64::from(claptrap_pos[2]) + 42.0,
+    ];
+    for _ in 0..5 {
+        handover_snap = sim.step(&[], FRAME_60).unwrap();
+        if handover_snap.world_discovery.is_some() {
+            got_wd = handover_snap.world_discovery.clone();
+        }
+        if handover_snap.hud_bootup.is_some() {
+            got_bootup = handover_snap.hud_bootup;
+        }
+        if handover_snap.mission_fanfare.is_some() {
+            got_fanfare = handover_snap.mission_fanfare.clone();
+        }
+    }
+    assert!(
+        handover_snap.hud_booted,
+        "approaching Claptrap must hand over the ECHO and set hud_booted"
+    );
+    let wd = got_wd.expect("Claptrap ECHO handover must emit WorldDiscovery banner");
     assert_eq!(wd.area_name, "WINDSHEAR WASTE");
     assert!(wd.is_first_discovery);
 
-    let bootup = snap
-        .hud_bootup
-        .expect("Glacial_P opening frame must emit Claptrap p1.init HudBootup");
+    let bootup = got_bootup.expect("Claptrap ECHO handover must emit p1.init HudBootup");
     assert!(bootup.active);
 
-    let echo = snap
-        .echo_caller
-        .as_ref()
-        .expect("Glacial_P opening frame must emit EchoCaller popup");
-    assert!(echo.active);
-    assert!(
-        echo.portrait_url
-            .as_deref()
-            .is_some_and(|u| u.to_ascii_lowercase().contains("claptrap")),
-        "expected Echo-Claptrap portrait URL, got {:?}",
-        echo.portrait_url
-    );
-
-    let fanfare = snap
-        .mission_fanfare
-        .as_ref()
-        .expect("Glacial_P opening frame must emit MY FIRST GUN mission fanfare");
+    let fanfare = got_fanfare.expect("Claptrap ECHO handover must emit MY FIRST GUN mission fanfare");
     assert_eq!(fanfare.mission_title, "MY FIRST GUN");
 
+    let snap = handover_snap;
     let tracker = snap
         .mission_tracker
         .as_ref()
         .expect("Glacial_P must populate Snapshot::mission_tracker with MY FIRST GUN");
     assert_eq!(tracker.mission, "MY FIRST GUN");
-
-    assert!(
-        !snap.story_dialog_requests.is_empty(),
-        "Glacial_P opening frame must emit at least one Wwise ECHO DialogLineRequest"
-    );
 
     let claptrap = snap
         .story_actors
@@ -8884,4 +8914,370 @@ fn player_sprint_shift_toggle_hold_speed_fov_and_cancel_rules() {
     sim.step(&[HostCommand::Play(inp), HostCommand::PlayActions(pause_act)], FRAME_60).unwrap();
     sim.step(&[HostCommand::Play(inp)], FRAME_60).unwrap();
     assert!(!sim.is_sprinting(), "resuming from Pause while holding W must not auto-resume sprint");
+}
+
+#[test]
+fn face_power_switch_aims_elevated_to_center_wall_button_and_suppresses_unverified_subtitles() {
+    use crate::early_campaign::CookedChapter1Anchors;
+    use crate::play::script::parse_play_script;
+
+    // Place the synthetic power switch at Z = 18.0 above the test floor (Z = 0.0) so
+    // `face_power_switch`'s `floor_z_probe = sw[2] - 18.0` lands right on the floor with
+    // zero post-teleport step-down shift during the tick.
+    let sw = [400.0f32, 0.0, 18.0];
+    let mut sim = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_map_name("Glacial_P")
+        .with_campaign_save(CampaignSaveState::new_game_opening())
+        .with_cooked_chapter1_anchors(CookedChapter1Anchors {
+            power_switch: Some(sw),
+            ..CookedChapter1Anchors::default()
+        })
+        .with_play_script(parse_play_script("face_power_switch\n").unwrap());
+
+    // Frame 1 executes `face_power_switch` AND with empty `GameTextCatalog` must NOT display
+    // `[UNVERIFIED]` stand-in narration as a subtitle.
+    let s0 = sim.step(&[], FRAME_60).unwrap();
+    assert!(
+        !s0.story_dialog_requests.is_empty(),
+        "opening frame should still emit Wwise VO dialog request"
+    );
+    assert!(
+        s0.dialog_subtitle.is_none(),
+        "unlocalized [UNVERIFIED] stand-in narration must not appear in dialog_subtitle, got {:?}",
+        s0.dialog_subtitle
+    );
+
+    let eye = sim.mover().eye();
+    let expected_elevated = frame::direction_to_rotator([
+        (f64::from(sw[0]) - eye[0]) as f32,
+        (f64::from(sw[1]) - eye[1]) as f32,
+        (f64::from(sw[2]) + 34.0 - eye[2]) as f32,
+    ]);
+    let raw_anchor_look = frame::direction_to_rotator([
+        (f64::from(sw[0]) - eye[0]) as f32,
+        (f64::from(sw[1]) - eye[1]) as f32,
+        (f64::from(sw[2]) - eye[2]) as f32,
+    ]);
+    let actual_pitch = frame::normalize_axis(sim.mover().view.pitch);
+    let expected_pitch = frame::normalize_axis(expected_elevated.pitch).clamp(
+        sim.mover().params.view_pitch_min,
+        sim.mover().params.view_pitch_max,
+    );
+    let raw_pitch = frame::normalize_axis(raw_anchor_look.pitch);
+    assert!(
+        (actual_pitch - expected_pitch).abs() <= 200,
+        "face_power_switch must aim at sw[2] + 34.0 within 1.1 deg (actual_pitch={actual_pitch}, expected_pitch={expected_pitch})"
+    );
+    assert!(
+        actual_pitch > raw_pitch + 1000,
+        "elevated look target (+34 uu) must pitch clearly higher than aiming at sw[2] directly ({actual_pitch} vs {raw_pitch})"
+    );
+}
+
+#[test]
+fn l5_g1_glacial_single_combat_owner_boss_intro_freeze_and_health_gate() {
+    use crate::ai::{WorldEncounterDirector, WorldEnemyKind, WorldEnemySpawnPoint};
+    use crate::down::DownPhase;
+    use crate::early_campaign::{FLAG_GLACIAL_GATE_UNLOCKED, FLAG_GOT_FIRST_GUN};
+    use crate::loadout::CampaignStartProfile;
+    use crate::overlay::MinimapBlipKind;
+    use crate::sanctuary_slice::{SanctuaryRangeCombatState, SanctuaryRangeCombatant};
+    use ow_assets::story_cast::StoryActorArchetype;
+    use ow_save::campaign::CampaignSaveState;
+
+    // Build a Glacial_P PlayWorld initialized with BOTH EarlyCampaignController (at the Knuckle
+    // Dragger arena beat) AND a generic WorldEncounterDirector carrying duplicate BossKnuckleDragger
+    // and Bullymong dens (the exact Loop 4 double-simulation failure mode).
+    let mut save = CampaignSaveState::new_game_opening();
+    save.mark_story_flag(FLAG_GOT_FIRST_GUN);
+    save.mark_story_flag(FLAG_GLACIAL_GATE_UNLOCKED);
+
+    let duplicate_glacial_spawns = vec![
+        WorldEnemySpawnPoint {
+            id: "Glacial_Dynamic.TheWorld:PersistentLevel.PopulationOpportunityDen_0".to_string(),
+            level_name: "Glacial_Dynamic".to_string(),
+            location: [400.0, 0.0, 0.0],
+            yaw_deg: 180.0,
+            archetype: WorldEnemyKind::BossKnuckleDragger,
+            is_boss: true,
+            den_radius_uu: 120.0,
+            max_active: 1,
+            respawn_delay_sec: 300.0,
+        },
+        WorldEnemySpawnPoint {
+            id: "Glacial_Dynamic.TheWorld:PersistentLevel.PopulationOpportunityDen_1".to_string(),
+            level_name: "Glacial_Dynamic".to_string(),
+            location: [350.0, 120.0, 0.0],
+            yaw_deg: 180.0,
+            archetype: WorldEnemyKind::BullymongAdult,
+            is_boss: false,
+            den_radius_uu: 120.0,
+            max_active: 2,
+            respawn_delay_sec: 300.0,
+        },
+        WorldEnemySpawnPoint {
+            id: "Glacial_Dynamic.TheWorld:PersistentLevel.PopulationOpportunityDen_2".to_string(),
+            level_name: "Glacial_Dynamic".to_string(),
+            location: [350.0, -120.0, 0.0],
+            yaw_deg: 180.0,
+            archetype: WorldEnemyKind::BullymongMonglet,
+            is_boss: false,
+            den_radius_uu: 120.0,
+            max_active: 3,
+            respawn_delay_sec: 300.0,
+        },
+    ];
+    let director = WorldEncounterDirector::new(duplicate_glacial_spawns, 0x574F_524C_445F_4149)
+        .with_enemy_level(1);
+
+    let open_floor = CollisionWorld::new(vec![cuboid(
+        [-8000.0, -8000.0, -100.0],
+        [8000.0, 8000.0, 0.0],
+        0,
+    )]);
+    let profile = CampaignStartProfile::for_map("Glacial_P");
+    let mut sim = PlayWorld::new(open_floor, pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_map_name("Glacial_P")
+        .with_campaign_start_profile(&profile)
+        .with_campaign_save(save)
+        .with_world_encounters(director);
+
+    // (a) Story-owned Knuckle Dragger & Bullymong generic duplicates are filtered BEFORE activation
+    //     and NOT reseeded by `maybe_seed_outdoor_encounters`.
+    assert!(
+        sim.world_encounters().unwrap().spawns().is_empty(),
+        "story-owned Glacial_P BossKnuckleDragger & Bullymong dens must be stripped from WorldEncounterDirector"
+    );
+    let s0 = sim.step(&[], FRAME_60).unwrap();
+    assert!(
+        sim.world_encounters().unwrap().active_enemy_count() == 0,
+        "zero generic duplicate enemies may activate on Glacial_P"
+    );
+    assert!(
+        sim.sanctuary_range().combatants().is_empty(),
+        "maybe_seed_outdoor_encounters must NOT reseed sanctuary_range duplicates on Glacial_P"
+    );
+    let story_kd_count = s0
+        .story_actors
+        .iter()
+        .filter(|a| a.archetype == StoryActorArchetype::BossKnuckleDragger)
+        .count();
+    assert_eq!(
+        story_kd_count, 1,
+        "exactly one logical Knuckle Dragger actor must exist on Glacial_P"
+    );
+    let minimap_kd_count = s0
+        .minimap
+        .as_ref()
+        .map(|m| {
+            m.blips
+                .iter()
+                .filter(|b| {
+                    b.kind == MinimapBlipKind::Enemy
+                        && b.host_label
+                            .as_deref()
+                            .is_some_and(|l| l.to_ascii_lowercase().contains("knuckle"))
+                })
+                .count()
+        })
+        .unwrap_or(0);
+    assert_eq!(
+        minimap_kd_count, 1,
+        "minimap must show exactly one Knuckle Dragger marker"
+    );
+
+    // (b) Attach a non-story synthetic hostile in BOTH `WorldEncounterDirector` (LoaderBot) AND
+    //     `sanctuary_range` + an in-flight enemy projectile right on top of Maya, then step into
+    //     Knuckle Dragger's boss-intro trigger radius: Maya MUST take EXACTLY 0 incoming damage
+    //     on the trigger tick AND across the ENTIRE boss_intro_card duration!
+    let kd_pos = s0
+        .story_actors
+        .iter()
+        .find(|a| a.archetype == StoryActorArchetype::BossKnuckleDragger)
+        .expect("Knuckle Dragger must be present")
+        .feet_pos_uu;
+    let half_h = sim.player_capsule_half_height();
+    let player_stand = [
+        f64::from(kd_pos[0]) - 474.0,
+        f64::from(kd_pos[1]),
+        f64::from(kd_pos[2]) + half_h,
+    ];
+    let non_story_dir = WorldEncounterDirector::new(
+        vec![WorldEnemySpawnPoint {
+            id: "synth.non_story.melee_probe".to_string(),
+            level_name: "Glacial_P".to_string(),
+            location: [player_stand[0] + 40.0, player_stand[1], player_stand[2]],
+            yaw_deg: 180.0,
+            archetype: WorldEnemyKind::PsychoMelee,
+            is_boss: false,
+            den_radius_uu: 64.0,
+            max_active: 1,
+            respawn_delay_sec: 300.0,
+        }],
+        0xCAFE_BABE,
+    )
+    .with_enemy_level(1);
+    sim = sim.with_world_encounters(non_story_dir);
+
+    let mut skirm = SanctuaryRangeCombatant::new_hostile_skirmisher([
+        player_stand[0] + 80.0,
+        player_stand[1],
+        player_stand[2],
+    ]);
+    skirm.attack_interval_sec = 0.05;
+    skirm.attack_cooldown_sec = 0.0;
+    skirm.attack_damage = 45.0;
+    let mut range = SanctuaryRangeCombatState::empty();
+    range.spawn_combatant(skirm);
+    sim = sim.with_sanctuary_range(range);
+
+    // Inject an in-flight enemy projectile aimed straight at Maya's chest.
+    sim.enemy_projectiles.push(combat::ActiveEnemyProjectile {
+        origin: [player_stand[0] as f32 + 120.0, player_stand[1] as f32, player_stand[2] as f32 + 40.0],
+        position: [player_stand[0] + 10.0, player_stand[1], player_stand[2] + 40.0],
+        velocity: [-600.0, 0.0, 0.0],
+        damage: 40.0,
+        element: None,
+        remaining_sec: 2.0,
+    });
+
+    sim.mover.location = player_stand;
+    sim.mover.view = Rotator::new(0, 0, 0);
+    let hp_before_intro = sim.host_health();
+    assert!(
+        (hp_before_intro - 90.0).abs() < 1e-3,
+        "Lv 1 Maya on Glacial_P must start at 90.0 HP, got {hp_before_intro}"
+    );
+
+    let s_trigger = sim.step(&[], FRAME_60).unwrap();
+    assert!(
+        s_trigger.boss_intro_card.is_some(),
+        "approaching Knuckle Dragger at 474 uu must trigger boss_intro_card"
+    );
+    assert_eq!(
+        sim.host_health(),
+        hp_before_intro,
+        "Maya must take EXACTLY 0 damage on the boss_intro_card trigger tick"
+    );
+    assert_eq!(
+        sim.enemy_projectiles.len(),
+        1,
+        "in-flight enemy projectile must freeze during boss_intro_card trigger tick"
+    );
+
+    // Step across the full boss intro card (up to 6.0 s = 360 ticks at 60 Hz, covering the
+    // 4.65 s Knuckle Dragger title-card window): ZERO damage across every active tick.
+    let mut active_card_ticks = 0u32;
+    for _ in 0..360 {
+        let snap = sim.step(&[], FRAME_60).unwrap();
+        if snap.boss_intro_card.is_some() {
+            active_card_ticks += 1;
+            assert_eq!(
+                sim.host_health(),
+                hp_before_intro,
+                "Maya must take EXACTLY 0 damage while boss_intro_card is active (tick {active_card_ticks})"
+            );
+            assert_eq!(
+                sim.enemy_projectiles.len(),
+                1,
+                "in-flight enemy projectiles must stay frozen across boss_intro_card"
+            );
+        } else if active_card_ticks > 0 {
+            break;
+        }
+    }
+    assert!(
+        active_card_ticks >= 140,
+        "expected >= 2.3s of active boss_intro_card ticks at 60Hz, saw {active_card_ticks}"
+    );
+
+    // Confirm the test-only probes unfroze once the card expired, then remove them and restore
+    // Maya's fresh post-intro 90.0 HP to test pure Chapter 1 single-owner Glacial combat.
+    assert!(
+        sim.host_health() < hp_before_intro,
+        "non-story probes must unfreeze cleanly once boss_intro_card expires"
+    );
+    sim.world_encounters = None;
+    sim.enemy_projectiles.clear();
+    sim.sanctuary_range = SanctuaryRangeCombatState::empty();
+    sim.host_health = hp_before_intro;
+    sim.host_shield = 0.0;
+
+    // (c1) Stand stationary for 3.8 seconds (228 ticks at 60 Hz) after the boss intro ends:
+    //      Knuckle Dragger & flanking Bullymongs deal real damage, yet Lv 1 unshielded Maya (90 HP)
+    //      SURVIVES without entering FFYL!
+    let mut last_combat_snap = Snapshot::default();
+    for _ in 0..228 {
+        last_combat_snap = sim.step(&[], FRAME_60).unwrap();
+    }
+    assert!(
+        sim.host_health() < hp_before_intro,
+        "Knuckle Dragger & Bullymongs must actively deal damage after boss intro ends"
+    );
+    assert!(
+        sim.host_health() > 0.0 && sim.host_down().phase() == DownPhase::Alive,
+        "Lv 1 unshielded Maya (90 HP) must survive 3.8s stationary window after intro without FFYL (hp={}, phase={:?})",
+        sim.host_health(),
+        sim.host_down().phase()
+    );
+    let boss_bar_before_shot = last_combat_snap
+        .hud
+        .as_ref()
+        .and_then(|h| h.boss_enemy_hud.as_ref())
+        .expect("single logical Knuckle Dragger must drive boss_enemy_hud")
+        .clone();
+    assert!(boss_bar_before_shot.display_name.to_ascii_lowercase().contains("knuckle"));
+
+    // Step clear of flanking monglets (on the +X side of Knuckle Dragger), aim directly at
+    // Knuckle Dragger's chest, and verify the single logical boss bar drops cleanly (never masked
+    // by a phantom Lv-01 full-HP bar).
+    let live_kd = sim
+        .early_campaign()
+        .unwrap()
+        .actor_position("knuckle_dragger")
+        .expect("live KD pos");
+    let kd_snapped_z = sim.snap_story_actor_feet_z(live_kd);
+    sim.mover.location = [
+        f64::from(live_kd[0]) + 180.0,
+        f64::from(live_kd[1]),
+        f64::from(kd_snapped_z) + half_h,
+    ];
+    let look = frame::direction_to_rotator([
+        (f64::from(live_kd[0]) - sim.mover.eye()[0]) as f32,
+        (f64::from(live_kd[1]) - sim.mover.eye()[1]) as f32,
+        (f64::from(kd_snapped_z) + 75.0 - sim.mover.eye()[2]) as f32,
+    ]);
+    sim.mover.view = look;
+    let fire = PlayInput { fire: true, ..PlayInput::default() };
+    let _ = sim.step(&[HostCommand::Play(fire)], FRAME_60).unwrap();
+    let s_after_shot = sim.step(&[HostCommand::Play(PlayInput::default())], FRAME_60).unwrap();
+    let boss_bar_after_shot = s_after_shot
+        .hud
+        .as_ref()
+        .and_then(|h| h.boss_enemy_hud.as_ref())
+        .expect("damaged Knuckle Dragger must remain in boss_enemy_hud");
+    assert!(
+        boss_bar_after_shot.health_frac < boss_bar_before_shot.health_frac,
+        "shooting Knuckle Dragger must drop the single logical boss bar ({} -> {})",
+        boss_bar_before_shot.health_frac,
+        boss_bar_after_shot.health_frac
+    );
+
+    // (c2) Verify AI incoming damage routes through Stage 15 health-gate protection (`down.rs:1985`):
+    //      from full 90/90 HP (> 50%), a single massive 500-damage AI hit must NOT down Maya into FFYL
+    //      and must activate `health_gate_remaining_sec() > 0.0`.
+    sim.host_health = 90.0;
+    sim.host_max_health = 90.0;
+    sim.host_shield = 0.0;
+    sim.apply_incoming_world_enemy_damage(500.0, [player_stand[0] + 100.0, player_stand[1], player_stand[2]]);
+    assert!(
+        sim.host_health() > 0.0 && sim.host_down().phase() == DownPhase::Alive,
+        "massive AI hit from >50% HP must be caught by Stage 15 health-gate (hp={}, phase={:?})",
+        sim.host_health(),
+        sim.host_down().phase()
+    );
+    assert!(
+        sim.host_down().health_gate_remaining_sec() > 0.0,
+        "Stage 15 health-gate protection timer must arm after clamping a lethal AI hit"
+    );
 }

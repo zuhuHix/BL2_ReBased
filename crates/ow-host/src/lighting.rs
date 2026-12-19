@@ -93,11 +93,47 @@ pub const MAX_TRANSIENT_LIGHTS: usize = 16;
 pub const DEFAULT_MUZZLE_FLASH_INTENSITY: f32 = 4.0;
 /// Default muzzle flash distance falloff exponent (**UNVERIFIED** host stand-in).
 pub const DEFAULT_MUZZLE_FLASH_FALLOFF: f32 = 1.8;
-/// Vivid Siren magenta/cyan Phaselock orb light parameters (**UNVERIFIED** host stand-in).
+/// Vivid Siren magenta/cyan `PhaselockLight` parameters (radius `500.0`, brightness `4.0` from class default
+/// `PhaselockLight` component in `docs/verification/NATIVE_PHASELOCK_PRESENTATION.md:154`; colour/falloff
+/// and live brightness scaling remain **UNVERIFIED**).
 pub const PHASELOCK_ORB_COLOR: [f32; 3] = [0.92, 0.28, 1.0];
-pub const PHASELOCK_ORB_BRIGHTNESS: f32 = 4.5;
-pub const PHASELOCK_ORB_RADIUS: f32 = 380.0;
+pub const PHASELOCK_ORB_BRIGHTNESS: f32 = 4.0;
+pub const PHASELOCK_ORB_RADIUS: f32 = 500.0;
 pub const PHASELOCK_ORB_FALLOFF: f32 = 1.6;
+/// `PhaselockLight` lift ramp-in duration (`LiftDuration = 0.7 s`, `docs/verification/NATIVE_PHASELOCK_PRESENTATION.md:65,155`).
+pub const PHASELOCK_LIGHT_LIFT_DURATION_S: f32 = 0.7;
+/// `PhaselockLight` outro fade-out duration (`LockFadeOutTime = 1.1 s`, `docs/verification/NATIVE_PHASELOCK_PRESENTATION.md:75-76,156`).
+pub const PHASELOCK_LIGHT_OUTRO_DURATION_S: f32 = 1.1;
+
+/// Lifecycle phase of Maya's `PhaselockLight` brightness ramp (`docs/verification/NATIVE_PHASELOCK_PRESENTATION.md:154-156`).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PhaselockLightPhase {
+    /// Target rising during the `0.7 s` lift (`elapsed / 0.7`).
+    Lift,
+    /// Target held in Phaselock (`1.0`).
+    Lock,
+    /// Target fading out during the `1.1 s` outro (`1.0 - elapsed / 1.1`).
+    Outro,
+}
+
+/// Computes `PhaselockLight`'s normalized brightness multiplier in `[0.0, 1.0]` for `(phase, elapsed)`
+/// (`docs/verification/NATIVE_PHASELOCK_PRESENTATION.md:65,75-76,154-156`; script-read, **UNVERIFIED** live):
+/// - `Lift`: `(elapsed / 0.7).clamp(0.0, 1.0)`
+/// - `Lock`: `1.0`
+/// - `Outro`: `(1.0 - elapsed / 1.1).clamp(0.0, 1.0)`
+///
+/// Non-finite `elapsed` safely returns `0.0`.
+pub fn phaselock_light_intensity_factor(phase: PhaselockLightPhase, elapsed: f32) -> f32 {
+    if !elapsed.is_finite() {
+        return 0.0;
+    }
+    match phase {
+        PhaselockLightPhase::Lift => (elapsed / PHASELOCK_LIGHT_LIFT_DURATION_S).clamp(0.0, 1.0),
+        PhaselockLightPhase::Lock => 1.0,
+        PhaselockLightPhase::Outro => (1.0 - elapsed / PHASELOCK_LIGHT_OUTRO_DURATION_S).clamp(0.0, 1.0),
+    }
+}
 
 /// Zero-allocation `ArrayTyper` for `StaticLightCollectionActor.LightComponents`.
 struct LightCollectionTyper;
@@ -143,6 +179,10 @@ pub struct DynamicLight {
     pub inner_cone_deg: f32,
     /// Outer spot cone half-angle in degrees (`(0.0, 90.0)` for spot lights).
     pub outer_cone_deg: f32,
+    /// Whether this light is a baked static light (`StaticLightCollectionActor` or static
+    /// `PointLight`/`SpotLight` already baked into level lightmaps) rather than a true runtime
+    /// movable, toggleable, or transient light (**UNVERIFIED**).
+    pub is_static_baked: bool,
 }
 
 impl DynamicLight {
@@ -160,6 +200,7 @@ impl DynamicLight {
             falloff_exponent: DEFAULT_FALLOFF_EXPONENT,
             inner_cone_deg: 0.0,
             outer_cone_deg: 0.0,
+            is_static_baked: false,
         }
     }
 
@@ -187,12 +228,20 @@ impl DynamicLight {
             falloff_exponent: DEFAULT_FALLOFF_EXPONENT,
             inner_cone_deg,
             outer_cone_deg,
+            is_static_baked: false,
         }
     }
 
     /// Overrides the distance attenuation `falloff_exponent` on this light.
     pub fn with_falloff_exponent(mut self, falloff_exponent: f32) -> Self {
         self.falloff_exponent = falloff_exponent;
+        self
+    }
+
+    /// Marks whether this light originates from a baked static light (`StaticLightCollectionActor`
+    /// or static placed light actor) rather than a runtime movable/toggleable/transient light.
+    pub fn with_static_baked(mut self, is_static_baked: bool) -> Self {
+        self.is_static_baked = is_static_baked;
         self
     }
 
@@ -268,6 +317,7 @@ impl DynamicLight {
             falloff_exponent,
             inner_cone_deg,
             outer_cone_deg,
+            is_static_baked: self.is_static_baked,
         })
     }
 
@@ -376,11 +426,23 @@ impl TransientLight {
 
 /// Bounded runtime pool of transient combat lights (muzzle flashes, elemental bursts, and Maya's active
 /// Phaselock orb Siren glow; capped at [`MAX_TRANSIENT_LIGHTS`], **UNVERIFIED** host stand-in).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct TransientLightPool {
     lights: Vec<TransientLight>,
     phaselock_orb: Option<[f32; 3]>,
+    phaselock_orb_intensity_scale: f32,
     next_id: u64,
+}
+
+impl Default for TransientLightPool {
+    fn default() -> Self {
+        Self {
+            lights: Vec::new(),
+            phaselock_orb: None,
+            phaselock_orb_intensity_scale: 1.0,
+            next_id: 0,
+        }
+    }
 }
 
 impl TransientLightPool {
@@ -403,6 +465,7 @@ impl TransientLightPool {
     pub fn clear(&mut self) {
         self.lights.clear();
         self.phaselock_orb = None;
+        self.phaselock_orb_intensity_scale = 1.0;
     }
 
     /// Current Phaselock orb world position, if active.
@@ -451,10 +514,24 @@ impl TransientLightPool {
         )
     }
 
-    /// Sets or clears Maya's active Phaselock orb dynamic Siren glow (`Some(pos)` enables/moves it; `None`
-    /// or any non-finite coordinate clears it).
+    /// Sets or clears Maya's active Phaselock orb dynamic Siren glow (`Some(pos)` enables/moves it at full
+    /// `PHASELOCK_ORB_BRIGHTNESS`; `None` or any non-finite coordinate clears it).
     pub fn set_phaselock_orb_light(&mut self, pos: Option<[f32; 3]>) {
         self.phaselock_orb = pos.filter(|p| p.iter().all(|c| c.is_finite()));
+        self.phaselock_orb_intensity_scale = 1.0;
+        self.enforce_capacity();
+    }
+
+    /// Sets or clears Maya's active `PhaselockLight` scaled by [`phaselock_light_intensity_factor`] for
+    /// `(phase, elapsed)` (`elapsed / 0.7` lift, `1.0` lock, `1.0 - elapsed / 1.1` outro).
+    pub fn set_phaselock_orb_light_with_phase(
+        &mut self,
+        pos: Option<[f32; 3]>,
+        phase: PhaselockLightPhase,
+        elapsed: f32,
+    ) {
+        self.phaselock_orb = pos.filter(|p| p.iter().all(|c| c.is_finite()));
+        self.phaselock_orb_intensity_scale = phaselock_light_intensity_factor(phase, elapsed);
         self.enforce_capacity();
     }
 
@@ -477,16 +554,19 @@ impl TransientLightPool {
     pub fn active_lights(&self) -> Vec<DynamicLight> {
         let mut out = Vec::with_capacity(self.len().min(MAX_TRANSIENT_LIGHTS));
         if let Some(pos) = self.phaselock_orb {
-            let orb = DynamicLight::point(
-                "Transient.PhaselockOrb",
-                pos,
-                PHASELOCK_ORB_COLOR,
-                PHASELOCK_ORB_BRIGHTNESS,
-                PHASELOCK_ORB_RADIUS,
-            )
-            .with_falloff_exponent(PHASELOCK_ORB_FALLOFF);
-            if orb.is_valid() {
-                out.push(orb);
+            let brightness = PHASELOCK_ORB_BRIGHTNESS * self.phaselock_orb_intensity_scale;
+            if brightness.is_finite() && brightness > 1e-4 {
+                let orb = DynamicLight::point(
+                    "Transient.PhaselockOrb",
+                    pos,
+                    PHASELOCK_ORB_COLOR,
+                    brightness,
+                    PHASELOCK_ORB_RADIUS,
+                )
+                .with_falloff_exponent(PHASELOCK_ORB_FALLOFF);
+                if orb.is_valid() {
+                    out.push(orb);
+                }
             }
         }
         let mut timed: Vec<&TransientLight> = self.lights.iter().collect();
@@ -949,6 +1029,201 @@ impl PostProcessSettings {
     }
 }
 
+/// Bounded spatial `PostProcessVolume` pairing [`PostProcessSettings`] with an axis-aligned world-space box
+/// (`bounds_min_uu..=bounds_max_uu`), outer fade distance (`blend_radius_uu`), and blend weight (`blend_weight`)
+/// (`docs/verification/SANCTUARY_SCENE_IMPORT_GAPS.md:45-46,129`; **UNVERIFIED** host approximation for UE3
+/// brush bounds + `BlendRadius` / `BlendWeight`).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoundedPostProcessVolume {
+    pub settings: PostProcessSettings,
+    pub bounds_min_uu: [f32; 3],
+    pub bounds_max_uu: [f32; 3],
+    pub blend_radius_uu: f32,
+    pub blend_weight: f32,
+}
+
+impl BoundedPostProcessVolume {
+    /// Constructs a bounded volume with `blend_weight = 1.0` and `settings.b_unbound = false`.
+    pub fn new(
+        mut settings: PostProcessSettings,
+        bounds_min_uu: [f32; 3],
+        bounds_max_uu: [f32; 3],
+        blend_radius_uu: f32,
+    ) -> Self {
+        settings.b_unbound = false;
+        Self {
+            settings,
+            bounds_min_uu,
+            bounds_max_uu,
+            blend_radius_uu,
+            blend_weight: 1.0,
+        }
+    }
+
+    /// Overrides the maximum blend weight in `[0.0, 1.0]`.
+    pub fn with_blend_weight(mut self, blend_weight: f32) -> Self {
+        self.blend_weight = blend_weight;
+        self
+    }
+
+    /// Evaluates the normalized spatial blend weight in `[0.0, 1.0]` at world position `pos_uu`:
+    /// `blend_weight` inside the AABB, linear falloff `1.0 - dist / blend_radius_uu` across
+    /// `0 < dist < blend_radius_uu`, and `0.0` outside or on non-finite inputs.
+    pub fn weight_at(&self, pos_uu: [f32; 3]) -> f32 {
+        if !pos_uu.iter().all(|c| c.is_finite())
+            || !self.bounds_min_uu.iter().all(|c| c.is_finite())
+            || !self.bounds_max_uu.iter().all(|c| c.is_finite())
+            || !self.blend_weight.is_finite()
+            || self.blend_weight <= 0.0
+        {
+            return 0.0;
+        }
+        let max_w = self.blend_weight.clamp(0.0, 1.0);
+        let axis_dist = |p: f32, a: f32, b: f32| -> f64 {
+            let lo = f64::from(a.min(b));
+            let hi = f64::from(a.max(b));
+            let pf = f64::from(p);
+            if pf < lo {
+                lo - pf
+            } else if pf > hi {
+                pf - hi
+            } else {
+                0.0
+            }
+        };
+        let dx = axis_dist(pos_uu[0], self.bounds_min_uu[0], self.bounds_max_uu[0]);
+        let dy = axis_dist(pos_uu[1], self.bounds_min_uu[1], self.bounds_max_uu[1]);
+        let dz = axis_dist(pos_uu[2], self.bounds_min_uu[2], self.bounds_max_uu[2]);
+        let dist_sq = dx * dx + dy * dy + dz * dz;
+        if !dist_sq.is_finite() {
+            return 0.0;
+        }
+        if dist_sq <= 0.0 {
+            return max_w;
+        }
+        if !self.blend_radius_uu.is_finite() || self.blend_radius_uu <= 0.0 {
+            return 0.0;
+        }
+        let dist = sqrt_f64(dist_sq) as f32;
+        if !dist.is_finite() || dist >= self.blend_radius_uu {
+            return 0.0;
+        }
+        let spatial = (1.0 - dist / self.blend_radius_uu).clamp(0.0, 1.0);
+        (spatial * max_w).clamp(0.0, 1.0)
+    }
+}
+
+fn lerp_f32(a: f32, b: f32, w: f32) -> f32 {
+    a + (b - a) * w
+}
+
+fn lerp_rgb(a: [f32; 3], b: [f32; 3], w: f32) -> [f32; 3] {
+    [
+        lerp_f32(a[0], b[0], w),
+        lerp_f32(a[1], b[1], w),
+        lerp_f32(a[2], b[2], w),
+    ]
+}
+
+fn blend_post_process(base: &PostProcessSettings, over: &PostProcessSettings, w: f32) -> PostProcessSettings {
+    let w = if w.is_finite() { w.clamp(0.0, 1.0) } else { 0.0 };
+    if w <= 0.0 {
+        return base.clone();
+    }
+    let over_s = over.sanitized();
+    let rim_shader_color = match (base.rim_shader_color, over_s.rim_shader_color) {
+        (Some(a), Some(b)) => Some(lerp_rgb(a, b, w)),
+        (None, Some(b)) => Some(lerp_rgb([0.0, 0.0, 0.0], b, w)),
+        (Some(a), None) => {
+            if w >= 1.0 {
+                None
+            } else {
+                Some(lerp_rgb(a, [0.0, 0.0, 0.0], w))
+            }
+        }
+        (None, None) => None,
+    };
+    let take_discrete = w >= 0.5;
+    PostProcessSettings {
+        source: if take_discrete && !over_s.source.is_empty() {
+            over_s.source.clone()
+        } else {
+            base.source.clone()
+        },
+        b_unbound: if take_discrete { over_s.b_unbound } else { base.b_unbound },
+        priority: if take_discrete { over_s.priority } else { base.priority },
+        enable_bloom: if take_discrete { over_s.enable_bloom } else { base.enable_bloom },
+        bloom_scale: lerp_f32(base.bloom_scale, over_s.bloom_scale, w),
+        bloom_threshold: lerp_f32(base.bloom_threshold, over_s.bloom_threshold, w),
+        bloom_tint: lerp_rgb(base.bloom_tint, over_s.bloom_tint, w),
+        tonemapper_scale: lerp_f32(base.tonemapper_scale, over_s.tonemapper_scale, w),
+        desaturation: lerp_f32(base.desaturation, over_s.desaturation, w),
+        shadows: lerp_rgb(base.shadows, over_s.shadows, w),
+        mid_tones: lerp_rgb(base.mid_tones, over_s.mid_tones, w),
+        high_lights: lerp_rgb(base.high_lights, over_s.high_lights, w),
+        colorize: lerp_rgb(base.colorize, over_s.colorize, w),
+        rim_shader_color,
+        has_explicit_settings: base.has_explicit_settings || over_s.has_explicit_settings,
+        color_grading_lut: if take_discrete && over_s.color_grading_lut.is_some() {
+            over_s.color_grading_lut.clone()
+        } else {
+            base.color_grading_lut.clone()
+        },
+        color_grading_lut_holder: if take_discrete && over_s.color_grading_lut.is_some() {
+            over_s.color_grading_lut_holder
+        } else {
+            base.color_grading_lut_holder
+        },
+    }
+}
+
+/// Global unbound [`PostProcessSettings`] paired with zero or more bounded [`BoundedPostProcessVolume`]s
+/// (`docs/verification/SANCTUARY_SCENE_IMPORT_GAPS.md:45-46,129`; **UNVERIFIED** host blending model).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PostProcessVolumeSet {
+    pub global: PostProcessSettings,
+    pub bounded: Vec<BoundedPostProcessVolume>,
+}
+
+impl PostProcessVolumeSet {
+    pub fn new(global: PostProcessSettings, bounded: Vec<BoundedPostProcessVolume>) -> Self {
+        Self { global, bounded }
+    }
+
+    /// Evaluates the effective [`PostProcessSettings`] at world position `pos_uu` by starting from
+    /// `self.global` and blending every active bounded volume over it in ascending `priority` order
+    /// (higher priority wins; distance falloff controlled by each volume's `blend_radius_uu` and
+    /// `blend_weight`; non-finite `pos_uu` returns `self.global.sanitized()`).
+    pub fn sample_post_process_at(&self, pos_uu: [f32; 3]) -> PostProcessSettings {
+        let mut blended = self.global.sanitized();
+        if !pos_uu.iter().all(|c| c.is_finite()) || self.bounded.is_empty() {
+            return blended;
+        }
+        let mut active: Vec<(usize, f32, &BoundedPostProcessVolume)> = self
+            .bounded
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, vol)| {
+                let w = vol.weight_at(pos_uu);
+                (w > 0.0).then_some((idx, w, vol))
+            })
+            .collect();
+        active.sort_by(|a, b| {
+            let pa = if a.2.settings.priority.is_finite() { a.2.settings.priority } else { 0.0 };
+            let pb = if b.2.settings.priority.is_finite() { b.2.settings.priority } else { 0.0 };
+            pa.total_cmp(&pb)
+                .then_with(|| a.2.settings.source.cmp(&b.2.settings.source))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        for (_, weight, vol) in active {
+            blended = blend_post_process(&blended, &vol.settings, weight);
+        }
+        blended.sanitized()
+    }
+}
+
 /// Decodes the `ColorGrading_LookupTable` `Texture2D` referenced by `settings`, if any.
 pub fn decode_color_grading_lut(
     defs: &DefStore,
@@ -1150,6 +1425,25 @@ fn actor_light_kind(class: &str) -> Option<DynamicLightKind> {
     }
 }
 
+/// Whether a placed light actor class represents a static or toggleable light baked into level
+/// lightmaps (`PointLight`, `PointLightToggleable`, `DominantPointLight`, `SpotLight`,
+/// `SpotLightToggleable`, `DominantSpotLight`) rather than a runtime movable light (`*Movable`;
+/// **UNVERIFIED** in the running game — UE3 bakes toggleable lights into static lightmaps/shadowmaps
+/// unless `bForceDynamicLight = true` or `bMovable = true`).
+fn actor_light_is_static_baked(class: &str) -> bool {
+    matches!(
+        class.rsplit('.').next(),
+        Some(
+            "PointLight"
+                | "PointLightToggleable"
+                | "DominantPointLight"
+                | "SpotLight"
+                | "SpotLightToggleable"
+                | "DominantSpotLight"
+        )
+    )
+}
+
 /// Whether `class` is a `StaticLightCollectionActor`.
 fn is_static_light_collection_class(class: &str) -> bool {
     matches!(class.rsplit('.').next(), Some("StaticLightCollectionActor"))
@@ -1317,12 +1611,14 @@ impl SceneLights {
                     }
                     _ if is_placed_level_path(&path) && actor_light_kind(&class).is_some() => {
                         if let Some(actor_kind) = actor_light_kind(&class) {
+                            let static_baked = actor_light_is_static_baked(&class);
                             match read_placed_light_actor(
                                 defs,
                                 space,
                                 package,
                                 index,
                                 actor_kind,
+                                static_baked,
                                 &level.name,
                                 &mut seen_light_components,
                             ) {
@@ -1339,6 +1635,7 @@ impl SceneLights {
                         if let Some(kind) = component_light_kind(&class)
                             && seen_light_components.insert((package, index))
                         {
+                            let static_baked = actor_light_is_static_baked(&outer_class);
                             match read_standalone_light(
                                 defs,
                                 space,
@@ -1346,6 +1643,7 @@ impl SceneLights {
                                 index,
                                 outer,
                                 kind,
+                                static_baked,
                                 &level.name,
                                 &path,
                             ) {
@@ -2111,6 +2409,7 @@ fn build_light_from_component(
     space: &ObjectSpace,
     comp: ObjRef,
     kind: DynamicLightKind,
+    static_baked: bool,
     position: [f32; 3],
     forward: [f32; 3],
     level: &str,
@@ -2119,6 +2418,8 @@ fn build_light_from_component(
     if matches!(read_bool(space, comp, "bEnabled"), Ok(false)) {
         return Ok(None);
     }
+    let force_dynamic = matches!(read_bool(space, comp, "bForceDynamicLight"), Ok(true));
+    let is_static_baked = static_baked && !force_dynamic;
     if !position.iter().all(|v| v.is_finite()) {
         return Ok(None);
     }
@@ -2182,6 +2483,7 @@ fn build_light_from_component(
         falloff_exponent,
         inner_cone_deg,
         outer_cone_deg,
+        is_static_baked,
     };
     if light.is_valid() {
         Ok(Some(light))
@@ -2196,11 +2498,13 @@ fn build_light_from_component(
 fn build_light_from_tagged_entries(
     entries: &[PropEntry],
     kind: DynamicLightKind,
+    static_baked: bool,
     transform: Option<([f32; 3], [f32; 3])>,
     level: &str,
     path: &str,
 ) -> Option<DynamicLight> {
     let mut enabled = true;
+    let mut force_dynamic = false;
     let mut brightness = 1.0f32;
     let mut radius = DEFAULT_POINT_LIGHT_RADIUS;
     let mut color = [1.0f32, 1.0, 1.0];
@@ -2211,6 +2515,7 @@ fn build_light_from_tagged_entries(
     for e in entries {
         match (e.name.as_str(), &e.value) {
             ("bEnabled", PropValue::Bool(b)) => enabled = *b,
+            ("bForceDynamicLight", PropValue::Bool(b)) => force_dynamic = *b,
             ("Brightness", PropValue::Float(f)) => brightness = *f,
             ("Radius", PropValue::Float(f)) => radius = *f,
             ("LightColor", PropValue::Struct { fields, .. }) => {
@@ -2256,6 +2561,7 @@ fn build_light_from_tagged_entries(
         falloff_exponent,
         inner_cone_deg,
         outer_cone_deg,
+        is_static_baked: static_baked && !force_dynamic,
     };
     light.is_valid().then_some(light)
 }
@@ -2278,6 +2584,7 @@ fn read_component_light(
     package: PackageId,
     comp_index: i32,
     kind: DynamicLightKind,
+    static_baked: bool,
     actor_or_tail_xf: Option<([f32; 3], [f32; 3])>,
     prefer_component_matrix: bool,
     level: &str,
@@ -2292,7 +2599,7 @@ fn read_component_light(
         let Some((position, forward)) = xf else {
             return Ok(None);
         };
-        return build_light_from_component(space, comp, kind, position, forward, level, path);
+        return build_light_from_component(space, comp, kind, static_baked, position, forward, level, path);
     }
     let pkg = defs.packages().get(package);
     let tagged = match props::read_tagged(pkg, comp_index, PropertyPrefix::Component.bytes(), &NoArrayTypes) {
@@ -2308,6 +2615,7 @@ fn read_component_light(
     Ok(build_light_from_tagged_entries(
         &tagged.entries,
         kind,
+        static_baked,
         xf,
         level,
         path,
@@ -2401,6 +2709,7 @@ fn read_light_collection(
             package,
             comp_ref,
             kind,
+            true,
             tail_xf,
             true,
             level,
@@ -2415,26 +2724,34 @@ fn read_light_collection(
 /// Reads a placed light actor (`PointLight`, `PointLightMovable`, `PointLightToggleable`, `SpotLight`,
 /// `SpotLightMovable`, `SpotLightToggleable`, or dominant variants) by resolving its `LightComponent` property
 /// or owned light component export and pairing it with the actor's `Location` and `Rotation` aim vector.
+#[allow(clippy::too_many_arguments)]
 fn read_placed_light_actor(
     defs: &mut DefStore,
     space: &mut ObjectSpace,
     package: PackageId,
     actor_index: i32,
     actor_kind: DynamicLightKind,
+    static_baked: bool,
     level: &str,
     seen: &mut DetSet<(PackageId, i32)>,
 ) -> Result<Option<DynamicLight>, String> {
-    let comp_info: Option<(i32, DynamicLightKind, String)> = {
+    let (comp_info, actor_explicit_movable): (Option<(i32, DynamicLightKind, String)>, bool) = {
         let pkg = defs.packages().get(package);
-        // 1. Explicit `LightComponent` object property on the actor, if it points to a local export.
-        let prop_ref = props::read_tagged(pkg, actor_index, PropertyPrefix::PlacedActor.bytes(), &NoArrayTypes)
-            .ok()
-            .and_then(|t| {
-                t.entries.into_iter().find_map(|e| match (e.name.as_str(), e.value) {
-                    ("LightComponent", PropValue::Object(r)) if r > 0 => Some(r),
-                    _ => None,
-                })
-            });
+        // 1. Explicit `LightComponent` object property and optional `bMovable` override on the actor.
+        let tagged_actor =
+            props::read_tagged(pkg, actor_index, PropertyPrefix::PlacedActor.bytes(), &NoArrayTypes)
+                .ok();
+        let explicit_movable = tagged_actor.as_ref().is_some_and(|t| {
+            t.entries
+                .iter()
+                .any(|e| matches!((e.name.as_str(), &e.value), ("bMovable", PropValue::Bool(true))))
+        });
+        let prop_ref = tagged_actor.and_then(|t| {
+            t.entries.into_iter().find_map(|e| match (e.name.as_str(), e.value) {
+                ("LightComponent", PropValue::Object(r)) if r > 0 => Some(r),
+                _ => None,
+            })
+        });
         let resolve = |comp_ref: i32| -> Option<(i32, DynamicLightKind, String)> {
             let obj = pkg.object(comp_ref).ok()?;
             let cls = if obj.class != 0 {
@@ -2446,7 +2763,7 @@ fn read_placed_light_actor(
             let comp_path = pkg.path_of(comp_ref).unwrap_or_default();
             Some((comp_ref, kind, comp_path))
         };
-        if let Some(r) = prop_ref.and_then(resolve) {
+        let info = if let Some(r) = prop_ref.and_then(resolve) {
             Some(r)
         } else {
             // 2. Fallback: child export owned by this actor (`outer == actor_index`) with a light component class.
@@ -2461,7 +2778,8 @@ fn read_placed_light_actor(
                 let comp_path = pkg.path_of(i).unwrap_or_default();
                 Some((i, kind, comp_path))
             })
-        }
+        };
+        (info, explicit_movable)
     };
     let Some((comp_index, kind, comp_path)) = comp_info else {
         return Ok(None);
@@ -2476,6 +2794,7 @@ fn read_placed_light_actor(
         package,
         comp_index,
         kind,
+        static_baked && !actor_explicit_movable,
         actor_xf,
         false,
         level,
@@ -2492,11 +2811,12 @@ fn read_standalone_light(
     index: i32,
     outer: i32,
     kind: DynamicLightKind,
+    static_baked: bool,
     level: &str,
     path: &str,
 ) -> Result<Option<DynamicLight>, String> {
     let actor_xf = read_actor_pos_forward(defs, space, package, outer);
-    read_component_light(defs, space, package, index, kind, actor_xf, false, level, path)
+    read_component_light(defs, space, package, index, kind, static_baked, actor_xf, false, level, path)
 }
 
 /// Whether a `PostProcessSettings::source` (`"<level>:<path>"`) belongs to a `*_Light` lighting sublevel.
@@ -3245,6 +3565,7 @@ mod wf4_tests {
         assert_eq!(pt0.brightness, 2.5);
         assert_eq!(pt0.falloff_exponent, 1.75);
         assert!((pt0.color[0] - 1.0).abs() < 1e-4 && pt0.color[2] == 0.0);
+        assert!(pt0.is_static_baked, "static PointLight must be tagged is_static_baked");
 
         let pt_mov = extracted
             .dynamic_lights
@@ -3252,6 +3573,7 @@ mod wf4_tests {
             .find(|l| l.path.contains("PointLightMovable_0"))
             .expect("PointLightMovable_0");
         assert_eq!(pt_mov.falloff_exponent, DEFAULT_FALLOFF_EXPONENT);
+        assert!(!pt_mov.is_static_baked, "PointLightMovable must stay runtime dynamic");
 
         let sp0 = extracted
             .dynamic_lights
@@ -3259,6 +3581,7 @@ mod wf4_tests {
             .find(|l| l.path.contains("SpotLight_0"))
             .expect("SpotLight_0");
         assert_eq!(sp0.kind, DynamicLightKind::Spot);
+        assert!(sp0.is_static_baked, "static SpotLight must be tagged is_static_baked");
         assert_eq!(sp0.falloff_exponent, 3.5);
         assert_eq!(sp0.inner_cone_deg, 12.0);
         assert_eq!(sp0.outer_cone_deg, 38.0);
@@ -3279,6 +3602,7 @@ mod wf4_tests {
             sp_sub.direction
         );
         assert_eq!(sp_sub.falloff_exponent, 2.25);
+        assert!(!sp_sub.is_static_baked, "SpotLightMovable must stay runtime dynamic");
 
         let sp_tog = extracted
             .dynamic_lights
@@ -3288,6 +3612,10 @@ mod wf4_tests {
         assert_eq!(sp_tog.falloff_exponent, DEFAULT_FALLOFF_EXPONENT);
         assert_eq!(sp_tog.inner_cone_deg, 40.0);
         assert_eq!(sp_tog.outer_cone_deg, 40.0);
+        assert!(
+            sp_tog.is_static_baked,
+            "SpotLightToggleable without bForceDynamicLight must be tagged is_static_baked"
+        );
     }
 
     #[test]
@@ -3512,5 +3840,362 @@ mod wf4_tests {
         let bad_planes = [[f32::NAN; 4]; 6];
         let all_kept = filter_lights_in_frustum_planes(&lights, &bad_planes, f32::NAN, [f32::NAN; 3]);
         assert_eq!(all_kept.len(), lights.len());
+    }
+
+    #[test]
+    fn phaselock_light_constants_and_lift_lock_outro_intensity_ramp() {
+        assert_eq!(PHASELOCK_ORB_RADIUS, 500.0);
+        assert_eq!(PHASELOCK_ORB_BRIGHTNESS, 4.0);
+
+        // Lift: linear ramp elapsed / 0.7 clamped to [0, 1].
+        assert_eq!(phaselock_light_intensity_factor(PhaselockLightPhase::Lift, 0.0), 0.0);
+        assert!((phaselock_light_intensity_factor(PhaselockLightPhase::Lift, 0.35) - 0.5).abs() < 1e-5);
+        assert!((phaselock_light_intensity_factor(PhaselockLightPhase::Lift, 0.7) - 1.0).abs() < 1e-5);
+        assert_eq!(phaselock_light_intensity_factor(PhaselockLightPhase::Lift, 2.0), 1.0);
+        assert_eq!(phaselock_light_intensity_factor(PhaselockLightPhase::Lift, -0.5), 0.0);
+        assert_eq!(phaselock_light_intensity_factor(PhaselockLightPhase::Lift, f32::NAN), 0.0);
+
+        // Lock: constant 1.0.
+        assert_eq!(phaselock_light_intensity_factor(PhaselockLightPhase::Lock, 0.0), 1.0);
+        assert_eq!(phaselock_light_intensity_factor(PhaselockLightPhase::Lock, 4.0), 1.0);
+
+        // Outro: linear decay 1.0 - elapsed / 1.1 clamped to [0, 1].
+        assert!((phaselock_light_intensity_factor(PhaselockLightPhase::Outro, 0.0) - 1.0).abs() < 1e-5);
+        assert!((phaselock_light_intensity_factor(PhaselockLightPhase::Outro, 0.55) - 0.5).abs() < 1e-5);
+        assert!(phaselock_light_intensity_factor(PhaselockLightPhase::Outro, 1.1).abs() < 1e-5);
+        assert_eq!(phaselock_light_intensity_factor(PhaselockLightPhase::Outro, 5.0), 0.0);
+        assert_eq!(phaselock_light_intensity_factor(PhaselockLightPhase::Outro, f32::INFINITY), 0.0);
+
+        // TransientLightPool applies ramped brightness and radius 500.0.
+        let mut pool = TransientLightPool::new();
+        pool.set_phaselock_orb_light_with_phase(Some([10.0, 20.0, 30.0]), PhaselockLightPhase::Lift, 0.35);
+        let lift_mid = pool.active_lights();
+        assert_eq!(lift_mid.len(), 1);
+        assert!((lift_mid[0].brightness - 2.0).abs() < 1e-4);
+        assert_eq!(lift_mid[0].radius, 500.0);
+
+        pool.set_phaselock_orb_light_with_phase(Some([10.0, 20.0, 30.0]), PhaselockLightPhase::Lock, 1.0);
+        let lock_full = pool.active_lights();
+        assert!((lock_full[0].brightness - 4.0).abs() < 1e-4);
+
+        pool.set_phaselock_orb_light_with_phase(Some([10.0, 20.0, 30.0]), PhaselockLightPhase::Outro, 1.1);
+        assert!(pool.active_lights().is_empty(), "zero-intensity outro light is omitted cleanly");
+    }
+
+    #[test]
+    fn post_process_volume_set_blends_bounded_volumes_by_priority_and_blend_radius() {
+        let global = PostProcessSettings {
+            source: "Synth:WorldGlobal".into(),
+            b_unbound: true,
+            priority: 0.0,
+            bloom_scale: 1.0,
+            desaturation: 0.0,
+            colorize: [1.0, 1.0, 1.0],
+            has_explicit_settings: true,
+            ..Default::default()
+        };
+
+        // Low-priority interior volume covering [0..200, 0..200, 0..200] with 100 uu blend radius.
+        let low_vol = BoundedPostProcessVolume::new(
+            PostProcessSettings {
+                source: "Synth:HQInterior".into(),
+                priority: 1.0,
+                bloom_scale: 2.0,
+                desaturation: 0.4,
+                colorize: [0.8, 1.2, 1.2],
+                has_explicit_settings: true,
+                ..Default::default()
+            },
+            [0.0, 0.0, 0.0],
+            [200.0, 200.0, 200.0],
+            100.0,
+        );
+
+        // Higher-priority nested focal volume covering [80..120, 80..120, 0..200] with hard edge (blend_radius = 0).
+        let high_vol = BoundedPostProcessVolume::new(
+            PostProcessSettings {
+                source: "Synth:MapTableFocus".into(),
+                priority: 5.0,
+                bloom_scale: 3.0,
+                desaturation: 0.1,
+                colorize: [0.6, 1.4, 1.4],
+                has_explicit_settings: true,
+                ..Default::default()
+            },
+            [80.0, 80.0, 0.0],
+            [120.0, 120.0, 200.0],
+            0.0,
+        );
+
+        // Pass volumes in reverse priority order to prove sorting by ascending priority is deterministic.
+        let set = PostProcessVolumeSet::new(global.clone(), vec![high_vol, low_vol]);
+
+        // 1. Far outside all bounded volumes -> exact global unbound settings.
+        let outside = set.sample_post_process_at([1000.0, 1000.0, 50.0]);
+        assert_eq!(outside.source, "Synth:WorldGlobal");
+        assert!((outside.bloom_scale - 1.0).abs() < 1e-5);
+        assert!((outside.desaturation - 0.0).abs() < 1e-5);
+
+        // 2. Halfway across low_vol's 100 uu blend radius (x = 250 -> dist = 50 uu -> weight = 0.5).
+        let half_blend = set.sample_post_process_at([250.0, 100.0, 100.0]);
+        assert!((half_blend.bloom_scale - 1.5).abs() < 1e-5);
+        assert!((half_blend.desaturation - 0.2).abs() < 1e-5);
+        assert!((half_blend.colorize[0] - 0.9).abs() < 1e-5);
+        assert!((half_blend.colorize[1] - 1.1).abs() < 1e-5);
+
+        // 3. Inside low_vol only (x = 20, y = 20, z = 100) -> full low_vol override.
+        let inside_low = set.sample_post_process_at([20.0, 20.0, 100.0]);
+        assert_eq!(inside_low.source, "Synth:HQInterior");
+        assert!((inside_low.bloom_scale - 2.0).abs() < 1e-5);
+        assert!((inside_low.desaturation - 0.4).abs() < 1e-5);
+
+        // 4. Inside overlap of low_vol (priority 1) and high_vol (priority 5) -> high_vol wins.
+        let inside_high = set.sample_post_process_at([100.0, 100.0, 100.0]);
+        assert_eq!(inside_high.source, "Synth:MapTableFocus");
+        assert!((inside_high.bloom_scale - 3.0).abs() < 1e-5);
+        assert!((inside_high.desaturation - 0.1).abs() < 1e-5);
+
+        // 5. Non-finite position safely returns global unbound settings.
+        let bad_pos = set.sample_post_process_at([f32::NAN, 100.0, 100.0]);
+        assert_eq!(bad_pos.source, "Synth:WorldGlobal");
+        assert!((bad_pos.bloom_scale - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn static_baked_light_tagging_separates_baked_collection_and_static_actors_from_runtime_lights() {
+        // Placed static and toggleable actors are tagged baked; movable actors stay runtime dynamic.
+        assert!(actor_light_is_static_baked("Engine.PointLight"));
+        assert!(actor_light_is_static_baked("Engine.PointLightToggleable"));
+        assert!(actor_light_is_static_baked("Engine.DominantPointLight"));
+        assert!(actor_light_is_static_baked("Engine.SpotLight"));
+        assert!(actor_light_is_static_baked("Engine.SpotLightToggleable"));
+        assert!(actor_light_is_static_baked("Engine.DominantSpotLight"));
+        assert!(!actor_light_is_static_baked("Engine.PointLightMovable"));
+        assert!(!actor_light_is_static_baked("Engine.SpotLightMovable"));
+
+        // Synthetic builders & transient lights default to runtime dynamic (is_static_baked == false),
+        // while with_static_baked(true) is preserved cleanly through sanitized().
+        let runtime_pt = DynamicLight::point("Synth.Movable", [10.0, 20.0, 30.0], [1.0, 0.7, 0.3], 4.0, 200.0);
+        assert!(!runtime_pt.is_static_baked);
+        assert!(!runtime_pt.sanitized().unwrap().is_static_baked);
+
+        let baked_pt = runtime_pt.clone().with_static_baked(true);
+        assert!(baked_pt.is_static_baked);
+        assert!(baked_pt.sanitized().unwrap().is_static_baked);
+
+        let mut pool = TransientLightPool::new();
+        assert!(pool.spawn_muzzle_flash([0.0, 0.0, 50.0], [1.0, 0.8, 0.3], 180.0, 0.1));
+        assert!(pool.active_lights().iter().all(|l| !l.is_static_baked));
+
+        // End-to-end synthetic StaticLightCollectionActor extraction: components are tagged
+        // is_static_baked = true unless bForceDynamicLight = true overrides them.
+        let mut b = PackageBuilder::new_empty();
+        b.names(["None"]);
+        let pkg_engine = b.add_import("Core", "Package", 0, "Engine");
+        let cls_world = b.add_import("Core", "Class", pkg_engine, "World");
+        let cls_level = b.add_import("Core", "Class", pkg_engine, "Level");
+        let cls_col = b.add_import("Core", "Class", pkg_engine, "StaticLightCollectionActor");
+        let cls_pt_comp = b.add_import("Core", "Class", pkg_engine, "PointLightComponent");
+
+        let world = b.add_export(cls_world, "TheWorld", vec![0u8; 8]);
+        let pers = b.add_export(cls_level, "PersistentLevel", vec![0u8; 8]);
+        b.set_outer(pers, world);
+        let col = b.add_export(cls_col, "StaticLightCollectionActor_0", vec![]);
+        b.set_outer(col, pers);
+
+        let baked_pay = light_comp_payload(&mut b, 240.0, 8.0, [74, 128, 255, 255], Some(2.0), None, None);
+        let c_baked = b.add_export(cls_pt_comp, "PointLightComponent_Baked", baked_pay);
+        b.set_outer(c_baked, col);
+
+        let mut forced_pay = vec![0u8; PropertyPrefix::Component.bytes()];
+        forced_pay.extend(b.bool_tag("bForceDynamicLight", true));
+        forced_pay.extend(b.float_tag("Radius", 240.0));
+        forced_pay.extend(b.float_tag("Brightness", 6.0));
+        forced_pay.extend(b.struct_tag("LightColor", "Color", &[255, 255, 255, 255]));
+        forced_pay.extend(b.none());
+        let c_forced = b.add_export(cls_pt_comp, "PointLightComponent_ForcedDyn", forced_pay);
+        b.set_outer(c_forced, col);
+
+        let mut array_body = Vec::new();
+        array_body.extend_from_slice(&2i32.to_le_bytes());
+        array_body.extend_from_slice(&c_baked.to_le_bytes());
+        array_body.extend_from_slice(&c_forced.to_le_bytes());
+        let mut col_pay = vec![0u8; PropertyPrefix::Ordinary.bytes()];
+        col_pay.extend(b.tag("LightComponents", "ArrayProperty", &array_body));
+        col_pay.extend(b.none());
+        // Append two 64-byte identity-with-translation FMatrix tail entries.
+        for pos in [[10.0f32, 20.0, 30.0], [40.0f32, 50.0, 60.0]] {
+            let m: [f32; 16] = [
+                1.0, 0.0, 0.0, 0.0,
+                0.0, 1.0, 0.0, 0.0,
+                0.0, 0.0, 1.0, 0.0,
+                pos[0], pos[1], pos[2], 1.0,
+            ];
+            for f in m {
+                col_pay.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        b.set_payload(col, col_pay);
+
+        let pkg_bytes = container(&b.build(), 0x20000);
+        let dir = std::env::temp_dir().join(format!(
+            "ow_l5g4_static_col_test_{}",
+            std::process::id()
+        ));
+        let files: Vec<(&str, &[u8])> = vec![("SynthCol_P.upk", &pkg_bytes)];
+        let mut defs = DefStore::from_synthetic(
+            &dir,
+            &files,
+            IdentityPolicy::FirstInScanOrder,
+            ParityMode::Off,
+        )
+        .expect("synthetic DefStore");
+        let pkg_id = defs
+            .code_mut()
+            .1
+            .load(&PackageName::parse("SynthCol_P").unwrap())
+            .unwrap();
+        let mut space = ObjectSpace::new();
+        let mut scene = Scene::empty("SynthCol_P", SceneAssets::new(&dir));
+        scene.levels.push(SceneLevel {
+            name: "SynthCol_P".into(),
+            package: pkg_id,
+        });
+
+        let extracted = SceneLights::read(&mut defs, &mut space, &scene);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(extracted.errors.is_empty(), "{:?}", extracted.errors);
+        assert_eq!(extracted.dynamic_lights.len(), 2, "{:?}", extracted.dynamic_lights);
+
+        let baked_comp = extracted
+            .dynamic_lights
+            .iter()
+            .find(|l| l.path.contains("PointLightComponent_Baked"))
+            .expect("PointLightComponent_Baked");
+        assert!(baked_comp.is_static_baked, "StaticLightCollectionActor light must be tagged baked");
+        assert_eq!(baked_comp.position, [10.0, 20.0, 30.0]);
+
+        let forced_dyn = extracted
+            .dynamic_lights
+            .iter()
+            .find(|l| l.path.contains("PointLightComponent_ForcedDyn"))
+            .expect("PointLightComponent_ForcedDyn");
+        assert!(
+            !forced_dyn.is_static_baked,
+            "bForceDynamicLight = true must clear is_static_baked"
+        );
+        assert_eq!(forced_dyn.position, [40.0, 50.0, 60.0]);
+    }
+
+    #[test]
+    fn point_light_toggleable_baked_unless_force_dynamic_while_movable_stays_dynamic() {
+        let mut b = PackageBuilder::new_empty();
+        b.names(["None"]);
+        let pkg_engine = b.add_import("Core", "Package", 0, "Engine");
+        let cls_world = b.add_import("Core", "Class", pkg_engine, "World");
+        let cls_level = b.add_import("Core", "Class", pkg_engine, "Level");
+        let cls_pt_tog = b.add_import("Core", "Class", pkg_engine, "PointLightToggleable");
+        let cls_pt_mov = b.add_import("Core", "Class", pkg_engine, "PointLightMovable");
+        let cls_pt_comp = b.add_import("Core", "Class", pkg_engine, "PointLightComponent");
+
+        let world = b.add_export(cls_world, "TheWorld", vec![0u8; 8]);
+        let pers = b.add_export(cls_level, "PersistentLevel", vec![0u8; 8]);
+        b.set_outer(pers, world);
+
+        // 1. PointLightToggleable without bForceDynamicLight -> is_static_baked = true.
+        let a_tog_baked = b.add_export(cls_pt_tog, "PointLightToggleable_Baked", vec![]);
+        b.set_outer(a_tog_baked, pers);
+        let c_tog_baked_pay =
+            light_comp_payload(&mut b, 420.0, 3.0, [90, 150, 255, 255], Some(2.0), None, None);
+        let c_tog_baked = b.add_export(cls_pt_comp, "PointLightComponent_TogBaked", c_tog_baked_pay);
+        b.set_outer(c_tog_baked, a_tog_baked);
+        let a_tog_baked_pay =
+            placed_actor_payload(&mut b, [120.0, 240.0, 180.0], (0, 0, 0), Some(c_tog_baked));
+        b.set_payload(a_tog_baked, a_tog_baked_pay);
+
+        // 2. PointLightToggleable with bForceDynamicLight = true -> is_static_baked = false.
+        let a_tog_dyn = b.add_export(cls_pt_tog, "PointLightToggleable_ForceDyn", vec![]);
+        b.set_outer(a_tog_dyn, pers);
+        let mut c_tog_dyn_pay = vec![0u8; PropertyPrefix::Component.bytes()];
+        c_tog_dyn_pay.extend(b.bool_tag("bForceDynamicLight", true));
+        c_tog_dyn_pay.extend(b.float_tag("Radius", 380.0));
+        c_tog_dyn_pay.extend(b.float_tag("Brightness", 2.5));
+        c_tog_dyn_pay.extend(b.struct_tag("LightColor", "Color", &[255, 180, 90, 255]));
+        c_tog_dyn_pay.extend(b.none());
+        let c_tog_dyn = b.add_export(cls_pt_comp, "PointLightComponent_TogForceDyn", c_tog_dyn_pay);
+        b.set_outer(c_tog_dyn, a_tog_dyn);
+        let a_tog_dyn_pay =
+            placed_actor_payload(&mut b, [300.0, -80.0, 150.0], (0, 0, 0), Some(c_tog_dyn));
+        b.set_payload(a_tog_dyn, a_tog_dyn_pay);
+
+        // 3. PointLightMovable -> is_static_baked = false.
+        let a_mov = b.add_export(cls_pt_mov, "PointLightMovable_Runtime", vec![]);
+        b.set_outer(a_mov, pers);
+        let c_mov_pay =
+            light_comp_payload(&mut b, 350.0, 2.0, [255, 255, 255, 255], Some(2.0), None, None);
+        let c_mov = b.add_export(cls_pt_comp, "PointLightComponent_MovRuntime", c_mov_pay);
+        b.set_outer(c_mov, a_mov);
+        let a_mov_pay = placed_actor_payload(&mut b, [-90.0, 60.0, 110.0], (0, 0, 0), Some(c_mov));
+        b.set_payload(a_mov, a_mov_pay);
+
+        let pkg_bytes = container(&b.build(), 0x20000);
+        let dir = std::env::temp_dir().join(format!(
+            "ow_l8_toggleable_baked_test_{}",
+            std::process::id()
+        ));
+        let files: Vec<(&str, &[u8])> = vec![("SynthTog_P.upk", &pkg_bytes)];
+        let mut defs = DefStore::from_synthetic(
+            &dir,
+            &files,
+            IdentityPolicy::FirstInScanOrder,
+            ParityMode::Off,
+        )
+        .expect("synthetic DefStore");
+        let pkg_id = defs
+            .code_mut()
+            .1
+            .load(&PackageName::parse("SynthTog_P").unwrap())
+            .unwrap();
+        let mut space = ObjectSpace::new();
+        let mut scene = Scene::empty("SynthTog_P", SceneAssets::new(&dir));
+        scene.levels.push(SceneLevel {
+            name: "SynthTog_P".into(),
+            package: pkg_id,
+        });
+
+        let extracted = SceneLights::read(&mut defs, &mut space, &scene);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(extracted.errors.is_empty(), "{:?}", extracted.errors);
+        assert_eq!(extracted.dynamic_lights.len(), 3, "{:?}", extracted.dynamic_lights);
+
+        let tog_baked = extracted
+            .dynamic_lights
+            .iter()
+            .find(|l| l.path.contains("PointLightToggleable_Baked"))
+            .expect("PointLightToggleable_Baked");
+        assert!(
+            tog_baked.is_static_baked,
+            "PointLightToggleable without bForceDynamicLight must be tagged is_static_baked = true"
+        );
+
+        let tog_dyn = extracted
+            .dynamic_lights
+            .iter()
+            .find(|l| l.path.contains("PointLightToggleable_ForceDyn"))
+            .expect("PointLightToggleable_ForceDyn");
+        assert!(
+            !tog_dyn.is_static_baked,
+            "PointLightToggleable with bForceDynamicLight = true must stay runtime dynamic"
+        );
+
+        let mov = extracted
+            .dynamic_lights
+            .iter()
+            .find(|l| l.path.contains("PointLightMovable_Runtime"))
+            .expect("PointLightMovable_Runtime");
+        assert!(
+            !mov.is_static_baked,
+            "PointLightMovable must stay runtime dynamic"
+        );
     }
 }

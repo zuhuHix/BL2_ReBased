@@ -11,6 +11,7 @@
 //! rectangles into a screenshot's pixels, since the scene capture draws the scene only.
 
 use ow_assets::swf_movie::ScopeSwfBundle;
+use ow_core::fmt::fmt_f;
 use ow_core::num::{cos_f64, pow_f64, sin_f64, sqrt_f64};
 use ow_ui::movie::{AsValue, MovieDescriptor, MovieError, MovieHandle, MoviePlayer};
 
@@ -193,6 +194,20 @@ const LEVEL_UP_GOLD_RGB: [u8; 3] = [255, 204, 48];
 const LEVEL_UP_ORANGE_RGB: [u8; 3] = [248, 128, 24];
 const LEVEL_UP_SKILL_CYAN_RGB: [u8; 3] = [110, 232, 255];
 
+// Lane L6-4: 3D World-Space Mission Waypoint Diamond Reticle (AI-assisted (Antigravity / Gemini 4 Neon);
+// UNVERIFIED host HUD stand-in dimensions, safe margins, colors, diamond geometry, and distance readout).
+const WORLD_WAYPOINT_MIN_DISTANCE_M: f32 = 3.0;
+const WORLD_WAYPOINT_EDGE_MARGIN_PX: f32 = 48.0;
+const WORLD_WAYPOINT_OUTLINE: [u8; 4] = [8, 14, 22, 232];
+const WORLD_WAYPOINT_PRIMARY_CYAN: [u8; 4] = [64, 224, 255, 245];
+const WORLD_WAYPOINT_PRIMARY_GOLD: [u8; 4] = [255, 214, 58, 255];
+const WORLD_WAYPOINT_OPTIONAL_CYAN: [u8; 4] = [112, 214, 236, 220];
+const WORLD_WAYPOINT_OPTIONAL_PIP: [u8; 4] = [204, 246, 255, 245];
+const WORLD_WAYPOINT_CORE_WHITE: [u8; 4] = [248, 252, 255, 255];
+const WORLD_WAYPOINT_DIST_BG: [u8; 4] = [8, 14, 22, 188];
+const WORLD_WAYPOINT_DIST_TEXT: [u8; 4] = [232, 248, 255, 255];
+const WORLD_WAYPOINT_LABEL_TEXT: [u8; 4] = [255, 228, 128, 245];
+
 // Lane WE2-BL2-SCOPED-OPTIC-RETICLE-OVERLAY (AI-assisted (Antigravity / Gemini 4 Neon);
 // UNVERIFIED host stand-in dimensions, colors, bezel accents, crosshair stadia, and ammo gauge geometry).
 const SCOPE_APERTURE_RADIUS_FRAC: f32 = 0.43;
@@ -223,43 +238,76 @@ const SCOPE_VLADOF_ACCENT_RGB: [u8; 3] = [252, 148, 64];
 const SCOPE_TORGUE_RIM_RGB: [u8; 3] = [246, 134, 38];
 const SCOPE_TORGUE_ACCENT_RGB: [u8; 3] = [255, 204, 54];
 
-// Lane STORY-D2: Freeze-Frame Boss Intro Title Cards (AI-assisted (Antigravity / Gemini 4 Neon);
-// UNVERIFIED host stand-in graphic-novel palettes, timings, letterbox proportions, and slanted banner layout).
-/// Default boss intro splash card duration in seconds (**UNVERIFIED** host timing).
+// Lane STORY-D2 & P3-BOSS: Freeze-Frame Boss Intro Title Cards (AI-assisted (Antigravity / Gemini 4 Neon);
+// UNVERIFIED card phase ratios and cooked `Mati_TCText_*` linear->sRGB palettes;
+// fallback 2D rect geometry remains an UNVERIFIED host stand-in).
+/// Default boss intro splash card duration in seconds (**UNVERIFIED** legacy host timing, kept for compatibility).
 pub const BOSS_INTRO_DEFAULT_DURATION_SEC: f32 = 2.8;
+/// Full main-sequence InterpData_1 length (ow-package InterpLength, not the card hold).
+pub const BOSS_INTRO_MATINEE_DURATION_SEC: f32 = 10.35;
+/// UNVERIFIED visible window used by the existing normalized title and audio beats.
+pub const BOSS_TITLE_WINDOW_SEC: f32 = 4.65;
+/// UNVERIFIED offset into the full `InterpData_1` Matinee where the visible title-card freeze
+/// window begins (`10.35 - 4.65 = 5.70 s`, past the initial cliff-leap approach).
+pub(crate) const BOSS_TITLE_POSE_START_SEC: f32 =
+    BOSS_INTRO_MATINEE_DURATION_SEC - BOSS_TITLE_WINDOW_SEC;
+pub(crate) const BOSS_BAR_FRACTION: f32 = 0.115;
+
+/// Advance through the entrance inside the title-card window, then hold one pose until the
+/// overlay clears. UNVERIFIED host staging. Do not let a looping clip wrap during the hold.
+pub(crate) fn boss_title_pose_time(progress: f32) -> f32 {
+    if !progress.is_finite() {
+        return BOSS_TITLE_POSE_START_SEC;
+    }
+    BOSS_TITLE_POSE_START_SEC + progress.clamp(0.0, BOSS_INTRO_TITLE_IN_END) * BOSS_TITLE_WINDOW_SEC
+}
+/// Normalized end of background / letterbox punch-in (`0.40 / 4.65`).
+pub const BOSS_INTRO_BG_IN_END: f32 = 0.086;
+/// Normalized start of boss title slide-in (`0.20 / 4.65`).
+pub const BOSS_INTRO_TITLE_START: f32 = 0.043;
+/// Normalized end of boss title slide-in (`0.40 / 4.65`).
+pub const BOSS_INTRO_TITLE_IN_END: f32 = 0.086;
+/// Normalized start of delayed flavor-text punch-in synced to `_FLAVORTEXT` audio sting (`1.40 / 4.65`).
+pub const BOSS_INTRO_FLAVOR_START: f32 = 0.301;
+/// Normalized end of flavor-text punch-in (`1.575 / 4.65`).
+pub const BOSS_INTRO_FLAVOR_IN_END: f32 = 0.339;
+/// Normalized start of synchronized text/card exit (`4.40 / 4.65`).
+pub const BOSS_INTRO_TEXT_OUT_START: f32 = 0.946;
+
 const BOSS_INTRO_SLIDE_IN_END: f32 = 0.18;
 const BOSS_INTRO_HOLD_END: f32 = 0.82;
 const BOSS_INTRO_SLANT_SLICES: usize = 20;
 const BOSS_INTRO_TAG_SLANT_SLICES: usize = 12;
 
+/// Solid matte black letterbox fill (`[0.03, 0.03, 0.04, 1.0]` in sRGB bytes, 100% opaque).
 const BOSS_BAR_INK_RGB: [u8; 3] = [8, 8, 10];
-const BOSS_CRIMSON_INK_RGB: [u8; 3] = [18, 11, 13];
-const BOSS_CRIMSON_PRIMARY_RGB: [u8; 3] = [232, 42, 36];
-const BOSS_CRIMSON_SECONDARY_RGB: [u8; 3] = [252, 198, 46];
-const BOSS_CRIMSON_TITLE_RGB: [u8; 3] = [252, 246, 232];
-const BOSS_CRIMSON_TAG_BG_RGB: [u8; 3] = [208, 34, 30];
-const BOSS_CRIMSON_TAG_TEXT_RGB: [u8; 3] = [255, 244, 214];
+const BOSS_CRIMSON_INK_RGB: [u8; 3] = [18, 18, 20];
+const BOSS_CRIMSON_PRIMARY_RGB: [u8; 3] = [255, 230, 36];
+const BOSS_CRIMSON_SECONDARY_RGB: [u8; 3] = [255, 158, 27];
+const BOSS_CRIMSON_TITLE_RGB: [u8; 3] = [247, 254, 255];
+const BOSS_CRIMSON_TAG_BG_RGB: [u8; 3] = [28, 22, 18];
+const BOSS_CRIMSON_TAG_TEXT_RGB: [u8; 3] = [255, 230, 36];
 
-const BOSS_ARCTIC_INK_RGB: [u8; 3] = [10, 16, 24];
-const BOSS_ARCTIC_PRIMARY_RGB: [u8; 3] = [56, 202, 246];
-const BOSS_ARCTIC_SECONDARY_RGB: [u8; 3] = [246, 210, 62];
-const BOSS_ARCTIC_TITLE_RGB: [u8; 3] = [244, 250, 255];
-const BOSS_ARCTIC_TAG_BG_RGB: [u8; 3] = [26, 128, 172];
-const BOSS_ARCTIC_TAG_TEXT_RGB: [u8; 3] = [248, 252, 255];
+const BOSS_ARCTIC_INK_RGB: [u8; 3] = [15, 19, 26];
+const BOSS_ARCTIC_PRIMARY_RGB: [u8; 3] = [30, 130, 255];
+const BOSS_ARCTIC_SECONDARY_RGB: [u8; 3] = [255, 107, 26];
+const BOSS_ARCTIC_TITLE_RGB: [u8; 3] = [245, 250, 255];
+const BOSS_ARCTIC_TAG_BG_RGB: [u8; 3] = [16, 27, 46];
+const BOSS_ARCTIC_TAG_TEXT_RGB: [u8; 3] = [184, 212, 255];
 
-const BOSS_PYRO_INK_RGB: [u8; 3] = [20, 12, 8];
-const BOSS_PYRO_PRIMARY_RGB: [u8; 3] = [248, 118, 26];
-const BOSS_PYRO_SECONDARY_RGB: [u8; 3] = [255, 214, 52];
-const BOSS_PYRO_TITLE_RGB: [u8; 3] = [255, 242, 210];
-const BOSS_PYRO_TAG_BG_RGB: [u8; 3] = [194, 58, 18];
-const BOSS_PYRO_TAG_TEXT_RGB: [u8; 3] = [255, 244, 214];
+const BOSS_PYRO_INK_RGB: [u8; 3] = [18, 10, 8];
+const BOSS_PYRO_PRIMARY_RGB: [u8; 3] = [255, 75, 82];
+const BOSS_PYRO_SECONDARY_RGB: [u8; 3] = [255, 208, 40];
+const BOSS_PYRO_TITLE_RGB: [u8; 3] = [250, 255, 252];
+const BOSS_PYRO_TAG_BG_RGB: [u8; 3] = [33, 16, 12];
+const BOSS_PYRO_TAG_TEXT_RGB: [u8; 3] = [255, 208, 40];
 
 const BOSS_HYPERION_INK_RGB: [u8; 3] = [14, 15, 20];
 const BOSS_HYPERION_PRIMARY_RGB: [u8; 3] = [250, 196, 36];
-const BOSS_HYPERION_SECONDARY_RGB: [u8; 3] = [232, 238, 246];
-const BOSS_HYPERION_TITLE_RGB: [u8; 3] = [255, 224, 96];
-const BOSS_HYPERION_TAG_BG_RGB: [u8; 3] = [250, 196, 36];
-const BOSS_HYPERION_TAG_TEXT_RGB: [u8; 3] = [14, 15, 20];
+const BOSS_HYPERION_SECONDARY_RGB: [u8; 3] = [90, 208, 255];
+const BOSS_HYPERION_TITLE_RGB: [u8; 3] = [255, 255, 255];
+const BOSS_HYPERION_TAG_BG_RGB: [u8; 3] = [21, 25, 36];
+const BOSS_HYPERION_TAG_TEXT_RGB: [u8; 3] = [232, 238, 246];
 
 fn linear_channel_to_srgb_u8(linear: f32) -> u8 {
     if !linear.is_finite() || linear <= 0.0 {
@@ -3258,6 +3306,18 @@ impl Default for ScopeOverlayState {
     }
 }
 
+/// Screen-projected 3D world-space mission waypoint descriptor
+/// (lane L6-4; AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host HUD stand-in).
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorldWaypointOverlayView {
+    pub screen_x: f32,
+    pub screen_y: f32,
+    pub distance_m: f32,
+    pub on_screen: bool,
+    pub label: Option<String>,
+    pub is_optional: bool,
+}
+
 /// CPU-side overlay rectangle batch builder (lane WD3-MINIMAP-HITMARKER-AND-DAMAGE-INDICATORS;
 /// AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in presentation).
 ///
@@ -3267,6 +3327,9 @@ impl Default for ScopeOverlayState {
 pub struct OverlayRenderer {
     rects: Vec<Rect>,
 }
+
+/// Alias for [`OverlayRenderer`] for HUD overlay draw-list callers (lane L6-4).
+pub type OverlayDrawList = OverlayRenderer;
 
 impl OverlayRenderer {
     pub fn new() -> Self {
@@ -3371,6 +3434,13 @@ impl OverlayRenderer {
     /// (lane STORY-D2; **UNVERIFIED** host stand-in presentation).
     pub fn push_boss_intro_card(&mut self, viewport: (u32, u32), view: &BossIntroCardView) {
         self.rects.extend(rects_boss_intro_card(viewport.0, viewport.1, view));
+    }
+
+    /// Appends a BL2-styled 3D world-space mission waypoint diamond reticle (or edge-clamped
+    /// directional chevron when off-screen) with distance readout beneath it
+    /// (lane L6-4; **UNVERIFIED** host HUD stand-in).
+    pub fn push_world_waypoint_diamond(&mut self, vp: [f32; 2], wp: &WorldWaypointOverlayView) {
+        self.rects.extend(rects_world_waypoint_diamond(vp, wp));
     }
 }
 
@@ -4005,9 +4075,13 @@ pub fn rects_xp_and_level_up_above(
         xp_base_y = xp_base_y.min(cleared);
     }
 
-    let mut rendered = 0usize;
-    for popup in popups {
-        if rendered >= MAX_XP_POPUPS {
+    // Collect valid visible popups and order bottom-to-top (smallest rise / newest first) so
+    // older popups always stack strictly above newer ones with zero vertical overlap regardless
+    // of staggered `(age_a, age_b)` combinations or input slice order (lane L6-4; AI-assisted
+    // (Antigravity / Gemini 4 Neon); UNVERIFIED host layout).
+    let mut visible: Vec<(usize, u32, f32, f32, u8)> = Vec::with_capacity(popups.len().min(MAX_XP_POPUPS));
+    for (idx, popup) in popups.iter().enumerate() {
+        if visible.len() >= MAX_XP_POPUPS {
             break;
         }
         if popup.xp_amount == 0
@@ -4030,9 +4104,28 @@ pub fn rects_xp_and_level_up_above(
             continue;
         }
         let rise = xp_rise_max * (t * (2.0 - t));
-        let stack_off = (rendered as f32) * (xp_pill_h + 4.0 * vp_scale);
+        visible.push((idx, popup.xp_amount, rise, fade, text_a));
+    }
+    visible.sort_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
 
-        let num_part = format!("+{}", popup.xp_amount);
+    let xp_gap = 4.0 * vp_scale;
+    let mut last_top_y: Option<f32> = None;
+    for (_idx, xp_amount, rise, fade, text_a) in visible {
+        let raw_py0 = xp_base_y - rise;
+        let py0 = match last_top_y {
+            None => raw_py0.max(4.0),
+            Some(prev_top) => {
+                let stacked_py0 = raw_py0.min(prev_top - xp_pill_h - xp_gap);
+                if stacked_py0 < 4.0 {
+                    break;
+                }
+                stacked_py0
+            }
+        };
+        let py1 = (py0 + xp_pill_h).min(h - 2.0);
+        last_top_y = Some(py0);
+
+        let num_part = format!("+{xp_amount}");
         let suffix_part = " XP";
         let full_text = format!("{num_part}{suffix_part}");
         let total_w = text_width_5x7(&full_text, xp_scale);
@@ -4040,8 +4133,6 @@ pub fn rects_xp_and_level_up_above(
 
         let px0 = ((w - pill_w) * 0.5).max(4.0);
         let px1 = (px0 + pill_w).min(w - 4.0);
-        let py0 = (xp_base_y - rise - stack_off).max(4.0);
-        let py1 = (py0 + xp_pill_h).min(h - 2.0);
 
         let bg_col = [XP_POPUP_BG_RGB[0], XP_POPUP_BG_RGB[1], XP_POPUP_BG_RGB[2], scale_alpha(196, fade)];
         let cyan_col = [XP_POPUP_CYAN_RGB[0], XP_POPUP_CYAN_RGB[1], XP_POPUP_CYAN_RGB[2], text_a];
@@ -4056,8 +4147,6 @@ pub fn rects_xp_and_level_up_above(
         push_shadowed_bitmap_text(&mut out, tx, ty, xp_scale, &num_part, gold_col);
         let suffix_x = tx + (num_part.chars().count() as f32) * 6.0 * xp_scale;
         push_shadowed_bitmap_text(&mut out, suffix_x, ty, xp_scale, suffix_part, cyan_col);
-
-        rendered += 1;
     }
 
     // 2. Celebratory golden-orange "LEVEL UP! — LEVEL {N}" banner across upper-center screen.
@@ -4149,6 +4238,299 @@ pub fn rects_xp_and_level_up_above(
     }
 
     clamp_rects_to_viewport(&mut out, width, height);
+    out
+}
+
+/// Emits a hollow stepped BL2-styled diamond frame centered at `(cx, cy)`
+/// (lane L6-4; **UNVERIFIED** host HUD stand-in).
+fn push_hollow_waypoint_diamond(
+    out: &mut Vec<OverlayRect>,
+    cx: f32,
+    cy: f32,
+    outer_half: f32,
+    ring_thickness: f32,
+    ring_col: [u8; 4],
+    outline_col: [u8; 4],
+) {
+    let steps = 11usize;
+    let mid = (steps / 2) as f32;
+    let row_h = (outer_half * 2.0) / (steps as f32);
+    let pad_o = (ring_thickness * 0.45).clamp(0.8, 1.8);
+    for i in 0..steps {
+        let frac = ((i as f32) - mid).abs() / (mid + 0.35);
+        let hw = (outer_half * (1.0 - frac)).max(1.0);
+        let ihw = (hw - ring_thickness).max(0.0);
+        let ry0 = cy - outer_half + (i as f32) * row_h;
+        let ry1 = ry0 + row_h + 0.25;
+        if ihw <= 0.6 {
+            out.push(Rect::new(cx - hw - pad_o, ry0 - 0.5, cx + hw + pad_o, ry1 + 0.5, outline_col));
+            out.push(Rect::new(cx - hw, ry0, cx + hw, ry1, ring_col));
+        } else {
+            // Left and right slanted edges with crisp dark outline and hollow center.
+            out.push(Rect::new(cx - hw - pad_o, ry0 - 0.5, cx - ihw + pad_o, ry1 + 0.5, outline_col));
+            out.push(Rect::new(cx + ihw - pad_o, ry0 - 0.5, cx + hw + pad_o, ry1 + 0.5, outline_col));
+            out.push(Rect::new(cx - hw, ry0, cx - ihw, ry1, ring_col));
+            out.push(Rect::new(cx + ihw, ry0, cx + hw, ry1, ring_col));
+        }
+    }
+}
+
+/// Emits a directional edge-chevron pointing along unit vector `(ux, uy)` outside an edge-clamped
+/// waypoint diamond (lane L6-4; **UNVERIFIED** host HUD stand-in).
+fn push_waypoint_edge_chevron(
+    out: &mut Vec<OverlayRect>,
+    tip_x: f32,
+    tip_y: f32,
+    ux: f32,
+    uy: f32,
+    scale: f32,
+    fill: [u8; 4],
+    outline: [u8; 4],
+) {
+    let px = -uy;
+    let py = ux;
+    let segs = 5usize;
+    let arm_len = 7.5 * scale;
+    let dot_r = (1.6 * scale).max(1.0);
+    let out_r = dot_r + 1.0;
+
+    // Tip pip + two symmetric swept-back chevron wings.
+    out.push(Rect::new(tip_x - out_r, tip_y - out_r, tip_x + out_r, tip_y + out_r, outline));
+    out.push(Rect::new(tip_x - dot_r, tip_y - dot_r, tip_x + dot_r, tip_y + dot_r, fill));
+    for i in 1..=segs {
+        let s = (i as f32 / segs as f32) * arm_len;
+        let back_x = tip_x - ux * s;
+        let back_y = tip_y - uy * s;
+        let spread = s * 0.78;
+        for sign in [-1.0_f32, 1.0_f32] {
+            let ax = back_x + px * spread * sign;
+            let ay = back_y + py * spread * sign;
+            out.push(Rect::new(ax - out_r, ay - out_r, ax + out_r, ay + out_r, outline));
+            out.push(Rect::new(ax - dot_r, ay - dot_r, ax + dot_r, ay + dot_r, fill));
+        }
+    }
+}
+
+/// Renders a clean BL2-styled 3D world-space mission waypoint diamond reticle (nested hollow
+/// cyan/gold diamond frame + bright center pip) at `(wp.screen_x, wp.screen_y)` when on-screen,
+/// or clamped inside a `48 px` viewport margin with a directional edge-chevron indicator when
+/// off-screen, plus a distance readout (`"42m"`) directly beneath it formatted via `ow_core::fmt`
+/// (lane L6-4; AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host HUD stand-in).
+///
+/// Returns an empty vector when `vp` is invalid/zero, any coordinate/distance is non-finite, or
+/// `wp.distance_m < 3.0` (so the reticle never clutters close-up interaction prompts).
+pub fn rects_world_waypoint_diamond(vp: [f32; 2], wp: &WorldWaypointOverlayView) -> Vec<OverlayRect> {
+    let (w, h) = (vp[0], vp[1]);
+    if !w.is_finite()
+        || !h.is_finite()
+        || w <= 0.0
+        || h <= 0.0
+        || !wp.screen_x.is_finite()
+        || !wp.screen_y.is_finite()
+        || !wp.distance_m.is_finite()
+        || wp.distance_m < WORLD_WAYPOINT_MIN_DISTANCE_M
+    {
+        return Vec::new();
+    }
+
+    let vp_scale = (h / 720.0).clamp(0.5, 2.5);
+    let margin = (WORLD_WAYPOINT_EDGE_MARGIN_PX * vp_scale)
+        .min(w * 0.25)
+        .min(h * 0.25);
+    let min_x = margin;
+    let max_x = (w - margin).max(min_x);
+    let min_y = margin;
+    let max_y = (h - margin).max(min_y);
+
+    let in_safe_box = wp.on_screen
+        && wp.screen_x >= min_x
+        && wp.screen_x <= max_x
+        && wp.screen_y >= min_y
+        && wp.screen_y <= max_y;
+
+    let (cx, cy, edge_dir) = if in_safe_box {
+        (wp.screen_x, wp.screen_y, None)
+    } else {
+        let vcx = w * 0.5;
+        let vcy = h * 0.5;
+        let dx = wp.screen_x - vcx;
+        let dy = wp.screen_y - vcy;
+        let len = sqrt_f64(f64::from(dx) * f64::from(dx) + f64::from(dy) * f64::from(dy)) as f32;
+        let (ux, uy) = if len.is_finite() && len > 1e-4 {
+            (dx / len, dy / len)
+        } else {
+            // Directly behind camera center: dock to bottom-center edge pointing down.
+            (0.0, 1.0)
+        };
+        let half_w = (max_x - min_x) * 0.5;
+        let half_h = (max_y - min_y) * 0.5;
+        let tx = if ux.abs() > 1e-5 {
+            half_w / ux.abs()
+        } else {
+            f32::INFINITY
+        };
+        let ty = if uy.abs() > 1e-5 {
+            half_h / uy.abs()
+        } else {
+            f32::INFINITY
+        };
+        let t_edge = tx.min(ty);
+        let clamped_x = if t_edge.is_finite() {
+            (vcx + ux * t_edge).clamp(min_x, max_x)
+        } else {
+            vcx.clamp(min_x, max_x)
+        };
+        let clamped_y = if t_edge.is_finite() {
+            (vcy + uy * t_edge).clamp(min_y, max_y)
+        } else {
+            max_y
+        };
+        (clamped_x, clamped_y, Some((ux, uy)))
+    };
+
+    let outer_half = 12.0 * vp_scale;
+    let ring_t = (2.2 * vp_scale).max(1.2);
+    let inner_half = (4.2 * vp_scale).max(2.0);
+    let pip_half = (1.6 * vp_scale).max(1.0);
+
+    let (ring_col, inner_col) = if wp.is_optional {
+        (WORLD_WAYPOINT_OPTIONAL_CYAN, WORLD_WAYPOINT_OPTIONAL_PIP)
+    } else {
+        (WORLD_WAYPOINT_PRIMARY_CYAN, WORLD_WAYPOINT_PRIMARY_GOLD)
+    };
+
+    let mut out = Vec::with_capacity(140);
+
+    // 1. Nested hollow BL2 diamond reticle + equatorial wing ticks + bright center pip.
+    push_hollow_waypoint_diamond(
+        &mut out,
+        cx,
+        cy,
+        outer_half,
+        ring_t,
+        ring_col,
+        WORLD_WAYPOINT_OUTLINE,
+    );
+
+    let wing_w = (4.0 * vp_scale).max(2.0);
+    let wing_h = (1.1 * vp_scale).max(0.8);
+    let wing_gap = (2.0 * vp_scale).max(1.0);
+    out.push(Rect::new(
+        cx - outer_half - wing_gap - wing_w - 0.8,
+        cy - wing_h - 0.8,
+        cx - outer_half - wing_gap + 0.8,
+        cy + wing_h + 0.8,
+        WORLD_WAYPOINT_OUTLINE,
+    ));
+    out.push(Rect::new(
+        cx + outer_half + wing_gap - 0.8,
+        cy - wing_h - 0.8,
+        cx + outer_half + wing_gap + wing_w + 0.8,
+        cy + wing_h + 0.8,
+        WORLD_WAYPOINT_OUTLINE,
+    ));
+    out.push(Rect::new(
+        cx - outer_half - wing_gap - wing_w,
+        cy - wing_h,
+        cx - outer_half - wing_gap,
+        cy + wing_h,
+        ring_col,
+    ));
+    out.push(Rect::new(
+        cx + outer_half + wing_gap,
+        cy - wing_h,
+        cx + outer_half + wing_gap + wing_w,
+        cy + wing_h,
+        ring_col,
+    ));
+
+    push_radar_diamond(&mut out, cx, cy, inner_half, inner_col, WORLD_WAYPOINT_OUTLINE);
+    out.push(Rect::new(
+        cx - pip_half,
+        cy - pip_half,
+        cx + pip_half,
+        cy + pip_half,
+        WORLD_WAYPOINT_CORE_WHITE,
+    ));
+
+    // 2. Off-screen directional edge-chevron indicator pointing toward the waypoint.
+    if let Some((ux, uy)) = edge_dir {
+        let chev_dist = outer_half + 10.5 * vp_scale;
+        push_waypoint_edge_chevron(
+            &mut out,
+            cx + ux * chev_dist,
+            cy + uy * chev_dist,
+            ux,
+            uy,
+            vp_scale,
+            inner_col,
+            WORLD_WAYPOINT_OUTLINE,
+        );
+    }
+
+    // 3. Distance readout ("42m") directly beneath the diamond using `ow_core::fmt`.
+    let dist_rounded = wp.distance_m.round().max(WORLD_WAYPOINT_MIN_DISTANCE_M);
+    let dist_text = format!("{}m", fmt_f(f64::from(dist_rounded), 0));
+    let dist_scale = (1.35 * vp_scale).clamp(1.0, 2.4);
+    let dist_w = text_width_5x7(&dist_text, dist_scale);
+    let dist_h = 7.0 * dist_scale;
+    let dist_pad_x = 4.5 * vp_scale;
+    let dist_pad_y = 2.5 * vp_scale;
+    let pill_w = dist_w + dist_pad_x * 2.0;
+    let pill_h = dist_h + dist_pad_y * 2.0;
+
+    let mut dy0 = cy + outer_half + 5.0 * vp_scale;
+    if dy0 + pill_h > h - 4.0 {
+        dy0 = (h - 4.0 - pill_h).max(4.0);
+    }
+    let dx0 = (cx - pill_w * 0.5).clamp(4.0, (w - 4.0 - pill_w).max(4.0));
+    out.push(Rect::new(dx0, dy0, dx0 + pill_w, dy0 + pill_h, WORLD_WAYPOINT_DIST_BG));
+    push_shadowed_bitmap_text(
+        &mut out,
+        dx0 + dist_pad_x,
+        dy0 + dist_pad_y,
+        dist_scale,
+        &dist_text,
+        WORLD_WAYPOINT_DIST_TEXT,
+    );
+
+    // 4. Optional short label cleanly centered above the diamond when supplied.
+    if let Some(ref raw_label) = wp.label {
+        let trimmed = raw_label.trim();
+        if !trimmed.is_empty() {
+            let lbl_fit = fit_text(trimmed, 24);
+            let lbl_scale = (1.15 * vp_scale).clamp(0.9, 2.0);
+            let lbl_w = text_width_5x7(&lbl_fit, lbl_scale);
+            let lbl_h = 7.0 * lbl_scale;
+            let lbl_pad_x = 4.0 * vp_scale;
+            let lbl_pad_y = 2.0 * vp_scale;
+            let lbl_pw = lbl_w + lbl_pad_x * 2.0;
+            let lbl_ph = lbl_h + lbl_pad_y * 2.0;
+            let ly0 = (cy - outer_half - 5.0 * vp_scale - lbl_ph).max(4.0);
+            let lx0 = (cx - lbl_pw * 0.5).clamp(4.0, (w - 4.0 - lbl_pw).max(4.0));
+            out.push(Rect::new(lx0, ly0, lx0 + lbl_pw, ly0 + lbl_ph, WORLD_WAYPOINT_DIST_BG));
+            push_shadowed_bitmap_text(
+                &mut out,
+                lx0 + lbl_pad_x,
+                ly0 + lbl_pad_y,
+                lbl_scale,
+                &lbl_fit,
+                WORLD_WAYPOINT_LABEL_TEXT,
+            );
+        }
+    }
+
+    // Clamp every emitted rectangle strictly inside `[0..=w] x [0..=h]`.
+    out.retain_mut(|r| {
+        if !r.x0.is_finite() || !r.y0.is_finite() || !r.x1.is_finite() || !r.y1.is_finite() {
+            return false;
+        }
+        r.x0 = r.x0.clamp(0.0, w);
+        r.x1 = r.x1.clamp(0.0, w);
+        r.y0 = r.y0.clamp(0.0, h);
+        r.y1 = r.y1.clamp(0.0, h);
+        r.x1 > r.x0 && r.y1 > r.y0
+    });
     out
 }
 
@@ -4894,6 +5276,152 @@ pub enum BossIntroCardTheme {
     HyperionGold,
 }
 
+/// Calibrated sRGB hex palette for a [`BossIntroCardTheme`], derived from cooked `Mati_TCText_*`
+/// linear material parameters converted to sRGB (lane P3-BOSS).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BossIntroHexPalette {
+    pub accent_primary: &'static str,
+    pub accent_secondary: &'static str,
+    pub title_text: &'static str,
+    pub tagline_bg: &'static str,
+    pub tagline_text: &'static str,
+    pub plate_bg: &'static str,
+    pub ink: &'static str,
+}
+
+/// Returns the calibrated `Mati_TCText_*` sRGB hex palette for `theme`.
+pub fn boss_intro_theme_hex_colors(theme: BossIntroCardTheme) -> BossIntroHexPalette {
+    match theme {
+        BossIntroCardTheme::ArcticBeast => BossIntroHexPalette {
+            accent_primary: "#1E82FF",
+            accent_secondary: "#FF6B1A",
+            title_text: "#F5FAFF",
+            tagline_bg: "#101B2E",
+            tagline_text: "#B8D4FF",
+            plate_bg: "#0F131A",
+            ink: "#060608",
+        },
+        BossIntroCardTheme::CrimsonBandit => BossIntroHexPalette {
+            accent_primary: "#FFE624",
+            accent_secondary: "#FF9E1B",
+            title_text: "#F7FEFF",
+            tagline_bg: "#1C1612",
+            tagline_text: "#FFE624",
+            plate_bg: "#121214",
+            ink: "#060608",
+        },
+        BossIntroCardTheme::PyroCaptain => BossIntroHexPalette {
+            accent_primary: "#FF4B52",
+            accent_secondary: "#FFD028",
+            title_text: "#FAFFFC",
+            tagline_bg: "#21100C",
+            tagline_text: "#FFD028",
+            plate_bg: "#120A08",
+            ink: "#060608",
+        },
+        BossIntroCardTheme::HyperionGold => BossIntroHexPalette {
+            accent_primary: "#FAC424",
+            accent_secondary: "#5AD0FF",
+            title_text: "#FFFFFF",
+            tagline_bg: "#151924",
+            tagline_text: "#E8EEF6",
+            plate_bg: "#0E0F14",
+            ink: "#060608",
+        },
+    }
+}
+
+/// Staged animation channels sampled from normalized boss intro progress (`0.0..=1.0`), following
+/// UNVERIFIED host phase ratios (background/letterbox punch-in, staggered
+/// title entrance, delayed flavor-text punch-in synced to `_FLAVORTEXT`, and crisp unified exit).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct BossIntroChoreography {
+    pub bg_alpha: f32,
+    pub bg_punch: f32,
+    pub bar_slide: f32,
+    pub title_slide_in: f32,
+    pub title_drift: f32,
+    pub title_alpha: f32,
+    pub flavor_slide_in: f32,
+    pub flavor_drift: f32,
+    pub flavor_alpha: f32,
+    pub exit_t: f32,
+    pub freeze_alpha: f32,
+}
+
+/// Evaluates [`BossIntroChoreography`] at normalized `progress` in `0.0..=1.0`.
+/// Non-finite values and boundary endpoints (`<= 0.0` or `>= 1.0`) yield zeroed channels.
+pub fn boss_intro_choreography(progress: f32) -> BossIntroChoreography {
+    if !progress.is_finite() || progress <= 0.0 || progress >= 1.0 {
+        return BossIntroChoreography::default();
+    }
+    let p = progress;
+
+    let (exit_t, out_fade) = if p <= BOSS_INTRO_TEXT_OUT_START {
+        (0.0, 1.0)
+    } else {
+        let u = ((p - BOSS_INTRO_TEXT_OUT_START) / (1.0 - BOSS_INTRO_TEXT_OUT_START)).clamp(0.0, 1.0);
+        (u * u * u, 1.0 - boss_intro_smoothstep(u))
+    };
+
+    let (bg_alpha, bg_punch, bar_slide, freeze_alpha) = if p < BOSS_INTRO_BG_IN_END {
+        let u = (p / BOSS_INTRO_BG_IN_END).clamp(0.0, 1.0);
+        let inv = 1.0 - u;
+        let ease_out = 1.0 - inv * inv * inv;
+        let smooth = boss_intro_smoothstep(u);
+        (smooth, ease_out, ease_out, smooth)
+    } else if p <= BOSS_INTRO_TEXT_OUT_START {
+        (1.0, 1.0, 1.0, 1.0)
+    } else {
+        let remain = (1.0 - exit_t).clamp(0.0, 1.0);
+        (out_fade, remain, remain, out_fade)
+    };
+
+    let (title_slide_in, title_drift, title_alpha) = if p <= BOSS_INTRO_TITLE_START {
+        (0.0, 0.0, 0.0)
+    } else if p < BOSS_INTRO_TITLE_IN_END {
+        let span = (BOSS_INTRO_TITLE_IN_END - BOSS_INTRO_TITLE_START).max(1e-4);
+        let u = ((p - BOSS_INTRO_TITLE_START) / span).clamp(0.0, 1.0);
+        let inv = 1.0 - u;
+        (1.0 - inv * inv * inv, 0.0, boss_intro_smoothstep(u))
+    } else if p <= BOSS_INTRO_TEXT_OUT_START {
+        let span = (BOSS_INTRO_TEXT_OUT_START - BOSS_INTRO_TITLE_IN_END).max(1e-4);
+        let drift = ((p - BOSS_INTRO_TITLE_IN_END) / span).clamp(0.0, 1.0);
+        (1.0, drift, 1.0)
+    } else {
+        (1.0, 1.0, out_fade)
+    };
+
+    let (flavor_slide_in, flavor_drift, flavor_alpha) = if p <= BOSS_INTRO_FLAVOR_START {
+        (0.0, 0.0, 0.0)
+    } else if p < BOSS_INTRO_FLAVOR_IN_END {
+        let span = (BOSS_INTRO_FLAVOR_IN_END - BOSS_INTRO_FLAVOR_START).max(1e-4);
+        let u = ((p - BOSS_INTRO_FLAVOR_START) / span).clamp(0.0, 1.0);
+        let inv = 1.0 - u;
+        (1.0 - inv * inv * inv, 0.0, boss_intro_smoothstep(u))
+    } else if p <= BOSS_INTRO_TEXT_OUT_START {
+        let span = (BOSS_INTRO_TEXT_OUT_START - BOSS_INTRO_FLAVOR_IN_END).max(1e-4);
+        let drift = ((p - BOSS_INTRO_FLAVOR_IN_END) / span).clamp(0.0, 1.0);
+        (1.0, drift, 1.0)
+    } else {
+        (1.0, 1.0, out_fade)
+    };
+
+    BossIntroChoreography {
+        bg_alpha,
+        bg_punch,
+        bar_slide,
+        title_slide_in,
+        title_drift,
+        title_alpha,
+        flavor_slide_in,
+        flavor_drift,
+        flavor_alpha,
+        exit_t,
+        freeze_alpha,
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct BossIntroPalette {
     bar_ink_rgb: [u8; 3],
@@ -4980,27 +5508,28 @@ impl BossIntroCardSpec {
     }
 }
 
-/// Built-in early-game boss intro card specs with own-words stand-in taglines
-/// (lane STORY-D2; AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-ins —
-/// taglines are own-words placeholders, not copied from localized game scripts).
+/// Built-in early-game boss intro card specs (lane STORY-D2; AI-assisted (Antigravity / Gemini 4 Neon);
+/// **UNVERIFIED** host stand-ins). Taglines default to empty (`""`) so no invented host tagline renders;
+/// `BossIntroCardSpec::tagline` remains available once localized flavor text or `Tex_TCNames_*` GPU
+/// compositing is wired.
 pub fn early_game_boss_intro_spec(boss_key: &str) -> Option<BossIntroCardSpec> {
     match boss_key.trim().to_ascii_lowercase().as_str() {
         "knuckle_dragger" => Some(BossIntroCardSpec::new(
             "knuckle_dragger",
             "KNUCKLE DRAGGER",
-            "FOUR-ARMED FROST BRAWLER",
+            String::new(),
             BossIntroCardTheme::ArcticBeast,
-        )),
+        ).with_duration(BOSS_TITLE_WINDOW_SEC)),
         "boom_bewm" => Some(BossIntroCardSpec::new(
             "boom_bewm",
             "BOOM & BEWM",
-            "DOUBLE-BARREL DEMOLITION DUO",
+            String::new(),
             BossIntroCardTheme::CrimsonBandit,
         )),
         "captain_flynt" => Some(BossIntroCardSpec::new(
             "captain_flynt",
             "CAPTAIN FLYNT",
-            "SCORCHING BANDIT WARLORD",
+            String::new(),
             BossIntroCardTheme::PyroCaptain,
         )),
         _ => None,
@@ -5122,6 +5651,17 @@ impl BossIntroCardRuntime {
         raw.clamp(0.0, 1.0)
     }
 
+    /// Returns `true` on the tick where normalized playback crosses [`BOSS_INTRO_FLAVOR_START`]
+    /// (`prev_progress < BOSS_INTRO_FLAVOR_START <= self.progress()`), allowing callers to fire
+    /// the delayed `_FLAVORTEXT` audio sting in sync with the flavor-text punch-in.
+    pub fn just_crossed_flavor_beat(&self, prev_progress: f32) -> bool {
+        if !self.is_active() || !prev_progress.is_finite() || prev_progress < 0.0 {
+            return false;
+        }
+        let cur = self.progress();
+        prev_progress < BOSS_INTRO_FLAVOR_START && cur >= BOSS_INTRO_FLAVOR_START
+    }
+
     /// Returns the current renderable view snapshot when active, or `None` when idle.
     pub fn active_view(&self) -> Option<BossIntroCardView> {
         let spec = self.spec.as_ref().filter(|_| self.active)?;
@@ -5207,15 +5747,14 @@ fn push_boss_title_text(
 }
 
 /// Builds a Borderlands-style graphic-novel freeze-frame boss intro splash card
-/// (lane STORY-D2; AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in presentation).
+/// (lanes STORY-D2 & P3-BOSS; AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in presentation).
 ///
 /// Renders:
-/// - subtle freeze-frame comic vignette wash scaled by `view.freeze_alpha`;
-/// - widescreen top and bottom cinematic letterbox ink bars with theme accent edge rules;
-/// - a dramatic slanted/stepped comic-ink and saturated-accent title banner across the lower-left /
-///   mid-left third with oversized crisp drop-shadowed boss title and kinetic right speed lines;
-/// - a contrasting slanted tagline sub-strip when `view.tagline` is non-blank;
-/// - smooth slide-in (`0.0..0.18`), hold (`0.18..0.82`), and fade/slide-out (`0.82..1.0`).
+/// - subtle freeze-frame comic vignette wash scaled by `view.freeze_alpha` (no vertical sidebars);
+/// - 100% opaque solid matte black widescreen top and bottom letterbox bars with theme accent rules;
+/// - a dramatic slanted/stepped comic-ink and `Mati_TCText_*`-calibrated accent title banner driven
+///   by [`boss_intro_choreography`] (`InterpData_1` staggered title -> delayed flavor-text punch-in);
+/// - a contrasting slanted tagline sub-strip entering independently at [`BOSS_INTRO_FLAVOR_START`].
 ///
 /// Strictly clamps all emitted [`Rect`] coordinates inside `[0, width] x [0, height]` and returns an
 /// empty `Vec` on zero viewport, blank title, or non-finite / out-of-range progress.
@@ -5230,25 +5769,11 @@ pub fn rects_boss_intro_card(width: u32, height: u32, view: &BossIntroCardView) 
         return Vec::new();
     }
 
-    let p = view.progress;
-    let (slide_in_t, drift_t, exit_t, alpha_f, bar_slide) = if p < BOSS_INTRO_SLIDE_IN_END {
-        let u = (p / BOSS_INTRO_SLIDE_IN_END).clamp(0.0, 1.0);
-        let inv = 1.0 - u;
-        let ease_out = 1.0 - inv * inv * inv;
-        let alpha = boss_intro_smoothstep(u);
-        (ease_out, 0.0, 0.0, alpha, ease_out)
-    } else if p <= BOSS_INTRO_HOLD_END {
-        let hold_span = (BOSS_INTRO_HOLD_END - BOSS_INTRO_SLIDE_IN_END).max(1e-4);
-        let hold_u = ((p - BOSS_INTRO_SLIDE_IN_END) / hold_span).clamp(0.0, 1.0);
-        (1.0, hold_u, 0.0, 1.0, 1.0)
-    } else {
-        let u = ((p - BOSS_INTRO_HOLD_END) / (1.0 - BOSS_INTRO_HOLD_END)).clamp(0.0, 1.0);
-        let ease_in = u * u * u;
-        let alpha = 1.0 - boss_intro_smoothstep(u);
-        (1.0, 1.0, ease_in, alpha, 1.0 - ease_in)
-    };
-
-    if scale_alpha(255, alpha_f) == 0 {
+    let choreo = boss_intro_choreography(view.progress);
+    if scale_alpha(255, choreo.bg_alpha) == 0
+        && scale_alpha(255, choreo.title_alpha) == 0
+        && scale_alpha(255, choreo.flavor_alpha) == 0
+    {
         return Vec::new();
     }
 
@@ -5256,63 +5781,86 @@ pub fn rects_boss_intro_card(width: u32, height: u32, view: &BossIntroCardView) 
     let vp_scale = (h / 720.0).clamp(0.25, 1.8);
     let palette = boss_intro_palette(view.theme);
 
+    // 100% opaque solid matte black letterbox bars ([0.03, 0.03, 0.04, 1.0] -> [8, 8, 10, 255]).
     let bar_ink_col = [
         palette.bar_ink_rgb[0],
         palette.bar_ink_rgb[1],
         palette.bar_ink_rgb[2],
-        scale_alpha(248, alpha_f),
+        255,
     ];
+    let bar_rule_col = [
+        palette.accent_primary_rgb[0],
+        palette.accent_primary_rgb[1],
+        palette.accent_primary_rgb[2],
+        scale_alpha(252, choreo.bg_alpha),
+    ];
+
+    let title_alpha_f = choreo.title_alpha;
     let ink_bg_col = [
         palette.ink_bg_rgb[0],
         palette.ink_bg_rgb[1],
         palette.ink_bg_rgb[2],
-        scale_alpha(242, alpha_f),
+        scale_alpha(242, title_alpha_f),
     ];
     let drop_ink_col = [
         palette.bar_ink_rgb[0],
         palette.bar_ink_rgb[1],
         palette.bar_ink_rgb[2],
-        scale_alpha(206, alpha_f),
+        scale_alpha(206, title_alpha_f),
     ];
     let accent_primary_col = [
         palette.accent_primary_rgb[0],
         palette.accent_primary_rgb[1],
         palette.accent_primary_rgb[2],
-        scale_alpha(252, alpha_f),
+        scale_alpha(252, title_alpha_f),
     ];
     let accent_secondary_col = [
         palette.accent_secondary_rgb[0],
         palette.accent_secondary_rgb[1],
         palette.accent_secondary_rgb[2],
-        scale_alpha(246, alpha_f),
+        scale_alpha(246, title_alpha_f),
     ];
     let title_col = [
         palette.title_rgb[0],
         palette.title_rgb[1],
         palette.title_rgb[2],
-        scale_alpha(255, alpha_f),
+        scale_alpha(255, title_alpha_f),
+    ];
+
+    let flavor_alpha_f = choreo.flavor_alpha;
+    let tag_drop_col = [
+        palette.bar_ink_rgb[0],
+        palette.bar_ink_rgb[1],
+        palette.bar_ink_rgb[2],
+        scale_alpha(206, flavor_alpha_f),
     ];
     let tag_bg_col = [
         palette.tagline_bg_rgb[0],
         palette.tagline_bg_rgb[1],
         palette.tagline_bg_rgb[2],
-        scale_alpha(244, alpha_f),
+        scale_alpha(244, flavor_alpha_f),
+    ];
+    let tag_accent_col = [
+        palette.accent_secondary_rgb[0],
+        palette.accent_secondary_rgb[1],
+        palette.accent_secondary_rgb[2],
+        scale_alpha(246, flavor_alpha_f),
     ];
     let tag_text_col = [
         palette.tagline_text_rgb[0],
         palette.tagline_text_rgb[1],
         palette.tagline_text_rgb[2],
-        scale_alpha(255, alpha_f),
+        scale_alpha(255, flavor_alpha_f),
     ];
 
     let mut out = Vec::with_capacity(512);
 
-    // 1. Subtle freeze-frame comic vignette wash so the frozen boss stays readable behind the splash card.
+    // 1. Subtle freeze-frame comic wash so the frozen boss stays readable behind the splash card.
     let freeze_f = if view.freeze_alpha.is_finite() {
         view.freeze_alpha.clamp(0.0, 1.0)
     } else {
         0.0
-    } * alpha_f;
+    } * choreo.bg_alpha;
     let wash_a = scale_alpha(40, freeze_f);
     if wash_a > 0 {
         out.push(Rect::new(
@@ -5323,28 +5871,19 @@ pub fn rects_boss_intro_card(width: u32, height: u32, view: &BossIntroCardView) 
             [palette.ink_bg_rgb[0], palette.ink_bg_rgb[1], palette.ink_bg_rgb[2], wash_a],
         ));
     }
-    let edge_a = scale_alpha(66, freeze_f);
-    if edge_a > 0 {
-        let edge_w = (w * 0.035).clamp(4.0, 48.0);
-        let edge_col = [palette.bar_ink_rgb[0], palette.bar_ink_rgb[1], palette.bar_ink_rgb[2], edge_a];
-        out.push(Rect::new(0.0, 0.0, edge_w, h, edge_col));
-        out.push(Rect::new(w - edge_w, 0.0, w, h, edge_col));
-    }
 
-    // 2. Iconic widescreen cinematic letterbox ink bars (top + bottom) with theme accent rules.
+    // 2. Iconic widescreen cinematic letterbox bars (100% opaque solid matte black) with theme accent rules.
     let bar_h_max = h * 0.18;
-    let bar_h_full = (h * 0.115).clamp(14.0_f32.min(bar_h_max), bar_h_max);
-    let bar_h = (bar_h_full * bar_slide).clamp(0.0, h * 0.22);
+    let bar_h_full = (h * BOSS_BAR_FRACTION).clamp(14.0_f32.min(bar_h_max), bar_h_max);
+    let bar_h = (bar_h_full * choreo.bar_slide).clamp(0.0, h * 0.22);
     let rule_h = (2.5 * vp_scale).clamp(1.0, 4.5);
     if bar_h >= 1.0 {
-        if bar_ink_col[3] > 0 {
-            out.push(Rect::new(0.0, 0.0, w, bar_h, bar_ink_col));
-            out.push(Rect::new(0.0, h - bar_h, w, h, bar_ink_col));
-        }
-        if accent_primary_col[3] > 0 {
+        out.push(Rect::new(0.0, 0.0, w, bar_h, bar_ink_col));
+        out.push(Rect::new(0.0, h - bar_h, w, h, bar_ink_col));
+        if bar_rule_col[3] > 0 {
             let eff_rule = rule_h.min(bar_h);
-            out.push(Rect::new(0.0, bar_h - eff_rule, w, bar_h, accent_primary_col));
-            out.push(Rect::new(0.0, h - bar_h, w, h - bar_h + eff_rule, accent_primary_col));
+            out.push(Rect::new(0.0, bar_h - eff_rule, w, bar_h, bar_rule_col));
+            out.push(Rect::new(0.0, h - bar_h, w, h - bar_h + eff_rule, bar_rule_col));
         }
     }
 
@@ -5418,143 +5957,149 @@ pub fn rects_boss_intro_card(width: u32, height: u32, view: &BossIntroCardView) 
         return out;
     }
 
-    // Smooth horizontal slide-in from left, gentle kinetic drift during hold, crisp slide-out on exit.
+    // Staged horizontal choreography driven by `boss_intro_choreography(view.progress)`.
     let rest_x0 = (w * 0.045).clamp(6.0, 88.0);
     let off_left_x = -(banner_w + slant_dx + flare_w + 18.0 * vp_scale);
-    let drift_px = drift_t * (8.0 * vp_scale).clamp(1.5, 14.0);
-    let exit_shift = exit_t * (banner_w * 0.65 + rest_x0 + slant_dx);
-    let banner_x0 = off_left_x + (rest_x0 - off_left_x) * slide_in_t + drift_px - exit_shift;
+    let drift_px = choreo.title_drift * (8.0 * vp_scale).clamp(1.5, 14.0);
+    let exit_shift = choreo.exit_t * (banner_w * 0.65 + rest_x0 + slant_dx);
+    let banner_x0 = off_left_x + (rest_x0 - off_left_x) * choreo.title_slide_in + drift_px - exit_shift;
 
     // 4. Dramatic slanted/stepped comic-ink and accent title banner.
-    let left_slant = slant_dx * 0.28;
-    let x0_top = banner_x0 + left_slant;
-    let x0_bot = banner_x0;
-    let x1_top = banner_x0 + banner_w + slant_dx;
-    let x1_bot = banner_x0 + banner_w;
-    let drop_off_x = (7.0 * vp_scale).clamp(2.0, 13.0);
-    let drop_off_y = (6.0 * vp_scale).clamp(2.0, 11.0);
+    if scale_alpha(255, title_alpha_f) > 0 {
+        let left_slant = slant_dx * 0.28;
+        let x0_top = banner_x0 + left_slant;
+        let x0_bot = banner_x0;
+        let x1_top = banner_x0 + banner_w + slant_dx;
+        let x1_bot = banner_x0 + banner_w;
+        let drop_off_x = (7.0 * vp_scale).clamp(2.0, 13.0);
+        let drop_off_y = (6.0 * vp_scale).clamp(2.0, 11.0);
 
-    // Offset heavy comic-ink drop-plate behind the banner.
-    push_slanted_slab(
-        &mut out,
-        x0_top + drop_off_x,
-        x1_top + flare_w + drop_off_x,
-        x0_bot + drop_off_x,
-        x1_bot + flare_w + drop_off_x,
-        banner_y0 + drop_off_y,
-        banner_y1 + drop_off_y,
-        BOSS_INTRO_SLANT_SLICES,
-        drop_ink_col,
-    );
+        // Offset heavy comic-ink drop-plate behind the banner.
+        push_slanted_slab(
+            &mut out,
+            x0_top + drop_off_x,
+            x1_top + flare_w + drop_off_x,
+            x0_bot + drop_off_x,
+            x1_bot + flare_w + drop_off_x,
+            banner_y0 + drop_off_y,
+            banner_y1 + drop_off_y,
+            BOSS_INTRO_SLANT_SLICES,
+            drop_ink_col,
+        );
 
-    // Saturated primary accent slash extending past the slanted right cut.
-    push_slanted_slab(
-        &mut out,
-        x0_top - (2.0 * vp_scale).clamp(1.0, 4.0),
-        x1_top + flare_w,
-        x0_bot - (2.0 * vp_scale).clamp(1.0, 4.0),
-        x1_bot + flare_w,
-        banner_y0 - (2.0 * vp_scale).clamp(1.0, 4.0),
-        banner_y1 + (2.0 * vp_scale).clamp(1.0, 4.0),
-        BOSS_INTRO_SLANT_SLICES,
-        accent_primary_col,
-    );
+        // Saturated primary accent slash extending past the slanted right cut.
+        push_slanted_slab(
+            &mut out,
+            x0_top - (2.0 * vp_scale).clamp(1.0, 4.0),
+            x1_top + flare_w,
+            x0_bot - (2.0 * vp_scale).clamp(1.0, 4.0),
+            x1_bot + flare_w,
+            banner_y0 - (2.0 * vp_scale).clamp(1.0, 4.0),
+            banner_y1 + (2.0 * vp_scale).clamp(1.0, 4.0),
+            BOSS_INTRO_SLANT_SLICES,
+            accent_primary_col,
+        );
 
-    // Crisp secondary highlight slash tucked along the slanted leading edge.
-    push_slanted_slab(
-        &mut out,
-        x1_top - bevel_w,
-        x1_top + bevel_w,
-        x1_bot - bevel_w,
-        x1_bot + bevel_w,
-        banner_y0,
-        banner_y1,
-        BOSS_INTRO_SLANT_SLICES,
-        accent_secondary_col,
-    );
+        // Crisp secondary highlight slash tucked along the slanted leading edge.
+        push_slanted_slab(
+            &mut out,
+            x1_top - bevel_w,
+            x1_top + bevel_w,
+            x1_bot - bevel_w,
+            x1_bot + bevel_w,
+            banner_y0,
+            banner_y1,
+            BOSS_INTRO_SLANT_SLICES,
+            accent_secondary_col,
+        );
 
-    // Main deep-ink slanted banner body.
-    push_slanted_slab(
-        &mut out,
-        x0_top,
-        x1_top,
-        x0_bot,
-        x1_bot,
-        banner_y0,
-        banner_y1,
-        BOSS_INTRO_SLANT_SLICES,
-        ink_bg_col,
-    );
+        // Main deep-ink slanted banner body.
+        push_slanted_slab(
+            &mut out,
+            x0_top,
+            x1_top,
+            x0_bot,
+            x1_bot,
+            banner_y0,
+            banner_y1,
+            BOSS_INTRO_SLANT_SLICES,
+            ink_bg_col,
+        );
 
-    // Bold left anchor accent stripe + razor secondary inner edge.
-    push_slanted_slab(
-        &mut out,
-        x0_top,
-        x0_top + left_stripe_w,
-        x0_bot,
-        x0_bot + left_stripe_w,
-        banner_y0,
-        banner_y1,
-        BOSS_INTRO_SLANT_SLICES,
-        accent_primary_col,
-    );
-    let inner_trim = (2.5 * vp_scale).clamp(1.0, 4.5);
-    push_slanted_slab(
-        &mut out,
-        x0_top + left_stripe_w,
-        x0_top + left_stripe_w + inner_trim,
-        x0_bot + left_stripe_w,
-        x0_bot + left_stripe_w + inner_trim,
-        banner_y0,
-        banner_y1,
-        BOSS_INTRO_SLANT_SLICES,
-        accent_secondary_col,
-    );
+        // Bold left anchor accent stripe + razor secondary inner edge.
+        push_slanted_slab(
+            &mut out,
+            x0_top,
+            x0_top + left_stripe_w,
+            x0_bot,
+            x0_bot + left_stripe_w,
+            banner_y0,
+            banner_y1,
+            BOSS_INTRO_SLANT_SLICES,
+            accent_primary_col,
+        );
+        let inner_trim = (2.5 * vp_scale).clamp(1.0, 4.5);
+        push_slanted_slab(
+            &mut out,
+            x0_top + left_stripe_w,
+            x0_top + left_stripe_w + inner_trim,
+            x0_bot + left_stripe_w,
+            x0_bot + left_stripe_w + inner_trim,
+            banner_y0,
+            banner_y1,
+            BOSS_INTRO_SLANT_SLICES,
+            accent_secondary_col,
+        );
 
-    // Graphic-novel kinetic speed lines trailing off the right slanted cut.
-    let speed_a = scale_alpha(205, alpha_f);
-    if speed_a > 0 {
-        let speed_col = [
-            palette.accent_secondary_rgb[0],
-            palette.accent_secondary_rgb[1],
-            palette.accent_secondary_rgb[2],
-            speed_a,
-        ];
-        let speed_h = (2.2 * vp_scale).clamp(1.0, 4.0);
-        let speed_rows = [
-            (0.22_f32, 54.0_f32 * vp_scale),
-            (0.50_f32, 34.0_f32 * vp_scale),
-            (0.76_f32, 46.0_f32 * vp_scale),
-        ];
-        for (frac_y, len) in speed_rows {
-            let sy = banner_y0 + (banner_y1 - banner_y0) * frac_y;
-            let edge_x = (x1_top + (x1_bot - x1_top) * frac_y) + flare_w + (5.0 * vp_scale).clamp(2.0, 9.0);
-            out.push(Rect::new(edge_x, sy - speed_h * 0.5, edge_x + len, sy + speed_h * 0.5, speed_col));
+        // Graphic-novel kinetic speed lines trailing off the right slanted cut.
+        let speed_a = scale_alpha(205, title_alpha_f);
+        if speed_a > 0 {
+            let speed_col = [
+                palette.accent_secondary_rgb[0],
+                palette.accent_secondary_rgb[1],
+                palette.accent_secondary_rgb[2],
+                speed_a,
+            ];
+            let speed_h = (2.2 * vp_scale).clamp(1.0, 4.0);
+            let speed_rows = [
+                (0.22_f32, 54.0_f32 * vp_scale),
+                (0.50_f32, 34.0_f32 * vp_scale),
+                (0.76_f32, 46.0_f32 * vp_scale),
+            ];
+            for (frac_y, len) in speed_rows {
+                let sy = banner_y0 + (banner_y1 - banner_y0) * frac_y;
+                let edge_x = (x1_top + (x1_bot - x1_top) * frac_y) + flare_w + (5.0 * vp_scale).clamp(2.0, 9.0);
+                out.push(Rect::new(edge_x, sy - speed_h * 0.5, edge_x + len, sy + speed_h * 0.5, speed_col));
+            }
         }
+
+        // 5. Oversized crisp drop-shadowed boss title inside the dark ink slab.
+        let title_x = x0_bot + left_stripe_w + pad_x;
+        let title_y = banner_y0 + ((banner_y1 - banner_y0) - title_h) * 0.5;
+        push_boss_title_text(
+            &mut out,
+            title_x,
+            title_y,
+            title_scale,
+            &fitted_title,
+            title_col,
+            palette.bar_ink_rgb,
+            palette.accent_primary_rgb,
+            title_alpha_f,
+        );
     }
 
-    // 5. Oversized crisp drop-shadowed boss title inside the dark ink slab.
-    let title_x = x0_bot + left_stripe_w + pad_x;
-    let title_y = banner_y0 + ((banner_y1 - banner_y0) - title_h) * 0.5;
-    push_boss_title_text(
-        &mut out,
-        title_x,
-        title_y,
-        title_scale,
-        &fitted_title,
-        title_col,
-        palette.bar_ink_rgb,
-        palette.accent_primary_rgb,
-        alpha_f,
-    );
-
-    // 6. Contrasting slanted tagline sub-strip tucked tightly below the title banner.
-    if has_tagline && !fitted_tagline.is_empty() {
+    // 6. Contrasting slanted tagline sub-strip punching in independently at BOSS_INTRO_FLAVOR_START.
+    if has_tagline && !fitted_tagline.is_empty() && scale_alpha(255, flavor_alpha_f) > 0 {
         let tag_y0 = banner_y1 + tag_gap;
         let tag_y1 = tag_y0 + tag_strip_h;
         let tag_w_total = (tag_tab_w + tag_pad_x * 2.0 + tag_w + tag_slant_dx * 0.5)
             .clamp((w * 0.20).min(max_tag_banner_w), max_tag_banner_w);
-        let tag_x0 = banner_x0 + left_stripe_w * 0.85;
+        let tag_rest_x0 = rest_x0 + left_stripe_w * 0.85;
+        let tag_off_left_x = -(tag_w_total + tag_slant_dx + 18.0 * vp_scale);
+        let tag_drift_px = choreo.flavor_drift * (6.0 * vp_scale).clamp(1.0, 11.0);
+        let tag_exit_shift = choreo.exit_t * (tag_w_total * 0.65 + tag_rest_x0 + tag_slant_dx);
+        let tag_x0 = tag_off_left_x + (tag_rest_x0 - tag_off_left_x) * choreo.flavor_slide_in + tag_drift_px - tag_exit_shift;
         let tag_left_slant = tag_slant_dx * 0.28;
         let tx0_top = tag_x0 + tag_left_slant;
         let tx0_bot = tag_x0;
@@ -5571,7 +6116,7 @@ pub fn rects_boss_intro_card(width: u32, height: u32, view: &BossIntroCardView) 
             tag_y0 + t_drop,
             tag_y1 + t_drop,
             BOSS_INTRO_TAG_SLANT_SLICES,
-            drop_ink_col,
+            tag_drop_col,
         );
         push_slanted_slab(
             &mut out,
@@ -5593,12 +6138,11 @@ pub fn rects_boss_intro_card(width: u32, height: u32, view: &BossIntroCardView) 
             tag_y0,
             tag_y1,
             BOSS_INTRO_TAG_SLANT_SLICES,
-            accent_secondary_col,
+            tag_accent_col,
         );
 
         let tag_text_x = tx0_bot + tag_tab_w + tag_pad_x;
         let tag_text_y = tag_y0 + (tag_strip_h - tag_h) * 0.5;
-        // Dark ink text on bright gold (HyperionGold) reads crisper without a muddy dark shadow.
         let light_tagline_text = palette.tagline_text_rgb[0] > 128
             || palette.tagline_text_rgb[1] > 128
             || palette.tagline_text_rgb[2] > 128;
@@ -7832,6 +8376,272 @@ mod tests {
     }
 
     #[test]
+    fn l6_4_xp_popups_staggered_ages_have_strictly_zero_vertical_overlap() {
+        // Every combination of staggered `(age_a, age_b)` and 3-way `(0.0, 0.1, 0.9)` in any
+        // slice order must emit strictly disjoint pill bounding boxes (0 px overlap).
+        let extract_pills = |rects: &[Rect]| -> Vec<Rect> {
+            rects
+                .iter()
+                .copied()
+                .filter(|r| [r.srgb[0], r.srgb[1], r.srgb[2]] == XP_POPUP_BG_RGB)
+                .collect()
+        };
+
+        let cases: &[(&str, Vec<XpPopupEntry>)] = &[
+            (
+                "staggered_0.05_0.35",
+                vec![
+                    XpPopupEntry { xp_amount: 40, age_s: 0.05, max_age_s: 1.5 },
+                    XpPopupEntry { xp_amount: 50, age_s: 0.35, max_age_s: 1.5 },
+                ],
+            ),
+            (
+                "staggered_0.35_0.05_reversed",
+                vec![
+                    XpPopupEntry { xp_amount: 50, age_s: 0.35, max_age_s: 1.5 },
+                    XpPopupEntry { xp_amount: 40, age_s: 0.05, max_age_s: 1.5 },
+                ],
+            ),
+            (
+                "equal_ages_0.10_0.10",
+                vec![
+                    XpPopupEntry { xp_amount: 45, age_s: 0.10, max_age_s: 1.5 },
+                    XpPopupEntry { xp_amount: 60, age_s: 0.10, max_age_s: 1.5 },
+                ],
+            ),
+            (
+                "triple_0.0_0.1_0.9",
+                vec![
+                    XpPopupEntry { xp_amount: 25, age_s: 0.0, max_age_s: 1.5 },
+                    XpPopupEntry { xp_amount: 40, age_s: 0.1, max_age_s: 1.5 },
+                    XpPopupEntry { xp_amount: 90, age_s: 0.9, max_age_s: 1.5 },
+                ],
+            ),
+            (
+                "triple_0.9_0.1_0.0_reversed",
+                vec![
+                    XpPopupEntry { xp_amount: 90, age_s: 0.9, max_age_s: 1.5 },
+                    XpPopupEntry { xp_amount: 40, age_s: 0.1, max_age_s: 1.5 },
+                    XpPopupEntry { xp_amount: 25, age_s: 0.0, max_age_s: 1.5 },
+                ],
+            ),
+            (
+                "quad_dense_stagger",
+                vec![
+                    XpPopupEntry { xp_amount: 10, age_s: 0.42, max_age_s: 1.5 },
+                    XpPopupEntry { xp_amount: 20, age_s: 0.02, max_age_s: 1.5 },
+                    XpPopupEntry { xp_amount: 30, age_s: 0.18, max_age_s: 1.5 },
+                    XpPopupEntry { xp_amount: 40, age_s: 0.77, max_age_s: 1.5 },
+                ],
+            ),
+        ];
+
+        for &(label, ref popups) in cases {
+            let rects = rects_xp_and_level_up(1280, 720, popups, None);
+            assert_valid_overlay_bounds(&rects, 1280, 720);
+            let mut pills = extract_pills(&rects);
+            assert_eq!(
+                pills.len(),
+                popups.len(),
+                "case {label}: expected {} pills, got {}",
+                popups.len(),
+                pills.len()
+            );
+            pills.sort_by(|a, b| a.y0.total_cmp(&b.y0));
+            for pair in pills.windows(2) {
+                let upper = pair[0];
+                let lower = pair[1];
+                let gap = lower.y0 - upper.y1;
+                assert!(
+                    gap >= 3.5,
+                    "case {label}: XP pills overlapped or crowded! upper=[{}..{}], lower=[{}..{}], gap={gap}",
+                    upper.y0,
+                    upper.y1,
+                    lower.y0,
+                    lower.y1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn l6_4_world_waypoint_diamond_on_screen_off_screen_and_guards() {
+        let vp = [1280.0_f32, 720.0_f32];
+
+        // 1. Guards: `< 3.0 m`, negative distance, non-finite inputs, and zero/non-finite viewport emit empty.
+        let invalid_cases = [
+            WorldWaypointOverlayView {
+                screen_x: 640.0,
+                screen_y: 360.0,
+                distance_m: 2.99,
+                on_screen: true,
+                label: None,
+                is_optional: false,
+            },
+            WorldWaypointOverlayView {
+                screen_x: 640.0,
+                screen_y: 360.0,
+                distance_m: -5.0,
+                on_screen: true,
+                label: None,
+                is_optional: false,
+            },
+            WorldWaypointOverlayView {
+                screen_x: f32::NAN,
+                screen_y: 360.0,
+                distance_m: 42.0,
+                on_screen: true,
+                label: None,
+                is_optional: false,
+            },
+            WorldWaypointOverlayView {
+                screen_x: 640.0,
+                screen_y: f32::INFINITY,
+                distance_m: 42.0,
+                on_screen: true,
+                label: None,
+                is_optional: false,
+            },
+            WorldWaypointOverlayView {
+                screen_x: 640.0,
+                screen_y: 360.0,
+                distance_m: f32::NAN,
+                on_screen: true,
+                label: None,
+                is_optional: false,
+            },
+        ];
+        for bad in &invalid_cases {
+            assert!(
+                rects_world_waypoint_diamond(vp, bad).is_empty(),
+                "expected empty rects for invalid/too-close waypoint {bad:?}"
+            );
+        }
+        let valid_wp = WorldWaypointOverlayView {
+            screen_x: 640.0,
+            screen_y: 300.0,
+            distance_m: 42.0,
+            on_screen: true,
+            label: None,
+            is_optional: false,
+        };
+        assert!(rects_world_waypoint_diamond([0.0, 720.0], &valid_wp).is_empty());
+        assert!(rects_world_waypoint_diamond([1280.0, f32::NAN], &valid_wp).is_empty());
+
+        // 2. On-screen centered diamond + distance readout ("42m") directly beneath it.
+        let on_rects = rects_world_waypoint_diamond(vp, &valid_wp);
+        assert!(on_rects.len() > 40, "expected diamond + distance rects, got {}", on_rects.len());
+        assert_valid_overlay_bounds(&on_rects, 1280, 720);
+        assert!(on_rects.iter().any(|r| r.srgb == WORLD_WAYPOINT_PRIMARY_CYAN));
+        assert!(on_rects.iter().any(|r| r.srgb == WORLD_WAYPOINT_PRIMARY_GOLD));
+        assert!(on_rects.iter().any(|r| r.srgb == WORLD_WAYPOINT_CORE_WHITE));
+        assert!(on_rects.iter().any(|r| r.srgb == WORLD_WAYPOINT_DIST_TEXT));
+
+        let (diam_cx, diam_cy) = centroid_of(&on_rects, |r| r.srgb == WORLD_WAYPOINT_PRIMARY_CYAN);
+        assert!(
+            (diam_cx - 640.0).abs() < 1.5 && (diam_cy - 300.0).abs() < 1.5,
+            "on-screen diamond must center at (640, 300), got ({diam_cx}, {diam_cy})"
+        );
+        let (dist_cx, dist_cy) = centroid_of(&on_rects, |r| r.srgb == WORLD_WAYPOINT_DIST_TEXT);
+        assert!(
+            (dist_cx - 640.0).abs() < 2.0 && dist_cy > 312.0,
+            "distance readout must sit centered directly below diamond, got ({dist_cx}, {dist_cy})"
+        );
+
+        // Optional waypoint uses optional cyan palette and optional label adds label rects above diamond.
+        let opt_wp = WorldWaypointOverlayView {
+            screen_x: 420.0,
+            screen_y: 260.0,
+            distance_m: 18.4,
+            on_screen: true,
+            label: Some("RELAY BEACON".to_string()),
+            is_optional: true,
+        };
+        let opt_rects = rects_world_waypoint_diamond(vp, &opt_wp);
+        assert_valid_overlay_bounds(&opt_rects, 1280, 720);
+        assert!(opt_rects.iter().any(|r| r.srgb == WORLD_WAYPOINT_OPTIONAL_CYAN));
+        assert!(opt_rects.iter().any(|r| r.srgb == WORLD_WAYPOINT_LABEL_TEXT));
+        let (_, lbl_cy) = centroid_of(&opt_rects, |r| r.srgb == WORLD_WAYPOINT_LABEL_TEXT);
+        assert!(lbl_cy < 248.0, "optional label must sit above diamond, got y={lbl_cy}");
+
+        // 3. Off-screen waypoint clamps cleanly inside the 48 px margin with a directional chevron.
+        let off_right = WorldWaypointOverlayView {
+            screen_x: 2400.0,
+            screen_y: 360.0,
+            distance_m: 85.0,
+            on_screen: false,
+            label: None,
+            is_optional: false,
+        };
+        let off_rects = rects_world_waypoint_diamond(vp, &off_right);
+        assert_valid_overlay_bounds(&off_rects, 1280, 720);
+        let (off_cx, off_cy) = centroid_of(&off_rects, |r| r.srgb == WORLD_WAYPOINT_PRIMARY_CYAN);
+        assert!(
+            (off_cx - (1280.0 - WORLD_WAYPOINT_EDGE_MARGIN_PX)).abs() < 2.0
+                && (off_cy - 360.0).abs() < 2.0,
+            "off-right waypoint must clamp to 48px right margin, got ({off_cx}, {off_cy})"
+        );
+        // Directional chevron emits gold rects strictly to the right of the clamped diamond center.
+        let max_gold_x = off_rects
+            .iter()
+            .filter(|r| r.srgb == WORLD_WAYPOINT_PRIMARY_GOLD)
+            .map(|r| r.x1)
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_gold_x > off_cx + 18.0,
+            "off-right directional chevron must extend rightward past diamond (max_gold_x={max_gold_x}, cx={off_cx})"
+        );
+
+        // Behind-camera dead-center (`on_screen: false`) docks cleanly to bottom-center edge.
+        let behind = WorldWaypointOverlayView {
+            screen_x: 640.0,
+            screen_y: 360.0,
+            distance_m: 31.0,
+            on_screen: false,
+            label: None,
+            is_optional: false,
+        };
+        let behind_rects = rects_world_waypoint_diamond(vp, &behind);
+        assert_valid_overlay_bounds(&behind_rects, 1280, 720);
+        let (b_cx, b_cy) = centroid_of(&behind_rects, |r| r.srgb == WORLD_WAYPOINT_PRIMARY_CYAN);
+        assert!(
+            (b_cx - 640.0).abs() < 2.0 && (b_cy - (720.0 - WORLD_WAYPOINT_EDGE_MARGIN_PX)).abs() < 2.0,
+            "behind-camera waypoint must dock at bottom-center 48px margin, got ({b_cx}, {b_cy})"
+        );
+
+        // 4. Scales proportionally with viewport height (720p vs 1440p) and matches OverlayDrawList helper.
+        let wp_1440 = WorldWaypointOverlayView {
+            screen_x: 1280.0,
+            screen_y: 600.0,
+            distance_m: 42.0,
+            on_screen: true,
+            label: None,
+            is_optional: false,
+        };
+        let r_1440 = rects_world_waypoint_diamond([2560.0, 1440.0], &wp_1440);
+        assert_valid_overlay_bounds(&r_1440, 2560, 1440);
+        let span_y = |rs: &[Rect]| -> f32 {
+            let mut y0 = f32::INFINITY;
+            let mut y1 = f32::NEG_INFINITY;
+            for r in rs.iter().filter(|r| r.srgb == WORLD_WAYPOINT_PRIMARY_CYAN) {
+                y0 = y0.min(r.y0);
+                y1 = y1.max(r.y1);
+            }
+            y1 - y0
+        };
+        let h_720 = span_y(&on_rects);
+        let h_1440 = span_y(&r_1440);
+        assert!(
+            h_1440 > h_720 * 1.85,
+            "1440p diamond must scale cleanly with viewport height (720p={h_720}, 1440p={h_1440})"
+        );
+
+        let mut list = OverlayDrawList::new();
+        list.push_world_waypoint_diamond(vp, &valid_wp);
+        assert_eq!(list.rects(), on_rects.as_slice());
+    }
+
+    #[test]
     fn we2_scope_style_manufacturer_mapping_and_state_default() {
         assert_eq!(ScopeReticleStyle::default(), ScopeReticleStyle::StandardCrosshair);
         assert_eq!(ScopeReticleStyle::from_manufacturer("Maliwan"), ScopeReticleStyle::MaliwanElemental);
@@ -8336,21 +9146,21 @@ mod tests {
         assert_eq!(kd.boss_id, "knuckle_dragger");
         assert_eq!(kd.theme, BossIntroCardTheme::ArcticBeast);
         assert!(!kd.title.trim().is_empty());
-        assert!(!kd.tagline.trim().is_empty());
-        assert!((kd.duration_sec - BOSS_INTRO_DEFAULT_DURATION_SEC).abs() < 1e-6);
+        assert!(kd.tagline.is_empty(), "early boss intro must not invent host tagline text");
+        assert_eq!(kd.duration_sec, BOSS_TITLE_WINDOW_SEC);
 
         let bb = early_game_boss_intro_spec("boom_bewm").expect("boom_bewm spec");
         assert_eq!(bb.boss_id, "boom_bewm");
         assert_eq!(bb.theme, BossIntroCardTheme::CrimsonBandit);
         assert!(!bb.title.trim().is_empty());
-        assert!(!bb.tagline.trim().is_empty());
+        assert!(bb.tagline.is_empty(), "early boss intro must not invent host tagline text");
         assert!((bb.duration_sec - BOSS_INTRO_DEFAULT_DURATION_SEC).abs() < 1e-6);
 
         let cf = early_game_boss_intro_spec("captain_flynt").expect("captain_flynt spec");
         assert_eq!(cf.boss_id, "captain_flynt");
         assert_eq!(cf.theme, BossIntroCardTheme::PyroCaptain);
         assert!(!cf.title.trim().is_empty());
-        assert!(!cf.tagline.trim().is_empty());
+        assert!(cf.tagline.is_empty(), "early boss intro must not invent host tagline text");
         assert!((cf.duration_sec - BOSS_INTRO_DEFAULT_DURATION_SEC).abs() < 1e-6);
 
         // Case-insensitive and whitespace-trimmed lookup works cleanly.
@@ -8363,6 +9173,206 @@ mod tests {
         assert!(early_game_boss_intro_spec("   ").is_none());
         assert!(early_game_boss_intro_spec("synth_unknown_boss").is_none());
         assert!(early_game_boss_intro_spec("unregistered_encounter").is_none());
+    }
+
+    #[test]
+    fn title_pose_advances_only_during_entrance() {
+        assert_eq!(boss_title_pose_time(f32::NAN), BOSS_TITLE_POSE_START_SEC);
+        assert_eq!(boss_title_pose_time(0.0), BOSS_TITLE_POSE_START_SEC);
+        let held = boss_title_pose_time(BOSS_INTRO_TITLE_IN_END);
+        assert!(held > boss_title_pose_time(BOSS_INTRO_TITLE_START));
+        assert_eq!(held, boss_title_pose_time(0.95));
+        assert!((held - (BOSS_TITLE_POSE_START_SEC + 0.4)).abs() < 0.001);
+    }
+
+    #[test]
+    fn boss_intro_choreography_matches_host_stages_and_bounds() {
+
+        // Endpoints and non-finite inputs produce zeroed choreography.
+        for edge in [-0.5, 0.0, 1.0, 1.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(boss_intro_choreography(edge), BossIntroChoreography::default());
+        }
+
+        // Before title start (0.02 < 0.043): background/bars punching in, title & flavor still hidden.
+        let c_bg = boss_intro_choreography(0.02);
+        assert!(c_bg.bg_alpha > 0.0 && c_bg.bg_alpha < 1.0);
+        assert!(c_bg.bg_punch > 0.0 && c_bg.bar_slide > 0.0);
+        assert_eq!(c_bg.title_alpha, 0.0);
+        assert_eq!(c_bg.title_slide_in, 0.0);
+        assert_eq!(c_bg.flavor_alpha, 0.0);
+        assert_eq!(c_bg.flavor_slide_in, 0.0);
+        assert_eq!(c_bg.exit_t, 0.0);
+
+        // During title slide-in (0.065 in 0.043..0.086): title rising, flavor still hidden.
+        let c_title_in = boss_intro_choreography(0.065);
+        assert!(c_title_in.title_alpha > 0.0 && c_title_in.title_alpha < 1.0);
+        assert!(c_title_in.title_slide_in > 0.0 && c_title_in.title_slide_in < 1.0);
+        assert_eq!(c_title_in.flavor_alpha, 0.0);
+
+        // After title settled but before flavor beat (0.20 in 0.086..0.301): title full, flavor still 0.
+        let c_pre_flavor = boss_intro_choreography(0.20);
+        assert_eq!(c_pre_flavor.bg_alpha, 1.0);
+        assert_eq!(c_pre_flavor.bar_slide, 1.0);
+        assert_eq!(c_pre_flavor.title_alpha, 1.0);
+        assert_eq!(c_pre_flavor.title_slide_in, 1.0);
+        assert!(c_pre_flavor.title_drift > 0.0 && c_pre_flavor.title_drift < 1.0);
+        assert_eq!(c_pre_flavor.flavor_alpha, 0.0);
+        assert_eq!(c_pre_flavor.flavor_slide_in, 0.0);
+
+        // During flavor punch-in (0.32 in 0.301..0.339): flavor rises rapidly.
+        let c_flavor_in = boss_intro_choreography(0.32);
+        assert!(c_flavor_in.flavor_alpha > 0.0 && c_flavor_in.flavor_alpha < 1.0);
+        assert!(c_flavor_in.flavor_slide_in > 0.0 && c_flavor_in.flavor_slide_in < 1.0);
+
+        // Hold phase (0.60 in 0.339..0.946): everything settled, both drifting smoothly.
+        let c_hold = boss_intro_choreography(0.60);
+        assert_eq!(c_hold.bg_alpha, 1.0);
+        assert_eq!(c_hold.bar_slide, 1.0);
+        assert_eq!(c_hold.title_alpha, 1.0);
+        assert_eq!(c_hold.flavor_alpha, 1.0);
+        assert_eq!(c_hold.freeze_alpha, 1.0);
+        assert!(c_hold.title_drift > c_pre_flavor.title_drift);
+        assert!(c_hold.flavor_drift > 0.0 && c_hold.flavor_drift < 1.0);
+        assert_eq!(c_hold.exit_t, 0.0);
+
+        // Unified exit (0.97 > 0.946): exit_t increases, alphas decay cleanly.
+        let c_exit = boss_intro_choreography(0.97);
+        assert!(c_exit.exit_t > 0.0 && c_exit.exit_t < 1.0);
+        assert!(c_exit.bg_alpha > 0.0 && c_exit.bg_alpha < 1.0);
+        assert!(c_exit.title_alpha > 0.0 && c_exit.title_alpha < 1.0);
+        assert!(c_exit.flavor_alpha > 0.0 && c_exit.flavor_alpha < 1.0);
+        assert!(c_exit.bar_slide > 0.0 && c_exit.bar_slide < 1.0);
+    }
+
+    #[test]
+    fn boss_intro_runtime_just_crossed_flavor_beat_fires_once() {
+        let mut rt = BossIntroCardRuntime::new();
+        assert!(!rt.just_crossed_flavor_beat(0.0));
+
+        rt.trigger(
+            BossIntroCardSpec::new(
+                "synth_matinee_boss",
+                "SYNTH MATINEE",
+                "DELAYED FLAVOR BEAT",
+                BossIntroCardTheme::ArcticBeast,
+            )
+            .with_duration(BOSS_INTRO_MATINEE_DURATION_SEC),
+        );
+
+        let mut crossed = 0usize;
+        for _ in 0..300 {
+            if !rt.is_active() {
+                break;
+            }
+            let prev = rt.progress();
+            rt.step(1.0 / 60.0);
+            if rt.just_crossed_flavor_beat(prev) {
+                crossed += 1;
+                assert!(prev < BOSS_INTRO_FLAVOR_START);
+                assert!(rt.progress() >= BOSS_INTRO_FLAVOR_START);
+            }
+        }
+        assert_eq!(crossed, 1, "flavor beat must fire exactly once across matinee playback");
+
+        // Non-finite or negative prev_progress is rejected cleanly.
+        rt.trigger(
+            BossIntroCardSpec::new(
+                "synth_matinee_boss",
+                "SYNTH MATINEE",
+                "DELAYED FLAVOR BEAT",
+                BossIntroCardTheme::PyroCaptain,
+            )
+            .with_duration(BOSS_INTRO_MATINEE_DURATION_SEC),
+        );
+        rt.step(BOSS_INTRO_MATINEE_DURATION_SEC * 0.5);
+        assert!(!rt.just_crossed_flavor_beat(f32::NAN));
+        assert!(!rt.just_crossed_flavor_beat(-0.1));
+        assert!(!rt.just_crossed_flavor_beat(BOSS_INTRO_FLAVOR_START));
+        assert!(rt.just_crossed_flavor_beat(0.0));
+    }
+
+    #[test]
+    fn boss_intro_theme_hex_colors_match_calibrated_mati_tctext_palettes() {
+        let arctic = boss_intro_theme_hex_colors(BossIntroCardTheme::ArcticBeast);
+        assert_eq!(arctic.accent_primary, "#1E82FF");
+        assert_eq!(arctic.accent_secondary, "#FF6B1A");
+        assert_eq!(arctic.title_text, "#F5FAFF");
+        assert_eq!(arctic.tagline_text, "#B8D4FF");
+        assert_eq!(arctic.plate_bg, "#0F131A");
+        assert_eq!(arctic.tagline_bg, "#101B2E");
+        assert_eq!(arctic.ink, "#060608");
+
+        let crimson = boss_intro_theme_hex_colors(BossIntroCardTheme::CrimsonBandit);
+        assert_eq!(crimson.accent_primary, "#FFE624");
+        assert_eq!(crimson.accent_secondary, "#FF9E1B");
+        assert_eq!(crimson.title_text, "#F7FEFF");
+        assert_eq!(crimson.tagline_text, "#FFE624");
+        assert_eq!(crimson.plate_bg, "#121214");
+        assert_eq!(crimson.tagline_bg, "#1C1612");
+        assert_eq!(crimson.ink, "#060608");
+
+        let pyro = boss_intro_theme_hex_colors(BossIntroCardTheme::PyroCaptain);
+        assert_eq!(pyro.accent_primary, "#FF4B52");
+        assert_eq!(pyro.accent_secondary, "#FFD028");
+        assert_eq!(pyro.title_text, "#FAFFFC");
+        assert_eq!(pyro.tagline_text, "#FFD028");
+        assert_eq!(pyro.plate_bg, "#120A08");
+        assert_eq!(pyro.tagline_bg, "#21100C");
+        assert_eq!(pyro.ink, "#060608");
+
+        let hyperion = boss_intro_theme_hex_colors(BossIntroCardTheme::HyperionGold);
+        assert_eq!(hyperion.accent_primary, "#FAC424");
+        assert_eq!(hyperion.accent_secondary, "#5AD0FF");
+        assert_eq!(hyperion.title_text, "#FFFFFF");
+        assert_eq!(hyperion.tagline_text, "#E8EEF6");
+        assert_eq!(hyperion.plate_bg, "#0E0F14");
+        assert_eq!(hyperion.tagline_bg, "#151924");
+        assert_eq!(hyperion.ink, "#060608");
+    }
+
+    #[test]
+    fn rects_boss_intro_card_has_solid_opaque_letterbox_zero_sidebars_and_staggered_flavor() {
+        let make_view = |progress: f32| BossIntroCardView {
+            boss_id: "synth_frost_warden".to_string(),
+            title: "FROST WARDEN".to_string(),
+            tagline: "SYNTHETIC DELAYED TAGLINE".to_string(),
+            theme: BossIntroCardTheme::ArcticBeast,
+            progress,
+            freeze_alpha: 1.0,
+        };
+
+        // 1. Mid-hold: top & bottom letterbox bars are 100% opaque solid matte black (alpha == 255)
+        //    and there are ZERO stray full-height vertical sidebars on left/right edges.
+        let hold = rects_boss_intro_card(1280, 720, &make_view(0.55));
+        let top_bar = hold
+            .iter()
+            .find(|r| r.x0 == 0.0 && r.x1 == 1280.0 && r.y0 == 0.0 && r.y1 > 40.0 && r.y1 < 200.0)
+            .expect("expected full-width top letterbox bar");
+        let bot_bar = hold
+            .iter()
+            .find(|r| r.x0 == 0.0 && r.x1 == 1280.0 && r.y1 == 720.0 && r.y0 > 520.0 && r.y0 < 680.0)
+            .expect("expected full-width bottom letterbox bar");
+        assert_eq!(top_bar.srgb, [8, 8, 10, 255], "top letterbox bar must be 100% opaque matte black");
+        assert_eq!(bot_bar.srgb, [8, 8, 10, 255], "bottom letterbox bar must be 100% opaque matte black");
+
+        let has_vertical_sidebar = hold.iter().any(|r| {
+            let full_h = r.y0 <= 1.0 && r.y1 >= 719.0;
+            let narrow_edge = (r.x0 <= 1.0 && r.x1 <= 100.0) || (r.x0 >= 1180.0 && r.x1 >= 1279.0);
+            full_h && narrow_edge
+        });
+        assert!(
+            !has_vertical_sidebar,
+            "boss intro card must emit zero vertical edge sidebars"
+        );
+
+        // 2. Staggered entrance: at progress 0.15 (after title in, before BOSS_INTRO_FLAVOR_START),
+        //    title is visible while tagline strip has not entered yet, so mid-hold emits strictly more rects.
+        let pre_flavor = rects_boss_intro_card(1280, 720, &make_view(0.15));
+        assert!(pre_flavor.len() > 80, "title banner + opaque letterbox bars present at 0.15");
+        assert!(
+            hold.len() > pre_flavor.len() + 30,
+            "delayed flavor tagline should add slab + glyph rects after BOSS_INTRO_FLAVOR_START"
+        );
     }
 }
 
