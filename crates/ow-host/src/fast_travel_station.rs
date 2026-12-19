@@ -312,6 +312,59 @@ impl PlacedTravelStation {
         rotator_yaw_deg(self.rotation)
     }
 
+    /// Resolves the effective discovery radius (uu) for this station: prefers the cooked actor's
+    /// `StationTouchRadius` (`touch_radius`, e.g. `1200 uu` on `Glacial_P` or `2048 uu` on `Ice_P`;
+    /// observed in `TravelStation.InitializeFromDefinition`) whenever `fallback_radius_uu > 0.0`,
+    /// otherwise falls back to `fallback_radius_uu` (clamped finite non-negative).
+    pub fn effective_discovery_radius_uu(&self, fallback_radius_uu: f32) -> f32 {
+        if !fallback_radius_uu.is_finite() || fallback_radius_uu < 0.0 {
+            return 0.0;
+        }
+        if fallback_radius_uu > 0.0
+            && let Some(r) = self.touch_radius
+            && r.is_finite()
+            && r > 0.0
+        {
+            return r;
+        }
+        fallback_radius_uu
+    }
+
+    /// Tests whether `player_pos` lies inside this station's discovery touch volume:
+    /// - When cooked `StationTouchHeight` (`touch_height`) is set (> 0), performs a UE3
+    ///   `CylinderComponent` check (`horizontal_dist <= effective_radius && |dz| <= touch_height`,
+    ///   matching `TravelStation.InitializeFromDefinition` in `WillowGame.upk`).
+    /// - Otherwise performs a 3D spherical radius check against [`Self::effective_discovery_radius_uu`].
+    ///
+    /// Returns `false` cleanly for non-finite `player_pos`, non-finite `self.location`, or
+    /// negative/non-finite `fallback_radius_uu`.
+    pub fn is_within_discovery_volume(&self, player_pos: [f32; 3], fallback_radius_uu: f32) -> bool {
+        if !player_pos.iter().all(|c| c.is_finite())
+            || !self.location.iter().all(|c| c.is_finite())
+            || !fallback_radius_uu.is_finite()
+            || fallback_radius_uu < 0.0
+        {
+            return false;
+        }
+        let radius = self.effective_discovery_radius_uu(fallback_radius_uu);
+        let max_r_sq = f64::from(radius) * f64::from(radius);
+        if !max_r_sq.is_finite() {
+            return false;
+        }
+        let dx = f64::from(player_pos[0]) - f64::from(self.location[0]);
+        let dy = f64::from(player_pos[1]) - f64::from(self.location[1]);
+        let dz = f64::from(player_pos[2]) - f64::from(self.location[2]);
+        if let Some(height) = self.touch_height
+            && height.is_finite()
+            && height > 0.0
+        {
+            let horiz_sq = dx * dx + dy * dy;
+            return horiz_sq.is_finite() && horiz_sq <= max_r_sq && dz.abs() <= f64::from(height);
+        }
+        let dist_sq = dx * dx + dy * dy + dz * dz;
+        dist_sq.is_finite() && dist_sq <= max_r_sq
+    }
+
     /// Constructs a synthetic placed station with validated finite transform and bounds (for tests).
     pub fn synthetic(
         path: impl Into<String>,
@@ -515,6 +568,46 @@ pub struct HologramMarker {
     pub yaw_rad: f32,
     /// Linear HDR RGBA `[r, g, b, a]`.
     pub color_rgba: [f32; 4],
+}
+
+/// Real-game-calibrated visual beacon hint for a placed Fast Travel station or New-U checkpoint
+/// (`01_real_fast_travel_station.png` & `02_real_fast_travel_menu.png`; host visual hints remain
+/// `UNVERIFIED` in the running game).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct StationBeaconVisualHint {
+    pub station_path: String,
+    pub kind: TravelStationKind,
+    pub banner_label: String,
+    pub discovered: bool,
+    pub within_discovery_volume: bool,
+    pub within_interact_distance: bool,
+    pub prompt_text: &'static str,
+    pub beacon_position: [f32; 3],
+    pub eye_lens_position: [f32; 3],
+    pub console_pad_position: [f32; 3],
+    pub holo_banner_position: [f32; 3],
+    pub projector_lens_color_rgba: [f32; 4],
+    pub console_pad_color_rgba: [f32; 4],
+    /// Normalized `[0.0, 1.0]` intensity of the circular Hyperion Eye projection beam (boosts
+    /// when within interact range or when the ECHO Fast Travel menu is open, matching
+    /// `02_real_fast_travel_menu.png`).
+    pub eye_projection_beam_intensity: f32,
+    /// Normalized `[0.0, 1.0]` visibility alpha of the floating cyan map-name hologram sign.
+    pub banner_alpha: f32,
+    /// Smooth `[0.0, 1.0]` time-varying beacon pulse wave (guaranteed finite).
+    pub beacon_pulse: f32,
+}
+
+/// Formats the exact Borderlands 2 solo discovery notification message
+/// (`WillowGame.int` `[FastTravelStationDiscoveryMessage] StationDiscoveredSolo`).
+pub fn format_station_discovered_message(display_name: &str) -> String {
+    let trimmed = display_name.trim();
+    if trimmed.is_empty() {
+        "You Have Discovered Fast Travel Station".to_string()
+    } else {
+        format!("You Have Discovered Fast Travel Station {trimmed}")
+    }
 }
 
 /// Errors produced while loading Fast Travel stations, `Skel_FastTravel`, or `FastTravel_Diff`.
@@ -1008,8 +1101,12 @@ impl FastTravelStationsState {
         player_starts.sort_by(|a, b| a.level.cmp(&b.level).then_with(|| a.path.cmp(&b.path)));
 
         // 6. Generate clean alpha-blended procedural RGBA textures for Fast Travel visual elements
-        //    (projector lenses, top beam cone, green console pad, and per-level floating cyan map banner).
-        populate_procedural_hologram_textures(&stations, &mut textures);
+        //    (projector lenses, top beam cone, green console pad, and per-station floating cyan map banner).
+        populate_procedural_hologram_textures_with_names(
+            &stations,
+            &station_display_names,
+            &mut textures,
+        );
 
         let respawn_exit_cursor = initial_respawn_cursor(&stations);
 
@@ -1604,8 +1701,9 @@ impl FastTravelStationsState {
                 added += 1;
             }
 
-            // Floating map-name holographic banner derived at runtime from `station.level`.
-            let label = map_display_name(&station.level);
+            // Floating map-name holographic banner resolved from cooked station display name,
+            // known BL2 zone display name, or runtime `station.level`.
+            let label = self.station_banner_label(station);
             let banner_entry = if let Some(&cached) = banner_cache.get(&label) {
                 Some(cached)
             } else if let Ok(banner_mesh_id) = u32::try_from(plan.meshes.len()) {
@@ -1653,15 +1751,116 @@ impl FastTravelStationsState {
         }
     }
 
+    /// Resolves the floating cyan holographic banner label shown above `station`
+    /// (`01_real_fast_travel_station.png`: `"Sanctuary"`), preferring cooked `StationSign` /
+    /// `StationDisplayName`, then known BL2 zone display name (when not `"Synthetic"`), and
+    /// falling back to [`map_display_name`] (`UNVERIFIED`).
+    pub fn station_banner_label(&self, station: &PlacedTravelStation) -> String {
+        resolve_station_banner_label(station, &self.station_display_names)
+    }
+
+    /// Evaluates real-game-calibrated visual beacon hints (4 cyan projector lenses, green thumbs-up
+    /// console pad glow, Hyperion Eye projection beam intensity, floating cyan map-name banner
+    /// position/label, and per-station discovery/interact proximity) for every placed station at
+    /// `(player_pos, time_sec, menu_open)` (`01_real_fast_travel_station.png` &
+    /// `02_real_fast_travel_menu.png`; `UNVERIFIED` host approximation).
+    pub fn beacon_visual_hints(
+        &self,
+        player_pos: [f32; 3],
+        time_sec: f32,
+        menu_open: bool,
+    ) -> Vec<StationBeaconVisualHint> {
+        let t = if time_sec.is_finite() { f64::from(time_sec) } else { 0.0_f64 };
+        let pulse = (0.5 + 0.5 * sin_f64(t * 2.8)) as f32;
+        let banner_bob = (sin_f64(t * 1.6) * 1.5) as f32;
+        let player_finite = player_pos.iter().all(|c| c.is_finite());
+
+        let mut hints = Vec::with_capacity(self.stations.len());
+        for station in &self.stations {
+            let is_ft = station.kind.is_fast_travel();
+            let canonical_id = self.canonical_station_discovery_id(station);
+            let disc_key = normalize_arrival_tag(&canonical_id);
+            let discovered = is_ft
+                && !disc_key.is_empty()
+                && self.discovered_station_keys.contains(&disc_key);
+            let within_discovery_volume = is_ft
+                && player_finite
+                && station.is_within_discovery_volume(player_pos, DEFAULT_STATION_DISCOVERY_RADIUS_UU);
+            let within_interact_distance = if player_finite && station.location.iter().all(|c| c.is_finite()) {
+                let dx = f64::from(player_pos[0]) - f64::from(station.location[0]);
+                let dy = f64::from(player_pos[1]) - f64::from(station.location[1]);
+                let dz = f64::from(player_pos[2]) - f64::from(station.location[2]);
+                let d_sq = dx * dx + dy * dy + dz * dz;
+                let max_d = f64::from(FAST_TRAVEL_INTERACT_DISTANCE);
+                d_sq.is_finite() && d_sq <= max_d * max_d
+            } else {
+                false
+            };
+
+            let beacon_position = transform_point_f32(&station.world_affine, self.anchors.data_orb);
+            let eye_lens_position = transform_point_f32(&station.world_affine, self.anchors.eye_lens);
+            let console_pad_position =
+                transform_point_f32(&station.world_affine, self.anchors.console_pad);
+            let holo_banner_position = transform_point_f32(
+                &station.world_affine,
+                [
+                    self.anchors.holo_banner[0],
+                    self.anchors.holo_banner[1],
+                    self.anchors.holo_banner[2] + banner_bob,
+                ],
+            );
+            let glow = 0.88 + 0.12 * pulse;
+            let (projector_lens_color_rgba, console_pad_color_rgba, eye_beam, banner_alpha) =
+                if is_ft {
+                    let lens = [MARKER_CYAN[0] * glow, MARKER_CYAN[1] * glow, MARKER_CYAN[2] * glow, 0.92];
+                    let pad = if discovered || within_interact_distance {
+                        [MARKER_GREEN[0] * glow, MARKER_GREEN[1] * glow, MARKER_GREEN[2] * glow, 0.92]
+                    } else {
+                        [0.24 * glow, 0.82 * glow, 0.95 * glow, 0.78]
+                    };
+                    let beam = if menu_open && within_interact_distance {
+                        1.0_f32
+                    } else if within_interact_distance {
+                        0.65 + 0.15 * pulse
+                    } else if within_discovery_volume {
+                        0.38 + 0.12 * pulse
+                    } else {
+                        0.22 + 0.08 * pulse
+                    };
+                    (lens, pad, beam.clamp(0.0, 1.0), 0.92)
+                } else {
+                    let dim_orange = [0.95 * glow, 0.55 * glow, 0.18 * glow, 0.65];
+                    let hidden_pad = [0.95 * glow, 0.55 * glow, 0.18 * glow, 0.0];
+                    (dim_orange, hidden_pad, 0.0_f32, 0.0_f32)
+                };
+
+            hints.push(StationBeaconVisualHint {
+                station_path: station.path.clone(),
+                kind: station.kind,
+                banner_label: self.station_banner_label(station),
+                discovered,
+                within_discovery_volume,
+                within_interact_distance,
+                prompt_text: station.prompt_text(),
+                beacon_position,
+                eye_lens_position,
+                console_pad_position,
+                holo_banner_position,
+                projector_lens_color_rgba,
+                console_pad_color_rgba,
+                eye_projection_beam_intensity: eye_beam,
+                banner_alpha,
+                beacon_pulse: pulse,
+            });
+        }
+        hints
+    }
+
     /// Evaluates animated world-space glowing holographic descriptors (4 posed `ProjectorLens`
     /// pods, circular `EyeLens`, `DataOrb`, `DataBeam`, front green `ConsolePad`, and floating
     /// cyan `HoloBanner`) at `time_sec` for every placed `FastTravelStation` (`UNVERIFIED`).
     pub fn hologram_markers(&self, time_sec: f32) -> Vec<HologramMarker> {
-        let t = if time_sec.is_finite() {
-            f64::from(time_sec)
-        } else {
-            0.0
-        };
+        let t = if time_sec.is_finite() { f64::from(time_sec) } else { 0.0_f64 };
         let mut markers = Vec::new();
         for station in &self.stations {
             if !station.kind.is_fast_travel() {
@@ -2017,10 +2216,11 @@ impl FastTravelStationsState {
         self.resolve_arrival_spawn(Some(req.target_station_id.as_str()), spawn_tag)
     }
 
-    /// Auto-discovers interactive `FastTravelStation` actors within `radius_uu` of `player_pos`,
-    /// recording each discovered station once (idempotent) and returning newly discovered station
-    /// display names in deterministic order for HUD notification and save persistence (`UNVERIFIED`
-    /// host proximity rule; lane WD-9).
+    /// Auto-discovers interactive `FastTravelStation` actors whose discovery volume encloses
+    /// `player_pos` (honoring each station's cooked `StationTouchRadius` & `StationTouchHeight`
+    /// cylinder when present, else `radius_uu`), recording each discovered station once
+    /// (idempotent) and returning newly discovered station display names in deterministic order
+    /// for HUD notification and save persistence (`UNVERIFIED` host proximity rule; lane WD-9).
     ///
     /// Non-finite `player_pos` or negative/non-finite `radius_uu` inputs return an empty `Vec`
     /// cleanly without mutating discovery state.
@@ -2032,21 +2232,12 @@ impl FastTravelStationsState {
         if !player_pos.iter().all(|c| c.is_finite()) || !radius_uu.is_finite() || radius_uu < 0.0 {
             return Vec::new();
         }
-        let max_dist_sq = f64::from(radius_uu) * f64::from(radius_uu);
-        if !max_dist_sq.is_finite() {
-            return Vec::new();
-        }
 
         let mut newly_discovered = Vec::new();
         for station in &self.stations {
-            if !station.kind.is_fast_travel() || !station.location.iter().all(|c| c.is_finite()) {
-                continue;
-            }
-            let dx = f64::from(player_pos[0]) - f64::from(station.location[0]);
-            let dy = f64::from(player_pos[1]) - f64::from(station.location[1]);
-            let dz = f64::from(player_pos[2]) - f64::from(station.location[2]);
-            let dist_sq = dx * dx + dy * dy + dz * dz;
-            if !dist_sq.is_finite() || dist_sq > max_dist_sq {
+            if !station.kind.is_fast_travel()
+                || !station.is_within_discovery_volume(player_pos, radius_uu)
+            {
                 continue;
             }
             let canonical_id = self.canonical_station_discovery_id(station);
@@ -2061,10 +2252,11 @@ impl FastTravelStationsState {
         newly_discovered
     }
 
-    /// Auto-discovers nearby interactive `FastTravelStation` actors within `radius_uu` of
-    /// `player_pos` AND unlocks each newly discovered station as a travelable destination inside
-    /// `network`, returning newly discovered station display names for HUD notification + save
-    /// persistence (`UNVERIFIED`; lane WD-9).
+    /// Auto-discovers nearby interactive `FastTravelStation` actors whose discovery volume
+    /// encloses `player_pos` (honoring cooked `StationTouchRadius` & `StationTouchHeight` when
+    /// present, else `radius_uu`) AND unlocks each newly discovered station as a travelable
+    /// destination inside `network`, returning newly discovered station display names for HUD
+    /// notification + save persistence (`UNVERIFIED`; lane WD-9).
     pub fn discover_nearby_stations_into_network(
         &mut self,
         player_pos: [f32; 3],
@@ -2074,21 +2266,12 @@ impl FastTravelStationsState {
         if !player_pos.iter().all(|c| c.is_finite()) || !radius_uu.is_finite() || radius_uu < 0.0 {
             return Vec::new();
         }
-        let max_dist_sq = f64::from(radius_uu) * f64::from(radius_uu);
-        if !max_dist_sq.is_finite() {
-            return Vec::new();
-        }
 
         let mut newly_discovered = Vec::new();
         for station in &self.stations {
-            if !station.kind.is_fast_travel() || !station.location.iter().all(|c| c.is_finite()) {
-                continue;
-            }
-            let dx = f64::from(player_pos[0]) - f64::from(station.location[0]);
-            let dy = f64::from(player_pos[1]) - f64::from(station.location[1]);
-            let dz = f64::from(player_pos[2]) - f64::from(station.location[2]);
-            let dist_sq = dx * dx + dy * dy + dz * dz;
-            if !dist_sq.is_finite() || dist_sq > max_dist_sq {
+            if !station.kind.is_fast_travel()
+                || !station.is_within_discovery_volume(player_pos, radius_uu)
+            {
                 continue;
             }
             let canonical_id = self.canonical_station_discovery_id(station);
@@ -2164,6 +2347,12 @@ impl FastTravelStationsState {
             }
         }
         out.into_iter().collect()
+    }
+
+    /// Returns all normalized discovered station keys tracked across this map and any seeded
+    /// save-game discoveries, in deterministic sorted order (`UNVERIFIED`).
+    pub fn all_discovered_station_keys(&self) -> Vec<String> {
+        self.discovered_station_keys.iter().cloned().collect()
     }
 
     /// Returns true if `station_id_or_path` has been discovered on this map (`UNVERIFIED`; lane WD-9).
@@ -3720,8 +3909,45 @@ fn sanitize_texture_slug(label: &str) -> String {
     }
 }
 
+fn resolve_station_banner_label(
+    station: &PlacedTravelStation,
+    station_display_names: &DetMap<String, String>,
+) -> String {
+    if let Some(explicit) = station_display_names.get(&station.path)
+        && !explicit.trim().is_empty()
+    {
+        return explicit.trim().to_string();
+    }
+    if let Some(def) = station.travel_definition.as_deref()
+        && let Some(leaf) = extract_safe_leaf_token(def)
+    {
+        if leaf.eq_ignore_ascii_case("GlacialIgloo") {
+            return "Claptrap's Place".to_string();
+        }
+        if let Some(spec) = lookup_known_zone_spec(leaf) {
+            return spec.display_name.to_string();
+        }
+    }
+    if !station.level.eq_ignore_ascii_case("Synthetic")
+        && let Some(spec) = lookup_known_zone_spec(&station.level)
+    {
+        return spec.display_name.to_string();
+    }
+    map_display_name(&station.level)
+}
+
+#[cfg(test)]
 fn populate_procedural_hologram_textures(
     stations: &[PlacedTravelStation],
+    textures: &mut DetMap<String, TextureAsset>,
+) {
+    let empty_names = DetMap::new();
+    populate_procedural_hologram_textures_with_names(stations, &empty_names, textures);
+}
+
+fn populate_procedural_hologram_textures_with_names(
+    stations: &[PlacedTravelStation],
+    station_display_names: &DetMap<String, String>,
     textures: &mut DetMap<String, TextureAsset>,
 ) {
     if !stations.iter().any(|s| s.kind.is_fast_travel()) {
@@ -3744,7 +3970,7 @@ fn populate_procedural_hologram_textures(
         .or_insert_with(|| build_console_pad_texture(&pad_key));
 
     for station in stations.iter().filter(|s| s.kind.is_fast_travel()) {
-        let label = map_display_name(&station.level);
+        let label = resolve_station_banner_label(station, station_display_names);
         let sign_key = FastTravelStationsState::holo_sign_texture_key(&label);
         textures
             .entry(sign_key.clone())
@@ -3833,23 +4059,35 @@ pub fn build_console_pad_texture(path: &str) -> TextureAsset {
                 0.0
             };
 
-            // Central circular emblem + glowing green inner core.
+            // Central circular emblem + glowing green thumbs-up silhouette matching
+            // `01_real_fast_travel_station.png` (`UNVERIFIED` procedural shape).
             let r = sqrt_f64(nx * nx + ny * ny);
             let circle_ring = exp_f64(-((r - 0.44) * (r - 0.44)) / 0.0045);
-            let emblem_fill = if r < 0.36 { 0.72 } else { 0.0 };
-            // Stylized thumbs-up / chevron highlight inside the green emblem.
-            let check_d = dist_point_to_segment(nx, ny, -0.16, 0.04, -0.02, 0.18)
-                .min(dist_point_to_segment(nx, ny, -0.02, 0.18, 0.20, -0.14));
-            let check_glow = exp_f64(-(check_d * check_d) / 0.0035);
+            let emblem_fill = if r < 0.38 { 0.62 } else { 0.0 };
+            // Thumbs-up palm box + raised thumb stroke (`y` increases downward).
+            let in_cuff = nx > -0.22 && nx < -0.10 && ny > -0.02 && ny < 0.22;
+            let in_palm = nx > -0.09 && nx < 0.19 && ny > -0.03 && ny < 0.21;
+            let thumb_d = dist_point_to_segment(nx, ny, -0.04, -0.02, 0.02, -0.22);
+            let thumb_glow = exp_f64(-(thumb_d * thumb_d) / 0.0042);
+            let icon_glow = if in_cuff || in_palm {
+                0.92f64.max(thumb_glow)
+            } else {
+                thumb_glow
+            };
 
-            let intensity = (inner_glass + frame_glow * 0.70 + side_bar + circle_ring * 0.75 + emblem_fill * 0.45 + check_glow * 0.95)
+            let intensity = (inner_glass
+                + frame_glow * 0.70
+                + side_bar
+                + circle_ring * 0.78
+                + emblem_fill * 0.40
+                + icon_glow * 0.96)
                 .clamp(0.0, 1.0);
             let edge_mask = ((0.94 - box_edge) / 0.10).clamp(0.0, 1.0);
             let alpha = (intensity * edge_mask).clamp(0.0, 0.92);
 
-            let cr = (0.14 + 0.58 * check_glow + 0.18 * emblem_fill).clamp(0.0, 1.0);
-            let cg = (0.72 + 0.28 * (frame_glow.max(check_glow).max(emblem_fill))).clamp(0.0, 1.0);
-            let cb = (0.28 + 0.32 * check_glow).clamp(0.0, 1.0);
+            let cr = (0.14 + 0.56 * icon_glow + 0.16 * emblem_fill).clamp(0.0, 1.0);
+            let cg = (0.74 + 0.26 * (frame_glow.max(icon_glow).max(emblem_fill))).clamp(0.0, 1.0);
+            let cb = (0.26 + 0.30 * icon_glow).clamp(0.0, 1.0);
             rgba[off] = f64_to_u8(cr);
             rgba[off + 1] = f64_to_u8(cg);
             rgba[off + 2] = f64_to_u8(cb);
@@ -3931,6 +4169,9 @@ pub fn rasterize_holo_banner_texture(path: &str, label: &str) -> TextureAsset {
             }
             let d = sqrt_f64(min_d_sq);
             let core_cov = ((core_r + 0.9 - d) / 1.3).clamp(0.0, 1.0);
+            // Bright cyan-mint rim around a softly translucent teal-blue stroke interior,
+            // matching the outlined neon lettering in `01_real_fast_travel_station.png`.
+            let rim_band = exp_f64(-((d - core_r * 0.92) * (d - core_r * 0.92)) / 2.2);
             let rim_glow = if d > core_r {
                 let t = (d - core_r) / halo_sigma;
                 exp_f64(-(t * t))
@@ -3939,13 +4180,15 @@ pub fn rasterize_holo_banner_texture(path: &str, label: &str) -> TextureAsset {
             };
             // Subtle holographic scanline modulation for Borderlands 2 ECHO/Fast-Travel feel.
             let scan = if (py & 1) == 0 { 1.0 } else { 0.88 };
-            let alpha = ((core_cov * 0.96 + (1.0 - core_cov) * rim_glow * 0.52) * scan).clamp(0.0, 1.0);
+            let alpha = ((core_cov * 0.94 + rim_band * 0.35 + (1.0 - core_cov) * rim_glow * 0.52)
+                * scan)
+                .clamp(0.0, 1.0);
             if alpha <= 0.025 {
                 continue;
             }
-            let cr = (0.10 + 0.58 * core_cov).clamp(0.0, 1.0);
-            let cg = (0.80 + 0.20 * core_cov).clamp(0.0, 1.0);
-            let cb = (0.90 + 0.10 * core_cov).clamp(0.0, 1.0);
+            let cr = (0.10 + 0.38 * core_cov + 0.32 * rim_band).clamp(0.0, 1.0);
+            let cg = (0.80 + 0.14 * core_cov + 0.06 * rim_band).clamp(0.0, 1.0);
+            let cb = (0.90 + 0.10 * core_cov.max(rim_band)).clamp(0.0, 1.0);
             let off = (row + px as usize) * 4;
             rgba[off] = f64_to_u8(cr);
             rgba[off + 1] = f64_to_u8(cg);
@@ -4015,16 +4258,33 @@ fn glyph_polylines(ch: char) -> &'static str {
         'X' => "bc-hk hc-bk",
         'Y' => "bc-eg-hc eg-ek",
         'Z' => "bc-hc-bk-hk",
-        // Geometric lowercase letters matching BL2's rounded-square Fast Travel title style.
+        // Complete geometric lowercase letters matching BL2's rounded-square Fast Travel title style.
         'a' => "cd-gd-he-hk hg-cg-bh-bj-ck-hk",
+        'b' => "ba-bk bd-gd-he-hj-gk-bk",
         'c' => "he-gd-cd-be-bj-ck-gk-hj",
+        'd' => "ha-hk hd-cd-be-bj-ck-hk",
+        'e' => "bh-hh-he-gd-cd-be-bj-ck-gk-hj",
+        'f' => "ga-ea-db-dk bd-gd",
+        'g' => "hd-cd-be-bi-cj-hj hd-hl-gm-cm",
+        'h' => "ba-bk bf-cd-gd-he-hk",
+        'i' => "eb-ec ed-ek",
+        'j' => "fb-fc fd-fl-em-cm",
+        'k' => "ba-bk hd-bh eg-hk",
+        'l' => "ea-ej-fk-gk",
+        'm' => "bk-bd be-cd-ed-ee-ek ee-fd-gd-he-hk",
         'n' => "bk-bd be-cd-gd-he-hk",
+        'o' => "cd-gd-he-hj-gk-ck-bj-be-cd",
+        'p' => "bd-bm bd-gd-he-hj-gk-bk",
+        'q' => "hd-hm hd-cd-be-bj-ck-hk",
         'r' => "bk-bd bf-dd-hd",
+        's' => "he-gd-cd-be-bf-cg-gg-hh-hj-gk-ck-bj",
         't' => "ea-ej-fk-hk bd-hd",
         'u' => "bd-bj-ck-gk-hj hd-hk",
+        'v' => "bd-ek-hd",
+        'w' => "bd-ck-ef-gk-hd",
+        'x' => "bd-hk hd-bk",
         'y' => "bd-bi-cj-hj hd-hl-gm-cm",
-        'b' | 'd' | 'e' | 'f' | 'g' | 'h' | 'i' | 'j' | 'k' | 'l' | 'm' | 'o' | 'p' | 'q' | 's'
-        | 'v' | 'w' | 'x' | 'z' => glyph_polylines(ch.to_ascii_uppercase()),
+        'z' => "bd-hd-bk-hk",
         '1' => "cd-ec-ek ck-gk",
         '2' => "bd-cc-gc-hd-hf-bk-hk",
         '3' => "bc-gc-hd-gg-dg gg-hi-gk-bk",
@@ -4191,6 +4451,7 @@ const KNOWN_STATION_TO_MAP: &[(&str, &str)] = &[
     ("GlacialIgloo", "Glacial_P"),
     ("GlacialIntro", "Glacial_P"),
     ("WindshearWaste", "Glacial_P"),
+    ("ClaptrapsPlace", "Glacial_P"),
     ("IceEast", "Ice_P"),
     ("ThreeHornsDivide", "Ice_P"),
     ("Ice", "Ice_P"),
@@ -4519,6 +4780,8 @@ const KNOWN_MAP_ZONE_SPECS: &[KnownZoneSpec] = &[
             "GlacialIntro",
             "GlacialIgloo",
             "WindshearWaste",
+            "Claptrap's Place",
+            "ClaptrapsPlace",
         ],
     },
     KnownZoneSpec {
@@ -4939,6 +5202,8 @@ pub const OPENING_CAMPAIGN_ZONES: &[CampaignZoneNode] = &[
             "GlacialIgloo",
             "WindshearWaste",
             "Windshear Waste",
+            "Claptrap's Place",
+            "ClaptrapsPlace",
         ],
     },
     CampaignZoneNode {
@@ -8253,10 +8518,12 @@ const BIDIRECTIONAL_PORTAL_ROUTES: &[BidirectionalPortalRoute] = &[
         aliases: &[
             "FrostFromIce",
             "FrostToIce",
+            "FrostToIce2",
             "FrostToIceEast",
             "IceWestToIceEast",
             "IceWestToIce",
             "IceToFrost",
+            "IceToFrost2",
         ],
     },
     BidirectionalPortalRoute {
@@ -8266,10 +8533,102 @@ const BIDIRECTIONAL_PORTAL_ROUTES: &[BidirectionalPortalRoute] = &[
         aliases: &[
             "IceFromFrost",
             "IceToFrost",
+            "IceToFrost2",
             "IceEastToFrost",
             "IceEastToIceWest",
             "IceToIceWest",
             "FrostToIce",
+            "FrostToIce2",
+        ],
+    },
+    BidirectionalPortalRoute {
+        target_map: "Cove_P",
+        source_map: "SouthernShelf_P",
+        canonical_tag: "CoveFromSouthernShelf",
+        aliases: &[
+            "CoveFromSouthernShelf",
+            "CoveToWaterfront",
+            "WaterfrontToCove",
+            "SouthernShelfToCove",
+            "CoveFromWaterfront",
+        ],
+    },
+    BidirectionalPortalRoute {
+        target_map: "SouthernShelf_P",
+        source_map: "Cove_P",
+        canonical_tag: "SouthernShelfFromCove",
+        aliases: &[
+            "SouthernShelfFromCove",
+            "WaterfrontToCove",
+            "CoveToWaterfront",
+            "SouthernShelfToCove",
+            "WaterfrontFromCove",
+        ],
+    },
+    BidirectionalPortalRoute {
+        target_map: "IceCanyon_P",
+        source_map: "Ice_P",
+        canonical_tag: "IceCanyonFromIce",
+        aliases: &[
+            "IceCanyonFromIce",
+            "IceCanyonToIce",
+            "IceToIceCanyon",
+            "IceEastToIceCanyon",
+        ],
+    },
+    BidirectionalPortalRoute {
+        target_map: "Ice_P",
+        source_map: "IceCanyon_P",
+        canonical_tag: "IceFromIceCanyon",
+        aliases: &[
+            "IceFromIceCanyon",
+            "IceToIceCanyon",
+            "IceCanyonToIce",
+            "IceEastToIceCanyon",
+        ],
+    },
+    BidirectionalPortalRoute {
+        target_map: "TundraExpress_P",
+        source_map: "Ice_P",
+        canonical_tag: "TundraExpressFromIce",
+        aliases: &[
+            "TundraExpressFromIce",
+            "TundraExpressToIce",
+            "IceToTundraExpress",
+            "IceEastToTundraExpress",
+        ],
+    },
+    BidirectionalPortalRoute {
+        target_map: "Ice_P",
+        source_map: "TundraExpress_P",
+        canonical_tag: "IceFromTundraExpress",
+        aliases: &[
+            "IceFromTundraExpress",
+            "IceToTundraExpress",
+            "TundraExpressToIce",
+            "IceEastToTundraExpress",
+        ],
+    },
+    BidirectionalPortalRoute {
+        target_map: "Sanctuary_Hole_P",
+        source_map: "Ice_P",
+        canonical_tag: "SanctuaryHoleFromIce",
+        aliases: &[
+            "SanctuaryHoleFromIce",
+            "SanctuaryHoleToIce",
+            "IceToSanctuaryHole",
+            "IceEastToSanctuaryHole",
+        ],
+    },
+    BidirectionalPortalRoute {
+        target_map: "Ice_P",
+        source_map: "Sanctuary_Hole_P",
+        canonical_tag: "IceFromSanctuaryHole",
+        aliases: &[
+            "IceFromSanctuaryHole",
+            "IceToSanctuaryHole",
+            "SanctuaryHoleToIce",
+            "IceEastToSanctuaryHole",
         ],
     },
 ];
@@ -8495,15 +8854,25 @@ fn expand_arrival_candidate_tokens(
             }
         }
 
-        // Fast Travel station alias expansion (e.g. "Liar's Berg" <-> "SouthernShelfTown").
+        // Fast Travel station alias expansion across all 4 opening maps (`Glacial_P` ->
+        // `GlacialIgloo`, `SouthernShelf_P` -> `SouthernShelfTown`, `Ice_P` -> `IceEast`,
+        // `Sanctuary_P` -> `Sanctuary`), covering cooked `TravelDefinition` leaves, display names
+        // (`"Claptrap's Place"`, `"Southern Shelf"`, `"Three Horns Divide"`), and map stems.
         for &(sid, display, map_stem) in EARLY_CAMPAIGN_TRAVEL_NODES {
+            let map_base = strip_ascii_suffix_ignore_case(map_stem, "_P").unwrap_or(map_stem);
+            let spec_matches = lookup_known_zone_spec(leaf)
+                .is_some_and(|spec| spec.map_stem.eq_ignore_ascii_case(map_stem));
             let matches_node = normalize_arrival_tag(sid) == leaf_norm
-                || normalize_arrival_tag(display) == leaf_norm;
+                || normalize_arrival_tag(display) == leaf_norm
+                || normalize_arrival_tag(map_stem) == leaf_norm
+                || normalize_arrival_tag(map_base) == leaf_norm
+                || spec_matches;
             if matches_node && map_stem.eq_ignore_ascii_case(&canonical_target) {
                 push_unique(sid);
                 push_unique(display);
-                if let Some(base) = strip_ascii_suffix_ignore_case(map_stem, "_P") {
-                    push_unique(base);
+                push_unique(map_base);
+                if let Some(spec) = lookup_known_zone_spec(map_stem) {
+                    push_unique(spec.display_name);
                 }
             }
         }
@@ -8862,6 +9231,21 @@ fn resolve_arrival_pose_inner(
                 }
             }
             ArrivalTravelKind::FastTravelStation => {
+                // On `Glacial_P`, Fast Travel warps must land at Claptrap's Place (`GlacialIgloo` /
+                // `FastTravelStation_0`), NOT the send-only intro cliff (`Glacial` / `FastTravelStation_2`).
+                if canonical_target.eq_ignore_ascii_case("Glacial_P")
+                    && let Some(igloo) = state.stations.iter().find(|st| {
+                        st.kind.is_fast_travel() && station_mentions_token(st, "GlacialIgloo")
+                    })
+                    && let Some(pose) = pose_from_station(
+                        &canonical_target,
+                        igloo,
+                        ArrivalSpawnSource::MatchedFastTravelStation,
+                        resolved_tag.clone(),
+                    )
+                {
+                    return pose;
+                }
                 // 1. Prefer interactive `TravelStationKind::FastTravel` stations first so Fast
                 //    Travel warps never land at a zone-border `LevelTravelStation` dock!
                 if let Some(pose) = search_stations(
@@ -9187,13 +9571,30 @@ pub struct FastTravelNetworkNode {
 impl FastTravelNetworkNode {
     /// Returns `true` when this node is currently selectable as a Fast Travel warp destination.
     pub const fn can_travel_to(&self, discovery_gating: bool, allow_same_map: bool) -> bool {
+        self.can_travel_to_with_policy(discovery_gating, false, allow_same_map)
+    }
+
+    /// Returns `true` when this node is selectable under `strict_discovery` policy: in real BL2
+    /// (`02_real_fast_travel_menu.png` + `Startup.upk`), `bInitiallyActive` only enables a station
+    /// as a respawn checkpoint on entering its map and does NOT bypass Fast Travel discovery.
+    pub const fn can_travel_to_with_policy(
+        &self,
+        discovery_gating: bool,
+        strict_discovery: bool,
+        allow_same_map: bool,
+    ) -> bool {
         if self.send_only {
             return false;
         }
         if !allow_same_map && self.is_current_map {
             return false;
         }
-        if discovery_gating && !self.discovered && !self.initially_active && !self.is_current_map {
+        let effective_discovered = if strict_discovery {
+            self.discovered || self.is_current_map
+        } else {
+            self.discovered || self.initially_active || self.is_current_map
+        };
+        if discovery_gating && !effective_discovered {
             return false;
         }
         true
@@ -9212,6 +9613,10 @@ pub struct FastTravelNetworkState {
     discovered_stations: DetSet<String>,
     current_map: String,
     discovery_gating_enabled: bool,
+    /// When true (matching real BL2 `02_real_fast_travel_menu.png` + `Startup.upk`),
+    /// `bInitiallyActive` is treated strictly as a respawn-checkpoint flag and never auto-unlocks
+    /// an unvisited map for Fast Travel.
+    strict_discovery_gating: bool,
     allow_same_map_warp: bool,
     sort_mode: FastTravelDestinationSort,
     revision: u64,
@@ -9236,6 +9641,7 @@ impl FastTravelNetworkState {
             discovered_stations: DetSet::new(),
             current_map: String::new(),
             discovery_gating_enabled: true,
+            strict_discovery_gating: false,
             allow_same_map_warp: true,
             sort_mode: FastTravelDestinationSort::StoryOrder,
             revision: 1,
@@ -9273,11 +9679,21 @@ impl FastTravelNetworkState {
         state
     }
 
+    /// Creates a four-map opening campaign network with real-BL2 strict discovery gating enabled
+    /// (`02_real_fast_travel_menu.png`: cooked `bInitiallyActive` definitions stay locked for Fast
+    /// Travel until explicitly discovered by proximity, save sync, or visiting their map).
+    pub fn new_strict_early_campaign() -> Self {
+        let mut state = Self::new_early_campaign();
+        state.strict_discovery_gating = true;
+        state
+    }
+
     /// Creates a network state seeded with the vertical-slice spine, ingests cooked
     /// `FastTravelStationDefinition` exports and installed `*_P.upk` maps from `cooked_dir`
-    /// (filtering non-playable menu maps), and marks `current_map` active & discovered.
+    /// (filtering non-playable menu maps) with real-BL2 strict discovery gating enabled, and marks
+    /// `current_map` active & discovered.
     pub fn from_cooked_dir(cooked_dir: &Path, current_map: &str) -> Self {
-        let mut state = Self::new_vertical_slice();
+        let mut state = Self::new_strict_early_campaign();
         let upk_index = scan_cooked_upk_index(cooked_dir);
 
         // Update installation status of pre-seeded vertical-slice nodes against `cooked_dir`.
@@ -9356,7 +9772,8 @@ impl FastTravelNetworkState {
         let sid_lower = sid.to_ascii_lowercase();
         let is_current = !self.current_map.is_empty()
             && self.current_map.eq_ignore_ascii_case(&map_stem);
-        if initially_active {
+        let auto_unlock_initial = initially_active && !self.strict_discovery_gating;
+        if auto_unlock_initial {
             self.discovered_maps.insert(map_lower.clone());
             self.discovered_stations.insert(sid_lower.clone());
             for sibling in self.nodes.values_mut() {
@@ -9367,7 +9784,7 @@ impl FastTravelNetworkState {
         }
         let discovered = self.discovered_maps.contains(&map_lower)
             || self.discovered_stations.contains(&sid_lower)
-            || initially_active
+            || auto_unlock_initial
             || is_current;
 
         if let Some(existing) = self.nodes.get_mut(&key) {
@@ -9428,6 +9845,21 @@ impl FastTravelNetworkState {
     pub fn set_discovery_gating(&mut self, enabled: bool) {
         if self.discovery_gating_enabled != enabled {
             self.discovery_gating_enabled = enabled;
+            self.bump_revision();
+        }
+    }
+
+    /// Whether real-BL2 strict discovery gating is active (`bInitiallyActive` does NOT bypass
+    /// Fast Travel discovery; `02_real_fast_travel_menu.png`).
+    pub const fn strict_discovery_gating(&self) -> bool {
+        self.strict_discovery_gating
+    }
+
+    /// Enables or disables real-BL2 strict discovery gating (`bInitiallyActive` treated strictly as
+    /// a respawn-checkpoint flag rather than auto-unlocking Fast Travel).
+    pub fn set_strict_discovery_gating(&mut self, strict: bool) {
+        if self.strict_discovery_gating != strict {
+            self.strict_discovery_gating = strict;
             self.bump_revision();
         }
     }
@@ -9696,11 +10128,89 @@ impl FastTravelNetworkState {
     pub fn export_discovered_station_ids(&self) -> Vec<String> {
         let mut out: DetSet<String> = DetSet::new();
         for node in self.nodes.values() {
-            if node.discovered || node.initially_active || node.is_current_map {
+            let unlocked = if self.strict_discovery_gating {
+                node.discovered || node.is_current_map
+            } else {
+                node.discovered || node.initially_active || node.is_current_map
+            };
+            if unlocked {
                 out.insert(node.station_id.clone());
             }
         }
         out.into_iter().collect()
+    }
+
+    /// Encodes all discovered station identifiers into a deterministic line-oriented text list
+    /// (`ow_ft_discovered_v1`) for lightweight save persistence (zero third-party crates).
+    pub fn encode_discovered_stations_text(&self) -> String {
+        let mut out = String::from("ow_ft_discovered_v1\n");
+        for id in self.export_discovered_station_ids() {
+            out.push_str(&id);
+            out.push('\n');
+        }
+        out
+    }
+
+    /// Decodes a line-oriented discovered-station list produced by
+    /// [`Self::encode_discovered_stations_text`], skipping blank/unsafe lines and returning how
+    /// many stations were hydrated cleanly.
+    pub fn decode_discovered_stations_text(&mut self, text: &str) -> usize {
+        if text.len() > MAX_CARRYOVER_TEXT_BYTES {
+            return 0;
+        }
+        let mut count = 0usize;
+        for (idx, line) in text.lines().take(MAX_CARRYOVER_LIST_ITEMS + 4).enumerate() {
+            let trimmed = line.trim();
+            if trimmed.is_empty()
+                || (idx == 0 && trimmed == "ow_ft_discovered_v1")
+                || has_unsafe_path_chars(trimmed)
+            {
+                continue;
+            }
+            let stripped = strip_station_tag_prefix(trimmed);
+            if self.discover_station(stripped) || self.discover_map(stripped) {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Explicitly locks a destination station/map (clearing its discovered flag unless it is the
+    /// current map), returning `true` if any node changed state.
+    pub fn lock_destination(&mut self, station_id_or_map: &str) -> bool {
+        let trimmed = station_id_or_map.trim();
+        if trimmed.is_empty() || has_unsafe_path_chars(trimmed) {
+            return false;
+        }
+        let canonical = self.resolve_canonical_map(trimmed);
+        let mut changed = false;
+        for node in self.nodes.values_mut() {
+            let matches = node.station_id.eq_ignore_ascii_case(trimmed)
+                || node.display_name.eq_ignore_ascii_case(trimmed)
+                || node.map_package_name.eq_ignore_ascii_case(trimmed)
+                || canonical
+                    .as_deref()
+                    .is_some_and(|c| node.map_package_name.eq_ignore_ascii_case(c));
+            if matches && !node.is_current_map {
+                if node.discovered || node.initially_active {
+                    node.discovered = false;
+                    if self.strict_discovery_gating {
+                        // In strict mode `initially_active` already doesn't bypass discovery.
+                    } else {
+                        node.initially_active = false;
+                    }
+                    changed = true;
+                }
+                self.discovered_stations
+                    .remove(&node.station_id.to_ascii_lowercase());
+                self.discovered_maps
+                    .remove(&node.map_package_name.to_ascii_lowercase());
+            }
+        }
+        if changed {
+            self.bump_revision();
+        }
+        changed
     }
 
     fn unlock_discovered_station_entry(
@@ -9732,14 +10242,20 @@ impl FastTravelNetworkState {
         let _ = self.discover_map(&map_stem);
     }
 
-    /// Returns `true` when `station_id_or_map` has been discovered (or is `bInitiallyActive`).
+    /// Returns `true` when `station_id_or_map` has been discovered (respecting
+    /// [`Self::strict_discovery_gating`] so `bInitiallyActive` does not bypass Fast Travel
+    /// discovery in strict BL2 mode).
     pub fn is_discovered(&self, station_id_or_map: &str) -> bool {
         let trimmed = station_id_or_map.trim();
         if trimmed.is_empty() || has_unsafe_path_chars(trimmed) {
             return false;
         }
         if let Some(node) = self.find_node(trimmed) {
-            return node.discovered || node.initially_active || node.is_current_map;
+            return if self.strict_discovery_gating {
+                node.discovered || node.is_current_map
+            } else {
+                node.discovered || node.initially_active || node.is_current_map
+            };
         }
         if let Some(canonical) = self.resolve_canonical_map(trimmed) {
             return self.discovered_maps.contains(&canonical.to_ascii_lowercase());
@@ -9765,7 +10281,12 @@ impl FastTravelNetworkState {
     /// Exports all discovered canonical map stems into a [`CampaignTravelCarryover`] bundle.
     pub fn export_to_carryover(&self, carryover: &mut CampaignTravelCarryover) {
         for node in self.nodes.values() {
-            if node.discovered || node.initially_active || node.is_current_map {
+            let unlocked = if self.strict_discovery_gating {
+                node.discovered || node.is_current_map
+            } else {
+                node.discovered || node.initially_active || node.is_current_map
+            };
+            if unlocked {
                 carryover.mark_zone_discovered(node.map_package_name.clone());
             }
         }
@@ -9804,7 +10325,13 @@ impl FastTravelNetworkState {
             .filter(|n| !n.send_only)
             .cloned()
             .collect();
-        sort_network_nodes(&mut out, mode, self.discovery_gating_enabled, self.allow_same_map_warp);
+        sort_network_nodes(
+            &mut out,
+            mode,
+            self.discovery_gating_enabled,
+            self.strict_discovery_gating,
+            self.allow_same_map_warp,
+        );
         out
     }
 
@@ -9816,10 +10343,22 @@ impl FastTravelNetworkState {
         let mut out: Vec<FastTravelNetworkNode> = self
             .nodes
             .values()
-            .filter(|n| n.can_travel_to(self.discovery_gating_enabled, self.allow_same_map_warp))
+            .filter(|n| {
+                n.can_travel_to_with_policy(
+                    self.discovery_gating_enabled,
+                    self.strict_discovery_gating,
+                    self.allow_same_map_warp,
+                )
+            })
             .cloned()
             .collect();
-        sort_network_nodes(&mut out, mode, self.discovery_gating_enabled, self.allow_same_map_warp);
+        sort_network_nodes(
+            &mut out,
+            mode,
+            self.discovery_gating_enabled,
+            self.strict_discovery_gating,
+            self.allow_same_map_warp,
+        );
         out
     }
 
@@ -9869,11 +10408,12 @@ impl FastTravelNetworkState {
             });
         }
 
-        if self.discovery_gating_enabled
-            && !node.discovered
-            && !node.initially_active
-            && !is_same_map
-        {
+        let effectively_discovered = if self.strict_discovery_gating {
+            node.discovered || is_same_map
+        } else {
+            node.discovered || node.initially_active || is_same_map
+        };
+        if self.discovery_gating_enabled && !effectively_discovered {
             return Err(FastTravelSelectionError::UndiscoveredDestination {
                 station_id: node.station_id.clone(),
                 map_package_name: node.map_package_name.clone(),
@@ -9911,10 +10451,57 @@ impl FastTravelNetworkState {
     }
 }
 
+/// Discovery-gated companion to [`plan_fast_travel_transition`]: prevents traveling to any locked,
+/// undiscovered, or send-only destination unless discovered inside `network`, while validating
+/// path safety and on-disk `.upk` installation under `cooked_dir` (`UNVERIFIED` host guard).
+pub fn plan_fast_travel_transition_checked(
+    network: &FastTravelNetworkState,
+    current_map: &str,
+    location_id: &str,
+    outpost_name: &str,
+    cooked_dir: &Path,
+) -> Result<MapTransitionRequest, FastTravelSelectionError> {
+    if current_map.trim().is_empty()
+        || (location_id.trim().is_empty() && outpost_name.trim().is_empty())
+    {
+        return Err(FastTravelSelectionError::UnsafeOrEmptyInput(
+            "current map or destination is empty".to_string(),
+        ));
+    }
+    if has_unsafe_path_chars(current_map)
+        || has_unsafe_path_chars(location_id)
+        || has_unsafe_path_chars(outpost_name)
+    {
+        return Err(FastTravelSelectionError::UnsafeOrEmptyInput(
+            "fast travel path contains forbidden traversal or separator characters".to_string(),
+        ));
+    }
+
+    let query = extract_safe_leaf_token(location_id)
+        .or_else(|| extract_safe_leaf_token(outpost_name))
+        .unwrap_or_else(|| {
+            if !location_id.trim().is_empty() {
+                location_id.trim()
+            } else {
+                outpost_name.trim()
+            }
+        });
+    let mut req = network.select_destination(query, Some(cooked_dir))?;
+    // Re-evaluate `is_same_map` against the explicit `current_map` argument in case `network`
+    // hasn't called `set_current_map` yet.
+    if let Some(cur_tok) = extract_safe_leaf_token(current_map)
+        && let Some((cur_canon, _)) = resolve_tokens_to_map_package(cur_tok, None, Some(cooked_dir))
+    {
+        req.is_same_map = req.target_map_name.eq_ignore_ascii_case(&cur_canon);
+    }
+    Ok(req)
+}
+
 fn sort_network_nodes(
     nodes: &mut [FastTravelNetworkNode],
     mode: FastTravelDestinationSort,
     discovery_gating: bool,
+    strict_discovery: bool,
     allow_same_map: bool,
 ) {
     let alpha_cmp = |a: &FastTravelNetworkNode, b: &FastTravelNetworkNode| {
@@ -9953,8 +10540,10 @@ fn sort_network_nodes(
         }
         FastTravelDestinationSort::DiscoveredFirst => {
             nodes.sort_by(|a, b| {
-                let a_ok = a.can_travel_to(discovery_gating, allow_same_map);
-                let b_ok = b.can_travel_to(discovery_gating, allow_same_map);
+                let a_ok =
+                    a.can_travel_to_with_policy(discovery_gating, strict_discovery, allow_same_map);
+                let b_ok =
+                    b.can_travel_to_with_policy(discovery_gating, strict_discovery, allow_same_map);
                 b_ok.cmp(&a_ok)
                     .then_with(|| a.story_order_rank.cmp(&b.story_order_rank))
                     .then_with(|| alpha_cmp(a, b))
@@ -10140,6 +10729,26 @@ impl FastTravelActivationState {
             request,
         };
         true
+    }
+
+    /// Validates `target_station_or_map` against `network` (refusing locked/undiscovered,
+    /// send-only, or un-installed targets) and only begins the pre-warp countdown/warp tunnel if
+    /// discovery gating permits travel (`UNVERIFIED` host guard).
+    pub fn confirm_destination_checked(
+        &mut self,
+        network: &FastTravelNetworkState,
+        target_station_or_map: &str,
+        cooked_dir: Option<&Path>,
+        countdown_s: f32,
+        warp_duration_s: f32,
+    ) -> Result<MapTransitionRequest, FastTravelSelectionError> {
+        let req = network.select_destination(target_station_or_map, cooked_dir)?;
+        if !self.confirm_destination(req.clone(), countdown_s, warp_duration_s) {
+            return Err(FastTravelSelectionError::UnsafeOrEmptyInput(
+                "fast travel station menu is not open".to_string(),
+            ));
+        }
+        Ok(req)
     }
 
     /// Cancels an active pre-warp countdown and returns cleanly to [`FastTravelStationPhase::MenuOpen`].
@@ -14591,5 +15200,262 @@ mod tests {
         // Proximity discovery reads cooked `StationDisplayName` from `StationDefinition`.
         let discovered = state.discover_nearby_stations([810.0, 200.0, 64.0], 100.0);
         assert_eq!(discovered, vec!["Synth Outpost".to_string()]);
+    }
+
+    #[test]
+    fn p5_05_touch_cylinder_discovery_strict_gating_persistence_beacon_hints_and_spawn_tags() {
+        // 1. Per-station cooked `StationTouchRadius` + `StationTouchHeight` cylinder discovery
+        //    (matching `TravelStation.InitializeFromDefinition`: `Ice_P` = 2048 radius x 512 half-height).
+        let ice_loc = [1000.0, 2000.0, 100.0];
+        let ice_exit_loc = [1020.0, 2040.0, 100.0];
+        let mut ice_ft = PlacedTravelStation::synthetic(
+            "TheWorld.PersistentLevel.FastTravelStation_0",
+            TravelStationKind::FastTravel,
+            ice_loc,
+            Rotator::new(0, 16384, 0),
+            vec![StationExitPoint::new(
+                "TheWorld.PersistentLevel.Exit_IceEast",
+                ice_exit_loc,
+                Rotator::new(0, 16384, 0),
+            )],
+        )
+        .unwrap();
+        ice_ft.level = "Ice_P".to_string();
+        ice_ft.travel_definition = Some("GD_FastTravelStations.Zone1.IceEast".to_string());
+        ice_ft.touch_radius = Some(2048.0);
+        ice_ft.touch_height = Some(512.0);
+
+        let expected_radius = 2048.0_f32;
+        assert_eq!(
+            ice_ft.effective_discovery_radius_uu(DEFAULT_STATION_DISCOVERY_RADIUS_UU),
+            expected_radius
+        );
+        // Inside cooked 2048 uu cylinder (horizontal 1500 uu > 900 uu fallback, |dz| = 200 <= 512).
+        let in_cyl_pos = [2500.0, 2000.0, 300.0];
+        assert!(ice_ft.is_within_discovery_volume(in_cyl_pos, DEFAULT_STATION_DISCOVERY_RADIUS_UU));
+        // Rejected when vertical delta exceeds cooked `StationTouchHeight = 512 uu`.
+        let above_cyl_pos = [1100.0, 2000.0, 700.0];
+        assert!(!ice_ft.is_within_discovery_volume(above_cyl_pos, DEFAULT_STATION_DISCOVERY_RADIUS_UU));
+        // Non-finite inputs safely return false.
+        assert!(!ice_ft.is_within_discovery_volume([f32::NAN, 0.0, 0.0], 900.0));
+        assert!(!ice_ft.is_within_discovery_volume(ice_loc, -10.0));
+
+        // Exact BL2 solo discovery notification wording (`WillowGame.int`).
+        assert_eq!(
+            format_station_discovered_message("Three Horns Divide"),
+            "You Have Discovered Fast Travel Station Three Horns Divide"
+        );
+
+        let mut ice_placed = FastTravelStationsState::from_stations(vec![ice_ft.clone()])
+            .with_map_name("Ice_P");
+
+        // 2. Real-BL2 strict discovery gating: `bInitiallyActive` does NOT bypass Fast Travel
+        //    discovery (`02_real_fast_travel_menu.png` + `Startup.upk`), preventing travel to
+        //    locked/undiscovered zones until explicitly discovered!
+        let mut strict_net = FastTravelNetworkState::new_strict_early_campaign();
+        assert!(strict_net.strict_discovery_gating());
+        assert!(strict_net.set_current_map("Sanctuary_P"));
+        strict_net.set_allow_same_map_warp(false);
+
+        let late_zone_def = ExtractedTravelDef {
+            export_path: "GD_FastTravelStations.Zone1.Caverns".to_string(),
+            station_id: "Caverns".to_string(),
+            display_name: "Caustic Caverns".to_string(),
+            level_name: "Caverns_P".to_string(),
+            initially_active: true,
+            send_only: false,
+        };
+        assert_eq!(strict_net.ingest_cooked_definitions(&[late_zone_def], None), 1);
+        assert!(
+            !strict_net.is_discovered("Caverns_P"),
+            "in strict BL2 mode bInitiallyActive must NOT auto-unlock undiscovered zones for Fast Travel"
+        );
+        assert!(matches!(
+            strict_net.select_destination("Caverns", None),
+            Err(FastTravelSelectionError::UndiscoveredDestination { .. })
+        ));
+        assert!(matches!(
+            strict_net.select_destination("IceEast", None),
+            Err(FastTravelSelectionError::UndiscoveredDestination { .. })
+        ));
+
+        // Activation controller refuses locked/undiscovered destinations before entering Countdown.
+        let mut activation = FastTravelActivationState::new();
+        assert!(activation.open_menu("TheWorld.PersistentLevel.FastTravelStation_0"));
+        assert!(matches!(
+            activation.confirm_destination_checked(&strict_net, "IceEast", None, 1.0, 2.0),
+            Err(FastTravelSelectionError::UndiscoveredDestination { .. })
+        ));
+        assert_eq!(activation.phase(), FastTravelStationPhase::MenuOpen);
+
+        // `plan_fast_travel_transition_checked` refuses undiscovered destinations even when .upk exists on disk!
+        let tmp_dir = std::env::temp_dir().join("ow_p5_05_checked_ft_test");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        std::fs::write(tmp_dir.join("Sanctuary_P.upk"), b"synth").unwrap();
+        std::fs::write(tmp_dir.join("Ice_P.upk"), b"synth").unwrap();
+        std::fs::write(tmp_dir.join("Caverns_P.upk"), b"synth").unwrap();
+
+        assert!(matches!(
+            plan_fast_travel_transition_checked(
+                &strict_net,
+                "Sanctuary_P",
+                "GD_FastTravelStations.Zone1.IceEast",
+                "Ice_P",
+                &tmp_dir,
+            ),
+            Err(FastTravelSelectionError::UndiscoveredDestination { .. })
+        ));
+
+        // Approaching `Ice_P` station within its cooked 2048 uu cylinder discovers & unlocks it!
+        let approach_pos = [2400.0, 2000.0, 180.0];
+        let newly = strict_net.discover_nearby_stations(
+            &mut ice_placed,
+            approach_pos,
+            DEFAULT_STATION_DISCOVERY_RADIUS_UU,
+        );
+        assert_eq!(newly.len(), 1);
+        assert!(strict_net.is_discovered("Ice_P"));
+
+        // Now both `plan_fast_travel_transition_checked` and `confirm_destination_checked` succeed!
+        let checked_req = plan_fast_travel_transition_checked(
+            &strict_net,
+            "Sanctuary_P",
+            "GD_FastTravelStations.Zone1.IceEast",
+            "Ice_P",
+            &tmp_dir,
+        )
+        .expect("discovered Ice_P must pass checked transition plan");
+        assert_eq!(checked_req.target_map_name, "Ice_P");
+        assert!(!checked_req.is_same_map);
+
+        let confirmed = activation
+            .confirm_destination_checked(&strict_net, "IceEast", Some(&tmp_dir), 1.0, 2.0)
+            .expect("discovered destination must start countdown");
+        assert_eq!(confirmed.target_map_name, "Ice_P");
+        assert_eq!(activation.phase(), FastTravelStationPhase::Countdown);
+
+        // Discovery persistence text round-trip + explicit `lock_destination`.
+        let encoded = strict_net.encode_discovered_stations_text();
+        assert!(encoded.contains("ow_ft_discovered_v1"));
+        assert!(encoded.contains("IceEast"));
+        assert!(!encoded.contains("Caverns"));
+
+        let mut restored_net = FastTravelNetworkState::new_strict_early_campaign();
+        let hydrated = restored_net.decode_discovered_stations_text(&encoded);
+        assert!(hydrated >= 2);
+        assert!(restored_net.is_discovered("Ice_P"));
+        assert!(restored_net.is_discovered("Sanctuary_P"));
+        assert!(!restored_net.is_discovered("SouthernShelf_P"));
+
+        assert!(restored_net.lock_destination("IceEast"));
+        assert!(!restored_net.is_discovered("Ice_P"));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        // 3. Glacial_P Fast Travel arrival prefers `GlacialIgloo` ("Claptrap's Place") over
+        //    send-only intro cliff `Glacial`, and cooked neighbor portal tags resolve cleanly!
+        let cliff_loc = [100.0, 100.0, 10.0];
+        let cliff_exit_loc = [110.0, 100.0, 10.0];
+        let mut glacial_cliff = PlacedTravelStation::synthetic(
+            "TheWorld.PersistentLevel.FastTravelStation_2",
+            TravelStationKind::FastTravel,
+            cliff_loc,
+            Rotator::default(),
+            vec![StationExitPoint::new(
+                "TheWorld.PersistentLevel.Exit_IntroCliff",
+                cliff_exit_loc,
+                Rotator::default(),
+            )],
+        )
+        .unwrap();
+        glacial_cliff.level = "Glacial_P".to_string();
+        glacial_cliff.travel_definition = Some("GD_FastTravelStations.Zone1.Glacial".to_string());
+
+        let igloo_loc = [900.0, 500.0, 40.0];
+        let igloo_exit_loc = [920.0, 520.0, 42.0];
+        let mut glacial_igloo = PlacedTravelStation::synthetic(
+            "TheWorld.PersistentLevel.FastTravelStation_0",
+            TravelStationKind::FastTravel,
+            igloo_loc,
+            Rotator::new(0, 16384, 0),
+            vec![StationExitPoint::new(
+                "TheWorld.PersistentLevel.Exit_ClaptrapPlace",
+                igloo_exit_loc,
+                Rotator::new(0, 16384, 0),
+            )],
+        )
+        .unwrap();
+        glacial_igloo.level = "Glacial_P".to_string();
+        glacial_igloo.travel_definition = Some("GD_FastTravelStations.Zone1.GlacialIgloo".to_string());
+
+        let glacial_state =
+            FastTravelStationsState::from_stations(vec![glacial_cliff, glacial_igloo])
+                .with_map_name("Glacial_P");
+        let zero_fb = ([0.0_f32; 3], 0.0_f32);
+        let claptrap_req = ArrivalSpawnRequest::for_fast_travel(
+            "Glacial_P",
+            Some("Claptrap's Place"),
+            zero_fb,
+        );
+        let claptrap_pose = glacial_state.resolve_arrival_pose(&claptrap_req);
+        assert_eq!(claptrap_pose.source, ArrivalSpawnSource::MatchedFastTravelStation);
+        assert_eq!(claptrap_pose.location, igloo_exit_loc);
+
+        // Cooked Ice_P -> IceCanyon_P portal alias round-trip.
+        let gate_loc = [-500.0, 800.0, 30.0];
+        let gate_exit_loc = [-480.0, 810.0, 32.0];
+        let mut canyon_gate = PlacedTravelStation::synthetic(
+            "TheWorld.PersistentLevel.LevelTravelStation_4",
+            TravelStationKind::ResurrectCheckpoint,
+            gate_loc,
+            Rotator::new(0, 8192, 0),
+            vec![StationExitPoint::new(
+                "TheWorld.PersistentLevel.Exit_CanyonGate",
+                gate_exit_loc,
+                Rotator::new(0, 8192, 0),
+            )],
+        )
+        .unwrap();
+        canyon_gate.level = "Ice_P".to_string();
+        canyon_gate.travel_definition =
+            Some("GD_LevelTravelStations.Zone1.IceToIceCanyon".to_string());
+        let ice_with_gate = FastTravelStationsState::from_stations(vec![ice_ft])
+            .with_map_name("Ice_P")
+            .with_level_travel_arrivals(vec![canyon_gate]);
+        let from_canyon = resolve_arrival_spawn(
+            &ice_with_gate,
+            "Ice_P",
+            Some("IceFromIceCanyon"),
+            zero_fb,
+        );
+        assert_eq!(from_canyon.source, ArrivalSpawnSource::MatchedLevelTravelStation);
+        assert_eq!(from_canyon.location, gate_exit_loc);
+
+        // 4. Station hologram beacon visual hints & full lowercase banner rasterization.
+        let hints_far = ice_placed.beacon_visual_hints([9999.0, 9999.0, 100.0], 0.5, false);
+        let hints_open = ice_placed.beacon_visual_hints([1050.0, 2000.0, 100.0], 0.5, true);
+        let hints_nan = ice_placed.beacon_visual_hints([f32::NAN, 0.0, 0.0], f32::NAN, false);
+        assert_eq!(hints_far.len(), 1);
+        assert_eq!(hints_open[0].banner_label, "Three Horns Divide");
+        assert!(hints_open[0].discovered);
+        assert!(hints_open[0].within_discovery_volume);
+        assert!(hints_open[0].within_interact_distance);
+        assert!(
+            hints_open[0].eye_projection_beam_intensity > hints_far[0].eye_projection_beam_intensity,
+            "Eye projection beam must intensify when ECHO menu is open at the station"
+        );
+        assert!(
+            hints_open[0].console_pad_color_rgba[1] > hints_open[0].console_pad_color_rgba[0],
+            "discovered Fast Travel console pad must glow green"
+        );
+        assert!(hints_nan[0].beacon_pulse.is_finite());
+        assert!(hints_nan[0].holo_banner_position.iter().all(|c| c.is_finite()));
+
+        // Verify full lowercase banner rasterization (e.g. "Southern Shelf", "Three Horns Divide").
+        let mixed_banner = rasterize_holo_banner_texture("test_mixed", "Southern Shelf");
+        let mmip = best_mip(&mixed_banner).expect("mixed-case banner mip");
+        let lit_mixed = mmip.rgba.chunks_exact(4).filter(|px| px[3] > 180).count();
+        assert!(lit_mixed > 600, "mixed-case lowercase banner must rasterize crisp glyphs, got {lit_mixed}");
+        assert_eq!(mmip.rgba[3], 0);
     }
 }
