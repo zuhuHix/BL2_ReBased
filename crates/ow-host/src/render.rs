@@ -1186,8 +1186,12 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         // props/actors, while true dynamic/movable/toggleable/transient lights stay crisp everywhere (UNVERIFIED).
         let dyn_exposed = dynamic_sum * globals.params.x;
         let dyn_soft = dyn_exposed / (vec3<f32>(1.0) + dyn_exposed * 0.35);
-        let static_exposed = static_sum * (globals.params.x * 0.50);
-        let static_soft = static_exposed / (vec3<f32>(1.0) + static_exposed * 0.75);
+        // Unshadowed `StaticLightCollectionActor` baked point lights (e.g. Brightness=8.0 indoor desk
+        // lamps) only run on unlightmapped static meshes (`!has_lm`); keep their unshadowed fill subtle
+        // so nearby unlightmapped furniture/rubble never washes out into flat neon salmon/peach slabs
+        // beside cool lightmapped snow, while true dynamic lights stay full-strength (UNVERIFIED).
+        let static_exposed = static_sum * (globals.params.x * 0.16);
+        let static_soft = static_exposed / (vec3<f32>(1.0) + static_exposed * 1.50);
         light = (indirect + sun * visible) * globals.params.x + dyn_soft + static_soft;
 
         let raw_spec = spec_albedo * (sun_spec + dynamic_spec + static_spec * 0.25) * globals.params.x;

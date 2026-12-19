@@ -1003,8 +1003,8 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         let exposure = max(globals.params.x, 0.0);
         let dyn_exposed = dynamic_sum * exposure;
         let dyn_soft = dyn_exposed / (vec3<f32>(1.0) + dyn_exposed * 0.35);
-        let static_exposed = static_sum * (exposure * 0.50);
-        let static_soft = static_exposed / (vec3<f32>(1.0) + static_exposed * 0.75);
+        let static_exposed = static_sum * (exposure * 0.24);
+        let static_soft = static_exposed / (vec3<f32>(1.0) + static_exposed * 1.15);
         dyn_light_rgb = dyn_soft + static_soft;
         if (has_eye && dyn_spec_scale > 0.0) {
             let raw_dyn_spec = (dynamic_spec_sum + static_spec_sum * 0.25)
@@ -1102,22 +1102,23 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         let fog = eval_combined_height_fog(globals.camera_pos.z, in.world_pos.z, eye_dist, -v_dir);
         if (fog.factor > 0.0) {
             // `globals.fog_color` carries un-exposed HDR horizon mist boosted for luminous arctic
-            // snowfields. Narrow short-range tempering strictly to foreground optical depth
-            // (`fog.factor < 0.22`) so mid-range `600..3000 uu` story actors blend into the same
-            // visible blizzard mist as terrain/static meshes, tempering only synthetic HDR blue
-            // overshoot without crushing RGB by exposure (`UNVERIFIED` host calibration; 100%
-            // bit-invariant on non-HDR daylight maps).
+            // snowfields (`fog.color.b ~ 2.65`). Decouple synthetic HDR blue-overshoot clamping from
+            // the foreground optical-depth ramp so combat/boss-intro creatures at `600..1500 uu`
+            // (`fog.factor ~ 0.20..0.40`, e.g. Knuckle Dragger at `960 uu`) keep crisp cooked
+            // `Master_Creature` albedo instead of turning into solid cobalt/indigo silhouettes, while
+            // widening near-range character mist attenuation across combat range (`UNVERIFIED` host
+            // calibration; 100% bit-invariant on non-HDR daylight maps).
             let hdr_blue_fog = smoothstep(0.60, 1.40, fog.color.b - max(fog.color.r, fog.color.g));
             let fog_guard = max(twilight, hdr_blue_fog);
-            let near_weight = fog_guard * (1.0 - smoothstep(0.04, 0.22, fog.factor));
+            let near_weight = fog_guard * (1.0 - smoothstep(0.08, 0.58, fog.factor));
             let blue_excess = max(fog.color.b - max(fog.color.r, fog.color.g) * 1.15 - 0.55, 0.0);
-            let near_fog_rgb = vec3<f32>(
-                fog.color.r * 0.80,
-                fog.color.g * 0.80,
-                (fog.color.b - blue_excess) * 0.95,
+            let clamped_fog_rgb = vec3<f32>(
+                fog.color.r * 0.85,
+                fog.color.g * 0.85,
+                (fog.color.b - blue_excess) * 0.92,
             );
-            let fog_rgb = mix(fog.color, near_fog_rgb, near_weight);
-            let story_factor = fog.factor * mix(1.0, 0.43, near_weight);
+            let fog_rgb = mix(fog.color, clamped_fog_rgb, fog_guard);
+            let story_factor = fog.factor * mix(1.0, 0.28, near_weight);
             out_rgb = mix(out_rgb, fog_rgb, story_factor);
         }
     }
