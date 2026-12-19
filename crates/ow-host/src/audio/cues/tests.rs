@@ -1038,3 +1038,522 @@ fn sync_snapshot_routes_per_weapon_fire_reload_and_equip_on_synthetic_pck() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn wd6_ui_weapon_reload_phase_and_wood_footstep_cues_have_unique_labels_gains_and_switches() {
+    use crate::audio::cues::{
+        ReloadPhase, cue_switches_for_surface, surface_movement_switches, weapon_dry_fire_candidates,
+        weapon_reload_bolt_rack_candidates, weapon_reload_phase_candidates,
+    };
+    use crate::audio::{FootstepSurface, footstep_cue_for_surface};
+    use ow_assets::wwise::{SWITCH_PM_ICE, SWITCH_PM_WATER, SWITCH_PM_WOOD};
+
+    assert_eq!(PlayAudioCue::MENU_CLICK, PlayAudioCue::MenuSelect);
+
+    // Every label across ALL + ALL_CH2 + ALL_WD6 must be globally unique.
+    let mut labels = BTreeSet::new();
+    for &cue in PlayAudioCue::ALL
+        .iter()
+        .chain(PlayAudioCue::ALL_CH2.iter())
+        .chain(PlayAudioCue::ALL_WD6.iter())
+    {
+        assert!(labels.insert(cue.label()), "duplicate cue label {}", cue.label());
+    }
+
+    const EXPECTED_WD6: &[PlayAudioCue] = &[
+        PlayAudioCue::MenuHover,
+        PlayAudioCue::MenuSelect,
+        PlayAudioCue::MenuBack,
+        PlayAudioCue::MenuError,
+        PlayAudioCue::WeaponDryFire,
+        PlayAudioCue::ReloadMagOut,
+        PlayAudioCue::ReloadMagIn,
+        PlayAudioCue::ReloadBoltRack,
+        PlayAudioCue::FootstepWood,
+        PlayAudioCue::FootstepIce,
+        PlayAudioCue::FootstepWater,
+    ];
+    for &cue in EXPECTED_WD6 {
+        assert!(PlayAudioCue::ALL_WD6.contains(&cue), "missing {cue:?} from PlayAudioCue::ALL_WD6");
+        let cands = cue_candidates(cue);
+        assert!(!cands.is_empty(), "{cue:?} must have non-empty candidates");
+        assert!(cands.iter().all(|c| !c.is_empty()), "empty candidate in {cue:?}");
+        let gain = cue_default_gain(cue);
+        assert!(
+            gain.is_finite() && gain > 0.0 && gain <= 1.0,
+            "invalid default gain {gain:?} for {cue:?}"
+        );
+    }
+
+    // Menu UI predicate + ScopeZoom cues.
+    for cue in [
+        PlayAudioCue::MenuHover,
+        PlayAudioCue::MenuSelect,
+        PlayAudioCue::MenuBack,
+        PlayAudioCue::MenuError,
+        PlayAudioCue::UiClick,
+    ] {
+        assert!(cue.is_ui_menu(), "{cue:?} should satisfy is_ui_menu()");
+        assert!(!cue.is_footstep());
+        assert_eq!(cue_switches(cue), &[SWITCH_FIRST_PERSON]);
+    }
+    for cue in [PlayAudioCue::ScopeZoomIn, PlayAudioCue::ScopeZoomOut, PlayAudioCue::WeaponDryFire] {
+        assert!(!cue.is_ui_menu());
+        assert!(!cue.is_footstep());
+        assert_eq!(cue_switches(cue), &[SWITCH_FIRST_PERSON]);
+    }
+
+    // Surface footsteps & movement switches for Wood, Ice, and Water.
+    assert!(PlayAudioCue::FootstepWood.is_footstep());
+    assert!(PlayAudioCue::FootstepIce.is_footstep());
+    assert!(PlayAudioCue::FootstepWater.is_footstep());
+    assert_eq!(footstep_cue_for_surface(FootstepSurface::Wood), PlayAudioCue::FootstepWood);
+    assert_eq!(footstep_cue_for_surface(FootstepSurface::Ice), PlayAudioCue::FootstepIce);
+    assert_eq!(footstep_cue_for_surface(FootstepSurface::Water), PlayAudioCue::FootstepWater);
+    assert_eq!(cue_switches(PlayAudioCue::FootstepWood), &[SWITCH_FIRST_PERSON, SWITCH_PM_WOOD]);
+    assert_eq!(cue_switches(PlayAudioCue::FootstepIce), &[SWITCH_FIRST_PERSON, SWITCH_PM_ICE]);
+    assert_eq!(cue_switches(PlayAudioCue::FootstepWater), &[SWITCH_FIRST_PERSON, SWITCH_PM_WATER]);
+    assert_eq!(
+        surface_movement_switches(FootstepSurface::Wood),
+        &[SWITCH_FIRST_PERSON, SWITCH_PM_WOOD]
+    );
+    assert_eq!(
+        cue_switches_for_surface(PlayAudioCue::Jump, FootstepSurface::Wood),
+        &[SWITCH_FIRST_PERSON, SWITCH_PM_WOOD]
+    );
+    assert_eq!(
+        cue_switches_for_surface(PlayAudioCue::Land, FootstepSurface::Water),
+        &[SWITCH_FIRST_PERSON, SWITCH_PM_WATER]
+    );
+
+    // Per-family dry-fire and per-(family, manufacturer, phase) reload selectors must all be non-empty.
+    let all_families = [
+        WeaponFamily::Pistol,
+        WeaponFamily::Smg,
+        WeaponFamily::AssaultRifle,
+        WeaponFamily::Shotgun,
+        WeaponFamily::SniperRifle,
+        WeaponFamily::Launcher,
+    ];
+    let all_mfgs = [
+        WeaponManufacturerAudio::Maliwan,
+        WeaponManufacturerAudio::Vladof,
+        WeaponManufacturerAudio::Jakobs,
+        WeaponManufacturerAudio::Hyperion,
+        WeaponManufacturerAudio::Dahl,
+        WeaponManufacturerAudio::Torgue,
+        WeaponManufacturerAudio::Bandit,
+        WeaponManufacturerAudio::Tediore,
+        WeaponManufacturerAudio::Unknown,
+    ];
+    let all_phases = [ReloadPhase::MagOut, ReloadPhase::MagIn, ReloadPhase::BoltRack];
+
+    assert_eq!(ReloadPhase::MagOut.cue(), PlayAudioCue::ReloadMagOut);
+    assert_eq!(ReloadPhase::MagIn.cue(), PlayAudioCue::ReloadMagIn);
+    assert_eq!(ReloadPhase::BoltRack.cue(), PlayAudioCue::ReloadBoltRack);
+    assert_eq!(ReloadPhase::MagOut.label(), "mag_out");
+    assert_eq!(ReloadPhase::MagIn.label(), "mag_in");
+    assert_eq!(ReloadPhase::BoltRack.label(), "bolt_rack");
+
+    for fam in all_families {
+        let dry = weapon_dry_fire_candidates(fam);
+        assert!(!dry.is_empty(), "missing dry-fire candidates for {fam:?}");
+        for mfg in all_mfgs {
+            assert!(!weapon_reload_bolt_rack_candidates(fam, mfg).is_empty());
+            for phase in all_phases {
+                let cands = weapon_reload_phase_candidates(fam, mfg, phase);
+                assert!(
+                    !cands.is_empty(),
+                    "missing reload phase {phase:?} candidates for {fam:?}/{mfg:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn wd6_classify_footstep_surface_covers_all_surfaces_and_avoids_false_positives() {
+    use crate::audio::{FootstepSurface, classify_footstep_surface, try_classify_footstep_surface};
+
+    // Wood walkways, bridges, decks, planks, docks (Sanctuary & Liar's Berg).
+    for name in [
+        "PM_Wood",
+        "PhysMat_Wood",
+        "MI_Sanctuary_Wood_Bridge_01",
+        "SM_LiarsBerg_WoodWalkway_02",
+        "Boardwalk_Planks_03",
+        "Timber_Dock_Pier",
+        "Wooden_Porch_Floor",
+        "SM_Glacial_WoodBridge_01",
+        "SM_Painting_Wood_Floor",
+    ] {
+        assert_eq!(
+            classify_footstep_surface(name),
+            FootstepSurface::Wood,
+            "expected Wood for {name:?}"
+        );
+    }
+
+    // Snow & Ice (distinct, with Frozen_Lake / IceLake -> Ice and Glacial_Snow -> Snow).
+    for name in ["PM_Snow", "PhysMat_Snow", "SM_Glacial_SnowDrift_01", "Tundra_Snow_Path", "Glacial_Floor_01"] {
+        assert_eq!(
+            classify_footstep_surface(name),
+            FootstepSurface::Snow,
+            "expected Snow for {name:?}"
+        );
+    }
+    for name in ["PM_Ice", "PhysMat_Ice", "MI_Glacial_IceLake", "SM_Frozen_Lake_01", "Icy_Cliff_Path"] {
+        assert_eq!(
+            classify_footstep_surface(name),
+            FootstepSurface::Ice,
+            "expected Ice for {name:?}"
+        );
+    }
+
+    // Metal, Concrete, Dirt, Water.
+    for name in [
+        "PM_Metal_Solid",
+        "SM_Hyperion_Catwalk_01",
+        "MI_Metal_Grate",
+        "Steel_Plate_Ramp",
+        "SM_Service_MetalFloor",
+    ] {
+        assert_eq!(
+            classify_footstep_surface(name),
+            FootstepSurface::Metal,
+            "expected Metal for {name:?}"
+        );
+    }
+    for name in [
+        "PM_Concrete",
+        "MI_Sanctuary_Concrete_Plaza",
+        "Asphalt_Road_01",
+        "Stone_Cobble_02",
+        "M_Office_Concrete",
+    ] {
+        assert_eq!(
+            classify_footstep_surface(name),
+            FootstepSurface::Concrete,
+            "expected Concrete for {name:?}"
+        );
+    }
+    for name in [
+        "PM_Dirt",
+        "Terrain_Dirt_Path",
+        "MI_Grass_Mud_01",
+        "Gravel_Trail_03",
+        "SM_Template_Dirt",
+    ] {
+        assert_eq!(
+            classify_footstep_surface(name),
+            FootstepSurface::Dirt,
+            "expected Dirt for {name:?}"
+        );
+    }
+    for name in [
+        "PM_Water",
+        "PhysMat_Water",
+        "M_Water_Puddle_01",
+        "Ocean_Water_Plane",
+        "River_Stream_02",
+        "Sludge_Pool_01",
+    ] {
+        assert_eq!(
+            classify_footstep_surface(name),
+            FootstepSurface::Water,
+            "expected Water for {name:?}"
+        );
+    }
+
+    // Unrecognized / empty names: try_classify returns None, classify defaults cleanly to Concrete.
+    assert_eq!(try_classify_footstep_surface(""), None);
+    assert_eq!(try_classify_footstep_surface("SM_Generic_Prop_01"), None);
+    assert_eq!(classify_footstep_surface(""), FootstepSurface::Concrete);
+    assert_eq!(classify_footstep_surface("SM_Generic_Prop_01"), FootstepSurface::Concrete);
+}
+
+#[test]
+fn wd6_synthetic_pck_triggers_menu_scope_dry_fire_reload_phases_and_dynamic_wood_footsteps() {
+    use crate::audio::FootstepSurface;
+    use crate::audio::cues::ReloadPhase;
+    use ow_assets::wwise::{
+        HIRC_ACTION, HIRC_ACTION_PLAY, HIRC_EVENT, HIRC_SOUND, HIRC_SWITCH_CNTR,
+        SWITCH_GROUP_GROUND_TEXTURES, SWITCH_PM_WOOD, fnv1_32,
+    };
+
+    // 1. Headless without archives: all new UX/weapon triggers degrade silently without panicking.
+    let mut no_bank = PlayAudioBridge::new_headless(None, 48_000, "Sanctuary_P");
+    for &cue in PlayAudioCue::ALL_WD6 {
+        assert!(!no_bank.trigger_cue(cue));
+    }
+    assert!(!no_bank.trigger_scope_zoom(true));
+    assert!(!no_bank.trigger_scope_zoom(false));
+    assert!(!no_bank.trigger_weapon_dry_fire(WeaponFamily::Pistol));
+    assert!(!no_bank.trigger_weapon_reload_phase(WeaponAudioProfile::default(), ReloadPhase::BoltRack));
+
+    // 2. Synthetic bank with UI, Scope, DryFire, ReloadPhase, and a Ground_Textures SwitchCntr for Wood vs Concrete.
+    let dir = std::env::temp_dir().join(format!("ow-host-wd6-cues-synth-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let bank_id = fnv1_32("Synth_WD6_Cues_Bank");
+    let flat_entries: &[(&str, &[i16])] = &[
+        ("Play_UI_Generic_InGame_Movement", &[10_000, -10_000]),
+        ("Play_UI_Generic_InGame_Select", &[14_000, -14_000]),
+        ("Play_UI_Generic_Back", &[12_000, -12_000]),
+        ("Play_Obj_Button_Fail", &[16_000, -16_000]),
+        ("Play_Wep_Scope_Zoom_In", &[13_000, -13_000]),
+        ("Play_Wep_Scope_Zoom_Out", &[11_000, -11_000]),
+        ("Play_Wep_Pistol_Dry_Fire", &[18_000, -18_000]),
+        ("Play_Wep_Sniper_Jakobs_Reload_Bolt_Back", &[15_000, -15_000]),
+        ("Play_Wep_Sniper_Jakobs_Reload_Insert", &[17_000, -17_000]),
+        ("Play_Wep_Sniper_Jakobs_Reload_Bolt_Forward", &[19_000, -19_000]),
+    ];
+
+    let mut didx = Vec::new();
+    let mut data = Vec::new();
+    let mut hirc_bodies = Vec::new();
+    let mut hirc_count = 0u32;
+
+    for (idx, &(ev_name, pcm)) in flat_entries.iter().enumerate() {
+        let source_id = 4_000u32 + idx as u32;
+        let sound_id = 40_000u32 + idx as u32;
+        let action_id = 50_000u32 + idx as u32;
+        let wav = build_pcm16_wav(48_000, 1, pcm);
+        let offset = data.len() as u32;
+        data.extend_from_slice(&wav);
+        didx.extend_from_slice(&source_id.to_le_bytes());
+        didx.extend_from_slice(&offset.to_le_bytes());
+        didx.extend_from_slice(&(wav.len() as u32).to_le_bytes());
+
+        hirc_bodies.push(HIRC_SOUND);
+        hirc_bodies.extend_from_slice(&16u32.to_le_bytes());
+        hirc_bodies.extend_from_slice(&sound_id.to_le_bytes());
+        hirc_bodies.extend_from_slice(&0x0001_0001u32.to_le_bytes());
+        hirc_bodies.extend_from_slice(&0u32.to_le_bytes());
+        hirc_bodies.extend_from_slice(&source_id.to_le_bytes());
+
+        hirc_bodies.push(HIRC_ACTION);
+        hirc_bodies.extend_from_slice(&17u32.to_le_bytes());
+        hirc_bodies.extend_from_slice(&action_id.to_le_bytes());
+        hirc_bodies.extend_from_slice(&HIRC_ACTION_PLAY.to_le_bytes());
+        hirc_bodies.extend_from_slice(&sound_id.to_le_bytes());
+        hirc_bodies.extend_from_slice(&[0, 0, 4]);
+        hirc_bodies.extend_from_slice(&bank_id.to_le_bytes());
+
+        hirc_bodies.push(HIRC_EVENT);
+        hirc_bodies.extend_from_slice(&12u32.to_le_bytes());
+        hirc_bodies.extend_from_slice(&fnv1_32(ev_name).to_le_bytes());
+        hirc_bodies.extend_from_slice(&1u32.to_le_bytes());
+        hirc_bodies.extend_from_slice(&action_id.to_le_bytes());
+        hirc_count += 3;
+    }
+
+    // Add Ground_Textures SwitchCntr for Play_Fs_Walk: PM_Wood (+0.6) vs PM_Concrete (-0.6).
+    let wav_wood = build_pcm16_wav(48_000, 1, &[19_660, 19_660]);
+    let wav_concrete = build_pcm16_wav(48_000, 1, &[-19_660, -19_660]);
+    for (sid, w) in [(6_001u32, &wav_wood), (6_002u32, &wav_concrete)] {
+        let off = data.len() as u32;
+        data.extend_from_slice(w);
+        didx.extend_from_slice(&sid.to_le_bytes());
+        didx.extend_from_slice(&off.to_le_bytes());
+        didx.extend_from_slice(&(w.len() as u32).to_le_bytes());
+    }
+    for (id, src) in [(60_001u32, 6_001u32), (60_002u32, 6_002u32)] {
+        hirc_bodies.push(HIRC_SOUND);
+        hirc_bodies.extend_from_slice(&16u32.to_le_bytes());
+        hirc_bodies.extend_from_slice(&id.to_le_bytes());
+        hirc_bodies.extend_from_slice(&0x0001_0001u32.to_le_bytes());
+        hirc_bodies.extend_from_slice(&0u32.to_le_bytes());
+        hirc_bodies.extend_from_slice(&src.to_le_bytes());
+        hirc_count += 1;
+    }
+    let mut sw_body = Vec::new();
+    sw_body.extend_from_slice(&60_050u32.to_le_bytes());
+    sw_body.extend_from_slice(&[0, 0]);
+    sw_body.extend_from_slice(&0u32.to_le_bytes());
+    sw_body.extend_from_slice(&0u32.to_le_bytes());
+    sw_body.extend_from_slice(&[0, 0]);
+    sw_body.extend_from_slice(&[0, 0, 0]);
+    sw_body.extend_from_slice(&[0; 9]);
+    sw_body.extend_from_slice(&0u32.to_le_bytes());
+    sw_body.extend_from_slice(&0u16.to_le_bytes());
+    sw_body.extend_from_slice(&0u32.to_le_bytes());
+    sw_body.extend_from_slice(&SWITCH_GROUP_GROUND_TEXTURES.to_le_bytes());
+    sw_body.extend_from_slice(&SWITCH_PM_CONCRETE.to_le_bytes());
+    sw_body.push(0);
+    sw_body.extend_from_slice(&2u32.to_le_bytes());
+    sw_body.extend_from_slice(&60_001u32.to_le_bytes());
+    sw_body.extend_from_slice(&60_002u32.to_le_bytes());
+    sw_body.extend_from_slice(&2u32.to_le_bytes());
+    sw_body.extend_from_slice(&SWITCH_PM_WOOD.to_le_bytes());
+    sw_body.extend_from_slice(&1u32.to_le_bytes());
+    sw_body.extend_from_slice(&60_001u32.to_le_bytes());
+    sw_body.extend_from_slice(&SWITCH_PM_CONCRETE.to_le_bytes());
+    sw_body.extend_from_slice(&1u32.to_le_bytes());
+    sw_body.extend_from_slice(&60_002u32.to_le_bytes());
+    sw_body.extend_from_slice(&2u32.to_le_bytes());
+    for cid in [60_001u32, 60_002u32] {
+        sw_body.extend_from_slice(&cid.to_le_bytes());
+        sw_body.extend_from_slice(&[0, 0]);
+        sw_body.extend_from_slice(&1u32.to_le_bytes());
+        sw_body.extend_from_slice(&0u32.to_le_bytes());
+        sw_body.extend_from_slice(&0u32.to_le_bytes());
+    }
+    hirc_bodies.push(HIRC_SWITCH_CNTR);
+    hirc_bodies.extend_from_slice(&(sw_body.len() as u32).to_le_bytes());
+    hirc_bodies.extend_from_slice(&sw_body);
+    hirc_count += 1;
+
+    hirc_bodies.push(HIRC_ACTION);
+    hirc_bodies.extend_from_slice(&17u32.to_le_bytes());
+    hirc_bodies.extend_from_slice(&60_060u32.to_le_bytes());
+    hirc_bodies.extend_from_slice(&HIRC_ACTION_PLAY.to_le_bytes());
+    hirc_bodies.extend_from_slice(&60_050u32.to_le_bytes());
+    hirc_bodies.extend_from_slice(&[0, 0, 4]);
+    hirc_bodies.extend_from_slice(&bank_id.to_le_bytes());
+    hirc_count += 1;
+
+    hirc_bodies.push(HIRC_EVENT);
+    hirc_bodies.extend_from_slice(&12u32.to_le_bytes());
+    hirc_bodies.extend_from_slice(&fnv1_32("Play_Fs_Walk").to_le_bytes());
+    hirc_bodies.extend_from_slice(&1u32.to_le_bytes());
+    hirc_bodies.extend_from_slice(&60_060u32.to_le_bytes());
+    hirc_count += 1;
+
+    let chunk = |tag: &[u8; 4], payload: &[u8]| {
+        let mut c = Vec::with_capacity(8 + payload.len());
+        c.extend_from_slice(tag);
+        c.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        c.extend_from_slice(payload);
+        c
+    };
+    let mut bkhd = Vec::new();
+    bkhd.extend_from_slice(&62u32.to_le_bytes());
+    bkhd.extend_from_slice(&bank_id.to_le_bytes());
+    let mut hirc = Vec::with_capacity(4 + hirc_bodies.len());
+    hirc.extend_from_slice(&hirc_count.to_le_bytes());
+    hirc.extend_from_slice(&hirc_bodies);
+    let mut bnk = Vec::new();
+    bnk.extend_from_slice(&chunk(b"BKHD", &bkhd));
+    bnk.extend_from_slice(&chunk(b"DIDX", &didx));
+    bnk.extend_from_slice(&chunk(b"DATA", &data));
+    bnk.extend_from_slice(&chunk(b"HIRC", &hirc));
+
+    let header_size = 20 + 4 + 24 + 4 + 4u32;
+    let data_offset = 8 + header_size;
+    let mut pck = Vec::new();
+    pck.extend_from_slice(b"AKPK");
+    pck.extend_from_slice(&header_size.to_le_bytes());
+    pck.extend_from_slice(&1u32.to_le_bytes());
+    pck.extend_from_slice(&4u32.to_le_bytes());
+    pck.extend_from_slice(&24u32.to_le_bytes());
+    pck.extend_from_slice(&4u32.to_le_bytes());
+    pck.extend_from_slice(&4u32.to_le_bytes());
+    pck.extend_from_slice(&0u32.to_le_bytes());
+    pck.extend_from_slice(&1u32.to_le_bytes());
+    pck.extend_from_slice(&bank_id.to_le_bytes());
+    pck.extend_from_slice(&1u32.to_le_bytes());
+    pck.extend_from_slice(&(bnk.len() as u32).to_le_bytes());
+    pck.extend_from_slice(&data_offset.to_le_bytes());
+    pck.extend_from_slice(&0u32.to_le_bytes());
+    pck.extend_from_slice(&0u32.to_le_bytes());
+    pck.extend_from_slice(&0u32.to_le_bytes());
+    pck.extend_from_slice(&bnk);
+    fs::write(dir.join("Audio_Banks.pck"), &pck).unwrap();
+
+    let mut bridge = PlayAudioBridge::new_headless(Some(&dir), 48_000, "Sanctuary_P");
+
+    // Menu UI cues resolve cleanly to their primary Wwise UI events.
+    assert!(bridge.trigger_cue(PlayAudioCue::MenuHover));
+    assert_eq!(bridge.last_triggered_event(), Some("Ak_Play_UI_Generic_InGame_Movement"));
+    assert!(bridge.trigger_cue(PlayAudioCue::MenuSelect));
+    assert_eq!(bridge.last_triggered_event(), Some("Ak_Play_UI_Generic_InGame_Select"));
+    assert!(bridge.trigger_cue(PlayAudioCue::MenuBack));
+    assert_eq!(bridge.last_triggered_event(), Some("Ak_Play_UI_Generic_Back"));
+    assert!(bridge.trigger_cue(PlayAudioCue::MenuError));
+    assert_eq!(bridge.last_triggered_event(), Some("Ak_Play_Obj_Button_Fail"));
+
+    // Scope zoom & weapon dry-fire (both direct family match and fallback).
+    assert!(bridge.trigger_scope_zoom(true));
+    assert_eq!(bridge.last_triggered_event(), Some("Ak_Play_Wep_Scope_Zoom_In"));
+    assert!(bridge.trigger_scope_zoom(false));
+    assert_eq!(bridge.last_triggered_event(), Some("Ak_Play_Wep_Scope_Zoom_Out"));
+    assert!(bridge.trigger_weapon_dry_fire(WeaponFamily::Pistol));
+    assert_eq!(bridge.last_triggered_event(), Some("Ak_Play_Wep_Pistol_Dry_Fire"));
+    assert!(bridge.trigger_weapon_dry_fire(WeaponFamily::Shotgun));
+    assert_eq!(bridge.last_triggered_event(), Some("Ak_Play_Obj_Button_Fail"));
+
+    // Per-family reload phase selectors (MagOut -> MagIn -> BoltRack).
+    let jakobs_sniper = WeaponAudioProfile {
+        family: WeaponFamily::SniperRifle,
+        manufacturer: WeaponManufacturerAudio::Jakobs,
+        is_etech: false,
+    };
+    assert!(bridge.trigger_weapon_reload_phase(jakobs_sniper, ReloadPhase::MagOut));
+    assert_eq!(bridge.last_triggered_event(), Some("Ak_Play_Wep_Sniper_Jakobs_Reload_Bolt_Back"));
+    assert!(bridge.trigger_weapon_reload_phase(jakobs_sniper, ReloadPhase::MagIn));
+    assert_eq!(bridge.last_triggered_event(), Some("Ak_Play_Wep_Sniper_Jakobs_Reload_Insert"));
+    assert!(bridge.trigger_weapon_reload_phase(jakobs_sniper, ReloadPhase::BoltRack));
+    assert_eq!(bridge.last_triggered_event(), Some("Ak_Play_Wep_Sniper_Jakobs_Reload_Bolt_Forward"));
+
+    // Drain previous voices before verifying Wood vs Concrete SwitchCntr PCM polarity!
+    bridge.engine().mixer().lock().unwrap().stop_all();
+
+    // Dynamic footstep surface switch: Sanctuary Concrete -> Wood walkway -> Concrete fallback.
+    assert_eq!(bridge.footstep_surface(), FootstepSurface::Concrete);
+    assert_eq!(
+        bridge.set_footstep_surface_from_material("SM_Sanctuary_WoodWalkway_01"),
+        FootstepSurface::Wood
+    );
+    assert_eq!(bridge.footstep_surface(), FootstepSurface::Wood);
+
+    // Walk across the wooden walkway and confirm FootstepWood plays the +PM_Wood branch (+PCM).
+    let mut snap = blank_snapshot(1);
+    snap.view = Some(make_view([0.0, 0.0, 100.0], false));
+    assert_eq!(bridge.sync_snapshot(&snap, 0.05), 0);
+    let mut x = 0.0f32;
+    let mut saw_wood_step = false;
+    for step in 2..=12u64 {
+        x += 12.0;
+        snap.step = step;
+        snap.view = Some(make_view([x, 0.0, 100.0], false));
+        bridge.sync_snapshot(&snap, 0.05);
+        if bridge.last_frame_cues().contains(&PlayAudioCue::FootstepWood) {
+            saw_wood_step = true;
+            break;
+        }
+    }
+    assert!(saw_wood_step, "walking on Wood surface must emit PlayAudioCue::FootstepWood");
+    let mut wood_buf = [0.0f32; 4];
+    bridge.engine().mixer().lock().unwrap().mix_into_stereo(&mut wood_buf);
+    assert!(
+        wood_buf[0] > 0.05,
+        "Wood footstep must select +PM_Wood SwitchCntr branch, got {:?}",
+        wood_buf[0]
+    );
+
+    // Stepping off onto an unrecognized prop material falls back cleanly to Sanctuary's Concrete default.
+    assert_eq!(
+        bridge.set_footstep_surface_from_material("SM_Unlabeled_Mesh_01"),
+        FootstepSurface::Concrete
+    );
+    assert!(bridge.trigger_cue(PlayAudioCue::Footstep));
+    let mut conc_buf = [0.0f32; 4];
+    bridge.engine().mixer().lock().unwrap().mix_into_stereo(&mut conc_buf);
+    assert!(
+        conc_buf[0] < -0.05,
+        "Concrete footstep must select -PM_Concrete SwitchCntr branch, got {:?}",
+        conc_buf[0]
+    );
+
+    // Explicit reset helper also restores map default on Glacial_P (Snow).
+    let mut glacial = PlayAudioBridge::new_headless(None, 48_000, "Glacial_P");
+    assert_eq!(glacial.footstep_surface(), FootstepSurface::Snow);
+    glacial.set_footstep_surface(FootstepSurface::Wood);
+    assert_eq!(glacial.footstep_surface(), FootstepSurface::Wood);
+    glacial.reset_footstep_surface_to_map_default();
+    assert_eq!(glacial.footstep_surface(), FootstepSurface::Snow);
+
+    let _ = fs::remove_dir_all(&dir);
+}

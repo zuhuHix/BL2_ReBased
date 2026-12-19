@@ -5,8 +5,8 @@
 //! (`lane/wa2-wwise-combat-shield-ffyl-and-spatial-audio`), `WD8`
 //! (`lane/wd8-combat-surface-and-ambient-audio`), `WF3`
 //! (`lane/wf3-wwise-zone-music-and-npc-voice`), `P3-AUDIO`
-//! (`lane/p3-audio-glacial-snow-menumap-mix`), and `W2-AUDIO-LOC`
-//! (`lane/w2-shelf-audio-and-localization`).
+//! (`lane/p3-audio-glacial-snow-menumap-mix`), `W2-AUDIO-LOC` (`lane/w2-shelf-audio-and-localization`),
+//! and `WD-6` (`lane/wd-6-audio-spatial-music-v3`).
 //! Decisions:
 //! - `docs/decisions/2026-12/2026-12-08-14-live-play-audio-cues.md`
 //! - `docs/decisions/2026-12/2026-12-08-19-accurate-wwise-switch-and-weapon-audio-attribution.md`
@@ -56,16 +56,19 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 
 use ow_assets::wwise::{
-    SWITCH_FIRST_PERSON, SWITCH_PM_CONCRETE, SWITCH_PM_DIRT, SWITCH_PM_METAL_SOLID, SWITCH_PM_SNOW,
-    WwiseSourceRef,
+    SWITCH_FIRST_PERSON, SWITCH_PM_CONCRETE, SWITCH_PM_DIRT, SWITCH_PM_ICE, SWITCH_PM_METAL_SOLID,
+    SWITCH_PM_SNOW, SWITCH_PM_WATER, SWITCH_PM_WOOD, WwiseSourceRef,
 };
 use ow_core::num::{cos_f64, sin_f64, sqrt_f64, trunc_i32_f64};
 
 use crate::anim::arms::ArmsAction;
-pub use crate::audio::is_cinematic_2d_event_name;
+pub use crate::audio::{
+    classify_footstep_surface, is_cinematic_2d_event_name, try_classify_footstep_surface,
+};
 use crate::audio::{
-    AsyncDecodeResult, AudioEngine, DEFAULT_SPATIAL_REF_DISTANCE_UU, FootstepSurface, SpatialAudioListener,
-    compute_spatial_gain_pan, decode_clip_from_sources, footstep_cue_for_surface, footstep_surface_for_map,
+    AsyncDecodeResult, AudioEngine, DEFAULT_SPATIAL_INNER_RADIUS_UU, DEFAULT_SPATIAL_REF_DISTANCE_UU,
+    FootstepSurface, SpatialAudioListener, compute_spatial_3d, compute_spatial_gain_pan,
+    decode_clip_from_sources, footstep_cue_for_surface, footstep_surface_for_map,
 };
 use crate::doors::DoorAudioCue;
 use crate::down::DownPhase;
@@ -261,6 +264,17 @@ pub enum PlayAudioCue {
     NpcVoiceLilith,
     ScopeZoomIn,
     ScopeZoomOut,
+    MenuHover,
+    MenuSelect,
+    MenuBack,
+    MenuError,
+    WeaponDryFire,
+    ReloadMagOut,
+    ReloadMagIn,
+    ReloadBoltRack,
+    FootstepWood,
+    FootstepIce,
+    FootstepWater,
 }
 
 impl PlayAudioCue {
@@ -346,6 +360,64 @@ impl PlayAudioCue {
 
     /// Chapter 2+ [`PlayAudioCue`] variants added beyond the 75-entry [`Self::ALL`] baseline.
     pub const ALL_CH2: &'static [PlayAudioCue] = &[PlayAudioCue::SouthernShelfMusic];
+
+    /// Alias for [`PlayAudioCue::MenuSelect`] so UI callers referring to `MENU_CLICK` share the same cue.
+    pub const MENU_CLICK: PlayAudioCue = PlayAudioCue::MenuSelect;
+
+    /// Wave D Lane WD-6 [`PlayAudioCue`] variants (Menu/UI SFX, weapon dry-fire, reload phases, and expanded
+    /// Wood/Ice/Water footstep surfaces) added beyond [`Self::ALL`] and [`Self::ALL_CH2`].
+    pub const ALL_WD6: &'static [PlayAudioCue] = &[
+        PlayAudioCue::MenuHover,
+        PlayAudioCue::MenuSelect,
+        PlayAudioCue::MenuBack,
+        PlayAudioCue::MenuError,
+        PlayAudioCue::WeaponDryFire,
+        PlayAudioCue::ReloadMagOut,
+        PlayAudioCue::ReloadMagIn,
+        PlayAudioCue::ReloadBoltRack,
+        PlayAudioCue::FootstepWood,
+        PlayAudioCue::FootstepIce,
+        PlayAudioCue::FootstepWater,
+    ];
+
+    /// Returns `true` if this cue is a menu / UI feedback cue (`MenuHover`, `MenuSelect`, `MenuBack`, `MenuError`,
+    /// `UiClick`, `PauseOpen`, `PauseClose`, `Vendor*`, `Inventory*`, `FastTravelOpen`).
+    pub const fn is_ui_menu(self) -> bool {
+        matches!(
+            self,
+            PlayAudioCue::MenuHover
+                | PlayAudioCue::MenuSelect
+                | PlayAudioCue::MenuBack
+                | PlayAudioCue::MenuError
+                | PlayAudioCue::UiClick
+                | PlayAudioCue::PauseOpen
+                | PlayAudioCue::PauseClose
+                | PlayAudioCue::VendorOpen
+                | PlayAudioCue::VendorBuy
+                | PlayAudioCue::VendorSell
+                | PlayAudioCue::VendorDenied
+                | PlayAudioCue::VendorClose
+                | PlayAudioCue::InventoryOpen
+                | PlayAudioCue::InventoryClose
+                | PlayAudioCue::InventoryEquip
+                | PlayAudioCue::InventoryDrop
+                | PlayAudioCue::FastTravelOpen
+        )
+    }
+
+    /// Returns `true` if this cue is a surface footstep cue (`Footstep*`).
+    pub const fn is_footstep(self) -> bool {
+        matches!(
+            self,
+            PlayAudioCue::Footstep
+                | PlayAudioCue::FootstepSnow
+                | PlayAudioCue::FootstepIce
+                | PlayAudioCue::FootstepMetal
+                | PlayAudioCue::FootstepDirt
+                | PlayAudioCue::FootstepWood
+                | PlayAudioCue::FootstepWater
+        )
+    }
 
     /// Returns `true` if this cue is a Sanctuary NPC voice bark cue (`NpcVoice*`).
     pub const fn is_npc_voice(self) -> bool {
@@ -464,6 +536,17 @@ impl PlayAudioCue {
             PlayAudioCue::NpcVoiceLilith => "npc_voice_lilith",
             PlayAudioCue::ScopeZoomIn => "scope_zoom_in",
             PlayAudioCue::ScopeZoomOut => "scope_zoom_out",
+            PlayAudioCue::MenuHover => "menu_hover",
+            PlayAudioCue::MenuSelect => "menu_select",
+            PlayAudioCue::MenuBack => "menu_back",
+            PlayAudioCue::MenuError => "menu_error",
+            PlayAudioCue::WeaponDryFire => "weapon_dry_fire",
+            PlayAudioCue::ReloadMagOut => "reload_mag_out",
+            PlayAudioCue::ReloadMagIn => "reload_mag_in",
+            PlayAudioCue::ReloadBoltRack => "reload_bolt_rack",
+            PlayAudioCue::FootstepWood => "footstep_wood",
+            PlayAudioCue::FootstepIce => "footstep_ice",
+            PlayAudioCue::FootstepWater => "footstep_water",
         }
     }
 }
@@ -860,6 +943,66 @@ pub const fn cue_candidates(cue: PlayAudioCue) -> &'static [&'static str] {
             "Ak_Play_Fol_Player_Zoom_Out",
             "Ak_Play_UI_Generic_InGame_Movement",
         ],
+        // WD-6 UX/menu, weapon feel, reload-phase, and surface footstep cues (primary Wwise UI/weapon patterns +
+        // bank-verified fallbacks; exact BL2 dry-fire/hover bindings remain UNVERIFIED against running game).
+        PlayAudioCue::MenuHover => &[
+            "Ak_Play_UI_Generic_InGame_Movement",
+            "Ak_Play_UI_Generic_Movement",
+            "Ak_Play_UI_BackMenu_Movement",
+            "Ak_Play_UI_Volume_Tick",
+        ],
+        PlayAudioCue::MenuSelect => &[
+            "Ak_Play_UI_Generic_InGame_Select",
+            "Ak_Play_UI_Generic_Confirm",
+            "Ak_Play_UI_BackMenu_Select",
+        ],
+        PlayAudioCue::MenuBack => &[
+            "Ak_Play_UI_Generic_Back",
+            "Ak_Play_UI_Generic_InGame_Close",
+            "Ak_Play_UI_BackMenu_Close_Main",
+        ],
+        PlayAudioCue::MenuError => &[
+            "Ak_Play_Obj_Button_Fail",
+            "Ak_Play_UI_Vending_No_Money",
+            "Ak_Play_UI_Fast_Travel_Invalid_Location",
+            "Ak_Play_UI_Generic_Error",
+        ],
+        PlayAudioCue::WeaponDryFire => &[
+            "Ak_Play_Wep_Dry_Fire",
+            "Ak_Play_Wep_Generic_Dry_Fire",
+            "Ak_Play_Wep_Pistol_Dry_Fire",
+            "Ak_Play_Wep_DryFire",
+            "Ak_Play_Obj_Button_Fail",
+            "Ak_Play_UI_Generic_InGame_Movement",
+        ],
+        PlayAudioCue::ReloadMagOut => &[
+            "Ak_Play_Wep_Pistol_Maliwan_Clip_Out",
+            "Ak_Play_Wep_SMG_Dahl_Reload_Eject",
+            "Ak_Play_Wep_Rifle_Dahl_Reload_Clip_Out",
+        ],
+        PlayAudioCue::ReloadMagIn => &[
+            "Ak_Play_Wep_Pistol_Maliwan_Clip_In",
+            "Ak_Play_Wep_SMG_Dahl_Reload_Insert",
+            "Ak_Play_Wep_Rifle_Dahl_Reload_Clip_In",
+        ],
+        PlayAudioCue::ReloadBoltRack => &[
+            "Ak_Play_Wep_Sniper_Jakobs_Reload_Bolt_Back",
+            "Ak_Play_Wep_Sniper_Vladof_Reload_Bolt",
+            "Ak_Play_Wep_Shotgun_Jakobs_Reload_Open",
+            "Ak_Play_Fol_Player_Weapon_Up",
+        ],
+        PlayAudioCue::FootstepWood => &[
+            "Ak_Play_Fs_Walk",
+            "Ak_Play_Fs_Run",
+        ],
+        PlayAudioCue::FootstepIce => &[
+            "Ak_Play_Fs_Walk",
+            "Ak_Play_Fs_Run",
+        ],
+        PlayAudioCue::FootstepWater => &[
+            "Ak_Play_Fs_Walk",
+            "Ak_Play_Fs_Run",
+        ],
     }
 }
 
@@ -946,6 +1089,18 @@ pub const fn cue_default_gain(cue: PlayAudioCue) -> f32 {
         PlayAudioCue::NpcVoiceLilith => 0.60,
         PlayAudioCue::ScopeZoomIn => 0.36,
         PlayAudioCue::ScopeZoomOut => 0.34,
+        // WD-6 menu/UI, weapon dry-fire, reload phase, and surface footstep stand-in gains (UNVERIFIED).
+        PlayAudioCue::MenuHover => 0.30,
+        PlayAudioCue::MenuSelect => 0.40,
+        PlayAudioCue::MenuBack => 0.38,
+        PlayAudioCue::MenuError => 0.45,
+        PlayAudioCue::WeaponDryFire => 0.38,
+        PlayAudioCue::ReloadMagOut => 0.44,
+        PlayAudioCue::ReloadMagIn => 0.48,
+        PlayAudioCue::ReloadBoltRack => 0.45,
+        PlayAudioCue::FootstepWood => 0.24,
+        PlayAudioCue::FootstepIce => 0.24,
+        PlayAudioCue::FootstepWater => 0.26,
     }
 }
 
@@ -961,8 +1116,11 @@ pub const fn cue_switches(cue: PlayAudioCue) -> &'static [u32] {
             &[SWITCH_FIRST_PERSON, SWITCH_PM_CONCRETE]
         }
         PlayAudioCue::FootstepSnow => &[SWITCH_FIRST_PERSON, SWITCH_PM_SNOW],
+        PlayAudioCue::FootstepIce => &[SWITCH_FIRST_PERSON, SWITCH_PM_ICE],
         PlayAudioCue::FootstepMetal => &[SWITCH_FIRST_PERSON, SWITCH_PM_METAL_SOLID],
         PlayAudioCue::FootstepDirt => &[SWITCH_FIRST_PERSON, SWITCH_PM_DIRT],
+        PlayAudioCue::FootstepWood => &[SWITCH_FIRST_PERSON, SWITCH_PM_WOOD],
+        PlayAudioCue::FootstepWater => &[SWITCH_FIRST_PERSON, SWITCH_PM_WATER],
         // Zone music, map ambience, and NPC voice lines are not FirstPerson player foley (UNVERIFIED until confirmed in Wwise banks).
         PlayAudioCue::MenumapMusic
         | PlayAudioCue::SanctuaryMusic
@@ -987,8 +1145,11 @@ pub const fn surface_movement_switches(surface: FootstepSurface) -> &'static [u3
     match surface {
         FootstepSurface::Concrete => &[SWITCH_FIRST_PERSON, SWITCH_PM_CONCRETE],
         FootstepSurface::Snow => &[SWITCH_FIRST_PERSON, SWITCH_PM_SNOW],
+        FootstepSurface::Ice => &[SWITCH_FIRST_PERSON, SWITCH_PM_ICE],
         FootstepSurface::Metal => &[SWITCH_FIRST_PERSON, SWITCH_PM_METAL_SOLID],
         FootstepSurface::Dirt => &[SWITCH_FIRST_PERSON, SWITCH_PM_DIRT],
+        FootstepSurface::Wood => &[SWITCH_FIRST_PERSON, SWITCH_PM_WOOD],
+        FootstepSurface::Water => &[SWITCH_FIRST_PERSON, SWITCH_PM_WATER],
     }
 }
 
@@ -1533,6 +1694,294 @@ pub const fn weapon_equip_candidates(family: WeaponFamily) -> &'static [&'static
     }
 }
 
+/// Discrete reload hand-animation phase for per-family / per-manufacturer reload audio selection
+/// (**UNVERIFIED** host mapping to hand-animation phases).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ReloadPhase {
+    /// Magazine / cylinder eject or break-open phase.
+    MagOut,
+    /// Fresh magazine / shell insertion phase.
+    MagIn,
+    /// Final bolt rack, slide release, pump, or latch-close phase.
+    BoltRack,
+}
+
+impl ReloadPhase {
+    /// Maps this reload phase to its generic [`PlayAudioCue`] variant.
+    pub const fn cue(self) -> PlayAudioCue {
+        match self {
+            Self::MagOut => PlayAudioCue::ReloadMagOut,
+            Self::MagIn => PlayAudioCue::ReloadMagIn,
+            Self::BoltRack => PlayAudioCue::ReloadBoltRack,
+        }
+    }
+
+    /// Concise diagnostic label for this reload phase.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::MagOut => "mag_out",
+            Self::MagIn => "mag_in",
+            Self::BoltRack => "bolt_rack",
+        }
+    }
+}
+
+/// Ordered BL2 Wwise reload bolt-rack / slide / pump / latch-close `AkEvent` candidates for `(family, manufacturer)`
+/// (**UNVERIFIED** primary bolt/slide patterns backed by bank-verified weapon-handling fallbacks).
+pub const fn weapon_reload_bolt_rack_candidates(
+    family: WeaponFamily,
+    manufacturer: WeaponManufacturerAudio,
+) -> &'static [&'static str] {
+    use WeaponManufacturerAudio as M;
+    match family {
+        WeaponFamily::Pistol => match manufacturer {
+            M::Jakobs => &[
+                "Ak_Play_Wep_Pistol_Jakobs_Cyl_Close",
+                "Ak_Play_Wep_Pistol_Jakobs_Cyl_Spin",
+                "Ak_Play_Obj_Pickup_Equip_Pistol",
+                "Ak_Play_Fol_Player_Weapon_Up",
+            ],
+            M::Torgue => &[
+                "Ak_Play_Wep_Pistol_Torgue_Cyl_Close",
+                "Ak_Play_Obj_Pickup_Equip_Pistol",
+                "Ak_Play_Fol_Player_Weapon_Up",
+            ],
+            M::Maliwan => &[
+                "Ak_Play_Wep_Pistol_Maliwan_Slide",
+                "Ak_Play_Obj_Pickup_Equip_Pistol",
+                "Ak_Play_Fol_Player_Weapon_Up",
+            ],
+            M::Vladof => &[
+                "Ak_Play_Wep_Pistol_Vladof_Slide",
+                "Ak_Play_Obj_Pickup_Equip_Pistol",
+                "Ak_Play_Fol_Player_Weapon_Up",
+            ],
+            M::Hyperion => &[
+                "Ak_Play_Wep_Pistol_Hyperion_Slide",
+                "Ak_Play_Obj_Pickup_Equip_Pistol",
+                "Ak_Play_Fol_Player_Weapon_Up",
+            ],
+            M::Dahl => &[
+                "Ak_Play_Wep_Pistol_Dahl_Slide",
+                "Ak_Play_Obj_Pickup_Equip_Pistol",
+                "Ak_Play_Fol_Player_Weapon_Up",
+            ],
+            M::Bandit => &[
+                "Ak_Play_Wep_Pistol_BT_Slide",
+                "Ak_Play_Obj_Pickup_Equip_Pistol",
+                "Ak_Play_Fol_Player_Weapon_Up",
+            ],
+            M::Tediore => &[
+                "Ak_Play_Wep_Shotgun_Tediore_Reload",
+                "Ak_Play_Obj_Pickup_Equip_Pistol",
+            ],
+            M::Unknown => &["Ak_Play_Obj_Pickup_Equip_Pistol", "Ak_Play_Fol_Player_Weapon_Up"],
+        },
+        WeaponFamily::Smg => match manufacturer {
+            M::Dahl => &[
+                "Ak_Play_Wep_SMG_Dahl_Reload_Bolt",
+                "Ak_Play_Wep_SMG_Dahl_Reload_Cock",
+                "Ak_Play_Obj_Pickup_Equip_SMG",
+                "Ak_Play_Fol_Player_Weapon_Up",
+            ],
+            M::Maliwan => &[
+                "Ak_Play_Wep_SMG_Maliwan_Reload_Close",
+                "Ak_Play_Wep_SMG_Maliwan_Reload_Bolt",
+                "Ak_Play_Obj_Pickup_Equip_SMG",
+                "Ak_Play_Fol_Player_Weapon_Up",
+            ],
+            M::Hyperion => &[
+                "Ak_Play_Wep_SMG_Hyperion_Reload_Bolt",
+                "Ak_Play_Obj_Pickup_Equip_SMG",
+                "Ak_Play_Fol_Player_Weapon_Up",
+            ],
+            M::Bandit => &[
+                "Ak_Play_Wep_SMG_BT_Reload_Bolt",
+                "Ak_Play_Obj_Pickup_Equip_SMG",
+                "Ak_Play_Fol_Player_Weapon_Up",
+            ],
+            M::Tediore => &[
+                "Ak_Play_Wep_Rifle_Tediore_Reload",
+                "Ak_Play_Obj_Pickup_Equip_SMG",
+            ],
+            _ => &["Ak_Play_Obj_Pickup_Equip_SMG", "Ak_Play_Fol_Player_Weapon_Up"],
+        },
+        WeaponFamily::AssaultRifle => match manufacturer {
+            M::Dahl => &[
+                "Ak_Play_Wep_Rifle_Dahl_Reload_Bolt",
+                "Ak_Play_Wep_Rifle_Dahl_Reload_Cock",
+                "Ak_Play_Obj_Pickup_Equip_Rifle",
+                "Ak_Play_Fol_Player_Weapon_Up",
+            ],
+            M::Vladof => &[
+                "Ak_Play_Wep_Rifle_Vladof_Reload_Bolt",
+                "Ak_Play_Wep_Rifle_Vladof_Reload_Cock",
+                "Ak_Play_Obj_Pickup_Equip_Rifle",
+                "Ak_Play_Fol_Player_Weapon_Up",
+            ],
+            M::Jakobs => &[
+                "Ak_Play_Wep_Rifle_Jakobs_Reload_Bolt",
+                "Ak_Play_Wep_Rifle_Jakobs_Reload_Cock",
+                "Ak_Play_Obj_Pickup_Equip_Rifle",
+                "Ak_Play_Fol_Player_Weapon_Up",
+            ],
+            M::Torgue => &[
+                "Ak_Play_Wep_Rifle_Torgue_Reload_Bolt",
+                "Ak_Play_Wep_Rifle_Torgue_Reload_Cock",
+                "Ak_Play_Obj_Pickup_Equip_Rifle",
+                "Ak_Play_Fol_Player_Weapon_Up",
+            ],
+            M::Bandit => &[
+                "Ak_Play_Wep_Rifle_BT_Reload_Bolt",
+                "Ak_Play_Obj_Pickup_Equip_Rifle",
+                "Ak_Play_Fol_Player_Weapon_Up",
+            ],
+            M::Tediore => &[
+                "Ak_Play_Wep_Rifle_Tediore_Reload",
+                "Ak_Play_Obj_Pickup_Equip_Rifle",
+            ],
+            _ => &["Ak_Play_Obj_Pickup_Equip_Rifle", "Ak_Play_Fol_Player_Weapon_Up"],
+        },
+        WeaponFamily::Shotgun => match manufacturer {
+            M::Jakobs => &[
+                "Ak_Play_Wep_Shotgun_Jakobs_Reload_Close",
+                "Ak_Play_Wep_Shotgun_Jakobs_Reload_Open",
+                "Ak_Play_Obj_Pickup_Equip_Shotgun",
+            ],
+            M::Hyperion => &[
+                "Ak_Play_Wep_Shotgun_Hyperion_Reload_Pump",
+                "Ak_Play_Wep_Shotgun_Hyperion_Reload_Close",
+                "Ak_Play_Obj_Pickup_Equip_Shotgun",
+            ],
+            M::Torgue => &[
+                "Ak_Play_Wep_Shotgun_Torgue_Reload_Pump",
+                "Ak_Play_Wep_Shotgun_Torgue_Reload_Close",
+                "Ak_Play_Obj_Pickup_Equip_Shotgun",
+            ],
+            M::Bandit => &[
+                "Ak_Play_Wep_Shotgun_BT_Reload_End",
+                "Ak_Play_Wep_Shotgun_BT_Reload_Start",
+                "Ak_Play_Obj_Pickup_Equip_Shotgun",
+            ],
+            M::Tediore => &[
+                "Ak_Play_Wep_Shotgun_Tediore_Reload",
+                "Ak_Play_Obj_Pickup_Equip_Shotgun",
+            ],
+            _ => &[
+                "Ak_Play_Wep_Shotgun_Jakobs_Reload_Open",
+                "Ak_Play_Obj_Pickup_Equip_Shotgun",
+            ],
+        },
+        WeaponFamily::SniperRifle => match manufacturer {
+            M::Jakobs => &[
+                "Ak_Play_Wep_Sniper_Jakobs_Reload_Bolt_Forward",
+                "Ak_Play_Wep_Sniper_Jakobs_Reload_Bolt_Back",
+                "Ak_Play_Wep_Sniper_Vladof_Reload_Bolt",
+            ],
+            M::Vladof => &[
+                "Ak_Play_Wep_Sniper_Vladof_Reload_Bolt",
+                "Ak_Play_Wep_Sniper_Jakobs_Reload_Bolt_Back",
+            ],
+            M::Dahl => &[
+                "Ak_Play_Wep_Sniper_Dahl_Reload_Bolt",
+                "Ak_Play_Wep_Sniper_Vladof_Reload_Bolt",
+                "Ak_Play_Wep_Sniper_Dahl_Reload_Insert",
+            ],
+            M::Maliwan => &[
+                "Ak_Play_Wep_Sniper_Maliwan_Reload_Close",
+                "Ak_Play_Wep_Sniper_Maliwan_Reload_Open",
+                "Ak_Play_Wep_Sniper_Reload_Maliwan_Insert",
+            ],
+            M::Hyperion => &[
+                "Ak_Play_Wep_Sniper_Hyperion_Reload_Bolt",
+                "Ak_Play_Wep_Sniper_Hyperion_Reload_Insert",
+                "Ak_Play_Wep_Sniper_Vladof_Reload_Bolt",
+            ],
+            _ => &[
+                "Ak_Play_Wep_Sniper_Jakobs_Reload_Bolt_Back",
+                "Ak_Play_Wep_Sniper_Vladof_Reload_Bolt",
+            ],
+        },
+        WeaponFamily::Launcher => match manufacturer {
+            M::Bandit => &[
+                "Ak_Play_Wep_Rocket_Launcher_BT_Reload_End",
+                "Ak_Play_Obj_Pickup_Equip_RL",
+            ],
+            M::Maliwan => &[
+                "Ak_Play_Wep_Rocket_Launcher_Maliwan_Reload_Spin",
+                "Ak_Play_Obj_Pickup_Equip_RL",
+            ],
+            M::Torgue => &[
+                "Ak_Play_Wep_Rocket_Launcher_Torgue_Reload_End",
+                "Ak_Play_Obj_Pickup_Equip_RL",
+            ],
+            M::Vladof => &[
+                "Ak_Play_Wep_Rocket_Launcher_Vladof_Reload_End",
+                "Ak_Play_Obj_Pickup_Equip_RL",
+            ],
+            M::Tediore => &[
+                "Ak_Play_Wep_Rocket_Launcher_Tediore_Reload",
+                "Ak_Play_Obj_Pickup_Equip_RL",
+            ],
+            _ => &[
+                "Ak_Play_Wep_Rocket_Launcher_BT_Reload_End",
+                "Ak_Play_Obj_Pickup_Equip_RL",
+            ],
+        },
+    }
+}
+
+/// Ordered Wwise reload-phase `AkEvent` candidates for `(family, manufacturer, phase)` so reload audio matches
+/// hand-animation phases (`MagOut`, `MagIn`, `BoltRack`; `BoltRack` primaries remain **UNVERIFIED**).
+pub const fn weapon_reload_phase_candidates(
+    family: WeaponFamily,
+    manufacturer: WeaponManufacturerAudio,
+    phase: ReloadPhase,
+) -> &'static [&'static str] {
+    match phase {
+        ReloadPhase::MagOut => weapon_reload_clip_out_candidates(family, manufacturer),
+        ReloadPhase::MagIn => weapon_reload_clip_in_candidates(family, manufacturer),
+        ReloadPhase::BoltRack => weapon_reload_bolt_rack_candidates(family, manufacturer),
+    }
+}
+
+/// Ordered dry-fire (empty magazine click) Wwise `AkEvent` candidates for `family` (**UNVERIFIED** primary names
+/// with bank-verified crisp mechanical fallbacks).
+pub const fn weapon_dry_fire_candidates(family: WeaponFamily) -> &'static [&'static str] {
+    match family {
+        WeaponFamily::Pistol => &[
+            "Ak_Play_Wep_Pistol_Dry_Fire",
+            "Ak_Play_Wep_Dry_Fire",
+            "Ak_Play_Obj_Button_Fail",
+        ],
+        WeaponFamily::Smg => &[
+            "Ak_Play_Wep_SMG_Dry_Fire",
+            "Ak_Play_Wep_Dry_Fire",
+            "Ak_Play_Obj_Button_Fail",
+        ],
+        WeaponFamily::AssaultRifle => &[
+            "Ak_Play_Wep_Rifle_Dry_Fire",
+            "Ak_Play_Wep_Dry_Fire",
+            "Ak_Play_Obj_Button_Fail",
+        ],
+        WeaponFamily::Shotgun => &[
+            "Ak_Play_Wep_Shotgun_Dry_Fire",
+            "Ak_Play_Wep_Dry_Fire",
+            "Ak_Play_Obj_Button_Fail",
+        ],
+        WeaponFamily::SniperRifle => &[
+            "Ak_Play_Wep_Sniper_Dry_Fire",
+            "Ak_Play_Wep_Dry_Fire",
+            "Ak_Play_Obj_Button_Fail",
+        ],
+        WeaponFamily::Launcher => &[
+            "Ak_Play_Wep_Rocket_Launcher_Dry_Fire",
+            "Ak_Play_Wep_Dry_Fire",
+            "Ak_Play_Obj_Button_Fail",
+        ],
+    }
+}
+
 /// Core frequent cues prewarmed at bridge startup `(cue, max_clips_per_event)`.
 ///
 /// Starter weapon shots (5 sources each) are warmed in full so the very first trigger hits the decoded clip cache
@@ -1548,6 +1997,7 @@ pub const CORE_PREWARM_CUES: &[(PlayAudioCue, usize)] = &[
     (PlayAudioCue::WeaponEquip, 1),
     (PlayAudioCue::Footstep, 6),
     (PlayAudioCue::FootstepSnow, 6),
+    (PlayAudioCue::FootstepWood, 4),
     (PlayAudioCue::Jump, 6),
     (PlayAudioCue::Land, 6),
     (PlayAudioCue::DoorOpen, 1),
@@ -1558,6 +2008,13 @@ pub const CORE_PREWARM_CUES: &[(PlayAudioCue, usize)] = &[
     (PlayAudioCue::PickupHealth, 1),
     (PlayAudioCue::PickupWeapon, 1),
     (PlayAudioCue::UiClick, 1),
+    (PlayAudioCue::MenuHover, 1),
+    (PlayAudioCue::MenuSelect, 1),
+    (PlayAudioCue::MenuBack, 1),
+    (PlayAudioCue::MenuError, 1),
+    (PlayAudioCue::WeaponDryFire, 1),
+    (PlayAudioCue::ScopeZoomIn, 1),
+    (PlayAudioCue::ScopeZoomOut, 1),
     (PlayAudioCue::InventoryOpen, 1),
     (PlayAudioCue::InventoryClose, 1),
     (PlayAudioCue::LevelUp, 1),
@@ -2192,6 +2649,7 @@ pub struct PlayAudioBridge {
     last_pause_open: bool,
     last_exp_level: Option<i32>,
     footstep_surface: FootstepSurface,
+    map_default_footstep_surface: FootstepSurface,
     zone_music: ZoneMusicController,
     zone_music_loop_track: ZoneMusicTrack,
     npc_voice: NpcVoiceDirector,
@@ -2246,6 +2704,7 @@ impl PlayAudioBridge {
             last_pause_open: false,
             last_exp_level: None,
             footstep_surface: footstep_surface_for_map(map_name),
+            map_default_footstep_surface: footstep_surface_for_map(map_name),
             zone_music: ZoneMusicController::new(),
             zone_music_loop_track: ZoneMusicTrack::None,
             npc_voice: NpcVoiceDirector::new(),
@@ -2617,7 +3076,7 @@ impl PlayAudioBridge {
             return;
         };
 
-        let scaled_gain = cue_default_gain(cue) * self.zone_music.crossfade_gain();
+        let scaled_gain = cue_default_gain(cue) * self.zone_music.crossfade_gain() * self.engine.music_volume();
         if self.zone_music_loop_track != active {
             let _ = self.engine.stop_loop(ZONE_MUSIC_LOOP_TAG);
             self.zone_music_loop_track = active;
@@ -2886,6 +3345,124 @@ impl PlayAudioBridge {
         self.trigger_candidates_with_fallback(primary, PlayAudioCue::WeaponEquip, gain)
     }
 
+    /// Triggers an empty-magazine dry-fire click tailored to `family`, falling back to [`PlayAudioCue::WeaponDryFire`].
+    pub fn trigger_weapon_dry_fire(&mut self, family: WeaponFamily) -> bool {
+        let gain = cue_default_gain(PlayAudioCue::WeaponDryFire);
+        let primary = weapon_dry_fire_candidates(family);
+        self.trigger_candidates_with_fallback(primary, PlayAudioCue::WeaponDryFire, gain)
+    }
+
+    /// Triggers a per-family/per-manufacturer reload hand-animation phase (`MagOut`, `MagIn`, or `BoltRack`),
+    /// falling back cleanly to the corresponding generic [`PlayAudioCue`] variant (`ReloadMagOut`, `ReloadMagIn`,
+    /// `ReloadBoltRack`).
+    pub fn trigger_weapon_reload_phase(&mut self, profile: WeaponAudioProfile, phase: ReloadPhase) -> bool {
+        let fallback = phase.cue();
+        let gain = cue_default_gain(fallback);
+        let primary = weapon_reload_phase_candidates(profile.family, profile.manufacturer, phase);
+        self.trigger_candidates_with_fallback(primary, fallback, gain)
+    }
+
+    /// Triggers scope zoom-in (`true`) or scope zoom-out (`false`) audio feedback.
+    pub fn trigger_scope_zoom(&mut self, zooming_in: bool) -> bool {
+        if zooming_in {
+            self.trigger(PlayAudioCue::ScopeZoomIn)
+        } else {
+            self.trigger(PlayAudioCue::ScopeZoomOut)
+        }
+    }
+
+    /// Updates the 3D spatial listener pose (`pos`, `forward`, `right` in Unreal Units, `Z`-up) on both this bridge
+    /// and its underlying [`AudioEngine`]. Non-finite inputs are ignored safely.
+    pub fn set_listener_pose(&mut self, pos: [f32; 3], forward: [f32; 3], right: [f32; 3]) {
+        self.engine.set_listener_pose(pos, forward, right);
+        self.last_listener = Some(self.engine.listener_pose());
+    }
+
+    /// Plays `cue` spatialized at 3D `world_pos` relative to the engine's stored listener pose using equal-power
+    /// stereo panning and smooth inverse-quadratic rolloff (**UNVERIFIED**), preserving async decode compatibility.
+    pub fn play_cue_3d(
+        &mut self,
+        cue: PlayAudioCue,
+        world_pos: [f32; 3],
+        max_dist_uu: f32,
+        gain: f32,
+    ) -> bool {
+        if !max_dist_uu.is_finite() || max_dist_uu <= 0.0 || !world_pos.iter().all(|c| c.is_finite()) {
+            return false;
+        }
+        let listener = self.engine.listener_pose();
+        let inner_radius_uu = DEFAULT_SPATIAL_INNER_RADIUS_UU.min(max_dist_uu * 0.25);
+        let mix = compute_spatial_3d(
+            &listener,
+            [f64::from(world_pos[0]), f64::from(world_pos[1]), f64::from(world_pos[2])],
+            inner_radius_uu,
+            max_dist_uu,
+            gain,
+        );
+        if !mix.is_audible() {
+            return false;
+        }
+        let switches = cue_switches_for_surface(cue, self.footstep_surface);
+        if let Some(&cached) = self.resolved_cues.get(&cue)
+            && self
+                .engine
+                .play_event_stereo_gains_with_switches(cached, switches, mix.left_gain, mix.right_gain)
+        {
+            self.last_triggered_event = Some(cached);
+            self.total_triggered = self.total_triggered.saturating_add(1);
+            return true;
+        }
+        for &candidate in cue_candidates(cue) {
+            if self
+                .engine
+                .play_event_stereo_gains_with_switches(candidate, switches, mix.left_gain, mix.right_gain)
+            {
+                self.resolved_cues.insert(cue, candidate);
+                self.last_triggered_event = Some(candidate);
+                self.total_triggered = self.total_triggered.saturating_add(1);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Convenience wrapper for [`Self::play_cue_3d`] using [`cue_default_gain`].
+    pub fn trigger_cue_3d(&mut self, cue: PlayAudioCue, world_pos: [f32; 3], max_dist_uu: f32) -> bool {
+        self.play_cue_3d(cue, world_pos, max_dist_uu, cue_default_gain(cue))
+    }
+
+    /// Assigns the dual-slot ambient/exploration and combat music tracks on [`AudioEngine`] without restarting
+    /// unchanged tracks (**UNVERIFIED** dual-slot equal-power music layer).
+    pub fn set_dual_slot_music_tracks(&mut self, ambient: ZoneMusicTrack, combat_cue: PlayAudioCue) {
+        if let Some(amb_cue) = ambient.cue() {
+            let _ = self.engine.set_ambient_music_cue(amb_cue);
+        } else {
+            let _ = self.engine.stop_ambient_music();
+        }
+        let _ = self.engine.set_combat_music_cue(combat_cue);
+    }
+
+    /// Sets the dual-slot combat music crossfade target (`true` -> `1.0` combat, `false` -> `0.0` ambient; **UNVERIFIED**).
+    pub fn set_combat_music_active(&mut self, active: bool) {
+        self.engine.set_combat_music_active(active);
+    }
+
+    /// Sets an explicit dual-slot combat music blend target in `[0.0, 1.0]` (**UNVERIFIED**).
+    pub fn set_combat_music_target(&mut self, target_0_to_1: f32) {
+        self.engine.set_combat_music_target(target_0_to_1);
+    }
+
+    /// Sets the user music volume multiplier (`0.0..=1.0`) for both dual-slot music layers and [`ZoneMusicController`].
+    pub fn set_music_volume(&mut self, volume: f32) {
+        self.engine.set_music_volume(volume);
+        self.sync_zone_music_mixer();
+    }
+
+    /// Advances the dual-slot ambient <-> combat equal-power crossfade by `dt_sec`, returning `(ambient_gain, combat_gain)`.
+    pub fn tick_music_crossfade(&mut self, dt_sec: f32) -> (f32, f32) {
+        self.engine.tick_music_crossfade(dt_sec)
+    }
+
     fn trigger_candidates_with_fallback(
         &mut self,
         candidates: &'static [&'static str],
@@ -3065,7 +3642,7 @@ impl PlayAudioBridge {
             self.last_exp_level = Some(cur_level);
         }
 
-        // 11. Cache listener pose from snapshot view and advance smooth zone music crossfade (UNVERIFIED).
+        // 11. Cache listener pose from snapshot view and advance smooth music crossfades (UNVERIFIED).
         if let Some(view) = snap.view
             && view.eye.iter().all(|c| c.is_finite())
         {
@@ -3075,13 +3652,16 @@ impl PlayAudioBridge {
             let sin_p = sin_f64(pitch_rad);
             let cos_y = cos_f64(yaw_rad);
             let sin_y = sin_f64(yaw_rad);
-            self.last_listener = Some(SpatialAudioListener {
+            let listener = SpatialAudioListener {
                 eye: [f64::from(view.eye[0]), f64::from(view.eye[1]), f64::from(view.eye[2])],
                 forward: [cos_y * cos_p, sin_y * cos_p, sin_p],
                 right: [-sin_y, cos_y, 0.0],
-            });
+            };
+            self.last_listener = Some(listener);
+            self.engine.set_listener(listener);
         }
         self.update_zone_music(dt);
+        let _ = self.engine.tick_music_crossfade(dt);
 
         self.last_frame_cues.len()
     }
@@ -3301,9 +3881,28 @@ impl PlayAudioBridge {
         &self.engine
     }
 
-    /// Default footstep surface inferred from this bridge's map name (**UNVERIFIED** host stand-in).
+    /// Active footstep surface (initialized from map name, dynamically overridable per floor material; **UNVERIFIED**).
     pub fn footstep_surface(&self) -> FootstepSurface {
         self.footstep_surface
+    }
+
+    /// Overrides the active runtime footstep surface (e.g. `FootstepSurface::Wood` on Sanctuary / Liar's Berg bridges).
+    pub fn set_footstep_surface(&mut self, surface: FootstepSurface) {
+        self.footstep_surface = surface;
+    }
+
+    /// Classifies `material_or_mesh_name` via [`try_classify_footstep_surface`], falling back to the map's default
+    /// footstep surface when unrecognized, and updates the active runtime footstep surface.
+    pub fn set_footstep_surface_from_material(&mut self, material_or_mesh_name: &str) -> FootstepSurface {
+        let surface = try_classify_footstep_surface(material_or_mesh_name)
+            .unwrap_or(self.map_default_footstep_surface);
+        self.footstep_surface = surface;
+        surface
+    }
+
+    /// Resets the active runtime footstep surface back to the map's default inferred from `map_name`.
+    pub fn reset_footstep_surface_to_map_default(&mut self) {
+        self.footstep_surface = self.map_default_footstep_surface;
     }
 
     /// Mutable access to the underlying [`AudioEngine`] (for master gain control or custom event triggers).

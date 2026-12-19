@@ -2463,3 +2463,314 @@ fn real_install_verifies_p3_audio_menumap_combat_snow_sprint_reload_and_phaseloc
     }
     eprintln!("P3-AUDIO REAL BL2 VERIFICATION: ALL CHECKS PASSED");
 }
+
+#[test]
+fn wd6_compute_spatial_3d_equal_power_pan_distance_rolloff_and_nan_safety() {
+    // 1. Equal-power pan law invariance across [-1.0, 1.0]: left^2 + right^2 == 1.0.
+    for i in -10..=10 {
+        let pan = (i as f32) * 0.1;
+        let (l, r) = equal_power_pan_gains(pan);
+        let power = l * l + r * r;
+        assert!(
+            (power - 1.0).abs() < 1e-5,
+            "equal-power pan energy invariant violated at pan={pan:?}: L={l:?} R={r:?} L^2+R^2={power:?}"
+        );
+    }
+    assert_eq!(equal_power_pan_gains(-1.0), (1.0, 0.0));
+    assert_eq!(equal_power_pan_gains(1.0), (0.0, 1.0));
+    let (cl, cr) = equal_power_pan_gains(0.0);
+    assert!((cl - cr).abs() < 1e-6);
+    assert_eq!(equal_power_pan_gains(f32::NAN), (cl, cr));
+
+    let listener = SpatialAudioListener {
+        eye: [0.0, 0.0, 100.0],
+        forward: [1.0, 0.0, 0.0],
+        right: [0.0, 1.0, 0.0],
+    };
+
+    // 2. Left vs Center vs Right vs Behind listener inside inner radius (full attenuation = 1.0).
+    let front = compute_spatial_3d(&listener, [150.0, 0.0, 100.0], 250.0, 2_000.0, 0.8);
+    assert!((front.attenuation - 1.0).abs() < 1e-6);
+    assert!(front.pan.abs() < 1e-6);
+    assert!((front.left_gain - front.right_gain).abs() < 1e-6);
+    assert!(((front.left_gain * front.left_gain + front.right_gain * front.right_gain) - 0.64).abs() < 1e-5);
+
+    let behind = compute_spatial_3d(&listener, [-150.0, 0.0, 100.0], 250.0, 2_000.0, 0.8);
+    assert!((behind.attenuation - 1.0).abs() < 1e-6);
+    assert!(behind.pan.abs() < 1e-6);
+    assert!((behind.left_gain - behind.right_gain).abs() < 1e-6);
+
+    let right = compute_spatial_3d(&listener, [0.0, 150.0, 100.0], 250.0, 2_000.0, 0.8);
+    assert!((right.attenuation - 1.0).abs() < 1e-6);
+    assert!((right.pan - 1.0).abs() < 1e-6);
+    assert_eq!(right.left_gain, 0.0);
+    assert!((right.right_gain - 0.8).abs() < 1e-5);
+
+    let left = compute_spatial_3d(&listener, [0.0, -150.0, 100.0], 250.0, 2_000.0, 0.8);
+    assert!((left.attenuation - 1.0).abs() < 1e-6);
+    assert!((left.pan + 1.0).abs() < 1e-6);
+    assert!((left.left_gain - 0.8).abs() < 1e-5);
+    assert_eq!(left.right_gain, 0.0);
+
+    // 45-degree front-right preserves exact equal-power acoustic energy.
+    let diag = compute_spatial_3d(&listener, [100.0, 100.0, 100.0], 250.0, 2_000.0, 0.8);
+    let expected_pan = (1.0 / ow_core::num::sqrt_f64(2.0)) as f32;
+    assert!((diag.pan - expected_pan).abs() < 1e-4);
+    assert!(diag.right_gain > diag.left_gain && diag.left_gain > 0.0);
+    assert!(((diag.left_gain * diag.left_gain + diag.right_gain * diag.right_gain) - 0.64).abs() < 1e-5);
+
+    // Coincident source -> full attenuation, centered pan.
+    let zero = compute_spatial_3d(&listener, listener.eye, 250.0, 2_000.0, 0.8);
+    assert!((zero.attenuation - 1.0).abs() < 1e-6);
+    assert_eq!(zero.pan, 0.0);
+    assert!((zero.left_gain - zero.right_gain).abs() < 1e-6);
+
+    // 3. Distance rolloff monotonicity: near = full, strictly decreasing to 0.0 at/beyond max_dist_uu.
+    let inner = compute_spatial_3d(&listener, [250.0, 0.0, 100.0], 250.0, 2_000.0, 1.0);
+    assert!((inner.attenuation - 1.0).abs() < 1e-6);
+    let mut prev_atten = inner.attenuation;
+    for dist in [350.0, 550.0, 800.0, 1_100.0, 1_450.0, 1_800.0, 1_950.0] {
+        let sample = compute_spatial_3d(&listener, [dist, 0.0, 100.0], 250.0, 2_000.0, 1.0);
+        assert!(
+            sample.attenuation < prev_atten && sample.attenuation > 0.0,
+            "rolloff must decrease monotonically at dist={dist:?}: prev={prev_atten:?} cur={:?}",
+            sample.attenuation
+        );
+        prev_atten = sample.attenuation;
+    }
+    let at_max = compute_spatial_3d(&listener, [2_000.0, 0.0, 100.0], 250.0, 2_000.0, 1.0);
+    let beyond = compute_spatial_3d(&listener, [4_500.0, 300.0, 100.0], 250.0, 2_000.0, 1.0);
+    assert_eq!(at_max, SpatialMixGains::SILENT);
+    assert!(!at_max.is_audible());
+    assert_eq!(beyond, SpatialMixGains::SILENT);
+    assert!(!beyond.is_audible());
+
+    // 4. NaN / Inf / degenerate-axis safety.
+    let zero_right = SpatialAudioListener { right: [0.0, 0.0, 0.0], ..listener };
+    let zr = compute_spatial_3d(&zero_right, [0.0, 150.0, 100.0], 250.0, 2_000.0, 0.8);
+    assert_eq!(zr.pan, 0.0);
+    assert!((zr.left_gain - zr.right_gain).abs() < 1e-6);
+
+    let nan_listener = SpatialAudioListener { eye: [f64::NAN, 0.0, 0.0], ..listener };
+    assert_eq!(compute_spatial_3d(&nan_listener, [50.0, 0.0, 0.0], 250.0, 2_000.0, 1.0), SpatialMixGains::SILENT);
+    assert_eq!(compute_spatial_3d(&listener, [f64::INFINITY, 0.0, 0.0], 250.0, 2_000.0, 1.0), SpatialMixGains::SILENT);
+    assert_eq!(compute_spatial_3d(&listener, [50.0, 0.0, 0.0], f32::NAN, 2_000.0, 1.0), SpatialMixGains::SILENT);
+    assert_eq!(compute_spatial_3d(&listener, [50.0, 0.0, 0.0], 250.0, f32::INFINITY, 1.0), SpatialMixGains::SILENT);
+    assert_eq!(compute_spatial_3d(&listener, [50.0, 0.0, 0.0], 250.0, 0.0, 1.0), SpatialMixGains::SILENT);
+    assert_eq!(compute_spatial_3d(&listener, [50.0, 0.0, 0.0], 250.0, 2_000.0, f32::NAN), SpatialMixGains::SILENT);
+    assert_eq!(compute_spatial_3d(&listener, [50.0, 0.0, 0.0], 250.0, 2_000.0, -0.5), SpatialMixGains::SILENT);
+}
+
+#[test]
+fn wd6_audio_engine_set_listener_pose_and_play_cue_3d_sync_and_async() {
+    let dir = std::env::temp_dir().join(format!("ow-host-wd6-spatial-3d-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    // Mono +0.5 PCM16 clip mapped to Play_Imp_Bullets (PlayAudioCue::EnemyHit primary candidate).
+    let pck = build_p3_synth_pck(&[("Play_Imp_Bullets", &[16_384, 16_384, 16_384, 16_384])]);
+    fs::write(dir.join("Audio_Banks.pck"), &pck).unwrap();
+
+    // 1. Synchronous headless engine: listener pose validation + left/right/center/behind/attenuation checks.
+    let mut engine = AudioEngine::new_headless(Some(&dir), 48_000);
+    engine.set_listener_pose([0.0, 0.0, 100.0], [2.0, 0.0, 0.0], [0.0, 3.0, 0.0]);
+    assert_eq!(engine.listener_pose().forward, [1.0, 0.0, 0.0]);
+    assert_eq!(engine.listener_pose().right, [0.0, 1.0, 0.0]);
+    // NaN pose update must be ignored without corrupting the valid pose.
+    engine.set_listener_pose([f32::NAN, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+    assert_eq!(engine.listener_pose().eye, [0.0, 0.0, 100.0]);
+
+    // Hard right -> pure right channel output (L == 0, R == 0.5); 8 floats drains all 4 stereo frames.
+    assert!(engine.play_cue_3d(cues::PlayAudioCue::EnemyHit, [0.0, 150.0, 100.0], 2_000.0, 1.0));
+    let mut right_buf = [0.0f32; 8];
+    engine.mixer().lock().unwrap().mix_into_stereo(&mut right_buf);
+    assert!(right_buf[0].abs() < 1e-5 && (right_buf[1] - 0.5).abs() < 1e-3, "right 3D: L={:?} R={:?}", right_buf[0], right_buf[1]);
+    assert_eq!(engine.active_voice_count(), 0);
+
+    // Hard left -> pure left channel output (L == 0.5, R == 0).
+    assert!(engine.play_cue_3d(cues::PlayAudioCue::EnemyHit, [0.0, -150.0, 100.0], 2_000.0, 1.0));
+    let mut left_buf = [0.0f32; 8];
+    engine.mixer().lock().unwrap().mix_into_stereo(&mut left_buf);
+    assert!((left_buf[0] - 0.5).abs() < 1e-3 && left_buf[1].abs() < 1e-5, "left 3D: L={:?} R={:?}", left_buf[0], left_buf[1]);
+    assert_eq!(engine.active_voice_count(), 0);
+
+    // Directly behind -> equal center stereo (L == R > 0).
+    assert!(engine.play_cue_3d(cues::PlayAudioCue::EnemyHit, [-150.0, 0.0, 100.0], 2_000.0, 1.0));
+    let mut behind_buf = [0.0f32; 8];
+    engine.mixer().lock().unwrap().mix_into_stereo(&mut behind_buf);
+    assert!(
+        (behind_buf[0] - behind_buf[1]).abs() < 1e-5 && behind_buf[0] > 0.3,
+        "behind 3D must center-pan: L={:?} R={:?}",
+        behind_buf[0],
+        behind_buf[1]
+    );
+    assert_eq!(engine.active_voice_count(), 0);
+
+    // Mid-distance source is strictly quieter than near source; beyond max_dist_uu returns false.
+    assert!(engine.play_cue_3d(cues::PlayAudioCue::EnemyHit, [1_000.0, 0.0, 100.0], 2_000.0, 1.0));
+    let mut mid_buf = [0.0f32; 8];
+    engine.mixer().lock().unwrap().mix_into_stereo(&mut mid_buf);
+    assert!(mid_buf[0] > 0.02 && mid_buf[0] < behind_buf[0]);
+    assert_eq!(engine.active_voice_count(), 0);
+    assert!(!engine.play_cue_3d(cues::PlayAudioCue::EnemyHit, [2_500.0, 0.0, 100.0], 2_000.0, 1.0));
+    assert!(!engine.play_cue_3d(cues::PlayAudioCue::EnemyHit, [f32::NAN, 0.0, 100.0], 2_000.0, 1.0));
+
+    // 2. Async decode compatibility: cache miss enqueues decode and plays with preserved 3D stereo gains on drain.
+    let mut async_engine = AudioEngine::new_headless(Some(&dir), 48_000).with_async_decode(true);
+    async_engine.set_listener_pose([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+
+    // Out-of-range enemy must NOT enqueue any background decode job.
+    assert!(!async_engine.play_cue_3d(cues::PlayAudioCue::EnemyHit, [5_000.0, 0.0, 0.0], 2_000.0, 1.0));
+    assert_eq!(async_engine.pending_async_decode_count(), 0);
+
+    // In-range enemy on the right enqueues async decode and plays right-panned once drained.
+    assert!(async_engine.play_cue_3d(cues::PlayAudioCue::EnemyHit, [0.0, 150.0, 0.0], 2_000.0, 1.0));
+    assert_eq!(async_engine.pending_async_decode_count(), 1);
+    assert_eq!(async_engine.drain_async_decodes(), 1);
+    let mut async_buf = [0.0f32; 8];
+    async_engine.mixer().lock().unwrap().mix_into_stereo(&mut async_buf);
+    assert!(
+        async_buf[0].abs() < 1e-5 && (async_buf[1] - 0.5).abs() < 1e-3,
+        "async 3D playback must preserve equal-power stereo gains: L={:?} R={:?}",
+        async_buf[0],
+        async_buf[1]
+    );
+    assert_eq!(async_engine.active_voice_count(), 0);
+
+    // 3. PlayAudioBridge::set_listener_pose + play_cue_3d round-trip.
+    let mut bridge = cues::PlayAudioBridge::new_headless(Some(&dir), 48_000, "Glacial_P");
+    bridge.set_listener_pose([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+    assert!(bridge.trigger_cue_3d(cues::PlayAudioCue::EnemyHit, [0.0, -150.0, 0.0], 2_000.0));
+    let mut br_buf = [0.0f32; 8];
+    bridge.engine().mixer().lock().unwrap().mix_into_stereo(&mut br_buf);
+    assert!(br_buf[0] > 0.1 && br_buf[1].abs() < 1e-5);
+    assert_eq!(bridge.engine().active_voice_count(), 0);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wd6_dual_slot_music_crossfade_equal_power_and_volume_scaling() {
+    // 1. Equal-power crossfade energy invariance across 0.0..=1.0: amb^2 + combat^2 == 1.0.
+    for i in 0..=20 {
+        let w = (i as f32) / 20.0;
+        let (amb, com) = equal_power_crossfade_gains(w);
+        let energy = amb * amb + com * com;
+        assert!(
+            (energy - 1.0).abs() < 1e-5,
+            "equal-power invariant violated at w={w:?}: amb={amb:?} com={com:?} energy={energy:?}"
+        );
+    }
+    assert_eq!(equal_power_crossfade_gains(0.0), (1.0, 0.0));
+    assert_eq!(equal_power_crossfade_gains(1.0), (0.0, 1.0));
+    assert_eq!(equal_power_crossfade_gains(f32::NAN), (1.0, 0.0));
+
+    // 2. Headless without archives: 100% panic-free, deterministic 0.0 -> 1.0 -> 0.0 ramp over 2.0 s.
+    let mut no_store = AudioEngine::new_headless(None, 48_000);
+    assert!(!no_store.set_ambient_music_event("Ak_Play_Music_Act1_Sanctuary", 1.0));
+    assert!(!no_store.set_combat_music_event("Ak_Play_Mus_Slaughter_Bandit_126", 1.0));
+    assert_eq!(no_store.music_slot_gains(), (1.0, 0.0));
+    assert_eq!(no_store.music_state().crossfade_sec(), DEFAULT_MUSIC_CROSSFADE_SEC);
+
+    no_store.set_combat_music_active(true);
+    let mut prev_blend = 0.0f32;
+    for step in 1..=20 {
+        let (amb, com) = no_store.tick_music_crossfade(0.1);
+        let blend = no_store.music_state().combat_blend();
+        assert!(blend > prev_blend || step == 20, "blend must increase monotonically at step {step}");
+        prev_blend = blend;
+        let energy = amb * amb + com * com;
+        assert!(
+            (energy - 1.0).abs() < 1e-5,
+            "energy must stay ~1.0 at step {step}: amb={amb:?} com={com:?} energy={energy:?}"
+        );
+        if step == 10 {
+            assert!((amb - com).abs() < 1e-4, "midpoint gains must match: amb={amb:?} com={com:?}");
+        }
+    }
+    assert_eq!(no_store.music_slot_gains(), (0.0, 1.0));
+
+    // Smooth return 1.0 -> 0.0 over 2.0 s.
+    no_store.set_combat_music_active(false);
+    for _ in 0..20 {
+        let (amb, com) = no_store.tick_music_crossfade(0.1);
+        assert!((amb * amb + com * com - 1.0).abs() < 1e-5);
+    }
+    assert_eq!(no_store.music_slot_gains(), (1.0, 0.0));
+
+    // Partial target + NaN/negative dt safety.
+    no_store.set_combat_music_target(0.5);
+    no_store.set_combat_music_target(f32::NAN); // ignored
+    assert!((no_store.music_state().combat_target() - 0.5).abs() < 1e-6);
+    for bad_dt in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0, 0.0] {
+        let _ = no_store.tick_music_crossfade(bad_dt);
+        assert!(no_store.music_state().combat_blend().is_finite());
+    }
+    let (mid_amb, mid_com) = no_store.tick_music_crossfade(1.0);
+    assert!((no_store.music_state().combat_blend() - 0.5).abs() < 1e-5);
+    assert!((mid_amb - mid_com).abs() < 1e-5);
+
+    // 3. Synthetic .pck end-to-end mixer output + volume multiplier scaling + async decode compatibility.
+    let dir = std::env::temp_dir().join(format!("ow-host-wd6-dual-music-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    // Ambient = constant +0.5, Combat = constant -0.5 -> equal-power midpoint cancels cleanly to 0.0!
+    let pck = build_p3_synth_pck(&[
+        ("Play_Music_Act1_Sanctuary", &[16_384, 16_384, 16_384, 16_384]),
+        ("Play_Mus_Slaughter_Bandit_126", &[-16_384, -16_384, -16_384, -16_384]),
+    ]);
+    fs::write(dir.join("Audio_Banks.pck"), &pck).unwrap();
+
+    let mut engine = AudioEngine::new_headless(Some(&dir), 48_000).with_async_decode(true);
+    assert!(engine.set_ambient_music_event("Ak_Play_Music_Act1_Sanctuary", 1.0));
+    assert!(engine.set_combat_music_event("Ak_Play_Mus_Slaughter_Bandit_126", 1.0));
+    assert_eq!(engine.drain_async_decodes(), 2);
+    assert_eq!(engine.mixer().lock().unwrap().loop_voice_count(), 2);
+
+    // Re-assigning the same track must not duplicate or restart the slot.
+    assert!(engine.set_ambient_music_event("Ak_Play_Music_Act1_Sanctuary", 1.0));
+    assert_eq!(engine.mixer().lock().unwrap().loop_voice_count(), 2);
+
+    // At blend = 0.0, music_volume = 1.0 -> pure ambient (+0.5).
+    let mut buf = [0.0f32; 4];
+    engine.mixer().lock().unwrap().mix_into_stereo(&mut buf);
+    assert!((buf[0] - 0.5).abs() < 1e-3, "expected pure ambient +0.5, got {:?}", buf[0]);
+
+    // Scale music_volume to 0.5 -> ambient halves to +0.25, and energy scales to 0.25.
+    engine.set_music_volume(0.5);
+    assert_eq!(engine.music_volume(), 0.5);
+    let (v_amb, v_com) = engine.music_slot_gains();
+    assert!((v_amb * v_amb + v_com * v_com - 0.25).abs() < 1e-5);
+    engine.mixer().lock().unwrap().mix_into_stereo(&mut buf);
+    assert!((buf[0] - 0.25).abs() < 1e-3, "expected 0.5x scaled ambient +0.25, got {:?}", buf[0]);
+
+    // Restore music_volume = 1.0, crossfade halfway (1.0 s of 2.0 s) -> +0.5*sqrt(0.5) - 0.5*sqrt(0.5) == 0.0!
+    engine.set_music_volume(1.0);
+    engine.set_combat_music_active(true);
+    let (h_amb, h_com) = engine.tick_music_crossfade(1.0);
+    assert!((h_amb - h_com).abs() < 1e-5);
+    engine.mixer().lock().unwrap().mix_into_stereo(&mut buf);
+    assert!(
+        buf[0].abs() < 1e-3,
+        "midpoint equal-power mix of +0.5 and -0.5 must cancel near 0.0, got {:?}",
+        buf[0]
+    );
+
+    // Finish crossfade to combat (another 1.0 s) -> pure combat (-0.5).
+    let _ = engine.tick_music_crossfade(1.0);
+    engine.mixer().lock().unwrap().mix_into_stereo(&mut buf);
+    assert!((buf[0] + 0.5).abs() < 1e-3, "expected pure combat -0.5, got {:?}", buf[0]);
+
+    // Muting music_volume (0.0 or NaN) silences output immediately.
+    engine.set_music_volume(0.0);
+    engine.mixer().lock().unwrap().mix_into_stereo(&mut buf);
+    assert_eq!(buf[0], 0.0);
+    engine.set_music_volume(f32::NAN);
+    assert_eq!(engine.music_volume(), 0.0);
+
+    engine.stop_dual_slot_music();
+    assert_eq!(engine.mixer().lock().unwrap().loop_voice_count(), 0);
+
+    let _ = fs::remove_dir_all(&dir);
+}
