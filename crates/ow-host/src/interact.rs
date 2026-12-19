@@ -70,6 +70,7 @@ use ow_vm::error::VmError;
 use ow_world::pools::{Counters, after_counted_writes};
 
 use crate::frame::{direction_to_rotator, normalize_axis, rotator_axes};
+use crate::loadout::WeaponFamily;
 use crate::movement::collide::{CollisionWorld, Shape};
 use crate::movement::geom::{V3, add, dot, is_finite, normalize, scale, sub};
 use crate::play;
@@ -4932,6 +4933,1309 @@ impl InteractPromptArbiter {
             hud_frame_hint: winner.cand.kind.hud_frame_hint(),
         })
     }
+
+    /// Zero-allocation variant of [`Self::select`] operating over lightweight `Copy`
+    /// [`InteractTargetCandidate`] entries (Lane W4-8; **UNVERIFIED** host stand-in).
+    ///
+    /// Updates stored hysteresis focus (`active_id` / `active_kind`) identically to [`Self::select`]
+    /// without allocating any `Vec` or `String` on the hot path.
+    pub fn select_target_copy(
+        &mut self,
+        eye: [f32; 3],
+        forward: [f32; 3],
+        candidates: &[InteractTargetCandidate],
+    ) -> Option<InteractTargetPick> {
+        let pick = pick_best_interact_target(eye, forward, candidates, &self.config, self.active_id);
+        match pick {
+            Some(w) => {
+                self.active_id = Some(w.scored.id);
+                self.active_kind = Some(w.scored.kind);
+                Some(w)
+            }
+            None => {
+                self.reset();
+                None
+            }
+        }
+    }
+
+    /// Zero-allocation [`AimPose`] wrapper around [`Self::select_target_copy`] (Lane W4-8; **UNVERIFIED**).
+    pub fn select_target_from_aim_pose_copy(
+        &mut self,
+        pose: AimPose,
+        candidates: &[InteractTargetCandidate],
+    ) -> Option<InteractTargetPick> {
+        if pose.validate().is_err() {
+            self.reset();
+            return None;
+        }
+        let fwd = pose.forward();
+        self.select_target_copy(
+            [pose.eye[0] as f32, pose.eye[1] as f32, pose.eye[2] as f32],
+            [fwd[0] as f32, fwd[1] as f32, fwd[2] as f32],
+            candidates,
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Lane W4-8: Hold-[E] Auto-Pickup Vacuum, Hold-[E] Direct Equip, Overlap Disambiguation & Zero-Alloc Focus Cache
+//
+// AI-assisted (Antigravity / Gemini 4 Neon).
+//
+// **UNVERIFIED host stand-in scope (AGENTS.md rules 4 & 7):**
+// - Tap/hold thresholds (`TAP_INTERACT_MAX_SEC = 0.25 s`, `HOLD_VACUUM_THRESHOLD_SEC = 0.28 s`),
+//   hold-`[E]` consumable vacuum radius (`VACUUM_PICKUP_RADIUS_UU = 380.0 uu`), health-full tolerance
+//   (`VACUUM_HEALTH_FULL_EPSILON = 0.5`), and overlapping-target scoring weights (`ray_tightness`,
+//   actionability, perched-tray, and equippable-gear biases) are clean-room host gameplay feel stand-ins
+//   and remain **UNVERIFIED** in the running `Borderlands2.exe`.
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Maximum `[E]` press duration (seconds) classified as a quick tap (`< 0.25 s`) to pick up the aimed
+/// item or open/use the aimed container/interactable (**UNVERIFIED** host stand-in).
+pub const TAP_INTERACT_MAX_SEC: f32 = 0.25;
+
+/// Minimum `[E]` hold duration (seconds) (`>= 0.28 s`) required to trigger hold-`[E]` consumable loot
+/// vacuum or hold-`[E]` direct weapon/gear equip (**UNVERIFIED** host stand-in).
+pub const HOLD_VACUUM_THRESHOLD_SEC: f32 = 0.28;
+
+/// Hold-`[E]` consumable loot vacuum radius in Unreal units (**UNVERIFIED** host stand-in).
+pub const VACUUM_PICKUP_RADIUS_UU: f32 = 380.0;
+
+/// Minimum missing HP required before a health vial is considered eligible for hold-`[E]` vacuum
+/// (matches `PlayWorld` walk-over auto-pickup guard; **UNVERIFIED** host stand-in).
+pub const VACUUM_HEALTH_FULL_EPSILON: f32 = 0.5;
+
+/// Ceiling (seconds) clamping runaway tracked `[E]` hold time (**UNVERIFIED** host safety bound).
+const HOLD_INTERACT_MAX_TRACKED_SEC: f64 = 3600.0;
+
+/// Floating-point comparison tolerance (seconds) preventing accumulated `f32` frame steps such as
+/// `28 * 0.01_f32` from missing [`HOLD_VACUUM_THRESHOLD_SEC`] by `1e-7` (**UNVERIFIED**).
+const HOLD_DURATION_EPSILON_SEC: f64 = 1e-6;
+
+/// Default weight applied to perpendicular ray-tightness alignment in [`score_interact_candidate`]
+/// (**UNVERIFIED** host stand-in).
+pub const DEFAULT_INTERACT_RAY_TIGHTNESS_WEIGHT: f32 = 0.30;
+
+/// Score bonus awarded to [`InteractActionability::High`] candidates in [`score_interact_candidate`]
+/// (**UNVERIFIED** host stand-in).
+pub const INTERACT_ACTIONABILITY_HIGH_BONUS: f32 = 0.10;
+
+/// Score penalty applied to [`InteractActionability::Low`] candidates in [`score_interact_candidate`]
+/// (**UNVERIFIED** host stand-in).
+pub const INTERACT_ACTIONABILITY_LOW_PENALTY: f32 = 0.08;
+
+/// Priority bonus awarded to loot perched inside an open container tray so it cleanly beats
+/// overlapping container/door geometry (**UNVERIFIED** host stand-in).
+pub const INTERACT_PERCHED_LOOT_BONUS: f32 = 0.08;
+
+/// Small tie-break bonus awarded to equippable weapons/gear over co-located consumables (which can
+/// be auto-vacuumed via hold-`[E]`; **UNVERIFIED** host stand-in).
+pub const INTERACT_EQUIPPABLE_GEAR_BONUS: f32 = 0.025;
+
+/// Maps a [`WeaponFamily`] to its canonical 6-pool index matching `PlayWorld::ammo_reserves`
+/// (`[Pistol, Smg, AssaultRifle, Shotgun, SniperRifle, Launcher]`).
+pub const fn weapon_family_pool_index(family: WeaponFamily) -> usize {
+    match family {
+        WeaponFamily::Pistol => 0,
+        WeaponFamily::Smg => 1,
+        WeaponFamily::AssaultRifle => 2,
+        WeaponFamily::Shotgun => 3,
+        WeaponFamily::SniperRifle => 4,
+        WeaponFamily::Launcher => 5,
+    }
+}
+
+/// Category of the currently aimed interactable fed to [`HoldInteractTracker::update`]
+/// (**UNVERIFIED** host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HoldAimedTarget {
+    /// No actionable interactable currently under the player's crosshair.
+    None,
+    /// Aimed directly at a ground or perched weapon pickup.
+    GroundWeapon { id: u64 },
+    /// Aimed directly at a ground or perched equippable gear item (shield, grenade mod, class mod, relic).
+    GroundGear { id: u64 },
+    /// Aimed directly at a consumable pickup (ammo, cash, Eridium, health vial, grenade pickup).
+    Consumable { id: u64 },
+    /// Aimed directly at a closed loot container (chest, crate, locker, safe, pile, etc.).
+    ClosedContainer { id: u64 },
+    /// Aimed directly at another world interactable (door, NPC, vendor, switch, station, revive).
+    InteractiveObject { id: u64 },
+}
+
+/// Action emitted by [`HoldInteractTracker::update`] for the current frame (**UNVERIFIED** host stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum HoldInteractOutcome {
+    /// No tap or hold action triggered this frame.
+    None,
+    /// Quick tap (`< 0.25 s`) on an aimed pickup: pick up into inventory/pools normally.
+    PickUp { target_id: u64 },
+    /// Hold-`[E]` (`>= 0.28 s`) on an aimed ground/perched weapon or gear: equip directly into active slot.
+    EquipDirectly { target_id: u64 },
+    /// Quick tap (`< 0.25 s`) on an aimed closed loot container: open the container.
+    OpenContainer { target_id: u64 },
+    /// Quick tap (`< 0.25 s`) on an aimed non-container interactive object (door, NPC, vendor, switch).
+    Interact { target_id: u64 },
+    /// Hold-`[E]` (`>= 0.28 s`) while not equipping aimed gear: vacuum eligible nearby consumables within `radius_uu`.
+    VacuumConsumables { radius_uu: f32 },
+}
+
+/// Timing and radius tuning for [`HoldInteractTracker`] (**UNVERIFIED** host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HoldInteractConfig {
+    /// Maximum press duration (seconds) treated as a quick tap (`< tap_max_sec`; default `0.25 s`).
+    pub tap_max_sec: f32,
+    /// Minimum hold duration (seconds) triggering vacuum or direct equip (`>= hold_threshold_sec`; default `0.28 s`).
+    pub hold_threshold_sec: f32,
+    /// Vacuum collection radius in uu (default [`VACUUM_PICKUP_RADIUS_UU`] = `380.0`).
+    pub vacuum_radius_uu: f32,
+}
+
+impl Default for HoldInteractConfig {
+    fn default() -> Self {
+        Self {
+            tap_max_sec: TAP_INTERACT_MAX_SEC,
+            hold_threshold_sec: HOLD_VACUUM_THRESHOLD_SEC,
+            vacuum_radius_uu: VACUUM_PICKUP_RADIUS_UU,
+        }
+    }
+}
+
+impl HoldInteractConfig {
+    /// Replaces non-finite or inverted timing/radius parameters with safe finite defaults.
+    pub fn sanitize(&self) -> Self {
+        let def = Self::default();
+        let tap_max_sec = if self.tap_max_sec.is_finite() && self.tap_max_sec > 0.0 {
+            self.tap_max_sec.clamp(0.05, 2.0)
+        } else {
+            def.tap_max_sec
+        };
+        let hold_threshold_sec = if self.hold_threshold_sec.is_finite()
+            && self.hold_threshold_sec >= tap_max_sec
+        {
+            self.hold_threshold_sec.clamp(tap_max_sec, 5.0)
+        } else {
+            def.hold_threshold_sec.max(tap_max_sec)
+        };
+        let vacuum_radius_uu = if self.vacuum_radius_uu.is_finite() && self.vacuum_radius_uu > 0.0 {
+            self.vacuum_radius_uu.clamp(16.0, 2000.0)
+        } else {
+            def.vacuum_radius_uu
+        };
+        Self {
+            tap_max_sec,
+            hold_threshold_sec,
+            vacuum_radius_uu,
+        }
+    }
+}
+
+/// Stateful per-frame `[E]` press/hold tracker implementing BL2-style quick-tap pickup/open,
+/// hold-`[E]` (`>= 0.28 s`) consumable loot vacuum, and hold-`[E]` direct weapon/gear equip
+/// (Lane W4-8; **UNVERIFIED** host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HoldInteractTracker {
+    config: HoldInteractConfig,
+    is_down: bool,
+    held_sec: f64,
+    hold_fired: bool,
+}
+
+impl Default for HoldInteractTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HoldInteractTracker {
+    /// Creates a new tracker with default [`HoldInteractConfig`] (**UNVERIFIED**).
+    pub fn new() -> Self {
+        Self::with_config(HoldInteractConfig::default())
+    }
+
+    /// Creates a new tracker with sanitized custom [`HoldInteractConfig`] (**UNVERIFIED**).
+    pub fn with_config(config: HoldInteractConfig) -> Self {
+        Self {
+            config: config.sanitize(),
+            is_down: false,
+            held_sec: 0.0,
+            hold_fired: false,
+        }
+    }
+
+    /// Current sanitized hold/tap configuration.
+    pub const fn config(&self) -> HoldInteractConfig {
+        self.config
+    }
+
+    /// Clears any in-progress `[E]` hold state (call on modal menu open, FFYL entry, vehicle entry, or map change).
+    pub fn reset(&mut self) {
+        self.is_down = false;
+        self.held_sec = 0.0;
+        self.hold_fired = false;
+    }
+
+    /// True while `[E]` is currently tracked as held down.
+    pub const fn is_down(&self) -> bool {
+        self.is_down
+    }
+
+    /// Elapsed `[E]` hold duration in seconds (`0.0` when released).
+    pub fn held_sec(&self) -> f32 {
+        self.held_sec as f32
+    }
+
+    /// True once the current `[E]` press has already fired its hold action (vacuum or direct equip).
+    pub const fn hold_fired(&self) -> bool {
+        self.hold_fired
+    }
+
+    /// Normalized `[E]` hold progress in `0.0..=1.0` toward [`HoldInteractConfig::hold_threshold_sec`]
+    /// (for driving HUD hold-ring fills; **UNVERIFIED**).
+    pub fn hold_progress(&self) -> f32 {
+        if !self.is_down {
+            return 0.0;
+        }
+        let thresh = f64::from(self.config.hold_threshold_sec);
+        if !thresh.is_finite() || thresh <= 0.0 {
+            return 1.0;
+        }
+        (self.held_sec / thresh).clamp(0.0, 1.0) as f32
+    }
+
+    /// Returns `true` when the HUD should display a secondary `[Hold E] Equip` prompt alongside `[E] Pick Up`
+    /// (**UNVERIFIED** host stand-in).
+    pub const fn should_show_hold_equip_hint(aimed: HoldAimedTarget, backpack_non_empty: bool) -> bool {
+        match aimed {
+            HoldAimedTarget::GroundWeapon { .. } => true,
+            HoldAimedTarget::GroundGear { .. } => backpack_non_empty,
+            HoldAimedTarget::None
+            | HoldAimedTarget::Consumable { .. }
+            | HoldAimedTarget::ClosedContainer { .. }
+            | HoldAimedTarget::InteractiveObject { .. } => false,
+        }
+    }
+
+    /// Steps the `[E]` hold state machine by `dt_sec` seconds (zero allocation).
+    ///
+    /// - Releasing `[E]` after `< tap_max_sec` (`0.25 s`) emits [`HoldInteractOutcome::PickUp`],
+    ///   [`HoldInteractOutcome::OpenContainer`], or [`HoldInteractOutcome::Interact`] for `aimed`.
+    /// - Holding `[E]` for `>= hold_threshold_sec` (`0.28 s`) emits once per press:
+    ///   - [`HoldInteractOutcome::EquipDirectly`] when aiming at a [`HoldAimedTarget::GroundWeapon`]
+    ///     (always) or [`HoldAimedTarget::GroundGear`] (when `backpack_non_empty` or explicitly held),
+    ///   - [`HoldInteractOutcome::VacuumConsumables`] otherwise (for consumables, empty space, or
+    ///     non-gear targets).
+    /// - Releasing `[E]` in the narrow guard band `tap_max_sec <= held < hold_threshold_sec` cancels
+    ///   cleanly (`HoldInteractOutcome::None`).
+    /// - Non-finite or negative `dt_sec` is sanitized to `0.0`.
+    pub fn update(
+        &mut self,
+        dt_sec: f32,
+        interact_down: bool,
+        aimed: HoldAimedTarget,
+        backpack_non_empty: bool,
+    ) -> HoldInteractOutcome {
+        let dt = if dt_sec.is_finite() && dt_sec > 0.0 {
+            f64::from(dt_sec)
+        } else {
+            0.0
+        };
+
+        if interact_down {
+            if !self.is_down {
+                self.is_down = true;
+                self.held_sec = 0.0;
+                self.hold_fired = false;
+            }
+            self.held_sec = (self.held_sec + dt).min(HOLD_INTERACT_MAX_TRACKED_SEC);
+            if !self.hold_fired
+                && self.held_sec + HOLD_DURATION_EPSILON_SEC >= f64::from(self.config.hold_threshold_sec)
+            {
+                self.hold_fired = true;
+                return match aimed {
+                    HoldAimedTarget::GroundWeapon { id } | HoldAimedTarget::GroundGear { id } => {
+                        // Holding [E] directly on an aimed ground weapon or gear piece requests
+                        // direct equip/swap (both when backpack is non-empty and on explicit hold).
+                        let _ = backpack_non_empty;
+                        HoldInteractOutcome::EquipDirectly { target_id: id }
+                    }
+                    HoldAimedTarget::None
+                    | HoldAimedTarget::Consumable { .. }
+                    | HoldAimedTarget::ClosedContainer { .. }
+                    | HoldAimedTarget::InteractiveObject { .. } => {
+                        HoldInteractOutcome::VacuumConsumables {
+                            radius_uu: self.config.vacuum_radius_uu,
+                        }
+                    }
+                };
+            }
+            return HoldInteractOutcome::None;
+        }
+
+        // Key released (or remained up).
+        if !self.is_down {
+            return HoldInteractOutcome::None;
+        }
+        let was_fired = self.hold_fired;
+        let held = self.held_sec;
+        self.reset();
+
+        if was_fired || held + HOLD_DURATION_EPSILON_SEC >= f64::from(self.config.tap_max_sec) {
+            return HoldInteractOutcome::None;
+        }
+
+        match aimed {
+            HoldAimedTarget::GroundWeapon { id }
+            | HoldAimedTarget::GroundGear { id }
+            | HoldAimedTarget::Consumable { id } => HoldInteractOutcome::PickUp { target_id: id },
+            HoldAimedTarget::ClosedContainer { id } => {
+                HoldInteractOutcome::OpenContainer { target_id: id }
+            }
+            HoldAimedTarget::InteractiveObject { id } => {
+                HoldInteractOutcome::Interact { target_id: id }
+            }
+            HoldAimedTarget::None => HoldInteractOutcome::None,
+        }
+    }
+
+    /// Convenience zero-allocation step that pairs [`Self::update`] with [`VacuumLootCandidates::collect`]
+    /// so `play.rs` can resolve tap/hold-equip/hold-vacuum in one call (**UNVERIFIED** host stand-in).
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_with_vacuum<'a>(
+        &mut self,
+        dt_sec: f32,
+        interact_down: bool,
+        aimed: HoldAimedTarget,
+        backpack_non_empty: bool,
+        player_pos: [f32; 3],
+        pools: &VacuumPoolState,
+        items: &[VacuumLootItem],
+        vacuum: &'a mut VacuumLootCandidates,
+    ) -> (HoldInteractOutcome, &'a [u64]) {
+        let outcome = self.update(dt_sec, interact_down, aimed, backpack_non_empty);
+        if let HoldInteractOutcome::VacuumConsumables { radius_uu } = outcome {
+            let ids = vacuum.collect(player_pos, radius_uu, pools, items);
+            (outcome, ids)
+        } else {
+            vacuum.clear();
+            (outcome, &[])
+        }
+    }
+}
+
+/// Kind of loot item evaluated for hold-`[E]` consumable vacuuming (**UNVERIFIED** host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum VacuumLootKind {
+    /// Cash stack (always eligible for hold-`[E]` vacuum).
+    Cash { amount: u32 },
+    /// Eridium bar or container (eligible while `eridium < eridium_cap`).
+    Eridium { amount: u32 },
+    /// Weapon ammo box for `family` (eligible while `ammo_reserves[family] < ammo_caps[family]`).
+    Ammo { family: WeaponFamily, amount: i32 },
+    /// Grenade pickup (eligible while `grenade_count < grenade_max`).
+    Grenade { amount: u32 },
+    /// Health vial (eligible while `health + VACUUM_HEALTH_FULL_EPSILON < max_health`).
+    Health { amount: f32 },
+    /// Ground or perched weapon: NEVER auto-vacuumed by hold-`[E]`.
+    Weapon,
+    /// Ground or perched equippable gear (shield, grenade mod, class mod, relic): NEVER auto-vacuumed.
+    Gear,
+}
+
+/// Lightweight `Copy` descriptor of one world loot pickup passed into [`VacuumLootCandidates::collect`]
+/// (**UNVERIFIED** host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VacuumLootItem {
+    pub id: u64,
+    pub world_pos: [f32; 3],
+    pub kind: VacuumLootKind,
+    /// Set to `false` for unrevealed/gated items (e.g. inside a closed container) so vacuum skips them.
+    pub collectible: bool,
+}
+
+impl VacuumLootItem {
+    /// Constructs a collectible world loot item descriptor.
+    pub const fn new(id: u64, world_pos: [f32; 3], kind: VacuumLootKind) -> Self {
+        Self {
+            id,
+            world_pos,
+            kind,
+            collectible: true,
+        }
+    }
+
+    pub const fn with_collectible(mut self, collectible: bool) -> Self {
+        self.collectible = collectible;
+        self
+    }
+}
+
+/// Snapshot of player consumable pool capacities checked by [`VacuumLootCandidates::collect`] so
+/// already-full ammo, grenade, health, or Eridium pools are cleanly skipped (**UNVERIFIED** host stand-in).
+///
+/// Array ordering matches `PlayWorld::ammo_reserves` / `PlayWorld::ammo_caps`
+/// (`[Pistol, Smg, AssaultRifle, Shotgun, SniperRifle, Launcher]`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VacuumPoolState {
+    pub ammo_reserves: [i32; 6],
+    pub ammo_caps: [i32; 6],
+    pub grenade_count: u32,
+    pub grenade_max: u32,
+    pub health: f32,
+    pub max_health: f32,
+    pub eridium: u32,
+    pub eridium_cap: u32,
+}
+
+impl Default for VacuumPoolState {
+    fn default() -> Self {
+        Self {
+            ammo_reserves: [0; 6],
+            ammo_caps: [210, 360, 280, 80, 72, 12],
+            grenade_count: 0,
+            grenade_max: 3,
+            health: 100.0,
+            max_health: 100.0,
+            eridium: 0,
+            eridium_cap: 500,
+        }
+    }
+}
+
+impl VacuumPoolState {
+    /// True when the player's reserve for `family` is strictly below its cap.
+    pub const fn needs_ammo(&self, family: WeaponFamily) -> bool {
+        let idx = weapon_family_pool_index(family);
+        self.ammo_caps[idx] > 0 && self.ammo_reserves[idx] < self.ammo_caps[idx]
+    }
+
+    /// True when the player can carry additional grenades.
+    pub const fn needs_grenade(&self) -> bool {
+        self.grenade_count < self.grenade_max
+    }
+
+    /// True when the player's finite health is below `max_health - VACUUM_HEALTH_FULL_EPSILON`.
+    pub fn needs_health(&self) -> bool {
+        self.health.is_finite()
+            && self.max_health.is_finite()
+            && self.max_health > 0.0
+            && self.health + VACUUM_HEALTH_FULL_EPSILON < self.max_health
+    }
+
+    /// True when the player's Eridium count is strictly below `eridium_cap`.
+    pub const fn needs_eridium(&self) -> bool {
+        self.eridium < self.eridium_cap
+    }
+}
+
+/// Reusable zero-allocation collector for hold-`[E]` consumable loot vacuuming
+/// (Lane W4-8; **UNVERIFIED** host stand-in).
+///
+/// Evaluates all [`VacuumLootItem`] entries within `radius_uu` (default [`VACUUM_PICKUP_RADIUS_UU`] = `380.0` uu)
+/// in deterministic nearest-first order `(dist_sq ASC, id ASC)`, skipping:
+/// - weapons and equippable gear (`VacuumLootKind::Weapon`, `VacuumLootKind::Gear`),
+/// - non-collectible/gated items,
+/// - items with non-finite positions or invalid payloads,
+/// - consumables whose target ammo/grenade/health/Eridium pool is already full (including pools
+///   that become full mid-sweep as nearer boxes are accepted).
+#[derive(Debug, Clone, Default)]
+pub struct VacuumLootCandidates {
+    scratch: Vec<(f64, u64, usize)>,
+    selected_ids: Vec<u64>,
+    selected_indices: Vec<usize>,
+    max_vertical_delta_uu: Option<f32>,
+}
+
+impl VacuumLootCandidates {
+    /// Creates a new reusable vacuum collector with empty buffers.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a reusable vacuum collector pre-sized for `capacity` items (avoiding first-sweep allocs).
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            scratch: Vec::with_capacity(capacity),
+            selected_ids: Vec::with_capacity(capacity),
+            selected_indices: Vec::with_capacity(capacity),
+            max_vertical_delta_uu: None,
+        }
+    }
+
+    /// Optional vertical slab cap (uu) filtering out consumables far above/below the player's floor.
+    pub fn with_max_vertical_delta_uu(mut self, max_dz_uu: Option<f32>) -> Self {
+        self.max_vertical_delta_uu = max_dz_uu.filter(|v| v.is_finite() && *v > 0.0);
+        self
+    }
+
+    /// Clears results while retaining heap capacity for zero-allocation reuse.
+    pub fn clear(&mut self) {
+        self.scratch.clear();
+        self.selected_ids.clear();
+        self.selected_indices.clear();
+    }
+
+    /// Selected pickup IDs from the most recent [`Self::collect`] call (nearest-first deterministic order).
+    pub fn selected_ids(&self) -> &[u64] {
+        &self.selected_ids
+    }
+
+    /// Indices into the caller's `items` slice corresponding 1:1 with [`Self::selected_ids`].
+    pub fn selected_indices(&self) -> &[usize] {
+        &self.selected_indices
+    }
+
+    /// Collects eligible consumable pickups within [`VACUUM_PICKUP_RADIUS_UU`] (`380.0` uu).
+    pub fn collect_default_radius(
+        &mut self,
+        player_pos: [f32; 3],
+        pools: &VacuumPoolState,
+        items: &[VacuumLootItem],
+    ) -> &[u64] {
+        self.collect(player_pos, VACUUM_PICKUP_RADIUS_UU, pools, items)
+    }
+
+    /// Collects eligible consumable pickups within `radius_uu` of `player_pos`, respecting `pools`
+    /// and never selecting weapons/gear or corrupt NaN/Inf positions.
+    pub fn collect(
+        &mut self,
+        player_pos: [f32; 3],
+        radius_uu: f32,
+        pools: &VacuumPoolState,
+        items: &[VacuumLootItem],
+    ) -> &[u64] {
+        self.clear();
+        if !player_pos.iter().all(|c| c.is_finite())
+            || !radius_uu.is_finite()
+            || radius_uu <= 0.0
+        {
+            return &self.selected_ids;
+        }
+        let max_dist_sq = f64::from(radius_uu) * f64::from(radius_uu);
+        let max_dz = self.max_vertical_delta_uu.map(f64::from);
+
+        for (idx, item) in items.iter().enumerate() {
+            if !item.collectible || !item.world_pos.iter().all(|c| c.is_finite()) {
+                continue;
+            }
+            if matches!(item.kind, VacuumLootKind::Weapon | VacuumLootKind::Gear) {
+                continue;
+            }
+            let dx = f64::from(item.world_pos[0]) - f64::from(player_pos[0]);
+            let dy = f64::from(item.world_pos[1]) - f64::from(player_pos[1]);
+            let dz = f64::from(item.world_pos[2]) - f64::from(player_pos[2]);
+            if let Some(limit_dz) = max_dz
+                && dz.abs() > limit_dz
+            {
+                continue;
+            }
+            let dist_sq = dx * dx + dy * dy + dz * dz;
+            if !dist_sq.is_finite() || dist_sq > max_dist_sq {
+                continue;
+            }
+            self.scratch.push((dist_sq, item.id, idx));
+        }
+
+        // Deterministic nearest-first order: distance_sq ASC, then id ASC, then slice index ASC.
+        self.scratch.sort_by(|a, b| {
+            a.0.total_cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+
+        let mut sim = *pools;
+        for &(_, id, idx) in &self.scratch {
+            let item = items[idx];
+            let eligible = match item.kind {
+                VacuumLootKind::Cash { .. } => true,
+                VacuumLootKind::Eridium { amount } => {
+                    if sim.needs_eridium() {
+                        sim.eridium = sim.eridium.saturating_add(amount).min(sim.eridium_cap);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                VacuumLootKind::Ammo { family, amount } => {
+                    if amount >= 0 && sim.needs_ammo(family) {
+                        let pool_idx = weapon_family_pool_index(family);
+                        sim.ammo_reserves[pool_idx] = sim.ammo_reserves[pool_idx]
+                            .saturating_add(amount)
+                            .min(sim.ammo_caps[pool_idx]);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                VacuumLootKind::Grenade { amount } => {
+                    if sim.needs_grenade() {
+                        sim.grenade_count = sim
+                            .grenade_count
+                            .saturating_add(amount)
+                            .min(sim.grenade_max);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                VacuumLootKind::Health { amount } => {
+                    if amount.is_finite() && amount >= 0.0 && sim.needs_health() {
+                        sim.health = (sim.health + amount).min(sim.max_health);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                VacuumLootKind::Weapon | VacuumLootKind::Gear => false,
+            };
+            if eligible {
+                self.selected_ids.push(id);
+                self.selected_indices.push(idx);
+            }
+        }
+        &self.selected_ids
+    }
+}
+
+/// Actionability tier of a candidate world interactable (**UNVERIFIED** host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum InteractActionability {
+    /// Not currently actionable (already-opened/empty chest, disabled or hidden object). Strictly rejected.
+    Ineligible,
+    /// Low-urgency interactable (e.g. background door or secondary prop).
+    Low,
+    /// Normal actionable target (closed chest, vending machine, switch, door, ground consumable).
+    Normal,
+    /// High-priority actionable target (perched loot in an open chest, quest NPC, downed ally revive).
+    High,
+}
+
+/// Zero-allocation (`Copy`) world interactable candidate for [`score_interact_candidate`] and
+/// [`pick_best_interact_target`] (Lane W4-8; **UNVERIFIED** host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InteractTargetCandidate {
+    /// Caller-assigned stable identifier for deterministic tie-breaking and focus-change detection.
+    pub id: u64,
+    pub kind: InteractCandidateKind,
+    /// World-space anchor position in uu (`[x, y, z]`). Non-finite coordinates are strictly rejected.
+    pub world_pos: [f32; 3],
+    /// Vertical aim offset (uu) above `world_pos` (for example chest mid-height or NPC torso).
+    pub aim_height_offset_uu: f32,
+    /// Optional bounding radius (uu) extending surface reach and ray-tightness envelope.
+    pub interact_radius_uu: f32,
+    /// Optional per-candidate interaction reach override (uu); `None` uses category default.
+    pub max_range_uu: Option<f32>,
+    /// Optional per-candidate forward-cone cosine override; `None` uses category default.
+    pub min_cone_dot: Option<f32>,
+    /// Actionability tier; [`InteractActionability::Ineligible`] is strictly rejected.
+    pub actionability: InteractActionability,
+    /// `true` when this loot pickup sits perched inside an open container tray (**UNVERIFIED**).
+    pub perched_in_container: bool,
+    /// `true` when this pickup is an equippable ground/perched weapon or gear piece (**UNVERIFIED**).
+    pub is_equippable_gear: bool,
+    /// `true` when this candidate is an already-opened or opening container (hard-rejected so an
+    /// open/empty chest can NEVER steal `[E]` focus from loot inside its tray or adjacent props).
+    pub container_already_open: bool,
+}
+
+impl InteractTargetCandidate {
+    /// Constructs a normal actionable candidate with category defaults (zero allocation).
+    pub const fn new(id: u64, kind: InteractCandidateKind, world_pos: [f32; 3]) -> Self {
+        Self {
+            id,
+            kind,
+            world_pos,
+            aim_height_offset_uu: 0.0,
+            interact_radius_uu: 0.0,
+            max_range_uu: None,
+            min_cone_dot: None,
+            actionability: InteractActionability::Normal,
+            perched_in_container: false,
+            is_equippable_gear: false,
+            container_already_open: false,
+        }
+    }
+
+    pub const fn with_aim_height_offset(mut self, offset_uu: f32) -> Self {
+        self.aim_height_offset_uu = offset_uu;
+        self
+    }
+
+    pub const fn with_interact_radius(mut self, radius_uu: f32) -> Self {
+        self.interact_radius_uu = radius_uu;
+        self
+    }
+
+    pub const fn with_max_range(mut self, max_range_uu: f32) -> Self {
+        self.max_range_uu = Some(max_range_uu);
+        self
+    }
+
+    pub const fn with_min_cone_dot(mut self, min_cone_dot: f32) -> Self {
+        self.min_cone_dot = Some(min_cone_dot);
+        self
+    }
+
+    pub const fn with_actionability(mut self, actionability: InteractActionability) -> Self {
+        self.actionability = actionability;
+        self
+    }
+
+    pub const fn with_perched_in_container(mut self, perched: bool) -> Self {
+        self.perched_in_container = perched;
+        self
+    }
+
+    pub const fn with_equippable_gear(mut self, equippable: bool) -> Self {
+        self.is_equippable_gear = equippable;
+        self
+    }
+
+    pub const fn with_container_already_open(mut self, already_open: bool) -> Self {
+        self.container_already_open = already_open;
+        if already_open {
+            self.actionability = InteractActionability::Ineligible;
+        }
+        self
+    }
+
+    /// Maps a [`LootContainerOpenState`] directly onto `container_already_open` and `actionability`
+    /// (`Closed` remains actionable; `Opening` / `OpeningSince` / `Open` become strictly ineligible).
+    pub const fn with_container_open_state(self, state: LootContainerOpenState) -> Self {
+        let already_open = !matches!(state, LootContainerOpenState::Closed);
+        self.with_container_already_open(already_open)
+    }
+}
+
+/// Score breakdown returned by [`score_interact_candidate`] (zero allocation; **UNVERIFIED** host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InteractCandidateScore {
+    pub id: u64,
+    pub kind: InteractCandidateKind,
+    /// Distance (uu) from player eye to the candidate's best anchor point.
+    pub distance_uu: f32,
+    /// Perpendicular distance (uu) from the aim ray to the candidate's best anchor point.
+    pub ray_perp_distance_uu: f32,
+    /// Forward-cone cosine (`-1.0..=1.0`) between aim ray and best anchor point.
+    pub aim_dot: f32,
+    /// Raw disambiguation score prior to any frame-to-frame hysteresis bonus.
+    pub raw_score: f32,
+    /// Total disambiguation score including hysteresis when `is_previous_active == true`.
+    pub total_score: f32,
+    /// `true` when this candidate matched `previous_active_id`.
+    pub is_previous_active: bool,
+}
+
+/// Zero-allocation winning interactable returned by [`pick_best_interact_target`] (**UNVERIFIED**).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InteractTargetPick {
+    /// Index of the winner inside the caller's candidate slice.
+    pub candidate_index: usize,
+    /// Evaluated score metrics for the winning candidate.
+    pub scored: InteractCandidateScore,
+    /// `true` when this candidate kept focus due to hysteresis over a higher raw-score rival.
+    pub retained_via_hysteresis: bool,
+}
+
+/// Validates `(eye, forward)` and returns the normalized `f64` aim direction, or `None` on
+/// NaN/Inf or degenerate zero-length `forward`.
+fn normalize_valid_aim_ray(eye: [f32; 3], forward: [f32; 3]) -> Option<[f64; 3]> {
+    if !eye.iter().all(|c| c.is_finite()) || !forward.iter().all(|c| c.is_finite()) {
+        return None;
+    }
+    let fwd_d = [f64::from(forward[0]), f64::from(forward[1]), f64::from(forward[2])];
+    let fwd_len_sq = fwd_d[0] * fwd_d[0] + fwd_d[1] * fwd_d[1] + fwd_d[2] * fwd_d[2];
+    if !fwd_len_sq.is_finite() || fwd_len_sq <= 1e-12 {
+        return None;
+    }
+    let inv_fwd = 1.0 / sqrt_f64(fwd_len_sq);
+    let unit = [fwd_d[0] * inv_fwd, fwd_d[1] * inv_fwd, fwd_d[2] * inv_fwd];
+    if !unit.iter().all(|c| c.is_finite()) {
+        return None;
+    }
+    Some(unit)
+}
+
+fn score_interact_candidate_with_unit_ray(
+    eye: [f32; 3],
+    fwd: [f64; 3],
+    candidate: &InteractTargetCandidate,
+    cfg: &InteractArbiterConfig,
+    previous_active_id: Option<u64>,
+) -> Option<InteractCandidateScore> {
+    if candidate.container_already_open
+        || candidate.actionability == InteractActionability::Ineligible
+        || !candidate.world_pos.iter().all(|c| c.is_finite())
+        || !candidate.aim_height_offset_uu.is_finite()
+        || !candidate.interact_radius_uu.is_finite()
+        || candidate.interact_radius_uu < 0.0
+    {
+        return None;
+    }
+
+    let global_max = f64::from(cfg.global_max_range_uu);
+    let raw_max_range = candidate
+        .max_range_uu
+        .unwrap_or_else(|| candidate.kind.default_max_range_uu());
+    if !raw_max_range.is_finite() || raw_max_range <= 0.0 {
+        return None;
+    }
+    let max_range = f64::from(raw_max_range).min(global_max);
+    let radius = f64::from(candidate.interact_radius_uu).min(global_max);
+    let aim_offset_z = f64::from(candidate.aim_height_offset_uu);
+
+    let raw_min_dot = candidate
+        .min_cone_dot
+        .unwrap_or_else(|| candidate.kind.default_aim_cone_min_dot());
+    if !raw_min_dot.is_finite() {
+        return None;
+    }
+    let min_dot = f64::from(raw_min_dot).clamp(-1.0, 1.0);
+
+    let is_prev = previous_active_id == Some(candidate.id);
+    let range_limit =
+        max_range + radius + if is_prev { f64::from(cfg.hysteresis_range_grace_uu) } else { 0.0 };
+    let min_dot_eff = (min_dot
+        - if is_prev {
+            f64::from(cfg.hysteresis_cone_grace_dot)
+        } else {
+            0.0
+        })
+    .clamp(-1.0, 1.0);
+
+    let dx = f64::from(candidate.world_pos[0]) - f64::from(eye[0]);
+    let dy = f64::from(candidate.world_pos[1]) - f64::from(eye[1]);
+    let dz = f64::from(candidate.world_pos[2]) - f64::from(eye[2]);
+    let dist_sq = dx * dx + dy * dy + dz * dz;
+    if !dist_sq.is_finite() {
+        return None;
+    }
+    let dist_base = sqrt_f64(dist_sq);
+    if !dist_base.is_finite() {
+        return None;
+    }
+
+    let (aim_dot, best_dist, best_perp) = if dist_base <= 1e-4 {
+        (1.0_f64, dist_base, 0.0_f64)
+    } else {
+        let proj_base = dx * fwd[0] + dy * fwd[1] + dz * fwd[2];
+        let dot_base = (proj_base / dist_base).clamp(-1.0, 1.0);
+        let perp_base = if proj_base > 0.0 {
+            sqrt_f64((dist_sq - proj_base * proj_base).max(0.0))
+        } else {
+            dist_base
+        };
+        if aim_offset_z != 0.0 {
+            let dz_aim = dz + aim_offset_z;
+            let aim_sq = dx * dx + dy * dy + dz_aim * dz_aim;
+            if aim_sq <= 1e-8 {
+                (1.0_f64, sqrt_f64(aim_sq.max(0.0)), 0.0_f64)
+            } else if aim_sq.is_finite() {
+                let dist_aim = sqrt_f64(aim_sq);
+                let proj_aim = dx * fwd[0] + dy * fwd[1] + dz_aim * fwd[2];
+                let dot_aim = (proj_aim / dist_aim).clamp(-1.0, 1.0);
+                let perp_aim = if proj_aim > 0.0 {
+                    sqrt_f64((aim_sq - proj_aim * proj_aim).max(0.0))
+                } else {
+                    dist_aim
+                };
+                if dot_aim > dot_base || (dot_aim == dot_base && perp_aim < perp_base) {
+                    (dot_aim, dist_aim, perp_aim)
+                } else {
+                    (dot_base, dist_base, perp_base)
+                }
+            } else {
+                (dot_base, dist_base, perp_base)
+            }
+        } else {
+            (dot_base, dist_base, perp_base)
+        }
+    };
+
+    let effective_dist = best_dist.min(dist_base);
+    if !effective_dist.is_finite() || effective_dist > range_limit {
+        return None;
+    }
+    if !aim_dot.is_finite() || aim_dot < min_dot_eff || !best_perp.is_finite() {
+        return None;
+    }
+
+    let surface_dist = (effective_dist - radius).max(0.0);
+    let dist_term = 1.0 - (surface_dist / global_max).clamp(0.0, 1.0);
+    let angle_rad = acos_f64(aim_dot.clamp(-1.0, 1.0));
+    let angle_term = (1.0 - angle_rad / std::f64::consts::FRAC_PI_2).clamp(0.0, 1.0);
+    let ray_envelope = radius.max(12.0) * 3.0;
+    let ray_tightness_term = (1.0 - (best_perp / ray_envelope).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+
+    let actionability_bonus = match candidate.actionability {
+        InteractActionability::Ineligible => return None,
+        InteractActionability::Low => -f64::from(INTERACT_ACTIONABILITY_LOW_PENALTY),
+        InteractActionability::Normal => 0.0,
+        InteractActionability::High => f64::from(INTERACT_ACTIONABILITY_HIGH_BONUS),
+    };
+    let perched_bonus = if candidate.perched_in_container
+        && candidate.kind == InteractCandidateKind::LootPickup
+    {
+        f64::from(INTERACT_PERCHED_LOOT_BONUS)
+    } else {
+        0.0
+    };
+    let equippable_bonus = if candidate.is_equippable_gear
+        && candidate.kind == InteractCandidateKind::LootPickup
+    {
+        f64::from(INTERACT_EQUIPPABLE_GEAR_BONUS)
+    } else {
+        0.0
+    };
+
+    let raw_score = f64::from(cfg.angle_weight) * angle_term
+        + f64::from(DEFAULT_INTERACT_RAY_TIGHTNESS_WEIGHT) * ray_tightness_term
+        + f64::from(cfg.distance_weight) * dist_term
+        + f64::from(candidate.kind.priority_bonus())
+        + actionability_bonus
+        + perched_bonus
+        + equippable_bonus;
+    let total_score = raw_score
+        + if is_prev {
+            f64::from(cfg.hysteresis_score_bonus)
+        } else {
+            0.0
+        };
+    if !raw_score.is_finite() || !total_score.is_finite() {
+        return None;
+    }
+
+    Some(InteractCandidateScore {
+        id: candidate.id,
+        kind: candidate.kind,
+        distance_uu: best_dist as f32,
+        ray_perp_distance_uu: best_perp as f32,
+        aim_dot: aim_dot as f32,
+        raw_score: raw_score as f32,
+        total_score: total_score as f32,
+        is_previous_active: is_prev,
+    })
+}
+
+/// Pure zero-allocation scorer for one [`InteractTargetCandidate`] against player aim ray
+/// `(eye, forward)` (Lane W4-8; **UNVERIFIED** host stand-in).
+///
+/// Strictly rejects NaN/Inf rays or positions, zero-length `forward`,
+/// [`InteractActionability::Ineligible`] candidates, and already-opened containers
+/// (`container_already_open == true`).
+pub fn score_interact_candidate(
+    eye: [f32; 3],
+    forward: [f32; 3],
+    candidate: &InteractTargetCandidate,
+    config: &InteractArbiterConfig,
+    previous_active_id: Option<u64>,
+) -> Option<InteractCandidateScore> {
+    let fwd = normalize_valid_aim_ray(eye, forward)?;
+    let cfg = config.sanitize();
+    score_interact_candidate_with_unit_ray(eye, fwd, candidate, &cfg, previous_active_id)
+}
+
+/// Pure zero-allocation selector choosing the highest-priority actionable interactable from
+/// `candidates` along `(eye, forward)` (Lane W4-8; **UNVERIFIED** host stand-in).
+///
+/// Combines tight aim-ray cone alignment, perpendicular ray tightness, proximity, actionability,
+/// and perched-tray / overlap disambiguation with deterministic order-independent tie-breaking
+/// (`total_score DESC`, `aim_dot DESC`, `ray_perp_distance_uu ASC`, `distance_uu ASC`, `id ASC`).
+/// Strictly rejects NaN/Inf rays and never allocates on the heap.
+pub fn pick_best_interact_target(
+    eye: [f32; 3],
+    forward: [f32; 3],
+    candidates: &[InteractTargetCandidate],
+    config: &InteractArbiterConfig,
+    previous_active_id: Option<u64>,
+) -> Option<InteractTargetPick> {
+    let fwd = normalize_valid_aim_ray(eye, forward)?;
+    let cfg = config.sanitize();
+
+    let mut best: Option<(usize, InteractCandidateScore)> = None;
+    let mut best_raw_non_prev: Option<f32> = None;
+
+    for (idx, cand) in candidates.iter().enumerate() {
+        let Some(scored) =
+            score_interact_candidate_with_unit_ray(eye, fwd, cand, &cfg, previous_active_id)
+        else {
+            continue;
+        };
+
+        if !scored.is_previous_active {
+            best_raw_non_prev = Some(match best_raw_non_prev {
+                Some(prev_best) => prev_best.max(scored.raw_score),
+                None => scored.raw_score,
+            });
+        }
+
+        let better = match best {
+            None => true,
+            Some((_, cur)) => {
+                scored.total_score > cur.total_score
+                    || (scored.total_score == cur.total_score
+                        && (scored.aim_dot > cur.aim_dot
+                            || (scored.aim_dot == cur.aim_dot
+                                && (scored.ray_perp_distance_uu < cur.ray_perp_distance_uu
+                                    || (scored.ray_perp_distance_uu == cur.ray_perp_distance_uu
+                                        && (scored.distance_uu < cur.distance_uu
+                                            || (scored.distance_uu == cur.distance_uu
+                                                && scored.id < cur.id)))))))
+            }
+        };
+        if better {
+            best = Some((idx, scored));
+        }
+    }
+
+    let (candidate_index, scored) = best?;
+    let retained_via_hysteresis = scored.is_previous_active
+        && best_raw_non_prev.is_some_and(|rival_raw| rival_raw > scored.raw_score);
+    Some(InteractTargetPick {
+        candidate_index,
+        scored,
+        retained_via_hysteresis,
+    })
+}
+
+/// Zero-allocation transition event emitted by [`InteractFocusCache::resolve_focus`] (**UNVERIFIED**).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum InteractFocusUpdate {
+    /// No actionable target aimed and previously none was aimed (zero UI work needed).
+    IdleNone,
+    /// Previously focused target `previous_id` was lost (now aiming at nothing actionable).
+    Cleared { previous_id: u64 },
+    /// Aimed target `(id, kind, prompt_revision)` is unchanged from last frame — cached prompt stays valid.
+    Unchanged(InteractTargetPick),
+    /// Aimed target (or `prompt_revision`) changed — cached prompt text was refreshed.
+    Changed(InteractTargetPick),
+}
+
+/// Reusable zero-allocation hot-path focus cache for per-frame interact candidate gathering and
+/// prompt string caching (Lane W4-8; **UNVERIFIED** host stand-in).
+///
+/// During idle look-around when the aimed interact target `(id, kind, prompt_revision)` has not
+/// changed, [`Self::resolve_focus`] and [`Self::resolve_focus_with_prompt`] perform zero `Vec` or
+/// `String` allocations by reusing `candidates_buf` and only rewriting cached prompt buffers on
+/// actual target transitions.
+#[derive(Debug, Clone, Default)]
+pub struct InteractFocusCache {
+    config: InteractArbiterConfig,
+    candidates_buf: Vec<InteractTargetCandidate>,
+    active_id: Option<u64>,
+    active_kind: Option<InteractCandidateKind>,
+    active_revision: u64,
+    last_pick: Option<InteractTargetPick>,
+    cached_primary_prompt: String,
+    cached_secondary_prompt: String,
+    cached_subject_label: String,
+    cached_hud_frame_hint: &'static str,
+    prompt_rebuilds: u64,
+}
+
+impl InteractFocusCache {
+    /// Creates an empty focus cache with default [`InteractArbiterConfig`] (**UNVERIFIED**).
+    pub fn new() -> Self {
+        Self::with_config(InteractArbiterConfig::default())
+    }
+
+    /// Creates a focus cache with sanitized custom [`InteractArbiterConfig`] (**UNVERIFIED**).
+    pub fn with_config(config: InteractArbiterConfig) -> Self {
+        Self {
+            config: config.sanitize(),
+            candidates_buf: Vec::new(),
+            active_id: None,
+            active_kind: None,
+            active_revision: 0,
+            last_pick: None,
+            cached_primary_prompt: String::new(),
+            cached_secondary_prompt: String::new(),
+            cached_subject_label: String::new(),
+            cached_hud_frame_hint: "",
+            prompt_rebuilds: 0,
+        }
+    }
+
+    /// Pre-allocates the reusable candidate scratch buffer and prompt buffers to eliminate
+    /// cold-frame reallocations on steady-state frames.
+    pub fn with_candidate_capacity(mut self, candidate_capacity: usize) -> Self {
+        self.candidates_buf.reserve(candidate_capacity);
+        self.cached_primary_prompt.reserve(48);
+        self.cached_secondary_prompt.reserve(32);
+        self.cached_subject_label.reserve(48);
+        self
+    }
+
+    /// Clears the per-frame candidate scratch buffer in place (retaining capacity, zero allocation).
+    pub fn begin_frame(&mut self) {
+        self.candidates_buf.clear();
+    }
+
+    /// Appends one zero-allocation [`InteractTargetCandidate`] for the current frame.
+    pub fn push_candidate(&mut self, candidate: InteractTargetCandidate) {
+        self.candidates_buf.push(candidate);
+    }
+
+    /// Appends all currently [`LootContainerOpenState::Closed`] containers from `registry` into the
+    /// reusable candidate buffer using IDs `id_base.wrapping_add(u64::from(container.id))`.
+    ///
+    /// Already-opened / opening containers are skipped immediately (and even if pushed manually,
+    /// [`score_interact_candidate`] hard-rejects them).
+    pub fn push_closed_containers_from_registry(
+        &mut self,
+        registry: &LootContainerRegistry,
+        id_base: u64,
+    ) {
+        for c in registry.containers() {
+            if !c.is_closed() {
+                continue;
+            }
+            self.candidates_buf.push(
+                InteractTargetCandidate::new(
+                    id_base.wrapping_add(u64::from(c.id)),
+                    InteractCandidateKind::LootContainer,
+                    c.pos,
+                )
+                .with_aim_height_offset(LOOT_CONTAINER_AIM_CENTER_Z_UU),
+            );
+        }
+    }
+
+    /// Read-only view of candidates accumulated since [`Self::begin_frame`].
+    pub fn candidates(&self) -> &[InteractTargetCandidate] {
+        &self.candidates_buf
+    }
+
+    /// Current sanitized arbiter configuration.
+    pub const fn config(&self) -> InteractArbiterConfig {
+        self.config
+    }
+
+    /// Active focused candidate ID, if any.
+    pub const fn active_id(&self) -> Option<u64> {
+        self.active_id
+    }
+
+    /// Active focused candidate category, if any.
+    pub const fn active_kind(&self) -> Option<InteractCandidateKind> {
+        self.active_kind
+    }
+
+    /// Most recent winning pick, if any.
+    pub const fn last_pick(&self) -> Option<InteractTargetPick> {
+        self.last_pick
+    }
+
+    /// Number of times cached prompt strings were rebuilt due to focus/revision transitions.
+    pub const fn prompt_rebuilds(&self) -> u64 {
+        self.prompt_rebuilds
+    }
+
+    /// Cached primary prompt string (empty when no target is focused).
+    pub fn cached_primary_prompt(&self) -> &str {
+        self.cached_primary_prompt.as_str()
+    }
+
+    /// Cached optional secondary hold prompt (e.g., `Some("[Hold E] Equip")`).
+    pub fn cached_secondary_prompt(&self) -> Option<&str> {
+        (!self.cached_secondary_prompt.is_empty()).then_some(self.cached_secondary_prompt.as_str())
+    }
+
+    /// Cached optional subject label (e.g., weapon title, container name, or NPC name).
+    pub fn cached_subject_label(&self) -> Option<&str> {
+        (!self.cached_subject_label.is_empty()).then_some(self.cached_subject_label.as_str())
+    }
+
+    /// Cached `p1.tools` HUD frame label hint (empty when no target is focused).
+    pub const fn cached_hud_frame_hint(&self) -> &'static str {
+        self.cached_hud_frame_hint
+    }
+
+    /// Clears stored focus and prompt strings while retaining allocated buffer capacities.
+    pub fn reset(&mut self) {
+        self.active_id = None;
+        self.active_kind = None;
+        self.active_revision = 0;
+        self.last_pick = None;
+        self.cached_primary_prompt.clear();
+        self.cached_secondary_prompt.clear();
+        self.cached_subject_label.clear();
+        self.cached_hud_frame_hint = "";
+    }
+
+    /// Resolves the best actionable target from `candidates_buf` with zero heap allocation.
+    ///
+    /// Pass `prompt_revision` (for example a monotonic counter or state hash covering backpack-full /
+    /// container-state changes) if prompt wording can change while staring at the same ID.
+    pub fn resolve_focus(
+        &mut self,
+        eye: [f32; 3],
+        forward: [f32; 3],
+        prompt_revision: u64,
+    ) -> InteractFocusUpdate {
+        let pick = pick_best_interact_target(
+            eye,
+            forward,
+            &self.candidates_buf,
+            &self.config,
+            self.active_id,
+        );
+        match pick {
+            None => match self.active_id {
+                Some(prev_id) => {
+                    self.reset();
+                    InteractFocusUpdate::Cleared { previous_id: prev_id }
+                }
+                None => InteractFocusUpdate::IdleNone,
+            },
+            Some(winner) => {
+                let same_target = self.active_id == Some(winner.scored.id)
+                    && self.active_kind == Some(winner.scored.kind)
+                    && self.active_revision == prompt_revision;
+                self.active_id = Some(winner.scored.id);
+                self.active_kind = Some(winner.scored.kind);
+                self.active_revision = prompt_revision;
+                self.last_pick = Some(winner);
+                if same_target {
+                    InteractFocusUpdate::Unchanged(winner)
+                } else {
+                    self.cached_hud_frame_hint = winner.scored.kind.hud_frame_hint();
+                    InteractFocusUpdate::Changed(winner)
+                }
+            }
+        }
+    }
+
+    /// Resolves focus and invokes `write_prompt(pick, primary, secondary, subject)` **only** when
+    /// the aimed target or `prompt_revision` changes, writing directly into retained `String`
+    /// buffers to avoid per-frame `String` churn during idle look-around.
+    pub fn resolve_focus_with_prompt<F>(
+        &mut self,
+        eye: [f32; 3],
+        forward: [f32; 3],
+        prompt_revision: u64,
+        write_prompt: F,
+    ) -> InteractFocusUpdate
+    where
+        F: FnOnce(InteractTargetPick, &mut String, &mut String, &mut String),
+    {
+        let update = self.resolve_focus(eye, forward, prompt_revision);
+        if let InteractFocusUpdate::Changed(pick) = update {
+            self.cached_primary_prompt.clear();
+            self.cached_secondary_prompt.clear();
+            self.cached_subject_label.clear();
+            write_prompt(
+                pick,
+                &mut self.cached_primary_prompt,
+                &mut self.cached_secondary_prompt,
+                &mut self.cached_subject_label,
+            );
+            self.prompt_rebuilds = self.prompt_rebuilds.saturating_add(1);
+        }
+        update
+    }
 }
 
 #[cfg(test)]
@@ -6074,5 +7378,611 @@ mod multi_interact_arbiter_tests {
             .expect("revive wins overlap");
         assert_eq!(res.kind, InteractCandidateKind::ReviveAlly);
         assert_eq!(res.primary_prompt, "[E] Revive");
+    }
+}
+
+#[cfg(test)]
+mod w4_interact_vacuum_and_priority_tests {
+    use super::*;
+
+    #[test]
+    fn tap_vs_hold_vacuum_collects_consumables_skips_weapons_and_respects_full_pools() {
+        let mut tracker = HoldInteractTracker::new();
+        assert_eq!(tracker.config().tap_max_sec, TAP_INTERACT_MAX_SEC);
+        assert_eq!(tracker.config().hold_threshold_sec, HOLD_VACUUM_THRESHOLD_SEC);
+        assert_eq!(tracker.config().vacuum_radius_uu, VACUUM_PICKUP_RADIUS_UU);
+
+        // 1. Quick tap (< 0.25 s) on aimed consumable -> PickUp on release.
+        let consumable = HoldAimedTarget::Consumable { id: 10 };
+        assert_eq!(tracker.update(0.10, true, consumable, false), HoldInteractOutcome::None);
+        assert!(tracker.is_down());
+        assert_eq!(
+            tracker.update(0.05, false, consumable, false),
+            HoldInteractOutcome::PickUp { target_id: 10 }
+        );
+        assert!(!tracker.is_down());
+
+        // 2. Quick tap (< 0.25 s) on aimed closed container -> OpenContainer; on door/NPC -> Interact.
+        assert_eq!(
+            tracker.update(0.08, true, HoldAimedTarget::ClosedContainer { id: 20 }, false),
+            HoldInteractOutcome::None
+        );
+        assert_eq!(
+            tracker.update(0.016, false, HoldAimedTarget::ClosedContainer { id: 20 }, false),
+            HoldInteractOutcome::OpenContainer { target_id: 20 }
+        );
+        assert_eq!(
+            tracker.update(0.05, true, HoldAimedTarget::InteractiveObject { id: 30 }, false),
+            HoldInteractOutcome::None
+        );
+        assert_eq!(
+            tracker.update(0.016, false, HoldAimedTarget::InteractiveObject { id: 30 }, false),
+            HoldInteractOutcome::Interact { target_id: 30 }
+        );
+
+        // 3. Releasing inside the 0.25..0.28 s deadzone cancels cleanly (no tap, no vacuum).
+        assert_eq!(tracker.update(0.26, true, consumable, false), HoldInteractOutcome::None);
+        assert_eq!(tracker.update(0.01, false, consumable, false), HoldInteractOutcome::None);
+
+        // 4. Holding >= 0.28 s (28 x 0.01 s steps) fires VacuumConsumables exactly once per press.
+        let mut fired = HoldInteractOutcome::None;
+        for step in 0..28 {
+            let out = tracker.update(0.01, true, consumable, false);
+            if step < 27 {
+                assert_eq!(out, HoldInteractOutcome::None, "must not fire before 0.28s (step {step:?})");
+            } else {
+                fired = out;
+            }
+        }
+        assert_eq!(
+            fired,
+            HoldInteractOutcome::VacuumConsumables {
+                radius_uu: VACUUM_PICKUP_RADIUS_UU
+            }
+        );
+        assert!(tracker.hold_fired());
+        // Holding longer and then releasing must NOT double-fire or emit a trailing tap PickUp.
+        assert_eq!(tracker.update(0.10, true, consumable, false), HoldInteractOutcome::None);
+        assert_eq!(tracker.update(0.016, false, consumable, false), HoldInteractOutcome::None);
+
+        // 5. VacuumLootCandidates collects nearby eligible ammo/cash/Eridium/health/grenades within 380 uu,
+        //    leaves weapons/gear on the ground, skips out-of-range/uncollectible items, and respects full pools
+        //    including mid-sweep cap fill!
+        let player_pos = [0.0, 0.0, 0.0];
+        let pools = VacuumPoolState {
+            // Pistol almost full (200/210), SMG low (100/360), Shotgun FULL (80/80).
+            ammo_reserves: [200, 100, 280, 80, 72, 12],
+            ammo_caps: [210, 360, 280, 80, 72, 12],
+            grenade_count: 2,
+            grenade_max: 3,
+            health: 80.0,
+            max_health: 100.0,
+            eridium: 499,
+            eridium_cap: 500,
+        };
+        let items = [
+            // Ground weapon right at player's feet -> MUST be skipped by vacuum!
+            VacuumLootItem::new(1, [10.0, 0.0, 0.0], VacuumLootKind::Weapon),
+            // Ground shield right at player's feet -> MUST be skipped by vacuum!
+            VacuumLootItem::new(2, [15.0, 0.0, 0.0], VacuumLootKind::Gear),
+            // Near Pistol ammo (+18): fills 200 -> 210 (SELECTED).
+            VacuumLootItem::new(
+                3,
+                [60.0, 0.0, 0.0],
+                VacuumLootKind::Ammo {
+                    family: WeaponFamily::Pistol,
+                    amount: 18,
+                },
+            ),
+            // Farther Pistol ammo (+18): pool is now 210/210 mid-sweep -> SKIPPED!
+            VacuumLootItem::new(
+                4,
+                [120.0, 0.0, 0.0],
+                VacuumLootKind::Ammo {
+                    family: WeaponFamily::Pistol,
+                    amount: 18,
+                },
+            ),
+            // Full Shotgun ammo (80/80) -> SKIPPED!
+            VacuumLootItem::new(
+                5,
+                [50.0, 0.0, 0.0],
+                VacuumLootKind::Ammo {
+                    family: WeaponFamily::Shotgun,
+                    amount: 8,
+                },
+            ),
+            // SMG ammo (100/360) -> SELECTED.
+            VacuumLootItem::new(
+                6,
+                [90.0, 0.0, 0.0],
+                VacuumLootKind::Ammo {
+                    family: WeaponFamily::Smg,
+                    amount: 24,
+                },
+            ),
+            // Cash stack at exact 380.0 uu boundary -> SELECTED.
+            VacuumLootItem::new(7, [380.0, 0.0, 0.0], VacuumLootKind::Cash { amount: 25 }),
+            // Cash stack beyond 380.0 uu boundary -> SKIPPED.
+            VacuumLootItem::new(8, [380.5, 0.0, 0.0], VacuumLootKind::Cash { amount: 99 }),
+            // Near Health vial (+35 HP): fills 80 -> 100 (SELECTED).
+            VacuumLootItem::new(9, [70.0, 0.0, 0.0], VacuumLootKind::Health { amount: 35.0 }),
+            // Farther Health vial (+35 HP): health is now full mid-sweep -> SKIPPED!
+            VacuumLootItem::new(10, [110.0, 0.0, 0.0], VacuumLootKind::Health { amount: 35.0 }),
+            // First Eridium bar (499 -> 500) -> SELECTED.
+            VacuumLootItem::new(11, [80.0, 0.0, 0.0], VacuumLootKind::Eridium { amount: 1 }),
+            // Second Eridium bar (500/500 full) -> SKIPPED.
+            VacuumLootItem::new(12, [100.0, 0.0, 0.0], VacuumLootKind::Eridium { amount: 1 }),
+            // First Grenade (2 -> 3) -> SELECTED.
+            VacuumLootItem::new(13, [85.0, 0.0, 0.0], VacuumLootKind::Grenade { amount: 1 }),
+            // Second Grenade (3/3 full) -> SKIPPED.
+            VacuumLootItem::new(14, [95.0, 0.0, 0.0], VacuumLootKind::Grenade { amount: 1 }),
+            // Closed-cabinet hidden cash -> SKIPPED (`collectible == false`).
+            VacuumLootItem::new(15, [20.0, 0.0, 0.0], VacuumLootKind::Cash { amount: 50 })
+                .with_collectible(false),
+        ];
+
+        let mut vacuum = VacuumLootCandidates::with_capacity(16);
+        let picked = vacuum.collect_default_radius(player_pos, &pools, &items);
+        // Nearest-first deterministic order of eligible consumables:
+        //   id=3 (60 uu Pistol), id=9 (70 uu Health), id=11 (80 uu Eridium),
+        //   id=13 (85 uu Grenade), id=6 (90 uu SMG), id=7 (380 uu Cash).
+        assert_eq!(picked, &[3, 9, 11, 13, 6, 7]);
+        assert!(!picked.contains(&1), "weapons must NEVER be auto-vacuumed");
+        assert!(!picked.contains(&2), "gear must NEVER be auto-vacuumed");
+        assert!(!picked.contains(&4), "second Pistol box must be skipped after cap fill");
+        assert!(!picked.contains(&5), "full Shotgun pool must be skipped");
+        assert!(!picked.contains(&8), "out-of-radius cash must be skipped");
+        assert!(!picked.contains(&10), "second Health vial must be skipped after health fills");
+        assert!(!picked.contains(&12), "second Eridium bar must be skipped after cap");
+        assert!(!picked.contains(&14), "second Grenade must be skipped after cap");
+        assert!(!picked.contains(&15), "non-collectible gated item must be skipped");
+
+        // When all pools are full (including health at 100/100 and Eridium at 500/500),
+        // ONLY Cash is vacuumed; ammo, health, grenades, Eridium, weapons, and gear stay on ground.
+        let full_pools = VacuumPoolState {
+            ammo_reserves: [210, 360, 280, 80, 72, 12],
+            ammo_caps: [210, 360, 280, 80, 72, 12],
+            grenade_count: 3,
+            grenade_max: 3,
+            health: 100.0,
+            max_health: 100.0,
+            eridium: 500,
+            eridium_cap: 500,
+        };
+        let cash_only = vacuum.collect_default_radius(player_pos, &full_pools, &items);
+        assert_eq!(cash_only, &[7]);
+    }
+
+    #[test]
+    fn hold_interact_on_aimed_ground_weapon_and_gear_emits_equip_directly() {
+        let mut tracker = HoldInteractTracker::new();
+        let weapon = HoldAimedTarget::GroundWeapon { id: 501 };
+        let gear = HoldAimedTarget::GroundGear { id: 601 };
+
+        // Prompt hint helper reflects BL2 weapon/gear hold-to-equip visibility.
+        assert!(HoldInteractTracker::should_show_hold_equip_hint(weapon, false));
+        assert!(HoldInteractTracker::should_show_hold_equip_hint(weapon, true));
+        assert!(!HoldInteractTracker::should_show_hold_equip_hint(gear, false));
+        assert!(HoldInteractTracker::should_show_hold_equip_hint(gear, true));
+        assert!(!HoldInteractTracker::should_show_hold_equip_hint(
+            HoldAimedTarget::Consumable { id: 1 },
+            true
+        ));
+
+        // 1. Tap (< 0.25 s) on ground weapon emits PickUp (stash in backpack/slot).
+        assert_eq!(tracker.update(0.10, true, weapon, true), HoldInteractOutcome::None);
+        assert!(tracker.hold_progress() > 0.3 && tracker.hold_progress() < 0.4);
+        assert_eq!(
+            tracker.update(0.05, false, weapon, true),
+            HoldInteractOutcome::PickUp { target_id: 501 }
+        );
+        assert_eq!(tracker.hold_progress(), 0.0);
+
+        // 2. Hold (>= 0.28 s) on ground weapon with non-empty backpack emits EquipDirectly.
+        assert_eq!(tracker.update(0.14, true, weapon, true), HoldInteractOutcome::None);
+        assert_eq!(
+            tracker.update(0.14, true, weapon, true),
+            HoldInteractOutcome::EquipDirectly { target_id: 501 }
+        );
+        assert_eq!(tracker.hold_progress(), 1.0);
+        // Continued hold & release do not emit duplicate actions.
+        assert_eq!(tracker.update(0.10, true, weapon, true), HoldInteractOutcome::None);
+        assert_eq!(tracker.update(0.02, false, weapon, true), HoldInteractOutcome::None);
+
+        // 3. Explicit hold on ground weapon with empty backpack ALSO emits EquipDirectly (never vacuum).
+        let pools = VacuumPoolState::default();
+        let nearby = [
+            VacuumLootItem::new(501, [80.0, 0.0, 0.0], VacuumLootKind::Weapon),
+            VacuumLootItem::new(900, [40.0, 0.0, 0.0], VacuumLootKind::Cash { amount: 40 }),
+        ];
+        let mut vacuum = VacuumLootCandidates::new();
+        let (out, ids) = tracker.update_with_vacuum(
+            0.30,
+            true,
+            weapon,
+            false,
+            [0.0, 0.0, 0.0],
+            &pools,
+            &nearby,
+            &mut vacuum,
+        );
+        assert_eq!(out, HoldInteractOutcome::EquipDirectly { target_id: 501 });
+        assert!(ids.is_empty(), "holding on a ground weapon must equip it, not vacuum cash");
+        let _ = tracker.update(0.016, false, weapon, false);
+
+        // 4. Hold on aimed ground gear with non-empty backpack emits EquipDirectly.
+        assert_eq!(tracker.update(0.28, true, gear, true), HoldInteractOutcome::EquipDirectly { target_id: 601 });
+        tracker.reset();
+        assert!(!tracker.is_down());
+        assert_eq!(tracker.held_sec(), 0.0);
+
+        // 5. Holding while aiming at consumable triggers VacuumConsumables and populates vacuum IDs.
+        let (vac_out, vac_ids) = tracker.update_with_vacuum(
+            0.30,
+            true,
+            HoldAimedTarget::Consumable { id: 900 },
+            true,
+            [0.0, 0.0, 0.0],
+            &pools,
+            &nearby,
+            &mut vacuum,
+        );
+        assert_eq!(
+            vac_out,
+            HoldInteractOutcome::VacuumConsumables {
+                radius_uu: VACUUM_PICKUP_RADIUS_UU
+            }
+        );
+        assert_eq!(vac_ids, &[900]);
+    }
+
+    #[test]
+    fn overlapping_open_chest_vs_perched_loot_prioritizes_perched_item_and_cluster_disambiguation() {
+        let cfg = InteractArbiterConfig::default();
+        let eye = [0.0, 0.0, 64.0];
+
+        // 1. Open chest sitting directly on the ray vs perched loot item inside its tray:
+        //    opened chest MUST be rejected so perched loot ALWAYS wins `[E]` focus!
+        let open_chest =
+            InteractTargetCandidate::new(100, InteractCandidateKind::LootContainer, [150.0, 0.0, 0.0])
+                .with_aim_height_offset(LOOT_CONTAINER_AIM_CENTER_Z_UU)
+                .with_interact_radius(32.0)
+                .with_container_open_state(LootContainerOpenState::Open);
+        let opening_chest =
+            InteractTargetCandidate::new(101, InteractCandidateKind::LootContainer, [150.0, 0.0, 0.0])
+                .with_aim_height_offset(LOOT_CONTAINER_AIM_CENTER_Z_UU)
+                .with_container_open_state(LootContainerOpenState::Opening(0.4));
+        let perched_ammo =
+            InteractTargetCandidate::new(200, InteractCandidateKind::LootPickup, [150.0, 0.0, 44.0])
+                .with_perched_in_container(true);
+        let perched_weapon =
+            InteractTargetCandidate::new(201, InteractCandidateKind::LootPickup, [150.0, 0.0, 44.0])
+                .with_perched_in_container(true)
+                .with_equippable_gear(true);
+
+        // Opened & opening chests are strictly rejected even when aimed dead-center.
+        assert!(score_interact_candidate(eye, [1.0, 0.0, -0.25], &open_chest, &cfg, None).is_none());
+        assert!(score_interact_candidate(eye, [1.0, 0.0, -0.25], &opening_chest, &cfg, None).is_none());
+
+        // Aiming at the open chest tray with perched ammo selects the perched ammo (never the open chest).
+        let pick_ammo = pick_best_interact_target(
+            eye,
+            [150.0, 0.0, -20.0],
+            &[open_chest, opening_chest, perched_ammo],
+            &cfg,
+            None,
+        )
+        .expect("perched ammo must win over opened chest");
+        assert_eq!(pick_ammo.scored.id, 200);
+        assert_eq!(pick_ammo.scored.kind, InteractCandidateKind::LootPickup);
+
+        // When a perched weapon and perched ammo overlap at the exact same tray slot, the equippable
+        // weapon wins `[E]` focus (ammo can still be vacuumed with Hold-[E]).
+        let pick_weapon_over_ammo = pick_best_interact_target(
+            eye,
+            [150.0, 0.0, -20.0],
+            &[open_chest, perched_ammo, perched_weapon],
+            &cfg,
+            None,
+        )
+        .expect("perched weapon wins exact overlap over ammo");
+        assert_eq!(pick_weapon_over_ammo.scored.id, 201);
+
+        // Even if a CLOSED chest sits directly beneath a perched tray item at the same X/Y, aiming
+        // at the perched item's tray height selects the perched item cleanly.
+        let closed_chest_below =
+            InteractTargetCandidate::new(102, InteractCandidateKind::LootContainer, [150.0, 0.0, 0.0])
+                .with_aim_height_offset(LOOT_CONTAINER_AIM_CENTER_Z_UU)
+                .with_interact_radius(30.0)
+                .with_container_open_state(LootContainerOpenState::Closed);
+        let pick_tray = pick_best_interact_target(
+            eye,
+            [150.0, 0.0, -20.0],
+            &[closed_chest_below, perched_ammo],
+            &cfg,
+            None,
+        )
+        .expect("perched item beats chest below when aimed at tray");
+        assert_eq!(pick_tray.scored.id, 200);
+
+        // 2. Dense 5-way cluster: ground weapon, ammo box, open chest, door, and NPC close together.
+        let cluster = [
+            open_chest,
+            InteractTargetCandidate::new(301, InteractCandidateKind::LootPickup, [145.0, -45.0, 44.0])
+                .with_equippable_gear(true),
+            InteractTargetCandidate::new(302, InteractCandidateKind::LootPickup, [145.0, -15.0, 44.0]),
+            InteractTargetCandidate::new(303, InteractCandidateKind::Door, [155.0, 22.0, 64.0]),
+            InteractTargetCandidate::new(304, InteractCandidateKind::NpcTalk, [150.0, 58.0, 40.0])
+                .with_aim_height_offset(24.0),
+        ];
+
+        // Aim directly at each actionable member of the cluster and confirm crisp disambiguation.
+        let hit_weapon = pick_best_interact_target(eye, [145.0, -45.0, -20.0], &cluster, &cfg, None)
+            .expect("ground weapon aimed");
+        assert_eq!(hit_weapon.scored.id, 301);
+
+        let hit_ammo = pick_best_interact_target(eye, [145.0, -15.0, -20.0], &cluster, &cfg, None)
+            .expect("ammo box aimed");
+        assert_eq!(hit_ammo.scored.id, 302);
+
+        let hit_door = pick_best_interact_target(eye, [155.0, 22.0, 0.0], &cluster, &cfg, None)
+            .expect("door aimed");
+        assert_eq!(hit_door.scored.id, 303);
+
+        let hit_npc = pick_best_interact_target(eye, [150.0, 58.0, 0.0], &cluster, &cfg, None)
+            .expect("npc aimed");
+        assert_eq!(hit_npc.scored.id, 304);
+
+        // 3. Registry integration: once a container opens, `push_closed_containers_from_registry`
+        //    omits it so perched loot inside its tray wins unambiguously.
+        let mut reg = LootContainerRegistry::from_placements([LootContainerPlacement {
+            object_path: "Synth.RedChest_0".into(),
+            kind: LootContainerKind::RedWeaponChest,
+            pos: [150.0, 0.0, 0.0],
+            yaw_rad: 0.0,
+        }]);
+        let mut cache = InteractFocusCache::new().with_candidate_capacity(8);
+        cache.begin_frame();
+        cache.push_closed_containers_from_registry(&reg, 1000);
+        assert_eq!(cache.candidates().len(), 1);
+        let closed_hit = cache.resolve_focus(eye, [150.0, 0.0, -40.0], 0);
+        assert!(matches!(closed_hit, InteractFocusUpdate::Changed(p) if p.scored.id == 1001));
+
+        assert!(reg.open_container(1, 5, 77).is_some());
+        cache.begin_frame();
+        cache.push_closed_containers_from_registry(&reg, 1000);
+        assert_eq!(cache.candidates().len(), 0, "opened chest must not be re-pushed");
+        cache.push_candidate(perched_weapon);
+        let open_hit = cache.resolve_focus(eye, [150.0, 0.0, -20.0], 0);
+        assert!(matches!(open_hit, InteractFocusUpdate::Changed(p) if p.scored.id == 201));
+    }
+
+    #[test]
+    fn nan_inf_ray_safety_and_order_independent_determinism() {
+        let cfg = InteractArbiterConfig::default();
+        let bad_cfg = InteractArbiterConfig {
+            angle_weight: f32::NAN,
+            distance_weight: -5.0,
+            hysteresis_score_bonus: f32::INFINITY,
+            hysteresis_range_grace_uu: f32::NEG_INFINITY,
+            hysteresis_cone_grace_dot: f32::NAN,
+            global_max_range_uu: 0.0,
+        };
+
+        let valid_a =
+            InteractTargetCandidate::new(10, InteractCandidateKind::LootPickup, [140.0, -10.0, 0.0]);
+        let valid_b =
+            InteractTargetCandidate::new(20, InteractCandidateKind::LootPickup, [140.0, 10.0, 0.0]);
+        let corrupt_pos =
+            InteractTargetCandidate::new(1, InteractCandidateKind::ReviveAlly, [f32::NAN, 0.0, 0.0]);
+        let corrupt_offset =
+            InteractTargetCandidate::new(2, InteractCandidateKind::NpcTalk, [100.0, 0.0, 0.0])
+                .with_aim_height_offset(f32::INFINITY);
+        let corrupt_radius =
+            InteractTargetCandidate::new(3, InteractCandidateKind::Door, [100.0, 0.0, 0.0])
+                .with_interact_radius(-5.0);
+        let corrupt_range =
+            InteractTargetCandidate::new(4, InteractCandidateKind::SwitchOrLever, [100.0, 0.0, 0.0])
+                .with_max_range(f32::NAN);
+        let corrupt_cone =
+            InteractTargetCandidate::new(5, InteractCandidateKind::VendingMachine, [100.0, 0.0, 0.0])
+                .with_min_cone_dot(f32::NEG_INFINITY);
+
+        // Non-finite or zero rays strictly return None without panicking.
+        for (eye, fwd) in [
+            ([f32::NAN, 0.0, 0.0], [1.0, 0.0, 0.0]),
+            ([0.0, f32::INFINITY, 0.0], [1.0, 0.0, 0.0]),
+            ([0.0, 0.0, 0.0], [f32::NAN, 0.0, 0.0]),
+            ([0.0, 0.0, 0.0], [f32::NEG_INFINITY, 0.0, 0.0]),
+            ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]),
+            ([0.0, 0.0, 0.0], [1e-12, 0.0, 0.0]),
+        ] {
+            assert!(score_interact_candidate(eye, fwd, &valid_a, &cfg, None).is_none());
+            assert!(pick_best_interact_target(eye, fwd, &[valid_a, valid_b], &cfg, None).is_none());
+        }
+
+        // Corrupt candidates and corrupt config are sanitized cleanly; tie-breaking on symmetric
+        // candidates (id=10 vs id=20 at identical distance/angle) is strictly order-independent (id=10 wins).
+        let fwd_order = [
+            corrupt_pos,
+            corrupt_offset,
+            corrupt_radius,
+            corrupt_range,
+            corrupt_cone,
+            valid_b,
+            valid_a,
+        ];
+        let rev_order = [
+            valid_a,
+            valid_b,
+            corrupt_cone,
+            corrupt_range,
+            corrupt_radius,
+            corrupt_offset,
+            corrupt_pos,
+        ];
+        let pick_fwd = pick_best_interact_target([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], &fwd_order, &bad_cfg, None)
+            .expect("valid target wins despite corrupt siblings and bad config");
+        let pick_rev = pick_best_interact_target([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], &rev_order, &bad_cfg, None)
+            .expect("reversed slice picks identical winner");
+        assert_eq!(pick_fwd.scored.id, 10);
+        assert_eq!(pick_rev.scored.id, 10);
+        assert_eq!(pick_fwd.scored.total_score, pick_rev.scored.total_score);
+        assert!(pick_fwd.scored.total_score.is_finite());
+
+        // HoldInteractTracker NaN/Inf/negative dt safety.
+        let mut tracker = HoldInteractTracker::with_config(HoldInteractConfig {
+            tap_max_sec: f32::NAN,
+            hold_threshold_sec: -1.0,
+            vacuum_radius_uu: f32::INFINITY,
+        });
+        assert_eq!(tracker.config(), HoldInteractConfig::default());
+        for bad_dt in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -2.0, 0.0] {
+            assert_eq!(
+                tracker.update(bad_dt, true, HoldAimedTarget::Consumable { id: 1 }, false),
+                HoldInteractOutcome::None
+            );
+            assert_eq!(tracker.held_sec(), 0.0);
+        }
+
+        // VacuumLootCandidates NaN/Inf safety & permutation determinism.
+        let mut vac_a = VacuumLootCandidates::new();
+        let mut vac_b = VacuumLootCandidates::new();
+        let pools = VacuumPoolState {
+            health: 50.0,
+            max_health: 100.0,
+            ..VacuumPoolState::default()
+        };
+        let vac_items = [
+            VacuumLootItem::new(90, [f32::NAN, 0.0, 0.0], VacuumLootKind::Cash { amount: 10 }),
+            VacuumLootItem::new(91, [50.0, 0.0, 0.0], VacuumLootKind::Health { amount: f32::NAN }),
+            VacuumLootItem::new(30, [100.0, 0.0, 0.0], VacuumLootKind::Cash { amount: 5 }),
+            VacuumLootItem::new(10, [100.0, 0.0, 0.0], VacuumLootKind::Cash { amount: 5 }),
+            VacuumLootItem::new(20, [50.0, 0.0, 0.0], VacuumLootKind::Cash { amount: 5 }),
+        ];
+        let mut vac_items_rev = vac_items;
+        vac_items_rev.reverse();
+
+        assert!(vac_a.collect([f32::NAN, 0.0, 0.0], 380.0, &pools, &vac_items).is_empty());
+        assert!(vac_a.collect([0.0, 0.0, 0.0], f32::NAN, &pools, &vac_items).is_empty());
+        assert!(vac_a.collect([0.0, 0.0, 0.0], -10.0, &pools, &vac_items).is_empty());
+
+        let ids_a = vac_a.collect([0.0, 0.0, 0.0], 380.0, &pools, &vac_items).to_vec();
+        let ids_b = vac_b.collect([0.0, 0.0, 0.0], 380.0, &pools, &vac_items_rev).to_vec();
+        assert_eq!(ids_a, vec![20, 10, 30]);
+        assert_eq!(ids_a, ids_b, "vacuum order must be deterministic across slice permutations");
+
+        // NaN health pool rejects health vials conservatively while still collecting cash.
+        let nan_health_pools = VacuumPoolState {
+            health: f32::NAN,
+            max_health: 100.0,
+            ..VacuumPoolState::default()
+        };
+        let health_and_cash = [
+            VacuumLootItem::new(1, [40.0, 0.0, 0.0], VacuumLootKind::Health { amount: 25.0 }),
+            VacuumLootItem::new(2, [40.0, 0.0, 0.0], VacuumLootKind::Cash { amount: 10 }),
+        ];
+        assert_eq!(
+            vac_a.collect_default_radius([0.0, 0.0, 0.0], &nan_health_pools, &health_and_cash),
+            &[2]
+        );
+    }
+
+    #[test]
+    fn zero_allocation_focus_cache_avoids_prompt_rebuild_churn_during_idle_look_around() {
+        let mut cache = InteractFocusCache::new().with_candidate_capacity(16);
+        let eye = [0.0, 0.0, 64.0];
+        let target_a =
+            InteractTargetCandidate::new(42, InteractCandidateKind::LootPickup, [120.0, 0.0, 64.0])
+                .with_equippable_gear(true);
+        let target_b =
+            InteractTargetCandidate::new(77, InteractCandidateKind::NpcTalk, [120.0, 95.0, 64.0]);
+
+        // Cold idle frames looking at empty air emit IdleNone with zero prompt rebuilds.
+        for _ in 0..100 {
+            cache.begin_frame();
+            cache.push_candidate(target_a);
+            cache.push_candidate(target_b);
+            let upd = cache.resolve_focus_with_prompt(
+                eye,
+                [-1.0, 0.0, 0.0],
+                0,
+                |_pick, primary, _sec, _subj| primary.push_str("[E] Should Not Run"),
+            );
+            assert_eq!(upd, InteractFocusUpdate::IdleNone);
+        }
+        assert_eq!(cache.prompt_rebuilds(), 0);
+        assert_eq!(cache.cached_primary_prompt(), "");
+
+        // First frame aiming at target A builds the prompt once.
+        cache.begin_frame();
+        cache.push_candidate(target_a);
+        cache.push_candidate(target_b);
+        let first = cache.resolve_focus_with_prompt(eye, [1.0, 0.0, 0.0], 1, |_pick, primary, sec, subj| {
+            primary.push_str("[E] Pick Up");
+            sec.push_str("[Hold E] Equip");
+            subj.push_str("Synthetic Pistol");
+        });
+        assert!(matches!(first, InteractFocusUpdate::Changed(p) if p.scored.id == 42));
+        assert_eq!(cache.prompt_rebuilds(), 1);
+        assert_eq!(cache.cached_primary_prompt(), "[E] Pick Up");
+        assert_eq!(cache.cached_secondary_prompt(), Some("[Hold E] Equip"));
+        assert_eq!(cache.cached_subject_label(), Some("Synthetic Pistol"));
+        assert_eq!(cache.cached_hud_frame_hint(), "pickup");
+
+        let cap_candidates = cache.candidates_buf.capacity();
+        let cap_primary = cache.cached_primary_prompt.capacity();
+        let cap_secondary = cache.cached_secondary_prompt.capacity();
+
+        // 500 idle look-around frames with small aim sway staying on target A: ZERO rebuilds, ZERO buffer growth!
+        for i in 0..500 {
+            let sway = ((i % 11) as f32 - 5.0) * 0.005;
+            cache.begin_frame();
+            cache.push_candidate(target_a);
+            cache.push_candidate(target_b);
+            let upd = cache.resolve_focus_with_prompt(
+                eye,
+                [1.0, sway, 0.0],
+                1,
+                |_pick, _p, _s, _sub| panic!("prompt closure must not run on Unchanged frame"),
+            );
+            assert!(matches!(upd, InteractFocusUpdate::Unchanged(p) if p.scored.id == 42));
+        }
+        assert_eq!(cache.prompt_rebuilds(), 1);
+        assert_eq!(cache.candidates_buf.capacity(), cap_candidates);
+        assert_eq!(cache.cached_primary_prompt.capacity(), cap_primary);
+        assert_eq!(cache.cached_secondary_prompt.capacity(), cap_secondary);
+
+        // Bumping prompt_revision (e.g. backpack became full) triggers a single clean rebuild.
+        cache.begin_frame();
+        cache.push_candidate(target_a);
+        let rev_upd = cache.resolve_focus_with_prompt(eye, [1.0, 0.0, 0.0], 2, |_pick, primary, sec, subj| {
+            primary.push_str("[E] Backpack Full");
+            sec.push_str("[Hold E] Swap Equip");
+            subj.push_str("Synthetic Pistol");
+        });
+        assert!(matches!(rev_upd, InteractFocusUpdate::Changed(p) if p.scored.id == 42));
+        assert_eq!(cache.prompt_rebuilds(), 2);
+        assert_eq!(cache.cached_primary_prompt(), "[E] Backpack Full");
+
+        // Looking away emits Cleared once, then IdleNone without further rebuilds.
+        cache.begin_frame();
+        cache.push_candidate(target_a);
+        let cleared = cache.resolve_focus(eye, [-1.0, 0.0, 0.0], 2);
+        assert_eq!(cleared, InteractFocusUpdate::Cleared { previous_id: 42 });
+        assert_eq!(cache.active_id(), None);
+        assert_eq!(cache.cached_primary_prompt(), "");
+        assert_eq!(cache.cached_secondary_prompt(), None);
+        assert_eq!(cache.resolve_focus(eye, [-1.0, 0.0, 0.0], 2), InteractFocusUpdate::IdleNone);
+
+        // InteractPromptArbiter::select_target_copy preserves hysteresis zero-alloc.
+        let mut arbiter = InteractPromptArbiter::new();
+        let a_pick = arbiter
+            .select_target_copy(eye, [1.0, 0.0, 0.0], &[target_a, target_b])
+            .expect("arbiter picks target A");
+        assert_eq!(a_pick.scored.id, 42);
+        assert_eq!(arbiter.active_id(), Some(42));
+        assert_eq!(arbiter.active_kind(), Some(InteractCandidateKind::LootPickup));
     }
 }
