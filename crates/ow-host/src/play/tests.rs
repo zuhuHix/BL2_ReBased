@@ -9369,7 +9369,7 @@ fn w5_int_ads_scales_mouse_sensitivity_and_cancels_on_reload() {
     let measured_scale = f64::from(delta_yaw) / f64::from(dx * (steps as i32));
     assert!(
         (measured_scale - expected_scale).abs() < 1e-3,
-        "ADS dx=10 sensitivity scale mismatch: measured={measured_scale:.6}, expected={expected_scale:.6} (delta_yaw={delta_yaw})"
+        "ADS dx=10 sensitivity scale mismatch: measured={measured_scale:?}, expected={expected_scale:?} (delta_yaw={delta_yaw})"
     );
 
     // Starting manual reload [R] while RMB is still held MUST immediately cancel ADS & hide scope.
@@ -9672,7 +9672,7 @@ fn w5_int_opening_locks_movement_and_look_and_emits_white_fade() {
     let moved_dist = ow_core::num::sqrt_f64(dx * dx + dy * dy);
     assert!(
         moved_dist > 10.0,
-        "WASD movement MUST unlock after Act2WelcomeEcho completes (moved {moved_dist:.2} uu; loc={:?}, phys={:?}, move_locked={}, eye_rip={:?}, down={:?})",
+        "WASD movement MUST unlock after Act2WelcomeEcho completes (moved {moved_dist:?} uu; loc={:?}, phys={:?}, move_locked={}, eye_rip={:?}, down={:?})",
         sim.mover.location,
         sim.mover.physics,
         sim.early_campaign().unwrap().is_opening_movement_locked(),

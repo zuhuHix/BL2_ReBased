@@ -93,7 +93,7 @@ fn find_export_location_by_leaf(pkg: &Package, leaf_name: &str) -> Option<(Strin
 fn xy_dist(a: [f32; 3], b: [f32; 3]) -> f64 {
     let dx = f64::from(a[0]) - f64::from(b[0]);
     let dy = f64::from(a[1]) - f64::from(b[1]);
-    (dx * dx + dy * dy).sqrt()
+    ow_core::num::sqrt_f64(dx * dx + dy * dy)
 }
 
 #[test]
@@ -144,9 +144,9 @@ fn glacial_opening_move_nodes_doors_and_clips_real_install_parity() {
         find_export_location_by_leaf(&persistent_pkg, "WillowCoopPlayerStart_1")
             .or_else(|| find_export_location_by_leaf(&dynamic_pkg, "WillowCoopPlayerStart_1"))
             .unwrap_or_else(|| (stage_path.clone(), stage_pos));
+    let spawn_stage_uu = xy_dist(player_start_pos, stage_pos);
     eprintln!(
-        "Resolved landmarks: stage={stage_path}, front={front_path}, rear={rear_path}, spawn->stage={:.1} uu",
-        xy_dist(player_start_pos, stage_pos)
+        "Resolved landmarks: stage={stage_path}, front={front_path}, rear={rear_path}, spawn->stage={spawn_stage_uu:?} uu"
     );
     assert!(
         xy_dist(player_start_pos, stage_pos) <= 600.0,
@@ -190,11 +190,11 @@ fn glacial_opening_move_nodes_doors_and_clips_real_install_parity() {
             }
             assert!(
                 hop <= 2_500.0,
-                "{label} hop {i} exceeded 2,500 uu ({hop:.1} uu) — air-bridge shortcut leaked!"
+                "{label} hop {i} exceeded 2,500 uu ({hop:?} uu) — air-bridge shortcut leaked!"
             );
             prev = wp;
         }
-        eprintln!("{label} max consecutive horizontal hop = {max_hop:.1} uu (<= 2500.0 uu OK)");
+        eprintln!("{label} max consecutive horizontal hop = {max_hop:?} uu (<= 2500.0 uu OK)");
     }
 
     // 4. Verify cooked `Claptrap` & `BossKnuckleDragger` animation clips resolve to exact roles!

@@ -14423,7 +14423,7 @@ mod tests {
             let hop = sqrt_f64(dx * dx + dy * dy);
             assert!(
                 hop <= MAX_LINK_HOP_DIST_UU + 1.0,
-                "every hop must stay <= {MAX_LINK_HOP_DIST_UU} uu (got {hop:.1} uu from {prev:?} to {wp:?})"
+                "every hop must stay <= {MAX_LINK_HOP_DIST_UU} uu (got {hop:?} uu from {prev:?} to {wp:?})"
             );
             prev = wp;
         }

@@ -4312,13 +4312,19 @@ mod phaselock_arms_tests {
         let id = [0.0f32, 0.0, 0.0, 1.0];
         // Unarmed idle has a static -30 deg pitch bias (simulating the bias seen when referencing unarmed_idle!).
         let half_neg30 = (-15.0_f32).to_radians();
-        let biased_idle_rot = [0.0, half_neg30.sin(), 0.0, half_neg30.cos()];
+        let biased_idle_rot = [
+            0.0,
+            ow_core::num::sin_f32(half_neg30),
+            0.0,
+            ow_core::num::cos_f32(half_neg30),
+        ];
         let end_pos = [9.4f32, -2.1, -0.4];
         let start_pos = [3.4f32, -26.1, -125.4];
         // Standing end pose has identity rotation; start pose has +30 deg pitch / +20 deg yaw / -10 deg roll.
         let q_axis = |axis: [f32; 3], deg: f32| -> [f32; 4] {
             let h = (deg * 0.5).to_radians();
-            [axis[0] * h.sin(), axis[1] * h.sin(), axis[2] * h.sin(), h.cos()]
+            let s = ow_core::num::sin_f32(h);
+            [axis[0] * s, axis[1] * s, axis[2] * s, ow_core::num::cos_f32(h)]
         };
         let q_mul_f32 = |a: [f32; 4], b: [f32; 4]| -> [f32; 4] {
             [
@@ -4361,7 +4367,9 @@ mod phaselock_arms_tests {
                         start_rot[2] * (1.0 - u),
                         dot * (1.0 - u) + u,
                     ];
-                    let len = (raw[0] * raw[0] + raw[1] * raw[1] + raw[2] * raw[2] + raw[3] * raw[3]).sqrt();
+                    let len = ow_core::num::sqrt_f32(
+                        raw[0] * raw[0] + raw[1] * raw[1] + raw[2] * raw[2] + raw[3] * raw[3],
+                    );
                     [raw[0] / len, raw[1] / len, raw[2] / len, raw[3] / len]
                 };
                 BoneTransform::new(rot, pos)
