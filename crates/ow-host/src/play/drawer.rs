@@ -570,6 +570,10 @@ pub struct PlayDrawer {
     /// Last NPC subtitle speaker name routed through `PlayAudioBridge::try_play_npc_voice` so one line
     /// triggers one voice attempt without per-frame spam (lane WFG-INT / WF3).
     pub(super) last_npc_subtitle_speaker: Option<String>,
+    /// True once a real `VoiceOverBus` story/ECHO dialog line has been queued or played on `self.audio`,
+    /// letting `resolved_echo_and_subtitle` treat `audio.engine().active_dialog()` as authoritative
+    /// without letting stale fallback timers resurrect finished ECHO banners (UNVERIFIED host sync).
+    pub(super) audio_saw_story_dialog: bool,
     /// Accumulator pacing periodic elemental status-tick VFX particles on afflicted enemies (lane WAB-INT; UNVERIFIED).
     pub(super) status_vfx_accum: f32,
     /// Horizontal world field of view in degrees at 16:9 (`MIN_FOV_DEG..=MAX_FOV_DEG`, default
@@ -740,6 +744,7 @@ impl PlayDrawer {
             biome_atmosphere: None,
             driving_vehicle_hud: None,
             last_npc_subtitle_speaker: None,
+            audio_saw_story_dialog: false,
             status_vfx_accum: 0.0,
             fov_deg: PLAY_DEFAULT_FOV_DEG,
             format: None,
@@ -1858,20 +1863,31 @@ impl PlayDrawer {
                     st.weapon_out = false;
                 }
                 let boss_card_active = self.boss_intro_card.is_some();
+                let (live_echo, live_subtitle, live_subtitle_dur) = if boss_card_active {
+                    (None, None, None)
+                } else {
+                    resolve_live_echo_and_subtitle(
+                        self.audio.is_some(),
+                        self.audio_saw_story_dialog,
+                        self.audio.as_ref().and_then(|a| a.engine().active_dialog()),
+                        self.audio
+                            .as_ref()
+                            .is_some_and(|a| a.engine().dialog_queue().pending_count() > 0),
+                        self.echo_caller.as_ref(),
+                        self.dialog_subtitle
+                            .as_ref()
+                            .map(|sub| (sub.speaker.clone(), sub.line.clone())),
+                    )
+                };
                 st.hud_booted = self.hud_booted;
                 st.boss_intro_card = self.boss_intro_card.clone();
                 st.world_discovery = (!boss_card_active).then(|| active_world_discovery.clone()).flatten();
-                st.echo_caller = (!boss_card_active).then(|| self.echo_caller.clone()).flatten();
+                st.echo_caller = live_echo;
                 st.mission_fanfare = (!boss_card_active).then(|| self.mission_fanfare.clone()).flatten();
                 st.hud_bootup = (!boss_card_active).then_some(self.hud_bootup).flatten();
                 st.world_waypoint = (!boss_card_active).then_some(self.world_waypoint).flatten();
-                st.dialog_subtitle = (!boss_card_active)
-                    .then(|| {
-                        self.dialog_subtitle
-                            .as_ref()
-                            .map(|sub| (sub.speaker.clone(), sub.line.clone()))
-                    })
-                    .flatten();
+                st.dialog_subtitle = live_subtitle;
+                st.dialog_subtitle_duration_sec = live_subtitle_dur;
                 if ui
                     .as_ref()
                     .is_some_and(WindowedUiLayer::is_bl2_minimap_ready)
@@ -3896,6 +3912,9 @@ impl Drawer for PlayDrawer {
             // currently playing so Claptrap never speaks two overlapping lines simultaneously.
             let story_vo_busy = !snapshot.story_dialog_requests.is_empty()
                 || audio.engine().active_dialog().is_some();
+            if story_vo_busy {
+                self.audio_saw_story_dialog = true;
+            }
             if current_speaker != self.last_npc_subtitle_speaker {
                 if !story_vo_busy
                     && let Some(ref speaker) = current_speaker
@@ -4746,22 +4765,33 @@ impl Drawer for PlayDrawer {
                         st.weapon_out = false;
                     }
                     let boss_card_active = self.boss_intro_card.is_some();
+                    let (live_echo, live_subtitle, live_subtitle_dur) = if boss_card_active {
+                        (None, None, None)
+                    } else {
+                        resolve_live_echo_and_subtitle(
+                            self.audio.is_some(),
+                            self.audio_saw_story_dialog,
+                            self.audio.as_ref().and_then(|a| a.engine().active_dialog()),
+                            self.audio
+                                .as_ref()
+                                .is_some_and(|a| a.engine().dialog_queue().pending_count() > 0),
+                            self.echo_caller.as_ref(),
+                            self.dialog_subtitle
+                                .as_ref()
+                                .map(|sub| (sub.speaker.clone(), sub.line.clone())),
+                        )
+                    };
                     st.hud_booted = self.hud_booted;
                     st.boss_intro_card = self.boss_intro_card.clone();
                     st.world_discovery = (!boss_card_active)
                         .then(|| active_world_discovery.clone())
                         .flatten();
-                    st.echo_caller = (!boss_card_active).then(|| self.echo_caller.clone()).flatten();
+                    st.echo_caller = live_echo;
                     st.mission_fanfare = (!boss_card_active).then(|| self.mission_fanfare.clone()).flatten();
                     st.hud_bootup = (!boss_card_active).then_some(self.hud_bootup).flatten();
                     st.world_waypoint = (!boss_card_active).then_some(self.world_waypoint).flatten();
-                    st.dialog_subtitle = (!boss_card_active)
-                        .then(|| {
-                            self.dialog_subtitle
-                                .as_ref()
-                                .map(|sub| (sub.speaker.clone(), sub.line.clone()))
-                        })
-                        .flatten();
+                    st.dialog_subtitle = live_subtitle;
+                    st.dialog_subtitle_duration_sec = live_subtitle_dur;
                     if ui.is_bl2_minimap_ready()
                         && let Some(ref mm) = self.minimap
                         && mm.visible
@@ -6615,6 +6645,138 @@ mod tests {
         assert!(drawer.title_card_fov_deg.is_none());
         assert_eq!(drawer.view.expect("restored base view").eye, base_view.eye);
     }
+
+    #[test]
+    fn w6b_live_audio_dialog_drives_angel_echo_and_subtitle_without_early_expiry() {
+        let mut q = crate::audio::DialogQueueState::new();
+        let _ = q.enqueue(
+            crate::audio::DialogLineRequest {
+                line_id: 1,
+                speaker: "Claptrap".to_string(),
+                subtitle_text: "Synthetic follow line".to_string(),
+                portrait_hint: None,
+                wem_source_id: None,
+                event_name: Some("VO_SYNTH_FOLLOW".to_string()),
+                is_echo: false,
+                priority: 92,
+                fallback_duration_sec: 4.5,
+            },
+            None,
+        );
+        let _ = q.enqueue(
+            crate::audio::DialogLineRequest {
+                line_id: 2,
+                speaker: "Angel".to_string(),
+                subtitle_text: "Synthetic angel echo line".to_string(),
+                portrait_hint: Some("Echo-Angel".to_string()),
+                wem_source_id: None,
+                event_name: Some("VO_SYNTH_ANGEL".to_string()),
+                is_echo: true,
+                priority: 90,
+                fallback_duration_sec: 8.5,
+            },
+            None,
+        );
+
+        // While Claptrap speaks in person (non-ECHO), ECHO banner stays hidden even if fallback says active.
+        let stale_fallback = EchoCallerHudState {
+            caller_name: "Angel".to_string(),
+            portrait_url: None,
+            static_interference: false,
+            active: true,
+        };
+        let (echo_0, sub_0, dur_0) = resolve_live_echo_and_subtitle(
+            true,
+            true,
+            q.active_dialog(),
+            q.pending_count() > 0,
+            Some(&stale_fallback),
+            Some(("Angel".to_string(), "Stale".to_string())),
+        );
+        assert!(echo_0.is_none(), "non-ECHO speaker must not raise Angel's ECHO banner");
+        assert_eq!(sub_0, Some(("Claptrap".to_string(), "Synthetic follow line".to_string())));
+        assert_eq!(dur_0, Some(4.5));
+
+        // Advance past Claptrap's 4.5s line: Angel promotes automatically even when fallback has expired (None).
+        let _ = q.advance(4.6);
+        let (echo_1, sub_1, dur_1) = resolve_live_echo_and_subtitle(
+            true,
+            true,
+            q.active_dialog(),
+            q.pending_count() > 0,
+            None,
+            None,
+        );
+        let echo_1 = echo_1.expect("Angel ECHO banner must appear as soon as Angel starts on VoiceOverBus");
+        assert_eq!(echo_1.caller_name, "Angel");
+        assert!(echo_1.active);
+        assert!(echo_1.portrait_url.as_deref().is_some_and(|u| u.ends_with(".swf")));
+        assert_eq!(sub_1, Some(("Angel".to_string(), "Synthetic angel echo line".to_string())));
+        assert_eq!(dur_1, Some(8.5));
+
+        // Advance past Angel's full 8.5s clip: ECHO clears cleanly even if a fallback banner still lingers.
+        let _ = q.advance(9.0);
+        let (echo_2, _, _) = resolve_live_echo_and_subtitle(
+            true,
+            true,
+            q.active_dialog(),
+            q.pending_count() > 0,
+            Some(&stale_fallback),
+            None,
+        );
+        assert!(echo_2.is_none(), "finished Wwise ECHO must not be resurrected by stale fallback");
+
+        // Headless/no-audio fallback still works when audio_attached == false.
+        let (echo_hl, sub_hl, dur_hl) = resolve_live_echo_and_subtitle(
+            false,
+            false,
+            None,
+            false,
+            Some(&stale_fallback),
+            Some(("Angel".to_string(), "Headless line".to_string())),
+        );
+        assert_eq!(echo_hl.as_ref().map(|e| e.caller_name.as_str()), Some("Angel"));
+        assert_eq!(sub_hl, Some(("Angel".to_string(), "Headless line".to_string())));
+        assert!(dur_hl.is_none());
+    }
+}
+
+/// Pure helper resolving HUD `(echo_caller, dialog_subtitle, dialog_subtitle_duration_sec)` from the
+/// live [`crate::audio::ActiveDialogLine`] when audio is attached, falling back to `EarlyCampaignController`
+/// timers only in headless/no-audio runs (UNVERIFIED host sync).
+fn resolve_live_echo_and_subtitle(
+    audio_attached: bool,
+    audio_saw_story_dialog: bool,
+    live_line: Option<&crate::audio::ActiveDialogLine>,
+    live_pending: bool,
+    fallback_echo: Option<&EchoCallerHudState>,
+    fallback_subtitle: Option<(String, String)>,
+) -> (
+    Option<EchoCallerHudState>,
+    Option<(String, String)>,
+    Option<f32>,
+) {
+    if audio_attached {
+        if let Some(line) = live_line {
+            let echo = line.is_echo.then(|| EchoCallerHudState {
+                caller_name: line.speaker.clone(),
+                portrait_url: Some(ow_assets::swf_movie::resolve_echo_portrait_url(
+                    line.portrait_hint.as_deref().unwrap_or(&line.speaker),
+                )),
+                static_interference: false,
+                active: true,
+            });
+            let subtitle = (!line.subtitle_text.trim().is_empty())
+                .then(|| (line.speaker.clone(), line.subtitle_text.clone()));
+            let duration = (line.total_duration_sec.is_finite() && line.total_duration_sec > 0.0)
+                .then_some(line.total_duration_sec);
+            return (echo, subtitle, duration);
+        }
+        if live_pending || audio_saw_story_dialog {
+            return (None, fallback_subtitle, None);
+        }
+    }
+    (fallback_echo.cloned(), fallback_subtitle, None)
 }
 
 /// Computes the vertical ceiling (`y` in pixels) above which `+XP` popups and level-up banners
