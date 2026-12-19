@@ -53,10 +53,14 @@
 //!     titles/summaries/rewards are hydrated at runtime from the player's installed `.upk`/`.int`
 //!     data via `CampaignMissionRunner::hydrate_from_cooked`).
 //!   - Multi-elemental Rock, Paper, Genocide firing-range trial states (`RockPaperGenocideState`:
-//!     Fire, Shock, Corrosive, Slag), default dummy HP/shield capacities, respawn timer
+//!     Fire, Shock, Corrosive, Slag), discovered Marcus/TargetDummy anchors (`SanctuaryMissionAnchors`),
+//!     strictly non-hostile target dummies (`can_attack = false`), borrowed elemental pistol descriptors
+//!     (`BorrowedMissionWeaponSpec`, `BorrowedWeaponAction`), `1/4`..`4/4` checklist & waypoint switching
+//!     (`RockPaperGenocideWaypoint`), default dummy HP/shield capacities, respawn timer
 //!     (`DEFAULT_RANGE_DUMMY_RESPAWN_SEC = 8.0 s`), invulnerable range-test mode, ray-vs-capsule
-//!     hit registration, fallback XP/credit rewards, and live slice-link telemetry snapshots
-//!     (`PlaySliceTelemetrySnapshot`, `PlaySliceMilestoneEvent`; all `UNVERIFIED` host stand-ins).
+//!     hit registration, fallback XP/credit rewards, save persistence records, and live slice-link
+//!     telemetry snapshots (`PlaySliceTelemetrySnapshot`, `PlaySliceMilestoneEvent`; all `UNVERIFIED`
+//!     host stand-ins; extended in lane WD-8).
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -73,7 +77,7 @@ use ow_core::num::{
 use ow_core::units::Rotator;
 use ow_mission::interactive::PLAYER_INTERACTION_DISTANCE;
 use ow_package::store::PackageStore;
-use ow_save::model::{HOST_SESSION_VERSION, PlayerSaveGame};
+use ow_save::model::{HOST_SESSION_VERSION, PlayerSaveGame, SaveMissionRecord, SaveMissionStatus};
 
 use crate::anim::arms::ArmsAction;
 use crate::anim::pawns::{EnemyAnimClipKind, PawnPoseState, PawnRole, WorldPawnSnapshot};
@@ -84,8 +88,11 @@ use crate::hud_movie::{MissionTrackerLine, MissionTrackerState};
 use crate::inventory_movie::status_tabs::{
     MapLandmarkView, MissionEntryView, MissionLogTabView, MissionObjectiveView,
 };
+use crate::loadout::{GestaltParts, LoadoutSlot, WeaponFamily};
 use crate::play::PlayWorld;
 use crate::sim::{Snapshot, WorldAudioCue};
+use crate::weapon::WeaponStats;
+use crate::weapon_firing_data::{DamageElement as FiringDamageElement, StatusEffectSpec};
 use crate::world::PawnActor;
 
 /// Map landmark view consumed by `MapTabView::landmarks` and `Bl2MapDriver` (supports `"eligible"`,
@@ -104,6 +111,28 @@ pub const SANCTUARY_CORROSIVE_MISSION_PATH: &str =
 
 /// Object path of Sanctuary's Slag Mission in `Startup.upk` (`GD_Z1_RockPaperGenocide`).
 pub const SANCTUARY_SLAG_MISSION_PATH: &str = "GD_Z1_RockPaperGenocide.M_RockPaperGenocide_Slag";
+
+/// Alternate stock `Startup.upk` object path for the Slag trial (`BEHAVIOR_DATA_DECODE.md`;
+/// accepted alongside [`SANCTUARY_SLAG_MISSION_PATH`] during save restore).
+pub const SANCTUARY_SLAG_MISSION_AMP_ALIAS: &str =
+    "GD_Z1_RockPaperGenocide.M_RockPaperGenocide_Amp";
+
+/// Confirmed `MissionWeaponBalanceDefinition` object path for Marcus's lent Fire training pistol
+/// (`SANCTUARY_RPG_MISSION.md`, `WEAPON_BALANCE_DECODE.md`; object name only, `AGENTS.md` rule 1).
+pub const SANCTUARY_FIRE_MISSION_WEAPON_PATH: &str =
+    "GD_Z1_RockPaperGenocideData.MW_RockPaper_Fire";
+
+/// Stable host item ID for Marcus's borrowed Stage 1 Fire training pistol (`UNVERIFIED`).
+pub const BORROWED_WEAPON_FIRE_ID: &str = "SanctuarySlice.BorrowedWeapon_FirePistol";
+
+/// Stable host item ID for Marcus's borrowed Stage 2 Shock training pistol (`UNVERIFIED`).
+pub const BORROWED_WEAPON_SHOCK_ID: &str = "SanctuarySlice.BorrowedWeapon_ShockPistol";
+
+/// Stable host item ID for Marcus's borrowed Stage 3 Corrosive training pistol (`UNVERIFIED`).
+pub const BORROWED_WEAPON_CORROSIVE_ID: &str = "SanctuarySlice.BorrowedWeapon_CorrosivePistol";
+
+/// Stable host item ID for Marcus's borrowed Stage 4 Slag training pistol (`UNVERIFIED`).
+pub const BORROWED_WEAPON_SLAG_ID: &str = "SanctuarySlice.BorrowedWeapon_SlagPistol";
 
 /// Default mission giver name used in aim prompts and map markers (NPC name only; `AGENTS.md` rule 1).
 pub const DEFAULT_GIVER_NAME: &str = "Marcus";
@@ -1516,6 +1545,10 @@ pub struct RangeKillEvent {
     pub location: [f64; 3],
     pub was_fire: bool,
     pub spawn_loot_drop: bool,
+    /// Primary damage element that delivered the killing blow (`UNVERIFIED` host stand-in).
+    pub killing_element: DamageElement,
+    /// True when the combatant had active Slag amplification at the instant of death (`UNVERIFIED`).
+    pub was_slagged_at_death: bool,
 }
 
 /// Convenience alias for [`SanctuaryRangeCombatant`].
@@ -1593,6 +1626,9 @@ pub struct SanctuaryRangeCombatant {
     pub max_hp: f64,
     pub alive: bool,
     pub hostile: bool,
+    /// Explicit offensive-capability guard (`false` for all Sanctuary firing-range target dummies
+    /// so safe-hub targets can never shoot back; `UNVERIFIED` host invariant).
+    pub can_attack: bool,
     pub attack_cooldown_sec: f32,
     pub attack_interval_sec: f32,
     pub attack_damage: f32,
@@ -1696,6 +1732,7 @@ impl SanctuaryRangeCombatant {
             max_hp: DEFAULT_RANGE_DUMMY_HP,
             alive: true,
             hostile: false,
+            can_attack: false,
             attack_cooldown_sec: 0.0,
             attack_interval_sec: 0.0,
             attack_damage: 0.0,
@@ -1759,6 +1796,7 @@ impl SanctuaryRangeCombatant {
             max_hp: DEFAULT_RANGE_SKIRMISHER_HP,
             alive: true,
             hostile: true,
+            can_attack: true,
             attack_cooldown_sec: DEFAULT_SKIRMISHER_ATTACK_INTERVAL_SEC,
             attack_interval_sec: DEFAULT_SKIRMISHER_ATTACK_INTERVAL_SEC,
             attack_damage: DEFAULT_SKIRMISHER_ATTACK_DAMAGE,
@@ -1810,9 +1848,9 @@ impl SanctuaryRangeCombatant {
         }
     }
 
-    /// Creates a firing-range target dummy configured for one of Marcus's four elemental
-    /// Rock, Paper, Genocide trials (`Fire` = Flesh, `Shock` = Shielded, `Corrosive` = Armored,
-    /// `Slag` = Flesh; `UNVERIFIED` host stand-in).
+    /// Creates a strictly non-hostile firing-range target dummy configured for one of Marcus's four
+    /// elemental Rock, Paper, Genocide trials (`Fire` = Flesh, `Shock` = Shielded, `Corrosive` =
+    /// Armored, `Slag` = Flesh; `hostile = false`, `can_attack = false`, `UNVERIFIED` host stand-in).
     pub fn new_elemental_trial_dummy(
         trial: RockPaperGenocideElement,
         location: [f64; 3],
@@ -1821,6 +1859,9 @@ impl SanctuaryRangeCombatant {
         dummy.id = trial.dummy_id().to_string();
         dummy.name = trial.dummy_name().to_string();
         dummy.armor_kind = trial.dummy_armor_kind();
+        dummy.hostile = false;
+        dummy.can_attack = false;
+        dummy.ai_behavior = EnemyAiBehavior::StationaryDummy;
         let hp = trial.dummy_hp();
         dummy.hp = hp;
         dummy.max_hp = hp;
@@ -1829,6 +1870,12 @@ impl SanctuaryRangeCombatant {
             dummy = dummy.with_shield(shield);
         }
         dummy
+    }
+
+    /// True when this combatant is a strictly non-hostile target dummy that can never attack the
+    /// player (`!self.hostile && !self.can_attack`; `UNVERIFIED` safe-hub invariant).
+    pub const fn is_non_hostile_dummy(&self) -> bool {
+        !self.hostile && !self.can_attack
     }
 
     /// Creates a dynamic melee/Bullymong enemy combatant using the full [`EnemyBehaviorPhase`] state
@@ -2108,7 +2155,7 @@ impl SanctuaryRangeCombatant {
             DEFAULT_COMBATANT_CAPSULE_RADIUS_UU,
         );
 
-        if self.hostile {
+        if self.hostile && self.can_attack {
             self.attack_interval_sec = sanitize_positive_f32(
                 self.attack_interval_sec,
                 DEFAULT_SKIRMISHER_ATTACK_INTERVAL_SEC,
@@ -2126,16 +2173,23 @@ impl SanctuaryRangeCombatant {
                 DEFAULT_SKIRMISHER_ATTACK_RANGE_UU,
             );
         } else {
+            if !self.hostile {
+                self.can_attack = false;
+                self.aggro_radius_uu = 0.0;
+            }
             self.attack_interval_sec = 0.0;
             self.attack_cooldown_sec = 0.0;
             self.attack_damage = 0.0;
             self.attack_range_uu = 0.0;
+            self.melee_combat_ai = false;
+            self.can_leap = false;
+            self.can_throw_rock = false;
         }
 
         self.phase_elapsed_s = sanitize_non_negative_f32(self.phase_elapsed_s, 0.0);
         self.aggro_radius_uu = sanitize_non_negative_f64(
             self.aggro_radius_uu,
-            if self.hostile {
+            if self.hostile && self.can_attack {
                 DEFAULT_AI_AGGRO_RADIUS_UU
             } else {
                 0.0
@@ -2526,6 +2580,67 @@ impl SanctuaryRangeCombatState {
         self.spawn_combatant(dummy)
     }
 
+    /// Removes a tracked combatant by actor `id`, returning `true` when one was removed.
+    pub fn remove_combatant_by_id(&mut self, id: &str) -> bool {
+        let before = self.combatants.len();
+        self.combatants.retain(|c| c.id != id);
+        if self.combatants.len() != before {
+            self.bump_revision();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Removes every hostile or attack-capable combatant from this range state so Sanctuary's
+    /// firing range remains a strictly safe hub (`UNVERIFIED` host guard). Returns the count removed.
+    pub fn remove_hostile_combatants(&mut self) -> usize {
+        let before = self.combatants.len();
+        self.combatants.retain(|c| !c.hostile && !c.can_attack);
+        let removed = before.saturating_sub(self.combatants.len());
+        if removed > 0 {
+            self.bump_revision();
+        }
+        removed
+    }
+
+    /// Returns `true` if any tracked combatant is hostile or can attack.
+    pub fn has_hostile_combatants(&self) -> bool {
+        self.combatants.iter().any(|c| c.hostile || c.can_attack)
+    }
+
+    /// Removes all Sanctuary firing-range target dummies (the four elemental trial dummies plus
+    /// legacy [`RANGE_TARGET_DUMMY_ID`]), returning the count removed (`UNVERIFIED`).
+    pub fn clear_elemental_trial_dummies(&mut self) -> usize {
+        let before = self.combatants.len();
+        self.combatants.retain(|c| {
+            c.id != RANGE_TARGET_DUMMY_ID && !RockPaperGenocideElement::is_trial_dummy_id(&c.id)
+        });
+        let removed = before.saturating_sub(self.combatants.len());
+        if removed > 0 {
+            self.bump_revision();
+        }
+        removed
+    }
+
+    /// Immediately revives and resets a tracked combatant by `id` at its spawn anchor with full
+    /// HP/shield and all status effects cleared (`UNVERIFIED` host helper for wrong-element reset).
+    pub fn respawn_combatant_now(&mut self, id: &str) -> bool {
+        let Some(target) = self.combatants.iter_mut().find(|c| c.id == id) else {
+            return false;
+        };
+        target.reset_for_respawn();
+        self.total_respawns = self.total_respawns.saturating_add(1);
+        self.bump_revision();
+        true
+    }
+
+    /// Removes any queued [`RangeKillEvent`]s matching `id` so rejected wrong-element range-dummy
+    /// kills do not leak stale kill events, XP, or loot drops (`UNVERIFIED` host guard).
+    pub fn discard_pending_kills_for(&mut self, id: &str) {
+        self.pending_kill_events.retain(|k| k.path != id);
+    }
+
     /// Spawns or resets the hostile [`RANGE_SKIRMISHER_ID`] at `location`.
     pub fn spawn_hostile_skirmisher(&mut self, location: [f64; 3]) -> bool {
         self.spawn_combatant(SanctuaryRangeCombatant::new_hostile_skirmisher(location))
@@ -2674,6 +2789,7 @@ impl SanctuaryRangeCombatState {
             }
         }
 
+        let was_slagged_before = target.is_slagged();
         let killed = !target.invulnerable && target.hp <= 0.0;
         let kill_event = if killed {
             target.alive = false;
@@ -2695,6 +2811,8 @@ impl SanctuaryRangeCombatState {
                 location: target.location,
                 was_fire: element == DamageElement::Fire,
                 spawn_loot_drop,
+                killing_element: element,
+                was_slagged_at_death: was_slagged_before,
             })
         } else {
             if effective_crit {
@@ -2973,7 +3091,7 @@ impl SanctuaryRangeCombatState {
 
             // 6b. Dynamic enemy combat phase state machine (aggro -> chase -> melee windup/strike,
             //     Bullymong leap & rock throw with cooldowns; UNVERIFIED host stand-in).
-            if c.hostile && c.melee_combat_ai {
+            if c.hostile && c.can_attack && c.melee_combat_ai {
                 let Some(dist) = distance_v3(c.location, player_loc) else {
                     c.chase_velocity = [0.0; 3];
                     continue;
@@ -3361,7 +3479,7 @@ impl SanctuaryRangeCombatState {
                 c.phase_elapsed_s = sanitize_non_negative_f32(c.phase_elapsed_s, 0.0) + step_dt;
             }
 
-            if !c.hostile {
+            if !c.hostile || !c.can_attack {
                 continue;
             }
 
@@ -3619,6 +3737,9 @@ impl SanctuaryRangeCombatState {
             .rposition(|k| k.path == path)
             .map(|i| self.pending_kill_events.remove(i))?;
         kill_ev.was_fire = was_fire;
+        if was_fire {
+            kill_ev.killing_element = DamageElement::Fire;
+        }
         Some(kill_ev)
     }
 
@@ -3862,7 +3983,7 @@ fn ray_intersect_combatant_capsule(
     all_finite_v3(hit).then_some((t, hit))
 }
 
-// ------------------------------------------------------------------------------------------------ Part 2b: Multi-Elemental Rock, Paper, Genocide Firing-Range Trials (lane W1-SANCTUARY-SLICE-FT; UNVERIFIED)
+// ------------------------------------------------------------------------------------------------ Part 2b: Multi-Elemental Rock, Paper, Genocide Firing-Range Trials (lanes W1-SANCTUARY-SLICE-FT & WD-8; UNVERIFIED)
 
 /// The four sequential elemental trials in Marcus's Sanctuary firing-range questline
 /// (`GD_Z1_RockPaperGenocide`: Fire, Shock, Corrosive, Slag; `UNVERIFIED` host stand-in).
@@ -3898,6 +4019,11 @@ impl RockPaperGenocideElement {
         }
     }
 
+    /// 1-based stage index (`1..=4`) used in HUD stage checklists (`1/4`..`4/4`).
+    pub const fn stage_number(self) -> u8 {
+        (self.index() as u8) + 1
+    }
+
     /// Next elemental trial in sequence (`Fire -> Shock -> Corrosive -> Slag -> None`).
     pub const fn next(self) -> Option<Self> {
         match self {
@@ -3915,6 +4041,25 @@ impl RockPaperGenocideElement {
             Self::Shock => SANCTUARY_SHOCK_MISSION_PATH,
             Self::Corrosive => SANCTUARY_CORROSIVE_MISSION_PATH,
             Self::Slag => SANCTUARY_SLAG_MISSION_PATH,
+        }
+    }
+
+    /// Resolves a UE3 mission object path back to its [`RockPaperGenocideElement`], matching both
+    /// [`SANCTUARY_SLAG_MISSION_PATH`] and [`SANCTUARY_SLAG_MISSION_AMP_ALIAS`] case-insensitively.
+    pub fn from_mission_path(path: &str) -> Option<Self> {
+        let trimmed = path.trim();
+        if trimmed.eq_ignore_ascii_case(SANCTUARY_FIRE_MISSION_PATH) {
+            Some(Self::Fire)
+        } else if trimmed.eq_ignore_ascii_case(SANCTUARY_SHOCK_MISSION_PATH) {
+            Some(Self::Shock)
+        } else if trimmed.eq_ignore_ascii_case(SANCTUARY_CORROSIVE_MISSION_PATH) {
+            Some(Self::Corrosive)
+        } else if trimmed.eq_ignore_ascii_case(SANCTUARY_SLAG_MISSION_PATH)
+            || trimmed.eq_ignore_ascii_case(SANCTUARY_SLAG_MISSION_AMP_ALIAS)
+        {
+            Some(Self::Slag)
+        } else {
+            None
         }
     }
 
@@ -3965,6 +4110,17 @@ impl RockPaperGenocideElement {
         }
     }
 
+    /// Returns `true` when `id` matches any of the four elemental trial firing-range dummy IDs.
+    pub fn is_trial_dummy_id(id: &str) -> bool {
+        matches!(
+            id,
+            RANGE_DUMMY_FIRE_ID
+                | RANGE_DUMMY_SHOCK_ID
+                | RANGE_DUMMY_CORROSIVE_ID
+                | RANGE_DUMMY_SLAG_ID
+        )
+    }
+
     /// Neutral own-words display name for this trial's firing-range dummy (`UNVERIFIED`).
     pub const fn dummy_name(self) -> &'static str {
         match self {
@@ -3972,6 +4128,95 @@ impl RockPaperGenocideElement {
             Self::Shock => "Shielded Range Target Dummy",
             Self::Corrosive => "Armored Range Target Dummy",
             Self::Slag => "Slag Range Target Dummy",
+        }
+    }
+
+    /// Stable host item ID for Marcus's borrowed training pistol on this stage (`UNVERIFIED`).
+    pub const fn borrowed_weapon_item_id(self) -> &'static str {
+        match self {
+            Self::Fire => BORROWED_WEAPON_FIRE_ID,
+            Self::Shock => BORROWED_WEAPON_SHOCK_ID,
+            Self::Corrosive => BORROWED_WEAPON_CORROSIVE_ID,
+            Self::Slag => BORROWED_WEAPON_SLAG_ID,
+        }
+    }
+
+    /// Borrowed elemental pistol descriptor lent by Marcus for this stage (`UNVERIFIED` host
+    /// stand-in; uses neutral own-words display names and instructions, `AGENTS.md` rule 1).
+    pub const fn borrowed_weapon_spec(self) -> BorrowedMissionWeaponSpec {
+        match self {
+            Self::Fire => BorrowedMissionWeaponSpec {
+                item_id: BORROWED_WEAPON_FIRE_ID,
+                trial: Self::Fire,
+                element: DamageElement::Fire,
+                card_element_tag: "fire",
+                display_name: "Borrowed Incendiary Pistol",
+                manufacturer: "Maliwan",
+                balance_path: Some(SANCTUARY_FIRE_MISSION_WEAPON_PATH),
+                base_damage: 42.0,
+                status_dps: 18.0,
+                status_duration_sec: DEFAULT_BURN_DURATION_SEC,
+                status_chance: 1.0,
+                fire_interval_sec: 0.25,
+                clip_size: 12,
+                reload_time_sec: 1.5,
+                usage_instruction: "Fire at the flesh range target with this borrowed incendiary pistol.",
+                requires_non_slag_swap: false,
+            },
+            Self::Shock => BorrowedMissionWeaponSpec {
+                item_id: BORROWED_WEAPON_SHOCK_ID,
+                trial: Self::Shock,
+                element: DamageElement::Shock,
+                card_element_tag: "shock",
+                display_name: "Borrowed Shock Pistol",
+                manufacturer: "Maliwan",
+                balance_path: None,
+                base_damage: 42.0,
+                status_dps: 18.0,
+                status_duration_sec: DEFAULT_ELECTROCUTE_DURATION_SEC,
+                status_chance: 1.0,
+                fire_interval_sec: 0.25,
+                clip_size: 12,
+                reload_time_sec: 1.5,
+                usage_instruction: "Strip the target's shield and defeat it with this borrowed shock pistol.",
+                requires_non_slag_swap: false,
+            },
+            Self::Corrosive => BorrowedMissionWeaponSpec {
+                item_id: BORROWED_WEAPON_CORROSIVE_ID,
+                trial: Self::Corrosive,
+                element: DamageElement::Corrosive,
+                card_element_tag: "corrosive",
+                display_name: "Borrowed Corrosive Pistol",
+                manufacturer: "Maliwan",
+                balance_path: None,
+                base_damage: 42.0,
+                status_dps: 16.0,
+                status_duration_sec: DEFAULT_CORRODE_DURATION_SEC,
+                status_chance: 1.0,
+                fire_interval_sec: 0.25,
+                clip_size: 12,
+                reload_time_sec: 1.5,
+                usage_instruction: "Melt the armored range target with this borrowed corrosive pistol.",
+                requires_non_slag_swap: false,
+            },
+            Self::Slag => BorrowedMissionWeaponSpec {
+                item_id: BORROWED_WEAPON_SLAG_ID,
+                trial: Self::Slag,
+                element: DamageElement::Slag,
+                card_element_tag: "slag",
+                display_name: "Borrowed Slag Pistol",
+                manufacturer: "Maliwan",
+                balance_path: None,
+                base_damage: 24.0,
+                status_dps: 0.0,
+                status_duration_sec: DEFAULT_SLAG_DURATION_SEC,
+                status_chance: 1.0,
+                fire_interval_sec: 0.28,
+                clip_size: 12,
+                reload_time_sec: 1.5,
+                usage_instruction: "Coat the target with Slag, then swap to a non-Slag weapon for 2x amplified follow-up damage.",
+                requires_non_slag_swap: true,
+            },
         }
     }
 
@@ -4018,6 +4263,249 @@ impl RockPaperGenocideElement {
     }
 }
 
+/// World-space anchors for Marcus's Sanctuary firing-range mission (`UNVERIFIED` host stand-in).
+///
+/// Real Sanctuary coordinates are discovered at runtime from the loaded map / NPC / population
+/// points and supplied via [`Self::discovered`] or [`Self::from_marcus_and_dummy`]. Synthetic
+/// fallback coordinates exist solely for offline unit tests (`AGENTS.md` rule 1: zero hardcoded
+/// real Sanctuary coordinates).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SanctuaryMissionAnchors {
+    /// Marcus's shop counter / giver interaction anchor `[X, Y, Z]` (uu).
+    pub marcus_counter: [f64; 3],
+    /// Firing-range target dummy spawn anchor `[X, Y, Z]` (uu).
+    pub target_dummy: [f64; 3],
+    /// Firing-range trigger zone center `[X, Y, Z]` (uu) where Maya enters the firing booth.
+    pub range_zone_center: [f64; 3],
+    /// Firing-range trigger zone radius (uu).
+    pub range_zone_radius: f64,
+    /// True when populated from runtime-discovered Sanctuary world actors rather than synthetic
+    /// test defaults.
+    pub discovered: bool,
+}
+
+impl Default for SanctuaryMissionAnchors {
+    fn default() -> Self {
+        Self::synthetic_fallback()
+    }
+}
+
+impl SanctuaryMissionAnchors {
+    /// Constructs validated runtime-discovered Sanctuary anchors for Marcus's counter, the
+    /// firing-range target dummy, and the firing-range entry trigger zone (`UNVERIFIED`).
+    ///
+    /// Returns `None` if any coordinate is non-finite or `range_zone_radius <= 0.0`.
+    pub fn discovered(
+        marcus_counter: [f64; 3],
+        target_dummy: [f64; 3],
+        range_zone_center: [f64; 3],
+        range_zone_radius: f64,
+    ) -> Option<Self> {
+        if !all_finite_v3(marcus_counter)
+            || !all_finite_v3(target_dummy)
+            || !all_finite_v3(range_zone_center)
+            || !range_zone_radius.is_finite()
+            || range_zone_radius <= 0.0
+        {
+            return None;
+        }
+        Some(Self {
+            marcus_counter,
+            target_dummy,
+            range_zone_center,
+            range_zone_radius,
+            discovered: true,
+        })
+    }
+
+    /// Convenience constructor when runtime discovery provides Marcus's counter anchor and the
+    /// firing-range target dummy anchor (setting `range_zone_center = target_dummy`).
+    ///
+    /// Returns `None` if either coordinate is non-finite or `range_zone_radius <= 0.0`.
+    pub fn from_marcus_and_dummy(
+        marcus_counter: [f64; 3],
+        target_dummy: [f64; 3],
+        range_zone_radius: f64,
+    ) -> Option<Self> {
+        Self::discovered(marcus_counter, target_dummy, target_dummy, range_zone_radius)
+    }
+
+    /// Neutral synthetic fallback anchors for offline unit tests only (zero real Sanctuary coords;
+    /// `AGENTS.md` rule 1).
+    pub const fn synthetic_fallback() -> Self {
+        Self {
+            marcus_counter: DEFAULT_GIVER_LOCATION,
+            target_dummy: DEFAULT_RANGE_CENTER,
+            range_zone_center: DEFAULT_RANGE_CENTER,
+            range_zone_radius: DEFAULT_RANGE_RADIUS_UU,
+            discovered: false,
+        }
+    }
+
+    /// True when all coordinates are finite and `range_zone_radius` is finite and positive.
+    pub fn is_valid(&self) -> bool {
+        all_finite_v3(self.marcus_counter)
+            && all_finite_v3(self.target_dummy)
+            && all_finite_v3(self.range_zone_center)
+            && self.range_zone_radius.is_finite()
+            && self.range_zone_radius > 0.0
+    }
+}
+
+/// Progression pacing mode for [`RockPaperGenocideState`] (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum RockPaperGenocideProgressionMode {
+    /// Canonical Borderlands 2 pacing: each of the four elemental trials (`Fire`, `Shock`,
+    /// `Corrosive`, `Slag`) is accepted and turned in separately at Marcus.
+    #[default]
+    PerTrialTurnIn,
+    /// Continuous 4-stage firing-range gauntlet: accept once at Marcus -> complete `Fire`, `Shock`,
+    /// `Corrosive`, and `Slag` back-to-back with automatic dummy resets and borrowed-weapon swaps
+    /// -> turn in once at Marcus for the combined XP/cash payout and weapon reclaim.
+    ChainedFourStage,
+}
+
+/// Semantic target of the active Rock, Paper, Genocide waypoint (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RockPaperGenocideWaypointTarget {
+    /// Point Maya to Marcus's counter to accept the active elemental trial.
+    MarcusAccept,
+    /// Point Maya to the firing range / target dummy for the active elemental stage.
+    TargetDummy(RockPaperGenocideElement),
+    /// Point Maya back to Marcus's counter to turn in the completed objective and reclaim gear.
+    MarcusTurnIn,
+}
+
+/// World-space objective waypoint snapshot for HUD compass, minimap, and 3D markers (`UNVERIFIED`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RockPaperGenocideWaypoint {
+    pub target: RockPaperGenocideWaypointTarget,
+    pub world_pos: [f64; 3],
+    pub label: String,
+    pub landmark_kind: &'static str,
+}
+
+/// Descriptor for Marcus's borrowed elemental tutorial pistol on one stage of Rock, Paper, Genocide
+/// (`UNVERIFIED` host stand-in; zero game prose, `AGENTS.md` rule 1).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BorrowedMissionWeaponSpec {
+    /// Stable host item identifier used by `play.rs` to grant, swap, and reclaim the borrowed gun.
+    pub item_id: &'static str,
+    /// Elemental trial that lends this pistol.
+    pub trial: RockPaperGenocideElement,
+    /// Elemental damage type fired by this pistol.
+    pub element: DamageElement,
+    /// BL2 Scaleform SWF elemental card frame tag (`"fire"`, `"shock"`, `"corrosive"`, `"slag"`).
+    pub card_element_tag: &'static str,
+    /// Neutral own-words display name (`UNVERIFIED`).
+    pub display_name: &'static str,
+    /// Manufacturer label (`UNVERIFIED` host stand-in).
+    pub manufacturer: &'static str,
+    /// Confirmed UE3 `MissionWeaponBalanceDefinition` object path when documented (`Fire` only).
+    pub balance_path: Option<&'static str>,
+    /// Stand-in base impact damage per shot (`UNVERIFIED`).
+    pub base_damage: f64,
+    /// Stand-in elemental status DoT DPS (`0.0` for Slag; `UNVERIFIED`).
+    pub status_dps: f64,
+    /// Stand-in elemental status / Slag debuff duration in seconds (`UNVERIFIED`).
+    pub status_duration_sec: f32,
+    /// Stand-in elemental status / Slag proc chance in `0.0..=1.0` (`UNVERIFIED`).
+    pub status_chance: f32,
+    /// Stand-in fire interval in seconds (`UNVERIFIED`).
+    pub fire_interval_sec: f32,
+    /// Stand-in magazine capacity (`UNVERIFIED`).
+    pub clip_size: u32,
+    /// Stand-in reload duration in seconds (`UNVERIFIED`).
+    pub reload_time_sec: f32,
+    /// Neutral own-words HUD usage/swap instruction (`UNVERIFIED`).
+    pub usage_instruction: &'static str,
+    /// True for stage 4 (`Slag`): instructs the player to swap to a non-Slag weapon after coating
+    /// the target dummy in Slag (`UNVERIFIED`).
+    pub requires_non_slag_swap: bool,
+}
+
+impl BorrowedMissionWeaponSpec {
+    /// Materializes this borrowed tutorial pistol as a ready-to-equip [`LoadoutSlot`] with
+    /// `mission_weapon = true`, elemental card metadata, and matching `WeaponFiringProfile`
+    /// element/status parameters (`UNVERIFIED` host stand-in for `play.rs` loadout integration).
+    pub fn to_loadout_slot(&self, level: u32) -> LoadoutSlot {
+        let lvl = level.clamp(1, 80);
+        let clip = self.clip_size.max(1) as i32;
+        let mut ws = WeaponStats::new(
+            sanitize_positive_f64(self.base_damage, 30.0),
+            f64::from(sanitize_positive_f32(self.fire_interval_sec, 0.25)),
+            Some(1.0),
+            Some(4000.0),
+        );
+        ws.clip_size = Some(clip);
+        ws.initial_clip = Some(clip);
+        ws.initial_total_ammo = Some(clip.saturating_mul(10));
+        ws.reload_time = Some(f64::from(sanitize_positive_f32(self.reload_time_sec, 1.5)));
+        let wf_elem = match self.element {
+            DamageElement::Fire => FiringDamageElement::Fire,
+            DamageElement::Shock => FiringDamageElement::Shock,
+            DamageElement::Corrosive => FiringDamageElement::Corrosive,
+            DamageElement::Slag => FiringDamageElement::Slag,
+            DamageElement::Explosive => FiringDamageElement::Explosive,
+            DamageElement::Kinetic => FiringDamageElement::Normal,
+        };
+        ws.firing_profile.element = wf_elem;
+        ws.firing_profile.status = Some(StatusEffectSpec {
+            element: wf_elem,
+            dps: sanitize_non_negative_f64(self.status_dps, 0.0),
+            duration_s: f64::from(sanitize_positive_f32(self.status_duration_sec, 5.0)),
+            base_chance: f64::from(self.status_chance.clamp(0.0, 1.0)),
+        });
+
+        let mut slot = LoadoutSlot::new(
+            self.display_name,
+            self.manufacturer,
+            WeaponFamily::Pistol,
+            "Uncommon",
+            lvl,
+            ws,
+            GestaltParts::default(),
+        );
+        slot.mission_weapon = true;
+        slot.balance_path = self.balance_path.map(str::to_string);
+        slot.card_element = Some(self.card_element_tag.to_string());
+        slot.card_status_dps = (self.status_dps.is_finite() && self.status_dps > 0.0)
+            .then_some(self.status_dps as f32);
+        slot.card_status_chance = Some((self.status_chance.clamp(0.0, 1.0)) * 100.0);
+        slot.card_text_lines = vec![self.usage_instruction.to_string()];
+        slot
+    }
+}
+
+/// Borrowed mission-weapon lifecycle action emitted by [`RockPaperGenocideState`] so `play.rs`
+/// grants, swaps, and reclaims Marcus's elemental training pistols cleanly (`UNVERIFIED`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum BorrowedWeaponAction {
+    /// Grant (or swap in) Marcus's borrowed training pistol for the active stage.
+    Grant(BorrowedMissionWeaponSpec),
+    /// Reclaim / remove Marcus's borrowed training pistol (`item_id`) on stage swap or turn-in.
+    Reclaim {
+        item_id: &'static str,
+        trial: RockPaperGenocideElement,
+    },
+}
+
+/// One row of the 4-stage Rock, Paper, Genocide HUD / Mission Log checklist (`1/4`..`4/4`;
+/// `UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RockPaperGenocideChecklistEntry {
+    /// 1-based stage index (`1..=4`).
+    pub stage_number: u8,
+    /// Elemental trial for this row.
+    pub element: RockPaperGenocideElement,
+    /// Objective label (hydrated from `ExtractedMissionDef` or neutral own-words fallback).
+    pub label: String,
+    /// True once this stage's firing-range target objective has been satisfied.
+    pub completed: bool,
+    /// True when this stage is the currently active firing-range step.
+    pub active: bool,
+}
+
 /// Firing-range dummy behavior state mirrored from `SANCTUARY_RPG_MISSION.md`
 /// (`Idle`, `Targetable`, elemental trial active, `Slagged`, `ObjectiveComplete`, `ResetTarget`;
 /// `UNVERIFIED` host stand-in).
@@ -4038,8 +4526,9 @@ pub enum RangeDummyTrialState {
     Resetting { remaining_sec: f32 },
 }
 
-/// Structured feedback returned by [`RockPaperGenocideState::register_dummy_hit`] when a shot lands
-/// on the active elemental firing-range target dummy (`UNVERIFIED` host stand-in).
+/// Structured feedback returned by [`RockPaperGenocideState::register_dummy_hit`] (and
+/// [`RockPaperGenocideState::on_range_kill`]) when a shot or DoT lands on the active elemental
+/// firing-range target dummy (`UNVERIFIED` host stand-in).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ElementalRangeHitFeedback {
     pub trial: RockPaperGenocideElement,
@@ -4053,6 +4542,17 @@ pub struct ElementalRangeHitFeedback {
     pub dummy_killed: bool,
     pub dummy_state: RangeDummyTrialState,
     pub feedback_toast: String,
+    /// Corrective hint emitted when a hit/kill used the wrong element or missed Slag priming
+    /// (`None` on valid elemental progress; `UNVERIFIED`).
+    pub wrong_element_hint: Option<String>,
+    /// Next stage element when [`RockPaperGenocideProgressionMode::ChainedFourStage`] automatically
+    /// advanced to the next trial and respawned the range target (`None` otherwise).
+    pub advanced_to_next_element: Option<RockPaperGenocideElement>,
+    /// True when a wrong-element or unslagged lethal kill immediately reset the range dummy so the
+    /// stage never stalls (`UNVERIFIED`).
+    pub dummy_reset_for_retry: bool,
+    /// True when this hit stripped the target dummy's active shield pool (Stage 2 Shock).
+    pub shield_broken: bool,
 }
 
 /// Per-element progress and idempotent payout record inside [`RockPaperGenocideState`] (`UNVERIFIED`).
@@ -4063,6 +4563,9 @@ pub struct RockPaperGenocideStageRecord {
     pub elemental_hits: u32,
     pub dot_or_slag_procs: u32,
     pub slag_amp_hits: u32,
+    pub wrong_element_hits: u32,
+    pub shield_breaks: u32,
+    pub objective_kills: u32,
     pub turned_in: bool,
     pub reward_xp_awarded: u32,
     pub reward_credits_awarded: u32,
@@ -4076,6 +4579,9 @@ impl RockPaperGenocideStageRecord {
             elemental_hits: 0,
             dot_or_slag_procs: 0,
             slag_amp_hits: 0,
+            wrong_element_hits: 0,
+            shield_breaks: 0,
+            objective_kills: 0,
             turned_in: false,
             reward_xp_awarded: 0,
             reward_credits_awarded: 0,
@@ -4083,7 +4589,8 @@ impl RockPaperGenocideStageRecord {
     }
 }
 
-/// Idempotent Marcus turn-in reward payout for one elemental firing-range trial (`UNVERIFIED`).
+/// Idempotent Marcus turn-in reward payout for one elemental firing-range trial (or combined
+/// 4-stage payout in [`RockPaperGenocideProgressionMode::ChainedFourStage`]; `UNVERIFIED`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct RockPaperGenocideTurnInPayout {
     pub element: RockPaperGenocideElement,
@@ -4092,13 +4599,18 @@ pub struct RockPaperGenocideTurnInPayout {
     pub reward_drop_pos: [f64; 3],
     pub next_element: Option<RockPaperGenocideElement>,
     pub all_trials_complete: bool,
+    /// Stable host item ID of the borrowed tutorial pistol reclaimed at turn-in (`None` if no
+    /// borrowed weapon was active).
+    pub reclaimed_weapon_id: Option<&'static str>,
     pub status_toast: String,
 }
 
 /// Multi-elemental Sanctuary firing-range controller implementing all four Rock, Paper, Genocide
-/// elemental trials (`Fire -> Shock -> Corrosive -> Slag`) with elemental vulnerability & DoT/Slag
-/// feedback, dummy state progression, and strictly idempotent Marcus XP/cash turn-in payouts
-/// (`UNVERIFIED` host stand-in; lane W1-SANCTUARY-SLICE-FT, AI-assisted (Antigravity / Gemini 4 Neon)).
+/// elemental trials (`Fire -> Shock -> Corrosive -> Slag`) with real discovered Marcus/TargetDummy
+/// anchors, strictly non-hostile range dummies, borrowed elemental training pistols, wrong-element
+/// corrective hints without stalling, `1/4`..`4/4` HUD/Mission Log checklists, waypoint switching,
+/// idempotent XP/cash payouts, and save-persistence helpers (`UNVERIFIED` host stand-in; lanes
+/// W1-SANCTUARY-SLICE-FT & WD-8, AI-assisted (Antigravity / Gemini 4 Neon)).
 #[derive(Debug, Clone, PartialEq)]
 pub struct RockPaperGenocideState {
     definitions: [Option<ExtractedMissionDef>; 4],
@@ -4107,9 +4619,22 @@ pub struct RockPaperGenocideState {
     dummy_state: RangeDummyTrialState,
     giver_name: String,
     giver_location: [f64; 3],
+    target_dummy_location: [f64; 3],
     range_center: [f64; 3],
     range_radius: f64,
+    anchors_discovered: bool,
+    tracked: bool,
     strict_elemental_match: bool,
+    require_kill: bool,
+    auto_reset_on_wrong_kill: bool,
+    progression_mode: RockPaperGenocideProgressionMode,
+    default_respawn_delay_sec: Option<f32>,
+    borrowed_weapon: Option<RockPaperGenocideElement>,
+    pending_weapon_actions: Vec<BorrowedWeaponAction>,
+    last_hint: Option<String>,
+    player_level: u32,
+    player_xp_percent: u8,
+    completion_persisted: bool,
     total_xp_awarded: u32,
     total_credits_awarded: u32,
     revision: u64,
@@ -4127,8 +4652,11 @@ impl Default for RockPaperGenocideState {
 
 impl RockPaperGenocideState {
     /// Creates a new 4-stage multi-elemental firing-range trial controller starting at
-    /// [`RockPaperGenocideElement::Fire`].
+    /// [`RockPaperGenocideElement::Fire`] in [`RockPaperGenocideProgressionMode::PerTrialTurnIn`].
     pub fn new(giver_location: [f64; 3], range_center: [f64; 3], range_radius: f64) -> Self {
+        let clean_giver = sanitize_v3(giver_location, DEFAULT_GIVER_LOCATION);
+        let clean_range = sanitize_v3(range_center, DEFAULT_RANGE_CENTER);
+        let clean_radius = sanitize_positive_f64(range_radius, DEFAULT_RANGE_RADIUS_UU);
         Self {
             definitions: [None, None, None, None],
             records: [
@@ -4140,14 +4668,185 @@ impl RockPaperGenocideState {
             active_element: RockPaperGenocideElement::Fire,
             dummy_state: RangeDummyTrialState::Idle,
             giver_name: DEFAULT_GIVER_NAME.to_string(),
-            giver_location: sanitize_v3(giver_location, DEFAULT_GIVER_LOCATION),
-            range_center: sanitize_v3(range_center, DEFAULT_RANGE_CENTER),
-            range_radius: sanitize_positive_f64(range_radius, DEFAULT_RANGE_RADIUS_UU),
+            giver_location: clean_giver,
+            target_dummy_location: clean_range,
+            range_center: clean_range,
+            range_radius: clean_radius,
+            anchors_discovered: false,
+            tracked: true,
             strict_elemental_match: true,
+            require_kill: false,
+            auto_reset_on_wrong_kill: true,
+            progression_mode: RockPaperGenocideProgressionMode::PerTrialTurnIn,
+            default_respawn_delay_sec: Some(DEFAULT_RANGE_DUMMY_RESPAWN_SEC),
+            borrowed_weapon: None,
+            pending_weapon_actions: Vec::new(),
+            last_hint: None,
+            player_level: 8,
+            player_xp_percent: 0,
+            completion_persisted: false,
             total_xp_awarded: 0,
             total_credits_awarded: 0,
             revision: 1,
         }
+    }
+
+    /// Creates a 4-stage controller wired to explicit [`SanctuaryMissionAnchors`] (either real
+    /// runtime-discovered Marcus counter + firing-range TargetDummy anchors or synthetic test
+    /// fallbacks; `UNVERIFIED`).
+    pub fn from_anchors(anchors: SanctuaryMissionAnchors) -> Self {
+        let mut state = Self::new(
+            anchors.marcus_counter,
+            anchors.range_zone_center,
+            anchors.range_zone_radius,
+        );
+        state.set_anchors(anchors);
+        state
+    }
+
+    /// Creates a turnkey 4-stage firing-range gauntlet controller wired to `anchors` with:
+    /// - [`RockPaperGenocideProgressionMode::ChainedFourStage`] (`Accept -> Fire kill -> Shock
+    ///   shield+kill -> Corrosive armor kill -> Slag prime + non-Slag follow-up kill -> Turn In`),
+    /// - strict elemental kill validation (`strict_elemental_match = true`, `require_kill = true`),
+    /// - automatic zero-stall dummy reset on wrong-element kills (`auto_reset_on_wrong_kill = true`).
+    pub fn new_chained_four_stage(anchors: SanctuaryMissionAnchors) -> Self {
+        Self::from_anchors(anchors)
+            .with_progression_mode(RockPaperGenocideProgressionMode::ChainedFourStage)
+            .with_require_kill(true)
+            .with_auto_reset_on_wrong_kill(true)
+    }
+
+    /// Updates Marcus's counter anchor, TargetDummy spawn anchor, and firing-range trigger zone
+    /// atomically, ignoring non-finite or non-positive fields (`UNVERIFIED`).
+    pub fn set_anchors(&mut self, anchors: SanctuaryMissionAnchors) -> &mut Self {
+        let giver = sanitize_v3(anchors.marcus_counter, self.giver_location);
+        let dummy = sanitize_v3(anchors.target_dummy, self.target_dummy_location);
+        let range = sanitize_v3(anchors.range_zone_center, self.range_center);
+        let radius = sanitize_positive_f64(anchors.range_zone_radius, self.range_radius);
+        let discovered = anchors.discovered && anchors.is_valid();
+        if self.giver_location != giver
+            || self.target_dummy_location != dummy
+            || self.range_center != range
+            || self.range_radius != radius
+            || self.anchors_discovered != discovered
+        {
+            self.giver_location = giver;
+            self.target_dummy_location = dummy;
+            self.range_center = range;
+            self.range_radius = radius;
+            self.anchors_discovered = discovered;
+            self.bump_revision();
+        }
+        self
+    }
+
+    /// Builder variant of [`Self::set_anchors`].
+    pub fn with_anchors(mut self, anchors: SanctuaryMissionAnchors) -> Self {
+        self.set_anchors(anchors);
+        self
+    }
+
+    /// Current mission anchors snapshot (Marcus counter, TargetDummy spawn, and firing-range zone).
+    pub const fn anchors(&self) -> SanctuaryMissionAnchors {
+        SanctuaryMissionAnchors {
+            marcus_counter: self.giver_location,
+            target_dummy: self.target_dummy_location,
+            range_zone_center: self.range_center,
+            range_zone_radius: self.range_radius,
+            discovered: self.anchors_discovered,
+        }
+    }
+
+    /// True when anchors were supplied from runtime-discovered Sanctuary world data rather than
+    /// synthetic test defaults.
+    pub const fn has_discovered_anchors(&self) -> bool {
+        self.anchors_discovered
+    }
+
+    /// Sets Marcus's counter/giver world location `[X, Y, Z]` (uu), ignoring non-finite inputs.
+    pub fn set_giver_location(&mut self, location: [f64; 3]) -> &mut Self {
+        if all_finite_v3(location) && self.giver_location != location {
+            self.giver_location = location;
+            self.bump_revision();
+        }
+        self
+    }
+
+    /// Builder variant of [`Self::set_giver_location`].
+    pub fn with_giver_location(mut self, location: [f64; 3]) -> Self {
+        self.set_giver_location(location);
+        self
+    }
+
+    /// Sets the firing-range target dummy world anchor `[X, Y, Z]` (uu), ignoring non-finite inputs.
+    pub fn set_target_dummy_location(&mut self, location: [f64; 3]) -> &mut Self {
+        if all_finite_v3(location) && self.target_dummy_location != location {
+            self.target_dummy_location = location;
+            self.bump_revision();
+        }
+        self
+    }
+
+    /// Builder variant of [`Self::set_target_dummy_location`].
+    pub fn with_target_dummy_location(mut self, location: [f64; 3]) -> Self {
+        self.set_target_dummy_location(location);
+        self
+    }
+
+    /// Sets the firing-range entry trigger zone (`center` uu, positive `radius` uu), ignoring
+    /// non-finite or non-positive inputs.
+    pub fn set_range_zone(&mut self, center: [f64; 3], radius: f64) -> &mut Self {
+        if all_finite_v3(center)
+            && radius.is_finite()
+            && radius > 0.0
+            && (self.range_center != center || self.range_radius != radius)
+        {
+            self.range_center = center;
+            self.range_radius = radius;
+            self.bump_revision();
+        }
+        self
+    }
+
+    /// Builder variant of [`Self::set_range_zone`].
+    pub fn with_range_zone(mut self, center: [f64; 3], radius: f64) -> Self {
+        self.set_range_zone(center, radius);
+        self
+    }
+
+    /// Overrides the mission giver display name (default `"Marcus"`).
+    pub fn set_giver_name(&mut self, name: impl Into<String>) -> &mut Self {
+        let next = name.into();
+        if !next.trim().is_empty() && self.giver_name != next {
+            self.giver_name = next;
+            self.bump_revision();
+        }
+        self
+    }
+
+    /// Mission giver display name (default `"Marcus"`).
+    pub fn giver_name(&self) -> &str {
+        &self.giver_name
+    }
+
+    /// Mission giver world coordinates `[X, Y, Z]` (uu).
+    pub const fn giver_location(&self) -> [f64; 3] {
+        self.giver_location
+    }
+
+    /// Firing-range target dummy spawn coordinates `[X, Y, Z]` (uu).
+    pub const fn target_dummy_location(&self) -> [f64; 3] {
+        self.target_dummy_location
+    }
+
+    /// Firing-range entry trigger zone center `[X, Y, Z]` (uu).
+    pub const fn range_center(&self) -> [f64; 3] {
+        self.range_center
+    }
+
+    /// Firing-range entry trigger zone radius (uu).
+    pub const fn range_radius(&self) -> f64 {
+        self.range_radius
     }
 
     /// Attaches an [`ExtractedMissionDef`] read from the player's installed packages for one
@@ -4162,6 +4861,45 @@ impl RockPaperGenocideState {
         self
     }
 
+    /// Attaches extracted mission definitions for all four stages at once (`[Fire, Shock,
+    /// Corrosive, Slag]`).
+    pub fn set_definitions(&mut self, defs: [Option<ExtractedMissionDef>; 4]) -> &mut Self {
+        self.definitions = defs;
+        self.bump_revision();
+        self
+    }
+
+    /// Underlying extracted mission definition for `element`, when supplied.
+    pub fn definition_for(&self, element: RockPaperGenocideElement) -> Option<&ExtractedMissionDef> {
+        self.definitions[element.index()].as_ref()
+    }
+
+    /// Sets whether the mission is currently tracked on the HUD and Mission Log.
+    pub fn set_tracked(&mut self, tracked: bool) -> &mut Self {
+        if self.tracked != tracked {
+            self.tracked = tracked;
+            self.bump_revision();
+        }
+        self
+    }
+
+    /// True if the mission is currently tracked on the HUD and Mission Log.
+    pub const fn tracked(&self) -> bool {
+        self.tracked
+    }
+
+    /// Updates player level and XP bar percentage (`0..=100`) mirrored into [`Self::to_mission_log_view`].
+    pub fn set_player_progression(&mut self, level: u32, xp_percent: u8) -> &mut Self {
+        let lvl = level.max(1);
+        let pct = xp_percent.min(100);
+        if self.player_level != lvl || self.player_xp_percent != pct {
+            self.player_level = lvl;
+            self.player_xp_percent = pct;
+            self.bump_revision();
+        }
+        self
+    }
+
     /// Configures whether elemental trials strictly require matching elemental/Slag-amp hits
     /// (default `true`; setting `false` allows any kill as a softlock-safe fallback).
     pub fn set_strict_elemental_match(&mut self, strict: bool) -> &mut Self {
@@ -4172,9 +4910,117 @@ impl RockPaperGenocideState {
         self
     }
 
+    /// Whether elemental trials strictly reject wrong-element damage/kills.
+    pub const fn strict_elemental_match(&self) -> bool {
+        self.strict_elemental_match
+    }
+
+    /// Configures whether each elemental stage requires defeating (killing) the target dummy with
+    /// the required elemental mechanic (`true`) vs accepting non-lethal elemental damage/procs
+    /// (`false`, default for [`Self::new`]; `true` for [`Self::new_chained_four_stage`]).
+    pub fn set_require_kill(&mut self, require_kill: bool) -> &mut Self {
+        if self.require_kill != require_kill {
+            self.require_kill = require_kill;
+            self.bump_revision();
+        }
+        self
+    }
+
+    /// Builder variant of [`Self::set_require_kill`].
+    pub fn with_require_kill(mut self, require_kill: bool) -> Self {
+        self.set_require_kill(require_kill);
+        self
+    }
+
+    /// True when stages require killing the target dummy with the required elemental mechanic.
+    pub const fn require_kill(&self) -> bool {
+        self.require_kill
+    }
+
+    /// Configures whether killing the target dummy with the wrong element (or unslagged in Stage 4)
+    /// immediately resets the dummy for retry without stalling (`true` by default).
+    pub fn set_auto_reset_on_wrong_kill(&mut self, auto_reset: bool) -> &mut Self {
+        if self.auto_reset_on_wrong_kill != auto_reset {
+            self.auto_reset_on_wrong_kill = auto_reset;
+            self.bump_revision();
+        }
+        self
+    }
+
+    /// Builder variant of [`Self::set_auto_reset_on_wrong_kill`].
+    pub fn with_auto_reset_on_wrong_kill(mut self, auto_reset: bool) -> Self {
+        self.set_auto_reset_on_wrong_kill(auto_reset);
+        self
+    }
+
+    /// Configures progression pacing (`PerTrialTurnIn` vs `ChainedFourStage`).
+    pub fn set_progression_mode(&mut self, mode: RockPaperGenocideProgressionMode) -> &mut Self {
+        if self.progression_mode != mode {
+            self.progression_mode = mode;
+            self.bump_revision();
+        }
+        self
+    }
+
+    /// Builder variant of [`Self::set_progression_mode`].
+    pub fn with_progression_mode(mut self, mode: RockPaperGenocideProgressionMode) -> Self {
+        self.set_progression_mode(mode);
+        self
+    }
+
+    /// Active progression pacing mode.
+    pub const fn progression_mode(&self) -> RockPaperGenocideProgressionMode {
+        self.progression_mode
+    }
+
+    /// Sets the default auto-respawn delay used by [`Self::spawn_active_dummy_at_anchor`] and
+    /// stage auto-advances (`None` disables timer-based respawn; non-finite/non-positive becomes
+    /// `None`).
+    pub fn set_default_respawn_delay(&mut self, delay_sec: Option<f32>) -> &mut Self {
+        let clean = delay_sec
+            .filter(|d| d.is_finite() && *d > 0.0)
+            .map(|d| d.min(MAX_RANGE_DUMMY_RESPAWN_SEC));
+        if self.default_respawn_delay_sec != clean {
+            self.default_respawn_delay_sec = clean;
+            self.bump_revision();
+        }
+        self
+    }
+
+    /// Builder variant of [`Self::set_default_respawn_delay`].
+    pub fn with_default_respawn_delay(mut self, delay_sec: Option<f32>) -> Self {
+        self.set_default_respawn_delay(delay_sec);
+        self
+    }
+
     /// Currently active elemental trial (`Fire`, `Shock`, `Corrosive`, or `Slag`).
     pub const fn active_element(&self) -> RockPaperGenocideElement {
         self.active_element
+    }
+
+    /// 1-based stage number (`1..=4`) for the currently active elemental trial.
+    pub const fn stage_number(&self) -> u8 {
+        self.active_element.stage_number()
+    }
+
+    /// Total number of elemental trials (`4`).
+    pub const fn total_stages(&self) -> u8 {
+        RockPaperGenocideElement::ALL.len() as u8
+    }
+
+    /// Compact stage checklist counter (`"1/4"`..`"4/4"`).
+    pub fn stage_checklist_tag(&self) -> String {
+        format!("{}/{}", self.stage_number(), self.total_stages())
+    }
+
+    /// Actor path ID of the currently active elemental stage's firing-range target dummy.
+    pub const fn active_dummy_id(&self) -> &'static str {
+        self.active_element.dummy_id()
+    }
+
+    /// True when `actor_id` matches the currently active stage's target dummy ID.
+    pub fn is_active_dummy_id(&self, actor_id: &str) -> bool {
+        actor_id == self.active_element.dummy_id()
     }
 
     /// Current firing-range dummy state (`UNVERIFIED`).
@@ -4192,6 +5038,19 @@ impl RockPaperGenocideState {
         &self.records[element.index()]
     }
 
+    /// Number of elemental stages whose firing-range objective has been satisfied (`0..=4`).
+    pub fn completed_stage_count(&self) -> u8 {
+        self.records
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r.stage,
+                    SanctuaryFireMissionStage::ReadyToTurnIn | SanctuaryFireMissionStage::Complete
+                )
+            })
+            .count() as u8
+    }
+
     /// Number of elemental trials turned in (`0..=4`).
     pub fn completed_trial_count(&self) -> u8 {
         self.records.iter().filter(|r| r.turned_in).count() as u8
@@ -4201,6 +5060,18 @@ impl RockPaperGenocideState {
     /// completed and turned in.
     pub fn all_trials_complete(&self) -> bool {
         self.records.iter().all(|r| r.turned_in)
+    }
+
+    /// Completion persistence flag: `true` once all four stages are turned in (or restored as
+    /// complete from an `OWSV` / `.sav` mission record) so Sanctuary never re-offers the finished
+    /// questline.
+    pub const fn completion_persisted(&self) -> bool {
+        self.completion_persisted
+    }
+
+    /// Drop-in compatibility alias for [`Self::completion_persisted`].
+    pub const fn turn_in_claimed(&self) -> bool {
+        self.completion_persisted
     }
 
     /// Cumulative XP granted across all turned-in elemental trials.
@@ -4213,6 +5084,47 @@ impl RockPaperGenocideState {
         self.total_credits_awarded
     }
 
+    /// Cumulative `(xp, credits)` claimed across all turn-ins.
+    pub const fn claimed_rewards(&self) -> (u32, u32) {
+        (self.total_xp_awarded, self.total_credits_awarded)
+    }
+
+    /// Most recent corrective wrong-element or Slag-swap hint, if any (`UNVERIFIED`).
+    pub fn last_hint(&self) -> Option<&str> {
+        self.last_hint.as_deref()
+    }
+
+    /// Clears any transient wrong-element or Slag-swap hint.
+    pub fn clear_hint(&mut self) {
+        if self.last_hint.take().is_some() {
+            self.bump_revision();
+        }
+    }
+
+    /// Borrowed tutorial pistol descriptor for any specified stage (`Fire`, `Shock`, `Corrosive`,
+    /// or `Slag`).
+    pub const fn borrowed_weapon_for_stage(
+        element: RockPaperGenocideElement,
+    ) -> BorrowedMissionWeaponSpec {
+        element.borrowed_weapon_spec()
+    }
+
+    /// Currently lent borrowed tutorial pistol (`None` before accept and after final turn-in).
+    pub fn active_borrowed_weapon(&self) -> Option<BorrowedMissionWeaponSpec> {
+        self.borrowed_weapon.map(RockPaperGenocideElement::borrowed_weapon_spec)
+    }
+
+    /// Peeks pending borrowed-weapon grant/reclaim actions without draining them.
+    pub fn pending_borrowed_weapon_actions(&self) -> &[BorrowedWeaponAction] {
+        &self.pending_weapon_actions
+    }
+
+    /// Drains queued [`BorrowedWeaponAction`]s (`Grant` / `Reclaim`) emitted since the last drain
+    /// so `play.rs` can synchronize Maya's loadout cleanly without leaking mission weapons.
+    pub fn drain_borrowed_weapon_actions(&mut self) -> Vec<BorrowedWeaponAction> {
+        std::mem::take(&mut self.pending_weapon_actions)
+    }
+
     /// Monotonic revision counter bumped on every state mutation.
     pub const fn revision(&self) -> u64 {
         self.revision
@@ -4220,6 +5132,54 @@ impl RockPaperGenocideState {
 
     fn bump_revision(&mut self) {
         self.revision = self.revision.saturating_add(1);
+    }
+
+    /// Active mission title for the current stage (from [`ExtractedMissionDef`] or neutral fallback).
+    pub fn active_mission_title(&self) -> &str {
+        self.title_for(self.active_element)
+    }
+
+    /// Active objective title carrying the `[1/4]`..`[4/4]` stage progress tag (`UNVERIFIED`).
+    pub fn active_objective_title(&self) -> String {
+        format!(
+            "{} [{}]",
+            self.title_for(self.active_element),
+            self.stage_checklist_tag()
+        )
+    }
+
+    /// Full 4-stage checklist (`1/4` Fire, `2/4` Shock, `3/4` Corrosive, `4/4` Slag) for HUD and
+    /// Mission Log rendering (`UNVERIFIED`).
+    pub fn stage_checklist(&self) -> Vec<RockPaperGenocideChecklistEntry> {
+        let all_done = self.all_trials_complete();
+        RockPaperGenocideElement::ALL
+            .iter()
+            .map(|&elem| {
+                let rec = &self.records[elem.index()];
+                let completed = matches!(
+                    rec.stage,
+                    SanctuaryFireMissionStage::ReadyToTurnIn | SanctuaryFireMissionStage::Complete
+                );
+                let active = !all_done
+                    && elem == self.active_element
+                    && matches!(
+                        rec.stage,
+                        SanctuaryFireMissionStage::GoToRange
+                            | SanctuaryFireMissionStage::KillTargetWithFire
+                    );
+                RockPaperGenocideChecklistEntry {
+                    stage_number: elem.stage_number(),
+                    element: elem,
+                    label: format!(
+                        "{}/4: {}",
+                        elem.stage_number(),
+                        self.objective_label_for(elem)
+                    ),
+                    completed,
+                    active,
+                }
+            })
+            .collect()
     }
 
     /// Title for `element` (from [`ExtractedMissionDef`] when supplied, else neutral fallback).
@@ -4269,6 +5229,85 @@ impl RockPaperGenocideState {
             .unwrap_or_else(|| element.default_reward_credits())
     }
 
+    /// Pending `(xp, credits)` payable on the next Marcus turn-in (`PerTrialTurnIn`: active trial's
+    /// payout; `ChainedFourStage`: sum of all 4 unclaimed trials' payouts).
+    pub fn pending_turn_in_rewards(&self) -> (u32, u32) {
+        if self.all_trials_complete() {
+            return (0, 0);
+        }
+        match self.progression_mode {
+            RockPaperGenocideProgressionMode::PerTrialTurnIn => {
+                let elem = self.active_element;
+                if self.records[elem.index()].turned_in {
+                    return (0, 0);
+                }
+                (self.reward_xp_for(elem), self.reward_credits_for(elem))
+            }
+            RockPaperGenocideProgressionMode::ChainedFourStage => {
+                let mut xp = 0u32;
+                let mut credits = 0u32;
+                for elem in RockPaperGenocideElement::ALL {
+                    if !self.records[elem.index()].turned_in {
+                        xp = xp.saturating_add(self.reward_xp_for(elem));
+                        credits = credits.saturating_add(self.reward_credits_for(elem));
+                    }
+                }
+                (xp, credits)
+            }
+        }
+    }
+
+    /// Active world-space waypoint switching deterministically between Marcus's counter (for
+    /// accept/turn-in) and the firing-range / TargetDummy anchor (during active elemental stages),
+    /// returning `None` once all 4 trials are turned in (`UNVERIFIED`).
+    pub fn active_waypoint(&self) -> Option<RockPaperGenocideWaypoint> {
+        if self.all_trials_complete() {
+            return None;
+        }
+        let elem = self.active_element;
+        match self.active_stage() {
+            SanctuaryFireMissionStage::NotStarted => Some(RockPaperGenocideWaypoint {
+                target: RockPaperGenocideWaypointTarget::MarcusAccept,
+                world_pos: self.giver_location,
+                label: self.giver_name.clone(),
+                landmark_kind: "eligible",
+            }),
+            SanctuaryFireMissionStage::GoToRange => Some(RockPaperGenocideWaypoint {
+                target: RockPaperGenocideWaypointTarget::TargetDummy(elem),
+                world_pos: self.range_center,
+                label: FALLBACK_GO_TO_RANGE_LABEL.to_string(),
+                landmark_kind: "objective",
+            }),
+            SanctuaryFireMissionStage::KillTargetWithFire => Some(RockPaperGenocideWaypoint {
+                target: RockPaperGenocideWaypointTarget::TargetDummy(elem),
+                world_pos: self.target_dummy_location,
+                label: format!(
+                    "{}/4: {}",
+                    elem.stage_number(),
+                    self.objective_label_for(elem)
+                ),
+                landmark_kind: "objective",
+            }),
+            SanctuaryFireMissionStage::ReadyToTurnIn => Some(RockPaperGenocideWaypoint {
+                target: RockPaperGenocideWaypointTarget::MarcusTurnIn,
+                world_pos: self.giver_location,
+                label: format!("Turn In to {}", self.giver_name),
+                landmark_kind: "turnin",
+            }),
+            SanctuaryFireMissionStage::Complete => None,
+        }
+    }
+
+    /// Convenience `[f32; 3]` active waypoint world coordinates for drop-in use in
+    /// `PlayWorld::active_waypoint_world_uu`.
+    pub fn active_waypoint_world_uu(&self) -> Option<[f32; 3]> {
+        let wp = self.active_waypoint()?;
+        if !all_finite_v3(wp.world_pos) {
+            return None;
+        }
+        Some(v3_to_f32(wp.world_pos))
+    }
+
     fn is_aiming_at_giver(&self, eye: [f64; 3], rot: Rotator) -> bool {
         let Some(dist) = distance_v3(eye, self.giver_location) else {
             return false;
@@ -4310,15 +5349,65 @@ impl RockPaperGenocideState {
         drop
     }
 
-    /// Accepts the currently active elemental trial (`NotStarted -> GoToRange`). Returns `false` if
-    /// already started or all trials are already complete.
+    fn grant_borrowed_weapon_for(&mut self, element: RockPaperGenocideElement) {
+        if let Some(prev) = self.borrowed_weapon.take() {
+            if prev == element {
+                self.borrowed_weapon = Some(element);
+                return;
+            }
+            self.pending_weapon_actions.push(BorrowedWeaponAction::Reclaim {
+                item_id: prev.borrowed_weapon_item_id(),
+                trial: prev,
+            });
+        }
+        self.borrowed_weapon = Some(element);
+        self.pending_weapon_actions
+            .push(BorrowedWeaponAction::Grant(element.borrowed_weapon_spec()));
+    }
+
+    fn reclaim_active_borrowed_weapon(&mut self) -> Option<&'static str> {
+        let prev = self.borrowed_weapon.take()?;
+        let item_id = prev.borrowed_weapon_item_id();
+        self.pending_weapon_actions.push(BorrowedWeaponAction::Reclaim {
+            item_id,
+            trial: prev,
+        });
+        Some(item_id)
+    }
+
+    /// Returns the contextual Marcus interaction prompt when Maya is within
+    /// [`GIVER_INTERACTION_DISTANCE_UU`] (`350 uu`) and aiming within [`GIVER_AIM_CONE_COS`].
+    pub fn aim_prompt(&self, eye: [f64; 3], rot: Rotator) -> Option<String> {
+        if self.all_trials_complete() || !self.is_aiming_at_giver(eye, rot) {
+            return None;
+        }
+        match self.active_stage() {
+            SanctuaryFireMissionStage::NotStarted => Some("Accept Mission".to_string()),
+            SanctuaryFireMissionStage::GoToRange
+            | SanctuaryFireMissionStage::KillTargetWithFire => {
+                Some(format!("Talk to {}", self.giver_name))
+            }
+            SanctuaryFireMissionStage::ReadyToTurnIn => Some("Turn In Mission".to_string()),
+            SanctuaryFireMissionStage::Complete => None,
+        }
+    }
+
+    /// Accepts the currently active elemental trial (`NotStarted -> GoToRange`), queuing Marcus's
+    /// borrowed training pistol grant for this stage. Returns `false` if already started or all
+    /// trials are already complete.
     pub fn accept_active_trial(&mut self) -> bool {
-        let idx = self.active_element.index();
+        if self.all_trials_complete() {
+            return false;
+        }
+        let elem = self.active_element;
+        let idx = elem.index();
         if self.records[idx].stage != SanctuaryFireMissionStage::NotStarted {
             return false;
         }
         self.records[idx].stage = SanctuaryFireMissionStage::GoToRange;
         self.dummy_state = RangeDummyTrialState::Idle;
+        self.last_hint = None;
+        self.grant_borrowed_weapon_for(elem);
         self.bump_revision();
         true
     }
@@ -4337,6 +5426,12 @@ impl RockPaperGenocideState {
         if dist <= self.range_radius {
             self.records[idx].stage = SanctuaryFireMissionStage::KillTargetWithFire;
             self.dummy_state = RangeDummyTrialState::ElementalActive(elem);
+            if self.borrowed_weapon != Some(elem) {
+                self.grant_borrowed_weapon_for(elem);
+            }
+            if elem == RockPaperGenocideElement::Slag {
+                self.last_hint = Some(elem.borrowed_weapon_spec().usage_instruction.to_string());
+            }
             self.bump_revision();
             true
         } else {
@@ -4344,8 +5439,25 @@ impl RockPaperGenocideState {
         }
     }
 
-    /// Spawns (or resets) the range target dummy configured for [`Self::active_element`] inside
-    /// `range` at `location` with optional auto-respawn delay (`UNVERIFIED`).
+    /// Drop-in range-entry helper: advances `GoToRange -> KillTargetWithFire` when Maya enters the
+    /// firing range AND spawns the active stage's strictly non-hostile TargetDummy at
+    /// [`Self::target_dummy_location`] (stripping any hostile skirmishers from Sanctuary's range).
+    pub fn on_player_position_with_range(
+        &mut self,
+        loc: [f64; 3],
+        range: &mut SanctuaryRangeCombatState,
+    ) -> bool {
+        let entered = self.on_player_position(loc);
+        if entered {
+            let _ = self.spawn_active_dummy_at_anchor(range, self.default_respawn_delay_sec);
+        }
+        entered
+    }
+
+    /// Spawns (or resets) the strictly non-hostile range target dummy (`hostile = false`,
+    /// `can_attack = false`) configured for [`Self::active_element`] inside `range` at `location`
+    /// with optional auto-respawn delay, clearing any stale prior-stage dummies and hostile
+    /// combatants so Sanctuary remains a safe hub (`UNVERIFIED`).
     pub fn spawn_active_dummy(
         &mut self,
         range: &mut SanctuaryRangeCombatState,
@@ -4353,7 +5465,10 @@ impl RockPaperGenocideState {
         respawn_delay_sec: Option<f32>,
     ) -> bool {
         let elem = self.active_element;
-        let spawned = range.spawn_elemental_trial_dummy(elem, location, respawn_delay_sec);
+        let loc = sanitize_v3(location, self.target_dummy_location);
+        range.remove_hostile_combatants();
+        range.clear_elemental_trial_dummies();
+        let spawned = range.spawn_elemental_trial_dummy(elem, loc, respawn_delay_sec);
         if spawned {
             self.dummy_state = if self.active_stage() == SanctuaryFireMissionStage::KillTargetWithFire
             {
@@ -4366,18 +5481,116 @@ impl RockPaperGenocideState {
         spawned
     }
 
+    /// Convenience variant of [`Self::spawn_active_dummy`] using [`Self::target_dummy_location`].
+    pub fn spawn_active_dummy_at_anchor(
+        &mut self,
+        range: &mut SanctuaryRangeCombatState,
+        respawn_delay_sec: Option<f32>,
+    ) -> bool {
+        self.spawn_active_dummy(range, self.target_dummy_location, respawn_delay_sec)
+    }
+
+    /// Synchronizes [`Self::dummy_state`] and Sanctuary range safety with `range` after each
+    /// `SanctuaryRangeCombatState::step` (`UNVERIFIED`):
+    /// - strips any hostile combatants from Sanctuary's safe firing range,
+    /// - ensures the active stage's non-hostile TargetDummy exists while `KillTargetWithFire`,
+    /// - transitions `Resetting -> ElementalActive` once a respawn completes,
+    /// - clears `SlagPrimed` back to `ElementalActive(Slag)` if the Slag debuff timed out.
+    pub fn sync_with_range(&mut self, range: &mut SanctuaryRangeCombatState) {
+        range.remove_hostile_combatants();
+        if self.active_stage() != SanctuaryFireMissionStage::KillTargetWithFire {
+            return;
+        }
+        let elem = self.active_element;
+        let dummy_id = elem.dummy_id();
+        match range.combatant_by_id(dummy_id) {
+            None => {
+                let _ = self.spawn_active_dummy_at_anchor(range, self.default_respawn_delay_sec);
+            }
+            Some(d) if !d.alive => {
+                if d.respawn_delay_sec.is_none() {
+                    if range.respawn_combatant_now(dummy_id) {
+                        self.dummy_state = RangeDummyTrialState::ElementalActive(elem);
+                        self.bump_revision();
+                    }
+                } else {
+                    let rem = sanitize_non_negative_f32(d.respawn_remaining_sec, 0.0);
+                    let next_state = RangeDummyTrialState::Resetting { remaining_sec: rem };
+                    if self.dummy_state != next_state {
+                        self.dummy_state = next_state;
+                        self.bump_revision();
+                    }
+                }
+            }
+            Some(d) => {
+                let slagged = d.is_slagged();
+                let next_state = if elem == RockPaperGenocideElement::Slag && slagged {
+                    RangeDummyTrialState::SlagPrimed
+                } else {
+                    RangeDummyTrialState::ElementalActive(elem)
+                };
+                if self.dummy_state != next_state {
+                    self.dummy_state = next_state;
+                    self.bump_revision();
+                }
+            }
+        }
+    }
+
+    fn complete_active_objective(
+        &mut self,
+        range: &mut SanctuaryRangeCombatState,
+        trial: RockPaperGenocideElement,
+        was_kill: bool,
+    ) -> Option<RockPaperGenocideElement> {
+        let idx = trial.index();
+        if was_kill {
+            self.records[idx].objective_kills = self.records[idx].objective_kills.saturating_add(1);
+        }
+        self.last_hint = None;
+        match self.progression_mode {
+            RockPaperGenocideProgressionMode::PerTrialTurnIn => {
+                self.records[idx].stage = SanctuaryFireMissionStage::ReadyToTurnIn;
+                self.dummy_state = RangeDummyTrialState::ObjectiveComplete;
+                None
+            }
+            RockPaperGenocideProgressionMode::ChainedFourStage => {
+                if let Some(next_elem) = trial.next() {
+                    self.records[idx].stage = SanctuaryFireMissionStage::Complete;
+                    self.active_element = next_elem;
+                    self.records[next_elem.index()].stage =
+                        SanctuaryFireMissionStage::KillTargetWithFire;
+                    self.grant_borrowed_weapon_for(next_elem);
+                    let _ = self.spawn_active_dummy_at_anchor(range, self.default_respawn_delay_sec);
+                    self.dummy_state = RangeDummyTrialState::ElementalActive(next_elem);
+                    if next_elem == RockPaperGenocideElement::Slag {
+                        self.last_hint =
+                            Some(next_elem.borrowed_weapon_spec().usage_instruction.to_string());
+                    }
+                    Some(next_elem)
+                } else {
+                    self.records[idx].stage = SanctuaryFireMissionStage::ReadyToTurnIn;
+                    self.dummy_state = RangeDummyTrialState::ObjectiveComplete;
+                    None
+                }
+            }
+        }
+    }
+
     /// Applies an elemental shot against the active trial's firing-range dummy in `range`, returning
-    /// structured vulnerability, DoT/Slag proc, and objective-progression feedback (`UNVERIFIED`).
+    /// structured vulnerability, DoT/Slag proc, wrong-element hint, and objective-progression
+    /// feedback (`UNVERIFIED`).
     ///
-    /// - **Fire**: Flesh dummy (`1.5x` Fire multiplier); completes on Fire damage with Burn DoT or
-    ///   effective Fire kill.
-    /// - **Shock**: Shielded dummy (`2.0x` Shock vs shield); completes on Shock hit that strips/damages
-    ///   shields or applies Electrocute DoT.
-    /// - **Corrosive**: Armored dummy (`1.5x` Corrosive vs armor); completes on Corrosive damage with
-    ///   Corrode DoT or Corrosive kill.
-    /// - **Slag**: Flesh dummy; first a `Slag` hit primes [`RangeDummyTrialState::SlagPrimed`], then
-    ///   a non-Slag follow-up hit benefits from [`SLAG_DAMAGE_MULTIPLIER`] (`2.0x`) and completes
-    ///   the Slag objective.
+    /// - **Fire** (`1/4`): Flesh dummy (`1.5x` Fire multiplier).
+    /// - **Shock** (`2/4`): Shielded dummy (`2.0x` Shock vs shield).
+    /// - **Corrosive** (`3/4`): Armored dummy (`1.5x` Corrosive vs armor).
+    /// - **Slag** (`4/4`): Flesh dummy; first a `Slag` hit primes [`RangeDummyTrialState::SlagPrimed`],
+    ///   then a non-Slag follow-up benefits from [`SLAG_DAMAGE_MULTIPLIER`] (`2.0x`).
+    ///
+    /// When [`Self::require_kill`] is `true` (e.g. [`Self::new_chained_four_stage`]), each stage
+    /// completes only upon killing the dummy with its required elemental mechanic. Wrong-element
+    /// hits/kills never advance the stage, emit a crisp `wrong_element_hint`, and cleanly reset
+    /// the dummy on lethal mistakes so the firing range never stalls.
     #[allow(clippy::too_many_arguments)]
     pub fn register_dummy_hit(
         &mut self,
@@ -4405,6 +5618,10 @@ impl RockPaperGenocideState {
                 d.armor_kind,
             )
         };
+
+        if matches!(self.dummy_state, RangeDummyTrialState::Resetting { .. }) {
+            self.dummy_state = RangeDummyTrialState::ElementalActive(trial);
+        }
 
         let effectiveness_multiplier = if was_slagged_before && element != DamageElement::Slag {
             let surface_mult = if had_shield_before {
@@ -4445,15 +5662,21 @@ impl RockPaperGenocideState {
             RockPaperGenocideElement::Fire => element == DamageElement::Fire,
             RockPaperGenocideElement::Shock => element == DamageElement::Shock,
             RockPaperGenocideElement::Corrosive => element == DamageElement::Corrosive,
-            RockPaperGenocideElement::Slag => element == DamageElement::Slag || slag_amp_triggered,
+            RockPaperGenocideElement::Slag => {
+                (element == DamageElement::Slag && !dmg_ev.killed) || slag_amp_triggered
+            }
         };
 
         let idx = trial.index();
-        let active_for_objective = self.records[idx].stage == SanctuaryFireMissionStage::KillTargetWithFire;
+        let active_for_objective =
+            self.records[idx].stage == SanctuaryFireMissionStage::KillTargetWithFire;
         let mut objective_completed = false;
 
         if is_effective_match {
             self.records[idx].elemental_hits = self.records[idx].elemental_hits.saturating_add(1);
+        } else {
+            self.records[idx].wrong_element_hits =
+                self.records[idx].wrong_element_hits.saturating_add(1);
         }
         if dot_or_slag_applied {
             self.records[idx].dot_or_slag_procs =
@@ -4462,64 +5685,209 @@ impl RockPaperGenocideState {
         if slag_amp_triggered {
             self.records[idx].slag_amp_hits = self.records[idx].slag_amp_hits.saturating_add(1);
         }
+        if dmg_ev.shield_broken {
+            self.records[idx].shield_breaks = self.records[idx].shield_breaks.saturating_add(1);
+        }
 
         if active_for_objective {
-            match trial {
-                RockPaperGenocideElement::Fire => {
-                    if (element == DamageElement::Fire && (dot_or_slag_applied || dmg_ev.killed || effectiveness_multiplier > 1.0))
-                        || (!self.strict_elemental_match && dmg_ev.killed)
-                    {
-                        objective_completed = true;
+            if self.require_kill {
+                match trial {
+                    RockPaperGenocideElement::Fire => {
+                        if (element == DamageElement::Fire && dmg_ev.killed)
+                            || (!self.strict_elemental_match && dmg_ev.killed)
+                        {
+                            objective_completed = true;
+                        }
+                    }
+                    RockPaperGenocideElement::Shock => {
+                        if (element == DamageElement::Shock && dmg_ev.killed)
+                            || (!self.strict_elemental_match && dmg_ev.killed)
+                        {
+                            objective_completed = true;
+                        }
+                    }
+                    RockPaperGenocideElement::Corrosive => {
+                        if (element == DamageElement::Corrosive && dmg_ev.killed)
+                            || (!self.strict_elemental_match && dmg_ev.killed)
+                        {
+                            objective_completed = true;
+                        }
+                    }
+                    RockPaperGenocideElement::Slag => {
+                        if (slag_amp_triggered && dmg_ev.killed)
+                            || (!self.strict_elemental_match && dmg_ev.killed)
+                        {
+                            objective_completed = true;
+                        } else if element == DamageElement::Slag
+                            && !dmg_ev.killed
+                            && (dot_or_slag_applied || is_slagged_after)
+                        {
+                            self.dummy_state = RangeDummyTrialState::SlagPrimed;
+                        }
                     }
                 }
-                RockPaperGenocideElement::Shock => {
-                    if (element == DamageElement::Shock && (dmg_ev.shield_broken || dot_or_slag_applied || dmg_ev.killed || had_shield_before))
-                        || (!self.strict_elemental_match && dmg_ev.killed)
-                    {
-                        objective_completed = true;
+            } else {
+                match trial {
+                    RockPaperGenocideElement::Fire => {
+                        if (element == DamageElement::Fire
+                            && (dot_or_slag_applied
+                                || dmg_ev.killed
+                                || effectiveness_multiplier > 1.0))
+                            || (!self.strict_elemental_match && dmg_ev.killed)
+                        {
+                            objective_completed = true;
+                        }
+                    }
+                    RockPaperGenocideElement::Shock => {
+                        if (element == DamageElement::Shock
+                            && (dmg_ev.shield_broken
+                                || dot_or_slag_applied
+                                || dmg_ev.killed
+                                || had_shield_before))
+                            || (!self.strict_elemental_match && dmg_ev.killed)
+                        {
+                            objective_completed = true;
+                        }
+                    }
+                    RockPaperGenocideElement::Corrosive => {
+                        if (element == DamageElement::Corrosive
+                            && (dot_or_slag_applied
+                                || dmg_ev.killed
+                                || effectiveness_multiplier > 1.0))
+                            || (!self.strict_elemental_match && dmg_ev.killed)
+                        {
+                            objective_completed = true;
+                        }
+                    }
+                    RockPaperGenocideElement::Slag => {
+                        if slag_amp_triggered || (!self.strict_elemental_match && dmg_ev.killed) {
+                            objective_completed = true;
+                        } else if element == DamageElement::Slag
+                            && !dmg_ev.killed
+                            && (dot_or_slag_applied || is_slagged_after)
+                        {
+                            self.dummy_state = RangeDummyTrialState::SlagPrimed;
+                        }
                     }
                 }
-                RockPaperGenocideElement::Corrosive => {
-                    if (element == DamageElement::Corrosive && (dot_or_slag_applied || dmg_ev.killed || effectiveness_multiplier > 1.0))
-                        || (!self.strict_elemental_match && dmg_ev.killed)
-                    {
-                        objective_completed = true;
-                    }
-                }
-                RockPaperGenocideElement::Slag => {
-                    if slag_amp_triggered || (!self.strict_elemental_match && dmg_ev.killed) {
-                        objective_completed = true;
-                    } else if element == DamageElement::Slag && (dot_or_slag_applied || is_slagged_after) {
-                        self.dummy_state = RangeDummyTrialState::SlagPrimed;
-                    }
-                }
-            }
-
-            if objective_completed {
-                self.records[idx].stage = SanctuaryFireMissionStage::ReadyToTurnIn;
-                self.dummy_state = RangeDummyTrialState::ObjectiveComplete;
             }
         }
 
-        if dmg_ev.killed && !objective_completed {
-            let rem = range
-                .combatant_by_id(dummy_id)
-                .map_or(0.0, |d| d.respawn_remaining_sec);
-            if rem > 0.0 {
-                self.dummy_state = RangeDummyTrialState::Resetting { remaining_sec: rem };
+        let mut advanced_to_next_element = None;
+        let mut wrong_element_hint: Option<String> = None;
+        let mut dummy_reset_for_retry = false;
+
+        if objective_completed {
+            advanced_to_next_element = self.complete_active_objective(range, trial, dmg_ev.killed);
+        } else if active_for_objective {
+            wrong_element_hint = match trial {
+                RockPaperGenocideElement::Slag => {
+                    if element == DamageElement::Slag && dmg_ev.killed {
+                        Some(
+                            "Target defeated by Slag alone — coat with Slag first, then swap to a non-Slag weapon for amplified follow-up damage!"
+                                .to_string(),
+                        )
+                    } else if !was_slagged_before && element != DamageElement::Slag {
+                        if dmg_ev.killed {
+                            Some(
+                                "Unslagged kill does not count — coat the target with Slag first, then swap to a non-Slag weapon! Resetting target."
+                                    .to_string(),
+                            )
+                        } else {
+                            Some(
+                                "Target is not slagged — coat it with Marcus's Slag pistol first, then swap to a non-Slag weapon!"
+                                    .to_string(),
+                            )
+                        }
+                    } else if element == DamageElement::Slag && !is_slagged_after {
+                        Some(
+                            "Slag did not coat the target yet — fire again with Marcus's Slag pistol to prime Slag."
+                                .to_string(),
+                        )
+                    } else {
+                        None
+                    }
+                }
+                _ if !is_effective_match => {
+                    if dmg_ev.killed {
+                        Some(format!(
+                            "Wrong element ({element:?}) — only {:?} defeats this range target! Resetting target.",
+                            trial.required_element()
+                        ))
+                    } else {
+                        Some(format!(
+                            "Wrong element ({element:?}) — switch to {:?} for this range trial.",
+                            trial.required_element()
+                        ))
+                    }
+                }
+                _ => None,
+            };
+
+            if dmg_ev.killed {
+                let has_timer_respawn = range
+                    .combatant_by_id(dummy_id)
+                    .is_some_and(|d| d.respawn_delay_sec.is_some());
+                if self.auto_reset_on_wrong_kill || !has_timer_respawn {
+                    dummy_reset_for_retry = range.respawn_combatant_now(dummy_id);
+                    range.discard_pending_kills_for(dummy_id);
+                    self.dummy_state = RangeDummyTrialState::ElementalActive(trial);
+                } else {
+                    let rem = range
+                        .combatant_by_id(dummy_id)
+                        .map_or(0.0, |d| d.respawn_remaining_sec);
+                    if rem > 0.0 {
+                        self.dummy_state = RangeDummyTrialState::Resetting { remaining_sec: rem };
+                    }
+                }
+            }
+
+            if let Some(ref hint) = wrong_element_hint {
+                self.last_hint = Some(hint.clone());
+            } else if trial == RockPaperGenocideElement::Slag
+                && self.dummy_state == RangeDummyTrialState::SlagPrimed
+            {
+                self.last_hint = Some(
+                    "Target slagged — switch to a non-Slag weapon for 2x damage".to_string(),
+                );
+            } else if is_effective_match {
+                self.last_hint = None;
             }
         }
 
         let feedback_toast = if objective_completed {
-            format!(
-                "Trial objective complete: {} — return to {}",
-                self.title_for(trial),
-                self.giver_name
-            )
+            if let Some(next_elem) = advanced_to_next_element {
+                format!(
+                    "Stage {}/4 complete ({:?}) — next stage: {}",
+                    trial.stage_number(),
+                    trial,
+                    self.objective_label_for(next_elem)
+                )
+            } else {
+                format!(
+                    "Trial objective complete: {} — return to {}",
+                    self.title_for(trial),
+                    self.giver_name
+                )
+            }
+        } else if let Some(ref hint) = wrong_element_hint {
+            hint.clone()
         } else if trial == RockPaperGenocideElement::Slag
             && self.dummy_state == RangeDummyTrialState::SlagPrimed
         {
             "Target slagged — switch to a non-Slag weapon for 2x damage".to_string()
+        } else if dmg_ev.shield_broken && trial == RockPaperGenocideElement::Shock {
+            format!(
+                "Shield stripped with {:?} ({}x) — finish the target!",
+                element,
+                fmt_f(effectiveness_multiplier, 2)
+            )
+        } else if slag_amp_triggered {
+            format!(
+                "Slag-amplified {:?} hit ({}x) — finish off the slagged target!",
+                element,
+                fmt_f(effectiveness_multiplier, 2)
+            )
         } else if is_effective_match {
             format!(
                 "Effective {:?} hit ({}x multiplier)",
@@ -4547,12 +5915,125 @@ impl RockPaperGenocideState {
             dummy_killed: dmg_ev.killed,
             dummy_state: self.dummy_state,
             feedback_toast,
+            wrong_element_hint,
+            advanced_to_next_element,
+            dummy_reset_for_retry,
+            shield_broken: dmg_ev.shield_broken,
+        })
+    }
+
+    /// Processes a [`RangeKillEvent`] drained from [`SanctuaryRangeCombatState::drain_kill_events`]
+    /// (for Burn/Electrocute/Corrode DoT kills or external damage kills).
+    ///
+    /// Strictly idempotent with [`Self::register_dummy_hit`]: returns `None` when the kill does not
+    /// belong to the active trial dummy, when the active stage is not `KillTargetWithFire`, or when
+    /// `register_dummy_hit` already handled and reset the dummy (`d.alive == true`).
+    pub fn on_range_kill(
+        &mut self,
+        range: &mut SanctuaryRangeCombatState,
+        kill_ev: &RangeKillEvent,
+    ) -> Option<ElementalRangeHitFeedback> {
+        let trial = self.active_element;
+        if self.active_stage() != SanctuaryFireMissionStage::KillTargetWithFire
+            || kill_ev.path != trial.dummy_id()
+        {
+            return None;
+        }
+        // If `register_dummy_hit` already reset the dummy for retry, do not double-process.
+        if range.combatant_by_id(&kill_ev.path).is_some_and(|d| d.alive) {
+            return None;
+        }
+
+        let element = kill_ev.killing_element;
+        let slag_amp_triggered = kill_ev.was_slagged_at_death && element != DamageElement::Slag;
+        let matched = match trial {
+            RockPaperGenocideElement::Fire => {
+                element == DamageElement::Fire || !self.strict_elemental_match
+            }
+            RockPaperGenocideElement::Shock => {
+                element == DamageElement::Shock || !self.strict_elemental_match
+            }
+            RockPaperGenocideElement::Corrosive => {
+                element == DamageElement::Corrosive || !self.strict_elemental_match
+            }
+            RockPaperGenocideElement::Slag => slag_amp_triggered || !self.strict_elemental_match,
+        };
+
+        let mut advanced_to_next_element = None;
+        let mut wrong_element_hint = None;
+        let mut dummy_reset_for_retry = false;
+
+        if matched {
+            advanced_to_next_element = self.complete_active_objective(range, trial, true);
+        } else {
+            let idx = trial.index();
+            self.records[idx].wrong_element_hits =
+                self.records[idx].wrong_element_hits.saturating_add(1);
+            let hint = if trial == RockPaperGenocideElement::Slag {
+                "Target must be coated with Slag and finished with a non-Slag weapon! Resetting target."
+                    .to_string()
+            } else {
+                format!(
+                    "Wrong element ({element:?}) — only {:?} kills advance this stage! Resetting target.",
+                    trial.required_element()
+                )
+            };
+            self.last_hint = Some(hint.clone());
+            wrong_element_hint = Some(hint);
+            if self.auto_reset_on_wrong_kill
+                || range
+                    .combatant_by_id(trial.dummy_id())
+                    .is_none_or(|d| d.respawn_delay_sec.is_none())
+            {
+                dummy_reset_for_retry = range.respawn_combatant_now(trial.dummy_id());
+                self.dummy_state = RangeDummyTrialState::ElementalActive(trial);
+            }
+        }
+
+        let feedback_toast = if matched {
+            if let Some(next_elem) = advanced_to_next_element {
+                format!(
+                    "Stage {}/4 complete ({:?}) — next stage: {}",
+                    trial.stage_number(),
+                    trial,
+                    self.objective_label_for(next_elem)
+                )
+            } else {
+                format!(
+                    "Trial objective complete: {} — return to {}",
+                    self.title_for(trial),
+                    self.giver_name
+                )
+            }
+        } else {
+            wrong_element_hint.clone().unwrap_or_default()
+        };
+
+        let effectiveness_multiplier = if slag_amp_triggered { SLAG_DAMAGE_MULTIPLIER } else { 1.0 };
+        self.bump_revision();
+        Some(ElementalRangeHitFeedback {
+            trial,
+            hit_element: element,
+            damage_dealt: 0.0,
+            effectiveness_multiplier,
+            is_effective_match: matched,
+            dot_or_slag_applied: false,
+            slag_amp_triggered,
+            objective_completed: matched,
+            dummy_killed: true,
+            dummy_state: self.dummy_state,
+            feedback_toast,
+            wrong_element_hint,
+            advanced_to_next_element,
+            dummy_reset_for_retry,
+            shield_broken: false,
         })
     }
 
     /// Turns in the currently active elemental trial at Marcus (strictly idempotent: awards XP and
-    /// credits at most once per elemental trial, and advances [`Self::active_element`] to the next
-    /// trial in `Fire -> Shock -> Corrosive -> Slag` when available).
+    /// credits at most once per elemental trial, reclaims Marcus's borrowed tutorial pistol, and
+    /// advances [`Self::active_element`] or marks [`Self::completion_persisted`] when all 4 trials
+    /// finish).
     ///
     /// Returns `None` if Maya is out of range / not aiming at Marcus, if the active trial is not in
     /// [`SanctuaryFireMissionStage::ReadyToTurnIn`], or if it was already turned in.
@@ -4572,18 +6053,46 @@ impl RockPaperGenocideState {
             return None;
         }
 
-        let reward_xp = self.reward_xp_for(elem);
-        let reward_credits = self.reward_credits_for(elem);
         let drop_pos = self.compute_reward_drop_pos(eye);
+        let (reward_xp, reward_credits) = match self.progression_mode {
+            RockPaperGenocideProgressionMode::PerTrialTurnIn => {
+                let xp = self.reward_xp_for(elem);
+                let credits = self.reward_credits_for(elem);
+                self.records[idx].stage = SanctuaryFireMissionStage::Complete;
+                self.records[idx].turned_in = true;
+                self.records[idx].reward_xp_awarded = xp;
+                self.records[idx].reward_credits_awarded = credits;
+                (xp, credits)
+            }
+            RockPaperGenocideProgressionMode::ChainedFourStage => {
+                let mut sum_xp = 0u32;
+                let mut sum_credits = 0u32;
+                for stage_elem in RockPaperGenocideElement::ALL {
+                    let sidx = stage_elem.index();
+                    if !self.records[sidx].turned_in {
+                        let xp = self.reward_xp_for(stage_elem);
+                        let credits = self.reward_credits_for(stage_elem);
+                        self.records[sidx].stage = SanctuaryFireMissionStage::Complete;
+                        self.records[sidx].turned_in = true;
+                        self.records[sidx].reward_xp_awarded = xp;
+                        self.records[sidx].reward_credits_awarded = credits;
+                        sum_xp = sum_xp.saturating_add(xp);
+                        sum_credits = sum_credits.saturating_add(credits);
+                    }
+                }
+                (sum_xp, sum_credits)
+            }
+        };
 
-        self.records[idx].stage = SanctuaryFireMissionStage::Complete;
-        self.records[idx].turned_in = true;
-        self.records[idx].reward_xp_awarded = reward_xp;
-        self.records[idx].reward_credits_awarded = reward_credits;
         self.total_xp_awarded = self.total_xp_awarded.saturating_add(reward_xp);
         self.total_credits_awarded = self.total_credits_awarded.saturating_add(reward_credits);
+        let reclaimed_weapon_id = self.reclaim_active_borrowed_weapon();
+        self.last_hint = None;
 
-        let next_element = elem.next();
+        let next_element = match self.progression_mode {
+            RockPaperGenocideProgressionMode::PerTrialTurnIn => elem.next(),
+            RockPaperGenocideProgressionMode::ChainedFourStage => None,
+        };
         if let Some(next_elem) = next_element {
             self.active_element = next_elem;
             self.dummy_state = RangeDummyTrialState::Idle;
@@ -4591,6 +6100,9 @@ impl RockPaperGenocideState {
             self.dummy_state = RangeDummyTrialState::ObjectiveComplete;
         }
         let all_trials_complete = self.all_trials_complete();
+        if all_trials_complete {
+            self.completion_persisted = true;
+        }
         let status_toast = format!(
             "Mission Complete: {} (+{} XP, +${})",
             self.title_for(elem),
@@ -4606,8 +6118,24 @@ impl RockPaperGenocideState {
             reward_drop_pos: drop_pos,
             next_element,
             all_trials_complete,
+            reclaimed_weapon_id,
             status_toast,
         })
+    }
+
+    /// Range-aware variant of [`Self::try_turn_in`] that also clears the firing-range target dummy
+    /// once all four trials complete.
+    pub fn try_turn_in_with_range(
+        &mut self,
+        eye: [f64; 3],
+        rot: Rotator,
+        range: &mut SanctuaryRangeCombatState,
+    ) -> Option<RockPaperGenocideTurnInPayout> {
+        let payout = self.try_turn_in(eye, rot)?;
+        if payout.all_trials_complete {
+            range.clear_elemental_trial_dummies();
+        }
+        Some(payout)
     }
 
     /// Unified Marcus interaction helper (`NotStarted -> accept`, `ReadyToTurnIn -> idempotent
@@ -4664,13 +6192,297 @@ impl RockPaperGenocideState {
         }
     }
 
-    /// Produces a HUD mission tracker snapshot for the active elemental trial (`UNVERIFIED`).
-    pub fn to_hud_tracker(&self) -> Option<MissionTrackerState> {
+    /// Drop-in range-aware Marcus interaction helper for `play.rs`:
+    /// - on accept: strips any hostile skirmishers and prepares the active non-hostile TargetDummy
+    ///   at [`Self::target_dummy_location`],
+    /// - on final turn-in: clears the firing-range dummy once all four trials complete.
+    pub fn try_interact_marcus_with_range(
+        &mut self,
+        eye: [f64; 3],
+        rot: Rotator,
+        range: &mut SanctuaryRangeCombatState,
+    ) -> Option<SanctuaryMissionInteraction> {
+        let interaction = self.try_interact_marcus(eye, rot)?;
+        if interaction.accepted {
+            let _ = self.spawn_active_dummy_at_anchor(range, self.default_respawn_delay_sec);
+        } else if interaction.completed && self.all_trials_complete() {
+            range.clear_elemental_trial_dummies();
+        }
+        Some(interaction)
+    }
+
+    /// Exports all four elemental trial records as [`SaveMissionRecord`]s for `OWSV` v1 /
+    /// [`PlayerSaveGame`] persistence (`UNVERIFIED` host stand-in).
+    pub fn export_save_records(&self) -> Vec<SaveMissionRecord> {
+        let all_done = self.all_trials_complete();
+        RockPaperGenocideElement::ALL
+            .iter()
+            .map(|&elem| {
+                let rec = &self.records[elem.index()];
+                let (status, objective_progress) = match rec.stage {
+                    SanctuaryFireMissionStage::NotStarted => {
+                        (SaveMissionStatus::NotStarted, vec![0, 0, 0])
+                    }
+                    SanctuaryFireMissionStage::GoToRange => {
+                        (SaveMissionStatus::Active, vec![0, 0, 0])
+                    }
+                    SanctuaryFireMissionStage::KillTargetWithFire => {
+                        (SaveMissionStatus::Active, vec![1, 0, 0])
+                    }
+                    SanctuaryFireMissionStage::ReadyToTurnIn => {
+                        (SaveMissionStatus::ReadyToTurnIn, vec![1, 1, 0])
+                    }
+                    SanctuaryFireMissionStage::Complete => (
+                        SaveMissionStatus::Complete,
+                        vec![1, 1, i32::from(rec.turned_in)],
+                    ),
+                };
+                let mut saved = SaveMissionRecord::default();
+                saved.mission_path = elem.mission_path().to_string();
+                saved.status = status;
+                saved.objective_progress = objective_progress;
+                saved.active_tracked = self.tracked && !all_done && self.active_element == elem;
+                saved
+            })
+            .collect()
+    }
+
+    /// Restores 4-stage progression and [`Self::completion_persisted`] from saved
+    /// [`SaveMissionRecord`] entries, returning `true` if at least one Rock, Paper, Genocide record
+    /// matched (`UNVERIFIED` host stand-in).
+    pub fn restore_from_save_records(&mut self, records: &[SaveMissionRecord]) -> bool {
+        let mut matched_any = false;
+        let mut tracked_from_save: Option<bool> = None;
+
+        for saved in records {
+            let Some(elem) = RockPaperGenocideElement::from_mission_path(&saved.mission_path) else {
+                continue;
+            };
+            matched_any = true;
+            let idx = elem.index();
+            let stage = match saved.status {
+                SaveMissionStatus::NotStarted => SanctuaryFireMissionStage::NotStarted,
+                SaveMissionStatus::Active => {
+                    if saved.objective_progress.first().copied().unwrap_or(0) >= 1 {
+                        SanctuaryFireMissionStage::KillTargetWithFire
+                    } else {
+                        SanctuaryFireMissionStage::GoToRange
+                    }
+                }
+                SaveMissionStatus::ReadyToTurnIn => SanctuaryFireMissionStage::ReadyToTurnIn,
+                SaveMissionStatus::Complete => SanctuaryFireMissionStage::Complete,
+            };
+            self.records[idx].stage = stage;
+            self.records[idx].turned_in = stage == SanctuaryFireMissionStage::Complete
+                && saved.objective_progress.get(2).copied().unwrap_or(1) >= 1;
+            if saved.active_tracked {
+                tracked_from_save = Some(true);
+            }
+        }
+
+        if !matched_any {
+            return false;
+        }
+
+        if let Some(t) = tracked_from_save {
+            self.tracked = t;
+        }
+
+        let next_active = RockPaperGenocideElement::ALL
+            .iter()
+            .copied()
+            .find(|&e| !self.records[e.index()].turned_in && self.records[e.index()].stage != SanctuaryFireMissionStage::Complete)
+            .or_else(|| {
+                RockPaperGenocideElement::ALL
+                    .iter()
+                    .copied()
+                    .find(|&e| !self.records[e.index()].turned_in)
+            })
+            .unwrap_or(RockPaperGenocideElement::Slag);
+
+        self.active_element = next_active;
+        self.completion_persisted = self.all_trials_complete();
+        self.pending_weapon_actions.clear();
+        self.last_hint = None;
+
+        match self.active_stage() {
+            SanctuaryFireMissionStage::NotStarted => {
+                self.dummy_state = RangeDummyTrialState::Idle;
+                self.borrowed_weapon = None;
+            }
+            SanctuaryFireMissionStage::GoToRange => {
+                self.dummy_state = RangeDummyTrialState::Idle;
+                self.borrowed_weapon = Some(next_active);
+            }
+            SanctuaryFireMissionStage::KillTargetWithFire => {
+                self.dummy_state = RangeDummyTrialState::ElementalActive(next_active);
+                self.borrowed_weapon = Some(next_active);
+            }
+            SanctuaryFireMissionStage::ReadyToTurnIn => {
+                self.dummy_state = RangeDummyTrialState::ObjectiveComplete;
+                self.borrowed_weapon = Some(next_active);
+            }
+            SanctuaryFireMissionStage::Complete => {
+                self.dummy_state = RangeDummyTrialState::ObjectiveComplete;
+                self.borrowed_weapon = None;
+            }
+        }
+
+        self.bump_revision();
+        true
+    }
+
+    /// Forces a deterministic stage transition for `--play-script` automation and tests (`UNVERIFIED`).
+    pub fn force_stage(
+        &mut self,
+        element: RockPaperGenocideElement,
+        stage: SanctuaryFireMissionStage,
+    ) {
+        self.active_element = element;
+        let idx = element.index();
+        self.records[idx].stage = stage;
+        self.records[idx].turned_in = stage == SanctuaryFireMissionStage::Complete;
+        if stage != SanctuaryFireMissionStage::Complete {
+            self.completion_persisted = false;
+        } else if self.all_trials_complete() {
+            self.completion_persisted = true;
+        }
+        match stage {
+            SanctuaryFireMissionStage::NotStarted => {
+                self.dummy_state = RangeDummyTrialState::Idle;
+                let _ = self.reclaim_active_borrowed_weapon();
+            }
+            SanctuaryFireMissionStage::GoToRange => {
+                self.dummy_state = RangeDummyTrialState::Idle;
+                self.grant_borrowed_weapon_for(element);
+            }
+            SanctuaryFireMissionStage::KillTargetWithFire => {
+                self.dummy_state = RangeDummyTrialState::ElementalActive(element);
+                self.grant_borrowed_weapon_for(element);
+            }
+            SanctuaryFireMissionStage::ReadyToTurnIn => {
+                self.dummy_state = RangeDummyTrialState::ObjectiveComplete;
+                if self.borrowed_weapon.is_none() {
+                    self.grant_borrowed_weapon_for(element);
+                }
+            }
+            SanctuaryFireMissionStage::Complete => {
+                self.dummy_state = RangeDummyTrialState::ObjectiveComplete;
+                let _ = self.reclaim_active_borrowed_weapon();
+            }
+        }
+        self.last_hint = None;
+        self.bump_revision();
+    }
+
+    /// Produces a read-only [`MissionLogTabView`] snapshot for `Bl2MissionsDriver` /
+    /// `StatusMenuTab::MissionLog` showing the 4-stage `1/4`..`4/4` checklist, rewards, and
+    /// completion state (`UNVERIFIED`).
+    pub fn to_mission_log_view(&self) -> MissionLogTabView {
+        let any_started = self
+            .records
+            .iter()
+            .any(|r| r.stage != SanctuaryFireMissionStage::NotStarted);
+        if !any_started {
+            return MissionLogTabView {
+                active_mission_title: String::new(),
+                active_mission_summary: String::new(),
+                active_mission_level: 0,
+                active_mission_reward_xp: 0,
+                active_mission_reward_credits: 0,
+                objectives: Vec::new(),
+                tracked_missions: Vec::new(),
+                player_level: self.player_level,
+                xp_percent: self.player_xp_percent,
+            };
+        }
+
         let elem = self.active_element;
+        let all_complete = self.all_trials_complete();
+        let active_stage = self.active_stage();
+        let mut objectives: Vec<MissionObjectiveView> = self
+            .stage_checklist()
+            .into_iter()
+            .map(|entry| MissionObjectiveView {
+                label: entry.label,
+                completed: entry.completed,
+                optional: false,
+                progress: Some((u32::from(entry.completed), 1)),
+            })
+            .collect();
+
+        if active_stage == SanctuaryFireMissionStage::ReadyToTurnIn || all_complete {
+            objectives.push(MissionObjectiveView {
+                label: format!("Turn In to {}", self.giver_name),
+                completed: all_complete,
+                optional: false,
+                progress: Some((u32::from(all_complete), 1)),
+            });
+        }
+
+        let title = if all_complete {
+            self.title_for(RockPaperGenocideElement::Slag).to_string()
+        } else {
+            self.active_objective_title()
+        };
+        let summary = if active_stage == SanctuaryFireMissionStage::ReadyToTurnIn {
+            self.definitions[elem.index()]
+                .as_ref()
+                .and_then(|d| d.turn_in_description.as_deref())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(FALLBACK_TURN_IN_DESCRIPTION)
+                .to_string()
+        } else if let Some(def) = self.definitions[elem.index()].as_ref() {
+            if !def.summary.is_empty() {
+                def.summary.clone()
+            } else if !def.description.is_empty() {
+                def.description.clone()
+            } else {
+                FALLBACK_MISSION_SUMMARY.to_string()
+            }
+        } else {
+            FALLBACK_MISSION_SUMMARY.to_string()
+        };
+        let level = self.definitions[elem.index()]
+            .as_ref()
+            .map(|d| d.level.max(1))
+            .unwrap_or_else(|| self.player_level.max(1));
+        let (reward_xp, reward_credits) = if all_complete {
+            self.claimed_rewards()
+        } else {
+            self.pending_turn_in_rewards()
+        };
+
+        MissionLogTabView {
+            active_mission_title: title.clone(),
+            active_mission_summary: summary,
+            active_mission_level: level,
+            active_mission_reward_xp: reward_xp,
+            active_mission_reward_credits: reward_credits,
+            objectives,
+            tracked_missions: vec![MissionEntryView {
+                title,
+                level,
+                completed: all_complete,
+                tracked: self.tracked && !all_complete,
+            }],
+            player_level: self.player_level,
+            xp_percent: self.player_xp_percent,
+        }
+    }
+
+    /// Produces a HUD mission tracker snapshot for the active elemental trial with `[1/4]`..`[4/4]`
+    /// stage indicator, active checklist, Slag swap prompt, and wrong-element hint (`UNVERIFIED`).
+    pub fn to_hud_tracker(&self) -> Option<MissionTrackerState> {
+        if !self.tracked || self.all_trials_complete() {
+            return None;
+        }
+        let elem = self.active_element;
+        let title = self.active_objective_title();
         match self.active_stage() {
             SanctuaryFireMissionStage::NotStarted | SanctuaryFireMissionStage::Complete => None,
             SanctuaryFireMissionStage::GoToRange => Some(MissionTrackerState::new(
-                self.title_for(elem),
+                title,
                 vec![MissionTrackerLine::new(
                     FALLBACK_GO_TO_RANGE_LABEL,
                     false,
@@ -4678,10 +6490,18 @@ impl RockPaperGenocideState {
                 )],
             )),
             SanctuaryFireMissionStage::KillTargetWithFire => {
-                let mut lines = vec![
-                    MissionTrackerLine::new(FALLBACK_GO_TO_RANGE_LABEL, true, false),
-                    MissionTrackerLine::new(self.objective_label_for(elem), false, false),
-                ];
+                let mut lines = match self.progression_mode {
+                    RockPaperGenocideProgressionMode::PerTrialTurnIn => vec![
+                        MissionTrackerLine::new(FALLBACK_GO_TO_RANGE_LABEL, true, false),
+                        MissionTrackerLine::new(self.objective_label_for(elem), false, false),
+                    ],
+                    RockPaperGenocideProgressionMode::ChainedFourStage => self
+                        .stage_checklist()
+                        .into_iter()
+                        .take(elem.stage_number() as usize)
+                        .map(|entry| MissionTrackerLine::new(entry.label, entry.completed, false))
+                        .collect(),
+                };
                 if elem == RockPaperGenocideElement::Slag
                     && self.dummy_state == RangeDummyTrialState::SlagPrimed
                 {
@@ -4690,52 +6510,46 @@ impl RockPaperGenocideState {
                         false,
                         true,
                     ));
+                } else if let Some(hint) = self.last_hint.as_deref() {
+                    lines.push(MissionTrackerLine::new(hint, false, true));
                 }
-                Some(MissionTrackerState::new(self.title_for(elem), lines))
+                Some(MissionTrackerState::new(title, lines))
             }
             SanctuaryFireMissionStage::ReadyToTurnIn => {
-                let mut state = MissionTrackerState::new(
-                    self.title_for(elem),
-                    vec![
+                let lines = match self.progression_mode {
+                    RockPaperGenocideProgressionMode::PerTrialTurnIn => vec![
                         MissionTrackerLine::new(FALLBACK_GO_TO_RANGE_LABEL, true, false),
                         MissionTrackerLine::new(self.objective_label_for(elem), true, false),
                     ],
-                );
+                    RockPaperGenocideProgressionMode::ChainedFourStage => self
+                        .stage_checklist()
+                        .into_iter()
+                        .map(|entry| MissionTrackerLine::new(entry.label, entry.completed, false))
+                        .collect(),
+                };
+                let mut state = MissionTrackerState::new(title, lines);
                 state.turn_in = true;
                 Some(state)
             }
         }
     }
 
-    /// Produces dynamic tactical-map landmarks for the active elemental trial (`UNVERIFIED`).
+    /// Produces dynamic tactical-map landmarks for the active elemental trial, mirroring
+    /// [`Self::active_waypoint`] (`UNVERIFIED`).
     pub fn map_landmarks(&self) -> Vec<MapLandmark> {
-        if self.all_trials_complete() {
+        let Some(wp) = self.active_waypoint() else {
             return Vec::new();
-        }
-        let elem = self.active_element;
-        match self.active_stage() {
-            SanctuaryFireMissionStage::NotStarted => vec![MapLandmarkView {
-                label: self.giver_name.clone(),
-                kind: "eligible".to_string(),
-                position: v3_to_f32(self.giver_location),
-            }],
-            SanctuaryFireMissionStage::GoToRange => vec![MapLandmarkView {
-                label: FALLBACK_GO_TO_RANGE_LABEL.to_string(),
-                kind: "objective".to_string(),
-                position: v3_to_f32(self.range_center),
-            }],
-            SanctuaryFireMissionStage::KillTargetWithFire => vec![MapLandmarkView {
-                label: self.objective_label_for(elem).to_string(),
-                kind: "objective".to_string(),
-                position: v3_to_f32(self.range_center),
-            }],
-            SanctuaryFireMissionStage::ReadyToTurnIn => vec![MapLandmarkView {
-                label: self.giver_name.clone(),
-                kind: "turnin".to_string(),
-                position: v3_to_f32(self.giver_location),
-            }],
-            SanctuaryFireMissionStage::Complete => Vec::new(),
-        }
+        };
+        let label = match wp.target {
+            RockPaperGenocideWaypointTarget::MarcusAccept
+            | RockPaperGenocideWaypointTarget::MarcusTurnIn => self.giver_name.clone(),
+            RockPaperGenocideWaypointTarget::TargetDummy(_) => wp.label,
+        };
+        vec![MapLandmarkView {
+            label,
+            kind: wp.landmark_kind.to_string(),
+            position: v3_to_f32(wp.world_pos),
+        }]
     }
 }
 
@@ -10878,5 +12692,608 @@ mod tests {
         assert!(!obs.is_passed(PlaySliceLink::L2WalkAndCollide));
         assert!(!t_fall.completed_links_in_order.contains(&PlaySliceLink::L2WalkAndCollide));
         assert_eq!(t_fall.next_pending_link, Some(PlaySliceLink::L2WalkAndCollide));
+    }
+
+    #[test]
+    fn wd8_chained_four_stage_full_playthrough_rewards_and_borrowed_weapon_cleanup() {
+        // Synthetic discovered anchors (zero real Sanctuary coords; AGENTS.md rule 1).
+        let marcus = [120.0, 40.0, 10.0];
+        let range_booth = [520.0, 40.0, 10.0];
+        let target_dummy = [920.0, 40.0, 10.0];
+        let eye_facing_marcus = [-30.0, 40.0, 10.0]; // +X faces Marcus at 150 uu
+        let face_plus_x = Rotator::default();
+
+        let anchors =
+            SanctuaryMissionAnchors::discovered(marcus, target_dummy, range_booth, 180.0)
+                .expect("valid synthetic anchors");
+        let mut rpg = RockPaperGenocideState::new_chained_four_stage(anchors);
+        let mut range = SanctuaryRangeCombatState::empty();
+
+        assert!(rpg.has_discovered_anchors());
+        assert_eq!(rpg.progression_mode(), RockPaperGenocideProgressionMode::ChainedFourStage);
+        assert!(rpg.require_kill());
+        assert_eq!(rpg.active_element(), RockPaperGenocideElement::Fire);
+        assert_eq!(rpg.stage_number(), 1);
+        assert_eq!(rpg.total_stages(), 4);
+        assert_eq!(rpg.stage_checklist_tag(), "1/4");
+        assert!(rpg.active_borrowed_weapon().is_none());
+        assert!(!rpg.completion_persisted());
+        assert_eq!(
+            rpg.aim_prompt(eye_facing_marcus, face_plus_x).as_deref(),
+            Some("Accept Mission")
+        );
+
+        // 1. Accept at Marcus -> grants Stage 1 Fire pistol & spawns non-hostile Fire dummy.
+        let accept = rpg
+            .try_interact_marcus_with_range(eye_facing_marcus, face_plus_x, &mut range)
+            .expect("accept at Marcus");
+        assert!(accept.accepted && !accept.completed);
+        assert_eq!(rpg.active_stage(), SanctuaryFireMissionStage::GoToRange);
+        let fire_spec = rpg
+            .active_borrowed_weapon()
+            .expect("Stage 1 borrowed Fire pistol active");
+        assert_eq!(fire_spec.item_id, BORROWED_WEAPON_FIRE_ID);
+        assert_eq!(fire_spec.element, DamageElement::Fire);
+        assert_eq!(fire_spec.balance_path, Some(SANCTUARY_FIRE_MISSION_WEAPON_PATH));
+        assert!(!fire_spec.requires_non_slag_swap);
+        let fire_slot = fire_spec.to_loadout_slot(8);
+        assert!(fire_slot.mission_weapon);
+        assert_eq!(fire_slot.card_element.as_deref(), Some("fire"));
+        assert_eq!(
+            fire_slot.stats.firing_profile.element,
+            FiringDamageElement::Fire
+        );
+        let actions_accept = rpg.drain_borrowed_weapon_actions();
+        assert_eq!(actions_accept.len(), 1);
+        assert!(matches!(
+            actions_accept[0],
+            BorrowedWeaponAction::Grant(ref s) if s.item_id == BORROWED_WEAPON_FIRE_ID
+        ));
+
+        // Enter firing range booth -> activates Stage 1 Fire (1/4).
+        assert!(rpg.on_player_position_with_range(range_booth, &mut range));
+        assert_eq!(rpg.active_stage(), SanctuaryFireMissionStage::KillTargetWithFire);
+        let d_fire = range
+            .combatant_by_id(RANGE_DUMMY_FIRE_ID)
+            .expect("Fire dummy spawned at anchor");
+        assert_eq!(d_fire.location, target_dummy);
+        assert_eq!(d_fire.armor_kind, EnemyArmorKind::Flesh);
+        assert!(!d_fire.hostile && !d_fire.can_attack);
+
+        // Stage 1: Non-lethal Fire hit does NOT complete (require_kill == true); Fire kill advances to Shock (2/4).
+        let fire_chip = rpg
+            .register_dummy_hit(&mut range, 40.0, DamageElement::Fire, false, 18.0, 1.0, None)
+            .expect("Fire chip hit");
+        assert!(fire_chip.is_effective_match);
+        assert!(!fire_chip.objective_completed);
+        assert!(!fire_chip.dummy_killed);
+        assert_eq!(rpg.active_element(), RockPaperGenocideElement::Fire);
+
+        let fire_kill = rpg
+            .register_dummy_hit(&mut range, 100.0, DamageElement::Fire, false, 18.0, 1.0, None)
+            .expect("Fire kill hit");
+        assert!(fire_kill.objective_completed);
+        assert!(fire_kill.dummy_killed);
+        assert_eq!(
+            fire_kill.advanced_to_next_element,
+            Some(RockPaperGenocideElement::Shock)
+        );
+        assert_eq!(rpg.active_element(), RockPaperGenocideElement::Shock);
+        assert_eq!(rpg.stage_number(), 2);
+        assert_eq!(rpg.stage_checklist_tag(), "2/4");
+        assert_eq!(rpg.completed_stage_count(), 1);
+        assert_eq!(rpg.active_stage(), SanctuaryFireMissionStage::KillTargetWithFire);
+
+        let swap_1_to_2 = rpg.drain_borrowed_weapon_actions();
+        assert_eq!(swap_1_to_2.len(), 2);
+        assert!(matches!(
+            swap_1_to_2[0],
+            BorrowedWeaponAction::Reclaim {
+                item_id: BORROWED_WEAPON_FIRE_ID,
+                trial: RockPaperGenocideElement::Fire
+            }
+        ));
+        assert!(matches!(
+            swap_1_to_2[1],
+            BorrowedWeaponAction::Grant(ref s) if s.item_id == BORROWED_WEAPON_SHOCK_ID
+        ));
+        assert_eq!(range.combatants().len(), 1);
+        let d_shock = range
+            .combatant_by_id(RANGE_DUMMY_SHOCK_ID)
+            .expect("Shock dummy spawned");
+        assert_eq!(d_shock.armor_kind, EnemyArmorKind::Shielded);
+        assert_eq!(d_shock.max_shield, DEFAULT_SHOCK_DUMMY_SHIELD);
+        assert!(!d_shock.hostile && !d_shock.can_attack);
+
+        // Stage 2: Shock strips shield first, then Shock kill advances to Corrosive (3/4).
+        let shock_break = rpg
+            .register_dummy_hit(&mut range, 60.0, DamageElement::Shock, false, 18.0, 1.0, None)
+            .expect("Shock shield-break hit");
+        assert!(shock_break.is_effective_match);
+        assert!(shock_break.shield_broken);
+        assert!(!shock_break.objective_completed);
+        assert!(!shock_break.dummy_killed);
+        assert_eq!(rpg.record(RockPaperGenocideElement::Shock).shield_breaks, 1);
+
+        let shock_kill = rpg
+            .register_dummy_hit(&mut range, 150.0, DamageElement::Shock, false, 18.0, 1.0, None)
+            .expect("Shock kill hit");
+        assert!(shock_kill.objective_completed);
+        assert!(shock_kill.dummy_killed);
+        assert_eq!(
+            shock_kill.advanced_to_next_element,
+            Some(RockPaperGenocideElement::Corrosive)
+        );
+        assert_eq!(rpg.active_element(), RockPaperGenocideElement::Corrosive);
+        assert_eq!(rpg.stage_checklist_tag(), "3/4");
+        assert_eq!(rpg.completed_stage_count(), 2);
+
+        let swap_2_to_3 = rpg.drain_borrowed_weapon_actions();
+        assert_eq!(swap_2_to_3.len(), 2);
+        assert!(matches!(
+            swap_2_to_3[0],
+            BorrowedWeaponAction::Reclaim {
+                item_id: BORROWED_WEAPON_SHOCK_ID,
+                ..
+            }
+        ));
+        assert!(matches!(
+            swap_2_to_3[1],
+            BorrowedWeaponAction::Grant(ref s) if s.item_id == BORROWED_WEAPON_CORROSIVE_ID
+        ));
+        let d_corr = range
+            .combatant_by_id(RANGE_DUMMY_CORROSIVE_ID)
+            .expect("Corrosive dummy spawned");
+        assert_eq!(d_corr.armor_kind, EnemyArmorKind::Armored);
+        assert!(!d_corr.hostile && !d_corr.can_attack);
+
+        // Stage 3: Corrosive armor kill advances to Slag (4/4).
+        let corr_chip = rpg
+            .register_dummy_hit(&mut range, 40.0, DamageElement::Corrosive, false, 16.0, 1.0, None)
+            .expect("Corrosive chip hit");
+        assert!(corr_chip.is_effective_match);
+        assert!((corr_chip.effectiveness_multiplier - 1.5).abs() < 1.0e-6);
+        assert!(!corr_chip.objective_completed);
+
+        let corr_kill = rpg
+            .register_dummy_hit(&mut range, 100.0, DamageElement::Corrosive, false, 16.0, 1.0, None)
+            .expect("Corrosive kill hit");
+        assert!(corr_kill.objective_completed);
+        assert!(corr_kill.dummy_killed);
+        assert_eq!(
+            corr_kill.advanced_to_next_element,
+            Some(RockPaperGenocideElement::Slag)
+        );
+        assert_eq!(rpg.active_element(), RockPaperGenocideElement::Slag);
+        assert_eq!(rpg.stage_checklist_tag(), "4/4");
+        assert_eq!(rpg.completed_stage_count(), 3);
+
+        let swap_3_to_4 = rpg.drain_borrowed_weapon_actions();
+        assert_eq!(swap_3_to_4.len(), 2);
+        assert!(matches!(
+            swap_3_to_4[0],
+            BorrowedWeaponAction::Reclaim {
+                item_id: BORROWED_WEAPON_CORROSIVE_ID,
+                ..
+            }
+        ));
+        assert!(matches!(
+            swap_3_to_4[1],
+            BorrowedWeaponAction::Grant(ref s)
+                if s.item_id == BORROWED_WEAPON_SLAG_ID && s.requires_non_slag_swap
+        ));
+        let slag_spec = rpg.active_borrowed_weapon().expect("Stage 4 Slag pistol");
+        assert!(slag_spec.requires_non_slag_swap);
+        assert!(slag_spec.usage_instruction.to_ascii_lowercase().contains("swap"));
+
+        // Stage 4: Slag prime -> non-Slag amplified follow-up kill -> ReadyToTurnIn.
+        let slag_prime = rpg
+            .register_dummy_hit(&mut range, slag_spec.base_damage, DamageElement::Slag, false, 0.0, 1.0, None)
+            .expect("Slag prime hit");
+        assert!(slag_prime.is_effective_match);
+        assert!(slag_prime.dot_or_slag_applied);
+        assert!(!slag_prime.objective_completed);
+        assert_eq!(slag_prime.dummy_state, RangeDummyTrialState::SlagPrimed);
+
+        let slag_kill = rpg
+            .register_dummy_hit(&mut range, 100.0, DamageElement::Kinetic, false, 0.0, 0.0, None)
+            .expect("Slag amplified follow-up kill");
+        assert!(slag_kill.slag_amp_triggered);
+        assert!((slag_kill.effectiveness_multiplier - SLAG_DAMAGE_MULTIPLIER).abs() < 1.0e-6);
+        assert!(slag_kill.dummy_killed);
+        assert!(slag_kill.objective_completed);
+        assert_eq!(slag_kill.advanced_to_next_element, None);
+        assert_eq!(rpg.active_stage(), SanctuaryFireMissionStage::ReadyToTurnIn);
+        assert_eq!(rpg.completed_stage_count(), 4);
+        assert!(!rpg.completion_persisted());
+
+        let checklist = rpg.stage_checklist();
+        assert_eq!(checklist.len(), 4);
+        assert!(checklist.iter().all(|c| c.completed));
+        let hud = rpg.to_hud_tracker().expect("turn-in HUD tracker");
+        assert!(hud.turn_in);
+        assert!(hud.mission.contains("4/4"));
+        let log_view = rpg.to_mission_log_view();
+        assert_eq!(log_view.objectives.len(), 5); // 4 stages + Turn In
+        assert_eq!(log_view.active_mission_reward_xp, 225 + 250 + 275 + 300);
+        assert_eq!(log_view.active_mission_reward_credits, 75 + 100 + 125 + 150);
+
+        // Turn In at Marcus -> awards combined XP/cash, reclaims borrowed Slag pistol, persists completion.
+        let payout = rpg
+            .try_turn_in_with_range(eye_facing_marcus, face_plus_x, &mut range)
+            .expect("final Marcus turn-in");
+        assert_eq!(payout.reward_xp, 1050);
+        assert_eq!(payout.reward_credits, 450);
+        assert!(payout.all_trials_complete);
+        assert_eq!(payout.reclaimed_weapon_id, Some(BORROWED_WEAPON_SLAG_ID));
+        assert!(rpg.all_trials_complete());
+        assert!(rpg.completion_persisted());
+        assert!(rpg.turn_in_claimed());
+        assert_eq!(rpg.claimed_rewards(), (1050, 450));
+        assert!(rpg.active_borrowed_weapon().is_none());
+        let reclaim_final = rpg.drain_borrowed_weapon_actions();
+        assert_eq!(reclaim_final.len(), 1);
+        assert!(matches!(
+            reclaim_final[0],
+            BorrowedWeaponAction::Reclaim {
+                item_id: BORROWED_WEAPON_SLAG_ID,
+                trial: RockPaperGenocideElement::Slag
+            }
+        ));
+        assert!(range.combatants().is_empty());
+        assert!(rpg.active_waypoint().is_none());
+        assert!(rpg.to_hud_tracker().is_none());
+        assert!(rpg.map_landmarks().is_empty());
+
+        // Persistence round-trip preserves completion_persisted and prevents re-accept/double payout.
+        let exported = rpg.export_save_records();
+        assert_eq!(exported.len(), 4);
+        let mut restored = RockPaperGenocideState::new_chained_four_stage(
+            SanctuaryMissionAnchors::synthetic_fallback(),
+        );
+        assert!(restored.restore_from_save_records(&exported));
+        assert!(restored.all_trials_complete());
+        assert!(restored.completion_persisted());
+        assert!(restored.active_borrowed_weapon().is_none());
+        assert!(!restored.accept_active_trial());
+        assert!(restored.try_interact_marcus(eye_facing_marcus, face_plus_x).is_none());
+    }
+
+    #[test]
+    fn wd8_wrong_element_hits_and_kills_emit_hint_without_advancing_or_stalling() {
+        let anchors = SanctuaryMissionAnchors::synthetic_fallback();
+        let mut rpg = RockPaperGenocideState::new_chained_four_stage(anchors);
+        let mut range = SanctuaryRangeCombatState::empty();
+
+        assert!(rpg.accept_active_trial());
+        assert!(rpg.on_player_position_with_range(anchors.range_zone_center, &mut range));
+        assert_eq!(rpg.active_element(), RockPaperGenocideElement::Fire);
+
+        // 1. Non-lethal wrong-element hit (Shock during Fire stage) emits hint and never advances.
+        let bad_hit = rpg
+            .register_dummy_hit(&mut range, 25.0, DamageElement::Shock, false, 15.0, 1.0, None)
+            .expect("wrong-element chip hit");
+        assert!(!bad_hit.is_effective_match);
+        assert!(!bad_hit.objective_completed);
+        assert!(bad_hit.wrong_element_hint.is_some());
+        assert!(rpg.last_hint().is_some());
+        assert_eq!(rpg.record(RockPaperGenocideElement::Fire).wrong_element_hits, 1);
+        assert_eq!(rpg.active_element(), RockPaperGenocideElement::Fire);
+        assert!(
+            rpg.to_hud_tracker()
+                .expect("HUD tracker shows corrective hint")
+                .lines
+                .iter()
+                .any(|l| l.optional && l.text.contains("Wrong element"))
+        );
+
+        // 2. Lethal wrong-element kill (Kinetic 500 during Fire stage) must NOT advance AND must
+        //    reset the Fire dummy cleanly so the range never stalls.
+        let bad_kill = rpg
+            .register_dummy_hit(&mut range, 500.0, DamageElement::Kinetic, false, 0.0, 0.0, None)
+            .expect("wrong-element lethal hit");
+        assert!(!bad_kill.is_effective_match);
+        assert!(!bad_kill.objective_completed);
+        assert!(bad_kill.dummy_killed);
+        assert!(bad_kill.dummy_reset_for_retry);
+        assert!(bad_kill.wrong_element_hint.is_some());
+        assert_eq!(rpg.active_element(), RockPaperGenocideElement::Fire);
+        assert_eq!(rpg.active_stage(), SanctuaryFireMissionStage::KillTargetWithFire);
+        let revived_fire = range
+            .combatant_by_id(RANGE_DUMMY_FIRE_ID)
+            .expect("Fire dummy reset immediately");
+        assert!(revived_fire.alive && revived_fire.can_take_hits());
+        assert_eq!(revived_fire.hp, revived_fire.max_hp);
+        assert!(!revived_fire.is_electrocuted());
+        assert!(
+            range.drain_kill_events().is_empty(),
+            "rejected wrong-element dummy kill must not leak a stale RangeKillEvent"
+        );
+
+        // 3. Burn DoT kill via `range.step` + `on_range_kill` cleanly advances Fire -> Shock!
+        let _ = rpg.register_dummy_hit(&mut range, 75.0, DamageElement::Fire, false, 120.0, 1.0, None);
+        assert_eq!(rpg.active_element(), RockPaperGenocideElement::Fire);
+        let mut dot_kills = Vec::new();
+        for _ in 0..8 {
+            let attacks = range.step(0.25, [0.0, 0.0, 0.0], true);
+            assert!(attacks.is_empty());
+            dot_kills.extend(range.drain_kill_events());
+            if !dot_kills.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(dot_kills.len(), 1);
+        assert_eq!(dot_kills[0].killing_element, DamageElement::Fire);
+        let dot_fb = rpg
+            .on_range_kill(&mut range, &dot_kills[0])
+            .expect("Burn DoT kill completes Fire stage");
+        assert!(dot_fb.objective_completed);
+        assert_eq!(
+            dot_fb.advanced_to_next_element,
+            Some(RockPaperGenocideElement::Shock)
+        );
+        assert_eq!(rpg.active_element(), RockPaperGenocideElement::Shock);
+        // Re-delivering the same kill event is strictly idempotent.
+        assert!(rpg.on_range_kill(&mut range, &dot_kills[0]).is_none());
+
+        // 4. Wrong-element lethal kill on Stage 2 (Fire vs Shielded Shock dummy) resets shield + HP.
+        let bad_shock_kill = rpg
+            .register_dummy_hit(&mut range, 600.0, DamageElement::Fire, false, 0.0, 0.0, None)
+            .expect("wrong Fire kill on Shock dummy");
+        assert!(!bad_shock_kill.objective_completed);
+        assert!(bad_shock_kill.dummy_reset_for_retry);
+        assert!(bad_shock_kill.wrong_element_hint.is_some());
+        assert_eq!(rpg.active_element(), RockPaperGenocideElement::Shock);
+        let revived_shock = range
+            .combatant_by_id(RANGE_DUMMY_SHOCK_ID)
+            .expect("Shock dummy reset");
+        assert!(revived_shock.alive);
+        assert_eq!(revived_shock.shield, DEFAULT_SHOCK_DUMMY_SHIELD);
+        assert_eq!(revived_shock.hp, revived_shock.max_hp);
+    }
+
+    #[test]
+    fn wd8_slag_stage_rejects_unslagged_and_pure_slag_kills_until_primed_followup() {
+        let anchors = SanctuaryMissionAnchors::synthetic_fallback();
+        let mut rpg = RockPaperGenocideState::new_chained_four_stage(anchors);
+        let mut range = SanctuaryRangeCombatState::empty();
+        rpg.force_stage(
+            RockPaperGenocideElement::Slag,
+            SanctuaryFireMissionStage::KillTargetWithFire,
+        );
+        assert!(rpg.spawn_active_dummy_at_anchor(&mut range, None));
+
+        // 1. Single unslagged non-Slag shot does NOT complete Slag stage.
+        let unslagged_chip = rpg
+            .register_dummy_hit(&mut range, 30.0, DamageElement::Kinetic, false, 0.0, 0.0, None)
+            .expect("unslagged chip");
+        assert!(!unslagged_chip.slag_amp_triggered);
+        assert!(!unslagged_chip.objective_completed);
+        assert!(unslagged_chip.wrong_element_hint.is_some());
+        assert_eq!(rpg.active_stage(), SanctuaryFireMissionStage::KillTargetWithFire);
+
+        // 2. Massive unslagged one-shot kill does NOT complete Slag stage and resets dummy cleanly.
+        let unslagged_kill = rpg
+            .register_dummy_hit(&mut range, 1000.0, DamageElement::Kinetic, false, 0.0, 0.0, None)
+            .expect("unslagged lethal shot");
+        assert!(!unslagged_kill.slag_amp_triggered);
+        assert!(!unslagged_kill.objective_completed);
+        assert!(unslagged_kill.dummy_killed);
+        assert!(unslagged_kill.dummy_reset_for_retry);
+        assert!(unslagged_kill.wrong_element_hint.is_some());
+        assert_eq!(rpg.active_stage(), SanctuaryFireMissionStage::KillTargetWithFire);
+        assert!(range.combatant_by_id(RANGE_DUMMY_SLAG_ID).unwrap().alive);
+
+        // 3. Killing the dummy with pure Slag (without swapping to non-Slag) does NOT complete.
+        let pure_slag_kill = rpg
+            .register_dummy_hit(&mut range, 1000.0, DamageElement::Slag, false, 0.0, 1.0, None)
+            .expect("pure slag lethal shot");
+        assert!(!pure_slag_kill.slag_amp_triggered);
+        assert!(!pure_slag_kill.objective_completed);
+        assert!(pure_slag_kill.dummy_reset_for_retry);
+        assert!(pure_slag_kill.wrong_element_hint.is_some());
+        assert_eq!(rpg.active_stage(), SanctuaryFireMissionStage::KillTargetWithFire);
+
+        // 4. Slag prime -> expire Slag debuff -> `sync_with_range` clears `SlagPrimed` cleanly.
+        let prime1 = rpg
+            .register_dummy_hit(&mut range, 24.0, DamageElement::Slag, false, 0.0, 1.0, None)
+            .expect("first slag prime");
+        assert_eq!(prime1.dummy_state, RangeDummyTrialState::SlagPrimed);
+        assert!(!prime1.objective_completed);
+        for _ in 0..36 {
+            let _ = range.step(0.25, [0.0, 0.0, 0.0], true);
+        }
+        rpg.sync_with_range(&mut range);
+        assert_eq!(
+            rpg.dummy_state(),
+            RangeDummyTrialState::ElementalActive(RockPaperGenocideElement::Slag)
+        );
+
+        // 5. Re-prime with Slag -> non-Slag amplified non-lethal hit -> non-Slag amplified kill completes!
+        let prime2 = rpg
+            .register_dummy_hit(&mut range, 24.0, DamageElement::Slag, false, 0.0, 1.0, None)
+            .expect("second slag prime");
+        assert_eq!(prime2.dummy_state, RangeDummyTrialState::SlagPrimed);
+        let amp_chip = rpg
+            .register_dummy_hit(&mut range, 20.0, DamageElement::Kinetic, false, 0.0, 0.0, None)
+            .expect("amplified non-lethal hit");
+        assert!(amp_chip.slag_amp_triggered);
+        assert!((amp_chip.damage_dealt - 40.0).abs() < 1.0e-3);
+        assert!(!amp_chip.objective_completed);
+
+        let amp_kill = rpg
+            .register_dummy_hit(&mut range, 80.0, DamageElement::Fire, false, 0.0, 0.0, None)
+            .expect("amplified follow-up kill");
+        assert!(amp_kill.slag_amp_triggered);
+        assert!((amp_kill.effectiveness_multiplier - 3.0).abs() < 1.0e-6); // 1.5 Fire vs Flesh * 2.0 Slag
+        assert!(amp_kill.dummy_killed);
+        assert!(amp_kill.objective_completed);
+        assert_eq!(rpg.active_stage(), SanctuaryFireMissionStage::ReadyToTurnIn);
+    }
+
+    #[test]
+    fn wd8_target_dummy_strictly_non_hostile_across_all_four_stages_and_sanctuary_safe_hub() {
+        let anchors = SanctuaryMissionAnchors::synthetic_fallback();
+        let mut rpg = RockPaperGenocideState::new_chained_four_stage(anchors);
+        let mut range = SanctuaryRangeCombatState::empty();
+
+        // Seed a stray hostile skirmisher and verify Sanctuary safe-hub cleanup removes it.
+        assert!(range.spawn_hostile_skirmisher([650.0, 0.0, 0.0]));
+        assert!(range.has_hostile_combatants());
+        assert!(rpg.accept_active_trial());
+        assert!(rpg.on_player_position_with_range(anchors.range_zone_center, &mut range));
+        assert!(!range.has_hostile_combatants());
+
+        // Tampering with a non-hostile target dummy's attack fields is scrubbed by `sanitized()`.
+        let mut tampered = SanctuaryRangeCombatant::new_elemental_trial_dummy(
+            RockPaperGenocideElement::Fire,
+            anchors.target_dummy,
+        );
+        tampered.can_attack = true;
+        tampered.attack_damage = 99.0;
+        tampered.melee_combat_ai = true;
+        tampered.can_leap = true;
+        tampered.can_throw_rock = true;
+        let scrubbed = tampered.sanitized();
+        assert!(!scrubbed.hostile);
+        assert!(!scrubbed.can_attack);
+        assert!(scrubbed.is_non_hostile_dummy());
+        assert_eq!(scrubbed.attack_damage, 0.0);
+        assert!(!scrubbed.melee_combat_ai && !scrubbed.can_leap && !scrubbed.can_throw_rock);
+
+        // Verify strictly non-hostile (`can_attack == false`) and zero emitted attacks across all 4 stages.
+        for expected_elem in RockPaperGenocideElement::ALL {
+            assert_eq!(rpg.active_element(), expected_elem);
+            let dummy = range
+                .combatant_by_id(expected_elem.dummy_id())
+                .expect("active stage dummy present");
+            assert!(!dummy.hostile, "stage {:?} dummy must not be hostile", expected_elem);
+            assert!(!dummy.can_attack, "stage {:?} dummy must have can_attack == false", expected_elem);
+            assert!(dummy.is_non_hostile_dummy());
+            assert_eq!(dummy.attack_damage, 0.0);
+            assert_eq!(dummy.ai_behavior, EnemyAiBehavior::StationaryDummy);
+
+            // Stand right beside the dummy for 5 full seconds: zero attacks ever emitted.
+            let point_blank = [dummy.location[0] - 40.0, dummy.location[1], dummy.location[2]];
+            for _ in 0..20 {
+                let attacks = range.step(0.25, point_blank, true);
+                assert!(
+                    attacks.is_empty(),
+                    "Sanctuary dummy {:?} must never attack player",
+                    expected_elem
+                );
+            }
+
+            // Advance cleanly to next stage.
+            if expected_elem == RockPaperGenocideElement::Slag {
+                let _ = rpg.register_dummy_hit(&mut range, 20.0, DamageElement::Slag, false, 0.0, 1.0, None);
+                let _ = rpg.register_dummy_hit(&mut range, 250.0, DamageElement::Kinetic, false, 0.0, 0.0, None);
+            } else {
+                let elem = expected_elem.required_element();
+                let _ = rpg.register_dummy_hit(&mut range, 400.0, elem, false, 0.0, 0.0, None);
+            }
+        }
+        assert_eq!(rpg.active_stage(), SanctuaryFireMissionStage::ReadyToTurnIn);
+        assert!(!range.has_hostile_combatants());
+    }
+
+    #[test]
+    fn wd8_deterministic_anchor_wiring_nan_guards_and_waypoint_switching() {
+        // Invalid anchor coordinates / non-positive radius are rejected cleanly.
+        let origin = [0.0, 0.0, 0.0];
+        let sample_dummy = [100.0, 0.0, 0.0];
+        let sample_booth = [50.0, 0.0, 0.0];
+        assert!(SanctuaryMissionAnchors::discovered([f64::NAN, 0.0, 0.0], sample_dummy, sample_booth, 200.0).is_none());
+        assert!(SanctuaryMissionAnchors::discovered(origin, [f64::INFINITY, 0.0, 0.0], sample_booth, 200.0).is_none());
+        assert!(SanctuaryMissionAnchors::discovered(origin, sample_dummy, sample_booth, 0.0).is_none());
+        assert!(SanctuaryMissionAnchors::from_marcus_and_dummy(origin, sample_dummy, -10.0).is_none());
+
+        let fallback = SanctuaryMissionAnchors::synthetic_fallback();
+        assert!(!fallback.discovered);
+        assert!(fallback.is_valid());
+
+        // Distinct synthetic discovered anchors for Marcus counter, firing booth, and TargetDummy rail.
+        let marcus_pos = [1000.0, -500.0, 200.0];
+        let booth_pos = [1400.0, -500.0, 200.0];
+        let dummy_pos = [1850.0, -500.0, 200.0];
+        let eye_facing_marcus = [850.0, -500.0, 200.0];
+        let face_plus_x = Rotator::default();
+
+        let anchors = SanctuaryMissionAnchors::discovered(marcus_pos, dummy_pos, booth_pos, 150.0)
+            .expect("discovered anchors");
+        let mut rpg = RockPaperGenocideState::new_chained_four_stage(anchors);
+        let mut range = SanctuaryRangeCombatState::empty();
+
+        assert_eq!(rpg.giver_location(), marcus_pos);
+        assert_eq!(rpg.range_center(), booth_pos);
+        assert_eq!(rpg.target_dummy_location(), dummy_pos);
+        assert_eq!(rpg.range_radius(), 150.0);
+
+        // 1. Before accept: waypoint points to Marcus counter (`MarcusAccept`, "eligible").
+        let wp_accept = rpg.active_waypoint().expect("accept waypoint");
+        assert_eq!(wp_accept.target, RockPaperGenocideWaypointTarget::MarcusAccept);
+        assert_eq!(wp_accept.world_pos, marcus_pos);
+        assert_eq!(wp_accept.landmark_kind, "eligible");
+        assert_eq!(
+            rpg.active_waypoint_world_uu(),
+            Some([1000.0_f32, -500.0, 200.0])
+        );
+
+        // 2. After accept (`GoToRange`): waypoint points to firing booth (`range_zone_center`).
+        assert!(rpg.try_interact_marcus_with_range(eye_facing_marcus, face_plus_x, &mut range).is_some());
+        let wp_booth = rpg.active_waypoint().expect("go-to-range waypoint");
+        assert_eq!(
+            wp_booth.target,
+            RockPaperGenocideWaypointTarget::TargetDummy(RockPaperGenocideElement::Fire)
+        );
+        assert_eq!(wp_booth.world_pos, booth_pos);
+        assert_eq!(wp_booth.landmark_kind, "objective");
+
+        // 3. Inside range (`KillTargetWithFire`): waypoint pins directly onto TargetDummy across all 4 stages!
+        assert!(rpg.on_player_position_with_range(booth_pos, &mut range));
+        for elem in RockPaperGenocideElement::ALL {
+            let wp_dummy = rpg.active_waypoint().expect("target dummy waypoint");
+            assert_eq!(
+                wp_dummy.target,
+                RockPaperGenocideWaypointTarget::TargetDummy(elem)
+            );
+            assert_eq!(wp_dummy.world_pos, dummy_pos);
+            assert_eq!(wp_dummy.landmark_kind, "objective");
+            assert_eq!(
+                range.combatant_by_id(elem.dummy_id()).unwrap().location,
+                dummy_pos
+            );
+            if elem == RockPaperGenocideElement::Slag {
+                let _ = rpg.register_dummy_hit(&mut range, 20.0, DamageElement::Slag, false, 0.0, 1.0, None);
+                let _ = rpg.register_dummy_hit(&mut range, 250.0, DamageElement::Kinetic, false, 0.0, 0.0, None);
+            } else {
+                let _ = rpg.register_dummy_hit(&mut range, 400.0, elem.required_element(), false, 0.0, 0.0, None);
+            }
+        }
+
+        // 4. ReadyToTurnIn: waypoint switches back to Marcus counter (`MarcusTurnIn`, "turnin").
+        let wp_turnin = rpg.active_waypoint().expect("turn-in waypoint");
+        assert_eq!(wp_turnin.target, RockPaperGenocideWaypointTarget::MarcusTurnIn);
+        assert_eq!(wp_turnin.world_pos, marcus_pos);
+        assert_eq!(wp_turnin.landmark_kind, "turnin");
+        assert_eq!(rpg.map_landmarks()[0].kind, "turnin");
+
+        // 5. Mid-save restore check using `SANCTUARY_SLAG_MISSION_AMP_ALIAS` (stock BL2 Amp path).
+        let mut partial_save = rpg.export_save_records();
+        partial_save[3].mission_path = SANCTUARY_SLAG_MISSION_AMP_ALIAS.to_string();
+        let mut resumed = RockPaperGenocideState::new_chained_four_stage(anchors);
+        assert!(resumed.restore_from_save_records(&partial_save));
+        assert_eq!(resumed.active_element(), RockPaperGenocideElement::Slag);
+        assert_eq!(resumed.active_stage(), SanctuaryFireMissionStage::ReadyToTurnIn);
+        assert!(!resumed.completion_persisted());
+        assert_eq!(
+            resumed.active_waypoint().unwrap().target,
+            RockPaperGenocideWaypointTarget::MarcusTurnIn
+        );
+
+        // 6. After Turn In: waypoint clears (`None`).
+        assert!(rpg.try_turn_in_with_range(eye_facing_marcus, face_plus_x, &mut range).is_some());
+        assert!(rpg.active_waypoint().is_none());
+        assert!(rpg.active_waypoint_world_uu().is_none());
     }
 }
