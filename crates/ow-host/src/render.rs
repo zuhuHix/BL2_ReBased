@@ -830,25 +830,25 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             let crack_vein = frost_cracks.y;
 
             // Expand tight cooked `FrozenLake` linear R IQR (~0.066..0.109, median ~0.082) into deep
-            // glacial fractures vs pale crystalline frost ridges; soft-compress only above 0.20 so
+            // glacial fractures vs pale crystalline frost ridges; soft-compress only above 0.24 so
             // open ice stays cleanly below shoreline snow albedo (UNVERIFIED live calibration).
-            let crack_contrast = clamp((ice_deep_r - 0.082) * 3.8 + 0.082, 0.015, 0.35);
-            let deep_shaped = select(crack_contrast, 0.20 + (crack_contrast - 0.20) * 0.25, crack_contrast > 0.20);
+            let crack_contrast = clamp((ice_deep_r - 0.082) * 5.2 + 0.082, 0.008, 0.36);
+            let deep_shaped = select(crack_contrast, 0.18 + (crack_contrast - 0.18) * 0.22, crack_contrast > 0.18);
             let top_contrast = clamp(
-                (ice_top - vec3<f32>(0.082)) * 1.8 + vec3<f32>(0.082),
-                vec3<f32>(0.015),
-                vec3<f32>(0.65),
+                (ice_top - vec3<f32>(0.082)) * 2.2 + vec3<f32>(0.082),
+                vec3<f32>(0.008),
+                vec3<f32>(0.55),
             );
             let raw_ice = mix(vec3<f32>(deep_shaped), top_contrast, 0.24);
             // Crisp icy crack & frost contrast from parallax depth delta + multi-octave texture variance (UNVERIFIED).
             let tex_crack = clamp(
-                abs(ice_top_main.r - deep_main_r) * 4.2 + abs(ice_top_det.r - deep_det_r) * 2.6,
+                abs(ice_top_main.r - deep_main_r) * 5.0 + abs(ice_top_det.r - deep_det_r) * 3.0,
                 0.0,
-                0.45,
+                0.48,
             );
-            let frost_mod = 0.74 + 0.38 * frost_patch;
-            let crack_frost_tint = vec3<f32>(0.76, 0.88, 1.0) * (crack_vein * 0.11 + tex_crack * 0.34);
-            let ice_col = max((raw_ice * frost_mod + crack_frost_tint) * material.color.rgb, vec3<f32>(0.012));
+            let frost_mod = 0.42 + 0.66 * frost_patch;
+            let crack_frost_tint = vec3<f32>(0.76, 0.88, 1.0) * (crack_vein * 0.14 + tex_crack * 0.36);
+            let ice_col = max((raw_ice * frost_mod + crack_frost_tint) * material.color.rgb, vec3<f32>(0.008));
 
             let has_snow_col = dot(material.snow.rgb, material.snow.rgb) > 1e-6;
             let snow_base = select(vec3<f32>(0.32, 0.35, 0.38), material.snow.rgb, has_snow_col);
@@ -1106,7 +1106,22 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             } else if (material.params.w >= 2.5) {
                 rgb = mix(rgb, vec3<f32>(1.0, 1.0, 1.0), fog_res.factor);
             } else {
-                rgb = mix(rgb, fog_res.color, fog_res.factor);
+                // `globals.fog_color` carries an un-exposed HDR blue boost (`~2.65 B`) calibrated for
+                // distant twilight sky/mountain mist (`fog_res.factor >= 0.52`). Temper that excess
+                // blue at short/mid optical depth (mirroring `anim/gpu.rs`), and attenuate near fog
+                // on `sun_occluded` (`IrrelevantLights`) indoor surfaces so short-range indoor
+                // firelit walls never turn magenta and mid-range ice preserves frost contrast, while
+                // distant horizons (`fog_res.factor >= 0.52`) and static daylight maps (`twilight == 0`)
+                // remain 100% invariant (UNVERIFIED live calibration).
+                let twilight = clamp(globals.lightmap_tint.w, 0.0, 1.0);
+                let near_weight = twilight * (1.0 - smoothstep(0.14, 0.52, fog_res.factor));
+                let exposed_fog = fog_res.color * clamp(globals.params.x, 0.22, 1.0);
+                let blue_excess = max(exposed_fog.b - max(exposed_fog.r, exposed_fog.g), 0.0);
+                let near_fog_rgb = exposed_fog + blue_excess * vec3<f32>(0.02, 0.04, -0.62);
+                let fog_rgb = mix(fog_res.color, near_fog_rgb, near_weight);
+                let is_sun_occluded = in.l3.w > 2.5;
+                let fog_factor = fog_res.factor * select(1.0, mix(1.0, 0.30, near_weight), is_sun_occluded);
+                rgb = mix(rgb, fog_rgb, fog_factor);
             }
         }
     }
@@ -7059,7 +7074,7 @@ mod perf_gpu_tests {
         assert!(SHADER.contains("let sun_occluded = in.l3.w > 2.5;"));
         assert!(SHADER.contains("let c1_eff = select(c1_lin * globals.lightmap_tint.rgb, vec3<f32>(c1_luma * 0.12), sun_occluded);"));
         assert!(SHADER.contains("indirect = (c0_lin + c1_eff) * lm_normal_weight;"));
-        assert!(SHADER.contains("let crack_contrast = clamp((ice_deep_r - 0.082) * 3.8 + 0.082, 0.015, 0.35);"));
+        assert!(SHADER.contains("let crack_contrast = clamp((ice_deep_r - 0.082) * 5.2 + 0.082, 0.008, 0.36);"));
         assert!(SHADER.contains("textureSampleGrad(normal_map, colour_sampler, uv_main, dw1_main, dw2_main)"));
         assert!(SHADER.contains("frozen_lake_frost_detail(w_pos_xy)"));
         assert!(SHADER.contains("if (sun_occluded) {\n            visible = 0.0;"));
@@ -8492,6 +8507,107 @@ mod perf_gpu_tests {
         assert!(
             cool_occ_metal[2] >= 55 && cool_occ_metal[2] > cool_occ_metal[1] && cool_occ_metal[1] > cool_occ_metal[0],
             "sun_occluded dim cool indoor metal wall must stay readable cool blue (B > G > R), got {cool_occ_metal:?}"
+        );
+        // (c) Short-range twilight HeightFog blue-excess tempering on sun_occluded indoor firelit wall:
+        //     Active HDR horizon-boosted twilight HeightFog (`color = [0.128, 0.390, 2.651]`,
+        //     `density = 0.000195`, `max_opacity = 0.92`) at d = 220 uu must NOT push warm orange
+        //     firelight into magenta (`G - B >= 10`, Hue in 10..45 deg), while distant horizon fog
+        //     (`fog_factor >= 0.52`) stays un-tempered HDR twilight blue.
+        let render_fog_wall = |dist_x: f32, shadow_mode: ShadowMode, c0_scale: [f32; 3]| -> [u8; 4] {
+            let mut fog = FogParams {
+                density: 0.000195,
+                max_opacity: 0.92,
+                color: [0.128, 0.390, 2.651],
+                ..FogParams::disabled()
+            };
+            fog.lightmap_tint = Some(tw_tint);
+            fog.sky_twilight_weight = sky_tw;
+            let lgt = Lighting {
+                sun_direction: [-1.0, 0.0, 0.0],
+                sun: [0.0; 3],
+                sky_upper: [0.0; 3],
+                sky_lower: [0.0; 3],
+                exposure: 0.3589,
+                fog,
+            };
+            let scale_yz = (dist_x / 200.0).max(1.0);
+            let affine = Placement::new(
+                [dist_x, 0.0, 0.0],
+                Rotator::default(),
+                1.0,
+                [1.0, scale_yz, scale_yz],
+            )
+            .affine()
+            .unwrap();
+            let mut inst = Instance::new(&affine);
+            inst.light = InstanceLight {
+                mode: LightMode::Vertex,
+                scales: [c0_scale, [0.02, 0.02, 0.02]],
+                shadow: shadow_mode,
+                ..Default::default()
+            };
+            let instances = vec![inst];
+            let bounds = instances_world_bounds(wall_quad.local_bounds(), &instances);
+            let slot = LightingSlot {
+                textures: [None, None],
+                shadow: None,
+                samples: Some(vec![[255, 255, 255, 0, 255, 255, 255, 0]; 4]),
+                override_colors: None,
+            };
+            let mut mat = constant_slot("Synth.FogWallMat", [1.0, 1.0, 1.0], Blend::Opaque);
+            mat.diffuse = vec![DiffuseCandidate {
+                path: "Tex.FogWallMat".into(),
+                priority: 100,
+                stub: false,
+            }];
+            let plan = DrawPlan {
+                meshes: vec![wall_quad.clone()],
+                slots: vec![mat],
+                lightings: vec![slot],
+                batches: vec![Batch {
+                    key: BatchKey {
+                        mesh: 0,
+                        section: 0,
+                        material: Some(0),
+                        lighting: Some(0),
+                        two_sided: true,
+                        mirrored: false,
+                    },
+                    instances,
+                    bounds,
+                }],
+                dynamic_placements: DetMap::new(),
+                stats: Default::default(),
+            };
+            let mut src = |_: &str| solid_tex([200, 200, 200, 255]);
+            let mut r = SceneRenderer::new(
+                &device,
+                &queue,
+                wgpu::TextureFormat::Rgba8UnormSrgb,
+                &plan,
+                lgt,
+                &mut src,
+            )
+            .expect("short-range twilight fog wall renderer");
+            r.set_ink_outlines(false);
+            let cam = FlyCamera::at([0.0; 3], Rotator::default());
+            let vp = cam.view_projection(32, 32).unwrap();
+            let rgba = r.capture(&device, &queue, (32, 32), &vp, [0.0; 3]).unwrap();
+            let px = &rgba[(16 * 32 + 16) * 4..][..4];
+            [px[0], px[1], px[2], px[3]]
+        };
+        let near_fire_wall = render_fog_wall(220.0, ShadowMode::Occluded, [1.5, 0.45, 0.15]);
+        let near_fire_hue = srgb_hue_deg(near_fire_wall);
+        assert!(
+            near_fire_wall[0] > near_fire_wall[1]
+                && near_fire_wall[1] >= near_fire_wall[2].saturating_add(10)
+                && (10.0..=45.0).contains(&near_fire_hue),
+            "Short-range twilight HeightFog at d=220uu on sun_occluded firelit wall must stay warm orange (R > G >= B+10, H in 10..45 deg), got px={near_fire_wall:?} H={near_fire_hue:?}"
+        );
+        let far_horizon_wall = render_fog_wall(5500.0, ShadowMode::None, [0.05, 0.05, 0.05]);
+        assert!(
+            far_horizon_wall[2] > far_horizon_wall[1] + 20 && far_horizon_wall[2] >= 170,
+            "Distant twilight horizon fog (d=5500uu, fog_factor>=0.52) must preserve full HDR horizon blue, got {far_horizon_wall:?}"
         );
         assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
     }
