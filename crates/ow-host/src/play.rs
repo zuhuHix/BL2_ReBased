@@ -4240,7 +4240,7 @@ impl PlayWorld {
             let pulled_positions: Vec<[f32; 3]> = pull
                 .target_impulses
                 .iter()
-                .filter_map(|&(idx, _)| enemy_positions.get(idx).copied())
+                .filter_map(|imp| enemy_positions.get(imp.target_index).copied())
                 .collect();
             self.pending_maya_vfx.push(MayaVfxEvent::ConvergePull {
                 center: pull.origin,
