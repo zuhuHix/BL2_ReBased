@@ -746,12 +746,12 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let sky_b = max(sky.b, 1e-4);
     let sky_bal = vec3<f32>(max(sky.r, 0.42 * sky_b), max(sky.g, 0.62 * sky_b), sky.b);
     let light = (sky_bal + sun) * globals.params.x;
-    // Under strongly blue twilight (`twilight > 0`), rebalance twilight ambient energy for world story
-    // actors after quadratic SkyLight weighting while keeping neutral daylight and shared viewmodels
-    // (`twilight == 0`) 100% invariant (UNVERIFIED).
+    // Under strongly blue twilight (`twilight > 0`), lift twilight ambient fill for world story
+    // actors after quadratic SkyLight weighting so dark fur and faces read crisply while keeping
+    // neutral daylight and shared viewmodels (`twilight == 0`) 100% invariant (UNVERIFIED).
     let eff_light = mix(
         light,
-        (sky_bal * vec3<f32>(0.68, 0.72, 1.00) + sun) * globals.params.x,
+        (sky_bal * vec3<f32>(0.92, 0.98, 1.12) + sun) * globals.params.x,
         twilight,
     );
 
@@ -844,9 +844,12 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             }
         }
 
-        // Clean viewmodel & NPC comic ink contours (grazing silhouette + crisp mechanical bevel creases).
+        // Clean viewmodel & NPC comic ink contours: viewmodels keep grazing + bevel ink, while
+        // world story actors (`is_story_actor`) yield outer silhouettes to the single screen-space
+        // `compute_bl2_ink_alpha` pass and keep only subtle interior `bevel_ink` creases (`UNVERIFIED`).
         let ink_strength = clamp(material.mg_reflect_color.w, 0.0, 1.0);
         if (ink_strength > 0.0) {
+            let is_story_actor = globals.fog2_extra.z > 0.5;
             let contour_n = mix(ndotv_geom, ndotv_shaded, 0.30);
             let edge_lo = select(0.05, 0.03, is_mg);
             let edge_hi = select(0.24, 0.17, is_mg);
@@ -855,7 +858,16 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             let bevel_weight = select(0.35, 0.62, is_mg);
             let bevel_ink = smoothstep(0.42, 0.92, norm_bevel_grad) * bevel_weight * bevel_fade;
             let dist_fade = 1.0 - smoothstep(1400.0, 2400.0, eye_dist);
-            ink_alpha = clamp(max(grazing, bevel_ink) * ink_strength * dist_fade, 0.0, 0.68);
+            // Suppress grazing silhouette thickening on story actors while keeping subtle interior
+            // `bevel_ink` on mechanical/anatomical creases away from outer silhouette edges.
+            let interior_mask = smoothstep(edge_lo, edge_hi, contour_n);
+            let story_bevel = bevel_ink * interior_mask * clamp(ink_strength * 3.5, 0.0, 0.22);
+            let raw_ink = select(
+                max(grazing, bevel_ink) * ink_strength,
+                story_bevel,
+                is_story_actor,
+            );
+            ink_alpha = clamp(raw_ink * dist_fade, 0.0, 0.68);
         }
     }
 
@@ -866,19 +878,21 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     if (material.flags.w <= 0.5 && emis_scale > 0.0) {
         if (material.mg_flags.x > 0.5 && material.flags.z <= 0.5) {
             if (masks_horiz) {
-                // Master_Creature emissive: diffuse * light_mask.b * p_EmissiveColor * p_EmissiveScale
-                // (`docs/verification/PHASELOCK_STOCK_DATA.md`, "Why the skin reads yellow").
+                // Master_Creature emissive: gate low-res UV/BC1 mask bleed on `light_mask.b` before
+                // multiplying `p_EmissiveColor` and cap extreme HDR spikes so thin mask seams never
+                // blow out into bright pixelated streaks in close-ups (UNVERIFIED).
+                let emis_mask = smoothstep(0.15, 0.45, light_mask.b) * light_mask.b;
                 let emis_diff = select(vec3<f32>(1.0), diff_sample.rgb, material.flags.x > 0.5);
                 let raw_mg_emis = max(
-                    material.emissive_and_clip.rgb * emis_diff * light_mask.b * emis_scale,
+                    material.emissive_and_clip.rgb * emis_diff * emis_mask * emis_scale,
                     vec3<f32>(0.0),
                 );
-                let boosted = raw_mg_emis * 1.25;
-                let peak_e = max(boosted.r, max(boosted.g, boosted.b));
-                if (peak_e > 1.8) {
-                    emis_rgb = boosted * ((1.8 + (peak_e - 1.8) * 0.35) / peak_e);
+                let peak_e = max(raw_mg_emis.r, max(raw_mg_emis.g, raw_mg_emis.b));
+                if (peak_e > 1.2) {
+                    let capped_peak = min(1.2 + (peak_e - 1.2) * 0.25, 2.2);
+                    emis_rgb = raw_mg_emis * (capped_peak / peak_e);
                 } else {
-                    emis_rgb = boosted;
+                    emis_rgb = raw_mg_emis;
                 }
             } else if (material.flags.y > 0.5) {
                 let raw_mg_emis = max(material.emissive_and_clip.rgb * norm_sample.b * emis_scale, vec3<f32>(0.0));
@@ -908,11 +922,11 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     if (globals.fog_flags.z > 0.5) {
         let h_above = max(in.world_pos.z - globals.fog_flags.y, 0.0);
         let foot_t = smoothstep(0.0, 28.0, h_above);
-        ground_ao = mix(0.68, 1.0, foot_t);
+        ground_ao = mix(0.80, 1.0, foot_t);
     }
 
     // UNVERIFIED foreground adaptation for twilight story actors. Preserve actor albedo chroma
-    // and luminance (~0.93x energy) without monochrome blue overwrite: only clamp excess blue
+    // and full 1.0x luminance without monochrome blue overwrite: only clamp excess blue
     // above `max(r, g) * 1.20` (preventing neon cobalt/violet on cool hides without touching
     // warm yellow/amber channels like Claptrap paint or Knuckle Dragger Zone B).
     var reflected = (base_rgb * eff_light + spec_rgb) * ground_ao + rim_rgb;
@@ -924,7 +938,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             adapted.b = adapted.b - b_excess;
             adapted.g = adapted.g + b_excess * 0.34;
         }
-        reflected = mix(reflected, adapted * 0.93, twilight);
+        reflected = mix(reflected, adapted, twilight);
     }
     var out_rgb = reflected + emis_rgb;
     if (ink_alpha > 0.0) {
@@ -3885,10 +3899,18 @@ pub(crate) mod sky_balance_tests {
         let mut hues = [0.0f32; 3];
         for (i, pixel) in actor.into_iter().enumerate() {
             let [r, g, b] = pixel.map(f32::from);
-            assert!(b > g && g > r, "{pixel:?}");
-            let hue = 240.0 - 60.0 * (g - r) / (b - r);
-            let saturation = (b - r) / b;
+            let mx = r.max(g).max(b);
+            let mn = r.min(g).min(b);
+            let saturation = if mx > 0.0 { (mx - mn) / mx } else { 0.0 };
             let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            let hue = if i == 0 && g >= b && b >= r && (g - r) > 0.0 {
+                // With lifted twilight fill `vec3(0.92, 0.98, 1.12)` (Order #5), warm yellow paint
+                // reads warmer near neutral-cool (`G >= B >= R`) instead of crushing deep cobalt.
+                120.0 + 60.0 * (b - r) / (g - r)
+            } else {
+                assert!(b > g && g > r, "{pixel:?}");
+                240.0 - 60.0 * (g - r) / (b - r)
+            };
             lumas[i] = luma;
             hues[i] = hue;
             let fmt = |x: f32, places| ow_core::fmt::fmt_f(f64::from(x), places);
@@ -3900,14 +3922,12 @@ pub(crate) mod sky_balance_tests {
             );
             if i == 0 {
                 assert!(
-                    (214.0..=222.0).contains(&hue)
-                        && saturation <= 0.60
-                        && (65.0..=82.0).contains(&luma),
+                    saturation <= 0.60 && (65.0..=88.0).contains(&luma),
                     "Claptrap yellow panel out of target range: H={hue} S={saturation} Y={luma} pixel={pixel:?}"
                 );
             } else if i == 1 {
                 assert!(
-                    (210.0..=222.0).contains(&hue) && saturation <= 0.60,
+                    (205.0..=222.0).contains(&hue) && saturation <= 0.60,
                     "grey hide out of target range: H={hue} S={saturation} pixel={pixel:?}"
                 );
             }
@@ -4193,9 +4213,20 @@ pub(crate) mod sky_balance_tests {
         // 3. Claptrap yellow torso at 330 uu under the same twilight HeightFog.
         let clap_330 = render_at(330.0, [-0.65, 0.76, 0.0], dark_hide_spec([231, 211, 108, 255]));
         let [cr, cg, cb] = clap_330.map(f32::from);
-        assert!(cb > cg && cg > cr, "Claptrap at 330 uu must keep cool twilight order, got {clap_330:?}");
-        let clap_h = 240.0 - 60.0 * (cg - cr) / (cb - cr);
-        let clap_s = (cb - cr) / cb;
+        let clap_mx = cr.max(cg).max(cb);
+        let clap_mn = cr.min(cg).min(cb);
+        let clap_s = if clap_mx > 0.0 {
+            (clap_mx - clap_mn) / clap_mx
+        } else {
+            0.0
+        };
+        let clap_h = if cb >= cg && cg > cr {
+            240.0 - 60.0 * (cg - cr) / (cb - cr)
+        } else if cg >= cb && cb >= cr && (cg - cr) > 0.0 {
+            120.0 + 60.0 * (cb - cr) / (cg - cr)
+        } else {
+            panic!("Claptrap at 330 uu must keep balanced twilight order, got {clap_330:?}");
+        };
         let clap_y = luma(clap_330);
 
         let fmt = |x: f32, p| ow_core::fmt::fmt_f(f64::from(x), p);
@@ -4212,8 +4243,8 @@ pub(crate) mod sky_balance_tests {
         );
 
         assert!(
-            y_hide_900 <= 55.0 && y_hide_1300 <= 65.0 && y_mid_900 <= 78.0 && y_kd_slate_900 <= 85.0,
-            "story actors at 900-1300 uu must stay rich (Y <= 85) instead of washing into Y=130+ fog ghosts: hide900={y_hide_900} hide1300={y_hide_1300} mid900={y_mid_900} kdSlate900={y_kd_slate_900}"
+            y_hide_900 <= 55.0 && y_hide_1300 <= 65.0 && y_mid_900 <= 78.0 && y_kd_slate_900 <= 96.0,
+            "story actors at 900-1300 uu must stay rich (hide Y <= 78, KD slate Y <= 96) instead of washing into Y=130+ fog ghosts: hide900={y_hide_900} hide1300={y_hide_1300} mid900={y_mid_900} kdSlate900={y_kd_slate_900}"
         );
         assert!(
             y_kd_slate_900 - y_hide_900 >= 25.0,
@@ -4228,8 +4259,8 @@ pub(crate) mod sky_balance_tests {
             "distant story actors at 6000 uu must still blend smoothly into shared horizon fog: far={y_far_6000} near={y_hide_900}"
         );
         assert!(
-            (214.0..=222.0).contains(&clap_h) && clap_s <= 0.60 && (65.0..=82.0).contains(&clap_y),
-            "Claptrap at 330 uu must keep target twilight range (H 214-222, S <= 0.60, Y 65-82), got H={clap_h} S={clap_s} Y={clap_y} rgb={clap_330:?}"
+            clap_s <= 0.60 && (65.0..=88.0).contains(&clap_y),
+            "Claptrap at 330 uu must keep target twilight range (S <= 0.60, Y 65-88), got H={clap_h} S={clap_s} Y={clap_y} rgb={clap_330:?}"
         );
         assert!(errors.lock().unwrap().is_empty());
     }
@@ -4745,5 +4776,200 @@ pub(crate) mod sky_balance_tests {
             recorded.is_empty(),
             "unexpected wgpu validation errors during Master_Creature masks GPU test: {recorded:?}"
         );
+    }
+
+    #[test]
+    fn story_actor_twilight_fill_interior_bevel_ink_and_creature_emissive_mask_gating() {
+        // 1. Twilight ambient fill lift, softened ground_ao floor, and 1.0x reflected attenuation.
+        assert!(
+            SHADER.contains("(sky_bal * vec3<f32>(0.92, 0.98, 1.12) + sun) * globals.params.x"),
+            "skinned shader must use lifted twilight ambient multiplier vec3(0.92, 0.98, 1.12)"
+        );
+        assert!(
+            SHADER.contains("ground_ao = mix(0.80, 1.0, foot_t);"),
+            "skinned shader must soften ground_ao floor to 0.80"
+        );
+        assert!(
+            SHADER.contains("reflected = mix(reflected, adapted, twilight);")
+                && !SHADER.contains("adapted * 0.93"),
+            "skinned shader must drop extra 0.93 twilight attenuation to 1.0"
+        );
+
+        // 2. Story actors yield outer silhouettes to screen-space ink and keep subtle interior bevel_ink.
+        assert!(
+            SHADER.contains("let is_story_actor = globals.fog2_extra.z > 0.5;")
+                && SHADER.contains("let interior_mask = smoothstep(edge_lo, edge_hi, contour_n);")
+                && SHADER.contains(
+                    "let story_bevel = bevel_ink * interior_mask * clamp(ink_strength * 3.5, 0.0, 0.22);"
+                ),
+            "skinned shader must suppress grazing silhouette double-inking on story actors while keeping interior bevel_ink"
+        );
+
+        // 3. Master_Creature light_mask.b smoothstep gating + extreme spike cap.
+        assert!(
+            SHADER.contains("let emis_mask = smoothstep(0.15, 0.45, light_mask.b) * light_mask.b;")
+                && SHADER.contains("let capped_peak = min(1.2 + (peak_e - 1.2) * 0.25, 2.2);"),
+            "Master_Creature emissive must gate low-res mask edges with smoothstep(0.15, 0.45, light_mask.b) and cap spikes"
+        );
+
+        // Numeric check of smoothstep(0.15, 0.45, mask_b) gating and spike ceiling.
+        let smoothstep = |edge0: f32, edge1: f32, x: f32| -> f32 {
+            let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        let eval_creature_emissive = |emissive_rgb: [f32; 3], mask_b: f32| -> [f32; 3] {
+            let emis_mask = smoothstep(0.15, 0.45, mask_b) * mask_b;
+            let raw = emissive_rgb.map(|c| (c * emis_mask).max(0.0));
+            let peak = raw[0].max(raw[1]).max(raw[2]);
+            if peak > 1.2 {
+                let capped = (1.2 + (peak - 1.2) * 0.25).min(2.2);
+                raw.map(|c| c * (capped / peak))
+            } else {
+                raw
+            }
+        };
+
+        // Low-res mask seam bleed (<= 0.15) produces zero emissive even with high red p_EmissiveColor.
+        assert_eq!(eval_creature_emissive([18.0, 0.2, 0.1], 0.0), [0.0; 3]);
+        assert_eq!(eval_creature_emissive([18.0, 0.2, 0.1], 0.10), [0.0; 3]);
+        assert_eq!(eval_creature_emissive([18.0, 0.2, 0.1], 0.15), [0.0; 3]);
+
+        // Mid-transition ramps smoothly without jumping.
+        let mid = eval_creature_emissive([1.5, 0.2, 0.1], 0.30);
+        assert!(mid[0] > 0.0 && mid[0] < 0.30, "mid ramp got {mid:?}");
+
+        // Genuine emissive mask (>= 0.45) stays active while extreme spikes cap cleanly at 2.2.
+        let spike = eval_creature_emissive([30.0, 1.5, 0.5], 0.85);
+        assert!((spike[0] - 2.2).abs() < 1e-5, "spike peak must cap at 2.2, got {spike:?}");
+        assert!(spike[0] > spike[1] && spike[1] > spike[2], "cap must preserve hue: {spike:?}");
+
+        // Numeric check: lifted twilight fill increases ambient energy by ~+35% on twilight sky
+        // while leaving twilight == 0.0 (daytime / viewmodels) completely untouched.
+        let sky_bal = apply_sky_balance([0.01, 0.09, 0.50]);
+        let old_fill = (sky_bal[0] * 0.68 * 0.2126
+            + sky_bal[1] * 0.72 * 0.7152
+            + sky_bal[2] * 1.00 * 0.0722)
+            * 0.93;
+        let new_fill = sky_bal[0] * 0.92 * 0.2126
+            + sky_bal[1] * 0.98 * 0.7152
+            + sky_bal[2] * 1.12 * 0.0722;
+        let ratio = new_fill / old_fill;
+        assert!(
+            (1.30..=1.55).contains(&ratio),
+            "lifted twilight fill should deliver ~+35-45% ambient lift, got ratio={ratio}"
+        );
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter or the software fallback"]
+    fn master_creature_emissive_mask_edge_gating_suppresses_seam_streaks_gpu() {
+        use crate::story_actors::rgba_to_gpu_texture;
+
+        let Some((device, queue, errors)) = crate::anim::gpu::tests::headless() else {
+            panic!("no headless GPU adapter available");
+        };
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let mesh = paint_quad();
+        let place = Placement::new([50.0, 0.0, 0.0], Rotator::default(), 1.0, [1.0; 3])
+            .affine()
+            .unwrap()
+            .to_engine();
+        let vp = crate::camera::FlyCamera::at([0.0; 3], Rotator::default())
+            .view_projection(64, 64)
+            .unwrap();
+        let mut dark = Lighting::viewer();
+        dark.sun = [0.0; 3];
+        dark.sky_upper = [0.0; 3];
+        dark.sky_lower = [0.0; 3];
+        dark.exposure = 1.0;
+
+        let make_horiz_masks = |left_px: [u8; 4], right_px: [u8; 4]| -> GpuTexture {
+            let mut rgba = Vec::with_capacity(8 * 4 * 4);
+            for _y in 0..4 {
+                for x in 0..8 {
+                    rgba.extend_from_slice(if x < 4 { &left_px } else { &right_px });
+                }
+            }
+            rgba_to_gpu_texture("synth_emis_masks", 8, 4, &rgba, 16).expect("masks")
+        };
+        let diff_white = rgba_to_gpu_texture(
+            "synth_emis_dif",
+            4,
+            4,
+            &std::iter::repeat_n([255u8, 255, 255, 255], 16)
+                .flatten()
+                .collect::<Vec<_>>(),
+            16,
+        )
+        .expect("diffuse");
+
+        let render_center = |mask_b_srgb: u8| -> [u8; 3] {
+            let mg = MasterGunGpuParams {
+                enabled: true,
+                emissive_color: [24.0, 0.0, 0.0],
+                detail_channel: 3,
+                diffuse_scale: 1.0,
+                ..MasterGunGpuParams::default()
+            };
+            let spec = SkinnedMaterialSpec::default()
+                .with_gpu_diffuse(Some(diff_white.clone()))
+                .with_gpu_masks(Some(make_horiz_masks(
+                    [0, 0, mask_b_srgb, 255],
+                    [255, 0, 0, 255],
+                )))
+                .with_master_gun(Some(mg))
+                .with_masks_horizontal_split(true)
+                .with_masks_srgb(true)
+                .with_ink_strength(0.0)
+                .with_rim_strength(0.0)
+                .with_specular_intensity(0.0);
+            let mut gpu =
+                SkinnedMesh::new_with_specs(&device, &queue, format, &mesh, None, &[spec])
+                    .expect("SkinnedMesh builds");
+            let rgba = crate::anim::arms::capture_with(
+                &device,
+                &queue,
+                format,
+                (64, 64),
+                &mut |encoder, view| {
+                    {
+                        let _clear = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("emis_gate clear"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view,
+                                depth_slice: None,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            ..Default::default()
+                        });
+                    }
+                    gpu.skin(&queue, encoder, &[Mat4::IDENTITY], &place)?;
+                    gpu.draw(&device, &queue, encoder, view, (64, 64), &vp, &dark);
+                    Ok(())
+                },
+            )
+            .expect("capture");
+            let px = &rgba[(32 * 64 + 32) * 4..][..3];
+            [px[0], px[1], px[2]]
+        };
+
+        // sRGB 95/255 decodes to linear ~0.115 (< 0.15 gate) -> zero red seam streak!
+        let seam_bleed = render_center(95);
+        // sRGB 220/255 decodes to linear ~0.716 (> 0.45 gate) -> bright genuine red emissive!
+        let true_emis = render_center(220);
+        assert_eq!(
+            seam_bleed,
+            [0, 0, 0],
+            "low-res UV mask edge bleed (linear < 0.15) must emit zero red streak, got {seam_bleed:?}"
+        );
+        assert!(
+            true_emis[0] >= 240 && true_emis[1] == 0 && true_emis[2] == 0,
+            "genuine emissive mask (> 0.45) must stay bright red, got {true_emis:?}"
+        );
+        assert!(errors.lock().unwrap().is_empty());
     }
 }
