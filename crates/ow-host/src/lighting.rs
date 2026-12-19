@@ -1414,6 +1414,10 @@ pub struct SceneLights {
     /// dynamic skylight/sun chromaticity while keeping static daytime maps like `Sanctuary_P`
     /// bit-identical; **UNVERIFIED**).
     pub day_night_applied: bool,
+    /// Latest evaluated Pandoran celestial & sky-layer state (scrolling cloud parallax UVs, Helios
+    /// H-station orbital pose & pulsing Hyperion eye beacon, Elpis moon orbit/phasing & night
+    /// moonlight directional fill; Lane WC-8, **UNVERIFIED**).
+    pub celestial_sky: Option<crate::daynight::CelestialSkyState>,
     pub lightmaps: LightmapCensus,
     /// What could not be read, one line each.
     pub errors: Vec<String>,
@@ -1838,6 +1842,309 @@ impl SceneLights {
             let empty = crate::daynight::DayNightExtendedCurves::default();
             Some(cycle.sample_extended_at(&empty, time_sec))
         }
+    }
+
+    /// Applies an evaluated Pandoran biome atmosphere ([`crate::daynight::PandoraLightingSample`])
+    /// and celestial sky-layer state ([`crate::daynight::CelestialSkyState`]) onto this scene's
+    /// directional sun (blending smoothly into Elpis night moonlight fill when the sun sets),
+    /// hemisphere sky light (enforcing readable night ambient floors), and non-Kismet height fog
+    /// (preserving fog safety invariants and leaving `dynamic_lights` and Kismet-activated fog
+    /// strictly untouched; **UNVERIFIED**).
+    pub fn apply_celestial_sky(
+        &mut self,
+        atmosphere: &crate::daynight::PandoraLightingSample,
+        celestial: &crate::daynight::CelestialSkyState,
+    ) {
+        self.day_night_applied = true;
+        self.celestial_sky = Some(*celestial);
+
+        if let Some(sun) = self.sun.as_mut() {
+            let (eff_dir, eff_color, eff_brightness) =
+                celestial.effective_directional_light(atmosphere.sun_color, atmosphere.sun_brightness);
+            sun.color = eff_color;
+            sun.brightness = eff_brightness;
+            sun.rotation = frame::direction_to_rotator([-eff_dir[0], -eff_dir[1], -eff_dir[2]]);
+        }
+
+        if let Some(sky) = self.sky.as_mut() {
+            sky.color = atmosphere.sky_upper_color;
+            sky.brightness = atmosphere.sky_upper_brightness;
+            sky.lower_color = atmosphere.sky_lower_color;
+            sky.lower_brightness = atmosphere.sky_lower_brightness;
+            enforce_night_ambient_floor(sky, atmosphere);
+        }
+
+        apply_celestial_fog_modulation(self, atmosphere, false, false);
+    }
+
+    /// Modulates this scene in-place at Pandoran 24-hour clock `hour_0_to_24` and real-time clock
+    /// `elapsed_sec` for biome `preset` (combining smooth C1 cooked [`crate::daynight::DayNightCycle`]
+    /// tracks when present with Elpis moonlight directional fill, readable night ambient floors,
+    /// scrolling cloud UVs, and Helios H-station orbital state; **UNVERIFIED**).
+    ///
+    /// Strictly preserves `self.dynamic_lights` (baked & runtime point/spot lights) and any
+    /// `kismet_activated == true` persistent height fog layers.
+    pub fn apply_daynight_celestial_at_hour(
+        &mut self,
+        preset: crate::daynight::PandoraSkyPreset,
+        hour_0_to_24: f32,
+        elapsed_sec: f64,
+    ) -> crate::daynight::CelestialSkyState {
+        let atmosphere = crate::daynight::evaluate_pandora_lighting(preset, hour_0_to_24);
+        let celestial = crate::daynight::CelestialSkyState::from_atmosphere(&atmosphere, elapsed_sec);
+
+        if let Some(cycle) = self.day_night.clone() {
+            let frac = crate::daynight::hour_to_cycle_fraction(atmosphere.hour);
+            let cycle_time = cycle.sanitized_duration() * frac;
+            self.apply_cooked_cycle_with_celestial(&cycle, cycle_time, &atmosphere, &celestial);
+        } else {
+            self.apply_celestial_sky(&atmosphere, &celestial);
+        }
+        celestial
+    }
+
+    /// Modulates this scene in-place at cooked Matinee `time_sec` and real-time clock `elapsed_sec`
+    /// for biome `preset` (**UNVERIFIED**).
+    ///
+    /// When `self.day_night` is `Some`, evaluates smooth C1 cooked tracks and maps `normalized_time`
+    /// onto the 24-hour Pandoran clock (`0.0 -> 12.0h` midday, `0.36 -> 20.64h` twilight,
+    /// `0.50 -> 0.0h` midnight); otherwise maps `time_sec` over
+    /// [`crate::daynight::DEFAULT_PANDORA_DAY_REAL_SECONDS`]. Strictly preserves
+    /// `self.dynamic_lights` and Kismet-activated persistent fog layers.
+    pub fn apply_daynight_celestial_at_cycle_time(
+        &mut self,
+        preset: crate::daynight::PandoraSkyPreset,
+        time_sec: f32,
+        elapsed_sec: f64,
+    ) -> crate::daynight::CelestialSkyState {
+        if let Some(cycle) = self.day_night.clone() {
+            let (sample, atmosphere, celestial) =
+                cycle.sample_celestial_at(preset, time_sec, elapsed_sec);
+            self.apply_cooked_sample_with_celestial(&cycle, &sample, time_sec, &atmosphere, &celestial);
+            celestial
+        } else {
+            let safe_t = if time_sec.is_finite() { time_sec } else { 0.0 };
+            let frac = (f64::from(safe_t)
+                / f64::from(crate::daynight::DEFAULT_PANDORA_DAY_REAL_SECONDS))
+            .rem_euclid(1.0) as f32;
+            let hour = crate::daynight::cycle_fraction_to_hour(frac);
+            let atmosphere = crate::daynight::evaluate_pandora_lighting(preset, hour);
+            let celestial =
+                crate::daynight::CelestialSkyState::from_atmosphere(&atmosphere, elapsed_sec);
+            self.apply_celestial_sky(&atmosphere, &celestial);
+            celestial
+        }
+    }
+
+    /// Non-mutating counterpart of [`Self::apply_daynight_celestial_at_hour`]: returns a modulated
+    /// clone paired with the evaluated [`crate::daynight::CelestialSkyState`] without mutating `self`
+    /// (`base_lights` remains immutable; **UNVERIFIED**).
+    pub fn modulated_with_celestial_at_hour(
+        &self,
+        preset: crate::daynight::PandoraSkyPreset,
+        hour_0_to_24: f32,
+        elapsed_sec: f64,
+    ) -> (SceneLights, crate::daynight::CelestialSkyState) {
+        let mut out = self.clone();
+        let celestial = out.apply_daynight_celestial_at_hour(preset, hour_0_to_24, elapsed_sec);
+        (out, celestial)
+    }
+
+    /// Non-mutating counterpart of [`Self::apply_daynight_celestial_at_cycle_time`]: returns a
+    /// modulated clone paired with the evaluated [`crate::daynight::CelestialSkyState`] without
+    /// mutating `self` (`base_lights` remains immutable; **UNVERIFIED**).
+    pub fn modulated_with_daynight_and_celestial(
+        &self,
+        preset: crate::daynight::PandoraSkyPreset,
+        time_sec: f32,
+        elapsed_sec: f64,
+    ) -> (SceneLights, crate::daynight::CelestialSkyState) {
+        let mut out = self.clone();
+        let celestial =
+            out.apply_daynight_celestial_at_cycle_time(preset, time_sec, elapsed_sec);
+        (out, celestial)
+    }
+
+    fn apply_cooked_cycle_with_celestial(
+        &mut self,
+        cycle: &crate::daynight::DayNightCycle,
+        cycle_time: f32,
+        atmosphere: &crate::daynight::PandoraLightingSample,
+        celestial: &crate::daynight::CelestialSkyState,
+    ) {
+        let sample = cycle.sample_smooth_at(cycle_time);
+        self.apply_cooked_sample_with_celestial(cycle, &sample, cycle_time, atmosphere, celestial);
+    }
+
+    fn apply_cooked_sample_with_celestial(
+        &mut self,
+        cycle: &crate::daynight::DayNightCycle,
+        sample: &crate::daynight::DayNightSample,
+        cycle_time: f32,
+        atmosphere: &crate::daynight::PandoraLightingSample,
+        celestial: &crate::daynight::CelestialSkyState,
+    ) {
+        if let Some(ext) = self.day_night_extended.clone()
+            && ext.track_count() > 0
+        {
+            let mut ext_sample = cycle.sample_extended_at(&ext, cycle_time);
+            ext_sample.base = *sample;
+            crate::daynight::apply_daynight_extended_sample(self, &ext_sample);
+        } else {
+            crate::daynight::apply_daynight_sample(self, sample);
+        }
+
+        self.day_night_applied = true;
+        self.celestial_sky = Some(*celestial);
+
+        if let Some(sun) = self.sun.as_mut() {
+            let base_sun_color = if sample.sun_color.is_some() {
+                sun.color
+            } else {
+                atmosphere.sun_color
+            };
+            let base_sun_brightness = if sample.sun_brightness.is_some() {
+                sun.brightness
+            } else {
+                atmosphere.sun_brightness
+            };
+            let (eff_dir, eff_color, eff_brightness) =
+                celestial.effective_directional_light(base_sun_color, base_sun_brightness);
+            sun.color = eff_color;
+            sun.brightness = eff_brightness;
+            sun.rotation = frame::direction_to_rotator([-eff_dir[0], -eff_dir[1], -eff_dir[2]]);
+        }
+
+        if let Some(sky) = self.sky.as_mut() {
+            if sample.sky_upper_color.is_none() {
+                sky.color = atmosphere.sky_upper_color;
+            }
+            if sample.sky_upper_brightness.is_none() {
+                sky.brightness = atmosphere.sky_upper_brightness;
+            }
+            if sample.sky_lower_color.is_none() {
+                sky.lower_color = atmosphere.sky_lower_color;
+            }
+            if sample.sky_lower_brightness.is_none() {
+                sky.lower_brightness = atmosphere.sky_lower_brightness;
+            }
+            enforce_night_ambient_floor(sky, atmosphere);
+        }
+
+        apply_celestial_fog_modulation(
+            self,
+            atmosphere,
+            sample.fog_color.is_some(),
+            sample.fog_density.is_some(),
+        );
+    }
+}
+
+/// Enforces a minimum readable night-time hemisphere ambient floor on `sky` so shadowed geometry
+/// never collapses to pitch-black `[0.0, 0.0, 0.0]` (**UNVERIFIED** host readability safeguard).
+fn enforce_night_ambient_floor(
+    sky: &mut SkyLight,
+    atmosphere: &crate::daynight::PandoraLightingSample,
+) {
+    if !sky.brightness.is_finite() || sky.brightness < crate::daynight::MIN_NIGHT_SKY_UPPER_BRIGHTNESS {
+        sky.brightness = crate::daynight::MIN_NIGHT_SKY_UPPER_BRIGHTNESS;
+    }
+    if !sky.lower_brightness.is_finite()
+        || sky.lower_brightness < crate::daynight::MIN_NIGHT_SKY_LOWER_BRIGHTNESS
+    {
+        sky.lower_brightness = crate::daynight::MIN_NIGHT_SKY_LOWER_BRIGHTNESS;
+    }
+    for c in 0..3 {
+        let upper_floor = (atmosphere.sky_upper_color[c] * 0.35)
+            .max(crate::daynight::MIN_NIGHT_AMBIENT_COLOR_FLOOR);
+        if !sky.color[c].is_finite() || sky.color[c] < upper_floor {
+            sky.color[c] = upper_floor;
+        }
+        let lower_floor = (atmosphere.sky_lower_color[c] * 0.35)
+            .max(crate::daynight::MIN_NIGHT_AMBIENT_COLOR_FLOOR);
+        if !sky.lower_color[c].is_finite() || sky.lower_color[c] < lower_floor {
+            sky.lower_color[c] = lower_floor;
+        }
+    }
+}
+
+/// Modulates non-Kismet height fog from `atmosphere` and enforces fog safety invariants while
+/// leaving any `kismet_activated == true` persistent fog layer strictly untouched (**UNVERIFIED**).
+fn apply_celestial_fog_modulation(
+    lights: &mut SceneLights,
+    atmosphere: &crate::daynight::PandoraLightingSample,
+    has_cooked_fog_color: bool,
+    has_cooked_fog_density: bool,
+) {
+    let apply_one = |hf: &mut HeightFog| {
+        if !has_cooked_fog_color
+            && atmosphere.fog_color_tint.iter().all(|c| c.is_finite())
+        {
+            hf.color = [
+                atmosphere.fog_color_tint[0].max(0.0),
+                atmosphere.fog_color_tint[1].max(0.0),
+                atmosphere.fog_color_tint[2].max(0.0),
+            ];
+        }
+        if !has_cooked_fog_density
+            && atmosphere.fog_density_scale.is_finite()
+            && atmosphere.fog_density_scale > 0.0
+            && hf.density.is_finite()
+            && hf.density > 0.0
+        {
+            let scale = atmosphere.fog_density_scale.clamp(0.5, 2.0);
+            hf.density = (hf.density * scale).clamp(1.0e-7, 0.25);
+        }
+        sanitize_height_fog_invariants(hf);
+    };
+
+    if !lights.height_fogs.is_empty() {
+        let target_idx = crate::daynight::target_height_fog_index(&lights.height_fogs).or_else(|| {
+            lights
+                .height_fogs
+                .iter()
+                .position(|hf| !hf.kismet_activated)
+        });
+        if let Some(idx) = target_idx {
+            apply_one(&mut lights.height_fogs[idx]);
+        }
+        lights.height_fog = lights.height_fogs.first().cloned();
+    } else if let Some(hf) = lights.height_fog.as_mut()
+        && !hf.kismet_activated
+    {
+        apply_one(hf);
+    }
+}
+
+/// Guarantees finite, physically safe height-fog fields on a non-Kismet layer (`density > 0`,
+/// `start_distance >= 0`, `extinction_distance >= start_distance`, `max_opacity` in `[0.0, 1.0]`).
+fn sanitize_height_fog_invariants(hf: &mut HeightFog) {
+    for c in &mut hf.color {
+        if !c.is_finite() || *c < 0.0 {
+            *c = 0.0;
+        }
+    }
+    if !hf.brightness.is_finite() || hf.brightness < 0.0 {
+        hf.brightness = 0.0;
+    }
+    if !hf.density.is_finite() || hf.density <= 0.0 {
+        hf.density = 1.0e-6;
+    } else if hf.density > 0.25 {
+        hf.density = 0.25;
+    }
+    if !hf.start_distance.is_finite() || hf.start_distance < 0.0 {
+        hf.start_distance = 0.0;
+    }
+    if !hf.extinction_distance.is_finite() || hf.extinction_distance < hf.start_distance {
+        hf.extinction_distance = 100_000.0_f32.max(hf.start_distance);
+    }
+    if let Some(op) = hf.max_opacity.as_mut() {
+        *op = if op.is_finite() { op.clamp(0.0, 1.0) } else { 1.0 };
+    }
+    if let Some(falloff) = hf.height_falloff.as_mut()
+        && (!falloff.is_finite() || *falloff < 0.0)
+    {
+        *falloff = 0.0;
     }
 }
 
