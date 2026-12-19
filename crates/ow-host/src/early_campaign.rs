@@ -127,10 +127,17 @@ pub const FLAG_SOUTHERN_SHELF_EXIT_UNLOCKED: &str = "southern_shelf_exit_unlocke
 pub const FLAG_CATCH_A_RIDE_ACTIVATED: &str = "catch_a_ride_activated";
 /// Chapter 3 Reiss bandit camp cleared flag (`UNVERIFIED` host stand-in).
 pub const FLAG_REISS_BANDITS_DEFEATED: &str = "reiss_bandits_defeated";
-/// Chapter 3 power core recovered flag (`UNVERIFIED` host stand-in).
+/// Chapter 3 Sanctuary Power Core collected from Corporal Reiss's ambush site (before socket
+/// installation; `UNVERIFIED` host stand-in).
+pub const FLAG_POWER_CORE_COLLECTED: &str = "power_core_collected";
+/// Chapter 3 power core recovered alias flag (`UNVERIFIED` host stand-in).
 pub const FLAG_POWER_CORE_RECOVERED: &str = "power_core_recovered";
+/// Chapter 3 Sanctuary Outer Gate power socket energized flag (`UNVERIFIED` host stand-in).
+pub const FLAG_SANCTUARY_GATE_POWERED: &str = "sanctuary_gate_powered";
 /// Chapter 3 Three Horns Divide Sanctuary gate unlocked flag (`UNVERIFIED` host stand-in).
 pub const FLAG_ICE_SANCTUARY_GATE_UNLOCKED: &str = "ice_sanctuary_gate_unlocked";
+/// Sanctuary Plaza first-arrival welcome bark deduplication flag (`UNVERIFIED` host stand-in).
+pub const FLAG_SANCTUARY_ARRIVAL_VO_PLAYED: &str = "sanctuary_arrival_vo_played";
 
 /// Boss identifier for Knuckle Dragger (matches [`early_game_boss_intro_spec`]).
 pub const BOSS_ID_KNUCKLE_DRAGGER: &str = "knuckle_dragger";
@@ -164,6 +171,8 @@ pub const INTERACTABLE_FLYNT_ELEVATOR_LEVER: &str = "flynt_elevator_lever";
 pub const INTERACTABLE_THREE_HORNS_CATCH_A_RIDE: &str = "three_horns_catch_a_ride";
 /// Chapter 3 Reiss Power Core pickup ID (`UNVERIFIED` host stand-in).
 pub const INTERACTABLE_REISS_POWER_CORE: &str = "reiss_power_core";
+/// Chapter 3 Sanctuary Outer Gate Power Core socket ID (`UNVERIFIED` host stand-in).
+pub const INTERACTABLE_SANCTUARY_POWER_SOCKET: &str = "sanctuary_power_socket";
 
 /// Chapter 1 inner power-switch door tag (`BugBuildingsDoor` near `GenericButton`; `UNVERIFIED`
 /// host stand-in).
@@ -199,6 +208,8 @@ pub const DOOR_TAG_LIARS_BERG_BARRIER: &str = "liars_berg_barrier";
 pub const DOOR_TAG_BOOM_BEWM_GATE: &str = "boom_bewm_gate";
 /// Chapter 2 Captain Flynt ship elevator door/platform tag (`UNVERIFIED` host stand-in).
 pub const DOOR_TAG_FLYNT_ELEVATOR: &str = "flynt_ship_elevator";
+/// Chapter 3 Three Horns Divide Sanctuary Outer Gate door tag (`UNVERIFIED` host stand-in).
+pub const DOOR_TAG_SANCTUARY_OUTER_GATE: &str = "sanctuary_outer_gate";
 
 /// Maximum `[E]` interaction range in Unreal units (matches `PLAYER_INTERACTION_DISTANCE`).
 pub const STORY_INTERACT_RANGE_UU: f32 = PLAYER_INTERACTION_DISTANCE;
@@ -293,6 +304,36 @@ pub const WWISE_SEQ_EP02_HAMMERLOCK_EYE_FIX: &str = "Ak_Play_Seq_Ep02_Hammerlock
 pub const WWISE_SEQ_EP02_BOOM_BOOM_CANNON_FIRE: &str = "Ak_Play_Seq_Ep02_Boom_Boom_Cannon_Fire";
 pub const WWISE_SEQ_EP02_FIRE_DECK_ON: &str = "Ak_Play_Seq_Ep02_FireDeck_On";
 pub const WWISE_SEQ_EP02_GATEFALL: &str = "Ak_Play_Seq_Ep02_Gatefall";
+/// Verified BL2 Wwise Episode 2 (`SouthernShelf_P`) story VO events confirmed in
+/// `Ake_VO_Episode_02.int` and `English(US)/Audio_Banks.pck` (exact live-game trigger timing
+/// and beat pairing remain **UNVERIFIED**).
+pub const VO_EP2_LIARS_BERG_ARRIVAL: &str = "Ak_Play_VO_Ep2_Pt1_48a_Echo_Hammerlock";
+pub const VO_EP2_HAMMERLOCK_GREETING: &str = "Ak_Play_VO_Ep2_Pt1_51g_Live_Hammerlock";
+pub const VO_EP2_HAMMERLOCK_EYE_REPAIR: &str = "Ak_Play_VO_Ep2_Pt1_49a_EchoX_Hammerlock";
+pub const VO_EP2_HAMMERLOCK_BEST_MINION: &str = "Ak_Play_VO_Ep2_Pt4_24_Live_Hammerlock";
+pub const VO_EP2_BOOM_BEWM_ENCOUNTER: &str = "Ak_Play_VO_Ep2_Pt3_01_EchoX_Claptrap";
+pub const VO_EP2_BOOM_BEWM_TAUNT: &str = "Ak_Play_VO_Ep2_Pt3_04a_Live_BoomBoom";
+pub const VO_EP2_FLYNT_TAUNT: &str = "Ak_Play_VO_Ep2_Pt3_31_EchoX_Flynt";
+pub const VO_EP2_FLYNT_FLAME_TAUNT: &str = "Ak_Play_VO_Ep2_Pt3_32_EchoX_Flynt";
+pub const VO_EP2_FLYNT_DEFEAT: &str = "Ak_Play_VO_Ep2_Pt3_51_EchoX_Claptrap";
+/// Verified BL2 Wwise Episode 3 (`Ice_P` / Three Horns - Divide) story VO events confirmed in
+/// `Ake_VO_Episode_03.int` and `English(US)/Audio_Banks.pck` (exact live-game trigger timing
+/// and beat pairing remain **UNVERIFIED**).
+pub const VO_EP3_ARRIVAL_SCOOTER: &str = "Ak_Play_VO_Ep3_Pt1_08_Live_Scooter";
+pub const VO_EP3_CATCH_A_RIDE_ONLINE: &str = "Ak_Play_VO_Ep3_Pt1_14_Live_Scooter";
+pub const VO_EP3_REISS_DISTRESS: &str = "Ak_Play_VO_Ep3_Pt1_10f_Echo_Reiss";
+pub const VO_EP3_REISS_BANDITS_CLEARED: &str = "Ak_Play_VO_Ep3_Pt1_16c_Echo_Reiss";
+pub const VO_EP3_REISS_BANDITS_CLEARED_SCOOTER: &str = "Ak_Play_VO_Ep3_Pt1_12_Live_Scooter";
+pub const VO_EP3_POWER_CORE_PICKUP: &str = "Ak_Play_VO_Ep3_Pt2_02_EchoX_Reiss";
+pub const VO_EP3_SANCTUARY_GATE_POWERED: &str = "Ak_Play_VO_Ep3_Pt4_12_Echo_Roland";
+/// Verified BL2 Wwise Episode 4 / contextual Sanctuary Plaza VO events confirmed in
+/// `Ake_VO_Episode_04.int`, `Ake_VOCT_Contextual.int`, and `English(US)/Audio_Banks.pck`
+/// (exact live-game trigger timing and beat pairing remain **UNVERIFIED**).
+pub const VO_SANCTUARY_FIRST_ARRIVAL: &str = "Ak_Play_VO_Ep4_Pt1_02_Echo_Angel";
+pub const VO_SANCTUARY_MARCUS_GREET: &str = "Ak_Play_VOCT_Marcus_Quest_New";
+pub const VO_SANCTUARY_SCOOTER_GREET: &str = "Ak_Play_VO_Ep4_Pt4_10_Live_Scooter";
+pub const VO_SANCTUARY_HAMMERLOCK_GREET: &str = "Ak_Play_VOCT_Hammerlock_Quest_New";
+pub const VO_SANCTUARY_CLAPTRAP_GREET: &str = "Ak_Play_VOCT_Claptrap_Quest_New";
 /// Verified BL2 Wwise Claptrap locomotion and servo/foley cues confirmed `SFX=True` in
 /// `Audio_Banks.pck` (cadence & cooldowns are **UNVERIFIED** host heuristics).
 const CLAPTRAP_RUN_START_SFX: &str = "Ak_Play_Claptrap_Run_Start_V2";
@@ -556,6 +597,39 @@ const BIG_BERTHA_TURRET_HP: f32 = 350.0;
 const SHIP_PORTAL_TRIGGER_RADIUS_UU: f32 = 320.0;
 /// Trigger radius (uu) for Three Horns Divide Sanctuary gate portal (`UNVERIFIED`).
 const SANCTUARY_PORTAL_TRIGGER_RADIUS_UU: f32 = 300.0;
+/// Proximity distance (uu) in Chapter 3 (`Ice_P`) at which Corporal Reiss broadcasts his distress
+/// ECHO call near the bandit ambush camp (`UNVERIFIED` host stand-in).
+const REISS_DISTRESS_TRIGGER_RANGE_UU: f32 = 1_100.0;
+/// Health ratio below which Knuckle Dragger enters enraged frenzy (`50%`; `UNVERIFIED` host stand-in).
+pub const KNUCKLE_DRAGGER_ENRAGE_HP_FRAC: f32 = 0.50;
+/// Knuckle Dragger roar telegraph duration before leap slam / boulder hurl (`UNVERIFIED`).
+const KD_ROAR_TELEGRAPH_SEC: f32 = 0.75;
+/// Enraged Knuckle Dragger roar telegraph duration (`UNVERIFIED`).
+const KD_ENRAGED_ROAR_TELEGRAPH_SEC: f32 = 0.60;
+/// Active visual/attack hold duration for Knuckle Dragger leap slam or boulder hurl (`UNVERIFIED`).
+const KD_SIGNATURE_HOLD_SEC: f32 = 0.55;
+/// Cooldown (seconds) between Knuckle Dragger signature roar cycles (`UNVERIFIED`).
+const KD_SIGNATURE_COOLDOWN_SEC: f32 = 4.6;
+/// Enraged cooldown (seconds) between Knuckle Dragger signature roar cycles (`UNVERIFIED`).
+const KD_ENRAGED_SIGNATURE_COOLDOWN_SEC: f32 = 3.4;
+/// Distance threshold (uu) choosing Leap Slam (`<= 580 uu`) vs Parabolic Boulder Hurl (`UNVERIFIED`).
+const KD_LEAP_SLAM_CLOSE_RANGE_UU: f64 = 580.0;
+/// Health ratio below which Boom dismounts Big Bertha onto the arena floor (`60%`; `UNVERIFIED`).
+pub const BOOM_DISMOUNT_HP_FRAC: f32 = 0.60;
+/// Cooldown (seconds) between Bewm's flanking cluster-bomb volleys (`UNVERIFIED`).
+const BEWM_CLUSTER_BOMB_COOLDOWN_SEC: f32 = 3.8;
+/// Health ratio below which Captain Flynt ignites his incendiary deck-valve flame phases (`60%`;
+/// `UNVERIFIED` host stand-in).
+pub const FLYNT_FLAME_PHASE_HP_FRAC: f32 = 0.60;
+/// Duration (seconds) of Captain Flynt's fiery deck-valve burst telegraph (`UNVERIFIED`).
+const FLYNT_DECK_TELEGRAPH_SEC: f32 = 1.2;
+/// Duration (seconds) of Captain Flynt's `FireImmune` flame-cloak enraged window (`UNVERIFIED`).
+const FLYNT_FLAME_CLOAK_DURATION_SEC: f32 = 5.0;
+/// Duration (seconds) of Captain Flynt's post-cloak vent/cooldown window (`UNVERIFIED`).
+const FLYNT_FLAME_COOLDOWN_SEC: f32 = 4.0;
+/// Extra precision crit bonus multiplier on non-fire headshots against Captain Flynt during his
+/// flame-cloak / vent phases (`UNVERIFIED` host stand-in).
+const FLYNT_NON_FIRE_CRIT_BONUS_MULT: f32 = 1.25;
 
 // ------------------------------------------------------------------------------------------------
 // Public Presentation & Outcome Types
@@ -761,6 +835,81 @@ pub struct StoryHostileAttack {
     pub target_uu: [f32; 3],
     pub damage: f32,
     pub kind: StoryAttackKind,
+}
+
+/// Live signature combat phase for early-campaign bosses (`Knuckle Dragger`, `Boom`, `Bewm`, and
+/// `Captain Flynt`; **UNVERIFIED** clean-room host stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BossSignaturePhase {
+    /// Standard engagement phase before a boss-specific telegraph or HP threshold activates.
+    Standard,
+    /// Knuckle Dragger: telegraphed roar windup preceding a leap slam or parabolic boulder hurl.
+    KnuckleDraggerRoarTelegraph,
+    /// Knuckle Dragger: closing leap slam impact window (`BULLYMONG_GROUND_POUND_SFX`).
+    KnuckleDraggerLeapSlam,
+    /// Knuckle Dragger: parabolic mid-range ice-boulder hurl (`BULLYMONG_VOX_THROW_SFX`).
+    KnuckleDraggerBoulderHurl,
+    /// Knuckle Dragger (`< 50%` HP): subtle enraged frenzy with faster roar/leap/boulder cadence.
+    KnuckleDraggerEnragedFrenzy,
+    /// Boom: mounted atop Big Bertha artillery cannon (`>= 60%` HP and turret intact).
+    BoomCannonMounted,
+    /// Boom (`< 60%` HP or Big Bertha damaged/destroyed): dismounted agile infantry skirmisher.
+    BoomDismounted,
+    /// Bewm: agile flanking grenadier lobbing cluster-bomb volleys around the player.
+    BewmClusterFlanker,
+    /// Captain Flynt (`>= 60%` HP): standard ship-deck skirmish before igniting deck valves.
+    FlyntDeckSkirmish,
+    /// Captain Flynt (`< 60%` HP): fiery deck-valve burst telegraph right before flame cloak.
+    FlyntDeckBurstTelegraph,
+    /// Captain Flynt (`< 60%` HP): `FireImmune` flame-cloak enraged window rewarding non-fire/crits.
+    FlyntFlameCloakEnraged,
+    /// Captain Flynt (`< 60%` HP): post-flame-cloak vent/cooldown window before the next cycle.
+    FlyntFlameCloakCooldown,
+}
+
+impl BossSignaturePhase {
+    /// Returns `true` when this phase represents an enraged / heightened boss window (`UNVERIFIED`).
+    pub const fn is_enraged(self) -> bool {
+        matches!(
+            self,
+            Self::KnuckleDraggerEnragedFrenzy
+                | Self::FlyntDeckBurstTelegraph
+                | Self::FlyntFlameCloakEnraged
+        )
+    }
+
+    /// Returns `true` when the boss is fire-immune during this phase (`Captain Flynt` flame cloak;
+    /// **UNVERIFIED** host stand-in).
+    pub const fn is_fire_immune(self) -> bool {
+        matches!(self, Self::FlyntFlameCloakEnraged)
+    }
+}
+
+/// Edge-triggered signature combat cue emitted by early-campaign bosses on a simulation tick
+/// (**UNVERIFIED** host combat stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct BossSignatureCue {
+    pub actor_id: String,
+    pub phase: BossSignaturePhase,
+    pub cue_tag: &'static str,
+    pub origin_uu: [f32; 3],
+    pub target_uu: [f32; 3],
+}
+
+/// Optional elemental damage channel for early-campaign boss resistance / immunity rules
+/// (e.g. Captain Flynt's `FireImmune` flame-cloak window; **UNVERIFIED** host stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum StoryDamageElement {
+    #[default]
+    Kinetic,
+    Fire,
+    Shock,
+    Corrosive,
+    Explosive,
+    Slag,
 }
 
 #[non_exhaustive]
@@ -5136,6 +5285,10 @@ pub struct EarlyCampaignFrameOutput {
     /// `Camera` / `Camera2` / `Camera3` + `FOVAngle` + `FadeTrack`), ready to pipe directly
     /// into `PlayDrawer::set_matinee_director_camera` (**UNVERIFIED**).
     pub director_camera: Option<DirectorCameraState>,
+    /// Edge-triggered signature boss combat cues emitted on this tick (roar telegraphs, leap
+    /// slams, parabolic boulder hurls, Boom cannon dismount, Bewm cluster bombs, Captain Flynt
+    /// flame-deck bursts; **UNVERIFIED** host combat stand-in).
+    pub boss_signature_cues: Vec<BossSignatureCue>,
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -5257,6 +5410,18 @@ struct ManagedStoryActor {
     /// Optional patrol walk speed override in uu/s (defaults to [`SANCTUARY_AMBIENT_PATROL_SPEED_UU_PER_SEC`]
     /// for Sanctuary ambient loops; **UNVERIFIED**).
     patrol_speed_uu_per_sec: Option<f64>,
+    /// Active boss signature combat phase (**UNVERIFIED** host stand-in).
+    boss_signature_phase: BossSignaturePhase,
+    /// `true` once this boss crossed its enraged threshold (Knuckle Dragger `<50%` HP, Captain
+    /// Flynt `<60%` HP; **UNVERIFIED**).
+    boss_enraged: bool,
+    /// Remaining seconds in the current timed boss signature phase window (**UNVERIFIED**).
+    boss_phase_timer_sec: f32,
+    /// Remaining cooldown seconds before the next boss signature move/telegraph (**UNVERIFIED**).
+    boss_signature_cooldown_sec: f32,
+    /// Alternating lateral flank sign (`+1.0` / `-1.0`) for agile flanking bosses such as Bewm
+    /// (**UNVERIFIED**).
+    flank_sign: f64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -5316,6 +5481,11 @@ impl ManagedStoryActor {
             throw_anim_timer_sec: 0.0,
             patrol_loop_uu: Vec::new(),
             patrol_speed_uu_per_sec: None,
+            boss_signature_phase: BossSignaturePhase::Standard,
+            boss_enraged: false,
+            boss_phase_timer_sec: 0.0,
+            boss_signature_cooldown_sec: 0.0,
+            flank_sign: 1.0,
         }
     }
 
@@ -5333,6 +5503,21 @@ impl ManagedStoryActor {
     ) -> Self {
         let hp = if alive { vitals.max_health } else { 0.0 };
         let sh = if alive { vitals.max_shield } else { 0.0 };
+        let initial_phase = if !alive {
+            BossSignaturePhase::Standard
+        } else {
+            match archetype {
+                StoryActorArchetype::BossBoom => BossSignaturePhase::BoomCannonMounted,
+                StoryActorArchetype::BossBewm => BossSignaturePhase::BewmClusterFlanker,
+                StoryActorArchetype::BossCaptainFlynt => BossSignaturePhase::FlyntDeckSkirmish,
+                _ => BossSignaturePhase::Standard,
+            }
+        };
+        let initial_sig_cd = match archetype {
+            StoryActorArchetype::BossKnuckleDragger => 2.6,
+            StoryActorArchetype::BossBewm => 1.8,
+            _ => 0.0,
+        };
         Self {
             id: id.to_string(),
             archetype,
@@ -5370,6 +5555,11 @@ impl ManagedStoryActor {
             throw_anim_timer_sec: 0.0,
             patrol_loop_uu: Vec::new(),
             patrol_speed_uu_per_sec: None,
+            boss_signature_phase: initial_phase,
+            boss_enraged: false,
+            boss_phase_timer_sec: 0.0,
+            boss_signature_cooldown_sec: initial_sig_cd,
+            flank_sign: 1.0,
         }
     }
 
@@ -5628,6 +5818,7 @@ pub struct EarlyCampaignController {
     // Per-step outbound queues & monotonic IDs
     pending_dialogs: Vec<DialogLineRequest>,
     pending_world_sfx: Vec<StoryWorldSfxEvent>,
+    pending_boss_cues: Vec<BossSignatureCue>,
     pending_kismet_signals: Vec<StoryKismetSignal>,
     pending_level_travel: Option<EarlyCampaignTravelTarget>,
     pending_grant_starter_pistol: bool,
@@ -5724,6 +5915,28 @@ impl EarlyCampaignController {
                 })
                 .collect();
             LevelTravelPortalSet::new(normalized)
+        } else if mode == MapMode::Chapter3ThreeHornsDivide {
+            let normalized: Vec<LevelTravelPortal> = portals
+                .portals()
+                .iter()
+                .cloned()
+                .map(|mut p| {
+                    if p.destination_map.eq_ignore_ascii_case("Sanctuary_P") {
+                        let already_core_gated = p.locked_by_story_flag.as_deref().is_some_and(|f| {
+                            f.eq_ignore_ascii_case(FLAG_SANCTUARY_POWER_CORE_INSTALLED)
+                                || f.eq_ignore_ascii_case(FLAG_SANCTUARY_GATE_POWERED)
+                                || f.eq_ignore_ascii_case(FLAG_ICE_SANCTUARY_GATE_UNLOCKED)
+                        });
+                        if !already_core_gated {
+                            p.locked_by_story_flag =
+                                Some(FLAG_SANCTUARY_POWER_CORE_INSTALLED.to_string());
+                            p.locked_hint = Some("Install Sanctuary Power Core".to_string());
+                        }
+                    }
+                    p
+                })
+                .collect();
+            LevelTravelPortalSet::new(normalized)
         } else {
             portals
         };
@@ -5753,6 +5966,20 @@ impl EarlyCampaignController {
                     &mut actors,
                     &mut interactables,
                 );
+                if let Some(sanc_portal_pos) = portals
+                    .portals()
+                    .iter()
+                    .find(|p| p.destination_map.eq_ignore_ascii_case("Sanctuary_P"))
+                    .map(|p| p.position)
+                    .filter(|p| is_finite_vec3(*p))
+                    && let Some(socket) = interactables
+                        .items_mut()
+                        .iter_mut()
+                        .find(|it| it.id.eq_ignore_ascii_case(INTERACTABLE_SANCTUARY_POWER_SOCKET))
+                {
+                    socket.position_uu =
+                        anchor_yaw(sanc_portal_pos, spawn_yaw, [-210.0, -140.0, 10.0]);
+                }
             }
             MapMode::SanctuaryHub => {
                 init_sanctuary_hub(origin, spawn_yaw, &mut save, &mut actors, None);
@@ -5872,6 +6099,7 @@ impl EarlyCampaignController {
             dialog_queue_tail_sec: 0.0,
             pending_dialogs: Vec::new(),
             pending_world_sfx: Vec::new(),
+            pending_boss_cues: Vec::new(),
             pending_kismet_signals: Vec::new(),
             pending_level_travel: None,
             pending_grant_starter_pistol: false,
@@ -6280,6 +6508,15 @@ impl EarlyCampaignController {
                 psycho.feet_pos_uu = p;
                 psycho.home_pos_uu = p;
             }
+            if let Some(reiss) = self
+                .actors
+                .iter_mut()
+                .find(|a| a.id == "corporal_reiss")
+            {
+                let p = anchor_yaw(pos, self.spawn_yaw_rad, [60.0, 55.0, 0.0]);
+                reiss.feet_pos_uu = p;
+                reiss.home_pos_uu = p;
+            }
             if let Some(core) = self
                 .interactables
                 .items_mut()
@@ -6291,6 +6528,14 @@ impl EarlyCampaignController {
         }
 
         if let Some(pos) = sanitized.sanctuary_gate {
+            if let Some(socket) = self
+                .interactables
+                .items_mut()
+                .iter_mut()
+                .find(|it| it.id.eq_ignore_ascii_case(INTERACTABLE_SANCTUARY_POWER_SOCKET))
+            {
+                socket.position_uu = anchor_yaw(pos, self.spawn_yaw_rad, [-210.0, -140.0, 0.0]);
+            }
             let mut updated_portals: Vec<LevelTravelPortal> = self.portals.portals().to_vec();
             let mut moved = false;
             for portal in &mut updated_portals {
@@ -6608,6 +6853,7 @@ impl EarlyCampaignController {
             MapMode::Chapter3ThreeHornsDivide => {
                 if self.save.mission_status(MISSION_ROAD_TO_SANCTUARY)
                     != MissionSaveStatus::Completed
+                    && !self.is_chapter3_gate_powered()
                 {
                     if !self.save.has_story_flag(FLAG_CATCH_A_RIDE_ACTIVATED) {
                         if let Some(it) =
@@ -6629,17 +6875,26 @@ impl EarlyCampaignController {
                         }) {
                             return Some((
                                 enemy.feet_pos_uu,
-                                "Defeat Reiss's bandits".to_string(),
+                                "Rescue Corporal Reiss from bandits".to_string(),
                             ));
                         }
                     }
-                    if !self.save.has_story_flag(FLAG_POWER_CORE_RECOVERED) {
+                    if !self.has_chapter3_power_core_collected() {
                         if let Some(it) =
                             self.interactables.get_by_id(INTERACTABLE_REISS_POWER_CORE)
                             && is_finite_vec3(it.position_uu)
                         {
-                            return Some((it.position_uu, "Recover Power Core".to_string()));
+                            return Some((it.position_uu, "Recover Sanctuary Power Core".to_string()));
                         }
+                    }
+                    if let Some(it) =
+                        self.interactables.get_by_id(INTERACTABLE_SANCTUARY_POWER_SOCKET)
+                        && is_finite_vec3(it.position_uu)
+                    {
+                        return Some((
+                            it.position_uu,
+                            "Install Power Core at Sanctuary Gate".to_string(),
+                        ));
                     }
                 }
                 self.portal_position_for_destination("Sanctuary_P")
@@ -6692,6 +6947,12 @@ impl EarlyCampaignController {
                 {
                     if item.id.eq_ignore_ascii_case(INTERACTABLE_FLYNT_ELEVATOR_LEVER)
                         && !self.save.is_boss_defeated(BOSS_ID_BOOM_BEWM)
+                    {
+                        continue;
+                    }
+                    if item.id.eq_ignore_ascii_case(INTERACTABLE_SANCTUARY_POWER_SOCKET)
+                        && (!self.has_chapter3_power_core_collected()
+                            || self.is_chapter3_gate_powered())
                     {
                         continue;
                     }
@@ -6896,11 +7157,19 @@ impl EarlyCampaignController {
 
         // 6. Advance hostile turret fire-arc cooldowns. Hostile turret shots emit
         //    `target_door_tag: None` and therefore never unlock player gates; when Big Bertha is
-        //    engaged during the Boom & Bewm boss fight, forward its cannon volleys to `hostile_attacks`.
+        //    manned by Boom during the Boom & Bewm boss fight (`BoomCannonMounted`), forward its
+        //    cannon volleys to `hostile_attacks`.
         if dt > 0.0 && !hostile_frozen {
+            let boom_mounted_on_bertha = self.actors.iter().any(|a| {
+                a.id == "boom"
+                    && a.visible
+                    && a.alive
+                    && a.boss_signature_phase == BossSignaturePhase::BoomCannonMounted
+            });
             let boom_bewm_engaged = self.mode != MapMode::Chapter2SouthernShelf
                 || (self.save.has_story_flag(FLAG_LIARS_BERG_POWER_ON)
-                    && !self.save.is_boss_defeated(BOSS_ID_BOOM_BEWM));
+                    && !self.save.is_boss_defeated(BOSS_ID_BOOM_BEWM)
+                    && boom_mounted_on_bertha);
             let hostile_target = (player_pos_valid && boom_bewm_engaged).then_some(safe_player_pos);
             let turret_events = self.interactables.step_turrets(dt, hostile_target);
             if !turret_events.is_empty() {
@@ -6994,6 +7263,7 @@ impl EarlyCampaignController {
         let mission_tracker = self.build_mission_tracker();
         let dialog_requests = std::mem::take(&mut self.pending_dialogs);
         let world_sfx_events = std::mem::take(&mut self.pending_world_sfx);
+        let boss_signature_cues = std::mem::take(&mut self.pending_boss_cues);
         let pending_level_travel = self.pending_level_travel.take();
         let grant_starter_pistol = std::mem::take(&mut self.pending_grant_starter_pistol);
 
@@ -7019,6 +7289,7 @@ impl EarlyCampaignController {
             hostile_attacks,
             pistol_cabinet_open_frac: self.pistol_cabinet_open_frac,
             director_camera,
+            boss_signature_cues,
         }
     }
 
@@ -7105,7 +7376,14 @@ impl EarlyCampaignController {
         damage: f32,
         doors: &mut DoorsState,
     ) -> EarlyCampaignDamageOutcome {
-        self.apply_weapon_damage_inner(None, hit_pos_uu, radius_uu, damage, doors)
+        self.apply_weapon_damage_inner(
+            None,
+            hit_pos_uu,
+            radius_uu,
+            damage,
+            StoryDamageElement::Kinetic,
+            doors,
+        )
     }
 
     /// Applies single-target weapon damage strictly to the specified hostile story actor `actor_id`
@@ -7118,7 +7396,48 @@ impl EarlyCampaignController {
         damage: f32,
         doors: &mut DoorsState,
     ) -> EarlyCampaignDamageOutcome {
-        self.apply_weapon_damage_inner(Some(actor_id), hit_pos_uu, radius_uu, damage, doors)
+        self.apply_weapon_damage_inner(
+            Some(actor_id),
+            hit_pos_uu,
+            radius_uu,
+            damage,
+            StoryDamageElement::Kinetic,
+            doors,
+        )
+    }
+
+    /// Applies elemental weapon/splash damage at `hit_pos_uu`, honoring boss elemental resistances
+    /// such as Captain Flynt's `FireImmune` flame-cloak window (`UNVERIFIED` host stand-in).
+    pub fn apply_elemental_weapon_damage_at(
+        &mut self,
+        hit_pos_uu: [f32; 3],
+        radius_uu: f32,
+        damage: f32,
+        element: StoryDamageElement,
+        doors: &mut DoorsState,
+    ) -> EarlyCampaignDamageOutcome {
+        self.apply_weapon_damage_inner(None, hit_pos_uu, radius_uu, damage, element, doors)
+    }
+
+    /// Applies single-target elemental weapon damage to `actor_id`, honoring boss elemental
+    /// resistances such as Captain Flynt's `FireImmune` flame-cloak window (`UNVERIFIED`).
+    pub fn apply_elemental_weapon_damage_to_actor(
+        &mut self,
+        actor_id: &str,
+        hit_pos_uu: [f32; 3],
+        radius_uu: f32,
+        damage: f32,
+        element: StoryDamageElement,
+        doors: &mut DoorsState,
+    ) -> EarlyCampaignDamageOutcome {
+        self.apply_weapon_damage_inner(
+            Some(actor_id),
+            hit_pos_uu,
+            radius_uu,
+            damage,
+            element,
+            doors,
+        )
     }
 
     fn apply_weapon_damage_inner(
@@ -7127,6 +7446,7 @@ impl EarlyCampaignController {
         hit_pos_uu: [f32; 3],
         radius_uu: f32,
         damage: f32,
+        element: StoryDamageElement,
         doors: &mut DoorsState,
     ) -> EarlyCampaignDamageOutcome {
         let mut outcome = EarlyCampaignDamageOutcome::default();
@@ -7169,12 +7489,31 @@ impl EarlyCampaignController {
                     }
                 }
             }
+            // If Big Bertha was damaged below `60%` HP or destroyed, Boom dismounts immediately.
+            if !self.is_big_bertha_intact_above_dismount()
+                && let Some(boom) = self.actors.iter_mut().find(|a| {
+                    a.id == "boom"
+                        && a.alive
+                        && a.boss_signature_phase == BossSignaturePhase::BoomCannonMounted
+                })
+            {
+                boom.boss_signature_phase = BossSignaturePhase::BoomDismounted;
+                self.pending_boss_cues.push(BossSignatureCue {
+                    actor_id: boom.id.clone(),
+                    phase: BossSignaturePhase::BoomDismounted,
+                    cue_tag: "boom_cannon_dismount",
+                    origin_uu: boom.feet_pos_uu,
+                    target_uu: hit_pos_uu,
+                });
+            }
         }
 
         // 2. Damage visible alive hostile story actors (enemies and bosses).
         let mut newly_defeated_encounters: Vec<(&'static str, [f32; 3])> = Vec::new();
         let mut newly_defeated_boss_keys: Vec<(&'static str, [f32; 3])> = Vec::new();
         let mut combat_sfx: Vec<StoryWorldSfxEvent> = Vec::new();
+        let mut boss_cues: Vec<BossSignatureCue> = Vec::new();
+        let mut flynt_entered_flame_phase = false;
 
         for actor in &mut self.actors {
             if !actor.visible || !actor.hostile || !actor.alive {
@@ -7202,14 +7541,26 @@ impl EarlyCampaignController {
                 continue;
             }
 
-            let mut remaining = if hits_head {
+            let fire_immune = actor.boss_signature_phase.is_fire_immune();
+            let mut remaining = if fire_immune && element == StoryDamageElement::Fire {
+                0.0
+            } else if hits_head {
                 outcome.is_critical = true;
-                damage * EARLY_CAMPAIGN_CRIT_MULTIPLIER
+                let flynt_crit_bonus = if matches!(
+                    actor.boss_signature_phase,
+                    BossSignaturePhase::FlyntFlameCloakEnraged
+                        | BossSignaturePhase::FlyntFlameCloakCooldown
+                ) {
+                    FLYNT_NON_FIRE_CRIT_BONUS_MULT
+                } else {
+                    1.0
+                };
+                damage * EARLY_CAMPAIGN_CRIT_MULTIPLIER * flynt_crit_bonus
             } else {
                 damage
             };
             let mut dealt = 0.0f32;
-            if actor.shield > 0.0 {
+            if actor.shield > 0.0 && remaining > 0.0 {
                 let absorbed = actor.shield.min(remaining);
                 actor.shield = (actor.shield - absorbed).max(0.0);
                 remaining -= absorbed;
@@ -7234,6 +7585,8 @@ impl EarlyCampaignController {
                 actor.alive = false;
                 actor.anim_role = StoryAnimRole::Death;
                 actor.anim_time_sec = 0.0;
+                actor.boss_signature_phase = BossSignaturePhase::Standard;
+                actor.boss_phase_timer_sec = 0.0;
                 outcome.defeated_actor_ids.push(actor.id.clone());
                 if is_bullymong {
                     combat_sfx.push(StoryWorldSfxEvent {
@@ -7255,17 +7608,92 @@ impl EarlyCampaignController {
                 if let Some(boss_key) = actor.boss_key {
                     newly_defeated_boss_keys.push((boss_key, actor.feet_pos_uu));
                 }
-            } else if is_bullymong && dealt > 0.0 && actor.pain_sfx_cooldown_sec <= 0.0 {
-                actor.pain_sfx_cooldown_sec = 0.45;
-                combat_sfx.push(StoryWorldSfxEvent {
-                    event_name: BULLYMONG_VOX_PAIN_SFX,
-                    position_uu: actor.feet_pos_uu,
-                    gain: 0.72,
-                    max_distance_uu: 1_800.0,
-                });
+            } else {
+                let hp_frac = if actor.max_health > 0.0 {
+                    actor.health / actor.max_health
+                } else {
+                    1.0
+                };
+                if actor.archetype == StoryActorArchetype::BossKnuckleDragger
+                    && !actor.boss_enraged
+                    && hp_frac < KNUCKLE_DRAGGER_ENRAGE_HP_FRAC
+                {
+                    actor.boss_enraged = true;
+                    if actor.boss_signature_phase == BossSignaturePhase::Standard {
+                        actor.boss_signature_phase =
+                            BossSignaturePhase::KnuckleDraggerEnragedFrenzy;
+                    }
+                    actor.boss_signature_cooldown_sec =
+                        actor.boss_signature_cooldown_sec.min(1.0);
+                    combat_sfx.push(StoryWorldSfxEvent {
+                        event_name: BULLYMONG_VOX_ROAR_SFX,
+                        position_uu: actor.feet_pos_uu,
+                        gain: 0.90,
+                        max_distance_uu: 3_600.0,
+                    });
+                    boss_cues.push(BossSignatureCue {
+                        actor_id: actor.id.clone(),
+                        phase: BossSignaturePhase::KnuckleDraggerEnragedFrenzy,
+                        cue_tag: "kd_enraged_frenzy",
+                        origin_uu: actor.feet_pos_uu,
+                        target_uu: hit_pos_uu,
+                    });
+                } else if actor.archetype == StoryActorArchetype::BossBoom
+                    && actor.boss_signature_phase == BossSignaturePhase::BoomCannonMounted
+                    && hp_frac < BOOM_DISMOUNT_HP_FRAC
+                {
+                    actor.boss_signature_phase = BossSignaturePhase::BoomDismounted;
+                    boss_cues.push(BossSignatureCue {
+                        actor_id: actor.id.clone(),
+                        phase: BossSignaturePhase::BoomDismounted,
+                        cue_tag: "boom_cannon_dismount",
+                        origin_uu: actor.feet_pos_uu,
+                        target_uu: hit_pos_uu,
+                    });
+                } else if actor.archetype == StoryActorArchetype::BossCaptainFlynt
+                    && actor.boss_signature_phase == BossSignaturePhase::FlyntDeckSkirmish
+                    && hp_frac < FLYNT_FLAME_PHASE_HP_FRAC
+                {
+                    actor.boss_enraged = true;
+                    actor.boss_signature_phase = BossSignaturePhase::FlyntDeckBurstTelegraph;
+                    actor.boss_phase_timer_sec = FLYNT_DECK_TELEGRAPH_SEC;
+                    flynt_entered_flame_phase = true;
+                    combat_sfx.push(StoryWorldSfxEvent {
+                        event_name: WWISE_SEQ_EP02_FIRE_DECK_ON,
+                        position_uu: actor.feet_pos_uu,
+                        gain: 0.90,
+                        max_distance_uu: 6_000.0,
+                    });
+                    boss_cues.push(BossSignatureCue {
+                        actor_id: actor.id.clone(),
+                        phase: BossSignaturePhase::FlyntDeckBurstTelegraph,
+                        cue_tag: "flynt_deck_valve_telegraph",
+                        origin_uu: actor.feet_pos_uu,
+                        target_uu: hit_pos_uu,
+                    });
+                }
+                if is_bullymong && dealt > 0.0 && actor.pain_sfx_cooldown_sec <= 0.0 {
+                    actor.pain_sfx_cooldown_sec = 0.45;
+                    combat_sfx.push(StoryWorldSfxEvent {
+                        event_name: BULLYMONG_VOX_PAIN_SFX,
+                        position_uu: actor.feet_pos_uu,
+                        gain: 0.72,
+                        max_distance_uu: 1_800.0,
+                    });
+                }
             }
         }
         self.pending_world_sfx.extend(combat_sfx);
+        self.pending_boss_cues.extend(boss_cues);
+        if flynt_entered_flame_phase {
+            self.queue_dialog_with_event(
+                "Captain Flynt",
+                "Echo-Flynt",
+                "[UNVERIFIED] Captain Flynt ignites the deck valves and cloaks himself in flame.",
+                DialogDelivery { is_echo: true, priority: 96, duration_sec: 3.2 },
+                Some(VO_EP2_FLYNT_FLAME_TAUNT),
+            );
+        }
 
         // 3. Process wave & boss defeats cleanly after releasing the mutable actor borrow.
         for (boss_key, pos) in newly_defeated_boss_keys {
@@ -7523,6 +7951,54 @@ impl EarlyCampaignController {
                     dx * dx + dy * dy <= max_sq
                 }
         })
+    }
+
+    /// Returns the active [`BossSignaturePhase`] for `actor_id`, if present (**UNVERIFIED**).
+    pub fn boss_signature_phase(&self, actor_id: &str) -> Option<BossSignaturePhase> {
+        self.actors
+            .iter()
+            .find(|a| a.id == actor_id)
+            .map(|a| a.boss_signature_phase)
+    }
+
+    /// Returns `true` when `actor_id` is a living boss in an enraged state (`UNVERIFIED`).
+    pub fn is_boss_enraged(&self, actor_id: &str) -> bool {
+        self.actors
+            .iter()
+            .find(|a| a.id == actor_id && a.alive)
+            .is_some_and(|a| a.boss_enraged || a.boss_signature_phase.is_enraged())
+    }
+
+    /// Returns `true` when `actor_id` is a living boss currently immune to Fire damage
+    /// (e.g. Captain Flynt's flame-cloak enraged window; **UNVERIFIED**).
+    pub fn is_boss_fire_immune(&self, actor_id: &str) -> bool {
+        self.actors
+            .iter()
+            .find(|a| a.id == actor_id && a.alive)
+            .is_some_and(|a| a.boss_signature_phase.is_fire_immune())
+    }
+
+    fn is_big_bertha_intact_above_dismount(&self) -> bool {
+        self.interactables
+            .get_by_id(INTERACTABLE_BIG_BERTHA_TURRET)
+            .is_some_and(|it| {
+                it.state != StoryInteractableState::Destroyed
+                    && it.max_health > 0.0
+                    && it.health / it.max_health >= BOOM_DISMOUNT_HP_FRAC
+            })
+    }
+
+    fn has_chapter3_power_core_collected(&self) -> bool {
+        self.is_chapter3_gate_powered()
+            || self.save.has_story_flag(FLAG_POWER_CORE_COLLECTED)
+            || self.save.has_story_flag(FLAG_POWER_CORE_RECOVERED)
+    }
+
+    fn is_chapter3_gate_powered(&self) -> bool {
+        self.save.has_story_flag(FLAG_SANCTUARY_GATE_POWERED)
+            || self.save.has_story_flag(FLAG_SANCTUARY_POWER_CORE_INSTALLED)
+            || self.save.has_story_flag(FLAG_ICE_SANCTUARY_GATE_UNLOCKED)
+            || self.save.mission_status(MISSION_ROAD_TO_SANCTUARY) == MissionSaveStatus::Completed
     }
 
     // --------------------------------------------------------------------------------------------
@@ -7864,6 +8340,35 @@ impl EarlyCampaignController {
                 doors.set_story_doors_non_interactive();
             }
             MapMode::Chapter3ThreeHornsDivide => {
+                if let Some(gate_anchor) = self
+                    .cooked_ch3_anchors
+                    .sanctuary_gate
+                    .or_else(|| self.portal_position_for_destination("Sanctuary_P"))
+                    .or_else(|| {
+                        self.interactables
+                            .get_by_id(INTERACTABLE_SANCTUARY_POWER_SOCKET)
+                            .map(|it| it.position_uu)
+                    })
+                {
+                    let gate_lock = if self.is_chapter3_gate_powered() {
+                        DoorLockState::Unlocked
+                    } else {
+                        DoorLockState::LockedByStory {
+                            reason: "Install Sanctuary Power Core".to_string(),
+                        }
+                    };
+                    let _ = bind_matching_story_door(
+                        doors,
+                        gate_anchor,
+                        3_600.0,
+                        DOOR_TAG_SANCTUARY_OUTER_GATE,
+                        gate_lock,
+                        &["SanctuaryGate", "OuterGate", "Gate", "Door"],
+                        &[],
+                        true,
+                        true,
+                    );
+                }
                 doors.set_story_doors_non_interactive();
             }
             MapMode::SanctuaryHub | MapMode::Unknown => {}
@@ -9542,11 +10047,12 @@ impl EarlyCampaignController {
                     == MissionSaveStatus::Active
                     && !self.has_completed_objective(MISSION_CLEANING_UP_THE_BERG, "clear_liars_berg")
                 {
-                    self.queue_dialog_and_echo(
+                    self.queue_dialog_with_event(
                         "Sir Hammerlock",
                         "Echo-SirHammerlock",
                         "[UNVERIFIED] Sir Hammerlock reports Captain Flynt's bandits raiding Liar's Berg.",
                         DialogDelivery { is_echo: true, priority: 80, duration_sec: 3.5 },
+                        Some(VO_EP2_LIARS_BERG_ARRIVAL),
                     );
                     self.trigger_mission_fanfare(
                         MissionFanfareKind::Accepted,
@@ -9556,13 +10062,18 @@ impl EarlyCampaignController {
                 }
             }
             MapMode::Chapter3ThreeHornsDivide => {
+                if self.is_chapter3_gate_powered() {
+                    doors.unlock_by_tag(DOOR_TAG_SANCTUARY_OUTER_GATE);
+                    let _ = doors.set_open_by_tag(DOOR_TAG_SANCTUARY_OUTER_GATE, true);
+                }
                 if self.save.mission_status(MISSION_ROAD_TO_SANCTUARY) == MissionSaveStatus::Active
                 {
-                    self.queue_dialog_and_echo(
+                    self.queue_dialog_with_event(
                         "Scooter",
                         "Echo-Scooter",
                         "[UNVERIFIED] Scooter hails the Vault Hunter over ECHO to fire up the Catch-A-Ride station.",
                         DialogDelivery { is_echo: true, priority: 85, duration_sec: 4.0 },
+                        Some(VO_EP3_ARRIVAL_SCOOTER),
                     );
                     self.trigger_mission_fanfare(
                         MissionFanfareKind::Accepted,
@@ -9579,6 +10090,15 @@ impl EarlyCampaignController {
                         != MissionSaveStatus::Completed
                 {
                     self.save.complete_mission(MISSION_ROAD_TO_SANCTUARY);
+                }
+                if self.save.mark_story_flag(FLAG_SANCTUARY_ARRIVAL_VO_PLAYED) {
+                    self.queue_dialog_with_event(
+                        "Angel",
+                        "Echo-Angel",
+                        "[UNVERIFIED] Angel welcomes the Vault Hunter upon first arriving in Sanctuary Plaza.",
+                        DialogDelivery { is_echo: true, priority: 88, duration_sec: 4.0 },
+                        Some(VO_SANCTUARY_FIRST_ARRIVAL),
+                    );
                 }
             }
             MapMode::Unknown => {}
@@ -9972,6 +10492,31 @@ impl EarlyCampaignController {
         if let Some(boss_key) = boss_to_trigger {
             self.trigger_boss_intro_once(boss_key, player_pos_uu);
         }
+
+        // Chapter 3 (`Ice_P`): Corporal Reiss one-shot distress ECHO when approaching the bandit
+        // ambush camp before the bandits are defeated (`UNVERIFIED` host trigger range).
+        if self.mode == MapMode::Chapter3ThreeHornsDivide
+            && !self.save.has_story_flag(FLAG_REISS_BANDITS_DEFEATED)
+            && !self.emitted_one_shot_vo_events.contains(VO_EP3_REISS_DISTRESS)
+        {
+            let distress_r_sq =
+                f64::from(REISS_DISTRESS_TRIGGER_RANGE_UU) * f64::from(REISS_DISTRESS_TRIGGER_RANGE_UU);
+            let near_reiss = self.actors.iter().any(|a| {
+                a.visible
+                    && a.alive
+                    && (a.id == "corporal_reiss" || a.encounter_tag == Some("reiss_bandit_wave"))
+                    && dist_sq_f64(player_pos_uu, a.feet_pos_uu).is_some_and(|d2| d2 <= distress_r_sq)
+            });
+            if near_reiss {
+                self.queue_dialog_with_event(
+                    "Corporal Reiss",
+                    "Echo-Generic",
+                    "[UNVERIFIED] Corporal Reiss broadcasts a distress call from the bandit ambush camp.",
+                    DialogDelivery { is_echo: true, priority: 90, duration_sec: 3.4 },
+                    Some(VO_EP3_REISS_DISTRESS),
+                );
+            }
+        }
     }
 
     fn trigger_boss_intro_once(&mut self, boss_key: &'static str, player_pos_uu: [f32; 3]) {
@@ -10045,6 +10590,13 @@ impl EarlyCampaignController {
                     gain: 0.90,
                     max_distance_uu: 8_000.0,
                 });
+                self.queue_dialog_with_event(
+                    "Sir Hammerlock",
+                    "Echo-SirHammerlock",
+                    "[UNVERIFIED] Sir Hammerlock greets the Vault Hunter in Liar's Berg.",
+                    DialogDelivery { is_echo: false, priority: 86, duration_sec: 3.2 },
+                    Some(VO_EP2_HAMMERLOCK_GREETING),
+                );
             }
             BOSS_ID_BOOM_BEWM => {
                 let bb_pos = self
@@ -10057,11 +10609,19 @@ impl EarlyCampaignController {
                     gain: 0.90,
                     max_distance_uu: 8_000.0,
                 });
-                self.queue_dialog_and_echo(
-                    "Sir Hammerlock",
-                    "Echo-SirHammerlock",
-                    "[UNVERIFIED] Sir Hammerlock warns of Boom and Bewm manning the cannon battery ahead.",
+                self.queue_dialog_with_event(
+                    "Claptrap",
+                    "Echo-Claptrap",
+                    "[UNVERIFIED] Claptrap warns of Boom and Bewm guarding the artillery approach to Captain Flynt's ship.",
                     DialogDelivery { is_echo: true, priority: 95, duration_sec: 3.2 },
+                    Some(VO_EP2_BOOM_BEWM_ENCOUNTER),
+                );
+                self.queue_dialog_with_event(
+                    "Boom",
+                    "Echo-Generic",
+                    "[UNVERIFIED] Boom and Bewm shout a challenge from Big Bertha.",
+                    DialogDelivery { is_echo: false, priority: 94, duration_sec: 2.6 },
+                    Some(VO_EP2_BOOM_BEWM_TAUNT),
                 );
             }
             BOSS_ID_CAPTAIN_FLYNT => {
@@ -10080,11 +10640,12 @@ impl EarlyCampaignController {
                     gain: 0.86,
                     max_distance_uu: 6_000.0,
                 });
-                self.queue_dialog_and_echo(
+                self.queue_dialog_with_event(
                     "Captain Flynt",
                     "Echo-Flynt",
                     "[UNVERIFIED] Captain Flynt taunts the Vault Hunter from his ship deck over ECHO.",
                     DialogDelivery { is_echo: true, priority: 98, duration_sec: 3.5 },
+                    Some(VO_EP2_FLYNT_TAUNT),
                 );
             }
             _ => {}
@@ -10108,8 +10669,11 @@ impl EarlyCampaignController {
             && !self.claptrap_greeted_player
             && !self.has_completed_objective(MISSION_MY_FIRST_GUN, "follow_claptrap");
         let ready_to_return_claptrap_eye = self.is_ready_to_return_claptrap_eye();
+        let big_bertha_mounted_ok = self.is_big_bertha_intact_above_dismount();
         let mut emit_rummage_pos: Option<[f32; 3]> = None;
         let mut attack_sfx: Vec<StoryWorldSfxEvent> = Vec::new();
+        let mut boss_cues: Vec<BossSignatureCue> = Vec::new();
+        let mut flynt_entered_flame_phase = false;
 
         for actor in &mut self.actors {
             if !actor.visible {
@@ -10148,35 +10712,274 @@ impl EarlyCampaignController {
                 if actor.throw_anim_timer_sec > 0.0 {
                     actor.throw_anim_timer_sec = (actor.throw_anim_timer_sec - dt).max(0.0);
                 }
+                if actor.boss_phase_timer_sec > 0.0 {
+                    actor.boss_phase_timer_sec = (actor.boss_phase_timer_sec - dt).max(0.0);
+                }
+                if actor.boss_signature_cooldown_sec > 0.0 {
+                    actor.boss_signature_cooldown_sec =
+                        (actor.boss_signature_cooldown_sec - dt).max(0.0);
+                }
+
+                // Boss threshold & timed signature phase updates (`UNVERIFIED` host stand-in).
+                let hp_frac = if actor.max_health > 0.0 {
+                    actor.health / actor.max_health
+                } else {
+                    1.0
+                };
+                if actor.archetype == StoryActorArchetype::BossKnuckleDragger
+                    && !actor.boss_enraged
+                    && hp_frac < KNUCKLE_DRAGGER_ENRAGE_HP_FRAC
+                {
+                    actor.boss_enraged = true;
+                    if actor.boss_signature_phase == BossSignaturePhase::Standard {
+                        actor.boss_signature_phase =
+                            BossSignaturePhase::KnuckleDraggerEnragedFrenzy;
+                    }
+                    actor.boss_signature_cooldown_sec =
+                        actor.boss_signature_cooldown_sec.min(1.0);
+                    attack_sfx.push(StoryWorldSfxEvent {
+                        event_name: BULLYMONG_VOX_ROAR_SFX,
+                        position_uu: actor.feet_pos_uu,
+                        gain: 0.90,
+                        max_distance_uu: 3_600.0,
+                    });
+                    boss_cues.push(BossSignatureCue {
+                        actor_id: actor.id.clone(),
+                        phase: BossSignaturePhase::KnuckleDraggerEnragedFrenzy,
+                        cue_tag: "kd_enraged_frenzy",
+                        origin_uu: actor.feet_pos_uu,
+                        target_uu: player_pos_uu,
+                    });
+                } else if actor.archetype == StoryActorArchetype::BossBoom
+                    && actor.boss_signature_phase == BossSignaturePhase::BoomCannonMounted
+                    && (hp_frac < BOOM_DISMOUNT_HP_FRAC || !big_bertha_mounted_ok)
+                {
+                    actor.boss_signature_phase = BossSignaturePhase::BoomDismounted;
+                    boss_cues.push(BossSignatureCue {
+                        actor_id: actor.id.clone(),
+                        phase: BossSignaturePhase::BoomDismounted,
+                        cue_tag: "boom_cannon_dismount",
+                        origin_uu: actor.feet_pos_uu,
+                        target_uu: player_pos_uu,
+                    });
+                } else if actor.archetype == StoryActorArchetype::BossCaptainFlynt {
+                    if actor.boss_signature_phase == BossSignaturePhase::FlyntDeckSkirmish
+                        && hp_frac < FLYNT_FLAME_PHASE_HP_FRAC
+                    {
+                        actor.boss_enraged = true;
+                        actor.boss_signature_phase = BossSignaturePhase::FlyntDeckBurstTelegraph;
+                        actor.boss_phase_timer_sec = FLYNT_DECK_TELEGRAPH_SEC;
+                        flynt_entered_flame_phase = true;
+                        attack_sfx.push(StoryWorldSfxEvent {
+                            event_name: WWISE_SEQ_EP02_FIRE_DECK_ON,
+                            position_uu: actor.feet_pos_uu,
+                            gain: 0.90,
+                            max_distance_uu: 6_000.0,
+                        });
+                        boss_cues.push(BossSignatureCue {
+                            actor_id: actor.id.clone(),
+                            phase: BossSignaturePhase::FlyntDeckBurstTelegraph,
+                            cue_tag: "flynt_deck_valve_telegraph",
+                            origin_uu: actor.feet_pos_uu,
+                            target_uu: player_pos_uu,
+                        });
+                    } else if dt > 0.0 && actor.boss_phase_timer_sec <= 0.0 {
+                        match actor.boss_signature_phase {
+                            BossSignaturePhase::FlyntDeckBurstTelegraph => {
+                                actor.boss_signature_phase =
+                                    BossSignaturePhase::FlyntFlameCloakEnraged;
+                                actor.boss_phase_timer_sec = FLYNT_FLAME_CLOAK_DURATION_SEC;
+                                attack_sfx.push(StoryWorldSfxEvent {
+                                    event_name: WWISE_SEQ_EP02_FIRE_DECK_ON,
+                                    position_uu: actor.feet_pos_uu,
+                                    gain: 0.92,
+                                    max_distance_uu: 6_000.0,
+                                });
+                                boss_cues.push(BossSignatureCue {
+                                    actor_id: actor.id.clone(),
+                                    phase: BossSignaturePhase::FlyntFlameCloakEnraged,
+                                    cue_tag: "flynt_flame_cloak_ignite",
+                                    origin_uu: actor.feet_pos_uu,
+                                    target_uu: player_pos_uu,
+                                });
+                                if player_pos_valid
+                                    && dist_sq_f64(actor.feet_pos_uu, player_pos_uu)
+                                        .is_some_and(|d2| d2 <= 1_200.0 * 1_200.0)
+                                {
+                                    let profile = hostile_combat_profile(actor.archetype);
+                                    let base_dmg =
+                                        hostile_attack_damage(actor.archetype, actor.level, profile);
+                                    let origin_z = actor.feet_pos_uu[2]
+                                        + 0.62 * actor.archetype.capsule_height_uu();
+                                    hostile_attacks.push(StoryHostileAttack {
+                                        source_id: actor.id.clone(),
+                                        source_name: actor.display_name.clone(),
+                                        origin_uu: [
+                                            actor.feet_pos_uu[0],
+                                            actor.feet_pos_uu[1],
+                                            origin_z,
+                                        ],
+                                        target_uu: [
+                                            player_pos_uu[0],
+                                            player_pos_uu[1],
+                                            player_pos_uu[2] + 64.0,
+                                        ],
+                                        damage: base_dmg * 1.25,
+                                        kind: StoryAttackKind::IncendiaryFlame,
+                                    });
+                                    actor.attack_cooldown_sec = profile.attack_cooldown_sec * 0.85;
+                                }
+                            }
+                            BossSignaturePhase::FlyntFlameCloakEnraged => {
+                                actor.boss_signature_phase =
+                                    BossSignaturePhase::FlyntFlameCloakCooldown;
+                                actor.boss_phase_timer_sec = FLYNT_FLAME_COOLDOWN_SEC;
+                                boss_cues.push(BossSignatureCue {
+                                    actor_id: actor.id.clone(),
+                                    phase: BossSignaturePhase::FlyntFlameCloakCooldown,
+                                    cue_tag: "flynt_flame_cloak_cooldown",
+                                    origin_uu: actor.feet_pos_uu,
+                                    target_uu: player_pos_uu,
+                                });
+                            }
+                            BossSignaturePhase::FlyntFlameCloakCooldown => {
+                                actor.boss_signature_phase =
+                                    BossSignaturePhase::FlyntDeckBurstTelegraph;
+                                actor.boss_phase_timer_sec = FLYNT_DECK_TELEGRAPH_SEC;
+                                attack_sfx.push(StoryWorldSfxEvent {
+                                    event_name: WWISE_SEQ_EP02_FIRE_DECK_ON,
+                                    position_uu: actor.feet_pos_uu,
+                                    gain: 0.90,
+                                    max_distance_uu: 6_000.0,
+                                });
+                                boss_cues.push(BossSignatureCue {
+                                    actor_id: actor.id.clone(),
+                                    phase: BossSignaturePhase::FlyntDeckBurstTelegraph,
+                                    cue_tag: "flynt_deck_valve_telegraph",
+                                    origin_uu: actor.feet_pos_uu,
+                                    target_uu: player_pos_uu,
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+
                 let profile = hostile_combat_profile(actor.archetype);
+                let (eff_move_speed, eff_preferred_range, eff_cooldown_mult, attack_kind_override) =
+                    match (actor.archetype, actor.boss_signature_phase) {
+                        (StoryActorArchetype::BossKnuckleDragger, _) if actor.boss_enraged => (
+                            profile.move_speed_uu_per_sec * 1.12,
+                            profile.preferred_range_uu,
+                            0.85_f32,
+                            None,
+                        ),
+                        (StoryActorArchetype::BossBoom, BossSignaturePhase::BoomCannonMounted) => (
+                            115.0_f32,
+                            520.0_f32,
+                            1.12_f32,
+                            Some(StoryAttackKind::ExplosiveCannon),
+                        ),
+                        (StoryActorArchetype::BossBoom, BossSignaturePhase::BoomDismounted) => (
+                            260.0_f32,
+                            340.0_f32,
+                            0.80_f32,
+                            Some(StoryAttackKind::RangedBallistic),
+                        ),
+                        (StoryActorArchetype::BossBewm, _) => (
+                            255.0_f32,
+                            460.0_f32,
+                            0.95_f32,
+                            Some(StoryAttackKind::RangedBallistic),
+                        ),
+                        (
+                            StoryActorArchetype::BossCaptainFlynt,
+                            BossSignaturePhase::FlyntFlameCloakEnraged,
+                        ) => (
+                            profile.move_speed_uu_per_sec * 1.18,
+                            profile.preferred_range_uu,
+                            0.85_f32,
+                            Some(StoryAttackKind::IncendiaryFlame),
+                        ),
+                        (
+                            StoryActorArchetype::BossCaptainFlynt,
+                            BossSignaturePhase::FlyntFlameCloakCooldown,
+                        ) => (
+                            profile.move_speed_uu_per_sec * 0.90,
+                            profile.preferred_range_uu,
+                            1.05_f32,
+                            None,
+                        ),
+                        _ => (
+                            profile.move_speed_uu_per_sec,
+                            profile.preferred_range_uu,
+                            1.0_f32,
+                            None,
+                        ),
+                    };
+
                 if player_pos_valid
                     && let Some(d2) = dist_sq_f64(actor.feet_pos_uu, player_pos_uu)
                     && d2 <= aggro_sq
                 {
                     actor.yaw_rad = yaw_toward_f32(actor.feet_pos_uu, player_pos_uu, actor.yaw_rad);
                     let dist = sqrt_f64(d2);
-                    let preferred_range = f64::from(profile.preferred_range_uu);
+                    let preferred_range = f64::from(eff_preferred_range);
                     let attack_range = f64::from(profile.attack_range_uu);
 
                     // Chase player on XY up to `preferred_range` (no overshoot) while respecting
                     // the arena leash around `home_pos_uu`. Radial `min_standoff_uu` push-out and
                     // pairwise flank separation run cleanly in `separate_active_hostiles`.
                     let mut chased = false;
-                    if dt > 0.0 && profile.move_speed_uu_per_sec > 0.0 {
+                    let kd_holding_roar = actor.archetype == StoryActorArchetype::BossKnuckleDragger
+                        && actor.boss_signature_phase
+                            == BossSignaturePhase::KnuckleDraggerRoarTelegraph;
+                    if dt > 0.0 && eff_move_speed > 0.0 && !kd_holding_roar {
                         let dx = f64::from(player_pos_uu[0]) - f64::from(actor.feet_pos_uu[0]);
                         let dy = f64::from(player_pos_uu[1]) - f64::from(actor.feet_pos_uu[1]);
                         let xy_dist = sqrt_f64(dx * dx + dy * dy);
-                        if xy_dist.is_finite() && xy_dist > preferred_range && xy_dist > 1e-3 {
-                            let step = (f64::from(profile.move_speed_uu_per_sec) * f64::from(dt))
-                                .min((xy_dist - preferred_range).max(0.0));
-                            if step > 0.0 {
+                        let leash_sq =
+                            f64::from(profile.leash_radius_uu) * f64::from(profile.leash_radius_uu);
+                        if xy_dist.is_finite() && xy_dist > 1e-3 {
+                            let ux = dx / xy_dist;
+                            let uy = dy / xy_dist;
+                            if xy_dist > preferred_range {
+                                let step = (f64::from(eff_move_speed) * f64::from(dt))
+                                    .min((xy_dist - preferred_range).max(0.0));
+                                if step > 0.0 {
+                                    // Bewm weaves laterally while flanking around the player (`UNVERIFIED`).
+                                    let (mx, my) = if actor.archetype == StoryActorArchetype::BossBewm
+                                    {
+                                        let flank = 0.35 * actor.flank_sign;
+                                        let vx = ux - uy * flank;
+                                        let vy = uy + ux * flank;
+                                        let vn = sqrt_f64(vx * vx + vy * vy).max(1e-6);
+                                        (vx / vn, vy / vn)
+                                    } else {
+                                        (ux, uy)
+                                    };
+                                    let cand = [
+                                        (f64::from(actor.feet_pos_uu[0]) + mx * step) as f32,
+                                        (f64::from(actor.feet_pos_uu[1]) + my * step) as f32,
+                                        actor.feet_pos_uu[2],
+                                    ];
+                                    if dist_sq_f64(cand, actor.home_pos_uu)
+                                        .is_some_and(|ld2| ld2 <= leash_sq)
+                                    {
+                                        actor.feet_pos_uu = cand;
+                                        chased = true;
+                                    }
+                                }
+                            } else if actor.archetype == StoryActorArchetype::BossBewm {
+                                // Bewm agile lateral strafe around the player at flanking range (`UNVERIFIED`).
+                                let strafe = f64::from(eff_move_speed) * 0.45 * f64::from(dt);
                                 let cand = [
-                                    (f64::from(actor.feet_pos_uu[0]) + dx / xy_dist * step) as f32,
-                                    (f64::from(actor.feet_pos_uu[1]) + dy / xy_dist * step) as f32,
+                                    (f64::from(actor.feet_pos_uu[0]) - uy * actor.flank_sign * strafe)
+                                        as f32,
+                                    (f64::from(actor.feet_pos_uu[1]) + ux * actor.flank_sign * strafe)
+                                        as f32,
                                     actor.feet_pos_uu[2],
                                 ];
-                                let leash_sq =
-                                    f64::from(profile.leash_radius_uu) * f64::from(profile.leash_radius_uu);
                                 if dist_sq_f64(cand, actor.home_pos_uu)
                                     .is_some_and(|ld2| ld2 <= leash_sq)
                                 {
@@ -10192,12 +10995,241 @@ impl EarlyCampaignController {
                         .unwrap_or(dist);
                     let base_attack_damage =
                         hostile_attack_damage(actor.archetype, actor.level, profile);
-                    if post_dist <= attack_range {
+
+                    // Knuckle Dragger signature roar telegraph -> leap slam / parabolic boulder
+                    // hurl state machine (`UNVERIFIED` host combat stand-in).
+                    let mut handled_signature_action = false;
+                    if actor.archetype == StoryActorArchetype::BossKnuckleDragger && dt > 0.0 {
+                        match actor.boss_signature_phase {
+                            BossSignaturePhase::KnuckleDraggerRoarTelegraph => {
+                                actor.anim_role = StoryAnimRole::Attack;
+                                handled_signature_action = true;
+                                if actor.boss_phase_timer_sec <= 0.0 {
+                                    let sig_cd = if actor.boss_enraged {
+                                        KD_ENRAGED_SIGNATURE_COOLDOWN_SEC
+                                    } else {
+                                        KD_SIGNATURE_COOLDOWN_SEC
+                                    };
+                                    let origin_z = actor.feet_pos_uu[2]
+                                        + 0.68 * actor.archetype.capsule_height_uu();
+                                    if post_dist <= KD_LEAP_SLAM_CLOSE_RANGE_UU {
+                                        actor.boss_signature_phase =
+                                            BossSignaturePhase::KnuckleDraggerLeapSlam;
+                                        actor.boss_phase_timer_sec = KD_SIGNATURE_HOLD_SEC;
+                                        actor.boss_signature_cooldown_sec = sig_cd;
+                                        actor.attack_cooldown_sec =
+                                            profile.attack_cooldown_sec * eff_cooldown_mult;
+                                        // Lunge forward up to `preferred_range` (min standoff still
+                                        // enforced cleanly by `separate_active_hostiles`).
+                                        let dx = f64::from(player_pos_uu[0])
+                                            - f64::from(actor.feet_pos_uu[0]);
+                                        let dy = f64::from(player_pos_uu[1])
+                                            - f64::from(actor.feet_pos_uu[1]);
+                                        let xy = sqrt_f64(dx * dx + dy * dy);
+                                        if xy.is_finite() && xy > preferred_range && xy > 1e-3 {
+                                            let lunge = (xy - preferred_range).min(180.0);
+                                            let cand = [
+                                                (f64::from(actor.feet_pos_uu[0]) + dx / xy * lunge)
+                                                    as f32,
+                                                (f64::from(actor.feet_pos_uu[1]) + dy / xy * lunge)
+                                                    as f32,
+                                                actor.feet_pos_uu[2],
+                                            ];
+                                            let leash_sq = f64::from(profile.leash_radius_uu)
+                                                * f64::from(profile.leash_radius_uu);
+                                            if dist_sq_f64(cand, actor.home_pos_uu)
+                                                .is_some_and(|ld2| ld2 <= leash_sq)
+                                            {
+                                                actor.feet_pos_uu = cand;
+                                            }
+                                        }
+                                        let slam_mult = if actor.boss_enraged { 1.12 } else { 1.0 };
+                                        hostile_attacks.push(StoryHostileAttack {
+                                            source_id: actor.id.clone(),
+                                            source_name: actor.display_name.clone(),
+                                            origin_uu: [
+                                                actor.feet_pos_uu[0],
+                                                actor.feet_pos_uu[1],
+                                                origin_z,
+                                            ],
+                                            target_uu: [
+                                                player_pos_uu[0],
+                                                player_pos_uu[1],
+                                                player_pos_uu[2] + 64.0,
+                                            ],
+                                            damage: base_attack_damage * slam_mult,
+                                            kind: StoryAttackKind::Melee,
+                                        });
+                                        attack_sfx.push(StoryWorldSfxEvent {
+                                            event_name: BULLYMONG_GROUND_POUND_SFX,
+                                            position_uu: actor.feet_pos_uu,
+                                            gain: 0.90,
+                                            max_distance_uu: 3_000.0,
+                                        });
+                                        boss_cues.push(BossSignatureCue {
+                                            actor_id: actor.id.clone(),
+                                            phase: BossSignaturePhase::KnuckleDraggerLeapSlam,
+                                            cue_tag: "kd_leap_slam",
+                                            origin_uu: actor.feet_pos_uu,
+                                            target_uu: player_pos_uu,
+                                        });
+                                    } else {
+                                        actor.boss_signature_phase =
+                                            BossSignaturePhase::KnuckleDraggerBoulderHurl;
+                                        actor.boss_phase_timer_sec = KD_SIGNATURE_HOLD_SEC;
+                                        actor.boss_signature_cooldown_sec = sig_cd;
+                                        actor.ranged_cooldown_sec =
+                                            if actor.boss_enraged { 3.2 } else { 4.2 };
+                                        actor.throw_anim_timer_sec = KD_SIGNATURE_HOLD_SEC;
+                                        let hurl_mult = if actor.boss_enraged { 0.85 } else { 0.75 };
+                                        hostile_attacks.push(StoryHostileAttack {
+                                            source_id: actor.id.clone(),
+                                            source_name: actor.display_name.clone(),
+                                            origin_uu: [
+                                                actor.feet_pos_uu[0],
+                                                actor.feet_pos_uu[1],
+                                                origin_z,
+                                            ],
+                                            target_uu: [
+                                                player_pos_uu[0],
+                                                player_pos_uu[1],
+                                                player_pos_uu[2] + 64.0,
+                                            ],
+                                            damage: (base_attack_damage * hurl_mult).max(4.0),
+                                            kind: StoryAttackKind::RangedBallistic,
+                                        });
+                                        attack_sfx.push(StoryWorldSfxEvent {
+                                            event_name: BULLYMONG_VOX_THROW_SFX,
+                                            position_uu: actor.feet_pos_uu,
+                                            gain: 0.88,
+                                            max_distance_uu: 2_600.0,
+                                        });
+                                        attack_sfx.push(StoryWorldSfxEvent {
+                                            event_name: BULLYMONG_ROCK_IMPACT_SFX,
+                                            position_uu: player_pos_uu,
+                                            gain: 0.80,
+                                            max_distance_uu: 2_000.0,
+                                        });
+                                        boss_cues.push(BossSignatureCue {
+                                            actor_id: actor.id.clone(),
+                                            phase: BossSignaturePhase::KnuckleDraggerBoulderHurl,
+                                            cue_tag: "kd_boulder_hurl",
+                                            origin_uu: actor.feet_pos_uu,
+                                            target_uu: player_pos_uu,
+                                        });
+                                    }
+                                }
+                            }
+                            BossSignaturePhase::KnuckleDraggerLeapSlam
+                            | BossSignaturePhase::KnuckleDraggerBoulderHurl => {
+                                if actor.boss_phase_timer_sec > 0.0 {
+                                    actor.anim_role = StoryAnimRole::Attack;
+                                    handled_signature_action = true;
+                                } else {
+                                    actor.boss_signature_phase = if actor.boss_enraged {
+                                        BossSignaturePhase::KnuckleDraggerEnragedFrenzy
+                                    } else {
+                                        BossSignaturePhase::Standard
+                                    };
+                                }
+                            }
+                            BossSignaturePhase::Standard
+                            | BossSignaturePhase::KnuckleDraggerEnragedFrenzy => {
+                                if actor.boss_signature_cooldown_sec <= 0.0 && post_dist <= 1_450.0
+                                {
+                                    actor.boss_signature_phase =
+                                        BossSignaturePhase::KnuckleDraggerRoarTelegraph;
+                                    actor.boss_phase_timer_sec = if actor.boss_enraged {
+                                        KD_ENRAGED_ROAR_TELEGRAPH_SEC
+                                    } else {
+                                        KD_ROAR_TELEGRAPH_SEC
+                                    };
+                                    actor.anim_role = StoryAnimRole::Attack;
+                                    handled_signature_action = true;
+                                    attack_sfx.push(StoryWorldSfxEvent {
+                                        event_name: BULLYMONG_VOX_ROAR_SFX,
+                                        position_uu: actor.feet_pos_uu,
+                                        gain: 0.88,
+                                        max_distance_uu: 3_200.0,
+                                    });
+                                    boss_cues.push(BossSignatureCue {
+                                        actor_id: actor.id.clone(),
+                                        phase: BossSignaturePhase::KnuckleDraggerRoarTelegraph,
+                                        cue_tag: "kd_roar_telegraph",
+                                        origin_uu: actor.feet_pos_uu,
+                                        target_uu: player_pos_uu,
+                                    });
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    // Bewm signature flanking cluster-bomb volley (`UNVERIFIED` host stand-in).
+                    if actor.archetype == StoryActorArchetype::BossBewm
+                        && dt > 0.0
+                        && actor.boss_signature_cooldown_sec <= 0.0
+                        && post_dist <= attack_range
+                    {
+                        actor.boss_signature_cooldown_sec = BEWM_CLUSTER_BOMB_COOLDOWN_SEC;
+                        actor.flank_sign = -actor.flank_sign;
+                        actor.anim_role = StoryAnimRole::Attack;
+                        let origin_z =
+                            actor.feet_pos_uu[2] + 0.62 * actor.archetype.capsule_height_uu();
+                        let origin = [actor.feet_pos_uu[0], actor.feet_pos_uu[1], origin_z];
+                        let base_target = [
+                            player_pos_uu[0],
+                            player_pos_uu[1],
+                            player_pos_uu[2] + 64.0,
+                        ];
+                        hostile_attacks.push(StoryHostileAttack {
+                            source_id: actor.id.clone(),
+                            source_name: actor.display_name.clone(),
+                            origin_uu: origin,
+                            target_uu: base_target,
+                            damage: 12.0,
+                            kind: StoryAttackKind::ExplosiveCannon,
+                        });
+                        for spread in [-75.0_f32, 75.0_f32] {
+                            hostile_attacks.push(StoryHostileAttack {
+                                source_id: actor.id.clone(),
+                                source_name: actor.display_name.clone(),
+                                origin_uu: origin,
+                                target_uu: [
+                                    base_target[0],
+                                    base_target[1] + spread,
+                                    base_target[2],
+                                ],
+                                damage: 5.0,
+                                kind: StoryAttackKind::ExplosiveCannon,
+                            });
+                        }
+                        attack_sfx.push(StoryWorldSfxEvent {
+                            event_name: WWISE_SEQ_EP02_BOOM_BOOM_CANNON_FIRE,
+                            position_uu: actor.feet_pos_uu,
+                            gain: 0.72,
+                            max_distance_uu: 3_600.0,
+                        });
+                        boss_cues.push(BossSignatureCue {
+                            actor_id: actor.id.clone(),
+                            phase: BossSignaturePhase::BewmClusterFlanker,
+                            cue_tag: "bewm_cluster_bomb",
+                            origin_uu: actor.feet_pos_uu,
+                            target_uu: player_pos_uu,
+                        });
+                    }
+
+                    if !handled_signature_action && post_dist <= attack_range {
                         actor.anim_role = StoryAnimRole::Attack;
                         if dt > 0.0 && actor.attack_cooldown_sec <= 0.0 {
-                            actor.attack_cooldown_sec = profile.attack_cooldown_sec;
+                            actor.attack_cooldown_sec =
+                                profile.attack_cooldown_sec * eff_cooldown_mult;
                             let is_close_melee = post_dist <= f64::from(ENEMY_MELEE_RANGE_UU);
-                            let (attack_kind, dmg) = if actor.archetype == StoryActorArchetype::BossCaptainFlynt
+                            let (attack_kind, dmg) = if let Some(override_kind) =
+                                attack_kind_override
+                            {
+                                (override_kind, base_attack_damage)
+                            } else if actor.archetype == StoryActorArchetype::BossCaptainFlynt
                                 && !is_close_melee
                             {
                                 (StoryAttackKind::IncendiaryFlame, base_attack_damage)
@@ -10241,12 +11273,14 @@ impl EarlyCampaignController {
                                 _ => {}
                             }
                         }
-                    } else if matches!(
-                        actor.archetype,
-                        StoryActorArchetype::BullymongMonglet
-                            | StoryActorArchetype::BullymongAdult
-                            | StoryActorArchetype::BossKnuckleDragger
-                    ) && post_dist >= 340.0
+                    } else if !handled_signature_action
+                        && matches!(
+                            actor.archetype,
+                            StoryActorArchetype::BullymongMonglet
+                                | StoryActorArchetype::BullymongAdult
+                                | StoryActorArchetype::BossKnuckleDragger
+                        )
+                        && post_dist >= 340.0
                         && post_dist <= 1_450.0
                         && dt > 0.0
                         && actor.ranged_cooldown_sec <= 0.0
@@ -10279,11 +11313,11 @@ impl EarlyCampaignController {
                             gain: 0.78,
                             max_distance_uu: 1_800.0,
                         });
-                    } else if actor.throw_anim_timer_sec > 0.0 {
+                    } else if !handled_signature_action && actor.throw_anim_timer_sec > 0.0 {
                         actor.anim_role = StoryAnimRole::Attack;
-                    } else if chased {
+                    } else if !handled_signature_action && chased {
                         actor.anim_role = StoryAnimRole::Move;
-                    } else {
+                    } else if !handled_signature_action {
                         actor.anim_role = StoryAnimRole::Idle;
                     }
                 } else {
@@ -10586,6 +11620,16 @@ impl EarlyCampaignController {
         }
 
         self.pending_world_sfx.extend(attack_sfx);
+        self.pending_boss_cues.extend(boss_cues);
+        if flynt_entered_flame_phase {
+            self.queue_dialog_with_event(
+                "Captain Flynt",
+                "Echo-Flynt",
+                "[UNVERIFIED] Captain Flynt ignites the deck valves and cloaks himself in flame.",
+                DialogDelivery { is_echo: true, priority: 96, duration_sec: 3.2 },
+                Some(VO_EP2_FLYNT_FLAME_TAUNT),
+            );
+        }
         if let Some(pos) = emit_rummage_pos
             && dt > 0.0
         {
@@ -10669,9 +11713,7 @@ impl EarlyCampaignController {
             Some("reiss_power_core".to_string()),
         )
         .with_prompt("[E] Pick Up Power Core");
-        if self.save.has_story_flag(FLAG_POWER_CORE_RECOVERED)
-            || self.save.has_story_flag(FLAG_SANCTUARY_POWER_CORE_INSTALLED)
-        {
+        if self.has_chapter3_power_core_collected() {
             core.state = StoryInteractableState::Collected;
         }
         self.interactables.push(core);
@@ -10846,23 +11888,32 @@ impl EarlyCampaignController {
                         });
                 } else if id.eq_ignore_ascii_case(INTERACTABLE_REISS_POWER_CORE) {
                     self.complete_single_objective(MISSION_ROAD_TO_SANCTUARY, "recover_power_core");
+                    self.save.mark_story_flag(FLAG_POWER_CORE_COLLECTED);
                     self.save.mark_story_flag(FLAG_POWER_CORE_RECOVERED);
-                    self.save.mark_story_flag(FLAG_SANCTUARY_POWER_CORE_INSTALLED);
-                    self.save.mark_story_flag(FLAG_ICE_SANCTUARY_GATE_UNLOCKED);
-                    self.save.complete_mission(MISSION_ROAD_TO_SANCTUARY);
-                    self.save.unlock_fast_travel("Station_ThreeHornsDivide");
-                    xp_reward = 450;
-                    cash_reward = 240;
+                    xp_reward = 120;
+                    if let Some(core_pos) = self
+                        .interactables
+                        .get_by_id(INTERACTABLE_REISS_POWER_CORE)
+                        .map(|it| it.position_uu)
+                    {
+                        self.pending_world_sfx.push(StoryWorldSfxEvent {
+                            event_name: POWER_SWITCH_CONFIRM_SFX,
+                            position_uu: core_pos,
+                            gain: 0.84,
+                            max_distance_uu: 1_500.0,
+                        });
+                    }
                     self.trigger_mission_fanfare(
-                        MissionFanfareKind::Completed,
+                        MissionFanfareKind::ObjectiveComplete,
                         "THE ROAD TO SANCTUARY",
-                        Some("Travel to Sanctuary"),
+                        Some("Install Power Core at Sanctuary Gate"),
                     );
-                    self.queue_dialog_and_echo(
-                        "Scooter",
-                        "Echo-Scooter",
-                        "[UNVERIFIED] Scooter confirms the Power Core is online and Sanctuary's gate is ready.",
+                    self.queue_dialog_with_event(
+                        "Corporal Reiss",
+                        "Echo-Generic",
+                        "[UNVERIFIED] Corporal Reiss urges the Vault Hunter to bring the Power Core to Sanctuary's outer gate.",
                         DialogDelivery { is_echo: true, priority: 92, duration_sec: 3.5 },
+                        Some(VO_EP3_POWER_CORE_PICKUP),
                     );
                     self.pending_kismet_signals
                         .push(StoryKismetSignal::InteractableActivated {
@@ -10887,6 +11938,8 @@ impl EarlyCampaignController {
                 ..
             } => {
                 let mut unlocked_door_tags = Vec::new();
+                let mut xp_reward = 40u32;
+                let mut cash_reward = 0u32;
                 if let Some(tag) = target_door_tag {
                     unlocked_door_tags.push(tag);
                 }
@@ -11003,6 +12056,65 @@ impl EarlyCampaignController {
                         self.pending_kismet_signals.push(StoryKismetSignal::RemoteEvent(
                             "flynt_elevator_activated".to_string(),
                         ));
+                    } else if id.eq_ignore_ascii_case(INTERACTABLE_SANCTUARY_POWER_SOCKET) {
+                        self.complete_single_objective(
+                            MISSION_ROAD_TO_SANCTUARY,
+                            "install_power_core",
+                        );
+                        self.save.mark_story_flag(FLAG_POWER_CORE_COLLECTED);
+                        self.save.mark_story_flag(FLAG_POWER_CORE_RECOVERED);
+                        self.save.mark_story_flag(FLAG_SANCTUARY_GATE_POWERED);
+                        self.save.mark_story_flag(FLAG_SANCTUARY_POWER_CORE_INSTALLED);
+                        self.save.mark_story_flag(FLAG_ICE_SANCTUARY_GATE_UNLOCKED);
+                        self.save.complete_mission(MISSION_ROAD_TO_SANCTUARY);
+                        self.save.unlock_fast_travel("Station_ThreeHornsDivide");
+                        doors.unlock_by_tag(DOOR_TAG_SANCTUARY_OUTER_GATE);
+                        let _ = doors.set_open_by_tag(DOOR_TAG_SANCTUARY_OUTER_GATE, true);
+                        if !unlocked_door_tags
+                            .iter()
+                            .any(|t| t.eq_ignore_ascii_case(DOOR_TAG_SANCTUARY_OUTER_GATE))
+                        {
+                            unlocked_door_tags.push(DOOR_TAG_SANCTUARY_OUTER_GATE.to_string());
+                        }
+                        if let Some(socket_pos) = self
+                            .interactables
+                            .get_by_id(INTERACTABLE_SANCTUARY_POWER_SOCKET)
+                            .map(|it| it.position_uu)
+                        {
+                            self.pending_world_sfx.push(StoryWorldSfxEvent {
+                                event_name: POWER_SWITCH_CONFIRM_SFX,
+                                position_uu: socket_pos,
+                                gain: 0.88,
+                                max_distance_uu: 2_000.0,
+                            });
+                            self.pending_world_sfx.push(StoryWorldSfxEvent {
+                                event_name: METAL_GATE_OPEN_SFX,
+                                position_uu: socket_pos,
+                                gain: 0.90,
+                                max_distance_uu: 4_500.0,
+                            });
+                        }
+                        xp_reward = 450;
+                        cash_reward = 240;
+                        self.trigger_mission_fanfare(
+                            MissionFanfareKind::Completed,
+                            "THE ROAD TO SANCTUARY",
+                            Some("Travel to Sanctuary"),
+                        );
+                        self.queue_dialog_with_event(
+                            "Roland",
+                            "Echo-Roland",
+                            "[UNVERIFIED] Roland confirms Sanctuary's power core is online and opens the outer gate.",
+                            DialogDelivery { is_echo: true, priority: 94, duration_sec: 4.0 },
+                            Some(VO_EP3_SANCTUARY_GATE_POWERED),
+                        );
+                        self.pending_kismet_signals
+                            .push(StoryKismetSignal::InteractableActivated {
+                                tag: INTERACTABLE_SANCTUARY_POWER_SOCKET.to_string(),
+                            });
+                        self.pending_kismet_signals.push(StoryKismetSignal::RemoteEvent(
+                            "sanctuary_outer_gate_open".to_string(),
+                        ));
                     }
                     EarlyCampaignInteractKind::FlippedPowerSwitch
                 };
@@ -11012,8 +12124,8 @@ impl EarlyCampaignController {
                     kind,
                     grant_starter_pistol: false,
                     grant_starter_shield: false,
-                    xp_reward: 40,
-                    cash_reward: 0,
+                    xp_reward,
+                    cash_reward,
                     unlocked_door_tags,
                     level_travel: None,
                 }
@@ -11135,11 +12247,12 @@ impl EarlyCampaignController {
                         "CLEANING UP THE BERG",
                         Some("Speak with Sir Hammerlock for next assignment"),
                     );
-                    self.queue_dialog_and_echo(
+                    self.queue_dialog_with_event(
                         "Sir Hammerlock",
                         "Echo-SirHammerlock",
                         "[UNVERIFIED] Sir Hammerlock rewards the Vault Hunter with a shield for clearing Liar's Berg.",
                         DialogDelivery { is_echo: true, priority: 88, duration_sec: 3.0 },
+                        Some(VO_EP2_HAMMERLOCK_EYE_REPAIR),
                     );
                 } else if berg_status == MissionSaveStatus::Completed
                     && minion_status == MissionSaveStatus::NotStarted
@@ -11151,60 +12264,94 @@ impl EarlyCampaignController {
                         "BEST MINION EVER",
                         Some("Destroy the electric fence fuse box"),
                     );
-                    self.queue_dialog_and_echo(
+                    self.queue_dialog_with_event(
                         "Sir Hammerlock",
                         "Echo-SirHammerlock",
                         "[UNVERIFIED] Sir Hammerlock outlines the route past Boom, Bewm, and Captain Flynt.",
                         DialogDelivery { is_echo: true, priority: 88, duration_sec: 3.5 },
+                        Some(VO_EP2_HAMMERLOCK_BEST_MINION),
                     );
                 } else if self.trigger_hammerlock_eye_repair(hl_pos) {
-                    self.queue_dialog_and_echo(
+                    self.queue_dialog_with_event(
                         "Sir Hammerlock",
                         "Echo-SirHammerlock",
                         "[UNVERIFIED] Sir Hammerlock repairs Claptrap's optics and asks the Vault Hunter to clear Flynt's bandits from Liar's Berg.",
                         DialogDelivery { is_echo: false, priority: 86, duration_sec: 3.5 },
+                        Some(VO_EP2_HAMMERLOCK_GREETING),
                     );
                 } else {
-                    self.queue_dialog_and_echo(
+                    self.queue_dialog_with_event(
                         "Sir Hammerlock",
                         "Echo-SirHammerlock",
                         "[UNVERIFIED] Sir Hammerlock monitors Liar's Berg from his outpost.",
                         DialogDelivery { is_echo: true, priority: 60, duration_sec: 2.5 },
+                        Some(VO_SANCTUARY_HAMMERLOCK_GREET),
+                    );
+                }
+            }
+            (MapMode::Chapter3ThreeHornsDivide, "corporal_reiss") => {
+                if !self.save.has_story_flag(FLAG_REISS_BANDITS_DEFEATED) {
+                    self.queue_dialog_with_event(
+                        "Corporal Reiss",
+                        "Echo-Generic",
+                        "[UNVERIFIED] Corporal Reiss calls for help against the raiding bandits.",
+                        DialogDelivery { is_echo: false, priority: 88, duration_sec: 3.0 },
+                        Some(VO_EP3_REISS_DISTRESS),
+                    );
+                } else if !self.has_chapter3_power_core_collected() {
+                    self.queue_dialog_with_event(
+                        "Corporal Reiss",
+                        "Echo-Generic",
+                        "[UNVERIFIED] Corporal Reiss asks the Vault Hunter to pick up the Sanctuary Power Core.",
+                        DialogDelivery { is_echo: false, priority: 88, duration_sec: 3.0 },
+                        Some(VO_EP3_REISS_BANDITS_CLEARED),
+                    );
+                } else {
+                    self.queue_dialog_with_event(
+                        "Corporal Reiss",
+                        "Echo-Generic",
+                        "[UNVERIFIED] Corporal Reiss urges the Vault Hunter to install the Power Core at Sanctuary's gate.",
+                        DialogDelivery { is_echo: false, priority: 86, duration_sec: 3.0 },
+                        Some(VO_EP3_POWER_CORE_PICKUP),
                     );
                 }
             }
             (MapMode::SanctuaryHub, "marcus") => {
-                self.queue_dialog_and_echo(
+                self.queue_dialog_with_event(
                     "Marcus",
                     "Echo-Generic",
                     "[UNVERIFIED] Marcus welcomes the Vault Hunter to his Sanctuary munitions counter.",
                     DialogDelivery { is_echo: false, priority: 65, duration_sec: 2.5 },
+                    Some(VO_SANCTUARY_MARCUS_GREET),
                 );
             }
             (MapMode::SanctuaryHub, "scooter") => {
-                self.queue_dialog_and_echo(
+                self.queue_dialog_with_event(
                     "Scooter",
                     "Echo-Scooter",
                     "[UNVERIFIED] Scooter greets the Vault Hunter from his Sanctuary garage.",
                     DialogDelivery { is_echo: false, priority: 65, duration_sec: 2.5 },
+                    Some(VO_SANCTUARY_SCOOTER_GREET),
                 );
             }
             (MapMode::SanctuaryHub, "sir_hammerlock") => {
-                self.queue_dialog_and_echo(
+                self.queue_dialog_with_event(
                     "Sir Hammerlock",
                     "Echo-SirHammerlock",
                     "[UNVERIFIED] Sir Hammerlock greets the Vault Hunter in Sanctuary.",
                     DialogDelivery { is_echo: false, priority: 65, duration_sec: 2.5 },
+                    Some(VO_SANCTUARY_HAMMERLOCK_GREET),
                 );
             }
             (_, "claptrap") => {
                 self.actors[actor_idx].wave_timer_sec = 1.4;
                 self.actors[actor_idx].talk_timer_sec = 3.0;
-                self.queue_dialog_and_echo(
+                self.queue_dialog_with_event(
                     "Claptrap",
                     "Echo-Claptrap",
                     "[UNVERIFIED] Claptrap waves enthusiastically at the Vault Hunter.",
                     DialogDelivery { is_echo: false, priority: 90, duration_sec: 2.8 },
+                    Some(VO_SANCTUARY_CLAPTRAP_GREET),
                 );
             }
             _ => {}
@@ -11412,11 +12559,12 @@ impl EarlyCampaignController {
                     "BEST MINION EVER",
                     Some("Board ship to Three Horns Divide"),
                 );
-                self.queue_dialog_and_echo(
+                self.queue_dialog_with_event(
                     "Claptrap",
                     "Echo-Claptrap",
                     "[UNVERIFIED] Captain Flynt is defeated; Claptrap readies the ship for Three Horns Divide.",
                     DialogDelivery { is_echo: true, priority: 92, duration_sec: 3.5 },
+                    Some(VO_EP2_FLYNT_DEFEAT),
                 );
                 self.pending_kismet_signals
                     .push(StoryKismetSignal::EnemyDefeated {
@@ -11460,12 +12608,29 @@ impl EarlyCampaignController {
                     .any(|a| a.encounter_tag == Some("reiss_bandit_wave") && a.alive);
                 if !remaining {
                     self.ensure_reiss_power_core_spawned(pos);
+                    self.complete_single_objective(
+                        MISSION_ROAD_TO_SANCTUARY,
+                        "rescue_corporal_reiss",
+                    );
                     if self.save.mark_story_flag(FLAG_REISS_BANDITS_DEFEATED) {
-                        self.queue_dialog_and_echo(
+                        self.trigger_mission_fanfare(
+                            MissionFanfareKind::ObjectiveComplete,
+                            "THE ROAD TO SANCTUARY",
+                            Some("Recover Sanctuary Power Core"),
+                        );
+                        self.queue_dialog_with_event(
+                            "Corporal Reiss",
+                            "Echo-Generic",
+                            "[UNVERIFIED] Corporal Reiss hands over the Sanctuary Power Core after the bandit ambush is cleared.",
+                            DialogDelivery { is_echo: true, priority: 90, duration_sec: 3.2 },
+                            Some(VO_EP3_REISS_BANDITS_CLEARED),
+                        );
+                        self.queue_dialog_with_event(
                             "Scooter",
                             "Echo-Scooter",
                             "[UNVERIFIED] Bandits cleared; grab the Power Core and head for Sanctuary.",
                             DialogDelivery { is_echo: true, priority: 88, duration_sec: 3.0 },
+                            Some(VO_EP3_REISS_BANDITS_CLEARED_SCOOTER),
                         );
                     }
                 }
@@ -11496,6 +12661,13 @@ impl EarlyCampaignController {
                 MissionFanfareKind::ObjectiveComplete,
                 "THE ROAD TO SANCTUARY",
                 Some("Activate Catch-A-Ride station"),
+            );
+            self.queue_dialog_with_event(
+                "Scooter",
+                "Echo-Scooter",
+                "[UNVERIFIED] Scooter confirms the Catch-A-Ride station is online in Three Horns Divide.",
+                DialogDelivery { is_echo: true, priority: 84, duration_sec: 3.0 },
+                Some(VO_EP3_CATCH_A_RIDE_ONLINE),
             );
             self.pending_kismet_signals
                 .push(StoryKismetSignal::MissionObjectiveCompleted {
@@ -11541,6 +12713,12 @@ impl EarlyCampaignController {
             if self.mode == MapMode::Chapter1Glacial
                 && !self.pistol_cabinet_unlocked
                 && item.id.eq_ignore_ascii_case(INTERACTABLE_PISTOL_CABINET)
+            {
+                continue;
+            }
+            if self.mode == MapMode::Chapter3ThreeHornsDivide
+                && !self.has_chapter3_power_core_collected()
+                && item.id.eq_ignore_ascii_case(INTERACTABLE_SANCTUARY_POWER_SOCKET)
             {
                 continue;
             }
@@ -11638,6 +12816,9 @@ impl EarlyCampaignController {
             }
             (MapMode::Chapter2SouthernShelf, "claptrap") => {
                 Some("[E] Talk to Claptrap".to_string())
+            }
+            (MapMode::Chapter3ThreeHornsDivide, "corporal_reiss") => {
+                Some("[E] Talk to Corporal Reiss".to_string())
             }
             (MapMode::SanctuaryHub, _) => Some(format!("[E] Talk to {}", actor.display_name)),
             _ => None,
@@ -11907,6 +13088,7 @@ impl EarlyCampaignController {
             MapMode::Chapter3ThreeHornsDivide => {
                 if self.save.mission_status(MISSION_ROAD_TO_SANCTUARY)
                     == MissionSaveStatus::Completed
+                    || self.is_chapter3_gate_powered()
                 {
                     return self.portal_position_for_destination("Sanctuary_P");
                 }
@@ -11921,10 +13103,17 @@ impl EarlyCampaignController {
                         .actors
                         .iter()
                         .find(|a| a.encounter_tag == Some("reiss_bandit_wave") && a.alive)
-                        .map(|a| a.feet_pos_uu);
+                        .map(|a| a.feet_pos_uu)
+                        .or_else(|| self.actor_position("corporal_reiss"));
+                }
+                if !self.has_chapter3_power_core_collected() {
+                    return self
+                        .interactables
+                        .get_by_id(INTERACTABLE_REISS_POWER_CORE)
+                        .map(|it| it.position_uu);
                 }
                 self.interactables
-                    .get_by_id(INTERACTABLE_REISS_POWER_CORE)
+                    .get_by_id(INTERACTABLE_SANCTUARY_POWER_SOCKET)
                     .map(|it| it.position_uu)
                     .or_else(|| self.portal_position_for_destination("Sanctuary_P"))
             }
@@ -12032,16 +13221,17 @@ impl EarlyCampaignController {
                 ))
             }
             MapMode::Chapter3ThreeHornsDivide => {
-                let done = self.save.mission_status(MISSION_ROAD_TO_SANCTUARY)
-                    == MissionSaveStatus::Completed;
+                let done = self.is_chapter3_gate_powered();
                 let active_line = if done {
                     "Enter Sanctuary"
                 } else if !self.save.has_story_flag(FLAG_CATCH_A_RIDE_ACTIVATED) {
                     "Activate Catch-A-Ride station"
-                } else if !self.save.has_story_flag(FLAG_POWER_CORE_RECOVERED) {
-                    "Recover Power Core from bandits"
+                } else if !self.save.has_story_flag(FLAG_REISS_BANDITS_DEFEATED) {
+                    "Rescue Corporal Reiss from bandits"
+                } else if !self.has_chapter3_power_core_collected() {
+                    "Recover Sanctuary Power Core"
                 } else {
-                    "Enter Sanctuary"
+                    "Install Power Core at Sanctuary Gate"
                 };
                 Some(MissionTrackerState::new(
                     "THE ROAD TO SANCTUARY",
@@ -12552,14 +13742,26 @@ fn init_chapter3_three_horns(
     }
 
     let catch_a_ride_done = save.has_story_flag(FLAG_CATCH_A_RIDE_ACTIVATED);
-    let bandits_done = save.has_story_flag(FLAG_REISS_BANDITS_DEFEATED);
-    let core_done = save.has_story_flag(FLAG_POWER_CORE_RECOVERED)
+    let gate_powered = save.has_story_flag(FLAG_SANCTUARY_GATE_POWERED)
         || save.has_story_flag(FLAG_SANCTUARY_POWER_CORE_INSTALLED)
+        || save.has_story_flag(FLAG_ICE_SANCTUARY_GATE_UNLOCKED)
         || save.mission_status(MISSION_ROAD_TO_SANCTUARY) == MissionSaveStatus::Completed;
-    if core_done {
+    let core_collected = gate_powered
+        || save.has_story_flag(FLAG_POWER_CORE_COLLECTED)
+        || save.has_story_flag(FLAG_POWER_CORE_RECOVERED);
+    let bandits_done = core_collected || save.has_story_flag(FLAG_REISS_BANDITS_DEFEATED);
+    if bandits_done {
+        save.mark_story_flag(FLAG_REISS_BANDITS_DEFEATED);
+    }
+    if core_collected {
+        save.mark_story_flag(FLAG_POWER_CORE_COLLECTED);
         save.mark_story_flag(FLAG_POWER_CORE_RECOVERED);
+    }
+    if gate_powered {
+        save.mark_story_flag(FLAG_SANCTUARY_GATE_POWERED);
         save.mark_story_flag(FLAG_SANCTUARY_POWER_CORE_INSTALLED);
         save.mark_story_flag(FLAG_ICE_SANCTUARY_GATE_UNLOCKED);
+        save.complete_mission(MISSION_ROAD_TO_SANCTUARY);
     }
 
     // Three Horns Catch-A-Ride station (`PowerSwitch` interactable).
@@ -12574,6 +13776,21 @@ fn init_chapter3_three_horns(
         catch_a_ride.state = StoryInteractableState::Activated;
     }
     interactables.push(catch_a_ride);
+
+    // Sanctuary Outer Gate Power Core socket (`PowerSwitch` driving `DOOR_TAG_SANCTUARY_OUTER_GATE`;
+    // gated in `pick_best_interact_candidate` until `FLAG_POWER_CORE_COLLECTED`; `UNVERIFIED`).
+    let mut power_socket = StoryInteractable::power_switch(
+        INTERACTABLE_SANCTUARY_POWER_SOCKET,
+        "Sanctuary Gate Power Socket",
+        anchor_yaw(origin, spawn_yaw_rad, [2390.0, -140.0, 50.0]),
+        Some(DOOR_TAG_SANCTUARY_OUTER_GATE.to_string()),
+    )
+    .with_prompt("[E] Install Sanctuary Power Core")
+    .with_auto_open_door(true);
+    if gate_powered {
+        power_socket.state = StoryInteractableState::Activated;
+    }
+    interactables.push(power_socket);
 
     // Wildlife Skag Pups in Three Horns Divide.
     actors.push(ManagedStoryActor::hostile(
@@ -12599,8 +13816,19 @@ fn init_chapter3_three_horns(
         true,
     ));
 
-    // Reiss ambush Bandits (`BanditPsycho` + `BanditMarauder`).
+    // Corporal Reiss friendly Crimson Raider NPC at the ambush camp (`UNVERIFIED` stand-in).
     let camp_pos = anchor_yaw(origin, spawn_yaw_rad, [1650.0, 0.0, 0.0]);
+    let mut reiss = ManagedStoryActor::friendly(
+        "corporal_reiss",
+        StoryActorArchetype::ResistanceFighter,
+        anchor_yaw(origin, spawn_yaw_rad, [1710.0, 55.0, 0.0]),
+        face_player_yaw,
+        7u32,
+    );
+    reiss.display_name = "Corporal Reiss".to_string();
+    actors.push(reiss);
+
+    // Reiss ambush Bandits (`BanditPsycho` + `BanditMarauder`).
     actors.push(ManagedStoryActor::hostile(
         "reiss_bandit_psycho",
         StoryActorArchetype::BanditPsycho,
@@ -12625,7 +13853,7 @@ fn init_chapter3_three_horns(
     ));
 
     // Reiss Power Core pickup (available once bandits are defeated or already collected).
-    if bandits_done || core_done {
+    if bandits_done || core_collected {
         let mut core = StoryInteractable::story_pickup(
             INTERACTABLE_REISS_POWER_CORE,
             "Power Core",
@@ -12633,7 +13861,7 @@ fn init_chapter3_three_horns(
             Some("reiss_power_core".to_string()),
         )
         .with_prompt("[E] Pick Up Power Core");
-        if core_done {
+        if core_collected {
             core.state = StoryInteractableState::Collected;
         }
         interactables.push(core);
@@ -12772,7 +14000,7 @@ fn build_spawn_anchored_portals(
                 true,
                 Some(FLAG_SANCTUARY_POWER_CORE_INSTALLED.to_string()),
             )
-            .with_locked_hint("Recover Power Core"),
+            .with_locked_hint("Install Sanctuary Power Core"),
         ],
         MapMode::SanctuaryHub => vec![LevelTravelPortal::new(
             "SanctuaryToIce",
@@ -13413,6 +14641,23 @@ fn is_one_shot_ep1_opening_vo(event_name: &str) -> bool {
             | VO_EP1_ADDED_SECURITY
             | VO_EP1_EYE_RIP_ECHO
             | VO_EP1_EYE_RIP_BLIND
+            | VO_EP2_LIARS_BERG_ARRIVAL
+            | VO_EP2_HAMMERLOCK_GREETING
+            | VO_EP2_HAMMERLOCK_EYE_REPAIR
+            | VO_EP2_HAMMERLOCK_BEST_MINION
+            | VO_EP2_BOOM_BEWM_ENCOUNTER
+            | VO_EP2_BOOM_BEWM_TAUNT
+            | VO_EP2_FLYNT_TAUNT
+            | VO_EP2_FLYNT_FLAME_TAUNT
+            | VO_EP2_FLYNT_DEFEAT
+            | VO_EP3_ARRIVAL_SCOOTER
+            | VO_EP3_CATCH_A_RIDE_ONLINE
+            | VO_EP3_REISS_DISTRESS
+            | VO_EP3_REISS_BANDITS_CLEARED
+            | VO_EP3_REISS_BANDITS_CLEARED_SCOOTER
+            | VO_EP3_POWER_CORE_PICKUP
+            | VO_EP3_SANCTUARY_GATE_POWERED
+            | VO_SANCTUARY_FIRST_ARRIVAL
     )
 }
 
@@ -14098,7 +15343,33 @@ mod tests {
         let _ = ch3
             .interact([core_pos[0] - 30.0, core_pos[1], core_pos[2]], [1.0, 0.0, 0.0], &mut ch3_doors)
             .expect("pick up power core");
+        assert!(ch3.save_state().has_story_flag(FLAG_POWER_CORE_COLLECTED));
         assert!(ch3.save_state().has_story_flag(FLAG_POWER_CORE_RECOVERED));
+        assert!(
+            !ch3.save_state().has_story_flag(FLAG_SANCTUARY_GATE_POWERED),
+            "Sanctuary outer gate must stay unpowered until Power Core is installed into the socket"
+        );
+        assert!(
+            !ch3.save_state().has_story_flag(FLAG_SANCTUARY_POWER_CORE_INSTALLED),
+            "Sanctuary portal must stay locked until Power Core is installed into the socket"
+        );
+
+        // Objective 3: install Power Core into Sanctuary Outer Gate power socket.
+        let socket_pos = ch3
+            .interactables()
+            .get_by_id(INTERACTABLE_SANCTUARY_POWER_SOCKET)
+            .expect("sanctuary_power_socket present")
+            .position_uu;
+        let install_out = ch3
+            .interact(
+                [socket_pos[0] - 30.0, socket_pos[1], socket_pos[2]],
+                [1.0, 0.0, 0.0],
+                &mut ch3_doors,
+            )
+            .expect("install Sanctuary Power Core");
+        assert_eq!(install_out.kind, EarlyCampaignInteractKind::FlippedPowerSwitch);
+        assert!(ch3.save_state().has_story_flag(FLAG_SANCTUARY_GATE_POWERED));
+        assert!(ch3.save_state().has_story_flag(FLAG_SANCTUARY_POWER_CORE_INSTALLED));
         assert!(ch3.save_state().has_story_flag(FLAG_ICE_SANCTUARY_GATE_UNLOCKED));
         assert_eq!(
             ch3.save_state().mission_status(MISSION_ROAD_TO_SANCTUARY),
@@ -14477,7 +15748,7 @@ mod tests {
             .expect("locked builtin portal");
         assert_eq!(locked.kind, EarlyCampaignInteractKind::PortalLocked);
 
-        // Clear bandits & pick up power core -> unlocks built-in `ice_to_sanctuary` portal!
+        // Clear bandits & pick up power core -> portal MUST still stay locked until socket install!
         for actor in f1.actors.iter().filter(|a| a.id.starts_with("reiss_bandit_")) {
             let _ = ch3.apply_weapon_damage_at(actor.feet_pos_uu, 80.0, 400.0, &mut doors);
         }
@@ -14487,6 +15758,22 @@ mod tests {
             .expect("power core")
             .position_uu;
         let _ = ch3.interact(core_pos, [1.0, 0.0, 0.0], &mut doors);
+        assert!(ch3.save_state().has_story_flag(FLAG_POWER_CORE_COLLECTED));
+        let still_locked = ch3
+            .interact(sanc_portal_pos, [1.0, 0.0, 0.0], &mut doors)
+            .expect("portal stays locked before socket install");
+        assert_eq!(still_locked.kind, EarlyCampaignInteractKind::PortalLocked);
+
+        // Install Power Core into Sanctuary Gate socket -> unlocks built-in `ice_to_sanctuary` portal!
+        let socket_pos = ch3
+            .interactables()
+            .get_by_id(INTERACTABLE_SANCTUARY_POWER_SOCKET)
+            .expect("power socket")
+            .position_uu;
+        let _ = ch3
+            .interact(socket_pos, [1.0, 0.0, 0.0], &mut doors)
+            .expect("install power core into socket");
+        assert!(ch3.save_state().has_story_flag(FLAG_SANCTUARY_GATE_POWERED));
 
         let unlocked = ch3
             .interact(sanc_portal_pos, [1.0, 0.0, 0.0], &mut doors)
@@ -14631,8 +15918,24 @@ mod tests {
         );
         assert!(ch2_partial.save_state().has_story_flag(FLAG_CAPTAIN_FLYNT_DEFEATED));
 
+        let mut partial_ch3_collected = CampaignSaveState::default();
+        partial_ch3_collected.mark_story_flag(FLAG_POWER_CORE_COLLECTED);
+        let ch3_collected = EarlyCampaignController::for_map(
+            "Ice_P",
+            [0.0, 0.0, 0.0],
+            partial_ch3_collected,
+            LevelTravelPortalSet::for_map_builtin("Ice_P"),
+        );
+        assert!(ch3_collected.save_state().has_story_flag(FLAG_POWER_CORE_RECOVERED));
+        assert!(
+            !ch3_collected
+                .save_state()
+                .has_story_flag(FLAG_SANCTUARY_POWER_CORE_INSTALLED),
+            "collecting Power Core alone must not prematurely install it at Sanctuary gate"
+        );
+
         let mut partial_ch3 = CampaignSaveState::default();
-        partial_ch3.mark_story_flag(FLAG_POWER_CORE_RECOVERED);
+        partial_ch3.mark_story_flag(FLAG_SANCTUARY_GATE_POWERED);
         let ch3_partial = EarlyCampaignController::for_map(
             "Ice_P",
             [0.0, 0.0, 0.0],
@@ -14643,6 +15946,11 @@ mod tests {
             ch3_partial
                 .save_state()
                 .has_story_flag(FLAG_SANCTUARY_POWER_CORE_INSTALLED)
+        );
+        assert!(
+            ch3_partial
+                .save_state()
+                .has_story_flag(FLAG_POWER_CORE_COLLECTED)
         );
 
         // 5. export_carryover sanitizes NaN / Inf / negative vitals cleanly.
@@ -21123,6 +22431,877 @@ mod tests {
                 .as_ref()
                 .map(|t| t.destination_map.as_str()),
             Some("SouthernShelf_P")
+        );
+    }
+
+    #[test]
+    fn wb9_knuckle_dragger_enraged_below_50_pct_and_roar_leap_boulder_cycle() {
+        let origin = [0.0f32, 0.0, 0.0];
+        let mut save = CampaignSaveState::new_game_opening();
+        save.mark_story_flag(FLAG_HUD_BOOTED);
+        save.mark_story_flag(FLAG_EYE_RIP_COMPLETED);
+        save.mark_story_flag(FLAG_GOT_FIRST_GUN);
+        save.mark_story_flag(FLAG_GLACIAL_GATE_UNLOCKED);
+        save.record_boss_intro_shown(BOSS_ID_KNUCKLE_DRAGGER);
+
+        let mut doors = DoorsState::empty();
+        let mut ctrl = EarlyCampaignController::for_map(
+            "Glacial_P",
+            origin,
+            save,
+            LevelTravelPortalSet::empty(),
+        );
+
+        assert!(ctrl.actor_position("knuckle_dragger").is_some(), "KD spawned");
+        assert_eq!(
+            ctrl.boss_signature_phase("knuckle_dragger"),
+            Some(BossSignaturePhase::Standard)
+        );
+        assert!(!ctrl.is_boss_enraged("knuckle_dragger"));
+
+        // 1. Mid-range engagement (kite ~1000 uu away): triggers roar telegraph -> parabolic boulder hurl!
+        let mut saw_roar = false;
+        let mut saw_boulder = false;
+        let mut saw_roar_sfx = false;
+        let mut saw_throw_sfx = false;
+        for _ in 0..80 {
+            let kd_live = ctrl.actor_position("knuckle_dragger").unwrap();
+            let mid_player = [kd_live[0] - 1_000.0, kd_live[1], kd_live[2]];
+            let f = ctrl.step(0.1, mid_player, 0.0, &mut doors);
+            for cue in &f.boss_signature_cues {
+                if cue.actor_id == "knuckle_dragger" && cue.cue_tag == "kd_roar_telegraph" {
+                    saw_roar = true;
+                }
+                if cue.actor_id == "knuckle_dragger" && cue.cue_tag == "kd_boulder_hurl" {
+                    saw_boulder = true;
+                }
+            }
+            for sfx in &f.world_sfx_events {
+                if sfx.event_name == BULLYMONG_VOX_ROAR_SFX {
+                    saw_roar_sfx = true;
+                }
+                if sfx.event_name == BULLYMONG_VOX_THROW_SFX {
+                    saw_throw_sfx = true;
+                }
+            }
+            if saw_roar && saw_boulder {
+                break;
+            }
+        }
+        assert!(saw_roar && saw_roar_sfx, "Knuckle Dragger must emit roar telegraph + roar SFX");
+        assert!(
+            saw_boulder && saw_throw_sfx,
+            "Knuckle Dragger at mid-range must resolve roar telegraph into parabolic boulder hurl"
+        );
+
+        // 2. Drop Knuckle Dragger below 50% HP -> enters subtle enraged frenzy below 50% HP.
+        let kd_cur = ctrl.actor_position("knuckle_dragger").unwrap();
+        let kd_max_hp = ctrl
+            .actors
+            .iter()
+            .find(|a| a.id == "knuckle_dragger")
+            .unwrap()
+            .max_health;
+        let dmg_out = ctrl.apply_weapon_damage_to_actor(
+            "knuckle_dragger",
+            kd_cur,
+            120.0,
+            kd_max_hp * 0.58,
+            &mut doors,
+        );
+        assert!(dmg_out.total_damage_dealt > 0.0);
+        assert!(
+            ctrl.is_boss_enraged("knuckle_dragger"),
+            "Knuckle Dragger must enter enraged frenzy below 50% HP"
+        );
+
+        // 3. Close-range engagement (~420 uu): enraged roar telegraph -> leap slam impact!
+        let kd_now = ctrl.actor_position("knuckle_dragger").unwrap();
+        let close_player = [kd_now[0] - 420.0, kd_now[1], kd_now[2]];
+        let mut saw_enraged_cue = false;
+        let mut saw_leap_slam = false;
+        let mut saw_ground_pound = false;
+        for _ in 0..80 {
+            let f = ctrl.step(0.1, close_player, 0.0, &mut doors);
+            for cue in &f.boss_signature_cues {
+                if cue.actor_id == "knuckle_dragger" && cue.cue_tag == "kd_enraged_frenzy" {
+                    saw_enraged_cue = true;
+                }
+                if cue.actor_id == "knuckle_dragger" && cue.cue_tag == "kd_leap_slam" {
+                    saw_leap_slam = true;
+                }
+            }
+            if f.world_sfx_events
+                .iter()
+                .any(|s| s.event_name == BULLYMONG_GROUND_POUND_SFX)
+            {
+                saw_ground_pound = true;
+            }
+            if saw_enraged_cue && saw_leap_slam && saw_ground_pound {
+                break;
+            }
+        }
+        assert!(saw_enraged_cue, "Knuckle Dragger must emit enraged frenzy cue below 50% HP");
+        assert!(
+            saw_leap_slam && saw_ground_pound,
+            "Knuckle Dragger at close range must resolve roar telegraph into leap slam + ground pound SFX"
+        );
+
+        // 4. Remains cleanly killable after entering enraged frenzy!
+        let kd_final = ctrl.actor_position("knuckle_dragger").unwrap();
+        let kill = ctrl.apply_weapon_damage_to_actor(
+            "knuckle_dragger",
+            kd_final,
+            120.0,
+            kd_max_hp,
+            &mut doors,
+        );
+        assert!(
+            kill.defeated_boss_ids
+                .iter()
+                .any(|b| b == BOSS_ID_KNUCKLE_DRAGGER),
+            "enraged Knuckle Dragger must remain cleanly killable"
+        );
+    }
+
+    #[test]
+    fn wb9_boom_bewm_cannon_dismount_cluster_flanker_and_dual_boss_gate_unlock() {
+        let origin = [0.0f32, 0.0, 100.0];
+        let mut save = CampaignSaveState::default();
+        save.start_mission(MISSION_CLEANING_UP_THE_BERG, false);
+        save.complete_mission(MISSION_CLEANING_UP_THE_BERG);
+        save.start_mission(MISSION_BEST_MINION_EVER, true);
+        save.mark_story_flag(FLAG_LIARS_BERG_POWER_ON);
+        save.record_boss_intro_shown(BOSS_ID_SIR_HAMMERLOCK);
+        save.record_boss_intro_shown(BOSS_ID_BOOM_BEWM);
+
+        let mut doors = DoorsState::from_doors(vec![make_synthetic_locked_door(
+            DOOR_TAG_BOOM_BEWM_GATE,
+            DoorLockState::LockedByStory {
+                reason: "Defeat Boom & Bewm".to_string(),
+            },
+        )]);
+        let mut ch2 = EarlyCampaignController::for_map(
+            "SouthernShelf_P",
+            origin,
+            save.clone(),
+            LevelTravelPortalSet::empty(),
+        );
+
+        // 1. Initial phases: Boom mounted on Big Bertha, Bewm agile cluster flanker.
+        assert_eq!(
+            ch2.boss_signature_phase("boom"),
+            Some(BossSignaturePhase::BoomCannonMounted)
+        );
+        assert_eq!(
+            ch2.boss_signature_phase("bewm"),
+            Some(BossSignaturePhase::BewmClusterFlanker)
+        );
+
+        let boom_pos = ch2.actor_position("boom").unwrap();
+        let player_pos = [boom_pos[0] - 650.0, boom_pos[1], boom_pos[2]];
+
+        // Step combat ticks: Bewm emits flanking cluster-bomb cues & attacks while Boom fires mounted artillery.
+        let mut saw_bewm_cluster = false;
+        let mut saw_boom_cannon = false;
+        for _ in 0..30 {
+            let f = ch2.step(0.15, player_pos, 0.0, &mut doors);
+            if f.boss_signature_cues
+                .iter()
+                .any(|c| c.actor_id == "bewm" && c.cue_tag == "bewm_cluster_bomb")
+            {
+                saw_bewm_cluster = true;
+            }
+            if f.hostile_attacks
+                .iter()
+                .any(|a| a.source_id == "boom" && a.kind == StoryAttackKind::ExplosiveCannon)
+            {
+                saw_boom_cannon = true;
+            }
+            if saw_bewm_cluster && saw_boom_cannon {
+                break;
+            }
+        }
+        assert!(saw_bewm_cluster, "Bewm must emit flanking cluster-bomb cues");
+        assert!(
+            saw_boom_cannon,
+            "Mounted Boom must emit ExplosiveCannon artillery volleys"
+        );
+
+        // 2. Drop Boom below 60% HP -> dismounts Big Bertha (`BoomDismounted`) and emits cue!
+        let boom_now = ch2.actor_position("boom").unwrap();
+        let (boom_shield, boom_max_hp) = {
+            let b = ch2.actors.iter().find(|a| a.id == "boom").unwrap();
+            (b.shield, b.max_health)
+        };
+        let _ = ch2.apply_weapon_damage_to_actor(
+            "boom",
+            boom_now,
+            90.0,
+            boom_shield + boom_max_hp * 0.45,
+            &mut doors,
+        );
+        assert_eq!(
+            ch2.boss_signature_phase("boom"),
+            Some(BossSignaturePhase::BoomDismounted),
+            "Boom must dismount Big Bertha once HP drops below 60%"
+        );
+        let f_dismount = ch2.step(0.05, player_pos, 0.0, &mut doors);
+        assert!(
+            f_dismount
+                .boss_signature_cues
+                .iter()
+                .any(|c| c.actor_id == "boom" && c.cue_tag == "boom_cannon_dismount"),
+            "Boom dismount must emit boom_cannon_dismount cue"
+        );
+
+        // 3. Path B check: damaging Big Bertha below 60% HP also dismounts a full-HP Boom!
+        let mut ch2_turret = EarlyCampaignController::for_map(
+            "SouthernShelf_P",
+            origin,
+            save,
+            LevelTravelPortalSet::empty(),
+        );
+        let mut turret_doors = DoorsState::empty();
+        assert_eq!(
+            ch2_turret.boss_signature_phase("boom"),
+            Some(BossSignaturePhase::BoomCannonMounted)
+        );
+        let bertha_pos = ch2_turret
+            .interactables()
+            .get_by_id(INTERACTABLE_BIG_BERTHA_TURRET)
+            .unwrap()
+            .position_uu;
+        let _ = ch2_turret.apply_weapon_damage_at(
+            bertha_pos,
+            40.0,
+            BIG_BERTHA_TURRET_HP * 0.50,
+            &mut turret_doors,
+        );
+        assert_eq!(
+            ch2_turret.boss_signature_phase("boom"),
+            Some(BossSignaturePhase::BoomDismounted),
+            "Boom must dismount when Big Bertha HP drops below 60%"
+        );
+
+        // 4. Dual-boss completion gate: killing ONLY Boom leaves gate strictly LOCKED!
+        let boom_kill_pos = ch2.actor_position("boom").unwrap();
+        let kill_boom = ch2.apply_weapon_damage_to_actor(
+            "boom",
+            boom_kill_pos,
+            90.0,
+            2_500.0,
+            &mut doors,
+        );
+        assert!(kill_boom.defeated_boss_ids.is_empty());
+        assert!(!ch2.save_state().is_boss_defeated(BOSS_ID_BOOM_BEWM));
+        assert!(
+            doors.door_by_tag(DOOR_TAG_BOOM_BEWM_GATE).unwrap().is_locked(),
+            "boom_bewm_gate MUST remain locked when only Boom has been defeated"
+        );
+
+        // 5. Killing Bewm too completes dual boss and unlocks + opens boom_bewm_gate cleanly!
+        let bewm_kill_pos = ch2.actor_position("bewm").unwrap();
+        let kill_bewm = ch2.apply_weapon_damage_to_actor(
+            "bewm",
+            bewm_kill_pos,
+            90.0,
+            3_500.0,
+            &mut doors,
+        );
+        assert!(
+            kill_bewm.defeated_boss_ids.iter().any(|b| b == BOSS_ID_BOOM_BEWM),
+            "defeating BOTH Boom and Bewm must complete BOSS_ID_BOOM_BEWM"
+        );
+        assert!(ch2.save_state().is_boss_defeated(BOSS_ID_BOOM_BEWM));
+        let gate = doors.door_by_tag(DOOR_TAG_BOOM_BEWM_GATE).unwrap();
+        assert!(!gate.is_locked() && gate.phase.is_open_or_opening());
+    }
+
+    #[test]
+    fn wb9_captain_flynt_flame_deck_fire_immune_phases_and_ice_portal_unlock() {
+        let origin = [0.0f32, 0.0, 100.0];
+        let mut save = CampaignSaveState::default();
+        save.start_mission(MISSION_CLEANING_UP_THE_BERG, false);
+        save.complete_mission(MISSION_CLEANING_UP_THE_BERG);
+        save.start_mission(MISSION_BEST_MINION_EVER, true);
+        save.mark_story_flag(FLAG_LIARS_BERG_POWER_ON);
+        save.mark_story_flag(FLAG_BOOM_BEWM_DEFEATED);
+        save.record_boss_intro_shown(BOSS_ID_SIR_HAMMERLOCK);
+        save.record_boss_intro_shown(BOSS_ID_BOOM_BEWM);
+        save.record_boss_defeated(BOSS_ID_BOOM_BEWM);
+        save.record_boss_intro_shown(BOSS_ID_CAPTAIN_FLYNT);
+
+        let mut doors = DoorsState::empty();
+        let mut ch2 = EarlyCampaignController::for_map(
+            "SouthernShelf_P",
+            origin,
+            save,
+            LevelTravelPortalSet::empty(),
+        );
+        let _ = ch2.step(0.05, origin, 0.0, &mut doors);
+
+        assert_eq!(
+            ch2.boss_signature_phase("captain_flynt"),
+            Some(BossSignaturePhase::FlyntDeckSkirmish)
+        );
+        assert!(!ch2.is_boss_fire_immune("captain_flynt"));
+
+        // Ship exit portal to `Ice_P` starts strictly locked before Flynt dies.
+        let ship_pos = ch2
+            .portals()
+            .find_portal("SouthernShelfShipToIce")
+            .expect("ship portal")
+            .position;
+        let locked_ship = ch2
+            .interact(ship_pos, [1.0, 0.0, 0.0], &mut doors)
+            .expect("locked ship portal");
+        assert_eq!(locked_ship.kind, EarlyCampaignInteractKind::PortalLocked);
+
+        // Drop Captain Flynt below 60% HP -> enters fiery deck-valve telegraph + emits flame taunt VO!
+        let flynt_pos = ch2.actor_position("captain_flynt").unwrap();
+        let (flynt_shield, flynt_max_hp) = {
+            let fl = ch2.actors.iter().find(|a| a.id == "captain_flynt").unwrap();
+            (fl.shield, fl.max_health)
+        };
+        let _ = ch2.apply_weapon_damage_to_actor(
+            "captain_flynt",
+            flynt_pos,
+            100.0,
+            flynt_shield + flynt_max_hp * 0.45,
+            &mut doors,
+        );
+        assert_eq!(
+            ch2.boss_signature_phase("captain_flynt"),
+            Some(BossSignaturePhase::FlyntDeckBurstTelegraph)
+        );
+        assert!(ch2.is_boss_enraged("captain_flynt"));
+
+        let deck_player = [flynt_pos[0] - 500.0, flynt_pos[1], flynt_pos[2]];
+        let f_tele = ch2.step(0.1, deck_player, 0.0, &mut doors);
+        assert!(
+            f_tele
+                .dialog_requests
+                .iter()
+                .any(|d| d.event_name.as_deref() == Some(VO_EP2_FLYNT_FLAME_TAUNT)),
+            "Flynt flame phase must emit cooked VO_EP2_FLYNT_FLAME_TAUNT"
+        );
+        assert!(
+            f_tele
+                .boss_signature_cues
+                .iter()
+                .any(|c| c.actor_id == "captain_flynt" && c.cue_tag == "flynt_deck_valve_telegraph")
+        );
+
+        // Advance past telegraph (1.2 s) -> enters FireImmune flame-cloak enraged window + deck burst!
+        let mut saw_ignite = false;
+        let mut saw_deck_burst_attack = false;
+        for _ in 0..16 {
+            let f = ch2.step(0.1, deck_player, 0.0, &mut doors);
+            if f.boss_signature_cues
+                .iter()
+                .any(|c| c.actor_id == "captain_flynt" && c.cue_tag == "flynt_flame_cloak_ignite")
+            {
+                saw_ignite = true;
+            }
+            if f.hostile_attacks.iter().any(|a| {
+                a.source_id == "captain_flynt" && a.kind == StoryAttackKind::IncendiaryFlame
+            }) {
+                saw_deck_burst_attack = true;
+            }
+            if ch2.boss_signature_phase("captain_flynt")
+                == Some(BossSignaturePhase::FlyntFlameCloakEnraged)
+            {
+                break;
+            }
+        }
+        assert!(saw_ignite && saw_deck_burst_attack);
+        assert!(
+            ch2.is_boss_fire_immune("captain_flynt"),
+            "Captain Flynt must be FireImmune during FlyntFlameCloakEnraged"
+        );
+
+        // Fire damage is resisted to 0.0 during flame cloak, whereas non-fire & headshots deal boosted damage!
+        let flynt_now = ch2.actor_position("captain_flynt").unwrap();
+        let hp_before_fire = ch2
+            .actors
+            .iter()
+            .find(|a| a.id == "captain_flynt")
+            .unwrap()
+            .health;
+        let fire_res = ch2.apply_elemental_weapon_damage_to_actor(
+            "captain_flynt",
+            flynt_now,
+            100.0,
+            250.0,
+            StoryDamageElement::Fire,
+            &mut doors,
+        );
+        assert_eq!(
+            fire_res.total_damage_dealt, 0.0,
+            "Fire damage must be resisted while Captain Flynt is FireImmune"
+        );
+        let hp_after_fire = ch2
+            .actors
+            .iter()
+            .find(|a| a.id == "captain_flynt")
+            .unwrap()
+            .health;
+        assert_eq!(hp_before_fire, hp_after_fire);
+
+        // Non-fire precision headshot receives bonus crit multiplier during flame phase!
+        let head_hit = [
+            flynt_now[0],
+            flynt_now[1],
+            flynt_now[2] + 0.86 * StoryActorArchetype::BossCaptainFlynt.capsule_height_uu(),
+        ];
+        let shock_crit = ch2.apply_elemental_weapon_damage_to_actor(
+            "captain_flynt",
+            head_hit,
+            10.0,
+            100.0,
+            StoryDamageElement::Shock,
+            &mut doors,
+        );
+        assert!(shock_crit.is_critical);
+        let expected_crit = 100.0 * EARLY_CAMPAIGN_CRIT_MULTIPLIER * FLYNT_NON_FIRE_CRIT_BONUS_MULT;
+        assert!(
+            (shock_crit.total_damage_dealt - expected_crit).abs() < 0.5,
+            "expected boosted non-fire crit {expected_crit:?}, got {:?}",
+            shock_crit.total_damage_dealt
+        );
+
+        // Advance past flame-cloak duration (5.0 s) -> enters cooldown vent window (no longer FireImmune).
+        for _ in 0..55 {
+            let _ = ch2.step(0.1, deck_player, 0.0, &mut doors);
+            if ch2.boss_signature_phase("captain_flynt")
+                == Some(BossSignaturePhase::FlyntFlameCloakCooldown)
+            {
+                break;
+            }
+        }
+        assert_eq!(
+            ch2.boss_signature_phase("captain_flynt"),
+            Some(BossSignaturePhase::FlyntFlameCloakCooldown)
+        );
+        assert!(!ch2.is_boss_fire_immune("captain_flynt"));
+
+        // Defeat Captain Flynt -> emits cooked VO_EP2_FLYNT_DEFEAT and unlocks Ice_P ship portal!
+        let flynt_kill_pos = ch2.actor_position("captain_flynt").unwrap();
+        let kill = ch2.apply_weapon_damage_to_actor(
+            "captain_flynt",
+            flynt_kill_pos,
+            100.0,
+            5_000.0,
+            &mut doors,
+        );
+        assert!(
+            kill.defeated_boss_ids
+                .iter()
+                .any(|b| b == BOSS_ID_CAPTAIN_FLYNT)
+        );
+        let f_after_kill = ch2.step(0.05, deck_player, 0.0, &mut doors);
+        assert!(
+            f_after_kill
+                .dialog_requests
+                .iter()
+                .any(|d| d.event_name.as_deref() == Some(VO_EP2_FLYNT_DEFEAT)),
+            "Flynt defeat must emit cooked VO_EP2_FLYNT_DEFEAT"
+        );
+        let travel = ch2
+            .interact(ship_pos, [1.0, 0.0, 0.0], &mut doors)
+            .expect("unlocked ship portal")
+            .level_travel
+            .expect("Ice_P level travel");
+        assert_eq!(travel.destination_map, "Ice_P");
+    }
+
+    #[test]
+    fn wb9_chapter3_full_reiss_power_core_socket_gate_and_reload_persistence() {
+        use ow_assets::scene::ExportKey;
+        use crate::doors::DoorMotion;
+        use crate::frame::Affine;
+        use ow_save::decode_campaign_kv;
+
+        let origin = [0.0f32, 0.0, 0.0];
+        let syn_car = [620.0f32, -260.0, 30.0];
+        let syn_reiss = [1900.0f32, 420.0, 50.0];
+        let syn_gate = [4400.0f32, -600.0, 90.0];
+        let anchors = CookedChapter3Anchors {
+            catch_a_ride_terminal: Some(syn_car),
+            reiss_camp: Some(syn_reiss),
+            sanctuary_gate: Some(syn_gate),
+        };
+
+        let make_outer_gate_door = || Door {
+            key: ExportKey { level: 0, export: 701 },
+            path: "SynIce.PersistentLevel.SanctuaryOuterGate_0".to_string(),
+            mesh: "Prop_Sanctuary.Meshes.SanctuaryGate_01".to_string(),
+            display_name: "Gate".to_string(),
+            rest_affine: Affine::IDENTITY,
+            local_min: [-30.0, -140.0, 0.0],
+            local_max: [30.0, 140.0, 260.0],
+            motion: DoorMotion::Slide {
+                delta_local: [0.0, 0.0, 260.0],
+            },
+            travel_seconds: 0.9,
+            phase: DoorPhase::Closed,
+            progress: 0.0,
+            collision_source: None,
+            collision_enabled: true,
+            world_min: [syn_gate[0] - 30.0, syn_gate[1] - 140.0, syn_gate[2]],
+            world_max: [syn_gate[0] + 30.0, syn_gate[1] + 140.0, syn_gate[2] + 260.0],
+            rest_world_min: [syn_gate[0] - 30.0, syn_gate[1] - 140.0, syn_gate[2]],
+            rest_world_max: [syn_gate[0] + 30.0, syn_gate[1] + 140.0, syn_gate[2] + 260.0],
+            lock_state: DoorLockState::Unlocked,
+            story_tag: None,
+            attachments: Vec::new(),
+        };
+
+        let mut doors = DoorsState::from_doors(vec![make_outer_gate_door()]);
+        let mut ch3 = EarlyCampaignController::for_map(
+            "Ice_P",
+            origin,
+            CampaignSaveState::default(),
+            LevelTravelPortalSet::empty(),
+        )
+        .with_cooked_chapter3_anchors(anchors);
+
+        // 1. Arrival: binds Sanctuary Outer Gate strictly LOCKED, portal LOCKED, emits Scooter arrival VO.
+        let f1 = ch3.step(0.05, origin, 0.0, &mut doors);
+        assert!(
+            f1.dialog_requests
+                .iter()
+                .any(|d| d.event_name.as_deref() == Some(VO_EP3_ARRIVAL_SCOOTER)),
+            "Ch3 arrival must emit cooked VO_EP3_ARRIVAL_SCOOTER"
+        );
+        let bound_gate = doors
+            .door_by_tag(DOOR_TAG_SANCTUARY_OUTER_GATE)
+            .expect("Sanctuary Outer Gate auto-bound");
+        assert!(bound_gate.is_locked() && bound_gate.phase == DoorPhase::Closed);
+
+        // Trying to interact with Power Socket before collecting Power Core must NOT unlock the gate!
+        let socket_pos = ch3
+            .interactables()
+            .get_by_id(INTERACTABLE_SANCTUARY_POWER_SOCKET)
+            .expect("power socket present")
+            .position_uu;
+        let premature = ch3.interact(socket_pos, [1.0, 0.0, 0.0], &mut doors);
+        assert!(
+            premature.is_none()
+                || premature.as_ref().map(|o| o.kind) == Some(EarlyCampaignInteractKind::PortalLocked),
+            "Power socket must refuse activation before Power Core is collected"
+        );
+        assert!(!ch3.save_state().has_story_flag(FLAG_SANCTUARY_GATE_POWERED));
+        assert!(doors.door_by_tag(DOOR_TAG_SANCTUARY_OUTER_GATE).unwrap().is_locked());
+
+        let locked_portal = ch3
+            .interact(syn_gate, [1.0, 0.0, 0.0], &mut doors)
+            .expect("locked Sanctuary_P portal");
+        assert_eq!(locked_portal.kind, EarlyCampaignInteractKind::PortalLocked);
+
+        // 2. Activate Catch-A-Ride -> emits Scooter Catch-A-Ride online VO.
+        let car_out = ch3
+            .interact([syn_car[0] - 40.0, syn_car[1], syn_car[2]], [1.0, 0.0, 0.0], &mut doors)
+            .expect("activate Catch-A-Ride");
+        assert_eq!(car_out.kind, EarlyCampaignInteractKind::ActivatedCatchARide);
+        let f_car = ch3.step(0.05, syn_car, 0.0, &mut doors);
+        assert!(
+            f_car
+                .dialog_requests
+                .iter()
+                .any(|d| d.event_name.as_deref() == Some(VO_EP3_CATCH_A_RIDE_ONLINE))
+        );
+
+        // 3. Approach Corporal Reiss -> emits one-shot distress VO; clear ambush bandits -> drops Power Core!
+        let f_distress = ch3.step(0.05, [syn_reiss[0] - 800.0, syn_reiss[1], syn_reiss[2]], 0.0, &mut doors);
+        assert!(
+            f_distress
+                .dialog_requests
+                .iter()
+                .any(|d| d.event_name.as_deref() == Some(VO_EP3_REISS_DISTRESS)),
+            "approaching Reiss camp must emit cooked VO_EP3_REISS_DISTRESS"
+        );
+        // Distress VO must be strictly one-shot on subsequent ticks.
+        let f_distress2 = ch3.step(0.05, [syn_reiss[0] - 750.0, syn_reiss[1], syn_reiss[2]], 0.0, &mut doors);
+        assert!(
+            !f_distress2
+                .dialog_requests
+                .iter()
+                .any(|d| d.event_name.as_deref() == Some(VO_EP3_REISS_DISTRESS))
+        );
+        assert!(
+            ch3.actor_position("corporal_reiss").is_some(),
+            "Corporal Reiss friendly NPC must be present at Reiss camp"
+        );
+
+        let bandit_positions: Vec<[f32; 3]> = ch3
+            .actors
+            .iter()
+            .filter(|a| a.encounter_tag == Some("reiss_bandit_wave") && a.alive)
+            .map(|a| a.feet_pos_uu)
+            .collect();
+        assert_eq!(bandit_positions.len(), 2);
+        for bp in bandit_positions {
+            let _ = ch3.apply_weapon_damage_at(bp, 80.0, 500.0, &mut doors);
+        }
+        assert!(ch3.save_state().has_story_flag(FLAG_REISS_BANDITS_DEFEATED));
+        let f_cleared = ch3.step(0.05, syn_reiss, 0.0, &mut doors);
+        assert!(
+            f_cleared
+                .dialog_requests
+                .iter()
+                .any(|d| d.event_name.as_deref() == Some(VO_EP3_REISS_BANDITS_CLEARED))
+        );
+
+        // 4. Pick up Sanctuary Power Core -> sets FLAG_POWER_CORE_COLLECTED; gate & portal STAY LOCKED!
+        let core_pos = ch3
+            .interactables()
+            .get_by_id(INTERACTABLE_REISS_POWER_CORE)
+            .expect("Power Core dropped")
+            .position_uu;
+        let pick_out = ch3
+            .interact([core_pos[0] - 30.0, core_pos[1], core_pos[2]], [1.0, 0.0, 0.0], &mut doors)
+            .expect("pick up Power Core");
+        assert_eq!(pick_out.kind, EarlyCampaignInteractKind::CollectedStoryPickup);
+        assert!(ch3.save_state().has_story_flag(FLAG_POWER_CORE_COLLECTED));
+        assert!(!ch3.save_state().has_story_flag(FLAG_SANCTUARY_GATE_POWERED));
+        assert!(doors.door_by_tag(DOOR_TAG_SANCTUARY_OUTER_GATE).unwrap().is_locked());
+        let f_picked = ch3.step(0.05, core_pos, 0.0, &mut doors);
+        assert!(
+            f_picked
+                .dialog_requests
+                .iter()
+                .any(|d| d.event_name.as_deref() == Some(VO_EP3_POWER_CORE_PICKUP))
+        );
+        // Active objective waypoint & beacon now guide the player to the Sanctuary Gate power socket!
+        let (wp_socket, _) = ch3.active_objective_waypoint().expect("socket waypoint");
+        assert_eq!(wp_socket, socket_pos);
+        assert!(
+            ch3.world_objective_beacons()
+                .iter()
+                .any(|b| b.position == socket_pos),
+            "Power socket must emit a 3D objective beacon once Power Core is collected"
+        );
+
+        // Mid-pickup reload check: reloading with FLAG_POWER_CORE_COLLECTED keeps gate & portal LOCKED!
+        let mid_kv = encode_campaign_kv(ch3.save_state());
+        let mid_save = decode_campaign_kv(&mid_kv).expect("decode mid-pickup save");
+        let mut mid_doors = DoorsState::from_doors(vec![make_outer_gate_door()]);
+        let mut mid_reload = EarlyCampaignController::for_map(
+            "Ice_P",
+            origin,
+            mid_save,
+            LevelTravelPortalSet::empty(),
+        )
+        .with_cooked_chapter3_anchors(anchors);
+        let _ = mid_reload.step(0.05, origin, 0.0, &mut mid_doors);
+        assert!(
+            mid_doors
+                .door_by_tag(DOOR_TAG_SANCTUARY_OUTER_GATE)
+                .unwrap()
+                .is_locked(),
+            "reloading after pickup but before socket install must keep Sanctuary gate locked"
+        );
+        assert_eq!(
+            mid_reload
+                .interact(syn_gate, [1.0, 0.0, 0.0], &mut mid_doors)
+                .unwrap()
+                .kind,
+            EarlyCampaignInteractKind::PortalLocked
+        );
+
+        // 5. Install Power Core at Sanctuary Outer Gate socket -> unlocks & opens door + portal + Roland VO!
+        let sock_out = ch3
+            .interact([socket_pos[0] - 30.0, socket_pos[1], socket_pos[2]], [1.0, 0.0, 0.0], &mut doors)
+            .expect("install Power Core");
+        assert_eq!(sock_out.kind, EarlyCampaignInteractKind::FlippedPowerSwitch);
+        assert!(
+            sock_out
+                .unlocked_door_tags
+                .iter()
+                .any(|t| t == DOOR_TAG_SANCTUARY_OUTER_GATE)
+        );
+        assert!(ch3.save_state().has_story_flag(FLAG_SANCTUARY_GATE_POWERED));
+        assert!(ch3.save_state().has_story_flag(FLAG_SANCTUARY_POWER_CORE_INSTALLED));
+        assert_eq!(
+            ch3.save_state().mission_status(MISSION_ROAD_TO_SANCTUARY),
+            MissionSaveStatus::Completed
+        );
+        let open_gate = doors.door_by_tag(DOOR_TAG_SANCTUARY_OUTER_GATE).unwrap();
+        assert!(!open_gate.is_locked() && open_gate.phase.is_open_or_opening());
+        let f_powered = ch3.step(0.05, socket_pos, 0.0, &mut doors);
+        assert!(
+            f_powered
+                .dialog_requests
+                .iter()
+                .any(|d| d.event_name.as_deref() == Some(VO_EP3_SANCTUARY_GATE_POWERED)),
+            "powering Sanctuary outer gate must emit cooked VO_EP3_SANCTUARY_GATE_POWERED"
+        );
+
+        let travel = ch3
+            .interact(syn_gate, [1.0, 0.0, 0.0], &mut doors)
+            .expect("unlocked Sanctuary_P portal")
+            .level_travel
+            .expect("Sanctuary_P travel target");
+        assert_eq!(travel.destination_map, "Sanctuary_P");
+
+        // 6. Post-install save/reload restores Sanctuary Outer Gate UNLOCKED & OPEN and portal UNLOCKED!
+        let done_kv = encode_campaign_kv(ch3.save_state());
+        let done_save = decode_campaign_kv(&done_kv).expect("decode post-install save");
+        let mut reload_doors = DoorsState::from_doors(vec![make_outer_gate_door()]);
+        let mut reloaded = EarlyCampaignController::for_map(
+            "Ice_P",
+            origin,
+            done_save,
+            LevelTravelPortalSet::empty(),
+        )
+        .with_cooked_chapter3_anchors(anchors);
+        let _ = reloaded.step(0.05, origin, 0.0, &mut reload_doors);
+        let rel_gate = reload_doors
+            .door_by_tag(DOOR_TAG_SANCTUARY_OUTER_GATE)
+            .expect("outer gate bound on reload");
+        assert!(
+            !rel_gate.is_locked() && rel_gate.phase.is_open_or_opening(),
+            "Sanctuary Outer Gate must restore unlocked & open on save/map reload"
+        );
+        let rel_travel = reloaded
+            .interact(syn_gate, [1.0, 0.0, 0.0], &mut reload_doors)
+            .expect("reloaded Sanctuary_P portal");
+        assert_eq!(rel_travel.kind, EarlyCampaignInteractKind::ActivatedLevelTravel);
+    }
+
+    #[test]
+    fn wb9_ch2_ch3_and_sanctuary_cooked_wwise_vo_hooks_fire_idempotently_one_shot() {
+        use ow_save::decode_campaign_kv;
+
+        let origin = [0.0f32, 0.0, 0.0];
+        let mut doors = DoorsState::empty();
+
+        // 1. Chapter 2: Liar's Berg arrival VO + Hammerlock greeting VO + Boom & Bewm + Flynt taunt/defeat VO.
+        let mut ch2 = EarlyCampaignController::for_map(
+            "SouthernShelf_P",
+            origin,
+            CampaignSaveState::default(),
+            LevelTravelPortalSet::empty(),
+        );
+        let hl_pos = ch2.actor_position("sir_hammerlock").unwrap();
+        let far_ch2 = [hl_pos[0] - 2_000.0, hl_pos[1], hl_pos[2]];
+        let f_ch2_1 = ch2.step(0.05, far_ch2, 0.0, &mut doors);
+        assert!(
+            f_ch2_1
+                .dialog_requests
+                .iter()
+                .any(|d| d.event_name.as_deref() == Some(VO_EP2_LIARS_BERG_ARRIVAL)),
+            "Ch2 arrival must emit cooked VO_EP2_LIARS_BERG_ARRIVAL"
+        );
+
+        let f_hl_intro = ch2.step(0.05, [hl_pos[0] - 400.0, hl_pos[1], hl_pos[2]], 0.0, &mut doors);
+        assert!(
+            f_hl_intro
+                .dialog_requests
+                .iter()
+                .any(|d| d.event_name.as_deref() == Some(VO_EP2_HAMMERLOCK_GREETING)),
+            "Hammerlock intro must emit cooked VO_EP2_HAMMERLOCK_GREETING"
+        );
+        // Talking to Hammerlock immediately after must NOT duplicate the one-shot greeting VO!
+        let _ = ch2.interact([hl_pos[0] - 40.0, hl_pos[1], hl_pos[2]], [1.0, 0.0, 0.0], &mut doors);
+        let f_hl_talk = ch2.step(5.0, hl_pos, 0.0, &mut doors);
+        assert!(
+            !f_hl_talk
+                .dialog_requests
+                .iter()
+                .any(|d| d.event_name.as_deref() == Some(VO_EP2_HAMMERLOCK_GREETING)),
+            "VO_EP2_HAMMERLOCK_GREETING must be strictly one-shot idempotent"
+        );
+
+        // Destroy fuse box -> approach Boom & Bewm -> emits cooked encounter + taunt VO once!
+        let fuse_pos = ch2
+            .interactables()
+            .get_by_id(INTERACTABLE_LIARS_BERG_FUSE_BOX)
+            .unwrap()
+            .position_uu;
+        let _ = ch2.apply_weapon_damage_at(fuse_pos, 60.0, 200.0, &mut doors);
+        let boom_pos = ch2.actor_position("boom").unwrap();
+        let f_bb_vo = ch2.step(0.05, [boom_pos[0] - 400.0, boom_pos[1], boom_pos[2]], 0.0, &mut doors);
+        assert!(
+            f_bb_vo
+                .dialog_requests
+                .iter()
+                .any(|d| d.event_name.as_deref() == Some(VO_EP2_BOOM_BEWM_ENCOUNTER))
+        );
+        assert!(
+            f_bb_vo
+                .dialog_requests
+                .iter()
+                .any(|d| d.event_name.as_deref() == Some(VO_EP2_BOOM_BEWM_TAUNT))
+        );
+
+        // Defeat Boom & Bewm -> approach Flynt -> emits cooked taunt VO, then defeat VO on kill!
+        let bewm_pos = ch2.actor_position("bewm").unwrap();
+        let _ = ch2.apply_weapon_damage_to_actor("boom", boom_pos, 90.0, 2_500.0, &mut doors);
+        let _ = ch2.apply_weapon_damage_to_actor("bewm", bewm_pos, 90.0, 3_500.0, &mut doors);
+        let _ = ch2.step(5.0, origin, 0.0, &mut doors);
+        let flynt_pos = ch2.actor_position("captain_flynt").unwrap();
+        let f_flynt_vo = ch2.step(
+            0.05,
+            [flynt_pos[0] - 400.0, flynt_pos[1], flynt_pos[2]],
+            0.0,
+            &mut doors,
+        );
+        assert!(
+            f_flynt_vo
+                .dialog_requests
+                .iter()
+                .any(|d| d.event_name.as_deref() == Some(VO_EP2_FLYNT_TAUNT))
+        );
+        let _ = ch2.apply_weapon_damage_to_actor(
+            "captain_flynt",
+            flynt_pos,
+            100.0,
+            5_000.0,
+            &mut doors,
+        );
+        let f_flynt_dead = ch2.step(0.05, flynt_pos, 0.0, &mut doors);
+        assert!(
+            f_flynt_dead
+                .dialog_requests
+                .iter()
+                .any(|d| d.event_name.as_deref() == Some(VO_EP2_FLYNT_DEFEAT))
+        );
+
+        // 2. Sanctuary Plaza first arrival welcome bark fires once and does NOT replay on save reload!
+        let mut sanc = EarlyCampaignController::for_map(
+            "Sanctuary_P",
+            origin,
+            CampaignSaveState::default(),
+            LevelTravelPortalSet::empty(),
+        );
+        let f_sanc_1 = sanc.step(0.05, origin, 0.0, &mut doors);
+        assert!(
+            f_sanc_1
+                .dialog_requests
+                .iter()
+                .any(|d| d.event_name.as_deref() == Some(VO_SANCTUARY_FIRST_ARRIVAL)),
+            "Sanctuary Plaza first arrival must emit cooked VO_SANCTUARY_FIRST_ARRIVAL"
+        );
+        assert!(sanc.save_state().has_story_flag(FLAG_SANCTUARY_ARRIVAL_VO_PLAYED));
+
+        let sanc_kv = encode_campaign_kv(sanc.save_state());
+        let sanc_restored = decode_campaign_kv(&sanc_kv).expect("decode Sanctuary save");
+        let mut sanc_reload = EarlyCampaignController::for_map(
+            "Sanctuary_P",
+            origin,
+            sanc_restored,
+            LevelTravelPortalSet::empty(),
+        );
+        let f_sanc_reload = sanc_reload.step(0.05, origin, 0.0, &mut doors);
+        assert!(
+            !f_sanc_reload
+                .dialog_requests
+                .iter()
+                .any(|d| d.event_name.as_deref() == Some(VO_SANCTUARY_FIRST_ARRIVAL)),
+            "Sanctuary first-arrival bark must NOT replay after save/reload"
         );
     }
 }
