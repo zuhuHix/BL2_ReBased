@@ -42,9 +42,9 @@ use crate::hud_movie::{
     EnemyBarThreatKind, HUD_MAX_XP_POPUPS, HUD_PREWARM_FRAMES, HUD_STAGE_CX, HUD_STAGE_CY,
     HUD_STAGE_HEIGHT, HUD_STAGE_WIDTH, HUD_WAYPOINT_MIN_DISTANCE_M, HUD_WAYPOINT_SCALE_MAX,
     HUD_WAYPOINT_SCALE_MIN, HudBootupHudState, HudGroundLootCardView, HudMinimapMetadata,
-    HudReloadPromptStrings, HudVaultHunterIcon, MissionFanfareHudState, MissionTrackerState,
-    UsePromptState, WorldDiscoveryHudState, WorldWaypointHudState, bar_frame_down,
-    enemy_bar_frame_down, xp_frame,
+    HudReloadPromptStrings, HudVaultHunterIcon, MissionFanfareHudState, MissionFanfareKind,
+    MissionTrackerState, UsePromptState, WorldDiscoveryHudState, WorldWaypointHudState,
+    bar_frame_down, enemy_bar_frame_down, xp_frame,
 };
 use crate::inventory::{InventoryAmmoView, InventoryOverlayView, InventoryPanelFocus};
 use crate::inventory_movie::{
@@ -808,12 +808,203 @@ fn round_pool_key(value: f32) -> u64 {
     }
 }
 
-/// Quantized discrete HUD fields whose change triggers an immediate Ruffle HUD re-render instead of
-/// waiting for the next [`HUD_ACTIVE_REFRESH_INTERVAL_SEC`] / [`HUD_IDLE_REFRESH_INTERVAL_SEC`]
-/// tick. Smoothly-decaying floats (`crosshair_bloom`, active Phaselock countdown fraction,
-/// cooldown drain fraction, FFYL bleed-out fraction) animate at 30 Hz while discrete combat state
-/// transitions still update on the exact frame they occur.
-#[derive(Debug, Clone, PartialEq, Eq)]
+const FNV1A_64_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV1A_64_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+/// Deterministic zero-allocation FNV-1a 64-bit hasher with explicit length and presence framing
+/// so distinct strings, `None` vs `Some("")`, and multi-string pairs never alias cleanly.
+#[derive(Clone, Copy)]
+struct Fnv1a64(u64);
+
+impl Fnv1a64 {
+    #[inline]
+    const fn new() -> Self {
+        Self(FNV1A_64_OFFSET_BASIS)
+    }
+
+    #[inline]
+    fn write_u8(&mut self, byte: u8) {
+        self.0 ^= u64::from(byte);
+        self.0 = self.0.wrapping_mul(FNV1A_64_PRIME);
+    }
+
+    #[inline]
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u8(b);
+        }
+    }
+
+    #[inline]
+    fn write_bool(&mut self, value: bool) {
+        self.write_u8(u8::from(value));
+    }
+
+    #[inline]
+    fn write_u32(&mut self, value: u32) {
+        self.write_bytes(&value.to_le_bytes());
+    }
+
+    #[inline]
+    fn write_i32(&mut self, value: i32) {
+        self.write_bytes(&value.to_le_bytes());
+    }
+
+    #[inline]
+    fn write_u64(&mut self, value: u64) {
+        self.write_bytes(&value.to_le_bytes());
+    }
+
+    /// Length-delimited UTF-8 string hash (`len_u64 || bytes || 0xff`) so adjacent string fields
+    /// such as `("ab", "c")` and `("a", "bc")` always produce distinct hashes.
+    #[inline]
+    fn write_str(&mut self, text: &str) {
+        self.write_u64(text.len() as u64);
+        self.write_bytes(text.as_bytes());
+        self.write_u8(0xff);
+    }
+
+    /// Tag- and length-delimited optional string hash (`0` for `None`, `1 || str` for `Some`).
+    #[inline]
+    fn write_opt_str(&mut self, text: Option<&str>) {
+        match text {
+            Some(s) => {
+                self.write_u8(1);
+                self.write_str(s);
+            }
+            None => self.write_u8(0),
+        }
+    }
+
+    #[inline]
+    const fn finish(self) -> u64 {
+        self.0
+    }
+}
+
+#[inline]
+fn hash_str(text: &str) -> u64 {
+    let mut h = Fnv1a64::new();
+    h.write_str(text);
+    h.finish()
+}
+
+#[inline]
+fn hash_str_pair(a: &str, b: &str) -> u64 {
+    let mut h = Fnv1a64::new();
+    h.write_str(a);
+    h.write_str(b);
+    h.finish()
+}
+
+fn hash_mission_tracker(tracker: &MissionTrackerState) -> u64 {
+    let mut h = Fnv1a64::new();
+    h.write_str(&tracker.mission);
+    h.write_bool(tracker.turn_in);
+    h.write_opt_str(tracker.turn_in_label.as_deref());
+    h.write_u64(tracker.lines.len() as u64);
+    for line in &tracker.lines {
+        h.write_str(&line.text);
+        h.write_bool(line.complete);
+        h.write_bool(line.optional);
+    }
+    h.finish()
+}
+
+fn hash_use_prompt(prompt: &UsePromptState) -> u64 {
+    hash_str_pair(&prompt.frame, &prompt.text)
+}
+
+fn hash_world_discovery(wd: &WorldDiscoveryHudState) -> u64 {
+    let mut h = Fnv1a64::new();
+    h.write_str(&wd.area_name);
+    h.write_opt_str(wd.discovered_label.as_deref());
+    h.write_bool(wd.is_first_discovery);
+    h.write_u64(wd.sequence_id);
+    h.finish()
+}
+
+fn hash_echo_caller(ec: &EchoCallerHudState) -> u64 {
+    let mut h = Fnv1a64::new();
+    h.write_str(&ec.caller_name);
+    h.write_opt_str(ec.portrait_url.as_deref());
+    h.write_bool(ec.static_interference);
+    h.write_bool(ec.active);
+    h.finish()
+}
+
+fn hash_mission_fanfare_fields(mf: &MissionFanfareHudState) -> u64 {
+    let mut h = Fnv1a64::new();
+    h.write_str(&mf.mission_title);
+    h.write_opt_str(mf.detail_text.as_deref());
+    h.write_u64(mf.sequence_id);
+    h.finish()
+}
+
+/// Discrete visibility and primary/optional identity of [`WorldWaypointHudState`]; continuous
+/// screen coordinates (`screen_x`, `screen_y`, `edge_angle_deg`, `scale`) are intentionally
+/// excluded so camera panning never bypasses [`HUD_ACTIVE_REFRESH_INTERVAL_SEC`] (30 Hz;
+/// **UNVERIFIED** host cadence tuning).
+#[inline]
+fn world_waypoint_discrete_key(wp: Option<WorldWaypointHudState>) -> Option<bool> {
+    wp.filter(|w| w.screen_x.is_finite() && w.screen_y.is_finite())
+        .map(|w| w.is_optional)
+}
+
+/// Quantized continuous motion signature for [`WorldWaypointHudState`] used to route camera-pan
+/// waypoint movement into `active_motion` (capped at [`HUD_ACTIVE_REFRESH_INTERVAL_SEC`] = 30 Hz)
+/// while keeping a stationary camera or sub-pixel float jitter at 0 Hz idle cache reuse
+/// (**UNVERIFIED** host cadence tuning).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct QuantizedWaypointMotion {
+    screen_x: i32,
+    screen_y: i32,
+    on_screen: bool,
+    edge_angle_deg: i32,
+    elevation_sign: i8,
+    is_optional: bool,
+    scale_pct: u16,
+}
+
+fn quantize_world_waypoint_motion(
+    wp: Option<WorldWaypointHudState>,
+) -> Option<QuantizedWaypointMotion> {
+    wp.filter(|w| w.screen_x.is_finite() && w.screen_y.is_finite())
+        .map(|w| {
+            let scale = if w.scale.is_finite() {
+                w.scale.clamp(HUD_WAYPOINT_SCALE_MIN, HUD_WAYPOINT_SCALE_MAX)
+            } else {
+                HUD_WAYPOINT_SCALE_MAX
+            };
+            let edge_angle_deg = if !w.on_screen && w.edge_angle_deg.is_finite() {
+                w.edge_angle_deg.round() as i32
+            } else {
+                0
+            };
+            QuantizedWaypointMotion {
+                screen_x: w.screen_x.round() as i32,
+                screen_y: w.screen_y.round() as i32,
+                on_screen: w.on_screen,
+                edge_angle_deg,
+                elevation_sign: w.elevation_sign.clamp(-1, 1),
+                is_optional: w.is_optional,
+                scale_pct: (scale * 100.0).round() as u16,
+            }
+        })
+}
+
+/// Zero-allocation (`Copy`) quantized discrete HUD fields whose change triggers an immediate
+/// Ruffle HUD re-render instead of waiting for the next [`HUD_ACTIVE_REFRESH_INTERVAL_SEC`] /
+/// [`HUD_IDLE_REFRESH_INTERVAL_SEC`] tick (**UNVERIFIED** host cadence tuning).
+///
+/// Every string/collection payload is hashed via deterministic length-delimited FNV-1a (`u64`)
+/// so per-frame cache key checks perform zero heap allocations. Smoothly-varying floats
+/// (`crosshair_bloom`, active Phaselock countdown fraction, cooldown drain fraction, FFYL
+/// bleed-out fraction, and continuous 3D `world_waypoint` screen coordinates / edge angle / scale)
+/// animate at 30 Hz via [`hud_has_active_animation`], while discrete transitions (including
+/// `world_waypoint_visible` / `world_waypoint_optional`, HP, shield, ammo, prompts, and
+/// objectives) still update immediately on the exact frame they occur.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DiscreteHudKey {
     health_rounded: u64,
     health_bar_frame: u32,
@@ -823,30 +1014,30 @@ struct DiscreteHudKey {
     ammo_in_clip: i32,
     ammo_clip_size: i32,
     ammo_reserve: Option<i32>,
-    weapon_title: Option<String>,
+    weapon_title_hash: Option<u64>,
     reloading: bool,
     grenades: u32,
     grenades_max: u32,
     state_class_icon: HudVaultHunterIcon,
     character_frame: u32,
-    skill_icon_path: Option<String>,
+    skill_icon_path_hash: Option<u64>,
     level: u32,
     xp_bar_frame: u32,
-    class_mod_text: String,
+    class_mod_text_hash: u64,
     skill_active: bool,
     skill_on_cooldown: bool,
     state_active_buff_count: usize,
     state_shield_breaking_pulse: bool,
     down_phase: DownPhase,
     bleedout_bar_frame: u32,
-    injured_title: Option<String>,
-    injured_tip: Option<String>,
+    injured_title_hash: Option<u64>,
+    injured_tip_hash: Option<u64>,
     second_wind_count: u32,
     second_wind_active: bool,
-    second_wind_text: Option<String>,
-    status_toast: Option<String>,
-    mission_tracker: Option<MissionTrackerState>,
-    use_prompt: Option<UsePromptState>,
+    second_wind_text_hash: Option<u64>,
+    status_toast_hash: Option<u64>,
+    mission_tracker_hash: Option<u64>,
+    use_prompt_hash: Option<u64>,
     hit_count: u32,
     hit_side: Option<char>,
     level_up_count: u32,
@@ -856,16 +1047,17 @@ struct DiscreteHudKey {
     skill_class_buff_count: usize,
     skill_class_shield_break: bool,
     hide_hip_crosshair: bool,
-    ground_loot_card_title: Option<String>,
-    target_enemy: Option<(String, u32, u32, Option<u32>, EnemyBarHealthKind, EnemyBarThreatKind)>,
-    boss_enemy: Option<(String, u32, u32, Option<u32>)>,
-    world_discovery: Option<WorldDiscoveryHudState>,
-    echo_caller: Option<EchoCallerHudState>,
-    mission_fanfare: Option<MissionFanfareHudState>,
+    ground_loot_card_hash: Option<u64>,
+    target_enemy: Option<(u64, u32, u32, Option<u32>, EnemyBarHealthKind, EnemyBarThreatKind, bool)>,
+    boss_enemy: Option<(u64, u32, u32, Option<u32>)>,
+    world_discovery_hash: Option<u64>,
+    echo_caller_hash: Option<u64>,
+    mission_fanfare: Option<(MissionFanfareKind, u64)>,
     hud_bootup: Option<HudBootupHudState>,
-    dialog_subtitle: Option<(String, String)>,
+    dialog_subtitle_hash: Option<u64>,
     hud_booted: bool,
-    world_waypoint: Option<(i32, i32, bool, i32, i8, bool, u16)>,
+    world_waypoint_visible: bool,
+    world_waypoint_optional: bool,
     xp_popups_summary: u64,
 }
 
@@ -875,7 +1067,7 @@ struct DiscreteHudKey {
 /// [`hud_has_active_animation`].
 fn hash_xp_popups_summary(popups: &[(u32, f32)]) -> u64 {
     let mut count = 0u64;
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h = Fnv1a64::new();
     for &(amount, age) in popups {
         if count as usize >= HUD_MAX_XP_POPUPS {
             break;
@@ -884,15 +1076,12 @@ fn hash_xp_popups_summary(popups: &[(u32, f32)]) -> u64 {
             continue;
         }
         count += 1;
-        for b in amount.to_le_bytes() {
-            hash ^= u64::from(b);
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        }
+        h.write_u32(amount);
     }
     if count == 0 {
         0
     } else {
-        hash ^ (count << 56)
+        h.finish() ^ (count << 56)
     }
 }
 
@@ -930,6 +1119,7 @@ impl DiscreteHudKey {
             } else {
                 0
             };
+        let wp_discrete = world_waypoint_discrete_key(state.world_waypoint);
         Self {
             health_rounded: round_pool_key(state.health),
             health_bar_frame: bar_frame_down(hp_fill),
@@ -939,16 +1129,16 @@ impl DiscreteHudKey {
             ammo_in_clip: state.ammo_in_clip,
             ammo_clip_size: state.ammo_clip_size,
             ammo_reserve: state.ammo_reserve,
-            weapon_title: state.weapon_title.clone(),
+            weapon_title_hash: state.weapon_title.as_deref().map(hash_str),
             reloading: state.reloading || hud.is_some_and(|h| h.reloading),
             grenades: state.grenades,
             grenades_max: state.grenades_max,
             state_class_icon: state.class_icon,
             character_frame: state.character_frame,
-            skill_icon_path: state.skill_icon_path.clone(),
+            skill_icon_path_hash: state.skill_icon_path.as_deref().map(hash_str),
             level: state.level,
             xp_bar_frame: xp_frame(state.xp_fraction),
-            class_mod_text: state.class_mod_text.clone(),
+            class_mod_text_hash: hash_str(&state.class_mod_text),
             skill_active: state.skill_active_remaining.is_some(),
             skill_on_cooldown: state.skill_cooldown_remaining.is_finite()
                 && state.skill_cooldown_remaining > 0.0,
@@ -956,14 +1146,14 @@ impl DiscreteHudKey {
             state_shield_breaking_pulse: state.shield_breaking_pulse,
             down_phase: state.down_phase,
             bleedout_bar_frame,
-            injured_title: state.injured_title.clone(),
-            injured_tip: state.injured_tip.clone(),
+            injured_title_hash: state.injured_title.as_deref().map(hash_str),
+            injured_tip_hash: state.injured_tip.as_deref().map(hash_str),
             second_wind_count: state.second_wind_count,
             second_wind_active: state.second_wind_active,
-            second_wind_text: state.second_wind_text.clone(),
-            status_toast: state.status_toast.clone(),
-            mission_tracker: state.mission_tracker.clone(),
-            use_prompt: state.use_prompt.clone(),
+            second_wind_text_hash: state.second_wind_text.as_deref().map(hash_str),
+            status_toast_hash: state.status_toast.as_deref().map(hash_str),
+            mission_tracker_hash: state.mission_tracker.as_ref().map(hash_mission_tracker),
+            use_prompt_hash: state.use_prompt.as_ref().map(hash_use_prompt),
             hit_count: state.hit_count,
             hit_side: state.hit_side,
             level_up_count: state.level_up_count,
@@ -975,123 +1165,84 @@ impl DiscreteHudKey {
             skill_class_buff_count: overlay.map_or(0, |o| o.active_buffs.len().min(5)),
             skill_class_shield_break: overlay.is_some_and(|o| o.shield_breaking_pulse),
             hide_hip_crosshair,
-            ground_loot_card_title: ground_loot_card.map(|c| c.title.clone()),
+            ground_loot_card_hash: ground_loot_card.map(hash_ground_loot_card_key),
             target_enemy: state.target_enemy.as_ref().map(|t| {
                 let shield_f = (t.has_shield && t.shield_frac.is_finite() && t.shield_frac > 0.0)
                     .then(|| enemy_bar_frame_down(t.shield_frac));
                 (
-                    t.display_name.clone(),
+                    hash_str(&t.display_name),
                     t.level,
                     enemy_bar_frame_down(t.health_frac),
                     shield_f,
                     t.health_kind,
                     t.threat,
+                    state.target_enemy_is_badass,
                 )
             }),
             boss_enemy: state.boss_enemy.as_ref().map(|b| {
                 let shield_f = (b.has_shield && b.shield_frac.is_finite() && b.shield_frac > 0.0)
                     .then(|| enemy_bar_frame_down(b.shield_frac));
                 (
-                    b.display_name.clone(),
+                    hash_str(&b.display_name),
                     b.level,
                     enemy_bar_frame_down(b.health_frac),
                     shield_f,
                 )
             }),
-            world_discovery: state.world_discovery.clone(),
-            echo_caller: state.echo_caller.clone(),
-            mission_fanfare: state.mission_fanfare.clone(),
+            world_discovery_hash: state.world_discovery.as_ref().map(hash_world_discovery),
+            echo_caller_hash: state.echo_caller.as_ref().map(hash_echo_caller),
+            mission_fanfare: state
+                .mission_fanfare
+                .as_ref()
+                .map(|mf| (mf.kind, hash_mission_fanfare_fields(mf))),
             hud_bootup: state.hud_bootup,
-            dialog_subtitle: state.dialog_subtitle.clone(),
+            dialog_subtitle_hash: state
+                .dialog_subtitle
+                .as_ref()
+                .map(|(speaker, line)| hash_str_pair(speaker, line)),
             hud_booted: state.hud_booted,
-            world_waypoint: state.world_waypoint.and_then(|wp| {
-                (wp.screen_x.is_finite() && wp.screen_y.is_finite()).then(|| {
-                    let scale = if wp.scale.is_finite() {
-                        wp.scale.clamp(HUD_WAYPOINT_SCALE_MIN, HUD_WAYPOINT_SCALE_MAX)
-                    } else {
-                        HUD_WAYPOINT_SCALE_MAX
-                    };
-                    let angle = if !wp.on_screen && wp.edge_angle_deg.is_finite() {
-                        wp.edge_angle_deg.round() as i32
-                    } else {
-                        0
-                    };
-                    (
-                        wp.screen_x.round() as i32,
-                        wp.screen_y.round() as i32,
-                        wp.on_screen,
-                        angle,
-                        wp.elevation_sign.clamp(-1, 1),
-                        wp.is_optional,
-                        (scale * 100.0).round() as u16,
-                    )
-                })
-            }),
+            world_waypoint_visible: wp_discrete.is_some(),
+            world_waypoint_optional: wp_discrete.unwrap_or(false),
             xp_popups_summary: hash_xp_popups_summary(&state.xp_popups),
         }
     }
 }
 
-/// Deterministic FNV-1a 64-bit identity hash over a [`HudGroundLootCardView`] used to detect
-/// `None <-> Some` and item-to-item transitions for the 60 Hz `p1.outerequip` slide tween.
+/// Deterministic length-delimited FNV-1a 64-bit identity hash over a [`HudGroundLootCardView`]
+/// used to detect `None <-> Some` and item-to-item transitions for the 60 Hz `p1.outerequip`
+/// slide tween and [`DiscreteHudKey`] without heap allocations.
 fn hash_ground_loot_card_key(card: &HudGroundLootCardView) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let mix = |h: &mut u64, byte: u8| {
-        *h ^= u64::from(byte);
-        *h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    };
-    let mix_str = |h: &mut u64, s: &str| {
-        for &b in s.as_bytes() {
-            mix(h, b);
-        }
-        mix(h, 0xff);
-    };
-    mix_str(&mut h, &card.title);
-    mix_str(&mut h, &card.rarity_name);
-    mix_str(&mut h, &card.manufacturer);
-    mix_str(&mut h, &card.item_kind_label);
-    for b in card.level_req.to_le_bytes() {
-        mix(&mut h, b);
+    let mut h = Fnv1a64::new();
+    h.write_str(&card.title);
+    h.write_str(&card.rarity_name);
+    h.write_str(&card.manufacturer);
+    h.write_str(&card.item_kind_label);
+    h.write_u32(card.level_req);
+    h.write_u32(card.value_credits);
+    h.write_opt_str(card.element_label.as_deref());
+    h.write_opt_str(card.action_prompt.as_deref());
+    h.write_u64(card.stat_rows.len() as u64);
+    for row in &card.stat_rows {
+        h.write_str(&row.label);
+        h.write_str(&row.value);
+        h.write_u32(row.compare.frame_index());
+        h.write_opt_str(row.icon.as_deref());
     }
-    for b in card.value_credits.to_le_bytes() {
-        mix(&mut h, b);
-    }
-    if let Some(ref elem) = card.element_label {
-        mix(&mut h, 1);
-        mix_str(&mut h, elem);
-    } else {
-        mix(&mut h, 0);
-    }
-    if let Some(ref prompt) = card.action_prompt {
-        mix(&mut h, 1);
-        mix_str(&mut h, prompt);
-    } else {
-        mix(&mut h, 0);
-    }
-    h
+    h.finish()
 }
 
-/// Deterministic FNV-1a 64-bit hash over `ammo_pools` (`O(7)` zero-allocation) for [`DiscreteInventoryKey`].
+/// Deterministic length-delimited FNV-1a 64-bit hash over `ammo_pools` (`O(7)` zero-allocation)
+/// for [`DiscreteInventoryKey`].
 fn hash_ammo_pools(pools: &[InventoryAmmoView]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let mix = |h: &mut u64, byte: u8| {
-        *h ^= u64::from(byte);
-        *h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    };
+    let mut h = Fnv1a64::new();
+    h.write_u64(pools.len() as u64);
     for pool in pools {
-        for &b in pool.key.as_bytes() {
-            mix(&mut h, b);
-        }
-        mix(&mut h, 0xff);
-        for b in pool.current.to_le_bytes() {
-            mix(&mut h, b);
-        }
-        for b in pool.max.to_le_bytes() {
-            mix(&mut h, b);
-        }
-        mix(&mut h, u8::from(pool.active));
+        h.write_str(&pool.key);
+        h.write_i32(pool.current);
+        h.write_i32(pool.max);
+        h.write_bool(pool.active);
     }
-    h
+    h.finish()
 }
 
 /// Zero-allocation O(1) discrete StatusMenu/Inventory cache key backed by
@@ -1158,9 +1309,9 @@ impl DiscreteInventoryKey {
     }
 }
 
-/// Unified discrete UI cache key switching cleanly between gameplay HUD and open Inventory modes
-/// so open/close transitions always invalidate the cached GPU texture immediately.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Unified zero-allocation (`Copy`) discrete UI cache key switching cleanly between gameplay HUD
+/// and open Inventory modes so open/close transitions always invalidate the cached GPU texture immediately.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DiscreteUiKey {
     Hud(Option<DiscreteHudKey>),
     Inventory(DiscreteInventoryKey),
@@ -1176,9 +1327,40 @@ enum HudFrameAction {
     ReuseCache,
 }
 
+/// Compares continuous and non-waypoint fields between `cur` and `prev` when only
+/// `world_waypoint` differs with sub-pixel jitter (same [`QuantizedWaypointMotion`]; **UNVERIFIED**
+/// host cadence heuristic).
+fn hud_state_non_waypoint_differs(
+    cur: &Bl2HudState,
+    prev: &Bl2HudState,
+    hud: Option<&HudSnapshot>,
+    overlay: Option<&Bl2HudSkillClassOverlay>,
+) -> bool {
+    cur.crosshair_bloom != prev.crosshair_bloom
+        || cur.skill_active_remaining != prev.skill_active_remaining
+        || cur.skill_cooldown_remaining != prev.skill_cooldown_remaining
+        || cur.bleedout_remaining != prev.bleedout_remaining
+        || cur.ffyl_remaining_ratio != prev.ffyl_remaining_ratio
+        || cur.active_buffs != prev.active_buffs
+        || cur.xp_popups != prev.xp_popups
+        || cur.minimap != prev.minimap
+        || cur.uncovered_fog_blobs != prev.uncovered_fog_blobs
+        || cur.boss_intro_card != prev.boss_intro_card
+        || cur.weapon_rarity_color != prev.weapon_rarity_color
+        || cur.dialog_subtitle_duration_sec != prev.dialog_subtitle_duration_sec
+        || cur.target_enemy != prev.target_enemy
+        || cur.boss_enemy != prev.boss_enemy
+        || DiscreteHudKey::from_state_with_overlay(cur, hud, overlay, false, None)
+            != DiscreteHudKey::from_state_with_overlay(prev, hud, overlay, false, None)
+}
+
 /// Returns `true` when gameplay HUD state has an active transient animation or continuous float
 /// delta that warrants `30-60 Hz` pacing instead of zero-churn event-driven idle caching
 /// ([`HUD_IDLE_REFRESH_INTERVAL_SEC`]; **UNVERIFIED** host heuristic).
+///
+/// Continuous 3D `world_waypoint` screen-coordinate panning feeds strictly into this 30 Hz path
+/// via [`quantize_world_waypoint_motion`], while a stationary camera (including sub-pixel float
+/// jitter below one quantized stage pixel/degree/percent) stays idle (`false` -> 0 Hz Ruffle work).
 #[allow(clippy::too_many_arguments)]
 fn hud_has_active_animation(
     state: Option<&Bl2HudState>,
@@ -1216,9 +1398,24 @@ fn hud_has_active_animation(
     }) {
         return true;
     }
-    match (state, last_state) {
-        (Some(cur), Some(prev)) if cur != prev => true,
-        (Some(cur), _) => {
+    let state_changed_for_motion = match (state, last_state) {
+        (Some(cur), Some(prev)) => {
+            if cur.world_waypoint == prev.world_waypoint {
+                cur != prev
+            } else {
+                quantize_world_waypoint_motion(cur.world_waypoint)
+                    != quantize_world_waypoint_motion(prev.world_waypoint)
+                    || hud_state_non_waypoint_differs(cur, prev, hud, overlay)
+            }
+        }
+        (None, Some(_)) => true,
+        _ => false,
+    };
+    if state_changed_for_motion {
+        return true;
+    }
+    match state {
+        Some(cur) => {
             (cur.crosshair_bloom.is_finite() && cur.crosshair_bloom > 0.0)
                 || cur.skill_active_remaining.is_some()
                 || (cur.skill_cooldown_remaining.is_finite() && cur.skill_cooldown_remaining > 0.0)
@@ -1232,8 +1429,7 @@ fn hud_has_active_animation(
                 || cur.mission_fanfare.is_some()
                 || cur.hud_bootup.is_some_and(|b| b.active)
         }
-        (None, Some(_)) => true,
-        (None, None) => false,
+        None => false,
     }
 }
 
@@ -1289,7 +1485,7 @@ enum CadenceMode {
 
 /// Discrete key input passed into [`HudCadence::decide`], allowing the idle gameplay HUD fast path
 /// to skip constructing [`DiscreteHudKey`] when the full [`Bl2HudState`] is byte-for-byte equal.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DiscreteKeyInput {
     /// Mode does not track discrete keys (`CadenceMode::EveryFrame`).
     Unused,
@@ -1300,7 +1496,7 @@ enum DiscreteKeyInput {
 }
 
 /// Pure, GPU-free cadence and dirty-state tracker for [`WindowedUiLayer`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 struct HudCadence {
     dt_accum: f32,
     dirty: bool,
@@ -2043,9 +2239,16 @@ impl WindowedUiLayer {
     /// Updates the projected 3D world-space mission waypoint pushed onto `UI_HUD/HUD.swf`'s
     /// native `"objective clip"` (`_root.WorldSpaceClip.SubPanel.ow_obj0`) whenever `bl2_state`
     /// does not already specify `world_waypoint` directly (lane L7-4, **UNVERIFIED** live).
+    ///
+    /// Only discrete visibility (`None <-> Some`) or primary/optional changes invalidate
+    /// [`HudCadence`] immediately; continuous camera-pan coordinates flow through
+    /// [`hud_has_active_animation`] so Ruffle stays strictly capped at
+    /// [`HUD_ACTIVE_REFRESH_INTERVAL_SEC`] (`30 Hz`; **UNVERIFIED** host cadence tuning).
     pub fn set_world_waypoint(&mut self, waypoint: Option<WorldWaypointHudState>) {
-        if self.hud_world_waypoint != waypoint {
-            self.hud_world_waypoint = waypoint;
+        let prev_discrete = world_waypoint_discrete_key(self.hud_world_waypoint);
+        let next_discrete = world_waypoint_discrete_key(waypoint);
+        self.hud_world_waypoint = waypoint;
+        if prev_discrete != next_discrete {
             self.hud_cache.cadence.invalidate();
         }
     }
@@ -8292,6 +8495,581 @@ mod tests {
         assert!(!hud_has_active_animation(
             Some(&idle),
             Some(&idle),
+            None,
+            None,
+            None,
+            false,
+            0.0,
+        ));
+    }
+
+    #[test]
+    fn wa3_discrete_hud_key_is_copy_and_detects_every_discrete_text_and_value_change() {
+        use crate::hud_movie::{
+            BossEnemyHudState, HudGroundLootStatRow, HudLootCompareArrow, MissionTrackerLine,
+            TargetEnemyHudState,
+        };
+
+        fn assert_copy<T: Copy>() {}
+        assert_copy::<DiscreteHudKey>();
+        assert_copy::<DiscreteUiKey>();
+        assert_copy::<DiscreteKeyInput>();
+        assert_copy::<HudCadence>();
+
+        // Length-delimited FNV-1a pair hashing prevents boundary collisions.
+        assert_ne!(hash_str_pair("ab", "c"), hash_str_pair("a", "bc"));
+        assert_ne!(hash_str_pair("", "a"), hash_str_pair("a", ""));
+
+        let base = sample_state();
+        let k_base = DiscreteHudKey::from_state(&base, None);
+        // Copy semantics: reusing `k_base` by value multiple times compiles without `.clone()`.
+        assert_eq!(k_base, k_base);
+
+        // 1. Optional and owned string fields detect `None <-> Some("") <-> Some("A") <-> Some("B")`.
+        let mut s = base.clone();
+        s.weapon_title = Some(String::new());
+        let k_wt_empty = DiscreteHudKey::from_state(&s, None);
+        assert_ne!(k_base, k_wt_empty);
+        s.weapon_title = Some("Synth Repeater".to_string());
+        let k_wt_a = DiscreteHudKey::from_state(&s, None);
+        assert_ne!(k_wt_empty, k_wt_a);
+        s.weapon_title = Some("Synth Shotgun".to_string());
+        assert_ne!(k_wt_a, DiscreteHudKey::from_state(&s, None));
+
+        let mut s = base.clone();
+        s.skill_icon_path = None;
+        let k_icon_none = DiscreteHudKey::from_state(&s, None);
+        s.skill_icon_path = Some("SynthIcons/Alpha.swf".to_string());
+        let k_icon_a = DiscreteHudKey::from_state(&s, None);
+        s.skill_icon_path = Some("SynthIcons/Beta.swf".to_string());
+        let k_icon_b = DiscreteHudKey::from_state(&s, None);
+        assert_ne!(k_icon_none, k_icon_a);
+        assert_ne!(k_icon_a, k_icon_b);
+
+        let mut s = base.clone();
+        s.class_mod_text = "Synth Mod A".to_string();
+        let k_cm_a = DiscreteHudKey::from_state(&s, None);
+        assert_ne!(k_base, k_cm_a);
+        s.class_mod_text = "Synth Mod B".to_string();
+        assert_ne!(k_cm_a, DiscreteHudKey::from_state(&s, None));
+
+        let mut s = base.clone();
+        s.injured_title = Some("SYNTH DOWN".to_string());
+        let k_inj = DiscreteHudKey::from_state(&s, None);
+        assert_ne!(k_base, k_inj);
+        s.injured_tip = Some("SYNTH TIP".to_string());
+        assert_ne!(k_inj, DiscreteHudKey::from_state(&s, None));
+
+        let mut s = base.clone();
+        s.second_wind_text = Some("SYNTH WIND".to_string());
+        assert_ne!(k_base, DiscreteHudKey::from_state(&s, None));
+
+        let mut s = base.clone();
+        s.status_toast = Some("SYNTH TOAST".to_string());
+        assert_ne!(k_base, DiscreteHudKey::from_state(&s, None));
+
+        // 2. Mission tracker detects mission title, turn-in flag, turn-in label, and line edits.
+        let mut s = base.clone();
+        let mut tracker = MissionTrackerState::new(
+            "Synth Mission Alpha",
+            vec![MissionTrackerLine::new("Reach synth beacon", false, false)],
+        );
+        s.mission_tracker = Some(tracker.clone());
+        let k_mt_0 = DiscreteHudKey::from_state(&s, None);
+        assert_ne!(k_base, k_mt_0);
+
+        tracker.lines[0].complete = true;
+        s.mission_tracker = Some(tracker.clone());
+        let k_mt_1 = DiscreteHudKey::from_state(&s, None);
+        assert_ne!(k_mt_0, k_mt_1);
+
+        tracker.lines[0].optional = true;
+        s.mission_tracker = Some(tracker.clone());
+        let k_mt_2 = DiscreteHudKey::from_state(&s, None);
+        assert_ne!(k_mt_1, k_mt_2);
+
+        tracker.turn_in = true;
+        s.mission_tracker = Some(tracker.clone());
+        let k_mt_3 = DiscreteHudKey::from_state(&s, None);
+        assert_ne!(k_mt_2, k_mt_3);
+
+        tracker.turn_in_label = Some("TURN IN SYNTH".to_string());
+        s.mission_tracker = Some(tracker);
+        assert_ne!(k_mt_3, DiscreteHudKey::from_state(&s, None));
+
+        // 3. Use prompt detects frame/text pair boundaries without aliasing.
+        let mut s = base.clone();
+        s.use_prompt = Some(UsePromptState::new("ab", "c"));
+        let k_up_a = DiscreteHudKey::from_state(&s, None);
+        s.use_prompt = Some(UsePromptState::new("a", "bc"));
+        let k_up_b = DiscreteHudKey::from_state(&s, None);
+        assert_ne!(k_base, k_up_a);
+        assert_ne!(k_up_a, k_up_b);
+
+        // 4. Ground loot card detects presence, title, rarity/value, and stat row changes.
+        let mut card = HudGroundLootCardView::default();
+        card.title = "Synth Blaster".to_string();
+        let k_loot_a = DiscreteHudKey::from_state_with_overlay(&base, None, None, false, Some(&card));
+        assert_ne!(k_base, k_loot_a);
+        card.stat_rows.push(HudGroundLootStatRow::new(
+            "Damage",
+            "42",
+            HudLootCompareArrow::Better,
+        ));
+        let k_loot_b = DiscreteHudKey::from_state_with_overlay(&base, None, None, false, Some(&card));
+        assert_ne!(k_loot_a, k_loot_b);
+
+        // 5. Target enemy (name + badass flag) and boss enemy (name).
+        let mut s = base.clone();
+        s.target_enemy = Some(TargetEnemyHudState {
+            display_name: "Synth Raider A".to_string(),
+            level: 5,
+            health_frac: 1.0,
+            shield_frac: 0.0,
+            has_shield: false,
+            health_kind: EnemyBarHealthKind::Flesh,
+            threat: EnemyBarThreatKind::Normal,
+        });
+        let k_te_a = DiscreteHudKey::from_state(&s, None);
+        s.target_enemy.as_mut().unwrap().display_name = "Synth Raider B".to_string();
+        let k_te_b = DiscreteHudKey::from_state(&s, None);
+        assert_ne!(k_te_a, k_te_b);
+        s.target_enemy_is_badass = true;
+        assert_ne!(k_te_b, DiscreteHudKey::from_state(&s, None));
+
+        let mut s = base.clone();
+        s.boss_enemy = Some(BossEnemyHudState {
+            display_name: "Synth Warden A".to_string(),
+            level: 10,
+            health_frac: 1.0,
+            shield_frac: 0.0,
+            has_shield: false,
+        });
+        let k_be_a = DiscreteHudKey::from_state(&s, None);
+        s.boss_enemy.as_mut().unwrap().display_name = "Synth Warden B".to_string();
+        assert_ne!(k_be_a, DiscreteHudKey::from_state(&s, None));
+
+        // 6. Story HUD banners: world discovery, ECHO caller, mission fanfare, dialog subtitle.
+        let mut s = base.clone();
+        s.world_discovery = Some(WorldDiscoveryHudState {
+            area_name: "Synth Ridge".to_string(),
+            discovered_label: None,
+            is_first_discovery: true,
+            sequence_id: 1,
+        });
+        let k_wd_a = DiscreteHudKey::from_state(&s, None);
+        assert_ne!(k_base, k_wd_a);
+        s.world_discovery.as_mut().unwrap().sequence_id = 2;
+        assert_ne!(k_wd_a, DiscreteHudKey::from_state(&s, None));
+
+        let mut s = base.clone();
+        s.echo_caller = Some(EchoCallerHudState {
+            caller_name: "Synth Voice".to_string(),
+            portrait_url: None,
+            static_interference: false,
+            active: true,
+        });
+        let k_ec_a = DiscreteHudKey::from_state(&s, None);
+        assert_ne!(k_base, k_ec_a);
+        s.echo_caller.as_mut().unwrap().static_interference = true;
+        assert_ne!(k_ec_a, DiscreteHudKey::from_state(&s, None));
+
+        let mut s = base.clone();
+        s.mission_fanfare = Some(MissionFanfareHudState {
+            kind: MissionFanfareKind::Accepted,
+            mission_title: "Synth Quest".to_string(),
+            detail_text: None,
+            sequence_id: 1,
+        });
+        let k_mf_a = DiscreteHudKey::from_state(&s, None);
+        assert_ne!(k_base, k_mf_a);
+        s.mission_fanfare.as_mut().unwrap().kind = MissionFanfareKind::Completed;
+        assert_ne!(k_mf_a, DiscreteHudKey::from_state(&s, None));
+
+        let mut s = base.clone();
+        s.dialog_subtitle = Some(("ab".to_string(), "c".to_string()));
+        let k_sub_a = DiscreteHudKey::from_state(&s, None);
+        s.dialog_subtitle = Some(("a".to_string(), "bc".to_string()));
+        assert_ne!(k_sub_a, DiscreteHudKey::from_state(&s, None));
+
+        // 7. World waypoint tracks visibility + primary/optional ONLY; continuous pan coords stay out.
+        let wp_a = WorldWaypointHudState {
+            screen_x: 640.0,
+            screen_y: 360.0,
+            on_screen: true,
+            edge_angle_deg: 0.0,
+            elevation_sign: 0,
+            is_optional: false,
+            scale: 0.65,
+        };
+        let wp_panned = WorldWaypointHudState {
+            screen_x: 1232.0,
+            screen_y: 410.0,
+            on_screen: false,
+            edge_angle_deg: 37.5,
+            elevation_sign: 1,
+            is_optional: false,
+            scale: 0.40,
+        };
+        let wp_optional = WorldWaypointHudState {
+            is_optional: true,
+            ..wp_panned
+        };
+        let wp_nan = WorldWaypointHudState {
+            screen_x: f32::NAN,
+            ..wp_a
+        };
+
+        let mut s = base.clone();
+        s.world_waypoint = Some(wp_a);
+        let k_wp_a = DiscreteHudKey::from_state(&s, None);
+        assert_ne!(k_base, k_wp_a, "showing waypoint must change DiscreteHudKey immediately");
+        assert!(k_wp_a.world_waypoint_visible);
+        assert!(!k_wp_a.world_waypoint_optional);
+
+        s.world_waypoint = Some(wp_panned);
+        let k_wp_panned = DiscreteHudKey::from_state(&s, None);
+        assert_eq!(
+            k_wp_a, k_wp_panned,
+            "continuous world_waypoint pan/edge/scale coords must NOT alter DiscreteHudKey"
+        );
+
+        s.world_waypoint = Some(wp_optional);
+        let k_wp_opt = DiscreteHudKey::from_state(&s, None);
+        assert_ne!(
+            k_wp_panned, k_wp_opt,
+            "primary <-> optional waypoint switch must change DiscreteHudKey immediately"
+        );
+
+        s.world_waypoint = Some(wp_nan);
+        assert_eq!(
+            DiscreteHudKey::from_state(&s, None),
+            k_base,
+            "non-finite waypoint coordinates must behave as hidden"
+        );
+    }
+
+    #[test]
+    fn wa3_world_waypoint_camera_pan_stays_capped_at_30hz_while_discrete_changes_render_immediately() {
+        use crate::hud_movie::MissionTrackerLine;
+
+        let mut cadence = HudCadence::default();
+        let mut state = sample_state();
+        state.world_waypoint = Some(WorldWaypointHudState {
+            screen_x: 640.0,
+            screen_y: 360.0,
+            on_screen: true,
+            edge_angle_deg: 0.0,
+            elevation_sign: 0,
+            is_optional: false,
+            scale: 0.65,
+        });
+
+        // Prime frame 0.
+        let key0 = hud_key(&state, None);
+        assert_eq!(
+            cadence.decide(
+                0.0,
+                CadenceMode::HudThrottled { active_motion: false },
+                false,
+                false,
+                key0,
+            ),
+            HudFrameAction::Render { advance_dt: 0.0 }
+        );
+        let mut last_rendered = state.clone();
+
+        // Simulate 120 Hz camera pan (dt = 1/120 s = 8.333 ms) shifting waypoint every single frame:
+        // frames 1..=3 (< 1/30 s) MUST return ReuseCache (CacheHit); frame 4 (>= 1/30 s) renders.
+        let dt_120hz = 1.0_f32 / 120.0;
+        for frame in 1..=3 {
+            state.world_waypoint.as_mut().unwrap().screen_x += 4.0;
+            state.world_waypoint.as_mut().unwrap().screen_y += 1.5;
+            let active_motion = hud_has_active_animation(
+                Some(&state),
+                Some(&last_rendered),
+                None,
+                None,
+                None,
+                false,
+                0.0,
+            );
+            assert!(active_motion, "panning waypoint frame {frame} must drive active_motion");
+            assert_eq!(
+                cadence.decide(
+                    dt_120hz,
+                    CadenceMode::HudThrottled { active_motion },
+                    true,
+                    false,
+                    hud_key(&state, None),
+                ),
+                HudFrameAction::ReuseCache,
+                "120 Hz pan frame {frame} (< 1/30 s) must NOT bypass 30 Hz Ruffle HUD cap"
+            );
+        }
+
+        // Frame 4 reaches 4/120 = 1/30 s -> renders once and updates last_rendered.
+        state.world_waypoint.as_mut().unwrap().screen_x += 4.0;
+        let active_motion = hud_has_active_animation(
+            Some(&state),
+            Some(&last_rendered),
+            None,
+            None,
+            None,
+            false,
+            0.0,
+        );
+        assert!(active_motion);
+        match cadence.decide(
+            dt_120hz,
+            CadenceMode::HudThrottled { active_motion },
+            true,
+            false,
+            hud_key(&state, None),
+        ) {
+            HudFrameAction::Render { advance_dt } => {
+                assert!(
+                    (advance_dt - HUD_ACTIVE_REFRESH_INTERVAL_SEC).abs() < 1e-4,
+                    "expected ~1/30 s accumulated advance_dt, got {advance_dt}"
+                );
+            }
+            HudFrameAction::ReuseCache => panic!("expected Render once accumulated dt >= 1/30 s"),
+        }
+        last_rendered = state.clone();
+
+        // Full 1.0 s continuous 120 Hz mouse-pan sweep stays strictly <= 30 Ruffle rasterizations.
+        let mut renders_in_1s = 0u32;
+        let mut cache_hits_in_1s = 0u32;
+        for step in 0..120 {
+            let wp = state.world_waypoint.as_mut().unwrap();
+            wp.screen_x = 300.0 + (step as f32) * 6.0;
+            wp.on_screen = wp.screen_x <= 1232.0;
+            wp.edge_angle_deg = if wp.on_screen { 0.0 } else { (step % 90) as f32 };
+            let active_motion = hud_has_active_animation(
+                Some(&state),
+                Some(&last_rendered),
+                None,
+                None,
+                None,
+                false,
+                0.0,
+            );
+            match cadence.decide(
+                dt_120hz,
+                CadenceMode::HudThrottled { active_motion },
+                true,
+                false,
+                hud_key(&state, None),
+            ) {
+                HudFrameAction::Render { .. } => {
+                    renders_in_1s += 1;
+                    last_rendered = state.clone();
+                }
+                HudFrameAction::ReuseCache => {
+                    cache_hits_in_1s += 1;
+                }
+            }
+        }
+        assert!(
+            renders_in_1s <= 30 && renders_in_1s >= 28,
+            "1.0 s of 120 Hz camera pan must stay capped at ~30 Hz (got {renders_in_1s} renders, {cache_hits_in_1s} hits)"
+        );
+        assert!(
+            cache_hits_in_1s >= 90,
+            "at least 75% of 120 Hz pan frames must reuse cached HUD texture (got {cache_hits_in_1s}/120)"
+        );
+
+        // WindowedUiLayer::set_world_waypoint must NOT mark cadence dirty on continuous pan coords,
+        // and MUST invalidate on show/hide or primary/optional transitions.
+        let mut layer = WindowedUiLayer::new();
+        let wp_1 = state.world_waypoint.unwrap();
+        layer.set_world_waypoint(Some(wp_1));
+        layer.hud_cache.cadence.dirty = false;
+        layer.set_world_waypoint(Some(WorldWaypointHudState {
+            screen_x: wp_1.screen_x + 25.0,
+            screen_y: wp_1.screen_y - 10.0,
+            on_screen: !wp_1.on_screen,
+            edge_angle_deg: 42.0,
+            elevation_sign: -1,
+            is_optional: wp_1.is_optional,
+            scale: 0.45,
+        }));
+        assert!(
+            !layer.hud_cache.cadence.dirty,
+            "continuous set_world_waypoint coordinate pan must not bypass 30 Hz cadence via dirty flag"
+        );
+        layer.set_world_waypoint(Some(WorldWaypointHudState {
+            is_optional: !wp_1.is_optional,
+            ..wp_1
+        }));
+        assert!(
+            layer.hud_cache.cadence.dirty,
+            "primary <-> optional waypoint switch must invalidate cadence immediately"
+        );
+        layer.hud_cache.cadence.dirty = false;
+        layer.set_world_waypoint(None);
+        assert!(
+            layer.hud_cache.cadence.dirty,
+            "hiding waypoint must invalidate cadence immediately"
+        );
+        layer.hud_cache.cadence.dirty = false;
+        layer.set_world_waypoint(Some(wp_1));
+        assert!(
+            layer.hud_cache.cadence.dirty,
+            "showing waypoint must invalidate cadence immediately"
+        );
+
+        // Mid-pan (< 1/30 s), discrete HUD changes (HP, ammo, prompt, objective, waypoint hide/show)
+        // STILL trigger immediate rasterization on that exact frame.
+        let fast_dt = 0.004;
+        state.world_waypoint.as_mut().unwrap().screen_x += 3.0;
+        assert_eq!(
+            cadence.decide(
+                fast_dt,
+                CadenceMode::HudThrottled { active_motion: true },
+                true,
+                false,
+                hud_key(&state, None),
+            ),
+            HudFrameAction::ReuseCache
+        );
+
+        state.health -= 20.0;
+        assert!(matches!(
+            cadence.decide(
+                fast_dt,
+                CadenceMode::HudThrottled { active_motion: true },
+                true,
+                false,
+                hud_key(&state, None),
+            ),
+            HudFrameAction::Render { .. }
+        ));
+
+        state.ammo_in_clip -= 1;
+        assert!(matches!(
+            cadence.decide(
+                fast_dt,
+                CadenceMode::HudThrottled { active_motion: true },
+                true,
+                false,
+                hud_key(&state, None),
+            ),
+            HudFrameAction::Render { .. }
+        ));
+
+        state.set_interact_prompt_text(Some("[E] OPEN"));
+        assert!(matches!(
+            cadence.decide(
+                fast_dt,
+                CadenceMode::HudThrottled { active_motion: true },
+                true,
+                false,
+                hud_key(&state, None),
+            ),
+            HudFrameAction::Render { .. }
+        ));
+
+        state.mission_tracker = Some(MissionTrackerState::new(
+            "Synth Objective Updated",
+            vec![MissionTrackerLine::new("Locate synth relay", false, false)],
+        ));
+        assert!(matches!(
+            cadence.decide(
+                fast_dt,
+                CadenceMode::HudThrottled { active_motion: true },
+                true,
+                false,
+                hud_key(&state, None),
+            ),
+            HudFrameAction::Render { .. }
+        ));
+
+        state.world_waypoint = None;
+        assert!(matches!(
+            cadence.decide(
+                fast_dt,
+                CadenceMode::HudThrottled { active_motion: true },
+                true,
+                false,
+                hud_key(&state, None),
+            ),
+            HudFrameAction::Render { .. }
+        ));
+    }
+
+    #[test]
+    fn wa3_stationary_camera_with_visible_world_waypoint_hits_zero_hz_idle_cache() {
+        let mut cadence = HudCadence::default();
+        let mut state = sample_state();
+        state.world_waypoint = Some(WorldWaypointHudState {
+            screen_x: 640.0,
+            screen_y: 360.0,
+            on_screen: true,
+            edge_angle_deg: 0.0,
+            elevation_sign: 0,
+            is_optional: false,
+            scale: 0.60,
+        });
+
+        let key0 = hud_key(&state, None);
+        assert_eq!(
+            cadence.decide(
+                0.0,
+                CadenceMode::HudThrottled { active_motion: false },
+                false,
+                false,
+                key0,
+            ),
+            HudFrameAction::Render { advance_dt: 0.0 }
+        );
+        let last_rendered = state.clone();
+
+        // Stationary camera with visible waypoint: 0 Hz idle Ruffle work across 180 frames (3.0 s),
+        // including tiny sub-pixel float jitter below 1 quantized stage pixel / 1% scale.
+        for frame in 1..=180 {
+            let jitter = if frame % 2 == 0 { 0.15_f32 } else { -0.15_f32 };
+            let mut cur = last_rendered.clone();
+            if frame > 60 {
+                let wp = cur.world_waypoint.as_mut().unwrap();
+                wp.screen_x += jitter;
+                wp.screen_y -= jitter;
+                wp.scale += 0.001;
+            }
+            let active_motion = hud_has_active_animation(
+                Some(&cur),
+                Some(&last_rendered),
+                None,
+                None,
+                None,
+                false,
+                0.0,
+            );
+            assert!(
+                !active_motion,
+                "stationary visible waypoint frame {frame} must stay idle (active_motion == false)"
+            );
+            assert_eq!(
+                cadence.decide(
+                    1.0 / 60.0,
+                    CadenceMode::HudThrottled { active_motion },
+                    true,
+                    false,
+                    hud_key(&cur, None),
+                ),
+                HudFrameAction::ReuseCache,
+                "stationary visible waypoint frame {frame} must hit 0 Hz idle cache"
+            );
+        }
+
+        // If a real non-waypoint animation starts on the same frame as sub-pixel jitter,
+        // `hud_has_active_animation` still detects it cleanly.
+        let mut jitter_plus_bloom = last_rendered.clone();
+        jitter_plus_bloom.world_waypoint.as_mut().unwrap().screen_x += 0.1;
+        jitter_plus_bloom.crosshair_bloom = 0.25;
+        assert!(hud_has_active_animation(
+            Some(&jitter_plus_bloom),
+            Some(&last_rendered),
             None,
             None,
             None,
