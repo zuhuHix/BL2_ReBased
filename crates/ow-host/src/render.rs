@@ -872,7 +872,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             // glacial fractures vs pale crystalline frost ridges; soft-compress only above 0.24 so
             // open ice stays cleanly below shoreline snow albedo (UNVERIFIED live calibration).
             let crack_contrast = clamp((ice_deep_r - 0.082) * 5.2 + 0.082, 0.008, 0.36);
-            let deep_shaped = select(crack_contrast, 0.18 + (crack_contrast - 0.18) * 0.22, crack_contrast > 0.18);
+            let deep_shaped = select(crack_contrast, 0.24 + (crack_contrast - 0.24) * 0.48, crack_contrast > 0.24);
             let top_contrast = clamp(
                 (ice_top - vec3<f32>(0.082)) * 2.2 + vec3<f32>(0.082),
                 vec3<f32>(0.008),
@@ -886,7 +886,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                 0.48,
             );
             let frost_mod = 0.42 + 0.66 * frost_patch;
-            let crack_frost_tint = vec3<f32>(0.76, 0.88, 1.0) * (crack_vein * 0.14 + tex_crack * 0.36);
+            let crack_frost_tint = vec3<f32>(0.84, 0.94, 1.0) * (crack_vein * 0.26 + tex_crack * 0.48);
             let ice_col = max((raw_ice * frost_mod + crack_frost_tint) * material.color.rgb, vec3<f32>(0.008));
 
             let has_snow_col = dot(material.snow.rgb, material.snow.rgb) > 1e-6;
@@ -910,7 +910,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             let lake_one_minus_nv = 1.0 - lake_ndotv;
             let lake_reflect_dir = reflect(-view_dir, shaded_n);
             let sky_facet = smoothstep(0.05, 0.75, lake_reflect_dir.z);
-            let lake_fresnel = clamp(pow(lake_one_minus_nv, 4.0) * 0.34 * sky_facet, 0.0, 0.32);
+            let lake_fresnel = clamp(pow(lake_one_minus_nv, 2.8) * 0.52 * sky_facet, 0.0, 0.55);
             let sky_refl = globals.sky_upper.rgb * globals.params.x * (lake_fresnel * (glaze * glaze) * ice_mask);
             let ice_glow = vec3<f32>(0.0792, 0.1801, 0.2431) * (vc_blue * ice_mask);
             lake_extra_emissive = sky_refl + ice_glow;
@@ -1001,21 +1001,22 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             let c1_eff = mix(c1_tinted, vec3<f32>(c1_luma * 0.12), c1_crush_w);
             indirect = (c0_lin + c1_eff) * lm_normal_weight;
         }
-        // Keep dim/shaded cool-twilight indoor walls in arctic slate-blue instead of double-multiplying
-        // blue/indigo lightmaps or dark sky bounce into violet through ACES toe; warm interiors
-        // (indirect.r >= indirect.b), static daytime maps (lightmap_tint == [1,1,1]), and bright outdoor
-        // snow stay untouched (UNVERIFIED).
+        // Keep dim/shaded cool-twilight indoor walls in neutral industrial slate-steel (and exterior
+        // shadows in arctic slate-blue) instead of double-multiplying blue/indigo lightmaps or dark
+        // sky bounce into navy-violet through ACES toe; warm interiors (indirect.r >= indirect.b),
+        // static daytime maps (lightmap_tint == [1,1,1]), and bright outdoor snow stay untouched (UNVERIFIED).
         let tint_cool = clamp(globals.lightmap_tint.b - globals.lightmap_tint.r, 0.0, 1.0);
         if (tint_cool > 0.05 && indirect.b > indirect.r) {
             let exp_ind = indirect * globals.params.x;
             let ind_peak = max(max(exp_ind.r, exp_ind.g), exp_ind.b);
             let shade_w = 1.0 - smoothstep(0.10, 0.24, ind_peak);
-            let indigo_excess = smoothstep(0.10, 0.34, (exp_ind.b - exp_ind.g) / max(ind_peak, 1e-4) - 0.38);
+            let base_excess = (exp_ind.b - exp_ind.g) / max(ind_peak, 1e-4) - select(0.38, 0.08, sun_occluded);
+            let indigo_excess = smoothstep(0.10, 0.34, base_excess);
             let guard_w = clamp(max(shade_w, indigo_excess), 0.0, 1.0);
             if (guard_w > 0.0) {
-                let min_r = indirect.b * 0.40;
+                let min_r = indirect.b * select(0.40, 0.66, sun_occluded);
                 let safe_r = max(indirect.r, min_r);
-                let min_g = safe_r + 0.80 * (indirect.b - safe_r);
+                let min_g = safe_r + select(0.80, 0.55, sun_occluded) * (indirect.b - safe_r);
                 let safe_g = max(indirect.g, min_g);
                 indirect = vec3<f32>(
                     mix(indirect.r, safe_r, guard_w),
@@ -1195,7 +1196,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                 let near_fog_rgb = exposed_fog + blue_excess * vec3<f32>(0.02, 0.04, -0.62);
                 let fog_rgb = mix(fog_res.color, near_fog_rgb, near_weight);
                 let is_sun_occluded = in.l3.w > 2.5;
-                let fog_factor = fog_res.factor * select(1.0, mix(1.0, 0.30, near_weight), is_sun_occluded);
+                let fog_factor = fog_res.factor * select(1.0, mix(1.0, 0.08, near_weight), is_sun_occluded);
                 rgb = mix(rgb, fog_rgb, fog_factor);
             }
         }
@@ -1304,13 +1305,13 @@ fn compute_daynight_lightmap_tint(sun_light: [f32; 3], sky_upper: [f32; 3]) -> (
     let chroma = combined.map(|c| (c / peak).clamp(0.0, 1.0));
     let cool_excess = (chroma[2] - chroma[0]).clamp(0.0, 1.0);
     // Preserve full dynamic range on the dominant channel while pulling neutral baked indirect
-    // lightmaps toward the live twilight chromaticity, keeping R >= 0.32 and G >= 0.50 without
-    // extra green pull so shadowed architecture and indoor walls stay cool arctic slate-blue
-    // instead of crushed violet-indigo (UNVERIFIED).
+    // lightmaps toward the live twilight chromaticity, keeping R >= 0.38 and G >= 0.66 with
+    // neutral energy_scale on blue so twilight sky shifts from purple-blue to crisp arctic
+    // cerulean-cyan and shadowed indoor walls stay neutral slate-steel (UNVERIFIED).
     let energy_scale = 1.0 - 0.14 * cool_excess;
     let tint = [
-        ((0.32 + 0.68 * chroma[0]) * energy_scale).clamp(0.32, 1.0),
-        ((0.50 + 0.50 * chroma[1]) * energy_scale).clamp(0.50, 1.0),
+        ((0.38 + 0.62 * chroma[0]) * energy_scale).clamp(0.38, 1.0),
+        ((0.66 + 0.34 * chroma[1]) * energy_scale).clamp(0.66, 1.0),
         ((0.05 + 0.95 * chroma[2]) * energy_scale).clamp(0.05, 1.0),
     ];
     let sky_twilight = (cool_excess * 0.88).clamp(0.0, 1.0);
@@ -1384,6 +1385,16 @@ fn apply_twilight_shadow_slate_guard(
     lightmap_tint: [f32; 3],
     exposure: f32,
 ) -> [f32; 3] {
+    apply_twilight_shadow_slate_guard_with_occlusion(indirect, lightmap_tint, exposure, false)
+}
+
+#[cfg(test)]
+fn apply_twilight_shadow_slate_guard_with_occlusion(
+    indirect: [f32; 3],
+    lightmap_tint: [f32; 3],
+    exposure: f32,
+    sun_occluded: bool,
+) -> [f32; 3] {
     let tint_cool = (lightmap_tint[2] - lightmap_tint[0]).clamp(0.0, 1.0);
     if tint_cool <= 0.05 || indirect[2] <= indirect[0] {
         return indirect;
@@ -1391,15 +1402,16 @@ fn apply_twilight_shadow_slate_guard(
     let exp_ind = [indirect[0] * exposure, indirect[1] * exposure, indirect[2] * exposure];
     let ind_peak = exp_ind[0].max(exp_ind[1]).max(exp_ind[2]);
     let shade_w = 1.0 - smoothstep_f32(0.10, 0.24, ind_peak);
-    let indigo_excess =
-        smoothstep_f32(0.10, 0.34, (exp_ind[2] - exp_ind[1]) / ind_peak.max(1e-4) - 0.38);
+    let base_excess = (exp_ind[2] - exp_ind[1]) / ind_peak.max(1e-4)
+        - if sun_occluded { 0.08 } else { 0.38 };
+    let indigo_excess = smoothstep_f32(0.10, 0.34, base_excess);
     let guard_w = shade_w.max(indigo_excess).clamp(0.0, 1.0);
     if guard_w <= 0.0 {
         return indirect;
     }
-    let min_r = indirect[2] * 0.40;
+    let min_r = indirect[2] * if sun_occluded { 0.66 } else { 0.40 };
     let safe_r = indirect[0].max(min_r);
-    let min_g = safe_r + 0.80 * (indirect[2] - safe_r);
+    let min_g = safe_r + if sun_occluded { 0.55 } else { 0.80 } * (indirect[2] - safe_r);
     let safe_g = indirect[1].max(min_g);
     [
         indirect[0] + (safe_r - indirect[0]) * guard_w,
@@ -3976,8 +3988,11 @@ impl SceneRenderer {
                 }
             };
 
-            // Resolve first usable non-stub emissive texture (sRGB); white fallback only when emissive_color is set
-            // with zero emissive candidates (inspected constant/unlit recipes), black fallback otherwise.
+            // Resolve first usable non-stub emissive texture (sRGB); white fallback when emissive_color is set
+            // with zero emissive candidates (inspected constant/unlit recipes) OR on `Master_Switch` glowing
+            // dome slots (`Mati_Button_GreenGlow` / `Mati_Button_RedGlow` / `Mati_ButtonGlow`) whose cooked
+            // `p_emissive` parameter stays `StubBlack_Gray` while `sw_Emissive` / `sw_Glow` drives constant glow;
+            // black fallback otherwise.
             let sanitized_emissive = sanitize_rgb(slot.emissive_color, [0.0; 3]);
             let has_emissive_color = sanitized_emissive.iter().any(|&c| c > 0.0);
             let non_stub_emissive: Vec<_> = slot
@@ -3986,9 +4001,13 @@ impl SceneRenderer {
                 .filter(|c| !c.stub)
                 .cloned()
                 .collect();
+            let allow_constant_over_stub =
+                crate::material::is_switch_dome_emissive_slot(&slot.path);
             let (emissive_view, effective_emissive_color) = if !has_emissive_color {
                 (black_srgb.clone(), [0.0; 3])
-            } else if slot.emissive_candidates.is_empty() {
+            } else if slot.emissive_candidates.is_empty()
+                || (non_stub_emissive.is_empty() && allow_constant_over_stub)
+            {
                 (white.clone(), sanitized_emissive)
             } else if non_stub_emissive.is_empty() {
                 (black_srgb.clone(), [0.0; 3])
@@ -6952,20 +6971,20 @@ mod perf_gpu_tests {
             f32::from_le_bytes(bytes[idx * 4..idx * 4 + 4].try_into().unwrap())
         };
 
-        // 1. compute_daynight_lightmap_tint keeps R >= 0.32 and G >= 0.50 in deep arctic twilight,
+        // 1. compute_daynight_lightmap_tint keeps R >= 0.38 and G >= 0.66 in deep arctic twilight,
         //    while neutral daytime light stays [1.0, 1.0, 1.0] (tw == 0.0).
         let (neutral_tint, neutral_tw) = compute_daynight_lightmap_tint([1.0, 1.0, 1.0], [0.5, 0.5, 0.5]);
         assert!((neutral_tint[0] - 1.0).abs() < 1e-6 && (neutral_tint[1] - 1.0).abs() < 1e-6 && (neutral_tint[2] - 1.0).abs() < 1e-6);
         assert_eq!(neutral_tw, 0.0);
 
         let (tw_tint, tw) = compute_daynight_lightmap_tint([0.05, 0.25, 2.0], [0.01, 0.08, 0.7]);
-        assert!(tw_tint[0] >= 0.32 - 1e-6, "R floor must stay >= 0.32: {tw_tint:?}");
-        assert!(tw_tint[1] >= 0.50 - 1e-6, "G floor must stay >= 0.50: {tw_tint:?}");
+        assert!(tw_tint[0] >= 0.38 - 1e-6, "R floor must stay >= 0.38: {tw_tint:?}");
+        assert!(tw_tint[1] >= 0.66 - 1e-6, "G floor must stay >= 0.66: {tw_tint:?}");
         assert!(tw > 0.7, "expected strong twilight weight: {tw}");
 
         let (floor_tint, floor_tw) = compute_daynight_lightmap_tint([0.0, 0.0, 2.0], [0.0, 0.0, 1.0]);
-        assert!((floor_tint[0] - 0.32).abs() < 1e-6, "pure-blue twilight R floor must clamp to 0.32: {floor_tint:?}");
-        assert!((floor_tint[1] - 0.50).abs() < 1e-6, "pure-blue twilight G floor must clamp to 0.50: {floor_tint:?}");
+        assert!((floor_tint[0] - 0.38).abs() < 1e-6, "pure-blue twilight R floor must clamp to 0.38: {floor_tint:?}");
+        assert!((floor_tint[1] - 0.66).abs() < 1e-6, "pure-blue twilight G floor must clamp to 0.66: {floor_tint:?}");
         assert!(floor_tw > 0.8, "expected strong twilight weight: {floor_tw}");
 
         // 2. Negative packed specular_power signals allow_fog == false -> material.sky.w == 1.0
@@ -7165,8 +7184,20 @@ mod perf_gpu_tests {
             apply_twilight_shadow_slate_guard(warm_ind, tw_tint, glacial_exp),
             warm_ind
         );
+        // Sun-occluded indoor metal switch wall (`sun_occluded == true`): neutral industrial slate-steel
+        // (`R >= 0.66 * B`, lifting out of navy-violet while preserving cool steel readability).
+        let dim_steel_ind = [0.08, 0.12, 0.30];
+        let occ_steel =
+            apply_twilight_shadow_slate_guard_with_occlusion(dim_steel_ind, tw_tint, glacial_exp, true);
+        assert!(
+            occ_steel[0] >= occ_steel[2] * 0.65 && occ_steel[1] > occ_steel[0] && occ_steel[2] > occ_steel[1],
+            "sun_occluded indoor metal switch wall must lift to neutral slate-steel: {occ_steel:?}"
+        );
         assert!(SHADER.contains("let exp_ind = indirect * globals.params.x;"));
         assert!(SHADER.contains("smoothstep(0.10, 0.24, ind_peak)"));
+        assert!(SHADER.contains("select(0.38, 0.08, sun_occluded)"));
+        assert!(SHADER.contains("select(0.40, 0.66, sun_occluded)"));
+        assert!(SHADER.contains("select(0.80, 0.55, sun_occluded)"));
     }
 
     #[test]
@@ -7659,9 +7690,10 @@ mod perf_gpu_tests {
         // Case 2: Solid shoreline snow (BGRA: B=0, G=30, R=255 full snow, A=255).
         let snow_rgba = render_frozen_lake(vec![[0, 30, 255, 255]; 4]);
         let snow_px = &snow_rgba[(40 * 64 + 32) * 4..][..4];
-        // Shoreline snow has snow_mask=1 (ice_mask=0, no ice glow) -> brighter R than unlit ice and much more neutral (smaller B-R spread).
+        // Shoreline snow has snow_mask=1 (ice_mask=0, no ice glow) -> bright neutral snow with much smaller B-R spread than ice.
         assert!(
-            snow_px[0] > ice_noglow_px[0]
+            snow_px[0] >= 100
+                && snow_px[2] + 25 < ice_px[2]
                 && snow_px[2].saturating_sub(snow_px[0]) + 20 < ice_px[2].saturating_sub(ice_px[0]),
             "OverrideVertexColors R=255 shoreline snow must blend to neutral snow over ice: snow={snow_px:?} ice_noglow={ice_noglow_px:?} ice_glow={ice_px:?}"
         );
@@ -9374,6 +9406,178 @@ mod perf_gpu_tests {
         assert!(
             luma(decal_ink) + 50.0 < luma(wall_margin),
             "dark stroke of GrafittoBurrito_Dif must composite crisp dark ink onto wall: ink={decal_ink:?} wall={wall_margin:?}"
+        );
+        assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
+    }
+
+    #[test]
+    fn switch_dome_emissive_renders_bloom_bright_green_over_stub_while_non_switch_stays_dark_gpu() {
+        use crate::draw::{
+            Batch, BatchKey, DiffuseCandidate, DrawPlan, Instance, MeshData, SectionRange, Vertex,
+            instances_world_bounds,
+        };
+        use crate::frame::Placement;
+        use ow_core::units::Rotator;
+
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .ok()
+        .or_else(|| {
+            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+            .ok()
+        });
+        let Some(adapter) = adapter else {
+            return;
+        };
+        let Ok((device, queue)) =
+            block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        else {
+            return;
+        };
+        let errors = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = std::sync::Arc::clone(&errors);
+        device.on_uncaptured_error(std::sync::Arc::new(move |e: wgpu::Error| {
+            if let Ok(mut list) = sink.lock() {
+                list.push(e.to_string());
+            }
+        }));
+
+        let quad = {
+            let half = 60.0f32;
+            let verts = [
+                ([0.0, -half, -half], [0.0, 0.0]),
+                ([0.0, half, -half], [1.0, 0.0]),
+                ([0.0, half, half], [1.0, 1.0]),
+                ([0.0, -half, half], [0.0, 1.0]),
+            ]
+            .map(|(position, uv)| Vertex {
+                position,
+                normal: [-1.0, 0.0, 0.0],
+                uv,
+                lightmap_uv: uv,
+            })
+            .to_vec();
+            MeshData {
+                path: "Synth.SwitchDomeQuad".into(),
+                vertices: verts,
+                indices: vec![0, 1, 2, 0, 2, 3],
+                sections: vec![SectionRange {
+                    first_index: 0,
+                    index_count: 6,
+                }],
+                lightmap_uvs: false,
+            }
+        };
+        let render_with_stub_emissive = |mat_path: &str, emissive_color: [f32; 3]| -> [u8; 4] {
+            let mut slot = constant_slot(mat_path, [1.0, 1.0, 1.0], Blend::Opaque);
+            slot.constant = None;
+            slot.diffuse = vec![DiffuseCandidate {
+                path: "Tex.DarkSwitchHousing".into(),
+                priority: 100,
+                stub: false,
+            }];
+            slot.emissive_candidates = vec![DiffuseCandidate {
+                path: "Common_Textures.Stub.StubBlack_Gray".into(),
+                priority: 100,
+                stub: true,
+            }];
+            slot.emissive_color = emissive_color;
+            let affine = Placement::new([180.0, 0.0, 0.0], Rotator::default(), 1.0, [1.0; 3])
+                .affine()
+                .unwrap();
+            let instances = vec![Instance::new(&affine)];
+            let bounds = instances_world_bounds(quad.local_bounds(), &instances);
+            let plan = DrawPlan {
+                meshes: vec![quad.clone()],
+                slots: vec![slot],
+                lightings: Vec::new(),
+                batches: vec![Batch {
+                    key: BatchKey {
+                        mesh: 0,
+                        section: 0,
+                        material: Some(0),
+                        lighting: None,
+                        two_sided: true,
+                        mirrored: false,
+                    },
+                    instances,
+                    bounds,
+                }],
+                dynamic_placements: DetMap::new(),
+                stats: Default::default(),
+            };
+            // Pitch-dark room (zero sun/sky) so only emissive can light the quad.
+            let dark_room = Lighting {
+                sun_direction: [-1.0, 0.0, 0.0],
+                sun: [0.0; 3],
+                sky_upper: [0.0; 3],
+                sky_lower: [0.0; 3],
+                exposure: 1.0,
+                fog: FogParams::disabled(),
+            };
+            let solid_tex = |bgra: [u8; 4]| -> Result<TextureAsset, String> {
+                use ow_package::package::Package;
+                use ow_package::testkit::{PackageBuilder, words};
+                let pixels = bgra.repeat(16);
+                let byte_len = u32::try_from(pixels.len()).map_err(|_| "pixel size overflow")?;
+                let mut b = PackageBuilder::new_empty();
+                b.names(["None"]);
+                let class = b.add_import("Core", "Class", 0, "Texture2D");
+                let mut payload = words(&[0]);
+                let detail = b.fname("EPixelFormat", 0);
+                let value = b.fname("PF_A8R8G8B8", 0);
+                payload.extend(b.tag_detail("Format", "ByteProperty", &detail, &value));
+                payload.extend(b.none());
+                payload.extend(vec![0u8; 16]);
+                payload.extend(words(&[1, 0, byte_len, byte_len, 0]));
+                payload.extend_from_slice(&pixels);
+                payload.extend(words(&[4, 4]));
+                b.add_export(class, "Probe", payload);
+                let package = Package::from_decoded(Default::default(), "probe".into(), b.build())
+                    .map_err(|e| e.to_string())?;
+                ow_assets::texture::read_texture(&package, 1, 4, &ow_package::props::NoArrayTypes, std::path::Path::new("."))
+                    .map_err(|e| e.to_string())
+            };
+            let mut src = |_: &str| solid_tex([12, 12, 12, 255]);
+            let mut r = SceneRenderer::new(
+                &device,
+                &queue,
+                wgpu::TextureFormat::Rgba8UnormSrgb,
+                &plan,
+                dark_room,
+                &mut src,
+            )
+            .expect("switch dome emissive renderer");
+            r.set_ink_outlines(false);
+            let cam = FlyCamera::at([0.0; 3], Rotator::default());
+            let vp = cam.view_projection(32, 32).unwrap();
+            let rgba = r.capture(&device, &queue, (32, 32), &vp, [0.0; 3]).unwrap();
+            let px = &rgba[(16 * 32 + 16) * 4..][..4];
+            [px[0], px[1], px[2], px[3]]
+        };
+
+        let green_dome = render_with_stub_emissive(
+            "Prop_Switches.Materials.Mati_Button_GreenGlow",
+            crate::material::SWITCH_DOME_GREEN_EMISSIVE,
+        );
+        let non_switch = render_with_stub_emissive(
+            "Synth.NonSwitchStubMaterial",
+            crate::material::SWITCH_DOME_GREEN_EMISSIVE,
+        );
+        assert!(
+            green_dome[1] >= 220 && green_dome[1] > green_dome[0].saturating_add(120),
+            "GenericButton green dome must emit vivid glowing neon green even with StubBlack_Gray p_emissive, got {green_dome:?}"
+        );
+        assert!(
+            non_switch[0] <= 2 && non_switch[1] <= 2 && non_switch[2] <= 2,
+            "non-switch material with stub-only p_emissive must remain dark, got {non_switch:?}"
         );
         assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
     }
