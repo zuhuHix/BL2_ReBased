@@ -590,18 +590,22 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                 exposure,
                 fog_inscatter,
             );
-            // Near-range HDR-blue HeightFog guard matching render.rs: keep near-range tempering
-            // active whenever a Kismet-locked HDR-blue height-fog layer (`fog_rgb.b >> max(r, g)`)
-            // is present, even after Day/Night advances out of twilight into warm sunrise/daytime
-            // (`UNVERIFIED` host guard; bit-invariant on non-HDR-fog daylight maps).
+            // Near-range HDR-blue HeightFog guard matching render.rs: narrow tempering strictly to
+            // foreground/indoor optical depth (`fog_factor < 0.22`) so mid-range `600..3000 uu`
+            // snowfields show luminous arctic mist, and temper only synthetic HDR blue overshoot
+            // without crushing RGB by exposure (`UNVERIFIED` host calibration; 100% bit-invariant
+            // on non-HDR-fog daylight maps).
             let twilight = clamp(frame.fog2_extra.z, 0.0, 1.0);
             let hdr_blue_fog = smoothstep(0.60, 1.40, fog_rgb.b - max(fog_rgb.r, fog_rgb.g));
             let fog_guard = max(twilight, hdr_blue_fog);
             if (fog_guard > 0.0) {
-                let near_weight = fog_guard * (1.0 - smoothstep(0.14, 0.52, fog_factor));
-                let exposed_fog = fog_rgb * clamp(exposure, 0.22, 1.0);
-                let blue_excess = max(exposed_fog.b - max(exposed_fog.r, exposed_fog.g), 0.0);
-                let near_fog_rgb = exposed_fog + blue_excess * vec3<f32>(0.02, 0.04, -0.62);
+                let near_weight = fog_guard * (1.0 - smoothstep(0.04, 0.22, fog_factor));
+                let blue_excess = max(fog_rgb.b - max(fog_rgb.r, fog_rgb.g) * 1.15 - 0.55, 0.0);
+                let near_fog_rgb = vec3<f32>(
+                    fog_rgb.r * 0.80,
+                    fog_rgb.g * 0.80,
+                    (fog_rgb.b - blue_excess) * 0.95,
+                );
                 fog_rgb = mix(fog_rgb, near_fog_rgb, near_weight);
             }
             lit = mix(lit, fog_rgb, fog_factor);
@@ -2105,8 +2109,8 @@ mod compiled_shader_tests {
         assert!(TERRAIN_SHADER.contains("struct LightBuffer"));
         assert!(TERRAIN_SHADER.contains("@group(0) @binding(1) var<uniform> dynamic_lights: LightBuffer;"));
         assert!(TERRAIN_SHADER.contains("if (diff_luma > 0.36)"));
-        assert!(TERRAIN_SHADER.contains("smoothstep(0.14, 0.52, fog_factor)"));
-        assert!(TERRAIN_SHADER.contains("vec3<f32>(0.02, 0.04, -0.62)"));
+        assert!(TERRAIN_SHADER.contains("smoothstep(0.04, 0.22, fog_factor)"));
+        assert!(TERRAIN_SHADER.contains("max(fog_rgb.r, fog_rgb.g) * 1.15 - 0.55"));
         assert!(TERRAIN_SHADER.contains("@group(1) @binding(6) var layer_nrm_0: texture_2d<f32>;"));
         assert!(TERRAIN_SHADER.contains("fn perturb_terrain_normal("));
 
@@ -2299,11 +2303,12 @@ mod compiled_shader_tests {
         assert_eq!(wall_renderer.set_dynamic_lights(&queue, &[]), 0);
 
         // (d) Near-fog blue-excess guard:
-        //     - Non-HDR fog (`fog.color.b <= 0.80`, e.g. Sanctuary_P): bit-invariant at twilight=0,
-        //       tempered when twilight > 0.
-        //     - Kismet-locked HDR-blue fog (`fog.color.b = 2.40`, e.g. Glacial_P in warm sunrise):
-        //       `hdr_blue_fog` keeps near-range tempering active even when `twilight == 0.0`!
-        let non_hdr_blue_fog = sky_only.with_fog([0.12, 0.36, 0.80], 100.0, 500.0, 0.90);
+        //     - Non-HDR daylight fog (`fog.color.b <= 0.80`, `twilight == 0.0`): 100% bit-invariant.
+        //     - Short-range (`fog_factor = 0.09 < 0.22`) Kismet-locked HDR-blue fog (`fog.color.b = 2.40`):
+        //       `hdr_blue_fog` keeps near-range HDR blue overshoot tempered equally at `twilight == 0.0`
+        //       and `twilight == 0.95` while staying luminous pale cyan-blue (never crushed to dark slate).
+        //     - Mid-range (`fog_factor = 0.30 >= 0.22`) HDR-blue fog restores full luminous arctic mist!
+        let non_hdr_blue_fog = sky_only.with_fog([0.12, 0.36, 0.80], 150.0, 650.0, 0.90);
         wall_renderer.set_twilight_weight(0.0);
         let rgba_non_hdr_t0 = wall_renderer
             .capture(&device, &queue, (32, 32), &cam_u, &non_hdr_blue_fog)
@@ -2315,11 +2320,11 @@ mod compiled_shader_tests {
         let px_non_hdr_t0 = &rgba_non_hdr_t0[(16 * 32 + 16) * 4..][..4];
         let px_non_hdr_tw = &rgba_non_hdr_tw[(16 * 32 + 16) * 4..][..4];
         assert!(
-            px_non_hdr_tw[2] + 5 < px_non_hdr_t0[2],
-            "twilight near-fog guard must temper non-HDR blue at twilight>0 while staying invariant at twilight=0: t0={px_non_hdr_t0:?} tw={px_non_hdr_tw:?}"
+            px_non_hdr_tw[2] <= px_non_hdr_t0[2] && px_non_hdr_t0[2] >= 150,
+            "non-HDR near fog stays luminous at twilight=0 and never brightens at twilight>0: t0={px_non_hdr_t0:?} tw={px_non_hdr_tw:?}"
         );
 
-        let near_hdr_blue_fog = sky_only.with_fog([0.12, 0.36, 2.40], 100.0, 500.0, 0.90);
+        let near_hdr_blue_fog = sky_only.with_fog([0.12, 0.36, 2.40], 150.0, 650.0, 0.90);
         wall_renderer.set_twilight_weight(0.0);
         let rgba_hdr_t0 = wall_renderer
             .capture(&device, &queue, (32, 32), &cam_u, &near_hdr_blue_fog)
@@ -2331,8 +2336,19 @@ mod compiled_shader_tests {
         let px_hdr_t0 = &rgba_hdr_t0[(16 * 32 + 16) * 4..][..4];
         let px_hdr_tw = &rgba_hdr_tw[(16 * 32 + 16) * 4..][..4];
         assert!(
-            px_hdr_t0[2] <= 210 && px_hdr_t0[2].abs_diff(px_hdr_tw[2]) <= 4,
-            "HDR-blue fog guard must keep near-range blue tempered even when twilight=0: t0={px_hdr_t0:?} tw={px_hdr_tw:?}"
+            px_hdr_t0[2] <= 180 && px_hdr_t0[2] >= 150 && px_hdr_t0[2].abs_diff(px_hdr_tw[2]) <= 4,
+            "short-range HDR-blue fog must temper blue overshoot equally at twilight=0/0.95 while staying luminous: t0={px_hdr_t0:?} tw={px_hdr_tw:?}"
+        );
+
+        let mid_hdr_blue_fog = sky_only.with_fog([0.12, 0.36, 2.40], 0.0, 600.0, 0.90);
+        wall_renderer.set_twilight_weight(0.0);
+        let rgba_mid_hdr = wall_renderer
+            .capture(&device, &queue, (32, 32), &cam_u, &mid_hdr_blue_fog)
+            .unwrap();
+        let px_mid_hdr = &rgba_mid_hdr[(16 * 32 + 16) * 4..][..4];
+        assert!(
+            px_mid_hdr[2] > px_hdr_t0[2].saturating_add(40),
+            "mid-range HDR-blue fog (factor=0.30 >= 0.22) must restore luminous arctic mist: near={px_hdr_t0:?} mid={px_mid_hdr:?}"
         );
         wall_renderer.set_twilight_weight(0.0);
 

@@ -313,10 +313,42 @@ impl Door {
     }
 }
 
+/// Per-door player interaction and locked-prompt visibility policy stored by [`DoorsState`]
+/// (**UNVERIFIED** host heuristic; defaults to `(true, true)` for backwards compatibility with
+/// synthetic tests, while scripted container/story doors disable player `[E]` toggling).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DoorInteractionPolicy {
+    player_interactive: bool,
+    show_locked_prompt: bool,
+}
+
+impl Default for DoorInteractionPolicy {
+    fn default() -> Self {
+        Self {
+            player_interactive: true,
+            show_locked_prompt: true,
+        }
+    }
+}
+
+fn default_policy_for_door(door: &Door) -> DoorInteractionPolicy {
+    // Colliding `HyperionContainerDoor` (`InterpActor_2`) is a scripted Crevasse container door,
+    // not a generic player-openable house door (`UNVERIFIED` host heuristic).
+    if door.mesh.to_ascii_lowercase().contains("hyperioncontainerdoor") {
+        DoorInteractionPolicy {
+            player_interactive: false,
+            show_locked_prompt: false,
+        }
+    } else {
+        DoorInteractionPolicy::default()
+    }
+}
+
 /// Interactive door controller state owned by [`crate::play::PlayWorld`].
 #[derive(Debug, Clone, Default)]
 pub struct DoorsState {
     doors: Vec<Door>,
+    interactivity: Vec<DoorInteractionPolicy>,
     aimed: Option<usize>,
     active_prompt: Option<String>,
 }
@@ -338,8 +370,10 @@ impl DoorsState {
             }
         }
         attach_door_insets(scene, Some(collision), &mut doors);
+        let interactivity = doors.iter().map(default_policy_for_door).collect();
         Self {
             doors,
+            interactivity,
             aimed: None,
             active_prompt: None,
         }
@@ -347,11 +381,102 @@ impl DoorsState {
 
     /// Constructs a controller from a caller-provided list of doors (for unit tests).
     pub fn from_doors(doors: Vec<Door>) -> Self {
+        let interactivity = doors.iter().map(default_policy_for_door).collect();
         Self {
             doors,
+            interactivity,
             aimed: None,
             active_prompt: None,
         }
+    }
+
+    fn policy_at(&self, idx: usize) -> DoorInteractionPolicy {
+        self.interactivity.get(idx).copied().unwrap_or_default()
+    }
+
+    fn is_door_aimable(&self, idx: usize) -> bool {
+        let Some(door) = self.doors.get(idx) else {
+            return false;
+        };
+        // Story-only scripted world obstacles (e.g. Frostbite Crevasse canyon `SlateBoulder`)
+        // are moved and cleared solely by story triggers, never via `[E]` player prompts (`UNVERIFIED`).
+        if door.display_name == "Boulder" {
+            return false;
+        }
+        let policy = self.policy_at(idx);
+        policy.player_interactive || (policy.show_locked_prompt && door.is_locked())
+    }
+
+    /// Returns whether door `idx` allows direct player `[E]` open/close interaction.
+    pub fn is_player_interactive(&self, idx: usize) -> bool {
+        idx < self.doors.len() && self.policy_at(idx).player_interactive
+    }
+
+    /// Returns whether door `idx` surfaces a `[LOCKED] ...` aim prompt while locked.
+    pub fn shows_locked_prompt(&self, idx: usize) -> bool {
+        idx < self.doors.len() && self.policy_at(idx).show_locked_prompt
+    }
+
+    /// Sets `player_interactive` and `show_locked_prompt` on door `idx`.
+    pub fn set_player_interactive(
+        &mut self,
+        idx: usize,
+        interactive: bool,
+        show_locked_prompt: bool,
+    ) {
+        if let Some(policy) = self.interactivity.get_mut(idx) {
+            policy.player_interactive = interactive;
+            policy.show_locked_prompt = show_locked_prompt;
+            self.refresh_aimed_prompt();
+        }
+    }
+
+    /// Sets `player_interactive` on every discovered door (`UNVERIFIED` host policy).
+    pub fn set_all_player_interactive(&mut self, interactive: bool) {
+        for policy in &mut self.interactivity {
+            policy.player_interactive = interactive;
+        }
+        self.refresh_aimed_prompt();
+    }
+
+    /// Sets `player_interactive` and `show_locked_prompt` on all doors matching `tag`
+    /// (ASCII case-insensitive; `UNVERIFIED` host policy).
+    pub fn set_player_interactive_by_tag(
+        &mut self,
+        tag: &str,
+        interactive: bool,
+        show_locked_prompt: bool,
+    ) {
+        if tag.trim().is_empty() {
+            return;
+        }
+        let mut changed = false;
+        for (door, policy) in self.doors.iter().zip(self.interactivity.iter_mut()) {
+            if door
+                .story_tag
+                .as_deref()
+                .is_some_and(|t| t.eq_ignore_ascii_case(tag))
+            {
+                policy.player_interactive = interactive;
+                policy.show_locked_prompt = show_locked_prompt;
+                changed = true;
+            }
+        }
+        if changed {
+            self.refresh_aimed_prompt();
+        }
+    }
+
+    /// Disables direct player `[E]` toggling on all doors while preserving `[LOCKED] ...` prompts
+    /// ONLY on story-tagged progression doors with `display_name != "Boulder"` while locked, so
+    /// players never `[E]`-open unbound scripted doors or re-close Claptrap's unlocked doors
+    /// (`UNVERIFIED` host policy).
+    pub fn set_story_doors_non_interactive(&mut self) {
+        for (door, policy) in self.doors.iter().zip(self.interactivity.iter_mut()) {
+            policy.player_interactive = false;
+            policy.show_locked_prompt = door.story_tag.is_some() && door.display_name != "Boulder";
+        }
+        self.refresh_aimed_prompt();
     }
 
     pub fn len(&self) -> usize {
@@ -405,9 +530,7 @@ impl DoorsState {
         let mut best_cone: Option<(f64, usize)> = None;
 
         for (idx, door) in self.doors.iter().enumerate() {
-            // Story-only scripted world obstacles (e.g. Frostbite Crevasse canyon `SlateBoulder`)
-            // are moved and cleared solely by story triggers, never via `[E]` player prompts (`UNVERIFIED`).
-            if door.display_name == "Boulder" {
+            if !self.is_door_aimable(idx) {
                 continue;
             }
             if !door.world_min.iter().all(|c| c.is_finite())
@@ -494,8 +617,12 @@ impl DoorsState {
         self.try_toggle_index(idx)
     }
 
-    /// Attempts to toggle door `idx`, refusing to open when locked or blocked by an active powered barrier.
+    /// Attempts to toggle door `idx`, refusing to open when non-interactive, locked, or blocked by
+    /// an active powered barrier.
     pub fn try_toggle_index(&mut self, idx: usize) -> Option<DoorToggleOutcome> {
+        if !self.is_player_interactive(idx) {
+            return None;
+        }
         let door = self.doors.get_mut(idx)?;
         if door.is_locked() {
             if self.aimed == Some(idx) {
@@ -694,10 +821,15 @@ impl DoorsState {
     }
 
     fn refresh_aimed_prompt(&mut self) {
-        if let Some(idx) = self.aimed
-            && let Some(door) = self.doors.get(idx)
-        {
-            self.active_prompt = Some(door.prompt_text());
+        if let Some(idx) = self.aimed {
+            if self.is_door_aimable(idx)
+                && let Some(door) = self.doors.get(idx)
+            {
+                self.active_prompt = Some(door.prompt_text());
+            } else {
+                self.aimed = None;
+                self.active_prompt = None;
+            }
         }
     }
 
@@ -784,11 +916,7 @@ impl DoorsState {
                 }
             }
         }
-        if let Some(idx) = self.aimed
-            && let Some(door) = self.doors.get(idx)
-        {
-            self.active_prompt = Some(door.prompt_text());
-        }
+        self.refresh_aimed_prompt();
         updates
     }
 }
@@ -819,12 +947,14 @@ pub fn is_door_candidate(placement: &Placement) -> bool {
     }
 
     // Explicit door-specific override checked BEFORE generic "ship"/"dropship" exclusions so barge
-    // front/back doors (`DropshipDoorFront` / `DropshipDoor`) remain interactive (UNVERIFIED heuristic).
-    if mesh_short.contains("dropshipdoorfront") || mesh_short.contains("dropshipdoor") {
-        return !mesh_short.contains("frame");
+    // front doors (`DropshipDoorFront`) remain discoverable while `DropshipDoorBottom` and frames
+    // stay excluded (UNVERIFIED heuristic).
+    if mesh_short.contains("dropshipdoorfront") {
+        return !mesh_short.contains("frame") && !mesh_short.contains("bottom");
     }
 
-    // Exclusions: giant sky/ship/windmill/fan/sign/light/crane/elevator/prop/menu-backdrop movers.
+    // Exclusions: giant sky/ship/windmill/fan/sign/light/crane/elevator/prop/menu-backdrop movers
+    // and corrugated wall panels (`CorrugatePanel_03` must not match `"gate"`).
     const EXCLUDE: &[&str] = &[
         "windmill",
         "fan",
@@ -843,6 +973,8 @@ pub fn is_door_candidate(placement: &Placement) -> bool {
         "radar",
         "antenna",
         "frame",
+        "corrugatepanel",
+        "panel",
         "flashmenubackground",
     ];
     if EXCLUDE
@@ -898,10 +1030,10 @@ fn build_door(
     let motion = infer_door_motion(&placement.mesh, local_min, local_max, &rest_affine);
     let display_name = derive_door_display_name(&placement.mesh);
     let collision_source = collision.and_then(|c| c.placement_source(&key));
-    // Exclude non-colliding cinematic debris movers (e.g., non-colliding `HyperionContainerDoor`
-    // trash bits) so flying debris is never bound as an interactive door (UNVERIFIED heuristic).
-    if collision.is_some()
-        && collision_source.is_none()
+    // Unconditionally exclude non-colliding `HyperionContainerDoor` cinematic debris movers so
+    // flying debris is never discovered as a door (UNVERIFIED heuristic). Colliding instances
+    // (`InterpActor_2`) stay discoverable for scripted control with `player_interactive = false`.
+    if collision_source.is_none()
         && placement
             .mesh
             .to_ascii_lowercase()
@@ -2958,7 +3090,7 @@ mod story_tests {
 
     use super::*;
 
-    fn synthetic_story_door(
+    pub(super) fn synthetic_story_door(
         export: i32,
         display_name: &str,
         x_pos: f64,
@@ -3742,10 +3874,19 @@ mod p3_door_parity_tests {
         // `debris_door` intentionally has NO entry in `placement_sources` (non-colliding debris).
         let collision = LevelCollision::from_world(CollisionWorld::new(Vec::new()), sources);
 
-        let state = DoorsState::from_scene(&scene, &collision);
+        let mut state = DoorsState::from_scene(&scene, &collision);
         assert_eq!(state.len(), 1);
         assert_eq!(state.doors()[0].key, solid_door);
         assert_eq!(state.doors()[0].collision_source, Some(7));
+        assert!(
+            !state.is_player_interactive(0) && !state.shows_locked_prompt(0),
+            "colliding HyperionContainerDoor must default to non-interactive scripted door"
+        );
+        assert_eq!(state.try_toggle_index(0), None);
+        assert_eq!(
+            state.update_aim(&collision.world, [50.0, 0.0, 90.0], Rotator::default()),
+            None
+        );
     }
 
     #[test]
@@ -4281,5 +4422,110 @@ mod p3_door_parity_tests {
             None,
         );
         assert_eq!(pickup.power_switch_emissive_rgb(), None);
+    }
+
+    #[test]
+    fn non_interactive_story_doors_suppress_player_toggle_keep_locked_prompt_and_reject_prop_meshes() {
+        let empty_world = CollisionWorld::new(Vec::new());
+        let eye = [50.0, 0.0, 100.0];
+
+        let locked_story = super::story_tests::synthetic_story_door(
+            201,
+            "Front Door",
+            200.0,
+            "glacial_front_door",
+            DoorLockState::LockedByStory {
+                reason: "Wait for Claptrap".to_string(),
+            },
+        );
+        let mut unbound_house = super::story_tests::synthetic_story_door(
+            202,
+            "Door",
+            200.0,
+            "",
+            DoorLockState::Unlocked,
+        );
+        unbound_house.story_tag = None;
+        unbound_house.rest_affine.translation = [200.0, 600.0, 0.0];
+        let (u_min, u_max) = transform_aabb(
+            unbound_house.local_min,
+            unbound_house.local_max,
+            &unbound_house.rest_affine,
+        );
+        unbound_house.world_min = u_min;
+        unbound_house.world_max = u_max;
+        unbound_house.rest_world_min = u_min;
+        unbound_house.rest_world_max = u_max;
+
+        let boulder = super::story_tests::synthetic_story_door(
+            203,
+            "Boulder",
+            200.0,
+            "crevasse_boulder",
+            DoorLockState::LockedByStory {
+                reason: "Blocked".to_string(),
+            },
+        );
+
+        let mut doors = DoorsState::from_doors(vec![locked_story, unbound_house, boulder]);
+        assert!(doors.is_player_interactive(0));
+        assert!(doors.is_player_interactive(1));
+
+        // Applying story-map non-interactive policy disables `[E]` on all doors, keeps `[LOCKED]`
+        // ONLY on story-tagged non-Boulder doors while locked, and hides unbound/Boulder prompts.
+        doors.set_story_doors_non_interactive();
+        assert!(!doors.is_player_interactive(0) && doors.shows_locked_prompt(0));
+        assert!(!doors.is_player_interactive(1) && !doors.shows_locked_prompt(1));
+        assert!(!doors.is_player_interactive(2) && !doors.shows_locked_prompt(2));
+
+        // Aiming at locked story door shows `[LOCKED]`, but pressing `[E]` returns `None`.
+        let locked_prompt = doors.update_aim(&empty_world, eye, Rotator::default());
+        assert_eq!(locked_prompt.as_deref(), Some("[LOCKED] Wait for Claptrap"));
+        assert_eq!(doors.try_toggle_aimed(), None);
+        assert_eq!(doors.try_toggle_index(0), None);
+        assert_eq!(doors.doors()[0].phase, DoorPhase::Closed);
+
+        // Aiming at unbound unlocked house door produces NO `[E] Open` prompt and cannot toggle.
+        assert_eq!(
+            doors.update_aim(&empty_world, [50.0, 650.0, 100.0], Rotator::default()),
+            None
+        );
+        assert_eq!(doors.try_toggle_index(1), None);
+
+        // Story unlock + `set_open_by_tag` still drives the non-interactive door cleanly, and once
+        // unlocked the player sees NO `[E] Close` prompt and cannot re-close Claptrap's door.
+        assert_eq!(doors.unlock_by_tag("glacial_front_door"), 1);
+        assert_eq!(doors.update_aim(&empty_world, eye, Rotator::default()), None);
+        assert_eq!(
+            doors.set_open_by_tag("glacial_front_door", true),
+            vec![DoorAudioCue::Open]
+        );
+        assert!(doors.doors()[0].phase.is_open_or_opening());
+        assert_eq!(doors.try_toggle_index(0), None);
+
+        // `set_player_interactive_by_tag` and `set_all_player_interactive` toggle policy cleanly.
+        doors.set_player_interactive_by_tag("glacial_front_door", true, true);
+        assert!(doors.is_player_interactive(0));
+        assert_eq!(
+            doors.update_aim(&empty_world, eye, Rotator::default()).as_deref(),
+            Some("[E] Close Front Door")
+        );
+        doors.set_all_player_interactive(false);
+        assert!(!doors.is_player_interactive(0));
+        assert_eq!(doors.active_prompt(), None);
+
+        // Candidate discovery rejects `DropshipDoorBottom` and `CorrugatePanel_03` (false `"gate"`
+        // substring) while keeping `DropshipDoorFront`.
+        let make_placement = |mesh: &str| Placement {
+            path: "TheWorld.PersistentLevel.InterpActor_Test.StaticMeshComponent_0".into(),
+            owner_class: "Engine.InterpActor".into(),
+            mesh: mesh.into(),
+            pose: attached_pose([0.0, 0.0, 0.0]),
+            hidden: HiddenFlags::default(),
+            materials: Vec::new(),
+        };
+        assert!(is_door_candidate(&make_placement("Prop_Ship.Meshes.DropshipDoorFront")));
+        assert!(!is_door_candidate(&make_placement("Prop_Ship.Meshes.DropshipDoorBottom")));
+        assert!(!is_door_candidate(&make_placement("Prop_Metal.Meshes.CorrugatePanel_03")));
     }
 }

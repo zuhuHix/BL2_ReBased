@@ -597,6 +597,8 @@ pub fn select_story_clip<'a>(
     let fallbacks: &[StoryAnimRole] = match requested {
         StoryAnimRole::IntroDig => &[StoryAnimRole::Work, StoryAnimRole::Talk],
         StoryAnimRole::IntroSpeech => &[StoryAnimRole::Wave, StoryAnimRole::Talk],
+        StoryAnimRole::BlindIdle => &[StoryAnimRole::Idle],
+        StoryAnimRole::BlindMove => &[StoryAnimRole::Move],
         StoryAnimRole::Work | StoryAnimRole::Wave => &[StoryAnimRole::Talk],
         StoryAnimRole::Talk => &[StoryAnimRole::Wave],
         _ => &[],
@@ -3884,6 +3886,19 @@ mod tests {
         assert_eq!(
             select_story_clip(&fallback_only, StoryAnimRole::Wave).unwrap().name,
             "Talk_Loop"
+        );
+        // Blind roles fall back explicitly to Idle / Move before canonical ALL order.
+        let mut blind_fallback = DetMap::new();
+        blind_fallback.insert(StoryAnimRole::Idle, make_clip("Idle"));
+        blind_fallback.insert(StoryAnimRole::Move, make_clip("Move_F"));
+        blind_fallback.insert(StoryAnimRole::Talk, make_clip("Talk_Loop"));
+        assert_eq!(
+            select_story_clip(&blind_fallback, StoryAnimRole::BlindIdle).unwrap().name,
+            "Idle"
+        );
+        assert_eq!(
+            select_story_clip(&blind_fallback, StoryAnimRole::BlindMove).unwrap().name,
+            "Move_F"
         );
     }
 
