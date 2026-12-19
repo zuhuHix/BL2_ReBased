@@ -724,3 +724,551 @@ fn loot_beam_colors_and_rarity_heights_scale_monotonically_and_collect_removes_b
     let gren_collected = state.collect_pickup(gren_id).expect("collect grenades");
     assert_eq!(gren_collected.label, "3 Grenades");
 }
+
+fn synthetic_box_brush(min: [f64; 3], max: [f64; 3], source: u32) -> Brush {
+    let pts = [
+        [min[0], min[1], min[2]],
+        [max[0], min[1], min[2]],
+        [max[0], max[1], min[2]],
+        [min[0], max[1], min[2]],
+        [min[0], min[1], max[2]],
+        [max[0], min[1], max[2]],
+        [max[0], max[1], max[2]],
+        [min[0], max[1], max[2]],
+    ];
+    Brush::from_hull(&pts, &[], source).expect("synthetic box brush")
+}
+
+/// Builds a closed synthetic room with interior `x in [-half_xy, +half_xy]`,
+/// `y in [-half_xy, +half_xy]`, floor top at `z = floor_z`, and ceiling bottom at `z = ceiling_z`.
+fn synthetic_closed_room(half_xy: f64, floor_z: f64, ceiling_z: f64) -> CollisionWorld {
+    let thick = 24.0;
+    let outer = half_xy + thick;
+    let brushes = vec![
+        // Floor
+        synthetic_box_brush([-outer, -outer, floor_z - thick], [outer, outer, floor_z], 101),
+        // Ceiling
+        synthetic_box_brush([-outer, -outer, ceiling_z], [outer, outer, ceiling_z + thick], 102),
+        // +X wall
+        synthetic_box_brush([half_xy, -outer, floor_z - thick], [outer, outer, ceiling_z + thick], 103),
+        // -X wall
+        synthetic_box_brush([-outer, -outer, floor_z - thick], [-half_xy, outer, ceiling_z + thick], 104),
+        // +Y wall
+        synthetic_box_brush([-outer, half_xy, floor_z - thick], [outer, outer, ceiling_z + thick], 105),
+        // -Y wall
+        synthetic_box_brush([-outer, -outer, floor_z - thick], [outer, -half_xy, ceiling_z + thick], 106),
+    ];
+    CollisionWorld::new(brushes)
+}
+
+#[test]
+fn fountain_scatter_spreads_drops_radially_with_minimum_pairwise_separation() {
+    let mut state = LootWorldState::empty().with_seed(0x5742_3130_0001);
+    let drops: Vec<(LootPickupKind, Option<StaticPickupFlavor>)> = (0..8)
+        .map(|i| {
+            let kind = match i % 3 {
+                0 => LootPickupKind::Cash { amount: 25 + i as u32 },
+                1 => LootPickupKind::Ammo {
+                    family: WeaponFamily::Pistol,
+                    amount: 18,
+                },
+                _ => LootPickupKind::Weapon {
+                    slot: Box::new(synthetic_weapon("Synth Fountain Gun", "Rare", WeaponFamily::Pistol)),
+                },
+            };
+            (kind, None)
+        })
+        .collect();
+
+    let origin = [100.0_f32, -50.0, 20.0];
+    let ids = state.spawn_scattered_fountain_drops(origin, 0.35, drops, None);
+    assert_eq!(ids.len(), 8);
+    assert!(
+        state.pickups().iter().all(|p| p.is_airborne()),
+        "all fountain drops must start airborne"
+    );
+
+    // Step in 60 Hz increments until all drops land.
+    for _ in 0..120 {
+        state.step_with_collision(1.0 / 60.0, None);
+    }
+    assert!(
+        state.pickups().iter().all(|p| !p.is_airborne()),
+        "all fountain drops must settle within 2 seconds"
+    );
+
+    let landed: Vec<[f32; 3]> = state.pickups().iter().map(|p| p.position).collect();
+    // Every drop should have fanned out radially around origin and settled on expected floor Z.
+    let expected_z = origin[2] + LOOT_REST_Z_OFFSET_UU;
+    for pos in &landed {
+        assert!(pos.iter().all(|c| c.is_finite()), "non-finite landed position: {pos:?}");
+        assert!(
+            (pos[2] - expected_z).abs() < 1e-3,
+            "expected fallback floor z={expected_z:?}, got {pos:?}"
+        );
+        let dx = f64::from(pos[0] - origin[0]);
+        let dy = f64::from(pos[1] - origin[1]);
+        let r = ow_core::num::sqrt_f64(dx * dx + dy * dy);
+        assert!(
+            r >= 45.0,
+            "fountain drop must fan outward visibly from origin, got radial distance {r:?}"
+        );
+    }
+
+    // Verify all 4 quadrants around origin are populated (angular ring distribution) AND pairwise spacing >= 12 uu.
+    let mut quadrants = [false; 4];
+    for pos in &landed {
+        let q = usize::from(pos[0] >= origin[0]) + 2 * usize::from(pos[1] >= origin[1]);
+        quadrants[q] = true;
+    }
+    assert!(
+        quadrants.iter().all(|&q| q),
+        "8-drop fountain must distribute across all four quadrants around origin: {quadrants:?}"
+    );
+
+    let mut min_pair = f64::INFINITY;
+    for i in 0..landed.len() {
+        for j in (i + 1)..landed.len() {
+            let dx = f64::from(landed[i][0] - landed[j][0]);
+            let dy = f64::from(landed[i][1] - landed[j][1]);
+            let d = ow_core::num::sqrt_f64(dx * dx + dy * dy);
+            if d < min_pair {
+                min_pair = d;
+            }
+        }
+    }
+    assert!(
+        min_pair >= 12.0,
+        "minimum pairwise separation across 8 fountain drops must be >= 12 uu, got {min_pair:?}"
+    );
+}
+
+#[test]
+fn identical_landing_drops_receive_pairwise_separation_nudge_inside_room() {
+    let room = synthetic_closed_room(140.0, 0.0, 220.0);
+    let mut state = LootWorldState::empty();
+    // Launch two guns straight up from the exact same spot with zero horizontal velocity.
+    let a = state.spawn_pickup_ballistic(
+        [0.0, 0.0, 24.0],
+        [0.0, 0.0, 140.0],
+        6.0,
+        LootPickupKind::Weapon {
+            slot: Box::new(synthetic_weapon("Gun A", "Rare", WeaponFamily::Pistol)),
+        },
+        None,
+        None,
+    );
+    let b = state.spawn_pickup_ballistic(
+        [0.0, 0.0, 24.0],
+        [0.0, 0.0, 140.0],
+        6.0,
+        LootPickupKind::Weapon {
+            slot: Box::new(synthetic_weapon("Gun B", "Epic", WeaponFamily::Smg)),
+        },
+        None,
+        None,
+    );
+
+    for _ in 0..120 {
+        state.step_with_collision(1.0 / 60.0, Some(&room));
+    }
+    let pa = state.pickups().iter().find(|p| p.id == a).expect("gun A").position;
+    let pb = state.pickups().iter().find(|p| p.id == b).expect("gun B").position;
+    assert!(!state.pickups().iter().any(|p| p.is_airborne()));
+    let dx = f64::from(pa[0] - pb[0]);
+    let dy = f64::from(pa[1] - pb[1]);
+    let dist = ow_core::num::sqrt_f64(dx * dx + dy * dy);
+    assert!(
+        dist >= f64::from(LOOT_LANDING_SEPARATION_UU) - 0.5,
+        "identical-origin drops must be separated by ~18 uu, got {dist:?} (a={pa:?}, b={pb:?})"
+    );
+    assert!((pa[2] - LOOT_REST_Z_OFFSET_UU).abs() < 0.25);
+    assert!((pb[2] - LOOT_REST_Z_OFFSET_UU).abs() < 0.25);
+}
+
+#[test]
+fn ballistic_loot_bounces_off_walls_and_lands_strictly_inside_box_room_on_floor() {
+    let half_xy = 140.0_f64;
+    let floor_z = 12.0_f64;
+    let ceiling_z = 220.0_f64;
+    let room = synthetic_closed_room(half_xy, floor_z, ceiling_z);
+
+    // 1. Direct high-speed throw right into the +X wall at x=140 -> must reflect inward with damped
+    //    velocity (~0.35 restitution), never exit x <= 140, and land on floor_z + 6.0.
+    let mut state = LootWorldState::empty().with_seed(0x5742_3130_0002);
+    let thrown_id = state.spawn_pickup_ballistic(
+        [105.0, 0.0, (floor_z + 28.0) as f32],
+        [420.0, 0.0, 220.0],
+        (floor_z as f32) + LOOT_REST_Z_OFFSET_UU,
+        LootPickupKind::Weapon {
+            slot: Box::new(synthetic_weapon("Wall Bounce Gun", "Epic", WeaponFamily::AssaultRifle)),
+        },
+        None,
+        None,
+    );
+
+    let mut saw_wall_bounce = false;
+    let mut saw_reflected_negative_vx = false;
+    for _ in 0..180 {
+        state.step_with_collision(1.0 / 60.0, Some(&room));
+        let p = state.pickups().iter().find(|p| p.id == thrown_id).unwrap();
+        assert!(
+            f64::from(p.position[0]) <= half_xy - LOOT_COLLISION_RADIUS_UU + 0.1
+                && f64::from(p.position[0]) >= -half_xy + LOOT_COLLISION_RADIUS_UU - 0.1
+                && f64::from(p.position[1]) <= half_xy - LOOT_COLLISION_RADIUS_UU + 0.1
+                && f64::from(p.position[1]) >= -half_xy + LOOT_COLLISION_RADIUS_UU - 0.1,
+            "airborne/landed drop escaped box room bounds: {:?}",
+            p.position
+        );
+        if let Some(flight) = p.ballistic {
+            if flight.wall_bounces >= 1 {
+                saw_wall_bounce = true;
+            }
+            if flight.velocity[0] < -20.0 {
+                saw_reflected_negative_vx = true;
+            }
+        }
+    }
+    assert!(saw_wall_bounce, "drop launched into +X wall must record a wall bounce");
+    assert!(
+        saw_reflected_negative_vx,
+        "wall bounce must reflect vx back into the room with damped restitution"
+    );
+    let final_p = state.pickups().iter().find(|p| p.id == thrown_id).unwrap();
+    assert!(!final_p.is_airborne(), "thrown drop must settle cleanly on the floor");
+    let expected_floor_z = (floor_z as f32) + LOOT_REST_Z_OFFSET_UU;
+    assert!(
+        (final_p.position[2] - expected_floor_z).abs() < 0.25,
+        "drop must rest on traced floor z={expected_floor_z:?}, got {:?}",
+        final_p.position
+    );
+
+    // 2. Full boss fountain spawned close to a room corner -> every drop bounces inside walls,
+    //    rests on the exact floor Z, and maintains non-overlapping separation!
+    let mut corner_state = LootWorldState::empty().with_seed(0x5742_3130_0003);
+    let corner_ids = corner_state.spawn_boss_pool_loot(
+        BossLootPoolKind::CaptainFlynt,
+        [100.0, 100.0, floor_z as f32],
+        0.5,
+        10,
+    );
+    assert!(corner_ids.len() >= 6, "boss fountain must spawn >= 6 drops");
+
+    for _ in 0..200 {
+        corner_state.step_with_collision(1.0 / 60.0, Some(&room));
+    }
+    assert!(
+        corner_state.pickups().iter().all(|p| !p.is_airborne()),
+        "all corner boss fountain drops must settle"
+    );
+    for p in corner_state.pickups() {
+        assert!(p.position.iter().all(|c| c.is_finite()));
+        assert!(
+            f64::from(p.position[0]) > -half_xy
+                && f64::from(p.position[0]) < half_xy
+                && f64::from(p.position[1]) > -half_xy
+                && f64::from(p.position[1]) < half_xy,
+            "corner boss drop must stay strictly inside room bounds: {:?}",
+            p.position
+        );
+        assert!(
+            (p.position[2] - expected_floor_z).abs() < 0.25,
+            "corner boss drop must rest on floor z={expected_floor_z:?}, got {:?}",
+            p.position
+        );
+    }
+
+    // 3. Legacy parabolic arc targeting outside the room also reflects off walls when stepped with collision!
+    let mut arc_state = LootWorldState::empty();
+    let arc_id = arc_state.spawn_pickup_with_arc(
+        [110.0, 0.0, (floor_z + 24.0) as f32],
+        [240.0, 0.0, expected_floor_z],
+        LootPickupKind::Cash { amount: 40 },
+        None,
+    );
+    for _ in 0..180 {
+        arc_state.step_with_collision(1.0 / 60.0, Some(&room));
+    }
+    let arc_p = arc_state.pickups().iter().find(|p| p.id == arc_id).unwrap();
+    assert!(!arc_p.is_airborne());
+    assert!(
+        f64::from(arc_p.position[0]) < half_xy,
+        "parabolic arc targeting past wall must bounce and stay inside room: {:?}",
+        arc_p.position
+    );
+    assert!(
+        (arc_p.position[2] - expected_floor_z).abs() < 0.25,
+        "wall-bounced parabolic arc must settle on exact floor z={expected_floor_z:?}, got {:?}",
+        arc_p.position
+    );
+}
+
+#[test]
+fn boss_loot_tables_scale_monotonically_across_levels_and_produce_valid_finite_profiles() {
+    let levels = [1u32, 5, 10, 30];
+    let seed = 0x424F_5353_5742_0010u64;
+
+    for pool in [
+        BossLootPoolKind::KnuckleDragger,
+        BossLootPoolKind::BoomBewm,
+        BossLootPoolKind::CaptainFlynt,
+    ] {
+        let mut prev_damage: Option<f64> = None;
+        let mut prev_cash: Option<u32> = None;
+        for &lvl in &levels {
+            let drops = roll_boss_pool_drops(pool, lvl, seed);
+            assert!(
+                drops.len() >= 6,
+                "{} must produce a multi-item loot fountain (>= 6 drops), got {}",
+                pool.label(),
+                drops.len()
+            );
+
+            let mut found_weapon_damage: Option<f64> = None;
+            let mut found_cash = 0u32;
+            let mut found_ammo = false;
+            for entry in &drops {
+                assert!(
+                    entry.scatter_velocity.iter().all(|c| c.is_finite()),
+                    "non-finite scatter velocity in {} drop",
+                    pool.label()
+                );
+                match &entry.kind {
+                    LootPickupKind::Weapon { slot } => {
+                        validate_rolled_weapon_slot(slot).unwrap_or_else(|err| {
+                            panic!(
+                                "{} lvl {} rolled invalid weapon {:?}: {err}",
+                                pool.label(),
+                                lvl,
+                                slot.display_name
+                            )
+                        });
+                        let min_lvl = lvl.saturating_sub(1).max(1);
+                        assert!(
+                            slot.level >= min_lvl && slot.level <= lvl,
+                            "{} weapon level {} outside {}..={}",
+                            pool.label(),
+                            slot.level,
+                            min_lvl,
+                            lvl
+                        );
+                        assert!(
+                            rarity_rank(&slot.rarity_name) >= 2,
+                            "{} weapon must be Uncommon+, got {}",
+                            pool.label(),
+                            slot.rarity_name
+                        );
+                        if found_weapon_damage.is_none() {
+                            found_weapon_damage = Some(slot.stats.damage);
+                        }
+                    }
+                    LootPickupKind::Gear { item } => {
+                        let min_lvl = lvl.saturating_sub(1).max(1);
+                        assert!(
+                            item.level >= min_lvl && item.level <= lvl,
+                            "{} gear level {} outside {}..={}",
+                            pool.label(),
+                            item.level,
+                            min_lvl,
+                            lvl
+                        );
+                        assert!(!item.stats.is_empty());
+                        assert!(item.stats.iter().all(|r| r.value.is_finite() && r.value >= 0.0));
+                    }
+                    LootPickupKind::Cash { amount } => {
+                        if !matches!(
+                            entry.flavor,
+                            Some(StaticPickupFlavor::EridiumBar | StaticPickupFlavor::EridiumContainer)
+                        ) {
+                            found_cash = found_cash.saturating_add(*amount);
+                        }
+                    }
+                    LootPickupKind::Ammo { amount, .. } => {
+                        assert!(*amount > 0);
+                        found_ammo = true;
+                    }
+                    LootPickupKind::Health { amount } => {
+                        assert!(amount.is_finite() && *amount > 0.0);
+                    }
+                }
+            }
+
+            let dmg = found_weapon_damage.expect("boss pool must drop at least one weapon");
+            assert!(found_cash > 0, "{} must drop cash", pool.label());
+            assert!(found_ammo, "{} must drop ammo", pool.label());
+
+            if let Some(prev) = prev_damage {
+                assert!(
+                    dmg > prev,
+                    "{} weapon damage must scale strictly monotonically with level (lvl {} dmg={dmg:?} <= prev={prev:?})",
+                    pool.label(),
+                    lvl
+                );
+            }
+            if let Some(prev_c) = prev_cash {
+                assert!(
+                    found_cash > prev_c,
+                    "{} cash must scale monotonically with level (lvl {} cash={found_cash} <= prev={prev_c})",
+                    pool.label(),
+                    lvl
+                );
+            }
+            prev_damage = Some(dmg);
+            prev_cash = Some(found_cash);
+        }
+
+        // Verify approximate 1.13^(30 - 1) ratio between level 1 and level 30 primary weapon damage.
+        let d1 = roll_boss_pool_drops(pool, 1, seed)
+            .into_iter()
+            .find_map(|d| match d.kind {
+                LootPickupKind::Weapon { slot } => Some(slot.stats.damage),
+                _ => None,
+            })
+            .unwrap();
+        let d30 = roll_boss_pool_drops(pool, 30, seed)
+            .into_iter()
+            .find_map(|d| match d.kind {
+                LootPickupKind::Weapon { slot } => Some(slot.stats.damage),
+                _ => None,
+            })
+            .unwrap();
+        let expected_ratio = bl2_level_scale(30) / bl2_level_scale(1);
+        let actual_ratio = d30 / d1;
+        assert!(
+            (actual_ratio - expected_ratio).abs() / expected_ratio < 0.08,
+            "{} L30/L1 damage ratio {actual_ratio:?} must track 1.13^29 ({expected_ratio:?})",
+            pool.label()
+        );
+    }
+}
+
+#[test]
+fn boss_signature_archetypes_and_pool_rarity_weighting_are_consistent() {
+    // 1. Direct signature drop archetypes for all three early bosses.
+    let kd_sig = roll_boss_signature_drop(BossLootPoolKind::KnuckleDragger, 4, 101)
+        .expect("KnuckleDragger signature drop");
+    match kd_sig.0 {
+        LootPickupKind::Weapon { slot } => {
+            validate_rolled_weapon_slot(&slot).expect("valid KnuckleDragger signature weapon");
+            assert_eq!(slot.rarity_name, "Legendary");
+            assert_eq!(slot.weapon_type, WeaponFamily::Pistol);
+            assert_eq!(slot.manufacturer, "Dahl");
+            assert_eq!(slot.card_element.as_deref(), Some("corrosive"));
+            assert_eq!(slot.stats.automatic_burst_count, 3);
+            assert_eq!(slot.stats.firing_profile.element, crate::weapon_firing_data::DamageElement::Corrosive);
+            assert!(slot.stats.firing_profile.status.is_some());
+        }
+        other => panic!("expected KnuckleDragger corrosive burst pistol, got {other:?}"),
+    }
+
+    let bb_sig = roll_boss_signature_drop(BossLootPoolKind::BoomBewm, 6, 202)
+        .expect("BoomBewm signature drop");
+    match bb_sig.0 {
+        LootPickupKind::Gear { item } => {
+            assert_eq!(item.slot, GearSlotKind::GrenadeMod);
+            assert_eq!(item.rarity_name, "Legendary");
+            assert_eq!(item.manufacturer, "Torgue");
+            assert_eq!(item.element.as_deref(), Some("explosive"));
+            assert!(item.stats.iter().any(|r| r.key == "mirvchildren" && r.value >= 4.0));
+        }
+        other => panic!("expected BoomBewm explosive MIRV grenade mod, got {other:?}"),
+    }
+
+    let cf_sig = roll_boss_signature_drop(BossLootPoolKind::CaptainFlynt, 8, 303)
+        .expect("CaptainFlynt signature drop");
+    match cf_sig.0 {
+        LootPickupKind::Weapon { slot } => {
+            validate_rolled_weapon_slot(&slot).expect("valid CaptainFlynt signature weapon");
+            assert_eq!(slot.rarity_name, "Legendary");
+            assert_eq!(slot.weapon_type, WeaponFamily::Pistol);
+            assert_eq!(slot.manufacturer, "Bandit");
+            assert_eq!(slot.card_element.as_deref(), Some("fire"));
+            assert_eq!(slot.stats.firing_profile.element, crate::weapon_firing_data::DamageElement::Fire);
+            assert!(slot.stats.firing_profile.status.is_some());
+        }
+        other => panic!("expected CaptainFlynt fiery pistol, got {other:?}"),
+    }
+
+    assert!(roll_boss_signature_drop(BossLootPoolKind::StandardEnemy, 5, 1).is_none());
+    assert!(roll_boss_signature_drop(BossLootPoolKind::BadassEnemy, 5, 1).is_none());
+    assert!(roll_boss_signature_drop(BossLootPoolKind::WeaponChest, 5, 1).is_none());
+
+    // 2. Signature drops actually trigger across deterministic seed sweeps for bosses.
+    for pool in [
+        BossLootPoolKind::KnuckleDragger,
+        BossLootPoolKind::BoomBewm,
+        BossLootPoolKind::CaptainFlynt,
+    ] {
+        let mut sig_hits = 0usize;
+        for s in 1u64..=40 {
+            let drops = roll_boss_pool_drops(pool, 7, s * 0x9E37);
+            if drops.iter().any(|d| match &d.kind {
+                LootPickupKind::Weapon { slot } => slot.rarity_name == "Legendary",
+                LootPickupKind::Gear { item } => item.rarity_name == "Legendary",
+                _ => false,
+            }) {
+                sig_hits += 1;
+            }
+        }
+        assert!(
+            sig_hits >= 3,
+            "{} should trigger Legendary signature drops across 40 seeds, got {sig_hits}",
+            pool.label()
+        );
+    }
+
+    // 3. Rarity weighting & profile validity across StandardEnemy, BadassEnemy, and WeaponChest.
+    let mut std_common = 0usize;
+    let mut std_rare_plus = 0usize;
+    let mut badass_rare_plus = 0usize;
+    let mut chest_common = 0usize;
+    let mut rng = 0x1357_9BDF_2468_ACE0u64;
+    for _ in 0..200 {
+        let r_std = roll_rarity_for_pool(BossLootPoolKind::StandardEnemy, &mut rng);
+        if r_std == LootRarityTier::Common {
+            std_common += 1;
+        }
+        if r_std.rank() >= 3 {
+            std_rare_plus += 1;
+        }
+        let r_bad = roll_rarity_for_pool(BossLootPoolKind::BadassEnemy, &mut rng);
+        if r_bad.rank() >= 3 {
+            badass_rare_plus += 1;
+        }
+        let r_chest = roll_rarity_for_pool(BossLootPoolKind::WeaponChest, &mut rng);
+        if r_chest == LootRarityTier::Common {
+            chest_common += 1;
+        }
+    }
+    assert!(std_common > 90, "StandardEnemy should mostly roll Common, got {std_common}/200");
+    assert!(
+        badass_rare_plus > std_rare_plus * 2,
+        "BadassEnemy should roll substantially more Rare+ ({badass_rare_plus}) than StandardEnemy ({std_rare_plus})"
+    );
+    assert_eq!(chest_common, 0, "WeaponChest must guarantee Uncommon+ (zero Common)");
+
+    // Validate every weapon rolled from StandardEnemy, BadassEnemy, and WeaponChest across 25 seeds.
+    for pool in [
+        BossLootPoolKind::StandardEnemy,
+        BossLootPoolKind::BadassEnemy,
+        BossLootPoolKind::WeaponChest,
+    ] {
+        for s in 0u64..25 {
+            let drops = roll_boss_pool_drops(pool, 9, 5000 + s);
+            assert!(!drops.is_empty(), "{} must emit at least one drop", pool.label());
+            for entry in &drops {
+                if let LootPickupKind::Weapon { slot } = &entry.kind {
+                    validate_rolled_weapon_slot(slot).unwrap_or_else(|err| {
+                        panic!("{} seed {s} rolled invalid weapon: {err}", pool.label())
+                    });
+                    if pool == BossLootPoolKind::WeaponChest {
+                        assert!(
+                            rarity_rank(&slot.rarity_name) >= 2,
+                            "WeaponChest must never roll Common weapons"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
