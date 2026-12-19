@@ -3151,6 +3151,7 @@ struct AppliedHudCache {
     angel_holo_created: bool,
     angel_holo_failed: bool,
     angel_holo_visible: Option<bool>,
+    angel_holo_settled: bool,
     xp_popups_created: bool,
     xp_popups_failed: bool,
     xp_popups_visible: Option<bool>,
@@ -5435,6 +5436,25 @@ impl Bl2HudDriver {
         if self.last.echo_caller.as_ref() == Some(&desired)
             && self.echo_active == desired.is_some()
         {
+            // While `p1.minimapEcho.echo` plays its `go` slide-in timeline (`F2..F8`), Flash
+            // timeline keyframes can re-show `avatar` or finalize `background` bounds — keep
+            // `avatar` hidden and redraw `__ow_angel_holo` cleanly once the clip settles (`F8`).
+            if self.p1_keys.contains("minimapEcho")
+                && desired.as_ref().is_some_and(|cur| cur.is_angel)
+            {
+                let _ = self.set_bool(player, "p1.minimapEcho.echo.avatar._visible", false);
+                if !self.last.angel_holo_settled {
+                    let cur_frame = self
+                        .get_number(player, "p1.minimapEcho.echo._currentframe")
+                        .ok()
+                        .filter(|f| f.is_finite());
+                    if cur_frame.is_some_and(|f| f >= 7.5) {
+                        self.last.angel_holo_visible = None;
+                        self.sync_angel_hologram(player, true)?;
+                        self.last.angel_holo_settled = true;
+                    }
+                }
+            }
             return Ok(());
         }
 
@@ -5463,11 +5483,23 @@ impl Bl2HudDriver {
                         )?;
                     }
                     if portrait_changed {
-                        self.invoke_raw(
-                            player,
-                            "p1.minimapEcho.echo.avatar.avatars.loadMovie",
-                            &[AsValue::String(cur.portrait_url.clone())],
-                        )?;
+                        if cur.is_angel {
+                            // Real BL2 plays a Bink 2 (`KB2j`) video for Angel rather than a SWF
+                            // portrait; unload any prior SWF in `avatar.avatars` so generic green
+                            // waveform bars (`Echo-Generic.swf`) never draw over `__ow_angel_holo`
+                            // (**UNVERIFIED** clean-room stand-in pending Bink 2 video support).
+                            let _ = self.invoke_raw(
+                                player,
+                                "p1.minimapEcho.echo.avatar.avatars.unloadMovie",
+                                &[],
+                            );
+                        } else {
+                            self.invoke_raw(
+                                player,
+                                "p1.minimapEcho.echo.avatar.avatars.loadMovie",
+                                &[AsValue::String(cur.portrait_url.clone())],
+                            )?;
+                        }
                     }
                     if static_changed {
                         if cur.static_interference {
@@ -5517,8 +5549,8 @@ impl Bl2HudDriver {
     fn resolve_echo_portrait_rect(&mut self, player: &mut RuffleMoviePlayer) -> (f64, f64, f64, f64) {
         let mut rect: Option<(f64, f64, f64, f64)> = None;
         for (child, inset) in [
-            ("p1.minimapEcho.echo.avatar", 0.0_f64),
             ("p1.minimapEcho.echo.background", 8.0_f64),
+            ("p1.minimapEcho.echo.avatar", 0.0_f64),
         ] {
             if let Ok(Some(b)) = player.get_bounds(self.movie, child) {
                 self.avm_calls_total += 1;
@@ -5592,9 +5624,10 @@ impl Bl2HudDriver {
     ) -> Result<(), MovieError> {
         const HOLO_NAME: &str = "__ow_angel_holo";
         const HOLO_PATH: &str = "p1.minimapEcho.echo.__ow_angel_holo";
-        const HOLO_DEPTH: f64 = 500.0;
+        const HOLO_DEPTH: f64 = 16000.0;
 
         if !show {
+            self.last.angel_holo_settled = false;
             if self.last.angel_holo_visible == Some(true) {
                 if self.last.angel_holo_created {
                     let _ = self.set_bool(player, &format!("{HOLO_PATH}._visible"), false);
@@ -5623,12 +5656,17 @@ impl Bl2HudDriver {
             self.last.angel_holo_created = true;
         }
 
+        let _ = self.set_bool(player, "p1.minimapEcho.echo.avatar._visible", false);
         if self.last.angel_holo_visible != Some(true) {
             let (bx, by, bw, bh) = self.resolve_echo_portrait_rect(player);
             self.draw_angel_hologram_graphics(player, HOLO_PATH, bx, by, bw, bh)?;
-            let _ = self.set_bool(player, "p1.minimapEcho.echo.avatar._visible", false);
             self.set_bool(player, &format!("{HOLO_PATH}._visible"), true)?;
             self.last.angel_holo_visible = Some(true);
+            let cur_frame = self
+                .get_number(player, "p1.minimapEcho.echo._currentframe")
+                .ok()
+                .filter(|f| f.is_finite());
+            self.last.angel_holo_settled = cur_frame.is_some_and(|f| f >= 7.5);
         }
         Ok(())
     }

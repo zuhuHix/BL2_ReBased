@@ -5606,6 +5606,10 @@ pub struct EarlyCampaignController {
     /// Deferred Chapter 1 `MissionFanfare(Accepted, "MY FIRST GUN")` held until `p1.init` `"health"`
     /// bootup completes (**UNVERIFIED** choreography polish).
     deferred_glacial_mission_accepted: bool,
+    /// Deferred ECHO dialog requests (e.g. `VO_EP1_ANGEL_ECHO` when `hud_bootup_remaining_sec`
+    /// exceeds `prior_dialog_tail_sec`) emitted when `p1.init` bootup finishes so live audio and
+    /// the ECHO portrait never desync (**UNVERIFIED**).
+    deferred_post_bootup_dialogs: Vec<DialogLineRequest>,
     active_echo: Option<ActiveEchoBanner>,
     pending_echo_queue: VecDeque<ActiveEchoBanner>,
     /// Estimated remaining duration (seconds) of all queued VO lines ahead of any newly queued
@@ -5818,6 +5822,7 @@ impl EarlyCampaignController {
             hud_bootup_remaining_sec: 0.0,
             deferred_glacial_discovery: None,
             deferred_glacial_mission_accepted: false,
+            deferred_post_bootup_dialogs: Vec::new(),
             active_echo: None,
             pending_echo_queue: VecDeque::new(),
             dialog_queue_tail_sec: 0.0,
@@ -9419,6 +9424,10 @@ impl EarlyCampaignController {
     }
 
     fn flush_deferred_glacial_post_bootup_banners(&mut self) {
+        if !self.deferred_post_bootup_dialogs.is_empty() {
+            self.pending_dialogs
+                .append(&mut self.deferred_post_bootup_dialogs);
+        }
         if let Some((zone_title, is_first)) = self.deferred_glacial_discovery.take() {
             self.trigger_world_discovery(zone_title, is_first);
         }
@@ -9553,7 +9562,8 @@ impl EarlyCampaignController {
             trimmed_fallback
         };
 
-        self.pending_dialogs.push(DialogLineRequest {
+        let prior_dialog_tail_sec = self.dialog_queue_tail_sec;
+        let dialog_req = DialogLineRequest {
             line_id,
             speaker: speaker.to_string(),
             subtitle_text: clean_subtitle.to_string(),
@@ -9563,10 +9573,16 @@ impl EarlyCampaignController {
             is_echo: delivery.is_echo,
             priority: delivery.priority,
             fallback_duration_sec: safe_dur,
-        });
-
-        let prior_dialog_tail_sec = self.dialog_queue_tail_sec;
-        self.dialog_queue_tail_sec += safe_dur;
+        };
+        let defer_dialog_for_bootup = delivery.is_echo
+            && self.hud_bootup_remaining_sec > prior_dialog_tail_sec + 0.05;
+        if defer_dialog_for_bootup {
+            self.deferred_post_bootup_dialogs.push(dialog_req);
+            self.dialog_queue_tail_sec = self.hud_bootup_remaining_sec + safe_dur;
+        } else {
+            self.pending_dialogs.push(dialog_req);
+            self.dialog_queue_tail_sec += safe_dur;
+        }
 
         if delivery.is_echo {
             let queued_echo_sec: f32 = self
@@ -20096,14 +20112,12 @@ mod tests {
         ctrl.begin_glacial_escort(Some(&doors), true);
 
         let f_queued = ctrl.step(0.05, origin, 0.0, &mut doors);
-        let angel_req = f_queued
-            .dialog_requests
-            .iter()
-            .find(|d| d.event_name.as_deref() == Some(VO_EP1_ANGEL_ECHO))
-            .expect("VO_EP1_ANGEL_ECHO request must be emitted");
-        assert_eq!(
-            angel_req.priority, 95,
-            "VO_EP1_ANGEL_ECHO must have priority 95 so Claptrap barks never preempt Angel"
+        assert!(
+            !f_queued
+                .dialog_requests
+                .iter()
+                .any(|d| d.event_name.as_deref() == Some(VO_EP1_ANGEL_ECHO)),
+            "VO_EP1_ANGEL_ECHO dialog request must stay deferred while 16s Health bootup runs so audio and portrait stay in sync"
         );
         assert!(
             f_queued.echo_caller.is_none(),
@@ -20131,8 +20145,18 @@ mod tests {
             "Angel ECHO must not collide with the final second of Health bootup"
         );
 
-        // Once the full `16.0 s` Health bootup completes (`+16.55 s`), Angel's ECHO banner appears.
+        // Once the full `16.0 s` Health bootup completes (`+16.55 s`), Angel's ECHO dialog request
+        // (priority 95) AND ECHO banner emit together in lockstep.
         let f_after_boot = ctrl.step(1.5, origin, 0.0, &mut doors);
+        let angel_req = f_after_boot
+            .dialog_requests
+            .iter()
+            .find(|d| d.event_name.as_deref() == Some(VO_EP1_ANGEL_ECHO))
+            .expect("VO_EP1_ANGEL_ECHO request must emit once Health bootup completes");
+        assert_eq!(
+            angel_req.priority, 95,
+            "VO_EP1_ANGEL_ECHO must have priority 95 so Claptrap barks never preempt Angel"
+        );
         assert!(
             f_after_boot.hud_bootup.is_none(),
             "Health HUD bootup must be complete at +16.55 s"

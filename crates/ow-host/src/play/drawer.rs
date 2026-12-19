@@ -1933,7 +1933,6 @@ impl PlayDrawer {
                     st.xp_popups = self
                         .xp_popups
                         .iter()
-                        .rev()
                         .take(crate::hud_movie::HUD_MAX_XP_POPUPS)
                         .map(|p| {
                             let max_age = if p.max_age_s.is_finite() && p.max_age_s > 1e-4 {
@@ -4887,7 +4886,6 @@ impl Drawer for PlayDrawer {
                         st.xp_popups = self
                             .xp_popups
                             .iter()
-                            .rev()
                             .take(crate::hud_movie::HUD_MAX_XP_POPUPS)
                             .map(|p| {
                                 let max_age = if p.max_age_s.is_finite() && p.max_age_s > 1e-4 {

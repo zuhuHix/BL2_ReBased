@@ -1798,6 +1798,20 @@ impl AudioEngine {
                 received += 1;
             }
         }
+        // If the background decode worker exited/panicked unexpectedly while jobs were in flight,
+        // release latched in-flight & pending-dialog keys so playback/NPC barks never wedge.
+        if self.decode_worker.as_ref().is_some_and(|w| {
+            w.join_handle
+                .as_ref()
+                .is_some_and(thread::JoinHandle::is_finished)
+        }) {
+            self.decode_worker = None;
+            self.in_flight_decodes.clear();
+            self.pending_dialog_lines.clear();
+            if self.async_decode_enabled {
+                self.ensure_decode_worker();
+            }
+        }
         self.dispatch_ready_pending_playbacks();
         received
     }
@@ -1933,6 +1947,9 @@ impl AudioEngine {
     /// clears cached VO clips so subsequent lines resolve against the new catalog.
     pub fn set_vo_catalog(&mut self, catalog: WwiseVoCatalog) {
         self.decode_worker = None;
+        // Drain any stale completions emitted by the retiring worker right before exit so they
+        // never re-populate the newly cleared `vo_clip_cache` on the next `poll_async_decodes`.
+        while self.async_res_rx.try_recv().is_ok() {}
         self.in_flight_decodes.clear();
         self.pending_dialog_lines.clear();
         self.vo_catalog = Arc::new(catalog);
