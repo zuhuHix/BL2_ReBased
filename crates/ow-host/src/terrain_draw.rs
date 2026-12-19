@@ -1,11 +1,13 @@
-//! Owner: lane V2-TERRAIN-RENDER (Track V: Sanctuary Visuals Polish). Self-contained `wgpu 30.0.1`
-//! terrain mesh and multi-layer blend renderer designed to compose cleanly inside `render.rs` /
-//! `play.rs`'s scene render pass (`SceneRenderer::encode_with`).
+//! Owner: lane V2-TERRAIN-RENDER (Track V: Sanctuary Visuals Polish; extended by Wave C Lane WC-3).
+//! Self-contained `wgpu 30.0.1` terrain mesh and multi-layer blend renderer designed to compose
+//! cleanly inside `render.rs` / `play.rs`'s scene render pass (`SceneRenderer::encode_with`).
 //!
 //! AI-assisted (Antigravity / Gemini 4 Neon). Written from the `wgpu 30.0.1` API, matching
 //! `crate::render`'s reverse-Z infinite-perspective depth buffer (`Depth32Float`,
 //! `CompareFunction::Greater`, clear 0.0), front-face winding (`FRONT_FACE = FrontFace::Ccw`),
-//! target formats (`capture_order`), and hemisphere-sky + sun lighting conventions. Decision:
+//! target formats (`capture_order`), and hemisphere-sky + sun lighting conventions, plus
+//! deduplicated native BC1/BC3 texture uploads (`BTreeMap` + `Arc<wgpu::TextureView>` with CPU
+//! RGBA8 fallback) and per-chunk hierarchical reverse-Z frustum culling. Decision:
 //! `docs/decisions/2026-12/2026-12-07-14-visual-terrain-decode-and-draw.md`.
 //!
 //! **Visual status:** multi-layer blending (`w0*t0 + w1*t1 + w2*t2 + w3*t3`, normalized), per-layer
@@ -13,19 +15,19 @@
 //! shading, and linear distance fog are host approximations and remain **UNVERIFIED** against the
 //! running game.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use ow_assets::terrain::{MAX_BLEND_LAYERS, TerrainLayerInfo, TerrainMesh, TerrainVertex};
-use ow_assets::texture::TextureAsset;
-use ow_core::DetMap;
+use ow_assets::texture::{CompressedFormat, CompressedTextureAsset, GpuTexture, TextureAsset};
 use ow_core::num::{cos_f64, sin_f64};
 use wgpu::util::DeviceExt;
 
 use crate::frame::Mat4;
 use crate::lighting::DynamicLight;
 use crate::render::{
-    CLEAR, DEFAULT_RIM_COLOR_BLEND, DEPTH_FORMAT, FRONT_FACE, FogLayerParams, FogParams,
+    CLEAR, DEFAULT_RIM_COLOR_BLEND, DEPTH_FORMAT, FRONT_FACE, FogLayerParams, FogParams, Frustum,
     LIGHTS_BUFFER_BYTES, Lighting, capture_order, pack_dynamic_lights, pack_dynamic_lights_capped,
     sanitize_rim_color, supports_scene_target,
 };
@@ -40,6 +42,19 @@ pub const TERRAIN_FRAME_UNIFORM_BYTES: usize = 240;
 
 /// Bytes of the per-mesh layer UV parameter uniform buffer (8 `vec4<f32>` rows = 128 bytes).
 pub const TERRAIN_LAYER_PARAMS_BYTES: usize = 128;
+
+/// World-space XY span threshold (uu) above which multi-triangle terrain meshes split into spatial
+/// frustum-cullable index chunks (**UNVERIFIED** host performance heuristic).
+pub const TERRAIN_CHUNK_SPAN_THRESHOLD_UU: f32 = 2048.0;
+
+/// Spatial XY grid cell size (uu) used when chunking large terrain meshes (**UNVERIFIED**).
+pub const TERRAIN_CHUNK_CELL_SIZE_UU: f32 = 2048.0;
+
+/// Minimum triangle count before a large-span terrain mesh is split into spatial chunks.
+pub const TERRAIN_CHUNK_MIN_TRIANGLES: usize = 64;
+
+const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV1A_PRIME: u64 = 0x0000_0100_0000_01b3;
 
 /// Flat tangent-space normal texel `(0, 0, 1)` encoded as RGBA8 linear bytes for terrain layers
 /// without a cooked `*_Nrm` texture.
@@ -851,6 +866,252 @@ pub struct TerrainDrawStats {
     pub textures_fallback: usize,
     pub normal_maps_uploaded: usize,
     pub texture_bytes: u64,
+    /// Number of layer diffuse/normal lookups satisfied by reusing an already-uploaded cached
+    /// [`wgpu::TextureView`] (via path or content key deduplication).
+    pub textures_deduplicated: usize,
+    /// Number of native compressed BC1/BC3 (`PF_DXT1` / `PF_DXT5`) textures uploaded directly.
+    pub bc_textures_uploaded: usize,
+    /// Total frustum-cullable spatial chunks across all uploaded terrain meshes.
+    pub chunks: usize,
+}
+
+/// Tight world-space axis-aligned bounding box (UE3 uu, Z-up) for a terrain mesh or spatial chunk.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TerrainAabb {
+    pub min: [f32; 3],
+    pub max: [f32; 3],
+}
+
+impl TerrainAabb {
+    /// Builds a tight AABB enclosing every finite position in `positions`. Returns `None` if empty
+    /// or if any position contains a non-finite float.
+    pub fn from_positions<I>(positions: I) -> Option<Self>
+    where
+        I: IntoIterator<Item = [f32; 3]>,
+    {
+        let mut iter = positions.into_iter();
+        let first = iter.next()?;
+        if !first.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let mut min = first;
+        let mut max = first;
+        for p in iter {
+            if !p.iter().all(|v| v.is_finite()) {
+                return None;
+            }
+            for k in 0..3 {
+                if p[k] < min[k] {
+                    min[k] = p[k];
+                }
+                if p[k] > max[k] {
+                    max[k] = p[k];
+                }
+            }
+        }
+        Some(Self { min, max })
+    }
+
+    /// Computes a tight world-space AABB enclosing every vertex of `mesh`.
+    pub fn from_mesh(mesh: &TerrainMesh) -> Option<Self> {
+        Self::from_positions(mesh.vertices.iter().map(|v| v.position))
+    }
+
+    /// Extent along each world axis (`max - min`).
+    pub fn extent(&self) -> [f32; 3] {
+        [
+            self.max[0] - self.min[0],
+            self.max[1] - self.min[1],
+            self.max[2] - self.min[2],
+        ]
+    }
+
+    /// Largest horizontal XY span (`max(dx, dy)`).
+    pub fn max_xy_extent(&self) -> f32 {
+        let e = self.extent();
+        e[0].max(e[1])
+    }
+
+    /// Geometric midpoint `(min + max) * 0.5`.
+    pub fn center(&self) -> [f32; 3] {
+        [
+            0.5 * (self.min[0] + self.max[0]),
+            0.5 * (self.min[1] + self.max[1]),
+            0.5 * (self.min[2] + self.max[2]),
+        ]
+    }
+
+    /// `true` when all coordinates are finite and `min <= max` on every axis.
+    pub fn is_valid(&self) -> bool {
+        self.min.iter().all(|v| v.is_finite())
+            && self.max.iter().all(|v| v.is_finite())
+            && self.min[0] <= self.max[0]
+            && self.min[1] <= self.max[1]
+            && self.min[2] <= self.max[2]
+    }
+
+    /// Conservative frustum intersection test delegating to [`Frustum::intersects_aabb`].
+    pub fn intersects_frustum(&self, frustum: &Frustum) -> bool {
+        frustum.intersects_aabb(self.min, self.max)
+    }
+}
+
+/// Extracts the six `wgpu` clip-space frustum planes from a column-major `view_proj` matrix
+/// (supporting reverse-Z infinite, reverse-Z finite, and standard `[0, 1]` clip depth).
+pub fn extract_frustum(view_proj: &Mat4) -> Frustum {
+    Frustum::from_view_proj(view_proj)
+}
+
+/// Per-frame frustum-culling counters reported by [`TerrainRenderer::last_cull_stats`] and
+/// [`TerrainRenderer::draw_prepared_with_frustum`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TerrainCullStats {
+    pub total_meshes: usize,
+    pub drawn_meshes: usize,
+    pub culled_meshes: usize,
+    pub total_chunks: usize,
+    pub drawn_chunks: usize,
+    pub culled_chunks: usize,
+    pub drawn_triangles: u64,
+    pub culled_triangles: u64,
+}
+
+/// Deterministic content-and-format key for deduplicating uploaded terrain GPU textures in a
+/// [`BTreeMap`] cache (N7 compliant; zero `HashMap`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TerrainTextureCacheKey {
+    /// `true` for sRGB diffuse layers, `false` for linear normal/weightmap textures.
+    pub srgb: bool,
+    /// `None` for RGBA8, `Some(1)` for BC1 (`PF_DXT1`), `Some(3)` for BC3 (`PF_DXT5`).
+    pub compressed_format: Option<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub mip_count: usize,
+    pub total_bytes: u64,
+    pub content_hash: u64,
+}
+
+/// One contiguous index-buffer sub-range and tight 3D world AABB for a spatial terrain chunk.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TerrainChunkRange {
+    pub first_index: u32,
+    pub index_count: u32,
+    pub bounds: TerrainAabb,
+}
+
+/// Chunk-reordered index bytes, whole-mesh AABB, and per-chunk draw ranges for one [`TerrainMesh`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct PackedTerrainChunks {
+    pub index_bytes: Vec<u8>,
+    pub mesh_bounds: TerrainAabb,
+    pub chunks: Vec<TerrainChunkRange>,
+}
+
+/// Partitions a terrain mesh's validated triangle list into contiguous spatial XY chunks sharing
+/// the same vertex buffer, returning tight 3D [`TerrainAabb`]s per chunk with zero triangle loss.
+pub fn build_terrain_chunks(
+    vertices: &[TerrainVertex],
+    indices: &[u32],
+) -> Result<PackedTerrainChunks, TerrainDrawError> {
+    if !indices.len().is_multiple_of(3) {
+        return Err(TerrainDrawError::NonTriangleIndexCount(indices.len()));
+    }
+    let Some(mesh_bounds) = TerrainAabb::from_positions(vertices.iter().map(|v| v.position)) else {
+        return Err(TerrainDrawError::NonFiniteData("vertex position bounds"));
+    };
+    for &idx in indices {
+        if idx as usize >= vertices.len() {
+            return Err(TerrainDrawError::IndexOutOfRange {
+                index: idx,
+                vertex_count: vertices.len(),
+            });
+        }
+    }
+    let tri_count = indices.len() / 3;
+    if mesh_bounds.max_xy_extent() <= TERRAIN_CHUNK_SPAN_THRESHOLD_UU
+        || tri_count <= TERRAIN_CHUNK_MIN_TRIANGLES
+    {
+        let index_bytes = pack_terrain_indices(indices, vertices.len())?;
+        let index_count = u32::try_from(indices.len()).map_err(|_| {
+            TerrainDrawError::BufferTooLarge {
+                what: "index count",
+                bytes: indices.len() as u64,
+                limit: u64::from(u32::MAX),
+            }
+        })?;
+        return Ok(PackedTerrainChunks {
+            index_bytes,
+            mesh_bounds,
+            chunks: vec![TerrainChunkRange {
+                first_index: 0,
+                index_count,
+                bounds: mesh_bounds,
+            }],
+        });
+    }
+
+    let cell_size = f64::from(TERRAIN_CHUNK_CELL_SIZE_UU);
+    let mut cells: BTreeMap<(i32, i32), Vec<[u32; 3]>> = BTreeMap::new();
+    for tri in indices.chunks_exact(3) {
+        let p0 = vertices[tri[0] as usize].position;
+        let p1 = vertices[tri[1] as usize].position;
+        let p2 = vertices[tri[2] as usize].position;
+        let cx = (f64::from(p0[0]) + f64::from(p1[0]) + f64::from(p2[0])) / 3.0;
+        let cy = (f64::from(p0[1]) + f64::from(p1[1]) + f64::from(p2[1])) / 3.0;
+        let cell = (
+            ((cx - f64::from(mesh_bounds.min[0])) / cell_size).floor() as i32,
+            ((cy - f64::from(mesh_bounds.min[1])) / cell_size).floor() as i32,
+        );
+        cells.entry(cell).or_default().push([tri[0], tri[1], tri[2]]);
+    }
+
+    let mut index_bytes = Vec::with_capacity(indices.len().saturating_mul(4));
+    let mut chunks = Vec::with_capacity(cells.len());
+    let mut cursor = 0u32;
+
+    for tris in cells.into_values() {
+        let first_index = cursor;
+        let mut cmin = [f32::INFINITY; 3];
+        let mut cmax = [f32::NEG_INFINITY; 3];
+        for tri in &tris {
+            for &idx in tri {
+                let p = vertices[idx as usize].position;
+                for k in 0..3 {
+                    if p[k] < cmin[k] {
+                        cmin[k] = p[k];
+                    }
+                    if p[k] > cmax[k] {
+                        cmax[k] = p[k];
+                    }
+                }
+                index_bytes.extend_from_slice(&idx.to_le_bytes());
+            }
+        }
+        let index_count = u32::try_from(tris.len().saturating_mul(3)).map_err(|_| {
+            TerrainDrawError::BufferTooLarge {
+                what: "index count",
+                bytes: (tris.len() * 3) as u64,
+                limit: u64::from(u32::MAX),
+            }
+        })?;
+        cursor = cursor.checked_add(index_count).ok_or(TerrainDrawError::BufferTooLarge {
+            what: "index count",
+            bytes: u64::from(cursor) + u64::from(index_count),
+            limit: u64::from(u32::MAX),
+        })?;
+        chunks.push(TerrainChunkRange {
+            first_index,
+            index_count,
+            bounds: TerrainAabb { min: cmin, max: cmax },
+        });
+    }
+
+    Ok(PackedTerrainChunks {
+        index_bytes,
+        mesh_bounds,
+        chunks,
+    })
 }
 
 /// Derives companion cooked normal-map texture path candidates (e.g. `*_Dif` -> `*_Nrm`, `*_Norm`)
@@ -1224,13 +1485,300 @@ fn upload_rgba(
     texture.create_view(&Default::default())
 }
 
+/// Valid 4x4 block-aligned halving BC1/BC3 mip chain fitting within `max_dimension`
+/// (matching `crate::render::bc_mip_chain`). Returns empty when the largest fitting mip is not
+/// 4x4-aligned or has a mismatched block byte count, triggering CPU RGBA8 fallback.
+pub fn usable_bc_mip_chain(texture: &CompressedTextureAsset, max_dimension: u32) -> Vec<usize> {
+    let mut chain = Vec::new();
+    let mut expect: Option<(u32, u32)> = None;
+    for (i, mip) in texture.mips.iter().enumerate() {
+        let size = (mip.width, mip.height);
+        match expect {
+            None if size.0 <= max_dimension && size.1 <= max_dimension => {
+                if size.0 < 4 || size.1 < 4 || size.0 % 4 != 0 || size.1 % 4 != 0 {
+                    return Vec::new();
+                }
+            }
+            None => continue,
+            Some(e) if e == size => {}
+            Some(_) => break,
+        }
+        if texture.format.expected_bytes(size.0, size.1) != Ok(mip.data.len()) {
+            if chain.is_empty() {
+                return Vec::new();
+            }
+            break;
+        }
+        chain.push(i);
+        if size == (1, 1) {
+            break;
+        }
+        expect = Some(((size.0 / 2).max(1), (size.1 / 2).max(1)));
+    }
+    chain
+}
+
+fn wgpu_bc_format(format: CompressedFormat, srgb: bool) -> Option<wgpu::TextureFormat> {
+    match (format, srgb) {
+        (CompressedFormat::Bc1, true) => Some(wgpu::TextureFormat::Bc1RgbaUnormSrgb),
+        (CompressedFormat::Bc1, false) => Some(wgpu::TextureFormat::Bc1RgbaUnorm),
+        (CompressedFormat::Bc3, true) => Some(wgpu::TextureFormat::Bc3RgbaUnormSrgb),
+        (CompressedFormat::Bc3, false) => Some(wgpu::TextureFormat::Bc3RgbaUnorm),
+        _ => None,
+    }
+}
+
+fn compressed_format_tag(format: CompressedFormat) -> u8 {
+    match format {
+        CompressedFormat::Bc1 => 1,
+        CompressedFormat::Bc3 => 3,
+        _ => 255,
+    }
+}
+
+fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(FNV1A_PRIME);
+    }
+    hash
+}
+
+/// Builds a deterministic deduplication cache key for a validated mip slice list (either RGBA8 or
+/// native BC1/BC3 blocks).
+pub fn texture_cache_key(
+    srgb: bool,
+    compressed_format: Option<CompressedFormat>,
+    levels: &[(u32, u32, &[u8])],
+) -> TerrainTextureCacheKey {
+    let (width, height) = levels.first().map_or((0, 0), |l| (l.0, l.1));
+    let fmt_tag = compressed_format.map(compressed_format_tag);
+    let mut hash = FNV1A_OFFSET_BASIS;
+    hash = fnv1a_update(hash, &[u8::from(srgb), fmt_tag.unwrap_or(0)]);
+    hash = fnv1a_update(hash, &(levels.len() as u64).to_le_bytes());
+    let mut total_bytes = 0u64;
+    for &(w, h, data) in levels {
+        hash = fnv1a_update(hash, &w.to_le_bytes());
+        hash = fnv1a_update(hash, &h.to_le_bytes());
+        hash = fnv1a_update(hash, &(data.len() as u64).to_le_bytes());
+        hash = fnv1a_update(hash, data);
+        total_bytes = total_bytes.saturating_add(data.len() as u64);
+    }
+    TerrainTextureCacheKey {
+        srgb,
+        compressed_format: fmt_tag,
+        width,
+        height,
+        mip_count: levels.len(),
+        total_bytes,
+        content_hash: hash,
+    }
+}
+
+/// Computes the deterministic [`TerrainTextureCacheKey`] for an RGBA8 [`TextureAsset`] under
+/// `(max_dimension, srgb)`, or `None` if it has no usable mip chain.
+pub fn rgba_texture_cache_key(
+    texture: &TextureAsset,
+    max_dimension: u32,
+    srgb: bool,
+) -> Option<TerrainTextureCacheKey> {
+    let chain = mip_chain(texture, max_dimension);
+    if chain.is_empty() {
+        return None;
+    }
+    let levels: Vec<(u32, u32, &[u8])> = chain
+        .iter()
+        .map(|&idx| {
+            let m = &texture.mips[idx];
+            (m.width, m.height, m.rgba.as_slice())
+        })
+        .collect();
+    Some(texture_cache_key(srgb, None, &levels))
+}
+
+/// Computes the deterministic [`TerrainTextureCacheKey`] for a [`CompressedTextureAsset`] uploaded
+/// directly as BC1/BC3 under `(max_dimension, srgb)`, or `None` if it must fall back to RGBA8.
+pub fn bc_texture_cache_key(
+    texture: &CompressedTextureAsset,
+    max_dimension: u32,
+    srgb: bool,
+) -> Option<TerrainTextureCacheKey> {
+    let chain = usable_bc_mip_chain(texture, max_dimension);
+    if chain.is_empty() {
+        return None;
+    }
+    let levels: Vec<(u32, u32, &[u8])> = chain
+        .iter()
+        .map(|&idx| {
+            let m = &texture.mips[idx];
+            (m.width, m.height, m.data.as_slice())
+        })
+        .collect();
+    Some(texture_cache_key(srgb, Some(texture.format), &levels))
+}
+
+fn upload_bc(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    format: CompressedFormat,
+    wgpu_format: wgpu::TextureFormat,
+    levels: &[(u32, u32, &[u8])],
+) -> wgpu::TextureView {
+    let (width, height) = levels.first().map_or((4, 4), |l| (l.0, l.1));
+    let block_bytes = format.block_bytes() as u32;
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: u32::try_from(levels.len().max(1)).unwrap_or(1),
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu_format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    for (level, &(w, h, blocks)) in levels.iter().enumerate() {
+        let blocks_x = w.div_ceil(4);
+        let blocks_y = h.div_ceil(4);
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: u32::try_from(level).unwrap_or(0),
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            blocks,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(blocks_x * block_bytes),
+                rows_per_image: Some(blocks_y),
+            },
+            wgpu::Extent3d {
+                width: blocks_x * 4,
+                height: blocks_y * 4,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+    texture.create_view(&Default::default())
+}
+
+enum TerrainTexUpload {
+    Uploaded {
+        view: Arc<wgpu::TextureView>,
+        bytes: u64,
+        is_bc: bool,
+    },
+    Reused(Arc<wgpu::TextureView>),
+}
+
+fn upload_or_reuse_rgba_terrain(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    cache: &mut BTreeMap<TerrainTextureCacheKey, Arc<wgpu::TextureView>>,
+    label: &str,
+    tex: &TextureAsset,
+    max_dim: u32,
+    srgb: bool,
+) -> Option<TerrainTexUpload> {
+    let chain = mip_chain(tex, max_dim);
+    if chain.is_empty() {
+        return None;
+    }
+    let levels: Vec<(u32, u32, &[u8])> = chain
+        .iter()
+        .map(|&mi| {
+            let m = &tex.mips[mi];
+            (m.width, m.height, m.rgba.as_slice())
+        })
+        .collect();
+    let key = texture_cache_key(srgb, None, &levels);
+    if let Some(existing) = cache.get(&key) {
+        return Some(TerrainTexUpload::Reused(Arc::clone(existing)));
+    }
+    let bytes = key.total_bytes;
+    let view = Arc::new(upload_rgba(device, queue, label, &levels, srgb));
+    cache.insert(key, Arc::clone(&view));
+    Some(TerrainTexUpload::Uploaded {
+        view,
+        bytes,
+        is_bc: false,
+    })
+}
+
+fn upload_or_reuse_gpu_terrain(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    cache: &mut BTreeMap<TerrainTextureCacheKey, Arc<wgpu::TextureView>>,
+    label: &str,
+    tex: GpuTexture,
+    max_dim: u32,
+    srgb: bool,
+    supports_bc: bool,
+) -> Option<TerrainTexUpload> {
+    match tex {
+        GpuTexture::Rgba(rgba) => {
+            upload_or_reuse_rgba_terrain(device, queue, cache, label, &rgba, max_dim, srgb)
+        }
+        GpuTexture::Compressed(compressed) => {
+            if supports_bc
+                && let Some(wgpu_fmt) = wgpu_bc_format(compressed.format, srgb)
+            {
+                let chain = usable_bc_mip_chain(&compressed, max_dim);
+                if !chain.is_empty() {
+                    let levels: Vec<(u32, u32, &[u8])> = chain
+                        .iter()
+                        .map(|&mi| {
+                            let m = &compressed.mips[mi];
+                            (m.width, m.height, m.data.as_slice())
+                        })
+                        .collect();
+                    let key = texture_cache_key(srgb, Some(compressed.format), &levels);
+                    if let Some(existing) = cache.get(&key) {
+                        return Some(TerrainTexUpload::Reused(Arc::clone(existing)));
+                    }
+                    let bytes = key.total_bytes;
+                    let view = Arc::new(upload_bc(
+                        device,
+                        queue,
+                        label,
+                        compressed.format,
+                        wgpu_fmt,
+                        &levels,
+                    ));
+                    cache.insert(key, Arc::clone(&view));
+                    return Some(TerrainTexUpload::Uploaded {
+                        view,
+                        bytes,
+                        is_bc: true,
+                    });
+                }
+            }
+            let decoded = compressed.to_rgba().ok()?;
+            upload_or_reuse_rgba_terrain(device, queue, cache, label, &decoded, max_dim, srgb)
+        }
+        _ => None,
+    }
+}
+
 // ----------------------------------------------------------------------------------------- TerrainRenderer
 
 struct GpuTerrainMesh {
     vertices: wgpu::Buffer,
     indices: wgpu::Buffer,
-    index_count: u32,
+    bounds: TerrainAabb,
+    chunks: Vec<TerrainChunkRange>,
     layer_group: wgpu::BindGroup,
+}
+
+#[derive(Debug, Default)]
+struct TerrainCullState {
+    frustum: Option<Frustum>,
+    last_stats: TerrainCullStats,
 }
 
 /// Self-contained `wgpu 30.0.1` terrain renderer matching `crate::render`'s reverse-Z depth and
@@ -1242,6 +1790,8 @@ pub struct TerrainRenderer {
     lights_buffer: wgpu::Buffer,
     frame_group: wgpu::BindGroup,
     meshes: Vec<GpuTerrainMesh>,
+    texture_cache: BTreeMap<TerrainTextureCacheKey, Arc<wgpu::TextureView>>,
+    cull_state: Mutex<TerrainCullState>,
     stats: TerrainDrawStats,
     dynamic_light_count: usize,
     twilight_weight: f32,
@@ -1263,6 +1813,26 @@ impl TerrainRenderer {
         Self::from_meshes_with_normals(device, queue, format, meshes, textures, &mut |_, _| None)
     }
 
+    /// Like [`TerrainRenderer::from_meshes`], accepting GPU-native [`GpuTexture`] payloads so
+    /// adapters with `TEXTURE_COMPRESSION_BC` upload compact BC1/BC3 blocks directly (4-8x less
+    /// VRAM than RGBA8) while retaining clean CPU RGBA8 fallback when unsupported.
+    pub fn from_meshes_with_gpu_textures(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+        meshes: &[TerrainMesh],
+        textures: &mut dyn FnMut(&str) -> Result<GpuTexture, String>,
+    ) -> Result<Self, TerrainDrawError> {
+        Self::from_meshes_with_gpu_textures_and_normals(
+            device,
+            queue,
+            format,
+            meshes,
+            textures,
+            &mut |_, _| None,
+        )
+    }
+
     /// Like [`TerrainRenderer::from_meshes`], with an optional per-`(mesh_index, layer_slot)`
     /// explicit cooked normal-map path resolver checked before derived `*_Nrm` candidates.
     pub fn from_meshes_with_normals(
@@ -1271,6 +1841,28 @@ impl TerrainRenderer {
         format: wgpu::TextureFormat,
         meshes: &[TerrainMesh],
         textures: &mut dyn FnMut(&str) -> Result<TextureAsset, String>,
+        normal_paths: &mut dyn FnMut(usize, usize) -> Option<String>,
+    ) -> Result<Self, TerrainDrawError> {
+        let mut wrapped = |path: &str| textures(path).map(GpuTexture::Rgba);
+        Self::from_meshes_with_gpu_textures_and_normals(
+            device,
+            queue,
+            format,
+            meshes,
+            &mut wrapped,
+            normal_paths,
+        )
+    }
+
+    /// Full GPU-native terrain upload entry point supporting native BC1/BC3 compression,
+    /// deterministic [`BTreeMap`] texture deduplication (by path and by content key), spatial
+    /// chunking for frustum culling, and explicit per-layer normal-map path overrides.
+    pub fn from_meshes_with_gpu_textures_and_normals(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+        meshes: &[TerrainMesh],
+        textures: &mut dyn FnMut(&str) -> Result<GpuTexture, String>,
         normal_paths: &mut dyn FnMut(usize, usize) -> Option<String>,
     ) -> Result<Self, TerrainDrawError> {
         if !supports_scene_target(format) {
@@ -1436,26 +2028,31 @@ impl TerrainRenderer {
         });
 
         // Pre-upload 1x1 neutral snow/rock fallback diffuse textures and 1x1 flat linear normal.
-        let fallbacks: [wgpu::TextureView; MAX_BLEND_LAYERS] = std::array::from_fn(|i| {
-            upload_rgba(
+        let fallbacks: [Arc<wgpu::TextureView>; MAX_BLEND_LAYERS] = std::array::from_fn(|i| {
+            Arc::new(upload_rgba(
                 device,
                 queue,
                 "terrain fallback layer",
                 &[(1, 1, &FALLBACK_LAYER_COLORS[i][..])],
                 true,
-            )
+            ))
         });
-        let flat_normal = upload_rgba(
+        let flat_normal = Arc::new(upload_rgba(
             device,
             queue,
             "terrain fallback flat normal",
             &[(1, 1, &FLAT_TERRAIN_NORMAL[..])],
             false,
-        );
+        ));
 
         let max_dim = device.limits().max_texture_dimension_2d;
-        let mut diffuse_cache: DetMap<String, Option<wgpu::TextureView>> = DetMap::new();
-        let mut normal_cache: DetMap<String, Option<wgpu::TextureView>> = DetMap::new();
+        let supports_bc = device
+            .features()
+            .contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
+        let mut path_cache: BTreeMap<(String, bool), Option<Arc<wgpu::TextureView>>> =
+            BTreeMap::new();
+        let mut texture_cache: BTreeMap<TerrainTextureCacheKey, Arc<wgpu::TextureView>> =
+            BTreeMap::new();
         let mut stats = TerrainDrawStats::default();
         let mut gpu_meshes = Vec::with_capacity(meshes.len());
 
@@ -1464,19 +2061,12 @@ impl TerrainRenderer {
                 continue;
             }
             let vertex_bytes = pack_terrain_vertices(&mesh.vertices)?;
-            let index_bytes = pack_terrain_indices(&mesh.indices, mesh.vertices.len())?;
-            let index_count = u32::try_from(mesh.indices.len()).map_err(|_| {
-                TerrainDrawError::BufferTooLarge {
-                    what: "index count",
-                    bytes: mesh.indices.len() as u64,
-                    limit: u64::from(u32::MAX),
-                }
-            })?;
+            let packed_chunks = build_terrain_chunks(&mesh.vertices, &mesh.indices)?;
             check_buf("vertex", vertex_bytes.len() as u64)?;
-            check_buf("index", index_bytes.len() as u64)?;
+            check_buf("index", packed_chunks.index_bytes.len() as u64)?;
 
-            let mut slot_views: Vec<wgpu::TextureView> = Vec::with_capacity(MAX_BLEND_LAYERS);
-            let mut nrm_views: Vec<wgpu::TextureView> = Vec::with_capacity(MAX_BLEND_LAYERS);
+            let mut slot_views: Vec<Arc<wgpu::TextureView>> = Vec::with_capacity(MAX_BLEND_LAYERS);
+            let mut nrm_views: Vec<Arc<wgpu::TextureView>> = Vec::with_capacity(MAX_BLEND_LAYERS);
             let mut normal_strengths = [0.0f32; MAX_BLEND_LAYERS];
 
             for slot in 0..MAX_BLEND_LAYERS {
@@ -1486,31 +2076,42 @@ impl TerrainRenderer {
                     .and_then(|l| l.diffuse_texture_path.as_deref());
                 let resolved_view = match path {
                     Some(p) => {
-                        if let Some(cached) = diffuse_cache.get(p) {
-                            cached.clone()
+                        let pkey = (p.to_string(), true);
+                        if let Some(cached) = path_cache.get(&pkey) {
+                            if let Some(v) = cached {
+                                stats.textures_deduplicated += 1;
+                                Some(Arc::clone(v))
+                            } else {
+                                None
+                            }
                         } else {
-                            let decoded = textures(p).ok();
-                            let chain = decoded
-                                .as_ref()
-                                .map(|t| mip_chain(t, max_dim))
-                                .unwrap_or_default();
-                            let view = match (&decoded, chain.is_empty()) {
-                                (Some(tex), false) => {
-                                    let levels: Vec<(u32, u32, &[u8])> = chain
-                                        .iter()
-                                        .map(|&mi| {
-                                            let m = &tex.mips[mi];
-                                            (m.width, m.height, m.rgba.as_slice())
-                                        })
-                                        .collect();
-                                    stats.texture_bytes +=
-                                        levels.iter().map(|l| l.2.len() as u64).sum::<u64>();
-                                    stats.textures_uploaded += 1;
-                                    Some(upload_rgba(device, queue, p, &levels, true))
+                            let view = textures(p).ok().and_then(|gpu_tex| {
+                                match upload_or_reuse_gpu_terrain(
+                                    device,
+                                    queue,
+                                    &mut texture_cache,
+                                    p,
+                                    gpu_tex,
+                                    max_dim,
+                                    true,
+                                    supports_bc,
+                                ) {
+                                    Some(TerrainTexUpload::Uploaded { view, bytes, is_bc }) => {
+                                        stats.texture_bytes += bytes;
+                                        stats.textures_uploaded += 1;
+                                        if is_bc {
+                                            stats.bc_textures_uploaded += 1;
+                                        }
+                                        Some(view)
+                                    }
+                                    Some(TerrainTexUpload::Reused(view)) => {
+                                        stats.textures_deduplicated += 1;
+                                        Some(view)
+                                    }
+                                    None => None,
                                 }
-                                _ => None,
-                            };
-                            diffuse_cache.insert(p.to_string(), view.clone());
+                            });
+                            path_cache.insert(pkey, view.clone());
                             view
                         }
                     }
@@ -1522,7 +2123,7 @@ impl TerrainRenderer {
                         if slot < mesh.layers.len() {
                             stats.textures_fallback += 1;
                         }
-                        slot_views.push(fallbacks[slot].clone());
+                        slot_views.push(Arc::clone(&fallbacks[slot]));
                     }
                 }
 
@@ -1540,37 +2141,44 @@ impl TerrainRenderer {
                         }
                     }
                 }
-                let mut resolved_nrm: Option<wgpu::TextureView> = None;
+                let mut resolved_nrm: Option<Arc<wgpu::TextureView>> = None;
                 for cand in &nrm_candidates {
-                    if let Some(cached) = normal_cache.get(cand.as_str()) {
+                    let nkey = (cand.clone(), false);
+                    if let Some(cached) = path_cache.get(&nkey) {
                         if let Some(v) = cached {
-                            resolved_nrm = Some(v.clone());
+                            stats.textures_deduplicated += 1;
+                            resolved_nrm = Some(Arc::clone(v));
                             break;
                         }
                         continue;
                     }
-                    let decoded = textures(cand.as_str()).ok();
-                    let chain = decoded
-                        .as_ref()
-                        .map(|t| mip_chain(t, max_dim))
-                        .unwrap_or_default();
-                    let view = match (&decoded, chain.is_empty()) {
-                        (Some(tex), false) => {
-                            let levels: Vec<(u32, u32, &[u8])> = chain
-                                .iter()
-                                .map(|&mi| {
-                                    let m = &tex.mips[mi];
-                                    (m.width, m.height, m.rgba.as_slice())
-                                })
-                                .collect();
-                            stats.texture_bytes +=
-                                levels.iter().map(|l| l.2.len() as u64).sum::<u64>();
-                            stats.normal_maps_uploaded += 1;
-                            Some(upload_rgba(device, queue, cand.as_str(), &levels, false))
+                    let view = textures(cand.as_str()).ok().and_then(|gpu_tex| {
+                        match upload_or_reuse_gpu_terrain(
+                            device,
+                            queue,
+                            &mut texture_cache,
+                            cand.as_str(),
+                            gpu_tex,
+                            max_dim,
+                            false,
+                            supports_bc,
+                        ) {
+                            Some(TerrainTexUpload::Uploaded { view, bytes, is_bc }) => {
+                                stats.texture_bytes += bytes;
+                                stats.normal_maps_uploaded += 1;
+                                if is_bc {
+                                    stats.bc_textures_uploaded += 1;
+                                }
+                                Some(view)
+                            }
+                            Some(TerrainTexUpload::Reused(view)) => {
+                                stats.textures_deduplicated += 1;
+                                Some(view)
+                            }
+                            None => None,
                         }
-                        _ => None,
-                    };
-                    normal_cache.insert(cand.clone(), view.clone());
+                    });
+                    path_cache.insert(nkey, view.clone());
                     if let Some(v) = view {
                         resolved_nrm = Some(v);
                         break;
@@ -1582,7 +2190,7 @@ impl TerrainRenderer {
                         normal_strengths[slot] = 1.0;
                     }
                     None => {
-                        nrm_views.push(flat_normal.clone());
+                        nrm_views.push(Arc::clone(&flat_normal));
                     }
                 }
             }
@@ -1648,20 +2256,22 @@ impl TerrainRenderer {
             });
             let indices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("terrain indices"),
-                contents: &index_bytes,
+                contents: &packed_chunks.index_bytes,
                 usage: wgpu::BufferUsages::INDEX,
             });
 
             stats.meshes += 1;
+            stats.chunks += packed_chunks.chunks.len();
             stats.vertices += mesh.vertices.len();
             stats.triangles += mesh.indices.len() / 3;
             stats.vertex_bytes += vertex_bytes.len() as u64;
-            stats.index_bytes += index_bytes.len() as u64;
+            stats.index_bytes += packed_chunks.index_bytes.len() as u64;
 
             gpu_meshes.push(GpuTerrainMesh {
                 vertices,
                 indices,
-                index_count,
+                bounds: packed_chunks.mesh_bounds,
+                chunks: packed_chunks.chunks,
                 layer_group,
             });
         }
@@ -1673,6 +2283,8 @@ impl TerrainRenderer {
             lights_buffer,
             frame_group,
             meshes: gpu_meshes,
+            texture_cache,
+            cull_state: Mutex::new(TerrainCullState::default()),
             stats,
             dynamic_light_count: 0,
             twilight_weight: 0.0,
@@ -1757,7 +2369,8 @@ impl TerrainRenderer {
     }
 
     /// Writes `camera`, `lighting`, and an explicit `twilight_weight` (`0.0..=1.0`) into the GPU
-    /// frame uniform buffer after validating all floats are finite.
+    /// frame uniform buffer and extracts the camera's clip-space frustum planes so subsequent
+    /// [`TerrainRenderer::draw_prepared`] calls automatically frustum-cull per terrain chunk.
     pub fn update_uniforms_with_twilight(
         &self,
         queue: &wgpu::Queue,
@@ -1767,26 +2380,92 @@ impl TerrainRenderer {
     ) -> Result<(), TerrainDrawError> {
         let bytes = pack_frame_uniforms_with_twilight(camera, lighting, twilight_weight)?;
         queue.write_buffer(&self.frame_buffer, 0, &bytes);
+        let frustum = extract_frustum(&camera.view_proj);
+        if let Ok(mut state) = self.cull_state.lock() {
+            state.frustum = Some(frustum);
+        }
         Ok(())
     }
 
-    /// Draws all uploaded terrain meshes into `pass` using the most recently uploaded frame
-    /// uniforms (`TerrainRenderer::update_uniforms`).
+    /// Draws all frustum-visible terrain chunks into `pass` using the uniforms and frustum last
+    /// written by [`TerrainRenderer::update_uniforms`] or
+    /// [`TerrainRenderer::update_uniforms_with_twilight`].
     pub fn draw_prepared<'pass>(&'pass self, pass: &mut wgpu::RenderPass<'pass>) {
-        if self.meshes.is_empty() {
-            return;
-        }
-        pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &self.frame_group, &[]);
-        for mesh in &self.meshes {
-            pass.set_bind_group(1, &mesh.layer_group, &[]);
-            pass.set_vertex_buffer(0, mesh.vertices.slice(..));
-            pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..mesh.index_count, 0, 0..1);
-        }
+        let frustum = self.cull_state.lock().ok().and_then(|s| s.frustum);
+        let _ = self.draw_prepared_with_frustum(pass, frustum.as_ref());
     }
 
-    /// Updates frame uniforms and draws all uploaded terrain meshes into `pass`.
+    /// Draws terrain chunks intersecting `frustum` (or all chunks when `frustum` is `None`),
+    /// performing two-level hierarchical culling (mesh AABB -> per-chunk AABB) and recording
+    /// [`TerrainCullStats`].
+    pub fn draw_prepared_with_frustum<'pass>(
+        &'pass self,
+        pass: &mut wgpu::RenderPass<'pass>,
+        frustum: Option<&Frustum>,
+    ) -> TerrainCullStats {
+        let total_chunks: usize = self.meshes.iter().map(|m| m.chunks.len()).sum();
+        let mut cull = TerrainCullStats {
+            total_meshes: self.meshes.len(),
+            total_chunks,
+            ..TerrainCullStats::default()
+        };
+        if self.meshes.is_empty() {
+            if let Ok(mut state) = self.cull_state.lock() {
+                state.last_stats = cull;
+            }
+            return cull;
+        }
+        let mut pipeline_bound = false;
+        for mesh in &self.meshes {
+            if let Some(f) = frustum
+                && !mesh.bounds.intersects_frustum(f)
+            {
+                cull.culled_meshes += 1;
+                cull.culled_chunks += mesh.chunks.len();
+                for ch in &mesh.chunks {
+                    cull.culled_triangles += u64::from(ch.index_count / 3);
+                }
+                continue;
+            }
+            let mut mesh_bound = false;
+            for ch in &mesh.chunks {
+                let tris = u64::from(ch.index_count / 3);
+                if let Some(f) = frustum
+                    && !ch.bounds.intersects_frustum(f)
+                {
+                    cull.culled_chunks += 1;
+                    cull.culled_triangles += tris;
+                    continue;
+                }
+                if !pipeline_bound {
+                    pass.set_pipeline(&self.pipeline);
+                    pass.set_bind_group(0, &self.frame_group, &[]);
+                    pipeline_bound = true;
+                }
+                if !mesh_bound {
+                    pass.set_bind_group(1, &mesh.layer_group, &[]);
+                    pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+                    pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
+                    mesh_bound = true;
+                }
+                let end = ch.first_index.saturating_add(ch.index_count);
+                pass.draw_indexed(ch.first_index..end, 0, 0..1);
+                cull.drawn_chunks += 1;
+                cull.drawn_triangles += tris;
+            }
+            if mesh_bound {
+                cull.drawn_meshes += 1;
+            } else {
+                cull.culled_meshes += 1;
+            }
+        }
+        if let Ok(mut state) = self.cull_state.lock() {
+            state.last_stats = cull;
+        }
+        cull
+    }
+
+    /// Updates frame uniforms and draws all frustum-visible terrain chunks into `pass`.
     pub fn draw<'pass>(
         &'pass self,
         queue: &wgpu::Queue,
@@ -1794,9 +2473,92 @@ impl TerrainRenderer {
         camera: &TerrainCameraUniform,
         lighting: &TerrainLightingUniform,
     ) -> Result<(), TerrainDrawError> {
-        self.update_uniforms(queue, camera, lighting)?;
-        self.draw_prepared(pass);
+        let _ = self.draw_frustum_culled(queue, pass, camera, lighting)?;
         Ok(())
+    }
+
+    /// Updates frame uniforms, draws all frustum-visible terrain chunks into `pass`, and returns
+    /// the frame's [`TerrainCullStats`].
+    pub fn draw_frustum_culled<'pass>(
+        &'pass self,
+        queue: &wgpu::Queue,
+        pass: &mut wgpu::RenderPass<'pass>,
+        camera: &TerrainCameraUniform,
+        lighting: &TerrainLightingUniform,
+    ) -> Result<TerrainCullStats, TerrainDrawError> {
+        self.update_uniforms(queue, camera, lighting)?;
+        let frustum = extract_frustum(&camera.view_proj);
+        Ok(self.draw_prepared_with_frustum(pass, Some(&frustum)))
+    }
+
+    /// Evaluates hierarchical frustum culling against all uploaded terrain meshes and chunks
+    /// without recording GPU draw calls (pure CPU telemetry/testing helper).
+    pub fn cull_against_frustum(&self, frustum: &Frustum) -> TerrainCullStats {
+        let total_chunks: usize = self.meshes.iter().map(|m| m.chunks.len()).sum();
+        let mut cull = TerrainCullStats {
+            total_meshes: self.meshes.len(),
+            total_chunks,
+            ..TerrainCullStats::default()
+        };
+        for mesh in &self.meshes {
+            if !mesh.bounds.intersects_frustum(frustum) {
+                cull.culled_meshes += 1;
+                cull.culled_chunks += mesh.chunks.len();
+                for ch in &mesh.chunks {
+                    cull.culled_triangles += u64::from(ch.index_count / 3);
+                }
+                continue;
+            }
+            let mut any_visible = false;
+            for ch in &mesh.chunks {
+                let tris = u64::from(ch.index_count / 3);
+                if ch.bounds.intersects_frustum(frustum) {
+                    any_visible = true;
+                    cull.drawn_chunks += 1;
+                    cull.drawn_triangles += tris;
+                } else {
+                    cull.culled_chunks += 1;
+                    cull.culled_triangles += tris;
+                }
+            }
+            if any_visible {
+                cull.drawn_meshes += 1;
+            } else {
+                cull.culled_meshes += 1;
+            }
+        }
+        cull
+    }
+
+    /// Frustum-culling counts recorded on the most recent draw call.
+    pub fn last_cull_stats(&self) -> TerrainCullStats {
+        self.cull_state
+            .lock()
+            .map(|s| s.last_stats)
+            .unwrap_or_default()
+    }
+
+    /// Total number of spatial terrain chunks across all uploaded terrain meshes.
+    pub fn chunk_count(&self) -> usize {
+        self.stats.chunks
+    }
+
+    /// Tight world-space AABBs for every uploaded terrain mesh.
+    pub fn mesh_bounds(&self) -> Vec<TerrainAabb> {
+        self.meshes.iter().map(|m| m.bounds).collect()
+    }
+
+    /// Tight world-space AABBs for every uploaded spatial terrain chunk.
+    pub fn chunk_bounds(&self) -> Vec<TerrainAabb> {
+        self.meshes
+            .iter()
+            .flat_map(|m| m.chunks.iter().map(|c| c.bounds))
+            .collect()
+    }
+
+    /// Number of unique GPU texture views held in the renderer's deduplication cache.
+    pub fn texture_cache_len(&self) -> usize {
+        self.texture_cache.len()
     }
 
     /// Renders terrain offscreen into a `width x height` target with reverse-Z depth and reads back
