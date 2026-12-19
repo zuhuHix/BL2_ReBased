@@ -49,6 +49,7 @@ use crate::frame::{Affine, Mat4, Placement};
 use crate::lighting::{DynamicLight, DynamicLightKind, MAX_DYNAMIC_LIGHTS};
 pub use crate::material::{MasterGunGpuParams, TexAddressMode};
 use crate::render::{DEPTH_FORMAT, GPU_LIGHT_BYTES, LIGHTS_BUFFER_BYTES, Lighting};
+pub use crate::sanctuary_pillar::Aabb;
 
 /// Most bones the palette holds (the installed arms have 47, the body 27).
 pub const MAX_BONES: usize = 256;
@@ -94,6 +95,17 @@ pub const DEFAULT_WEAPON_RIM_STRENGTH: f32 = 0.0;
 /// Maximum anisotropic filtering ratio for skinned mesh texture samplers (`UNVERIFIED` host choice;
 /// WebGPU/wgpu clamps this internally to the adapter's supported limit and requires `Linear` mag/min/mipmap filters).
 pub const SKINNED_SAMPLER_ANISOTROPY_CLAMP: u16 = 16;
+/// Generous bounding-sphere expansion multiplier applied during skinned-mesh frustum culling so
+/// bone animations (outstretched arms, flapping wings, opening chest lids) never false-cull at
+/// viewport edges (**UNVERIFIED** host culling heuristic).
+pub const SKINNED_FRUSTUM_ANIM_MARGIN: f32 = 1.35;
+/// Camera distance threshold (uu) below which world skinned actors update every frame
+/// (`interval = 1`; **UNVERIFIED** host skinning-LOD heuristic).
+pub const SKIN_LOD_NEAR_DIST_UU: f32 = 1_800.0;
+/// Camera distance threshold (uu) above which world skinned actors update every 4th frame
+/// (`interval = 4`); distances in `SKIN_LOD_NEAR_DIST_UU..=SKIN_LOD_MID_DIST_UU` update every 2nd
+/// frame (`interval = 2`; **UNVERIFIED** host skinning-LOD heuristic).
+pub const SKIN_LOD_MID_DIST_UU: f32 = 4_000.0;
 
 const SHADER: &str = r#"
 struct Params {
@@ -2625,53 +2637,334 @@ struct DrawSection {
     index_end: u32,
 }
 
-/// A skeletal mesh on the GPU: its bind vertices, static UVs, bone palette, skinned output, per-section material
-/// bind groups, and shared compute + render pipelines.
-pub struct SkinnedMesh {
+/// Computes the tight bind-pose local [`Aabb`] and bounding sphere `(center, radius)` in model space
+/// (uu) for non-empty, finite `vertices`.
+fn compute_local_bounds(vertices: &[ow_assets::skeletal::SkinVertex]) -> (Aabb, [f32; 3], f32) {
+    let mut min = [f32::INFINITY; 3];
+    let mut max = [f32::NEG_INFINITY; 3];
+    for v in vertices {
+        for k in 0..3 {
+            min[k] = min[k].min(v.position[k]);
+            max[k] = max[k].max(v.position[k]);
+        }
+    }
+    let center_f64 = [
+        (f64::from(min[0]) + f64::from(max[0])) * 0.5,
+        (f64::from(min[1]) + f64::from(max[1])) * 0.5,
+        (f64::from(min[2]) + f64::from(max[2])) * 0.5,
+    ];
+    let mut max_dist_sq = 0.0f64;
+    for v in vertices {
+        let dx = f64::from(v.position[0]) - center_f64[0];
+        let dy = f64::from(v.position[1]) - center_f64[1];
+        let dz = f64::from(v.position[2]) - center_f64[2];
+        let d2 = dx * dx + dy * dy + dz * dz;
+        if d2 > max_dist_sq {
+            max_dist_sq = d2;
+        }
+    }
+    let radius_f64 = ow_core::num::sqrt_f64(max_dist_sq);
+    let center = [
+        center_f64[0] as f32,
+        center_f64[1] as f32,
+        center_f64[2] as f32,
+    ];
+    let radius = if radius_f64.is_finite() {
+        radius_f64 as f32
+    } else {
+        f32::INFINITY
+    };
+    (Aabb { min, max }, center, radius)
+}
+
+/// Validates `materials`, uploads their diffuse/normal/emissive/mask/pattern/decal/reflect textures
+/// (with optional `max_mip_dim` cap), and constructs per-section material bind groups using `shared`.
+fn build_material_groups(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    shared: &SkinnedSharedPipelines,
+    materials: &[SkinnedMaterialSpec],
+    max_mip_dim: Option<u32>,
+) -> Result<Vec<wgpu::BindGroup>, String> {
+    // Validate every material input upfront before allocating GPU resources.
+    for (i, spec) in materials.iter().enumerate() {
+        let mat = &spec.base;
+        validate_non_negative_rgb(mat.diffuse_tint, &format!("material[{i}].diffuse_tint"))?;
+        validate_non_negative_rgb(mat.emissive_color, &format!("material[{i}].emissive_color"))?;
+        validate_non_negative_rgb(mat.color_fallback, &format!("material[{i}].color_fallback"))?;
+        if let Some(clip) = mat.alpha_clip
+            && !(clip.is_finite() && (0.0..=1.0).contains(&clip))
+        {
+            return Err(format!(
+                "material[{i}].alpha_clip must be finite and in 0.0..=1.0"
+            ));
+        }
+        if !(spec.ink_strength.is_finite() && (0.0..=1.0).contains(&spec.ink_strength)) {
+            return Err(format!(
+                "material[{i}].ink_strength must be finite and in 0.0..=1.0"
+            ));
+        }
+        if !(spec.specular_intensity.is_finite() && (0.0..=2.0).contains(&spec.specular_intensity)) {
+            return Err(format!(
+                "material[{i}].specular_intensity must be finite and in 0.0..=2.0"
+            ));
+        }
+        if !(spec.specular_power.is_finite() && (2.0..=128.0).contains(&spec.specular_power)) {
+            return Err(format!(
+                "material[{i}].specular_power must be finite and in 2.0..=128.0"
+            ));
+        }
+        if !(spec.metallic.is_finite() && (0.0..=1.0).contains(&spec.metallic)) {
+            return Err(format!(
+                "material[{i}].metallic must be finite and in 0.0..=1.0"
+            ));
+        }
+        if !(spec.rim_strength.is_finite() && (0.0..=1.0).contains(&spec.rim_strength)) {
+            return Err(format!(
+                "material[{i}].rim_strength must be finite and in 0.0..=1.0"
+            ));
+        }
+    }
+    // Populate canonical 1x1 fallback textures once per shared pipeline set.
+    shared.ensure_dummy_textures_initialized(queue);
+
+    let mut groups = Vec::with_capacity(materials.len());
+    for (i, spec) in materials.iter().enumerate() {
+        let mat = &spec.base;
+        let upload_slot = |gpu: Option<&GpuTexture>,
+                           rgba: Option<&TextureAsset>,
+                           label: String,
+                           srgb: bool|
+         -> Option<wgpu::TextureView> {
+            gpu.and_then(|t| upload_gpu_texture(device, queue, &label, t, srgb, max_mip_dim))
+                .or_else(|| {
+                    rgba.and_then(|t| {
+                        upload_texture_asset(device, queue, &label, t, srgb, max_mip_dim)
+                    })
+                })
+        };
+        let uploaded_diff = upload_slot(
+            spec.gpu_diffuse.as_ref(),
+            mat.diffuse.as_ref(),
+            format!("skin diff[{i}]"),
+            true,
+        );
+        let uploaded_norm = upload_slot(
+            spec.gpu_normal.as_ref(),
+            mat.normal.as_ref(),
+            format!("skin norm[{i}]"),
+            false,
+        );
+        let uploaded_emis = upload_slot(
+            spec.gpu_emissive.as_ref(),
+            mat.emissive.as_ref(),
+            format!("skin emis[{i}]"),
+            true,
+        );
+        let uploaded_masks = upload_slot(
+            spec.gpu_masks.as_ref(),
+            spec.masks.as_ref(),
+            format!("skin masks[{i}]"),
+            spec.masks_srgb,
+        );
+        let uploaded_pattern = upload_slot(
+            spec.gpu_pattern.as_ref(),
+            spec.pattern.as_ref(),
+            format!("skin pattern[{i}]"),
+            true,
+        );
+        let uploaded_decal = upload_slot(
+            spec.gpu_decal.as_ref(),
+            spec.decal.as_ref(),
+            format!("skin decal[{i}]"),
+            true,
+        );
+        let uploaded_reflect = upload_slot(
+            spec.gpu_reflect.as_ref(),
+            spec.reflect.as_ref(),
+            format!("skin reflect[{i}]"),
+            true,
+        );
+
+        let use_diff = if uploaded_diff.is_some() { 1.0 } else { 0.0 };
+        let use_norm = if uploaded_norm.is_some() { 1.0 } else { 0.0 };
+        let use_emis = if uploaded_emis.is_some() { 1.0 } else { 0.0 };
+
+        let mg_active = spec.master_gun.is_some_and(|p| p.enabled);
+        let diffuse_color = if uploaded_diff.is_some() || mg_active {
+            mat.diffuse_tint
+        } else {
+            [
+                mat.color_fallback[0] * mat.diffuse_tint[0],
+                mat.color_fallback[1] * mat.diffuse_tint[1],
+                mat.color_fallback[2] * mat.diffuse_tint[2],
+            ]
+        };
+        let has_emissive_input = spec.gpu_emissive.is_some() || mat.emissive.is_some();
+        let emissive_color = if has_emissive_input && uploaded_emis.is_none() {
+            [0.0, 0.0, 0.0]
+        } else if mat.emissive_color.iter().any(|&c| c > 0.0) {
+            mat.emissive_color
+        } else if let Some(mg) = spec.master_gun {
+            mg.sanitized().emissive_color
+        } else {
+            [0.0, 0.0, 0.0]
+        };
+        let alpha_clip = mat.alpha_clip.unwrap_or(-1.0);
+        let params = pack_material_uniform_with_mask_split(
+            diffuse_color,
+            emissive_color,
+            alpha_clip,
+            [use_diff, use_norm, use_emis, 0.0],
+            spec.master_gun,
+            uploaded_masks.is_some(),
+            spec.masks_horizontal_split,
+            uploaded_pattern.is_some(),
+            uploaded_decal.is_some(),
+            uploaded_reflect.is_some(),
+            spec.ink_strength,
+            spec.specular_intensity,
+            spec.specular_power,
+            spec.metallic,
+            spec.rim_strength,
+        );
+
+        let diff_view = uploaded_diff.as_ref().unwrap_or(&shared.dummy_srgb);
+        let norm_view = uploaded_norm.as_ref().unwrap_or(&shared.dummy_flat_normal);
+        let emis_view = uploaded_emis.as_ref().unwrap_or(&shared.dummy_srgb);
+        let masks_view = uploaded_masks.as_ref().unwrap_or(&shared.dummy_zero_masks);
+        let pat_view = uploaded_pattern.as_ref().unwrap_or(&shared.dummy_identity_pattern);
+        let dec_view = uploaded_decal.as_ref().unwrap_or(&shared.dummy_transparent_decal);
+        let refl_view = uploaded_reflect.as_ref().unwrap_or(&shared.dummy_srgb);
+        let pat_samp = &shared.samplers[address_mode_index(spec.pattern_address[0])]
+            [address_mode_index(spec.pattern_address[1])];
+        let dec_samp = &shared.samplers[address_mode_index(spec.decal_address[0])]
+            [address_mode_index(spec.decal_address[1])];
+        groups.push(SkinnedMesh::make_material_group(
+            device,
+            &shared.material_layout,
+            &shared.samplers[0][0],
+            pat_samp,
+            dec_samp,
+            diff_view,
+            norm_view,
+            emis_view,
+            masks_view,
+            pat_view,
+            dec_view,
+            refl_view,
+            &params,
+        ));
+    }
+    Ok(groups)
+}
+
+/// Returns the deterministic compute-skinning cadence interval in frames (`1`, `2`, or `4`) for a
+/// world skinned actor at distance `dist_uu` from the camera (**UNVERIFIED** host skinning-LOD
+/// heuristic):
+/// - `< 1,800 uu` (or non-finite / negative): `1` (skin every frame)
+/// - `1,800..=4,000 uu`: `2` (skin every 2nd frame)
+/// - `> 4,000 uu`: `4` (skin every 4th frame)
+pub fn compute_skin_lod_interval_frames(dist_uu: f32) -> u32 {
+    if !dist_uu.is_finite() || dist_uu < SKIN_LOD_NEAR_DIST_UU {
+        1
+    } else if dist_uu <= SKIN_LOD_MID_DIST_UU {
+        2
+    } else {
+        4
+    }
+}
+
+/// Returns `true` when a world skinned actor at distance `dist_uu` should execute its GPU compute
+/// skinning pass on `frame_index`, staggering actors across frames via
+/// `(frame_index.wrapping_add(actor_seed)) % u64::from(interval) == 0` so per-frame skinning cost
+/// stays steady (**UNVERIFIED** host skinning-LOD heuristic).
+///
+/// Setting `force_dirty = true` (e.g. first frame after pool slot allocation, clip transition, or
+/// teleport) unconditionally returns `true`.
+pub fn should_skin_this_frame(
+    dist_uu: f32,
+    frame_index: u64,
+    actor_seed: u64,
+    force_dirty: bool,
+) -> bool {
+    if force_dirty {
+        return true;
+    }
+    let interval = u64::from(compute_skin_lod_interval_frames(dist_uu));
+    interval <= 1 || frame_index.wrapping_add(actor_seed) % interval == 0
+}
+
+/// Records GPU compute skinning dispatches for every mesh in `meshes` inside **one single**
+/// [`wgpu::ComputePass`], avoiding per-actor compute-pass begin/end overhead and skipping redundant
+/// compute-pipeline re-binds whenever consecutive meshes share the same [`SkinnedSharedPipelines`].
+///
+/// Callers must upload each mesh's per-frame bone palette and placement transform via
+/// [`SkinnedMesh::upload_skin_inputs`] beforehand. Passing an empty slice is a no-op (no compute
+/// pass is opened).
+pub fn encode_skin_batch(encoder: &mut wgpu::CommandEncoder, meshes: &[&SkinnedMesh]) {
+    if meshes.is_empty() {
+        return;
+    }
+    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+        label: Some("skin batch"),
+        timestamp_writes: None,
+    });
+    let mut bound_pipelines: Option<*const SkinnedSharedPipelines> = None;
+    for mesh in meshes {
+        let ptr = Arc::as_ptr(&mesh.shared);
+        if bound_pipelines != Some(ptr) {
+            pass.set_pipeline(&mesh.shared.compute);
+            bound_pipelines = Some(ptr);
+        }
+        mesh.encode_skin_dispatch_bound(&mut pass);
+    }
+}
+
+/// Shared, immutable GPU template resources for a skeletal mesh archetype: bind-pose vertex/weight
+/// storage buffers, static UV buffer, index buffer, submesh draw ranges, uploaded material textures
+/// & bind groups, and tight local bind-pose bounds.
+///
+/// Wrap in `Arc<SkinnedTemplateGpu>` (or extract via [`SkinnedMesh::share_template`]) and spawn
+/// multiple independent [`SkinnedMesh`] instances with [`SkinnedMesh::from_shared_template`] so
+/// repeated NPCs, enemies, and loot containers share 100% of immutable geometry and texture VRAM
+/// while allocating only tiny per-instance skinned vertex & bone palette buffers.
+#[derive(Clone)]
+pub struct SkinnedTemplateGpu {
     vertex_count: u32,
     bone_count: usize,
-    palette: wgpu::Buffer,
-    out: wgpu::Buffer,
+    src: wgpu::Buffer,
+    bones: wgpu::Buffer,
     uvs: wgpu::Buffer,
     indices: wgpu::Buffer,
     sections: Vec<DrawSection>,
-    /// Kept with the mesh; the compute bind group reads it.
-    params: wgpu::Buffer,
-    compute_group: wgpu::BindGroup,
-    globals: wgpu::Buffer,
-    globals_group: wgpu::BindGroup,
-    shared: Arc<SkinnedSharedPipelines>,
     material_groups: Vec<wgpu::BindGroup>,
-    depth: Option<(wgpu::TextureView, u32, u32)>,
-    color: [f32; 3],
-    height_fog: Option<crate::render::FogParams>,
-    rim_color: Option<[f32; 4]>,
-    emissive_scale: f32,
-    foot_ground_z: Option<f32>,
+    local_aabb: Aabb,
+    local_sphere_center: [f32; 3],
+    local_sphere_radius: f32,
 }
 
-impl SkinnedMesh {
-    /// Uploads `mesh` (with its bind `normals`) for drawing into `format` targets in a single flat colour
-    /// ([`SKIN_COLOR`], changeable via [`SkinnedMesh::set_color`]). Refuses a mesh with more than [`MAX_BONES`]
-    /// bones, no vertices, non-finite vertex/normal/UV coordinates, out-of-range section or vertex indices, or a
-    /// vertex naming a bone it does not have.
-    pub fn new(
+impl SkinnedTemplateGpu {
+    /// Uploads immutable bind-pose geometry (`src`, `bones`, `uvs`, `indices`, draw sections, and
+    /// tight local bounds) for `mesh` in flat-colour mode (empty `material_groups`).
+    ///
+    /// When `normals` is `None`, bind-pose normals are computed via [`bind_normals`]. Refuses a
+    /// mesh with `0` or more than [`MAX_BONES`] bones, no vertices, mismatched normals, non-finite
+    /// vertex/normal/UV/weight values, out-of-range section or vertex indices, or vertices naming a
+    /// missing bone.
+    pub fn from_mesh(
         device: &wgpu::Device,
-        format: wgpu::TextureFormat,
         mesh: &SkeletalMesh,
-        normals: &[[f32; 3]],
-    ) -> Result<SkinnedMesh, String> {
-        let shared = Arc::new(SkinnedSharedPipelines::new(device, format));
-        Self::new_with_shared_flat(device, shared, mesh, normals)
-    }
-
-    /// Uploads `mesh` (with its bind `normals`) in flat colour mode reusing precompiled [`SkinnedSharedPipelines`].
-    pub fn new_with_shared_flat(
-        device: &wgpu::Device,
-        shared: Arc<SkinnedSharedPipelines>,
-        mesh: &SkeletalMesh,
-        normals: &[[f32; 3]],
-    ) -> Result<SkinnedMesh, String> {
+        normals: Option<&[[f32; 3]]>,
+    ) -> Result<Self, String> {
+        let computed;
+        let normals = match normals {
+            Some(n) => n,
+            None => {
+                computed = bind_normals(mesh);
+                &computed
+            }
+        };
         let bone_count = mesh.bones.len();
         if bone_count == 0 || bone_count > MAX_BONES {
             return Err(format!(
@@ -2705,6 +2998,8 @@ impl SkinnedMesh {
                 }
             }
         }
+        let (local_aabb, local_sphere_center, local_sphere_radius) =
+            compute_local_bounds(&mesh.vertices);
         let tangents = bind_tangents(mesh, normals);
         let mut src = Vec::with_capacity(mesh.vertices.len() * 16);
         let mut bones = Vec::with_capacity(mesh.vertices.len() * 4);
@@ -2784,20 +3079,6 @@ impl SkinnedMesh {
                 .collect::<Vec<u8>>(),
             usage: wgpu::BufferUsages::STORAGE,
         });
-        let palette = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("skin palette"),
-            size: (bone_count * 64) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let out = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("skinned vertices"),
-            size: u64::from(vertex_count) * OUT_VERTEX_BYTES,
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::VERTEX
-                | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
         let uvs = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("skin uvs"),
             contents: &floats(&uv_data),
@@ -2812,6 +3093,241 @@ impl SkinnedMesh {
                 .collect::<Vec<u8>>(),
             usage: wgpu::BufferUsages::INDEX,
         });
+
+        Ok(Self {
+            vertex_count,
+            bone_count,
+            src,
+            bones,
+            uvs,
+            indices,
+            sections,
+            material_groups: Vec::new(),
+            local_aabb,
+            local_sphere_center,
+            local_sphere_radius,
+        })
+    }
+
+    /// Uploads immutable bind-pose geometry and per-section [`SkinnedMaterialInput`] textures/bind
+    /// groups using `shared`'s material layout and canonical samplers.
+    pub fn from_mesh_textured(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        shared: &SkinnedSharedPipelines,
+        mesh: &SkeletalMesh,
+        normals: Option<&[[f32; 3]]>,
+        materials: &[SkinnedMaterialInput],
+    ) -> Result<Self, String> {
+        let specs: Vec<SkinnedMaterialSpec> = materials
+            .iter()
+            .cloned()
+            .map(SkinnedMaterialSpec::from)
+            .collect();
+        Self::from_mesh_with_specs(device, queue, shared, mesh, normals, &specs)
+    }
+
+    /// Uploads immutable bind-pose geometry and extended per-section [`SkinnedMaterialSpec`]
+    /// textures/bind groups using `shared`.
+    pub fn from_mesh_with_specs(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        shared: &SkinnedSharedPipelines,
+        mesh: &SkeletalMesh,
+        normals: Option<&[[f32; 3]]>,
+        materials: &[SkinnedMaterialSpec],
+    ) -> Result<Self, String> {
+        Self::from_mesh_with_specs_and_mip_cap(device, queue, shared, mesh, normals, materials, None)
+    }
+
+    /// Uploads immutable bind-pose geometry and extended per-section [`SkinnedMaterialSpec`]
+    /// textures/bind groups using `shared`, capping uploaded texture mips to `max_mip_dim`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_mesh_with_specs_and_mip_cap(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        shared: &SkinnedSharedPipelines,
+        mesh: &SkeletalMesh,
+        normals: Option<&[[f32; 3]]>,
+        materials: &[SkinnedMaterialSpec],
+        max_mip_dim: Option<u32>,
+    ) -> Result<Self, String> {
+        let mut template = Self::from_mesh(device, mesh, normals)?;
+        template.material_groups =
+            build_material_groups(device, queue, shared, materials, max_mip_dim)?;
+        Ok(template)
+    }
+
+    /// Number of vertices in this shared skeletal template.
+    pub fn vertex_count(&self) -> u32 {
+        self.vertex_count
+    }
+
+    /// Number of skeleton bones expected by this shared template's bone palette.
+    pub fn bone_count(&self) -> usize {
+        self.bone_count
+    }
+
+    /// Number of non-empty draw sections recorded for this shared template.
+    pub fn section_count(&self) -> usize {
+        self.sections.len()
+    }
+
+    /// Number of compiled per-section material bind groups stored on this template.
+    pub fn material_count(&self) -> usize {
+        self.material_groups.len()
+    }
+
+    /// Tight bind-pose axis-aligned bounding box in local model space (uu).
+    pub fn local_aabb(&self) -> Aabb {
+        self.local_aabb
+    }
+
+    /// Tight bind-pose bounding sphere `(center, radius)` in local model space (uu).
+    pub fn local_bounding_sphere(&self) -> ([f32; 3], f32) {
+        (self.local_sphere_center, self.local_sphere_radius)
+    }
+
+    /// Returns `true` if an instance of this template placed at `world_pos` with uniform `scale`
+    /// may intersect `frustum`, expanding the yaw-invariant local bounding sphere by
+    /// [`SKINNED_FRUSTUM_ANIM_MARGIN`] (`1.35x`, **UNVERIFIED**) so animated limbs/wings/lids never
+    /// false-cull near viewport edges.
+    ///
+    /// Conservatively returns `true` if `world_pos` or `scale` is non-finite, `scale < 0.0`, or
+    /// `frustum` is invalid.
+    pub fn is_visible_in_frustum(
+        &self,
+        world_pos: [f32; 3],
+        scale: f32,
+        frustum: &crate::render::Frustum,
+    ) -> bool {
+        if !world_pos.iter().all(|c| c.is_finite()) || !scale.is_finite() || scale < 0.0 {
+            return true;
+        }
+        let s = f64::from(scale);
+        let cx = f64::from(self.local_sphere_center[0]);
+        let cy = f64::from(self.local_sphere_center[1]);
+        let cz = f64::from(self.local_sphere_center[2]);
+        // Preserve Z height offset for upright Z-up actors while folding any XY pivot offset into
+        // the radius so arbitrary yaw rotations never shift geometry outside the culling sphere.
+        let xy_offset = ow_core::num::sqrt_f64(cx * cx + cy * cy);
+        let world_center = [
+            world_pos[0],
+            world_pos[1],
+            (f64::from(world_pos[2]) + cz * s) as f32,
+        ];
+        let radius = ((f64::from(self.local_sphere_radius) + xy_offset)
+            * s
+            * f64::from(SKINNED_FRUSTUM_ANIM_MARGIN)) as f32;
+        frustum.intersects_sphere(world_center, radius)
+    }
+
+    /// Returns `true` if an instance of this template placed by full 3D transform `world_mat` may
+    /// intersect `frustum`, expanding the transformed local bounding sphere by
+    /// [`SKINNED_FRUSTUM_ANIM_MARGIN`] (`1.35x`, **UNVERIFIED**).
+    ///
+    /// Conservatively returns `true` when `world_mat` is non-finite or `frustum` is invalid.
+    pub fn is_visible_in_frustum_with_transform(
+        &self,
+        world_mat: &Mat4,
+        frustum: &crate::render::Frustum,
+    ) -> bool {
+        if !world_mat.is_finite() {
+            return true;
+        }
+        let c = self.local_sphere_center;
+        let wc = world_mat.apply([c[0], c[1], c[2], 1.0]);
+        let world_center = [wc[0], wc[1], wc[2]];
+        let col_len_sq = |col: usize| -> f64 {
+            let x = f64::from(world_mat.cols[col][0]);
+            let y = f64::from(world_mat.cols[col][1]);
+            let z = f64::from(world_mat.cols[col][2]);
+            x * x + y * y + z * z
+        };
+        let max_col_sq = col_len_sq(0).max(col_len_sq(1)).max(col_len_sq(2));
+        if !max_col_sq.is_finite() {
+            return true;
+        }
+        let max_scale = ow_core::num::sqrt_f64(max_col_sq);
+        let radius = (f64::from(self.local_sphere_radius)
+            * max_scale
+            * f64::from(SKINNED_FRUSTUM_ANIM_MARGIN)) as f32;
+        frustum.intersects_sphere(world_center, radius)
+    }
+}
+
+/// A skeletal mesh instance on the GPU: a shared immutable [`Arc<SkinnedTemplateGpu>`] (bind-pose
+/// geometry, indices, static UVs, material textures/bind groups, and local bounds) paired with
+/// per-instance dynamic bone palette, skinned output buffer, draw globals, and shared pipelines.
+pub struct SkinnedMesh {
+    template: Arc<SkinnedTemplateGpu>,
+    palette: wgpu::Buffer,
+    out: wgpu::Buffer,
+    /// Kept with the mesh; the compute bind group reads it.
+    params: wgpu::Buffer,
+    compute_group: wgpu::BindGroup,
+    globals: wgpu::Buffer,
+    globals_group: wgpu::BindGroup,
+    shared: Arc<SkinnedSharedPipelines>,
+    depth: Option<(wgpu::TextureView, u32, u32)>,
+    color: [f32; 3],
+    height_fog: Option<crate::render::FogParams>,
+    rim_color: Option<[f32; 4]>,
+    emissive_scale: f32,
+    foot_ground_z: Option<f32>,
+}
+
+impl SkinnedMesh {
+    /// Uploads `mesh` (with its bind `normals`) for drawing into `format` targets in a single flat colour
+    /// ([`SKIN_COLOR`], changeable via [`SkinnedMesh::set_color`]). Refuses a mesh with more than [`MAX_BONES`]
+    /// bones, no vertices, non-finite vertex/normal/UV coordinates, out-of-range section or vertex indices, or a
+    /// vertex naming a bone it does not have.
+    pub fn new(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        mesh: &SkeletalMesh,
+        normals: &[[f32; 3]],
+    ) -> Result<SkinnedMesh, String> {
+        let shared = Arc::new(SkinnedSharedPipelines::new(device, format));
+        Self::new_with_shared_flat(device, shared, mesh, normals)
+    }
+
+    /// Uploads `mesh` (with its bind `normals`) in flat colour mode reusing precompiled [`SkinnedSharedPipelines`].
+    pub fn new_with_shared_flat(
+        device: &wgpu::Device,
+        shared: Arc<SkinnedSharedPipelines>,
+        mesh: &SkeletalMesh,
+        normals: &[[f32; 3]],
+    ) -> Result<SkinnedMesh, String> {
+        let template = Arc::new(SkinnedTemplateGpu::from_mesh(device, mesh, Some(normals))?);
+        Ok(Self::from_shared_template(device, shared, template))
+    }
+
+    /// Creates a lightweight [`SkinnedMesh`] instance sharing 100% of `template`'s immutable
+    /// bind-pose buffers, index buffer, static UVs, material textures, and material bind groups.
+    ///
+    /// Allocates ONLY per-instance dynamic GPU buffers (skinned vertex output buffer, bone palette
+    /// storage buffer, compute params uniform, draw globals uniform) and their compute/draw bind
+    /// groups.
+    pub fn from_shared_template(
+        device: &wgpu::Device,
+        shared_pipelines: Arc<SkinnedSharedPipelines>,
+        template: Arc<SkinnedTemplateGpu>,
+    ) -> SkinnedMesh {
+        let palette = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("skin palette"),
+            size: (template.bone_count * 64) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let out = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("skinned vertices"),
+            size: u64::from(template.vertex_count) * OUT_VERTEX_BYTES,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::VERTEX
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
         let params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("skin params"),
             size: PARAMS_BYTES,
@@ -2820,15 +3336,15 @@ impl SkinnedMesh {
         });
         let compute_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("skin compute"),
-            layout: &shared.compute_layout,
+            layout: &shared_pipelines.compute_layout,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: src.as_entire_binding(),
+                    resource: template.src.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: bones.as_entire_binding(),
+                    resource: template.bones.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
@@ -2852,7 +3368,7 @@ impl SkinnedMesh {
         });
         let globals_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("skin globals"),
-            layout: &shared.globals_layout,
+            layout: &shared_pipelines.globals_layout,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
@@ -2860,32 +3376,39 @@ impl SkinnedMesh {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: shared.dynamic_lights_buf.as_entire_binding(),
+                    resource: shared_pipelines.dynamic_lights_buf.as_entire_binding(),
                 },
             ],
         });
 
-        Ok(SkinnedMesh {
-            vertex_count,
-            bone_count,
+        SkinnedMesh {
+            template,
             palette,
             out,
-            uvs,
-            indices,
-            sections,
             params,
             compute_group,
             globals,
             globals_group,
-            shared,
-            material_groups: Vec::new(),
+            shared: shared_pipelines,
             depth: None,
             color: SKIN_COLOR,
             height_fog: None,
             rim_color: None,
             emissive_scale: 1.0,
             foot_ground_z: None,
-        })
+        }
+    }
+
+    /// Clones the shared [`Arc<SkinnedTemplateGpu>`] handle backing this mesh so additional
+    /// instances can be spawned via [`SkinnedMesh::from_shared_template`] with zero geometry or
+    /// texture VRAM duplication.
+    pub fn share_template(&self) -> Arc<SkinnedTemplateGpu> {
+        Arc::clone(&self.template)
+    }
+
+    /// Borrows the shared [`Arc<SkinnedTemplateGpu>`] handle backing this mesh.
+    pub fn template(&self) -> &Arc<SkinnedTemplateGpu> {
+        &self.template
     }
 
     /// Uploads `mesh` for flat-shaded drawing with an explicit linear RGB `color`.
@@ -2959,17 +3482,16 @@ impl SkinnedMesh {
         materials: &[SkinnedMaterialSpec],
         max_mip_dim: Option<u32>,
     ) -> Result<SkinnedMesh, String> {
-        let computed;
-        let normals = match normals {
-            Some(n) => n,
-            None => {
-                computed = bind_normals(mesh);
-                &computed
-            }
-        };
-        let mut gpu = Self::new_with_shared_flat(device, shared, mesh, normals)?;
-        gpu.set_section_material_specs_with_mip_cap(device, queue, materials, max_mip_dim)?;
-        Ok(gpu)
+        let template = Arc::new(SkinnedTemplateGpu::from_mesh_with_specs_and_mip_cap(
+            device,
+            queue,
+            &shared,
+            mesh,
+            normals,
+            materials,
+            max_mip_dim,
+        )?);
+        Ok(Self::from_shared_template(device, shared, template))
     }
 
     /// Returns the shared pipeline bundle backing this mesh.
@@ -3002,6 +3524,10 @@ impl SkinnedMesh {
 
     /// Replaces the per-section material bind groups using extended [`SkinnedMaterialSpec`] inputs with an optional
     /// maximum uploaded mip dimension (`max_mip_dim`, e.g. `Some(256)` for small thumbnails).
+    ///
+    /// Uses copy-on-write on the underlying [`Arc<SkinnedTemplateGpu>`] so calling this on a mesh
+    /// sharing a template leaves all sibling instances immutable while still reusing the immutable
+    /// geometry buffers.
     pub fn set_section_material_specs_with_mip_cap(
         &mut self,
         device: &wgpu::Device,
@@ -3009,177 +3535,8 @@ impl SkinnedMesh {
         materials: &[SkinnedMaterialSpec],
         max_mip_dim: Option<u32>,
     ) -> Result<(), String> {
-        // Validate every material input upfront before mutating GPU bind groups.
-        for (i, spec) in materials.iter().enumerate() {
-            let mat = &spec.base;
-            validate_non_negative_rgb(mat.diffuse_tint, &format!("material[{i}].diffuse_tint"))?;
-            validate_non_negative_rgb(mat.emissive_color, &format!("material[{i}].emissive_color"))?;
-            validate_non_negative_rgb(mat.color_fallback, &format!("material[{i}].color_fallback"))?;
-            if let Some(clip) = mat.alpha_clip
-                && !(clip.is_finite() && (0.0..=1.0).contains(&clip))
-            {
-                return Err(format!(
-                    "material[{i}].alpha_clip must be finite and in 0.0..=1.0"
-                ));
-            }
-            if !(spec.ink_strength.is_finite() && (0.0..=1.0).contains(&spec.ink_strength)) {
-                return Err(format!(
-                    "material[{i}].ink_strength must be finite and in 0.0..=1.0"
-                ));
-            }
-            if !(spec.specular_intensity.is_finite() && (0.0..=2.0).contains(&spec.specular_intensity)) {
-                return Err(format!(
-                    "material[{i}].specular_intensity must be finite and in 0.0..=2.0"
-                ));
-            }
-            if !(spec.specular_power.is_finite() && (2.0..=128.0).contains(&spec.specular_power)) {
-                return Err(format!(
-                    "material[{i}].specular_power must be finite and in 2.0..=128.0"
-                ));
-            }
-            if !(spec.metallic.is_finite() && (0.0..=1.0).contains(&spec.metallic)) {
-                return Err(format!(
-                    "material[{i}].metallic must be finite and in 0.0..=1.0"
-                ));
-            }
-            if !(spec.rim_strength.is_finite() && (0.0..=1.0).contains(&spec.rim_strength)) {
-                return Err(format!(
-                    "material[{i}].rim_strength must be finite and in 0.0..=1.0"
-                ));
-            }
-        }
-        // Populate canonical 1x1 fallback textures once per shared pipeline set.
-        self.shared.ensure_dummy_textures_initialized(queue);
-
-        let mut groups = Vec::with_capacity(materials.len());
-        for (i, spec) in materials.iter().enumerate() {
-            let mat = &spec.base;
-            let upload_slot = |gpu: Option<&GpuTexture>,
-                               rgba: Option<&TextureAsset>,
-                               label: String,
-                               srgb: bool|
-             -> Option<wgpu::TextureView> {
-                gpu.and_then(|t| upload_gpu_texture(device, queue, &label, t, srgb, max_mip_dim))
-                    .or_else(|| {
-                        rgba.and_then(|t| {
-                            upload_texture_asset(device, queue, &label, t, srgb, max_mip_dim)
-                        })
-                    })
-            };
-            let uploaded_diff = upload_slot(
-                spec.gpu_diffuse.as_ref(),
-                mat.diffuse.as_ref(),
-                format!("skin diff[{i}]"),
-                true,
-            );
-            let uploaded_norm = upload_slot(
-                spec.gpu_normal.as_ref(),
-                mat.normal.as_ref(),
-                format!("skin norm[{i}]"),
-                false,
-            );
-            let uploaded_emis = upload_slot(
-                spec.gpu_emissive.as_ref(),
-                mat.emissive.as_ref(),
-                format!("skin emis[{i}]"),
-                true,
-            );
-            let uploaded_masks = upload_slot(
-                spec.gpu_masks.as_ref(),
-                spec.masks.as_ref(),
-                format!("skin masks[{i}]"),
-                spec.masks_srgb,
-            );
-            let uploaded_pattern = upload_slot(
-                spec.gpu_pattern.as_ref(),
-                spec.pattern.as_ref(),
-                format!("skin pattern[{i}]"),
-                true,
-            );
-            let uploaded_decal = upload_slot(
-                spec.gpu_decal.as_ref(),
-                spec.decal.as_ref(),
-                format!("skin decal[{i}]"),
-                true,
-            );
-            let uploaded_reflect = upload_slot(
-                spec.gpu_reflect.as_ref(),
-                spec.reflect.as_ref(),
-                format!("skin reflect[{i}]"),
-                true,
-            );
-
-            let use_diff = if uploaded_diff.is_some() { 1.0 } else { 0.0 };
-            let use_norm = if uploaded_norm.is_some() { 1.0 } else { 0.0 };
-            let use_emis = if uploaded_emis.is_some() { 1.0 } else { 0.0 };
-
-            let mg_active = spec.master_gun.is_some_and(|p| p.enabled);
-            let diffuse_color = if uploaded_diff.is_some() || mg_active {
-                mat.diffuse_tint
-            } else {
-                [
-                    mat.color_fallback[0] * mat.diffuse_tint[0],
-                    mat.color_fallback[1] * mat.diffuse_tint[1],
-                    mat.color_fallback[2] * mat.diffuse_tint[2],
-                ]
-            };
-            let has_emissive_input = spec.gpu_emissive.is_some() || mat.emissive.is_some();
-            let emissive_color = if has_emissive_input && uploaded_emis.is_none() {
-                [0.0, 0.0, 0.0]
-            } else if mat.emissive_color.iter().any(|&c| c > 0.0) {
-                mat.emissive_color
-            } else if let Some(mg) = spec.master_gun {
-                mg.sanitized().emissive_color
-            } else {
-                [0.0, 0.0, 0.0]
-            };
-            let alpha_clip = mat.alpha_clip.unwrap_or(-1.0);
-            let params = pack_material_uniform_with_mask_split(
-                diffuse_color,
-                emissive_color,
-                alpha_clip,
-                [use_diff, use_norm, use_emis, 0.0],
-                spec.master_gun,
-                uploaded_masks.is_some(),
-                spec.masks_horizontal_split,
-                uploaded_pattern.is_some(),
-                uploaded_decal.is_some(),
-                uploaded_reflect.is_some(),
-                spec.ink_strength,
-                spec.specular_intensity,
-                spec.specular_power,
-                spec.metallic,
-                spec.rim_strength,
-            );
-
-            let diff_view = uploaded_diff.as_ref().unwrap_or(&self.shared.dummy_srgb);
-            let norm_view = uploaded_norm.as_ref().unwrap_or(&self.shared.dummy_flat_normal);
-            let emis_view = uploaded_emis.as_ref().unwrap_or(&self.shared.dummy_srgb);
-            let masks_view = uploaded_masks.as_ref().unwrap_or(&self.shared.dummy_zero_masks);
-            let pat_view = uploaded_pattern.as_ref().unwrap_or(&self.shared.dummy_identity_pattern);
-            let dec_view = uploaded_decal.as_ref().unwrap_or(&self.shared.dummy_transparent_decal);
-            let refl_view = uploaded_reflect.as_ref().unwrap_or(&self.shared.dummy_srgb);
-            let pat_samp = &self.shared.samplers[address_mode_index(spec.pattern_address[0])]
-                [address_mode_index(spec.pattern_address[1])];
-            let dec_samp = &self.shared.samplers[address_mode_index(spec.decal_address[0])]
-                [address_mode_index(spec.decal_address[1])];
-            groups.push(Self::make_material_group(
-                device,
-                &self.shared.material_layout,
-                &self.shared.samplers[0][0],
-                pat_samp,
-                dec_samp,
-                diff_view,
-                norm_view,
-                emis_view,
-                masks_view,
-                pat_view,
-                dec_view,
-                refl_view,
-                &params,
-            ));
-        }
-        self.material_groups = groups;
+        let groups = build_material_groups(device, queue, &self.shared, materials, max_mip_dim)?;
+        Arc::make_mut(&mut self.template).material_groups = groups;
         Ok(())
     }
 
@@ -3256,13 +3613,53 @@ impl SkinnedMesh {
         })
     }
 
+    /// Number of vertices in this mesh.
+    pub fn vertex_count(&self) -> u32 {
+        self.template.vertex_count
+    }
+
     pub fn bone_count(&self) -> usize {
-        self.bone_count
+        self.template.bone_count
     }
 
     /// Number of non-empty draw sections recorded for this mesh.
     pub fn section_count(&self) -> usize {
-        self.sections.len()
+        self.template.sections.len()
+    }
+
+    /// Tight bind-pose axis-aligned bounding box in local model space (uu).
+    pub fn local_aabb(&self) -> Aabb {
+        self.template.local_aabb()
+    }
+
+    /// Tight bind-pose bounding sphere `(center, radius)` in local model space (uu).
+    pub fn local_bounding_sphere(&self) -> ([f32; 3], f32) {
+        self.template.local_bounding_sphere()
+    }
+
+    /// Returns `true` if this mesh placed at `world_pos` with uniform `scale` may intersect
+    /// `frustum`, expanding the yaw-invariant local bounding sphere by
+    /// [`SKINNED_FRUSTUM_ANIM_MARGIN`] (`1.35x`, **UNVERIFIED**) so animated limbs/wings/lids never
+    /// false-cull at screen edges.
+    pub fn is_visible_in_frustum(
+        &self,
+        world_pos: [f32; 3],
+        scale: f32,
+        frustum: &crate::render::Frustum,
+    ) -> bool {
+        self.template.is_visible_in_frustum(world_pos, scale, frustum)
+    }
+
+    /// Returns `true` if this mesh placed by full 3D transform `world_mat` may intersect `frustum`,
+    /// expanding the transformed local bounding sphere by [`SKINNED_FRUSTUM_ANIM_MARGIN`] (`1.35x`,
+    /// **UNVERIFIED**).
+    pub fn is_visible_in_frustum_with_transform(
+        &self,
+        world_mat: &Mat4,
+        frustum: &crate::render::Frustum,
+    ) -> bool {
+        self.template
+            .is_visible_in_frustum_with_transform(world_mat, frustum)
     }
 
     /// The mesh's internal first-person reverse-Z depth view (populated after [`SkinnedMesh::draw`]), so a second
@@ -3270,6 +3667,63 @@ impl SkinnedMesh {
     /// this mesh without clearing depth.
     pub fn depth_texture_view(&self) -> Option<&wgpu::TextureView> {
         self.depth.as_ref().map(|(view, _, _)| view)
+    }
+
+    /// Validates and uploads this instance's bone `palette` (one model-space matrix per bone) and
+    /// world `place` transform to the GPU without opening a compute pass.
+    ///
+    /// Pair with [`SkinnedMesh::encode_skin_into_pass`] or [`encode_skin_batch`] to skin many
+    /// actors in a single [`wgpu::ComputePass`]. Refuses a palette of another length, or a palette
+    /// or placement with a non-finite entry.
+    pub fn upload_skin_inputs(
+        &self,
+        queue: &wgpu::Queue,
+        palette: &[Mat4],
+        place: &Mat4,
+    ) -> Result<(), String> {
+        let bone_count = self.template.bone_count;
+        if palette.len() != bone_count {
+            return Err(format!(
+                "a palette of {} matrices for {bone_count} bones",
+                palette.len(),
+            ));
+        }
+        if !palette.iter().all(Mat4::is_finite) {
+            return Err("a palette matrix is not finite".into());
+        }
+        if !place.is_finite() {
+            return Err("the placement is not finite".into());
+        }
+        queue.write_buffer(&self.palette, 0, &palette_bytes(palette));
+        let mut params = [0u8; PARAMS_BYTES as usize];
+        let mut offset = 0usize;
+        for col in &place.cols {
+            for &v in col {
+                params[offset..offset + 4].copy_from_slice(&v.to_le_bytes());
+                offset += 4;
+            }
+        }
+        params[64..68].copy_from_slice(&self.template.vertex_count.to_le_bytes());
+        queue.write_buffer(&self.params, 0, &params);
+        Ok(())
+    }
+
+    /// Records this mesh's compute skinning pipeline bind, bind group, and workgroup dispatch into
+    /// an existing caller-owned [`wgpu::ComputePass`].
+    ///
+    /// Call [`SkinnedMesh::upload_skin_inputs`] beforehand. To skin multiple actors in one compute
+    /// pass without redundant pipeline re-binds, prefer [`encode_skin_batch`].
+    pub fn encode_skin_into_pass<'a>(&'a self, pass: &mut wgpu::ComputePass<'a>) {
+        pass.set_pipeline(&self.shared.compute);
+        self.encode_skin_dispatch_bound(pass);
+    }
+
+    fn encode_skin_dispatch_bound<'a>(&'a self, pass: &mut wgpu::ComputePass<'a>) {
+        if self.template.vertex_count == 0 {
+            return;
+        }
+        pass.set_bind_group(0, &self.compute_group, &[]);
+        pass.dispatch_workgroups(self.template.vertex_count.div_ceil(WORKGROUP), 1, 1);
     }
 
     /// Writes the palette (one model-space matrix per bone) and the placement, and records the skinning pass.
@@ -3281,32 +3735,12 @@ impl SkinnedMesh {
         palette: &[Mat4],
         place: &Mat4,
     ) -> Result<(), String> {
-        if palette.len() != self.bone_count {
-            return Err(format!(
-                "a palette of {} matrices for {} bones",
-                palette.len(),
-                self.bone_count
-            ));
-        }
-        if !palette.iter().all(Mat4::is_finite) {
-            return Err("a palette matrix is not finite".into());
-        }
-        if !place.is_finite() {
-            return Err("the placement is not finite".into());
-        }
-        queue.write_buffer(&self.palette, 0, &palette_bytes(palette));
-        let mut params = palette_bytes(std::slice::from_ref(place));
-        for v in [self.vertex_count, 0, 0, 0] {
-            params.extend_from_slice(&v.to_le_bytes());
-        }
-        queue.write_buffer(&self.params, 0, &params);
+        self.upload_skin_inputs(queue, palette, place)?;
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("skin"),
             timestamp_writes: None,
         });
-        pass.set_pipeline(&self.shared.compute);
-        pass.set_bind_group(0, &self.compute_group, &[]);
-        pass.dispatch_workgroups(self.vertex_count.div_ceil(WORKGROUP), 1, 1);
+        self.encode_skin_into_pass(&mut pass);
         Ok(())
     }
 
@@ -3606,16 +4040,17 @@ impl SkinnedMesh {
     /// format and a [`DEPTH_FORMAT`] depth attachment (the scene pass of `crate::render::SceneRenderer::encode_with`
     /// does). Call after [`SkinnedMesh::skin`] and [`SkinnedMesh::set_view`], before the pass begins.
     pub fn draw_in(&self, pass: &mut wgpu::RenderPass<'_>) {
-        if self.sections.is_empty() {
+        if self.template.sections.is_empty() {
             return;
         }
         pass.set_pipeline(&self.shared.draw);
         pass.set_bind_group(0, &self.globals_group, &[]);
         pass.set_vertex_buffer(0, self.out.slice(..));
-        pass.set_vertex_buffer(1, self.uvs.slice(..));
-        pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
-        for sec in &self.sections {
+        pass.set_vertex_buffer(1, self.template.uvs.slice(..));
+        pass.set_index_buffer(self.template.indices.slice(..), wgpu::IndexFormat::Uint32);
+        for sec in &self.template.sections {
             let mat_group = self
+                .template
                 .material_groups
                 .get(sec.material)
                 .unwrap_or(&self.shared.default_material_group);
@@ -3624,28 +4059,33 @@ impl SkinnedMesh {
         }
     }
 
-    /// Skins with `palette` and `place` and reads the skinned positions back (blocking): one `[x, y, z]` per vertex.
-    /// For tests.
-    pub fn read_back(
+    /// Reads the currently skinned vertex positions out of `self.out` without dispatching a new
+    /// compute pass (blocking). For tests verifying [`encode_skin_batch`].
+    #[cfg(test)]
+    fn read_back_current_vertices(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        palette: &[Mat4],
-        place: &Mat4,
     ) -> Result<Vec<[f32; 3]>, String> {
-        let bytes = u64::from(self.vertex_count) * OUT_VERTEX_BYTES;
+        let bytes = u64::from(self.template.vertex_count) * OUT_VERTEX_BYTES;
         let readback = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("skin readback"),
+            label: Some("skin readback current"),
             size: bytes,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("skin readback"),
+            label: Some("skin readback current"),
         });
-        self.skin(queue, &mut encoder, palette, place)?;
         encoder.copy_buffer_to_buffer(&self.out, 0, &readback, 0, bytes);
         queue.submit([encoder.finish()]);
+        Self::map_readback_positions(device, &readback)
+    }
+
+    fn map_readback_positions(
+        device: &wgpu::Device,
+        readback: &wgpu::Buffer,
+    ) -> Result<Vec<[f32; 3]>, String> {
         let slice = readback.slice(..);
         // wgpu wants a Send callback; a Mutex in an Arc carries the outcome back to this thread.
         let mapped = Arc::new(Mutex::new(None));
@@ -3678,6 +4118,31 @@ impl SkinnedMesh {
         drop(data);
         readback.unmap();
         Ok(out)
+    }
+
+    /// Skins with `palette` and `place` and reads the skinned positions back (blocking): one `[x, y, z]` per vertex.
+    /// For tests.
+    pub fn read_back(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        palette: &[Mat4],
+        place: &Mat4,
+    ) -> Result<Vec<[f32; 3]>, String> {
+        let bytes = u64::from(self.template.vertex_count) * OUT_VERTEX_BYTES;
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("skin readback"),
+            size: bytes,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("skin readback"),
+        });
+        self.skin(queue, &mut encoder, palette, place)?;
+        encoder.copy_buffer_to_buffer(&self.out, 0, &readback, 0, bytes);
+        queue.submit([encoder.finish()]);
+        Self::map_readback_positions(device, &readback)
     }
 }
 
@@ -5794,6 +6259,566 @@ mod dynamic_lights_tests {
         assert!(
             recorded.is_empty(),
             "unexpected wgpu validation errors during skinned dynamic lights GPU test: {recorded:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod template_cull_lod_batch_tests {
+    use super::*;
+    use crate::frame::ToEngine;
+    use ow_assets::skeletal::{Bone, BoneTransform, Influence, SkeletalMesh, SkinSection, SkinVertex};
+    use ow_core::units::Rotator;
+
+    fn two_bone_quad(half_extent: f32) -> SkeletalMesh {
+        // Synthetic 2-bone mesh centered at [0, 0, 0] in the YZ plane facing -X toward camera.
+        // Every vertex is skinned 100% by bone 1 (`Limb`) so independent per-instance bone
+        // palettes visibly deform each instance independently.
+        let bones = vec![
+            Bone::new("Root", None, BoneTransform::new([0.0, 0.0, 0.0, 1.0], [0.0; 3])),
+            Bone::new("Limb", Some(0), BoneTransform::new([0.0, 0.0, 0.0, 1.0], [0.0; 3])),
+        ];
+        let inf = vec![Influence::new(1, 1.0)];
+        let h = half_extent;
+        let vertices = vec![
+            SkinVertex::new([0.0, -h, -h], [0.0, 1.0], 0, inf.clone()),
+            SkinVertex::new([0.0, h, -h], [1.0, 1.0], 1, inf.clone()),
+            SkinVertex::new([0.0, h, h], [1.0, 0.0], 2, inf.clone()),
+            SkinVertex::new([0.0, -h, h], [0.0, 0.0], 3, inf),
+        ];
+        SkeletalMesh::new(
+            bones,
+            vertices,
+            vec![0, 1, 2, 0, 2, 3],
+            vec![SkinSection::new(0, 0, 2)],
+            vec!["SynthSharedMat".into()],
+        )
+    }
+
+    fn upright_asymmetric_actor() -> SkeletalMesh {
+        // Synthetic upright actor: feet at z = 0, head at z = 160, forward offset in X (-15..+25).
+        let bones = vec![Bone::new(
+            "Root",
+            None,
+            BoneTransform::new([0.0, 0.0, 0.0, 1.0], [0.0; 3]),
+        )];
+        let inf = vec![Influence::new(0, 1.0)];
+        let vertices = vec![
+            SkinVertex::new([-15.0, -20.0, 0.0], [0.0, 1.0], 0, inf.clone()),
+            SkinVertex::new([25.0, 20.0, 0.0], [1.0, 1.0], 1, inf.clone()),
+            SkinVertex::new([5.0, 0.0, 160.0], [0.5, 0.0], 2, inf),
+        ];
+        SkeletalMesh::new(
+            bones,
+            vertices,
+            vec![0, 1, 2],
+            vec![SkinSection::new(0, 0, 1)],
+            vec!["SynthActorMat".into()],
+        )
+    }
+
+    fn translation_mat4(t: [f32; 3]) -> Mat4 {
+        let mut m = Mat4::IDENTITY;
+        m.cols[3] = [t[0], t[1], t[2], 1.0];
+        m
+    }
+
+    #[test]
+    fn distance_skin_lod_cadence_and_staggering_invariants() {
+        assert_eq!(SKIN_LOD_NEAR_DIST_UU, 1_800.0);
+        assert_eq!(SKIN_LOD_MID_DIST_UU, 4_000.0);
+        assert_eq!(SKINNED_FRUSTUM_ANIM_MARGIN, 1.35);
+
+        // Near (< 1,800 uu) plus conservative fallbacks (negative, NaN, Inf) => interval 1.
+        for dist in [-100.0, 0.0, 450.0, 1_799.99, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let got = compute_skin_lod_interval_frames(dist);
+            assert_eq!(got, 1, "expected near/conservative interval 1 for dist={dist:?}");
+        }
+
+        // Mid (1,800..=4,000 uu) => interval 2.
+        for dist in [1_800.0, 2_500.0, 3_999.5, 4_000.0] {
+            let got = compute_skin_lod_interval_frames(dist);
+            assert_eq!(got, 2, "expected mid interval 2 for dist={dist:?}");
+        }
+
+        // Far (> 4,000 uu) => interval 4.
+        for dist in [4_000.01, 5_500.0, 25_000.0] {
+            let got = compute_skin_lod_interval_frames(dist);
+            assert_eq!(got, 4, "expected far interval 4 for dist={dist:?}");
+        }
+
+        // `force_dirty = true` ALWAYS returns true regardless of distance, frame, or seed.
+        for dist in [0.0, 2_400.0, 9_000.0] {
+            for frame in [0u64, 1, 2, 3, 7, u64::MAX] {
+                for seed in [0u64, 1, 2, 3, u64::MAX] {
+                    assert!(
+                        should_skin_this_frame(dist, frame, seed, true),
+                        "force_dirty must always skin: dist={dist:?} frame={frame} seed={seed}"
+                    );
+                }
+            }
+        }
+
+        // Near (< 1,800 uu): every actor skins on every frame.
+        for frame in 0..16u64 {
+            for seed in 0..8u64 {
+                assert!(should_skin_this_frame(900.0, frame, seed, false));
+            }
+        }
+
+        // Mid (2,500 uu, interval = 2): each actor skins exactly once per 2 consecutive frames,
+        // and two actors with consecutive seeds stagger 1 per frame with zero overlap.
+        for seed in 0..6u64 {
+            let mut hits = 0u32;
+            for frame in 0..12u64 {
+                if should_skin_this_frame(2_500.0, frame, seed, false) {
+                    hits += 1;
+                }
+            }
+            assert_eq!(hits, 6, "mid actor seed={seed} must skin 6 of 12 frames");
+        }
+        for frame in 0..12u64 {
+            let active_this_frame = (0..2u64)
+                .filter(|&seed| should_skin_this_frame(2_500.0, frame, seed, false))
+                .count();
+            assert_eq!(
+                active_this_frame, 1,
+                "2 mid actors with seeds 0..2 must stagger to exactly 1 skin/frame on frame {frame}"
+            );
+        }
+
+        // Far (6,000 uu, interval = 4): each actor skins exactly once per 4 consecutive frames,
+        // 4 actors with seeds 0..4 stagger evenly to 1 skin/frame, and u64::MAX wraps cleanly.
+        for seed in 0..8u64 {
+            let mut hits = 0u32;
+            for frame in 0..24u64 {
+                if should_skin_this_frame(6_000.0, frame, seed, false) {
+                    hits += 1;
+                }
+            }
+            assert_eq!(hits, 6, "far actor seed={seed} must skin 6 of 24 frames");
+        }
+        for frame in 0..24u64 {
+            let active_this_frame = (0..4u64)
+                .filter(|&seed| should_skin_this_frame(6_000.0, frame, seed, false))
+                .count();
+            assert_eq!(
+                active_this_frame, 1,
+                "4 far actors with seeds 0..4 must stagger to exactly 1 skin/frame on frame {frame}"
+            );
+        }
+        // Wrapping arithmetic near u64::MAX must never panic and stays periodic mod 4.
+        let wrap_hits = (0..4u64)
+            .filter(|&delta| {
+                should_skin_this_frame(6_000.0, u64::MAX.wrapping_sub(delta), 3, false)
+            })
+            .count();
+        assert_eq!(wrap_hits, 1);
+    }
+
+    #[test]
+    fn shared_template_frustum_visibility_bounds_and_edge_margin() {
+        let Some((device, _queue, errors)) = crate::anim::gpu::tests::headless() else {
+            return;
+        };
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let shared = Arc::new(SkinnedSharedPipelines::new(&device, format));
+
+        // 1. Symmetric quad centered at origin: local_aabb = [0, -10, -10]..[0, 10, 10],
+        //    local_sphere_center = [0, 0, 0], local_sphere_radius = sqrt(200) ~= 14.1421.
+        let quad = two_bone_quad(10.0);
+        let tmpl = Arc::new(
+            SkinnedTemplateGpu::from_mesh(&device, &quad, None).expect("quad template uploads"),
+        );
+        assert_eq!(tmpl.local_aabb(), Aabb {
+            min: [0.0, -10.0, -10.0],
+            max: [0.0, 10.0, 10.0],
+        });
+        let (center, radius) = tmpl.local_bounding_sphere();
+        let expected_r = ow_core::num::sqrt_f64(200.0) as f32;
+        assert_eq!(center, [0.0, 0.0, 0.0]);
+        assert!((radius - expected_r).abs() < 1e-4, "radius={radius:?} expected={expected_r:?}");
+
+        let inst = SkinnedMesh::from_shared_template(&device, Arc::clone(&shared), Arc::clone(&tmpl));
+        assert_eq!(inst.local_aabb(), tmpl.local_aabb());
+        assert_eq!(inst.local_bounding_sphere(), tmpl.local_bounding_sphere());
+
+        // Camera at origin looking along +X with 90 deg FOV (aspect 1.0): right frustum plane is
+        // y = +x, so perpendicular distance outside the right plane at (x, x + dy, 0) is dy / sqrt(2).
+        let vp = crate::camera::FlyCamera::at([0.0; 3], Rotator::default())
+            .view_projection_with_fov(64, 64, 90.0)
+            .expect("90-deg view_proj");
+        let frustum = crate::render::Frustum::from_view_proj(&vp);
+
+        // Clearly in front of camera -> visible.
+        assert!(inst.is_visible_in_frustum([500.0, 0.0, 0.0], 1.0, &frustum));
+        // Far behind camera -> culled.
+        assert!(!inst.is_visible_in_frustum([-500.0, 0.0, 0.0], 1.0, &frustum));
+        // Far off to the side -> culled.
+        assert!(!inst.is_visible_in_frustum([200.0, 1_000.0, 0.0], 1.0, &frustum));
+
+        // Edge-margin check: place center just outside the right frustum plane at perpendicular
+        // distance `1.15 * radius` (outside raw bind-pose sphere `1.0 * r`, INSIDE 1.35x margin).
+        let sqrt2 = ow_core::num::sqrt_f64(2.0) as f32;
+        let edge_pos = [300.0, 300.0 + 1.15 * radius * sqrt2, 0.0];
+        assert!(
+            !frustum.intersects_sphere(edge_pos, radius),
+            "raw un-margined bind sphere must lie strictly outside right frustum plane"
+        );
+        assert!(
+            inst.is_visible_in_frustum(edge_pos, 1.0, &frustum),
+            "1.35x animation margin must keep edge actor visible to prevent limb false-culling"
+        );
+
+        // Outside the 1.35x margin (`1.60 * radius` past the plane) -> cleanly culled at scale 1.0,
+        // but visible again when scaled up to 2.0x.
+        let past_margin_pos = [300.0, 300.0 + 1.60 * radius * sqrt2, 0.0];
+        assert!(!inst.is_visible_in_frustum(past_margin_pos, 1.0, &frustum));
+        assert!(inst.is_visible_in_frustum(past_margin_pos, 2.0, &frustum));
+
+        // Non-finite inputs and negative scale conservatively return `true` (never false-cull).
+        assert!(inst.is_visible_in_frustum([f32::NAN, 0.0, 0.0], 1.0, &frustum));
+        assert!(inst.is_visible_in_frustum([-500.0, 0.0, 0.0], f32::NAN, &frustum));
+        assert!(inst.is_visible_in_frustum([-500.0, 0.0, 0.0], -1.0, &frustum));
+
+        // Transform-based culling matches full 3D Mat4 placement.
+        let in_front_mat = Placement::new([400.0, 0.0, 0.0], Rotator::default(), 1.0, [1.0; 3])
+            .affine()
+            .unwrap()
+            .to_engine();
+        let behind_mat = Placement::new([-400.0, 0.0, 0.0], Rotator::default(), 1.0, [1.0; 3])
+            .affine()
+            .unwrap()
+            .to_engine();
+        assert!(inst.is_visible_in_frustum_with_transform(&in_front_mat, &frustum));
+        assert!(!inst.is_visible_in_frustum_with_transform(&behind_mat, &frustum));
+        assert!(inst.is_visible_in_frustum_with_transform(&Mat4 { cols: [[f32::NAN; 4]; 4] }, &frustum));
+
+        // 2. Upright asymmetric actor: local Z offset (`[0..160]`) and XY pivot offset (`cx = +5`).
+        let actor_tmpl = Arc::new(
+            SkinnedTemplateGpu::from_mesh(&device, &upright_asymmetric_actor(), None)
+                .expect("actor template"),
+        );
+        assert_eq!(actor_tmpl.local_aabb(), Aabb {
+            min: [-15.0, -20.0, 0.0],
+            max: [25.0, 20.0, 160.0],
+        });
+        assert!(actor_tmpl.is_visible_in_frustum([300.0, 0.0, -80.0], 1.0, &frustum));
+        assert!(!actor_tmpl.is_visible_in_frustum([-600.0, 0.0, 0.0], 1.0, &frustum));
+
+        assert!(errors.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn shared_template_single_pass_batch_skinning_and_independent_draws_gpu() {
+        use crate::story_actors::rgba_to_gpu_texture;
+
+        let Some((device, queue, errors)) = crate::anim::gpu::tests::headless() else {
+            return;
+        };
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let shared = Arc::new(SkinnedSharedPipelines::new(&device, format));
+        let mesh = two_bone_quad(10.0);
+
+        // 1. Create ONE immutable flat `Arc<SkinnedTemplateGpu>` and spawn 3 instances sharing it.
+        let template = Arc::new(
+            SkinnedTemplateGpu::from_mesh(&device, &mesh, None).expect("flat template uploads"),
+        );
+        assert_eq!(template.vertex_count(), 4);
+        assert_eq!(template.bone_count(), 2);
+        assert_eq!(template.section_count(), 1);
+        assert_eq!(template.material_count(), 0);
+
+        let mut inst_a = SkinnedMesh::from_shared_template(
+            &device,
+            Arc::clone(&shared),
+            Arc::clone(&template),
+        );
+        let mut inst_b = SkinnedMesh::from_shared_template(
+            &device,
+            Arc::clone(&shared),
+            inst_a.share_template(),
+        );
+        let mut inst_c = SkinnedMesh::from_shared_template(
+            &device,
+            Arc::clone(&shared),
+            inst_b.share_template(),
+        );
+
+        // All 3 instances share the exact same `Arc<SkinnedTemplateGpu>` allocation.
+        assert!(Arc::ptr_eq(&template, &inst_a.share_template()));
+        assert!(Arc::ptr_eq(&inst_a.share_template(), &inst_b.share_template()));
+        assert!(Arc::ptr_eq(&inst_b.share_template(), &inst_c.share_template()));
+        assert_eq!(Arc::strong_count(&template), 4);
+
+        // Copy-on-write material override on `inst_c` detaches ONLY `inst_c`, preserving shared
+        // template immutability on `inst_a` and `inst_b`.
+        inst_c
+            .set_section_material_specs(
+                &device,
+                &queue,
+                &[SkinnedMaterialSpec::flat([0.1, 0.1, 0.9])],
+            )
+            .expect("CoW material override succeeds");
+        assert!(Arc::ptr_eq(&template, &inst_a.share_template()));
+        assert!(Arc::ptr_eq(&inst_a.share_template(), &inst_b.share_template()));
+        assert!(!Arc::ptr_eq(&template, &inst_c.share_template()));
+        assert_eq!(inst_a.template().material_count(), 0);
+        assert_eq!(inst_c.template().material_count(), 1);
+
+        // Validate `upload_skin_inputs` error guards (wrong bone count & non-finite matrices).
+        assert!(inst_a.upload_skin_inputs(&queue, &[Mat4::IDENTITY], &Mat4::IDENTITY).is_err());
+        let mut nan_mat = Mat4::IDENTITY;
+        nan_mat.cols[0][0] = f32::NAN;
+        assert!(
+            inst_a
+                .upload_skin_inputs(&queue, &[Mat4::IDENTITY, nan_mat], &Mat4::IDENTITY)
+                .is_err()
+        );
+        assert!(
+            inst_a
+                .upload_skin_inputs(&queue, &[Mat4::IDENTITY, Mat4::IDENTITY], &nan_mat)
+                .is_err()
+        );
+
+        // 2. Give `inst_a` and `inst_b` independent bone palettes, world placements, and colours:
+        //    - `inst_a`: bright red, bone 1 shifted -12 uu in Y + placed at [60, -14, 0] -> Y = -26 (left half).
+        //    - `inst_b`: bright green, bone 1 shifted +12 uu in Y + placed at [60, +14, 0] -> Y = +26 (right half).
+        inst_a.set_color([0.95, 0.04, 0.04]);
+        inst_b.set_color([0.04, 0.95, 0.04]);
+
+        let palette_a = [Mat4::IDENTITY, translation_mat4([0.0, -12.0, 0.0])];
+        let palette_b = [Mat4::IDENTITY, translation_mat4([0.0, 12.0, 0.0])];
+        let place_a = Placement::new([60.0, -14.0, 0.0], Rotator::default(), 1.0, [1.0; 3])
+            .affine()
+            .unwrap()
+            .to_engine();
+        let place_b = Placement::new([60.0, 14.0, 0.0], Rotator::default(), 1.0, [1.0; 3])
+            .affine()
+            .unwrap()
+            .to_engine();
+
+        inst_a
+            .upload_skin_inputs(&queue, &palette_a, &place_a)
+            .expect("upload inst_a skin inputs");
+        inst_b
+            .upload_skin_inputs(&queue, &palette_b, &place_b)
+            .expect("upload inst_b skin inputs");
+
+        let vp = crate::camera::FlyCamera::at([0.0; 3], Rotator::default())
+            .view_projection_with_fov(64, 64, 90.0)
+            .unwrap();
+        let mut neutral = Lighting::viewer();
+        neutral.sun = [0.0; 3];
+        neutral.sky_upper = [1.0; 3];
+        neutral.sky_lower = [1.0; 3];
+        neutral.exposure = 2.0;
+
+        inst_a.set_view(&queue, &vp, &neutral);
+        inst_b.set_view(&queue, &vp, &neutral);
+
+        // Skin BOTH instances in ONE single `wgpu::ComputePass` via `encode_skin_batch`, then draw
+        // both into ONE offscreen render pass!
+        let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("batch test depth"),
+            size: wgpu::Extent3d {
+                width: 64,
+                height: 64,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let depth_view = depth_tex.create_view(&Default::default());
+
+        let viewport = (64, 64);
+        let rgba = crate::anim::arms::capture_with(
+            &device,
+            &queue,
+            format,
+            viewport,
+            &mut |encoder, color_view| {
+                // Empty slice is a safe no-op.
+                encode_skin_batch(encoder, &[]);
+                // Single-pass batched compute skinning for both shared-template instances.
+                encode_skin_batch(encoder, &[&inst_a, &inst_b]);
+
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("shared template batch draw"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: color_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(0.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    ..Default::default()
+                });
+                inst_a.draw_in(&mut pass);
+                inst_b.draw_in(&mut pass);
+                Ok(())
+            },
+        )
+        .expect("offscreen batched capture succeeds");
+
+        // Verify exact GPU compute readback of BOTH instances' skinned buffers written in that
+        // single batched compute pass (bind vertex + bone 1 Y shift + world placement).
+        let verts_a = inst_a
+            .read_back_current_vertices(&device, &queue)
+            .expect("read back inst_a");
+        let verts_b = inst_b
+            .read_back_current_vertices(&device, &queue)
+            .expect("read back inst_b");
+        for (v, (got_a, got_b)) in mesh.vertices.iter().zip(verts_a.iter().zip(&verts_b)) {
+            let exp_a = [v.position[0] + 60.0, v.position[1] - 26.0, v.position[2]];
+            let exp_b = [v.position[0] + 60.0, v.position[1] + 26.0, v.position[2]];
+            for k in 0..3 {
+                assert!(
+                    (got_a[k] - exp_a[k]).abs() < 1e-3,
+                    "inst_a vertex mismatch: got={got_a:?} expected={exp_a:?}"
+                );
+                assert!(
+                    (got_b[k] - exp_b[k]).abs() < 1e-3,
+                    "inst_b vertex mismatch: got={got_b:?} expected={exp_b:?}"
+                );
+            }
+        }
+
+        // Verify independent rendered positions & colours in the offscreen framebuffer:
+        // left pixel (x=18, y=32) = red inst_a, center (x=32, y=32) = black gap,
+        // right pixel (x=46, y=32) = green inst_b.
+        let px = |x: usize, y: usize| -> [u8; 3] {
+            let i = (y * 64 + x) * 4;
+            [rgba[i], rgba[i + 1], rgba[i + 2]]
+        };
+        let left_px = px(18, 32);
+        let mid_px = px(32, 32);
+        let right_px = px(46, 32);
+        assert!(
+            left_px[0] > 150 && left_px[0] > left_px[1] + 80 && left_px[0] > left_px[2] + 80,
+            "left instance must render red independently, got {left_px:?}"
+        );
+        assert_eq!(mid_px, [0, 0, 0], "center gap between independent instances must stay unlit black");
+        assert!(
+            right_px[1] > 150 && right_px[1] > right_px[0] + 80 && right_px[1] > right_px[2] + 80,
+            "right instance must render green independently, got {right_px:?}"
+        );
+
+        // 3. Textured shared template (`from_mesh_with_specs`) + direct `encode_skin_into_pass`:
+        //    share ONE uploaded blue diffuse texture across 2 instances placed left & right.
+        let blue_rgba: Vec<u8> = std::iter::repeat_n([30u8, 90, 235, 255], 16)
+            .flatten()
+            .collect();
+        let blue_tex = rgba_to_gpu_texture("synth_shared_blue", 4, 4, &blue_rgba, 16)
+            .expect("synthetic diffuse GpuTexture");
+        let tex_spec = SkinnedMaterialSpec::default()
+            .with_gpu_diffuse(Some(blue_tex))
+            .with_ink_strength(0.0)
+            .with_rim_strength(0.0)
+            .with_specular_intensity(0.0);
+        let tex_tmpl = Arc::new(
+            SkinnedTemplateGpu::from_mesh_with_specs(&device, &queue, &shared, &mesh, None, &[tex_spec])
+                .expect("textured SkinnedTemplateGpu uploads"),
+        );
+        assert_eq!(tex_tmpl.material_count(), 1);
+        let tex_a = SkinnedMesh::from_shared_template(
+            &device,
+            Arc::clone(&shared),
+            Arc::clone(&tex_tmpl),
+        );
+        let tex_b = SkinnedMesh::from_shared_template(
+            &device,
+            Arc::clone(&shared),
+            tex_a.share_template(),
+        );
+        assert!(Arc::ptr_eq(&tex_a.share_template(), &tex_b.share_template()));
+
+        tex_a
+            .upload_skin_inputs(&queue, &palette_a, &place_a)
+            .expect("upload tex_a");
+        tex_b
+            .upload_skin_inputs(&queue, &palette_b, &place_b)
+            .expect("upload tex_b");
+        tex_a.set_view(&queue, &vp, &neutral);
+        tex_b.set_view(&queue, &vp, &neutral);
+
+        let tex_rgba = crate::anim::arms::capture_with(
+            &device,
+            &queue,
+            format,
+            viewport,
+            &mut |encoder, color_view| {
+                {
+                    let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("manual shared pass"),
+                        timestamp_writes: None,
+                    });
+                    tex_a.encode_skin_into_pass(&mut cpass);
+                    tex_b.encode_skin_into_pass(&mut cpass);
+                }
+                let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("textured shared template draw"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: color_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(0.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    ..Default::default()
+                });
+                tex_a.draw_in(&mut rpass);
+                tex_b.draw_in(&mut rpass);
+                Ok(())
+            },
+        )
+        .expect("textured shared capture succeeds");
+
+        let tex_px = |x: usize, y: usize| -> [u8; 3] {
+            let i = (y * 64 + x) * 4;
+            [tex_rgba[i], tex_rgba[i + 1], tex_rgba[i + 2]]
+        };
+        let tex_left = tex_px(18, 32);
+        let tex_mid = tex_px(32, 32);
+        let tex_right = tex_px(46, 32);
+        assert!(
+            tex_left[2] > 180 && tex_left[2] > tex_left[0] + 100,
+            "left textured shared instance must render blue, got {tex_left:?}"
+        );
+        assert_eq!(tex_mid, [0, 0, 0]);
+        assert_eq!(
+            tex_left, tex_right,
+            "both instances sharing the textured template must render matching diffuse tint at their independent positions"
+        );
+
+        let recorded = errors.lock().unwrap();
+        assert!(
+            recorded.is_empty(),
+            "unexpected wgpu validation errors during shared template / batch skinning GPU test: {recorded:?}"
         );
     }
 }
