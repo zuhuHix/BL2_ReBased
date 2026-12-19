@@ -28,6 +28,8 @@
 //!   are embedded in this file; presentation data and localized strings come at runtime from the
 //!   player's installed Borderlands 2 packages via `ow_assets::mission_log`.
 
+use std::collections::BTreeMap;
+
 use ow_assets::mission_log::{MissionLogBundle, MissionPresentation};
 use ow_ui::movie::{AsValue, MovieError, MovieHandle, MoviePlayer};
 
@@ -88,6 +90,568 @@ const STAGE_CENTER_DY: f64 = 24.0;
 
 /// Number of description lines scrolled per PageUp / PageDown press (`tools/hud_overlay/missions.js:216-217`; `UNVERIFIED`).
 pub const MISSION_DESC_SCROLL_STEP: i32 = 3;
+
+/// Default character wrap budget for Mission Log summary/objective lines when panel width is
+/// unspecified or non-finite (`UNVERIFIED` host stand-in).
+pub const DEFAULT_MISSION_WRAP_CHARS: usize = 42;
+
+/// Minimum / maximum clamped character wrap budget per line (`UNVERIFIED` host bounds).
+const MIN_MISSION_WRAP_CHARS: usize = 8;
+const MAX_MISSION_WRAP_CHARS: usize = 256;
+
+/// NaN-safe panel text bounds for wrapping and clamping Mission Log copy without overflowing
+/// panel width or line height (`UNVERIFIED` host utility).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MissionTextBounds {
+    pub panel_width_px: f32,
+    pub char_width_px: f32,
+    pub max_lines: usize,
+}
+
+impl Default for MissionTextBounds {
+    fn default() -> Self {
+        Self {
+            panel_width_px: 378.0,
+            char_width_px: 9.0,
+            max_lines: 12,
+        }
+    }
+}
+
+impl MissionTextBounds {
+    /// Computes a finite, bounded characters-per-line budget, guarding strictly against `NaN`,
+    /// `±Inf`, zero, and negative measurements (`UNVERIFIED`).
+    pub fn max_chars_per_line(&self) -> usize {
+        if !self.panel_width_px.is_finite()
+            || !self.char_width_px.is_finite()
+            || self.panel_width_px <= 0.0
+            || self.char_width_px <= 0.0
+        {
+            return DEFAULT_MISSION_WRAP_CHARS;
+        }
+        let ratio = f64::from(self.panel_width_px) / f64::from(self.char_width_px);
+        if !ratio.is_finite() || ratio <= 0.0 {
+            return DEFAULT_MISSION_WRAP_CHARS;
+        }
+        let raw = ratio.floor().clamp(
+            MIN_MISSION_WRAP_CHARS as f64,
+            MAX_MISSION_WRAP_CHARS as f64,
+        ) as usize;
+        raw.clamp(MIN_MISSION_WRAP_CHARS, MAX_MISSION_WRAP_CHARS)
+    }
+}
+
+/// Truncates `text` cleanly to at most `max_chars` characters, preferring the last whitespace
+/// word boundary so words are never mid-word clipped when avoidable (`UNVERIFIED`).
+pub fn truncate_mission_text_word_safe(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if max_chars == 0 || trimmed.is_empty() {
+        return String::new();
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= max_chars {
+        return trimmed.to_string();
+    }
+    if max_chars <= 3 {
+        return ".".repeat(max_chars);
+    }
+    let budget = max_chars - 3;
+    // Prefer the last whitespace boundary at or before `budget` so we never split a word.
+    let split_at = chars[..=budget.min(chars.len() - 1)]
+        .iter()
+        .rposition(|c| c.is_whitespace())
+        .filter(|&pos| pos > 0);
+    let prefix: String = match split_at {
+        Some(pos) => chars[..pos].iter().collect::<String>().trim_end().to_string(),
+        None => chars[..budget].iter().collect(),
+    };
+    format!("{prefix}...")
+}
+
+/// Wraps `text` onto word-boundary lines of at most `max_chars_per_line` characters, preserving
+/// explicit `\n` breaks and truncating single oversized tokens cleanly so nothing overflows panel
+/// bounds (`UNVERIFIED`).
+pub fn wrap_mission_text_words(text: &str, max_chars_per_line: usize) -> Vec<String> {
+    let limit = max_chars_per_line.clamp(1, MAX_MISSION_WRAP_CHARS);
+    let mut lines = Vec::new();
+
+    for raw_para in text.split('\n') {
+        let para = raw_para.trim();
+        if para.is_empty() {
+            lines.push(String::new());
+            continue;
+        }
+        let mut current = String::new();
+        let mut current_len = 0usize;
+        for word in para.split_whitespace() {
+            let word_len = word.chars().count();
+            if current_len == 0 {
+                if word_len <= limit {
+                    current.push_str(word);
+                    current_len = word_len;
+                } else {
+                    lines.push(truncate_mission_text_word_safe(word, limit));
+                }
+            } else if current_len + 1 + word_len <= limit {
+                current.push(' ');
+                current.push_str(word);
+                current_len += 1 + word_len;
+            } else {
+                lines.push(std::mem::take(&mut current));
+                current_len = 0;
+                if word_len <= limit {
+                    current.push_str(word);
+                    current_len = word_len;
+                } else {
+                    lines.push(truncate_mission_text_word_safe(word, limit));
+                }
+            }
+        }
+        if !current.is_empty() {
+            lines.push(current);
+        }
+    }
+    lines
+}
+
+/// Wraps `text` using [`MissionTextBounds`] and clamps the result to `bounds.max_lines`,
+/// word-safely ellipsizing the last visible line when content exceeds the vertical budget
+/// (`UNVERIFIED`).
+pub fn wrap_and_clamp_mission_text(text: &str, bounds: MissionTextBounds) -> Vec<String> {
+    if bounds.max_lines == 0 {
+        return Vec::new();
+    }
+    let max_chars = bounds.max_chars_per_line();
+    let mut lines = wrap_mission_text_words(text, max_chars);
+    if lines.len() <= bounds.max_lines {
+        return lines;
+    }
+    let overflow_tail = lines.split_off(bounds.max_lines);
+    let combined_last = match lines.pop() {
+        Some(last) => {
+            let mut joined = last;
+            if let Some(next) = overflow_tail.into_iter().find(|l| !l.trim().is_empty()) {
+                if !joined.is_empty() {
+                    joined.push(' ');
+                }
+                joined.push_str(&next);
+            }
+            truncate_mission_text_word_safe(&joined, max_chars)
+        }
+        None => String::new(),
+    };
+    lines.push(combined_last);
+    lines
+}
+
+/// Elemental trial tag inferred or attached to a multi-stage mission sub-objective (`UNVERIFIED`).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum MissionElementalTag {
+    #[default]
+    None,
+    Incendiary,
+    Shock,
+    Corrosive,
+    Slag,
+    Explosive,
+}
+
+impl MissionElementalTag {
+    /// Short uppercase elemental badge label (`UNVERIFIED`).
+    pub const fn badge_label(self) -> Option<&'static str> {
+        match self {
+            MissionElementalTag::None => None,
+            MissionElementalTag::Incendiary => Some("FIRE"),
+            MissionElementalTag::Shock => Some("SHOCK"),
+            MissionElementalTag::Corrosive => Some("CORROSIVE"),
+            MissionElementalTag::Slag => Some("SLAG"),
+            MissionElementalTag::Explosive => Some("EXPLOSIVE"),
+        }
+    }
+
+    /// Accent hex color for elemental sub-objective badges (`UNVERIFIED` host palette).
+    pub const fn color_hex(self) -> &'static str {
+        match self {
+            MissionElementalTag::None => "#E6F2FA",
+            MissionElementalTag::Incendiary => "#FF6A1A",
+            MissionElementalTag::Shock => "#4DA6FF",
+            MissionElementalTag::Corrosive => "#5CE62E",
+            MissionElementalTag::Slag => "#B84DFF",
+            MissionElementalTag::Explosive => "#FFD100",
+        }
+    }
+
+    /// Infers an elemental tag from objective wording (case-insensitive word match; `UNVERIFIED`).
+    pub fn infer_from_text(text: &str) -> Self {
+        for raw_tok in text.split(|c: char| !c.is_ascii_alphanumeric()) {
+            let tok = raw_tok.to_ascii_lowercase();
+            match tok.as_str() {
+                "fire" | "incendiary" | "burn" | "ignite" => {
+                    return MissionElementalTag::Incendiary;
+                }
+                "shock" | "electric" | "electrocute" => return MissionElementalTag::Shock,
+                "corrosive" | "acid" | "corrode" => return MissionElementalTag::Corrosive,
+                "slag" | "slagged" => return MissionElementalTag::Slag,
+                "explosive" | "blast" => return MissionElementalTag::Explosive,
+                _ => {}
+            }
+        }
+        MissionElementalTag::None
+    }
+}
+
+/// One structured item inside a multi-stage mission objective checklist (`UNVERIFIED`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissionStageChecklistItem {
+    pub stage_index: usize,
+    pub stage_label: Option<String>,
+    pub text: String,
+    pub progress: u32,
+    pub count: u32,
+    pub done: bool,
+    pub optional: bool,
+    pub element: MissionElementalTag,
+}
+
+impl MissionStageChecklistItem {
+    /// Builds a checklist item from a [`MissionObjectiveRecord`], inferring its elemental tag.
+    pub fn from_objective(obj: &MissionObjectiveRecord, stage_index: usize) -> Self {
+        Self {
+            stage_index,
+            stage_label: None,
+            text: obj.text.clone(),
+            progress: obj.progress,
+            count: obj.count.max(1),
+            done: obj.done,
+            optional: obj.optional,
+            element: MissionElementalTag::infer_from_text(&obj.text),
+        }
+    }
+
+    /// True when the objective is completed (`done` or `progress >= count`).
+    pub const fn is_completed(&self) -> bool {
+        self.done || (self.count > 0 && self.progress >= self.count)
+    }
+
+    /// Checked/unchecked marker (`"[x]"` vs `"[ ]"` — ASCII-safe for `$WillowBody`; `UNVERIFIED`).
+    pub const fn marker_symbol(&self) -> &'static str {
+        if self.is_completed() { "[x]" } else { "[ ]" }
+    }
+
+    /// Formats a compact single-line plain checklist string (`UNVERIFIED`).
+    pub fn format_plain(&self) -> String {
+        let mut parts = Vec::new();
+        parts.push(self.marker_symbol().to_string());
+        if let Some(ref st) = self.stage_label
+            && !st.trim().is_empty()
+        {
+            parts.push(format!("[{}]", st.trim()));
+        }
+        if self.optional {
+            parts.push("(Optional)".to_string());
+        }
+        if let Some(badge) = self.element.badge_label() {
+            parts.push(format!("[{badge}]"));
+        }
+        let count = self.count.max(1);
+        let prog = if self.is_completed() {
+            count
+        } else {
+            self.progress.min(count)
+        };
+        let suffix = if count > 1 {
+            format!(": {prog}/{count}")
+        } else if self.is_completed() {
+            ": Done".to_string()
+        } else {
+            String::new()
+        };
+        parts.push(format!("{}{suffix}", self.text.trim()));
+        parts.join(" ")
+    }
+
+    /// Formats this checklist item as Flash-escaped `$WillowBody` HTML wrapped to `max_chars`
+    /// without mid-word clipping (`UNVERIFIED`).
+    pub fn format_flash_html(&self, bundle: &MissionLogBundle, max_chars: usize) -> String {
+        let limit = max_chars.clamp(MIN_MISSION_WRAP_CHARS, MAX_MISSION_WRAP_CHARS);
+        let mut out = String::new();
+        if self.optional {
+            out.push_str(&bundle.markup.optional_objective_open);
+        }
+        out.push_str("    ");
+        out.push_str(self.marker_symbol());
+        out.push(' ');
+        if let Some(ref st) = self.stage_label
+            && !st.trim().is_empty()
+        {
+            out.push_str(&format!("[{}] ", escape_flash_html(st.trim())));
+        }
+        if self.optional {
+            out.push_str("(Optional) ");
+        }
+        if let Some(badge) = self.element.badge_label() {
+            out.push_str(&format!(
+                "<font color=\"{}\">[{badge}]</font> ",
+                self.element.color_hex()
+            ));
+        }
+        let count = self.count.max(1);
+        let prog = if self.is_completed() {
+            count
+        } else {
+            self.progress.min(count)
+        };
+        let suffix = if count > 1 {
+            format!("{}{prog}/{count}", bundle.strings.colon_and_space)
+        } else if self.is_completed() {
+            format!(
+                "{}{}",
+                bundle.strings.colon_and_space, bundle.strings.objective_complete
+            )
+        } else {
+            String::new()
+        };
+        let full_body = format!("{}{suffix}", self.text.trim());
+        let wrapped = wrap_mission_text_words(&full_body, limit);
+        for (idx, line) in wrapped.iter().enumerate() {
+            if idx > 0 {
+                out.push_str("\n        ");
+            }
+            out.push_str(&escape_flash_html(line));
+        }
+        out.push('\n');
+        if self.optional {
+            out.push_str("</font>");
+        }
+        out
+    }
+}
+
+/// Multi-stage mission checklist aggregating required and optional sub-objectives (`UNVERIFIED`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MissionStageChecklist {
+    pub stage_title: Option<String>,
+    pub items: Vec<MissionStageChecklistItem>,
+}
+
+impl MissionStageChecklist {
+    /// Builds a checklist from flat [`MissionObjectiveRecord`] entries.
+    pub fn from_objectives(objectives: &[MissionObjectiveRecord]) -> Self {
+        let items = objectives
+            .iter()
+            .enumerate()
+            .map(|(idx, obj)| MissionStageChecklistItem::from_objective(obj, idx))
+            .collect();
+        Self {
+            stage_title: None,
+            items,
+        }
+    }
+
+    /// Returns `(completed, total)` for non-optional objectives.
+    pub fn required_progress(&self) -> (usize, usize) {
+        let mut done = 0usize;
+        let mut total = 0usize;
+        for item in &self.items {
+            if !item.optional {
+                total += 1;
+                if item.is_completed() {
+                    done += 1;
+                }
+            }
+        }
+        (done, total)
+    }
+
+    /// Returns `(completed, total)` for optional objectives.
+    pub fn optional_progress(&self) -> (usize, usize) {
+        let mut done = 0usize;
+        let mut total = 0usize;
+        for item in &self.items {
+            if item.optional {
+                total += 1;
+                if item.is_completed() {
+                    done += 1;
+                }
+            }
+        }
+        (done, total)
+    }
+
+    /// True when every required objective in this checklist is complete (or none are required).
+    pub fn all_required_done(&self) -> bool {
+        let (done, total) = self.required_progress();
+        done == total
+    }
+
+    /// Renders the full checklist into word-wrapped Flash HTML (`UNVERIFIED`).
+    pub fn format_flash_html(&self, bundle: &MissionLogBundle, max_chars: usize) -> String {
+        let mut out = String::new();
+        if let Some(ref title) = self.stage_title
+            && !title.trim().is_empty()
+        {
+            out.push_str(&format!(
+                "<font color=\"#FFD100\">{}</font>\n",
+                escape_flash_html(title.trim())
+            ));
+        }
+        for item in &self.items {
+            out.push_str(&item.format_flash_html(bundle, max_chars));
+        }
+        out
+    }
+}
+
+/// Active-mission star & waypoint badge metadata for Mission Log rows/headers (`UNVERIFIED`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MissionActiveWaypointBadge {
+    pub is_tracked: bool,
+    pub is_turn_in: bool,
+    pub is_plot: bool,
+    pub badge_text: &'static str,
+    pub color_hex: &'static str,
+}
+
+/// Optional weapon / gear item reward preview attached to a mission (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissionRewardItemPreview {
+    pub title: String,
+    pub rarity_name: String,
+    pub rarity_color_hex: String,
+    pub item_type: String,
+    pub level: u32,
+}
+
+/// Structured XP + Cash + Eridium + Item reward preview for a mission (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MissionRewardPreview {
+    pub xp: u32,
+    pub credits: u32,
+    pub eridium: u32,
+    pub item: Option<MissionRewardItemPreview>,
+}
+
+impl MissionRewardPreview {
+    /// Constructs a reward preview from a [`MissionRecord`]'s XP and credit fields.
+    pub const fn from_mission(mission: &MissionRecord) -> Self {
+        Self {
+            xp: mission.xp,
+            credits: mission.credits,
+            eridium: 0,
+            item: None,
+        }
+    }
+
+    pub fn with_item(mut self, item: MissionRewardItemPreview) -> Self {
+        self.item = Some(item);
+        self
+    }
+
+    pub const fn with_eridium(mut self, eridium: u32) -> Self {
+        self.eridium = eridium;
+        self
+    }
+
+    /// True if any reward (XP, cash, Eridium, or item) is non-zero / present.
+    pub fn has_any_reward(&self) -> bool {
+        self.xp > 0 || self.credits > 0 || self.eridium > 0 || self.item.is_some()
+    }
+
+    /// Formats the XP reward using the localized bundle template (`"%d XP"`).
+    pub fn format_xp(&self, bundle: &MissionLogBundle) -> String {
+        if bundle.strings.xp_rewards.contains("%d") {
+            bundle
+                .strings
+                .xp_rewards
+                .replace("%d", &self.xp.to_string())
+        } else {
+            format!("{} XP", self.xp)
+        }
+    }
+
+    /// Formats the Cash reward (`"$120"`).
+    pub fn format_credits(&self) -> String {
+        format!("${}", self.credits)
+    }
+
+    /// Formats a clean single-line XP + Cash + Eridium + Item reward summary clamped safely to
+    /// `max_chars` on word boundaries (`UNVERIFIED`).
+    pub fn format_summary_line(&self, max_chars: usize) -> String {
+        let mut parts = Vec::new();
+        if self.xp > 0 {
+            parts.push(format!("XP: {}", self.xp));
+        }
+        if self.credits > 0 {
+            parts.push(format!("Cash: ${}", self.credits));
+        }
+        if self.eridium > 0 {
+            parts.push(format!("Eridium: ER {}", self.eridium));
+        }
+        if let Some(ref item) = self.item {
+            let label = if item.level > 0 {
+                format!("{} {} (Lv {})", item.rarity_name.trim(), item.title.trim(), item.level)
+            } else {
+                format!("{} {}", item.rarity_name.trim(), item.title.trim())
+            };
+            parts.push(format!("Item: {}", label.trim()));
+        }
+        if parts.is_empty() {
+            return "No Rewards".to_string();
+        }
+        truncate_mission_text_word_safe(&parts.join("  |  "), max_chars)
+    }
+
+    /// Formats a Flash-escaped `$WillowBody` HTML reward preview block (`UNVERIFIED`).
+    pub fn format_flash_html(&self, max_chars: usize) -> String {
+        let mut lines = Vec::new();
+        let mut currency_parts = Vec::new();
+        if self.xp > 0 {
+            currency_parts.push(format!(
+                "<font color=\"#6ED4FF\">{} XP</font>",
+                self.xp
+            ));
+        }
+        if self.credits > 0 {
+            currency_parts.push(format!(
+                "<font color=\"#FFD100\">${}</font>",
+                self.credits
+            ));
+        }
+        if self.eridium > 0 {
+            currency_parts.push(format!(
+                "<font color=\"#D08CFF\">ER {}</font>",
+                self.eridium
+            ));
+        }
+        if !currency_parts.is_empty() {
+            lines.push(format!("REWARDS: {}", currency_parts.join("   ")));
+        }
+        if let Some(ref item) = self.item {
+            let color = if item.rarity_color_hex.starts_with('#') && item.rarity_color_hex.len() == 7 {
+                item.rarity_color_hex.as_str()
+            } else {
+                "#FFFFFF"
+            };
+            let raw_item = if item.level > 0 && !item.item_type.trim().is_empty() {
+                format!(
+                    "{} ({}, Lv {})",
+                    item.title.trim(),
+                    item.item_type.trim(),
+                    item.level
+                )
+            } else {
+                item.title.trim().to_string()
+            };
+            let safe_item = truncate_mission_text_word_safe(&raw_item, max_chars);
+            lines.push(format!(
+                "ITEM: <font color=\"{color}\">{}</font>",
+                escape_flash_html(&safe_item)
+            ));
+        }
+        lines.join("\n")
+    }
+}
 
 // ------------------------------------------------------------------------------------------------ pure mission-log rules
 
@@ -413,6 +977,57 @@ pub fn mission_row_text(row: &MissionRow, highlighted: bool, bundle: &MissionLog
     }
 }
 
+/// Formats one list row's inner HTML with an explicit active-mission star indicator (`"* "`) when
+/// `tracked` is true (`UNVERIFIED` host stand-in preserving [`mission_row_text`]).
+pub fn mission_row_text_with_indicator(
+    row: &MissionRow,
+    highlighted: bool,
+    tracked: bool,
+    bundle: &MissionLogBundle,
+) -> String {
+    match row {
+        MissionRow::Category { text, .. } => text.clone(),
+        MissionRow::Mission { name, color_hex, .. } => {
+            let color = if highlighted {
+                bundle.list.highlight_color.as_str()
+            } else {
+                color_hex.as_str()
+            };
+            if tracked {
+                format!(
+                    "<font color='#FFD100'>* </font><font color='{color}'>{}</font>",
+                    escape_flash_html(name)
+                )
+            } else {
+                format!("<font color='{color}'>{}</font>", escape_flash_html(name))
+            }
+        }
+    }
+}
+
+/// Computes the active-mission star / waypoint badge state for a [`MissionRecord`] (`UNVERIFIED`).
+pub const fn mission_waypoint_badge(mission: &MissionRecord) -> MissionActiveWaypointBadge {
+    let is_turn_in = matches!(mission.status, MissionStatus::TurnIn);
+    let (badge_text, color_hex) = if mission.tracked && is_turn_in {
+        ("* TURN IN", "#66FF00")
+    } else if mission.tracked {
+        ("* TRACKED", "#FFD100")
+    } else if is_turn_in {
+        ("TURN IN", "#66FF00")
+    } else if mission.plot {
+        ("STORY", "#6ED4FF")
+    } else {
+        ("OPTIONAL", "#A4E8F3")
+    };
+    MissionActiveWaypointBadge {
+        is_tracked: mission.tracked,
+        is_turn_in,
+        is_plot: mission.plot,
+        badge_text,
+        color_hex,
+    }
+}
+
 /// Computes the top row index of a scrolling window of `entries` rows keeping `selected` visible
 /// (`tools/hud_overlay/mission_log.js::windowTop`; `UNVERIFIED`).
 pub fn mission_window_top(
@@ -469,13 +1084,28 @@ pub fn mission_description_html(mission: &MissionRecord, bundle: &MissionLogBund
         MissionStatus::Failed | MissionStatus::Complete | MissionStatus::TurnIn
     ) {
         for obj in &mission.objectives {
+            let count = obj.count.max(1);
+            let progress = if obj.done { count } else { obj.progress.min(count) };
+            let is_done = obj.done || progress >= count;
+            let marker = if is_done { "[x]" } else { "[ ]" };
+            let element = MissionElementalTag::infer_from_text(&obj.text);
+
             if obj.optional {
                 out.push_str(&m.optional_objective_open);
             }
             out.push_str("    ");
+            out.push_str(marker);
+            out.push(' ');
+            if obj.optional {
+                out.push_str("(Optional) ");
+            }
+            if let Some(badge) = element.badge_label() {
+                out.push_str(&format!(
+                    "<font color=\"{}\">[{badge}]</font> ",
+                    element.color_hex()
+                ));
+            }
             out.push_str(&escape_flash_html(&obj.text));
-            let count = obj.count.max(1);
-            let progress = if obj.done { count } else { obj.progress.min(count) };
             if count > 1 {
                 out.push_str(&escape_flash_html(&s.colon_and_space));
                 out.push_str(&format!("{progress}/{count}\n"));
@@ -718,6 +1348,7 @@ struct MissionsSyncKey {
     view_hash: u64,
     selected_index: usize,
     scroll_seq: u64,
+    extra_detail_serial: u64,
 }
 
 fn hash_mission_view(view: &MissionLogTabView) -> u64 {
@@ -773,6 +1404,8 @@ pub struct Bl2MissionsDriver {
     last_scroll_total: i32,
     hovered_nav_tab: Option<usize>,
     hit_rects: Vec<MissionsHitRect>,
+    reward_items: BTreeMap<String, MissionRewardItemPreview>,
+    extra_detail_serial: u64,
     last_sync_key: Option<MissionsSyncKey>,
     settle_frames_remaining: u8,
     last_frames_stepped: u64,
@@ -799,6 +1432,8 @@ impl Bl2MissionsDriver {
             last_scroll_total: 0,
             hovered_nav_tab: Option::None,
             hit_rects: Vec::new(),
+            reward_items: BTreeMap::new(),
+            extra_detail_serial: 0,
             last_sync_key: None,
             settle_frames_remaining: 0,
             last_frames_stepped: 0,
@@ -849,6 +1484,36 @@ impl Bl2MissionsDriver {
     /// Currently hovered header navigation tab index (`0..5`), if any.
     pub const fn hovered_nav_tab(&self) -> Option<usize> {
         self.hovered_nav_tab
+    }
+
+    /// Attaches or clears an optional item reward preview for a mission title or id so
+    /// [`Self::render_details`] surfaces XP + Cash + Item rewards cleanly (`UNVERIFIED`).
+    pub fn set_mission_reward_item(
+        &mut self,
+        mission_key: impl Into<String>,
+        item: Option<MissionRewardItemPreview>,
+    ) {
+        let key = mission_key.into();
+        let changed = match item {
+            Some(preview) => self.reward_items.insert(key, preview).is_none_or(|_| true),
+            None => self.reward_items.remove(&key).is_some(),
+        };
+        if changed {
+            self.extra_detail_serial = self.extra_detail_serial.wrapping_add(1);
+        }
+    }
+
+    /// Builds the effective [`MissionRewardPreview`] (XP + Cash + optional attached Item) for `mission`.
+    pub fn reward_preview_for(&self, mission: &MissionRecord) -> MissionRewardPreview {
+        let mut preview = MissionRewardPreview::from_mission(mission);
+        if let Some(item) = self
+            .reward_items
+            .get(&mission.id)
+            .or_else(|| self.reward_items.get(&mission.name))
+        {
+            preview.item = Some(item.clone());
+        }
+        preview
     }
 
     /// Hit-tests `1280x720` stage coordinates `(stage_x, stage_y)` against live projected `getBounds`
@@ -924,6 +1589,7 @@ impl Bl2MissionsDriver {
             view_hash: hash_mission_view(tabs.mission_log()),
             selected_index: tabs.mission_selected_index(),
             scroll_seq,
+            extra_detail_serial: self.extra_detail_serial,
         };
 
         let state_changed = self.last_sync_key != Some(sync_key);
@@ -941,6 +1607,7 @@ impl Bl2MissionsDriver {
             let only_scroll = self.last_sync_key.is_some_and(|prev| {
                 prev.view_hash == sync_key.view_hash
                     && prev.selected_index == sync_key.selected_index
+                    && prev.extra_detail_serial == sync_key.extra_detail_serial
                     && prev.scroll_seq != sync_key.scroll_seq
             });
             if only_scroll && scroll_seq != self.last_scroll_seq {
@@ -1331,12 +1998,25 @@ impl Bl2MissionsDriver {
             &diff_html,
         )?;
 
-        self.set_bool(player, "missions.rewardPanel.reward_weap._visible", false)?;
+        let reward_preview = self.reward_preview_for(mission);
+        let has_item_reward = reward_preview.item.is_some();
+        self.set_bool(
+            player,
+            "missions.rewardPanel.reward_weap._visible",
+            has_item_reward,
+        )?;
 
-        let desc_html = format!(
-            "<font face=\"$WillowBody\">{}</font>",
-            mission_description_html(mission, &self.bundle)
-        );
+        let mut desc_body = mission_description_html(mission, &self.bundle);
+        if has_item_reward {
+            let item_html = reward_preview.format_flash_html(DEFAULT_MISSION_WRAP_CHARS);
+            if !item_html.is_empty() {
+                if !desc_body.is_empty() {
+                    desc_body.push_str("\n\n");
+                }
+                desc_body.push_str(&item_html);
+            }
+        }
+        let desc_html = format!("<font face=\"$WillowBody\">{desc_body}</font>");
         self.set_html_text(player, "missions.missionSummary.description", &desc_html)?;
         self.set_number(player, "missions.missionSummary.description.scroll", 1.0)?;
         let max_scroll = self.get_number(player, "missions.missionSummary.description.maxscroll")?;
@@ -2428,5 +3108,216 @@ mod tests {
             "expected 0 wgpu validation errors, got {:?}",
             *gpu_errors
         );
+    }
+
+    #[test]
+    fn multistage_elemental_checklist_waypoint_rewards_and_nan_safe_wrapping() {
+        let bundle = sample_bundle();
+
+        // 1. 4-stage elemental firing-range trial + optional bonus objective.
+        let firing_range_objectives = vec![
+            MissionObjectiveRecord {
+                text: "Test Fire weapon on target".to_string(),
+                progress: 1,
+                count: 1,
+                done: true,
+                optional: false,
+            },
+            MissionObjectiveRecord {
+                text: "Test Shock weapon on shielded target".to_string(),
+                progress: 1,
+                count: 1,
+                done: true,
+                optional: false,
+            },
+            MissionObjectiveRecord {
+                text: "Test Corrosive weapon on armored target".to_string(),
+                progress: 0,
+                count: 1,
+                done: false,
+                optional: false,
+            },
+            MissionObjectiveRecord {
+                text: "Apply Slag and finish target".to_string(),
+                progress: 0,
+                count: 1,
+                done: false,
+                optional: false,
+            },
+            MissionObjectiveRecord {
+                text: "Land 3 critical hits in a row".to_string(),
+                progress: 2,
+                count: 3,
+                done: false,
+                optional: true,
+            },
+        ];
+
+        let mut checklist = MissionStageChecklist::from_objectives(&firing_range_objectives);
+        checklist.stage_title = Some("Elemental Trials (4 Stages)".to_string());
+        assert_eq!(checklist.required_progress(), (2, 4));
+        assert_eq!(checklist.optional_progress(), (0, 1));
+        assert!(!checklist.all_required_done());
+        assert_eq!(checklist.items[0].element, MissionElementalTag::Incendiary);
+        assert_eq!(checklist.items[1].element, MissionElementalTag::Shock);
+        assert_eq!(checklist.items[2].element, MissionElementalTag::Corrosive);
+        assert_eq!(checklist.items[3].element, MissionElementalTag::Slag);
+        assert_eq!(checklist.items[0].marker_symbol(), "[x]");
+        assert_eq!(checklist.items[2].marker_symbol(), "[ ]");
+        assert!(checklist.items[0].format_plain().contains("[x] [FIRE]"));
+        assert!(checklist.items[4].format_plain().contains("(Optional)"));
+        assert!(checklist.items[4].format_plain().contains("2/3"));
+
+        let html = checklist.format_flash_html(&bundle, 36);
+        assert!(html.contains("[FIRE]"));
+        assert!(html.contains("[SHOCK]"));
+        assert!(html.contains("[CORROSIVE]"));
+        assert!(html.contains("[SLAG]"));
+        assert!(html.contains("(Optional)"));
+
+        // 2. MissionRecord description renders checked/unchecked + optional + elemental markers
+        //    and waypoint badge / active star indicator cleanly.
+        let trial_mission = MissionRecord {
+            id: "trial.range".to_string(),
+            source_index: 0,
+            name: "Elemental Range Practice".to_string(),
+            status: MissionStatus::Active,
+            plot: false,
+            summary: "Complete all four elemental tests at the range.".to_string(),
+            description: "Switch between fire, shock, corrosive, and slag weapons.".to_string(),
+            turn_in_description: None,
+            teaser: None,
+            turn_in: "Range Instructor".to_string(),
+            level: 8,
+            xp: 450,
+            credits: 175,
+            tracked: true,
+            has_sets: true,
+            objectives: firing_range_objectives,
+        };
+        let desc = mission_description_html(&trial_mission, &bundle);
+        assert!(desc.contains("[x] <font color=\"#FF6A1A\">[FIRE]</font>"));
+        assert!(desc.contains("[ ] <font color=\"#5CE62E\">[CORROSIVE]</font>"));
+        assert!(desc.contains("[ ] (Optional) Land 3 critical hits in a row: 2/3"));
+
+        let badge = mission_waypoint_badge(&trial_mission);
+        assert!(badge.is_tracked);
+        assert_eq!(badge.badge_text, "* TRACKED");
+        let rows = build_mission_rows(&[trial_mission.clone()], &bundle);
+        let row_html = mission_row_text_with_indicator(&rows[1], true, true, &bundle);
+        assert!(row_html.contains("* ") && row_html.contains("Elemental Range Practice"));
+
+        // 3. XP + Cash + Item reward preview formatting and driver integration.
+        let item_preview = MissionRewardItemPreview {
+            title: "Precision Sidearm".to_string(),
+            rarity_name: "Rare".to_string(),
+            rarity_color_hex: "#3399FF".to_string(),
+            item_type: "Pistol".to_string(),
+            level: 8,
+        };
+        let reward = MissionRewardPreview::from_mission(&trial_mission)
+            .with_eridium(4)
+            .with_item(item_preview.clone());
+        assert!(reward.has_any_reward());
+        assert_eq!(reward.format_xp(&bundle), "450 XP");
+        assert_eq!(reward.format_credits(), "$175");
+        let summary = reward.format_summary_line(96);
+        assert!(summary.contains("XP: 450") && summary.contains("Cash: $175") && summary.contains("Precision Sidearm"));
+        let reward_html = reward.format_flash_html(42);
+        assert!(reward_html.contains("450 XP") && reward_html.contains("$175") && reward_html.contains("#3399FF"));
+
+        // Driver displays item reward when attached via `set_mission_reward_item`.
+        let swf = build_synthetic_missions_status_menu_swf();
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new("UI_StatusMenu/RewardPreview.swf", swf))
+            .expect("load synthetic missions swf");
+        let mut driver = Bl2MissionsDriver::new(handle, sample_bundle());
+        driver.set_mission_reward_item("Synth Alpha", Some(item_preview));
+        let mut tabs = StatusMenuTabState::default();
+        tabs.set_active_tab(StatusMenuTab::MissionLog);
+        tabs.set_mission_log(MissionLogTabView {
+            active_mission_title: "Synth Alpha".to_string(),
+            active_mission_summary: "Inspect the testing range.".to_string(),
+            active_mission_level: 8,
+            active_mission_reward_xp: 450,
+            active_mission_reward_credits: 175,
+            objectives: vec![MissionObjectiveView {
+                label: "Test Shock rounds".to_string(),
+                completed: true,
+                optional: false,
+                progress: Some((1, 1)),
+            }],
+            tracked_missions: vec![MissionEntryView {
+                title: "Synth Alpha".to_string(),
+                level: 8,
+                completed: false,
+                tracked: true,
+            }],
+            player_level: 8,
+            xp_percent: 50,
+        });
+        for _ in 0..8 {
+            if driver.tick(&mut player, &tabs, 1.0 / 30.0).unwrap() {
+                break;
+            }
+        }
+        assert!(driver.is_booted());
+        assert_eq!(
+            player
+                .get_variable(handle, "missions.rewardPanel.reward_weap._visible")
+                .unwrap(),
+            AsValue::Bool(true)
+        );
+        let desc_pushed = match player
+            .get_variable(handle, "missions.missionSummary.description.htmlText")
+            .unwrap()
+        {
+            AsValue::String(s) => s,
+            other => panic!("expected description htmlText string, got {other:?}"),
+        };
+        assert!(desc_pushed.contains("Precision Sidearm"));
+        assert!(desc_pushed.contains("[SHOCK]"));
+
+        // 4. NaN / Inf / negative MissionTextBounds and word-safe wrapping / truncation.
+        let nan_bounds = MissionTextBounds {
+            panel_width_px: f32::NAN,
+            char_width_px: f32::INFINITY,
+            max_lines: 3,
+        };
+        assert_eq!(nan_bounds.max_chars_per_line(), DEFAULT_MISSION_WRAP_CHARS);
+        let neg_bounds = MissionTextBounds {
+            panel_width_px: -120.0,
+            char_width_px: 0.0,
+            max_lines: 2,
+        };
+        assert_eq!(neg_bounds.max_chars_per_line(), DEFAULT_MISSION_WRAP_CHARS);
+
+        // Word-safe truncation never clips a word in the middle when a space exists.
+        let trunc = truncate_mission_text_word_safe("Eliminate bandits guarding the ridge outpost", 24);
+        assert!(trunc.chars().count() <= 24);
+        assert_eq!(trunc, "Eliminate bandits...");
+        assert!(!trunc.contains("guard"));
+
+        // Wrapping keeps every line strictly within panel character budget, even for huge tokens.
+        let wrapped = wrap_mission_text_words(
+            "Reach the relay tower then Supercalifragilisticexpialidocious end",
+            18,
+        );
+        assert!(wrapped.iter().all(|l| l.chars().count() <= 18));
+        assert!(wrapped.iter().any(|l| l.ends_with("...")));
+
+        // Vertical clamping enforces `max_lines` and ellipsizes cleanly on a word boundary.
+        let clamped = wrap_and_clamp_mission_text(
+            "Step one clear the gate. Step two activate the beacon. Step three return to the hub for reward.",
+            MissionTextBounds {
+                panel_width_px: 216.0,
+                char_width_px: 9.0,
+                max_lines: 2,
+            },
+        );
+        assert_eq!(clamped.len(), 2);
+        assert!(clamped.iter().all(|l| l.chars().count() <= 24));
+        assert!(clamped[1].ends_with("..."));
     }
 }
