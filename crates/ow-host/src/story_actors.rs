@@ -1,7 +1,7 @@
-//! Owner: lane STORY-C2 (extended by Wave 2 lane S2-5). GPU-skinned 3D world character renderer
-//! (`StoryActorLayer`) for Borderlands 2's opening-campaign story NPCs, full Sanctuary town cast
-//! (named NPCs, Firing Range Target Dummy, ambient citizens, Resistance patrols), early-game
-//! enemies, and early-game bosses.
+//! Owner: lane STORY-C2 (extended by Wave 2 lane S2-5 and Wave A lane WA-8). GPU-skinned 3D world
+//! character renderer (`StoryActorLayer`) for Borderlands 2's opening-campaign story NPCs, full
+//! Sanctuary town cast (10 named NPCs, Firing Range Target Dummy, ambient citizens, Crimson Raider
+//! Resistance patrols), early-game enemies, and early-game bosses.
 //!
 //! AI-assisted (Antigravity / Gemini 4 Neon).
 //!
@@ -14,9 +14,12 @@
 //!
 //! **UNVERIFIED host presentation:** Stylized cel-ink / rim / specular parameters, fallback
 //! linear RGB tints when a diffuse texture is absent, per-instance emissive hit-flash /
-//! Phaselock lighting boost, instance/pool caps, map archetype lists, and clip fallback rules
-//! are clean-room host heuristics not verified in the running game.
+//! Phaselock lighting boost, instance/pool caps, map archetype lists, clip fallback rules,
+//! Sanctuary crowd roster/patrol spacing heuristics, 0.18 s pose cross-fading, Claptrap procedural
+//! wheel rotation, and height-attenuated Matinee ground contact shadows are clean-room host
+//! heuristics not verified in the running game.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 
@@ -28,7 +31,7 @@ use ow_assets::story_cast::{
 };
 use ow_assets::texture::{GpuTexture, read_texture};
 use ow_core::DetMap;
-use ow_core::num::{cos_f64, sin_f64};
+use ow_core::num::{acos_f64, atan2_f64, cos_f64, sin_f64, sqrt_f64};
 use ow_package::package::Package;
 use ow_package::props::NoArrayTypes;
 
@@ -36,8 +39,15 @@ use crate::anim::gpu::{
     MAX_BONES, MasterGunGpuParams, SkinnedMaterialInput, SkinnedMaterialSpec, SkinnedMesh,
     SkinnedSharedPipelines, bind_normals,
 };
-use crate::anim::pose::{Skeleton, Wrap};
+use crate::anim::math::{
+    Quat, affine as anim_affine, dot as quat_dot, mul as quat_mul, nlerp,
+    normalize as quat_normalize,
+};
+use crate::anim::pose::{Local, Pose, Skeleton, Wrap};
 use crate::anim::skin::skin_matrices;
+use crate::early_campaign::{
+    CookedAnchorPose, CookedSanctuaryAnchors, SANCTUARY_AMBIENT_PATROL_SPEED_UU_PER_SEC,
+};
 use crate::frame::{Affine, Mat4, ToEngine};
 use crate::render::Lighting;
 
@@ -292,6 +302,608 @@ const SANCTUARY_ARCHETYPES: &[StoryActorArchetype] = &[
     StoryActorArchetype::CitizenFemale,
     StoryActorArchetype::ResistanceFighter,
 ];
+
+/// Default maximum ambient crowd actors (Crimson Raider guards + Sanctuary citizens) synthesized
+/// from discovered patrol loops (**UNVERIFIED** host crowd budget; leaves generous headroom under
+/// [`MAX_STORY_ACTOR_INSTANCES`] after all 10 named NPCs + Target Dummy).
+pub const SANCTUARY_DEFAULT_MAX_AMBIENT_CROWD: usize = 24;
+
+/// Default maximum ambient crowd walkers assigned to a single Sanctuary patrol loop
+/// (**UNVERIFIED** host spacing policy).
+pub const SANCTUARY_MAX_WALKERS_PER_LOOP: usize = 3;
+
+/// Minimum loop perimeter per additional ambient walker in Unreal Units (**UNVERIFIED** host
+/// spacing heuristic so patrolling guards and citizens never bunch together).
+pub const SANCTUARY_PATROL_MIN_SPACING_UU: f32 = 350.0;
+
+/// Minimum horizontal separation (uu) enforced when placing newly synthesized ambient walkers so
+/// no two actors spawn on top of one another (**UNVERIFIED** host heuristic).
+const SANCTUARY_SPAWN_DEDUP_RADIUS_UU: f64 = 24.0;
+
+/// Descriptor for one canonical named Sanctuary hub NPC matched against dynamically discovered
+/// [`CookedSanctuaryAnchors`] (**UNVERIFIED** host roster; zero hardcoded world coordinates).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SanctuaryNamedNpcSpec {
+    /// Stable logical actor ID (e.g. `"marcus"`, `"claptrap"`, `"dr_zed"`, `"crazy_earl"`).
+    pub id: &'static str,
+    /// Skeletal archetype loaded by [`SANCTUARY_ARCHETYPES`].
+    pub archetype: StoryActorArchetype,
+    /// Default stationary animation role when not patrolling (`select_story_clip` falls back
+    /// cleanly to `Talk` / `Idle` when an archetype lacks a `Work` clip).
+    pub default_anim_role: StoryAnimRole,
+    /// Whether this NPC claims its nearest discovered Sanctuary patrol loop when available
+    /// (`true` for Claptrap; **UNVERIFIED** host patrol policy).
+    pub prefers_patrol_loop: bool,
+}
+
+/// Full 10-NPC named Sanctuary hub roster in deterministic canonical order, matching all 10 named
+/// anchor slots discovered by [`crate::early_campaign::discover_cooked_sanctuary_anchors_in_packages`]
+/// (**UNVERIFIED** host roster; zero hardcoded world coordinates).
+pub const SANCTUARY_NAMED_NPCS: &[SanctuaryNamedNpcSpec] = &[
+    SanctuaryNamedNpcSpec {
+        id: "marcus",
+        archetype: StoryActorArchetype::Marcus,
+        default_anim_role: StoryAnimRole::Idle,
+        prefers_patrol_loop: false,
+    },
+    SanctuaryNamedNpcSpec {
+        id: "claptrap",
+        archetype: StoryActorArchetype::Claptrap,
+        default_anim_role: StoryAnimRole::Idle,
+        prefers_patrol_loop: true,
+    },
+    SanctuaryNamedNpcSpec {
+        id: "scooter",
+        archetype: StoryActorArchetype::Scooter,
+        default_anim_role: StoryAnimRole::Work,
+        prefers_patrol_loop: false,
+    },
+    SanctuaryNamedNpcSpec {
+        id: "dr_zed",
+        archetype: StoryActorArchetype::DrZed,
+        default_anim_role: StoryAnimRole::Idle,
+        prefers_patrol_loop: false,
+    },
+    SanctuaryNamedNpcSpec {
+        id: "moxxi",
+        archetype: StoryActorArchetype::Moxxi,
+        default_anim_role: StoryAnimRole::Idle,
+        prefers_patrol_loop: false,
+    },
+    SanctuaryNamedNpcSpec {
+        id: "roland",
+        archetype: StoryActorArchetype::Roland,
+        default_anim_role: StoryAnimRole::Idle,
+        prefers_patrol_loop: false,
+    },
+    SanctuaryNamedNpcSpec {
+        id: "lilith",
+        archetype: StoryActorArchetype::Lilith,
+        default_anim_role: StoryAnimRole::Idle,
+        prefers_patrol_loop: false,
+    },
+    SanctuaryNamedNpcSpec {
+        id: "tannis",
+        archetype: StoryActorArchetype::Tannis,
+        default_anim_role: StoryAnimRole::Work,
+        prefers_patrol_loop: false,
+    },
+    SanctuaryNamedNpcSpec {
+        id: "crazy_earl",
+        archetype: StoryActorArchetype::CrazyEarl,
+        default_anim_role: StoryAnimRole::Idle,
+        prefers_patrol_loop: false,
+    },
+    SanctuaryNamedNpcSpec {
+        id: "sir_hammerlock",
+        archetype: StoryActorArchetype::SirHammerlock,
+        default_anim_role: StoryAnimRole::Idle,
+        prefers_patrol_loop: false,
+    },
+];
+
+/// Configuration tuning Sanctuary crowd synthesis from discovered [`CookedSanctuaryAnchors`]
+/// (**UNVERIFIED** host heuristics).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SanctuaryCrowdConfig {
+    /// Maximum ambient walkers (`ResistanceFighter`, `CitizenMale`, `CitizenFemale`) generated
+    /// across discovered patrol loops.
+    pub max_ambient_crowd: usize,
+    /// Maximum ambient walkers placed onto any single patrol loop.
+    pub max_walkers_per_loop: usize,
+    /// Minimum loop perimeter (uu) required per additional walker on the same loop.
+    pub min_walker_spacing_uu: f32,
+    /// Patrol locomotion speed in uu/s (defaults to [`SANCTUARY_AMBIENT_PATROL_SPEED_UU_PER_SEC`]).
+    pub patrol_speed_uu_per_sec: f64,
+    /// Whether to include the Firing Range [`StoryActorArchetype::TargetDummy`] when
+    /// `anchors.firing_range_anchor` is present.
+    pub include_target_dummy: bool,
+}
+
+impl Default for SanctuaryCrowdConfig {
+    fn default() -> Self {
+        Self {
+            max_ambient_crowd: SANCTUARY_DEFAULT_MAX_AMBIENT_CROWD,
+            max_walkers_per_loop: SANCTUARY_MAX_WALKERS_PER_LOOP,
+            min_walker_spacing_uu: SANCTUARY_PATROL_MIN_SPACING_UU,
+            patrol_speed_uu_per_sec: SANCTUARY_AMBIENT_PATROL_SPEED_UU_PER_SEC,
+            include_target_dummy: true,
+        }
+    }
+}
+
+/// Ready-to-spawn story actor entry synthesized exclusively from dynamically discovered cooked
+/// anchors and patrol loops (zero hardcoded world coordinates; **UNVERIFIED** host roster).
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoryActorSpawn {
+    /// Stable unique logical actor ID (e.g. `"marcus"`, `"sanctuary_guard_0"`, `"sanctuary_citizen_m_0"`).
+    pub id: String,
+    /// Skeletal archetype rendered via [`StoryActorLayer`].
+    pub archetype: StoryActorArchetype,
+    /// Initial world-space foot contact point `[x, y, z]` in UE3 uu.
+    pub feet_pos_uu: [f32; 3],
+    /// Initial world-space facing yaw in radians (UE3 `+X` forward, CCW around `+Z`).
+    pub yaw_rad: f32,
+    /// Initial animation role (`Idle`/`Work` for stationary NPCs, `Move` for patrolling actors).
+    pub anim_role: StoryAnimRole,
+    /// Deterministic initial animation phase offset (seconds) so crowds do not animate in lockstep
+    /// (**UNVERIFIED** host polish).
+    pub anim_phase_offset_sec: f32,
+    /// Ordered closed patrol waypoint loop in UE3 uu (empty for stationary NPCs; `>= 2` finite
+    /// waypoints for patrolling Claptrap, Crimson Raider guards, and Sanctuary citizens).
+    pub patrol_waypoints_uu: Vec<[f32; 3]>,
+    /// Patrol locomotion speed in uu/s (`0.0` for stationary NPCs; **UNVERIFIED**).
+    pub patrol_speed_uu_per_sec: f64,
+}
+
+impl StoryActorSpawn {
+    /// Returns `true` when this spawn carries a valid patrolling loop (`>= 2` waypoints and
+    /// positive finite speed).
+    pub fn is_patrolling(&self) -> bool {
+        self.patrol_waypoints_uu.len() >= 2
+            && self.patrol_speed_uu_per_sec.is_finite()
+            && self.patrol_speed_uu_per_sec > 0.0
+    }
+
+    /// Evaluates `(feet_pos_uu, yaw_rad, anim_role)` at `elapsed_sec` along `patrol_waypoints_uu`
+    /// when patrolling, or returns the stationary anchor pose otherwise (**UNVERIFIED** host
+    /// locomotion).
+    pub fn evaluate_at(&self, elapsed_sec: f32) -> ([f32; 3], f32, StoryAnimRole) {
+        let t = if elapsed_sec.is_finite() && elapsed_sec > 0.0 { f64::from(elapsed_sec) } else { 0.0 };
+        if !self.is_patrolling() || t == 0.0 {
+            return (self.feet_pos_uu, self.yaw_rad, self.anim_role);
+        }
+        let Some((pos, yaw)) =
+            sample_patrol_loop_at(&self.patrol_waypoints_uu, self.patrol_speed_uu_per_sec, t, self.yaw_rad)
+        else {
+            return (self.feet_pos_uu, self.yaw_rad, self.anim_role);
+        };
+        (pos, yaw, StoryAnimRole::Move)
+    }
+
+    /// Converts this spawn descriptor into a ready-to-render [`StoryActorDrawInstance`] at
+    /// `elapsed_sec` (applying `anim_phase_offset_sec` cleanly; **UNVERIFIED** host presentation).
+    pub fn to_draw_instance(&self, elapsed_sec: f32) -> StoryActorDrawInstance {
+        let (feet_pos_uu, yaw_rad, anim_role) = self.evaluate_at(elapsed_sec);
+        let safe_t = sanitize_nonneg_sec(elapsed_sec);
+        let phase = sanitize_nonneg_sec(self.anim_phase_offset_sec);
+        let mut inst = StoryActorDrawInstance::new(self.id.clone(), self.archetype, feet_pos_uu, yaw_rad);
+        inst.anim_role = anim_role;
+        inst.anim_time_sec = safe_t + phase;
+        inst
+    }
+}
+
+/// Returns the sanitized cooked anchor pose for `archetype` inside `anchors`, if discovered.
+pub fn sanctuary_anchor_for_archetype(
+    anchors: &CookedSanctuaryAnchors,
+    archetype: StoryActorArchetype,
+) -> Option<CookedAnchorPose> {
+    let raw = match archetype {
+        StoryActorArchetype::Marcus => anchors.marcus,
+        StoryActorArchetype::Claptrap => anchors.claptrap,
+        StoryActorArchetype::Scooter => anchors.scooter,
+        StoryActorArchetype::DrZed => anchors.zed,
+        StoryActorArchetype::Moxxi => anchors.moxxi,
+        StoryActorArchetype::Roland => anchors.roland,
+        StoryActorArchetype::Lilith => anchors.lilith,
+        StoryActorArchetype::Tannis => anchors.tannis,
+        StoryActorArchetype::CrazyEarl => anchors.crazy_earl,
+        StoryActorArchetype::SirHammerlock => anchors.hammerlock,
+        StoryActorArchetype::TargetDummy => anchors.firing_range_anchor,
+        _ => None,
+    };
+    raw.and_then(CookedAnchorPose::sanitized)
+}
+
+fn dist_3d_f64(a: [f32; 3], b: [f32; 3]) -> f64 {
+    let dx = f64::from(b[0]) - f64::from(a[0]);
+    let dy = f64::from(b[1]) - f64::from(a[1]);
+    let dz = f64::from(b[2]) - f64::from(a[2]);
+    sqrt_f64(dx * dx + dy * dy + dz * dz)
+}
+
+fn dist_xy_f64(a: [f32; 2], b: [f32; 2]) -> f64 {
+    let dx = f64::from(b[0]) - f64::from(a[0]);
+    let dy = f64::from(b[1]) - f64::from(a[1]);
+    sqrt_f64(dx * dx + dy * dy)
+}
+
+fn heading_yaw_rad(from: [f32; 3], to: [f32; 3], fallback_yaw: f32) -> f32 {
+    let dx = f64::from(to[0]) - f64::from(from[0]);
+    let dy = f64::from(to[1]) - f64::from(from[1]);
+    if dx.is_finite() && dy.is_finite() && (dx * dx + dy * dy) > 1e-6 {
+        atan2_f64(dy, dx) as f32
+    } else if fallback_yaw.is_finite() { fallback_yaw } else { 0.0 }
+}
+
+fn sanitize_patrol_loop(raw: &[[f32; 3]]) -> Option<(Vec<[f32; 3]>, f64)> {
+    let mut pts: Vec<[f32; 3]> = Vec::with_capacity(raw.len());
+    for &p in raw {
+        if !p.iter().all(|c| c.is_finite()) {
+            continue;
+        }
+        if let Some(&prev) = pts.last()
+            && dist_3d_f64(prev, p) < 1.0
+        {
+            continue;
+        }
+        pts.push(p);
+    }
+    while pts.len() >= 2 && dist_3d_f64(pts[0], *pts.last().unwrap()) < 1.0 {
+        pts.pop();
+    }
+    if pts.len() < 2 {
+        return None;
+    }
+    let mut perimeter = 0.0f64;
+    let n = pts.len();
+    for i in 0..n {
+        let d = dist_3d_f64(pts[i], pts[(i + 1) % n]);
+        if !d.is_finite() {
+            return None;
+        }
+        perimeter += d;
+    }
+    (perimeter.is_finite() && perimeter > 1.0).then_some((pts, perimeter))
+}
+
+fn sample_patrol_loop_at(
+    pts: &[[f32; 3]],
+    speed_uu_per_sec: f64,
+    elapsed_sec: f64,
+    fallback_yaw: f32,
+) -> Option<([f32; 3], f32)> {
+    let n = pts.len();
+    if n < 2 || !(speed_uu_per_sec.is_finite() && speed_uu_per_sec > 0.0) {
+        return None;
+    }
+    let mut total_len = 0.0f64;
+    for i in 0..n {
+        let d = dist_3d_f64(pts[i], pts[(i + 1) % n]);
+        if !d.is_finite() {
+            return None;
+        }
+        total_len += d;
+    }
+    if total_len <= 1e-4 {
+        return None;
+    }
+    let mut rem = (elapsed_sec * speed_uu_per_sec).rem_euclid(total_len);
+    for i in 0..n {
+        let a = pts[i];
+        let b = pts[(i + 1) % n];
+        let seg = dist_3d_f64(a, b);
+        if seg <= 1e-6 {
+            continue;
+        }
+        if rem <= seg || i + 1 == n {
+            let u = (rem / seg).clamp(0.0, 1.0);
+            let pos = [
+                (f64::from(a[0]) + (f64::from(b[0]) - f64::from(a[0])) * u) as f32,
+                (f64::from(a[1]) + (f64::from(b[1]) - f64::from(a[1])) * u) as f32,
+                (f64::from(a[2]) + (f64::from(b[2]) - f64::from(a[2])) * u) as f32,
+            ];
+            let yaw = heading_yaw_rad(a, b, fallback_yaw);
+            return Some((pos, yaw));
+        }
+        rem -= seg;
+    }
+    Some((pts[0], heading_yaw_rad(pts[0], pts[1], fallback_yaw)))
+}
+
+fn rotate_patrol_loop_to_fraction(pts: &[[f32; 3]], perimeter: f64, fraction: f64) -> Vec<[f32; 3]> {
+    let n = pts.len();
+    if n < 2 || !perimeter.is_finite() || perimeter <= 1e-4 {
+        return pts.to_vec();
+    }
+    let frac = fraction.rem_euclid(1.0);
+    if frac <= 1e-6 {
+        return pts.to_vec();
+    }
+    let mut rem = frac * perimeter;
+    for i in 0..n {
+        let next = (i + 1) % n;
+        let a = pts[i];
+        let b = pts[next];
+        let seg = dist_3d_f64(a, b);
+        if seg <= 1e-6 {
+            continue;
+        }
+        if rem <= seg || i + 1 == n {
+            let u = (rem / seg).clamp(0.0, 1.0);
+            if u < 1e-3 {
+                let mut out = Vec::with_capacity(n);
+                for k in 0..n {
+                    out.push(pts[(i + k) % n]);
+                }
+                return out;
+            }
+            if u > 1.0 - 1e-3 {
+                let mut out = Vec::with_capacity(n);
+                for k in 0..n {
+                    out.push(pts[(next + k) % n]);
+                }
+                return out;
+            }
+            let start = [
+                (f64::from(a[0]) + (f64::from(b[0]) - f64::from(a[0])) * u) as f32,
+                (f64::from(a[1]) + (f64::from(b[1]) - f64::from(a[1])) * u) as f32,
+                (f64::from(a[2]) + (f64::from(b[2]) - f64::from(a[2])) * u) as f32,
+            ];
+            let mut out = Vec::with_capacity(n + 1);
+            out.push(start);
+            for k in 0..n {
+                out.push(pts[(next + k) % n]);
+            }
+            return out;
+        }
+        rem -= seg;
+    }
+    pts.to_vec()
+}
+
+/// Converts dynamically discovered [`CookedSanctuaryAnchors`] (all 10 named Sanctuary NPCs,
+/// optional Firing Range Target Dummy, and `WillowAIMoveNode` patrol loops) into deterministic,
+/// deduplicated [`StoryActorSpawn`] entries using default [`SanctuaryCrowdConfig`] (**UNVERIFIED**
+/// host roster; zero hardcoded world coordinates).
+///
+/// If `anchors` is empty, returns an empty `Vec` without inventing coordinates.
+pub fn build_sanctuary_crowd_spawns(anchors: &CookedSanctuaryAnchors) -> Vec<StoryActorSpawn> {
+    build_sanctuary_crowd_spawns_with_config(anchors, SanctuaryCrowdConfig::default())
+}
+
+/// Configurable variant of [`build_sanctuary_crowd_spawns`] controlling ambient crowd caps,
+/// per-loop spacing, patrol speed, and whether to include the Firing Range Target Dummy
+/// (**UNVERIFIED** host roster; zero hardcoded world coordinates).
+pub fn build_sanctuary_crowd_spawns_with_config(
+    anchors: &CookedSanctuaryAnchors,
+    config: SanctuaryCrowdConfig,
+) -> Vec<StoryActorSpawn> {
+    let sanitized = anchors.clone().sanitized();
+    let patrol_speed = if config.patrol_speed_uu_per_sec.is_finite()
+        && config.patrol_speed_uu_per_sec > 0.0
+    {
+        config.patrol_speed_uu_per_sec
+    } else {
+        SANCTUARY_AMBIENT_PATROL_SPEED_UU_PER_SEC
+    };
+    let min_spacing = if config.min_walker_spacing_uu.is_finite() && config.min_walker_spacing_uu > 0.0
+    {
+        f64::from(config.min_walker_spacing_uu)
+    } else {
+        f64::from(SANCTUARY_PATROL_MIN_SPACING_UU)
+    };
+
+    let clean_loops: Vec<(Vec<[f32; 3]>, f64)> = sanitized
+        .patrol_loops
+        .iter()
+        .filter_map(|pts| sanitize_patrol_loop(pts))
+        .collect();
+
+    let mut spawns: Vec<StoryActorSpawn> = Vec::new();
+    let mut seen_ids: BTreeSet<String> = BTreeSet::new();
+    let mut occupied_xy: Vec<[f32; 2]> = Vec::new();
+    let mut claptrap_claimed_loop: Option<usize> = None;
+
+    // 1. Named Sanctuary NPCs (up to all 10 anchored NPCs in canonical deterministic order).
+    for (spec_idx, spec) in SANCTUARY_NAMED_NPCS.iter().enumerate() {
+        let Some(pose) = sanctuary_anchor_for_archetype(&sanitized, spec.archetype) else {
+            continue;
+        };
+        if !seen_ids.insert(spec.id.to_owned()) {
+            continue;
+        }
+        let mut patrol_waypoints_uu = Vec::new();
+        let mut actor_patrol_speed = 0.0;
+        let mut anim_role = spec.default_anim_role;
+        let mut yaw_rad = pose.yaw_rad;
+
+        if spec.prefers_patrol_loop && !clean_loops.is_empty() {
+            // Deterministically claim the patrol loop with the waypoint nearest this NPC's anchor.
+            let mut best: Option<(f64, usize, usize)> = None;
+            for (loop_idx, (pts, _)) in clean_loops.iter().enumerate() {
+                for (wp_idx, &wp) in pts.iter().enumerate() {
+                    let d = dist_xy_f64([pose.location_uu[0], pose.location_uu[1]], [wp[0], wp[1]]);
+                    if d.is_finite()
+                        && best.is_none_or(|(best_d, best_l, best_w)| {
+                            d < best_d - 1e-6
+                                || ((d - best_d).abs() <= 1e-6 && (loop_idx, wp_idx) < (best_l, best_w))
+                        })
+                    {
+                        best = Some((d, loop_idx, wp_idx));
+                    }
+                }
+            }
+            if let Some((_, loop_idx, wp_idx)) = best {
+                let (pts, _) = &clean_loops[loop_idx];
+                let n = pts.len();
+                let mut rotated = Vec::with_capacity(n);
+                for k in 0..n {
+                    rotated.push(pts[(wp_idx + k) % n]);
+                }
+                yaw_rad = if dist_xy_f64(
+                    [pose.location_uu[0], pose.location_uu[1]],
+                    [rotated[0][0], rotated[0][1]],
+                ) > 1.0
+                {
+                    heading_yaw_rad(pose.location_uu, rotated[0], pose.yaw_rad)
+                } else {
+                    heading_yaw_rad(rotated[0], rotated[1], pose.yaw_rad)
+                };
+                patrol_waypoints_uu = rotated;
+                actor_patrol_speed = patrol_speed;
+                anim_role = StoryAnimRole::Move;
+                claptrap_claimed_loop = Some(loop_idx);
+            }
+        }
+
+        occupied_xy.push([pose.location_uu[0], pose.location_uu[1]]);
+        spawns.push(StoryActorSpawn {
+            id: spec.id.to_owned(),
+            archetype: spec.archetype,
+            feet_pos_uu: pose.location_uu,
+            yaw_rad,
+            anim_role,
+            anim_phase_offset_sec: (spec_idx as f32) * 0.37,
+            patrol_waypoints_uu,
+            patrol_speed_uu_per_sec: actor_patrol_speed,
+        });
+    }
+
+    // 2. Optional Firing Range Target Dummy (`WillowWaypoint_9`).
+    if config.include_target_dummy
+        && let Some(pose) = sanctuary_anchor_for_archetype(&sanitized, StoryActorArchetype::TargetDummy)
+        && seen_ids.insert("target_dummy".to_owned())
+    {
+        occupied_xy.push([pose.location_uu[0], pose.location_uu[1]]);
+        spawns.push(StoryActorSpawn {
+            id: "target_dummy".to_owned(),
+            archetype: StoryActorArchetype::TargetDummy,
+            feet_pos_uu: pose.location_uu,
+            yaw_rad: pose.yaw_rad,
+            anim_role: StoryAnimRole::Idle,
+            anim_phase_offset_sec: 0.0,
+            patrol_waypoints_uu: Vec::new(),
+            patrol_speed_uu_per_sec: 0.0,
+        });
+    }
+
+    // 3. Ambient Sanctuary Crowd (Crimson Raider guards + male/female citizens) distributed
+    //    deterministically across discovered `WillowAIMoveNode` patrol loops.
+    const AMBIENT_CYCLE: [StoryActorArchetype; 3] = [
+        StoryActorArchetype::ResistanceFighter,
+        StoryActorArchetype::CitizenMale,
+        StoryActorArchetype::CitizenFemale,
+    ];
+    let max_ambient = config
+        .max_ambient_crowd
+        .min(MAX_STORY_ACTOR_INSTANCES.saturating_sub(spawns.len()));
+    let max_per_loop = config.max_walkers_per_loop;
+
+    if max_ambient > 0 && max_per_loop > 0 && !clean_loops.is_empty() {
+        let mut loop_ambient_caps: Vec<usize> = Vec::with_capacity(clean_loops.len());
+        for (loop_idx, (_, perim)) in clean_loops.iter().enumerate() {
+            let reserved = usize::from(claptrap_claimed_loop == Some(loop_idx));
+            let mut total_slots = 1usize;
+            while total_slots < max_per_loop.saturating_add(reserved)
+                && ((total_slots + 1) as f64) * min_spacing <= *perim
+            {
+                total_slots += 1;
+            }
+            let ambient_cap = total_slots
+                .saturating_sub(reserved)
+                .max(1)
+                .min(max_per_loop);
+            loop_ambient_caps.push(ambient_cap);
+        }
+
+        let mut ambient_spawned = 0usize;
+        let mut guard_count = 0usize;
+        let mut citizen_m_count = 0usize;
+        let mut citizen_f_count = 0usize;
+
+        'waves: for wave in 0..max_per_loop {
+            for (loop_idx, (pts, perim)) in clean_loops.iter().enumerate() {
+                if ambient_spawned >= max_ambient || spawns.len() >= MAX_STORY_ACTOR_INSTANCES {
+                    break 'waves;
+                }
+                let ambient_cap = loop_ambient_caps[loop_idx];
+                if wave >= ambient_cap {
+                    continue;
+                }
+                let reserved = usize::from(claptrap_claimed_loop == Some(loop_idx));
+                let total_slots = ambient_cap + reserved;
+                let slot_idx = wave + reserved;
+                let frac = (slot_idx as f64) / (total_slots as f64);
+                let rotated = rotate_patrol_loop_to_fraction(pts, *perim, frac);
+                if rotated.len() < 2 {
+                    continue;
+                }
+                let start_pos = rotated[0];
+                let start_xy = [start_pos[0], start_pos[1]];
+                if occupied_xy
+                    .iter()
+                    .any(|&other| dist_xy_f64(other, start_xy) < SANCTUARY_SPAWN_DEDUP_RADIUS_UU)
+                {
+                    continue;
+                }
+
+                let archetype = AMBIENT_CYCLE[ambient_spawned % AMBIENT_CYCLE.len()];
+                let id = match archetype {
+                    StoryActorArchetype::ResistanceFighter => {
+                        let id = format!("sanctuary_guard_{guard_count}");
+                        guard_count += 1;
+                        id
+                    }
+                    StoryActorArchetype::CitizenMale => {
+                        let id = format!("sanctuary_citizen_m_{citizen_m_count}");
+                        citizen_m_count += 1;
+                        id
+                    }
+                    _ => {
+                        let id = format!("sanctuary_citizen_f_{citizen_f_count}");
+                        citizen_f_count += 1;
+                        id
+                    }
+                };
+                if !seen_ids.insert(id.clone()) {
+                    continue;
+                }
+
+                let yaw_rad = heading_yaw_rad(rotated[0], rotated[1], 0.0);
+                occupied_xy.push(start_xy);
+                spawns.push(StoryActorSpawn {
+                    id,
+                    archetype,
+                    feet_pos_uu: start_pos,
+                    yaw_rad,
+                    anim_role: StoryAnimRole::Move,
+                    anim_phase_offset_sec: (spawns.len() as f32) * 0.43,
+                    patrol_waypoints_uu: rotated,
+                    patrol_speed_uu_per_sec: patrol_speed,
+                });
+                ambient_spawned += 1;
+            }
+        }
+    }
+
+    spawns
+}
+
+/// Evaluates the full Sanctuary hub roster (all anchored named NPCs, optional Firing Range Target
+/// Dummy, and patrolling Crimson Raider guards & citizens) directly into ready-to-render
+/// [`StoryActorDrawInstance`]s at `elapsed_sec` (**UNVERIFIED** host roster; zero hardcoded world
+/// coordinates).
+pub fn spawn_sanctuary_hub_actors(
+    anchors: &CookedSanctuaryAnchors,
+    elapsed_sec: f32,
+) -> Vec<StoryActorDrawInstance> {
+    build_sanctuary_crowd_spawns(anchors)
+        .iter()
+        .map(|spawn| spawn.to_draw_instance(elapsed_sec))
+        .collect()
+}
 
 /// Per-frame draw descriptor for one world-space story NPC, early-game enemy, or boss instance.
 #[derive(Debug, Clone, PartialEq)]
@@ -952,6 +1564,336 @@ pub fn creature_colors_to_master_gun_params(
     }
 }
 
+/// Duration (seconds) of smooth bone-space animation cross-fading between gameplay clip roles
+/// (e.g. `Idle` -> `Move`, `Move` -> `Talk`, `Idle` -> `Attack`, `IntroDig` -> `Idle`;
+/// **UNVERIFIED** host polish).
+pub const CROSSFADE_DURATION_SEC: f32 = 0.18;
+
+/// Single-frame 3D displacement threshold (uu) above which an actor is treated as having
+/// teleported, skipping animation cross-fading and wheel-spin accumulation (**UNVERIFIED** host
+/// heuristic).
+pub const CROSSFADE_TELEPORT_DIST_UU: f32 = 250.0;
+
+/// Nominal wheel radius (uu) used to convert Claptrap's horizontal ground travel into procedural
+/// wheel roll angle (`d_angle = dist_uu / (CLAPTRAP_WHEEL_RADIUS_UU * scale)`; **UNVERIFIED**
+/// host calibration).
+pub const CLAPTRAP_WHEEL_RADIUS_UU: f32 = 14.0;
+
+/// Minimum horizontal speed (uu/s) before Claptrap's procedural wheel rotation accumulates
+/// (**UNVERIFIED** host calibration).
+pub const CLAPTRAP_WHEEL_MIN_SPEED_UU_PER_SEC: f32 = 5.0;
+
+/// Returns `true` for explicit cinematic/title-card roles that must cut directly to their target
+/// pose without blending from the preceding gameplay clip (**UNVERIFIED** host rule).
+pub const fn is_cinematic_cut_role(role: StoryAnimRole) -> bool {
+    matches!(
+        role,
+        StoryAnimRole::EyeRip | StoryAnimRole::EyeRipVictim | StoryAnimRole::TitleCard
+    )
+}
+
+/// Shortest-hemisphere spherical linear interpolation (falling back to normalized lerp when two
+/// quaternions are nearly collinear) in `f64`, routing all roots and trigonometry through
+/// [`ow_core::num`] (**UNVERIFIED** host cross-fade helper).
+pub fn slerp_quat_shortest(a: Quat, b: Quat, alpha: f64) -> Option<Quat> {
+    if !alpha.is_finite() {
+        return None;
+    }
+    let qa = quat_normalize(a)?;
+    let mut qb = quat_normalize(b)?;
+    let mut d = quat_dot(qa, qb);
+    if !d.is_finite() {
+        return None;
+    }
+    if d < 0.0 {
+        qb = qb.map(|c| -c);
+        d = -d;
+    }
+    let t = alpha.clamp(0.0, 1.0);
+    if t <= 0.0 {
+        return Some(qa);
+    }
+    if t >= 1.0 {
+        return Some(qb);
+    }
+    if d > 0.9995 {
+        return nlerp(qa, qb, t);
+    }
+    let theta = acos_f64(d.clamp(0.0, 1.0));
+    let sin_theta = sin_f64(theta);
+    if !sin_theta.is_finite() || sin_theta.abs() <= 1e-8 {
+        return nlerp(qa, qb, t);
+    }
+    let w0 = sin_f64((1.0 - t) * theta) / sin_theta;
+    let w1 = sin_f64(t * theta) / sin_theta;
+    quat_normalize([
+        qa[0] * w0 + qb[0] * w1,
+        qa[1] * w0 + qb[1] * w1,
+        qa[2] * w0 + qb[2] * w1,
+        qa[3] * w0 + qb[3] * w1,
+    ])
+}
+
+/// Blends two same-length bone-local poses (`from` -> `to`) by `alpha in 0.0..=1.0` using linear
+/// translation interpolation and shortest-hemisphere quaternion SLERP ([`slerp_quat_shortest`];
+/// **UNVERIFIED** host cross-fade helper).
+pub fn blend_pose_locals(from: &[Local], to: &[Local], alpha: f64) -> Vec<Local> {
+    if from.len() != to.len() || !alpha.is_finite() || alpha >= 1.0 {
+        return to.to_vec();
+    }
+    if alpha <= 0.0 {
+        return from.to_vec();
+    }
+    let t = alpha.clamp(0.0, 1.0);
+    let one_minus_t = 1.0 - t;
+    from.iter()
+        .zip(to.iter())
+        .map(|(a, b)| {
+            let rotation = slerp_quat_shortest(a.rotation, b.rotation, t).unwrap_or(b.rotation);
+            let translation = [
+                a.translation[0] * one_minus_t + b.translation[0] * t,
+                a.translation[1] * one_minus_t + b.translation[1] * t,
+                a.translation[2] * one_minus_t + b.translation[2] * t,
+            ];
+            Local {
+                rotation,
+                translation,
+            }
+        })
+        .collect()
+}
+
+/// Locates Claptrap's spinning wheel/tire bone inside `skeleton` by ASCII case-insensitive name
+/// (`*wheel*` / `*tire*` / `*tyre*`), explicitly excluding structural chassis pivots such as
+/// `Bone_WheelFulcrum` / `*mount*` / `*fork*` / `*strut*` so spinning the wheel never flips his
+/// body (**UNVERIFIED** host heuristic).
+pub fn locate_claptrap_wheel_bone(skeleton: &Skeleton) -> Option<usize> {
+    let n = skeleton.bone_count();
+    if n == 0 {
+        return None;
+    }
+    let mut has_child = vec![false; n];
+    for parent in &skeleton.parents {
+        if let Some(p) = *parent
+            && p < n
+        {
+            has_child[p] = true;
+        }
+    }
+    let mut best: Option<(u8, bool, usize, usize)> = None;
+    for (idx, name) in skeleton.names.iter().enumerate() {
+        let lower = name.to_ascii_lowercase();
+        let is_wheel_name =
+            lower.contains("wheel") || lower.contains("tire") || lower.contains("tyre");
+        if !is_wheel_name {
+            continue;
+        }
+        // Never spin structural suspension/fulcrum/steering pivots that carry the chassis or axle.
+        if lower.contains("fulcrum")
+            || lower.contains("yaw")
+            || lower.contains("steer")
+            || lower.contains("mount")
+            || lower.contains("fork")
+            || lower.contains("strut")
+            || lower.contains("suspension")
+            || lower.contains("fender")
+        {
+            continue;
+        }
+        let is_leaf = !has_child[idx];
+        let exact = matches!(
+            lower.as_str(),
+            "bone_wheel" | "wheel" | "tire" | "bone_tire" | "wheel_bone" | "tire_bone"
+        );
+        let tier: u8 = if exact { 0 } else if is_leaf { 1 } else { 2 };
+        let mut depth = 0usize;
+        let mut cur = skeleton.parents[idx];
+        let mut guard = 0usize;
+        while let Some(p) = cur {
+            depth += 1;
+            guard += 1;
+            if guard > n {
+                break;
+            }
+            cur = skeleton.parents.get(p).copied().flatten();
+        }
+        let better = match best {
+            None => true,
+            Some((best_tier, best_leaf, best_depth, best_idx)) => {
+                (tier, !is_leaf, std::cmp::Reverse(depth), idx)
+                    < (best_tier, !best_leaf, std::cmp::Reverse(best_depth), best_idx)
+            }
+        };
+        if better {
+            best = Some((tier, is_leaf, depth, idx));
+        }
+    }
+    best.map(|(_, _, _, idx)| idx)
+}
+
+/// Computes the signed procedural wheel roll increment (radians) for a horizontal displacement
+/// from `prev_xy_uu` to `curr_xy_uu` over `dt_sec`, returning `0.0` when stationary
+/// (`horizontal_speed <= CLAPTRAP_WHEEL_MIN_SPEED_UU_PER_SEC`), teleported, or given non-finite /
+/// non-positive inputs (**UNVERIFIED** host calibration).
+pub fn claptrap_wheel_delta_angle_rad(
+    prev_xy_uu: [f32; 2],
+    curr_xy_uu: [f32; 2],
+    yaw_rad: f32,
+    scale: f32,
+    dt_sec: f32,
+) -> f64 {
+    if !prev_xy_uu.iter().all(|c| c.is_finite())
+        || !curr_xy_uu.iter().all(|c| c.is_finite())
+        || !yaw_rad.is_finite()
+        || !(scale.is_finite() && scale > 0.0)
+        || !(dt_sec.is_finite() && dt_sec > 0.0)
+    {
+        return 0.0;
+    }
+    let dx = f64::from(curr_xy_uu[0]) - f64::from(prev_xy_uu[0]);
+    let dy = f64::from(curr_xy_uu[1]) - f64::from(prev_xy_uu[1]);
+    let dist_xy = sqrt_f64(dx * dx + dy * dy);
+    if !dist_xy.is_finite() || dist_xy <= 1e-6 || dist_xy > f64::from(CROSSFADE_TELEPORT_DIST_UU) {
+        return 0.0;
+    }
+    let speed = dist_xy / f64::from(dt_sec);
+    if !speed.is_finite() || speed <= f64::from(CLAPTRAP_WHEEL_MIN_SPEED_UU_PER_SEC) {
+        return 0.0;
+    }
+    let radius = f64::from(CLAPTRAP_WHEEL_RADIUS_UU) * f64::from(scale);
+    if !radius.is_finite() || radius <= 1e-3 {
+        return 0.0;
+    }
+    let yaw = f64::from(yaw_rad);
+    let fwd_dot = dx * cos_f64(yaw) + dy * sin_f64(yaw);
+    let sign = if fwd_dot < -1e-4 { -1.0 } else { 1.0 };
+    let delta = sign * (dist_xy / radius);
+    if delta.is_finite() { delta } else { 0.0 }
+}
+
+/// Applies a procedural roll rotation `angle_rad` around model-space `+Y` (actor right / wheel
+/// axle, rolling forward along `+X`) onto `locals[wheel_bone_idx]`, accounting for arbitrary
+/// parent bone axis conversions such as Claptrap's `Bone_ROOT` / `Bone_WheelFulcrum`
+/// (**UNVERIFIED** host polish).
+pub fn apply_wheel_spin_to_pose(
+    skeleton: &Skeleton,
+    wheel_bone_idx: usize,
+    locals: &mut [Local],
+    angle_rad: f64,
+) -> bool {
+    let n = skeleton.bone_count();
+    if wheel_bone_idx >= n
+        || locals.len() != n
+        || !angle_rad.is_finite()
+        || angle_rad.abs() <= 1e-9
+    {
+        return false;
+    }
+    // Compose only the ancestor chain of `wheel_bone_idx` to recover its parent's model-space basis.
+    let mut ancestors: Vec<usize> = Vec::new();
+    let mut cur = skeleton.parents[wheel_bone_idx];
+    while let Some(p) = cur {
+        if p >= n || ancestors.len() >= n {
+            return false;
+        }
+        ancestors.push(p);
+        cur = skeleton.parents[p];
+    }
+    ancestors.reverse();
+
+    let mut parent_model = Affine::IDENTITY;
+    for a in ancestors {
+        let Some(local_aff) = anim_affine(locals[a].rotation, locals[a].translation) else {
+            return false;
+        };
+        parent_model = local_aff.then(&parent_model);
+    }
+    // Express model-space `+Y = [0, 1, 0]` inside the parent's local frame (`[0, 1, 0] * R_parent^T`).
+    let axis_raw = [
+        parent_model.rows[0][1],
+        parent_model.rows[1][1],
+        parent_model.rows[2][1],
+    ];
+    let axis_len = sqrt_f64(
+        axis_raw[0] * axis_raw[0] + axis_raw[1] * axis_raw[1] + axis_raw[2] * axis_raw[2],
+    );
+    if !axis_len.is_finite() || axis_len <= 1e-8 {
+        return false;
+    }
+    let inv = 1.0 / axis_len;
+    let axis = [axis_raw[0] * inv, axis_raw[1] * inv, axis_raw[2] * inv];
+    let half = angle_rad * 0.5;
+    let s = sin_f64(half);
+    let c = cos_f64(half);
+    let q_spin = [axis[0] * s, axis[1] * s, axis[2] * s, c];
+    let Some(rotated) = quat_normalize(quat_mul(q_spin, locals[wheel_bone_idx].rotation)) else {
+        return false;
+    };
+    locals[wheel_bone_idx].rotation = rotated;
+    true
+}
+
+/// Base peak opacity of a grounded actor contact shadow (`height_above_ground_uu == 0.0`;
+/// **UNVERIFIED** host calibration matching existing `0.55` shadow umbra).
+pub const SHADOW_BASE_OPACITY: f32 = 0.55;
+
+/// Maximum height above ground (uu) before an airborne actor's contact shadow fades out completely
+/// (**UNVERIFIED** host calibration).
+pub const SHADOW_MAX_HEIGHT_UU: f32 = 320.0;
+
+/// Maximum fractional penumbra radius expansion (`+35%`) as an actor rises from ground contact to
+/// [`SHADOW_MAX_HEIGHT_UU`] (**UNVERIFIED** host calibration).
+pub const SHADOW_HEIGHT_SPREAD_FACTOR: f32 = 0.35;
+
+/// Horizontal search radius (uu) used when a newly spawned `matinee_driven` actor without an
+/// explicit floor override inherits the nearest grounded actor's floor Z on the same frame (e.g.
+/// Knuckle Dragger leaping above Claptrap on the shelter floor during `InterpData_11`;
+/// **UNVERIFIED** host heuristic).
+const MATINEE_GROUND_REF_SEARCH_RADIUS_UU: f64 = 1200.0;
+
+/// Maximum frame age before idle per-actor cross-fade / wheel-spin state entries are pruned when
+/// `StoryActorLayer` holds more than `2 * MAX_STORY_ACTOR_INSTANCES` cached actors (**UNVERIFIED**).
+const ACTOR_STATE_PRUNE_AGE_FRAMES: u64 = 120;
+
+/// Projects an actor's directional ground contact shadow onto `ground_z_uu` beneath `actor_xy_uu`,
+/// scaling penumbra radii and fading opacity smoothly with `height_above_ground_uu` (**UNVERIFIED**
+/// host calibration).
+///
+/// Returns `None` when `height_above_ground_uu >= SHADOW_MAX_HEIGHT_UU` or inputs are non-finite.
+#[allow(clippy::too_many_arguments)]
+pub fn project_actor_ground_shadow(
+    half_xy_uu: [f32; 2],
+    height_uu: f32,
+    actor_xy_uu: [f32; 2],
+    ground_z_uu: f32,
+    height_above_ground_uu: f32,
+    yaw_rad: f32,
+    scale: f32,
+    sun_direction: [f32; 3],
+) -> Option<crate::vfx::GroundShadowVisual> {
+    if !half_xy_uu.iter().all(|c| c.is_finite())
+        || !height_uu.is_finite()
+        || !actor_xy_uu.iter().all(|c| c.is_finite())
+        || !ground_z_uu.is_finite()
+        || !yaw_rad.is_finite()
+        || !(scale.is_finite() && scale > 0.0)
+    {
+        return None;
+    }
+    ShadowBounds {
+        half_xy: half_xy_uu,
+        height: height_uu,
+    }
+    .project_above_ground(
+        actor_xy_uu,
+        ground_z_uu,
+        height_above_ground_uu,
+        yaw_rad,
+        scale,
+        sun_direction,
+    )
+}
+
 /// Bind-pose dimensions in local uu, cached before attaching any optical effects.
 /// UNVERIFIED approximation to the animated silhouette on a horizontal receiver.
 #[derive(Clone, Copy)]
@@ -976,9 +1918,34 @@ impl ShadowBounds {
         }
     }
 
+    #[cfg(test)]
     fn project(self, feet: [f32; 3], yaw: f32, scale: f32, sun: [f32; 3]) -> crate::vfx::GroundShadowVisual {
+        self.project_above_ground([feet[0], feet[1]], feet[2], 0.0, yaw, scale, sun)
+            .expect("grounded shadow projection must always emit a visual")
+    }
+
+    fn project_above_ground(
+        self,
+        actor_xy: [f32; 2],
+        ground_z: f32,
+        height_above_ground: f32,
+        yaw: f32,
+        scale: f32,
+        sun: [f32; 3],
+    ) -> Option<crate::vfx::GroundShadowVisual> {
+        let h = sanitize_nonneg_sec(height_above_ground);
+        let height_t = (h / SHADOW_MAX_HEIGHT_UU).clamp(0.0, 1.0);
+        if height_t >= 1.0 {
+            return None;
+        }
+        let fade = (1.0 - height_t) * (1.0 - height_t);
+        let opacity = SHADOW_BASE_OPACITY * fade;
+        if opacity <= 1e-4 {
+            return None;
+        }
+
         let [sx, sy, sz] = sun.map(f64::from);
-        let horizontal = ow_core::num::sqrt_f64(sx * sx + sy * sy);
+        let horizontal = sqrt_f64(sx * sx + sy * sy);
         let (dx, dy, reach) = if horizontal > 1e-6 && sun.iter().all(|v| v.is_finite()) && sz > 0.0 {
             (
                 -sx / horizontal,
@@ -999,19 +1966,24 @@ impl ShadowBounds {
         let width = ((across * x + along * y) * scale * 1.7).clamp(4.0, 180.0);
         // Keep the near end attached to the feet even at the VFX size limit.
         let shift = (self.height * scale * reach * 0.5).min(260.0 - footprint);
+        let height_shift = if h > 0.0 { (h * reach).min(240.0) } else { 0.0 };
+        let spread = 1.0 + SHADOW_HEIGHT_SPREAD_FACTOR * height_t;
+        let radius_major_uu = ((footprint + shift) * spread).clamp(4.0, 260.0);
+        let radius_minor_uu = (width * spread).clamp(4.0, 180.0);
         let dir_xy = [dx as f32, dy as f32];
-        crate::vfx::GroundShadowVisual {
+        let total_shift = shift + height_shift;
+        Some(crate::vfx::GroundShadowVisual {
             center: [
-                feet[0] + dir_xy[0] * shift,
-                feet[1] + dir_xy[1] * shift,
-                feet[2] + 3.5,
+                actor_xy[0] + dir_xy[0] * total_shift,
+                actor_xy[1] + dir_xy[1] * total_shift,
+                ground_z + 3.5,
             ],
             dir_xy,
-            radius_major_uu: footprint + shift,
-            radius_minor_uu: width,
+            radius_major_uu,
+            radius_minor_uu,
             color_rgb: [0.0; 3],
-            opacity: 0.55,
-        }
+            opacity,
+        })
     }
 }
 
@@ -1042,6 +2014,15 @@ struct StoryActorTemplate {
     /// Bind-space `(bone_index, local_xyz)` of Claptrap's eye lens for emitting a soft cyan bloom
     /// flare (**UNVERIFIED** host presentation).
     claptrap_eye_anchor: Option<(usize, [f32; 3])>,
+    /// Wheel/tire bone index inside `skeleton` for Claptrap's procedural roll spin
+    /// (**UNVERIFIED** host polish).
+    claptrap_wheel_bone: Option<usize>,
+    /// Bind-pose mean bone XY in model space, paired with `bind_bone_min_z` to track live animated
+    /// root/pelvis displacement for Matinee ground contact shadows (**UNVERIFIED** host helper).
+    bind_bone_center_xy: [f32; 2],
+    /// Bind-pose clearance between the lowest skeleton bone origin and `ground_offset_z_uu`
+    /// (`bind_bone_min_z - ground_offset_z_uu`; **UNVERIFIED** host helper).
+    foot_clearance_below_lowest_bone_uu: f32,
     clips: DetMap<StoryAnimRole, BoundClip>,
     ground_offset_z_uu: f32,
     default_scale: f32,
@@ -1372,6 +2353,13 @@ impl StoryActorTemplate {
         } else {
             0.0
         };
+        let claptrap_wheel_bone = if archetype == StoryActorArchetype::Claptrap {
+            locate_claptrap_wheel_bone(&skeleton)
+        } else {
+            None
+        };
+        let (bind_bone_center_xy, bind_bone_min_z) = pose_bone_center_xy_and_min_z(&bind_pose);
+        let foot_clearance_below_lowest_bone_uu = bind_bone_min_z - safe_ground;
         let raw_scale = archetype.default_scale();
         let default_scale = if raw_scale.is_finite() && raw_scale > 0.0 {
             raw_scale
@@ -1392,6 +2380,9 @@ impl StoryActorTemplate {
             material_creature_colors,
             claptrap_beacon_anchor,
             claptrap_eye_anchor,
+            claptrap_wheel_bone,
+            bind_bone_center_xy,
+            foot_clearance_below_lowest_bone_uu,
             clips,
             ground_offset_z_uu: safe_ground,
             default_scale,
@@ -1525,11 +2516,20 @@ impl StoryActorTemplate {
         )
     }
 
-    fn sample_palette(&self, role: StoryAnimRole, anim_time_sec: f32) -> Option<Vec<Mat4>> {
-        let clip = select_story_clip(&self.clips, role)?;
-        let (t, wrap) = story_anim_playback(role, anim_time_sec);
-        let pose = self.skeleton.sample(clip, t, wrap).ok()?;
-        let palette: Vec<Mat4> = skin_matrices(&self.skeleton, &pose)
+    fn sample_clip_locals(&self, role: StoryAnimRole, anim_time_sec: f32) -> (Option<&str>, Vec<Local>) {
+        if let Some(clip) = select_story_clip(&self.clips, role) {
+            let (t, wrap) = story_anim_playback(role, anim_time_sec);
+            if let Ok(pose) = self.skeleton.sample(clip, t, wrap)
+                && pose.locals.len() == self.skeleton.bone_count()
+            {
+                return (Some(clip.name.as_str()), pose.locals);
+            }
+        }
+        (None, self.skeleton.bind.clone())
+    }
+
+    fn pose_to_palette(&self, pose: &Pose) -> Option<Vec<Mat4>> {
+        let palette: Vec<Mat4> = skin_matrices(&self.skeleton, pose)
             .iter()
             .map(Affine::to_engine)
             .collect();
@@ -1539,6 +2539,340 @@ impl StoryActorTemplate {
             None
         }
     }
+
+    fn visual_feet_world_pos(&self, world_mat: &Mat4, pose: &Pose) -> [f32; 3] {
+        let (live_xy, live_min_z) = pose_bone_center_xy_and_min_z(pose);
+        let delta_xy = [
+            live_xy[0] - self.bind_bone_center_xy[0],
+            live_xy[1] - self.bind_bone_center_xy[1],
+        ];
+        let local_bottom_z = live_min_z - self.foot_clearance_below_lowest_bone_uu;
+        let world = world_mat.apply([delta_xy[0], delta_xy[1], local_bottom_z, 1.0]);
+        if world[0].is_finite() && world[1].is_finite() && world[2].is_finite() {
+            [world[0], world[1], world[2]]
+        } else {
+            let fallback = world_mat.apply([0.0, 0.0, self.ground_offset_z_uu, 1.0]);
+            [fallback[0], fallback[1], fallback[2]]
+        }
+    }
+
+    #[cfg(test)]
+    fn sample_palette(&self, role: StoryAnimRole, anim_time_sec: f32) -> Option<Vec<Mat4>> {
+        let clip = select_story_clip(&self.clips, role)?;
+        let (t, wrap) = story_anim_playback(role, anim_time_sec);
+        let pose = self.skeleton.sample(clip, t, wrap).ok()?;
+        self.pose_to_palette(&pose)
+    }
+}
+
+/// Returns `(mean_xy, min_z)` across all finite bone origins in `pose` (model space, uu).
+fn pose_bone_center_xy_and_min_z(pose: &Pose) -> ([f32; 2], f32) {
+    let mut sum_x = 0.0f64;
+    let mut sum_y = 0.0f64;
+    let mut min_z = f64::INFINITY;
+    let mut count = 0usize;
+    for m in &pose.model {
+        let t = m.translation;
+        if t.iter().all(|c| c.is_finite()) {
+            sum_x += t[0];
+            sum_y += t[1];
+            if t[2] < min_z {
+                min_z = t[2];
+            }
+            count += 1;
+        }
+    }
+    if count == 0 {
+        ([0.0, 0.0], 0.0)
+    } else {
+        let inv = 1.0 / (count as f64);
+        ([(sum_x * inv) as f32, (sum_y * inv) as f32], min_z as f32)
+    }
+}
+
+/// Per-actor runtime animation, cross-fade, procedural wheel-spin, and grounded floor-Z tracking
+/// retained across frames inside [`StoryActorLayer`] (**UNVERIFIED** host state).
+#[derive(Debug, Clone)]
+struct StoryActorRuntimeState {
+    archetype: StoryActorArchetype,
+    last_role: StoryAnimRole,
+    last_clip_name: Option<String>,
+    last_anim_time_sec: f32,
+    last_feet_pos_uu: [f32; 3],
+    last_matinee_driven: bool,
+    last_locals: Vec<Local>,
+    blend_from_locals: Option<Vec<Local>>,
+    blend_elapsed_sec: f32,
+    wheel_angle_rad: f64,
+    last_grounded_z_uu: Option<f32>,
+    min_matinee_feet_z_uu: Option<f32>,
+    last_seen_frame: u64,
+}
+
+/// CPU-evaluated per-frame actor pose, skin palette, and projected ground shadow.
+struct EvaluatedStoryActor {
+    world_mat: Mat4,
+    effective_scale: f32,
+    palette: Vec<Mat4>,
+    ground_shadow: Option<crate::vfx::GroundShadowVisual>,
+}
+
+fn sanitize_nonneg_sec(sec: f32) -> f32 {
+    if sec.is_finite() && sec >= 0.0 { sec } else { 0.0 }
+}
+
+fn infer_anim_dt_sec(prev_t: f32, curr_t: f32) -> f32 {
+    let p = sanitize_nonneg_sec(prev_t);
+    let c = sanitize_nonneg_sec(curr_t);
+    let delta = c - p;
+    if delta >= 0.0 {
+        delta
+    } else if p > 3500.0 && c < 10.0 {
+        // Handle `early_campaign::wrap_anim_time` modulo-3600 wrap cleanly.
+        ((3600.0 - p) + c).min(0.25)
+    } else {
+        0.0
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_actor_frame_cpu(
+    template: &StoryActorTemplate,
+    inst: &StoryActorDrawInstance,
+    actor_states: &mut DetMap<String, StoryActorRuntimeState>,
+    grounded_refs: &[([f32; 2], f32)],
+    explicit_ground_z: Option<f32>,
+    explicit_dt_sec: Option<f32>,
+    sun_direction: [f32; 3],
+    frame_counter: u64,
+) -> Option<EvaluatedStoryActor> {
+    let scale_mul = if inst.scale_mul.is_finite() && inst.scale_mul > 0.0 {
+        inst.scale_mul.clamp(1e-3, 100.0)
+    } else {
+        1.0
+    };
+    let effective_scale = template.default_scale * scale_mul;
+    // Matinee-driven actors carry exact UE3 `SkeletalMeshActor.Location` origins and must
+    // land verbatim without subtracting `ground_offset_z_uu` (lane W6B-INT-WIRE-ALL).
+    let ground_offset_z_uu = inst.effective_ground_offset_z_uu(template.ground_offset_z_uu);
+    let world_mat = story_actor_world_matrix(
+        inst.feet_pos_uu,
+        inst.yaw_rad,
+        effective_scale,
+        ground_offset_z_uu,
+    )?;
+
+    let (clip_name_ref, target_locals) =
+        template.sample_clip_locals(inst.anim_role, inst.anim_time_sec);
+    let clip_name_owned = clip_name_ref.map(str::to_owned);
+    let safe_anim_time = sanitize_nonneg_sec(inst.anim_time_sec);
+    let clean_explicit_dt = explicit_dt_sec.map(sanitize_nonneg_sec);
+
+    let (blended_locals, wheel_angle_rad, mut cached_grounded_z, mut min_matinee_z) =
+        if let Some(state) = actor_states.get_mut(&inst.id) {
+            let dist_3d = dist_3d_f64(state.last_feet_pos_uu, inst.feet_pos_uu);
+            let dist_xy = dist_xy_f64(
+                [state.last_feet_pos_uu[0], state.last_feet_pos_uu[1]],
+                [inst.feet_pos_uu[0], inst.feet_pos_uu[1]],
+            );
+            let archetype_changed =
+                state.archetype != inst.archetype || state.last_locals.len() != target_locals.len();
+            let teleported =
+                !dist_3d.is_finite() || dist_3d > f64::from(CROSSFADE_TELEPORT_DIST_UU);
+            let cinematic_cut = is_cinematic_cut_role(state.last_role)
+                || is_cinematic_cut_role(inst.anim_role)
+                || state.last_matinee_driven != inst.matinee_driven;
+            let role_changed = state.last_role != inst.anim_role;
+            let clip_changed = state.last_clip_name.as_deref() != clip_name_ref;
+
+        let step_dt_sec = match clean_explicit_dt {
+            Some(dt) => dt,
+            None if role_changed || clip_changed => 0.0,
+            None => infer_anim_dt_sec(state.last_anim_time_sec, safe_anim_time),
+        };
+
+            if archetype_changed || teleported || cinematic_cut {
+                state.blend_from_locals = None;
+                state.blend_elapsed_sec = 0.0;
+                if archetype_changed || teleported {
+                    state.wheel_angle_rad = 0.0;
+                    state.min_matinee_feet_z_uu = None;
+                    if archetype_changed
+                        || !inst.matinee_driven
+                        || dist_xy > MATINEE_GROUND_REF_SEARCH_RADIUS_UU
+                    {
+                        state.last_grounded_z_uu = None;
+                    }
+                }
+            } else if role_changed && (clip_changed || safe_anim_time < state.last_anim_time_sec) {
+                state.blend_from_locals = Some(state.last_locals.clone());
+                state.blend_elapsed_sec = clean_explicit_dt.unwrap_or(0.0);
+            } else if state.blend_from_locals.is_some() {
+                state.blend_elapsed_sec += step_dt_sec;
+            }
+
+            let blended = if let Some(ref from_locals) = state.blend_from_locals {
+                let alpha = f64::from(state.blend_elapsed_sec) / f64::from(CROSSFADE_DURATION_SEC);
+                if alpha >= 1.0 {
+                    state.blend_from_locals = None;
+                    state.blend_elapsed_sec = 0.0;
+                    target_locals
+                } else {
+                    blend_pose_locals(from_locals, &target_locals, alpha.clamp(0.0, 1.0))
+                }
+            } else {
+                target_locals
+            };
+
+            // Accumulate Claptrap procedural wheel spin proportional to horizontal travel when
+            // moving on the ground (skipped during Matinee / cinematic cuts / teleports).
+            if inst.archetype == StoryActorArchetype::Claptrap
+                && template.claptrap_wheel_bone.is_some()
+                && !inst.matinee_driven
+                && !is_cinematic_cut_role(inst.anim_role)
+                && !archetype_changed
+                && !teleported
+            {
+        let speed_dt = if let Some(dt) = clean_explicit_dt {
+            dt
+        } else if step_dt_sec > 0.0 {
+            step_dt_sec
+        } else if dist_xy > 0.0 {
+            // Nominal 60 Hz frame interval when position moved on a clip-switch frame
+            // without an explicit `dt_sec` parameter.
+            1.0 / 60.0
+        } else { 0.0 };
+                let d_angle = claptrap_wheel_delta_angle_rad(
+                    [state.last_feet_pos_uu[0], state.last_feet_pos_uu[1]],
+                    [inst.feet_pos_uu[0], inst.feet_pos_uu[1]],
+                    inst.yaw_rad,
+                    effective_scale,
+                    speed_dt,
+                );
+                if d_angle != 0.0 {
+                    state.wheel_angle_rad =
+                        (state.wheel_angle_rad + d_angle).rem_euclid(std::f64::consts::TAU);
+                }
+            }
+
+            state.archetype = inst.archetype;
+            state.last_role = inst.anim_role;
+            state.last_clip_name = clip_name_owned;
+            state.last_anim_time_sec = safe_anim_time;
+            state.last_feet_pos_uu = inst.feet_pos_uu;
+            state.last_matinee_driven = inst.matinee_driven;
+            state.last_locals = blended.clone();
+            state.last_seen_frame = frame_counter;
+
+            (
+                blended,
+                state.wheel_angle_rad,
+                state.last_grounded_z_uu,
+                state.min_matinee_feet_z_uu,
+            )
+        } else {
+            let init_grounded = (!inst.matinee_driven).then_some(inst.feet_pos_uu[2]);
+            actor_states.insert(
+                inst.id.clone(),
+                StoryActorRuntimeState {
+                    archetype: inst.archetype,
+                    last_role: inst.anim_role,
+                    last_clip_name: clip_name_owned,
+                    last_anim_time_sec: safe_anim_time,
+                    last_feet_pos_uu: inst.feet_pos_uu,
+                    last_matinee_driven: inst.matinee_driven,
+                    last_locals: target_locals.clone(),
+                    blend_from_locals: None,
+                    blend_elapsed_sec: 0.0,
+                    wheel_angle_rad: 0.0,
+                    last_grounded_z_uu: init_grounded,
+                    min_matinee_feet_z_uu: None,
+                    last_seen_frame: frame_counter,
+                },
+            );
+            (target_locals, 0.0, init_grounded, None)
+        };
+
+    let mut final_locals = blended_locals;
+    if inst.archetype == StoryActorArchetype::Claptrap
+        && let Some(wheel_bone_idx) = template.claptrap_wheel_bone
+        && !inst.matinee_driven
+        && !is_cinematic_cut_role(inst.anim_role)
+    {
+        let _ = apply_wheel_spin_to_pose(
+            &template.skeleton,
+            wheel_bone_idx,
+            &mut final_locals,
+            wheel_angle_rad,
+        );
+    }
+
+    let final_pose = template
+        .skeleton
+        .pose_from_locals(final_locals)
+        .unwrap_or_else(|_| template.skeleton.bind_pose());
+    let palette = template
+        .pose_to_palette(&final_pose)
+        .unwrap_or_else(|| template.bind_palette.clone());
+
+    let visual_feet_uu = template.visual_feet_world_pos(&world_mat, &final_pose);
+    let visual_xy = [visual_feet_uu[0], visual_feet_uu[1]];
+
+    // Resolve grounded floor Z for contact shadow projection (works for both grounded actors and
+    // Matinee / cinematic pose overrides, never floating rigidly underneath mid-air feet).
+    let ground_z_uu = if let Some(gz) = explicit_ground_z.filter(|z| z.is_finite()) {
+        cached_grounded_z = Some(gz);
+        gz
+    } else if !inst.matinee_driven {
+        cached_grounded_z = Some(inst.feet_pos_uu[2]);
+        min_matinee_z = None;
+        inst.feet_pos_uu[2]
+    } else {
+        let updated_min = min_matinee_z.map_or(visual_feet_uu[2], |m| m.min(visual_feet_uu[2]));
+        min_matinee_z = Some(updated_min);
+        if let Some(prev_gz) = cached_grounded_z.filter(|z| z.is_finite()) {
+            let clamped = prev_gz.min(visual_feet_uu[2]);
+            cached_grounded_z = Some(clamped);
+            clamped
+        } else {
+            // Inherit the nearest grounded actor's floor Z on this frame when available (e.g.
+            // Knuckle Dragger leaping above Claptrap on the shelter floor during `InterpData_11`).
+            let nearest_ref = grounded_refs
+                .iter()
+                .filter(|&&(ref_xy, ref_z)| {
+                    ref_z.is_finite()
+                        && ref_z <= visual_feet_uu[2] + 24.0
+                        && dist_xy_f64(ref_xy, visual_xy) <= MATINEE_GROUND_REF_SEARCH_RADIUS_UU
+                })
+                .min_by(|&&(a_xy, _), &&(b_xy, _)| {
+                    dist_xy_f64(a_xy, visual_xy).total_cmp(&dist_xy_f64(b_xy, visual_xy))
+                })
+                .map(|&(_, ref_z)| ref_z);
+            nearest_ref.unwrap_or(updated_min)
+        }
+    };
+
+    if let Some(state) = actor_states.get_mut(&inst.id) {
+        state.last_grounded_z_uu = cached_grounded_z;
+        state.min_matinee_feet_z_uu = min_matinee_z;
+    }
+
+    let height_above_ground = (visual_feet_uu[2] - ground_z_uu).max(0.0);
+    let ground_shadow = template.shadow_bounds.project_above_ground(
+        visual_xy,
+        ground_z_uu,
+        height_above_ground,
+        inst.yaw_rad,
+        effective_scale,
+        sun_direction,
+    );
+
+    Some(EvaluatedStoryActor {
+        world_mat,
+        effective_scale,
+        palette,
+        ground_shadow,
+    })
 }
 
 /// Pooled GPU-skinned world character renderer for opening-campaign story NPCs, enemies, and bosses.
@@ -1555,6 +2889,14 @@ pub struct StoryActorLayer {
     active_draws: Vec<(StoryActorArchetype, usize)>,
     active_glow_flares: Vec<crate::vfx::GlowFlareVisual>,
     active_ground_shadows: Vec<crate::vfx::GroundShadowVisual>,
+    /// Per-instance cross-fade, Claptrap wheel spin, and grounded floor-Z tracking keyed by
+    /// logical `StoryActorDrawInstance::id` (**UNVERIFIED** host runtime state).
+    actor_states: DetMap<String, StoryActorRuntimeState>,
+    /// Optional explicit per-actor grounded floor-Z overrides (uu) supplied by integration callers
+    /// for Matinee / elevated actors (**UNVERIFIED** host shadow calibration).
+    ground_z_overrides: DetMap<String, f32>,
+    /// Monotonic prepare-pass counter used to prune stale `actor_states` entries.
+    frame_counter: u64,
     /// True while Claptrap's eye is missing during Chapter 1's `BLINDSIDED` beat (`ToggleEyeOff`).
     claptrap_blinded: bool,
     /// Last applied eye-hidden material state for Claptrap's cached GPU pool slot.
@@ -1579,6 +2921,9 @@ impl StoryActorLayer {
             active_draws: Vec::new(),
             active_glow_flares: Vec::new(),
             active_ground_shadows: Vec::new(),
+            actor_states: DetMap::new(),
+            ground_z_overrides: DetMap::new(),
+            frame_counter: 0,
             claptrap_blinded: false,
             last_claptrap_eye_hidden: false,
         }
@@ -1588,6 +2933,37 @@ impl StoryActorLayer {
     /// optical flare and dimming his eye lens emissive until his eye is returned (**UNVERIFIED**).
     pub fn set_claptrap_blinded(&mut self, blinded: bool) {
         self.claptrap_blinded = blinded;
+    }
+
+    /// Records an explicit grounded floor Z (uu) for `actor_id` so Matinee / leaping contact
+    /// shadows project onto that floor surface and fade with height above ground (**UNVERIFIED**).
+    pub fn set_actor_ground_z(&mut self, actor_id: impl Into<String>, ground_z_uu: f32) {
+        if ground_z_uu.is_finite() {
+            self.ground_z_overrides.insert(actor_id.into(), ground_z_uu);
+        }
+    }
+
+    /// Removes any explicit grounded floor Z override for `actor_id`.
+    pub fn remove_actor_ground_z(&mut self, actor_id: &str) {
+        self.ground_z_overrides.remove(actor_id);
+    }
+
+    /// Clears all explicit per-actor grounded floor Z overrides.
+    pub fn clear_actor_ground_z_overrides(&mut self) {
+        self.ground_z_overrides.clear();
+    }
+
+    /// Returns the accumulated procedural wheel roll angle (radians) for `actor_id`, if tracked.
+    pub fn actor_wheel_angle_rad(&self, actor_id: &str) -> Option<f64> {
+        self.actor_states.get(actor_id).map(|s| s.wheel_angle_rad)
+    }
+
+    /// Returns the active animation cross-fade alpha (`0.0..1.0`) for `actor_id`, or `None` when
+    /// no blend is currently in progress.
+    pub fn actor_crossfade_alpha(&self, actor_id: &str) -> Option<f32> {
+        let state = self.actor_states.get(actor_id)?;
+        state.blend_from_locals.as_ref()?;
+        Some((state.blend_elapsed_sec / CROSSFADE_DURATION_SEC).clamp(0.0, 1.0))
     }
 
     /// Spawns a non-blocking background cast load for [`story_archetypes_for_map`] if that map
@@ -1661,9 +3037,16 @@ impl StoryActorLayer {
         }
     }
 
-    /// Polls any pending background cast load, evaluates animation clips, updates bone palettes
-    /// and world transforms, and records compute skinning passes for all visible ready instances
-    /// (up to [`MAX_STORY_ACTOR_INSTANCES`] total and [`MAX_SLOTS_PER_ARCHETYPE`] per archetype).
+    /// Polls any pending background cast load, evaluates animation clips (including 0.18 s pose
+    /// cross-fading, Claptrap procedural wheel spin, and height-attenuated Matinee ground contact
+    /// shadows), updates bone palettes and world transforms, and records compute skinning passes
+    /// for all visible ready instances (up to [`MAX_STORY_ACTOR_INSTANCES`] total and
+    /// [`MAX_SLOTS_PER_ARCHETYPE`] per archetype).
+    ///
+    /// Preserves the backwards-compatible signature used by `play/drawer.rs` (inferring per-actor
+    /// frame delta cleanly from `anim_time_sec`). Callers with an explicit frame `dt_sec` or live
+    /// terrain floor-Z query may call [`Self::prepare_with_dt`] or
+    /// [`Self::prepare_with_dt_and_ground_z`].
     ///
     /// Returns the number of drawable instances prepared for [`Self::draw`].
     #[allow(clippy::too_many_arguments)]
@@ -1677,10 +3060,194 @@ impl StoryActorLayer {
         lighting: &Lighting,
         instances: &[StoryActorDrawInstance],
     ) -> usize {
+        self.prepare_internal(
+            device,
+            queue,
+            encoder,
+            scene_format,
+            vp,
+            lighting,
+            instances,
+            None,
+            |_, _| None,
+        )
+    }
+
+    /// Variant of [`Self::prepare`] accepting an explicit frame delta `dt_sec` (seconds) for
+    /// deterministic 0.18 s animation cross-fading and Claptrap procedural wheel-spin speed gating
+    /// (**UNVERIFIED** host polish).
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_with_dt(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        scene_format: wgpu::TextureFormat,
+        vp: &Mat4,
+        lighting: &Lighting,
+        instances: &[StoryActorDrawInstance],
+        dt_sec: f32,
+    ) -> usize {
+        self.prepare_internal(
+            device,
+            queue,
+            encoder,
+            scene_format,
+            vp,
+            lighting,
+            instances,
+            Some(dt_sec),
+            |_, _| None,
+        )
+    }
+
+    /// Variant of [`Self::prepare_with_dt`] also accepting a live terrain/collision floor-Z resolver
+    /// `ground_z_fn(instance, live_actor_xy_uu) -> Option<f32>` so Matinee and leaping actors
+    /// project height-attenuated contact shadows onto the exact ground surface beneath them
+    /// (**UNVERIFIED** host presentation).
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_with_dt_and_ground_z<F>(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        scene_format: wgpu::TextureFormat,
+        vp: &Mat4,
+        lighting: &Lighting,
+        instances: &[StoryActorDrawInstance],
+        dt_sec: f32,
+        ground_z_fn: F,
+    ) -> usize
+    where
+        F: FnMut(&StoryActorDrawInstance, [f32; 2]) -> Option<f32>,
+    {
+        self.prepare_internal(
+            device,
+            queue,
+            encoder,
+            scene_format,
+            vp,
+            lighting,
+            instances,
+            Some(dt_sec),
+            ground_z_fn,
+        )
+    }
+
+    fn collect_grounded_refs<F>(
+        &self,
+        instances: &[StoryActorDrawInstance],
+        selected_indices: &[usize],
+        ground_z_fn: &mut F,
+    ) -> Vec<([f32; 2], f32)>
+    where
+        F: FnMut(&StoryActorDrawInstance, [f32; 2]) -> Option<f32>,
+    {
+        let mut refs = Vec::new();
+        for &idx in selected_indices {
+            let inst = &instances[idx];
+            if !inst.visible {
+                continue;
+            }
+            let xy = [inst.feet_pos_uu[0], inst.feet_pos_uu[1]];
+            if let Some(gz) = ground_z_fn(inst, xy)
+                .or_else(|| self.ground_z_overrides.get(&inst.id).copied())
+                .filter(|z| z.is_finite())
+            {
+                refs.push((xy, gz));
+            } else if !inst.matinee_driven && inst.feet_pos_uu[2].is_finite() {
+                refs.push((xy, inst.feet_pos_uu[2]));
+            } else if let Some(gz) = self
+                .actor_states
+                .get(&inst.id)
+                .and_then(|s| s.last_grounded_z_uu)
+                .filter(|z| z.is_finite())
+            {
+                refs.push((xy, gz));
+            }
+        }
+        refs
+    }
+
+    fn prune_stale_actor_states(&mut self) {
+        if self.actor_states.len() <= MAX_STORY_ACTOR_INSTANCES * 2 {
+            return;
+        }
+        let cutoff = self.frame_counter.saturating_sub(ACTOR_STATE_PRUNE_AGE_FRAMES);
+        self.actor_states.retain(|_, s| s.last_seen_frame >= cutoff);
+    }
+
+    #[cfg(test)]
+    fn evaluate_cpu_frame_for_test<F>(
+        &mut self,
+        sun_direction: [f32; 3],
+        instances: &[StoryActorDrawInstance],
+        dt_sec: Option<f32>,
+        mut ground_z_fn: F,
+    ) -> Vec<(String, Vec<Mat4>, Option<crate::vfx::GroundShadowVisual>)>
+    where
+        F: FnMut(&StoryActorDrawInstance, [f32; 2]) -> Option<f32>,
+    {
+        self.active_ground_shadows.clear();
+        self.frame_counter = self.frame_counter.saturating_add(1);
+        let selected_indices = select_prioritized_story_actor_indices_with_filter(
+            instances,
+            None,
+            MAX_STORY_ACTOR_INSTANCES,
+            MAX_SLOTS_PER_ARCHETYPE,
+            |arch| self.templates.contains_key(&arch),
+        );
+        let grounded_refs = self.collect_grounded_refs(instances, &selected_indices, &mut ground_z_fn);
+        let mut results = Vec::with_capacity(selected_indices.len());
+        for idx in selected_indices {
+            let inst = &instances[idx];
+            let Some(template) = self.templates.get(&inst.archetype) else {
+                continue;
+            };
+            let explicit_gz = ground_z_fn(inst, [inst.feet_pos_uu[0], inst.feet_pos_uu[1]])
+                .or_else(|| self.ground_z_overrides.get(&inst.id).copied());
+            let Some(eval) = evaluate_actor_frame_cpu(
+                template,
+                inst,
+                &mut self.actor_states,
+                &grounded_refs,
+                explicit_gz,
+                dt_sec,
+                sun_direction,
+                self.frame_counter,
+            ) else {
+                continue;
+            };
+            if let Some(sh) = eval.ground_shadow {
+                self.active_ground_shadows.push(sh);
+            }
+            results.push((inst.id.clone(), eval.palette, eval.ground_shadow));
+        }
+        self.prune_stale_actor_states();
+        results
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_internal<F>(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        scene_format: wgpu::TextureFormat,
+        vp: &Mat4,
+        lighting: &Lighting,
+        instances: &[StoryActorDrawInstance],
+        explicit_dt_sec: Option<f32>,
+        mut ground_z_fn: F,
+    ) -> usize
+    where
+        F: FnMut(&StoryActorDrawInstance, [f32; 2]) -> Option<f32>,
+    {
         self.active_draws.clear();
         self.active_glow_flares.clear();
         self.active_ground_shadows.clear();
         self.poll_background_load();
+        self.frame_counter = self.frame_counter.saturating_add(1);
 
         if instances.is_empty() || self.templates.is_empty() {
             return 0;
@@ -1711,6 +3278,8 @@ impl StoryActorLayer {
             MAX_SLOTS_PER_ARCHETYPE,
             |arch| self.templates.contains_key(&arch),
         );
+        let grounded_refs =
+            self.collect_grounded_refs(instances, &selected_indices, &mut ground_z_fn);
 
         let mut used_slots: DetMap<StoryActorArchetype, usize> = DetMap::new();
 
@@ -1730,29 +3299,23 @@ impl StoryActorLayer {
                 continue;
             }
 
-            let scale_mul = if inst.scale_mul.is_finite() && inst.scale_mul > 0.0 {
-                inst.scale_mul.clamp(1e-3, 100.0)
-            } else {
-                1.0
-            };
-            let effective_scale = template.default_scale * scale_mul;
-            // Matinee-driven actors carry exact UE3 `SkeletalMeshActor.Location` origins and must
-            // land verbatim without subtracting `ground_offset_z_uu` (lane W6B-INT-WIRE-ALL).
-            let ground_offset_z_uu =
-                inst.effective_ground_offset_z_uu(template.ground_offset_z_uu);
-            let Some(world_mat) = story_actor_world_matrix(
-                inst.feet_pos_uu,
-                inst.yaw_rad,
-                effective_scale,
-                ground_offset_z_uu,
+            let explicit_gz = ground_z_fn(inst, [inst.feet_pos_uu[0], inst.feet_pos_uu[1]])
+                .or_else(|| self.ground_z_overrides.get(&inst.id).copied());
+            let Some(eval) = evaluate_actor_frame_cpu(
+                template,
+                inst,
+                &mut self.actor_states,
+                &grounded_refs,
+                explicit_gz,
+                explicit_dt_sec,
+                lighting.sun_direction,
+                self.frame_counter,
             ) else {
                 continue;
             };
-
-            let sampled_palette = template.sample_palette(inst.anim_role, inst.anim_time_sec);
-            let palette: &[Mat4] = sampled_palette
-                .as_deref()
-                .unwrap_or(&template.bind_palette);
+            let world_mat = eval.world_mat;
+            let effective_scale = eval.effective_scale;
+            let palette: &[Mat4] = &eval.palette;
 
             let claptrap_eye_hidden = inst.archetype == StoryActorArchetype::Claptrap
                 && (self.claptrap_blinded
@@ -1821,19 +3384,15 @@ impl StoryActorLayer {
                     });
                 }
             }
-            if !inst.matinee_driven {
-                self.active_ground_shadows.push(template.shadow_bounds.project(
-                    inst.feet_pos_uu,
-                    inst.yaw_rad,
-                    effective_scale,
-                    lighting.sun_direction,
-                ));
+            if let Some(shadow) = eval.ground_shadow {
+                self.active_ground_shadows.push(shadow);
             }
 
             *used_slots.entry(inst.archetype).or_insert(0) = slot_idx + 1;
             self.active_draws.push((inst.archetype, slot_idx));
         }
 
+        self.prune_stale_actor_states();
         self.active_draws.len()
     }
 
@@ -4150,5 +5709,480 @@ mod tests {
         assert_eq!(kept.len(), MAX_SLOTS_PER_ARCHETYPE);
         assert_eq!(crowd[kept[0]].id, "m_0");
         assert_eq!(crowd[kept[35]].id, "m_35");
+    }
+
+    #[test]
+    fn sanctuary_crowd_spawns_cover_all_10_named_npcs_and_patrol_crowd_deterministically() {
+        // 1. Empty discovered anchors emit zero spawns (never invent hardcoded Sanctuary coords).
+        let empty = CookedSanctuaryAnchors::default();
+        assert!(build_sanctuary_crowd_spawns(&empty).is_empty());
+        assert!(spawn_sanctuary_hub_actors(&empty, 0.0).is_empty());
+        assert_eq!(SANCTUARY_NAMED_NPCS.len(), 10);
+        for spec in SANCTUARY_NAMED_NPCS {
+            assert!(
+                spec.archetype.is_named_story_npc(),
+                "{:?} must be a named story NPC",
+                spec.archetype
+            );
+        }
+
+        // 2. Synthetic Sanctuary anchors (100% invented coordinates, zero game data).
+        let mk_pose = |slot: usize| {
+            CookedAnchorPose::new([(slot as f32) * 100.0, 0.0, 10.0], (slot as f32) * 0.1)
+        };
+        let mut anchors = CookedSanctuaryAnchors::default();
+        anchors.marcus = Some(mk_pose(1));
+        anchors.claptrap = Some(mk_pose(2));
+        anchors.scooter = Some(mk_pose(3));
+        anchors.zed = Some(mk_pose(4));
+        anchors.moxxi = Some(mk_pose(5));
+        anchors.roland = Some(mk_pose(6));
+        anchors.lilith = Some(mk_pose(7));
+        anchors.tannis = Some(mk_pose(8));
+        anchors.crazy_earl = Some(mk_pose(9));
+        anchors.hammerlock = Some(mk_pose(10));
+        anchors.firing_range_anchor = Some(mk_pose(11));
+        let loop_rect = |ox: f32, oy: f32, span: f32| -> Vec<[f32; 3]> {
+            vec![[ox, oy, 10.0], [ox + span, oy, 10.0], [ox + span, oy + span, 10.0], [ox, oy + span, 10.0]]
+        };
+        let mut loop0 = vec![[200.0, 40.0, 10.0], [f32::NAN, 0.0, 0.0]];
+        loop0.extend(loop_rect(200.0, 40.0, 400.0));
+        anchors.patrol_loops = vec![loop0, loop_rect(-500.0, 200.0, 400.0)];
+
+        let spawns_a = build_sanctuary_crowd_spawns(&anchors);
+        let spawns_b = build_sanctuary_crowd_spawns(&anchors);
+        assert_eq!(spawns_a, spawns_b, "Sanctuary crowd generation must be deterministic");
+        assert!(spawns_a.len() <= MAX_STORY_ACTOR_INSTANCES);
+
+        // First 10 spawns must match SANCTUARY_NAMED_NPCS in canonical deterministic order.
+        for (i, spec) in SANCTUARY_NAMED_NPCS.iter().enumerate() {
+            assert_eq!(spawns_a[i].id, spec.id);
+            assert_eq!(spawns_a[i].archetype, spec.archetype);
+            let expected_pose = sanctuary_anchor_for_archetype(&anchors, spec.archetype)
+                .expect("anchored pose");
+            assert_eq!(spawns_a[i].feet_pos_uu, expected_pose.location_uu);
+        }
+
+        // Claptrap must claim Loop 0 (nearest to [200, 0, 10]) and patrol it.
+        let claptrap = &spawns_a[1];
+        assert_eq!(claptrap.id, "claptrap");
+        assert!(claptrap.is_patrolling());
+        assert_eq!(claptrap.anim_role, StoryAnimRole::Move);
+        assert_eq!(claptrap.patrol_waypoints_uu.len(), 4);
+        assert!((claptrap.patrol_speed_uu_per_sec - SANCTUARY_AMBIENT_PATROL_SPEED_UU_PER_SEC).abs() < 1e-6);
+
+        // Index 10 is the optional Firing Range TargetDummy.
+        assert_eq!(spawns_a[10].id, "target_dummy");
+        assert_eq!(spawns_a[10].archetype, StoryActorArchetype::TargetDummy);
+        assert_eq!(spawns_a[10].feet_pos_uu, [1100.0, 0.0, 10.0]);
+
+        // Ambient crowd after TargetDummy includes ResistanceFighter + CitizenMale + CitizenFemale.
+        let ambient = &spawns_a[11..];
+        assert!(
+            ambient.len() >= 3,
+            "expected at least 3 ambient patrol actors across 2 loops, got {}",
+            ambient.len()
+        );
+        assert!(ambient.iter().any(|s| s.archetype == StoryActorArchetype::ResistanceFighter));
+        assert!(ambient.iter().any(|s| s.archetype == StoryActorArchetype::CitizenMale));
+        assert!(ambient.iter().any(|s| s.archetype == StoryActorArchetype::CitizenFemale));
+        for walker in ambient {
+            assert!(walker.is_patrolling());
+            assert_eq!(walker.anim_role, StoryAnimRole::Move);
+            assert!(walker.yaw_rad.is_finite());
+        }
+
+        // Verify unique IDs and non-overlapping initial XY positions.
+        let mut ids = BTreeSet::new();
+        for (i, s) in spawns_a.iter().enumerate() {
+            assert!(ids.insert(s.id.clone()), "duplicate actor ID: {}", s.id);
+            for other in &spawns_a[i + 1..] {
+                let d = dist_xy_f64(
+                    [s.feet_pos_uu[0], s.feet_pos_uu[1]],
+                    [other.feet_pos_uu[0], other.feet_pos_uu[1]],
+                );
+                assert!(
+                    d >= SANCTUARY_SPAWN_DEDUP_RADIUS_UU - 1e-3,
+                    "overlapping Sanctuary spawns {} and {}: dist={d:?}",
+                    s.id,
+                    other.id
+                );
+            }
+        }
+
+        // Verify config toggle omits TargetDummy cleanly.
+        let no_dummy = build_sanctuary_crowd_spawns_with_config(
+            &anchors,
+            SanctuaryCrowdConfig {
+                include_target_dummy: false,
+                ..SanctuaryCrowdConfig::default()
+            },
+        );
+        assert!(!no_dummy.iter().any(|s| s.archetype == StoryActorArchetype::TargetDummy));
+
+        // Verify spawn_sanctuary_hub_actors moves patrolling actors over time while stationary NPCs stay put.
+        let frame0 = spawn_sanctuary_hub_actors(&anchors, 0.0);
+        let frame2 = spawn_sanctuary_hub_actors(&anchors, 2.0);
+        assert_eq!(frame0.len(), spawns_a.len());
+        assert_eq!(frame2.len(), spawns_a.len());
+        assert_eq!(frame0[0].feet_pos_uu, frame2[0].feet_pos_uu, "stationary Marcus stays anchored");
+        let moved_guard = dist_xy_f64(
+            [frame0[11].feet_pos_uu[0], frame0[11].feet_pos_uu[1]],
+            [frame2[11].feet_pos_uu[0], frame2[11].feet_pos_uu[1]],
+        );
+        assert!(
+            (moved_guard - 2.0 * SANCTUARY_AMBIENT_PATROL_SPEED_UU_PER_SEC).abs() < 2.0,
+            "patrol walker should move ~189 uu in 2.0 s, got {moved_guard:?}"
+        );
+    }
+
+    #[test]
+    fn crossfade_blends_smoothly_over_0_18s_shortest_arc_and_skips_cinematic_cuts() {
+        assert!((CROSSFADE_DURATION_SEC - 0.18).abs() < 1e-6);
+
+        // 1. Direct shortest-hemisphere quaternion SLERP check with negated target quaternion.
+        let half_90 = std::f64::consts::FRAC_PI_4;
+        let q_id = [0.0, 0.0, 0.0, 1.0];
+        let q_90_neg = [0.0, 0.0, -sin_f64(half_90), -cos_f64(half_90)];
+        let q_mid = slerp_quat_shortest(q_id, q_90_neg, 0.5).expect("midway slerp");
+        let half_45 = std::f64::consts::FRAC_PI_8;
+        let expected_mid = [0.0, 0.0, sin_f64(half_45), cos_f64(half_45)];
+        // Shortest arc must hit +45 deg around Z (not the 315 deg long arc).
+        let dot_mid = quat_dot(q_mid, expected_mid).abs();
+        assert!(
+            dot_mid > 0.9999,
+            "shortest-hemisphere SLERP at alpha=0.5 must land at 45 deg, got {q_mid:?} (dot={dot_mid:?})"
+        );
+
+        // 2. End-to-end StoryActorLayer cross-fade over 0.18 s on a synthetic 2-bone character.
+        let mesh = SkeletalMesh::new(
+            vec![
+                Bone::new("Root", None, BoneTransform::IDENTITY),
+                Bone::new("Upper", Some(0), BoneTransform::IDENTITY),
+            ],
+            vec![
+                SkinVertex::new([-10.0, 0.0, 0.0], [0.0, 0.0], 0, vec![Influence::new(0, 1.0)]),
+                SkinVertex::new([10.0, 0.0, 0.0], [1.0, 0.0], 1, vec![Influence::new(0, 1.0)]),
+                SkinVertex::new([10.0, 0.0, 40.0], [0.5, 1.0], 2, vec![Influence::new(1, 1.0)]),
+            ],
+            vec![0, 1, 2],
+            vec![SkinSection::new(0, 0, 1)],
+            vec!["SynthCrossfadeMat".to_string()],
+        );
+        let q_idle = [0.0f32, 0.0, 0.0, 1.0];
+        let q_move_neg = [0.0f32, 0.0, -(sin_f64(half_90) as f32), -(cos_f64(half_90) as f32)];
+        let mk_const_clip = |name: &str, rot: [f32; 4], z_off: f32| -> BoundClip {
+            let upper = BoneTransform::new(rot, [0.0, 0.0, z_off]);
+            BoundClip::new(
+                name,
+                30.0,
+                2,
+                vec![
+                    Some(vec![BoneTransform::IDENTITY, BoneTransform::IDENTITY]),
+                    Some(vec![upper, upper]),
+                ],
+            )
+        };
+        let mut clips = DetMap::new();
+        clips.insert(StoryAnimRole::Idle, mk_const_clip("SynthIdle", q_idle, 10.0));
+        clips.insert(StoryAnimRole::Move, mk_const_clip("SynthMove", q_move_neg, 30.0));
+        clips.insert(StoryAnimRole::EyeRip, mk_const_clip("SynthEyeRip", q_idle, 80.0));
+        let tmpl = StoryActorTemplate::from_parts(
+            StoryActorArchetype::Marcus, mesh, None, Vec::new(), clips, 0.0,
+        )
+        .expect("template builds");
+
+        let mut layer = StoryActorLayer::new();
+        layer.templates.insert(StoryActorArchetype::Marcus, tmpl);
+
+        let eval_upper = |layer: &mut StoryActorLayer, inst: &StoryActorDrawInstance, dt: Option<f32>| -> [f32; 4] {
+            let out = layer.evaluate_cpu_frame_for_test([0.0, 0.0, 1.0], &[inst.clone()], dt, |_, _| None);
+            out[0].1[1].apply([10.0, 0.0, 0.0, 1.0])
+        };
+
+        // Frame 0: initial Idle pose -> bone 1 translation z = 10, rot = 0 deg -> point [10, 0, 10].
+        let mut inst = StoryActorDrawInstance::new("marcus", StoryActorArchetype::Marcus, [0.0; 3], 0.0);
+        inst.anim_role = StoryAnimRole::Idle;
+        inst.anim_time_sec = 0.0;
+        let p_idle = eval_upper(&mut layer, &inst, Some(0.0));
+        assert!((p_idle[0] - 10.0).abs() < 1e-3 && p_idle[1].abs() < 1e-3 && (p_idle[2] - 10.0).abs() < 1e-3);
+        assert_eq!(layer.actor_crossfade_alpha("marcus"), None);
+
+        // Frame 1: switch to Move at t=0.0 -> matches old Idle pose cleanly.
+        inst.anim_role = StoryAnimRole::Move;
+        inst.anim_time_sec = 0.0;
+        let p_t0 = eval_upper(&mut layer, &inst, Some(0.0));
+        assert!(
+            (p_t0[0] - 10.0).abs() < 1e-3 && p_t0[1].abs() < 1e-3 && (p_t0[2] - 10.0).abs() < 1e-3,
+            "cross-fade at t=0 must match old pose, got {p_t0:?}"
+        );
+        assert_eq!(layer.actor_crossfade_alpha("marcus"), Some(0.0));
+
+        // Frame 2: advance by dt=0.09 (half of 0.18 s) -> z = 20, 45 deg around Z via shortest path!
+        inst.anim_time_sec = 0.09;
+        let p_mid = eval_upper(&mut layer, &inst, Some(0.09));
+        let exp_xy = (10.0 * cos_f64(std::f64::consts::FRAC_PI_4)) as f32;
+        assert!(
+            (p_mid[0] - exp_xy).abs() < 1e-2
+                && (p_mid[1] - exp_xy).abs() < 1e-2
+                && (p_mid[2] - 20.0).abs() < 1e-2,
+            "cross-fade at t=0.09 must blend midway along shortest arc, got {p_mid:?}"
+        );
+        assert!(
+            layer.actor_crossfade_alpha("marcus").is_some_and(|a| (a - 0.5).abs() < 1e-3),
+            "expected alpha ~0.5, got {:?}",
+            layer.actor_crossfade_alpha("marcus")
+        );
+
+        // Frame 3: advance by another dt=0.09 (t=0.18) -> exact new Move pose ([0, 10, 30]), blend clears.
+        inst.anim_time_sec = 0.18;
+        let p_end = eval_upper(&mut layer, &inst, Some(0.09));
+        assert!(
+            p_end[0].abs() < 1e-2
+                && (p_end[1] - 10.0).abs() < 1e-2
+                && (p_end[2] - 30.0).abs() < 1e-2,
+            "cross-fade at t>=0.18 must match new pose, got {p_end:?}"
+        );
+        assert_eq!(layer.actor_crossfade_alpha("marcus"), None);
+
+        // Frame 4: explicit cinematic cut (`EyeRip`) must skip cross-fade immediately on t=0.
+        inst.anim_role = StoryAnimRole::EyeRip;
+        inst.anim_time_sec = 0.0;
+        let p_cut = eval_upper(&mut layer, &inst, Some(0.0));
+        assert!(
+            (p_cut[2] - 80.0).abs() < 1e-2,
+            "cinematic cut EyeRip must skip blend immediately, got {p_cut:?}"
+        );
+        assert_eq!(layer.actor_crossfade_alpha("marcus"), None);
+
+        // Frame 5: inferred dt mode (`dt = None`) + teleport (> 250 uu) skips blend cleanly.
+        inst.anim_role = StoryAnimRole::Idle;
+        inst.anim_time_sec = 0.0;
+        let _ = eval_upper(&mut layer, &inst, None);
+        inst.feet_pos_uu = [400.0, 0.0, 0.0];
+        inst.anim_role = StoryAnimRole::Move;
+        inst.anim_time_sec = 0.0;
+        let p_tp = eval_upper(&mut layer, &inst, None);
+        assert!(
+            (p_tp[2] - 30.0).abs() < 1e-2,
+            "teleport > 250 uu must skip cross-fade, got {p_tp:?}"
+        );
+        assert_eq!(layer.actor_crossfade_alpha("marcus"), None);
+    }
+
+    #[test]
+    fn claptrap_wheel_spin_accumulates_proportionally_and_stays_stable_when_stationary() {
+        // 1. Wheel bone matcher picks `Bone_Wheel` and ignores `Bone_WheelFulcrum`.
+        let axis_root_q = [0.5f32, -0.5, 0.5, -0.5];
+        // Under Bone_ROOT=[0.5,-0.5,0.5,-0.5], local -Y maps to model +Z.
+        // Place wheel hub at model [0, 0, 14] -> local [0, -14, 0].
+        let claptrap_mesh = SkeletalMesh::new(
+            vec![
+                Bone::new("Bone_ROOT", None, BoneTransform::new(axis_root_q, [0.0, 0.0, 0.0])),
+                Bone::new("Bone_WheelFulcrum", Some(0), BoneTransform::IDENTITY),
+                Bone::new(
+                    "Bone_Chassis",
+                    Some(1),
+                    BoneTransform::new([0.0, 0.0, 0.0, 1.0], [0.0, -50.0, 0.0]),
+                ),
+                Bone::new(
+                    "Bone_Wheel",
+                    Some(1),
+                    BoneTransform::new([0.0, 0.0, 0.0, 1.0], [0.0, -14.0, 0.0]),
+                ),
+            ],
+            vec![
+                SkinVertex::new([-10.0, 0.0, 0.0], [0.0, 0.0], 0, vec![Influence::new(3, 1.0)]),
+                SkinVertex::new([10.0, 0.0, 0.0], [1.0, 0.0], 1, vec![Influence::new(3, 1.0)]),
+                SkinVertex::new([0.0, 0.0, 28.0], [0.5, 1.0], 2, vec![Influence::new(3, 1.0)]),
+                SkinVertex::new([0.0, 0.0, 80.0], [0.5, 1.0], 3, vec![Influence::new(2, 1.0)]),
+            ],
+            vec![0, 1, 2],
+            vec![SkinSection::new(0, 0, 1)],
+            vec!["Mati_ClapTrapBody".to_string()],
+        );
+        let skel = Skeleton::new(&claptrap_mesh).expect("valid synthetic Claptrap skeleton");
+        assert_eq!(
+            locate_claptrap_wheel_bone(&skel),
+            Some(3),
+            "must select Bone_Wheel (idx 3), never Bone_WheelFulcrum (idx 1)"
+        );
+
+        // 2. Unit checks for wheel roll angle math.
+        assert_eq!(claptrap_wheel_delta_angle_rad([0.0, 0.0], [0.0, 0.0], 0.0, 1.0, 0.1), 0.0);
+        // 4 uu/s <= 5 uu/s minimum speed -> zero spin.
+        assert_eq!(claptrap_wheel_delta_angle_rad([0.0, 0.0], [0.4, 0.0], 0.0, 1.0, 0.1), 0.0);
+        // 28 uu forward in 0.2 s (140 uu/s) with R=14 uu -> +2.0 rad.
+        let fwd_rad = claptrap_wheel_delta_angle_rad([0.0, 0.0], [28.0, 0.0], 0.0, 1.0, 0.2);
+        assert!((fwd_rad - 2.0).abs() < 1e-6, "expected +2.0 rad, got {fwd_rad:?}");
+        // 14 uu backward -> -1.0 rad.
+        let rev_rad = claptrap_wheel_delta_angle_rad([14.0, 0.0], [0.0, 0.0], 0.0, 1.0, 0.1);
+        assert!((rev_rad - (-1.0)).abs() < 1e-6, "expected -1.0 rad, got {rev_rad:?}");
+        // Teleport > 250 uu -> zero spin.
+        assert_eq!(claptrap_wheel_delta_angle_rad([0.0, 0.0], [300.0, 0.0], 0.0, 1.0, 0.1), 0.0);
+
+        // 3. Full StoryActorLayer evaluation: rolling forward 1/4 turn rotates top of wheel
+        //    from [0, 0, 28] to [+14, 0, 14] while chassis bone stays completely fixed.
+        let tmpl = StoryActorTemplate::from_parts(
+            StoryActorArchetype::Claptrap,
+            claptrap_mesh,
+            None,
+            Vec::new(),
+            DetMap::new(),
+            0.0,
+        )
+        .expect("Claptrap template builds");
+        assert_eq!(tmpl.claptrap_wheel_bone, Some(3));
+
+        let mut layer = StoryActorLayer::new();
+        layer.templates.insert(StoryActorArchetype::Claptrap, tmpl);
+
+        let mut inst = StoryActorDrawInstance::new("claptrap", StoryActorArchetype::Claptrap, [0.0, 0.0, 0.0], 0.0);
+        // Frame 0: initial stationary frame.
+        let r0 = layer.evaluate_cpu_frame_for_test([0.0, 0.0, 1.0], &[inst.clone()], Some(0.1), |_, _| None);
+        assert_eq!(layer.actor_wheel_angle_rad("claptrap"), Some(0.0));
+        let top0 = r0[0].1[3].apply([0.0, 0.0, 28.0, 1.0]);
+        assert!((top0[0]).abs() < 1e-3 && (top0[2] - 28.0).abs() < 1e-3);
+
+        // Frame 1: roll forward by R * pi/2 (~21.991 uu) in 0.2 s -> +pi/2 rad quarter-turn!
+        let quarter_turn_dist = (f64::from(CLAPTRAP_WHEEL_RADIUS_UU) * std::f64::consts::FRAC_PI_2) as f32;
+        inst.feet_pos_uu = [quarter_turn_dist, 0.0, 0.0];
+        inst.anim_role = StoryAnimRole::Move;
+        let r1 = layer.evaluate_cpu_frame_for_test([0.0, 0.0, 1.0], &[inst.clone()], Some(0.2), |_, _| None);
+        let angle1 = layer.actor_wheel_angle_rad("claptrap").expect("tracked angle");
+        assert!(
+            (angle1 - std::f64::consts::FRAC_PI_2).abs() < 1e-4,
+            "expected quarter-turn pi/2 rad, got {angle1:?}"
+        );
+        // Top of tire [0, 0, 28] (14 uu above hub [0, 0, 14]) rotates +90 deg forward to [+14, 0, 14]!
+        let top1 = r1[0].1[3].apply([0.0, 0.0, 28.0, 1.0]);
+        assert!(
+            (top1[0] - 14.0).abs() < 1e-2 && top1[1].abs() < 1e-2 && (top1[2] - 14.0).abs() < 1e-2,
+            "quarter-turn forward wheel roll must place top tire vertex at [+14, 0, 14], got {top1:?}"
+        );
+        // Chassis vertex [0, 0, 80] on Bone_Chassis (idx 2) must remain completely stationary!
+        let chassis1 = r1[0].1[2].apply([0.0, 0.0, 80.0, 1.0]);
+        assert!(
+            chassis1[0].abs() < 1e-2 && chassis1[1].abs() < 1e-2 && (chassis1[2] - 80.0).abs() < 1e-2,
+            "wheel spin must not rotate Claptrap's chassis, got {chassis1:?}"
+        );
+
+        // Frame 2: stationary -> wheel angle holds steady without drifting.
+        let _ = layer.evaluate_cpu_frame_for_test([0.0, 0.0, 1.0], &[inst], Some(0.2), |_, _| None);
+        let angle2 = layer.actor_wheel_angle_rad("claptrap").expect("tracked angle");
+        assert!(
+            (angle2 - angle1).abs() < 1e-9,
+            "stationary Claptrap wheel must stay stable: before={angle1:?} after={angle2:?}"
+        );
+    }
+
+    #[test]
+    fn contact_shadows_track_matinee_xy_ground_floor_z_and_fade_with_height() {
+        // 1. Direct projection & height attenuation check.
+        let half_xy = [16.0f32, 12.0];
+        let actor_xy = [100.0f32, 50.0];
+        let sun_up = [0.0f32, 0.0, 1.0];
+        let project_h = |h: f32| {
+            project_actor_ground_shadow(half_xy, 60.0, actor_xy, 20.0, h, 0.0, 1.0, sun_up)
+        };
+        let grounded = project_h(0.0).expect("grounded shadow");
+        assert!((grounded.center[0] - 100.0).abs() < 1e-4);
+        assert!((grounded.center[1] - 50.0).abs() < 1e-4);
+        assert!((grounded.center[2] - 23.5).abs() < 1e-4);
+        assert!((grounded.opacity - SHADOW_BASE_OPACITY).abs() < 1e-6);
+
+        let mid_air = project_h(80.0).expect("mid-air shadow");
+        let high_air = project_h(160.0).expect("high-air shadow");
+        assert!((mid_air.center[2] - 23.5).abs() < 1e-4, "shadow must stay pinned to floor Z");
+        assert!((high_air.center[2] - 23.5).abs() < 1e-4, "shadow must stay pinned to floor Z");
+        assert!(
+            grounded.opacity > mid_air.opacity && mid_air.opacity > high_air.opacity && high_air.opacity > 0.0,
+            "shadow opacity must soften with altitude: grounded={:?} mid={:?} high={:?}",
+            grounded.opacity,
+            mid_air.opacity,
+            high_air.opacity
+        );
+        assert!(
+            mid_air.radius_major_uu > grounded.radius_major_uu
+                && high_air.radius_major_uu > mid_air.radius_major_uu,
+            "penumbra radius must soften/widen with altitude"
+        );
+        // Above SHADOW_MAX_HEIGHT_UU -> fades completely out.
+        assert!(project_h(SHADOW_MAX_HEIGHT_UU).is_none());
+
+        // 2. End-to-end StoryActorLayer Matinee override test (InterpData_11 scenario:
+        //    grounded Claptrap -> lifted during EyeRipVictim + newly spawned airborne KD prop -> KD lands).
+        let mk_mesh = || {
+            let inf = vec![Influence::new(0, 1.0)];
+            SkeletalMesh::new(
+                vec![Bone::new("Root", None, BoneTransform::IDENTITY)],
+                vec![
+                    SkinVertex::new([-15.0, -15.0, 0.0], [0.0, 0.0], 0, inf.clone()),
+                    SkinVertex::new([15.0, 15.0, 0.0], [1.0, 0.0], 1, inf.clone()),
+                    SkinVertex::new([0.0, 0.0, 80.0], [0.5, 1.0], 2, inf),
+                ],
+                vec![0, 1, 2],
+                vec![SkinSection::new(0, 0, 1)],
+                vec!["SynthShadowMat".to_string()],
+            )
+        };
+        let mut layer = StoryActorLayer::new();
+        for arch in [StoryActorArchetype::Claptrap, StoryActorArchetype::BossKnuckleDragger] {
+            let tpl = StoryActorTemplate::from_parts(arch, mk_mesh(), None, Vec::new(), DetMap::new(), 0.0).unwrap();
+            layer.templates.insert(arch, tpl);
+        }
+
+        let floor_z = 100.0f32;
+        let dt_step = Some(0.05f32);
+
+        // Frame 0: Claptrap grounded on shelter floor Z=100.
+        let ct_ground = StoryActorDrawInstance::new("claptrap", StoryActorArchetype::Claptrap, [200.0, 50.0, floor_z], 0.0);
+        let f0 = layer.evaluate_cpu_frame_for_test(sun_up, &[ct_ground], dt_step, |_, _| None);
+        let sh0 = f0[0].2.expect("grounded Claptrap emits shadow");
+        assert!((sh0.center[0] - 200.0).abs() < 1e-3);
+        assert!((sh0.center[1] - 50.0).abs() < 1e-3);
+        assert!((sh0.center[2] - (floor_z + 3.5)).abs() < 1e-3);
+        assert!((sh0.opacity - SHADOW_BASE_OPACITY).abs() < 1e-6);
+
+        // Frame 1: EyeRip Matinee override! Claptrap lifted +80 uu at live XY [230, 75], and
+        // Knuckle Dragger leaps +160 uu above the shelter floor at live XY [260, 90].
+        let mut ct_matinee = StoryActorDrawInstance::new("claptrap", StoryActorArchetype::Claptrap, [230.0, 75.0, floor_z + 80.0], 0.0);
+        ct_matinee.anim_role = StoryAnimRole::EyeRipVictim;
+        ct_matinee.matinee_driven = true;
+
+        let mut kd_matinee = StoryActorDrawInstance::new(
+            "eye_rip_knuckle_dragger_prop", StoryActorArchetype::BossKnuckleDragger, [260.0, 90.0, floor_z + 160.0], 0.0,
+        );
+        kd_matinee.anim_role = StoryAnimRole::EyeRip;
+        kd_matinee.matinee_driven = true;
+
+        let f1 = layer.evaluate_cpu_frame_for_test(sun_up, &[ct_matinee.clone(), kd_matinee.clone()], dt_step, |_, _| None);
+        assert_eq!(layer.active_ground_shadows().len(), 2, "both Matinee actors must emit shadows");
+        let sh_ct = f1.iter().find(|r| r.0 == "claptrap").unwrap().2.expect("Claptrap Matinee shadow");
+        let sh_kd = f1.iter().find(|r| r.0 == "eye_rip_knuckle_dragger_prop").unwrap().2.expect("KD Matinee shadow");
+        // Live XY tracking during Matinee override:
+        assert!((sh_ct.center[0] - 230.0).abs() < 1e-3 && (sh_ct.center[1] - 75.0).abs() < 1e-3);
+        assert!((sh_kd.center[0] - 260.0).abs() < 1e-3 && (sh_kd.center[1] - 90.0).abs() < 1e-3);
+        // Floor Z grounding (NOT floating mid-air at 183.5 or 263.5!):
+        assert!((sh_ct.center[2] - (floor_z + 3.5)).abs() < 1e-3);
+        assert!((sh_kd.center[2] - (floor_z + 3.5)).abs() < 1e-3);
+        // Height attenuation: grounded (0.55) > Claptrap (+80) > KD (+160) > 0:
+        assert!(SHADOW_BASE_OPACITY > sh_ct.opacity && sh_ct.opacity > sh_kd.opacity && sh_kd.opacity > 0.0);
+
+        // Frame 2: KD lands at live XY [245, 80, floor_z] -> shadow tightens back to full opacity.
+        kd_matinee.feet_pos_uu = [245.0, 80.0, floor_z];
+        let f2 = layer.evaluate_cpu_frame_for_test(sun_up, &[ct_matinee, kd_matinee.clone()], dt_step, |_, _| None);
+        let sh_kd_landed = f2.iter().find(|r| r.0 == "eye_rip_knuckle_dragger_prop").unwrap().2.expect("landed KD Matinee shadow");
+        assert!((sh_kd_landed.center[0] - 245.0).abs() < 1e-3 && (sh_kd_landed.center[1] - 80.0).abs() < 1e-3);
+        assert!((sh_kd_landed.center[2] - (floor_z + 3.5)).abs() < 1e-3);
+        assert!((sh_kd_landed.opacity - SHADOW_BASE_OPACITY).abs() < 1e-6);
+
+        // Explicit floor-Z override via `set_actor_ground_z` projects cleanly onto custom floor Z.
+        layer.set_actor_ground_z("eye_rip_knuckle_dragger_prop", 40.0);
+        let f3 = layer.evaluate_cpu_frame_for_test(sun_up, &[kd_matinee], dt_step, |_, _| None);
+        let sh_override = f3[0].2.expect("explicit floor-Z override shadow");
+        assert!((sh_override.center[2] - 43.5).abs() < 1e-3);
+        assert!(sh_override.opacity < SHADOW_BASE_OPACITY);
+        layer.clear_actor_ground_z_overrides();
     }
 }

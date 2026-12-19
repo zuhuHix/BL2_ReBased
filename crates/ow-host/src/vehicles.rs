@@ -27,8 +27,10 @@
 //! No game-derived assets, coordinates, or payloads are embedded (`AGENTS.md` rule 1), and all
 //! unit tests use synthetic fixtures only (`AGENTS.md` rule 9).
 
+use std::collections::BTreeMap;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
+use ow_assets::movement::{CollisionWorld, Shape};
 use ow_core::num::{atan2_f64, cos_f64, exp_f64, pow_f64, sin_f64, sqrt_f64};
 
 /// Maximum number of Catch-A-Ride vehicles deployed simultaneously on one map (`UNVERIFIED`
@@ -111,6 +113,64 @@ pub const DEFAULT_STATION_INTERACT_RADIUS_UU: f64 = 350.0;
 pub const DEFAULT_VEHICLE_ENTER_RADIUS_UU: f64 = 320.0;
 /// Time (seconds) a destroyed vehicle wreck lingers before respawn timer finishes (`UNVERIFIED`).
 pub const VEHICLE_DESTROYED_LINGER_SEC: f32 = 4.0;
+
+/// Minimum surface normal Z treated as driveable terrain/ramp instead of a blocking wall (`~56.6` deg; `UNVERIFIED`).
+pub const VEHICLE_WALKABLE_FLOOR_Z: f64 = 0.55;
+/// Maximum front-wheel visual steering deflection in radians (`~32.1` deg; `UNVERIFIED`).
+pub const MAX_FRONT_WHEEL_STEER_RAD: f64 = 0.56;
+/// Wall standoff distance (uu) maintained by [`VehicleInstance::compute_chase_camera_with_collision`] (`UNVERIFIED`).
+pub const CHASE_CAM_WALL_STANDOFF_UU: f64 = 18.0;
+/// Minimum planar speed (uu/s) required for [`VehicleInstance::evaluate_ramming_impacts`] to deal
+/// ramming damage & knockback (`UNVERIFIED` host stand-in).
+pub const RAM_IMPACT_MIN_SPEED_UU: f32 = 260.0;
+/// Per-target ramming impact cooldown (seconds) so a single pass does not hit every tick (`UNVERIFIED`).
+pub const RAM_TARGET_COOLDOWN_SEC: f32 = 0.65;
+
+/// Exponential visual steering convergence rate (1/s) for front wheels (`UNVERIFIED`).
+const STEER_VISUAL_RATE_PER_SEC: f64 = 12.0;
+/// Maximum wall-slide collision sweep iterations per physics tick (`UNVERIFIED`).
+const MAX_WALL_SLIDE_ITERS: usize = 4;
+/// Maximum single-tick upward ramp step climb in uu during hull collision sweeps (`UNVERIFIED`).
+const VEHICLE_MAX_STEP_UP_UU: f64 = 56.0;
+/// Upward ground probe start height above vehicle ground contact in uu (`UNVERIFIED`).
+const WHEEL_PROBE_UP_UU: f64 = 112.0;
+/// Fallback upward probe height when a low ceiling causes `start_solid` at [`WHEEL_PROBE_UP_UU`] (`UNVERIFIED`).
+const WHEEL_PROBE_FALLBACK_UP_UU: f64 = 48.0;
+/// Downward ground probe reach below vehicle ground contact in uu (`UNVERIFIED`).
+const WHEEL_PROBE_DOWN_UU: f64 = 640.0;
+/// Elastic bounce restitution applied along the wall normal on high-speed wall hits (`UNVERIFIED`).
+const WALL_BOUNCE_RESTITUTION: f64 = 0.12;
+/// Minimum inward wall impact speed (uu/s) needed to trigger elastic rebound (`UNVERIFIED`).
+const WALL_REBOUND_MIN_SPEED_UU: f64 = 120.0;
+/// Upper cap on elastic rebound speed (uu/s) after a wall impact (`UNVERIFIED`).
+const WALL_MAX_REBOUND_SPEED_UU: f64 = 220.0;
+/// Tangential wall-scrape drag rate (1/s) applied proportionally to impact obliquity (`UNVERIFIED`).
+const WALL_SCRAPE_DRAG_PER_SEC: f64 = 1.4;
+/// One-time tangential velocity fraction lost on hard high-speed wall slams (`UNVERIFIED`).
+const WALL_IMPACT_TANGENTIAL_LOSS: f64 = 0.18;
+/// Gentle front-bumper yaw deflection rate (rad/s) guiding glancing wall hits along the wall
+/// tangent so vehicles glide along barriers instead of wedging nose-first (`UNVERIFIED`).
+const WALL_SLIDE_YAW_DEFLECT_RAD_PER_SEC: f64 = 2.8;
+/// Minimum tangential alignment `|dot(fwd, wall_tangent)|` required for glancing yaw deflection
+/// (below this threshold a head-on slam stops cleanly without twisting; `UNVERIFIED`).
+const WALL_SLIDE_YAW_MIN_TANGENT_DOT: f64 = 0.20;
+/// Half-height (uu) for zero-radius vertical ground probe cylinders so both convex hulls and
+/// zero-thickness [`ow_assets::movement::Brush::from_triangle`] terrain meshes resolve exact
+/// surface height (`z_surface = hit.end[2] - WHEEL_PROBE_HALF_HEIGHT_UU`; `UNVERIFIED`).
+const WHEEL_PROBE_HALF_HEIGHT_UU: f64 = 2.0;
+/// Roof pivot offset above chassis half-height used as chase-camera occlusion trace origin (`UNVERIFIED`).
+const CHASE_CAM_PIVOT_ABOVE_ROOF_UU: f64 = 42.0;
+/// Extra horizontal padding (uu) around the vehicle hull OBB for ramming impact detection (`UNVERIFIED`).
+const RAM_HULL_PADDING_UU: f64 = 16.0;
+/// Base horizontal knockback impulse (uu/s) imparted by high-speed vehicle ramming (`UNVERIFIED`).
+const RAM_KNOCKBACK_BASE_UU_S: f64 = 520.0;
+/// Base upward knockback lift (uu/s) imparted by high-speed vehicle ramming (`UNVERIFIED`).
+const RAM_KNOCKBACK_UP_UU_S: f64 = 240.0;
+/// Maximum queued shots retained for [`VehicleInstance::take_turret_shots`] if never drained (`UNVERIFIED`).
+const MAX_PENDING_TURRET_SHOTS: usize = 32;
+/// Huge angle wrap threshold so cumulative `wheel_spin_rad` grows monotonically over normal sessions
+/// without losing `f32` precision over multi-hour drives (`UNVERIFIED`).
+const MAX_CUMULATIVE_WHEEL_SPIN_RAD: f64 = 1_000_000.0;
 
 /// Stand-in Catch-A-Ride station position for vehicle-enabled maps (`UNVERIFIED` clean-room placeholder).
 const DEFAULT_STANDIN_STATION_POS: [f64; 3] = [320.0, 0.0, 0.0];
@@ -265,6 +325,45 @@ impl VehicleChassisKind {
         }
     }
 
+    /// Approximate wheel tread half-width in uu for 3D solid tire rendering (`UNVERIFIED` host stand-in).
+    pub const fn wheel_half_width_uu(self) -> f32 {
+        match self {
+            Self::LightRunner => 14.0,
+            Self::BanditTechnical => 18.0,
+        }
+    }
+
+    /// Local wheel hub offsets `[FL, FR, RL, RR]` in UE3 vehicle space (`+X` forward, `+Y` right,
+    /// `+Z` up from ground contact; `UNVERIFIED` host stand-in).
+    pub const fn wheel_offsets_local_uu(self) -> [[f64; 3]; 4] {
+        let (fx, rx, ty, az) = match self {
+            Self::LightRunner => (88.0, -92.0, 74.0, 34.0),
+            Self::BanditTechnical => (112.0, -114.0, 88.0, 42.0),
+        };
+        [[fx, -ty, az], [fx, ty, az], [rx, -ty, az], [rx, ty, az]]
+    }
+
+    /// Optional cooked UE3 skeletal/static mesh lookup hints for this chassis (`UNVERIFIED`
+    /// object-name hints; no game assets or export indices are embedded).
+    pub const fn cooked_asset_hint(self) -> VehicleCookedAssetHint {
+        match self {
+            Self::LightRunner => VehicleCookedAssetHint {
+                archetype_key: "Veh_LightRunner",
+                candidate_packages: &["GD_Runner_SF", "Vehicle_Runner_SF", "Startup"],
+                mesh_name_hints: &["Veh_LightRunner", "Runner_Body", "LightRunner"],
+                wheel_bone_hints: &["Wheel_FL", "Wheel_FR", "Wheel_RL", "Wheel_RR"],
+                turret_bone_hint: "Turret_Yaw",
+            },
+            Self::BanditTechnical => VehicleCookedAssetHint {
+                archetype_key: "BanditTechnical",
+                candidate_packages: &["GD_BanditTechnical_SF", "Vehicle_BanditTechnical_SF", "Startup"],
+                mesh_name_hints: &["BanditTechnical", "Veh_BanditTechnical", "Technical_Body"],
+                wheel_bone_hints: &["Wheel_FL", "Wheel_FR", "Wheel_RL", "Wheel_RR"],
+                turret_bone_hint: "Turret_Yaw",
+            },
+        }
+    }
+
     /// Local turret muzzle mount offset `[x, y, z]` in uu (`UNVERIFIED` host stand-in).
     pub const fn turret_mount_offset_uu(self) -> [f64; 3] {
         match self {
@@ -383,6 +482,15 @@ impl VehicleTurretKind {
             Self::MachineGun => 0.0,
             Self::RocketLauncher => 260.0,
             Self::SawbladeLauncher => 180.0,
+        }
+    }
+
+    /// Barrel length from turret pivot to muzzle tip in uu (`UNVERIFIED` host stand-in).
+    pub const fn barrel_length_uu(self) -> f64 {
+        match self {
+            Self::MachineGun => 58.0,
+            Self::RocketLauncher => 44.0,
+            Self::SawbladeLauncher => 50.0,
         }
     }
 }
@@ -512,8 +620,20 @@ pub struct VehicleInstance {
     pub turret_cooldown_sec: f32,
     pub turret_yaw_rad: f64,
     pub turret_pitch_rad: f64,
-    /// Cumulative wheel roll angle in radians for 3D proxy animation.
+    /// Cumulative wheel roll angle in radians for 3D wheel animation.
     pub wheel_spin_rad: f32,
+    /// Live smoothed front-wheel steering deflection in radians (`+` steers right in UE3 `+Y`;
+    /// `UNVERIFIED` host stand-in).
+    pub steer_angle_rad: f32,
+    /// Whether the vehicle's tires were seated on a ground surface on the latest step (`UNVERIFIED`).
+    pub grounded: bool,
+    /// Latest 4-wheel collision ground probe heights `[FL, FR, RL, RR]` in world Z (`UNVERIFIED`).
+    pub wheel_ground_z: [Option<f64>; 4],
+    /// Horizontal wall surface normal from the latest hull collision impact, if any (`UNVERIFIED`).
+    pub last_wall_impact_normal: Option<[f64; 3]>,
+    /// Inward impact speed (uu/s) recorded against a wall on the latest tick (`0.0` if no wall hit;
+    /// `UNVERIFIED`).
+    pub last_wall_impact_speed_uu: f32,
     pub destroyed: bool,
     /// Remaining wreck linger/respawn countdown (seconds) after destruction.
     pub respawn_timer_sec: f32,
@@ -522,6 +642,10 @@ pub struct VehicleInstance {
     /// One-shot flag so destruction triggered via [`Self::apply_damage`] is also reported on the
     /// next [`Self::step`] tick.
     pending_destroyed_report: bool,
+    /// Bounded queue of fired turret shots drained by [`Self::take_turret_shots`].
+    pending_turret_shots: Vec<VehicleTurretShot>,
+    /// Deterministic per-target remaining ramming cooldowns (seconds) keyed by enemy entity ID.
+    ram_target_cooldowns: BTreeMap<u64, f32>,
 }
 
 impl VehicleInstance {
@@ -561,10 +685,17 @@ impl VehicleInstance {
             turret_yaw_rad: safe_yaw,
             turret_pitch_rad: 0.0,
             wheel_spin_rad: 0.0,
+            steer_angle_rad: 0.0,
+            grounded: false,
+            wheel_ground_z: [None; 4],
+            last_wall_impact_normal: None,
+            last_wall_impact_speed_uu: 0.0,
             destroyed: false,
             respawn_timer_sec: 0.0,
             shot_sequence: 0,
             pending_destroyed_report: false,
+            pending_turret_shots: Vec::new(),
+            ram_target_cooldowns: BTreeMap::new(),
         }
     }
 
@@ -631,6 +762,19 @@ impl VehicleInstance {
     /// Computes a 3rd-person trailing chase camera pose `(position, yaw_rad, pitch_rad)` orbiting
     /// behind the vehicle using `aim_yaw_rad` and `aim_pitch_rad` (`UNVERIFIED` host stand-in).
     pub fn chase_camera_pose(&self, aim_yaw_rad: f64, aim_pitch_rad: f64) -> ([f64; 3], f64, f64) {
+        self.compute_chase_camera_with_collision(aim_yaw_rad, aim_pitch_rad, None)
+    }
+
+    /// Computes a 3rd-person trailing chase camera pose `(position, yaw_rad, pitch_rad)` behind
+    /// and above the vehicle, tracing from the vehicle roof pivot to the desired camera eye
+    /// against `collision` and pulling the camera forward with [`CHASE_CAM_WALL_STANDOFF_UU`]
+    /// (`18 uu`) clearance whenever a wall or cliff lies behind the vehicle (`UNVERIFIED`).
+    pub fn compute_chase_camera_with_collision(
+        &self,
+        aim_yaw_rad: f64,
+        aim_pitch_rad: f64,
+        collision: Option<&CollisionWorld>,
+    ) -> ([f64; 3], f64, f64) {
         let safe_pos = sanitize_vec3_f64(self.position, [0.0, 0.0, 0.0]);
         let cam_yaw = sanitize_angle_rad(aim_yaw_rad, self.yaw_rad);
         let cam_pitch = if aim_pitch_rad.is_finite() {
@@ -650,14 +794,71 @@ impl VehicleInstance {
             0.0
         };
         let dist = CHASE_CAM_DISTANCE_UU + glow * CHASE_CAM_BOOST_PULLBACK_UU;
-        let anchor_z =
-            safe_pos[2] + f64::from(self.chassis.half_extents_uu()[2]) + CHASE_CAM_HEIGHT_UU;
+        let hz = f64::from(self.chassis.half_extents_uu()[2]);
+        let anchor_z = safe_pos[2] + hz + CHASE_CAM_HEIGHT_UU;
 
         let cam_x = safe_pos[0] - look[0] * dist;
         let cam_y = safe_pos[1] - look[1] * dist;
         let min_z = safe_pos[2] + CHASE_CAM_MIN_Z_CLEARANCE_UU;
         let cam_z = (anchor_z - look[2] * dist).max(min_z);
-        ([cam_x, cam_y, cam_z], cam_yaw, cam_pitch)
+        let desired_eye = [cam_x, cam_y, cam_z];
+
+        let Some(world) = collision.filter(|w| !w.brushes().is_empty()) else {
+            return (desired_eye, cam_yaw, cam_pitch);
+        };
+
+        // Roof pivot sits safely above the cabin roof along the vehicle's center line.
+        let pivot = [
+            safe_pos[0],
+            safe_pos[1],
+            safe_pos[2] + hz + CHASE_CAM_PIVOT_ABOVE_ROOF_UU,
+        ];
+        // A capsule with radius == half_height is a sphere of radius CHASE_CAM_WALL_STANDOFF_UU,
+        // shifting every brush plane outward by 18 uu along its surface normal so the chase camera
+        // maintains clean wall standoff even at grazing angles (`UNVERIFIED`).
+        let cam_sphere = Shape::Capsule {
+            radius: CHASE_CAM_WALL_STANDOFF_UU,
+            half_height: CHASE_CAM_WALL_STANDOFF_UU,
+        };
+        let sphere_hit = world.trace(&cam_sphere, pivot, desired_eye);
+        if !sphere_hit.start_solid {
+            if sphere_hit.blocked() && is_finite_vec3(sphere_hit.end) {
+                return (sphere_hit.end, cam_yaw, cam_pitch);
+            }
+            return (desired_eye, cam_yaw, cam_pitch);
+        }
+
+        // Fallback when the roof pivot itself lies within 18 uu of a low tunnel ceiling or wall:
+        // trace a 1 uu capsule probe (works on both hulls and zero-thickness triangle meshes) and
+        // pull back along the ray toward the pivot by the wall standoff distance.
+        const TIGHT_PROBE: Shape = Shape::Capsule {
+            radius: 1.0,
+            half_height: 1.0,
+        };
+        let ray_hit = world.trace(&TIGHT_PROBE, pivot, desired_eye);
+        if ray_hit.start_solid {
+            return (pivot, cam_yaw, cam_pitch);
+        }
+        if ray_hit.blocked() && is_finite_vec3(ray_hit.end) {
+            let rx = desired_eye[0] - pivot[0];
+            let ry = desired_eye[1] - pivot[1];
+            let rz = desired_eye[2] - pivot[2];
+            let ray_len = sqrt_f64(rx * rx + ry * ry + rz * rz);
+            if ray_len.is_finite() && ray_len > 1e-6 {
+                let hit_dist = (ray_hit.fraction * ray_len - CHASE_CAM_WALL_STANDOFF_UU).max(0.0);
+                let frac = (hit_dist / ray_len).clamp(0.0, 1.0);
+                let pulled = [
+                    pivot[0] + rx * frac,
+                    pivot[1] + ry * frac,
+                    pivot[2] + rz * frac,
+                ];
+                if is_finite_vec3(pulled) {
+                    return (pulled, cam_yaw, cam_pitch);
+                }
+            }
+            return (ray_hit.end, cam_yaw, cam_pitch);
+        }
+        (desired_eye, cam_yaw, cam_pitch)
     }
 
     /// Builds a 3D render proxy snapshot for `play/drawer.rs` (`UNVERIFIED` host stand-in).
@@ -677,11 +878,7 @@ impl VehicleInstance {
             } else {
                 0.0
             },
-            boost_glow: if self.boost_glow.is_finite() {
-                self.boost_glow.clamp(0.0, 1.0)
-            } else {
-                0.0
-            },
+            boost_glow: if self.boost_glow.is_finite() { self.boost_glow.clamp(0.0, 1.0) } else { 0.0 },
         }
     }
 
@@ -705,7 +902,29 @@ impl VehicleInstance {
         ground_normal: Option<[f64; 3]>,
         dt_sec: f32,
     ) -> VehicleStepReport {
+        self.step_with_collision(input, ground_z, ground_normal, dt_sec, None)
+    }
+
+    /// Advances vehicle driving physics with optional [`CollisionWorld`] multi-point hull
+    /// wall-slide collision and 4-wheel slope ground probing (`UNVERIFIED` host stand-in).
+    ///
+    /// - When `collision` is `Some(world)` with non-empty brushes, sweeps a 3-point longitudinal
+    ///   chassis hull (front bumper, center cabin, rear bumper) against walls/cliffs with elastic
+    ///   wall-slide deflection and impact speed clamping, climbs driveable ramps, and probes all 4
+    ///   wheel contact points + center onto terrain/brushes for height and pitch/roll grounding.
+    /// - When `collision` is `None` (or probes miss terrain), falls back cleanly to caller-supplied
+    ///   `ground_z` and `ground_normal` so existing callers keep full compatibility.
+    pub fn step_with_collision(
+        &mut self,
+        input: VehicleControlInput,
+        ground_z: Option<f64>,
+        ground_normal: Option<[f64; 3]>,
+        dt_sec: f32,
+        collision: Option<&CollisionWorld>,
+    ) -> VehicleStepReport {
         self.sanitize_internal_state();
+        self.last_wall_impact_normal = None;
+        self.last_wall_impact_speed_uu = 0.0;
 
         let mut report = VehicleStepReport::default();
 
@@ -726,13 +945,12 @@ impl VehicleInstance {
         }
         let dt_f32 = dt as f32;
 
-        // Tick destruction wreck timer.
+        // Tick destruction wreck timer, turret cooldown, and per-target ramming cooldowns.
         if self.destroyed {
             self.respawn_timer_sec = (self.respawn_timer_sec - dt_f32).max(0.0);
         }
-
-        // Tick turret cooldown regardless of seat state.
         self.turret_cooldown_sec = (self.turret_cooldown_sec - dt_f32).max(0.0);
+        self.tick_ram_cooldowns(dt_f32);
 
         // Sanitize control inputs.
         let active_driver = self.driver_seated && !self.destroyed;
@@ -747,6 +965,14 @@ impl VehicleInstance {
             0.0
         };
         let handbrake = active_driver && input.handbrake;
+
+        // Smooth front-wheel visual steering deflection regardless of ground speed.
+        let target_steer_rad = steer * MAX_FRONT_WHEEL_STEER_RAD;
+        let steer_alpha = 1.0 - exp_f64(-STEER_VISUAL_RATE_PER_SEC * dt);
+        self.steer_angle_rad = (f64::from(self.steer_angle_rad)
+            + (target_steer_rad - f64::from(self.steer_angle_rad)) * steer_alpha)
+            .clamp(-MAX_FRONT_WHEEL_STEER_RAD, MAX_FRONT_WHEEL_STEER_RAD)
+            as f32;
 
         // Boost fuel drain & delayed smooth recharge.
         let wants_boost = active_driver && input.boost && self.boost_fuel > 0.0;
@@ -864,24 +1090,63 @@ impl VehicleInstance {
         self.velocity[0] = fwd_x * v_fwd + right_x * v_lat;
         self.velocity[1] = fwd_y * v_fwd + right_y * v_lat;
 
-        // Horizontal position integration.
-        self.position[0] += self.velocity[0] * dt;
-        self.position[1] += self.velocity[1] * dt;
+        let active_world = collision.filter(|w| !w.brushes().is_empty());
+        let pos_before = self.position;
+        let desired_dx = self.velocity[0] * dt;
+        let desired_dy = self.velocity[1] * dt;
+
+        // Horizontal integration: multi-point hull sweep with wall-slide when a CollisionWorld is
+        // supplied; direct integration otherwise.
+        if let Some(world) = active_world {
+            self.sweep_hull_with_slide(world, [desired_dx, desired_dy], dt);
+        } else {
+            self.position[0] += desired_dx;
+            self.position[1] += desired_dy;
+        }
+
+        // 4-wheel (+ center) terrain ground probe onto CollisionWorld brushes when available,
+        // falling back cleanly to caller-supplied `ground_z` / `ground_normal`.
+        let (probed_z, probed_normal) = if let Some(world) = active_world {
+            self.probe_four_wheel_ground(world)
+        } else {
+            self.wheel_ground_z = [None; 4];
+            (None, None)
+        };
+        let resolved_ground_z = probed_z.or_else(|| ground_z.filter(|z| z.is_finite()));
+        let resolved_ground_normal = probed_normal.or(ground_normal);
 
         // Vertical ground snapping & airborne gravity.
-        let valid_ground_z = ground_z.filter(|z| z.is_finite());
-        match valid_ground_z {
+        let horiz_step = sqrt_f64(
+            (self.position[0] - pos_before[0]) * (self.position[0] - pos_before[0])
+                + (self.position[1] - pos_before[1]) * (self.position[1] - pos_before[1]),
+        );
+        let snap_tol = if self.grounded {
+            GROUND_SNAP_TOLERANCE_UU.max(horiz_step * 0.85)
+        } else {
+            GROUND_SNAP_TOLERANCE_UU
+        };
+        match resolved_ground_z {
             Some(gz) => {
-                if self.position[2] <= gz + GROUND_SNAP_TOLERANCE_UU && self.velocity[2] <= 50.0 {
-                    self.position[2] = gz;
+                // Prevent teleporting onto a high overpass above the hull when probing collision.
+                let capped_gz = if probed_z.is_some() && gz > self.position[2] + VEHICLE_MAX_STEP_UP_UU {
+                    self.position[2] + VEHICLE_MAX_STEP_UP_UU
+                } else {
+                    gz
+                };
+                if self.position[2] <= capped_gz + snap_tol && self.velocity[2] <= 50.0 {
+                    self.position[2] = capped_gz;
                     self.velocity[2] = 0.0;
+                    self.grounded = true;
                 } else {
                     self.velocity[2] =
                         (self.velocity[2] - VEHICLE_GRAVITY_UU * dt).max(-VEHICLE_MAX_FALL_SPEED_UU);
                     self.position[2] += self.velocity[2] * dt;
-                    if self.position[2] <= gz {
-                        self.position[2] = gz;
+                    if self.position[2] <= capped_gz {
+                        self.position[2] = capped_gz;
                         self.velocity[2] = 0.0;
+                        self.grounded = true;
+                    } else {
+                        self.grounded = false;
                     }
                 }
             }
@@ -889,24 +1154,39 @@ impl VehicleInstance {
                 // No floor surface supplied: damp vertical drift smoothly instead of falling into void.
                 self.velocity[2] *= exp_f64(-6.0 * dt);
                 self.position[2] += self.velocity[2] * dt;
+                self.grounded = false;
             }
         }
 
-        // Smooth pitch/roll alignment to supplied ground normal (UE3 left-handed Z-up axes).
-        let (target_pitch, target_roll) = target_slope_angles(self.yaw_rad, ground_normal);
+        // Smooth pitch/roll alignment to resolved ground normal (UE3 left-handed Z-up axes).
+        let (target_pitch, target_roll) = target_slope_angles(self.yaw_rad, resolved_ground_normal);
         let align_alpha = 1.0 - exp_f64(-SLOPE_ALIGN_RATE_PER_SEC * dt);
         self.pitch_rad = (self.pitch_rad + (target_pitch - self.pitch_rad) * align_alpha)
             .clamp(-MAX_SLOPE_TILT_RAD, MAX_SLOPE_TILT_RAD);
         self.roll_rad = (self.roll_rad + (target_roll - self.roll_rad) * align_alpha)
             .clamp(-MAX_SLOPE_TILT_RAD, MAX_SLOPE_TILT_RAD);
 
-        // Update planar speed and visual wheel rotation.
+        // Update planar speed and cumulative monotonic wheel rotation proportional to rolled distance.
         let planar_speed =
             sqrt_f64(self.velocity[0] * self.velocity[0] + self.velocity[1] * self.velocity[1]);
         self.speed_uu = planar_speed as f32;
         let wheel_radius = f64::from(self.chassis.wheel_radius_uu()).max(1.0);
-        let spin_delta = (v_fwd * dt) / wheel_radius;
-        self.wheel_spin_rad = wrap_angle_rad(f64::from(self.wheel_spin_rad) + spin_delta) as f32;
+        let rolled_dist = if active_world.is_some() {
+            let post_cy = cos_f64(self.yaw_rad);
+            let post_sy = sin_f64(self.yaw_rad);
+            let horiz_fwd = (self.position[0] - pos_before[0]) * post_cy
+                + (self.position[1] - pos_before[1]) * post_sy;
+            let slope_cos = cos_f64(self.pitch_rad).max(0.5);
+            horiz_fwd / slope_cos
+        } else {
+            v_fwd * dt
+        };
+        let next_spin = f64::from(self.wheel_spin_rad) + rolled_dist / wheel_radius;
+        self.wheel_spin_rad = if next_spin.abs() > MAX_CUMULATIVE_WHEEL_SPIN_RAD {
+            next_spin.rem_euclid(TAU) as f32
+        } else {
+            next_spin as f32
+        };
 
         // Mounted turret aim tracking & firing cadence.
         if active_driver {
@@ -920,6 +1200,10 @@ impl VehicleInstance {
             if input.fire_turret && self.turret_cooldown_sec <= 0.0 {
                 let shot = self.emit_turret_shot();
                 report.shots_fired.push(shot);
+                if self.pending_turret_shots.len() >= MAX_PENDING_TURRET_SHOTS {
+                    self.pending_turret_shots.remove(0);
+                }
+                self.pending_turret_shots.push(shot);
                 self.turret_cooldown_sec = self.turret.fire_interval_sec();
                 self.shot_sequence = self.shot_sequence.wrapping_add(1);
             }
@@ -929,6 +1213,814 @@ impl VehicleInstance {
         report.boost_active = self.boost_active;
         report.ram_impulse_speed_uu = self.ram_impulse_speed();
         report
+    }
+
+    /// Multi-point 3-cylinder chassis sweep (front bumper, center cabin, rear bumper) against
+    /// `world` with driveable ramp climbing and elastic/sliding wall deflection (`UNVERIFIED`).
+    fn sweep_hull_with_slide(&mut self, world: &CollisionWorld, desired_xy: [f64; 2], dt: f64) {
+        if desired_xy[0] * desired_xy[0] + desired_xy[1] * desired_xy[1] <= 1e-12 {
+            return;
+        }
+        let [hx_f, hy_f, hz_f] = self.chassis.half_extents_uu();
+        let hx = f64::from(hx_f).max(24.0);
+        let hy = f64::from(hy_f).max(20.0);
+        let hz = f64::from(hz_f).max(24.0);
+
+        let radius = hy;
+        // Bottom of wall-collision hull clears driveable ramps up to ~28 deg while still catching
+        // walls, cliffs, buildings, and knee-high barriers (`UNVERIFIED` host stand-in).
+        let step_clear = (f64::from(self.chassis.wheel_radius_uu()) * 1.35).clamp(36.0, 60.0);
+        let half_height = (hz * 0.60).clamp(24.0, 56.0);
+        let hull_z_offset = step_clear + half_height;
+        let shape = Shape::Cylinder {
+            radius,
+            half_height,
+        };
+
+        let end_off = (hx - radius).max(0.0);
+        let probe_offsets = [end_off, 0.0, -end_off];
+        let fwd_x = cos_f64(self.yaw_rad);
+        let fwd_y = sin_f64(self.yaw_rad);
+        let pitch_sin = sin_f64(self.pitch_rad);
+
+        let init_fwd_step = desired_xy[0] * fwd_x + desired_xy[1] * fwd_y;
+        let init_dz = (init_fwd_step * pitch_sin).clamp(0.0, VEHICLE_MAX_STEP_UP_UU);
+        let mut rem = [desired_xy[0], desired_xy[1], init_dz];
+
+        for _ in 0..MAX_WALL_SLIDE_ITERS {
+            let rem_xy_sq = rem[0] * rem[0] + rem[1] * rem[1];
+            if !rem_xy_sq.is_finite() || rem_xy_sq <= 1e-10 {
+                break;
+            }
+
+            let mut earliest: Option<(usize, ow_assets::movement::Hit)> = None;
+            for (probe_idx, &off) in probe_offsets.iter().enumerate() {
+                let start = [
+                    self.position[0] + fwd_x * off,
+                    self.position[1] + fwd_y * off,
+                    self.position[2] + hull_z_offset + off * pitch_sin,
+                ];
+                let end = [start[0] + rem[0], start[1] + rem[1], start[2] + rem[2]];
+                let hit = world.trace(&shape, start, end);
+                if hit.blocked() {
+                    let is_earlier = match earliest {
+                        None => true,
+                        Some((_, prev)) => hit.fraction < prev.fraction,
+                    };
+                    if is_earlier {
+                        earliest = Some((probe_idx, hit));
+                    }
+                }
+            }
+
+            let Some((probe_idx, hit)) = earliest else {
+                self.position[0] += rem[0];
+                self.position[1] += rem[1];
+                self.position[2] += rem[2];
+                break;
+            };
+
+            // Driveable ramp/slope contact: advance to contact and tilt remaining travel along ramp.
+            if !hit.start_solid && hit.normal[2] >= VEHICLE_WALKABLE_FLOOR_Z {
+                let safe_f = (hit.fraction - 1e-4).max(0.0);
+                self.position[0] += rem[0] * safe_f;
+                self.position[1] += rem[1] * safe_f;
+                self.position[2] += rem[2] * safe_f;
+
+                let left = (1.0 - safe_f).max(0.0);
+                let rem_x = rem[0] * left;
+                let rem_y = rem[1] * left;
+                let ramp_dz = (-(rem_x * hit.normal[0] + rem_y * hit.normal[1])
+                    / hit.normal[2].max(VEHICLE_WALKABLE_FLOOR_Z))
+                .clamp(0.0, VEHICLE_MAX_STEP_UP_UU);
+                rem = [rem_x, rem_y, ramp_dz + 0.25];
+                continue;
+            }
+
+            // Solid wall/cliff/barrier contact: stop cleanly before penetration, deflect velocity,
+            // clamp severe head-on impacts, and slide remaining travel along the wall tangent.
+            let safe_f = if hit.start_solid { 0.0 } else { (hit.fraction - 1e-4).max(0.0) };
+            if safe_f > 0.0 {
+                self.position[0] += rem[0] * safe_f;
+                self.position[1] += rem[1] * safe_f;
+            }
+
+            let wall_normal = if !hit.start_solid {
+                normalize_vec3_f64([hit.normal[0], hit.normal[1], 0.0])
+            } else if probe_idx != 1 {
+                // Probe started solid at front/rear bumper: trace outward from center to find wall.
+                let off = probe_offsets[probe_idx];
+                let center_p = [
+                    self.position[0],
+                    self.position[1],
+                    self.position[2] + hull_z_offset,
+                ];
+                let end_p = [
+                    center_p[0] + fwd_x * off,
+                    center_p[1] + fwd_y * off,
+                    center_p[2] + off * pitch_sin,
+                ];
+                let probe_hit = world.trace(&shape, center_p, end_p);
+                if probe_hit.blocked() && !probe_hit.start_solid {
+                    normalize_vec3_f64([probe_hit.normal[0], probe_hit.normal[1], 0.0])
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let wn = wall_normal
+                .or_else(|| normalize_vec3_f64([-rem[0], -rem[1], 0.0]))
+                .unwrap_or([-1.0, 0.0, 0.0]);
+
+            let v_n = self.velocity[0] * wn[0] + self.velocity[1] * wn[1];
+            if v_n < 0.0 {
+                let impact_speed = -v_n;
+                self.last_wall_impact_normal = Some(wn);
+                self.last_wall_impact_speed_uu =
+                    self.last_wall_impact_speed_uu.max(impact_speed as f32);
+
+                let pre_spd = sqrt_f64(
+                    self.velocity[0] * self.velocity[0] + self.velocity[1] * self.velocity[1],
+                )
+                .max(1.0);
+                let obliquity = (impact_speed / pre_spd).clamp(0.0, 1.0);
+                let vt_x = self.velocity[0] - v_n * wn[0];
+                let vt_y = self.velocity[1] - v_n * wn[1];
+                let scrape_keep = exp_f64(-WALL_SCRAPE_DRAG_PER_SEC * obliquity * dt);
+                let impact_keep = if impact_speed > WALL_REBOUND_MIN_SPEED_UU {
+                    1.0 - WALL_IMPACT_TANGENTIAL_LOSS * obliquity
+                } else { 1.0 };
+                let tang_keep = (scrape_keep * impact_keep).clamp(0.35, 1.0);
+                let rebound = if impact_speed > WALL_REBOUND_MIN_SPEED_UU {
+                    (impact_speed * WALL_BOUNCE_RESTITUTION).min(WALL_MAX_REBOUND_SPEED_UU)
+                } else { 0.0 };
+                self.velocity[0] = vt_x * tang_keep + wn[0] * rebound;
+                self.velocity[1] = vt_y * tang_keep + wn[1] * rebound;
+
+                // Impact speed clamp on heavy head-on crashes so high-speed slams lose momentum.
+                if obliquity > 0.70 && impact_speed > 500.0 {
+                    let post_sq =
+                        self.velocity[0] * self.velocity[0] + self.velocity[1] * self.velocity[1];
+                    let max_post =
+                        (pre_spd * (1.0 - 0.55 * obliquity)).max(WALL_MAX_REBOUND_SPEED_UU);
+                    if post_sq > max_post * max_post {
+                        let scale = max_post / sqrt_f64(post_sq);
+                        self.velocity[0] *= scale;
+                        self.velocity[1] *= scale;
+                    }
+                }
+
+                // Gentle glancing-hit bumper yaw alignment along the wall tangent so oblique wall
+                // scrapes glide smoothly rather than wedging nose-first into the barrier.
+                if probe_idx == 0 {
+                    let tang = {
+                        let t1 = [-wn[1], wn[0]];
+                        if fwd_x * t1[0] + fwd_y * t1[1] >= 0.0 {
+                            t1
+                        } else {
+                            [wn[1], -wn[0]]
+                        }
+                    };
+                    let tang_dot = fwd_x * tang[0] + fwd_y * tang[1];
+                    if tang_dot > WALL_SLIDE_YAW_MIN_TANGENT_DOT {
+                        let target_yaw = atan2_f64(tang[1], tang[0]);
+                        let yaw_err = wrap_angle_rad(target_yaw - self.yaw_rad);
+                        let max_turn = WALL_SLIDE_YAW_DEFLECT_RAD_PER_SEC * dt;
+                        let step_turn = yaw_err.clamp(-max_turn, max_turn);
+                        self.yaw_rad = wrap_angle_rad(self.yaw_rad + step_turn);
+                    }
+                }
+            }
+
+            if hit.start_solid {
+                break;
+            }
+            let left = (1.0 - safe_f).max(0.0);
+            let rem_x = rem[0] * left;
+            let rem_y = rem[1] * left;
+            let into = rem_x * wn[0] + rem_y * wn[1];
+            if into < 0.0 {
+                rem = [rem_x - into * wn[0], rem_y - into * wn[1], 0.0];
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Probes all 4 wheel ground contact points `[FL, FR, RL, RR]` plus chassis center downward
+    /// against `world` to resolve terrain elevation and fitted slope normal (`UNVERIFIED`).
+    fn probe_four_wheel_ground(
+        &mut self,
+        world: &CollisionWorld,
+    ) -> (Option<f64>, Option<[f64; 3]>) {
+        let cy = cos_f64(self.yaw_rad);
+        let sy = sin_f64(self.yaw_rad);
+        let fwd_x = cy;
+        let fwd_y = sy;
+        let right_x = -sy;
+        let right_y = cy;
+        let base_z = self.position[2];
+
+        let wheel_locals = self.chassis.wheel_offsets_local_uu();
+        let mut wheel_zs = [None; 4];
+        let mut normal_sum = [0.0; 3];
+        let mut normal_hits = 0usize;
+        let mut wheel_z_sum = 0.0;
+        let mut wheel_hits = 0usize;
+
+        for (i, local) in wheel_locals.iter().enumerate() {
+            let wx = self.position[0] + fwd_x * local[0] + right_x * local[1];
+            let wy = self.position[1] + fwd_y * local[0] + right_y * local[1];
+            if let Some((gz, n)) = probe_ground_ray(world, wx, wy, base_z) {
+                wheel_zs[i] = Some(gz);
+                wheel_z_sum += gz;
+                wheel_hits += 1;
+                normal_sum[0] += n[0];
+                normal_sum[1] += n[1];
+                normal_sum[2] += n[2];
+                normal_hits += 1;
+            }
+        }
+        self.wheel_ground_z = wheel_zs;
+
+        let center_hit = probe_ground_ray(world, self.position[0], self.position[1], base_z);
+        if let Some((_, cn)) = center_hit {
+            normal_sum[0] += cn[0];
+            normal_sum[1] += cn[1];
+            normal_sum[2] += cn[2];
+            normal_hits += 1;
+        }
+
+        let resolved_z = if wheel_hits > 0 {
+            let avg_wheel_z = wheel_z_sum / (wheel_hits as f64);
+            match center_hit {
+                Some((cz, _)) if cz > avg_wheel_z => avg_wheel_z.max(cz - 8.0),
+                _ => avg_wheel_z,
+            }
+            .into()
+        } else {
+            center_hit.map(|(cz, _)| cz)
+        };
+
+        // Fit plane normal directly from front/rear and left/right wheel heights when >= 3 wheels
+        // contact terrain so pitch/roll tracks uneven snow hills and crests smoothly.
+        let fitted_normal = if wheel_hits >= 3 {
+            let front_z = average_pair(wheel_zs[0], wheel_zs[1]);
+            let rear_z = average_pair(wheel_zs[2], wheel_zs[3]);
+            let left_z = average_pair(wheel_zs[0], wheel_zs[2]);
+            let right_z = average_pair(wheel_zs[1], wheel_zs[3]);
+            let wheelbase = (wheel_locals[0][0] - wheel_locals[2][0]).abs().max(1.0);
+            let track = (wheel_locals[1][1] - wheel_locals[0][1]).abs().max(1.0);
+            match (front_z, rear_z, left_z, right_z) {
+                (Some(fz), Some(rz), Some(lz), Some(riz)) => {
+                    let s_fwd = (fz - rz) / wheelbase;
+                    let s_right = (riz - lz) / track;
+                    // cross([fwd_x, fwd_y, s_fwd], [right_x, right_y, s_right]) points upward (+Z).
+                    let nx = fwd_y * s_right - s_fwd * right_y;
+                    let ny = s_fwd * right_x - fwd_x * s_right;
+                    let nz = fwd_x * right_y - fwd_y * right_x;
+                    normalize_vec3_f64([nx, ny, nz])
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        let resolved_normal = fitted_normal.or_else(|| {
+            if normal_hits > 0 {
+                normalize_vec3_f64(normal_sum)
+            } else {
+                None
+            }
+        });
+        (resolved_z, resolved_normal)
+    }
+
+    /// Computes the world-space roof turret pivot, barrel tip muzzle position, and unit aim
+    /// direction for firing machine guns / rockets / sawblades (`UNVERIFIED` host stand-in).
+    pub fn turret_muzzle_pose(&self) -> VehicleTurretMuzzle {
+        let safe_pos = sanitize_vec3_f64(self.position, [0.0, 0.0, 0.0]);
+        let safe_yaw = sanitize_angle_rad(self.yaw_rad, 0.0);
+        let safe_pitch = sanitize_clamped_f64(self.pitch_rad, -MAX_SLOPE_TILT_RAD, MAX_SLOPE_TILT_RAD);
+        let safe_roll = sanitize_clamped_f64(self.roll_rad, -MAX_SLOPE_TILT_RAD, MAX_SLOPE_TILT_RAD);
+        let [fwd, right, up] = vehicle_axes(safe_yaw, safe_pitch, safe_roll);
+        let mount = self.chassis.turret_mount_offset_uu();
+        let pivot_pos = [
+            safe_pos[0] + fwd[0] * mount[0] + right[0] * mount[1] + up[0] * mount[2],
+            safe_pos[1] + fwd[1] * mount[0] + right[1] * mount[1] + up[1] * mount[2],
+            safe_pos[2] + fwd[2] * mount[0] + right[2] * mount[1] + up[2] * mount[2],
+        ];
+        let aim_yaw = sanitize_angle_rad(self.turret_yaw_rad, safe_yaw);
+        let aim_pitch = sanitize_clamped_f64(
+            self.turret_pitch_rad,
+            TURRET_MIN_PITCH_RAD,
+            TURRET_MAX_PITCH_RAD,
+        );
+        let cp = cos_f64(aim_pitch);
+        let sp = sin_f64(aim_pitch);
+        let cy = cos_f64(aim_yaw);
+        let sy = sin_f64(aim_yaw);
+        let aim_dir = normalize_vec3_f64([cp * cy, cp * sy, sp]).unwrap_or([1.0, 0.0, 0.0]);
+        let barrel_length_uu = self.turret.barrel_length_uu();
+        let muzzle_pos = [
+            pivot_pos[0] + aim_dir[0] * barrel_length_uu,
+            pivot_pos[1] + aim_dir[1] * barrel_length_uu,
+            pivot_pos[2] + aim_dir[2] * barrel_length_uu,
+        ];
+        VehicleTurretMuzzle {
+            pivot_pos,
+            muzzle_pos,
+            aim_dir,
+            yaw_rad: aim_yaw,
+            pitch_rad: aim_pitch,
+            barrel_length_uu,
+        }
+    }
+
+    /// Drains and returns all queued mounted-turret projectile shots emitted since the previous
+    /// call (`UNVERIFIED` host stand-in).
+    pub fn take_turret_shots(&mut self) -> Vec<VehicleTurretShot> {
+        std::mem::take(&mut self.pending_turret_shots)
+    }
+
+    /// Decrements per-target ramming hit cooldowns by `dt_sec` and prunes expired entries.
+    pub fn tick_ram_cooldowns(&mut self, dt_sec: f32) {
+        if !dt_sec.is_finite() || dt_sec <= 0.0 || self.ram_target_cooldowns.is_empty() {
+            return;
+        }
+        let dt = dt_sec.min(60.0);
+        self.ram_target_cooldowns.retain(|_, remaining| {
+            *remaining -= dt;
+            remaining.is_finite() && *remaining > 0.0
+        });
+    }
+
+    /// Evaluates high-speed vehicle ramming collisions against nearby enemy `targets`
+    /// (`speed > RAM_IMPACT_MIN_SPEED_UU`, i.e. `> 260 uu/s`), returning speed- and mass-scaled
+    /// damage + knockback impulses while enforcing [`RAM_TARGET_COOLDOWN_SEC`] per target ID so a
+    /// single pass does not hit 60 times/sec (`UNVERIFIED` host stand-in).
+    pub fn evaluate_ramming_impacts(
+        &mut self,
+        targets: &[VehicleRamTarget],
+    ) -> Vec<VehicleRamImpact> {
+        if self.destroyed || targets.is_empty() {
+            return Vec::new();
+        }
+        let safe_pos = sanitize_vec3_f64(self.position, [0.0, 0.0, 0.0]);
+        let safe_vel = sanitize_vec3_f64(self.velocity, [0.0, 0.0, 0.0]);
+        let safe_yaw = sanitize_angle_rad(self.yaw_rad, 0.0);
+        let vel_planar = sqrt_f64(safe_vel[0] * safe_vel[0] + safe_vel[1] * safe_vel[1]);
+        let state_spd = if self.speed_uu.is_finite() && self.speed_uu > 0.0 { f64::from(self.speed_uu) } else { 0.0 };
+        let eff_speed = vel_planar.max(state_spd) as f32;
+        if !eff_speed.is_finite() || eff_speed <= RAM_IMPACT_MIN_SPEED_UU {
+            return Vec::new();
+        }
+
+        let cy = cos_f64(safe_yaw);
+        let sy = sin_f64(safe_yaw);
+        let fwd_x = cy;
+        let fwd_y = sy;
+        let right_x = -sy;
+        let right_y = cy;
+
+        let motion_dir = if vel_planar > 1e-3 {
+            [safe_vel[0] / vel_planar, safe_vel[1] / vel_planar]
+        } else {
+            [fwd_x, fwd_y]
+        };
+
+        let [hx_f, hy_f, hz_f] = self.chassis.half_extents_uu();
+        let hx = f64::from(hx_f);
+        let hy = f64::from(hy_f);
+        let hz = f64::from(hz_f);
+
+        let excess = eff_speed - RAM_IMPACT_MIN_SPEED_UU;
+        let ref_span = (self.chassis.top_speed_uu() - RAM_IMPACT_MIN_SPEED_UU).max(1.0);
+        let speed_ratio = (excess / ref_span).max(0.08);
+        let mass_mult = self.chassis.ram_damage_mult();
+        let base_damage = RAM_DAMAGE_BASE_AT_TOP_SPEED * speed_ratio * mass_mult * level_scale(self.level);
+        let kb_horiz =
+            f64::from(RAM_KNOCKBACK_BASE_UU_S) * (0.45 + 0.85 * f64::from(speed_ratio)) * f64::from(mass_mult);
+        let kb_up = f64::from(RAM_KNOCKBACK_UP_UU_S) * (0.50 + 0.50 * f64::from(speed_ratio).min(1.5));
+
+        let mut impacts = Vec::new();
+        for target in targets {
+            if !is_finite_vec3(target.position)
+                || !target.radius_uu.is_finite()
+                || target.radius_uu < 0.0
+            {
+                continue;
+            }
+            if self
+                .ram_target_cooldowns
+                .get(&target.target_id)
+                .is_some_and(|&rem| rem > 0.0)
+            {
+                continue;
+            }
+
+            let rel_x = target.position[0] - safe_pos[0];
+            let rel_y = target.position[1] - safe_pos[1];
+            let rel_z = target.position[2] - safe_pos[2];
+            if rel_z < -64.0 || rel_z > hz * 2.0 + 84.0 {
+                continue;
+            }
+
+            // Oriented 2D box-vs-circle overlap against the vehicle chassis footprint.
+            let local_x = rel_x * fwd_x + rel_y * fwd_y;
+            let local_y = rel_x * right_x + rel_y * right_y;
+            let dx = (local_x.abs() - hx).max(0.0);
+            let dy = (local_y.abs() - hy).max(0.0);
+            let reach = target.radius_uu + RAM_HULL_PADDING_UU;
+            if dx * dx + dy * dy > reach * reach {
+                continue;
+            }
+
+            // Blend vehicle travel direction (70%) with radial push-out (30%) for crisp toss arcs.
+            let rel_horiz_len = sqrt_f64(rel_x * rel_x + rel_y * rel_y);
+            let radial = if rel_horiz_len > 1e-3 {
+                [rel_x / rel_horiz_len, rel_y / rel_horiz_len]
+            } else {
+                motion_dir
+            };
+            let blend_x = motion_dir[0] * 0.70 + radial[0] * 0.30;
+            let blend_y = motion_dir[1] * 0.70 + radial[1] * 0.30;
+            let blend_len = sqrt_f64(blend_x * blend_x + blend_y * blend_y);
+            let kb_dir = if blend_len > 1e-6 {
+                [blend_x / blend_len, blend_y / blend_len]
+            } else {
+                motion_dir
+            };
+
+            self.ram_target_cooldowns
+                .insert(target.target_id, RAM_TARGET_COOLDOWN_SEC);
+            impacts.push(VehicleRamImpact {
+                target_id: target.target_id,
+                impact_point: target.position,
+                damage: base_damage,
+                knockback_impulse_uu: [kb_dir[0] * kb_horiz, kb_dir[1] * kb_horiz, kb_up],
+                impact_speed_uu: eff_speed,
+            });
+        }
+        impacts
+    }
+
+    /// Builds a complete multi-part solid 3D vehicle render descriptor list (chassis, hood,
+    /// rollcage/cab, bumpers, bed/spoiler, 4 independently steered & spinning wheels + hubs,
+    /// roof-mounted swivel turret + barrel, headlights, and boost thruster nozzles/flames) in
+    /// world space (`UNVERIFIED` host stand-in geometry).
+    pub fn build_vehicle_render_parts(&self) -> Vec<VehicleRenderPart> {
+        let safe_pos = sanitize_vec3_f64(self.position, [0.0, 0.0, 0.0]);
+        let safe_yaw = sanitize_angle_rad(self.yaw_rad, 0.0);
+        let safe_pitch = sanitize_clamped_f64(self.pitch_rad, -MAX_SLOPE_TILT_RAD, MAX_SLOPE_TILT_RAD);
+        let safe_roll = sanitize_clamped_f64(self.roll_rad, -MAX_SLOPE_TILT_RAD, MAX_SLOPE_TILT_RAD);
+        let [fwd, right, up] = vehicle_axes(safe_yaw, safe_pitch, safe_roll);
+
+        let to_world = |lx: f64, ly: f64, lz: f64| -> [f64; 3] {
+            [
+                safe_pos[0] + fwd[0] * lx + right[0] * ly + up[0] * lz,
+                safe_pos[1] + fwd[1] * lx + right[1] * ly + up[1] * lz,
+                safe_pos[2] + fwd[2] * lx + right[2] * ly + up[2] * lz,
+            ]
+        };
+
+        let skin = skin_preset(self.skin_index);
+        let char_scale = if self.destroyed { 0.25 } else { 1.0 };
+        let tint = |rgb: [f32; 3]| -> [f32; 3] {
+            [rgb[0] * char_scale, rgb[1] * char_scale, rgb[2] * char_scale]
+        };
+        let primary = tint(skin.primary);
+        let secondary = tint(skin.secondary);
+        let accent = tint(skin.accent);
+        let armor_dark = tint([0.16, 0.16, 0.18]);
+        let rubber = [0.08, 0.08, 0.09];
+        let gunmetal = tint([0.24, 0.25, 0.27]);
+        let headlight_rgb = if self.destroyed { [0.12, 0.12, 0.12] } else { [1.0, 0.94, 0.78] };
+        let headlight_emissive = if self.destroyed { 0.0 } else { 1.85 };
+
+        let mut parts = Vec::with_capacity(22);
+        let body_axes = [fwd, right, up];
+
+        match self.chassis {
+            VehicleChassisKind::LightRunner => {
+                // Sleek BL2 Outrunner dune-buggy silhouette (`UNVERIFIED` stand-in proportions).
+                parts.push(VehicleRenderPart {
+                    role: VehiclePartRole::ChassisLower,
+                    shape: VehiclePartShape::OrientedBox,
+                    center: to_world(-4.0, 0.0, 42.0),
+                    axes: body_axes,
+                    half_extents: [118.0, 56.0, 20.0],
+                    color_rgb: primary,
+                    metallic: 0.42,
+                    emissive: 0.0,
+                });
+                parts.push(VehicleRenderPart {
+                    role: VehiclePartRole::ChassisHood,
+                    shape: VehiclePartShape::OrientedBox,
+                    center: to_world(76.0, 0.0, 54.0),
+                    axes: body_axes,
+                    half_extents: [48.0, 44.0, 14.0],
+                    color_rgb: primary,
+                    metallic: 0.48,
+                    emissive: 0.0,
+                });
+                parts.push(VehicleRenderPart {
+                    role: VehiclePartRole::CabinRollcage,
+                    shape: VehiclePartShape::OrientedBox,
+                    center: to_world(-16.0, 0.0, 74.0),
+                    axes: body_axes,
+                    half_extents: [46.0, 46.0, 18.0],
+                    color_rgb: secondary,
+                    metallic: 0.62,
+                    emissive: 0.0,
+                });
+                parts.push(VehicleRenderPart {
+                    role: VehiclePartRole::FrontBumper,
+                    shape: VehiclePartShape::OrientedBox,
+                    center: to_world(132.0, 0.0, 38.0),
+                    axes: body_axes,
+                    half_extents: [12.0, 62.0, 13.0],
+                    color_rgb: armor_dark,
+                    metallic: 0.72,
+                    emissive: 0.0,
+                });
+                parts.push(VehicleRenderPart {
+                    role: VehiclePartRole::RearBedOrSpoiler,
+                    shape: VehiclePartShape::OrientedBox,
+                    center: to_world(-114.0, 0.0, 78.0),
+                    axes: body_axes,
+                    half_extents: [22.0, 58.0, 8.0],
+                    color_rgb: accent,
+                    metallic: 0.55,
+                    emissive: 0.0,
+                });
+            }
+            VehicleChassisKind::BanditTechnical => {
+                // Heavy armored BL2 Bandit Technical pickup war-rig (`UNVERIFIED` stand-in).
+                parts.push(VehicleRenderPart {
+                    role: VehiclePartRole::ChassisLower,
+                    shape: VehiclePartShape::OrientedBox,
+                    center: to_world(-2.0, 0.0, 52.0),
+                    axes: body_axes,
+                    half_extents: [152.0, 72.0, 24.0],
+                    color_rgb: primary,
+                    metallic: 0.36,
+                    emissive: 0.0,
+                });
+                parts.push(VehicleRenderPart {
+                    role: VehiclePartRole::ChassisHood,
+                    shape: VehiclePartShape::OrientedBox,
+                    center: to_world(96.0, 0.0, 72.0),
+                    axes: body_axes,
+                    half_extents: [54.0, 60.0, 18.0],
+                    color_rgb: primary,
+                    metallic: 0.40,
+                    emissive: 0.0,
+                });
+                parts.push(VehicleRenderPart {
+                    role: VehiclePartRole::CabinRollcage,
+                    shape: VehiclePartShape::OrientedBox,
+                    center: to_world(14.0, 0.0, 102.0),
+                    axes: body_axes,
+                    half_extents: [44.0, 62.0, 26.0],
+                    color_rgb: secondary,
+                    metallic: 0.50,
+                    emissive: 0.0,
+                });
+                parts.push(VehicleRenderPart {
+                    role: VehiclePartRole::FrontBumper,
+                    shape: VehiclePartShape::OrientedBox,
+                    center: to_world(162.0, 0.0, 48.0),
+                    axes: body_axes,
+                    half_extents: [16.0, 78.0, 22.0],
+                    color_rgb: armor_dark,
+                    metallic: 0.78,
+                    emissive: 0.0,
+                });
+                parts.push(VehicleRenderPart {
+                    role: VehiclePartRole::RearBedOrSpoiler,
+                    shape: VehiclePartShape::OrientedBox,
+                    center: to_world(-94.0, 0.0, 82.0),
+                    axes: body_axes,
+                    half_extents: [66.0, 70.0, 18.0],
+                    color_rgb: accent,
+                    metallic: 0.44,
+                    emissive: 0.0,
+                });
+            }
+        }
+
+        // Four independently steered (front) and spinning (all 4) off-road wheels + metallic hubs.
+        let wheel_roles = [
+            VehiclePartRole::WheelFrontLeft,
+            VehiclePartRole::WheelFrontRight,
+            VehiclePartRole::WheelRearLeft,
+            VehiclePartRole::WheelRearRight,
+        ];
+        let wheel_offsets = self.chassis.wheel_offsets_local_uu();
+        let wheel_r = self.chassis.wheel_radius_uu();
+        let wheel_hw = self.chassis.wheel_half_width_uu();
+        let steer_rad = sanitize_clamped_f64(
+            f64::from(self.steer_angle_rad),
+            -MAX_FRONT_WHEEL_STEER_RAD,
+            MAX_FRONT_WHEEL_STEER_RAD,
+        );
+        let spin_rad = if self.wheel_spin_rad.is_finite() { f64::from(self.wheel_spin_rad) } else { 0.0 };
+        let s_spin = sin_f64(spin_rad);
+        let c_spin = cos_f64(spin_rad);
+
+        for (i, offset) in wheel_offsets.iter().enumerate() {
+            let delta = if i < 2 { steer_rad } else { 0.0 };
+            let c_st = cos_f64(delta);
+            let s_st = sin_f64(delta);
+            // Steered wheel forward & axle basis in world space (revolving around `w_axle`).
+            let w_fwd = [
+                fwd[0] * c_st + right[0] * s_st,
+                fwd[1] * c_st + right[1] * s_st,
+                fwd[2] * c_st + right[2] * s_st,
+            ];
+            let w_axle = [
+                -fwd[0] * s_st + right[0] * c_st,
+                -fwd[1] * s_st + right[1] * c_st,
+                -fwd[2] * s_st + right[2] * c_st,
+            ];
+            let w_axis_x = [
+                up[0] * c_spin + w_fwd[0] * s_spin,
+                up[1] * c_spin + w_fwd[1] * s_spin,
+                up[2] * c_spin + w_fwd[2] * s_spin,
+            ];
+            let w_axis_y = [
+                -up[0] * s_spin + w_fwd[0] * c_spin,
+                -up[1] * s_spin + w_fwd[1] * c_spin,
+                -up[2] * s_spin + w_fwd[2] * c_spin,
+            ];
+            let wheel_center = to_world(offset[0], offset[1], offset[2]);
+            let wheel_axes = [w_axis_x, w_axis_y, w_axle];
+
+            parts.push(VehicleRenderPart {
+                role: wheel_roles[i],
+                shape: VehiclePartShape::Cylinder,
+                center: wheel_center,
+                axes: wheel_axes,
+                half_extents: [wheel_r, wheel_r, wheel_hw],
+                color_rgb: rubber,
+                metallic: 0.08,
+                emissive: 0.0,
+            });
+            parts.push(VehicleRenderPart {
+                role: VehiclePartRole::WheelHub,
+                shape: VehiclePartShape::Cylinder,
+                center: wheel_center,
+                axes: wheel_axes,
+                half_extents: [wheel_r * 0.52, wheel_r * 0.52, wheel_hw + 1.5],
+                color_rgb: accent,
+                metallic: 0.78,
+                emissive: 0.0,
+            });
+        }
+
+        // Roof-mounted swivel turret oriented independently to `turret_yaw_rad` / `turret_pitch_rad`.
+        let muzzle = self.turret_muzzle_pose();
+        let ty = muzzle.yaw_rad;
+        let tp = muzzle.pitch_rad;
+        let aim_dir = muzzle.aim_dir;
+        let aim_right = [-sin_f64(ty), cos_f64(ty), 0.0];
+        let aim_up = [
+            -sin_f64(tp) * cos_f64(ty),
+            -sin_f64(tp) * sin_f64(ty),
+            cos_f64(tp),
+        ];
+
+        let horiz_aim = [cos_f64(ty), sin_f64(ty), 0.0];
+        let h_dot_u = horiz_aim[0] * up[0] + horiz_aim[1] * up[1] + horiz_aim[2] * up[2];
+        let base_x = normalize_vec3_f64([
+            horiz_aim[0] - up[0] * h_dot_u,
+            horiz_aim[1] - up[1] * h_dot_u,
+            horiz_aim[2] - up[2] * h_dot_u,
+        ])
+        .unwrap_or(fwd);
+        let base_y = normalize_vec3_f64(cross_vec3_f64(up, base_x)).unwrap_or(right);
+
+        parts.push(VehicleRenderPart {
+            role: VehiclePartRole::TurretBase,
+            shape: VehiclePartShape::Cylinder,
+            center: muzzle.pivot_pos,
+            axes: [base_x, base_y, up],
+            half_extents: [18.0, 18.0, 12.0],
+            color_rgb: gunmetal,
+            metallic: 0.75,
+            emissive: 0.0,
+        });
+
+        let barrel_half_len = (muzzle.barrel_length_uu * 0.5) as f32;
+        let barrel_radius = match self.turret {
+            VehicleTurretKind::MachineGun => 5.5,
+            VehicleTurretKind::RocketLauncher => 13.5,
+            VehicleTurretKind::SawbladeLauncher => 15.0,
+        };
+        let barrel_center = [
+            muzzle.pivot_pos[0] + aim_dir[0] * (muzzle.barrel_length_uu * 0.5),
+            muzzle.pivot_pos[1] + aim_dir[1] * (muzzle.barrel_length_uu * 0.5),
+            muzzle.pivot_pos[2] + aim_dir[2] * (muzzle.barrel_length_uu * 0.5),
+        ];
+        parts.push(VehicleRenderPart {
+            role: VehiclePartRole::TurretBarrel,
+            shape: VehiclePartShape::Cylinder,
+            center: barrel_center,
+            axes: [aim_right, aim_up, aim_dir],
+            half_extents: [barrel_radius, barrel_radius, barrel_half_len],
+            color_rgb: armor_dark,
+            metallic: 0.82,
+            emissive: 0.0,
+        });
+
+        // Twin headlights on front fascia.
+        let [hx_f, hy_f, hz_f] = self.chassis.half_extents_uu();
+        let hl_x = f64::from(hx_f) - 4.0;
+        let hl_y = f64::from(hy_f) * 0.52;
+        let hl_z = f64::from(hz_f) * 0.92;
+        parts.push(VehicleRenderPart {
+            role: VehiclePartRole::HeadlightLeft,
+            shape: VehiclePartShape::OrientedBox,
+            center: to_world(hl_x, -hl_y, hl_z),
+            axes: body_axes,
+            half_extents: [6.0, 11.0, 7.0],
+            color_rgb: headlight_rgb,
+            metallic: 0.25,
+            emissive: headlight_emissive,
+        });
+        parts.push(VehicleRenderPart {
+            role: VehiclePartRole::HeadlightRight,
+            shape: VehiclePartShape::OrientedBox,
+            center: to_world(hl_x, hl_y, hl_z),
+            axes: body_axes,
+            half_extents: [6.0, 11.0, 7.0],
+            color_rgb: headlight_rgb,
+            metallic: 0.25,
+            emissive: headlight_emissive,
+        });
+
+        // Rear twin afterburner boost thruster nozzles + emissive boost flames when active.
+        let rear_axis = [-fwd[0], -fwd[1], -fwd[2]];
+        let thruster_axes = [right, up, rear_axis];
+        let thr_x = -f64::from(hx_f) + 6.0;
+        let thr_y = f64::from(hy_f) * 0.44;
+        let thr_z = f64::from(hz_f) * 0.82;
+        let glow = if self.destroyed || !self.boost_glow.is_finite() { 0.0 } else { self.boost_glow.clamp(0.0, 1.0) };
+        for side in [-1.0, 1.0] {
+            parts.push(VehicleRenderPart {
+                role: VehiclePartRole::ThrusterNozzle,
+                shape: VehiclePartShape::Cylinder,
+                center: to_world(thr_x, side * thr_y, thr_z),
+                axes: thruster_axes,
+                half_extents: [11.0, 11.0, 14.0],
+                color_rgb: gunmetal,
+                metallic: 0.85,
+                emissive: glow * 0.65,
+            });
+            if glow > 0.05 {
+                let flame_half_len = 28.0 + glow * 64.0;
+                let flame_r = 8.5 + glow * 5.0;
+                parts.push(VehicleRenderPart {
+                    role: VehiclePartRole::BoostFlame,
+                    shape: VehiclePartShape::Cylinder,
+                    center: to_world(
+                        thr_x - 14.0 - f64::from(flame_half_len),
+                        side * thr_y,
+                        thr_z,
+                    ),
+                    axes: thruster_axes,
+                    half_extents: [flame_r, flame_r, flame_half_len],
+                    color_rgb: [0.30, 0.82, 1.0],
+                    metallic: 0.0,
+                    emissive: 1.5 + glow * 2.5,
+                });
+            }
+        }
+
+        parts
+    }
+
+    /// Alias for [`Self::build_vehicle_render_parts`] matching the Wave C WC-1 integration surface
+    /// (`UNVERIFIED` host stand-in).
+    pub fn build_vehicle_solid_parts(&self) -> Vec<VehicleRenderPart> {
+        self.build_vehicle_render_parts()
+    }
+
+    /// Builds a complete solid 3D render descriptor bundling optional cooked asset hints,
+    /// multi-part solid geometry, and live turret muzzle pose (`UNVERIFIED` host stand-in).
+    pub fn solid_descriptor(&self) -> VehicleSolidDescriptor {
+        VehicleSolidDescriptor {
+            chassis: self.chassis,
+            turret: self.turret,
+            cooked_asset_hint: self.chassis.cooked_asset_hint(),
+            parts: self.build_vehicle_render_parts(),
+            turret_muzzle: self.turret_muzzle_pose(),
+            destroyed: self.destroyed,
+            boost_glow: if self.boost_glow.is_finite() { self.boost_glow.clamp(0.0, 1.0) } else { 0.0 },
+        }
     }
 
     fn ram_impulse_speed(&self) -> f32 {
@@ -951,20 +2043,19 @@ impl VehicleInstance {
     }
 
     fn emit_turret_shot(&self) -> VehicleTurretShot {
-        let [fwd, right, up] = vehicle_axes(self.yaw_rad, self.pitch_rad, self.roll_rad);
-        let mount = self.chassis.turret_mount_offset_uu();
+        let muzzle = self.turret_muzzle_pose();
         let origin = [
-            (self.position[0] + fwd[0] * mount[0] + right[0] * mount[1] + up[0] * mount[2]) as f32,
-            (self.position[1] + fwd[1] * mount[0] + right[1] * mount[1] + up[1] * mount[2]) as f32,
-            (self.position[2] + fwd[2] * mount[0] + right[2] * mount[1] + up[2] * mount[2]) as f32,
+            muzzle.muzzle_pos[0] as f32,
+            muzzle.muzzle_pos[1] as f32,
+            muzzle.muzzle_pos[2] as f32,
         ];
 
         // Deterministic micro-spread inside the turret's cone (zero RNG, fully reproducible).
         let spread = f64::from(self.turret.spread_rad());
         let phase = f64::from(self.shot_sequence % 16) * (TAU / 16.0);
         let ring = if self.shot_sequence == 0 { 0.0 } else { 0.5 };
-        let aim_yaw = wrap_angle_rad(self.turret_yaw_rad + cos_f64(phase) * spread * ring);
-        let aim_pitch = (self.turret_pitch_rad + sin_f64(phase) * spread * ring)
+        let aim_yaw = wrap_angle_rad(muzzle.yaw_rad + cos_f64(phase) * spread * ring);
+        let aim_pitch = (muzzle.pitch_rad + sin_f64(phase) * spread * ring)
             .clamp(-FRAC_PI_2 + 0.02, FRAC_PI_2 - 0.02);
 
         let cp = cos_f64(aim_pitch);
@@ -1044,6 +2135,25 @@ impl VehicleInstance {
         } else {
             0.0
         };
+        self.steer_angle_rad = if self.steer_angle_rad.is_finite() {
+            self.steer_angle_rad.clamp(
+                -(MAX_FRONT_WHEEL_STEER_RAD as f32),
+                MAX_FRONT_WHEEL_STEER_RAD as f32,
+            )
+        } else { 0.0 };
+        if !self.last_wall_impact_speed_uu.is_finite() || self.last_wall_impact_speed_uu < 0.0 {
+            self.last_wall_impact_speed_uu = 0.0;
+        }
+        if let Some(n) = self.last_wall_impact_normal
+            && !is_finite_vec3(n)
+        {
+            self.last_wall_impact_normal = None;
+        }
+        for wz in &mut self.wheel_ground_z {
+            if wz.is_some_and(|z| !z.is_finite()) {
+                *wz = None;
+            }
+        }
         self.respawn_timer_sec =
             if self.respawn_timer_sec.is_finite() && self.respawn_timer_sec >= 0.0 {
                 self.respawn_timer_sec
@@ -1373,9 +2483,22 @@ impl VehicleWorldManager {
         ground_normal: Option<[f64; 3]>,
         dt_sec: f32,
     ) -> Option<VehicleStepReport> {
+        self.step_active_with_collision(input, ground_z, ground_normal, dt_sec, None)
+    }
+
+    /// Advances the actively driven vehicle by one physics tick with optional [`CollisionWorld`]
+    /// hull wall-slide and 4-wheel slope grounding (`UNVERIFIED` host stand-in).
+    pub fn step_active_with_collision(
+        &mut self,
+        input: VehicleControlInput,
+        ground_z: Option<f64>,
+        ground_normal: Option<[f64; 3]>,
+        dt_sec: f32,
+        collision: Option<&CollisionWorld>,
+    ) -> Option<VehicleStepReport> {
         let idx = self.active_vehicle_idx?;
         let vehicle = self.vehicles.get_mut(idx)?;
-        let report = vehicle.step(input, ground_z, ground_normal, dt_sec);
+        let report = vehicle.step_with_collision(input, ground_z, ground_normal, dt_sec, collision);
         if vehicle.destroyed || !vehicle.driver_seated {
             self.active_vehicle_idx = None;
         }
@@ -1391,25 +2514,92 @@ impl VehicleWorldManager {
         ground_normal: Option<[f64; 3]>,
         dt_sec: f32,
     ) -> Option<VehicleStepReport> {
+        self.step_all_with_collision(active_input, ground_z, ground_normal, dt_sec, None)
+    }
+
+    /// Advances all deployed vehicles with optional [`CollisionWorld`] hull wall-slide and 4-wheel
+    /// slope grounding (`UNVERIFIED` host stand-in).
+    pub fn step_all_with_collision(
+        &mut self,
+        active_input: VehicleControlInput,
+        ground_z: Option<f64>,
+        ground_normal: Option<[f64; 3]>,
+        dt_sec: f32,
+        collision: Option<&CollisionWorld>,
+    ) -> Option<VehicleStepReport> {
         let active_idx = self.active_vehicle_idx;
         let mut active_report = None;
         for (idx, vehicle) in self.vehicles.iter_mut().enumerate() {
             if Some(idx) == active_idx {
-                let report = vehicle.step(active_input, ground_z, ground_normal, dt_sec);
+                let report = vehicle.step_with_collision(
+                    active_input,
+                    ground_z,
+                    ground_normal,
+                    dt_sec,
+                    collision,
+                );
                 if vehicle.destroyed || !vehicle.driver_seated {
                     self.active_vehicle_idx = None;
                 }
                 active_report = Some(report);
             } else {
-                let _ = vehicle.step(VehicleControlInput::default(), None, None, dt_sec);
+                let _ = vehicle.step_with_collision(
+                    VehicleControlInput::default(),
+                    None,
+                    None,
+                    dt_sec,
+                    collision,
+                );
             }
         }
         active_report
     }
 
+    /// Computes wall-occluded 3rd-person chase camera pose `(position, yaw_rad, pitch_rad)` for
+    /// the actively driven vehicle, or `None` when not driving (`UNVERIFIED` host stand-in).
+    pub fn active_chase_camera_with_collision(
+        &self,
+        aim_yaw_rad: f64,
+        aim_pitch_rad: f64,
+        collision: Option<&CollisionWorld>,
+    ) -> Option<([f64; 3], f64, f64)> {
+        self.active_vehicle()
+            .map(|v| v.compute_chase_camera_with_collision(aim_yaw_rad, aim_pitch_rad, collision))
+    }
+
     /// Builds 3D render proxies for every deployed vehicle on the map (`UNVERIFIED` host stand-in).
     pub fn render_proxies(&self) -> Vec<VehicleRenderProxy> {
         self.vehicles.iter().map(VehicleInstance::render_proxy).collect()
+    }
+
+    /// Builds rich solid 3D render descriptors (cooked mesh hints + multi-part chassis/wheels/turret
+    /// transforms) for every deployed vehicle on the map (`UNVERIFIED` host stand-in).
+    pub fn solid_descriptors(&self) -> Vec<VehicleSolidDescriptor> {
+        self.vehicles
+            .iter()
+            .map(VehicleInstance::solid_descriptor)
+            .collect()
+    }
+
+    /// Evaluates high-speed ramming impacts for the actively driven vehicle against nearby
+    /// `targets` (`UNVERIFIED` host stand-in).
+    pub fn evaluate_active_ramming_impacts(
+        &mut self,
+        targets: &[VehicleRamTarget],
+    ) -> Vec<VehicleRamImpact> {
+        let Some(vehicle) = self.active_vehicle_mut() else {
+            return Vec::new();
+        };
+        vehicle.evaluate_ramming_impacts(targets)
+    }
+
+    /// Drains all queued mounted-turret projectile shots across deployed vehicles (`UNVERIFIED`).
+    pub fn take_turret_shots(&mut self) -> Vec<VehicleTurretShot> {
+        let mut out = Vec::new();
+        for vehicle in &mut self.vehicles {
+            out.extend(vehicle.take_turret_shots());
+        }
+        out
     }
 
     fn enter_vehicle_index(&mut self, vehicle_idx: usize) -> Option<VehicleSeatTransition> {
@@ -1443,6 +2633,14 @@ const _: fn() = || {
     assert_send::<CatchARideStation>();
     assert_send::<CatchARideMenuState>();
     assert_send::<VehicleRenderProxy>();
+    assert_send::<VehiclePartShape>();
+    assert_send::<VehiclePartRole>();
+    assert_send::<VehicleRenderPart>();
+    assert_send::<VehicleCookedAssetHint>();
+    assert_send::<VehicleSolidDescriptor>();
+    assert_send::<VehicleTurretMuzzle>();
+    assert_send::<VehicleRamTarget>();
+    assert_send::<VehicleRamImpact>();
     assert_send::<PadObstacle>();
     assert_send::<SpawnPadCheck>();
     assert_send::<BoostCurveConfig>();
@@ -1450,6 +2648,173 @@ const _: fn() = || {
     assert_send::<VehicleSuspensionState>();
     assert_send::<VehiclePhysicsClampReport>();
 };
+
+// =================================================================================================
+// Wave C Lane WC-1 (Flaw #21): 3D Multi-Part Solid Vehicle Geometry, Cooked Asset Hints,
+// Wall-Occluded Chase Camera & Enemy Ramming/Turret Combat Helpers.
+// AI-assisted (Antigravity / Gemini 4 Neon).
+//
+// Status: UNVERIFIED in the running game (AGENTS.md rules 4 & 7).
+// All part proportions, wheel offsets, material metallic/emissive values, chase-cam standoff,
+// wall restitution/friction, and ramming thresholds/knockback scales are clean-room host stand-ins.
+// =================================================================================================
+
+/// Geometric primitive shape of one solid 3D vehicle render part (`UNVERIFIED` host stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VehiclePartShape {
+    /// Oriented 3D box with `half_extents = [hx, hy, hz]` along `axes = [axis_x, axis_y, axis_z]`.
+    OrientedBox,
+    /// Oriented 3D cylinder whose axis of revolution is `axes[2]` (`half_extents[2]` half-length)
+    /// and circular cross-section spans `axes[0]` / `axes[1]` (`half_extents[0]` radius).
+    Cylinder,
+}
+
+/// Semantic component role of one solid 3D vehicle render part (`UNVERIFIED` host stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VehiclePartRole {
+    ChassisLower,
+    ChassisHood,
+    CabinRollcage,
+    FrontBumper,
+    RearBedOrSpoiler,
+    WheelFrontLeft,
+    WheelFrontRight,
+    WheelRearLeft,
+    WheelRearRight,
+    WheelHub,
+    TurretBase,
+    TurretBarrel,
+    HeadlightLeft,
+    HeadlightRight,
+    ThrusterNozzle,
+    BoostFlame,
+}
+
+/// World-space solid 3D primitive transform and stylized material hint emitted by
+/// [`VehicleInstance::build_vehicle_render_parts`] (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VehicleRenderPart {
+    pub role: VehiclePartRole,
+    pub shape: VehiclePartShape,
+    /// World-space primitive center in UE3 Z-up uu.
+    pub center: [f64; 3],
+    /// Orthonormal world-space basis `[axis_x, axis_y, axis_z]` (`det = +1`).
+    pub axes: [[f64; 3]; 3],
+    /// Positive local half-extents `[hx, hy, hz]` in uu.
+    pub half_extents: [f32; 3],
+    /// Linear RGB paint/albedo color.
+    pub color_rgb: [f32; 3],
+    /// Linear metallic factor in `0.0..=1.0` (`UNVERIFIED` host stand-in).
+    pub metallic: f32,
+    /// Linear emissive intensity (`> 0.0` for active headlights and boost flames; `UNVERIFIED`).
+    pub emissive: f32,
+}
+
+impl VehicleRenderPart {
+    /// Returns a column-major 4x4 transform mapping unit primitive coordinates (`[-1, 1]^3` for
+    /// `OrientedBox`, or radius-1 `z in [-1, 1]` for `Cylinder`) into UE3 Z-up world space.
+    pub fn world_matrix_f32(&self) -> [[f32; 4]; 4] {
+        let hx = f64::from(self.half_extents[0]);
+        let hy = f64::from(self.half_extents[1]);
+        let hz = f64::from(self.half_extents[2]);
+        let [ax, ay, az] = self.axes;
+        [
+            [(ax[0] * hx) as f32, (ax[1] * hx) as f32, (ax[2] * hx) as f32, 0.0],
+            [(ay[0] * hy) as f32, (ay[1] * hy) as f32, (ay[2] * hy) as f32, 0.0],
+            [(az[0] * hz) as f32, (az[1] * hz) as f32, (az[2] * hz) as f32, 0.0],
+            [self.center[0] as f32, self.center[1] as f32, self.center[2] as f32, 1.0],
+        ]
+    }
+
+    /// Transforms a local offset `[lx, ly, lz]` (uu) from the part center into UE3 world space.
+    pub fn to_world_point(&self, local: [f64; 3]) -> [f64; 3] {
+        let [ax, ay, az] = self.axes;
+        [
+            self.center[0] + ax[0] * local[0] + ay[0] * local[1] + az[0] * local[2],
+            self.center[1] + ax[1] * local[0] + ay[1] * local[1] + az[1] * local[2],
+            self.center[2] + ax[2] * local[0] + ay[2] * local[1] + az[2] * local[2],
+        ]
+    }
+}
+
+/// Optional cooked UE3 skeletal/static mesh lookup hints for replacing the solid multi-part
+/// stand-in when the player's local game install supplies vehicle meshes (`UNVERIFIED` object-name
+/// hints; no game assets, coordinates, or export indices are embedded).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct VehicleCookedAssetHint {
+    /// Canonical archetype key (`"Veh_LightRunner"` or `"BanditTechnical"`).
+    pub archetype_key: &'static str,
+    /// Candidate cooked package stems to probe in the user's installed game directory.
+    pub candidate_packages: &'static [&'static str],
+    /// Candidate `SkeletalMesh` / `StaticMesh` object short-name prefixes.
+    pub mesh_name_hints: &'static [&'static str],
+    /// Candidate wheel bone/socket names `[FL, FR, RL, RR]` for steer/spin binding.
+    pub wheel_bone_hints: &'static [&'static str; 4],
+    /// Candidate roof turret pivot bone/socket name.
+    pub turret_bone_hint: &'static str,
+}
+
+/// Complete solid 3D vehicle render package combining optional cooked asset lookup hints with
+/// ready-to-draw multi-part solid primitives and turret muzzle pose (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, PartialEq)]
+pub struct VehicleSolidDescriptor {
+    pub chassis: VehicleChassisKind,
+    pub turret: VehicleTurretKind,
+    pub cooked_asset_hint: VehicleCookedAssetHint,
+    pub parts: Vec<VehicleRenderPart>,
+    pub turret_muzzle: VehicleTurretMuzzle,
+    pub destroyed: bool,
+    pub boost_glow: f32,
+}
+
+/// World-space roof turret pivot, barrel tip muzzle position, and unit aim direction (`UNVERIFIED`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VehicleTurretMuzzle {
+    pub pivot_pos: [f64; 3],
+    pub muzzle_pos: [f64; 3],
+    pub aim_dir: [f64; 3],
+    pub yaw_rad: f64,
+    pub pitch_rad: f64,
+    pub barrel_length_uu: f64,
+}
+
+/// Candidate enemy actor tested against a moving vehicle for high-speed ramming (`UNVERIFIED`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VehicleRamTarget {
+    /// Stable enemy entity identifier used for per-target ramming hit cooldowns.
+    pub target_id: u64,
+    /// World-space target position `[x, y, z]` in UE3 uu.
+    pub position: [f64; 3],
+    /// Horizontal target collision radius in uu.
+    pub radius_uu: f64,
+}
+
+/// Computed ramming damage and knockback impulse against one enemy target (`UNVERIFIED`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VehicleRamImpact {
+    pub target_id: u64,
+    pub impact_point: [f64; 3],
+    pub damage: f32,
+    pub knockback_impulse_uu: [f64; 3],
+    pub impact_speed_uu: f32,
+}
+
+/// Free-function wrapper for [`VehicleInstance::compute_chase_camera_with_collision`] (`UNVERIFIED`).
+pub fn compute_chase_camera_with_collision(
+    vehicle: &VehicleInstance,
+    aim_yaw_rad: f64,
+    aim_pitch_rad: f64,
+    collision: Option<&CollisionWorld>,
+) -> ([f64; 3], f64, f64) {
+    vehicle.compute_chase_camera_with_collision(aim_yaw_rad, aim_pitch_rad, collision)
+}
+
+/// Free-function wrapper for [`VehicleInstance::build_vehicle_render_parts`] (`UNVERIFIED`).
+pub fn build_vehicle_solid_parts(vehicle: &VehicleInstance) -> Vec<VehicleRenderPart> {
+    vehicle.build_vehicle_render_parts()
+}
 
 // =================================================================================================
 // Wave 3 (W3-NAV-STATS-VEHICLES): Catch-A-Ride Spawn Validation, Boost Curve & Ice_P Hardening
@@ -2235,6 +3600,59 @@ fn vehicle_axes(yaw_rad: f64, pitch_rad: f64, roll_rad: f64) -> [[f64; 3]; 3] {
     ]
 }
 
+fn cross_vec3_f64(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn average_pair(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(0.5 * (x + y)),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
+}
+
+/// Traces a single downward vertical probe at `(x, y)` from above `base_z` against `world`,
+/// returning `(ground_z, surface_normal)` for driveable terrain/ramp hits
+/// (`normal.z >= VEHICLE_WALKABLE_FLOOR_Z`).
+///
+/// Uses a zero-radius cylinder of small positive `half_height` so both thick convex hulls and
+/// zero-thickness [`ow_assets::movement::Brush::from_triangle`] terrain meshes resolve exact
+/// surface height (`ground_z = tr.end[2] - WHEEL_PROBE_HALF_HEIGHT_UU`, independent of slope).
+fn probe_ground_ray(
+    world: &CollisionWorld,
+    x: f64,
+    y: f64,
+    base_z: f64,
+) -> Option<(f64, [f64; 3])> {
+    const PROBE: Shape = Shape::Cylinder {
+        radius: 0.0,
+        half_height: WHEEL_PROBE_HALF_HEIGHT_UU,
+    };
+    let end = [x, y, base_z - WHEEL_PROBE_DOWN_UU];
+    for up_offset in [WHEEL_PROBE_UP_UU, WHEEL_PROBE_FALLBACK_UP_UU] {
+        let start = [x, y, base_z + up_offset];
+        let tr = world.trace(&PROBE, start, end);
+        if tr.start_solid {
+            continue;
+        }
+        if tr.blocked()
+            && tr.fraction < 1.0
+            && is_finite_vec3(tr.end)
+            && is_finite_vec3(tr.normal)
+            && tr.normal[2] >= VEHICLE_WALKABLE_FLOOR_Z
+        {
+            return Some((tr.end[2] - WHEEL_PROBE_HALF_HEIGHT_UU, tr.normal));
+        }
+        return None;
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2778,13 +4196,11 @@ mod tests {
     #[test]
     fn reverse_driving_and_manager_menu_actions_and_step_active() {
         // Reverse throttle accelerates backward and flips steering sign cleanly.
+        let start_pos = [0.0, 0.0, 0.0];
         let mut v = VehicleInstance::new(
             VehicleChassisKind::LightRunner,
             VehicleTurretKind::MachineGun,
-            0,
-            1,
-            [0.0, 0.0, 0.0],
-            0.0,
+            0, 1, start_pos, 0.0,
         );
         assert!(v.enter_driver());
         let rev = VehicleControlInput {
@@ -3025,5 +4441,494 @@ mod tests {
                 );
             }
         }
+    }
+
+    // =============================================================================================
+    // Wave C Lane WC-1 (Flaw #21) Synthetic Unit Tests
+    // =============================================================================================
+
+    fn synthetic_box_brush(lo: [f64; 3], hi: [f64; 3], source: u32) -> ow_assets::movement::Brush {
+        let pts = [
+            [lo[0], lo[1], lo[2]],
+            [hi[0], lo[1], lo[2]],
+            [hi[0], hi[1], lo[2]],
+            [lo[0], hi[1], lo[2]],
+            [lo[0], lo[1], hi[2]],
+            [hi[0], lo[1], hi[2]],
+            [hi[0], hi[1], hi[2]],
+            [lo[0], hi[1], hi[2]],
+        ];
+        ow_assets::movement::Brush::from_hull(&pts, &[], source).expect("synthetic box brush")
+    }
+
+    fn synthetic_sloped_terrain_world(slope_x: f64, slope_y: f64) -> CollisionWorld {
+        let z_at = |x: f64, y: f64| slope_x * x + slope_y * y;
+        let p00 = [-600.0, -900.0, z_at(-600.0, -900.0)];
+        let p10 = [2600.0, -900.0, z_at(2600.0, -900.0)];
+        let p11 = [2600.0, 900.0, z_at(2600.0, 900.0)];
+        let p01 = [-600.0, 900.0, z_at(-600.0, 900.0)];
+        let t0 = ow_assets::movement::Brush::from_triangle(p00, p10, p11, 10)
+            .expect("synthetic slope tri 0");
+        let t1 = ow_assets::movement::Brush::from_triangle(p00, p11, p01, 11)
+            .expect("synthetic slope tri 1");
+        CollisionWorld::new(vec![t0, t1])
+    }
+
+    #[test]
+    fn wc1_hull_collision_stops_and_slides_along_solid_wall_without_penetrating() {
+        // Synthetic solid wall at x in [500, 720], plus flat floor at z = 0.
+        let wall = synthetic_box_brush([500.0, -1600.0, -50.0], [720.0, 1600.0, 500.0], 1);
+        let floor = synthetic_box_brush([-1000.0, -1600.0, -120.0], [1000.0, 1600.0, 0.0], 2);
+        let world = CollisionWorld::new(vec![wall, floor]);
+
+        // 1. Head-on boosted impact against wall at x = 500: nose must never cross x = 500.
+        let origin = [0.0, 0.0, 0.0];
+        let mut runner = VehicleInstance::new(
+            VehicleChassisKind::LightRunner,
+            VehicleTurretKind::MachineGun,
+            0, 5, origin, 0.0,
+        );
+        assert!(runner.enter_driver());
+        let hx = f64::from(runner.chassis.half_extents_uu()[0]);
+        let boost_gas = VehicleControlInput {
+            throttle: 1.0,
+            boost: true,
+            ..VehicleControlInput::default()
+        };
+        let mut saw_wall_hit = false;
+        let mut max_impact_speed = 0.0f32;
+        for _ in 0..150 {
+            let _ = runner.step_with_collision(boost_gas, None, None, 1.0 / 60.0, Some(&world));
+            if runner.last_wall_impact_normal.is_some() {
+                saw_wall_hit = true;
+                max_impact_speed = max_impact_speed.max(runner.last_wall_impact_speed_uu);
+            }
+            let nose_x = runner.position[0] + hx;
+            assert!(
+                nose_x <= 500.5,
+                "vehicle nose penetrated solid wall: nose_x={nose_x:?}, pos={:?}",
+                runner.position
+            );
+        }
+        assert!(saw_wall_hit, "expected wall collision impact event");
+        assert!(
+            max_impact_speed > 500.0,
+            "expected high-speed wall impact recorded: {max_impact_speed:?}"
+        );
+        assert!(
+            runner.speed_uu < VehicleChassisKind::LightRunner.top_speed_uu() * 0.5,
+            "head-on wall crash should clamp residual speed: {:?}",
+            runner.speed_uu
+        );
+
+        // 2. Oblique 30-degree approach: must deflect and slide cleanly along +Y without penetration.
+        let oblique_start = [120.0, -300.0, 0.0];
+        let mut tech = VehicleInstance::new(
+            VehicleChassisKind::BanditTechnical,
+            VehicleTurretKind::SawbladeLauncher,
+            1, 5, oblique_start, 0.52,
+        );
+        assert!(tech.enter_driver());
+        let tech_hx = f64::from(tech.chassis.half_extents_uu()[0]);
+        let tech_hy = f64::from(tech.chassis.half_extents_uu()[1]);
+        let gas = VehicleControlInput {
+            throttle: 1.0,
+            ..VehicleControlInput::default()
+        };
+        let mut slid_along_wall = false;
+        for _ in 0..120 {
+            let _ = tech.step_with_collision(gas, None, None, 1.0 / 60.0, Some(&world));
+            if tech.last_wall_impact_normal.is_some() {
+                slid_along_wall = true;
+            }
+            let front_reach_x =
+                tech.position[0] + cos_f64(tech.yaw_rad) * (tech_hx - tech_hy) + tech_hy;
+            assert!(
+                front_reach_x <= 501.0,
+                "oblique sliding hull penetrated wall: front_reach_x={front_reach_x:?}, pos={:?}",
+                tech.position
+            );
+        }
+        assert!(slid_along_wall, "oblique drive should register wall contact");
+        assert!(
+            tech.position[1] > 100.0,
+            "vehicle should slide smoothly along +Y wall tangent: y={:?}",
+            tech.position[1]
+        );
+    }
+
+    #[test]
+    fn wc1_sloped_terrain_updates_ground_z_pitch_roll_steer_and_monotonic_wheel_spin() {
+        // Uphill (+X slope = +0.22) and banked down to the right (+Y slope = -0.14).
+        let slope_x = 0.22;
+        let slope_y = -0.14;
+        let world = synthetic_sloped_terrain_world(slope_x, slope_y);
+
+        let start_pos = [0.0, 0.0, 0.0];
+        let mut v = VehicleInstance::new(
+            VehicleChassisKind::LightRunner,
+            VehicleTurretKind::MachineGun,
+            0, 3, start_pos, 0.0,
+        );
+        assert!(v.enter_driver());
+
+        let gas = VehicleControlInput {
+            throttle: 1.0,
+            ..VehicleControlInput::default()
+        };
+        let mut prev_spin = v.wheel_spin_rad;
+        let mut prev_z = v.position[2];
+        for tick in 0..80 {
+            let _ = v.step_with_collision(gas, None, None, 1.0 / 60.0, Some(&world));
+            assert!(v.grounded, "vehicle should stay grounded on slope at tick {tick}");
+            assert!(
+                v.wheel_spin_rad > prev_spin,
+                "wheel spin must increase monotonically while driving forward: tick={tick} prev={prev_spin:?} now={:?}",
+                v.wheel_spin_rad
+            );
+            prev_spin = v.wheel_spin_rad;
+            if tick > 2 {
+                assert!(
+                    v.position[2] >= prev_z - 0.1,
+                    "ground Z must climb smoothly uphill: tick={tick} prev_z={prev_z:?} now_z={:?}",
+                    v.position[2]
+                );
+            }
+            prev_z = v.position[2];
+        }
+
+        let expected_z = slope_x * v.position[0] + slope_y * v.position[1];
+        assert!(
+            (v.position[2] - expected_z).abs() < 4.0,
+            "vehicle ground Z should conform to sloped terrain: got={:?}, expected={expected_z:?}",
+            v.position[2]
+        );
+        assert!(
+            v.wheel_ground_z.iter().all(|z| z.is_some()),
+            "all 4 wheel probes should contact sloped terrain: {:?}",
+            v.wheel_ground_z
+        );
+        assert!(
+            v.pitch_rad > 0.18,
+            "uphill slope should pitch vehicle nose up: pitch={:?}",
+            v.pitch_rad
+        );
+        assert!(
+            v.roll_rad > 0.10,
+            "right-down banked slope should roll vehicle right: roll={:?}",
+            v.roll_rad
+        );
+
+        // Steering right & left updates live `steer_angle_rad` cleanly within bounds.
+        let right_turn = VehicleControlInput {
+            throttle: 0.5,
+            steer: 1.0,
+            ..VehicleControlInput::default()
+        };
+        for _ in 0..20 {
+            let _ = v.step_with_collision(right_turn, None, None, 1.0 / 60.0, Some(&world));
+        }
+        assert!(
+            v.steer_angle_rad > 0.35 && f64::from(v.steer_angle_rad) <= MAX_FRONT_WHEEL_STEER_RAD + 1e-4,
+            "right steer should pivot front wheels positive: {:?}",
+            v.steer_angle_rad
+        );
+        let left_turn = VehicleControlInput {
+            throttle: 0.5,
+            steer: -1.0,
+            ..VehicleControlInput::default()
+        };
+        for _ in 0..35 {
+            let _ = v.step_with_collision(left_turn, None, None, 1.0 / 60.0, Some(&world));
+        }
+        assert!(
+            v.steer_angle_rad < -0.35 && f64::from(v.steer_angle_rad) >= -MAX_FRONT_WHEEL_STEER_RAD - 1e-4,
+            "left steer should pivot front wheels negative: {:?}",
+            v.steer_angle_rad
+        );
+    }
+
+    #[test]
+    fn wc1_chase_camera_pulls_inward_smoothly_when_backed_against_solid_wall() {
+        // Wall behind vehicle with front face at x = -140.0.
+        let back_wall = synthetic_box_brush([-360.0, -1200.0, -50.0], [-140.0, 1200.0, 600.0], 20);
+        let world = CollisionWorld::new(vec![back_wall]);
+
+        let start_pos = [0.0, 0.0, 0.0];
+        let mut v = VehicleInstance::new(
+            VehicleChassisKind::LightRunner,
+            VehicleTurretKind::MachineGun,
+            0, 1, start_pos, 0.0,
+        );
+
+        // Without collision, trailing camera sits well behind x = -140.
+        let (open_cam, open_yaw, open_pitch) = v.compute_chase_camera_with_collision(0.0, -0.10, None);
+        assert!(
+            open_cam[0] < -350.0,
+            "unoccluded chase cam should trail far behind vehicle: {open_cam:?}"
+        );
+
+        // With wall behind vehicle, camera pulls inward with ~18 uu wall standoff (never behind -140).
+        let (wall_cam, wall_yaw, wall_pitch) =
+            compute_chase_camera_with_collision(&v, 0.0, -0.10, Some(&world));
+        assert!((wall_yaw - open_yaw).abs() < 1e-6);
+        assert!((wall_pitch - open_pitch).abs() < 1e-6);
+        assert!(
+            wall_cam[0] >= -140.0 + CHASE_CAM_WALL_STANDOFF_UU - 0.5,
+            "chase cam must maintain wall standoff in front of x=-140: {wall_cam:?}"
+        );
+        assert!(
+            wall_cam[0] < v.position[0],
+            "chase cam should stay behind vehicle center while occluded: {wall_cam:?}"
+        );
+
+        // Backing closer toward the wall shrinks vehicle-to-camera distance smoothly without clipping.
+        v.position[0] = -60.0;
+        let (closer_cam, _, _) = v.compute_chase_camera_with_collision(0.0, -0.10, Some(&world));
+        assert!(
+            closer_cam[0] >= -140.0 + CHASE_CAM_WALL_STANDOFF_UU - 0.5,
+            "backed-in chase cam must never clip past wall standoff: {closer_cam:?}"
+        );
+        let dist_far = v.position[0] + 60.0 - wall_cam[0];
+        let dist_near = v.position[0] - closer_cam[0];
+        assert!(
+            dist_near < dist_far,
+            "backing closer to wall must pull chase cam smoothly closer: near={dist_near:?} far={dist_far:?}"
+        );
+
+        // Tight wall right behind roof pivot (triggers sphere start_solid -> ray fallback): never clips behind wall.
+        v.position[0] = -132.0;
+        let (tight_cam, _, _) = v.compute_chase_camera_with_collision(0.0, -0.10, Some(&world));
+        assert!(is_finite_vec3(tight_cam));
+        assert!(
+            tight_cam[0] >= -140.0,
+            "tight-wall fallback chase cam must never clip behind wall: {tight_cam:?}"
+        );
+    }
+
+    #[test]
+    fn wc1_build_vehicle_render_parts_emits_valid_solid_geometry_for_runner_and_technical() {
+        let check_orthonormal = |axes: [[f64; 3]; 3], role: VehiclePartRole| {
+            for a in axes {
+                assert!(is_finite_vec3(a), "{role:?} axis non-finite: {a:?}");
+                let len = sqrt_f64(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
+                assert!((len - 1.0).abs() < 1e-5, "{role:?} axis not unit length: {len:?}");
+            }
+            let d01 = axes[0][0] * axes[1][0] + axes[0][1] * axes[1][1] + axes[0][2] * axes[1][2];
+            let d02 = axes[0][0] * axes[2][0] + axes[0][1] * axes[2][1] + axes[0][2] * axes[2][2];
+            let d12 = axes[1][0] * axes[2][0] + axes[1][1] * axes[2][1] + axes[1][2] * axes[2][2];
+            assert!(d01.abs() < 1e-5 && d02.abs() < 1e-5 && d12.abs() < 1e-5,
+                "{role:?} axes not orthogonal: d01={d01:?} d02={d02:?} d12={d12:?}");
+        };
+
+        for (chassis, turret, expected_key) in [
+            (VehicleChassisKind::LightRunner, VehicleTurretKind::RocketLauncher, "Veh_LightRunner"),
+            (VehicleChassisKind::BanditTechnical, VehicleTurretKind::SawbladeLauncher, "BanditTechnical"),
+        ] {
+            let mut v = VehicleInstance::new(chassis, turret, 2, 10, [250.0, -120.0, 40.0], 0.65);
+            v.steer_angle_rad = 0.42;
+            v.wheel_spin_rad = 2.35;
+            v.turret_yaw_rad = 1.25;
+            v.turret_pitch_rad = 0.28;
+            v.boost_glow = 0.85;
+
+            let desc = v.solid_descriptor();
+            assert_eq!(desc.cooked_asset_hint.archetype_key, expected_key);
+            assert!(!desc.cooked_asset_hint.mesh_name_hints.is_empty());
+
+            let parts = build_vehicle_solid_parts(&v);
+            assert_eq!(parts, desc.parts);
+            assert!(
+                parts.len() >= 21,
+                "{expected_key} boosted solid parts count too small: {}",
+                parts.len()
+            );
+
+            for part in &parts {
+                assert!(is_finite_vec3(part.center), "{:?} center non-finite", part.role);
+                assert!(
+                    part.half_extents.iter().all(|e| e.is_finite() && *e > 0.0),
+                    "{:?} half_extents invalid: {:?}",
+                    part.role,
+                    part.half_extents
+                );
+                assert!(part.color_rgb.iter().all(|c| c.is_finite() && *c >= 0.0));
+                assert!(part.metallic.is_finite() && (0.0..=1.0).contains(&part.metallic));
+                assert!(part.emissive.is_finite() && part.emissive >= 0.0);
+                check_orthonormal(part.axes, part.role);
+                let mat = part.world_matrix_f32();
+                assert!(mat.iter().flatten().all(|c| c.is_finite()));
+            }
+
+            // Must include chassis, all 4 wheels, turret base/barrel, headlights, thrusters, and boost flames.
+            for required_role in [
+                VehiclePartRole::ChassisLower,
+                VehiclePartRole::ChassisHood,
+                VehiclePartRole::CabinRollcage,
+                VehiclePartRole::FrontBumper,
+                VehiclePartRole::RearBedOrSpoiler,
+                VehiclePartRole::WheelFrontLeft,
+                VehiclePartRole::WheelFrontRight,
+                VehiclePartRole::WheelRearLeft,
+                VehiclePartRole::WheelRearRight,
+                VehiclePartRole::TurretBase,
+                VehiclePartRole::TurretBarrel,
+                VehiclePartRole::HeadlightLeft,
+                VehiclePartRole::HeadlightRight,
+                VehiclePartRole::ThrusterNozzle,
+                VehiclePartRole::BoostFlame,
+            ] {
+                assert!(
+                    parts.iter().any(|p| p.role == required_role),
+                    "{expected_key} missing required part {required_role:?}"
+                );
+            }
+
+            // Front wheel axle pivots by steer_angle_rad while rear wheel axle stays unsteered.
+            let fl = parts.iter().find(|p| p.role == VehiclePartRole::WheelFrontLeft).unwrap();
+            let rl = parts.iter().find(|p| p.role == VehiclePartRole::WheelRearLeft).unwrap();
+            let axle_dot = fl.axes[2][0] * rl.axes[2][0]
+                + fl.axes[2][1] * rl.axes[2][1]
+                + fl.axes[2][2] * rl.axes[2][2];
+            assert!(
+                (axle_dot - cos_f64(f64::from(v.steer_angle_rad))).abs() < 1e-4,
+                "front wheel steer angle should rotate front axle relative to rear: dot={axle_dot:?}"
+            );
+
+            // Turret barrel revolution axis matches turret aim_dir and barrel tip reaches muzzle_pos.
+            let barrel = parts.iter().find(|p| p.role == VehiclePartRole::TurretBarrel).unwrap();
+            let muzzle = v.turret_muzzle_pose();
+            let aim_dot = barrel.axes[2][0] * muzzle.aim_dir[0]
+                + barrel.axes[2][1] * muzzle.aim_dir[1]
+                + barrel.axes[2][2] * muzzle.aim_dir[2];
+            assert!(
+                (aim_dot - 1.0).abs() < 1e-5,
+                "turret barrel axis must align with muzzle aim_dir: dot={aim_dot:?}"
+            );
+            let tip = barrel.to_world_point([0.0, 0.0, f64::from(barrel.half_extents[2])]);
+            let tip_err = distance_3d(tip, muzzle.muzzle_pos).unwrap();
+            assert!(tip_err < 1e-3, "barrel tip must match muzzle_pos: err={tip_err:?}");
+
+            // Destroyed vehicles extinguish headlights and omit boost flames.
+            assert!(v.apply_damage(99_999.0));
+            let wreck_parts = v.build_vehicle_render_parts();
+            assert!(wreck_parts.iter().all(|p| p.role != VehiclePartRole::BoostFlame));
+            for hl in wreck_parts
+                .iter()
+                .filter(|p| matches!(p.role, VehiclePartRole::HeadlightLeft | VehiclePartRole::HeadlightRight))
+            {
+                assert_eq!(hl.emissive, 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn wc1_ramming_impacts_scale_with_speed_mass_and_enforce_cooldown_and_turret_shots() {
+        let start_pos = [0.0, 0.0, 0.0];
+        let mut runner = VehicleInstance::new(
+            VehicleChassisKind::LightRunner,
+            VehicleTurretKind::RocketLauncher,
+            0, 6, start_pos, 0.0,
+        );
+        assert!(runner.enter_driver());
+
+        let enemy_ahead = VehicleRamTarget {
+            target_id: 101,
+            position: [120.0, 10.0, 0.0],
+            radius_uu: 38.0,
+        };
+        let enemy_beside = VehicleRamTarget {
+            target_id: 202,
+            position: [90.0, -70.0, 0.0],
+            radius_uu: 38.0,
+        };
+        let enemy_far = VehicleRamTarget {
+            target_id: 303,
+            position: [950.0, 0.0, 0.0],
+            radius_uu: 38.0,
+        };
+
+        // 1. Parked vehicle deals ZERO ramming damage.
+        assert!(runner.evaluate_ramming_impacts(&[enemy_ahead, enemy_beside]).is_empty());
+
+        // 2. Creeping below threshold (260 uu/s) deals ZERO ramming damage.
+        runner.velocity = [240.0, 0.0, 0.0];
+        runner.speed_uu = 240.0;
+        assert!(runner.evaluate_ramming_impacts(&[enemy_ahead]).is_empty());
+
+        // 3. Driving fast (> 260 uu/s) deals scaled damage + upward/forward knockback.
+        runner.velocity = [950.0, 0.0, 0.0];
+        runner.speed_uu = 950.0;
+        let first_hits = runner.evaluate_ramming_impacts(&[enemy_ahead, enemy_far]);
+        assert_eq!(first_hits.len(), 1, "only overlapping enemy should be rammed");
+        let hit = first_hits[0];
+        assert_eq!(hit.target_id, 101);
+        assert!(hit.damage > 0.0, "ram damage must be positive: {:?}", hit.damage);
+        assert!(
+            hit.knockback_impulse_uu[0] > 200.0 && hit.knockback_impulse_uu[2] > 100.0,
+            "ram knockback should launch target forward and upward: {:?}",
+            hit.knockback_impulse_uu
+        );
+
+        // 4. Per-target cooldown blocks immediate re-hit on target 101 while still hitting target 202.
+        let second_hits = runner.evaluate_ramming_impacts(&[enemy_ahead, enemy_beside]);
+        assert_eq!(second_hits.len(), 1);
+        assert_eq!(second_hits[0].target_id, 202);
+        assert!(runner.evaluate_ramming_impacts(&[enemy_ahead, enemy_beside]).is_empty());
+
+        // 5. After cooldown elapses, target 101 can be rammed again; higher speed deals more damage.
+        runner.tick_ram_cooldowns(RAM_TARGET_COOLDOWN_SEC + 0.05);
+        runner.velocity = [1600.0, 0.0, 0.0];
+        runner.speed_uu = 1600.0;
+        let faster_hits = runner.evaluate_ramming_impacts(&[enemy_ahead]);
+        assert_eq!(faster_hits.len(), 1);
+        assert!(
+            faster_hits[0].damage > hit.damage * 1.5,
+            "faster ram must scale damage upward: slow={:?} fast={:?}",
+            hit.damage,
+            faster_hits[0].damage
+        );
+
+        // 6. Heavier BanditTechnical deals more ram damage & knockback at the same speed.
+        let mut tech = VehicleInstance::new(
+            VehicleChassisKind::BanditTechnical,
+            VehicleTurretKind::MachineGun,
+            1, 6, start_pos, 0.0,
+        );
+        tech.velocity = [950.0, 0.0, 0.0];
+        tech.speed_uu = 950.0;
+        let tech_hits = tech.evaluate_ramming_impacts(&[enemy_ahead]);
+        assert_eq!(tech_hits.len(), 1);
+        assert!(
+            tech_hits[0].damage > hit.damage,
+            "heavier Technical should deal higher ram damage: tech={:?} runner={:?}",
+            tech_hits[0].damage,
+            hit.damage
+        );
+
+        // 7. Mounted turret muzzle pose & `take_turret_shots` drain cleanly.
+        let fire = VehicleControlInput {
+            fire_turret: true,
+            turret_yaw_rad: 0.45,
+            turret_pitch_rad: 0.15,
+            ..VehicleControlInput::default()
+        };
+        let _ = runner.step_with_collision(fire, Some(0.0), Some([0.0, 0.0, 1.0]), 1.0 / 60.0, None);
+        let muzzle = runner.turret_muzzle_pose();
+        let shots = runner.take_turret_shots();
+        assert_eq!(shots.len(), 1, "expected 1 queued turret shot");
+        assert!(runner.take_turret_shots().is_empty(), "second take_turret_shots must be empty");
+        let shot = shots[0];
+        let orig_dist = distance_3d(
+            [f64::from(shot.origin[0]), f64::from(shot.origin[1]), f64::from(shot.origin[2])],
+            muzzle.muzzle_pos,
+        )
+        .unwrap();
+        assert!(
+            orig_dist < 1.0,
+            "turret shot must originate at barrel muzzle tip: dist={orig_dist:?}"
+        );
+        assert_eq!(shot.turret, VehicleTurretKind::RocketLauncher);
+        assert!(shot.explosive_radius_uu > 0.0);
     }
 }

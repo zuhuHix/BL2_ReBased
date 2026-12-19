@@ -637,3 +637,511 @@ fn loot_marker_pawn_builds_valid_synthetic_marker() {
     assert!(pose.model.iter().all(|m| m.is_finite()));
     assert!(marker.placement().unwrap().is_finite());
 }
+
+// --- Wave B Lane WB-4 synthetic unit tests (AGENTS.md rule 9: synthetic fixtures only) ---
+
+fn synthetic_biped_skeleton() -> Skeleton {
+    let id = [0.0, 0.0, 0.0, 1.0];
+    let bones = vec![
+        Bone::new("Root", None, BoneTransform::new(id, [0.0, 0.0, 0.0])),
+        Bone::new("Spine", Some(0), BoneTransform::new(id, [0.0, 0.0, 90.0])),
+        Bone::new("Head", Some(1), BoneTransform::new(id, [0.0, 0.0, 70.0])),
+    ];
+    let v = |p: [f32; 3], i: usize| SkinVertex::new(p, [0.0, 0.0], i, vec![Influence::new(1, 1.0)]);
+    let mesh = SkeletalMesh::new(
+        bones,
+        vec![
+            v([0.0, -10.0, 0.0], 0),
+            v([0.0, 10.0, 0.0], 1),
+            v([0.0, 0.0, 160.0], 2),
+        ],
+        vec![0, 1, 2],
+        vec![SkinSection::new(0, 0, 1)],
+        vec!["SynthBipedMat".into()],
+    );
+    Skeleton::new(&mesh).unwrap()
+}
+
+#[test]
+fn hit_stagger_impulse_decays_tilts_away_boosts_crits_and_throttles_smg_spam() {
+    // 1. Directional tilt away from incoming impact & damped-spring decay over ~0.24 s.
+    let mut st = HitStaggerState::new();
+    assert!(!st.is_active());
+    assert!(!st.trigger_hit_stagger([-1.0, 0.0, 0.0], 0.0, false));
+    assert!(!st.trigger_hit_stagger([-1.0, 0.0, 0.0], f32::NAN, false));
+
+    // Shot from front travels along -X -> tilts upper torso backward (-X, pitch_rad < 0).
+    assert!(st.trigger_hit_stagger([-1.0, 0.0, 0.0], 1.0, false));
+    assert!(st.is_active());
+    let s0 = st.sample();
+    assert!(s0.active && s0.angle_rad.abs() < 1e-6);
+
+    let s_peak = st.tick(0.055);
+    assert!(s_peak.active);
+    assert!(
+        s_peak.pitch_rad < -0.15,
+        "frontal hit (-X) must pitch backward (< 0), got {:?}",
+        s_peak.pitch_rad
+    );
+    assert!(s_peak.roll_rad.abs() < 1e-5);
+    let tipped_up = crate::anim::math::rotate(s_peak.tilt_quat, [0.0, 0.0, 1.0]);
+    assert!(
+        tipped_up[0] < -0.15 && tipped_up[1].abs() < 1e-5 && tipped_up[2] > 0.85,
+        "quaternion must tilt +Z backward toward -X, got {tipped_up:?}"
+    );
+
+    // Impulse decays smoothly past peak and finishes cleanly at 0.24 s.
+    let s_mid = st.tick(0.10);
+    assert!(s_mid.active && s_mid.angle_rad < s_peak.angle_rad);
+    let s_end = st.tick(0.10);
+    assert!(!s_end.active);
+    assert_eq!(s_end.angle_rad, 0.0);
+    assert_eq!(s_end.weight, 0.0);
+
+    // 2. Left-side impact (+Y) tilts right (+Y, roll_rad < 0).
+    st.reset();
+    assert!(st.trigger_hit_stagger([0.0, 1.0, 0.0], 1.0, false));
+    let s_side = st.tick(0.055);
+    assert!(s_side.roll_rad < -0.15 && s_side.pitch_rad.abs() < 1e-5);
+    let side_up = crate::anim::math::rotate(s_side.tilt_quat, [0.0, 0.0, 1.0]);
+    assert!(
+        side_up[1] > 0.15 && side_up[0].abs() < 1e-5,
+        "side hit (+Y) must tilt +Z toward +Y, got {side_up:?}"
+    );
+
+    // 3. Crit boost produces strictly stronger peak tilt than non-crit of equal strength.
+    let mut normal_st = HitStaggerState::new();
+    let mut crit_st = HitStaggerState::new();
+    assert!(normal_st.trigger_hit_stagger([-1.0, 0.0, 0.0], 1.0, false));
+    assert!(crit_st.trigger_hit_stagger([-1.0, 0.0, 0.0], 1.0, true));
+    let n_peak = normal_st.tick(0.055);
+    let c_peak = crit_st.tick(0.055);
+    assert!(
+        c_peak.angle_rad > n_peak.angle_rad * 1.4,
+        "crit peak {:?} must noticeably exceed normal peak {:?}",
+        c_peak.angle_rad,
+        n_peak.angle_rad
+    );
+    assert!(c_peak.angle_rad <= HIT_STAGGER_MAX_ANGLE_RAD + 1e-6);
+
+    // 4. Rapid SMG spam throttling (~0.35 s cooldown): rapid hits at 0.08 s intervals do not retrigger.
+    let mut smg = HitStaggerState::new();
+    assert!(smg.trigger_hit_stagger([-1.0, 0.0, 0.0], 0.8, false));
+    let mut accepted = 1usize;
+    for _ in 0..4 {
+        let _ = smg.tick(0.08);
+        if smg.trigger_hit_stagger([-1.0, 0.0, 0.0], 0.8, false) {
+            accepted += 1;
+        }
+    }
+    assert_eq!(
+        accepted, 1,
+        "4 SMG hits over 0.32 s must stay throttled by 0.35 s cooldown"
+    );
+    // Once past 0.35 s cooldown (0.32 + 0.05 = 0.37 s), next shot retriggers cleanly.
+    let _ = smg.tick(0.05);
+    assert_eq!(smg.cooldown_remaining_s(), 0.0);
+    assert!(smg.trigger_hit_stagger([-1.0, 0.0, 0.0], 0.8, false));
+
+    // 5. Non-finite hit direction degrades safely to backward tilt without NaN.
+    smg.reset();
+    assert!(smg.trigger_hit_stagger([f32::NAN, f32::INFINITY, 0.0], 1.0, false));
+    let s_nan = smg.tick(0.055);
+    assert!(s_nan.pitch_rad.is_finite() && s_nan.pitch_rad < 0.0);
+    assert!(s_nan.tilt_quat.iter().all(|c| c.is_finite()));
+}
+
+#[test]
+fn hit_stagger_layers_procedural_torso_tilt_and_drives_cooked_clip_when_present() {
+    // 1. Procedural upper-torso/head layering on a 3-bone Root -> Spine -> Head skeleton.
+    let skel = synthetic_biped_skeleton();
+    let bind = skel.bind_pose();
+    let mut st = HitStaggerState::new();
+    assert!(st.trigger_hit_stagger([-1.0, 0.0, 0.0], 1.0, true));
+    let peak = st.tick(0.055);
+    let flinched = apply_hit_stagger_to_pose(&skel, &bind, &peak).unwrap();
+    assert!(flinched.model.iter().all(|m| m.is_finite()));
+    // Head sits above Spine; tilting backward (-X) moves Head.x strictly negative.
+    assert!(
+        flinched.model[2].translation[0] < -5.0,
+        "flinched Head.x must recoil backward (< -5 uu), got {:?}",
+        flinched.model[2].translation[0]
+    );
+    // Root stays grounded at origin.
+    assert!(flinched.model[0].translation[2].abs() < 1e-6);
+
+    // 2. Pawn without a cooked HitStagger clip falls back to procedural stagger in advance_steps.
+    let mut no_clip_pawn = synthetic_injured_pawn(
+        Some("Map.Bandit_NoHitClip"),
+        actor_placement([0.0; 3], 0.0).unwrap(),
+    );
+    assert!(!no_clip_pawn.has_direct_enemy_clip(EnemyAnimClipKind::HitStagger));
+    assert!(no_clip_pawn.trigger_hit_stagger([-1.0, 0.0, 0.0], 1.0, true));
+    let pose_peak = no_clip_pawn.advance_steps(1, 0.055).unwrap();
+    assert!(pose_peak.model.iter().all(|m| m.is_finite()));
+    assert!(no_clip_pawn.reaction().stagger.is_active());
+    // Advancing past 0.24 s returns stagger cleanly to inactive.
+    let _ = no_clip_pawn.advance_steps(5, 0.05).unwrap();
+    assert!(!no_clip_pawn.reaction().stagger.is_active());
+
+    // 3. Pawn with a cooked Hit_React clip plays it during stagger and restores prior clip after.
+    let mut cooked_pawn = synthetic_injured_pawn(
+        Some("Map.Bandit_WithHitClip"),
+        actor_placement([0.0; 3], 0.0).unwrap(),
+    );
+    let id = [0.0, 0.0, 0.0, 1.0];
+    let root_k = vec![BoneTransform::new(id, [0.0; 3]); 4];
+    let hit_torso = vec![BoneTransform::new(id, [77.0, 0.0, 0.0]); 4];
+    let idle_torso = vec![BoneTransform::new(id, [12.0, 0.0, 0.0]); 4];
+    cooked_pawn.clips.add_set(
+        "HitExtras",
+        vec![
+            crate::anim::tree::ClipInfo::new(
+                ow_assets::animation::BoundClip::new(
+                    "Hit_React_F",
+                    20.0,
+                    4,
+                    vec![Some(root_k.clone()), Some(hit_torso)],
+                ),
+                1.0,
+                Vec::new(),
+            ),
+            crate::anim::tree::ClipInfo::new(
+                ow_assets::animation::BoundClip::new(
+                    "Idle_Combat",
+                    10.0,
+                    4,
+                    vec![Some(root_k), Some(idle_torso)],
+                ),
+                1.0,
+                Vec::new(),
+            ),
+        ],
+    );
+    cooked_pawn.set_available_clips(vec!["Idle_Combat".into(), "Hit_React_F".into()]);
+    cooked_pawn.set_enemy_clip(Some(EnemyAnimClipKind::Idle), 0.0);
+    assert!(cooked_pawn.has_direct_enemy_clip(EnemyAnimClipKind::HitStagger));
+    assert!(cooked_pawn.trigger_hit_stagger([-1.0, 0.0, 0.0], 1.0, false));
+    assert_eq!(cooked_pawn.enemy_clip(), Some(EnemyAnimClipKind::HitStagger));
+    assert_eq!(cooked_pawn.resolved_clip_name(), Some("Hit_React_F"));
+    let _ = cooked_pawn.advance_steps(1, 0.1).unwrap();
+    assert_eq!(cooked_pawn.enemy_clip(), Some(EnemyAnimClipKind::HitStagger));
+    // Once 0.24 s elapses, prior Idle clip is restored cleanly.
+    let _ = cooked_pawn.advance_steps(3, 0.1).unwrap();
+    assert_eq!(cooked_pawn.enemy_clip(), Some(EnemyAnimClipKind::Idle));
+    assert_eq!(cooked_pawn.resolved_clip_name(), Some("Idle_Combat"));
+}
+
+#[test]
+fn death_collapse_falls_monotonically_clamps_without_floor_sinking_and_dissolves() {
+    let mut death = DeathCollapseState::with_timings(0.55, 2.0, 1.0);
+    assert!(!death.is_active());
+    assert_eq!(death.dissolve_alpha(), 1.0);
+
+    assert!(death.trigger_death_collapse([-1.0, 0.0, 0.0]));
+    // Duplicate trigger while already collapsing must not reset back to standing.
+    assert!(!death.trigger_death_collapse([1.0, 0.0, 0.0]));
+
+    let height = 160.0f32;
+    let radius = 14.0f32;
+    let mut prev_progress = -1.0f32;
+    let mut prev_angle = -1.0f32;
+    let mut prev_drop = -1.0f32;
+    for step in 0..=20 {
+        if step > 0 {
+            let _ = death.tick(0.05);
+        }
+        let s = death.sample(height, radius);
+        assert!(s.active);
+        assert!(s.progress.is_finite() && s.fall_angle_rad.is_finite());
+        assert!(s.fall_quat.iter().all(|c| c.is_finite()));
+        assert!(
+            s.progress >= prev_progress - 1e-6,
+            "collapse progress must be monotonic: prev={prev_progress:?}, cur={:?}",
+            s.progress
+        );
+        assert!(
+            s.fall_angle_rad >= prev_angle - 1e-6,
+            "fall angle must be monotonic: prev={prev_angle:?}, cur={:?}",
+            s.fall_angle_rad
+        );
+        assert!(
+            s.center_drop_uu >= prev_drop - 1e-5,
+            "center drop must be monotonic: prev={prev_drop:?}, cur={:?}",
+            s.center_drop_uu
+        );
+        assert!(
+            s.center_height_uu >= radius - 1e-4,
+            "center height must never sink below ground radius: {:?}",
+            s.center_height_uu
+        );
+        prev_progress = s.progress;
+        prev_angle = s.fall_angle_rad;
+        prev_drop = s.center_drop_uu;
+    }
+
+    // Past 0.55 s (at t = 1.0 s): permanently clamped at 1.0 & ~85 deg, still opaque during linger.
+    let settled = death.sample(height, radius);
+    assert!(settled.collapsed);
+    assert!((settled.progress - 1.0).abs() < 1e-6);
+    assert!((settled.fall_angle_rad - DEATH_COLLAPSE_TARGET_ANGLE_RAD).abs() < 1e-5);
+    assert!((settled.dissolve_alpha - 1.0).abs() < 1e-6);
+    assert!(!settled.fully_dissolved);
+
+    // Pose transform on a 3-bone standing biped drops Head near ground with zero floor sinking.
+    let skel = synthetic_biped_skeleton();
+    let bind = skel.bind_pose();
+    let collapsed_pose = apply_death_collapse_to_pose(&skel, &bind, &settled).unwrap();
+    assert!(collapsed_pose.model.iter().all(|m| m.is_finite()));
+    for (idx, m) in collapsed_pose.model.iter().enumerate() {
+        assert!(
+            m.translation[2] >= -1e-6,
+            "bone {idx} must never sink below floor z=0, got {:?}",
+            m.translation[2]
+        );
+    }
+    assert!(
+        collapsed_pose.model[2].translation[2] < 35.0,
+        "fallen Head.z must drop near ground radius, got {:?}",
+        collapsed_pose.model[2].translation[2]
+    );
+    assert!(
+        collapsed_pose.model[2].translation[0] < -140.0,
+        "backward collapse must lay Head out along -X, got {:?}",
+        collapsed_pose.model[2].translation[0]
+    );
+
+    // Advance into dissolve window (t = 1.0 + 2.05 = 3.05 s; linger ends at 2.55 s, dissolve over 1.0 s -> alpha = 0.5).
+    let _ = death.tick(2.05);
+    let mid_dissolve = death.sample(height, radius);
+    assert!(
+        (mid_dissolve.dissolve_alpha - 0.5).abs() < 1e-4,
+        "midpoint dissolve alpha must be ~0.5, got {:?}",
+        mid_dissolve.dissolve_alpha
+    );
+    // Angle stays clamped during dissolve (never snaps back upright).
+    assert!((mid_dissolve.fall_angle_rad - DEATH_COLLAPSE_TARGET_ANGLE_RAD).abs() < 1e-5);
+
+    // Advance past full dissolve (t = 4.55 s) -> alpha == 0.0, fully_dissolved == true.
+    let _ = death.tick(1.5);
+    let gone = death.sample(height, radius);
+    assert_eq!(gone.dissolve_alpha, 0.0);
+    assert!(gone.fully_dissolved);
+    assert!((gone.fall_angle_rad - DEATH_COLLAPSE_TARGET_ANGLE_RAD).abs() < 1e-5);
+
+    // Procedural death collapse on a Pawn without a cooked Death clip never compounds rotation.
+    let mut proc_pawn = synthetic_injured_pawn(
+        Some("Map.Bandit_NoDeathClip"),
+        actor_placement([0.0; 3], 0.0).unwrap(),
+    );
+    assert!(!proc_pawn.has_direct_enemy_clip(EnemyAnimClipKind::Death));
+    assert!(proc_pawn.trigger_death_collapse([-1.0, 0.0, 0.0]));
+    // Hit stagger after death must be rejected cleanly.
+    assert!(!proc_pawn.trigger_hit_stagger([-1.0, 0.0, 0.0], 1.0, true));
+    let pose_after_fall = proc_pawn.advance_steps(10, 0.1).unwrap();
+    let pose_later = proc_pawn.advance_steps(10, 0.1).unwrap();
+    // Both poses past 0.55 s must match identically (clamped, no helicopter compounding).
+    assert!(
+        crate::anim::math::max_difference(&pose_after_fall.model[1], &pose_later.model[1]) < 1e-6
+    );
+    assert!(pose_later.model.iter().all(|m| m.translation[2] >= -1e-6));
+}
+
+#[test]
+fn select_enemy_clip_prefers_grounded_death_collapse_and_rejects_hit_stagger_loops() {
+    let death_pool = [
+        "Death_Vaporize",
+        "Death_Gib",
+        "Explode_01",
+        "Death_Back",
+        "Idle_Combat",
+    ];
+    assert_eq!(
+        select_enemy_clip_direct_name(EnemyAnimClipKind::Death, &death_pool),
+        Some(3),
+        "grounded Death_Back must outrank vaporize/gib/explode"
+    );
+    assert_eq!(
+        select_enemy_clip_name(EnemyAnimClipKind::Death, &death_pool),
+        Some(3)
+    );
+
+    let gib_only = ["Idle_Combat", "Death_Gib"];
+    assert_eq!(
+        select_enemy_clip_direct_name(EnemyAnimClipKind::Death, &gib_only),
+        Some(1),
+        "gib clip still serves as last-resort death fallback when no collapse exists"
+    );
+
+    let noisy_flinch = [
+        "Idle_Flinch",
+        "Flinch_Loop",
+        "Walk_Pain",
+        "ADD_Flinch_Head",
+        "Paint_Wall",
+        "HardFlinch_Crit_Head",
+    ];
+    assert_eq!(
+        select_enemy_clip_direct_name(EnemyAnimClipKind::HitStagger, &noisy_flinch),
+        Some(5),
+        "only full-body HardFlinch_Crit_Head should match HitStagger"
+    );
+}
+
+#[test]
+fn elemental_and_slag_aura_tinting_priority_burst_cadence_and_timer_expiry() {
+    // Verify From<ElementalDotKind> conversion.
+    assert_eq!(ElementalAuraKind::from(crate::ai::ElementalDotKind::Fire), ElementalAuraKind::Burn);
+    assert_eq!(ElementalAuraKind::from(crate::ai::ElementalDotKind::Shock), ElementalAuraKind::Shock);
+    assert_eq!(ElementalAuraKind::from(crate::ai::ElementalDotKind::Corrosive), ElementalAuraKind::Corrosive);
+    assert_eq!(ElementalAuraKind::from(crate::ai::ElementalDotKind::Slag), ElementalAuraKind::Slag);
+
+    // 1. Burn: fiery orange (R > G > B), flickering across time.
+    let mut burn = ElementalAuraState::new();
+    burn.apply(ElementalAuraKind::Burn, 2.0);
+    let b0 = burn.tick(0.016);
+    assert_eq!(b0.dominant_element, Some(ElementalAuraKind::Burn));
+    assert!(b0.particle_burst_due, "onset tick must fire initial particle burst");
+    assert!(
+        b0.emissive_tint_rgb[0] > b0.emissive_tint_rgb[1]
+            && b0.emissive_tint_rgb[1] > b0.emissive_tint_rgb[2],
+        "Burn must be fiery orange: {:?}",
+        b0.emissive_tint_rgb
+    );
+    let b1 = burn.tick(0.05);
+    assert!(!b1.particle_burst_due, "frame inside burst interval should not spam bursts");
+    assert!(
+        (b1.emissive_strength - b0.emissive_strength).abs() > 1e-3,
+        "Burn emissive must flicker across frames"
+    );
+    // Advancing past ELEMENTAL_AURA_BURST_INTERVAL_S (0.18 s) triggers next particle burst.
+    let b_burst = burn.tick(0.15);
+    assert!(b_burst.particle_burst_due);
+
+    // 2. Shock: crackling electric blue-white (B > R).
+    let mut shock = ElementalAuraState::new();
+    shock.apply(ElementalAuraKind::Shock, 2.0);
+    let sh = shock.tick(0.02);
+    assert_eq!(sh.dominant_element, Some(ElementalAuraKind::Shock));
+    assert!(
+        sh.emissive_tint_rgb[2] > sh.emissive_tint_rgb[0],
+        "Shock must be electric blue-white: {:?}",
+        sh.emissive_tint_rgb
+    );
+
+    // 3. Corrosive: bubbling toxic green (G > R && G > B).
+    let mut corr = ElementalAuraState::new();
+    corr.apply(ElementalAuraKind::Corrosive, 2.0);
+    let co = corr.tick(0.02);
+    assert_eq!(co.dominant_element, Some(ElementalAuraKind::Corrosive));
+    assert!(
+        co.emissive_tint_rgb[1] > co.emissive_tint_rgb[0]
+            && co.emissive_tint_rgb[1] > co.emissive_tint_rgb[2],
+        "Corrosive must be toxic green: {:?}",
+        co.emissive_tint_rgb
+    );
+
+    // 4. Slag: iconic glowing saturated purple (B > R > G) and stronger visual intensity.
+    let mut slag = ElementalAuraState::new();
+    slag.apply(ElementalAuraKind::Slag, 5.0);
+    let sl = slag.tick(0.02);
+    assert_eq!(sl.dominant_element, Some(ElementalAuraKind::Slag));
+    assert!(
+        sl.emissive_tint_rgb[2] > sl.emissive_tint_rgb[0]
+            && sl.emissive_tint_rgb[0] > sl.emissive_tint_rgb[1] * 3.0,
+        "Slag must be saturated glowing purple: {:?}",
+        sl.emissive_tint_rgb
+    );
+    assert!(sl.emissive_strength > co.emissive_strength);
+
+    // 5. Priority: Slag purple remains unmistakably visible alongside Burn / Shock / Corrosive DoTs.
+    for dot in [
+        ElementalAuraKind::Burn,
+        ElementalAuraKind::Shock,
+        ElementalAuraKind::Corrosive,
+    ] {
+        let mut combo = ElementalAuraState::new();
+        combo.apply(ElementalAuraKind::Slag, 5.0);
+        combo.apply(dot, 3.0);
+        let c = combo.tick(0.02);
+        assert_eq!(
+            c.dominant_element,
+            Some(ElementalAuraKind::Slag),
+            "Slag must hold dominant visual coating alongside {dot:?}"
+        );
+        assert!(
+            c.emissive_tint_rgb[2] > c.emissive_tint_rgb[1]
+                && c.emissive_tint_rgb[0] > c.emissive_tint_rgb[1],
+            "Slag + {dot:?} must retain clear purple coating (R & B > G): {:?}",
+            c.emissive_tint_rgb
+        );
+        let (rgb, str_v, burst) = c.to_tuple();
+        assert_eq!(rgb, c.emissive_tint_rgb);
+        assert_eq!(str_v, c.emissive_strength);
+        assert_eq!(burst, c.particle_burst_due);
+    }
+
+    // 6. Timer expiry & NaN safety: expired aura returns exact zero tint, strength, and no bursts.
+    let mut expiring = ElementalAuraState::new();
+    expiring.apply(ElementalAuraKind::Burn, f32::NAN);
+    expiring.apply(ElementalAuraKind::Burn, -1.0);
+    assert!(!expiring.any_active());
+
+    expiring.apply(ElementalAuraKind::Slag, 1.0);
+    // Refreshing with a shorter timer must never shorten the existing remaining duration.
+    expiring.apply(ElementalAuraKind::Slag, 0.2);
+    assert!((expiring.remaining_s(ElementalAuraKind::Slag) - 1.0).abs() < 1e-6);
+
+    let _ = expiring.tick(f32::NAN);
+    assert!(expiring.is_slagged());
+    let done = expiring.tick(1.5);
+    assert!(!expiring.any_active());
+    assert_eq!(done.emissive_tint_rgb, [0.0, 0.0, 0.0]);
+    assert_eq!(done.emissive_strength, 0.0);
+    assert!(!done.particle_burst_due);
+    assert_eq!(done.dominant_element, None);
+}
+
+#[test]
+fn roll_elemental_proc_is_unbiased_and_never_forces_100_percent() {
+    // 1. Strict boundary invariants: 0.0 / negative / NaN -> never; 1.0 / >1.0 -> always.
+    for rng in [0u32, 1, 0x7FFF_FFFF, 0x8000_0000, u32::MAX - 1, u32::MAX] {
+        assert!(!roll_elemental_proc(0.0, rng), "0.0 must never proc for rng={rng}");
+        assert!(!roll_elemental_proc(-0.25, rng));
+        assert!(!roll_elemental_proc(f32::NAN, rng));
+        assert!(!roll_elemental_proc(f32::NEG_INFINITY, rng));
+        assert!(roll_elemental_proc(1.0, rng), "1.0 must always proc for rng={rng}");
+        assert!(roll_elemental_proc(1.5, rng));
+    }
+
+    // 2. Deterministic reproducibility.
+    assert_eq!(
+        roll_elemental_proc(0.15, 0x1234_5678),
+        roll_elemental_proc(0.15, 0x1234_5678)
+    );
+
+    // 3. Unbiased empirical distribution over 10,000 deterministic xorshift32 draws.
+    let sample_rate = |p: f32| -> f64 {
+        let mut state: u32 = 0x9E37_79B9;
+        let mut hits = 0u32;
+        let trials = 10_000u32;
+        for _ in 0..trials {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            if roll_elemental_proc(p, state) {
+                hits += 1;
+            }
+        }
+        f64::from(hits) / f64::from(trials)
+    };
+
+    for p in [0.08f32, 0.15, 0.25, 0.50] {
+        let rate = sample_rate(p);
+        assert!(
+            (rate - f64::from(p)).abs() < 0.015,
+            "proc chance {p:?} produced biased empirical rate {rate:?}"
+        );
+        assert!(rate > 0.0 && rate < 1.0, "intermediate chance {p:?} must never force 0% or 100%");
+    }
+}

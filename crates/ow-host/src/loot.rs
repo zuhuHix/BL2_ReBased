@@ -15,7 +15,7 @@
 
 use std::path::{Path, PathBuf};
 
-use ow_assets::movement::collide::{CollisionWorld, Shape};
+use ow_assets::movement::collide::{CollisionWorld, SKIN, Shape};
 use ow_assets::movement::geom::V3;
 use ow_assets::movement::level::LevelCollision;
 use ow_assets::scene::{ExportKey, Placement, Scene};
@@ -37,8 +37,10 @@ use crate::loadout::{
     CookedGlobalsData, GestaltParts, LoadoutSlot, WeaponFamily, installed_cooked_globals,
     rarity_color_for_band, rarity_linear_color_for_band_with,
 };
+use crate::play::{attach_firing_profile_to_slot, fallback_firing_profile_for_slot};
 use crate::sim::WorldAudioCue;
 use crate::weapon::WeaponStats;
+use crate::weapon_firing_data::DamageElement;
 
 #[cfg(test)]
 mod tests;
@@ -92,6 +94,51 @@ pub const MAX_LOOT_STEP_DT_SEC: f32 = 60.0;
 
 /// Maximum tracked ground-pickup age in seconds, preventing runaway float accumulation (**UNVERIFIED** host safety bound).
 pub const MAX_PICKUP_AGE_SEC: f32 = 3600.0;
+
+/// Downward gravity magnitude in uu/s^2 for collision-aware ballistic loot fountain arcs (**UNVERIFIED**).
+pub const LOOT_FOUNTAIN_GRAVITY_UU_S2: f32 = 980.0;
+
+/// Damped normal restitution when an airborne loot drop reflects off a wall or ceiling (**UNVERIFIED**).
+pub const LOOT_WALL_RESTITUTION: f32 = 0.35;
+
+/// Tangential damping retained parallel to a wall on loot wall bounce (**UNVERIFIED**).
+pub const LOOT_WALL_TANGENT_DAMPING: f32 = 0.82;
+
+/// Damped vertical restitution on the first fast floor impact before settling (**UNVERIFIED**).
+pub const LOOT_FLOOR_RESTITUTION: f32 = 0.25;
+
+/// Downward speed threshold (uu/s) below which a floor impact settles immediately instead of hopping (**UNVERIFIED**).
+pub const LOOT_FLOOR_SETTLE_VZ_UU_S: f32 = 160.0;
+
+/// Minimum surface normal Z treated as a walkable/restable floor for loot landing (**UNVERIFIED**).
+pub const LOOT_FLOOR_NORMAL_Z_MIN: f64 = 0.70;
+
+/// Resting vertical offset (uu) above traced floor geometry for ground pickups (**UNVERIFIED**).
+pub const LOOT_REST_Z_OFFSET_UU: f32 = 6.0;
+
+/// Swept collider cylinder radius (uu) for collision-aware loot flight & wall-bounce traces (**UNVERIFIED**).
+pub const LOOT_COLLISION_RADIUS_UU: f64 = 8.0;
+
+/// Swept collider cylinder half-height (uu) for collision-aware loot flight & floor landing (**UNVERIFIED**).
+pub const LOOT_COLLISION_HALF_HEIGHT_UU: f64 = 6.0;
+
+/// Minimum pairwise horizontal separation (uu) enforced among newly settled ground drops (**UNVERIFIED**).
+pub const LOOT_LANDING_SEPARATION_UU: f32 = 18.0;
+
+/// Maximum airborne ballistic flight duration (seconds) before safety floor-snap & settle (**UNVERIFIED**).
+pub const LOOT_MAX_BALLISTIC_FLIGHT_SEC: f32 = 4.0;
+
+/// Fixed substep cap (seconds) used during collision-aware ballistic loot integration (**UNVERIFIED**).
+const LOOT_BALLISTIC_SUBSTEP_SEC: f32 = 1.0 / 60.0;
+
+/// Maximum substeps executed in a single [`LootWorldState::step_with_collision`] call (**UNVERIFIED**).
+const LOOT_MAX_SUBSTEPS_PER_STEP: usize = 240;
+
+/// Downward probe distance (uu) for snapping a settling loot drop onto the exact floor Z beneath it (**UNVERIFIED**).
+const LOOT_FLOOR_TRACE_DEPTH_UU: f64 = 400.0;
+
+/// Deterministic boss signature-archetype drop chance in percent (`0..=100`; **UNVERIFIED** host stand-in).
+pub const BOSS_SIGNATURE_DROP_CHANCE_PCT: u64 = 25;
 
 /// Maximum player Eridium wallet cap (**UNVERIFIED** host stand-in).
 pub const MAX_PLAYER_ERIDIUM: u32 = 500;
@@ -520,6 +567,47 @@ impl PickupBounceArc {
     }
 }
 
+/// Collision-aware ballistic flight state for an ejected loot drop with gravity, damped wall bounce
+/// (`restitution ~0.35`), and floor landing (**UNVERIFIED** host stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PickupBallisticFlight {
+    /// Current 3D velocity in uu/s (Z-up).
+    pub velocity: [f32; 3],
+    /// Downward gravity acceleration magnitude in uu/s^2 (applied along `-Z`).
+    pub gravity_uu_s2: f32,
+    /// Damped normal restitution coefficient on wall/ceiling reflection (`0.0..=0.95`, default `0.35`).
+    pub restitution: f32,
+    /// Elapsed airborne flight time in seconds.
+    pub elapsed: f32,
+    /// Fallback landing Z (uu) used when stepping without a [`CollisionWorld`].
+    pub floor_z_fallback: f32,
+    /// Number of wall/ceiling bounces experienced during this flight.
+    pub wall_bounces: u8,
+    /// Number of floor hops experienced before settling.
+    pub floor_bounces: u8,
+}
+
+impl PickupBallisticFlight {
+    /// Creates a sanitized ballistic flight state with default gravity ([`LOOT_FOUNTAIN_GRAVITY_UU_S2`])
+    /// and damped wall restitution ([`LOOT_WALL_RESTITUTION`] `0.35`; **UNVERIFIED**).
+    pub fn new(velocity: [f32; 3], floor_z_fallback: f32) -> Self {
+        Self {
+            velocity: sanitize_scatter_velocity(velocity),
+            gravity_uu_s2: LOOT_FOUNTAIN_GRAVITY_UU_S2,
+            restitution: LOOT_WALL_RESTITUTION,
+            elapsed: 0.0,
+            floor_z_fallback: if floor_z_fallback.is_finite() {
+                floor_z_fallback
+            } else {
+                LOOT_REST_Z_OFFSET_UU
+            },
+            wall_bounces: 0,
+            floor_bounces: 0,
+        }
+    }
+}
+
 fn default_gear_visual_for_slot(slot: GearSlotKind) -> GearVisualSpec {
     match slot {
         GearSlotKind::Shield => GearVisualSpec::starter_anshin_shield(),
@@ -563,6 +651,8 @@ pub struct LootPickup {
     pub flavor: Option<StaticPickupFlavor>,
     /// Optional parabolic pop-out bounce arc active until settled (`None` when resting on the ground).
     pub bounce_arc: Option<PickupBounceArc>,
+    /// Optional collision-aware ballistic flight state active until landed (`None` when settled; **UNVERIFIED**).
+    pub ballistic: Option<PickupBallisticFlight>,
     /// Elapsed world time in seconds since this pickup spawned (gates settled walk-over auto-pickup).
     pub age_sec: f32,
 }
@@ -620,9 +710,9 @@ impl LootPickup {
         format!("[E] Pick up {}", self.display_label())
     }
 
-    /// True while this pickup is still travelling along its parabolic pop-out bounce arc.
+    /// True while this pickup is still travelling along its parabolic bounce arc or ballistic flight.
     pub fn is_airborne(&self) -> bool {
-        self.bounce_arc.is_some()
+        self.bounce_arc.is_some() || self.ballistic.is_some()
     }
 
     /// Final resting ground position (equals [`Self::position`] once settled).
@@ -634,6 +724,9 @@ impl LootPickup {
     pub fn current_yaw_deg(&self) -> f32 {
         if let Some(arc) = self.bounce_arc {
             let spin = (1.0 - arc.progress()) * 180.0;
+            (self.yaw_deg + spin).rem_euclid(360.0)
+        } else if let Some(flight) = self.ballistic {
+            let spin = flight.elapsed * 320.0;
             (self.yaw_deg + spin).rem_euclid(360.0)
         } else {
             self.yaw_deg
@@ -1065,6 +1158,103 @@ impl LootWorldState {
             .collect()
     }
 
+    /// Spawns a 3D world pickup launched with collision-aware ballistic flight (`velocity_uu_s`,
+    /// gravity [`LOOT_FOUNTAIN_GRAVITY_UU_S2`], damped wall bounce [`LOOT_WALL_RESTITUTION`] `~0.35`,
+    /// and floor landing; **UNVERIFIED** host stand-in).
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_pickup_ballistic(
+        &mut self,
+        spawn_pos: [f32; 3],
+        velocity_uu_s: [f32; 3],
+        floor_z_fallback: f32,
+        kind: LootPickupKind,
+        flavor: Option<StaticPickupFlavor>,
+        source_container: Option<usize>,
+    ) -> u64 {
+        let origin = sanitize_finite_vec3(spawn_pos, [0.0; 3]);
+        let flight = PickupBallisticFlight::new(velocity_uu_s, floor_z_fallback);
+        let id = self.next_pickup_id;
+        self.next_pickup_id = self.next_pickup_id.saturating_add(1);
+        let yaw_deg = deterministic_pickup_yaw_deg(id);
+        self.pickups.push(LootPickup {
+            id,
+            position: origin,
+            kind,
+            source_container,
+            yaw_deg,
+            pitch_deg: 0.0,
+            perched: false,
+            suppress_beam: false,
+            non_interactive: false,
+            container_socket: None,
+            flavor,
+            bounce_arc: None,
+            ballistic: Some(flight),
+            age_sec: 0.0,
+        });
+        id
+    }
+
+    /// Spawns a multi-drop Borderlands loot fountain radiating in an angular ring around `origin`
+    /// (`[x, y, z]` feet/ground position, uu) and `base_yaw_rad`, launching every drop into
+    /// collision-aware ballistic flight (`PickupBallisticFlight`; **UNVERIFIED** host stand-in).
+    ///
+    /// Step with [`Self::step_with_collision`] to bounce off walls (`restitution ~0.35`), land on
+    /// the exact traced floor Z beneath each drop, and apply the [`LOOT_LANDING_SEPARATION_UU`]
+    /// (`18 uu`) pairwise landing separation nudge.
+    pub fn spawn_scattered_fountain_drops(
+        &mut self,
+        origin: [f32; 3],
+        base_yaw_rad: f64,
+        drops: Vec<(LootPickupKind, Option<StaticPickupFlavor>)>,
+        source_container: Option<usize>,
+    ) -> Vec<u64> {
+        let base = sanitize_finite_vec3(origin, [0.0; 3]);
+        let pop_origin = [base[0], base[1], base[2] + 24.0];
+        let floor_z = base[2] + LOOT_REST_Z_OFFSET_UU;
+        let count = drops.len();
+        let mut ids = Vec::with_capacity(count);
+        for (i, (kind, flavor)) in drops.into_iter().enumerate() {
+            let vel = compute_fountain_velocity(i, count, base_yaw_rad, &mut self.seed);
+            let id = self.spawn_pickup_ballistic(pop_origin, vel, floor_z, kind, flavor, source_container);
+            ids.push(id);
+        }
+        ids
+    }
+
+    /// Rolls and spawns a level-scaled procedural loot fountain for `pool` (`KnuckleDragger`,
+    /// `BoomBewm`, `CaptainFlynt`, `BadassEnemy`, `StandardEnemy`, or `WeaponChest`) radiating
+    /// from `origin` around `base_yaw_rad` with collision-aware ballistic flight (**UNVERIFIED**).
+    pub fn spawn_boss_pool_loot(
+        &mut self,
+        pool: BossLootPoolKind,
+        origin: [f32; 3],
+        base_yaw_rad: f64,
+        enemy_level: u32,
+    ) -> Vec<u64> {
+        self.seed = mix_u64(self.seed ^ pool.seed_salt());
+        let roll_seed = self.seed;
+        let entries = roll_boss_pool_drops(pool, enemy_level, roll_seed);
+        let base = sanitize_finite_vec3(origin, [0.0; 3]);
+        let pop_origin = [base[0], base[1], base[2] + 24.0];
+        let floor_z = base[2] + LOOT_REST_Z_OFFSET_UU;
+        let count = entries.len();
+        let mut ids = Vec::with_capacity(count);
+        for (i, entry) in entries.into_iter().enumerate() {
+            let vel = compute_fountain_velocity(i, count, base_yaw_rad, &mut self.seed);
+            let id = self.spawn_pickup_ballistic(
+                pop_origin,
+                vel,
+                floor_z,
+                entry.kind,
+                entry.flavor,
+                None,
+            );
+            ids.push(id);
+        }
+        ids
+    }
+
     /// Rolls and spawns level-scaled drops for a Southern Shelf boss at `origin` (**UNVERIFIED**).
     pub fn spawn_southern_shelf_boss_loot(
         &mut self,
@@ -1184,6 +1374,7 @@ impl LootWorldState {
             container_socket: None,
             flavor,
             bounce_arc,
+            ballistic: None,
             age_sec: 0.0,
         });
         id
@@ -1234,6 +1425,7 @@ impl LootWorldState {
             container_socket: None,
             flavor,
             bounce_arc: None,
+            ballistic: None,
             age_sec: 0.0,
         });
         id
@@ -1716,19 +1908,49 @@ impl LootWorldState {
 
     /// Advances opening container animations and ground pickup pop-out bounce arcs by `dt` seconds, returning
     /// GPU transform updates for any dynamic scene-placed container that moved this step.
+    ///
+    /// Forwards to [`Self::step_with_collision`] with `collision = None`.
     pub fn step(&mut self, dt: f32) -> Vec<LootTransformUpdate> {
+        self.step_with_collision(dt, None)
+    }
+
+    /// Advances opening container animations, parabolic bounce arcs, and collision-aware ballistic
+    /// loot fountain arcs by `dt` seconds against optional `collision` world geometry (**UNVERIFIED**).
+    ///
+    /// When `collision` is `Some(world)`, airborne drops bounce off walls with damped reflection
+    /// ([`LOOT_WALL_RESTITUTION`] `~0.35`), settle onto the exact traced floor Z beneath each drop,
+    /// and apply a collision-safe pairwise landing separation nudge ([`LOOT_LANDING_SEPARATION_UU`]
+    /// `~18 uu`) among newly settled ground drops so two items never stack at identical `(x, y)`.
+    pub fn step_with_collision(
+        &mut self,
+        dt: f32,
+        collision: Option<&CollisionWorld>,
+    ) -> Vec<LootTransformUpdate> {
         if !dt.is_finite() || dt <= 0.0 {
             return Vec::new();
         }
         let dt = dt.min(MAX_LOOT_STEP_DT_SEC);
-        for pickup in &mut self.pickups {
+        let mut newly_settled: Vec<usize> = Vec::new();
+        for (idx, pickup) in self.pickups.iter_mut().enumerate() {
             let base_age = if pickup.age_sec.is_finite() && pickup.age_sec >= 0.0 {
                 pickup.age_sec
             } else {
                 0.0
             };
             pickup.age_sec = (base_age + dt).min(MAX_PICKUP_AGE_SEC);
-            pickup.step_arc(dt);
+            let settled_now = if pickup.ballistic.is_some() {
+                step_ballistic_flight(pickup, dt, collision)
+            } else if pickup.bounce_arc.is_some() {
+                step_bounce_arc_with_collision(pickup, dt, collision)
+            } else {
+                false
+            };
+            if settled_now && !pickup.perched {
+                newly_settled.push(idx);
+            }
+        }
+        if !newly_settled.is_empty() {
+            separate_newly_settled_pickups(&mut self.pickups, &newly_settled, collision);
         }
         if self.containers.is_empty() {
             return Vec::new();
@@ -2701,8 +2923,506 @@ fn sanitize_arc_apex(apex_uu: f32) -> f32 {
 }
 
 fn level_scale_factor(level: u32) -> f64 {
+    bl2_level_scale(level)
+}
+
+/// Borderlands 2 exponential item/enemy level scaling curve `1.13^(level - 1)` clamped to
+/// `level` in `1..=80` (`1.0` at level 1; uses `ow_core::num::pow_f64`; **UNVERIFIED** for
+/// procedural stand-in damage/capacity scaling).
+pub fn bl2_level_scale(level: u32) -> f64 {
     let clamped = level.clamp(1, 80);
     pow_f64(1.13, f64::from(clamped - 1))
+}
+
+fn next_rng_u64(rng_state: &mut u64) -> u64 {
+    *rng_state = mix_u64(*rng_state);
+    *rng_state
+}
+
+fn next_unit_f64(rng_state: &mut u64) -> f64 {
+    // 53-bit deterministic uniform in [0.0, 1.0).
+    let bits = next_rng_u64(rng_state) >> 11;
+    (bits as f64) * (1.0 / ((1u64 << 53) as f64))
+}
+
+/// Computes a deterministic Borderlands loot-fountain launch velocity `[vx, vy, vz]` (uu/s) for drop
+/// `index` of a `count`-item burst distributed evenly around `base_yaw_rad` (`2*pi` angular ring)
+/// with bounded deterministic angular and speed jitter from `rng_state` (**UNVERIFIED** host stand-in).
+pub fn compute_fountain_velocity(
+    index: usize,
+    count: usize,
+    base_yaw_rad: f64,
+    rng_state: &mut u64,
+) -> [f32; 3] {
+    let n = count.max(1);
+    let base_yaw = if base_yaw_rad.is_finite() { base_yaw_rad } else { 0.0 };
+    let ring_step = std::f64::consts::TAU / (n as f64);
+    let r_ang = next_unit_f64(rng_state);
+    let r_spd = next_unit_f64(rng_state);
+    let r_up = next_unit_f64(rng_state);
+    let jitter_max = (ring_step * 0.35).min(0.42);
+    let angle = base_yaw + (index as f64) * ring_step + (r_ang - 0.5) * jitter_max;
+    // Two-tier radial speed modulation for larger boss bursts (6+ drops) so drops fan out cleanly.
+    let tier_bonus = if n >= 6 && (index & 1) == 1 { 28.0 } else { 0.0 };
+    let horiz_speed = 115.0 + r_spd * 85.0 + tier_bonus;
+    let vz = 240.0 + r_up * 95.0;
+    sanitize_scatter_velocity([
+        (cos_f64(angle) * horiz_speed) as f32,
+        (sin_f64(angle) * horiz_speed) as f32,
+        vz as f32,
+    ])
+}
+
+const LOOT_COLLISION_SHAPE: Shape = Shape::Cylinder {
+    radius: LOOT_COLLISION_RADIUS_UU,
+    half_height: LOOT_COLLISION_HALF_HEIGHT_UU,
+};
+
+const LOOT_RAY_SHAPE: Shape = Shape::Cylinder {
+    radius: 0.0,
+    half_height: 0.0,
+};
+
+/// Traces straight downward from `(x, y, ref_z + 12)` against `world` to find the exact resting
+/// pickup centre Z (`floor_surface_z + LOOT_REST_Z_OFFSET_UU`) beneath a settling drop (**UNVERIFIED**).
+fn trace_exact_floor_z(world: &CollisionWorld, x: f64, y: f64, ref_z: f64) -> Option<f32> {
+    if !x.is_finite() || !y.is_finite() || !ref_z.is_finite() {
+        return None;
+    }
+    let start = [x, y, ref_z + 12.0];
+    let end = [x, y, ref_z - LOOT_FLOOR_TRACE_DEPTH_UU];
+    let ray_hit = world.trace(&LOOT_RAY_SHAPE, start, end);
+    if ray_hit.blocked()
+        && !ray_hit.start_solid
+        && ray_hit.fraction.is_finite()
+        && ray_hit.normal[2] >= 0.5
+    {
+        let floor_surface_z = ray_hit.end[2] - SKIN;
+        return Some(floor_surface_z as f32 + LOOT_REST_Z_OFFSET_UU);
+    }
+    let cyl_hit = world.trace(&LOOT_COLLISION_SHAPE, start, end);
+    if cyl_hit.blocked()
+        && !cyl_hit.start_solid
+        && cyl_hit.fraction.is_finite()
+        && cyl_hit.normal[2] >= 0.5
+    {
+        return Some((cyl_hit.end[2] - SKIN) as f32);
+    }
+    None
+}
+
+/// Reflects velocity `vel` against surface `normal` with damped normal restitution and tangential friction.
+fn reflect_damped_velocity(vel: [f32; 3], normal: V3, restitution: f32) -> [f32; 3] {
+    let r = f64::from(restitution.clamp(0.0, 0.95));
+    let vx = f64::from(vel[0]);
+    let vy = f64::from(vel[1]);
+    let vz = f64::from(vel[2]);
+    let nx = normal[0];
+    let ny = normal[1];
+    let nz = normal[2];
+    let vn = vx * nx + vy * ny + vz * nz;
+    if !vn.is_finite() || vn >= 0.0 {
+        return vel;
+    }
+    let vnx = vn * nx;
+    let vny = vn * ny;
+    let vnz = vn * nz;
+    let vtx = vx - vnx;
+    let vty = vy - vny;
+    let vtz = vz - vnz;
+    let damp_h = f64::from(LOOT_WALL_TANGENT_DAMPING);
+    let damp_z = 0.90;
+    sanitize_scatter_velocity([
+        (vtx * damp_h - vnx * r) as f32,
+        (vty * damp_h - vny * r) as f32,
+        (vtz * damp_z - vnz * r) as f32,
+    ])
+}
+
+/// Advances one collision-aware ballistic pickup by `dt` seconds. Returns `true` if the pickup
+/// transitioned from airborne to settled on this step (**UNVERIFIED** host physics).
+fn step_ballistic_flight(
+    pickup: &mut LootPickup,
+    dt: f32,
+    collision: Option<&CollisionWorld>,
+) -> bool {
+    let Some(mut flight) = pickup.ballistic else {
+        return false;
+    };
+    if !pickup.position.iter().all(|c| c.is_finite()) {
+        pickup.position = [0.0, 0.0, flight.floor_z_fallback];
+        pickup.ballistic = None;
+        return true;
+    }
+    let gravity = if flight.gravity_uu_s2.is_finite() && flight.gravity_uu_s2 > 0.0 {
+        flight.gravity_uu_s2
+    } else {
+        LOOT_FOUNTAIN_GRAVITY_UU_S2
+    };
+    let restitution = if flight.restitution.is_finite() {
+        flight.restitution.clamp(0.0, 0.95)
+    } else {
+        LOOT_WALL_RESTITUTION
+    };
+
+    let raw_steps = (dt / LOOT_BALLISTIC_SUBSTEP_SEC).ceil() as usize;
+    let steps = raw_steps.clamp(1, LOOT_MAX_SUBSTEPS_PER_STEP);
+    let sub_dt = dt / (steps as f32);
+
+    for _ in 0..steps {
+        flight.elapsed += sub_dt;
+        flight.velocity[2] -= gravity * sub_dt;
+        flight.velocity = sanitize_scatter_velocity(flight.velocity);
+
+        if let Some(world) = collision {
+            let mut rem_dt = sub_dt;
+            let mut settled = false;
+            for _ in 0..3 {
+                if rem_dt <= 1e-6 {
+                    break;
+                }
+                let start = [
+                    f64::from(pickup.position[0]),
+                    f64::from(pickup.position[1]),
+                    f64::from(pickup.position[2]),
+                ];
+                let end = [
+                    start[0] + f64::from(flight.velocity[0]) * f64::from(rem_dt),
+                    start[1] + f64::from(flight.velocity[1]) * f64::from(rem_dt),
+                    start[2] + f64::from(flight.velocity[2]) * f64::from(rem_dt),
+                ];
+                let hit = world.trace(&LOOT_COLLISION_SHAPE, start, end);
+                if !hit.blocked() {
+                    pickup.position = [hit.end[0] as f32, hit.end[1] as f32, hit.end[2] as f32];
+                    break;
+                }
+                pickup.position = [hit.end[0] as f32, hit.end[1] as f32, hit.end[2] as f32];
+                let n_len_sq = hit.normal[0] * hit.normal[0]
+                    + hit.normal[1] * hit.normal[1]
+                    + hit.normal[2] * hit.normal[2];
+                if hit.start_solid && n_len_sq <= 1e-8 {
+                    // Started embedded near a wall: reflect horizontal velocity back inward on first
+                    // contact, or drop vertically if still constrained so loot never clips through walls.
+                    if flight.wall_bounces == 0 {
+                        flight.velocity[0] = -flight.velocity[0] * restitution;
+                        flight.velocity[1] = -flight.velocity[1] * restitution;
+                        flight.wall_bounces = flight.wall_bounces.saturating_add(1);
+                    } else {
+                        flight.velocity[0] = 0.0;
+                        flight.velocity[1] = 0.0;
+                    }
+                    break;
+                }
+
+                if hit.normal[2] >= LOOT_FLOOR_NORMAL_Z_MIN {
+                    // Floor contact: perform at most one small damped hop if falling fast, then settle
+                    // cleanly onto the exact traced floor Z beneath this drop.
+                    if flight.floor_bounces == 0 && flight.velocity[2] < -LOOT_FLOOR_SETTLE_VZ_UU_S {
+                        flight.velocity[0] *= 0.45;
+                        flight.velocity[1] *= 0.45;
+                        flight.velocity[2] = (-flight.velocity[2] * LOOT_FLOOR_RESTITUTION).min(140.0);
+                        flight.floor_bounces = flight.floor_bounces.saturating_add(1);
+                        rem_dt *= (1.0 - hit.fraction as f32).clamp(0.0, 1.0);
+                    } else {
+                        if let Some(exact_z) = trace_exact_floor_z(world, hit.end[0], hit.end[1], hit.end[2]) {
+                            pickup.position[2] = exact_z;
+                        }
+                        settled = true;
+                        break;
+                    }
+                } else {
+                    // Wall / steep cliff / ceiling hit: reflect with damped restitution (`~0.35`).
+                    flight.velocity = reflect_damped_velocity(flight.velocity, hit.normal, restitution);
+                    flight.wall_bounces = flight.wall_bounces.saturating_add(1);
+                    rem_dt *= (1.0 - hit.fraction as f32).clamp(0.0, 1.0);
+                }
+            }
+            if settled {
+                pickup.ballistic = None;
+                return true;
+            }
+        } else {
+            pickup.position[0] += flight.velocity[0] * sub_dt;
+            pickup.position[1] += flight.velocity[1] * sub_dt;
+            pickup.position[2] += flight.velocity[2] * sub_dt;
+            if flight.velocity[2] <= 0.0 && pickup.position[2] <= flight.floor_z_fallback {
+                pickup.position[2] = flight.floor_z_fallback;
+                pickup.ballistic = None;
+                return true;
+            }
+        }
+
+        if flight.elapsed >= LOOT_MAX_BALLISTIC_FLIGHT_SEC {
+            if let Some(world) = collision
+                && let Some(exact_z) = trace_exact_floor_z(
+                    world,
+                    f64::from(pickup.position[0]),
+                    f64::from(pickup.position[1]),
+                    f64::from(pickup.position[2]),
+                )
+            {
+                pickup.position[2] = exact_z;
+            }
+            pickup.ballistic = None;
+            return true;
+        }
+    }
+
+    pickup.ballistic = Some(flight);
+    false
+}
+
+/// Advances a legacy parabolic [`PickupBounceArc`], forwarding unchanged when `collision` is `None`
+/// and adding wall-bounce conversion + exact floor Z snapping when `collision` is `Some(world)`.
+fn step_bounce_arc_with_collision(
+    pickup: &mut LootPickup,
+    dt: f32,
+    collision: Option<&CollisionWorld>,
+) -> bool {
+    let Some(world) = collision else {
+        pickup.step_arc(dt);
+        return pickup.bounce_arc.is_none();
+    };
+    let Some(mut arc) = pickup.bounce_arc else {
+        return false;
+    };
+    let raw_steps = (dt / LOOT_BALLISTIC_SUBSTEP_SEC).ceil() as usize;
+    let steps = raw_steps.clamp(1, LOOT_MAX_SUBSTEPS_PER_STEP);
+    let sub_dt = dt / (steps as f32);
+
+    for step_idx in 0..steps {
+        let prev_pos = pickup.position;
+        arc.elapsed += sub_dt;
+        let next_pos = if arc.is_settled() {
+            arc.rest_pos
+        } else {
+            arc.position_at()
+        };
+        let start = [
+            f64::from(prev_pos[0]),
+            f64::from(prev_pos[1]),
+            f64::from(prev_pos[2]),
+        ];
+        let end = [
+            f64::from(next_pos[0]),
+            f64::from(next_pos[1]),
+            f64::from(next_pos[2]),
+        ];
+        let hit = world.trace(&LOOT_COLLISION_SHAPE, start, end);
+        if hit.blocked() {
+            pickup.position = [hit.end[0] as f32, hit.end[1] as f32, hit.end[2] as f32];
+            if hit.normal[2] >= LOOT_FLOOR_NORMAL_Z_MIN {
+                if let Some(exact_z) = trace_exact_floor_z(world, hit.end[0], hit.end[1], hit.end[2]) {
+                    pickup.position[2] = exact_z;
+                }
+                pickup.bounce_arc = None;
+                return true;
+            }
+            // Wall hit during parabolic arc -> convert cleanly into damped reflected ballistic flight!
+            let inst_vel = [
+                (next_pos[0] - prev_pos[0]) / sub_dt.max(1e-4),
+                (next_pos[1] - prev_pos[1]) / sub_dt.max(1e-4),
+                (next_pos[2] - prev_pos[2]) / sub_dt.max(1e-4),
+            ];
+            let bounced = if hit.start_solid
+                && hit.normal[0] == 0.0
+                && hit.normal[1] == 0.0
+                && hit.normal[2] == 0.0
+            {
+                [0.0, 0.0, inst_vel[2].min(0.0)]
+            } else {
+                reflect_damped_velocity(inst_vel, hit.normal, LOOT_WALL_RESTITUTION)
+            };
+            let mut flight = PickupBallisticFlight::new(bounced, arc.rest_pos[2]);
+            flight.wall_bounces = 1;
+            pickup.bounce_arc = None;
+            pickup.ballistic = Some(flight);
+            let remaining_steps = steps.saturating_sub(step_idx + 1);
+            if remaining_steps > 0 {
+                return step_ballistic_flight(pickup, sub_dt * (remaining_steps as f32), Some(world));
+            }
+            return false;
+        }
+        pickup.position = next_pos;
+        if arc.is_settled() {
+            if let Some(exact_z) = trace_exact_floor_z(world, end[0], end[1], end[2]) {
+                pickup.position[2] = exact_z;
+            }
+            pickup.bounce_arc = None;
+            return true;
+        }
+    }
+    pickup.bounce_arc = Some(arc);
+    false
+}
+
+/// Attempts to nudge `pickup` horizontally by `(dx, dy)` while staying strictly inside `collision`
+/// walls and snapped onto the floor Z beneath the destination. Returns the fraction `[0.0, 1.0]`
+/// of the nudge actually applied.
+fn try_nudge_pickup_xy(
+    pickup: &mut LootPickup,
+    dx: f64,
+    dy: f64,
+    collision: Option<&CollisionWorld>,
+) -> f64 {
+    if !dx.is_finite() || !dy.is_finite() || (dx * dx + dy * dy) <= 1e-10 {
+        return 0.0;
+    }
+    let Some(world) = collision else {
+        pickup.position[0] += dx as f32;
+        pickup.position[1] += dy as f32;
+        return 1.0;
+    };
+    let start = [
+        f64::from(pickup.position[0]),
+        f64::from(pickup.position[1]),
+        f64::from(pickup.position[2]) + 4.0,
+    ];
+    // Candidate rotation angles (0, +60, -60, +120, -120, 180 deg) so wall-corner nudges slide inward.
+    const ANGLES_RAD: [f64; 6] = [
+        0.0,
+        std::f64::consts::FRAC_PI_3,
+        -std::f64::consts::FRAC_PI_3,
+        2.0 * std::f64::consts::FRAC_PI_3,
+        -2.0 * std::f64::consts::FRAC_PI_3,
+        std::f64::consts::PI,
+    ];
+    let mut best_frac = 0.0f64;
+    let mut best_end = start;
+    for (idx, &ang) in ANGLES_RAD.iter().enumerate() {
+        let (cdx, cdy) = if idx == 0 {
+            (dx, dy)
+        } else {
+            let c = cos_f64(ang);
+            let s = sin_f64(ang);
+            (dx * c - dy * s, dx * s + dy * c)
+        };
+        let end = [start[0] + cdx, start[1] + cdy, start[2]];
+        let hit = world.trace(&LOOT_COLLISION_SHAPE, start, end);
+        if hit.start_solid && hit.fraction <= 0.0 {
+            continue;
+        }
+        let frac = if hit.blocked() { hit.fraction } else { 1.0 };
+        if frac > best_frac {
+            best_frac = frac;
+            best_end = hit.end;
+            if idx == 0 && best_frac >= 0.5 {
+                break;
+            }
+        }
+    }
+    if best_frac <= 0.05 {
+        return 0.0;
+    }
+    pickup.position[0] = best_end[0] as f32;
+    pickup.position[1] = best_end[1] as f32;
+    if let Some(exact_z) = trace_exact_floor_z(world, best_end[0], best_end[1], best_end[2]) {
+        pickup.position[2] = exact_z;
+    }
+    best_frac
+}
+
+/// Enforces a deterministic pairwise horizontal separation nudge ([`LOOT_LANDING_SEPARATION_UU`]
+/// `~18 uu`) among newly settled non-perched ground pickups so two items never stack at identical
+/// `(x, y)` coordinates (**UNVERIFIED** host stand-in).
+fn separate_newly_settled_pickups(
+    pickups: &mut [LootPickup],
+    newly_settled: &[usize],
+    collision: Option<&CollisionWorld>,
+) {
+    if newly_settled.is_empty() || pickups.len() < 2 {
+        return;
+    }
+    let mut is_new = vec![false; pickups.len()];
+    for &idx in newly_settled {
+        if idx < is_new.len() {
+            is_new[idx] = true;
+        }
+    }
+    let min_sep = f64::from(LOOT_LANDING_SEPARATION_UU);
+    let min_sep_sq = min_sep * min_sep;
+
+    for pass in 0..6usize {
+        let mut any_moved = false;
+        for &i in newly_settled {
+            if i >= pickups.len()
+                || pickups[i].perched
+                || pickups[i].is_airborne()
+                || !pickups[i].position.iter().all(|c| c.is_finite())
+            {
+                continue;
+            }
+            for j in 0..pickups.len() {
+                if j == i
+                    || pickups[j].perched
+                    || pickups[j].is_airborne()
+                    || !pickups[j].position.iter().all(|c| c.is_finite())
+                {
+                    continue;
+                }
+                if (pickups[i].position[2] - pickups[j].position[2]).abs() > 48.0 {
+                    continue;
+                }
+                let dx = f64::from(pickups[i].position[0]) - f64::from(pickups[j].position[0]);
+                let dy = f64::from(pickups[i].position[1]) - f64::from(pickups[j].position[1]);
+                let dist_sq = dx * dx + dy * dy;
+                if dist_sq >= min_sep_sq {
+                    continue;
+                }
+                let (dist, ux, uy) = if dist_sq > 1e-8 {
+                    let d = sqrt_f64(dist_sq);
+                    (d, dx / d, dy / d)
+                } else {
+                    let h = mix_u64(
+                        pickups[i].id.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                            ^ pickups[j].id
+                            ^ (pass as u64),
+                    );
+                    let ang = ((h % 3600) as f64 / 3600.0) * std::f64::consts::TAU;
+                    (0.0, cos_f64(ang), sin_f64(ang))
+                };
+                let needed = (min_sep - dist) + 0.5;
+                if is_new[j] {
+                    let half = 0.5 * needed;
+                    let f_i = try_nudge_pickup_xy(&mut pickups[i], ux * half, uy * half, collision);
+                    let f_j = try_nudge_pickup_xy(&mut pickups[j], -ux * half, -uy * half, collision);
+                    if f_i < 0.5 && f_j >= 0.5 {
+                        let rem = half * (1.0 - f_i);
+                        let _ = try_nudge_pickup_xy(&mut pickups[j], -ux * rem, -uy * rem, collision);
+                    } else if f_j < 0.5 && f_i >= 0.5 {
+                        let rem = half * (1.0 - f_j);
+                        let _ = try_nudge_pickup_xy(&mut pickups[i], ux * rem, uy * rem, collision);
+                    }
+                    if f_i > 0.0 || f_j > 0.0 {
+                        any_moved = true;
+                    }
+                } else {
+                    let f_i = try_nudge_pickup_xy(&mut pickups[i], ux * needed, uy * needed, collision);
+                    if f_i > 0.0 {
+                        any_moved = true;
+                    }
+                }
+            }
+        }
+        if !any_moved {
+            break;
+        }
+    }
+}
+
+fn default_spread_for_family(family: WeaponFamily) -> f64 {
+    match family {
+        WeaponFamily::SniperRifle => 0.4,
+        WeaponFamily::Pistol => 1.5,
+        WeaponFamily::AssaultRifle => 2.0,
+        WeaponFamily::Smg => 2.4,
+        WeaponFamily::Launcher => 2.2,
+        WeaponFamily::Shotgun => 6.0,
+    }
+}
+
+fn accuracy_card_from_spread(spread_degrees: f64) -> f32 {
+    (100.0 - spread_degrees.max(0.0) * 10.0).clamp(20.0, 99.5) as f32
 }
 
 fn radial_scatter_velocity(index: usize, total: usize, speed_uu_s: f32) -> [f32; 3] {
@@ -2732,14 +3452,18 @@ fn make_scaled_standin_weapon(
 ) -> LoadoutSlot {
     let lvl = level.clamp(1, 80);
     let scale = level_scale_factor(lvl);
+    let spread = default_spread_for_family(family);
+    let mag = clip_size.max(1);
     let mut stats = WeaponStats::new(
         (base_damage * scale).max(1.0).round(),
         fire_interval.clamp(0.05, 3.0),
         Some(pellets.max(1.0)),
         Some(4800.0),
     );
-    stats.clip_size = Some(clip_size.max(1));
+    stats.clip_size = Some(mag);
+    stats.initial_clip = Some(mag);
     stats.reload_time = Some(reload_time.clamp(0.6, 5.0));
+    stats.spread_degrees = spread;
     let mut slot = LoadoutSlot::new(
         display_name,
         manufacturer,
@@ -2749,13 +3473,18 @@ fn make_scaled_standin_weapon(
         stats,
         GestaltParts::default(),
     );
+    slot.card_accuracy = Some(accuracy_card_from_spread(spread));
     if let Some(elem) = element {
         slot.card_element = Some(elem.to_string());
         if matches!(elem, "fire" | "shock" | "corrosive") {
             slot.card_status_dps = Some(((base_damage * 0.45 * scale) as f32).max(1.0).round());
             slot.card_status_chance = Some(18.0);
+        } else if elem.eq_ignore_ascii_case("slag") {
+            slot.card_status_chance = Some(22.0);
         }
     }
+    let profile = fallback_firing_profile_for_slot(&slot);
+    attach_firing_profile_to_slot(&mut slot, profile);
     slot
 }
 
@@ -3081,6 +3810,951 @@ pub fn roll_sanctuary_chest_drops(
         .collect()
 }
 
+// ------------------------------------------------------------------------------------------------
+// Procedural Level-Scaled Boss, Badass, Enemy & Weapon-Chest Loot Tables (UNVERIFIED host stand-in)
+// ------------------------------------------------------------------------------------------------
+
+/// Canonical rarity tiers for procedural enemy, chest, and boss loot rolls (**UNVERIFIED**).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LootRarityTier {
+    Common,
+    Uncommon,
+    Rare,
+    Epic,
+    Legendary,
+}
+
+impl LootRarityTier {
+    pub const fn name(self) -> &'static str {
+        match self {
+            LootRarityTier::Common => "Common",
+            LootRarityTier::Uncommon => "Uncommon",
+            LootRarityTier::Rare => "Rare",
+            LootRarityTier::Epic => "Epic",
+            LootRarityTier::Legendary => "Legendary",
+        }
+    }
+
+    pub const fn rank(self) -> u8 {
+        match self {
+            LootRarityTier::Common => 1,
+            LootRarityTier::Uncommon => 2,
+            LootRarityTier::Rare => 3,
+            LootRarityTier::Epic => 4,
+            LootRarityTier::Legendary => 5,
+        }
+    }
+
+    /// Clean-room host damage/capacity multiplier per rarity tier (**UNVERIFIED**).
+    pub const fn stat_multiplier(self) -> f64 {
+        match self {
+            LootRarityTier::Common => 1.00,
+            LootRarityTier::Uncommon => 1.12,
+            LootRarityTier::Rare => 1.25,
+            LootRarityTier::Epic => 1.38,
+            LootRarityTier::Legendary => 1.55,
+        }
+    }
+}
+
+/// Procedural loot pool categories covering early bosses, badasses, standard enemies, and weapon
+/// chests (**UNVERIFIED** host stand-in; drop counts, weights, and signature archetypes are our own
+/// clean-room approximation and are not confirmed in `Borderlands2.exe`).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum BossLootPoolKind {
+    KnuckleDragger,
+    BoomBewm,
+    CaptainFlynt,
+    BadassEnemy,
+    StandardEnemy,
+    WeaponChest,
+}
+
+impl BossLootPoolKind {
+    pub const fn seed_salt(self) -> u64 {
+        match self {
+            BossLootPoolKind::KnuckleDragger => 0x4B4E_5543_4B4C_0001,
+            BossLootPoolKind::BoomBewm => 0x424F_4F4D_4245_0002,
+            BossLootPoolKind::CaptainFlynt => 0x4341_5054_464C_0003,
+            BossLootPoolKind::BadassEnemy => 0x4241_4441_5353_0004,
+            BossLootPoolKind::StandardEnemy => 0x5354_414E_4441_0005,
+            BossLootPoolKind::WeaponChest => 0x5745_4150_4348_0006,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            BossLootPoolKind::KnuckleDragger => "Knuckle Dragger",
+            BossLootPoolKind::BoomBewm => "Boom Bewm",
+            BossLootPoolKind::CaptainFlynt => "Captain Flynt",
+            BossLootPoolKind::BadassEnemy => "Badass Enemy",
+            BossLootPoolKind::StandardEnemy => "Standard Enemy",
+            BossLootPoolKind::WeaponChest => "Weapon Chest",
+        }
+    }
+
+    pub const fn is_boss(self) -> bool {
+        matches!(
+            self,
+            BossLootPoolKind::KnuckleDragger
+                | BossLootPoolKind::BoomBewm
+                | BossLootPoolKind::CaptainFlynt
+        )
+    }
+}
+
+/// Rolls a deterministic [`LootRarityTier`] weighted for `pool` (**UNVERIFIED** host drop rates):
+/// - `StandardEnemy`: mostly Common (68%) / Uncommon (26%), low Rare (5%) / Epic (1%)
+/// - `BadassEnemy`: boosted Uncommon (46%) / Rare (30%) / Epic (10%) / Legendary (2%)
+/// - `WeaponChest`: guaranteed Uncommon+ (52% Uncommon, 32% Rare, 13% Epic, 3% Legendary)
+/// - Boss pools: guaranteed Uncommon+ (38% Uncommon, 42% Rare, 16% Epic, 4% Legendary)
+pub fn roll_rarity_for_pool(pool: BossLootPoolKind, rng_state: &mut u64) -> LootRarityTier {
+    let r = next_rng_u64(rng_state) % 100;
+    match pool {
+        BossLootPoolKind::StandardEnemy => {
+            if r < 68 {
+                LootRarityTier::Common
+            } else if r < 94 {
+                LootRarityTier::Uncommon
+            } else if r < 99 {
+                LootRarityTier::Rare
+            } else {
+                LootRarityTier::Epic
+            }
+        }
+        BossLootPoolKind::BadassEnemy => {
+            if r < 12 {
+                LootRarityTier::Common
+            } else if r < 58 {
+                LootRarityTier::Uncommon
+            } else if r < 88 {
+                LootRarityTier::Rare
+            } else if r < 98 {
+                LootRarityTier::Epic
+            } else {
+                LootRarityTier::Legendary
+            }
+        }
+        BossLootPoolKind::WeaponChest => {
+            if r < 52 {
+                LootRarityTier::Uncommon
+            } else if r < 84 {
+                LootRarityTier::Rare
+            } else if r < 97 {
+                LootRarityTier::Epic
+            } else {
+                LootRarityTier::Legendary
+            }
+        }
+        BossLootPoolKind::KnuckleDragger
+        | BossLootPoolKind::BoomBewm
+        | BossLootPoolKind::CaptainFlynt => {
+            if r < 38 {
+                LootRarityTier::Uncommon
+            } else if r < 80 {
+                LootRarityTier::Rare
+            } else if r < 96 {
+                LootRarityTier::Epic
+            } else {
+                LootRarityTier::Legendary
+            }
+        }
+    }
+}
+
+fn roll_scaled_item_level(enemy_level: u32, rng_state: &mut u64) -> u32 {
+    let hi = enemy_level.clamp(1, 80);
+    let lo = hi.saturating_sub(1).max(1);
+    let pick = next_rng_u64(rng_state) & 1;
+    if lo == hi || pick == 1 {
+        hi
+    } else {
+        lo
+    }
+}
+
+/// Generates a level-scaled procedural [`LoadoutSlot`] with valid finite stats (`damage`,
+/// `fire_interval` / `fire_rate`, `clip_size` / `mag_size`, `reload_time`, `spread_degrees` /
+/// `card_accuracy`, `projectiles` / `pellet_count`, `card_element`, and a synchronized
+/// `WeaponFiringProfile` built via `play::weapon_profiles`; **UNVERIFIED** host stand-in).
+pub fn roll_procedural_weapon(
+    level: u32,
+    rarity: LootRarityTier,
+    preferred_family: Option<WeaponFamily>,
+    preferred_element: Option<&str>,
+    rng_state: &mut u64,
+) -> LoadoutSlot {
+    let lvl = level.clamp(1, 80);
+    let scale = bl2_level_scale(lvl) * rarity.stat_multiplier();
+
+    let family = preferred_family.unwrap_or_else(|| {
+        const POOL_FAMILIES: [WeaponFamily; 6] = [
+            WeaponFamily::Pistol,
+            WeaponFamily::Smg,
+            WeaponFamily::AssaultRifle,
+            WeaponFamily::Shotgun,
+            WeaponFamily::SniperRifle,
+            WeaponFamily::Launcher,
+        ];
+        POOL_FAMILIES[(next_rng_u64(rng_state) as usize) % POOL_FAMILIES.len()]
+    });
+
+    // Pick manufacturer consistent with family and requested element (clean-room brand traits).
+    let elem_norm = preferred_element.map(|e| e.trim().to_ascii_lowercase());
+    let manufacturer: &'static str = match elem_norm.as_deref() {
+        Some("explosive") => "Torgue",
+        Some("fire" | "shock" | "corrosive" | "slag") => match family {
+            WeaponFamily::Pistol => {
+                const M: [&str; 5] = ["Maliwan", "Dahl", "Vladof", "Hyperion", "Bandit"];
+                M[(next_rng_u64(rng_state) as usize) % M.len()]
+            }
+            WeaponFamily::Smg => {
+                const M: [&str; 5] = ["Maliwan", "Dahl", "Hyperion", "Tediore", "Bandit"];
+                M[(next_rng_u64(rng_state) as usize) % M.len()]
+            }
+            WeaponFamily::AssaultRifle => {
+                const M: [&str; 3] = ["Dahl", "Vladof", "Bandit"];
+                M[(next_rng_u64(rng_state) as usize) % M.len()]
+            }
+            WeaponFamily::Shotgun => {
+                const M: [&str; 3] = ["Hyperion", "Tediore", "Bandit"];
+                M[(next_rng_u64(rng_state) as usize) % M.len()]
+            }
+            WeaponFamily::SniperRifle => {
+                const M: [&str; 4] = ["Maliwan", "Dahl", "Vladof", "Hyperion"];
+                M[(next_rng_u64(rng_state) as usize) % M.len()]
+            }
+            WeaponFamily::Launcher => {
+                const M: [&str; 4] = ["Maliwan", "Vladof", "Tediore", "Bandit"];
+                M[(next_rng_u64(rng_state) as usize) % M.len()]
+            }
+        },
+        _ => match family {
+            WeaponFamily::Pistol => {
+                const M: [&str; 8] = [
+                    "Dahl", "Vladof", "Hyperion", "Maliwan", "Jakobs", "Tediore", "Bandit", "Torgue",
+                ];
+                M[(next_rng_u64(rng_state) as usize) % M.len()]
+            }
+            WeaponFamily::Smg => {
+                const M: [&str; 5] = ["Dahl", "Hyperion", "Maliwan", "Tediore", "Bandit"];
+                M[(next_rng_u64(rng_state) as usize) % M.len()]
+            }
+            WeaponFamily::AssaultRifle => {
+                const M: [&str; 5] = ["Dahl", "Vladof", "Jakobs", "Bandit", "Torgue"];
+                M[(next_rng_u64(rng_state) as usize) % M.len()]
+            }
+            WeaponFamily::Shotgun => {
+                const M: [&str; 5] = ["Hyperion", "Jakobs", "Tediore", "Bandit", "Torgue"];
+                M[(next_rng_u64(rng_state) as usize) % M.len()]
+            }
+            WeaponFamily::SniperRifle => {
+                const M: [&str; 5] = ["Dahl", "Vladof", "Hyperion", "Maliwan", "Jakobs"];
+                M[(next_rng_u64(rng_state) as usize) % M.len()]
+            }
+            WeaponFamily::Launcher => {
+                const M: [&str; 5] = ["Vladof", "Maliwan", "Tediore", "Bandit", "Torgue"];
+                M[(next_rng_u64(rng_state) as usize) % M.len()]
+            }
+        },
+    };
+
+    // Resolve element cleanly: Torgue is always Explosive, Jakobs is non-elemental, Maliwan is always elemental.
+    let element: Option<&'static str> = if manufacturer == "Torgue" {
+        Some("explosive")
+    } else if manufacturer == "Jakobs" {
+        None
+    } else if let Some(ref req) = elem_norm {
+        match req.as_str() {
+            "fire" => Some("fire"),
+            "shock" => Some("shock"),
+            "corrosive" => Some("corrosive"),
+            "slag" => Some("slag"),
+            "explosive" => Some("explosive"),
+            _ => None,
+        }
+    } else if manufacturer == "Maliwan" || (rarity.rank() >= 2 && (next_rng_u64(rng_state) % 100) < 35) {
+        const ELEMS: [&str; 4] = ["fire", "shock", "corrosive", "slag"];
+        Some(ELEMS[(next_rng_u64(rng_state) as usize) % ELEMS.len()])
+    } else {
+        None
+    };
+
+    // Base stats by weapon family (own-words procedural approximation, UNVERIFIED).
+    let (base_dmg, base_interval, pellets, base_mag, base_reload, base_spread, range_uu): (
+        f64,
+        f64,
+        f64,
+        i32,
+        f64,
+        f64,
+        f64,
+    ) = match family {
+        WeaponFamily::Pistol => (20.0, 0.21, 1.0, 14, 1.8, 1.5, 5200.0),
+        WeaponFamily::Smg => (14.5, 0.11, 1.0, 28, 2.0, 2.3, 4600.0),
+        WeaponFamily::AssaultRifle => (23.0, 0.14, 1.0, 26, 2.4, 2.0, 6200.0),
+        WeaponFamily::Shotgun => (14.0, 0.68, 6.0, 6, 2.5, 5.8, 3400.0),
+        WeaponFamily::SniperRifle => (52.0, 0.62, 1.0, 7, 3.0, 0.45, 11_000.0),
+        WeaponFamily::Launcher => (110.0, 1.35, 1.0, 4, 3.8, 2.2, 8500.0),
+    };
+
+    // Manufacturer flavor adjustments (clean-room approximation, UNVERIFIED).
+    let (dmg_m, int_m, mag_m, rel_m, spr_m, burst_count): (f64, f64, f64, f64, f64, i32) = match manufacturer {
+        "Jakobs" => (1.28, 0.90, 0.72, 0.95, 0.80, 1),
+        "Vladof" => (0.94, 0.78, 1.25, 1.05, 1.12, 0),
+        "Dahl" => (0.98, 0.94, 1.05, 0.92, 0.85, 0),
+        "Hyperion" => (0.96, 0.95, 1.08, 1.00, 0.78, 0),
+        "Maliwan" => (0.95, 1.02, 0.95, 0.98, 0.90, 0),
+        "Tediore" => (0.94, 0.98, 0.92, 0.68, 1.05, 0),
+        "Bandit" => (0.92, 1.00, 1.55, 1.28, 1.18, 0),
+        "Torgue" => (1.22, 1.18, 0.85, 1.15, 1.10, 0),
+        _ => (1.0, 1.0, 1.0, 1.0, 1.0, 0),
+    };
+
+    // Slight deterministic per-roll variance (+/- 8%) so two drops aren't clones.
+    let var_dmg = 0.92 + next_unit_f64(rng_state) * 0.16;
+    let var_int = 0.94 + next_unit_f64(rng_state) * 0.12;
+    let damage = (base_dmg * dmg_m * var_dmg * scale).max(1.0).round();
+    let fire_interval = (base_interval * int_m * var_int).clamp(0.06, 2.4);
+    let mag_size = ((f64::from(base_mag) * mag_m).round() as i32).max(2);
+    let reload_time = (base_reload * rel_m).clamp(0.8, 4.8);
+    let spread_degrees = (base_spread * spr_m).clamp(0.25, 8.5);
+
+    let elem_prefix = match element {
+        Some("fire") => "Thermal",
+        Some("shock") => "Voltaic",
+        Some("corrosive") => "Caustic",
+        Some("slag") => "Amplifying",
+        Some("explosive") => "Ordnance",
+        _ => match rarity {
+            LootRarityTier::Common => "Field",
+            LootRarityTier::Uncommon => "Tactical",
+            LootRarityTier::Rare => "Precision",
+            LootRarityTier::Epic => "Vanguard",
+            LootRarityTier::Legendary => "Apex",
+        },
+    };
+    let family_noun = match family {
+        WeaponFamily::Pistol => "Repeater",
+        WeaponFamily::Smg => "Submachine Gun",
+        WeaponFamily::AssaultRifle => "Carbine",
+        WeaponFamily::Shotgun => "Scattergun",
+        WeaponFamily::SniperRifle => "Longrifle",
+        WeaponFamily::Launcher => "Rocket Tube",
+    };
+    let display_name = format!("{elem_prefix} {family_noun}");
+
+    let mut stats = WeaponStats::new(damage, fire_interval, Some(pellets), Some(range_uu));
+    stats.clip_size = Some(mag_size);
+    stats.initial_clip = Some(mag_size);
+    stats.reload_time = Some(reload_time);
+    stats.spread_degrees = spread_degrees;
+    stats.automatic_burst_count = burst_count;
+
+    let mut slot = LoadoutSlot::new(
+        display_name,
+        manufacturer,
+        family,
+        rarity.name(),
+        lvl,
+        stats,
+        GestaltParts::default(),
+    );
+    slot.card_accuracy = Some(accuracy_card_from_spread(spread_degrees));
+    if let Some(elem) = element {
+        slot.card_element = Some(elem.to_string());
+        let maliwan_bonus = if manufacturer == "Maliwan" { 1.35 } else { 1.0 };
+        if matches!(elem, "fire" | "shock" | "corrosive") {
+            let status_dps = ((base_dmg * 0.48 * scale * maliwan_bonus) as f32).max(1.0).round();
+            let status_chance = ((14.0 + f32::from(rarity.rank()) * 2.5) * maliwan_bonus as f32).clamp(8.0, 48.0);
+            slot.card_status_dps = Some(status_dps);
+            slot.card_status_chance = Some(status_chance);
+        } else if elem == "slag" {
+            let status_chance = ((18.0 + f32::from(rarity.rank()) * 3.0) * maliwan_bonus as f32).clamp(12.0, 55.0);
+            slot.card_status_chance = Some(status_chance);
+        }
+    }
+    let profile = fallback_firing_profile_for_slot(&slot);
+    attach_firing_profile_to_slot(&mut slot, profile);
+    slot
+}
+
+/// Builds a level-scaled procedural [`GearItem`] (`GearSlotKind::GrenadeMod`) scaled by BL2's
+/// `1.13^(level - 1)` curve (**UNVERIFIED** host stand-in).
+#[allow(clippy::too_many_arguments)]
+pub fn make_scaled_grenade_mod(
+    id_seed: u64,
+    title: &str,
+    manufacturer: &str,
+    rarity: LootRarityTier,
+    level: u32,
+    base_damage: f64,
+    blast_radius: f32,
+    fuse_time: f32,
+    element: Option<&str>,
+    mirv_children: Option<u32>,
+) -> GearItem {
+    let lvl = level.clamp(1, 80);
+    let scale = bl2_level_scale(lvl) * rarity.stat_multiplier();
+    let damage = ((base_damage * scale).max(15.0).round()) as f32;
+    let radius = if blast_radius.is_finite() && blast_radius > 50.0 {
+        blast_radius
+    } else {
+        420.0
+    };
+    let fuse = if fuse_time.is_finite() && fuse_time >= 0.0 {
+        fuse_time.clamp(0.0, 4.0)
+    } else {
+        1.5
+    };
+    let monetary_value = ((48.0 * scale).round() as i32).max(12);
+    let mut rows = vec![
+        GearStatRow::new(
+            "damage",
+            "Grenade Damage",
+            damage,
+            format!("{}", damage as i32),
+            0,
+            Some(true),
+        ),
+        GearStatRow::new(
+            "blastradius",
+            "Blast Radius",
+            radius,
+            format!("{}", radius.round() as i32),
+            0,
+            Some(true),
+        ),
+        GearStatRow::new(
+            "fusetime",
+            "Fuse Time",
+            fuse,
+            fmt_f(f64::from(fuse), 1),
+            1,
+            Some(false),
+        ),
+    ];
+    if let Some(children) = mirv_children.filter(|&c| c > 0) {
+        rows.push(GearStatRow::new(
+            "mirvchildren",
+            "Child Grenades",
+            children as f32,
+            format!("x{children}"),
+            0,
+            Some(true),
+        ));
+    }
+    let mut item = GearItem::new(
+        (id_seed & 0x0FFF_FFFF) | 0x5000_0000,
+        GearSlotKind::GrenadeMod,
+        title,
+        manufacturer,
+        rarity.name(),
+        lvl,
+        monetary_value,
+        rows,
+        None,
+    );
+    if let Some(elem) = element {
+        item = item.with_element(Some(elem.to_string()));
+    }
+    item
+}
+
+/// Builds the clean-room signature boss-pool drop archetype for `pool` at `enemy_level` (scaled by
+/// `1.13^(level - 1)` with zero verbatim BL2 item names or quotes; **UNVERIFIED** host stand-in):
+/// - `KnuckleDragger`: Legendary Dahl corrosive burst pistol archetype
+/// - `BoomBewm`: Legendary Torgue explosive MIRV grenade mod archetype
+/// - `CaptainFlynt`: Legendary Bandit fiery pistol archetype
+/// - Non-boss pools: `None`
+pub fn roll_boss_signature_drop(
+    pool: BossLootPoolKind,
+    enemy_level: u32,
+    seed: u64,
+) -> Option<(LootPickupKind, Option<StaticPickupFlavor>)> {
+    let lvl = enemy_level.clamp(1, 80);
+    let scale = bl2_level_scale(lvl) * LootRarityTier::Legendary.stat_multiplier();
+    match pool {
+        BossLootPoolKind::KnuckleDragger => {
+            let spread = 1.1;
+            let mut stats = WeaponStats::new(
+                (26.0 * scale).max(1.0).round(),
+                0.14,
+                Some(1.0),
+                Some(5600.0),
+            );
+            stats.clip_size = Some(18);
+            stats.initial_clip = Some(18);
+            stats.reload_time = Some(1.65);
+            stats.spread_degrees = spread;
+            stats.automatic_burst_count = 3;
+            stats.burst_interval = 0.08;
+            let mut slot = LoadoutSlot::new(
+                "Caustic Sting Burst Pistol",
+                "Dahl",
+                WeaponFamily::Pistol,
+                LootRarityTier::Legendary.name(),
+                lvl,
+                stats,
+                GestaltParts::default(),
+            );
+            slot.card_accuracy = Some(accuracy_card_from_spread(spread));
+            slot.card_element = Some("corrosive".to_string());
+            slot.card_status_dps = Some(((19.0 * scale) as f32).max(1.0).round());
+            slot.card_status_chance = Some(26.0);
+            let profile = fallback_firing_profile_for_slot(&slot);
+            attach_firing_profile_to_slot(&mut slot, profile);
+            Some((LootPickupKind::Weapon { slot: Box::new(slot) }, None))
+        }
+        BossLootPoolKind::BoomBewm => {
+            let mirv = make_scaled_grenade_mod(
+                mix_u64(seed ^ pool.seed_salt()),
+                "Double-Stage Cluster MIRV",
+                "Torgue",
+                LootRarityTier::Legendary,
+                lvl,
+                74.0,
+                520.0,
+                1.2,
+                Some("explosive"),
+                Some(8),
+            );
+            Some((LootPickupKind::Gear { item: Box::new(mirv) }, None))
+        }
+        BossLootPoolKind::CaptainFlynt => {
+            let spread = 1.75;
+            let mut stats = WeaponStats::new(
+                (28.0 * scale).max(1.0).round(),
+                0.17,
+                Some(1.0),
+                Some(5000.0),
+            );
+            stats.clip_size = Some(24);
+            stats.initial_clip = Some(24);
+            stats.reload_time = Some(2.0);
+            stats.spread_degrees = spread;
+            let mut slot = LoadoutSlot::new(
+                "Ember Torch Repeater",
+                "Bandit",
+                WeaponFamily::Pistol,
+                LootRarityTier::Legendary.name(),
+                lvl,
+                stats,
+                GestaltParts::default(),
+            );
+            slot.card_accuracy = Some(accuracy_card_from_spread(spread));
+            slot.card_element = Some("fire".to_string());
+            slot.card_status_dps = Some(((22.0 * scale) as f32).max(1.0).round());
+            slot.card_status_chance = Some(28.0);
+            let profile = fallback_firing_profile_for_slot(&slot);
+            attach_firing_profile_to_slot(&mut slot, profile);
+            Some((LootPickupKind::Weapon { slot: Box::new(slot) }, None))
+        }
+        BossLootPoolKind::BadassEnemy
+        | BossLootPoolKind::StandardEnemy
+        | BossLootPoolKind::WeaponChest => None,
+    }
+}
+
+/// Rolls a complete procedural, level-scaled loot table burst for `pool` at `enemy_level` using
+/// deterministic `seed` and fountain scatter velocities (**UNVERIFIED** host stand-in).
+///
+/// - Item levels scale cleanly within `enemy_level.saturating_sub(1).max(1)..=enemy_level.clamp(1, 80)`
+///   with BL2's `1.13^(level - 1)` damage/capacity/cash curve.
+/// - RNG item selection is keyed on `(pool, seed)` independent of `enemy_level`, ensuring strict
+///   monotonic stat scaling when evaluating the same `(pool, seed)` across rising levels.
+pub fn roll_boss_pool_drops(
+    pool: BossLootPoolKind,
+    enemy_level: u32,
+    seed: u64,
+) -> Vec<LootDropEntry> {
+    let lvl = enemy_level.clamp(1, 80);
+    let scale = bl2_level_scale(lvl);
+    let mut rng = mix_u64(seed ^ pool.seed_salt());
+
+    let ammo_drop = |rng: &mut u64| -> (LootPickupKind, Option<StaticPickupFlavor>) {
+        let (family, amount) = match next_rng_u64(rng) % 4 {
+            0 => (WeaponFamily::Pistol, 18),
+            1 => (WeaponFamily::Smg, 24),
+            2 => (WeaponFamily::AssaultRifle, 18),
+            _ => (WeaponFamily::Shotgun, 8),
+        };
+        (
+            LootPickupKind::Ammo { family, amount },
+            Some(StaticPickupFlavor::AmmoBox(family)),
+        )
+    };
+    let cash_drop = |rng: &mut u64, base: f64, span: u64| -> (LootPickupKind, Option<StaticPickupFlavor>) {
+        let jitter = (next_rng_u64(rng) % span.max(1)) as f64;
+        let amount = (((base + jitter) * scale).round() as u32).max(5);
+        (LootPickupKind::Cash { amount }, Some(StaticPickupFlavor::CashStack))
+    };
+    let health_drop = |lvl_scale: f64| -> (LootPickupKind, Option<StaticPickupFlavor>) {
+        let hp = ((22.0 * lvl_scale).round() as f32).clamp(20.0, 250_000.0);
+        (LootPickupKind::Health { amount: hp }, Some(StaticPickupFlavor::HealthVial))
+    };
+    let eridium_drop = |bars: u32| -> (LootPickupKind, Option<StaticPickupFlavor>) {
+        let clamped = bars.max(1);
+        let flavor = if clamped >= 4 {
+            StaticPickupFlavor::EridiumContainer
+        } else {
+            StaticPickupFlavor::EridiumBar
+        };
+        (LootPickupKind::Cash { amount: clamped }, Some(flavor))
+    };
+
+    let mut raw: Vec<(LootPickupKind, Option<StaticPickupFlavor>)> = Vec::new();
+
+    match pool {
+        BossLootPoolKind::StandardEnemy => {
+            let first = next_rng_u64(&mut rng) % 100;
+            if first < 45 {
+                raw.push(cash_drop(&mut rng, 8.0, 12));
+            } else if first < 85 {
+                raw.push(ammo_drop(&mut rng));
+            } else {
+                raw.push(health_drop(scale));
+            }
+            if (next_rng_u64(&mut rng) % 100) < 45 {
+                let second = next_rng_u64(&mut rng) % 100;
+                if second < 50 {
+                    raw.push(ammo_drop(&mut rng));
+                } else if second < 80 {
+                    raw.push(cash_drop(&mut rng, 6.0, 10));
+                } else {
+                    raw.push(health_drop(scale));
+                }
+            }
+            if (next_rng_u64(&mut rng) % 100) < 25 {
+                let rarity = roll_rarity_for_pool(pool, &mut rng);
+                let item_lvl = roll_scaled_item_level(lvl, &mut rng);
+                if (next_rng_u64(&mut rng) % 100) < 70 {
+                    let wep = roll_procedural_weapon(item_lvl, rarity, None, None, &mut rng);
+                    raw.push((LootPickupKind::Weapon { slot: Box::new(wep) }, None));
+                } else {
+                    let shield = make_scaled_standin_shield(
+                        next_rng_u64(&mut rng),
+                        "Frontier Patrol Shield",
+                        "Anshin",
+                        rarity.name(),
+                        item_lvl,
+                        56.0 * rarity.stat_multiplier(),
+                        None,
+                    );
+                    raw.push((LootPickupKind::Gear { item: Box::new(shield) }, None));
+                }
+            }
+        }
+        BossLootPoolKind::BadassEnemy => {
+            raw.push(cash_drop(&mut rng, 18.0, 22));
+            raw.push(ammo_drop(&mut rng));
+            if (next_rng_u64(&mut rng) % 100) < 55 {
+                if (next_rng_u64(&mut rng) % 4) == 0 {
+                    raw.push(eridium_drop(1));
+                } else {
+                    raw.push(health_drop(scale));
+                }
+            }
+            let rarity_a = roll_rarity_for_pool(pool, &mut rng);
+            let wep = roll_procedural_weapon(lvl, rarity_a, None, None, &mut rng);
+            raw.push((LootPickupKind::Weapon { slot: Box::new(wep) }, None));
+            if (next_rng_u64(&mut rng) % 100) < 35 {
+                let rarity_b = roll_rarity_for_pool(pool, &mut rng);
+                let item_lvl = roll_scaled_item_level(lvl, &mut rng);
+                if (next_rng_u64(&mut rng) & 1) == 0 {
+                    let shield = make_scaled_standin_shield(
+                        next_rng_u64(&mut rng),
+                        "Badass Vanguard Shield",
+                        "Pangolin",
+                        rarity_b.name(),
+                        item_lvl,
+                        68.0 * rarity_b.stat_multiplier(),
+                        None,
+                    );
+                    raw.push((LootPickupKind::Gear { item: Box::new(shield) }, None));
+                } else {
+                    let gren = make_scaled_grenade_mod(
+                        next_rng_u64(&mut rng),
+                        "Lobbed Shrapnel Grenade",
+                        "Tediore",
+                        rarity_b,
+                        item_lvl,
+                        52.0,
+                        420.0,
+                        1.4,
+                        Some("explosive"),
+                        None,
+                    );
+                    raw.push((LootPickupKind::Gear { item: Box::new(gren) }, None));
+                }
+            }
+        }
+        BossLootPoolKind::WeaponChest => {
+            let rarity_a = roll_rarity_for_pool(pool, &mut rng);
+            let wep_a = roll_procedural_weapon(lvl, rarity_a, None, None, &mut rng);
+            raw.push((LootPickupKind::Weapon { slot: Box::new(wep_a) }, None));
+
+            let rarity_b = roll_rarity_for_pool(pool, &mut rng);
+            let item_lvl_b = roll_scaled_item_level(lvl, &mut rng);
+            let second_kind = next_rng_u64(&mut rng) % 3;
+            if second_kind == 0 {
+                let wep_b = roll_procedural_weapon(item_lvl_b, rarity_b, None, None, &mut rng);
+                raw.push((LootPickupKind::Weapon { slot: Box::new(wep_b) }, None));
+            } else if second_kind == 1 {
+                let shield = make_scaled_standin_shield(
+                    next_rng_u64(&mut rng),
+                    "Vault Guard Shield",
+                    "Hyperion",
+                    rarity_b.name(),
+                    item_lvl_b,
+                    70.0 * rarity_b.stat_multiplier(),
+                    None,
+                );
+                raw.push((LootPickupKind::Gear { item: Box::new(shield) }, None));
+            } else {
+                let gren = make_scaled_grenade_mod(
+                    next_rng_u64(&mut rng),
+                    "Impact Blast Grenade",
+                    "Vladof",
+                    rarity_b,
+                    item_lvl_b,
+                    54.0,
+                    400.0,
+                    1.3,
+                    Some("explosive"),
+                    None,
+                );
+                raw.push((LootPickupKind::Gear { item: Box::new(gren) }, None));
+            }
+            raw.push(ammo_drop(&mut rng));
+            if (next_rng_u64(&mut rng) & 1) == 0 {
+                raw.push(cash_drop(&mut rng, 20.0, 24));
+            }
+        }
+        BossLootPoolKind::KnuckleDragger => {
+            let primary_rarity = roll_rarity_for_pool(pool, &mut rng);
+            let primary_wep = roll_procedural_weapon(
+                lvl,
+                primary_rarity,
+                Some(WeaponFamily::Pistol),
+                None,
+                &mut rng,
+            );
+            let gear_rarity = roll_rarity_for_pool(pool, &mut rng);
+            let gear_lvl = roll_scaled_item_level(lvl, &mut rng);
+            let shield = make_scaled_standin_shield(
+                next_rng_u64(&mut rng),
+                "Frostbite Bulwark Shield",
+                "Anshin",
+                gear_rarity.name(),
+                gear_lvl,
+                64.0 * gear_rarity.stat_multiplier(),
+                None,
+            );
+            raw.push((LootPickupKind::Weapon { slot: Box::new(primary_wep) }, None));
+            raw.push((LootPickupKind::Gear { item: Box::new(shield) }, None));
+            raw.push(cash_drop(&mut rng, 22.0, 20));
+            raw.push(cash_drop(&mut rng, 14.0, 16));
+            raw.push((
+                LootPickupKind::Ammo { family: WeaponFamily::Pistol, amount: 18 },
+                Some(StaticPickupFlavor::AmmoBox(WeaponFamily::Pistol)),
+            ));
+            raw.push(ammo_drop(&mut rng));
+            raw.push(health_drop(scale));
+            if (next_rng_u64(&mut rng) % 100) < BOSS_SIGNATURE_DROP_CHANCE_PCT
+                && let Some(sig) = roll_boss_signature_drop(pool, lvl, next_rng_u64(&mut rng))
+            {
+                raw.push(sig);
+            }
+        }
+        BossLootPoolKind::BoomBewm => {
+            let primary_rarity = roll_rarity_for_pool(pool, &mut rng);
+            let primary_family = if (next_rng_u64(&mut rng) & 1) == 0 {
+                WeaponFamily::Shotgun
+            } else {
+                WeaponFamily::Pistol
+            };
+            let primary_wep = roll_procedural_weapon(
+                lvl,
+                primary_rarity,
+                Some(primary_family),
+                Some("explosive"),
+                &mut rng,
+            );
+            let gear_rarity = roll_rarity_for_pool(pool, &mut rng);
+            let gear_lvl = roll_scaled_item_level(lvl, &mut rng);
+            let gren = make_scaled_grenade_mod(
+                next_rng_u64(&mut rng),
+                "Artillery Frag Grenade",
+                "Torgue",
+                gear_rarity,
+                gear_lvl,
+                58.0,
+                450.0,
+                1.4,
+                Some("explosive"),
+                Some(4),
+            );
+            let eridium_bars = 1 + (next_rng_u64(&mut rng) % 2) as u32;
+            raw.push((LootPickupKind::Weapon { slot: Box::new(primary_wep) }, None));
+            raw.push((LootPickupKind::Gear { item: Box::new(gren) }, None));
+            raw.push(cash_drop(&mut rng, 26.0, 24));
+            raw.push(cash_drop(&mut rng, 18.0, 16));
+            raw.push((
+                LootPickupKind::Ammo { family: WeaponFamily::Shotgun, amount: 8 },
+                Some(StaticPickupFlavor::AmmoBox(WeaponFamily::Shotgun)),
+            ));
+            raw.push((
+                LootPickupKind::Ammo { family: WeaponFamily::Launcher, amount: 2 },
+                Some(StaticPickupFlavor::GrenadePickup),
+            ));
+            raw.push(eridium_drop(eridium_bars));
+            if (next_rng_u64(&mut rng) % 100) < BOSS_SIGNATURE_DROP_CHANCE_PCT
+                && let Some(sig) = roll_boss_signature_drop(pool, lvl, next_rng_u64(&mut rng))
+            {
+                raw.push(sig);
+            }
+        }
+        BossLootPoolKind::CaptainFlynt => {
+            let primary_rarity = roll_rarity_for_pool(pool, &mut rng);
+            let primary_wep = roll_procedural_weapon(
+                lvl,
+                primary_rarity,
+                Some(WeaponFamily::Pistol),
+                Some("fire"),
+                &mut rng,
+            );
+            let gear_rarity = roll_rarity_for_pool(pool, &mut rng);
+            let gear_lvl = roll_scaled_item_level(lvl, &mut rng);
+            let shield = make_scaled_standin_shield(
+                next_rng_u64(&mut rng),
+                "Flameproof Deck Shield",
+                "Maliwan",
+                gear_rarity.name(),
+                gear_lvl,
+                76.0 * gear_rarity.stat_multiplier(),
+                Some("fire"),
+            );
+            let eridium_bars = 2 + (next_rng_u64(&mut rng) % 3) as u32;
+            raw.push((LootPickupKind::Weapon { slot: Box::new(primary_wep) }, None));
+            raw.push((LootPickupKind::Gear { item: Box::new(shield) }, None));
+            raw.push(cash_drop(&mut rng, 30.0, 28));
+            raw.push(cash_drop(&mut rng, 20.0, 20));
+            raw.push((
+                LootPickupKind::Ammo { family: WeaponFamily::Pistol, amount: 18 },
+                Some(StaticPickupFlavor::AmmoBox(WeaponFamily::Pistol)),
+            ));
+            raw.push((
+                LootPickupKind::Ammo { family: WeaponFamily::Smg, amount: 24 },
+                Some(StaticPickupFlavor::AmmoBox(WeaponFamily::Smg)),
+            ));
+            raw.push(eridium_drop(eridium_bars));
+            if (next_rng_u64(&mut rng) % 100) < BOSS_SIGNATURE_DROP_CHANCE_PCT
+                && let Some(sig) = roll_boss_signature_drop(pool, lvl, next_rng_u64(&mut rng))
+            {
+                raw.push(sig);
+            }
+        }
+    }
+
+    let total = raw.len();
+    raw.into_iter()
+        .enumerate()
+        .map(|(i, (kind, flavor))| LootDropEntry {
+            kind,
+            flavor,
+            scatter_velocity: compute_fountain_velocity(i, total, 0.0, &mut rng),
+        })
+        .collect()
+}
+
+/// Validates that a rolled weapon [`LoadoutSlot`] carries valid, finite stats (`damage`,
+/// `fire_rate` via `fire_interval`, `mag_size` via `clip_size`, `reload_time`, `accuracy` /
+/// `spread_degrees`, `pellet_count` via `projectiles`, and matching `element` / `firing_profile`)
+/// consistent with `play::weapon_profiles`.
+pub fn validate_rolled_weapon_slot(slot: &LoadoutSlot) -> Result<(), &'static str> {
+    let ws = &slot.stats;
+    if !ws.damage.is_finite() || ws.damage <= 0.0 {
+        return Err("damage must be finite and positive");
+    }
+    if !ws.fire_interval.is_finite() || ws.fire_interval <= 0.0 {
+        return Err("fire_interval must be finite and positive");
+    }
+    let fire_rate = 1.0 / ws.fire_interval;
+    if !fire_rate.is_finite() || fire_rate <= 0.0 {
+        return Err("fire_rate must be finite and positive");
+    }
+    match ws.clip_size {
+        Some(mag) if mag >= 1 => {}
+        _ => return Err("mag_size (clip_size) must be >= 1"),
+    }
+    match ws.reload_time {
+        Some(rt) if rt.is_finite() && rt > 0.0 => {}
+        _ => return Err("reload_time must be finite and positive"),
+    }
+    if !ws.spread_degrees.is_finite() || ws.spread_degrees < 0.0 {
+        return Err("spread_degrees must be finite and non-negative");
+    }
+    match slot.card_accuracy {
+        Some(acc) if acc.is_finite() && (0.0..=100.0).contains(&acc) => {}
+        _ => return Err("card_accuracy must be present and finite in 0..=100"),
+    }
+    match ws.projectiles {
+        Some(p) if p.is_finite() && p >= 1.0 => {}
+        _ => return Err("pellet_count (projectiles) must be finite and >= 1"),
+    }
+    let expected_elem = slot
+        .card_element
+        .as_deref()
+        .map(DamageElement::from_str_lossy)
+        .unwrap_or(DamageElement::Normal);
+    let fp = &ws.firing_profile;
+    if fp.element != expected_elem {
+        return Err("firing_profile element does not match card_element");
+    }
+    if !fp.speed_uu_s.is_finite()
+        || fp.speed_uu_s < 0.0
+        || !fp.air_friction.is_finite()
+        || !fp.gravity_scale.is_finite()
+        || fp.gravity_scale < 0.0
+        || !fp.acceleration_uu_s2.iter().all(|c| c.is_finite())
+        || !fp.trace_extent_uu.is_finite()
+        || fp.trace_extent_uu < 0.0
+        || !fp.max_range_uu.is_finite()
+        || fp.max_range_uu <= 0.0
+        || !fp.max_lifetime_s.is_finite()
+        || fp.max_lifetime_s <= 0.0
+        || !fp.reload_complete_percent.is_finite()
+        || !(0.0..=1.0).contains(&fp.reload_complete_percent)
+        || fp.reload_complete_percent <= 0.0
+    {
+        return Err("firing_profile contains invalid or non-finite parameters");
+    }
+    if let Some(st) = fp.status
+        && (!st.dps.is_finite()
+            || st.dps < 0.0
+            || !st.duration_s.is_finite()
+            || st.duration_s <= 0.0
+            || !st.base_chance.is_finite()
+            || !(0.0..=1.0).contains(&st.base_chance))
+    {
+        return Err("firing_profile status spec contains invalid parameters");
+    }
+    if let Some(sp) = fp.impact_splash
+        && (!sp.radius.is_finite()
+            || sp.radius <= 0.0
+            || !sp.damage_scale.is_finite()
+            || sp.damage_scale < 0.0
+            || !sp.momentum.is_finite()
+            || sp.momentum < 0.0)
+    {
+        return Err("firing_profile impact_splash spec contains invalid parameters");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod perf_fast_load_tests {
     use super::*;
@@ -3132,6 +4806,7 @@ mod cooked_globals_tests {
             container_socket: None,
             flavor: None,
             bounce_arc: None,
+            ballistic: None,
             age_sec: 0.0,
         }
     }

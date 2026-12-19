@@ -23,7 +23,13 @@
 //! - Cubic Hermite evaluation (`ArriveTangent` / `LeaveTangent` / `InterpMode`, matching
 //!   `crates/ow-host/src/world/matinee/track.rs`), live runtime progression rate, and initial
 //!   cycle times on maps other than `Glacial_P` remain **UNVERIFIED** in the running game.
+//! - Extended Pandoran 24-hour C1-continuous sky/lighting biome curves ([`PandoraSkyPreset`],
+//!   [`PandoraTimePeriod`], [`PandoraLightingSample`]) and celestial sky-layer state
+//!   ([`CelestialSkyState`]: scrolling cloud parallax UVs, Helios H-station orbital pose &
+//!   Hyperion eye beacon pulse, Elpis moon orbit/phasing & night moonlight directional fill;
+//!   Lane WC-8) remain **UNVERIFIED** artistic host models.
 
+use ow_core::num::{asin_f64, cos_f64, sin_f64, sqrt_f64};
 use ow_defs::DefStore;
 use ow_object::heap::ObjectSpace;
 use ow_object::prefix::PropertyPrefix;
@@ -434,6 +440,38 @@ impl FloatCurve {
         out.is_finite().then_some(out)
     }
 
+    /// Evaluates the curve periodically over `[0.0, period)` using C1-continuous monotonic
+    /// cubic Hermite (periodic PCHIP) interpolation so wrap-around across `period -> 0.0`
+    /// has zero value or slope discontinuity and never overshoots keyframe bounds (**UNVERIFIED**).
+    ///
+    /// Returns `None` if `t` or `period` is non-finite, `period <= 0.0`, or no finite keyframes exist.
+    pub fn sample_periodic_smooth(&self, t: f32, period: f32) -> Option<f32> {
+        if !t.is_finite() || !period.is_finite() || period <= 0.0 {
+            return None;
+        }
+        let period_f64 = f64::from(period);
+        let mut sorted: Vec<(f64, f64)> = self
+            .points
+            .iter()
+            .filter(|k| k.time.is_finite() && k.value.is_finite())
+            .map(|k| (f64::from(k.time), f64::from(k.value)))
+            .collect();
+        if sorted.is_empty() {
+            return None;
+        }
+        if sorted.len() == 1 {
+            return Some(sorted[0].1 as f32);
+        }
+        sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let (times, vals) = collapse_periodic_scalar_knots(&sorted, period_f64);
+        if times.is_empty() {
+            return None;
+        }
+        let wrapped = wrap_f64_period(f64::from(t), period_f64);
+        let out = eval_periodic_pchip_scalar(&times, &vals, period_f64, wrapped) as f32;
+        out.is_finite().then_some(out)
+    }
+
     fn max_time(&self) -> f32 {
         self.points
             .iter()
@@ -580,6 +618,52 @@ impl ColorCurve {
             (a.rgb[0] + (b.rgb[0] - a.rgb[0]) * alpha).max(0.0),
             (a.rgb[1] + (b.rgb[1] - a.rgb[1]) * alpha).max(0.0),
             (a.rgb[2] + (b.rgb[2] - a.rgb[2]) * alpha).max(0.0),
+        ];
+        out.iter().all(|c| c.is_finite()).then_some(out)
+    }
+
+    /// Evaluates the color curve periodically over `[0.0, period)` using C1-continuous monotonic
+    /// cubic Hermite (periodic PCHIP) interpolation per RGB channel so wrap-around across
+    /// `period -> 0.0` has zero discontinuity and stays non-negative without overshoot (**UNVERIFIED**).
+    ///
+    /// Returns `None` if `t` or `period` is non-finite, `period <= 0.0`, or no finite keyframes exist.
+    pub fn sample_periodic_smooth(&self, t: f32, period: f32) -> Option<[f32; 3]> {
+        if !t.is_finite() || !period.is_finite() || period <= 0.0 {
+            return None;
+        }
+        let period_f64 = f64::from(period);
+        let mut sorted: Vec<(f64, [f64; 3])> = self
+            .points
+            .iter()
+            .filter(|k| k.time.is_finite() && k.rgb.iter().all(|c| c.is_finite()))
+            .map(|k| {
+                (
+                    f64::from(k.time),
+                    [
+                        f64::from(k.rgb[0].max(0.0)),
+                        f64::from(k.rgb[1].max(0.0)),
+                        f64::from(k.rgb[2].max(0.0)),
+                    ],
+                )
+            })
+            .collect();
+        if sorted.is_empty() {
+            return None;
+        }
+        if sorted.len() == 1 {
+            let rgb = sorted[0].1;
+            return Some([rgb[0] as f32, rgb[1] as f32, rgb[2] as f32]);
+        }
+        sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let (times, ch0, ch1, ch2) = collapse_periodic_color_knots(&sorted, period_f64);
+        if times.is_empty() {
+            return None;
+        }
+        let wrapped = wrap_f64_period(f64::from(t), period_f64);
+        let out = [
+            (eval_periodic_pchip_scalar(&times, &ch0, period_f64, wrapped) as f32).max(0.0),
+            (eval_periodic_pchip_scalar(&times, &ch1, period_f64, wrapped) as f32).max(0.0),
+            (eval_periodic_pchip_scalar(&times, &ch2, period_f64, wrapped) as f32).max(0.0),
         ];
         out.iter().all(|c| c.is_finite()).then_some(out)
     }
@@ -930,6 +1014,86 @@ impl DayNightCycle {
             fog_height: self.fog_height.as_ref().and_then(|c| c.sample(wrapped)),
             sky_time_of_day: self.sky_time_of_day.as_ref().and_then(|c| c.sample(wrapped)),
         }
+    }
+
+    /// Evaluates every decoded core curve at `time_sec` using C1-continuous periodic PCHIP
+    /// interpolation across `[0.0, duration)` so transitions across keyframe boundaries and the
+    /// `duration -> 0.0` wrap have zero discontinuities or overshoot (**UNVERIFIED**).
+    pub fn sample_smooth_at(&self, time_sec: f32) -> DayNightSample {
+        let dur = self.sanitized_duration();
+        let wrapped = wrap_cycle_time(time_sec, dur);
+        let normalized_time = (wrapped / dur).clamp(0.0, 1.0);
+        DayNightSample {
+            time_sec: wrapped,
+            normalized_time,
+            sun_color: self
+                .sun_color
+                .as_ref()
+                .and_then(|c| c.sample_periodic_smooth(wrapped, dur)),
+            sun_brightness: self
+                .sun_brightness
+                .as_ref()
+                .and_then(|c| c.sample_periodic_smooth(wrapped, dur)),
+            sky_upper_color: self
+                .sky_upper_color
+                .as_ref()
+                .and_then(|c| c.sample_periodic_smooth(wrapped, dur)),
+            sky_upper_brightness: self
+                .sky_upper_brightness
+                .as_ref()
+                .and_then(|c| c.sample_periodic_smooth(wrapped, dur)),
+            sky_lower_color: self
+                .sky_lower_color
+                .as_ref()
+                .and_then(|c| c.sample_periodic_smooth(wrapped, dur)),
+            sky_lower_brightness: self
+                .sky_lower_brightness
+                .as_ref()
+                .and_then(|c| c.sample_periodic_smooth(wrapped, dur)),
+            fog_color: self
+                .fog_color
+                .as_ref()
+                .and_then(|c| c.sample_periodic_smooth(wrapped, dur)),
+            fog_density: self
+                .fog_density
+                .as_ref()
+                .and_then(|c| c.sample_periodic_smooth(wrapped, dur)),
+            fog_brightness: self
+                .fog_brightness
+                .as_ref()
+                .and_then(|c| c.sample_periodic_smooth(wrapped, dur)),
+            fog_start: self
+                .fog_start
+                .as_ref()
+                .and_then(|c| c.sample_periodic_smooth(wrapped, dur)),
+            fog_height: self
+                .fog_height
+                .as_ref()
+                .and_then(|c| c.sample_periodic_smooth(wrapped, dur)),
+            sky_time_of_day: self
+                .sky_time_of_day
+                .as_ref()
+                .and_then(|c| c.sample_periodic_smooth(wrapped, dur)),
+        }
+    }
+
+    /// Evaluates the smooth core cooked tracks together with the matched Pandoran biome atmosphere
+    /// ([`PandoraLightingSample`]) and celestial sky state ([`CelestialSkyState`]) at cycle time
+    /// `time_sec` and real-time clock `elapsed_sec` (**UNVERIFIED**).
+    ///
+    /// Maps `normalized_time = 0.0` (cooked daytime anchor) to Pandoran noon (`12.0h`), `0.36`
+    /// (`Glacial_P` opening) to twilight (`20.64h`), and `0.50` to midnight (`0.0h`).
+    pub fn sample_celestial_at(
+        &self,
+        preset: PandoraSkyPreset,
+        time_sec: f32,
+        elapsed_sec: f64,
+    ) -> (DayNightSample, PandoraLightingSample, CelestialSkyState) {
+        let sample = self.sample_smooth_at(time_sec);
+        let hour = cycle_fraction_to_hour(sample.normalized_time);
+        let atmosphere = evaluate_pandora_lighting(preset, hour);
+        let celestial = CelestialSkyState::from_atmosphere(&atmosphere, elapsed_sec);
+        (sample, atmosphere, celestial)
     }
 
     /// Evaluates both the core [`DayNightCycle`] and extended [`DayNightExtendedCurves`] at
@@ -2091,6 +2255,1225 @@ fn extract_vec3(fields: &[PropEntry]) -> Option<[f32; 3]> {
     Some([axis("R")?, axis("G")?, axis("B")?])
 }
 
+// =================================================================================================
+// Wave C Lane WC-8: Extended Smooth Pandoran 24h Sky/Lighting Curves, Scrolling Cloud Parameters,
+// Helios H-Station Orbital Beacon & Elpis Moon Phasing (UNVERIFIED artistic host models).
+// =================================================================================================
+
+/// Length of one full Pandoran day in clock hours (`0.0..24.0`; **UNVERIFIED**).
+pub const HOURS_PER_PANDORA_DAY: f32 = 24.0;
+
+/// Minimum readable per-channel linear RGB night ambient floor so shadowed geometry never clips
+/// to pitch-black `[0.0, 0.0, 0.0]` at night (**UNVERIFIED** host visual readability floor).
+pub const MIN_NIGHT_AMBIENT_COLOR_FLOOR: f32 = 0.04;
+
+/// Minimum readable upper hemisphere sky-light brightness at night (**UNVERIFIED**).
+pub const MIN_NIGHT_SKY_UPPER_BRIGHTNESS: f32 = 0.22;
+
+/// Minimum readable lower hemisphere ground-bounce brightness at night (**UNVERIFIED**).
+pub const MIN_NIGHT_SKY_LOWER_BRIGHTNESS: f32 = 0.10;
+
+/// Iconic apparent angular radius (radians, ~8.3 deg radius / ~16.6 deg diameter) of Pandora's
+/// moon Elpis in the sky dome (**UNVERIFIED** artistic host scale).
+pub const ELPIS_BASE_ANGULAR_RADIUS_RAD: f32 = 0.145;
+
+/// Semantic Pandoran day/night period along the 24-hour clock (**UNVERIFIED**).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PandoraTimePeriod {
+    /// Deep Pandoran night (`22:30..04:00`, wrapping across `00:00`).
+    Midnight,
+    /// Cool pre-dawn blue hour (`04:00..05:45`).
+    PreDawn,
+    /// Low-angle Pandoran sunrise (`05:45..08:00`).
+    Sunrise,
+    /// Bright high-sun daytime (`08:00..16:00`).
+    Midday,
+    /// Warm late-afternoon golden hour (`16:00..18:15`).
+    GoldenHour,
+    /// Dramatic Pandoran sunset (`18:15..20:00`).
+    Sunset,
+    /// Atmospheric twilight / dusk (`20:00..22:30`).
+    Twilight,
+}
+
+impl PandoraTimePeriod {
+    /// Classifies `hour_0_to_24` (wrapped cleanly into `[0.0, 24.0)`) into its Pandoran period
+    /// (**UNVERIFIED**).
+    pub fn from_hour(hour_0_to_24: f32) -> Self {
+        let h = wrap_hour_24(hour_0_to_24);
+        if !(4.0..22.5).contains(&h) {
+            Self::Midnight
+        } else if h < 5.75 {
+            Self::PreDawn
+        } else if h < 8.0 {
+            Self::Sunrise
+        } else if h < 16.0 {
+            Self::Midday
+        } else if h < 18.25 {
+            Self::GoldenHour
+        } else if h < 20.0 {
+            Self::Sunset
+        } else {
+            Self::Twilight
+        }
+    }
+}
+
+/// Per-biome atmospheric & sky curve preset for Pandora (**UNVERIFIED** artistic host presets).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum PandoraSkyPreset {
+    /// Crisp icy-blue arctic skies & twilight (`Glacial_P`, `GlacialIntro_P`, `SouthernShelf_P`,
+    /// `Ice_P`, `Frost_P`, `TundraExpress_P`).
+    ArcticGlacial,
+    /// Temperate Pandoran highlands & Sanctuary (`Sanctuary_P`, `SanctuaryAir_P`, `Grass_P`,
+    /// `Outwash_P`, `Dam_P`, `Lake_P`, `Cove_P`) with warm golden sunset & violet-amber twilight.
+    PandoranHighlands,
+    /// General Pandoran arid/badlands fallback for other outdoor maps.
+    #[default]
+    Default,
+}
+
+impl PandoraSkyPreset {
+    /// Convenience alias for `Sanctuary_P`'s temperate highland preset (**UNVERIFIED**).
+    pub const fn sanctuary() -> Self {
+        Self::PandoranHighlands
+    }
+
+    /// Selects the biome sky preset for `map_name` (ignoring `.upk` suffix, surrounding whitespace,
+    /// and ASCII case; **UNVERIFIED**).
+    pub fn for_map(map_name: &str) -> Self {
+        let stem = strip_upk_suffix(map_name).to_ascii_lowercase();
+        if is_glacial_map(&stem)
+            || is_southern_shelf_map(&stem)
+            || matches!(
+                stem.as_str(),
+                "ice_p"
+                    | "ice"
+                    | "iceeast_p"
+                    | "icecanyon_p"
+                    | "frost_p"
+                    | "frost"
+                    | "tundraexpress_p"
+                    | "tundratrain_p"
+                    | "southern_shelf_bay_p"
+                    | "cove_p_ice"
+            )
+        {
+            Self::ArcticGlacial
+        } else if matches!(
+            stem.as_str(),
+            "sanctuary_p"
+                | "sanctuary"
+                | "sanctuaryair_p"
+                | "grass_p"
+                | "grass_cliffs_p"
+                | "grass_lynchwood_p"
+                | "outwash_p"
+                | "dam_p"
+                | "damtop_p"
+                | "lake_p"
+                | "cove_p"
+        ) {
+            Self::PandoranHighlands
+        } else {
+            Self::Default
+        }
+    }
+}
+
+/// Smooth C1-continuous Pandoran 24-hour atmospheric & lighting snapshot evaluated from a biome
+/// preset (**UNVERIFIED** artistic host model).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PandoraLightingSample {
+    /// Wrapped Pandoran clock hour in `[0.0, 24.0)`.
+    pub hour: f32,
+    /// Normalized day progress `hour / 24.0` in `[0.0, 1.0)`.
+    pub normalized_day: f32,
+    /// Semantic Pandoran time-of-day period.
+    pub period: PandoraTimePeriod,
+    /// Biome preset that produced this sample.
+    pub preset: PandoraSkyPreset,
+    /// Unit direction **toward** the sun in UE3 world space (`X` forward, `Y` right, `Z` up).
+    pub sun_dir: [f32; 3],
+    /// Solar elevation angle in radians (`[-PI/2, +PI/2]`).
+    pub sun_elevation_rad: f32,
+    /// Smooth `[0.0, 1.0]` daylight weight (`0.0` below horizon at night, `1.0` in full day).
+    pub sun_above_horizon_weight: f32,
+    /// Linear RGB directional sun colour.
+    pub sun_color: [f32; 3],
+    /// Directional sun brightness (`>= 0.0`).
+    pub sun_brightness: f32,
+    /// Linear RGB upper-hemisphere sky ambient colour (always `>= MIN_NIGHT_AMBIENT_COLOR_FLOOR`).
+    pub sky_upper_color: [f32; 3],
+    /// Upper-hemisphere sky ambient brightness (always `>= MIN_NIGHT_SKY_UPPER_BRIGHTNESS`).
+    pub sky_upper_brightness: f32,
+    /// Linear RGB lower-hemisphere ground-bounce colour (always `>= MIN_NIGHT_AMBIENT_COLOR_FLOOR`).
+    pub sky_lower_color: [f32; 3],
+    /// Lower-hemisphere ground-bounce brightness (always `>= MIN_NIGHT_SKY_LOWER_BRIGHTNESS`).
+    pub sky_lower_brightness: f32,
+    /// Linear RGB zenith sky-dome tint.
+    pub sky_zenith_tint: [f32; 3],
+    /// Linear RGB horizon sky-dome tint.
+    pub sky_horizon_tint: [f32; 3],
+    /// Linear RGB atmospheric height-fog colour modulation tint.
+    pub fog_color_tint: [f32; 3],
+    /// Smooth positive atmospheric fog density multiplier (`> 0.0`).
+    pub fog_density_scale: f32,
+    /// Smooth `[0.0, 1.0]` cloud cover density.
+    pub cloud_coverage: f32,
+    /// Linear RGB cloud layer tint.
+    pub cloud_tint_rgb: [f32; 3],
+    /// Smooth `[0.0, 1.0]` night darkness factor (`1.0` at deep night, `0.0` at full midday).
+    pub night_factor: f32,
+}
+
+/// Deterministic, time-driven Pandoran celestial & sky-layer evaluation state computed purely via
+/// `ow_core::num::*` (**UNVERIFIED** artistic host model for `render.rs` / `play/drawer.rs`).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CelestialSkyState {
+    /// Wrapped Pandoran clock hour in `[0.0, 24.0)`.
+    pub hour: f32,
+    /// Semantic Pandoran time-of-day period.
+    pub period: PandoraTimePeriod,
+    /// Biome preset used to evaluate sky/cloud/moon tinting.
+    pub preset: PandoraSkyPreset,
+    /// Unit direction **toward** the sun in UE3 world space (`X` forward, `Y` right, `Z` up).
+    pub sun_dir: [f32; 3],
+    /// Linear RGB zenith sky-dome tint.
+    pub sky_zenith_tint: [f32; 3],
+    /// Linear RGB horizon sky-dome tint.
+    pub sky_horizon_tint: [f32; 3],
+    /// Primary cloud layer scrolling UV offset in `[0.0, 1.0)^2` (wrapped in `f64` for drift-free
+    /// stability over arbitrarily large elapsed times).
+    pub cloud_uv_offset_primary: [f32; 2],
+    /// Secondary parallax cloud layer scrolling UV offset in `[0.0, 1.0)^2` (sheared wind vector).
+    pub cloud_uv_offset_secondary: [f32; 2],
+    /// Smooth `[0.0, 1.0]` cloud layer coverage density.
+    pub cloud_coverage: f32,
+    /// Linear RGB cloud layer tint.
+    pub cloud_tint_rgb: [f32; 3],
+    /// Unit direction toward Hyperion's orbital Helios H-station (`Z > 0`, gentle orbital libration).
+    pub helios_dir: [f32; 3],
+    /// Smooth `[0.25, 1.0]` pulsing Hyperion central eye beacon intensity.
+    pub helios_beacon_pulse: f32,
+    /// Linear RGB Hyperion eye beacon colour (blending crimson to hot amber with `helios_beacon_pulse`).
+    pub helios_beacon_color_rgb: [f32; 3],
+    /// Smooth `[0.0, 1.0]` Helios visibility/glow prominence (stronger at dusk & night).
+    pub helios_visibility: f32,
+    /// Unit direction toward Pandora's massive moon Elpis in UE3 world space.
+    pub elpis_dir: [f32; 3],
+    /// Apparent angular radius of Elpis in radians (~8.3 deg radius).
+    pub elpis_angular_radius_rad: f32,
+    /// Smooth `[0.0, 1.0]` lunar phase illumination fraction.
+    pub elpis_phase_0_to_1: f32,
+    /// Linear RGB atmospheric rim/crater tint for Elpis.
+    pub elpis_rim_tint: [f32; 3],
+    /// Smooth `[0.0, 1.0]` night-time directional moonlight blend weight (`0.0` during daytime,
+    /// rising smoothly as the sun sets below the horizon while Elpis is above the horizon).
+    pub moonlight_weight: f32,
+    /// Linear RGB night-time directional moonlight fill colour.
+    pub moonlight_color_rgb: [f32; 3],
+    /// Night-time directional moonlight fill brightness (`>= 0.0`, `0.0` during midday).
+    pub moonlight_brightness: f32,
+}
+
+impl CelestialSkyState {
+    /// Evaluates the full Pandoran celestial & sky-layer state for `(preset, hour_0_to_24, elapsed_sec)`
+    /// (**UNVERIFIED**).
+    pub fn evaluate(preset: PandoraSkyPreset, hour_0_to_24: f32, elapsed_sec: f64) -> Self {
+        let atmosphere = evaluate_pandora_lighting(preset, hour_0_to_24);
+        Self::from_atmosphere(&atmosphere, elapsed_sec)
+    }
+
+    /// Evaluates the full Pandoran celestial & sky-layer state for `map_name` using
+    /// [`PandoraSkyPreset::for_map`] (**UNVERIFIED**).
+    pub fn evaluate_for_map(map_name: &str, hour_0_to_24: f32, elapsed_sec: f64) -> Self {
+        Self::evaluate(PandoraSkyPreset::for_map(map_name), hour_0_to_24, elapsed_sec)
+    }
+
+    /// Builds [`CelestialSkyState`] directly from an already-evaluated [`PandoraLightingSample`]
+    /// and real-time clock `elapsed_sec` (**UNVERIFIED**).
+    pub fn from_atmosphere(atmosphere: &PandoraLightingSample, elapsed_sec: f64) -> Self {
+        let safe_elapsed = if elapsed_sec.is_finite() { elapsed_sec } else { 0.0 };
+        let hour_f64 = f64::from(wrap_hour_24(atmosphere.hour));
+        let hour_rad = (hour_f64 / 24.0) * std::f64::consts::TAU;
+
+        // 1. Parallax scrolling cloud UV drift wrapped in f64 precision (zero wrap glitches even at 100_000+ s).
+        //    Secondary layer carries a distinct phase offset and slightly incommensurate shear velocity so the
+        //    two cloud sheets stay visually staggered at t = 0 and across arbitrary elapsed durations.
+        let (wind_primary, wind_secondary) = match atmosphere.preset {
+            PandoraSkyPreset::ArcticGlacial => ([0.00653_f64, -0.00281_f64], [0.00317_f64, -0.00239_f64]),
+            PandoraSkyPreset::PandoranHighlands => ([0.00383_f64, 0.00143_f64], [0.00193_f64, -0.00091_f64]),
+            PandoraSkyPreset::Default => ([0.00457_f64, 0.00103_f64], [0.00233_f64, -0.00113_f64]),
+        };
+        let cloud_uv_offset_primary = [
+            wrap_unit_phase_f64(safe_elapsed, wind_primary[0], 0.0),
+            wrap_unit_phase_f64(safe_elapsed, wind_primary[1], 0.0),
+        ];
+        let cloud_uv_offset_secondary = [
+            wrap_unit_phase_f64(safe_elapsed, wind_secondary[0], 0.37),
+            wrap_unit_phase_f64(safe_elapsed, wind_secondary[1], 0.61),
+        ];
+
+        // 2. Helios H-station: high-altitude Pandoran geostationary-like anchor + gentle orbital libration.
+        let helios_base_az = match atmosphere.preset {
+            PandoraSkyPreset::ArcticGlacial => -1.08_f64,
+            PandoraSkyPreset::PandoranHighlands => -1.18_f64,
+            PandoraSkyPreset::Default => -1.14_f64,
+        };
+        let helios_base_el = match atmosphere.preset {
+            PandoraSkyPreset::ArcticGlacial => 0.74_f64,
+            PandoraSkyPreset::PandoranHighlands => 0.80_f64,
+            PandoraSkyPreset::Default => 0.78_f64,
+        };
+        let helios_lib_az = 0.030 * sin_f64(wrap_radians_f64(safe_elapsed, 1.0 / 360.0, 0.0))
+            + 0.012 * cos_f64(hour_rad);
+        let helios_lib_el = 0.018 * cos_f64(wrap_radians_f64(safe_elapsed, 1.0 / 240.0, 0.2))
+            + 0.008 * sin_f64(hour_rad);
+        let helios_dir = spherical_unit_vec3(helios_base_az + helios_lib_az, helios_base_el + helios_lib_el);
+
+        // Pulsing Hyperion eye beacon (3.6 s primary heartbeat + 1.8 s harmonic), crimson -> amber.
+        let p1 = sin_f64(wrap_radians_f64(safe_elapsed, 1.0 / 3.6, 0.0));
+        let p2 = sin_f64(wrap_radians_f64(safe_elapsed, 1.0 / 1.8, 0.18));
+        let pulse_01 = (0.5 + 0.40 * p1 + 0.10 * p2).clamp(0.0, 1.0);
+        let helios_beacon_pulse = (0.25 + 0.75 * pulse_01) as f32;
+        let helios_beacon_color_rgb = [
+            1.0_f32,
+            (0.16 + 0.28 * pulse_01) as f32,
+            (0.05 + 0.06 * pulse_01) as f32,
+        ];
+        // Clearly visible silhouette by day (~0.42), glowing dramatically by dusk/night (~0.98).
+        let dusk_night = 1.0 - f64::from(atmosphere.sun_above_horizon_weight.clamp(0.0, 1.0));
+        let helios_visibility = (0.42 + 0.56 * dusk_night).clamp(0.0, 1.0) as f32;
+
+        // 3. Elpis moon: iconic huge Pandoran lunar arc counter-phased to the sun, azimuth-offset from Helios.
+        let elpis_theta = ((hour_f64 - 18.0) / 24.0) * std::f64::consts::TAU;
+        let elpis_az = 0.98_f64;
+        let elpis_max_el = match atmosphere.preset {
+            PandoraSkyPreset::ArcticGlacial => 0.92_f64,
+            PandoraSkyPreset::PandoranHighlands => 0.98_f64,
+            PandoraSkyPreset::Default => 0.95_f64,
+        };
+        let elpis_dir = orbit_unit_vec3(elpis_theta, elpis_az, elpis_max_el);
+
+        // Subtle orbital libration on apparent angular radius (~8.3 deg +/- 0.23 deg).
+        let perigee_wave = cos_f64(wrap_radians_f64(
+            safe_elapsed,
+            1.0 / (5.0 * f64::from(DEFAULT_PANDORA_DAY_REAL_SECONDS)),
+            0.0,
+        ));
+        let elpis_angular_radius_rad =
+            (f64::from(ELPIS_BASE_ANGULAR_RADIUS_RAD) + 0.004 * perigee_wave) as f32;
+
+        // Smooth C-infinity lunar phase illumination in [0.06, 0.98] without clamp corners.
+        let sun_dot_elpis = (f64::from(atmosphere.sun_dir[0]) * f64::from(elpis_dir[0])
+            + f64::from(atmosphere.sun_dir[1]) * f64::from(elpis_dir[1])
+            + f64::from(atmosphere.sun_dir[2]) * f64::from(elpis_dir[2]))
+        .clamp(-1.0, 1.0);
+        let geom_phase = 0.5 * (1.0 - sun_dot_elpis);
+        let synodic_01 = 0.5
+            + 0.5
+                * sin_f64(wrap_radians_f64(
+                    safe_elapsed,
+                    1.0 / (7.0 * f64::from(DEFAULT_PANDORA_DAY_REAL_SECONDS)),
+                    0.25,
+                ));
+        let elpis_phase_0_to_1 = (0.06 + 0.82 * geom_phase + 0.10 * synodic_01) as f32;
+
+        // Biome-appropriate Elpis atmospheric rim tint, subtly warmed near sunset/sunrise horizon.
+        let horizon_scatter =
+            (1.0 - f64::from(elpis_dir[2]).abs()).clamp(0.0, 1.0) * (1.0 - f64::from(atmosphere.night_factor) * 0.5);
+        let base_rim = match atmosphere.preset {
+            PandoraSkyPreset::ArcticGlacial => [0.56_f64, 0.80_f64, 1.00_f64],
+            PandoraSkyPreset::PandoranHighlands => [0.72_f64, 0.78_f64, 0.96_f64],
+            PandoraSkyPreset::Default => [0.66_f64, 0.75_f64, 0.94_f64],
+        };
+        let warm_rim = match atmosphere.preset {
+            PandoraSkyPreset::ArcticGlacial => [0.62_f64, 0.76_f64, 0.98_f64],
+            PandoraSkyPreset::PandoranHighlands => [0.94_f64, 0.76_f64, 0.72_f64],
+            PandoraSkyPreset::Default => [0.90_f64, 0.74_f64, 0.68_f64],
+        };
+        let rim_w = (horizon_scatter * 0.35).clamp(0.0, 1.0);
+        let elpis_rim_tint = [
+            (base_rim[0] + (warm_rim[0] - base_rim[0]) * rim_w) as f32,
+            (base_rim[1] + (warm_rim[1] - base_rim[1]) * rim_w) as f32,
+            (base_rim[2] + (warm_rim[2] - base_rim[2]) * rim_w) as f32,
+        ];
+
+        // 4. Night-time moonlight directional fill blending smoothly as sun drops below horizon.
+        let sun_below = smootherstep_f64(0.06, -0.14, f64::from(atmosphere.sun_dir[2]));
+        let elpis_up = smootherstep_f64(-0.18, 0.14, f64::from(elpis_dir[2]));
+        let moonlight_weight = (sun_below * elpis_up).clamp(0.0, 1.0) as f32;
+        let (moonlight_color_rgb, moon_peak_brightness) = match atmosphere.preset {
+            PandoraSkyPreset::ArcticGlacial => ([0.38_f32, 0.62_f32, 1.00_f32], 0.95_f64),
+            PandoraSkyPreset::PandoranHighlands => ([0.46_f32, 0.60_f32, 0.92_f32], 0.78_f64),
+            PandoraSkyPreset::Default => ([0.44_f32, 0.58_f32, 0.88_f32], 0.74_f64),
+        };
+        let phase_scale = 0.55 + 0.45 * f64::from(elpis_phase_0_to_1);
+        let moonlight_brightness = (f64::from(moonlight_weight) * moon_peak_brightness * phase_scale) as f32;
+
+        Self {
+            hour: atmosphere.hour,
+            period: atmosphere.period,
+            preset: atmosphere.preset,
+            sun_dir: atmosphere.sun_dir,
+            sky_zenith_tint: atmosphere.sky_zenith_tint,
+            sky_horizon_tint: atmosphere.sky_horizon_tint,
+            cloud_uv_offset_primary,
+            cloud_uv_offset_secondary,
+            cloud_coverage: atmosphere.cloud_coverage,
+            cloud_tint_rgb: atmosphere.cloud_tint_rgb,
+            helios_dir,
+            helios_beacon_pulse,
+            helios_beacon_color_rgb,
+            helios_visibility,
+            elpis_dir,
+            elpis_angular_radius_rad,
+            elpis_phase_0_to_1,
+            elpis_rim_tint,
+            moonlight_weight,
+            moonlight_color_rgb,
+            moonlight_brightness,
+        }
+    }
+
+    /// Computes the smoothly crossfaded dominant directional light `(dir_toward_light, color_rgb,
+    /// brightness)` by blending solar light above the horizon with Elpis moonlight directional fill
+    /// when the sun drops below the horizon (**UNVERIFIED**).
+    ///
+    /// Guarantees a finite unit-length `dir_toward_light`, finite non-negative `color_rgb`, and
+    /// finite non-negative `brightness` with zero snap across sunrise/sunset or midnight.
+    pub fn effective_directional_light(
+        &self,
+        sun_color: [f32; 3],
+        sun_brightness: f32,
+    ) -> ([f32; 3], [f32; 3], f32) {
+        let s_col = sanitize_nonneg_rgb(Some(sun_color)).unwrap_or([1.0, 1.0, 1.0]);
+        let s_raw_b = if sun_brightness.is_finite() && sun_brightness > 0.0 {
+            sun_brightness
+        } else {
+            0.0
+        };
+        let sun_w = smootherstep_f64(-0.02, 0.16, f64::from(self.sun_dir[2])) as f32;
+        let s_bright = s_raw_b * sun_w;
+        let m_col = sanitize_nonneg_rgb(Some(self.moonlight_color_rgb)).unwrap_or([0.45, 0.60, 0.92]);
+        let m_bright = if self.moonlight_brightness.is_finite() && self.moonlight_brightness > 0.0 {
+            self.moonlight_brightness
+        } else {
+            0.0
+        };
+
+        let total_b = s_bright + m_bright;
+        let moon_mix = if total_b > 1e-6 {
+            (m_bright / total_b).clamp(0.0, 1.0)
+        } else {
+            self.moonlight_weight.clamp(0.0, 1.0)
+        };
+
+        // Smooth radiance-weighted direction blend with a gentle upward crossover arc so the
+        // blended direction stays strictly finite, unit-length, and above the horizon at twilight.
+        let s_dir = normalize_unit_vec3_or(self.sun_dir, [0.0, 0.0, 1.0]);
+        let m_dir = normalize_unit_vec3_or(self.elpis_dir, [0.0, 0.0, 1.0]);
+        let w = f64::from(moon_mix);
+        let arc_z = 0.16 * w * (1.0 - w);
+        let blended_raw = [
+            f64::from(s_dir[0]) * (1.0 - w) + f64::from(m_dir[0]) * w,
+            f64::from(s_dir[1]) * (1.0 - w) + f64::from(m_dir[1]) * w,
+            f64::from(s_dir[2]) * (1.0 - w) + f64::from(m_dir[2]) * w + arc_z,
+        ];
+        let dir = normalize_unit_vec3_f64_or(blended_raw, [0.0, 0.0, 1.0]);
+
+        let color = [
+            (s_col[0] + (m_col[0] - s_col[0]) * moon_mix).max(0.0),
+            (s_col[1] + (m_col[1] - s_col[1]) * moon_mix).max(0.0),
+            (s_col[2] + (m_col[2] - s_col[2]) * moon_mix).max(0.0),
+        ];
+        (dir, color, total_b.max(0.0))
+    }
+}
+
+/// Wraps any finite Pandoran hour cleanly into `[0.0, 24.0)` in `f64` precision (non-finite -> `0.0`).
+pub fn wrap_hour_24(hour: f32) -> f32 {
+    if !hour.is_finite() {
+        return 0.0;
+    }
+    let wrapped = wrap_f64_period(f64::from(hour), 24.0);
+    let out = wrapped as f32;
+    if !out.is_finite() || out >= 24.0 || out == 0.0 {
+        0.0
+    } else {
+        out
+    }
+}
+
+/// Converts a Pandoran clock hour (`0.0..24.0`) to a normalized day fraction in `[0.0, 1.0)`.
+pub fn hour_to_normalized(hour: f32) -> f32 {
+    (wrap_hour_24(hour) / HOURS_PER_PANDORA_DAY).clamp(0.0, 1.0)
+}
+
+/// Converts a normalized day fraction (`0.0..1.0`, wrapping cleanly) to a Pandoran clock hour in
+/// `[0.0, 24.0)`.
+pub fn normalized_to_hour(normalized: f32) -> f32 {
+    if !normalized.is_finite() {
+        return 0.0;
+    }
+    let frac = wrap_f64_period(f64::from(normalized), 1.0);
+    let out = (frac * 24.0) as f32;
+    if !out.is_finite() || out >= 24.0 || out == 0.0 {
+        0.0
+    } else {
+        out
+    }
+}
+
+/// Maps a cooked UE3 Day/Night Matinee cycle fraction (`0.0` = sunlit daytime anchor, `0.36` =
+/// `Glacial_P` twilight, `0.50` = midnight) onto the 24-hour Pandoran clock (`12.0h` = midday,
+/// `20.64h` = twilight, `0.0h` = midnight; **UNVERIFIED**).
+pub fn cycle_fraction_to_hour(normalized_cycle: f32) -> f32 {
+    if !normalized_cycle.is_finite() {
+        return 12.0;
+    }
+    let frac = wrap_f64_period(f64::from(normalized_cycle), 1.0);
+    let h = wrap_f64_period(12.0 + frac * 24.0, 24.0) as f32;
+    if !h.is_finite() || h >= 24.0 || h == 0.0 {
+        0.0
+    } else {
+        h
+    }
+}
+
+/// Inverse of [`cycle_fraction_to_hour`]: maps a 24-hour Pandoran clock hour (`0.0..24.0`) onto
+/// a cooked Matinee cycle fraction (`12.0h -> 0.0`, `0.0h -> 0.5`; **UNVERIFIED**).
+pub fn hour_to_cycle_fraction(hour_0_to_24: f32) -> f32 {
+    if !hour_0_to_24.is_finite() {
+        return 0.0;
+    }
+    let frac = wrap_f64_period((f64::from(hour_0_to_24) - 12.0) / 24.0, 1.0) as f32;
+    if !frac.is_finite() || frac >= 1.0 || frac == 0.0 {
+        0.0
+    } else {
+        frac
+    }
+}
+
+/// Evaluates the smooth C1-continuous Pandoran 24-hour sky & lighting curves for `(preset,
+/// hour_0_to_24)` across all 7 periods (`Midnight`, `PreDawn`, `Sunrise`, `Midday`, `GoldenHour`,
+/// `Sunset`, `Twilight`; **UNVERIFIED**).
+pub fn evaluate_pandora_lighting(preset: PandoraSkyPreset, hour_0_to_24: f32) -> PandoraLightingSample {
+    let hour = wrap_hour_24(hour_0_to_24);
+    let hour_f64 = f64::from(hour);
+    let normalized_day = (hour / HOURS_PER_PANDORA_DAY).clamp(0.0, 1.0);
+    let period = PandoraTimePeriod::from_hour(hour);
+
+    // Smooth C-infinity solar orbit on an inclined Pandoran ecliptic plane.
+    let (sun_az, sun_max_el) = match preset {
+        PandoraSkyPreset::ArcticGlacial => (0.35_f64, 0.80_f64),
+        PandoraSkyPreset::PandoranHighlands => (0.42_f64, 1.12_f64),
+        PandoraSkyPreset::Default => (0.38_f64, 1.01_f64),
+    };
+    let sun_theta = ((hour_f64 - 6.0) / 24.0) * std::f64::consts::TAU;
+    let sun_dir = orbit_unit_vec3(sun_theta, sun_az, sun_max_el);
+    let sun_z = f64::from(sun_dir[2]).clamp(-1.0, 1.0);
+    let sun_elevation_rad = asin_f64(sun_z) as f32;
+    let sun_above_horizon_weight = smootherstep_f64(-0.04, 0.18, sun_z) as f32;
+    let night_factor = (1.0 - f64::from(sun_above_horizon_weight)).clamp(0.0, 1.0) as f32;
+
+    let keys = preset_keyframes(preset);
+    let eval_f = |pick: fn(&PandoraPeriodKeyframe) -> f32| -> f32 {
+        eval_period_table_scalar(keys, hour_f64, pick)
+    };
+    let eval_rgb = |pick: fn(&PandoraPeriodKeyframe) -> [f32; 3]| -> [f32; 3] {
+        [
+            eval_period_table_scalar(keys, hour_f64, |k| pick(k)[0]).max(0.0),
+            eval_period_table_scalar(keys, hour_f64, |k| pick(k)[1]).max(0.0),
+            eval_period_table_scalar(keys, hour_f64, |k| pick(k)[2]).max(0.0),
+        ]
+    };
+
+    let sun_color = eval_rgb(|k| k.sun_color);
+    let sun_brightness = eval_f(|k| k.sun_brightness).max(0.0);
+    let sky_upper_color = eval_rgb(|k| k.sky_upper_color).map(|c| c.max(MIN_NIGHT_AMBIENT_COLOR_FLOOR));
+    let sky_upper_brightness = eval_f(|k| k.sky_upper_brightness).max(MIN_NIGHT_SKY_UPPER_BRIGHTNESS);
+    let sky_lower_color = eval_rgb(|k| k.sky_lower_color).map(|c| c.max(MIN_NIGHT_AMBIENT_COLOR_FLOOR));
+    let sky_lower_brightness = eval_f(|k| k.sky_lower_brightness).max(MIN_NIGHT_SKY_LOWER_BRIGHTNESS);
+    let sky_zenith_tint = eval_rgb(|k| k.sky_zenith_tint);
+    let sky_horizon_tint = eval_rgb(|k| k.sky_horizon_tint);
+    let fog_color_tint = eval_rgb(|k| k.fog_color_tint);
+    let fog_density_scale = eval_f(|k| k.fog_density_scale).max(0.05);
+    let cloud_coverage = eval_f(|k| k.cloud_coverage).clamp(0.0, 1.0);
+    let cloud_tint_rgb = eval_rgb(|k| k.cloud_tint_rgb);
+
+    PandoraLightingSample {
+        hour,
+        normalized_day,
+        period,
+        preset,
+        sun_dir,
+        sun_elevation_rad,
+        sun_above_horizon_weight,
+        sun_color,
+        sun_brightness,
+        sky_upper_color,
+        sky_upper_brightness,
+        sky_lower_color,
+        sky_lower_brightness,
+        sky_zenith_tint,
+        sky_horizon_tint,
+        fog_color_tint,
+        fog_density_scale,
+        cloud_coverage,
+        cloud_tint_rgb,
+        night_factor,
+    }
+}
+
+/// Evaluates [`evaluate_pandora_lighting`] using [`PandoraSkyPreset::for_map`] (**UNVERIFIED**).
+pub fn evaluate_pandora_lighting_for_map(map_name: &str, hour_0_to_24: f32) -> PandoraLightingSample {
+    evaluate_pandora_lighting(PandoraSkyPreset::for_map(map_name), hour_0_to_24)
+}
+
+/// Evaluates [`CelestialSkyState::evaluate`] for `(preset, hour_0_to_24, elapsed_sec)` (**UNVERIFIED**).
+pub fn evaluate_celestial_sky(
+    preset: PandoraSkyPreset,
+    hour_0_to_24: f32,
+    elapsed_sec: f64,
+) -> CelestialSkyState {
+    CelestialSkyState::evaluate(preset, hour_0_to_24, elapsed_sec)
+}
+
+// --- Periodic C1 PCHIP & Celestial Math Helpers (ow_core::num only; N3-clean) ---
+
+fn wrap_f64_period(x: f64, period: f64) -> f64 {
+    if !x.is_finite() || !period.is_finite() || period <= 0.0 {
+        return 0.0;
+    }
+    let r = x.rem_euclid(period);
+    if !r.is_finite() || r >= period || r == 0.0 {
+        0.0
+    } else {
+        r
+    }
+}
+
+fn wrap_unit_phase_f64(elapsed_sec: f64, rate_per_sec: f64, phase_offset: f64) -> f32 {
+    if !elapsed_sec.is_finite() || !rate_per_sec.is_finite() || !phase_offset.is_finite() {
+        return 0.0;
+    }
+    let prod = elapsed_sec * rate_per_sec + phase_offset;
+    if !prod.is_finite() {
+        return 0.0;
+    }
+    let frac = prod.rem_euclid(1.0);
+    if !frac.is_finite() || frac >= 1.0 || frac == 0.0 {
+        0.0
+    } else {
+        let out = frac as f32;
+        if out >= 1.0 || !out.is_finite() { 0.0 } else { out }
+    }
+}
+
+fn wrap_radians_f64(elapsed_sec: f64, cycles_per_sec: f64, phase_offset_cycles: f64) -> f64 {
+    if !elapsed_sec.is_finite()
+        || !cycles_per_sec.is_finite()
+        || !phase_offset_cycles.is_finite()
+    {
+        return 0.0;
+    }
+    let prod = elapsed_sec * cycles_per_sec + phase_offset_cycles;
+    if !prod.is_finite() {
+        return 0.0;
+    }
+    let cycles = prod.rem_euclid(1.0);
+    if !cycles.is_finite() {
+        0.0
+    } else {
+        cycles * std::f64::consts::TAU
+    }
+}
+
+/// Quintic C2 smootherstep (`6t^5 - 15t^4 + 10t^3`), supporting both ascending and descending ramps.
+fn smootherstep_f64(edge0: f64, edge1: f64, x: f64) -> f64 {
+    if !x.is_finite() || !edge0.is_finite() || !edge1.is_finite() {
+        return 0.0;
+    }
+    let span = edge1 - edge0;
+    if span == 0.0 {
+        return if x >= edge1 { 1.0 } else { 0.0 };
+    }
+    let t = ((x - edge0) / span).clamp(0.0, 1.0);
+    t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+}
+
+fn normalize_unit_vec3_f64_or(v: [f64; 3], fallback: [f32; 3]) -> [f32; 3] {
+    if !v.iter().all(|c| c.is_finite()) {
+        return fallback;
+    }
+    let len_sq = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+    if !len_sq.is_finite() || len_sq <= 1e-12 {
+        return fallback;
+    }
+    let inv = 1.0 / sqrt_f64(len_sq);
+    let out = [(v[0] * inv) as f32, (v[1] * inv) as f32, (v[2] * inv) as f32];
+    if out.iter().all(|c| c.is_finite()) {
+        out
+    } else {
+        fallback
+    }
+}
+
+fn normalize_unit_vec3_or(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    normalize_unit_vec3_f64_or([f64::from(v[0]), f64::from(v[1]), f64::from(v[2])], fallback)
+}
+
+/// Computes a unit direction on an inclined great-circle orbit (`theta = 0` rising on horizon,
+/// `theta = PI/2` at peak elevation `max_el_rad`).
+fn orbit_unit_vec3(theta_rad: f64, azimuth_rad: f64, max_el_rad: f64) -> [f32; 3] {
+    let ca = cos_f64(azimuth_rad);
+    let sa = sin_f64(azimuth_rad);
+    let cp = cos_f64(max_el_rad);
+    let sp = sin_f64(max_el_rad);
+    let ct = cos_f64(theta_rad);
+    let st = sin_f64(theta_rad);
+    let u = [ca, sa, 0.0];
+    let v = [-sa * cp, ca * cp, sp];
+    normalize_unit_vec3_f64_or(
+        [
+            ct * u[0] + st * v[0],
+            ct * u[1] + st * v[1],
+            ct * u[2] + st * v[2],
+        ],
+        [0.0, 0.0, 1.0],
+    )
+}
+
+/// Converts spherical `(azimuth_rad, elevation_rad)` to a normalized UE3 world-space unit vector.
+fn spherical_unit_vec3(azimuth_rad: f64, elevation_rad: f64) -> [f32; 3] {
+    let ce = cos_f64(elevation_rad);
+    let se = sin_f64(elevation_rad);
+    let ca = cos_f64(azimuth_rad);
+    let sa = sin_f64(azimuth_rad);
+    normalize_unit_vec3_f64_or([ce * ca, ce * sa, se], [0.0, 0.0, 1.0])
+}
+
+fn cyclic_dt(t_prev: f64, t_next: f64, period: f64) -> f64 {
+    let d = t_next - t_prev;
+    if d > 0.0 { d } else { d + period }
+}
+
+/// Computes the C1-continuous monotonic Fritsch-Carlson (PCHIP) periodic derivative at knot `k`.
+fn periodic_pchip_slope(times: &[f64], vals: &[f64], period: f64, k: usize) -> f64 {
+    let n = times.len();
+    if n < 2 {
+        return 0.0;
+    }
+    let prev = if k == 0 { n - 1 } else { k - 1 };
+    let next = if k + 1 == n { 0 } else { k + 1 };
+    let h_prev = cyclic_dt(times[prev], times[k], period);
+    let h_next = cyclic_dt(times[k], times[next], period);
+    if h_prev <= 1e-12 || h_next <= 1e-12 {
+        return 0.0;
+    }
+    let s_prev = (vals[k] - vals[prev]) / h_prev;
+    let s_next = (vals[next] - vals[k]) / h_next;
+    if !s_prev.is_finite() || !s_next.is_finite() || s_prev * s_next <= 0.0 {
+        return 0.0;
+    }
+    let w1 = 2.0 * h_next + h_prev;
+    let w2 = h_next + 2.0 * h_prev;
+    let denom = w1 / s_prev + w2 / s_next;
+    if !denom.is_finite() || denom == 0.0 {
+        0.0
+    } else {
+        (w1 + w2) / denom
+    }
+}
+
+/// Evaluates a periodic C1-continuous monotonic cubic Hermite (PCHIP) spline at `t` in `[0, period)`
+/// over strictly increasing knots `0 <= times[0] < ... < times[n-1] < period`.
+fn eval_periodic_pchip_scalar(times: &[f64], vals: &[f64], period: f64, t: f64) -> f64 {
+    let n = times.len();
+    if n == 0 {
+        return 0.0;
+    }
+    if n == 1 {
+        return vals[0];
+    }
+    let (i, j, h, u) = if t < times[0] {
+        let h = times[0] + period - times[n - 1];
+        let u = if h > 1e-12 {
+            ((t + period - times[n - 1]) / h).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        (n - 1, 0, h, u)
+    } else if t >= times[n - 1] {
+        let h = times[0] + period - times[n - 1];
+        let u = if h > 1e-12 {
+            ((t - times[n - 1]) / h).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        (n - 1, 0, h, u)
+    } else {
+        let mut idx = 0usize;
+        while idx + 1 < n && times[idx + 1] <= t {
+            idx += 1;
+        }
+        let h = times[idx + 1] - times[idx];
+        let u = if h > 1e-12 {
+            ((t - times[idx]) / h).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        (idx, idx + 1, h, u)
+    };
+    let m_i = periodic_pchip_slope(times, vals, period, i);
+    let m_j = periodic_pchip_slope(times, vals, period, j);
+    let u2 = u * u;
+    let u3 = u2 * u;
+    let h00 = 2.0 * u3 - 3.0 * u2 + 1.0;
+    let h10 = u3 - 2.0 * u2 + u;
+    let h01 = -2.0 * u3 + 3.0 * u2;
+    let h11 = u3 - u2;
+    h00 * vals[i] + h10 * (h * m_i) + h01 * vals[j] + h11 * (h * m_j)
+}
+
+/// Deduplicates and wraps sorted `(time, val)` knots into `[0, period)`, seamlessly folding any
+/// duplicate endpoint at `t == period` into the knot at `t == 0` so periodic wrap never stalls.
+fn collapse_periodic_scalar_knots(sorted: &[(f64, f64)], period: f64) -> (Vec<f64>, Vec<f64>) {
+    let eps = (period * 1e-6).max(1e-9);
+    let mut knots: Vec<(f64, f64)> = Vec::with_capacity(sorted.len());
+    for &(raw_t, val) in sorted {
+        let wrapped = wrap_f64_period(raw_t, period);
+        if let Some(existing) = knots
+            .iter_mut()
+            .find(|(kt, _)| (*kt - wrapped).abs() <= eps || (period - (*kt - wrapped).abs()).abs() <= eps)
+        {
+            existing.1 = 0.5 * (existing.1 + val);
+        } else {
+            knots.push((wrapped, val));
+        }
+    }
+    knots.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let times = knots.iter().map(|k| k.0).collect();
+    let vals = knots.iter().map(|k| k.1).collect();
+    (times, vals)
+}
+
+fn collapse_periodic_color_knots(
+    sorted: &[(f64, [f64; 3])],
+    period: f64,
+) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
+    let eps = (period * 1e-6).max(1e-9);
+    let mut knots: Vec<(f64, [f64; 3])> = Vec::with_capacity(sorted.len());
+    for &(raw_t, rgb) in sorted {
+        let wrapped = wrap_f64_period(raw_t, period);
+        if let Some(existing) = knots
+            .iter_mut()
+            .find(|(kt, _)| (*kt - wrapped).abs() <= eps || (period - (*kt - wrapped).abs()).abs() <= eps)
+        {
+            existing.1 = [
+                0.5 * (existing.1[0] + rgb[0]),
+                0.5 * (existing.1[1] + rgb[1]),
+                0.5 * (existing.1[2] + rgb[2]),
+            ];
+        } else {
+            knots.push((wrapped, rgb));
+        }
+    }
+    knots.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let times = knots.iter().map(|k| k.0).collect();
+    let c0 = knots.iter().map(|k| k.1[0]).collect();
+    let c1 = knots.iter().map(|k| k.1[1]).collect();
+    let c2 = knots.iter().map(|k| k.1[2]).collect();
+    (times, c0, c1, c2)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PandoraPeriodKeyframe {
+    hour: f64,
+    sun_color: [f32; 3],
+    sun_brightness: f32,
+    sky_upper_color: [f32; 3],
+    sky_upper_brightness: f32,
+    sky_lower_color: [f32; 3],
+    sky_lower_brightness: f32,
+    sky_zenith_tint: [f32; 3],
+    sky_horizon_tint: [f32; 3],
+    fog_color_tint: [f32; 3],
+    fog_density_scale: f32,
+    cloud_coverage: f32,
+    cloud_tint_rgb: [f32; 3],
+}
+
+fn eval_period_table_scalar(
+    keys: &[PandoraPeriodKeyframe; 7],
+    hour_f64: f64,
+    pick: impl Fn(&PandoraPeriodKeyframe) -> f32,
+) -> f32 {
+    let times = [
+        keys[0].hour,
+        keys[1].hour,
+        keys[2].hour,
+        keys[3].hour,
+        keys[4].hour,
+        keys[5].hour,
+        keys[6].hour,
+    ];
+    let vals = [
+        f64::from(pick(&keys[0])),
+        f64::from(pick(&keys[1])),
+        f64::from(pick(&keys[2])),
+        f64::from(pick(&keys[3])),
+        f64::from(pick(&keys[4])),
+        f64::from(pick(&keys[5])),
+        f64::from(pick(&keys[6])),
+    ];
+    eval_periodic_pchip_scalar(&times, &vals, 24.0, hour_f64) as f32
+}
+
+fn preset_keyframes(preset: PandoraSkyPreset) -> &'static [PandoraPeriodKeyframe; 7] {
+    match preset {
+        PandoraSkyPreset::ArcticGlacial => &ARCTIC_GLACIAL_KEYFRAMES,
+        PandoraSkyPreset::PandoranHighlands => &PANDORAN_HIGHLANDS_KEYFRAMES,
+        PandoraSkyPreset::Default => &DEFAULT_PANDORA_KEYFRAMES,
+    }
+}
+
+/// Crisp icy-blue arctic day/night curve keyframes for `Glacial_P` / `SouthernShelf_P` / `Ice_P`
+/// (invented artistic host curves; **UNVERIFIED**).
+const ARCTIC_GLACIAL_KEYFRAMES: [PandoraPeriodKeyframe; 7] = [
+    PandoraPeriodKeyframe {
+        hour: 0.0,
+        sun_color: [0.08, 0.16, 0.36],
+        sun_brightness: 0.0,
+        sky_upper_color: [0.10, 0.20, 0.46],
+        sky_upper_brightness: 0.58,
+        sky_lower_color: [0.07, 0.13, 0.28],
+        sky_lower_brightness: 0.24,
+        sky_zenith_tint: [0.04, 0.09, 0.24],
+        sky_horizon_tint: [0.11, 0.22, 0.44],
+        fog_color_tint: [0.09, 0.19, 0.40],
+        fog_density_scale: 1.18,
+        cloud_coverage: 0.28,
+        cloud_tint_rgb: [0.18, 0.30, 0.56],
+    },
+    PandoraPeriodKeyframe {
+        hour: 4.5,
+        sun_color: [0.22, 0.38, 0.68],
+        sun_brightness: 0.45,
+        sky_upper_color: [0.14, 0.28, 0.58],
+        sky_upper_brightness: 0.78,
+        sky_lower_color: [0.09, 0.18, 0.36],
+        sky_lower_brightness: 0.28,
+        sky_zenith_tint: [0.08, 0.18, 0.42],
+        sky_horizon_tint: [0.26, 0.40, 0.66],
+        fog_color_tint: [0.18, 0.34, 0.62],
+        fog_density_scale: 1.22,
+        cloud_coverage: 0.36,
+        cloud_tint_rgb: [0.32, 0.46, 0.72],
+    },
+    PandoraPeriodKeyframe {
+        hour: 6.5,
+        sun_color: [0.66, 0.78, 0.96],
+        sun_brightness: 2.20,
+        sky_upper_color: [0.24, 0.46, 0.80],
+        sky_upper_brightness: 1.05,
+        sky_lower_color: [0.16, 0.28, 0.48],
+        sky_lower_brightness: 0.32,
+        sky_zenith_tint: [0.16, 0.36, 0.70],
+        sky_horizon_tint: [0.58, 0.68, 0.86],
+        fog_color_tint: [0.42, 0.58, 0.82],
+        fog_density_scale: 1.08,
+        cloud_coverage: 0.46,
+        cloud_tint_rgb: [0.68, 0.76, 0.90],
+    },
+    PandoraPeriodKeyframe {
+        hour: 12.0,
+        sun_color: [0.88, 0.94, 1.00],
+        sun_brightness: 3.80,
+        sky_upper_color: [0.34, 0.58, 0.92],
+        sky_upper_brightness: 1.25,
+        sky_lower_color: [0.24, 0.38, 0.56],
+        sky_lower_brightness: 0.36,
+        sky_zenith_tint: [0.22, 0.48, 0.88],
+        sky_horizon_tint: [0.68, 0.82, 0.98],
+        fog_color_tint: [0.58, 0.74, 0.94],
+        fog_density_scale: 0.88,
+        cloud_coverage: 0.56,
+        cloud_tint_rgb: [0.88, 0.94, 1.00],
+    },
+    PandoraPeriodKeyframe {
+        hour: 17.0,
+        sun_color: [0.76, 0.82, 0.94],
+        sun_brightness: 2.70,
+        sky_upper_color: [0.26, 0.48, 0.82],
+        sky_upper_brightness: 1.10,
+        sky_lower_color: [0.18, 0.30, 0.50],
+        sky_lower_brightness: 0.32,
+        sky_zenith_tint: [0.16, 0.36, 0.72],
+        sky_horizon_tint: [0.56, 0.66, 0.84],
+        fog_color_tint: [0.42, 0.58, 0.82],
+        fog_density_scale: 1.00,
+        cloud_coverage: 0.48,
+        cloud_tint_rgb: [0.74, 0.80, 0.92],
+    },
+    PandoraPeriodKeyframe {
+        hour: 19.0,
+        sun_color: [0.46, 0.58, 0.86],
+        sun_brightness: 1.45,
+        sky_upper_color: [0.16, 0.34, 0.72],
+        sky_upper_brightness: 1.15,
+        sky_lower_color: [0.11, 0.22, 0.44],
+        sky_lower_brightness: 0.28,
+        sky_zenith_tint: [0.10, 0.24, 0.58],
+        sky_horizon_tint: [0.38, 0.50, 0.78],
+        fog_color_tint: [0.24, 0.42, 0.76],
+        fog_density_scale: 1.12,
+        cloud_coverage: 0.38,
+        cloud_tint_rgb: [0.44, 0.56, 0.82],
+    },
+    PandoraPeriodKeyframe {
+        hour: 21.25,
+        sun_color: [0.12, 0.30, 0.82],
+        sun_brightness: 0.65,
+        sky_upper_color: [0.08, 0.20, 0.62],
+        sky_upper_brightness: 1.25,
+        sky_lower_color: [0.07, 0.16, 0.38],
+        sky_lower_brightness: 0.26,
+        sky_zenith_tint: [0.06, 0.14, 0.46],
+        sky_horizon_tint: [0.18, 0.34, 0.68],
+        fog_color_tint: [0.14, 0.30, 0.68],
+        fog_density_scale: 1.16,
+        cloud_coverage: 0.30,
+        cloud_tint_rgb: [0.24, 0.38, 0.68],
+    },
+];
+
+/// Warm golden-hour / amber sunset Pandoran highlands keyframes for `Sanctuary_P` and temperate
+/// maps (invented artistic host curves; **UNVERIFIED**).
+const PANDORAN_HIGHLANDS_KEYFRAMES: [PandoraPeriodKeyframe; 7] = [
+    PandoraPeriodKeyframe {
+        hour: 0.0,
+        sun_color: [0.10, 0.14, 0.28],
+        sun_brightness: 0.0,
+        sky_upper_color: [0.10, 0.16, 0.32],
+        sky_upper_brightness: 0.50,
+        sky_lower_color: [0.07, 0.10, 0.18],
+        sky_lower_brightness: 0.22,
+        sky_zenith_tint: [0.05, 0.07, 0.18],
+        sky_horizon_tint: [0.14, 0.16, 0.30],
+        fog_color_tint: [0.11, 0.15, 0.28],
+        fog_density_scale: 1.14,
+        cloud_coverage: 0.30,
+        cloud_tint_rgb: [0.20, 0.24, 0.40],
+    },
+    PandoraPeriodKeyframe {
+        hour: 4.5,
+        sun_color: [0.38, 0.32, 0.44],
+        sun_brightness: 0.50,
+        sky_upper_color: [0.18, 0.24, 0.46],
+        sky_upper_brightness: 0.68,
+        sky_lower_color: [0.12, 0.14, 0.24],
+        sky_lower_brightness: 0.24,
+        sky_zenith_tint: [0.10, 0.14, 0.34],
+        sky_horizon_tint: [0.42, 0.34, 0.46],
+        fog_color_tint: [0.28, 0.28, 0.44],
+        fog_density_scale: 1.20,
+        cloud_coverage: 0.40,
+        cloud_tint_rgb: [0.44, 0.38, 0.52],
+    },
+    PandoraPeriodKeyframe {
+        hour: 6.5,
+        sun_color: [0.98, 0.64, 0.34],
+        sun_brightness: 2.60,
+        sky_upper_color: [0.34, 0.48, 0.76],
+        sky_upper_brightness: 0.95,
+        sky_lower_color: [0.24, 0.22, 0.20],
+        sky_lower_brightness: 0.30,
+        sky_zenith_tint: [0.20, 0.36, 0.68],
+        sky_horizon_tint: [0.92, 0.60, 0.34],
+        fog_color_tint: [0.76, 0.58, 0.44],
+        fog_density_scale: 1.06,
+        cloud_coverage: 0.50,
+        cloud_tint_rgb: [0.94, 0.70, 0.48],
+    },
+    PandoraPeriodKeyframe {
+        hour: 12.0,
+        sun_color: [1.00, 0.95, 0.84],
+        sun_brightness: 4.60,
+        sky_upper_color: [0.36, 0.58, 0.88],
+        sky_upper_brightness: 1.15,
+        sky_lower_color: [0.28, 0.28, 0.26],
+        sky_lower_brightness: 0.34,
+        sky_zenith_tint: [0.20, 0.46, 0.84],
+        sky_horizon_tint: [0.76, 0.82, 0.88],
+        fog_color_tint: [0.66, 0.74, 0.84],
+        fog_density_scale: 0.85,
+        cloud_coverage: 0.62,
+        cloud_tint_rgb: [0.96, 0.94, 0.90],
+    },
+    PandoraPeriodKeyframe {
+        hour: 17.0,
+        sun_color: [1.00, 0.66, 0.28],
+        sun_brightness: 3.20,
+        sky_upper_color: [0.36, 0.46, 0.72],
+        sky_upper_brightness: 1.00,
+        sky_lower_color: [0.30, 0.24, 0.18],
+        sky_lower_brightness: 0.32,
+        sky_zenith_tint: [0.22, 0.36, 0.68],
+        sky_horizon_tint: [0.96, 0.62, 0.28],
+        fog_color_tint: [0.84, 0.62, 0.38],
+        fog_density_scale: 0.98,
+        cloud_coverage: 0.58,
+        cloud_tint_rgb: [0.98, 0.72, 0.40],
+    },
+    PandoraPeriodKeyframe {
+        hour: 19.0,
+        sun_color: [0.98, 0.42, 0.16],
+        sun_brightness: 1.65,
+        sky_upper_color: [0.32, 0.28, 0.52],
+        sky_upper_brightness: 0.86,
+        sky_lower_color: [0.24, 0.16, 0.16],
+        sky_lower_brightness: 0.26,
+        sky_zenith_tint: [0.18, 0.20, 0.46],
+        sky_horizon_tint: [0.94, 0.40, 0.20],
+        fog_color_tint: [0.82, 0.44, 0.28],
+        fog_density_scale: 1.08,
+        cloud_coverage: 0.48,
+        cloud_tint_rgb: [0.94, 0.48, 0.28],
+    },
+    PandoraPeriodKeyframe {
+        hour: 21.25,
+        sun_color: [0.42, 0.28, 0.44],
+        sun_brightness: 0.45,
+        sky_upper_color: [0.18, 0.18, 0.40],
+        sky_upper_brightness: 0.66,
+        sky_lower_color: [0.12, 0.11, 0.20],
+        sky_lower_brightness: 0.24,
+        sky_zenith_tint: [0.10, 0.11, 0.30],
+        sky_horizon_tint: [0.46, 0.28, 0.38],
+        fog_color_tint: [0.30, 0.24, 0.38],
+        fog_density_scale: 1.12,
+        cloud_coverage: 0.36,
+        cloud_tint_rgb: [0.42, 0.30, 0.44],
+    },
+];
+
+/// General arid/badlands Pandoran day/night keyframes for fallback outdoor maps (invented artistic
+/// host curves; **UNVERIFIED**).
+const DEFAULT_PANDORA_KEYFRAMES: [PandoraPeriodKeyframe; 7] = [
+    PandoraPeriodKeyframe {
+        hour: 0.0,
+        sun_color: [0.10, 0.14, 0.26],
+        sun_brightness: 0.0,
+        sky_upper_color: [0.10, 0.15, 0.30],
+        sky_upper_brightness: 0.48,
+        sky_lower_color: [0.08, 0.10, 0.16],
+        sky_lower_brightness: 0.20,
+        sky_zenith_tint: [0.05, 0.08, 0.18],
+        sky_horizon_tint: [0.15, 0.16, 0.28],
+        fog_color_tint: [0.12, 0.15, 0.26],
+        fog_density_scale: 1.10,
+        cloud_coverage: 0.24,
+        cloud_tint_rgb: [0.18, 0.22, 0.36],
+    },
+    PandoraPeriodKeyframe {
+        hour: 4.5,
+        sun_color: [0.36, 0.34, 0.42],
+        sun_brightness: 0.45,
+        sky_upper_color: [0.18, 0.24, 0.44],
+        sky_upper_brightness: 0.66,
+        sky_lower_color: [0.12, 0.14, 0.20],
+        sky_lower_brightness: 0.24,
+        sky_zenith_tint: [0.10, 0.16, 0.34],
+        sky_horizon_tint: [0.40, 0.34, 0.42],
+        fog_color_tint: [0.28, 0.28, 0.40],
+        fog_density_scale: 1.16,
+        cloud_coverage: 0.32,
+        cloud_tint_rgb: [0.42, 0.38, 0.48],
+    },
+    PandoraPeriodKeyframe {
+        hour: 6.5,
+        sun_color: [0.96, 0.68, 0.38],
+        sun_brightness: 2.50,
+        sky_upper_color: [0.34, 0.50, 0.74],
+        sky_upper_brightness: 0.94,
+        sky_lower_color: [0.26, 0.22, 0.18],
+        sky_lower_brightness: 0.30,
+        sky_zenith_tint: [0.22, 0.38, 0.66],
+        sky_horizon_tint: [0.88, 0.62, 0.38],
+        fog_color_tint: [0.74, 0.60, 0.44],
+        fog_density_scale: 1.04,
+        cloud_coverage: 0.40,
+        cloud_tint_rgb: [0.90, 0.72, 0.50],
+    },
+    PandoraPeriodKeyframe {
+        hour: 12.0,
+        sun_color: [1.00, 0.94, 0.80],
+        sun_brightness: 4.40,
+        sky_upper_color: [0.38, 0.58, 0.84],
+        sky_upper_brightness: 1.12,
+        sky_lower_color: [0.30, 0.28, 0.22],
+        sky_lower_brightness: 0.34,
+        sky_zenith_tint: [0.22, 0.48, 0.82],
+        sky_horizon_tint: [0.80, 0.80, 0.78],
+        fog_color_tint: [0.72, 0.72, 0.70],
+        fog_density_scale: 0.86,
+        cloud_coverage: 0.48,
+        cloud_tint_rgb: [0.94, 0.92, 0.86],
+    },
+    PandoraPeriodKeyframe {
+        hour: 17.0,
+        sun_color: [0.98, 0.68, 0.32],
+        sun_brightness: 3.10,
+        sky_upper_color: [0.36, 0.46, 0.70],
+        sky_upper_brightness: 0.98,
+        sky_lower_color: [0.30, 0.24, 0.18],
+        sky_lower_brightness: 0.32,
+        sky_zenith_tint: [0.22, 0.36, 0.66],
+        sky_horizon_tint: [0.92, 0.64, 0.34],
+        fog_color_tint: [0.82, 0.62, 0.40],
+        fog_density_scale: 0.96,
+        cloud_coverage: 0.44,
+        cloud_tint_rgb: [0.94, 0.72, 0.44],
+    },
+    PandoraPeriodKeyframe {
+        hour: 19.0,
+        sun_color: [0.94, 0.46, 0.20],
+        sun_brightness: 1.55,
+        sky_upper_color: [0.30, 0.28, 0.50],
+        sky_upper_brightness: 0.84,
+        sky_lower_color: [0.22, 0.16, 0.16],
+        sky_lower_brightness: 0.26,
+        sky_zenith_tint: [0.16, 0.20, 0.44],
+        sky_horizon_tint: [0.88, 0.44, 0.24],
+        fog_color_tint: [0.76, 0.46, 0.30],
+        fog_density_scale: 1.06,
+        cloud_coverage: 0.36,
+        cloud_tint_rgb: [0.88, 0.50, 0.32],
+    },
+    PandoraPeriodKeyframe {
+        hour: 21.25,
+        sun_color: [0.36, 0.28, 0.46],
+        sun_brightness: 0.45,
+        sky_upper_color: [0.16, 0.20, 0.42],
+        sky_upper_brightness: 0.64,
+        sky_lower_color: [0.11, 0.12, 0.20],
+        sky_lower_brightness: 0.22,
+        sky_zenith_tint: [0.09, 0.12, 0.32],
+        sky_horizon_tint: [0.40, 0.28, 0.40],
+        fog_color_tint: [0.28, 0.24, 0.38],
+        fog_density_scale: 1.10,
+        cloud_coverage: 0.28,
+        cloud_tint_rgb: [0.38, 0.30, 0.44],
+    },
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3235,5 +4618,389 @@ mod tests {
             .expect("extended night sample");
         let bl = s_night.building_lights.expect("BuildingLights at night");
         assert!(bl[0] > 0.1 && bl[1] > 0.1 && bl[2] > 0.1, "night building_lights={bl:?}");
+    }
+
+    fn vec3_len(v: [f32; 3]) -> f64 {
+        let x = f64::from(v[0]);
+        let y = f64::from(v[1]);
+        let z = f64::from(v[2]);
+        ow_core::num::sqrt_f64(x * x + y * y + z * z)
+    }
+
+    fn max_abs_diff3(a: [f32; 3], b: [f32; 3]) -> f32 {
+        (a[0] - b[0])
+            .abs()
+            .max((a[1] - b[1]).abs())
+            .max((a[2] - b[2]).abs())
+    }
+
+    #[test]
+    fn pandora_c1_wrap_around_continuity_across_midnight_and_periodic_curves() {
+        let presets = [
+            PandoraSkyPreset::ArcticGlacial,
+            PandoraSkyPreset::PandoranHighlands,
+            PandoraSkyPreset::Default,
+        ];
+        let elapsed = 123.45_f64;
+
+        for preset in presets {
+            // C0 continuity across 23.99h -> 0.00h -> 0.01h (zero jump in color, direction, or celestial state).
+            let a_before = evaluate_pandora_lighting(preset, 23.99);
+            let a_zero = evaluate_pandora_lighting(preset, 0.00);
+            let a_after = evaluate_pandora_lighting(preset, 0.01);
+            let c_before = CelestialSkyState::from_atmosphere(&a_before, elapsed);
+            let c_zero = CelestialSkyState::from_atmosphere(&a_zero, elapsed);
+            let c_after = CelestialSkyState::from_atmosphere(&a_after, elapsed);
+
+            assert!(
+                max_abs_diff3(a_before.sun_dir, a_zero.sun_dir) < 0.01,
+                "sun_dir jump before midnight for {preset:?}: {:?} vs {:?}",
+                a_before.sun_dir,
+                a_zero.sun_dir
+            );
+            assert!(
+                max_abs_diff3(a_zero.sun_dir, a_after.sun_dir) < 0.01,
+                "sun_dir jump after midnight for {preset:?}: {:?} vs {:?}",
+                a_zero.sun_dir,
+                a_after.sun_dir
+            );
+            assert!(max_abs_diff3(c_before.elpis_dir, c_zero.elpis_dir) < 0.01);
+            assert!(max_abs_diff3(c_zero.elpis_dir, c_after.elpis_dir) < 0.01);
+            assert!(max_abs_diff3(c_before.helios_dir, c_zero.helios_dir) < 0.005);
+            assert!(max_abs_diff3(c_zero.helios_dir, c_after.helios_dir) < 0.005);
+
+            for (label, v_pre, v_mid, v_post) in [
+                ("sun_color", a_before.sun_color, a_zero.sun_color, a_after.sun_color),
+                ("sky_upper", a_before.sky_upper_color, a_zero.sky_upper_color, a_after.sky_upper_color),
+                ("sky_lower", a_before.sky_lower_color, a_zero.sky_lower_color, a_after.sky_lower_color),
+                ("zenith", a_before.sky_zenith_tint, a_zero.sky_zenith_tint, a_after.sky_zenith_tint),
+                ("horizon", a_before.sky_horizon_tint, a_zero.sky_horizon_tint, a_after.sky_horizon_tint),
+                ("fog", a_before.fog_color_tint, a_zero.fog_color_tint, a_after.fog_color_tint),
+                ("cloud_tint", c_before.cloud_tint_rgb, c_zero.cloud_tint_rgb, c_after.cloud_tint_rgb),
+                ("elpis_rim", c_before.elpis_rim_tint, c_zero.elpis_rim_tint, c_after.elpis_rim_tint),
+            ] {
+                assert!(
+                    max_abs_diff3(v_pre, v_mid) < 0.015 && max_abs_diff3(v_mid, v_post) < 0.015,
+                    "{label} color jump across midnight for {preset:?}: pre={v_pre:?} mid={v_mid:?} post={v_post:?}"
+                );
+            }
+
+            // C1 slope continuity across 23.999h -> 0.000h -> 0.001h (left & right derivatives match).
+            let eps = 0.001_f32;
+            let p_l = evaluate_pandora_lighting(preset, 24.0 - eps);
+            let p_0 = evaluate_pandora_lighting(preset, 0.0);
+            let p_r = evaluate_pandora_lighting(preset, eps);
+            for ch in 0..3 {
+                let d_left = (p_0.sky_upper_color[ch] - p_l.sky_upper_color[ch]) / eps;
+                let d_right = (p_r.sky_upper_color[ch] - p_0.sky_upper_color[ch]) / eps;
+                assert!(
+                    (d_left - d_right).abs() < 0.05,
+                    "C1 slope mismatch on sky_upper_color[{ch}] for {preset:?}: left={d_left:?} right={d_right:?}"
+                );
+                let sd_left = (p_0.sun_dir[ch] - p_l.sun_dir[ch]) / eps;
+                let sd_right = (p_r.sun_dir[ch] - p_0.sun_dir[ch]) / eps;
+                assert!(
+                    (sd_left - sd_right).abs() < 0.05,
+                    "C1 slope mismatch on sun_dir[{ch}] for {preset:?}: left={sd_left:?} right={sd_right:?}"
+                );
+            }
+
+            // Effective directional light (sun -> Elpis moonlight fill) stays continuous across midnight.
+            let (ed_pre, ec_pre, eb_pre) =
+                c_before.effective_directional_light(a_before.sun_color, a_before.sun_brightness);
+            let (ed_0, ec_0, eb_0) =
+                c_zero.effective_directional_light(a_zero.sun_color, a_zero.sun_brightness);
+            let (ed_post, ec_post, eb_post) =
+                c_after.effective_directional_light(a_after.sun_color, a_after.sun_brightness);
+            assert!(max_abs_diff3(ed_pre, ed_0) < 0.01 && max_abs_diff3(ed_0, ed_post) < 0.01);
+            assert!(max_abs_diff3(ec_pre, ec_0) < 0.01 && max_abs_diff3(ec_0, ec_post) < 0.01);
+            assert!((eb_pre - eb_0).abs() < 0.01 && (eb_0 - eb_post).abs() < 0.01);
+        }
+
+        // Periodic C1 FloatCurve / ColorCurve / DayNightCycle::sample_smooth_at wrap continuity.
+        let cycle = DayNightCycle {
+            duration: 100.0,
+            sun_color: Some(ColorCurve {
+                points: vec![
+                    ColorKeyframe { time: 0.0, rgb: [1.0, 0.9, 0.8] },
+                    ColorKeyframe { time: 40.0, rgb: [0.3, 0.4, 0.8] },
+                    ColorKeyframe { time: 70.0, rgb: [0.1, 0.2, 0.5] },
+                    ColorKeyframe { time: 100.0, rgb: [1.0, 0.9, 0.8] },
+                ],
+            }),
+            sun_brightness: Some(FloatCurve {
+                points: vec![
+                    FloatKeyframe { time: 0.0, value: 4.0 },
+                    FloatKeyframe { time: 50.0, value: 1.0 },
+                    FloatKeyframe { time: 100.0, value: 4.0 },
+                ],
+            }),
+            sky_upper_color: None,
+            sky_upper_brightness: None,
+            sky_lower_color: None,
+            sky_lower_brightness: None,
+            fog_color: None,
+            fog_density: None,
+            fog_brightness: None,
+            fog_start: None,
+            fog_height: None,
+            sky_time_of_day: None,
+        };
+        let s_pre = cycle.sample_smooth_at(99.99);
+        let s_0 = cycle.sample_smooth_at(0.0);
+        let s_post = cycle.sample_smooth_at(0.01);
+        let b_pre = s_pre.sun_brightness.unwrap();
+        let b_0 = s_0.sun_brightness.unwrap();
+        let b_post = s_post.sun_brightness.unwrap();
+        assert!((b_pre - b_0).abs() < 1e-3 && (b_0 - b_post).abs() < 1e-3, "pre={b_pre:?} mid={b_0:?} post={b_post:?}");
+        assert!(max_abs_diff3(s_pre.sun_color.unwrap(), s_0.sun_color.unwrap()) < 1e-3);
+        assert!(max_abs_diff3(s_0.sun_color.unwrap(), s_post.sun_color.unwrap()) < 1e-3);
+        // Zero overshoot: monotonic PCHIP stays inside [1.0, 4.0] across every sample.
+        for step in 0..100 {
+            let b = cycle.sample_smooth_at(step as f32).sun_brightness.unwrap();
+            assert!((1.0 - 1e-5..=4.0 + 1e-5).contains(&b), "overshoot at step {step}: {b:?}");
+        }
+    }
+
+    #[test]
+    fn celestial_vectors_stay_unit_length_finite_across_24_hours_and_bad_inputs() {
+        let presets = [
+            PandoraSkyPreset::ArcticGlacial,
+            PandoraSkyPreset::PandoranHighlands,
+            PandoraSkyPreset::Default,
+        ];
+        for preset in presets {
+            for h_idx in 0..48 {
+                let hour = h_idx as f32 * 0.5;
+                let elapsed = f64::from(h_idx) * 37.25;
+                let atmo = evaluate_pandora_lighting(preset, hour);
+                let sky = CelestialSkyState::from_atmosphere(&atmo, elapsed);
+
+                // Every vector is finite and strictly unit-length.
+                for (name, v) in [
+                    ("sun_dir", sky.sun_dir),
+                    ("elpis_dir", sky.elpis_dir),
+                    ("helios_dir", sky.helios_dir),
+                ] {
+                    assert!(
+                        v.iter().all(|c| c.is_finite()),
+                        "{name} non-finite at hour={hour:?} preset={preset:?}: {v:?}"
+                    );
+                    let len = vec3_len(v);
+                    assert!(
+                        (len - 1.0).abs() < 1e-5,
+                        "{name} not unit length at hour={hour:?} preset={preset:?}: len={len:?} v={v:?}"
+                    );
+                }
+
+                // Effective blended directional light is also strictly unit-length and finite.
+                let (eff_dir, eff_col, eff_b) =
+                    sky.effective_directional_light(atmo.sun_color, atmo.sun_brightness);
+                assert!(eff_dir.iter().all(|c| c.is_finite()));
+                assert!((vec3_len(eff_dir) - 1.0).abs() < 1e-5, "eff_dir={eff_dir:?}");
+                assert!(eff_col.iter().all(|c| c.is_finite() && *c >= 0.0));
+                assert!(eff_b.is_finite() && eff_b >= 0.0);
+
+                // Helios hangs high in Pandoran sky with bounded pulsing eye and visibility.
+                assert!(sky.helios_dir[2] > 0.5, "helios_dir={:?}", sky.helios_dir);
+                assert!((0.25..=1.0).contains(&sky.helios_beacon_pulse));
+                assert!((0.0..=1.0).contains(&sky.helios_visibility));
+                assert!(sky.helios_beacon_color_rgb.iter().all(|c| c.is_finite() && *c >= 0.0));
+
+                // Elpis angular radius, phase, and rim tint remain finite and bounded.
+                assert!(sky.elpis_angular_radius_rad > 0.10 && sky.elpis_angular_radius_rad < 0.25);
+                assert!((0.0..=1.0).contains(&sky.elpis_phase_0_to_1));
+                assert!(sky.elpis_rim_tint.iter().all(|c| c.is_finite() && *c >= 0.0));
+                assert!((0.0..=1.0).contains(&sky.moonlight_weight));
+                assert!(sky.moonlight_brightness.is_finite() && sky.moonlight_brightness >= 0.0);
+                assert!((0.0..=1.0).contains(&sky.cloud_coverage));
+                assert!(sky.cloud_tint_rgb.iter().all(|c| c.is_finite() && *c >= 0.0));
+            }
+
+            // Helios visibility is strictly stronger at night/twilight than bright midday.
+            let sky_day = evaluate_celestial_sky(preset, 12.0, 10.0);
+            let sky_twilight = evaluate_celestial_sky(preset, 21.25, 10.0);
+            let sky_night = evaluate_celestial_sky(preset, 0.0, 10.0);
+            assert!(
+                sky_night.helios_visibility > sky_day.helios_visibility + 0.35,
+                "preset={preset:?} day={:?} night={:?}",
+                sky_day.helios_visibility,
+                sky_night.helios_visibility
+            );
+            assert!(sky_twilight.helios_visibility > sky_day.helios_visibility + 0.25);
+
+            // Sun is overhead at Midday with zero moonlight; Elpis is overhead at Midnight with strong moonlight.
+            assert!(sky_day.sun_dir[2] > 0.65 && sky_day.moonlight_weight == 0.0);
+            assert!(sky_night.sun_dir[2] < -0.65 && sky_night.elpis_dir[2] > 0.65);
+            assert!(sky_night.moonlight_weight > 0.95 && sky_night.moonlight_brightness > 0.4);
+        }
+
+        // Non-finite inputs degrade cleanly with finite unit vectors and zero NaN/Inf.
+        let bad = evaluate_celestial_sky(PandoraSkyPreset::Default, f32::NAN, f64::INFINITY);
+        assert!(bad.sun_dir.iter().all(|c| c.is_finite()));
+        assert!((vec3_len(bad.sun_dir) - 1.0).abs() < 1e-5);
+        assert!((vec3_len(bad.elpis_dir) - 1.0).abs() < 1e-5);
+        assert!((vec3_len(bad.helios_dir) - 1.0).abs() < 1e-5);
+        assert!(bad.cloud_uv_offset_primary.iter().all(|c| c.is_finite()));
+        assert!(bad.cloud_uv_offset_secondary.iter().all(|c| c.is_finite()));
+    }
+
+    #[test]
+    fn night_ambient_floor_and_warm_sunset_vs_cool_arctic_preset_differentiation() {
+        // Map-to-preset selection classifies Glacial/SouthernShelf as ArcticGlacial and Sanctuary as PandoranHighlands.
+        assert_eq!(PandoraSkyPreset::for_map("Glacial_P"), PandoraSkyPreset::ArcticGlacial);
+        assert_eq!(PandoraSkyPreset::for_map("SouthernShelf_P.upk"), PandoraSkyPreset::ArcticGlacial);
+        assert_eq!(PandoraSkyPreset::for_map("Sanctuary_P"), PandoraSkyPreset::PandoranHighlands);
+        assert_eq!(PandoraSkyPreset::sanctuary(), PandoraSkyPreset::PandoranHighlands);
+        assert_eq!(PandoraSkyPreset::for_map("SynthBadlands_P"), PandoraSkyPreset::Default);
+
+        // All 7 Pandoran periods are visited across the 24-hour clock.
+        assert_eq!(PandoraTimePeriod::from_hour(0.0), PandoraTimePeriod::Midnight);
+        assert_eq!(PandoraTimePeriod::from_hour(23.5), PandoraTimePeriod::Midnight);
+        assert_eq!(PandoraTimePeriod::from_hour(4.5), PandoraTimePeriod::PreDawn);
+        assert_eq!(PandoraTimePeriod::from_hour(6.5), PandoraTimePeriod::Sunrise);
+        assert_eq!(PandoraTimePeriod::from_hour(12.0), PandoraTimePeriod::Midday);
+        assert_eq!(PandoraTimePeriod::from_hour(17.0), PandoraTimePeriod::GoldenHour);
+        assert_eq!(PandoraTimePeriod::from_hour(19.0), PandoraTimePeriod::Sunset);
+        assert_eq!(PandoraTimePeriod::from_hour(21.25), PandoraTimePeriod::Twilight);
+
+        // Minimum night ambient floor across ALL 3 presets and ALL 24 hours: shadows stay readable, never 0.0.
+        for preset in [
+            PandoraSkyPreset::ArcticGlacial,
+            PandoraSkyPreset::PandoranHighlands,
+            PandoraSkyPreset::Default,
+        ] {
+            for h_idx in 0..48 {
+                let h = h_idx as f32 * 0.5;
+                let s = evaluate_pandora_lighting(preset, h);
+                assert!(
+                    s.sky_upper_brightness >= MIN_NIGHT_SKY_UPPER_BRIGHTNESS,
+                    "upper brightness dipped below floor at h={h:?} {preset:?}: {:?}",
+                    s.sky_upper_brightness
+                );
+                assert!(
+                    s.sky_lower_brightness >= MIN_NIGHT_SKY_LOWER_BRIGHTNESS,
+                    "lower brightness dipped below floor at h={h:?} {preset:?}: {:?}",
+                    s.sky_lower_brightness
+                );
+                for ch in 0..3 {
+                    assert!(
+                        s.sky_upper_color[ch] >= MIN_NIGHT_AMBIENT_COLOR_FLOOR,
+                        "upper color[{ch}] below floor at h={h:?} {preset:?}: {:?}",
+                        s.sky_upper_color
+                    );
+                    assert!(
+                        s.sky_lower_color[ch] >= MIN_NIGHT_AMBIENT_COLOR_FLOOR,
+                        "lower color[{ch}] below floor at h={h:?} {preset:?}: {:?}",
+                        s.sky_lower_color
+                    );
+                }
+            }
+        }
+
+        // Warm Sanctuary sunset vs crisp icy-blue Arctic sunset & twilight differentiation.
+        let sanctuary_sunset = evaluate_pandora_lighting_for_map("Sanctuary_P", 19.0);
+        let arctic_sunset = evaluate_pandora_lighting_for_map("Glacial_P", 19.0);
+        let arctic_twilight = evaluate_pandora_lighting_for_map("Glacial_P", 21.25);
+
+        // Sanctuary sunset is strongly warm amber/crimson (R >> B).
+        assert!(
+            sanctuary_sunset.sun_color[0] > sanctuary_sunset.sun_color[2] * 3.0,
+            "sanctuary sunset sun_color={:?}",
+            sanctuary_sunset.sun_color
+        );
+        assert!(
+            sanctuary_sunset.sky_horizon_tint[0] > sanctuary_sunset.sky_horizon_tint[2] * 3.0,
+            "sanctuary sunset horizon={:?}",
+            sanctuary_sunset.sky_horizon_tint
+        );
+        assert!(
+            sanctuary_sunset.fog_color_tint[0] > sanctuary_sunset.fog_color_tint[2] * 2.0,
+            "sanctuary sunset fog={:?}",
+            sanctuary_sunset.fog_color_tint
+        );
+
+        // Arctic Glacial sunset & twilight stay authentically cool icy-blue (B > R).
+        assert!(
+            arctic_sunset.sun_color[2] > arctic_sunset.sun_color[0],
+            "arctic sunset sun_color={:?}",
+            arctic_sunset.sun_color
+        );
+        assert!(
+            arctic_sunset.sky_horizon_tint[2] > arctic_sunset.sky_horizon_tint[0],
+            "arctic sunset horizon={:?}",
+            arctic_sunset.sky_horizon_tint
+        );
+        assert!(
+            arctic_twilight.sky_upper_color[2] > arctic_twilight.sky_upper_color[0] * 4.0,
+            "arctic twilight sky_upper={:?}",
+            arctic_twilight.sky_upper_color
+        );
+        assert!(
+            arctic_twilight.fog_color_tint[2] > arctic_twilight.fog_color_tint[0] * 3.0,
+            "arctic twilight fog={:?}",
+            arctic_twilight.fog_color_tint
+        );
+    }
+
+    #[test]
+    fn cloud_uv_parallax_drift_and_wrap_stability_over_huge_elapsed_times() {
+        let huge_t = 100_000.0_f64;
+        let dt = 0.016_f64; // one 60 Hz frame after >27 hours elapsed
+
+        for preset in [
+            PandoraSkyPreset::ArcticGlacial,
+            PandoraSkyPreset::PandoranHighlands,
+            PandoraSkyPreset::Default,
+        ] {
+            for t in [0.0, 1.0, 4_321.5, huge_t, huge_t + dt, 1_000_000.0, -50_000.0] {
+                let s = evaluate_celestial_sky(preset, 14.0, t);
+                for uv in [s.cloud_uv_offset_primary, s.cloud_uv_offset_secondary] {
+                    assert!(
+                        uv[0].is_finite() && uv[1].is_finite()
+                            && (0.0..1.0).contains(&uv[0])
+                            && (0.0..1.0).contains(&uv[1]),
+                        "cloud UV out of [0,1) for {preset:?} at t={t:?}: {uv:?}"
+                    );
+                }
+            }
+
+            // Primary and secondary parallax layers drift smoothly and distinctly even at 100_000.0 s.
+            let s0 = evaluate_celestial_sky(preset, 14.0, huge_t);
+            let s1 = evaluate_celestial_sky(preset, 14.0, huge_t + dt);
+            assert_ne!(
+                s0.cloud_uv_offset_primary, s0.cloud_uv_offset_secondary,
+                "primary and secondary cloud layers must have distinct parallax offsets"
+            );
+            let wrap_delta = |a: f32, b: f32| -> f32 {
+                let mut d = b - a;
+                if d > 0.5 {
+                    d -= 1.0;
+                } else if d < -0.5 {
+                    d += 1.0;
+                }
+                d.abs()
+            };
+            let dp0 = wrap_delta(s0.cloud_uv_offset_primary[0], s1.cloud_uv_offset_primary[0]);
+            let ds0 = wrap_delta(s0.cloud_uv_offset_secondary[0], s1.cloud_uv_offset_secondary[0]);
+            assert!(
+                dp0 > 1e-5 && dp0 < 1e-3 && ds0 > 1e-5 && ds0 < 1e-3,
+                "cloud UV drift glitched at huge elapsed time for {preset:?}: dp0={dp0:?} ds0={ds0:?}"
+            );
+            assert!(
+                dp0 > ds0,
+                "primary layer should drift faster than secondary parallax layer: dp0={dp0:?} ds0={ds0:?}"
+            );
+
+            // Helios beacon continues pulsing cleanly without precision freeze at 100_000.0 s.
+            let h_a = evaluate_celestial_sky(preset, 22.0, huge_t);
+            let h_b = evaluate_celestial_sky(preset, 22.0, huge_t + 0.9);
+            assert!(
+                (h_a.helios_beacon_pulse - h_b.helios_beacon_pulse).abs() > 0.05,
+                "Helios beacon froze at huge elapsed time: {:?} vs {:?}",
+                h_a.helios_beacon_pulse,
+                h_b.helios_beacon_pulse
+            );
+        }
     }
 }

@@ -9274,11 +9274,12 @@ impl Simulation for PlayWorld {
                 } else {
                     (None, None)
                 };
-                let veh_report = self.vehicles.step_all(
+                let veh_report = self.vehicles.step_all_with_collision(
                     veh_input,
                     ground_z,
                     ground_normal,
                     DEFAULT_STEP_SECONDS,
+                    Some(&self.world),
                 );
                 if let Some(v) = self.vehicles.active_vehicle() {
                     self.mover.location = v.position;
@@ -9291,11 +9292,12 @@ impl Simulation for PlayWorld {
                 held = false;
             } else {
                 if !self.vehicles.vehicles.is_empty() {
-                    let _ = self.vehicles.step_all(
+                    let _ = self.vehicles.step_all_with_collision(
                         VehicleControlInput::default(),
                         None,
                         None,
                         DEFAULT_STEP_SECONDS,
+                        Some(&self.world),
                     );
                 }
                 self.mover.tick(&self.world, &input, dt);
@@ -10506,7 +10508,9 @@ impl Simulation for PlayWorld {
             }
 
             if !self.loot.is_empty() {
-                let loot_updates = self.loot.step(DEFAULT_STEP_SECONDS);
+                let loot_updates = self
+                    .loot
+                    .step_with_collision(DEFAULT_STEP_SECONDS, Some(&self.world));
                 for u in loot_updates {
                     if let Some(slot) = frame_loot_updates.iter_mut().find(|prev| prev.key == u.key) {
                         *slot = u;
@@ -10784,7 +10788,8 @@ impl Simulation for PlayWorld {
         {
             let aim_yaw_rad = f64::from(self.mover.view.yaw) * std::f64::consts::TAU / 65536.0;
             let aim_pitch_rad = f64::from(self.mover.view.pitch) * std::f64::consts::TAU / 65536.0;
-            let (cam_pos, cam_yaw, cam_pitch) = veh.chase_camera_pose(aim_yaw_rad, aim_pitch_rad);
+            let (cam_pos, cam_yaw, cam_pitch) =
+                veh.compute_chase_camera_with_collision(aim_yaw_rad, aim_pitch_rad, Some(&self.world));
             let yaw_ru = (cam_yaw * 65536.0 / std::f64::consts::TAU).round() as i32;
             let pitch_ru = (cam_pitch * 65536.0 / std::f64::consts::TAU).round() as i32;
             view = ViewPose {

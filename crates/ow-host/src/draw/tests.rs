@@ -1506,3 +1506,549 @@ fn draw_plan_skips_disabled_daytime_aurora_and_keeps_nighttime_aurora() {
     assert_eq!(plan.stats.instances, 1, "enabled nighttime aurora must still draw");
     assert_eq!(plan.batches.len(), 1);
 }
+
+#[test]
+fn decal_quad_clip_to_aabb_clamps_overhang_with_exact_proportional_uvs_and_rejects_floating() {
+    let backing_wall = ([0.0, 0.0, -150.0], [300.0, 20.0, 150.0]);
+    let base = DecalProjection {
+        level: "Synth_P".into(),
+        material: crate::material::DMAT_GRAFITTO_BURRITO_PATH.into(),
+        texture: "Prop_Decals.GraffitoBurrito_Dif".into(),
+        hit_location: [100.0, 0.0, 0.0],
+        hit_normal: [0.0, -1.0, 0.0],
+        hit_tangent: [1.0, 0.0, 0.0],
+        hit_binormal: [0.0, 0.0, 1.0],
+        width: 600.0,
+        height: 300.0,
+        tile_x: 2.0,
+        tile_y: 2.0,
+        offset_x: 0.25,
+        offset_y: 0.5,
+        decal_rotation_deg: 0.0,
+    };
+
+    // Overhanging 600 uu decal centered at x = 100 (unclipped x in [-200, +400]) must clamp to [0, 300]
+    // with exact proportional UVs and zero stretching.
+    let clipped = clip_decal_quad_to_aabb(&base, backing_wall).expect("backed decal must clip");
+    assert_eq!(clipped.path, "OpenWillow.DecalQuad.ClippedAabb");
+    assert_eq!(clipped.vertices.len(), 4);
+    assert_eq!(clipped.indices.len(), 6);
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    for v in &clipped.vertices {
+        assert!(v.position.iter().all(|c| c.is_finite()));
+        assert!(v.uv.iter().all(|c| c.is_finite()));
+        assert!((v.position[1] - (-DECAL_SURFACE_BIAS_UU)).abs() < 1e-3, "pos={:?}", v.position);
+        assert!(v.position[0] >= -1e-2 && v.position[0] <= 300.0 + 1e-2, "x={:?}", v.position[0]);
+        assert!(v.position[2] >= -150.0 - 1e-2 && v.position[2] <= 150.0 + 1e-2, "z={:?}", v.position[2]);
+        min_x = min_x.min(v.position[0]);
+        max_x = max_x.max(v.position[0]);
+        // Exact proportional UV check: for -Y wall, screen-right (+U) is -X, screen-down (+V) is -Z.
+        let lx = (100.0 - v.position[0]) / 600.0;
+        let ly = -v.position[2] / 300.0;
+        let expected_u = 0.25 + (lx + 0.5) * 2.0;
+        let expected_v = 0.5 + (ly + 0.5) * 2.0;
+        assert!(
+            (v.uv[0] - expected_u).abs() < 1e-3 && (v.uv[1] - expected_v).abs() < 1e-3,
+            "UV mismatch at {:?}: got {:?}, expected [{:?}, {:?}]",
+            v.position,
+            v.uv,
+            expected_u,
+            expected_v
+        );
+    }
+    assert!((min_x - 0.0).abs() < 1e-2 && (max_x - 300.0).abs() < 1e-2);
+
+    // Verify CCW outward-facing winding when viewed from outside the -Y wall.
+    let view = frame::view_matrix([150.0, -500.0, 0.0], Rotator::new(0, 16384, 0)).unwrap();
+    for tri in clipped.indices.chunks_exact(3) {
+        let p = |i: u32| {
+            let v = &clipped.vertices[i as usize];
+            view.apply([v.position[0], v.position[1], v.position[2], 1.0])
+        };
+        let (a, b, c) = (p(tri[0]), p(tri[1]), p(tri[2]));
+        let cross2 = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+        assert!(cross2 > 0.0, "clipped AABB quad must be CCW front-facing, cross2={cross2:?}");
+    }
+
+    // Off-wall projector 60 uu in front along +HitNormal snaps onto the front wall face (y = -1.5).
+    let off_wall = DecalProjection {
+        hit_location: [100.0, -60.0, 0.0],
+        ..base.clone()
+    };
+    let snapped = clip_decal_quad_to_aabb(&off_wall, backing_wall).expect("off-wall within 128 uu snaps");
+    for v in &snapped.vertices {
+        assert!(
+            (v.position[1] - (-DECAL_SURFACE_BIAS_UU)).abs() < 1e-3,
+            "snapped decal must sit on front face y=-1.5, got {:?}",
+            v.position
+        );
+    }
+
+    // Floating mid-air decal 200 uu away along +HitNormal (outside 128 uu tolerance) is rejected.
+    let too_far = DecalProjection {
+        hit_location: [100.0, -200.0, 0.0],
+        ..base.clone()
+    };
+    assert!(clip_decal_quad_to_aabb(&too_far, backing_wall).is_none());
+
+    // Laterally disjoint decal (no overlap with backing wall) is rejected.
+    let disjoint = DecalProjection {
+        hit_location: [1200.0, 0.0, 0.0],
+        width: 200.0,
+        ..base.clone()
+    };
+    assert!(clip_decal_quad_to_aabb(&disjoint, backing_wall).is_none());
+
+    // Non-finite or inverted backing AABBs are rejected.
+    assert!(clip_decal_quad_to_aabb(&base, ([f32::NAN, 0.0, 0.0], [300.0, 20.0, 150.0])).is_none());
+    assert!(clip_decal_quad_to_aabb(&base, ([300.0, 0.0, 0.0], [0.0, 20.0, 150.0])).is_none());
+}
+
+#[test]
+fn decal_scene_projection_snaps_off_wall_projector_without_interior_bleed_and_skips_floating() {
+    let make_wall = |path: &str, y: f32, normal: [f32; 3]| MeshData {
+        path: path.into(),
+        vertices: vec![
+            Vertex { position: [400.0, y, 150.0], normal, uv: [0.0, 0.0], lightmap_uv: [0.0, 0.0] },
+            Vertex { position: [0.0, y, 150.0], normal, uv: [1.0, 0.0], lightmap_uv: [1.0, 0.0] },
+            Vertex { position: [0.0, y, -150.0], normal, uv: [1.0, 1.0], lightmap_uv: [1.0, 1.0] },
+            Vertex { position: [400.0, y, -150.0], normal, uv: [0.0, 1.0], lightmap_uv: [0.0, 1.0] },
+        ],
+        indices: vec![0, 3, 2, 0, 2, 1],
+        sections: vec![SectionRange { first_index: 0, index_count: 6 }],
+        lightmap_uvs: false,
+    };
+
+    // Exterior wall at y = 0 (bounds = None simulating dynamic-shared batch to verify it is not skipped),
+    // interior back wall at y = 80 facing -Y, and a separate back-facing wall at x in [800, 1200], y = 0 facing +Y.
+    let ext_wall = make_wall("Synth.ExtWall", 0.0, [0.0, -1.0, 0.0]);
+    let int_wall = make_wall("Synth.IntWall", 80.0, [0.0, -1.0, 0.0]);
+    let mut back_wall = make_wall("Synth.BackWall", 0.0, [0.0, 1.0, 0.0]);
+    for v in &mut back_wall.vertices {
+        v.position[0] += 800.0;
+    }
+
+    let wall_slot = MaterialSlot {
+        path: "Synth.WallMat".into(),
+        diffuse: Vec::new(),
+        constant: Some([0.5, 0.5, 0.5]),
+        blend: Blend::Opaque,
+        unlit: false,
+        clip: DEFAULT_CLIP,
+        sky: None,
+        normal_candidates: Vec::new(),
+        emissive_candidates: Vec::new(),
+        specular_candidates: Vec::new(),
+        diffuse_tint: [1.0; 3],
+        emissive_color: [0.0; 3],
+        specular_color: DEFAULT_DIELECTRIC_SPECULAR_COLOR,
+        specular_power: DEFAULT_SPECULAR_POWER,
+        snow_overlay: [0.0; 4],
+    };
+    let id = Instance::new(&Affine::IDENTITY);
+    let int_bounds = instances_world_bounds(int_wall.local_bounds(), std::slice::from_ref(&id));
+    let back_bounds = instances_world_bounds(back_wall.local_bounds(), std::slice::from_ref(&id));
+
+    let mut plan = DrawPlan {
+        meshes: vec![ext_wall, int_wall, back_wall],
+        slots: vec![wall_slot],
+        lightings: Vec::new(),
+        batches: vec![
+            Batch {
+                key: BatchKey { mesh: 0, section: 0, material: Some(0), lighting: None, two_sided: false, mirrored: false },
+                instances: vec![id],
+                bounds: None,
+            },
+            Batch {
+                key: BatchKey { mesh: 1, section: 0, material: Some(0), lighting: None, two_sided: false, mirrored: false },
+                instances: vec![id],
+                bounds: int_bounds,
+            },
+            Batch {
+                key: BatchKey { mesh: 2, section: 0, material: Some(0), lighting: None, two_sided: false, mirrored: false },
+                instances: vec![id],
+                bounds: back_bounds,
+            },
+        ],
+        dynamic_placements: DetMap::new(),
+        stats: PlanStats::default(),
+    };
+
+    let base_decal = DecalProjection {
+        level: "Synth_P".into(),
+        material: crate::material::DMAT_GRAFITTO_BURRITO_PATH.into(),
+        texture: "Prop_Decals.GraffitoBurrito_Dif".into(),
+        hit_location: [200.0, 0.0, 0.0],
+        hit_normal: [0.0, -1.0, 0.0],
+        hit_tangent: [1.0, 0.0, 0.0],
+        hit_binormal: [0.0, 0.0, 1.0],
+        width: 240.0,
+        height: 160.0,
+        tile_x: 1.0,
+        tile_y: 1.0,
+        offset_x: 0.0,
+        offset_y: 0.0,
+        decal_rotation_deg: 0.0,
+    };
+    // 1. Flush on exterior wall -> clips to y = -1.5, never bleeds to interior wall y = 80.
+    let flush = base_decal.clone();
+    // 2. UE3 projector 70 uu off exterior wall, overhanging corner x = 0 -> snaps to y = -1.5, clipped at x >= 0.
+    let off_wall_corner = DecalProjection {
+        hit_location: [60.0, -70.0, 0.0],
+        width: 300.0,
+        ..base_decal.clone()
+    };
+    // 3. Floating mid-air 220 uu off exterior wall -> skipped!
+    let floating = DecalProjection {
+        hit_location: [200.0, -220.0, 0.0],
+        ..base_decal.clone()
+    };
+    // 4. Only a back-facing one-sided wall at x=1000 -> skipped!
+    let back_facing_only = DecalProjection {
+        hit_location: [1000.0, 0.0, 0.0],
+        ..base_decal.clone()
+    };
+
+    let added = append_allowlisted_decal_quads(
+        &mut plan,
+        &[flush, off_wall_corner, floating, back_facing_only],
+        &[],
+    );
+    assert_eq!(added, 2, "flush and off-wall backed decals accepted; floating and back-facing skipped");
+    assert_eq!(plan.stats.decals_skipped_unbacked, 2);
+
+    let decal_meshes: Vec<&MeshData> = plan
+        .meshes
+        .iter()
+        .filter(|m| m.path == "OpenWillow.DecalQuad.Clipped")
+        .collect();
+    assert_eq!(decal_meshes.len(), 2);
+    for dm in &decal_meshes {
+        for v in &dm.vertices {
+            assert!(
+                (v.position[1] - (-DECAL_SURFACE_BIAS_UU)).abs() < 1e-3,
+                "every clipped decal vertex must lie on exterior wall y=-1.5 (no bleed to y=80, no float at y=-71.5), got {:?}",
+                v.position
+            );
+            assert!(
+                v.position[0] >= -1e-2 && v.position[0] <= 400.0 + 1e-2,
+                "decal must never overhang wall corner [0, 400], got {:?}",
+                v.position
+            );
+        }
+    }
+    // Second clipped decal (off_wall_corner: centered at x=60, width=300 => unclipped [-90..210], clipped [0..210]):
+    // u at x=210 (lx=-0.5) => 0.0, u at x=0 (lx=+0.2) => 0.7 (proportional, unstretched).
+    let corner_mesh = decal_meshes[1];
+    let min_x = corner_mesh.vertices.iter().map(|v| v.position[0]).fold(f32::INFINITY, f32::min);
+    let max_u = corner_mesh.vertices.iter().map(|v| v.uv[0]).fold(f32::NEG_INFINITY, f32::max);
+    assert!((min_x - 0.0).abs() < 1e-2, "clipped corner min_x={min_x:?}");
+    assert!((max_u - 0.7).abs() < 1e-3, "clipped corner max_u={max_u:?}");
+}
+
+#[test]
+fn spatial_clustering_leaves_small_compact_blended_and_dynamic_batches_untouched() {
+    let build_scene = |positions: &[[f32; 3]], dynamic_first: bool| -> (Scene, ExportKey) {
+        let mut s = Scene::empty("ClusterTest_P", SceneAssets::new("."));
+        s.meshes.insert("Meshes.Prop".into(), mesh(1));
+        s.materials.insert(
+            "Mats.Base".into(),
+            material(vec![texture("Tex.Base_Dif", Some("p_Diffuse"), 0)], Some(false)),
+        );
+        let first_key = ExportKey { level: 0, export: 1 };
+        for (i, &pos) in positions.iter().enumerate() {
+            let mut p = placement("Meshes.Prop", attached(pos, [1.0; 3]), false, Vec::new());
+            if dynamic_first && i == 0 {
+                p.owner_class = "Engine.InterpActor".into();
+            }
+            s.placements.insert(
+                ExportKey {
+                    level: 0,
+                    export: i32::try_from(i).unwrap() + 1,
+                },
+                p,
+            );
+        }
+        (s, first_key)
+    };
+
+    // 1. 7 instances spanning 24,000 uu (< 8 threshold) -> stays 1 batch untouched.
+    let wide_7: Vec<[f32; 3]> = (0..7).map(|i| [(i as f32) * 4000.0, 0.0, 0.0]).collect();
+    let (s7, _) = build_scene(&wide_7, false);
+    let p7 = DrawPlan::build(&s7);
+    assert_eq!(p7.batches.len(), 1);
+    assert_eq!(p7.batches[0].instances.len(), 7);
+    assert_eq!(p7.stats.spatial_split_batches, 0);
+
+    // 2. 16 instances packed inside [0..2000] (diagonal <= 4096 uu) -> stays 1 batch untouched.
+    let compact_16: Vec<[f32; 3]> = (0..16).map(|i| [(i as f32) * 120.0, 0.0, 0.0]).collect();
+    let (sc, _) = build_scene(&compact_16, false);
+    let pc = DrawPlan::build(&sc);
+    assert_eq!(pc.batches.len(), 1);
+    assert_eq!(pc.batches[0].instances.len(), 16);
+    assert_eq!(pc.stats.spatial_split_batches, 0);
+
+    // 3. 16 blended (Translucent) instances spanning 30,000 uu -> stays 1 batch untouched.
+    let wide_16: Vec<[f32; 3]> = (0..16).map(|i| [(i as f32) * 2000.0, 0.0, 0.0]).collect();
+    let (sb, _) = build_scene(&wide_16, false);
+    let mut lib = MaterialLibrary::default();
+    lib.materials.insert(
+        "Mats.Base".into(),
+        crate::material::MaterialInfo {
+            blend: Blend::Translucent,
+            two_sided: Some(false),
+            diffuse: DiffuseSource::Named,
+            ..crate::material::MaterialInfo::empty()
+        },
+    );
+    let pb = DrawPlan::build_with(&sb, Some(&lib));
+    assert_eq!(pb.batches.len(), 1);
+    assert_eq!(pb.batches[0].instances.len(), 16);
+    assert_eq!(pb.stats.spatial_split_batches, 0);
+
+    // 4. 16 opaque instances with 1 dynamic InterpActor -> stays 1 uncullable batch and dynamic ref stays valid.
+    let (sd, dyn_key) = build_scene(&wide_16, true);
+    let pd = DrawPlan::build(&sd);
+    assert_eq!(pd.batches.len(), 1);
+    assert_eq!(pd.batches[0].bounds, None);
+    assert_eq!(pd.stats.spatial_split_batches, 0);
+    let refs = &pd.dynamic_placements[&dyn_key];
+    assert_eq!(refs.len(), 1);
+    assert_eq!(refs[0].batch, 0);
+    assert_eq!(refs[0].instance, 0);
+}
+
+#[test]
+fn spatial_clustering_splits_map_wide_opaque_and_masked_batches_deterministically_with_tight_aabbs() {
+    use crate::lightmap::{ComponentLight, LightMap, SceneLighting, ShadowMap};
+
+    let mut s = Scene::empty("WideWorld_P", SceneAssets::new("."));
+    s.meshes.insert("Meshes.Rock".into(), mesh(1));
+    s.meshes.insert("Meshes.Fence".into(), mesh(1));
+    s.materials.insert(
+        "Mats.Base".into(),
+        material(vec![texture("Tex.Rock_Dif", Some("p_Diffuse"), 0)], Some(false)),
+    );
+    s.materials.insert(
+        "Mats.Fence".into(),
+        material(vec![texture("Tex.Fence_Dif", Some("p_Diffuse"), 0)], Some(true)),
+    );
+
+    let mut lib = MaterialLibrary::default();
+    lib.materials.insert(
+        "Mats.Base".into(),
+        crate::material::MaterialInfo {
+            blend: Blend::Opaque,
+            two_sided: Some(false),
+            diffuse: DiffuseSource::Named,
+            ..crate::material::MaterialInfo::empty()
+        },
+    );
+    lib.materials.insert(
+        "Mats.Fence".into(),
+        crate::material::MaterialInfo {
+            blend: Blend::Masked,
+            two_sided: Some(true),
+            diffuse: DiffuseSource::Named,
+            ..crate::material::MaterialInfo::empty()
+        },
+    );
+
+    let mut lighting = SceneLighting::default();
+    lighting.uv_sets.insert("Meshes.Rock".into(), 0);
+
+    // 24 opaque rocks interleaved across 3 distant map clusters well inside cells 0, 3, and 6
+    // (x ~ 500, x ~ 12_500, x ~ 25_000), each with distinct texture lightmap & shadow rects to
+    // verify per-instance metadata preservation.
+    let mut expected_rocks: Vec<(Mat4, [f32; 4], [f32; 4])> = Vec::new();
+    let cluster_bases = [500.0f32, 12_500.0, 25_000.0];
+    for i in 0..24usize {
+        let cluster = i % 3;
+        let local_idx = i / 3;
+        let pos = [cluster_bases[cluster] + (local_idx as f32) * 50.0, 100.0, 25.0];
+        let p = placement("Meshes.Rock", attached(pos, [1.0; 3]), false, Vec::new());
+        let world = world_affine(&p.pose).unwrap().to_engine();
+        let lm_rect = [0.25, 0.25, (i as f32) * 0.01, 0.125];
+        let sh_rect = [0.5, 0.5, 0.0, (i as f32) * 0.02];
+        expected_rocks.push((world, lm_rect, sh_rect));
+
+        let key = ExportKey { level: 0, export: i32::try_from(i).unwrap() + 1 };
+        s.placements.insert(key, p);
+        lighting.components.insert(
+            key,
+            ComponentLight {
+                light_map: Some(LightMap::Texture {
+                    textures: [Some("lightmap:WideWorld_P.Env".into()), None, None],
+                    scales: [[1.0; 3], [1.0; 3], [0.0; 3]],
+                    uv_scale: [lm_rect[0], lm_rect[1]],
+                    uv_bias: [lm_rect[2], lm_rect[3]],
+                }),
+                shadow: Some(ShadowMap {
+                    texture: "lightmap:WideWorld_P.Shadow".into(),
+                    uv_scale: [sh_rect[0], sh_rect[1]],
+                    uv_bias: [sh_rect[2], sh_rect[3]],
+                    shadow_factor: true,
+                }),
+                override_colors: None,
+            },
+        );
+    }
+
+    // 16 masked fences split across 2 distant regions (y ~ 500 and y ~ 16_500).
+    for i in 0..16usize {
+        let y_base = if i % 2 == 0 { 500.0 } else { 16_500.0 };
+        let pos = [0.0, y_base + ((i / 2) as f32) * 40.0, 0.0];
+        let p = placement(
+            "Meshes.Fence",
+            attached(pos, [1.0; 3]),
+            false,
+            vec![Some("Mats.Fence".into())],
+        );
+        s.placements.insert(
+            ExportKey { level: 1, export: i32::try_from(i).unwrap() + 1 },
+            p,
+        );
+    }
+
+    let plan_a = DrawPlan::build_lit(&s, Some(&lib), Some(&lighting));
+    let plan_b = DrawPlan::build_lit(&s, Some(&lib), Some(&lighting));
+    assert_eq!(plan_a, plan_b, "spatial clustering must be 100% deterministic across runs");
+    assert_eq!(plan_a.stats.spatial_split_batches, 2);
+    assert_eq!(plan_a.stats.instances, 40);
+
+    let rock_mesh_id = plan_a
+        .meshes
+        .iter()
+        .position(|m| m.path == "Meshes.Rock")
+        .unwrap() as u32;
+    let rock_local = plan_a.meshes[rock_mesh_id as usize].local_bounds();
+    let rock_batches: Vec<&Batch> = plan_a
+        .batches
+        .iter()
+        .filter(|b| b.key.mesh == rock_mesh_id)
+        .collect();
+    assert_eq!(rock_batches.len(), 3, "24 rocks across 3 distant zones must split into 3 sub-batches");
+
+    let mut collected_rocks: Vec<(Mat4, [f32; 4], [f32; 4])> = Vec::new();
+    let mut prev_min_x = f32::NEG_INFINITY;
+    for rb in &rock_batches {
+        assert_eq!(rb.instances.len(), 8);
+        let bounds = rb.bounds.expect("sub-batch must carry tight world bounds");
+        assert_eq!(
+            Some(bounds),
+            instances_world_bounds(rock_local, &rb.instances),
+            "sub-batch bounds must match exact recomputed world AABB"
+        );
+        let diag = aabb_diagonal_f64(bounds);
+        assert!(
+            diag < 1_000.0,
+            "sub-batch diagonal must shrink drastically from >24000 uu, got {diag:?}"
+        );
+        assert!(
+            bounds.0[0] > prev_min_x,
+            "sub-batches must be emitted in deterministic ascending spatial cell order"
+        );
+        prev_min_x = bounds.0[0];
+        for inst in &rb.instances {
+            collected_rocks.push((inst.world, inst.light.lightmap_rect, inst.light.shadow_rect));
+        }
+    }
+    assert_eq!(collected_rocks.len(), expected_rocks.len());
+    for expected in &expected_rocks {
+        assert!(
+            collected_rocks.contains(expected),
+            "exact instance transform and baked lightmap/shadow metadata must be preserved"
+        );
+    }
+
+    // Masked fences must also split cleanly into 2 tight sub-batches.
+    let fence_mesh_id = plan_a
+        .meshes
+        .iter()
+        .position(|m| m.path == "Meshes.Fence")
+        .unwrap() as u32;
+    let fence_batches: Vec<&Batch> = plan_a
+        .batches
+        .iter()
+        .filter(|b| b.key.mesh == fence_mesh_id)
+        .collect();
+    assert_eq!(fence_batches.len(), 2);
+    assert_eq!(fence_batches[0].instances.len(), 8);
+    assert_eq!(fence_batches[1].instances.len(), 8);
+    for fb in &fence_batches {
+        assert!(aabb_diagonal_f64(fb.bounds.unwrap()) < 1_000.0);
+    }
+
+    // Render-state sort order must remain monotonically non-decreasing across all batches.
+    for pair in plan_a.batches.windows(2) {
+        let rank = |b: &Batch| {
+            let blend_rank = b
+                .key
+                .material
+                .and_then(|m| plan_a.slots.get(m as usize))
+                .map_or(0usize, |slot| blend_index(slot.blend));
+            (
+                b.key.two_sided,
+                b.key.mirrored,
+                blend_rank,
+                b.key.material,
+                b.key.lighting,
+                b.key.mesh,
+                b.key.section,
+            )
+        };
+        assert!(rank(&pair[0]) <= rank(&pair[1]));
+    }
+}
+
+#[test]
+fn spatial_clustering_coalesces_adjacent_orphans_and_caps_sparse_batch_splits() {
+    let local = ([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
+    let key = BatchKey {
+        mesh: 0,
+        section: 0,
+        material: Some(0),
+        lighting: None,
+        two_sided: false,
+        mirrored: false,
+    };
+    let inst_at = |x: f32| {
+        let aff = frame::Placement::new([x, 0.0, 0.0], Rotator::default(), 1.0, [1.0; 3])
+            .affine()
+            .unwrap();
+        Instance::new(&aff)
+    };
+
+    // 1. Orphan coalescing: 7 instances in cell 0 (x=100..700), 1 singleton in adjacent cell 1 (x=4200),
+    //    and 1 truly isolated instance in distant cell 3 (x=16000) -> adjacent singleton coalesces into
+    //    cell 0 (8 instances) while distant cell 3 stays separated (1 instance).
+    let mut mixed: Vec<Instance> = (0..7).map(|i| inst_at(100.0 + (i as f32) * 80.0)).collect();
+    mixed.push(inst_at(4_200.0));
+    mixed.push(inst_at(16_000.0));
+    let full = instances_world_bounds(Some(local), &mixed).unwrap();
+    let split = split_wide_opaque_batch(key, mixed.clone(), local, full);
+    assert_eq!(split.len(), 2, "adjacent orphan coalesces; distant isolated instance stays separate");
+    assert_eq!(split[0].instances.len(), 8);
+    assert_eq!(split[1].instances.len(), 1);
+    assert!(aabb_diagonal_f64(split[0].bounds.unwrap()) < 4_500.0);
+    assert!(aabb_diagonal_f64(split[1].bounds.unwrap()) < 50.0);
+
+    // 2. Sparse worst-case: 40 instances spaced 5000 uu apart (every instance in its own 4096 cell)
+    //    must step cell size up to stay within SPATIAL_CLUSTER_MAX_SUB_BATCHES while shrinking AABBs.
+    let sparse: Vec<Instance> = (0..40).map(|i| inst_at((i as f32) * 5_000.0)).collect();
+    let full_sparse = instances_world_bounds(Some(local), &sparse).unwrap();
+    let full_diag = aabb_diagonal_f64(full_sparse);
+    let split_sparse = split_wide_opaque_batch(key, sparse.clone(), local, full_sparse);
+    assert!(split_sparse.len() >= 2 && split_sparse.len() <= SPATIAL_CLUSTER_MAX_SUB_BATCHES);
+    let total_insts: usize = split_sparse.iter().map(|b| b.instances.len()).sum();
+    assert_eq!(total_insts, 40, "exact instance count preserved");
+    let max_sub_diag = split_sparse
+        .iter()
+        .map(|b| aabb_diagonal_f64(b.bounds.unwrap()))
+        .fold(0.0f64, f64::max);
+    assert!(
+        max_sub_diag < full_diag * 0.25,
+        "capped sparse clustering must still cut max diagonal >4x: full={full_diag:?}, max_sub={max_sub_diag:?}"
+    );
+}

@@ -7908,8 +7908,15 @@ fn phase_bc_live_wire_catch_a_ride_deploy_enter_drive_turret_exit_and_sanctuary_
         }],
         0xCAFE_BABE,
     );
+    // Open driving floor (default `world()` puts a solid wall at x=900 right through the
+    // Catch-A-Ride spawn pad's front bumper, which real hull collision now rightly stops).
+    let open_floor = CollisionWorld::new(vec![cuboid(
+        [-5000.0, -5000.0, -100.0],
+        [5000.0, 5000.0, 0.0],
+        0,
+    )]);
     let mut ice = PlayWorld::new(
-        world(),
+        open_floor,
         station_mover,
         None,
         Rc::new(RefCell::new(PlayStats::default())),

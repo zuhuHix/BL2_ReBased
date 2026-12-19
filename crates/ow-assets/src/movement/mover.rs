@@ -44,8 +44,19 @@ pub const CROUCH_BASE_EYE_HEIGHT: f64 = 40.0;
 /// UNVERIFIED in the running game).
 pub const EYE_HEIGHT_EASE_RATE: f64 = 10.0;
 /// Safe landing speed threshold, uu/s (`CharClass_Siren.MaxFallSpeed = 1500`, `NATIVE_PLAYER_MOVEMENT.md`
-/// sections 1, 14; UNVERIFIED in the running game).
+/// sections 1, 14; UNVERIFIED in the running game). Note: Borderlands 2 players take zero fall damage
+/// (verified BL2 design rule); see [`LANDING_IMPACT_MIN_SPEED_UU_S`] for camera dip / SFX telemetry.
 pub const MAX_FALL_SPEED_UU_S: f32 = 1500.0;
+/// Minimum pre-landing downward speed (uu/s) that populates [`TickEvents::landing_impact_speed_uu_s`] and
+/// [`Mover::landing_impact_speed_uu_s`] for camera landing dip and heavy footstep thud SFX.
+/// Borderlands 2 has zero fall damage (verified BL2 design rule); threshold `120.0 uu/s` is `UNVERIFIED` host tuning.
+pub const LANDING_IMPACT_MIN_SPEED_UU_S: f32 = 120.0;
+/// Minimum surface normal Z treated as a non-walkable steep slope (`0.05 < n.z < walkable_floor_z`) for
+/// downhill gravity sliding rather than a vertical wall or ceiling (host tuning, `UNVERIFIED`).
+pub const STEEP_SLOPE_MIN_NORMAL_Z: f64 = 0.05;
+/// Small vertical probe radius and half-height (uu) keeping [`Mover::smoothed_eye`] safely clear of
+/// low ceilings and floors (host safety margin, `UNVERIFIED`).
+pub const EYE_CLEARANCE_MARGIN_UU: f64 = 4.0;
 /// Default camera walk-bob amplitude (`Default__WillowPawn.Bob = 0.005`, `NATIVE_PLAYER_MOVEMENT.md` sections 1, 15;
 /// UNVERIFIED in the running game).
 pub const WALK_BOB_AMPLITUDE: f32 = 0.005;
@@ -179,6 +190,10 @@ impl MoveInput {
 pub struct TickEvents {
     /// The pawn landed this tick, at this Z velocity (negative: down).
     pub landed: Option<f64>,
+    /// Pre-landing downward impact speed in uu/s (`(-prev_vel_z).max(0.0)` when `> LANDING_IMPACT_MIN_SPEED_UU_S`
+    /// on the exact airborne-to-grounded transition, else `0.0`) for camera landing dip and footstep thud SFX.
+    /// Zero health damage is applied (verified BL2 zero-fall-damage rule; threshold `120.0 uu/s` is `UNVERIFIED`).
+    pub landing_impact_speed_uu_s: f32,
     /// The pawn left the ground this tick (a jump or a ledge).
     pub left_ground: bool,
     /// A walking step went up (uu climbed by step-ups this tick).
@@ -200,6 +215,11 @@ pub struct Mover {
     pub view: Rotator,
     /// The floor's normal while walking.
     pub floor_normal: V3,
+    /// Pre-landing downward impact speed in uu/s recorded on the exact airborne-to-grounded landing tick when
+    /// `(-prev_vel_z) > LANDING_IMPACT_MIN_SPEED_UU_S`, reset to `0.0` at the start of every step. Drives
+    /// camera landing dip and heavy footstep thud SFX with zero fall damage (verified BL2 design rule;
+    /// threshold `120.0 uu/s` is `UNVERIFIED`).
+    pub landing_impact_speed_uu_s: f32,
     /// Whether the pawn is currently crouched (`21 x 50` cylinder, `0.5x` speed, `40 uu` base eye height).
     crouched: bool,
     /// Whether crouch is currently requested (held or toggled on).
@@ -209,6 +229,9 @@ pub struct Mover {
     /// Previous grounded centre Z (`OldLocationZ`) for stair eye-height smoothing (`NATIVE_PLAYER_MOVEMENT.md`
     /// section 15).
     old_location_z: Option<f64>,
+    /// Active non-walkable steep-slope surface normal (`STEEP_SLOPE_MIN_NORMAL_Z < n.z < walkable_floor_z`)
+    /// contacted while falling, for downhill gravity projection without uphill climb or jitter-sticking (`UNVERIFIED`).
+    steep_slope_normal: Option<V3>,
 }
 
 /// How many moves one walking or falling move may be split into (hits handled), before the rest is dropped.
@@ -227,11 +250,30 @@ impl Mover {
             physics: Physics::Falling,
             view,
             floor_normal: [0.0, 0.0, 1.0],
+            landing_impact_speed_uu_s: 0.0,
             crouched: false,
             crouch_requested: false,
             eye_height: params.base_eye_height,
             old_location_z: None,
+            steep_slope_normal: None,
         }
+    }
+
+    /// Pre-landing downward impact speed in uu/s from the most recent step (`> LANDING_IMPACT_MIN_SPEED_UU_S`
+    /// only on the exact airborne-to-grounded transition tick, else `0.0`). Zero fall damage is applied.
+    pub fn landing_impact_speed_uu_s(&self) -> f32 {
+        self.landing_impact_speed_uu_s
+    }
+
+    /// True while the pawn is airborne and sliding down a non-walkable steep slope
+    /// (`STEEP_SLOPE_MIN_NORMAL_Z < n.z < walkable_floor_z`; `UNVERIFIED`).
+    pub fn is_sliding_steep_slope(&self) -> bool {
+        self.physics == Physics::Falling && self.steep_slope_normal.is_some()
+    }
+
+    /// The active non-walkable steep-slope normal while sliding downhill, if any (`UNVERIFIED`).
+    pub fn steep_slope_normal(&self) -> Option<V3> {
+        (self.physics == Physics::Falling).then_some(self.steep_slope_normal).flatten()
     }
 
     /// True while the pawn is crouched (`21 x 50` cylinder, `CROUCHED_PCT` ground speed, `CROUCH_BASE_EYE_HEIGHT`).
@@ -282,14 +324,32 @@ impl Mover {
         self.old_location_z = None;
     }
 
-    /// True if the standing collision cylinder (`42 x 80` for Maya) fits with the pawn's feet kept in place
-    /// (`NATIVE_PLAYER_MOVEMENT.md` section 12; UNVERIFIED in the running game).
+    /// True if the standing collision shape (`42 x 80` cylinder for Maya) fits with the pawn's feet kept in place,
+    /// sweeping upward against `world` so low ceilings and overhead pipes block uncrouching cleanly
+    /// (`NATIVE_PLAYER_MOVEMENT.md` section 12; upward sweep safety check is `UNVERIFIED` in the running game).
     pub fn has_stand_clearance(&self, world: &CollisionWorld) -> bool {
         if !self.crouched {
             return true;
         }
         let delta_h = (self.params.shape.half_height() - CROUCH_HEIGHT).max(0.0);
         let stand_centre = add(self.location, [0.0, 0.0, delta_h]);
+        if delta_h > 0.0 {
+            let head_sweep_shape = match self.params.shape {
+                Shape::Cylinder { radius, .. } => Shape::Cylinder {
+                    radius,
+                    half_height: CROUCH_HEIGHT,
+                },
+                Shape::Capsule { radius, .. } => Shape::Capsule {
+                    radius,
+                    half_height: CROUCH_HEIGHT,
+                },
+            };
+            let sweep_end = add(self.location, [0.0, 0.0, 2.0 * delta_h]);
+            let up = world.trace(&head_sweep_shape, self.location, sweep_end);
+            if up.start_solid || up.blocked() {
+                return false;
+            }
+        }
         !world.trace(&self.params.shape, stand_centre, stand_centre).start_solid
     }
 
@@ -325,9 +385,10 @@ impl Mover {
     }
 
     /// Section 15: shifts `EyeHeight` by `-delta_z` across grounded vertical changes (`OldLocationZ` stair
-    /// smoothing), eases linearly toward `BaseEyeHeight` at `min(1, dt * 10)`, and clamps to
-    /// `[-0.5 * half_height, half_height + MaxStepHeight]` (UNVERIFIED in the running game).
-    fn update_eye_height(&mut self, dt: f64) {
+    /// smoothing), eases linearly toward `BaseEyeHeight` at `min(1, dt * 10)`, clamps to
+    /// `[-0.5 * half_height, half_height + MaxStepHeight]`, and probes `world` vertically so the smoothed
+    /// eye never clips through a low ceiling or floor (`UNVERIFIED` in the running game).
+    fn update_eye_height(&mut self, world: &CollisionWorld, dt: f64) {
         let target = self.base_eye_height();
         if self.physics == Physics::Walking {
             if let Some(prev_z) = self.old_location_z {
@@ -344,6 +405,32 @@ impl Mover {
         let min_eye = -0.5 * half_h;
         let max_eye = half_h + self.params.max_step_height;
         self.eye_height = self.eye_height.clamp(min_eye, max_eye);
+
+        // World-geometry ceiling/floor clearance clamp so crouch-under-pipe or stair transitions never
+        // push the smoothed camera eye into a solid brush (`UNVERIFIED` host safety margin).
+        let eye_probe = Shape::Cylinder {
+            radius: EYE_CLEARANCE_MARGIN_UU,
+            half_height: EYE_CLEARANCE_MARGIN_UU,
+        };
+        if self.eye_height > 0.0 {
+            let hit = world.trace(
+                &eye_probe,
+                self.location,
+                add(self.location, [0.0, 0.0, self.eye_height]),
+            );
+            if hit.blocked() && !hit.start_solid {
+                self.eye_height = self.eye_height.min(hit.end[2] - self.location[2]);
+            }
+        } else if self.eye_height < 0.0 {
+            let hit = world.trace(
+                &eye_probe,
+                self.location,
+                add(self.location, [0.0, 0.0, self.eye_height]),
+            );
+            if hit.blocked() && !hit.start_solid {
+                self.eye_height = self.eye_height.max(hit.end[2] - self.location[2]);
+            }
+        }
     }
 
     /// Lifts a pawn that starts inside a brush to the first free height up to [`SPAWN_LIFT`] uu above, in 1 uu steps,
@@ -384,6 +471,7 @@ impl Mover {
         dt: f64,
     ) -> TickEvents {
         if !(dt > 0.0 && dt.is_finite()) {
+            self.landing_impact_speed_uu_s = 0.0;
             return TickEvents::default();
         }
         let was_crouched = self.crouched;
@@ -407,6 +495,7 @@ impl Mover {
     /// Advances by `dt` seconds.
     pub fn tick(&mut self, world: &CollisionWorld, input: &MoveInput, dt: f64) -> TickEvents {
         let mut events = TickEvents::default();
+        self.landing_impact_speed_uu_s = 0.0;
         if !(dt > 0.0 && dt.is_finite()) {
             return events;
         }
@@ -423,14 +512,21 @@ impl Mover {
                 // Section 13: walking, Z velocity becomes JumpZ and physics falling.
                 self.velocity[2] = self.params.jump_z;
                 self.physics = Physics::Falling;
+                self.steep_slope_normal = None;
                 events.left_ground = true;
             }
+        } else if self.crouched && !self.crouch_requested && self.has_stand_clearance(world) {
+            // Stand up automatically once overhead clearance returns after crouch was released.
+            self.exit_crouch();
         }
         match self.physics {
-            Physics::Walking => self.walk(world, accel, dt, &mut events),
+            Physics::Walking => {
+                self.steep_slope_normal = None;
+                self.walk(world, accel, dt, &mut events);
+            }
             Physics::Falling => self.fall(world, accel, dt, &mut events),
         }
-        self.update_eye_height(dt);
+        self.update_eye_height(world, dt);
         events
     }
 
@@ -659,9 +755,15 @@ impl Mover {
             self.location = down.end;
             self.floor_normal = down.normal;
             self.velocity[2] = 0.0;
+            self.steep_slope_normal = None;
         } else {
             self.physics = Physics::Falling;
             self.velocity[2] = 0.0;
+            self.steep_slope_normal = (down.blocked()
+                && !down.start_solid
+                && down.fraction * probe <= 4.0 * SKIN
+                && is_steep_slope(down.normal, p.walkable_floor_z))
+            .then_some(down.normal);
             events.left_ground = true;
         }
     }
@@ -669,29 +771,69 @@ impl Mover {
     /// Section 7: the falling step. Steps 1 and 2 (the air-control limit with its start kick, and the low-air-control
     /// speed cap) are worked out once per tick, from the frame's `dt` and the horizontal speed at the tick's start, as
     /// the record orders them before the sub-steps of step 3.
+    ///
+    /// When contacting a non-walkable steep slope (`STEEP_SLOPE_MIN_NORMAL_Z < n.z < walkable_floor_z`), uphill
+    /// air-control acceleration is stripped and gravity is projected smoothly along the downhill slope tangent
+    /// `down - n * dot(down, n)` so the pawn slides downhill without jitter-sticking or climbing steep cliffs
+    /// (`UNVERIFIED` host tuning).
     fn fall(&mut self, world: &CollisionWorld, accel: V3, dt: f64, events: &mut TickEvents) {
         let p = self.params;
-        let mut a = horizontal(accel);
+        let mut a_horiz = horizontal(accel);
         let old_h = length(horizontal(self.velocity));
         if p.limit_fall_accel {
             let mut limit = p.accel_rate * p.air_control;
             if old_h < p.air_kick_speed && p.air_control > 0.0 {
                 limit += (p.air_kick_speed - old_h) / dt;
             }
-            let m = length(a);
+            let m = length(a_horiz);
             if m > limit {
-                a = scale(a, limit / m);
+                a_horiz = scale(a_horiz, limit / m);
             }
         }
-        a[2] += p.gravity_z;
         let cap_horizontal = p.air_control <= 0.05 && old_h >= p.ground_speed;
+        let shape = self.active_shape();
         let mut remaining = dt;
         let mut steps = 0u32;
         while remaining > 0.0 && steps < p.max_fall_substeps {
             steps = steps.saturating_add(1);
             let sub_dt = remaining.min(p.fall_substep);
             remaining -= sub_dt;
-            self.velocity = add(scale(self.velocity, 1.0 - p.fluid_friction * sub_dt), scale(a, sub_dt));
+
+            // Confirm live contact with any previously hit steep slope (handles curved slopes and drop-offs).
+            if let Some(prev_n) = self.steep_slope_normal {
+                let probe = world.trace(&shape, self.location, sub(self.location, scale(prev_n, 4.0 * SKIN)));
+                if probe.blocked() && !probe.start_solid && is_steep_slope(probe.normal, p.walkable_floor_z) {
+                    self.steep_slope_normal = Some(probe.normal);
+                } else {
+                    self.steep_slope_normal = None;
+                }
+            }
+
+            let mut sub_a = a_horiz;
+            if let Some(slope_n) = self.steep_slope_normal {
+                // Suppress uphill horizontal air-control/air-kick acceleration pushing into the steep slope.
+                if let Some(h_n) = normalize(horizontal(slope_n)) {
+                    let into_h = dot(sub_a, h_n);
+                    if into_h < 0.0 {
+                        sub_a = sub(sub_a, scale(h_n, into_h));
+                    }
+                }
+                // When resting or sliding along the steep slope (not separating away from it), project
+                // gravity smoothly along the downhill tangent `down - n * dot(down, n)`.
+                if dot(self.velocity, slope_n) <= 1e-3 && p.gravity_z < 0.0 {
+                    let slide_dir = steep_slope_slide_dir(slope_n);
+                    sub_a = add(sub_a, scale(slide_dir, -p.gravity_z));
+                } else {
+                    sub_a[2] += p.gravity_z;
+                }
+            } else {
+                sub_a[2] += p.gravity_z;
+            }
+
+            self.velocity = add(scale(self.velocity, 1.0 - p.fluid_friction * sub_dt), scale(sub_a, sub_dt));
+            if let Some(slope_n) = self.steep_slope_normal {
+                self.velocity = project_steep_slope_vector(self.velocity, slope_n);
+            }
             // Section 7.2: at low air control, horizontal speed already at GroundSpeed may not grow.
             if cap_horizontal {
                 let h = horizontal(self.velocity);
@@ -729,26 +871,81 @@ impl Mover {
             }
             if hit.normal[2] >= p.walkable_floor_z {
                 // Section 7.5: a walkable surface lands the pawn.
-                events.landed = Some(self.velocity[2]);
+                // Borderlands 2 has zero fall damage (verified design rule); record pre-landing downward
+                // impact speed above `LANDING_IMPACT_MIN_SPEED_UU_S` for camera dip + footstep thud SFX only.
+                let prev_vel_z = self.velocity[2];
+                events.landed = Some(prev_vel_z);
+                if prev_vel_z.is_finite() {
+                    let impact_speed = ((-prev_vel_z).max(0.0)) as f32;
+                    if impact_speed > LANDING_IMPACT_MIN_SPEED_UU_S {
+                        events.landing_impact_speed_uu_s = impact_speed;
+                        self.landing_impact_speed_uu_s = impact_speed;
+                    }
+                }
                 self.physics = Physics::Walking;
                 self.floor_normal = hit.normal;
+                self.steep_slope_normal = None;
                 self.velocity[2] = 0.0;
                 return true;
             }
-            // Otherwise it slides along the surface and goes on.
             let n = hit.normal;
-            remaining = along_plane(scale(remaining, 1.0 - hit.fraction), n);
-            let into = dot(self.velocity, n);
-            if into < 0.0 {
-                self.velocity = sub(self.velocity, scale(n, into));
+            let left = scale(remaining, 1.0 - hit.fraction);
+            if is_steep_slope(n, p.walkable_floor_z) {
+                // Non-walkable steep slope (`0.05 < n.z < walkable_floor_z`): strip uphill climb component
+                // and slide along the downhill slope plane instead of sticking or boosting upward (`UNVERIFIED`).
+                self.steep_slope_normal = Some(n);
+                remaining = project_steep_slope_vector(left, n);
+                self.velocity = project_steep_slope_vector(self.velocity, n);
+            } else {
+                // Vertical wall or ceiling: slide along the surface and continue.
+                remaining = along_plane(left, n);
+                let into = dot(self.velocity, n);
+                if into < 0.0 {
+                    self.velocity = sub(self.velocity, scale(n, into));
+                }
             }
         }
         false
     }
 }
 
+/// True when `normal` is a non-walkable steep slope (`STEEP_SLOPE_MIN_NORMAL_Z < n.z < walkable_floor_z`),
+/// steeper than walkable ground (~45.6 deg for Maya) but not a vertical wall or ceiling.
+fn is_steep_slope(normal: V3, walkable_floor_z: f64) -> bool {
+    normal[2] > STEEP_SLOPE_MIN_NORMAL_Z && normal[2] < walkable_floor_z
+}
+
+/// Projects downward unit vector `(0, 0, -1)` onto the steep slope plane of unit `normal`:
+/// `slide_dir = down - normal * dot(down, normal)`, pointing strictly downhill along the slope.
+fn steep_slope_slide_dir(normal: V3) -> V3 {
+    let down = [0.0, 0.0, -1.0];
+    sub(down, scale(normal, dot(down, normal)))
+}
+
+/// Strips any horizontal component pushing uphill into a steep slope `normal`, then projects onto the
+/// slope plane if still moving into it (prevents horizontal velocity from converting into upward cliff climb).
+fn project_steep_slope_vector(v: V3, normal: V3) -> V3 {
+    let mut out = v;
+    if let Some(h_n) = normalize(horizontal(normal)) {
+        let into_h = dot(horizontal(out), h_n);
+        if into_h < 0.0 {
+            out = sub(out, scale(h_n, into_h));
+        }
+    }
+    let into = dot(out, normal);
+    if into < 0.0 {
+        out = sub(out, scale(normal, into));
+    }
+    out
+}
+
 /// Native falling damage formula (`Pawn.TakeFallingDamage` + `WillowPawn.GetFallingDamageScale`,
 /// `NATIVE_PLAYER_MOVEMENT.md` section 14; UNVERIFIED in the running game).
+///
+/// **Important BL2 ground truth:** Borderlands 2 players take **zero fall damage** (verified BL2 design
+/// feature). [`Mover`] never applies health damage on landing and instead emits
+/// [`TickEvents::landing_impact_speed_uu_s`] / [`Mover::landing_impact_speed_uu_s`] for camera landing dip
+/// and footstep thud SFX. This helper is retained only for historical UE3 formula reference/compatibility.
 ///
 /// Returns `0.0` when `landing_vz_uu_s >= -MAX_FALL_SPEED_UU_S` (`-1500 uu/s`); otherwise returns
 /// `-((landing_vz_uu_s + 1500.0) / 1500.0) * (max_health * 0.1)` (`10%` of `max_health` at `-3000 uu/s`,
@@ -1260,5 +1457,269 @@ mod p3_movement_tests {
                 prev = cur;
             }
         }
+    }
+
+    fn steep_wedge(x0: f64, run: f64, rise: f64, source: u32) -> Brush {
+        let points = [
+            [x0, -1000.0, FLOOR_TOP],
+            [x0, 1000.0, FLOOR_TOP],
+            [x0 + run, -1000.0, FLOOR_TOP],
+            [x0 + run, 1000.0, FLOOR_TOP],
+            [x0 + run, -1000.0, FLOOR_TOP + rise],
+            [x0 + run, 1000.0, FLOOR_TOP + rise],
+        ];
+        Brush::from_hull(&points, &[], source).expect("synthetic steep wedge")
+    }
+
+    #[test]
+    fn crouch_overhead_pipe_blocks_uncrouch_and_clamps_eye_until_clear() {
+        // Thin overhead pipe at Z = 120..130 spanning x in [120, 320]: fits crouched 100 uu height,
+        // blocks standing 160 uu height via upward trace even though space above Z = 130 is open.
+        let pipe = cuboid([120.0, -400.0, 120.0], [320.0, 400.0, 130.0], 1);
+        let world = CollisionWorld::new(vec![flat_floor(), pipe]);
+        let mut m = settled_mover(&world, 0.0, 0.0);
+        let fwd = MoveInput::new(1.0, 0.0, false, 0, 0);
+
+        // Crouch and walk under the pipe; verify smoothed eye never clips into the pipe ceiling.
+        for _ in 0..80 {
+            m.step_with_crouch(&world, &fwd, true, false, DT);
+            if m.location[0] > 120.0 && m.location[0] < 320.0 {
+                let eye_z = m.smoothed_eye()[2];
+                assert!(
+                    eye_z < 120.0,
+                    "smoothed eye Z {eye_z:?} must stay below overhead pipe bottom 120.0"
+                );
+            }
+        }
+        assert!(m.is_crouched());
+        assert!(
+            m.location[0] > 160.0 && m.location[0] < 290.0,
+            "expected pawn under pipe, got x={:?}",
+            m.location[0]
+        );
+        assert!(!m.has_stand_clearance(&world), "overhead pipe must fail upward stand trace");
+
+        // Release crouch while under pipe: stays crouched until clear, even when stepping via plain tick().
+        m.step_with_crouch(&world, &MoveInput::default(), false, false, DT);
+        assert!(m.is_crouched(), "pawn must stay crouched beneath pipe");
+        assert!(!m.crouch_requested());
+        m.tick(&world, &MoveInput::default(), DT);
+        assert!(m.is_crouched(), "tick() must keep pawn crouched beneath pipe");
+
+        // Walk out past x = 320 + 42 into open air with crouch released -> stands up cleanly.
+        for _ in 0..100 {
+            m.tick(&world, &fwd, DT);
+        }
+        assert!(m.location[0] > 380.0, "expected pawn clear of pipe, got x={:?}", m.location[0]);
+        assert!(!m.is_crouched(), "pawn must uncrouch automatically once overhead pipe clears");
+        assert_eq!(m.active_shape(), MovementParams::maya().shape);
+        assert!(
+            (m.eye_height() - 70.0).abs() < 0.2,
+            "eye_height must smoothly ease back to 70 uu, got {:?}",
+            m.eye_height()
+        );
+    }
+
+    #[test]
+    fn multi_step_staircase_interpolates_smoothed_eye_monotonically_without_snap() {
+        // Three 24 uu stairs (each <= MaxStepHeight = 35 uu) climbing 72 uu total onto a long landing.
+        let s1 = cuboid([140.0, -500.0, FLOOR_TOP], [2000.0, 500.0, FLOOR_TOP + 24.0], 1);
+        let s2 = cuboid([280.0, -500.0, FLOOR_TOP], [2000.0, 500.0, FLOOR_TOP + 48.0], 2);
+        let s3 = cuboid([420.0, -500.0, FLOOR_TOP], [2000.0, 500.0, FLOOR_TOP + 72.0], 3);
+        let world = CollisionWorld::new(vec![flat_floor(), s1, s2, s3]);
+        let mut m = settled_mover(&world, 0.0, 0.0);
+        let fwd = MoveInput::new(1.0, 0.0, false, 0, 0);
+
+        let start_eye_z = m.smoothed_eye()[2];
+        let mut prev_eye_z = start_eye_z;
+        let mut max_tick_eye_delta = 0.0_f64;
+        let mut total_stepped = 0.0_f64;
+        for _ in 0..150 {
+            let ev = m.tick(&world, &fwd, DT);
+            assert_eq!(m.physics, Physics::Walking, "pawn must stay grounded throughout stair climb");
+            total_stepped += ev.stepped_up;
+            let cur_eye_z = m.smoothed_eye()[2];
+            let delta = cur_eye_z - prev_eye_z;
+            assert!(
+                delta >= -1e-9,
+                "stair climb smoothed eye Z must be monotonic (prev={prev_eye_z:?}, cur={cur_eye_z:?})"
+            );
+            max_tick_eye_delta = max_tick_eye_delta.max(delta);
+            // Eye must stay safely above feet.
+            let feet_z = m.location[2] - m.active_shape().half_height();
+            assert!(
+                cur_eye_z > feet_z + 20.0,
+                "eye Z {cur_eye_z:?} must never clip near floor feet_z={feet_z:?}"
+            );
+            prev_eye_z = cur_eye_z;
+        }
+        assert!(total_stepped > 70.0, "expected >= 70 uu climbed, got {total_stepped:?}");
+        assert!(
+            max_tick_eye_delta > 1.0 && max_tick_eye_delta < 10.0,
+            "smoothed eye must ease per tick without a 24 uu snap, max_tick_eye_delta={max_tick_eye_delta:?}"
+        );
+        assert!(
+            (m.smoothed_eye()[2] - (start_eye_z + 72.0)).abs() < 0.25,
+            "smoothed eye must converge to top-of-stairs eye height, got {:?} vs {:?}",
+            m.smoothed_eye()[2],
+            start_eye_z + 72.0
+        );
+    }
+
+    #[test]
+    fn landing_impact_telemetry_fires_on_exact_landing_tick_only_with_zero_damage() {
+        let world = CollisionWorld::new(vec![flat_floor()]);
+
+        // 1. High drop (500 uu): landing speed well above 120 uu/s threshold.
+        let mut m = Mover::spawn(MovementParams::maya(), [0.0, 0.0, STAND_REST + 500.0], Rotator::default());
+        assert_eq!(m.landing_impact_speed_uu_s(), 0.0);
+
+        let mut landing_tick = None;
+        let mut landing_impact = 0.0_f32;
+        let mut landing_vz = 0.0_f64;
+        for tick_idx in 0..300 {
+            let ev = m.tick(&world, &MoveInput::default(), DT);
+            if let Some(vz) = ev.landed {
+                landing_tick = Some(tick_idx);
+                landing_impact = ev.landing_impact_speed_uu_s;
+                landing_vz = vz;
+                assert_eq!(
+                    m.landing_impact_speed_uu_s(),
+                    ev.landing_impact_speed_uu_s,
+                    "mover field/getter must match TickEvents on exact landing tick"
+                );
+                assert_eq!(m.landing_impact_speed_uu_s, ev.landing_impact_speed_uu_s);
+                break;
+            } else {
+                assert_eq!(
+                    ev.landing_impact_speed_uu_s, 0.0,
+                    "airborne tick {tick_idx} must not emit landing impact"
+                );
+                assert_eq!(m.landing_impact_speed_uu_s(), 0.0);
+            }
+        }
+        assert!(landing_tick.is_some(), "pawn must land on flat brush");
+        assert!(
+            landing_impact > LANDING_IMPACT_MIN_SPEED_UU_S,
+            "expected landing impact > 120 uu/s, got {landing_impact:?}"
+        );
+        let expected = (-landing_vz) as f32;
+        assert!(
+            (landing_impact - expected).abs() < 1e-3,
+            "impact {landing_impact:?} must equal -prev_vel_z {expected:?}"
+        );
+        assert_eq!(m.physics, Physics::Walking);
+
+        // Subsequent grounded ticks must reset landing_impact_speed_uu_s to 0.0 (no stuck event).
+        for _ in 0..10 {
+            let ev = m.tick(&world, &MoveInput::default(), DT);
+            assert!(ev.landed.is_none());
+            assert_eq!(ev.landing_impact_speed_uu_s, 0.0);
+            assert_eq!(m.landing_impact_speed_uu_s(), 0.0);
+        }
+
+        // 2. Micro-drop (4 uu): lands cleanly below 120 uu/s threshold -> impact stays 0.0.
+        let mut soft = Mover::spawn(MovementParams::maya(), [0.0, 0.0, STAND_REST + 4.0], Rotator::default());
+        let mut soft_landed = false;
+        for _ in 0..60 {
+            let ev = soft.tick(&world, &MoveInput::default(), DT);
+            if let Some(vz) = ev.landed {
+                soft_landed = true;
+                assert!(
+                    (-vz) < f64::from(LANDING_IMPACT_MIN_SPEED_UU_S),
+                    "expected soft drop vz < 120, got {vz:?}"
+                );
+                assert_eq!(ev.landing_impact_speed_uu_s, 0.0);
+                assert_eq!(soft.landing_impact_speed_uu_s(), 0.0);
+                break;
+            }
+        }
+        assert!(soft_landed, "micro-drop must land on flat brush");
+    }
+
+    #[test]
+    fn steep_slope_slides_player_smoothly_downhill_instead_of_sticking_or_climbing() {
+        // Steep icy cliff rising in +X: run = 400, rise = 600 => normal = [-0.832, 0, 0.555] (n.z < 0.70).
+        let cliff = steep_wedge(0.0, 400.0, 600.0, 1);
+        let world = CollisionWorld::new(vec![flat_floor(), cliff]);
+
+        // 1. Dropping onto the steep slope while holding forward (+X, trying to climb uphill) must slide
+        //    smoothly downhill (-X, -Z) without sticking or climbing uphill, and land on the flat floor below.
+        //    At x = 260, surface Z = 260 * 1.5 = 390; cylinder rim rests near Z ~ 390 + 80 + 42*1.5 = 533.
+        let mut m = Mover::spawn(MovementParams::maya(), [260.0, 0.0, 560.0], Rotator::default());
+        let uphill = MoveInput::new(1.0, 0.0, false, 0, 0);
+        let mut saw_steep_slide = false;
+        let mut max_x_after_contact = f64::NEG_INFINITY;
+        let mut contact_x = None;
+        for _ in 0..240 {
+            let _ = m.tick(&world, &uphill, DT);
+            if m.is_sliding_steep_slope() {
+                saw_steep_slide = true;
+                let n = m.steep_slope_normal().expect("steep slope normal present");
+                assert!(
+                    n[2] > STEEP_SLOPE_MIN_NORMAL_Z && n[2] < m.params.walkable_floor_z,
+                    "unexpected steep normal {n:?}"
+                );
+                if contact_x.is_none() {
+                    contact_x = Some(m.location[0]);
+                }
+            }
+            if contact_x.is_some() && m.physics == Physics::Falling {
+                max_x_after_contact = max_x_after_contact.max(m.location[0]);
+            }
+            if m.physics == Physics::Walking {
+                break;
+            }
+        }
+        assert!(saw_steep_slide, "pawn must enter steep-slope downhill slide");
+        let start_contact_x = contact_x.expect("recorded steep contact x");
+        assert!(
+            max_x_after_contact <= start_contact_x + 1.0,
+            "pawn must not climb uphill on steep cliff: contact_x={start_contact_x:?}, max_x={max_x_after_contact:?}"
+        );
+        assert_eq!(m.physics, Physics::Walking, "pawn must slide off steep cliff onto flat floor");
+        assert!(!m.is_sliding_steep_slope());
+        assert!(
+            m.location[0] < 0.0,
+            "pawn must slide downhill past cliff base x=0, ended at x={:?}",
+            m.location[0]
+        );
+        assert!(
+            (m.location[2] - STAND_REST).abs() < 1e-4,
+            "pawn must rest on flat floor at bottom, z={:?}",
+            m.location[2]
+        );
+
+        // 2. Just-below-walkable slope (~48.4 deg, run=400, rise=450, n.z=0.664 < 0.70): even where air-kick
+        //    would previously overpower gravity and jitter-stick, holding uphill still slides cleanly downhill.
+        let near_threshold = steep_wedge(0.0, 400.0, 450.0, 2);
+        let world_48 = CollisionWorld::new(vec![flat_floor(), near_threshold]);
+        let mut m48 = Mover::spawn(MovementParams::maya(), [240.0, 0.0, 420.0], Rotator::default());
+        for _ in 0..300 {
+            m48.tick(&world_48, &uphill, DT);
+            if m48.physics == Physics::Walking {
+                break;
+            }
+        }
+        assert_eq!(m48.physics, Physics::Walking, "48-deg slope must slide off cleanly without sticking");
+        assert!(
+            m48.location[0] < 0.0 && (m48.location[2] - STAND_REST).abs() < 1e-4,
+            "expected downhill slide onto flat floor, got loc={:?}",
+            m48.location
+        );
+
+        // 3. Sprinting + jumping repeatedly into the 60-deg cliff must NOT skyrim-climb up it.
+        let mut jumper = settled_mover(&world, -160.0, 0.0);
+        let mut max_z = jumper.location[2];
+        for tick_idx in 0..300 {
+            let jump_now = tick_idx % 45 == 10;
+            jumper.tick(&world, &MoveInput::new(1.0, 0.0, jump_now, 0, 0), DT);
+            max_z = max_z.max(jumper.location[2]);
+        }
+        // Normal standing jump apex is ~318 uu above STAND_REST (~398 uu); climbing the 600 uu cliff would exceed 500 uu.
+        assert!(
+            max_z < STAND_REST + 340.0,
+            "jumping into steep cliff must not skyrim-climb above normal jump apex, max_z={max_z:?}"
+        );
     }
 }

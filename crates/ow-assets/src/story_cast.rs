@@ -719,10 +719,15 @@ pub enum StoryAnimRole {
     /// Cooked Claptrap eye-rip victim clip (`Anim_Glacial.Anim_Glacial_Claptrap.Titlecard_Knuckledragger_Claptrap`,
     /// 281 frames / `9.3667 s`; explicit role not in [`Self::ALL`]; **UNVERIFIED**).
     EyeRipVictim,
+    /// Cooked enemy/NPC hit-stagger or flinch reaction clip (`HitReact`, `Hit_React`, `HardFlinch`,
+    /// `Flinch`, `Stagger`, `Knockback`, `Pain`, `Hurt`; explicit role not in [`Self::ALL`],
+    /// clamps at final frame; **UNVERIFIED**).
+    HitReact,
 }
 
 impl StoryAnimRole {
-    /// Ordinary fallback order. Title cards require an explicit request.
+    /// Ordinary fallback order. Title cards and explicit reaction/cutscene roles require an
+    /// explicit request.
     pub const ALL: &'static [StoryAnimRole] = &[
         StoryAnimRole::Idle,
         StoryAnimRole::Move,
@@ -734,6 +739,13 @@ impl StoryAnimRole {
         StoryAnimRole::IntroDig,
         StoryAnimRole::IntroSpeech,
     ];
+
+    /// Returns `true` when playback for this role clamps cleanly at its final frame instead of
+    /// looping back to standing frame 0 (`Death` holds its collapsed end-frame; `HitReact` plays
+    /// once per stagger impulse; **UNVERIFIED** host rule).
+    pub const fn clamps_at_end(self) -> bool {
+        matches!(self, Self::Death | Self::HitReact)
+    }
 }
 
 /// One decoded and skeleton-bound `AnimSequence` clip assigned to a [`StoryAnimRole`].
@@ -748,6 +760,41 @@ pub struct LoadedStoryActorClip {
     pub bound: BoundClip,
     /// Clip duration in seconds (`frame_count / frame_rate`, or `0.0` if non-finite/non-positive).
     pub duration_sec: f32,
+}
+
+impl LoadedStoryActorClip {
+    /// Returns `true` when this clip holds its final frame rather than wrapping back to frame 0
+    /// (`StoryAnimRole::Death` and `StoryAnimRole::HitReact`; **UNVERIFIED** host rule).
+    pub const fn clamps_at_end(&self) -> bool {
+        self.role.clamps_at_end()
+    }
+
+    /// Resolves a playback timestamp in seconds respecting [`Self::clamps_at_end`]: clamped roles
+    /// saturate at the final keyframe time `(frame_count - 1) / frame_rate` so death and flinch
+    /// clips hold cleanly without looping back to standing frame 0; looping roles wrap modulo
+    /// `frame_count / frame_rate`. Non-finite or negative times sanitize to `0.0` (**UNVERIFIED**).
+    pub fn playback_time_sec(&self, time_sec: f32) -> f32 {
+        if !time_sec.is_finite() || time_sec <= 0.0 {
+            return 0.0;
+        }
+        let frames = self.bound.frame_count;
+        let rate = f64::from(self.bound.frame_rate);
+        if frames <= 1 || !(rate.is_finite() && rate > 0.0) {
+            return 0.0;
+        }
+        let t = f64::from(time_sec);
+        if self.clamps_at_end() {
+            let last_frame_sec = ((frames - 1) as f64) / rate;
+            t.min(last_frame_sec) as f32
+        } else {
+            let loop_len = (frames as f64) / rate;
+            if loop_len.is_finite() && loop_len > 0.0 {
+                t.rem_euclid(loop_len) as f32
+            } else {
+                0.0
+            }
+        }
+    }
 }
 
 /// Extracted `Master_Creature` 3-zone paint color parameters and optional emissive controls
@@ -827,6 +874,18 @@ impl LoadedStoryActorAsset {
     /// Total mesh height in uu scaled by [`StoryActorArchetype::default_scale`].
     pub fn scaled_bounds_height_uu(&self) -> f32 {
         self.bounds_height_uu * self.archetype.default_scale()
+    }
+
+    /// Bound hit-stagger / flinch clip ([`StoryAnimRole::HitReact`]), when discovered for this
+    /// archetype (**UNVERIFIED** host clip mapping).
+    pub fn hit_react_clip(&self) -> Option<&LoadedStoryActorClip> {
+        self.clips.get(&StoryAnimRole::HitReact)
+    }
+
+    /// Bound death / collapse clip ([`StoryAnimRole::Death`]), when discovered for this archetype
+    /// (**UNVERIFIED** host clip mapping).
+    pub fn death_clip(&self) -> Option<&LoadedStoryActorClip> {
+        self.clips.get(&StoryAnimRole::Death)
     }
 }
 
@@ -1523,6 +1582,14 @@ pub fn compute_mesh_vertical_bounds(
     }
 }
 
+/// Checks whether lowercased `name` contains `token` delimited by non-alphanumeric separators
+/// (avoiding false substring hits such as `"paint"` matching `"pain"` or `"skill"` matching `"kill"`).
+fn has_anim_token(lower_name: &str, token: &str) -> bool {
+    lower_name
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|part| part == token)
+}
+
 /// Scores how well `sequence_name` fits `role` (`Some(score)` with higher being better, or `None`
 /// if the clip does not match `role`; host heuristic, **UNVERIFIED** in the running game).
 pub fn score_story_anim_for_role(sequence_name: &str, role: StoryAnimRole) -> Option<u32> {
@@ -1534,6 +1601,103 @@ pub fn score_story_anim_for_role(sequence_name: &str, role: StoryAnimRole) -> Op
 
     match role {
         StoryAnimRole::TitleCard | StoryAnimRole::EyeRip | StoryAnimRole::EyeRipVictim => None,
+        StoryAnimRole::HitReact => {
+            // Exclude additive-only overlays, deaths, locomotion/idle loops, and outgoing attack hits
+            // so `HitReact` only captures full-body hit-stagger / flinch clips (**UNVERIFIED**).
+            if n.starts_with("add_")
+                || n.contains("_add_")
+                || n.contains("death")
+                || n.contains("dead")
+                || n.contains("neardeath")
+                || n.contains("near_death")
+                || has_anim_token(&n, "die")
+                || has_anim_token(&n, "dies")
+                || has_anim_token(&n, "killed")
+                || n.contains("explode")
+                || n.contains("gib")
+                || n.contains("vaporize")
+                || n.contains("vapour")
+                || n.contains("idle")
+                || n.contains("walk")
+                || n.contains("run")
+                || n.contains("sprint")
+                || n.contains("jog")
+                || n.contains("patrol")
+                || n.contains("move_")
+                || n.ends_with("_move")
+                || has_anim_token(&n, "move")
+                || n.contains("loop")
+                || n.contains("turn")
+                || n.contains("talk")
+                || n.contains("wave")
+                || n.contains("perch_")
+                || n.contains("spawn")
+                || n.contains("blind")
+                || n.contains("typing")
+                || n.contains("crouch")
+                || n.contains("melee_hit")
+                || n.contains("attack_hit")
+                || n.contains("hitwall")
+                || n.starts_with("attack_")
+                || n.contains("melee")
+                || n.contains("shoot")
+                || n.contains("firing")
+                || n.contains("throw")
+            {
+                return None;
+            }
+            if n == "hitreact"
+                || n == "hit_react"
+                || n == "hitreact_f"
+                || n == "hit_react_f"
+                || n == "hitreact_front"
+                || n == "hit_react_front"
+                || n == "hit_stagger"
+                || n == "hitstagger"
+                || n == "hardflinch"
+                || n == "hard_flinch"
+                || n == "flinch_front"
+                || n == "flinch_f"
+                || n == "stagger_front"
+                || n == "stagger_f"
+            {
+                return Some(100);
+            }
+            if n.starts_with("hit_react")
+                || n.starts_with("hitreact")
+                || n.starts_with("hardflinch")
+                || n.starts_with("hard_flinch")
+                || n.starts_with("hit_stagger")
+                || n.starts_with("hitstagger")
+            {
+                return Some(94);
+            }
+            if n == "flinch"
+                || n == "stagger"
+                || n.starts_with("flinch_")
+                || n.starts_with("stagger_")
+            {
+                return Some(90);
+            }
+            if n.contains("hit_react")
+                || n.contains("hitreact")
+                || n.contains("hardflinch")
+                || n.contains("hard_flinch")
+                || n.contains("hit_stagger")
+                || n.contains("hitstagger")
+                || n.contains("flinch")
+                || n.contains("stagger")
+            {
+                return Some(84);
+            }
+            if n.contains("knockback") || n.contains("recoil_hit") {
+                return Some(76);
+            }
+            if has_anim_token(&n, "pain") || has_anim_token(&n, "hurt") {
+                return Some(68);
+            }
+            None
+        }
         StoryAnimRole::Typing => {
             if n == "typing_loop" {
                 return Some(100);
@@ -1601,36 +1765,95 @@ pub fn score_story_anim_for_role(sequence_name: &str, role: StoryAnimRole) -> Op
             None
         }
         StoryAnimRole::Death => {
-            if n.contains("neardeath") {
+            if n.contains("neardeath") || n.contains("near_death") {
                 return None;
             }
-            if n == "death" || n == "death_var1" || n == "death_critical" || n == "death_critical_var1"
+            // Grounded front/back collapse clips outrank gib, vaporize, or explosion clips so
+            // corpses fall naturally onto the floor and hold their clamped final pose (**UNVERIFIED**).
+            let is_gib_or_vaporize = n.contains("gib")
+                || n.contains("vaporize")
+                || n.contains("vapour")
+                || n.contains("disintegrate")
+                || n.contains("explode")
+                || n.contains("shatter")
+                || n.contains("melt");
+            if is_gib_or_vaporize {
+                if n.contains("death")
+                    || has_anim_token(&n, "die")
+                    || has_anim_token(&n, "dead")
+                    || has_anim_token(&n, "killed")
+                {
+                    return Some(56);
+                }
+                if n == "explode"
+                    || n.starts_with("explode_")
+                    || has_anim_token(&n, "gib")
+                    || n.contains("vaporize")
+                    || n.contains("vapour")
+                {
+                    return Some(52);
+                }
+                return None;
+            }
+            if n == "death_front"
+                || n == "death_back"
+                || n == "death_collapse"
+                || n == "death_f"
+                || n == "death_b"
+                || n == "fall_dead"
+                || n.contains("death_front")
+                || n.contains("death_back")
+                || n.contains("death_collapse")
+            {
+                return Some(104);
+            }
+            if n == "death"
+                || n == "death_var1"
+                || n == "death_critical"
+                || n == "death_critical_var1"
+                || n == "death_ragdoll"
+                || n.contains("fall_dead")
             {
                 return Some(100);
             }
-            if n == "death_head" || n.starts_with("death_var") || n.starts_with("death_left")
+            if n == "death_head"
+                || n.starts_with("death_var")
+                || n.starts_with("death_left")
                 || n.starts_with("death_right")
+                || n.starts_with("death_a")
+                || n.starts_with("death_b")
+                || n == "collapse_front"
+                || n == "collapse_back"
             {
-                return Some(90);
+                return Some(92);
             }
             if n.starts_with("death_fire")
                 || n.starts_with("death_corrosive")
                 || n.starts_with("death_shock")
                 || n.starts_with("death_slag")
             {
-                return Some(80);
+                return Some(82);
             }
             if n.contains("death") {
-                return Some(75);
+                return Some(78);
             }
-            if n == "die" || n.starts_with("die_") || n.ends_with("_die") || n.ends_with("_dies") {
+            if has_anim_token(&n, "collapse") {
+                return Some(74);
+            }
+            if n == "die"
+                || n.starts_with("die_")
+                || n.ends_with("_die")
+                || n.ends_with("_dies")
+                || has_anim_token(&n, "killed")
+            {
                 return Some(70);
             }
-            if n == "dead" || n.starts_with("dead_") || n.starts_with("dead1") {
-                return Some(60);
-            }
-            if n == "explode" || n.starts_with("explode_") {
-                return Some(55);
+            if n == "dead"
+                || n.starts_with("dead_")
+                || n.ends_with("_dead")
+                || n.starts_with("dead1")
+            {
+                return Some(62);
             }
             None
         }
@@ -1702,6 +1925,13 @@ pub fn score_story_anim_for_role(sequence_name: &str, role: StoryAnimRole) -> Op
                 || n.contains("suicide")
                 || n.contains("crouch")
                 || n.contains("perch_")
+                || n.contains("flinch")
+                || n.contains("stagger")
+                || n.contains("hitreact")
+                || n.contains("hit_react")
+                || n.contains("knockback")
+                || has_anim_token(&n, "pain")
+                || has_anim_token(&n, "hurt")
                 || n.starts_with("add_")
                 || n.ends_with("_b")
                 || n.ends_with("_l")
@@ -1878,6 +2108,13 @@ pub fn score_story_anim_for_role(sequence_name: &str, role: StoryAnimRole) -> Op
                 || n.contains("debris")
                 || n.contains("stomped")
                 || n.contains("riding")
+                || n.contains("flinch")
+                || n.contains("stagger")
+                || n.contains("hitreact")
+                || n.contains("hit_react")
+                || n.contains("knockback")
+                || has_anim_token(&n, "pain")
+                || has_anim_token(&n, "hurt")
                 || n.starts_with("add_")
             {
                 return None;
@@ -1910,8 +2147,9 @@ pub fn score_story_anim_for_role(sequence_name: &str, role: StoryAnimRole) -> Op
 /// it is an unrelated transition, additive aim-offset, perch, or cinematic clip (host heuristic,
 /// **UNVERIFIED** in the running game).
 pub fn classify_story_anim_role(sequence_name: &str) -> Option<StoryAnimRole> {
-    // Check Death before Attack so elemental deaths like `Death_Fire_var1` never classify as Attack.
-    const ORDER: [StoryAnimRole; 13] = [
+    // Check Death before HitReact and Attack so elemental/stagger deaths never classify as
+    // HitReact or Attack.
+    const ORDER: [StoryAnimRole; 14] = [
         StoryAnimRole::IntroDig,
         StoryAnimRole::IntroSpeech,
         StoryAnimRole::DoorEnter,
@@ -1919,6 +2157,7 @@ pub fn classify_story_anim_role(sequence_name: &str) -> Option<StoryAnimRole> {
         StoryAnimRole::BlindIdle,
         StoryAnimRole::Typing,
         StoryAnimRole::Death,
+        StoryAnimRole::HitReact,
         StoryAnimRole::Attack,
         StoryAnimRole::Move,
         StoryAnimRole::Wave,
@@ -4983,13 +5222,34 @@ mod tests {
             Some(StoryAnimRole::IntroSpeech)
         );
 
+        // Hit-stagger / flinch reaction clips classify into HitReact (never Attack or Idle).
+        for clip in [
+            "HardFlinch_Crit_Head",
+            "HitReact_F",
+            "Hit_React",
+            "Flinch_Front",
+            "Stagger_Back",
+            "Knockback_F",
+            "Pain_Chest",
+            "Hurt_F",
+        ] {
+            assert_eq!(
+                classify_story_anim_role(clip),
+                Some(StoryAnimRole::HitReact),
+                "expected HitReact for {clip}"
+            );
+        }
+
         // Unrelated or excluded clips must not falsely match.
         for ignored in [
             "",
             "Titlecard_Knuckledragger",
             "PhaseLock_Loop",
             "Aimoffset_Cc",
-            "HardFlinch_Crit_Head",
+            "ADD_Flinch_Head",
+            "Flinch_Loop",
+            "Idle_Hurt",
+            "Walk_Pain",
             "Idle_Turn_90_L",
             "perch_rummagebody_start",
         ] {
@@ -6541,12 +6801,184 @@ mod tests {
             StoryAnimRole::BlindMove,
             StoryAnimRole::EyeRip,
             StoryAnimRole::EyeRipVictim,
+            StoryAnimRole::HitReact,
         ] {
             assert!(
                 !StoryAnimRole::ALL.contains(&explicit_role),
                 "explicit role {explicit_role:?} must not enter StoryAnimRole::ALL fallback order"
             );
         }
+    }
+
+    #[test]
+    fn wb4_hit_react_and_death_collapse_ranking_clamp_and_wave7_invariants() {
+        // 1. HitReact clip discovery & priority ranking (explicit role outside StoryAnimRole::ALL).
+        assert!(!StoryAnimRole::ALL.contains(&StoryAnimRole::HitReact));
+        assert!(StoryAnimRole::HitReact.clamps_at_end());
+        assert!(StoryAnimRole::Death.clamps_at_end());
+        assert!(!StoryAnimRole::Idle.clamps_at_end());
+        assert!(!StoryAnimRole::Move.clamps_at_end());
+
+        for name in [
+            "HitReact",
+            "Hit_React_F",
+            "HardFlinch_Crit_Head",
+            "Flinch_Front",
+            "Bandit_Flinch_Head",
+            "Stagger_Back",
+            "Loader_Stagger_Crit",
+            "Knockback_Heavy",
+            "Pain_Chest",
+            "Hurt_Back",
+        ] {
+            assert_eq!(
+                classify_story_anim_role(name),
+                Some(StoryAnimRole::HitReact),
+                "expected HitReact for {name}"
+            );
+        }
+        assert!(
+            score_story_anim_for_role("Hit_React_F", StoryAnimRole::HitReact).unwrap()
+                > score_story_anim_for_role("Knockback_Heavy", StoryAnimRole::HitReact).unwrap()
+        );
+        assert!(
+            score_story_anim_for_role("HardFlinch_Crit_Head", StoryAnimRole::HitReact).unwrap()
+                > score_story_anim_for_role("Pain_Chest", StoryAnimRole::HitReact).unwrap()
+        );
+        // Loop, idle, walk, additive, and substring-collision names must NOT match HitReact.
+        for rejected in [
+            "Flinch_Loop",
+            "Stagger_Idle",
+            "Idle_Flinch",
+            "Walk_Hurt",
+            "Run_Stagger",
+            "Pain_Loop",
+            "ADD_Flinch_Head",
+            "Paint_Wall",
+            "Melee_Hit_R",
+            "Attack_Hit_Front",
+            "Death_Stagger",
+        ] {
+            assert_eq!(
+                score_story_anim_for_role(rejected, StoryAnimRole::HitReact),
+                None,
+                "{rejected} must not match HitReact"
+            );
+        }
+
+        // 2. Death / collapse discovery & grounded front/back collapse ranking above gib/vaporize.
+        for name in [
+            "Death_Front",
+            "Death_Back",
+            "Death_Collapse",
+            "Fall_Dead",
+            "Collapse_Front",
+            "Enemy_Collapse",
+            "Bandit_Killed",
+            "Die_Back",
+            "Dead_Ground",
+            "Death_Gib",
+            "Death_Vaporize",
+            "Explode",
+        ] {
+            assert_eq!(
+                classify_story_anim_role(name),
+                Some(StoryAnimRole::Death),
+                "expected Death for {name}"
+            );
+        }
+        for grounded in ["Death_Front", "Death_Back", "Death_Collapse", "Fall_Dead"] {
+            let g_score = score_story_anim_for_role(grounded, StoryAnimRole::Death).unwrap();
+            for gore in ["Death_Gib", "Death_Vaporize", "Explode"] {
+                let v_score = score_story_anim_for_role(gore, StoryAnimRole::Death).unwrap();
+                assert!(
+                    g_score > v_score,
+                    "grounded {grounded} ({g_score}) must outrank {gore} ({v_score})"
+                );
+            }
+        }
+        // Guard against false token matches on Death.
+        for non_death in ["NearDeath_Loop", "Near_Death_Idle", "Skill_Tree", "Soldier_Idle"] {
+            assert_eq!(
+                score_story_anim_for_role(non_death, StoryAnimRole::Death),
+                None,
+                "{non_death} must not match Death"
+            );
+        }
+
+        // 3. Death & HitReact end-frame clamping holds final keyframe rather than wrapping to 0.
+        let mk_loaded = |role: StoryAnimRole, name: &str, frames: usize, rate: f32| {
+            let seq = AnimSequence {
+                name: name.to_string(),
+                group: String::new(),
+                frame_count: frames,
+                frame_rate: rate,
+                track_time: frames as f32,
+                keys: Vec::new(),
+            };
+            let bound = BoundClip::new(name, rate, frames, Vec::new());
+            LoadedStoryActorClip {
+                role,
+                name: name.to_string(),
+                sequence: seq,
+                bound,
+                duration_sec: (frames as f32) / rate,
+            }
+        };
+        // 11 frames at 10 fps -> last keyframe sits at t = 1.0 s.
+        let death_clip = mk_loaded(StoryAnimRole::Death, "Death_Front", 11, 10.0);
+        assert!((death_clip.playback_time_sec(0.5) - 0.5).abs() < 1e-6);
+        assert!((death_clip.playback_time_sec(1.0) - 1.0).abs() < 1e-6);
+        assert!(
+            (death_clip.playback_time_sec(9.75) - 1.0).abs() < 1e-6,
+            "Death clip must clamp at final frame 1.0 s, got {:?}",
+            death_clip.playback_time_sec(9.75)
+        );
+        assert_eq!(death_clip.playback_time_sec(-2.0), 0.0);
+        assert_eq!(death_clip.playback_time_sec(f32::NAN), 0.0);
+
+        let hit_clip = mk_loaded(StoryAnimRole::HitReact, "Hit_React_F", 6, 20.0);
+        assert!((hit_clip.playback_time_sec(3.0) - 0.25).abs() < 1e-6);
+
+        // Looping Idle wraps cleanly instead of clamping.
+        let idle_clip = mk_loaded(StoryAnimRole::Idle, "Idle", 10, 10.0);
+        assert!((idle_clip.playback_time_sec(1.25) - 0.25).abs() < 1e-5);
+
+        // 4. LoadedStoryActorAsset helper accessors expose HitReact and Death clips cleanly.
+        let mut clips = DetMap::new();
+        clips.insert(StoryAnimRole::HitReact, hit_clip);
+        clips.insert(StoryAnimRole::Death, death_clip);
+        let asset = LoadedStoryActorAsset {
+            archetype: StoryActorArchetype::BanditMarauder,
+            package_name: "Synth.upk".into(),
+            mesh_export: "Synth.Skel".into(),
+            mesh: NativeSkeletalMesh::new(
+                SkeletalMesh::new(Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                [0.0; 3],
+                [1.0; 3],
+            ),
+            diffuse_rgba: None,
+            material_diffuses: Vec::new(),
+            material_normals: Vec::new(),
+            material_masks: Vec::new(),
+            material_creature_colors: Vec::new(),
+            clips,
+            bounds_height_uu: 176.0,
+            ground_offset_z_uu: 0.0,
+        };
+        assert_eq!(asset.hit_react_clip().map(|c| c.name.as_str()), Some("Hit_React_F"));
+        assert_eq!(asset.death_clip().map(|c| c.name.as_str()), Some("Death_Front"));
+
+        // 5. Wave 7 invariants: IntroDig & calm BlindIdle ranking remain completely preserved.
+        assert_eq!(classify_story_anim_role("ClaptrapIntro"), Some(StoryAnimRole::IntroDig));
+        assert_eq!(score_story_anim_for_role("ClaptrapIntro", StoryAnimRole::IntroDig), Some(100));
+        assert!(
+            score_story_anim_for_role("idle_Blind_var3", StoryAnimRole::BlindIdle).unwrap()
+                > score_story_anim_for_role("idle_Blind", StoryAnimRole::BlindIdle).unwrap()
+        );
     }
 
     #[test]

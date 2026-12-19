@@ -710,3 +710,241 @@ fn sanctuary_decodes_post_process_and_height_fog_height() {
     assert!(pp.tonemapper_scale.is_finite());
     assert!(lights.height_fog.as_ref().is_some_and(|hf| hf.height.is_finite()));
 }
+
+#[test]
+fn scene_lights_daynight_celestial_modulation_preserves_baked_lights_and_fog_invariants() {
+    use crate::daynight::{
+        ColorCurve, ColorKeyframe, DayNightCycle, FloatCurve, FloatKeyframe,
+        MIN_NIGHT_AMBIENT_COLOR_FLOOR, MIN_NIGHT_SKY_LOWER_BRIGHTNESS,
+        MIN_NIGHT_SKY_UPPER_BRIGHTNESS, PandoraSkyPreset,
+    };
+
+    let baked_point =
+        DynamicLight::point("Map.BakedLamp", [120.0, 240.0, 80.0], [1.0, 0.72, 0.35], 3.5, 420.0)
+            .with_static_baked(true);
+    let baked_spot = DynamicLight::spot(
+        "Map.BakedFlood",
+        [-300.0, 150.0, 260.0],
+        [0.0, 0.0, -1.0],
+        [0.6, 0.85, 1.0],
+        4.2,
+        640.0,
+        12.0,
+        36.0,
+    )
+    .with_static_baked(true);
+    let runtime_movable =
+        DynamicLight::point("Map.MovableBeacon", [50.0, -90.0, 140.0], [1.0, 0.25, 0.15], 2.0, 300.0);
+
+    let kismet_fog = HeightFog {
+        path: "TheWorld.PersistentLevel.HeightFog_0.HeightFogComponent_0".into(),
+        level: "SynthArctic_P".into(),
+        height: 1_500.0,
+        color: [0.06, 0.26, 0.92],
+        brightness: 1.0,
+        density: 0.000_3,
+        start_distance: 0.0,
+        extinction_distance: 100_000.0,
+        is_exponential: false,
+        height_falloff: None,
+        max_opacity: None,
+        kismet_activated: true,
+    };
+    let streaming_fog = HeightFog {
+        path: "TheWorld.PersistentLevel.HeightFog_0.HeightFogComponent_0".into(),
+        level: "SynthArctic_Light".into(),
+        height: 8_000.0,
+        color: [0.55, 0.68, 0.88],
+        brightness: 1.0,
+        density: 2.0e-5,
+        start_distance: 3_500.0,
+        extinction_distance: 100_000.0,
+        is_exponential: false,
+        height_falloff: None,
+        max_opacity: Some(0.85),
+        kismet_activated: false,
+    };
+
+    // Synthetic cooked cycle whose midnight skylight deliberately collapses to 0.0 so we prove
+    // SceneLights enforces readable night ambient floors and Elpis moonlight fill cleanly.
+    let cooked_cycle = DayNightCycle {
+        duration: 200.0,
+        sun_color: Some(ColorCurve {
+            points: vec![
+                ColorKeyframe { time: 0.0, rgb: [0.95, 0.92, 0.85] },
+                ColorKeyframe { time: 100.0, rgb: [0.0, 0.0, 0.0] },
+                ColorKeyframe { time: 200.0, rgb: [0.95, 0.92, 0.85] },
+            ],
+        }),
+        sun_brightness: Some(FloatCurve {
+            points: vec![
+                FloatKeyframe { time: 0.0, value: 4.5 },
+                FloatKeyframe { time: 100.0, value: 0.0 },
+                FloatKeyframe { time: 200.0, value: 4.5 },
+            ],
+        }),
+        sky_upper_color: Some(ColorCurve {
+            points: vec![
+                ColorKeyframe { time: 0.0, rgb: [0.35, 0.55, 0.88] },
+                ColorKeyframe { time: 100.0, rgb: [0.0, 0.0, 0.0] },
+                ColorKeyframe { time: 200.0, rgb: [0.35, 0.55, 0.88] },
+            ],
+        }),
+        sky_upper_brightness: Some(FloatCurve {
+            points: vec![
+                FloatKeyframe { time: 0.0, value: 1.1 },
+                FloatKeyframe { time: 100.0, value: 0.0 },
+                FloatKeyframe { time: 200.0, value: 1.1 },
+            ],
+        }),
+        sky_lower_color: Some(ColorCurve {
+            points: vec![
+                ColorKeyframe { time: 0.0, rgb: [0.22, 0.24, 0.28] },
+                ColorKeyframe { time: 100.0, rgb: [0.0, 0.0, 0.0] },
+                ColorKeyframe { time: 200.0, rgb: [0.22, 0.24, 0.28] },
+            ],
+        }),
+        sky_lower_brightness: Some(FloatCurve {
+            points: vec![
+                FloatKeyframe { time: 0.0, value: 0.30 },
+                FloatKeyframe { time: 100.0, value: 0.0 },
+                FloatKeyframe { time: 200.0, value: 0.30 },
+            ],
+        }),
+        fog_color: None,
+        fog_density: None,
+        fog_brightness: None,
+        fog_start: None,
+        fog_height: None,
+        sky_time_of_day: None,
+    };
+
+    let mut base = SceneLights::default();
+    base.sun = Some(Sun {
+        path: "TheWorld.PersistentLevel.DominantDirectionalLight_0".into(),
+        level: "SynthArctic_Light".into(),
+        rotation: Rotator::new(-12_000, 4_000, 0),
+        color: [1.0, 0.96, 0.90],
+        brightness: 4.0,
+        tags_at: 42,
+        light_guid: Some([1, 2, 3, 4]),
+    });
+    base.sky = Some(SkyLight {
+        path: "TheWorld.PersistentLevel.SkyLight_0".into(),
+        level: "SynthArctic_Light".into(),
+        color: [0.35, 0.55, 0.88],
+        brightness: 1.0,
+        lower_color: [0.20, 0.25, 0.35],
+        lower_brightness: 0.25,
+    });
+    base.dynamic_lights = vec![baked_point.clone(), baked_spot.clone(), runtime_movable.clone()];
+    base.height_fogs = vec![kismet_fog.clone(), streaming_fog.clone()];
+    base.height_fog = Some(kismet_fog.clone());
+    base.day_night = Some(cooked_cycle);
+
+    let base_snapshot = base.clone();
+
+    // 1. Midday (12.0h) vs Midnight (0.0h) non-mutating modulation over huge elapsed time (100_000.0 s).
+    let (midday_lights, midday_sky) =
+        base.modulated_with_celestial_at_hour(PandoraSkyPreset::ArcticGlacial, 12.0, 100_000.0);
+    let (midnight_lights, midnight_sky) =
+        base.modulated_with_celestial_at_hour(PandoraSkyPreset::ArcticGlacial, 0.0, 100_000.0);
+
+    // Base SceneLights must remain completely untouched.
+    assert_eq!(base, base_snapshot);
+
+    // Baked & runtime point/spot dynamic lights must be preserved byte-for-byte.
+    assert_eq!(midday_lights.dynamic_lights, base.dynamic_lights);
+    assert_eq!(midnight_lights.dynamic_lights, base.dynamic_lights);
+    assert!(midnight_lights.dynamic_lights[0].is_static_baked);
+    assert!(midnight_lights.dynamic_lights[1].is_static_baked);
+    assert!(!midnight_lights.dynamic_lights[2].is_static_baked);
+
+    // Kismet-activated persistent HeightFog_0 MUST stay strictly untouched; streaming fog stays valid.
+    assert_eq!(midday_lights.height_fogs[0], kismet_fog);
+    assert_eq!(midnight_lights.height_fogs[0], kismet_fog);
+    assert_eq!(midnight_lights.height_fog.as_ref(), Some(&kismet_fog));
+    let night_stream_fog = &midnight_lights.height_fogs[1];
+    assert!(night_stream_fog.density.is_finite() && night_stream_fog.density > 0.0);
+    assert!(night_stream_fog.start_distance >= 0.0);
+    assert!(night_stream_fog.extinction_distance >= night_stream_fog.start_distance);
+    assert!(night_stream_fog.max_opacity.is_some_and(|op| (0.0..=1.0).contains(&op)));
+
+    // Sun metadata preserved while direction/color smoothly transition from daytime sun to Elpis moonlight.
+    let day_sun = midday_lights.sun.as_ref().expect("day sun");
+    let night_sun = midnight_lights.sun.as_ref().expect("night sun");
+    assert_eq!(night_sun.light_guid, Some([1, 2, 3, 4]));
+    assert_eq!(night_sun.tags_at, 42);
+    assert!(midday_sky.moonlight_weight == 0.0 && day_sun.brightness > 3.0);
+    assert!(day_sun.toward()[2] > 0.65, "day sun toward={:?}", day_sun.toward());
+    assert!(
+        midnight_sky.moonlight_weight > 0.95 && night_sun.brightness > 0.4,
+        "night moonlight fill should illuminate midnight: weight={:?} brightness={:?}",
+        midnight_sky.moonlight_weight,
+        night_sun.brightness
+    );
+    // At midnight, effective directional light aligns with Elpis moon high above the horizon.
+    let night_toward = night_sun.toward();
+    let dot_moon = night_toward[0] * midnight_sky.elpis_dir[0]
+        + night_toward[1] * midnight_sky.elpis_dir[1]
+        + night_toward[2] * midnight_sky.elpis_dir[2];
+    assert!(
+        dot_moon > 0.995 && night_toward[2] > 0.65,
+        "midnight directional light should track Elpis moon: toward={night_toward:?} elpis={:?} dot={dot_moon:?}",
+        midnight_sky.elpis_dir
+    );
+
+    // Readable night ambient floor rescues shadows even though cooked midnight curve dropped to 0.0.
+    let night_sky_light = midnight_lights.sky.as_ref().expect("night skylight");
+    assert!(night_sky_light.brightness >= MIN_NIGHT_SKY_UPPER_BRIGHTNESS);
+    assert!(night_sky_light.lower_brightness >= MIN_NIGHT_SKY_LOWER_BRIGHTNESS);
+    for ch in 0..3 {
+        assert!(night_sky_light.color[ch] >= MIN_NIGHT_AMBIENT_COLOR_FLOOR);
+        assert!(night_sky_light.lower_color[ch] >= MIN_NIGHT_AMBIENT_COLOR_FLOOR);
+    }
+    assert_eq!(midnight_lights.celestial_sky, Some(midnight_sky));
+
+    // 2. Cycle-time modulation (t = 100.0 s on 200 s cycle == midnight 0.0h) and preset differentiation
+    //    without cooked cycle (pure biome preset mode: Sanctuary warm sunset vs Arctic cool sunset).
+    let (cycle_night, cycle_sky) =
+        base.modulated_with_daynight_and_celestial(PandoraSkyPreset::ArcticGlacial, 100.0, 500.0);
+    assert_eq!(cycle_night.dynamic_lights, base.dynamic_lights);
+    assert_eq!(cycle_night.height_fogs[0], kismet_fog);
+    assert!(cycle_sky.moonlight_weight > 0.95);
+
+    let mut preset_only = base.clone();
+    preset_only.day_night = None;
+    // Poison non-Kismet fog invariants to verify apply_celestial_sky clamps them safely.
+    preset_only.height_fogs[1].density = -2.0;
+    preset_only.height_fogs[1].start_distance = -100.0;
+    preset_only.height_fogs[1].extinction_distance = 5.0;
+    preset_only.height_fogs[1].max_opacity = Some(3.5);
+
+    let (sanctuary_sunset, _) = preset_only.modulated_with_celestial_at_hour(
+        PandoraSkyPreset::PandoranHighlands,
+        19.0,
+        25.0,
+    );
+    let (arctic_sunset, _) =
+        preset_only.modulated_with_celestial_at_hour(PandoraSkyPreset::ArcticGlacial, 19.0, 25.0);
+
+    assert_eq!(sanctuary_sunset.dynamic_lights, preset_only.dynamic_lights);
+    assert_eq!(sanctuary_sunset.height_fogs[0], kismet_fog);
+    let fixed_fog = &sanctuary_sunset.height_fogs[1];
+    assert!(fixed_fog.density > 0.0 && fixed_fog.density.is_finite());
+    assert!(fixed_fog.start_distance >= 0.0);
+    assert!(fixed_fog.extinction_distance >= fixed_fog.start_distance);
+    assert_eq!(fixed_fog.max_opacity, Some(1.0));
+    assert!(
+        sanctuary_sunset.height_fogs[1].color[0] > arctic_sunset.height_fogs[1].color[0] + 0.3,
+        "Sanctuary sunset fog should be warmer than Arctic sunset fog: {:?} vs {:?}",
+        sanctuary_sunset.height_fogs[1].color,
+        arctic_sunset.height_fogs[1].color
+    );
+    assert!(
+        arctic_sunset.height_fogs[1].color[2] > sanctuary_sunset.height_fogs[1].color[2] + 0.3,
+        "Arctic sunset fog should stay cooler blue than Sanctuary sunset fog: {:?} vs {:?}",
+        arctic_sunset.height_fogs[1].color,
+        sanctuary_sunset.height_fogs[1].color
+    );
+}

@@ -20,11 +20,15 @@
 //! inside a brush and ends outside it ignores that brush (it may leave), and one that stays inside is blocked at
 //! once; both report [`Hit::start_solid`].
 //!
-//! **Order and determinism.** Brushes keep the order they were added in; a trace visits candidate brushes in
-//! ascending index (the grid's candidates sorted), and the nearest hit wins, the lower index on an exact tie. The
-//! same brushes and the same trace give the same bits.
+//! **Order and determinism.** Brushes keep the order they were added in; [`CollisionWorld::new`] packs every brush's
+//! half-space planes contiguously into a single flat `Vec<Plane>` arena and builds an iterative 3D 8-bucket binned
+//! SAH BVH (`Vec<BvhNode>`, **UNVERIFIED** host spatial index). [`CollisionWorld::trace`] traverses the BVH using a
+//! fixed stack (`[(u32, f64); 64]`, zero heap allocations per trace), visiting the nearer child first and pruning
+//! subtrees beyond the best hit while breaking exact ties and start-solid blocks by lowest original brush index. The
+//! same brushes and the same trace give the exact same bits as an ascending-index brute-force scan.
 
-use super::geom::{V3, add, cross, dot, floor_index, normalize, scale, sub};
+use super::geom::{V3, add, cross, dot, floor_index, is_finite, normalize, scale, sub};
+use std::ops::{Deref, Index};
 use std::sync::{Arc, RwLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -34,16 +38,38 @@ use ow_core::num::sqrt_f64;
 /// How far short of a surface a trace stops, uu, along the surface normal (module documentation).
 pub const SKIN: f64 = 0.03125;
 
-/// Side of a grid cell, uu.
+/// Legacy 2D grid cell size constant (uu), retained for API backwards compatibility after the 3D SAH BVH switch.
 pub const CELL: f64 = 512.0;
 
-/// The most grid cells a world may have; a larger extent widens the cells instead.
+/// Legacy 2D grid cell cap constant, retained for API backwards compatibility after the 3D SAH BVH switch.
 pub const MAX_CELLS: usize = 1 << 20;
+
+/// Number of histogram buckets per axis evaluated by the 3D binned SAH BVH builder (**UNVERIFIED** host heuristic).
+pub const SAH_BUCKETS: usize = 8;
+
+/// Target maximum number of brushes per BVH leaf node (**UNVERIFIED** host heuristic).
+pub const BVH_LEAF_MAX: usize = 6;
+
+/// Upper bound on brushes in a leaf when SAH split cost does not beat leaf scan cost (**UNVERIFIED** host heuristic).
+const BVH_MAX_UNSPLIT_LEAF: usize = 8;
+
+/// Maximum BVH depth; strictly below [`BVH_STACK_CAP`] so iterative traversal never overflows the fixed stack.
+pub const BVH_MAX_DEPTH: usize = 60;
+
+/// Fixed stack capacity used during zero-allocation BVH traversal in [`CollisionWorld::trace`].
+pub const BVH_STACK_CAP: usize = 64;
+
+/// Relative SAH traversal cost per interior node step (**UNVERIFIED** host heuristic).
+const SAH_TRAVERSAL_COST: f64 = 1.0;
+
+/// Vertical overlap band (uu) for horizontal pawn-pawn separation ([`resolve_pawn_separation`]; matches two standing
+/// 80-uu half-height pawn cylinders; **UNVERIFIED** host heuristic).
+pub const PAWN_SEPARATION_Z_BAND: f64 = 160.0;
 
 /// How far from the origin, uu, a brush's points may lie on any axis (our bound, not a game value: Sanctuary's
 /// farthest brush point is about 253,000 uu out). A hull or triangle beyond it is refused
-/// ([`BrushError::OutOfBounds`]), and [`CollisionWorld::new`] leaves out of its grid any brush built by hand beyond
-/// it, so the grid's size stays bounded.
+/// ([`BrushError::OutOfBounds`]), and [`CollisionWorld::new`] leaves out of its BVH any brush built by hand beyond
+/// it, so spatial bounds stay finite.
 pub const WORLD_BOUND: f64 = 1_048_576.0;
 
 /// True when every coordinate of `p` is finite and within [`WORLD_BOUND`].
@@ -396,80 +422,220 @@ impl PartialEq for DisabledSources {
     }
 }
 
-/// The brushes and a uniform grid over them in X and Y.
+/// Compact packed brush entry referencing a contiguous plane slice inside [`CollisionWorld`]'s flat plane arena.
+///
+/// Storing planes in one contiguous `Vec<Plane>` eliminates per-brush heap allocations inside [`CollisionWorld`]
+/// and keeps plane half-space checks L1-cache-hot during traces.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PackedBrush {
+    pub lo: V3,
+    pub hi: V3,
+    pub source: u32,
+    pub plane_start: u32,
+    pub plane_len: u16,
+    /// True when bounds are finite, ordered (`lo <= hi`), within [`WORLD_BOUND`], and planes fit the arena.
+    in_bounds: bool,
+}
+
+impl PackedBrush {
+    /// True when this brush is indexed in the world's BVH (finite, ordered, within [`WORLD_BOUND`]).
+    pub fn is_indexed(&self) -> bool {
+        self.in_bounds
+    }
+}
+
+/// Zero-allocation read view over the packed brushes in a [`CollisionWorld`].
+///
+/// Supports slice-like metadata inspection (`len`, `is_empty`, `get`, `iter`, indexing, and `for b in world.brushes()`)
+/// with zero heap allocations, while [`BrushesView::to_vec`] unpacks owned [`Brush`] values with their planes copied
+/// back out of the flat plane arena for backwards compatibility with callers that clone and rebuild worlds.
+#[derive(Debug, Clone, Copy)]
+pub struct BrushesView<'a> {
+    brushes: &'a [PackedBrush],
+    planes: &'a [Plane],
+}
+
+impl<'a> BrushesView<'a> {
+    pub fn len(&self) -> usize {
+        self.brushes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.brushes.is_empty()
+    }
+
+    pub fn get(&self, index: usize) -> Option<&'a PackedBrush> {
+        self.brushes.get(index)
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'a, PackedBrush> {
+        self.brushes.iter()
+    }
+
+    /// Unpacks every brush into an owned `Vec<Brush>` with its planes copied from the flat arena.
+    pub fn to_vec(&self) -> Vec<Brush> {
+        let mut out = Vec::with_capacity(self.brushes.len());
+        for b in self.brushes {
+            let start = b.plane_start as usize;
+            let end = start.saturating_add(b.plane_len as usize);
+            let planes = self.planes.get(start..end).unwrap_or(&[]).to_vec();
+            out.push(Brush {
+                planes,
+                lo: b.lo,
+                hi: b.hi,
+                source: b.source,
+            });
+        }
+        out
+    }
+}
+
+impl<'a> Deref for BrushesView<'a> {
+    type Target = [PackedBrush];
+
+    fn deref(&self) -> &Self::Target {
+        self.brushes
+    }
+}
+
+impl<'a> Index<usize> for BrushesView<'a> {
+    type Output = PackedBrush;
+
+    fn index(&self, index: usize) -> &Self::Output {
+        &self.brushes[index]
+    }
+}
+
+impl<'a> IntoIterator for BrushesView<'a> {
+    type Item = &'a PackedBrush;
+    type IntoIter = std::slice::Iter<'a, PackedBrush>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.brushes.iter()
+    }
+}
+
+impl<'a> IntoIterator for &BrushesView<'a> {
+    type Item = &'a PackedBrush;
+    type IntoIter = std::slice::Iter<'a, PackedBrush>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.brushes.iter()
+    }
+}
+
+impl PartialEq for BrushesView<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.brushes == other.brushes && self.planes == other.planes
+    }
+}
+
+/// One node in the flattened preorder 3D SAH BVH (**UNVERIFIED** host spatial accelerator).
+///
+/// - Leaf node (`count > 0`): covers `bvh_indices[first_or_right .. first_or_right + count]`.
+/// - Interior node (`count == 0`): left child is immediately `self_idx + 1`, right child is `first_or_right`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct BvhNode {
+    lo: V3,
+    hi: V3,
+    first_or_right: u32,
+    count: u32,
+}
+
+/// The packed brushes, contiguous flat plane arena, and 3D binned SAH BVH over them.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CollisionWorld {
-    brushes: Vec<Brush>,
-    origin: [f64; 2],
-    cell: f64,
-    columns: usize,
-    rows: usize,
-    cells: Vec<Vec<u32>>,
+    brushes: Vec<PackedBrush>,
+    /// Contiguous flat plane arena holding every brush's half-space planes back-to-back.
+    planes: Vec<Plane>,
+    /// Flattened preorder 3D SAH BVH nodes (`root == 0`, empty when no brush is indexed).
+    bvh_nodes: Vec<BvhNode>,
+    /// Original brush indices partitioned by BVH leaves (ascending within each leaf).
+    bvh_indices: Vec<u32>,
     /// Optional set of disabled `Brush::source` tags (empty by default, leaving `--walk` bit-identical).
     disabled_sources: DisabledSources,
 }
 
 impl CollisionWorld {
-    /// A world of `brushes`, in that order. A brush whose bounds are not finite or lie beyond [`WORLD_BOUND`] is kept
-    /// in [`CollisionWorld::brushes`] but left out of the grid, so no trace ever hits it (the constructors refuse
-    /// such brushes; only one built by hand can be one).
+    /// A world of `brushes`, in that order. Packs every brush's half-space planes contiguously into a single flat
+    /// plane arena and builds an iterative 3D 8-bucket binned SAH BVH over all finite, ordered brushes within
+    /// [`WORLD_BOUND`]. A brush whose bounds are not finite or lie beyond [`WORLD_BOUND`] is kept in
+    /// [`CollisionWorld::brushes`] (preserving indices) but left out of the BVH, so no trace ever hits it.
     pub fn new(brushes: Vec<Brush>) -> CollisionWorld {
-        let gridded = |b: &Brush| in_bound(b.lo) && in_bound(b.hi);
-        let (mut lo, mut hi) = ([0.0f64; 2], [0.0f64; 2]);
-        if let Some(first) = brushes.iter().find(|b| gridded(b)) {
-            lo = [first.lo[0], first.lo[1]];
-            hi = [first.hi[0], first.hi[1]];
-        }
-        for b in brushes.iter().filter(|b| gridded(b)) {
-            for i in 0..2 {
-                lo[i] = lo[i].min(b.lo[i]);
-                hi[i] = hi[i].max(b.hi[i]);
+        let total_planes: usize = brushes.iter().fold(0usize, |acc, b| acc.saturating_add(b.planes.len()));
+        let mut planes = Vec::with_capacity(total_planes);
+        let mut packed = Vec::with_capacity(brushes.len());
+        let mut bvh_indices = Vec::with_capacity(brushes.len());
+
+        for (index, brush) in brushes.into_iter().enumerate() {
+            let ordered = brush.lo[0] <= brush.hi[0]
+                && brush.lo[1] <= brush.hi[1]
+                && brush.lo[2] <= brush.hi[2];
+            let bounded = in_bound(brush.lo) && in_bound(brush.hi) && ordered;
+
+            let arena_start = planes.len();
+            let plane_start_u32 = u32::try_from(arena_start).ok();
+            let plane_len_u16 = u16::try_from(brush.planes.len()).ok();
+            let arena_end_fits = plane_len_u16
+                .and_then(|len| arena_start.checked_add(len as usize))
+                .and_then(|end| u32::try_from(end).ok())
+                .is_some();
+
+            let (plane_start, plane_len, indexable) =
+                if let (Some(ps), Some(pl), true) = (plane_start_u32, plane_len_u16, arena_end_fits) {
+                    planes.extend_from_slice(&brush.planes);
+                    (ps, pl, bounded)
+                } else {
+                    (0, 0, false)
+                };
+
+            packed.push(PackedBrush {
+                lo: brush.lo,
+                hi: brush.hi,
+                source: brush.source,
+                plane_start,
+                plane_len,
+                in_bounds: indexable,
+            });
+            if indexable && let Ok(i) = u32::try_from(index) {
+                bvh_indices.push(i);
             }
         }
-        let mut cell = CELL;
-        // Both extents are at most twice the world bound, so each count is far below `MAX_CELLS` after a few
-        // doublings of the cell; `floor_index` caps it anyway.
-        let span = |c: f64| -> (usize, usize) {
-            let cols = floor_index((hi[0] - lo[0]) / c, MAX_CELLS).saturating_add(1);
-            let rows = floor_index((hi[1] - lo[1]) / c, MAX_CELLS).saturating_add(1);
-            (cols, rows)
-        };
-        let (mut columns, mut rows) = span(cell);
-        while columns.saturating_mul(rows) > MAX_CELLS {
-            cell *= 2.0;
-            (columns, rows) = span(cell);
-        }
-        let mut world = CollisionWorld {
-            brushes,
-            origin: lo,
-            cell,
-            columns,
-            rows,
-            cells: vec![Vec::new(); columns * rows],
+
+        let bvh_nodes = build_sah_bvh(&packed, &mut bvh_indices);
+        CollisionWorld {
+            brushes: packed,
+            planes,
+            bvh_nodes,
+            bvh_indices,
             disabled_sources: DisabledSources::new(),
-        };
-        for index in 0..world.brushes.len() {
-            if !gridded(&world.brushes[index]) {
-                continue;
-            }
-            let (lo, hi) = (world.brushes[index].lo, world.brushes[index].hi);
-            let ((c0, r0), (c1, r1)) = (world.cell_of(lo), world.cell_of(hi));
-            for r in r0..=r1 {
-                for c in c0..=c1 {
-                    let slot = r * world.columns + c;
-                    // `index` is below `brushes.len()`, which the caller built in memory: it fits a u32 unless the
-                    // world holds four billion brushes, which no level does; such a brush is left out of the grid.
-                    if let Ok(i) = u32::try_from(index) {
-                        world.cells[slot].push(i);
-                    }
-                }
-            }
         }
-        world
     }
 
-    pub fn brushes(&self) -> &[Brush] {
-        &self.brushes
+    /// Zero-allocation view of the packed brushes (with `.to_vec()` unpacking full [`Brush`] values).
+    pub fn brushes(&self) -> BrushesView<'_> {
+        BrushesView {
+            brushes: &self.brushes,
+            planes: &self.planes,
+        }
+    }
+
+    /// Contiguous half-space plane slice for brush `index` directly inside the flat plane arena.
+    pub fn brush_planes(&self, index: usize) -> Option<&[Plane]> {
+        let b = self.brushes.get(index)?;
+        let start = b.plane_start as usize;
+        let end = start.saturating_add(b.plane_len as usize);
+        self.planes.get(start..end)
+    }
+
+    /// The flat contiguous plane arena storing all brush half-space planes.
+    pub fn plane_arena(&self) -> &[Plane] {
+        &self.planes
+    }
+
+    /// Number of nodes in the flattened 3D SAH BVH (`0` when no brushes are indexed).
+    pub fn bvh_node_count(&self) -> usize {
+        self.bvh_nodes.len()
     }
 
     /// Enables or disables collision against all brushes whose [`Brush::source`] equals `source`.
@@ -490,60 +656,169 @@ impl CollisionWorld {
         self.disabled_sources.len()
     }
 
-    /// The grid cell holding X, Y of `p`, clamped into the grid.
-    fn cell_of(&self, p: V3) -> (usize, usize) {
-        let index = |v: f64, o: f64, n: usize| -> usize { floor_index((v - o) / self.cell, n.saturating_sub(1)) };
-        (index(p[0], self.origin[0], self.columns), index(p[1], self.origin[1], self.rows))
-    }
-
-    /// The brushes whose cells the box `lo`..`hi` touches, ascending, each once.
-    fn candidates(&self, lo: V3, hi: V3) -> Vec<u32> {
-        let ((c0, r0), (c1, r1)) = (self.cell_of(lo), self.cell_of(hi));
-        let mut out = Vec::new();
-        for r in r0..=r1 {
-            for c in c0..=c1 {
-                out.extend_from_slice(&self.cells[r * self.columns + c]);
-            }
-        }
-        out.sort_unstable();
-        out.dedup();
-        out
-    }
-
-    /// Sweeps `shape` from `start` to `end`.
+    /// Sweeps `shape` from `start` to `end` through the 3D SAH BVH using a zero-allocation fixed stack.
     pub fn trace(&self, shape: &Shape, start: V3, end: V3) -> Hit {
         let e = shape.extent();
+        let pad = [e[0] + 1.0, e[1] + 1.0, e[2] + 1.0];
         let mut lo = [0.0; 3];
         let mut hi = [0.0; 3];
         for i in 0..3 {
-            lo[i] = start[i].min(end[i]) - e[i] - 1.0;
-            hi[i] = start[i].max(end[i]) + e[i] + 1.0;
+            lo[i] = start[i].min(end[i]) - pad[i];
+            hi[i] = start[i].max(end[i]) + pad[i];
         }
         let mut best = Hit { fraction: 1.0, end, normal: [0.0; 3], brush: None, start_solid: false };
-        for index in self.candidates(lo, hi) {
-            let brush = &self.brushes[index as usize];
-            if self.disabled_sources.is_disabled(brush.source) {
-                continue;
-            }
-            if (0..3).any(|i| brush.hi[i] < lo[i] || brush.lo[i] > hi[i]) {
-                continue;
-            }
-            match clip(brush, shape, start, end) {
-                Clip::Miss => {}
-                Clip::StartSolid { escapes } => {
-                    best.start_solid = true;
-                    if !escapes {
-                        return Hit { fraction: 0.0, end: start, normal: [0.0; 3], brush: Some(index), start_solid: true };
-                    }
-                }
-                Clip::Hit { fraction, normal } => {
-                    if fraction < best.fraction {
-                        best.fraction = fraction;
-                        best.normal = normal;
-                        best.brush = Some(index);
-                    }
+        if self.bvh_nodes.is_empty() || !is_finite(pad) || !is_finite(start) || !is_finite(end) {
+            return best;
+        }
+
+        // Precompute sweep direction and safe finite reciprocals once per trace.
+        let dir = sub(end, start);
+        let mut inv_dir = [0.0; 3];
+        let mut has_dir = [false; 3];
+        for i in 0..3 {
+            if dir[i].is_finite() && dir[i] != 0.0 {
+                let inv = 1.0 / dir[i];
+                if inv.is_finite() {
+                    inv_dir[i] = inv;
+                    has_dir[i] = true;
                 }
             }
+        }
+
+        let Some(root_entry) = segment_aabb_entry(
+            start,
+            end,
+            &inv_dir,
+            &has_dir,
+            self.bvh_nodes[0].lo,
+            self.bvh_nodes[0].hi,
+            pad,
+        ) else {
+            return best;
+        };
+
+        // Fixed stack-allocated traversal buffer: zero heap allocations per trace.
+        // Because `BVH_MAX_DEPTH == 60`, active stack height is bounded by 61 <= `BVH_STACK_CAP` (64).
+        let mut node_stack = [0u32; BVH_STACK_CAP];
+        let mut entry_stack = [0.0f64; BVH_STACK_CAP];
+        let mut sp: usize = 1;
+        node_stack[0] = 0;
+        entry_stack[0] = root_entry;
+
+        // Track the lowest original brush index returning `StartSolid { escapes: false }` so traversal order
+        // always matches an ascending-index scan bit-for-bit.
+        let mut solid_block_brush: Option<u32> = None;
+
+        while sp > 0 {
+            sp -= 1;
+            let node_idx = node_stack[sp];
+            let node_entry = entry_stack[sp];
+            // Strict `>` pruning preserves exact `fraction` ties and `entry_t == 0.0` start-solid brushes
+            // so the lowest original brush index always wins deterministically.
+            if node_entry > best.fraction {
+                continue;
+            }
+            let node = &self.bvh_nodes[node_idx as usize];
+            if node.count > 0 {
+                let first = node.first_or_right as usize;
+                let last = first + node.count as usize;
+                for &index in &self.bvh_indices[first..last] {
+                    let brush = &self.brushes[index as usize];
+                    if self.disabled_sources.is_disabled(brush.source) {
+                        continue;
+                    }
+                    if (0..3).any(|i| brush.hi[i] < lo[i] || brush.lo[i] > hi[i]) {
+                        continue;
+                    }
+                    let p_start = brush.plane_start as usize;
+                    let p_end = p_start + brush.plane_len as usize;
+                    let planes = &self.planes[p_start..p_end];
+                    match clip_planes(planes, shape, start, end) {
+                        Clip::Miss => {}
+                        Clip::StartSolid { escapes } => {
+                            best.start_solid = true;
+                            if !escapes {
+                                best.fraction = 0.0;
+                                solid_block_brush = Some(match solid_block_brush {
+                                    Some(prev) => prev.min(index),
+                                    None => index,
+                                });
+                            }
+                        }
+                        Clip::Hit { fraction, normal } => {
+                            if solid_block_brush.is_none()
+                                && (fraction < best.fraction
+                                    || (fraction == best.fraction
+                                        && best.brush.map_or(true, |b| index < b)))
+                            {
+                                best.fraction = fraction;
+                                best.normal = normal;
+                                best.brush = Some(index);
+                            }
+                        }
+                    }
+                }
+            } else {
+                let left_idx = node_idx + 1;
+                let right_idx = node.first_or_right;
+                let left = &self.bvh_nodes[left_idx as usize];
+                let right = &self.bvh_nodes[right_idx as usize];
+
+                let hit_left =
+                    segment_aabb_entry(start, end, &inv_dir, &has_dir, left.lo, left.hi, pad)
+                        .filter(|&t| t <= best.fraction);
+                let hit_right =
+                    segment_aabb_entry(start, end, &inv_dir, &has_dir, right.lo, right.hi, pad)
+                        .filter(|&t| t <= best.fraction);
+
+                match (hit_left, hit_right) {
+                    (Some(tl), Some(tr)) => {
+                        debug_assert!(sp + 2 <= BVH_STACK_CAP);
+                        // Push farther child first so the nearer child is popped and tested first.
+                        if sp + 2 <= BVH_STACK_CAP {
+                            if tl <= tr {
+                                node_stack[sp] = right_idx;
+                                entry_stack[sp] = tr;
+                                node_stack[sp + 1] = left_idx;
+                                entry_stack[sp + 1] = tl;
+                            } else {
+                                node_stack[sp] = left_idx;
+                                entry_stack[sp] = tl;
+                                node_stack[sp + 1] = right_idx;
+                                entry_stack[sp + 1] = tr;
+                            }
+                            sp += 2;
+                        }
+                    }
+                    (Some(tl), None) => {
+                        debug_assert!(sp < BVH_STACK_CAP);
+                        if sp < BVH_STACK_CAP {
+                            node_stack[sp] = left_idx;
+                            entry_stack[sp] = tl;
+                            sp += 1;
+                        }
+                    }
+                    (None, Some(tr)) => {
+                        debug_assert!(sp < BVH_STACK_CAP);
+                        if sp < BVH_STACK_CAP {
+                            node_stack[sp] = right_idx;
+                            entry_stack[sp] = tr;
+                            sp += 1;
+                        }
+                    }
+                    (None, None) => {}
+                }
+            }
+        }
+
+        if let Some(solid_idx) = solid_block_brush {
+            return Hit {
+                fraction: 0.0,
+                end: start,
+                normal: [0.0; 3],
+                brush: Some(solid_idx),
+                start_solid: true,
+            };
         }
         if best.brush.is_some() {
             best.end = add(start, scale(sub(end, start), best.fraction));
@@ -552,20 +827,344 @@ impl CollisionWorld {
     }
 }
 
+/// Half the surface area of an axis-aligned box (`dx*dy + dy*dz + dz*dx`), proportional to SAH area.
+#[inline]
+fn half_surface_area(lo: V3, hi: V3) -> f64 {
+    let dx = (hi[0] - lo[0]).max(0.0);
+    let dy = (hi[1] - lo[1]).max(0.0);
+    let dz = (hi[2] - lo[2]).max(0.0);
+    dx * dy + dy * dz + dz * dx
+}
+
+/// Slab intersection of the segment `start..end` (`t in [0, 1]`) against the box `[node_lo - pad, node_hi + pad]`.
+/// Returns the conservative entry parameter `t_enter in [0, 1]` when the segment overlaps the padded box.
+#[inline]
+fn segment_aabb_entry(
+    start: V3,
+    end: V3,
+    inv_dir: &V3,
+    has_dir: &[bool; 3],
+    node_lo: V3,
+    node_hi: V3,
+    pad: V3,
+) -> Option<f64> {
+    let mut t_enter = 0.0f64;
+    let mut t_exit = 1.0f64;
+    for i in 0..3 {
+        let b_lo = node_lo[i] - pad[i];
+        let b_hi = node_hi[i] + pad[i];
+        if has_dir[i] {
+            let inv = inv_dir[i];
+            let t_a = (b_lo - start[i]) * inv;
+            let t_b = (b_hi - start[i]) * inv;
+            let (t0, t1) = if t_a <= t_b { (t_a, t_b) } else { (t_b, t_a) };
+            if t0 > t_enter {
+                t_enter = t0;
+            }
+            if t1 < t_exit {
+                t_exit = t1;
+            }
+            if t_enter > t_exit {
+                return None;
+            }
+        } else {
+            let seg_lo = start[i].min(end[i]);
+            let seg_hi = start[i].max(end[i]);
+            if seg_hi < b_lo || seg_lo > b_hi {
+                return None;
+            }
+        }
+    }
+    Some(t_enter)
+}
+
+/// Builds a flattened preorder 3D 8-bucket binned SAH BVH iteratively (zero recursion depth blowup).
+///
+/// **UNVERIFIED** host spatial accelerator: guarantees depth `<= BVH_MAX_DEPTH` and deterministic tie-breaking.
+fn build_sah_bvh(brushes: &[PackedBrush], indices: &mut [u32]) -> Vec<BvhNode> {
+    if indices.is_empty() {
+        return Vec::new();
+    }
+
+    struct BuildTask {
+        parent_for_right: Option<usize>,
+        start: usize,
+        end: usize,
+        depth: usize,
+    }
+
+    let mut nodes: Vec<BvhNode> = Vec::with_capacity((indices.len() / 2).max(1));
+    let mut build_stack = Vec::with_capacity(BVH_MAX_DEPTH + 2);
+    build_stack.push(BuildTask {
+        parent_for_right: None,
+        start: 0,
+        end: indices.len(),
+        depth: 0,
+    });
+
+    while let Some(task) = build_stack.pop() {
+        let node_idx = nodes.len();
+        if let Some(parent) = task.parent_for_right {
+            nodes[parent].first_or_right = u32::try_from(node_idx).expect("BVH node count fits u32");
+        }
+
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        let mut c_lo = [f64::INFINITY; 3];
+        let mut c_hi = [f64::NEG_INFINITY; 3];
+        for &idx in &indices[task.start..task.end] {
+            let b = &brushes[idx as usize];
+            for axis in 0..3 {
+                lo[axis] = lo[axis].min(b.lo[axis]);
+                hi[axis] = hi[axis].max(b.hi[axis]);
+                let c = 0.5 * (b.lo[axis] + b.hi[axis]);
+                c_lo[axis] = c_lo[axis].min(c);
+                c_hi[axis] = c_hi[axis].max(c);
+            }
+        }
+
+        let count = task.end - task.start;
+        if count <= BVH_LEAF_MAX || task.depth >= BVH_MAX_DEPTH {
+            indices[task.start..task.end].sort_unstable();
+            nodes.push(BvhNode {
+                lo,
+                hi,
+                first_or_right: task.start as u32,
+                count: count as u32,
+            });
+            continue;
+        }
+
+        let parent_area = half_surface_area(lo, hi);
+        let mut best_cost = f64::INFINITY;
+        let mut best_axis: Option<usize> = None;
+        let mut best_bucket: usize = 0;
+
+        for axis in 0..3 {
+            let extent = c_hi[axis] - c_lo[axis];
+            if !extent.is_finite() || extent <= 1e-9 {
+                continue;
+            }
+            let inv_extent = (SAH_BUCKETS as f64) / extent;
+            let mut bucket_count = [0u32; SAH_BUCKETS];
+            let mut bucket_lo = [[f64::INFINITY; 3]; SAH_BUCKETS];
+            let mut bucket_hi = [[f64::NEG_INFINITY; 3]; SAH_BUCKETS];
+
+            for &idx in &indices[task.start..task.end] {
+                let b = &brushes[idx as usize];
+                let c = 0.5 * (b.lo[axis] + b.hi[axis]);
+                let bi = floor_index((c - c_lo[axis]) * inv_extent, SAH_BUCKETS - 1);
+                bucket_count[bi] = bucket_count[bi].saturating_add(1);
+                for k in 0..3 {
+                    bucket_lo[bi][k] = bucket_lo[bi][k].min(b.lo[k]);
+                    bucket_hi[bi][k] = bucket_hi[bi][k].max(b.hi[k]);
+                }
+            }
+
+            let mut left_count = [0u32; SAH_BUCKETS - 1];
+            let mut left_area = [0.0f64; SAH_BUCKETS - 1];
+            let mut cur_lo = [f64::INFINITY; 3];
+            let mut cur_hi = [f64::NEG_INFINITY; 3];
+            let mut cur_count = 0u32;
+            for s in 0..(SAH_BUCKETS - 1) {
+                if bucket_count[s] > 0 {
+                    cur_count = cur_count.saturating_add(bucket_count[s]);
+                    for k in 0..3 {
+                        cur_lo[k] = cur_lo[k].min(bucket_lo[s][k]);
+                        cur_hi[k] = cur_hi[k].max(bucket_hi[s][k]);
+                    }
+                }
+                left_count[s] = cur_count;
+                left_area[s] = if cur_count > 0 {
+                    half_surface_area(cur_lo, cur_hi)
+                } else {
+                    0.0
+                };
+            }
+
+            let mut right_count = [0u32; SAH_BUCKETS - 1];
+            let mut right_area = [0.0f64; SAH_BUCKETS - 1];
+            let mut cur_lo = [f64::INFINITY; 3];
+            let mut cur_hi = [f64::NEG_INFINITY; 3];
+            let mut cur_count = 0u32;
+            for s in (0..(SAH_BUCKETS - 1)).rev() {
+                let rb = s + 1;
+                if bucket_count[rb] > 0 {
+                    cur_count = cur_count.saturating_add(bucket_count[rb]);
+                    for k in 0..3 {
+                        cur_lo[k] = cur_lo[k].min(bucket_lo[rb][k]);
+                        cur_hi[k] = cur_hi[k].max(bucket_hi[rb][k]);
+                    }
+                }
+                right_count[s] = cur_count;
+                right_area[s] = if cur_count > 0 {
+                    half_surface_area(cur_lo, cur_hi)
+                } else {
+                    0.0
+                };
+            }
+
+            // Deterministic forward scan: strict `<` keeps lowest `(axis, bucket)` on exact cost ties.
+            for s in 0..(SAH_BUCKETS - 1) {
+                let lc = left_count[s];
+                let rc = right_count[s];
+                if lc == 0 || rc == 0 {
+                    continue;
+                }
+                let cost = if parent_area > 0.0 {
+                    SAH_TRAVERSAL_COST
+                        + (left_area[s] * f64::from(lc) + right_area[s] * f64::from(rc)) / parent_area
+                } else {
+                    SAH_TRAVERSAL_COST + f64::from(lc.max(rc))
+                };
+                if cost < best_cost {
+                    best_cost = cost;
+                    best_axis = Some(axis);
+                    best_bucket = s;
+                }
+            }
+        }
+
+        let leaf_cost = count as f64;
+        let should_split = best_axis.is_some() && (best_cost < leaf_cost || count > BVH_MAX_UNSPLIT_LEAF);
+        if let (true, Some(axis)) = (should_split, best_axis) {
+            let extent = c_hi[axis] - c_lo[axis];
+            let inv_extent = (SAH_BUCKETS as f64) / extent;
+            let mut mid = task.start;
+            for i in task.start..task.end {
+                let b = &brushes[indices[i] as usize];
+                let c = 0.5 * (b.lo[axis] + b.hi[axis]);
+                let bi = floor_index((c - c_lo[axis]) * inv_extent, SAH_BUCKETS - 1);
+                if bi <= best_bucket {
+                    indices.swap(i, mid);
+                    mid += 1;
+                }
+            }
+            if mid > task.start && mid < task.end {
+                nodes.push(BvhNode {
+                    lo,
+                    hi,
+                    first_or_right: 0,
+                    count: 0,
+                });
+                // Push right first so left is popped immediately next (preorder: left == node_idx + 1).
+                build_stack.push(BuildTask {
+                    parent_for_right: Some(node_idx),
+                    start: mid,
+                    end: task.end,
+                    depth: task.depth + 1,
+                });
+                build_stack.push(BuildTask {
+                    parent_for_right: None,
+                    start: task.start,
+                    end: mid,
+                    depth: task.depth + 1,
+                });
+                continue;
+            }
+        }
+
+        indices[task.start..task.end].sort_unstable();
+        nodes.push(BvhNode {
+            lo,
+            hi,
+            first_or_right: task.start as u32,
+            count: count as u32,
+        });
+    }
+
+    nodes
+}
+
+/// Deterministic horizontal cylinder-separation helper so overlapping pawns (players, NPCs, enemies) smoothly push
+/// apart instead of stacking at the exact same location (**UNVERIFIED** host stand-in — not yet verified against
+/// `Borderlands2.exe`'s pawn encroachment rule).
+///
+/// - Leaves `pos` bit-identically untouched when `others` are well-separated (`dist >= radius + other_radius`),
+///   vertically separated by at least [`PAWN_SEPARATION_Z_BAND`] uu, or when inputs are non-finite / non-positive.
+/// - Clamps the total horizontal displacement per call to `max_push_uu` and preserves `pos[2]`.
+/// - Stays finite and deterministic on coincident centers (`dist <= 1e-9`), pushing along `+X`.
+pub fn resolve_pawn_separation(
+    pos: [f64; 3],
+    radius: f64,
+    others: &[([f64; 3], f64)],
+    max_push_uu: f64,
+) -> [f64; 3] {
+    if !is_finite(pos)
+        || !radius.is_finite()
+        || radius < 0.0
+        || !max_push_uu.is_finite()
+        || max_push_uu <= 0.0
+    {
+        return pos;
+    }
+
+    let mut push_x = 0.0f64;
+    let mut push_y = 0.0f64;
+    let mut overlapped = false;
+
+    for &(other_pos, other_radius) in others {
+        if !is_finite(other_pos) || !other_radius.is_finite() || other_radius < 0.0 {
+            continue;
+        }
+        if (pos[2] - other_pos[2]).abs() >= PAWN_SEPARATION_Z_BAND {
+            continue;
+        }
+        let min_dist = radius + other_radius;
+        if min_dist <= 0.0 {
+            continue;
+        }
+        let dx = pos[0] - other_pos[0];
+        let dy = pos[1] - other_pos[1];
+        let dist_sq = dx * dx + dy * dy;
+        if dist_sq >= min_dist * min_dist {
+            continue;
+        }
+        overlapped = true;
+        let dist = sqrt_f64(dist_sq);
+        let penetration = min_dist - dist;
+        if dist > 1e-9 {
+            let inv = 1.0 / dist;
+            push_x += dx * inv * penetration;
+            push_y += dy * inv * penetration;
+        } else {
+            // Coincident centers: deterministic finite tie-break along +X.
+            push_x += penetration;
+        }
+    }
+
+    if !overlapped {
+        return pos;
+    }
+
+    let push_sq = push_x * push_x + push_y * push_y;
+    if !push_sq.is_finite() || push_sq <= 0.0 {
+        return pos;
+    }
+    let push_len = sqrt_f64(push_sq);
+    let factor = if push_len > max_push_uu {
+        max_push_uu / push_len
+    } else {
+        1.0
+    };
+    let out = [pos[0] + push_x * factor, pos[1] + push_y * factor, pos[2]];
+    if is_finite(out) { out } else { pos }
+}
+
 enum Clip {
     Miss,
     StartSolid { escapes: bool },
     Hit { fraction: f64, normal: V3 },
 }
 
-/// The segment `start`..`end` against `brush` grown by `shape` (module documentation).
-fn clip(brush: &Brush, shape: &Shape, start: V3, end: V3) -> Clip {
+/// The segment `start`..`end` against a contiguous slice of brush `planes` grown by `shape` (module documentation).
+fn clip_planes(planes: &[Plane], shape: &Shape, start: V3, end: V3) -> Clip {
     let mut enter = -1.0f64;
     let mut leave = 1.0f64;
     let mut normal = [0.0; 3];
     let mut starts_out = false;
     let mut ends_out = false;
-    for p in &brush.planes {
+    for p in planes {
         let d = p.d + shape.support(p.n);
         let d1 = dot(p.n, start) - d;
         let d2 = dot(p.n, end) - d;
@@ -666,5 +1265,401 @@ mod tests {
             jamb_hit.blocked() && jamb_hit.fraction < 1.0,
             "solid jamb collision must remain intact: {jamb_hit:?}"
         );
+    }
+
+    /// Deterministic xorshift64 PRNG for synthetic geometry generation (zero external dependencies).
+    struct Rng(u64);
+
+    impl Rng {
+        fn next_u64(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+
+        fn f64_range(&mut self, lo: f64, hi: f64) -> f64 {
+            let u = (self.next_u64() >> 11) as f64 / ((1u64 << 53) as f64);
+            lo + (hi - lo) * u
+        }
+    }
+
+    fn make_cuboid(lo: V3, hi: V3, source: u32) -> Brush {
+        let mut pts = Vec::with_capacity(8);
+        for i in 0..8 {
+            pts.push([
+                if i & 4 == 0 { lo[0] } else { hi[0] },
+                if i & 2 == 0 { lo[1] } else { hi[1] },
+                if i & 1 == 0 { lo[2] } else { hi[2] },
+            ]);
+        }
+        Brush::from_hull(&pts, &[], source).expect("synthetic cuboid brush")
+    }
+
+    fn make_rotated_box(center: V3, half: V3, yaw_rad: f64, source: u32) -> Brush {
+        let mut pts = Vec::with_capacity(8);
+        for i in 0..8 {
+            let local = [
+                if i & 4 == 0 { -half[0] } else { half[0] },
+                if i & 2 == 0 { -half[1] } else { half[1] },
+                if i & 1 == 0 { -half[2] } else { half[2] },
+            ];
+            pts.push(add(center, rotate_z(local, yaw_rad)));
+        }
+        Brush::from_hull(&pts, &[], source).expect("synthetic rotated box")
+    }
+
+    fn make_wedge(origin: V3, run: f64, width: f64, rise: f64, source: u32) -> Brush {
+        let pts = [
+            [origin[0], origin[1], origin[2]],
+            [origin[0], origin[1] + width, origin[2]],
+            [origin[0] + run, origin[1], origin[2]],
+            [origin[0] + run, origin[1] + width, origin[2]],
+            [origin[0] + run, origin[1], origin[2] + rise],
+            [origin[0] + run, origin[1] + width, origin[2] + rise],
+        ];
+        Brush::from_hull(&pts, &[], source).expect("synthetic slope wedge")
+    }
+
+    /// Reference ascending-index brute-force trace matching the original `CollisionWorld` contract.
+    fn brute_force_trace(
+        brushes: &[Brush],
+        world: &CollisionWorld,
+        shape: &Shape,
+        start: V3,
+        end: V3,
+    ) -> Hit {
+        let e = shape.extent();
+        let mut lo = [0.0; 3];
+        let mut hi = [0.0; 3];
+        for i in 0..3 {
+            lo[i] = start[i].min(end[i]) - e[i] - 1.0;
+            hi[i] = start[i].max(end[i]) + e[i] + 1.0;
+        }
+        let mut best = Hit { fraction: 1.0, end, normal: [0.0; 3], brush: None, start_solid: false };
+        for (idx, brush) in brushes.iter().enumerate() {
+            if !in_bound(brush.lo)
+                || !in_bound(brush.hi)
+                || brush.lo[0] > brush.hi[0]
+                || brush.lo[1] > brush.hi[1]
+                || brush.lo[2] > brush.hi[2]
+            {
+                continue;
+            }
+            if !world.is_source_enabled(brush.source) {
+                continue;
+            }
+            if (0..3).any(|i| brush.hi[i] < lo[i] || brush.lo[i] > hi[i]) {
+                continue;
+            }
+            match clip_planes(&brush.planes, shape, start, end) {
+                Clip::Miss => {}
+                Clip::StartSolid { escapes } => {
+                    best.start_solid = true;
+                    if !escapes {
+                        return Hit {
+                            fraction: 0.0,
+                            end: start,
+                            normal: [0.0; 3],
+                            brush: Some(idx as u32),
+                            start_solid: true,
+                        };
+                    }
+                }
+                Clip::Hit { fraction, normal } => {
+                    if fraction < best.fraction {
+                        best.fraction = fraction;
+                        best.normal = normal;
+                        best.brush = Some(idx as u32);
+                    }
+                }
+            }
+        }
+        if best.brush.is_some() {
+            best.end = add(start, scale(sub(end, start), best.fraction));
+        }
+        best
+    }
+
+    fn assert_hit_bit_exact(bvh: Hit, brute: Hit, label: &str) {
+        assert_eq!(bvh.brush, brute.brush, "{label}: brush mismatch: bvh={bvh:?} brute={brute:?}");
+        assert_eq!(
+            bvh.start_solid, brute.start_solid,
+            "{label}: start_solid mismatch: bvh={bvh:?} brute={brute:?}"
+        );
+        assert_eq!(
+            bvh.fraction.to_bits(),
+            brute.fraction.to_bits(),
+            "{label}: fraction bits mismatch: bvh={bvh:?} brute={brute:?}"
+        );
+        for k in 0..3 {
+            assert_eq!(
+                bvh.end[k].to_bits(),
+                brute.end[k].to_bits(),
+                "{label}: end[{k}] bits mismatch: bvh={bvh:?} brute={brute:?}"
+            );
+            assert_eq!(
+                bvh.normal[k].to_bits(),
+                brute.normal[k].to_bits(),
+                "{label}: normal[{k}] bits mismatch: bvh={bvh:?} brute={brute:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sah_bvh_and_flat_plane_arena_are_bit_exact_with_brute_force_over_550_brushes() {
+        let mut rng = Rng(0x5EED_CAFE_BAAD_F00D);
+        let mut brushes = Vec::with_capacity(560);
+
+        // 1. Vertical walls (axis-aligned & rotated): 200 brushes across 3D extents.
+        for i in 0..200u32 {
+            let cx = rng.f64_range(-3000.0, 3000.0);
+            let cy = rng.f64_range(-3000.0, 3000.0);
+            let cz = rng.f64_range(-800.0, 1200.0);
+            let hx = rng.f64_range(8.0, 90.0);
+            let hy = rng.f64_range(40.0, 220.0);
+            let hz = rng.f64_range(60.0, 260.0);
+            let src = i % 16;
+            if i % 2 == 0 {
+                brushes.push(make_cuboid([cx - hx, cy - hy, cz - hz], [cx + hx, cy + hy, cz + hz], src));
+            } else {
+                let yaw = rng.f64_range(-std::f64::consts::PI, std::f64::consts::PI);
+                brushes.push(make_rotated_box([cx, cy, cz], [hx, hy, hz], yaw, src));
+            }
+        }
+
+        // 2. Slopes / ramps: 120 wedge brushes.
+        for i in 0..120u32 {
+            let ox = rng.f64_range(-2800.0, 2800.0);
+            let oy = rng.f64_range(-2800.0, 2800.0);
+            let oz = rng.f64_range(-600.0, 900.0);
+            let run = rng.f64_range(120.0, 420.0);
+            let width = rng.f64_range(120.0, 360.0);
+            let rise = rng.f64_range(60.0, 280.0);
+            brushes.push(make_wedge([ox, oy, oz], run, width, rise, 16 + (i % 8)));
+        }
+
+        // 3. Rotated doorway jamb sliver triangles: 120 triangle brushes.
+        for i in 0..120u32 {
+            let cx = rng.f64_range(-2500.0, 2500.0);
+            let cy = rng.f64_range(-2500.0, 2500.0);
+            let cz = rng.f64_range(-400.0, 800.0);
+            let yaw = rng.f64_range(-std::f64::consts::PI, std::f64::consts::PI);
+            let a = add([cx, cy, cz], rotate_z([-63.6, -7.3, 0.0], yaw));
+            let b = add([cx, cy, cz], rotate_z([-46.3, -6.4, 180.0], yaw));
+            let c = add([cx, cy, cz], rotate_z([-52.7, -2.4, 180.6], yaw));
+            brushes.push(Brush::from_triangle(a, b, c, 24 + (i % 8)).expect("sliver tri"));
+        }
+
+        // 4. Overhanging ceilings and stacked multi-story slabs (stresses true 3D Z splits): 100 brushes.
+        for i in 0..100u32 {
+            let cx = rng.f64_range(-2500.0, 2500.0);
+            let cy = rng.f64_range(-2500.0, 2500.0);
+            let story = f64::from(i % 5) * 320.0 - 400.0;
+            let hx = rng.f64_range(100.0, 320.0);
+            let hy = rng.f64_range(100.0, 320.0);
+            let thick = rng.f64_range(16.0, 48.0);
+            brushes.push(make_cuboid(
+                [cx - hx, cy - hy, story],
+                [cx + hx, cy + hy, story + thick],
+                32 + (i % 8),
+            ));
+        }
+
+        // 5. Exact-tie duplicated pair + double-overlapping start-solid cluster at known coordinates.
+        let tie_a = make_cuboid([100.0, -80.0, 0.0], [180.0, 80.0, 200.0], 40);
+        let tie_b = make_cuboid([100.0, -80.0, 0.0], [180.0, 80.0, 200.0], 41);
+        let overlap_a = make_cuboid([-500.0, -500.0, -200.0], [-200.0, -200.0, 200.0], 42);
+        let overlap_b = make_cuboid([-450.0, -450.0, -150.0], [-250.0, -250.0, 150.0], 43);
+        let escape_box = make_cuboid([400.0, 400.0, 0.0], [600.0, 600.0, 200.0], 44);
+        brushes.extend([tie_a, tie_b, overlap_a, overlap_b, escape_box]);
+
+        // 6. Out-of-bounds hand-made brush (must stay in `brushes()` without polluting BVH).
+        brushes.push(Brush {
+            planes: Vec::new(),
+            lo: [-2_000_000.0; 3],
+            hi: [2_000_000.0; 3],
+            source: 99,
+        });
+
+        assert!(brushes.len() >= 546);
+        let expected_planes: usize = brushes.iter().map(|b| b.planes.len()).sum();
+
+        let world = CollisionWorld::new(brushes.clone());
+        // Verify flat plane arena packing & lossless round-trip.
+        assert_eq!(world.brushes().len(), brushes.len());
+        assert_eq!(world.plane_arena().len(), expected_planes);
+        assert!(world.bvh_node_count() > 20, "expected multi-level 3D BVH, got {}", world.bvh_node_count());
+        for (i, orig) in brushes.iter().enumerate() {
+            assert_eq!(world.brush_planes(i), Some(orig.planes.as_slice()));
+            assert_eq!(world.brushes().get(i).map(|b| (b.lo, b.hi, b.source)), Some((orig.lo, orig.hi, orig.source)));
+        }
+        assert_eq!(world.brushes().to_vec(), brushes);
+
+        let shapes = [
+            Shape::Cylinder { radius: 42.0, half_height: 80.0 },
+            Shape::Capsule { radius: 36.0, half_height: 78.0 },
+            Shape::Cylinder { radius: 0.0, half_height: 0.0 },
+        ];
+
+        let mut hit_count = 0usize;
+        let mut miss_count = 0usize;
+        let mut start_solid_escape_count = 0usize;
+        let mut start_solid_trapped_count = 0usize;
+
+        // Deterministic targeted sweeps (exact tie, double start-solid trapped, start-solid escaping, misses, zero-len).
+        let targeted: [(&str, usize, V3, V3); 8] = [
+            ("exact_tie_prefers_lower_index", 0, [-100.0, 0.0, 100.0], [300.0, 0.0, 100.0]),
+            ("double_start_solid_trapped", 0, [-350.0, -350.0, 0.0], [-340.0, -340.0, 5.0]),
+            ("start_solid_escaping", 0, [500.0, 500.0, 100.0], [900.0, 500.0, 100.0]),
+            ("far_outside_miss", 0, [9000.0, 9000.0, 5000.0], [9500.0, 9500.0, 5200.0]),
+            ("zero_length_inside", 0, [-350.0, -350.0, 0.0], [-350.0, -350.0, 0.0]),
+            ("zero_length_miss", 0, [9000.0, 9000.0, 5000.0], [9000.0, 9000.0, 5000.0]),
+            ("vertical_ceiling_probe", 1, [0.0, 0.0, -1000.0], [0.0, 0.0, 2000.0]),
+            ("point_ray_diagonal", 2, [-3500.0, -3500.0, -900.0], [3500.0, 3500.0, 1400.0]),
+        ];
+
+        for &(label, shape_idx, start, end) in &targeted {
+            let shape = &shapes[shape_idx];
+            let bvh_hit = world.trace(shape, start, end);
+            let brute_hit = brute_force_trace(&brushes, &world, shape, start, end);
+            assert_hit_bit_exact(bvh_hit, brute_hit, label);
+            if bvh_hit.start_solid && bvh_hit.fraction == 0.0 && bvh_hit.blocked() {
+                start_solid_trapped_count += 1;
+            } else if bvh_hit.start_solid {
+                start_solid_escape_count += 1;
+            } else if bvh_hit.blocked() {
+                hit_count += 1;
+            } else {
+                miss_count += 1;
+            }
+        }
+
+        // 400 randomized 3D sweeps across all shapes (with dynamic source toggling halfway through).
+        for step in 0..400usize {
+            if step == 200 {
+                world.set_source_enabled(0, false);
+                world.set_source_enabled(16, false);
+                world.set_source_enabled(40, false);
+            }
+            let shape = &shapes[step % shapes.len()];
+            let start = [
+                rng.f64_range(-3400.0, 3400.0),
+                rng.f64_range(-3400.0, 3400.0),
+                rng.f64_range(-1000.0, 1500.0),
+            ];
+            let end = [
+                start[0] + rng.f64_range(-1200.0, 1200.0),
+                start[1] + rng.f64_range(-1200.0, 1200.0),
+                start[2] + rng.f64_range(-700.0, 700.0),
+            ];
+            let bvh_hit = world.trace(shape, start, end);
+            let brute_hit = brute_force_trace(&brushes, &world, shape, start, end);
+            assert_hit_bit_exact(bvh_hit, brute_hit, &format!("random_sweep_{step}"));
+            if bvh_hit.start_solid && bvh_hit.fraction == 0.0 && bvh_hit.blocked() {
+                start_solid_trapped_count += 1;
+            } else if bvh_hit.start_solid {
+                start_solid_escape_count += 1;
+            } else if bvh_hit.blocked() {
+                hit_count += 1;
+            } else {
+                miss_count += 1;
+            }
+        }
+
+        assert!(hit_count > 50, "expected plentiful hits, got {hit_count}");
+        assert!(miss_count > 10, "expected plentiful misses, got {miss_count}");
+        assert!(start_solid_escape_count >= 1, "expected start-solid escape cases");
+        assert!(start_solid_trapped_count >= 2, "expected start-solid trapped cases");
+    }
+
+    #[test]
+    fn sah_bvh_handles_adversarial_depth_and_coincident_centroids_without_overflow() {
+        let mut brushes = Vec::new();
+        // 1. Exponentially decaying X positions (would produce depth 128 in a naive unbounded BVH).
+        let mut x = 10000.0f64;
+        for i in 0..128u32 {
+            brushes.push(make_cuboid([x, -10.0, -10.0], [x + 5.0, 10.0, 10.0], i));
+            x *= 0.5;
+        }
+        // 2. 64 brushes sharing the exact same centroid (cannot be split by centroid).
+        for i in 0..64u32 {
+            let pad = 20.0 + f64::from(i) * 0.5;
+            brushes.push(make_cuboid(
+                [500.0 - pad, 500.0 - pad, -pad],
+                [500.0 + pad, 500.0 + pad, pad],
+                200 + i,
+            ));
+        }
+
+        let world = CollisionWorld::new(brushes.clone());
+        let shape = Shape::Cylinder { radius: 20.0, half_height: 40.0 };
+        for (start, end) in [
+            ([-50.0, 0.0, 0.0], [12000.0, 0.0, 0.0]),
+            ([12000.0, 0.0, 0.0], [-50.0, 0.0, 0.0]),
+            ([300.0, 500.0, 0.0], [700.0, 500.0, 0.0]),
+            ([500.0, 500.0, 0.0], [500.0, 500.0, 5.0]),
+        ] {
+            let bvh_hit = world.trace(&shape, start, end);
+            let brute_hit = brute_force_trace(&brushes, &world, &shape, start, end);
+            assert_hit_bit_exact(bvh_hit, brute_hit, "adversarial_bvh");
+        }
+    }
+
+    #[test]
+    fn resolve_pawn_separation_pushes_overlapping_leaves_separated_and_handles_coincident() {
+        // 1. Overlapping horizontal cylinders push apart smoothly along separation axis, capped by max_push_uu.
+        let pos = [100.0, 200.0, 50.0];
+        let other = ([150.0, 200.0, 50.0], 42.0); // distance = 50, min_dist = 84, penetration = 34
+        let capped = resolve_pawn_separation(pos, 42.0, &[other], 10.0);
+        assert!(
+            (capped[0] - 90.0).abs() < 1e-9 && (capped[1] - 200.0).abs() < 1e-9 && capped[2] == 50.0,
+            "capped push must move smoothly by max_push_uu along -X while preserving Z: {capped:?}"
+        );
+        let full = resolve_pawn_separation(pos, 42.0, &[other], 100.0);
+        assert!(
+            (full[0] - 66.0).abs() < 1e-9 && (full[1] - 200.0).abs() < 1e-9 && full[2] == 50.0,
+            "uncapped push must resolve exact 34 uu penetration without overshoot: {full:?}"
+        );
+
+        // 2. Well-separated cylinders stay bit-identically untouched.
+        let far = ([250.0, 200.0, 50.0], 42.0); // distance = 150 >= 84
+        assert_eq!(resolve_pawn_separation(pos, 42.0, &[far], 20.0), pos);
+        let touching = ([184.0, 200.0, 50.0], 42.0); // exact boundary distance = 84
+        assert_eq!(resolve_pawn_separation(pos, 42.0, &[touching], 20.0), pos);
+
+        // 3. Pawns on different vertical levels (`|dz| >= PAWN_SEPARATION_Z_BAND`) do not push each other.
+        let upstairs = ([100.0, 200.0, 50.0 + PAWN_SEPARATION_Z_BAND], 42.0);
+        assert_eq!(resolve_pawn_separation(pos, 42.0, &[upstairs], 20.0), pos);
+
+        // 4. Coincident centers stay finite, deterministic, and separate cleanly along +X.
+        let same_a = resolve_pawn_separation(pos, 42.0, &[(pos, 42.0)], 12.0);
+        let same_b = resolve_pawn_separation(pos, 42.0, &[(pos, 42.0)], 12.0);
+        assert_eq!(same_a, same_b);
+        assert!(is_finite(same_a));
+        assert!(
+            (same_a[0] - 112.0).abs() < 1e-9 && same_a[1] == pos[1] && same_a[2] == pos[2],
+            "coincident centers must push finitely by min(min_dist, max_push_uu): {same_a:?}"
+        );
+
+        // 5. Multiple overlapping neighbors clamp total horizontal push magnitude to max_push_uu.
+        let multi = resolve_pawn_separation(
+            [0.0, 0.0, 10.0],
+            40.0,
+            &[([20.0, 0.0, 10.0], 40.0), ([0.0, 20.0, 10.0], 40.0)],
+            15.0,
+        );
+        let disp = sqrt_f64(multi[0] * multi[0] + multi[1] * multi[1]);
+        assert!(
+            (disp - 15.0).abs() < 1e-9 && multi[0] < 0.0 && multi[1] < 0.0 && multi[2] == 10.0,
+            "multi-pawn separation must push away diagonally clamped to 15 uu: {multi:?}"
+        );
+
+        // 6. Non-finite inputs and non-positive max_push leave pos safely untouched.
+        assert_eq!(resolve_pawn_separation(pos, 42.0, &[other], 0.0), pos);
+        assert_eq!(resolve_pawn_separation(pos, 42.0, &[other], -5.0), pos);
+        assert_eq!(resolve_pawn_separation(pos, 42.0, &[([f64::NAN, 0.0, 0.0], 42.0)], 10.0), pos);
     }
 }

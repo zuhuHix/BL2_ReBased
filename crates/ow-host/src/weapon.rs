@@ -69,7 +69,7 @@ use ow_balance::types::{
 };
 use ow_combat::firing::{
     AccuracyPool, Burst, DOT_PERIOD, Kick, KickData, Offset, Vec3 as CombatVec3, accuracy_offset,
-    dot_advance, dot_finish, momentum_velocity,
+    dot_advance, dot_finish, momentum_velocity, multi_projectile_damage,
 };
 use ow_combat::hit::shot::{BulletImpactOutcome, ImpactRecord, plan_shot, process_instant_hit_bullet};
 use ow_combat::hit::{CombatState, HitReport, ShotParts, hit_with};
@@ -95,7 +95,7 @@ use crate::loadout::WeaponFamily;
 use crate::movement::collide::{CollisionWorld, Shape};
 use crate::movement::geom::{V3, add, dot, is_finite, normalize, scale, sub};
 use crate::projectiles::sweep_segment_world_and_pawns;
-use crate::weapon_firing_data::{DamageElement, StatusEffectSpec, TedioreThrowSpec, WeaponFiringProfile};
+use crate::weapon_firing_data::{DamageElement, SpinUpSpec, StatusEffectSpec, TedioreThrowSpec, WeaponFiringProfile};
 
 /// The record a `NotYet` of H4-WEAPON names.
 pub const RECORD: &str = "docs/decisions/2026-11/2026-11-16-61-host-held-weapon-fire-in-the-play-mode-h4-weapon.md";
@@ -221,6 +221,19 @@ impl WeaponStats {
                 self.notifications_not_applied.join(", ")
             )
         }
+    }
+
+    /// Number of listed projectiles fired per trigger pull, clamped to `1..=MAX_HOST_PELLETS`.
+    pub fn listed_pellet_count(&self) -> usize {
+        self.projectiles
+            .map_or(1, |p| {
+                if p.is_finite() {
+                    usize::try_from(trunc_i32_f64(p).max(1)).unwrap_or(1)
+                } else {
+                    1
+                }
+            })
+            .min(MAX_HOST_PELLETS)
     }
 }
 
@@ -1297,27 +1310,150 @@ pub fn apply_spread_to_aim(view: Rotator, offset: Offset) -> V3 {
     normalize(raw).unwrap_or(forward)
 }
 
-/// Request emitted when a Tediore weapon begins reloading with rounds remaining in the magazine
-/// (`WEAPON_PROJECTILES.md:73` confirmed live: damage = `card_damage * rounds_left`, `50%` direct + `50%` splash;
-/// `WEAPON_PROJECTILES.md:74` UNVERIFIED host rule: thrown rounds leave with the gun so reload draws a full fresh
-/// magazine).
+/// Request emitted when a Tediore weapon begins reloading — both on manual mid-mag reload and on empty-mag
+/// reload (`rounds_left == 0`).
+///
+/// Damage scaling (`UNVERIFIED` host rule extending live mid-mag split at `WEAPON_PROJECTILES.md:73`):
+/// `total_throw_damage = card_damage * (1.0 + remaining_rounds as f64)` so an empty-mag throw deals base
+/// weapon-throw damage (`1.0 * card_damage`) and mid-mag throws scale linearly with remaining rounds while
+/// consuming those remaining magazine rounds from reserve on digistruct (`WEAPON_PROJECTILES.md:74`, UNVERIFIED).
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TedioreThrowRequest {
     pub rounds_left: i32,
     pub card_damage: f64,
+    /// Total reload-throw damage (`card_damage * (1.0 + rounds_left.max(0) as f64)`; UNVERIFIED host rule).
+    pub total_throw_damage: f64,
+    /// True when the throw was triggered from an empty magazine (`rounds_left == 0`).
+    pub empty_mag: bool,
     pub element: DamageElement,
     pub status: Option<StatusEffectSpec>,
     pub spec: TedioreThrowSpec,
 }
 
+impl TedioreThrowRequest {
+    /// Total reload-throw explosion damage (`card_damage * (1.0 + remaining_rounds)`).
+    pub const fn total_damage(&self) -> f64 {
+        self.total_throw_damage
+    }
+
+    /// Integer multiplier `1 + rounds_left.max(0)` (>= 1) for callers multiplying `card_damage` by an integer count.
+    pub fn effective_damage_multiplier(&self) -> i32 {
+        1i32.saturating_add(self.rounds_left.max(0))
+    }
+
+    /// Direct-impact portion of [`Self::total_throw_damage`] (`spec.direct_fraction`, default `0.5`).
+    pub fn direct_damage(&self) -> f64 {
+        let frac = if self.spec.direct_fraction.is_finite() {
+            self.spec.direct_fraction.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        if self.total_throw_damage.is_finite() && self.total_throw_damage >= 0.0 {
+            self.total_throw_damage * frac
+        } else {
+            0.0
+        }
+    }
+
+    /// Splash-explosion portion of [`Self::total_throw_damage`] (`spec.splash_fraction`, default `0.5`).
+    pub fn splash_damage(&self) -> f64 {
+        let frac = if self.spec.splash_fraction.is_finite() {
+            self.spec.splash_fraction.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        if self.total_throw_damage.is_finite() && self.total_throw_damage >= 0.0 {
+            self.total_throw_damage * frac
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Computes Tediore reload-throw total damage: `base_damage * (1.0 + remaining_rounds.max(0))`.
+///
+/// Empty-magazine throws (`remaining_rounds == 0`) deal `1.0 * base_damage`; mid-magazine throws scale linearly
+/// with remaining magazine rounds (`UNVERIFIED` host rule). Non-finite or negative `base_damage` returns `0.0`.
+pub fn tediore_throw_damage(base_damage: f64, remaining_rounds: i32) -> f64 {
+    if !(base_damage.is_finite() && base_damage >= 0.0) {
+        return 0.0;
+    }
+    let rem = f64::from(remaining_rounds.max(0));
+    let out = base_damage * (1.0 + rem);
+    if out.is_finite() && out >= 0.0 { out } else { 0.0 }
+}
+
+/// Splits a flat Amp Shield bonus evenly across `listed_pellet_count` pellets following Borderlands 2's verified
+/// per-pellet flat-addition split rule (`WEAPON_PROJECTILES.md` section 3 row "Per-pellet damage";
+/// `ow_combat::firing::multi_projectile_damage`).
+///
+/// Single-pellet weapons (`listed_pellet_count <= 1`) receive 100% of `total_amp_bonus`; multi-pellet weapons
+/// (`listed_pellet_count > 1`, e.g., shotguns `x6`/`x8`/`x12`, double-accessory pistols `x2`) receive
+/// `total_amp_bonus / listed_pellet_count` per pellet so the sum across all listed pellets equals `1x` Amp bonus.
+pub fn amp_bonus_per_pellet(total_amp_bonus: f64, listed_pellet_count: usize) -> f64 {
+    if !(total_amp_bonus.is_finite() && total_amp_bonus > 0.0) {
+        return 0.0;
+    }
+    let pellets = i32::try_from(listed_pellet_count.clamp(1, MAX_HOST_PELLETS)).unwrap_or(1);
+    let per_pellet = multi_projectile_damage(0.0, 0.0, total_amp_bonus, 0.0, 0.0, pellets);
+    if per_pellet.is_finite() && per_pellet > 0.0 {
+        per_pellet
+    } else {
+        0.0
+    }
+}
+
 /// Host stand-in Hyperion reverse-recoil spread floor (`20%` of base spread at sustained fire; UNVERIFIED).
-const HYPERION_MIN_SPREAD_SCALE: f64 = 0.20;
+pub const HYPERION_MIN_SPREAD_SCALE: f64 = 0.20;
 /// Host stand-in Hyperion shots required to narrow spread down to [`HYPERION_MIN_SPREAD_SCALE`] (UNVERIFIED).
-const HYPERION_MAX_SUSTAINED_SHOTS: u32 = 8;
+pub const HYPERION_MAX_SUSTAINED_SHOTS: u32 = 8;
 const HYPERION_RAMP_SHOTS: f64 = 8.0;
 /// Host stand-in Hyperion decay interval per sustained-shot step when trigger is released, seconds (UNVERIFIED).
-const HYPERION_DECAY_STEP_S: f64 = 0.125;
+pub const HYPERION_DECAY_STEP_S: f64 = 0.125;
+/// Host stand-in Hyperion initial shot view-kick scale before stabilization (`1.25x` initial sway; UNVERIFIED).
+pub const HYPERION_INITIAL_KICK_SCALE: f64 = 1.25;
+/// Host stand-in Hyperion stabilized view-kick scale after sustained fire (`0.35x` laser-tight; UNVERIFIED).
+pub const HYPERION_STABILIZED_KICK_SCALE: f64 = 0.35;
+
+/// Host stand-in Vladof automatic spin-up starting fire-rate multiplier when cold (`0.65x`; UNVERIFIED).
+pub const VLADOF_SPIN_UP_MIN_RATE_SCALE: f64 = 0.65;
+/// Host stand-in Vladof automatic spin-up peak fire-rate multiplier when fully spooled (`1.15x`; UNVERIFIED).
+pub const VLADOF_SPIN_UP_MAX_RATE_SCALE: f64 = 1.15;
+/// Host stand-in Vladof automatic spin-up ramp duration while holding the trigger, seconds (`0.9 s`; UNVERIFIED).
+pub const VLADOF_SPIN_UP_DURATION_S: f64 = 0.9;
+/// Host stand-in Vladof automatic spin-down recovery duration after releasing the trigger, seconds (`0.6 s`; UNVERIFIED).
+pub const VLADOF_SPIN_DOWN_DURATION_S: f64 = 0.6;
+
+/// Default [`SpinUpSpec`] approximating Vladof spin-up barrels (`0.65x` starting fire rate -> `1.0x` over `0.9 s`,
+/// spooling down over `0.6 s`; UNVERIFIED host feel curve).
+pub fn vladof_default_spin_up_spec() -> SpinUpSpec {
+    SpinUpSpec {
+        spins_up_to_full_rate: true,
+        start_multiplier: 1.0 / VLADOF_SPIN_UP_MIN_RATE_SCALE,
+        spin_up_duration: VLADOF_SPIN_UP_DURATION_S,
+        spin_down_duration: VLADOF_SPIN_DOWN_DURATION_S,
+    }
+}
+
+/// Host stand-in Hyperion reverse-recoil [`AccuracyPool`] configuration: starts wide at `max_value` (`12°`),
+/// narrows on each shot via negative impulse down to `min_value` (`2°`), and recovers upward (`+8°/s` after `0.2 s`)
+/// once firing stops (UNVERIFIED).
+pub fn hyperion_reverse_accuracy_pool() -> AccuracyPool {
+    let mut pool = AccuracyPool::default();
+    pool.idle_rate = pool.idle_rate.abs();
+    pool.reset(true);
+    pool
+}
+
+/// Standard [`AccuracyPool`] configuration starting tight at `min_value` (`2°`), widening on shots and decaying
+/// downward (`-8°/s` after `0.2 s`).
+pub fn standard_accuracy_pool() -> AccuracyPool {
+    let mut pool = AccuracyPool::default();
+    pool.idle_rate = -pool.idle_rate.abs();
+    pool.reset(false);
+    pool
+}
 
 /// Live Maya skill multipliers applied dynamically onto [`Gun`] firing, reload, magazine, projectile, and combat
 /// resolution (lane SM2-SKILLS-LIVE-AND-POLISH; **UNVERIFIED** host gameplay rule).
@@ -1399,8 +1535,21 @@ pub struct Gun {
     hyperion_sustained_shots: u32,
     /// Elapsed idle time since last Hyperion shot for smooth spread recovery.
     hyperion_decay_accum: f64,
-    /// Pending Tediore reload-throw request queued by [`Gun::begin_reload`].
+    /// Pending Tediore reload-throw request queued by [`Gun::begin_reload`] or empty-mag auto-reload.
     pending_tediore_throw: Option<TedioreThrowRequest>,
+    /// Optional explicit override enabling/disabling Hyperion reverse recoil without mutating `stats`.
+    hyperion_override: Option<bool>,
+    /// Optional explicit override enabling/disabling Tediore reload throw without mutating `stats`.
+    tediore_override: Option<bool>,
+    /// Enables Vladof automatic spin-up (`0.65x -> 1.15x` over `0.9 s`, UNVERIFIED) when no cooked `SpinUpSpec`
+    /// is already enabled on `stats.firing_profile`.
+    vladof_spin_up: bool,
+    /// Active weapon archetype family (used for deterministic ADS breathing sway evaluation).
+    weapon_family: WeaponFamily,
+    /// Continuous weapon clock in seconds (wrapped modulo [`ADS_SWAY_TIME_WRAP_S`]) for smooth ADS sway.
+    weapon_time_s: f64,
+    /// Continuous crouch blend in `0.0..=1.0` (`0.0` standing, `1.0` crouched) for ADS sway damping.
+    crouch_factor: f32,
     /// Player accuracy pool (`D_Resourcepools.PlayerPools.AccuracyPool`: min `2°`, max `12°`, `-8°/s` after `0.2 s`).
     accuracy_pool: AccuracyPool,
     /// Native view kick state (`ow_combat::firing::Kick`: linear target decay + `WeaponKickSpeed` chase).
@@ -1480,6 +1629,14 @@ impl Gun {
             };
             Some(AmmoState { clip_size, in_clip, total_ammo: total, shot_cost: s.shot_cost })
         });
+        let is_hyperion = stats
+            .as_ref()
+            .is_ok_and(|s| s.firing_profile.quirks.hyperion_reverse_recoil);
+        let accuracy_pool = if is_hyperion {
+            hyperion_reverse_accuracy_pool()
+        } else {
+            standard_accuracy_pool()
+        };
         Gun {
             stats,
             skill_modifiers: WeaponSkillModifiers::default(),
@@ -1495,7 +1652,13 @@ impl Gun {
             hyperion_sustained_shots: 0,
             hyperion_decay_accum: 0.0,
             pending_tediore_throw: None,
-            accuracy_pool: AccuracyPool::default(),
+            hyperion_override: None,
+            tediore_override: None,
+            vladof_spin_up: false,
+            weapon_family: WeaponFamily::Pistol,
+            weapon_time_s: 0.0,
+            crouch_factor: 0.0,
+            accuracy_pool,
             kick: Kick::default(),
             kick_data: COOKED_PISTOL_KICK_DATA,
             per_shot_accuracy_impulse: COOKED_DAHL_PISTOL_IMPULSE_DEG,
@@ -1570,6 +1733,20 @@ impl Gun {
         }
     }
 
+    /// Number of listed projectiles fired per shot, clamped to `1..=MAX_HOST_PELLETS`.
+    pub fn listed_pellet_count(&self) -> usize {
+        self.stats.as_ref().map_or(1, WeaponStats::listed_pellet_count)
+    }
+
+    /// Per-pellet base damage plus a flat Amp Shield bonus split evenly across [`Self::listed_pellet_count`]
+    /// following Borderlands 2's verified per-pellet flat-addition split rule (`WEAPON_PROJECTILES.md` section 3
+    /// row "Per-pellet damage"; `amp_bonus_total / pellet_count` per pellet so total Amp across all pellets == `1x`).
+    pub fn effective_pellet_damage_with_amp(&self, amp_bonus_total: f64) -> Result<f64, NotYet> {
+        let base_damage = self.effective_damage()?;
+        let per_pellet_amp = amp_bonus_per_pellet(amp_bonus_total, self.listed_pellet_count());
+        Ok(base_damage + per_pellet_amp)
+    }
+
     /// Computes effective single-pellet damage against `surface` with optional Slag amplification (`2.0x` on
     /// non-Slag elements) and critical hit scaling (`base_crit_mult * skill_modifiers.crit_damage_mult`;
     /// `UNVERIFIED` host rule).
@@ -1580,7 +1757,21 @@ impl Gun {
         is_crit: bool,
         base_crit_mult: f64,
     ) -> Result<f64, NotYet> {
-        let base_damage = self.effective_damage()?;
+        self.compute_shot_damage_with_amp(surface, target_is_slagged, is_crit, base_crit_mult, 0.0)
+    }
+
+    /// Computes effective single-pellet damage against `surface` after applying Borderlands 2's per-pellet Amp
+    /// Shield flat-bonus split (`amp_bonus_total / listed_pellet_count` per pellet) alongside elemental, Slag,
+    /// and critical hit scaling (`UNVERIFIED` host elemental/crit wiring; per-pellet flat split confirmed live).
+    pub fn compute_shot_damage_with_amp(
+        &self,
+        surface: DefenseSurface,
+        target_is_slagged: bool,
+        is_crit: bool,
+        base_crit_mult: f64,
+        amp_bonus_total: f64,
+    ) -> Result<f64, NotYet> {
+        let base_damage = self.effective_pellet_damage_with_amp(amp_bonus_total)?;
         let element = self
             .stats
             .as_ref()
@@ -1726,8 +1917,12 @@ impl Gun {
         kick_fov_ratio(self.current_fov_deg, self.default_fov_deg)
     }
 
-    /// Advances [`AccuracyPool`] and [`Kick`] by `dt` seconds without advancing trigger cooldowns.
+    /// Advances [`AccuracyPool`], [`Kick`], and continuous ADS sway time by `dt` seconds without advancing trigger
+    /// cooldowns.
     pub fn tick_accuracy_and_kick(&mut self, dt: f64) {
+        if dt.is_finite() && dt > 0.0 {
+            self.weapon_time_s = (self.weapon_time_s + dt) % ADS_SWAY_TIME_WRAP_S;
+        }
         self.accuracy_pool.tick(dt);
         self.kick.tick(dt, &self.kick_data);
     }
@@ -1746,8 +1941,264 @@ impl Gun {
         )
     }
 
+    /// Active weapon archetype family used for deterministic ADS breathing sway evaluation.
+    pub const fn weapon_family(&self) -> WeaponFamily {
+        self.weapon_family
+    }
+
+    /// Updates the weapon archetype family used for ADS breathing sway evaluation.
+    pub fn set_weapon_family(&mut self, family: WeaponFamily) {
+        self.weapon_family = family;
+    }
+
+    /// Sets continuous crouch blend in `0.0..=1.0` (`0.0` standing, `1.0` crouched) for ADS sway damping.
+    pub fn set_crouch_factor(&mut self, crouch_factor: f32) {
+        self.crouch_factor = if crouch_factor.is_finite() {
+            crouch_factor.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+    }
+
+    /// Sets binary crouched stance for ADS sway damping (`true` -> `1.0`, `false` -> `0.0`).
+    pub fn set_crouched(&mut self, crouched: bool) {
+        self.crouch_factor = if crouched { 1.0 } else { 0.0 };
+    }
+
+    /// Smooth deterministic ADS breathing sway `(yaw_rad, pitch_rad)` driven by continuous weapon time,
+    /// scaled by `zoom_effect` (`0.0` at hipfire) and `crouch_factor` (`UNVERIFIED` host feel).
+    pub fn ads_sway_offsets_rad(&self) -> (f32, f32) {
+        self.ads_sway_offsets_rad_with_crouch(self.crouch_factor)
+    }
+
+    /// Smooth deterministic ADS breathing sway `(yaw_rad, pitch_rad)` with an explicit `crouch_factor` in
+    /// `0.0..=1.0` (`UNVERIFIED` host feel).
+    pub fn ads_sway_offsets_rad_with_crouch(&self, crouch_factor: f32) -> (f32, f32) {
+        let blend = if self.zoom_effect.is_finite() {
+            self.zoom_effect.clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        evaluate_ads_sway_rad(self.weapon_family, blend, self.weapon_time_s, crouch_factor)
+    }
+
     pub fn hyperion_sustained_shots(&self) -> u32 {
         self.hyperion_sustained_shots
+    }
+
+    /// True when Hyperion reverse-recoil accuracy stabilization is active on this gun.
+    pub fn is_hyperion_reverse_recoil(&self) -> bool {
+        self.hyperion_override.unwrap_or_else(|| {
+            self.stats
+                .as_ref()
+                .is_ok_and(|s| s.firing_profile.quirks.hyperion_reverse_recoil)
+        })
+    }
+
+    /// Explicitly enables or disables Hyperion reverse-recoil stabilization on this gun (idempotent when unchanged;
+    /// reconfigures `accuracy_pool` direction and resting value when switching modes; `UNVERIFIED` curve).
+    pub fn set_hyperion_reverse_recoil(&mut self, enabled: bool) {
+        let was = self.is_hyperion_reverse_recoil();
+        self.hyperion_override = Some(enabled);
+        if was != enabled {
+            self.hyperion_sustained_shots = 0;
+            self.hyperion_decay_accum = 0.0;
+            self.accuracy_pool = if enabled {
+                hyperion_reverse_accuracy_pool()
+            } else {
+                standard_accuracy_pool()
+            };
+        }
+    }
+
+    /// Normalized Hyperion stabilization progress in `0.0..=1.0` (`0.0` initial wide bloom, `1.0` fully stabilized).
+    pub fn hyperion_stabilization(&self) -> f64 {
+        if !self.is_hyperion_reverse_recoil() {
+            return 0.0;
+        }
+        (f64::from(self.hyperion_sustained_shots) / HYPERION_RAMP_SHOTS).clamp(0.0, 1.0)
+    }
+
+    /// Laser-tight minimum spread floor (`base * HYPERION_MIN_SPREAD_SCALE`) for a Hyperion reverse-recoil weapon
+    /// (returns `base` for non-Hyperion weapons; `UNVERIFIED` host curve).
+    pub fn hyperion_min_spread_degrees(&self) -> f64 {
+        let Ok(stats) = &self.stats else {
+            return 0.0;
+        };
+        let base = if stats.spread_degrees.is_finite() && stats.spread_degrees > 0.0 {
+            stats.spread_degrees
+        } else {
+            0.0
+        };
+        if self.is_hyperion_reverse_recoil() {
+            base * HYPERION_MIN_SPREAD_SCALE
+        } else {
+            base
+        }
+    }
+
+    /// Current dynamic bloom in degrees above `accuracy_pool.min_value` (`(value - min_value).max(0.0)`).
+    ///
+    /// For Hyperion reverse-recoil weapons, starts wide (`max_value - min_value = 10°`) and narrows monotonically
+    /// toward `0°` on consecutive shots before recovering on pause; for non-Hyperion weapons, starts at `0°` and
+    /// blooms outward on sustained fire (`UNVERIFIED` host curve).
+    pub fn bloom_degrees(&self) -> f64 {
+        let val = if self.accuracy_pool.value.is_finite() {
+            self.accuracy_pool.value
+        } else {
+            self.accuracy_pool.min_value
+        };
+        let min = if self.accuracy_pool.min_value.is_finite() {
+            self.accuracy_pool.min_value
+        } else {
+            0.0
+        };
+        (val - min).max(0.0)
+    }
+
+    /// Combined effective spread in degrees (`effective_spread_degrees() + bloom_degrees() * (1.0 - zoom_effect)`).
+    ///
+    /// Strictly tightens on sustained fire for Hyperion weapons (from wide initial bloom down toward
+    /// [`Self::hyperion_min_spread_degrees`]) and widens outward for non-Hyperion weapons (`UNVERIFIED` host curve).
+    pub fn effective_total_spread_degrees(&self) -> f64 {
+        let zoom_keep = if self.zoom_effect.is_finite() {
+            (1.0 - self.zoom_effect.clamp(0.0, 1.0)).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        self.effective_spread_degrees() + self.bloom_degrees() * zoom_keep
+    }
+
+    /// True when Tediore reload-throw is active on this gun (either via `stats.firing_profile` or explicit override).
+    pub fn is_tediore_reload_throw_enabled(&self) -> bool {
+        self.tediore_override.unwrap_or_else(|| {
+            self.stats
+                .as_ref()
+                .is_ok_and(|s| s.firing_profile.quirks.tediore_reload_throw.enabled)
+        })
+    }
+
+    /// Explicitly enables or disables Tediore reload-throw on this gun without mutating `stats`.
+    pub fn set_tediore_reload_throw_enabled(&mut self, enabled: bool) {
+        self.tediore_override = Some(enabled);
+    }
+
+    /// True when Vladof automatic spin-up fire-rate ramping (`0.65x -> 1.15x` over `0.9 s`, UNVERIFIED) is active.
+    pub fn is_vladof_spin_up(&self) -> bool {
+        self.vladof_spin_up
+    }
+
+    /// Enables or disables Vladof automatic spin-up fire-rate ramping (`0.65x -> 1.15x` over `0.9 s`, UNVERIFIED).
+    pub fn set_vladof_spin_up(&mut self, enabled: bool) {
+        self.vladof_spin_up = enabled;
+        if !enabled
+            && !self
+                .stats
+                .as_ref()
+                .is_ok_and(|s| s.firing_profile.spin_up.spins_up_to_full_rate)
+        {
+            self.spin_percent = 0.0;
+        }
+    }
+
+    /// Configures Hyperion reverse recoil, Tediore reload-throw, and Vladof automatic spin-up flags from a
+    /// manufacturer name (case-insensitive; `UNVERIFIED` host feel defaults).
+    pub fn set_manufacturer(&mut self, manufacturer: Option<&str>) {
+        let lower = manufacturer.map(|m| m.trim().to_ascii_lowercase()).unwrap_or_default();
+        self.set_hyperion_reverse_recoil(lower.contains("hyperion"));
+        self.set_tediore_reload_throw_enabled(lower.contains("tediore") || lower.contains("tedior"));
+        let is_auto = self.effective_burst_count() == 0;
+        self.set_vladof_spin_up(lower.contains("vladof") && is_auto);
+    }
+
+    /// Configures manufacturer gunplay mechanics and [`WeaponFamily`] together: enables Vladof spin-up for automatic
+    /// Vladof Assault Rifles, Pistols, and Shotguns (excluding Snipers/Launchers), Hyperion reverse recoil, and
+    /// Tediore reload-throw (`UNVERIFIED` host feel defaults).
+    pub fn set_manufacturer_for_family(&mut self, manufacturer: Option<&str>, family: WeaponFamily) {
+        self.weapon_family = family;
+        let lower = manufacturer.map(|m| m.trim().to_ascii_lowercase()).unwrap_or_default();
+        self.set_hyperion_reverse_recoil(lower.contains("hyperion"));
+        self.set_tediore_reload_throw_enabled(lower.contains("tediore") || lower.contains("tedior"));
+        let vladof_spin_family = matches!(
+            family,
+            WeaponFamily::AssaultRifle | WeaponFamily::Pistol | WeaponFamily::Shotgun
+        );
+        let is_auto = self.effective_burst_count() == 0;
+        self.set_vladof_spin_up(lower.contains("vladof") && vladof_spin_family && is_auto);
+    }
+
+    /// Computes the active fire interval in seconds before `skill_modifiers.fire_rate_mult`, applying either a cooked
+    /// `SpinUpSpec` or Vladof's `0.65x -> 1.15x` spin-up curve (`UNVERIFIED`).
+    fn current_base_fire_interval(&self, stats: &WeaponStats) -> f64 {
+        let spin = stats.firing_profile.spin_up;
+        let spin_pct = if self.spin_percent.is_finite() {
+            self.spin_percent.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if spin.spins_up_to_full_rate {
+            let start_mult = if spin.start_multiplier.is_finite() && spin.start_multiplier >= 1.0 {
+                spin.start_multiplier
+            } else {
+                1.0
+            };
+            let raw_interval = ow_combat::firing::fire_interval(
+                stats.fire_interval,
+                true,
+                start_mult,
+                spin_pct,
+            );
+            if raw_interval.is_finite() && raw_interval >= 0.0 {
+                return raw_interval;
+            }
+            return stats.fire_interval.max(0.0);
+        }
+        if self.vladof_spin_up && self.effective_burst_count() == 0 {
+            let rate_scale = VLADOF_SPIN_UP_MIN_RATE_SCALE
+                + (VLADOF_SPIN_UP_MAX_RATE_SCALE - VLADOF_SPIN_UP_MIN_RATE_SCALE) * spin_pct;
+            if rate_scale.is_finite() && rate_scale > 1e-6 && stats.fire_interval.is_finite() && stats.fire_interval > 0.0
+            {
+                return stats.fire_interval / rate_scale;
+            }
+        }
+        stats.fire_interval.max(0.0)
+    }
+
+    /// Current spin-up fire-rate multiplier (`0.65..=1.15` for Vladof spin-up, `base / interval` for cooked
+    /// `SpinUpSpec`, `1.0` otherwise; `UNVERIFIED`).
+    pub fn spin_fire_rate_scale(&self) -> f64 {
+        let Ok(stats) = &self.stats else {
+            return 1.0;
+        };
+        let base = stats.fire_interval;
+        if !(base.is_finite() && base > 0.0) {
+            return 1.0;
+        }
+        let cur = self.current_base_fire_interval(stats);
+        if cur.is_finite() && cur > 1e-6 {
+            base / cur
+        } else {
+            1.0
+        }
+    }
+
+    /// Current effective fire interval in seconds after barrel spin-up and [`WeaponSkillModifiers::fire_rate_mult`].
+    pub fn effective_fire_interval_seconds(&self) -> f64 {
+        let Ok(stats) = &self.stats else {
+            return 0.0;
+        };
+        let base_cur = self.current_base_fire_interval(stats);
+        let fire_rate_mult = f64::from(self.skill_modifiers.fire_rate_mult);
+        if (fire_rate_mult - 1.0).abs() > 1e-6 {
+            (base_cur / fire_rate_mult).max(1e-4)
+        } else {
+            base_cur
+        }
+    }
+
+    /// Effective fire-rate multiplier combining barrel spin-up and [`WeaponSkillModifiers::fire_rate_mult`].
+    pub fn effective_fire_rate_multiplier(&self) -> f64 {
+        self.spin_fire_rate_scale() * f64::from(self.skill_modifiers.fire_rate_mult)
     }
 
     /// Effective burst count for the current stance (Dahl uses `dahl_ads_burst_count` when ADS and falls back to its
@@ -1777,7 +2228,7 @@ impl Gun {
         } else {
             0.0
         };
-        if base <= 0.0 || !stats.firing_profile.quirks.hyperion_reverse_recoil {
+        if base <= 0.0 || !self.is_hyperion_reverse_recoil() {
             return base;
         }
         let progress = (f64::from(self.hyperion_sustained_shots) / HYPERION_RAMP_SHOTS).clamp(0.0, 1.0);
@@ -1841,21 +2292,32 @@ impl Gun {
 
         // Clear any unconsumed previous throw request before evaluating this reload.
         self.pending_tediore_throw = None;
-        // Tediore reload throw (`WEAPON_PROJECTILES.md:73` damage split confirmed live; `:74` refill ammo rule
-        // UNVERIFIED): rounds left leave with the thrown weapon so reload refills a full fresh magazine from reserve.
-        let tediore = stats.firing_profile.quirks.tediore_reload_throw;
-        if tediore.enabled && ammo.in_clip > 0 {
-            let rounds_left = ammo.in_clip;
-            if let Some(ref mut live_ammo) = self.ammo {
+        // Tediore reload throw (`WEAPON_PROJECTILES.md:73` mid-mag damage split confirmed live; `:74` refill ammo rule
+        // & empty-mag base-damage throw `base * (1 + remaining_rounds)` UNVERIFIED): triggers on BOTH mid-mag manual
+        // reload AND empty-mag reload (`rounds_left == 0`). Any remaining magazine rounds leave with the thrown gun
+        // (deducted from reserve) so digistruct draws a fresh magazine.
+        if self.is_tediore_reload_throw_enabled() {
+            let mut tediore = stats.firing_profile.quirks.tediore_reload_throw;
+            if !tediore.enabled {
+                tediore = TedioreThrowSpec::default_enabled();
+            }
+            let rounds_left = ammo.in_clip.max(0);
+            let empty_mag = rounds_left == 0;
+            if rounds_left > 0
+                && let Some(ref mut live_ammo) = self.ammo
+            {
                 live_ammo.in_clip = 0;
                 if let Some(ref mut total) = live_ammo.total_ammo {
                     *total = (*total - rounds_left).max(0);
                 }
             }
             let card_damage = self.effective_damage().unwrap_or(stats.damage);
+            let total_throw_damage = tediore_throw_damage(card_damage, rounds_left);
             self.pending_tediore_throw = Some(TedioreThrowRequest {
                 rounds_left,
                 card_damage,
+                total_throw_damage,
+                empty_mag,
                 element: stats.firing_profile.element,
                 status: stats.firing_profile.status,
                 spec: tediore,
@@ -1888,18 +2350,22 @@ impl Gun {
         if !(dt.is_finite() && dt >= 0.0) {
             return None;
         }
+        if dt > 0.0 {
+            self.weapon_time_s = (self.weapon_time_s + dt) % ADS_SWAY_TIME_WRAP_S;
+        }
         let pressed = held && !self.held_before;
         self.held_before = held;
         if pressed {
             self.burst.press();
         }
 
-        // Tick barrel spin-up (`ow_combat::firing::tick_spin`, NATIVE_WEAPON_FIRING.md section 1.5, UNVERIFIED).
+        let is_hyperion = self.is_hyperion_reverse_recoil();
+        let burst_count = self.effective_burst_count();
+        // Tick barrel spin-up (`ow_combat::firing::tick_spin`, NATIVE_WEAPON_FIRING.md section 1.5, UNVERIFIED)
+        // for both cooked `SpinUpSpec` barrels and Vladof automatic spin-up (`0.65x -> 1.15x` over `0.9 s`).
         if let Ok(stats) = &self.stats {
             let spin = stats.firing_profile.spin_up;
-            if spin.spins_up_to_full_rate {
-                let ammo_ok = self.ammo.is_none_or(|a| a.has_active_ammo() && a.has_ammo());
-                let spinning = self.reloading.is_none() && ammo_ok && self.burst.wants_fire(held);
+            let spin_durations = if spin.spins_up_to_full_rate {
                 let up_dur = if spin.spin_up_duration.is_finite() && spin.spin_up_duration >= 0.0 {
                     spin.spin_up_duration
                 } else {
@@ -1910,6 +2376,15 @@ impl Gun {
                 } else {
                     0.0
                 };
+                Some((up_dur, down_dur))
+            } else if self.vladof_spin_up && burst_count == 0 {
+                Some((VLADOF_SPIN_UP_DURATION_S, VLADOF_SPIN_DOWN_DURATION_S))
+            } else {
+                None
+            };
+            if let Some((up_dur, down_dur)) = spin_durations {
+                let ammo_ok = self.ammo.is_none_or(|a| a.has_active_ammo() && a.has_ammo());
+                let spinning = self.reloading.is_none() && ammo_ok && self.burst.wants_fire(held);
                 let next_spin = ow_combat::firing::tick_spin(
                     if self.spin_percent.is_finite() { self.spin_percent } else { 0.0 },
                     dt,
@@ -1920,7 +2395,7 @@ impl Gun {
                 self.spin_percent = if next_spin.is_finite() { next_spin.clamp(0.0, 1.0) } else { 0.0 };
             }
             // Decay Hyperion reverse-recoil counter when trigger is released or reloading (UNVERIFIED host model).
-            if stats.firing_profile.quirks.hyperion_reverse_recoil
+            if is_hyperion
                 && self.hyperion_sustained_shots > 0
                 && (self.reloading.is_some() || (!held && !self.burst.active()))
             {
@@ -1937,6 +2412,10 @@ impl Gun {
 
         // Advance active reload timer first.
         if let Some(ref mut reload) = self.reloading {
+            if dt > 0.0 && is_hyperion {
+                self.accuracy_pool.tick(dt);
+                self.kick.tick(dt, &self.kick_data);
+            }
             reload.elapsed += dt;
             if !reload.refilled && reload.elapsed + READY >= reload.refill_at {
                 reload.refilled = true;
@@ -1960,7 +2439,11 @@ impl Gun {
         }
 
         if dt > 0.0 && dt.is_finite() {
-            self.accuracy_pool.tick(dt);
+            // For Hyperion reverse recoil, recover bloom upward ONLY after firing stops so slow-firing
+            // Hyperion shotguns/snipers stay stabilized while holding the trigger (UNVERIFIED host curve).
+            if !is_hyperion || (!held && !self.burst.active()) {
+                self.accuracy_pool.tick(dt);
+            }
             self.kick.tick(dt, &self.kick_data);
         }
 
@@ -1988,36 +2471,8 @@ impl Gun {
         }
 
         let mut ammo_spent = 0i32;
-        let burst_count = self.effective_burst_count();
         if let Ok(stats) = &self.stats {
-            let spin = stats.firing_profile.spin_up;
-            let start_mult = if spin.start_multiplier.is_finite() && spin.start_multiplier >= 1.0 {
-                spin.start_multiplier
-            } else {
-                1.0
-            };
-            let spin_pct = if self.spin_percent.is_finite() {
-                self.spin_percent.clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let raw_interval = ow_combat::firing::fire_interval(
-                stats.fire_interval,
-                spin.spins_up_to_full_rate,
-                start_mult,
-                spin_pct,
-            );
-            let base_cur_interval = if raw_interval.is_finite() && raw_interval >= 0.0 {
-                raw_interval
-            } else {
-                stats.fire_interval.max(0.0)
-            };
-            let fire_rate_mult = f64::from(self.skill_modifiers.fire_rate_mult);
-            let cur_interval = if (fire_rate_mult - 1.0).abs() > 1e-6 {
-                (base_cur_interval / fire_rate_mult).max(1e-4)
-            } else {
-                base_cur_interval
-            };
+            let cur_interval = self.effective_fire_interval_seconds();
             let ended_multi_burst = self.burst.shot(burst_count);
             let next_delay = if ended_multi_burst && stats.burst_interval.is_finite() && stats.burst_interval > 0.0 {
                 let bi = ow_combat::firing::burst_interval(stats.burst_interval, cur_interval, stats.fire_interval);
@@ -2027,19 +2482,30 @@ impl Gun {
             };
             self.cooldown += next_delay;
 
-            if stats.firing_profile.quirks.hyperion_reverse_recoil {
+            let impulse = self.per_shot_accuracy_impulse;
+            if is_hyperion {
+                // Hyperion reverse recoil: initial shots kick wider and each consecutive shot tightens bloom
+                // and view kick monotonically down toward the laser-tight floor (UNVERIFIED host curve).
+                let stab_before = (f64::from(self.hyperion_sustained_shots) / HYPERION_RAMP_SHOTS).clamp(0.0, 1.0);
+                let kick_scale = HYPERION_INITIAL_KICK_SCALE
+                    - (HYPERION_INITIAL_KICK_SCALE - HYPERION_STABILIZED_KICK_SCALE) * stab_before;
                 self.hyperion_sustained_shots =
                     self.hyperion_sustained_shots.saturating_add(1).min(HYPERION_MAX_SUSTAINED_SHOTS);
                 self.hyperion_decay_accum = 0.0;
+                self.accuracy_pool.impulse(-impulse.abs());
+                let kick_ru = Kick::amount(impulse.abs() * kick_scale, self.zoom_effect, self.kick_data.zoom_multiplier);
+                let fov_ratio = self.kick_fov_ratio();
+                let r2 = if self.kick_shot_seq.is_multiple_of(2) { 0.75 } else { 0.25 };
+                self.kick_shot_seq = self.kick_shot_seq.wrapping_add(1);
+                self.kick.add(kick_ru, &self.kick_data, fov_ratio, 0.85, r2);
+            } else {
+                self.accuracy_pool.impulse(impulse);
+                let kick_ru = Kick::amount(impulse, self.zoom_effect, self.kick_data.zoom_multiplier);
+                let fov_ratio = self.kick_fov_ratio();
+                let r2 = if self.kick_shot_seq.is_multiple_of(2) { 0.75 } else { 0.25 };
+                self.kick_shot_seq = self.kick_shot_seq.wrapping_add(1);
+                self.kick.add(kick_ru, &self.kick_data, fov_ratio, 0.85, r2);
             }
-
-            let impulse = self.per_shot_accuracy_impulse;
-            self.accuracy_pool.impulse(impulse);
-            let kick_ru = Kick::amount(impulse, self.zoom_effect, self.kick_data.zoom_multiplier);
-            let fov_ratio = self.kick_fov_ratio();
-            let r2 = if self.kick_shot_seq.is_multiple_of(2) { 0.75 } else { 0.25 };
-            self.kick_shot_seq = self.kick_shot_seq.wrapping_add(1);
-            self.kick.add(kick_ru, &self.kick_data, fov_ratio, 0.85, r2);
 
             if let Some(ref mut ammo) = self.ammo {
                 if ammo.shot_cost > 0 {
@@ -2938,8 +3404,80 @@ pub const fn foreground_fov_deg_for_family(family: WeaponFamily) -> f32 {
     }
 }
 
-/// Smooth Aim Down Sights (ADS) zoom, accuracy-pool scaling, recoil-anim scaling, and scoped-lens overlay controller
-/// (lanes WD1 / WE1 / P3-VIEWMODEL).
+/// Sniper rifle ADS breathing sway peak horizontal yaw amplitude, degrees (`UNVERIFIED` host feel).
+pub const ADS_SWAY_SNIPER_YAW_DEG: f64 = 0.45;
+/// Sniper rifle ADS breathing sway peak vertical pitch amplitude, degrees (`UNVERIFIED` host feel).
+pub const ADS_SWAY_SNIPER_PITCH_DEG: f64 = 0.42;
+/// Crouch damping multiplier applied to ADS breathing sway at full crouch (`0.45` = 55% damping; `UNVERIFIED`).
+pub const ADS_SWAY_CROUCH_SCALE: f64 = 0.45;
+/// Periodic wrap modulus for continuous ADS sway time, seconds, keeping long sessions numerically tight (`UNVERIFIED`).
+pub const ADS_SWAY_TIME_WRAP_S: f64 = 10_000.0;
+
+/// Peak ADS breathing sway `(yaw_deg, pitch_deg)` for each weapon family (`UNVERIFIED` host feel):
+/// - Sniper rifles: gentle figure-8 breathing sway (`~0.42..0.45 deg` peak);
+/// - Launchers / ARs / Shotguns / SMGs / Pistols: subtle micro-sway (`~0.04..0.08 deg` peak).
+pub const fn ads_sway_peak_deg_for_family(family: WeaponFamily) -> (f64, f64) {
+    match family {
+        WeaponFamily::SniperRifle => (ADS_SWAY_SNIPER_YAW_DEG, ADS_SWAY_SNIPER_PITCH_DEG),
+        WeaponFamily::Launcher => (0.08, 0.07),
+        WeaponFamily::AssaultRifle => (0.06, 0.055),
+        WeaponFamily::Shotgun => (0.06, 0.055),
+        WeaponFamily::Smg => (0.05, 0.048),
+        WeaponFamily::Pistol => (0.045, 0.043),
+    }
+}
+
+/// Fundamental ADS breathing sway frequency in Hz for each weapon family (`UNVERIFIED` host feel).
+pub const fn ads_sway_freq_hz_for_family(family: WeaponFamily) -> f64 {
+    match family {
+        WeaponFamily::SniperRifle => 0.25,
+        WeaponFamily::Launcher => 0.28,
+        WeaponFamily::AssaultRifle | WeaponFamily::Shotgun => 0.30,
+        WeaponFamily::Smg | WeaponFamily::Pistol => 0.32,
+    }
+}
+
+/// Deterministic smooth ADS / sniper scope breathing sway evaluator returning `(yaw_rad, pitch_rad)`
+/// driven by continuous `time_s` via `ow_core::num::{sin_f64, cos_f64}` (`UNVERIFIED` host feel).
+///
+/// - Returns exact `(0.0, 0.0)` when `ads_blend <= 0.0` (hipfire) or on non-finite inputs.
+/// - Smoothly scales amplitude by `smoothstep(ads_blend)` during ADS entry/exit and damps further by
+///   `crouch_factor` (`0.0` standing -> `1.0x`, `1.0` crouched -> [`ADS_SWAY_CROUCH_SCALE`]).
+/// - Uses a Lissajous figure-8 breathing wave (`yaw = sin(theta)`, `pitch = 0.85 * sin(2*theta) + 0.15 * cos(3*theta)`),
+///   strictly bounded within `±ads_sway_peak_deg_for_family(family)`.
+pub fn evaluate_ads_sway_rad(
+    family: WeaponFamily,
+    ads_blend: f32,
+    time_s: f64,
+    crouch_factor: f32,
+) -> (f32, f32) {
+    if !ads_blend.is_finite() || ads_blend <= 0.0 || !time_s.is_finite() {
+        return (0.0, 0.0);
+    }
+    let blend = f64::from(smoothstep_01(ads_blend));
+    if blend <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let crouch = if crouch_factor.is_finite() {
+        f64::from(crouch_factor.clamp(0.0, 1.0))
+    } else {
+        0.0
+    };
+    let crouch_scale = 1.0 - (1.0 - ADS_SWAY_CROUCH_SCALE) * crouch;
+    let (yaw_deg, pitch_deg) = ads_sway_peak_deg_for_family(family);
+    let freq = ads_sway_freq_hz_for_family(family);
+    let theta = (time_s * freq * std::f64::consts::TAU) % std::f64::consts::TAU;
+    let yaw_wave = sin_f64(theta);
+    let pitch_wave = 0.85 * sin_f64(2.0 * theta) + 0.15 * cos_f64(3.0 * theta);
+    let yaw_rad = yaw_deg.to_radians() * blend * crouch_scale * yaw_wave;
+    let pitch_rad = pitch_deg.to_radians() * blend * crouch_scale * pitch_wave;
+    let yaw_f32 = if yaw_rad.is_finite() { yaw_rad as f32 } else { 0.0 };
+    let pitch_f32 = if pitch_rad.is_finite() { pitch_rad as f32 } else { 0.0 };
+    (yaw_f32, pitch_f32)
+}
+
+/// Smooth Aim Down Sights (ADS) zoom, accuracy-pool scaling, recoil-anim scaling, breathing sway, and scoped-lens
+/// overlay controller (lanes WD1 / WE1 / P3-VIEWMODEL / WB-5).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AdsState {
     pub aiming: bool,
@@ -2951,6 +3489,10 @@ pub struct AdsState {
     optic_kind: WeaponOpticKind,
     /// Per-weapon `ZoomedRecoilAnimScale` (`0.1` class default, `0.9` Maliwan; `NATIVE_WEAPON_TRIGGER_AMMO.md` sec 5).
     zoomed_recoil_anim_scale: f32,
+    /// Continuous weapon clock in seconds (wrapped modulo [`ADS_SWAY_TIME_WRAP_S`]) driving deterministic ADS sway.
+    sway_time_s: f64,
+    /// Continuous crouch blend in `0.0..=1.0` (`0.0` standing, `1.0` crouched) damping ADS breathing sway.
+    crouch_factor: f32,
 }
 
 impl Default for AdsState {
@@ -2970,6 +3512,8 @@ impl AdsState {
             weapon_family: family,
             optic_kind,
             zoomed_recoil_anim_scale: DEFAULT_ZOOMED_RECOIL_ANIM_SCALE,
+            sway_time_s: 0.0,
+            crouch_factor: 0.0,
         }
     }
 
@@ -3084,19 +3628,72 @@ impl AdsState {
         self.aiming = aiming;
     }
 
-    /// Advances [`AdsState::blend`] smoothly over `dt` seconds (`0.20 s` in, `0.20 s` out; NaN/Inf-safe).
+    /// Advances [`AdsState::blend`] smoothly over `dt` seconds (`0.20 s` in, `0.20 s` out; NaN/Inf-safe) and
+    /// increments continuous ADS breathing sway time.
     pub fn step(&mut self, dt: f32) {
         let cur = if self.blend.is_finite() { self.blend.clamp(0.0, 1.0) } else { 0.0 };
         if !(dt.is_finite() && dt > 0.0) {
             self.blend = cur;
             return;
         }
+        self.sway_time_s = (self.sway_time_s + f64::from(dt)) % ADS_SWAY_TIME_WRAP_S;
         let next = if self.aiming {
             cur + dt / ADS_IN_DURATION_S
         } else {
             cur - dt / ADS_OUT_DURATION_S
         };
         self.blend = if next.is_finite() { next.clamp(0.0, 1.0) } else { 0.0 };
+    }
+
+    /// Active [`WeaponFamily`] configured on this ADS controller.
+    pub const fn weapon_family(&self) -> WeaponFamily {
+        self.weapon_family
+    }
+
+    /// Continuous ADS sway phase clock in seconds.
+    pub fn sway_time_s(&self) -> f64 {
+        self.sway_time_s
+    }
+
+    /// Updates continuous crouch blend in `0.0..=1.0` (`0.0` standing, `1.0` crouched) for ADS breathing sway damping.
+    pub fn set_crouch_factor(&mut self, crouch_factor: f32) {
+        self.crouch_factor = if crouch_factor.is_finite() {
+            crouch_factor.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+    }
+
+    /// Updates binary crouch state (`true` -> `1.0`, `false` -> `0.0`) for ADS breathing sway damping.
+    pub fn set_crouched(&mut self, crouched: bool) {
+        self.crouch_factor = if crouched { 1.0 } else { 0.0 };
+    }
+
+    /// Current crouch damping blend in `0.0..=1.0`.
+    pub fn crouch_factor(&self) -> f32 {
+        self.crouch_factor
+    }
+
+    /// Smooth deterministic ADS breathing sway `(yaw_rad, pitch_rad)` driven by continuous weapon time
+    /// (`0.0` at hipfire, figure-8 breathing sway on snipers, subtle micro-sway on other families; `UNVERIFIED`).
+    pub fn ads_sway_offsets_rad(&self) -> (f32, f32) {
+        self.ads_sway_offsets_rad_with_crouch(self.crouch_factor)
+    }
+
+    /// Smooth deterministic ADS breathing sway `(yaw_rad, pitch_rad)` with an explicit `crouch_factor` in `0.0..=1.0`
+    /// (`UNVERIFIED` host feel).
+    pub fn ads_sway_offsets_rad_with_crouch(&self, crouch_factor: f32) -> (f32, f32) {
+        evaluate_ads_sway_rad(self.weapon_family, self.blend, self.sway_time_s, crouch_factor)
+    }
+
+    /// Smooth deterministic ADS breathing sway `(yaw_ru, pitch_ru)` converted to UE3 rotator units (`65536 / TAU`)
+    /// so `play.rs` / `camera.rs` can add it directly as a pure view offset (`UNVERIFIED` host feel).
+    pub fn ads_sway_offsets_rotator_units(&self, crouch_factor: f32) -> (i32, i32) {
+        let (yaw_rad, pitch_rad) = self.ads_sway_offsets_rad_with_crouch(crouch_factor);
+        let rad_to_ru = 65_536.0 / std::f64::consts::TAU;
+        let yaw_ru = trunc_i32_f64((f64::from(yaw_rad) * rad_to_ru).clamp(-16_384.0, 16_384.0).round());
+        let pitch_ru = trunc_i32_f64((f64::from(pitch_rad) * rad_to_ru).clamp(-16_384.0, 16_384.0).round());
+        (yaw_ru, pitch_ru)
     }
 
     /// Smoothstepped ADS blend weight in `0.0..=1.0`.
@@ -4166,10 +4763,16 @@ mod firing_profile_tests {
         assert!(gun.abort_reload());
         assert!(gun.take_pending_tediore_throw().is_none(), "abort_reload must clear stale throw");
 
-        // Subsequent reload on empty clip must NOT emit a stale TedioreThrowRequest.
+        // Subsequent reload on empty clip emits an empty-mag base-damage Tediore throw (rounds_left == 0),
+        // never re-emitting the aborted 6-round throw.
         let (started, req) = gun.begin_reload_with_throw();
         assert!(started);
-        assert!(req.is_none(), "empty-mag reload must not emit a Tediore throw");
+        let empty_req = req.expect("empty-mag reload on a Tediore weapon must emit a base-damage throw");
+        assert_eq!(empty_req.rounds_left, 0);
+        assert!(empty_req.empty_mag);
+        assert!((empty_req.card_damage - 40.0).abs() < 1e-6);
+        assert!((empty_req.total_throw_damage - 40.0).abs() < 1e-6);
+        assert_eq!(empty_req.effective_damage_multiplier(), 1);
     }
 
     #[test]
