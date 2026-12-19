@@ -30,4 +30,5 @@ pub mod tactical_map;
 pub mod terrain;
 pub mod texture;
 pub mod tfc;
+pub mod vog_assets;
 pub mod wwise;
