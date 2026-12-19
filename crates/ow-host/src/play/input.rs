@@ -81,6 +81,8 @@ pub struct ActionBridge {
     pub(super) ads_held: Arc<AtomicBool>,
     pub(super) interact_held: Arc<AtomicBool>,
     pub(super) crouch_held: Arc<AtomicBool>,
+    pub(super) crouch_toggled: Arc<AtomicBool>,
+    pub(super) crouch_toggle_clear_requested: Arc<AtomicBool>,
     pub(super) restore_grab_requested: Arc<AtomicBool>,
     pub(super) projectile_visuals: Arc<Mutex<ProjectileVisualFrame>>,
 }
@@ -127,14 +129,45 @@ impl ActionBridge {
         self.interact_held.load(Ordering::Relaxed)
     }
 
-    /// Publishes whether hold-to-crouch (`Left Ctrl`) is currently held (lane P3-MOVEMENT; UNVERIFIED).
+    /// Publishes whether hold-to-crouch (`Left Ctrl` / `Right Ctrl`) is currently held (lanes P3-MOVEMENT / WA-9; UNVERIFIED).
     pub fn set_crouch_held(&self, held: bool) {
         self.crouch_held.store(held, Ordering::Relaxed);
     }
 
-    /// True while hold-to-crouch (`Left Ctrl`) is held during interactive play (lane P3-MOVEMENT; UNVERIFIED).
+    /// True while hold-to-crouch (`Left Ctrl` / `Right Ctrl`) is held during interactive play (lanes P3-MOVEMENT / WA-9; UNVERIFIED).
     pub fn is_crouch_held(&self) -> bool {
         self.crouch_held.load(Ordering::Relaxed)
+    }
+
+    /// Publishes whether toggle-to-crouch (`C`) is currently latched (lane WA-9; UNVERIFIED).
+    pub fn set_crouch_toggled(&self, toggled: bool) {
+        self.crouch_toggled.store(toggled, Ordering::Relaxed);
+    }
+
+    /// True while toggle-to-crouch (`C`) is latched during interactive play (lane WA-9; UNVERIFIED).
+    pub fn is_crouch_toggled(&self) -> bool {
+        self.crouch_toggled.load(Ordering::Relaxed)
+    }
+
+    /// True while crouch is wanted via hold (`Left Ctrl` / `Right Ctrl`) or toggle (`C`) and no modal menu is open
+    /// (lane WA-9; UNVERIFIED).
+    pub fn crouch_wanted(&self) -> bool {
+        (self.is_crouch_held() || self.is_crouch_toggled()) && !self.is_modal_open()
+    }
+
+    /// Clears latched toggle-crouch (e.g. on respawn, FFYL, or vehicle entry) and signals [`InputCollector`]
+    /// so it does not re-publish stale toggle state on the next frame (lane WA-9; UNVERIFIED).
+    pub fn clear_crouch_toggle(&self) {
+        self.crouch_toggled.store(false, Ordering::Relaxed);
+        self.crouch_toggle_clear_requested.store(true, Ordering::Relaxed);
+    }
+
+    pub(super) fn is_crouch_toggle_clear_requested(&self) -> bool {
+        self.crouch_toggle_clear_requested.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn take_crouch_toggle_clear(&self) -> bool {
+        self.crouch_toggle_clear_requested.swap(false, Ordering::Relaxed)
     }
 
     /// Queues a native Scaleform Vending Machine mouse click action for [`PlayWorld::step`].
@@ -576,8 +609,13 @@ pub struct InputCollector {
     pub(super) melee: bool,
     /// Interact (`E`) held state for FFYL Give Up hold progression (Wave 2).
     pub(super) interact_held: bool,
-    /// Hold-to-crouch (`ControlLeft`) held state (lane P3-MOVEMENT; UNVERIFIED).
+    /// Hold-to-crouch (`ControlLeft` / `ControlRight`) held state (lanes P3-MOVEMENT / WA-9; UNVERIFIED).
     pub(super) crouch_held: bool,
+    /// Per-side hold-crouch tracking so releasing one Control key while holding the other stays crouched (lane WA-9).
+    pub(super) crouch_left_held: bool,
+    pub(super) crouch_right_held: bool,
+    /// Toggle-to-crouch (`KeyC`) latched state; cleared by Sprint, Jump, modal open, or focus loss (lane WA-9; UNVERIFIED).
+    pub(super) crouch_toggled: bool,
     /// Interact (`E`), reload (`R`), and Phaselock (`F`) presses latched since the last message (lane H-PLAY-SYNC).
     pub(super) interact: bool,
     pub(super) reload: bool,
@@ -693,9 +731,41 @@ impl InputCollector {
         self.ads_held
     }
 
-    /// Whether hold-to-crouch (`ControlLeft`) is currently held during interactive play (lane P3-MOVEMENT; UNVERIFIED).
+    /// Whether hold-to-crouch (`ControlLeft` / `ControlRight`) is currently held during interactive play
+    /// (lanes P3-MOVEMENT / WA-9; UNVERIFIED).
     pub fn crouch_held(&self) -> bool {
         self.crouch_held
+    }
+
+    /// Whether toggle-to-crouch (`KeyC`) is currently latched during interactive play (lane WA-9; UNVERIFIED).
+    pub fn crouch_toggled(&self) -> bool {
+        let cleared_by_bridge = self
+            .action_bridge
+            .as_ref()
+            .is_some_and(ActionBridge::is_crouch_toggle_clear_requested);
+        self.crouch_toggled && !cleared_by_bridge
+    }
+
+    /// True when crouch is requested via hold (`ControlLeft` / `ControlRight`) or toggle (`KeyC`)
+    /// and no modal menu is open (lane WA-9; UNVERIFIED).
+    pub fn crouch_wanted(&self) -> bool {
+        (self.crouch_held || self.crouch_toggled()) && !self.wants_cursor_released()
+    }
+
+    /// Clears latched toggle-crouch on both the collector and its connected [`ActionBridge`] (lane WA-9; UNVERIFIED).
+    pub fn clear_crouch_toggle(&mut self) {
+        self.crouch_toggled = false;
+        if let Some(bridge) = &self.action_bridge {
+            let _ = bridge.take_crouch_toggle_clear();
+            bridge.set_crouch_toggled(false);
+        }
+    }
+
+    fn sync_crouch_bridge(&self) {
+        if let Some(bridge) = &self.action_bridge {
+            bridge.set_crouch_held(self.crouch_held);
+            bridge.set_crouch_toggled(self.crouch_toggled);
+        }
     }
 
     /// The host says whether mouse motion should turn the view (the cursor is grabbed, or grabbing was refused and
@@ -717,13 +787,18 @@ impl InputCollector {
             self.fire_press = false;
             self.ads_held = false;
             self.interact_held = false;
+            self.crouch_left_held = false;
+            self.crouch_right_held = false;
             self.crouch_held = false;
+            self.crouch_toggled = false;
             self.grenade_throw = false;
             self.melee = false;
             if let Some(bridge) = &self.action_bridge {
                 bridge.set_ads_held(false);
                 bridge.set_interact_held(false);
+                let _ = bridge.take_crouch_toggle_clear();
                 bridge.set_crouch_held(false);
+                bridge.set_crouch_toggled(false);
             }
         }
     }
@@ -852,7 +927,18 @@ impl InputCollector {
             KeyCode::BracketRight | KeyCode::Period if press => {
                 self.ui_status_tab_cycle = self.ui_status_tab_cycle.saturating_add(1);
             }
-            KeyCode::KeyC if press => self.ui_compare = true,
+            KeyCode::KeyC if press => {
+                self.ui_compare = true;
+                if !self.wants_cursor_released() {
+                    if let Some(bridge) = &self.action_bridge
+                        && bridge.take_crouch_toggle_clear()
+                    {
+                        self.crouch_toggled = false;
+                    }
+                    self.crouch_toggled = !self.crouch_toggled;
+                    self.sync_crouch_bridge();
+                }
+            }
             KeyCode::PageDown if press => self.ui_sort = self.ui_sort.saturating_add(1),
             KeyCode::PageUp if press => self.ui_sort = self.ui_sort.saturating_sub(1),
             KeyCode::KeyG if press => {
@@ -902,17 +988,38 @@ impl InputCollector {
             KeyCode::Digit2 if press => self.slot_select = Some(2),
             KeyCode::Digit3 if press => self.slot_select = Some(3),
             KeyCode::Digit4 if press => self.slot_select = Some(4),
-            KeyCode::ShiftLeft | KeyCode::ShiftRight => self.held.fast = down,
+            KeyCode::ShiftLeft | KeyCode::ShiftRight => {
+                self.held.fast = down;
+                if press {
+                    self.crouch_toggled = false;
+                    if let Some(bridge) = &self.action_bridge {
+                        let _ = bridge.take_crouch_toggle_clear();
+                        bridge.set_crouch_toggled(false);
+                    }
+                }
+            }
             KeyCode::ControlLeft => {
-                let held = down && !self.wants_cursor_released();
-                self.crouch_held = held;
+                self.crouch_left_held = down && !self.wants_cursor_released();
+                self.crouch_held = self.crouch_left_held || self.crouch_right_held;
                 if let Some(bridge) = &self.action_bridge {
-                    bridge.set_crouch_held(held);
+                    bridge.set_crouch_held(self.crouch_held);
+                }
+            }
+            KeyCode::ControlRight => {
+                self.crouch_right_held = down && !self.wants_cursor_released();
+                self.crouch_held = self.crouch_left_held || self.crouch_right_held;
+                if let Some(bridge) = &self.action_bridge {
+                    bridge.set_crouch_held(self.crouch_held);
                 }
             }
             KeyCode::Space if press => {
                 self.jump = true;
                 self.ui_skill_confirm = true;
+                self.crouch_toggled = false;
+                if let Some(bridge) = &self.action_bridge {
+                    let _ = bridge.take_crouch_toggle_clear();
+                    bridge.set_crouch_toggled(false);
+                }
             }
             _ => {}
         }
@@ -990,13 +1097,18 @@ impl InputCollector {
         self.drag_look = false;
         self.ads_held = false;
         self.interact_held = false;
+        self.crouch_left_held = false;
+        self.crouch_right_held = false;
         self.crouch_held = false;
+        self.crouch_toggled = false;
         self.grenade_throw = false;
         self.melee = false;
         if let Some(bridge) = &self.action_bridge {
             bridge.set_ads_held(false);
             bridge.set_interact_held(false);
+            let _ = bridge.take_crouch_toggle_clear();
             bridge.set_crouch_held(false);
+            bridge.set_crouch_toggled(false);
             bridge.clear_grab_restore();
         }
         self.turn = [0.0; 2];
@@ -1078,17 +1190,24 @@ impl InputCollector {
             if self.look {
                 self.drag_look = false;
             }
+            if bridge.take_crouch_toggle_clear() {
+                self.crouch_toggled = false;
+            }
             if self.wants_cursor_released() {
                 self.ads_held = false;
                 self.drag_look = false;
                 self.interact_held = false;
+                self.crouch_left_held = false;
+                self.crouch_right_held = false;
                 self.crouch_held = false;
+                self.crouch_toggled = false;
                 self.grenade_throw = false;
                 self.melee = false;
             }
             bridge.set_ads_held(self.ads_held);
             bridge.set_interact_held(self.interact_held);
             bridge.set_crouch_held(self.crouch_held);
+            bridge.set_crouch_toggled(self.crouch_toggled);
             let mut actions = PlayActions::new(
                 std::mem::take(&mut self.interact),
                 std::mem::take(&mut self.reload),
@@ -1189,6 +1308,108 @@ mod p3_crouch_input_tests {
         let mut scripted = InputCollector::new(false);
         scripted.key(KeyCode::ControlLeft, true, false, false);
         assert!(!scripted.crouch_held());
+    }
+
+    #[test]
+    fn hold_and_toggle_crouch_ctrl_c_sprint_jump_cancel_and_clear() {
+        let bridge = ActionBridge::default();
+        let mut input = InputCollector::new(true).with_action_bridge(bridge.clone());
+        assert!(!input.crouch_wanted());
+        assert!(!input.crouch_toggled());
+        assert!(!bridge.crouch_wanted());
+
+        // 1. ControlLeft + ControlRight hold crouch: releasing one while holding the other stays crouched.
+        input.key(KeyCode::ControlLeft, true, false, false);
+        assert!(input.crouch_held());
+        assert!(input.crouch_wanted());
+        assert!(bridge.crouch_wanted());
+        input.key(KeyCode::ControlRight, true, false, false);
+        input.key(KeyCode::ControlLeft, false, false, false);
+        assert!(input.crouch_held(), "releasing ControlLeft while ControlRight is held must keep crouch");
+        assert!(input.crouch_wanted());
+        assert!(bridge.crouch_wanted());
+        input.key(KeyCode::ControlRight, false, false, false);
+        assert!(!input.crouch_held());
+        assert!(!input.crouch_wanted());
+        assert!(!bridge.crouch_wanted());
+
+        // 2. KeyC toggles latched crouch on initial press only (auto-repeat and release do not flip it).
+        input.key(KeyCode::KeyC, true, false, false);
+        assert!(input.crouch_toggled());
+        assert!(!input.crouch_held());
+        assert!(input.crouch_wanted());
+        assert!(bridge.is_crouch_toggled());
+        assert!(bridge.crouch_wanted());
+        input.key(KeyCode::KeyC, true, true, false); // repeat ignored
+        input.key(KeyCode::KeyC, false, false, false); // release keeps toggle latched
+        assert!(input.crouch_toggled());
+        assert!(input.crouch_wanted());
+        assert!(bridge.crouch_wanted());
+
+        // Second KeyC press toggles crouch back off.
+        input.key(KeyCode::KeyC, true, false, false);
+        assert!(!input.crouch_toggled());
+        assert!(!input.crouch_wanted());
+        assert!(!bridge.crouch_wanted());
+
+        // 3. Pressing Sprint (ShiftLeft / ShiftRight) cleanly cancels toggled crouch.
+        input.key(KeyCode::KeyC, true, false, false);
+        assert!(input.crouch_wanted());
+        input.key(KeyCode::ShiftLeft, true, false, false);
+        assert!(!input.crouch_toggled());
+        assert!(!input.crouch_wanted());
+        assert!(!bridge.crouch_wanted());
+        input.key(KeyCode::ShiftLeft, false, false, false);
+
+        input.key(KeyCode::KeyC, true, false, false);
+        assert!(input.crouch_wanted());
+        input.key(KeyCode::ShiftRight, true, false, false);
+        assert!(!input.crouch_toggled());
+        assert!(!input.crouch_wanted());
+        assert!(!bridge.crouch_wanted());
+        input.key(KeyCode::ShiftRight, false, false, false);
+
+        // 4. Pressing Jump (Space) cleanly cancels toggled crouch while still latching jump.
+        input.key(KeyCode::KeyC, true, false, false);
+        assert!(input.crouch_wanted());
+        input.key(KeyCode::Space, true, false, false);
+        assert!(!input.crouch_toggled());
+        assert!(!input.crouch_wanted());
+        assert!(!bridge.crouch_wanted());
+        let out = input.take();
+        assert!(out.jump);
+        assert!(!bridge.crouch_wanted());
+
+        // 5. Explicit clear_crouch_toggle() works from both InputCollector and ActionBridge (sim side).
+        input.key(KeyCode::KeyC, true, false, false);
+        assert!(input.crouch_wanted());
+        input.clear_crouch_toggle();
+        assert!(!input.crouch_toggled());
+        assert!(!input.crouch_wanted());
+        assert!(!bridge.crouch_wanted());
+
+        input.key(KeyCode::KeyC, true, false, false);
+        assert!(bridge.crouch_wanted());
+        bridge.clear_crouch_toggle();
+        assert!(!bridge.crouch_wanted());
+        assert!(!input.crouch_wanted());
+        let _ = input.take();
+        assert!(!bridge.crouch_wanted(), "take() must not re-publish cleared toggle crouch");
+        // Fresh KeyC press toggles crouch back on cleanly after bridge clear.
+        input.key(KeyCode::KeyC, true, false, false);
+        assert!(input.crouch_wanted());
+        assert!(bridge.crouch_wanted());
+
+        // 6. Modal menu open suppresses crouch_wanted() and ignores KeyC toggle while keeping ui_compare.
+        bridge.set_modal_open(true);
+        assert!(!input.crouch_wanted());
+        assert!(!bridge.crouch_wanted());
+        let _ = input.take();
+        input.key(KeyCode::KeyC, true, false, false);
+        assert!(!input.crouch_toggled());
+        assert!(input.take_actions().ui_compare);
+        bridge.set_modal_open(false);
+        assert!(!input.crouch_wanted());
     }
 
     #[test]
