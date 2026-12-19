@@ -43,9 +43,12 @@ pub const DEFAULT_SSAO_STRENGTH: f32 = 0.34;
 /// `BL2_TONEMAPPER_RANGE = 14.0`).
 pub const DEFAULT_HDR_EXPOSURE_GAIN: f32 = 1.44;
 
-/// Default pre-tonemap exposure multiplier for sky pixels (`d <= 1e-6`), kept gentler than world
-/// geometry so sky domes remain vivid blue/gold without clipping to white (**UNVERIFIED**).
-pub const DEFAULT_SKY_EXPOSURE_GAIN: f32 = 1.08;
+/// Default pre-tonemap base exposure multiplier for sky pixels (`d <= 1e-6`), kept gentler than
+/// world geometry (`1.18` vs `1.44`, modulated smoothly by `Scene_TonemapperScale` via
+/// [`PostProcessConfig::effective_sky_exposure`]) so daytime `SouthernShelf_P` / `Sanctuary_P`
+/// skies stay radiant blue while `Glacial_P` twilight skies remain deep arctic without clipping
+/// (**UNVERIFIED**).
+pub const DEFAULT_SKY_EXPOSURE_GAIN: f32 = 1.18;
 
 /// BL2 `WillowScenePostProcess` default `TonemapperRange` (`14.0`; **UNVERIFIED** live calibration).
 pub const BL2_TONEMAPPER_RANGE: f32 = 14.0;
@@ -1690,6 +1693,31 @@ impl PostProcessConfig {
         (base * tm_bloom).clamp(0.4, 3.0)
     }
 
+    /// Effective pre-tonemap sky HDR exposure gain (`sky_exposure_gain` modulated smoothly by
+    /// `Scene_TonemapperScale`; **UNVERIFIED** live calibration).
+    ///
+    /// - When `Scene_TonemapperScale <= 1.0` (e.g. `Glacial_P` / `SouthernShelf_P` `1.0`, or dimmed
+    ///   indoor volumes `0.8` / `0.9`), scales proportionally (`base * tm`) so sky seen through
+    ///   doorways dims coherently with world geometry while `tm = 1.0` stays at exact `base`.
+    /// - When `Scene_TonemapperScale > 1.0` (e.g. `Sanctuary_P` `WorldInfo_2 = 1.5`), applies a
+    ///   gentle half-gain (`base * (1.0 + (tm - 1.0) * 0.5)`) so Sanctuary's sunlit sky harmonizes
+    ///   with its brighter world exposure without blowing out daytime clouds to flat white.
+    pub fn effective_sky_exposure(&self) -> f32 {
+        let s = self.settings.sanitized();
+        let base = if self.sky_exposure_gain.is_finite() {
+            self.sky_exposure_gain.clamp(0.2, 4.0)
+        } else {
+            DEFAULT_SKY_EXPOSURE_GAIN
+        };
+        let tm = s.tonemapper_scale.clamp(0.5, 2.0);
+        let tm_sky = if tm <= 1.0 {
+            tm
+        } else {
+            1.0 + (tm - 1.0) * 0.5
+        };
+        (base * tm_sky).clamp(0.2, 3.0)
+    }
+
     /// Linear scene radiance `L` at which [`eval_tonemap_customizable_channel`] reaches `1.0`
     /// (`BL2_TONEMAPPER_RANGE / effective_hdr_exposure()`; **UNVERIFIED** live calibration).
     pub fn tonemapper_clip_radiance(&self) -> f32 {
@@ -1972,6 +2000,24 @@ pub fn eval_tonemap_and_grade_rgb(linear_rgb: [f32; 3], config: &PostProcessConf
     ]
 }
 
+/// CPU mirror of the WGSL BL2 `Tonemapper_Customizable` + `FLUTBlender` grading chain for sky
+/// pixels (`d_c <= 1e-6`, using [`PostProcessConfig::effective_sky_exposure`]) converted to linear
+/// for `Rgba8UnormSrgb` output via exact IEC sRGB-to-linear transfer (**UNVERIFIED** live).
+pub fn eval_tonemap_and_grade_sky_rgb(linear_rgb: [f32; 3], config: &PostProcessConfig) -> [f32; 3] {
+    let exp = config.effective_sky_exposure();
+    let c0 = [
+        eval_tonemap_customizable_channel(linear_rgb[0] * exp),
+        eval_tonemap_customizable_channel(linear_rgb[1] * exp),
+        eval_tonemap_customizable_channel(linear_rgb[2] * exp),
+    ];
+    let c4 = eval_flut_blender_grade_gamma(c0, &config.settings);
+    [
+        srgb_to_linear_exact_f32(c4[0]),
+        srgb_to_linear_exact_f32(c4[1]),
+        srgb_to_linear_exact_f32(c4[2]),
+    ]
+}
+
 /// Packs `SsaoParams` (`32` bytes) for the half-resolution reverse-Z SSAO pass (`fs_ssao_half`).
 pub fn pack_ssao_params(
     full_size: (u32, u32),
@@ -2060,7 +2106,7 @@ pub fn pack_resolve_params_with_ink(
     };
     let bloom_scale = config.effective_bloom_composite_scale();
     let hdr_exp = config.effective_hdr_exposure();
-    let sky_exp = finite(config.sky_exposure_gain, DEFAULT_SKY_EXPOSURE_GAIN).clamp(0.2, 4.0);
+    let sky_exp = config.effective_sky_exposure();
     let tm_scale = s.tonemapper_scale.clamp(0.5, 2.0);
     let bd_enabled = if bd.enabled { 1.0 } else { 0.0 };
     let bd_glass_alpha = if bd.glass_enabled {
@@ -6735,5 +6781,133 @@ fn fs(@builtin(position) pos: vec4<f32>) -> FsOut {
 
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
         assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
+    }
+}
+
+#[cfg(test)]
+mod p5_09_env_postprocess_parity_tests {
+    //! Wave 5A Lane P5-09 synthetic unit tests verifying sky exposure modulation with
+    //! `Scene_TonemapperScale`, negative `Scene_Shadows` channel lifting, and BL2 `FLUTBlender`
+    //! grading profiles (invented synthetic inputs only, AGENTS.md rule 9; AI-assisted:
+    //! Antigravity / Gemini 4 Neon).
+
+    use super::*;
+
+    fn read_word(bytes: &[u8], idx: usize) -> f32 {
+        f32::from_le_bytes(bytes[idx * 4..idx * 4 + 4].try_into().unwrap())
+    }
+
+    #[test]
+    fn effective_sky_exposure_scales_with_tonemapper_scale_and_packs_into_resolve_params() {
+        // 1. Neutral Scene_TonemapperScale = 1.0 -> exact DEFAULT_SKY_EXPOSURE_GAIN (1.18).
+        let mut s_unit = PostProcessSettings::default();
+        s_unit.tonemapper_scale = 1.0;
+        let cfg_unit = PostProcessConfig::hdr(s_unit);
+        assert!((cfg_unit.effective_sky_exposure() - DEFAULT_SKY_EXPOSURE_GAIN).abs() < 1e-6);
+        assert!(cfg_unit.effective_sky_exposure() < cfg_unit.effective_hdr_exposure());
+
+        // 2. Bright plaza Scene_TonemapperScale = 1.5 -> gentle 1.25x lift (1.18 * 1.25 = 1.475)
+        //    so sky harmonizes with brighter world walls without clipping clouds.
+        let mut s_bright = PostProcessSettings::default();
+        s_bright.tonemapper_scale = 1.5;
+        let cfg_bright = PostProcessConfig::hdr(s_bright);
+        let expected_bright = DEFAULT_SKY_EXPOSURE_GAIN * 1.25;
+        assert!((cfg_bright.effective_sky_exposure() - expected_bright).abs() < 1e-5);
+        let bytes_bright = pack_resolve_params((1280, 720), 10.0, &cfg_bright, false);
+        assert!(
+            (read_word(&bytes_bright, 14) - expected_bright).abs() < 1e-5,
+            "grade_params.z (word 14) must pack effective_sky_exposure"
+        );
+
+        // 3. Dimmed interior volume Scene_TonemapperScale = 0.8 -> proportional 0.8x sky dim.
+        let mut s_dim = PostProcessSettings::default();
+        s_dim.tonemapper_scale = 0.8;
+        let cfg_dim = PostProcessConfig::hdr(s_dim);
+        let expected_dim = DEFAULT_SKY_EXPOSURE_GAIN * 0.8;
+        assert!((cfg_dim.effective_sky_exposure() - expected_dim).abs() < 1e-5);
+        let bytes_dim = pack_resolve_params((1280, 720), 10.0, &cfg_dim, false);
+        assert!((read_word(&bytes_dim, 14) - expected_dim).abs() < 1e-5);
+
+        // 4. Non-finite sky_exposure_gain degrades safely to DEFAULT_SKY_EXPOSURE_GAIN.
+        let mut cfg_bad = cfg_unit.clone();
+        cfg_bad.sky_exposure_gain = f32::NAN;
+        assert!((cfg_bad.effective_sky_exposure() - DEFAULT_SKY_EXPOSURE_GAIN).abs() < 1e-6);
+
+        // 5. Sky CPU mirror stays strictly monotonic and lifts smoothly from dim -> neutral -> bright.
+        let sky_lin = [0.12, 0.42, 0.72];
+        let out_dim = eval_tonemap_and_grade_sky_rgb(sky_lin, &cfg_dim);
+        let out_unit = eval_tonemap_and_grade_sky_rgb(sky_lin, &cfg_unit);
+        let out_bright = eval_tonemap_and_grade_sky_rgb(sky_lin, &cfg_bright);
+        for c in 0..3 {
+            assert!(out_dim[c] < out_unit[c] && out_unit[c] < out_bright[c] && out_bright[c] < 1.0);
+        }
+    }
+
+    #[test]
+    fn flut_blender_handles_negative_scene_shadows_and_arctic_vs_town_profiles_cleanly() {
+        // 1. Negative green Scene_Shadows (e.g. [0.01, -0.02, 0.0]) stays finite and lifts green
+        //    in deep shadows while keeping red crisp and blue neutral; mid_tones=[1.2, 1.0, 0.8]
+        //    plus desat=0.2 produces cool bleached arctic daylight contrast.
+        let mut arctic_day = PostProcessSettings::default();
+        arctic_day.bloom_scale = 0.6;
+        arctic_day.desaturation = 0.2;
+        arctic_day.mid_tones = [1.2, 1.0, 0.8];
+        arctic_day.shadows = [0.01, -0.02, 0.0];
+        arctic_day.high_lights = [1.0, 1.0, 1.0];
+        arctic_day.tonemapper_scale = 1.0;
+        let day_cfg = PostProcessConfig::hdr(arctic_day.clone());
+
+        let zero_grade = eval_flut_blender_grade_gamma([0.0, 0.0, 0.0], &arctic_day);
+        assert!(zero_grade.iter().all(|c| c.is_finite() && *c >= 0.0));
+        assert!(
+            zero_grade[1] > zero_grade[0] && zero_grade[1] > zero_grade[2],
+            "negative green shadow offset must lift green channel cleanly without NaN: {zero_grade:?}"
+        );
+        let mid_snow = eval_tonemap_and_grade_rgb([0.30, 0.30, 0.30], &day_cfg);
+        assert!(
+            mid_snow[2] > mid_snow[1] && mid_snow[1] > mid_snow[0],
+            "mid_tones=[1.2, 1.0, 0.8] must cool neutral snow (B > G > R): {mid_snow:?}"
+        );
+
+        // 2. Negative blue Scene_Shadows ([0.05, 0.05, -0.05]) with asymmetric Scene_HighLights
+        //    ([0.9, 1.1, 1.1]) and Scene_Colorize ([0.95, 1.0, 1.0]) stays finite & monotonic.
+        let mut indoor = PostProcessSettings::default();
+        indoor.shadows = [0.05, 0.05, -0.05];
+        indoor.high_lights = [0.9, 1.1, 1.1];
+        indoor.mid_tones = [1.0, 0.9, 1.0];
+        indoor.desaturation = 0.2;
+        indoor.colorize = [0.95, 1.0, 1.0];
+        indoor.tonemapper_scale = 1.2;
+        let indoor_cfg = PostProcessConfig::hdr(indoor);
+        let dark_in = eval_tonemap_and_grade_rgb([0.002; 3], &indoor_cfg);
+        let mid_in = eval_tonemap_and_grade_rgb([0.25; 3], &indoor_cfg);
+        let hi_in = eval_tonemap_and_grade_rgb([1.2; 3], &indoor_cfg);
+        assert!(dark_in[2] > dark_in[0], "negative blue shadow must stay cooler in deep shadow: {dark_in:?}");
+        for c in 0..3 {
+            assert!(
+                dark_in[c].is_finite()
+                    && mid_in[c].is_finite()
+                    && hi_in[c].is_finite()
+                    && dark_in[c] <= mid_in[c]
+                    && mid_in[c] < hi_in[c],
+                "ch {c} failed monotonicity: dark={dark_in:?} mid={mid_in:?} hi={hi_in:?}"
+            );
+        }
+
+        // 3. Arctic twilight mid_tones=[1.0, 0.8, 0.6] + highlights=[1.05, 1.05, 1.0] + desat=0.05
+        //    produces stronger icy-cyan green+blue lift on neutral midtones than [1.0, 1.0, 0.8].
+        let mut twilight_light = PostProcessSettings::default();
+        twilight_light.mid_tones = [1.0, 0.8, 0.6];
+        twilight_light.high_lights = [1.05, 1.05, 1.0];
+        twilight_light.desaturation = 0.05;
+        let mut twilight_inner = PostProcessSettings::default();
+        twilight_inner.mid_tones = [1.0, 1.0, 0.8];
+        twilight_inner.desaturation = 0.0;
+        let g_light = eval_flut_blender_grade_gamma([0.45, 0.45, 0.45], &twilight_light);
+        let g_inner = eval_flut_blender_grade_gamma([0.45, 0.45, 0.45], &twilight_inner);
+        assert!(
+            g_light[1] > g_inner[1] + 0.04 && g_light[2] > g_inner[2] + 0.05,
+            "arctic twilight mid_tones=[1,0.8,0.6] must lift icy-cyan G & B over [1,1,0.8]: light={g_light:?} inner={g_inner:?}"
+        );
     }
 }

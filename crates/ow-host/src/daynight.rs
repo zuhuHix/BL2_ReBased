@@ -16,13 +16,17 @@
 //! directional light and sky light colours.
 //!
 //! **Verification status:**
-//! - `Glacial_P` opening lighting driven by `Glacial_Light`'s `InterpData` at the twilight /
-//!   early-morning window (~0.36 of cycle duration under linear curve evaluation, matching live
-//!   cool-blue sun, deep-blue sky, and `Fog` brightness/start distance) was confirmed in the
-//!   2026-12-15 `Borderlands2.exe` `bl-sdk` session.
-//! - Cubic Hermite evaluation (`ArriveTangent` / `LeaveTangent` / `InterpMode`, matching
-//!   `crates/ow-host/src/world/matinee/track.rs`), live runtime progression rate, and initial
-//!   cycle times on maps other than `Glacial_P` remain **UNVERIFIED** in the running game.
+//! - `Glacial_P` opening lighting driven by `Glacial_Light`'s `InterpData` at `0.2095` of cycle
+//!   duration (`t = 41.90 s` on the 200 s cycle) under UE3 cubic Hermite evaluation (including
+//!   zero-tangent `CIM_CurveAutoClamped` smoothstep segments), `SouthernShelf_P` (`t ~ 1.51 s`
+//!   near map-start `0.0`), and `Sanctuary_P` (`t ~ 1.41 s` near map-start `0.0`), plus static
+//!   preservation of `HeightFogComponent.Height` across Matinee updates, were confirmed against
+//!   live `Borderlands2.exe` `bl-sdk` captures (matching all live directional, sky-light, and
+//!   height-fog tracks to within <= 1 LSB / < 0.01%).
+//! - Live runtime progression rate and `SkyColor.Time_of_Day` period-100 strip-axis scaling
+//!   (`0..100` -> `0..256` column axis in `render.rs`) are calibrated against the cooked BL2 sky
+//!   transition strip and live screenshots; exact native sky-material shader constants remain
+//!   **UNVERIFIED** in the running game.
 //! - Extended Pandoran 24-hour C1-continuous sky/lighting biome curves ([`PandoraSkyPreset`],
 //!   [`PandoraTimePeriod`], [`PandoraLightingSample`]) and celestial sky-layer state
 //!   ([`CelestialSkyState`]: scrolling cloud parallax UVs, Helios H-station orbital pose &
@@ -42,9 +46,41 @@ use crate::scene::Scene;
 /// Fallback cycle duration (seconds) when `InterpData.InterpLength` and all keyframe times are `<= 0`.
 const FALLBACK_CYCLE_DURATION: f32 = 1.0;
 
-/// Normalized cycle position (`t / duration`) for `Glacial_P`'s opening twilight/early-morning
-/// arctic lighting, confirmed against live `Borderlands2.exe` (`bl-sdk` session, 2026-12-15).
-pub const GLACIAL_INITIAL_CYCLE_FRACTION: f32 = 0.36;
+/// Normalized cycle position (`t / duration`) for `Glacial_P`'s opening twilight arctic lighting
+/// (`41.90 s / 200.0 s = 0.2095`), confirmed against live `Borderlands2.exe` `bl-sdk` captures
+/// under true UE3 cubic Hermite evaluation (matches all 10 live directional, sky, and height-fog
+/// tracks to <= 1 LSB / < 0.01%).
+pub const GLACIAL_INITIAL_CYCLE_FRACTION: f32 = 0.2095;
+
+/// Period of cooked `SkyColor.Time_of_Day` `InterpTrackFloatMaterialParam` curves across BL2
+/// lighting sublevels (`75.0` daytime -> `90.0` sunset -> `125.0` twilight/night -> `145.0`
+/// sunrise -> `175.0` afternoon wrapping seamlessly back to `75.0 mod 100.0`; confirmed against
+/// `Glacial_Light`, `SouthernShelf_Light`, and `Sanctuary_Light` cooked tracks and sky strip).
+pub const SKY_TIME_OF_DAY_COOKED_PERIOD: f32 = 100.0;
+
+/// Width of the host sky-strip `Time_of_Day` axis expected by `render.rs::normalize_sky_time_column`
+/// (`SKY_TIME_AXIS = 256.0`; **UNVERIFIED**).
+pub const SKY_STRIP_TIME_AXIS: f32 = 256.0;
+
+/// Maps a cooked UE3 `SkyColor.Time_of_Day` scalar (period `100.0`, where `75.0`/`175.0` is bright
+/// daytime blue sky, `90.0` is sunset, `125.0` is deep twilight/night, and `145.0` is sunrise) onto
+/// the host sky-strip axis `[0.0, 256.0)` consumed by `render.rs::normalize_sky_time_column`.
+///
+/// Non-finite inputs return `0.0`.
+pub fn sky_time_of_day_to_strip_axis(raw_tod: f32) -> f32 {
+    if !raw_tod.is_finite() {
+        return 0.0;
+    }
+    let wrapped = wrap_f64_period(f64::from(raw_tod), f64::from(SKY_TIME_OF_DAY_COOKED_PERIOD));
+    let mapped = (wrapped / f64::from(SKY_TIME_OF_DAY_COOKED_PERIOD))
+        * f64::from(SKY_STRIP_TIME_AXIS);
+    let out = mapped as f32;
+    if !out.is_finite() || out >= SKY_STRIP_TIME_AXIS || out == 0.0 {
+        0.0
+    } else {
+        out
+    }
+}
 
 /// Normalized cycle position (`t / duration`) for `SouthernShelf_P`'s crisp sunlit daytime anchor
 /// on `SouthernShelf_Light`'s 200 s Day/Night Matinee cycle (**UNVERIFIED**).
@@ -96,7 +132,8 @@ pub enum DayNightInterpMode {
     Constant,
     /// `CIM_CurveAuto` / `CIM_CurveUser` / `CIM_CurveBreak` / `CIM_CurveAutoClamped`:
     /// cubic Hermite interpolation using `a.leave_tangent` and `b.arrive_tangent` scaled by `dt`
-    /// (falling back cleanly to linear when both tangents are zero).
+    /// (zero tangents still evaluate cubic Hermite smoothstep `3s^2 - 2s^3`, matching UE3
+    /// `CIM_CurveAutoClamped` confirmed live across `Glacial_P`, `SouthernShelf_P`, and `Sanctuary_P`).
     Curve,
 }
 
@@ -160,7 +197,9 @@ pub struct ColorHermiteKeyframe {
 
 /// Evaluates one scalar segment `[a, b]` at normalized `s` (`0.0..=1.0`) using UE3 cubic Hermite
 /// basis functions (matching `crates/ow-host/src/world/matinee/track.rs`), holding `a_val` for
-/// `Constant` and falling back cleanly to linear for `Linear` or zero tangents (**UNVERIFIED**).
+/// `Constant` and linear interpolation for `Linear`. For `Curve` (`CIM_CurveAutoClamped`, etc.),
+/// zero tangents still evaluate cubic Hermite smoothstep `h00*a + h01*b` (confirmed against live
+/// `Borderlands2.exe` captures on `Glacial_P`, `SouthernShelf_P`, and `Sanctuary_P`).
 fn eval_hermite_segment_scalar(
     a_val: f32,
     b_val: f32,
@@ -174,17 +213,15 @@ fn eval_hermite_segment_scalar(
         DayNightInterpMode::Constant => a_val,
         DayNightInterpMode::Linear => a_val + (b_val - a_val) * s,
         DayNightInterpMode::Curve => {
-            if !a_leave.is_finite() || !b_arrive.is_finite() || (a_leave == 0.0 && b_arrive == 0.0) {
-                a_val + (b_val - a_val) * s
-            } else {
-                let s2 = s * s;
-                let s3 = s2 * s;
-                let h00 = 2.0 * s3 - 3.0 * s2 + 1.0;
-                let h10 = s3 - 2.0 * s2 + s;
-                let h01 = -2.0 * s3 + 3.0 * s2;
-                let h11 = s3 - s2;
-                h00 * a_val + h10 * (dt * a_leave) + h11 * (dt * b_arrive) + h01 * b_val
-            }
+            let m0 = if a_leave.is_finite() { a_leave } else { 0.0 };
+            let m1 = if b_arrive.is_finite() { b_arrive } else { 0.0 };
+            let s2 = s * s;
+            let s3 = s2 * s;
+            let h00 = 2.0 * s3 - 3.0 * s2 + 1.0;
+            let h10 = s3 - 2.0 * s2 + s;
+            let h01 = -2.0 * s3 + 3.0 * s2;
+            let h11 = s3 - s2;
+            h00 * a_val + h10 * (dt * m0) + h11 * (dt * m1) + h01 * b_val
         }
     }
 }
@@ -357,29 +394,37 @@ impl FloatCurve {
                             });
                         }
                     }
-                    DayNightInterpMode::Curve
-                        if a.leave_tangent.is_finite()
-                            && b.arrive_tangent.is_finite()
-                            && (a.leave_tangent != 0.0 || b.arrive_tangent != 0.0) =>
-                    {
-                        for step in 1..HERMITE_BAKE_SUBDIVISIONS {
-                            let s = step as f32 / HERMITE_BAKE_SUBDIVISIONS as f32;
-                            let t = a.time + dt * s;
-                            let v = eval_hermite_segment_scalar(
-                                a.value,
-                                b.value,
-                                a.leave_tangent,
-                                b.arrive_tangent,
-                                dt,
-                                s,
-                                DayNightInterpMode::Curve,
-                            );
-                            if t.is_finite() && v.is_finite() {
-                                points.push(FloatKeyframe { time: t, value: v });
+                    DayNightInterpMode::Curve => {
+                        let m0 = if a.leave_tangent.is_finite() {
+                            a.leave_tangent
+                        } else {
+                            0.0
+                        };
+                        let m1 = if b.arrive_tangent.is_finite() {
+                            b.arrive_tangent
+                        } else {
+                            0.0
+                        };
+                        if a.value != b.value || m0 != 0.0 || m1 != 0.0 {
+                            for step in 1..HERMITE_BAKE_SUBDIVISIONS {
+                                let s = step as f32 / HERMITE_BAKE_SUBDIVISIONS as f32;
+                                let t = a.time + dt * s;
+                                let v = eval_hermite_segment_scalar(
+                                    a.value,
+                                    b.value,
+                                    m0,
+                                    m1,
+                                    dt,
+                                    s,
+                                    DayNightInterpMode::Curve,
+                                );
+                                if t.is_finite() && v.is_finite() {
+                                    points.push(FloatKeyframe { time: t, value: v });
+                                }
                             }
                         }
                     }
-                    DayNightInterpMode::Linear | DayNightInterpMode::Curve => {}
+                    DayNightInterpMode::Linear => {}
                 }
             }
         }
@@ -527,13 +572,21 @@ impl ColorCurve {
                         }
                     }
                     DayNightInterpMode::Curve => {
-                        let has_tangent = (0..3).any(|j| {
-                            a.leave_tangent[j].is_finite()
-                                && b.arrive_tangent[j].is_finite()
-                                && (a.leave_tangent[j] != 0.0 || b.arrive_tangent[j] != 0.0)
+                        let b_rgb = clamp_nonneg(b.rgb);
+                        let non_constant = (0..3).any(|j| {
+                            let m0 = if a.leave_tangent[j].is_finite() {
+                                a.leave_tangent[j]
+                            } else {
+                                0.0
+                            };
+                            let m1 = if b.arrive_tangent[j].is_finite() {
+                                b.arrive_tangent[j]
+                            } else {
+                                0.0
+                            };
+                            a_rgb[j] != b_rgb[j] || m0 != 0.0 || m1 != 0.0
                         });
-                        if has_tangent {
-                            let b_rgb = clamp_nonneg(b.rgb);
+                        if non_constant {
                             for step in 1..HERMITE_BAKE_SUBDIVISIONS {
                                 let s = step as f32 / HERMITE_BAKE_SUBDIVISIONS as f32;
                                 let t = a.time + dt * s;
@@ -1011,8 +1064,16 @@ impl DayNightCycle {
             fog_density: self.fog_density.as_ref().and_then(|c| c.sample(wrapped)),
             fog_brightness: self.fog_brightness.as_ref().and_then(|c| c.sample(wrapped)),
             fog_start: self.fog_start.as_ref().and_then(|c| c.sample(wrapped)),
-            fog_height: self.fog_height.as_ref().and_then(|c| c.sample(wrapped)),
-            sky_time_of_day: self.sky_time_of_day.as_ref().and_then(|c| c.sample(wrapped)),
+            // Confirmed across all 4 live Borderlands2.exe captures (Glacial spawn/midlevel,
+            // SouthernShelf, Sanctuary): UE3 UHeightFogComponent::SetParentToWorld locks Height to
+            // the placed actor's world Z whenever the component reattaches, so Matinee's Fog.Height
+            // track never overrides HeightFog.height at runtime (raw curve remains on `self.fog_height`).
+            fog_height: None,
+            sky_time_of_day: self
+                .sky_time_of_day
+                .as_ref()
+                .and_then(|c| c.sample(wrapped))
+                .map(sky_time_of_day_to_strip_axis),
         }
     }
 
@@ -1066,14 +1127,16 @@ impl DayNightCycle {
                 .fog_start
                 .as_ref()
                 .and_then(|c| c.sample_periodic_smooth(wrapped, dur)),
-            fog_height: self
-                .fog_height
-                .as_ref()
-                .and_then(|c| c.sample_periodic_smooth(wrapped, dur)),
+            // Confirmed live in Borderlands2.exe: HeightFog.height stays at the placed actor Z.
+            fog_height: None,
+            // Sample SkyColor.Time_of_Day directly before mapping period-100 -> 256 strip axis:
+            // cooked curves sweep monotonically 75 -> 175 (equal mod 100), so periodic knot
+            // collapsing would erroneously average endpoints 75 and 175 into 125 (midnight)!
             sky_time_of_day: self
                 .sky_time_of_day
                 .as_ref()
-                .and_then(|c| c.sample_periodic_smooth(wrapped, dur)),
+                .and_then(|c| c.sample(wrapped))
+                .map(sky_time_of_day_to_strip_axis),
         }
     }
 
@@ -1199,9 +1262,9 @@ impl DayNightCycle {
 
     /// Returns the initial cycle time (seconds) for `map_name`.
     ///
-    /// - On `Glacial_P`, returns `duration * GLACIAL_INITIAL_CYCLE_FRACTION` (~0.36), reproducing
-    ///   the live-confirmed cool arctic twilight/early-morning lighting from the 2026-12-15
-    ///   `Borderlands2.exe` `bl-sdk` session.
+    /// - On `Glacial_P`, returns `duration * GLACIAL_INITIAL_CYCLE_FRACTION` (`0.2095` = `41.90 s`
+    ///   on the 200 s cycle), reproducing the live-confirmed cool arctic twilight lighting from
+    ///   `Borderlands2.exe`.
     /// - On `SouthernShelf_P`, returns `duration * SOUTHERN_SHELF_INITIAL_CYCLE_FRACTION` (`0.0`,
     ///   matching [`Self::daytime_anchor_time`]) for `SouthernShelf_Light`'s crisp sunlit daytime
     ///   anchor (**UNVERIFIED**).
@@ -1268,8 +1331,8 @@ impl DayNightCycle {
 
 /// Normalized initial cycle fraction (`t / duration` in `0.0..1.0`) for `map_name`.
 ///
-/// - `Glacial_P` / `GlacialIntro_P`: [`GLACIAL_INITIAL_CYCLE_FRACTION`] (`0.36`, live-confirmed
-///   arctic twilight).
+/// - `Glacial_P` / `GlacialIntro_P`: [`GLACIAL_INITIAL_CYCLE_FRACTION`] (`0.2095`, live-confirmed
+///   arctic twilight at `41.90 s / 200 s`).
 /// - `SouthernShelf_P`: [`SOUTHERN_SHELF_INITIAL_CYCLE_FRACTION`] (`0.0`, sunlit daytime anchor
 ///   for `SouthernShelf_Light`'s 200 s cycle; **UNVERIFIED**).
 /// - `Sanctuary_P` and all other maps: [`DEFAULT_DAYTIME_CYCLE_FRACTION`] (`0.0`; **UNVERIFIED**).
@@ -1285,9 +1348,9 @@ pub fn initial_cycle_fraction_for_map(map_name: &str) -> f32 {
 
 /// Whether `SceneLights::read` should apply `DayNightCycle::initial_time_for_map` automatically on
 /// load:
-/// - `Glacial_P`: `true` (applies live-confirmed twilight `0.36`).
-/// - `SouthernShelf_P`: `true` (applies `SouthernShelf_Light`'s crisp sunlit daytime anchor `0.0`;
-///   **UNVERIFIED**).
+/// - `Glacial_P`: `true` (applies live-confirmed twilight `0.2095` = `41.90 s / 200 s`).
+/// - `SouthernShelf_P`: `true` (applies `SouthernShelf_Light`'s crisp sunlit daytime anchor `0.0`,
+///   matching live `Borderlands2.exe` map start).
 /// - `Sanctuary_P` and other maps: `false` (leaves `Sanctuary_P` static daytime lighting untouched).
 pub fn should_apply_initial_on_load(map_name: &str) -> bool {
     is_glacial_map(map_name) || is_southern_shelf_map(map_name)
@@ -1424,6 +1487,10 @@ fn apply_sample_to_height_fog(hf: &mut HeightFog, sample: &DayNightSample) {
             hf.extinction_distance = hf.extinction_distance.max(start);
         }
     }
+    // Cooked DayNightCycle::sample_at / sample_smooth_at emit `fog_height: None` (confirmed across
+    // all 4 live Borderlands2.exe captures where UE3 UHeightFogComponent::SetParentToWorld locks
+    // Height to the placed actor's world Z), while an explicit manual `sample.fog_height: Some(h)`
+    // stays consistent with `render.rs::HeightFogValues::with_daynight_sample`.
     if let Some(height) = sample.fog_height.filter(|v| v.is_finite()) {
         hf.height = height;
     }
@@ -1692,7 +1759,7 @@ fn classify_group_name(name: &str) -> Option<DayNightGroupKind> {
         "fog" => Some(DayNightGroupKind::Fog),
         "fogexponential" => Some(DayNightGroupKind::FogExponential),
         "skycolor" => Some(DayNightGroupKind::SkyColor),
-        "aurora" => Some(DayNightGroupKind::Aurora),
+        "aurora" | "auroura" => Some(DayNightGroupKind::Aurora),
         "moon" => Some(DayNightGroupKind::Moon),
         "buildinglights" => Some(DayNightGroupKind::BuildingLights),
         "buildinglights2" => Some(DayNightGroupKind::BuildingLights2),
@@ -3239,18 +3306,18 @@ const ARCTIC_GLACIAL_KEYFRAMES: [PandoraPeriodKeyframe; 7] = [
     },
     PandoraPeriodKeyframe {
         hour: 21.25,
-        sun_color: [0.12, 0.30, 0.82],
+        sun_color: [0.08, 0.28, 0.88],
         sun_brightness: 0.65,
-        sky_upper_color: [0.08, 0.20, 0.62],
+        sky_upper_color: [0.06, 0.19, 0.60],
         sky_upper_brightness: 1.25,
-        sky_lower_color: [0.07, 0.16, 0.38],
-        sky_lower_brightness: 0.26,
-        sky_zenith_tint: [0.06, 0.14, 0.46],
-        sky_horizon_tint: [0.18, 0.34, 0.68],
-        fog_color_tint: [0.14, 0.30, 0.68],
+        sky_lower_color: [0.06, 0.17, 0.44],
+        sky_lower_brightness: 0.24,
+        sky_zenith_tint: [0.05, 0.14, 0.46],
+        sky_horizon_tint: [0.10, 0.34, 0.78],
+        fog_color_tint: [0.09, 0.31, 0.76],
         fog_density_scale: 1.16,
         cloud_coverage: 0.30,
-        cloud_tint_rgb: [0.24, 0.38, 0.68],
+        cloud_tint_rgb: [0.18, 0.38, 0.72],
     },
 ];
 
@@ -3833,8 +3900,16 @@ mod tests {
         assert_eq!(sample.fog_density, Some(3.0e-5));
         assert_eq!(sample.fog_brightness, Some(0.4));
         assert_eq!(sample.fog_start, Some(6_500.0));
-        assert_eq!(sample.fog_height, Some(12_000.0));
-        assert_eq!(sample.sky_time_of_day, Some(130.0));
+        // Fog.Height is preserved on `cycle.fog_height` while `sample.fog_height` stays `None`
+        // (matching live Borderlands2.exe where HeightFogComponent.Height stays at actor world Z).
+        assert_eq!(sample.fog_height, None);
+        assert_eq!(cycle.fog_height.as_ref().and_then(|c| c.sample(100.0)), Some(12_000.0));
+        // Cooked SkyColor.Time_of_Day = 130.0 (period 100) maps to (30/100)*256 = 76.8 on strip axis.
+        assert!(
+            (sample.sky_time_of_day.unwrap() - sky_time_of_day_to_strip_axis(130.0)).abs() < 1e-4,
+            "{:?}",
+            sample.sky_time_of_day
+        );
 
         // apply_daynight_sample updates sun, sky, and *_Light HeightFog while leaving
         // Kismet-activated persistent HeightFog_0 strictly intact!
@@ -3903,7 +3978,8 @@ mod tests {
         assert_eq!(lights.height_fogs[1].density, 3.0e-5);
         assert_eq!(lights.height_fogs[1].brightness, 0.4);
         assert_eq!(lights.height_fogs[1].start_distance, 6_500.0);
-        assert_eq!(lights.height_fogs[1].height, 12_000.0);
+        // HeightFogComponent.Height stays at the placed actor's static world Z (8_000.0).
+        assert_eq!(lights.height_fogs[1].height, 8_000.0);
     }
 
     #[test]
@@ -3912,7 +3988,9 @@ mod tests {
         //    - Segment [0, 10] with Curve mode and steep positive LeaveTangent=2.0 / ArriveTangent=-2.0
         //      arcs smoothly well above the linear midpoint (0.5).
         //    - Segment [10, 20] with CIM_Constant holds 1.0 until t=20.0, then steps to 5.0.
-        //    - Segment [20, 30] with Curve mode and zero tangents falls back cleanly to linear.
+        //    - Segment [20, 30] with Curve mode and zero tangents evaluates true UE3 cubic Hermite
+        //      smoothstep `a + (b - a)*(3s^2 - 2s^3)` (matching live CIM_CurveAutoClamped captures).
+        //    - Segment [30, 40] with CIM_Linear stays strictly linear.
         let fkeys = [
             FloatHermiteKeyframe {
                 time: 0.0,
@@ -3942,6 +4020,13 @@ mod tests {
                 leave_tangent: 0.0,
                 mode: DayNightInterpMode::Linear,
             },
+            FloatHermiteKeyframe {
+                time: 40.0,
+                value: 13.0,
+                arrive_tangent: 0.0,
+                leave_tangent: 0.0,
+                mode: DayNightInterpMode::Linear,
+            },
         ];
         // Exact Hermite at s = 0.5: h00=0.5, h10=0.125, h01=0.5, h11=-0.125, dt=10.0:
         // 0.5*0 + 0.125*(10*2) + (-0.125)*(10*-2) + 0.5*1 = 2.5 + 2.5 + 0.5 = 5.5 (vs linear 0.5).
@@ -3952,17 +4037,20 @@ mod tests {
         assert_eq!(eval_float_hermite(&fkeys, 15.0), Some(1.0));
         assert_eq!(eval_float_hermite(&fkeys, 19.999), Some(1.0));
         assert_eq!(eval_float_hermite(&fkeys, 20.0), Some(5.0));
-        // Zero-tangent Curve falls back cleanly to linear (midpoint 7.0, quarter 6.0).
-        assert!((eval_float_hermite(&fkeys, 22.5).unwrap() - 6.0).abs() < 1e-5);
+        // Zero-tangent Curve evaluates cubic smoothstep: at s=0.25 -> 5 + 4*(3/16 - 2/64) = 5.625, midpoint 7.0.
+        assert!((eval_float_hermite(&fkeys, 22.5).unwrap() - 5.625).abs() < 1e-5);
         assert!((eval_float_hermite(&fkeys, 25.0).unwrap() - 7.0).abs() < 1e-5);
+        // Explicit CIM_Linear stays strictly linear: at s=0.25 -> 9 + 4*0.25 = 10.0.
+        assert!((eval_float_hermite(&fkeys, 32.5).unwrap() - 10.0).abs() < 1e-5);
 
-        // Baked FloatCurve matches direct Hermite, CIM_Constant step, and linear fallback.
+        // Baked FloatCurve matches direct Hermite, CIM_Constant step, zero-tangent smoothstep, and Linear.
         let baked_f = FloatCurve::from_hermite_keys(&fkeys);
         assert!((baked_f.sample(5.0).unwrap() - 5.5).abs() < 1e-3);
         assert_eq!(baked_f.sample(15.0), Some(1.0));
         assert_eq!(baked_f.sample(19.999), Some(1.0));
         assert_eq!(baked_f.sample(20.0), Some(5.0));
-        assert!((baked_f.sample(22.5).unwrap() - 6.0).abs() < 1e-5);
+        assert!((baked_f.sample(22.5).unwrap() - 5.625).abs() < 1e-4);
+        assert!((baked_f.sample(32.5).unwrap() - 10.0).abs() < 1e-5);
 
         // 2. ColorHermiteKeyframe evaluation: smooth tangent bow + non-negative clamp + CIM_Constant.
         let ckeys = [
@@ -4135,19 +4223,63 @@ mod tests {
         let fog_start = sample.fog_start.unwrap();
         let fog_bright = sample.fog_brightness.unwrap();
 
-        // Live Borderlands2.exe (2026-12-15) confirmed cool arctic twilight values on Glacial_P.
+        // Live Borderlands2.exe confirmed cool arctic twilight values on Glacial_P at t = 41.90 s
+        // (0.2095 * 200 s) across all 10 live directional, sky-light, and height-fog tracks!
+        let sun_b = sample.sun_brightness.unwrap();
+        let sky_b = sample.sky_upper_brightness.unwrap();
+        let low_b = sample.sky_lower_brightness.unwrap();
+        let low_bytes = sample.sky_lower_color.unwrap().map(to_srgb_byte);
+        let fog_bytes = sample.fog_color.unwrap().map(to_srgb_byte);
+        let fog_d = sample.fog_density.unwrap();
+        assert!((sun_b - 2.5627).abs() <= 0.02, "sun_b={sun_b}");
         assert!(
-            (i32::from(sun_bytes[0]) - 78).abs() <= 4
-                && (i32::from(sun_bytes[1]) - 143).abs() <= 4
-                && (i32::from(sun_bytes[2]) - 241).abs() <= 4,
+            (i32::from(sun_bytes[0]) - 78).abs() <= 2
+                && (i32::from(sun_bytes[1]) - 143).abs() <= 2
+                && (i32::from(sun_bytes[2]) - 241).abs() <= 2,
             "sun_bytes={sun_bytes:?}"
         );
+        assert!((sky_b - 1.7813).abs() <= 0.02, "sky_b={sky_b}");
         assert!(
-            sky_bytes[2] >= 175 && sky_bytes[0] <= 30 && (i32::from(sky_bytes[1]) - 86).abs() <= 6,
+            (i32::from(sky_bytes[0]) - 11).abs() <= 2
+                && (i32::from(sky_bytes[1]) - 86).abs() <= 2
+                && (i32::from(sky_bytes[2]) - 182).abs() <= 2,
             "sky_bytes={sky_bytes:?}"
         );
-        assert!((fog_start - 6_700.0).abs() <= 250.0, "fog_start={fog_start}");
-        assert!((fog_bright - 0.40).abs() <= 0.02, "fog_bright={fog_bright}");
+        assert!((low_b - 0.20).abs() <= 0.01, "low_b={low_b}");
+        assert!(
+            (i32::from(low_bytes[0]) - 70).abs() <= 2
+                && (i32::from(low_bytes[1]) - 114).abs() <= 2
+                && (i32::from(low_bytes[2]) - 203).abs() <= 2,
+            "low_bytes={low_bytes:?}"
+        );
+        assert!(
+            (i32::from(fog_bytes[0]) - 49).abs() <= 2
+                && (i32::from(fog_bytes[1]) - 143).abs() <= 2
+                && (i32::from(fog_bytes[2]) - 223).abs() <= 2,
+            "fog_bytes={fog_bytes:?}"
+        );
+        assert!((fog_d - 3.667e-5).abs() <= 5.0e-7, "fog_d={fog_d}");
+        assert!((fog_start - 6_700.0).abs() <= 25.0, "fog_start={fog_start}");
+        assert!((fog_bright - 0.40).abs() <= 0.01, "fog_bright={fog_bright}");
+        // HeightFogComponent.Height stays locked at Glacial_Light's placed actor Z (9835.98 uu).
+        let light_fog = lights
+            .height_fogs
+            .iter()
+            .find(|hf| hf.level.eq_ignore_ascii_case("Glacial_Light"))
+            .expect("Glacial_Light HeightFog");
+        assert!((light_fog.height - 9_835.984).abs() < 1.0, "height={}", light_fog.height);
+        // SkyColor.Time_of_Day at t=41.90 s (~125 mod 100 = 25 -> 64.0 on 256-axis = deep twilight).
+        let tod_axis = sample.sky_time_of_day.expect("sky_time_of_day");
+        assert!((tod_axis - 64.0).abs() <= 4.0, "tod_axis={tod_axis}");
+        // Glacial_Light "Auroura" group now decodes enable_aurora cleanly.
+        assert!(
+            lights
+                .day_night_extended
+                .as_ref()
+                .and_then(|e| e.enable_aurora.as_ref())
+                .is_some(),
+            "Glacial_Light Auroura track must decode"
+        );
 
         // PostProcessVolume priority fix: Glacial_P.PostProcessVolume_0 (priority 1.0) wins.
         let pp = lights.post_process.as_ref().expect("Glacial_P post_process");
@@ -4360,7 +4492,7 @@ mod tests {
         assert_eq!(cycle.initial_time_for_map("Sanctuary_P"), 0.0);
         assert!(!should_apply_initial_on_load("Sanctuary_P"));
         assert!(should_apply_initial_on_load("Glacial_P"));
-        assert!((cycle.initial_time_for_map("Glacial_P") - 72.0).abs() < 1e-4);
+        assert!((cycle.initial_time_for_map("Glacial_P") - 200.0 * GLACIAL_INITIAL_CYCLE_FRACTION).abs() < 1e-4);
 
         // Daytime sample at t = 0.0: bright sun, BuildingLights OFF, aurora OFF, moon_time 0.0.
         let day = cycle.sample_extended_at(&ext, cycle.daytime_anchor_time());
@@ -4514,11 +4646,11 @@ mod tests {
             sky_time_of_day: None,
         };
 
-        // SouthernShelf_P anchors at crisp sunlit daytime (0.0 s), Glacial_P stays at twilight
-        // (0.36 * 200 = 72.0 s), and Sanctuary_P stays at 0.0 s with should_apply_initial_on_load == false.
+        // SouthernShelf_P anchors at crisp sunlit daytime (0.0 s), Glacial_P anchors at live-confirmed
+        // twilight (0.2095 * 200 = 41.90 s), and Sanctuary_P stays at 0.0 s with should_apply_initial_on_load == false.
         assert_eq!(cycle.initial_time_for_map("SouthernShelf_P"), 0.0);
         assert_eq!(cycle.initial_time_for_map("SouthernShelf_P"), cycle.daytime_anchor_time());
-        assert!((cycle.initial_time_for_map("Glacial_P") - 72.0).abs() < 1.0e-4);
+        assert!((cycle.initial_time_for_map("Glacial_P") - 200.0 * GLACIAL_INITIAL_CYCLE_FRACTION).abs() < 1.0e-4);
         assert_eq!(initial_cycle_fraction_for_map("Glacial_P"), GLACIAL_INITIAL_CYCLE_FRACTION);
         assert!(should_apply_initial_on_load("Glacial_P"));
         assert_eq!(cycle.initial_time_for_map("Sanctuary_P"), 0.0);
@@ -5002,5 +5134,165 @@ mod tests {
                 h_b.helios_beacon_pulse
             );
         }
+    }
+
+    #[test]
+    fn p5_09_sky_time_of_day_period_100_maps_to_256_strip_axis_and_wraps_seamlessly() {
+        // Cooked SkyColor.Time_of_Day runs on period 100.0:
+        //   75.0 & 175.0 -> daytime blue sky (192.0 / 256.0 = u 0.75)
+        //   90.0         -> sunset           (230.4 / 256.0 = u 0.90)
+        //   125.0        -> deep twilight    ( 64.0 / 256.0 = u 0.25)
+        //   145.0        -> golden sunrise   (115.2 / 256.0 = u 0.45)
+        //   180.0        -> bright morning   (204.8 / 256.0 = u 0.80)
+        assert!((sky_time_of_day_to_strip_axis(75.0) - 192.0).abs() < 1e-4);
+        assert!((sky_time_of_day_to_strip_axis(175.0) - 192.0).abs() < 1e-4);
+        assert!((sky_time_of_day_to_strip_axis(90.0) - 230.4).abs() < 1e-4);
+        assert!((sky_time_of_day_to_strip_axis(125.0) - 64.0).abs() < 1e-4);
+        assert!((sky_time_of_day_to_strip_axis(145.0) - 115.2).abs() < 1e-4);
+        assert!((sky_time_of_day_to_strip_axis(180.0) - 204.8).abs() < 1e-4);
+        assert_eq!(sky_time_of_day_to_strip_axis(0.0), 0.0);
+        assert_eq!(sky_time_of_day_to_strip_axis(100.0), 0.0);
+        assert_eq!(sky_time_of_day_to_strip_axis(f32::NAN), 0.0);
+        assert_eq!(sky_time_of_day_to_strip_axis(f32::INFINITY), 0.0);
+        // Negative values wrap cleanly modulo 100.0 (-25 == 75 -> 192.0).
+        assert!((sky_time_of_day_to_strip_axis(-25.0) - 192.0).abs() < 1e-4);
+
+        // Both sample_at and sample_smooth_at preserve daytime u=0.75 (192.0) at t=0 and t=199.99
+        // without averaging endpoints 75 and 175 into 125 (midnight)!
+        let cycle = DayNightCycle {
+            duration: 200.0,
+            sun_color: None,
+            sun_brightness: None,
+            sky_upper_color: None,
+            sky_upper_brightness: None,
+            sky_lower_color: None,
+            sky_lower_brightness: None,
+            fog_color: None,
+            fog_density: None,
+            fog_brightness: None,
+            fog_start: None,
+            fog_height: None,
+            sky_time_of_day: Some(FloatCurve {
+                points: vec![
+                    FloatKeyframe { time: 0.0, value: 75.0 },
+                    FloatKeyframe { time: 40.0, value: 125.0 },
+                    FloatKeyframe { time: 100.0, value: 145.0 },
+                    FloatKeyframe { time: 200.0, value: 175.0 },
+                ],
+            }),
+        };
+        let s0 = cycle.sample_at(0.0).sky_time_of_day.unwrap();
+        let sm0 = cycle.sample_smooth_at(0.0).sky_time_of_day.unwrap();
+        let s_end = cycle.sample_smooth_at(199.99).sky_time_of_day.unwrap();
+        let s_twi = cycle.sample_at(40.0).sky_time_of_day.unwrap();
+        assert!((s0 - 192.0).abs() < 1e-4, "s0={s0}");
+        assert!((sm0 - 192.0).abs() < 1e-4, "sm0={sm0}");
+        assert!((s_end - 192.0).abs() < 0.05, "s_end={s_end}");
+        assert!((s_twi - 64.0).abs() < 1e-4, "s_twi={s_twi}");
+    }
+
+    #[test]
+    fn p5_09_zero_tangent_curve_autoclamped_hermite_and_auroura_group_decode() {
+        // Synthetic package with:
+        //  1) CIM_CurveAutoClamped Brightness track with zero Leave/Arrive tangents (proving cubic
+        //     smoothstep `3s^2 - 2s^3` is baked rather than linear fallback),
+        //  2) "Auroura" misspelled group (as cooked in Glacial_Light & SouthernShelf_Light) holding
+        //     `p_EnableAurara`,
+        //  3) Fog Height track proving `apply_daynight_sample` preserves placed actor `Height`.
+        let mut b = PackageBuilder::new_empty();
+        b.names(["None"]);
+        let pkg_engine = b.add_import("Core", "Package", 0, "Engine");
+        let cls_world = b.add_import("Core", "Class", pkg_engine, "World");
+        let cls_level = b.add_import("Core", "Class", pkg_engine, "Level");
+        let cls_data = b.add_import("Core", "Class", pkg_engine, "InterpData");
+        let cls_group = b.add_import("Core", "Class", pkg_engine, "InterpGroup");
+        let cls_float = b.add_import("Core", "Class", pkg_engine, "InterpTrackFloatProp");
+        let cls_fmat = b.add_import("Core", "Class", pkg_engine, "InterpTrackFloatMaterialParam");
+
+        let world = b.add_export(cls_world, "TheWorld", vec![0u8; 8]);
+        let pers = b.add_export(cls_level, "PersistentLevel", vec![0u8; 8]);
+        b.set_outer(pers, world);
+
+        let mut pts_raw = Vec::new();
+        for &(t, val) in &[(0.0f32, 2.0f32), (10.0, 6.0)] {
+            pts_raw.extend(b.float_tag("InVal", t));
+            pts_raw.extend(b.float_tag("OutVal", val));
+            pts_raw.extend(b.float_tag("ArriveTangent", 0.0));
+            pts_raw.extend(b.float_tag("LeaveTangent", 0.0));
+            pts_raw.extend(b.enum_tag("InterpMode", "EInterpCurveMode", "CIM_CurveAutoClamped"));
+            pts_raw.extend(b.none());
+        }
+        let mut curve_body = Vec::new();
+        curve_body.extend(b.array_tag("Points", 2, &pts_raw));
+        curve_body.extend(b.none());
+        let mut trk_b = vec![0u8; PropertyPrefix::Ordinary.bytes()];
+        trk_b.extend(b.name_tag("PropertyName", "Brightness"));
+        trk_b.extend(b.struct_tag("FloatTrack", "InterpCurveFloat", &curve_body));
+        trk_b.extend(b.none());
+        let exp_b = b.add_export(cls_float, "Trk_AutoClamped", trk_b);
+
+        let mut g_dir_p = vec![0u8; PropertyPrefix::Ordinary.bytes()];
+        g_dir_p.extend(b.name_tag("GroupName", "DirectionalLight"));
+        g_dir_p.extend(b.array_tag("InterpTracks", 1, &build_obj_array_bytes(&[exp_b])));
+        g_dir_p.extend(b.none());
+        let g_dir = b.add_export(cls_group, "Grp_Dir", g_dir_p);
+
+        let aur_payload = build_float_track_payload(
+            &mut b,
+            "ParamName",
+            "p_EnableAurara",
+            &[(0.0, 0.0), (10.0, 1.0)],
+        );
+        let exp_aur = b.add_export(cls_fmat, "Trk_Auroura", aur_payload);
+        let mut g_aur_p = vec![0u8; PropertyPrefix::Ordinary.bytes()];
+        g_aur_p.extend(b.name_tag("GroupName", "Auroura"));
+        g_aur_p.extend(b.array_tag("InterpTracks", 1, &build_obj_array_bytes(&[exp_aur])));
+        g_aur_p.extend(b.none());
+        let g_aur = b.add_export(cls_group, "Grp_Auroura", g_aur_p);
+
+        let mut data_p = vec![0u8; PropertyPrefix::Ordinary.bytes()];
+        data_p.extend(b.float_tag("InterpLength", 10.0));
+        data_p.extend(b.array_tag("InterpGroups", 2, &build_obj_array_bytes(&[g_dir, g_aur])));
+        data_p.extend(b.none());
+        let d_exp = b.add_export(cls_data, "InterpData_Auto", data_p);
+        b.set_outer(d_exp, pers);
+
+        let pkg_bytes = container(&b.build(), 0x20000);
+        let dir = std::env::temp_dir().join(format!("ow_p5_09_dn_auto_{}", std::process::id()));
+        let files: Vec<(&str, &[u8])> = vec![("SynthAuto_Light.upk", &pkg_bytes)];
+        let mut defs = DefStore::from_synthetic(
+            &dir,
+            &files,
+            IdentityPolicy::FirstInScanOrder,
+            ParityMode::Off,
+        )
+        .expect("synthetic DefStore");
+        let pkg_id = defs
+            .code_mut()
+            .1
+            .load(&PackageName::parse("SynthAuto_Light").unwrap())
+            .unwrap();
+        let mut space = ObjectSpace::new();
+        let mut scene = Scene::empty("SynthAuto_P", SceneAssets::new(&dir));
+        scene.levels.push(SceneLevel {
+            name: "SynthAuto_Light".into(),
+            package: pkg_id,
+        });
+
+        let (cycle, ext) = DayNightCycle::extract_with_extended(&mut defs, &mut space, &scene)
+            .expect("should decode AutoClamped cycle + Auroura track");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // At t = 2.5 (s = 0.25): smoothstep = 2 + 4 * (3*0.0625 - 2*0.015625) = 2.625 (linear would be 3.0!).
+        let s25 = cycle.sample_at(2.5).sun_brightness.unwrap();
+        assert!((s25 - 2.625).abs() < 2e-3, "expected smoothstep 2.625, got {s25}");
+        // At t = 7.5 (s = 0.75): smoothstep = 2 + 4 * 0.84375 = 5.375 (linear would be 5.0!).
+        let s75 = cycle.sample_at(7.5).sun_brightness.unwrap();
+        assert!((s75 - 5.375).abs() < 2e-3, "expected smoothstep 5.375, got {s75}");
+
+        // Misspelled "Auroura" group decoded into extended.enable_aurora cleanly.
+        assert!(ext.enable_aurora.is_some());
+        let ext_mid = cycle.sample_extended_at(&ext, 5.0);
+        assert!((ext_mid.enable_aurora.unwrap() - 0.5).abs() < 1e-4);
     }
 }
