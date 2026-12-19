@@ -23,8 +23,10 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use ow_core::{DetMap, DetSet};
 
@@ -123,6 +125,333 @@ pub const DEFAULT_VO_LANGUAGE: &str = "English(US)";
 /// Maximum number of `.pck` archives indexed by [`WwiseVoCatalog::discover`] (bounded memory/IO cap).
 pub const MAX_VO_DISCOVERY_ARCHIVES: usize = 256;
 
+/// Small files (at or below 256 KiB, covering synthetic `.pck`/`.bnk` test fixtures) include a full
+/// 64-bit FNV-1a content fingerprint in cache keys so rapid same-size in-place rewrites within one
+/// filesystem `mtime` clock tick (e.g. NTFS ~15.6 ms or coarse ext4 ticks) never serve stale cache data.
+/// Multi-megabyte game `.pck` archives skip the full-file fingerprint read on cache hits.
+const SMALL_FILE_FINGERPRINT_LIMIT: u64 = 256 * 1024;
+
+/// Maximum number of parsed `.pck` archive headers/tables retained in the process-wide Wwise cache.
+const MAX_CACHED_PCKS: usize = 128;
+
+/// Maximum number of parsed `.bnk` metadata objects (`BKHD`/`DIDX`/`HIRC`/`STID`, zero `DATA` bytes)
+/// retained in the process-wide Wwise cache.
+const MAX_CACHED_BANKS: usize = 512;
+
+/// Maximum number of assembled [`WwiseAudioStore`] instances retained in the process-wide Wwise cache.
+const MAX_CACHED_STORES: usize = 8;
+
+/// Minimum number of uncached banks in a `.pck` before [`WwiseAudioStore::open`] parses them in parallel.
+const PARALLEL_BANK_PARSE_THRESHOLD: usize = 16;
+
+/// Minimum number of deduplicated candidate `.pck` archives before [`WwiseVoCatalog::discover`] opens them
+/// across scoped worker threads.
+const PARALLEL_PCK_OPEN_THRESHOLD: usize = 4;
+
+/// Compact, cache-friendly sorted key-value lookup table built once and queried via binary search.
+///
+/// Preserves deterministic first-entry-wins semantics (`BTreeMap::entry().or_insert()`) in a single
+/// contiguous allocation without per-node tree overhead.
+#[derive(Debug, Clone)]
+struct SortedIndex<K, V> {
+    entries: Vec<(K, V)>,
+}
+
+impl<K: Ord, V> SortedIndex<K, V> {
+    fn new() -> Self {
+        Self { entries: Vec::new() }
+    }
+
+    fn from_first_wins(mut pairs: Vec<(K, V)>) -> Self {
+        let strictly_sorted = pairs.windows(2).all(|w| w[0].0 < w[1].0);
+        if !strictly_sorted {
+            pairs.sort_by(|a, b| a.0.cmp(&b.0));
+            pairs.dedup_by(|later, first| later.0 == first.0);
+        }
+        Self { entries: pairs }
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn get(&self, key: &K) -> Option<&V> {
+        self.entries
+            .binary_search_by(|(k, _)| k.cmp(key))
+            .ok()
+            .map(|idx| &self.entries[idx].1)
+    }
+
+    fn contains_key(&self, key: &K) -> bool {
+        self.entries.binary_search_by(|(k, _)| k.cmp(key)).is_ok()
+    }
+}
+
+/// Flat binary-searchable `event_id -> &[bank_idx]` table with zero per-event `Vec` allocations.
+#[derive(Debug, Clone)]
+struct EventBankIndex {
+    /// Sorted unique `(event_id, start, len)` spans into `bank_indices`.
+    spans: Vec<(u32, usize, usize)>,
+    /// Bank indices in deterministic ascending load order for each event span.
+    bank_indices: Vec<usize>,
+}
+
+impl EventBankIndex {
+    fn build(banks: &[IndexedBank]) -> Self {
+        let total: usize = banks.iter().map(|b| b.bank.events.len()).sum();
+        if total == 0 {
+            return Self { spans: Vec::new(), bank_indices: Vec::new() };
+        }
+        let mut pairs: Vec<(u32, usize)> = Vec::with_capacity(total);
+        for (bank_idx, indexed) in banks.iter().enumerate() {
+            for &eid in indexed.bank.events.keys() {
+                pairs.push((eid, bank_idx));
+            }
+        }
+        // `(eid, bank_idx)` pairs are unique per bank, so sorting by `(eid, bank_idx)` groups equal
+        // event IDs together with strictly ascending `bank_idx` order.
+        pairs.sort_unstable();
+
+        let mut spans: Vec<(u32, usize, usize)> = Vec::new();
+        let mut bank_indices: Vec<usize> = Vec::with_capacity(pairs.len());
+        let mut i = 0usize;
+        while i < pairs.len() {
+            let eid = pairs[i].0;
+            let start = bank_indices.len();
+            while i < pairs.len() && pairs[i].0 == eid {
+                bank_indices.push(pairs[i].1);
+                i += 1;
+            }
+            spans.push((eid, start, bank_indices.len() - start));
+        }
+        Self { spans, bank_indices }
+    }
+
+    fn len(&self) -> usize {
+        self.spans.len()
+    }
+
+    fn total_entries(&self) -> usize {
+        self.bank_indices.len()
+    }
+
+    fn contains_key(&self, event_id: u32) -> bool {
+        self.spans.binary_search_by_key(&event_id, |&(id, _, _)| id).is_ok()
+    }
+
+    fn get(&self, event_id: u32) -> Option<&[usize]> {
+        let idx = self.spans.binary_search_by_key(&event_id, |&(id, _, _)| id).ok()?;
+        let (_, start, len) = self.spans[idx];
+        Some(&self.bank_indices[start..start + len])
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct WwiseFileKey {
+    canonical_path: PathBuf,
+    file_len: u64,
+    modified_nanos: i128,
+    content_hash: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct WwiseBankCacheKey {
+    pck: WwiseFileKey,
+    offset: u64,
+    size: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct WwiseStoreCacheKey {
+    pck_keys: Vec<WwiseFileKey>,
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3_u64);
+    }
+    hash
+}
+
+fn system_time_to_nanos(time: SystemTime) -> i128 {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(dur) => i128::try_from(dur.as_nanos()).unwrap_or(i128::MAX),
+        Err(err) => {
+            let neg = i128::try_from(err.duration().as_nanos()).unwrap_or(i128::MAX);
+            -neg
+        }
+    }
+}
+
+/// Probes `(WwiseFileKey, Option<Vec<u8>>)` for an existing regular file without holding any cache lock.
+///
+/// For files `<= SMALL_FILE_FINGERPRINT_LIMIT`, reads the bytes once so callers can both fingerprint
+/// the cache key and parse from memory on a miss without a second disk read.
+fn probe_wwise_file_key(path: &Path) -> Option<(WwiseFileKey, Option<Vec<u8>>)> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let file_len = meta.len();
+    let modified_nanos = system_time_to_nanos(meta.modified().ok()?);
+    let canonical_path = std::fs::canonicalize(path)
+        .or_else(|_| std::path::absolute(path))
+        .unwrap_or_else(|_| path.to_path_buf());
+
+    if file_len <= SMALL_FILE_FINGERPRINT_LIMIT {
+        let raw = std::fs::read(path).ok()?;
+        if raw.len() as u64 != file_len {
+            return None;
+        }
+        let content_hash = fnv1a_64(&raw);
+        Some((
+            WwiseFileKey {
+                canonical_path,
+                file_len,
+                modified_nanos,
+                content_hash,
+            },
+            Some(raw),
+        ))
+    } else {
+        Some((
+            WwiseFileKey {
+                canonical_path,
+                file_len,
+                modified_nanos,
+                content_hash: 0,
+            },
+            None,
+        ))
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct WwisePathCacheStats {
+    pub pck_hits: usize,
+    pub pck_misses: usize,
+    pub bank_hits: usize,
+    pub bank_misses: usize,
+}
+
+#[derive(Default)]
+struct WwiseCache {
+    next_seq: u64,
+    pcks: BTreeMap<WwiseFileKey, (u64, Arc<PckArchiveInner>)>,
+    banks: BTreeMap<WwiseBankCacheKey, (u64, Arc<WwiseBank>)>,
+    stores: BTreeMap<WwiseStoreCacheKey, (u64, Arc<WwiseAudioStoreInner>)>,
+    #[cfg(test)]
+    path_stats: BTreeMap<PathBuf, WwisePathCacheStats>,
+}
+
+impl WwiseCache {
+    fn bump(&mut self) -> u64 {
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.next_seq
+    }
+
+    fn evict_lru<K: Ord + Clone, V>(map: &mut BTreeMap<K, (u64, Arc<V>)>, max_entries: usize, dropped: &mut Vec<Arc<V>>) {
+        while map.len() > max_entries {
+            let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, (seq, _))| *seq)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some((_, arc)) = map.remove(&oldest) {
+                dropped.push(arc);
+            }
+        }
+    }
+
+    fn evict_stale_path(
+        &mut self,
+        canonical_path: &Path,
+        keep_key: Option<&WwiseFileKey>,
+        dropped_pcks: &mut Vec<Arc<PckArchiveInner>>,
+        dropped_banks: &mut Vec<Arc<WwiseBank>>,
+        dropped_stores: &mut Vec<Arc<WwiseAudioStoreInner>>,
+    ) {
+        let stale_pcks: Vec<WwiseFileKey> = self
+            .pcks
+            .keys()
+            .filter(|k| k.canonical_path == canonical_path && keep_key != Some(*k))
+            .cloned()
+            .collect();
+        for k in stale_pcks {
+            if let Some((_, arc)) = self.pcks.remove(&k) {
+                dropped_pcks.push(arc);
+            }
+        }
+        let stale_banks: Vec<WwiseBankCacheKey> = self
+            .banks
+            .keys()
+            .filter(|k| k.pck.canonical_path == canonical_path && keep_key != Some(&k.pck))
+            .cloned()
+            .collect();
+        for k in stale_banks {
+            if let Some((_, arc)) = self.banks.remove(&k) {
+                dropped_banks.push(arc);
+            }
+        }
+        let stale_stores: Vec<WwiseStoreCacheKey> = self
+            .stores
+            .keys()
+            .filter(|sk| {
+                sk.pck_keys
+                    .iter()
+                    .any(|pk| pk.canonical_path == canonical_path && keep_key != Some(pk))
+            })
+            .cloned()
+            .collect();
+        for k in stale_stores {
+            if let Some((_, arc)) = self.stores.remove(&k) {
+                dropped_stores.push(arc);
+            }
+        }
+    }
+}
+
+fn global_wwise_cache() -> &'static Mutex<WwiseCache> {
+    static CACHE: OnceLock<Mutex<WwiseCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(WwiseCache::default()))
+}
+
+/// Clears the process-wide Wwise `.pck`, `.bnk` header, and [`WwiseAudioStore`] caches.
+///
+/// Already-opened handles keep their own `Arc`-backed data valid; subsequent opens re-read from disk.
+pub fn clear_wwise_cache() {
+    let (dropped_pcks, dropped_banks, dropped_stores) = {
+        let mut cache = global_wwise_cache().lock().unwrap_or_else(|e| e.into_inner());
+        (
+            std::mem::take(&mut cache.pcks),
+            std::mem::take(&mut cache.banks),
+            std::mem::take(&mut cache.stores),
+        )
+    };
+    drop(dropped_pcks);
+    drop(dropped_banks);
+    drop(dropped_stores);
+}
+
+#[cfg(test)]
+pub(crate) fn wwise_path_cache_stats(path: &Path) -> WwisePathCacheStats {
+    let canonical = std::fs::canonicalize(path)
+        .or_else(|_| std::path::absolute(path))
+        .unwrap_or_else(|_| path.to_path_buf());
+    global_wwise_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .path_stats
+        .get(&canonical)
+        .copied()
+        .unwrap_or_default()
+}
+
 /// Errors returned while reading or indexing Wwise `.pck` / `.bnk` archives.
 #[derive(Debug)]
 pub enum WwiseError {
@@ -220,10 +549,9 @@ pub struct PckExternalEntry {
     pub lang_id: u32,
 }
 
-/// Parsed `AKPK` `.pck` container header and tables, reading payload slices on demand with zero full-file copies.
-#[derive(Debug, Clone)]
-pub struct PckArchive {
-    path: PathBuf,
+#[derive(Debug)]
+struct PckArchiveInner {
+    cache_key: Option<WwiseFileKey>,
     file_size: u64,
     header_size: u32,
     version: u32,
@@ -231,32 +559,144 @@ pub struct PckArchive {
     banks: Vec<PckEntry>,
     streams: Vec<PckEntry>,
     externals: Vec<PckExternalEntry>,
-    bank_index: DetMap<u32, usize>,
-    stream_index: DetMap<u32, usize>,
-    external_index: DetMap<u64, usize>,
+    banks_sorted_by_id: bool,
+    streams_sorted_by_id: bool,
+    externals_sorted_by_id: bool,
+    bank_index: SortedIndex<u32, usize>,
+    stream_index: SortedIndex<u32, usize>,
+    external_index: SortedIndex<u64, usize>,
+}
+
+/// Parsed `AKPK` `.pck` container header and tables, reading payload slices on demand with zero full-file copies.
+#[derive(Debug, Clone)]
+pub struct PckArchive {
+    path: PathBuf,
+    inner: Arc<PckArchiveInner>,
 }
 
 impl PckArchive {
     /// Opens and parses an `AKPK` `.pck` archive header and entry tables without copying its media payloads.
+    ///
+    /// Backed by a bounded process-wide cache keyed on `(canonical_path, file_len, mtime, small_file_fnv1a_64)`
+    /// so repeated opens across [`WwiseAudioStore`] and [`WwiseVoCatalog`] share parsed tables with `Arc::clone`.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, WwiseError> {
         let path = path.as_ref().to_path_buf();
+        if let Some((key, small_bytes)) = probe_wwise_file_key(&path) {
+            {
+                let mut cache = global_wwise_cache().lock().unwrap_or_else(|e| e.into_inner());
+                let seq = cache.bump();
+                if let Some((last_used, cached)) = cache.pcks.get_mut(&key) {
+                    *last_used = seq;
+                    let inner = Arc::clone(cached);
+                    #[cfg(test)]
+                    {
+                        cache.path_stats.entry(key.canonical_path.clone()).or_default().pck_hits += 1;
+                    }
+                    return Ok(Self { path, inner });
+                }
+                #[cfg(test)]
+                {
+                    cache.path_stats.entry(key.canonical_path.clone()).or_default().pck_misses += 1;
+                }
+            }
+
+            let parsed = if let Some(raw) = small_bytes {
+                let mut cursor = Cursor::new(raw.as_slice());
+                Self::parse_inner(&path, key.file_len, &mut cursor, Some(key.clone()))
+            } else {
+                let mut file = File::open(&path).map_err(|source| WwiseError::Io { path: path.clone(), source })?;
+                let live_len = file
+                    .metadata()
+                    .map_err(|source| WwiseError::Io { path: path.clone(), source })?
+                    .len();
+                let cache_key = (live_len == key.file_len).then(|| key.clone());
+                Self::parse_inner(&path, live_len, &mut file, cache_key)
+            };
+
+            let mut dropped_pcks = Vec::new();
+            let mut dropped_banks = Vec::new();
+            let mut dropped_stores = Vec::new();
+            match parsed {
+                Ok(inner) => {
+                    let inner = Arc::new(inner);
+                    if inner.cache_key.is_some() {
+                        let mut cache = global_wwise_cache().lock().unwrap_or_else(|e| e.into_inner());
+                        let seq = cache.bump();
+                        cache.evict_stale_path(
+                            &key.canonical_path,
+                            Some(&key),
+                            &mut dropped_pcks,
+                            &mut dropped_banks,
+                            &mut dropped_stores,
+                        );
+                        cache.pcks.insert(key, (seq, Arc::clone(&inner)));
+                        WwiseCache::evict_lru(&mut cache.pcks, MAX_CACHED_PCKS, &mut dropped_pcks);
+                    }
+                    drop((dropped_pcks, dropped_banks, dropped_stores));
+                    return Ok(Self { path, inner });
+                }
+                Err(err) => {
+                    {
+                        let mut cache = global_wwise_cache().lock().unwrap_or_else(|e| e.into_inner());
+                        cache.evict_stale_path(
+                            &key.canonical_path,
+                            None,
+                            &mut dropped_pcks,
+                            &mut dropped_banks,
+                            &mut dropped_stores,
+                        );
+                    }
+                    drop((dropped_pcks, dropped_banks, dropped_stores));
+                    return Err(err);
+                }
+            }
+        }
+
         let mut file = File::open(&path).map_err(|source| WwiseError::Io { path: path.clone(), source })?;
         let file_size = file
             .metadata()
             .map_err(|source| WwiseError::Io { path: path.clone(), source })?
             .len();
-        Self::parse_from_reader(path, file_size, &mut file)
+        let inner = Arc::new(Self::parse_inner(&path, file_size, &mut file, None)?);
+        Ok(Self { path, inner })
+    }
+
+    fn with_canonical_path(&self) -> Self {
+        let path = self
+            .inner
+            .cache_key
+            .as_ref()
+            .map(|k| k.canonical_path.clone())
+            .unwrap_or_else(|| self.path.clone());
+        Self {
+            path,
+            inner: Arc::clone(&self.inner),
+        }
+    }
+
+    fn cache_key(&self) -> Option<&WwiseFileKey> {
+        self.inner.cache_key.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shares_cached_inner(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
     }
 
     /// Parses the `AKPK` header and tables from any `Read` source with a known total byte length.
-    fn parse_from_reader<R: Read>(path: PathBuf, file_size: u64, reader: &mut R) -> Result<Self, WwiseError> {
+    fn parse_inner<R: Read>(
+        path: &Path,
+        file_size: u64,
+        reader: &mut R,
+        cache_key: Option<WwiseFileKey>,
+    ) -> Result<PckArchiveInner, WwiseError> {
         if file_size < 28 {
             return Err(WwiseError::Truncated { context: "AKPK header", needed: 28, available: file_size });
         }
         let mut head = [0u8; 28];
         reader
             .read_exact(&mut head)
-            .map_err(|source| WwiseError::Io { path: path.clone(), source })?;
+            .map_err(|source| WwiseError::Io { path: path.to_path_buf(), source })?;
         let magic: [u8; 4] = [head[0], head[1], head[2], head[3]];
         if &magic != b"AKPK" {
             return Err(WwiseError::InvalidMagic { expected: "AKPK", got: magic });
@@ -309,7 +749,7 @@ impl PckArchive {
         let mut tables = vec![0u8; tables_len];
         reader
             .read_exact(&mut tables)
-            .map_err(|source| WwiseError::Io { path: path.clone(), source })?;
+            .map_err(|source| WwiseError::Io { path: path.to_path_buf(), source })?;
 
         let lang_len = lang_size as usize;
         let bank_len = bank_size as usize;
@@ -326,21 +766,34 @@ impl PckArchive {
         let streams = parse_entry_table("AKPK streaming table", sound_slice, header_end, file_size)?;
         let externals = parse_externals_table(ext_slice, header_end, file_size)?;
 
-        let mut bank_index = DetMap::default();
-        for (idx, entry) in banks.iter().enumerate() {
-            bank_index.entry(entry.id).or_insert(idx);
-        }
-        let mut stream_index = DetMap::default();
-        for (idx, entry) in streams.iter().enumerate() {
-            stream_index.entry(entry.id).or_insert(idx);
-        }
-        let mut external_index = DetMap::default();
-        for (idx, entry) in externals.iter().enumerate() {
-            external_index.entry(entry.id).or_insert(idx);
-        }
+        let banks_sorted_by_id = banks.windows(2).all(|w| w[0].id <= w[1].id);
+        let streams_sorted_by_id = streams.windows(2).all(|w| w[0].id <= w[1].id);
+        let externals_sorted_by_id = externals.windows(2).all(|w| w[0].id <= w[1].id);
 
-        Ok(Self {
-            path,
+        let bank_index = if banks_sorted_by_id {
+            SortedIndex::new()
+        } else {
+            SortedIndex::from_first_wins(
+                banks.iter().enumerate().map(|(idx, e)| (e.id, idx)).collect(),
+            )
+        };
+        let stream_index = if streams_sorted_by_id {
+            SortedIndex::new()
+        } else {
+            SortedIndex::from_first_wins(
+                streams.iter().enumerate().map(|(idx, e)| (e.id, idx)).collect(),
+            )
+        };
+        let external_index = if externals_sorted_by_id {
+            SortedIndex::new()
+        } else {
+            SortedIndex::from_first_wins(
+                externals.iter().enumerate().map(|(idx, e)| (e.id, idx)).collect(),
+            )
+        };
+
+        Ok(PckArchiveInner {
+            cache_key,
             file_size,
             header_size,
             version,
@@ -348,6 +801,9 @@ impl PckArchive {
             banks,
             streams,
             externals,
+            banks_sorted_by_id,
+            streams_sorted_by_id,
+            externals_sorted_by_id,
             bank_index,
             stream_index,
             external_index,
@@ -359,43 +815,61 @@ impl PckArchive {
     }
 
     pub fn file_size(&self) -> u64 {
-        self.file_size
+        self.inner.file_size
     }
 
     pub fn header_size(&self) -> u32 {
-        self.header_size
+        self.inner.header_size
     }
 
     pub fn version(&self) -> u32 {
-        self.version
+        self.inner.version
     }
 
     pub fn languages(&self) -> &BTreeMap<u32, String> {
-        &self.languages
+        &self.inner.languages
     }
 
     pub fn banks(&self) -> &[PckEntry] {
-        &self.banks
+        &self.inner.banks
     }
 
     pub fn streams(&self) -> &[PckEntry] {
-        &self.streams
+        &self.inner.streams
     }
 
     pub fn externals(&self) -> &[PckExternalEntry] {
-        &self.externals
+        &self.inner.externals
     }
 
     pub fn find_bank(&self, bank_id: u32) -> Option<&PckEntry> {
-        self.bank_index.get(&bank_id).map(|&idx| &self.banks[idx])
+        if self.inner.banks_sorted_by_id {
+            let idx = self.inner.banks.partition_point(|e| e.id < bank_id);
+            self.inner.banks.get(idx).filter(|e| e.id == bank_id)
+        } else {
+            self.inner.bank_index.get(&bank_id).map(|&idx| &self.inner.banks[idx])
+        }
     }
 
     pub fn find_stream(&self, source_id: u32) -> Option<&PckEntry> {
-        self.stream_index.get(&source_id).map(|&idx| &self.streams[idx])
+        if self.inner.streams_sorted_by_id {
+            let idx = self.inner.streams.partition_point(|e| e.id < source_id);
+            self.inner.streams.get(idx).filter(|e| e.id == source_id)
+        } else {
+            self.inner.stream_index.get(&source_id).map(|&idx| &self.inner.streams[idx])
+        }
     }
 
     pub fn find_external(&self, external_id: u64) -> Option<&PckExternalEntry> {
-        self.external_index.get(&external_id).map(|&idx| &self.externals[idx])
+        if self.inner.externals_sorted_by_id {
+            let idx = self.inner.externals.partition_point(|e| e.id < external_id);
+            self.inner.externals.get(idx).filter(|e| e.id == external_id)
+        } else {
+            self.inner
+                .external_index
+                .get(&external_id)
+                .map(|&idx| &self.inner.externals[idx])
+        }
     }
 
     /// Reads an exact byte slice from this `.pck` archive with strict bounds checking and no full-file copy.
@@ -404,11 +878,11 @@ impl PckArchive {
             context: "AKPK read_range",
             detail: "offset + size overflow".to_string(),
         })?;
-        if end > self.file_size {
+        if end > self.inner.file_size {
             return Err(WwiseError::Truncated {
                 context: "AKPK read_range",
                 needed: end,
-                available: self.file_size,
+                available: self.inner.file_size,
             });
         }
         let mut file = File::open(&self.path).map_err(|source| WwiseError::Io {
@@ -596,8 +1070,9 @@ pub struct WwiseBank {
 impl WwiseBank {
     /// Parses a complete `.bnk` byte slice (including keeping the `DATA` payload for direct `.wem` extraction).
     pub fn parse(bytes: &[u8]) -> Result<Self, WwiseError> {
-        let mut cursor = std::io::Cursor::new(bytes);
-        Self::parse_from_reader(&mut cursor, 0, bytes.len() as u64, true, Path::new("<memory>"))
+        let mut cursor = Cursor::new(bytes);
+        let mut scratch = Vec::new();
+        Self::parse_from_reader_with_scratch(&mut cursor, 0, bytes.len() as u64, true, Path::new("<memory>"), &mut scratch)
     }
 
     /// Parses bank metadata (`BKHD`, `DIDX`, `HIRC`, `STID`) from a seekable reader, skipping `DATA` bytes.
@@ -607,15 +1082,17 @@ impl WwiseBank {
         bank_size: u64,
         path: &Path,
     ) -> Result<Self, WwiseError> {
-        Self::parse_from_reader(reader, base_offset, bank_size, false, path)
+        let mut scratch = Vec::new();
+        Self::parse_from_reader_with_scratch(reader, base_offset, bank_size, false, path, &mut scratch)
     }
 
-    fn parse_from_reader<R: Read + Seek>(
+    fn parse_from_reader_with_scratch<R: Read + Seek>(
         reader: &mut R,
         base_offset: u64,
         bank_size: u64,
         load_data: bool,
         path: &Path,
+        scratch: &mut Vec<u8>,
     ) -> Result<Self, WwiseError> {
         let mut version = 0u32;
         let mut bank_id = 0u32;
@@ -634,6 +1111,7 @@ impl WwiseBank {
         let mut hirc_object_count = 0usize;
 
         let mut pos = 0u64;
+        let mut cur_pos: Option<u64> = None;
         while pos < bank_size {
             if pos + 8 > bank_size {
                 return Err(WwiseError::Truncated {
@@ -642,13 +1120,20 @@ impl WwiseBank {
                     available: bank_size,
                 });
             }
-            reader
-                .seek(SeekFrom::Start(base_offset + pos))
-                .map_err(|source| WwiseError::Io { path: path.to_path_buf(), source })?;
+            let target = base_offset.checked_add(pos).ok_or_else(|| WwiseError::Malformed {
+                context: "BNK chunk",
+                detail: "chunk offset overflow".to_string(),
+            })?;
+            if cur_pos != Some(target) {
+                reader
+                    .seek(SeekFrom::Start(target))
+                    .map_err(|source| WwiseError::Io { path: path.to_path_buf(), source })?;
+            }
             let mut ch = [0u8; 8];
             reader
                 .read_exact(&mut ch)
                 .map_err(|source| WwiseError::Io { path: path.to_path_buf(), source })?;
+            cur_pos = target.checked_add(8);
             let tag = [ch[0], ch[1], ch[2], ch[3]];
             let chunk_len = read_u32_le(&ch, 4);
             let payload_start = pos + 8;
@@ -679,16 +1164,18 @@ impl WwiseBank {
                     reader
                         .read_exact(&mut buf)
                         .map_err(|source| WwiseError::Io { path: path.to_path_buf(), source })?;
+                    cur_pos = cur_pos.and_then(|p| p.checked_add(8));
                     version = read_u32_le(&buf, 0);
                     bank_id = read_u32_le(&buf, 4);
                     saw_bkhd = true;
                 }
                 b"DIDX" => {
-                    let mut buf = vec![0u8; chunk_len as usize];
+                    scratch.resize(chunk_len as usize, 0);
                     reader
-                        .read_exact(&mut buf)
+                        .read_exact(scratch)
                         .map_err(|source| WwiseError::Io { path: path.to_path_buf(), source })?;
-                    parse_didx(&buf, &mut didx)?;
+                    cur_pos = cur_pos.and_then(|p| p.checked_add(u64::from(chunk_len)));
+                    parse_didx(scratch, &mut didx)?;
                 }
                 b"DATA" => {
                     data_offset = Some(payload_start);
@@ -698,16 +1185,18 @@ impl WwiseBank {
                         reader
                             .read_exact(&mut buf)
                             .map_err(|source| WwiseError::Io { path: path.to_path_buf(), source })?;
+                        cur_pos = cur_pos.and_then(|p| p.checked_add(u64::from(chunk_len)));
                         data = Some(buf);
                     }
                 }
                 b"HIRC" => {
-                    let mut buf = vec![0u8; chunk_len as usize];
+                    scratch.resize(chunk_len as usize, 0);
                     reader
-                        .read_exact(&mut buf)
+                        .read_exact(scratch)
                         .map_err(|source| WwiseError::Io { path: path.to_path_buf(), source })?;
+                    cur_pos = cur_pos.and_then(|p| p.checked_add(u64::from(chunk_len)));
                     hirc_object_count = parse_hirc(
-                        &buf,
+                        scratch,
                         &mut events,
                         &mut actions,
                         &mut sounds,
@@ -717,11 +1206,12 @@ impl WwiseBank {
                     )?;
                 }
                 b"STID" => {
-                    let mut buf = vec![0u8; chunk_len as usize];
+                    scratch.resize(chunk_len as usize, 0);
                     reader
-                        .read_exact(&mut buf)
+                        .read_exact(scratch)
                         .map_err(|source| WwiseError::Io { path: path.to_path_buf(), source })?;
-                    parse_stid(&buf, &mut stid_names)?;
+                    cur_pos = cur_pos.and_then(|p| p.checked_add(u64::from(chunk_len)));
+                    parse_stid(scratch, &mut stid_names)?;
                 }
                 _ => {
                     // Skip unknown or unused chunks (e.g. ENVS, FXPR, INIT).
@@ -937,12 +1427,233 @@ pub struct WwiseSourceRef {
     pub in_bank: bool,
 }
 
+/// Loads all bank metadata entries for `pck` in exact table order, reusing the shared bank header cache
+/// and parsing uncached banks sequentially (or across scoped threads for large bank tables).
+fn load_pck_banks_cached(pck: &PckArchive) -> Result<Vec<Arc<WwiseBank>>, WwiseError> {
+    let entries = pck.banks();
+    if entries.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let pck_key = pck.cache_key().cloned();
+    let mut resolved: Vec<Option<Arc<WwiseBank>>> = vec![None; entries.len()];
+    let mut missing: Vec<usize> = Vec::new();
+
+    if let Some(ref pk) = pck_key {
+        let mut cache = global_wwise_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let seq = cache.bump();
+        for (i, &entry) in entries.iter().enumerate() {
+            let bkey = WwiseBankCacheKey {
+                pck: pk.clone(),
+                offset: entry.offset,
+                size: entry.size,
+            };
+            if let Some((last_used, cached)) = cache.banks.get_mut(&bkey) {
+                *last_used = seq;
+                resolved[i] = Some(Arc::clone(cached));
+                #[cfg(test)]
+                {
+                    cache.path_stats.entry(pk.canonical_path.clone()).or_default().bank_hits += 1;
+                }
+            } else {
+                missing.push(i);
+                #[cfg(test)]
+                {
+                    cache.path_stats.entry(pk.canonical_path.clone()).or_default().bank_misses += 1;
+                }
+            }
+        }
+    } else {
+        missing.extend(0..entries.len());
+    }
+
+    if !missing.is_empty() {
+        let mut newly_parsed: Vec<(usize, Arc<WwiseBank>)> = Vec::with_capacity(missing.len());
+        let worker_count = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .clamp(1, 4)
+            .min(missing.len());
+
+        if missing.len() >= PARALLEL_BANK_PARSE_THRESHOLD && worker_count > 1 {
+            // Sort by offset for forward-only sequential disk reads per worker, then restore deterministic order.
+            let mut by_offset = missing.clone();
+            by_offset.sort_unstable_by_key(|&idx| (entries[idx].offset, idx));
+            let chunk_size = by_offset.len().div_ceil(worker_count);
+            let pck_path = pck.path();
+
+            let chunk_results: Vec<Vec<(usize, Result<WwiseBank, WwiseError>)>> =
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(worker_count);
+                    for chunk in by_offset.chunks(chunk_size) {
+                        handles.push(scope.spawn(move || {
+                            let mut out = Vec::with_capacity(chunk.len());
+                            let mut file = match File::open(pck_path) {
+                                Ok(f) => f,
+                                Err(source) => {
+                                    for &idx in chunk {
+                                        out.push((
+                                            idx,
+                                            Err(WwiseError::Io {
+                                                path: pck_path.to_path_buf(),
+                                                source: std::io::Error::new(source.kind(), source.to_string()),
+                                            }),
+                                        ));
+                                    }
+                                    return out;
+                                }
+                            };
+                            let mut scratch = Vec::new();
+                            for &idx in chunk {
+                                let entry = entries[idx];
+                                let res = WwiseBank::parse_from_reader_with_scratch(
+                                    &mut file,
+                                    entry.offset,
+                                    u64::from(entry.size),
+                                    false,
+                                    pck_path,
+                                    &mut scratch,
+                                );
+                                out.push((idx, res));
+                            }
+                            out
+                        }));
+                    }
+                    handles.into_iter().map(|h| h.join().unwrap()).collect()
+                });
+
+            let mut all_items: Vec<(usize, Result<WwiseBank, WwiseError>)> =
+                chunk_results.into_iter().flatten().collect();
+            all_items.sort_unstable_by_key(|(idx, _)| *idx);
+            for (idx, res) in all_items {
+                newly_parsed.push((idx, Arc::new(res?)));
+            }
+        } else {
+            let mut file = File::open(pck.path()).map_err(|source| WwiseError::Io {
+                path: pck.path().to_path_buf(),
+                source,
+            })?;
+            let mut scratch = Vec::new();
+            for &idx in &missing {
+                let entry = entries[idx];
+                let bank = WwiseBank::parse_from_reader_with_scratch(
+                    &mut file,
+                    entry.offset,
+                    u64::from(entry.size),
+                    false,
+                    pck.path(),
+                    &mut scratch,
+                )?;
+                newly_parsed.push((idx, Arc::new(bank)));
+            }
+        }
+
+        if let Some(ref pk) = pck_key {
+            let mut dropped_banks = Vec::new();
+            {
+                let mut cache = global_wwise_cache().lock().unwrap_or_else(|e| e.into_inner());
+                let seq = cache.bump();
+                for &(idx, ref bank) in &newly_parsed {
+                    let entry = entries[idx];
+                    let bkey = WwiseBankCacheKey {
+                        pck: pk.clone(),
+                        offset: entry.offset,
+                        size: entry.size,
+                    };
+                    cache.banks.insert(bkey, (seq, Arc::clone(bank)));
+                }
+                WwiseCache::evict_lru(&mut cache.banks, MAX_CACHED_BANKS, &mut dropped_banks);
+            }
+            drop(dropped_banks);
+        }
+
+        for (idx, bank) in newly_parsed {
+            resolved[idx] = Some(bank);
+        }
+    }
+
+    Ok(resolved.into_iter().map(|b| b.expect("every bank slot resolved")).collect())
+}
+
+/// Loads one bank's metadata from `pck`, consulting and updating the shared bounded bank cache.
+fn load_single_bank_cached(
+    pck: &PckArchive,
+    entry: PckEntry,
+    file_slot: &mut Option<File>,
+    scratch: &mut Vec<u8>,
+) -> Result<Arc<WwiseBank>, WwiseError> {
+    let cache_key = pck.cache_key().map(|pk| WwiseBankCacheKey {
+        pck: pk.clone(),
+        offset: entry.offset,
+        size: entry.size,
+    });
+    if let Some(ref bkey) = cache_key {
+        let mut cache = global_wwise_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let seq = cache.bump();
+        if let Some((last_used, cached)) = cache.banks.get_mut(bkey) {
+            *last_used = seq;
+            let bank = Arc::clone(cached);
+            #[cfg(test)]
+            {
+                cache.path_stats.entry(bkey.pck.canonical_path.clone()).or_default().bank_hits += 1;
+            }
+            return Ok(bank);
+        }
+        #[cfg(test)]
+        {
+            cache.path_stats.entry(bkey.pck.canonical_path.clone()).or_default().bank_misses += 1;
+        }
+    }
+
+    let file = match file_slot {
+        Some(f) => f,
+        None => {
+            let opened = File::open(pck.path()).map_err(|source| WwiseError::Io {
+                path: pck.path().to_path_buf(),
+                source,
+            })?;
+            file_slot.insert(opened)
+        }
+    };
+    let bank = Arc::new(WwiseBank::parse_from_reader_with_scratch(
+        file,
+        entry.offset,
+        u64::from(entry.size),
+        false,
+        pck.path(),
+        scratch,
+    )?);
+
+    if let Some(bkey) = cache_key {
+        let mut dropped_banks = Vec::new();
+        {
+            let mut cache = global_wwise_cache().lock().unwrap_or_else(|e| e.into_inner());
+            let seq = cache.bump();
+            cache.banks.insert(bkey, (seq, Arc::clone(&bank)));
+            WwiseCache::evict_lru(&mut cache.banks, MAX_CACHED_BANKS, &mut dropped_banks);
+        }
+        drop(dropped_banks);
+    }
+
+    Ok(bank)
+}
+
 /// Indexed bank entry inside [`WwiseAudioStore`].
 #[derive(Debug, Clone)]
 struct IndexedBank {
     pck_index: usize,
     pck_entry: PckEntry,
-    bank: WwiseBank,
+    bank: Arc<WwiseBank>,
+}
+
+#[derive(Debug)]
+struct WwiseAudioStoreInner {
+    pcks: Vec<PckArchive>,
+    banks: Vec<IndexedBank>,
+    bank_by_id: SortedIndex<u32, usize>,
+    event_to_banks: EventBankIndex,
+    streams_by_lang_id: SortedIndex<(u32, u32), (usize, PckEntry)>,
+    streams_by_id: SortedIndex<u32, (usize, PckEntry)>,
 }
 
 /// High-level Wwise audio store across a Borderlands 2 install's base `.pck` archives.
@@ -952,16 +1663,14 @@ struct IndexedBank {
 /// and streaming tables without reading `DATA` payloads, and resolves events to `.wem` bytes on demand.
 #[derive(Debug, Clone)]
 pub struct WwiseAudioStore {
-    pcks: Vec<PckArchive>,
-    banks: Vec<IndexedBank>,
-    bank_by_id: DetMap<u32, usize>,
-    event_to_banks: DetMap<u32, Vec<usize>>,
-    streams_by_lang_id: DetMap<(u32, u32), (usize, PckEntry)>,
-    streams_by_id: DetMap<u32, (usize, PckEntry)>,
+    inner: Arc<WwiseAudioStoreInner>,
 }
 
 impl WwiseAudioStore {
     /// Opens and indexes the base-game `.pck` archives under `cooked_dir` (`WillowGame/CookedPCConsole`).
+    ///
+    /// Backed by the shared bounded Wwise `.pck`, `.bnk` metadata, and store caches so repeated opens of
+    /// unchanged archives reuse indexed read-only tables in `O(1)` via `Arc::clone`.
     pub fn open(cooked_dir: impl AsRef<Path>) -> Result<Self, WwiseError> {
         let cooked_dir = cooked_dir.as_ref();
         let mut pcks = Vec::new();
@@ -976,80 +1685,104 @@ impl WwiseAudioStore {
             return Err(WwiseError::NoArchivesFound(cooked_dir.to_path_buf()));
         }
 
-        let mut banks = Vec::new();
-        let mut bank_by_id = DetMap::default();
-        let mut event_to_banks: DetMap<u32, Vec<usize>> = DetMap::default();
-        let mut streams_by_lang_id = DetMap::default();
-        let mut streams_by_id = DetMap::default();
+        let store_key: Option<WwiseStoreCacheKey> = pcks
+            .iter()
+            .map(|p| p.cache_key().cloned())
+            .collect::<Option<Vec<_>>>()
+            .map(|pck_keys| WwiseStoreCacheKey { pck_keys });
 
-        for (pck_index, pck) in pcks.iter().enumerate() {
+        if let Some(ref skey) = store_key {
+            let mut cache = global_wwise_cache().lock().unwrap_or_else(|e| e.into_inner());
+            let seq = cache.bump();
+            if let Some((last_used, cached)) = cache.stores.get_mut(skey) {
+                *last_used = seq;
+                let inner = Arc::clone(cached);
+                return Ok(Self { inner });
+            }
+        }
+
+        let total_banks: usize = pcks.iter().map(|p| p.banks().len()).sum();
+        let total_streams: usize = pcks.iter().map(|p| p.streams().len()).sum();
+        let mut banks = Vec::with_capacity(total_banks);
+        let mut bank_id_pairs: Vec<(u32, usize)> = Vec::with_capacity(total_banks);
+        let mut lang_stream_pairs: Vec<((u32, u32), (usize, PckEntry))> = Vec::with_capacity(total_streams);
+        let mut id_stream_pairs: Vec<(u32, (usize, PckEntry))> = Vec::with_capacity(total_streams);
+
+        let canonical_pcks: Vec<PckArchive> = pcks.iter().map(PckArchive::with_canonical_path).collect();
+        for (pck_index, pck) in canonical_pcks.iter().enumerate() {
             for &stream in pck.streams() {
-                streams_by_lang_id
-                    .entry((stream.lang_id, stream.id))
-                    .or_insert((pck_index, stream));
-                streams_by_id.entry(stream.id).or_insert((pck_index, stream));
+                lang_stream_pairs.push(((stream.lang_id, stream.id), (pck_index, stream)));
+                id_stream_pairs.push((stream.id, (pck_index, stream)));
             }
             if pck.banks().is_empty() {
                 continue;
             }
-            let mut file = File::open(pck.path()).map_err(|source| WwiseError::Io {
-                path: pck.path().to_path_buf(),
-                source,
-            })?;
-            for &entry in pck.banks() {
-                let bank = WwiseBank::parse_metadata_from_reader(
-                    &mut file,
-                    entry.offset,
-                    u64::from(entry.size),
-                    pck.path(),
-                )?;
+            let parsed_banks = load_pck_banks_cached(pck)?;
+            for (&entry, bank) in pck.banks().iter().zip(parsed_banks) {
                 let idx = banks.len();
-                bank_by_id.entry(bank.bank_id).or_insert(idx);
-                // Keep event-to-bank lists deterministic by iterating sorted event IDs.
-                let mut event_ids: Vec<u32> = bank.events.keys().copied().collect();
-                event_ids.sort_unstable();
-                for eid in event_ids {
-                    event_to_banks.entry(eid).or_default().push(idx);
-                }
+                bank_id_pairs.push((bank.bank_id, idx));
                 banks.push(IndexedBank { pck_index, pck_entry: entry, bank });
             }
         }
 
-        Ok(Self {
-            pcks,
+        let bank_by_id = SortedIndex::from_first_wins(bank_id_pairs);
+        let event_to_banks = EventBankIndex::build(&banks);
+        let streams_by_lang_id = SortedIndex::from_first_wins(lang_stream_pairs);
+        let streams_by_id = SortedIndex::from_first_wins(id_stream_pairs);
+
+        let inner = Arc::new(WwiseAudioStoreInner {
+            pcks: canonical_pcks,
             banks,
             bank_by_id,
             event_to_banks,
             streams_by_lang_id,
             streams_by_id,
-        })
+        });
+
+        if let Some(skey) = store_key {
+            let mut dropped_stores = Vec::new();
+            {
+                let mut cache = global_wwise_cache().lock().unwrap_or_else(|e| e.into_inner());
+                let seq = cache.bump();
+                cache.stores.insert(skey, (seq, Arc::clone(&inner)));
+                WwiseCache::evict_lru(&mut cache.stores, MAX_CACHED_STORES, &mut dropped_stores);
+            }
+            drop(dropped_stores);
+        }
+
+        Ok(Self { inner })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shares_cached_inner(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
     }
 
     /// Number of opened `.pck` archives.
     pub fn pck_count(&self) -> usize {
-        self.pcks.len()
+        self.inner.pcks.len()
     }
 
     /// Number of indexed Wwise banks.
     pub fn bank_count(&self) -> usize {
-        self.banks.len()
+        self.inner.banks.len()
     }
 
     /// Number of indexed streaming sound entries.
     pub fn stream_count(&self) -> usize {
-        self.streams_by_id.len()
+        self.inner.streams_by_id.len()
     }
 
     /// Number of distinct Wwise Event IDs across all indexed banks.
     pub fn event_count(&self) -> usize {
-        self.event_to_banks.len()
+        self.inner.event_to_banks.len()
     }
 
     /// Total number of `HIRC` Event entries summed across all indexed banks.
     ///
     /// Counts shared event IDs once per bank that defines them; see [`Self::event_count`] for distinct event IDs.
     pub fn bank_event_count(&self) -> usize {
-        self.banks.iter().map(|indexed| indexed.bank.events.len()).sum()
+        self.inner.event_to_banks.total_entries()
     }
 
     /// Returns `true` if any indexed bank contains an `HIRC` Event matching `name` (hashed via [`fnv1_32`],
@@ -1058,19 +1791,19 @@ impl WwiseAudioStore {
         if name.is_empty() {
             return false;
         }
-        if self.event_to_banks.contains_key(&fnv1_32(name)) {
+        if self.inner.event_to_banks.contains_key(fnv1_32(name)) {
             return true;
         }
         if name.len() > 3 && name.as_bytes()[..3].eq_ignore_ascii_case(b"ak_") {
-            return self.event_to_banks.contains_key(&fnv1_32(&name[3..]));
+            return self.inner.event_to_banks.contains_key(fnv1_32(&name[3..]));
         }
         false
     }
 
     /// Lists all named banks (`(bank_id, name)`) from `STID` chunks, sorted deterministically by name then ID.
     pub fn list_bank_names(&self) -> Vec<(u32, String)> {
-        let mut out = Vec::new();
-        for indexed in &self.banks {
+        let mut out = Vec::with_capacity(self.inner.banks.len());
+        for indexed in &self.inner.banks {
             if let Some(name) = indexed.bank.name() {
                 out.push((indexed.bank.bank_id, name.to_string()));
             }
@@ -1081,7 +1814,10 @@ impl WwiseAudioStore {
 
     /// Looks up a bank by its numeric ID (`BKHD` bank ID).
     pub fn bank(&self, bank_id: u32) -> Option<&WwiseBank> {
-        self.bank_by_id.get(&bank_id).map(|&idx| &self.banks[idx].bank)
+        self.inner
+            .bank_by_id
+            .get(&bank_id)
+            .map(|&idx| self.inner.banks[idx].bank.as_ref())
     }
 
     /// Looks up a bank by its name (hashed via [`fnv1_32`]).
@@ -1184,13 +1920,13 @@ impl WwiseAudioStore {
         event_id: u32,
         preferred_switches: &[u32],
     ) -> Vec<WwiseSourceRef> {
-        let Some(bank_indices) = self.event_to_banks.get(&event_id) else {
+        let Some(bank_indices) = self.inner.event_to_banks.get(event_id) else {
             return Vec::new();
         };
         let mut seen = DetSet::default();
         let mut out = Vec::new();
         for &bank_idx in bank_indices {
-            let indexed = &self.banks[bank_idx];
+            let indexed = &self.inner.banks[bank_idx];
             let sounds = indexed.bank.resolve_event_sounds_with_switches(event_id, preferred_switches);
             for snd in sounds {
                 if let Some(r) = self.sound_to_source_ref(indexed, snd)
@@ -1218,9 +1954,9 @@ impl WwiseAudioStore {
         event_id: u32,
         preferred_switches: &[u32],
     ) -> Option<EventResolutionTrace> {
-        let bank_indices = self.event_to_banks.get(&event_id)?;
+        let bank_indices = self.inner.event_to_banks.get(event_id)?;
         for &bank_idx in bank_indices {
-            let indexed = &self.banks[bank_idx];
+            let indexed = &self.inner.banks[bank_idx];
             let Some(event) = indexed.bank.events.get(&event_id) else {
                 continue;
             };
@@ -1309,17 +2045,18 @@ impl WwiseAudioStore {
 
     /// Returns an iterator over all indexed [`WwiseBank`]s (for verification and audit tests).
     pub fn banks(&self) -> impl Iterator<Item = &WwiseBank> {
-        self.banks.iter().map(|b| &b.bank)
+        self.inner.banks.iter().map(|b| b.bank.as_ref())
     }
 
     /// Reads the raw `.wem` bytes for a [`WwiseSourceRef`] (from `DIDX`+`DATA` if `in_bank`, else from streaming `.pck`).
     pub fn read_wem(&self, src: &WwiseSourceRef) -> Result<Vec<u8>, WwiseError> {
         if src.in_bank {
             let &bank_idx = self
+                .inner
                 .bank_by_id
                 .get(&src.bank_id)
                 .ok_or(WwiseError::NotFound { kind: "bank", id: src.bank_id })?;
-            let indexed = &self.banks[bank_idx];
+            let indexed = &self.inner.banks[bank_idx];
             let didx_entry = indexed
                 .bank
                 .didx
@@ -1338,27 +2075,29 @@ impl WwiseAudioStore {
                     context: "read_wem",
                     detail: "in-bank wem offset overflow".to_string(),
                 })?;
-            self.pcks[indexed.pck_index].read_range(abs_offset, didx_entry.size)
+            self.inner.pcks[indexed.pck_index].read_range(abs_offset, didx_entry.size)
         } else {
             let lang_id = self
+                .inner
                 .bank_by_id
                 .get(&src.bank_id)
-                .map(|&idx| self.banks[idx].pck_entry.lang_id)
+                .map(|&idx| self.inner.banks[idx].pck_entry.lang_id)
                 .unwrap_or(0);
             let &(pck_idx, entry) = self
+                .inner
                 .streams_by_lang_id
                 .get(&(lang_id, src.source_id))
-                .or_else(|| self.streams_by_lang_id.get(&(0, src.source_id)))
-                .or_else(|| self.streams_by_id.get(&src.source_id))
+                .or_else(|| self.inner.streams_by_lang_id.get(&(0, src.source_id)))
+                .or_else(|| self.inner.streams_by_id.get(&src.source_id))
                 .ok_or(WwiseError::NotFound { kind: "stream source", id: src.source_id })?;
-            self.pcks[pck_idx].read_range(entry.offset, entry.size)
+            self.inner.pcks[pck_idx].read_range(entry.offset, entry.size)
         }
     }
 
     fn has_stream(&self, lang_id: u32, source_id: u32) -> bool {
-        self.streams_by_lang_id.contains_key(&(lang_id, source_id))
-            || self.streams_by_lang_id.contains_key(&(0, source_id))
-            || self.streams_by_id.contains_key(&source_id)
+        self.inner.streams_by_lang_id.contains_key(&(lang_id, source_id))
+            || self.inner.streams_by_lang_id.contains_key(&(0, source_id))
+            || self.inner.streams_by_id.contains_key(&source_id)
     }
 }
 
@@ -1396,9 +2135,9 @@ struct VoArchiveSlot {
 pub struct WwiseVoCatalog {
     preferred_language: String,
     archives: Vec<VoArchiveSlot>,
-    bank_index: DetMap<u32, usize>,
-    stream_index: DetMap<u32, usize>,
-    external_index: DetMap<u64, usize>,
+    bank_index: SortedIndex<u32, usize>,
+    stream_index: SortedIndex<u32, usize>,
+    external_index: SortedIndex<u64, usize>,
 }
 
 impl WwiseVoCatalog {
@@ -1412,9 +2151,9 @@ impl WwiseVoCatalog {
         Self {
             preferred_language: lang,
             archives: Vec::new(),
-            bank_index: DetMap::default(),
-            stream_index: DetMap::default(),
-            external_index: DetMap::default(),
+            bank_index: SortedIndex::new(),
+            stream_index: SortedIndex::new(),
+            external_index: SortedIndex::new(),
         }
     }
 
@@ -1475,29 +2214,80 @@ impl WwiseVoCatalog {
         }
 
         let mut seen_paths = DetSet::default();
+        let mut deduped: Vec<(PathBuf, bool, bool)> = Vec::with_capacity(candidates.len());
         for (pck_path, localized, is_dlc) in candidates {
-            if catalog.archives.len() >= MAX_VO_DISCOVERY_ARCHIVES {
-                break;
-            }
             let dedup_key = pck_path.to_string_lossy().to_ascii_lowercase();
-            if !seen_paths.insert(dedup_key) {
-                continue;
+            if seen_paths.insert(dedup_key) {
+                deduped.push((pck_path, localized, is_dlc));
             }
-            let Ok(archive) = PckArchive::open(&pck_path) else {
-                continue;
-            };
-            let slot_idx = catalog.archives.len();
-            for entry in archive.banks() {
-                catalog.bank_index.entry(entry.id).or_insert(slot_idx);
-            }
-            for entry in archive.streams() {
-                catalog.stream_index.entry(entry.id).or_insert(slot_idx);
-            }
-            for entry in archive.externals() {
-                catalog.external_index.entry(entry.id).or_insert(slot_idx);
-            }
-            catalog.archives.push(VoArchiveSlot { archive, localized, is_dlc });
         }
+
+        let worker_count = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .clamp(1, 4)
+            .min(deduped.len());
+        if deduped.len() >= PARALLEL_PCK_OPEN_THRESHOLD
+            && deduped.len() <= MAX_VO_DISCOVERY_ARCHIVES
+            && worker_count > 1
+        {
+            let chunk_size = deduped.len().div_ceil(worker_count);
+            let opened_chunks: Vec<Vec<Option<VoArchiveSlot>>> = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(worker_count);
+                for chunk in deduped.chunks(chunk_size) {
+                    handles.push(scope.spawn(move || {
+                        chunk
+                            .iter()
+                            .map(|(pck_path, localized, is_dlc)| {
+                                PckArchive::open(pck_path).ok().map(|archive| VoArchiveSlot {
+                                    archive,
+                                    localized: *localized,
+                                    is_dlc: *is_dlc,
+                                })
+                            })
+                            .collect::<Vec<_>>()
+                    }));
+                }
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            for slot in opened_chunks.into_iter().flatten().flatten() {
+                if catalog.archives.len() >= MAX_VO_DISCOVERY_ARCHIVES {
+                    break;
+                }
+                catalog.archives.push(slot);
+            }
+        } else {
+            for (pck_path, localized, is_dlc) in deduped {
+                if catalog.archives.len() >= MAX_VO_DISCOVERY_ARCHIVES {
+                    break;
+                }
+                let Ok(archive) = PckArchive::open(&pck_path) else {
+                    continue;
+                };
+                catalog.archives.push(VoArchiveSlot { archive, localized, is_dlc });
+            }
+        }
+
+        let total_banks: usize = catalog.archives.iter().map(|s| s.archive.banks().len()).sum();
+        let total_streams: usize = catalog.archives.iter().map(|s| s.archive.streams().len()).sum();
+        let total_externals: usize = catalog.archives.iter().map(|s| s.archive.externals().len()).sum();
+        let mut bank_pairs = Vec::with_capacity(total_banks);
+        let mut stream_pairs = Vec::with_capacity(total_streams);
+        let mut external_pairs = Vec::with_capacity(total_externals);
+        for (slot_idx, slot) in catalog.archives.iter().enumerate() {
+            for entry in slot.archive.banks() {
+                bank_pairs.push((entry.id, slot_idx));
+            }
+            for entry in slot.archive.streams() {
+                stream_pairs.push((entry.id, slot_idx));
+            }
+            for entry in slot.archive.externals() {
+                external_pairs.push((entry.id, slot_idx));
+            }
+        }
+        catalog.bank_index = SortedIndex::from_first_wins(bank_pairs);
+        catalog.stream_index = SortedIndex::from_first_wins(stream_pairs);
+        catalog.external_index = SortedIndex::from_first_wins(external_pairs);
 
         catalog
     }
@@ -1599,17 +2389,21 @@ impl WwiseVoCatalog {
             .find_map(|slot| slot.archive.streams().first().map(|e| e.id))
     }
 
-    /// Parses metadata (`BKHD`, `DIDX`, `HIRC`, `STID`, skipping `DATA`) for a single bank on demand.
-    pub fn read_bank_metadata(&self, bank_id: u32) -> Result<WwiseBank, WwiseError> {
-        let (slot, entry) = self
+    /// Parses metadata (`BKHD`, `DIDX`, `HIRC`, `STID`, skipping `DATA`) for a single bank on demand,
+    /// returning a shared `Arc<WwiseBank>` backed by the process-wide bank metadata cache.
+    pub fn read_bank_metadata_shared(&self, bank_id: u32) -> Result<Arc<WwiseBank>, WwiseError> {
+        let (slot, &entry) = self
             .find_bank(bank_id)
             .ok_or(WwiseError::NotFound { kind: "bank", id: bank_id })?;
         let pck = &self.archives[slot].archive;
-        let mut file = File::open(pck.path()).map_err(|source| WwiseError::Io {
-            path: pck.path().to_path_buf(),
-            source,
-        })?;
-        WwiseBank::parse_metadata_from_reader(&mut file, entry.offset, u64::from(entry.size), pck.path())
+        let mut file_slot = None;
+        let mut scratch = Vec::new();
+        load_single_bank_cached(pck, entry, &mut file_slot, &mut scratch)
+    }
+
+    /// Parses metadata (`BKHD`, `DIDX`, `HIRC`, `STID`, skipping `DATA`) for a single bank on demand.
+    pub fn read_bank_metadata(&self, bank_id: u32) -> Result<WwiseBank, WwiseError> {
+        self.read_bank_metadata_shared(bank_id).map(|b| (*b).clone())
     }
 
     /// Parses metadata for a single named bank (`fnv1_32(bank_name)`) on demand, skipping `DATA`.
@@ -1645,20 +2439,13 @@ impl WwiseVoCatalog {
         if !src.in_bank {
             return self.read_vo_wem_by_source_id(src.source_id);
         }
-        let (slot, pck_entry) = self
+        let (slot, &pck_entry) = self
             .find_bank(src.bank_id)
             .ok_or(WwiseError::NotFound { kind: "bank", id: src.bank_id })?;
         let pck = &self.archives[slot].archive;
-        let mut file = File::open(pck.path()).map_err(|source| WwiseError::Io {
-            path: pck.path().to_path_buf(),
-            source,
-        })?;
-        let bank = WwiseBank::parse_metadata_from_reader(
-            &mut file,
-            pck_entry.offset,
-            u64::from(pck_entry.size),
-            pck.path(),
-        )?;
+        let mut file_slot = None;
+        let mut scratch = Vec::new();
+        let bank = load_single_bank_cached(pck, pck_entry, &mut file_slot, &mut scratch)?;
         let didx_entry = bank
             .didx
             .get(&src.source_id)
@@ -1686,7 +2473,7 @@ impl WwiseVoCatalog {
         event_name: &str,
     ) -> Result<Vec<WwiseSourceRef>, WwiseError> {
         let bank_id = fnv1_32(bank_name);
-        let bank = self.read_bank_metadata(bank_id)?;
+        let bank = self.read_bank_metadata_shared(bank_id)?;
         let direct = self.collect_bank_event_sources(&bank, fnv1_32(event_name));
         if !direct.is_empty() {
             return Ok(direct);
@@ -1703,7 +2490,7 @@ impl WwiseVoCatalog {
         bank_id: u32,
         event_id: u32,
     ) -> Result<Vec<WwiseSourceRef>, WwiseError> {
-        let bank = self.read_bank_metadata(bank_id)?;
+        let bank = self.read_bank_metadata_shared(bank_id)?;
         Ok(self.collect_bank_event_sources(&bank, event_id))
     }
 
@@ -1726,21 +2513,50 @@ impl WwiseVoCatalog {
     /// Resolves playable `.wem` sources for numeric `event_id` across indexed archives, scanning localized VO banks
     /// first and stopping on the first bank that yields playable sources.
     pub fn resolve_event_by_id(&self, event_id: u32) -> Vec<WwiseSourceRef> {
+        let mut scratch = Vec::new();
         for slot in &self.archives {
-            if slot.archive.banks().is_empty() {
+            let entries = slot.archive.banks();
+            if entries.is_empty() {
                 continue;
             }
-            let Ok(mut file) = File::open(slot.archive.path()) else {
-                continue;
+            let cached_banks: Vec<Option<Arc<WwiseBank>>> = if let Some(pk) = slot.archive.cache_key() {
+                let mut cache = global_wwise_cache().lock().unwrap_or_else(|e| e.into_inner());
+                let seq = cache.bump();
+                entries
+                    .iter()
+                    .map(|&entry| {
+                        let bkey = WwiseBankCacheKey {
+                            pck: pk.clone(),
+                            offset: entry.offset,
+                            size: entry.size,
+                        };
+                        if let Some((last_used, cached)) = cache.banks.get_mut(&bkey) {
+                            *last_used = seq;
+                            let bank = Arc::clone(cached);
+                            #[cfg(test)]
+                            {
+                                cache.path_stats.entry(pk.canonical_path.clone()).or_default().bank_hits += 1;
+                            }
+                            Some(bank)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            } else {
+                vec![None; entries.len()]
             };
-            for &entry in slot.archive.banks() {
-                let Ok(bank) = WwiseBank::parse_metadata_from_reader(
-                    &mut file,
-                    entry.offset,
-                    u64::from(entry.size),
-                    slot.archive.path(),
-                ) else {
-                    continue;
+
+            let mut file_slot: Option<File> = None;
+            for (&entry, maybe_cached) in entries.iter().zip(cached_banks) {
+                let bank = match maybe_cached {
+                    Some(b) => b,
+                    None => {
+                        let Ok(b) = load_single_bank_cached(&slot.archive, entry, &mut file_slot, &mut scratch) else {
+                            continue;
+                        };
+                        b
+                    }
                 };
                 if !bank.events.contains_key(&event_id) {
                     continue;
