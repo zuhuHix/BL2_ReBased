@@ -71,11 +71,16 @@ pub const DEFAULT_TEDIORE_SPLASH_RADIUS_UU: f64 = 120.0;
 /// Default Dahl ADS burst round count when a Dahl weapon omits `AutomaticBurstCount` (host fallback, UNVERIFIED).
 pub const DEFAULT_DAHL_ADS_BURST_COUNT: i32 = 3;
 
-/// Array schema lines matching `tools/weapon_firing.py::SCHEMA_LINES` for firing-mode, pattern, and explosion decoding.
+/// Array schema lines matching `tools/weapon_firing.py::SCHEMA_LINES` and `tools/weapon_stats.py::SCHEMA_LINES`
+/// for firing-mode, pattern, explosion, attribute-effect, and attribute-slot decoding.
 const FIRING_ARRAY_SCHEMA: &str = "\
 FiringPatternLines=StructProperty:FiringPatternLine\n\
 StatusEffectChanceScales=StructProperty:StatusEffectChanceScale\n\
 Explosions=StructProperty:ConditionalExplosionData\n\
+WeaponAttributeEffects=StructProperty:AttributeEffectData\n\
+ZoomWeaponAttributeEffects=StructProperty:AttributeEffectData\n\
+AttributeSlotEffects=StructProperty:AttributeSlotEffectData\n\
+AttributeSlotUpgrades=StructProperty:AttributeSlotUpgradeData\n\
 ";
 
 /// How a weapon firing mode delivers each pellet (`FiringModeDefinition.EWillowWeaponFireType`,
@@ -245,6 +250,12 @@ pub struct TedioreThrowSpec {
     pub direct_fraction: f64,
     /// Fraction of `card_damage * rounds_left` dealt as splash (`0.5`, confirmed live `WEAPON_PROJECTILES.md:73`).
     pub splash_fraction: f64,
+    /// `ProjectileDefinition.UpwardVelocityBonus` added to initial `vel[2]` on launch (cooked `Startup.upk`:
+    /// Pistol `170`, SMG `180`, Shotgun `400`, Launcher `0`; UNVERIFIED in running game).
+    pub upward_velocity_bonus: f64,
+    /// `Behavior_Explode.bDisableRadiusDamageFalloff` on the thrown weapon explosion (cooked `Startup.upk`:
+    /// SMG `true`, Pistol/Shotgun/Launcher `false`).
+    pub full_damage: bool,
 }
 
 impl Default for TedioreThrowSpec {
@@ -256,6 +267,8 @@ impl Default for TedioreThrowSpec {
             splash_radius: DEFAULT_TEDIORE_SPLASH_RADIUS_UU,
             direct_fraction: 0.5,
             splash_fraction: 0.5,
+            upward_velocity_bonus: 0.0,
+            full_damage: false,
         }
     }
 }
@@ -312,9 +325,13 @@ pub struct WeaponFiringProfile {
     /// `FiringModeDefinition.AirFriction`: velocity multiplier per frame is `1.0 - air_friction * dt` (negative values
     /// such as `-6.0` / `-10.0` accelerate Torgue gyrojets; confirmed live in `WEAPON_PROJECTILES.md:59`).
     pub air_friction: f64,
-    /// Gravity multiplier (`0.0` for light bullets & rockets per `WEAPON_PROJECTILES.md:61`; `> 0.0` for arcing
-    /// projectiles / thrown weapons).
+    /// Gravity multiplier (`0.0` for light bullets & `PHYS_Projectile` rockets per `WEAPON_PROJECTILES.md:61`;
+    /// `> 0.0` for `PHYS_Falling` projectiles / thrown weapons).
     pub gravity_scale: f64,
+    /// Constant world-space acceleration `[ax, ay, az]` in `uu/s^2` from `FiringModeDefinition.Acceleration`
+    /// (e.g. Hail `[0, 0, -1300]`, Fibber `[0, 0, -800]`, Tinderbox `[0, 0, -200]`, Longbow `[0, 0, -180]`;
+    /// UNVERIFIED in running game).
+    pub acceleration_uu_s2: [f64; 3],
     /// `FiringModeDefinition.TraceExtent` half-extent in uu (`0.0` = line ray; `> 0.0` = wide box/cylinder sweep,
     /// `WEAPON_PROJECTILES.md:77`, UNVERIFIED).
     pub trace_extent_uu: f64,
@@ -340,6 +357,15 @@ pub struct WeaponFiringProfile {
     pub quirks: ManufacturerQuirks,
     /// Primary damage element of direct shots.
     pub element: DamageElement,
+    /// `WeaponTypeDefinition.ReloadCompletePercent` (fraction of `ReloadTime` at which ammo refills; class default
+    /// `0.75` from `Default__WeaponTypeDefinition`).
+    pub reload_complete_percent: f64,
+    /// `WeaponTypeDefinition.ZoomedRecoilAnimScale` (class default `0.1`, Maliwan pistol `0.9`, shotguns `0.2`).
+    pub zoomed_recoil_anim_scale: f64,
+    /// ADS fire-interval scale from `ZoomWeaponAttributeEffects` targeting `WeaponFireInterval` (`1.0` when absent).
+    pub zoom_fire_interval_scale: f64,
+    /// ADS spread scale from `ZoomWeaponAttributeEffects` targeting `WeaponSpread` (`1.0` when absent).
+    pub zoom_spread_scale: f64,
 }
 
 impl WeaponFiringProfile {
@@ -351,6 +377,7 @@ impl WeaponFiringProfile {
             speed_uu_s: 0.0,
             air_friction: 0.0,
             gravity_scale: 0.0,
+            acceleration_uu_s2: [0.0; 3],
             trace_extent_uu: 0.0,
             max_range_uu: DEFAULT_MAX_RANGE_UU,
             max_lifetime_s: DEFAULT_PROJECTILE_LIFETIME_S,
@@ -362,6 +389,10 @@ impl WeaponFiringProfile {
             split_after_s: None,
             quirks: ManufacturerQuirks::default(),
             element: DamageElement::Normal,
+            reload_complete_percent: 0.75,
+            zoomed_recoil_anim_scale: 0.1,
+            zoom_fire_interval_scale: 1.0,
+            zoom_spread_scale: 1.0,
         }
     }
 }
@@ -398,6 +429,14 @@ pub struct WeaponPackageQuery<'a> {
     pub status_chance: f64,
     /// Evaluated `WeaponAdditionalRicochets` (`0` when absent).
     pub additional_ricochets: i32,
+    /// Optional additional equipped part paths (`Body`, `Grip`, `Stock`/`Exhaust`, `Sight`, `Accessory1`,
+    /// `Accessory2`, `Prefix`, `Title`) evaluated alongside `barrel_part` and `elemental_part` for cooked
+    /// `WeaponAttributeEffects`, `AttributeSlotUpgrades` (`WeaponRocketSpeed`), `ZoomWeaponAttributeEffects`
+    /// (Dahl ADS burst), and `bIsSpinningEnabled`.
+    pub extra_parts: Vec<&'a str>,
+    /// Optional explicit `WeaponRocketSpeed` `GradeIncrease` override for Rocket Launchers (`None` = use upgrades
+    /// from equipped parts only; e.g. `Some(4)` yields `grade = 5`, `MT_Scale +1.6` -> `2.6x` rocket speed).
+    pub rocket_speed_grade_override: Option<i32>,
 }
 
 impl<'a> WeaponPackageQuery<'a> {
@@ -576,6 +615,446 @@ fn read_vector_max_extent(value: &PropValue) -> f64 {
         }
     }
     best
+}
+
+fn read_vector_xyz(value: &PropValue) -> [f64; 3] {
+    let PropValue::Struct { fields, .. } = value else {
+        return [0.0; 3];
+    };
+    [
+        prop_f64(fields, "X").filter(|v| v.is_finite()).unwrap_or(0.0),
+        prop_f64(fields, "Y").filter(|v| v.is_finite()).unwrap_or(0.0),
+        prop_f64(fields, "Z").filter(|v| v.is_finite()).unwrap_or(0.0),
+    ]
+}
+
+/// Exact Borderlands 2 attribute modifier accumulator (`tools/weapon_stats.py::combine`, `NATIVE_WEAPON_RULES.md`
+/// section 1: positive `MT_Scale` multiplies `(1 + scale_up)` and negative `MT_Scale` divides `(1 + scale_down)`).
+#[derive(Debug, Clone, Copy, Default)]
+struct AttrModBucket {
+    pre_add: f64,
+    scale_up: f64,
+    scale_down: f64,
+    post_add: f64,
+    touched: bool,
+}
+
+impl AttrModBucket {
+    fn add(&mut self, mod_type: Option<&str>, amount: f64) {
+        if !amount.is_finite() {
+            return;
+        }
+        let amount = (amount as f32) as f64;
+        if amount == 0.0 {
+            return;
+        }
+        self.touched = true;
+        match mod_type.unwrap_or("MT_Scale") {
+            t if t.eq_ignore_ascii_case("MT_PreAdd") => {
+                self.pre_add = ((self.pre_add as f32) + (amount as f32)) as f64;
+            }
+            t if t.eq_ignore_ascii_case("MT_PostAdd") => {
+                self.post_add = ((self.post_add as f32) + (amount as f32)) as f64;
+            }
+            _ => {
+                if amount > 0.0 {
+                    self.scale_up = ((self.scale_up as f32) + (amount as f32)) as f64;
+                } else {
+                    self.scale_down = ((self.scale_down as f32) + (amount.abs() as f32)) as f64;
+                }
+            }
+        }
+    }
+
+    fn combine(self, start: f64) -> f64 {
+        let factor = (1.0 + self.scale_up) / (1.0 + self.scale_down);
+        let result = ((start + self.pre_add) * factor + self.post_add) as f32 as f64;
+        if result.is_finite() { result } else { start }
+    }
+
+    fn combine_int(self, start: i32) -> i32 {
+        let factor = (1.0 + self.scale_up) / (1.0 + self.scale_down);
+        let raw = factor * (f64::from(start) + self.pre_add) + self.post_add;
+        if raw.is_finite() { raw.trunc() as i32 } else { start }
+    }
+}
+
+/// Canonical manufacturer token inferred from `query.manufacturer` or `query.weapon_type` (checking the object's
+/// short export name before the package/outer prefix so a package name containing another brand cannot shadow it).
+fn infer_manufacturer_token(query: &WeaponPackageQuery<'_>) -> Option<&'static str> {
+    const BRANDS: [(&str, &str); 8] = [
+        ("bandit", "bandit"),
+        ("dahl", "dahl"),
+        ("hyperion", "hyperion"),
+        ("jakobs", "jakobs"),
+        ("maliwan", "maliwan"),
+        ("tediore", "tediore"),
+        ("torgue", "torgue"),
+        ("vladof", "vladof"),
+    ];
+    let match_str = |s: &str| -> Option<&'static str> {
+        let lower = s.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            return None;
+        }
+        for (needle, canon) in BRANDS {
+            if lower.contains(needle) {
+                return Some(canon);
+            }
+        }
+        if lower.contains("tedior") {
+            return Some("tediore");
+        }
+        None
+    };
+    if let Some(mfr) = query.manufacturer
+        && let Some(found) = match_str(mfr)
+    {
+        return Some(found);
+    }
+    let wt_short = query.weapon_type.rsplit('.').next().unwrap_or(query.weapon_type);
+    if let Some(found) = match_str(wt_short) {
+        return Some(found);
+    }
+    match_str(query.weapon_type)
+}
+
+/// Evaluates an `AttributeInitializationData` value with support for `D_Attributes.WeaponManufacturer.Weapon_Is_<Mfr>`
+/// conditional scales (used on Dahl barrels/stocks for ADS burst count and Vladof alien barrels for bullet speed).
+fn eval_init_value_with_mfr(pkg: &Package, value: &PropValue, weapon_mfr: Option<&str>) -> Option<f64> {
+    let PropValue::Struct { fields, .. } = value else {
+        return match value {
+            PropValue::Float(f) if f.is_finite() => Some(f64::from(*f)),
+            PropValue::Int(i) => Some(f64::from(*i)),
+            _ => None,
+        };
+    };
+    let base_const = prop_f64(fields, "BaseValueConstant").unwrap_or(0.0);
+    let scale_const = prop_f64(fields, "BaseValueScaleConstant").unwrap_or(1.0);
+    if let Some(attr_path) = prop_object_path(pkg, fields, "BaseValueAttribute") {
+        let lower = attr_path.to_ascii_lowercase();
+        if let Some((_, mfr_suffix)) = lower.rsplit_once("weapon_is_") {
+            let matches_mfr = weapon_mfr.is_some_and(|m| mfr_suffix.starts_with(m));
+            let attr_val = if matches_mfr { 1.0 } else { 0.0 };
+            let out = (base_const + attr_val) * scale_const;
+            return out.is_finite().then_some(out);
+        }
+        // Other runtime attributes cannot be resolved statically here; fall back to constant term only when non-zero.
+        let out = base_const * scale_const;
+        return out.is_finite().then_some(out);
+    }
+    let out = base_const * scale_const;
+    out.is_finite().then_some(out)
+}
+
+fn attr_path_matches(path: &str, short_name: &str) -> bool {
+    let tail = path.rsplit('.').next().unwrap_or(path);
+    tail.eq_ignore_ascii_case(short_name)
+}
+
+fn fold_attribute_effects(
+    pkg: &Package,
+    entries: &[PropEntry],
+    array_prop: &str,
+    target_attr: &str,
+    weapon_mfr: Option<&str>,
+    bucket: &mut AttrModBucket,
+) {
+    let Some(PropValue::Array(items)) = find_prop(entries, array_prop) else {
+        return;
+    };
+    for item in items {
+        let PropValue::Struct { fields, .. } = item else {
+            continue;
+        };
+        let Some(attr_path) = prop_object_path(pkg, fields, "AttributeToModify") else {
+            continue;
+        };
+        if !attr_path_matches(&attr_path, target_attr) {
+            continue;
+        }
+        let mod_type = prop_text(fields, "ModifierType");
+        let Some(amount) = find_prop(fields, "BaseModifierValue")
+            .and_then(|v| eval_init_value_with_mfr(pkg, v, weapon_mfr))
+        else {
+            continue;
+        };
+        bucket.add(mod_type, amount);
+    }
+}
+
+fn collect_slot_upgrades(
+    entries: &[PropEntry],
+    grades: &mut std::collections::BTreeMap<String, i32>,
+    activated: &mut std::collections::BTreeSet<String>,
+) {
+    let Some(PropValue::Array(items)) = find_prop(entries, "AttributeSlotUpgrades") else {
+        return;
+    };
+    for item in items {
+        let PropValue::Struct { fields, .. } = item else {
+            continue;
+        };
+        let Some(slot_name) = prop_text(fields, "SlotName") else {
+            continue;
+        };
+        let key = slot_name.to_ascii_lowercase();
+        let inc = prop_i32(fields, "GradeIncrease").unwrap_or(0);
+        *grades.entry(key.clone()).or_insert(0) += inc;
+        if prop_bool(fields, "bActivateSlot").unwrap_or(false) {
+            activated.insert(key);
+        }
+    }
+}
+
+fn fold_attribute_slot_effects(
+    pkg: &Package,
+    wt_fields: &[PropEntry],
+    grades: &std::collections::BTreeMap<String, i32>,
+    activated: &std::collections::BTreeSet<String>,
+    target_attr: &str,
+    weapon_mfr: Option<&str>,
+    bucket: &mut AttrModBucket,
+) {
+    let Some(PropValue::Array(items)) = find_prop(wt_fields, "AttributeSlotEffects") else {
+        return;
+    };
+    let base_grade = prop_init_constant(wt_fields, "AttributeSlotBaseGrade").unwrap_or(1.0);
+    for item in items {
+        let PropValue::Struct { fields, .. } = item else {
+            continue;
+        };
+        if prop_bool(fields, "bExternalSlot").unwrap_or(false) {
+            continue;
+        }
+        let Some(slot_name) = prop_text(fields, "SlotName") else {
+            continue;
+        };
+        let key = slot_name.to_ascii_lowercase();
+        if !activated.contains(&key) {
+            continue;
+        }
+        let Some(attr_path) = prop_object_path(pkg, fields, "AttributeToModify") else {
+            continue;
+        };
+        if !attr_path_matches(&attr_path, target_attr) {
+            continue;
+        }
+        let inc = grades.get(&key).copied().unwrap_or(0);
+        let mut grade = (base_grade + 0.5).floor() + f64::from(inc);
+        if prop_bool(fields, "bEnforceMaximumGrade").unwrap_or(false) {
+            let max_g = f64::from(prop_i32(fields, "MaximumGrade").unwrap_or(0));
+            if grade > max_g {
+                grade = max_g;
+            }
+        }
+        if prop_bool(fields, "bEnforceMinimumGrade").unwrap_or(false) {
+            let min_g = f64::from(prop_i32(fields, "MinimumGrade").unwrap_or(0));
+            if grade < min_g {
+                grade = min_g;
+            }
+        }
+        let base_mod = find_prop(fields, "BaseModifierValue")
+            .and_then(|v| eval_init_value_with_mfr(pkg, v, weapon_mfr))
+            .unwrap_or(0.0);
+        let per_grade = find_prop(fields, "PerGradeUpgrade")
+            .and_then(|v| eval_init_value_with_mfr(pkg, v, weapon_mfr))
+            .unwrap_or(0.0);
+        let amount = ((((grade - 1.0) as f32) * (per_grade as f32)) + (base_mod as f32)) as f64;
+        let mod_type = prop_text(fields, "ModifierType");
+        bucket.add(mod_type, amount);
+    }
+}
+
+/// Evaluates cooked `WeaponProjectileSpeedMultiplier` from `WeaponAttributeEffects` and internal
+/// `AttributeSlotEffects` (`WeaponRocketSpeed`) across `WeaponTypeDefinition` and all equipped parts in `query`.
+/// Returns `1.0` when no modifiers are present.
+pub fn evaluate_projectile_speed_multiplier_from_package(
+    pkg: &Package,
+    defaults_pkg: Option<&Package>,
+    query: &WeaponPackageQuery<'_>,
+) -> f64 {
+    let typer = firing_typer();
+    let wt_fields = read_fields_with_defaults(pkg, defaults_pkg, query.weapon_type, &typer);
+    let mfr = infer_manufacturer_token(query);
+    let part_paths = deduplicated_part_paths(query);
+    let part_entries: Vec<(&str, Vec<PropEntry>)> = part_paths
+        .iter()
+        .map(|&p| (p, read_fields_with_defaults(pkg, defaults_pkg, p, &typer)))
+        .collect();
+    evaluate_projectile_speed_multiplier_entries(
+        pkg,
+        &wt_fields,
+        &part_entries,
+        mfr,
+        query.rocket_speed_grade_override,
+    )
+}
+
+fn deduplicated_part_paths<'a>(query: &WeaponPackageQuery<'a>) -> Vec<&'a str> {
+    let mut out: Vec<&'a str> = Vec::new();
+    for p in query
+        .barrel_part
+        .into_iter()
+        .chain(query.elemental_part)
+        .chain(query.extra_parts.iter().copied())
+    {
+        if !p.is_empty() && !out.iter().any(|existing| existing.eq_ignore_ascii_case(p)) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+fn evaluate_projectile_speed_multiplier_entries(
+    pkg: &Package,
+    wt_fields: &[PropEntry],
+    part_entries: &[(&str, Vec<PropEntry>)],
+    weapon_mfr: Option<&str>,
+    rocket_speed_grade_override: Option<i32>,
+) -> f64 {
+    let mut bucket = AttrModBucket::default();
+    let mut grades = std::collections::BTreeMap::new();
+    let mut activated = std::collections::BTreeSet::new();
+
+    fold_attribute_effects(
+        pkg,
+        wt_fields,
+        "WeaponAttributeEffects",
+        "WeaponProjectileSpeedMultiplier",
+        weapon_mfr,
+        &mut bucket,
+    );
+    collect_slot_upgrades(wt_fields, &mut grades, &mut activated);
+
+    for (_, fields) in part_entries {
+        fold_attribute_effects(
+            pkg,
+            fields,
+            "WeaponAttributeEffects",
+            "WeaponProjectileSpeedMultiplier",
+            weapon_mfr,
+            &mut bucket,
+        );
+        collect_slot_upgrades(fields, &mut grades, &mut activated);
+    }
+
+    if let Some(override_inc) = rocket_speed_grade_override {
+        let key = "weaponrocketspeed".to_string();
+        grades.insert(key.clone(), override_inc);
+        activated.insert(key);
+    }
+
+    fold_attribute_slot_effects(
+        pkg,
+        wt_fields,
+        &grades,
+        &activated,
+        "WeaponProjectileSpeedMultiplier",
+        weapon_mfr,
+        &mut bucket,
+    );
+
+    let mult = bucket.combine(1.0);
+    if mult.is_finite() && mult > 0.0 { mult } else { 1.0 }
+}
+
+/// Selects the appropriate Tediore reload-throw `Behavior_SpawnProjectile` export: prefers an equipped part's own
+/// spawn behavior or unique suffix match (`_BabyMaker`, `_Bunny`, `_Gunerang`, `_Legendary`, `_Alien`), otherwise
+/// prefers the standard base `Projectile_TedioreReload{Pistol,SMG,Shotgun,Launcher}` over unique/legendary suffixes.
+fn select_tediore_spawn_projectile(
+    pkg: &Package,
+    defaults_pkg: Option<&Package>,
+    wt_provider_path: &str,
+    part_entries: &[(&str, Vec<PropEntry>)],
+    typer: &SchemaTyper,
+) -> Option<String> {
+    const UNIQUE_SUFFIXES: [&str; 6] = [
+        "_babymaker",
+        "_legendary",
+        "_bunny",
+        "_gunerang",
+        "_alien",
+        "_child",
+    ];
+
+    // 1. Check if an equipped part defines its own BehaviorProviderDefinition -> Behavior_SpawnProjectile.
+    for (_, p_fields) in part_entries {
+        if let Some(part_bp) = prop_object_path(pkg, p_fields, "BehaviorProviderDefinition") {
+            let part_spawns = find_child_exports_by_class(pkg, &part_bp, "Behavior_SpawnProjectile");
+            for sp in part_spawns {
+                let sf = read_fields_with_defaults(pkg, defaults_pkg, &sp, typer);
+                if let Some(proj) = prop_object_path(pkg, &sf, "ProjectileDefinition") {
+                    return Some(proj);
+                }
+            }
+        }
+    }
+
+    // 2. Collect all candidate (spawn_path, proj_path) pairs under the weapon type's BehaviorProviderDefinition.
+    let spawns = find_child_exports_by_class(pkg, wt_provider_path, "Behavior_SpawnProjectile");
+    let mut candidates: Vec<String> = Vec::new();
+    for sp in spawns {
+        let sf = read_fields_with_defaults(pkg, defaults_pkg, &sp, typer);
+        if let Some(proj) = prop_object_path(pkg, &sf, "ProjectileDefinition") {
+            candidates.push(proj);
+        }
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+
+    // 3. If an equipped part matches a unique suffix (e.g. BabyMaker / Bunny / Gunerang / Deliverance / Alien), prefer it.
+    let part_names_lower: Vec<String> = part_entries
+        .iter()
+        .map(|(p, _)| p.to_ascii_lowercase())
+        .collect();
+    for proj in &candidates {
+        let short = proj.rsplit('.').next().unwrap_or(proj).to_ascii_lowercase();
+        for suffix in UNIQUE_SUFFIXES {
+            if short.ends_with(suffix) {
+                let token = suffix.trim_start_matches('_');
+                let matched = part_names_lower.iter().any(|pn| {
+                    pn.contains(token)
+                        || (token == "legendary" && pn.contains("deliverance"))
+                });
+                if matched {
+                    return Some(proj.clone());
+                }
+            }
+        }
+    }
+
+    // 4. Prefer the standard base Tediore reload projectile (no unique suffix, shortest short name).
+    let mut standard: Vec<&String> = candidates
+        .iter()
+        .filter(|proj| {
+            let short = proj.rsplit('.').next().unwrap_or(proj).to_ascii_lowercase();
+            !UNIQUE_SUFFIXES.iter().any(|s| short.ends_with(s))
+        })
+        .collect();
+    if !standard.is_empty() {
+        standard.sort_by_key(|proj| {
+            let short = proj.rsplit('.').next().unwrap_or(proj);
+            (short.len(), short.to_ascii_lowercase())
+        });
+        return Some(standard[0].clone());
+    }
+
+    candidates.into_iter().next()
+}
+
+fn projectile_physics_gravity_scale(pd_fields: &[PropEntry]) -> f64 {
+    let phys = prop_text(pd_fields, "PhysicsMode").or_else(|| prop_text(pd_fields, "Physics"));
+    if phys.is_some_and(|p| p.eq_ignore_ascii_case("PHYS_Falling")) {
+        // Default__ProjectileDefinition.GravityScaling = 1.0 when PHYS_Falling omits GravityScaling.
+        prop_f64(pd_fields, "GravityScaling")
+            .filter(|&g| g.is_finite() && g >= 0.0)
+            .unwrap_or(1.0)
+    } else {
+        // Standard weapon rockets (`PHYS_Projectile`) do not fall (`WEAPON_PROJECTILES.md:61`).
+        0.0
+    }
 }
 
 fn read_rotator_pitch_yaw(value: &PropValue) -> (i32, i32) {
@@ -787,8 +1266,11 @@ fn parse_fire_kind(fire_type: Option<&str>, has_projectile_def: bool) -> WeaponF
     match fire_type {
         Some(t) if t.eq_ignore_ascii_case("EWWFT_Rocket") => WeaponFireKind::RocketProjectile,
         Some(t) if t.eq_ignore_ascii_case("EWWFT_Beam") => WeaponFireKind::Beam,
-        Some(t) if t.eq_ignore_ascii_case("EWWFT_Bullet") => WeaponFireKind::LightBullet,
         Some(t) if t.eq_ignore_ascii_case("EWWFT_HitScan") => WeaponFireKind::InstantHit,
+        Some(t) if t.eq_ignore_ascii_case("EWWFT_Bullet") => WeaponFireKind::LightBullet,
+        // UE3 EWillowWeaponFireType::EWWFT_Bullet = 0 is the class default, so cooked FiringModeDefinition exports
+        // omit FireType whenever the mode fires light bullets (57/88 modes in Startup.upk; 0 use EWWFT_HitScan).
+        None | Some("") => WeaponFireKind::LightBullet,
         _ => WeaponFireKind::InstantHit,
     }
 }
@@ -810,10 +1292,9 @@ pub fn extract_firing_profile_from_package_objects(
     let mut profile = WeaponFiringProfile::default_hitscan();
 
     // 1. Manufacturer quirks baseline (overridden/refined by explicit cooked properties below).
-    if let Some(mfr) = query.manufacturer {
+    let mfr_token = infer_manufacturer_token(query);
+    if let Some(mfr) = mfr_token {
         profile.quirks = ManufacturerQuirks::for_manufacturer_name(mfr);
-    } else if !query.weapon_type.is_empty() {
-        profile.quirks = ManufacturerQuirks::for_manufacturer_name(query.weapon_type);
     }
 
     if let Some(elem) = query.element_hint {
@@ -830,40 +1311,162 @@ pub fn extract_firing_profile_from_package_objects(
         .map(|p| read_fields_with_defaults(pkg, defaults_pkg, p, &typer))
         .unwrap_or_default();
 
-    // WeaponType-level range & quirks.
+    let all_part_paths = deduplicated_part_paths(query);
+    let part_entries: Vec<(&str, Vec<PropEntry>)> = all_part_paths
+        .iter()
+        .map(|&p| (p, read_fields_with_defaults(pkg, defaults_pkg, p, &typer)))
+        .collect();
+
+    // WeaponType-level range, reload completion, zoomed recoil scale & quirks.
     if let Some(range) = prop_f64(&wt_fields, "Range")
         && range > 0.0
     {
         profile.max_range_uu = range;
     }
+    if let Some(rcp) = prop_f64(&wt_fields, "ReloadCompletePercent")
+        && rcp > 0.0
+        && rcp <= 1.0
+    {
+        profile.reload_complete_percent = rcp;
+    }
+    if let Some(zrec) = prop_f64(&wt_fields, "ZoomedRecoilAnimScale")
+        && zrec >= 0.0
+    {
+        profile.zoomed_recoil_anim_scale = zrec.clamp(0.0, 2.0);
+    } else if mfr_token == Some("maliwan") {
+        profile.zoomed_recoil_anim_scale = 0.9;
+    }
     if prop_bool(&wt_fields, "bAlternativeKickEnabled").unwrap_or(false) {
         profile.quirks.hyperion_reverse_recoil = true;
     }
-    if let Some(burst) = prop_i32(&wt_fields, "AutomaticBurstCount")
-        && burst == 1
-    {
-        profile.quirks.jakobs_semi_auto = true;
+    // Gate jakobs_semi_auto strictly on Jakobs manufacturer (Dahl Pistol & Dahl Sniper also set
+    // AutomaticBurstCount = 1 for hip-fire semi-auto while bursting in ADS).
+    profile.quirks.jakobs_semi_auto = mfr_token == Some("jakobs");
+
+    // Dahl & unique ADS burst count, ADS fire-interval & ADS spread from ZoomWeaponAttributeEffects.
+    let base_burst_wt = prop_i32(&wt_fields, "AutomaticBurstCount").unwrap_or(0);
+    let mut base_burst_bucket = AttrModBucket::default();
+    let mut zoom_burst_bucket = AttrModBucket::default();
+    let mut zoom_interval_bucket = AttrModBucket::default();
+    let mut zoom_spread_bucket = AttrModBucket::default();
+
+    fold_attribute_effects(
+        pkg,
+        &wt_fields,
+        "WeaponAttributeEffects",
+        "WeaponAutomaticBurstCount",
+        mfr_token,
+        &mut base_burst_bucket,
+    );
+    fold_attribute_effects(
+        pkg,
+        &wt_fields,
+        "ZoomWeaponAttributeEffects",
+        "WeaponAutomaticBurstCount",
+        mfr_token,
+        &mut zoom_burst_bucket,
+    );
+    fold_attribute_effects(
+        pkg,
+        &wt_fields,
+        "ZoomWeaponAttributeEffects",
+        "WeaponFireInterval",
+        mfr_token,
+        &mut zoom_interval_bucket,
+    );
+    fold_attribute_effects(
+        pkg,
+        &wt_fields,
+        "ZoomWeaponAttributeEffects",
+        "WeaponSpread",
+        mfr_token,
+        &mut zoom_spread_bucket,
+    );
+    for (_, p_fields) in &part_entries {
+        fold_attribute_effects(
+            pkg,
+            p_fields,
+            "WeaponAttributeEffects",
+            "WeaponAutomaticBurstCount",
+            mfr_token,
+            &mut base_burst_bucket,
+        );
+        fold_attribute_effects(
+            pkg,
+            p_fields,
+            "ZoomWeaponAttributeEffects",
+            "WeaponAutomaticBurstCount",
+            mfr_token,
+            &mut zoom_burst_bucket,
+        );
+        fold_attribute_effects(
+            pkg,
+            p_fields,
+            "ZoomWeaponAttributeEffects",
+            "WeaponFireInterval",
+            mfr_token,
+            &mut zoom_interval_bucket,
+        );
+        fold_attribute_effects(
+            pkg,
+            p_fields,
+            "ZoomWeaponAttributeEffects",
+            "WeaponSpread",
+            mfr_token,
+            &mut zoom_spread_bucket,
+        );
     }
-    if let Some(zoom_burst) = prop_i32(&wt_fields, "ZoomedAutomaticBurstCount")
+
+    if zoom_burst_bucket.touched {
+        let hip_burst = base_burst_bucket.combine_int(base_burst_wt).max(0);
+        let ads_burst = zoom_burst_bucket.combine_int(hip_burst);
+        if ads_burst > 1 {
+            profile.quirks.dahl_ads_burst_count = ads_burst;
+        }
+    } else if let Some(zoom_burst) = prop_i32(&wt_fields, "ZoomedAutomaticBurstCount")
         && zoom_burst > 1
     {
         profile.quirks.dahl_ads_burst_count = zoom_burst;
     }
 
+    if zoom_interval_bucket.touched {
+        let s = zoom_interval_bucket.combine(1.0);
+        if s.is_finite() && s > 0.0 {
+            profile.zoom_fire_interval_scale = s.clamp(0.05, 4.0);
+        }
+    }
+    if zoom_spread_bucket.touched {
+        let s = zoom_spread_bucket.combine(1.0);
+        if s.is_finite() && s > 0.0 {
+            profile.zoom_spread_scale = s.clamp(0.05, 4.0);
+        }
+    }
+
     // Barrel spin-up (`NATIVE_WEAPON_FIRING.md` section 1.5; `WEAPON_PROJECTILES.md:71`, UNVERIFIED).
-    let spin_enabled = prop_bool(&barrel_fields, "bIsSpinningEnabled").unwrap_or(false);
+    // Only BSM_SpinUpToFullFireRate ramps the fire interval; omitted BarrelSpinMode (e.g. WT_SMG_Maliwan with
+    // SMG_Body_Maliwan_VarB/VarC) and BSM_SpinBarrelWithEachShot do not ramp fire rate.
+    let spin_part_fields: Option<&[PropEntry]> = if prop_bool(&barrel_fields, "bIsSpinningEnabled").unwrap_or(false) {
+        Some(barrel_fields.as_slice())
+    } else {
+        part_entries
+            .iter()
+            .find(|(_, f)| prop_bool(f, "bIsSpinningEnabled").unwrap_or(false))
+            .map(|(_, f)| f.as_slice())
+    };
     let spin_mode = prop_text(&wt_fields, "BarrelSpinMode").unwrap_or("");
-    if spin_enabled && (spin_mode.is_empty() || spin_mode.eq_ignore_ascii_case("BSM_SpinUpToFullFireRate")) {
-        let start_mult = prop_f64(&barrel_fields, "StartingSpinUpFireIntervalMultiplier")
-            .or_else(|| prop_init_constant(&barrel_fields, "StartingSpinUpFireIntervalMultiplier"))
+    if let Some(spin_fields) = spin_part_fields
+        && spin_mode.eq_ignore_ascii_case("BSM_SpinUpToFullFireRate")
+    {
+        let start_mult = prop_f64(spin_fields, "StartingSpinUpFireIntervalMultiplier")
+            .or_else(|| prop_init_constant(spin_fields, "StartingSpinUpFireIntervalMultiplier"))
             .unwrap_or(1.0)
             .max(1.0);
-        let up_dur = prop_init_constant(&barrel_fields, "SpinUpDuration")
-            .or_else(|| prop_init_constant(&barrel_fields, "BarrelSpinUpDuration"))
+        let up_dur = prop_init_constant(spin_fields, "SpinUpDuration")
+            .or_else(|| prop_init_constant(spin_fields, "BarrelSpinUpDuration"))
             .unwrap_or(0.0)
             .max(0.0);
-        let down_dur = prop_init_constant(&barrel_fields, "SpinDownDuration")
-            .or_else(|| prop_init_constant(&barrel_fields, "BarrelSpinDownDuration"))
+        let down_dur = prop_init_constant(spin_fields, "SpinDownDuration")
+            .or_else(|| prop_init_constant(spin_fields, "BarrelSpinDownDuration"))
             .unwrap_or(0.0)
             .max(0.0);
         profile.spin_up = SpinUpSpec {
@@ -875,37 +1478,45 @@ pub fn extract_firing_profile_from_package_objects(
     }
 
     // Tediore reload throw via weapon type's BehaviorProviderDefinition -> Behavior_SpawnProjectile.
-    if let Some(provider_path) = prop_object_path(pkg, &wt_fields, "BehaviorProviderDefinition") {
-        let spawns = find_child_exports_by_class(pkg, &provider_path, "Behavior_SpawnProjectile");
-        if let Some(spawn_path) = spawns.first() {
-            let spawn_fields = read_fields_with_defaults(pkg, defaults_pkg, spawn_path, &typer);
-            let mut tediore = TedioreThrowSpec::default_enabled();
-            if let Some(proj_path) = prop_object_path(pkg, &spawn_fields, "ProjectileDefinition") {
-                let pd_fields = read_fields_with_defaults(pkg, defaults_pkg, &proj_path, &typer);
-                if let Some(spd) = prop_init_constant(&pd_fields, "SpeedFormula")
-                    && spd > 0.0
-                {
-                    tediore.speed = spd;
-                }
-                if let Some(grav) = prop_f64(&pd_fields, "GravityScaling")
-                    && grav >= 0.0
-                {
-                    tediore.gravity_scale = grav;
-                }
-                let proj_owner = prop_object_path(pkg, &pd_fields, "BehaviorProviderDefinition")
-                    .unwrap_or_else(|| proj_path.clone());
-                let explodes = find_child_exports_by_class(pkg, &proj_owner, "Behavior_Explode");
-                if let Some(exp_path) = explodes.first() {
-                    let exp_fields = read_fields_with_defaults(pkg, defaults_pkg, exp_path, &typer);
-                    if let Some(r) = prop_init_constant(&exp_fields, "DamageRadiusFormula")
-                        && r > 0.0
-                    {
-                        tediore.splash_radius = r;
-                    }
-                }
-            }
-            profile.quirks.tediore_reload_throw = tediore;
+    if let Some(provider_path) = prop_object_path(pkg, &wt_fields, "BehaviorProviderDefinition")
+        && let Some(proj_path) =
+            select_tediore_spawn_projectile(pkg, defaults_pkg, &provider_path, &part_entries, &typer)
+    {
+        let mut tediore = TedioreThrowSpec::default_enabled();
+        let pd_fields = read_fields_with_defaults(pkg, defaults_pkg, &proj_path, &typer);
+        if let Some(spd) = prop_init_constant(&pd_fields, "SpeedFormula")
+            && spd > 0.0
+        {
+            tediore.speed = spd;
         }
+        let throw_phys = prop_text(&pd_fields, "PhysicsMode").or_else(|| prop_text(&pd_fields, "Physics"));
+        if throw_phys.is_some_and(|p| p.eq_ignore_ascii_case("PHYS_Projectile")) {
+            tediore.gravity_scale = 0.0;
+        } else if let Some(grav) = prop_f64(&pd_fields, "GravityScaling")
+            && grav >= 0.0
+        {
+            tediore.gravity_scale = grav;
+        }
+        if let Some(upv) = prop_f64(&pd_fields, "UpwardVelocityBonus")
+            && upv.is_finite()
+        {
+            tediore.upward_velocity_bonus = upv;
+        }
+        let proj_owner = prop_object_path(pkg, &pd_fields, "BehaviorProviderDefinition")
+            .unwrap_or_else(|| proj_path.clone());
+        let explodes = find_child_exports_by_class(pkg, &proj_owner, "Behavior_Explode");
+        if let Some(exp_path) = explodes.first() {
+            let exp_fields = read_fields_with_defaults(pkg, defaults_pkg, exp_path, &typer);
+            if let Some(r) = prop_init_constant(&exp_fields, "DamageRadiusFormula")
+                && r > 0.0
+            {
+                tediore.splash_radius = r;
+            }
+            if let Some(no_falloff) = prop_bool(&exp_fields, "bDisableRadiusDamageFalloff") {
+                tediore.full_damage = no_falloff;
+            }
+        }
+        profile.quirks.tediore_reload_throw = tediore;
     }
 
     // 2. Firing mode resolution: Barrel -> Elemental -> WeaponType.
@@ -914,26 +1525,46 @@ pub fn extract_firing_profile_from_package_objects(
         .or_else(|| prop_object_path(pkg, &wt_fields, "DefaultFiringModeDefinition"))
         .or_else(|| prop_object_path(pkg, &wt_fields, "FiringModeDefinition"));
 
-    let speed_mult = query.effective_speed_multiplier();
+    let cooked_speed_mult = evaluate_projectile_speed_multiplier_entries(
+        pkg,
+        &wt_fields,
+        &part_entries,
+        mfr_token,
+        query.rocket_speed_grade_override,
+    );
+    let speed_mult = cooked_speed_mult * query.effective_speed_multiplier();
 
-    if let Some(fm_path) = fm_path {
-        let fm_fields = read_fields_with_defaults(pkg, defaults_pkg, &fm_path, &typer);
-        let proj_def_path = prop_object_path(pkg, &fm_fields, "ProjectileDefinition");
+    if let Some(fm_path) = fm_path
+        && let Some((fm_pkg, fm_fields)) = if find_export_in_package(pkg, &fm_path).is_some() {
+            Some((pkg, read_fields_with_defaults(pkg, defaults_pkg, &fm_path, &typer)))
+        } else if let Some(dp) = defaults_pkg
+            && find_export_in_package(dp, &fm_path).is_some()
+        {
+            Some((dp, read_fields_with_defaults(dp, Some(dp), &fm_path, &typer)))
+        } else {
+            None
+        }
+    {
+        let proj_def_path = prop_object_path(fm_pkg, &fm_fields, "ProjectileDefinition");
         let fire_type = prop_text(&fm_fields, "FireType");
         profile.fire_kind = parse_fire_kind(fire_type, proj_def_path.is_some());
 
-        // Pattern & trace extent.
+        // Pattern, trace extent & constant Acceleration (`FiringModeDefinition.Acceleration`).
         profile.pattern = read_pattern_from_entries(&fm_fields);
         if let Some(ext_val) = find_prop(&fm_fields, "TraceExtent") {
             profile.trace_extent_uu = read_vector_max_extent(ext_val);
         }
+        if let Some(acc_val) = find_prop(&fm_fields, "Acceleration") {
+            profile.acceleration_uu_s2 = read_vector_xyz(acc_val);
+        }
 
         // Element from firing mode's DamageTypeDefinition if not already hinted.
-        let fm_damage_type = prop_object_path(pkg, &fm_fields, "DamageTypeDefinition");
+        let fm_damage_type = prop_object_path(fm_pkg, &fm_fields, "DamageTypeDefinition");
         if profile.element == DamageElement::Normal
             && let Some(ref dt) = fm_damage_type
         {
-            let (_, elem) = read_falloff_and_element(pkg, defaults_pkg, Some(dt.as_str()), DamageElement::Normal, &typer);
+            let (_, elem) =
+                read_falloff_and_element(fm_pkg, defaults_pkg, Some(dt.as_str()), DamageElement::Normal, &typer);
             profile.element = elem;
         }
 
@@ -954,36 +1585,37 @@ pub fn extract_firing_profile_from_package_objects(
 
         if let Some(proj_path) = proj_def_path {
             // Rocket / projectile actor definition (`WEAPON_PROJECTILES.md:60-61`, confirmed live).
-            let pd_fields = read_fields_with_defaults(pkg, defaults_pkg, &proj_path, &typer);
+            let pd_fields = read_fields_with_defaults(fm_pkg, defaults_pkg, &proj_path, &typer);
             let raw_speed = prop_init_constant(&pd_fields, "SpeedFormula")
                 .filter(|&s| s > 0.0)
                 .unwrap_or(DEFAULT_ROCKET_SPEED_UU_S);
             profile.speed_uu_s = raw_speed * speed_mult;
-            // Weapon rockets do not fall in BL2 live captures (`WEAPON_PROJECTILES.md:61`).
-            profile.gravity_scale = 0.0;
+            // Apply GravityScaling when PhysicsMode == PHYS_Falling (SplatBall, Dahl Grenade, Jakobs Cannonball,
+            // Alien Bandit Plasma); standard PHYS_Projectile rockets do not fall (`WEAPON_PROJECTILES.md:61`).
+            profile.gravity_scale = projectile_physics_gravity_scale(&pd_fields);
             if let Some(life) = prop_f64(&pd_fields, "MaxLifespan")
                 && life > 0.0
             {
                 profile.max_lifetime_s = life;
             }
-            let pd_dt = prop_object_path(pkg, &pd_fields, "DefaultDamageTypeDefinition")
+            let pd_dt = prop_object_path(fm_pkg, &pd_fields, "DefaultDamageTypeDefinition")
                 .or_else(|| fm_damage_type.clone());
             if profile.element == DamageElement::Normal
                 && let Some(ref dt) = pd_dt
             {
                 let (_, elem) =
-                    read_falloff_and_element(pkg, defaults_pkg, Some(dt.as_str()), DamageElement::Explosive, &typer);
+                    read_falloff_and_element(fm_pkg, defaults_pkg, Some(dt.as_str()), DamageElement::Explosive, &typer);
                 profile.element = elem;
             }
 
-            let beh_owner = prop_object_path(pkg, &pd_fields, "BehaviorProviderDefinition")
+            let beh_owner = prop_object_path(fm_pkg, &pd_fields, "BehaviorProviderDefinition")
                 .unwrap_or_else(|| proj_path.clone());
-            let bounce_count = find_child_exports_by_class(pkg, &beh_owner, "ProjectileBehavior_Bounce").len();
+            let bounce_count = find_child_exports_by_class(fm_pkg, &beh_owner, "ProjectileBehavior_Bounce").len();
             if bounce_count > 0 {
                 let b = u8::try_from(bounce_count).unwrap_or(u8::MAX);
                 profile.max_bounces = profile.max_bounces.saturating_add(b);
             }
-            let explodes = find_child_exports_by_class(pkg, &beh_owner, "Behavior_Explode");
+            let explodes = find_child_exports_by_class(fm_pkg, &beh_owner, "Behavior_Explode");
             if let Some(exp_path) = explodes.first() {
                 let fallback_elem = if profile.element == DamageElement::Normal {
                     DamageElement::Explosive
@@ -991,7 +1623,7 @@ pub fn extract_firing_profile_from_package_objects(
                     profile.element
                 };
                 profile.impact_splash = Some(extract_splash_from_explode_behavior(
-                    pkg,
+                    fm_pkg,
                     defaults_pkg,
                     exp_path,
                     pd_dt.as_deref(),
@@ -1018,14 +1650,14 @@ pub fn extract_firing_profile_from_package_objects(
                     default_speed
                 };
             }
-            // Light bullets do not fall (`WEAPON_PROJECTILES.md:58`).
+            // Light bullets do not fall (`WEAPON_PROJECTILES.md:58`); arcing bullets use `acceleration_uu_s2`.
             profile.gravity_scale = 0.0;
 
             // Firing-mode own Behavior_Explode (Torgue gyrojets, Maliwan elemental pistols; `WEAPON_PROJECTILES.md:78`).
-            let explodes = find_child_exports_by_class(pkg, &fm_path, "Behavior_Explode");
+            let explodes = find_child_exports_by_class(fm_pkg, &fm_path, "Behavior_Explode");
             if let Some(exp_path) = explodes.first() {
-                let override_dt = prop_object_path(pkg, &fm_fields, "ExplosionOverrideDefinition").and_then(|coll| {
-                    resolve_override_explosion_damage_type(pkg, defaults_pkg, &coll, profile.element, &typer)
+                let override_dt = prop_object_path(fm_pkg, &fm_fields, "ExplosionOverrideDefinition").and_then(|coll| {
+                    resolve_override_explosion_damage_type(fm_pkg, defaults_pkg, &coll, profile.element, &typer)
                 });
                 let dt_path = override_dt.or_else(|| fm_damage_type.clone());
                 let fallback_elem = if profile.element == DamageElement::Normal {
@@ -1034,7 +1666,7 @@ pub fn extract_firing_profile_from_package_objects(
                     profile.element
                 };
                 profile.impact_splash = Some(extract_splash_from_explode_behavior(
-                    pkg,
+                    fm_pkg,
                     defaults_pkg,
                     exp_path,
                     dt_path.as_deref(),
@@ -1188,20 +1820,30 @@ pub fn extract_firing_profile_from_defs(
     let barrel_obj = space_load_opt(defs, space, query.barrel_part);
     let elem_obj = space_load_opt(defs, space, query.elemental_part);
 
+    let mfr_token = infer_manufacturer_token(query);
     if let Some(wt) = wt_obj {
         if let Some(range) = space_read_f64(space, wt, "Range")
             && range > 0.0
         {
             profile.max_range_uu = range;
         }
+        if let Some(rcp) = space_read_f64(space, wt, "ReloadCompletePercent")
+            && rcp > 0.0
+            && rcp <= 1.0
+        {
+            profile.reload_complete_percent = rcp;
+        }
+        if let Some(zrec) = space_read_f64(space, wt, "ZoomedRecoilAnimScale")
+            && zrec >= 0.0
+        {
+            profile.zoomed_recoil_anim_scale = zrec.clamp(0.0, 2.0);
+        } else if mfr_token == Some("maliwan") {
+            profile.zoomed_recoil_anim_scale = 0.9;
+        }
         if space_read_bool(space, wt, "bAlternativeKickEnabled").unwrap_or(false) {
             profile.quirks.hyperion_reverse_recoil = true;
         }
-        if let Some(burst) = space_read_i32(space, wt, "AutomaticBurstCount")
-            && burst == 1
-        {
-            profile.quirks.jakobs_semi_auto = true;
-        }
+        profile.quirks.jakobs_semi_auto = mfr_token == Some("jakobs");
         if let Some(zoom_burst) = space_read_i32(space, wt, "ZoomedAutomaticBurstCount")
             && zoom_burst > 1
         {
@@ -1214,7 +1856,7 @@ pub fn extract_firing_profile_from_defs(
     {
         let spin_mode_ok = wt_obj
             .and_then(|wt| space_read_i32(space, wt, "BarrelSpinMode"))
-            .is_none_or(|m| m == 1); // BSM_SpinUpToFullFireRate == 1 (NATIVE_WEAPON_FIRING.md 1.5)
+            == Some(1); // BSM_SpinUpToFullFireRate == 1 (NATIVE_WEAPON_FIRING.md 1.5)
         if spin_mode_ok {
             let start_mult = space_read_f64(space, barrel, "StartingSpinUpFireIntervalMultiplier")
                 .unwrap_or(1.0)
@@ -1254,7 +1896,8 @@ pub fn extract_firing_profile_from_defs(
             WeaponFireKind::RocketProjectile
         } else {
             match fire_type_byte {
-                Some(0) => WeaponFireKind::LightBullet,
+                // Omitted FireType defaults to EWWFT_Bullet (0) in UE3.
+                None | Some(0) => WeaponFireKind::LightBullet,
                 Some(1) => WeaponFireKind::Beam,
                 Some(2) => WeaponFireKind::RocketProjectile,
                 Some(3) => WeaponFireKind::InstantHit,
@@ -1263,6 +1906,13 @@ pub fn extract_firing_profile_from_defs(
         };
         if let Some(af) = space_read_f64(space, fm, "AirFriction") {
             profile.air_friction = af;
+        }
+        if let Some(acc_val) = space_read_prop(space, fm, "Acceleration") {
+            profile.acceleration_uu_s2 = [
+                space_struct_f64(space, acc_val, "X").unwrap_or(0.0),
+                space_struct_f64(space, acc_val, "Y").unwrap_or(0.0),
+                space_struct_f64(space, acc_val, "Z").unwrap_or(0.0),
+            ];
         }
         if let Some(life) = space_read_f64(space, fm, "Lifetime")
             && life > 0.0
@@ -1329,7 +1979,16 @@ pub fn extract_firing_profile_from_defs(
                 .filter(|&s| s > 0.0)
                 .unwrap_or(DEFAULT_ROCKET_SPEED_UU_S);
             profile.speed_uu_s = raw_speed * speed_mult;
-            profile.gravity_scale = 0.0;
+            // EPhysics::PHYS_Falling == 2; standard weapon rockets use PHYS_Projectile (6) with 0 gravity.
+            let phys_byte = space_read_i32(space, proj, "PhysicsMode")
+                .or_else(|| space_read_i32(space, proj, "Physics"));
+            profile.gravity_scale = if phys_byte == Some(2) {
+                space_read_f64(space, proj, "GravityScaling")
+                    .filter(|&g| g.is_finite() && g >= 0.0)
+                    .unwrap_or(1.0)
+            } else {
+                0.0
+            };
             if let Some(life) = space_read_f64(space, proj, "MaxLifespan")
                 && life > 0.0
             {
@@ -1745,5 +2404,551 @@ mod tests {
         assert_eq!(prof.fire_kind, WeaponFireKind::InstantHit);
         assert_eq!(prof.element, DamageElement::Corrosive);
         assert_eq!(prof.quirks.dahl_ads_burst_count, 3);
+    }
+
+    fn attr_effect_body(
+        b: &mut PackageBuilder,
+        attr_ref: i32,
+        mod_type: Option<&str>,
+        base_const: f32,
+        scale_const: f32,
+        val_attr_ref: i32,
+    ) -> Vec<u8> {
+        let mut fields = Vec::new();
+        fields.extend_from_slice(&b.object_tag("AttributeToModify", attr_ref));
+        if let Some(mt) = mod_type {
+            fields.extend_from_slice(&b.enum_tag("ModifierType", "EModifierType", mt));
+        }
+        fields.extend_from_slice(&init_data_tag(b, "BaseModifierValue", base_const, scale_const, val_attr_ref));
+        tagged_struct(b, &fields)
+    }
+
+    fn slot_effect_body(
+        b: &mut PackageBuilder,
+        slot_name: &str,
+        attr_ref: i32,
+        mod_type: &str,
+        base_const: f32,
+        per_grade: f32,
+    ) -> Vec<u8> {
+        let mut fields = Vec::new();
+        fields.extend_from_slice(&b.name_tag("SlotName", slot_name));
+        fields.extend_from_slice(&b.bool_tag("bExternalSlot", false));
+        fields.extend_from_slice(&b.object_tag("AttributeToModify", attr_ref));
+        fields.extend_from_slice(&b.enum_tag("ModifierType", "EModifierType", mod_type));
+        fields.extend_from_slice(&init_data_tag(b, "BaseModifierValue", base_const, 1.0, 0));
+        fields.extend_from_slice(&init_data_tag(b, "PerGradeUpgrade", per_grade, 1.0, 0));
+        tagged_struct(b, &fields)
+    }
+
+    fn slot_upgrade_body(b: &mut PackageBuilder, slot_name: &str, grade_inc: i32, activate: bool) -> Vec<u8> {
+        let mut fields = Vec::new();
+        fields.extend_from_slice(&b.name_tag("SlotName", slot_name));
+        fields.extend_from_slice(&b.int_tag("GradeIncrease", grade_inc));
+        fields.extend_from_slice(&b.bool_tag("bActivateSlot", activate));
+        tagged_struct(b, &fields)
+    }
+
+    #[test]
+    fn omitted_fire_type_defaults_to_light_bullet() {
+        let mut b = PackageBuilder::new_empty();
+        let cls_wt = b.add_import("Core", "Class", 0, "WeaponTypeDefinition");
+        let cls_fm = b.add_import("Core", "Class", 0, "FiringModeDefinition");
+
+        // Omitted FireType (UE3 default EWWFT_Bullet = 0) with cooked Speed = 21500.
+        let fm_omitted_tags = b.float_tag("Speed", 21_500.0);
+        let fm_omitted_payload = export_payload(&mut b, &fm_omitted_tags);
+        let fm_omitted_ref = b.add_export_with(Export::new(cls_fm, "SynthOmittedFireTypeFM", fm_omitted_payload));
+
+        // Explicit EWWFT_HitScan stays InstantHit with speed 0.
+        let mut fm_hitscan_tags = Vec::new();
+        fm_hitscan_tags.extend_from_slice(&b.enum_tag("FireType", "EWillowWeaponFireType", "EWWFT_HitScan"));
+        fm_hitscan_tags.extend_from_slice(&b.float_tag("Speed", 21_500.0));
+        let fm_hitscan_payload = export_payload(&mut b, &fm_hitscan_tags);
+        let fm_hitscan_ref = b.add_export_with(Export::new(cls_fm, "SynthHitScanFM", fm_hitscan_payload));
+
+        let wt_bullet_tags = b.object_tag("DefaultFiringModeDefinition", fm_omitted_ref);
+        let wt_bullet_payload = export_payload(&mut b, &wt_bullet_tags);
+        b.add_export_with(Export::new(cls_wt, "SynthPistolBulletWT", wt_bullet_payload));
+
+        let wt_hitscan_tags = b.object_tag("DefaultFiringModeDefinition", fm_hitscan_ref);
+        let wt_hitscan_payload = export_payload(&mut b, &wt_hitscan_tags);
+        b.add_export_with(Export::new(cls_wt, "SynthHitScanWT", wt_hitscan_payload));
+
+        let wt_nofm_payload = export_payload(&mut b, &[]);
+        b.add_export_with(Export::new(cls_wt, "SynthNoFmWT", wt_nofm_payload));
+
+        let pkg = build_pkg("SynthOmittedFT", &mut b);
+
+        let prof_bullet =
+            extract_firing_profile_from_package_objects(&pkg, None, &WeaponPackageQuery::new("SynthOmittedFT.SynthPistolBulletWT"));
+        assert_eq!(prof_bullet.fire_kind, WeaponFireKind::LightBullet);
+        assert!((prof_bullet.speed_uu_s - 21_500.0).abs() < 1e-6);
+
+        let prof_hitscan =
+            extract_firing_profile_from_package_objects(&pkg, None, &WeaponPackageQuery::new("SynthOmittedFT.SynthHitScanWT"));
+        assert_eq!(prof_hitscan.fire_kind, WeaponFireKind::InstantHit);
+        assert!((prof_hitscan.speed_uu_s - 0.0).abs() < 1e-6);
+
+        let prof_nofm =
+            extract_firing_profile_from_package_objects(&pkg, None, &WeaponPackageQuery::new("SynthOmittedFT.SynthNoFmWT"));
+        assert_eq!(prof_nofm.fire_kind, WeaponFireKind::InstantHit);
+    }
+
+    #[test]
+    fn projectile_speed_multiplier_applied_to_rockets_and_bullets() {
+        let mut b = PackageBuilder::new_empty();
+        let cls_wt = b.add_import("Core", "Class", 0, "WeaponTypeDefinition");
+        let cls_part = b.add_import("Core", "Class", 0, "WeaponPartDefinition");
+        let cls_fm = b.add_import("Core", "Class", 0, "FiringModeDefinition");
+        let cls_pd = b.add_import("Core", "Class", 0, "ProjectileDefinition");
+        let attr_spd = b.add_import("Engine", "AttributeDefinition", 0, "WeaponProjectileSpeedMultiplier");
+
+        // 1. Rocket Launcher: SpeedFormula = 3000, AttributeSlotEffects WeaponRocketSpeed (MT_Scale, +0.4/grade),
+        //    equipped part activates WeaponRocketSpeed with GradeIncrease = 4 -> grade 5 -> (5-1)*0.4 = +1.6 -> 2.6x = 7800.
+        let mut pd_tags = Vec::new();
+        pd_tags.extend_from_slice(&init_data_tag(&mut b, "SpeedFormula", 3000.0, 1.0, 0));
+        pd_tags.extend_from_slice(&b.enum_tag("PhysicsMode", "EPhysics", "PHYS_Projectile"));
+        let pd_payload = export_payload(&mut b, &pd_tags);
+        let pd_ref = b.add_export_with(Export::new(cls_pd, "SynthRocketPD", pd_payload));
+
+        let mut fm_rl_tags = Vec::new();
+        fm_rl_tags.extend_from_slice(&b.enum_tag("FireType", "EWillowWeaponFireType", "EWWFT_Rocket"));
+        fm_rl_tags.extend_from_slice(&b.object_tag("ProjectileDefinition", pd_ref));
+        let fm_rl_payload = export_payload(&mut b, &fm_rl_tags);
+        let fm_rl_ref = b.add_export_with(Export::new(cls_fm, "SynthRocketFM", fm_rl_payload));
+
+        let slot_eff = slot_effect_body(&mut b, "WeaponRocketSpeed", attr_spd, "MT_Scale", 0.0, 0.4);
+        let mut wt_rl_tags = Vec::new();
+        wt_rl_tags.extend_from_slice(&b.object_tag("DefaultFiringModeDefinition", fm_rl_ref));
+        wt_rl_tags.extend_from_slice(&b.array_tag("AttributeSlotEffects", 1, &slot_eff));
+        let wt_rl_payload = export_payload(&mut b, &wt_rl_tags);
+        b.add_export_with(Export::new(cls_wt, "WT_Bandit_Launcher", wt_rl_payload));
+
+        let upg_p4 = slot_upgrade_body(&mut b, "WeaponRocketSpeed", 4, true);
+        let part_p4_tags = b.array_tag("AttributeSlotUpgrades", 1, &upg_p4);
+        let part_p4_payload = export_payload(&mut b, &part_p4_tags);
+        b.add_export_with(Export::new(cls_part, "L_Exhaust_Maliwan", part_p4_payload));
+
+        let upg_m4 = slot_upgrade_body(&mut b, "WeaponRocketSpeed", -4, true);
+        let part_m4_tags = b.array_tag("AttributeSlotUpgrades", 1, &upg_m4);
+        let part_m4_payload = export_payload(&mut b, &part_m4_tags);
+        b.add_export_with(Export::new(cls_part, "L_Barrel_Torgue", part_m4_payload));
+
+        // 2. Hyperion Pistol: Speed = 21500, WeaponAttributeEffects +0.60 PreAdd -> 1.6x -> 34400.
+        let fm_pistol_tags = b.float_tag("Speed", 21_500.0);
+        let fm_pistol_payload = export_payload(&mut b, &fm_pistol_tags);
+        let fm_pistol_ref = b.add_export_with(Export::new(cls_fm, "SynthPistolFM", fm_pistol_payload));
+
+        let hyp_eff = attr_effect_body(&mut b, attr_spd, Some("MT_PreAdd"), 0.60, 1.0, 0);
+        let mut wt_hyp_tags = Vec::new();
+        wt_hyp_tags.extend_from_slice(&b.object_tag("DefaultFiringModeDefinition", fm_pistol_ref));
+        wt_hyp_tags.extend_from_slice(&b.array_tag("WeaponAttributeEffects", 1, &hyp_eff));
+        let wt_hyp_payload = export_payload(&mut b, &wt_hyp_tags);
+        b.add_export_with(Export::new(cls_wt, "WeaponType_Hyperion_Pistol", wt_hyp_payload));
+
+        // 3. Maliwan SMG: Speed = 20000, WeaponAttributeEffects -0.20 PreAdd -> 0.8x -> 16000.
+        let fm_smg_tags = b.float_tag("Speed", 20_000.0);
+        let fm_smg_payload = export_payload(&mut b, &fm_smg_tags);
+        let fm_smg_ref = b.add_export_with(Export::new(cls_fm, "SynthSmgFM", fm_smg_payload));
+
+        let mal_eff = attr_effect_body(&mut b, attr_spd, Some("MT_PreAdd"), -0.20, 1.0, 0);
+        let mut wt_mal_tags = Vec::new();
+        wt_mal_tags.extend_from_slice(&b.object_tag("DefaultFiringModeDefinition", fm_smg_ref));
+        wt_mal_tags.extend_from_slice(&b.array_tag("WeaponAttributeEffects", 1, &mal_eff));
+        let wt_mal_payload = export_payload(&mut b, &wt_mal_tags);
+        b.add_export_with(Export::new(cls_wt, "WT_SMG_Maliwan", wt_mal_payload));
+
+        let pkg = build_pkg("SynthSpeedMult", &mut b);
+
+        // Launcher with +4 WeaponRocketSpeed part -> 7800.0 uu/s.
+        let mut q_rl = WeaponPackageQuery::new("SynthSpeedMult.WT_Bandit_Launcher");
+        q_rl.extra_parts.push("SynthSpeedMult.L_Exhaust_Maliwan");
+        let prof_rl = extract_firing_profile_from_package_objects(&pkg, None, &q_rl);
+        assert_eq!(prof_rl.fire_kind, WeaponFireKind::RocketProjectile);
+        assert!((prof_rl.speed_uu_s - 7800.0).abs() < 1e-2, "expected 7800, got {}", prof_rl.speed_uu_s);
+
+        // Launcher with -4 WeaponRocketSpeed part -> 3000 / 2.6 = 1153.85 uu/s (split scale rule).
+        let mut q_rl_slow = WeaponPackageQuery::new("SynthSpeedMult.WT_Bandit_Launcher");
+        q_rl_slow.barrel_part = Some("SynthSpeedMult.L_Barrel_Torgue");
+        let prof_rl_slow = extract_firing_profile_from_package_objects(&pkg, None, &q_rl_slow);
+        assert!((prof_rl_slow.speed_uu_s - (3000.0 / 2.6)).abs() < 1e-1);
+
+        // Hyperion Pistol -> 21500 * 1.6 = 34400.0 uu/s.
+        let prof_hyp = extract_firing_profile_from_package_objects(
+            &pkg,
+            None,
+            &WeaponPackageQuery::new("SynthSpeedMult.WeaponType_Hyperion_Pistol"),
+        );
+        assert_eq!(prof_hyp.fire_kind, WeaponFireKind::LightBullet);
+        assert!((prof_hyp.speed_uu_s - 34_400.0).abs() < 1e-1, "expected 34400, got {}", prof_hyp.speed_uu_s);
+
+        // Maliwan SMG -> 20000 * 0.8 = 16000.0 uu/s.
+        let prof_mal = extract_firing_profile_from_package_objects(
+            &pkg,
+            None,
+            &WeaponPackageQuery::new("SynthSpeedMult.WT_SMG_Maliwan"),
+        );
+        assert_eq!(prof_mal.fire_kind, WeaponFireKind::LightBullet);
+        assert!((prof_mal.speed_uu_s - 16_000.0).abs() < 1e-1, "expected 16000, got {}", prof_mal.speed_uu_s);
+    }
+
+    #[test]
+    fn dahl_zoom_attribute_effects_burst_counts() {
+        let mut b = PackageBuilder::new_empty();
+        let cls_wt = b.add_import("Core", "Class", 0, "WeaponTypeDefinition");
+        let cls_part = b.add_import("Core", "Class", 0, "WeaponPartDefinition");
+        let attr_burst = b.add_import("Engine", "AttributeDefinition", 0, "WeaponAutomaticBurstCount");
+        let attr_is_dahl = b.add_import("Engine", "AttributeDefinition", 0, "Weapon_Is_Dahl");
+
+        // Dahl Pistol: AutomaticBurstCount=1, ZoomWeaponAttributeEffects +1 -> 2; +Dahl barrel (+2)->4; +Hornet (+3)->5.
+        let z_pistol = attr_effect_body(&mut b, attr_burst, Some("MT_PreAdd"), 1.0, 1.0, 0);
+        let mut wt_dp_tags = Vec::new();
+        wt_dp_tags.extend_from_slice(&b.int_tag("AutomaticBurstCount", 1));
+        wt_dp_tags.extend_from_slice(&b.array_tag("ZoomWeaponAttributeEffects", 1, &z_pistol));
+        let wt_dp_payload = export_payload(&mut b, &wt_dp_tags);
+        b.add_export_with(Export::new(cls_wt, "WeaponType_Dahl_Pistol", wt_dp_payload));
+
+        let z_pb_dahl = attr_effect_body(&mut b, attr_burst, Some("MT_PreAdd"), 0.0, 2.0, attr_is_dahl);
+        let pb_dahl_tags = b.array_tag("ZoomWeaponAttributeEffects", 1, &z_pb_dahl);
+        let pb_dahl_payload = export_payload(&mut b, &pb_dahl_tags);
+        b.add_export_with(Export::new(cls_part, "Pistol_Barrel_Dahl", pb_dahl_payload));
+
+        let z_pb_hornet = attr_effect_body(&mut b, attr_burst, Some("MT_PreAdd"), 0.0, 3.0, attr_is_dahl);
+        let pb_hornet_tags = b.array_tag("ZoomWeaponAttributeEffects", 1, &z_pb_hornet);
+        let pb_hornet_payload = export_payload(&mut b, &pb_hornet_tags);
+        b.add_export_with(Export::new(cls_part, "Pistol_Barrel_Dahl_Hornet", pb_hornet_payload));
+
+        // Dahl SMG: base 0, WT +3 -> 3; +Barrel (+1)->4; +Stock (+1)->5; +Emperor (+3)->6.
+        let z_smg = attr_effect_body(&mut b, attr_burst, Some("MT_PreAdd"), 3.0, 1.0, 0);
+        let wt_ds_tags = b.array_tag("ZoomWeaponAttributeEffects", 1, &z_smg);
+        let wt_ds_payload = export_payload(&mut b, &wt_ds_tags);
+        b.add_export_with(Export::new(cls_wt, "WT_SMG_Dahl", wt_ds_payload));
+
+        let z_sb_dahl = attr_effect_body(&mut b, attr_burst, Some("MT_PreAdd"), 0.0, 1.0, attr_is_dahl);
+        let sb_dahl_tags = b.array_tag("ZoomWeaponAttributeEffects", 1, &z_sb_dahl);
+        let sb_dahl_payload = export_payload(&mut b, &sb_dahl_tags);
+        b.add_export_with(Export::new(cls_part, "SMG_Barrel_Dahl", sb_dahl_payload));
+
+        let z_ss_dahl = attr_effect_body(&mut b, attr_burst, Some("MT_PreAdd"), 0.0, 1.0, attr_is_dahl);
+        let ss_dahl_tags = b.array_tag("ZoomWeaponAttributeEffects", 1, &z_ss_dahl);
+        let ss_dahl_payload = export_payload(&mut b, &ss_dahl_tags);
+        b.add_export_with(Export::new(cls_part, "SMG_Stock_Dahl", ss_dahl_payload));
+
+        let z_sb_emp = attr_effect_body(&mut b, attr_burst, Some("MT_PreAdd"), 0.0, 3.0, attr_is_dahl);
+        let sb_emp_tags = b.array_tag("ZoomWeaponAttributeEffects", 1, &z_sb_emp);
+        let sb_emp_payload = export_payload(&mut b, &sb_emp_tags);
+        b.add_export_with(Export::new(cls_part, "SMG_Barrel_Dahl_Emperor", sb_emp_payload));
+
+        // Dahl AR: base 0, WT +3 -> 3; +AR_Barrel_Dahl (+2)->5; Scorpio (+2 on base 0)->2.
+        let z_ar = attr_effect_body(&mut b, attr_burst, Some("MT_PreAdd"), 3.0, 1.0, 0);
+        let wt_dar_tags = b.array_tag("ZoomWeaponAttributeEffects", 1, &z_ar);
+        let wt_dar_payload = export_payload(&mut b, &wt_dar_tags);
+        b.add_export_with(Export::new(cls_wt, "WT_Dahl_AssaultRifle", wt_dar_payload));
+
+        let wt_bar_payload = export_payload(&mut b, &[]);
+        b.add_export_with(Export::new(cls_wt, "WT_Bandit_AssaultRifle", wt_bar_payload));
+
+        let z_ab_dahl = attr_effect_body(&mut b, attr_burst, Some("MT_PreAdd"), 0.0, 2.0, attr_is_dahl);
+        let ab_dahl_tags = b.array_tag("ZoomWeaponAttributeEffects", 1, &z_ab_dahl);
+        let ab_dahl_payload = export_payload(&mut b, &ab_dahl_tags);
+        b.add_export_with(Export::new(cls_part, "AR_Barrel_Dahl", ab_dahl_payload));
+
+        let z_ab_scorp = attr_effect_body(&mut b, attr_burst, Some("MT_PreAdd"), 2.0, 1.0, 0);
+        let ab_scorp_tags = b.array_tag("ZoomWeaponAttributeEffects", 1, &z_ab_scorp);
+        let ab_scorp_payload = export_payload(&mut b, &ab_scorp_tags);
+        b.add_export_with(Export::new(cls_part, "AR_Barrel_Jakobs_Scorpio", ab_scorp_payload));
+
+        // Dahl Sniper: base 1, WT +2 -> 3; +SR_Barrel_Dahl (+2)->5; +SR_Stock_Dahl (+1)->6.
+        let z_sr = attr_effect_body(&mut b, attr_burst, Some("MT_PreAdd"), 2.0, 1.0, 0);
+        let mut wt_dsr_tags = Vec::new();
+        wt_dsr_tags.extend_from_slice(&b.int_tag("AutomaticBurstCount", 1));
+        wt_dsr_tags.extend_from_slice(&b.array_tag("ZoomWeaponAttributeEffects", 1, &z_sr));
+        let wt_dsr_payload = export_payload(&mut b, &wt_dsr_tags);
+        b.add_export_with(Export::new(cls_wt, "WeaponType_Dahl_Sniper", wt_dsr_payload));
+
+        let z_srb_dahl = attr_effect_body(&mut b, attr_burst, Some("MT_PreAdd"), 0.0, 2.0, attr_is_dahl);
+        let srb_dahl_tags = b.array_tag("ZoomWeaponAttributeEffects", 1, &z_srb_dahl);
+        let srb_dahl_payload = export_payload(&mut b, &srb_dahl_tags);
+        b.add_export_with(Export::new(cls_part, "SR_Barrel_Dahl", srb_dahl_payload));
+
+        let z_srs_dahl = attr_effect_body(&mut b, attr_burst, Some("MT_PreAdd"), 0.0, 1.0, attr_is_dahl);
+        let srs_dahl_tags = b.array_tag("ZoomWeaponAttributeEffects", 1, &z_srs_dahl);
+        let srs_dahl_payload = export_payload(&mut b, &srs_dahl_tags);
+        b.add_export_with(Export::new(cls_part, "SR_Stock_Dahl", srs_dahl_payload));
+
+        // Jakobs Pistol (true semi-auto) & Maliwan SMG with VarB spinning body (omitted BarrelSpinMode -> no ramp).
+        let wt_jp_tags = b.int_tag("AutomaticBurstCount", 1);
+        let wt_jp_payload = export_payload(&mut b, &wt_jp_tags);
+        b.add_export_with(Export::new(cls_wt, "WeaponType_Jakobs_Pistol", wt_jp_payload));
+
+        let wt_ms_payload = export_payload(&mut b, &[]);
+        b.add_export_with(Export::new(cls_wt, "WT_SMG_Maliwan", wt_ms_payload));
+        let mb_tags = b.bool_tag("bIsSpinningEnabled", true);
+        let mb_payload = export_payload(&mut b, &mb_tags);
+        b.add_export_with(Export::new(cls_part, "SMG_Body_Maliwan_VarB", mb_payload));
+
+        let pkg = build_pkg("SynthDahlZoom", &mut b);
+
+        // Dahl Pistol: 2 / 4 / 5, never jakobs_semi_auto.
+        let p_dp2 = extract_firing_profile_from_package_objects(&pkg, None, &WeaponPackageQuery::new("SynthDahlZoom.WeaponType_Dahl_Pistol"));
+        assert_eq!(p_dp2.quirks.dahl_ads_burst_count, 2);
+        assert!(!p_dp2.quirks.jakobs_semi_auto);
+
+        let mut q_dp4 = WeaponPackageQuery::new("SynthDahlZoom.WeaponType_Dahl_Pistol");
+        q_dp4.barrel_part = Some("SynthDahlZoom.Pistol_Barrel_Dahl");
+        assert_eq!(extract_firing_profile_from_package_objects(&pkg, None, &q_dp4).quirks.dahl_ads_burst_count, 4);
+
+        let mut q_dp5 = WeaponPackageQuery::new("SynthDahlZoom.WeaponType_Dahl_Pistol");
+        q_dp5.barrel_part = Some("SynthDahlZoom.Pistol_Barrel_Dahl_Hornet");
+        assert_eq!(extract_firing_profile_from_package_objects(&pkg, None, &q_dp5).quirks.dahl_ads_burst_count, 5);
+
+        // Dahl SMG: 3 / 4 / 5 / 6.
+        assert_eq!(extract_firing_profile_from_package_objects(&pkg, None, &WeaponPackageQuery::new("SynthDahlZoom.WT_SMG_Dahl")).quirks.dahl_ads_burst_count, 3);
+        let mut q_ds4 = WeaponPackageQuery::new("SynthDahlZoom.WT_SMG_Dahl");
+        q_ds4.barrel_part = Some("SynthDahlZoom.SMG_Barrel_Dahl");
+        assert_eq!(extract_firing_profile_from_package_objects(&pkg, None, &q_ds4).quirks.dahl_ads_burst_count, 4);
+        let mut q_ds5 = q_ds4.clone();
+        q_ds5.extra_parts.push("SynthDahlZoom.SMG_Stock_Dahl");
+        assert_eq!(extract_firing_profile_from_package_objects(&pkg, None, &q_ds5).quirks.dahl_ads_burst_count, 5);
+        let mut q_ds6 = WeaponPackageQuery::new("SynthDahlZoom.WT_SMG_Dahl");
+        q_ds6.barrel_part = Some("SynthDahlZoom.SMG_Barrel_Dahl_Emperor");
+        assert_eq!(extract_firing_profile_from_package_objects(&pkg, None, &q_ds6).quirks.dahl_ads_burst_count, 6);
+
+        // Dahl AR: 3 / 5 / 2 (Scorpio on base 0).
+        assert_eq!(extract_firing_profile_from_package_objects(&pkg, None, &WeaponPackageQuery::new("SynthDahlZoom.WT_Dahl_AssaultRifle")).quirks.dahl_ads_burst_count, 3);
+        let mut q_dar5 = WeaponPackageQuery::new("SynthDahlZoom.WT_Dahl_AssaultRifle");
+        q_dar5.barrel_part = Some("SynthDahlZoom.AR_Barrel_Dahl");
+        assert_eq!(extract_firing_profile_from_package_objects(&pkg, None, &q_dar5).quirks.dahl_ads_burst_count, 5);
+        let mut q_scorp2 = WeaponPackageQuery::new("SynthDahlZoom.WT_Bandit_AssaultRifle");
+        q_scorp2.barrel_part = Some("SynthDahlZoom.AR_Barrel_Jakobs_Scorpio");
+        assert_eq!(extract_firing_profile_from_package_objects(&pkg, None, &q_scorp2).quirks.dahl_ads_burst_count, 2);
+
+        // Dahl Sniper: 3 / 5 / 6, never jakobs_semi_auto.
+        let p_sr3 = extract_firing_profile_from_package_objects(&pkg, None, &WeaponPackageQuery::new("SynthDahlZoom.WeaponType_Dahl_Sniper"));
+        assert_eq!(p_sr3.quirks.dahl_ads_burst_count, 3);
+        assert!(!p_sr3.quirks.jakobs_semi_auto);
+        let mut q_sr5 = WeaponPackageQuery::new("SynthDahlZoom.WeaponType_Dahl_Sniper");
+        q_sr5.barrel_part = Some("SynthDahlZoom.SR_Barrel_Dahl");
+        assert_eq!(extract_firing_profile_from_package_objects(&pkg, None, &q_sr5).quirks.dahl_ads_burst_count, 5);
+        let mut q_sr6 = q_sr5.clone();
+        q_sr6.extra_parts.push("SynthDahlZoom.SR_Stock_Dahl");
+        assert_eq!(extract_firing_profile_from_package_objects(&pkg, None, &q_sr6).quirks.dahl_ads_burst_count, 6);
+
+        // Jakobs Pistol IS jakobs_semi_auto.
+        assert!(extract_firing_profile_from_package_objects(&pkg, None, &WeaponPackageQuery::new("SynthDahlZoom.WeaponType_Jakobs_Pistol")).quirks.jakobs_semi_auto);
+
+        // Maliwan SMG with VarB spinning body has omitted BarrelSpinMode -> no fire-rate spin-up ramp.
+        let mut q_ms = WeaponPackageQuery::new("SynthDahlZoom.WT_SMG_Maliwan");
+        q_ms.extra_parts.push("SynthDahlZoom.SMG_Body_Maliwan_VarB");
+        assert!(!extract_firing_profile_from_package_objects(&pkg, None, &q_ms).spin_up.spins_up_to_full_rate);
+    }
+
+    #[test]
+    fn tediore_throw_prefers_standard_over_legendary_and_keeps_upward_vel() {
+        let mut b = PackageBuilder::new_empty();
+        let cls_wt = b.add_import("Core", "Class", 0, "WeaponTypeDefinition");
+        let cls_pd = b.add_import("Core", "Class", 0, "ProjectileDefinition");
+        let cls_bp = b.add_import("Core", "Class", 0, "BehaviorProviderDefinition");
+        let cls_spawn = b.add_import("Core", "Class", 0, "Behavior_SpawnProjectile");
+        let cls_exp = b.add_import("Core", "Class", 0, "Behavior_Explode");
+
+        // Legendary Deliverance throw (PHYS_Projectile, speed 800, radius 230) sorts BEFORE standard shotgun throw!
+        let bp_leg_payload = export_payload(&mut b, &[]);
+        let bp_leg_ref = b.add_export_with(Export::new(cls_bp, "LegThrowBP", bp_leg_payload));
+        let mut exp_leg_tags = Vec::new();
+        exp_leg_tags.extend_from_slice(&init_data_tag(&mut b, "DamageRadiusFormula", 230.0, 1.0, 0));
+        let exp_leg_payload = export_payload(&mut b, &exp_leg_tags);
+        let mut exp_leg_ex = Export::new(cls_exp, "LegExplode", exp_leg_payload);
+        exp_leg_ex.outer = bp_leg_ref;
+        b.add_export_with(exp_leg_ex);
+
+        let mut pd_leg_tags = Vec::new();
+        pd_leg_tags.extend_from_slice(&init_data_tag(&mut b, "SpeedFormula", 800.0, 1.0, 0));
+        pd_leg_tags.extend_from_slice(&b.enum_tag("PhysicsMode", "EPhysics", "PHYS_Projectile"));
+        pd_leg_tags.extend_from_slice(&b.object_tag("BehaviorProviderDefinition", bp_leg_ref));
+        let pd_leg_payload = export_payload(&mut b, &pd_leg_tags);
+        let pd_leg_ref = b.add_export_with(Export::new(cls_pd, "Projectile_TedioreReloadShotgun_Legendary", pd_leg_payload));
+
+        // Standard Tediore Shotgun throw (PHYS_Falling, speed 2000, grav 0.9, UpwardVelocityBonus 400, radius 200, noFalloff false).
+        let bp_std_payload = export_payload(&mut b, &[]);
+        let bp_std_ref = b.add_export_with(Export::new(cls_bp, "StdThrowBP", bp_std_payload));
+        let mut exp_std_tags = Vec::new();
+        exp_std_tags.extend_from_slice(&init_data_tag(&mut b, "DamageRadiusFormula", 200.0, 1.0, 0));
+        exp_std_tags.extend_from_slice(&b.bool_tag("bDisableRadiusDamageFalloff", false));
+        let exp_std_payload = export_payload(&mut b, &exp_std_tags);
+        let mut exp_std_ex = Export::new(cls_exp, "StdExplode", exp_std_payload);
+        exp_std_ex.outer = bp_std_ref;
+        b.add_export_with(exp_std_ex);
+
+        let mut pd_std_tags = Vec::new();
+        pd_std_tags.extend_from_slice(&init_data_tag(&mut b, "SpeedFormula", 2000.0, 1.0, 0));
+        pd_std_tags.extend_from_slice(&b.enum_tag("PhysicsMode", "EPhysics", "PHYS_Falling"));
+        pd_std_tags.extend_from_slice(&b.float_tag("GravityScaling", 0.9));
+        pd_std_tags.extend_from_slice(&b.float_tag("UpwardVelocityBonus", 400.0));
+        pd_std_tags.extend_from_slice(&b.object_tag("BehaviorProviderDefinition", bp_std_ref));
+        let pd_std_payload = export_payload(&mut b, &pd_std_tags);
+        let pd_std_ref = b.add_export_with(Export::new(cls_pd, "Projectile_TedioreReloadShotgun", pd_std_payload));
+
+        // WeaponType BehaviorProviderDefinition with Legendary at _73 (alphabetically FIRST) and Standard at _74.
+        let wt_bp_payload = export_payload(&mut b, &[]);
+        let wt_bp_ref = b.add_export_with(Export::new(cls_bp, "TedioreSgBP", wt_bp_payload));
+
+        let sp73_tags = b.object_tag("ProjectileDefinition", pd_leg_ref);
+        let sp73_payload = export_payload(&mut b, &sp73_tags);
+        let mut sp73_ex = Export::new(cls_spawn, "Behavior_SpawnProjectile_73", sp73_payload);
+        sp73_ex.outer = wt_bp_ref;
+        b.add_export_with(sp73_ex);
+
+        let sp74_tags = b.object_tag("ProjectileDefinition", pd_std_ref);
+        let sp74_payload = export_payload(&mut b, &sp74_tags);
+        let mut sp74_ex = Export::new(cls_spawn, "Behavior_SpawnProjectile_74", sp74_payload);
+        sp74_ex.outer = wt_bp_ref;
+        b.add_export_with(sp74_ex);
+
+        let wt_tags = b.object_tag("BehaviorProviderDefinition", wt_bp_ref);
+        let wt_payload = export_payload(&mut b, &wt_tags);
+        b.add_export_with(Export::new(cls_wt, "WT_Tediore_Shotgun", wt_payload));
+
+        let pkg = build_pkg("SynthTedioreSelect", &mut b);
+
+        // Standard Tediore Shotgun must select Projectile_TedioreReloadShotgun (NOT _Legendary)!
+        let prof_std = extract_firing_profile_from_package_objects(
+            &pkg,
+            None,
+            &WeaponPackageQuery::new("SynthTedioreSelect.WT_Tediore_Shotgun"),
+        );
+        let t = prof_std.quirks.tediore_reload_throw;
+        assert!(t.enabled);
+        assert!((t.speed - 2000.0).abs() < 1e-6);
+        assert!((t.gravity_scale - 0.9).abs() < 1e-6);
+        assert!((t.upward_velocity_bonus - 400.0).abs() < 1e-6);
+        assert!((t.splash_radius - 200.0).abs() < 1e-6);
+        assert!(!t.full_damage);
+
+        // Spawning via ProjectileWorld adds upward_velocity_bonus to initial vel[2].
+        let mut pw = crate::projectiles::ProjectileWorld::new();
+        let pid = pw
+            .spawn_tediore_throw(&t, [0.0, 0.0, 60.0], [1.0, 0.0, 0.0], 50.0, 6, DamageElement::Normal, None, None)
+            .expect("tediore throw spawned");
+        let active = pw.active().iter().find(|p| p.id == pid).unwrap();
+        assert!((active.vel[0] - 2000.0).abs() < 1e-6);
+        assert!((active.vel[2] - 400.0).abs() < 1e-6);
+
+        // Equipping a Deliverance barrel selects _Legendary (PHYS_Projectile, 0 gravity, speed 800, radius 230).
+        let mut q_leg = WeaponPackageQuery::new("SynthTedioreSelect.WT_Tediore_Shotgun");
+        q_leg.barrel_part = Some("SynthTedioreSelect.SG_Barrel_Tediore_Deliverance");
+        let prof_leg = extract_firing_profile_from_package_objects(&pkg, None, &q_leg);
+        let tl = prof_leg.quirks.tediore_reload_throw;
+        assert!((tl.speed - 800.0).abs() < 1e-6);
+        assert!((tl.gravity_scale - 0.0).abs() < 1e-6);
+        assert!((tl.splash_radius - 230.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn falling_projectiles_and_arcing_bullets_apply_gravity() {
+        let mut b = PackageBuilder::new_empty();
+        let cls_wt = b.add_import("Core", "Class", 0, "WeaponTypeDefinition");
+        let cls_fm = b.add_import("Core", "Class", 0, "FiringModeDefinition");
+        let cls_pd = b.add_import("Core", "Class", 0, "ProjectileDefinition");
+
+        // 1. PHYS_Falling projectile (e.g. SplatBall: GravityScaling = 0.8, Speed = 2100).
+        let mut pd_fall_tags = Vec::new();
+        pd_fall_tags.extend_from_slice(&init_data_tag(&mut b, "SpeedFormula", 2100.0, 1.0, 0));
+        pd_fall_tags.extend_from_slice(&b.enum_tag("PhysicsMode", "EPhysics", "PHYS_Falling"));
+        pd_fall_tags.extend_from_slice(&b.float_tag("GravityScaling", 0.8));
+        let pd_fall_payload = export_payload(&mut b, &pd_fall_tags);
+        let pd_fall_ref = b.add_export_with(Export::new(cls_pd, "Projectile_SplatBall", pd_fall_payload));
+
+        let mut fm_fall_tags = Vec::new();
+        fm_fall_tags.extend_from_slice(&b.enum_tag("FireType", "EWillowWeaponFireType", "EWWFT_Rocket"));
+        fm_fall_tags.extend_from_slice(&b.object_tag("ProjectileDefinition", pd_fall_ref));
+        let fm_fall_payload = export_payload(&mut b, &fm_fall_tags);
+        let fm_fall_ref = b.add_export_with(Export::new(cls_fm, "FM_SplatBall", fm_fall_payload));
+
+        let wt_fall_tags = b.object_tag("DefaultFiringModeDefinition", fm_fall_ref);
+        let wt_fall_payload = export_payload(&mut b, &wt_fall_tags);
+        b.add_export_with(Export::new(cls_wt, "WT_SplatBall", wt_fall_payload));
+
+        // 2. PHYS_Projectile rocket (GravityScaling = 1.0 ignored under PHYS_Projectile -> stays flat).
+        let mut pd_flat_tags = Vec::new();
+        pd_flat_tags.extend_from_slice(&init_data_tag(&mut b, "SpeedFormula", 3000.0, 1.0, 0));
+        pd_flat_tags.extend_from_slice(&b.enum_tag("PhysicsMode", "EPhysics", "PHYS_Projectile"));
+        pd_flat_tags.extend_from_slice(&b.float_tag("GravityScaling", 1.0));
+        let pd_flat_payload = export_payload(&mut b, &pd_flat_tags);
+        let pd_flat_ref = b.add_export_with(Export::new(cls_pd, "Projectile_Rocket_Flat", pd_flat_payload));
+
+        let mut fm_flat_tags = Vec::new();
+        fm_flat_tags.extend_from_slice(&b.enum_tag("FireType", "EWillowWeaponFireType", "EWWFT_Rocket"));
+        fm_flat_tags.extend_from_slice(&b.object_tag("ProjectileDefinition", pd_flat_ref));
+        let fm_flat_payload = export_payload(&mut b, &fm_flat_tags);
+        let fm_flat_ref = b.add_export_with(Export::new(cls_fm, "FM_Rocket_Flat", fm_flat_payload));
+
+        let wt_flat_tags = b.object_tag("DefaultFiringModeDefinition", fm_flat_ref);
+        let wt_flat_payload = export_payload(&mut b, &wt_flat_tags);
+        b.add_export_with(Export::new(cls_wt, "WT_Rocket_Flat", wt_flat_payload));
+
+        // 3. Arcing light bullet (Hail: Acceleration.Z = -1300, Speed = 2400, omitted FireType).
+        let mut fm_arc_tags = Vec::new();
+        fm_arc_tags.extend_from_slice(&b.float_tag("Speed", 2400.0));
+        let acc = vector_bytes(0.0, 0.0, -1300.0);
+        fm_arc_tags.extend_from_slice(&b.struct_tag("Acceleration", "Vector", &acc));
+        let fm_arc_payload = export_payload(&mut b, &fm_arc_tags);
+        let fm_arc_ref = b.add_export_with(Export::new(cls_fm, "Bullet_Assault_Hail", fm_arc_payload));
+
+        let wt_arc_tags = b.object_tag("DefaultFiringModeDefinition", fm_arc_ref);
+        let wt_arc_payload = export_payload(&mut b, &wt_arc_tags);
+        b.add_export_with(Export::new(cls_wt, "WT_Hail", wt_arc_payload));
+
+        let pkg = build_pkg("SynthArcGrav", &mut b);
+
+        let prof_fall = extract_firing_profile_from_package_objects(&pkg, None, &WeaponPackageQuery::new("SynthArcGrav.WT_SplatBall"));
+        assert!((prof_fall.gravity_scale - 0.8).abs() < 1e-6);
+
+        let prof_flat = extract_firing_profile_from_package_objects(&pkg, None, &WeaponPackageQuery::new("SynthArcGrav.WT_Rocket_Flat"));
+        assert!((prof_flat.gravity_scale - 0.0).abs() < 1e-6);
+
+        let prof_arc = extract_firing_profile_from_package_objects(&pkg, None, &WeaponPackageQuery::new("SynthArcGrav.WT_Hail"));
+        assert_eq!(prof_arc.fire_kind, WeaponFireKind::LightBullet);
+        assert!((prof_arc.acceleration_uu_s2[2] - (-1300.0)).abs() < 1e-6);
+
+        // Simulate all 3 for t = 0.5 s in 500 substeps (dt = 0.001 s) in an empty world.
+        let mut pw = crate::projectiles::ProjectileWorld::new();
+        let cw = crate::movement::collide::CollisionWorld::new(Vec::new());
+        let mut rng = ow_core::rand::GameRng::from_world_seed(1, ow_core::ParityMode::Off);
+        let mut pat = 0;
+        let origin = [0.0, 0.0, 500.0];
+        let view = ow_core::units::Rotator::default();
+
+        let id_fall = pw.spawn_shot(&prof_fall, origin, view, 1, 0.0, 100.0, None, &mut pat, &mut rng, &cw, &[]).spawned_ids[0];
+        let id_flat = pw.spawn_shot(&prof_flat, origin, view, 1, 0.0, 100.0, None, &mut pat, &mut rng, &cw, &[]).spawned_ids[0];
+        let id_arc = pw.spawn_shot(&prof_arc, origin, view, 1, 0.0, 100.0, None, &mut pat, &mut rng, &cw, &[]).spawned_ids[0];
+
+        let t = 0.5_f64;
+        for _ in 0..500 {
+            pw.step(0.001, &cw, &[], &mut rng);
+        }
+
+        let p_fall = pw.active().iter().find(|p| p.id == id_fall).unwrap();
+        let p_flat = pw.active().iter().find(|p| p.id == id_flat).unwrap();
+        let p_arc = pw.active().iter().find(|p| p.id == id_arc).unwrap();
+
+        let expected_fall_drop = 0.5 * 800.0 * t * t;
+        assert!(
+            ((origin[2] - p_fall.pos[2]) - expected_fall_drop).abs() < 1.0,
+            "PHYS_Falling projectile drop expected ~{expected_fall_drop}, got {}",
+            origin[2] - p_fall.pos[2]
+        );
+        assert!(
+            (p_flat.pos[2] - origin[2]).abs() < 1e-6,
+            "PHYS_Projectile rocket must stay flat, got z={}",
+            p_flat.pos[2]
+        );
+        let expected_arc_drop = 0.5 * 1300.0 * t * t;
+        assert!(
+            ((origin[2] - p_arc.pos[2]) - expected_arc_drop).abs() < 1.0,
+            "Acceleration.Z = -1300 bullet drop expected ~{expected_arc_drop}, got {}",
+            origin[2] - p_arc.pos[2]
+        );
     }
 }
