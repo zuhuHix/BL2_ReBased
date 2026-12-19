@@ -85,7 +85,10 @@ use ow_ui::movie::{AsValue, MovieError, MovieHandle, MoviePlayer};
 
 use crate::down::DownPhase;
 use crate::loadout::WeaponFamily;
-use crate::overlay::{BossIntroCardTheme, BossIntroCardView};
+use crate::overlay::{
+    BOSS_BAR_FRACTION, BOSS_INTRO_FLAVOR_START, BossIntroCardTheme, BossIntroCardView,
+    boss_intro_choreography, boss_intro_theme_hex_colors,
+};
 use crate::sim::{HudSnapshot, LoadoutHudView};
 use crate::ui::RuffleMoviePlayer;
 
@@ -119,9 +122,29 @@ const HUD_ECHO_OUT_DURATION_SEC: f32 = 6.0 / 24.0;
 /// Angel enters an ECHO transmission (**UNVERIFIED** host clean-room stand-in pending Bink 2).
 const HUD_ANGEL_ENTRY_STATIC_SEC: f32 = 0.35;
 
-/// Maximum simultaneous native `$WillowCompact` floating `+N XP` popups rendered in
-/// `_root.__ow_xp_popups` (**UNVERIFIED** host stand-in cap).
+/// Maximum simultaneous floating XP popups tracked by `Bl2HudState::xp_popups` (used directly
+/// by native `p1.xp` on real `UI_HUD/HUD.swf`, and capped for `_root.__ow_xp_popups` fallback
+/// when a synthetic movie omits `p1.xp`; **UNVERIFIED** multi-popup cap).
 pub const HUD_MAX_XP_POPUPS: usize = 4;
+
+/// Transient animation window (seconds) covering native `p1.xp` (38 frames @ 24 fps, live
+/// `ORACLE-LIVE-1` `ref_xp_popup.png`/`t2`/`t3` & `glacial_world_truth.json` `xp_trace`: ~1.5 s)
+/// plus the 19-frame `p1.xpbar.xpbkgd` pulse fired on F35 (`~0.79 s`), ensuring idle HUD caching
+/// advances every frame cleanly to completion.
+const HUD_NATIVE_XP_POPUP_DURATION_SEC: f32 = 2.35;
+
+/// Transient animation window (seconds) for `p1.xpbar.flash` (`Sprite 189`, 19 frames @ 24 fps =
+/// `0.79 s`; **UNVERIFIED** host margin).
+const HUD_XPBAR_FLASH_DURATION_SEC: f32 = 0.85;
+
+/// Transient animation window (seconds) for `p1.levelup` -> `inner` (`Sprite 124`, 120 frames @
+/// 24 fps = `5.0 s`; **UNVERIFIED** host margin).
+const HUD_LEVELUP_ANIM_DURATION_SEC: f32 = 5.1;
+
+/// ADS blend threshold (`>= 0.85`) at which `p1.crosshairs.outer._visible` hides cleanly while
+/// `p1.crosshairs._visible` stays `true` (confirmed live in `ORACLE-LIVE-1` `weapon_ads_rig.json`
+/// and `ref_pistol_hip.png` vs `ref_pistol_ads.png`; exact blend cutoff `0.85` is **UNVERIFIED**).
+pub const HUD_ADS_CROSSHAIR_HIDE_THRESHOLD: f32 = 0.85;
 
 /// Maya's class action-skill icon movie path (`docs/verification/ACTION_SKILL_HUD.md`).
 pub const MAYA_SKILL_ICON_PATH: &str = "UI_HUD_AAIcons/AA-Siren.swf";
@@ -582,6 +605,31 @@ pub fn xp_frame(fill: f32) -> u32 {
     let clamped = clamp01(fill);
     let frame = (clamped * 100.0).round() as u32;
     frame.clamp(1, 100)
+}
+
+/// Formats an XP gain popup string matching live `Borderlands2.exe` (`ORACLE-LIVE-1`:
+/// `ref_xp_popup.png`, `ref_xp_popup_t2.png`, `glacial_world_truth.json` `xp_trace` ->
+/// `p1.xp.xp.xp.text = "250xp"` — lowercase `xp`, no `+` prefix, no space).
+pub fn format_xp_gain_text(amount: u32) -> String {
+    format!("{amount}xp")
+}
+
+/// Returns `true` for Borderlands 2 Voice-of-God (`Part_VoG_Echo`) callers (`Angel` and `Lilith`),
+/// which live `ORACLE-LIVE-1` (`angel_vog.json`, `ref_angel_live.png`) confirmed render via the
+/// screen-space `Part_VoG_Echo` hologram (`AngelVogPass`) while leaving `p1.minimapEcho.echo`
+/// idle on Frame 1 with empty `name.text`.
+pub fn is_vog_echo_caller(caller_name: &str) -> bool {
+    let trimmed = caller_name.trim();
+    trimmed.eq_ignore_ascii_case("Angel") || trimmed.eq_ignore_ascii_case("Lilith")
+}
+
+fn parse_hex_rgb_u32(hex: &str, fallback: u32) -> u32 {
+    let digits = hex.trim().strip_prefix('#').unwrap_or(hex.trim());
+    if digits.len() == 6 {
+        u32::from_str_radix(digits, 16).unwrap_or(fallback)
+    } else {
+        fallback
+    }
 }
 
 /// Maps a `0.0..=1.0` remaining cooldown fraction to `p1.character.cooldown` frame `2..=100`
@@ -3790,6 +3838,7 @@ struct AppliedHudCache {
     bullets_bar: Option<BarTarget>,
     bullets_visible: Option<bool>,
     crosshairs_visible: Option<bool>,
+    crosshairs_outer_visible: Option<bool>,
     ammo_text: Option<String>,
     weapon_outer: Option<u32>,
     weapon_spread: Option<u32>,
@@ -3845,6 +3894,8 @@ struct AppliedHudCache {
     xp_popups_failed: bool,
     xp_popups_visible: Option<bool>,
     xp_popups: Vec<AppliedXpPopupSlot>,
+    native_xp_active: bool,
+    native_xp_trigger: Option<(u32, f32)>,
     weapon_card_created: bool,
     weapon_card_failed: bool,
     weapon_card_visible: Option<bool>,
@@ -4018,6 +4069,18 @@ pub struct Bl2HudDriver {
     pending_mission_bkgd_widths: Vec<(String, f64)>,
     /// Tracks whether `sync_state` rewrote `p1.MissionNotifications.Module1..6` during this tick.
     mission_notifications_touched: bool,
+    /// When `true` (default), Voice-of-God callers (`Angel` / `Lilith`) are presented by the
+    /// screen-space `Part_VoG_Echo` hologram (`AngelVogPass`), keeping `p1.minimapEcho.echo`
+    /// completely idle on Frame 1 with zero procedural `__ow_angel_holo` cartoon drawing
+    /// (confirmed live in `ORACLE-LIVE-1` `angel_vog.json` & `ref_angel_live.png`).
+    use_screen_space_vog_overlay: bool,
+    /// ADS / scope / sprint crosshair suppression inputs controlling `p1.crosshairs.outer._visible`
+    /// while `p1.crosshairs._visible` stays `true` (confirmed live in `ORACLE-LIVE-1`
+    /// `weapon_ads_rig.json` & `ref_pistol_hip.png` vs `ref_pistol_ads.png`).
+    ads_blend: f32,
+    scoped_ads: bool,
+    sprinting: bool,
+    hip_crosshair_hidden: bool,
     avm_calls_total: u64,
 }
 
@@ -4075,6 +4138,11 @@ impl Bl2HudDriver {
             world_discovery_elapsed: None,
             pending_mission_bkgd_widths: Vec::new(),
             mission_notifications_touched: false,
+            use_screen_space_vog_overlay: true,
+            ads_blend: 0.0,
+            scoped_ads: false,
+            sprinting: false,
+            hip_crosshair_hidden: false,
             avm_calls_total: 0,
         }
     }
@@ -4251,6 +4319,50 @@ impl Bl2HudDriver {
     /// perspective warping ([`crate::ui::Hud3dWarp`]).
     pub fn gpu_hud_warp(&self) -> bool {
         self.use_gpu_hud_warp
+    }
+
+    /// Controls whether Voice-of-God callers (`Angel` / `Lilith`) are rendered by the screen-space
+    /// `Part_VoG_Echo` translucent hologram (`AngelVogPass`) rather than the right-hand Scaleform
+    /// ECHO box (`p1.minimapEcho.echo` / legacy procedural `__ow_angel_holo`).
+    ///
+    /// Defaults to `true`, matching live `ORACLE-LIVE-1` (`angel_vog.json`, `ref_angel_live.png`):
+    /// while Angel speaks via `Part_VoG_Echo`, `p1.minimapEcho.echo` stays idle on Frame 1 with
+    /// empty `name.text` and zero procedural vector face. Set `false` only to opt back into the
+    /// legacy procedural stand-in.
+    pub fn set_use_screen_space_vog_overlay(&mut self, enabled: bool) {
+        self.use_screen_space_vog_overlay = enabled;
+    }
+
+    /// Returns whether screen-space `Part_VoG_Echo` suppression is enabled for VoG callers
+    /// (`Angel` / `Lilith`). Defaults to `true`.
+    pub fn use_screen_space_vog_overlay(&self) -> bool {
+        self.use_screen_space_vog_overlay
+    }
+
+    /// Updates ADS blend (`0.0..=1.0`), scoped-optic flag, and sprint flag controlling
+    /// `p1.crosshairs.outer._visible` while `p1.crosshairs._visible` stays `true`
+    /// (confirmed live in `ORACLE-LIVE-1` `weapon_ads_rig.json` & `ref_pistol_hip.png` vs
+    /// `ref_pistol_ads.png`: hipfire -> `outer._visible = true`, ADS / sprint -> `false`).
+    pub fn set_ads_crosshair_state(&mut self, ads_blend: f32, scoped: bool, sprinting: bool) {
+        self.ads_blend = sanitize_unit_frac(ads_blend);
+        self.scoped_ads = scoped;
+        self.sprinting = sprinting;
+    }
+
+    /// Explicit override hiding `p1.crosshairs.outer._visible` (e.g. from host `hide_hip_crosshair`
+    /// while aiming down sights or sprinting; live `ORACLE-LIVE-1` `weapon_ads_rig.json`).
+    pub fn set_hip_crosshair_hidden(&mut self, hidden: bool) {
+        self.hip_crosshair_hidden = hidden;
+    }
+
+    /// Returns `true` when `p1.crosshairs.outer._visible` should be hidden due to full ADS
+    /// (`ads_blend >= HUD_ADS_CROSSHAIR_HIDE_THRESHOLD`), scoped zoom, sprinting, or explicit
+    /// suppression (`set_hip_crosshair_hidden`).
+    pub fn is_hip_crosshair_hidden(&self) -> bool {
+        self.hip_crosshair_hidden
+            || self.scoped_ads
+            || self.sprinting
+            || (self.ads_blend.is_finite() && self.ads_blend >= HUD_ADS_CROSSHAIR_HIDE_THRESHOLD)
     }
 
     /// Cumulative count of AVM1 bridge calls issued by this driver (for diagnostics and diff-skip tests).
@@ -4574,6 +4686,13 @@ impl Bl2HudDriver {
             self.set_bool(player, "p1.reload._visible", false)?;
             self.set_string(player, "p1.reload.desc", "")?;
         }
+        // Park native XP gain callout (`p1.xp`, Sprite 640, 38 frames) idle on `"stop"` at boot
+        // (confirmed live in `ORACLE-LIVE-1` `glacial_world_truth.json` `xp_trace` row 0:
+        // `p1.xp._currentframe = 1.0`, `p1.xp.xp._visible = false`).
+        if self.p1_keys.contains("xp") {
+            self.goto_and_stop_label(player, Some("p1.xp"), "stop")?;
+            self.set_bool(player, "p1.xp.xp._visible", false)?;
+        }
         // Capture unshifted `p1.MissionNotifications._y` baseline on boot so ECHO caller overlap
         // clearance can shift down and restore cleanly (lane W4-ECHO-TRACKER-OVERLAP; UNVERIFIED live).
         if self.p1_keys.contains("MissionNotifications") {
@@ -4624,11 +4743,18 @@ impl Bl2HudDriver {
             return Ok(());
         }
 
+        // 0a. Poll active `p1.init` bootup completion BEFORE evaluating `health_bootup_in_flight`
+        //     so the exact tick `p1.init` finishes (F368 / `"none"` / fly-in dismiss / timeout /
+        //     injured interrupt) immediately restores crosshairs, mission tracker, world discovery,
+        //     waypoint, XP popups, and all HUD modules without stalling in idle HUD cache.
+        self.poll_hud_bootup_completion(player, state)?;
+
         // 0b. Pre-ECHO HUD chrome gating (`!state.hud_booted` hides core gameplay bars, crosshairs,
         //     minimap, and mission notifications so only world subtitles and `[E]` interact prompt show).
         //     When `hud_booted` flips `false -> true` alongside `HudBootupModule::Health`, keep
-        //     `health`, `xpbar`, `levelClassMod`, `minimapEcho.minimap`, and `crosshairs` hidden so
-        //     `p1.init` F2 -> F134 -> F229 -> F335 owns their progressive reveal with zero 1-frame pop.
+        //     `health`, `shield`, `bullets`, `grenades`, `character`, `xpbar`, `levelClassMod`,
+        //     `minimapEcho.minimap`, `MissionNotifications`, and `crosshairs` hidden so `p1.init`
+        //     F2 -> F134 -> F229 -> F335 owns their progressive reveal with zero 1-frame pop.
         let health_bootup_starting = state.hud_booted
             && state.hud_bootup.as_ref().is_some_and(|b| {
                 b.active
@@ -4683,7 +4809,7 @@ impl Bl2HudDriver {
         //    hold frame `1` (`"none"`) so the green Siren icon does not glow READY at Level 1.
         let skill_unlocked = state.level >= HUD_ACTION_SKILL_UNLOCK_LEVEL;
         let effective_char_frame = if skill_unlocked { char_frame } else { 1 };
-        let char_visible = state.hud_booted && skill_unlocked;
+        let char_visible = state.hud_booted && skill_unlocked && !health_bootup_in_flight;
         if self.p1_keys.contains("character") && self.last.character_visible != Some(char_visible) {
             self.set_bool(player, "p1.character._visible", char_visible)?;
             self.last.character_visible = Some(char_visible);
@@ -4737,7 +4863,7 @@ impl Bl2HudDriver {
             ),
             _ => (BarTarget::Label("none"), None, false),
         };
-        let sh_visible = state.hud_booted && sh_equipped;
+        let sh_visible = state.hud_booted && sh_equipped && !health_bootup_in_flight;
         if self.p1_keys.contains("shield") && self.last.shield_visible != Some(sh_visible) {
             self.set_bool(player, "p1.shield._visible", sh_visible)?;
             self.last.shield_visible = Some(sh_visible);
@@ -4756,17 +4882,31 @@ impl Bl2HudDriver {
         }
 
         // 5. Weapon ammo bar, text (`<mag>&#160;/&#160;<reserve>`), ammo icon, and crosshairs.
-        let bullets_visible = state.hud_booted && state.weapon_out;
+        let bullets_visible = state.hud_booted && state.weapon_out && !health_bootup_in_flight;
         if self.p1_keys.contains("bullets") && self.last.bullets_visible != Some(bullets_visible) {
             self.set_bool(player, "p1.bullets._visible", bullets_visible)?;
             self.last.bullets_visible = Some(bullets_visible);
         }
+        // Crosshair visibility (confirmed live in `ORACLE-LIVE-1` `weapon_ads_rig.json` and
+        // `ref_pistol_hip.png` vs `ref_pistol_ads.png`): `p1.crosshairs._visible` stays `true`
+        // once HUD bootup completes with a weapon equipped, while `p1.crosshairs.outer._visible`
+        // hides cleanly during full ADS (`ads_blend >= 0.85` / scoped) and sprint, and restores
+        // cleanly during hipfire.
         let crosshairs_visible = state.hud_booted && state.weapon_out && !health_bootup_in_flight;
-        if self.p1_keys.contains("crosshairs")
-            && self.last.crosshairs_visible != Some(crosshairs_visible)
-        {
-            self.set_bool(player, "p1.crosshairs._visible", crosshairs_visible)?;
-            self.last.crosshairs_visible = Some(crosshairs_visible);
+        let crosshairs_outer_visible = crosshairs_visible && !self.is_hip_crosshair_hidden();
+        if self.p1_keys.contains("crosshairs") {
+            if self.last.crosshairs_visible != Some(crosshairs_visible) {
+                self.set_bool(player, "p1.crosshairs._visible", crosshairs_visible)?;
+                self.last.crosshairs_visible = Some(crosshairs_visible);
+            }
+            if self.last.crosshairs_outer_visible != Some(crosshairs_outer_visible) {
+                self.set_bool(
+                    player,
+                    "p1.crosshairs.outer._visible",
+                    crosshairs_outer_visible,
+                )?;
+                self.last.crosshairs_outer_visible = Some(crosshairs_outer_visible);
+            }
         }
         let bullets_target = if !state.weapon_out {
             BarTarget::Label("noWeapon")
@@ -4813,7 +4953,7 @@ impl Bl2HudDriver {
         }
 
         // 6. Grenades bar & text (`"none"` when max == 0).
-        let gr_visible = state.hud_booted && state.grenades_max > 0;
+        let gr_visible = state.hud_booted && state.grenades_max > 0 && !health_bootup_in_flight;
         if self.p1_keys.contains("grenades") && self.last.grenades_visible != Some(gr_visible) {
             self.set_bool(player, "p1.grenades._visible", gr_visible)?;
             self.last.grenades_visible = Some(gr_visible);
@@ -4859,7 +4999,8 @@ impl Bl2HudDriver {
         };
         if xp_increased && state.hud_booted && !health_bootup_in_flight && self.p1_keys.contains("xpbar") {
             let _ = self.goto_and_play_label(player, Some("p1.xpbar.flash"), "go");
-            self.oneshot_anim_remaining_sec = self.oneshot_anim_remaining_sec.max(0.55);
+            self.oneshot_anim_remaining_sec =
+                self.oneshot_anim_remaining_sec.max(HUD_XPBAR_FLASH_DURATION_SEC);
         }
         self.last.xp_progress = Some((state.level, cur_xp_frac));
         let lvl_text = format_level_text(state.level);
@@ -5181,7 +5322,8 @@ impl Bl2HudDriver {
             Some(prev) if state.level_up_count > prev => {
                 self.goto_and_stop_label(player, Some("p1.levelup"), "stop")?;
                 self.goto_and_play_label(player, Some("p1.levelup"), "go")?;
-                self.oneshot_anim_remaining_sec = self.oneshot_anim_remaining_sec.max(1.5);
+                self.oneshot_anim_remaining_sec =
+                    self.oneshot_anim_remaining_sec.max(HUD_LEVELUP_ANIM_DURATION_SEC);
                 self.last.level_up_count = Some(state.level_up_count);
             }
             _ => {}
@@ -5189,10 +5331,15 @@ impl Bl2HudDriver {
 
         // 13. Minimap & ECHO container visibility toggle (`p1.minimapEcho` parents both `minimap` and `echo`).
         //     Keep `p1.minimapEcho` hidden pre-ECHO (`!state.hud_booted`), and once booted keep it
-        //     visible whenever `show_minimap` is enabled OR an ECHO call is active/closing its `"out"`
-        //     animation (`F9..F14`, 0.25 s). During `HudBootupModule::Health`, keep `minimap` hidden on
-        //     frame 0 and never force `minimap._visible = true` so `p1.init` F335 owns its reveal.
-        let echo_active = state.echo_caller.as_ref().is_some_and(|e| e.active);
+        //     visible whenever `show_minimap` is enabled OR a non-VoG ECHO call is active/closing its
+        //     `"out"` animation (`F9..F14`, 0.25 s). Voice-of-God callers (`Angel` / `Lilith`) are
+        //     suppressed from the minimap ECHO box when `use_screen_space_vog_overlay` is `true`
+        //     (confirmed live in `ORACLE-LIVE-1` `angel_vog.json` & `ref_angel_live.png`).
+        //     During `HudBootupModule::Health`, keep `minimap` hidden on frame 0 and never force
+        //     `minimap._visible = true` so `p1.init` F335 owns its reveal.
+        let echo_active = state.echo_caller.as_ref().is_some_and(|e| {
+            e.active && !(self.use_screen_space_vog_overlay && is_vog_echo_caller(&e.caller_name))
+        });
         if self.echo_closing && (!state.hud_booted || (!echo_active && self.echo_closing_remaining_sec <= 0.0)) {
             if self.p1_keys.contains("minimapEcho") {
                 self.set_bool(player, "p1.minimapEcho.echo._visible", false)?;
@@ -6457,10 +6604,18 @@ impl Bl2HudDriver {
                 return None;
             }
             let caller_trimmed = e.caller_name.trim();
+            // Confirmed live in `ORACLE-LIVE-1` (`angel_vog.json` `peak_sample.hud_echo`,
+            // `ref_angel_live.png`): while Voice-of-God callers (`Angel` / `Lilith`) speak via
+            // screen-space `Part_VoG_Echo` (`AngelVogPass`), `p1.minimapEcho.echo` stays idle on
+            // Frame 1 with empty `name.text` and zero procedural cartoon portrait.
+            if self.use_screen_space_vog_overlay && is_vog_echo_caller(caller_trimmed) {
+                return None;
+            }
             let is_angel = caller_trimmed.eq_ignore_ascii_case("Angel");
             if is_angel && !prev_is_angel {
-                // Briefly pulse ECHO static interference on Angel entry so the transmission opens
-                // cleanly like an Angel ECHO link (**UNVERIFIED** clean-room stand-in pending Bink 2).
+                // Briefly pulse ECHO static interference on Angel entry when legacy procedural
+                // stand-in mode (`use_screen_space_vog_overlay == false`) is explicitly enabled
+                // (**UNVERIFIED** clean-room stand-in pending Bink 2).
                 self.angel_static_remaining_sec = HUD_ANGEL_ENTRY_STATIC_SEC;
             } else if !is_angel {
                 self.angel_static_remaining_sec = 0.0;
@@ -6976,10 +7131,17 @@ impl Bl2HudDriver {
         Ok(())
     }
 
-    /// Renders active floating `+N XP` popups in native `$WillowCompact` TextFields under
-    /// `_root.__ow_xp_popups` centered just above `p1.xpbar` (`y = 636 -> 596` as `age` goes
-    /// `0.0 -> 1.0`, fading out cleanly, crisp cyan `#66ECFF` / white text with sharp black
-    /// drop-shadow, ZERO dark pill background box; **UNVERIFIED** host stand-in).
+    /// Drives BL2's native 38-frame XP gain callout (`p1.xp`, Sprite `640`) when present on real
+    /// `UI_HUD/HUD.swf`, falling back to `_root.__ow_xp_popups` only on synthetic movies lacking
+    /// `p1.xp`.
+    ///
+    /// Confirmed live in `ORACLE-LIVE-1` (`ref_xp_popup.png`, `ref_xp_popup_t2.png`,
+    /// `ref_xp_popup_t3.png`, `glacial_world_truth.json` `xp_trace`):
+    /// - Exact text format: `"<N>xp"` (lowercase `xp`, no `+` prefix, no space; white `#FFFFFF`
+    ///   `$WillowBody` size `21`, centered, with crisp dark outline).
+    /// - Trajectory: `p1.xp` pops visible below screen center (`F2..F6` elastic scale), holds
+    ///   steady (`F9..F20`), swoops downward into `p1.xpbar` (`F21..F32`), triggers
+    ///   `p1.xpbar.xpbkgd.gotoAndPlay("go")` on `F35`, and hides cleanly on `F38 -> F1 "stop"`.
     fn sync_xp_popups(
         &mut self,
         player: &mut RuffleMoviePlayer,
@@ -6989,12 +7151,16 @@ impl Bl2HudDriver {
         const ROOT: &str = "__ow_xp_popups";
         const ROOT_DEPTH: f64 = 19_200.0;
         const FIELD_W: f64 = 320.0;
-        const FIELD_H: f64 = 34.0;
+        const FIELD_H: f64 = 38.0;
         const CENTER_X: f64 = HUD_STAGE_CX - FIELD_W * 0.5;
-        const START_Y: f64 = 636.0;
-        const END_Y: f64 = 596.0;
-        const STACK_STEP_Y: f64 = 24.0;
-        const FONT_SIZE_PX: u32 = 22;
+        // Live `ORACLE-LIVE-1` (`ref_xp_popup.png` -> `t2` -> `t3`, `xp_trace`) vertical motion
+        // on 720p stage: starts just below crosshair (`y = 384`), holds across `t = 0.0..=0.50`,
+        // swoops downward into `p1.xpbar` (`y = 618`) across `t = 0.50..=0.86`, and absorbs/fades
+        // across `t = 0.86..=1.0`.
+        const START_Y: f64 = 384.0;
+        const END_Y: f64 = 618.0;
+        const STACK_STEP_Y: f64 = 26.0;
+        const FONT_SIZE_PX: u32 = 21;
 
         let mut valid: Vec<(usize, u32, f32)> = Vec::with_capacity(popups.len().min(HUD_MAX_XP_POPUPS));
         if allow_visible {
@@ -7008,28 +7174,88 @@ impl Bl2HudDriver {
                 valid.push((idx, amount, age));
             }
         }
-        // Order newest-first (smallest age) so older popups stack strictly above newer ones.
+        // Order newest-first (smallest age) so we immediately identify the freshest XP gain.
         valid.sort_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
 
+        // Primary path: real `UI_HUD/HUD.swf` native 38-frame `p1.xp` clip (Sprite 640).
+        if self.p1_keys.contains("xp") {
+            if self.last.xp_popups_visible == Some(true) && self.last.xp_popups_created {
+                let _ = self.set_bool(player, &format!("{ROOT}._visible"), false);
+                self.last.xp_popups_visible = Some(false);
+                self.last.xp_popups.clear();
+            }
+            if !allow_visible {
+                if self.last.native_xp_active {
+                    let _ = self.goto_and_stop_label(player, Some("p1.xp"), "stop");
+                    let _ = self.set_bool(player, "p1.xp.xp._visible", false);
+                    self.last.native_xp_active = false;
+                }
+                self.last.native_xp_trigger = None;
+                return Ok(());
+            }
+            let Some(&(_, newest_amount, newest_age)) = valid.first() else {
+                self.last.native_xp_trigger = None;
+                if self.oneshot_anim_remaining_sec <= 0.0 {
+                    self.last.native_xp_active = false;
+                }
+                return Ok(());
+            };
+            let is_new_event = match self.last.native_xp_trigger {
+                None => true,
+                Some((prev_amount, prev_age)) => {
+                    newest_age + 0.005 < prev_age
+                        || (newest_amount != prev_amount && newest_age <= 0.25)
+                }
+            };
+            self.last.native_xp_trigger = Some((newest_amount, newest_age));
+            if !is_new_event {
+                return Ok(());
+            }
+
+            let xp_text = format_xp_gain_text(newest_amount);
+            let xp_html = format_willow_body_html(&xp_text, FONT_SIZE_PX, "#FFFFFF", "center");
+            // Rewind to `"stop"` first so Frame 2 (`"go"`) always fires cleanly on consecutive kills.
+            self.goto_and_stop_label(player, Some("p1.xp"), "stop")?;
+            self.set_bool(player, "p1.xp._visible", true)?;
+            self.set_bool(player, "p1.xp.xp.xp.html", true)?;
+            self.set_string(player, "p1.xp.xp.xp.htmlText", &xp_html)?;
+            self.set_bool(player, "p1.xp.xp._visible", true)?;
+            self.goto_and_play_label(player, Some("p1.xp"), "go")?;
+            self.last.native_xp_active = true;
+            self.oneshot_anim_remaining_sec =
+                self.oneshot_anim_remaining_sec.max(HUD_NATIVE_XP_POPUP_DURATION_SEC);
+            return Ok(());
+        }
+
+        // Fallback path for synthetic SWFs without `p1.xp`: render live-matched `"<N>xp"`
+        // (`$WillowBody` 21 px `#FFFFFF` with crisp black shadow, zero background box) following
+        // the live `p1.xp` downward-drop trajectory (`y = 384 -> 618`) and fade curve.
         let mut desired: Vec<AppliedXpPopupSlot> = Vec::with_capacity(valid.len());
         let mut prev_y: Option<f64> = None;
         for (_, amount, age) in valid {
             let t = f64::from(age.clamp(0.0, 1.0));
-            let alpha_f = if t <= 0.65 {
+            let alpha_f = if t <= 0.86 {
                 100.0
             } else {
-                ((1.0 - t) / 0.35).clamp(0.0, 1.0) * 100.0
+                ((1.0 - t) / 0.14).clamp(0.0, 1.0) * 100.0
             };
             let alpha_pct = alpha_f.round().clamp(0.0, 100.0) as u8;
             if alpha_pct == 0 {
                 continue;
             }
-            let raw_y = START_Y - (START_Y - END_Y) * t;
+            let raw_y = if t <= 0.50 {
+                START_Y
+            } else if t <= 0.86 {
+                let u = ((t - 0.50) / 0.36).clamp(0.0, 1.0);
+                START_Y + (END_Y - START_Y) * (u * u)
+            } else {
+                END_Y
+            };
             let y = match prev_y {
                 None => raw_y,
-                Some(py) => raw_y.min(py - STACK_STEP_Y),
+                Some(py) => raw_y.max(py + STACK_STEP_Y),
             }
-            .max(40.0);
+            .min(END_Y);
             prev_y = Some(y);
             desired.push(AppliedXpPopupSlot {
                 amount,
@@ -7123,13 +7349,9 @@ impl Bl2HudDriver {
             if let Some(cur) = desired.get(slot_idx) {
                 let prev = self.last.xp_popups.get(slot_idx);
                 if prev.map(|p| p.amount) != Some(cur.amount) {
-                    let amount = cur.amount;
-                    let shadow_html = format!(
-                        "<p align=\"center\"><font face=\"$WillowCompact\" size=\"{FONT_SIZE_PX}\" color=\"#000000\"><b>+{amount} XP</b></font></p>"
-                    );
-                    let fg_html = format!(
-                        "<p align=\"center\"><font face=\"$WillowCompact\" size=\"{FONT_SIZE_PX}\" color=\"#FFFFFF\"><b>+{amount}</b></font><font face=\"$WillowCompact\" size=\"{FONT_SIZE_PX}\" color=\"#66ECFF\"><b> XP</b></font></p>"
-                    );
+                    let xp_text = format_xp_gain_text(cur.amount);
+                    let shadow_html = format_willow_body_html(&xp_text, FONT_SIZE_PX, "#000000", "center");
+                    let fg_html = format_willow_body_html(&xp_text, FONT_SIZE_PX, "#FFFFFF", "center");
                     self.set_string(player, &format!("{slot_path}.shadow.htmlText"), &shadow_html)?;
                     self.set_string(player, &format!("{slot_path}.fg.htmlText"), &fg_html)?;
                 }
@@ -7586,11 +7808,18 @@ impl Bl2HudDriver {
                 self.set_bool(player, &format!("p1.{clip}._visible"), visible)?;
                 if clip == "crosshairs" {
                     self.last.crosshairs_visible = Some(visible);
+                    let outer_vis = visible && !self.is_hip_crosshair_hidden();
+                    self.set_bool(player, "p1.crosshairs.outer._visible", outer_vis)?;
+                    self.last.crosshairs_outer_visible = Some(outer_vis);
                 }
             }
         }
         if self.p1_keys.contains("MissionNotifications") {
-            self.set_bool(player, "p1.MissionNotifications._visible", hud_booted)?;
+            self.set_bool(
+                player,
+                "p1.MissionNotifications._visible",
+                hud_booted && !health_bootup_starting,
+            )?;
         }
         self.last.hud_booted = Some(hud_booted);
         Ok(())
@@ -7710,9 +7939,11 @@ impl Bl2HudDriver {
         const FLAVOR_BG: &str = "__ow_boss_card.flavor_group.flavor_bg";
         const FLAVOR_SHADOW: &str = "__ow_boss_card.flavor_group.flavor_shadow";
         const FLAVOR_FG: &str = "__ow_boss_card.flavor_group.flavor_fg";
-        // Staggered tagline threshold matching `InterpData_1` (`1.40 / 4.65 s` ≈ `0.301`; UNVERIFIED live).
-        const FLAVOR_START_PROGRESS: f64 = 0.301;
-        const LETTERBOX_MAX_H: f64 = 82.0; // UNVERIFIED host calibration
+        // Staggered tagline threshold & letterbox fraction unified with `crate::overlay`
+        // (`InterpData_1` `1.40 / 4.65 s` ≈ `0.301`, `BOSS_BAR_FRACTION = 0.115` -> `82.8 px`
+        // at 720p; UNVERIFIED live in-game, calibrated from cooked `Prop_TitleCard_02`).
+        let flavor_start_progress = f64::from(BOSS_INTRO_FLAVOR_START);
+        let letterbox_max_h = HUD_STAGE_HEIGHT * f64::from(BOSS_BAR_FRACTION);
         const BANNER_ANCHOR_X: f64 = 58.0; // UNVERIFIED host calibration
         const BANNER_ANCHOR_Y: f64 = 398.0; // UNVERIFIED host calibration
         const BANNER_H: f64 = 104.0; // UNVERIFIED host calibration
@@ -7745,9 +7976,11 @@ impl Bl2HudDriver {
                 &format!("{ROOT}.createEmptyMovieClip"),
                 &[AsValue::String("flavor_group".to_string()), AsValue::Number(40.0)],
             )?;
-            self.set_number(player, &format!("{SLASH}._rotation"), -3.5)?;
-            self.set_number(player, &format!("{TITLE_GRP}._rotation"), -3.5)?;
-            self.set_number(player, &format!("{FLAVOR_GRP}._rotation"), -4.2)?;
+            // Slant angles aligned with cooked `InterpData_1` (`titlecard_textures.rs`:
+            // `TITLE_SLANT_DEG = -5.56`, `FLAVOR_SLANT_DEG = -8.11`; UNVERIFIED live).
+            self.set_number(player, &format!("{SLASH}._rotation"), -5.56)?;
+            self.set_number(player, &format!("{TITLE_GRP}._rotation"), -5.56)?;
+            self.set_number(player, &format!("{FLAVOR_GRP}._rotation"), -8.11)?;
 
             // Title text layers inside `title_group` (`+5,+5` ink, `+2.5,+2.5` accent, `0,0` fg).
             for (name, depth, ox, oy) in [
@@ -7821,13 +8054,18 @@ impl Bl2HudDriver {
 
         self.set_bool(player, &format!("{ROOT}._visible"), true)?;
 
-        // Theme palette (UNVERIFIED host calibration constants).
-        let (primary_rgb, _primary_css, secondary_rgb, secondary_css) = match card.theme {
-            BossIntroCardTheme::ArcticBeast => (0x1E82FFu32, "#1E82FF", 0xFF6B1Au32, "#FF6B1A"),
-            BossIntroCardTheme::CrimsonBandit => (0xFFE624u32, "#FFE624", 0xE62E2Du32, "#E62E2D"),
-            BossIntroCardTheme::PyroCaptain => (0xFF4B52u32, "#FF4B52", 0xFFBE1Au32, "#FFBE1A"),
-            BossIntroCardTheme::HyperionGold => (0xFAC424u32, "#FAC424", 0xDCE6F2u32, "#DCE6F2"),
-        };
+        // Theme palette unified with `overlay::boss_intro_theme_hex_colors` (`Mati_TCText_*`
+        // calibrated linear->sRGB palettes; UNVERIFIED live).
+        let hex_pal = boss_intro_theme_hex_colors(card.theme);
+        let primary_rgb = parse_hex_rgb_u32(hex_pal.accent_primary, 0x1E82FF);
+        let secondary_rgb = parse_hex_rgb_u32(hex_pal.accent_secondary, 0xFF6B1A);
+        let secondary_css = hex_pal.accent_secondary;
+        let title_css = hex_pal.title_text;
+        let plate_rgb = parse_hex_rgb_u32(hex_pal.plate_bg, 0x0F131A);
+        let tagline_bg_rgb = parse_hex_rgb_u32(hex_pal.tagline_bg, 0x101B2E);
+        let tagline_css = hex_pal.tagline_text;
+        let ink_rgb = parse_hex_rgb_u32(hex_pal.ink, 0x060608);
+        let ink_css = hex_pal.ink;
 
         let content = AppliedBossCardContent {
             boss_id: card.boss_id.clone(),
@@ -7843,7 +8081,7 @@ impl Bl2HudDriver {
             for &sz in &[76u32, 64, 54, 44] {
                 chosen_size = sz;
                 let fg_html = format!(
-                    "<p align=\"left\"><font face=\"$WillowCompact\" size=\"{sz}\" color=\"#F5FAFF\"><b>{enc_title}</b></font></p>"
+                    "<p align=\"left\"><font face=\"$WillowCompact\" size=\"{sz}\" color=\"{title_css}\"><b>{enc_title}</b></font></p>"
                 );
                 self.set_string(player, &format!("{TITLE_FG}.htmlText"), &fg_html)?;
                 let tw = self
@@ -7855,7 +8093,7 @@ impl Bl2HudDriver {
                 }
             }
             let ink_html = format!(
-                "<p align=\"left\"><font face=\"$WillowCompact\" size=\"{chosen_size}\" color=\"#060608\"><b>{enc_title}</b></font></p>"
+                "<p align=\"left\"><font face=\"$WillowCompact\" size=\"{chosen_size}\" color=\"{ink_css}\"><b>{enc_title}</b></font></p>"
             );
             let accent_html = format!(
                 "<p align=\"left\"><font face=\"$WillowCompact\" size=\"{chosen_size}\" color=\"{secondary_css}\"><b>{enc_title}</b></font></p>"
@@ -7876,7 +8114,7 @@ impl Bl2HudDriver {
             self.draw_boss_card_polygon(
                 player,
                 SLASH,
-                0x060608,
+                ink_rgb,
                 96.0,
                 None,
                 &[
@@ -7892,7 +8130,7 @@ impl Bl2HudDriver {
                 SLASH,
                 primary_rgb,
                 100.0,
-                Some((3.0, 0x060608, 100.0)),
+                Some((3.0, ink_rgb, 100.0)),
                 &[(sk, 0.0), (w + 16.0, 0.0), (w - sk + 16.0, h), (0.0, h)],
             )?;
             // 3) 3 tapered kinetic speed-shards trailing off the right cut.
@@ -7901,7 +8139,7 @@ impl Bl2HudDriver {
                 SLASH,
                 primary_rgb,
                 100.0,
-                Some((2.0, 0x060608, 100.0)),
+                Some((2.0, ink_rgb, 100.0)),
                 &[
                     (w + 26.0, 6.0),
                     (w + 96.0, 6.0),
@@ -7914,7 +8152,7 @@ impl Bl2HudDriver {
                 SLASH,
                 secondary_rgb,
                 100.0,
-                Some((2.0, 0x060608, 100.0)),
+                Some((2.0, ink_rgb, 100.0)),
                 &[
                     (w + 16.0, 36.0),
                     (w + 118.0, 36.0),
@@ -7927,7 +8165,7 @@ impl Bl2HudDriver {
                 SLASH,
                 primary_rgb,
                 100.0,
-                Some((2.0, 0x060608, 100.0)),
+                Some((2.0, ink_rgb, 100.0)),
                 &[
                     (w + 6.0, 68.0),
                     (w + 74.0, 68.0),
@@ -7949,13 +8187,13 @@ impl Bl2HudDriver {
                     (3.0, h - 3.0),
                 ],
             )?;
-            // 5) Deep-ink inner plate (`#0F131A`, alpha 94) with `3.0 px` `#060608` comic outline.
+            // 5) Deep-ink inner plate (`plate_bg`, alpha 94) with `3.0 px` `#060608` comic outline.
             self.draw_boss_card_polygon(
                 player,
                 SLASH,
-                0x0F131A,
+                plate_rgb,
                 94.0,
-                Some((3.0, 0x060608, 100.0)),
+                Some((3.0, ink_rgb, 100.0)),
                 &[
                     (sk + 12.0, 6.0),
                     (w - 6.0, 6.0),
@@ -7977,10 +8215,10 @@ impl Bl2HudDriver {
             } else {
                 let enc_tag = encode_html_text(tagline_trimmed);
                 let flavor_fg_html = format!(
-                    "<p align=\"left\"><font face=\"$WillowBody\" size=\"24\" color=\"#F5FAFF\"><b>{enc_tag}</b></font></p>"
+                    "<p align=\"left\"><font face=\"$WillowBody\" size=\"24\" color=\"{tagline_css}\"><b>{enc_tag}</b></font></p>"
                 );
                 let flavor_sh_html = format!(
-                    "<p align=\"left\"><font face=\"$WillowBody\" size=\"24\" color=\"#060608\"><b>{enc_tag}</b></font></p>"
+                    "<p align=\"left\"><font face=\"$WillowBody\" size=\"24\" color=\"{ink_css}\"><b>{enc_tag}</b></font></p>"
                 );
                 self.set_string(player, &format!("{FLAVOR_FG}.htmlText"), &flavor_fg_html)?;
                 self.set_string(player, &format!("{FLAVOR_SHADOW}.htmlText"), &flavor_sh_html)?;
@@ -7999,7 +8237,7 @@ impl Bl2HudDriver {
                 self.draw_boss_card_polygon(
                     player,
                     FLAVOR_BG,
-                    0x060608,
+                    ink_rgb,
                     92.0,
                     None,
                     &[
@@ -8012,9 +8250,9 @@ impl Bl2HudDriver {
                 self.draw_boss_card_polygon(
                     player,
                     FLAVOR_BG,
-                    0x0F131A,
+                    tagline_bg_rgb,
                     94.0,
-                    Some((2.5, 0x060608, 100.0)),
+                    Some((2.5, ink_rgb, 100.0)),
                     &[(fsk, 0.0), (fw, 0.0), (fw - fsk, fh), (0.0, fh)],
                 )?;
                 self.draw_boss_card_polygon(
@@ -8035,7 +8273,8 @@ impl Bl2HudDriver {
             self.last.boss_card_content = Some(content);
         }
 
-        // Per-frame kinetic animation curves (UNVERIFIED host calibration constants).
+        // Per-frame kinetic animation curves unified with `overlay::boss_intro_choreography`
+        // (`InterpData_1` staggered title -> delayed flavor-text punch-in; UNVERIFIED live).
         let p = if card.progress.is_finite() {
             f64::from(card.progress).clamp(0.0, 1.0)
         } else {
@@ -8046,24 +8285,10 @@ impl Bl2HudDriver {
         } else {
             0.0
         };
-        let smoothstep = |t: f64| -> f64 {
-            let u = t.clamp(0.0, 1.0);
-            u * u * (3.0 - 2.0 * u)
-        };
-        let ease_out_cubic = |t: f64| -> f64 {
-            let u = 1.0 - t.clamp(0.0, 1.0);
-            1.0 - u * u * u
-        };
+        let choreo = boss_intro_choreography(card.progress);
 
-        let bar_slide = if p < 0.12 {
-            ease_out_cubic(p / 0.12)
-        } else if p <= 0.86 {
-            1.0
-        } else {
-            1.0 - smoothstep((p - 0.86) / 0.14)
-        };
-        let bar_h = LETTERBOX_MAX_H * bar_slide;
-        let vig_alpha = 12.0 * fa;
+        let bar_h = letterbox_max_h * f64::from(choreo.bar_slide);
+        let vig_alpha = 12.0 * fa * f64::from(choreo.bg_alpha);
         let lb_key = (
             (bar_h * 2.0).round() as i32,
             (vig_alpha * 2.0).round() as i32,
@@ -8174,25 +8399,11 @@ impl Bl2HudDriver {
         }
 
         // Title + slash banner kinetic slam-in (`114% -> 100%` overshoot + `+10 px` hold drift).
-        let title_enter = ease_out_cubic(p / 0.14);
-        let title_scale = if p < 0.18 {
-            100.0 + 14.0 * (1.0 - ease_out_cubic(p / 0.18))
-        } else {
-            100.0
-        };
-        let title_drift = 10.0 * ((p - 0.14) / 0.72).clamp(0.0, 1.0);
-        let title_exit = if p > 0.86 {
-            160.0 * smoothstep((p - 0.86) / 0.14)
-        } else {
-            0.0
-        };
-        let title_alpha = if p < 0.06 {
-            100.0 * ease_out_cubic(p / 0.06)
-        } else if p <= 0.86 {
-            100.0
-        } else {
-            100.0 * (1.0 - smoothstep((p - 0.86) / 0.14))
-        };
+        let title_enter = f64::from(choreo.title_slide_in);
+        let title_scale = 100.0 + 14.0 * (1.0 - title_enter);
+        let title_drift = 10.0 * f64::from(choreo.title_drift);
+        let title_exit = 160.0 * f64::from(choreo.exit_t);
+        let title_alpha = 100.0 * f64::from(choreo.title_alpha);
         let banner_x = BANNER_ANCHOR_X - 240.0 * (1.0 - title_enter) + title_drift + title_exit;
         for clip in [SLASH, TITLE_GRP] {
             self.set_number(player, &format!("{clip}._x"), banner_x)?;
@@ -8202,27 +8413,19 @@ impl Bl2HudDriver {
             self.set_number(player, &format!("{clip}._alpha"), title_alpha)?;
         }
 
-        // Staggered flavor tagline ribbon (`progress >= 0.301`, `114% -> 100%` punch-in + `+10 px` hold drift).
-        let flavor_vis = p >= FLAVOR_START_PROGRESS && !card.tagline.trim().is_empty();
+        // Staggered flavor tagline ribbon (`progress >= BOSS_INTRO_FLAVOR_START`, `114% -> 100%`
+        // punch-in + `+10 px` hold drift).
+        let flavor_vis = p >= flavor_start_progress && !card.tagline.trim().is_empty();
         if self.last.boss_card_flavor_visible != Some(flavor_vis) {
             self.set_bool(player, &format!("{FLAVOR_GRP}._visible"), flavor_vis)?;
             self.last.boss_card_flavor_visible = Some(flavor_vis);
         }
         if flavor_vis {
-            let f_enter = ease_out_cubic((p - FLAVOR_START_PROGRESS) / 0.14);
+            let f_enter = f64::from(choreo.flavor_slide_in);
             let f_scale = 100.0 + 14.0 * (1.0 - f_enter);
-            let f_drift =
-                10.0 * ((p - FLAVOR_START_PROGRESS) / (0.86 - FLAVOR_START_PROGRESS)).clamp(0.0, 1.0);
-            let f_exit = if p > 0.86 {
-                160.0 * smoothstep((p - 0.86) / 0.14)
-            } else {
-                0.0
-            };
-            let f_alpha = if p > 0.86 {
-                100.0 * (1.0 - smoothstep((p - 0.86) / 0.14))
-            } else {
-                100.0 * f_enter
-            };
+            let f_drift = 10.0 * f64::from(choreo.flavor_drift);
+            let f_exit = 160.0 * f64::from(choreo.exit_t);
+            let f_alpha = 100.0 * f64::from(choreo.flavor_alpha);
             let flavor_x = FLAVOR_ANCHOR_X - 180.0 * (1.0 - f_enter) + f_drift + f_exit;
             self.set_number(player, &format!("{FLAVOR_GRP}._x"), flavor_x)?;
             self.set_number(player, &format!("{FLAVOR_GRP}._y"), FLAVOR_ANCHOR_Y)?;
@@ -8231,6 +8434,89 @@ impl Bl2HudDriver {
             self.set_number(player, &format!("{FLAVOR_GRP}._alpha"), f_alpha)?;
         }
 
+        Ok(())
+    }
+
+    fn bootup_clip_path(&self) -> Option<&'static str> {
+        if self.p1_keys.contains("bootup") {
+            Some("p1.bootup")
+        } else if self.p1_keys.contains("init") {
+            Some("p1.init")
+        } else {
+            None
+        }
+    }
+
+    /// Polls whether an actively playing `p1.init` (or `p1.bootup`) sequence has completed,
+    /// timed out, hit its trailing single-module white fly-in window, or been interrupted by FFYL.
+    /// Called at the top of `sync_state` before `health_bootup_in_flight` is evaluated so the exact
+    /// completion tick immediately restores crosshairs, mission tracker, world discovery, waypoint,
+    /// and all HUD modules with zero stale suppression.
+    fn poll_hud_bootup_completion(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        state: &Bl2HudState,
+    ) -> Result<(), MovieError> {
+        let (Some(clip_path), Some(playing)) = (self.bootup_clip_path(), self.active_bootup_playing) else {
+            return Ok(());
+        };
+        let timed_out = self.active_bootup_elapsed_sec >= playing.module.duration_sec();
+        let current_init_frame = if clip_path == "p1.init"
+            && (self.active_bootup_elapsed_sec >= 0.5 || self.bootup_subclip_scan_due)
+        {
+            self.get_number(player, "p1.init._currentframe")
+                .ok()
+                .filter(|f| f.is_finite() && *f >= 1.0)
+        } else {
+            None
+        };
+        if current_init_frame.is_some_and(|f| f >= 2.0) {
+            self.bootup_saw_frame_gt_1 = true;
+        }
+        let returned_to_none = self.bootup_saw_frame_gt_1
+            && current_init_frame.is_some_and(|f| (f - 1.0).abs() < 0.5);
+        let reached_health_end = playing.module == HudBootupModule::Health
+            && current_init_frame.is_some_and(|f| f >= 367.5);
+        let reached_fly_in = current_init_frame.is_some_and(|f| {
+            playing
+                .module
+                .fly_in_dismiss_frame_range()
+                .is_some_and(|(start, end)| {
+                    f >= f64::from(start) - 0.5 && f <= f64::from(end) + 0.5
+                })
+        });
+        let injured_interrupt = matches!(state.down_phase, DownPhase::Downed | DownPhase::BleedingOut);
+        if timed_out
+            || returned_to_none
+            || reached_health_end
+            || reached_fly_in
+            || injured_interrupt
+        {
+            self.goto_and_stop_label(player, Some(clip_path), "none")?;
+            self.set_bool(player, &format!("{clip_path}._visible"), false)?;
+            self.restore_hud_modules_after_bootup(player, state)?;
+            if reached_fly_in {
+                let flash_clip = match playing.module {
+                    HudBootupModule::Weapon if self.p1_keys.contains("bullets") => Some("p1.bullets.flash"),
+                    HudBootupModule::Grenade if self.p1_keys.contains("grenades") => Some("p1.grenades.flash"),
+                    HudBootupModule::Skills if self.p1_keys.contains("character") => Some("p1.character.flash"),
+                    HudBootupModule::Shield if self.p1_keys.contains("shield") => Some("p1.shield.flash"),
+                    _ => None,
+                };
+                if let Some(flash_path) = flash_clip {
+                    let _ = self.goto_and_play_label(player, Some(flash_path), "go");
+                    self.oneshot_anim_remaining_sec = self.oneshot_anim_remaining_sec.max(0.6);
+                }
+            }
+            self.active_bootup_playing = None;
+            self.active_bootup_elapsed_sec = 0.0;
+            self.bootup_saw_frame_gt_1 = false;
+            self.bootup_auto_dismissed = Some(playing);
+            self.inspected_init_instances.clear();
+            self.bootup_subclip_scan_due = false;
+        } else if clip_path == "p1.init" && self.bootup_subclip_scan_due {
+            self.suppress_p1_init_bracket_subclips(player, playing.module);
+        }
         Ok(())
     }
 
@@ -8251,64 +8537,14 @@ impl Bl2HudDriver {
         // Real `UI_HUD/HUD.swf` places per-module ECHO HUD bootup on `p1.init` (Sprite 926,
         // labels `"health"`, `"weapon"`, `"grenade"`, `"skills"`, `"shield"`, `"objective"`).
         // Also support synthetic `p1.bootup` (`"go"` / `"none"`) when present.
-        let target: Option<(&'static str, &'static str)> = if self.p1_keys.contains("bootup") {
-            Some(("p1.bootup", "go"))
-        } else if self.p1_keys.contains("init") {
-            Some(("p1.init", desired.module.frame_label()))
-        } else {
-            None
-        };
-
-        // Auto-dismiss `p1.init` once its authored playback timer elapses, once the movie's own
-        // trailing `gotoAndStop("none")` returns `_currentframe` to 1, or once a single-module
-        // bootup reaches its trailing raw white fly-in shape window (e.g. `"weapon"` `Shape 892`
-        // `F435..F448` slashing across already-visible `p1.bullets`; **UNVERIFIED** live).
-        if let (Some((clip_path, _)), Some(playing)) = (target, self.active_bootup_playing) {
-            let timed_out = self.active_bootup_elapsed_sec >= playing.module.duration_sec();
-            let current_init_frame = if clip_path == "p1.init"
-                && (self.active_bootup_elapsed_sec >= 0.5 || self.bootup_subclip_scan_due)
-            {
-                self.get_number(player, "p1.init._currentframe")
-                    .ok()
-                    .filter(|f| f.is_finite() && *f >= 1.0)
+        let target: Option<(&'static str, &'static str)> = self.bootup_clip_path().map(|clip| {
+            let label = if clip == "p1.bootup" {
+                "go"
             } else {
-                None
+                desired.module.frame_label()
             };
-            if current_init_frame.is_some_and(|f| f >= 2.0) {
-                self.bootup_saw_frame_gt_1 = true;
-            }
-            let returned_to_none = self.bootup_saw_frame_gt_1
-                && current_init_frame.is_some_and(|f| (f - 1.0).abs() < 0.5);
-            let reached_health_end = playing.module == HudBootupModule::Health
-                && current_init_frame.is_some_and(|f| f >= 367.5);
-            let reached_fly_in = current_init_frame.is_some_and(|f| {
-                playing
-                    .module
-                    .fly_in_dismiss_frame_range()
-                    .is_some_and(|(start, end)| {
-                        f >= f64::from(start) - 0.5 && f <= f64::from(end) + 0.5
-                    })
-            });
-            let injured_interrupt = matches!(state.down_phase, DownPhase::Downed | DownPhase::BleedingOut);
-            if timed_out
-                || returned_to_none
-                || reached_health_end
-                || reached_fly_in
-                || injured_interrupt
-            {
-                self.goto_and_stop_label(player, Some(clip_path), "none")?;
-                self.set_bool(player, &format!("{clip_path}._visible"), false)?;
-                self.restore_hud_modules_after_bootup(player, state)?;
-                self.active_bootup_playing = None;
-                self.active_bootup_elapsed_sec = 0.0;
-                self.bootup_saw_frame_gt_1 = false;
-                self.bootup_auto_dismissed = Some(playing);
-                self.inspected_init_instances.clear();
-                self.bootup_subclip_scan_due = false;
-            } else if clip_path == "p1.init" && self.bootup_subclip_scan_due {
-                self.suppress_p1_init_bracket_subclips(player, playing.module);
-            }
-        }
+            (clip, label)
+        });
 
         if desired.active && self.bootup_auto_dismissed == Some(desired) {
             self.last.hud_bootup = Some(desired);
@@ -8349,11 +8585,31 @@ impl Bl2HudDriver {
                         self.restore_hud_modules_after_bootup(player, state)?;
                     }
                     if desired.module == HudBootupModule::Health {
-                        for clip in ["health", "xpbar", "levelClassMod", "crosshairs"] {
+                        for clip in [
+                            "health",
+                            "shield",
+                            "bullets",
+                            "grenades",
+                            "character",
+                            "xpbar",
+                            "levelClassMod",
+                            "triggeredSkills",
+                            "MissionNotifications",
+                            "crosshairs",
+                        ] {
                             if self.p1_keys.contains(clip) {
                                 self.set_bool(player, &format!("p1.{clip}._visible"), false)?;
-                                if clip == "crosshairs" {
-                                    self.last.crosshairs_visible = Some(false);
+                                match clip {
+                                    "shield" => self.last.shield_visible = Some(false),
+                                    "bullets" => self.last.bullets_visible = Some(false),
+                                    "grenades" => self.last.grenades_visible = Some(false),
+                                    "character" => self.last.character_visible = Some(false),
+                                    "crosshairs" => {
+                                        self.last.crosshairs_visible = Some(false);
+                                        self.set_bool(player, "p1.crosshairs.outer._visible", false)?;
+                                        self.last.crosshairs_outer_visible = Some(false);
+                                    }
+                                    _ => {}
                                 }
                             }
                         }
@@ -8375,11 +8631,12 @@ impl Bl2HudDriver {
                     self.goto_and_play_label(player, Some(clip_path), play_label)?;
                     if clip_path == "p1.init" {
                         if desired.module == HudBootupModule::Health {
-                            // Synchronously seed Frame 2's opening title because Ruffle's
-                            // `advance()` already ran earlier in the frame; Frame 0 immediately
-                            // shows `"BOOT SEQUENCE INITIATED"` while the next tick steps F2's
-                            // `DoAction` without swallowing `PlaySpecialUISound` callbacks
-                            // (**UNVERIFIED** host synchronization).
+                            // Synchronously seed Frame 2's opening title and visibility because
+                            // Ruffle's `advance()` already ran earlier in the frame; Frame 0
+                            // immediately shows `"BOOT SEQUENCE INITIATED"` while the next tick
+                            // steps F2's `DoAction` without swallowing `PlaySpecialUISound`
+                            // callbacks (**UNVERIFIED** host synchronization).
+                            let _ = self.set_bool(player, "p1.init.titleText._visible", true);
                             let _ = self.set_string(
                                 player,
                                 "p1.init.titleText.text.text",
@@ -8480,7 +8737,14 @@ impl Bl2HudDriver {
         player: &mut RuffleMoviePlayer,
         state: &Bl2HudState,
     ) -> Result<(), MovieError> {
-        for clip in ["health", "xpbar", "levelClassMod", "triggeredSkills", "crosshairs"] {
+        for clip in [
+            "health",
+            "xpbar",
+            "levelClassMod",
+            "triggeredSkills",
+            "MissionNotifications",
+            "crosshairs",
+        ] {
             if self.p1_keys.contains(clip) {
                 let vis = if clip == "crosshairs" {
                     state.hud_booted && state.weapon_out
@@ -8490,6 +8754,9 @@ impl Bl2HudDriver {
                 self.set_bool(player, &format!("p1.{clip}._visible"), vis)?;
                 if clip == "crosshairs" {
                     self.last.crosshairs_visible = Some(vis);
+                    let outer_vis = vis && !self.is_hip_crosshair_hidden();
+                    self.set_bool(player, "p1.crosshairs.outer._visible", outer_vis)?;
+                    self.last.crosshairs_outer_visible = Some(outer_vis);
                 }
             }
         }
@@ -8518,7 +8785,9 @@ impl Bl2HudDriver {
             self.last.grenades_visible = Some(gr_vis);
         }
         if self.p1_keys.contains("minimapEcho") {
-            let echo_active = state.echo_caller.as_ref().is_some_and(|e| e.active);
+            let echo_active = state.echo_caller.as_ref().is_some_and(|e| {
+                e.active && !(self.use_screen_space_vog_overlay && is_vog_echo_caller(&e.caller_name))
+            });
             let show_container = state.hud_booted && (state.show_minimap || echo_active);
             let show_inner = state.hud_booted && state.show_minimap;
             self.set_bool(player, "p1.minimapEcho._visible", show_container)?;
@@ -14694,6 +14963,21 @@ mod story_a1_hud_tests {
             a.init_obj(&["p1"], clip);
             a.set_bool(&["p1", clip], "_visible", true);
         }
+        a.init_obj(&["p1", "crosshairs"], "outer");
+        a.set_bool(&["p1", "crosshairs", "outer"], "_visible", true);
+        for m in ["Module1", "Module2", "Module3", "Module4", "Module5", "Module6"] {
+            a.init_obj(&["p1", "MissionNotifications"], m);
+            a.attach_recorder(&["p1", "MissionNotifications", m], "gotoAndPlay", "playFrame");
+            a.attach_recorder(&["p1", "MissionNotifications", m], "gotoAndStop", "stopFrame");
+            a.init_obj(&["p1", "MissionNotifications", m], "inner");
+            a.attach_recorder(
+                &["p1", "MissionNotifications", m, "inner"],
+                "gotoAndStop",
+                "stopFrame",
+            );
+            a.init_obj(&["p1", "MissionNotifications", m, "inner"], "text");
+            a.init_obj(&["p1", "MissionNotifications", m, "inner"], "textbkgd");
+        }
 
         // p1.character recorders
         a.attach_recorder(&["p1", "character"], "gotoAndStop", "stopFrame");
@@ -18161,6 +18445,8 @@ mod w2_killskill_badges_toasts_tests {
             .unwrap();
         let mut driver = Bl2HudDriver::new(handle);
         driver.set_apply_3d_turn(false);
+        // Explicitly opt into legacy procedural stand-in mode to verify backwards compatibility.
+        driver.set_use_screen_space_vog_overlay(false);
 
         let mut state = Bl2HudState::default();
         assert!(driver.tick(&mut player, &state, 1.0 / 24.0).unwrap());
@@ -18320,7 +18606,9 @@ mod w2_killskill_badges_toasts_tests {
         );
         assert!(driver.has_active_transient_animation());
 
-        // Verify `_root.__ow_xp_popups` native `$WillowCompact` TextFields with ZERO background box.
+        // Verify `_root.__ow_xp_popups` fallback (synthetic SWF without native `p1.xp`) renders
+        // live-matched `$WillowBody` `"<N>xp"` (white + crisp black shadow, zero `+`, zero space,
+        // zero background box) following the live `p1.xp` downward-drop trajectory (`y = 384 -> 618`).
         assert_eq!(
             player.get_variable(handle, "__ow_xp_popups._visible").unwrap(),
             AsValue::Bool(true)
@@ -18344,10 +18632,10 @@ mod w2_killskill_badges_toasts_tests {
             AsValue::String(s) => s,
             other => panic!("expected fg.htmlText String, got {other:?}"),
         };
-        assert!(fg_html.contains("$WillowCompact"), "got {fg_html}");
-        assert!(fg_html.contains("#66ECFF"), "got {fg_html}");
-        assert!(fg_html.contains("+150"), "got {fg_html}");
-        assert!(fg_html.contains("XP"), "got {fg_html}");
+        assert!(fg_html.contains("$WillowBody"), "got {fg_html}");
+        assert!(fg_html.contains("#FFFFFF"), "got {fg_html}");
+        assert!(fg_html.contains("150xp"), "got {fg_html}");
+        assert!(!fg_html.contains("+150"), "live BL2 XP omits '+' prefix, got {fg_html}");
         let shadow_html = match player
             .get_variable(handle, "__ow_xp_popups.slot0.shadow.htmlText")
             .unwrap()
@@ -18356,33 +18644,48 @@ mod w2_killskill_badges_toasts_tests {
             other => panic!("expected shadow.htmlText String, got {other:?}"),
         };
         assert!(shadow_html.contains("#000000"), "got {shadow_html}");
-        assert!(shadow_html.contains("+150 XP"), "got {shadow_html}");
+        assert!(shadow_html.contains("150xp"), "got {shadow_html}");
 
-        // Exact rise & fade positions (`y = 636 -> 596`, alpha fades after 0.65).
+        // Live `p1.xp` hold & downward-drop positions (`y = 384` during `t <= 0.50`, drops to
+        // `y = 618` across `0.50..=0.86`, fades smoothly across `0.86..=1.0`).
         let y0 = match player.get_variable(handle, "__ow_xp_popups.slot0._y").unwrap() {
             AsValue::Number(v) => v,
             other => panic!("expected Number for slot0._y, got {other:?}"),
         };
-        assert!((y0 - 636.0).abs() < 0.2, "age=0 must start at y=636, got {y0:?}");
-        let a2 = match player.get_variable(handle, "__ow_xp_popups.slot2._alpha").unwrap() {
+        assert!((y0 - 384.0).abs() < 0.2, "age=0 must hold at y=384, got {y0:?}");
+        let a3 = match player.get_variable(handle, "__ow_xp_popups.slot3._alpha").unwrap() {
             AsValue::Number(v) => v,
-            other => panic!("expected Number for slot2._alpha, got {other:?}"),
+            other => panic!("expected Number for slot3._alpha, got {other:?}"),
         };
-        assert!(a2 > 0.0 && a2 < 80.0, "age=0.85 must fade smoothly, got {a2:?}");
+        assert!(a3 > 0.0 && a3 < 85.0, "age=0.90 must fade smoothly, got {a3:?}");
 
         // Unchanged popup frame diff-skips (0 extra AVM1 calls).
         let calls_before = driver.avm_calls_total();
         assert!(driver.sync_after_advance(&mut player, &state, 0.0).unwrap());
         assert_eq!(driver.avm_calls_total(), calls_before);
 
-        // Single popup aging to 0.99 nears y=596.4 and low alpha.
-        state.xp_popups = vec![(150, 0.99)];
+        // Single popup aging to 0.75 drops mid-way toward XP bar (`y > 460`), and at 0.95 lands
+        // near `y = 618` with low alpha.
+        state.xp_popups = vec![(150, 0.75)];
+        assert!(driver.sync_after_advance(&mut player, &state, 1.0 / 30.0).unwrap());
+        let y_mid = match player.get_variable(handle, "__ow_xp_popups.slot0._y").unwrap() {
+            AsValue::Number(v) => v,
+            other => panic!("expected Number for slot0._y, got {other:?}"),
+        };
+        assert!(
+            y_mid > 450.0 && y_mid < 600.0,
+            "age=0.75 must swoop downward toward XP bar, got {y_mid:?}"
+        );
+        state.xp_popups = vec![(150, 0.95)];
         assert!(driver.sync_after_advance(&mut player, &state, 1.0 / 30.0).unwrap());
         let y_end = match player.get_variable(handle, "__ow_xp_popups.slot0._y").unwrap() {
             AsValue::Number(v) => v,
             other => panic!("expected Number for slot0._y, got {other:?}"),
         };
-        assert!((y_end - 596.4).abs() < 0.5, "age=0.99 must rise near y=596, got {y_end:?}");
+        assert!(
+            (y_end - 618.0).abs() < 0.5,
+            "age=0.95 must arrive at XP bar y=618, got {y_end:?}"
+        );
         assert_eq!(
             player.get_variable(handle, "__ow_xp_popups.slot1._visible").unwrap(),
             AsValue::Bool(false)
@@ -18390,11 +18693,728 @@ mod w2_killskill_badges_toasts_tests {
 
         // Clearing popups hides `_root.__ow_xp_popups` cleanly.
         state.xp_popups.clear();
-        assert!(driver.sync_after_advance(&mut player, &state, 0.6).unwrap());
+        assert!(driver.sync_after_advance(&mut player, &state, 1.0).unwrap());
         assert_eq!(
             player.get_variable(handle, "__ow_xp_popups._visible").unwrap(),
             AsValue::Bool(false)
         );
         assert!(!driver.has_active_transient_animation());
+    }
+
+    #[test]
+    fn p5_11_native_p1_xp_callout_formats_lowercase_xp_and_triggers_zero_churn() {
+        assert_eq!(format_xp_gain_text(250), "250xp");
+        assert_eq!(format_xp_gain_text(1), "1xp");
+
+        // Build synthetic SWF with native `p1.xp.xp.xp` + `p1.xpbar.flash` + `p1.crosshairs.outer`.
+        let mut swf_base = build_w7_2_synthetic_hud_swf();
+        // Inject `p1.xp` + `p1.crosshairs.outer` cleanly via a dedicated synthetic SWF.
+        let _ = &mut swf_base;
+        let swf = {
+            const OP_END: u8 = 0x00;
+            const OP_GET_VAR: u8 = 0x1C;
+            const OP_RETURN: u8 = 0x3E;
+            const OP_INIT_OBJECT: u8 = 0x43;
+            const OP_GET_MEMBER: u8 = 0x4E;
+            const OP_SET_MEMBER: u8 = 0x4F;
+            const OP_CALL_METHOD: u8 = 0x52;
+            const OP_PUSH: u8 = 0x96;
+            const OP_DEFINE_FUNCTION: u8 = 0x9B;
+
+            struct A(Vec<u8>);
+            impl A {
+                fn op(&mut self, c: u8) {
+                    self.0.push(c);
+                }
+                fn push_str(&mut self, s: &str) {
+                    let mut p = Vec::with_capacity(s.len() + 2);
+                    p.push(0);
+                    p.extend_from_slice(s.as_bytes());
+                    p.push(0);
+                    self.0.push(OP_PUSH);
+                    self.0.extend_from_slice(&(p.len() as u16).to_le_bytes());
+                    self.0.extend_from_slice(&p);
+                }
+                fn push_i32(&mut self, v: i32) {
+                    let mut p = [0u8; 5];
+                    p[0] = 7;
+                    p[1..5].copy_from_slice(&v.to_le_bytes());
+                    self.0.push(OP_PUSH);
+                    self.0.extend_from_slice(&5u16.to_le_bytes());
+                    self.0.extend_from_slice(&p);
+                }
+                fn create_mc(&mut self, parent: &[&str], name: &str, depth: i32) {
+                    self.push_i32(depth);
+                    self.push_str(name);
+                    self.push_i32(2);
+                    self.push_str("_root");
+                    self.op(OP_GET_VAR);
+                    for seg in parent {
+                        self.push_str(seg);
+                        self.op(OP_GET_MEMBER);
+                    }
+                    self.push_str("createEmptyMovieClip");
+                    self.op(OP_CALL_METHOD);
+                    self.op(0x17);
+                }
+                fn init_obj(&mut self, parent: &[&str], name: &str) {
+                    self.push_str("_root");
+                    self.op(OP_GET_VAR);
+                    for seg in parent {
+                        self.push_str(seg);
+                        self.op(OP_GET_MEMBER);
+                    }
+                    self.push_str(name);
+                    self.push_i32(0);
+                    self.op(OP_INIT_OBJECT);
+                    self.op(OP_SET_MEMBER);
+                }
+                fn attach_recorder(&mut self, path: &[&str], method: &str, field: &str) {
+                    let mut b = A(Vec::new());
+                    b.push_str("this");
+                    b.op(OP_GET_VAR);
+                    b.push_str(field);
+                    b.push_str("arg");
+                    b.op(OP_GET_VAR);
+                    b.op(OP_SET_MEMBER);
+                    b.op(OP_RETURN);
+
+                    self.push_str("_root");
+                    self.op(OP_GET_VAR);
+                    for seg in path {
+                        self.push_str(seg);
+                        self.op(OP_GET_MEMBER);
+                    }
+                    self.push_str(method);
+                    let mut p = Vec::new();
+                    p.push(0);
+                    p.extend_from_slice(&1u16.to_le_bytes());
+                    p.extend_from_slice(b"arg\0");
+                    p.extend_from_slice(&(b.0.len() as u16).to_le_bytes());
+                    self.0.push(OP_DEFINE_FUNCTION);
+                    self.0.extend_from_slice(&(p.len() as u16).to_le_bytes());
+                    self.0.extend_from_slice(&p);
+                    self.0.extend_from_slice(&b.0);
+                    self.op(OP_SET_MEMBER);
+                }
+            }
+
+            let mut a = A(Vec::new());
+            a.create_mc(&[], "p1", 1);
+            for clip in [
+                "health",
+                "shield",
+                "bullets",
+                "levelClassMod",
+                "triggeredSkills",
+                "character",
+                "grenades",
+                "MissionNotifications",
+            ] {
+                a.init_obj(&["p1"], clip);
+            }
+            a.init_obj(&["p1"], "crosshairs");
+            a.init_obj(&["p1", "crosshairs"], "outer");
+            a.init_obj(&["p1", "crosshairs", "outer"], "weapon");
+            a.attach_recorder(&["p1", "crosshairs", "outer"], "gotoAndStop", "stopFrame");
+            a.attach_recorder(&["p1", "crosshairs", "outer", "weapon"], "gotoAndStop", "stopFrame");
+
+            a.init_obj(&["p1"], "xp");
+            a.attach_recorder(&["p1", "xp"], "gotoAndPlay", "playFrame");
+            a.attach_recorder(&["p1", "xp"], "gotoAndStop", "stopFrame");
+            a.init_obj(&["p1", "xp"], "xp");
+            a.init_obj(&["p1", "xp", "xp"], "xp");
+
+            a.init_obj(&["p1"], "xpbar");
+            a.attach_recorder(&["p1", "xpbar"], "gotoAndStop", "stopFrame");
+            a.init_obj(&["p1", "xpbar"], "flash");
+            a.attach_recorder(&["p1", "xpbar", "flash"], "gotoAndPlay", "playFrame");
+
+            a.op(OP_END);
+
+            let mut tags = Vec::new();
+            tags.extend_from_slice(&((9u16 << 6) | 3).to_le_bytes());
+            tags.extend_from_slice(&[0u8, 0, 0]);
+            tags.extend_from_slice(&((12u16 << 6) | 0x3F).to_le_bytes());
+            tags.extend_from_slice(&(a.0.len() as u32).to_le_bytes());
+            tags.extend_from_slice(&a.0);
+            tags.extend_from_slice(&(1u16 << 6).to_le_bytes());
+            tags.extend_from_slice(&0u16.to_le_bytes());
+
+            let mut body = Vec::new();
+            body.push(0x00);
+            body.extend_from_slice(&(24u16 << 8).to_le_bytes());
+            body.extend_from_slice(&1u16.to_le_bytes());
+            body.extend_from_slice(&tags);
+
+            let total_len = (8 + body.len()) as u32;
+            let mut out = Vec::with_capacity(total_len as usize);
+            out.extend_from_slice(b"FWS");
+            out.push(8);
+            out.extend_from_slice(&total_len.to_le_bytes());
+            out.extend_from_slice(&body);
+            out
+        };
+
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&ow_ui::movie::MovieDescriptor::new(
+                "UI_HUD/HUD_p5_11_xp_crosshair.swf",
+                swf,
+            ))
+            .unwrap();
+        let mut driver = Bl2HudDriver::new(handle);
+        driver.set_apply_3d_turn(false);
+
+        let mut state = Bl2HudState::default();
+        state.xp_fraction = 0.20;
+        assert!(driver.tick(&mut player, &state, 1.0 / 24.0).unwrap());
+        assert_eq!(
+            player.get_variable(handle, "p1.xp.stopFrame").unwrap(),
+            AsValue::String("stop".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.xp.xp._visible").unwrap(),
+            AsValue::Bool(false)
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.crosshairs._visible").unwrap(),
+            AsValue::Bool(true)
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.crosshairs.outer._visible")
+                .unwrap(),
+            AsValue::Bool(true)
+        );
+
+        // 1. Trigger a 250 XP gain: native `p1.xp` plays `"go"` with live-matched `"250xp"`
+        //    in `$WillowBody` size 21 `#FFFFFF`, and NEVER allocates `_root.__ow_xp_popups`.
+        state.xp_fraction = 0.35;
+        state.xp_popups = vec![(250, 0.0)];
+        assert!(driver.sync_after_advance(&mut player, &state, 1.0 / 24.0).unwrap());
+        assert_eq!(
+            player.get_variable(handle, "__ow_xp_popups._visible").unwrap(),
+            AsValue::Undefined,
+            "native p1.xp must be used instead of allocating _root.__ow_xp_popups"
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.xp.playFrame").unwrap(),
+            AsValue::String("go".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.xp.xp._visible").unwrap(),
+            AsValue::Bool(true)
+        );
+        let html = match player
+            .get_variable(handle, "p1.xp.xp.xp.htmlText")
+            .unwrap()
+        {
+            AsValue::String(s) => s,
+            other => panic!("expected String for p1.xp.xp.xp.htmlText, got {other:?}"),
+        };
+        assert!(
+            html.contains("$WillowBody")
+                && html.contains("size=\"21\"")
+                && html.contains("#FFFFFF")
+                && html.contains("250xp")
+                && !html.contains("+250"),
+            "native p1.xp htmlText must match live BL2 '250xp', got {html:?}"
+        );
+        assert!(driver.has_active_transient_animation());
+
+        // Aging the same popup emits ZERO extra AVM1 calls while `p1.xp` animates natively!
+        let calls_after_trigger = driver.avm_calls_total();
+        state.xp_popups = vec![(250, 0.45)];
+        assert!(driver.sync_after_advance(&mut player, &state, 0.5).unwrap());
+        assert_eq!(
+            driver.avm_calls_total(),
+            calls_after_trigger,
+            "aging active native p1.xp popup must emit 0 AVM1 calls"
+        );
+
+        // 2. Crosshair ADS & sprint visibility (`ORACLE-LIVE-1` `weapon_ads_rig.json`):
+        //    `p1.crosshairs._visible` stays `true`, `p1.crosshairs.outer._visible` toggles false at
+        //    ADS (`ads_blend >= 0.85`), scoped ADS, or sprint, and restores cleanly on hipfire!
+        driver.set_ads_crosshair_state(0.50, false, false);
+        assert!(driver.sync_after_advance(&mut player, &state, 1.0 / 30.0).unwrap());
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.crosshairs.outer._visible")
+                .unwrap(),
+            AsValue::Bool(true),
+            "partial ADS (< 0.85) keeps outer crosshair visible"
+        );
+
+        driver.set_ads_crosshair_state(0.85, false, false);
+        assert!(driver.sync_after_advance(&mut player, &state, 1.0 / 30.0).unwrap());
+        assert_eq!(
+            player.get_variable(handle, "p1.crosshairs._visible").unwrap(),
+            AsValue::Bool(true),
+            "live BL2 keeps p1.crosshairs._visible == true during ADS"
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.crosshairs.outer._visible")
+                .unwrap(),
+            AsValue::Bool(false),
+            "full ADS (>= 0.85) must hide p1.crosshairs.outer._visible"
+        );
+
+        let calls_ads_idle = driver.avm_calls_total();
+        assert!(driver.sync_after_advance(&mut player, &state, 0.0).unwrap());
+        assert_eq!(driver.avm_calls_total(), calls_ads_idle);
+
+        // Scoped ADS & sprint both hide `outer`, hipfire restores it cleanly.
+        driver.set_ads_crosshair_state(0.0, true, false);
+        assert!(driver.sync_after_advance(&mut player, &state, 1.0 / 30.0).unwrap());
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.crosshairs.outer._visible")
+                .unwrap(),
+            AsValue::Bool(false)
+        );
+        driver.set_ads_crosshair_state(0.0, false, true);
+        assert!(driver.sync_after_advance(&mut player, &state, 1.0 / 30.0).unwrap());
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.crosshairs.outer._visible")
+                .unwrap(),
+            AsValue::Bool(false)
+        );
+        driver.set_ads_crosshair_state(0.0, false, false);
+        assert!(driver.sync_after_advance(&mut player, &state, 1.0 / 30.0).unwrap());
+        assert_eq!(
+            player.get_variable(handle, "p1.crosshairs._visible").unwrap(),
+            AsValue::Bool(true)
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.crosshairs.outer._visible")
+                .unwrap(),
+            AsValue::Bool(true)
+        );
+    }
+
+    #[test]
+    fn p5_11_vog_callers_keep_minimap_echo_idle_by_default_and_preserve_non_vog_portraits() {
+        assert!(is_vog_echo_caller("Angel"));
+        assert!(is_vog_echo_caller("  ANGEL "));
+        assert!(is_vog_echo_caller("Lilith"));
+        assert!(!is_vog_echo_caller("Claptrap"));
+        assert!(!is_vog_echo_caller("Sir Hammerlock"));
+        assert!(!is_vog_echo_caller("Handsome Jack"));
+        assert!(!is_vog_echo_caller("Marcus"));
+        assert!(!is_vog_echo_caller("Roland"));
+
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&ow_ui::movie::MovieDescriptor::new(
+                "UI_HUD/HUD_p5_11_vog.swf",
+                build_w7_2_synthetic_hud_swf(),
+            ))
+            .unwrap();
+        let mut driver = Bl2HudDriver::new(handle);
+        driver.set_apply_3d_turn(false);
+        assert!(
+            driver.use_screen_space_vog_overlay(),
+            "screen-space Part_VoG_Echo suppression must default to true"
+        );
+
+        let mut state = Bl2HudState::default();
+        assert!(driver.tick(&mut player, &state, 1.0 / 24.0).unwrap());
+        let calls_idle = driver.avm_calls_total();
+
+        // 1. Angel or Lilith speaking under default `use_screen_space_vog_overlay == true`:
+        //    - `p1.minimapEcho.echo` stays completely idle (never plays `"go"`, empty name).
+        //    - `__ow_angel_holo` is NEVER allocated or drawn.
+        //    - 0 AVM1 calls emitted!
+        for vog_name in ["Angel", "ANGEL", "Lilith"] {
+            state.echo_caller = Some(EchoCallerHudState {
+                caller_name: vog_name.to_string(),
+                portrait_url: None,
+                static_interference: false,
+                active: true,
+            });
+            assert!(driver.sync_after_advance(&mut player, &state, 1.0 / 24.0).unwrap());
+            assert_eq!(
+                player
+                    .get_variable(handle, "p1.minimapEcho.echo.__ow_angel_holo._visible")
+                    .unwrap(),
+                AsValue::Undefined,
+                "{vog_name}: procedural __ow_angel_holo must never be created under VoG overlay"
+            );
+            assert_eq!(
+                player
+                    .get_variable(handle, "p1.minimapEcho.echo.playFrame")
+                    .unwrap(),
+                AsValue::Undefined,
+                "{vog_name}: p1.minimapEcho.echo must remain idle on Frame 1"
+            );
+            assert_eq!(
+                driver.avm_calls_total(),
+                calls_idle,
+                "{vog_name}: VoG suppression must emit 0 AVM1 churn"
+            );
+        }
+
+        // 2. Non-VoG caller (`Claptrap`) opens `p1.minimapEcho.echo` with authentic Scaleform portrait.
+        state.echo_caller = Some(EchoCallerHudState {
+            caller_name: "Claptrap".to_string(),
+            portrait_url: None,
+            static_interference: false,
+            active: true,
+        });
+        assert!(driver.sync_after_advance(&mut player, &state, 1.0 / 24.0).unwrap());
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.minimapEcho.echo.playFrame")
+                .unwrap(),
+            AsValue::String("go".to_string())
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.minimapEcho.echo.__ow_angel_holo._visible")
+                .unwrap(),
+            AsValue::Undefined
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.minimapEcho.echo.avatar._visible")
+                .unwrap(),
+            AsValue::Bool(true)
+        );
+
+        // 3. Switching from Claptrap directly to Angel cleanly closes `p1.minimapEcho.echo` (`"out"`).
+        state.echo_caller = Some(EchoCallerHudState {
+            caller_name: "Angel".to_string(),
+            portrait_url: None,
+            static_interference: false,
+            active: true,
+        });
+        assert!(driver.sync_after_advance(&mut player, &state, 1.0 / 24.0).unwrap());
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.minimapEcho.echo.playFrame")
+                .unwrap(),
+            AsValue::String("out".to_string())
+        );
+        assert!(driver.is_echo_closing());
+        assert!(driver.sync_after_advance(&mut player, &state, 0.30).unwrap());
+        assert!(!driver.is_echo_closing());
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.minimapEcho.echo._visible")
+                .unwrap(),
+            AsValue::Bool(false)
+        );
+    }
+
+    #[test]
+    fn p5_11_health_bootup_completion_tick_restores_crosshair_and_mission_without_stall() {
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&ow_ui::movie::MovieDescriptor::new(
+                "UI_HUD/HUD_p5_11_bootup_complete.swf",
+                super::build_synthetic_hud_swf_for_bootup_test(),
+            ))
+            .unwrap();
+        let mut driver = Bl2HudDriver::new(handle);
+        driver.set_apply_3d_turn(false);
+
+        let mut state = Bl2HudState::default().with_hud_booted(false);
+        state.weapon_out = true;
+        state.show_minimap = true;
+        state.mission_tracker = Some(MissionTrackerState::new(
+            "Synth Mission",
+            vec![MissionTrackerLine::new("Reach checkpoint", false, false)],
+        ));
+        assert!(driver.tick(&mut player, &state, 1.0 / 24.0).unwrap());
+
+        // Start Health bootup on ECHO handover: all HUD bars, mission tracker, and crosshair hidden.
+        state.hud_booted = true;
+        state.hud_bootup = Some(HudBootupHudState::for_module(HudBootupModule::Health, 1));
+        assert!(driver.sync_after_advance(&mut player, &state, 1.0 / 24.0).unwrap());
+        assert!(driver.is_health_bootup_playing());
+        for clip in [
+            "p1.health._visible",
+            "p1.shield._visible",
+            "p1.bullets._visible",
+            "p1.grenades._visible",
+            "p1.xpbar._visible",
+            "p1.crosshairs._visible",
+            "p1.crosshairs.outer._visible",
+            "p1.MissionNotifications._visible",
+        ] {
+            assert_eq!(
+                player.get_variable(handle, clip).unwrap(),
+                AsValue::Bool(false),
+                "{clip} must stay hidden while Health bootup starts"
+            );
+        }
+
+        // Complete Health bootup on a single completion tick (`>= 16.0 s`): on THAT VERY SAME TICK,
+        // `p1.init` dismisses and `crosshairs`, `crosshairs.outer`, `MissionNotifications` (with
+        // populated `Module1`), and every equipped bar restore with zero hidden crosshair!
+        assert!(driver.sync_after_advance(&mut player, &state, 16.2).unwrap());
+        assert!(!driver.is_health_bootup_playing());
+        assert_eq!(
+            player.get_variable(handle, "p1.init._visible").unwrap(),
+            AsValue::Bool(false)
+        );
+        for clip in [
+            "p1.health._visible",
+            "p1.shield._visible",
+            "p1.bullets._visible",
+            "p1.grenades._visible",
+            "p1.xpbar._visible",
+            "p1.crosshairs._visible",
+            "p1.crosshairs.outer._visible",
+            "p1.MissionNotifications._visible",
+        ] {
+            assert_eq!(
+                player.get_variable(handle, clip).unwrap(),
+                AsValue::Bool(true),
+                "{clip} must be visible immediately on the Health bootup completion tick"
+            );
+        }
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.MissionNotifications.Module1.stopFrame")
+                .unwrap(),
+            AsValue::String("NoMovement".to_string()),
+            "MissionNotifications Module1 must populate on the exact bootup completion tick"
+        );
+
+        // Crosshair ADS / sprint parity (`ORACLE-LIVE-1` `weapon_ads_rig.json`):
+        // `p1.crosshairs._visible` stays `true` while `p1.crosshairs.outer._visible` hides cleanly
+        // on full ADS (`>= 0.85`), scoped zoom, or sprint, and restores cleanly on hipfire.
+        driver.set_ads_crosshair_state(0.95, false, false);
+        assert!(driver.sync_after_advance(&mut player, &state, 1.0 / 24.0).unwrap());
+        assert_eq!(
+            player.get_variable(handle, "p1.crosshairs._visible").unwrap(),
+            AsValue::Bool(true)
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.crosshairs.outer._visible")
+                .unwrap(),
+            AsValue::Bool(false)
+        );
+
+        driver.set_ads_crosshair_state(0.0, false, true);
+        assert!(driver.sync_after_advance(&mut player, &state, 1.0 / 24.0).unwrap());
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.crosshairs.outer._visible")
+                .unwrap(),
+            AsValue::Bool(false)
+        );
+
+        driver.set_ads_crosshair_state(0.0, false, false);
+        assert!(driver.sync_after_advance(&mut player, &state, 1.0 / 24.0).unwrap());
+        assert_eq!(
+            player.get_variable(handle, "p1.crosshairs._visible").unwrap(),
+            AsValue::Bool(true)
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.crosshairs.outer._visible")
+                .unwrap(),
+            AsValue::Bool(true)
+        );
+
+        let idle_calls = driver.avm_calls_total();
+        driver.sync_state(&mut player, &state).unwrap();
+        assert_eq!(
+            driver.avm_calls_total(),
+            idle_calls,
+            "idle tick after bootup + hipfire restore must emit zero AVM calls"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires locally converted local/ui/run/UI_HUD/HUD.swf"]
+    fn p5_11_real_bl2_hud_xp_bootup_vog_and_crosshair_in_ruffle() {
+        let run_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .map(|r| r.join("local").join("ui").join("run"))
+            .expect("workspace root");
+        let swf_path = run_dir.join("UI_HUD").join("HUD.swf");
+        let swf = std::fs::read(&swf_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", swf_path.display()));
+
+        let mut player = RuffleMoviePlayer::new_headless();
+        let mut virtual_assets = std::collections::BTreeMap::new();
+        for rel in [
+            "SharedWillowComponents/SharedWillowComponents.swf",
+            "SharedComponents/ConsoleComponents.swf",
+            "gfxfontlib.swf",
+            "UI_HUD/gfxfontlib.swf",
+            "UI_HUD_AAIcons/AA-Siren.swf",
+        ] {
+            let full = run_dir.join(rel);
+            if full.is_file() {
+                virtual_assets.insert(rel.to_string(), std::fs::read(&full).unwrap());
+            }
+        }
+        player.register_virtual_assets(virtual_assets).unwrap();
+        let handle = player
+            .load(&ow_ui::movie::MovieDescriptor::new("UI_HUD/HUD.swf", swf))
+            .unwrap();
+        let mut driver = Bl2HudDriver::new(handle);
+        driver.set_apply_3d_turn(false);
+
+        let mut state = Bl2HudState::default().with_hud_booted(false);
+        state.weapon_out = true;
+        state.show_minimap = true;
+        state.mission_tracker = Some(MissionTrackerState::new(
+            "Synth Mission",
+            vec![MissionTrackerLine::new("Reach checkpoint", false, false)],
+        ));
+
+        // Boot real HUD SWF (`HUD_PREWARM_FRAMES` ticks so `16_9` places `p1`).
+        for _ in 0..HUD_PREWARM_FRAMES {
+            if driver.tick(&mut player, &state, 1.0 / 24.0).unwrap() {
+                break;
+            }
+        }
+        assert!(driver.is_booted(), "real UI_HUD/HUD.swf must boot cleanly");
+        assert_eq!(
+            player.get_variable(handle, "p1.xp.xp._visible").unwrap(),
+            AsValue::Bool(false),
+            "p1.xp.xp must start hidden at boot"
+        );
+
+        // 1. Real `p1.init` `"health"` bootup on ECHO handover: plays smoothly across frames and
+        //    restores crosshair + mission tracker cleanly upon reaching F368 `"none"`.
+        state.hud_booted = true;
+        state.hud_bootup = Some(HudBootupHudState::for_module(HudBootupModule::Health, 1));
+        assert!(driver.tick(&mut player, &state, 1.0 / 24.0).unwrap());
+        assert!(driver.is_health_bootup_playing());
+        let mut max_init_frame = 0.0_f64;
+        for _ in 0..420 {
+            let _ = driver.tick(&mut player, &state, 1.0 / 24.0).unwrap();
+            if let Ok(AsValue::Number(f)) = player.get_variable(handle, "p1.init._currentframe") {
+                if f > max_init_frame {
+                    max_init_frame = f;
+                }
+            }
+            if !driver.is_health_bootup_playing() {
+                break;
+            }
+        }
+        assert!(
+            max_init_frame >= 100.0,
+            "p1.init health bootup must advance through real subclips (max frame={max_init_frame:?})"
+        );
+        assert!(
+            !driver.is_health_bootup_playing(),
+            "p1.init health bootup must complete cleanly"
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.crosshairs._visible").unwrap(),
+            AsValue::Bool(true)
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.crosshairs.outer._visible")
+                .unwrap(),
+            AsValue::Bool(true)
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.MissionNotifications._visible")
+                .unwrap(),
+            AsValue::Bool(true)
+        );
+
+        // 2. Native `p1.xp` trigger: `"250xp"` text, visible mid-flight, downward drop (`_y` grows),
+        //    and returns cleanly to idle `"stop"` after F38.
+        state.hud_bootup = None;
+        state.xp_popups = vec![(250, 0.0)];
+        assert!(driver.tick(&mut player, &state, 1.0 / 24.0).unwrap());
+        let mut saw_xp_visible = false;
+        let mut min_y = f64::INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        let mut saw_xp_text = String::new();
+        for step in 1..=50 {
+            if step == 38 {
+                state.xp_popups.clear();
+            }
+            let _ = driver.tick(&mut player, &state, 1.0 / 24.0).unwrap();
+            if let Ok(AsValue::Bool(true)) = player.get_variable(handle, "p1.xp.xp._visible") {
+                saw_xp_visible = true;
+                if let Ok(AsValue::Number(y)) = player.get_variable(handle, "p1.xp.xp._y") {
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+                if saw_xp_text.is_empty()
+                    && let Ok(AsValue::String(t)) = player.get_variable(handle, "p1.xp.xp.xp.text")
+                {
+                    saw_xp_text = t;
+                }
+            }
+        }
+        assert!(saw_xp_visible, "real p1.xp.xp must become visible during playback");
+        assert_eq!(
+            saw_xp_text.trim(),
+            "250xp",
+            "real p1.xp.xp.xp.text must match live lowercase '250xp'"
+        );
+        assert!(
+            max_y > min_y + 100.0,
+            "real p1.xp.xp._y must drop downward toward XP bar (min_y={min_y:?}, max_y={max_y:?})"
+        );
+
+        // 3. Angel VoG suppression: default keeps `p1.minimapEcho.echo` idle on frame 1 with zero
+        //    `__ow_angel_holo`; non-VoG caller opens `p1.minimapEcho.echo` normally.
+        state.echo_caller = Some(EchoCallerHudState {
+            caller_name: "Angel".to_string(),
+            portrait_url: None,
+            static_interference: false,
+            active: true,
+        });
+        assert!(driver.tick(&mut player, &state, 1.0 / 24.0).unwrap());
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.minimapEcho.echo._currentframe")
+                .unwrap(),
+            AsValue::Number(1.0)
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.minimapEcho.echo._visible")
+                .unwrap(),
+            AsValue::Bool(false)
+        );
+        assert_eq!(
+            player.get_variable(handle, "__ow_angel_holo._visible").unwrap(),
+            AsValue::Undefined
+        );
+
+        // 4. Crosshair ADS hide + hipfire restore on real SWF.
+        state.echo_caller = None;
+        driver.set_ads_crosshair_state(0.95, false, false);
+        assert!(driver.tick(&mut player, &state, 1.0 / 24.0).unwrap());
+        assert_eq!(
+            player.get_variable(handle, "p1.crosshairs._visible").unwrap(),
+            AsValue::Bool(true)
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.crosshairs.outer._visible")
+                .unwrap(),
+            AsValue::Bool(false)
+        );
+        driver.set_ads_crosshair_state(0.0, false, false);
+        assert!(driver.tick(&mut player, &state, 1.0 / 24.0).unwrap());
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.crosshairs.outer._visible")
+                .unwrap(),
+            AsValue::Bool(true)
+        );
     }
 }
