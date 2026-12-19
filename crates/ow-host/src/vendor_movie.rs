@@ -59,6 +59,14 @@ use crate::inventory_movie::status_tabs::point_in_rect;
 use crate::ui::{ClipBounds, Menu3dTilt, RuffleMoviePlayer};
 use crate::vendors::{VendorOverlayView, VendorRowView, VendorTab};
 
+pub use crate::vendors::{
+    VENDOR_COMPARE_BETTER_HEX, VENDOR_COMPARE_EQUAL_HEX, VENDOR_COMPARE_WORSE_HEX,
+    VENDOR_INSPECT_PITCH_MAX_DEG, VENDOR_INSPECT_PITCH_MIN_DEG, VENDOR_INSPECT_ZOOM_DEFAULT,
+    VENDOR_INSPECT_ZOOM_MAX, VENDOR_INSPECT_ZOOM_MIN, VendorCompareCardStatRow,
+    VendorCompareSnapshot, VendorCompareStatDelta, VendorEscapeAction, VendorInspectTarget,
+    VendorSellEntry, VendorSellSource, VendorSellTrashOutcome, VendorSortMode, VendorStatDeltaKind,
+};
+
 /// Clean-room type alias for [`VendorOverlayView`] consumed by [`Bl2VendorMovieDriver`].
 pub type VendorView = VendorOverlayView;
 
@@ -112,6 +120,10 @@ const VENDOR_ICON_FILL: f64 = 0.72;
 /// Horizontal shift applied to `owTPI.main.mainCard._x` so the Item Card sits cleanly left of
 /// `storagePanel` with a ~15 px gap and zero overlap (`UNVERIFIED` host layout calibration).
 const VENDOR_CARD_SHIFT_X: f64 = -170.0;
+
+/// Horizontal offset applied to `owTPI.main.compareCard._x` relative to `mainCard._x` so the
+/// equipped Compare Card sits cleanly side-by-side without overlapping `mainCard` (`UNVERIFIED`).
+const VENDOR_COMPARE_CARD_OFFSET_X: f64 = -335.0;
 
 /// Maximum Credits value pushed into `vendingMachine.credits` (`digit1..digit8`; `UNVERIFIED`).
 pub const MAX_VENDOR_DISPLAY_CREDITS: u32 = 99_999_999;
@@ -922,6 +934,48 @@ impl VendorCompareArrow {
             VendorCompareArrow::None | VendorCompareArrow::Equal => "blank",
         }
     }
+
+    /// Returns the symmetric arrow shown on the paired equipped `compareCard` (`Better <-> Worse`).
+    pub const fn inverted(self) -> Self {
+        match self {
+            VendorCompareArrow::Better => VendorCompareArrow::Worse,
+            VendorCompareArrow::Worse => VendorCompareArrow::Better,
+            VendorCompareArrow::Equal => VendorCompareArrow::Equal,
+            VendorCompareArrow::None => VendorCompareArrow::None,
+        }
+    }
+
+    /// Display tint hex (`VENDOR_COMPARE_BETTER_HEX` green, `VENDOR_COMPARE_WORSE_HEX` red,
+    /// `VENDOR_COMPARE_EQUAL_HEX` neutral; `UNVERIFIED`).
+    pub const fn color_hex(self) -> u32 {
+        match self {
+            VendorCompareArrow::Better => VENDOR_COMPARE_BETTER_HEX,
+            VendorCompareArrow::Worse => VENDOR_COMPARE_WORSE_HEX,
+            VendorCompareArrow::None | VendorCompareArrow::Equal => VENDOR_COMPARE_EQUAL_HEX,
+        }
+    }
+}
+
+impl From<VendorStatDeltaKind> for VendorCompareArrow {
+    fn from(kind: VendorStatDeltaKind) -> Self {
+        match kind {
+            VendorStatDeltaKind::None => VendorCompareArrow::None,
+            VendorStatDeltaKind::Better => VendorCompareArrow::Better,
+            VendorStatDeltaKind::Worse => VendorCompareArrow::Worse,
+            VendorStatDeltaKind::Equal => VendorCompareArrow::Equal,
+        }
+    }
+}
+
+impl From<VendorCompareArrow> for VendorStatDeltaKind {
+    fn from(arrow: VendorCompareArrow) -> Self {
+        match arrow {
+            VendorCompareArrow::None => VendorStatDeltaKind::None,
+            VendorCompareArrow::Better => VendorStatDeltaKind::Better,
+            VendorCompareArrow::Worse => VendorStatDeltaKind::Worse,
+            VendorCompareArrow::Equal => VendorStatDeltaKind::Equal,
+        }
+    }
 }
 
 /// One structured stat row on the native BL2 `ItemCard` (`Damage`, `Accuracy`, `Fire Rate`,
@@ -1078,6 +1132,254 @@ pub struct VendorHealthShieldSnapshot {
     pub shield_max: f32,
 }
 
+/// Side-by-side equipped item card & stat-delta payload rendered on `{tpi}.compareCard` when
+/// `[E]` Compare Mode is active (`UNVERIFIED` host layout).
+#[derive(Debug, Clone, PartialEq)]
+pub struct VendorCompareCardData {
+    pub equipped_slot_index: usize,
+    pub equipped_slot_label: String,
+    pub equipped_row: VendorRowView,
+    pub equipped_detail: VendorCardDetail,
+    pub stat_deltas: Vec<VendorCompareStatDelta>,
+    pub cyclable_slot_count: usize,
+}
+
+impl VendorCompareCardData {
+    /// Converts a [`VendorCompareSnapshot`] from [`crate::vendors::VendorsState::compare_snapshot`]
+    /// into a ready-to-render [`VendorCompareCardData`] for `{tpi}.compareCard` (`UNVERIFIED`).
+    pub fn from_snapshot(snapshot: &VendorCompareSnapshot) -> Self {
+        let equipped_row = VendorRowView {
+            title: snapshot.equipped_title.clone(),
+            subtitle: snapshot.equipped_subtitle.clone(),
+            rarity_name: snapshot.equipped_rarity_name.clone(),
+            rarity_color: snapshot.equipped_rarity_color,
+            price: snapshot.equipped_value.max(0),
+            currency_symbol: "$".to_string(),
+            featured: false,
+            sold_out: false,
+            affordable: true,
+        };
+        let stats: Vec<VendorCardStat> = snapshot
+            .equipped_stats
+            .iter()
+            .map(|row| {
+                let arrow = snapshot
+                    .stat_deltas
+                    .iter()
+                    .find(|d| d.label.eq_ignore_ascii_case(&row.label))
+                    .map(|d| VendorCompareArrow::from(d.delta_kind).inverted())
+                    .unwrap_or(VendorCompareArrow::None);
+                let mut st = VendorCardStat::new(row.label.clone(), row.display.clone(), row.icon.clone())
+                    .with_compare(arrow);
+                if let Some(p) = row.pellets {
+                    st = st.with_pellets(p);
+                }
+                st
+            })
+            .collect();
+        let mut fun_stats = vec![VendorFunStatLine::colored_bullet(
+            snapshot.equipped_slot_label.clone(),
+            0xA4E8F3,
+        )];
+        if let Some(ref flav) = snapshot.equipped_flavor {
+            for line in flav.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+                fun_stats.push(VendorFunStatLine::bullet(line));
+            }
+        }
+        let equipped_detail = VendorCardDetail {
+            manufacturer: snapshot.equipped_manufacturer.clone(),
+            type_icon: snapshot.equipped_type_icon.clone(),
+            element: snapshot.equipped_element.clone(),
+            level_requirement: (snapshot.equipped_level > 1).then_some(snapshot.equipped_level),
+            stats,
+            consumable_subtitle: None,
+            fun_stats,
+            fun_stats_markup: snapshot.equipped_fun_stats_markup.clone(),
+            thumbnail_url: None,
+            has_external_thumbnail: false,
+        };
+        Self {
+            equipped_slot_index: snapshot.equipped_slot_index,
+            equipped_slot_label: snapshot.equipped_slot_label.clone(),
+            equipped_row,
+            equipped_detail,
+            stat_deltas: snapshot.stat_deltas.clone(),
+            cyclable_slot_count: snapshot.cyclable_slot_count,
+        }
+    }
+}
+
+/// Outcome of handling `[Esc]` inside [`VendorMovieState`] (`UNVERIFIED` layered cancel hierarchy):
+/// exits `[F]` 3D Inspect first, then `[E]` Compare mode, and signals vendor close otherwise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VendorMovieEscapeOutcome {
+    ExitedInspect,
+    ExitedCompare,
+    CloseVendor,
+}
+
+/// Client-side interactive mode state for the native Vendor Scaleform movie:
+/// `[E]` Compare Mode, `[PgUp]`/`[PgDn]` Sort Mode, and `[F]` 3D Inspect turntable
+/// (**UNVERIFIED** host presentation state).
+#[derive(Debug, Clone, PartialEq)]
+pub struct VendorMovieState {
+    pub compare_active: bool,
+    pub compare_equipped_slot: usize,
+    pub sort_mode: Option<VendorSortMode>,
+    pub inspect_active: bool,
+    pub inspect_yaw_deg: f32,
+    pub inspect_pitch_deg: f32,
+    pub inspect_zoom: f32,
+    pub inspected_item: Option<VendorInspectTarget>,
+}
+
+impl Default for VendorMovieState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VendorMovieState {
+    pub const fn new() -> Self {
+        Self {
+            compare_active: false,
+            compare_equipped_slot: 0,
+            sort_mode: None,
+            inspect_active: false,
+            inspect_yaw_deg: 0.0,
+            inspect_pitch_deg: 0.0,
+            inspect_zoom: VENDOR_INSPECT_ZOOM_DEFAULT,
+            inspected_item: None,
+        }
+    }
+
+    /// Toggles `[E]` side-by-side Compare Mode (exiting 3D Inspect if active).
+    pub fn toggle_compare(&mut self) -> bool {
+        self.compare_active = !self.compare_active;
+        if self.compare_active {
+            self.inspect_active = false;
+            self.inspected_item = None;
+        }
+        self.compare_active
+    }
+
+    /// Cycles the compared equipped slot index across `0..slot_count` with wrap-around.
+    pub fn cycle_compare_slot(&mut self, delta: i32, slot_count: usize) -> usize {
+        if slot_count == 0 {
+            self.compare_equipped_slot = 0;
+            return 0;
+        }
+        let cur = self.compare_equipped_slot.min(slot_count - 1);
+        let next = (cur as i64 + i64::from(delta)).rem_euclid(slot_count as i64) as usize;
+        self.compare_equipped_slot = next;
+        next
+    }
+
+    /// Advances the active [`VendorSortMode`] (`[PgDn]`), wrapping `Manufacturer -> Type`.
+    pub fn cycle_sort_next(&mut self) -> VendorSortMode {
+        let next = self.sort_mode.unwrap_or(VendorSortMode::Type).next();
+        self.sort_mode = Some(next);
+        next
+    }
+
+    /// Moves to the previous [`VendorSortMode`] (`[PgUp]`), wrapping `Type -> Manufacturer`.
+    pub fn cycle_sort_prev(&mut self) -> VendorSortMode {
+        let prev = self.sort_mode.unwrap_or(VendorSortMode::Type).prev();
+        self.sort_mode = Some(prev);
+        prev
+    }
+
+    /// Toggles `[F]` 3D Inspect mode, resetting turntable yaw/pitch/zoom when entering and exiting
+    /// Compare Mode so both modes never fight for viewport space.
+    pub fn toggle_inspect(&mut self) -> bool {
+        self.inspect_active = !self.inspect_active;
+        if self.inspect_active {
+            self.compare_active = false;
+            self.inspect_yaw_deg = 0.0;
+            self.inspect_pitch_deg = 0.0;
+            self.inspect_zoom = VENDOR_INSPECT_ZOOM_DEFAULT;
+        } else {
+            self.inspected_item = None;
+        }
+        self.inspect_active
+    }
+
+    /// Toggles `[F]` 3D Inspect mode while binding the active [`VendorInspectTarget`] descriptor
+    /// for `play/drawer.rs` / `inventory_scene.rs`.
+    pub fn toggle_inspect_with_item(&mut self, item: Option<VendorInspectTarget>) -> bool {
+        if self.inspect_active {
+            self.inspect_active = false;
+            self.inspected_item = None;
+            false
+        } else {
+            self.compare_active = false;
+            self.inspect_active = true;
+            self.inspect_yaw_deg = 0.0;
+            self.inspect_pitch_deg = 0.0;
+            self.inspect_zoom = VENDOR_INSPECT_ZOOM_DEFAULT;
+            self.inspected_item = item;
+            true
+        }
+    }
+
+    /// Rotates the 3D Inspect turntable by `(dyaw, dpitch)` degrees, wrapping yaw into
+    /// `[0.0, 360.0)` and clamping pitch into `[-70.0, 70.0]` with `NaN`/`Inf` guards.
+    pub fn rotate_inspect(&mut self, dyaw: f32, dpitch: f32) -> bool {
+        if !self.inspect_active {
+            return false;
+        }
+        let dy = if dyaw.is_finite() { dyaw } else { 0.0 };
+        let dp = if dpitch.is_finite() { dpitch } else { 0.0 };
+        let next_yaw = (self.inspect_yaw_deg + dy).rem_euclid(360.0);
+        let next_pitch = (self.inspect_pitch_deg + dp)
+            .clamp(VENDOR_INSPECT_PITCH_MIN_DEG, VENDOR_INSPECT_PITCH_MAX_DEG);
+        if (next_yaw - self.inspect_yaw_deg).abs() < 1e-6
+            && (next_pitch - self.inspect_pitch_deg).abs() < 1e-6
+        {
+            return false;
+        }
+        self.inspect_yaw_deg = next_yaw;
+        self.inspect_pitch_deg = next_pitch;
+        true
+    }
+
+    /// Adjusts 3D Inspect camera zoom by `delta`, clamping to `[0.6, 2.0]` and rejecting non-finite
+    /// values.
+    pub fn zoom_inspect(&mut self, delta: f32) -> bool {
+        if !self.inspect_active || !delta.is_finite() {
+            return false;
+        }
+        let next_zoom = (self.inspect_zoom + delta)
+            .clamp(VENDOR_INSPECT_ZOOM_MIN, VENDOR_INSPECT_ZOOM_MAX);
+        if (next_zoom - self.inspect_zoom).abs() < 1e-6 {
+            return false;
+        }
+        self.inspect_zoom = next_zoom;
+        true
+    }
+
+    /// Returns the active inspected 3D item descriptor while Inspect Mode is open.
+    pub fn inspected_item(&self) -> Option<&VendorInspectTarget> {
+        self.inspect_active
+            .then_some(self.inspected_item.as_ref())
+            .flatten()
+    }
+
+    /// Handles `[Esc]`: exits 3D Inspect first, then Compare Mode, then signals closing the vendor.
+    pub fn handle_escape(&mut self) -> VendorMovieEscapeOutcome {
+        if self.inspect_active {
+            self.inspect_active = false;
+            self.inspected_item = None;
+            VendorMovieEscapeOutcome::ExitedInspect
+        } else if self.compare_active {
+            self.compare_active = false;
+            VendorMovieEscapeOutcome::ExitedCompare
+        } else {
+            VendorMovieEscapeOutcome::CloseVendor
+        }
+    }
+}
+
 /// Optional rich Wave-2 vendor presentation snapshot synchronized alongside [`VendorOverlayView`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct VendorMovieDetails {
@@ -1094,6 +1396,20 @@ pub struct VendorMovieDetails {
     /// When true, suppresses fallback 2D `typeIcon` silhouettes on all cells so Wave 2's GPU
     /// thumbnail compositor renders 3D item thumbnails cleanly over [`VendorVisualLayout`].
     pub external_thumbnails_active: bool,
+    /// Optional active `[PgUp]`/`[PgDn]` sort mode displayed in the vendor header/footer (`UNVERIFIED`).
+    pub sort_mode: Option<VendorSortMode>,
+    /// Optional active `[E]` Compare Mode equipped card & stat deltas rendered on `{tpi}.compareCard` (`UNVERIFIED`).
+    pub compare_card: Option<VendorCompareCardData>,
+    /// True while `[F]` 3D Inspect mode is active (`UNVERIFIED`).
+    pub inspect_active: bool,
+    /// 3D Inspect turntable yaw in degrees (`0.0..360.0`; `UNVERIFIED`).
+    pub inspect_yaw_deg: f32,
+    /// 3D Inspect turntable pitch in degrees (`-70.0..=70.0`; `UNVERIFIED`).
+    pub inspect_pitch_deg: f32,
+    /// 3D Inspect camera zoom multiplier (`0.6..=2.0`; `UNVERIFIED`).
+    pub inspect_zoom: f32,
+    /// Active inspected 3D item descriptor for `play/drawer.rs` / `inventory_scene.rs` (`UNVERIFIED`).
+    pub inspect_target: Option<VendorInspectTarget>,
 }
 
 impl Default for VendorMovieDetails {
@@ -1110,6 +1426,13 @@ impl Default for VendorMovieDetails {
             row_details: Vec::new(),
             featured_detail: None,
             external_thumbnails_active: false,
+            sort_mode: None,
+            compare_card: None,
+            inspect_active: false,
+            inspect_yaw_deg: 0.0,
+            inspect_pitch_deg: 0.0,
+            inspect_zoom: VENDOR_INSPECT_ZOOM_DEFAULT,
+            inspect_target: None,
         }
     }
 }
@@ -1155,6 +1478,73 @@ impl VendorMovieDetails {
         self.external_thumbnails_active = active;
         self
     }
+
+    pub fn with_sort_mode(mut self, mode: VendorSortMode) -> Self {
+        self.sort_mode = Some(mode);
+        self
+    }
+
+    pub fn with_compare(mut self, compare: VendorCompareCardData) -> Self {
+        self.compare_card = Some(compare);
+        self
+    }
+
+    pub fn with_compare_snapshot(mut self, snapshot: &VendorCompareSnapshot) -> Self {
+        self.compare_card = Some(VendorCompareCardData::from_snapshot(snapshot));
+        self
+    }
+
+    pub fn with_inspect(
+        mut self,
+        active: bool,
+        yaw_deg: f32,
+        pitch_deg: f32,
+        zoom: f32,
+        target: Option<VendorInspectTarget>,
+    ) -> Self {
+        self.inspect_active = active;
+        self.inspect_yaw_deg = if yaw_deg.is_finite() {
+            yaw_deg.rem_euclid(360.0)
+        } else {
+            0.0
+        };
+        self.inspect_pitch_deg = if pitch_deg.is_finite() {
+            pitch_deg.clamp(VENDOR_INSPECT_PITCH_MIN_DEG, VENDOR_INSPECT_PITCH_MAX_DEG)
+        } else {
+            0.0
+        };
+        self.inspect_zoom = if zoom.is_finite() {
+            zoom.clamp(VENDOR_INSPECT_ZOOM_MIN, VENDOR_INSPECT_ZOOM_MAX)
+        } else {
+            VENDOR_INSPECT_ZOOM_DEFAULT
+        };
+        self.inspect_target = active.then_some(target).flatten();
+        self
+    }
+
+    /// Populates `sort_mode`, `compare_card`, and `inspect_*` fields directly from a live
+    /// [`crate::vendors::VendorsState`] (single-line drop-in helper for `play/menus.rs`; `UNVERIFIED`).
+    pub fn with_vendor_state(
+        mut self,
+        vendors: &crate::vendors::VendorsState,
+        loadout: Option<&crate::loadout::PlayLoadout>,
+        inventory: Option<&crate::inventory::InventoryState>,
+    ) -> Self {
+        if vendors.is_sort_applied() {
+            self.sort_mode = Some(vendors.sort_mode());
+        }
+        if let Some(snapshot) = vendors.compare_snapshot(loadout, inventory) {
+            self.compare_card = Some(VendorCompareCardData::from_snapshot(&snapshot));
+        } else {
+            self.compare_card = None;
+        }
+        self.inspect_active = vendors.is_inspect_active();
+        self.inspect_yaw_deg = vendors.inspect_yaw_deg();
+        self.inspect_pitch_deg = vendors.inspect_pitch_deg();
+        self.inspect_zoom = vendors.inspect_zoom();
+        self.inspect_target = vendors.inspected_item().cloned();
+        self
+    }
 }
 
 /// Projected `1280x720` screen-space cell metadata exported by [`Bl2VendorMovieDriver::visual_layout`]
@@ -1182,6 +1572,8 @@ pub struct VendorVisualLayout {
     pub iotd_cell: Option<VendorCellVisualSlot>,
     pub list_clip_rect: Option<[f32; 4]>,
     pub card_occluders: Vec<[f32; 4]>,
+    /// True while `[E]` Compare Mode or `[F]` 3D Inspect Mode is active (`UNVERIFIED`).
+    pub is_compare_or_inspect: bool,
 }
 
 impl Default for VendorVisualLayout {
@@ -1196,6 +1588,7 @@ impl Default for VendorVisualLayout {
             iotd_cell: None,
             list_clip_rect: None,
             card_occluders: Vec::new(),
+            is_compare_or_inspect: false,
         }
     }
 }
@@ -1542,6 +1935,42 @@ pub fn build_vendor_list_entries(
     entries
 }
 
+/// Groups `rows` into [`VendorListEntry`] entries respecting an optional active [`VendorSortMode`].
+///
+/// - When `sort_mode` is `None` or `Some(VendorSortMode::Type)`, preserves BL2's grouped uppercase
+///   section headers (`AMMO`, `GRENADES`, `GRENADE MODS`, `WEAPONS`, `HEALTH`, `SHIELDS`, etc.) via
+///   [`build_vendor_list_entries`].
+/// - For non-Type sort modes (`Rarity`, `Value`, `Level`, `Manufacturer`), preserves the exact
+///   sorted row order under a single sort header (`"BY RARITY"`, `"BY VALUE"`, `"BY LEVEL"`,
+///   `"BY MANUFACTURER"`) without re-bucketing rows out of sorted order (`UNVERIFIED`).
+pub fn build_vendor_list_entries_for_sort(
+    rows: &[VendorRowView],
+    theme: VendorShopTheme,
+    tab: VendorMovieTab,
+    sort_mode: Option<VendorSortMode>,
+) -> Vec<VendorListEntry> {
+    let header_label = match sort_mode {
+        None | Some(VendorSortMode::Type) => {
+            return build_vendor_list_entries(rows, theme, tab);
+        }
+        Some(VendorSortMode::Rarity) => "BY RARITY",
+        Some(VendorSortMode::Value) => "BY VALUE",
+        Some(VendorSortMode::Level) => "BY LEVEL",
+        Some(VendorSortMode::Manufacturer) => "BY MANUFACTURER",
+    };
+    let mut entries = Vec::with_capacity(rows.len() + 1);
+    for (idx, row) in rows.iter().enumerate() {
+        if tab == VendorMovieTab::Buy && row.featured {
+            continue;
+        }
+        if entries.is_empty() {
+            entries.push(VendorListEntry::Header(header_label));
+        }
+        entries.push(VendorListEntry::Row { row_index: idx });
+    }
+    entries
+}
+
 /// Computes the top index into `entries` using exact pixel heights (`header_pitch` for section
 /// headers, `row_pitch` for item cells, and `budget_h` total vertical space) so the selected row
 /// (and its immediately preceding header when both fit in `budget_h`) is guaranteed visible,
@@ -1716,14 +2145,43 @@ pub fn vendor_scroll_top(
 /// Transaction toasts are intentionally NOT prepended to the footer bar (they render on BL2's
 /// native `vendingMachine.feedback` clip instead) so the bar stays strictly single-line at 1280×720.
 pub fn format_vendor_tooltip_html(tab: VendorMovieTab, _toast: Option<&str>) -> String {
+    format_vendor_tooltip_html_for_state(tab, None, false, false)
+}
+
+/// Formats the single-line bottom tooltip bar matching the exact active vendor mode & key bindings:
+/// - Default browse (`[Enter]` Buy/Sell/Buy Back, `[Delete]` Sell Trash, `[E]` Compare,
+///   `[Page Up]/[Page Down]` Sort, `[F]` Inspect, `[Escape]` Cancel — live-confirmed 2026-12-12 on
+///   `04_real_vendor_ammo_buy.png` & `05_real_vendor_weapons_buy.png`; active sort badge `UNVERIFIED`).
+/// - Compare mode (`[Enter]` Buy/Sell/Buy Back, `[E]` End Compare, `[Left]/[Right]` Cycle Slot,
+///   `[F]` Inspect, `[Escape]` Back; `UNVERIFIED`).
+/// - 3D Inspect mode (`[Drag/Arrows]` Rotate, `[Wheel/+/-]` Zoom, `[F]` Exit Inspect,
+///   `[Escape]` Back; `UNVERIFIED`).
+pub fn format_vendor_tooltip_html_for_state(
+    tab: VendorMovieTab,
+    sort_mode: Option<VendorSortMode>,
+    compare_active: bool,
+    inspect_active: bool,
+) -> String {
     let action_label = match tab {
         VendorMovieTab::Buy => "[Enter] Purchase",
         VendorMovieTab::BuyBack => "[Enter] Buy Back",
         VendorMovieTab::Sell => "[Enter] Sell",
     };
-    let bar = format!(
-        "{action_label}   [Delete] Sell Trash   [E] Compare   [Page Up]/[Page Down] Sort   [F] Inspect   [Escape] Cancel"
-    );
+    let bar = if inspect_active {
+        "[Drag/Arrows] Rotate   [Wheel/+/-] Zoom   [F] Exit Inspect   [Escape] Back".to_string()
+    } else if compare_active {
+        format!(
+            "{action_label}   [E] End Compare   [Left]/[Right] Cycle Slot   [F] Inspect   [Escape] Back"
+        )
+    } else {
+        let sort_segment = match sort_mode {
+            Some(mode) => format!("[Page Up]/[Page Down] Sort: {}", mode.label()),
+            None => "[Page Up]/[Page Down] Sort".to_string(),
+        };
+        format!(
+            "{action_label}   [Delete] Sell Trash   [E] Compare   {sort_segment}   [F] Inspect   [Escape] Cancel"
+        )
+    };
     format!(
         "<p align=\"center\"><font face=\"$WillowBody\" size=\"{TOOLTIP_SIZE}\" color=\"{TOOLTIP_COLOR}\">{}</font></p>",
         escape_flash_html(&bar)
@@ -1757,6 +2215,13 @@ pub fn format_vendor_feedback_trigger(
             "MAX CAPACITY"
         } else if upper.contains("CANNOT SELL") {
             "CANNOT SELL"
+        } else if upper.contains("NO TRASH") {
+            "NO TRASH"
+        } else if upper.contains("NOTHING TO COMPARE")
+            || upper.contains("NO EQUIPPED")
+            || upper.contains("CANNOT COMPARE")
+        {
+            "CANNOT COMPARE"
         } else if upper.contains("NO ITEMS") || upper.contains("NO WEAPONS") {
             "NO ITEMS"
         } else {
@@ -1839,6 +2304,7 @@ fn format_vendor_stat_main_html(stat: &VendorCardStat) -> String {
 struct VendorSyncKey {
     view_hash: u64,
     details_hash: u64,
+    movie_state_hash: u64,
     player_eridium: u32,
     tab: VendorMovieTab,
 }
@@ -2041,6 +2507,71 @@ fn hash_vendor_details(details: &VendorMovieDetails) -> u64 {
         mix_bytes(&mut h, &[0]);
     }
     mix_bytes(&mut h, &[u8::from(details.external_thumbnails_active)]);
+    mix_bytes(
+        &mut h,
+        &[match details.sort_mode {
+            None => 0,
+            Some(VendorSortMode::Type) => 1,
+            Some(VendorSortMode::Rarity) => 2,
+            Some(VendorSortMode::Value) => 3,
+            Some(VendorSortMode::Level) => 4,
+            Some(VendorSortMode::Manufacturer) => 5,
+        }],
+    );
+    if let Some(ref cmp) = details.compare_card {
+        mix_bytes(&mut h, &[1]);
+        mix_bytes(&mut h, &(cmp.equipped_slot_index as u64).to_le_bytes());
+        mix_bytes(&mut h, cmp.equipped_slot_label.as_bytes());
+        hash_vendor_row(&mut h, &cmp.equipped_row);
+        hash_card_detail(&mut h, &cmp.equipped_detail);
+        mix_bytes(&mut h, &(cmp.stat_deltas.len() as u64).to_le_bytes());
+        for d in &cmp.stat_deltas {
+            mix_bytes(&mut h, d.key.as_bytes());
+            mix_bytes(&mut h, d.formatted_delta.as_bytes());
+            mix_bytes(&mut h, &[d.delta_kind.arrow_label().len() as u8]);
+            mix_bytes(&mut h, &d.color_hex.to_le_bytes());
+        }
+    } else {
+        mix_bytes(&mut h, &[0]);
+    }
+    mix_bytes(&mut h, &[u8::from(details.inspect_active)]);
+    mix_bytes(&mut h, &details.inspect_yaw_deg.to_bits().to_le_bytes());
+    mix_bytes(&mut h, &details.inspect_pitch_deg.to_bits().to_le_bytes());
+    mix_bytes(&mut h, &details.inspect_zoom.to_bits().to_le_bytes());
+    if let Some(ref tgt) = details.inspect_target {
+        mix_bytes(&mut h, &[1]);
+        mix_bytes(&mut h, tgt.title().as_bytes());
+    } else {
+        mix_bytes(&mut h, &[0]);
+    }
+    h
+}
+
+fn hash_movie_state(state: &VendorMovieState) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    mix_bytes(&mut h, &[u8::from(state.compare_active)]);
+    mix_bytes(&mut h, &(state.compare_equipped_slot as u64).to_le_bytes());
+    mix_bytes(
+        &mut h,
+        &[match state.sort_mode {
+            None => 0,
+            Some(VendorSortMode::Type) => 1,
+            Some(VendorSortMode::Rarity) => 2,
+            Some(VendorSortMode::Value) => 3,
+            Some(VendorSortMode::Level) => 4,
+            Some(VendorSortMode::Manufacturer) => 5,
+        }],
+    );
+    mix_bytes(&mut h, &[u8::from(state.inspect_active)]);
+    mix_bytes(&mut h, &state.inspect_yaw_deg.to_bits().to_le_bytes());
+    mix_bytes(&mut h, &state.inspect_pitch_deg.to_bits().to_le_bytes());
+    mix_bytes(&mut h, &state.inspect_zoom.to_bits().to_le_bytes());
+    if let Some(ref tgt) = state.inspected_item {
+        mix_bytes(&mut h, &[1]);
+        mix_bytes(&mut h, tgt.title().as_bytes());
+    } else {
+        mix_bytes(&mut h, &[0]);
+    }
     h
 }
 
@@ -2061,6 +2592,7 @@ pub struct Bl2VendorMovieDriver {
     player_eridium: u32,
     tab_override: Option<VendorMovieTab>,
     details: VendorMovieDetails,
+    movie_state: VendorMovieState,
     list_top: usize,
     last_active_tab: Option<VendorMovieTab>,
     last_vendor_name: Option<String>,
@@ -2100,6 +2632,7 @@ impl Bl2VendorMovieDriver {
             player_eridium: 0,
             tab_override: None,
             details: VendorMovieDetails::default(),
+            movie_state: VendorMovieState::new(),
             list_top: 0,
             last_active_tab: None,
             last_vendor_name: None,
@@ -2209,6 +2742,120 @@ impl Bl2VendorMovieDriver {
     pub fn set_movie_details(&mut self, details: Option<VendorMovieDetails>) {
         self.details = details.unwrap_or_default();
         self.player_eridium = self.details.player_eridium;
+    }
+
+    /// Read-only access to the driver's interactive [`VendorMovieState`] (Compare / Sort / Inspect).
+    pub const fn state(&self) -> &VendorMovieState {
+        &self.movie_state
+    }
+
+    /// Mutable access to the driver's interactive [`VendorMovieState`] (Compare / Sort / Inspect).
+    pub fn state_mut(&mut self) -> &mut VendorMovieState {
+        &mut self.movie_state
+    }
+
+    /// Toggles `[E]` side-by-side Compare Mode inside the vendor movie driver (`UNVERIFIED`).
+    pub fn toggle_compare(&mut self) -> bool {
+        self.movie_state.toggle_compare()
+    }
+
+    /// True while `[E]` Compare Mode is active on either the driver state or synced details.
+    pub fn is_compare_active(&self) -> bool {
+        (self.movie_state.compare_active || self.details.compare_card.is_some())
+            && !self.is_inspect_active()
+    }
+
+    /// Cycles the compared equipped slot index across `0..slot_count` (`Left`/`Right`/`Up`/`Down`).
+    pub fn cycle_compare_slot(&mut self, delta: i32, slot_count: usize) -> usize {
+        self.movie_state.cycle_compare_slot(delta, slot_count)
+    }
+
+    /// Active [`VendorSortMode`] override, if set via driver state or details.
+    pub fn sort_mode(&self) -> Option<VendorSortMode> {
+        self.movie_state.sort_mode.or(self.details.sort_mode)
+    }
+
+    /// Explicitly sets or clears the displayed [`VendorSortMode`] label.
+    pub fn set_sort_mode(&mut self, mode: Option<VendorSortMode>) {
+        self.movie_state.sort_mode = mode;
+    }
+
+    /// Advances the displayed [`VendorSortMode`] (`[PgDn]`).
+    pub fn cycle_sort_next(&mut self) -> VendorSortMode {
+        self.movie_state.cycle_sort_next()
+    }
+
+    /// Moves to the previous displayed [`VendorSortMode`] (`[PgUp]`).
+    pub fn cycle_sort_prev(&mut self) -> VendorSortMode {
+        self.movie_state.cycle_sort_prev()
+    }
+
+    /// Toggles `[F]` 3D Inspect mode on the vendor movie driver (`UNVERIFIED`).
+    pub fn toggle_inspect(&mut self) -> bool {
+        self.movie_state.toggle_inspect()
+    }
+
+    /// Toggles `[F]` 3D Inspect mode and attaches `item` for `play/drawer.rs` / `inventory_scene.rs`.
+    pub fn toggle_inspect_with_item(&mut self, item: Option<VendorInspectTarget>) -> bool {
+        self.movie_state.toggle_inspect_with_item(item)
+    }
+
+    /// True while `[F]` 3D Inspect mode is active on either the driver state or synced details.
+    pub const fn is_inspect_active(&self) -> bool {
+        self.movie_state.inspect_active || self.details.inspect_active
+    }
+
+    /// Current 3D Inspect turntable yaw in degrees (`0.0..360.0`).
+    pub const fn inspect_yaw_deg(&self) -> f32 {
+        if self.movie_state.inspect_active {
+            self.movie_state.inspect_yaw_deg
+        } else {
+            self.details.inspect_yaw_deg
+        }
+    }
+
+    /// Current 3D Inspect turntable pitch in degrees (`-70.0..=70.0`).
+    pub const fn inspect_pitch_deg(&self) -> f32 {
+        if self.movie_state.inspect_active {
+            self.movie_state.inspect_pitch_deg
+        } else {
+            self.details.inspect_pitch_deg
+        }
+    }
+
+    /// Current 3D Inspect camera zoom multiplier (`0.6..=2.0`).
+    pub const fn inspect_zoom(&self) -> f32 {
+        if self.movie_state.inspect_active {
+            self.movie_state.inspect_zoom
+        } else {
+            self.details.inspect_zoom
+        }
+    }
+
+    /// Active inspected 3D item descriptor for `play/drawer.rs` / `inventory_scene.rs`, if any.
+    pub fn inspected_item(&self) -> Option<&VendorInspectTarget> {
+        if !self.is_inspect_active() {
+            return None;
+        }
+        self.movie_state
+            .inspected_item
+            .as_ref()
+            .or(self.details.inspect_target.as_ref())
+    }
+
+    /// Rotates the 3D Inspect turntable by `(dyaw, dpitch)` degrees with yaw wrap & pitch clamp.
+    pub fn rotate_inspect(&mut self, dyaw: f32, dpitch: f32) -> bool {
+        self.movie_state.rotate_inspect(dyaw, dpitch)
+    }
+
+    /// Adjusts 3D Inspect camera zoom by `delta` clamped to `[0.6, 2.0]`.
+    pub fn zoom_inspect(&mut self, delta: f32) -> bool {
+        self.movie_state.zoom_inspect(delta)
+    }
+
+    /// Handles `[Esc]` in the layered vendor UI hierarchy (Inspect -> Compare -> CloseVendor).
+    pub fn handle_escape(&mut self) -> VendorMovieEscapeOutcome {
+        self.movie_state.handle_escape()
     }
 
     /// Boots `VendingMachineInterface.swf` safely, stepping frames within [`VENDOR_PREWARM_FRAMES`],
@@ -2501,6 +3148,7 @@ impl Bl2VendorMovieDriver {
         let sync_key = VendorSyncKey {
             view_hash: hash_vendor_view(view),
             details_hash: hash_vendor_details(&self.details),
+            movie_state_hash: hash_movie_state(&self.movie_state),
             player_eridium: self.player_eridium,
             tab: active_tab,
         };
@@ -2567,7 +3215,13 @@ impl Bl2VendorMovieDriver {
         let theme = VendorShopTheme::from_shop_kind_label(&view.shop_kind_label);
         let frame = theme.frame_label();
         let header_title = active_tab.header_title().to_string();
-        let list_title = active_tab.list_panel_title().to_string();
+        let effective_sort_mode = self.sort_mode();
+        let effective_inspect_active = self.is_inspect_active();
+        let effective_compare_active = self.is_compare_active();
+        let list_title = match effective_sort_mode {
+            Some(mode) => format!("{} - {}", active_tab.list_panel_title(), mode.label()),
+            None => active_tab.list_panel_title().to_string(),
+        };
         let backpack_used = self.details.backpack_used.unwrap_or(match active_tab {
             VendorMovieTab::Sell => view.rows.len(),
             VendorMovieTab::Buy | VendorMovieTab::BuyBack => 0,
@@ -2584,7 +3238,6 @@ impl Bl2VendorMovieDriver {
                 let _ = self.set_bool(player, "owTPI.dynamicBackgroundClip._visible", false);
             }
             for sub in [
-                "compareCard",
                 "playerPanel",
                 "storagePanel.list",
                 "storagePanel.pcSortButton",
@@ -2630,6 +3283,11 @@ impl Bl2VendorMovieDriver {
                 );
             }
             if self.clip_exists(player, &format!("{tpi}.storagePanel"))? {
+                let _ = self.set_bool(
+                    player,
+                    &format!("{tpi}.storagePanel._visible"),
+                    !effective_inspect_active,
+                );
                 let _ = self.invoke_raw(
                     player,
                     &format!("{tpi}.storagePanel.SetBackground"),
@@ -2686,13 +3344,26 @@ impl Bl2VendorMovieDriver {
                 .rows
                 .get(view.selected_index)
                 .is_some_and(|r| r.featured);
-        self.sync_list_rows(player, view, active_tab, theme, featured_selected)?;
+        self.sync_list_rows(
+            player,
+            view,
+            active_tab,
+            theme,
+            featured_selected,
+            effective_sort_mode,
+        )?;
 
-        // 4. Item of the Day (`vendingMachine.iotd`) — drawn after `sync_list_rows` so its icon/thumb stays attached.
-        self.sync_item_of_the_day(player, view, theme, featured_selected)?;
+        // 4. Item of the Day (`vendingMachine.iotd`) — hidden during 3D Inspect so the turntable has clean clearance.
+        if effective_inspect_active {
+            if self.boot_report.has_iotd {
+                let _ = self.set_bool(player, "vendingMachine.iotd._visible", false);
+            }
+        } else {
+            self.sync_item_of_the_day(player, view, theme, featured_selected)?;
+        }
 
-        // 5. Selected item card (`{tpi}.mainCard`) with full stats, consumable subtitle, and zero overlap.
-        let selected_detail = if featured_selected {
+        // 5. Selected item card (`{tpi}.mainCard`) + optional side-by-side `{tpi}.compareCard`.
+        let mut selected_detail = if featured_selected {
             self.details
                 .featured_detail
                 .clone()
@@ -2703,6 +3374,48 @@ impl Bl2VendorMovieDriver {
                 .get(view.selected_index)
                 .and_then(Clone::clone)
         };
+        let compare_card = if effective_compare_active {
+            self.details.compare_card.clone()
+        } else {
+            None
+        };
+        if let Some(ref cmp) = compare_card
+            && !cmp.stat_deltas.is_empty()
+        {
+            match selected_detail.as_mut() {
+                Some(det) => {
+                    for stat in &mut det.stats {
+                        if let Some(delta) = cmp
+                            .stat_deltas
+                            .iter()
+                            .find(|d| d.label.eq_ignore_ascii_case(&stat.label))
+                        {
+                            stat.compare = VendorCompareArrow::from(delta.delta_kind);
+                        }
+                    }
+                }
+                None => {
+                    let stats = cmp
+                        .stat_deltas
+                        .iter()
+                        .filter(|d| !d.key.eq_ignore_ascii_case("value"))
+                        .take(7)
+                        .map(|d| {
+                            VendorCardStat::new(
+                                d.label.clone(),
+                                d.candidate_display.clone(),
+                                "none",
+                            )
+                            .with_compare(VendorCompareArrow::from(d.delta_kind))
+                        })
+                        .collect();
+                    selected_detail = Some(VendorCardDetail {
+                        stats,
+                        ..VendorCardDetail::default()
+                    });
+                }
+            }
+        }
         self.sync_item_card(
             player,
             selected_row,
@@ -2710,6 +3423,7 @@ impl Bl2VendorMovieDriver {
             active_tab,
             theme,
         )?;
+        self.sync_compare_card(player, compare_card.as_ref(), theme)?;
 
         // 6. Feedback toast animation (`vendingMachine.feedback.Trigger`).
         let next_toast = view
@@ -2735,8 +3449,13 @@ impl Bl2VendorMovieDriver {
             }
         }
 
-        // 7. Live-confirmed `#A4E8F3` `SIZE="15"` footer tooltips.
-        let tooltip_html = format_vendor_tooltip_html(active_tab, view.toast.as_deref());
+        // 7. Live-confirmed `#A4E8F3` `SIZE="15"` footer tooltips matching active bindings/mode.
+        let tooltip_html = format_vendor_tooltip_html_for_state(
+            active_tab,
+            effective_sort_mode,
+            effective_compare_active,
+            effective_inspect_active,
+        );
         if let Some(ref tpi) = self.tpi_prefix.clone() {
             let _ = self.invoke_raw(
                 player,
@@ -3022,6 +3741,7 @@ impl Bl2VendorMovieDriver {
         active_tab: VendorMovieTab,
         theme: VendorShopTheme,
         featured_selected: bool,
+        sort_mode: Option<VendorSortMode>,
     ) -> Result<(), MovieError> {
         let Some(tpi) = self.tpi_prefix.clone() else {
             return Ok(());
@@ -3050,7 +3770,7 @@ impl Bl2VendorMovieDriver {
             );
         }
 
-        let entries = build_vendor_list_entries(&view.rows, theme, active_tab);
+        let entries = build_vendor_list_entries_for_sort(&view.rows, theme, active_tab, sort_mode);
         let has_list_rows = entries
             .iter()
             .any(|e| matches!(e, VendorListEntry::Row { .. }));
@@ -3628,7 +4348,57 @@ impl Bl2VendorMovieDriver {
                 home_x + VENDOR_CARD_SHIFT_X,
             );
         }
+        self.sync_card_clip(player, &card, item, detail, theme)
+    }
 
+    fn sync_compare_card(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        compare: Option<&VendorCompareCardData>,
+        theme: VendorShopTheme,
+    ) -> Result<(), MovieError> {
+        let Some(tpi) = self.tpi_prefix.clone() else {
+            return Ok(());
+        };
+        let card = format!("{tpi}.compareCard");
+        if !self.clip_exists(player, &card)? {
+            return Ok(());
+        }
+        let Some(cmp) = compare else {
+            let _ = self.set_bool(player, &format!("{card}._visible"), false);
+            let _ = self.invoke_raw(
+                player,
+                &format!("{card}.SetVisible_"),
+                &[AsValue::Bool(false)],
+            );
+            return Ok(());
+        };
+        if tpi == "owTPI.main"
+            && let Some(home_x) = self.card_home_x
+        {
+            let _ = self.set_number(
+                player,
+                &format!("{card}._x"),
+                home_x + VENDOR_CARD_SHIFT_X + VENDOR_COMPARE_CARD_OFFSET_X,
+            );
+        }
+        self.sync_card_clip(
+            player,
+            &card,
+            Some(&cmp.equipped_row),
+            Some(&cmp.equipped_detail),
+            theme,
+        )
+    }
+
+    fn sync_card_clip(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        card: &str,
+        item: Option<&VendorRowView>,
+        detail: Option<&VendorCardDetail>,
+        theme: VendorShopTheme,
+    ) -> Result<(), MovieError> {
         let _ = self.set_bool(player, &format!("{card}._visible"), item.is_some());
         let _ = self.invoke_raw(
             player,
@@ -4090,6 +4860,8 @@ impl Bl2VendorMovieDriver {
         self.visual_layout.iotd_cell = None;
         self.visual_layout.list_clip_rect = None;
         self.visual_layout.card_occluders.clear();
+        self.visual_layout.is_compare_or_inspect =
+            self.is_compare_active() || self.is_inspect_active();
         let tpi = self.tpi_prefix.clone();
 
         // 1. Tabs (`leftIcon` = Buy Back, `middleIcon` = Purchase, `rightIcon` = Sell).
@@ -4163,6 +4935,17 @@ impl Bl2VendorMovieDriver {
                 self.visual_layout
                     .card_occluders
                     .push(project_card_occluder_to_stage(self.tilt, card_b));
+            }
+            if self.is_compare_active()
+                && self.details.compare_card.is_some()
+                && let Some(cmp_b) =
+                    self.read_bounds_root(player, &format!("{p}.compareCard.bkgd"))?
+                && cmp_b.width() > 1.0
+                && cmp_b.height() > 1.0
+            {
+                self.visual_layout
+                    .card_occluders
+                    .push(project_card_occluder_to_stage(self.tilt, cmp_b));
             }
         }
 
@@ -4624,6 +5407,22 @@ mod tests {
                 init_child(&mut asm, &["twoPanelInterface", "mainCard", &sn], "auxField");
                 init_child(&mut asm, &["twoPanelInterface", "mainCard", &sn], "arrow");
             }
+            init_child(&mut asm, &["twoPanelInterface"], "compareCard");
+            init_child(&mut asm, &["twoPanelInterface", "compareCard"], "titleLine");
+            init_child(&mut asm, &["twoPanelInterface", "compareCard"], "valueClip");
+            init_child(&mut asm, &["twoPanelInterface", "compareCard"], "eridiumCounter");
+            init_child(&mut asm, &["twoPanelInterface", "compareCard"], "manufacturer");
+            init_child(&mut asm, &["twoPanelInterface", "compareCard"], "typeIcon");
+            init_child(&mut asm, &["twoPanelInterface", "compareCard"], "elementalIcon");
+            init_child(&mut asm, &["twoPanelInterface", "compareCard"], "funstats");
+            for s in 1..=7 {
+                let sn = format!("stat{s}");
+                init_child(&mut asm, &["twoPanelInterface", "compareCard"], &sn);
+                init_child(&mut asm, &["twoPanelInterface", "compareCard", &sn], "labelField");
+                init_child(&mut asm, &["twoPanelInterface", "compareCard", &sn], "mainField");
+                init_child(&mut asm, &["twoPanelInterface", "compareCard", &sn], "auxField");
+                init_child(&mut asm, &["twoPanelInterface", "compareCard", &sn], "arrow");
+            }
             init_child(&mut asm, &["twoPanelInterface"], "tooltipsWrapper");
             init_child(
                 &mut asm,
@@ -4725,6 +5524,44 @@ mod tests {
                 "SetFunStats",
                 &["h"],
                 &[("rec_card_fun", "h")],
+            );
+            define_recorder(
+                &mut asm,
+                &["twoPanelInterface", "compareCard"],
+                "SetTitle",
+                &["m", "t", "c", "ty", "e", "eq"],
+                &[
+                    ("rec_cmp_mfg", "m"),
+                    ("rec_cmp_title", "t"),
+                    ("rec_cmp_color", "c"),
+                    ("rec_cmp_elem", "e"),
+                ],
+            );
+            define_recorder(
+                &mut asm,
+                &["twoPanelInterface", "compareCard"],
+                "SetTopStat",
+                &["i", "l", "v", "a", "aux", "ic"],
+                &[
+                    ("rec_cmp_stat_idx", "i"),
+                    ("rec_cmp_stat_lbl", "l"),
+                    ("rec_cmp_stat_val", "v"),
+                    ("rec_cmp_stat_arrow", "a"),
+                ],
+            );
+            define_recorder(
+                &mut asm,
+                &["twoPanelInterface", "compareCard"],
+                "SetValue",
+                &["v"],
+                &[("rec_cmp_value", "v")],
+            );
+            define_recorder(
+                &mut asm,
+                &["twoPanelInterface", "compareCard"],
+                "SetFunStats",
+                &["h"],
+                &[("rec_cmp_fun", "h")],
             );
         }
 
@@ -5883,5 +6720,282 @@ mod tests {
         assert_eq!(m_sanc.title_lines, 2);
         assert_eq!(m_sanc.visible_stat_rows, 7);
         assert!(m_sanc.extra_card_height_px > m_liars.extra_card_height_px);
+    }
+
+    #[test]
+    fn vendor_movie_compare_sort_inspect_and_escape_driver_sync() {
+        // 1. Tooltip bar prompts for default, sorted, compare, and 3D inspect modes.
+        let tip_default = format_vendor_tooltip_html_for_state(VendorMovieTab::Buy, None, false, false);
+        assert!(tip_default.contains("[Enter] Purchase"));
+        assert!(tip_default.contains("[Delete] Sell Trash"));
+        assert!(tip_default.contains("[E] Compare"));
+        assert!(tip_default.contains("[Page Up]/[Page Down] Sort"));
+        assert!(tip_default.contains("[F] Inspect"));
+        assert!(tip_default.contains("[Escape] Cancel"));
+
+        let tip_sorted = format_vendor_tooltip_html_for_state(
+            VendorMovieTab::Sell,
+            Some(VendorSortMode::Rarity),
+            false,
+            false,
+        );
+        assert!(tip_sorted.contains("[Enter] Sell"));
+        assert!(tip_sorted.contains("[Page Up]/[Page Down] Sort: RARITY"));
+
+        let tip_compare = format_vendor_tooltip_html_for_state(
+            VendorMovieTab::Buy,
+            Some(VendorSortMode::Value),
+            true,
+            false,
+        );
+        assert!(tip_compare.contains("[Enter] Purchase"));
+        assert!(tip_compare.contains("[E] End Compare"));
+        assert!(tip_compare.contains("[Left]/[Right] Cycle Slot"));
+        assert!(tip_compare.contains("[Escape] Back"));
+
+        let tip_inspect = format_vendor_tooltip_html_for_state(
+            VendorMovieTab::Buy,
+            None,
+            false,
+            true,
+        );
+        assert!(tip_inspect.contains("[Drag/Arrows] Rotate"));
+        assert!(tip_inspect.contains("[Wheel/+/-] Zoom"));
+        assert!(tip_inspect.contains("[F] Exit Inspect"));
+        assert!(tip_inspect.contains("[Escape] Back"));
+
+        // Sell Trash & Compare feedback triggers.
+        assert_eq!(
+            format_vendor_feedback_trigger("SOLD 3 TRASH ITEMS (+$240)", false, VendorMovieTab::Buy),
+            ("sold", "SOLD")
+        );
+        assert_eq!(
+            format_vendor_feedback_trigger("NO TRASH TO SELL", true, VendorMovieTab::Buy),
+            ("bad", "NO TRASH")
+        );
+        assert_eq!(
+            format_vendor_feedback_trigger("NOTHING TO COMPARE", true, VendorMovieTab::Buy),
+            ("bad", "CANNOT COMPARE")
+        );
+
+        // Non-Type sort modes preserve exact sorted row sequence without re-bucketing by category.
+        let ammo_view = make_synthetic_ammo_view(1);
+        let sorted_entries = build_vendor_list_entries_for_sort(
+            &ammo_view.rows,
+            VendorShopTheme::Ammo,
+            VendorMovieTab::Buy,
+            Some(VendorSortMode::Value),
+        );
+        assert_eq!(
+            sorted_entries,
+            vec![
+                VendorListEntry::Header("BY VALUE"),
+                VendorListEntry::Row { row_index: 1 },
+                VendorListEntry::Row { row_index: 2 },
+                VendorListEntry::Row { row_index: 3 },
+                VendorListEntry::Row { row_index: 4 },
+            ]
+        );
+
+        // 2. Headless Ruffle synthetic SWF: Compare Mode renders compareCard, Sort updates
+        //    SetSortLabel, and Inspect hides storagePanel/iotd + clamps orbit/zoom + Esc hierarchy.
+        let swf = build_synthetic_vendor_swf(true);
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new(
+                "UI_VendingMachine/VendorCompareSortInspect.swf",
+                swf,
+            ))
+            .expect("load synthetic vendor SWF");
+        let mut driver = Bl2VendorMovieDriver::new(handle);
+        let view = make_synthetic_view(VendorTab::Buy, 1);
+
+        // Baseline sync: compareCard hidden, storagePanel visible, sort label plain "SHOP".
+        assert!(driver.sync_view(&mut player, &view).unwrap());
+        assert_eq!(
+            player
+                .get_variable(handle, "twoPanelInterface.compareCard._visible")
+                .unwrap(),
+            AsValue::Bool(false)
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "twoPanelInterface.storagePanel._visible")
+                .unwrap(),
+            AsValue::Bool(true)
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_list_title").unwrap(),
+            AsValue::String("SHOP".to_string())
+        );
+
+        // Cycle sort forward (PgDn -> Rarity -> Value) and back (PgUp -> Rarity): header reflects active sort.
+        assert_eq!(driver.cycle_sort_next(), VendorSortMode::Rarity);
+        assert!(driver.sync_view(&mut player, &view).unwrap());
+        assert_eq!(
+            player.get_variable(handle, "rec_list_title").unwrap(),
+            AsValue::String("SHOP - RARITY".to_string())
+        );
+        assert_eq!(driver.cycle_sort_next(), VendorSortMode::Value);
+        assert!(driver.sync_view(&mut player, &view).unwrap());
+        assert_eq!(
+            player.get_variable(handle, "rec_list_title").unwrap(),
+            AsValue::String("SHOP - VALUE".to_string())
+        );
+        assert_eq!(driver.cycle_sort_prev(), VendorSortMode::Rarity);
+
+        // Activate Compare Mode with concrete equipped weapon stat deltas (Damage Better, Reload Speed Better!).
+        let equipped_slot = crate::loadout::LoadoutSlot::new(
+            "Equipped Starter Pistol",
+            "Dahl",
+            crate::loadout::WeaponFamily::Pistol,
+            "Common",
+            8,
+            crate::weapon::WeaponStats::new(40.0, 0.25, Some(1.0), Some(5000.0)),
+            crate::loadout::GestaltParts::default(),
+        );
+        let mut cand_stats = crate::weapon::WeaponStats::new(85.0, 0.20, Some(1.0), Some(5000.0));
+        cand_stats.reload_time = Some(1.5);
+        cand_stats.clip_size = Some(16);
+        let mut cand_slot = crate::loadout::LoadoutSlot::new(
+            "Shop Carbine",
+            "Hyperion",
+            crate::loadout::WeaponFamily::AssaultRifle,
+            "Rare",
+            8,
+            cand_stats,
+            crate::loadout::GestaltParts::default(),
+        );
+        cand_slot.monetary_value = 240;
+
+        let deltas = crate::vendors::compare_weapon_slots(&cand_slot, &equipped_slot);
+        let snap = VendorCompareSnapshot {
+            candidate_title: cand_slot.formatted_title(),
+            candidate_subtitle: "LV 8 Hyperion Assault Rifle".to_string(),
+            candidate_rarity_name: "Rare".to_string(),
+            candidate_rarity_color: [0.15, 0.55, 1.0],
+            candidate_level: 8,
+            candidate_value: 240,
+            equipped_slot_index: 0,
+            equipped_slot_label: "EQUIPPED SLOT 1/2".to_string(),
+            equipped_title: equipped_slot.formatted_title(),
+            equipped_subtitle: "LV 8 Dahl Pistol".to_string(),
+            equipped_rarity_name: "Common".to_string(),
+            equipped_rarity_color: [1.0, 1.0, 1.0],
+            equipped_level: 8,
+            equipped_value: 45,
+            equipped_manufacturer: "dahl".to_string(),
+            equipped_type_icon: Some("Pistol".to_string()),
+            equipped_element: None,
+            equipped_stats: vec![
+                VendorCompareCardStatRow {
+                    label: "Damage".to_string(),
+                    display: "40".to_string(),
+                    icon: "weaponDamage".to_string(),
+                    pellets: None,
+                },
+                VendorCompareCardStatRow {
+                    label: "Reload Speed".to_string(),
+                    display: "2.2".to_string(),
+                    icon: "weaponsReloadSpeed".to_string(),
+                    pellets: None,
+                },
+            ],
+            equipped_fun_stats_markup: None,
+            equipped_flavor: None,
+            stat_deltas: deltas,
+            cyclable_slot_count: 2,
+        };
+        let cmp_details = VendorMovieDetails::default()
+            .with_sort_mode(VendorSortMode::Rarity)
+            .with_compare_snapshot(&snap);
+        assert!(driver.toggle_compare());
+        assert!(driver.sync_view_with_details(&mut player, &view, &cmp_details).unwrap());
+        assert!(driver.visual_layout().is_compare_or_inspect);
+        assert_eq!(
+            player
+                .get_variable(handle, "twoPanelInterface.compareCard._visible")
+                .unwrap(),
+            AsValue::Bool(true)
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_cmp_title").unwrap(),
+            AsValue::String("Dahl Equipped Starter Pistol".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_cmp_value").unwrap(),
+            AsValue::Number(45.0)
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_cmp_stat_lbl").unwrap(),
+            AsValue::String("Reload Speed".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_cmp_stat_arrow").unwrap(),
+            AsValue::String("down".to_string()),
+            "equipped Reload Speed (2.2s) is slower than candidate (1.5s) -> down arrow on compareCard"
+        );
+        match player.get_variable(handle, "rec_tooltip").unwrap() {
+            AsValue::String(s) => assert!(s.contains("[E] End Compare"), "got {s}"),
+            other => panic!("expected compare tooltip, got {other:?}"),
+        }
+
+        // Toggle 3D Inspect Mode ON -> automatically exits Compare, hides storagePanel/iotd/compareCard,
+        // exposes active VendorInspectTarget, and clamps yaw/pitch/zoom cleanly!
+        let inspect_target = VendorInspectTarget::Weapon {
+            title: cand_slot.formatted_title(),
+            rarity_name: "Rare".to_string(),
+            rarity_color: [0.15, 0.55, 1.0],
+            slot: Box::new(cand_slot),
+        };
+        assert!(driver.toggle_inspect_with_item(Some(inspect_target.clone())));
+        assert!(driver.is_inspect_active());
+        assert!(!driver.is_compare_active());
+        assert_eq!(driver.inspected_item(), Some(&inspect_target));
+        assert!(driver.rotate_inspect(390.0, 95.0));
+        assert!((driver.inspect_yaw_deg() - 30.0).abs() < 1e-4);
+        assert!((driver.inspect_pitch_deg() - VENDOR_INSPECT_PITCH_MAX_DEG).abs() < 1e-4);
+        assert!(driver.zoom_inspect(3.0));
+        assert!((driver.inspect_zoom() - VENDOR_INSPECT_ZOOM_MAX).abs() < 1e-4);
+        assert!(driver.zoom_inspect(-5.0));
+        assert!((driver.inspect_zoom() - VENDOR_INSPECT_ZOOM_MIN).abs() < 1e-4);
+
+        let no_cmp_details = VendorMovieDetails::default().with_sort_mode(VendorSortMode::Rarity);
+        assert!(driver.sync_view_with_details(&mut player, &view, &no_cmp_details).unwrap());
+        assert_eq!(
+            player
+                .get_variable(handle, "twoPanelInterface.storagePanel._visible")
+                .unwrap(),
+            AsValue::Bool(false)
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "vendingMachine.iotd._visible")
+                .unwrap(),
+            AsValue::Bool(false)
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "twoPanelInterface.compareCard._visible")
+                .unwrap(),
+            AsValue::Bool(false)
+        );
+        match player.get_variable(handle, "rec_tooltip").unwrap() {
+            AsValue::String(s) => assert!(s.contains("[F] Exit Inspect"), "got {s}"),
+            other => panic!("expected inspect tooltip, got {other:?}"),
+        }
+
+        // Pressing Esc exits Inspect FIRST (does not close vendor) and restores storagePanel visibility!
+        assert_eq!(driver.handle_escape(), VendorMovieEscapeOutcome::ExitedInspect);
+        assert!(!driver.is_inspect_active());
+        assert!(driver.inspected_item().is_none());
+        assert!(driver.sync_view(&mut player, &view).unwrap());
+        assert_eq!(
+            player
+                .get_variable(handle, "twoPanelInterface.storagePanel._visible")
+                .unwrap(),
+            AsValue::Bool(true)
+        );
+        assert_eq!(driver.handle_escape(), VendorMovieEscapeOutcome::CloseVendor);
     }
 }

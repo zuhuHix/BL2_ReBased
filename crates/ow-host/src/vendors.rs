@@ -78,8 +78,9 @@ use crate::inventory::{
     card_round_ceil, card_round_half_up, gear_item_from_vendor,
 };
 use crate::loadout::{
-    LoadoutSlot, MAX_LOADOUT_SLOTS, WeaponFamily, WeaponRegistryScope, apply_weapon_card_to_slot,
-    extract_gestalt_parts_from_data, normalize_rarity_name, rarity_color_for_band, roll_weapon_balance,
+    LoadoutSlot, MAX_LOADOUT_SLOTS, PlayLoadout, WeaponFamily, WeaponRegistryScope, apply_weapon_card_to_slot,
+    extract_gestalt_parts_from_data, normalize_card_element, normalize_rarity_name, rarity_color_for_band,
+    roll_weapon_balance,
 };
 use crate::loot::{
     build_scoped_interactive_map_census, facing_toward, is_occluded_by_wall, ray_aabb_distance, read_pv_location,
@@ -88,7 +89,7 @@ use crate::loot::{
 use crate::material::{Blend, DEFAULT_CLIP, cap_texture_asset_mips};
 use crate::scene::Scene;
 use crate::sim::WorldAudioCue;
-use crate::weapon::{DEFAULT_RELOAD_COMPLETE_PERCENT, WeaponEvaluator, WeaponStats};
+use crate::weapon::{DEFAULT_RELOAD_COMPLETE_PERCENT, DEFAULT_RELOAD_TIME, WeaponEvaluator, WeaponStats};
 
 #[cfg(test)]
 mod tests;
@@ -110,6 +111,24 @@ pub const MAX_BUY_BACK_ENTRIES: usize = 20;
 /// Fallback boosted `AwesomeLevel` applied to the Item of the Day (`FeaturedItem`) roll when the machine's
 /// `FeaturedItemAwesomeLevel` init data is untagged or cannot be evaluated offline (**UNVERIFIED** host fallback).
 pub const DEFAULT_FEATURED_AWESOME_LEVEL: i32 = 2;
+
+/// Green compare tint for positive / better stat deltas (`UNVERIFIED` host palette matching `inventory_movie`).
+pub const VENDOR_COMPARE_BETTER_HEX: u32 = 0x58E058;
+/// Red compare tint for negative / worse stat deltas (`UNVERIFIED` host palette matching `inventory_movie`).
+pub const VENDOR_COMPARE_WORSE_HEX: u32 = 0xE84848;
+/// Neutral compare tint for equal / incomparable stat deltas (`UNVERIFIED` host palette matching `inventory_movie`).
+pub const VENDOR_COMPARE_EQUAL_HEX: u32 = 0xB8C8D8;
+
+/// Minimum 3D Inspect turntable pitch angle in degrees (`UNVERIFIED`, matches `inventory.rs`).
+pub const VENDOR_INSPECT_PITCH_MIN_DEG: f32 = -70.0;
+/// Maximum 3D Inspect turntable pitch angle in degrees (`UNVERIFIED`, matches `inventory.rs`).
+pub const VENDOR_INSPECT_PITCH_MAX_DEG: f32 = 70.0;
+/// Minimum 3D Inspect camera zoom multiplier (`UNVERIFIED`, matches `inventory.rs`).
+pub const VENDOR_INSPECT_ZOOM_MIN: f32 = 0.6;
+/// Maximum 3D Inspect camera zoom multiplier (`UNVERIFIED`, matches `inventory.rs`).
+pub const VENDOR_INSPECT_ZOOM_MAX: f32 = 2.0;
+/// Default 3D Inspect camera zoom multiplier (`UNVERIFIED`, matches `inventory.rs`).
+pub const VENDOR_INSPECT_ZOOM_DEFAULT: f32 = 1.0;
 
 /// Minimum cosine between camera forward and vector to vendor bounds for narrow-cone aim fallback (~20 deg).
 const AIM_CONE_COS_MIN: f64 = 0.94;
@@ -220,6 +239,270 @@ impl VendorPage {
             VendorPage::Sell => VendorTab::Sell,
         }
     }
+}
+
+/// Deterministic sort mode cycled with `[PgUp]` / `[PgDn]` across vendor Buy, Sell, and Buy Back
+/// lists (**UNVERIFIED** host vendor sort cycle; `AGENTS.md` rule 7).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum VendorSortMode {
+    #[default]
+    Type,
+    Rarity,
+    Value,
+    Level,
+    Manufacturer,
+}
+
+impl VendorSortMode {
+    /// Canonical `[PgDn]` cycle order across all 5 vendor sort modes (`UNVERIFIED`).
+    pub const ALL: [VendorSortMode; 5] = [
+        VendorSortMode::Type,
+        VendorSortMode::Rarity,
+        VendorSortMode::Value,
+        VendorSortMode::Level,
+        VendorSortMode::Manufacturer,
+    ];
+
+    /// Advances to the next sort mode (`[PgDn]`), wrapping `Manufacturer -> Type`.
+    pub const fn next(self) -> Self {
+        match self {
+            VendorSortMode::Type => VendorSortMode::Rarity,
+            VendorSortMode::Rarity => VendorSortMode::Value,
+            VendorSortMode::Value => VendorSortMode::Level,
+            VendorSortMode::Level => VendorSortMode::Manufacturer,
+            VendorSortMode::Manufacturer => VendorSortMode::Type,
+        }
+    }
+
+    /// Moves to the previous sort mode (`[PgUp]`), wrapping `Type -> Manufacturer`.
+    pub const fn prev(self) -> Self {
+        match self {
+            VendorSortMode::Type => VendorSortMode::Manufacturer,
+            VendorSortMode::Rarity => VendorSortMode::Type,
+            VendorSortMode::Value => VendorSortMode::Rarity,
+            VendorSortMode::Level => VendorSortMode::Value,
+            VendorSortMode::Manufacturer => VendorSortMode::Level,
+        }
+    }
+
+    /// Steps by `delta` (`+1` next / `-1` prev) with clean Euclidean wrap-around.
+    pub const fn step(self, delta: i32) -> Self {
+        let cur = match self {
+            VendorSortMode::Type => 0i64,
+            VendorSortMode::Rarity => 1i64,
+            VendorSortMode::Value => 2i64,
+            VendorSortMode::Level => 3i64,
+            VendorSortMode::Manufacturer => 4i64,
+        };
+        let next = (cur + delta as i64).rem_euclid(Self::ALL.len() as i64) as usize;
+        Self::ALL[next]
+    }
+
+    /// Uppercase display label rendered in the vendor header/footer sort badge (`UNVERIFIED`).
+    pub const fn label(self) -> &'static str {
+        match self {
+            VendorSortMode::Type => "TYPE",
+            VendorSortMode::Rarity => "RARITY",
+            VendorSortMode::Value => "VALUE",
+            VendorSortMode::Level => "LEVEL",
+            VendorSortMode::Manufacturer => "MANUFACTURER",
+        }
+    }
+}
+
+/// Source slot backing one row on the vendor SELL tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VendorSellSource {
+    /// Raw index into [`InventoryState::backpack`].
+    Backpack(usize),
+    /// Raw index into [`PlayLoadout::slots`].
+    EquippedWeapon(usize),
+}
+
+/// Deterministic Sell-tab row descriptor tying a displayed Sell row back to its live backpack or
+/// equipped loadout source slot (`UNVERIFIED` host sorting projection).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct VendorSellEntry {
+    pub source: VendorSellSource,
+    pub title: String,
+    pub subtitle: String,
+    pub rarity_name: String,
+    pub rarity_color: [f32; 3],
+    pub item_level: i32,
+    pub monetary_value: i32,
+    pub sell_price: i32,
+    pub manufacturer: String,
+    pub mark: ItemMark,
+    pub type_rank: (u8, usize),
+}
+
+/// Semantic direction of a stat comparison delta (`Better` = green up-arrow, `Worse` = red
+/// down-arrow; **UNVERIFIED** host comparison polarity).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum VendorStatDeltaKind {
+    #[default]
+    None,
+    Better,
+    Worse,
+    Equal,
+}
+
+impl VendorStatDeltaKind {
+    /// Scaleform `ItemCard.SetTopStat` arrow frame label (`"up"`, `"down"`, `"blank"`).
+    pub const fn arrow_label(self) -> &'static str {
+        match self {
+            VendorStatDeltaKind::Better => "up",
+            VendorStatDeltaKind::Worse => "down",
+            VendorStatDeltaKind::None | VendorStatDeltaKind::Equal => "blank",
+        }
+    }
+
+    /// Display tint hex (`VENDOR_COMPARE_BETTER_HEX` green, `VENDOR_COMPARE_WORSE_HEX` red,
+    /// `VENDOR_COMPARE_EQUAL_HEX` neutral; `UNVERIFIED`).
+    pub const fn color_hex(self) -> u32 {
+        match self {
+            VendorStatDeltaKind::Better => VENDOR_COMPARE_BETTER_HEX,
+            VendorStatDeltaKind::Worse => VENDOR_COMPARE_WORSE_HEX,
+            VendorStatDeltaKind::None | VendorStatDeltaKind::Equal => VENDOR_COMPARE_EQUAL_HEX,
+        }
+    }
+
+    pub const fn is_better(self) -> bool {
+        matches!(self, VendorStatDeltaKind::Better)
+    }
+
+    pub const fn is_worse(self) -> bool {
+        matches!(self, VendorStatDeltaKind::Worse)
+    }
+}
+
+/// Exact stat delta computed between a candidate vendor/sell item and the player's equipped item
+/// in the matching slot (**UNVERIFIED** host comparison model).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct VendorCompareStatDelta {
+    pub key: String,
+    pub label: String,
+    pub candidate_value: f64,
+    pub equipped_value: f64,
+    /// Signed numeric difference `candidate_value - equipped_value`.
+    pub raw_delta: f64,
+    /// True when higher values are better (`false` for Reload Speed & Recharge Delay where lower
+    /// time in seconds is better / green up-arrow).
+    pub higher_is_better: bool,
+    pub delta_kind: VendorStatDeltaKind,
+    pub candidate_display: String,
+    pub equipped_display: String,
+    pub formatted_delta: String,
+    pub color_hex: u32,
+}
+
+/// Stat row snapshot for rendering the equipped item inside `{tpi}.compareCard` (`UNVERIFIED`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VendorCompareCardStatRow {
+    pub label: String,
+    pub display: String,
+    pub icon: String,
+    pub pellets: Option<u32>,
+}
+
+/// Complete side-by-side Compare Mode snapshot linking the selected vendor/sell item with the
+/// player's compared equipped slot and exact stat deltas (**UNVERIFIED** host comparison state).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct VendorCompareSnapshot {
+    pub candidate_title: String,
+    pub candidate_subtitle: String,
+    pub candidate_rarity_name: String,
+    pub candidate_rarity_color: [f32; 3],
+    pub candidate_level: u32,
+    pub candidate_value: i32,
+    pub equipped_slot_index: usize,
+    pub equipped_slot_label: String,
+    pub equipped_title: String,
+    pub equipped_subtitle: String,
+    pub equipped_rarity_name: String,
+    pub equipped_rarity_color: [f32; 3],
+    pub equipped_level: u32,
+    pub equipped_value: i32,
+    pub equipped_manufacturer: String,
+    pub equipped_type_icon: Option<String>,
+    pub equipped_element: Option<String>,
+    pub equipped_stats: Vec<VendorCompareCardStatRow>,
+    pub equipped_fun_stats_markup: Option<String>,
+    pub equipped_flavor: Option<String>,
+    /// Exact stat deltas (Damage, Accuracy, Fire Rate, Reload Speed, Magazine Size, Capacity,
+    /// Recharge Delay, Recharge Rate, Value, plus any extra gear stats).
+    pub stat_deltas: Vec<VendorCompareStatDelta>,
+    /// Total number of cyclable equipped slots for the compared item category.
+    pub cyclable_slot_count: usize,
+}
+
+/// Outcome of batch-selling all backpack `ItemMark::Junk` (`Trash`) items (`[Delete]`; **UNVERIFIED**).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VendorSellTrashOutcome {
+    pub sold_count: usize,
+    pub total_cash_gained: u32,
+    pub audio_cue: WorldAudioCue,
+    pub toast: String,
+    pub succeeded: bool,
+}
+
+/// 3D renderable item descriptor exposed while `[F]` Inspect mode is active so `play/drawer.rs`
+/// and `inventory_scene.rs` / `inventory_thumbs.rs` can render the inspected item on the turntable
+/// (**UNVERIFIED**).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub enum VendorInspectTarget {
+    Weapon {
+        title: String,
+        rarity_name: String,
+        rarity_color: [f32; 3],
+        slot: Box<LoadoutSlot>,
+    },
+    Gear {
+        title: String,
+        rarity_name: String,
+        rarity_color: [f32; 3],
+        slot_kind: GearSlotKind,
+        visual: GearVisualSpec,
+        item: Box<GearItem>,
+    },
+    Consumable {
+        title: String,
+        category: String,
+        rarity_color: [f32; 3],
+        visual: GearVisualSpec,
+    },
+}
+
+impl VendorInspectTarget {
+    /// Human-readable title of the inspected item.
+    pub fn title(&self) -> &str {
+        match self {
+            VendorInspectTarget::Weapon { title, .. }
+            | VendorInspectTarget::Gear { title, .. }
+            | VendorInspectTarget::Consumable { title, .. } => title.as_str(),
+        }
+    }
+
+    /// True when this target represents a 3D weapon rather than gear or consumable.
+    pub const fn is_weapon(&self) -> bool {
+        matches!(self, VendorInspectTarget::Weapon { .. })
+    }
+}
+
+/// Outcome of pressing `[Esc]` while a vendor screen is open: exits `[F]` 3D Inspect first, then
+/// `[E]` Compare mode, and only closes the vendor once neither sub-mode is active (**UNVERIFIED**).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VendorEscapeAction {
+    ExitedInspect,
+    ExitedCompare,
+    ClosedVendor(WorldAudioCue),
+    AlreadyClosed,
 }
 
 /// Payload carried by one [`BuyBackEntry`], preserving the exact sold weapon or gear item.
@@ -441,6 +724,9 @@ struct VendorPoolRestockState {
     machine_specs: Vec<Option<MachinePoolSpec>>,
 }
 
+/// Type alias for [`VendorsState`] (`VendorState` convenience name).
+pub type VendorState = VendorsState;
+
 /// Interactive Sanctuary vending machine controller owned by [`crate::play::PlayWorld`].
 #[derive(Debug, Clone)]
 pub struct VendorsState {
@@ -467,6 +753,25 @@ pub struct VendorsState {
     page: VendorPage,
     selected_index: usize,
     toast: Option<(String, bool, f32)>,
+    /// Active `[PgUp]` / `[PgDn]` sort mode (`Type` -> `Rarity` -> `Value` -> `Level` -> `Manufacturer`; `UNVERIFIED`).
+    sort_mode: VendorSortMode,
+    /// True once the player or caller explicitly invokes sort cycling/selection (keeps raw default order untouched
+    /// for backwards compatibility until sort is requested).
+    sort_applied: bool,
+    /// True while `[E]` side-by-side Compare Mode is open (`UNVERIFIED`).
+    compare_active: bool,
+    /// Currently compared equipped slot index (`0..4` for weapons, `4..8` for Shield/GrenadeMod/ClassMod/Relic).
+    compare_equipped_slot: usize,
+    /// True while `[F]` 3D item inspection mode is open (`UNVERIFIED`).
+    inspect_active: bool,
+    /// 3D Inspect turntable yaw angle in degrees (`0.0..360.0`; `UNVERIFIED`).
+    inspect_yaw_deg: f32,
+    /// 3D Inspect turntable pitch angle in degrees (`-70.0..=70.0`; `UNVERIFIED`).
+    inspect_pitch_deg: f32,
+    /// 3D Inspect camera zoom multiplier (`0.6..=2.0`; `UNVERIFIED`).
+    inspect_zoom: f32,
+    /// Active inspected 3D item descriptor exposed to `play/drawer.rs` / `inventory_scene.rs` (`UNVERIFIED`).
+    inspect_target: Option<VendorInspectTarget>,
     /// Optional decoded 3D `Skel_WeaponVendingMachine` mesh + per-kind cooked MIC textures (`UNVERIFIED`).
     visuals: VendorVisualAssets,
 }
@@ -496,6 +801,15 @@ impl VendorsState {
             page: VendorPage::Buy,
             selected_index: 0,
             toast: None,
+            sort_mode: VendorSortMode::Type,
+            sort_applied: false,
+            compare_active: false,
+            compare_equipped_slot: 0,
+            inspect_active: false,
+            inspect_yaw_deg: 0.0,
+            inspect_pitch_deg: 0.0,
+            inspect_zoom: VENDOR_INSPECT_ZOOM_DEFAULT,
+            inspect_target: None,
             visuals: VendorVisualAssets::default(),
         }
     }
@@ -554,6 +868,15 @@ impl VendorsState {
             page: VendorPage::Buy,
             selected_index: 0,
             toast: None,
+            sort_mode: VendorSortMode::Type,
+            sort_applied: false,
+            compare_active: false,
+            compare_equipped_slot: 0,
+            inspect_active: false,
+            inspect_yaw_deg: 0.0,
+            inspect_pitch_deg: 0.0,
+            inspect_zoom: VENDOR_INSPECT_ZOOM_DEFAULT,
+            inspect_target: None,
             visuals: VendorVisualAssets::default(),
         }
     }
@@ -712,6 +1035,15 @@ impl VendorsState {
             page: VendorPage::Buy,
             selected_index: 0,
             toast: None,
+            sort_mode: VendorSortMode::Type,
+            sort_applied: false,
+            compare_active: false,
+            compare_equipped_slot: 0,
+            inspect_active: false,
+            inspect_yaw_deg: 0.0,
+            inspect_pitch_deg: 0.0,
+            inspect_zoom: VENDOR_INSPECT_ZOOM_DEFAULT,
+            inspect_target: None,
             visuals,
         }
     }
@@ -754,6 +1086,15 @@ impl VendorsState {
             page: VendorPage::Buy,
             selected_index: 0,
             toast: None,
+            sort_mode: VendorSortMode::Type,
+            sort_applied: false,
+            compare_active: false,
+            compare_equipped_slot: 0,
+            inspect_active: false,
+            inspect_yaw_deg: 0.0,
+            inspect_pitch_deg: 0.0,
+            inspect_zoom: VENDOR_INSPECT_ZOOM_DEFAULT,
+            inspect_target: None,
             visuals: VendorVisualAssets::default(),
         }
     }
@@ -953,9 +1294,13 @@ impl VendorsState {
     /// `05_real_vendor_weapons_buy.png`), falling back to `0` when every row is featured or stock is
     /// empty.
     fn default_buy_selected_index(&self, machine_idx: usize) -> usize {
-        self.machines
-            .get(machine_idx)
-            .and_then(|m| m.stock.iter().position(|item| !item.featured))
+        let Some(machine) = self.machines.get(machine_idx) else {
+            return 0;
+        };
+        let order = self.sorted_buy_indices(machine_idx);
+        order
+            .iter()
+            .position(|&raw_idx| machine.stock.get(raw_idx).is_some_and(|item| !item.featured))
             .unwrap_or(0)
     }
 
@@ -976,16 +1321,46 @@ impl VendorsState {
         self.page = VendorPage::Buy;
         self.selected_index = self.default_buy_selected_index(idx);
         self.toast = None;
+        self.compare_active = false;
+        self.inspect_active = false;
+        self.inspect_target = None;
+        self.inspect_yaw_deg = 0.0;
+        self.inspect_pitch_deg = 0.0;
+        self.inspect_zoom = VENDOR_INSPECT_ZOOM_DEFAULT;
         Some(WorldAudioCue::VendorOpen)
     }
 
-    /// Closes the open vending machine overlay.
+    /// Closes the open vending machine overlay, exiting Compare and 3D Inspect sub-modes cleanly.
     pub fn close(&mut self) -> Option<WorldAudioCue> {
         if self.open_machine.take().is_some() {
             self.toast = None;
+            self.compare_active = false;
+            self.inspect_active = false;
+            self.inspect_target = None;
             Some(WorldAudioCue::VendorClose)
         } else {
             None
+        }
+    }
+
+    /// Handles `[Esc]` with BL2's layered cancel hierarchy (`UNVERIFIED`): exits `[F]` 3D Inspect
+    /// first, then `[E]` Compare mode, and closes the vendor only when neither sub-mode is active.
+    pub fn handle_escape(&mut self) -> VendorEscapeAction {
+        if !self.is_open() {
+            return VendorEscapeAction::AlreadyClosed;
+        }
+        if self.inspect_active {
+            self.inspect_active = false;
+            self.inspect_target = None;
+            return VendorEscapeAction::ExitedInspect;
+        }
+        if self.compare_active {
+            self.compare_active = false;
+            return VendorEscapeAction::ExitedCompare;
+        }
+        match self.close() {
+            Some(cue) => VendorEscapeAction::ClosedVendor(cue),
+            None => VendorEscapeAction::AlreadyClosed,
         }
     }
 
@@ -1004,6 +1379,9 @@ impl VendorsState {
         };
         self.page = next;
         self.tab = next.as_legacy_tab();
+        self.compare_active = false;
+        self.inspect_active = false;
+        self.inspect_target = None;
         self.selected_index = match next {
             VendorPage::Buy => self.default_buy_selected_index(m_idx),
             VendorPage::Sell | VendorPage::BuyBack => 0,
@@ -1021,6 +1399,9 @@ impl VendorsState {
             VendorTab::Buy => VendorPage::Buy,
             VendorTab::Sell => VendorPage::Sell,
         };
+        self.compare_active = false;
+        self.inspect_active = false;
+        self.inspect_target = None;
         self.selected_index = match self.page {
             VendorPage::Buy => self.default_buy_selected_index(m_idx),
             VendorPage::Sell | VendorPage::BuyBack => 0,
@@ -1035,6 +1416,9 @@ impl VendorsState {
         };
         self.page = page;
         self.tab = page.as_legacy_tab();
+        self.compare_active = false;
+        self.inspect_active = false;
+        self.inspect_target = None;
         self.selected_index = match page {
             VendorPage::Buy => self.default_buy_selected_index(m_idx),
             VendorPage::Sell | VendorPage::BuyBack => 0,
@@ -1058,7 +1442,11 @@ impl VendorsState {
     }
 
     /// Moves the selection cursor by `delta` (`-1` up, `+1` down) with wrap-around across active tab rows.
+    /// Ignored while `[F]` 3D Inspect mode is active so inspecting an item never silently changes selection.
     pub fn move_selection(&mut self, delta: i32, loadout_len: usize) {
+        if self.inspect_active {
+            return;
+        }
         let count = self.active_row_count(loadout_len);
         if count == 0 || delta == 0 {
             self.selected_index = 0;
@@ -1099,11 +1487,12 @@ impl VendorsState {
         m_idx: usize,
         ctx: &mut VendorTransactionContext<'_>,
     ) -> Option<VendorConfirmOutcome> {
-        let stock_len = self.machines.get(m_idx)?.stock.len();
-        if stock_len == 0 {
+        let order = self.sorted_buy_indices(m_idx);
+        if order.is_empty() {
             return None;
         }
-        let idx = self.selected_index.min(stock_len - 1);
+        let display_idx = self.selected_index.min(order.len() - 1);
+        let idx = order[display_idx];
         let rolled_gear_for_row = self.rolled_gear_for(m_idx, idx).cloned();
         let machine = self.machines.get_mut(m_idx)?;
         let item = &mut machine.stock[idx];
@@ -1394,10 +1783,10 @@ impl VendorsState {
     }
 
     fn confirm_sell(&mut self, ctx: &mut VendorTransactionContext<'_>) -> Option<VendorConfirmOutcome> {
+        let entries = self.sorted_sell_entries(ctx.loadout.as_deref(), ctx.inventory.as_deref());
         let bp_len = ctx.inventory.as_ref().map_or(0, |inv| inv.backpack.len());
         let lo_len = ctx.loadout.as_ref().map_or(0, |lo| lo.slots.len());
-        let total_rows = bp_len + lo_len;
-        if total_rows == 0 {
+        if entries.is_empty() {
             let msg = "NO ITEMS TO SELL".to_string();
             self.set_toast(&msg, true);
             return Some(VendorConfirmOutcome {
@@ -1409,88 +1798,90 @@ impl VendorsState {
                 health_changed: false,
             });
         }
-        let idx = self.selected_index.min(total_rows - 1);
-        if idx < bp_len {
-            let inv = ctx.inventory.as_mut()?;
-            let removed = inv.remove_backpack_at(idx)?;
-            let payout = sell_price(removed.monetary_value().max(1), removed.level() as i32).unwrap_or(1);
-            let new_money = capped_currency_amount(0, (*ctx.player_money as i32).saturating_add(payout));
-            *ctx.player_money = u32::try_from(new_money.max(0)).unwrap_or(*ctx.player_money);
-            let remaining = inv.backpack.len() + lo_len;
-            if self.selected_index >= remaining {
-                self.selected_index = remaining.saturating_sub(1);
+        let display_idx = self.selected_index.min(entries.len() - 1);
+        match entries[display_idx].source {
+            VendorSellSource::Backpack(bp_idx) => {
+                let inv = ctx.inventory.as_mut()?;
+                let removed = inv.remove_backpack_at(bp_idx)?;
+                let payout = sell_price(removed.monetary_value().max(1), removed.level() as i32).unwrap_or(1);
+                let new_money = capped_currency_amount(0, (*ctx.player_money as i32).saturating_add(payout));
+                *ctx.player_money = u32::try_from(new_money.max(0)).unwrap_or(*ctx.player_money);
+                let remaining = inv.backpack.len() + lo_len;
+                if self.selected_index >= remaining {
+                    self.selected_index = remaining.saturating_sub(1);
+                }
+                let title = removed.title();
+                match removed {
+                    BackpackItem::Weapon { slot, .. } => self.record_buy_back_weapon(*slot, payout),
+                    BackpackItem::Gear(gear) => self.record_buy_back_gear(gear, payout),
+                }
+                let msg = format!("SOLD {title} (+${payout})");
+                self.set_toast(&msg, false);
+                return Some(VendorConfirmOutcome {
+                    audio_cue: WorldAudioCue::VendorSell,
+                    toast: msg,
+                    succeeded: true,
+                    loadout_changed: false,
+                    ammo_family_refilled: None,
+                    health_changed: false,
+                });
             }
-            let title = removed.title();
-            match removed {
-                BackpackItem::Weapon { slot, .. } => self.record_buy_back_weapon(*slot, payout),
-                BackpackItem::Gear(gear) => self.record_buy_back_gear(gear, payout),
+            VendorSellSource::EquippedWeapon(eq_idx) => {
+                let Some(loadout) = ctx.loadout.as_mut() else {
+                    let msg = "NO WEAPONS TO SELL".to_string();
+                    self.set_toast(&msg, true);
+                    return Some(VendorConfirmOutcome {
+                        audio_cue: WorldAudioCue::VendorDenied,
+                        toast: msg,
+                        succeeded: false,
+                        loadout_changed: false,
+                        ammo_family_refilled: None,
+                        health_changed: false,
+                    });
+                };
+                if loadout.slots.len() <= 1 {
+                    let msg = "CANNOT SELL LAST WEAPON".to_string();
+                    self.set_toast(&msg, true);
+                    return Some(VendorConfirmOutcome {
+                        audio_cue: WorldAudioCue::VendorDenied,
+                        toast: msg,
+                        succeeded: false,
+                        loadout_changed: false,
+                        ammo_family_refilled: None,
+                        health_changed: false,
+                    });
+                }
+                let eq_clamped = eq_idx.min(loadout.slots.len() - 1);
+                let removed = loadout.slots.remove(eq_clamped);
+                if let Some(inv) = ctx.inventory.as_mut() {
+                    inv.remove_equipped_weapon_mark(eq_clamped);
+                }
+                if eq_clamped < loadout.active {
+                    loadout.active = loadout.active.saturating_sub(1);
+                } else if loadout.active >= loadout.slots.len() {
+                    loadout.active = loadout.slots.len().saturating_sub(1);
+                }
+                let payout = sell_price(removed.monetary_value.max(1), removed.level as i32).unwrap_or(1);
+                let new_money = capped_currency_amount(0, (*ctx.player_money as i32).saturating_add(payout));
+                *ctx.player_money = u32::try_from(new_money.max(0)).unwrap_or(*ctx.player_money);
+                let remaining = bp_len + loadout.slots.len();
+                if self.selected_index >= remaining {
+                    self.selected_index = remaining.saturating_sub(1);
+                }
+                let title = removed.formatted_title();
+                self.record_buy_back_weapon(removed, payout);
+                let msg = format!("SOLD {title} (+${payout})");
+                self.set_toast(&msg, false);
+                Some(VendorConfirmOutcome {
+                    audio_cue: WorldAudioCue::VendorSell,
+                    toast: msg,
+                    succeeded: true,
+                    loadout_changed: true,
+                    ammo_family_refilled: None,
+                    health_changed: false,
+                })
             }
-            let msg = format!("SOLD {title} (+${payout})");
-            self.set_toast(&msg, false);
-            return Some(VendorConfirmOutcome {
-                audio_cue: WorldAudioCue::VendorSell,
-                toast: msg,
-                succeeded: true,
-                loadout_changed: false,
-                ammo_family_refilled: None,
-                health_changed: false,
-            });
         }
-
-        let eq_idx = idx - bp_len;
-        let Some(loadout) = ctx.loadout.as_mut() else {
-            let msg = "NO WEAPONS TO SELL".to_string();
-            self.set_toast(&msg, true);
-            return Some(VendorConfirmOutcome {
-                audio_cue: WorldAudioCue::VendorDenied,
-                toast: msg,
-                succeeded: false,
-                loadout_changed: false,
-                ammo_family_refilled: None,
-                health_changed: false,
-            });
-        };
-        if loadout.slots.len() <= 1 {
-            let msg = "CANNOT SELL LAST WEAPON".to_string();
-            self.set_toast(&msg, true);
-            return Some(VendorConfirmOutcome {
-                audio_cue: WorldAudioCue::VendorDenied,
-                toast: msg,
-                succeeded: false,
-                loadout_changed: false,
-                ammo_family_refilled: None,
-                health_changed: false,
-            });
-        }
-        let eq_clamped = eq_idx.min(loadout.slots.len() - 1);
-        let removed = loadout.slots.remove(eq_clamped);
-        if let Some(inv) = ctx.inventory.as_mut() {
-            inv.remove_equipped_weapon_mark(eq_clamped);
-        }
-        if eq_clamped < loadout.active {
-            loadout.active = loadout.active.saturating_sub(1);
-        } else if loadout.active >= loadout.slots.len() {
-            loadout.active = loadout.slots.len().saturating_sub(1);
-        }
-        let payout = sell_price(removed.monetary_value.max(1), removed.level as i32).unwrap_or(1);
-        let new_money = capped_currency_amount(0, (*ctx.player_money as i32).saturating_add(payout));
-        *ctx.player_money = u32::try_from(new_money.max(0)).unwrap_or(*ctx.player_money);
-        let remaining = bp_len + loadout.slots.len();
-        if self.selected_index >= remaining {
-            self.selected_index = remaining.saturating_sub(1);
-        }
-        let title = removed.formatted_title();
-        self.record_buy_back_weapon(removed, payout);
-        let msg = format!("SOLD {title} (+${payout})");
-        self.set_toast(&msg, false);
-        Some(VendorConfirmOutcome {
-            audio_cue: WorldAudioCue::VendorSell,
-            toast: msg,
-            succeeded: true,
-            loadout_changed: true,
-            ammo_family_refilled: None,
-            health_changed: false,
-        })
     }
 
     fn record_buy_back_weapon(&mut self, slot: LoadoutSlot, monetary_value: i32) {
@@ -1539,7 +1930,9 @@ impl VendorsState {
                 health_changed: false,
             });
         }
-        let idx = self.selected_index.min(self.buy_back.len() - 1);
+        let order = self.sorted_buy_back_indices();
+        let display_idx = self.selected_index.min(order.len() - 1);
+        let idx = order[display_idx];
         let price_u32 = u32::try_from(self.buy_back[idx].monetary_value.max(0)).unwrap_or(u32::MAX);
 
         // Pre-validate capacity before deducting funds or popping the buy-back entry.
@@ -1801,9 +2194,11 @@ impl VendorsState {
         let countdown_text = format_countdown_mm_ss(self.reset_state.seconds_until_reset);
         let (rows, featured) = match self.page {
             VendorPage::Buy => {
+                let order = self.sorted_buy_indices(m_idx);
                 let mut featured_row = None;
-                let mut list = Vec::with_capacity(machine.stock.len());
-                for item in &machine.stock {
+                let mut list = Vec::with_capacity(order.len());
+                for raw_idx in order {
+                    let item = &machine.stock[raw_idx];
                     let affordable = match (&item.kind, item.currency) {
                         (VendorItemKind::BackpackSdu { .. }, VendorCurrency::Eridium) => {
                             !item.sold_out
@@ -1834,60 +2229,40 @@ impl VendorsState {
                 (list, featured_row)
             }
             VendorPage::Sell => {
-                let mut list: Vec<VendorRowView> = Vec::new();
-                if let Some(inv) = inventory {
-                    for item in &inv.backpack {
-                        let val = sell_price(item.monetary_value().max(1), item.level() as i32).unwrap_or(1);
-                        let tag = match item.mark() {
-                            ItemMark::Junk => "[BP/JUNK]",
-                            ItemMark::Favorite => "[BP/FAV]",
-                            ItemMark::None => "[BP]",
-                        };
-                        list.push(VendorRowView {
-                            title: format!("{tag} {}", item.title()),
-                            subtitle: format!("LV {} {} {}", item.level(), item.manufacturer(), item.category_label()),
-                            rarity_name: item.rarity_name().to_string(),
-                            rarity_color: item.rarity_color(),
-                            price: val,
-                            currency_symbol: "$".to_string(),
-                            featured: false,
-                            sold_out: false,
-                            affordable: true,
-                        });
-                    }
-                }
-                if let Some(lo) = loadout {
-                    for (i, s) in lo.slots.iter().enumerate() {
-                        let val = sell_price(s.monetary_value.max(1), s.level as i32).unwrap_or(1);
-                        list.push(VendorRowView {
-                            title: format!("[{}] {}", i + 1, s.formatted_title()),
-                            subtitle: format!("LV {} {} {}", s.level, s.manufacturer, s.weapon_type.label()),
-                            rarity_name: s.rarity_name.clone(),
-                            rarity_color: s.rarity_color,
-                            price: val,
-                            currency_symbol: "$".to_string(),
-                            featured: false,
-                            sold_out: false,
-                            affordable: true,
-                        });
-                    }
-                }
-                (list, None)
-            }
-            VendorPage::BuyBack => {
-                let list: Vec<VendorRowView> = self
-                    .buy_back
-                    .iter()
+                let entries = self.sorted_sell_entries(loadout, inventory);
+                let list: Vec<VendorRowView> = entries
+                    .into_iter()
                     .map(|entry| VendorRowView {
-                        title: entry.title.clone(),
-                        subtitle: entry.subtitle.clone(),
-                        rarity_name: entry.rarity_name.clone(),
+                        title: entry.title,
+                        subtitle: entry.subtitle,
+                        rarity_name: entry.rarity_name,
                         rarity_color: entry.rarity_color,
-                        price: entry.monetary_value,
+                        price: entry.sell_price,
                         currency_symbol: "$".to_string(),
                         featured: false,
                         sold_out: false,
-                        affordable: i64::from(player_money) >= i64::from(entry.monetary_value.max(0)),
+                        affordable: true,
+                    })
+                    .collect();
+                (list, None)
+            }
+            VendorPage::BuyBack => {
+                let order = self.sorted_buy_back_indices();
+                let list: Vec<VendorRowView> = order
+                    .into_iter()
+                    .map(|raw_idx| {
+                        let entry = &self.buy_back[raw_idx];
+                        VendorRowView {
+                            title: entry.title.clone(),
+                            subtitle: entry.subtitle.clone(),
+                            rarity_name: entry.rarity_name.clone(),
+                            rarity_color: entry.rarity_color,
+                            price: entry.monetary_value,
+                            currency_symbol: "$".to_string(),
+                            featured: false,
+                            sold_out: false,
+                            affordable: i64::from(player_money) >= i64::from(entry.monetary_value.max(0)),
+                        }
                     })
                     .collect();
                 (list, None)
@@ -1910,6 +2285,881 @@ impl VendorsState {
             toast: self.toast.as_ref().map(|(msg, _, _)| msg.clone()),
             toast_is_error: self.toast.as_ref().is_some_and(|(_, err, _)| *err),
         })
+    }
+
+    // -------------------------------------------------------------------------------------------- Sort Modes ([PgUp] / [PgDn])
+
+    /// Currently active [`VendorSortMode`] (`Type` by default; `UNVERIFIED`).
+    pub const fn sort_mode(&self) -> VendorSortMode {
+        self.sort_mode
+    }
+
+    /// True once sorting has been explicitly selected or cycled via `[PgUp]`/`[PgDn]`.
+    pub const fn is_sort_applied(&self) -> bool {
+        self.sort_applied
+    }
+
+    /// Activates `mode` deterministically across Buy, Sell, and Buy Back lists, resetting cursor to
+    /// the top shelf row (`UNVERIFIED`).
+    pub fn set_sort_mode(&mut self, mode: VendorSortMode) -> VendorSortMode {
+        self.sort_mode = mode;
+        self.sort_applied = true;
+        if let Some(m_idx) = self.open_machine {
+            self.selected_index = match self.page {
+                VendorPage::Buy => self.default_buy_selected_index(m_idx),
+                VendorPage::Sell | VendorPage::BuyBack => 0,
+            };
+            self.set_toast(&format!("SORT: {}", mode.label()), false);
+        }
+        mode
+    }
+
+    /// Advances to the next [`VendorSortMode`] (`[PgDn]`: `Type -> Rarity -> Value -> Level -> Manufacturer -> Type`).
+    pub fn cycle_sort_next(&mut self) -> VendorSortMode {
+        let next = self.sort_mode.next();
+        self.set_sort_mode(next)
+    }
+
+    /// Moves to the previous [`VendorSortMode`] (`[PgUp]`: `Type -> Manufacturer -> Level -> Value -> Rarity -> Type`).
+    pub fn cycle_sort_prev(&mut self) -> VendorSortMode {
+        let prev = self.sort_mode.prev();
+        self.set_sort_mode(prev)
+    }
+
+    /// Cycles [`VendorSortMode`] by `delta` (`+1` = `PgDn`, `-1` = `PgUp`) with clean wrap-around.
+    pub fn cycle_sort(&mut self, delta: i32) -> VendorSortMode {
+        if delta == 0 {
+            return self.sort_mode;
+        }
+        let next = self.sort_mode.step(delta);
+        self.set_sort_mode(next)
+    }
+
+    /// Returns raw stock indices for `machine_idx` in the active Buy-tab display order (preserving
+    /// raw stock order until sort is explicitly selected, then applying [`Self::sort_mode`]).
+    pub fn sorted_buy_indices(&self, machine_idx: usize) -> Vec<usize> {
+        let Some(machine) = self.machines.get(machine_idx) else {
+            return Vec::new();
+        };
+        if !self.sort_applied {
+            return (0..machine.stock.len()).collect();
+        }
+        self.sorted_buy_indices_for_mode(machine_idx, self.sort_mode)
+    }
+
+    /// Returns raw stock indices for `machine_idx` sorted deterministically according to `mode`,
+    /// keeping featured `ITEM OF THE DAY` rows at index 0 with stable tie-breaking (`UNVERIFIED`).
+    pub fn sorted_buy_indices_for_mode(&self, machine_idx: usize, mode: VendorSortMode) -> Vec<usize> {
+        let Some(machine) = self.machines.get(machine_idx) else {
+            return Vec::new();
+        };
+        let sidecar = self
+            .rolled_gear
+            .get(machine_idx)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        sort_vendor_stock_indices(&machine.stock, sidecar, mode)
+    }
+
+    /// Returns Sell-tab entries in the active display order (preserving backpack-then-equipped raw
+    /// order until sort is explicitly selected, then applying [`Self::sort_mode`]).
+    pub fn sorted_sell_entries(
+        &self,
+        loadout: Option<&PlayLoadout>,
+        inventory: Option<&InventoryState>,
+    ) -> Vec<VendorSellEntry> {
+        if !self.sort_applied {
+            return collect_raw_sell_entries(loadout, inventory);
+        }
+        sort_vendor_sell_entries(loadout, inventory, self.sort_mode)
+    }
+
+    /// Returns Sell-tab entries sorted deterministically according to `mode` (`UNVERIFIED`).
+    pub fn sorted_sell_entries_for_mode(
+        loadout: Option<&PlayLoadout>,
+        inventory: Option<&InventoryState>,
+        mode: VendorSortMode,
+    ) -> Vec<VendorSellEntry> {
+        sort_vendor_sell_entries(loadout, inventory, mode)
+    }
+
+    /// Returns raw Buy Back indices in the active display order (newest-first until sort is
+    /// explicitly selected, then applying [`Self::sort_mode`]).
+    pub fn sorted_buy_back_indices(&self) -> Vec<usize> {
+        if !self.sort_applied {
+            return (0..self.buy_back.len()).collect();
+        }
+        sort_buy_back_indices(&self.buy_back, self.sort_mode)
+    }
+
+    /// Returns raw Buy Back indices sorted deterministically according to `mode` (`UNVERIFIED`).
+    pub fn sorted_buy_back_indices_for_mode(&self, mode: VendorSortMode) -> Vec<usize> {
+        sort_buy_back_indices(&self.buy_back, mode)
+    }
+
+    // -------------------------------------------------------------------------------------------- Batch Sell All Trash ([Del])
+
+    /// Sells EVERY backpack weapon & gear item marked as `ItemMark::Junk` (`Trash`) in one batch,
+    /// strictly skipping equipped items, `Favorite`-marked items, and unmarked (`None`) items.
+    ///
+    /// Credits exact cash payout to `player_money`, appends every sold item to the Buy Back ring
+    /// (clearing its Trash mark so undo/buy-back does not immediately re-flag it), sets a crisp
+    /// feedback toast, and returns `(sold_count, total_cash_gained)` (**UNVERIFIED**).
+    pub fn sell_all_trash(
+        &mut self,
+        player_money: &mut u32,
+        inventory: &mut InventoryState,
+    ) -> (usize, u32) {
+        if !self.is_open() {
+            return (0, 0);
+        }
+        let mut sold_count: usize = 0;
+        let mut total_cash_gained: u32 = 0;
+        let mut idx = 0usize;
+        while idx < inventory.backpack.len() {
+            if inventory.backpack[idx].mark() != ItemMark::Junk {
+                idx += 1;
+                continue;
+            }
+            let Some(removed) = inventory.remove_backpack_at(idx) else {
+                break;
+            };
+            let payout = sell_price(removed.monetary_value().max(1), removed.level() as i32)
+                .unwrap_or(1)
+                .max(1);
+            let before = *player_money;
+            let next_money = capped_currency_amount(0, (*player_money as i32).saturating_add(payout));
+            *player_money = u32::try_from(next_money.max(0)).unwrap_or(*player_money);
+            let gained = (*player_money).saturating_sub(before);
+            total_cash_gained = total_cash_gained.saturating_add(gained);
+            sold_count += 1;
+
+            match removed {
+                BackpackItem::Weapon { slot, .. } => self.record_buy_back_weapon(*slot, payout),
+                BackpackItem::Gear(mut gear) => {
+                    gear.mark = ItemMark::None;
+                    self.record_buy_back_gear(gear, payout);
+                }
+            }
+        }
+
+        if sold_count == 0 {
+            self.set_toast("NO TRASH TO SELL", true);
+            return (0, 0);
+        }
+
+        let item_word = if sold_count == 1 { "ITEM" } else { "ITEMS" };
+        let msg = format!("SOLD {sold_count} TRASH {item_word} (+${total_cash_gained})");
+        self.set_toast(&msg, false);
+        (sold_count, total_cash_gained)
+    }
+
+    /// Context-aware `[Delete]` Sell All Trash helper returning [`VendorSellTrashOutcome`] with
+    /// `(sold_count, total_cash_gained)`, exact [`WorldAudioCue::VendorSell`] / `VendorDenied`,
+    /// toast message, and safe Sell-tab cursor clamping (`UNVERIFIED`).
+    pub fn sell_all_trash_with_outcome(
+        &mut self,
+        ctx: &mut VendorTransactionContext<'_>,
+    ) -> Option<VendorSellTrashOutcome> {
+        let _ = self.open_machine?;
+        let Some(inv) = ctx.inventory.as_mut() else {
+            let msg = "INVENTORY UNAVAILABLE".to_string();
+            self.set_toast(&msg, true);
+            return Some(VendorSellTrashOutcome {
+                sold_count: 0,
+                total_cash_gained: 0,
+                audio_cue: WorldAudioCue::VendorDenied,
+                toast: msg,
+                succeeded: false,
+            });
+        };
+        let (sold_count, total_cash_gained) = self.sell_all_trash(ctx.player_money, inv);
+        if self.page == VendorPage::Sell {
+            let lo_len = ctx.loadout.as_ref().map_or(0, |lo| lo.slots.len());
+            let remaining = inv.backpack.len() + lo_len;
+            if self.selected_index >= remaining {
+                self.selected_index = remaining.saturating_sub(1);
+            }
+        }
+        let succeeded = sold_count > 0;
+        let toast = self
+            .toast
+            .as_ref()
+            .map(|(m, _, _)| m.clone())
+            .unwrap_or_else(|| "NO TRASH TO SELL".to_string());
+        Some(VendorSellTrashOutcome {
+            sold_count,
+            total_cash_gained,
+            audio_cue: if succeeded {
+                WorldAudioCue::VendorSell
+            } else {
+                WorldAudioCue::VendorDenied
+            },
+            toast,
+            succeeded,
+        })
+    }
+
+    // -------------------------------------------------------------------------------------------- Compare Mode ([E])
+
+    /// True while side-by-side `[E]` Compare Mode is active on the open vendor screen (`UNVERIFIED`).
+    pub const fn is_compare_active(&self) -> bool {
+        self.compare_active
+    }
+
+    /// Currently compared equipped slot index (`0..4` weapons, `4..8` Shield/GrenadeMod/ClassMod/Relic).
+    pub const fn compare_equipped_slot(&self) -> usize {
+        self.compare_equipped_slot
+    }
+
+    /// Exits Compare Mode if active (`true` when it was active).
+    pub fn close_compare(&mut self) -> bool {
+        if self.compare_active {
+            self.compare_active = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Toggles `[E]` side-by-side Compare Mode between the selected vendor/sell/buy-back item and
+    /// the player's matching equipped weapon or gear slot (`UNVERIFIED`).
+    ///
+    /// Returns the new `compare_active` state (`false` if closed, non-comparable consumable, or no
+    /// matching equipped item exists).
+    pub fn toggle_compare(
+        &mut self,
+        loadout: Option<&PlayLoadout>,
+        inventory: Option<&InventoryState>,
+    ) -> bool {
+        if !self.is_open() {
+            self.compare_active = false;
+            return false;
+        }
+        if self.compare_active {
+            self.compare_active = false;
+            return false;
+        }
+        let Some(candidate) = self.selected_compare_candidate(loadout, inventory) else {
+            self.set_toast("NOTHING TO COMPARE", true);
+            return false;
+        };
+        let default_slot = match &candidate {
+            SelectedCompareCandidate::Weapon { equipped_sell_slot, .. } => {
+                let Some(lo) = loadout.filter(|l| !l.slots.is_empty()) else {
+                    self.set_toast("NO EQUIPPED WEAPON", true);
+                    return false;
+                };
+                if let Some(self_slot) = equipped_sell_slot
+                    && lo.slots.len() > 1
+                {
+                    (*self_slot + 1) % lo.slots.len()
+                } else {
+                    lo.active_index().min(lo.slots.len() - 1)
+                }
+            }
+            SelectedCompareCandidate::Gear { item, .. } => {
+                let Some(inv) = inventory else {
+                    self.set_toast("NO EQUIPPED GEAR", true);
+                    return false;
+                };
+                if inv.equipped_gear[item.slot.index()].is_some() {
+                    MAX_LOADOUT_SLOTS + item.slot.index()
+                } else if let Some(first_occ) = inv.equipped_gear.iter().position(Option::is_some) {
+                    MAX_LOADOUT_SLOTS + first_occ
+                } else {
+                    self.set_toast("NO EQUIPPED GEAR", true);
+                    return false;
+                }
+            }
+        };
+        self.inspect_active = false;
+        self.inspect_target = None;
+        self.compare_equipped_slot = default_slot;
+        self.compare_active = true;
+        true
+    }
+
+    /// Cycles the compared equipped slot by `delta` (`Left`/`Right` or `Up`/`Down` while Compare
+    /// Mode is active), wrapping cleanly across occupied equipped slots (`UNVERIFIED`).
+    pub fn cycle_compare_slot(
+        &mut self,
+        delta: i32,
+        loadout: Option<&PlayLoadout>,
+        inventory: Option<&InventoryState>,
+    ) -> Option<usize> {
+        if !self.is_open() || !self.compare_active {
+            return None;
+        }
+        let candidate = self.selected_compare_candidate(loadout, inventory)?;
+        match candidate {
+            SelectedCompareCandidate::Weapon { .. } => {
+                let count = loadout.map_or(0, |lo| lo.slots.len());
+                if count == 0 {
+                    return None;
+                }
+                let cur = self.compare_equipped_slot.min(count - 1);
+                let next = (cur as i64 + i64::from(delta)).rem_euclid(count as i64) as usize;
+                self.compare_equipped_slot = next;
+                Some(next)
+            }
+            SelectedCompareCandidate::Gear { .. } => {
+                let inv = inventory?;
+                let occupied: Vec<usize> = inv
+                    .equipped_gear
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, slot)| slot.is_some().then_some(MAX_LOADOUT_SLOTS + i))
+                    .collect();
+                if occupied.is_empty() {
+                    return None;
+                }
+                let pos = occupied
+                    .iter()
+                    .position(|&s| s == self.compare_equipped_slot)
+                    .unwrap_or(0);
+                let next_pos =
+                    (pos as i64 + i64::from(delta)).rem_euclid(occupied.len() as i64) as usize;
+                self.compare_equipped_slot = occupied[next_pos];
+                Some(self.compare_equipped_slot)
+            }
+        }
+    }
+
+    /// Builds the live [`VendorCompareSnapshot`] when Compare Mode is active, or `None` when
+    /// inactive or no matching equipped slot exists (`UNVERIFIED`).
+    pub fn compare_snapshot(
+        &self,
+        loadout: Option<&PlayLoadout>,
+        inventory: Option<&InventoryState>,
+    ) -> Option<VendorCompareSnapshot> {
+        if !self.is_open() || !self.compare_active {
+            return None;
+        }
+        self.build_compare_snapshot_for_selected(loadout, inventory, Some(self.compare_equipped_slot))
+    }
+
+    /// Computes a [`VendorCompareSnapshot`] for the currently selected vendor/sell/buy-back item
+    /// against `equipped_slot_override` (or the default matching equipped slot when `None`).
+    pub fn build_compare_snapshot_for_selected(
+        &self,
+        loadout: Option<&PlayLoadout>,
+        inventory: Option<&InventoryState>,
+        equipped_slot_override: Option<usize>,
+    ) -> Option<VendorCompareSnapshot> {
+        let candidate = self.selected_compare_candidate(loadout, inventory)?;
+        match candidate {
+            SelectedCompareCandidate::Weapon {
+                title,
+                subtitle,
+                rarity_name,
+                rarity_color,
+                level,
+                value,
+                slot: cand_slot,
+                ..
+            } => {
+                let lo = loadout.filter(|l| !l.slots.is_empty())?;
+                let eq_idx = equipped_slot_override
+                    .filter(|&i| i < lo.slots.len())
+                    .unwrap_or_else(|| lo.active_index().min(lo.slots.len() - 1));
+                let eq_slot = &lo.slots[eq_idx];
+                let stat_deltas = compare_weapon_slots(&cand_slot, eq_slot);
+                let equipped_stats = build_weapon_compare_card_rows(eq_slot);
+                let equipped_flavor = if eq_slot.card_text_lines.is_empty() {
+                    None
+                } else {
+                    Some(eq_slot.card_text_lines.join("; "))
+                };
+                Some(VendorCompareSnapshot {
+                    candidate_title: title,
+                    candidate_subtitle: subtitle,
+                    candidate_rarity_name: rarity_name,
+                    candidate_rarity_color: rarity_color,
+                    candidate_level: level,
+                    candidate_value: value,
+                    equipped_slot_index: eq_idx,
+                    equipped_slot_label: format!("EQUIPPED SLOT {}/{}", eq_idx + 1, lo.slots.len()),
+                    equipped_title: eq_slot.formatted_title(),
+                    equipped_subtitle: format!(
+                        "LV {} {} {}",
+                        eq_slot.level,
+                        eq_slot.manufacturer,
+                        eq_slot.weapon_type.label()
+                    ),
+                    equipped_rarity_name: eq_slot.rarity_name.clone(),
+                    equipped_rarity_color: eq_slot.rarity_color,
+                    equipped_level: eq_slot.level,
+                    equipped_value: eq_slot.monetary_value,
+                    equipped_manufacturer: eq_slot.manufacturer.trim().to_ascii_lowercase(),
+                    equipped_type_icon: Some(weapon_family_type_icon(eq_slot.weapon_type).to_string()),
+                    equipped_element: eq_slot
+                        .card_element
+                        .as_deref()
+                        .and_then(normalize_card_element),
+                    equipped_stats,
+                    equipped_fun_stats_markup: eq_slot.card_fun_stats_markup.clone(),
+                    equipped_flavor,
+                    stat_deltas,
+                    cyclable_slot_count: lo.slots.len(),
+                })
+            }
+            SelectedCompareCandidate::Gear {
+                title,
+                subtitle,
+                rarity_name,
+                rarity_color,
+                level,
+                value,
+                item: cand_gear,
+            } => {
+                let inv = inventory?;
+                let occupied_count = inv.equipped_gear.iter().filter(|g| g.is_some()).count();
+                if occupied_count == 0 {
+                    return None;
+                }
+                let desired_gear_idx = equipped_slot_override
+                    .and_then(|slot| slot.checked_sub(MAX_LOADOUT_SLOTS))
+                    .filter(|&i| i < inv.equipped_gear.len() && inv.equipped_gear[i].is_some())
+                    .or_else(|| {
+                        inv.equipped_gear[cand_gear.slot.index()]
+                            .is_some()
+                            .then_some(cand_gear.slot.index())
+                    })
+                    .or_else(|| inv.equipped_gear.iter().position(Option::is_some))?;
+                let eq_gear = inv.equipped_gear[desired_gear_idx].as_ref()?;
+                let stat_deltas = compare_gear_items(&cand_gear, eq_gear);
+                let equipped_stats: Vec<VendorCompareCardStatRow> = eq_gear
+                    .stats
+                    .iter()
+                    .map(|s| VendorCompareCardStatRow {
+                        label: s.label.clone(),
+                        display: s.display.clone(),
+                        icon: crate::inventory::gear_stat_icon(&s.key).to_string(),
+                        pellets: None,
+                    })
+                    .collect();
+                Some(VendorCompareSnapshot {
+                    candidate_title: title,
+                    candidate_subtitle: subtitle,
+                    candidate_rarity_name: rarity_name,
+                    candidate_rarity_color: rarity_color,
+                    candidate_level: level,
+                    candidate_value: value,
+                    equipped_slot_index: MAX_LOADOUT_SLOTS + desired_gear_idx,
+                    equipped_slot_label: format!("EQUIPPED {}", eq_gear.slot.label().to_ascii_uppercase()),
+                    equipped_title: eq_gear.title.clone(),
+                    equipped_subtitle: format!(
+                        "LV {} {} {}",
+                        eq_gear.level,
+                        eq_gear.manufacturer,
+                        eq_gear.slot.label()
+                    ),
+                    equipped_rarity_name: eq_gear.rarity_name.clone(),
+                    equipped_rarity_color: eq_gear.rarity_color,
+                    equipped_level: eq_gear.level,
+                    equipped_value: eq_gear.monetary_value,
+                    equipped_manufacturer: eq_gear.manufacturer.trim().to_ascii_lowercase(),
+                    equipped_type_icon: Some(eq_gear.slot.movie_type_icon().to_string()),
+                    equipped_element: eq_gear.element.clone(),
+                    equipped_stats,
+                    equipped_fun_stats_markup: eq_gear.fun_stats_markup.clone(),
+                    equipped_flavor: eq_gear.flavor.clone(),
+                    stat_deltas,
+                    cyclable_slot_count: occupied_count,
+                })
+            }
+        }
+    }
+
+    fn selected_compare_candidate(
+        &self,
+        loadout: Option<&PlayLoadout>,
+        inventory: Option<&InventoryState>,
+    ) -> Option<SelectedCompareCandidate> {
+        let m_idx = self.open_machine?;
+        match self.page {
+            VendorPage::Buy => {
+                let machine = self.machines.get(m_idx)?;
+                let order = self.sorted_buy_indices(m_idx);
+                if order.is_empty() {
+                    return None;
+                }
+                let raw_idx = order[self.selected_index.min(order.len() - 1)];
+                let stock = machine.stock.get(raw_idx)?;
+                if let Some(gear) = self.rolled_gear_for(m_idx, raw_idx) {
+                    return Some(SelectedCompareCandidate::Gear {
+                        title: stock.title.clone(),
+                        subtitle: stock.subtitle.clone(),
+                        rarity_name: stock.rarity_name.clone(),
+                        rarity_color: stock.rarity_color,
+                        level: gear.level,
+                        value: stock.price,
+                        item: gear.clone(),
+                    });
+                }
+                match &stock.kind {
+                    VendorItemKind::Weapon { slot } => Some(SelectedCompareCandidate::Weapon {
+                        title: stock.title.clone(),
+                        subtitle: stock.subtitle.clone(),
+                        rarity_name: stock.rarity_name.clone(),
+                        rarity_color: stock.rarity_color,
+                        level: slot.level,
+                        value: stock.price,
+                        slot: (**slot).clone(),
+                        equipped_sell_slot: None,
+                    }),
+                    VendorItemKind::Gear { category, description } => {
+                        let slot_kind = GearSlotKind::from_category_hint(category)?;
+                        let gear = gear_item_from_vendor(
+                            0,
+                            slot_kind,
+                            &stock.title,
+                            &stock.rarity_name,
+                            u32::try_from(stock.item_level.max(1)).unwrap_or(1),
+                            stock.monetary_value,
+                            description,
+                        );
+                        Some(SelectedCompareCandidate::Gear {
+                            title: stock.title.clone(),
+                            subtitle: stock.subtitle.clone(),
+                            rarity_name: stock.rarity_name.clone(),
+                            rarity_color: stock.rarity_color,
+                            level: gear.level,
+                            value: stock.price,
+                            item: gear,
+                        })
+                    }
+                    VendorItemKind::Ammo { .. }
+                    | VendorItemKind::Health { .. }
+                    | VendorItemKind::BackpackSdu { .. }
+                    | VendorItemKind::EridiumPreview { .. } => None,
+                }
+            }
+            VendorPage::Sell => {
+                let entries = self.sorted_sell_entries(loadout, inventory);
+                if entries.is_empty() {
+                    return None;
+                }
+                let entry = &entries[self.selected_index.min(entries.len() - 1)];
+                match entry.source {
+                    VendorSellSource::Backpack(bp_idx) => {
+                        let item = inventory?.backpack.get(bp_idx)?;
+                        match item {
+                            BackpackItem::Weapon { slot, .. } => Some(SelectedCompareCandidate::Weapon {
+                                title: slot.formatted_title(),
+                                subtitle: entry.subtitle.clone(),
+                                rarity_name: slot.rarity_name.clone(),
+                                rarity_color: slot.rarity_color,
+                                level: slot.level,
+                                value: entry.sell_price,
+                                slot: (**slot).clone(),
+                                equipped_sell_slot: None,
+                            }),
+                            BackpackItem::Gear(gear) => Some(SelectedCompareCandidate::Gear {
+                                title: gear.title.clone(),
+                                subtitle: entry.subtitle.clone(),
+                                rarity_name: gear.rarity_name.clone(),
+                                rarity_color: gear.rarity_color,
+                                level: gear.level,
+                                value: entry.sell_price,
+                                item: gear.clone(),
+                            }),
+                        }
+                    }
+                    VendorSellSource::EquippedWeapon(eq_idx) => {
+                        let slot = loadout?.slots.get(eq_idx)?;
+                        Some(SelectedCompareCandidate::Weapon {
+                            title: slot.formatted_title(),
+                            subtitle: entry.subtitle.clone(),
+                            rarity_name: slot.rarity_name.clone(),
+                            rarity_color: slot.rarity_color,
+                            level: slot.level,
+                            value: entry.sell_price,
+                            slot: slot.clone(),
+                            equipped_sell_slot: Some(eq_idx),
+                        })
+                    }
+                }
+            }
+            VendorPage::BuyBack => {
+                let order = self.sorted_buy_back_indices();
+                if order.is_empty() {
+                    return None;
+                }
+                let entry = self.buy_back.get(order[self.selected_index.min(order.len() - 1)])?;
+                match &entry.kind {
+                    BuyBackItemKind::Weapon(slot) => Some(SelectedCompareCandidate::Weapon {
+                        title: entry.title.clone(),
+                        subtitle: entry.subtitle.clone(),
+                        rarity_name: entry.rarity_name.clone(),
+                        rarity_color: entry.rarity_color,
+                        level: slot.level,
+                        value: entry.monetary_value,
+                        slot: (**slot).clone(),
+                        equipped_sell_slot: None,
+                    }),
+                    BuyBackItemKind::Gear(gear) => Some(SelectedCompareCandidate::Gear {
+                        title: entry.title.clone(),
+                        subtitle: entry.subtitle.clone(),
+                        rarity_name: entry.rarity_name.clone(),
+                        rarity_color: entry.rarity_color,
+                        level: gear.level,
+                        value: entry.monetary_value,
+                        item: (**gear).clone(),
+                    }),
+                }
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------------------------- 3D Inspect Mode ([F])
+
+    /// True while `[F]` 3D item inspection mode is active (`UNVERIFIED`).
+    pub const fn is_inspect_active(&self) -> bool {
+        self.inspect_active
+    }
+
+    /// Current 3D Inspect turntable yaw angle in degrees (`0.0..360.0`; `UNVERIFIED`).
+    pub const fn inspect_yaw_deg(&self) -> f32 {
+        self.inspect_yaw_deg
+    }
+
+    /// Current 3D Inspect turntable pitch angle in degrees (`-70.0..=70.0`; `UNVERIFIED`).
+    pub const fn inspect_pitch_deg(&self) -> f32 {
+        self.inspect_pitch_deg
+    }
+
+    /// Current 3D Inspect camera zoom multiplier (`0.6..=2.0`; `UNVERIFIED`).
+    pub const fn inspect_zoom(&self) -> f32 {
+        self.inspect_zoom
+    }
+
+    /// Active inspected 3D item descriptor for `play/drawer.rs` / `inventory_scene.rs`, when open.
+    pub fn inspected_item(&self) -> Option<&VendorInspectTarget> {
+        self.inspect_active
+            .then_some(self.inspect_target.as_ref())
+            .flatten()
+    }
+
+    /// Builds the 3D [`VendorInspectTarget`] for the currently selected Buy, Sell, or Buy Back row.
+    pub fn selected_inspect_target(
+        &self,
+        loadout: Option<&PlayLoadout>,
+        inventory: Option<&InventoryState>,
+    ) -> Option<VendorInspectTarget> {
+        let m_idx = self.open_machine?;
+        match self.page {
+            VendorPage::Buy => {
+                let machine = self.machines.get(m_idx)?;
+                let order = self.sorted_buy_indices(m_idx);
+                if order.is_empty() {
+                    return None;
+                }
+                let raw_idx = order[self.selected_index.min(order.len() - 1)];
+                let stock = machine.stock.get(raw_idx)?;
+                if let Some(gear) = self.rolled_gear_for(m_idx, raw_idx) {
+                    return Some(VendorInspectTarget::Gear {
+                        title: stock.title.clone(),
+                        rarity_name: stock.rarity_name.clone(),
+                        rarity_color: stock.rarity_color,
+                        slot_kind: gear.slot,
+                        visual: gear.visual.clone(),
+                        item: Box::new(gear.clone()),
+                    });
+                }
+                match &stock.kind {
+                    VendorItemKind::Weapon { slot } => Some(VendorInspectTarget::Weapon {
+                        title: stock.title.clone(),
+                        rarity_name: stock.rarity_name.clone(),
+                        rarity_color: stock.rarity_color,
+                        slot: slot.clone(),
+                    }),
+                    VendorItemKind::Gear { category, description } => {
+                        let slot_kind = GearSlotKind::from_category_hint(category)
+                            .unwrap_or(GearSlotKind::Relic);
+                        let gear = gear_item_from_vendor(
+                            0,
+                            slot_kind,
+                            &stock.title,
+                            &stock.rarity_name,
+                            u32::try_from(stock.item_level.max(1)).unwrap_or(1),
+                            stock.monetary_value,
+                            description,
+                        );
+                        Some(VendorInspectTarget::Gear {
+                            title: stock.title.clone(),
+                            rarity_name: stock.rarity_name.clone(),
+                            rarity_color: stock.rarity_color,
+                            slot_kind,
+                            visual: gear.visual.clone(),
+                            item: Box::new(gear),
+                        })
+                    }
+                    VendorItemKind::Ammo { family, .. } => {
+                        let is_grenade = stock.title.to_ascii_lowercase().contains("grenade");
+                        Some(VendorInspectTarget::Consumable {
+                            title: stock.title.clone(),
+                            category: "Ammunition".to_string(),
+                            rarity_color: stock.rarity_color,
+                            visual: GearVisualSpec::ammo_pickup(*family, is_grenade),
+                        })
+                    }
+                    VendorItemKind::Health { .. } => Some(VendorInspectTarget::Consumable {
+                        title: stock.title.clone(),
+                        category: "Health".to_string(),
+                        rarity_color: stock.rarity_color,
+                        visual: GearVisualSpec::health_vial(),
+                    }),
+                    VendorItemKind::BackpackSdu { .. } => Some(VendorInspectTarget::Consumable {
+                        title: stock.title.clone(),
+                        category: "Storage Deck Upgrade".to_string(),
+                        rarity_color: stock.rarity_color,
+                        visual: GearVisualSpec::eridium_container(),
+                    }),
+                    VendorItemKind::EridiumPreview { .. } => Some(VendorInspectTarget::Consumable {
+                        title: stock.title.clone(),
+                        category: "Black Market".to_string(),
+                        rarity_color: stock.rarity_color,
+                        visual: GearVisualSpec::eridium_bar(),
+                    }),
+                }
+            }
+            VendorPage::Sell => {
+                let entries = self.sorted_sell_entries(loadout, inventory);
+                if entries.is_empty() {
+                    return None;
+                }
+                let entry = &entries[self.selected_index.min(entries.len() - 1)];
+                match entry.source {
+                    VendorSellSource::Backpack(bp_idx) => {
+                        let item = inventory?.backpack.get(bp_idx)?;
+                        match item {
+                            BackpackItem::Weapon { slot, .. } => Some(VendorInspectTarget::Weapon {
+                                title: slot.formatted_title(),
+                                rarity_name: slot.rarity_name.clone(),
+                                rarity_color: slot.rarity_color,
+                                slot: slot.clone(),
+                            }),
+                            BackpackItem::Gear(gear) => Some(VendorInspectTarget::Gear {
+                                title: gear.title.clone(),
+                                rarity_name: gear.rarity_name.clone(),
+                                rarity_color: gear.rarity_color,
+                                slot_kind: gear.slot,
+                                visual: gear.visual.clone(),
+                                item: Box::new(gear.clone()),
+                            }),
+                        }
+                    }
+                    VendorSellSource::EquippedWeapon(eq_idx) => {
+                        let slot = loadout?.slots.get(eq_idx)?;
+                        Some(VendorInspectTarget::Weapon {
+                            title: slot.formatted_title(),
+                            rarity_name: slot.rarity_name.clone(),
+                            rarity_color: slot.rarity_color,
+                            slot: Box::new(slot.clone()),
+                        })
+                    }
+                }
+            }
+            VendorPage::BuyBack => {
+                let order = self.sorted_buy_back_indices();
+                if order.is_empty() {
+                    return None;
+                }
+                let entry = self.buy_back.get(order[self.selected_index.min(order.len() - 1)])?;
+                match &entry.kind {
+                    BuyBackItemKind::Weapon(slot) => Some(VendorInspectTarget::Weapon {
+                        title: entry.title.clone(),
+                        rarity_name: entry.rarity_name.clone(),
+                        rarity_color: entry.rarity_color,
+                        slot: slot.clone(),
+                    }),
+                    BuyBackItemKind::Gear(gear) => Some(VendorInspectTarget::Gear {
+                        title: entry.title.clone(),
+                        rarity_name: entry.rarity_name.clone(),
+                        rarity_color: entry.rarity_color,
+                        slot_kind: gear.slot,
+                        visual: gear.visual.clone(),
+                        item: gear.clone(),
+                    }),
+                }
+            }
+        }
+    }
+
+    /// Toggles `[F]` 3D item inspection mode, returning whether Inspect is now active (`UNVERIFIED`).
+    pub fn toggle_inspect(
+        &mut self,
+        loadout: Option<&PlayLoadout>,
+        inventory: Option<&InventoryState>,
+    ) -> bool {
+        if !self.is_open() {
+            self.inspect_active = false;
+            self.inspect_target = None;
+            return false;
+        }
+        if self.inspect_active {
+            self.inspect_active = false;
+            self.inspect_target = None;
+            return false;
+        }
+        let Some(target) = self.selected_inspect_target(loadout, inventory) else {
+            return false;
+        };
+        self.compare_active = false;
+        self.inspect_active = true;
+        self.inspect_yaw_deg = 0.0;
+        self.inspect_pitch_deg = 0.0;
+        self.inspect_zoom = VENDOR_INSPECT_ZOOM_DEFAULT;
+        self.inspect_target = Some(target);
+        true
+    }
+
+    /// Exits `[F]` 3D item inspection mode if open (`true` when it was active).
+    pub fn close_inspect(&mut self) -> bool {
+        if !self.inspect_active {
+            return false;
+        }
+        self.inspect_active = false;
+        self.inspect_target = None;
+        true
+    }
+
+    /// Rotates the 3D Inspect turntable by `(dyaw, dpitch)` degrees (wrapping yaw into `[0.0, 360.0)`
+    /// and clamping pitch into `[-70.0, 70.0]`, guarding against `NaN`/`Inf`; `UNVERIFIED`).
+    pub fn rotate_inspect(&mut self, dyaw: f32, dpitch: f32) -> bool {
+        if !self.is_open() || !self.inspect_active {
+            return false;
+        }
+        let dy = if dyaw.is_finite() { dyaw } else { 0.0 };
+        let dp = if dpitch.is_finite() { dpitch } else { 0.0 };
+        let next_yaw = (self.inspect_yaw_deg + dy).rem_euclid(360.0);
+        let next_pitch = (self.inspect_pitch_deg + dp)
+            .clamp(VENDOR_INSPECT_PITCH_MIN_DEG, VENDOR_INSPECT_PITCH_MAX_DEG);
+        if (next_yaw - self.inspect_yaw_deg).abs() < 1e-6
+            && (next_pitch - self.inspect_pitch_deg).abs() < 1e-6
+        {
+            return false;
+        }
+        self.inspect_yaw_deg = next_yaw;
+        self.inspect_pitch_deg = next_pitch;
+        true
+    }
+
+    /// Adjusts the 3D Inspect camera zoom by `delta`, clamping to `[0.6, 2.0]` and rejecting
+    /// non-finite values (`UNVERIFIED`).
+    pub fn zoom_inspect(&mut self, delta: f32) -> bool {
+        if !self.is_open() || !self.inspect_active || !delta.is_finite() {
+            return false;
+        }
+        let next_zoom = (self.inspect_zoom + delta)
+            .clamp(VENDOR_INSPECT_ZOOM_MIN, VENDOR_INSPECT_ZOOM_MAX);
+        if (next_zoom - self.inspect_zoom).abs() < 1e-6 {
+            return false;
+        }
+        self.inspect_zoom = next_zoom;
+        true
     }
 
     // -------------------------------------------------------------------------------------------- 3D vending machine visuals & collision
@@ -2218,6 +3468,638 @@ impl VendorsState {
         }
         brushes
     }
+}
+
+#[derive(Debug, Clone)]
+enum SelectedCompareCandidate {
+    Weapon {
+        title: String,
+        subtitle: String,
+        rarity_name: String,
+        rarity_color: [f32; 3],
+        level: u32,
+        value: i32,
+        slot: LoadoutSlot,
+        equipped_sell_slot: Option<usize>,
+    },
+    Gear {
+        title: String,
+        subtitle: String,
+        rarity_name: String,
+        rarity_color: [f32; 3],
+        level: u32,
+        value: i32,
+        item: GearItem,
+    },
+}
+
+const fn weapon_family_type_icon(family: WeaponFamily) -> &'static str {
+    match family {
+        WeaponFamily::Pistol => "Pistol",
+        WeaponFamily::Smg => "SMG",
+        WeaponFamily::AssaultRifle => "ar",
+        WeaponFamily::Shotgun => "Shotgun",
+        WeaponFamily::SniperRifle => "Sniper",
+        WeaponFamily::Launcher => "Rocket",
+    }
+}
+
+/// Deterministic rarity rank used by [`VendorSortMode::Rarity`] (higher = rarer; **UNVERIFIED**
+/// host display ranking).
+pub fn vendor_rarity_rank(rarity_name: &str) -> u8 {
+    let lower = rarity_name.trim().to_ascii_lowercase();
+    if lower.contains("pearl") {
+        7
+    } else if lower.contains("seraph") || lower.contains("effervescent") {
+        6
+    } else if lower.contains("legend") || lower.contains("orange") {
+        5
+    } else if lower.contains("e-tech") || lower.contains("etech") || lower.contains("magenta") {
+        4
+    } else if lower.contains("epic") || lower.contains("very rare") || lower.contains("purple") {
+        3
+    } else if lower.contains("rare") || lower.contains("blue") {
+        2
+    } else if lower.contains("uncommon") || lower.contains("green") {
+        1
+    } else {
+        0
+    }
+}
+
+fn infer_stock_manufacturer(item: &VendorStockItem, rolled_gear: Option<&GearItem>) -> String {
+    if let Some(gear) = rolled_gear
+        && !gear.manufacturer.trim().is_empty()
+    {
+        return gear.manufacturer.trim().to_string();
+    }
+    if let VendorItemKind::Weapon { slot } = &item.kind
+        && !slot.manufacturer.trim().is_empty()
+    {
+        return slot.manufacturer.trim().to_string();
+    }
+    const KNOWN_BRANDS: [&str; 10] = [
+        "Anshin", "Bandit", "Dahl", "Hyperion", "Jakobs", "Maliwan", "Pangolin", "Tediore",
+        "Torgue", "Vladof",
+    ];
+    let hay = format!("{} {}", item.title, item.subtitle);
+    let hay_lower = hay.to_ascii_lowercase();
+    for brand in KNOWN_BRANDS {
+        if hay_lower.contains(&brand.to_ascii_lowercase()) {
+            return brand.to_string();
+        }
+    }
+    String::new()
+}
+
+fn stock_item_type_rank(item: &VendorStockItem, rolled_gear: Option<&GearItem>) -> (u8, usize) {
+    match &item.kind {
+        VendorItemKind::Ammo { family, .. } => {
+            if item.title.to_ascii_lowercase().contains("grenade") {
+                (1, 0)
+            } else {
+                (0, family_index(*family))
+            }
+        }
+        VendorItemKind::Health { .. } => (2, 0),
+        VendorItemKind::Weapon { slot } => (3, family_index(slot.weapon_type)),
+        VendorItemKind::Gear { .. } => {
+            let slot_rank = infer_health_gear_slot(item, rolled_gear)
+                .map_or(4, GearSlotKind::index);
+            (4, slot_rank)
+        }
+        VendorItemKind::BackpackSdu { .. } => (5, 0),
+        VendorItemKind::EridiumPreview { .. } => (6, 0),
+    }
+}
+
+/// Deterministically sorts raw indices into `stock` according to `mode`, keeping featured
+/// `ITEM OF THE DAY` rows at the front and breaking ties stably by title + original index
+/// (**UNVERIFIED** host sort comparator).
+pub fn sort_vendor_stock_indices(
+    stock: &[VendorStockItem],
+    rolled_gear: &[Option<GearItem>],
+    mode: VendorSortMode,
+) -> Vec<usize> {
+    let mut indices: Vec<usize> = (0..stock.len()).collect();
+    indices.sort_by(|&a_idx, &b_idx| {
+        let a = &stock[a_idx];
+        let b = &stock[b_idx];
+        let a_gear = rolled_gear.get(a_idx).and_then(Option::as_ref);
+        let b_gear = rolled_gear.get(b_idx).and_then(Option::as_ref);
+        // Featured IOTD stays pinned at the front so `vendingMachine.iotd` remains independent.
+        let feat_cmp = b.featured.cmp(&a.featured);
+        if feat_cmp != std::cmp::Ordering::Equal {
+            return feat_cmp;
+        }
+        let a_rar = vendor_rarity_rank(&a.rarity_name);
+        let b_rar = vendor_rarity_rank(&b.rarity_name);
+        let a_title = a.title.to_ascii_lowercase();
+        let b_title = b.title.to_ascii_lowercase();
+        let primary = match mode {
+            VendorSortMode::Type => stock_item_type_rank(a, a_gear)
+                .cmp(&stock_item_type_rank(b, b_gear))
+                .then_with(|| b_rar.cmp(&a_rar))
+                .then_with(|| b.price.cmp(&a.price)),
+            VendorSortMode::Rarity => b_rar
+                .cmp(&a_rar)
+                .then_with(|| b.price.cmp(&a.price))
+                .then_with(|| b.item_level.cmp(&a.item_level)),
+            VendorSortMode::Value => b
+                .price
+                .cmp(&a.price)
+                .then_with(|| b.monetary_value.cmp(&a.monetary_value))
+                .then_with(|| b_rar.cmp(&a_rar)),
+            VendorSortMode::Level => b
+                .item_level
+                .cmp(&a.item_level)
+                .then_with(|| b_rar.cmp(&a_rar))
+                .then_with(|| b.price.cmp(&a.price)),
+            VendorSortMode::Manufacturer => {
+                let am = infer_stock_manufacturer(a, a_gear).to_ascii_lowercase();
+                let bm = infer_stock_manufacturer(b, b_gear).to_ascii_lowercase();
+                am.is_empty()
+                    .cmp(&bm.is_empty())
+                    .then_with(|| am.cmp(&bm))
+                    .then_with(|| b_rar.cmp(&a_rar))
+            }
+        };
+        primary
+            .then_with(|| a_title.cmp(&b_title))
+            .then_with(|| a_idx.cmp(&b_idx))
+    });
+    indices
+}
+
+fn collect_raw_sell_entries(
+    loadout: Option<&PlayLoadout>,
+    inventory: Option<&InventoryState>,
+) -> Vec<VendorSellEntry> {
+    let mut entries = Vec::new();
+    if let Some(inv) = inventory {
+        for (bp_idx, item) in inv.backpack.iter().enumerate() {
+            let val = sell_price(item.monetary_value().max(1), item.level() as i32).unwrap_or(1);
+            let tag = match item.mark() {
+                ItemMark::Junk => "[BP/JUNK]",
+                ItemMark::Favorite => "[BP/FAV]",
+                ItemMark::None => "[BP]",
+            };
+            let type_rank = match item {
+                BackpackItem::Weapon { slot, .. } => (0u8, family_index(slot.weapon_type)),
+                BackpackItem::Gear(gear) => (1u8, gear.slot.index()),
+            };
+            entries.push(VendorSellEntry {
+                source: VendorSellSource::Backpack(bp_idx),
+                title: format!("{tag} {}", item.title()),
+                subtitle: format!(
+                    "LV {} {} {}",
+                    item.level(),
+                    item.manufacturer(),
+                    item.category_label()
+                ),
+                rarity_name: item.rarity_name().to_string(),
+                rarity_color: item.rarity_color(),
+                item_level: i32::try_from(item.level()).unwrap_or(1).clamp(1, 80),
+                monetary_value: item.monetary_value(),
+                sell_price: val,
+                manufacturer: item.manufacturer().to_string(),
+                mark: item.mark(),
+                type_rank,
+            });
+        }
+    }
+    if let Some(lo) = loadout {
+        for (i, s) in lo.slots.iter().enumerate() {
+            let val = sell_price(s.monetary_value.max(1), s.level as i32).unwrap_or(1);
+            let mark = inventory
+                .and_then(|inv| inv.equipped_weapon_marks.get(i).copied())
+                .unwrap_or(ItemMark::None);
+            entries.push(VendorSellEntry {
+                source: VendorSellSource::EquippedWeapon(i),
+                title: format!("[{}] {}", i + 1, s.formatted_title()),
+                subtitle: format!("LV {} {} {}", s.level, s.manufacturer, s.weapon_type.label()),
+                rarity_name: s.rarity_name.clone(),
+                rarity_color: s.rarity_color,
+                item_level: i32::try_from(s.level).unwrap_or(1).clamp(1, 80),
+                monetary_value: s.monetary_value,
+                sell_price: val,
+                manufacturer: s.manufacturer.clone(),
+                mark,
+                type_rank: (0u8, family_index(s.weapon_type)),
+            });
+        }
+    }
+    entries
+}
+
+/// Builds and deterministically sorts all Sell-tab entries (backpack + equipped weapons) according
+/// to `mode` with stable tie-breaking (**UNVERIFIED** host sort comparator).
+pub fn sort_vendor_sell_entries(
+    loadout: Option<&PlayLoadout>,
+    inventory: Option<&InventoryState>,
+    mode: VendorSortMode,
+) -> Vec<VendorSellEntry> {
+    let raw = collect_raw_sell_entries(loadout, inventory);
+    let mut indexed: Vec<(usize, VendorSellEntry)> = raw.into_iter().enumerate().collect();
+    indexed.sort_by(|(a_ord, a), (b_ord, b)| {
+        let a_rar = vendor_rarity_rank(&a.rarity_name);
+        let b_rar = vendor_rarity_rank(&b.rarity_name);
+        let a_title = a.title.to_ascii_lowercase();
+        let b_title = b.title.to_ascii_lowercase();
+        let primary = match mode {
+            VendorSortMode::Type => a
+                .type_rank
+                .cmp(&b.type_rank)
+                .then_with(|| b_rar.cmp(&a_rar))
+                .then_with(|| b.sell_price.cmp(&a.sell_price)),
+            VendorSortMode::Rarity => b_rar
+                .cmp(&a_rar)
+                .then_with(|| b.sell_price.cmp(&a.sell_price))
+                .then_with(|| b.item_level.cmp(&a.item_level)),
+            VendorSortMode::Value => b
+                .sell_price
+                .cmp(&a.sell_price)
+                .then_with(|| b.monetary_value.cmp(&a.monetary_value))
+                .then_with(|| b_rar.cmp(&a_rar)),
+            VendorSortMode::Level => b
+                .item_level
+                .cmp(&a.item_level)
+                .then_with(|| b_rar.cmp(&a_rar))
+                .then_with(|| b.sell_price.cmp(&a.sell_price)),
+            VendorSortMode::Manufacturer => {
+                let am = a.manufacturer.trim().to_ascii_lowercase();
+                let bm = b.manufacturer.trim().to_ascii_lowercase();
+                am.is_empty()
+                    .cmp(&bm.is_empty())
+                    .then_with(|| am.cmp(&bm))
+                    .then_with(|| b_rar.cmp(&a_rar))
+            }
+        };
+        primary
+            .then_with(|| a_title.cmp(&b_title))
+            .then_with(|| a_ord.cmp(b_ord))
+    });
+    indexed.into_iter().map(|(_, entry)| entry).collect()
+}
+
+/// Deterministically sorts raw indices into `entries` (Buy Back list) according to `mode` with
+/// stable tie-breaking (**UNVERIFIED**).
+pub fn sort_buy_back_indices(entries: &[BuyBackEntry], mode: VendorSortMode) -> Vec<usize> {
+    let mut indices: Vec<usize> = (0..entries.len()).collect();
+    indices.sort_by(|&a_idx, &b_idx| {
+        let a = &entries[a_idx];
+        let b = &entries[b_idx];
+        let a_rar = vendor_rarity_rank(&a.rarity_name);
+        let b_rar = vendor_rarity_rank(&b.rarity_name);
+        let a_type = match &a.kind {
+            BuyBackItemKind::Weapon(s) => (0u8, family_index(s.weapon_type)),
+            BuyBackItemKind::Gear(g) => (1u8, g.slot.index()),
+        };
+        let b_type = match &b.kind {
+            BuyBackItemKind::Weapon(s) => (0u8, family_index(s.weapon_type)),
+            BuyBackItemKind::Gear(g) => (1u8, g.slot.index()),
+        };
+        let a_mfg = match &a.kind {
+            BuyBackItemKind::Weapon(s) => s.manufacturer.trim().to_ascii_lowercase(),
+            BuyBackItemKind::Gear(g) => g.manufacturer.trim().to_ascii_lowercase(),
+        };
+        let b_mfg = match &b.kind {
+            BuyBackItemKind::Weapon(s) => s.manufacturer.trim().to_ascii_lowercase(),
+            BuyBackItemKind::Gear(g) => g.manufacturer.trim().to_ascii_lowercase(),
+        };
+        let primary = match mode {
+            VendorSortMode::Type => a_type
+                .cmp(&b_type)
+                .then_with(|| b_rar.cmp(&a_rar))
+                .then_with(|| b.monetary_value.cmp(&a.monetary_value)),
+            VendorSortMode::Rarity => b_rar
+                .cmp(&a_rar)
+                .then_with(|| b.monetary_value.cmp(&a.monetary_value))
+                .then_with(|| b.item_level.cmp(&a.item_level)),
+            VendorSortMode::Value => b
+                .monetary_value
+                .cmp(&a.monetary_value)
+                .then_with(|| b_rar.cmp(&a_rar)),
+            VendorSortMode::Level => b
+                .item_level
+                .cmp(&a.item_level)
+                .then_with(|| b_rar.cmp(&a_rar))
+                .then_with(|| b.monetary_value.cmp(&a.monetary_value)),
+            VendorSortMode::Manufacturer => a_mfg
+                .is_empty()
+                .cmp(&b_mfg.is_empty())
+                .then_with(|| a_mfg.cmp(&b_mfg))
+                .then_with(|| b_rar.cmp(&a_rar)),
+        };
+        primary
+            .then_with(|| a.title.to_ascii_lowercase().cmp(&b.title.to_ascii_lowercase()))
+            .then_with(|| a_idx.cmp(&b_idx))
+    });
+    indices
+}
+
+fn format_signed_delta_fixed(value: f64, decimals: u8) -> String {
+    if !value.is_finite() {
+        return String::new();
+    }
+    let dec = decimals.min(2);
+    let scale: i64 = match dec {
+        0 => 1,
+        1 => 10,
+        _ => 100,
+    };
+    let scaled_f = (value * scale as f64).round();
+    if !scaled_f.is_finite() {
+        return String::new();
+    }
+    let clamped = scaled_f.clamp(-1.0e12, 1.0e12) as i64;
+    if clamped == 0 {
+        return match dec {
+            0 => "0".to_string(),
+            1 => "0.0".to_string(),
+            _ => "0.00".to_string(),
+        };
+    }
+    let sign = if clamped > 0 { "+" } else { "-" };
+    let mag = clamped.unsigned_abs();
+    let whole = mag / (scale as u64);
+    let frac = mag % (scale as u64);
+    match dec {
+        0 => format!("{sign}{whole}"),
+        1 => format!("{sign}{whole}.{frac}"),
+        _ => format!("{sign}{whole}.{frac:02}"),
+    }
+}
+
+/// Computes one [`VendorCompareStatDelta`] with exact green (`Better`) / red (`Worse`) polarity,
+/// guarding against `NaN`/`Inf` (`UNVERIFIED`).
+#[allow(clippy::too_many_arguments)]
+pub fn compute_vendor_stat_delta(
+    key: &str,
+    label: &str,
+    candidate_value: f64,
+    equipped_value: f64,
+    higher_is_better: bool,
+    decimals: u8,
+    candidate_display: String,
+    equipped_display: String,
+) -> VendorCompareStatDelta {
+    let raw_delta = candidate_value - equipped_value;
+    if !candidate_value.is_finite() || !equipped_value.is_finite() || !raw_delta.is_finite() {
+        return VendorCompareStatDelta {
+            key: key.to_string(),
+            label: label.to_string(),
+            candidate_value: 0.0,
+            equipped_value: 0.0,
+            raw_delta: 0.0,
+            higher_is_better,
+            delta_kind: VendorStatDeltaKind::None,
+            candidate_display,
+            equipped_display,
+            formatted_delta: String::new(),
+            color_hex: VENDOR_COMPARE_EQUAL_HEX,
+        };
+    }
+    let delta_kind = if raw_delta.abs() < 1.0e-4 {
+        VendorStatDeltaKind::Equal
+    } else if (higher_is_better && raw_delta > 0.0) || (!higher_is_better && raw_delta < 0.0) {
+        VendorStatDeltaKind::Better
+    } else {
+        VendorStatDeltaKind::Worse
+    };
+    VendorCompareStatDelta {
+        key: key.to_string(),
+        label: label.to_string(),
+        candidate_value,
+        equipped_value,
+        raw_delta,
+        higher_is_better,
+        delta_kind,
+        candidate_display,
+        equipped_display,
+        formatted_delta: format_signed_delta_fixed(raw_delta, decimals),
+        color_hex: delta_kind.color_hex(),
+    }
+}
+
+fn weapon_card_numbers(slot: &LoadoutSlot) -> (f64, Option<u32>, f64, f64, f64, f64) {
+    let ws = &slot.stats;
+    let dmg = if ws.damage.is_finite() {
+        ws.damage.ceil().max(0.0)
+    } else {
+        0.0
+    };
+    let pellets = ws
+        .projectiles
+        .filter(|p| p.is_finite() && *p > 1.5)
+        .map(|p| p.round() as u32);
+    let acc = slot
+        .card_accuracy
+        .filter(|v| v.is_finite())
+        .map(f64::from)
+        .unwrap_or_else(|| {
+            if !ws.spread_degrees.is_finite() || ws.spread_degrees <= 0.0 {
+                100.0
+            } else {
+                (100.0 - ws.spread_degrees * 10.0).clamp(0.0, 100.0)
+            }
+        });
+    let fire_rate = if ws.fire_interval.is_finite() && ws.fire_interval > 1.0e-4 {
+        1.0 / ws.fire_interval
+    } else {
+        0.0
+    };
+    let reload = ws
+        .reload_time
+        .filter(|v| v.is_finite())
+        .unwrap_or(DEFAULT_RELOAD_TIME);
+    let mag = f64::from(ws.clip_size.unwrap_or(0).max(0));
+    (dmg, pellets, acc, fire_rate, reload, mag)
+}
+
+fn build_weapon_compare_card_rows(slot: &LoadoutSlot) -> Vec<VendorCompareCardStatRow> {
+    let (dmg, pellets, acc, fire_rate, reload, mag) = weapon_card_numbers(slot);
+    let dmg_display = match pellets {
+        Some(n) => format!("{}x{n}", fmt_f(dmg, 0)),
+        None => fmt_f(dmg, 0),
+    };
+    vec![
+        VendorCompareCardStatRow {
+            label: "Damage".to_string(),
+            display: dmg_display,
+            icon: "weaponDamage".to_string(),
+            pellets,
+        },
+        VendorCompareCardStatRow {
+            label: "Accuracy".to_string(),
+            display: fmt_f(acc, 1),
+            icon: "weaponAccuracy".to_string(),
+            pellets: None,
+        },
+        VendorCompareCardStatRow {
+            label: "Fire Rate".to_string(),
+            display: fmt_f(fire_rate, 1),
+            icon: "weaponFireRate".to_string(),
+            pellets: None,
+        },
+        VendorCompareCardStatRow {
+            label: "Reload Speed".to_string(),
+            display: fmt_f(reload, 1),
+            icon: "weaponsReloadSpeed".to_string(),
+            pellets: None,
+        },
+        VendorCompareCardStatRow {
+            label: "Magazine Size".to_string(),
+            display: fmt_f(mag, 0),
+            icon: "weaponClipSize".to_string(),
+            pellets: None,
+        },
+    ]
+}
+
+/// Computes exact side-by-side stat deltas between `candidate` and `equipped` weapons across
+/// Damage (total `ceil(dmg) * pellets`), Accuracy, Fire Rate, Reload Speed (lower seconds =
+/// Better/green!), Magazine Size, and Value (**UNVERIFIED** host comparison rules).
+pub fn compare_weapon_slots(
+    candidate: &LoadoutSlot,
+    equipped: &LoadoutSlot,
+) -> Vec<VendorCompareStatDelta> {
+    let (c_dmg, c_pel, c_acc, c_fr, c_rel, c_mag) = weapon_card_numbers(candidate);
+    let (e_dmg, e_pel, e_acc, e_fr, e_rel, e_mag) = weapon_card_numbers(equipped);
+    let c_dmg_disp = match c_pel {
+        Some(n) => format!("{}x{n}", fmt_f(c_dmg, 0)),
+        None => fmt_f(c_dmg, 0),
+    };
+    let e_dmg_disp = match e_pel {
+        Some(n) => format!("{}x{n}", fmt_f(e_dmg, 0)),
+        None => fmt_f(e_dmg, 0),
+    };
+    let c_total_dmg = c_dmg * f64::from(c_pel.unwrap_or(1));
+    let e_total_dmg = e_dmg * f64::from(e_pel.unwrap_or(1));
+    let c_val = candidate.monetary_value.max(0);
+    let e_val = equipped.monetary_value.max(0);
+    vec![
+        compute_vendor_stat_delta(
+            "damage",
+            "Damage",
+            c_total_dmg,
+            e_total_dmg,
+            true,
+            0,
+            c_dmg_disp,
+            e_dmg_disp,
+        ),
+        compute_vendor_stat_delta(
+            "accuracy",
+            "Accuracy",
+            c_acc,
+            e_acc,
+            true,
+            1,
+            fmt_f(c_acc, 1),
+            fmt_f(e_acc, 1),
+        ),
+        compute_vendor_stat_delta(
+            "fire_rate",
+            "Fire Rate",
+            c_fr,
+            e_fr,
+            true,
+            1,
+            fmt_f(c_fr, 1),
+            fmt_f(e_fr, 1),
+        ),
+        compute_vendor_stat_delta(
+            "reload_speed",
+            "Reload Speed",
+            c_rel,
+            e_rel,
+            false,
+            1,
+            fmt_f(c_rel, 1),
+            fmt_f(e_rel, 1),
+        ),
+        compute_vendor_stat_delta(
+            "magazine_size",
+            "Magazine Size",
+            c_mag,
+            e_mag,
+            true,
+            0,
+            fmt_f(c_mag, 0),
+            fmt_f(e_mag, 0),
+        ),
+        compute_vendor_stat_delta(
+            "value",
+            "Value",
+            f64::from(c_val),
+            f64::from(e_val),
+            true,
+            0,
+            format!("${c_val}"),
+            format!("${e_val}"),
+        ),
+    ]
+}
+
+fn default_gear_stat_higher_is_better(key: &str, label: &str) -> bool {
+    let k = key.trim().to_ascii_lowercase();
+    let l = label.trim().to_ascii_lowercase();
+    if k.contains("delay")
+        || l.contains("delay")
+        || k.contains("fuse")
+        || l.contains("fuse")
+        || k.contains("reload")
+        || l.contains("reload")
+    {
+        false
+    } else {
+        true
+    }
+}
+
+/// Computes exact side-by-side stat deltas between `candidate` and `equipped` gear items across
+/// matching stats (`Capacity`, `Recharge Rate`, `Recharge Delay` where lower = Better/green,
+/// grenade/class/relic stats) plus `Value` (**UNVERIFIED** host comparison rules).
+pub fn compare_gear_items(
+    candidate: &GearItem,
+    equipped: &GearItem,
+) -> Vec<VendorCompareStatDelta> {
+    let mut deltas = Vec::with_capacity(candidate.stats.len() + 1);
+    for st in &candidate.stats {
+        if let Some(eq_st) = equipped.stats.iter().find(|es| {
+            (!st.key.is_empty() && es.key.eq_ignore_ascii_case(&st.key))
+                || (!st.label.is_empty() && es.label.eq_ignore_ascii_case(&st.label))
+        }) {
+            let hib = st
+                .higher_is_better
+                .or(eq_st.higher_is_better)
+                .unwrap_or_else(|| default_gear_stat_higher_is_better(&st.key, &st.label));
+            deltas.push(compute_vendor_stat_delta(
+                &st.key,
+                &st.label,
+                f64::from(st.value),
+                f64::from(eq_st.value),
+                hib,
+                st.decimals,
+                st.display.clone(),
+                eq_st.display.clone(),
+            ));
+        }
+    }
+    let c_val = candidate.monetary_value.max(0);
+    let e_val = equipped.monetary_value.max(0);
+    deltas.push(compute_vendor_stat_delta(
+        "value",
+        "Value",
+        f64::from(c_val),
+        f64::from(e_val),
+        true,
+        0,
+        format!("${c_val}"),
+        format!("${e_val}"),
+    ));
+    deltas
 }
 
 /// Maps a [`WeaponFamily`] to its fixed index (`0..6`) in host reserve ammo arrays.
