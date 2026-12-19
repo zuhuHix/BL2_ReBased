@@ -486,7 +486,14 @@ impl std::error::Error for FastTravelStationError {}
 /// banner, round-robin respawn exit state, and aim-ray targeting.
 #[derive(Debug, Clone)]
 pub struct FastTravelStationsState {
+    /// Persistent map stem when loaded via [`Self::load_from_scene`] (e.g. `"SouthernShelf_P"`).
+    map_name: Option<String>,
     stations: Vec<PlacedTravelStation>,
+    /// Placed `WillowGame.LevelTravelStation` arrival gateways (e.g. `LevelTravelStation_0` /
+    /// `WaterfrontToGlacial` on `SouthernShelf_P`) extracted separately from [`Self::stations`] so
+    /// Fast Travel pedestal rendering, aim targeting, and collision brushes remain unchanged
+    /// (`UNVERIFIED`).
+    level_travel_arrivals: Vec<PlacedTravelStation>,
     /// Deployed `"FastTravel_Open_idle"` (or bind-pose fallback) LOD 0 `Skel_FastTravel` mesh.
     mesh: Option<MeshData>,
     /// Closed `"FastTravel_Closed_idle"` (or bind-pose fallback) LOD 0 `Skel_FastTravel` mesh
@@ -526,7 +533,9 @@ impl FastTravelStationsState {
     /// Empty station state with no placed stations or meshes.
     pub fn empty() -> Self {
         Self {
+            map_name: None,
             stations: Vec::new(),
+            level_travel_arrivals: Vec::new(),
             mesh: None,
             checkpoint_mesh: None,
             anchors: StationVisualAnchors::default(),
@@ -582,7 +591,9 @@ impl FastTravelStationsState {
         });
         let initial_cursor = initial_respawn_cursor(&stations);
         Self {
+            map_name: None,
             stations,
+            level_travel_arrivals: Vec::new(),
             mesh: None,
             checkpoint_mesh: None,
             anchors: StationVisualAnchors::default(),
@@ -595,6 +606,17 @@ impl FastTravelStationsState {
             has_distinct_checkpoint_material: false,
             respawn_exit_cursor: initial_cursor,
         }
+    }
+
+    /// Attaches placed `LevelTravelStation` arrival entries in deterministic order without altering
+    /// [`Self::stations`] (primarily for synthetic tests and map arrival resolution; `UNVERIFIED`).
+    pub fn with_level_travel_arrivals(
+        mut self,
+        mut arrivals: Vec<PlacedTravelStation>,
+    ) -> Self {
+        arrivals.sort_by(|a, b| a.level.cmp(&b.level).then_with(|| a.path.cmp(&b.path)));
+        self.level_travel_arrivals = arrivals;
+        self
     }
 
     /// Attaches a synthetic or decoded [`MeshData`] + [`TextureAsset`]s (primarily for unit tests).
@@ -797,17 +819,20 @@ impl FastTravelStationsState {
             None,
         );
 
-        // 5. Scan every loaded level for `FastTravelStation` and `ResurrectTravelStation` actors.
+        // 5. Scan every loaded level for `FastTravelStation`, `ResurrectTravelStation`, and
+        //    `LevelTravelStation` arrival actors.
         let mut stations = Vec::new();
+        let mut level_travel_arrivals = Vec::new();
         for level in &scene.levels {
             let pkg = defs.packages().get(level.package);
-            let mut level_stations = scan_level_stations(
+            let (mut level_stations, mut level_arrivals) = scan_level_stations(
                 pkg,
                 &level.name,
                 &open_bounds_pts,
                 &closed_bounds_pts,
             )?;
             stations.append(&mut level_stations);
+            level_travel_arrivals.append(&mut level_arrivals);
         }
 
         stations.sort_by(|a, b| {
@@ -816,6 +841,8 @@ impl FastTravelStationsState {
                 .then_with(|| a.level.cmp(&b.level))
                 .then_with(|| a.path.cmp(&b.path))
         });
+        level_travel_arrivals
+            .sort_by(|a, b| a.level.cmp(&b.level).then_with(|| a.path.cmp(&b.path)));
 
         // 6. Generate clean alpha-blended procedural RGBA textures for Fast Travel visual elements
         //    (projector lenses, top beam cone, green console pad, and per-level floating cyan map banner).
@@ -824,7 +851,9 @@ impl FastTravelStationsState {
         let respawn_exit_cursor = initial_respawn_cursor(&stations);
 
         Ok(Self {
+            map_name: Some(scene.map.clone()),
             stations,
+            level_travel_arrivals,
             mesh: open_mesh,
             checkpoint_mesh: closed_mesh,
             anchors,
@@ -843,6 +872,13 @@ impl FastTravelStationsState {
     /// with `FastTravel` stations first.
     pub fn stations(&self) -> &[PlacedTravelStation] {
         &self.stations
+    }
+
+    /// Discovered placed `WillowGame.LevelTravelStation` arrival gateways (e.g.
+    /// `LevelTravelStation_0` / `WaterfrontToGlacial` on `SouthernShelf_P`), sorted
+    /// deterministically by level then path (`UNVERIFIED`).
+    pub fn level_travel_arrivals(&self) -> &[PlacedTravelStation] {
+        &self.level_travel_arrivals
     }
 
     /// The map's primary interactive `WillowGame.FastTravelStation` (in `Sanctuary_P`:
@@ -907,12 +943,133 @@ impl FastTravelStationsState {
         self.respawn_exit_cursor
     }
 
-    /// Initial load spawn exit point (exit index `0` on the primary station:
-    /// `StationTeleporterExitPoint_0` in `Sanctuary_P`).
+    /// Initial load spawn exit point.
+    ///
+    /// - On `SouthernShelf_P` (when loaded from `SouthernShelf_P` or holding `SouthernShelf*`
+    ///   station entries), prefers `WaterfrontToGlacial` / `LevelTravelStation_0` (the dock
+    ///   arrival point from Windshear Waste; `UNVERIFIED`) when present, falling back cleanly to
+    ///   the primary station's first exit point.
+    /// - On `Sanctuary_P` and all other maps, returns exit index `0` on the primary station
+    ///   (`StationTeleporterExitPoint_0` in `Sanctuary_P`).
     pub fn initial_spawn_exit_point(&self) -> Option<([f32; 3], f32)> {
+        if self.is_southern_shelf_context()
+            && let Some(pose) = self.southern_shelf_preferred_arrival_pose()
+        {
+            return Some(pose);
+        }
+        self.primary_initial_spawn_exit_point()
+    }
+
+    /// Map-aware initial arrival exit point (`UNVERIFIED` host arrival preference).
+    ///
+    /// When `map_name` is `SouthernShelf_P` (matching `SouthernShelf_P` / `SouthernShelf` /
+    /// `Southern_Shelf`, ignoring `.upk` and ASCII case), prefers `WaterfrontToGlacial` /
+    /// `LevelTravelStation_0` (the dock arrival point from Windshear Waste) across placed
+    /// `LevelTravelStation` arrivals and stations before falling back to the map's primary exit
+    /// point. On all other maps, delegates directly to the primary exit logic.
+    pub fn initial_arrival_exit_point(&self, map_name: &str) -> Option<([f32; 3], f32)> {
+        if is_southern_shelf_map_name(map_name)
+            && let Some(pose) = self.southern_shelf_preferred_arrival_pose()
+        {
+            return Some(pose);
+        }
+        self.primary_initial_spawn_exit_point()
+    }
+
+    fn primary_initial_spawn_exit_point(&self) -> Option<([f32; 3], f32)> {
         let station = self.respawn_station()?;
-        let exit = station.exit_points.first()?;
+        let exit = station
+            .exit_points
+            .iter()
+            .find(|e| is_finite_exit_point(e))
+            .or_else(|| station.exit_points.first())?;
         Some((exit.location, exit.yaw_deg))
+    }
+
+    fn is_southern_shelf_context(&self) -> bool {
+        if self
+            .map_name
+            .as_deref()
+            .is_some_and(is_southern_shelf_map_name)
+        {
+            return true;
+        }
+        self.level_travel_arrivals
+            .iter()
+            .chain(self.stations.iter())
+            .any(|s| is_southern_shelf_level_name(&s.level))
+    }
+
+    fn southern_shelf_preferred_arrival_match(&self) -> Option<ArrivalSpawnMatch> {
+        let all_candidates = || {
+            self.level_travel_arrivals
+                .iter()
+                .chain(self.stations.iter())
+        };
+
+        // 1. Prefer an explicit `WaterfrontToGlacial` exit point path first.
+        for station in all_candidates() {
+            if let Some(exit) = station.exit_points.iter().find(|e| {
+                is_finite_exit_point(e) && contains_ascii_ignore_case(&e.path, "WaterfrontToGlacial")
+            }) {
+                return Some(ArrivalSpawnMatch {
+                    station_path: station.path.clone(),
+                    exit_point_path: Some(exit.path.clone()),
+                    location: exit.location,
+                    yaw_deg: exit.yaw_deg,
+                    matched_by: ArrivalSpawnMatchKind::MatchedExitTag,
+                });
+            }
+        }
+
+        // 2. Next prefer any station whose `TravelDefinition`, `TeleportDest`, or `path`
+        //    identifies `WaterfrontToGlacial`.
+        for station in all_candidates() {
+            if station_mentions_token(station, "WaterfrontToGlacial")
+                && let Some(m) = station_primary_arrival_match(
+                    station,
+                    ArrivalSpawnMatchKind::MatchedStationPrimaryExit,
+                )
+            {
+                return Some(m);
+            }
+        }
+
+        // 3. Next prefer `LevelTravelStation_0` (by station path leaf or exit path token).
+        for station in all_candidates() {
+            let is_lt0 = token_leaf_matches(&station.path, "LevelTravelStation_0")
+                || station
+                    .teleport_dest_path
+                    .as_deref()
+                    .is_some_and(|p| contains_ascii_ignore_case(p, "LevelTravelStation_0"));
+            if is_lt0
+                && let Some(m) = station_primary_arrival_match(
+                    station,
+                    ArrivalSpawnMatchKind::MatchedStationPrimaryExit,
+                )
+            {
+                return Some(m);
+            }
+            if let Some(exit) = station.exit_points.iter().find(|e| {
+                is_finite_exit_point(e)
+                    && contains_ascii_ignore_case(&e.path, "LevelTravelStation_0")
+            }) {
+                return Some(ArrivalSpawnMatch {
+                    station_path: station.path.clone(),
+                    exit_point_path: Some(exit.path.clone()),
+                    location: exit.location,
+                    yaw_deg: exit.yaw_deg,
+                    matched_by: ArrivalSpawnMatchKind::MatchedExitTag,
+                });
+            }
+        }
+
+        None
+    }
+
+    fn southern_shelf_preferred_arrival_pose(&self) -> Option<([f32; 3], f32)> {
+        self.southern_shelf_preferred_arrival_match()
+            .map(|m| (m.location, m.yaw_deg))
     }
 
     /// Returns the next respawn `(location, yaw_deg)` round-robin across `FastTravelStation_0`'s
@@ -1519,11 +1676,12 @@ impl FastTravelStationsState {
             .map(str::trim)
             .filter(|s| !s.is_empty() && !has_unsafe_path_chars(s));
 
-        // 1 & 2. Match target station ID first.
+        // 1 & 2. Match target station ID first across placed stations and level-travel arrivals.
         if let Some(target_id) = station_tok {
             if let Some(station) = self
                 .stations
                 .iter()
+                .chain(self.level_travel_arrivals.iter())
                 .find(|s| station_matches_identifier(s, target_id))
             {
                 if let Some(tag) = tag_tok
@@ -1540,33 +1698,23 @@ impl FastTravelStationsState {
                         matched_by: ArrivalSpawnMatchKind::ExactStationExit,
                     });
                 }
-                if let Some(exit) = station.exit_points.iter().find(|e| is_finite_exit_point(e)) {
-                    return Some(ArrivalSpawnMatch {
-                        station_path: station.path.clone(),
-                        exit_point_path: Some(exit.path.clone()),
-                        location: exit.location,
-                        yaw_deg: exit.yaw_deg,
-                        matched_by: ArrivalSpawnMatchKind::MatchedStationPrimaryExit,
-                    });
-                }
-                if station.location.iter().all(|c| c.is_finite()) {
-                    let yaw = station.yaw_deg();
-                    if yaw.is_finite() {
-                        return Some(ArrivalSpawnMatch {
-                            station_path: station.path.clone(),
-                            exit_point_path: None,
-                            location: station.location,
-                            yaw_deg: yaw,
-                            matched_by: ArrivalSpawnMatchKind::StationPedestalFallback,
-                        });
-                    }
+                if let Some(m) = station_primary_arrival_match(
+                    station,
+                    ArrivalSpawnMatchKind::MatchedStationPrimaryExit,
+                ) {
+                    return Some(m);
                 }
             }
         }
 
-        // 3. Match any exit point path/leaf across all loaded stations against `target_spawn_tag`.
+        // 3. Match any exit point path/leaf across all loaded stations and level-travel arrivals
+        //    against `target_spawn_tag`.
         if let Some(tag) = tag_tok {
-            for station in &self.stations {
+            for station in self
+                .stations
+                .iter()
+                .chain(self.level_travel_arrivals.iter())
+            {
                 if let Some(exit) = station
                     .exit_points
                     .iter()
@@ -1581,6 +1729,17 @@ impl FastTravelStationsState {
                     });
                 }
             }
+        }
+
+        // 3b. On `SouthernShelf_P` (or when targeting `SouthernShelf_P` without a more specific
+        //     station/tag match), prefer `WaterfrontToGlacial` / `LevelTravelStation_0` (the dock
+        //     arrival from Windshear Waste; `UNVERIFIED`) ahead of generic fast-travel exits.
+        let want_shelf_dock = station_tok.is_some_and(is_southern_shelf_map_name)
+            || (station_tok.is_none() && tag_tok.is_none() && self.is_southern_shelf_context());
+        if want_shelf_dock
+            && let Some(m) = self.southern_shelf_preferred_arrival_match()
+        {
+            return Some(m);
         }
 
         // 4. Primary interactive Fast Travel station fallback (exit 0 -> finite station location).
@@ -1886,14 +2045,21 @@ fn parse_linear_color(val: &PropValue) -> Option<[f32; 3]> {
     Some([comp("R")?, comp("G")?, comp("B")?])
 }
 
+fn is_level_travel_station_class(cls: &str) -> bool {
+    let leaf = cls.rsplit('.').next().unwrap_or(cls);
+    leaf.eq_ignore_ascii_case("LevelTravelStation")
+        || leaf.eq_ignore_ascii_case("WillowLevelTravelStation")
+}
+
 fn scan_level_stations(
     pkg: &Package,
     level_name: &str,
     open_bounds_pts: &[[f32; 3]],
     closed_bounds_pts: &[[f32; 3]],
-) -> Result<Vec<PlacedTravelStation>, FastTravelStationError> {
+) -> Result<(Vec<PlacedTravelStation>, Vec<PlacedTravelStation>), FastTravelStationError> {
     let export_count = i32::try_from(pkg.exports.len()).unwrap_or(i32::MAX);
     let mut stations = Vec::new();
+    let mut level_travel_arrivals = Vec::new();
     let mut exit_points_by_owner: DetMap<i32, Vec<(i32, StationExitPoint)>> = DetMap::new();
     let mut exit_points_by_index: DetMap<i32, StationExitPoint> = DetMap::new();
 
@@ -1935,7 +2101,8 @@ fn scan_level_stations(
         }
     }
 
-    // Second pass: decode every placed `FastTravelStation` and `ResurrectTravelStation`.
+    // Second pass: decode every placed `FastTravelStation`, `ResurrectTravelStation`, and
+    // `LevelTravelStation` arrival gateway.
     for idx in 1..=export_count {
         let Ok(entry) = pkg.object(idx) else {
             continue;
@@ -1946,9 +2113,12 @@ fn scan_level_stations(
         let Ok(cls) = pkg.path_of(entry.class) else {
             continue;
         };
-        let kind = match cls.as_str() {
-            FAST_TRAVEL_STATION_CLASS => TravelStationKind::FastTravel,
-            RESURRECT_TRAVEL_STATION_CLASS => TravelStationKind::ResurrectCheckpoint,
+        let (is_level_travel, kind) = match cls.as_str() {
+            FAST_TRAVEL_STATION_CLASS => (false, TravelStationKind::FastTravel),
+            RESURRECT_TRAVEL_STATION_CLASS => (false, TravelStationKind::ResurrectCheckpoint),
+            _ if is_level_travel_station_class(&cls) => {
+                (true, TravelStationKind::ResurrectCheckpoint)
+            }
             _ => continue,
         };
         let Ok(path) = pkg.path_of(idx) else {
@@ -1995,7 +2165,7 @@ fn scan_level_stations(
             &exit_points_by_owner,
         );
 
-        stations.push(PlacedTravelStation {
+        let placed = PlacedTravelStation {
             level: level_name.to_string(),
             path,
             kind,
@@ -2010,13 +2180,18 @@ fn scan_level_stations(
             exit_points,
             // Both `FastTravelStation` (Sanctuary) and `ResurrectTravelStation` can resurrect
             // (`SLICE_WORLD_PLACEMENT.md` §1e); per-actor definition overrides remain `UNVERIFIED`.
-            can_resurrect: true,
+            can_resurrect: !is_level_travel,
             touch_radius,
             touch_height,
-        });
+        };
+        if is_level_travel {
+            level_travel_arrivals.push(placed);
+        } else {
+            stations.push(placed);
+        }
     }
 
-    Ok(stations)
+    Ok((stations, level_travel_arrivals))
 }
 
 fn extract_ordered_exit_points(
@@ -7023,6 +7198,76 @@ fn exit_matches_tag(exit: &StationExitPoint, tag: &str) -> bool {
     token_leaf_matches(&exit.path, tag)
 }
 
+fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    haystack
+        .to_ascii_lowercase()
+        .contains(&needle.to_ascii_lowercase())
+}
+
+fn is_southern_shelf_map_name(map_name: &str) -> bool {
+    let trimmed = map_name.trim();
+    let stem = strip_ascii_suffix_ignore_case(trimmed, ".upk").unwrap_or(trimmed);
+    matches!(
+        stem.to_ascii_lowercase().as_str(),
+        "southernshelf_p" | "southernshelf" | "southern_shelf" | "southern_shelf_p"
+    )
+}
+
+fn is_southern_shelf_level_name(level_name: &str) -> bool {
+    let trimmed = level_name.trim();
+    let stem = strip_ascii_suffix_ignore_case(trimmed, ".upk").unwrap_or(trimmed);
+    let lower = stem.to_ascii_lowercase();
+    lower == "southernshelf_p"
+        || lower == "southernshelf"
+        || lower == "southern_shelf"
+        || lower == "southern_shelf_p"
+        || lower.starts_with("southernshelf_")
+        || lower.starts_with("southern_shelf_")
+}
+
+fn station_mentions_token(station: &PlacedTravelStation, token: &str) -> bool {
+    contains_ascii_ignore_case(&station.path, token)
+        || station
+            .travel_definition
+            .as_deref()
+            .is_some_and(|def| contains_ascii_ignore_case(def, token))
+        || station
+            .teleport_dest_path
+            .as_deref()
+            .is_some_and(|dest| contains_ascii_ignore_case(dest, token))
+}
+
+fn station_primary_arrival_match(
+    station: &PlacedTravelStation,
+    exit_match_kind: ArrivalSpawnMatchKind,
+) -> Option<ArrivalSpawnMatch> {
+    if let Some(exit) = station.exit_points.iter().find(|e| is_finite_exit_point(e)) {
+        return Some(ArrivalSpawnMatch {
+            station_path: station.path.clone(),
+            exit_point_path: Some(exit.path.clone()),
+            location: exit.location,
+            yaw_deg: exit.yaw_deg,
+            matched_by: exit_match_kind,
+        });
+    }
+    if station.location.iter().all(|c| c.is_finite()) {
+        let yaw = station.yaw_deg();
+        if yaw.is_finite() {
+            return Some(ArrivalSpawnMatch {
+                station_path: station.path.clone(),
+                exit_point_path: None,
+                location: station.location,
+                yaw_deg: yaw,
+                matched_by: ArrivalSpawnMatchKind::StationPedestalFallback,
+            });
+        }
+    }
+    None
+}
+
 /// Deterministic sorting modes for [`FastTravelNetworkState`] destination listings (`UNVERIFIED`).
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -11877,5 +12122,158 @@ mod tests {
         act.advance(0.25);
         assert_eq!(act.phase(), FastTravelStationPhase::Dormant);
         assert_eq!(act.arrival_flash_alpha(), 0.0);
+    }
+
+    #[test]
+    fn southern_shelf_arrival_prefers_waterfront_to_glacial_over_generic_fast_travel() {
+        // Synthetic SouthernShelf_P layout: generic FastTravelStation_0 in town +
+        // LevelTravelStation_0 (`WaterfrontToGlacial`) at the Windshear Waste arrival dock.
+        let mut generic_ft = PlacedTravelStation::synthetic(
+            "TheWorld.PersistentLevel.FastTravelStation_0",
+            TravelStationKind::FastTravel,
+            [900.0, 800.0, 100.0],
+            Rotator::new(0, 16384, 0),
+            vec![StationExitPoint::new(
+                "TheWorld.PersistentLevel.StationTeleporterExitPoint_0",
+                [920.0, 800.0, 100.0],
+                Rotator::new(0, 16384, 0),
+            )],
+        )
+        .unwrap();
+        generic_ft.level = "SouthernShelf_P".to_string();
+        generic_ft.travel_definition =
+            Some("GD_FastTravelStations.SouthernShelf.SouthernShelfTown".to_string());
+
+        let mut dock_arrival = PlacedTravelStation::synthetic(
+            "TheWorld.PersistentLevel.LevelTravelStation_0",
+            TravelStationKind::ResurrectCheckpoint,
+            [120.0, 40.0, 20.0],
+            Rotator::new(0, 8192, 0),
+            vec![
+                // Corrupt NaN exit must be skipped cleanly in favor of the finite dock exit.
+                StationExitPoint {
+                    path: "TheWorld.PersistentLevel.Exit_Bad".to_string(),
+                    location: [f32::NAN, 0.0, 0.0],
+                    rotation: Rotator::default(),
+                    yaw_deg: 0.0,
+                },
+                StationExitPoint::new(
+                    "TheWorld.PersistentLevel.StationTeleporterExitPoint_Dock0",
+                    [150.0, 60.0, 25.0],
+                    Rotator::new(0, 8192, 0),
+                ),
+            ],
+        )
+        .unwrap();
+        dock_arrival.level = "SouthernShelf_Dynamic".to_string();
+        dock_arrival.travel_definition =
+            Some("GD_LevelTravelStations.SouthernShelf.WaterfrontToGlacial".to_string());
+        dock_arrival.can_resurrect = false;
+
+        let state = FastTravelStationsState::from_stations(vec![generic_ft.clone()])
+            .with_level_travel_arrivals(vec![dock_arrival.clone()]);
+
+        // `SouthernShelf_P` prefers `WaterfrontToGlacial` / `LevelTravelStation_0` over generic
+        // Fast Travel exits via both `initial_arrival_exit_point` and `initial_spawn_exit_point`.
+        let (loc, yaw) = state
+            .initial_arrival_exit_point("SouthernShelf_P")
+            .expect("SouthernShelf_P must resolve dock arrival");
+        assert_eq!(loc, [150.0, 60.0, 25.0]);
+        assert!((yaw - 45.0).abs() < 1.0e-3);
+        assert_eq!(
+            state.initial_arrival_exit_point("SouthernShelf.upk"),
+            Some(([150.0, 60.0, 25.0], yaw))
+        );
+        assert_eq!(
+            state.initial_spawn_exit_point(),
+            Some(([150.0, 60.0, 25.0], yaw))
+        );
+
+        // `resolve_arrival_spawn` for SouthernShelf_P without an explicit town tag also prefers
+        // the Windshear Waste dock arrival, while an explicit town station ID still resolves to town.
+        let resolved_dock = state
+            .resolve_arrival_spawn(Some("SouthernShelf_P"), None)
+            .expect("SouthernShelf_P arrival spawn");
+        assert_eq!(resolved_dock.location, [150.0, 60.0, 25.0]);
+        assert_eq!(
+            resolved_dock.station_path,
+            "TheWorld.PersistentLevel.LevelTravelStation_0"
+        );
+        let resolved_town = state
+            .resolve_arrival_spawn(Some("SouthernShelfTown"), None)
+            .expect("explicit town Fast Travel station still resolves directly");
+        assert_eq!(resolved_town.location, [920.0, 800.0, 100.0]);
+
+        // Non-SouthernShelf map names keep primary Fast Travel exit logic strictly invariant.
+        let (sanc_loc, sanc_yaw) = state
+            .initial_arrival_exit_point("Sanctuary_P")
+            .expect("Sanctuary_P falls back to primary FastTravel exit");
+        assert_eq!(sanc_loc, [920.0, 800.0, 100.0]);
+        assert!((sanc_yaw - 90.0).abs() < 1.0e-3);
+
+        // When `WaterfrontToGlacial` / `LevelTravelStation_0` is absent, `SouthernShelf_P`
+        // falls back gracefully to the primary Fast Travel exit.
+        let fallback_only = FastTravelStationsState::from_stations(vec![generic_ft]);
+        let (fb_loc, fb_yaw) = fallback_only
+            .initial_arrival_exit_point("SouthernShelf_P")
+            .expect("SouthernShelf_P must fall back cleanly when dock station is absent");
+        assert_eq!(fb_loc, [920.0, 800.0, 100.0]);
+        assert!((fb_yaw - 90.0).abs() < 1.0e-3);
+    }
+
+    #[test]
+    fn southern_shelf_arrival_prefers_waterfront_to_glacial_inside_stations_and_lt0_fallback() {
+        let generic_ft = PlacedTravelStation::synthetic(
+            "TheWorld.PersistentLevel.FastTravelStation_0",
+            TravelStationKind::FastTravel,
+            [800.0, 100.0, 50.0],
+            Rotator::new(0, 0, 0),
+            vec![StationExitPoint::new(
+                "TheWorld.PersistentLevel.Exit_Town0",
+                [820.0, 100.0, 50.0],
+                Rotator::new(0, 0, 0),
+            )],
+        )
+        .unwrap();
+
+        // Station named `LevelTravelStation_0` (no `WaterfrontToGlacial` string) still takes
+        // priority over generic FastTravel on `SouthernShelf_P`.
+        let lt0_only = PlacedTravelStation::synthetic(
+            "TheWorld.PersistentLevel.LevelTravelStation_0",
+            TravelStationKind::ResurrectCheckpoint,
+            [200.0, 50.0, 10.0],
+            Rotator::new(0, 16384, 0),
+            vec![StationExitPoint::new(
+                "TheWorld.PersistentLevel.Exit_LT0",
+                [210.0, 55.0, 12.0],
+                Rotator::new(0, 16384, 0),
+            )],
+        )
+        .unwrap();
+        let state_lt0 = FastTravelStationsState::from_stations(vec![generic_ft.clone(), lt0_only.clone()]);
+        assert_eq!(
+            state_lt0.initial_arrival_exit_point("SouthernShelf_P"),
+            Some(([210.0, 55.0, 12.0], 90.0))
+        );
+
+        // Explicit `WaterfrontToGlacial` ranks ahead of a generic `LevelTravelStation_0`.
+        let mut w2g = PlacedTravelStation::synthetic(
+            "TheWorld.PersistentLevel.LevelTravelStation_1",
+            TravelStationKind::ResurrectCheckpoint,
+            [40.0, 20.0, 5.0],
+            Rotator::new(0, 32768, 0),
+            vec![StationExitPoint::new(
+                "TheWorld.PersistentLevel.Exit_WaterfrontToGlacial",
+                [45.0, 25.0, 8.0],
+                Rotator::new(0, 32768, 0),
+            )],
+        )
+        .unwrap();
+        w2g.travel_definition = Some("GD_LevelTravel.WaterfrontToGlacial".to_string());
+        let state_both = FastTravelStationsState::from_stations(vec![generic_ft, lt0_only, w2g]);
+        assert_eq!(
+            state_both.initial_arrival_exit_point("southern_shelf"),
+            Some(([45.0, 25.0, 8.0], 180.0))
+        );
     }
 }
