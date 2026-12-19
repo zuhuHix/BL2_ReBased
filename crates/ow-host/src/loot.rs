@@ -49,6 +49,12 @@ pub const LOOT_INTERACT_DISTANCE: f64 = PLAYER_INTERACTION_DISTANCE as f64;
 /// Default container opening animation duration in seconds (**UNVERIFIED** host stand-in).
 pub const DEFAULT_CONTAINER_OPEN_SECONDS: f32 = 0.45;
 
+/// Minimum container `open_fraction` (`0.0..=1.0`) before a socket-perched container drop reveals
+/// its vertical light beam and `[E]` pickup interaction, matching Borderlands 2 where items rise
+/// with the unfolding trays rather than beams piercing through the closed lid on frame 0
+/// (**UNVERIFIED** host threshold).
+pub const PERCHED_CONTAINER_REVEAL_FRACTION: f32 = 0.45;
+
 /// Default pop-out parabolic bounce arc duration for newly spawned ground pickups in seconds (**UNVERIFIED**).
 pub const DEFAULT_PICKUP_ARC_SECONDS: f32 = 0.38;
 
@@ -550,6 +556,9 @@ pub struct LootPickup {
     /// When `true`, skips aim targeting and `[E]` pickup interaction (e.g. while sealed behind
     /// closed cabinet doors).
     pub non_interactive: bool,
+    /// Optional `(container_id, socket_name)` binding for perched container drops so they ride
+    /// their cooked `SkeletalMeshSocket` tray bones while the container animates `0.0 -> 1.0`.
+    pub container_socket: Option<(u32, String)>,
     /// Optional static-mesh & beam flavor override (e.g. Grenade pickup or Eridium bar/container).
     pub flavor: Option<StaticPickupFlavor>,
     /// Optional parabolic pop-out bounce arc active until settled (`None` when resting on the ground).
@@ -1172,6 +1181,7 @@ impl LootWorldState {
             perched: false,
             suppress_beam: false,
             non_interactive: false,
+            container_socket: None,
             flavor,
             bounce_arc,
             age_sec: 0.0,
@@ -1221,11 +1231,125 @@ impl LootWorldState {
             perched: true,
             suppress_beam: false,
             non_interactive: false,
+            container_socket: None,
             flavor,
             bounce_arc: None,
             age_sec: 0.0,
         });
         id
+    }
+
+    /// Spawns a stationary perched pickup bound to `(container_id, socket_name)` so it can ride
+    /// its container's cooked tray bone pose as `open_fraction` advances `0.0 -> 1.0`.
+    ///
+    /// Automatically suppresses the vertical light beam and `[E]` pickup prompt while
+    /// `initial_open_fraction < PERCHED_CONTAINER_REVEAL_FRACTION` (`0.45`) so beams never pierce
+    /// through a closed container lid on frame 0 (**UNVERIFIED** host presentation).
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_perched_container_pickup(
+        &mut self,
+        position: [f32; 3],
+        yaw_deg: f32,
+        pitch_deg: f32,
+        kind: LootPickupKind,
+        flavor: Option<StaticPickupFlavor>,
+        container_id: u32,
+        socket_name: impl Into<String>,
+        initial_open_fraction: f32,
+    ) -> u64 {
+        let id = self.spawn_perched_pickup(position, yaw_deg, pitch_deg, kind, flavor, None);
+        let revealed = initial_open_fraction.is_finite()
+            && initial_open_fraction >= PERCHED_CONTAINER_REVEAL_FRACTION;
+        if let Some(p) = self.pickups.iter_mut().find(|p| p.id == id) {
+            p.container_socket = Some((container_id, socket_name.into()));
+            p.suppress_beam = !revealed;
+            p.non_interactive = !revealed;
+        }
+        id
+    }
+
+    /// Updates a live pickup's world position and orientation `(position, yaw_deg, pitch_deg)`.
+    ///
+    /// Returns `true` if `id` was found and all inputs were finite; ignores non-finite inputs
+    /// without corrupting the existing pose.
+    pub fn set_pickup_pose(
+        &mut self,
+        id: u64,
+        position: [f32; 3],
+        yaw_deg: f32,
+        pitch_deg: f32,
+    ) -> bool {
+        if !position.iter().all(|c| c.is_finite()) || !yaw_deg.is_finite() || !pitch_deg.is_finite() {
+            return false;
+        }
+        let Some(p) = self.pickups.iter_mut().find(|p| p.id == id) else {
+            return false;
+        };
+        p.position = position;
+        p.yaw_deg = yaw_deg.rem_euclid(360.0);
+        p.pitch_deg = pitch_deg.clamp(-90.0, 90.0);
+        true
+    }
+
+    /// Binds an existing pickup `id` to container socket `(container_id, socket_name)`. Returns
+    /// `true` if `id` was found.
+    pub fn set_pickup_container_socket(
+        &mut self,
+        id: u64,
+        container_id: u32,
+        socket_name: impl Into<String>,
+    ) -> bool {
+        let Some(p) = self.pickups.iter_mut().find(|p| p.id == id) else {
+            return false;
+        };
+        p.container_socket = Some((container_id, socket_name.into()));
+        true
+    }
+
+    /// Synchronizes all container-socket-bound perched pickups with their live cooked socket poses
+    /// as containers animate `0.0 -> 1.0`.
+    ///
+    /// `eval_socket(container_id, socket_name)` returns `Some((open_fraction, world_pos_uu,
+    /// yaw_deg, pitch_deg))`. Updates each matching pickup's pose and hides its vertical rarity
+    /// beam and `[E]` prompt until `open_fraction >= PERCHED_CONTAINER_REVEAL_FRACTION` (`0.45`).
+    /// Returns the number of perched pickups updated.
+    pub fn sync_perched_container_pickups<F>(&mut self, mut eval_socket: F) -> usize
+    where
+        F: FnMut(u32, &str) -> Option<(f32, [f32; 3], f32, f32)>,
+    {
+        let mut updated = 0usize;
+        let mut clear_aimed = false;
+        let aimed_id = match self.aimed {
+            Some(LootAimTarget::Pickup(id)) => Some(id),
+            _ => None,
+        };
+        for p in &mut self.pickups {
+            let Some((cid, sock)) = p.container_socket.as_ref() else {
+                continue;
+            };
+            let Some((open_frac, pos, yaw_deg, pitch_deg)) = eval_socket(*cid, sock) else {
+                continue;
+            };
+            if !pos.iter().all(|c| c.is_finite()) || !yaw_deg.is_finite() || !pitch_deg.is_finite() {
+                continue;
+            }
+            p.position = pos;
+            p.yaw_deg = yaw_deg.rem_euclid(360.0);
+            p.pitch_deg = pitch_deg.clamp(-90.0, 90.0);
+            let revealed =
+                open_frac.is_finite() && open_frac >= PERCHED_CONTAINER_REVEAL_FRACTION;
+            p.suppress_beam = !revealed;
+            p.non_interactive = !revealed;
+            if !revealed && aimed_id == Some(p.id) {
+                clear_aimed = true;
+            }
+            updated += 1;
+        }
+        if clear_aimed {
+            self.aimed = None;
+            self.active_prompt = None;
+        }
+        updated
     }
 
     /// Spawns a stationary, immediately-settled 3D weapon pickup perched at exact world
@@ -3005,6 +3129,7 @@ mod cooked_globals_tests {
             perched: false,
             suppress_beam: false,
             non_interactive: false,
+            container_socket: None,
             flavor: None,
             bounce_arc: None,
             age_sec: 0.0,
@@ -3503,5 +3628,69 @@ mod w2_boss_chest_and_eridium_tests {
         assert!(world.collect_auto_pickups([0.0, 0.0, 0.0], -10.0, |_| true).is_empty());
         let collected = world.collect_auto_pickups([0.0, 0.0, 0.0], 99_999.0, |_| true);
         assert!(!collected.iter().any(|c| c.id == far_id), "radius must clamp to MAX_AUTO_PICKUP_RADIUS_UU");
+    }
+
+    #[test]
+    fn w6_5_perched_container_pickups_ride_sockets_and_gate_beam_until_reveal_threshold() {
+        let mut world = LootWorldState::empty();
+        let pid = world.spawn_perched_container_pickup(
+            [10.0, 20.0, 13.3],
+            0.0,
+            0.0,
+            LootPickupKind::Ammo {
+                family: WeaponFamily::Pistol,
+                amount: 18,
+            },
+            Some(StaticPickupFlavor::AmmoBox(WeaponFamily::Pistol)),
+            7,
+            "Ammo3",
+            0.0,
+        );
+        let p0 = world.pickups().iter().find(|p| p.id == pid).expect("spawned pickup");
+        assert!(p0.perched);
+        assert_eq!(p0.container_socket, Some((7, "Ammo3".to_string())));
+        assert!(p0.suppress_beam, "beam must stay hidden on closed frame 0");
+        assert!(p0.non_interactive, "prompt/aim must stay hidden on closed frame 0");
+        assert!(world.loot_beams().is_empty(), "no beams piercing closed container lid");
+        assert_eq!(world.pickup_3d_visuals().len(), 1, "3D mesh rides tray during open");
+
+        // Just below reveal threshold (0.44): position updates along tray, beam/aim still gated.
+        let n_mid = world.sync_perched_container_pickups(|cid, sock| {
+            assert_eq!((cid, sock), (7, "Ammo3"));
+            Some((0.44, [15.0, 42.0, 41.8], 45.0, 0.0))
+        });
+        assert_eq!(n_mid, 1);
+        assert!(world.loot_beams().is_empty());
+        let p_mid = world.pickups().iter().find(|p| p.id == pid).unwrap();
+        assert_eq!(p_mid.position, [15.0, 42.0, 41.8]);
+        assert!((p_mid.yaw_deg - 45.0).abs() < 1e-4);
+        assert!(p_mid.non_interactive);
+
+        // At reveal threshold (0.45): beam & interaction unlock.
+        let n_rev = world.sync_perched_container_pickups(|_, _| {
+            Some((PERCHED_CONTAINER_REVEAL_FRACTION, [18.0, 56.0, 52.0], 72.0, 0.0))
+        });
+        assert_eq!(n_rev, 1);
+        assert_eq!(world.loot_beams().len(), 1);
+        let p_rev = world.pickups().iter().find(|p| p.id == pid).unwrap();
+        assert!(!p_rev.suppress_beam && !p_rev.non_interactive);
+
+        // At open_fraction = 1.0: rests at final open tray socket pose.
+        let n_open = world.sync_perched_container_pickups(|_, _| {
+            Some((1.0, [20.2, 67.3, 60.8], 90.0, 0.0))
+        });
+        assert_eq!(n_open, 1);
+        let p_open = world.pickups().iter().find(|p| p.id == pid).unwrap();
+        assert_eq!(p_open.position, [20.2, 67.3, 60.8]);
+        assert!((p_open.yaw_deg - 90.0).abs() < 1e-4);
+
+        // set_pickup_pose updates valid coordinates and rejects NaN/Inf without corrupting state.
+        assert!(world.set_pickup_pose(pid, [21.0, 68.0, 61.0], 450.0, 12.5));
+        let p_set = world.pickups().iter().find(|p| p.id == pid).unwrap();
+        assert_eq!(p_set.position, [21.0, 68.0, 61.0]);
+        assert!((p_set.yaw_deg - 90.0).abs() < 1e-4);
+        assert!((p_set.pitch_deg - 12.5).abs() < 1e-4);
+        assert!(!world.set_pickup_pose(pid, [f32::NAN, 0.0, 0.0], 0.0, 0.0));
+        assert_eq!(world.pickups().iter().find(|p| p.id == pid).unwrap().position, [21.0, 68.0, 61.0]);
     }
 }
