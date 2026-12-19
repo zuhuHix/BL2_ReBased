@@ -3,7 +3,8 @@
 //! AI-assisted (Antigravity / Gemini 4 Neon). Lanes `A1` (`lane/a1-wwise-audio-crates`), `WA2`
 //! (`lane/wa2-wwise-combat-shield-ffyl-and-spatial-audio`), `WD8`
 //! (`lane/wd8-combat-surface-and-ambient-audio`), `STORY-A2` (`lane/story-a2-wwise-vo-dialog-audio`),
-//! and `W2-AUDIO-LOC` (`lane/w2-shelf-audio-and-localization`).
+//! `W2-AUDIO-LOC` (`lane/w2-shelf-audio-and-localization`), and `WD-6`
+//! (`lane/wd-6-audio-spatial-music-v3`).
 //!
 //! Uses the three maintainer-approved audio crates (2026-12-08, `THIRD_PARTY.md`):
 //! - `ww2ogg` (`0.1.0`, `BSD-3-Clause`): converts Wwise RIFF Vorbis `.wem` blobs (`fmt ` tag `0xFFFF`) to standard
@@ -32,7 +33,7 @@ use lewton::samples::InterleavedSamples;
 use ow_assets::wwise::{
     SWITCH_FIRST_PERSON, WwiseAudioStore, WwiseError, WwiseSourceRef, WwiseVoCatalog, parse_wem_header,
 };
-use ow_core::num::sqrt_f64;
+use ow_core::num::{cos_f64, sin_f64, sqrt_f64};
 use ww2ogg::{CodebookLibrary, ForcePacketFormat, WwiseRiffVorbis};
 
 /// Maximum number of concurrent one-shot voices in [`AudioMixer`].
@@ -465,6 +466,9 @@ struct ActiveVoice {
     frame_cursor: usize,
     gain: f32,
     pan: f32,
+    /// When `Some((gain_left, gain_right))`, overrides linear `pan_gains(gain, pan)` with explicit stereo
+    /// channel gains (e.g. equal-power 3D spatialization via [`equal_power_pan_gains`]).
+    stereo_gains: Option<(f32, f32)>,
 }
 
 /// Applies a subtle ECHO radio voice filter (1-pole high-pass at ~300 Hz + gentle upper-mid presence boost +
@@ -872,6 +876,7 @@ impl VoiceOverBus {
             frame_cursor: 0,
             gain: sanitize_gain(gain, MAX_VOICE_GAIN),
             pan: 0.0,
+            stereo_gains: None,
         });
         self.active_line_id = Some(line_id);
         self.external_active = false;
@@ -1008,6 +1013,29 @@ impl AudioMixer {
             frame_cursor: 0,
             gain: sanitize_gain(gain, MAX_VOICE_GAIN),
             pan: sanitize_pan(pan),
+            stereo_gains: None,
+        });
+    }
+
+    /// Triggers a one-shot stereo clip with explicit per-channel `(gain_left, gain_right)` multipliers (such as
+    /// equal-power 3D spatial gains computed by [`compute_spatial_3d`]).
+    ///
+    /// If [`MAX_ONESHOT_VOICES`] are already active, evicts the oldest active one-shot voice.
+    pub fn push_oneshot_stereo_gains(&mut self, clip: Arc<PcmClip>, gain_left: f32, gain_right: f32) {
+        if clip.frame_count() == 0 {
+            return;
+        }
+        let gl = sanitize_gain(gain_left, MAX_VOICE_GAIN);
+        let gr = sanitize_gain(gain_right, MAX_VOICE_GAIN);
+        if self.oneshots.len() >= MAX_ONESHOT_VOICES {
+            self.oneshots.remove(0);
+        }
+        self.oneshots.push(ActiveVoice {
+            clip,
+            frame_cursor: 0,
+            gain: gl.max(gr),
+            pan: 0.0,
+            stereo_gains: Some((gl, gr)),
         });
     }
 
@@ -1028,6 +1056,7 @@ impl AudioMixer {
                 frame_cursor: 0,
                 gain: sanitize_gain(gain, MAX_VOICE_GAIN),
                 pan: sanitize_pan(pan),
+                stereo_gains: None,
             },
         );
     }
@@ -1040,6 +1069,11 @@ impl AudioMixer {
         } else {
             false
         }
+    }
+
+    /// Returns `true` if a named looping voice with `tag` is currently active in the mixer.
+    pub fn has_loop(&self, tag: &str) -> bool {
+        self.loops.contains_key(tag)
     }
 
     /// Stops and removes a named looping voice; returns `true` if one was active.
@@ -1130,7 +1164,10 @@ impl AudioMixer {
                 let total = voice.clip.frame_count();
                 if voice.frame_cursor < total {
                     let (l, r) = read_stereo_frame(&voice.clip, voice.frame_cursor);
-                    let (gl, gr) = pan_gains(voice.gain, voice.pan);
+                    let (gl, gr) = match voice.stereo_gains {
+                        Some((gl, gr)) => (gl, gr),
+                        None => pan_gains(voice.gain, voice.pan),
+                    };
                     left += l * gl;
                     right += r * gr;
                     voice.frame_cursor += 1;
@@ -1192,13 +1229,29 @@ fn pan_gains(gain: f32, pan: f32) -> (f32, f32) {
 /// Default reference distance in Unreal Units (full gain within this radius; **UNVERIFIED** host stand-in).
 pub const DEFAULT_SPATIAL_REF_DISTANCE_UU: f32 = 250.0;
 
+/// Default inner full-gain radius (Unreal Units) for [`compute_spatial_3d`] and [`AudioEngine::play_cue_3d`]
+/// (**UNVERIFIED** host spatialization stand-in).
+pub const DEFAULT_SPATIAL_INNER_RADIUS_UU: f32 = DEFAULT_SPATIAL_REF_DISTANCE_UU;
+
 /// Maximum stereo pan magnitude applied by [`compute_spatial_gain_pan`] so hard-side sources remain audible in both
 /// ears (**UNVERIFIED** host stand-in).
 pub const SPATIAL_MAX_PAN: f32 = 0.85;
 
-/// Minimum attenuated gain threshold below which [`AudioEngine::play_event_spatial`] skips voice playback
+/// Minimum attenuated gain threshold below which 3D spatial playback skips queueing a voice
 /// (**UNVERIFIED** host stand-in).
 const SPATIAL_SILENCE_GAIN_EPS: f32 = 1e-4;
+
+/// Named looping voice tag for [`AudioEngine`]'s dual-slot ambient / exploration music bed
+/// (**UNVERIFIED** host stand-in).
+pub const MUSIC_AMBIENT_LOOP_TAG: &str = "music_ambient_slot";
+
+/// Named looping voice tag for [`AudioEngine`]'s dual-slot combat music bed
+/// (**UNVERIFIED** host stand-in).
+pub const MUSIC_COMBAT_LOOP_TAG: &str = "music_combat_slot";
+
+/// Default equal-power crossfade duration (seconds) between ambient and combat music layers
+/// (**UNVERIFIED** host transition curve).
+pub const DEFAULT_MUSIC_CROSSFADE_SEC: f32 = 2.0;
 
 /// 3D listener pose in Unreal Units (`Z`-up) for stereo panning and distance attenuation (**UNVERIFIED** host
 /// stand-in; BL2's Wwise 3D positioning curves and obstruction/occlusion are not modelled here).
@@ -1207,6 +1260,352 @@ pub struct SpatialAudioListener {
     pub eye: [f64; 3],
     pub forward: [f64; 3],
     pub right: [f64; 3],
+}
+
+impl Default for SpatialAudioListener {
+    fn default() -> Self {
+        Self {
+            eye: [0.0, 0.0, 0.0],
+            forward: [1.0, 0.0, 0.0],
+            right: [0.0, 1.0, 0.0],
+        }
+    }
+}
+
+/// Computes equal-power stereo channel gains `(left, right)` for `pan` in `-1.0..=1.0` using
+/// `angle = (pan + 1.0) * PI / 4` via `ow_core::num::{cos_f64, sin_f64}` (**UNVERIFIED** host pan law).
+///
+/// Satisfies `left^2 + right^2 == 1.0` across `[-1.0, 1.0]`:
+/// - `pan = -1.0` (hard left)  -> `(1.0, 0.0)`
+/// - `pan =  0.0` (center)     -> `(sqrt(0.5), sqrt(0.5))`
+/// - `pan = +1.0` (hard right) -> `(0.0, 1.0)`
+/// Non-finite inputs degrade safely to center pan (`0.0`).
+pub fn equal_power_pan_gains(pan: f32) -> (f32, f32) {
+    let p = sanitize_pan(pan);
+    if p <= -1.0 {
+        return (1.0, 0.0);
+    }
+    if p >= 1.0 {
+        return (0.0, 1.0);
+    }
+    let angle = (f64::from(p) + 1.0) * std::f64::consts::FRAC_PI_4;
+    let left = cos_f64(angle).clamp(0.0, 1.0) as f32;
+    let right = sin_f64(angle).clamp(0.0, 1.0) as f32;
+    (left, right)
+}
+
+/// Result of 3D equal-power spatialization returned by [`compute_spatial_3d`] (**UNVERIFIED** host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpatialMixGains {
+    /// Distance rolloff multiplier in `[0.0, 1.0]` (`1.0` inside inner radius, `0.0` at/beyond `max_dist_uu`).
+    pub attenuation: f32,
+    /// Stereo pan in `[-1.0, 1.0]` (`dot(to_source_dir, normalize(listener.right))`).
+    pub pan: f32,
+    /// Final left-channel linear gain (`base_gain * attenuation * cos((pan + 1) * PI / 4)`).
+    pub left_gain: f32,
+    /// Final right-channel linear gain (`base_gain * attenuation * sin((pan + 1) * PI / 4)`).
+    pub right_gain: f32,
+}
+
+impl SpatialMixGains {
+    pub const SILENT: Self = Self {
+        attenuation: 0.0,
+        pan: 0.0,
+        left_gain: 0.0,
+        right_gain: 0.0,
+    };
+
+    /// Returns `true` when either stereo channel exceeds the spatial silence floor.
+    pub fn is_audible(&self) -> bool {
+        self.left_gain.max(self.right_gain) > SPATIAL_SILENCE_GAIN_EPS
+    }
+}
+
+/// Computes equal-power stereo gains and smooth inverse-quadratic distance rolloff for a 3D world source relative to
+/// `listener` (**UNVERIFIED** host spatialization curve).
+///
+/// - Strict NaN/Inf guards: any non-finite coordinate, gain, or distance bound returns [`SpatialMixGains::SILENT`].
+/// - Distance rolloff: exact `1.0` for `dist <= inner_radius_uu`, smooth strictly-decreasing inverse-quadratic fade
+///   `(1 - t)^2 / (1 + t^2)` (`t = (dist - inner_radius) / (max_dist - inner_radius)`) between `inner_radius_uu` and
+///   `max_dist_uu`, and exact `0.0` for `dist >= max_dist_uu`.
+/// - Stereo pan: `dot(to_src_dir, normalize(listener.right))` clamped to `[-1.0, 1.0]`, applied via
+///   [`equal_power_pan_gains`] (`cos`/`sin` through `ow_core::num::*`).
+pub fn compute_spatial_3d(
+    listener: &SpatialAudioListener,
+    world_pos: [f64; 3],
+    inner_radius_uu: f32,
+    max_dist_uu: f32,
+    base_gain: f32,
+) -> SpatialMixGains {
+    if !base_gain.is_finite()
+        || base_gain <= 0.0
+        || !inner_radius_uu.is_finite()
+        || inner_radius_uu < 0.0
+        || !max_dist_uu.is_finite()
+        || max_dist_uu <= 0.0
+        || !listener.eye.iter().all(|c| c.is_finite())
+        || !listener.forward.iter().all(|c| c.is_finite())
+        || !listener.right.iter().all(|c| c.is_finite())
+        || !world_pos.iter().all(|c| c.is_finite())
+    {
+        return SpatialMixGains::SILENT;
+    }
+
+    let base = sanitize_gain(base_gain, MAX_VOICE_GAIN);
+    if base <= 0.0 {
+        return SpatialMixGains::SILENT;
+    }
+
+    let dx = world_pos[0] - listener.eye[0];
+    let dy = world_pos[1] - listener.eye[1];
+    let dz = world_pos[2] - listener.eye[2];
+    let dist_sq = dx * dx + dy * dy + dz * dz;
+    if !dist_sq.is_finite() {
+        return SpatialMixGains::SILENT;
+    }
+    let dist = sqrt_f64(dist_sq);
+    let max_d = f64::from(max_dist_uu);
+    if !dist.is_finite() || dist >= max_d {
+        return SpatialMixGains::SILENT;
+    }
+
+    let r_in = f64::from(inner_radius_uu).min(max_d);
+    let attenuation_f64 = if dist <= r_in || r_in >= max_d {
+        1.0
+    } else {
+        let span = max_d - r_in;
+        if span <= 0.0 {
+            1.0
+        } else {
+            let t = ((dist - r_in) / span).clamp(0.0, 1.0);
+            let rem = 1.0 - t;
+            ((rem * rem) / (1.0 + t * t)).clamp(0.0, 1.0)
+        }
+    };
+    let attenuation = (attenuation_f64 as f32).clamp(0.0, 1.0);
+    let scaled_gain = sanitize_gain(base * attenuation, MAX_VOICE_GAIN);
+    if scaled_gain <= 0.0 {
+        return SpatialMixGains::SILENT;
+    }
+
+    let pan = if dist <= 1e-6 {
+        0.0
+    } else {
+        let rx = listener.right[0];
+        let ry = listener.right[1];
+        let rz = listener.right[2];
+        let right_sq = rx * rx + ry * ry + rz * rz;
+        let right_len = if right_sq.is_finite() { sqrt_f64(right_sq) } else { 0.0 };
+        if !right_len.is_finite() || right_len <= 1e-9 {
+            0.0
+        } else {
+            let dot = ((dx / dist) * rx + (dy / dist) * ry + (dz / dist) * rz) / right_len;
+            if dot.is_finite() {
+                (dot as f32).clamp(-1.0, 1.0)
+            } else {
+                0.0
+            }
+        }
+    };
+
+    let (pan_l, pan_r) = equal_power_pan_gains(pan);
+    SpatialMixGains {
+        attenuation,
+        pan,
+        left_gain: sanitize_gain(scaled_gain * pan_l, MAX_VOICE_GAIN),
+        right_gain: sanitize_gain(scaled_gain * pan_r, MAX_VOICE_GAIN),
+    }
+}
+
+/// Computes equal-power crossfade gains `(ambient_gain, combat_gain)` for combat blend weight `blend_0_to_1`
+/// in `0.0..=1.0` using `cos`/`sin` via `ow_core::num::*` (**UNVERIFIED** transition curve).
+///
+/// Guarantees constant acoustic energy `ambient_gain^2 + combat_gain^2 == 1.0` with zero mid-fade loudness dip:
+/// - `blend = 0.0` -> `(1.0, 0.0)` (full ambient / exploration)
+/// - `blend = 0.5` -> `(sqrt(0.5), sqrt(0.5))`
+/// - `blend = 1.0` -> `(0.0, 1.0)` (full combat)
+/// Non-finite inputs degrade safely to `(1.0, 0.0)`.
+pub fn equal_power_crossfade_gains(blend_0_to_1: f32) -> (f32, f32) {
+    let w = if blend_0_to_1.is_finite() {
+        blend_0_to_1.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if w <= 0.0 {
+        return (1.0, 0.0);
+    }
+    if w >= 1.0 {
+        return (0.0, 1.0);
+    }
+    let angle = f64::from(w) * std::f64::consts::FRAC_PI_2;
+    let ambient = cos_f64(angle).clamp(0.0, 1.0) as f32;
+    let combat = sin_f64(angle).clamp(0.0, 1.0) as f32;
+    (ambient, combat)
+}
+
+/// Dual-slot ambient/exploration <-> combat music crossfade state (**UNVERIFIED** transition curve).
+///
+/// Tracks an ambient track slot, a combat track slot, a smooth `0.0..=1.0` combat blend weight interpolated over
+/// [`DEFAULT_MUSIC_CROSSFADE_SEC`] (`2.0 s`), and a user `music_volume` multiplier (`0.0..=1.0`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DualSlotMusicState {
+    ambient_event: Option<String>,
+    ambient_base_gain: f32,
+    combat_event: Option<String>,
+    combat_base_gain: f32,
+    combat_blend: f32,
+    combat_target: f32,
+    crossfade_sec: f32,
+    music_volume: f32,
+}
+
+impl Default for DualSlotMusicState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DualSlotMusicState {
+    pub fn new() -> Self {
+        Self {
+            ambient_event: None,
+            ambient_base_gain: 1.0,
+            combat_event: None,
+            combat_base_gain: 1.0,
+            combat_blend: 0.0,
+            combat_target: 0.0,
+            crossfade_sec: DEFAULT_MUSIC_CROSSFADE_SEC,
+            music_volume: 1.0,
+        }
+    }
+
+    pub fn with_crossfade_seconds(seconds: f32) -> Self {
+        let mut s = Self::new();
+        s.set_crossfade_sec(seconds);
+        s
+    }
+
+    pub fn ambient_event(&self) -> Option<&str> {
+        self.ambient_event.as_deref()
+    }
+
+    pub fn combat_event(&self) -> Option<&str> {
+        self.combat_event.as_deref()
+    }
+
+    pub fn ambient_base_gain(&self) -> f32 {
+        self.ambient_base_gain
+    }
+
+    pub fn combat_base_gain(&self) -> f32 {
+        self.combat_base_gain
+    }
+
+    /// Current combat blend weight in `[0.0, 1.0]` (`0.0` = ambient, `1.0` = combat).
+    pub fn combat_blend(&self) -> f32 {
+        self.combat_blend
+    }
+
+    /// Target combat blend weight in `[0.0, 1.0]`.
+    pub fn combat_target(&self) -> f32 {
+        self.combat_target
+    }
+
+    pub fn is_combat_active(&self) -> bool {
+        self.combat_target >= 0.5
+    }
+
+    pub fn crossfade_sec(&self) -> f32 {
+        self.crossfade_sec
+    }
+
+    pub fn music_volume(&self) -> f32 {
+        self.music_volume
+    }
+
+    pub fn set_crossfade_sec(&mut self, seconds: f32) {
+        self.crossfade_sec = if seconds.is_finite() {
+            seconds.max(0.0)
+        } else {
+            DEFAULT_MUSIC_CROSSFADE_SEC
+        };
+    }
+
+    pub fn set_music_volume(&mut self, volume: f32) {
+        self.music_volume = if volume.is_finite() {
+            volume.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+    }
+
+    pub fn set_combat_active(&mut self, active: bool) {
+        self.combat_target = if active { 1.0 } else { 0.0 };
+    }
+
+    pub fn set_combat_target(&mut self, target_0_to_1: f32) {
+        if target_0_to_1.is_finite() {
+            self.combat_target = target_0_to_1.clamp(0.0, 1.0);
+        }
+    }
+
+    /// Equal-power crossfade weights `(ambient_w, combat_w)` before volume scaling (`amb_w^2 + combat_w^2 == 1.0`).
+    pub fn normalized_gains(&self) -> (f32, f32) {
+        equal_power_crossfade_gains(self.combat_blend)
+    }
+
+    /// Equal-power crossfade weights scaled by `music_volume` (`0.0..=1.0`).
+    pub fn effective_gains(&self) -> (f32, f32) {
+        let (amb_w, com_w) = self.normalized_gains();
+        (amb_w * self.music_volume, com_w * self.music_volume)
+    }
+
+    /// Final per-slot linear mixer gains (`effective_gains * slot_base_gain`).
+    pub fn slot_mixer_gains(&self) -> (f32, f32) {
+        let (amb_eff, com_eff) = self.effective_gains();
+        (
+            sanitize_gain(amb_eff * self.ambient_base_gain, MAX_VOICE_GAIN),
+            sanitize_gain(com_eff * self.combat_base_gain, MAX_VOICE_GAIN),
+        )
+    }
+
+    /// Advances the combat blend weight smoothly toward `combat_target` by `dt_sec`, returning updated
+    /// [`Self::effective_gains`] (`(ambient_gain, combat_gain)` scaled by `music_volume`).
+    ///
+    /// Non-finite or non-positive `dt_sec` values leave the blend weight unchanged.
+    pub fn tick(&mut self, dt_sec: f32) -> (f32, f32) {
+        if !self.combat_blend.is_finite() {
+            self.combat_blend = 0.0;
+        } else {
+            self.combat_blend = self.combat_blend.clamp(0.0, 1.0);
+        }
+        if !dt_sec.is_finite() || dt_sec <= 0.0 {
+            return self.effective_gains();
+        }
+        if self.crossfade_sec <= 1e-6 {
+            self.combat_blend = self.combat_target;
+        } else {
+            let step = (dt_sec / self.crossfade_sec).max(0.0);
+            if step.is_finite() {
+                if self.combat_blend < self.combat_target {
+                    self.combat_blend = (self.combat_blend + step).min(self.combat_target).clamp(0.0, 1.0);
+                } else if self.combat_blend > self.combat_target {
+                    self.combat_blend = (self.combat_blend - step).max(self.combat_target).clamp(0.0, 1.0);
+                }
+            }
+        }
+        self.effective_gains()
+    }
+}
+
+fn normalize_axis_or_keep(v: [f64; 3]) -> [f64; 3] {
+    let sq = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+    let len = if sq.is_finite() { sqrt_f64(sq) } else { 0.0 };
+    if len.is_finite() && len > 1e-9 {
+        [v[0] / len, v[1] / len, v[2] / len]
+    } else {
+        v
+    }
 }
 
 /// Computes attenuated `(gain, pan)` for a 3D sound at `source` relative to `listener` (**UNVERIFIED** host stand-in).
@@ -1355,6 +1754,7 @@ struct PendingOneshotPlayback {
     sources: Vec<WwiseSourceRef>,
     gain: f32,
     pan: f32,
+    stereo_gains: Option<(f32, f32)>,
     enqueued_at: Instant,
 }
 
@@ -1612,6 +2012,8 @@ pub struct AudioEngine {
     pending_loops: BTreeMap<String, PendingLoopPlayback>,
     pending_dialog_lines: BTreeSet<u64>,
     async_prewarmed_clips: usize,
+    listener: SpatialAudioListener,
+    music_state: DualSlotMusicState,
 }
 
 impl AudioEngine {
@@ -1651,6 +2053,8 @@ impl AudioEngine {
             pending_loops: BTreeMap::new(),
             pending_dialog_lines: BTreeSet::new(),
             async_prewarmed_clips: 0,
+            listener: SpatialAudioListener::default(),
+            music_state: DualSlotMusicState::new(),
         }
     }
 
@@ -1692,6 +2096,8 @@ impl AudioEngine {
             pending_loops: BTreeMap::new(),
             pending_dialog_lines: BTreeSet::new(),
             async_prewarmed_clips: 0,
+            listener: SpatialAudioListener::default(),
+            music_state: DualSlotMusicState::new(),
         }
     }
 
@@ -1905,14 +2311,26 @@ impl AudioEngine {
                     .filter_map(|src| self.clip_cache.get(src).map(Arc::clone))
                     .collect();
                 if !clips.is_empty() {
-                    let layer_gain = if clips.len() > 1 {
-                        req.gain / (sqrt_f64(clips.len() as f64) as f32)
+                    let layer_scale = if clips.len() > 1 {
+                        1.0 / (sqrt_f64(clips.len() as f64) as f32)
                     } else {
-                        req.gain
+                        1.0
                     };
                     if let Ok(mut mixer) = self.mixer.lock() {
-                        for clip in clips {
-                            mixer.push_oneshot(clip, layer_gain, req.pan);
+                        match req.stereo_gains {
+                            Some((gl, gr)) => {
+                                let layer_gl = gl * layer_scale;
+                                let layer_gr = gr * layer_scale;
+                                for clip in clips {
+                                    mixer.push_oneshot_stereo_gains(clip, layer_gl, layer_gr);
+                                }
+                            }
+                            None => {
+                                let layer_gain = req.gain * layer_scale;
+                                for clip in clips {
+                                    mixer.push_oneshot(clip, layer_gain, req.pan);
+                                }
+                            }
                         }
                     }
                 }
@@ -2199,6 +2617,7 @@ impl AudioEngine {
                 sources: selected,
                 gain,
                 pan,
+                stereo_gains: None,
                 enqueued_at: Instant::now(),
             });
             return true;
@@ -2221,6 +2640,203 @@ impl AudioEngine {
         } else {
             false
         }
+    }
+
+    /// Resolves and plays a one-shot Wwise event with explicit per-channel `(gain_left, gain_right)` multipliers
+    /// (such as equal-power 3D spatial gains), preserving full non-blocking async decode compatibility.
+    pub fn play_event_stereo_gains_with_switches(
+        &mut self,
+        event_name: &str,
+        switches: &[u32],
+        gain_left: f32,
+        gain_right: f32,
+    ) -> bool {
+        let gl = sanitize_gain(gain_left, MAX_VOICE_GAIN);
+        let gr = sanitize_gain(gain_right, MAX_VOICE_GAIN);
+        if gl.max(gr) <= SPATIAL_SILENCE_GAIN_EPS {
+            return false;
+        }
+        if self.async_decode_enabled {
+            let selected = self.select_next_layer_sources(event_name, switches);
+            if selected.is_empty() {
+                return false;
+            }
+            if selected.iter().all(|src| self.clip_cache.contains_key(src)) {
+                let clips: Vec<Arc<PcmClip>> = selected
+                    .iter()
+                    .filter_map(|src| self.clip_cache.get(src).map(Arc::clone))
+                    .collect();
+                if clips.is_empty() {
+                    return false;
+                }
+                let layer_scale = if clips.len() > 1 {
+                    1.0 / (sqrt_f64(clips.len() as f64) as f32)
+                } else {
+                    1.0
+                };
+                return if let Ok(mut mixer) = self.mixer.lock() {
+                    for clip in clips {
+                        mixer.push_oneshot_stereo_gains(clip, gl * layer_scale, gr * layer_scale);
+                    }
+                    true
+                } else {
+                    false
+                };
+            }
+            let mut any_queued = false;
+            for &src in &selected {
+                if !self.clip_cache.contains_key(&src) {
+                    if self.submit_decode_job(DecodeKey::Clip(src), DecodeJob::Clip(src)) {
+                        any_queued = true;
+                    }
+                } else {
+                    any_queued = true;
+                }
+            }
+            if !any_queued {
+                return false;
+            }
+            while self.pending_oneshots.len() >= MAX_PENDING_ONESHOTS {
+                self.pending_oneshots.pop_front();
+            }
+            self.pending_oneshots.push_back(PendingOneshotPlayback {
+                sources: selected,
+                gain: gl.max(gr),
+                pan: 0.0,
+                stereo_gains: Some((gl, gr)),
+                enqueued_at: Instant::now(),
+            });
+            return true;
+        }
+
+        let clips = self.resolve_and_decode_next_layers(event_name, switches);
+        if clips.is_empty() {
+            return false;
+        }
+        let layer_scale = if clips.len() > 1 {
+            1.0 / (sqrt_f64(clips.len() as f64) as f32)
+        } else {
+            1.0
+        };
+        if let Ok(mut mixer) = self.mixer.lock() {
+            for clip in clips {
+                mixer.push_oneshot_stereo_gains(clip, gl * layer_scale, gr * layer_scale);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Updates the stored 3D spatial audio listener pose (`pos`, `forward`, `right` in Unreal Units, `Z`-up).
+    ///
+    /// Non-finite inputs are ignored safely so the previous valid listener pose is preserved.
+    pub fn set_listener_pose(&mut self, pos: [f32; 3], forward: [f32; 3], right: [f32; 3]) {
+        if !pos.iter().all(|c| c.is_finite())
+            || !forward.iter().all(|c| c.is_finite())
+            || !right.iter().all(|c| c.is_finite())
+        {
+            return;
+        }
+        self.listener = SpatialAudioListener {
+            eye: [f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2])],
+            forward: normalize_axis_or_keep([f64::from(forward[0]), f64::from(forward[1]), f64::from(forward[2])]),
+            right: normalize_axis_or_keep([f64::from(right[0]), f64::from(right[1]), f64::from(right[2])]),
+        };
+    }
+
+    /// Updates the stored 3D spatial audio listener pose from an `f64` [`SpatialAudioListener`].
+    ///
+    /// Non-finite inputs are ignored safely.
+    pub fn set_listener(&mut self, listener: SpatialAudioListener) {
+        if !listener.eye.iter().all(|c| c.is_finite())
+            || !listener.forward.iter().all(|c| c.is_finite())
+            || !listener.right.iter().all(|c| c.is_finite())
+        {
+            return;
+        }
+        self.listener = SpatialAudioListener {
+            eye: listener.eye,
+            forward: normalize_axis_or_keep(listener.forward),
+            right: normalize_axis_or_keep(listener.right),
+        };
+    }
+
+    /// Returns the stored 3D spatial audio listener pose used by [`Self::play_event_3d`] and [`Self::play_cue_3d`].
+    pub fn listener_pose(&self) -> SpatialAudioListener {
+        self.listener
+    }
+
+    /// Plays a 3D spatialized Wwise event at `world_pos` relative to the engine's stored listener pose
+    /// ([`Self::set_listener_pose`]) using equal-power stereo panning and smooth inverse-quadratic distance rolloff
+    /// ([`compute_spatial_3d`], **UNVERIFIED**), preserving zero-stutter async decode compatibility.
+    ///
+    /// Events matching [`is_cinematic_2d_event_name`] bypass 3D attenuation and play at full-volume 2D center `gain`.
+    pub fn play_event_3d(
+        &mut self,
+        event_name: &str,
+        switches: &[u32],
+        world_pos: [f32; 3],
+        max_dist_uu: f32,
+        gain: f32,
+    ) -> bool {
+        if is_cinematic_2d_event_name(event_name) {
+            let clean_gain = sanitize_gain(gain, MAX_VOICE_GAIN);
+            if clean_gain <= SPATIAL_SILENCE_GAIN_EPS {
+                return false;
+            }
+            return self.play_event_panned_with_switches(event_name, switches, clean_gain, 0.0);
+        }
+        if !max_dist_uu.is_finite() || max_dist_uu <= 0.0 || !world_pos.iter().all(|c| c.is_finite()) {
+            return false;
+        }
+        let inner_radius_uu = DEFAULT_SPATIAL_INNER_RADIUS_UU.min(max_dist_uu * 0.25);
+        let mix = compute_spatial_3d(
+            &self.listener,
+            [f64::from(world_pos[0]), f64::from(world_pos[1]), f64::from(world_pos[2])],
+            inner_radius_uu,
+            max_dist_uu,
+            gain,
+        );
+        if !mix.is_audible() {
+            return false;
+        }
+        self.play_event_stereo_gains_with_switches(event_name, switches, mix.left_gain, mix.right_gain)
+    }
+
+    /// Plays a high-level [`cues::PlayAudioCue`] spatialized at `world_pos` relative to the stored listener pose
+    /// ([`Self::set_listener_pose`]) using equal-power stereo panning and smooth inverse-quadratic rolloff
+    /// (**UNVERIFIED**), preserving zero-stutter async decode compatibility.
+    ///
+    /// Returns `false` without scanning or decoding if the source is at/beyond `max_dist_uu`, non-finite, or silent.
+    pub fn play_cue_3d(
+        &mut self,
+        cue: cues::PlayAudioCue,
+        world_pos: [f32; 3],
+        max_dist_uu: f32,
+        gain: f32,
+    ) -> bool {
+        if !max_dist_uu.is_finite() || max_dist_uu <= 0.0 || !world_pos.iter().all(|c| c.is_finite()) {
+            return false;
+        }
+        let inner_radius_uu = DEFAULT_SPATIAL_INNER_RADIUS_UU.min(max_dist_uu * 0.25);
+        let mix = compute_spatial_3d(
+            &self.listener,
+            [f64::from(world_pos[0]), f64::from(world_pos[1]), f64::from(world_pos[2])],
+            inner_radius_uu,
+            max_dist_uu,
+            gain,
+        );
+        if !mix.is_audible() {
+            return false;
+        }
+        let switches = cues::cue_switches(cue);
+        for &candidate in cues::cue_candidates(cue) {
+            if self.play_event_stereo_gains_with_switches(candidate, switches, mix.left_gain, mix.right_gain) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Resolves and plays a one-shot 3D spatialized Wwise event at world `source` relative to `listener` using
@@ -2334,6 +2950,148 @@ impl AudioEngine {
             false
         };
         removed_pending || stopped_active
+    }
+
+    fn is_loop_active_or_pending(&self, tag: &str) -> bool {
+        self.pending_loops.contains_key(tag)
+            || self.mixer.lock().is_ok_and(|m| m.has_loop(tag))
+    }
+
+    fn sync_dual_slot_music_gains(&mut self) {
+        let (amb_gain, com_gain) = self.music_state.slot_mixer_gains();
+        let _ = self.set_loop_gain(MUSIC_AMBIENT_LOOP_TAG, amb_gain);
+        let _ = self.set_loop_gain(MUSIC_COMBAT_LOOP_TAG, com_gain);
+    }
+
+    /// Assigns (or updates without restarting) the dual-slot **ambient / exploration** music track (`MUSIC_AMBIENT_LOOP_TAG`)
+    /// at `base_gain` (**UNVERIFIED** transition curve).
+    ///
+    /// Headless / archive-less environments record slot metadata cleanly and return `false` without panicking.
+    pub fn set_ambient_music_event(&mut self, event_name: &str, base_gain: f32) -> bool {
+        let clean_base = sanitize_gain(base_gain, MAX_VOICE_GAIN);
+        let same_track = self.music_state.ambient_event.as_deref() == Some(event_name);
+        self.music_state.ambient_event = Some(event_name.to_string());
+        self.music_state.ambient_base_gain = clean_base;
+        let (amb_gain, _) = self.music_state.slot_mixer_gains();
+        if same_track && self.is_loop_active_or_pending(MUSIC_AMBIENT_LOOP_TAG) {
+            return self.set_loop_gain(MUSIC_AMBIENT_LOOP_TAG, amb_gain);
+        }
+        if !same_track {
+            let _ = self.stop_loop(MUSIC_AMBIENT_LOOP_TAG);
+        }
+        self.play_looping_event_with_switches(MUSIC_AMBIENT_LOOP_TAG, event_name, &[], amb_gain)
+    }
+
+    /// Assigns (or updates without restarting) the dual-slot **combat** music track (`MUSIC_COMBAT_LOOP_TAG`)
+    /// at `base_gain` (**UNVERIFIED** transition curve).
+    ///
+    /// Starts silently (`gain = 0.0`) while `combat_blend == 0.0` so crossfading into combat produces zero decode hitch
+    /// or restart click. Headless / archive-less environments record slot metadata cleanly and return `false`.
+    pub fn set_combat_music_event(&mut self, event_name: &str, base_gain: f32) -> bool {
+        let clean_base = sanitize_gain(base_gain, MAX_VOICE_GAIN);
+        let same_track = self.music_state.combat_event.as_deref() == Some(event_name);
+        self.music_state.combat_event = Some(event_name.to_string());
+        self.music_state.combat_base_gain = clean_base;
+        let (_, com_gain) = self.music_state.slot_mixer_gains();
+        if same_track && self.is_loop_active_or_pending(MUSIC_COMBAT_LOOP_TAG) {
+            return self.set_loop_gain(MUSIC_COMBAT_LOOP_TAG, com_gain);
+        }
+        if !same_track {
+            let _ = self.stop_loop(MUSIC_COMBAT_LOOP_TAG);
+        }
+        self.play_looping_event_with_switches(MUSIC_COMBAT_LOOP_TAG, event_name, &[], com_gain)
+    }
+
+    /// Assigns the dual-slot **ambient / exploration** music track from a [`cues::PlayAudioCue`]'s candidate list.
+    pub fn set_ambient_music_cue(&mut self, cue: cues::PlayAudioCue) -> bool {
+        let base_gain = cues::cue_default_gain(cue);
+        let candidates = cues::cue_candidates(cue);
+        for &candidate in candidates {
+            if self.set_ambient_music_event(candidate, base_gain) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Assigns the dual-slot **combat** music track from a [`cues::PlayAudioCue`]'s candidate list.
+    pub fn set_combat_music_cue(&mut self, cue: cues::PlayAudioCue) -> bool {
+        let base_gain = cues::cue_default_gain(cue);
+        let candidates = cues::cue_candidates(cue);
+        for &candidate in candidates {
+            if self.set_combat_music_event(candidate, base_gain) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Stops the dual-slot ambient / exploration music track.
+    pub fn stop_ambient_music(&mut self) -> bool {
+        self.music_state.ambient_event = None;
+        self.stop_loop(MUSIC_AMBIENT_LOOP_TAG)
+    }
+
+    /// Stops the dual-slot combat music track.
+    pub fn stop_combat_music(&mut self) -> bool {
+        self.music_state.combat_event = None;
+        self.stop_loop(MUSIC_COMBAT_LOOP_TAG)
+    }
+
+    /// Stops both dual-slot music tracks and resets the crossfade blend back to `0.0` (ambient).
+    pub fn stop_dual_slot_music(&mut self) {
+        let _ = self.stop_ambient_music();
+        let _ = self.stop_combat_music();
+        self.music_state.combat_blend = 0.0;
+        self.music_state.combat_target = 0.0;
+    }
+
+    /// Requests a smooth equal-power crossfade toward combat (`true` -> `1.0`) or ambient (`false` -> `0.0`) music
+    /// (**UNVERIFIED** transition curve).
+    pub fn set_combat_music_active(&mut self, active: bool) {
+        self.music_state.set_combat_active(active);
+    }
+
+    /// Sets an arbitrary target combat blend weight in `[0.0, 1.0]` (`0.0` = full ambient, `1.0` = full combat;
+    /// non-finite values ignored; **UNVERIFIED** transition curve).
+    pub fn set_combat_music_target(&mut self, target_0_to_1: f32) {
+        self.music_state.set_combat_target(target_0_to_1);
+    }
+
+    /// Sets the user music volume multiplier in `[0.0, 1.0]` and immediately updates both dual-slot music gains.
+    pub fn set_music_volume(&mut self, volume: f32) {
+        self.music_state.set_music_volume(volume);
+        self.sync_dual_slot_music_gains();
+    }
+
+    /// Returns the user music volume multiplier in `[0.0, 1.0]`.
+    pub fn music_volume(&self) -> f32 {
+        self.music_state.music_volume()
+    }
+
+    /// Configures the dual-slot music crossfade duration in seconds (default [`DEFAULT_MUSIC_CROSSFADE_SEC`] = `2.0 s`;
+    /// **UNVERIFIED**).
+    pub fn set_music_crossfade_duration(&mut self, sec: f32) {
+        self.music_state.set_crossfade_sec(sec);
+    }
+
+    /// Read-only access to the dual-slot music crossfade state.
+    pub fn music_state(&self) -> &DualSlotMusicState {
+        &self.music_state
+    }
+
+    /// Current equal-power `(ambient_gain, combat_gain)` scaled by [`Self::music_volume`].
+    pub fn music_slot_gains(&self) -> (f32, f32) {
+        self.music_state.effective_gains()
+    }
+
+    /// Advances the dual-slot ambient <-> combat equal-power crossfade by `dt_sec`, applying updated gains to both
+    /// active/pending mixer slots and returning the new `(ambient_gain, combat_gain)` scaled by `music_volume`
+    /// (**UNVERIFIED** `~2.0 s` transition curve).
+    pub fn tick_music_crossfade(&mut self, dt_sec: f32) -> (f32, f32) {
+        let gains = self.music_state.tick(dt_sec);
+        self.sync_dual_slot_music_gains();
+        gains
     }
 
     /// Returns the number of currently active voices in the mixer (one-shots + loops).
@@ -2829,15 +3587,18 @@ fn open_optional_output_stream() -> (Option<cpal::Stream>, Arc<Mutex<AudioMixer>
     }
 }
 
-/// Ground material category used to route map-default footstep audio cues (**UNVERIFIED** host stand-in;
-/// BL2 uses per-triangle `PhysicalMaterial` traces to set Wwise's `Ground_Textures` switch dynamically).
+/// Ground material category used to route map-default and runtime-classified footstep audio cues (**UNVERIFIED**
+/// host stand-in; BL2 uses per-triangle `PhysicalMaterial` traces to set Wwise's `Ground_Textures` switch dynamically).
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum FootstepSurface {
     Concrete,
     Metal,
     Snow,
+    Ice,
     Dirt,
+    Wood,
+    Water,
 }
 
 /// Maps a Borderlands 2 map package or display name to a default [`FootstepSurface`] (**UNVERIFIED** host stand-in).
@@ -2877,13 +3638,233 @@ pub fn footstep_surface_for_map(map_name: &str) -> FootstepSurface {
     }
 }
 
+/// Attempts to classify a floor material, physical material, or static mesh name into a [`FootstepSurface`]
+/// (**UNVERIFIED** clean-room token heuristic matching UE3 `PhysMat_*`/`PM_*` and asset names).
+///
+/// Returns `None` when no surface keyword is recognized so callers can fall back to the map's default surface.
+pub fn try_classify_footstep_surface(material_or_mesh_name: &str) -> Option<FootstepSurface> {
+    let lower = material_or_mesh_name.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+
+    // 1. Explicit UE3 / BL2 PhysicalMaterial tags (`PM_*` / `PhysMat_*`) take highest priority.
+    if lower.contains("pm_wood") || lower.contains("physmat_wood") {
+        return Some(FootstepSurface::Wood);
+    }
+    if lower.contains("pm_water") || lower.contains("physmat_water") {
+        return Some(FootstepSurface::Water);
+    }
+    if lower.contains("pm_ice") || lower.contains("physmat_ice") {
+        return Some(FootstepSurface::Ice);
+    }
+    if lower.contains("pm_snow") || lower.contains("physmat_snow") {
+        return Some(FootstepSurface::Snow);
+    }
+    if lower.contains("pm_metal") || lower.contains("physmat_metal") {
+        return Some(FootstepSurface::Metal);
+    }
+    if lower.contains("pm_concrete")
+        || lower.contains("physmat_concrete")
+        || lower.contains("pm_rock")
+        || lower.contains("physmat_rock")
+        || lower.contains("pm_stone")
+        || lower.contains("physmat_stone")
+    {
+        return Some(FootstepSurface::Concrete);
+    }
+    if lower.contains("pm_dirt")
+        || lower.contains("physmat_dirt")
+        || lower.contains("pm_mud")
+        || lower.contains("physmat_mud")
+        || lower.contains("pm_grass")
+        || lower.contains("physmat_grass")
+        || lower.contains("pm_sand")
+        || lower.contains("physmat_sand")
+        || lower.contains("pm_gravel")
+        || lower.contains("physmat_gravel")
+    {
+        return Some(FootstepSurface::Dirt);
+    }
+
+    // 2. Tokenized material/mesh classification (avoids false hits like "ice" inside "office"/"service").
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let has_token = |word: &str| tokens.contains(&word);
+    let has_token_prefix = |prefix: &str| tokens.iter().any(|t| t.starts_with(prefix));
+
+    // Wood walkways, planks, bridges, docks, porches, and timber decks (e.g. Sanctuary & Liar's Berg).
+    if lower.contains("wood")
+        || lower.contains("plank")
+        || lower.contains("timber")
+        || lower.contains("lumber")
+        || lower.contains("boardwalk")
+        || has_token("deck")
+        || has_token("decking")
+        || has_token("dock")
+        || has_token("pier")
+        || has_token("porch")
+        || has_token("shack")
+        || has_token("scaffold")
+        || has_token("rafter")
+        || has_token("oak")
+        || has_token("pine")
+        || has_token("cedar")
+    {
+        return Some(FootstepSurface::Wood);
+    }
+
+    // Metal grates, catwalks, steel plates, corrugated walls/ramps, and Hyperion structures.
+    if lower.contains("metal")
+        || lower.contains("steel")
+        || lower.contains("catwalk")
+        || lower.contains("grate")
+        || lower.contains("grating")
+        || lower.contains("girder")
+        || lower.contains("corrugated")
+        || lower.contains("aluminum")
+        || lower.contains("aluminium")
+        || lower.contains("copper")
+        || lower.contains("brass")
+        || lower.contains("hyperion")
+        || lower.contains("rebar")
+        || lower.contains("chrome")
+        || lower.contains("alloy")
+        || has_token("iron")
+        || has_token("tin")
+        || has_token("rust")
+        || has_token("rusty")
+        || has_token("plate")
+        || has_token("plates")
+        || has_token("hull")
+        || has_token("pipe")
+        || has_token("duct")
+        || has_token("vent")
+        || has_token("scrap")
+    {
+        return Some(FootstepSurface::Metal);
+    }
+
+    // Solid ice sheets, frozen lakes, and glaciers (checked before Water so "Frozen_Lake" / "Ice_Lake" -> Ice,
+    // while "Snow" or explicit "Water" still take precedence; token-prefix safe against "office"/"service").
+    if !lower.contains("snow")
+        && !lower.contains("water")
+        && (has_token("ice")
+            || has_token("icy")
+            || has_token("frozen")
+            || has_token("glacier")
+            || has_token("frost")
+            || has_token_prefix("ice")
+            || lower.contains("icicle")
+            || lower.contains("iceberg")
+            || lower.contains("frozen"))
+    {
+        return Some(FootstepSurface::Ice);
+    }
+
+    // Water puddles, rivers, ocean flats, streams, and liquid pools.
+    if lower.contains("water")
+        || lower.contains("puddle")
+        || lower.contains("river")
+        || lower.contains("ocean")
+        || lower.contains("sludge")
+        || lower.contains("swamp")
+        || lower.contains("marsh")
+        || has_token("pond")
+        || has_token("creek")
+        || has_token("stream")
+        || has_token("lake")
+        || has_token("liquid")
+    {
+        return Some(FootstepSurface::Water);
+    }
+
+    // Snow banks, drifts, and snowy terrain.
+    if lower.contains("snow")
+        || lower.contains("blizzard")
+        || lower.contains("slush")
+        || lower.contains("tundra")
+    {
+        return Some(FootstepSurface::Snow);
+    }
+
+    // Concrete, asphalt, stone, pavement, brick, and rock.
+    if lower.contains("concrete")
+        || lower.contains("asphalt")
+        || lower.contains("pavement")
+        || lower.contains("sidewalk")
+        || lower.contains("cement")
+        || lower.contains("cobble")
+        || lower.contains("masonry")
+        || lower.contains("tarmac")
+        || lower.contains("granite")
+        || lower.contains("marble")
+        || has_token("stone")
+        || has_token("brick")
+        || has_token("bricks")
+        || has_token("tile")
+        || has_token("tiles")
+        || has_token("rock")
+        || has_token("rocks")
+        || has_token("cliff")
+        || has_token("boulder")
+        || has_token("plaza")
+        || has_token("curb")
+        || has_token("road")
+        || has_token("slate")
+    {
+        return Some(FootstepSurface::Concrete);
+    }
+
+    // Dirt, mud, grass, sand, gravel, soil, and general earthen terrain.
+    if lower.contains("dirt")
+        || lower.contains("gravel")
+        || lower.contains("grass")
+        || lower.contains("terrain")
+        || has_token("mud")
+        || has_token("muddy")
+        || has_token("soil")
+        || has_token("earth")
+        || has_token("turf")
+        || has_token("sand")
+        || has_token("sandy")
+        || has_token("dust")
+        || has_token("dusty")
+        || has_token("clay")
+        || has_token("ground")
+        || has_token("trail")
+        || has_token("ash")
+        || has_token("rubble")
+    {
+        return Some(FootstepSurface::Dirt);
+    }
+
+    // Broad snowy map prefix fallback when no specific floor material token matched.
+    if lower.contains("glacial") || lower.contains("frostburn") {
+        return Some(FootstepSurface::Snow);
+    }
+
+    None
+}
+
+/// Classifies a floor material or static mesh name into a runtime [`FootstepSurface`] (**UNVERIFIED** heuristic),
+/// defaulting to [`FootstepSurface::Concrete`] when no surface keyword is recognized.
+pub fn classify_footstep_surface(material_or_mesh_name: &str) -> FootstepSurface {
+    try_classify_footstep_surface(material_or_mesh_name).unwrap_or(FootstepSurface::Concrete)
+}
+
 /// Maps a [`FootstepSurface`] to its corresponding [`cues::PlayAudioCue`] variant (**UNVERIFIED** host stand-in).
 pub const fn footstep_cue_for_surface(surface: FootstepSurface) -> cues::PlayAudioCue {
     match surface {
         FootstepSurface::Concrete => cues::PlayAudioCue::Footstep,
         FootstepSurface::Metal => cues::PlayAudioCue::FootstepMetal,
         FootstepSurface::Snow => cues::PlayAudioCue::FootstepSnow,
+        FootstepSurface::Ice => cues::PlayAudioCue::FootstepIce,
         FootstepSurface::Dirt => cues::PlayAudioCue::FootstepDirt,
+        FootstepSurface::Wood => cues::PlayAudioCue::FootstepWood,
+        FootstepSurface::Water => cues::PlayAudioCue::FootstepWater,
     }
 }
 
