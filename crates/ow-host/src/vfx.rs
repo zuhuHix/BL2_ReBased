@@ -218,6 +218,7 @@ const SHAPE_TRACER: f32 = 0.0;
 const SHAPE_MUZZLE: f32 = 1.0;
 const SHAPE_SPARK: f32 = 2.0;
 const SHAPE_LOOT_BEAM: f32 = 3.0;
+#[allow(dead_code)]
 const SHAPE_LOOT_GEM: f32 = 4.0;
 const SHAPE_SMOKE_WISP: f32 = 5.0;
 const SHAPE_DUST_MOTE: f32 = 6.0;
@@ -326,19 +327,19 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         mask = core * (1.0 - smoothstep(0.12, 1.0, r));
         rgb = mix(in.color.rgb, vec3<f32>(1.0, 0.95, 0.82) * 2.6, clamp(core * 0.6, 0.0, 1.0));
     } else if (shape < 3.5) {
-        // Borderlands vertical rarity light pillar: hot core + soft rarity outer halo + rising shimmer (UNVERIFIED).
+        // Borderlands thin, crisp, tapered vertical rarity spire (UNVERIFIED host calibration).
         let t_h = clamp((uv.y + 1.0) * 0.5, 0.0, 1.0);
-        let width_scale = mix(1.0, 0.55, t_h);
-        let x_n = uv.x / max(width_scale, 0.25);
-        let core = exp(-x_n * x_n * 18.0);
-        let halo = exp(-x_n * x_n * 3.2) * 0.52;
-        let base_flare = exp(-t_h * 5.0) * 0.45;
-        let top_fade = pow(clamp(1.0 - t_h, 0.0, 1.0), 1.35);
-        let bottom_fade = smoothstep(0.0, 0.04, t_h);
-        let shimmer = 0.86 + 0.14 * sin(t_h * 18.0 - phase * 4.5);
+        let width_scale = mix(1.0, 0.08, t_h);
+        let x_n = uv.x / max(width_scale, 0.08);
+        let core = exp(-x_n * x_n * 42.0);
+        let halo = exp(-x_n * x_n * 9.5) * 0.26;
+        let base_flare = exp(-t_h * 9.0) * 0.35;
+        let top_fade = pow(clamp(1.0 - t_h, 0.0, 1.0), 1.85);
+        let bottom_fade = smoothstep(0.0, 0.03, t_h);
+        let shimmer = 0.90 + 0.10 * sin(t_h * 18.0 - phase * 4.5);
         let side_fade = 1.0 - smoothstep(0.72, 1.0, abs(uv.x));
-        mask = (core + halo + base_flare * halo) * top_fade * bottom_fade * side_fade * shimmer;
-        rgb = mix(in.color.rgb * 1.45, vec3<f32>(1.0, 0.99, 0.96) * 2.1, clamp(core * 0.58, 0.0, 1.0));
+        mask = clamp((core + halo + base_flare * halo) * top_fade * bottom_fade * side_fade * shimmer, 0.0, 1.0);
+        rgb = mix(in.color.rgb * 1.25, vec3<f32>(1.0, 0.99, 0.96) * 1.45, clamp(core * 0.38, 0.0, 1.0));
     } else if (shape < 4.5) {
         // Floating 3D loot pickup core gem: crisp diamond energy core + soft pulsing halo (UNVERIFIED).
         if (r >= 1.0) {
@@ -2833,7 +2834,7 @@ pub fn build_vfx_vertices(
         .saturating_add(state.casings.len())
         .saturating_add(state.status_particles.len())
         .saturating_add(state.sparks.len())
-        .saturating_add(state.loot_beams.len().saturating_mul(2));
+        .saturating_add(state.loot_beams.len());
     if quad_effects_total == 0 {
         return Ok((Vec::new(), 0));
     }
@@ -3144,14 +3145,14 @@ pub fn build_vfx_vertices(
         );
     }
 
-    // 7. Borderlands vertical rarity loot pillars + floating pickup core gems.
+    // 7. Borderlands thin, crisp, tapered vertical rarity loot spires (no floating gem billboard; UNVERIFIED).
     for (idx, beam) in state.loot_beams.iter().enumerate() {
         if quads >= MAX_VFX_QUADS {
             break;
         }
         let phase = state.elapsed + (idx as f32) * 0.73;
         let top = [beam.position[0], beam.position[1], beam.position[2] + beam.height];
-        let pillar_half_width = (beam.radius * 2.2).clamp(2.5, 18.0);
+        let pillar_half_width = (beam.radius * 0.72).clamp(1.2, 4.2);
         push_beam(
             &mut bytes,
             &mut quads,
@@ -3161,25 +3162,8 @@ pub fn build_vfx_vertices(
             cam_pos,
             right,
             up,
-            [beam.color_rgb[0], beam.color_rgb[1], beam.color_rgb[2], 0.92],
+            [beam.color_rgb[0], beam.color_rgb[1], beam.color_rgb[2], 0.78],
             [SHAPE_LOOT_BEAM, phase],
-        );
-        if quads >= MAX_VFX_QUADS {
-            break;
-        }
-        let bob = (sin_f64(f64::from(phase) * 3.1) * 3.5) as f32;
-        let gem_pos = [beam.position[0], beam.position[1], beam.position[2] + 12.0 + bob];
-        let gem_half_size = (beam.radius * 2.5).clamp(6.5, 15.0);
-        push_billboard(
-            &mut bytes,
-            &mut quads,
-            gem_pos,
-            gem_half_size,
-            right,
-            up,
-            0.0,
-            [beam.color_rgb[0], beam.color_rgb[1], beam.color_rgb[2], 0.98],
-            [SHAPE_LOOT_GEM, phase],
         );
     }
 
@@ -4478,5 +4462,58 @@ mod phaselock_vfx_tests {
             "expected visible Phaselock + capstone VFX pixels, found {lit_pixels}"
         );
         assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
+    }
+
+    #[test]
+    fn loot_beams_emit_thin_tapered_spire_only_without_floating_gem_billboard() {
+        let mut state = VfxState::new();
+        let beam = LootBeamVisual {
+            position: [120.0, 0.0, 10.0],
+            color_rgb: [0.32, 0.94, 0.40],
+            height: 38.0,
+            radius: 1.8,
+            rarity_label: "Cash".to_string(),
+        };
+        state.set_loot_beams(&[beam]);
+        let (bytes, quads) = build_vfx_vertices(
+            [0.0, 0.0, 40.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            &state,
+        )
+        .expect("build loot beam vertices");
+
+        // Exactly 1 spire quad (4 indexed vertices) per beam (zero giant floating SHAPE_LOOT_GEM billboard!).
+        assert_eq!(quads, 1, "expected 1 spire quad with zero floating gem billboard");
+        assert_eq!(bytes.len(), VFX_VERTEX_BYTES * 4);
+
+        // Verify vertex attributes: shape == SHAPE_LOOT_BEAM, controlled alpha == 0.78, and narrow width <= 4.2 uu.
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for chunk in bytes.chunks_exact(VFX_VERTEX_BYTES) {
+            let py = f32::from_le_bytes(chunk[4..8].try_into().unwrap());
+            let alpha = f32::from_le_bytes(chunk[32..36].try_into().unwrap());
+            let shape = f32::from_le_bytes(chunk[36..40].try_into().unwrap());
+            min_y = min_y.min(py);
+            max_y = max_y.max(py);
+            assert!((alpha - 0.78).abs() < 1e-5, "expected alpha 0.78, got {alpha:?}");
+            assert!(
+                (shape - SHAPE_LOOT_BEAM).abs() < 1e-5,
+                "expected SHAPE_LOOT_BEAM (3.0), got {shape:?}"
+            );
+        }
+        let half_width = 0.5 * (max_y - min_y);
+        let expected_hw = (1.8f32 * 0.72).clamp(1.2, 4.2);
+        assert!(
+            (half_width - expected_hw).abs() < 1e-3 && half_width <= 4.2 + 1e-3,
+            "expected narrow spire half_width={expected_hw:?}, got {half_width:?}"
+        );
+
+        // Verify WGSL uses sharp taper, tight needle core/halo, smooth top fade, and 1.25x HDR boost.
+        assert!(QUAD_SHADER.contains("mix(1.0, 0.08, t_h)"));
+        assert!(QUAD_SHADER.contains("exp(-x_n * x_n * 42.0)"));
+        assert!(QUAD_SHADER.contains("exp(-x_n * x_n * 9.5) * 0.26"));
+        assert!(QUAD_SHADER.contains("pow(clamp(1.0 - t_h, 0.0, 1.0), 1.85)"));
+        assert!(QUAD_SHADER.contains("in.color.rgb * 1.25"));
     }
 }

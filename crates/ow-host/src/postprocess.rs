@@ -1052,13 +1052,17 @@ fn fs_resolve(in: VsOut) -> @location(0) vec4<f32> {
         }
         // BL2 FUberPostProcessBlend luminance-attenuated bloom composite:
         // `exp2(-3 * luma)` keeps bright snow/sky crisp while dark embers bloom cleanly.
-        let scene_luma = dot(scene_hdr, vec3<f32>(0.3, 0.59, 0.11));
-        let bloom_atten = clamp(exp2(-3.0 * scene_luma) * BLOOM_SCREEN_BLEND_THRESHOLD, 0.0, 1.0);
-        let bloom_rgb = textureSampleLevel(bloom_tex, linear_sampler, in.uv, 0.0).rgb
-            * pp.bloom_tint_exp.rgb
-            * pp.flags.w
-            * bloom_atten;
-        let hdr = scene_hdr + bloom_rgb;
+        // Guarded on `pp.flags.w > 1e-4` so iGPU/bloom-off frames skip the bloom texture fetch.
+        var hdr = scene_hdr;
+        if (pp.flags.w > 1e-4) {
+            let scene_luma = dot(scene_hdr, vec3<f32>(0.3, 0.59, 0.11));
+            let bloom_atten = clamp(exp2(-3.0 * scene_luma) * BLOOM_SCREEN_BLEND_THRESHOLD, 0.0, 1.0);
+            let bloom_rgb = textureSampleLevel(bloom_tex, linear_sampler, in.uv, 0.0).rgb
+                * pp.bloom_tint_exp.rgb
+                * pp.flags.w
+                * bloom_atten;
+            hdr = scene_hdr + bloom_rgb;
+        }
 
         // BL2 Tonemapper_Customizable outputs gamma-encoded [0, 1] directly into LUT/FLUTBlender.
         var c0 = tonemap_customizable(hdr);
@@ -1465,6 +1469,11 @@ pub struct PostProcessConfig {
     /// pass completely and forces `ssao_strength = 0.0` in resolve; **UNVERIFIED** host performance
     /// toggle).
     pub ssao_enabled: bool,
+    /// Master toggle for the 3-pass quarter-resolution bloom chain (`false` skips all 3 bloom
+    /// passes and forces `bloom_scale = 0.0` in resolve; toggled off by
+    /// [`PostProcessPass::set_integrated_gpu_profile`] on integrated/software GPUs while keeping
+    /// tonemapping, BL2 grading, and comic ink intact; **UNVERIFIED** host performance toggle).
+    pub bloom_enabled: bool,
     /// Internal 3D offscreen render scale in `0.5..=1.0` (`1.0` = native resolution; `< 1.0`
     /// renders HDR + depth at [`scaled_size`] and bilinearly upscales during resolve while HUD/UI
     /// compositing stays at full native resolution; **UNVERIFIED** host performance toggle).
@@ -1491,6 +1500,7 @@ impl Default for PostProcessConfig {
             hdr_enabled: false,
             ssao_strength: DEFAULT_SSAO_STRENGTH,
             ssao_enabled: true,
+            bloom_enabled: true,
             render_scale: DEFAULT_RENDER_SCALE,
             ink_strength: DEFAULT_WORLD_INK_STRENGTH,
             ink_fog_density: 0.0,
@@ -1514,7 +1524,7 @@ impl PostProcessConfig {
 
     /// Effective clamped bloom scale (`0.0` when HDR or bloom is disabled).
     pub fn effective_bloom_scale(&self) -> f32 {
-        if !self.hdr_enabled || !self.settings.enable_bloom {
+        if !self.hdr_enabled || !self.bloom_enabled || !self.settings.enable_bloom {
             return 0.0;
         }
         let s = self.settings.sanitized();
@@ -1527,7 +1537,7 @@ impl PostProcessConfig {
     /// accents bloom vividly while diffuse walls stay below `Bloom_Threshold` via
     /// [`Self::effective_bloom_exposure`]).
     pub fn effective_bloom_composite_scale(&self) -> f32 {
-        if !self.hdr_enabled || !self.settings.enable_bloom {
+        if !self.hdr_enabled || !self.bloom_enabled || !self.settings.enable_bloom {
             return 0.0;
         }
         let s = self.settings.sanitized();
@@ -1910,6 +1920,17 @@ struct Targets {
     resolve_group: wgpu::BindGroup,
 }
 
+/// Cached viewmodel-depth resolve bind group keyed by `(targets_gen, vm_depth_gen, vm_depth_view)`
+/// so steady-state frames avoid per-frame `device.create_bind_group` allocations. Holding a cloned
+/// `wgpu::TextureView` keeps its underlying refcounted handle alive until evicted so handle
+/// equality (`==`) cannot suffer ABA reuse.
+struct CachedVmResolveGroup {
+    targets_gen: u64,
+    vm_depth_gen: Option<u64>,
+    vm_depth_view: wgpu::TextureView,
+    bind_group: wgpu::BindGroup,
+}
+
 /// Fullscreen HDR post-processing pipeline (`Rgba16Float` scene target -> quarter-res separable
 /// Gaussian bloom + optional quarter-res inventory DOF blur + half-res reverse-Z SSAO -> bilateral
 /// SSAO upsample + shadow-preserving filmic tonemap + BL2 colour grading/LUT + comic ink -> swapchain).
@@ -1936,9 +1957,13 @@ pub struct PostProcessPass {
     dof_blur_v_params: wgpu::Buffer,
     ssao_params: wgpu::Buffer,
     resolve_params: wgpu::Buffer,
+    last_bloom_pass_count: u32,
     last_dof_pass_count: u32,
     last_ssao_pass_count: u32,
+    targets_gen: u64,
     targets: Option<Targets>,
+    cached_vm_resolve: Option<CachedVmResolveGroup>,
+    vm_resolve_bind_group_creations: u64,
 }
 
 impl PostProcessPass {
@@ -2322,9 +2347,13 @@ impl PostProcessPass {
             dof_blur_v_params,
             ssao_params,
             resolve_params,
+            last_bloom_pass_count: 0,
             last_dof_pass_count: 0,
             last_ssao_pass_count: 0,
+            targets_gen: 0,
             targets: None,
+            cached_vm_resolve: None,
+            vm_resolve_bind_group_creations: 0,
         })
     }
 
@@ -2408,10 +2437,23 @@ impl PostProcessPass {
         self.config.ssao_enabled
     }
 
+    /// Enables or disables the 3-pass quarter-resolution bloom chain (`false` skips all 3 bloom
+    /// render passes and forces `bloom_scale = 0.0` during resolve; **UNVERIFIED** host performance
+    /// setting).
+    pub fn set_bloom_enabled(&mut self, enabled: bool) {
+        self.config.bloom_enabled = enabled;
+    }
+
+    /// Whether the 3-pass quarter-resolution bloom chain is enabled.
+    pub fn bloom_enabled(&self) -> bool {
+        self.config.bloom_enabled
+    }
+
     /// Applies the integrated/software GPU (`true`: `0.75x` internal 3D render scale unless
-    /// overridden by `OW_RENDER_SCALE`, SSAO disabled while keeping ACES tonemap, BL2 grading,
-    /// bloom, and comic ink intact) or discrete GPU (`false`: `1.0x` unless overridden by
-    /// `OW_RENDER_SCALE`, SSAO enabled) post-process profile (**UNVERIFIED** host performance profile).
+    /// overridden by `OW_RENDER_SCALE`, SSAO and the 3-pass bloom chain skipped while keeping
+    /// BL2 tonemap, grading, and comic ink intact) or discrete GPU (`false`: `1.0x` unless
+    /// overridden by `OW_RENDER_SCALE`, SSAO and bloom enabled) post-process profile (**UNVERIFIED**
+    /// host performance profile).
     pub fn set_integrated_gpu_profile(&mut self, integrated: bool) {
         let base_scale = if integrated {
             INTEGRATED_GPU_RENDER_SCALE
@@ -2420,11 +2462,29 @@ impl PostProcessPass {
         };
         self.config.render_scale = env_render_scale_override().unwrap_or(base_scale);
         self.config.ssao_enabled = !integrated;
+        self.config.bloom_enabled = !integrated;
     }
 
     /// Current allocated offscreen HDR/depth scene texture dimensions, if initialized.
     pub fn scene_size(&self) -> Option<(u32, u32)> {
         self.targets.as_ref().map(|t| (t.width, t.height))
+    }
+
+    /// Number of quarter-resolution bloom passes executed during the most recent resolve (`0` or `3`).
+    pub fn last_bloom_pass_count(&self) -> u32 {
+        self.last_bloom_pass_count
+    }
+
+    /// Cumulative count of viewmodel-depth resolve `wgpu::BindGroup` allocations performed by this
+    /// pass (remains constant across steady-state frames with an unchanged viewmodel depth view).
+    pub fn vm_resolve_bind_group_creations(&self) -> u64 {
+        self.vm_resolve_bind_group_creations
+    }
+
+    /// Explicitly drops any cached viewmodel-depth resolve bind group so the next frame with a
+    /// viewmodel depth view rebuilds it.
+    pub fn invalidate_vm_depth_cache(&mut self) {
+        self.cached_vm_resolve = None;
     }
 
     #[cfg(test)]
@@ -2460,6 +2520,7 @@ impl PostProcessPass {
         }
         // Rebuild resolve bind group on next frame so the updated LUT view is bound.
         self.targets = None;
+        self.cached_vm_resolve = None;
         self.has_lut
     }
 
@@ -2480,6 +2541,7 @@ impl PostProcessPass {
         self.lut_view = upload_lut_256x16(device, queue, rgba);
         self.has_lut = true;
         self.targets = None;
+        self.cached_vm_resolve = None;
         Ok(())
     }
 
@@ -2547,7 +2609,51 @@ impl PostProcessPass {
     ) {
         let prev = self.config.inventory_backdrop;
         self.config.inventory_backdrop = backdrop.sanitized();
-        self.encode_resolve_inner(device, queue, encoder, target, size, view_proj, near_plane, vm_depth);
+        self.encode_resolve_inner(
+            device,
+            queue,
+            encoder,
+            target,
+            size,
+            view_proj,
+            near_plane,
+            vm_depth,
+            None,
+        );
+        self.config.inventory_backdrop = prev;
+    }
+
+    /// [`Self::encode_resolve_with_backdrop_and_vm_depth`] with an explicit caller-supplied
+    /// `vm_depth_gen` generation token for the viewmodel-depth resolve bind group cache: steady
+    /// frames with matching `(targets_gen, vm_depth_gen, vm_depth)` reuse the cached bind group
+    /// with zero allocations, while bumping `vm_depth_gen` forces an immediate cache rebuild.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_resolve_with_vm_depth_gen(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        size: (u32, u32),
+        view_proj: &Mat4,
+        near_plane: f32,
+        backdrop: InventoryBackdropParams,
+        vm_depth: Option<&wgpu::TextureView>,
+        vm_depth_gen: u64,
+    ) {
+        let prev = self.config.inventory_backdrop;
+        self.config.inventory_backdrop = backdrop.sanitized();
+        self.encode_resolve_inner(
+            device,
+            queue,
+            encoder,
+            target,
+            size,
+            view_proj,
+            near_plane,
+            vm_depth,
+            Some(vm_depth_gen),
+        );
         self.config.inventory_backdrop = prev;
     }
 
@@ -2564,7 +2670,17 @@ impl PostProcessPass {
         view_proj: &Mat4,
         near_plane: f32,
     ) {
-        self.encode_resolve_inner(device, queue, encoder, target, size, view_proj, near_plane, None);
+        self.encode_resolve_inner(
+            device,
+            queue,
+            encoder,
+            target,
+            size,
+            view_proj,
+            near_plane,
+            None,
+            None,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2578,6 +2694,7 @@ impl PostProcessPass {
         view_proj: &Mat4,
         near_plane: f32,
         vm_depth: Option<&wgpu::TextureView>,
+        vm_depth_gen: Option<u64>,
     ) {
         if size.0 == 0 || size.1 == 0 {
             return;
@@ -2600,6 +2717,7 @@ impl PostProcessPass {
         let bd = self.config.inventory_backdrop.sanitized();
         let down = self.config.down_post_process.sanitized();
         let run_dof = (bd.enabled && bd.blur_strength > 1e-4) || down.blur_strength > 1e-4;
+        self.last_bloom_pass_count = 0;
         self.last_dof_pass_count = 0;
         self.last_ssao_pass_count = 0;
         let scene_size = scaled_size(size.0, size.1, self.render_scale());
@@ -2740,6 +2858,7 @@ impl PostProcessPass {
                 pass.set_bind_group(0, &t.blur_v_group, &[]);
                 pass.draw(0..3, 0..1);
             }
+            self.last_bloom_pass_count = 3;
         }
 
         // Quarter-res world DOF blur (strictly gated on active inventory backdrop blur or down-state
@@ -2835,18 +2954,45 @@ impl PostProcessPass {
         // Pass 4: Final fullscreen resolve (Bilateral SSAO upsample + Bloom + DOF + Filmic Tonemap + Grading/LUT + BL2 Ink -> target)
         let resolve_bytes = pack_resolve_params_with_ink(ink_params, &self.config, self.has_lut);
         queue.write_buffer(&self.resolve_params, 0, &resolve_bytes);
-        let vm_resolve_group = vm_depth.map(|vm_view| {
-            self.create_resolve_bind_group(
-                device,
-                &t.scene_color,
-                &t.scene_depth,
-                &t.bloom_a,
-                &t.ssao_view,
-                &t.dof_a,
-                vm_view,
-            )
-        });
-        let resolve_group = vm_resolve_group.as_ref().unwrap_or(&t.resolve_group);
+        if let Some(vm_view) = vm_depth {
+            let targets_gen = self.targets_gen;
+            let cache_hit = self.cached_vm_resolve.as_ref().is_some_and(|c| {
+                c.targets_gen == targets_gen
+                    && c.vm_depth_gen == vm_depth_gen
+                    && c.vm_depth_view == *vm_view
+            });
+            if !cache_hit {
+                let bind_group = {
+                    let t = self.targets.as_ref().expect("targets initialized");
+                    self.create_resolve_bind_group(
+                        device,
+                        &t.scene_color,
+                        &t.scene_depth,
+                        &t.bloom_a,
+                        &t.ssao_view,
+                        &t.dof_a,
+                        vm_view,
+                    )
+                };
+                self.vm_resolve_bind_group_creations =
+                    self.vm_resolve_bind_group_creations.saturating_add(1);
+                self.cached_vm_resolve = Some(CachedVmResolveGroup {
+                    targets_gen,
+                    vm_depth_gen,
+                    vm_depth_view: vm_view.clone(),
+                    bind_group,
+                });
+            }
+        }
+        let resolve_group = if vm_depth.is_some() {
+            &self
+                .cached_vm_resolve
+                .as_ref()
+                .expect("cached vm resolve bind group initialized")
+                .bind_group
+        } else {
+            &self.targets.as_ref().expect("targets initialized").resolve_group
+        };
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("postprocess resolve"),
@@ -3053,6 +3199,8 @@ impl PostProcessPass {
                 &self.empty_vm_depth,
             );
 
+            self.targets_gen = self.targets_gen.wrapping_add(1);
+            self.cached_vm_resolve = None;
             self.targets = Some(Targets {
                 width,
                 height,
@@ -4123,6 +4271,7 @@ mod igpu_render_scale_tests {
         *pass.config_mut() = PostProcessConfig::hdr(PostProcessSettings::default());
         pass.set_integrated_gpu_profile(true);
         assert!(!pass.ssao_enabled());
+        assert!(!pass.bloom_enabled());
         if env_render_scale_override().is_none() {
             assert_eq!(pass.render_scale(), 0.75);
         }
@@ -4201,6 +4350,11 @@ mod igpu_render_scale_tests {
             pass.last_ssao_pass_count(),
             0,
             "integrated GPU profile must skip half-res SSAO pass completely"
+        );
+        assert_eq!(
+            pass.last_bloom_pass_count(),
+            0,
+            "integrated GPU profile must skip 3-pass bloom chain completely"
         );
         queue.submit([enc.finish()]);
 
@@ -4285,9 +4439,10 @@ mod igpu_render_scale_tests {
         drop(data);
         readback.unmap();
 
-        // Switching back to discrete GPU profile re-enables SSAO and executes 1 SSAO pass.
+        // Switching back to discrete GPU profile re-enables SSAO and bloom.
         pass.set_integrated_gpu_profile(false);
         assert!(pass.ssao_enabled());
+        assert!(pass.bloom_enabled());
         if env_render_scale_override().is_none() {
             assert_eq!(pass.render_scale(), 1.0);
         }
@@ -4312,6 +4467,7 @@ mod igpu_render_scale_tests {
         });
         pass.encode_resolve(&device, &queue, &mut enc2, &small_view, (64, 64), &vp, 10.0);
         assert_eq!(pass.last_ssao_pass_count(), 1);
+        assert_eq!(pass.last_bloom_pass_count(), 3);
         queue.submit([enc2.finish()]);
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
 
@@ -5610,5 +5766,258 @@ fn fs(@builtin(position) pos: vec4<f32>) -> FsOut {
         pass.set_down_post_process(DownPostProcessParams::default());
 
         assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
+    }
+}
+
+#[cfg(test)]
+mod w7_5_bind_group_cache_and_igpu_bloom_tests {
+    use super::*;
+    use crate::executor::block_on;
+
+    fn headless_gpu() -> Option<(
+        wgpu::Device,
+        wgpu::Queue,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    )> {
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .ok()
+        .or_else(|| {
+            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+            .ok()
+        })?;
+        let (device, queue) =
+            block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()?;
+        let errors = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = std::sync::Arc::clone(&errors);
+        device.on_uncaptured_error(std::sync::Arc::new(move |e: wgpu::Error| {
+            if let Ok(mut list) = sink.lock() {
+                list.push(e.to_string());
+            }
+        }));
+        Some((device, queue, errors))
+    }
+
+    fn make_depth_view(device: &wgpu::Device, w: u32, h: u32, label: &str) -> wgpu::TextureView {
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        tex.create_view(&Default::default())
+    }
+
+    fn make_color_view(
+        device: &wgpu::Device,
+        w: u32,
+        h: u32,
+        format: wgpu::TextureFormat,
+        label: &str,
+    ) -> wgpu::TextureView {
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        tex.create_view(&Default::default())
+    }
+
+    #[test]
+    fn vm_depth_bind_group_caches_on_steady_frames_and_invalidates_on_resize_and_gen_bump() {
+        let Some((device, queue, errors)) = headless_gpu() else {
+            return;
+        };
+        let fmt = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let mut pass = PostProcessPass::new(&device, &queue, fmt).unwrap();
+        *pass.config_mut() = PostProcessConfig::hdr(PostProcessSettings::default());
+        pass.set_render_scale(1.0);
+
+        let vp = crate::frame::perspective_reverse_z_infinite(60.0, 16.0 / 9.0, 10.0).unwrap();
+        let out_128 = make_color_view(&device, 128, 72, fmt, "w7_5 out 128");
+        let vm_a = make_depth_view(&device, 128, 72, "w7_5 vm depth a");
+
+        // 5 consecutive steady frames with the same vm_depth handle: exactly 1 bind group created!
+        assert_eq!(pass.vm_resolve_bind_group_creations(), 0);
+        for _ in 0..5 {
+            let _ = pass.begin_scene(&device, 128, 72);
+            let mut enc = device.create_command_encoder(&Default::default());
+            pass.encode_resolve_with_backdrop_and_vm_depth(
+                &device,
+                &queue,
+                &mut enc,
+                &out_128,
+                (128, 72),
+                &vp,
+                10.0,
+                InventoryBackdropParams::disabled(),
+                Some(&vm_a),
+            );
+            queue.submit([enc.finish()]);
+        }
+        assert_eq!(
+            pass.vm_resolve_bind_group_creations(),
+            1,
+            "steady frames with unchanged vm_depth must allocate 0 additional bind groups"
+        );
+
+        // Passing None and returning to the same vm_depth keeps the cached bind group warm.
+        {
+            let _ = pass.begin_scene(&device, 128, 72);
+            let mut enc = device.create_command_encoder(&Default::default());
+            pass.encode_resolve(&device, &queue, &mut enc, &out_128, (128, 72), &vp, 10.0);
+            queue.submit([enc.finish()]);
+        }
+        {
+            let _ = pass.begin_scene(&device, 128, 72);
+            let mut enc = device.create_command_encoder(&Default::default());
+            pass.encode_resolve_with_backdrop_and_vm_depth(
+                &device,
+                &queue,
+                &mut enc,
+                &out_128,
+                (128, 72),
+                &vp,
+                10.0,
+                InventoryBackdropParams::disabled(),
+                Some(&vm_a),
+            );
+            queue.submit([enc.finish()]);
+        }
+        assert_eq!(pass.vm_resolve_bind_group_creations(), 1);
+
+        // Resizing scene targets invalidates the cache once, then steady frames hit cache again.
+        let out_160 = make_color_view(&device, 160, 90, fmt, "w7_5 out 160");
+        let vm_b = make_depth_view(&device, 160, 90, "w7_5 vm depth b");
+        for _ in 0..3 {
+            let _ = pass.begin_scene(&device, 160, 90);
+            let mut enc = device.create_command_encoder(&Default::default());
+            pass.encode_resolve_with_backdrop_and_vm_depth(
+                &device,
+                &queue,
+                &mut enc,
+                &out_160,
+                (160, 90),
+                &vp,
+                10.0,
+                InventoryBackdropParams::disabled(),
+                Some(&vm_b),
+            );
+            queue.submit([enc.finish()]);
+        }
+        assert_eq!(
+            pass.vm_resolve_bind_group_creations(),
+            2,
+            "resize must invalidate and rebuild exactly once"
+        );
+
+        // Replacing the LUT invalidates targets & vm resolve cache cleanly.
+        let lut = identity_lut_256x16_rgba();
+        pass.set_lut_rgba(&device, &queue, &lut).unwrap();
+        for _ in 0..2 {
+            let _ = pass.begin_scene(&device, 160, 90);
+            let mut enc = device.create_command_encoder(&Default::default());
+            pass.encode_resolve_with_backdrop_and_vm_depth(
+                &device,
+                &queue,
+                &mut enc,
+                &out_160,
+                (160, 90),
+                &vp,
+                10.0,
+                InventoryBackdropParams::disabled(),
+                Some(&vm_b),
+            );
+            queue.submit([enc.finish()]);
+        }
+        assert_eq!(pass.vm_resolve_bind_group_creations(), 3);
+
+        // Explicit vm_depth_gen API caches on matching gen and rebuilds cleanly on gen bump.
+        for _ in 0..3 {
+            let _ = pass.begin_scene(&device, 160, 90);
+            let mut enc = device.create_command_encoder(&Default::default());
+            pass.encode_resolve_with_vm_depth_gen(
+                &device,
+                &queue,
+                &mut enc,
+                &out_160,
+                (160, 90),
+                &vp,
+                10.0,
+                InventoryBackdropParams::disabled(),
+                Some(&vm_b),
+                1,
+            );
+            queue.submit([enc.finish()]);
+        }
+        assert_eq!(pass.vm_resolve_bind_group_creations(), 4);
+
+        for _ in 0..3 {
+            let _ = pass.begin_scene(&device, 160, 90);
+            let mut enc = device.create_command_encoder(&Default::default());
+            pass.encode_resolve_with_vm_depth_gen(
+                &device,
+                &queue,
+                &mut enc,
+                &out_160,
+                (160, 90),
+                &vp,
+                10.0,
+                InventoryBackdropParams::disabled(),
+                Some(&vm_b),
+                2,
+            );
+            queue.submit([enc.finish()]);
+        }
+        assert_eq!(
+            pass.vm_resolve_bind_group_creations(),
+            5,
+            "bumping vm_depth_gen must rebuild once and then hit cache"
+        );
+
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
+    }
+
+    #[test]
+    fn igpu_bloom_fast_path_packs_zero_bloom_scale_and_toggles_cleanly() {
+        let mut cfg = PostProcessConfig::hdr(PostProcessSettings::default());
+        assert!(cfg.bloom_enabled);
+        assert!(cfg.effective_bloom_composite_scale() > 0.0);
+        assert!(cfg.effective_bloom_scale() > 0.0);
+
+        cfg.bloom_enabled = false;
+        assert_eq!(cfg.effective_bloom_composite_scale(), 0.0);
+        assert_eq!(cfg.effective_bloom_scale(), 0.0);
+        let bytes = pack_resolve_params((1280, 720), 10.0, &cfg, false);
+        let packed_bloom_scale = f32::from_le_bytes(bytes[7 * 4..8 * 4].try_into().unwrap());
+        assert_eq!(
+            packed_bloom_scale, 0.0,
+            "disabling bloom must pack flags.w = 0.0 so fs_resolve skips bloom_tex sampling"
+        );
     }
 }

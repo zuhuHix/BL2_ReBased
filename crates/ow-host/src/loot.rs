@@ -97,16 +97,16 @@ pub const MAX_PICKUP_AGE_SEC: f32 = 3600.0;
 pub const MAX_PLAYER_ERIDIUM: u32 = 500;
 
 /// Borderlands Eridium beam linear RGB colour (**UNVERIFIED** host palette).
-pub const LOOT_BEAM_COLOR_ERIDIUM: [f32; 3] = [0.76, 0.34, 0.98];
+pub const LOOT_BEAM_COLOR_ERIDIUM: [f32; 3] = [0.72, 0.26, 0.98];
 
 /// Borderlands Ammo / Grenade beam linear RGB colour (**UNVERIFIED** host palette).
-pub const LOOT_BEAM_COLOR_AMMO: [f32; 3] = [0.20, 0.96, 0.35];
+pub const LOOT_BEAM_COLOR_AMMO: [f32; 3] = [0.42, 0.92, 0.68];
 
 /// Borderlands Health Vial beam linear RGB colour (**UNVERIFIED** host palette).
-pub const LOOT_BEAM_COLOR_HEALTH: [f32; 3] = [0.98, 0.24, 0.28];
+pub const LOOT_BEAM_COLOR_HEALTH: [f32; 3] = [0.98, 0.18, 0.22];
 
 /// Borderlands Cash beam linear RGB colour (**UNVERIFIED** host palette).
-pub const LOOT_BEAM_COLOR_CASH: [f32; 3] = [0.98, 0.84, 0.22];
+pub const LOOT_BEAM_COLOR_CASH: [f32; 3] = [0.32, 0.94, 0.40];
 
 /// Starting wallet balance in Credits so the player can immediately test Sanctuary vendors (**UNVERIFIED** host choice).
 pub const DEFAULT_STARTING_MONEY: u32 = 250;
@@ -312,9 +312,9 @@ impl LootPickupKind {
         globals: Option<&CookedGlobalsData>,
     ) -> ([f32; 3], f32, f32, String) {
         match self {
-            LootPickupKind::Cash { .. } => (LOOT_BEAM_COLOR_CASH, 94.0, 3.2, "Cash".to_string()),
-            LootPickupKind::Ammo { .. } => (LOOT_BEAM_COLOR_AMMO, 90.0, 3.0, "Ammo".to_string()),
-            LootPickupKind::Health { .. } => (LOOT_BEAM_COLOR_HEALTH, 90.0, 3.0, "Health".to_string()),
+            LootPickupKind::Cash { .. } => (LOOT_BEAM_COLOR_CASH, 38.0, 1.8, "Cash".to_string()),
+            LootPickupKind::Ammo { .. } => (LOOT_BEAM_COLOR_AMMO, 24.0, 1.6, "Ammo".to_string()),
+            LootPickupKind::Health { .. } => (LOOT_BEAM_COLOR_HEALTH, 42.0, 1.8, "Health".to_string()),
             LootPickupKind::Weapon { slot } => {
                 let (color, height, radius) = beam_style_for_rarity_with(globals, &slot.rarity_name);
                 (color, height, radius, slot.rarity_name.clone())
@@ -352,14 +352,14 @@ fn beam_style_for_rarity_with(
     let base = rarity_linear_color_for_band_with(globals, rarity_name);
     let norm = rarity_name.trim().strip_prefix("RARITY_").unwrap_or(rarity_name.trim());
     let (height, radius, boost) = match norm.to_ascii_lowercase().as_str() {
-        "uncommon" | "green" => (136.0, 3.9, 1.04),
-        "rare" | "blue" => (158.0, 4.3, 1.10),
-        "epic" | "veryrare" | "very_rare" | "purple" => (182.0, 4.8, 1.18),
+        "uncommon" | "green" => (96.0, 2.5, 1.04),
+        "rare" | "blue" => (115.0, 2.8, 1.10),
+        "epic" | "veryrare" | "very_rare" | "purple" => (135.0, 3.1, 1.18),
         "e-tech" | "etech" | "e_tech" | "magenta" | "seraph" | "pink" | "pearlescent" | "pearl" | "cyan" => {
-            (198.0, 5.2, 1.24)
+            (148.0, 3.35, 1.24)
         }
-        "legendary" | "orange" | "legendaryplus" => (228.0, 5.8, 1.38),
-        _ => (118.0, 3.5, 1.00),
+        "legendary" | "orange" | "legendaryplus" => (165.0, 3.6, 1.38),
+        _ => (78.0, 2.2, 1.00),
     };
     ([base[0] * boost, base[1] * boost, base[2] * boost], height, radius)
 }
@@ -410,12 +410,12 @@ impl StaticPickupFlavor {
     /// Returns `(color_rgb, height_uu, radius_uu, rarity_label)` for this static pickup's light beam (**UNVERIFIED**).
     pub const fn beam_style(self) -> ([f32; 3], f32, f32, &'static str) {
         match self {
-            StaticPickupFlavor::AmmoBox(_) => (LOOT_BEAM_COLOR_AMMO, 90.0, 3.0, "Ammo"),
-            StaticPickupFlavor::GrenadePickup => (LOOT_BEAM_COLOR_AMMO, 96.0, 3.2, "Grenade"),
-            StaticPickupFlavor::HealthVial => (LOOT_BEAM_COLOR_HEALTH, 90.0, 3.0, "Health"),
-            StaticPickupFlavor::EridiumBar => (LOOT_BEAM_COLOR_ERIDIUM, 144.0, 4.2, "Eridium"),
-            StaticPickupFlavor::EridiumContainer => (LOOT_BEAM_COLOR_ERIDIUM, 156.0, 4.4, "Eridium"),
-            StaticPickupFlavor::CashStack => (LOOT_BEAM_COLOR_CASH, 94.0, 3.2, "Cash"),
+            StaticPickupFlavor::AmmoBox(_) => (LOOT_BEAM_COLOR_AMMO, 24.0, 1.6, "Ammo"),
+            StaticPickupFlavor::GrenadePickup => (LOOT_BEAM_COLOR_AMMO, 28.0, 1.7, "Grenade"),
+            StaticPickupFlavor::HealthVial => (LOOT_BEAM_COLOR_HEALTH, 42.0, 1.8, "Health"),
+            StaticPickupFlavor::EridiumBar => (LOOT_BEAM_COLOR_ERIDIUM, 96.0, 2.6, "Eridium"),
+            StaticPickupFlavor::EridiumContainer => (LOOT_BEAM_COLOR_ERIDIUM, 106.0, 2.8, "Eridium"),
+            StaticPickupFlavor::CashStack => (LOOT_BEAM_COLOR_CASH, 38.0, 1.8, "Cash"),
         }
     }
 
@@ -3692,5 +3692,49 @@ mod w2_boss_chest_and_eridium_tests {
         assert!((p_set.pitch_deg - 12.5).abs() < 1e-4);
         assert!(!world.set_pickup_pose(pid, [f32::NAN, 0.0, 0.0], 0.0, 0.0));
         assert_eq!(world.pickups().iter().find(|p| p.id == pid).unwrap().position, [21.0, 68.0, 61.0]);
+    }
+
+    #[test]
+    fn w7_3_consumable_and_weapon_loot_beam_colors_heights_and_radii_match_bl2_spires() {
+        // Consumables use subtle short spires with BL2-accurate colors (no gold Cash, no tall Uncommon-like Ammo).
+        let (ammo_rgb, ammo_h, ammo_r, _) = LootPickupKind::Ammo {
+            family: WeaponFamily::Pistol,
+            amount: 18,
+        }
+        .beam_style_with(None);
+        assert_eq!(ammo_rgb, [0.42, 0.92, 0.68]);
+        assert!((ammo_h - 24.0).abs() < 1e-5 && (ammo_r - 1.6).abs() < 1e-5);
+
+        let (cash_rgb, cash_h, cash_r, _) = LootPickupKind::Cash { amount: 25 }.beam_style_with(None);
+        assert_eq!(cash_rgb, [0.32, 0.94, 0.40]);
+        assert!(cash_rgb[1] > cash_rgb[0] * 2.0, "Cash beam must be money-green, not gold: {cash_rgb:?}");
+        assert!((cash_h - 38.0).abs() < 1e-5 && (cash_r - 1.8).abs() < 1e-5);
+
+        let (hp_rgb, hp_h, hp_r, _) = LootPickupKind::Health { amount: 25.0 }.beam_style_with(None);
+        assert_eq!(hp_rgb, [0.98, 0.18, 0.22]);
+        assert!((hp_h - 42.0).abs() < 1e-5 && (hp_r - 1.8).abs() < 1e-5);
+
+        let (erid_rgb, erid_h, erid_r, _) = StaticPickupFlavor::EridiumBar.beam_style();
+        assert_eq!(erid_rgb, [0.72, 0.26, 0.98]);
+        assert!((erid_h - 96.0).abs() < 1e-5 && (erid_r - 2.6).abs() < 1e-5);
+
+        // StaticPickupFlavor agrees with LootPickupKind for consumables.
+        assert_eq!(StaticPickupFlavor::AmmoBox(WeaponFamily::Smg).beam_style().1, 24.0);
+        assert_eq!(StaticPickupFlavor::CashStack.beam_style().1, 38.0);
+        assert_eq!(StaticPickupFlavor::HealthVial.beam_style().1, 42.0);
+
+        // Weapon rarity spires scale cleanly from Common (78/2.2) to Legendary (165/3.6).
+        let expected = [
+            ("Common", 78.0f32, 2.2f32),
+            ("Uncommon", 96.0, 2.5),
+            ("Rare", 115.0, 2.8),
+            ("Epic", 135.0, 3.1),
+            ("Legendary", 165.0, 3.6),
+        ];
+        for (band, want_h, want_r) in expected {
+            let (_, h, r) = beam_style_for_rarity_with(None, band);
+            assert!((h - want_h).abs() < 1e-5, "{band}: expected h={want_h:?}, got {h:?}");
+            assert!((r - want_r).abs() < 1e-5, "{band}: expected r={want_r:?}, got {r:?}");
+        }
     }
 }

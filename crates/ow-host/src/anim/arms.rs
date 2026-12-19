@@ -782,11 +782,16 @@ impl NativeHandsExtendedClips {
 const NATIVE_RELOAD_MIN_RATE: f64 = 0.25;
 const NATIVE_RELOAD_MAX_RATE: f64 = 4.0;
 
-/// Fraction of cooked resting `R_Weapon_Bone` yaw/pitch cant removed in hipfire (`0.85` reduces Pistol's
-/// cooked `-3.85°` leftward yaw / `+3.51°` upward pitch to `-0.58°` / `+0.53°` while keeping natural subtle hip
-/// roll; full ADS `ads_blend == 1.0` removes 100% of yaw, pitch, and roll so the barrel aligns straight down `+X`;
-/// **UNVERIFIED** host calibration).
+/// Fraction of cooked resting `R_Weapon_Bone` yaw/pitch cant removed in hipfire before roll leveling
+/// (**UNVERIFIED** host calibration).
 const HIP_WEAPON_STRAIGHTEN_WEIGHT: f64 = 0.85;
+/// Fraction blended from `q_hip_aim` toward full yaw+pitch+roll leveling `q_full` in hipfire (`0.70` removes 70%
+/// of static weapon roll cant while standing/running; full ADS `ads_blend == 1.0` removes 100% of yaw, pitch, and
+/// roll; **UNVERIFIED** host calibration).
+const HIP_WEAPON_ROLL_LEVEL_WEIGHT: f64 = 0.70;
+/// Fallback camera-space weapon grip pivot `[x_fwd, y_right, z_up]` uu when `weapon_socket_in_camera_space` is
+/// unavailable (e.g., socketless synthetic rigs; **UNVERIFIED** host calibration).
+const FALLBACK_FEEL_PIVOT_CAM_UU: [f64; 3] = [24.0, 0.0, -8.0];
 
 fn v3_dot(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
@@ -1699,9 +1704,10 @@ impl Arms {
     /// Computes a rigid camera-space rotation pivoted around the resting weapon origin that corrects the cooked
     /// `R_Weapon_Bone` static cant measured in `GD_Siren_Streaming_SF.upk` (Pistol `-3.85°` yaw / `+3.51°` pitch,
     /// SMG `-2.84°` / `+2.56°`, Launcher `-3.23°` / `+2.30°`, AR/Shotgun/Sniper `+2.75°` roll):
-    /// - Hipfire (`ads_blend == 0.0`): removes `85%` of static yaw/pitch bias while preserving subtle hip roll.
-    /// - Full ADS (`ads_blend == 1.0`): removes `100%` of static yaw, pitch, and roll so weapon barrel `-Y` aligns
-    ///   straight down camera `+X` (`< 0.1°` deviation).
+    /// - Hipfire (`ads_blend == 0.0`): removes static yaw/pitch bias and blends `70%` toward `q_full` (yaw + pitch +
+    ///   roll leveling) so guns sit straight and level while standing and running.
+    /// - Full ADS (`ads_blend == 1.0`): samples the active ADS clip (including `Sight_Walk_F` when moving) and
+    ///   removes `100%` of yaw, pitch, and roll so weapon barrel `-Y` aligns straight down camera `+X` (`< 0.1°`).
     /// - Reload/Equip/Melee/Phaselock: fades smoothly to identity (`None`) via [`Arms::alignment_action_fade`].
     /// - Keeps Maya's hands rigidly welded to the weapon (0.00 uu detachment). **UNVERIFIED** host calibration.
     fn weapon_alignment_camera_affine(&self, origin_offset: [f32; 3]) -> Option<Affine> {
@@ -1716,13 +1722,34 @@ impl Arms {
         let idle = native.idle_for(self.weapon_family)?;
         let hip_locals = self.skeleton.sample(idle, 0.0, Wrap::Clamp).ok()?.locals;
         let ads = f64::from(self.ads_blend.clamp(0.0, 1.0));
+        let walk_w = f64::from(self.walk_blend.clamp(0.0, 1.0));
         let ref_locals = if ads > 1e-4
             && let Some(sight_idle) = self.native_extended_clips.sight_idle_for(self.weapon_family)
-            && let Ok(sight_pose) = self.skeleton.sample(sight_idle, 0.0, Wrap::Clamp)
         {
+            let (sight_t, sight_wrap) = if walk_w > 1e-4 {
+                (self.native_idle_time, Wrap::Loop)
+            } else {
+                (0.0, Wrap::Clamp)
+            };
+            let mut sight_locals = self
+                .skeleton
+                .sample(sight_idle, sight_t, sight_wrap)
+                .ok()?
+                .locals;
+            if walk_w > 1e-4
+                && let Some(sight_walk) = self.native_extended_clips.sight_walk_f_for(self.weapon_family)
+                && let Ok(walk_pose) =
+                    self.skeleton.sample(sight_walk, self.native_idle_time, Wrap::Loop)
+            {
+                sight_locals = sight_locals
+                    .iter()
+                    .zip(walk_pose.locals)
+                    .map(|(&s, wk)| blend_local(s, wk, walk_w))
+                    .collect();
+            }
             hip_locals
                 .iter()
-                .zip(sight_pose.locals)
+                .zip(sight_locals)
                 .map(|(&h, s)| blend_local(h, s, ads))
                 .collect()
         } else {
@@ -1759,7 +1786,8 @@ impl Arms {
         let q_full = quat_from_rows_shortest(rows_full)?;
         let q_aim = quat_from_to_forward(f_cur)?;
         let q_id = [0.0, 0.0, 0.0, 1.0];
-        let q_hip = nlerp(q_id, q_aim, HIP_WEAPON_STRAIGHTEN_WEIGHT)?;
+        let q_hip_aim = nlerp(q_id, q_aim, HIP_WEAPON_STRAIGHTEN_WEIGHT)?;
+        let q_hip = nlerp(q_hip_aim, q_full, HIP_WEAPON_ROLL_LEVEL_WEIGHT)?;
         let q_stance = nlerp(q_hip, q_full, ads)?;
         let q_final = nlerp(q_id, q_stance, fade)?;
 
@@ -3092,6 +3120,41 @@ impl ArmsLayer {
         self.arms.native_sight_idle_weapon_delta()
     }
 
+    /// Evaluates the active weapon socket's camera-space [`Affine`] at hip rest (`Idle` `t = 0`) with
+    /// ADS origin offset and full barrel-forward alignment (`-Y -> +X`, `+X -> +Y`, `+Z -> +Z`), for
+    /// exact cooked `EyeSocket` / iron-sight centering in [`crate::viewmodel::compute_eye_socket_camera_pos_uu`]
+    /// (**UNVERIFIED** host calibration).
+    pub fn ads_reference_weapon_in_camera_space(&self) -> Option<Affine> {
+        if self.arms.is_unarmed() || !self.arms.has_native_clips() {
+            return None;
+        }
+        let idle = self
+            .arms
+            .native_clips
+            .as_ref()?
+            .idle_for(self.arms.weapon_family())?;
+        let idle_pose = self.arms.skeleton.sample(idle, 0.0, Wrap::Clamp).ok()?;
+        let w_raw = self.arms.weapon_socket_in_camera_space(&idle_pose)?;
+        let origin_offset = if self.player_view_offset_override.is_some() {
+            self.effective_arms_origin_offset()
+        } else {
+            arms_origin_offset(self.arms.weapon_family(), false, None)
+        };
+        let aligned = Affine {
+            rows: [
+                [0.0, 1.0, 0.0],
+                [-1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0],
+            ],
+            translation: [
+                w_raw.translation[0] + f64::from(origin_offset[0]),
+                w_raw.translation[1] + f64::from(origin_offset[1]),
+                w_raw.translation[2] + f64::from(origin_offset[2]),
+            ],
+        };
+        aligned.is_finite().then_some(aligned)
+    }
+
     /// Toggles Maya's unarmed hands stance (`1st_Person_Unarmed` idle clip; suppresses weapon fire/reload clips).
     pub fn set_unarmed(&mut self, unarmed: bool) {
         self.arms.set_unarmed(unarmed);
@@ -3441,8 +3504,50 @@ impl ArmsLayer {
         if let Some(align) = align_aff {
             cam_space = cam_space.then(&align);
         }
-        if has_feel {
-            let feel_aff = feel_local_affine(self.feel_offset.0, self.feel_offset.1);
+        if has_feel
+            && self.feel_offset.0.iter().all(|c| c.is_finite())
+            && self.feel_offset.1.iter().all(|c| c.is_finite())
+        {
+            let has_feel_rot = self.feel_offset.1.iter().any(|&a| a.abs() > 1e-6);
+            let feel_aff = if has_feel_rot {
+                // Pivot rotational feel around the weapon's bone/socket in camera space (or fallback grip origin)
+                // so walk/sprint/recoil yaw & roll rotate in place without swinging diagonally across the screen
+                // (**UNVERIFIED** host calibration).
+                let pivot = self
+                    .arms
+                    .weapon_socket_in_camera_space(pose)
+                    .map(|mut w_cam| {
+                        if has_origin {
+                            let origin_aff = Affine {
+                                rows: Affine::IDENTITY.rows,
+                                translation: origin_offset.map(f64::from),
+                            };
+                            w_cam = w_cam.then(&origin_aff);
+                        }
+                        if let Some(align) = align_aff {
+                            w_cam = w_cam.then(&align);
+                        }
+                        w_cam.translation
+                    })
+                    .filter(|t| t.iter().all(|c| c.is_finite()))
+                    .unwrap_or(FALLBACK_FEEL_PIVOT_CAM_UU);
+                let rot_only = feel_local_affine([0.0; 3], self.feel_offset.1);
+                let to_pivot = Affine {
+                    rows: Affine::IDENTITY.rows,
+                    translation: [-pivot[0], -pivot[1], -pivot[2]],
+                };
+                let from_pivot = Affine {
+                    rows: Affine::IDENTITY.rows,
+                    translation: [
+                        pivot[0] + f64::from(self.feel_offset.0[0]),
+                        pivot[1] + f64::from(self.feel_offset.0[1]),
+                        pivot[2] + f64::from(self.feel_offset.0[2]),
+                    ],
+                };
+                to_pivot.then(&rot_only).then(&from_pivot)
+            } else {
+                feel_local_affine(self.feel_offset.0, [0.0; 3])
+            };
             cam_space = cam_space.then(&feel_aff);
         }
         let shifted = cam_space.then(&eye);
@@ -5028,6 +5133,168 @@ mod phaselock_arms_tests {
         assert!(
             (rel_pitch - 25.0).abs() < 0.5,
             "mid-reload must preserve animated +25 deg pitch motion, got {rel_pitch:?}"
+        );
+    }
+
+    #[test]
+    fn hipfire_levels_roll_feel_rotates_around_weapon_pivot_and_sight_walk_stays_straight() {
+        use ow_core::num::{atan2_f64, cos_f64, sin_f64, sqrt_f64};
+
+        let q_mul = |a: [f32; 4], b: [f32; 4]| -> [f32; 4] {
+            [
+                a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+                a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+                a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+                a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+            ]
+        };
+        let q_axis = |axis: [f64; 3], deg: f64| -> [f32; 4] {
+            let half = 0.5 * deg.to_radians();
+            let s = sin_f64(half);
+            let c = cos_f64(half);
+            [(axis[0] * s) as f32, (axis[1] * s) as f32, (axis[2] * s) as f32, c as f32]
+        };
+        let id = [0.0f32, 0.0, 0.0, 1.0];
+        // Heavy +10 deg static roll cant on hip idle, plus +8 deg yaw / -6 deg roll swing on Sight_Walk_F.
+        let q_hip_roll = q_axis([1.0, 0.0, 0.0], 10.0);
+        let q_sight_walk = q_mul(q_axis([0.0, 0.0, 1.0], 8.0), q_axis([1.0, 0.0, 0.0], -6.0));
+        let mesh = SkeletalMesh::new(
+            vec![
+                Bone::new("Camera", None, BoneTransform::new(id, [0.0; 3])),
+                Bone::new("R_Weapon_Bone", Some(0), BoneTransform::new(q_hip_roll, [36.0, 10.0, -12.0])),
+            ],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let skeleton = Skeleton::new(&mesh).expect("skeleton");
+        let make_const = |name: &str, rot: [f32; 4], pos: [f32; 3]| -> BoundClip {
+            BoundClip::new(
+                name,
+                30.0,
+                4,
+                vec![
+                    Some(vec![BoneTransform::new(id, [0.0; 3]); 4]),
+                    Some(vec![BoneTransform::new(rot, pos); 4]),
+                ],
+            )
+        };
+        let mut by_family = DetMap::new();
+        by_family.insert(
+            WeaponFamily::Pistol,
+            NativeWeaponClips {
+                idle: Some(make_const("Pistol_Idle", q_hip_roll, [36.0, 10.0, -12.0])),
+                ..NativeWeaponClips::default()
+            },
+        );
+        let mut ext_by_family = DetMap::new();
+        ext_by_family.insert(
+            WeaponFamily::Pistol,
+            NativeWeaponExtendedClips {
+                sight_idle: Some(make_const("Sight_Idle", q_hip_roll, [36.0, 2.0, -4.0])),
+                sight_walk_f: Some(make_const("Sight_Walk_F", q_sight_walk, [36.0, 2.2, -3.8])),
+                ..NativeWeaponExtendedClips::default()
+            },
+        );
+        let sock = WeaponSocketTransform::new(
+            "R_Weapon_Bone",
+            [0.0; 3],
+            Rotator::new(0, 16384, 0),
+            [1.0; 3],
+        )
+        .expect("weapon socket");
+        let arms = Arms::from_native_clips(
+            mesh,
+            skeleton,
+            TreeDef::empty("Syn.W73"),
+            ClipLibrary::new(),
+            Vec::new(),
+            0,
+            NativeHandsClips {
+                by_family,
+                anim_set_count: 1,
+                sequence_count: 1,
+                ..NativeHandsClips::default()
+            },
+        )
+        .expect("arms");
+        let mut layer = ArmsLayer::new(arms)
+            .with_weapon_socket(Some(sock.clone()))
+            .with_native_extended_clips(NativeHandsExtendedClips {
+                by_family: ext_by_family,
+            });
+        let view = ViewPose {
+            eye: [0.0; 3],
+            rotation: Rotator::default(),
+            fly: false,
+        };
+
+        // 1. Hipfire blends 70% toward q_full so +10 deg static roll is leveled down to <= 3.5 deg.
+        layer.set_ads_blend(0.0);
+        layer.set_feel_offset(([0.0; 3], [0.0; 3]));
+        let hip_pose = layer.arms_mut().advance_steps(1, 1.0 / 60.0).unwrap();
+        let hip_place = layer.compute_placement_for_pose(&hip_pose, &view).unwrap();
+        let hip_w = socket_world_affine(
+            &layer.arms().skeleton,
+            &hip_pose,
+            &hip_place,
+            &sock.bone_name,
+            &sock.placement(),
+        )
+        .unwrap();
+        let hip_right = hip_w.direction([1.0, 0.0, 0.0]);
+        let hip_up = hip_w.direction([0.0, 0.0, 1.0]);
+        let hip_roll = atan2_f64(hip_right[2], hip_up[2]).to_degrees();
+        assert!(
+            hip_roll.abs() < 3.5,
+            "hipfire must remove ~70% of +10 deg static roll, got hip_roll={hip_roll:?}"
+        );
+
+        // 2. Pure rotational feel pivots around the weapon grip (0 diagonal swing at weapon origin).
+        layer.set_feel_offset(([0.0; 3], [-0.14, -0.06, 0.03]));
+        let rot_place = layer.compute_placement_for_pose(&hip_pose, &view).unwrap();
+        let rot_w = socket_world_affine(
+            &layer.arms().skeleton,
+            &hip_pose,
+            &rot_place,
+            &sock.bone_name,
+            &sock.placement(),
+        )
+        .unwrap();
+        let dx = rot_w.translation[0] - hip_w.translation[0];
+        let dy = rot_w.translation[1] - hip_w.translation[1];
+        let dz = rot_w.translation[2] - hip_w.translation[2];
+        let drift = sqrt_f64(dx * dx + dy * dy + dz * dz);
+        assert!(
+            drift < 1e-4,
+            "rotational feel must pivot on weapon grip with zero diagonal swing, drift={drift:?}"
+        );
+
+        // 3. Walking in full ADS (`Sight_Walk_F`) keeps barrel dead-straight (< 0.05 deg yaw, pitch, roll).
+        layer.set_feel_offset(([0.0; 3], [0.0; 3]));
+        layer.set_ads_blend(1.0);
+        layer.set_walk_blend(1.0);
+        let walk_pose = layer.arms_mut().advance_steps(5, 1.0 / 60.0).unwrap();
+        let walk_place = layer.compute_placement_for_pose(&walk_pose, &view).unwrap();
+        let walk_w = socket_world_affine(
+            &layer.arms().skeleton,
+            &walk_pose,
+            &walk_place,
+            &sock.bone_name,
+            &sock.placement(),
+        )
+        .unwrap();
+        let wf = walk_w.direction([0.0, -1.0, 0.0]);
+        let wr = walk_w.direction([1.0, 0.0, 0.0]);
+        let wu = walk_w.direction([0.0, 0.0, 1.0]);
+        let wh = sqrt_f64(wf[0] * wf[0] + wf[1] * wf[1]);
+        let wyaw = atan2_f64(wf[1], wf[0]).to_degrees();
+        let wpitch = atan2_f64(wf[2], wh).to_degrees();
+        let wroll = atan2_f64(wr[2], wu[2]).to_degrees();
+        assert!(
+            wyaw.abs() < 0.05 && wpitch.abs() < 0.05 && wroll.abs() < 0.05,
+            "ADS Sight_Walk_F must stay dead-straight: yaw={wyaw:?} pitch={wpitch:?} roll={wroll:?}"
         );
     }
 }

@@ -3049,6 +3049,14 @@ impl PlayWorld {
         self
     }
 
+    /// Installs a pre-hydrated [`CampaignMissionRunner`] built off the main thread during map
+    /// preparation and records arrival on the current map.
+    pub fn with_prehydrated_campaign_missions(mut self, mut runner: CampaignMissionRunner) -> Self {
+        let _ = runner.record_map_arrival(&self.map_label);
+        self.campaign_missions = runner;
+        self
+    }
+
     /// Read-only access to the data-driven [`CampaignMissionRunner`].
     pub fn campaign_missions(&self) -> &CampaignMissionRunner {
         &self.campaign_missions
@@ -10371,12 +10379,28 @@ impl Simulation for PlayWorld {
                         }
                     }
 
-                    // Priority #6: Sanctuary doors (checked before WD2 containers, which have no world LOS trace).
+                    // Priority #6: Early-campaign story NPCs, pickups (gun cabinet, Claptrap's Eye),
+                    // switches (power breaker), turrets, & travel portals ALWAYS take priority over
+                    // adjacent doors and generic loot containers so scripted/locked doors never
+                    // shadow story progression.
+                    if actions.interact && !interact_consumed
+                        && self.try_interact_early_campaign(
+                            &mut frame_arms_action,
+                            &mut starter_pistol_granted_this_step,
+                        )
+                    {
+                        interact_consumed = true;
+                        early_campaign_dirty_after_step = true;
+                    }
+
+                    // Priority #7: Interactive map doors (e.g. Sanctuary doors; checked before WD2
+                    // containers, which have no world LOS trace).
                     if !self.doors.is_empty() {
                         let blocked_by_higher = matches!(loot_aim, Some(LootAimTarget::Pickup(_)))
                             || mission_aim.is_some()
                             || vendor_aim.is_some()
-                            || ft_aim;
+                            || ft_aim
+                            || interact_consumed;
                         if !blocked_by_higher {
                             self.doors.update_aim(&self.world, eye, rot);
                             if actions.interact
@@ -10400,19 +10424,6 @@ impl Simulation for PlayWorld {
                                 interact_consumed = true;
                             }
                         }
-                    }
-
-                    // Priority #7: Early-campaign story NPCs, pickups (gun cabinet, Claptrap's Eye),
-                    // switches (power breaker), turrets, & travel portals take priority over generic
-                    // nearby loot containers so adjacent boxes never block story progression.
-                    if actions.interact && !interact_consumed
-                        && self.try_interact_early_campaign(
-                            &mut frame_arms_action,
-                            &mut starter_pistol_granted_this_step,
-                        )
-                    {
-                        interact_consumed = true;
-                        early_campaign_dirty_after_step = true;
                     }
 
                     // Priority #8a/#8b: WD2 interactive loot containers & legacy scene loot containers.
@@ -10938,14 +10949,14 @@ impl Simulation for PlayWorld {
                     None
                 } {
                     Some(station.prompt_text().to_string())
+                } else if let Some(story_prompt) = early_campaign_interact_prompt {
+                    Some(story_prompt)
                 } else if let Some(door_prompt) = if !self.doors.is_empty() {
                     self.doors.update_aim(&self.world, eye, view.rotation)
                 } else {
                     None
                 } {
                     Some(door_prompt)
-                } else if let Some(story_prompt) = early_campaign_interact_prompt {
-                    Some(story_prompt)
                 } else if let Some((cid, kind, _)) = if !self.loot_containers.is_empty() {
                     let [fwd_d, _, _] = rotator_axes(view.rotation);
                     self.loot_containers.nearest_closed_in_range(
@@ -11430,10 +11441,11 @@ impl Simulation for PlayWorld {
                 }
                 if self.sprint_blend > 1e-4 {
                     let sb = self.sprint_blend * (1.0 - active_ads_blend).clamp(0.0, 1.0);
-                    pos[1] += 2.2 * sb;
-                    pos[2] -= 3.2 * sb;
-                    rot[1] -= 0.14 * sb;
-                    rot[2] += 0.24 * sb;
+                    let (sp, sr) = crate::viewmodel::native_arms_sprint_feel_delta(sb);
+                    for i in 0..3 {
+                        pos[i] += sp[i];
+                        rot[i] += sr[i];
+                    }
                 }
                 (pos, rot)
             } else {

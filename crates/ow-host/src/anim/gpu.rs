@@ -955,21 +955,22 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     if (has_eye && (fog_max > 0.0 || fog2_max > 0.0) && eye_dist > 140.0) {
         let fog = eval_combined_height_fog(globals.camera_pos.z, in.world_pos.z, eye_dist, -v_dir);
         if (fog.factor > 0.0) {
-            // `globals.fog_color` carries un-exposed HDR horizon mist boosted for distant snow
-            // cliffs. For twilight story actors across foreground/midground combat distances,
-            // scale mist by `globals.params.x` (exposure) and remove the excess horizon blue lift
-            // without inflating R/G linear luminance before `Tonemapper_Customizable`'s pow(c, 1/2.2)
-            // toe, then return smoothly to the shared horizon haze as actors recede (UNVERIFIED).
-            // Keep near-range tempering active whenever a Kismet-locked HDR-blue height-fog layer
-            // (`fog.color.b >> max(r, g)`) is present, even after Day/Night advances out of twilight
-            // into warm sunrise/daytime (`UNVERIFIED` host guard).
+            // `globals.fog_color` carries un-exposed HDR horizon mist boosted for luminous arctic
+            // snowfields. Narrow short-range tempering strictly to foreground optical depth
+            // (`fog.factor < 0.22`) so mid-range `600..3000 uu` story actors blend into the same
+            // visible blizzard mist as terrain/static meshes, tempering only synthetic HDR blue
+            // overshoot without crushing RGB by exposure (`UNVERIFIED` host calibration; 100%
+            // bit-invariant on non-HDR daylight maps).
             let hdr_blue_fog = smoothstep(0.60, 1.40, fog.color.b - max(fog.color.r, fog.color.g));
             let fog_guard = max(twilight, hdr_blue_fog);
-            let near_weight = fog_guard * (1.0 - smoothstep(0.35, 0.80, fog.factor));
-            let exposed_fog = fog.color * clamp(globals.params.x, 0.15, 1.0);
-            let blue_excess = max(exposed_fog.b - max(exposed_fog.r, exposed_fog.g), 0.0);
-            let mist = exposed_fog + blue_excess * vec3<f32>(0.042, 0.020, -0.77);
-            let fog_rgb = mix(fog.color, mist, near_weight);
+            let near_weight = fog_guard * (1.0 - smoothstep(0.04, 0.22, fog.factor));
+            let blue_excess = max(fog.color.b - max(fog.color.r, fog.color.g) * 1.15 - 0.55, 0.0);
+            let near_fog_rgb = vec3<f32>(
+                fog.color.r * 0.80,
+                fog.color.g * 0.80,
+                (fog.color.b - blue_excess) * 0.95,
+            );
+            let fog_rgb = mix(fog.color, near_fog_rgb, near_weight);
             let story_factor = fog.factor * mix(1.0, 0.43, near_weight);
             out_rgb = mix(out_rgb, fog_rgb, story_factor);
         }
@@ -4307,6 +4308,12 @@ pub(crate) mod sky_balance_tests {
         assert!(
             !SHADER.contains("globals.rim_color"),
             "skinned fragment shader must never read host-invented RimShader_Color"
+        );
+        // Narrowed foreground HDR-blue fog tempering (`0.04..0.22`) matching render.rs/terrain_draw.rs.
+        assert!(
+            SHADER.contains("let near_weight = fog_guard * (1.0 - smoothstep(0.04, 0.22, fog.factor));")
+                && SHADER.contains("max(fog.color.r, fog.color.g) * 1.15 - 0.55"),
+            "skinned fragment shader must use narrowed foreground HDR-blue fog tempering"
         );
         assert_eq!(DEFAULT_SKINNED_RIM_STRENGTH, 0.0);
         assert_eq!(DEFAULT_WEAPON_RIM_STRENGTH, 0.0);

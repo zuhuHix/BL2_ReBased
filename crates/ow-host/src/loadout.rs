@@ -4528,14 +4528,18 @@ impl WeaponFeel {
             0.0
         };
         let speed_norm = (speed / BOB_REF_SPEED_UU).clamp(0.0, 1.5);
-        let target_amp = if grounded && speed_norm > 0.02 {
-            speed_norm * if aiming { 0.30 } else { 1.0 }
+        // Zero procedural horizontal/vertical walk-bob in ADS (`aiming` / `zoom_effect > 0.5`) because native
+        // `Sight_Walk_F` already drives subtle ADS walk motion (eliminating double bob/skew while strafing in ADS;
+        // UNVERIFIED host calibration).
+        let in_ads = aiming || self.zoom_effect > 0.5;
+        let target_amp = if grounded && speed_norm > 0.02 && !in_ads {
+            speed_norm
         } else {
             0.0
         };
         let blend = 1.0 - exp_f64(-10.0 * dt_f);
         self.bob_amp += (target_amp - self.bob_amp) * blend;
-        if !self.bob_amp.is_finite() || self.bob_amp < 1e-4 {
+        if !self.bob_amp.is_finite() || self.bob_amp < 1e-4 || (aiming && self.zoom_effect > 0.5) {
             self.bob_amp = 0.0;
             self.bob_offset = [0.0; 3];
             return;
@@ -4544,7 +4548,11 @@ impl WeaponFeel {
         let phase_dt = dt_f.min(0.25);
         let freq = 9.5 * speed_norm.clamp(0.5, 1.4);
         self.bob_phase = (self.bob_phase + phase_dt * freq) % (2.0 * std::f64::consts::PI);
-        let sway_y = cos_f64(self.bob_phase) * 1.10 * self.bob_amp;
+        let sway_y = if in_ads {
+            0.0
+        } else {
+            cos_f64(self.bob_phase) * 1.10 * self.bob_amp
+        };
         let sway_z = sin_f64(2.0 * self.bob_phase) * 0.85 * self.bob_amp;
         self.bob_offset = [
             0.0,
@@ -4577,7 +4585,9 @@ impl WeaponFeel {
         let kick_pitch = self.view_kick.current_pitch * ROTATOR_TO_RAD * anim_scale;
         let kick_yaw = self.view_kick.current_yaw * ROTATOR_TO_RAD * anim_scale;
         let kick_back_uu = (-kick_pitch * 42.0).clamp(-10.0, 10.0);
-        let kick_roll = (kick_yaw * 1.4).clamp(-0.20, 0.20);
+        // Reduce procedural roll sway amplitude by ~65% (1.4 -> 0.49, clamp 0.20 -> 0.07) so running and firing
+        // stay level without crooked cant (UNVERIFIED host feel calibration).
+        let kick_roll = (kick_yaw * 0.49).clamp(-0.07, 0.07);
 
         let px = kick_back_uu + f64::from(self.bob_offset[0]) + f64::from(rel_pos[0]) + equip * 2.5;
         let py = f64::from(self.bob_offset[1]) + f64::from(rel_pos[1]);
@@ -7883,5 +7893,43 @@ mod w2_maya_campaign_elemental_and_sdu_tests {
         feel.set_manufacturer(Some("Dahl"));
         assert!((feel.zoomed_recoil_anim_scale() - f64::from(DEFAULT_ZOOMED_RECOIL_ANIM_SCALE)).abs() < 1e-6);
         assert!((zoomed_recoil_anim_scale_for_manufacturer(Some("MALIWAN")) - 0.9).abs() < 1e-6);
+    }
+
+    #[test]
+    fn weapon_feel_zeros_walk_bob_in_ads_and_tames_hipfire_roll_sway() {
+        let mut feel = WeaponFeel::new();
+        // Walk in hipfire to build up walk bob.
+        for _ in 0..30 {
+            feel.step(1.0 / 60.0, 440.0, true, false);
+        }
+        let hip_mag = feel.bob_offset[1].abs() + feel.bob_offset[2].abs();
+        assert!(
+            hip_mag > 0.1,
+            "hipfire grounded walk must still produce gentle bob, got {:?}",
+            feel.bob_offset
+        );
+
+        // Transition into ADS while moving -> procedural horizontal/vertical bob zeroes out once zoom_effect > 0.5.
+        for _ in 0..15 {
+            feel.step(1.0 / 60.0, 440.0, true, true);
+        }
+        assert!(feel.zoom_effect() > 0.5);
+        assert_eq!(
+            feel.bob_offset,
+            [0.0; 3],
+            "ADS walk must zero procedural walk bob so Sight_Walk_F does not double-bob"
+        );
+
+        // Hipfire kick roll amplitude stays tightly bounded (<= 0.07 rad) even under rapid fire.
+        let mut kick_feel = WeaponFeel::new();
+        for _ in 0..16 {
+            kick_feel.kick_fire(WeaponFamily::AssaultRifle);
+            let (_, rot) = kick_feel.local_offset_for_arms(true);
+            assert!(
+                rot[2].abs() <= 0.07 + 1e-6,
+                "hipfire procedural roll sway must stay <= 0.07 rad, got {:?}",
+                rot[2]
+            );
+        }
     }
 }

@@ -110,6 +110,14 @@ const HUD_RING_FADE_DURATION_SEC: f32 = 10.0 / 30.0;
 /// 6 frames at 24 fps = `0.25 s`, verified in `UI_HUD/HUD.swf` Sprite `878`; **UNVERIFIED** live).
 const HUD_ECHO_OUT_DURATION_SEC: f32 = 6.0 / 24.0;
 
+/// Brief static interference pulse duration (seconds) on `p1.minimapEcho.echo.background` when
+/// Angel enters an ECHO transmission (**UNVERIFIED** host clean-room stand-in pending Bink 2).
+const HUD_ANGEL_ENTRY_STATIC_SEC: f32 = 0.35;
+
+/// Maximum simultaneous native `$WillowCompact` floating `+N XP` popups rendered in
+/// `_root.__ow_xp_popups` (**UNVERIFIED** host stand-in cap).
+pub const HUD_MAX_XP_POPUPS: usize = 4;
+
 /// Maya's class action-skill icon movie path (`docs/verification/ACTION_SKILL_HUD.md`).
 pub const MAYA_SKILL_ICON_PATH: &str = "UI_HUD_AAIcons/AA-Siren.swf";
 
@@ -453,15 +461,18 @@ pub fn compute_subtitle_page_end_secs(pages: &[String], total_duration_sec: f32)
 /// structure in `UI_HUD/HUD.swf` (`p1.init` = Sprite `926`, anchored at `y = 539.1`):
 /// - Stray decorative `[ ]` corner brackets (`4x Sprite 891`, `Shape 733`): lower center band
 ///   (`y in -60..=60`, `x in 300..=850`), tiny square footprint (`w, h <= 20`, `|w - h| <= 4`),
-///   48-frame timeline (`total_frames >= 30`).
-/// - Stray lower `[ ]` module icon boxes (`Sprite 906` in `"weapon"` and sibling module boxes):
-///   same lower center band (`y in -60..=60`, `x in 300..=850`), compact box (`w <= 240`,
-///   `h <= 70`) containing a nested unnamed `instance*` child.
+///   48-frame timeline (`total_frames >= 30`). Suppressed across all bootup modules.
+/// - Stray lower `[ ]` module icon boxes (`Sprite 906` in `"weapon"` and sibling single-module
+///   boxes): same lower center band (`y in -60..=60`, `x in 300..=850`), compact box (`w <= 240`,
+///   `h <= 70`) containing a nested unnamed `instance*` child. Restricted strictly to single-module
+///   bootups (`module != HudBootupModule::Health`) so `"health"` F78 (`Sprite 890`, Health module
+///   progress/graphic) and F172 (`Sprite 895`, XP module graphic) render completely intact.
 ///
 /// Deliberately preserves unnamed banner wipe/reveal clips at `x ~= 22, y in -153..-122`
 /// (`total_frames == 19`), wide progress/glow animations (`w > 240`), and all named clips
 /// (`titleText`, `textbkgd`, `initializing`; **UNVERIFIED** host classification).
-pub fn is_p1_init_stray_bracket_clip(
+pub fn is_p1_init_stray_bracket_clip_for_module(
+    module: HudBootupModule,
     x: f64,
     y: f64,
     w: f64,
@@ -482,9 +493,34 @@ pub fn is_p1_init_stray_bracket_clip(
         && h <= 20.0
         && (w - h).abs() <= 4.0
         && total_frames.is_some_and(|tf| tf.is_finite() && tf >= 30.0);
-    let is_lower_icon_box =
-        has_nested_instance && w > 0.0 && w <= 240.0 && h >= 0.0 && h <= 70.0;
+    let is_lower_icon_box = module != HudBootupModule::Health
+        && has_nested_instance
+        && w > 0.0
+        && w <= 240.0
+        && h >= 0.0
+        && h <= 70.0;
     is_corner_bracket || is_lower_icon_box
+}
+
+/// Convenience single-module wrapper for [`is_p1_init_stray_bracket_clip_for_module`]
+/// (`HudBootupModule::Weapon`; **UNVERIFIED** host classification).
+pub fn is_p1_init_stray_bracket_clip(
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    total_frames: Option<f64>,
+    has_nested_instance: bool,
+) -> bool {
+    is_p1_init_stray_bracket_clip_for_module(
+        HudBootupModule::Weapon,
+        x,
+        y,
+        w,
+        h,
+        total_frames,
+        has_nested_instance,
+    )
 }
 
 fn sanitize_unit_frac(v: f32) -> f32 {
@@ -2567,6 +2603,10 @@ pub struct Bl2HudState {
     /// `_root.WorldSpaceClip.SubPanel.ow_obj0` (`"objective clip"`; `None` hides cleanly;
     /// lane L7-4, **UNVERIFIED** live).
     pub world_waypoint: Option<WorldWaypointHudState>,
+    /// Active floating `+N XP` popups `(amount, normalized_age_0_to_1)` (capped at
+    /// [`HUD_MAX_XP_POPUPS`] = `4`) rendered natively in `_root.__ow_xp_popups` above `p1.xpbar`
+    /// (**UNVERIFIED** host stand-in).
+    pub xp_popups: Vec<(u32, f32)>,
 }
 
 impl Default for Bl2HudState {
@@ -2626,6 +2666,7 @@ impl Default for Bl2HudState {
             uncovered_fog_blobs: None,
             target_enemy_is_badass: false,
             world_waypoint: None,
+            xp_popups: Vec::new(),
         }
     }
 }
@@ -3003,6 +3044,14 @@ struct AppliedEchoCaller {
     name_html: String,
     portrait_url: String,
     static_interference: bool,
+    is_angel: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AppliedXpPopupSlot {
+    amount: u32,
+    y_tenth: i32,
+    alpha_pct: u8,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3060,6 +3109,7 @@ struct AppliedHudCache {
     grenades_visible: Option<bool>,
     grenade_text: Option<String>,
     xp_frame: Option<u32>,
+    xp_progress: Option<(u32, f32)>,
     level_text: Option<String>,
     class_mod_text: Option<String>,
     skill_emblem_label: Option<&'static str>,
@@ -3098,6 +3148,14 @@ struct AppliedHudCache {
     world_waypoint_failed: bool,
     world_waypoint: Option<Option<AppliedWorldWaypoint>>,
     reload_prompt: Option<(&'static str, String)>,
+    angel_holo_created: bool,
+    angel_holo_failed: bool,
+    angel_holo_visible: Option<bool>,
+    angel_holo_settled: bool,
+    xp_popups_created: bool,
+    xp_popups_failed: bool,
+    xp_popups_visible: Option<bool>,
+    xp_popups: Vec<AppliedXpPopupSlot>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -3220,6 +3278,10 @@ pub struct Bl2HudDriver {
     last_bootup_trigger_sec: Option<f32>,
     active_bootup_playing: Option<AppliedHudBootup>,
     active_bootup_elapsed_sec: f32,
+    /// Latched to `true` once `p1.init._currentframe >= 2.0` has been observed during the current
+    /// bootup so low-FPS frames that have not yet stepped past Frame 1 never falsely trigger
+    /// `returned_to_none` (**UNVERIFIED** host guard).
+    bootup_saw_frame_gt_1: bool,
     bootup_auto_dismissed: Option<AppliedHudBootup>,
     inspected_init_instances: BTreeSet<String>,
     bootup_subclip_scan_due: bool,
@@ -3240,6 +3302,13 @@ pub struct Bl2HudDriver {
     /// @ 24 fps = `0.25 s`) before hiding `echo._visible = false` (**UNVERIFIED** live).
     echo_closing: bool,
     echo_closing_remaining_sec: f32,
+    /// Remaining duration (seconds) of the brief static interference burst on `p1.minimapEcho.echo`
+    /// when Angel enters an ECHO call (**UNVERIFIED** clean-room stand-in).
+    angel_static_remaining_sec: f32,
+    /// Remaining duration (seconds) of active one-shot Flash clip animations (`p1.xpbar.flash`,
+    /// `p1.levelup`, `p1.hit*`, `p1.secondwind`, `p1.shielddown`) so event-driven idle HUD caching
+    /// keeps 30 Hz cadence until they finish (**UNVERIFIED** host calibration).
+    oneshot_anim_remaining_sec: f32,
     /// Per-`sequence_id` elapsed display timer for `p1.WorldDiscovery` so discovery banners
     /// auto-expire cleanly after [`HUD_WORLD_DISCOVERY_AUTO_EXPIRE_SEC`] (**UNVERIFIED** live).
     world_discovery_elapsed: Option<(u64, f32)>,
@@ -3284,6 +3353,7 @@ impl Bl2HudDriver {
             last_bootup_trigger_sec: None,
             active_bootup_playing: None,
             active_bootup_elapsed_sec: 0.0,
+            bootup_saw_frame_gt_1: false,
             bootup_auto_dismissed: None,
             inspected_init_instances: BTreeSet::new(),
             bootup_subclip_scan_due: false,
@@ -3298,6 +3368,8 @@ impl Bl2HudDriver {
             echo_active: false,
             echo_closing: false,
             echo_closing_remaining_sec: 0.0,
+            angel_static_remaining_sec: 0.0,
+            oneshot_anim_remaining_sec: 0.0,
             world_discovery_elapsed: None,
             pending_mission_bkgd_widths: Vec::new(),
             mission_notifications_touched: false,
@@ -3396,6 +3468,7 @@ impl Bl2HudDriver {
         self.last_bootup_trigger_sec = None;
         self.active_bootup_playing = None;
         self.active_bootup_elapsed_sec = 0.0;
+        self.bootup_saw_frame_gt_1 = false;
         self.bootup_auto_dismissed = None;
         self.inspected_init_instances.clear();
         self.bootup_subclip_scan_due = false;
@@ -3415,6 +3488,25 @@ impl Bl2HudDriver {
     /// True while `p1.minimapEcho.echo` is finishing its 6-frame `"out"` close animation (`0.25 s`).
     pub fn is_echo_closing(&self) -> bool {
         self.echo_closing
+    }
+
+    /// True while Angel's brief entry static interference pulse on `p1.minimapEcho.echo` is active
+    /// (**UNVERIFIED** host clean-room stand-in).
+    pub fn is_angel_entry_static_active(&self) -> bool {
+        self.angel_static_remaining_sec > 0.0
+    }
+
+    /// True while any driver-owned transient Flash timeline animation is still settling
+    /// (Angel entry static, `p1.ring` fade-out, one-shot `p1.xpbar.flash` / `p1.levelup` /
+    /// `p1.hit*` / `p1.secondwind` / `p1.shielddown`, training/cash close, or mission backdrop
+    /// width reconciliation; **UNVERIFIED** host calibration).
+    pub fn has_active_transient_animation(&self) -> bool {
+        self.angel_static_remaining_sec > 0.0
+            || self.oneshot_anim_remaining_sec > 0.0
+            || (self.ring_fading_out && self.ring_fade_remaining_sec > 0.0)
+            || self.training_closing
+            || self.cash_closing
+            || !self.pending_mission_bkgd_widths.is_empty()
     }
 
     /// True once the Scaleform 3D cluster-turn 2D approximation (`hud3d.js`) has been applied to `p1`.
@@ -3634,6 +3726,14 @@ impl Bl2HudDriver {
                 self.echo_closing_remaining_sec =
                     (self.echo_closing_remaining_sec - delta_seconds).max(0.0);
             }
+            if self.angel_static_remaining_sec > 0.0 {
+                self.angel_static_remaining_sec =
+                    (self.angel_static_remaining_sec - delta_seconds).max(0.0);
+            }
+            if self.oneshot_anim_remaining_sec > 0.0 {
+                self.oneshot_anim_remaining_sec =
+                    (self.oneshot_anim_remaining_sec - delta_seconds).max(0.0);
+            }
             if let Some(tr) = self.active_training.as_mut()
                 && tr.opened
             {
@@ -3786,6 +3886,7 @@ impl Bl2HudDriver {
         if state.boss_intro_card.is_some() {
             self.sync_dialog_subtitle(player, None, None)?;
             self.sync_world_waypoint(player, None, false)?;
+            self.sync_xp_popups(player, &[], false)?;
             self.sync_reload_prompt(player, state, true)?;
             return Ok(());
         }
@@ -4008,6 +4109,19 @@ impl Bl2HudDriver {
             self.goto_and_stop_frame(player, Some("p1.xpbar"), xpf)?;
             self.last.xp_frame = Some(xpf);
         }
+        let cur_xp_frac = sanitize_unit_frac(state.xp_fraction);
+        let xp_increased = match self.last.xp_progress {
+            Some((prev_lvl, prev_frac)) => {
+                state.level > prev_lvl
+                    || (state.level == prev_lvl && cur_xp_frac > prev_frac + 1.0e-5)
+            }
+            None => false,
+        };
+        if xp_increased && state.hud_booted && !health_bootup_in_flight && self.p1_keys.contains("xpbar") {
+            let _ = self.goto_and_play_label(player, Some("p1.xpbar.flash"), "go");
+            self.oneshot_anim_remaining_sec = self.oneshot_anim_remaining_sec.max(0.55);
+        }
+        self.last.xp_progress = Some((state.level, cur_xp_frac));
         let lvl_text = format_level_text(state.level);
         if self.last.level_text.as_deref() != Some(lvl_text.as_str()) {
             self.set_text_field(player, "p1.levelClassMod.level", &lvl_text)?;
@@ -4180,6 +4294,7 @@ impl Bl2HudDriver {
         // 8c. Shield-breaking pulse (`p1.shielddown` rising edge -> `"go"`; UNVERIFIED live).
         if effective_shield_pulse && !self.last.shield_breaking_pulse && self.p1_keys.contains("shielddown") {
             self.goto_and_play_label(player, Some("p1.shielddown"), "go")?;
+            self.oneshot_anim_remaining_sec = self.oneshot_anim_remaining_sec.max(0.6);
         }
         self.last.shield_breaking_pulse = effective_shield_pulse;
 
@@ -4225,6 +4340,7 @@ impl Bl2HudDriver {
                     self.set_text_field(player, "p1.secondwind.inner.text2", text)?;
                 }
                 self.goto_and_play_label(player, Some("p1.secondwind"), "go")?;
+                self.oneshot_anim_remaining_sec = self.oneshot_anim_remaining_sec.max(1.2);
             }
             self.last.second_wind_count = self.last.second_wind_count.max(state.second_wind_count);
         }
@@ -4312,6 +4428,7 @@ impl Bl2HudDriver {
                     let arrow = format!("p1.dmg_{side}");
                     self.goto_and_stop_label(player, Some(&format!("{arrow}.inner")), "Health")?;
                     self.goto_and_play_frame(player, Some(&arrow), 2)?;
+                    self.oneshot_anim_remaining_sec = self.oneshot_anim_remaining_sec.max(0.5);
                 }
                 self.last.hit_count = Some(state.hit_count);
             }
@@ -4324,6 +4441,7 @@ impl Bl2HudDriver {
             Some(prev) if state.level_up_count > prev => {
                 self.goto_and_stop_label(player, Some("p1.levelup"), "stop")?;
                 self.goto_and_play_label(player, Some("p1.levelup"), "go")?;
+                self.oneshot_anim_remaining_sec = self.oneshot_anim_remaining_sec.max(1.5);
                 self.last.level_up_count = Some(state.level_up_count);
             }
             _ => {}
@@ -4440,6 +4558,14 @@ impl Bl2HudDriver {
         self.sync_world_waypoint(
             player,
             state.world_waypoint.as_ref(),
+            state.hud_booted && !health_bootup_in_flight,
+        )?;
+
+        // 21. Native `$WillowCompact` floating `+N XP` popups (`_root.__ow_xp_popups`, centered just
+        //     above `p1.xpbar`, zero dark pill background box; **UNVERIFIED** host stand-in).
+        self.sync_xp_popups(
+            player,
+            &state.xp_popups,
             state.hud_booted && !health_bootup_in_flight,
         )?;
 
@@ -5269,11 +5395,28 @@ impl Bl2HudDriver {
         player: &mut RuffleMoviePlayer,
         echo: Option<&EchoCallerHudState>,
     ) -> Result<(), MovieError> {
+        let prev_is_angel = self
+            .last
+            .echo_caller
+            .as_ref()
+            .and_then(|o| o.as_ref())
+            .is_some_and(|p| p.is_angel);
+
         let desired = echo.and_then(|e| {
             if !e.active {
                 return None;
             }
             let caller_trimmed = e.caller_name.trim();
+            let is_angel = caller_trimmed.eq_ignore_ascii_case("Angel");
+            if is_angel && !prev_is_angel {
+                // Briefly pulse ECHO static interference on Angel entry so the transmission opens
+                // cleanly like an Angel ECHO link (**UNVERIFIED** clean-room stand-in pending Bink 2).
+                self.angel_static_remaining_sec = HUD_ANGEL_ENTRY_STATIC_SEC;
+            } else if !is_angel {
+                self.angel_static_remaining_sec = 0.0;
+            }
+            let effective_static =
+                e.static_interference || (is_angel && self.angel_static_remaining_sec > 0.0);
             let portrait_url = match e.portrait_url.as_deref() {
                 Some(raw) => validate_echo_portrait_url(raw).unwrap_or_else(|_| {
                     ow_assets::swf_movie::ECHO_GENERIC_PORTRAIT_REL_URL.to_string()
@@ -5283,12 +5426,35 @@ impl Bl2HudDriver {
             Some(AppliedEchoCaller {
                 name_html: format_willow_compact_html(caller_trimmed, 19, "#B2E7F2", "center"),
                 portrait_url,
-                static_interference: e.static_interference,
+                static_interference: effective_static,
+                is_angel,
             })
         });
+        if desired.is_none() {
+            self.angel_static_remaining_sec = 0.0;
+        }
         if self.last.echo_caller.as_ref() == Some(&desired)
             && self.echo_active == desired.is_some()
         {
+            // While `p1.minimapEcho.echo` plays its `go` slide-in timeline (`F2..F8`), Flash
+            // timeline keyframes can re-show `avatar` or finalize `background` bounds — keep
+            // `avatar` hidden and redraw `__ow_angel_holo` cleanly once the clip settles (`F8`).
+            if self.p1_keys.contains("minimapEcho")
+                && desired.as_ref().is_some_and(|cur| cur.is_angel)
+            {
+                let _ = self.set_bool(player, "p1.minimapEcho.echo.avatar._visible", false);
+                if !self.last.angel_holo_settled {
+                    let cur_frame = self
+                        .get_number(player, "p1.minimapEcho.echo._currentframe")
+                        .ok()
+                        .filter(|f| f.is_finite());
+                    if cur_frame.is_some_and(|f| f >= 7.5) {
+                        self.last.angel_holo_visible = None;
+                        self.sync_angel_hologram(player, true)?;
+                        self.last.angel_holo_settled = true;
+                    }
+                }
+            }
             return Ok(());
         }
 
@@ -5317,11 +5483,23 @@ impl Bl2HudDriver {
                         )?;
                     }
                     if portrait_changed {
-                        self.invoke_raw(
-                            player,
-                            "p1.minimapEcho.echo.avatar.avatars.loadMovie",
-                            &[AsValue::String(cur.portrait_url.clone())],
-                        )?;
+                        if cur.is_angel {
+                            // Real BL2 plays a Bink 2 (`KB2j`) video for Angel rather than a SWF
+                            // portrait; unload any prior SWF in `avatar.avatars` so generic green
+                            // waveform bars (`Echo-Generic.swf`) never draw over `__ow_angel_holo`
+                            // (**UNVERIFIED** clean-room stand-in pending Bink 2 video support).
+                            let _ = self.invoke_raw(
+                                player,
+                                "p1.minimapEcho.echo.avatar.avatars.unloadMovie",
+                                &[],
+                            );
+                        } else {
+                            self.invoke_raw(
+                                player,
+                                "p1.minimapEcho.echo.avatar.avatars.loadMovie",
+                                &[AsValue::String(cur.portrait_url.clone())],
+                            )?;
+                        }
                     }
                     if static_changed {
                         if cur.static_interference {
@@ -5338,9 +5516,12 @@ impl Bl2HudDriver {
                             )?;
                         }
                     }
+                    self.sync_angel_hologram(player, cur.is_angel)?;
                 }
                 None => {
-                    if prev.is_some() {
+                    let had_prev = prev.is_some();
+                    self.sync_angel_hologram(player, false)?;
+                    if had_prev {
                         if self.last.hud_booted != Some(false) {
                             // Play `p1.minimapEcho.echo` `"out"` (`F9..F14`, 6 frames @ 24 fps = 0.25 s)
                             // and defer `echo._visible = false` until the close animation completes.
@@ -5358,6 +5539,569 @@ impl Bl2HudDriver {
         }
         self.sync_mission_notifications_echo_offset(player, desired.is_some())?;
         self.last.echo_caller = Some(desired);
+        Ok(())
+    }
+
+    /// Resolves the ECHO portrait window rectangle `(x, y, width, height)` inside
+    /// `p1.minimapEcho.echo`'s local coordinate space, clamped cleanly clear of
+    /// `p1.minimapEcho.echo.name` so the caller nameplate stays unobstructed (**UNVERIFIED**
+    /// clean-room stand-in pending Bink 2 video support).
+    fn resolve_echo_portrait_rect(&mut self, player: &mut RuffleMoviePlayer) -> (f64, f64, f64, f64) {
+        let mut rect: Option<(f64, f64, f64, f64)> = None;
+        for (child, inset) in [
+            ("p1.minimapEcho.echo.background", 8.0_f64),
+            ("p1.minimapEcho.echo.avatar", 0.0_f64),
+        ] {
+            if let Ok(Some(b)) = player.get_bounds(self.movie, child) {
+                self.avm_calls_total += 1;
+                if b.x_min.is_finite()
+                    && b.x_max.is_finite()
+                    && b.y_min.is_finite()
+                    && b.y_max.is_finite()
+                {
+                    let cx = self.get_number(player, &format!("{child}._x")).unwrap_or(0.0);
+                    let cy = self.get_number(player, &format!("{child}._y")).unwrap_or(0.0);
+                    let xs = self.get_number(player, &format!("{child}._xscale")).unwrap_or(100.0);
+                    let ys = self.get_number(player, &format!("{child}._yscale")).unwrap_or(100.0);
+                    let sx = if xs.is_finite() && xs > 0.0 { xs / 100.0 } else { 1.0 };
+                    let sy = if ys.is_finite() && ys > 0.0 { ys / 100.0 } else { 1.0 };
+                    let x0 = (if cx.is_finite() { cx } else { 0.0 }) + b.x_min * sx + inset;
+                    let y0 = (if cy.is_finite() { cy } else { 0.0 }) + b.y_min * sy + inset;
+                    let w = (b.x_max - b.x_min) * sx - inset * 2.0;
+                    let h = (b.y_max - b.y_min) * sy - inset * 2.0;
+                    if w >= 24.0 && h >= 24.0 {
+                        rect = Some((x0, y0, w, h));
+                        break;
+                    }
+                }
+            }
+        }
+        // Fallback portrait box inside `p1.minimapEcho.echo` when dynamic bounds are unavailable
+        // (UNVERIFIED clean-room stand-in).
+        let (mut x0, mut y0, mut w, mut h) = rect.unwrap_or((12.0, 10.0, 108.0, 96.0));
+        if let Ok(name_y) = self.get_number(player, "p1.minimapEcho.echo.name._y")
+            && name_y.is_finite()
+        {
+            let name_h = self
+                .get_number(player, "p1.minimapEcho.echo.name._height")
+                .ok()
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(24.0);
+            let center_y = y0 + h * 0.5;
+            if name_y >= center_y {
+                let max_bottom = name_y - 3.0;
+                if y0 + h > max_bottom {
+                    h = (max_bottom - y0).max(24.0);
+                }
+            } else {
+                let min_top = name_y + name_h + 3.0;
+                if y0 < min_top {
+                    let bottom = y0 + h;
+                    y0 = min_top;
+                    h = (bottom - y0).max(24.0);
+                }
+            }
+        }
+        if !x0.is_finite() || !y0.is_finite() || !w.is_finite() || !h.is_finite() {
+            x0 = 12.0;
+            y0 = 10.0;
+            w = 108.0;
+            h = 96.0;
+        }
+        (x0, y0, w, h)
+    }
+
+    /// Shows or hides the clean-room procedural Angel hologram (`p1.minimapEcho.echo.__ow_angel_holo`)
+    /// inside the ECHO portrait window. Real BL2 plays Bink 2 (`KB2j`) video for Angel (no MIT
+    /// decoder); this procedural holographic blue silhouette + scanlines + glowing cyan visor/eyes
+    /// replaces the blank green generic waveform while keeping `"Angel"`'s nameplate unobstructed
+    /// and hides immediately when another caller speaks or ECHO closes (**UNVERIFIED** clean-room
+    /// stand-in pending Bink 2 video support).
+    fn sync_angel_hologram(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        show: bool,
+    ) -> Result<(), MovieError> {
+        const HOLO_NAME: &str = "__ow_angel_holo";
+        const HOLO_PATH: &str = "p1.minimapEcho.echo.__ow_angel_holo";
+        const HOLO_DEPTH: f64 = 16000.0;
+
+        if !show {
+            self.last.angel_holo_settled = false;
+            if self.last.angel_holo_visible == Some(true) {
+                if self.last.angel_holo_created {
+                    let _ = self.set_bool(player, &format!("{HOLO_PATH}._visible"), false);
+                }
+                let _ = self.set_bool(player, "p1.minimapEcho.echo.avatar._visible", true);
+                self.last.angel_holo_visible = Some(false);
+            }
+            return Ok(());
+        }
+
+        if self.last.angel_holo_failed {
+            return Ok(());
+        }
+        if !self.last.angel_holo_created {
+            if self
+                .invoke_raw(
+                    player,
+                    "p1.minimapEcho.echo.createEmptyMovieClip",
+                    &[AsValue::String(HOLO_NAME.to_string()), AsValue::Number(HOLO_DEPTH)],
+                )
+                .is_err()
+            {
+                self.last.angel_holo_failed = true;
+                return Ok(());
+            }
+            self.last.angel_holo_created = true;
+        }
+
+        let _ = self.set_bool(player, "p1.minimapEcho.echo.avatar._visible", false);
+        if self.last.angel_holo_visible != Some(true) {
+            let (bx, by, bw, bh) = self.resolve_echo_portrait_rect(player);
+            self.draw_angel_hologram_graphics(player, HOLO_PATH, bx, by, bw, bh)?;
+            self.set_bool(player, &format!("{HOLO_PATH}._visible"), true)?;
+            self.last.angel_holo_visible = Some(true);
+            let cur_frame = self
+                .get_number(player, "p1.minimapEcho.echo._currentframe")
+                .ok()
+                .filter(|f| f.is_finite());
+            self.last.angel_holo_settled = cur_frame.is_some_and(|f| f >= 7.5);
+        }
+        Ok(())
+    }
+
+    /// Draws the clean-room procedural holographic Angel silhouette, glowing cyan visor/eyes, and
+    /// scanlines into `clip_path` inside `(bx, by, bw, bh)` (**UNVERIFIED** clean-room stand-in
+    /// pending Bink 2 video support).
+    fn draw_angel_hologram_graphics(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        clip_path: &str,
+        bx: f64,
+        by: f64,
+        bw: f64,
+        bh: f64,
+    ) -> Result<(), MovieError> {
+        let px = |u: f64| bx + bw * u;
+        let py = |v: f64| by + bh * v;
+
+        self.invoke_raw(player, &format!("{clip_path}.clear"), &[])?;
+
+        // 1) Deep holographic sapphire viewport backing with cyan telemetry border.
+        self.draw_boss_card_polygon(
+            player,
+            clip_path,
+            0x061A36,
+            92.0,
+            Some((1.5, 0x38D8FF, 90.0)),
+            &[
+                (px(0.0), py(0.0)),
+                (px(1.0), py(0.0)),
+                (px(1.0), py(1.0)),
+                (px(0.0), py(1.0)),
+            ],
+        )?;
+        // Soft inner glow vignette panel.
+        self.draw_boss_card_polygon(
+            player,
+            clip_path,
+            0x0C3464,
+            52.0,
+            None,
+            &[
+                (px(0.06), py(0.06)),
+                (px(0.94), py(0.06)),
+                (px(0.94), py(0.94)),
+                (px(0.06), py(0.94)),
+            ],
+        )?;
+
+        // 2) Translucent holographic aura diamond behind the silhouette.
+        self.draw_boss_card_polygon(
+            player,
+            clip_path,
+            0x1BA8F0,
+            28.0,
+            Some((1.0, 0x5CEEFF, 45.0)),
+            &[
+                (px(0.50), py(0.08)),
+                (px(0.84), py(0.46)),
+                (px(0.50), py(0.90)),
+                (px(0.16), py(0.46)),
+            ],
+        )?;
+
+        // 3) Shoulders / collar silhouette.
+        self.draw_boss_card_polygon(
+            player,
+            clip_path,
+            0x166EC0,
+            84.0,
+            Some((1.2, 0x5AE6FF, 88.0)),
+            &[
+                (px(0.14), py(0.97)),
+                (px(0.22), py(0.75)),
+                (px(0.39), py(0.66)),
+                (px(0.61), py(0.66)),
+                (px(0.78), py(0.75)),
+                (px(0.86), py(0.97)),
+            ],
+        )?;
+        // Inner collar chevron highlight.
+        self.draw_boss_card_polygon(
+            player,
+            clip_path,
+            0x3CC8FF,
+            46.0,
+            None,
+            &[
+                (px(0.34), py(0.72)),
+                (px(0.50), py(0.86)),
+                (px(0.66), py(0.72)),
+                (px(0.58), py(0.68)),
+                (px(0.50), py(0.78)),
+                (px(0.42), py(0.68)),
+            ],
+        )?;
+
+        // 4) Neck + swept holographic hair/crown framing silhouette.
+        self.draw_boss_card_polygon(
+            player,
+            clip_path,
+            0x1B82D8,
+            88.0,
+            None,
+            &[
+                (px(0.43), py(0.54)),
+                (px(0.57), py(0.54)),
+                (px(0.59), py(0.70)),
+                (px(0.41), py(0.70)),
+            ],
+        )?;
+        self.draw_boss_card_polygon(
+            player,
+            clip_path,
+            0x10549E,
+            86.0,
+            Some((1.0, 0x4CE2FF, 76.0)),
+            &[
+                (px(0.28), py(0.62)),
+                (px(0.24), py(0.38)),
+                (px(0.31), py(0.17)),
+                (px(0.50), py(0.11)),
+                (px(0.69), py(0.17)),
+                (px(0.76), py(0.38)),
+                (px(0.72), py(0.62)),
+                (px(0.63), py(0.55)),
+                (px(0.65), py(0.32)),
+                (px(0.50), py(0.21)),
+                (px(0.35), py(0.32)),
+                (px(0.37), py(0.55)),
+            ],
+        )?;
+
+        // 5) Luminous holographic face contour.
+        self.draw_boss_card_polygon(
+            player,
+            clip_path,
+            0x2AA8EE,
+            88.0,
+            Some((1.2, 0x8AF4FF, 84.0)),
+            &[
+                (px(0.35), py(0.30)),
+                (px(0.42), py(0.20)),
+                (px(0.58), py(0.20)),
+                (px(0.65), py(0.30)),
+                (px(0.63), py(0.48)),
+                (px(0.55), py(0.58)),
+                (px(0.45), py(0.58)),
+                (px(0.37), py(0.48)),
+            ],
+        )?;
+
+        // 6) Translucent glowing cyan visor band + left/right glowing cyan-white eyes.
+        self.draw_boss_card_polygon(
+            player,
+            clip_path,
+            0x5CEEFF,
+            44.0,
+            Some((0.8, 0x9EFAFF, 75.0)),
+            &[
+                (px(0.32), py(0.35)),
+                (px(0.68), py(0.35)),
+                (px(0.66), py(0.43)),
+                (px(0.34), py(0.43)),
+            ],
+        )?;
+        // Left eye.
+        self.draw_boss_card_polygon(
+            player,
+            clip_path,
+            0xE0FFFF,
+            98.0,
+            Some((1.0, 0x38E8FF, 100.0)),
+            &[
+                (px(0.38), py(0.39)),
+                (px(0.43), py(0.365)),
+                (px(0.475), py(0.39)),
+                (px(0.43), py(0.415)),
+            ],
+        )?;
+        // Right eye.
+        self.draw_boss_card_polygon(
+            player,
+            clip_path,
+            0xE0FFFF,
+            98.0,
+            Some((1.0, 0x38E8FF, 100.0)),
+            &[
+                (px(0.525), py(0.39)),
+                (px(0.57), py(0.365)),
+                (px(0.62), py(0.39)),
+                (px(0.57), py(0.415)),
+            ],
+        )?;
+
+        // 7) Holographic horizontal scanlines across the portrait frame.
+        self.invoke_raw(
+            player,
+            &format!("{clip_path}.lineStyle"),
+            &[
+                AsValue::Number(1.0),
+                AsValue::Number(f64::from(0x7CF4FFu32)),
+                AsValue::Number(28.0),
+            ],
+        )?;
+        const SCANLINE_COUNT: usize = 11;
+        for i in 1..=SCANLINE_COUNT {
+            let v = (i as f64) / ((SCANLINE_COUNT + 1) as f64);
+            let sy = py(v);
+            self.invoke_raw(
+                player,
+                &format!("{clip_path}.moveTo"),
+                &[AsValue::Number(px(0.03)), AsValue::Number(sy)],
+            )?;
+            self.invoke_raw(
+                player,
+                &format!("{clip_path}.lineTo"),
+                &[AsValue::Number(px(0.97)), AsValue::Number(sy)],
+            )?;
+        }
+
+        // 8) Corner holographic telemetry bracket ticks.
+        self.invoke_raw(
+            player,
+            &format!("{clip_path}.lineStyle"),
+            &[
+                AsValue::Number(1.5),
+                AsValue::Number(f64::from(0x8CF6FFu32)),
+                AsValue::Number(90.0),
+            ],
+        )?;
+        let tick_w = (bw * 0.11).clamp(6.0, 14.0);
+        let tick_h = (bh * 0.11).clamp(6.0, 14.0);
+        for (cx, cy, dx, dy) in [
+            (bx + 3.0, by + 3.0, tick_w, tick_h),
+            (bx + bw - 3.0, by + 3.0, -tick_w, tick_h),
+            (bx + 3.0, by + bh - 3.0, tick_w, -tick_h),
+            (bx + bw - 3.0, by + bh - 3.0, -tick_w, -tick_h),
+        ] {
+            self.invoke_raw(
+                player,
+                &format!("{clip_path}.moveTo"),
+                &[AsValue::Number(cx + dx), AsValue::Number(cy)],
+            )?;
+            self.invoke_raw(
+                player,
+                &format!("{clip_path}.lineTo"),
+                &[AsValue::Number(cx), AsValue::Number(cy)],
+            )?;
+            self.invoke_raw(
+                player,
+                &format!("{clip_path}.lineTo"),
+                &[AsValue::Number(cx), AsValue::Number(cy + dy)],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Renders active floating `+N XP` popups in native `$WillowCompact` TextFields under
+    /// `_root.__ow_xp_popups` centered just above `p1.xpbar` (`y = 636 -> 596` as `age` goes
+    /// `0.0 -> 1.0`, fading out cleanly, crisp cyan `#66ECFF` / white text with sharp black
+    /// drop-shadow, ZERO dark pill background box; **UNVERIFIED** host stand-in).
+    fn sync_xp_popups(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        popups: &[(u32, f32)],
+        allow_visible: bool,
+    ) -> Result<(), MovieError> {
+        const ROOT: &str = "__ow_xp_popups";
+        const ROOT_DEPTH: f64 = 19_200.0;
+        const FIELD_W: f64 = 320.0;
+        const FIELD_H: f64 = 34.0;
+        const CENTER_X: f64 = HUD_STAGE_CX - FIELD_W * 0.5;
+        const START_Y: f64 = 636.0;
+        const END_Y: f64 = 596.0;
+        const STACK_STEP_Y: f64 = 24.0;
+        const FONT_SIZE_PX: u32 = 22;
+
+        let mut valid: Vec<(usize, u32, f32)> = Vec::with_capacity(popups.len().min(HUD_MAX_XP_POPUPS));
+        if allow_visible {
+            for (idx, &(amount, age)) in popups.iter().enumerate() {
+                if valid.len() >= HUD_MAX_XP_POPUPS {
+                    break;
+                }
+                if amount == 0 || !age.is_finite() || !(0.0..=1.0).contains(&age) {
+                    continue;
+                }
+                valid.push((idx, amount, age));
+            }
+        }
+        // Order newest-first (smallest age) so older popups stack strictly above newer ones.
+        valid.sort_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
+
+        let mut desired: Vec<AppliedXpPopupSlot> = Vec::with_capacity(valid.len());
+        let mut prev_y: Option<f64> = None;
+        for (_, amount, age) in valid {
+            let t = f64::from(age.clamp(0.0, 1.0));
+            let alpha_f = if t <= 0.65 {
+                100.0
+            } else {
+                ((1.0 - t) / 0.35).clamp(0.0, 1.0) * 100.0
+            };
+            let alpha_pct = alpha_f.round().clamp(0.0, 100.0) as u8;
+            if alpha_pct == 0 {
+                continue;
+            }
+            let raw_y = START_Y - (START_Y - END_Y) * t;
+            let y = match prev_y {
+                None => raw_y,
+                Some(py) => raw_y.min(py - STACK_STEP_Y),
+            }
+            .max(40.0);
+            prev_y = Some(y);
+            desired.push(AppliedXpPopupSlot {
+                amount,
+                y_tenth: (y * 10.0).round() as i32,
+                alpha_pct,
+            });
+        }
+
+        if desired.is_empty() {
+            if self.last.xp_popups_visible == Some(true) && self.last.xp_popups_created {
+                let _ = self.set_bool(player, &format!("{ROOT}._visible"), false);
+            }
+            self.last.xp_popups_visible = Some(false);
+            self.last.xp_popups.clear();
+            return Ok(());
+        }
+
+        if self.last.xp_popups_failed {
+            return Ok(());
+        }
+        if self.last.xp_popups_visible == Some(true) && self.last.xp_popups == desired {
+            return Ok(());
+        }
+
+        if !self.last.xp_popups_created {
+            if self
+                .invoke_raw(
+                    player,
+                    "createEmptyMovieClip",
+                    &[AsValue::String(ROOT.to_string()), AsValue::Number(ROOT_DEPTH)],
+                )
+                .is_err()
+            {
+                self.last.xp_popups_failed = true;
+                return Ok(());
+            }
+            for slot_idx in 0..HUD_MAX_XP_POPUPS {
+                let slot_name = format!("slot{slot_idx}");
+                let slot_path = format!("{ROOT}.{slot_name}");
+                let depth = (slot_idx as f64) * 10.0 + 10.0;
+                if self
+                    .invoke_raw(
+                        player,
+                        &format!("{ROOT}.createEmptyMovieClip"),
+                        &[AsValue::String(slot_name), AsValue::Number(depth)],
+                    )
+                    .is_err()
+                {
+                    self.last.xp_popups_failed = true;
+                    return Ok(());
+                }
+                for (field_name, f_depth, ox, oy) in [
+                    ("shadow", 1.0, 2.0, 2.0),
+                    ("fg", 2.0, 0.0, 0.0),
+                ] {
+                    if self
+                        .invoke_raw(
+                            player,
+                            &format!("{slot_path}.createTextField"),
+                            &[
+                                AsValue::String(field_name.to_string()),
+                                AsValue::Number(f_depth),
+                                AsValue::Number(ox),
+                                AsValue::Number(oy),
+                                AsValue::Number(FIELD_W),
+                                AsValue::Number(FIELD_H),
+                            ],
+                        )
+                        .is_err()
+                    {
+                        self.last.xp_popups_failed = true;
+                        return Ok(());
+                    }
+                    let f_path = format!("{slot_path}.{field_name}");
+                    let _ = self.set_bool(player, &format!("{f_path}.embedFonts"), true);
+                    let _ = self.set_bool(player, &format!("{f_path}.html"), true);
+                    let _ = self.set_string(player, &format!("{f_path}.antiAliasType"), "advanced");
+                    let _ = self.set_bool(player, &format!("{f_path}.selectable"), false);
+                    let _ = self.set_bool(player, &format!("{f_path}.multiline"), false);
+                    let _ = self.set_bool(player, &format!("{f_path}.wordWrap"), false);
+                    let _ = self.set_bool(player, &format!("{f_path}.border"), false);
+                    let _ = self.set_bool(player, &format!("{f_path}.background"), false);
+                }
+                let _ = self.set_bool(player, &format!("{slot_path}._visible"), false);
+            }
+            self.last.xp_popups_created = true;
+        }
+
+        for slot_idx in 0..HUD_MAX_XP_POPUPS {
+            let slot_path = format!("{ROOT}.slot{slot_idx}");
+            if let Some(cur) = desired.get(slot_idx) {
+                let prev = self.last.xp_popups.get(slot_idx);
+                if prev.map(|p| p.amount) != Some(cur.amount) {
+                    let amount = cur.amount;
+                    let shadow_html = format!(
+                        "<p align=\"center\"><font face=\"$WillowCompact\" size=\"{FONT_SIZE_PX}\" color=\"#000000\"><b>+{amount} XP</b></font></p>"
+                    );
+                    let fg_html = format!(
+                        "<p align=\"center\"><font face=\"$WillowCompact\" size=\"{FONT_SIZE_PX}\" color=\"#FFFFFF\"><b>+{amount}</b></font><font face=\"$WillowCompact\" size=\"{FONT_SIZE_PX}\" color=\"#66ECFF\"><b> XP</b></font></p>"
+                    );
+                    self.set_string(player, &format!("{slot_path}.shadow.htmlText"), &shadow_html)?;
+                    self.set_string(player, &format!("{slot_path}.fg.htmlText"), &fg_html)?;
+                }
+                self.set_number(player, &format!("{slot_path}._x"), CENTER_X)?;
+                self.set_number(
+                    player,
+                    &format!("{slot_path}._y"),
+                    f64::from(cur.y_tenth) / 10.0,
+                )?;
+                self.set_number(
+                    player,
+                    &format!("{slot_path}._alpha"),
+                    f64::from(cur.alpha_pct),
+                )?;
+                self.set_bool(player, &format!("{slot_path}._visible"), true)?;
+            } else if slot_idx < self.last.xp_popups.len() || self.last.xp_popups_visible != Some(true) {
+                self.set_bool(player, &format!("{slot_path}._visible"), false)?;
+            }
+        }
+        self.set_bool(player, &format!("{ROOT}._visible"), true)?;
+        self.last.xp_popups_visible = Some(true);
+        self.last.xp_popups = desired;
         Ok(())
     }
 
@@ -5773,9 +6517,13 @@ impl Bl2HudDriver {
             self.reset_played_init_frames();
             self.echo_closing = false;
             self.echo_closing_remaining_sec = 0.0;
+            self.angel_static_remaining_sec = 0.0;
+            self.oneshot_anim_remaining_sec = 0.0;
             if self.p1_keys.contains("minimapEcho") {
+                self.sync_angel_hologram(player, false)?;
                 self.set_bool(player, "p1.minimapEcho.echo._visible", false)?;
             }
+            self.sync_xp_popups(player, &[], false)?;
         }
         // Core HUD chrome clips hidden pre-ECHO (`!hud_booted`) and restored once booted;
         // `character`, `shield`, `bullets`, `grenades`, and `minimapEcho` are gated via their
@@ -6473,8 +7221,13 @@ impl Bl2HudDriver {
             } else {
                 None
             };
-            let returned_to_none = self.active_bootup_elapsed_sec >= 0.5
+            if current_init_frame.is_some_and(|f| f >= 2.0) {
+                self.bootup_saw_frame_gt_1 = true;
+            }
+            let returned_to_none = self.bootup_saw_frame_gt_1
                 && current_init_frame.is_some_and(|f| (f - 1.0).abs() < 0.5);
+            let reached_health_end = playing.module == HudBootupModule::Health
+                && current_init_frame.is_some_and(|f| f >= 367.5);
             let reached_fly_in = current_init_frame.is_some_and(|f| {
                 playing
                     .module
@@ -6484,17 +7237,23 @@ impl Bl2HudDriver {
                     })
             });
             let injured_interrupt = matches!(state.down_phase, DownPhase::Downed | DownPhase::BleedingOut);
-            if timed_out || returned_to_none || reached_fly_in || injured_interrupt {
+            if timed_out
+                || returned_to_none
+                || reached_health_end
+                || reached_fly_in
+                || injured_interrupt
+            {
                 self.goto_and_stop_label(player, Some(clip_path), "none")?;
                 self.set_bool(player, &format!("{clip_path}._visible"), false)?;
                 self.restore_hud_modules_after_bootup(player, state)?;
                 self.active_bootup_playing = None;
                 self.active_bootup_elapsed_sec = 0.0;
+                self.bootup_saw_frame_gt_1 = false;
                 self.bootup_auto_dismissed = Some(playing);
                 self.inspected_init_instances.clear();
                 self.bootup_subclip_scan_due = false;
             } else if clip_path == "p1.init" && self.bootup_subclip_scan_due {
-                self.suppress_p1_init_bracket_subclips(player);
+                self.suppress_p1_init_bracket_subclips(player, playing.module);
             }
         }
 
@@ -6553,13 +7312,26 @@ impl Bl2HudDriver {
                     }
                     self.active_bootup_playing = Some(desired);
                     self.active_bootup_elapsed_sec = 0.0;
+                    self.bootup_saw_frame_gt_1 = false;
                     self.bootup_auto_dismissed = None;
                     self.inspected_init_instances.clear();
                     self.set_bool(player, &format!("{clip_path}._visible"), true)?;
                     self.goto_and_play_label(player, Some(clip_path), play_label)?;
                     if clip_path == "p1.init" {
+                        if desired.module == HudBootupModule::Health {
+                            // Synchronously seed Frame 2's opening title because Ruffle's
+                            // `advance()` already ran earlier in the frame; Frame 0 immediately
+                            // shows `"BOOT SEQUENCE INITIATED"` while the next tick steps F2's
+                            // `DoAction` without swallowing `PlaySpecialUISound` callbacks
+                            // (**UNVERIFIED** host synchronization).
+                            let _ = self.set_string(
+                                player,
+                                "p1.init.titleText.text.text",
+                                "BOOT SEQUENCE INITIATED",
+                            );
+                        }
                         self.bootup_subclip_scan_due = true;
-                        self.suppress_p1_init_bracket_subclips(player);
+                        self.suppress_p1_init_bracket_subclips(player, desired.module);
                     }
                 }
             } else if !state.hud_booted && (prev.active || self.active_bootup_playing.is_some()) {
@@ -6572,6 +7344,7 @@ impl Bl2HudDriver {
                 self.restore_hud_modules_after_bootup(player, state)?;
                 self.active_bootup_playing = None;
                 self.active_bootup_elapsed_sec = 0.0;
+                self.bootup_saw_frame_gt_1 = false;
                 self.bootup_auto_dismissed = None;
                 self.inspected_init_instances.clear();
                 self.bootup_subclip_scan_due = false;
@@ -6582,13 +7355,18 @@ impl Bl2HudDriver {
     }
 
     /// Surgically suppresses positively identified stray decorative `[ ]` corner brackets
-    /// (`4x Sprite 891`, `Shape 733`, 48 frames, tiny square footprint at `y in -60..=60`) and
-    /// lower `[ ]` module icon boxes (`Sprite 906` and siblings with a nested `instance*` child at
-    /// `y in -60..=60`) spawned on `UI_HUD/HUD.swf` `p1.init` (`Sprite 926`) during bootup
-    /// playback, while keeping named `titleText`, `textbkgd`, `initializing`, unnamed header/title
-    /// wipe clips (`x ~= 22, y in -153..-122, 19 frames`), and the cyan progress bar completely
-    /// intact (**UNVERIFIED** host suppression).
-    fn suppress_p1_init_bracket_subclips(&mut self, player: &mut RuffleMoviePlayer) {
+    /// (`4x Sprite 891`, `Shape 733`, 48 frames, tiny square footprint at `y in -60..=60`) across
+    /// all bootup modules, and lower `[ ]` module icon boxes (`Sprite 906` and siblings with a
+    /// nested `instance*` child at `y in -60..=60`) strictly on single-module bootups
+    /// (`module != HudBootupModule::Health`) so `p1.init` `"health"` F78 (`Sprite 890`) and F172
+    /// (`Sprite 895`) render completely intact alongside `titleText`, `textbkgd`, `initializing`,
+    /// unnamed header/title wipe clips (`x ~= 22, y in -153..-122, 19 frames`), and the cyan
+    /// progress bar (**UNVERIFIED** host suppression).
+    fn suppress_p1_init_bracket_subclips(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        module: HudBootupModule,
+    ) {
         self.bootup_subclip_scan_due = false;
         if let Ok(keys) = player.list_keys(self.movie, "p1.init") {
             self.avm_calls_total += 1;
@@ -6620,7 +7398,15 @@ impl Bl2HudDriver {
                         sub_keys.iter().any(|k| k.starts_with("instance"))
                     },
                 );
-                if is_p1_init_stray_bracket_clip(x, y, w, h, total_frames, has_nested_instance) {
+                if is_p1_init_stray_bracket_clip_for_module(
+                    module,
+                    x,
+                    y,
+                    w,
+                    h,
+                    total_frames,
+                    has_nested_instance,
+                ) {
                     let _ = self.goto_and_stop_frame(player, Some(&sub_path), 1);
                     let _ = self.set_bool(player, &format!("{sub_path}._visible"), false);
                 }
@@ -15398,5 +16184,609 @@ mod w2_killskill_badges_toasts_tests {
             driver.is_health_bootup_playing(),
             "reset_played_init_frames on hud_booted true->false must allow Health bootup replay"
         );
+    }
+
+    /// Builds a minimal synthetic SWF with real `MovieClip`s for `p1.minimapEcho.echo`, `p1.xpbar`,
+    /// `p1.xpbar.flash`, and `p1.init` (including `titleText.text`, `instance42` corner bracket,
+    /// `instance43` lower module icon box, and writable `_currentframe` mock) to test W7-2 fixes.
+    fn build_w7_2_synthetic_hud_swf() -> Vec<u8> {
+        const OP_END: u8 = 0x00;
+        const OP_POP: u8 = 0x17;
+        const OP_GET_VAR: u8 = 0x1C;
+        const OP_RETURN: u8 = 0x3E;
+        const OP_INIT_OBJECT: u8 = 0x43;
+        const OP_GET_MEMBER: u8 = 0x4E;
+        const OP_SET_MEMBER: u8 = 0x4F;
+        const OP_CALL_METHOD: u8 = 0x52;
+        const OP_PUSH: u8 = 0x96;
+        const OP_DEFINE_FUNCTION: u8 = 0x9B;
+
+        struct MiniAsm(Vec<u8>);
+        impl MiniAsm {
+            fn new() -> Self {
+                Self(Vec::new())
+            }
+            fn op(&mut self, c: u8) {
+                self.0.push(c);
+            }
+            fn push_str(&mut self, s: &str) {
+                let mut p = Vec::with_capacity(s.len() + 2);
+                p.push(0);
+                p.extend_from_slice(s.as_bytes());
+                p.push(0);
+                self.0.push(OP_PUSH);
+                self.0.extend_from_slice(&(p.len() as u16).to_le_bytes());
+                self.0.extend_from_slice(&p);
+            }
+            fn push_i32(&mut self, v: i32) {
+                let mut p = [0u8; 5];
+                p[0] = 7;
+                p[1..5].copy_from_slice(&v.to_le_bytes());
+                self.0.push(OP_PUSH);
+                self.0.extend_from_slice(&5u16.to_le_bytes());
+                self.0.extend_from_slice(&p);
+            }
+            fn push_bool(&mut self, b: bool) {
+                let p = [5u8, u8::from(b)];
+                self.0.push(OP_PUSH);
+                self.0.extend_from_slice(&2u16.to_le_bytes());
+                self.0.extend_from_slice(&p);
+            }
+            fn create_mc(&mut self, parent: &[&str], name: &str, depth: i32) {
+                self.push_i32(depth);
+                self.push_str(name);
+                self.push_i32(2);
+                self.push_str("_root");
+                self.op(OP_GET_VAR);
+                for seg in parent {
+                    self.push_str(seg);
+                    self.op(OP_GET_MEMBER);
+                }
+                self.push_str("createEmptyMovieClip");
+                self.op(OP_CALL_METHOD);
+                self.op(OP_POP);
+            }
+            fn init_obj(&mut self, parent: &[&str], name: &str) {
+                self.push_str("_root");
+                self.op(OP_GET_VAR);
+                for seg in parent {
+                    self.push_str(seg);
+                    self.op(OP_GET_MEMBER);
+                }
+                self.push_str(name);
+                self.push_i32(0);
+                self.op(OP_INIT_OBJECT);
+                self.op(OP_SET_MEMBER);
+            }
+            fn set_num(&mut self, path: &[&str], prop: &str, val: i32) {
+                self.push_str("_root");
+                self.op(OP_GET_VAR);
+                for seg in path {
+                    self.push_str(seg);
+                    self.op(OP_GET_MEMBER);
+                }
+                self.push_str(prop);
+                self.push_i32(val);
+                self.op(OP_SET_MEMBER);
+            }
+            fn set_bool(&mut self, path: &[&str], prop: &str, val: bool) {
+                self.push_str("_root");
+                self.op(OP_GET_VAR);
+                for seg in path {
+                    self.push_str(seg);
+                    self.op(OP_GET_MEMBER);
+                }
+                self.push_str(prop);
+                self.push_bool(val);
+                self.op(OP_SET_MEMBER);
+            }
+            fn define_fn(&mut self, params: &[&str], body: &[u8]) {
+                let mut p = Vec::new();
+                p.push(0);
+                p.extend_from_slice(&(params.len() as u16).to_le_bytes());
+                for name in params {
+                    p.extend_from_slice(name.as_bytes());
+                    p.push(0);
+                }
+                p.extend_from_slice(&(body.len() as u16).to_le_bytes());
+                self.0.push(OP_DEFINE_FUNCTION);
+                self.0.extend_from_slice(&(p.len() as u16).to_le_bytes());
+                self.0.extend_from_slice(&p);
+                self.0.extend_from_slice(body);
+            }
+            fn attach_recorder(&mut self, path: &[&str], method_name: &str, field_name: &str) {
+                let mut body = MiniAsm::new();
+                body.push_str("this");
+                body.op(OP_GET_VAR);
+                body.push_str(field_name);
+                body.push_str("arg");
+                body.op(OP_GET_VAR);
+                body.op(OP_SET_MEMBER);
+                body.op(OP_RETURN);
+
+                self.push_str("_root");
+                self.op(OP_GET_VAR);
+                for seg in path {
+                    self.push_str(seg);
+                    self.op(OP_GET_MEMBER);
+                }
+                self.push_str(method_name);
+                self.define_fn(&["arg"], &body.0);
+                self.op(OP_SET_MEMBER);
+            }
+        }
+
+        let mut a = MiniAsm::new();
+        a.create_mc(&[], "p1", 1);
+        for clip in ["health", "shield", "bullets", "levelClassMod", "triggeredSkills", "character", "grenades", "crosshairs"] {
+            a.init_obj(&["p1"], clip);
+        }
+
+        // `p1.xpbar` + `p1.xpbar.flash` with `gotoAndPlay` recorder.
+        a.init_obj(&["p1"], "xpbar");
+        a.attach_recorder(&["p1", "xpbar"], "gotoAndStop", "stopFrame");
+        a.init_obj(&["p1", "xpbar"], "flash");
+        a.attach_recorder(&["p1", "xpbar", "flash"], "gotoAndPlay", "playFrame");
+
+        // `p1.minimapEcho` + real `MovieClip` `echo` so `echo.createEmptyMovieClip("__ow_angel_holo", ...)` works.
+        a.create_mc(&["p1"], "minimapEcho", 10);
+        a.init_obj(&["p1", "minimapEcho"], "minimap");
+        a.create_mc(&["p1", "minimapEcho"], "echo", 20);
+        a.attach_recorder(&["p1", "minimapEcho", "echo"], "gotoAndPlay", "playFrame");
+        a.attach_recorder(&["p1", "minimapEcho", "echo"], "gotoAndStop", "stopFrame");
+        a.init_obj(&["p1", "minimapEcho", "echo"], "name");
+        a.set_num(&["p1", "minimapEcho", "echo", "name"], "_y", 112);
+        a.set_num(&["p1", "minimapEcho", "echo", "name"], "_height", 24);
+        a.init_obj(&["p1", "minimapEcho", "echo"], "avatar");
+        a.set_bool(&["p1", "minimapEcho", "echo", "avatar"], "_visible", true);
+        a.init_obj(&["p1", "minimapEcho", "echo", "avatar"], "avatars");
+        a.attach_recorder(
+            &["p1", "minimapEcho", "echo", "avatar", "avatars"],
+            "loadMovie",
+            "loadedUrl",
+        );
+        a.init_obj(&["p1", "minimapEcho", "echo"], "background");
+        a.attach_recorder(
+            &["p1", "minimapEcho", "echo", "background"],
+            "gotoAndStop",
+            "stopFrame",
+        );
+
+        // `p1.init` mock object with `titleText.text`, corner bracket `instance42`, and F78/F172-style
+        // lower module box `instance43` (nested `instance99`), plus writable `_currentframe`.
+        a.init_obj(&["p1"], "init");
+        a.attach_recorder(&["p1", "init"], "gotoAndPlay", "playFrame");
+        a.attach_recorder(&["p1", "init"], "gotoAndStop", "stopFrame");
+        a.set_num(&["p1", "init"], "_currentframe", 1);
+        a.init_obj(&["p1", "init"], "titleText");
+        a.init_obj(&["p1", "init", "titleText"], "text");
+
+        a.init_obj(&["p1", "init"], "instance42");
+        a.set_num(&["p1", "init", "instance42"], "_x", 530);
+        a.set_num(&["p1", "init", "instance42"], "_y", -22);
+        a.set_num(&["p1", "init", "instance42"], "_width", 6);
+        a.set_num(&["p1", "init", "instance42"], "_height", 6);
+        a.set_num(&["p1", "init", "instance42"], "_totalframes", 48);
+        a.set_bool(&["p1", "init", "instance42"], "_visible", true);
+        a.attach_recorder(&["p1", "init", "instance42"], "gotoAndStop", "stopFrame");
+
+        a.init_obj(&["p1", "init"], "instance43");
+        a.set_num(&["p1", "init", "instance43"], "_x", 430);
+        a.set_num(&["p1", "init", "instance43"], "_y", -48);
+        a.set_num(&["p1", "init", "instance43"], "_width", 206);
+        a.set_num(&["p1", "init", "instance43"], "_height", 49);
+        a.set_num(&["p1", "init", "instance43"], "_totalframes", 49);
+        a.set_bool(&["p1", "init", "instance43"], "_visible", true);
+        a.init_obj(&["p1", "init", "instance43"], "instance99");
+        a.attach_recorder(&["p1", "init", "instance43"], "gotoAndStop", "stopFrame");
+
+        a.op(OP_END);
+
+        let mut tags = Vec::new();
+        // SetBackgroundColor (tag 9)
+        tags.extend_from_slice(&((9u16 << 6) | 3).to_le_bytes());
+        tags.extend_from_slice(&[0u8, 0, 0]);
+        // DoAction (tag 12)
+        tags.extend_from_slice(&((12u16 << 6) | 0x3F).to_le_bytes());
+        tags.extend_from_slice(&(a.0.len() as u32).to_le_bytes());
+        tags.extend_from_slice(&a.0);
+        // ShowFrame (tag 1) + End (tag 0)
+        tags.extend_from_slice(&(1u16 << 6).to_le_bytes());
+        tags.extend_from_slice(&0u16.to_le_bytes());
+
+        let mut body = Vec::new();
+        body.push(0x00); // minimal 0-bit RECT
+        body.extend_from_slice(&((24u16) << 8).to_le_bytes()); // 24 fps
+        body.extend_from_slice(&1u16.to_le_bytes()); // 1 frame
+        body.extend_from_slice(&tags);
+
+        let total_len = (8 + body.len()) as u32;
+        let mut swf = Vec::with_capacity(total_len as usize);
+        swf.extend_from_slice(b"FWS");
+        swf.push(8);
+        swf.extend_from_slice(&total_len.to_le_bytes());
+        swf.extend_from_slice(&body);
+        swf
+    }
+
+    #[test]
+    fn w7_2_p1_init_health_bootup_preserves_module_graphics_guards_frame1_handles_f368_and_seeds_title() {
+        // Root Cause A pure classifier: Health preserves lower module icon boxes (Sprite 890/895)
+        // while still suppressing tiny square corner brackets (Sprite 891); single-module bootups
+        // suppress both.
+        assert!(is_p1_init_stray_bracket_clip_for_module(
+            HudBootupModule::Health,
+            529.55,
+            -21.9,
+            4.45,
+            4.45,
+            Some(48.0),
+            false,
+        ));
+        assert!(!is_p1_init_stray_bracket_clip_for_module(
+            HudBootupModule::Health,
+            429.05,
+            -48.85,
+            206.85,
+            49.1,
+            Some(49.0),
+            true,
+        ));
+        assert!(is_p1_init_stray_bracket_clip_for_module(
+            HudBootupModule::Weapon,
+            429.05,
+            -48.85,
+            206.85,
+            49.1,
+            Some(49.0),
+            true,
+        ));
+
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&ow_ui::movie::MovieDescriptor::new(
+                "UI_HUD/HUD_w7_2_bootup.swf",
+                build_w7_2_synthetic_hud_swf(),
+            ))
+            .unwrap();
+        let mut driver = Bl2HudDriver::new(handle);
+        driver.set_apply_3d_turn(false);
+
+        let mut state = Bl2HudState::default().with_hud_booted(false);
+        assert!(driver.tick(&mut player, &state, 1.0 / 24.0).unwrap());
+
+        // Start Health bootup:
+        // - Root Cause C: Frame 0 immediately seeds `p1.init.titleText.text.text = "BOOT SEQUENCE INITIATED"`.
+        // - Root Cause A: `instance42` (corner bracket) is hidden, `instance43` (F78/F172 box) stays visible!
+        state.hud_booted = true;
+        state.hud_bootup = Some(HudBootupHudState::for_module(HudBootupModule::Health, 1));
+        assert!(driver.sync_after_advance(&mut player, &state, 1.0 / 24.0).unwrap());
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.init.titleText.text.text")
+                .unwrap(),
+            AsValue::String("BOOT SEQUENCE INITIATED".to_string()),
+            "Root Cause C: Frame 0 must immediately show BOOT SEQUENCE INITIATED"
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.init.instance42._visible")
+                .unwrap(),
+            AsValue::Bool(false),
+            "Root Cause A: corner brackets must still be suppressed during Health bootup"
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.init.instance43._visible")
+                .unwrap(),
+            AsValue::Bool(true),
+            "Root Cause A: Health/XP module graphics (Sprite 890/895) must remain visible during Health bootup"
+        );
+
+        // Root Cause B (low-FPS frame-1 guard): `_currentframe` stays at 1.0 past 0.5 s -> MUST NOT abort!
+        assert!(driver.sync_after_advance(&mut player, &state, 0.8).unwrap());
+        assert!(
+            driver.is_health_bootup_playing(),
+            "Root Cause B: must not abort Health bootup when _currentframe has not stepped past 1 yet"
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.init._visible").unwrap(),
+            AsValue::Bool(true)
+        );
+
+        // Step past frame 1 (`_currentframe = 78`), latching `bootup_saw_frame_gt_1`, then hit F368 `"none "`:
+        player
+            .set_variable(handle, "p1.init._currentframe", AsValue::Number(78.0))
+            .unwrap();
+        assert!(driver.sync_after_advance(&mut player, &state, 0.1).unwrap());
+        assert!(driver.is_health_bootup_playing());
+
+        player
+            .set_variable(handle, "p1.init._currentframe", AsValue::Number(368.0))
+            .unwrap();
+        assert!(driver.sync_after_advance(&mut player, &state, 0.1).unwrap());
+        assert!(
+            !driver.is_health_bootup_playing(),
+            "Root Cause B: Health bootup must auto-dismiss cleanly at trailing F368"
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.init._visible").unwrap(),
+            AsValue::Bool(false)
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.init.stopFrame").unwrap(),
+            AsValue::String("none".to_string())
+        );
+
+        // Also verify latched `returned_to_none` on a fresh bootup (after reset): once frame >= 2
+        // is seen and then returns to 1.0, `p1.init` dismisses cleanly.
+        driver.reset_played_init_frames();
+        player
+            .set_variable(handle, "p1.init._currentframe", AsValue::Number(1.0))
+            .unwrap();
+        state.hud_bootup = Some(HudBootupHudState::for_module(HudBootupModule::Health, 2));
+        assert!(driver.sync_after_advance(&mut player, &state, 0.3).unwrap());
+        assert!(driver.is_health_bootup_playing());
+        player
+            .set_variable(handle, "p1.init._currentframe", AsValue::Number(12.0))
+            .unwrap();
+        assert!(driver.sync_after_advance(&mut player, &state, 0.1).unwrap());
+        assert!(driver.is_health_bootup_playing());
+        player
+            .set_variable(handle, "p1.init._currentframe", AsValue::Number(1.0))
+            .unwrap();
+        assert!(driver.sync_after_advance(&mut player, &state, 0.1).unwrap());
+        assert!(
+            !driver.is_health_bootup_playing(),
+            "latched returned_to_none must dismiss once frame >= 2 was seen and returns to 1"
+        );
+    }
+
+    #[test]
+    fn w7_2_angel_echo_hologram_draws_clear_of_nameplate_pulses_static_and_hides_immediately() {
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&ow_ui::movie::MovieDescriptor::new(
+                "UI_HUD/HUD_w7_2_angel.swf",
+                build_w7_2_synthetic_hud_swf(),
+            ))
+            .unwrap();
+        let mut driver = Bl2HudDriver::new(handle);
+        driver.set_apply_3d_turn(false);
+
+        let mut state = Bl2HudState::default();
+        assert!(driver.tick(&mut player, &state, 1.0 / 24.0).unwrap());
+
+        // Enter Angel ECHO call with `static_interference: false`:
+        // - `__ow_angel_holo` is created and visible inside the portrait window, clear of `echo.name` (`_y = 112`).
+        // - `avatar` is hidden so the blank generic green waveform does not bleed behind Angel.
+        // - Brief static interference pulses on entry (`"static"`), then clears back to frame `1`.
+        state.echo_caller = Some(EchoCallerHudState {
+            caller_name: "Angel".to_string(),
+            portrait_url: None,
+            static_interference: false,
+            active: true,
+        });
+        assert!(driver.sync_after_advance(&mut player, &state, 1.0 / 24.0).unwrap());
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.minimapEcho.echo.__ow_angel_holo._visible")
+                .unwrap(),
+            AsValue::Bool(true)
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.minimapEcho.echo.avatar._visible")
+                .unwrap(),
+            AsValue::Bool(false)
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.minimapEcho.echo.background.stopFrame")
+                .unwrap(),
+            AsValue::String("static".to_string()),
+            "Angel entry must briefly trigger ECHO static interference"
+        );
+        assert!(driver.is_angel_entry_static_active());
+        assert!(driver.has_active_transient_animation());
+
+        let holo_bounds = player
+            .get_bounds(handle, "p1.minimapEcho.echo.__ow_angel_holo")
+            .unwrap()
+            .expect("Angel hologram clip must have drawn vector bounds");
+        assert!(
+            holo_bounds.x_max > holo_bounds.x_min + 20.0
+                && holo_bounds.y_max > holo_bounds.y_min + 20.0,
+            "Angel hologram must draw visible geometry, got {holo_bounds:?}"
+        );
+        assert!(
+            holo_bounds.y_max <= 112.0,
+            "Angel hologram bottom ({:?}) must stay clear above echo.name (_y = 112.0)",
+            holo_bounds.y_max
+        );
+
+        // After brief entry static window elapses, background settles cleanly back to frame 1.
+        assert!(driver.sync_after_advance(&mut player, &state, 0.40).unwrap());
+        assert!(!driver.is_angel_entry_static_active());
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.minimapEcho.echo.background.stopFrame")
+                .unwrap(),
+            AsValue::Number(1.0)
+        );
+
+        // Switching to another caller immediately hides `__ow_angel_holo` and restores `avatar`.
+        state.echo_caller = Some(EchoCallerHudState {
+            caller_name: "Claptrap".to_string(),
+            portrait_url: None,
+            static_interference: false,
+            active: true,
+        });
+        assert!(driver.sync_after_advance(&mut player, &state, 1.0 / 24.0).unwrap());
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.minimapEcho.echo.__ow_angel_holo._visible")
+                .unwrap(),
+            AsValue::Bool(false)
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.minimapEcho.echo.avatar._visible")
+                .unwrap(),
+            AsValue::Bool(true)
+        );
+
+        // Re-enter Angel (case-insensitive) and close ECHO -> `__ow_angel_holo` hides immediately!
+        state.echo_caller = Some(EchoCallerHudState {
+            caller_name: "ANGEL".to_string(),
+            portrait_url: None,
+            static_interference: false,
+            active: true,
+        });
+        assert!(driver.sync_after_advance(&mut player, &state, 1.0 / 24.0).unwrap());
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.minimapEcho.echo.__ow_angel_holo._visible")
+                .unwrap(),
+            AsValue::Bool(true)
+        );
+        state.echo_caller = Some(EchoCallerHudState {
+            caller_name: "ANGEL".to_string(),
+            portrait_url: None,
+            static_interference: false,
+            active: false,
+        });
+        assert!(driver.sync_after_advance(&mut player, &state, 1.0 / 24.0).unwrap());
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.minimapEcho.echo.__ow_angel_holo._visible")
+                .unwrap(),
+            AsValue::Bool(false)
+        );
+    }
+
+    #[test]
+    fn w7_2_native_xp_popups_render_willow_compact_above_xpbar_and_xp_gain_flashes_xpbar() {
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&ow_ui::movie::MovieDescriptor::new(
+                "UI_HUD/HUD_w7_2_xp.swf",
+                build_w7_2_synthetic_hud_swf(),
+            ))
+            .unwrap();
+        let mut driver = Bl2HudDriver::new(handle);
+        driver.set_apply_3d_turn(false);
+
+        let mut state = Bl2HudState::default();
+        state.xp_fraction = 0.25;
+        assert!(state.xp_popups.is_empty());
+        assert!(driver.tick(&mut player, &state, 1.0 / 30.0).unwrap());
+        assert_eq!(
+            player.get_variable(handle, "__ow_xp_popups._visible").unwrap(),
+            AsValue::Undefined,
+            "idle HUD with no XP popups must not allocate __ow_xp_popups"
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.xpbar.flash.playFrame").unwrap(),
+            AsValue::Undefined,
+            "initial XP baseline must not flash p1.xpbar.flash"
+        );
+
+        // Increase XP and push popups (including invalid + >4 entries to test cap & sanitization).
+        state.xp_fraction = 0.42;
+        state.xp_popups = vec![
+            (0, 0.1),          // invalid amount
+            (150, 0.0),        // slot 0: newest, y = 636, alpha = 100
+            (80, 0.5),         // slot 1: older, stacked cleanly above
+            (40, f32::NAN),    // invalid age
+            (25, 0.85),        // slot 2: fading
+            (15, 0.90),        // slot 3: 4th valid slot
+            (999, 0.2),        // capped out beyond HUD_MAX_XP_POPUPS (4)
+        ];
+        assert!(driver.sync_after_advance(&mut player, &state, 1.0 / 30.0).unwrap());
+
+        // XP increase triggered `p1.xpbar.flash.gotoAndPlay("go")` + transient animation guard.
+        assert_eq!(
+            player.get_variable(handle, "p1.xpbar.flash.playFrame").unwrap(),
+            AsValue::String("go".to_string())
+        );
+        assert!(driver.has_active_transient_animation());
+
+        // Verify `_root.__ow_xp_popups` native `$WillowCompact` TextFields with ZERO background box.
+        assert_eq!(
+            player.get_variable(handle, "__ow_xp_popups._visible").unwrap(),
+            AsValue::Bool(true)
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "__ow_xp_popups.slot0.fg.background")
+                .unwrap(),
+            AsValue::Bool(false)
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "__ow_xp_popups.slot0.fg.border")
+                .unwrap(),
+            AsValue::Bool(false)
+        );
+        let fg_html = match player
+            .get_variable(handle, "__ow_xp_popups.slot0.fg.htmlText")
+            .unwrap()
+        {
+            AsValue::String(s) => s,
+            other => panic!("expected fg.htmlText String, got {other:?}"),
+        };
+        assert!(fg_html.contains("$WillowCompact"), "got {fg_html}");
+        assert!(fg_html.contains("#66ECFF"), "got {fg_html}");
+        assert!(fg_html.contains("+150"), "got {fg_html}");
+        assert!(fg_html.contains("XP"), "got {fg_html}");
+        let shadow_html = match player
+            .get_variable(handle, "__ow_xp_popups.slot0.shadow.htmlText")
+            .unwrap()
+        {
+            AsValue::String(s) => s,
+            other => panic!("expected shadow.htmlText String, got {other:?}"),
+        };
+        assert!(shadow_html.contains("#000000"), "got {shadow_html}");
+        assert!(shadow_html.contains("+150 XP"), "got {shadow_html}");
+
+        // Exact rise & fade positions (`y = 636 -> 596`, alpha fades after 0.65).
+        let y0 = match player.get_variable(handle, "__ow_xp_popups.slot0._y").unwrap() {
+            AsValue::Number(v) => v,
+            other => panic!("expected Number for slot0._y, got {other:?}"),
+        };
+        assert!((y0 - 636.0).abs() < 0.2, "age=0 must start at y=636, got {y0:?}");
+        let a2 = match player.get_variable(handle, "__ow_xp_popups.slot2._alpha").unwrap() {
+            AsValue::Number(v) => v,
+            other => panic!("expected Number for slot2._alpha, got {other:?}"),
+        };
+        assert!(a2 > 0.0 && a2 < 80.0, "age=0.85 must fade smoothly, got {a2:?}");
+
+        // Unchanged popup frame diff-skips (0 extra AVM1 calls).
+        let calls_before = driver.avm_calls_total();
+        assert!(driver.sync_after_advance(&mut player, &state, 0.0).unwrap());
+        assert_eq!(driver.avm_calls_total(), calls_before);
+
+        // Single popup aging to 0.99 nears y=596.4 and low alpha.
+        state.xp_popups = vec![(150, 0.99)];
+        assert!(driver.sync_after_advance(&mut player, &state, 1.0 / 30.0).unwrap());
+        let y_end = match player.get_variable(handle, "__ow_xp_popups.slot0._y").unwrap() {
+            AsValue::Number(v) => v,
+            other => panic!("expected Number for slot0._y, got {other:?}"),
+        };
+        assert!((y_end - 596.4).abs() < 0.5, "age=0.99 must rise near y=596, got {y_end:?}");
+        assert_eq!(
+            player.get_variable(handle, "__ow_xp_popups.slot1._visible").unwrap(),
+            AsValue::Bool(false)
+        );
+
+        // Clearing popups hides `_root.__ow_xp_popups` cleanly.
+        state.xp_popups.clear();
+        assert!(driver.sync_after_advance(&mut player, &state, 0.6).unwrap());
+        assert_eq!(
+            player.get_variable(handle, "__ow_xp_popups._visible").unwrap(),
+            AsValue::Bool(false)
+        );
+        assert!(!driver.has_active_transient_animation());
     }
 }

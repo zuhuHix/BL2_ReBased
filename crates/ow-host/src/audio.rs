@@ -16,11 +16,14 @@
 //! thread and are cached per [`WwiseSourceRef`]. The `cpal` output callback only locks the [`AudioMixer`] mutex and
 //! mixes pre-decoded stereo `f32` buffers.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::io::Cursor;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, StreamConfig};
@@ -55,6 +58,20 @@ pub const MAX_CACHED_VO_CLIPS: usize = 64;
 
 /// Maximum decoded VO/ECHO PCM memory (bytes) retained in [`AudioEngine`]'s dialogue clip cache (32 MiB).
 pub const MAX_CACHED_VO_BYTES: usize = 32 * 1024 * 1024;
+
+/// Bounded request queue capacity for [`AudioEngine`]'s background decode worker (**UNVERIFIED** host tuning).
+pub const ASYNC_DECODE_QUEUE_CAPACITY: usize = 256;
+
+/// Maximum staleness window (seconds) for deferred async one-shot playback requests before they are dropped
+/// (**UNVERIFIED** host tuning).
+pub const ASYNC_PLAYBACK_STALENESS_SEC: f64 = 0.5;
+
+/// Maximum number of deferred one-shot playback requests waiting for async decode (**UNVERIFIED** host tuning).
+const MAX_PENDING_ONESHOTS: usize = 64;
+
+/// Maximum number of permanently failed decode keys remembered to avoid repeated failed disk reads
+/// (**UNVERIFIED** host tuning).
+const MAX_FAILED_DECODE_KEYS: usize = 512;
 
 /// Music/ambient ducking gain applied while a voice-over or ECHO line is active (**UNVERIFIED** host tuning).
 pub const DIALOG_DUCK_GAIN: f32 = 0.55;
@@ -756,6 +773,36 @@ impl DialogQueueState {
         self.pending.clear();
     }
 
+    /// Attaches an asynchronously decoded PCM clip to the active or queued dialogue line matching `line_id`.
+    ///
+    /// When `line_id` is currently active, refines `total_duration_sec` and `remaining_sec` from the fallback
+    /// estimate to the decoded clip's real duration (never zero-durationing an in-progress line) and returns `true`
+    /// so the caller can push the clip onto [`VoiceOverBus`]. When `line_id` is still queued in `pending`, stores
+    /// the clip for immediate playback on promotion and returns `false`.
+    pub fn attach_decoded_clip(&mut self, line_id: u64, clip: Arc<PcmClip>) -> bool {
+        if clip.frame_count() == 0 || clip.sample_rate == 0 {
+            return false;
+        }
+        if let Some(active) = self.active.as_mut()
+            && active.line_id == line_id
+        {
+            let actual_dur = (clip.duration_seconds() as f32).max(MIN_DIALOG_DURATION_SEC);
+            let refined_total = actual_dur.max(active.elapsed_sec + MIN_DIALOG_DURATION_SEC);
+            active.total_duration_sec = refined_total;
+            active.remaining_sec = (refined_total - active.elapsed_sec).max(0.0);
+            active.has_audio = true;
+            self.active_clip = Some(clip);
+            return true;
+        }
+        for entry in &mut self.pending {
+            if entry.request.line_id == line_id {
+                entry.clip = Some(clip);
+                return false;
+            }
+        }
+        false
+    }
+
     fn activate(&mut self, request: DialogLineRequest, clip: Option<Arc<PcmClip>>) {
         let (total_duration_sec, has_audio) = match clip.as_ref() {
             Some(c) if c.frame_count() > 0 && c.sample_rate > 0 => {
@@ -1252,6 +1299,286 @@ pub fn compute_spatial_gain_pan(
     (gain, pan)
 }
 
+/// Returns `true` if `event_name` is a 2D non-spatial cinematic Wwise event (`Ak_Play_Cin_*` / `Play_Cin_*`,
+/// case-insensitive), such as `Ak_Play_Cin_Claptrap_Eye_Stolen` or boss intro titlecard stings.
+///
+/// Cinematic events play at full 2D volume without 3D distance attenuation even when a matinee camera moves
+/// far from the emitter actor (**UNVERIFIED** host routing heuristic).
+pub fn is_cinematic_2d_event_name(event_name: &str) -> bool {
+    let lower = event_name.trim().to_ascii_lowercase();
+    lower.starts_with("ak_play_cin_") || lower.starts_with("play_cin_")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum DecodeKey {
+    Clip(WwiseSourceRef),
+    DialogLine(u64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DialogCacheTarget {
+    VoSource(u32, bool),
+    Clip(WwiseSourceRef),
+}
+
+enum DecodeJob {
+    Clip(WwiseSourceRef),
+    DialogLine {
+        line_id: u64,
+        wem_source_id: Option<u32>,
+        event_name: Option<String>,
+        speaker: String,
+        is_echo: bool,
+        pick_counter: u64,
+    },
+}
+
+pub(crate) struct AsyncDecodeResult {
+    key: DecodeKey,
+    clip: Option<Arc<PcmClip>>,
+    dialog_cache: Option<DialogCacheTarget>,
+    from_prewarm: bool,
+}
+
+impl AsyncDecodeResult {
+    pub(crate) fn prewarm_clip(src: WwiseSourceRef, clip: Option<Arc<PcmClip>>) -> Self {
+        Self {
+            key: DecodeKey::Clip(src),
+            clip,
+            dialog_cache: None,
+            from_prewarm: true,
+        }
+    }
+}
+
+struct PendingOneshotPlayback {
+    sources: Vec<WwiseSourceRef>,
+    gain: f32,
+    pan: f32,
+    enqueued_at: Instant,
+}
+
+struct PendingLoopPlayback {
+    src: WwiseSourceRef,
+    gain: f32,
+    pan: f32,
+}
+
+struct AsyncDecodeWorker {
+    req_tx: Option<mpsc::SyncSender<DecodeJob>>,
+    shutdown: Arc<AtomicBool>,
+    join_handle: Option<thread::JoinHandle<()>>,
+}
+
+impl AsyncDecodeWorker {
+    fn spawn(
+        store: Option<Arc<WwiseAudioStore>>,
+        vo_catalog: Arc<WwiseVoCatalog>,
+        output_sample_rate: u32,
+        res_tx: mpsc::Sender<AsyncDecodeResult>,
+    ) -> Option<Self> {
+        let (req_tx, req_rx) = mpsc::sync_channel::<DecodeJob>(ASYNC_DECODE_QUEUE_CAPACITY);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_worker = Arc::clone(&shutdown);
+        let handle = thread::Builder::new()
+            .name("ow-audio-decode".to_string())
+            .spawn(move || {
+                while let Ok(job) = req_rx.recv() {
+                    if shutdown_worker.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let result = match job {
+                        DecodeJob::Clip(src) => {
+                            let clip = decode_clip_from_sources(
+                                store.as_deref(),
+                                &vo_catalog,
+                                src,
+                                output_sample_rate,
+                                false,
+                            );
+                            AsyncDecodeResult {
+                                key: DecodeKey::Clip(src),
+                                clip,
+                                dialog_cache: None,
+                                from_prewarm: false,
+                            }
+                        }
+                        DecodeJob::DialogLine {
+                            line_id,
+                            wem_source_id,
+                            event_name,
+                            speaker,
+                            is_echo,
+                            pick_counter,
+                        } => {
+                            let (clip, dialog_cache) = decode_dialog_from_sources(
+                                store.as_deref(),
+                                &vo_catalog,
+                                wem_source_id,
+                                event_name.as_deref(),
+                                &speaker,
+                                is_echo,
+                                pick_counter,
+                                output_sample_rate,
+                            );
+                            AsyncDecodeResult {
+                                key: DecodeKey::DialogLine(line_id),
+                                clip,
+                                dialog_cache,
+                                from_prewarm: false,
+                            }
+                        }
+                    };
+                    if res_tx.send(result).is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self {
+            req_tx: Some(req_tx),
+            shutdown,
+            join_handle: Some(handle),
+        })
+    }
+}
+
+impl Drop for AsyncDecodeWorker {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        self.req_tx.take();
+        if let Some(handle) = self.join_handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+pub(crate) fn decode_clip_from_sources(
+    store: Option<&WwiseAudioStore>,
+    vo_catalog: &WwiseVoCatalog,
+    src: WwiseSourceRef,
+    output_sample_rate: u32,
+    apply_echo: bool,
+) -> Option<Arc<PcmClip>> {
+    let wem = store
+        .and_then(|s| s.read_wem(&src).ok())
+        .or_else(|| vo_catalog.read_wem_source(&src).ok())?;
+    let decoded = decode_wem_to_pcm(&wem).ok()?;
+    let stereo = decoded.to_stereo_at_rate(output_sample_rate);
+    let ready = if apply_echo {
+        apply_echo_radio_filter(&stereo)
+    } else {
+        stereo
+    };
+    Some(Arc::new(ready))
+}
+
+fn decode_vo_from_sources(
+    store: Option<&WwiseAudioStore>,
+    vo_catalog: &WwiseVoCatalog,
+    source_id: u32,
+    output_sample_rate: u32,
+    is_echo: bool,
+) -> Option<Arc<PcmClip>> {
+    let wem = vo_catalog
+        .read_vo_wem_by_source_id(source_id)
+        .ok()
+        .or_else(|| {
+            store.and_then(|s| {
+                s.read_wem(&WwiseSourceRef { bank_id: 0, source_id, in_bank: false })
+                    .ok()
+            })
+        })?;
+    let decoded = decode_wem_to_pcm(&wem).ok()?;
+    let stereo = decoded.to_stereo_at_rate(output_sample_rate);
+    let ready = if is_echo {
+        apply_echo_radio_filter(&stereo)
+    } else {
+        stereo
+    };
+    Some(Arc::new(ready))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_dialog_from_sources(
+    store: Option<&WwiseAudioStore>,
+    vo_catalog: &WwiseVoCatalog,
+    wem_source_id: Option<u32>,
+    event_name: Option<&str>,
+    speaker: &str,
+    is_echo: bool,
+    pick_counter: u64,
+    output_sample_rate: u32,
+) -> (Option<Arc<PcmClip>>, Option<DialogCacheTarget>) {
+    if let Some(source_id) = wem_source_id
+        && let Some(clip) = decode_vo_from_sources(store, vo_catalog, source_id, output_sample_rate, is_echo)
+    {
+        return (Some(clip), Some(DialogCacheTarget::VoSource(source_id, is_echo)));
+    }
+    if let Some(ev) = event_name
+        && !ev.is_empty()
+    {
+        if let Some(res) = decode_first_event_source(store, vo_catalog, ev, is_echo, pick_counter, output_sample_rate) {
+            return res;
+        }
+    }
+    let candidates = speaker_vo_event_candidates(speaker);
+    if !candidates.is_empty() {
+        let start = (pick_counter as usize) % candidates.len();
+        for offset in 0..candidates.len() {
+            let candidate = candidates[(start + offset) % candidates.len()];
+            if let Some(res) =
+                decode_first_event_source(store, vo_catalog, candidate, is_echo, pick_counter, output_sample_rate)
+            {
+                return res;
+            }
+        }
+    }
+    (None, None)
+}
+
+fn decode_first_event_source(
+    store: Option<&WwiseAudioStore>,
+    vo_catalog: &WwiseVoCatalog,
+    event_name: &str,
+    is_echo: bool,
+    pick_counter: u64,
+    output_sample_rate: u32,
+) -> Option<(Option<Arc<PcmClip>>, Option<DialogCacheTarget>)> {
+    let mut sources: Vec<WwiseSourceRef> = Vec::new();
+    if let Some(s) = store {
+        for layer in s.resolve_event_action_layers_with_switches(event_name, &[SWITCH_FIRST_PERSON]) {
+            if !layer.is_empty() {
+                let start = (pick_counter as usize) % layer.len();
+                for offset in 0..layer.len() {
+                    sources.push(layer[(start + offset) % layer.len()]);
+                }
+                break;
+            }
+        }
+    }
+    if sources.is_empty() && !vo_catalog.is_empty() {
+        let vo_sources = vo_catalog.resolve_event_sources(event_name);
+        if !vo_sources.is_empty() {
+            let start = (pick_counter as usize) % vo_sources.len();
+            for offset in 0..vo_sources.len() {
+                sources.push(vo_sources[(start + offset) % vo_sources.len()]);
+            }
+        }
+    }
+    for src in sources {
+        if let Some(clip) = decode_clip_from_sources(store, vo_catalog, src, output_sample_rate, is_echo) {
+            let target = if is_echo {
+                DialogCacheTarget::VoSource(src.source_id, true)
+            } else {
+                DialogCacheTarget::Clip(src)
+            };
+            return Some((Some(clip), Some(target)));
+        }
+    }
+    None
+}
+
 /// Real-time host audio engine combining [`WwiseAudioStore`], decoded [`PcmClip`] cache, [`AudioMixer`], and an
 /// optional `cpal` output stream.
 ///
@@ -1260,8 +1587,8 @@ pub fn compute_spatial_gain_pan(
 pub struct AudioEngine {
     _stream: Option<cpal::Stream>,
     mixer: Arc<Mutex<AudioMixer>>,
-    store: Option<WwiseAudioStore>,
-    vo_catalog: WwiseVoCatalog,
+    store: Option<Arc<WwiseAudioStore>>,
+    vo_catalog: Arc<WwiseVoCatalog>,
     clip_cache: BTreeMap<WwiseSourceRef, Arc<PcmClip>>,
     clip_cache_order: VecDeque<WwiseSourceRef>,
     clip_cache_bytes: usize,
@@ -1275,6 +1602,16 @@ pub struct AudioEngine {
     pick_counter: u64,
     output_sample_rate: u32,
     has_output_device: bool,
+    async_decode_enabled: bool,
+    async_res_tx: mpsc::Sender<AsyncDecodeResult>,
+    async_res_rx: mpsc::Receiver<AsyncDecodeResult>,
+    decode_worker: Option<AsyncDecodeWorker>,
+    in_flight_decodes: BTreeSet<DecodeKey>,
+    failed_decode_clips: BTreeSet<WwiseSourceRef>,
+    pending_oneshots: VecDeque<PendingOneshotPlayback>,
+    pending_loops: BTreeMap<String, PendingLoopPlayback>,
+    pending_dialog_lines: BTreeSet<u64>,
+    async_prewarmed_clips: usize,
 }
 
 impl AudioEngine {
@@ -1283,8 +1620,9 @@ impl AudioEngine {
     pub fn new_optional(cooked_dir: impl AsRef<Path>) -> Self {
         let (stream, mixer, output_sample_rate) = open_optional_output_stream();
         let has_output_device = stream.is_some();
-        let store = WwiseAudioStore::open(cooked_dir.as_ref()).ok();
-        let vo_catalog = WwiseVoCatalog::discover(cooked_dir.as_ref(), None);
+        let store = WwiseAudioStore::open(cooked_dir.as_ref()).ok().map(Arc::new);
+        let vo_catalog = Arc::new(WwiseVoCatalog::discover(cooked_dir.as_ref(), None));
+        let (async_res_tx, async_res_rx) = mpsc::channel();
         Self {
             _stream: stream,
             mixer,
@@ -1303,16 +1641,29 @@ impl AudioEngine {
             pick_counter: 0,
             output_sample_rate,
             has_output_device,
+            async_decode_enabled: false,
+            async_res_tx,
+            async_res_rx,
+            decode_worker: None,
+            in_flight_decodes: BTreeSet::new(),
+            failed_decode_clips: BTreeSet::new(),
+            pending_oneshots: VecDeque::new(),
+            pending_loops: BTreeMap::new(),
+            pending_dialog_lines: BTreeSet::new(),
+            async_prewarmed_clips: 0,
         }
     }
 
     /// Creates a headless audio engine (never touches hardware audio devices) at `sample_rate` Hz.
     pub fn new_headless(cooked_dir: Option<&Path>, sample_rate: u32) -> Self {
         let rate = sample_rate.max(1);
-        let store = cooked_dir.and_then(|dir| WwiseAudioStore::open(dir).ok());
-        let vo_catalog = cooked_dir
-            .map(|dir| WwiseVoCatalog::discover(dir, None))
-            .unwrap_or_else(|| WwiseVoCatalog::empty(None));
+        let store = cooked_dir.and_then(|dir| WwiseAudioStore::open(dir).ok()).map(Arc::new);
+        let vo_catalog = Arc::new(
+            cooked_dir
+                .map(|dir| WwiseVoCatalog::discover(dir, None))
+                .unwrap_or_else(|| WwiseVoCatalog::empty(None)),
+        );
+        let (async_res_tx, async_res_rx) = mpsc::channel();
         Self {
             _stream: None,
             mixer: Arc::new(Mutex::new(AudioMixer::new(rate))),
@@ -1331,6 +1682,259 @@ impl AudioEngine {
             pick_counter: 0,
             output_sample_rate: rate,
             has_output_device: false,
+            async_decode_enabled: false,
+            async_res_tx,
+            async_res_rx,
+            decode_worker: None,
+            in_flight_decodes: BTreeSet::new(),
+            failed_decode_clips: BTreeSet::new(),
+            pending_oneshots: VecDeque::new(),
+            pending_loops: BTreeMap::new(),
+            pending_dialog_lines: BTreeSet::new(),
+            async_prewarmed_clips: 0,
+        }
+    }
+
+    /// Builder toggle enabling or disabling non-blocking background `.wem` decoding on cache misses.
+    ///
+    /// Default is `false` so headless unit tests remain 100% deterministic; live [`cues::PlayAudioBridge::new`]
+    /// enables async decode (`true`) so `.pck` I/O and Vorbis decoding never stall the main render thread.
+    pub fn with_async_decode(mut self, enabled: bool) -> Self {
+        self.set_async_decode(enabled);
+        self
+    }
+
+    /// Enables or disables non-blocking background `.wem` decoding on cache misses.
+    pub fn set_async_decode(&mut self, enabled: bool) {
+        self.async_decode_enabled = enabled;
+        if enabled {
+            self.ensure_decode_worker();
+        } else {
+            self.decode_worker = None;
+            self.in_flight_decodes.clear();
+            self.pending_oneshots.clear();
+            self.pending_loops.clear();
+            self.pending_dialog_lines.clear();
+        }
+    }
+
+    /// Returns `true` when non-blocking background decoding is enabled for cache misses.
+    pub fn is_async_decode_enabled(&self) -> bool {
+        self.async_decode_enabled
+    }
+
+    /// Number of currently in-flight background decode requests.
+    pub fn pending_async_decode_count(&self) -> usize {
+        self.in_flight_decodes.len()
+    }
+
+    /// Number of one-shot playback requests currently waiting for an in-flight async decode.
+    pub fn pending_oneshot_count(&self) -> usize {
+        self.pending_oneshots.len()
+    }
+
+    /// Returns `true` if any active or queued dialogue line is waiting for an in-flight async VO decode.
+    pub fn has_pending_dialog_audio(&self) -> bool {
+        !self.pending_dialog_lines.is_empty()
+    }
+
+    /// Number of decoded clips populated into the cache by background prewarm threads.
+    pub fn async_prewarmed_clip_count(&self) -> usize {
+        self.async_prewarmed_clips
+    }
+
+    pub(crate) fn store_arc(&self) -> Option<Arc<WwiseAudioStore>> {
+        self.store.as_ref().map(Arc::clone)
+    }
+
+    pub(crate) fn vo_catalog_arc(&self) -> Arc<WwiseVoCatalog> {
+        Arc::clone(&self.vo_catalog)
+    }
+
+    pub(crate) fn async_result_sender(&self) -> mpsc::Sender<AsyncDecodeResult> {
+        self.async_res_tx.clone()
+    }
+
+    fn ensure_decode_worker(&mut self) {
+        if !self.async_decode_enabled || self.decode_worker.is_some() {
+            return;
+        }
+        if self.store.is_none() && self.vo_catalog.is_empty() {
+            return;
+        }
+        self.decode_worker = AsyncDecodeWorker::spawn(
+            self.store.as_ref().map(Arc::clone),
+            Arc::clone(&self.vo_catalog),
+            self.output_sample_rate,
+            self.async_res_tx.clone(),
+        );
+    }
+
+    fn submit_decode_job(&mut self, key: DecodeKey, job: DecodeJob) -> bool {
+        if self.in_flight_decodes.contains(&key) {
+            return true;
+        }
+        self.ensure_decode_worker();
+        let Some(tx) = self.decode_worker.as_ref().and_then(|w| w.req_tx.as_ref()) else {
+            return false;
+        };
+        match tx.try_send(job) {
+            Ok(()) => {
+                self.in_flight_decodes.insert(key);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Non-blocking drain of completed background decodes into the clip caches, immediately triggering any pending
+    /// one-shot, looping, or dialogue playback requests whose clips just arrived.
+    ///
+    /// Returns the number of newly decoded clips received during this poll.
+    pub fn poll_async_decodes(&mut self) -> usize {
+        let mut received = 0usize;
+        while let Ok(res) = self.async_res_rx.try_recv() {
+            if self.apply_async_decode_result(res) {
+                received += 1;
+            }
+        }
+        // If the background decode worker exited/panicked unexpectedly while jobs were in flight,
+        // release latched in-flight & pending-dialog keys so playback/NPC barks never wedge.
+        if self.decode_worker.as_ref().is_some_and(|w| {
+            w.join_handle
+                .as_ref()
+                .is_some_and(thread::JoinHandle::is_finished)
+        }) {
+            self.decode_worker = None;
+            self.in_flight_decodes.clear();
+            self.pending_dialog_lines.clear();
+            if self.async_decode_enabled {
+                self.ensure_decode_worker();
+            }
+        }
+        self.dispatch_ready_pending_playbacks();
+        received
+    }
+
+    /// Waits boundedly until all currently in-flight live async decode jobs complete and drains them into caches
+    /// and playback queues. Intended for deterministic unit tests and clean synchronization.
+    pub fn drain_async_decodes(&mut self) -> usize {
+        let mut total = self.poll_async_decodes();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !self.in_flight_decodes.is_empty() {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let rem = deadline.saturating_duration_since(now);
+            match self.async_res_rx.recv_timeout(rem) {
+                Ok(res) => {
+                    if self.apply_async_decode_result(res) {
+                        total += 1;
+                    }
+                    total += self.poll_async_decodes();
+                }
+                Err(_) => break,
+            }
+        }
+        self.dispatch_ready_pending_playbacks();
+        total
+    }
+
+    fn apply_async_decode_result(&mut self, res: AsyncDecodeResult) -> bool {
+        self.in_flight_decodes.remove(&res.key);
+        match res.key {
+            DecodeKey::Clip(src) => match res.clip {
+                Some(clip) => {
+                    let newly_inserted = self.insert_clip_cache(src, clip);
+                    if res.from_prewarm && newly_inserted {
+                        self.async_prewarmed_clips = self.async_prewarmed_clips.saturating_add(1);
+                    }
+                    true
+                }
+                None => {
+                    if !res.from_prewarm && self.failed_decode_clips.len() < MAX_FAILED_DECODE_KEYS {
+                        self.failed_decode_clips.insert(src);
+                    }
+                    false
+                }
+            },
+            DecodeKey::DialogLine(line_id) => {
+                self.pending_dialog_lines.remove(&line_id);
+                let Some(clip) = res.clip else {
+                    return false;
+                };
+                if let Some(target) = res.dialog_cache {
+                    match target {
+                        DialogCacheTarget::VoSource(source_id, is_echo) => {
+                            let _ = self.insert_vo_clip_cache((source_id, is_echo), Arc::clone(&clip));
+                        }
+                        DialogCacheTarget::Clip(src) => {
+                            let _ = self.insert_clip_cache(src, Arc::clone(&clip));
+                        }
+                    }
+                }
+                if self.dialog_queue.attach_decoded_clip(line_id, clip) {
+                    self.sync_active_dialog_to_mixer();
+                }
+                true
+            }
+        }
+    }
+
+    fn dispatch_ready_pending_playbacks(&mut self) {
+        if !self.pending_oneshots.is_empty() {
+            let now = Instant::now();
+            let mut still_pending = VecDeque::with_capacity(self.pending_oneshots.len());
+            while let Some(req) = self.pending_oneshots.pop_front() {
+                let age_sec = now.saturating_duration_since(req.enqueued_at).as_secs_f64();
+                if age_sec > ASYNC_PLAYBACK_STALENESS_SEC {
+                    continue;
+                }
+                let waiting = req.sources.iter().any(|src| {
+                    !self.clip_cache.contains_key(src)
+                        && self.in_flight_decodes.contains(&DecodeKey::Clip(*src))
+                });
+                if waiting {
+                    still_pending.push_back(req);
+                    continue;
+                }
+                let clips: Vec<Arc<PcmClip>> = req
+                    .sources
+                    .iter()
+                    .filter_map(|src| self.clip_cache.get(src).map(Arc::clone))
+                    .collect();
+                if !clips.is_empty() {
+                    let layer_gain = if clips.len() > 1 {
+                        req.gain / (sqrt_f64(clips.len() as f64) as f32)
+                    } else {
+                        req.gain
+                    };
+                    if let Ok(mut mixer) = self.mixer.lock() {
+                        for clip in clips {
+                            mixer.push_oneshot(clip, layer_gain, req.pan);
+                        }
+                    }
+                }
+            }
+            self.pending_oneshots = still_pending;
+        }
+
+        if !self.pending_loops.is_empty() {
+            let mut resolved_tags = Vec::new();
+            for (tag, req) in &self.pending_loops {
+                if let Some(clip) = self.clip_cache.get(&req.src) {
+                    if let Ok(mut mixer) = self.mixer.lock() {
+                        mixer.set_loop(tag, Arc::clone(clip), req.gain, req.pan);
+                    }
+                    resolved_tags.push(tag.clone());
+                } else if !self.in_flight_decodes.contains(&DecodeKey::Clip(req.src)) {
+                    resolved_tags.push(tag.clone());
+                }
+            }
+            for tag in resolved_tags {
+                self.pending_loops.remove(&tag);
+            }
         }
     }
 
@@ -1342,10 +1946,19 @@ impl AudioEngine {
     /// Replaces the engine's [`WwiseVoCatalog`] (e.g. discovered for an alternate install root or language) and
     /// clears cached VO clips so subsequent lines resolve against the new catalog.
     pub fn set_vo_catalog(&mut self, catalog: WwiseVoCatalog) {
-        self.vo_catalog = catalog;
+        self.decode_worker = None;
+        // Drain any stale completions emitted by the retiring worker right before exit so they
+        // never re-populate the newly cleared `vo_clip_cache` on the next `poll_async_decodes`.
+        while self.async_res_rx.try_recv().is_ok() {}
+        self.in_flight_decodes.clear();
+        self.pending_dialog_lines.clear();
+        self.vo_catalog = Arc::new(catalog);
         self.vo_clip_cache.clear();
         self.vo_clip_cache_order.clear();
         self.vo_clip_cache_bytes = 0;
+        if self.async_decode_enabled {
+            self.ensure_decode_worker();
+        }
     }
 
     /// Sets the playback gain applied to voice-over / ECHO lines on [`VoiceOverBus`] (`0.0..=4.0`).
@@ -1375,7 +1988,59 @@ impl AudioEngine {
     /// Enqueues a voice-over or ECHO dialogue request, decoding real `.wem` audio (when available) off the audio
     /// callback thread, applying [`apply_echo_radio_filter`] when `request.is_echo` is `true`, and routing active
     /// playback onto [`AudioMixer`]'s [`VoiceOverBus`].
+    ///
+    /// When async decode is enabled and the clip is not yet cached, the line is still activated or queued
+    /// immediately using its sanitized `fallback_duration_sec` (never dropped or zero-durationed) while the
+    /// background decode worker resolves and decodes the `.wem` stream; once decoded, [`Self::tick_dialog`] /
+    /// [`Self::poll_async_decodes`] refines its duration to the real clip length and starts playback on
+    /// [`VoiceOverBus`].
     pub fn enqueue_dialog(&mut self, request: DialogLineRequest) -> DialogEnqueueOutcome {
+        if self.async_decode_enabled {
+            if let Some(clip) = self.try_cached_dialog_clip(&request) {
+                let outcome = self.dialog_queue.enqueue(request, Some(clip));
+                if matches!(
+                    outcome,
+                    DialogEnqueueOutcome::StartedImmediately | DialogEnqueueOutcome::Preempted { .. }
+                ) {
+                    self.sync_active_dialog_to_mixer();
+                }
+                return outcome;
+            }
+            let has_sources = self.store.is_some() || !self.vo_catalog.is_empty();
+            let line_id = request.line_id;
+            let wem_source_id = request.wem_source_id;
+            let event_name = request.event_name.clone();
+            let speaker = request.speaker.clone();
+            let is_echo = request.is_echo;
+            let pick = self.pick_counter;
+            self.pick_counter = self.pick_counter.wrapping_add(1);
+
+            let outcome = self.dialog_queue.enqueue(request, None);
+            if outcome != DialogEnqueueOutcome::DroppedQueueFull && has_sources {
+                let submitted = self.submit_decode_job(
+                    DecodeKey::DialogLine(line_id),
+                    DecodeJob::DialogLine {
+                        line_id,
+                        wem_source_id,
+                        event_name,
+                        speaker,
+                        is_echo,
+                        pick_counter: pick,
+                    },
+                );
+                if submitted {
+                    self.pending_dialog_lines.insert(line_id);
+                }
+            }
+            if matches!(
+                outcome,
+                DialogEnqueueOutcome::StartedImmediately | DialogEnqueueOutcome::Preempted { .. }
+            ) {
+                self.sync_active_dialog_to_mixer();
+            }
+            return outcome;
+        }
+
         let clip = self.resolve_dialog_clip(&request);
         let outcome = self.dialog_queue.enqueue(request, clip);
         if matches!(outcome, DialogEnqueueOutcome::StartedImmediately | DialogEnqueueOutcome::Preempted { .. }) {
@@ -1384,9 +2049,11 @@ impl AudioEngine {
         outcome
     }
 
-    /// Advances dialogue queue playback timers and smooth ducking by `dt_sec`, promoting queued lines onto
-    /// [`VoiceOverBus`] as each line finishes, and returns the active line (if any).
+    /// Advances dialogue queue playback timers and smooth ducking by `dt_sec`, draining any completed async decodes
+    /// first so pending VO/ECHO lines refine to their real duration and begin playing before timers advance,
+    /// promoting queued lines onto [`VoiceOverBus`] as each line finishes, and returning the active line (if any).
     pub fn tick_dialog(&mut self, dt_sec: f32) -> Option<&ActiveDialogLine> {
+        let _ = self.poll_async_decodes();
         let promoted = self.dialog_queue.advance(dt_sec);
         if let Some(next) = promoted {
             if let Ok(mut mixer) = self.mixer.lock() {
@@ -1410,6 +2077,7 @@ impl AudioEngine {
     /// Stops any active voice-over / ECHO dialogue and clears all queued dialogue lines.
     pub fn clear_dialog(&mut self) {
         self.dialog_queue.clear();
+        self.pending_dialog_lines.clear();
         if let Ok(mut mixer) = self.mixer.lock() {
             mixer.stop_voice_over();
         }
@@ -1427,7 +2095,7 @@ impl AudioEngine {
 
     /// Returns the opened [`WwiseAudioStore`], if base `.pck` archives were found.
     pub fn store(&self) -> Option<&WwiseAudioStore> {
-        self.store.as_ref()
+        self.store.as_deref()
     }
 
     /// Returns a handle to the underlying mutex-guarded [`AudioMixer`].
@@ -1472,6 +2140,11 @@ impl AudioEngine {
     /// Events with multiple `HIRC_ACTION_PLAY` (`0x0403`) actions (such as `Play_Fs_Walk`, which layers a surface
     /// footstep with first-person armor foley) trigger one variation per Play action simultaneously with equal-power
     /// layer scaling (`1 / sqrt(layers)`), deduplicating identical `.wem` sources within the same trigger.
+    ///
+    /// When async decode is enabled, cache hits play immediately (`0.0 ms` latency), while cache misses enqueue
+    /// deduplicated decode work to the background `"ow-audio-decode"` worker and return immediately with zero
+    /// main-thread stall; pending voices play on [`Self::poll_async_decodes`] / [`Self::tick_dialog`] within
+    /// [`ASYNC_PLAYBACK_STALENESS_SEC`].
     pub fn play_event_panned_with_switches(
         &mut self,
         event_name: &str,
@@ -1479,6 +2152,58 @@ impl AudioEngine {
         gain: f32,
         pan: f32,
     ) -> bool {
+        if self.async_decode_enabled {
+            let selected = self.select_next_layer_sources(event_name, switches);
+            if selected.is_empty() {
+                return false;
+            }
+            if selected.iter().all(|src| self.clip_cache.contains_key(src)) {
+                let clips: Vec<Arc<PcmClip>> = selected
+                    .iter()
+                    .filter_map(|src| self.clip_cache.get(src).map(Arc::clone))
+                    .collect();
+                if clips.is_empty() {
+                    return false;
+                }
+                let layer_gain = if clips.len() > 1 {
+                    gain / (sqrt_f64(clips.len() as f64) as f32)
+                } else {
+                    gain
+                };
+                return if let Ok(mut mixer) = self.mixer.lock() {
+                    for clip in clips {
+                        mixer.push_oneshot(clip, layer_gain, pan);
+                    }
+                    true
+                } else {
+                    false
+                };
+            }
+            let mut any_queued = false;
+            for &src in &selected {
+                if !self.clip_cache.contains_key(&src) {
+                    if self.submit_decode_job(DecodeKey::Clip(src), DecodeJob::Clip(src)) {
+                        any_queued = true;
+                    }
+                } else {
+                    any_queued = true;
+                }
+            }
+            if !any_queued {
+                return false;
+            }
+            while self.pending_oneshots.len() >= MAX_PENDING_ONESHOTS {
+                self.pending_oneshots.pop_front();
+            }
+            self.pending_oneshots.push_back(PendingOneshotPlayback {
+                sources: selected,
+                gain,
+                pan,
+                enqueued_at: Instant::now(),
+            });
+            return true;
+        }
+
         let clips = self.resolve_and_decode_next_layers(event_name, switches);
         if clips.is_empty() {
             return false;
@@ -1501,6 +2226,9 @@ impl AudioEngine {
     /// Resolves and plays a one-shot 3D spatialized Wwise event at world `source` relative to `listener` using
     /// [`compute_spatial_gain_pan`] (**UNVERIFIED** host stand-in).
     ///
+    /// Events matching [`is_cinematic_2d_event_name`] (`Ak_Play_Cin_*` / `Play_Cin_*`) automatically bypass 3D
+    /// distance attenuation and play at full-volume center-panned 2D `base_gain`.
+    ///
     /// Reuses the existing event-layer and decoded PCM clip caches so zero audio-thread allocation occurs.
     /// Returns `false` without queueing a voice when the source is silent (at/beyond `max_distance_uu` or invalid
     /// coordinates) or when `event_name` fails to resolve.
@@ -1513,6 +2241,13 @@ impl AudioEngine {
         base_gain: f32,
         max_distance_uu: f32,
     ) -> bool {
+        if is_cinematic_2d_event_name(event_name) {
+            let gain = sanitize_gain(base_gain, MAX_VOICE_GAIN);
+            if gain <= SPATIAL_SILENCE_GAIN_EPS {
+                return false;
+            }
+            return self.play_event_panned_with_switches(event_name, switches, gain, 0.0);
+        }
         if !max_distance_uu.is_finite() || max_distance_uu <= 0.0 {
             return false;
         }
@@ -1539,6 +2274,30 @@ impl AudioEngine {
         switches: &[u32],
         gain: f32,
     ) -> bool {
+        if self.async_decode_enabled {
+            let selected = self.select_next_layer_sources(event_name, switches);
+            let Some(&src) = selected.first() else {
+                return false;
+            };
+            if let Some(clip) = self.clip_cache.get(&src).map(Arc::clone) {
+                self.pending_loops.remove(tag);
+                return if let Ok(mut mixer) = self.mixer.lock() {
+                    mixer.set_loop(tag, clip, gain, 0.0);
+                    true
+                } else {
+                    false
+                };
+            }
+            if !self.submit_decode_job(DecodeKey::Clip(src), DecodeJob::Clip(src)) {
+                return false;
+            }
+            self.pending_loops.insert(
+                tag.to_string(),
+                PendingLoopPlayback { src, gain, pan: 0.0 },
+            );
+            return true;
+        }
+
         let clips = self.resolve_and_decode_next_layers(event_name, switches);
         let Some(clip) = clips.into_iter().next() else {
             return false;
@@ -1551,13 +2310,30 @@ impl AudioEngine {
         }
     }
 
+    /// Updates gain on an active (or pending async-decoded) named looping voice; returns `true` if `tag` existed.
+    pub fn set_loop_gain(&mut self, tag: &str, gain: f32) -> bool {
+        let mut updated = false;
+        if let Some(pending) = self.pending_loops.get_mut(tag) {
+            pending.gain = sanitize_gain(gain, MAX_VOICE_GAIN);
+            updated = true;
+        }
+        if let Ok(mut mixer) = self.mixer.lock()
+            && mixer.set_loop_gain(tag, gain)
+        {
+            updated = true;
+        }
+        updated
+    }
+
     /// Stops a named looping ambience voice started via [`Self::play_looping_event`].
     pub fn stop_loop(&mut self, tag: &str) -> bool {
-        if let Ok(mut mixer) = self.mixer.lock() {
+        let removed_pending = self.pending_loops.remove(tag).is_some();
+        let stopped_active = if let Ok(mut mixer) = self.mixer.lock() {
             mixer.stop_loop(tag)
         } else {
             false
-        }
+        };
+        removed_pending || stopped_active
     }
 
     /// Returns the number of currently active voices in the mixer (one-shots + loops).
@@ -1650,6 +2426,32 @@ impl AudioEngine {
         layers
     }
 
+    fn select_next_layer_sources(&mut self, event_name: &str, switches: &[u32]) -> Vec<WwiseSourceRef> {
+        let layers = self.lookup_event_layers(event_name, switches);
+        if layers.is_empty() {
+            return Vec::new();
+        }
+        // Deterministic round-robin across container variations (random container rule is UNVERIFIED).
+        let pick = self.pick_counter as usize;
+        self.pick_counter = self.pick_counter.wrapping_add(1);
+        let mut selected = Vec::with_capacity(layers.len());
+        for layer in layers {
+            if layer.is_empty() {
+                continue;
+            }
+            let start = pick % layer.len();
+            for offset in 0..layer.len() {
+                let candidate = layer[(start + offset) % layer.len()];
+                if selected.contains(&candidate) || self.failed_decode_clips.contains(&candidate) {
+                    continue;
+                }
+                selected.push(candidate);
+                break;
+            }
+        }
+        selected
+    }
+
     fn resolve_and_decode_next_layers(&mut self, event_name: &str, switches: &[u32]) -> Vec<Arc<PcmClip>> {
         let layers = self.lookup_event_layers(event_name, switches);
         if layers.is_empty() {
@@ -1680,17 +2482,10 @@ impl AudioEngine {
         chosen_clips
     }
 
-    fn load_or_decode_clip(&mut self, src: WwiseSourceRef) -> Option<Arc<PcmClip>> {
-        if let Some(clip) = self.clip_cache.get(&src) {
-            return Some(Arc::clone(clip));
+    fn insert_clip_cache(&mut self, src: WwiseSourceRef, ready: Arc<PcmClip>) -> bool {
+        if self.clip_cache.contains_key(&src) {
+            return false;
         }
-        let wem = self
-            .store
-            .as_ref()
-            .and_then(|store| store.read_wem(&src).ok())
-            .or_else(|| self.vo_catalog.read_wem_source(&src).ok())?;
-        let decoded = decode_wem_to_pcm(&wem).ok()?;
-        let ready = Arc::new(decoded.to_stereo_at_rate(self.output_sample_rate));
         let clip_bytes = ready.samples.len().saturating_mul(std::mem::size_of::<f32>());
         if clip_bytes <= MAX_CACHED_CLIP_BYTES {
             while self.clip_cache.len() >= MAX_CACHED_CLIPS
@@ -1704,11 +2499,87 @@ impl AudioEngine {
                     self.clip_cache_bytes = self.clip_cache_bytes.saturating_sub(removed_bytes);
                 }
             }
-            self.clip_cache.insert(src, Arc::clone(&ready));
+            self.clip_cache.insert(src, ready);
             self.clip_cache_order.push_back(src);
             self.clip_cache_bytes = self.clip_cache_bytes.saturating_add(clip_bytes);
+            true
+        } else {
+            false
         }
+    }
+
+    fn insert_vo_clip_cache(&mut self, key: (u32, bool), ready: Arc<PcmClip>) -> bool {
+        if self.vo_clip_cache.contains_key(&key) {
+            return false;
+        }
+        let clip_bytes = ready.samples.len().saturating_mul(std::mem::size_of::<f32>());
+        if clip_bytes <= MAX_CACHED_VO_BYTES {
+            while self.vo_clip_cache.len() >= MAX_CACHED_VO_CLIPS
+                || self.vo_clip_cache_bytes.saturating_add(clip_bytes) > MAX_CACHED_VO_BYTES
+            {
+                let Some(evict) = self.vo_clip_cache_order.pop_front() else {
+                    break;
+                };
+                if let Some(removed) = self.vo_clip_cache.remove(&evict) {
+                    let removed_bytes = removed.samples.len().saturating_mul(std::mem::size_of::<f32>());
+                    self.vo_clip_cache_bytes = self.vo_clip_cache_bytes.saturating_sub(removed_bytes);
+                }
+            }
+            self.vo_clip_cache.insert(key, ready);
+            self.vo_clip_cache_order.push_back(key);
+            self.vo_clip_cache_bytes = self.vo_clip_cache_bytes.saturating_add(clip_bytes);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn load_or_decode_clip(&mut self, src: WwiseSourceRef) -> Option<Arc<PcmClip>> {
+        if let Some(clip) = self.clip_cache.get(&src) {
+            return Some(Arc::clone(clip));
+        }
+        let ready = decode_clip_from_sources(
+            self.store.as_deref(),
+            &self.vo_catalog,
+            src,
+            self.output_sample_rate,
+            false,
+        )?;
+        let _ = self.insert_clip_cache(src, Arc::clone(&ready));
         Some(ready)
+    }
+
+    /// Fast, strictly in-memory cache check for a [`DialogLineRequest`] (zero disk I/O).
+    fn try_cached_dialog_clip(&self, request: &DialogLineRequest) -> Option<Arc<PcmClip>> {
+        if let Some(source_id) = request.wem_source_id
+            && let Some(clip) = self.vo_clip_cache.get(&(source_id, request.is_echo))
+        {
+            return Some(Arc::clone(clip));
+        }
+        if let Some(event_name) = request.event_name.as_deref()
+            && !event_name.is_empty()
+        {
+            let key = (event_name.to_string(), vec![SWITCH_FIRST_PERSON]);
+            let layers = self.event_layers_cache.get(&key).cloned().or_else(|| {
+                self.store.as_deref().map(|store| {
+                    store.resolve_event_action_layers_with_switches(event_name, &[SWITCH_FIRST_PERSON])
+                })
+            });
+            if let Some(layers) = layers {
+                for layer in layers {
+                    for src in layer {
+                        if request.is_echo {
+                            if let Some(clip) = self.vo_clip_cache.get(&(src.source_id, true)) {
+                                return Some(Arc::clone(clip));
+                            }
+                        } else if let Some(clip) = self.clip_cache.get(&src) {
+                            return Some(Arc::clone(clip));
+                        }
+                    }
+                }
+            }
+        }
+        None
     }
 
     fn sync_active_dialog_to_mixer(&mut self) {
@@ -1787,41 +2658,14 @@ impl AudioEngine {
         if let Some(clip) = self.vo_clip_cache.get(&key) {
             return Some(Arc::clone(clip));
         }
-        let wem = self
-            .vo_catalog
-            .read_vo_wem_by_source_id(source_id)
-            .ok()
-            .or_else(|| {
-                self.store.as_ref().and_then(|store| {
-                    store
-                        .read_wem(&WwiseSourceRef { bank_id: 0, source_id, in_bank: false })
-                        .ok()
-                })
-            })?;
-        let decoded = decode_wem_to_pcm(&wem).ok()?;
-        let stereo = decoded.to_stereo_at_rate(self.output_sample_rate);
-        let ready = Arc::new(if is_echo {
-            apply_echo_radio_filter(&stereo)
-        } else {
-            stereo
-        });
-        let clip_bytes = ready.samples.len().saturating_mul(std::mem::size_of::<f32>());
-        if clip_bytes <= MAX_CACHED_VO_BYTES {
-            while self.vo_clip_cache.len() >= MAX_CACHED_VO_CLIPS
-                || self.vo_clip_cache_bytes.saturating_add(clip_bytes) > MAX_CACHED_VO_BYTES
-            {
-                let Some(evict) = self.vo_clip_cache_order.pop_front() else {
-                    break;
-                };
-                if let Some(removed) = self.vo_clip_cache.remove(&evict) {
-                    let removed_bytes = removed.samples.len().saturating_mul(std::mem::size_of::<f32>());
-                    self.vo_clip_cache_bytes = self.vo_clip_cache_bytes.saturating_sub(removed_bytes);
-                }
-            }
-            self.vo_clip_cache.insert(key, Arc::clone(&ready));
-            self.vo_clip_cache_order.push_back(key);
-            self.vo_clip_cache_bytes = self.vo_clip_cache_bytes.saturating_add(clip_bytes);
-        }
+        let ready = decode_vo_from_sources(
+            self.store.as_deref(),
+            &self.vo_catalog,
+            source_id,
+            self.output_sample_rate,
+            is_echo,
+        )?;
+        let _ = self.insert_vo_clip_cache(key, Arc::clone(&ready));
         Some(ready)
     }
 }
@@ -2601,6 +3445,93 @@ mod dialog_tests {
         assert!(!speaker_vo_event_candidates("Sir Hammerlock").is_empty());
         assert!(speaker_vo_event_candidates("UnknownNPC").is_empty());
     }
+
+    #[test]
+    fn cinematic_2d_event_name_classifier_is_case_insensitive_and_precise() {
+        assert!(is_cinematic_2d_event_name("Ak_Play_Cin_Claptrap_Eye_Stolen"));
+        assert!(is_cinematic_2d_event_name("Play_Cin_Claptrap_Eye_Stolen"));
+        assert!(is_cinematic_2d_event_name("ak_play_cin_titlecard_knuckledragger"));
+        assert!(is_cinematic_2d_event_name("  PLAY_CIN_TITLECARD_FLYNT  "));
+        assert!(!is_cinematic_2d_event_name("Ak_Play_Obj_BullyMong_Pile_Open"));
+        assert!(!is_cinematic_2d_event_name("Ak_Play_Wep_Pistol_Maliwan_Shot"));
+        assert!(!is_cinematic_2d_event_name("Ak_Play_VO_Ep2_Pt1_01_echo_Angel"));
+        assert!(!is_cinematic_2d_event_name("Ak_Play_UI_HUD_Initialize_Sequence"));
+        assert!(!is_cinematic_2d_event_name(""));
+    }
+
+    #[test]
+    fn async_dialog_echo_uses_fallback_then_refines_duration_and_plays_filtered_pcm() {
+        let dir = DialogTempDir::new("async-echo-angel");
+        let en_dir = dir.0.join("WillowGame").join("CookedPCConsole").join("English(US)");
+        fs::create_dir_all(&en_dir).unwrap();
+
+        // Build a 0.25 s 1.5 kHz mono PCM16 .wem at 24 kHz inside English(US)/Audio_Streaming.pck.
+        let rate = 24_000u32;
+        let frames = 6_000usize;
+        let two_pi = 2.0 * std::f64::consts::PI;
+        let mut pcm_i16 = Vec::with_capacity(frames);
+        for i in 0..frames {
+            let t = (i as f64) / f64::from(rate);
+            let v = (sin_f64(two_pi * 1_500.0 * t) * 18_000.0) as i16;
+            pcm_i16.push(v);
+        }
+        let wem = synth_pcm16_wav_bytes(rate, &pcm_i16);
+        fs::write(en_dir.join("Audio_Streaming.pck"), synth_stream_pck(&[(901_001, &wem)])).unwrap();
+
+        let mut engine = AudioEngine::new_headless(Some(&dir.0), 48_000).with_async_decode(true);
+        assert!(engine.is_async_decode_enabled());
+
+        // Line 1: Angel ECHO with zero/invalid fallback -> must never drop or zero-duration while decoding.
+        let mut req1 = make_request(101, "Angel", 10, 0.0, true);
+        req1.wem_source_id = Some(901_001);
+        assert_eq!(engine.enqueue_dialog(req1), DialogEnqueueOutcome::StartedImmediately);
+        {
+            let active = engine.active_dialog().expect("Angel ECHO must be active while decoding");
+            assert_eq!(active.line_id, 101);
+            assert!(active.is_echo);
+            assert!(
+                (active.total_duration_sec - DEFAULT_DIALOG_FALLBACK_SEC).abs() < 1e-4,
+                "expected fallback duration {:?}, got {:?}",
+                DEFAULT_DIALOG_FALLBACK_SEC,
+                active.total_duration_sec
+            );
+            assert!(!active.has_audio);
+        }
+
+        // Line 2: Queued follow-up ECHO line while line 1 is active.
+        let mut req2 = make_request(102, "Angel", 10, 3.0, true);
+        req2.wem_source_id = Some(901_001);
+        assert_eq!(engine.enqueue_dialog(req2), DialogEnqueueOutcome::Queued);
+
+        // Drain async decodes -> active line refines to real 0.25 s duration and streams audio on VoiceOverBus.
+        let drained = engine.drain_async_decodes();
+        assert!(drained >= 1, "expected at least one decoded async dialog clip, got {drained}");
+        {
+            let active = engine.active_dialog().expect("Angel ECHO still active after decode");
+            assert_eq!(active.line_id, 101);
+            assert!(active.has_audio);
+            assert!(
+                (active.total_duration_sec - 0.25).abs() < 0.02,
+                "expected refined clip duration ~0.25s, got {:?}",
+                active.total_duration_sec
+            );
+        }
+
+        let mut stereo = vec![0.0f32; 1024];
+        engine.mixer().lock().unwrap().mix_into_stereo(&mut stereo);
+        let peak = stereo.iter().fold(0.0f32, |acc, &s| acc.max(s.abs()));
+        assert!(
+            peak > 0.05 && peak <= 1.0,
+            "expected audible ECHO-filtered PCM after async drain, got peak={peak:?}"
+        );
+        assert!(stereo.iter().all(|s| s.is_finite()));
+
+        // Finishing line 1 promotes line 2 with its decoded clip already attached (real 0.25 s duration).
+        let next = engine.tick_dialog(0.30).expect("line 2 promoted");
+        assert_eq!(next.line_id, 102);
+        assert!(next.has_audio);
+        assert!((next.total_duration_sec - 0.25).abs() < 0.02);
+    }
 }
 
 #[cfg(test)]
@@ -2814,6 +3745,117 @@ mod southern_shelf_audio_tests {
         assert_eq!(
             fb_bridge.resolved_event_name(PlayAudioCue::SouthernShelfMusic),
             Some("Ak_Play_Music_Act1_Glacial")
+        );
+    }
+
+    #[test]
+    fn async_decode_worker_avoids_blocking_populates_cache_and_plays_on_drain() {
+        let dir = ShelfTempDir::new("async-decode");
+        let pck = build_synth_banks_pck(&[
+            ("Play_Obj_BullyMong_Pile_Open", &[20_000, -20_000, 20_000, -20_000]),
+            ("Play_Amb_Wind_Med_01", &[16_000, -16_000, 16_000, -16_000]),
+        ]);
+        fs::write(dir.0.join("Audio_Banks.pck"), &pck).unwrap();
+
+        let mut engine = AudioEngine::new_headless(Some(&dir.0), 48_000).with_async_decode(true);
+        assert_eq!(engine.cached_clip_count(), 0);
+
+        // Cache miss enqueues async decode and deduplicates duplicate triggers while in-flight.
+        assert!(engine.play_event("Ak_Play_Obj_BullyMong_Pile_Open", 0.8));
+        assert!(engine.play_event("Ak_Play_Obj_BullyMong_Pile_Open", 0.8));
+        assert_eq!(engine.cached_clip_count(), 0);
+        assert_eq!(engine.pending_async_decode_count(), 1);
+        assert_eq!(engine.pending_oneshot_count(), 2);
+
+        // Also queue an async looping event and update its gain before decode completes.
+        assert!(engine.play_looping_event("wind", "Ak_Play_Amb_Wind_Med_01", 0.0));
+        assert!(engine.set_loop_gain("wind", 0.5));
+
+        // Draining populates the cache and starts both pending oneshots and the loop cleanly.
+        let drained = engine.drain_async_decodes();
+        assert_eq!(drained, 2);
+        assert_eq!(engine.cached_clip_count(), 2);
+        assert_eq!(engine.pending_async_decode_count(), 0);
+        assert_eq!(engine.pending_oneshot_count(), 0);
+        assert!(engine.active_voice_count() >= 3);
+
+        let mut buf = [0.0f32; 8];
+        engine.mixer().lock().unwrap().mix_into_stereo(&mut buf);
+        let peak = buf.iter().fold(0.0f32, |acc, &s| acc.max(s.abs()));
+        assert!(peak > 0.1 && peak <= 1.0, "expected audible mixed PCM, got peak={peak:?}");
+
+        // Second trigger hits cache immediately with zero async queue activity.
+        engine.mixer().lock().unwrap().stop_all();
+        assert!(engine.play_event("Ak_Play_Obj_BullyMong_Pile_Open", 0.7));
+        assert_eq!(engine.pending_async_decode_count(), 0);
+        assert_eq!(engine.pending_oneshot_count(), 0);
+        assert_eq!(engine.active_voice_count(), 1);
+    }
+
+    #[test]
+    fn cinematic_2d_event_bypasses_3d_distance_attenuation_in_spatial_and_bridge_calls() {
+        let dir = ShelfTempDir::new("cinematic-2d");
+        let pck = build_synth_banks_pck(&[
+            ("Play_Cin_Claptrap_Eye_Stolen", &[16_384, 16_384, 16_384, 16_384]),
+            ("Play_Obj_BullyMong_Pile_Open", &[16_384, 16_384, 16_384, 16_384]),
+        ]);
+        fs::write(dir.0.join("Audio_Banks.pck"), &pck).unwrap();
+
+        let listener = SpatialAudioListener {
+            eye: [0.0, 0.0, 1_800.0],
+            forward: [1.0, 0.0, 0.0],
+            right: [0.0, 1.0, 0.0],
+        };
+        let far_source = [0.0, 500.0, 0.0]; // > 1,800 uu away and offset to the right
+
+        let mut engine = AudioEngine::new_headless(Some(&dir.0), 48_000);
+        // Non-cinematic world event beyond max_distance is silent and skipped.
+        assert!(!engine.play_event_spatial(
+            "Ak_Play_Obj_BullyMong_Pile_Open",
+            &[SWITCH_FIRST_PERSON],
+            &listener,
+            far_source,
+            0.8,
+            1_500.0,
+        ));
+        assert_eq!(engine.active_voice_count(), 0);
+
+        // Cinematic Eye-Rip event at the exact same far distance plays full-volume 2D center-panned (L == R).
+        assert!(engine.play_event_spatial(
+            "Ak_Play_Cin_Claptrap_Eye_Stolen",
+            &[SWITCH_FIRST_PERSON],
+            &listener,
+            far_source,
+            0.8,
+            1_500.0,
+        ));
+        let mut cin_buf = [0.0f32; 4];
+        engine.mixer().lock().unwrap().mix_into_stereo(&mut cin_buf);
+        // Input 16384/32768 = 0.5 * 0.8 gain = 0.40 on both L and R channels.
+        assert!(
+            (cin_buf[0] - 0.40).abs() < 0.02 && (cin_buf[1] - 0.40).abs() < 0.02,
+            "expected full unattenuated 2D stereo (0.40, 0.40), got ({:?}, {:?})",
+            cin_buf[0],
+            cin_buf[1]
+        );
+
+        // Also verify PlayAudioBridge::play_world_or_cinematic_event routes identically.
+        let mut bridge = PlayAudioBridge::new_headless(Some(&dir.0), 48_000, "Glacial_P");
+        assert!(bridge.play_world_or_cinematic_event(
+            "Ak_Play_Cin_Claptrap_Eye_Stolen",
+            &[SWITCH_FIRST_PERSON],
+            Some(&listener),
+            far_source,
+            0.6,
+            1_000.0,
+        ));
+        let mut bridge_buf = [0.0f32; 4];
+        bridge.engine().mixer().lock().unwrap().mix_into_stereo(&mut bridge_buf);
+        assert!(
+            (bridge_buf[0] - 0.30).abs() < 0.02 && (bridge_buf[1] - 0.30).abs() < 0.02,
+            "expected full 2D bridge playback (0.30, 0.30), got ({:?}, {:?})",
+            bridge_buf[0],
+            bridge_buf[1]
         );
     }
 

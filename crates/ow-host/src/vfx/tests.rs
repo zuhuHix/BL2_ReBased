@@ -416,10 +416,10 @@ fn loot_beams_emit_deterministic_vertical_pillar_and_gem_quads_and_reject_invali
         build_vfx_vertices([0.0, 0.0, 60.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], &state).unwrap();
     let (bytes_b, quads_b) =
         build_vfx_vertices([0.0, 0.0, 60.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], &state).unwrap();
-    assert_eq!(quads_a, 2, "each valid loot beam emits 1 vertical beam + 1 floating pickup gem");
+    assert_eq!(quads_a, 1, "each valid loot beam emits 1 vertical tapered spire with no floating gem");
     assert_eq!(quads_a, quads_b);
     assert_eq!(bytes_a, bytes_b, "loot beam vertices must be byte-deterministic");
-    assert_eq!(bytes_a.len(), 2 * 4 * VFX_VERTEX_BYTES);
+    assert_eq!(bytes_a.len(), 4 * VFX_VERTEX_BYTES);
 
     // Clearing loot beams returns VfxState to empty.
     state.set_loot_beams(&[]);

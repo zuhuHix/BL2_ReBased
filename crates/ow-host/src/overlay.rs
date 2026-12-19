@@ -186,6 +186,7 @@ const DAMAGE_ARC_SHIELD_RGB: [u8; 3] = [52, 198, 252];
 const DAMAGE_ARC_SHIELD_CORE_RGB: [u8; 3] = [168, 236, 255];
 
 const MAX_XP_POPUPS: usize = 12;
+#[cfg(test)]
 const XP_POPUP_BG_RGB: [u8; 3] = [10, 18, 28];
 const XP_POPUP_CYAN_RGB: [u8; 3] = [76, 218, 248];
 const XP_POPUP_GOLD_RGB: [u8; 3] = [252, 214, 68];
@@ -3042,11 +3043,48 @@ struct Out { @builtin(position) position: vec4<f32>, @location(0) colour: vec4<f
 /// Bytes a vertex: a clip-space position (2 floats) and a colour (4 floats).
 const VERTEX: u64 = 24;
 
-/// The overlay's pipeline and vertex buffer.
+/// Packs up to `GPU_MAX_RECTS` overlay rectangles into `bytes` (clearing and reusing its
+/// existing allocation) and returns the resulting vertex count (`6` vertices per rect).
+fn pack_overlay_rects_into(
+    bytes: &mut Vec<u8>,
+    size: (u32, u32),
+    rects: &[Rect],
+    srgb_target: bool,
+) -> u32 {
+    bytes.clear();
+    if size.0 == 0 || size.1 == 0 || rects.is_empty() {
+        return 0;
+    }
+    let (w, h) = (size.0 as f32, size.1 as f32);
+    let count_rects = rects.len().min(GPU_MAX_RECTS);
+    let needed = count_rects * 6 * VERTEX as usize;
+    if bytes.capacity() < needed {
+        bytes.reserve(needed - bytes.len());
+    }
+    for r in rects.iter().take(GPU_MAX_RECTS) {
+        let colour = [
+            if srgb_target { linear(r.srgb[0]) } else { f32::from(r.srgb[0]) / 255.0 },
+            if srgb_target { linear(r.srgb[1]) } else { f32::from(r.srgb[1]) / 255.0 },
+            if srgb_target { linear(r.srgb[2]) } else { f32::from(r.srgb[2]) / 255.0 },
+            f32::from(r.srgb[3]) / 255.0,
+        ];
+        let (x0, x1) = (r.x0 / w * 2.0 - 1.0, r.x1 / w * 2.0 - 1.0);
+        let (y0, y1) = (1.0 - r.y0 / h * 2.0, 1.0 - r.y1 / h * 2.0);
+        for (x, y) in [(x0, y0), (x1, y0), (x1, y1), (x0, y0), (x1, y1), (x0, y1)] {
+            for v in [x, y, colour[0], colour[1], colour[2], colour[3]] {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+    }
+    (bytes.len() as u64 / VERTEX) as u32
+}
+
+/// The overlay's pipeline, vertex buffer, and persistent CPU staging buffer.
 pub struct Overlay {
     pipeline: wgpu::RenderPipeline,
     vertices: wgpu::Buffer,
     srgb_target: bool,
+    staging_bytes: std::sync::Mutex<Vec<u8>>,
 }
 
 impl Overlay {
@@ -3099,10 +3137,16 @@ impl Overlay {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        Overlay { pipeline, vertices, srgb_target: format.is_srgb() }
+        Overlay {
+            pipeline,
+            vertices,
+            srgb_target: format.is_srgb(),
+            staging_bytes: std::sync::Mutex::new(Vec::new()),
+        }
     }
 
-    /// Draws `rects` over `target` (`size` pixels), keeping what is there.
+    /// Draws `rects` over `target` (`size` pixels), keeping what is there, while reusing the
+    /// persistent `staging_bytes` buffer across frames to avoid per-frame heap allocation.
     pub fn encode(
         &self,
         queue: &wgpu::Queue,
@@ -3111,28 +3155,19 @@ impl Overlay {
         size: (u32, u32),
         rects: &[Rect],
     ) {
-        let (w, h) = (size.0 as f32, size.1 as f32);
         if size.0 == 0 || size.1 == 0 || rects.is_empty() {
             return;
         }
-        let mut bytes = Vec::with_capacity(rects.len().min(GPU_MAX_RECTS) * 6 * VERTEX as usize);
-        for r in rects.iter().take(GPU_MAX_RECTS) {
-            let colour = [
-                if self.srgb_target { linear(r.srgb[0]) } else { f32::from(r.srgb[0]) / 255.0 },
-                if self.srgb_target { linear(r.srgb[1]) } else { f32::from(r.srgb[1]) / 255.0 },
-                if self.srgb_target { linear(r.srgb[2]) } else { f32::from(r.srgb[2]) / 255.0 },
-                f32::from(r.srgb[3]) / 255.0,
-            ];
-            let (x0, x1) = (r.x0 / w * 2.0 - 1.0, r.x1 / w * 2.0 - 1.0);
-            let (y0, y1) = (1.0 - r.y0 / h * 2.0, 1.0 - r.y1 / h * 2.0);
-            for (x, y) in [(x0, y0), (x1, y0), (x1, y1), (x0, y0), (x1, y1), (x0, y1)] {
-                for v in [x, y, colour[0], colour[1], colour[2], colour[3]] {
-                    bytes.extend_from_slice(&v.to_le_bytes());
-                }
-            }
+        let mut bytes = self
+            .staging_bytes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let count = pack_overlay_rects_into(&mut bytes, size, rects, self.srgb_target);
+        if count == 0 {
+            return;
         }
-        let count = (bytes.len() as u64 / VERTEX) as u32;
         queue.write_buffer(&self.vertices, 0, &bytes);
+        drop(bytes);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("overlay"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -4060,18 +4095,18 @@ pub fn rects_xp_and_level_up_above(
     let mut out = Vec::with_capacity(popups.len().min(MAX_XP_POPUPS) * 40 + if level_up.is_some() { 160 } else { 0 });
 
     // 1. Floating `+XP` popups rising gently near bottom-center XP bar (lifted above active
-    //    subtitle banner when present so `+XP` never collides with dialogue text).
+    //    subtitle banner when present so `+XP` never collides with dialogue text). Renders clean
+    //    shadowed floating text with zero dark pill background box (**UNVERIFIED** host layout).
     let xp_scale = (1.75 * vp_scale).clamp(1.0, 2.6);
     let xp_glyph_h = 7.0 * xp_scale;
-    let xp_pad_x = 10.0 * vp_scale;
     let xp_pad_y = 4.0 * vp_scale;
-    let xp_pill_h = xp_glyph_h + xp_pad_y * 2.0;
+    let xp_row_h = xp_glyph_h + xp_pad_y * 2.0;
     let xp_rise_max = 38.0 * vp_scale;
-    let mut xp_base_y = (h * 0.875).min(h - xp_pill_h - 6.0).max(0.0);
+    let mut xp_base_y = (h * 0.875).min(h - xp_row_h - 6.0).max(0.0);
     if let Some(sub_y0) = subtitle_top_y
         && sub_y0.is_finite()
     {
-        let cleared = (sub_y0 - xp_pill_h - 10.0 * vp_scale).max(4.0);
+        let cleared = (sub_y0 - xp_row_h - 10.0 * vp_scale).max(4.0);
         xp_base_y = xp_base_y.min(cleared);
     }
 
@@ -4079,7 +4114,7 @@ pub fn rects_xp_and_level_up_above(
     // older popups always stack strictly above newer ones with zero vertical overlap regardless
     // of staggered `(age_a, age_b)` combinations or input slice order (lane L6-4; AI-assisted
     // (Antigravity / Gemini 4 Neon); UNVERIFIED host layout).
-    let mut visible: Vec<(usize, u32, f32, f32, u8)> = Vec::with_capacity(popups.len().min(MAX_XP_POPUPS));
+    let mut visible: Vec<(usize, u32, f32, u8)> = Vec::with_capacity(popups.len().min(MAX_XP_POPUPS));
     for (idx, popup) in popups.iter().enumerate() {
         if visible.len() >= MAX_XP_POPUPS {
             break;
@@ -4104,45 +4139,36 @@ pub fn rects_xp_and_level_up_above(
             continue;
         }
         let rise = xp_rise_max * (t * (2.0 - t));
-        visible.push((idx, popup.xp_amount, rise, fade, text_a));
+        visible.push((idx, popup.xp_amount, rise, text_a));
     }
     visible.sort_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
 
     let xp_gap = 4.0 * vp_scale;
     let mut last_top_y: Option<f32> = None;
-    for (_idx, xp_amount, rise, fade, text_a) in visible {
+    for (_idx, xp_amount, rise, text_a) in visible {
         let raw_py0 = xp_base_y - rise;
         let py0 = match last_top_y {
             None => raw_py0.max(4.0),
             Some(prev_top) => {
-                let stacked_py0 = raw_py0.min(prev_top - xp_pill_h - xp_gap);
+                let stacked_py0 = raw_py0.min(prev_top - xp_row_h - xp_gap);
                 if stacked_py0 < 4.0 {
                     break;
                 }
                 stacked_py0
             }
         };
-        let py1 = (py0 + xp_pill_h).min(h - 2.0);
+        let py1 = (py0 + xp_row_h).min(h - 2.0);
         last_top_y = Some(py0);
 
         let num_part = format!("+{xp_amount}");
         let suffix_part = " XP";
         let full_text = format!("{num_part}{suffix_part}");
         let total_w = text_width_5x7(&full_text, xp_scale);
-        let pill_w = (total_w + xp_pad_x * 2.0).min(w * 0.72);
 
-        let px0 = ((w - pill_w) * 0.5).max(4.0);
-        let px1 = (px0 + pill_w).min(w - 4.0);
-
-        let bg_col = [XP_POPUP_BG_RGB[0], XP_POPUP_BG_RGB[1], XP_POPUP_BG_RGB[2], scale_alpha(196, fade)];
         let cyan_col = [XP_POPUP_CYAN_RGB[0], XP_POPUP_CYAN_RGB[1], XP_POPUP_CYAN_RGB[2], text_a];
         let gold_col = [XP_POPUP_GOLD_RGB[0], XP_POPUP_GOLD_RGB[1], XP_POPUP_GOLD_RGB[2], text_a];
 
-        out.push(Rect::new(px0, py0, px1, py1, bg_col));
-        out.push(Rect::new(px0, py0, px0 + 3.0 * vp_scale, py1, cyan_col));
-        out.push(Rect::new(px0, py0, px1, py0 + 1.0, cyan_col));
-
-        let tx = px0 + ((px1 - px0) - total_w) * 0.5;
+        let tx = ((w - total_w) * 0.5).clamp(4.0, (w - total_w - 4.0).max(4.0));
         let ty = py0 + ((py1 - py0) - xp_glyph_h) * 0.5;
         push_shadowed_bitmap_text(&mut out, tx, ty, xp_scale, &num_part, gold_col);
         let suffix_x = tx + (num_part.chars().count() as f32) * 6.0 * xp_scale;
@@ -8396,13 +8422,22 @@ mod tests {
     #[test]
     fn l6_4_xp_popups_staggered_ages_have_strictly_zero_vertical_overlap() {
         // Every combination of staggered `(age_a, age_b)` and 3-way `(0.0, 0.1, 0.9)` in any
-        // slice order must emit strictly disjoint pill bounding boxes (0 px overlap).
-        let extract_pills = |rects: &[Rect]| -> Vec<Rect> {
-            rects
-                .iter()
-                .copied()
-                .filter(|r| [r.srgb[0], r.srgb[1], r.srgb[2]] == XP_POPUP_BG_RGB)
-                .collect()
+        // slice order must emit clean shadowed floating text (ZERO dark pill boxes) with strictly
+        // disjoint vertical glyph bands (0 px overlap).
+        let extract_text_bands = |rects: &[Rect]| -> Vec<(f32, f32)> {
+            let mut spans: Vec<(f32, f32)> = rects.iter().map(|r| (r.y0, r.y1)).collect();
+            spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut bands: Vec<(f32, f32)> = Vec::new();
+            for (y0, y1) in spans {
+                if let Some(last) = bands.last_mut()
+                    && y0 <= last.1 + 2.0
+                {
+                    last.1 = last.1.max(y1);
+                } else {
+                    bands.push((y0, y1));
+                }
+            }
+            bands
         };
 
         let cases: &[(&str, Vec<XpPopupEntry>)] = &[
@@ -8457,29 +8492,57 @@ mod tests {
         for &(label, ref popups) in cases {
             let rects = rects_xp_and_level_up(1280, 720, popups, None);
             assert_valid_overlay_bounds(&rects, 1280, 720);
-            let mut pills = extract_pills(&rects);
-            assert_eq!(
-                pills.len(),
-                popups.len(),
-                "case {label}: expected {} pills, got {}",
-                popups.len(),
-                pills.len()
+            assert!(
+                !rects.iter().any(|r| [r.srgb[0], r.srgb[1], r.srgb[2]] == XP_POPUP_BG_RGB),
+                "case {label}: XP popups must render clean floating text without dark pill boxes"
             );
-            pills.sort_by(|a, b| a.y0.total_cmp(&b.y0));
-            for pair in pills.windows(2) {
+            let bands = extract_text_bands(&rects);
+            assert_eq!(
+                bands.len(),
+                popups.len(),
+                "case {label}: expected {} disjoint text bands, got {:?}",
+                popups.len(),
+                bands
+            );
+            for pair in bands.windows(2) {
                 let upper = pair[0];
                 let lower = pair[1];
-                let gap = lower.y0 - upper.y1;
+                let gap = lower.0 - upper.1;
                 assert!(
                     gap >= 3.5,
-                    "case {label}: XP pills overlapped or crowded! upper=[{}..{}], lower=[{}..{}], gap={gap}",
-                    upper.y0,
-                    upper.y1,
-                    lower.y0,
-                    lower.y1
+                    "case {label}: XP popup text bands overlapped or crowded! upper=[{:?}..{:?}], lower=[{:?}..{:?}], gap={gap:?}",
+                    upper.0,
+                    upper.1,
+                    lower.0,
+                    lower.1
                 );
             }
         }
+    }
+
+    #[test]
+    fn w7_2_overlay_pack_rects_reuses_staging_buffer_without_reallocating() {
+        let mut staging = Vec::new();
+        let batch_large: Vec<Rect> = (0..32)
+            .map(|i| Rect::new(i as f32, 10.0, (i + 8) as f32, 24.0, [200, 220, 255, 255]))
+            .collect();
+        let count_large = pack_overlay_rects_into(&mut staging, (1280, 720), &batch_large, false);
+        assert_eq!(count_large, 32 * 6);
+        assert_eq!(staging.len(), 32 * 6 * VERTEX as usize);
+        let ptr_after_first = staging.as_ptr();
+        let cap_after_first = staging.capacity();
+
+        // Subsequent equal or smaller frames reuse the exact same heap allocation (zero realloc).
+        let count_small = pack_overlay_rects_into(&mut staging, (1280, 720), &batch_large[..12], true);
+        assert_eq!(count_small, 12 * 6);
+        assert_eq!(staging.len(), 12 * 6 * VERTEX as usize);
+        assert_eq!(staging.as_ptr(), ptr_after_first);
+        assert_eq!(staging.capacity(), cap_after_first);
+
+        // Empty or zero-size input clears cleanly without freeing capacity.
+        assert_eq!(pack_overlay_rects_into(&mut staging, (1280, 720), &[], false), 0);
+        assert!(staging.is_empty());
+        assert_eq!(staging.as_ptr(), ptr_after_first);
     }
 
     #[test]
