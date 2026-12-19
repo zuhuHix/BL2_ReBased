@@ -786,6 +786,8 @@ pub struct WeaponPackageIndex {
     by_class_by_path: BTreeMap<String, Vec<i32>>,
     by_outer: BTreeMap<i32, Vec<i32>>,
     decoded_props: RwLock<BTreeMap<i32, Option<Arc<Vec<PropEntry>>>>>,
+    #[cfg(test)]
+    prop_decode_count: AtomicUsize,
 }
 
 impl std::fmt::Debug for WeaponPackageIndex {
@@ -932,6 +934,8 @@ impl WeaponPackageIndex {
             by_class_by_path,
             by_outer,
             decoded_props: RwLock::new(BTreeMap::new()),
+            #[cfg(test)]
+            prop_decode_count: AtomicUsize::new(0),
         }
     }
 
@@ -1106,6 +1110,8 @@ impl WeaponPackageIndex {
                 return cached.clone();
             }
         }
+        #[cfg(test)]
+        self.prop_decode_count.fetch_add(1, Ordering::Relaxed);
         let decoded = read_export_entries(pkg, export_idx, typer).map(Arc::new);
         let mut guard = self.decoded_props.write().unwrap_or_else(|e| e.into_inner());
         guard
@@ -4394,16 +4400,41 @@ mod tests {
         assert!(Arc::ptr_eq(&cat1, &cat3), "normalized alias path must hit the same cache entry");
         assert_eq!(TEST_CATALOG_PARSE_COUNT.load(Ordering::Relaxed), parse_after_cold);
 
-        // Repeat `extract_firing_profile_from_package_objects` on the loaded Package reuses the cached Arc index.
+        // Repeat extraction on the loaded Package reuses both the cached Arc index and its
+        // per-index `decoded_props` cache with zero property re-decoding (per-instance counter
+        // is strictly isolated from unrelated parallel unit tests).
         let pkg = Package::load(&pkg_path).unwrap();
         let wt_path = cat1.entries[0].weapon_type_path.as_str();
         let q = WeaponPackageQuery::new(wt_path);
         let idx1 = WeaponPackageIndex::cached_for_package(&pkg);
-        let prof1 = extract_firing_profile_from_package_objects(&pkg, Some(&pkg), &q);
-        let idx2 = WeaponPackageIndex::cached_for_package(&pkg);
-        let prof2 = extract_firing_profile_from_package_objects(&pkg, Some(&pkg), &q);
-        assert!(Arc::ptr_eq(&idx1, &idx2), "cached WeaponPackageIndex must share Arc with zero rebuild");
+        let prof1 = idx1.extract_firing_profile(&pkg, Some(&pkg), Some(&idx1), &q);
+        let props_after_first = idx1.prop_decode_count.load(Ordering::Relaxed);
+        assert!(props_after_first > 0, "first extraction must populate per-index decoded_props");
+        let prof2 = idx1.extract_firing_profile(&pkg, Some(&pkg), Some(&idx1), &q);
+        assert_eq!(
+            idx1.prop_decode_count.load(Ordering::Relaxed),
+            props_after_first,
+            "repeat extraction must hit decoded_props with zero property re-decodes"
+        );
+        let wt_idx = idx1.find_export(wt_path).expect("wt export index");
+        let entries_a = idx1
+            .read_export_entries_cached(&pkg, wt_idx, firing_typer())
+            .expect("cached prop entries a");
+        let entries_b = idx1
+            .read_export_entries_cached(&pkg, wt_idx, firing_typer())
+            .expect("cached prop entries b");
+        assert!(
+            Arc::ptr_eq(&entries_a, &entries_b),
+            "read_export_entries_cached must share Arc<Vec<PropEntry>> on cache hit"
+        );
+        assert_eq!(
+            idx1.prop_decode_count.load(Ordering::Relaxed),
+            props_after_first,
+            "cached read_export_entries_cached must not increment prop_decode_count"
+        );
+        let prof_pub = extract_firing_profile_from_package_objects(&pkg, Some(&pkg), &q);
         assert_eq!(prof1, prof2);
+        assert_eq!(prof_pub, prof1);
         assert_eq!(prof1, cat1.entries[0].profile);
 
         // `clear_weapon_firing_cache()` drops cached entries so the next load re-parses cleanly.
