@@ -15,6 +15,8 @@ use std::sync::{Arc, mpsc};
 
 use ow_assets::anim_seq::load_anim_set;
 use ow_assets::animation::BoundClip;
+use ow_assets::gestalt_mesh::AssembledGestaltMesh;
+use ow_assets::mesh::read_mesh;
 use ow_assets::skeletal::{Bone, BoneTransform, Influence, SkeletalMesh, SkinSection, SkinVertex};
 use ow_assets::skeletal_lods::{
     NativeSkeletalMesh, SkeletalSocket, bind_sequence_by_bone_name, lod0_to_skeletal_mesh,
@@ -23,9 +25,11 @@ use ow_assets::story_cast::{
     align_root_track_to_bind_convention, extract_material_diffuses_for_skeletal_mesh_from_packages,
     extract_material_normals_for_skeletal_mesh_from_packages,
 };
+use ow_assets::texture::{GpuTexture, read_texture};
 use ow_core::num::{atan2_f64, cos_f64, sin_f64, sqrt_f64};
 use ow_core::{DetMap, DetSet};
 use ow_package::package::Package;
+use ow_package::props::NoArrayTypes;
 
 use crate::anim::gpu::{
     DEFAULT_WEAPON_INK_STRENGTH, DEFAULT_WEAPON_RIM_STRENGTH, MAX_BONES, SkinnedMaterialInput,
@@ -34,10 +38,15 @@ use crate::anim::gpu::{
 use crate::anim::pose::{Skeleton, Wrap};
 use crate::anim::skin::skin_matrices;
 use crate::frame::{Affine, Mat4, Placement, ToEngine};
-use crate::gear_visuals::GearVisualSpec;
+use crate::gear_visuals::{
+    AMMO_PICKUP_DIFFUSE_TEXTURE, CASH_PICKUP_FALLBACK_MESH, CASH_PICKUP_MESH,
+    ERIDIUM_PICKUP_DIFFUSE_TEXTURE, GearVisualSpec, HEALTH_VIAL_DIFFUSE_TEXTURE,
+    native_skeletal_to_assembled, static_mesh_to_assembled,
+};
 use crate::interact::{LootContainerMeshHint, LootContainerTransformUpdate};
-use crate::loadout::LoadoutSlot;
+use crate::loadout::{LoadoutSlot, WeaponFamily};
 use crate::loot::{LootPickup3dKind, LootPickup3dVisual};
+use crate::material::cap_texture_asset_mips;
 use crate::play::{GearSlotBuilder, WeaponSlotBuilder};
 use crate::render::Lighting;
 use crate::story_actors::{
@@ -690,13 +699,114 @@ pub fn load_container_socket_poses_for_cooked_dir(
     load_container_socket_poses_from_packages(&pkg_refs)
 }
 
+fn mat4_approx_eq(a: &Mat4, b: &Mat4, eps: f32) -> bool {
+    for c in 0..4 {
+        for r in 0..4 {
+            let va = a.cols[c][r];
+            let vb = b.cols[c][r];
+            if !va.is_finite() || !vb.is_finite() || (va - vb).abs() > eps {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn cap_gpu_texture_mips(tex: GpuTexture, max_mip_dim: u32) -> GpuTexture {
+    match tex {
+        GpuTexture::Rgba(asset) => GpuTexture::Rgba(cap_texture_asset_mips(asset, max_mip_dim)),
+        other => other,
+    }
+}
+
+/// Normalizes a slice of [`SkinnedMaterialSpec`]s once on template ingestion so repeated
+/// `build_slot` calls reuse pre-capped CPU [`GpuTexture`] mip chains with zero per-slot CPU
+/// downscaling or mip generation (**UNVERIFIED** host cache).
+fn prepare_cached_material_specs(
+    materials: Vec<SkinnedMaterialSpec>,
+    max_mip_dim: u32,
+) -> Vec<SkinnedMaterialSpec> {
+    materials
+        .into_iter()
+        .map(|mut spec| {
+            spec.gpu_diffuse = spec
+                .gpu_diffuse
+                .take()
+                .map(|t| cap_gpu_texture_mips(t, max_mip_dim))
+                .or_else(|| {
+                    spec.base
+                        .diffuse
+                        .take()
+                        .map(|t| GpuTexture::Rgba(cap_texture_asset_mips(t, max_mip_dim)))
+                });
+            spec.gpu_normal = spec
+                .gpu_normal
+                .take()
+                .map(|t| cap_gpu_texture_mips(t, max_mip_dim))
+                .or_else(|| {
+                    spec.base
+                        .normal
+                        .take()
+                        .map(|t| GpuTexture::Rgba(cap_texture_asset_mips(t, max_mip_dim)))
+                });
+            spec.gpu_emissive = spec
+                .gpu_emissive
+                .take()
+                .map(|t| cap_gpu_texture_mips(t, max_mip_dim))
+                .or_else(|| {
+                    spec.base
+                        .emissive
+                        .take()
+                        .map(|t| GpuTexture::Rgba(cap_texture_asset_mips(t, max_mip_dim)))
+                });
+            spec.gpu_masks = spec
+                .gpu_masks
+                .take()
+                .map(|t| cap_gpu_texture_mips(t, max_mip_dim))
+                .or_else(|| {
+                    spec.masks
+                        .take()
+                        .map(|t| GpuTexture::Rgba(cap_texture_asset_mips(t, max_mip_dim)))
+                });
+            spec.gpu_pattern = spec
+                .gpu_pattern
+                .take()
+                .map(|t| cap_gpu_texture_mips(t, max_mip_dim))
+                .or_else(|| {
+                    spec.pattern
+                        .take()
+                        .map(|t| GpuTexture::Rgba(cap_texture_asset_mips(t, max_mip_dim)))
+                });
+            spec.gpu_decal = spec
+                .gpu_decal
+                .take()
+                .map(|t| cap_gpu_texture_mips(t, max_mip_dim))
+                .or_else(|| {
+                    spec.decal
+                        .take()
+                        .map(|t| GpuTexture::Rgba(cap_texture_asset_mips(t, max_mip_dim)))
+                });
+            spec.gpu_reflect = spec
+                .gpu_reflect
+                .take()
+                .map(|t| cap_gpu_texture_mips(t, max_mip_dim))
+                .or_else(|| {
+                    spec.reflect
+                        .take()
+                        .map(|t| GpuTexture::Rgba(cap_texture_asset_mips(t, max_mip_dim)))
+                });
+            spec
+        })
+        .collect()
+}
+
 struct GpuLootTemplate {
-    hint: LootContainerMeshHint,
     mesh: SkeletalMesh,
     skeleton: Skeleton,
     normals: Vec<[f32; 3]>,
-    material_diffuses: Vec<Option<(u32, u32, Vec<u8>)>>,
-    material_normals: Vec<Option<(u32, u32, Vec<u8>)>>,
+    /// Pre-downscaled & mip-chained per-section material specs prepared ONCE when the template is
+    /// ingested so [`Self::build_slot`] never re-runs CPU `rgba_to_gpu_texture` mip generation.
+    prepared_materials: Vec<SkinnedMaterialSpec>,
     sockets: Vec<SkeletalSocket>,
     open_clip: Option<(BoundClip, f32)>,
 }
@@ -714,27 +824,9 @@ impl GpuLootTemplate {
         } else {
             bind_normals(&loaded.mesh)
         };
-        Some(Self {
-            hint: loaded.hint,
-            mesh: loaded.mesh,
-            skeleton,
-            normals,
-            material_diffuses: loaded.material_diffuses,
-            material_normals: loaded.material_normals,
-            sockets: loaded.sockets,
-            open_clip: loaded.open_clip,
-        })
-    }
-
-    fn build_slot(
-        &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        shared: Arc<SkinnedSharedPipelines>,
-    ) -> Result<SkinnedMesh, String> {
-        let fallback = fallback_color_for_hint(self.hint);
+        let fallback = fallback_color_for_hint(loaded.hint);
         let (ink_strength, rim_strength, specular_intensity) =
-            if self.hint == LootContainerMeshHint::BullymongPile {
+            if loaded.hint == LootContainerMeshHint::BullymongPile {
                 (
                     BULLYMONG_PILE_INK_STRENGTH,
                     BULLYMONG_PILE_RIM_STRENGTH,
@@ -747,33 +839,33 @@ impl GpuLootTemplate {
                     STORY_ACTOR_SPECULAR_INTENSITY,
                 )
             };
-        let max_section_mat = self
+        let max_section_mat = loaded
             .mesh
             .sections
             .iter()
             .map(|s| s.material.saturating_add(1))
             .max()
             .unwrap_or(0);
-        let slot_count = max_section_mat.max(self.mesh.materials.len()).max(1);
-        let mut specs = Vec::with_capacity(slot_count);
+        let slot_count = max_section_mat.max(loaded.mesh.materials.len()).max(1);
+        let mut prepared_materials = Vec::with_capacity(slot_count);
         for slot_idx in 0..slot_count {
-            let dif_label = format!("loot_{:?}_{slot_idx}_dif", self.hint);
-            let nrm_label = format!("loot_{:?}_{slot_idx}_nrm", self.hint);
-            let gpu_diffuse = self
+            let dif_label = format!("loot_{:?}_{slot_idx}_dif", loaded.hint);
+            let nrm_label = format!("loot_{:?}_{slot_idx}_nrm", loaded.hint);
+            let gpu_diffuse = loaded
                 .material_diffuses
                 .get(slot_idx)
                 .and_then(|opt| opt.as_ref())
                 .and_then(|(w, h, rgba)| {
                     rgba_to_gpu_texture(&dif_label, *w, *h, rgba, LOOT_CONTAINER_MIP_CAP)
                 });
-            let gpu_normal = self
+            let gpu_normal = loaded
                 .material_normals
                 .get(slot_idx)
                 .and_then(|opt| opt.as_ref())
                 .and_then(|(w, h, rgba)| {
                     rgba_to_gpu_texture(&nrm_label, *w, *h, rgba, LOOT_CONTAINER_MIP_CAP)
                 });
-            specs.push(SkinnedMaterialSpec {
+            prepared_materials.push(SkinnedMaterialSpec {
                 base: SkinnedMaterialInput {
                     color_fallback: fallback,
                     alpha_clip: None,
@@ -788,27 +880,56 @@ impl GpuLootTemplate {
                 ..SkinnedMaterialSpec::default()
             });
         }
+        Some(Self {
+            mesh: loaded.mesh,
+            skeleton,
+            normals,
+            prepared_materials,
+            sockets: loaded.sockets,
+            open_clip: loaded.open_clip,
+        })
+    }
+
+    fn build_slot(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        shared: Arc<SkinnedSharedPipelines>,
+    ) -> Result<SkinnedMesh, String> {
         SkinnedMesh::new_with_shared_pipelines_and_mip_cap(
             device,
             queue,
             shared,
             &self.mesh,
             Some(&self.normals),
-            &specs,
+            &self.prepared_materials,
             Some(LOOT_CONTAINER_MIP_CAP),
         )
     }
 }
 
+/// Pool slot wrapping a container [`SkinnedMesh`] with dirty-state tracking so stationary
+/// containers skip redundant GPU compute skinning dispatches and CPU `skeleton.sample` work
+/// (**UNVERIFIED** host render cache).
+struct ContainerPoolSlot {
+    mesh: SkinnedMesh,
+    skinned_once: bool,
+    last_skinned_open_fraction: f32,
+    last_world_mat: Option<Mat4>,
+    owner_container_id: Option<u32>,
+}
+
 /// Pooled GPU renderer for all cooked 3D skeletal loot containers in the active map.
 pub struct LootContainerMeshLayer {
     templates: DetMap<LootContainerMeshHint, GpuLootTemplate>,
-    pools: DetMap<LootContainerMeshHint, Vec<SkinnedMesh>>,
+    pools: DetMap<LootContainerMeshHint, Vec<ContainerPoolSlot>>,
     active_draws: Vec<(LootContainerMeshHint, usize)>,
     shared: Option<Arc<SkinnedSharedPipelines>>,
     /// Registered world placements keyed by container key (`object_path` or `id.to_string()`),
     /// backing [`Self::container_socket_world_pose`].
     container_poses: DetMap<String, (LootContainerMeshHint, [f32; 3], f32)>,
+    last_skin_dispatches: usize,
+    total_skin_dispatches: u64,
 }
 
 impl LootContainerMeshLayer {
@@ -819,7 +940,19 @@ impl LootContainerMeshLayer {
             active_draws: Vec::new(),
             shared: None,
             container_poses: DetMap::new(),
+            last_skin_dispatches: 0,
+            total_skin_dispatches: 0,
         }
+    }
+
+    /// Compute skinning dispatches recorded during the most recent [`Self::prepare`] call.
+    pub fn last_skin_dispatches(&self) -> usize {
+        self.last_skin_dispatches
+    }
+
+    /// Cumulative compute skinning dispatches recorded across all [`Self::prepare`] calls.
+    pub fn total_skin_dispatches(&self) -> u64 {
+        self.total_skin_dispatches
     }
 
     /// Registers a container's archetype and world placement `(pos_uu, yaw_rad)` under
@@ -951,6 +1084,7 @@ impl LootContainerMeshLayer {
         containers: &[LootContainerTransformUpdate],
     ) {
         self.active_draws.clear();
+        self.last_skin_dispatches = 0;
         if self.templates.is_empty() || containers.is_empty() {
             return;
         }
@@ -1009,46 +1143,103 @@ impl LootContainerMeshLayer {
         ranked.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         ranked.truncate(MAX_VISIBLE_LOOT_CONTAINERS);
 
-        let mut used_per_hint: DetMap<LootContainerMeshHint, usize> = DetMap::new();
+        // Group visible containers by archetype so each container stickily reuses its own pool
+        // slot across camera movement (avoiding spurious re-skins when distance order swaps).
+        let mut by_hint: DetMap<LootContainerMeshHint, Vec<usize>> = DetMap::new();
         for (_, c_idx) in ranked {
-            let c = &containers[c_idx];
-            let Some(tmpl) = self.templates.get(&c.mesh_hint) else {
+            by_hint
+                .entry(containers[c_idx].mesh_hint)
+                .or_default()
+                .push(c_idx);
+        }
+
+        for (hint, indices) in by_hint {
+            let Some(tmpl) = self.templates.get(&hint) else {
                 continue;
             };
-            let Some(world_mat) = story_actor_world_matrix(c.pos, c.yaw_rad, 1.0, 0.0) else {
-                continue;
-            };
-            let affines = if let Some((clip, dur)) = &tmpl.open_clip {
-                let frac = if c.lid_open_fraction.is_finite() {
+            let pool = self.pools.entry(hint).or_default();
+            let mut claimed = vec![false; pool.len()];
+            let mut assignments: Vec<Option<usize>> = vec![None; indices.len()];
+
+            // Pass 1: preserve existing slot ownership for visible containers.
+            for (pos, &c_idx) in indices.iter().enumerate() {
+                let cid = containers[c_idx].id;
+                if let Some(slot_idx) = pool
+                    .iter()
+                    .enumerate()
+                    .position(|(si, s)| !claimed[si] && s.owner_container_id == Some(cid))
+                {
+                    claimed[slot_idx] = true;
+                    assignments[pos] = Some(slot_idx);
+                }
+            }
+
+            // Pass 2: reuse any unclaimed slot or allocate a fresh slot on demand.
+            for (pos, &c_idx) in indices.iter().enumerate() {
+                let c = &containers[c_idx];
+                let Some(world_mat) = story_actor_world_matrix(c.pos, c.yaw_rad, 1.0, 0.0) else {
+                    continue;
+                };
+                let slot_idx = if let Some(si) = assignments[pos] {
+                    si
+                } else if let Some(free_si) = claimed.iter().position(|&used| !used) {
+                    claimed[free_si] = true;
+                    free_si
+                } else {
+                    match tmpl.build_slot(device, queue, Arc::clone(&shared)) {
+                        Ok(mesh) => {
+                            let new_idx = pool.len();
+                            pool.push(ContainerPoolSlot {
+                                mesh,
+                                skinned_once: false,
+                                last_skinned_open_fraction: f32::NAN,
+                                last_world_mat: None,
+                                owner_container_id: None,
+                            });
+                            claimed.push(true);
+                            new_idx
+                        }
+                        Err(_) => continue,
+                    }
+                };
+
+                let open_fraction = if c.lid_open_fraction.is_finite() {
                     c.lid_open_fraction.clamp(0.0, 1.0)
                 } else {
                     0.0
                 };
-                let t = f64::from(frac) * f64::from(*dur);
-                match tmpl.skeleton.sample(clip, t, Wrap::Clamp) {
-                    Ok(pose) => skin_matrices(&tmpl.skeleton, &pose),
-                    Err(_) => skin_matrices(&tmpl.skeleton, &tmpl.skeleton.bind_pose()),
-                }
-            } else {
-                skin_matrices(&tmpl.skeleton, &tmpl.skeleton.bind_pose())
-            };
-            let palette: Vec<Mat4> = affines.iter().map(ToEngine::to_engine).collect();
 
-            let pool = self.pools.entry(c.mesh_hint).or_default();
-            let slot_idx = *used_per_hint.get(&c.mesh_hint).unwrap_or(&0);
-            if slot_idx >= pool.len() {
-                match tmpl.build_slot(device, queue, Arc::clone(&shared)) {
-                    Ok(slot) => pool.push(slot),
-                    Err(_) => continue,
-                }
-            }
-            if let Some(slot) = pool.get(slot_idx) {
-                if slot.skin(queue, encoder, &palette, &world_mat).is_err() {
+                let Some(slot) = pool.get_mut(slot_idx) else {
                     continue;
+                };
+                let open_unchanged = slot.skinned_once
+                    && (open_fraction - slot.last_skinned_open_fraction).abs() < 1e-4;
+                let world_unchanged = slot
+                    .last_world_mat
+                    .is_some_and(|prev| mat4_approx_eq(&prev, &world_mat, 1e-5));
+                if !open_unchanged || !world_unchanged {
+                    let affines = if let Some((clip, dur)) = &tmpl.open_clip {
+                        let t = f64::from(open_fraction) * f64::from(*dur);
+                        match tmpl.skeleton.sample(clip, t, Wrap::Clamp) {
+                            Ok(pose) => skin_matrices(&tmpl.skeleton, &pose),
+                            Err(_) => skin_matrices(&tmpl.skeleton, &tmpl.skeleton.bind_pose()),
+                        }
+                    } else {
+                        skin_matrices(&tmpl.skeleton, &tmpl.skeleton.bind_pose())
+                    };
+                    let palette: Vec<Mat4> = affines.iter().map(ToEngine::to_engine).collect();
+                    if slot.mesh.skin(queue, encoder, &palette, &world_mat).is_err() {
+                        continue;
+                    }
+                    slot.skinned_once = true;
+                    slot.last_skinned_open_fraction = open_fraction;
+                    slot.last_world_mat = Some(world_mat);
+                    self.last_skin_dispatches += 1;
+                    self.total_skin_dispatches = self.total_skin_dispatches.saturating_add(1);
                 }
-                slot.set_view(queue, view_projection, lighting);
-                *used_per_hint.entry(c.mesh_hint).or_insert(0) = slot_idx + 1;
-                self.active_draws.push((c.mesh_hint, slot_idx));
+                slot.owner_container_id = Some(c.id);
+                slot.mesh.set_view(queue, view_projection, lighting);
+                self.active_draws.push((hint, slot_idx));
             }
         }
     }
@@ -1057,7 +1248,7 @@ impl LootContainerMeshLayer {
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
         for &(hint, slot_idx) in &self.active_draws {
             if let Some(slot) = self.pools.get(&hint).and_then(|p| p.get(slot_idx)) {
-                slot.draw_in(pass);
+                slot.mesh.draw_in(pass);
             }
         }
     }
@@ -1192,6 +1383,7 @@ pub fn mesh_ground_lift_z_uu(mesh: &SkeletalMesh) -> f32 {
     }
 }
 
+#[derive(Debug, Clone)]
 struct WorldPickupTemplate {
     mesh: SkeletalMesh,
     normals: Vec<[f32; 3]>,
@@ -1201,8 +1393,12 @@ struct WorldPickupTemplate {
 }
 
 impl WorldPickupTemplate {
-    fn from_visual_slot(slot: WeaponVisualSlot) -> Option<Self> {
-        let mesh = slot.assembled.mesh;
+    fn from_assembled_and_materials(
+        assembled: AssembledGestaltMesh,
+        materials: Vec<SkinnedMaterialSpec>,
+        bind_palette: Option<Vec<Mat4>>,
+    ) -> Option<Self> {
+        let mesh = assembled.mesh;
         if mesh.bones.is_empty()
             || mesh.bones.len() > MAX_BONES
             || mesh.vertices.is_empty()
@@ -1211,26 +1407,25 @@ impl WorldPickupTemplate {
             return None;
         }
         let ground_lift_z_uu = mesh_ground_lift_z_uu(&mesh);
-        let normals = if slot.assembled.normals.len() == mesh.vertices.len()
-            && slot
-                .assembled
+        let normals = if assembled.normals.len() == mesh.vertices.len()
+            && assembled
                 .normals
                 .iter()
                 .all(|n| n.iter().all(|c| c.is_finite()))
         {
-            slot.assembled.normals
+            assembled.normals
         } else {
             bind_normals(&mesh)
         };
-        let materials = if slot.materials.is_empty() {
+        let raw_materials = if materials.is_empty() {
             vec![SkinnedMaterialSpec::flat([0.62, 0.64, 0.68])]
         } else {
-            slot.materials
+            materials
         };
-        let bind_palette = if slot.bind_palette.len() == mesh.bones.len() {
-            slot.bind_palette
-        } else {
-            vec![Mat4::IDENTITY; mesh.bones.len()]
+        let materials = prepare_cached_material_specs(raw_materials, WORLD_PICKUP_MIP_CAP);
+        let bind_palette = match bind_palette {
+            Some(p) if p.len() == mesh.bones.len() => p,
+            _ => vec![Mat4::IDENTITY; mesh.bones.len()],
         };
         Some(Self {
             mesh,
@@ -1239,6 +1434,10 @@ impl WorldPickupTemplate {
             bind_palette,
             ground_lift_z_uu,
         })
+    }
+
+    fn from_visual_slot(slot: WeaponVisualSlot) -> Option<Self> {
+        Self::from_assembled_and_materials(slot.assembled, slot.materials, Some(slot.bind_palette))
     }
 
     /// Crisp 3D fallback pickup box (`16 x 10 x 10 uu`, Z-grounded at `0..10 uu`) used when a
@@ -1351,20 +1550,509 @@ impl WorldPickupTemplate {
     }
 }
 
+/// Returns the 11 canonical `Startup.upk` static pickup [`GearVisualSpec`] entries (`CashPickup`,
+/// 6 ammo box types, `GrenadePickup`, `HealthVial`, `EridiumBar`, `EridiumContainer`) pre-decoded
+/// by [`load_static_pickup_catalog_from_packages`] (**UNVERIFIED**).
+pub fn static_pickup_catalog_specs() -> Vec<GearVisualSpec> {
+    vec![
+        GearVisualSpec::ammo_pickup(WeaponFamily::Pistol, false),
+        GearVisualSpec::ammo_pickup(WeaponFamily::Smg, false),
+        GearVisualSpec::ammo_pickup(WeaponFamily::AssaultRifle, false),
+        GearVisualSpec::ammo_pickup(WeaponFamily::Shotgun, false),
+        GearVisualSpec::ammo_pickup(WeaponFamily::SniperRifle, false),
+        GearVisualSpec::ammo_pickup(WeaponFamily::Launcher, false),
+        GearVisualSpec::ammo_pickup(WeaponFamily::Pistol, true),
+        GearVisualSpec::health_vial(),
+        GearVisualSpec::cash_pickup(),
+        GearVisualSpec::eridium_bar(),
+        GearVisualSpec::eridium_container(),
+    ]
+}
+
+/// CPU-only pre-decoded catalog of static 3D world pickup meshes (`CashPickup`, 6 `AmmoPickup`s,
+/// `GrenadePickup`, `HealthVial`, `EridiumBar`, `EridiumContainer`) produced off the render thread
+/// via [`load_static_pickup_catalog_from_packages`] and ingested into [`WorldPickupMeshLayer`] via
+/// [`WorldPickupMeshLayer::ingest_prewarmed_catalog`] with **ZERO** `DefStore::open` stalls on the
+/// render thread (**UNVERIFIED**).
+#[derive(Debug, Clone, Default)]
+pub struct PrewarmedStaticPickupCatalog {
+    entries: DetMap<GearVisualSpec, WorldPickupTemplate>,
+}
+
+impl PrewarmedStaticPickupCatalog {
+    pub fn new() -> Self {
+        Self {
+            entries: DetMap::new(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn contains(&self, spec: &GearVisualSpec) -> bool {
+        self.entries.contains_key(spec)
+    }
+
+    /// Inserts a pre-decoded [`WeaponVisualSlot`] into this catalog under `spec`. Returns `true`
+    /// if the mesh was valid and stored.
+    pub fn insert_slot(&mut self, spec: GearVisualSpec, slot: WeaponVisualSlot) -> bool {
+        let Some(tmpl) = WorldPickupTemplate::from_visual_slot(slot) else {
+            return false;
+        };
+        self.entries.insert(spec, tmpl);
+        true
+    }
+
+    /// Inserts a pre-decoded [`AssembledGestaltMesh`] + per-section material specs directly into
+    /// this catalog under `spec`. Returns `true` if the mesh was valid and stored.
+    pub fn insert_assembled(
+        &mut self,
+        spec: GearVisualSpec,
+        assembled: AssembledGestaltMesh,
+        materials: Vec<SkinnedMaterialSpec>,
+    ) -> bool {
+        let Some(tmpl) = WorldPickupTemplate::from_assembled_and_materials(assembled, materials, None)
+        else {
+            return false;
+        };
+        self.entries.insert(spec, tmpl);
+        true
+    }
+}
+
+/// Background worker handle pre-decoding [`PrewarmedStaticPickupCatalog`] off the main thread
+/// directly from already-open `Arc<Package>` handles (e.g. `Startup.upk`) with zero `DefStore::open`
+/// calls.
+pub struct StaticPickupCatalogLoadHandle {
+    rx: mpsc::Receiver<PrewarmedStaticPickupCatalog>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl StaticPickupCatalogLoadHandle {
+    /// Spawns a background thread decoding all 11 static world pickup meshes & mip-capped textures
+    /// directly from `pkgs` (with optional `tfc_dir` for external TFC streaming mips).
+    pub fn spawn_from_packages(pkgs: Vec<Arc<Package>>, tfc_dir: Option<PathBuf>) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let join = std::thread::Builder::new()
+            .name("ow-static-pickups".into())
+            .spawn(move || {
+                let pkg_refs: Vec<&Package> = pkgs.iter().map(Arc::as_ref).collect();
+                let catalog =
+                    load_static_pickup_catalog_from_packages(&pkg_refs, tfc_dir.as_deref());
+                let _ = tx.send(catalog);
+            })
+            .ok();
+        Self { rx, join }
+    }
+
+    /// Non-blocking poll for the completed [`PrewarmedStaticPickupCatalog`].
+    pub fn try_take(&mut self) -> Option<PrewarmedStaticPickupCatalog> {
+        match self.rx.try_recv() {
+            Ok(catalog) => {
+                if let Some(j) = self.join.take() {
+                    let _ = j.join();
+                }
+                Some(catalog)
+            }
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                if let Some(j) = self.join.take() {
+                    let _ = j.join();
+                }
+                Some(PrewarmedStaticPickupCatalog::new())
+            }
+        }
+    }
+
+    /// Returns `true` while the background catalog decode thread is still running.
+    pub fn is_pending(&self) -> bool {
+        self.join.is_some()
+    }
+}
+
+impl Drop for StaticPickupCatalogLoadHandle {
+    fn drop(&mut self) {
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+fn find_pickup_mesh_export(pkgs: &[&Package], path: &str) -> Option<(usize, i32, bool)> {
+    let short = path.trim();
+    let short = short.rsplit_once(':').map_or(short, |(_, tail)| tail.trim());
+    if short.is_empty() {
+        return None;
+    }
+    let leaf = short.rsplit('.').next().unwrap_or(short);
+    let mut leaf_fallback: Option<(usize, i32, bool)> = None;
+    for (pkg_idx, &pkg) in pkgs.iter().enumerate() {
+        for idx in 1..=pkg.exports.len() {
+            let Ok(exp) = i32::try_from(idx) else { break };
+            let Some(cls_leaf) = export_class_leaf(pkg, exp) else {
+                continue;
+            };
+            let is_static = match cls_leaf.as_str() {
+                "StaticMesh" | "WiringMesh" => true,
+                "SkeletalMesh" => false,
+                _ => continue,
+            };
+            let Ok(exp_path) = pkg.path_of(exp) else {
+                continue;
+            };
+            if exp_path.eq_ignore_ascii_case(short) {
+                return Some((pkg_idx, exp, is_static));
+            }
+            let exp_leaf = exp_path.rsplit('.').next().unwrap_or(&exp_path);
+            if leaf_fallback.is_none() && exp_leaf.eq_ignore_ascii_case(leaf) {
+                leaf_fallback = Some((pkg_idx, exp, is_static));
+            }
+        }
+    }
+    leaf_fallback
+}
+
+fn find_texture2d_export_in_packages(pkgs: &[&Package], path: &str) -> Option<(usize, i32)> {
+    let short = path.trim();
+    let short = short.rsplit_once(':').map_or(short, |(_, tail)| tail.trim());
+    if short.is_empty() {
+        return None;
+    }
+    let leaf = short.rsplit('.').next().unwrap_or(short);
+    let mut leaf_fallback: Option<(usize, i32)> = None;
+    for (pkg_idx, &pkg) in pkgs.iter().enumerate() {
+        for idx in 1..=pkg.exports.len() {
+            let Ok(exp) = i32::try_from(idx) else { break };
+            if export_class_leaf(pkg, exp).as_deref() != Some("Texture2D") {
+                continue;
+            }
+            let Ok(exp_path) = pkg.path_of(exp) else {
+                continue;
+            };
+            if exp_path.eq_ignore_ascii_case(short) {
+                return Some((pkg_idx, exp));
+            }
+            let exp_leaf = exp_path.rsplit('.').next().unwrap_or(&exp_path);
+            if leaf_fallback.is_none() && exp_leaf.eq_ignore_ascii_case(leaf) {
+                leaf_fallback = Some((pkg_idx, exp));
+            }
+        }
+    }
+    leaf_fallback
+}
+
+fn fallback_diffuse_path_for_static_spec(spec: &GearVisualSpec) -> Option<&'static str> {
+    let mesh = spec.skeletal_mesh_path.as_deref()?.to_ascii_lowercase();
+    if mesh.contains("ammopickup") || mesh.contains("grenadepickup") {
+        Some(AMMO_PICKUP_DIFFUSE_TEXTURE)
+    } else if mesh.contains("healthvial") {
+        Some(HEALTH_VIAL_DIFFUSE_TEXTURE)
+    } else if mesh.contains("eridium") {
+        Some(ERIDIUM_PICKUP_DIFFUSE_TEXTURE)
+    } else {
+        None
+    }
+}
+
+fn fallback_tint_for_static_spec(spec: &GearVisualSpec) -> [f32; 3] {
+    let mesh = spec
+        .skeletal_mesh_path
+        .as_deref()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if mesh.contains("cash") || mesh.contains("money") {
+        [0.32, 0.62, 0.28]
+    } else if mesh.contains("healthvial") {
+        [0.85, 0.18, 0.20]
+    } else if mesh.contains("eridium") {
+        [0.58, 0.22, 0.88]
+    } else if mesh.contains("grenade") {
+        [0.36, 0.50, 0.26]
+    } else {
+        [0.64, 0.56, 0.34]
+    }
+}
+
+/// Pre-decodes all 11 static world pickup meshes (`CashPickup`, 6 `AmmoPickup`s, `GrenadePickup`,
+/// `HealthVial`, `EridiumBar`, `EridiumContainer`) directly from already-open `pkgs` (such as
+/// `Startup.upk`) with **ZERO** `DefStore::open` calls and per-material texture deduplication
+/// (**UNVERIFIED** host prewarm path).
+pub fn load_static_pickup_catalog_from_packages(
+    pkgs: &[&Package],
+    tfc_dir: Option<&Path>,
+) -> PrewarmedStaticPickupCatalog {
+    let mut catalog = PrewarmedStaticPickupCatalog::new();
+    if pkgs.is_empty() {
+        return catalog;
+    }
+
+    // Deduplicate decoded + mip-capped `(diffuse, normal)` textures by material/texture key across
+    // all 11 static pickups so shared atlases (`AmmoPickups_Dif`, `Eridium_Pickups`) decode ONCE.
+    let mut mat_tex_cache: DetMap<String, (Option<GpuTexture>, Option<GpuTexture>)> = DetMap::new();
+    let tfc_root = tfc_dir.unwrap_or_else(|| Path::new(""));
+
+    for spec in static_pickup_catalog_specs() {
+        let Some(mesh_path) = spec.skeletal_mesh_path.as_deref() else {
+            continue;
+        };
+        let found = find_pickup_mesh_export(pkgs, mesh_path).or_else(|| {
+            mesh_path
+                .eq_ignore_ascii_case(CASH_PICKUP_MESH)
+                .then(|| find_pickup_mesh_export(pkgs, CASH_PICKUP_FALLBACK_MESH))
+                .flatten()
+        });
+        let Some((pkg_idx, exp, is_static)) = found else {
+            continue;
+        };
+        let assembled = if is_static {
+            let Ok(asset) = read_mesh(pkgs[pkg_idx], exp, 4, &NoArrayTypes) else {
+                continue;
+            };
+            let Ok(a) = static_mesh_to_assembled(&asset) else {
+                continue;
+            };
+            a
+        } else {
+            let Ok(native) = lod0_to_skeletal_mesh(pkgs[pkg_idx], exp) else {
+                continue;
+            };
+            let Ok(a) = native_skeletal_to_assembled(&native) else {
+                continue;
+            };
+            a
+        };
+
+        let max_section_mat = assembled
+            .mesh
+            .sections
+            .iter()
+            .map(|s| s.material.saturating_add(1))
+            .max()
+            .unwrap_or(0);
+        let slot_count = max_section_mat.max(assembled.material_paths.len()).max(1);
+        let fallback_col = fallback_tint_for_static_spec(&spec);
+
+        let mut resolved_mat_keys: Vec<String> = Vec::with_capacity(slot_count);
+        for slot_idx in 0..slot_count {
+            let key = if slot_idx == 0 {
+                spec.material_path
+                    .as_deref()
+                    .or_else(|| assembled.material_paths.first().map(String::as_str))
+                    .unwrap_or("None")
+            } else {
+                assembled
+                    .material_paths
+                    .get(slot_idx)
+                    .map(String::as_str)
+                    .unwrap_or("None")
+            };
+            resolved_mat_keys.push(key.to_ascii_lowercase());
+        }
+
+        let needs_extract = resolved_mat_keys
+            .iter()
+            .any(|k| !mat_tex_cache.contains_key(k));
+        if needs_extract {
+            let native_for_mats = NativeSkeletalMesh::new(
+                assembled.mesh.clone(),
+                assembled.normals.clone(),
+                assembled.material_paths.clone(),
+                Vec::new(),
+                [0.0; 3],
+                [0.0; 3],
+            );
+            let overrides: Vec<&str> = spec.material_path.as_deref().into_iter().collect();
+            let diffuses = extract_material_diffuses_for_skeletal_mesh_from_packages(
+                pkgs,
+                &native_for_mats,
+                &overrides,
+                tfc_dir,
+            );
+            let normals = extract_material_normals_for_skeletal_mesh_from_packages(
+                pkgs,
+                &native_for_mats,
+                &overrides,
+                tfc_dir,
+            );
+            for (slot_idx, cache_key) in resolved_mat_keys.iter().enumerate() {
+                if mat_tex_cache.contains_key(cache_key) {
+                    continue;
+                }
+                let mut gpu_diffuse = diffuses
+                    .get(slot_idx)
+                    .and_then(|opt| opt.as_ref())
+                    .and_then(|(w, h, rgba)| {
+                        rgba_to_gpu_texture(
+                            &format!("static_pickup_{cache_key}_dif"),
+                            *w,
+                            *h,
+                            rgba,
+                            WORLD_PICKUP_MIP_CAP,
+                        )
+                    });
+                if gpu_diffuse.is_none()
+                    && slot_idx == 0
+                    && let Some(tex_path) = fallback_diffuse_path_for_static_spec(&spec)
+                    && let Some((t_pkg_idx, t_exp)) =
+                        find_texture2d_export_in_packages(pkgs, tex_path)
+                    && let Ok(tex) =
+                        read_texture(pkgs[t_pkg_idx], t_exp, 4, &NoArrayTypes, tfc_root)
+                {
+                    gpu_diffuse = Some(GpuTexture::Rgba(cap_texture_asset_mips(
+                        tex,
+                        WORLD_PICKUP_MIP_CAP,
+                    )));
+                }
+                let gpu_normal = normals
+                    .get(slot_idx)
+                    .and_then(|opt| opt.as_ref())
+                    .and_then(|(w, h, rgba)| {
+                        rgba_to_gpu_texture(
+                            &format!("static_pickup_{cache_key}_nrm"),
+                            *w,
+                            *h,
+                            rgba,
+                            WORLD_PICKUP_MIP_CAP,
+                        )
+                    });
+                mat_tex_cache.insert(cache_key.clone(), (gpu_diffuse, gpu_normal));
+            }
+        }
+
+        let mut materials = Vec::with_capacity(slot_count);
+        for cache_key in &resolved_mat_keys {
+            let (gpu_diffuse, gpu_normal) = mat_tex_cache
+                .get(cache_key)
+                .cloned()
+                .unwrap_or((None, None));
+            materials.push(SkinnedMaterialSpec {
+                base: SkinnedMaterialInput {
+                    color_fallback: fallback_col,
+                    alpha_clip: None,
+                    ..SkinnedMaterialInput::default()
+                },
+                gpu_diffuse,
+                gpu_normal,
+                ink_strength: DEFAULT_WEAPON_INK_STRENGTH,
+                rim_strength: DEFAULT_WEAPON_RIM_STRENGTH,
+                specular_intensity: 0.42,
+                specular_power: 32.0,
+                ..SkinnedMaterialSpec::default()
+            });
+        }
+
+        let _ = catalog.insert_assembled(spec, assembled, materials);
+    }
+
+    catalog
+}
+
+/// Non-blocking decode request queued off the render thread when [`WorldPickupMeshLayer`] encounters
+/// an uncached dynamically rolled weapon or gear pickup (**UNVERIFIED**).
+#[derive(Debug, Clone)]
+pub enum PickupDecodeRequest {
+    Gear {
+        spec: GearVisualSpec,
+        rarity_color: [f32; 3],
+    },
+    Weapon {
+        signature: String,
+        slot: Box<LoadoutSlot>,
+    },
+}
+
+/// Pure CPU (`Send + Sync`) response delivered back to [`WorldPickupMeshLayer`] via non-blocking
+/// `try_recv` after a background worker decodes a [`PickupDecodeRequest`].
+#[derive(Debug, Clone)]
+pub struct PickupDecodeResponse {
+    key: WorldPickupMeshKey,
+    template: Option<WorldPickupTemplate>,
+}
+
+impl PickupDecodeResponse {
+    /// Builds a response for a decoded gear/static pickup [`WeaponVisualSlot`].
+    pub fn from_gear_slot(spec: GearVisualSpec, slot: Option<WeaponVisualSlot>) -> Self {
+        Self {
+            key: WorldPickupMeshKey::StaticOrGear(spec),
+            template: slot.and_then(WorldPickupTemplate::from_visual_slot),
+        }
+    }
+
+    /// Builds a response for a decoded dynamically rolled weapon [`WeaponVisualSlot`].
+    pub fn from_weapon_slot(
+        signature: impl Into<String>,
+        slot: Option<WeaponVisualSlot>,
+    ) -> Self {
+        Self {
+            key: WorldPickupMeshKey::Weapon(signature.into()),
+            template: slot.and_then(WorldPickupTemplate::from_visual_slot),
+        }
+    }
+
+    /// Builds a response matching `req` from an optional decoded [`WeaponVisualSlot`].
+    pub fn from_request(req: &PickupDecodeRequest, slot: Option<WeaponVisualSlot>) -> Self {
+        match req {
+            PickupDecodeRequest::Gear { spec, .. } => Self::from_gear_slot(spec.clone(), slot),
+            PickupDecodeRequest::Weapon { signature, .. } => {
+                Self::from_weapon_slot(signature.clone(), slot)
+            }
+        }
+    }
+
+    /// Builds a response matching `req` directly from an optional `(AssembledGestaltMesh, Vec<SkinnedMaterialSpec>)`.
+    pub fn from_request_assembled(
+        req: &PickupDecodeRequest,
+        assembled: Option<(AssembledGestaltMesh, Vec<SkinnedMaterialSpec>)>,
+    ) -> Self {
+        let key = match req {
+            PickupDecodeRequest::Gear { spec, .. } => WorldPickupMeshKey::StaticOrGear(spec.clone()),
+            PickupDecodeRequest::Weapon { signature, .. } => {
+                WorldPickupMeshKey::Weapon(signature.clone())
+            }
+        };
+        let template = assembled.and_then(|(a, mats)| {
+            WorldPickupTemplate::from_assembled_and_materials(a, mats, None)
+        });
+        Self { key, template }
+    }
+}
+
+/// Pool slot wrapping a rigid 3D pickup [`SkinnedMesh`] with skin-once dirty tracking so stationary
+/// pickups dispatch compute skinning ONLY ONCE when created/placed and 0 times on subsequent frames
+/// (**UNVERIFIED** host render cache).
+struct PickupPoolSlot {
+    mesh: SkinnedMesh,
+    skinned_once: bool,
+    last_world_mat: Option<Mat4>,
+    owner_pickup_id: Option<u64>,
+}
+
 /// Pooled 3D GPU mesh renderer for world-space loot pickups (`CashPickup`, `AmmoPickup`,
 /// `HealthVial`, `EridiumBar`, `EridiumContainer`, shields, grenade mods, class mods, relics, and
 /// rolled weapons) rendered alongside [`LootContainerMeshLayer`] in `PlayDrawer` (**UNVERIFIED**).
 ///
-/// Lazily decodes and caches cooked pickup meshes via [`GearSlotBuilder`] / [`WeaponSlotBuilder`],
-/// falling back cleanly to a tinted 3D pickup box when packages or builders are unavailable (zero
-/// panics in headless or synthetic test runs).
+/// Supports prewarmed static pickup catalogs ([`Self::ingest_prewarmed_catalog`]) and an optional
+/// non-blocking background decode worker ([`Self::attach_async_decoder`] / [`Self::attach_async_channel`])
+/// so dynamically rolled pickups render a tinted 3D fallback box at `0.0 ms` while decoding off the
+/// render thread without ever stalling the main loop.
 pub struct WorldPickupMeshLayer {
     templates: DetMap<WorldPickupMeshKey, WorldPickupTemplate>,
     failed_keys: DetSet<WorldPickupMeshKey>,
-    pools: DetMap<WorldPickupMeshKey, Vec<SkinnedMesh>>,
+    pending_async_keys: DetSet<WorldPickupMeshKey>,
+    pools: DetMap<WorldPickupMeshKey, Vec<PickupPoolSlot>>,
     active_draws: Vec<(WorldPickupMeshKey, usize)>,
     shared: Option<Arc<SkinnedSharedPipelines>>,
     gear_base_cache: DetMap<String, NativeSkeletalMesh>,
+    async_req_tx: Option<mpsc::Sender<PickupDecodeRequest>>,
+    async_res_rx: Option<mpsc::Receiver<PickupDecodeResponse>>,
+    async_worker: Option<std::thread::JoinHandle<()>>,
+    last_skin_dispatches: usize,
+    total_skin_dispatches: u64,
 }
 
 impl WorldPickupMeshLayer {
@@ -1372,10 +2060,16 @@ impl WorldPickupMeshLayer {
         Self {
             templates: DetMap::new(),
             failed_keys: DetSet::new(),
+            pending_async_keys: DetSet::new(),
             pools: DetMap::new(),
             active_draws: Vec::new(),
             shared: None,
             gear_base_cache: DetMap::new(),
+            async_req_tx: None,
+            async_res_rx: None,
+            async_worker: None,
+            last_skin_dispatches: 0,
+            total_skin_dispatches: 0,
         }
     }
 
@@ -1387,9 +2081,134 @@ impl WorldPickupMeshLayer {
         !self.active_draws.is_empty()
     }
 
+    /// Compute skinning dispatches recorded during the most recent `prepare` / `prepare_nonblocking` call.
+    pub fn last_skin_dispatches(&self) -> usize {
+        self.last_skin_dispatches
+    }
+
+    /// Cumulative compute skinning dispatches recorded across all `prepare` / `prepare_nonblocking` calls.
+    pub fn total_skin_dispatches(&self) -> u64 {
+        self.total_skin_dispatches
+    }
+
+    /// Returns `true` if a non-blocking background decode channel or worker is attached.
+    pub fn has_async_decoder(&self) -> bool {
+        self.async_req_tx.is_some() && self.async_res_rx.is_some()
+    }
+
+    /// Number of dynamic pickup mesh decode requests currently queued in the background channel.
+    pub fn pending_async_count(&self) -> usize {
+        self.pending_async_keys.len()
+    }
+
+    /// Ingests a pre-decoded [`PrewarmedStaticPickupCatalog`] into the template cache so all static
+    /// pickups resolve immediately on the render thread with zero `DefStore::open` or builder calls.
+    /// Returns the number of templates ingested.
+    pub fn ingest_prewarmed_catalog(&mut self, catalog: PrewarmedStaticPickupCatalog) -> usize {
+        let mut count = 0usize;
+        for (spec, tmpl) in catalog.entries {
+            let key = WorldPickupMeshKey::StaticOrGear(spec);
+            self.failed_keys.remove(&key);
+            self.pending_async_keys.remove(&key);
+            self.pools.remove(&key);
+            self.templates.insert(key, tmpl);
+            count += 1;
+        }
+        count
+    }
+
+    /// Spawns a persistent background decode worker thread driven by `decoder`. While attached,
+    /// cache misses enqueue [`PickupDecodeRequest`]s off the render thread and render a tinted
+    /// `FallbackBox` (`0.0 ms`) until [`Self::drain_async_results`] receives the decoded template.
+    pub fn attach_async_decoder<F>(&mut self, mut decoder: F)
+    where
+        F: FnMut(PickupDecodeRequest) -> Option<WeaponVisualSlot> + Send + 'static,
+    {
+        self.detach_async_decoder();
+        let (req_tx, req_rx) = mpsc::channel::<PickupDecodeRequest>();
+        let (res_tx, res_rx) = mpsc::channel::<PickupDecodeResponse>();
+        let worker = std::thread::Builder::new()
+            .name("ow-world-pickup-decode".into())
+            .spawn(move || {
+                while let Ok(req) = req_rx.recv() {
+                    let built = decoder(req.clone());
+                    let resp = PickupDecodeResponse::from_request(&req, built);
+                    if res_tx.send(resp).is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok();
+        if let Some(handle) = worker {
+            self.async_req_tx = Some(req_tx);
+            self.async_res_rx = Some(res_rx);
+            self.async_worker = Some(handle);
+        }
+    }
+
+    /// Attaches an externally managed non-blocking decode channel pair `(req_tx, res_rx)`.
+    pub fn attach_async_channel(
+        &mut self,
+        req_tx: mpsc::Sender<PickupDecodeRequest>,
+        res_rx: mpsc::Receiver<PickupDecodeResponse>,
+    ) {
+        self.detach_async_decoder();
+        self.async_req_tx = Some(req_tx);
+        self.async_res_rx = Some(res_rx);
+    }
+
+    /// Detaches any attached background decode worker/channel, cleanly joining an owned worker thread.
+    pub fn detach_async_decoder(&mut self) {
+        self.async_req_tx = None;
+        self.async_res_rx = None;
+        self.pending_async_keys.clear();
+        if let Some(j) = self.async_worker.take() {
+            let _ = j.join();
+        }
+    }
+
+    /// Non-blocking poll draining completed [`PickupDecodeResponse`]s from the attached async
+    /// channel into the template cache. Returns the number of newly cached templates.
+    pub fn drain_async_results(&mut self) -> usize {
+        let mut ingested = 0usize;
+        let mut disconnected = false;
+        if let Some(rx) = self.async_res_rx.as_ref() {
+            loop {
+                match rx.try_recv() {
+                    Ok(resp) => {
+                        self.pending_async_keys.remove(&resp.key);
+                        if let Some(tmpl) = resp.template {
+                            self.failed_keys.remove(&resp.key);
+                            self.pools.remove(&resp.key);
+                            self.templates.insert(resp.key, tmpl);
+                            ingested += 1;
+                        } else {
+                            self.failed_keys.insert(resp.key);
+                        }
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if disconnected {
+            self.async_req_tx = None;
+            self.async_res_rx = None;
+            self.pending_async_keys.clear();
+            if let Some(j) = self.async_worker.take() {
+                let _ = j.join();
+            }
+        }
+        ingested
+    }
+
     pub fn clear_cache(&mut self) {
         self.templates.clear();
         self.failed_keys.clear();
+        self.pending_async_keys.clear();
         self.pools.clear();
         self.active_draws.clear();
         self.gear_base_cache.clear();
@@ -1401,6 +2220,7 @@ impl WorldPickupMeshLayer {
         gear_builder: &mut Option<&mut GearSlotBuilder>,
         weapon_builder: &mut Option<&mut WeaponSlotBuilder>,
         prewarmed_startup: Option<&Package>,
+        nonblocking_only: bool,
     ) -> WorldPickupMeshKey {
         let primary_key = match &pickup.kind {
             LootPickup3dKind::StaticPickup { spec, .. } | LootPickup3dKind::Gear { spec, .. } => {
@@ -1413,6 +2233,39 @@ impl WorldPickupMeshLayer {
 
         if self.templates.contains_key(&primary_key) {
             return primary_key;
+        }
+
+        // When an async worker/channel is attached (or caller requested strict non-blocking mode),
+        // NEVER invoke synchronous `.upk` / `DefStore::open` builders on the render thread: enqueue
+        // the decode off-thread and render the tinted FallbackBox (`0.0 ms`) until `try_recv` lands.
+        if self.has_async_decoder() || nonblocking_only {
+            if !self.failed_keys.contains(&primary_key)
+                && !self.pending_async_keys.contains(&primary_key)
+                && let Some(tx) = self.async_req_tx.as_ref()
+            {
+                let req = match &pickup.kind {
+                    LootPickup3dKind::StaticPickup { spec, rarity_color }
+                    | LootPickup3dKind::Gear {
+                        spec, rarity_color, ..
+                    } => PickupDecodeRequest::Gear {
+                        spec: spec.clone(),
+                        rarity_color: *rarity_color,
+                    },
+                    LootPickup3dKind::Weapon { slot } => PickupDecodeRequest::Weapon {
+                        signature: weapon_pickup_cache_signature(slot),
+                        slot: slot.clone(),
+                    },
+                };
+                if tx.send(req).is_ok() {
+                    self.pending_async_keys.insert(primary_key);
+                }
+            }
+            let rgb = fallback_rgb_for_pickup(&pickup.kind);
+            let fb_key = WorldPickupMeshKey::FallbackBox(quantize_rgb_u8(rgb));
+            self.templates
+                .entry(fb_key.clone())
+                .or_insert_with(|| WorldPickupTemplate::fallback_box(rgb));
+            return fb_key;
         }
 
         if !self.failed_keys.contains(&primary_key) {
@@ -1467,10 +2320,79 @@ impl WorldPickupMeshLayer {
         fb_key
     }
 
+    /// Strict non-blocking variant of [`Self::prepare`] that never calls synchronous `.upk` /
+    /// `DefStore::open` builders on the render thread: drains any completed background decodes,
+    /// renders prewarmed/cached 3D meshes immediately, and queues misses to the attached async
+    /// channel while drawing a tinted `FallbackBox` (`0.0 ms`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_nonblocking(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target_format: wgpu::TextureFormat,
+        shared_pipelines: Option<Arc<SkinnedSharedPipelines>>,
+        view_projection: &Mat4,
+        camera_eye_uu: [f32; 3],
+        lighting: &Lighting,
+        pickups: &[LootPickup3dVisual],
+    ) {
+        self.prepare_inner(
+            device,
+            queue,
+            encoder,
+            target_format,
+            shared_pipelines,
+            view_projection,
+            camera_eye_uu,
+            lighting,
+            pickups,
+            None,
+            None,
+            None,
+            true,
+        );
+    }
+
     /// Updates world transforms and lazily caches/uploads GPU meshes for the nearest visible 3D
-    /// world loot pickups around `camera_eye_uu`.
+    /// world loot pickups around `camera_eye_uu`. When a background decoder is attached via
+    /// [`Self::attach_async_decoder`] or [`Self::attach_async_channel`], cache misses never block
+    /// the render thread and instead enqueue off-thread decodes while rendering a tinted fallback box.
     #[allow(clippy::too_many_arguments)]
     pub fn prepare(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target_format: wgpu::TextureFormat,
+        shared_pipelines: Option<Arc<SkinnedSharedPipelines>>,
+        view_projection: &Mat4,
+        camera_eye_uu: [f32; 3],
+        lighting: &Lighting,
+        pickups: &[LootPickup3dVisual],
+        gear_builder: Option<&mut GearSlotBuilder>,
+        weapon_builder: Option<&mut WeaponSlotBuilder>,
+        prewarmed_startup: Option<&Package>,
+    ) {
+        self.prepare_inner(
+            device,
+            queue,
+            encoder,
+            target_format,
+            shared_pipelines,
+            view_projection,
+            camera_eye_uu,
+            lighting,
+            pickups,
+            gear_builder,
+            weapon_builder,
+            prewarmed_startup,
+            false,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_inner(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -1484,8 +2406,11 @@ impl WorldPickupMeshLayer {
         mut gear_builder: Option<&mut GearSlotBuilder>,
         mut weapon_builder: Option<&mut WeaponSlotBuilder>,
         prewarmed_startup: Option<&Package>,
+        nonblocking_only: bool,
     ) {
         self.active_draws.clear();
+        self.last_skin_dispatches = 0;
+        let _ = self.drain_async_results();
         if pickups.is_empty() || !camera_eye_uu.iter().all(|c| c.is_finite()) {
             return;
         }
@@ -1533,7 +2458,9 @@ impl WorldPickupMeshLayer {
         ranked.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         ranked.truncate(MAX_VISIBLE_WORLD_PICKUPS);
 
-        let mut used_per_key: DetMap<WorldPickupMeshKey, usize> = DetMap::new();
+        // Resolve template keys and group visible pickups by key for sticky slot ownership so
+        // rigid stationary pickups dispatch compute skinning ONLY ONCE when created/placed.
+        let mut by_key: DetMap<WorldPickupMeshKey, Vec<(usize, Mat4)>> = DetMap::new();
         for (_, p_idx) in ranked {
             let p = &pickups[p_idx];
             let key = self.resolve_or_cache_key(
@@ -1541,6 +2468,7 @@ impl WorldPickupMeshLayer {
                 &mut gear_builder,
                 &mut weapon_builder,
                 prewarmed_startup,
+                nonblocking_only,
             );
             let Some(tmpl) = self.templates.get(&key) else {
                 continue;
@@ -1555,22 +2483,77 @@ impl WorldPickupMeshLayer {
             else {
                 continue;
             };
+            by_key.entry(key).or_default().push((p_idx, world_mat));
+        }
 
-            let slot_idx = *used_per_key.get(&key).unwrap_or(&0);
+        for (key, items) in by_key {
+            let Some(tmpl) = self.templates.get(&key) else {
+                continue;
+            };
             let pool = self.pools.entry(key.clone()).or_default();
-            if slot_idx >= pool.len() {
-                match tmpl.build_slot(device, queue, Arc::clone(&shared)) {
-                    Ok(slot) => pool.push(slot),
-                    Err(_) => continue,
+            let mut claimed = vec![false; pool.len()];
+            let mut assignments: Vec<Option<usize>> = vec![None; items.len()];
+
+            // Pass 1: preserve existing slot ownership per pickup id.
+            for (pos, &(p_idx, _)) in items.iter().enumerate() {
+                let pid = pickups[p_idx].id;
+                if let Some(slot_idx) = pool
+                    .iter()
+                    .enumerate()
+                    .position(|(si, s)| !claimed[si] && s.owner_pickup_id == Some(pid))
+                {
+                    claimed[slot_idx] = true;
+                    assignments[pos] = Some(slot_idx);
                 }
             }
-            if let Some(slot) = pool.get(slot_idx) {
-                if slot.skin(queue, encoder, &tmpl.bind_palette, &world_mat).is_err() {
+
+            // Pass 2: reuse unclaimed slots or allocate fresh slots on demand, skipping compute
+            // skinning whenever `skinned_once` is already true and the world transform is unchanged.
+            for (pos, &(p_idx, world_mat)) in items.iter().enumerate() {
+                let pid = pickups[p_idx].id;
+                let slot_idx = if let Some(si) = assignments[pos] {
+                    si
+                } else if let Some(free_si) = claimed.iter().position(|&used| !used) {
+                    claimed[free_si] = true;
+                    free_si
+                } else {
+                    match tmpl.build_slot(device, queue, Arc::clone(&shared)) {
+                        Ok(mesh) => {
+                            let new_idx = pool.len();
+                            pool.push(PickupPoolSlot {
+                                mesh,
+                                skinned_once: false,
+                                last_world_mat: None,
+                                owner_pickup_id: None,
+                            });
+                            claimed.push(true);
+                            new_idx
+                        }
+                        Err(_) => continue,
+                    }
+                };
+                let Some(slot) = pool.get_mut(slot_idx) else {
                     continue;
+                };
+                let world_unchanged = slot
+                    .last_world_mat
+                    .is_some_and(|prev| mat4_approx_eq(&prev, &world_mat, 1e-5));
+                if !slot.skinned_once || !world_unchanged {
+                    if slot
+                        .mesh
+                        .skin(queue, encoder, &tmpl.bind_palette, &world_mat)
+                        .is_err()
+                    {
+                        continue;
+                    }
+                    slot.skinned_once = true;
+                    slot.last_world_mat = Some(world_mat);
+                    self.last_skin_dispatches += 1;
+                    self.total_skin_dispatches = self.total_skin_dispatches.saturating_add(1);
                 }
-                slot.set_view(queue, view_projection, lighting);
-                *used_per_key.entry(key.clone()).or_insert(0) = slot_idx + 1;
-                self.active_draws.push((key, slot_idx));
+                slot.owner_pickup_id = Some(pid);
+                slot.mesh.set_view(queue, view_projection, lighting);
+                self.active_draws.push((key.clone(), slot_idx));
             }
         }
     }
@@ -1579,9 +2562,15 @@ impl WorldPickupMeshLayer {
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
         for (key, slot_idx) in &self.active_draws {
             if let Some(slot) = self.pools.get(key).and_then(|p| p.get(*slot_idx)) {
-                slot.draw_in(pass);
+                slot.mesh.draw_in(pass);
             }
         }
+    }
+}
+
+impl Drop for WorldPickupMeshLayer {
+    fn drop(&mut self) {
+        self.detach_async_decoder();
     }
 }
 
@@ -2136,6 +3125,466 @@ mod tests {
             &[PathBuf::from("Missing.upk"), PathBuf::new()],
         );
         assert!(empty_tbl.is_empty());
+    }
+
+    fn headless_gpu_for_loot_tests() -> Option<(
+        wgpu::Device,
+        wgpu::Queue,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    )> {
+        use crate::executor::block_on;
+
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .ok()
+        .or_else(|| {
+            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+            .ok()
+        })?;
+        let (device, queue) =
+            block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()?;
+        let errors = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = std::sync::Arc::clone(&errors);
+        device.on_uncaptured_error(std::sync::Arc::new(move |e: wgpu::Error| {
+            if let Ok(mut list) = sink.lock() {
+                list.push(e.to_string());
+            }
+        }));
+        Some((device, queue, errors))
+    }
+
+    fn synthetic_pickup_assembled() -> AssembledGestaltMesh {
+        let fb = WorldPickupTemplate::fallback_box([0.9, 0.8, 0.2]);
+        let native = NativeSkeletalMesh::new(
+            fb.mesh,
+            fb.normals,
+            vec!["SynthPickupMat".to_string()],
+            Vec::new(),
+            [0.0, 0.0, 5.0],
+            [8.0, 5.0, 5.0],
+        );
+        native_skeletal_to_assembled(&native).expect("synthetic assembled pickup")
+    }
+
+    #[test]
+    fn w7_5_container_layer_skips_skinning_when_stationary_and_reskins_on_open_animation() {
+        let Some((device, queue, errors)) = headless_gpu_for_loot_tests() else {
+            return;
+        };
+
+        let s45 = std::f32::consts::FRAC_1_SQRT_2;
+        let mesh = SkeletalMesh::new(
+            vec![
+                Bone::new("Root", None, BoneTransform::new([0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0])),
+                Bone::new(
+                    "Lid",
+                    Some(0),
+                    BoneTransform::new([0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 20.0]),
+                ),
+            ],
+            vec![
+                SkinVertex::new([0.0, 0.0, 0.0], [0.0, 0.0], 0, vec![Influence::new(0, 1.0)]),
+                SkinVertex::new([12.0, 0.0, 0.0], [1.0, 0.0], 1, vec![Influence::new(1, 1.0)]),
+                SkinVertex::new([0.0, 12.0, 20.0], [0.0, 1.0], 2, vec![Influence::new(1, 1.0)]),
+            ],
+            vec![0, 1, 2],
+            vec![SkinSection::new(0, 0, 1)],
+            vec!["SynthContainerMat".to_string()],
+        );
+        let open_clip = BoundClip::new(
+            "Open",
+            1.0,
+            2,
+            vec![
+                None,
+                Some(vec![
+                    BoneTransform::new([0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 20.0]),
+                    BoneTransform::new([0.0, s45, 0.0, s45], [0.0, 0.0, 20.0]),
+                ]),
+            ],
+        );
+        // Synthetic 16x16 diffuse & normal textures verify pre-cached mip preparation on ingest.
+        let synth_rgba = vec![180u8; 16 * 16 * 4];
+        let tmpl = LoadedLootContainerTemplate {
+            hint: LootContainerMeshHint::HyperionAmmo,
+            mesh,
+            normals: Vec::new(),
+            material_diffuses: vec![Some((16, 16, synth_rgba.clone()))],
+            material_normals: vec![Some((16, 16, synth_rgba))],
+            sockets: Vec::new(),
+            open_clip: Some((open_clip, 1.0)),
+        };
+
+        let mut loaded = LoadedLootContainerTemplates::new();
+        loaded.insert(LootContainerMeshHint::HyperionAmmo, tmpl);
+        let mut layer = LootContainerMeshLayer::new();
+        layer.ingest_loaded(loaded);
+
+        // Verify template pre-prepared GPU texture mip chains ONCE on ingest.
+        let gpu_tmpl = layer
+            .templates
+            .get(&LootContainerMeshHint::HyperionAmmo)
+            .expect("ingested container template");
+        assert_eq!(gpu_tmpl.prepared_materials.len(), 1);
+        assert!(gpu_tmpl.prepared_materials[0].gpu_diffuse.is_some());
+        assert!(gpu_tmpl.prepared_materials[0].gpu_normal.is_some());
+
+        let fmt = wgpu::TextureFormat::Rgba16Float;
+        let vp = Mat4::IDENTITY;
+        let lighting = Lighting::viewer();
+
+        let make_update = |id: u32, pos: [f32; 3], open_frac: f32| LootContainerTransformUpdate {
+            id,
+            kind: LootContainerKind::AmmoCrate,
+            mesh_hint: LootContainerMeshHint::HyperionAmmo,
+            pos,
+            yaw_rad: 0.0,
+            lid_open_fraction: open_frac,
+            lid_pitch_rad: open_frac * 1.2,
+            glow_intensity: 0.0,
+        };
+
+        let run_frame = |layer: &mut LootContainerMeshLayer,
+                         eye: [f32; 3],
+                         updates: &[LootContainerTransformUpdate]| {
+            let mut enc = device.create_command_encoder(&Default::default());
+            layer.prepare(&device, &queue, &mut enc, fmt, None, &vp, eye, &lighting, updates);
+            queue.submit([enc.finish()]);
+        };
+
+        // Frame 1: 2 newly created closed containers -> 2 initial compute skin dispatches.
+        let closed_pair = [
+            make_update(10, [100.0, 0.0, 0.0], 0.0),
+            make_update(20, [300.0, 0.0, 0.0], 0.0),
+        ];
+        run_frame(&mut layer, [0.0, 0.0, 0.0], &closed_pair);
+        assert!(layer.has_ready_draws());
+        assert_eq!(layer.last_skin_dispatches(), 2);
+        assert_eq!(layer.total_skin_dispatches(), 2);
+
+        // Frame 2: unchanged open_fraction (0.0) -> 0 compute skin dispatches!
+        run_frame(&mut layer, [0.0, 0.0, 0.0], &closed_pair);
+        assert_eq!(layer.last_skin_dispatches(), 0);
+        assert_eq!(layer.total_skin_dispatches(), 2);
+
+        // Frame 3: camera moves to [400, 0, 0] reversing distance ranking -> sticky slot ownership
+        // keeps 0 compute skin dispatches!
+        run_frame(&mut layer, [400.0, 0.0, 0.0], &closed_pair);
+        assert_eq!(layer.last_skin_dispatches(), 0);
+        assert_eq!(layer.total_skin_dispatches(), 2);
+
+        // Frame 4: container 10 animates 0.0 -> 0.5 while container 20 stays closed -> 1 dispatch!
+        let mid_open = [
+            make_update(10, [100.0, 0.0, 0.0], 0.5),
+            make_update(20, [300.0, 0.0, 0.0], 0.0),
+        ];
+        run_frame(&mut layer, [400.0, 0.0, 0.0], &mid_open);
+        assert_eq!(layer.last_skin_dispatches(), 1);
+        assert_eq!(layer.total_skin_dispatches(), 3);
+
+        // Frame 5: container 10 animates 0.5 -> 1.0 -> 1 dispatch!
+        let full_open = [
+            make_update(10, [100.0, 0.0, 0.0], 1.0),
+            make_update(20, [300.0, 0.0, 0.0], 0.0),
+        ];
+        run_frame(&mut layer, [400.0, 0.0, 0.0], &full_open);
+        assert_eq!(layer.last_skin_dispatches(), 1);
+        assert_eq!(layer.total_skin_dispatches(), 4);
+
+        // Frame 6: both settled (1.0 and 0.0) -> 0 compute skin dispatches!
+        run_frame(&mut layer, [400.0, 0.0, 0.0], &full_open);
+        assert_eq!(layer.last_skin_dispatches(), 0);
+        assert_eq!(layer.total_skin_dispatches(), 4);
+
+        // Frame 7: container 20 moves -> re-skins container 20 (1 dispatch).
+        let moved_20 = [
+            make_update(10, [100.0, 0.0, 0.0], 1.0),
+            make_update(20, [320.0, 15.0, 0.0], 0.0),
+        ];
+        run_frame(&mut layer, [400.0, 0.0, 0.0], &moved_20);
+        assert_eq!(layer.last_skin_dispatches(), 1);
+        assert_eq!(layer.total_skin_dispatches(), 5);
+
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
+    }
+
+    #[test]
+    fn w7_5_world_pickup_prewarmed_catalog_zero_builder_calls_async_channel_and_skin_once() {
+        use crate::loadout::{GestaltParts, WeaponFamily};
+        use crate::weapon::WeaponStats;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Catalog covers all 11 static pickups and handles empty package slice cleanly.
+        assert_eq!(static_pickup_catalog_specs().len(), 11);
+        assert!(load_static_pickup_catalog_from_packages(&[], None).is_empty());
+
+        let Some((device, queue, errors)) = headless_gpu_for_loot_tests() else {
+            return;
+        };
+
+        let cash_spec = GearVisualSpec::cash_pickup();
+        let health_spec = GearVisualSpec::health_vial();
+        let mut catalog = PrewarmedStaticPickupCatalog::new();
+        assert!(catalog.insert_assembled(
+            cash_spec.clone(),
+            synthetic_pickup_assembled(),
+            vec![SkinnedMaterialSpec::flat([0.32, 0.62, 0.28])],
+        ));
+        assert!(catalog.insert_assembled(
+            health_spec.clone(),
+            synthetic_pickup_assembled(),
+            vec![SkinnedMaterialSpec::flat([0.85, 0.18, 0.20])],
+        ));
+        assert_eq!(catalog.len(), 2);
+        assert!(catalog.contains(&cash_spec));
+        assert!(catalog.contains(&health_spec));
+
+        let mut layer = WorldPickupMeshLayer::new();
+        let ingested = layer.ingest_prewarmed_catalog(catalog);
+        assert_eq!(ingested, 2);
+        assert_eq!(layer.cached_template_count(), 2);
+
+        let gear_builder_calls = Arc::new(AtomicUsize::new(0));
+        let gear_counter = Arc::clone(&gear_builder_calls);
+        let mut gear_builder: GearSlotBuilder = Box::new(move |_, _, _, _, _| {
+            gear_counter.fetch_add(1, Ordering::SeqCst);
+            Err("prewarmed static pickups must never call synchronous gear_builder".into())
+        });
+
+        let fmt = wgpu::TextureFormat::Rgba16Float;
+        let vp = Mat4::IDENTITY;
+        let lighting = Lighting::viewer();
+
+        let pickups = [
+            LootPickup3dVisual {
+                id: 1,
+                position: [120.0, 0.0, 10.0],
+                yaw_deg: 0.0,
+                pitch_deg: 0.0,
+                scale: 1.0,
+                kind: LootPickup3dKind::StaticPickup {
+                    spec: cash_spec.clone(),
+                    rarity_color: [0.95, 0.85, 0.2],
+                },
+            },
+            LootPickup3dVisual {
+                id: 2,
+                position: [260.0, 0.0, 10.0],
+                yaw_deg: 45.0,
+                pitch_deg: 0.0,
+                scale: 1.0,
+                kind: LootPickup3dKind::StaticPickup {
+                    spec: health_spec.clone(),
+                    rarity_color: [0.9, 0.2, 0.2],
+                },
+            },
+        ];
+
+        // Frame 1: prewarmed static pickups populate with ZERO builder calls & skin once per slot.
+        {
+            let mut enc = device.create_command_encoder(&Default::default());
+            layer.prepare(
+                &device,
+                &queue,
+                &mut enc,
+                fmt,
+                None,
+                &vp,
+                [0.0, 0.0, 0.0],
+                &lighting,
+                &pickups,
+                Some(&mut gear_builder),
+                None,
+                None,
+            );
+            queue.submit([enc.finish()]);
+        }
+        assert_eq!(gear_builder_calls.load(Ordering::SeqCst), 0);
+        assert!(layer.has_ready_draws());
+        assert_eq!(layer.last_skin_dispatches(), 2);
+        assert_eq!(layer.total_skin_dispatches(), 2);
+
+        // Frame 2 (steady): ZERO compute skinning dispatches!
+        {
+            let mut enc = device.create_command_encoder(&Default::default());
+            layer.prepare(
+                &device,
+                &queue,
+                &mut enc,
+                fmt,
+                None,
+                &vp,
+                [0.0, 0.0, 0.0],
+                &lighting,
+                &pickups,
+                Some(&mut gear_builder),
+                None,
+                None,
+            );
+            queue.submit([enc.finish()]);
+        }
+        assert_eq!(layer.last_skin_dispatches(), 0);
+        assert_eq!(layer.total_skin_dispatches(), 2);
+
+        // Frame 3 (camera moves reversing distance rank): sticky ownership -> ZERO dispatches!
+        {
+            let mut enc = device.create_command_encoder(&Default::default());
+            layer.prepare_nonblocking(
+                &device,
+                &queue,
+                &mut enc,
+                fmt,
+                None,
+                &vp,
+                [400.0, 0.0, 0.0],
+                &lighting,
+                &pickups,
+            );
+            queue.submit([enc.finish()]);
+        }
+        assert_eq!(layer.last_skin_dispatches(), 0);
+        assert_eq!(layer.total_skin_dispatches(), 2);
+
+        // Attach a non-blocking async channel for dynamically rolled weapon pickups:
+        // render thread MUST NEVER call weapon_builder synchronously!
+        let (req_tx, req_rx) = mpsc::channel();
+        let (res_tx, res_rx) = mpsc::channel();
+        layer.attach_async_channel(req_tx, res_rx);
+        assert!(layer.has_async_decoder());
+
+        let weapon_builder_calls = Arc::new(AtomicUsize::new(0));
+        let weapon_counter = Arc::clone(&weapon_builder_calls);
+        let mut weapon_builder: WeaponSlotBuilder = Box::new(move |_, _| {
+            weapon_counter.fetch_add(1, Ordering::SeqCst);
+            Err("async channel active: must never block render thread".into())
+        });
+
+        let synth_weapon = LoadoutSlot::new(
+            "Synth Uncommon Pistol",
+            "Synth",
+            WeaponFamily::Pistol,
+            "Uncommon",
+            1,
+            WeaponStats::new(12.0, 0.2, Some(1.0), Some(1500.0)),
+            GestaltParts::default(),
+        );
+        let weapon_pickup = [LootPickup3dVisual {
+            id: 99,
+            position: [150.0, 20.0, 10.0],
+            yaw_deg: 0.0,
+            pitch_deg: 0.0,
+            scale: 1.0,
+            kind: LootPickup3dKind::Weapon {
+                slot: Box::new(synth_weapon),
+            },
+        }];
+
+        // Frame 4: uncached weapon queues async decode and draws tinted FallbackBox immediately.
+        {
+            let mut enc = device.create_command_encoder(&Default::default());
+            layer.prepare(
+                &device,
+                &queue,
+                &mut enc,
+                fmt,
+                None,
+                &vp,
+                [0.0, 0.0, 0.0],
+                &lighting,
+                &weapon_pickup,
+                Some(&mut gear_builder),
+                Some(&mut weapon_builder),
+                None,
+            );
+            queue.submit([enc.finish()]);
+        }
+        assert_eq!(weapon_builder_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(gear_builder_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(layer.pending_async_count(), 1);
+        assert!(layer.has_ready_draws());
+        assert_eq!(layer.last_skin_dispatches(), 1);
+
+        // Frame 5 (still decoding): request is deduplicated and fallback slot is NOT re-skinned.
+        {
+            let mut enc = device.create_command_encoder(&Default::default());
+            layer.prepare_nonblocking(
+                &device,
+                &queue,
+                &mut enc,
+                fmt,
+                None,
+                &vp,
+                [0.0, 0.0, 0.0],
+                &lighting,
+                &weapon_pickup,
+            );
+            queue.submit([enc.finish()]);
+        }
+        assert_eq!(layer.pending_async_count(), 1);
+        assert_eq!(layer.last_skin_dispatches(), 0);
+
+        let queued_req = req_rx.try_recv().expect("queued weapon decode request");
+        assert!(
+            req_rx.try_recv().is_err(),
+            "pending request must be deduplicated across frames"
+        );
+        res_tx
+            .send(PickupDecodeResponse::from_request_assembled(
+                &queued_req,
+                Some((
+                    synthetic_pickup_assembled(),
+                    vec![SkinnedMaterialSpec::flat([0.25, 0.85, 0.30])],
+                )),
+            ))
+            .unwrap();
+
+        // Frame 6: non-blocking try_recv delivers decoded weapon template -> skins once for real mesh.
+        {
+            let mut enc = device.create_command_encoder(&Default::default());
+            layer.prepare_nonblocking(
+                &device,
+                &queue,
+                &mut enc,
+                fmt,
+                None,
+                &vp,
+                [0.0, 0.0, 0.0],
+                &lighting,
+                &weapon_pickup,
+            );
+            queue.submit([enc.finish()]);
+        }
+        assert_eq!(layer.pending_async_count(), 0);
+        assert_eq!(layer.last_skin_dispatches(), 1);
+
+        // Frame 7: steady state with real weapon mesh -> ZERO compute skinning dispatches!
+        {
+            let mut enc = device.create_command_encoder(&Default::default());
+            layer.prepare_nonblocking(
+                &device,
+                &queue,
+                &mut enc,
+                fmt,
+                None,
+                &vp,
+                [0.0, 0.0, 0.0],
+                &lighting,
+                &weapon_pickup,
+            );
+            queue.submit([enc.finish()]);
+        }
+        assert_eq!(layer.last_skin_dispatches(), 0);
+
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
     }
 
     #[test]
