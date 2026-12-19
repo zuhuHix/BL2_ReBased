@@ -183,7 +183,11 @@ impl VendorShopTheme {
     /// Infers the shop theme from `VendorOverlayView::shop_kind_label` (`UNVERIFIED` host mapping).
     pub fn from_shop_kind_label(label: &str) -> Self {
         let upper = label.to_ascii_uppercase();
-        if upper.contains("BLACK MARKET") || upper.contains("ERIDIUM") {
+        if upper.contains("BLACK MARKET")
+            || upper.contains("ERIDIUM")
+            || upper.contains("EARL")
+            || upper.contains("SDU")
+        {
             VendorShopTheme::BlackMarket
         } else if upper.contains("AMMO") || upper.contains("GRENADE") {
             VendorShopTheme::Ammo
@@ -193,6 +197,625 @@ impl VendorShopTheme {
             VendorShopTheme::Weapons
         }
     }
+
+    /// Currency mode used by this vendor theme (`Eridium` for Crazy Earl's Black Market,
+    /// `Cash` for standard Marcus / Zed / Ammo machines; `UNVERIFIED` host rule).
+    pub const fn currency_kind(self) -> VendorCurrencyKind {
+        match self {
+            VendorShopTheme::BlackMarket => VendorCurrencyKind::Eridium,
+            VendorShopTheme::Weapons | VendorShopTheme::Ammo | VendorShopTheme::Health => {
+                VendorCurrencyKind::Cash
+            }
+        }
+    }
+}
+
+/// Currency mode rendered in the vendor movie (`Cash` vs `Eridium`; `UNVERIFIED` host type).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VendorCurrencyKind {
+    Cash,
+    Eridium,
+}
+
+impl VendorCurrencyKind {
+    /// Short currency prefix used in formatted price badges (`"$"` vs `"ER "`; `UNVERIFIED`).
+    pub const fn symbol(self) -> &'static str {
+        match self {
+            VendorCurrencyKind::Cash => "$",
+            VendorCurrencyKind::Eridium => "ER ",
+        }
+    }
+
+    /// Uppercase currency badge label (`"CASH"` vs `"ERIDIUM"`; `UNVERIFIED`).
+    pub const fn badge_label(self) -> &'static str {
+        match self {
+            VendorCurrencyKind::Cash => "CASH",
+            VendorCurrencyKind::Eridium => "ERIDIUM",
+        }
+    }
+
+    /// Formats a non-negative integer amount in this currency (`"$140"` vs `"ER 4"`).
+    pub fn format_amount(self, amount: i32) -> String {
+        let clamped = amount.max(0);
+        match self {
+            VendorCurrencyKind::Cash => format!("${clamped}"),
+            VendorCurrencyKind::Eridium => format!("ER {clamped}"),
+        }
+    }
+
+    /// Infers the effective currency for a vendor row from its `currency_symbol` and machine theme
+    /// (`UNVERIFIED` host mapping).
+    pub fn infer_from_row(row: &VendorRowView, theme: VendorShopTheme) -> Self {
+        let sym = row.currency_symbol.trim().to_ascii_uppercase();
+        if sym.contains("ERID") || sym == "ER" || theme == VendorShopTheme::BlackMarket {
+            VendorCurrencyKind::Eridium
+        } else {
+            VendorCurrencyKind::Cash
+        }
+    }
+
+    /// Checks whether the player can afford `price` given live cash and Eridium balances.
+    pub const fn can_afford(self, price: i32, player_money: u32, player_eridium: u32) -> bool {
+        if price <= 0 {
+            return true;
+        }
+        let cost = price as u32;
+        match self {
+            VendorCurrencyKind::Cash => player_money >= cost,
+            VendorCurrencyKind::Eridium => player_eridium >= cost,
+        }
+    }
+}
+
+/// Maximum clamped Item of the Day countdown duration in seconds (`99:59`; `UNVERIFIED`).
+pub const MAX_IOTD_COUNTDOWN_SECONDS: f32 = 5999.0;
+
+/// Maximum sold items retained in [`VendorBuyBackLedger`] (matching `MAX_BUY_BACK_ENTRIES = 20`;
+/// `UNVERIFIED` in game).
+pub const MAX_BUY_BACK_LEDGER_ENTRIES: usize = 20;
+
+/// Default Eridium SDU upgrade tier cap per category in Crazy Earl's Sanctuary Black Market
+/// (`UNVERIFIED` host stand-in).
+pub const DEFAULT_BLACK_MARKET_MAX_TIER: u8 = 5;
+
+/// SDU upgrade categories stocked by Crazy Earl's Black Market in Sanctuary (`UNVERIFIED` host stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BlackMarketSduKind {
+    Backpack,
+    Bank,
+    Pistol,
+    Smg,
+    Shotgun,
+    AssaultRifle,
+    Sniper,
+    RocketLauncher,
+    Grenade,
+}
+
+impl BlackMarketSduKind {
+    /// All 9 SDU upgrade categories in deterministic catalog order (`UNVERIFIED`).
+    pub const ALL: [BlackMarketSduKind; 9] = [
+        BlackMarketSduKind::Backpack,
+        BlackMarketSduKind::Bank,
+        BlackMarketSduKind::Pistol,
+        BlackMarketSduKind::Smg,
+        BlackMarketSduKind::Shotgun,
+        BlackMarketSduKind::AssaultRifle,
+        BlackMarketSduKind::Sniper,
+        BlackMarketSduKind::RocketLauncher,
+        BlackMarketSduKind::Grenade,
+    ];
+
+    /// Clean-room own-words display title for this SDU category (`UNVERIFIED`).
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            BlackMarketSduKind::Backpack => "Backpack SDU",
+            BlackMarketSduKind::Bank => "Bank SDU",
+            BlackMarketSduKind::Pistol => "Pistol Ammo SDU",
+            BlackMarketSduKind::Smg => "SMG Ammo SDU",
+            BlackMarketSduKind::Shotgun => "Shotgun Ammo SDU",
+            BlackMarketSduKind::AssaultRifle => "Assault Rifle Ammo SDU",
+            BlackMarketSduKind::Sniper => "Sniper Rifle Ammo SDU",
+            BlackMarketSduKind::RocketLauncher => "Rocket Launcher Ammo SDU",
+            BlackMarketSduKind::Grenade => "Grenade SDU",
+        }
+    }
+
+    /// Clean-room own-words capacity unit label (`"slots"` / `"rounds"` / `"grenades"`; `UNVERIFIED`).
+    pub const fn unit_label(self) -> &'static str {
+        match self {
+            BlackMarketSduKind::Backpack | BlackMarketSduKind::Bank => "slots",
+            BlackMarketSduKind::Grenade => "grenades",
+            BlackMarketSduKind::Pistol
+            | BlackMarketSduKind::Smg
+            | BlackMarketSduKind::Shotgun
+            | BlackMarketSduKind::AssaultRifle
+            | BlackMarketSduKind::Sniper
+            | BlackMarketSduKind::RocketLauncher => "rounds",
+        }
+    }
+
+    /// Best-matching `item card - weapon type` icon frame label (`UNVERIFIED` stand-in).
+    pub const fn type_icon_frame(self) -> Option<&'static str> {
+        match self {
+            BlackMarketSduKind::Backpack | BlackMarketSduKind::Bank => Some("Artifact"),
+            BlackMarketSduKind::Pistol => Some("Pistol"),
+            BlackMarketSduKind::Smg => Some("SMG"),
+            BlackMarketSduKind::Shotgun => Some("Shotgun"),
+            BlackMarketSduKind::AssaultRifle => Some("ar"),
+            BlackMarketSduKind::Sniper => Some("Sniper"),
+            BlackMarketSduKind::RocketLauncher => Some("Rocket"),
+            BlackMarketSduKind::Grenade => Some("Grenade"),
+        }
+    }
+
+    /// Starting capacity before any Black Market SDU tiers are bought (`UNVERIFIED` host stand-in).
+    pub const fn base_capacity(self) -> u32 {
+        match self {
+            BlackMarketSduKind::Backpack => 12,
+            BlackMarketSduKind::Bank => 6,
+            BlackMarketSduKind::Pistol => 200,
+            BlackMarketSduKind::Smg => 360,
+            BlackMarketSduKind::Shotgun => 80,
+            BlackMarketSduKind::AssaultRifle => 280,
+            BlackMarketSduKind::Sniper => 48,
+            BlackMarketSduKind::RocketLauncher => 12,
+            BlackMarketSduKind::Grenade => 3,
+        }
+    }
+
+    /// Capacity gained per SDU upgrade tier (`UNVERIFIED` host stand-in).
+    pub const fn capacity_step(self) -> u32 {
+        match self {
+            BlackMarketSduKind::Backpack => 3,
+            BlackMarketSduKind::Bank => 2,
+            BlackMarketSduKind::Pistol => 100,
+            BlackMarketSduKind::Smg => 120,
+            BlackMarketSduKind::Shotgun => 20,
+            BlackMarketSduKind::AssaultRifle => 140,
+            BlackMarketSduKind::Sniper => 12,
+            BlackMarketSduKind::RocketLauncher => 3,
+            BlackMarketSduKind::Grenade => 1,
+        }
+    }
+
+    /// Default tier cap in Sanctuary (`UNVERIFIED` host stand-in).
+    pub const fn default_max_tier(self) -> u8 {
+        DEFAULT_BLACK_MARKET_MAX_TIER
+    }
+
+    /// Eridium cost for purchasing `tier_zero_based` (`0` = first upgrade, `UNVERIFIED` host curve:
+    /// `4, 8, 12, 16, 20` for base tiers 0..5, scaling monotonically above tier 4).
+    pub const fn tier_cost_eridium(tier_zero_based: u8) -> u32 {
+        match tier_zero_based {
+            0 => 4,
+            1 => 8,
+            2 => 12,
+            3 => 16,
+            4 => 20,
+            extra => 20u32.saturating_add((extra as u32 - 4).saturating_mul(10)),
+        }
+    }
+}
+
+/// Failure reason when attempting to buy an SDU upgrade from [`BlackMarketCatalog`] (`UNVERIFIED`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlackMarketPurchaseError {
+    UnknownUpgrade,
+    AlreadyMaxed,
+    InsufficientEridium { required: u32, available: u32 },
+}
+
+/// One Eridium SDU upgrade row in Crazy Earl's Black Market (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlackMarketSduRow {
+    pub kind: BlackMarketSduKind,
+    pub current_tier: u8,
+    pub max_tier: u8,
+    pub current_capacity: u32,
+    pub next_capacity: u32,
+    pub next_cost_eridium: u32,
+}
+
+impl BlackMarketSduRow {
+    /// Builds a validated SDU row, clamping `current_tier <= max_tier`.
+    pub fn new(kind: BlackMarketSduKind, current_tier: u8, max_tier: u8) -> Self {
+        let clamped_tier = current_tier.min(max_tier);
+        let base = kind.base_capacity();
+        let step = kind.capacity_step();
+        let current_capacity = base.saturating_add(u32::from(clamped_tier).saturating_mul(step));
+        let maxed = clamped_tier >= max_tier;
+        let next_capacity = if maxed {
+            current_capacity
+        } else {
+            current_capacity.saturating_add(step)
+        };
+        let next_cost_eridium = if maxed {
+            0
+        } else {
+            BlackMarketSduKind::tier_cost_eridium(clamped_tier)
+        };
+        Self {
+            kind,
+            current_tier: clamped_tier,
+            max_tier,
+            current_capacity,
+            next_capacity,
+            next_cost_eridium,
+        }
+    }
+
+    /// True when this SDU upgrade has reached its maximum tier and can no longer be purchased.
+    pub const fn is_maxed(&self) -> bool {
+        self.current_tier >= self.max_tier
+    }
+
+    /// True when the player owns enough Eridium and this SDU is not maxed out.
+    pub const fn can_purchase(&self, player_eridium: u32) -> bool {
+        !self.is_maxed() && player_eridium >= self.next_cost_eridium
+    }
+
+    /// Compact tier progress badge (e.g. `"TIER 2/5"` or `"MAX (5/5)"`; `UNVERIFIED`).
+    pub fn progress_label(&self) -> String {
+        if self.is_maxed() {
+            format!("MAX ({}/{})", self.current_tier, self.max_tier)
+        } else {
+            format!("TIER {}/{}", self.current_tier, self.max_tier)
+        }
+    }
+
+    /// Projects this SDU row into a [`VendorRowView`] priced in Eridium (`"ER "`).
+    pub fn to_vendor_row(&self, player_eridium: u32) -> VendorRowView {
+        let maxed = self.is_maxed();
+        let affordable = self.can_purchase(player_eridium);
+        let subtitle = if maxed {
+            format!(
+                "{} | Capacity: {} {} (Maxed)",
+                self.progress_label(),
+                self.current_capacity,
+                self.kind.unit_label()
+            )
+        } else {
+            format!(
+                "{} | {} -> {} {}",
+                self.progress_label(),
+                self.current_capacity,
+                self.next_capacity,
+                self.kind.unit_label()
+            )
+        };
+        VendorRowView {
+            title: self.kind.display_name().to_string(),
+            subtitle,
+            rarity_name: if maxed {
+                "Maxed Upgrade".to_string()
+            } else {
+                "Eridium SDU".to_string()
+            },
+            rarity_color: [0.65, 0.25, 0.95],
+            price: if maxed {
+                0
+            } else {
+                self.next_cost_eridium.min(i32::MAX as u32) as i32
+            },
+            currency_symbol: VendorCurrencyKind::Eridium.symbol().to_string(),
+            featured: false,
+            sold_out: maxed,
+            affordable,
+        }
+    }
+
+    /// Builds a structured [`VendorCardDetail`] displaying current tier, capacity, and next upgrade.
+    pub fn to_card_detail(&self) -> VendorCardDetail {
+        let mut stats = vec![
+            VendorCardStat::new("Upgrade Tier", self.progress_label(), "none"),
+            VendorCardStat::new(
+                "Current Capacity",
+                format!("{} {}", self.current_capacity, self.kind.unit_label()),
+                "none",
+            ),
+        ];
+        let fun_stats = if self.is_maxed() {
+            stats.push(VendorCardStat::new("Status", "MAXED", "none"));
+            vec![VendorFunStatLine::colored_bullet(
+                "Maximum capacity reached for this upgrade.",
+                0x8A929A,
+            )]
+        } else {
+            stats.push(
+                VendorCardStat::new(
+                    "Next Capacity",
+                    format!("{} {}", self.next_capacity, self.kind.unit_label()),
+                    "none",
+                )
+                .with_compare(VendorCompareArrow::Better),
+            );
+            vec![VendorFunStatLine::colored_bullet(
+                format!(
+                    "Permanently expands {} capacity by +{} {} for ER {}.",
+                    self.kind.display_name(),
+                    self.kind.capacity_step(),
+                    self.kind.unit_label(),
+                    self.next_cost_eridium
+                ),
+                0xD08CFF,
+            )]
+        };
+        VendorCardDetail {
+            manufacturer: String::new(),
+            type_icon: self.kind.type_icon_frame().map(str::to_string),
+            element: None,
+            level_requirement: None,
+            stats,
+            consumable_subtitle: None,
+            fun_stats,
+            fun_stats_markup: None,
+            thumbnail_url: None,
+            has_external_thumbnail: false,
+        }
+    }
+}
+
+/// Complete Sanctuary Black Market SDU catalog state (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlackMarketCatalog {
+    pub rows: Vec<BlackMarketSduRow>,
+}
+
+impl Default for BlackMarketCatalog {
+    fn default() -> Self {
+        Self::default_sanctuary()
+    }
+}
+
+impl BlackMarketCatalog {
+    /// Builds all 9 Sanctuary Black Market SDU upgrade rows starting at tier 0 (`UNVERIFIED`).
+    pub fn default_sanctuary() -> Self {
+        let rows = BlackMarketSduKind::ALL
+            .into_iter()
+            .map(|kind| BlackMarketSduRow::new(kind, 0, kind.default_max_tier()))
+            .collect();
+        Self { rows }
+    }
+
+    /// Looks up an SDU row by [`BlackMarketSduKind`].
+    pub fn row(&self, kind: BlackMarketSduKind) -> Option<&BlackMarketSduRow> {
+        self.rows.iter().find(|r| r.kind == kind)
+    }
+
+    /// Attempts to purchase the next tier of `kind`, deducting from `player_eridium` on success.
+    pub fn try_purchase(
+        &mut self,
+        kind: BlackMarketSduKind,
+        player_eridium: &mut u32,
+    ) -> Result<&BlackMarketSduRow, BlackMarketPurchaseError> {
+        let idx = self
+            .rows
+            .iter()
+            .position(|r| r.kind == kind)
+            .ok_or(BlackMarketPurchaseError::UnknownUpgrade)?;
+        if self.rows[idx].is_maxed() {
+            return Err(BlackMarketPurchaseError::AlreadyMaxed);
+        }
+        let cost = self.rows[idx].next_cost_eridium;
+        if *player_eridium < cost {
+            return Err(BlackMarketPurchaseError::InsufficientEridium {
+                required: cost,
+                available: *player_eridium,
+            });
+        }
+        *player_eridium -= cost;
+        let next_tier = self.rows[idx].current_tier.saturating_add(1);
+        let max_tier = self.rows[idx].max_tier;
+        self.rows[idx] = BlackMarketSduRow::new(kind, next_tier, max_tier);
+        Ok(&self.rows[idx])
+    }
+
+    /// Builds a ready-to-sync `(VendorOverlayView, VendorMovieDetails)` pair for
+    /// [`Bl2VendorMovieDriver::sync_view_with_details`].
+    pub fn build_overlay_view(
+        &self,
+        player_eridium: u32,
+        selected_index: usize,
+        toast: Option<(String, bool)>,
+    ) -> (VendorOverlayView, VendorMovieDetails) {
+        let rows: Vec<VendorRowView> = self
+            .rows
+            .iter()
+            .map(|r| r.to_vendor_row(player_eridium))
+            .collect();
+        let row_details: Vec<Option<VendorCardDetail>> = self
+            .rows
+            .iter()
+            .map(|r| Some(r.to_card_detail()))
+            .collect();
+        let clamped_selected = if rows.is_empty() {
+            0
+        } else {
+            selected_index.min(rows.len() - 1)
+        };
+        let (toast_msg, toast_is_error) = match toast {
+            Some((msg, is_err)) => (Some(msg), is_err),
+            None => (None, false),
+        };
+        let view = VendorOverlayView {
+            vendor_name: "Black Market".to_string(),
+            shop_kind_label: "BLACK MARKET (ERIDIUM)".to_string(),
+            tab: VendorTab::Buy,
+            selected_index: clamped_selected,
+            player_money: 0,
+            countdown_text: "00:00".to_string(),
+            featured: None,
+            rows,
+            toast: toast_msg,
+            toast_is_error,
+        };
+        let details = VendorMovieDetails::default()
+            .with_eridium(player_eridium)
+            .with_row_details(row_details);
+        (view, details)
+    }
+}
+
+/// One sold item recorded in [`VendorBuyBackLedger`] at its exact full refund price (`UNVERIFIED`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct VendorBuyBackRecord {
+    pub row: VendorRowView,
+    pub detail: Option<VendorCardDetail>,
+    pub refund_price: i32,
+}
+
+/// Bounded Buy Back ledger preserving sold items at exact full-refund pricing (no markup;
+/// `UNVERIFIED` host helper matching `MAX_BUY_BACK_LEDGER_ENTRIES`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct VendorBuyBackLedger {
+    entries: Vec<VendorBuyBackRecord>,
+}
+
+impl VendorBuyBackLedger {
+    pub const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn entries(&self) -> &[VendorBuyBackRecord] {
+        &self.entries
+    }
+
+    /// Records a sold item, preserving its exact full refund price (`>= 0`) and keeping the
+    /// newest [`MAX_BUY_BACK_LEDGER_ENTRIES`] items (FIFO eviction).
+    pub fn record_sale(&mut self, mut item: VendorRowView, detail: Option<VendorCardDetail>) {
+        let refund_price = item.price.max(0);
+        item.price = refund_price;
+        item.sold_out = false;
+        item.featured = false;
+        if item.currency_symbol.trim().is_empty() {
+            item.currency_symbol = "$".to_string();
+        }
+        if self.entries.len() >= MAX_BUY_BACK_LEDGER_ENTRIES {
+            let overflow = self.entries.len() + 1 - MAX_BUY_BACK_LEDGER_ENTRIES;
+            self.entries.drain(0..overflow);
+        }
+        self.entries.push(VendorBuyBackRecord {
+            row: item,
+            detail,
+            refund_price,
+        });
+    }
+
+    /// Produces live Buy Back [`VendorRowView`] + [`VendorCardDetail`] vectors with affordability
+    /// evaluated against `player_money` at exact full refund pricing.
+    pub fn buy_back_rows(
+        &self,
+        player_money: u32,
+    ) -> (Vec<VendorRowView>, Vec<Option<VendorCardDetail>>) {
+        let mut rows = Vec::with_capacity(self.entries.len());
+        let mut details = Vec::with_capacity(self.entries.len());
+        for entry in &self.entries {
+            let mut row = entry.row.clone();
+            row.price = entry.refund_price;
+            row.sold_out = false;
+            row.featured = false;
+            row.affordable = VendorCurrencyKind::Cash.can_afford(entry.refund_price, player_money, 0);
+            rows.push(row);
+            details.push(entry.detail.clone());
+        }
+        (rows, details)
+    }
+
+    /// Buys back the item at `index` for its exact `refund_price`, deducting from `player_money`.
+    pub fn try_buy_back(
+        &mut self,
+        index: usize,
+        player_money: &mut u32,
+    ) -> Result<VendorBuyBackRecord, &'static str> {
+        let Some(entry) = self.entries.get(index) else {
+            return Err("NO ITEMS");
+        };
+        let cost = entry.refund_price.max(0) as u32;
+        if *player_money < cost {
+            return Err("INSUFFICIENT FUNDS");
+        }
+        *player_money -= cost;
+        Ok(self.entries.remove(index))
+    }
+}
+
+/// Visual framing hint for the Item of the Day card & countdown badge (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VendorIotdFrameStyle {
+    pub background_style: &'static str,
+    pub show_featured_badge: bool,
+    pub urgency_color_hex: &'static str,
+}
+
+/// Stock progression tier across early Southern Shelf / Liar's Berg (level 2–3) and Sanctuary
+/// (level 7–9+) vending machines (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VendorStockTier {
+    EarlyOpening,
+    LiarsBerg,
+    SanctuaryMid,
+    HighLevel,
+}
+
+impl VendorStockTier {
+    /// Classifies an item or vendor level into its progression band (`UNVERIFIED`).
+    pub const fn for_level(level: u32) -> Self {
+        match level {
+            0..=1 => VendorStockTier::EarlyOpening,
+            2..=4 => VendorStockTier::LiarsBerg,
+            5..=12 => VendorStockTier::SanctuaryMid,
+            _ => VendorStockTier::HighLevel,
+        }
+    }
+
+    /// Monotonic finite price scaling multiplier (`1.13^(level - 1)`, clamped `1..=80`; `UNVERIFIED`).
+    pub fn level_price_scale(level: u32) -> f32 {
+        let lv = level.clamp(1, 80);
+        let scale = ow_core::num::pow_f32(1.13_f32, (lv - 1) as f32);
+        if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        }
+    }
+
+    /// Scales a base vendor price cleanly across Liar's Berg and Sanctuary item levels (`UNVERIFIED`).
+    pub fn scale_stock_price(base_price: i32, item_level: u32) -> i32 {
+        if base_price <= 0 {
+            return 0;
+        }
+        let scaled = (base_price as f64) * f64::from(Self::level_price_scale(item_level));
+        if !scaled.is_finite() {
+            return base_price.max(1);
+        }
+        (scaled.round() as i64).clamp(1, i64::from(MAX_VENDOR_DISPLAY_CREDITS as i32)) as i32
+    }
+}
+
+/// Deterministic item-card layout metrics computed across Liar's Berg (lv 2–3) and Sanctuary
+/// (lv 7–9+) stock so item cards scale cleanly without clipping or overlapping badges (`UNVERIFIED`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VendorCardLayoutMetrics {
+    pub stock_tier: VendorStockTier,
+    pub effective_item_level: u32,
+    pub level_requirement_met: bool,
+    pub title_lines: u8,
+    pub visible_stat_rows: usize,
+    pub estimated_fun_lines: usize,
+    pub extra_card_height_px: f64,
 }
 
 /// Active tab displayed in the native `TwoPanelInterface` header (`Buy`, `BuyBack`, `Sell`).
@@ -606,6 +1229,120 @@ pub fn format_vendor_price(row: &VendorRowView) -> String {
         format!("${price}")
     } else {
         format!("{}{price}", row.currency_symbol)
+    }
+}
+
+/// Formats a row price string respecting explicit [`VendorCurrencyKind`] (`"$140"` vs `"ER 4"`
+/// or `"SOLD OUT"`; `UNVERIFIED` host helper).
+pub fn format_vendor_price_for_theme(row: &VendorRowView, theme: VendorShopTheme) -> String {
+    if row.sold_out {
+        return "SOLD OUT".to_string();
+    }
+    let currency = VendorCurrencyKind::infer_from_row(row, theme);
+    if currency == VendorCurrencyKind::Eridium {
+        currency.format_amount(row.price)
+    } else {
+        format_vendor_price(row)
+    }
+}
+
+/// Formats a finite clamped Item of the Day countdown timer (`"MM:SS"`), safely guarding against
+/// `NaN`, `±Inf`, negative durations, and durations exceeding `99:59` (`UNVERIFIED` host helper).
+pub fn format_iotd_countdown_mm_ss(remaining_seconds: f32) -> String {
+    if !remaining_seconds.is_finite() || remaining_seconds <= 0.0 {
+        return "00:00".to_string();
+    }
+    let clamped = remaining_seconds.clamp(0.0, MAX_IOTD_COUNTDOWN_SECONDS);
+    let total_secs = clamped.ceil() as u32;
+    let mins = (total_secs / 60).min(99);
+    let secs = total_secs % 60;
+    format!("{mins:02}:{secs:02}")
+}
+
+/// Sanitizes an arbitrary countdown string into a finite clamped `"MM:SS"` display string
+/// (preserving valid `"19:40"` timers while rejecting `NaN`/`Inf`/negative/malformed strings;
+/// `UNVERIFIED` host helper).
+pub fn sanitize_iotd_countdown_text(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some((m_str, s_str)) = trimmed.split_once(':')
+        && let (Ok(m), Ok(s)) = (m_str.trim().parse::<u32>(), s_str.trim().parse::<u32>())
+    {
+        let total = m.saturating_mul(60).saturating_add(s).min(MAX_IOTD_COUNTDOWN_SECONDS as u32);
+        return format!("{:02}:{:02}", total / 60, total % 60);
+    }
+    if let Ok(secs) = trimmed.parse::<f32>() {
+        return format_iotd_countdown_mm_ss(secs);
+    }
+    "00:00".to_string()
+}
+
+/// Computes the Item of the Day highlight framing and countdown urgency tint (`UNVERIFIED`).
+pub fn iotd_frame_style(remaining_seconds: f32, featured_selected: bool) -> VendorIotdFrameStyle {
+    let finite_secs = if remaining_seconds.is_finite() {
+        remaining_seconds.clamp(0.0, MAX_IOTD_COUNTDOWN_SECONDS)
+    } else {
+        0.0
+    };
+    let urgency_color_hex = if finite_secs <= 30.0 {
+        "#FF5555"
+    } else if finite_secs <= 120.0 {
+        "#FFD100"
+    } else {
+        "#A4E8F3"
+    };
+    VendorIotdFrameStyle {
+        background_style: if featured_selected { "highlight" } else { "highlight" },
+        show_featured_badge: true,
+        urgency_color_hex,
+    }
+}
+
+/// Computes deterministic item-card sizing metrics across Liar's Berg (lv 2–3) and Sanctuary
+/// (lv 7–9+) stock so cards scale cleanly with stat count, title wrapping, and perk lines
+/// (`UNVERIFIED` host layout model).
+pub fn compute_vendor_card_layout(
+    item: &VendorRowView,
+    detail: Option<&VendorCardDetail>,
+    player_level: u32,
+) -> VendorCardLayoutMetrics {
+    let effective_item_level = detail
+        .and_then(|d| d.level_requirement)
+        .or_else(|| infer_level_from_subtitle(&item.subtitle))
+        .unwrap_or(1)
+        .max(1);
+    let stock_tier = VendorStockTier::for_level(effective_item_level);
+    let level_requirement_met = effective_item_level <= player_level.max(1);
+    let title_lines: u8 = if item.title.chars().count() > 22 { 2 } else { 1 };
+    let visible_stat_rows = detail
+        .map(|d| d.stats.len().min(7))
+        .unwrap_or_else(|| usize::from(!item.rarity_name.trim().is_empty()));
+    let estimated_fun_lines = if let Some(d) = detail {
+        if !d.fun_stats.is_empty() {
+            d.fun_stats
+                .iter()
+                .map(|line| (line.text.chars().count().max(1)).div_ceil(34))
+                .sum()
+        } else if let Some(ref m) = d.fun_stats_markup {
+            m.lines().count().max(1)
+        } else {
+            usize::from(!item.subtitle.trim().is_empty())
+        }
+    } else {
+        usize::from(!item.subtitle.trim().is_empty())
+    };
+    let stat_overflow = visible_stat_rows.saturating_sub(5) as f64;
+    let extra_card_height_px = (f64::from(title_lines.saturating_sub(1)) * 18.0
+        + stat_overflow * 20.0
+        + (estimated_fun_lines as f64) * 18.0)
+        .clamp(0.0, 420.0);
+    VendorCardLayoutMetrics {
+        stock_tier,
+        effective_item_level,
+        level_requirement_met,
+        title_lines,
+        visible_stat_rows,
+        estimated_fun_lines,
+        extra_card_height_px,
     }
 }
 
@@ -1730,6 +2467,21 @@ impl Bl2VendorMovieDriver {
         self.sync_view(player, view)
     }
 
+    /// Convenience wrapper for Crazy Earl's Black Market (Eridium SDU catalog) that builds the
+    /// Eridium overlay view & card details and syncs via [`Self::sync_view_with_details`]
+    /// (`UNVERIFIED` host helper).
+    pub fn sync_black_market(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        catalog: &BlackMarketCatalog,
+        player_eridium: u32,
+        selected_index: usize,
+        toast: Option<(String, bool)>,
+    ) -> Result<bool, MovieError> {
+        let (view, details) = catalog.build_overlay_view(player_eridium, selected_index, toast);
+        self.sync_view_with_details(player, &view, &details)
+    }
+
     /// Diff-pushes `view` into the booted Vending Machine Scaleform movie.
     ///
     /// Returns `Ok(true)` when state changed and was pushed into AVM1, or `Ok(false)` when
@@ -2040,6 +2792,11 @@ impl Bl2VendorMovieDriver {
                 "vendingMachine.eridium.SetValue",
                 &[AsValue::Number(f64::from(self.player_eridium))],
             );
+            let _ = self.set_string(
+                player,
+                "vendingMachine.eridium.eridiumText",
+                &VendorCurrencyKind::Eridium.format_amount(self.player_eridium.min(i32::MAX as u32) as i32),
+            );
         }
 
         // Bottom-left native `AMMO` panel on Ammo Dump machines (`04_real_vendor_ammo_buy.png`).
@@ -2143,6 +2900,11 @@ impl Bl2VendorMovieDriver {
         if !self.boot_report.has_iotd {
             return Ok(());
         }
+        let show_iotd = theme != VendorShopTheme::BlackMarket || view.featured.is_some();
+        let _ = self.set_bool(player, "vendingMachine.iotd._visible", show_iotd);
+        if !show_iotd {
+            return Ok(());
+        }
         let frame = theme.frame_label();
         let _ = self.invoke_raw(
             player,
@@ -2159,10 +2921,11 @@ impl Bl2VendorMovieDriver {
                 AsValue::String("Time is running out!".to_string()),
             ],
         );
+        let safe_countdown = sanitize_iotd_countdown_text(&view.countdown_text);
         let _ = self.invoke_raw(
             player,
             "vendingMachine.iotd.SetTimeRemaining",
-            &[AsValue::String(view.countdown_text.clone())],
+            &[AsValue::String(safe_countdown)],
         );
 
         if let Some(ref feat) = view.featured {
@@ -3134,10 +3897,19 @@ impl Bl2VendorMovieDriver {
                     escape_flash_html(cleaned)
                 ));
             }
+            let is_eridium_row =
+                VendorCurrencyKind::infer_from_row(item, theme) == VendorCurrencyKind::Eridium;
             let status_note = if item.sold_out {
                 Some(("SOLD OUT", ROW_PRICE_ERROR_COLOR))
             } else if !item.affordable {
-                Some(("INSUFFICIENT FUNDS", ROW_PRICE_ERROR_COLOR))
+                Some((
+                    if is_eridium_row {
+                        "INSUFFICIENT ERIDIUM"
+                    } else {
+                        "INSUFFICIENT FUNDS"
+                    },
+                    ROW_PRICE_ERROR_COLOR,
+                ))
             } else {
                 None
             };
@@ -3184,7 +3956,8 @@ impl Bl2VendorMovieDriver {
         );
 
         // Rolling bottom-center `$<price>` / Eridium value plate (`04` & `05`).
-        let is_eridium = item.currency_symbol.to_ascii_uppercase().contains("ERID");
+        let is_eridium =
+            VendorCurrencyKind::infer_from_row(item, theme) == VendorCurrencyKind::Eridium;
         let price_val = f64::from(item.price.max(0));
         let has_price = !item.sold_out && item.price > 0;
         if is_eridium {
@@ -4905,5 +5678,210 @@ mod tests {
             icon_y >= fun_y + fun_h,
             "typeIcon must sit cleanly below funstats with zero text overlap: fun_y={fun_y} fun_h={fun_h} icon_y={icon_y}"
         );
+    }
+
+    #[test]
+    fn black_market_eridium_currency_sdu_catalog_and_driver_sync() {
+        assert_eq!(
+            VendorShopTheme::from_shop_kind_label("Crazy Earl Black Market").currency_kind(),
+            VendorCurrencyKind::Eridium
+        );
+        assert_eq!(
+            VendorShopTheme::from_shop_kind_label("SDU Upgrades").frame_label(),
+            "eridium"
+        );
+        assert_eq!(VendorCurrencyKind::Cash.format_amount(250), "$250");
+        assert_eq!(VendorCurrencyKind::Eridium.format_amount(8), "ER 8");
+        assert_eq!(VendorCurrencyKind::Eridium.format_amount(-5), "ER 0");
+        assert!(VendorCurrencyKind::Eridium.can_afford(8, 0, 8));
+        assert!(!VendorCurrencyKind::Eridium.can_afford(8, 9999, 7));
+
+        // All 9 SDU categories exist with deterministic scaling and maxed-out gating.
+        let mut catalog = BlackMarketCatalog::default_sanctuary();
+        assert_eq!(catalog.rows.len(), 9);
+        assert_eq!(BlackMarketSduKind::ALL.len(), 9);
+
+        let mut eridium = 100u32;
+        for expected_tier in 1..=DEFAULT_BLACK_MARKET_MAX_TIER {
+            let cost_before = catalog.row(BlackMarketSduKind::Backpack).unwrap().next_cost_eridium;
+            let updated = catalog
+                .try_purchase(BlackMarketSduKind::Backpack, &mut eridium)
+                .expect("purchase within budget");
+            assert_eq!(updated.current_tier, expected_tier);
+            assert_eq!(
+                updated.current_capacity,
+                BlackMarketSduKind::Backpack.base_capacity()
+                    + u32::from(expected_tier) * BlackMarketSduKind::Backpack.capacity_step()
+            );
+            if expected_tier < DEFAULT_BLACK_MARKET_MAX_TIER {
+                assert!(updated.next_cost_eridium > cost_before);
+            }
+        }
+        // Maxed-out SDU rejects further purchase and renders SOLD OUT / MAXED.
+        assert_eq!(
+            catalog.try_purchase(BlackMarketSduKind::Backpack, &mut eridium),
+            Err(BlackMarketPurchaseError::AlreadyMaxed)
+        );
+        let maxed_row = catalog
+            .row(BlackMarketSduKind::Backpack)
+            .unwrap()
+            .to_vendor_row(eridium);
+        assert!(maxed_row.sold_out);
+        assert!(!maxed_row.affordable);
+        assert_eq!(
+            format_vendor_price_for_theme(&maxed_row, VendorShopTheme::BlackMarket),
+            "SOLD OUT"
+        );
+
+        // Insufficient Eridium gating leaves balance untouched.
+        let mut low_eridium = 2u32;
+        assert_eq!(
+            catalog.try_purchase(BlackMarketSduKind::Pistol, &mut low_eridium),
+            Err(BlackMarketPurchaseError::InsufficientEridium {
+                required: 4,
+                available: 2,
+            })
+        );
+        assert_eq!(low_eridium, 2);
+
+        // Headless Ruffle driver syncs Black Market cleanly with Eridium panel visible & cash hidden.
+        let swf = build_synthetic_vendor_swf(true);
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new("UI_VendingMachine/BlackMarket.swf", swf))
+            .expect("load synthetic vendor swf");
+        let mut driver = Bl2VendorMovieDriver::new(handle);
+        assert!(
+            driver
+                .sync_black_market(&mut player, &catalog, 12, 2, None)
+                .expect("sync black market")
+        );
+        assert_eq!(
+            player.get_variable(handle, "vendingMachine.eridium._visible").unwrap(),
+            AsValue::Bool(true)
+        );
+        assert_eq!(
+            player.get_variable(handle, "vendingMachine.credits._visible").unwrap(),
+            AsValue::Bool(false)
+        );
+        assert_eq!(
+            player.get_variable(handle, "vendingMachine.iotd._visible").unwrap(),
+            AsValue::Bool(false)
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_eridium").unwrap(),
+            AsValue::Number(12.0)
+        );
+        assert_eq!(
+            player.get_variable(handle, "vendingMachine.eridium.eridiumText").unwrap(),
+            AsValue::String("ER 12".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "twoPanelInterface.mainCard.eridiumCounter._visible").unwrap(),
+            AsValue::Bool(true)
+        );
+    }
+
+    #[test]
+    fn buy_back_ledger_iotd_countdown_safety_and_liars_berg_vs_sanctuary_scaling() {
+        // Buy Back preserves exact full refund pricing and FIFO cap.
+        let mut ledger = VendorBuyBackLedger::new();
+        let sold_item = VendorRowView {
+            title: "Synth Carbine".to_string(),
+            subtitle: "LV 3 Rifle".to_string(),
+            rarity_name: "Uncommon".to_string(),
+            rarity_color: [0.15, 0.85, 0.3],
+            price: 185,
+            currency_symbol: "$".to_string(),
+            featured: true,
+            sold_out: true,
+            affordable: false,
+        };
+        ledger.record_sale(sold_item, None);
+        assert_eq!(ledger.len(), 1);
+        let (rows_broke, _) = ledger.buy_back_rows(100);
+        assert_eq!(rows_broke[0].price, 185);
+        assert!(!rows_broke[0].sold_out);
+        assert!(!rows_broke[0].featured);
+        assert!(!rows_broke[0].affordable);
+
+        let (rows_ok, _) = ledger.buy_back_rows(200);
+        assert!(rows_ok[0].affordable);
+        let mut money = 200u32;
+        let bought = ledger.try_buy_back(0, &mut money).expect("buy back at exact refund");
+        assert_eq!(bought.refund_price, 185);
+        assert_eq!(money, 15);
+        assert!(ledger.is_empty());
+
+        // NaN / Inf / negative / overflow countdown timers clamp safely to finite MM:SS.
+        assert_eq!(format_iotd_countdown_mm_ss(f32::NAN), "00:00");
+        assert_eq!(format_iotd_countdown_mm_ss(f32::INFINITY), "00:00");
+        assert_eq!(format_iotd_countdown_mm_ss(f32::NEG_INFINITY), "00:00");
+        assert_eq!(format_iotd_countdown_mm_ss(-42.0), "00:00");
+        assert_eq!(format_iotd_countdown_mm_ss(125.0), "02:05");
+        assert_eq!(format_iotd_countdown_mm_ss(99_999.0), "99:59");
+        assert_eq!(sanitize_iotd_countdown_text("19:40"), "19:40");
+        assert_eq!(sanitize_iotd_countdown_text("NaN"), "00:00");
+        assert_eq!(sanitize_iotd_countdown_text("-10"), "00:00");
+        assert_eq!(sanitize_iotd_countdown_text("999:99"), "99:59");
+
+        let urgent = iotd_frame_style(20.0, true);
+        assert_eq!(urgent.background_style, "highlight");
+        assert_eq!(urgent.urgency_color_hex, "#FF5555");
+        let warn = iotd_frame_style(90.0, false);
+        assert_eq!(warn.urgency_color_hex, "#FFD100");
+        let calm = iotd_frame_style(600.0, false);
+        assert_eq!(calm.urgency_color_hex, "#A4E8F3");
+
+        // Liar's Berg (lv 2-3) vs Sanctuary (lv 7-9+) stock & card layout scaling.
+        assert_eq!(VendorStockTier::for_level(2), VendorStockTier::LiarsBerg);
+        assert_eq!(VendorStockTier::for_level(3), VendorStockTier::LiarsBerg);
+        assert_eq!(VendorStockTier::for_level(8), VendorStockTier::SanctuaryMid);
+        let lv2_price = VendorStockTier::scale_stock_price(100, 2);
+        let lv8_price = VendorStockTier::scale_stock_price(100, 8);
+        assert!(lv8_price > lv2_price && lv2_price > 100);
+
+        let liars_row = VendorRowView {
+            title: "Basic Pistol".to_string(),
+            subtitle: "LV 2 Pistol".to_string(),
+            rarity_name: "Common".to_string(),
+            rarity_color: [1.0, 1.0, 1.0],
+            price: lv2_price,
+            currency_symbol: "$".to_string(),
+            featured: false,
+            sold_out: false,
+            affordable: true,
+        };
+        let sanctuary_row = VendorRowView {
+            title: "Precision Elemental Sniper Rifle".to_string(),
+            subtitle: "LV 9 Sniper".to_string(),
+            rarity_name: "Rare".to_string(),
+            rarity_color: [0.2, 0.5, 1.0],
+            price: lv8_price,
+            currency_symbol: "$".to_string(),
+            featured: true,
+            sold_out: false,
+            affordable: true,
+        };
+        let sanctuary_detail = VendorCardDetail {
+            level_requirement: Some(9),
+            stats: (0..7)
+                .map(|i| VendorCardStat::new(format!("Stat {i}"), "42", "none"))
+                .collect(),
+            fun_stats: vec![
+                VendorFunStatLine::bullet("High zoom optics with steady recoil."),
+                VendorFunStatLine::bullet("Elemental bonus against armored targets."),
+            ],
+            ..VendorCardDetail::default()
+        };
+        let m_liars = compute_vendor_card_layout(&liars_row, None, 3);
+        let m_sanc = compute_vendor_card_layout(&sanctuary_row, Some(&sanctuary_detail), 8);
+        assert_eq!(m_liars.stock_tier, VendorStockTier::LiarsBerg);
+        assert!(m_liars.level_requirement_met);
+        assert_eq!(m_sanc.stock_tier, VendorStockTier::SanctuaryMid);
+        assert!(!m_sanc.level_requirement_met);
+        assert_eq!(m_sanc.title_lines, 2);
+        assert_eq!(m_sanc.visible_stat_rows, 7);
+        assert!(m_sanc.extra_card_height_px > m_liars.extra_card_height_px);
     }
 }
