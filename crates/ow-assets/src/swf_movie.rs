@@ -5526,16 +5526,6 @@ fn load_auto_localization_cached(
     }
 }
 
-pub(crate) fn load_auto_localization(
-    cooked: &Path,
-    loc_dir: Option<&Path>,
-) -> Result<BTreeMap<String, String>, SwfMovieError> {
-    Ok(match load_auto_localization_cached(cooked, loc_dir)? {
-        Some(cached) => cached.table.clone(),
-        None => BTreeMap::new(),
-    })
-}
-
 /// Loads and converts Borderlands 2's native ECHO StatusMenu / Inventory Flash movie bundle
 /// directly from the player's installed `CookedPCConsole` packages (`Startup.upk` and
 /// `WillowGame.upk`) in memory, resolving `<install>/WillowGame/Localization/INT` automatically
