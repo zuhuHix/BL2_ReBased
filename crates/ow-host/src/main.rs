@@ -1963,6 +1963,7 @@ struct PreparedWindowedPlayMap {
     dlc_packages: Option<ow_package::store::PackageStore>,
     dlc_weapon_failed: bool,
     weapon_visuals: Option<ow_host::viewmodel::LoadoutVisuals>,
+    prewarmed_starter_pistol_visual: Option<ow_host::viewmodel::WeaponVisualSlot>,
     pawns: Option<ow_host::anim::pawns::PawnLayer>,
     doors: ow_host::doors::DoorsState,
     ambient_vfx: ow_host::ambient_vfx::AmbientVfxState,
@@ -3849,9 +3850,43 @@ fn prepare_windowed_play_map(
     let has_dlc_roots = !ow_core::install::dlc_content_roots(&install.cooked).is_empty();
     let mut dlc_weapon_ctx: Option<Box<DlcWeaponContext>> = None;
     let mut dlc_weapon_failed = false;
+    let mut prewarmed_starter_pistol_visual: Option<ow_host::viewmodel::WeaponVisualSlot> = None;
     let weapon_visuals = play_loadout.as_ref().map(|loadout| {
         if loadout.is_empty() {
-            println!("weapons (3D Gestalt): unarmed start (waiting for Ep1_WeaponLocker pickup)");
+            if let Some(starter_slot) = starter_pistol_slot.as_ref() {
+                let prewarm_started = Instant::now();
+                let mut base_cache = ow_core::DetMap::new();
+                match ow_host::viewmodel::assemble_weapon_slot_visual(
+                    0,
+                    starter_slot,
+                    &mut defs,
+                    &mut space,
+                    &scene,
+                    &mut library,
+                    &mut base_cache,
+                ) {
+                    Ok((visual, rep)) => {
+                        println!(
+                            "weapons (3D Gestalt): unarmed start; pre-warmed starter pistol {} ({} verts, {} tris, {} mats in {} ms)",
+                            rep.title,
+                            rep.vertices,
+                            rep.triangles,
+                            rep.materials,
+                            millis(prewarm_started.elapsed()),
+                        );
+                        prewarmed_starter_pistol_visual = Some(
+                            visual.with_key(ow_host::viewmodel::WeaponVisualKey::from_slot(starter_slot)),
+                        );
+                    }
+                    Err(e) => {
+                        println!(
+                            "weapons (3D Gestalt): unarmed start (starter pistol pre-warm skipped: {e})"
+                        );
+                    }
+                }
+            } else {
+                println!("weapons (3D Gestalt): unarmed start (waiting for Ep1_WeaponLocker pickup)");
+            }
             return ow_host::viewmodel::LoadoutVisuals::new(Vec::new());
         }
         let weap_started = Instant::now();
@@ -4698,6 +4733,7 @@ fn prepare_windowed_play_map(
         dlc_packages,
         dlc_weapon_failed,
         weapon_visuals,
+        prewarmed_starter_pistol_visual,
         pawns,
         doors,
         ambient_vfx,
@@ -4786,6 +4822,7 @@ fn assemble_windowed_play_session(
         dlc_packages,
         dlc_weapon_failed,
         weapon_visuals,
+        prewarmed_starter_pistol_visual,
         pawns,
         doors,
         ambient_vfx,
@@ -4880,6 +4917,9 @@ fn assemble_windowed_play_session(
         let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         p.with_file_name(format!("{stem}_end.png"))
     });
+    let native_arms_active = arms
+        .as_ref()
+        .is_some_and(ow_host::anim::arms::ArmsLayer::has_native_clips);
     let mut drawer = PlayDrawer::new(
         plan,
         lighting,
@@ -4902,6 +4942,9 @@ fn assemble_windowed_play_session(
     .with_map_name(map.clone())
     .with_cooked(Some(install.cooked.clone()))
     .with_inventory_prewarm(!fast_menu_mode);
+    if let Some(starter_visual) = prewarmed_starter_pistol_visual {
+        drawer = drawer.with_prewarmed_weapon_slot(starter_visual);
+    }
     if let Some((base_lights, cycle, start_t)) = day_night_runtime {
         drawer = drawer.with_day_night(*base_lights, cycle, start_t);
     }
@@ -5455,6 +5498,7 @@ fn assemble_windowed_play_session(
     if let Some(link) = gameplay_link {
         sim = sim.with_gameplay_world(Box::new(link) as Box<dyn GameplayStep>);
     }
+    sim.set_native_arms_active(native_arms_active);
     let input = InputCollector::new(!scripted).with_action_bridge(action_bridge);
     (sim, drawer, input)
 }

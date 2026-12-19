@@ -1981,6 +1981,12 @@ impl LoadoutSlot {
             None
         }
     }
+
+    /// Cooked `ZoomedRecoilAnimScale` for this weapon's manufacturer (`0.9` for Maliwan,
+    /// `DEFAULT_ZOOMED_RECOIL_ANIM_SCALE = 0.1` otherwise; `WEAPON_VISUALS.md` section 23).
+    pub fn zoomed_recoil_anim_scale(&self) -> f64 {
+        zoomed_recoil_anim_scale_for_manufacturer(Some(&self.manufacturer))
+    }
 }
 
 /// Maya's 4-slot equipped weapon loadout controller (`1`-`4` selection, wrap-around cycling, per-slot magazine
@@ -2663,10 +2669,16 @@ fn stats_from_attributes(data: &RollData, recipe: &WeaponRecipe, level: i64) -> 
         .stat("WeaponBurstInterval")
         .filter(|v| v.is_finite() && *v >= 0.0)
         .unwrap_or(0.0);
-    let range = data
-        .get(&recipe.weapon_type)
-        .and_then(|p| p.at("WeaponRange").number())
+    let wtd = data.get(&recipe.weapon_type);
+    let range = wtd
+        .as_ref()
+        .and_then(|p| p.at("WeaponRange").number().or_else(|| p.at("Range").number()))
         .filter(|r| r.is_finite() && *r > 0.0);
+    let reload_complete_percent = wtd
+        .as_ref()
+        .and_then(|p| p.at("ReloadCompletePercent").number())
+        .filter(|pct| pct.is_finite() && *pct > 0.0 && *pct <= 1.0)
+        .unwrap_or(DEFAULT_RELOAD_COMPLETE_PERCENT);
 
     let mut ws = WeaponStats::new(damage, fire_interval, projectiles, range);
     ws.automatic_burst_count = automatic_burst_count;
@@ -2675,7 +2687,7 @@ fn stats_from_attributes(data: &RollData, recipe: &WeaponRecipe, level: i64) -> 
     ws.clip_size = clip_size;
     ws.shot_cost = shot_cost;
     ws.reload_time = reload_time;
-    ws.reload_complete_percent = DEFAULT_RELOAD_COMPLETE_PERCENT;
+    ws.reload_complete_percent = reload_complete_percent;
     ws.initial_clip = clip_size;
     ws.initial_total_ammo = None;
     Some(ws)
@@ -2692,17 +2704,34 @@ fn evaluate_with_fallback(
     if let Some(eval) = evaluator.as_mut()
         && let Ok(mut ws) = eval.evaluate(spec)
     {
-        // Fill any missing magazine/reload metadata from offline weapon_attributes if available.
-        if (ws.clip_size.is_none() || ws.reload_time.is_none())
-            && let (Some(d), Some(r)) = (data, recipe)
-            && let Some(fallback) = stats_from_attributes(d, r, i64::from(spec.level))
-        {
-            if ws.clip_size.is_none() {
-                ws.clip_size = fallback.clip_size;
-                ws.initial_clip = fallback.clip_size;
+        // Fill any missing magazine/reload/range metadata from the cooked WeaponTypeDefinition when available.
+        if let (Some(d), Some(r)) = (data, recipe) {
+            if let Some(wtd) = d.get(&r.weapon_type) {
+                if ws.range.is_none() {
+                    ws.range = wtd
+                        .at("WeaponRange")
+                        .number()
+                        .or_else(|| wtd.at("Range").number())
+                        .filter(|v| v.is_finite() && *v > 0.0);
+                }
+                if let Some(pct) = wtd
+                    .at("ReloadCompletePercent")
+                    .number()
+                    .filter(|v| v.is_finite() && *v > 0.0 && *v <= 1.0)
+                {
+                    ws.reload_complete_percent = pct;
+                }
             }
-            if ws.reload_time.is_none() {
-                ws.reload_time = fallback.reload_time;
+            if (ws.clip_size.is_none() || ws.reload_time.is_none())
+                && let Some(fallback) = stats_from_attributes(d, r, i64::from(spec.level))
+            {
+                if ws.clip_size.is_none() {
+                    ws.clip_size = fallback.clip_size;
+                    ws.initial_clip = fallback.clip_size;
+                }
+                if ws.reload_time.is_none() {
+                    ws.reload_time = fallback.reload_time;
+                }
             }
         }
         return Some(ws);
@@ -4180,6 +4209,9 @@ pub struct WeaponFeel {
     pub bob_offset: [f32; 3],
     /// Optional active reload progress (`0.0..=1.0`) folded into [`WeaponFeel::local_offset`].
     reload_progress: Option<f32>,
+    /// When `true`, Maya's native cooked `Reload_*` and `Draw` clips are active, so procedural
+    /// `reload_offset` and `equip_dip` are zeroed out to avoid shoving the native rig off-screen.
+    native_arms_active: bool,
 }
 
 impl Default for WeaponFeel {
@@ -4235,11 +4267,23 @@ pub fn default_kick_profile_for_family(weapon_type: WeaponFamily) -> (f64, KickD
     (impulse_deg, data)
 }
 
+/// Returns Borderlands 2's cooked `ZoomedRecoilAnimScale` for `manufacturer`:
+/// `0.9` for Maliwan (live-confirmed in `WEAPON_VISUALS.md` section 23), `DEFAULT_ZOOMED_RECOIL_ANIM_SCALE`
+/// (`0.1`) otherwise.
+pub fn zoomed_recoil_anim_scale_for_manufacturer(manufacturer: Option<&str>) -> f64 {
+    match manufacturer {
+        Some(m) if m.trim().eq_ignore_ascii_case("Maliwan") => 0.9,
+        _ => f64::from(DEFAULT_ZOOMED_RECOIL_ANIM_SCALE),
+    }
+}
+
 impl WeaponFeel {
     pub fn new() -> Self {
         let (_, kick_data) = default_kick_profile_for_family(WeaponFamily::Pistol);
+        let mut accuracy_pool = AccuracyPool::default();
+        accuracy_pool.reset(false);
         Self {
-            accuracy_pool: AccuracyPool::default(),
+            accuracy_pool,
             view_kick: Kick::default(),
             kick_data,
             zoomed_recoil_anim_scale: f64::from(DEFAULT_ZOOMED_RECOIL_ANIM_SCALE),
@@ -4253,6 +4297,7 @@ impl WeaponFeel {
             bob_amp: 0.0,
             bob_offset: [0.0; 3],
             reload_progress: None,
+            native_arms_active: false,
         }
     }
 
@@ -4291,6 +4336,29 @@ impl WeaponFeel {
     /// Active `ZoomedRecoilAnimScale` (`0.1` default, `0.9` Maliwan).
     pub fn zoomed_recoil_anim_scale(&self) -> f64 {
         self.zoomed_recoil_anim_scale
+    }
+
+    /// Applies manufacturer-specific `ZoomedRecoilAnimScale` (`0.9` for Maliwan, `0.1` default;
+    /// `WEAPON_VISUALS.md` section 23 / `NATIVE_WEAPON_TRIGGER_AMMO.md` section 5).
+    pub fn set_manufacturer(&mut self, manufacturer: Option<&str>) {
+        self.set_zoomed_recoil_anim_scale(zoomed_recoil_anim_scale_for_manufacturer(manufacturer));
+    }
+
+    /// Gates procedural `reload_offset` and `equip_dip` OFF when `active` is `true` so Maya's native cooked
+    /// `Reload_*` and `Draw` clips play on-screen without being shoved below the viewport.
+    pub fn set_native_arms_active(&mut self, active: bool) {
+        self.native_arms_active = active;
+    }
+
+    /// Alias for [`WeaponFeel::set_native_arms_active`]: suppresses procedural `reload_offset` and `equip_dip`
+    /// while native cooked first-person arms clips drive reload and draw animations.
+    pub fn set_suppress_procedural_reload_equip(&mut self, suppress: bool) {
+        self.native_arms_active = suppress;
+    }
+
+    /// Whether procedural `reload_offset` and `equip_dip` are suppressed for native cooked arms clips.
+    pub fn native_arms_active(&self) -> bool {
+        self.native_arms_active
     }
 
     /// Updates continuous ADS `ZoomEffect` in `0.0..=1.0`.
@@ -4486,12 +4554,23 @@ impl WeaponFeel {
     }
 
     /// Returns the combined local first-person weapon transform offset: `(position_uu, [pitch, yaw, roll]_rad)` with
-    /// strict finite-float clamping.
+    /// strict finite-float clamping, respecting [`WeaponFeel::native_arms_active`].
     pub fn local_offset(&self) -> ([f32; 3], [f32; 3]) {
-        let equip = self.equip_dip.pos; // -1.0 at start -> 0.0 at rest
-        let (rel_pos, rel_rot) = match self.reload_progress {
-            Some(p) => Self::reload_offset(p),
-            None => ([0.0; 3], [0.0; 3]),
+        self.local_offset_for_arms(self.native_arms_active)
+    }
+
+    /// Returns the combined local first-person weapon transform offset `(position_uu, [pitch, yaw, roll]_rad)` with
+    /// explicit `native_arms` gating: when `native_arms` is `true`, procedural `reload_offset` and `equip_dip` are
+    /// zeroed so native cooked `Reload_*` and `Draw` clips play cleanly on screen.
+    pub fn local_offset_for_arms(&self, native_arms: bool) -> ([f32; 3], [f32; 3]) {
+        let equip = if native_arms { 0.0 } else { self.equip_dip.pos }; // -1.0 at start -> 0.0 at rest
+        let (rel_pos, rel_rot) = if native_arms {
+            ([0.0; 3], [0.0; 3])
+        } else {
+            match self.reload_progress {
+                Some(p) => Self::reload_offset(p),
+                None => ([0.0; 3], [0.0; 3]),
+            }
         };
 
         let anim_scale = self.current_recoil_anim_scale();
@@ -7771,5 +7850,38 @@ mod w2_maya_campaign_elemental_and_sdu_tests {
         assert_eq!(broke.eridium(), 7);
         assert!(broke.spend_eridium(7));
         assert_eq!(broke.eridium(), 0);
+    }
+
+    #[test]
+    fn weapon_feel_native_arms_gate_maliwan_scale_and_range_reload_percent_helpers() {
+        let mut feel = WeaponFeel::new();
+        assert!(!feel.native_arms_active());
+
+        // Procedural mode (default): equip_dip and reload_offset shift weapon down/rolled.
+        feel.kick_equip();
+        feel.set_reload_progress(Some(0.5));
+        let (proc_pos, proc_rot) = feel.local_offset();
+        assert!(proc_pos[2] < -10.0, "procedural reload+equip should drop Z, got {proc_pos:?}");
+        assert!(proc_rot[2] > 0.2, "procedural reload should roll weapon, got {proc_rot:?}");
+
+        // Native arms mode: procedural reload_offset and equip_dip are zeroed cleanly.
+        feel.set_native_arms_active(true);
+        assert!(feel.native_arms_active());
+        let (nat_pos, nat_rot) = feel.local_offset();
+        assert_eq!(nat_pos, [0.0; 3]);
+        assert_eq!(nat_rot, [0.0; 3]);
+        assert_eq!(feel.local_offset_for_arms(true), ([0.0; 3], [0.0; 3]));
+        assert_eq!(feel.local_offset_for_arms(false), (proc_pos, proc_rot));
+
+        // Alias setter works identically.
+        feel.set_suppress_procedural_reload_equip(false);
+        assert!(!feel.native_arms_active());
+
+        // Manufacturer helper sets 0.9 for Maliwan and 0.1 default otherwise.
+        feel.set_manufacturer(Some("Maliwan"));
+        assert!((feel.zoomed_recoil_anim_scale() - 0.9).abs() < 1e-6);
+        feel.set_manufacturer(Some("Dahl"));
+        assert!((feel.zoomed_recoil_anim_scale() - f64::from(DEFAULT_ZOOMED_RECOIL_ANIM_SCALE)).abs() < 1e-6);
+        assert!((zoomed_recoil_anim_scale_for_manufacturer(Some("MALIWAN")) - 0.9).abs() < 1e-6);
     }
 }

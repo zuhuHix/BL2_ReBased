@@ -1394,7 +1394,12 @@ impl StoryActorTemplate {
         max_section_mat.max(self.mesh.materials.len()).max(1)
     }
 
+    #[cfg(test)]
     fn material_specs(&self) -> Vec<SkinnedMaterialSpec> {
+        self.material_specs_with_claptrap_eye_hidden(false)
+    }
+
+    fn material_specs_with_claptrap_eye_hidden(&self, claptrap_eye_hidden: bool) -> Vec<SkinnedMaterialSpec> {
         let count = self.material_slot_count();
         (0..count)
             .map(|i| {
@@ -1414,23 +1419,27 @@ impl StoryActorTemplate {
                     let is_beacon = mat_name.to_ascii_lowercase().contains("antenna")
                         || mat_name.to_ascii_lowercase().contains("beacon");
                     let slot_diffuse = self.material_diffuses.get(i).and_then(|t| t.clone());
+                    let eye_dimmed = !is_beacon && claptrap_eye_hidden;
                     let fallback = if is_beacon {
                         [0.22, 0.95, 1.0]
+                    } else if eye_dimmed {
+                        [0.004, 0.006, 0.008]
                     } else {
                         CLAPTRAP_EYE_FALLBACK_DIFFUSE
                     };
+                    let effective_emissive = if eye_dimmed { [0.0, 0.0, 0.0] } else { emissive_color };
                     return SkinnedMaterialSpec {
                         base: SkinnedMaterialInput {
-                            emissive_color,
+                            emissive_color: effective_emissive,
                             color_fallback: fallback,
                             alpha_clip: None,
                             ..SkinnedMaterialInput::default()
                         },
-                        gpu_diffuse: slot_diffuse,
+                        gpu_diffuse: if eye_dimmed { None } else { slot_diffuse },
                         gpu_normal: if is_beacon { None } else { slot_normal },
                         ink_strength: if is_beacon { 0.0 } else { 0.12 },
                         rim_strength: if is_beacon { 0.0 } else { STORY_ACTOR_RIM_STRENGTH },
-                        specular_intensity: if is_beacon { 0.0 } else { 0.45 },
+                        specular_intensity: if is_beacon || eye_dimmed { 0.0 } else { 0.45 },
                         specular_power: 32.0,
                         ..SkinnedMaterialSpec::default()
                     };
@@ -1471,13 +1480,24 @@ impl StoryActorTemplate {
             .collect()
     }
 
+    #[cfg(test)]
     fn build_skinned_slot(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         shared: Arc<SkinnedSharedPipelines>,
     ) -> Result<SkinnedMesh, String> {
-        let specs = self.material_specs();
+        self.build_skinned_slot_with_claptrap_eye(device, queue, shared, false)
+    }
+
+    fn build_skinned_slot_with_claptrap_eye(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        shared: Arc<SkinnedSharedPipelines>,
+        claptrap_eye_hidden: bool,
+    ) -> Result<SkinnedMesh, String> {
+        let specs = self.material_specs_with_claptrap_eye_hidden(claptrap_eye_hidden);
         SkinnedMesh::new_with_shared_pipelines_and_mip_cap(
             device,
             queue,
@@ -1519,6 +1539,10 @@ pub struct StoryActorLayer {
     active_draws: Vec<(StoryActorArchetype, usize)>,
     active_glow_flares: Vec<crate::vfx::GlowFlareVisual>,
     active_ground_shadows: Vec<crate::vfx::GroundShadowVisual>,
+    /// True while Claptrap's eye is missing during Chapter 1's `BLINDSIDED` beat (`ToggleEyeOff`).
+    claptrap_blinded: bool,
+    /// Last applied eye-hidden material state for Claptrap's cached GPU pool slot.
+    last_claptrap_eye_hidden: bool,
 }
 
 impl Default for StoryActorLayer {
@@ -1539,7 +1563,15 @@ impl StoryActorLayer {
             active_draws: Vec::new(),
             active_glow_flares: Vec::new(),
             active_ground_shadows: Vec::new(),
+            claptrap_blinded: false,
+            last_claptrap_eye_hidden: false,
         }
+    }
+
+    /// Updates whether Claptrap is currently blinded (`BLINDSIDED` beat), suppressing his cyan iris
+    /// optical flare and dimming his eye lens emissive until his eye is returned (**UNVERIFIED**).
+    pub fn set_claptrap_blinded(&mut self, blinded: bool) {
+        self.claptrap_blinded = blinded;
     }
 
     /// Spawns a non-blocking background cast load for [`story_archetypes_for_map`] if that map
@@ -1702,9 +1734,27 @@ impl StoryActorLayer {
                 .as_deref()
                 .unwrap_or(&template.bind_palette);
 
+            let claptrap_eye_hidden = inst.archetype == StoryActorArchetype::Claptrap
+                && (self.claptrap_blinded
+                    || matches!(
+                        inst.anim_role,
+                        StoryAnimRole::BlindIdle | StoryAnimRole::BlindMove
+                    ));
+            if inst.archetype == StoryActorArchetype::Claptrap
+                && claptrap_eye_hidden != self.last_claptrap_eye_hidden
+            {
+                self.pools.remove(&StoryActorArchetype::Claptrap);
+                self.last_claptrap_eye_hidden = claptrap_eye_hidden;
+            }
+
             let pool = self.pools.entry(inst.archetype).or_default();
             if pool.len() <= slot_idx {
-                match template.build_skinned_slot(device, queue, Arc::clone(&shared)) {
+                match template.build_skinned_slot_with_claptrap_eye(
+                    device,
+                    queue,
+                    Arc::clone(&shared),
+                    claptrap_eye_hidden,
+                ) {
                     Ok(slot) => pool.push(slot),
                     Err(_) => continue,
                 }
@@ -1732,7 +1782,8 @@ impl StoryActorLayer {
                         alpha: 0.92,
                     });
                 }
-                if let Some((bone, local)) = template.claptrap_eye_anchor
+                if !claptrap_eye_hidden
+                    && let Some((bone, local)) = template.claptrap_eye_anchor
                     && let Some(world_eye) = transform_skinned_point(&world_mat, palette, bone, local)
                 {
                     // Crisp, jewel-sized cyan optical lens highlight inside Claptrap's dark circular

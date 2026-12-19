@@ -9282,3 +9282,401 @@ fn l5_g1_glacial_single_combat_owner_boss_intro_freeze_and_health_gate() {
         "Stage 15 health-gate protection timer must arm after clamping a lethal AI hit"
     );
 }
+
+#[test]
+fn w5_int_ads_scales_mouse_sensitivity_and_cancels_on_reload() {
+    let mut ws = WeaponStats::new(45.0, 0.25, Some(1.0), Some(8000.0));
+    ws.clip_size = Some(10);
+    ws.initial_clip = Some(6);
+    ws.initial_total_ammo = Some(60);
+    ws.reload_time = Some(2.0);
+    let slot = LoadoutSlot::new(
+        "Maliwan Sniper",
+        "Maliwan",
+        WeaponFamily::SniperRifle,
+        "Rare",
+        5,
+        ws,
+        crate::loadout::GestaltParts::default(),
+    );
+    let loadout = PlayLoadout::new(vec![slot]);
+    let open_floor = CollisionWorld::new(vec![cuboid(
+        [-5000.0, -5000.0, -100.0],
+        [5000.0, 5000.0, 0.0],
+        0,
+    )]);
+    let mut sim = PlayWorld::new(
+        open_floor,
+        pawn(),
+        None,
+        Rc::new(RefCell::new(PlayStats::default())),
+    )
+    .with_loadout(loadout);
+
+    // Step into full ADS (ZoomTime = 0.20 s -> ~25 frames at 60 Hz).
+    let ads_actions = PlayActions {
+        ads_held: Some(true),
+        ..PlayActions::default()
+    };
+    let mut snap = Snapshot::default();
+    for _ in 0..25 {
+        snap = sim
+            .step(&[HostCommand::PlayActions(ads_actions)], FRAME_60)
+            .expect("ads settle step");
+    }
+    assert!(
+        sim.ads_state().blend > 0.99 && snap.active_ads_blend > 0.99,
+        "expected full ADS blend, got state={} snap={}",
+        sim.ads_state().blend,
+        snap.active_ads_blend
+    );
+    assert_eq!(snap.active_weapon_manufacturer.as_deref(), Some("Maliwan"));
+    assert!(
+        (snap.active_reload_duration_secs.unwrap_or(0.0) - 2.0).abs() < 1e-3,
+        "expected reload duration 2.0 s, got {:?}",
+        snap.active_reload_duration_secs
+    );
+
+    // Verify mouse sensitivity scaling on repeated dx = 10 rotator-unit inputs with fractional
+    // remainder accumulation matches tan(fov_ads/2) / tan(fov_hip/2) within 1e-3.
+    let fov_ads = f64::from(sim.ads_state().effective_fov_deg(PLAY_DEFAULT_FOV_DEG as f32));
+    let expected_scale = (ow_core::num::tan_f64(fov_ads.to_radians() * 0.5)
+        / ow_core::num::tan_f64(PLAY_DEFAULT_FOV_DEG.to_radians() * 0.5))
+    .clamp(0.05, 1.0);
+    assert!(
+        expected_scale < 0.9,
+        "Sniper ADS must strictly zoom in and reduce mouse sensitivity, got {expected_scale}"
+    );
+
+    let start_yaw = sim.mover.view.yaw;
+    let steps = 100usize;
+    let dx = 10i32;
+    for _ in 0..steps {
+        let _ = sim
+            .step(
+                &[
+                    HostCommand::PlayActions(ads_actions),
+                    HostCommand::Play(PlayInput {
+                        yaw: dx,
+                        ..PlayInput::default()
+                    }),
+                ],
+                FRAME_60,
+            )
+            .expect("ads yaw step");
+    }
+    let delta_yaw = sim.mover.view.yaw.wrapping_sub(start_yaw);
+    let measured_scale = f64::from(delta_yaw) / f64::from(dx * (steps as i32));
+    assert!(
+        (measured_scale - expected_scale).abs() < 1e-3,
+        "ADS dx=10 sensitivity scale mismatch: measured={measured_scale:?}, expected={expected_scale:?} (delta_yaw={delta_yaw})"
+    );
+
+    // Starting manual reload [R] while RMB is still held MUST immediately cancel ADS & hide scope.
+    let reload_snap = sim
+        .step(
+            &[HostCommand::PlayActions(PlayActions {
+                reload: true,
+                ads_held: Some(true),
+                ..PlayActions::default()
+            })],
+            FRAME_60,
+        )
+        .expect("reload cancel ads step");
+    assert!(sim.gun().is_reloading(), "expected weapon to enter reloading state");
+    assert!(
+        !sim.ads_state().aiming,
+        "starting reload must force ads_state.aiming == false"
+    );
+    // Subsequent step while reloading keeps ADS disabled and clears any scope overlay.
+    let follow_snap = sim
+        .step(&[HostCommand::PlayActions(ads_actions)], FRAME_60)
+        .expect("post-reload ads guard step");
+    assert!(
+        !sim.ads_state().aiming,
+        "holding RMB during reload must keep ads_state.aiming == false (first snap scope={:?})",
+        reload_snap.scope_overlay
+    );
+    assert!(
+        follow_snap.scope_overlay.is_none()
+            || follow_snap.scope_overlay.is_some_and(|s| s.alpha < 1.0),
+        "reloading must drop ADS/scope"
+    );
+}
+
+#[test]
+fn w5_int_snapshot_carries_3d_pickups_and_perched_container_drops_do_not_jump() {
+    use crate::interact::{LootContainerKind, LootContainerPlacement, LootContainerRegistry};
+
+    let registry = LootContainerRegistry::from_placements([
+        LootContainerPlacement {
+            object_path: "Synth.StorageLocker_0".to_string(),
+            kind: LootContainerKind::Locker,
+            pos: [120.0, 0.0, 0.0],
+            yaw_rad: 0.0,
+        },
+        LootContainerPlacement {
+            object_path: "Synth.BullymongPile_0".to_string(),
+            kind: LootContainerKind::TrashPile,
+            pos: [320.0, 0.0, 0.0],
+            yaw_rad: 0.0,
+        },
+    ]);
+    let open_floor = CollisionWorld::new(vec![cuboid(
+        [-5000.0, -5000.0, -100.0],
+        [5000.0, 5000.0, 0.0],
+        0,
+    )]);
+    let mut sim = PlayWorld::new(
+        open_floor,
+        Mover::spawn(MovementParams::maya(), [0.0, 0.0, 96.0], Rotator::new(0, 0, 0)),
+        None,
+        Rc::new(RefCell::new(PlayStats::default())),
+    )
+    .with_loot_containers(registry);
+
+    // 1. Open Locker (id = 1): drops must sit perched inside with zero bounce arc and appear in
+    //    Snapshot::loot_pickups_3d.
+    let mut cues = Vec::new();
+    assert!(
+        sim.open_loot_container_by_id(1, &mut cues),
+        "expected synthetic Locker container 1 to open"
+    );
+    let snap_locker = sim
+        .step(&[HostCommand::Play(PlayInput::default())], FRAME_60)
+        .expect("step after opening locker");
+    let locker_count = sim.loot().pickups().len();
+    assert!(locker_count >= 1, "Locker must spawn at least one pickup");
+    assert_eq!(
+        snap_locker.loot_pickups_3d.len(),
+        locker_count,
+        "Snapshot::loot_pickups_3d must carry all spawned 3D pickups"
+    );
+    let initial_positions: Vec<[f32; 3]> = sim.loot().pickups().iter().map(|p| p.position).collect();
+    for p in sim.loot().pickups() {
+        assert!(p.perched, "Locker drop {} must be perched stationary", p.id);
+        assert!(
+            !p.is_airborne() && p.bounce_arc.is_none(),
+            "Locker drop {} must have zero jump arc/velocity",
+            p.id
+        );
+    }
+
+    // Move player directly onto the perched pickup and step > 1.0 s (> AUTO_PICKUP_SETTLE_SEC):
+    // perched container drops must NOT jump or auto-vacuum on walk-over.
+    let first_pos = initial_positions[0];
+    sim.mover.location = [
+        f64::from(first_pos[0]),
+        f64::from(first_pos[1]),
+        f64::from(first_pos[2]) + 78.0,
+    ];
+    for _ in 0..65 {
+        let _ = sim
+            .step(&[HostCommand::Play(PlayInput::default())], FRAME_60)
+            .expect("walk-over perched pickup step");
+    }
+    assert_eq!(
+        sim.loot().pickups().len(),
+        locker_count,
+        "perched Locker pickups must NEVER auto-vacuum on walk-over"
+    );
+    for (p, orig) in sim.loot().pickups().iter().zip(initial_positions.iter()) {
+        for axis in 0..3 {
+            assert!(
+                (p.position[axis] - orig[axis]).abs() < 1e-4,
+                "perched pickup must stay stationary on shelf (axis {axis}: {} vs {})",
+                p.position[axis],
+                orig[axis]
+            );
+        }
+    }
+
+    // 2. Open BullymongPile (id = 2): drops must use parabolic arc ejection (`perched == false`,
+    //    `bounce_arc.is_some()`).
+    sim.mover.location = [0.0, 0.0, 96.0];
+    assert!(
+        sim.open_loot_container_by_id(2, &mut cues),
+        "expected synthetic BullymongPile container 2 to open"
+    );
+    let pile_pickups: Vec<_> = sim.loot().pickups()[locker_count..].to_vec();
+    assert!(
+        !pile_pickups.is_empty(),
+        "BullymongPile must spawn at least one ejected pickup"
+    );
+    assert!(
+        pile_pickups.iter().all(|p| !p.perched && p.bounce_arc.is_some()),
+        "BullymongPile drops must use parabolic arc ejection (got {:?})",
+        pile_pickups
+            .iter()
+            .map(|p| (p.perched, p.bounce_arc.is_some()))
+            .collect::<Vec<_>>()
+    );
+    let snap_pile = sim
+        .step(&[HostCommand::Play(PlayInput::default())], FRAME_60)
+        .expect("step after opening bullymong pile");
+    assert_eq!(
+        snap_pile.loot_pickups_3d.len(),
+        sim.loot().pickups().len(),
+        "Snapshot::loot_pickups_3d must include both perched and arc-ejected pickups"
+    );
+}
+
+#[test]
+fn w5_int_opening_locks_movement_and_look_and_emits_white_fade() {
+    use crate::early_campaign::{CookedChapter1Anchors, OpeningCinematicPhase};
+    use crate::loadout::CampaignStartProfile;
+    use ow_save::campaign::CampaignSaveState;
+
+    let open_floor = CollisionWorld::new(vec![cuboid(
+        [-5000.0, -5000.0, -100.0],
+        [5000.0, 5000.0, 0.0],
+        0,
+    )]);
+    let profile = CampaignStartProfile::for_map("Glacial_P");
+    let anchors = CookedChapter1Anchors {
+        claptrap_hub: Some([2200.0, 0.0, 0.0]),
+        pistol_cabinet: Some([2260.0, 60.0, 0.0]),
+        ..CookedChapter1Anchors::default()
+    };
+    let mut sim = PlayWorld::new(
+        open_floor,
+        Mover::spawn(MovementParams::maya(), [0.0, 0.0, 96.0], Rotator::new(0, 0, 0)),
+        None,
+        Rc::new(RefCell::new(PlayStats::default())),
+    )
+    .with_map_name("Glacial_P")
+    .with_cooked_chapter1_anchors(anchors)
+    .with_campaign_start_profile(&profile)
+    .with_campaign_save(CampaignSaveState::new_game_opening());
+
+    let start_xy = [sim.mover.location[0], sim.mover.location[1]];
+    let start_rot = sim.mover.view;
+
+    // 1. Early Act1SnowWake (~0.02 s): white fade near 1.0, movement AND look both locked.
+    let s0 = sim
+        .step(
+            &[HostCommand::Play(PlayInput {
+                forward: true,
+                jump: true,
+                yaw: 600,
+                pitch: 300,
+                ..PlayInput::default()
+            })],
+            FRAME_60,
+        )
+        .expect("act1 frame 1");
+    assert!(
+        s0.opening_fade_from_white_alpha > 0.95,
+        "Act1SnowWake must begin with white fade alpha near 1.0, got {}",
+        s0.opening_fade_from_white_alpha
+    );
+    assert!(
+        (sim.mover.location[0] - start_xy[0]).abs() < 1e-3
+            && (sim.mover.location[1] - start_xy[1]).abs() < 1e-3,
+        "Act1SnowWake must lock WASD movement"
+    );
+    assert_eq!(sim.mover.view, start_rot, "Act1SnowWake < 27.4 s must lock camera look");
+
+    // 2. Mid white fade (~2.5 s): fade alpha strictly decreased (~0.5), still locked.
+    let step_100ms = Duration::from_millis(100);
+    let mut s_mid = s0.clone();
+    for _ in 0..25 {
+        s_mid = sim
+            .step(
+                &[HostCommand::Play(PlayInput {
+                    forward: true,
+                    yaw: 400,
+                    ..PlayInput::default()
+                })],
+                step_100ms,
+            )
+            .expect("act1 mid-fade step");
+    }
+    assert!(
+        s_mid.opening_fade_from_white_alpha < s0.opening_fade_from_white_alpha
+            && s_mid.opening_fade_from_white_alpha > 0.35
+            && s_mid.opening_fade_from_white_alpha < 0.65,
+        "white fade must smoothly decrease over 5.0 s, got {}",
+        s_mid.opening_fade_from_white_alpha
+    );
+    assert_eq!(sim.mover.view, start_rot, "look must stay locked at t ~ 2.5 s");
+
+    // 3. Advance to t ~ 28.0 s (> 27.4 s look unlock, still inside Act1SnowWake < 30.0667 s):
+    //    white fade is 0.0, look unlocks, movement stays locked.
+    let mut s_look = s_mid;
+    for _ in 0..255 {
+        s_look = sim
+            .step(&[HostCommand::Play(PlayInput::default())], step_100ms)
+            .expect("advance to 28.0 s");
+    }
+    assert_eq!(
+        s_look.opening_fade_from_white_alpha, 0.0,
+        "white fade must reach 0.0 after 5.0 s"
+    );
+    assert!(
+        matches!(
+            sim.early_campaign().unwrap().opening_phase(),
+            OpeningCinematicPhase::Act1SnowWake { .. }
+        ),
+        "expected still in Act1SnowWake near t = 28.0 s, got {:?}",
+        sim.early_campaign().unwrap().opening_phase()
+    );
+    let xy_before_look = [sim.mover.location[0], sim.mover.location[1]];
+    let yaw_before_look = sim.mover.view.yaw;
+    let _ = sim
+        .step(
+            &[HostCommand::Play(PlayInput {
+                forward: true,
+                yaw: 800,
+                ..PlayInput::default()
+            })],
+            FRAME_60,
+        )
+        .expect("look unlock test step");
+    assert_ne!(
+        sim.mover.view.yaw, yaw_before_look,
+        "camera look MUST unlock at t >= 27.4 s"
+    );
+    assert!(
+        (sim.mover.location[0] - xy_before_look[0]).abs() < 1e-3
+            && (sim.mover.location[1] - xy_before_look[1]).abs() < 1e-3,
+        "movement must remain locked at t = 28.0 s"
+    );
+
+    // 4. Advance past Act1SnowWake (30.0667 s) + Act2WelcomeEcho (27.1857 s) -> Complete (~58 s):
+    //    movement unlocks cleanly.
+    for _ in 0..310 {
+        let _ = sim
+            .step(&[HostCommand::Play(PlayInput::default())], step_100ms)
+            .expect("advance past Act2WelcomeEcho");
+    }
+    assert_eq!(
+        sim.early_campaign().unwrap().opening_phase(),
+        OpeningCinematicPhase::Complete,
+        "expected OpeningCinematicPhase::Complete after ~59 s"
+    );
+    let xy_before_walk = [sim.mover.location[0], sim.mover.location[1]];
+    for _ in 0..15 {
+        let _ = sim
+            .step(
+                &[HostCommand::Play(PlayInput {
+                    forward: true,
+                    ..PlayInput::default()
+                })],
+                FRAME_60,
+            )
+            .expect("post-opening walk step");
+    }
+    let dx = sim.mover.location[0] - xy_before_walk[0];
+    let dy = sim.mover.location[1] - xy_before_walk[1];
+    let moved_dist = ow_core::num::sqrt_f64(dx * dx + dy * dy);
+    assert!(
+        moved_dist > 10.0,
+        "WASD movement MUST unlock after Act2WelcomeEcho completes (moved {moved_dist:?} uu; loc={:?}, phys={:?}, move_locked={}, eye_rip={:?}, down={:?})",
+        sim.mover.location,
+        sim.mover.physics,
+        sim.early_campaign().unwrap().is_opening_movement_locked(),
+        sim.early_campaign().unwrap().active_eye_rip_cutscene(),
+        sim.host_down().phase(),
+    );
+}

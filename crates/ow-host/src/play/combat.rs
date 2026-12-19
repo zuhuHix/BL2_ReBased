@@ -22,6 +22,45 @@ impl ProjectileVisualFrame {
     }
 }
 
+/// Computes effective shot spread in degrees during hip-fire or ADS:
+/// - `base_spread_deg`: base weapon spread (after Hyperion reverse-recoil narrowing), scaled in ADS by
+///   `(1.0 + ads_base_spread_modifier * zoom_effect).clamp(0.25, 1.0)` (preserving multi-pellet shotgun cones
+///   instead of collapsing them to `0.0°` when `zoom_effect == 1.0`, e.g., `0.75x` for `-0.25` shotgun sight /
+///   Jakobs shotgun and `0.50x` for `-0.5` AR);
+/// - `accuracy_pool_bloom_deg`: dynamic accuracy-pool bloom above the resting minimum, collapsed by
+///   `1.0 - zoom_effect` (`AdsState::accuracy_pool_scale()`; `NATIVE_WEAPON_FIRING.md` section 1.2, **UNVERIFIED**
+///   exact combination with base spread in-game).
+pub fn compute_ads_shot_spread_degrees(
+    base_spread_deg: f64,
+    accuracy_pool_bloom_deg: f64,
+    zoom_effect: f32,
+    ads_base_spread_modifier: f32,
+) -> f64 {
+    let z = if zoom_effect.is_finite() {
+        f64::from(zoom_effect.clamp(0.0, 1.0))
+    } else {
+        0.0
+    };
+    let base = if base_spread_deg.is_finite() && base_spread_deg > 0.0 {
+        base_spread_deg
+    } else {
+        return 0.0;
+    };
+    let mod_f = if ads_base_spread_modifier.is_finite() {
+        f64::from(ads_base_spread_modifier.clamp(-0.75, 0.0))
+    } else {
+        0.0
+    };
+    let base_scale = (1.0 + mod_f * z).clamp(0.25, 1.0);
+    let bloom = if accuracy_pool_bloom_deg.is_finite() && accuracy_pool_bloom_deg > 0.0 {
+        accuracy_pool_bloom_deg
+    } else {
+        0.0
+    };
+    let pool_scale = (1.0 - z).clamp(0.0, 1.0);
+    base * base_scale + bloom * pool_scale
+}
+
 /// Source channel of a host-side projectile or elemental status damage event (lane W2B; **UNVERIFIED**).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProjectileDamageKind {
@@ -1138,6 +1177,42 @@ impl PlayWorld {
         }
     }
 
+    /// Active weapon's ADS base-spread modifier (e.g., `-0.25` for shotgun sights / Jakobs shotguns,
+    /// `-0.50` for Jakobs/Dahl ARs & Jakobs pistols, `0.0` default; **UNVERIFIED** host fallback when
+    /// `ZoomWeaponAttributeEffects` are not directly attached).
+    pub fn active_ads_base_spread_modifier(&self) -> f32 {
+        let sight_mod = crate::weapon::ads_spread_modifier(self.active_weapon_sight_part());
+        if sight_mod.is_finite() && sight_mod < 0.0 {
+            return sight_mod.clamp(-0.75, 0.0);
+        }
+        if let Some(slot) = self.loadout.as_ref().and_then(PlayLoadout::active_slot) {
+            let mfr = slot.manufacturer.trim();
+            return match slot.weapon_type {
+                WeaponFamily::Shotgun if mfr.eq_ignore_ascii_case("Jakobs") => -0.25,
+                WeaponFamily::AssaultRifle
+                    if mfr.eq_ignore_ascii_case("Jakobs") || mfr.eq_ignore_ascii_case("Dahl") =>
+                {
+                    -0.5
+                }
+                WeaponFamily::Pistol if mfr.eq_ignore_ascii_case("Jakobs") => -0.5,
+                _ => 0.0,
+            };
+        }
+        0.0
+    }
+
+    /// Effective shot spread in degrees combining base weapon spread (scaled by ADS sight/weapon
+    /// `active_ads_base_spread_modifier`, preserving multi-pellet shotgun spread in ADS) plus dynamic
+    /// `accuracy_pool_bloom_deg` collapsed by `(1.0 - zoom_effect)`.
+    pub fn effective_shot_spread_degrees(&self, accuracy_pool_bloom_deg: f64) -> f64 {
+        compute_ads_shot_spread_degrees(
+            self.gun.effective_spread_degrees(),
+            accuracy_pool_bloom_deg,
+            self.ads_state.zoom_effect(),
+            self.active_ads_base_spread_modifier(),
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn step_local_gun_and_spawn_projectiles(
         &mut self,
@@ -1188,13 +1263,16 @@ impl PlayWorld {
         if let Some(combat_shot) = fired {
             *frame_arms_action = Some(ArmsAction::Fire);
             let family = self.active_weapon_family();
+            let accuracy_pool_bloom_deg = {
+                let pool = self.weapon_feel.accuracy_pool();
+                (pool.value - pool.min_value).max(0.0)
+            };
             if self.loadout.is_some() {
                 self.weapon_feel.kick_fire(family);
                 self.kick_crosshair_bloom(family);
             }
             let profile = self.gun.effective_firing_profile();
-            let spread_deg =
-                self.gun.effective_spread_degrees() * f64::from(self.ads_state.spread_multiplier());
+            let spread_deg = self.effective_shot_spread_degrees(accuracy_pool_bloom_deg);
             let pellet_count = combat_shot.pellets.len().max(1);
             let mut damage_val = combat_shot.damage.as_ref().copied().unwrap_or(0.0);
             // Apply equipped gear / Badass Rank gun damage bonus + Gunzerking / Decepti0n multipliers
@@ -3034,5 +3112,75 @@ mod level_damage_tests {
         let empty = CookedGlobalsData::default();
         assert!((level_difference_damage_multiplier_with(&empty, 15, 3, true) - 1.0).abs() < 1e-6);
         assert!((level_difference_damage_multiplier_with(&empty, 15, 3, false) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn ads_shotgun_retains_pellet_spread_while_collapsing_accuracy_pool() {
+        // Synthetic 8-pellet shotgun: base_spread = 6.0 deg, ads_spread_mod = -0.25, dynamic pool bloom = 5.0 deg.
+        let hip_spread = compute_ads_shot_spread_degrees(6.0, 5.0, 0.0, -0.25);
+        assert!(
+            (hip_spread - 11.0).abs() < 1e-6,
+            "hip spread should equal base (6.0) + bloom (5.0), got {hip_spread}"
+        );
+
+        let ads_spread = compute_ads_shot_spread_degrees(6.0, 5.0, 1.0, -0.25);
+        assert!(
+            (ads_spread - 4.5).abs() < 1e-6,
+            "full ADS shotgun must collapse dynamic bloom to 0 and scale base 6.0 by 0.75 (=4.5), got {ads_spread}"
+        );
+        // Zero-bloom ADS matches the exact same 4.5 deg (proving dynamic accuracy pool is collapsed to 0.0).
+        let ads_zero_bloom = compute_ads_shot_spread_degrees(6.0, 0.0, 1.0, -0.25);
+        assert!((ads_spread - ads_zero_bloom).abs() < 1e-9);
+
+        // AR with -0.5 ADS modifier scales base spread by 0.5x; default sight (0.0) keeps 1.0x base spread.
+        assert!((compute_ads_shot_spread_degrees(4.0, 3.0, 1.0, -0.5) - 2.0).abs() < 1e-6);
+        assert!((compute_ads_shot_spread_degrees(6.0, 3.0, 1.0, 0.0) - 6.0).abs() < 1e-6);
+
+        // Fire 8 pellets through ProjectileWorld at full ADS spread (4.5 deg) and verify non-zero cone spread!
+        let mut pworld = ProjectileWorld::default();
+        let mut profile = WeaponFiringProfile::default_hitscan();
+        profile.fire_kind = crate::weapon_firing_data::WeaponFireKind::LightBullet;
+        profile.speed_uu_s = 20_000.0;
+        let eye = [0.0, 0.0, 100.0];
+        let view = Rotator::default();
+        let mut pat_idx = 0i32;
+        let mut rng = GameRng::from_world_seed(0x5EED_5607, ow_core::ParityMode::Off);
+        let empty_collision = CollisionWorld::new(Vec::new());
+        let _rep = pworld.spawn_shot(
+            &profile,
+            eye,
+            view,
+            8,
+            ads_spread,
+            10.0,
+            None,
+            &mut pat_idx,
+            &mut rng,
+            &empty_collision,
+            &[],
+        );
+        assert_eq!(pworld.len(), 8, "all 8 shotgun pellets must spawn");
+        let dirs: Vec<[f64; 3]> = pworld
+            .active()
+            .iter()
+            .map(|p| {
+                let d = p.vel;
+                let len = ow_core::num::sqrt_f64(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).max(1e-9);
+                [d[0] / len, d[1] / len, d[2] / len]
+            })
+            .collect();
+        let mut max_pair_angle_deg = 0.0_f64;
+        for i in 0..dirs.len() {
+            for j in (i + 1)..dirs.len() {
+                let dot = (dirs[i][0] * dirs[j][0] + dirs[i][1] * dirs[j][1] + dirs[i][2] * dirs[j][2])
+                    .clamp(-1.0, 1.0);
+                let deg = ow_core::num::acos_f64(dot).to_degrees();
+                max_pair_angle_deg = max_pair_angle_deg.max(deg);
+            }
+        }
+        assert!(
+            max_pair_angle_deg > 2.0,
+            "ADS 8-pellet shotgun must retain a >2 deg pellet cone (never 0.0 deg), got max_pair={max_pair_angle_deg}"
+        );
     }
 }

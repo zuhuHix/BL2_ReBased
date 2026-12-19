@@ -67,7 +67,12 @@ pub const TONEMAP_SHOULDER_A: f32 = 0.227_558_33;
 pub const TONEMAP_SHOULDER_B: f32 = 1.016_254_2;
 
 /// Maximum effective bloom composite scale (**UNVERIFIED** safety clamp against blown-out bloom).
-pub const MAX_EFFECTIVE_BLOOM_SCALE: f32 = 0.65;
+pub const MAX_EFFECTIVE_BLOOM_SCALE: f32 = 0.95;
+
+/// Composite bloom scale multiplier applied to UE3 `Bloom_Scale` in HDR resolve (**UNVERIFIED** live
+/// calibration; sunlit diffuse walls remain protected below `Bloom_Threshold` via
+/// [`PostProcessConfig::effective_bloom_exposure`]).
+pub const BLOOM_COMPOSITE_SCALE_GAIN: f32 = 0.72;
 
 /// Minimum effective bloom luminance threshold (**UNVERIFIED** safety clamp so diffuse walls do not bloom).
 pub const MIN_EFFECTIVE_BLOOM_THRESHOLD: f32 = 0.90;
@@ -83,13 +88,15 @@ pub const FOG_INK_OPTICAL_SCALE: f32 = 0.65;
 pub const FOG_INK_MAX_DEPTH_UU: f32 = 64_000.0;
 /// Distance (uu) where the smooth mid-far horizon fog-ink dissolve begins (`1.0` inside;
 /// **UNVERIFIED** live calibration).
-pub const FOG_INK_HORIZON_START_UU: f32 = 1_400.0;
+pub const FOG_INK_HORIZON_START_UU: f32 = 1_200.0;
 /// Distance (uu) where the smooth mid-far horizon fog-ink dissolve reaches its atmospheric floor so
-/// distant ice cliffs and wind turbines keep subtle delicate charcoal outlines (**UNVERIFIED** live).
-pub const FOG_INK_HORIZON_END_UU: f32 = 6_500.0;
-/// Subtle atmospheric floor for distant fogged world ink attenuation when `fog_ink_density > 0`
-/// (**UNVERIFIED** live calibration; zero effect when `fog_ink_density == 0`).
-pub const FOG_INK_ATMOSPHERIC_FLOOR: f32 = 0.18;
+/// distant fogged glacier ridges, masts, wreckage ribs, and ice peaks dissolve cleanly into horizon
+/// haze without dark outlines (**UNVERIFIED** live calibration).
+pub const FOG_INK_HORIZON_END_UU: f32 = 4_200.0;
+/// Atmospheric floor for distant fogged world ink attenuation when `fog_ink_density > 0`
+/// (`0.04` falls below BL2's `244/255` alpha-test cutoff in `apply_bl2_ink`, dissolving distant
+/// fogged silhouettes cleanly; **UNVERIFIED** live calibration; zero effect when `fog_ink_density == 0`).
+pub const FOG_INK_ATMOSPHERIC_FLOOR: f32 = 0.04;
 
 /// Offscreen half-resolution reverse-Z SSAO target format (`Rg16Float`): stores `.r = ao in [0, 1]`
 /// and `.g = linear view-space depth in uu` (`0.0` sentinel for sky) so the resolve pass executes a
@@ -999,14 +1006,14 @@ fn fs_resolve(in: VsOut) -> @location(0) vec4<f32> {
             let z_ink = min(pp.size_near_ink.z / d_c, 64000.0);
             // Two-part fog-ink attenuation: physical optical depth past 550 uu keeps near/boss-card
             // silhouettes crisp (`>= 0.80` at `z <= 960 uu` for Glacial fog densities) while the
-            // widened mid-far horizon dissolve (`1400..6500 uu`, `h * sqrt(h)`) preserves subtle
-            // delicate charcoal outlines on distant ice cliffs and wind turbines via a `0.18`
-            // atmospheric floor (zero effect when fog_ink_density == 0; UNVERIFIED live calibration).
+            // tightened mid-far horizon dissolve (`1200..4200 uu`, `h * sqrt(h)`) drops distant
+            // fogged glacier ridges, antenna masts, wreckage ribs, and ice peaks down to `0.04`
+            // (zero effect when fog_ink_density == 0; UNVERIFIED live calibration).
             let z_fog_ink = max(z_ink - 550.0, 0.0);
             let optical_atten = exp(-min(fog_ink_density * z_fog_ink * 0.65, 20.0));
-            let h_base = 1.0 - smoothstep(1400.0, 6500.0, z_ink);
+            let h_base = 1.0 - smoothstep(1200.0, 4200.0, z_ink);
             let horizon_dissolve = h_base * sqrt(max(h_base, 0.0));
-            let fog_ink_atten = clamp(optical_atten * mix(0.22, 1.0, horizon_dissolve), 0.18, 1.0);
+            let fog_ink_atten = clamp(optical_atten * mix(0.04, 1.0, horizon_dissolve), 0.04, 1.0);
             ink_alpha = ink_alpha * fog_ink_atten;
         }
     }
@@ -1505,14 +1512,26 @@ impl PostProcessConfig {
         }
     }
 
-    /// Effective clamped bloom composite scale (`0.0` when HDR or bloom is disabled).
+    /// Effective clamped bloom scale (`0.0` when HDR or bloom is disabled).
     pub fn effective_bloom_scale(&self) -> f32 {
         if !self.hdr_enabled || !self.settings.enable_bloom {
             return 0.0;
         }
         let s = self.settings.sanitized();
-        // UE3 Bloom_Scale defaults around 0.5-1.0; scale gently to avoid blowing out highlights (**UNVERIFIED**).
+        // Legacy baseline half-scale helper clamped by `MAX_EFFECTIVE_BLOOM_SCALE` (**UNVERIFIED**).
         (s.bloom_scale * 0.50).clamp(0.0, MAX_EFFECTIVE_BLOOM_SCALE)
+    }
+
+    /// Effective clamped HDR resolve bloom composite scale (`0.72 * Bloom_Scale`, capped at
+    /// [`MAX_EFFECTIVE_BLOOM_SCALE`]; **UNVERIFIED** live calibration so marquee neon and emissive
+    /// accents bloom vividly while diffuse walls stay below `Bloom_Threshold` via
+    /// [`Self::effective_bloom_exposure`]).
+    pub fn effective_bloom_composite_scale(&self) -> f32 {
+        if !self.hdr_enabled || !self.settings.enable_bloom {
+            return 0.0;
+        }
+        let s = self.settings.sanitized();
+        (s.bloom_scale * BLOOM_COMPOSITE_SCALE_GAIN).clamp(0.0, MAX_EFFECTIVE_BLOOM_SCALE)
     }
 
     /// Effective clamped bright-pass threshold (**UNVERIFIED**).
@@ -1672,8 +1691,8 @@ pub fn eval_flut_blender_grade_gamma(c0: [f32; 3], settings: &PostProcessSetting
 }
 
 /// CPU mirror of the WGSL two-part world fog-ink attenuation (`fs_resolve`):
-/// `clamp(exp(-min(fog_ink_density * max(z - 550, 0) * 0.65, 20)) * mix(0.22, 1.0, h * sqrt(h)), 0.18, 1.0)`
-/// where `h = 1 - smoothstep(1400, 6500, z)`, `z = min(z_ink_uu, 64000.0)`, and exact `1.0` when
+/// `clamp(exp(-min(fog_ink_density * max(z - 550, 0) * 0.65, 20)) * mix(0.04, 1.0, h * sqrt(h)), 0.04, 1.0)`
+/// where `h = 1 - smoothstep(1200, 4200, z)`, `z = min(z_ink_uu, 64000.0)`, and exact `1.0` when
 /// `fog_ink_density <= 1e-6` (**UNVERIFIED** live).
 pub fn eval_fog_ink_attenuation(z_ink_uu: f32, fog_ink_density: f32) -> f32 {
     if !fog_ink_density.is_finite() || fog_ink_density <= 1e-6 || !z_ink_uu.is_finite() || z_ink_uu <= 0.0 {
@@ -1686,7 +1705,7 @@ pub fn eval_fog_ink_attenuation(z_ink_uu: f32, fog_ink_density: f32) -> f32 {
     let t = ((z - FOG_INK_HORIZON_START_UU) / (FOG_INK_HORIZON_END_UU - FOG_INK_HORIZON_START_UU)).clamp(0.0, 1.0);
     let h_base = (1.0 - t * t * (3.0 - 2.0 * t)).max(0.0);
     let horizon_dissolve = h_base * (sqrt_f64(f64::from(h_base)) as f32);
-    let dissolve_mix = 0.22 + (1.0 - 0.22) * horizon_dissolve;
+    let dissolve_mix = FOG_INK_ATMOSPHERIC_FLOOR + (1.0 - FOG_INK_ATMOSPHERIC_FLOOR) * horizon_dissolve;
     (optical_atten * dissolve_mix).clamp(FOG_INK_ATMOSPHERIC_FLOOR, 1.0)
 }
 
@@ -1811,7 +1830,7 @@ pub fn pack_resolve_params_with_ink(
     } else {
         0.0
     };
-    let bloom_scale = config.effective_bloom_scale();
+    let bloom_scale = config.effective_bloom_composite_scale();
     let hdr_exp = config.effective_hdr_exposure();
     let sky_exp = finite(config.sky_exposure_gain, DEFAULT_SKY_EXPOSURE_GAIN).clamp(0.2, 4.0);
     let tm_scale = s.tonemapper_scale.clamp(0.5, 2.0);
@@ -2563,7 +2582,7 @@ impl PostProcessPass {
         if size.0 == 0 || size.1 == 0 {
             return;
         }
-        let bloom_scale = self.config.effective_bloom_scale();
+        let bloom_scale = self.config.effective_bloom_composite_scale();
         let run_bloom = bloom_scale > 1e-4;
         let bloom_thresh = self.config.effective_bloom_threshold();
         let bloom_knee = bloom_thresh * 0.45;
@@ -4986,12 +5005,12 @@ mod l8_viewmodel_ink_vignette_fog_tests {
             "fog-ink depth clamp must reach 64000 uu for distant horizon mountains"
         );
         assert!(
-            wgsl.contains("smoothstep(1400.0, 6500.0, z_ink)"),
-            "mid-far horizon fog-ink dissolve must span 1400..6500 uu"
+            wgsl.contains("smoothstep(1200.0, 4200.0, z_ink)"),
+            "mid-far horizon fog-ink dissolve must span 1200..4200 uu"
         );
         assert!(
-            wgsl.contains("clamp(optical_atten * mix(0.22, 1.0, horizon_dissolve), 0.18, 1.0)"),
-            "distant fogged silhouettes must preserve subtle 0.18 atmospheric ink floor"
+            wgsl.contains("clamp(optical_atten * mix(0.04, 1.0, horizon_dissolve), 0.04, 1.0)"),
+            "distant fogged silhouettes must dissolve down to 0.04 atmospheric floor"
         );
         assert!(crate::ink::WILLOW_FOREGROUND_INK_NEAR_UU > 0.0);
 
@@ -4999,8 +5018,8 @@ mod l8_viewmodel_ink_vignette_fog_tests {
         // - z <= 550 uu -> exact 1.0
         // - fog_density == 0.0 -> exact 1.0 at all depths
         // - z = 960 uu (boss titlecard KD hold) -> >= 0.80 for Glacial fog densities (0.00018..0.0005)
-        // - z = 2500 uu -> softens smoothly across widened 1400..6500 uu transition
-        // - z >= 6500 uu (distant cliffs & turbines) -> settles at subtle 0.18 atmospheric floor
+        // - z = 2500 uu -> softens smoothly across tightened 1200..4200 uu transition
+        // - z >= 4200 uu (distant cliffs, masts, wreckage & peaks) -> dissolves to 0.04 floor
         assert_eq!(eval_fog_ink_attenuation(400.0, 0.0005), 1.0);
         assert_eq!(eval_fog_ink_attenuation(550.0, 0.0005), 1.0);
         assert_eq!(eval_fog_ink_attenuation(960.0, 0.0), 1.0);
@@ -5016,27 +5035,38 @@ mod l8_viewmodel_ink_vignette_fog_tests {
             );
             let att_mid = eval_fog_ink_attenuation(2_500.0, density);
             assert!(
-                (0.45..=0.80).contains(&att_mid),
-                "z=2500 uu with Glacial density={density} must soften smoothly in 0.45..=0.80, got {att_mid}"
+                (0.20..=0.50).contains(&att_mid),
+                "z=2500 uu with Glacial density={density} must soften smoothly in 0.20..=0.50, got {att_mid}"
             );
-            for far_z in [6_500.0f32, 8_000.0, 25_000.0, 60_000.0] {
+            for far_z in [4_200.0f32, 6_500.0, 8_000.0, 25_000.0, 60_000.0] {
                 let far = eval_fog_ink_attenuation(far_z, density);
                 assert!(
-                    (0.18 - 1e-6..=0.22 + 1e-6).contains(&far),
-                    "distant cliff/turbine at z={far_z} uu with density={density} must preserve subtle 0.18..0.22 floor, got {far}"
+                    (far - FOG_INK_ATMOSPHERIC_FLOOR).abs() < 1e-5,
+                    "distant cliff/mast at z={far_z} uu with density={density} must dissolve to 0.04 floor, got {far}"
                 );
             }
         }
-        // Smooth monotonic falloff across the widened horizon dissolve band (1400..6500 uu).
-        let att_1400 = eval_fog_ink_attenuation(1_400.0, 0.00025);
-        let att_2500 = eval_fog_ink_attenuation(2_500.0, 0.00025);
-        let att_4000 = eval_fog_ink_attenuation(4_000.0, 0.00025);
-        let att_5500 = eval_fog_ink_attenuation(5_500.0, 0.00025);
-        let att_6500 = eval_fog_ink_attenuation(6_500.0, 0.00025);
+        // Smooth monotonic falloff across the tightened horizon dissolve band (1200..4200 uu).
+        let att_1200 = eval_fog_ink_attenuation(1_200.0, 0.00025);
+        let att_2000 = eval_fog_ink_attenuation(2_000.0, 0.00025);
+        let att_3000 = eval_fog_ink_attenuation(3_000.0, 0.00025);
+        let att_3800 = eval_fog_ink_attenuation(3_800.0, 0.00025);
+        let att_4200 = eval_fog_ink_attenuation(4_200.0, 0.00025);
         assert!(
-            att_1400 > att_2500 && att_2500 > att_4000 && att_4000 > att_5500 && att_5500 >= att_6500
+            att_1200 > att_2000 && att_2000 > att_3000 && att_3000 > att_3800 && att_3800 >= att_4200
         );
-        assert!((att_6500 - FOG_INK_ATMOSPHERIC_FLOOR).abs() < 1e-5);
+        assert!((att_4200 - FOG_INK_ATMOSPHERIC_FLOOR).abs() < 1e-5);
+
+        // Un-crushed HDR bloom composite scale: 0.72x multiplier capped at MAX_EFFECTIVE_BLOOM_SCALE (0.95).
+        let mut bloom_s = PostProcessSettings::default();
+        bloom_s.enable_bloom = true;
+        bloom_s.bloom_scale = 1.0;
+        let bloom_cfg = PostProcessConfig::hdr(bloom_s.clone());
+        assert!((MAX_EFFECTIVE_BLOOM_SCALE - 0.95).abs() < 1e-6);
+        assert!((bloom_cfg.effective_bloom_composite_scale() - 0.72).abs() < 1e-6);
+        bloom_s.bloom_scale = 2.0;
+        let bloom_hi = PostProcessConfig::hdr(bloom_s);
+        assert!((bloom_hi.effective_bloom_composite_scale() - MAX_EFFECTIVE_BLOOM_SCALE).abs() < 1e-6);
 
         // Always-on gameplay vignette: strictly 1.0 throughout center (r <= 0.35 in NDC),
         // left-right symmetric, and final corner calibration (~5-6% darker than Loop 9 at extreme
@@ -5487,8 +5517,8 @@ fn fs(@builtin(position) pos: vec4<f32>) -> FsOut {
         let mountain_atten =
             1.0 - (f32::from(mountain_silhouette[0]) / f32::from(mountain_interior[0].max(1)));
         assert!(
-            (0.08..=0.22).contains(&mountain_atten),
-            "distant cliff/turbine at z=6800 uu under fog must retain subtle charcoal outline (0.08..=0.22), got {mountain_atten:?} (sil={mountain_silhouette:?}, interior={mountain_interior:?})"
+            mountain_atten <= 0.05,
+            "distant cliff/turbine at z=6800 uu under fog must dissolve cleanly (<= 0.05), got {mountain_atten:?} (sil={mountain_silhouette:?}, interior={mountain_interior:?})"
         );
 
         // Part B: Uniform HDR sky/backdrop readback verifies always-on gameplay Vignette_Gray:

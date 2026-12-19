@@ -206,7 +206,7 @@ use crate::viewmodel::{CombatViewmodelPose, LoadoutVisuals, WeaponVisualSlot};
 use crate::weapon::{
     AdsState, Gun, MeleeState, PawnTarget, RangeSource, Shot, ShotHit, WeaponOpticKind, WeaponSpec,
     WeaponStats, ads_foot_speed_scale, ads_spread_modifier, foreground_fov_deg_for_family,
-    infer_weapon_optic_kind, zoom_fov_for_sight,
+    infer_weapon_optic_kind, zoom_fov_for_sight_and_manufacturer,
 };
 use crate::weapon_firing_data::{
     DamageElement, ManufacturerQuirks, StatusEffectSpec, WeaponFireKind, WeaponFiringProfile,
@@ -798,6 +798,9 @@ pub struct PlayWorld {
     pending_melee_roid_bonus: f32,
     /// Smooth Aim Down Sights (`RMB`) FOV, spread, and recoil controller (lane WD-INT / WD1; **UNVERIFIED**).
     ads_state: AdsState,
+    /// Sub-unit fractional rotator remainder `(yaw_rem, pitch_rem)` accumulated while scaling mouse turn
+    /// by `AdsState::fov_sensitivity_scale` so slow ADS movements remain smooth (lane W5-INT; **UNVERIFIED**).
+    ads_turn_rem: (f64, f64),
     /// First-person sprint state (`Shift` toggle + hold, `1.35x` speed = `594 uu/s`, `NATIVE_PLAYER_MOVEMENT.md`
     /// sections 10-11; **UNVERIFIED** live).
     sprint_active: bool,
@@ -1420,6 +1423,7 @@ impl PlayWorld {
             melee_latched: false,
             pending_melee_roid_bonus: 0.0,
             ads_state: AdsState::default(),
+            ads_turn_rem: (0.0, 0.0),
             sprint_active: false,
             sprint_wanted: false,
             sprint_press_latched: false,
@@ -1791,6 +1795,21 @@ impl PlayWorld {
             return if feet_pos_uu[2].is_finite() { feet_pos_uu[2] } else { 0.0 };
         }
         self.probe_story_actor_floor_z(feet_pos_uu, 90.0, 140.0)
+            .unwrap_or(feet_pos_uu[2])
+    }
+
+    /// Grounding probe for live story actors (e.g. Claptrap traversing steep snow slopes): tries the
+    /// primary `[feet_z - 140, feet_z + 90]` surface probe first and, if `None`, runs a bounded
+    /// downward recovery probe `[feet_z - 480, feet_z + 40]` while still rejecting deep `-1000 uu`
+    /// canyon voids (lane W5-INT / W5-4; **UNVERIFIED** host ground-snap recovery).
+    pub(super) fn snap_story_actor_feet_z_with_recovery(&self, feet_pos_uu: [f32; 3]) -> f32 {
+        if !feet_pos_uu.iter().all(|c| c.is_finite()) {
+            return if feet_pos_uu[2].is_finite() { feet_pos_uu[2] } else { 0.0 };
+        }
+        if let Some(snapped) = self.probe_story_actor_floor_z(feet_pos_uu, 90.0, 140.0) {
+            return snapped;
+        }
+        self.probe_story_actor_floor_z(feet_pos_uu, 40.0, 480.0)
             .unwrap_or(feet_pos_uu[2])
     }
 
@@ -3276,11 +3295,24 @@ impl PlayWorld {
         &self.ads_state
     }
 
+    /// Marks whether native cooked `.upk` first-person arms clips are active so procedural
+    /// `WeaponFeel` reload/equip dip offsets are suppressed and native reload clips stay visible
+    /// (lane W5-INT / W5-2; **UNVERIFIED**).
+    pub fn set_native_arms_active(&mut self, active: bool) {
+        self.weapon_feel.set_native_arms_active(active);
+    }
+
     /// Effective horizontal camera FOV in degrees after ADS zoom and sprint FOV interpolation (lane WD-INT / WD1).
     pub fn effective_fov_deg(&self) -> f32 {
         let base_fov = self.fov_deg as f32;
         if self.ads_state.blend > 1e-4 {
-            self.ads_state.effective_fov_deg(base_fov)
+            let (w, h) = self.viewport;
+            if w > 0 && h > 0 {
+                let aspect = w as f32 / h.max(1) as f32;
+                self.ads_state.effective_fov_deg_with_aspect(base_fov, aspect)
+            } else {
+                self.ads_state.effective_fov_deg(base_fov)
+            }
         } else if self.sprint_blend > 1e-4 {
             (base_fov + self.sprint_blend * SPRINT_FOV_BOOST_DEG).clamp(MIN_FOV_DEG as f32, MAX_FOV_DEG as f32)
         } else {
@@ -3424,6 +3456,26 @@ impl PlayWorld {
 
         if let Some(director) = self.world_encounters.as_mut() {
             director.set_enemy_level(level);
+        }
+        // Pre-roll the Chapter 1 starter pistol at startup when `cooked_dir` is already attached and
+        // no pre-rolled slot was supplied yet so looting `Ep1_WeaponLocker` never hitches synchronously.
+        if profile.starts_unarmed
+            && self.pre_rolled_starter_pistol.is_none()
+            && let Some(cooked) = self.cooked_dir.as_deref()
+            && let Ok(slot) = crate::loadout::roll_bl2_starter_pistol(
+                cooked,
+                level,
+                crate::loadout::DEFAULT_LOADOUT_SEED,
+            )
+        {
+            let mut single = PlayLoadout::new(vec![slot]);
+            populate_loadout_firing_profiles(
+                &mut single,
+                cooked,
+                crate::loadout::WeaponRegistryScope::BaseStartupOnly,
+                None,
+            );
+            self.pre_rolled_starter_pistol = single.slots.into_iter().next();
         }
         self.sync_skill_runtime_profile();
         if let Some(mut hud) = self.last_hud.take() {
@@ -4295,12 +4347,24 @@ impl PlayWorld {
         }
     }
 
-    /// Spawns real 3D pop-out [`LootPickup`] items from WD2 [`ContainerLootDropSpec`] entries
-    /// (lane WD-INT / WD2; **UNVERIFIED** host stand-in).
-    fn spawn_container_loot_drops(&mut self, drops: &[crate::interact::ContainerLootDropSpec]) {
+    /// Spawns real 3D [`LootPickup`] items from WD2 [`ContainerLootDropSpec`] entries: stationary
+    /// perched interior-shelf items when `drop_spec.is_perched()` is `true` (all lockers, cabinets,
+    /// safes, boxes, crates, dumpsters, toilets, weapon chests) and parabolic arc-ejected items when
+    /// `!drop_spec.is_perched()` (`BullymongPile`; lanes WD-INT / W5-INT / W5-5; **UNVERIFIED**).
+    fn spawn_container_loot_drops(
+        &mut self,
+        drops: &[crate::interact::ContainerLootDropSpec],
+        container_yaw_rad: f32,
+    ) {
         let level = self.player_level.max(1);
+        let container_yaw_deg = if container_yaw_rad.is_finite() {
+            container_yaw_rad.to_degrees()
+        } else {
+            0.0
+        };
         for (idx, drop_spec) in drops.iter().enumerate() {
             let origin = drop_spec.origin;
+            let perched = drop_spec.is_perched();
             let rest_pos = [
                 origin[0] + drop_spec.velocity[0] * 0.38,
                 origin[1] + drop_spec.velocity[1] * 0.38,
@@ -4321,35 +4385,86 @@ impl PlayWorld {
                         WeaponFamily::SniperRifle => 6,
                         WeaponFamily::Launcher => 3,
                     };
-                    self.loot.spawn_pickup_with_arc(
-                        origin,
-                        rest_pos,
-                        LootPickupKind::Ammo { family: fam, amount },
-                        None,
-                    );
+                    let kind = LootPickupKind::Ammo { family: fam, amount };
+                    if perched {
+                        self.loot.spawn_perched_pickup(
+                            origin,
+                            container_yaw_deg,
+                            0.0,
+                            kind,
+                            Some(crate::loot::StaticPickupFlavor::AmmoBox(fam)),
+                            None,
+                        );
+                    } else {
+                        self.loot.spawn_pickup_with_arc(origin, rest_pos, kind, None);
+                    }
                 }
                 ContainerDropItemKind::GrenadePickup => {
-                    self.loot.spawn_grenade_pickup(origin, rest_pos, 1, None);
+                    if perched {
+                        self.loot.spawn_perched_pickup(
+                            origin,
+                            container_yaw_deg,
+                            0.0,
+                            LootPickupKind::Ammo {
+                                family: WeaponFamily::Launcher,
+                                amount: 1,
+                            },
+                            Some(crate::loot::StaticPickupFlavor::GrenadePickup),
+                            None,
+                        );
+                    } else {
+                        self.loot.spawn_grenade_pickup(origin, rest_pos, 1, None);
+                    }
                 }
                 ContainerDropItemKind::HealthVial => {
-                    self.loot.spawn_pickup_with_arc(
-                        origin,
-                        rest_pos,
-                        LootPickupKind::Health { amount: 35.0 },
-                        None,
-                    );
+                    let kind = LootPickupKind::Health { amount: 35.0 };
+                    if perched {
+                        self.loot.spawn_perched_pickup(
+                            origin,
+                            container_yaw_deg,
+                            0.0,
+                            kind,
+                            Some(crate::loot::StaticPickupFlavor::HealthVial),
+                            None,
+                        );
+                    } else {
+                        self.loot.spawn_pickup_with_arc(origin, rest_pos, kind, None);
+                    }
                 }
                 ContainerDropItemKind::MoneyStack(amount) => {
-                    self.loot.spawn_pickup_with_arc(
-                        origin,
-                        rest_pos,
-                        LootPickupKind::Cash { amount: amount.max(1) },
-                        None,
-                    );
+                    let kind = LootPickupKind::Cash { amount: amount.max(1) };
+                    if perched {
+                        self.loot.spawn_perched_pickup(
+                            origin,
+                            container_yaw_deg,
+                            0.0,
+                            kind,
+                            Some(crate::loot::StaticPickupFlavor::CashStack),
+                            None,
+                        );
+                    } else {
+                        self.loot.spawn_pickup_with_arc(origin, rest_pos, kind, None);
+                    }
                 }
                 ContainerDropItemKind::EridiumBar(amount) => {
-                    self.loot
-                        .spawn_eridium_pickup(origin, rest_pos, amount.max(1), amount >= 4, None);
+                    if perched {
+                        let flavor = if amount >= 4 {
+                            crate::loot::StaticPickupFlavor::EridiumContainer
+                        } else {
+                            crate::loot::StaticPickupFlavor::EridiumBar
+                        };
+                        self.loot.spawn_perched_pickup(
+                            origin,
+                            container_yaw_deg,
+                            0.0,
+                            LootPickupKind::Cash { amount: amount.max(1) },
+                            Some(flavor),
+                            None,
+                        );
+                    } else {
+                        self.loot
+                            .spawn_eridium_pickup(origin, rest_pos, amount.max(1), amount >= 4, None);
+                    }
                 }
                 ContainerDropItemKind::RolledWeapon => {
                     let pick_idx = (self.loot_container_open_seq as usize).wrapping_add(idx);
@@ -4376,12 +4491,19 @@ impl PlayWorld {
                             crate::loadout::GestaltParts::default(),
                         )
                     };
-                    self.loot.spawn_pickup_with_arc(
-                        origin,
-                        rest_pos,
-                        LootPickupKind::Weapon { slot: Box::new(slot) },
-                        None,
-                    );
+                    let kind = LootPickupKind::Weapon { slot: Box::new(slot) };
+                    if perched {
+                        self.loot.spawn_perched_pickup(
+                            origin,
+                            container_yaw_deg,
+                            0.0,
+                            kind,
+                            None,
+                            None,
+                        );
+                    } else {
+                        self.loot.spawn_pickup_with_arc(origin, rest_pos, kind, None);
+                    }
                 }
                 ContainerDropItemKind::RolledShield => {
                     let cap = 160.0 + (level as f32) * 24.0;
@@ -4400,12 +4522,19 @@ impl PlayWorld {
                         ],
                         None,
                     );
-                    self.loot.spawn_pickup_with_arc(
-                        origin,
-                        rest_pos,
-                        LootPickupKind::Gear { item: Box::new(item) },
-                        None,
-                    );
+                    let kind = LootPickupKind::Gear { item: Box::new(item) };
+                    if perched {
+                        self.loot.spawn_perched_pickup(
+                            origin,
+                            container_yaw_deg,
+                            0.0,
+                            kind,
+                            None,
+                            None,
+                        );
+                    } else {
+                        self.loot.spawn_pickup_with_arc(origin, rest_pos, kind, None);
+                    }
                 }
                 ContainerDropItemKind::RolledGrenadeMod => {
                     let dmg = 115.0 + (level as f32) * 20.0;
@@ -4424,12 +4553,19 @@ impl PlayWorld {
                         ],
                         None,
                     );
-                    self.loot.spawn_pickup_with_arc(
-                        origin,
-                        rest_pos,
-                        LootPickupKind::Gear { item: Box::new(item) },
-                        None,
-                    );
+                    let kind = LootPickupKind::Gear { item: Box::new(item) };
+                    if perched {
+                        self.loot.spawn_perched_pickup(
+                            origin,
+                            container_yaw_deg,
+                            0.0,
+                            kind,
+                            None,
+                            None,
+                        );
+                    } else {
+                        self.loot.spawn_pickup_with_arc(origin, rest_pos, kind, None);
+                    }
                 }
             }
         }
@@ -4442,8 +4578,8 @@ impl PlayWorld {
         id: u32,
         frame_world_audio_cues: &mut Vec<WorldAudioCue>,
     ) -> bool {
-        let (kind, mesh_hint, pos) = match self.loot_containers.get(id) {
-            Some(c) if c.is_closed() => (c.kind, c.mesh_hint, c.pos),
+        let (kind, mesh_hint, pos, yaw_rad) = match self.loot_containers.get(id) {
+            Some(c) if c.is_closed() => (c.kind, c.mesh_hint, c.pos, c.yaw_rad),
             _ => return false,
         };
         self.loot_container_open_seq = self.loot_container_open_seq.wrapping_add(1);
@@ -4456,7 +4592,7 @@ impl PlayWorld {
         else {
             return false;
         };
-        self.spawn_container_loot_drops(&drops);
+        self.spawn_container_loot_drops(&drops, yaw_rad);
         frame_world_audio_cues.push(WorldAudioCue::ChestOpen);
         self.push_audio_cue(PlayAudioCue::ChestOpen);
         if pos.iter().all(|c| c.is_finite()) {
@@ -6530,32 +6666,53 @@ impl PlayWorld {
         infer_weapon_optic_kind(slot.weapon_type, Some(&slot.display_name))
     }
 
-    /// Returns the first sight-like Gestalt/non-Gestalt fragment name on the active loadout slot, if any.
+    /// Returns the best sight-part definition, balance/type path, or Gestalt/non-Gestalt fragment
+    /// name on the active loadout slot, if any (lane W5-INT / W5-1).
     fn active_weapon_sight_part(&self) -> Option<&str> {
         let slot = self.loadout.as_ref().and_then(PlayLoadout::active_slot)?;
-        slot.gestalt_fragments
+        let is_sight_hint = |name: &str| {
+            let lower = name.to_ascii_lowercase();
+            lower.contains("sight")
+                || lower.contains("scope")
+                || lower.contains("reflex")
+                || lower.contains("holo")
+                || lower.contains("reddot")
+                || lower.contains("red_dot")
+                || lower.contains("iron")
+        };
+        if let Some(bal) = slot.balance_path.as_deref()
+            && is_sight_hint(bal)
+        {
+            return Some(bal);
+        }
+        if let Some(wt) = slot.weapon_type_path.as_deref()
+            && is_sight_hint(wt)
+        {
+            return Some(wt);
+        }
+        slot.nongestalt_meshes
             .iter()
-            .chain(slot.nongestalt_meshes.iter())
-            .find(|name| {
-                let lower = name.to_ascii_lowercase();
-                lower.contains("sight")
-                    || lower.contains("scope")
-                    || lower.contains("reflex")
-                    || lower.contains("holo")
-                    || lower.contains("reddot")
-                    || lower.contains("red_dot")
-            })
+            .chain(slot.gestalt_fragments.iter())
+            .find(|name| is_sight_hint(name))
             .map(String::as_str)
     }
 
     fn sync_ads_weapon_optic(&mut self) {
         let family = self.active_weapon_family();
         let optic = self.active_weapon_optic_kind();
+        let manufacturer = self
+            .loadout
+            .as_ref()
+            .and_then(PlayLoadout::active_slot)
+            .map(|s| s.manufacturer.clone())
+            .filter(|m| !m.trim().is_empty());
+        let mfr_ref = manufacturer.as_deref();
         self.ads_state.set_weapon_family_and_optic(family, optic);
-        if let Some(sight) = self.active_weapon_sight_part() {
-            let exact_fov = zoom_fov_for_sight(family, Some(sight));
-            self.ads_state.set_zoom_fov_deg(exact_fov);
-        }
+        self.ads_state.set_manufacturer_recoil_scale(mfr_ref);
+        self.weapon_feel.set_manufacturer(mfr_ref);
+        let sight = self.active_weapon_sight_part();
+        let exact_fov = zoom_fov_for_sight_and_manufacturer(family, mfr_ref, sight);
+        self.ads_state.set_zoom_fov_deg(exact_fov);
         self.last_ads_weapon_key = self
             .loadout
             .as_ref()
@@ -7444,18 +7601,28 @@ impl PlayWorld {
         if self.fly.is_some() {
             return Some((None, MoveInput::default()));
         }
+        let (opening_move_locked, opening_look_locked) =
+            self.early_campaign.as_ref().map_or((false, false), |ec| {
+                (ec.is_opening_movement_locked(), ec.is_opening_look_locked())
+            });
         let axis = |plus: bool, minus: bool| f64::from(u8::from(plus)) - f64::from(u8::from(minus));
-        let (yaw, pitch) = std::mem::take(&mut self.turn);
-        Some((
-            None,
-            MoveInput::new(
+        let (mut yaw, mut pitch) = std::mem::take(&mut self.turn);
+        let mut jump = std::mem::take(&mut self.jump);
+        let (forward, right) = if opening_move_locked {
+            jump = false;
+            (0.0, 0.0)
+        } else {
+            (
                 axis(self.held.forward, self.held.back),
                 axis(self.held.right, self.held.left),
-                std::mem::take(&mut self.jump),
-                yaw,
-                pitch,
-            ),
-        ))
+            )
+        };
+        if opening_look_locked {
+            yaw = 0;
+            pitch = 0;
+            self.ads_turn_rem = (0.0, 0.0);
+        }
+        Some((None, MoveInput::new(forward, right, jump, yaw, pitch)))
     }
 
     fn hear(&mut self, input: &PlayInput) {
@@ -7475,13 +7642,31 @@ impl PlayWorld {
             || self.is_in_respawn_cinematic())
             && self.fly.is_none();
         self.interact_held = input.up && !modal_open && self.fly.is_none();
-        let effective = if modal_open {
+        let mut effective = if modal_open {
             PlayInput::default()
         } else if self.down_constraints_active && self.fly.is_none() {
             self.down_constraints.gate_play_input(*input)
         } else {
             *input
         };
+        if self.fly.is_none()
+            && self.script.is_none()
+            && let Some(ec) = self.early_campaign.as_ref()
+        {
+            if ec.is_opening_movement_locked() {
+                effective.forward = false;
+                effective.back = false;
+                effective.left = false;
+                effective.right = false;
+                effective.jump = false;
+                effective.fast = false;
+            }
+            if ec.is_opening_look_locked() {
+                effective.yaw = 0;
+                effective.pitch = 0;
+                self.ads_turn_rem = (0.0, 0.0);
+            }
+        }
         if effective.fast && !self.prev_heard_fast && !modal_open && self.fly.is_none() {
             self.sprint_press_latched = true;
         }
@@ -7498,6 +7683,7 @@ impl PlayWorld {
             self.fire_latched = false;
             self.jump = false;
             self.turn = (0, 0);
+            self.ads_turn_rem = (0.0, 0.0);
         }
         match self.fly.as_mut() {
             Some(fly) => {
@@ -7506,9 +7692,26 @@ impl PlayWorld {
             }
             None if self.script.is_none() => {
                 self.jump |= effective.jump;
+                let base_fov = if self.fov_deg.is_finite() {
+                    self.fov_deg
+                } else {
+                    PLAY_DEFAULT_FOV_DEG
+                };
+                let sens = self.ads_state.fov_sensitivity_scale(base_fov);
+                let (scaled_yaw, scaled_pitch) = if (sens - 1.0).abs() > 1e-6 {
+                    let raw_yaw = self.ads_turn_rem.0 + f64::from(effective.yaw) * sens;
+                    let raw_pitch = self.ads_turn_rem.1 + f64::from(effective.pitch) * sens;
+                    let int_yaw = raw_yaw.trunc();
+                    let int_pitch = raw_pitch.trunc();
+                    self.ads_turn_rem = (raw_yaw - int_yaw, raw_pitch - int_pitch);
+                    (trunc_i32_f64(int_yaw), trunc_i32_f64(int_pitch))
+                } else {
+                    self.ads_turn_rem = (0.0, 0.0);
+                    (effective.yaw, effective.pitch)
+                };
                 self.turn = (
-                    self.turn.0.saturating_add(effective.yaw),
-                    self.turn.1.saturating_add(effective.pitch),
+                    self.turn.0.saturating_add(scaled_yaw),
+                    self.turn.1.saturating_add(scaled_pitch),
                 );
             }
             None => {}
@@ -8976,6 +9179,7 @@ impl Simulation for PlayWorld {
                 || fast_travel_was_open
                 || self.is_in_respawn_cinematic()
                 || self.fly.is_some()
+                || self.gun.is_reloading()
                 || (self.down_constraints_active && !self.down_constraints.allow_fire)
             {
                 self.ads_held = false;
@@ -9188,6 +9392,10 @@ impl Simulation for PlayWorld {
                         hud.ammo_total = ammo.total_ammo;
                     }
                     hud.reloading = self.gun.is_reloading();
+                    if self.gun.is_reloading() {
+                        self.ads_held = false;
+                        self.ads_state.set_aiming(false);
+                    }
                 } else {
                     self.sync_active_slot_ammo(hud.ammo_in_clip, hud.ammo_total);
                 }
@@ -9333,6 +9541,10 @@ impl Simulation for PlayWorld {
                         self.gun.ammo().map(|a| a.in_clip),
                         self.gun.ammo().and_then(|a| a.total_ammo),
                     );
+                }
+                if self.gun.is_reloading() {
+                    self.ads_held = false;
+                    self.ads_state.set_aiming(false);
                 }
                 self.step_projectiles_and_statuses(step, dt, &pawn_targets, &mut frame_projectile_visuals);
                 self.stagger_range_combatants_from_damage_log(dmg_log_before);
@@ -10242,8 +10454,11 @@ impl Simulation for PlayWorld {
                     }
                 }
                 story_actors.reserve(self.last_early_campaign_actors.len());
-                for pose in &self.last_early_campaign_actors {
-                    let snapped_z = self.snap_story_actor_feet_z(pose.feet_pos_uu);
+                let mut grounded_sync: Vec<(usize, String, f32)> =
+                    Vec::with_capacity(self.last_early_campaign_actors.len());
+                for (idx, pose) in self.last_early_campaign_actors.iter().enumerate() {
+                    let snapped_z = self.snap_story_actor_feet_z_with_recovery(pose.feet_pos_uu);
+                    grounded_sync.push((idx, pose.id.clone(), snapped_z));
                     let mut inst = StoryActorDrawInstance::new(
                         pose.id.clone(),
                         pose.archetype,
@@ -10261,6 +10476,14 @@ impl Simulation for PlayWorld {
                         inst.emissive_tint = [1.4, 0.45, 0.15];
                     }
                     story_actors.push(inst);
+                }
+                for (idx, actor_id, snapped_z) in grounded_sync {
+                    if let Some(pose) = self.last_early_campaign_actors.get_mut(idx) {
+                        pose.feet_pos_uu[2] = snapped_z;
+                    }
+                    if let Some(ec) = self.early_campaign.as_mut() {
+                        ec.sync_actor_grounded_z(&actor_id, snapped_z);
+                    }
                 }
             }
         } else if is_front_end_menu_map(&self.map_label) {
@@ -10938,6 +11161,57 @@ impl Simulation for PlayWorld {
         if !self.pending_world_sfx_events.is_empty() {
             story_world_sfx_events.extend(self.pending_world_sfx_events.drain(..));
         }
+        let loot_pickups_3d = self.loot.pickup_3d_visuals();
+        let opening_fade_from_white_alpha = if self.script.is_none() && self.fly.is_none() {
+            self.early_campaign
+                .as_ref()
+                .map_or(0.0, EarlyCampaignController::fade_from_white_alpha)
+        } else {
+            0.0
+        };
+        let claptrap_blinded = self
+            .early_campaign
+            .as_ref()
+            .is_some_and(EarlyCampaignController::is_claptrap_blinded);
+        let active_weapon_manufacturer = self
+            .loadout
+            .as_ref()
+            .and_then(PlayLoadout::active_slot)
+            .map(|s| s.manufacturer.clone())
+            .filter(|m| !m.trim().is_empty());
+        let active_reload_duration_secs = self
+            .gun
+            .reload_state()
+            .map(|r| r.duration as f32)
+            .or_else(|| {
+                let stats = self.gun.stats().as_ref().ok()?;
+                let base = stats
+                    .reload_time
+                    .filter(|t| t.is_finite() && *t > 0.0)
+                    .unwrap_or(crate::weapon::DEFAULT_RELOAD_TIME);
+                let mult = f64::from(self.gun.skill_modifiers().reload_speed_mult);
+                let dur = if (mult - 1.0).abs() > 1e-6 && mult > 0.0 {
+                    (base / mult).max(0.05)
+                } else {
+                    base
+                };
+                Some(dur as f32)
+            })
+            .filter(|d| d.is_finite() && *d > 0.0);
+        let active_ads_blend = self.ads_state.smooth_blend();
+        let active_walk_blend = if self.mover.physics == Physics::Walking && self.fly.is_none() {
+            let vx = self.mover.velocity[0];
+            let vy = self.mover.velocity[1];
+            let horiz_speed = sqrt_f64(vx * vx + vy * vy);
+            let ref_speed = self.mover.params.ground_speed.max(1.0);
+            if horiz_speed.is_finite() && ref_speed.is_finite() {
+                (horiz_speed / ref_speed).clamp(0.0, 1.0) as f32
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
         Ok(Snapshot {
             step: self.stats.borrow().steps,
             sim_time: self.sim_time,
@@ -10975,8 +11249,8 @@ impl Simulation for PlayWorld {
                     pos[i] += sway_pos[i];
                     rot[i] += sway_rot[i];
                 }
-                if self.sprint_blend > 1e-4 && self.ads_state.blend <= 0.1 {
-                    let sb = self.sprint_blend;
+                if self.sprint_blend > 1e-4 {
+                    let sb = self.sprint_blend * (1.0 - active_ads_blend).clamp(0.0, 1.0);
                     pos[1] += 2.2 * sb;
                     pos[2] -= 3.2 * sb;
                     rot[1] -= 0.14 * sb;
@@ -11054,6 +11328,13 @@ impl Simulation for PlayWorld {
             player_sprinting: self.sprint_blend > 0.25,
             hud_booted,
             maya_vfx_events: std::mem::take(&mut self.pending_maya_vfx),
+            loot_pickups_3d,
+            opening_fade_from_white_alpha,
+            claptrap_blinded,
+            active_weapon_manufacturer,
+            active_reload_duration_secs,
+            active_ads_blend,
+            active_walk_blend,
         })
     }
 }

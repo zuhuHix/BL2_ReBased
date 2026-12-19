@@ -1691,9 +1691,71 @@ fn format_willow_body_html(text: &str, size_px: u32, color_hex: &str, align: &st
     )
 }
 
+/// Formats an explicit right-aligned HTML string matching `UI_HUD/HUD.swf`'s authored `Sprite 158`
+/// (`p1.MissionNotifications.ModuleN.inner.text`) per frame label so mission tracker rows and
+/// mission fanfare rows stay visually consistent and safely HTML-escaped.
+fn format_mission_module_html(inner_label: &str, text: &str) -> String {
+    match inner_label {
+        "MissionName" => format_willow_body_html(text, 16, "#8BE3F0", "right"),
+        "Optional" => format_willow_body_html(text, 16, "#B0F5FF", "right"),
+        "TurnIn" => format_willow_compact_html(text, 21, "#00FF00", "right"),
+        // `"NotComplete"`, `"Complete"`, `"Failed"`, and any fallback label share
+        // `Sprite 158`'s `$WillowBody` 16 px `#DFFBFF` right-aligned format.
+        _ => format_willow_body_html(text, 16, "#DFFBFF", "right"),
+    }
+}
+
+/// Normalizes an incoming [`MissionFanfareHudState`] into an active [`AppliedMissionFanfare`]
+/// (or `None` when idle/empty), shared between Step 10 (`mission_tracker` gating) and Step 17
+/// (`sync_mission_fanfare`) so both agree identically on whether a fanfare is active.
+fn resolve_mission_fanfare(fanfare: Option<&MissionFanfareHudState>) -> Option<AppliedMissionFanfare> {
+    fanfare.and_then(|f| {
+        let title = f.mission_title.trim();
+        let detail = f
+            .detail_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if f.sequence_id == 0
+            || (title.is_empty()
+                && detail.is_none()
+                && f.kind != MissionFanfareKind::ReadyToTurnIn)
+        {
+            return None;
+        }
+        Some(AppliedMissionFanfare {
+            kind: f.kind,
+            mission_title: title.to_string(),
+            detail_text: detail,
+            sequence_id: f.sequence_id,
+        })
+    })
+}
+
 /// Height expansion in pixels applied to `p1.WorldDiscovery.LocationName.inner.DispText._height`
 /// (`docs/verification/NATIVE_HUD_RING_AND_NOTIFICATIONS.md`; **UNVERIFIED** live).
 pub const WORLD_DISCOVERY_DISP_HEIGHT_PAD: f64 = 30.0;
+
+/// Auto-expire display duration in seconds for a single `p1.WorldDiscovery` banner (`sequence_id`)
+/// so area discovery banners (`YOU HAVE DISCOVERED ...`) hide cleanly (`"stop"` + `_visible = false`)
+/// after ~3.5 s rather than sticking indefinitely while walking around (lane W4-ECHO-TRACKER-OVERLAP,
+/// AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** live).
+pub const HUD_WORLD_DISCOVERY_AUTO_EXPIRE_SEC: f32 = 3.5;
+
+/// Minimum downward clearance shift (in `p1` / 720p stage pixels) applied to
+/// `p1.MissionNotifications._y` while `p1.minimapEcho.echo` is active so ECHO caller portraits
+/// never slice across mission titles or objectives (lane W4-ECHO-TRACKER-OVERLAP,
+/// AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** live).
+pub const HUD_MISSION_TRACKER_ECHO_SHIFT_Y: f64 = 92.0;
+
+/// Extra vertical clearance margin (in `p1` stage pixels) added below `p1.minimapEcho.echo`'s
+/// measured bottom edge when computing dynamic mission-tracker clearance (**UNVERIFIED** live).
+pub const HUD_MISSION_TRACKER_ECHO_CLEARANCE_PAD: f64 = 16.0;
+
+/// Upper bound on dynamic downward shift applied to `p1.MissionNotifications._y` while an ECHO
+/// portrait is active so unexpected movie bounds cannot push the tracker off-screen (**UNVERIFIED**).
+const HUD_MISSION_TRACKER_ECHO_MAX_SHIFT_Y: f64 = 200.0;
 
 /// Default English banner header for first-time `p1.WorldDiscovery` when `discovered_label` is `None`
 /// (**UNVERIFIED** live; real game reads localized `WillowMenu.WorldDiscovery`).
@@ -3163,6 +3225,21 @@ pub struct Bl2HudDriver {
     reload_strings: HudReloadPromptStrings,
     reload_prompt_reapply_ticks: u8,
     reload_prompt_check_due: bool,
+    /// Captured unshifted baseline `p1.MissionNotifications._y` (booted / post-3D-turn) so
+    /// [`Self::sync_mission_notifications_echo_offset`] shifts cleanly below `p1.minimapEcho.echo`
+    /// while an ECHO call is active and restores the exact baseline when it hides (**UNVERIFIED** live).
+    mission_notifications_base_y: Option<f64>,
+    /// Whether `p1.MissionNotifications._y` is currently shifted down for an active ECHO portrait.
+    echo_active: bool,
+    /// Per-`sequence_id` elapsed display timer for `p1.WorldDiscovery` so discovery banners
+    /// auto-expire cleanly after [`HUD_WORLD_DISCOVERY_AUTO_EXPIRE_SEC`] (**UNVERIFIED** live).
+    world_discovery_elapsed: Option<(u64, f32)>,
+    /// One-shot post-`advance()` guard for `p1.MissionNotifications.ModuleN.inner.textbkgd._width`
+    /// so `Sprite 158`'s queued frame `DoAction` (`textbkgd._width = text.textWidth + 75`) cannot
+    /// collapse or clip behind scaled (`TurnIn` at `140%`) or newly laid-out text (**UNVERIFIED** live).
+    pending_mission_bkgd_widths: Vec<(String, f64)>,
+    /// Tracks whether `sync_state` rewrote `p1.MissionNotifications.Module1..6` during this tick.
+    mission_notifications_touched: bool,
     avm_calls_total: u64,
 }
 
@@ -3208,6 +3285,11 @@ impl Bl2HudDriver {
             reload_strings: HudReloadPromptStrings::default(),
             reload_prompt_reapply_ticks: 0,
             reload_prompt_check_due: false,
+            mission_notifications_base_y: None,
+            echo_active: false,
+            world_discovery_elapsed: None,
+            pending_mission_bkgd_widths: Vec::new(),
+            mission_notifications_touched: false,
             avm_calls_total: 0,
         }
     }
@@ -3539,8 +3621,20 @@ impl Bl2HudDriver {
                     self.cash_closing = true;
                 }
             }
+            if let Some((_, elapsed)) = self.world_discovery_elapsed.as_mut() {
+                *elapsed += delta_seconds;
+            }
         }
+        let pending_bkgd = if delta_seconds.is_finite() && delta_seconds > 0.0 {
+            std::mem::take(&mut self.pending_mission_bkgd_widths)
+        } else {
+            Vec::new()
+        };
+        self.mission_notifications_touched = false;
         self.sync_state(player, state)?;
+        if !pending_bkgd.is_empty() && !self.mission_notifications_touched {
+            self.reconcile_mission_bkgd_widths_after_advance(player, &pending_bkgd)?;
+        }
         if self.apply_3d_turn
             && !self.layout_3d_applied
             && self.post_boot_seconds >= HUD_3D_SETTLE_SECONDS
@@ -3618,6 +3712,14 @@ impl Bl2HudDriver {
             self.set_bool(player, "p1.reload._visible", false)?;
             self.set_string(player, "p1.reload.desc", "")?;
         }
+        // Capture unshifted `p1.MissionNotifications._y` baseline on boot so ECHO caller overlap
+        // clearance can shift down and restore cleanly (lane W4-ECHO-TRACKER-OVERLAP; UNVERIFIED live).
+        if self.p1_keys.contains("MissionNotifications") {
+            let base_y = self.get_number(player, "p1.MissionNotifications._y")?;
+            if base_y.is_finite() {
+                self.mission_notifications_base_y = Some(base_y);
+            }
+        }
         // Establish clean idle baselines for story HUD clips so default frames emit 0 extra AVM1 calls.
         self.last.world_discovery = Some(None);
         self.last.echo_caller = Some(None);
@@ -3628,6 +3730,8 @@ impl Bl2HudDriver {
         self.last.p1_visible = Some(true);
         self.last.world_waypoint = Some(None);
         self.last.reload_prompt = Some(("none", String::new()));
+        self.echo_active = false;
+        self.world_discovery_elapsed = None;
         self.booted = true;
         Ok(true)
     }
@@ -4080,8 +4184,17 @@ impl Bl2HudDriver {
         self.last.second_wind_active = state.second_wind_active;
 
         // 10. Mission tracker (`p1.MissionNotifications.Module1..6`).
+        //     Gate writes while a `mission_fanfare` is active so tracker updates never snap
+        //     `Module1..6` to `"NoMovement"` and clobber a running `"Reveal"` / `"Complete"` /
+        //     `"TurnIn"` animation; still record `self.last.mission_tracker` so
+        //     `sync_mission_fanfare` restores the latest tracker immediately once the fanfare ends.
+        let desired_mission_fanfare = resolve_mission_fanfare(state.mission_fanfare.as_ref());
+        let mut mission_tracker_applied = false;
         if self.last.mission_tracker.as_ref() != Some(&state.mission_tracker) {
-            self.apply_mission_tracker(player, state.mission_tracker.as_ref())?;
+            if desired_mission_fanfare.is_none() {
+                self.apply_mission_tracker(player, state.mission_tracker.as_ref())?;
+                mission_tracker_applied = true;
+            }
             self.last.mission_tracker = Some(state.mission_tracker.clone());
         }
 
@@ -4214,8 +4327,9 @@ impl Bl2HudDriver {
         self.sync_echo_caller(player, state.echo_caller.as_ref())?;
         self.sync_mission_fanfare(
             player,
-            state.mission_fanfare.as_ref(),
+            desired_mission_fanfare,
             state.mission_tracker.as_ref(),
+            mission_tracker_applied,
             state.hud_booted,
         )?;
         self.sync_hud_bootup(player, state)?;
@@ -4945,6 +5059,19 @@ impl Bl2HudDriver {
             if d.sequence_id == 0 || area.is_empty() {
                 return None;
             }
+            // Enforce ~3.5 s display window per `sequence_id` so area discovery banners
+            // (`YOU HAVE DISCOVERED ...`) auto-expire cleanly rather than sticking indefinitely
+            // while walking around (lane W4-ECHO-TRACKER-OVERLAP; UNVERIFIED live).
+            match self.world_discovery_elapsed {
+                Some((seq, elapsed)) if seq == d.sequence_id => {
+                    if elapsed >= HUD_WORLD_DISCOVERY_AUTO_EXPIRE_SEC {
+                        return None;
+                    }
+                }
+                _ => {
+                    self.world_discovery_elapsed = Some((d.sequence_id, 0.0));
+                }
+            }
             let header = d
                 .discovered_label
                 .as_deref()
@@ -4958,6 +5085,9 @@ impl Bl2HudDriver {
                 sequence_id: d.sequence_id,
             })
         });
+        if discovery.is_none_or(|d| d.sequence_id == 0 || d.area_name.trim().is_empty()) {
+            self.world_discovery_elapsed = None;
+        }
         if self.last.world_discovery.as_ref() == Some(&desired) {
             return Ok(());
         }
@@ -5068,7 +5198,9 @@ impl Bl2HudDriver {
                 static_interference: e.static_interference,
             })
         });
-        if self.last.echo_caller.as_ref() == Some(&desired) {
+        if self.last.echo_caller.as_ref() == Some(&desired)
+            && self.echo_active == desired.is_some()
+        {
             return Ok(());
         }
 
@@ -5125,39 +5257,94 @@ impl Bl2HudDriver {
                 }
             }
         }
+        self.sync_mission_notifications_echo_offset(player, desired.is_some())?;
         self.last.echo_caller = Some(desired);
+        Ok(())
+    }
+
+    /// Shifts `p1.MissionNotifications._y` below `p1.minimapEcho.echo` while an ECHO caller
+    /// portrait is active so mission titles and objectives never collide with the portrait card,
+    /// and restores the captured baseline `_y` when the ECHO call hides
+    /// (lane W4-ECHO-TRACKER-OVERLAP, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** live).
+    fn sync_mission_notifications_echo_offset(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        echo_active: bool,
+    ) -> Result<(), MovieError> {
+        if self.echo_active == echo_active {
+            return Ok(());
+        }
+        self.echo_active = echo_active;
+        if !self.p1_keys.contains("MissionNotifications") {
+            return Ok(());
+        }
+        let base_y = match self.mission_notifications_base_y {
+            Some(y) => y,
+            None => {
+                let y = self.get_number(player, "p1.MissionNotifications._y")?;
+                if !y.is_finite() {
+                    return Ok(());
+                }
+                self.mission_notifications_base_y = Some(y);
+                y
+            }
+        };
+        let target_y = if echo_active {
+            let mut y = base_y + HUD_MISSION_TRACKER_ECHO_SHIFT_Y;
+            if self.p1_keys.contains("minimapEcho") {
+                let me_y = self.get_number(player, "p1.minimapEcho._y")?;
+                let me_ys_raw = self.get_number(player, "p1.minimapEcho._yscale")?;
+                let me_ys = if me_ys_raw.is_finite() && me_ys_raw > 0.0 {
+                    me_ys_raw / 100.0
+                } else {
+                    1.0
+                };
+                let echo_y = self.get_number(player, "p1.minimapEcho.echo._y")?;
+                let echo_ys_raw = self.get_number(player, "p1.minimapEcho.echo._yscale")?;
+                let echo_ys = if echo_ys_raw.is_finite() && echo_ys_raw > 0.0 {
+                    echo_ys_raw / 100.0
+                } else {
+                    1.0
+                };
+                if me_y.is_finite() && echo_y.is_finite() {
+                    let echo_bottom_local = match player.get_bounds(self.movie, "p1.minimapEcho.echo")? {
+                        Some(b) if b.y_max.is_finite() && b.y_max > b.y_min => {
+                            self.avm_calls_total += 1;
+                            Some(b.y_max * echo_ys)
+                        }
+                        _ => {
+                            let h = self.get_number(player, "p1.minimapEcho.echo._height")?;
+                            (h.is_finite() && h > 0.0).then_some(h)
+                        }
+                    };
+                    if let Some(bottom_local) = echo_bottom_local {
+                        let echo_bottom_p1 = me_y + me_ys * (echo_y + bottom_local);
+                        if echo_bottom_p1.is_finite() {
+                            let clearance_y = (echo_bottom_p1 + HUD_MISSION_TRACKER_ECHO_CLEARANCE_PAD)
+                                .min(base_y + HUD_MISSION_TRACKER_ECHO_MAX_SHIFT_Y);
+                            y = y.max(clearance_y);
+                        }
+                    }
+                }
+            }
+            y
+        } else {
+            base_y
+        };
+        if target_y.is_finite() {
+            self.set_number(player, "p1.MissionNotifications._y", target_y)?;
+        }
         Ok(())
     }
 
     fn sync_mission_fanfare(
         &mut self,
         player: &mut RuffleMoviePlayer,
-        fanfare: Option<&MissionFanfareHudState>,
+        desired: Option<AppliedMissionFanfare>,
         mission_tracker: Option<&MissionTrackerState>,
+        mission_tracker_applied: bool,
         hud_booted: bool,
     ) -> Result<(), MovieError> {
-        let desired = fanfare.and_then(|f| {
-            let title = f.mission_title.trim();
-            let detail = f
-                .detail_text
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-            if f.sequence_id == 0
-                || (title.is_empty()
-                    && detail.is_none()
-                    && f.kind != MissionFanfareKind::ReadyToTurnIn)
-            {
-                return None;
-            }
-            Some(AppliedMissionFanfare {
-                kind: f.kind,
-                mission_title: title.to_string(),
-                detail_text: detail,
-                sequence_id: f.sequence_id,
-            })
-        });
         if self.last.mission_fanfare.as_ref() == Some(&desired) {
             return Ok(());
         }
@@ -5169,14 +5356,16 @@ impl Bl2HudDriver {
             let prev = self.last.mission_fanfare.as_ref().and_then(|o| o.as_ref());
             match desired.as_ref() {
                 Some(cur) => {
+                    self.pending_mission_bkgd_widths.clear();
+                    self.mission_notifications_touched = true;
                     if hud_booted {
                         self.set_bool(player, "p1.MissionNotifications._visible", true)?;
                     }
 
-                    // Build `(outer_label, play_outer, inner_label, html_text)` rows for Module1..2.
+                    // Build `(outer_label, play_outer, inner_label, raw_text)` rows for Module1..2.
                     // Mapping of `MissionFanfareKind` onto verified `Module1..6` / `inner` labels is
                     // UNVERIFIED live in-game.
-                    let mut rows: Vec<(&'static str, bool, &'static str, String)> = Vec::new();
+                    let mut rows: Vec<(&'static str, bool, &'static str, &str)> = Vec::new();
                     match cur.kind {
                         MissionFanfareKind::Accepted => {
                             if !cur.mission_title.is_empty() {
@@ -5184,7 +5373,7 @@ impl Bl2HudDriver {
                                     "Reveal",
                                     true,
                                     "MissionName",
-                                    format_willow_body_html(&cur.mission_title, 16, "#8BE3F0", "right"),
+                                    cur.mission_title.as_str(),
                                 ));
                             }
                             if let Some(ref detail) = cur.detail_text {
@@ -5192,7 +5381,7 @@ impl Bl2HudDriver {
                                     "Reveal",
                                     true,
                                     "NotComplete",
-                                    format_willow_body_html(detail, 16, "#DFFBFF", "right"),
+                                    detail.as_str(),
                                 ));
                             }
                         }
@@ -5202,19 +5391,14 @@ impl Bl2HudDriver {
                                     "NoMovement",
                                     false,
                                     "MissionName",
-                                    format_willow_body_html(&cur.mission_title, 16, "#8BE3F0", "right"),
+                                    cur.mission_title.as_str(),
                                 ));
                             }
                             let obj_text = cur
                                 .detail_text
                                 .as_deref()
                                 .unwrap_or(cur.mission_title.as_str());
-                            rows.push((
-                                "Complete",
-                                true,
-                                "Complete",
-                                format_willow_body_html(obj_text, 16, "#DFFBFF", "right"),
-                            ));
+                            rows.push(("Complete", true, "Complete", obj_text));
                         }
                         MissionFanfareKind::ReadyToTurnIn => {
                             if !cur.mission_title.is_empty() {
@@ -5222,19 +5406,14 @@ impl Bl2HudDriver {
                                     "NoMovement",
                                     false,
                                     "MissionName",
-                                    format_willow_body_html(&cur.mission_title, 16, "#8BE3F0", "right"),
+                                    cur.mission_title.as_str(),
                                 ));
                             }
                             let turn_in_text = cur
                                 .detail_text
                                 .as_deref()
                                 .unwrap_or(DEFAULT_MISSION_TURN_IN_TEXT);
-                            rows.push((
-                                "TurnIn",
-                                true,
-                                "TurnIn",
-                                format_willow_compact_html(turn_in_text, 21, "#00FF00", "right"),
-                            ));
+                            rows.push(("TurnIn", true, "TurnIn", turn_in_text));
                         }
                         MissionFanfareKind::Completed => {
                             if !cur.mission_title.is_empty() {
@@ -5242,16 +5421,11 @@ impl Bl2HudDriver {
                                     "Complete",
                                     true,
                                     "MissionName",
-                                    format_willow_body_html(&cur.mission_title, 16, "#8BE3F0", "right"),
+                                    cur.mission_title.as_str(),
                                 ));
                             }
                             if let Some(ref detail) = cur.detail_text {
-                                rows.push((
-                                    "Complete",
-                                    true,
-                                    "Complete",
-                                    format_willow_body_html(detail, 16, "#DFFBFF", "right"),
-                                ));
+                                rows.push(("Complete", true, "Complete", detail.as_str()));
                             }
                         }
                         MissionFanfareKind::Failed => {
@@ -5260,16 +5434,11 @@ impl Bl2HudDriver {
                                     "Failure",
                                     true,
                                     "Failed",
-                                    format_willow_body_html(&cur.mission_title, 16, "#DFFBFF", "right"),
+                                    cur.mission_title.as_str(),
                                 ));
                             }
                             if let Some(ref detail) = cur.detail_text {
-                                rows.push((
-                                    "Failure",
-                                    true,
-                                    "Failed",
-                                    format_willow_body_html(detail, 16, "#DFFBFF", "right"),
-                                ));
+                                rows.push(("Failure", true, "Failed", detail.as_str()));
                             }
                         }
                     }
@@ -5277,8 +5446,8 @@ impl Bl2HudDriver {
                     for k in 1..=TRACKER_MODULE_COUNT {
                         let module = format!("p1.MissionNotifications.Module{k}");
                         match rows.get(k - 1) {
-                            Some((outer_label, play_outer, inner_label, html_text)) => {
-                                if *play_outer {
+                            Some(&(outer_label, play_outer, inner_label, raw_text)) => {
+                                if play_outer {
                                     self.goto_and_play_label(player, Some(&module), outer_label)?;
                                 } else {
                                     self.goto_and_stop_label(player, Some(&module), outer_label)?;
@@ -5286,42 +5455,7 @@ impl Bl2HudDriver {
                                 let inner = format!("{module}.inner");
                                 self.set_bool(player, &format!("{inner}._visible"), true)?;
                                 self.goto_and_stop_label(player, Some(&inner), inner_label)?;
-                                self.set_bool(player, &format!("{inner}.text.wordWrap"), false)?;
-                                self.set_string(player, &format!("{inner}.text.autoSize"), "right")?;
-                                self.set_bool(player, &format!("{inner}.text.html"), true)?;
-                                self.set_string(
-                                    player,
-                                    &format!("{inner}.text.htmlText"),
-                                    html_text,
-                                )?;
-                                let text_w = self.get_number(player, &format!("{inner}.text.textWidth"))?;
-                                if text_w.is_finite() && text_w > 0.0 {
-                                    // Widen the right-anchored textfield before drawing so
-                                    // long `ObjectiveComplete` fanfare strings never clip or
-                                    // wrap mid-word under the minimap (`UNVERIFIED` live).
-                                    let cur_w = self.get_number(player, &format!("{inner}.text._width"))?;
-                                    if cur_w.is_finite() && cur_w > 0.0 && cur_w < text_w + 4.0 {
-                                        let target_w = text_w + 8.0;
-                                        let cur_x = self.get_number(player, &format!("{inner}.text._x"))?;
-                                        if cur_x.is_finite() {
-                                            self.set_number(
-                                                player,
-                                                &format!("{inner}.text._x"),
-                                                cur_x - (target_w - cur_w),
-                                            )?;
-                                        }
-                                        self.set_number(
-                                            player,
-                                            &format!("{inner}.text._width"),
-                                            target_w,
-                                        )?;
-                                    }
-                                    self.set_number(
-                                        player,
-                                        &format!("{inner}.textbkgd._width"),
-                                        text_w + 75.0,
-                                    )?;
-                                }
+                                self.apply_mission_module_text(player, &inner, inner_label, raw_text)?;
                             }
                             None => {
                                 self.goto_and_stop_label(player, Some(&module), "Off")?;
@@ -5330,7 +5464,7 @@ impl Bl2HudDriver {
                     }
                 }
                 None => {
-                    if prev.is_some() {
+                    if prev.is_some() && !mission_tracker_applied {
                         // Restore the active mission tracker cleanly (or turn Module1..6 `"Off"`
                         // when `mission_tracker` is `None` or has an empty mission title).
                         self.apply_mission_tracker(player, mission_tracker)?;
@@ -6633,7 +6767,16 @@ impl Bl2HudDriver {
         let p1y = HUD_STAGE_CY + (py - HUD_STAGE_CY) * HUD_3D_SCALE;
 
         let mut turned = Vec::new();
+        let was_echo_shifted = self.echo_active;
         if !self.use_gpu_hud_warp {
+            // Temporarily restore unshifted baseline `p1.MissionNotifications._y` before projecting
+            // turned clips so 3D projection never bakes an active ECHO offset into the baseline.
+            if was_echo_shifted
+                && self.p1_keys.contains("MissionNotifications")
+                && let Some(base_y) = self.mission_notifications_base_y
+            {
+                self.set_number(player, "p1.MissionNotifications._y", base_y)?;
+            }
             let keys: Vec<String> = self.p1_keys.iter().cloned().collect();
             for name in keys {
                 // Skip `minimapEcho` because its getBounds includes parked library template icons far to
@@ -6675,8 +6818,9 @@ impl Bl2HudDriver {
                 {
                     continue;
                 }
+                let next_y = (proj.y0 - p1y) / HUD_3D_SCALE;
                 self.set_number(player, &format!("{clip}._x"), (proj.x0 - p1x) / HUD_3D_SCALE)?;
-                self.set_number(player, &format!("{clip}._y"), (proj.y0 - p1y) / HUD_3D_SCALE)?;
+                self.set_number(player, &format!("{clip}._y"), next_y)?;
                 self.set_number(
                     player,
                     &format!("{clip}._xscale"),
@@ -6687,7 +6831,14 @@ impl Bl2HudDriver {
                     &format!("{clip}._yscale"),
                     100.0 * ys * proj.sy / HUD_3D_SCALE,
                 )?;
+                if name == "MissionNotifications" && next_y.is_finite() {
+                    self.mission_notifications_base_y = Some(next_y);
+                }
                 turned.push(name);
+            }
+            if was_echo_shifted && self.p1_keys.contains("MissionNotifications") {
+                self.echo_active = false;
+                self.sync_mission_notifications_echo_offset(player, true)?;
             }
         }
 
@@ -6706,6 +6857,8 @@ impl Bl2HudDriver {
         player: &mut RuffleMoviePlayer,
         tracker: Option<&MissionTrackerState>,
     ) -> Result<(), MovieError> {
+        self.pending_mission_bkgd_widths.clear();
+        self.mission_notifications_touched = true;
         let mut rows: Vec<(&'static str, Option<&str>)> = Vec::new();
         if let Some(t) = tracker
             && !t.mission.is_empty()
@@ -6735,9 +6888,13 @@ impl Bl2HudDriver {
                 Some(&(inner_label, text)) => {
                     let inner = format!("{module}.inner");
                     self.goto_and_stop_label(player, Some(&module), "NoMovement")?;
+                    // Flip `inner._visible = true` synchronously (matching `sync_mission_fanfare`)
+                    // so `"Off"` -> `"NoMovement"` never hides/flickers for 1 frame waiting for
+                    // `Sprite 159`'s queued frame `DoAction`.
+                    self.set_bool(player, &format!("{inner}._visible"), true)?;
                     self.goto_and_stop_label(player, Some(&inner), inner_label)?;
                     if let Some(txt) = text {
-                        self.apply_mission_module_text(player, &inner, txt)?;
+                        self.apply_mission_module_text(player, &inner, inner_label, txt)?;
                     }
                 }
             }
@@ -6745,36 +6902,86 @@ impl Bl2HudDriver {
         Ok(())
     }
 
-    /// Configures a right-aligned `p1.MissionNotifications.Module{k}.inner.text` field so
-    /// single-line mission titles and objectives never wrap mid-word, preserving the right anchor
-    /// and widening `textbkgd._width` to frame the measured text (lane L6-4; AI-assisted
-    /// (Antigravity / Gemini 4 Neon); **UNVERIFIED** host calibration mirroring `sync_mission_fanfare`).
+    /// Configures a right-aligned `p1.MissionNotifications.Module{k}.inner.text` field with
+    /// explicit `Sprite 158` HTML styling per `inner_label`, single-line right-anchored sizing
+    /// (`autoSize = "right"`, `_xscale`-aware width guard for `TurnIn` at `140%`), and a
+    /// scaled `textbkgd._width` floor (lane W5-3; AI-assisted (Antigravity / Gemini 4 Neon);
+    /// **UNVERIFIED** live).
     fn apply_mission_module_text(
         &mut self,
         player: &mut RuffleMoviePlayer,
         inner: &str,
+        inner_label: &str,
         txt: &str,
     ) -> Result<(), MovieError> {
         let text_field = format!("{inner}.text");
+        let html_text = format_mission_module_html(inner_label, txt);
+        self.set_bool(player, &format!("{text_field}.multiline"), false)?;
         self.set_bool(player, &format!("{text_field}.wordWrap"), false)?;
         self.set_string(player, &format!("{text_field}.autoSize"), "right")?;
-        self.set_text_field(player, &text_field, txt)?;
+        self.set_bool(player, &format!("{text_field}.html"), true)?;
+        self.set_string(player, &format!("{text_field}.htmlText"), &html_text)?;
+
         let text_w = self.get_number(player, &format!("{text_field}.textWidth"))?;
         if text_w.is_finite() && text_w > 0.0 {
+            // `textWidth` is measured in unscaled local TextField pixels, while `_width` and `_x`
+            // are in parent (`inner`) coordinates. Accounting for `_xscale` (notably `TurnIn`
+            // `EditText 148` at `140%`) avoids falsely triggering manual `_x`/`_width` shifts when
+            // `autoSize = "right"` already preserved the right edge at `(textWidth + 4) * sx`.
+            let xscale_raw = self.get_number(player, &format!("{text_field}._xscale"))?;
+            let sx = if xscale_raw.is_finite() && xscale_raw.abs() > 1.0 {
+                xscale_raw.abs() / 100.0
+            } else {
+                1.0
+            };
             let cur_w = self.get_number(player, &format!("{text_field}._width"))?;
-            if cur_w.is_finite() && cur_w > 0.0 && cur_w < text_w + 4.0 {
-                let target_w = text_w + 8.0;
+            let min_parent_w = (text_w + 2.0) * sx;
+            if cur_w.is_finite() && cur_w > 0.0 && cur_w < min_parent_w {
+                let target_local_w = text_w + 8.0;
+                let target_parent_w = target_local_w * sx;
                 let cur_x = self.get_number(player, &format!("{text_field}._x"))?;
                 if cur_x.is_finite() {
                     self.set_number(
                         player,
                         &format!("{text_field}._x"),
-                        cur_x - (target_w - cur_w),
+                        cur_x - (target_parent_w - cur_w),
                     )?;
                 }
-                self.set_number(player, &format!("{text_field}._width"), target_w)?;
+                self.set_number(player, &format!("{text_field}._width"), target_local_w)?;
             }
-            self.set_number(player, &format!("{inner}.textbkgd._width"), text_w + 75.0)?;
+            let bkgd_w = text_w * sx + 75.0;
+            self.set_number(player, &format!("{inner}.textbkgd._width"), bkgd_w)?;
+            self.pending_mission_bkgd_widths
+                .push((inner.to_string(), bkgd_w));
+        }
+        Ok(())
+    }
+
+    /// Re-verifies `textbkgd._width` once after `player.advance()` flushes `Sprite 158`'s queued
+    /// frame `DoAction` (`textbkgd._width = text.textWidth + 75`) so scaled `TurnIn` (`140%`) or
+    /// late-settled text layouts never collapse the background behind the text (**UNVERIFIED** live).
+    fn reconcile_mission_bkgd_widths_after_advance(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        pending: &[(String, f64)],
+    ) -> Result<(), MovieError> {
+        for (inner, min_bkgd_w) in pending {
+            let text_w = self.get_number(player, &format!("{inner}.text.textWidth"))?;
+            let xscale_raw = self.get_number(player, &format!("{inner}.text._xscale"))?;
+            let sx = if xscale_raw.is_finite() && xscale_raw.abs() > 1.0 {
+                xscale_raw.abs() / 100.0
+            } else {
+                1.0
+            };
+            let target_w = if text_w.is_finite() && text_w > 0.0 {
+                (text_w * sx + 75.0).max(*min_bkgd_w)
+            } else {
+                *min_bkgd_w
+            };
+            let cur_bkgd_w = self.get_number(player, &format!("{inner}.textbkgd._width"))?;
+            if !cur_bkgd_w.is_finite() || cur_bkgd_w < target_w - 0.5 {
+                self.set_number(player, &format!("{inner}.textbkgd._width"), target_w)?;
+            }
         }
         Ok(())
     }
@@ -10241,6 +10448,208 @@ mod story_a1_hud_tests {
     }
 
     #[test]
+    fn mission_notifications_y_shifts_clear_of_echo_caller_and_restores_baseline() {
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new(
+                "UI_HUD/HUD.swf",
+                build_story_hud_swf(false),
+            ))
+            .unwrap();
+
+        // Seed synthetic stage coordinates modeling `p1.MissionNotifications`, `p1.minimapEcho`,
+        // and `p1.minimapEcho.echo` before `Bl2HudDriver` boots so baseline `_y` is captured.
+        const BASE_MISSION_Y: f64 = 131.0;
+        const MINIMAP_ECHO_Y: f64 = 74.0;
+        const ECHO_LOCAL_Y: f64 = -29.0;
+        const ECHO_HEIGHT: f64 = 140.0;
+        player
+            .set_variable(handle, "p1.MissionNotifications._y", AsValue::Number(BASE_MISSION_Y))
+            .unwrap();
+        player
+            .set_variable(handle, "p1.minimapEcho._y", AsValue::Number(MINIMAP_ECHO_Y))
+            .unwrap();
+        player
+            .set_variable(handle, "p1.minimapEcho._yscale", AsValue::Number(100.0))
+            .unwrap();
+        player
+            .set_variable(handle, "p1.minimapEcho.echo._y", AsValue::Number(ECHO_LOCAL_Y))
+            .unwrap();
+        player
+            .set_variable(handle, "p1.minimapEcho.echo._yscale", AsValue::Number(100.0))
+            .unwrap();
+        player
+            .set_variable(handle, "p1.minimapEcho.echo._height", AsValue::Number(ECHO_HEIGHT))
+            .unwrap();
+
+        let mut driver = Bl2HudDriver::new(handle);
+        driver.set_apply_3d_turn(false);
+
+        let read_y = |p: &mut RuffleMoviePlayer| -> f64 {
+            match p.get_variable(handle, "p1.MissionNotifications._y").unwrap() {
+                AsValue::Number(n) => n,
+                other => panic!("expected Number at p1.MissionNotifications._y, got {other:?}"),
+            }
+        };
+
+        let mut state = Bl2HudState::default();
+        state.mission_tracker = Some(MissionTrackerState::new(
+            "SYNTHETIC SECTOR CLEAR",
+            vec![MissionTrackerLine::new(
+                "Clear synthetic targets in Sector 4 (0/3)",
+                false,
+                false,
+            )],
+        ));
+        assert!(driver.tick(&mut player, &state, 1.0 / 30.0).unwrap());
+        assert!(
+            (read_y(&mut player) - BASE_MISSION_Y).abs() < 1e-6,
+            "baseline MissionNotifications._y must stay unshifted when ECHO is idle"
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.MissionNotifications.Module2.inner.text.multiline")
+                .unwrap(),
+            AsValue::Bool(false)
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.MissionNotifications.Module2.inner.text.wordWrap")
+                .unwrap(),
+            AsValue::Bool(false)
+        );
+
+        // Activate ECHO caller: MissionNotifications must shift down by at least
+        // `HUD_MISSION_TRACKER_ECHO_SHIFT_Y` and clear below `p1.minimapEcho.echo`'s bottom edge.
+        state.echo_caller = Some(EchoCallerHudState {
+            caller_name: "Relay Operator".to_string(),
+            portrait_url: None,
+            static_interference: false,
+            active: true,
+        });
+        driver.sync_state(&mut player, &state).unwrap();
+        let shifted_y = read_y(&mut player);
+        let echo_bottom = MINIMAP_ECHO_Y + ECHO_LOCAL_Y + ECHO_HEIGHT;
+        assert!(
+            shifted_y >= BASE_MISSION_Y + HUD_MISSION_TRACKER_ECHO_SHIFT_Y - 1e-6,
+            "expected shifted _y >= {}, got {shifted_y}",
+            BASE_MISSION_Y + HUD_MISSION_TRACKER_ECHO_SHIFT_Y
+        );
+        assert!(
+            shifted_y >= echo_bottom + HUD_MISSION_TRACKER_ECHO_CLEARANCE_PAD - 1e-6,
+            "expected shifted _y ({shifted_y}) clear below echo bottom ({echo_bottom})"
+        );
+
+        // Steady-state frame while ECHO stays active emits 0 extra AVM1 calls and does not drift.
+        let calls_active = driver.avm_calls_total();
+        driver.sync_state(&mut player, &state).unwrap();
+        assert_eq!(driver.avm_calls_total(), calls_active);
+        assert!((read_y(&mut player) - shifted_y).abs() < 1e-6);
+
+        // Switching to a second active ECHO caller keeps the shifted position without compounding.
+        state.echo_caller = Some(EchoCallerHudState {
+            caller_name: "Signal Tech".to_string(),
+            portrait_url: None,
+            static_interference: true,
+            active: true,
+        });
+        driver.sync_state(&mut player, &state).unwrap();
+        assert!((read_y(&mut player) - shifted_y).abs() < 1e-6);
+
+        // Hiding ECHO caller cleanly restores exact baseline `_y`.
+        state.echo_caller = None;
+        driver.sync_state(&mut player, &state).unwrap();
+        assert!(
+            (read_y(&mut player) - BASE_MISSION_Y).abs() < 1e-6,
+            "hiding ECHO must restore exact baseline _y={BASE_MISSION_Y}, got {}",
+            read_y(&mut player)
+        );
+        let calls_restored = driver.avm_calls_total();
+        driver.sync_state(&mut player, &state).unwrap();
+        assert_eq!(driver.avm_calls_total(), calls_restored);
+    }
+
+    #[test]
+    fn world_discovery_driver_auto_expires_after_window_and_retriggers_on_new_sequence() {
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new(
+                "UI_HUD/HUD.swf",
+                build_story_hud_swf(false),
+            ))
+            .unwrap();
+        let mut driver = Bl2HudDriver::new(handle);
+        driver.set_apply_3d_turn(false);
+
+        let mut state = Bl2HudState::default();
+        assert!(driver.tick(&mut player, &state, 1.0 / 30.0).unwrap());
+
+        state.world_discovery = Some(WorldDiscoveryHudState {
+            area_name: "SYNTHETIC HUB".to_string(),
+            discovered_label: None,
+            is_first_discovery: true,
+            sequence_id: 1,
+        });
+        assert!(driver.tick(&mut player, &state, 1.0 / 30.0).unwrap());
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.WorldDiscovery._visible")
+                .unwrap(),
+            AsValue::Bool(true)
+        );
+
+        // Still visible before `HUD_WORLD_DISCOVERY_AUTO_EXPIRE_SEC` (3.5 s).
+        assert!(driver.tick(&mut player, &state, 2.0).unwrap());
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.WorldDiscovery._visible")
+                .unwrap(),
+            AsValue::Bool(true)
+        );
+
+        // Once total elapsed >= 3.5 s, auto-hides even if caller still supplies sequence_id=1.
+        assert!(driver.tick(&mut player, &state, 1.6).unwrap());
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.WorldDiscovery._visible")
+                .unwrap(),
+            AsValue::Bool(false)
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.WorldDiscovery.stopFrame")
+                .unwrap(),
+            AsValue::String("stop".to_string())
+        );
+
+        // Subsequent ticks with the same expired sequence_id emit 0 extra AVM1 calls.
+        let calls_expired = driver.avm_calls_total();
+        assert!(driver.tick(&mut player, &state, 0.5).unwrap());
+        assert_eq!(driver.avm_calls_total(), calls_expired);
+
+        // A new discovery sequence_id retriggers cleanly.
+        state.world_discovery = Some(WorldDiscoveryHudState {
+            area_name: "SYNTHETIC OUTPOST".to_string(),
+            discovered_label: None,
+            is_first_discovery: false,
+            sequence_id: 2,
+        });
+        assert!(driver.tick(&mut player, &state, 1.0 / 30.0).unwrap());
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.WorldDiscovery._visible")
+                .unwrap(),
+            AsValue::Bool(true)
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.WorldDiscovery.playFrame")
+                .unwrap(),
+            AsValue::String("revisit".to_string())
+        );
+    }
+
+    #[test]
     fn echo_caller_driver_triggers_loads_portrait_toggles_static_rejects_bad_url_diff_skips_and_hides() {
         let mut player = RuffleMoviePlayer::new_headless();
         let handle = player
@@ -12774,11 +13183,11 @@ mod story_a1_hud_tests {
         }
 
         let mut a = Vec::new();
-        // _root.synthFmt = new TextFormat("SynthMono", 16)
+        // _root.synthFmt = new TextFormat("$WillowBody", 16)
         emit_path_get(&mut a, &["_root"]);
         push_str(&mut a, "synthFmt");
         push_i32(&mut a, 16);
-        push_str(&mut a, "SynthMono");
+        push_str(&mut a, "$WillowBody");
         push_i32(&mut a, 2);
         push_str(&mut a, "TextFormat");
         a.push(OP_NEW_OBJECT);
@@ -12859,7 +13268,7 @@ mod story_a1_hud_tests {
         let synth_font = swf::Font {
             version: 3,
             id: 1,
-            name: swf::SwfStr::from_utf8_str("SynthMono"),
+            name: swf::SwfStr::from_utf8_str("$WillowBody"),
             language: swf::Language::Latin,
             layout: Some(swf::FontLayout {
                 ascent: 16_384,
@@ -12888,7 +13297,7 @@ mod story_a1_hud_tests {
             Tag::DefineFont2(Box::new(synth_font)),
             Tag::ExportAssets(vec![swf::ExportedAsset {
                 id: 1,
-                name: swf::SwfStr::from_utf8_str("SynthMono"),
+                name: swf::SwfStr::from_utf8_str("$WillowBody"),
             }]),
             Tag::DoAction(&a),
             Tag::ShowFrame,
@@ -12996,6 +13405,539 @@ mod story_a1_hud_tests {
                 tw + 75.0
             );
         }
+    }
+
+    #[test]
+    fn w5_3_sync_state_preserves_active_mission_fanfare_across_tracker_updates_and_restores_on_clear() {
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new(
+                "UI_HUD/HUD.swf",
+                build_story_hud_swf(false),
+            ))
+            .unwrap();
+        let mut driver = Bl2HudDriver::new(handle);
+        driver.set_apply_3d_turn(false);
+
+        let mut state = Bl2HudState::default();
+        assert!(driver.tick(&mut player, &state, 1.0 / 30.0).unwrap());
+
+        // Frame 1: Start an `Accepted` mission fanfare alongside an initial mission tracker.
+        state.mission_tracker = Some(MissionTrackerState::new(
+            "SYNTHETIC OP ONE",
+            vec![MissionTrackerLine::new("Reach waypoint Alpha", false, false)],
+        ));
+        state.mission_fanfare = Some(MissionFanfareHudState {
+            kind: MissionFanfareKind::Accepted,
+            mission_title: "SYNTHETIC OP ONE".to_string(),
+            detail_text: Some("Reach waypoint Alpha".to_string()),
+            sequence_id: 10,
+        });
+        driver.sync_state(&mut player, &state).unwrap();
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.MissionNotifications.Module1.playFrame")
+                .unwrap(),
+            AsValue::String("Reveal".to_string())
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.MissionNotifications.Module2.playFrame")
+                .unwrap(),
+            AsValue::String("Reveal".to_string())
+        );
+        // Clear `stopFrame` sentinel on Module1/Module2 so any accidental `apply_mission_tracker`
+        // `"NoMovement"` clobber is immediately detected.
+        player
+            .set_variable(
+                handle,
+                "p1.MissionNotifications.Module1.stopFrame",
+                AsValue::String("UNTOUCHED".to_string()),
+            )
+            .unwrap();
+        player
+            .set_variable(
+                handle,
+                "p1.MissionNotifications.Module2.stopFrame",
+                AsValue::String("UNTOUCHED".to_string()),
+            )
+            .unwrap();
+
+        // Frame 2: Update `mission_tracker` WHILE `mission_fanfare` is still active.
+        // Step 10 must NOT clobber `Module1..6` back to `"NoMovement"`.
+        state.mission_tracker = Some(MissionTrackerState::new(
+            "SYNTHETIC OP ONE",
+            vec![
+                MissionTrackerLine::new("Reach waypoint Alpha", true, false),
+                MissionTrackerLine::new("Flip relay <B> & inspect", false, false),
+            ],
+        ));
+        let calls_before_update = driver.avm_calls_total();
+        driver.sync_state(&mut player, &state).unwrap();
+        assert_eq!(
+            driver.avm_calls_total(),
+            calls_before_update,
+            "tracker update while fanfare is active must emit 0 AVM1 writes to MissionNotifications"
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.MissionNotifications.Module1.playFrame")
+                .unwrap(),
+            AsValue::String("Reveal".to_string())
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.MissionNotifications.Module1.stopFrame")
+                .unwrap(),
+            AsValue::String("UNTOUCHED".to_string()),
+            "active fanfare Module1 must not be snapped to NoMovement"
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.MissionNotifications.Module2.stopFrame")
+                .unwrap(),
+            AsValue::String("UNTOUCHED".to_string()),
+            "active fanfare Module2 must not be snapped to NoMovement"
+        );
+
+        // Frame 3: Fanfare ends (`None`) -> immediately restores the LATEST updated tracker cleanly.
+        state.mission_fanfare = None;
+        driver.sync_state(&mut player, &state).unwrap();
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.MissionNotifications.Module1.stopFrame")
+                .unwrap(),
+            AsValue::String("NoMovement".to_string())
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.MissionNotifications.Module1.inner._visible")
+                .unwrap(),
+            AsValue::Bool(true)
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.MissionNotifications.Module2.inner.stopFrame")
+                .unwrap(),
+            AsValue::String("Complete".to_string())
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.MissionNotifications.Module3.inner.stopFrame")
+                .unwrap(),
+            AsValue::String("NotComplete".to_string())
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.MissionNotifications.Module3.inner.text.htmlText")
+                .unwrap(),
+            AsValue::String(
+                "<p align=\"right\"><font face=\"$WillowBody\" size=\"16\" color=\"#DFFBFF\">Flip relay &lt;B&gt; &amp; inspect</font></p>"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.MissionNotifications.Module4.stopFrame")
+                .unwrap(),
+            AsValue::String("Off".to_string())
+        );
+
+        // Steady frame -> 0 extra AVM1 calls.
+        let calls_restored = driver.avm_calls_total();
+        driver.sync_state(&mut player, &state).unwrap();
+        assert_eq!(driver.avm_calls_total(), calls_restored);
+    }
+
+    #[test]
+    fn w5_3_apply_mission_module_text_styles_all_labels_escapes_html_sets_visible_and_handles_scaled_turnin() {
+        // Synthetic SWF with invented fixed-advance `$WillowBody` and `$WillowCompact` fonts,
+        // real `createTextField` fields on `Module1..6.inner` (with `Module2` scaled to `140%`
+        // `_xscale` to mirror `TurnIn` `EditText 148`), plus `inner._visible` initially `false`.
+        const OP_END: u8 = 0x00;
+        const OP_POP: u8 = 0x17;
+        const OP_GET_VAR: u8 = 0x1C;
+        const OP_RETURN: u8 = 0x3E;
+        const OP_INIT_OBJECT: u8 = 0x43;
+        const OP_GET_MEMBER: u8 = 0x4E;
+        const OP_SET_MEMBER: u8 = 0x4F;
+        const OP_CALL_METHOD: u8 = 0x52;
+        const OP_PUSH: u8 = 0x96;
+        const OP_DEFINE_FUNCTION: u8 = 0x9B;
+
+        fn push_str(out: &mut Vec<u8>, s: &str) {
+            out.push(OP_PUSH);
+            let len = (1 + s.len() + 1) as u16;
+            out.extend_from_slice(&len.to_le_bytes());
+            out.push(0);
+            out.extend_from_slice(s.as_bytes());
+            out.push(0);
+        }
+        fn push_i32(out: &mut Vec<u8>, n: i32) {
+            out.push(OP_PUSH);
+            out.extend_from_slice(&5u16.to_le_bytes());
+            out.push(7);
+            out.extend_from_slice(&n.to_le_bytes());
+        }
+        fn push_bool(out: &mut Vec<u8>, b: bool) {
+            out.push(OP_PUSH);
+            out.extend_from_slice(&2u16.to_le_bytes());
+            out.push(5);
+            out.push(u8::from(b));
+        }
+        fn emit_path_get(out: &mut Vec<u8>, path: &[&str]) {
+            push_str(out, path[0]);
+            out.push(OP_GET_VAR);
+            for seg in &path[1..] {
+                push_str(out, seg);
+                out.push(OP_GET_MEMBER);
+            }
+        }
+        fn emit_create_clip(out: &mut Vec<u8>, parent: &[&str], name: &str, depth: i32) {
+            push_i32(out, depth);
+            push_str(out, name);
+            push_i32(out, 2);
+            emit_path_get(out, parent);
+            push_str(out, "createEmptyMovieClip");
+            out.push(OP_CALL_METHOD);
+            out.push(OP_POP);
+        }
+        fn emit_attach_frame_recorder(out: &mut Vec<u8>, target: &[&str]) {
+            let mut body = Vec::new();
+            push_str(&mut body, "this");
+            body.push(OP_GET_VAR);
+            push_str(&mut body, "stopFrame");
+            push_str(&mut body, "f");
+            body.push(OP_GET_VAR);
+            body.push(OP_SET_MEMBER);
+            body.push(OP_RETURN);
+
+            emit_path_get(out, target);
+            push_str(out, "gotoAndStop");
+            let mut hdr = Vec::new();
+            hdr.push(0);
+            hdr.extend_from_slice(&1u16.to_le_bytes());
+            hdr.extend_from_slice(b"f\0");
+            hdr.extend_from_slice(&(body.len() as u16).to_le_bytes());
+            out.push(OP_DEFINE_FUNCTION);
+            out.extend_from_slice(&(hdr.len() as u16).to_le_bytes());
+            out.extend_from_slice(&hdr);
+            out.extend_from_slice(&body);
+            out.push(OP_SET_MEMBER);
+        }
+
+        let mut a = Vec::new();
+        emit_create_clip(&mut a, &["_root"], "p1", 1);
+        emit_create_clip(&mut a, &["_root", "p1"], "MissionNotifications", 1);
+
+        for k in 1..=TRACKER_MODULE_COUNT {
+            let m = format!("Module{k}");
+            emit_create_clip(&mut a, &["_root", "p1", "MissionNotifications"], &m, k as i32);
+            emit_attach_frame_recorder(&mut a, &["_root", "p1", "MissionNotifications", &m]);
+            emit_create_clip(&mut a, &["_root", "p1", "MissionNotifications", &m], "inner", 1);
+            emit_attach_frame_recorder(
+                &mut a,
+                &["_root", "p1", "MissionNotifications", &m, "inner"],
+            );
+
+            // Start with `inner._visible = false` (matching Sprite 159 Frame 1 `"Off"`).
+            emit_path_get(&mut a, &["_root", "p1", "MissionNotifications", &m, "inner"]);
+            push_str(&mut a, "_visible");
+            push_bool(&mut a, false);
+            a.push(OP_SET_MEMBER);
+
+            // Create real embedded TextField `text` at x=80, w=208 (right edge=288).
+            push_i32(&mut a, 32);
+            push_i32(&mut a, 208);
+            push_i32(&mut a, 2);
+            push_i32(&mut a, 80);
+            push_i32(&mut a, 4);
+            push_str(&mut a, "text");
+            push_i32(&mut a, 6);
+            emit_path_get(&mut a, &["_root", "p1", "MissionNotifications", &m, "inner"]);
+            push_str(&mut a, "createTextField");
+            a.push(OP_CALL_METHOD);
+            a.push(OP_POP);
+
+            emit_path_get(&mut a, &["_root", "p1", "MissionNotifications", &m, "inner", "text"]);
+            push_str(&mut a, "embedFonts");
+            push_bool(&mut a, true);
+            a.push(OP_SET_MEMBER);
+
+            emit_path_get(&mut a, &["_root", "p1", "MissionNotifications", &m, "inner"]);
+            push_str(&mut a, "textbkgd");
+            push_i32(&mut a, 0);
+            a.push(OP_INIT_OBJECT);
+            a.push(OP_SET_MEMBER);
+            emit_path_get(&mut a, &["_root", "p1", "MissionNotifications", &m, "inner", "textbkgd"]);
+            push_str(&mut a, "_width");
+            push_i32(&mut a, 100);
+            a.push(OP_SET_MEMBER);
+        }
+        a.push(OP_END);
+
+        let make_synth_font = |id: u16, name: &'static str| -> swf::Font<'static> {
+            let glyphs: Vec<swf::Glyph> = (32u16..=126)
+                .map(|code| swf::Glyph {
+                    shape_records: Vec::new(),
+                    code,
+                    advance: 11_000,
+                    bounds: Some(Rectangle {
+                        x_min: Twips::ZERO,
+                        x_max: Twips::new(9_500),
+                        y_min: Twips::new(-14_000),
+                        y_max: Twips::new(2_000),
+                    }),
+                })
+                .collect();
+            swf::Font {
+                version: 3,
+                id,
+                name: swf::SwfStr::from_utf8_str(name),
+                language: swf::Language::Latin,
+                layout: Some(swf::FontLayout {
+                    ascent: 16_384,
+                    descent: 4_096,
+                    leading: 2_048,
+                    kerning: Vec::new(),
+                }),
+                glyphs,
+                flags: swf::FontFlag::HAS_LAYOUT | swf::FontFlag::HAS_WIDE_CODES,
+            }
+        };
+
+        let header = Header {
+            compression: Compression::None,
+            version: 9,
+            stage_size: Rectangle {
+                x_min: Twips::ZERO,
+                x_max: Twips::from_pixels(1280.0),
+                y_min: Twips::ZERO,
+                y_max: Twips::from_pixels(720.0),
+            },
+            frame_rate: Fixed8::from_f32(30.0),
+            num_frames: 1,
+        };
+        let tags = vec![
+            Tag::FileAttributes(FileAttributes::empty()),
+            Tag::DefineFont2(Box::new(make_synth_font(1, "$WillowBody"))),
+            Tag::DefineFont2(Box::new(make_synth_font(2, "$WillowCompact"))),
+            Tag::ExportAssets(vec![
+                swf::ExportedAsset {
+                    id: 1,
+                    name: swf::SwfStr::from_utf8_str("$WillowBody"),
+                },
+                swf::ExportedAsset {
+                    id: 2,
+                    name: swf::SwfStr::from_utf8_str("$WillowCompact"),
+                },
+            ]),
+            Tag::DoAction(&a),
+            Tag::ShowFrame,
+        ];
+        let mut swf_bytes = Vec::new();
+        swf::write_swf(&header, &tags, &mut swf_bytes).expect("synthetic mission style SWF");
+
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new("UI_HUD/HUD.swf", swf_bytes))
+            .unwrap();
+        let mut driver = Bl2HudDriver::new(handle);
+        driver.set_apply_3d_turn(false);
+
+        let read_num = |p: &mut RuffleMoviePlayer, path: &str| -> f64 {
+            match p.get_variable(handle, path).unwrap() {
+                AsValue::Number(n) => n,
+                other => panic!("expected Number at {path}, got {other:?}"),
+            }
+        };
+
+        // 1. Check `MissionName`, `NotComplete`, `Complete`, and `Optional` labels with HTML
+        //    escaping, synchronous `inner._visible = true`, and exact Sprite 158 styling.
+        let mut state = Bl2HudState::default();
+        state.mission_tracker = Some(MissionTrackerState::new(
+            "OP <ALPHA> & \"ZERO\"",
+            vec![
+                MissionTrackerLine::new("Open <hatch> & secure", false, false),
+                MissionTrackerLine::new("Locate beacon <1>", true, false),
+                MissionTrackerLine::new("Scan optional node & log", false, true),
+            ],
+        ));
+        assert!(driver.tick(&mut player, &state, 1.0 / 30.0).unwrap());
+
+        let expected_rows = [
+            (
+                "Module1",
+                "MissionName",
+                "$WillowBody",
+                "16",
+                "#8BE3F0",
+                "OP &lt;ALPHA&gt; &amp; &quot;ZERO&quot;",
+            ),
+            (
+                "Module2",
+                "NotComplete",
+                "$WillowBody",
+                "16",
+                "#DFFBFF",
+                "Open &lt;hatch&gt; &amp; secure",
+            ),
+            (
+                "Module3",
+                "Complete",
+                "$WillowBody",
+                "16",
+                "#DFFBFF",
+                "Locate beacon &lt;1&gt;",
+            ),
+            (
+                "Module4",
+                "Optional",
+                "$WillowBody",
+                "16",
+                "#B0F5FF",
+                "Scan optional node &amp; log",
+            ),
+        ];
+        for (module, expected_frame, font, size, color, escaped_body) in expected_rows {
+            let inner = format!("p1.MissionNotifications.{module}.inner");
+            assert_eq!(
+                player.get_variable(handle, &format!("{inner}._visible")).unwrap(),
+                AsValue::Bool(true),
+                "{module}.inner._visible must be set synchronously to true"
+            );
+            assert_eq!(
+                player.get_variable(handle, &format!("{inner}.stopFrame")).unwrap(),
+                AsValue::String(expected_frame.to_string())
+            );
+            assert_eq!(
+                player.get_variable(handle, &format!("{inner}.text.html")).unwrap(),
+                AsValue::Bool(true)
+            );
+            assert_eq!(
+                player.get_variable(handle, &format!("{inner}.text.autoSize")).unwrap(),
+                AsValue::String("right".to_string())
+            );
+            let html = match player
+                .get_variable(handle, &format!("{inner}.text.htmlText"))
+                .unwrap()
+            {
+                AsValue::String(s) => s,
+                other => panic!("expected htmlText String at {inner}, got {other:?}"),
+            };
+            let expected_font_upper = font.to_ascii_uppercase();
+            assert!(
+                html.to_ascii_uppercase().contains(&format!("FACE=\"{expected_font_upper}\""))
+                    && html.contains(&format!("SIZE=\"{size}\""))
+                    && html.to_ascii_uppercase().contains(&format!("COLOR=\"{color}\""))
+                    && html.to_ascii_uppercase().contains("ALIGN=\"RIGHT\"")
+                    && html.contains(escaped_body),
+                "{module} ({expected_frame}) htmlText mismatch: {html:?}"
+            );
+        }
+
+        // 2. Check `TurnIn` at `_xscale = 140%` (mirroring `EditText 148` in `Sprite 158`):
+        //    right edge must stay anchored, `_width` must hold `(textWidth + 4) * 1.4` without
+        //    clipping, `$WillowCompact` 21 px `#00FF00` must be applied, and a simulated
+        //    `Sprite 158` `DoAction` collapse of `textbkgd._width` must be restored on next tick.
+        player
+            .set_variable(
+                handle,
+                "p1.MissionNotifications.Module2.inner.text._xscale",
+                AsValue::Number(140.0),
+            )
+            .unwrap();
+        let right_before = read_num(&mut player, "p1.MissionNotifications.Module2.inner.text._x")
+            + read_num(
+                &mut player,
+                "p1.MissionNotifications.Module2.inner.text._width",
+            );
+
+        let mut turn_in_tracker = MissionTrackerState::new("OP <ALPHA> & \"ZERO\"", Vec::new());
+        turn_in_tracker.turn_in = true;
+        turn_in_tracker.turn_in_label = Some("TURN IN & COLLECT!".to_string());
+        state.mission_tracker = Some(turn_in_tracker);
+        assert!(driver.tick(&mut player, &state, 1.0 / 30.0).unwrap());
+
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.MissionNotifications.Module2.inner._visible")
+                .unwrap(),
+            AsValue::Bool(true)
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.MissionNotifications.Module2.inner.stopFrame")
+                .unwrap(),
+            AsValue::String("TurnIn".to_string())
+        );
+        let turn_in_html = match player
+            .get_variable(handle, "p1.MissionNotifications.Module2.inner.text.htmlText")
+            .unwrap()
+        {
+            AsValue::String(s) => s,
+            other => panic!("expected TurnIn htmlText String, got {other:?}"),
+        };
+        assert!(
+            turn_in_html
+                .to_ascii_uppercase()
+                .contains("FACE=\"$WILLOWCOMPACT\"")
+                && turn_in_html.contains("SIZE=\"21\"")
+                && turn_in_html.to_ascii_uppercase().contains("COLOR=\"#00FF00\"")
+                && turn_in_html.to_ascii_uppercase().contains("ALIGN=\"RIGHT\"")
+                && turn_in_html.contains("TURN IN &amp; COLLECT!"),
+            "TurnIn htmlText mismatch: {turn_in_html:?}"
+        );
+        let turn_tw = read_num(
+            &mut player,
+            "p1.MissionNotifications.Module2.inner.text.textWidth",
+        );
+        let turn_w = read_num(
+            &mut player,
+            "p1.MissionNotifications.Module2.inner.text._width",
+        );
+        let turn_x = read_num(
+            &mut player,
+            "p1.MissionNotifications.Module2.inner.text._x",
+        );
+        let turn_bg = read_num(
+            &mut player,
+            "p1.MissionNotifications.Module2.inner.textbkgd._width",
+        );
+        assert!(
+            turn_tw > 50.0 && turn_w >= (turn_tw + 2.0) * 1.4,
+            "scaled 140% TurnIn _width={turn_w} must hold (textWidth={turn_tw} + 2) * 1.4"
+        );
+        assert!(
+            ((turn_x + turn_w) - right_before).abs() <= 1.5,
+            "scaled 140% TurnIn must preserve right anchor {right_before} (got x={turn_x}, w={turn_w}, right={})",
+            turn_x + turn_w
+        );
+        assert!(
+            (turn_bg - (turn_tw * 1.4 + 75.0)).abs() <= 1.0,
+            "scaled 140% TurnIn textbkgd._width must cover textWidth * 1.4 + 75 (got {turn_bg}, expected {})",
+            turn_tw * 1.4 + 75.0
+        );
+
+        // Simulate `Sprite 158`'s queued `DoAction` (`textbkgd._width = text.textWidth + 75`)
+        // collapsing the background behind the 140%-scaled `TurnIn` text before the next tick.
+        player
+            .set_variable(
+                handle,
+                "p1.MissionNotifications.Module2.inner.textbkgd._width",
+                AsValue::Number(turn_tw + 75.0),
+            )
+            .unwrap();
+        assert!(driver.tick(&mut player, &state, 1.0 / 30.0).unwrap());
+        let restored_bg = read_num(
+            &mut player,
+            "p1.MissionNotifications.Module2.inner.textbkgd._width",
+        );
+        assert!(
+            (restored_bg - (turn_tw * 1.4 + 75.0)).abs() <= 1.0,
+            "post-advance reconcile must restore collapsed TurnIn textbkgd._width (got {restored_bg}, expected {})",
+            turn_tw * 1.4 + 75.0
+        );
     }
 
     #[test]

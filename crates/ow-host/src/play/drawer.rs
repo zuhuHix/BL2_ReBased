@@ -279,6 +279,10 @@ pub(super) struct DayNightRuntime {
 pub struct PlayDrawer {
     pub(super) plan: Option<DrawPlan>,
     pub(super) lighting: Lighting,
+    /// Baseline `RimShader_Color` captured from initial lighting / level post-process so
+    /// [`Self::sync_camera_post_process`] restores it cleanly when exiting a bounded
+    /// `PostProcessVolume` back to global `WorldInfo` (lane W4-ECHO-TRACKER-OVERLAP; **UNVERIFIED**).
+    pub(super) base_rim_color: Option<[f32; 3]>,
     /// Optional live Pandora Day/Night Matinee progression state (presentation-only; **UNVERIFIED**).
     pub(super) day_night: Option<DayNightRuntime>,
     pub(super) post_process: Option<PostProcessSettings>,
@@ -378,6 +382,9 @@ pub struct PlayDrawer {
     pub(super) pending_loadout_sync: Option<Vec<LoadoutSlot>>,
     /// Latest requested active weapon slot index (applied again after `sync_slots` expands the slot vector).
     pub(super) pending_active_slot: Option<usize>,
+    /// Pre-assembled 3D weapon visuals (e.g. Chapter 1 starter pistol on unarmed `Glacial_P` start) swapped
+    /// in on `loadout_slots_sync` in 0 ms without synchronous UPK/texture decode (lane W5-INT; **UNVERIFIED**).
+    pub(super) prewarmed_weapon_slots: Vec<crate::viewmodel::WeaponVisualSlot>,
     /// Active interactive vendor shop overlay view, if open (lane I2).
     pub(super) vendor_ui: Option<VendorOverlayView>,
     /// Active interactive ECHO inventory & backpack overlay view, if open (zero-clone `Arc`; lanes INV3/P5).
@@ -483,10 +490,20 @@ pub struct PlayDrawer {
     pub(super) loot_container_meshes_handle: Option<crate::loot_meshes::LootContainerMeshLoadHandle>,
     /// Visible skeletal loot-container transforms copied from `Snapshot::loot_container_updates`.
     pub(super) pending_loot_container_updates: Vec<crate::interact::LootContainerTransformUpdate>,
+    /// GPU 3D dropped & perched world pickup mesh renderer (lane W5-INT / W5-5; **UNVERIFIED**).
+    pub(super) world_pickups: crate::loot_meshes::WorldPickupMeshLayer,
+    /// Visible 3D world pickups copied from `Snapshot::loot_pickups_3d`.
+    pub(super) pending_loot_pickups_3d: Vec<crate::loot::LootPickup3dVisual>,
+    /// Opening Chapter 1 `Glacial_P` fade-from-white overlay opacity (`SeqAct_CameraFade_2`, `5.0 s`).
+    pub(super) opening_fade_from_white_alpha: f32,
     /// Active graphic-novel freeze-frame boss intro splash card from `Snapshot::boss_intro_card`.
     pub(super) boss_intro_card: Option<crate::overlay::BossIntroCardView>,
     /// Native `p1.WorldDiscovery` state from `Snapshot::world_discovery`.
     pub(super) world_discovery: Option<crate::hud_movie::WorldDiscoveryHudState>,
+    /// Per-`sequence_id` elapsed display timer for `world_discovery` so area discovery banners
+    /// auto-expire cleanly after `HUD_WORLD_DISCOVERY_AUTO_EXPIRE_SEC` (~3.5 s) while walking
+    /// around (lane W4-ECHO-TRACKER-OVERLAP; **UNVERIFIED** live).
+    pub(super) world_discovery_timer: Option<(u64, f32)>,
     /// Native `p1.minimapEcho.echo` state from `Snapshot::echo_caller`.
     pub(super) echo_caller: Option<crate::hud_movie::EchoCallerHudState>,
     /// Native `p1.MissionNotifications` state from `Snapshot::mission_fanfare`.
@@ -572,9 +589,11 @@ impl PlayDrawer {
         end_shot: Option<PathBuf>,
         report: Rc<RefCell<PlayDrawReport>>,
     ) -> PlayDrawer {
+        let base_rim_color = lighting.rim_color();
         PlayDrawer {
             plan: Some(plan),
             lighting,
+            base_rim_color,
             day_night: None,
             post_process: None,
             post_process_lut: None,
@@ -629,6 +648,7 @@ impl PlayDrawer {
             last_loadout_revision: 0,
             pending_loadout_sync: None,
             pending_active_slot: None,
+            prewarmed_weapon_slots: Vec::new(),
             vendor_ui: None,
             inventory_ui: None,
             cooked: None,
@@ -684,8 +704,12 @@ impl PlayDrawer {
             loot_container_meshes: crate::loot_meshes::LootContainerMeshLayer::new(),
             loot_container_meshes_handle: None,
             pending_loot_container_updates: Vec::new(),
+            world_pickups: crate::loot_meshes::WorldPickupMeshLayer::new(),
+            pending_loot_pickups_3d: Vec::new(),
+            opening_fade_from_white_alpha: 0.0,
             boss_intro_card: None,
             world_discovery: None,
+            world_discovery_timer: None,
             echo_caller: None,
             mission_fanfare: None,
             hud_bootup: None,
@@ -821,6 +845,7 @@ impl PlayDrawer {
             && let Some(rim) = settings.as_ref().and_then(|pp| pp.rim_shader_color)
         {
             self.lighting = self.lighting.with_rim_color(Some(rim));
+            self.base_rim_color = self.lighting.rim_color();
         }
         self.post_process = settings;
         self.post_process_lut = lut;
@@ -862,17 +887,73 @@ impl PlayDrawer {
         if self.last_camera_post_process.as_ref() == Some(&next_pp) {
             return false;
         }
-        if let Some(rim) = next_pp.rim_shader_color {
-            self.lighting = self.lighting.with_rim_color(Some(rim));
+        let prev_rim = self.lighting.rim_color();
+        let target_rim = next_pp.rim_shader_color.or(self.base_rim_color);
+        let next_lighting = self.lighting.with_rim_color(target_rim);
+        let rim_changed = next_lighting.rim_color() != prev_rim;
+        if rim_changed {
+            self.lighting = next_lighting;
         }
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.post_process_mut().config_mut().settings = next_pp.clone();
-            if next_pp.rim_shader_color.is_some() {
+            if rim_changed {
                 renderer.set_lighting(self.lighting);
             }
         }
         self.last_camera_post_process = Some(next_pp);
         true
+    }
+
+    /// Returns the currently displayable `WorldDiscoveryHudState` without advancing elapsed time,
+    /// suppressing a banner whose `sequence_id` has already exceeded
+    /// [`crate::hud_movie::HUD_WORLD_DISCOVERY_AUTO_EXPIRE_SEC`] (~3.5 s; **UNVERIFIED** live).
+    pub(super) fn active_world_discovery(&self) -> Option<crate::hud_movie::WorldDiscoveryHudState> {
+        let wd = self.world_discovery.as_ref()?;
+        if wd.sequence_id == 0 || wd.area_name.trim().is_empty() {
+            return None;
+        }
+        if let Some((seq, elapsed)) = self.world_discovery_timer
+            && seq == wd.sequence_id
+            && elapsed >= crate::hud_movie::HUD_WORLD_DISCOVERY_AUTO_EXPIRE_SEC
+        {
+            return None;
+        }
+        Some(wd.clone())
+    }
+
+    /// Advances the per-`sequence_id` display timer for `self.world_discovery` by `dt_sec`
+    /// (clamped to `0.25 s` per frame to guard against initial compile hitches) and returns
+    /// `None` once [`crate::hud_movie::HUD_WORLD_DISCOVERY_AUTO_EXPIRE_SEC`] (~3.5 s) has elapsed
+    /// so discovery banners never stick indefinitely while walking around (**UNVERIFIED** live).
+    pub(super) fn advance_world_discovery_timer(
+        &mut self,
+        dt_sec: f32,
+    ) -> Option<crate::hud_movie::WorldDiscoveryHudState> {
+        let Some(wd) = self.world_discovery.as_ref() else {
+            self.world_discovery_timer = None;
+            return None;
+        };
+        if wd.sequence_id == 0 || wd.area_name.trim().is_empty() {
+            self.world_discovery_timer = None;
+            return None;
+        }
+        let step = if dt_sec.is_finite() && dt_sec > 0.0 {
+            dt_sec.min(0.25)
+        } else {
+            0.0
+        };
+        match self.world_discovery_timer.as_mut() {
+            Some((seq, elapsed)) if *seq == wd.sequence_id => {
+                *elapsed += step;
+                if *elapsed >= crate::hud_movie::HUD_WORLD_DISCOVERY_AUTO_EXPIRE_SEC {
+                    return None;
+                }
+            }
+            _ => {
+                self.world_discovery_timer = Some((wd.sequence_id, 0.0));
+            }
+        }
+        Some(wd.clone())
     }
 
     /// Attaches a decoded cooked Pandora [`crate::daynight::DayNightCycle`] for smooth real-time
@@ -1064,6 +1145,17 @@ impl PlayDrawer {
     /// Shield/Grenade/ClassMod/Relic thumbnails and `[F]` Inspect avoid opening a second `DefStore` (lane T1-WIRE).
     pub fn with_gear_builder(mut self, builder: GearSlotBuilder) -> PlayDrawer {
         self.gear_builder = Some(builder);
+        self
+    }
+
+    /// Registers a pre-assembled 3D [`crate::viewmodel::WeaponVisualSlot`] (e.g. Chapter 1 starter
+    /// pistol pre-built during unarmed `Glacial_P` startup) so `loadout_slots_sync` swaps it in
+    /// without synchronous UPK/texture decode (lane W5-INT; **UNVERIFIED**).
+    pub fn with_prewarmed_weapon_slot(
+        mut self,
+        slot: crate::viewmodel::WeaponVisualSlot,
+    ) -> PlayDrawer {
+        self.prewarmed_weapon_slots.push(slot);
         self
     }
 
@@ -1644,6 +1736,7 @@ impl PlayDrawer {
             .ok_or("the view's matrices are not finite")?;
         let _ = self.sync_frame_dynamic_lights(queue, view.eye);
         let _ = self.sync_camera_post_process(view.eye);
+        let active_world_discovery = self.active_world_discovery();
         let renderer = self.renderer.as_mut().ok_or("the scene is not attached")?;
         if !self.pending_door_updates.is_empty() {
             for u in self.pending_door_updates.drain(..) {
@@ -1660,10 +1753,25 @@ impl PlayDrawer {
             if self.weapons.is_none() && !updated_slots.is_empty() {
                 self.weapons = Some(LoadoutVisuals::new(Vec::new()));
             }
-            if let (Some(weapons), Some(builder)) =
-                (&mut self.weapons, &mut self.weapon_builder)
+            if let Some(weapons) = &mut self.weapons
+                && (self.weapon_builder.is_some() || !self.prewarmed_weapon_slots.is_empty())
             {
-                weapons.sync_slots(&updated_slots, device, queue, scene_fmt, &mut **builder);
+                let prewarmed = &mut self.prewarmed_weapon_slots;
+                let builder = &mut self.weapon_builder;
+                weapons.sync_slots(&updated_slots, device, queue, scene_fmt, &mut |idx, slot| {
+                    let wanted = crate::viewmodel::WeaponVisualKey::from_slot(slot);
+                    if let Some(pos) = prewarmed
+                        .iter()
+                        .position(|v| v.key.as_ref() == Some(&wanted))
+                    {
+                        return Ok(prewarmed.remove(pos));
+                    }
+                    if let Some(b) = builder.as_mut() {
+                        b(idx, slot)
+                    } else {
+                        Err("no dynamic weapon builder configured".to_string())
+                    }
+                });
                 if weapons.slot_count() == 0 {
                     if let Some(arms) = &mut self.arms {
                         arms.set_unarmed(true);
@@ -1752,7 +1860,7 @@ impl PlayDrawer {
                 let boss_card_active = self.boss_intro_card.is_some();
                 st.hud_booted = self.hud_booted;
                 st.boss_intro_card = self.boss_intro_card.clone();
-                st.world_discovery = (!boss_card_active).then(|| self.world_discovery.clone()).flatten();
+                st.world_discovery = (!boss_card_active).then(|| active_world_discovery.clone()).flatten();
                 st.echo_caller = (!boss_card_active).then(|| self.echo_caller.clone()).flatten();
                 st.mission_fanfare = (!boss_card_active).then(|| self.mission_fanfare.clone()).flatten();
                 st.hud_bootup = (!boss_card_active).then_some(self.hud_bootup).flatten();
@@ -1817,6 +1925,9 @@ impl PlayDrawer {
         let pending_story_actors = &self.pending_story_actors;
         let loot_container_meshes = &mut self.loot_container_meshes;
         let pending_loot_container_updates = &self.pending_loot_container_updates;
+        let world_pickups = &mut self.world_pickups;
+        let pending_loot_pickups_3d = &self.pending_loot_pickups_3d;
+        let opening_fade_from_white_alpha = self.opening_fade_from_white_alpha;
         let bsp_renderer = &mut self.bsp_renderer;
         let active_respawn_notice = self.active_respawn_notice.as_ref();
         let in_respawn_cinematic = self.down_phase == DownPhase::Respawning
@@ -1878,8 +1989,12 @@ impl PlayDrawer {
                     || menu_podium_avatar.is_some()
                     || !pending_story_actors.is_empty()
                     || !pending_loot_container_updates.is_empty()
+                    || !pending_loot_pickups_3d.is_empty()
                     || bsp_renderer.is_some() =>
             {
+                let prewarmed_startup = inventory_thumbs
+                    .as_ref()
+                    .and_then(|t| t.prewarmed_startup_package().cloned());
                 crate::anim::arms::capture_with(device, queue, format, size, &mut |encoder, target| {
                     draw_world(
                         device,
@@ -1908,6 +2023,11 @@ impl PlayDrawer {
                         pending_story_actors,
                         loot_container_meshes,
                         pending_loot_container_updates,
+                        world_pickups,
+                        pending_loot_pickups_3d,
+                        gear_builder.as_mut(),
+                        weapon_builder.as_mut(),
+                        prewarmed_startup.as_deref(),
                         rerez_visual,
                         menu_podium_avatar,
                         active_podium_class,
@@ -2131,7 +2251,7 @@ impl PlayDrawer {
         };
         // The capture draws the scene (with pawns, VFX, arms, 3D weapon, and Ruffle UI): paint fallback overlays
         // only where the corresponding native Scaleform movie is not active.
-        let rects = if let Some(fe_state) = self.front_end_menu.as_ref() {
+        let mut rects = if let Some(fe_state) = self.front_end_menu.as_ref() {
             if bl2_front_end_ready {
                 Vec::new()
             } else {
@@ -2281,6 +2401,7 @@ impl PlayDrawer {
             }
             r
         };
+        append_opening_fade_from_white_rect(&mut rects, size, opening_fade_from_white_alpha);
         if !rects.is_empty() {
             crate::overlay::paint(&mut rgba, size.0, size.1, &rects);
         }
@@ -2670,19 +2791,23 @@ fn encode_viewmodel_pass<'a>(
         let locked_arms_feel = if pose.is_neutral() {
             feel_offset
         } else {
-            let (dpos, drot) = crate::viewmodel::ads_rig_camera_offset(weapon_family, pose);
-            let ads_damp = (1.0 - 0.8 * pose.ads_blend).clamp(0.2, 1.0);
+            let (dpos, drot) = crate::viewmodel::ads_rig_camera_offset_for_arms(
+                weapon_family,
+                pose,
+                arms.native_sight_idle_weapon_delta(),
+                None,
+            );
             let clean = |v: f32| if v.is_finite() { v } else { 0.0 };
             (
                 [
-                    clean(feel_offset.0[0]) * ads_damp + dpos[0],
-                    clean(feel_offset.0[1]) * ads_damp + dpos[1],
-                    clean(feel_offset.0[2]) * ads_damp + dpos[2],
+                    clean(feel_offset.0[0]) + dpos[0],
+                    clean(feel_offset.0[1]) + dpos[1],
+                    clean(feel_offset.0[2]) + dpos[2],
                 ],
                 [
-                    clean(feel_offset.1[0]) * ads_damp + drot[0],
-                    clean(feel_offset.1[1]) * ads_damp + drot[1],
-                    clean(feel_offset.1[2]) * ads_damp + drot[2],
+                    clean(feel_offset.1[0]) + drot[0],
+                    clean(feel_offset.1[1]) + drot[1],
+                    clean(feel_offset.1[2]) + drot[2],
                 ],
             )
         };
@@ -2763,6 +2888,11 @@ pub(super) fn draw_world(
     story_actor_instances: &[crate::story_actors::StoryActorDrawInstance],
     loot_container_meshes: &mut crate::loot_meshes::LootContainerMeshLayer,
     loot_container_updates: &[crate::interact::LootContainerTransformUpdate],
+    world_pickups: &mut crate::loot_meshes::WorldPickupMeshLayer,
+    loot_pickups_3d: &[crate::loot::LootPickup3dVisual],
+    gear_builder: Option<&mut GearSlotBuilder>,
+    weapon_builder: Option<&mut WeaponSlotBuilder>,
+    prewarmed_startup: Option<&ow_package::package::Package>,
     rerez_visual: Option<RerezMayaVisual>,
     menu_podium_avatar: Option<([f32; 3], Rotator)>,
     active_podium_class: VaultHunterClass,
@@ -2800,6 +2930,20 @@ pub(super) fn draw_world(
         view.eye,
         lighting,
         loot_container_updates,
+    );
+    world_pickups.prepare(
+        device,
+        queue,
+        encoder,
+        scene_fmt,
+        story_actors.shared_pipelines(),
+        vp,
+        view.eye,
+        lighting,
+        loot_pickups_3d,
+        gear_builder,
+        weapon_builder,
+        prewarmed_startup,
     );
     let mut draw_vfx = false;
     if let Some(vfx) = vfx_renderer.as_mut() {
@@ -2849,19 +2993,22 @@ pub(super) fn draw_world(
     let draw_podium = podium_maya.ready_to_draw;
     let draw_story_actors = story_actors.has_ready_draws();
     let draw_loot_containers = loot_container_meshes.has_ready_draws();
+    let draw_world_pickups = world_pickups.has_ready_draws();
     let has_world_extras = draw_bsp
         || pawns.is_some()
         || draw_vfx
         || draw_rerez
         || draw_podium
         || draw_story_actors
-        || draw_loot_containers;
+        || draw_loot_containers
+        || draw_world_pickups;
     let bsp_ref = bsp_renderer.as_ref();
     let vfx_ref = vfx_renderer.as_ref();
     let rerez_ref: &RerezMayaRenderer = rerez_maya;
     let podium_ref: &RerezMayaRenderer = podium_maya;
     let story_actors_ref: &crate::story_actors::StoryActorLayer = story_actors;
     let loot_containers_ref: &crate::loot_meshes::LootContainerMeshLayer = loot_container_meshes;
+    let world_pickups_ref: &crate::loot_meshes::WorldPickupMeshLayer = world_pickups;
     let mut vm_err: Option<String> = None;
     // `hdr_target` is allocated at the post-process scaled resolution (e.g. `0.75x` on integrated GPUs
     // or `OW_RENDER_SCALE < 1.0`), so `encode_viewmodel_pass` MUST draw arms/weapons and allocate
@@ -2925,6 +3072,9 @@ pub(super) fn draw_world(
             }
             if draw_loot_containers {
                 loot_containers_ref.draw(pass);
+            }
+            if draw_world_pickups {
+                world_pickups_ref.draw(pass);
             }
             if draw_vfx && let Some(vfx) = vfx_ref {
                 vfx.draw(pass);
@@ -3009,46 +3159,93 @@ fn view_from_director_camera(
     ))
 }
 
-/// Resolves opening wake-up camera `(eye_dz_uu, pitch_deg)` by preferring the cooked `Camera` bone
-/// displacement from [`crate::anim::arms::ArmsLayer::active_intro_camera_delta`] when finite and
-/// non-trivial, weighted by the `wake_camera_offset` ease-out envelope and falling back gracefully
-/// to [`crate::early_campaign::wake_camera_offset`] whenever the raw `Camera` bone is absent,
-/// near-zero, non-finite, or pitched outside the Claptrap-framing cone (raw `ClaptrapIntro` pitches
-/// `-24°..-36°` downward without `Behavior_AdjustCameraAnimByEyeHeight`; **UNVERIFIED** host blend).
+/// Appends a full-screen white fade-in quad (`SeqAct_CameraFade_2`, `5.0 s`) when
+/// `alpha > 0.001` (lane W5-INT / W5-4; **UNVERIFIED**).
+fn append_opening_fade_from_white_rect(
+    rects: &mut Vec<crate::overlay::Rect>,
+    size: (u32, u32),
+    alpha: f32,
+) {
+    if !(alpha.is_finite() && alpha > 0.001) || size.0 == 0 || size.1 == 0 {
+        return;
+    }
+    let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+    if a == 0 {
+        return;
+    }
+    rects.push(crate::overlay::Rect {
+        x0: 0.0,
+        y0: 0.0,
+        x1: size.0 as f32,
+        y1: size.1 as f32,
+        srgb: [255, 255, 255, a],
+    });
+}
+
+/// Resolves opening wake-up camera full 6-DOF `(world_pos_offset_uu, rot_offset)` from the cooked
+/// `Camera` bone displacement (`ArmsLayer::active_intro_camera_delta_6dof`) across the full
+/// `30.0667 s` `Act1SnowWake` duration with smooth `1.0 s` (`UNARMED_INTRO_BLEND_OUT_SECS`) tail
+/// blend-out, yaw rotation of `[dX, dY, dZ]`, and eye-height scaling (`eye_height / 64.0`).
+///
+/// Falls back to [`crate::early_campaign::wake_camera_offset`] ONLY when no native arms intro clip
+/// delta is available (headless / synthetic tests; lane W5-INT / W5-2 / W5-4; **UNVERIFIED**).
 fn resolve_wake_camera_offset(
     elapsed: f32,
-    intro_delta: Option<([f32; 3], Rotator)>,
-) -> (f32, f32) {
-    let (fallback_dz, fallback_pitch) = crate::early_campaign::wake_camera_offset(elapsed);
-    let wake_weight = if fallback_dz.is_finite() && fallback_dz < -1e-4 {
-        (fallback_dz / -120.0).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    if wake_weight <= 0.0 {
-        return (0.0, 0.0);
+    clip_duration_secs: Option<f32>,
+    intro_delta_6dof: Option<([f32; 3], Rotator)>,
+    base_yaw: i32,
+    eye_height_uu: f32,
+) -> ([f32; 3], Rotator) {
+    if !elapsed.is_finite() || elapsed < 0.0 {
+        return ([0.0; 3], Rotator::new(0, 0, 0));
     }
-    let Some((dpos, drot)) = intro_delta else {
-        return (fallback_dz, fallback_pitch);
-    };
-    if !dpos.iter().all(|c| c.is_finite()) {
-        return (fallback_dz, fallback_pitch);
-    }
-    let dz = if dpos[2].abs() > 1.0 && (-160.0..=20.0).contains(&dpos[2]) {
-        dpos[2] * wake_weight
-    } else {
-        fallback_dz
-    };
-    let cooked_pitch_deg = f64::from(drot.pitch) / ow_core::units::ROTATOR_UNITS_PER_DEGREE;
-    let pitch = if cooked_pitch_deg.is_finite()
-        && cooked_pitch_deg.abs() > 0.25
-        && (-4.0..=15.0).contains(&cooked_pitch_deg)
+    if let Some((dpos, drot)) = intro_delta_6dof
+        && dpos.iter().all(|c| c.is_finite())
+        && (dpos[0].abs() > 1e-2
+            || dpos[1].abs() > 1e-2
+            || dpos[2].abs() > 1e-2
+            || drot.pitch != 0
+            || drot.yaw != 0
+            || drot.roll != 0)
     {
-        (cooked_pitch_deg as f32) * wake_weight
-    } else {
-        fallback_pitch
-    };
-    (dz, pitch)
+        let dur = clip_duration_secs
+            .filter(|d| d.is_finite() && *d > 0.0)
+            .unwrap_or(crate::early_campaign::OPENING_ACT1_DURATION_SEC);
+        if elapsed >= dur {
+            return ([0.0; 3], Rotator::new(0, 0, 0));
+        }
+        let blend_out = (crate::anim::arms::UNARMED_INTRO_BLEND_OUT_SECS as f32)
+            .min(dur)
+            .max(1e-4);
+        let tail_weight = if elapsed > dur - blend_out {
+            f64::from(((dur - elapsed) / blend_out).clamp(0.0, 1.0))
+        } else {
+            1.0
+        };
+        let eye_scale = if eye_height_uu.is_finite() && eye_height_uu > 0.0 {
+            f64::from((eye_height_uu / 64.0).clamp(0.5, 1.5))
+        } else {
+            1.0
+        };
+        let [yaw_fwd, yaw_right, _] = rotator_axes(Rotator::new(0, base_yaw, 0));
+        let scale = eye_scale * tail_weight;
+        let world_offset = [
+            ((yaw_fwd[0] * f64::from(dpos[0]) + yaw_right[0] * f64::from(dpos[1])) * scale) as f32,
+            ((yaw_fwd[1] * f64::from(dpos[0]) + yaw_right[1] * f64::from(dpos[1])) * scale) as f32,
+            (f64::from(dpos[2]) * scale) as f32,
+        ];
+        if world_offset.iter().all(|c| c.is_finite()) {
+            let rot_offset = Rotator::new(
+                trunc_i32_f64(f64::from(drot.pitch) * tail_weight),
+                trunc_i32_f64(f64::from(drot.yaw) * tail_weight),
+                trunc_i32_f64(f64::from(drot.roll) * tail_weight),
+            );
+            return (world_offset, rot_offset);
+        }
+    }
+    let (fb_dz, fb_pitch) = crate::early_campaign::wake_camera_offset(elapsed);
+    let pitch_units = trunc_i32_f64(f64::from(fb_pitch) * ow_core::units::ROTATOR_UNITS_PER_DEGREE);
+    ([0.0, 0.0, fb_dz], Rotator::new(pitch_units, 0, 0))
 }
 
 /// Fit an estimated reared silhouette between the fully extended letterbox bars, using the same
@@ -3153,6 +3350,9 @@ impl Drawer for PlayDrawer {
             && let Some(rim) = pp.rim_shader_color
         {
             self.lighting = self.lighting.with_rim_color(Some(rim));
+            if self.base_rim_color.is_none() {
+                self.base_rim_color = self.lighting.rim_color();
+            }
         }
         renderer.set_post_process(device, queue, pp, post_process_lut.as_ref());
         drop(post_process_lut);
@@ -3429,11 +3629,15 @@ impl Drawer for PlayDrawer {
         {
             weapons.set_active(slot_idx);
         }
-        // Sync arms stance before querying `active_intro_camera_delta()` so the cooked unarmed
-        // wake-up clip (`ClaptrapIntro`) is already active on snapshot 1.
+        // Sync arms stance, manufacturer, ADS/walk blends, reload duration, and intro clock BEFORE
+        // querying `active_intro_camera_delta_6dof()` so there is zero 1-frame camera-vs-arms lag.
         if let Some(arms) = &mut self.arms {
             arms.set_feel_offset(self.feel_offset);
             arms.set_sprinting(snapshot.player_sprinting);
+            arms.set_weapon_manufacturer(snapshot.active_weapon_manufacturer.as_deref());
+            arms.set_ads_blend(snapshot.active_ads_blend);
+            arms.set_walk_blend(snapshot.active_walk_blend);
+            arms.set_reload_duration_secs(snapshot.active_reload_duration_secs);
             if let Some(slot_idx) = snapshot.active_weapon_slot {
                 arms.set_unarmed(false);
                 if let Some(sync_slot) = snapshot
@@ -3447,13 +3651,17 @@ impl Drawer for PlayDrawer {
                 {
                     arms.set_weapon_family(weapons.active_family());
                 }
-            } else if self.weapons.as_ref().is_some_and(|w| w.slot_count() == 0)
+            } else if wake.is_some()
+                || self.weapons.as_ref().is_some_and(|w| w.slot_count() == 0)
                 || snapshot
                     .loadout_slots_sync
                     .as_ref()
                     .is_some_and(Vec::is_empty)
             {
                 arms.set_unarmed(true);
+            }
+            if let Some(elapsed) = wake {
+                arms.sync_unarmed_intro_time(elapsed);
             }
         }
         self.title_card_fov_deg = None;
@@ -3466,14 +3674,26 @@ impl Drawer for PlayDrawer {
                     self.title_card_fov_deg = matinee_fov;
                     view = matinee_view;
                 } else if let Some(elapsed) = wake {
-                    let intro_delta = self
-                        .arms
-                        .as_ref()
-                        .and_then(crate::anim::arms::ArmsLayer::active_intro_camera_delta);
-                    let (dz, pitch) = resolve_wake_camera_offset(elapsed, intro_delta);
-                    view.eye[2] += dz;
-                    let units = f64::from(pitch) * ow_core::units::ROTATOR_UNITS_PER_DEGREE;
-                    view.rotation.pitch = view.rotation.pitch.wrapping_add(trunc_i32_f64(units));
+                    let (intro_delta_6dof, clip_duration) =
+                        self.arms.as_ref().map_or((None, None), |arms| {
+                            (
+                                arms.active_intro_camera_delta_6dof(),
+                                arms.unarmed_intro_duration_secs(),
+                            )
+                        });
+                    let (pos_off, rot_off) = resolve_wake_camera_offset(
+                        elapsed,
+                        clip_duration,
+                        intro_delta_6dof,
+                        view.rotation.yaw,
+                        snapshot.down_camera.eye_height_uu as f32,
+                    );
+                    view.eye[0] += pos_off[0];
+                    view.eye[1] += pos_off[1];
+                    view.eye[2] += pos_off[2];
+                    view.rotation.pitch = view.rotation.pitch.wrapping_add(rot_off.pitch);
+                    view.rotation.yaw = view.rotation.yaw.wrapping_add(rot_off.yaw);
+                    view.rotation.roll = view.rotation.roll.wrapping_add(rot_off.roll);
                 } else if let Some(card) = snapshot.boss_intro_card.as_ref()
                     && let Some(actor) = snapshot
                         .story_actors
@@ -3505,10 +3725,17 @@ impl Drawer for PlayDrawer {
                 self.arms_time = self.arms_time.saturating_add(snapshot.sim_time.saturating_sub(self.vfx_sim_time));
             }
             arms.snapshot(self.view, self.arms_time);
-            if let Some(action) = snapshot.arms_action
-                && let Err(err) = arms.trigger_action(action)
-            {
-                self.report.borrow_mut().arms_action_errors.push(err.to_string());
+            if let Some(action) = snapshot.arms_action {
+                let res = if action == ArmsAction::Reload
+                    && let Some(dur) = snapshot.active_reload_duration_secs
+                {
+                    arms.trigger_reload_with_duration(dur)
+                } else {
+                    arms.trigger_action(action)
+                };
+                if let Err(err) = res {
+                    self.report.borrow_mut().arms_action_errors.push(err.to_string());
+                }
             }
             // Cancel only the opening slot. A melee, sprint or weapon equip
             // started on the handoff frame must survive.
@@ -3889,7 +4116,10 @@ impl Drawer for PlayDrawer {
         self.podium_maya
             .set_active_vault_hunter(snapshot.active_podium_class);
         self.pending_story_actors = snapshot.story_actors.clone();
+        self.story_actors.set_claptrap_blinded(snapshot.claptrap_blinded);
         self.pending_loot_container_updates = snapshot.loot_container_updates.clone();
+        self.pending_loot_pickups_3d = snapshot.loot_pickups_3d.clone();
+        self.opening_fade_from_white_alpha = snapshot.opening_fade_from_white_alpha;
         self.boss_intro_card = snapshot.boss_intro_card.clone();
         self.world_discovery = snapshot.world_discovery.clone();
         self.echo_caller = snapshot.echo_caller.clone();
@@ -4102,10 +4332,25 @@ impl Drawer for PlayDrawer {
             if self.weapons.is_none() && !updated_slots.is_empty() {
                 self.weapons = Some(LoadoutVisuals::new(Vec::new()));
             }
-            if let (Some(weapons), Some(builder)) =
-                (&mut self.weapons, &mut self.weapon_builder)
+            if let Some(weapons) = &mut self.weapons
+                && (self.weapon_builder.is_some() || !self.prewarmed_weapon_slots.is_empty())
             {
-                weapons.sync_slots(&updated_slots, device, queue, scene_fmt, &mut **builder);
+                let prewarmed = &mut self.prewarmed_weapon_slots;
+                let builder = &mut self.weapon_builder;
+                weapons.sync_slots(&updated_slots, device, queue, scene_fmt, &mut |idx, slot| {
+                    let wanted = crate::viewmodel::WeaponVisualKey::from_slot(slot);
+                    if let Some(pos) = prewarmed
+                        .iter()
+                        .position(|v| v.key.as_ref() == Some(&wanted))
+                    {
+                        return Ok(prewarmed.remove(pos));
+                    }
+                    if let Some(b) = builder.as_mut() {
+                        b(idx, slot)
+                    } else {
+                        Err("no dynamic weapon builder configured".to_string())
+                    }
+                });
                 if weapons.slot_count() == 0 {
                     if let Some(arms) = &mut self.arms {
                         arms.set_unarmed(true);
@@ -4220,6 +4465,10 @@ impl Drawer for PlayDrawer {
                 self.loot_container_meshes_handle = None;
             }
         }
+        let prewarmed_startup = self
+            .inventory_thumbs
+            .as_ref()
+            .and_then(|t| t.prewarmed_startup_package().cloned());
         draw_world(
             device,
             queue,
@@ -4247,6 +4496,11 @@ impl Drawer for PlayDrawer {
             &self.pending_story_actors,
             &mut self.loot_container_meshes,
             &self.pending_loot_container_updates,
+            &mut self.world_pickups,
+            &self.pending_loot_pickups_3d,
+            self.gear_builder.as_mut(),
+            self.weapon_builder.as_mut(),
+            prewarmed_startup.as_deref(),
             self.rerez_visual,
             self.menu_podium_avatar,
             self.active_podium_class,
@@ -4347,6 +4601,18 @@ impl Drawer for PlayDrawer {
         let mut bl2_pause_ready = false;
         let mut bl2_fast_travel_ready = false;
         let mut bl2_scope_ready = false;
+        let active_world_discovery = if self.boss_intro_card.is_some()
+            || self.front_end_menu.is_some()
+            || self.pause_menu.is_some()
+            || self.fast_travel_menu.is_some()
+            || self.vendor_ui.is_some()
+            || self.inventory_ui.is_some()
+            || in_respawn_cinematic
+        {
+            self.active_world_discovery()
+        } else {
+            self.advance_world_discovery_timer(dt.as_secs_f32())
+        };
         let perf_ui_start = perf_log.then(Instant::now);
         if let Some(ui) = &mut self.ui {
             if let Some(ref fe_state) = self.front_end_menu {
@@ -4421,7 +4687,9 @@ impl Drawer for PlayDrawer {
                     let boss_card_active = self.boss_intro_card.is_some();
                     st.hud_booted = self.hud_booted;
                     st.boss_intro_card = self.boss_intro_card.clone();
-                    st.world_discovery = (!boss_card_active).then(|| self.world_discovery.clone()).flatten();
+                    st.world_discovery = (!boss_card_active)
+                        .then(|| active_world_discovery.clone())
+                        .flatten();
                     st.echo_caller = (!boss_card_active).then(|| self.echo_caller.clone()).flatten();
                     st.mission_fanfare = (!boss_card_active).then(|| self.mission_fanfare.clone()).flatten();
                     st.hud_bootup = (!boss_card_active).then_some(self.hud_bootup).flatten();
@@ -4542,7 +4810,7 @@ impl Drawer for PlayDrawer {
             self.last_inventory_open = false;
         }
         if let Some(overlay) = &self.overlay {
-            let rects = if let Some(fe_state) = self.front_end_menu.as_ref() {
+            let mut rects = if let Some(fe_state) = self.front_end_menu.as_ref() {
                 if bl2_front_end_ready {
                     Vec::new()
                 } else {
@@ -4704,6 +4972,7 @@ impl Drawer for PlayDrawer {
                 }
                 r
             };
+            append_opening_fade_from_white_rect(&mut rects, size, self.opening_fade_from_white_alpha);
             if !rects.is_empty() {
                 overlay.encode(queue, encoder, target, size, &rects);
             }
@@ -5617,50 +5886,63 @@ mod tests {
         use ow_assets::skeletal::{Bone, BoneTransform, Influence, SkinSection, SkinVertex, SkeletalMesh};
         use ow_core::OrderedMap;
 
-        // 1. Pure helper tests: non-trivial finite Z drives eye height weighted by wake ease-out;
-        //    mild pitch within framing cone applies cleanly; steep downward pitch (-24 deg) falls
-        //    back to wake_camera_offset pitch; non-finite / near-zero / expired inputs stay safe.
+        // 1. Pure 6-DOF helper tests: cooked full 6-DOF delta applies across the full 30.0667 s
+        //    Act1SnowWake clip with yaw rotation, eye_height / 64.0 scaling, full pitch/yaw/roll,
+        //    and smooth 1.0 s blend-out at clip end; fallback wake_camera_offset activates only
+        //    when native arms clip delta is absent or non-finite.
         let (fb_dz, fb_pitch) = crate::early_campaign::wake_camera_offset(1.0);
-        assert_eq!(resolve_wake_camera_offset(1.0, None), (fb_dz, fb_pitch));
+        let fb_pitch_u = trunc_i32_f64(f64::from(fb_pitch) * ow_core::units::ROTATOR_UNITS_PER_DEGREE);
         assert_eq!(
-            resolve_wake_camera_offset(1.0, Some(([f32::NAN, 0.0, -125.0], Rotator::new(0, 0, 0)))),
-            (fb_dz, fb_pitch)
+            resolve_wake_camera_offset(1.0, None, None, 0, 64.0),
+            ([0.0, 0.0, fb_dz], Rotator::new(fb_pitch_u, 0, 0))
         );
-        // Zero / tiny delta falls back to wake_camera_offset.
         assert_eq!(
-            resolve_wake_camera_offset(1.0, Some(([0.0, 0.0, -0.2], Rotator::new(10, 0, 0)))),
-            (fb_dz, fb_pitch)
+            resolve_wake_camera_offset(
+                1.0,
+                None,
+                Some(([f32::NAN, 0.0, -125.0], Rotator::new(0, 0, 0))),
+                0,
+                64.0,
+            ),
+            ([0.0, 0.0, fb_dz], Rotator::new(fb_pitch_u, 0, 0))
         );
-        // Cooked-like Z (-125.4 uu) + steep raw downward pitch (-4364 = -24 deg) uses cooked Z and
-        // preserves upward Claptrap-framing fallback pitch.
-        let (dz_cooked, pitch_guarded) = resolve_wake_camera_offset(
-            2.0,
-            Some(([23.8, -1.7, -125.4], Rotator::new(-4364, 3416, -1159))),
+        // Full 6-DOF cooked delta at t = 15.0 s (well past old 5.5 s cap) applies all 6 axes with
+        // eye-height scaling and player yaw rotation.
+        let (pos_6dof, rot_6dof) = resolve_wake_camera_offset(
+            15.0,
+            Some(30.0667),
+            Some(([20.0, -4.0, -80.0], Rotator::new(-4364, 3416, -1159))),
+            0,
+            64.0,
         );
-        assert!((dz_cooked - (-125.4)).abs() < 1e-3, "got dz={dz_cooked}");
-        assert!((pitch_guarded - fb_pitch).abs() < 1e-3, "got pitch={pitch_guarded}");
-        // Mild upward pitch (+4.0 deg) inside framing cone is applied directly.
-        let pitch_4deg = (4.0 * ow_core::units::ROTATOR_UNITS_PER_DEGREE) as i32;
-        let (dz_mild, pitch_mild) = resolve_wake_camera_offset(
-            2.0,
-            Some(([0.0, 0.0, -110.0], Rotator::new(pitch_4deg, 0, 0))),
+        assert!((pos_6dof[0] - 20.0).abs() < 1e-3 && (pos_6dof[1] - (-4.0)).abs() < 1e-3);
+        assert!((pos_6dof[2] - (-80.0)).abs() < 1e-3, "got dz={}", pos_6dof[2]);
+        assert_eq!(rot_6dof, Rotator::new(-4364, 3416, -1159));
+        // Tail 1.0 s blend-out at t = 29.5667 s (halfway through final 1.0 s) scales by 0.5x and
+        // settles to zero at t >= clip duration.
+        let (pos_tail, rot_tail) = resolve_wake_camera_offset(
+            29.5667,
+            Some(30.0667),
+            Some(([0.0, 0.0, -100.0], Rotator::new(2000, -1000, 600))),
+            0,
+            64.0,
         );
-        assert!((dz_mild - (-110.0)).abs() < 1e-3, "got dz={dz_mild}");
-        assert!((pitch_mild - 4.0).abs() < 0.05, "got pitch={pitch_mild}");
-        // Second-half ease-out scales cooked Z smoothly toward 0.0 and settles at 0.0 once finished.
-        let (dz_late, _) = resolve_wake_camera_offset(
-            4.125,
-            Some(([0.0, 0.0, -125.4], Rotator::new(pitch_4deg, 0, 0))),
-        );
-        assert!(dz_late < -50.0 && dz_late > -75.0, "expected midpoint ease-out, got {dz_late}");
+        assert!((pos_tail[2] - (-50.0)).abs() < 1.0, "expected midpoint tail blend, got {}", pos_tail[2]);
+        assert!((rot_tail.pitch - 1000).abs() <= 2);
         assert_eq!(
-            resolve_wake_camera_offset(6.0, Some(([0.0, 0.0, -125.4], Rotator::new(pitch_4deg, 0, 0)))),
-            (0.0, 0.0)
+            resolve_wake_camera_offset(
+                30.0667,
+                Some(30.0667),
+                Some(([0.0, 0.0, -100.0], Rotator::new(2000, 0, 0))),
+                0,
+                64.0,
+            ),
+            ([0.0; 3], Rotator::new(0, 0, 0))
         );
 
-        // 2. End-to-end PlayDrawer::snapshot with a synthetic animated Camera bone (-126 uu Z):
-        //    snapshot 1 immediately syncs unarmed stance, queries active_intro_camera_delta(),
-        //    and applies the cooked Camera bone Z offset.
+        // 2. End-to-end PlayDrawer::snapshot with a synthetic animated Camera bone (-126 uu Z -> 0 uu
+        //    standing at clip end): snapshot 1 immediately syncs unarmed stance + intro time BEFORE
+        //    querying active_intro_camera_delta_6dof(), eliminating 1-frame lag.
         let id = [0.0, 0.0, 0.0, 1.0];
         let mesh = SkeletalMesh::new(
             vec![
@@ -5687,6 +5969,21 @@ mod tests {
                 frames,
                 vec![
                     Some(vec![BoneTransform::new(id, [0.0, 0.0, cam_z]); frames]),
+                    Some(vec![BoneTransform::new(id, [12.0, 0.0, 0.0]); frames]),
+                ],
+            )
+        };
+        let make_wake_clip = |name: &str, frames: usize, start_z: f32| {
+            let mut cam_keys = vec![BoneTransform::new(id, [0.0, 0.0, start_z]); frames];
+            if let Some(last) = cam_keys.last_mut() {
+                *last = BoneTransform::new(id, [0.0, 0.0, 0.0]);
+            }
+            BoundClip::new(
+                name,
+                10.0,
+                frames,
+                vec![
+                    Some(cam_keys),
                     Some(vec![BoneTransform::new(id, [12.0, 0.0, 0.0]); frames]),
                 ],
             )
@@ -5722,7 +6019,7 @@ mod tests {
         )
         .expect("native arms");
         let arms_layer = ArmsLayer::new(arms)
-            .with_unarmed_intro_clip(Some(make_clip("SynthIntroCamBone", 60, -126.0)));
+            .with_unarmed_intro_clip(Some(make_wake_clip("SynthIntroCamBone", 60, -126.0)));
 
         let plan = DrawPlan {
             meshes: Vec::new(),
@@ -5753,6 +6050,7 @@ mod tests {
         let mut snap = Snapshot::default();
         snap.view = Some(base_view);
         snap.sim_time = Duration::from_secs_f32(1.0);
+        snap.down_camera.eye_height_uu = 64.0;
         snap.loadout_slots_sync = Some(Vec::new());
         snap.story_actors = vec![StoryActorDrawInstance {
             id: "claptrap".to_string(),
@@ -5933,6 +6231,131 @@ mod tests {
             !drawer.vfx_state.is_empty(),
             "all Maya capstone VFX emitters must populate VfxState"
         );
+    }
+
+    #[test]
+    fn sync_camera_post_process_restores_baseline_rim_color_on_volume_exit() {
+        use crate::lighting::{BoundedPostProcessVolume, PostProcessSettings, SceneLights};
+
+        let mut outdoor = PostProcessSettings::default();
+        outdoor.bloom_scale = 0.25;
+        outdoor.rim_shader_color = None;
+        outdoor.has_explicit_settings = true;
+        let mut indoor = PostProcessSettings::default();
+        indoor.bloom_scale = 0.85;
+        indoor.rim_shader_color = Some([0.9, 0.45, 0.2]);
+        indoor.priority = 10.0;
+        indoor.has_explicit_settings = true;
+
+        let mut lights = SceneLights::default();
+        lights.world_info_post_process = Some(outdoor);
+        lights
+            .bounded_post_process_volumes
+            .push(BoundedPostProcessVolume::new(
+                indoor,
+                [100.0, 100.0, 0.0],
+                [300.0, 300.0, 200.0],
+                0.0,
+            ));
+
+        let make_drawer = |lighting: Lighting, l: SceneLights| {
+            let plan = DrawPlan {
+                meshes: Vec::new(),
+                slots: Vec::new(),
+                lightings: Vec::new(),
+                batches: Vec::new(),
+                dynamic_placements: DetMap::new(),
+                stats: crate::draw::PlanStats::default(),
+            };
+            let dummy_tex: TextureSource = Box::new(|_| Err("unused".to_string()));
+            PlayDrawer::new(
+                plan,
+                lighting,
+                dummy_tex,
+                None,
+                None,
+                None,
+                Rc::new(RefCell::new(PlayDrawReport::default())),
+            )
+            .with_scene_lights_post_process(l)
+        };
+
+        // Case 1: Baseline lighting has no rim color (`None`); exiting volume must clear rim latch.
+        let mut drawer_none = make_drawer(Lighting::viewer(), lights.clone());
+        assert_eq!(drawer_none.lighting.rim_color(), None);
+        assert!(drawer_none.sync_camera_post_process([0.0, 0.0, 50.0]));
+        assert_eq!(drawer_none.lighting.rim_color(), None);
+        assert!(drawer_none.sync_camera_post_process([200.0, 200.0, 100.0]));
+        assert_eq!(drawer_none.lighting.rim_color(), Some([0.9, 0.45, 0.2]));
+        assert!(drawer_none.sync_camera_post_process([0.0, 0.0, 50.0]));
+        assert_eq!(
+            drawer_none.lighting.rim_color(),
+            None,
+            "exiting bounded volume must clear latched rim color back to None"
+        );
+
+        // Case 2: Baseline lighting carries a global rim color; exiting volume restores it.
+        let base_rim = [0.2, 0.35, 0.5];
+        let mut drawer_base = make_drawer(Lighting::viewer().with_rim_color(Some(base_rim)), lights);
+        assert_eq!(drawer_base.lighting.rim_color(), Some(base_rim));
+        assert!(drawer_base.sync_camera_post_process([200.0, 200.0, 100.0]));
+        assert_eq!(drawer_base.lighting.rim_color(), Some([0.9, 0.45, 0.2]));
+        assert!(drawer_base.sync_camera_post_process([0.0, 0.0, 50.0]));
+        assert_eq!(
+            drawer_base.lighting.rim_color(),
+            Some(base_rim),
+            "exiting bounded volume must restore exact baseline rim color"
+        );
+    }
+
+    #[test]
+    fn world_discovery_timer_auto_expires_and_resets_on_new_sequence() {
+        let plan = DrawPlan {
+            meshes: Vec::new(),
+            slots: Vec::new(),
+            lightings: Vec::new(),
+            batches: Vec::new(),
+            dynamic_placements: DetMap::new(),
+            stats: crate::draw::PlanStats::default(),
+        };
+        let dummy_tex: TextureSource = Box::new(|_| Err("unused".to_string()));
+        let mut drawer = PlayDrawer::new(
+            plan,
+            Lighting::viewer(),
+            dummy_tex,
+            None,
+            None,
+            None,
+            Rc::new(RefCell::new(PlayDrawReport::default())),
+        );
+        drawer.world_discovery = Some(crate::hud_movie::WorldDiscoveryHudState {
+            area_name: "SYNTHETIC TOWN".to_string(),
+            discovered_label: None,
+            is_first_discovery: true,
+            sequence_id: 1,
+        });
+
+        // Initial frame initializes timer at 0.0 s (does not expire on a huge single hitch frame).
+        assert!(drawer.advance_world_discovery_timer(5.0).is_some());
+        assert!(drawer.active_world_discovery().is_some());
+
+        // Advance in 0.25 s steps up to 3.25 s -> still visible.
+        for _ in 0..13 {
+            assert!(drawer.advance_world_discovery_timer(0.25).is_some());
+        }
+        // One more 0.25 s step crosses 3.5 s -> expires cleanly for both live encode and shoot().
+        assert!(drawer.advance_world_discovery_timer(0.25).is_none());
+        assert!(drawer.active_world_discovery().is_none());
+
+        // New sequence_id resets the display window cleanly.
+        drawer.world_discovery = Some(crate::hud_movie::WorldDiscoveryHudState {
+            area_name: "SYNTHETIC CANYON".to_string(),
+            discovered_label: None,
+            is_first_discovery: false,
+            sequence_id: 2,
+        });
+        assert!(drawer.advance_world_discovery_timer(0.016).is_some());
+        assert!(drawer.active_world_discovery().is_some());
     }
 }
 
