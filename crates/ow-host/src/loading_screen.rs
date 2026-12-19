@@ -1,55 +1,102 @@
-//! Owner: lane UX-ANIMATED-LOADING-SCREEN.
-//! Instant-opening live animated Borderlands 2-inspired blue digistruct warp tunnel and HUD
-//! progress overlay rendered while maps load asynchronously on a background thread.
+//! Owner: lane UX-ANIMATED-LOADING-SCREEN / WC-6.
+//! Instant-opening live animated Borderlands 2-inspired map loading screen with aspect-preserving
+//! full-bleed backdrop framing, dark angled comic-bordered lower banner, bold outlined typography,
+//! animated Vault-symbol spinner, smooth progress progression, and dynamic `.int` rotating tips.
 //!
 //! AI-assisted (Antigravity / Gemini 4 Neon).
 //!
-//! **UNVERIFIED** host visual loading stand-in: the procedural WGSL warp tunnel, colour palette,
-//! map title formatting table, and bottom-band HUD progress panel are host-authored stand-ins,
-//! not extracted from Borderlands 2's Bink/Scaleform loading assets.
+//! **UNVERIFIED** host visual loading stand-in: the procedural WGSL digistruct tunnel, optional
+//! aspect-preserving full-bleed backdrop framing, colour palette, comic-bordered lower banner,
+//! animated Vault-symbol geometric spinner, `.int` tip extraction heuristics, and own-words
+//! fallback hints are host-authored stand-ins, not verified against a live `Borderlands2.exe`
+//! session. Zero verbatim game tips or payloads are embedded in this file (`AGENTS.md` rule 1).
 
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use ow_assets::localization::{
+    GameTextCatalog, IntFile, find_localization_int_dir, strip_bl2_text_markup, unquote_int_value,
+};
+use ow_core::install;
+use ow_core::num::{cos_f64, sin_f64, sqrt_f64};
+
 use crate::overlay::{Overlay, OverlayRenderer, Rect};
 
 /// Maximum animation step accepted per frame (seconds) so a window drag or stall does not leap the
-/// warp tunnel phase abruptly.
+/// warp tunnel or Vault spinner phase abruptly.
 const MAX_ANIM_DT_SEC: f32 = 0.25;
 
 /// Wrap period for shader `time_sec` (seconds) so floating-point precision stays crisp even across
 /// very long loads.
 const SHADER_TIME_WRAP_SEC: f32 = 3600.0;
 
-/// Bytes of `LoadingUniforms` (`2 x vec4<f32>` = 32 bytes).
-const UNIFORMS_BYTES: u64 = 32;
+/// Bytes of `LoadingUniforms` (`3 x vec4<f32>` = 48 bytes).
+const UNIFORMS_BYTES: u64 = 48;
 
-const HUD_PANEL_BG: [u8; 4] = [7, 15, 28, 224];
-const HUD_PANEL_INNER: [u8; 4] = [10, 22, 40, 180];
-const HUD_BORDER_CYAN: [u8; 4] = [56, 212, 250, 240];
-const HUD_BORDER_DIM: [u8; 4] = [28, 108, 156, 210];
+/// Default Borderlands 2 loading screen artwork aspect ratio (`16:9`; **UNVERIFIED**).
+pub const LOADING_ART_ASPECT_16_9: f32 = 16.0 / 9.0;
+
+/// Safety cap per `.int` localization file read (4 MiB).
+const MAX_INT_FILE_BYTES: u64 = 4 * 1024 * 1024;
+/// Safety cap on `.int` files scanned inside a localization folder.
+const MAX_INT_FILES_SCANNED: usize = 32;
+/// Safety cap on localized loading tips retained in one [`LoadingTipCarousel`].
+const MAX_LOCALIZED_TIPS: usize = 256;
+/// Maximum character length accepted for an extracted loading tip string.
+const MAX_TIP_CHARS: usize = 240;
+/// Minimum character length accepted for an extracted loading tip string.
+const MIN_TIP_CHARS: usize = 8;
+
+/// Pre-allocated HUD rect scratch capacity on [`LoadingScreenRenderer`] so live frames perform
+/// zero per-frame heap allocations (**UNVERIFIED** host tuning).
+const HUD_SCRATCH_CAPACITY: usize = 4096;
+
+/// Comic ink border & typography colors (**UNVERIFIED** host visual palette).
+const HUD_COMIC_INK: [u8; 4] = [4, 6, 10, 248];
+const HUD_PANEL_BG: [u8; 4] = [7, 14, 25, 236];
+const HUD_PANEL_INNER: [u8; 4] = [11, 22, 38, 206];
+const HUD_TIP_BG: [u8; 4] = [6, 12, 22, 232];
+const HUD_BORDER_CYAN: [u8; 4] = [56, 212, 250, 244];
+const HUD_BORDER_DIM: [u8; 4] = [28, 108, 156, 214];
 const HUD_ACCENT_GOLD: [u8; 4] = [250, 198, 44, 255];
-const HUD_TEXT_TITLE: [u8; 4] = [244, 248, 255, 255];
-const HUD_TEXT_SUBTITLE: [u8; 4] = [122, 214, 248, 255];
-const HUD_TEXT_STAGE: [u8; 4] = [212, 232, 248, 255];
-const HUD_TEXT_SHADOW: [u8; 4] = [4, 8, 16, 220];
-const HUD_BAR_TRACK: [u8; 4] = [14, 28, 46, 238];
+const HUD_TEXT_TITLE: [u8; 4] = [248, 251, 255, 255];
+const HUD_TEXT_SUBTITLE: [u8; 4] = [126, 218, 252, 255];
+const HUD_TEXT_STAGE: [u8; 4] = [218, 236, 250, 255];
+const HUD_TEXT_TIP: [u8; 4] = [238, 245, 252, 255];
+const HUD_TEXT_OUTLINE: [u8; 4] = [4, 7, 13, 246];
+const HUD_TEXT_SHADOW: [u8; 4] = [3, 6, 12, 212];
+const HUD_BADGE_TEXT: [u8; 4] = [10, 14, 20, 255];
+const HUD_BAR_TRACK: [u8; 4] = [10, 20, 34, 244];
+const HUD_BAR_TICK: [u8; 4] = [4, 8, 14, 150];
 const HUD_BAR_FILL_START: [u8; 4] = [34, 176, 244, 255];
-const HUD_BAR_FILL_TIP: [u8; 4] = [132, 238, 255, 255];
-const HUD_BAR_SHIMMER: [u8; 4] = [228, 250, 255, 175];
+const HUD_BAR_FILL_HIGHLIGHT: [u8; 4] = [118, 228, 255, 145];
+const HUD_BAR_FILL_TIP: [u8; 4] = [184, 246, 255, 255];
+const HUD_BAR_SHIMMER: [u8; 4] = [234, 252, 255, 175];
+const HUD_SPINNER_DISK: [u8; 4] = [6, 11, 20, 236];
+const HUD_SPINNER_RING_DIM: [u8; 4] = [34, 118, 168, 215];
+const HUD_SPINNER_ARC_BRIGHT: [u8; 4] = [132, 238, 255, 255];
 
-/// Self-contained procedural WGSL shader rendering an animated Borderlands 2-inspired blue/cyan
-/// digistruct warp tunnel (**UNVERIFIED** host visual stand-in).
+/// Self-contained WGSL shader rendering either an aspect-preserving full-bleed map art backdrop
+/// (when uploaded via [`LoadingScreenRenderer::set_backdrop_texture`]) or an animated Borderlands
+/// 2-inspired blue/cyan digistruct warp tunnel (**UNVERIFIED** host visual stand-in).
 const DIGISTRUCT_TUNNEL_SHADER: &str = r#"
 struct LoadingUniforms {
     // x = anim_time_sec, y = progress (0..1), z = width_px, w = height_px
     time_progress_size: vec4<f32>,
-    // x = srgb_target (1.0 if sRGB surface else 0.0), y = aspect (w/h), z = 0.0, w = 0.0
+    // x = srgb_target (1.0 if sRGB surface else 0.0), y = aspect (w/h), z = has_backdrop_tex (0/1), w = 0.0
     flags: vec4<f32>,
+    // xy = uv_min, zw = uv_max (aspect-preserving full-bleed cover crop)
+    backdrop_uv: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: LoadingUniforms;
+@group(0) @binding(1) var backdrop_tex: texture_2d<f32>;
+@group(0) @binding(2) var backdrop_sampler: sampler;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -72,8 +119,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let progress = clamp(u.time_progress_size.y, 0.0, 1.0);
     let aspect = max(u.flags.y, 0.1);
 
+    // Always sample backdrop in uniform control flow using aspect-preserving cover UV crop.
+    let art_uv = mix(u.backdrop_uv.xy, u.backdrop_uv.zw, in.uv);
+    let art_sample = textureSample(backdrop_tex, backdrop_sampler, art_uv);
+
     // Slight upward tunnel center offset so the bottom HUD band frames the vortex cleanly.
-    var p = vec2<f32>((in.uv.x * 2.0 - 1.0) * aspect, (in.uv.y * 2.0 - 0.86));
+    let p = vec2<f32>((in.uv.x * 2.0 - 1.0) * aspect, (in.uv.y * 2.0 - 0.84));
     let r = length(p);
     let safe_r = max(r, 0.0005);
     let raw_angle = select(atan2(p.y, p.x), 0.0, r < 0.0005);
@@ -118,24 +169,32 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let bright_core = vec3<f32>(0.680, 0.950, 1.000);
     let gold_spark = vec3<f32>(0.980, 0.720, 0.120);
 
-    var color = mix(deep_navy, cobalt, clamp(inner_halo + 0.22 * wall_fade, 0.0, 1.0));
-    color += cobalt * (0.48 * rings + 0.30 * ribs) * wall_fade;
-    color += electric_cyan * (0.72 * rings + 0.28 * fine_rings + 0.44 * ribs + 0.22 * sub_ribs) * wall_fade * energy_boost;
-    color += bright_core * (0.85 * packets * wall_fade + 0.95 * core);
-    color += gold_spark * (0.14 * packets * smoothstep(0.35, 1.0, progress) * wall_fade);
+    var tunnel = mix(deep_navy, cobalt, clamp(inner_halo + 0.22 * wall_fade, 0.0, 1.0));
+    tunnel += cobalt * (0.48 * rings + 0.30 * ribs) * wall_fade;
+    tunnel += electric_cyan * (0.72 * rings + 0.28 * fine_rings + 0.44 * ribs + 0.22 * sub_ribs) * wall_fade * energy_boost;
+    tunnel += bright_core * (0.85 * packets * wall_fade + 0.95 * core);
+    tunnel += gold_spark * (0.14 * packets * smoothstep(0.35, 1.0, progress) * wall_fade);
 
     // Subtle CRT/ECHO horizontal scanline texture.
-    let scan = 0.965 + 0.035 * sin(in.uv.y * u.time_progress_size.w * 1.5707963);
-    color *= scan;
+    let scan = 0.97 + 0.03 * sin(in.uv.y * u.time_progress_size.w * 1.5707963);
+    tunnel *= scan;
 
-    // Soft outer vignette + darker bottom shelf for crisp HUD legibility.
-    let radial_vig = 1.0 - smoothstep(0.65, 1.85, r) * 0.58;
-    let bottom_band_shade = 1.0 - smoothstep(0.68, 0.98, in.uv.y) * 0.55;
-    color *= radial_vig * bottom_band_shade;
+    // Soft outer vignette + darker lower-left/bottom shelf for crisp HUD legibility.
+    let radial_vig = 1.0 - smoothstep(0.65, 1.85, r) * 0.56;
+    let bottom_band_shade = 1.0 - smoothstep(0.58, 0.96, in.uv.y) * 0.58;
+    tunnel *= radial_vig * bottom_band_shade;
 
     // Soft tone compression to keep bright core highlights smooth.
-    color = color / (color + vec3<f32>(0.72, 0.72, 0.72)) * 1.38;
-    color = clamp(color, vec3<f32>(0.0), vec3<f32>(1.0));
+    tunnel = tunnel / (tunnel + vec3<f32>(0.72, 0.72, 0.72)) * 1.38;
+    tunnel = clamp(tunnel, vec3<f32>(0.0), vec3<f32>(1.0));
+
+    // When a map backdrop texture is bound, frame it full-bleed with a subtle lower contrast scrim
+    // so bold comic typography stays sharp even over bright snow or fiery art.
+    let art_vig = 1.0 - smoothstep(0.55, 1.45, length(in.uv * 2.0 - 1.0)) * 0.32;
+    let art_scrim = 1.0 - smoothstep(0.54, 0.94, in.uv.y) * 0.48;
+    let art_color = clamp(art_sample.rgb * art_vig * art_scrim, vec3<f32>(0.0), vec3<f32>(1.0));
+
+    var color = mix(tunnel, art_color, clamp(u.flags.z, 0.0, 1.0));
 
     // Convert linear -> sRGB only on non-sRGB swapchains (sRGB swapchains encode automatically).
     if (u.flags.x < 0.5) {
@@ -147,12 +206,575 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 }
 "#;
 
+/// Named asynchronous map-loading phases with concise host phase captions and default progress
+/// fractions (**UNVERIFIED** host stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LoadingPhase {
+    Initializing,
+    LoadingPackage,
+    StreamingSublevels,
+    BuildingWorld,
+    PrewarmingShaders,
+    UploadingGpu,
+    Ready,
+}
+
+impl LoadingPhase {
+    /// Human-readable phase caption displayed above the loading progress bar.
+    pub const fn caption(self) -> &'static str {
+        match self {
+            Self::Initializing => "Initializing...",
+            Self::LoadingPackage => "Loading package...",
+            Self::StreamingSublevels => "Streaming sublevels...",
+            Self::BuildingWorld => "Building world...",
+            Self::PrewarmingShaders => "Prewarming shaders...",
+            Self::UploadingGpu => "Uploading scene to GPU...",
+            Self::Ready => "Ready",
+        }
+    }
+
+    /// Suggested monotonic progress fraction (`0.0..=1.0`) associated with this phase.
+    pub const fn default_fraction(self) -> f32 {
+        match self {
+            Self::Initializing => 0.02,
+            Self::LoadingPackage => 0.20,
+            Self::StreamingSublevels => 0.45,
+            Self::BuildingWorld => 0.68,
+            Self::PrewarmingShaders => 0.85,
+            Self::UploadingGpu => 0.95,
+            Self::Ready => 1.0,
+        }
+    }
+}
+
+/// Aspect-preserving full-bleed ("cover") backdrop destination rect and source UV crop bounds
+/// (**UNVERIFIED** host layout calibration).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BackdropFraming {
+    /// Destination screen rect in pixels (`[x0, y0, x1, y1]`), strictly inside `(0..vp_w, 0..vp_h)`.
+    pub rect_px: [f32; 4],
+    /// Normalized source texture UV crop (`[u0, v0, u1, v1]`), strictly clamped to `[0.0, 1.0]`.
+    pub uv_rect: [f32; 4],
+    /// Safe positive viewport aspect ratio (`vp_w / vp_h`).
+    pub viewport_aspect: f32,
+}
+
+/// Computes aspect-preserving full-bleed ("cover") source UV crop bounds `[u0, v0, u1, v1]`
+/// strictly clamped inside `[0.0, 1.0]` for `viewport` and `art_aspect` (`width / height`).
+///
+/// Guarantees zero stretching on `16:9`, `4:3`, `21:9` ultrawide, and arbitrary window sizes
+/// (**UNVERIFIED** host framing). Non-finite/non-positive `art_aspect` defaults to `16:9`.
+pub fn compute_backdrop_uv_rect(viewport: (u32, u32), art_aspect: f32) -> [f32; 4] {
+    let (vp_w, vp_h) = viewport;
+    if vp_w == 0 || vp_h == 0 {
+        return [0.0, 0.0, 1.0, 1.0];
+    }
+    let vp_aspect = (vp_w as f32 / vp_h as f32).clamp(0.1, 10.0);
+    let src_aspect = if art_aspect.is_finite() && art_aspect > 0.01 {
+        art_aspect.clamp(0.1, 10.0)
+    } else {
+        LOADING_ART_ASPECT_16_9
+    };
+
+    if (vp_aspect - src_aspect).abs() <= 1.0e-4 {
+        return [0.0, 0.0, 1.0, 1.0];
+    }
+
+    if vp_aspect < src_aspect {
+        // Viewport is narrower/taller than source art (e.g. 4:3 vs 16:9): fit full height, crop U symmetrically.
+        let visible_u = (vp_aspect / src_aspect).clamp(0.01, 1.0);
+        let pad_u = ((1.0 - visible_u) * 0.5).clamp(0.0, 0.495);
+        [pad_u, 0.0, (1.0 - pad_u).clamp(pad_u + 0.005, 1.0), 1.0]
+    } else {
+        // Viewport is wider than source art (e.g. 21:9 ultrawide vs 16:9): fit full width, crop V symmetrically.
+        let visible_v = (src_aspect / vp_aspect).clamp(0.01, 1.0);
+        let pad_v = ((1.0 - visible_v) * 0.5).clamp(0.0, 0.495);
+        [0.0, pad_v, 1.0, (1.0 - pad_v).clamp(pad_v + 0.005, 1.0)]
+    }
+}
+
+/// Computes full-bleed aspect-preserving [`BackdropFraming`] for `viewport` and `art_size` pixels
+/// (`None` for zero-sized viewports; non-positive `art_size` falls back to `16:9`; **UNVERIFIED**).
+pub fn compute_backdrop_framing(
+    viewport: (u32, u32),
+    art_size: (u32, u32),
+) -> Option<BackdropFraming> {
+    let (vp_w, vp_h) = viewport;
+    if vp_w == 0 || vp_h == 0 {
+        return None;
+    }
+    let art_aspect = if art_size.0 > 0 && art_size.1 > 0 {
+        art_size.0 as f32 / art_size.1 as f32
+    } else {
+        LOADING_ART_ASPECT_16_9
+    };
+    let uv_rect = compute_backdrop_uv_rect(viewport, art_aspect);
+    Some(BackdropFraming {
+        rect_px: [0.0, 0.0, vp_w as f32, vp_h as f32],
+        uv_rect,
+        viewport_aspect: (vp_w as f32 / vp_h as f32).clamp(0.1, 10.0),
+    })
+}
+
+/// Smoothly advances a displayed progress fraction toward `target` over `dt_sec` while clamping
+/// non-finite/out-of-range values cleanly to `0.0..=1.0` (**UNVERIFIED** host UI easing).
+pub fn smooth_progress_step(current: f32, target: f32, dt_sec: f32) -> f32 {
+    let tgt = clamp_unit_fraction(target);
+    let cur = clamp_unit_fraction(current);
+    if tgt < cur {
+        // Explicit reset or lower stage: follow immediately so the bar never stalls above target.
+        return tgt;
+    }
+    if (tgt - cur) <= 0.0015 {
+        return tgt;
+    }
+    if !dt_sec.is_finite() || dt_sec <= 0.0 {
+        return cur;
+    }
+    let dt = dt_sec.min(MAX_ANIM_DT_SEC);
+    let blend = (dt * 6.0).clamp(0.0, 1.0);
+    let next = cur + (tgt - cur) * blend;
+    if (tgt - next) <= 0.0015 {
+        tgt
+    } else {
+        next.clamp(0.0, 1.0)
+    }
+}
+
+/// Deterministic rotating loading-tip carousel supporting dynamic extraction from cooked `.int`
+/// localization files with clean fallback to short original own-words host hints (**UNVERIFIED**;
+/// zero verbatim game tips embedded per `AGENTS.md` rule 1).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoadingTipCarousel {
+    tips: Vec<String>,
+    rotate_every_sec: f32,
+    start_index: usize,
+}
+
+impl Default for LoadingTipCarousel {
+    fn default() -> Self {
+        Self {
+            tips: vec![DEFAULT_LOADING_TIP.to_string()],
+            rotate_every_sec: DEFAULT_LOADING_TIP_ROTATE_SEC,
+            start_index: 0,
+        }
+    }
+}
+
+impl LoadingTipCarousel {
+    /// Builds a deterministic starting tip offset from `map_key` and `load_seq` using FNV-1a.
+    pub fn deterministic_load_seed(map_key: &str, load_seq: u64) -> usize {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in map_key.trim().as_bytes() {
+            hash ^= u64::from(b.to_ascii_lowercase());
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        for b in load_seq.to_le_bytes() {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        (hash as usize) ^ ((hash >> 32) as usize)
+    }
+
+    /// Constructs a carousel from owned tip strings, filtering empty lines and falling back safely
+    /// to [`DEFAULT_LOADING_TIP`] when empty.
+    pub fn from_owned_tips(tips: Vec<String>) -> Self {
+        let mut dedup = BTreeSet::new();
+        let mut clean = Vec::new();
+        for raw in tips {
+            let norm = normalize_tip_whitespace(&raw);
+            if norm.is_empty() {
+                continue;
+            }
+            let key = norm.to_ascii_lowercase();
+            if dedup.insert(key) {
+                clean.push(norm);
+                if clean.len() >= MAX_LOCALIZED_TIPS {
+                    break;
+                }
+            }
+        }
+        if clean.is_empty() {
+            clean.push(DEFAULT_LOADING_TIP.to_string());
+        }
+        Self {
+            tips: clean,
+            rotate_every_sec: DEFAULT_LOADING_TIP_ROTATE_SEC,
+            start_index: 0,
+        }
+    }
+
+    /// Constructs a carousel from a [`MapLoadingCard`]'s own-words fallback hints.
+    pub fn from_map_card(card: &MapLoadingCard) -> Self {
+        let tips = if card.tips.is_empty() {
+            vec![DEFAULT_LOADING_TIP.to_string()]
+        } else {
+            card.tips.iter().map(|&s| s.to_string()).collect()
+        };
+        let seed = Self::deterministic_load_seed(&card.package_stem, 0);
+        Self {
+            tips,
+            rotate_every_sec: DEFAULT_LOADING_TIP_ROTATE_SEC,
+            start_index: seed,
+        }
+    }
+
+    /// Extracts rotating loading tips from an already-parsed UE3 [`IntFile`], falling back to
+    /// [`DEFAULT_LOADING_TIP`] if no hint/tip sections are present (**UNVERIFIED**).
+    pub fn from_int_file(int_file: &IntFile) -> Self {
+        let extracted = extract_tips_from_int_file(int_file);
+        Self::from_owned_tips(extracted)
+    }
+
+    /// Extracts rotating loading tips from raw `.int` text, falling back cleanly when empty.
+    pub fn from_int_str(text: &str) -> Self {
+        let int_file = IntFile::parse_str(text);
+        Self::from_int_file(&int_file)
+    }
+
+    /// Reads rotating loading tips from a cooked `.int` file or localization directory / install
+    /// root, falling back cleanly when unavailable (**UNVERIFIED**).
+    pub fn from_int_path(path: &Path) -> Self {
+        let extracted = load_localized_tips_from_path(path);
+        Self::from_owned_tips(extracted)
+    }
+
+    /// Builds a map loading tip carousel preferring dynamic cooked `.int` tips from
+    /// `root_or_int_path` (when provided and non-empty), then falling back cleanly to short
+    /// original own-words host hints for `map_name` (`catalog` accepted for optional future map
+    /// text integration without embedding any game payload; **UNVERIFIED**).
+    pub fn from_catalog_or_int(
+        map_name: &str,
+        _catalog: Option<&GameTextCatalog>,
+        root_or_int_path: Option<&Path>,
+    ) -> Self {
+        let card = MapLoadingCard::for_map(map_name);
+        let seed = Self::deterministic_load_seed(&card.package_stem, 0);
+        if let Some(path) = root_or_int_path {
+            let localized = load_localized_tips_from_path(path);
+            if !localized.is_empty() {
+                return Self::from_owned_tips(localized).with_start_index(seed);
+            }
+        }
+        Self::from_map_card(&card).with_start_index(seed)
+    }
+
+    /// Sets an explicit starting tip index for deterministic rotation.
+    pub fn with_start_index(mut self, start_index: usize) -> Self {
+        self.start_index = start_index;
+        self
+    }
+
+    /// Seeds the starting tip index deterministically from `(map_key, load_seq)`.
+    pub fn with_load_seed(mut self, map_key: &str, load_seq: u64) -> Self {
+        self.start_index = Self::deterministic_load_seed(map_key, load_seq);
+        self
+    }
+
+    /// Configures the tip rotation interval in seconds (clamped to `>= 0.5 s`, defaulting to `6.0 s`
+    /// for non-finite or too-small intervals).
+    pub fn with_rotate_every_sec(mut self, rotate_every_sec: f32) -> Self {
+        self.rotate_every_sec = sanitize_tip_period(rotate_every_sec);
+        self
+    }
+
+    /// Returns all tips held by this carousel.
+    pub fn tips(&self) -> &[String] {
+        &self.tips
+    }
+
+    /// Number of tips in this carousel.
+    pub fn len(&self) -> usize {
+        self.tips.len()
+    }
+
+    /// Returns `true` if no tips are stored.
+    pub fn is_empty(&self) -> bool {
+        self.tips.is_empty()
+    }
+
+    /// Returns the active tip index for `elapsed_sec` (NaN/Inf/negative safe).
+    pub fn tip_index_for_elapsed(&self, elapsed_sec: f32) -> usize {
+        if self.tips.is_empty() {
+            return 0;
+        }
+        let slot = elapsed_tip_slot(elapsed_sec, self.rotate_every_sec);
+        (self.start_index.wrapping_add(slot)) % self.tips.len()
+    }
+
+    /// Returns the active rotating tip for `elapsed_sec` (NaN/Inf/negative safe).
+    pub fn tip_for_elapsed(&self, elapsed_sec: f32) -> &str {
+        if self.tips.is_empty() {
+            DEFAULT_LOADING_TIP
+        } else {
+            let idx = self.tip_index_for_elapsed(elapsed_sec);
+            self.tips[idx].as_str()
+        }
+    }
+}
+
+fn sanitize_tip_period(rotate_every_sec: f32) -> f32 {
+    if rotate_every_sec.is_finite() && rotate_every_sec >= 0.5 {
+        rotate_every_sec
+    } else {
+        DEFAULT_LOADING_TIP_ROTATE_SEC
+    }
+}
+
+fn elapsed_tip_slot(elapsed_sec: f32, rotate_every_sec: f32) -> usize {
+    let safe_elapsed = if elapsed_sec.is_finite() && elapsed_sec > 0.0 {
+        elapsed_sec.min(86_400.0)
+    } else {
+        0.0
+    };
+    let period = sanitize_tip_period(rotate_every_sec);
+    (safe_elapsed / period).floor() as usize
+}
+
+fn normalize_tip_whitespace(raw: &str) -> String {
+    let stripped = strip_bl2_text_markup(raw);
+    let mut out = String::with_capacity(stripped.len());
+    let mut prev_space = true;
+    for ch in stripped.chars() {
+        if ch.is_whitespace() || ch.is_control() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn parse_struct_tip_field(raw: &str) -> Option<String> {
+    let lower = raw.to_ascii_lowercase();
+    for needle in ["hinttext=", "tiptext=", "text=", "hint=", "tip="] {
+        let Some(pos) = lower.find(needle) else {
+            continue;
+        };
+        let after = raw[pos + needle.len()..].trim_start();
+        if !after.starts_with('"') {
+            continue;
+        }
+        let mut out = String::new();
+        let mut chars = after[1..].chars();
+        let mut closed = false;
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\\' => match chars.next() {
+                    Some('"') => out.push('"'),
+                    Some('\'') => out.push('\''),
+                    Some('n') | Some('t') => out.push(' '),
+                    Some('r') => {}
+                    Some('\\') => out.push('\\'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => break,
+                },
+                '"' => {
+                    closed = true;
+                    break;
+                }
+                _ => out.push(ch),
+            }
+        }
+        if closed && !out.trim().is_empty() {
+            return Some(out);
+        }
+    }
+    None
+}
+
+fn parse_bracket_index(key: &str) -> Option<usize> {
+    let open = key.find('[')?;
+    let close = key[open + 1..].find(']')?;
+    key[open + 1..open + 1 + close].parse::<usize>().ok()
+}
+
+fn is_tip_section_name(sec_lower: &str) -> bool {
+    sec_lower.contains("loadinghint")
+        || sec_lower.contains("loadingtip")
+        || sec_lower.contains("loadingscreen")
+        || sec_lower.contains("loadingmovie")
+        || sec_lower == "hints"
+        || sec_lower == "tips"
+        || sec_lower == "loading"
+}
+
+fn is_tip_key_in_section(sec_is_tip: bool, key_lower: &str) -> bool {
+    if key_lower.starts_with("loadinghint") || key_lower.starts_with("loadingtip") {
+        return true;
+    }
+    if !sec_is_tip {
+        return false;
+    }
+    key_lower.starts_with("hints[")
+        || key_lower.starts_with("tips[")
+        || key_lower.starts_with("hint")
+        || key_lower.starts_with("tip")
+        || key_lower == "text"
+        || key_lower == "body"
+}
+
+/// Extracts sanitized, deduplicated loading tip strings from a parsed UE3 `.int` localization
+/// file (**UNVERIFIED** `.int` section/key heuristics).
+pub fn extract_tips_from_int_file(int_file: &IntFile) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut tips = Vec::new();
+    for (sec_lower, kv) in int_file.sections() {
+        let sec_is_tip = is_tip_section_name(sec_lower);
+        let mut matched: Vec<(Option<usize>, &str, &str)> = Vec::new();
+        for (k, v) in kv {
+            if is_tip_key_in_section(sec_is_tip, k) {
+                matched.push((parse_bracket_index(k), k.as_str(), v.as_str()));
+            }
+        }
+        matched.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+        for (_, _, raw_val) in matched {
+            let trimmed = raw_val.trim();
+            let decoded = if trimmed.starts_with('(') && trimmed.ends_with(')') {
+                match parse_struct_tip_field(trimmed) {
+                    Some(s) => s,
+                    None => continue,
+                }
+            } else {
+                unquote_int_value(trimmed)
+            };
+            let cleaned = normalize_tip_whitespace(&decoded);
+            let char_len = cleaned.chars().count();
+            if char_len < MIN_TIP_CHARS || char_len > MAX_TIP_CHARS {
+                continue;
+            }
+            if !cleaned.chars().any(char::is_alphabetic) {
+                continue;
+            }
+            if seen.insert(cleaned.to_ascii_lowercase()) {
+                tips.push(cleaned);
+                if tips.len() >= MAX_LOCALIZED_TIPS {
+                    return tips;
+                }
+            }
+        }
+    }
+    tips
+}
+
+/// Extracts sanitized loading tip strings directly from raw `.int` text (**UNVERIFIED**).
+pub fn extract_tips_from_int_str(text: &str) -> Vec<String> {
+    let int_file = IntFile::parse_str(text);
+    extract_tips_from_int_file(&int_file)
+}
+
+fn read_int_file_bounded(path: &Path) -> Option<IntFile> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_INT_FILE_BYTES {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    Some(IntFile::parse_bytes(&bytes))
+}
+
+fn resolve_int_dir_any_layout(root_or_dir: &Path) -> Option<PathBuf> {
+    if let Ok(rd) = fs::read_dir(root_or_dir) {
+        let has_direct_int = rd.flatten().any(|e| {
+            e.path().is_file()
+                && e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.to_ascii_lowercase().ends_with(".int"))
+        });
+        if has_direct_int {
+            return Some(root_or_dir.to_path_buf());
+        }
+    }
+    if let Some(dir) = find_localization_int_dir(root_or_dir) {
+        return Some(dir);
+    }
+    if let Ok(content) = install::content_root(root_or_dir)
+        && content != root_or_dir
+        && let Some(dir) = find_localization_int_dir(&content)
+    {
+        return Some(dir);
+    }
+    None
+}
+
+/// Loads sanitized, deduplicated loading tip strings from either a single `.int` file or a
+/// Borderlands 2 install / `CookedPCConsole` / `Localization/INT` directory (**UNVERIFIED**).
+pub fn load_localized_tips_from_path(root_or_int_path: &Path) -> Vec<String> {
+    if root_or_int_path.is_file() {
+        return read_int_file_bounded(root_or_int_path)
+            .map(|f| extract_tips_from_int_file(&f))
+            .unwrap_or_default();
+    }
+    if !root_or_int_path.is_dir() {
+        return Vec::new();
+    }
+    let Some(int_dir) = resolve_int_dir_any_layout(root_or_int_path) else {
+        return Vec::new();
+    };
+    let Ok(rd) = fs::read_dir(&int_dir) else {
+        return Vec::new();
+    };
+    let mut candidates: Vec<(u8, String, PathBuf)> = Vec::new();
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if !lower.ends_with(".int") {
+            continue;
+        }
+        let priority = if lower.contains("loading") || lower.contains("hint") || lower.contains("tip")
+        {
+            0
+        } else if lower == "willowgame.int" || lower == "willowui.int" || lower == "willowmenu.int"
+        {
+            1
+        } else {
+            continue;
+        };
+        candidates.push((priority, lower, path));
+    }
+    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut seen = BTreeSet::new();
+    let mut tips = Vec::new();
+    for (_, _, path) in candidates.into_iter().take(MAX_INT_FILES_SCANNED) {
+        let Some(int_file) = read_int_file_bounded(&path) else {
+            continue;
+        };
+        for tip in extract_tips_from_int_file(&int_file) {
+            if seen.insert(tip.to_ascii_lowercase()) {
+                tips.push(tip);
+                if tips.len() >= MAX_LOCALIZED_TIPS {
+                    return tips;
+                }
+            }
+        }
+    }
+    tips
+}
+
 #[derive(Debug)]
 struct LoadingState {
     map_title: String,
     subtitle: String,
     stage_text: String,
     fraction: f32,
+    tips: Vec<String>,
+    tip_start_index: usize,
+    tip_rotate_sec: f32,
+    accent_rgba: [u8; 4],
 }
 
 /// Immutable point-in-time snapshot of [`LoadingProgress`].
@@ -174,14 +796,24 @@ pub struct LoadingProgress {
 }
 
 impl LoadingProgress {
-    /// Creates a new loading progress handle initialized at `0%`.
+    /// Creates a new loading progress handle initialized at `0%` with automatic map-matched
+    /// own-words rotating fallback tips and accent color (**UNVERIFIED**).
     pub fn new(map_title: impl Into<String>, subtitle: impl Into<String>) -> Self {
+        let map_title = map_title.into();
+        let subtitle = subtitle.into();
+        let card = MapLoadingCard::for_title_or_map(&map_title);
+        let tips = card.tips.iter().map(|&s| s.to_string()).collect();
+        let tip_start_index = LoadingTipCarousel::deterministic_load_seed(&card.package_stem, 0);
         Self {
             state: Arc::new(Mutex::new(LoadingState {
-                map_title: map_title.into(),
-                subtitle: subtitle.into(),
+                map_title,
+                subtitle,
                 stage_text: "Initializing...".to_string(),
                 fraction: 0.0,
+                tips,
+                tip_start_index,
+                tip_rotate_sec: DEFAULT_LOADING_TIP_ROTATE_SEC,
+                accent_rgba: card.accent_rgba,
             })),
             permille: Arc::new(AtomicU32::new(0)),
             cancelled: Arc::new(AtomicBool::new(false)),
@@ -192,7 +824,22 @@ impl LoadingProgress {
     /// (**UNVERIFIED** host vertical-slice map metadata stand-in).
     pub fn for_map(map_name: &str) -> Self {
         let card = MapLoadingCard::for_map(map_name);
-        Self::new(card.title, card.region_subtitle)
+        let tips = card.tips.iter().map(|&s| s.to_string()).collect();
+        let tip_start_index = LoadingTipCarousel::deterministic_load_seed(&card.package_stem, 0);
+        Self {
+            state: Arc::new(Mutex::new(LoadingState {
+                map_title: card.title,
+                subtitle: card.region_subtitle,
+                stage_text: "Initializing...".to_string(),
+                fraction: 0.0,
+                tips,
+                tip_start_index,
+                tip_rotate_sec: DEFAULT_LOADING_TIP_ROTATE_SEC,
+                accent_rgba: card.accent_rgba,
+            })),
+            permille: Arc::new(AtomicU32::new(0)),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        }
     }
 
     /// Updates the loading progress fraction (`0.0..=1.0`) and stage label.
@@ -234,6 +881,83 @@ impl LoadingProgress {
         next
     }
 
+    /// Advances monotonically to a named [`LoadingPhase`] using its default fraction and caption.
+    pub fn set_phase(&self, phase: LoadingPhase) -> f32 {
+        self.advance_stage_monotonic(phase.default_fraction(), phase.caption())
+    }
+
+    /// Advances monotonically to `fraction` while displaying `phase.caption()`.
+    pub fn set_phase_with_fraction(&self, phase: LoadingPhase, fraction: f32) -> f32 {
+        self.advance_stage_monotonic(fraction, phase.caption())
+    }
+
+    /// Replaces the rotating tips displayed on the loading screen (ignores empty inputs so a
+    /// non-empty fallback tip always remains available).
+    pub fn set_tips(&self, tips: Vec<String>) {
+        let carousel = LoadingTipCarousel::from_owned_tips(tips);
+        self.set_tip_carousel(&carousel);
+    }
+
+    /// Applies a configured [`LoadingTipCarousel`] to this loading progress handle.
+    pub fn set_tip_carousel(&self, carousel: &LoadingTipCarousel) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.tips = carousel.tips.clone();
+        guard.tip_start_index = carousel.start_index;
+        guard.tip_rotate_sec = carousel.rotate_every_sec;
+    }
+
+    /// Dynamically loads rotating gameplay tips from a cooked `.int` file or localization folder
+    /// into this handle, keeping the own-words fallback intact when zero `.int` tips are found.
+    /// Returns the number of localized `.int` tips loaded.
+    pub fn load_tips_from_int_path(&self, root_or_int_path: &Path) -> usize {
+        let localized = load_localized_tips_from_path(root_or_int_path);
+        let count = localized.len();
+        if count > 0 {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.tips = localized;
+        }
+        count
+    }
+
+    /// Returns the active rotating tip for `elapsed_sec` (NaN/Inf/negative safe).
+    pub fn active_tip(&self, elapsed_sec: f32) -> String {
+        let mut out = String::new();
+        self.active_tip_into(elapsed_sec, &mut out);
+        out
+    }
+
+    /// Writes the active rotating tip for `elapsed_sec` into `dst` without allocating once `dst`
+    /// has capacity (zero per-frame heap churn).
+    pub fn active_tip_into(&self, elapsed_sec: f32, dst: &mut String) {
+        dst.clear();
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.tips.is_empty() {
+            dst.push_str(DEFAULT_LOADING_TIP);
+            return;
+        }
+        let slot = elapsed_tip_slot(elapsed_sec, guard.tip_rotate_sec);
+        let idx = (guard.tip_start_index.wrapping_add(slot)) % guard.tips.len();
+        dst.push_str(&guard.tips[idx]);
+    }
+
+    /// Returns the map accent color associated with this loading screen (`[r, g, b, a]`).
+    pub fn accent_rgba(&self) -> [u8; 4] {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.accent_rgba
+    }
+
     /// Fast lock-free progress permille (`0..=1000`).
     pub fn permille(&self) -> u32 {
         self.permille.load(Ordering::Relaxed).min(1000)
@@ -246,16 +970,30 @@ impl LoadingProgress {
 
     /// Returns a consistent snapshot of the map title, subtitle, stage text, and progress fraction.
     pub fn snapshot(&self) -> LoadingSnapshot {
+        let mut snap = LoadingSnapshot {
+            map_title: String::new(),
+            subtitle: String::new(),
+            stage_text: String::new(),
+            fraction: 0.0,
+        };
+        self.snapshot_into(&mut snap);
+        snap
+    }
+
+    /// Copies the current snapshot into `dst`, reusing existing `String` capacities to eliminate
+    /// per-frame heap churn during loading frames.
+    pub fn snapshot_into(&self, dst: &mut LoadingSnapshot) {
         let guard = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        LoadingSnapshot {
-            map_title: guard.map_title.clone(),
-            subtitle: guard.subtitle.clone(),
-            stage_text: guard.stage_text.clone(),
-            fraction: clamp_unit_fraction(guard.fraction),
-        }
+        dst.map_title.clear();
+        dst.map_title.push_str(&guard.map_title);
+        dst.subtitle.clear();
+        dst.subtitle.push_str(&guard.subtitle);
+        dst.stage_text.clear();
+        dst.stage_text.push_str(&guard.stage_text);
+        dst.fraction = clamp_unit_fraction(guard.fraction);
     }
 
     /// Signals the background loader that the user closed the loading window.
@@ -410,6 +1148,22 @@ impl VerticalSliceLoadingMap {
             _ => None,
         }
     }
+
+    /// Resolves either a map package stem or friendly display title to a vertical-slice map card.
+    fn from_title_or_map(raw: &str) -> Option<Self> {
+        if let Some(m) = Self::from_map_name(raw) {
+            return Some(m);
+        }
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "WINDSHEAR WASTE" => Some(Self::Glacial),
+            "SOUTHERN SHELF" | "SOUTHERN SHELF — BAY" | "SOUTHERN SHELF - BAY" => {
+                Some(Self::SouthernShelf)
+            }
+            "SANCTUARY" => Some(Self::Sanctuary),
+            "THREE HORNS - DIVIDE" | "THREE HORNS — DIVIDE" => Some(Self::ThreeHornsDivide),
+            _ => None,
+        }
+    }
 }
 
 /// Map-aware loading screen metadata card with clean own-words loading tips
@@ -505,9 +1259,17 @@ impl MapLoadingCard {
             tips: vec![
                 DEFAULT_LOADING_TIP,
                 "Activate your action skill early in tough fights to control the battlefield.",
+                "Match elemental weapons to shield, flesh, and armor defenses for faster kills.",
             ],
             accent_rgba: HUD_BORDER_CYAN,
         }
+    }
+
+    fn for_title_or_map(title_or_map: &str) -> Self {
+        if let Some(known) = VerticalSliceLoadingMap::from_title_or_map(title_or_map) {
+            return Self::for_vertical_slice(known);
+        }
+        Self::for_map(title_or_map)
     }
 
     /// Selects a loading tip by index with wraparound, falling back safely if `tips` is empty.
@@ -525,17 +1287,7 @@ impl MapLoadingCard {
         if self.tips.is_empty() {
             return DEFAULT_LOADING_TIP;
         }
-        let safe_elapsed = if elapsed_sec.is_finite() && elapsed_sec > 0.0 {
-            elapsed_sec.min(86_400.0)
-        } else {
-            0.0
-        };
-        let period = if rotate_every_sec.is_finite() && rotate_every_sec >= 0.5 {
-            rotate_every_sec
-        } else {
-            DEFAULT_LOADING_TIP_ROTATE_SEC
-        };
-        let slot = (safe_elapsed / period).floor() as usize;
+        let slot = elapsed_tip_slot(elapsed_sec, rotate_every_sec);
         self.tip_at(slot)
     }
 }
@@ -556,6 +1308,12 @@ pub fn format_loading_elapsed(elapsed_sec: f32) -> String {
 
 /// Formats elapsed loading time as `MM:SS.T` using pure integer arithmetic (N6 compliant).
 fn format_elapsed_timer(elapsed_sec: f32) -> String {
+    let mut out = String::with_capacity(8);
+    format_elapsed_timer_into(elapsed_sec, &mut out);
+    out
+}
+
+fn format_elapsed_timer_into(elapsed_sec: f32, dst: &mut String) {
     let clamped = if elapsed_sec.is_finite() && elapsed_sec > 0.0 {
         elapsed_sec.min(5999.9)
     } else {
@@ -566,7 +1324,7 @@ fn format_elapsed_timer(elapsed_sec: f32) -> String {
     let total_secs = tenths_total / 10;
     let secs = total_secs % 60;
     let mins = total_secs / 60;
-    format!("{mins:02}:{secs:02}.{tenths}")
+    let _ = write!(dst, "{mins:02}:{secs:02}.{tenths}");
 }
 
 /// Compact 5x7 ASCII bitmap glyph rows (bit 4 = leftmost pixel, bit 0 = rightmost pixel).
@@ -611,11 +1369,16 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         '&' => [0b01100, 0b10010, 0b10100, 0b01000, 0b10101, 0b10010, 0b01101],
         '/' => [0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000],
         ':' => [0b00000, 0b00100, 0b00100, 0b00000, 0b00100, 0b00100, 0b00000],
+        ';' => [0b00000, 0b00100, 0b00100, 0b00000, 0b00100, 0b00100, 0b01000],
         '.' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100],
         '-' | '—' | '–' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
+        '+' => [0b00000, 0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0b00000],
+        '=' => [0b00000, 0b00000, 0b11111, 0b00000, 0b11111, 0b00000, 0b00000],
         '_' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b11111],
         '!' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00000, 0b00100],
+        '?' => [0b01110, 0b10001, 0b00001, 0b00110, 0b00100, 0b00000, 0b00100],
         '\'' => [0b00100, 0b00100, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000],
+        '"' => [0b01010, 0b01010, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000],
         '%' => [0b11001, 0b11010, 0b00010, 0b00100, 0b01000, 0b01011, 0b10011],
         ',' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00110, 0b00100, 0b01000],
         '[' => [0b01110, 0b01000, 0b01000, 0b01000, 0b01000, 0b01000, 0b01110],
@@ -635,24 +1398,64 @@ fn text_width_5x7(text: &str, scale: f32) -> f32 {
     }
 }
 
-fn fit_text(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_string();
+fn fit_text_into(text: &str, max_chars: usize, dst: &mut String) {
+    dst.clear();
+    let count = text.chars().count();
+    if count <= max_chars {
+        dst.push_str(text);
+        return;
     }
     if max_chars >= 4 {
-        let mut out: String = text.chars().take(max_chars - 3).collect();
-        out.push_str("...");
-        out
+        for ch in text.chars().take(max_chars - 3) {
+            dst.push(ch);
+        }
+        dst.push_str("...");
     } else {
-        text.chars().take(max_chars).collect()
+        for ch in text.chars().take(max_chars) {
+            dst.push(ch);
+        }
     }
 }
 
-fn push_bitmap_text(
-    out: &mut OverlayRenderer,
+/// Splits `text` into at most two clean word-wrapped slices fitting `max_chars` per line without
+/// allocating on the heap.
+fn wrap_two_lines(text: &str, max_chars: usize) -> (&str, Option<&str>) {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || max_chars == 0 {
+        return ("", None);
+    }
+    let total_chars = trimmed.chars().count();
+    if total_chars <= max_chars {
+        return (trimmed, None);
+    }
+    // Find the last ASCII space boundary at or before `max_chars`.
+    let mut split_byte: Option<usize> = None;
+    let mut hard_byte = trimmed.len();
+    for (ci, (bi, ch)) in trimmed.char_indices().enumerate() {
+        if ci == max_chars {
+            hard_byte = bi;
+            break;
+        }
+        if ch.is_whitespace() && ci > 0 {
+            split_byte = Some(bi);
+        }
+    }
+    let cut = split_byte.unwrap_or(hard_byte);
+    let line1 = trimmed[..cut].trim_end();
+    let rest = trimmed[cut..].trim_start();
+    if rest.is_empty() {
+        (line1, None)
+    } else {
+        (line1, Some(rest))
+    }
+}
+
+fn push_bitmap_text_runs(
+    out: &mut Vec<Rect>,
     x0: f32,
     y0: f32,
     scale: f32,
+    expand: f32,
     text: &str,
     color: [u8; 4],
 ) {
@@ -664,8 +1467,8 @@ fn push_bitmap_text(
             if bits == 0 {
                 continue;
             }
-            let py0 = y0 + (ry as f32) * scale;
-            let py1 = py0 + scale;
+            let py0 = y0 + (ry as f32) * scale - expand;
+            let py1 = y0 + (ry as f32 + 1.0) * scale + expand;
             let mut col = 0u8;
             while col < 5 {
                 let mask = 1u8 << (4 - col);
@@ -674,10 +1477,10 @@ fn push_bitmap_text(
                     while col < 5 && (bits & (1u8 << (4 - col))) != 0 {
                         col += 1;
                     }
-                    out.push_rect(Rect::new(
-                        cursor_x + f32::from(start) * scale,
+                    out.push(Rect::new(
+                        cursor_x + f32::from(start) * scale - expand,
                         py0,
-                        cursor_x + f32::from(col) * scale,
+                        cursor_x + f32::from(col) * scale + expand,
                         py1,
                         color,
                     ));
@@ -690,203 +1493,481 @@ fn push_bitmap_text(
     }
 }
 
-fn push_shadowed_text(
-    out: &mut OverlayRenderer,
+/// Pushes high-contrast comic-outlined typography (8-way expanded ink outline + subtle drop shadow
+/// + bold foreground pass) so loading screen labels remain crisp over bright snow or fiery art
+/// (**UNVERIFIED** host rendering).
+fn push_outlined_text(
+    out: &mut Vec<Rect>,
     x0: f32,
     y0: f32,
     scale: f32,
     text: &str,
     color: [u8; 4],
 ) {
-    let shadow = (scale * 0.7).clamp(1.0, 2.5);
-    push_bitmap_text(out, x0 + shadow, y0 + shadow, scale, text, HUD_TEXT_SHADOW);
-    push_bitmap_text(out, x0, y0, scale, text, color);
+    if text.is_empty() {
+        return;
+    }
+    let outline_pad = (scale * 0.42).clamp(0.85, 2.2);
+    let shadow = (scale * 0.65).clamp(1.0, 2.6);
+    push_bitmap_text_runs(
+        out,
+        x0 + shadow,
+        y0 + shadow,
+        scale,
+        outline_pad * 0.4,
+        text,
+        HUD_TEXT_SHADOW,
+    );
+    push_bitmap_text_runs(out, x0, y0, scale, outline_pad, text, HUD_TEXT_OUTLINE);
+    push_bitmap_text_runs(out, x0, y0, scale, 0.0, text, color);
 }
 
-fn push_clamped_overlay(raw: OverlayRenderer, width: u32, height: u32) -> OverlayRenderer {
+/// Draws a dark comic-bordered diagonal/stepped left accent ribbon along `[x0, y0..y1]`
+/// (**UNVERIFIED** BL2-inspired comic banner trim).
+fn push_angled_comic_ribbon(
+    out: &mut Vec<Rect>,
+    x0: f32,
+    y0: f32,
+    y1: f32,
+    ribbon_w: f32,
+    slant_px: f32,
+    accent: [u8; 4],
+) {
+    let steps = 6usize;
+    let h = (y1 - y0).max(1.0);
+    let slice_h = h / (steps as f32);
+    for i in 0..steps {
+        let t = (i as f32) / ((steps - 1) as f32);
+        let dx = slant_px * (1.0 - t);
+        let sy0 = y0 + (i as f32) * slice_h;
+        let sy1 = if i + 1 == steps {
+            y1
+        } else {
+            sy0 + slice_h + 0.5
+        };
+        let rx0 = x0 + dx;
+        out.push(Rect::new(
+            rx0 - 1.5,
+            sy0,
+            rx0 + ribbon_w + 1.5,
+            sy1,
+            HUD_COMIC_INK,
+        ));
+        out.push(Rect::new(rx0, sy0, rx0 + ribbon_w, sy1, accent));
+    }
+}
+
+/// Draws a crisp line segment approximated by compact overlapping axis-aligned stamp quads
+/// (pure `ow_core::num` math, N3 compliant; **UNVERIFIED** host UI geometry).
+fn push_outlined_segment(
+    out: &mut Vec<Rect>,
+    ax: f32,
+    ay: f32,
+    bx: f32,
+    by: f32,
+    thickness: f32,
+    ink_pad: f32,
+    color: [u8; 4],
+) {
+    let dx = bx - ax;
+    let dy = by - ay;
+    let dist = sqrt_f64(f64::from(dx) * f64::from(dx) + f64::from(dy) * f64::from(dy)) as f32;
+    let half = (thickness * 0.5).max(0.75);
+    let step = (thickness * 0.55).max(1.0);
+    let count = ((dist / step).ceil() as usize).clamp(1, 24);
+    if ink_pad > 0.0 {
+        let oh = half + ink_pad;
+        for i in 0..=count {
+            let t = (i as f32) / (count as f32);
+            let px = ax + dx * t;
+            let py = ay + dy * t;
+            out.push(Rect::new(px - oh, py - oh, px + oh, py + oh, HUD_COMIC_INK));
+        }
+    }
+    for i in 0..=count {
+        let t = (i as f32) / (count as f32);
+        let px = ax + dx * t;
+        let py = ay + dy * t;
+        out.push(Rect::new(px - half, py - half, px + half, py + half, color));
+    }
+}
+
+/// Draws an iconic animated Vault-symbol geometric spinner (comic-inked circular disk, outer gold
+/// Vault ring, inner inverted-V Vault arch, and smoothly orbiting digistruct arc driven by
+/// `elapsed_sec`; **UNVERIFIED** host stand-in geometry).
+fn push_vault_spinner(
+    out: &mut Vec<Rect>,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    elapsed_sec: f32,
+    accent: [u8; 4],
+) {
+    if !radius.is_finite() || radius < 8.0 {
+        return;
+    }
+    let safe_t = if elapsed_sec.is_finite() && elapsed_sec >= 0.0 {
+        elapsed_sec % SHADER_TIME_WRAP_SEC
+    } else {
+        0.0
+    };
+
+    // 1. Dark circular comic-ink backing disk (10 horizontal bands using sqrt_f64).
+    let bands = 10usize;
+    let outer_r = radius + 2.5;
+    let band_h = (outer_r * 2.0) / (bands as f32);
+    for i in 0..bands {
+        let y0 = cy - outer_r + (i as f32) * band_h;
+        let y1 = y0 + band_h + 0.5;
+        let dy = ((y0 + y1) * 0.5) - cy;
+        let r2 = f64::from(outer_r) * f64::from(outer_r) - f64::from(dy) * f64::from(dy);
+        if r2 > 0.0 {
+            let hw = sqrt_f64(r2) as f32;
+            out.push(Rect::new(cx - hw, y0, cx + hw, y1, HUD_COMIC_INK));
+            let inner_hw = (hw - 2.0).max(0.0);
+            if inner_hw > 0.5 {
+                out.push(Rect::new(
+                    cx - inner_hw,
+                    y0 + 0.5,
+                    cx + inner_hw,
+                    y1 - 0.5,
+                    HUD_SPINNER_DISK,
+                ));
+            }
+        }
+    }
+
+    // 2. Static outer Vault ring segments + animated orbiting energy arc.
+    let ring_r = radius * 0.84;
+    let seg_count = 20usize;
+    let spin_angle = f64::from(safe_t) * 3.1;
+    let dot_half = (radius * 0.11).clamp(1.5, 3.6);
+    for i in 0..seg_count {
+        let frac = (i as f64) / (seg_count as f64);
+        let angle = frac * std::f64::consts::TAU;
+        let px = cx + (cos_f64(angle) as f32) * ring_r;
+        let py = cy + (sin_f64(angle) as f32) * ring_r;
+        out.push(Rect::new(
+            px - dot_half,
+            py - dot_half,
+            px + dot_half,
+            py + dot_half,
+            HUD_SPINNER_RING_DIM,
+        ));
+    }
+
+    // Orbiting bright digistruct sweep (7 trailing pips rotating smoothly around the rim).
+    let sweep_r = radius * 0.96;
+    for k in 0..7usize {
+        let trail = (k as f64) * 0.24;
+        let angle = spin_angle - trail;
+        let px = cx + (cos_f64(angle) as f32) * sweep_r;
+        let py = cy + (sin_f64(angle) as f32) * sweep_r;
+        let pip_half = (dot_half * (1.25 - (k as f32) * 0.11)).max(1.2);
+        let col = if k <= 1 {
+            HUD_SPINNER_ARC_BRIGHT
+        } else if k <= 3 {
+            HUD_BORDER_CYAN
+        } else {
+            accent
+        };
+        out.push(Rect::new(
+            px - pip_half - 0.8,
+            py - pip_half - 0.8,
+            px + pip_half + 0.8,
+            py + pip_half + 0.8,
+            HUD_COMIC_INK,
+        ));
+        out.push(Rect::new(
+            px - pip_half,
+            py - pip_half,
+            px + pip_half,
+            py + pip_half,
+            col,
+        ));
+    }
+
+    // 3. Iconic Vault arch (`/\`) inside the ring in Borderlands gold with comic ink outline.
+    let strut_w = (radius * 0.17).clamp(2.2, 5.2);
+    let apex_x = cx;
+    let apex_y = cy - radius * 0.66;
+    let left_foot_x = cx - radius * 0.56;
+    let right_foot_x = cx + radius * 0.56;
+    let foot_y = cy + radius * 0.54;
+    push_outlined_segment(
+        out,
+        left_foot_x,
+        foot_y,
+        apex_x,
+        apex_y,
+        strut_w,
+        1.1,
+        HUD_ACCENT_GOLD,
+    );
+    push_outlined_segment(
+        out,
+        right_foot_x,
+        foot_y,
+        apex_x,
+        apex_y,
+        strut_w,
+        1.1,
+        HUD_ACCENT_GOLD,
+    );
+    // Center Vault keystone chevron bar.
+    let bar_y = cy + radius * 0.12;
+    let bar_hw = radius * 0.24;
+    let bar_hh = (strut_w * 0.42).max(1.2);
+    out.push(Rect::new(
+        cx - bar_hw - 1.0,
+        bar_y - bar_hh - 1.0,
+        cx + bar_hw + 1.0,
+        bar_y + bar_hh + 1.0,
+        HUD_COMIC_INK,
+    ));
+    out.push(Rect::new(
+        cx - bar_hw,
+        bar_y - bar_hh,
+        cx + bar_hw,
+        bar_y + bar_hh,
+        accent,
+    ));
+}
+
+fn clamp_rects_in_place(rects: &mut Vec<Rect>, width: u32, height: u32) {
     let (w, h) = (width as f32, height as f32);
-    let mut kept = Vec::with_capacity(raw.len());
-    for mut r in raw.into_rects() {
+    rects.retain_mut(|r| {
         if !(r.x0.is_finite() && r.y0.is_finite() && r.x1.is_finite() && r.y1.is_finite()) {
-            continue;
+            return false;
         }
         r.x0 = r.x0.clamp(0.0, w);
         r.x1 = r.x1.clamp(0.0, w);
         r.y0 = r.y0.clamp(0.0, h);
         r.y1 = r.y1.clamp(0.0, h);
-        if r.x1 > r.x0 && r.y1 > r.y0 {
-            kept.push(r);
-        }
-    }
-    OverlayRenderer::from_rects(kept)
+        r.x1 > r.x0 && r.y1 > r.y0
+    });
 }
 
-/// Builds the bottom-band Borderlands 2-inspired HUD progress panel rectangles inside
-/// [`OverlayRenderer`] at native resolution (**UNVERIFIED** host visual stand-in).
-///
-/// Returns an empty [`OverlayRenderer`] for zero-sized viewports and clamps non-finite/out-of-range
-/// progress and elapsed values safely.
-pub fn build_hud_rects(
+struct PanelMetrics {
+    ui_scale: f32,
+    x0: f32,
+    x1: f32,
+    y0: f32,
+    y1: f32,
+    panel_w: f32,
+    panel_h: f32,
+}
+
+fn compute_panel_metrics(width: u32, height: u32) -> PanelMetrics {
+    let (w, h) = (width as f32, height as f32);
+    let ui_scale = (h / 720.0).clamp(0.65, 1.65);
+    let margin_x = (w * 0.05).clamp(14.0, 72.0);
+    let margin_bottom = (h * 0.05).clamp(12.0, 52.0);
+    // Bound banner width on ultrawide displays (e.g. 21:9) to preserve lower-left comic framing.
+    let panel_w = (w - margin_x * 2.0).min(1280.0 * ui_scale).max(1.0);
+    let panel_h = (138.0 * ui_scale).clamp(78.0, (h * 0.34).max(78.0));
+    let x0 = margin_x.min((w - panel_w).max(0.0));
+    let x1 = (x0 + panel_w).min(w);
+    let y1 = (h - margin_bottom).max(panel_h);
+    let y0 = (y1 - panel_h).max(4.0);
+    PanelMetrics {
+        ui_scale,
+        x0,
+        x1,
+        y0,
+        y1,
+        panel_w,
+        panel_h,
+    }
+}
+
+fn build_hud_rects_into(
+    out: &mut Vec<Rect>,
+    text_scratch: &mut String,
     viewport: (u32, u32),
     snapshot: &LoadingSnapshot,
     elapsed_sec: f32,
-) -> OverlayRenderer {
+    accent: [u8; 4],
+) {
+    out.clear();
     let (width, height) = viewport;
     if width == 0 || height == 0 {
-        return OverlayRenderer::new();
+        return;
     }
-    let (w, h) = (width as f32, height as f32);
-    let ui_scale = (h / 720.0).clamp(0.65, 1.65);
+    let m = compute_panel_metrics(width, height);
+    let ink = (2.5 * m.ui_scale).clamp(1.5, 4.0);
 
-    let margin_x = (w * 0.06).clamp(16.0, 96.0);
-    let margin_bottom = (h * 0.055).clamp(12.0, 56.0);
-    let panel_w = (w - margin_x * 2.0).max(1.0);
-    let panel_h = (128.0 * ui_scale).clamp(74.0, (h * 0.34).max(74.0));
-    let x0 = (w - panel_w) * 0.5;
-    let x1 = x0 + panel_w;
-    let y1 = (h - margin_bottom).max(panel_h);
-    let y0 = (y1 - panel_h).max(4.0);
-
-    let mut hud = OverlayRenderer::with_capacity(512);
-
-    // Translucent dark slate panel with electric-cyan borders and Borderlands gold left accent.
-    hud.push_rect(Rect::new(x0, y0, x1, y1, HUD_PANEL_BG));
-    hud.push_rect(Rect::new(
-        x0 + 4.0,
-        y0 + 3.0,
-        x1 - 3.0,
-        y1 - 3.0,
+    // Outer heavy comic-book ink frame + dark high-contrast semi-transparent banner body.
+    out.push(Rect::new(
+        m.x0 - ink,
+        m.y0 - ink,
+        m.x1 + ink,
+        m.y1 + ink,
+        HUD_COMIC_INK,
+    ));
+    out.push(Rect::new(m.x0, m.y0, m.x1, m.y1, HUD_PANEL_BG));
+    out.push(Rect::new(
+        m.x0 + 5.0 * m.ui_scale,
+        m.y0 + 3.0,
+        m.x1 - 3.0,
+        m.y1 - 3.0,
         HUD_PANEL_INNER,
     ));
-    hud.push_rect(Rect::new(x0, y0, x1, y0 + 2.0, HUD_BORDER_CYAN));
-    hud.push_rect(Rect::new(x0, y1 - 2.0, x1, y1, HUD_BORDER_DIM));
-    hud.push_rect(Rect::new(x0, y0, x0 + 5.0, y1, HUD_ACCENT_GOLD));
-    hud.push_rect(Rect::new(x1 - 2.0, y0, x1, y1, HUD_BORDER_DIM));
-    // Crisp top-right corner bracket accent.
-    let corner_len = (24.0 * ui_scale).min(panel_w * 0.2);
-    hud.push_rect(Rect::new(x1 - corner_len, y0, x1, y0 + 3.0, HUD_ACCENT_GOLD));
 
-    let pad_x = (22.0 * ui_scale).min(panel_w * 0.08);
-    let pad_y = (14.0 * ui_scale).min(panel_h * 0.14);
-    let inner_x0 = x0 + pad_x;
-    let inner_x1 = (x1 - pad_x).max(inner_x0 + 1.0);
+    // Top cyan comic highlight, bottom dim rim, right rim, and top-right chamfered gold bracket.
+    out.push(Rect::new(m.x0, m.y0, m.x1, m.y0 + 2.5, HUD_BORDER_CYAN));
+    out.push(Rect::new(m.x0, m.y1 - 2.0, m.x1, m.y1, HUD_BORDER_DIM));
+    out.push(Rect::new(m.x1 - 2.0, m.y0, m.x1, m.y1, HUD_BORDER_DIM));
+    let corner_len = (34.0 * m.ui_scale).min(m.panel_w * 0.22);
+    out.push(Rect::new(
+        m.x1 - corner_len,
+        m.y0,
+        m.x1,
+        m.y0 + 3.5,
+        HUD_ACCENT_GOLD,
+    ));
+
+    // Angled stepped comic accent ribbon along the left edge of the banner.
+    let ribbon_w = (6.0 * m.ui_scale).clamp(4.0, 9.0);
+    let slant_px = (5.0 * m.ui_scale).clamp(2.0, 8.0);
+    push_angled_comic_ribbon(out, m.x0, m.y0, m.y1, ribbon_w, slant_px, HUD_ACCENT_GOLD);
+
+    let pad_x = (24.0 * m.ui_scale).min(m.panel_w * 0.08);
+    let pad_y = (14.0 * m.ui_scale).min(m.panel_h * 0.13);
+    let inner_x0 = m.x0 + pad_x;
+    let inner_x1 = (m.x1 - pad_x).max(inner_x0 + 1.0);
     let inner_w = (inner_x1 - inner_x0).max(1.0);
 
-    // Top row: Map title (left) + elapsed timer (right).
-    let title_scale = (3.0 * ui_scale).clamp(1.6, 4.5);
-    let sub_scale = (1.5 * ui_scale).clamp(1.0, 2.4);
-    let stage_scale = (1.8 * ui_scale).clamp(1.1, 2.8);
+    // Animated Vault-symbol geometric spinner inside the left emblem bay when space allows.
+    let show_spinner = m.panel_w >= 260.0 && m.panel_h >= 72.0;
+    let spinner_r = (21.0 * m.ui_scale).clamp(11.0, (m.panel_h * 0.22).max(11.0));
+    let header_x0 = if show_spinner {
+        let spinner_cx = inner_x0 + spinner_r + 2.0;
+        let spinner_cy = m.y0 + pad_y + spinner_r + 1.0;
+        push_vault_spinner(out, spinner_cx, spinner_cy, spinner_r, elapsed_sec, accent);
+        inner_x0 + spinner_r * 2.0 + (16.0 * m.ui_scale)
+    } else {
+        inner_x0
+    };
+    let header_w = (inner_x1 - header_x0).max(32.0);
 
-    let timer_label = format!("ELAPSED {}", format_elapsed_timer(elapsed_sec));
-    let timer_w = text_width_5x7(&timer_label, sub_scale);
-    let title_max_w = (inner_w - timer_w - 16.0 * ui_scale).max(40.0);
+    // Top row: Bold comic-outlined Map Title (left) + Elapsed Timer (right).
+    let title_scale = (3.1 * m.ui_scale).clamp(1.6, 4.6);
+    let sub_scale = (1.55 * m.ui_scale).clamp(1.0, 2.4);
+    let stage_scale = (1.8 * m.ui_scale).clamp(1.1, 2.8);
+
+    text_scratch.clear();
+    text_scratch.push_str("ELAPSED ");
+    format_elapsed_timer_into(elapsed_sec, text_scratch);
+    let timer_w = text_width_5x7(text_scratch, sub_scale);
+    let title_y = m.y0 + pad_y;
+    push_outlined_text(
+        out,
+        (inner_x1 - timer_w).max(header_x0),
+        title_y + (7.0 * title_scale - 7.0 * sub_scale) * 0.5,
+        sub_scale,
+        text_scratch,
+        HUD_ACCENT_GOLD,
+    );
+
+    let title_max_w = (header_w - timer_w - 16.0 * m.ui_scale).max(40.0);
     let title_max_chars = ((title_max_w + title_scale) / (6.0 * title_scale))
         .floor()
         .max(4.0) as usize;
     let title_raw = snapshot.map_title.trim();
-    let title_text = if title_raw.is_empty() {
-        "LOADING".to_string()
+    if title_raw.is_empty() {
+        text_scratch.clear();
+        text_scratch.push_str("LOADING");
     } else {
-        fit_text(title_raw, title_max_chars)
-    };
-    let title_y = y0 + pad_y;
-    push_shadowed_text(
-        &mut hud,
-        inner_x0,
-        title_y,
-        title_scale,
-        &title_text,
-        HUD_TEXT_TITLE,
-    );
-    push_shadowed_text(
-        &mut hud,
-        (inner_x1 - timer_w).max(inner_x0),
-        title_y + (7.0 * title_scale - 7.0 * sub_scale) * 0.5,
-        sub_scale,
-        &timer_label,
-        HUD_ACCENT_GOLD,
-    );
+        fit_text_into(title_raw, title_max_chars, text_scratch);
+    }
+    push_outlined_text(out, header_x0, title_y, title_scale, text_scratch, HUD_TEXT_TITLE);
 
-    // Subtitle directly beneath the map title.
-    let sub_y = title_y + 7.0 * title_scale + (7.0 * ui_scale);
+    // Region subtitle directly beneath the map title.
+    let sub_y = title_y + 7.0 * title_scale + (7.5 * m.ui_scale);
     let sub_raw = snapshot.subtitle.trim();
     if !sub_raw.is_empty() {
-        let sub_max_chars = ((inner_w + sub_scale) / (6.0 * sub_scale))
+        let sub_max_chars = ((header_w + sub_scale) / (6.0 * sub_scale))
             .floor()
             .max(4.0) as usize;
-        let sub_fitted = fit_text(sub_raw, sub_max_chars);
-        push_shadowed_text(
-            &mut hud,
-            inner_x0,
+        fit_text_into(sub_raw, sub_max_chars, text_scratch);
+        push_outlined_text(
+            out,
+            header_x0,
             sub_y,
             sub_scale,
-            &sub_fitted,
+            text_scratch,
             HUD_TEXT_SUBTITLE,
         );
     }
 
-    // Bottom section: progress bar track + animated fill + stage label + percentage.
-    let bar_h = (16.0 * ui_scale).clamp(8.0, 24.0);
-    let bar_y1 = (y1 - pad_y).max(y0 + bar_h + 4.0);
+    // Bottom section: Phase caption + percentage + comic-bordered segmented progress bar.
+    let bar_h = (17.0 * m.ui_scale).clamp(9.0, 26.0);
+    let bar_y1 = (m.y1 - pad_y).max(m.y0 + bar_h + 4.0);
     let bar_y0 = bar_y1 - bar_h;
 
     let frac = clamp_unit_fraction(snapshot.fraction);
     let pct = ((frac * 100.0) + 0.5).floor().clamp(0.0, 100.0) as u32;
-    let pct_text = format!("{pct}%");
-    let pct_w = text_width_5x7(&pct_text, stage_scale);
 
-    let stage_y = (bar_y0 - 7.0 * stage_scale - 7.0 * ui_scale).max(sub_y + 7.0 * sub_scale + 4.0);
-    let stage_max_w = (inner_w - pct_w - 14.0 * ui_scale).max(40.0);
+    text_scratch.clear();
+    let _ = write!(text_scratch, "{pct}%");
+    let pct_w = text_width_5x7(text_scratch, stage_scale);
+
+    let stage_y = (bar_y0 - 7.0 * stage_scale - 7.0 * m.ui_scale)
+        .max(sub_y + 7.0 * sub_scale + 4.0);
+    push_outlined_text(
+        out,
+        (inner_x1 - pct_w).max(inner_x0),
+        stage_y,
+        stage_scale,
+        text_scratch,
+        HUD_TEXT_TITLE,
+    );
+
+    let stage_max_w = (inner_w - pct_w - 14.0 * m.ui_scale).max(40.0);
     let stage_max_chars = ((stage_max_w + stage_scale) / (6.0 * stage_scale))
         .floor()
         .max(4.0) as usize;
     let stage_raw = snapshot.stage_text.trim();
-    let stage_text = if stage_raw.is_empty() {
-        "LOADING...".to_string()
+    if stage_raw.is_empty() {
+        text_scratch.clear();
+        text_scratch.push_str("LOADING...");
     } else {
-        fit_text(stage_raw, stage_max_chars)
-    };
-    push_shadowed_text(
-        &mut hud,
-        inner_x0,
-        stage_y,
-        stage_scale,
-        &stage_text,
-        HUD_TEXT_STAGE,
-    );
-    push_shadowed_text(
-        &mut hud,
-        (inner_x1 - pct_w).max(inner_x0),
-        stage_y,
-        stage_scale,
-        &pct_text,
-        HUD_TEXT_TITLE,
-    );
+        fit_text_into(stage_raw, stage_max_chars, text_scratch);
+    }
+    push_outlined_text(out, inner_x0, stage_y, stage_scale, text_scratch, HUD_TEXT_STAGE);
 
-    // Progress bar frame & recessed track.
-    hud.push_rect(Rect::new(inner_x0, bar_y0, inner_x1, bar_y1, HUD_BAR_TRACK));
-    hud.push_rect(Rect::new(
+    // Comic ink outer frame + recessed progress bar track.
+    out.push(Rect::new(
+        inner_x0 - 1.5,
+        bar_y0 - 1.5,
+        inner_x1 + 1.5,
+        bar_y1 + 1.5,
+        HUD_COMIC_INK,
+    ));
+    out.push(Rect::new(inner_x0, bar_y0, inner_x1, bar_y1, HUD_BAR_TRACK));
+    out.push(Rect::new(
         inner_x0,
         bar_y0,
         inner_x1,
         bar_y0 + 1.5,
         HUD_BORDER_CYAN,
     ));
-    hud.push_rect(Rect::new(
+    out.push(Rect::new(
         inner_x0,
         bar_y1 - 1.5,
         inner_x1,
         bar_y1,
         HUD_BORDER_DIM,
     ));
-    hud.push_rect(Rect::new(
+    out.push(Rect::new(
         inner_x0,
         bar_y0,
         inner_x0 + 1.5,
         bar_y1,
         HUD_BORDER_CYAN,
     ));
-    hud.push_rect(Rect::new(
+    out.push(Rect::new(
         inner_x1 - 1.5,
         bar_y0,
         inner_x1,
@@ -902,22 +1983,39 @@ pub fn build_hud_rects(
     let fill_w = fill_max_w * frac;
     if fill_w > 0.5 {
         let fill_x1 = fill_x0 + fill_w;
-        hud.push_rect(Rect::new(
+        out.push(Rect::new(
             fill_x0,
             fill_y0,
             fill_x1,
             fill_y1,
             HUD_BAR_FILL_START,
         ));
+        // Subtle glossy top bevel across filled progress bar.
+        let hi_y1 = fill_y0 + ((fill_y1 - fill_y0) * 0.35).max(1.0);
+        out.push(Rect::new(
+            fill_x0,
+            fill_y0,
+            fill_x1,
+            hi_y1,
+            HUD_BAR_FILL_HIGHLIGHT,
+        ));
         // Bright cyan leading tip on the progress bar.
-        let tip_w = (10.0 * ui_scale).min(fill_w);
-        hud.push_rect(Rect::new(
+        let tip_w = (10.0 * m.ui_scale).min(fill_w);
+        out.push(Rect::new(
             fill_x1 - tip_w,
             fill_y0,
             fill_x1,
             fill_y1,
             HUD_BAR_FILL_TIP,
         ));
+    }
+
+    // Quartile tick dividers (`25%`, `50%`, `75%`) for crisp Borderlands HUD segmentation.
+    if fill_max_w > 48.0 {
+        for q in 1..4usize {
+            let tx = fill_x0 + fill_max_w * ((q as f32) * 0.25);
+            out.push(Rect::new(tx - 0.75, fill_y0, tx + 0.75, fill_y1, HUD_BAR_TICK));
+        }
     }
 
     // Animated sweeping digistruct shimmer across the track so 60 FPS liveness is always visible.
@@ -934,7 +2032,7 @@ pub fn build_hud_rects(
         let clip_x0 = shimmer_x0.max(fill_x0);
         let clip_x1 = shimmer_x1.min(fill_x0 + fill_max_w);
         if clip_x1 > clip_x0 + 1.0 {
-            hud.push_rect(Rect::new(
+            out.push(Rect::new(
                 clip_x0,
                 fill_y0,
                 clip_x1,
@@ -944,11 +2042,170 @@ pub fn build_hud_rects(
         }
     }
 
-    push_clamped_overlay(hud, width, height)
+    clamp_rects_in_place(out, width, height);
 }
 
-/// Builds the bottom-band HUD progress panel plus an optional own-words loading tip strip perched
-/// cleanly above the panel (**UNVERIFIED** host visual stand-in).
+fn append_tip_banner_into(
+    out: &mut Vec<Rect>,
+    text_scratch: &mut String,
+    viewport: (u32, u32),
+    tip: Option<&str>,
+) {
+    let Some(tip_text) = tip.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let (width, height) = viewport;
+    if width == 0 || height == 0 {
+        return;
+    }
+    let m = compute_panel_metrics(width, height);
+    let ink = (2.2 * m.ui_scale).clamp(1.5, 3.5);
+    let tip_scale = (1.55 * m.ui_scale).clamp(1.0, 2.2);
+    let line_h = 7.0 * tip_scale;
+    let line_gap = (5.0 * m.ui_scale).clamp(3.0, 8.0);
+    let badge_w = (44.0 * m.ui_scale).clamp(30.0, 66.0);
+    let pad_x = (14.0 * m.ui_scale).min(m.panel_w * 0.06);
+    let body_x0 = m.x0 + pad_x + badge_w + (12.0 * m.ui_scale);
+    let body_w = (m.x1 - pad_x - body_x0).max(24.0);
+    let max_chars = ((body_w + tip_scale) / (6.0 * tip_scale))
+        .floor()
+        .max(6.0) as usize;
+
+    let (line1, line2_opt) = wrap_two_lines(tip_text, max_chars);
+    let num_lines = if line2_opt.is_some() { 2 } else { 1 };
+    let pad_y = (8.0 * m.ui_scale).clamp(5.0, 14.0);
+    let tip_h = if num_lines == 2 {
+        (pad_y * 2.0 + line_h * 2.0 + line_gap).clamp(34.0, 68.0)
+    } else {
+        (pad_y * 2.0 + line_h).clamp(22.0, 44.0)
+    };
+    let gap = (9.0 * m.ui_scale).clamp(5.0, 15.0);
+    let tip_y1 = (m.y0 - gap).max(tip_h + 4.0);
+    let tip_y0 = (tip_y1 - tip_h).max(2.0);
+    if tip_y1 <= tip_y0 + 4.0 || tip_y1 > m.y0 {
+        return;
+    }
+
+    let start_len = out.len();
+
+    // Heavy comic ink outer frame + dark translucent tip strip + angled left accent.
+    out.push(Rect::new(
+        m.x0 - ink,
+        tip_y0 - ink,
+        m.x1 + ink,
+        tip_y1 + ink,
+        HUD_COMIC_INK,
+    ));
+    out.push(Rect::new(m.x0, tip_y0, m.x1, tip_y1, HUD_TIP_BG));
+    out.push(Rect::new(m.x0, tip_y0, m.x1, tip_y0 + 1.8, HUD_BORDER_DIM));
+    push_angled_comic_ribbon(
+        out,
+        m.x0,
+        tip_y0,
+        tip_y1,
+        (5.0 * m.ui_scale).clamp(3.0, 7.0),
+        (3.5 * m.ui_scale).clamp(1.5, 6.0),
+        HUD_BORDER_CYAN,
+    );
+
+    // High-contrast gold `"TIP"` comic badge on the left.
+    let badge_h = (line_h + 6.0 * m.ui_scale).min((tip_y1 - tip_y0 - 4.0).max(8.0));
+    let badge_x0 = m.x0 + pad_x;
+    let badge_y0 = tip_y0 + ((tip_y1 - tip_y0) - badge_h).max(0.0) * 0.5;
+    out.push(Rect::new(
+        badge_x0 - 1.5,
+        badge_y0 - 1.5,
+        badge_x0 + badge_w + 1.5,
+        badge_y0 + badge_h + 1.5,
+        HUD_COMIC_INK,
+    ));
+    out.push(Rect::new(
+        badge_x0,
+        badge_y0,
+        badge_x0 + badge_w,
+        badge_y0 + badge_h,
+        HUD_ACCENT_GOLD,
+    ));
+    let badge_label = "TIP";
+    let label_scale = (tip_scale * 0.92).clamp(0.95, 2.0);
+    let label_w = text_width_5x7(badge_label, label_scale);
+    let label_x = badge_x0 + (badge_w - label_w).max(0.0) * 0.5;
+    let label_y = badge_y0 + (badge_h - 7.0 * label_scale).max(0.0) * 0.5;
+    push_bitmap_text_runs(out, label_x, label_y, label_scale, 0.0, badge_label, HUD_BADGE_TEXT);
+
+    // Bold comic-outlined tip body (1 or 2 word-wrapped lines).
+    let block_h = if num_lines == 2 {
+        line_h * 2.0 + line_gap
+    } else {
+        line_h
+    };
+    let line1_y = tip_y0 + ((tip_y1 - tip_y0) - block_h).max(0.0) * 0.5;
+    fit_text_into(line1, max_chars, text_scratch);
+    push_outlined_text(out, body_x0, line1_y, tip_scale, text_scratch, HUD_TEXT_TIP);
+
+    if let Some(line2) = line2_opt {
+        fit_text_into(line2, max_chars, text_scratch);
+        push_outlined_text(
+            out,
+            body_x0,
+            line1_y + line_h + line_gap,
+            tip_scale,
+            text_scratch,
+            HUD_TEXT_TIP,
+        );
+    }
+
+    // Clamp only the newly appended tip rects in-place without re-allocating.
+    let (w, h) = (width as f32, height as f32);
+    let mut write_idx = start_len;
+    for read_idx in start_len..out.len() {
+        let mut r = out[read_idx];
+        if !(r.x0.is_finite() && r.y0.is_finite() && r.x1.is_finite() && r.y1.is_finite()) {
+            continue;
+        }
+        r.x0 = r.x0.clamp(0.0, w);
+        r.x1 = r.x1.clamp(0.0, w);
+        r.y0 = r.y0.clamp(0.0, h);
+        r.y1 = r.y1.clamp(0.0, h);
+        if r.x1 > r.x0 && r.y1 > r.y0 {
+            out[write_idx] = r;
+            write_idx += 1;
+        }
+    }
+    out.truncate(write_idx);
+}
+
+/// Builds the bottom-band Borderlands 2-inspired comic HUD progress panel rectangles (angled
+/// comic borders, animated Vault-symbol geometric spinner, bold outlined map title/subtitle/phase
+/// caption, and segmented progress bar) inside [`OverlayRenderer`] at native resolution
+/// (**UNVERIFIED** host visual stand-in).
+///
+/// Returns an empty [`OverlayRenderer`] for zero-sized viewports and clamps non-finite/out-of-range
+/// progress and elapsed values safely.
+pub fn build_hud_rects(
+    viewport: (u32, u32),
+    snapshot: &LoadingSnapshot,
+    elapsed_sec: f32,
+) -> OverlayRenderer {
+    let (width, height) = viewport;
+    if width == 0 || height == 0 {
+        return OverlayRenderer::new();
+    }
+    let mut rects = Vec::with_capacity(1024);
+    let mut text_scratch = String::with_capacity(128);
+    build_hud_rects_into(
+        &mut rects,
+        &mut text_scratch,
+        viewport,
+        snapshot,
+        elapsed_sec,
+        HUD_BORDER_CYAN,
+    );
+    OverlayRenderer::from_rects(rects)
+}
+
+/// Builds the bottom-band HUD progress panel plus an optional comic-bordered loading tip banner
+/// perched cleanly above the panel with word-wrapped bold outlined typography (**UNVERIFIED**).
 ///
 /// Preserves [`build_hud_rects`] behaviour when `tip` is `None` or whitespace-only, and clamps all
 /// emitted rectangles strictly inside `(0..width, 0..height)`.
@@ -958,76 +2215,55 @@ pub fn build_hud_rects_with_tip(
     elapsed_sec: f32,
     tip: Option<&str>,
 ) -> OverlayRenderer {
-    let base = build_hud_rects(viewport, snapshot, elapsed_sec);
-    let Some(tip_text) = tip.map(str::trim).filter(|s| !s.is_empty()) else {
-        return base;
-    };
     let (width, height) = viewport;
     if width == 0 || height == 0 {
-        return base;
+        return OverlayRenderer::new();
     }
-
-    let (w, h) = (width as f32, height as f32);
-    let ui_scale = (h / 720.0).clamp(0.65, 1.65);
-    let margin_x = (w * 0.06).clamp(16.0, 96.0);
-    let margin_bottom = (h * 0.055).clamp(12.0, 56.0);
-    let panel_w = (w - margin_x * 2.0).max(1.0);
-    let panel_h = (128.0 * ui_scale).clamp(74.0, (h * 0.34).max(74.0));
-    let x0 = (w - panel_w) * 0.5;
-    let x1 = x0 + panel_w;
-    let panel_y1 = (h - margin_bottom).max(panel_h);
-    let panel_y0 = (panel_y1 - panel_h).max(4.0);
-
-    let tip_scale = (1.5 * ui_scale).clamp(1.0, 2.2);
-    let tip_h = (28.0 * ui_scale).clamp(18.0, 42.0);
-    let gap = (8.0 * ui_scale).clamp(4.0, 14.0);
-    let tip_y1 = (panel_y0 - gap).max(tip_h + 4.0);
-    let tip_y0 = (tip_y1 - tip_h).max(2.0);
-    if tip_y1 <= tip_y0 + 4.0 || tip_y1 > panel_y0 {
-        return base;
-    }
-
-    let mut rects = base.into_rects();
-    let mut tip_hud = OverlayRenderer::with_capacity(128);
-    tip_hud.push_rect(Rect::new(x0, tip_y0, x1, tip_y1, HUD_PANEL_BG));
-    tip_hud.push_rect(Rect::new(x0, tip_y0, x0 + 4.0, tip_y1, HUD_BORDER_CYAN));
-    tip_hud.push_rect(Rect::new(x0, tip_y0, x1, tip_y0 + 1.5, HUD_BORDER_DIM));
-
-    let pad_x = (16.0 * ui_scale).min(panel_w * 0.06);
-    let inner_w = (panel_w - pad_x * 2.0).max(24.0);
-    let max_chars = ((inner_w + tip_scale) / (6.0 * tip_scale))
-        .floor()
-        .max(4.0) as usize;
-    let formatted = fit_text(&format!("TIP: {tip_text}"), max_chars);
-    let text_y = tip_y0 + ((tip_y1 - tip_y0) - 7.0 * tip_scale).max(0.0) * 0.5;
-    push_shadowed_text(
-        &mut tip_hud,
-        x0 + pad_x,
-        text_y,
-        tip_scale,
-        &formatted,
-        HUD_TEXT_SUBTITLE,
+    let mut rects = Vec::with_capacity(1536);
+    let mut text_scratch = String::with_capacity(256);
+    build_hud_rects_into(
+        &mut rects,
+        &mut text_scratch,
+        viewport,
+        snapshot,
+        elapsed_sec,
+        HUD_BORDER_CYAN,
     );
-
-    let clamped_tip = push_clamped_overlay(tip_hud, width, height);
-    rects.extend(clamped_tip.into_rects());
+    append_tip_banner_into(&mut rects, &mut text_scratch, viewport, tip);
     OverlayRenderer::from_rects(rects)
 }
 
-/// GPU renderer for the live animated blue digistruct warp tunnel and bottom-band HUD progress
-/// overlay (lane UX-ANIMATED-LOADING-SCREEN; **UNVERIFIED** host visual stand-in).
+/// GPU renderer for the live animated Borderlands 2-inspired loading screen (aspect-preserving
+/// full-bleed map art or digistruct warp tunnel + comic-bordered lower HUD panel + Vault spinner +
+/// rotating tip banner) with zero per-frame heap or GPU churn (**UNVERIFIED** host visual stand-in).
 pub struct LoadingScreenRenderer {
     pipeline: wgpu::RenderPipeline,
+    bind_group_layout: wgpu::BindGroupLayout,
     uniforms: wgpu::Buffer,
+    sampler: wgpu::Sampler,
+    _fallback_backdrop_tex: wgpu::Texture,
+    fallback_backdrop_view: wgpu::TextureView,
+    _backdrop_tex: Option<wgpu::Texture>,
+    backdrop_size: (u32, u32),
+    has_backdrop_tex: bool,
     bind_group: wgpu::BindGroup,
     overlay: Overlay,
     srgb_target: bool,
     started_at: Instant,
     anim_time_sec: f32,
+    displayed_fraction: f32,
+    has_rendered_frame: bool,
+    tip_carousel_override: Option<LoadingTipCarousel>,
+    // Reusable CPU scratch buffers keeping live loading frames strictly zero-allocation.
+    snapshot_scratch: LoadingSnapshot,
+    tip_scratch: String,
+    hud_scratch: Vec<Rect>,
+    text_scratch: String,
 }
 
 impl LoadingScreenRenderer {
-    /// Compiles the self-contained WGSL warp tunnel shader and initializes the overlay renderer.
+    /// Compiles the self-contained WGSL backdrop shader and initializes persistent GPU/CPU buffers
+    /// targeting `format` (handles both sRGB swapchains and linear offscreen test targets).
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("loading screen digistruct tunnel shader"),
@@ -1035,16 +2271,34 @@ impl LoadingScreenRenderer {
         });
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("loading screen uniforms layout"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: wgpu::BufferSize::new(UNIFORMS_BYTES),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(UNIFORMS_BYTES),
+                    },
+                    count: None,
                 },
-                count: None,
-            }],
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("loading screen pipeline layout"),
@@ -1086,24 +2340,189 @@ impl LoadingScreenRenderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("loading screen bind group"),
-            layout: &bind_group_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniforms.as_entire_binding(),
-            }],
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("loading screen backdrop sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
         });
+        // Zero-initialized 1x1 fallback texture bound when no custom map art is uploaded.
+        let fallback_backdrop_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("loading screen fallback backdrop"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let fallback_backdrop_view =
+            fallback_backdrop_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = Self::create_bind_group(
+            device,
+            &bind_group_layout,
+            &uniforms,
+            &fallback_backdrop_view,
+            &sampler,
+        );
         let overlay = Overlay::new(device, format);
         Self {
             pipeline,
+            bind_group_layout,
             uniforms,
+            sampler,
+            _fallback_backdrop_tex: fallback_backdrop_tex,
+            fallback_backdrop_view,
+            _backdrop_tex: None,
+            backdrop_size: (16, 9),
+            has_backdrop_tex: false,
             bind_group,
             overlay,
             srgb_target: format.is_srgb(),
             started_at: Instant::now(),
             anim_time_sec: 0.0,
+            displayed_fraction: 0.0,
+            has_rendered_frame: false,
+            tip_carousel_override: None,
+            snapshot_scratch: LoadingSnapshot {
+                map_title: String::with_capacity(96),
+                subtitle: String::with_capacity(96),
+                stage_text: String::with_capacity(96),
+                fraction: 0.0,
+            },
+            tip_scratch: String::with_capacity(256),
+            hud_scratch: Vec::with_capacity(HUD_SCRATCH_CAPACITY),
+            text_scratch: String::with_capacity(256),
         }
+    }
+
+    fn create_bind_group(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        uniforms: &wgpu::Buffer,
+        tex_view: &wgpu::TextureView,
+        sampler: &wgpu::Sampler,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("loading screen bind group"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniforms.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(tex_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+            ],
+        })
+    }
+
+    /// Uploads an optional full-bleed sRGB RGBA8 map art texture rendered with aspect-preserving
+    /// cover framing (`16:9` / `4:3` / `21:9` safe, zero stretching; **UNVERIFIED**). Returns
+    /// `false` without altering state if dimensions are zero or `rgba.len() != width * height * 4`.
+    pub fn set_backdrop_texture(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> bool {
+        let Some(expected) = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+        else {
+            return false;
+        };
+        if width == 0 || height == 0 || rgba.len() != expected {
+            return false;
+        }
+        let size = wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        };
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("loading screen map backdrop"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 4),
+                rows_per_image: Some(height),
+            },
+            size,
+        );
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        self.bind_group = Self::create_bind_group(
+            device,
+            &self.bind_group_layout,
+            &self.uniforms,
+            &view,
+            &self.sampler,
+        );
+        self._backdrop_tex = Some(tex);
+        self.backdrop_size = (width, height);
+        self.has_backdrop_tex = true;
+        true
+    }
+
+    /// Clears any uploaded custom backdrop texture and reverts to the procedural digistruct tunnel.
+    pub fn clear_backdrop_texture(&mut self, device: &wgpu::Device) {
+        self._backdrop_tex = None;
+        self.backdrop_size = (16, 9);
+        self.has_backdrop_tex = false;
+        self.bind_group = Self::create_bind_group(
+            device,
+            &self.bind_group_layout,
+            &self.uniforms,
+            &self.fallback_backdrop_view,
+            &self.sampler,
+        );
+    }
+
+    /// Returns `true` when an uploaded map backdrop texture is active.
+    pub fn has_backdrop_texture(&self) -> bool {
+        self.has_backdrop_tex
+    }
+
+    /// Installs an optional renderer-local tip carousel overriding `progress`'s rotating tips.
+    pub fn set_tip_carousel(&mut self, carousel: Option<LoadingTipCarousel>) {
+        self.tip_carousel_override = carousel;
+    }
+
+    /// Computes the active aspect-preserving full-bleed [`BackdropFraming`] for `viewport`.
+    pub fn backdrop_framing(&self, viewport: (u32, u32)) -> Option<BackdropFraming> {
+        compute_backdrop_framing(viewport, self.backdrop_size)
     }
 
     /// Wall-clock seconds elapsed since this loading renderer was created.
@@ -1116,14 +2535,21 @@ impl LoadingScreenRenderer {
         self.anim_time_sec
     }
 
+    /// Current smoothed displayed progress fraction (`0.0..=1.0`).
+    pub fn displayed_fraction(&self) -> f32 {
+        self.displayed_fraction
+    }
+
     /// Advances the internal animation timer safely, ignoring negative or non-finite steps.
     fn advance_anim(&mut self, dt_sec: f32) {
         if dt_sec.is_finite() && dt_sec > 0.0 {
-            self.anim_time_sec = (self.anim_time_sec + dt_sec.min(MAX_ANIM_DT_SEC)) % SHADER_TIME_WRAP_SEC;
+            self.anim_time_sec =
+                (self.anim_time_sec + dt_sec.min(MAX_ANIM_DT_SEC)) % SHADER_TIME_WRAP_SEC;
         }
     }
 
-    /// Encodes one loading screen frame (blue digistruct warp tunnel + HUD progress overlay) into
+    /// Encodes one loading screen frame (aspect-preserving full-bleed backdrop or digistruct warp
+    /// tunnel + comic-bordered HUD progress overlay + Vault spinner + rotating tip banner) into
     /// `target`. Handles zero-sized viewports cleanly without encoding a pass.
     pub fn encode(
         &mut self,
@@ -1138,7 +2564,8 @@ impl LoadingScreenRenderer {
     }
 
     /// Like [`LoadingScreenRenderer::encode`], accepting a raw `f32` frame delta so non-finite or
-    /// negative deltas are clamped cleanly without panicking.
+    /// negative deltas are clamped cleanly without panicking. Reuses all CPU scratch and GPU
+    /// buffers across frames to keep per-frame heap/GPU churn at zero.
     pub fn encode_with_dt_sec(
         &mut self,
         queue: &wgpu::Queue,
@@ -1152,21 +2579,39 @@ impl LoadingScreenRenderer {
         if size.0 == 0 || size.1 == 0 {
             return;
         }
-        let snapshot = progress.snapshot();
+        progress.snapshot_into(&mut self.snapshot_scratch);
+        let target_frac = clamp_unit_fraction(self.snapshot_scratch.fraction);
+        if !self.has_rendered_frame {
+            self.displayed_fraction = target_frac;
+            self.has_rendered_frame = true;
+        } else {
+            self.displayed_fraction =
+                smooth_progress_step(self.displayed_fraction, target_frac, dt_sec);
+        }
+        self.snapshot_scratch.fraction = self.displayed_fraction;
+
+        let framing = compute_backdrop_framing(size, self.backdrop_size).unwrap_or(BackdropFraming {
+            rect_px: [0.0, 0.0, size.0 as f32, size.1 as f32],
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
+            viewport_aspect: LOADING_ART_ASPECT_16_9,
+        });
         let w = size.0 as f32;
         let h = size.1 as f32;
-        let aspect = (w / h).max(0.1);
-        let uniform_floats: [f32; 8] = [
+        let uniform_floats: [f32; 12] = [
             self.anim_time_sec,
-            snapshot.fraction,
+            self.displayed_fraction,
             w,
             h,
             if self.srgb_target { 1.0 } else { 0.0 },
-            aspect,
+            framing.viewport_aspect,
+            if self.has_backdrop_tex { 1.0 } else { 0.0 },
             0.0,
-            0.0,
+            framing.uv_rect[0],
+            framing.uv_rect[1],
+            framing.uv_rect[2],
+            framing.uv_rect[3],
         ];
-        let mut uniform_bytes = [0u8; 32];
+        let mut uniform_bytes = [0u8; 48];
         for (idx, val) in uniform_floats.iter().enumerate() {
             uniform_bytes[idx * 4..(idx + 1) * 4].copy_from_slice(&val.to_le_bytes());
         }
@@ -1196,8 +2641,30 @@ impl LoadingScreenRenderer {
             pass.draw(0..3, 0..1);
         }
 
-        let hud = build_hud_rects(size, &snapshot, self.elapsed_sec());
-        self.overlay.encode(queue, encoder, target, size, hud.rects());
+        let elapsed = self.elapsed_sec();
+        self.tip_scratch.clear();
+        if let Some(ref carousel) = self.tip_carousel_override {
+            self.tip_scratch.push_str(carousel.tip_for_elapsed(elapsed));
+        } else {
+            progress.active_tip_into(elapsed, &mut self.tip_scratch);
+        }
+        let accent = progress.accent_rgba();
+        build_hud_rects_into(
+            &mut self.hud_scratch,
+            &mut self.text_scratch,
+            size,
+            &self.snapshot_scratch,
+            elapsed,
+            accent,
+        );
+        let tip_opt = if self.tip_scratch.trim().is_empty() {
+            None
+        } else {
+            Some(self.tip_scratch.as_str())
+        };
+        append_tip_banner_into(&mut self.hud_scratch, &mut self.text_scratch, size, tip_opt);
+        self.overlay
+            .encode(queue, encoder, target, size, &self.hud_scratch);
     }
 }
 
@@ -1373,6 +2840,25 @@ mod tests {
             Duration::from_millis(16),
             &progress,
         );
+
+        // Also exercise uploading and rendering a synthetic full-bleed backdrop texture.
+        let mut synth_art = vec![0u8; 32 * 18 * 4];
+        for px in synth_art.chunks_exact_mut(4) {
+            px.copy_from_slice(&[220, 232, 244, 255]);
+        }
+        assert!(renderer.set_backdrop_texture(&device, &queue, 32, 18, &synth_art));
+        assert!(renderer.has_backdrop_texture());
+        renderer.encode(
+            &queue,
+            &mut encoder,
+            &target_view,
+            (256, 144),
+            Duration::from_millis(16),
+            &progress,
+        );
+        renderer.clear_backdrop_texture(&device);
+        assert!(!renderer.has_backdrop_texture());
+
         queue.submit(std::iter::once(encoder.finish()));
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
 
@@ -1497,5 +2983,281 @@ mod tests {
             assert!(rect.y0 >= 0.0 && rect.y1 <= 720.0 && rect.y1 > rect.y0);
         }
         assert!(build_hud_rects_with_tip((0, 0), &snap, 3.2, Some("Tip")).is_empty());
+    }
+
+    #[test]
+    fn loading_tip_carousel_parses_synthetic_int_rotates_deterministically_and_falls_back() {
+        // Synthetic `.int` payload (zero game-derived text; AGENTS.md rule 1 & 9).
+        let synthetic_int = "\
+[LoadingHints]
+Hints[0]=\"Synthetic hint alpha using [skill]Phaselock[-skill] safely.\"
+Hints[2]=\"Synthetic hint gamma for testing numeric key sorting.\"
+Hints[1]=(HintText=\"Synthetic hint beta with [place]Test Ridge[-place] tag.\",Weight=1)
+Hints[3]=\"Synthetic hint alpha using Phaselock safely.\"
+Hints[4]=\"Short\"
+
+[OtherSection]
+LoadingHint0=\"Synthetic cross-section hint delta for loading screen.\"
+UnrelatedKey=\"Should not be extracted as a loading tip.\"
+";
+        let extracted = extract_tips_from_int_str(synthetic_int);
+        assert_eq!(
+            extracted,
+            vec![
+                "Synthetic hint alpha using Phaselock safely.",
+                "Synthetic hint beta with Test Ridge tag.",
+                "Synthetic hint gamma for testing numeric key sorting.",
+                "Synthetic cross-section hint delta for loading screen.",
+            ]
+        );
+
+        let carousel = LoadingTipCarousel::from_int_str(synthetic_int)
+            .with_start_index(0)
+            .with_rotate_every_sec(6.0);
+        assert_eq!(carousel.len(), 4);
+        assert!(!carousel.is_empty());
+        assert_eq!(carousel.tip_for_elapsed(0.0), extracted[0]);
+        assert_eq!(carousel.tip_for_elapsed(5.99), extracted[0]);
+        assert_eq!(carousel.tip_for_elapsed(6.0), extracted[1]);
+        assert_eq!(carousel.tip_for_elapsed(12.5), extracted[2]);
+        assert_eq!(carousel.tip_for_elapsed(18.1), extracted[3]);
+        // Wraps cleanly after all tips.
+        assert_eq!(carousel.tip_for_elapsed(24.2), extracted[0]);
+        // Non-finite and negative times clamp safely to slot 0.
+        assert_eq!(carousel.tip_for_elapsed(f32::NAN), extracted[0]);
+        assert_eq!(carousel.tip_for_elapsed(f32::INFINITY), extracted[0]);
+        assert_eq!(carousel.tip_for_elapsed(-12.0), extracted[0]);
+
+        // Deterministic per-load seed varies cleanly across load sequences.
+        let s0 = LoadingTipCarousel::deterministic_load_seed("Sanctuary_P", 0);
+        let s1 = LoadingTipCarousel::deterministic_load_seed("Sanctuary_P", 1);
+        let s0_repeat = LoadingTipCarousel::deterministic_load_seed("sanctuary_p", 0);
+        assert_eq!(s0, s0_repeat, "load seed must be deterministic and case-insensitive");
+        assert_ne!(s0, s1, "subsequent load sequence should advance seed");
+
+        // Write a temporary UTF-16LE BOM synthetic `.int` file to verify path & catalog loading.
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "ow_loading_tips_test_{}",
+            std::process::id()
+        ));
+        let int_dir = tmp_dir.join("WillowGame").join("Localization").join("INT");
+        let _ = fs::create_dir_all(&int_dir);
+        let int_path = int_dir.join("WillowGame.int");
+        let mut utf16le_bytes = vec![0xFFu8, 0xFEu8];
+        for unit in synthetic_int.encode_utf16() {
+            utf16le_bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        fs::write(&int_path, &utf16le_bytes).expect("write synthetic .int");
+
+        let from_root = LoadingTipCarousel::from_catalog_or_int(
+            "Sanctuary_P",
+            Some(&GameTextCatalog::default()),
+            Some(&tmp_dir),
+        )
+        .with_start_index(0);
+        assert_eq!(from_root.tips(), extracted.as_slice());
+
+        // `LoadingProgress::load_tips_from_int_path` updates tips live from `.int`.
+        let progress = LoadingProgress::for_map("Sanctuary_P");
+        assert_eq!(progress.load_tips_from_int_path(&int_path), 4);
+        assert!(extracted.contains(&progress.active_tip(0.0)));
+
+        // Missing path or empty `.int` falls back cleanly to original own-words host hints.
+        let fallback = LoadingTipCarousel::from_catalog_or_int(
+            "Glacial_P",
+            None,
+            Some(&tmp_dir.join("nonexistent_dir")),
+        );
+        assert!(!fallback.is_empty());
+        assert_eq!(fallback.len(), MapLoadingCard::for_map("Glacial_P").tips.len());
+        let empty_int = LoadingTipCarousel::from_int_str("[EmptySection]\nFoo=Bar\n");
+        assert_eq!(empty_int.tip_for_elapsed(0.0), DEFAULT_LOADING_TIP);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn aspect_preserving_backdrop_framing_clamps_uvs_and_rects_for_16_9_4_3_and_21_9() {
+        // Zero viewports return `None` framing and identity `[0, 0, 1, 1]` UV bounds.
+        assert!(compute_backdrop_framing((0, 0), (1920, 1080)).is_none());
+        assert!(compute_backdrop_framing((1280, 0), (1920, 1080)).is_none());
+        assert!(compute_backdrop_framing((0, 720), (1920, 1080)).is_none());
+        assert_eq!(compute_backdrop_uv_rect((0, 0), LOADING_ART_ASPECT_16_9), [0.0, 0.0, 1.0, 1.0]);
+
+        // 16:9 viewport with 16:9 art: full [0, 0, 1, 1] UV coverage, zero crop, zero stretch.
+        let f_16_9 = compute_backdrop_framing((1280, 720), (1920, 1080)).unwrap();
+        assert_eq!(f_16_9.rect_px, [0.0, 0.0, 1280.0, 720.0]);
+        assert!((f_16_9.uv_rect[0] - 0.0).abs() < 1e-5);
+        assert!((f_16_9.uv_rect[1] - 0.0).abs() < 1e-5);
+        assert!((f_16_9.uv_rect[2] - 1.0).abs() < 1e-5);
+        assert!((f_16_9.uv_rect[3] - 1.0).abs() < 1e-5);
+
+        // 4:3 viewport (`1024x768`) with 16:9 art: full height (`v = 0..1`), symmetric U crop `0.125..0.875`.
+        let f_4_3 = compute_backdrop_framing((1024, 768), (1920, 1080)).unwrap();
+        assert_eq!(f_4_3.rect_px, [0.0, 0.0, 1024.0, 768.0]);
+        assert!((f_4_3.uv_rect[0] - 0.125).abs() < 1e-4, "4:3 u0={:?}", f_4_3.uv_rect[0]);
+        assert!((f_4_3.uv_rect[2] - 0.875).abs() < 1e-4, "4:3 u1={:?}", f_4_3.uv_rect[2]);
+        assert_eq!(f_4_3.uv_rect[1], 0.0);
+        assert_eq!(f_4_3.uv_rect[3], 1.0);
+        let eff_4_3_aspect =
+            ((f_4_3.uv_rect[2] - f_4_3.uv_rect[0]) * LOADING_ART_ASPECT_16_9)
+                / (f_4_3.uv_rect[3] - f_4_3.uv_rect[1]);
+        assert!(
+            (eff_4_3_aspect - (4.0 / 3.0)).abs() < 1e-4,
+            "4:3 framing must preserve aspect ratio without stretching, got {:?}",
+            eff_4_3_aspect
+        );
+
+        // 21:9 ultrawide viewport (`2560x1080`) with 16:9 art: full width (`u = 0..1`), symmetric V crop `0.125..0.875`.
+        let f_21_9 = compute_backdrop_framing((2560, 1080), (1920, 1080)).unwrap();
+        assert_eq!(f_21_9.rect_px, [0.0, 0.0, 2560.0, 1080.0]);
+        assert_eq!(f_21_9.uv_rect[0], 0.0);
+        assert_eq!(f_21_9.uv_rect[2], 1.0);
+        assert!((f_21_9.uv_rect[1] - 0.125).abs() < 1e-4, "21:9 v0={:?}", f_21_9.uv_rect[1]);
+        assert!((f_21_9.uv_rect[3] - 0.875).abs() < 1e-4, "21:9 v1={:?}", f_21_9.uv_rect[3]);
+        let eff_21_9_aspect =
+            ((f_21_9.uv_rect[2] - f_21_9.uv_rect[0]) * LOADING_ART_ASPECT_16_9)
+                / (f_21_9.uv_rect[3] - f_21_9.uv_rect[1]);
+        assert!(
+            (eff_21_9_aspect - (2560.0 / 1080.0)).abs() < 1e-3,
+            "21:9 framing must preserve aspect ratio without stretching, got {:?}",
+            eff_21_9_aspect
+        );
+
+        // Non-finite/invalid art aspect and extreme viewports stay strictly clamped in `[0, 1]`.
+        for bad_aspect in [f32::NAN, f32::INFINITY, -2.0, 0.0] {
+            let uv = compute_backdrop_uv_rect((1280, 720), bad_aspect);
+            assert!(uv[0] >= 0.0 && uv[2] <= 1.0 && uv[0] < uv[2]);
+            assert!(uv[1] >= 0.0 && uv[3] <= 1.0 && uv[1] < uv[3]);
+        }
+        let extreme = compute_backdrop_framing((200, 2000), (1920, 1080)).unwrap();
+        assert!(extreme.uv_rect[0] >= 0.0 && extreme.uv_rect[2] <= 1.0 && extreme.uv_rect[0] < extreme.uv_rect[2]);
+        assert!(extreme.uv_rect[1] >= 0.0 && extreme.uv_rect[3] <= 1.0 && extreme.uv_rect[1] < extreme.uv_rect[3]);
+    }
+
+    #[test]
+    fn progress_phases_smooth_step_and_zero_churn_scratch_reuse_are_nan_safe() {
+        let progress = LoadingProgress::for_map("Glacial_P");
+        assert!((progress.set_phase(LoadingPhase::LoadingPackage) - 0.20).abs() < 1e-5);
+        assert_eq!(progress.snapshot().stage_text, "Loading package...");
+        assert!((progress.set_phase(LoadingPhase::BuildingWorld) - 0.68).abs() < 1e-5);
+        assert_eq!(progress.snapshot().stage_text, "Building world...");
+        assert!((progress.set_phase(LoadingPhase::PrewarmingShaders) - 0.85).abs() < 1e-5);
+        assert_eq!(progress.snapshot().stage_text, "Prewarming shaders...");
+        assert!((progress.set_phase_with_fraction(LoadingPhase::Ready, 1.5) - 1.0).abs() < 1e-5);
+        assert_eq!(progress.permille(), 1000);
+
+        // `smooth_progress_step` advances smoothly without overshooting and guards NaN/Inf.
+        let mut cur = 0.0_f32;
+        for _ in 0..8 {
+            let next = smooth_progress_step(cur, 0.80, 1.0 / 60.0);
+            assert!(next > cur && next <= 0.80, "step {:?} -> {:?}", cur, next);
+            cur = next;
+        }
+        assert_eq!(smooth_progress_step(0.5, f32::NAN, 0.016), 0.0);
+        assert_eq!(smooth_progress_step(f32::NAN, 0.5, 0.016), smooth_progress_step(0.0, 0.5, 0.016));
+        assert_eq!(smooth_progress_step(0.4, 0.8, f32::NAN), 0.4);
+        assert_eq!(smooth_progress_step(0.4, 0.8, -1.0), 0.4);
+        assert_eq!(smooth_progress_step(0.8, 0.2, 0.016), 0.2);
+
+        // Reusable scratch methods keep allocations flat across repeated frames.
+        let mut snap = LoadingSnapshot {
+            map_title: String::with_capacity(96),
+            subtitle: String::with_capacity(96),
+            stage_text: String::with_capacity(96),
+            fraction: 0.0,
+        };
+        let mut tip = String::with_capacity(256);
+        let cap_title = snap.map_title.capacity();
+        let cap_tip = tip.capacity();
+        for frame in 0..30 {
+            progress.snapshot_into(&mut snap);
+            progress.active_tip_into((frame as f32) * 0.5, &mut tip);
+            assert!(!tip.is_empty());
+        }
+        assert_eq!(snap.map_title.capacity(), cap_title);
+        assert_eq!(tip.capacity(), cap_tip);
+    }
+
+    #[test]
+    fn outlined_comic_hud_and_vault_spinner_emit_clamped_quads_across_aspects() {
+        let snap = LoadingSnapshot {
+            map_title: "WINDSHEAR WASTE".to_string(),
+            subtitle: "FROZEN OUTPOST - CLAPTRAP'S PLACE".to_string(),
+            stage_text: LoadingPhase::PrewarmingShaders.caption().to_string(),
+            fraction: 0.62,
+        };
+        let long_tip = "Synthetic tip body designed to verify clean two-line word wrapping and bold comic outline legibility over bright snow.";
+
+        for &(vp_w, vp_h) in &[(1280u32, 720u32), (1024, 768), (2560, 1080), (640, 360)] {
+            let hud_t0 = build_hud_rects_with_tip((vp_w, vp_h), &snap, 0.0, Some(long_tip));
+            let hud_t1 = build_hud_rects_with_tip((vp_w, vp_h), &snap, 1.25, Some(long_tip));
+            assert!(
+                hud_t0.len() > 200,
+                "expected rich outlined comic layout + Vault spinner quads at {vp_w}x{vp_h}, got {}",
+                hud_t0.len()
+            );
+            // Comic ink frame, bold text outline, and gold Vault/TIP accents must all be present.
+            assert!(
+                hud_t0.rects().iter().any(|r| r.srgb == HUD_COMIC_INK),
+                "missing comic ink border quads at {vp_w}x{vp_h}"
+            );
+            assert!(
+                hud_t0.rects().iter().any(|r| r.srgb == HUD_TEXT_OUTLINE),
+                "missing bold typography outline quads at {vp_w}x{vp_h}"
+            );
+            assert!(
+                hud_t0.rects().iter().any(|r| r.srgb == HUD_ACCENT_GOLD),
+                "missing Borderlands gold accent / Vault emblem quads at {vp_w}x{vp_h}"
+            );
+            assert!(
+                hud_t0.rects().iter().any(|r| r.srgb == HUD_SPINNER_ARC_BRIGHT),
+                "missing animated Vault spinner arc quads at {vp_w}x{vp_h}"
+            );
+            // Vault spinner + shimmer animation must advance quad positions over time.
+            assert_ne!(
+                hud_t0.rects(),
+                hud_t1.rects(),
+                "animated Vault spinner / shimmer quads should advance between t=0.0 and t=1.25"
+            );
+
+            for rect in hud_t0.rects() {
+                assert!(
+                    rect.x0.is_finite()
+                        && rect.x1.is_finite()
+                        && rect.y0.is_finite()
+                        && rect.y1.is_finite()
+                        && rect.x0 >= 0.0
+                        && rect.x1 <= vp_w as f32
+                        && rect.x1 > rect.x0
+                        && rect.y0 >= 0.0
+                        && rect.y1 <= vp_h as f32
+                        && rect.y1 > rect.y0,
+                    "quad out of bounds for {vp_w}x{vp_h}: {:?}",
+                    rect
+                );
+            }
+        }
+
+        // Verify 21:9 ultrawide keeps the banner lower-left framed (bounded width, not stretched across 2560px).
+        let ultrawide_hud = build_hud_rects((2560, 1080), &snap, 1.0);
+        let max_x1 = ultrawide_hud
+            .rects()
+            .iter()
+            .map(|r| r.x1)
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_x1 < 2200.0,
+            "21:9 ultrawide banner should stay lower-left framed rather than stretching full width, got max_x1={:?}",
+            max_x1
+        );
+
+        // Verify clean word-boundary two-line wrapping.
+        let (l1, l2) = wrap_two_lines("Alpha beta gamma delta epsilon zeta", 18);
+        assert_eq!(l1, "Alpha beta gamma");
+        assert_eq!(l2, Some("delta epsilon zeta"));
+        let (short_l1, short_l2) = wrap_two_lines("Short tip", 32);
+        assert_eq!(short_l1, "Short tip");
+        assert_eq!(short_l2, None);
     }
 }

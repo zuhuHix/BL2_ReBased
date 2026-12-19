@@ -21,9 +21,10 @@
 //!   - `Prop_TitleCard_02.Textures.Tex_TCBackground` (`1024x512`, `PF_DXT1`) carries directional
 //!     gradients in `R`/`B` and hand-painted brush/splat grunge masks in `G`.
 //! - **UNVERIFIED in the running game:** the host `Master_TCTextOverlay` / `Master_TitleCard`
-//!   fragment shading approximations (tone curve, HDR rolloff, torn splat-edge falloff), screen
-//!   quad placement/aspect scaling, and kinetic slide/creep curves remain host approximations
-//!   until confirmed against the running game.
+//!   fragment shading approximations (tone curve, HDR rolloff, torn splat-edge falloff, DXT1
+//!   silhouette alpha smoothstep ramp `smoothstep(0.14, 0.32, m.b)` and un-premultiplied RGB edge
+//!   recovery), screen quad placement/aspect scaling, and kinetic slide/creep curves remain host
+//!   approximations until confirmed against the running game.
 //! - Zero game textures, bytes, or flavor strings are embedded in this repository; all assets are
 //!   decoded dynamically at runtime from the player's own installed packages (AGENTS.md rules 1 & 11).
 
@@ -52,6 +53,16 @@ pub const TITLE_SLANT_DEG: f32 = -5.56;
 /// Authentic `InterpData_1` flavor-art comic slant angle in degrees (counter-clockwise upward to
 /// the right; **UNVERIFIED** sign/framing calibration).
 pub const FLAVOR_SLANT_DEG: f32 = -8.11;
+
+/// Lower smoothstep edge for DXT1 silhouette mask alpha suppression (**UNVERIFIED** host
+/// anti-aliasing calibration; Flaw #26a). DXT1 4x4 block compression bleeds dark grey values
+/// (`0.05..0.14`) into black transparent margins; values `<= 0.14` are clamped strictly to `0.0`.
+pub const DXT1_MASK_ALPHA_MIN: f32 = 0.14;
+
+/// Upper smoothstep edge for DXT1 silhouette mask alpha saturation (**UNVERIFIED** host
+/// anti-aliasing calibration; Flaw #26a). Transitions smoothly across `0.14..0.32` without jagged
+/// 1-bit fringes and reaches full opacity (`1.0` / `255`) at `>= 0.32`.
+pub const DXT1_MASK_ALPHA_MAX: f32 = 0.32;
 
 /// Default `Master_TCTextOverlay` parameter values observed on cooked `Glacial_Dynamic.upk`.
 const DEFAULT_COLOR_A: [f32; 4] = [1.0, 0.95, 0.90, 1.0];
@@ -122,6 +133,52 @@ impl DecodedRgbaTexture {
             }
         }
         count
+    }
+
+    /// Derives a clean straight-alpha RGBA8 cutout from a black-keyed DXT1 texture (such as
+    /// `Tex_TCBackgrounds_*`), suppressing dark DXT1 compression bleed (`<= 0.14`) to alpha `0`,
+    /// smoothing edges across `0.14..0.32`, and un-premultiplying fringe RGB (**UNVERIFIED**).
+    pub fn bake_dxt1_luma_cutout(&self) -> Self {
+        let mut out = vec![0u8; self.rgba.len()];
+        for (src, dst) in self.rgba.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
+            let rgb = [src[0], src[1], src[2]];
+            let peak = f32::from(rgb[0].max(rgb[1]).max(rgb[2])) / 255.0;
+            let alpha_u8 = eval_dxt1_mask_alpha_u8(peak);
+            if alpha_u8 == 0 {
+                dst.copy_from_slice(&[0, 0, 0, 0]);
+            } else {
+                let clean = unpremultiply_dxt1_edge_rgb(rgb, peak);
+                dst.copy_from_slice(&[clean[0], clean[1], clean[2], alpha_u8]);
+            }
+        }
+        Self {
+            width: self.width,
+            height: self.height,
+            rgba: out,
+        }
+    }
+
+    /// Derives a clean straight-alpha RGBA8 texture from a DXT1 mask-packed texture where the blue
+    /// channel encodes silhouette opacity (`smoothstep(0.14, 0.32, m.b)` + un-premultiplied RGB
+    /// edge recovery; **UNVERIFIED**).
+    pub fn bake_dxt1_blue_mask_alpha(&self) -> Self {
+        let mut out = vec![0u8; self.rgba.len()];
+        for (src, dst) in self.rgba.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
+            let rgb = [src[0], src[1], src[2]];
+            let mask_b = f32::from(src[2]) / 255.0;
+            let alpha_u8 = eval_dxt1_mask_alpha_u8(mask_b);
+            if alpha_u8 == 0 {
+                dst.copy_from_slice(&[0, 0, 0, 0]);
+            } else {
+                let clean = unpremultiply_dxt1_edge_rgb(rgb, mask_b);
+                dst.copy_from_slice(&[clean[0], clean[1], clean[2], alpha_u8]);
+            }
+        }
+        Self {
+            width: self.width,
+            height: self.height,
+            rgba: out,
+        }
     }
 }
 
@@ -331,13 +388,62 @@ pub fn compute_choreography(progress: f32) -> TitleCardChoreography {
     }
 }
 
-/// CPU reference implementation of the compiled D3D9 `Master_TCTextOverlay` pixel equation
-/// (mirrored 1:1 in [`TCTEXT_SHADER`]; disassembled from `RefShaderCache-PC-D3D-SM3.upk` in
-/// `RE-Shader-1`, live in-game verification **UNVERIFIED**):
-/// - `base = mix(m.r * color_c, mix(color_a, color_b, m.r), m.g)`
-/// - `patch_w = clamp(8.0 * m.g^8, 0.0, 1.0)`
+/// Evaluates the anti-aliased DXT1 silhouette mask alpha ramp
+/// (`smoothstep(0.14, 0.32, mask_channel)`; **UNVERIFIED** host calibration, Flaw #26a):
+/// - `<= 0.14` (or non-finite): strictly `0.0` (suppresses DXT1 block-compression dark-grey bleed)
+/// - `0.23` (midpoint): `0.5` (smooth cubic anti-aliased edge transition)
+/// - `>= 0.32`: strictly `1.0` (full opacity without crunchy 1-bit stair-stepping)
+pub fn eval_dxt1_mask_alpha(mask_channel: f32) -> f32 {
+    if !mask_channel.is_finite() {
+        return 0.0;
+    }
+    smoothstep(DXT1_MASK_ALPHA_MIN, DXT1_MASK_ALPHA_MAX, mask_channel)
+}
+
+/// Quantizes [`eval_dxt1_mask_alpha`] to an 8-bit alpha value (`0..=255`; **UNVERIFIED**).
+pub fn eval_dxt1_mask_alpha_u8(mask_channel: f32) -> u8 {
+    ((eval_dxt1_mask_alpha(mask_channel) * 255.0) + 0.5)
+        .floor()
+        .clamp(0.0, 255.0) as u8
+}
+
+/// Evaluates the anti-aliased DXT1 cutout alpha for a black-keyed sRGB backdrop pixel
+/// (`Tex_TCBackgrounds_*`, mirroring [`BACKDROP_SHADER`]; **UNVERIFIED**).
+pub fn eval_backdrop_strip_alpha(raw_srgb_rgb: [u8; 3]) -> f32 {
+    let peak = f32::from(raw_srgb_rgb[0].max(raw_srgb_rgb[1]).max(raw_srgb_rgb[2])) / 255.0;
+    eval_dxt1_mask_alpha(peak)
+}
+
+/// Recovers clean un-premultiplied sRGB edge color for a DXT1 cutout pixel blended against a black
+/// background (`0, 0, 0`), zeroing RGB when `mask_coverage` is suppressed (`<= 0.14`) and dividing
+/// by bounded coverage (`[0.14, 1.0]`) across the anti-aliased transition (**UNVERIFIED**).
+pub fn unpremultiply_dxt1_edge_rgb(raw_srgb_rgb: [u8; 3], mask_coverage: f32) -> [u8; 3] {
+    if !mask_coverage.is_finite() || eval_dxt1_mask_alpha(mask_coverage) <= 0.0001 {
+        return [0, 0, 0];
+    }
+    let inv_cov = 1.0 / mask_coverage.clamp(DXT1_MASK_ALPHA_MIN, 1.0);
+    [
+        ((f32::from(raw_srgb_rgb[0]) * inv_cov) + 0.5)
+            .floor()
+            .clamp(0.0, 255.0) as u8,
+        ((f32::from(raw_srgb_rgb[1]) * inv_cov) + 0.5)
+            .floor()
+            .clamp(0.0, 255.0) as u8,
+        ((f32::from(raw_srgb_rgb[2]) * inv_cov) + 0.5)
+            .floor()
+            .clamp(0.0, 255.0) as u8,
+    ]
+}
+
+/// CPU reference implementation of `Master_TCTextOverlay` with clean DXT1 alpha-mask suppression
+/// and un-premultiplied edge recovery (mirrored 1:1 in [`TCTEXT_SHADER`]; base equation from
+/// `RefShaderCache-PC-D3D-SM3.upk` in `RE-Shader-1`, DXT1 smoothstep ramp and edge recovery
+/// **UNVERIFIED**):
+/// - `opacity = smoothstep(0.14, 0.32, m.b)`
+/// - `inv_cov = 1.0 / clamp(m.b, 0.14, 1.0)`; `mr = clamp(m.r * inv_cov, 0, 1)`; `mg = clamp(m.g * inv_cov, 0, 1)`
+/// - `base = mix(mr * color_c, mix(color_a, color_b, mr), mg)`
+/// - `patch_w = clamp(8.0 * mg^8, 0.0, 1.0)`
 /// - `emissive = min(mix(base, patch_color, patch_w), 4.0)`
-/// - `opacity = m.b`
 ///
 /// Returns linear HDR `[r, g, b, opacity]` with RGB clamped to `[0.0, 4.0]` and opacity in `[0.0, 1.0]`.
 pub fn decode_tctext_pixel(raw_rgb: [u8; 3], params: &TcTextOverlayParams) -> [f32; 4] {
@@ -345,12 +451,18 @@ pub fn decode_tctext_pixel(raw_rgb: [u8; 3], params: &TcTextOverlayParams) -> [f
     let g = f32::from(raw_rgb[1]) / 255.0;
     let b = f32::from(raw_rgb[2]) / 255.0;
 
-    let opacity = b.clamp(0.0, 1.0);
+    let opacity = eval_dxt1_mask_alpha(b);
     if opacity <= 0.0001 {
         return [0.0, 0.0, 0.0, 0.0];
     }
 
-    let g2 = g * g;
+    // Un-premultiply color channels by sampled mask coverage so DXT1 block interpolation or linear
+    // filtering against black background texels (`B = 0`) never introduces dark halo fringes.
+    let inv_cov = 1.0 / b.clamp(DXT1_MASK_ALPHA_MIN, 1.0);
+    let mr = (r * inv_cov).clamp(0.0, 1.0);
+    let mg = (g * inv_cov).clamp(0.0, 1.0);
+
+    let g2 = mg * mg;
     let g4 = g2 * g2;
     let patch_w = (8.0 * g4 * g4).clamp(0.0, 1.0);
 
@@ -360,8 +472,8 @@ pub fn decode_tctext_pixel(raw_rgb: [u8; 3], params: &TcTextOverlayParams) -> [f
         let cb = params.color_b[i].max(0.0);
         let cc = params.color_c[i].max(0.0);
         let pc = params.patch_color[i].max(0.0);
-        let ab = ca + (cb - ca) * r;
-        let base = (r * cc) + (ab - r * cc) * g;
+        let ab = ca + (cb - ca) * mr;
+        let base = (mr * cc) + (ab - mr * cc) * mg;
         let emissive = base + (pc - base) * patch_w;
         out[i] = emissive.clamp(0.0, 4.0);
     }
@@ -1136,16 +1248,25 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
     return out;
 }
 
+fn lin_to_srgb_ch(c: f32) -> f32 {
+    let v = clamp(c, 0.0, 1.0);
+    if (v <= 0.0031308) {
+        return v * 12.92;
+    }
+    return 1.055 * pow(v, 1.0 / 2.4) - 0.055;
+}
+
 fn eval_backdrop(uv: vec2<f32>, x_norm: f32) -> vec4<f32> {
     let bg = textureSample(bg_tex, tex_sampler, uv);
     let grunge = textureSample(grunge_tex, tex_sampler, uv);
     let noise_r = textureSample(smoke_tex, smoke_sampler, uv).r;
     let g_mask = grunge.g * u.view.w;
 
-    // `Tex_TCBackgrounds_<Boss>` carries a slanted painted comic panel with black top/bottom margins:
-    // deriving strip alpha from luma makes the outer triangles transparent with zero black box.
-    let strip_luma = max(bg.r, max(bg.g, bg.b));
-    let strip_a = smoothstep(0.012, 0.06, strip_luma);
+    // `Tex_TCBackgrounds_<Boss>` is a DXT1 slanted comic panel with black top/bottom margins:
+    // apply the anti-aliased `smoothstep(0.14, 0.32, ...)` ramp in sRGB peak luma (UNVERIFIED)
+    // so dark DXT1 block bleed (`0.05..0.14`) in outer triangles drops strictly to alpha 0.0.
+    let strip_srgb = lin_to_srgb_ch(max(bg.r, max(bg.g, bg.b)));
+    let strip_a = smoothstep(0.14, 0.32, strip_srgb);
 
     // Organic torn/splat right edge fading smoothly across `x_norm = 0.38..0.47` so the grunge
     // splash panel terminates cleanly to `alpha = 0.0` before center-right live 3D boss framing
@@ -1157,9 +1278,13 @@ fn eval_backdrop(uv: vec2<f32>, x_norm: f32) -> vec4<f32> {
     let vert_fade = smoothstep(0.0, 0.06, uv.y) * (1.0 - smoothstep(0.94, 1.0, uv.y));
     let edge_a = strip_a * right_fade * vert_fade;
 
+    // Un-premultiply black-keyed panel edge RGB and route exterior grunge splats purely through
+    // `u.splat_color.rgb` so black margin pixels never bleed dark halos around splat borders.
+    let edge_unpremul = max(mix(strip_a, 1.0, 0.25), 0.25);
+    let bg_clean = min(bg.rgb / edge_unpremul, vec3<f32>(1.0));
     let splat_w = smoothstep(0.35, 0.88, g_mask) * (0.35 + 0.45 * (1.0 - strip_a * 0.5));
-    let tint_mix = clamp(splat_w * 0.55, 0.0, 0.65);
-    let rgb = mix(bg.rgb, u.splat_color.rgb, tint_mix);
+    let tint_mix = clamp(splat_w * 0.55 + (1.0 - strip_a), 0.0, 1.0);
+    let rgb = mix(bg_clean, u.splat_color.rgb, tint_mix);
 
     // Exact compiled D3D9 `Master_TitleCard` dissolve equation (`RE-Shader-1`):
     // `Tiling_Smoke_Scroller_256_Dif.r` (or fallback `Tex_TCBackground.r`).
@@ -1168,14 +1293,6 @@ fn eval_backdrop(uv: vec2<f32>, x_norm: f32) -> vec4<f32> {
     let alpha = clamp(max(edge_a * 0.92, splat_w * right_fade * vert_fade * 0.78), 0.0, 0.95)
         * dissolve_opacity;
     return vec4<f32>(rgb, alpha);
-}
-
-fn lin_to_srgb_ch(c: f32) -> f32 {
-    let v = clamp(c, 0.0, 1.0);
-    if (v <= 0.0031308) {
-        return v * 12.92;
-    }
-    return 1.055 * pow(v, 1.0 / 2.4) - 0.055;
 }
 
 @fragment
@@ -1249,15 +1366,27 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
     return out;
 }
 
+const DXT1_MASK_ALPHA_MIN: f32 = 0.14;
+const DXT1_MASK_ALPHA_MAX: f32 = 0.32;
+
 fn eval_tctext(uv: vec2<f32>) -> vec4<f32> {
     let m = textureSample(names_tex, tex_sampler, uv);
-    let opacity = m.b * u.uv_alpha.z;
+    // Crisp anti-aliased DXT1 silhouette ramp (UNVERIFIED host calibration; Flaw #26a):
+    // suppresses DXT1 block-compression dark-grey bleed (`<= 0.14`) to 0.0 and smoothly
+    // transitions edge opacity across `0.14..0.32` without 1-bit fringes or rectangular halos.
+    let mask_alpha = smoothstep(DXT1_MASK_ALPHA_MIN, DXT1_MASK_ALPHA_MAX, m.b);
+    let opacity = mask_alpha * u.uv_alpha.z;
     if (opacity <= 0.002) {
         return vec4<f32>(0.0, 0.0, 0.0, 0.0);
     }
-    // Exact compiled D3D9 `Master_TCTextOverlay` equation (`RE-Shader-1`):
-    let base = mix(m.r * u.color_c.rgb, mix(u.color_a.rgb, u.color_b.rgb, m.r), m.g);
-    let g2 = m.g * m.g;
+    // Un-premultiply R/G against sampled mask coverage so DXT1 block interpolation and bilinear
+    // filtering against black background texels (`B = 0`) keep clean edge RGB without dark halos.
+    let inv_cov = 1.0 / clamp(m.b, DXT1_MASK_ALPHA_MIN, 1.0);
+    let mr = clamp(m.r * inv_cov, 0.0, 1.0);
+    let mg = clamp(m.g * inv_cov, 0.0, 1.0);
+    // Compiled D3D9 `Master_TCTextOverlay` equation (`RE-Shader-1`) on un-premultiplied channels:
+    let base = mix(mr * u.color_c.rgb, mix(u.color_a.rgb, u.color_b.rgb, mr), mg);
+    let g2 = mg * mg;
     let g4 = g2 * g2;
     let patch_w = clamp(8.0 * g4 * g4, 0.0, 1.0);
     let emissive = min(mix(base, u.patch_color.rgb, patch_w), vec3<f32>(4.0));
@@ -2121,13 +2250,35 @@ mod tests {
             ..TcTextOverlayParams::default()
         };
 
-        // Outside artwork (`B = 0`): strictly transparent (`opacity = m.b = 0.0`).
+        // Outside artwork (`B = 0`) and DXT1 dark-grey noise (`B <= 0.14` => `<= 35`): strictly 0.
         let outside = decode_tctext_pixel([0, 0, 0], &params);
         assert_eq!(outside[3], 0.0, "zero blue channel must decode to alpha 0");
+        let dxt1_noise = decode_tctext_pixel([0, 12, 35], &params);
+        assert_eq!(
+            dxt1_noise,
+            [0.0, 0.0, 0.0, 0.0],
+            "DXT1 bleed <= 0.14 must suppress to zero RGBA"
+        );
 
-        // Half blue channel (`B = 128`): exact linear `opacity = 128 / 255` (no smoothstep warp).
-        let half_alpha = decode_tctext_pixel([0, 128, 128], &params);
-        assert!((half_alpha[3] - (128.0 / 255.0)).abs() < 1e-5);
+        // Midpoint of smoothstep ramp (`B = 59` => `0.2314` in `0.14..0.32`): smooth mid-alpha
+        // with un-premultiplied RGB color recovery (no dark halo).
+        let mid_alpha = decode_tctext_pixel([0, 30, 59], &params);
+        assert!(
+            mid_alpha[3] > 0.45 && mid_alpha[3] < 0.60,
+            "mid ramp blue channel must decode to smooth mid alpha, got {:?}",
+            mid_alpha[3]
+        );
+        assert!(
+            mid_alpha[0] > 0.45,
+            "un-premultiplied mid-edge pixel must retain vibrant color_a red, got {:?}",
+            mid_alpha[0]
+        );
+
+        // Upper ramp knee and above (`B = 82` => `0.3216`, `B = 128`): full opacity `1.0`.
+        let upper_knee = decode_tctext_pixel([0, 128, 82], &params);
+        assert!((upper_knee[3] - 1.0).abs() < 1e-5);
+        let half_blue = decode_tctext_pixel([0, 128, 128], &params);
+        assert!((half_blue[3] - 1.0).abs() < 1e-5);
 
         // Ink outline (`B = 255, G = 0, R = 0`): exact `[0, 0, 0, 1]`.
         let outline = decode_tctext_pixel([0, 0, 255], &params);
@@ -2523,6 +2674,336 @@ mod tests {
         assert!(
             warm_title_pixels > 50,
             "expected warm orange decoded title pixels on left card region, got {warm_title_pixels}"
+        );
+    }
+
+    #[test]
+    fn dxt1_mask_smoothstep_suppresses_noise_transitions_smoothly_and_saturates() {
+        // Dark DXT1 compression noise (`<= 0.14`) and non-finite inputs must suppress to strictly 0.
+        for &noise in &[
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            -0.5,
+            0.0,
+            0.05,
+            0.10,
+            0.139,
+            0.14,
+        ] {
+            assert_eq!(
+                eval_dxt1_mask_alpha(noise),
+                0.0,
+                "noise mask {:?} must suppress to alpha 0.0",
+                noise
+            );
+            assert_eq!(
+                eval_dxt1_mask_alpha_u8(noise),
+                0,
+                "noise mask {:?} must quantize to alpha 0",
+                noise
+            );
+        }
+
+        // Exact midpoint of `[0.14, 0.32]` (`0.23`) maps to smooth mid-alpha `0.5` (`128`).
+        let mid = eval_dxt1_mask_alpha(0.23);
+        assert!(
+            (mid - 0.5).abs() < 1e-5,
+            "midpoint 0.23 must evaluate to 0.5, got {:?}",
+            mid
+        );
+        assert_eq!(eval_dxt1_mask_alpha_u8(0.23), 128);
+
+        // Smooth monotonic anti-aliased transition across `(0.14, 0.32)` with cubic Hermite symmetry.
+        let samples = [0.15_f32, 0.18, 0.21, 0.23, 0.25, 0.28, 0.31];
+        let mut prev = 0.0_f32;
+        for &s in &samples {
+            let a = eval_dxt1_mask_alpha(s);
+            assert!(
+                a > prev && a < 1.0,
+                "ramp must rise smoothly at {:?}: got {:?} after {:?}",
+                s,
+                a,
+                prev
+            );
+            prev = a;
+        }
+        let sym = eval_dxt1_mask_alpha(0.18) + eval_dxt1_mask_alpha(0.28);
+        assert!(
+            (sym - 1.0).abs() < 1e-5,
+            "smoothstep ramp must be symmetric around 0.23, got sum {:?}",
+            sym
+        );
+
+        // Upper edge (`>= 0.32`) reaches full opacity (`1.0` / `255`).
+        for &opaque in &[0.32_f32, 0.35, 0.5, 0.85, 1.0, 1.5] {
+            assert!(
+                (eval_dxt1_mask_alpha(opaque) - 1.0).abs() < 1e-5,
+                "opaque mask {:?} must saturate to 1.0",
+                opaque
+            );
+            assert_eq!(eval_dxt1_mask_alpha_u8(opaque), 255);
+        }
+    }
+
+    #[test]
+    fn dxt1_unpremultiply_and_cutout_bake_remove_dark_edge_halos() {
+        // Dark DXT1 grey bleed (`<= 0.14` => `<= 35/255`) gets suppressed to zero RGBA.
+        assert_eq!(eval_backdrop_strip_alpha([30, 32, 35]), 0.0);
+        assert_eq!(unpremultiply_dxt1_edge_rgb([30, 32, 35], 35.0 / 255.0), [0, 0, 0]);
+        assert_eq!(unpremultiply_dxt1_edge_rgb([255, 255, 255], f32::NAN), [0, 0, 0]);
+
+        // Mid-edge pixel of a bright orange (`[255, 128, 0]`) blended 23% against black (`[59, 29, 0]`):
+        // alpha is smooth mid (~0.51) and RGB un-premultiplies back to vibrant orange without halo.
+        let edge_alpha = eval_backdrop_strip_alpha([59, 29, 0]);
+        assert!(
+            edge_alpha > 0.45 && edge_alpha < 0.60,
+            "expected smooth mid strip alpha, got {:?}",
+            edge_alpha
+        );
+        let clean_rgb = unpremultiply_dxt1_edge_rgb([59, 29, 0], 59.0 / 255.0);
+        assert_eq!(clean_rgb[0], 255);
+        assert!(clean_rgb[1] >= 120 && clean_rgb[1] <= 130, "got {:?}", clean_rgb);
+        assert_eq!(clean_rgb[2], 0);
+
+        // Full synthetic 3x1 texture baked with luma cutout and blue-mask cutout.
+        let luma_tex = DecodedRgbaTexture::new(
+            3,
+            1,
+            vec![
+                28, 30, 34, 255, // DXT1 background noise (<= 0.14) -> alpha 0, RGB 0
+                59, 29, 0, 255, // Anti-aliased orange edge (0.231) -> mid alpha, clean orange
+                180, 90, 40, 255, // Solid interior (>= 0.32) -> alpha 255
+            ],
+        )
+        .unwrap();
+        let baked_luma = luma_tex.bake_dxt1_luma_cutout();
+        assert_eq!(&baked_luma.rgba[0..4], &[0, 0, 0, 0]);
+        assert!(baked_luma.rgba[7] > 110 && baked_luma.rgba[7] < 155);
+        assert_eq!(baked_luma.rgba[4], 255);
+        assert_eq!(baked_luma.rgba[11], 255);
+
+        let mask_tex = DecodedRgbaTexture::new(
+            3,
+            1,
+            vec![
+                0, 12, 35, 255, // DXT1 noise B=35 (0.137 <= 0.14) -> alpha 0
+                0, 59, 59, 255, // Bright patch edge blended 23% with black -> mid alpha, clean G=255
+                0, 128, 255, 255, // Opaque body -> alpha 255, RGB unchanged
+            ],
+        )
+        .unwrap();
+        let baked_mask = mask_tex.bake_dxt1_blue_mask_alpha();
+        assert_eq!(&baked_mask.rgba[0..4], &[0, 0, 0, 0]);
+        assert!(baked_mask.rgba[7] > 110 && baked_mask.rgba[7] < 155);
+        assert_eq!(baked_mask.rgba[5], 255);
+        assert_eq!(&baked_mask.rgba[8..12], &[0, 128, 255, 255]);
+
+        // `decode_tctext_pixel` preserves crisp black ink edges while un-premultiplying bright patch edges.
+        let params = TcTextOverlayParams {
+            color_a: [1.0, 0.25, 0.0, 1.0],
+            patch_color: [0.98, 0.99, 1.0, 1.0],
+            ..TcTextOverlayParams::default()
+        };
+        let ink_edge = decode_tctext_pixel([0, 0, 59], &params);
+        assert!(ink_edge[3] > 0.45 && ink_edge[3] < 0.60);
+        assert!(ink_edge[0].abs() < 1e-5 && ink_edge[1].abs() < 1e-5 && ink_edge[2].abs() < 1e-5);
+
+        let patch_edge = decode_tctext_pixel([0, 59, 59], &params);
+        assert!(patch_edge[3] > 0.45 && patch_edge[3] < 0.60);
+        for i in 0..3 {
+            assert!(
+                (patch_edge[i] - params.patch_color[i]).abs() < 1e-4,
+                "un-premultiplied patch edge ch {i}: got {:?}, expected {:?}",
+                patch_edge[i],
+                params.patch_color[i]
+            );
+        }
+    }
+
+    #[test]
+    fn wgpu_dxt1_noise_background_produces_zero_dark_halo_on_bright_target() {
+        let instance = wgpu::Instance::new(
+            wgpu::InstanceDescriptor::new_without_display_handle_from_env(),
+        );
+        let adapter = crate::executor::block_on(instance.request_adapter(
+            &wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                force_fallback_adapter: false,
+                ..Default::default()
+            },
+        ))
+        .ok()
+        .or_else(|| {
+            crate::executor::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+            .ok()
+        });
+        let Some(adapter) = adapter else {
+            return;
+        };
+        let Ok((device, queue)) =
+            crate::executor::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        else {
+            return;
+        };
+
+        // Fill `names_texture` entirely with DXT1 dark-grey background bleed (`B = 34` => 0.133 <= 0.14)
+        // except a tiny bright core patch in the center, and fill `bg_rgba` with DXT1 dark-grey noise
+        // (`[30, 32, 34]`, <= 0.14) with zero grunge so neither shader may darken bright snow behind it.
+        let mut names_rgba = vec![0u8; 64 * 64 * 4];
+        for px in names_rgba.chunks_exact_mut(4) {
+            px.copy_from_slice(&[0, 10, 34, 255]);
+        }
+        for y in 12..20 {
+            for x in 20..44 {
+                let i = (y * 64 + x) * 4;
+                names_rgba[i..i + 4].copy_from_slice(&[0, 220, 255, 255]);
+            }
+        }
+        let mut bg_rgba = vec![0u8; 64 * 32 * 4];
+        for px in bg_rgba.chunks_exact_mut(4) {
+            px.copy_from_slice(&[30, 32, 34, 255]);
+        }
+
+        let synthetic = CookedBossTitleCardAssets {
+            boss_slug: "synth_dxt1_halo".to_string(),
+            names_texture: DecodedRgbaTexture::new(64, 64, names_rgba).unwrap(),
+            background_texture: Some(DecodedRgbaTexture::new(64, 32, bg_rgba).unwrap()),
+            shared_grunge_texture: None,
+            smoke_noise_texture: None,
+            title_params: TcTextOverlayParams {
+                color_a: [1.0, 0.35, 0.05, 1.0],
+                ..TcTextOverlayParams::default()
+            },
+            flavor_params: TcTextOverlayParams::default_flavor(),
+            background_params: TcBackgroundParams::default(),
+            source_package: "Synth_Halo.upk".to_string(),
+        };
+
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let mut renderer = TitleCardTextureRenderer::new(&device, &queue, format, None);
+        renderer.upload_boss(&device, &queue, &synthetic);
+
+        let target_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("titlecard dxt1 halo target"),
+            size: wgpu::Extent3d {
+                width: 256,
+                height: 144,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let target_view = target_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let card = BossIntroCardView {
+            boss_id: "synth_dxt1_halo".to_string(),
+            title: "SYNTH HALO".to_string(),
+            tagline: String::new(),
+            theme: BossIntroCardTheme::ArcticBeast,
+            progress: 0.45,
+            freeze_alpha: 1.0,
+        };
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("titlecard dxt1 halo encoder"),
+        });
+        {
+            let _clear = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("clear bright snow"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &target_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.85,
+                            g: 0.90,
+                            b: 0.95,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                occlusion_query_set: None,
+                timestamp_writes: None,
+                multiview_mask: None,
+            });
+        }
+        assert!(renderer.encode(&queue, &mut encoder, &target_view, (256, 144), &card));
+
+        let bytes_per_row = 256 * 4;
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("titlecard dxt1 halo readback"),
+            size: u64::from(bytes_per_row * 144),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &target_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: Some(144),
+                },
+            },
+            wgpu::Extent3d {
+                width: 256,
+                height: 144,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit([encoder.finish()]);
+
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
+        rx.recv().unwrap().unwrap();
+        let pixels = slice.get_mapped_range().unwrap().to_vec();
+        readback.unmap();
+
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 256 + x) * 4;
+            [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+        };
+
+        // Reference bright snow pixel outside both title and backdrop quads.
+        let snow_ref = px(230, 72);
+        // Flavor quad region (`y = 100`, `x = 55`) only carries DXT1 noise (`B = 34 <= 0.14`) and
+        // dark-grey backdrop noise (`[30, 32, 34] <= 0.14`): must match bright snow identically!
+        let flavor_noise_px = px(55, 100);
+        assert_eq!(
+            flavor_noise_px, snow_ref,
+            "DXT1 noise <= 0.14 must not darken bright snow background (got {:?}, snow {:?})",
+            flavor_noise_px, snow_ref
+        );
+        // Outer corner of title quad (`x = 20, y = 62`) also has only DXT1 noise: zero dark halo!
+        let title_margin_px = px(20, 62);
+        assert_eq!(
+            title_margin_px, snow_ref,
+            "DXT1 title margin bleed <= 0.14 must remain transparent (got {:?}, snow {:?})",
+            title_margin_px, snow_ref
         );
     }
 
