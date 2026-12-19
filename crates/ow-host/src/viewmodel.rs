@@ -25,12 +25,12 @@
 use std::path::Path;
 
 use ow_assets::anim_seq::{load_anim_set, load_siren_hands_anim_sets};
-use ow_assets::animation::AnimSet;
+use ow_assets::animation::{AnimSet, BoundClip};
 use ow_assets::gestalt_mesh::{
     AssembledGestaltMesh, DecodedGestaltDef, GestaltMeshError, GestaltPartInfo,
     GestaltSocketMapping, assemble_gestalt_weapon, decode_gestalt_def, filter_gestalt_mesh,
 };
-use ow_assets::skeletal::SkeletalMesh;
+use ow_assets::skeletal::{BoneTransform, SkeletalMesh};
 use ow_assets::skeletal_lods::{NativeSkeletalMesh, lod0_to_skeletal_mesh};
 use ow_assets::texture::{GpuTexture, TextureAsset, read_texture, read_texture_for_gpu};
 use ow_core::num::{acos_f64, cos_f64, exp_f64, pow_f32, sin_f64, sqrt_f64, trunc_i32_f64};
@@ -44,7 +44,8 @@ use ow_package::schema::SchemaTyper;
 
 use crate::anim::arms::{
     Arms, ArmsAction, ArmsLayer, CAMERA_BONE, NativeFireClip, NativeHandsClips,
-    NativeHandsExtendedClips, NativeWeaponClips, WeaponSocketTransform, foreground_fov_for_stance,
+    NativeHandsExtendedClips, NativeWeaponClips, WeaponSocketTransform,
+    canonical_weapon_manufacturer_key, foreground_fov_for_stance,
 };
 use crate::anim::gpu::{
     DEFAULT_SKINNED_INK_STRENGTH, DEFAULT_SKINNED_RIM_STRENGTH, DEFAULT_SKINNED_SPECULAR_INTENSITY,
@@ -55,7 +56,7 @@ use crate::anim::gpu::{
 use crate::anim::math::{
     Quat, conjugate, mul as quat_mul, normalize as quat_norm, rigid_inverse, rotate as quat_rotate,
 };
-use crate::anim::pose::{Local, Pose, Skeleton};
+use crate::anim::pose::{Local, Pose, Skeleton, Wrap};
 use crate::anim::skin::skin_matrices;
 use crate::anim::tree::report::HANDS_TREE;
 use crate::anim::tree::{ClipLibrary, TreeDef, load_tree};
@@ -3599,8 +3600,309 @@ impl WeaponVisualKey {
     }
 }
 
-/// One weapon slot's assembled 3D Gestalt mesh, live GPU material specs, skeleton, and lazily uploaded GPU
-/// [`SkinnedMesh`].
+/// Bound cooked weapon `AnimSequence` clips for a [`WeaponVisualSlot`], decoded from its cooked
+/// `WeaponAnimSet` (e.g. `Startup.upk` `Anim_1st_Person.{Pistol,SMG,AssaultRifle,Shotgun,SniperRifle,RocketLauncher}`
+/// or a custom DLC `WeaponTypeDefinition.WeaponAnimSet`).
+///
+/// **Status (`AGENTS.md` rule 7):** Cooked sequence binding and host playback sync remain **UNVERIFIED** in the
+/// running game.
+#[derive(Debug, Clone, Default)]
+pub struct WeaponAnimClips {
+    pub fire_clip: Option<BoundClip>,
+    pub reload_clip: Option<BoundClip>,
+    pub reload_fast_clip: Option<BoundClip>,
+    pub idle_clip: Option<BoundClip>,
+    pub equip_clip: Option<BoundClip>,
+    /// Source `AnimSet` UE3 object path from which these clips were bound, when resolved.
+    pub anim_set_path: Option<String>,
+}
+
+impl WeaponAnimClips {
+    /// Whether at least one cooked weapon clip (`fire`, `reload`, `reload_fast`, `idle`, or `equip`) is bound.
+    pub fn has_any(&self) -> bool {
+        self.fire_clip.is_some()
+            || self.reload_clip.is_some()
+            || self.reload_fast_clip.is_some()
+            || self.idle_clip.is_some()
+            || self.equip_clip.is_some()
+    }
+
+    pub fn has_fire_clip(&self) -> bool {
+        self.fire_clip.is_some()
+    }
+
+    pub fn has_reload_clip(&self) -> bool {
+        self.reload_clip.is_some() || self.reload_fast_clip.is_some()
+    }
+
+    pub fn has_idle_clip(&self) -> bool {
+        self.idle_clip.is_some()
+    }
+
+    /// Selects the normal vs `_Fast` reload clip matching `Arms`'s `reload_for_manufacturer` timing heuristic
+    /// so weapon magazine/cylinder/slide motion stays in lockstep with Maya's hands (**UNVERIFIED** live).
+    pub fn select_reload_clip(&self, duration_sec: f64) -> Option<&BoundClip> {
+        match (self.reload_clip.as_ref(), self.reload_fast_clip.as_ref()) {
+            (Some(normal), Some(fast)) => {
+                if duration_sec.is_finite() && duration_sec > 0.0 {
+                    let n_dur = weapon_clip_duration_secs(normal);
+                    let f_dur = weapon_clip_duration_secs(fast);
+                    if f_dur > 0.0 && f_dur < n_dur * 0.95 && duration_sec <= f_dur * 1.15 {
+                        return Some(fast);
+                    }
+                }
+                Some(normal)
+            }
+            (Some(normal), None) => Some(normal),
+            (None, Some(fast)) => Some(fast),
+            (None, None) => None,
+        }
+    }
+}
+
+/// Default `Startup.upk` first-person weapon `AnimSet` path for each [`WeaponFamily`] (`WeaponTypeDefinition.WeaponAnimSet`).
+pub const fn default_weapon_anim_set_path(family: WeaponFamily) -> &'static str {
+    match family {
+        WeaponFamily::Pistol => "Anim_1st_Person.Pistol",
+        WeaponFamily::Smg => "Anim_1st_Person.SMG",
+        WeaponFamily::AssaultRifle => "Anim_1st_Person.AssaultRifle",
+        WeaponFamily::Shotgun => "Anim_1st_Person.Shotgun",
+        WeaponFamily::SniperRifle => "Anim_1st_Person.SniperRifle",
+        WeaponFamily::Launcher => "Anim_1st_Person.RocketLauncher",
+    }
+}
+
+fn weapon_anim_manufacturer_token(manufacturer: &str) -> Option<&'static str> {
+    match canonical_weapon_manufacturer_key(manufacturer)? {
+        "bandit" => Some("BanditMade"),
+        "dahl" => Some("Dahl"),
+        "hyperion" => Some("Hyperion"),
+        "jakobs" => Some("Jakobs"),
+        "maliwan" => Some("Maliwan"),
+        "tediore" => Some("Tediore"),
+        "torgue" => Some("Torgue"),
+        "vladof" => Some("Vladof"),
+        _ => None,
+    }
+}
+
+fn weapon_clip_duration_secs(clip: &BoundClip) -> f64 {
+    let rate = f64::from(clip.frame_rate);
+    if clip.frame_count == 0 || !(rate.is_finite() && rate > 0.0) {
+        return 0.0;
+    }
+    if clip.frame_count <= 1 {
+        return 1.0 / rate;
+    }
+    ((clip.frame_count - 1) as f64) / rate
+}
+
+/// Binds sequence `seq_idx` of a cooked weapon `AnimSet` onto `mesh`.
+///
+/// Tries exact [`AnimSet::bind`] first; if a track bone differs only in ASCII case or is absent on a
+/// non-Gestalt weapon skeleton, falls back to tolerant case-insensitive binding using the exact same
+/// parent-conjugated [`BoneTransform`] convention as [`AnimSet::bind`], requiring at least one matched track.
+pub fn bind_weapon_anim_sequence(
+    set: &AnimSet,
+    seq_idx: usize,
+    mesh: &SkeletalMesh,
+) -> Option<BoundClip> {
+    if let Ok(bound) = set.bind(seq_idx, mesh) {
+        return Some(bound);
+    }
+    let seq = set.sequences.get(seq_idx)?;
+    if seq.frame_count == 0 || !(seq.frame_rate.is_finite() && seq.frame_rate > 0.0) {
+        return None;
+    }
+    let tracks_n = set.track_bones.len();
+    if tracks_n == 0 || seq.keys.len() < seq.frame_count.saturating_mul(tracks_n) {
+        return None;
+    }
+    let mut exact_by_name: DetMap<&str, usize> = DetMap::new();
+    let mut lower_by_name: DetMap<String, usize> = DetMap::new();
+    for (idx, bone) in mesh.bones.iter().enumerate() {
+        exact_by_name.insert(bone.name.as_str(), idx);
+        lower_by_name
+            .entry(bone.name.to_ascii_lowercase())
+            .or_insert(idx);
+    }
+    let mut tracks: Vec<Option<Vec<BoneTransform>>> = vec![None; mesh.bones.len()];
+    let mut matched_tracks = 0usize;
+    for (t, name) in set.track_bones.iter().enumerate() {
+        let Some(&bone) = exact_by_name
+            .get(name.as_str())
+            .or_else(|| lower_by_name.get(&name.to_ascii_lowercase()))
+        else {
+            continue;
+        };
+        if tracks[bone].is_some() {
+            continue;
+        }
+        let mut keys = Vec::with_capacity(seq.frame_count);
+        for frame in 0..seq.frame_count {
+            let k = seq.key(frame, t, tracks_n)?;
+            let rotation = if mesh.bones[bone].parent.is_some() {
+                [-k.rotation[0], -k.rotation[1], -k.rotation[2], k.rotation[3]]
+            } else {
+                k.rotation
+            };
+            keys.push(BoneTransform::new(rotation, k.translation));
+        }
+        tracks[bone] = Some(keys);
+        matched_tracks += 1;
+    }
+    if matched_tracks == 0 {
+        return None;
+    }
+    Some(BoundClip::new(
+        seq.name.clone(),
+        seq.frame_rate,
+        seq.frame_count,
+        tracks,
+    ))
+}
+
+fn bind_first_weapon_named(
+    set: &AnimSet,
+    mesh: &SkeletalMesh,
+    candidates: &[&str],
+) -> Option<BoundClip> {
+    for &want in candidates {
+        if let Some(idx) = set
+            .sequences
+            .iter()
+            .position(|s| s.name.eq_ignore_ascii_case(want))
+            && let Some(bound) = bind_weapon_anim_sequence(set, idx, mesh)
+        {
+            return Some(bound);
+        }
+    }
+    None
+}
+
+fn is_procedural_slide_or_bolt_bone(lower: &str) -> bool {
+    if lower == "root" || lower == "weaponoffset" || lower.contains("scope") || lower.contains("release")
+    {
+        return false;
+    }
+    matches!(
+        lower,
+        "slide" | "slider" | "bolt" | "charginghandle" | "chargehandle" | "pump"
+    ) || lower.contains("slide")
+        || lower.contains("bolt")
+        || lower.contains("charginghandle")
+        || lower.contains("chargehandle")
+}
+
+fn is_procedural_cylinder_bone(lower: &str) -> bool {
+    if lower == "root" || lower == "weaponoffset" {
+        return false;
+    }
+    lower == "cylinder"
+        || lower.contains("cylinder")
+        || lower.contains("spinner")
+        || lower == "hyperion_shellrotate"
+}
+
+fn is_procedural_mag_bone(lower: &str) -> bool {
+    if lower == "root"
+        || lower == "weaponoffset"
+        || lower.contains("release")
+        || lower.contains("spinner")
+        || lower.contains("bullet")
+    {
+        return false;
+    }
+    lower == "mag"
+        || lower == "clip"
+        || lower.starts_with("mag")
+        || lower.starts_with("clip_")
+        || lower.ends_with("_clip")
+        || lower.ends_with("_mag")
+}
+
+/// Procedural recoil slide-kick / cylinder-advance / mag-drop fallback (**UNVERIFIED** stand-in) used ONLY when
+/// no cooked `AnimSequence` clip was bound for the requested action AND the weapon skeleton contains a
+/// recognizable non-root `Slide` / `Bolt` / `Cylinder` / `Mag` bone.
+fn procedural_weapon_action_pose(
+    skeleton: &Skeleton,
+    action: ArmsAction,
+    frac: f64,
+) -> Option<Pose> {
+    if !frac.is_finite() || frac <= 1e-6 || frac >= 1.0 - 1e-6 {
+        return None;
+    }
+    let mut locals = skeleton.bind.clone();
+    let mut modified = false;
+    match action {
+        ArmsAction::Fire => {
+            // Fast blowback peak at 25% of action duration, smooth return to battery at 100% (UNVERIFIED stand-in).
+            let kick = if frac < 0.25 {
+                sin_f64(std::f64::consts::FRAC_PI_2 * (frac / 0.25))
+            } else {
+                sin_f64(std::f64::consts::FRAC_PI_2 * ((1.0 - frac) / 0.75))
+            }
+            .clamp(0.0, 1.0);
+            if kick <= 1e-6 {
+                return None;
+            }
+            for (idx, name) in skeleton.names.iter().enumerate() {
+                if idx == 0 || skeleton.parents[idx].is_none() {
+                    continue;
+                }
+                let lower = name.to_ascii_lowercase();
+                if is_procedural_slide_or_bolt_bone(&lower) {
+                    // BL2 weapon barrel points along -Y, so +Y kicks the slide/bolt cleanly toward the shooter.
+                    locals[idx].translation[1] += 3.2 * kick;
+                    modified = true;
+                } else if is_procedural_cylinder_bone(&lower) {
+                    let spin = quat_from_axis_angle([0.0, 1.0, 0.0], (std::f64::consts::PI / 3.0) * kick);
+                    if let Some(rot) = quat_norm(quat_mul(locals[idx].rotation, spin)) {
+                        locals[idx].rotation = rot;
+                        modified = true;
+                    }
+                }
+            }
+        }
+        ArmsAction::Reload => {
+            let env = sin_f64(std::f64::consts::PI * frac).clamp(0.0, 1.0);
+            if env <= 1e-6 {
+                return None;
+            }
+            for (idx, name) in skeleton.names.iter().enumerate() {
+                if idx == 0 || skeleton.parents[idx].is_none() {
+                    continue;
+                }
+                let lower = name.to_ascii_lowercase();
+                if is_procedural_mag_bone(&lower) {
+                    locals[idx].translation[2] -= 5.5 * env;
+                    modified = true;
+                } else if is_procedural_cylinder_bone(&lower) {
+                    let spin = quat_from_axis_angle([0.0, 1.0, 0.0], std::f64::consts::PI * env);
+                    if let Some(rot) = quat_norm(quat_mul(locals[idx].rotation, spin)) {
+                        locals[idx].rotation = rot;
+                        modified = true;
+                    }
+                } else if is_procedural_slide_or_bolt_bone(&lower) && frac > 0.72 && frac < 0.96 {
+                    let rack_u = (frac - 0.72) / 0.24;
+                    let rack = sin_f64(std::f64::consts::PI * rack_u).clamp(0.0, 1.0);
+                    if rack > 1e-6 {
+                        locals[idx].translation[1] += 3.0 * rack;
+                        modified = true;
+                    }
+                }
+            }
+        }
+        _ => return None,
+    }
+    if !modified {
+        return None;
+    }
+    skeleton.pose_from_locals(locals).ok()
+}
+
+/// One weapon slot's assembled 3D Gestalt mesh, live GPU material specs, skeleton, cooked weapon animation
+/// clips, and lazily uploaded GPU [`SkinnedMesh`].
 pub struct WeaponVisualSlot {
     pub title: String,
     pub family: WeaponFamily,
@@ -3609,6 +3911,13 @@ pub struct WeaponVisualSlot {
     pub skeleton: Skeleton,
     pub bind_pose: Pose,
     pub bind_palette: Vec<Mat4>,
+    /// Live per-frame GPU bone skinning palette updated by [`WeaponVisualSlot::sync_action_animation`]
+    /// (initialized to [`Self::bind_palette`]; resets cleanly to [`Self::bind_palette`] when idle).
+    pub anim_palette: Vec<Mat4>,
+    /// Bound cooked weapon `AnimSequence` clips (`fire_clip`, `reload_clip`, `reload_fast_clip`, `idle_clip`,
+    /// `equip_clip`) decoded from `WeaponAnimSet` (**UNVERIFIED**).
+    pub anim_clips: WeaponAnimClips,
+    anim_pose: Option<Pose>,
     pub materials: Vec<SkinnedMaterialSpec>,
     gpu: Option<SkinnedMesh>,
 }
@@ -3627,6 +3936,7 @@ impl WeaponVisualSlot {
             .iter()
             .map(Affine::to_engine)
             .collect();
+        let anim_palette = bind_palette.clone();
         Ok(Self {
             title: title.into(),
             family,
@@ -3635,6 +3945,9 @@ impl WeaponVisualSlot {
             skeleton,
             bind_pose,
             bind_palette,
+            anim_palette,
+            anim_clips: WeaponAnimClips::default(),
+            anim_pose: None,
             materials,
             gpu: None,
         })
@@ -3643,6 +3956,159 @@ impl WeaponVisualSlot {
     pub fn with_key(mut self, key: WeaponVisualKey) -> Self {
         self.key = Some(key);
         self
+    }
+
+    /// Attaches bound cooked weapon `AnimSequence` clips (`fire_clip`, `reload_clip`, `idle_clip`, etc.).
+    pub fn with_anim_clips(mut self, clips: WeaponAnimClips) -> Self {
+        self.anim_clips = clips;
+        self
+    }
+
+    /// Replaces the bound cooked weapon `AnimSequence` clips on this slot and resets live skinning to bind pose.
+    pub fn set_anim_clips(&mut self, clips: WeaponAnimClips) {
+        self.anim_clips = clips;
+        self.reset_anim_to_bind();
+    }
+
+    /// Bound cooked weapon `AnimSequence` clips on this slot.
+    pub fn anim_clips(&self) -> &WeaponAnimClips {
+        &self.anim_clips
+    }
+
+    /// Active bone skinning palette for GPU upload (`&self.anim_palette` when populated and matching bone count,
+    /// cleanly falling back to `&self.bind_palette`).
+    pub fn active_palette(&self) -> &[Mat4] {
+        if self.anim_palette.len() == self.bind_palette.len() && !self.anim_palette.is_empty() {
+            &self.anim_palette
+        } else {
+            &self.bind_palette
+        }
+    }
+
+    /// Resets the weapon's live animation palette and pose cleanly back to bind pose.
+    pub fn reset_anim_to_bind(&mut self) {
+        self.anim_palette.clone_from(&self.bind_palette);
+        self.anim_pose = None;
+    }
+
+    fn sample_weapon_clip_pose(
+        &self,
+        clip: &BoundClip,
+        elapsed_sec: f64,
+        duration_sec: f64,
+        wrap: Wrap,
+    ) -> Option<Pose> {
+        let clip_dur = weapon_clip_duration_secs(clip);
+        if !(clip_dur.is_finite() && clip_dur > 0.0) {
+            return None;
+        }
+        let sample_t = match wrap {
+            Wrap::Loop => elapsed_sec,
+            Wrap::Clamp => {
+                if duration_sec > 1e-6 {
+                    (elapsed_sec / duration_sec).clamp(0.0, 1.0) * clip_dur
+                } else {
+                    elapsed_sec.clamp(0.0, clip_dur)
+                }
+            }
+        };
+        self.skeleton.sample(clip, sample_t, wrap).ok()
+    }
+
+    fn apply_pose_to_anim_palette(&mut self, pose: Pose) {
+        let matrices = skin_matrices(&self.skeleton, &pose);
+        if matrices.len() != self.bind_palette.len() || !matrices.iter().all(Affine::is_finite) {
+            self.reset_anim_to_bind();
+            return;
+        }
+        self.anim_palette.clear();
+        self.anim_palette.extend(matrices.iter().map(Affine::to_engine));
+        self.anim_pose = Some(pose);
+    }
+
+    /// Evaluates the weapon's bone animation for `(action, elapsed_sec, duration_sec)` into `self.anim_palette`:
+    /// - `ArmsAction::Fire`: samples cooked `fire_clip` (scaled to `duration_sec`), falling back to procedural
+    ///   slide/bolt/cylinder recoil (`UNVERIFIED` stand-in) only when no cooked clip is bound and a recognizable
+    ///   bone exists, else `&self.bind_palette`.
+    /// - `ArmsAction::Reload`: samples cooked `reload_clip` / `reload_fast_clip` (scaled to `duration_sec`),
+    ///   falling back to procedural mag/cylinder/slide motion (`UNVERIFIED` stand-in) when no cooked clip is
+    ///   bound, else `&self.bind_palette`.
+    /// - `ArmsAction::Equip`: samples cooked `equip_clip` if bound, else resets cleanly to bind pose.
+    /// - `ArmsAction::Idle` (or non-weapon actions): samples looping `idle_clip` when `elapsed_sec > 0.0` and
+    ///   bound, else resets cleanly to `bind_palette`.
+    pub fn sync_action_animation(
+        &mut self,
+        action: ArmsAction,
+        elapsed_sec: f64,
+        duration_sec: f64,
+    ) {
+        if !elapsed_sec.is_finite() || elapsed_sec < 0.0 || !duration_sec.is_finite() {
+            self.reset_anim_to_bind();
+            return;
+        }
+        let frac = if duration_sec > 1e-6 {
+            (elapsed_sec / duration_sec).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        match action {
+            ArmsAction::Fire => {
+                if let Some(clip) = self.anim_clips.fire_clip.as_ref()
+                    && let Some(pose) =
+                        self.sample_weapon_clip_pose(clip, elapsed_sec, duration_sec, Wrap::Clamp)
+                {
+                    self.apply_pose_to_anim_palette(pose);
+                    return;
+                }
+                if let Some(pose) =
+                    procedural_weapon_action_pose(&self.skeleton, ArmsAction::Fire, frac)
+                {
+                    self.apply_pose_to_anim_palette(pose);
+                } else {
+                    self.reset_anim_to_bind();
+                }
+            }
+            ArmsAction::Reload => {
+                if let Some(clip) = self.anim_clips.select_reload_clip(duration_sec)
+                    && let Some(pose) =
+                        self.sample_weapon_clip_pose(clip, elapsed_sec, duration_sec, Wrap::Clamp)
+                {
+                    self.apply_pose_to_anim_palette(pose);
+                    return;
+                }
+                if let Some(pose) =
+                    procedural_weapon_action_pose(&self.skeleton, ArmsAction::Reload, frac)
+                {
+                    self.apply_pose_to_anim_palette(pose);
+                } else {
+                    self.reset_anim_to_bind();
+                }
+            }
+            ArmsAction::Equip => {
+                if let Some(clip) = self.anim_clips.equip_clip.as_ref()
+                    && let Some(pose) =
+                        self.sample_weapon_clip_pose(clip, elapsed_sec, duration_sec, Wrap::Clamp)
+                {
+                    self.apply_pose_to_anim_palette(pose);
+                } else {
+                    self.reset_anim_to_bind();
+                }
+            }
+            ArmsAction::Idle => {
+                if elapsed_sec > 0.0
+                    && let Some(clip) = self.anim_clips.idle_clip.as_ref()
+                    && let Some(pose) =
+                        self.sample_weapon_clip_pose(clip, elapsed_sec, 0.0, Wrap::Loop)
+                {
+                    self.apply_pose_to_anim_palette(pose);
+                } else {
+                    self.reset_anim_to_bind();
+                }
+            }
+            ArmsAction::Melee | ArmsAction::PhaselockCast | ArmsAction::PhaselockMiss => {
+                self.reset_anim_to_bind();
+            }
+        }
     }
 
     /// Infers this weapon slot's [`WeaponOpticKind`] from its weapon family, Gestalt sight fragments, or title
@@ -3718,7 +4184,7 @@ impl WeaponVisualSlot {
     }
 
     /// Computes this weapon's world-space muzzle position via [`socket_world_affine`] on its mapped `"Muzzle"`
-    /// socket when present.
+    /// socket when present (tracking animated barrel bones when [`Self::sync_action_animation`] is active).
     pub fn muzzle_world_position(&self, weapon_world: &Affine) -> Option<[f32; 3]> {
         let muzzle = self.assembled.socket("Muzzle")?;
         let relative = Placement::new(
@@ -3727,9 +4193,10 @@ impl WeaponVisualSlot {
             1.0,
             muzzle.socket.relative_scale,
         );
+        let pose = self.anim_pose.as_ref().unwrap_or(&self.bind_pose);
         let world = socket_world_affine(
             &self.skeleton,
-            &self.bind_pose,
+            pose,
             weapon_world,
             &muzzle.socket.bone_name,
             &relative,
@@ -3906,8 +4373,28 @@ impl LoadoutVisuals {
 
     pub fn set_active(&mut self, index: usize) {
         if index < self.slots.len() && self.active != index {
+            if let Some(prev) = self.slots.get_mut(self.active).and_then(Option::as_mut) {
+                prev.reset_anim_to_bind();
+            }
             self.active = index;
+            if let Some(next) = self.slots.get_mut(self.active).and_then(Option::as_mut) {
+                next.reset_anim_to_bind();
+            }
             self.glow_impulse.reset();
+        }
+    }
+
+    /// Synchronizes the active weapon slot's skeletal bone animation (`Fire` slide blowback/bolt/pump/cylinder,
+    /// `Reload` mag eject/insert, `Equip`, or `Idle` reset) to `(action, elapsed_sec, duration_sec)` from
+    /// [`ArmsLayer::active_action_anim_state`] (**UNVERIFIED** in the running game).
+    pub fn sync_action_animation(
+        &mut self,
+        action: ArmsAction,
+        elapsed_sec: f64,
+        duration_sec: f64,
+    ) {
+        if let Some(slot) = self.slots.get_mut(self.active).and_then(Option::as_mut) {
+            slot.sync_action_animation(action, elapsed_sec, duration_sec);
         }
     }
 
@@ -4132,7 +4619,13 @@ impl LoadoutVisuals {
         let Some(arms_vp) = ArmsLayer::view_projection_with_fov(view, size, arms_fov) else {
             return Ok(());
         };
-        gpu.skin(queue, encoder, &slot.bind_palette, &weapon_world.to_engine())?;
+        let palette: &[Mat4] =
+            if slot.anim_palette.len() == slot.bind_palette.len() && !slot.anim_palette.is_empty() {
+                &slot.anim_palette
+            } else {
+                &slot.bind_palette
+            };
+        gpu.skin(queue, encoder, palette, &weapon_world.to_engine())?;
         if let Some(depth) = arms_depth {
             gpu.draw_into_depth(queue, encoder, target, depth, &arms_vp, lighting);
         } else {
@@ -4168,11 +4661,21 @@ pub fn load_loadout_visuals(
     library: &mut MaterialLibrary,
 ) -> (LoadoutVisuals, Vec<WeaponVisualReport>) {
     let mut base_cache: DetMap<String, NativeSkeletalMesh> = DetMap::new();
+    let mut anim_cache: DetMap<String, Option<AnimSet>> = DetMap::new();
     let mut slots: Vec<Option<WeaponVisualSlot>> = Vec::with_capacity(loadout.len());
     let mut reports: Vec<WeaponVisualReport> = Vec::with_capacity(loadout.len());
 
     for (idx, slot) in loadout.slots.iter().enumerate() {
-        match assemble_slot_visual(idx, slot, defs, space, scene, library, &mut base_cache) {
+        match assemble_slot_visual(
+            idx,
+            slot,
+            defs,
+            space,
+            scene,
+            library,
+            &mut base_cache,
+            &mut anim_cache,
+        ) {
             Ok((visual, rep)) => {
                 slots.push(Some(visual));
                 reports.push(rep);
@@ -4333,6 +4836,249 @@ fn try_assemble_nongestalt_slot(
     Err(last_err)
 }
 
+#[derive(Debug, Default)]
+struct CookedWeaponAnimSpec {
+    anim_set_path: Option<String>,
+    fire_entries: Vec<(String, Option<String>)>,
+    reload_normal_entries: Vec<(String, Option<String>)>,
+    reload_fast_entries: Vec<(String, Option<String>)>,
+    idle_entries: Vec<(String, Option<String>)>,
+    equip_entries: Vec<(String, Option<String>)>,
+}
+
+fn read_weapon_type_anim_spec(
+    wt_path: &str,
+    defs: &mut DefStore,
+    space: &mut ObjectSpace,
+) -> Option<CookedWeaponAnimSpec> {
+    let parsed = ObjectPath::parse(wt_path).ok()?;
+    let wt_obj = defs.find(space, &parsed).ok()??;
+    let Origin::Export {
+        package: wt_pkg_id,
+        index: wt_idx,
+    } = space.heap.get(wt_obj).ok()?.origin
+    else {
+        return None;
+    };
+    let wt_pkg = defs.packages().get(wt_pkg_id);
+    let mut typer = SchemaTyper::new_empty();
+    let _ = typer.add_text(
+        "WeaponIdleAnimations=StructProperty:WeaponAnimationData\n\
+         WeaponFireAnimations=StructProperty:WeaponAnimationData\n\
+         WeaponReloadAnimations=StructProperty:WeaponAnimationData\n\
+         WeaponEquipAnimations=StructProperty:WeaponAnimationData\n",
+    );
+    let walked = props::read_tagged(wt_pkg, wt_idx, 4, &typer).ok()?;
+
+    let extract_anim_array = |items: &[PropValue]| -> Vec<(String, Option<String>, bool)> {
+        let mut out = Vec::new();
+        for item in items {
+            let PropValue::Struct { fields, .. } = item else {
+                continue;
+            };
+            let mut anim_name: Option<String> = None;
+            let mut override_set: Option<String> = None;
+            let mut has_expr = false;
+            for f in fields {
+                match (f.name.as_str(), &f.value) {
+                    ("AnimationName", PropValue::Name(n))
+                        if !n.is_empty() && !n.eq_ignore_ascii_case("None") =>
+                    {
+                        anim_name = Some(n.clone());
+                    }
+                    ("AnimSet", PropValue::Object(r)) if *r != 0 => {
+                        if let Ok(path) = wt_pkg.path_of(*r)
+                            && !path.is_empty()
+                        {
+                            override_set = Some(path);
+                        }
+                    }
+                    ("Expression", PropValue::Object(r)) if *r != 0 => {
+                        has_expr = true;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(name) = anim_name {
+                out.push((name, override_set, has_expr));
+            }
+        }
+        out
+    };
+
+    let sort_unconditional_first = |mut list: Vec<(String, Option<String>, bool)>| -> Vec<(String, Option<String>)> {
+        list.sort_by_key(|(name, _, has_expr)| {
+            let is_var = name.to_ascii_lowercase().contains("_var");
+            (*has_expr, is_var)
+        });
+        list.into_iter().map(|(n, s, _)| (n, s)).collect()
+    };
+
+    let mut spec = CookedWeaponAnimSpec::default();
+    for entry in &walked.entries {
+        match (entry.name.as_str(), &entry.value) {
+            ("WeaponAnimSet", PropValue::Object(r)) if *r != 0 => {
+                if let Ok(path) = wt_pkg.path_of(*r)
+                    && !path.is_empty()
+                {
+                    spec.anim_set_path = Some(path);
+                }
+            }
+            ("WeaponFireAnimations", PropValue::Array(items)) => {
+                spec.fire_entries = sort_unconditional_first(extract_anim_array(items));
+            }
+            ("WeaponIdleAnimations", PropValue::Array(items)) => {
+                spec.idle_entries = sort_unconditional_first(extract_anim_array(items));
+            }
+            ("WeaponEquipAnimations", PropValue::Array(items)) => {
+                spec.equip_entries = sort_unconditional_first(extract_anim_array(items));
+            }
+            ("WeaponGrabAnimation", PropValue::Name(n))
+                if !n.is_empty() && !n.eq_ignore_ascii_case("None") =>
+            {
+                spec.equip_entries.push((n.clone(), None));
+            }
+            ("WeaponReloadAnimations", PropValue::Array(items)) => {
+                let mut normal = Vec::new();
+                let mut fast = Vec::new();
+                for row in extract_anim_array(items) {
+                    if row.0.to_ascii_lowercase().contains("_fast") {
+                        fast.push(row);
+                    } else {
+                        normal.push(row);
+                    }
+                }
+                spec.reload_normal_entries = sort_unconditional_first(normal);
+                spec.reload_fast_entries = sort_unconditional_first(fast);
+            }
+            _ => {}
+        }
+    }
+    Some(spec)
+}
+
+fn load_cached_weapon_anim_set<'a>(
+    set_path: &str,
+    defs: &mut DefStore,
+    space: &mut ObjectSpace,
+    anim_cache: &'a mut DetMap<String, Option<AnimSet>>,
+) -> Option<&'a AnimSet> {
+    let key = set_path.to_ascii_lowercase();
+    if !anim_cache.contains_key(&key) {
+        let loaded = ObjectPath::parse(set_path)
+            .ok()
+            .and_then(|parsed| defs.find(space, &parsed).ok().flatten())
+            .and_then(|obj| match space.heap.get(obj).ok()?.origin {
+                Origin::Export { package, .. } => {
+                    load_anim_set(defs.packages().get(package), set_path).ok()
+                }
+                _ => None,
+            });
+        anim_cache.insert(key.clone(), loaded);
+    }
+    anim_cache.get(&key).and_then(Option::as_ref)
+}
+
+/// Discovers and binds cooked weapon `AnimSequence` clips (`fire_clip`, `reload_clip`, `reload_fast_clip`,
+/// `idle_clip`, `equip_clip`) from the weapon's `WeaponTypeDefinition.WeaponAnimSet` (or `Startup.upk`
+/// `Anim_1st_Person.<Family>` default) onto `mesh`. Returns [`WeaponAnimClips::default`] cleanly when no
+/// cooked `AnimSet` or matching skeleton track is available (**UNVERIFIED** in the running game).
+pub fn bind_weapon_anim_clips(
+    slot: &LoadoutSlot,
+    mesh: &SkeletalMesh,
+    defs: &mut DefStore,
+    space: &mut ObjectSpace,
+    anim_cache: &mut DetMap<String, Option<AnimSet>>,
+) -> WeaponAnimClips {
+    let spec = slot
+        .weapon_type_path
+        .as_deref()
+        .and_then(|wt| read_weapon_type_anim_spec(wt, defs, space));
+    let primary_set_path = spec
+        .as_ref()
+        .and_then(|s| s.anim_set_path.clone())
+        .unwrap_or_else(|| default_weapon_anim_set_path(slot.weapon_type).to_string());
+
+    let bind_from_entries = |entries: &[(String, Option<String>)],
+                             primary: &str,
+                             defs: &mut DefStore,
+                             space: &mut ObjectSpace,
+                             cache: &mut DetMap<String, Option<AnimSet>>|
+     -> Option<BoundClip> {
+        for (seq_name, override_set) in entries {
+            let target_set = override_set.as_deref().unwrap_or(primary);
+            if let Some(set) = load_cached_weapon_anim_set(target_set, defs, space, cache)
+                && let Some(bound) = bind_first_weapon_named(set, mesh, &[seq_name.as_str()])
+            {
+                return Some(bound);
+            }
+        }
+        None
+    };
+
+    let mfr_tok = weapon_anim_manufacturer_token(&slot.manufacturer);
+    let mut clips = WeaponAnimClips::default();
+
+    if let Some(ref s) = spec {
+        clips.fire_clip = bind_from_entries(&s.fire_entries, &primary_set_path, defs, space, anim_cache);
+        clips.reload_clip =
+            bind_from_entries(&s.reload_normal_entries, &primary_set_path, defs, space, anim_cache);
+        clips.reload_fast_clip =
+            bind_from_entries(&s.reload_fast_entries, &primary_set_path, defs, space, anim_cache);
+        clips.idle_clip = bind_from_entries(&s.idle_entries, &primary_set_path, defs, space, anim_cache);
+        clips.equip_clip =
+            bind_from_entries(&s.equip_entries, &primary_set_path, defs, space, anim_cache);
+    }
+
+    if let Some(set) = load_cached_weapon_anim_set(&primary_set_path, defs, space, anim_cache) {
+        if clips.fire_clip.is_none() {
+            let mut cands: Vec<String> = Vec::new();
+            if let Some(tok) = mfr_tok {
+                cands.push(format!("Fire_{tok}"));
+            }
+            cands.push("Fire".to_string());
+            cands.push("Fire_1".to_string());
+            let refs: Vec<&str> = cands.iter().map(String::as_str).collect();
+            clips.fire_clip = bind_first_weapon_named(set, mesh, &refs);
+        }
+        if clips.reload_clip.is_none() {
+            let mut cands: Vec<String> = Vec::new();
+            if let Some(tok) = mfr_tok {
+                cands.push(format!("Reload_{tok}"));
+            }
+            cands.push("Reload".to_string());
+            let refs: Vec<&str> = cands.iter().map(String::as_str).collect();
+            clips.reload_clip = bind_first_weapon_named(set, mesh, &refs);
+        }
+        if clips.reload_fast_clip.is_none()
+            && let Some(tok) = mfr_tok
+        {
+            let fast_name = format!("Reload_{tok}_Fast");
+            clips.reload_fast_clip = bind_first_weapon_named(set, mesh, &[fast_name.as_str()]);
+        }
+        if clips.idle_clip.is_none() {
+            let mut cands: Vec<String> = Vec::new();
+            if let Some(tok) = mfr_tok {
+                cands.push(format!("Idle_{tok}"));
+            }
+            cands.push("Idle".to_string());
+            let refs: Vec<&str> = cands.iter().map(String::as_str).collect();
+            clips.idle_clip = bind_first_weapon_named(set, mesh, &refs);
+        }
+        if clips.equip_clip.is_none() {
+            clips.equip_clip = bind_first_weapon_named(set, mesh, &["Draw", "PickUp_Equip"]);
+        }
+        if clips.has_any() {
+            clips.anim_set_path = Some(primary_set_path);
+        }
+    } else if clips.has_any() {
+        clips.anim_set_path = Some(primary_set_path);
+    }
+
+    clips
+}
+
+#[allow(clippy::too_many_arguments)]
 fn assemble_slot_visual(
     slot_index: usize,
     slot: &LoadoutSlot,
@@ -4341,6 +5087,7 @@ fn assemble_slot_visual(
     scene: &Scene,
     library: &mut MaterialLibrary,
     base_cache: &mut DetMap<String, NativeSkeletalMesh>,
+    anim_cache: &mut DetMap<String, Option<AnimSet>>,
 ) -> Result<(WeaponVisualSlot, WeaponVisualReport), String> {
     let assembled = match try_assemble_gestalt_slot(slot, defs, space, base_cache) {
         Ok(a) => a,
@@ -4472,8 +5219,10 @@ fn assemble_slot_visual(
             Some(format!("missing fragments: {:?}", assembled.missing_fragments))
         },
     };
+    let anim_clips = bind_weapon_anim_clips(slot, &assembled.mesh, defs, space, anim_cache);
     let visual = WeaponVisualSlot::from_assembled(slot.formatted_title(), slot.weapon_type, assembled, materials)?
-        .with_key(WeaponVisualKey::from_slot(slot));
+        .with_key(WeaponVisualKey::from_slot(slot))
+        .with_anim_clips(anim_clips);
     Ok((visual, report))
 }
 
@@ -4488,7 +5237,17 @@ pub fn assemble_weapon_slot_visual(
     library: &mut MaterialLibrary,
     base_cache: &mut DetMap<String, NativeSkeletalMesh>,
 ) -> Result<(WeaponVisualSlot, WeaponVisualReport), String> {
-    assemble_slot_visual(slot_index, slot, defs, space, scene, library, base_cache)
+    let mut anim_cache: DetMap<String, Option<AnimSet>> = DetMap::new();
+    assemble_slot_visual(
+        slot_index,
+        slot,
+        defs,
+        space,
+        scene,
+        library,
+        base_cache,
+        &mut anim_cache,
+    )
 }
 
 #[cfg(test)]
@@ -6151,6 +6910,393 @@ mod w2_viewmodel_feel_tests {
         assert!(
             final_y.abs() < 1e-4 && final_z.abs() < 1e-4,
             "ADS sight must land dead-center (Y=0, Z=0), got final_y={final_y:?} final_z={final_z:?}"
+        );
+    }
+
+    #[test]
+    fn weapon_clip_sampling_updates_palette_during_fire_and_reload_and_resets_on_idle() {
+        use ow_assets::skeletal::{Bone, BoneTransform, Influence, SkinSection, SkinVertex};
+        use ow_assets::skeletal_lods::{NativeSkeletalMesh, SkeletalSocket};
+
+        let id = [0.0f32, 0.0, 0.0, 1.0];
+        let mesh = SkeletalMesh::new(
+            vec![
+                Bone::new("Root", None, BoneTransform::new(id, [0.0; 3])),
+                Bone::new("Slide", Some(0), BoneTransform::new(id, [0.0, -4.0, 4.0])),
+                Bone::new("Mag", Some(0), BoneTransform::new(id, [0.0, 1.0, -3.0])),
+            ],
+            vec![
+                SkinVertex::new([0.0, 0.0, 0.0], [0.0, 0.0], 0, vec![Influence::new(0, 1.0)]),
+                SkinVertex::new([0.0, -4.0, 4.0], [1.0, 0.0], 1, vec![Influence::new(1, 1.0)]),
+                SkinVertex::new([0.0, 1.0, -3.0], [0.0, 1.0], 2, vec![Influence::new(2, 1.0)]),
+            ],
+            vec![0, 1, 2],
+            vec![SkinSection::new(0, 0, 1)],
+            vec!["None".to_string()],
+        );
+        let native = NativeSkeletalMesh::new(
+            mesh,
+            vec![[0.0, 0.0, 1.0]; 3],
+            vec!["None".to_string()],
+            vec![SkeletalSocket::new("Muzzle", "Slide", [0.0, -10.0, 0.0], Rotator::default(), [1.0; 3])],
+            [0.0; 3],
+            [10.0; 3],
+        );
+        let assembled = native_skeletal_weapon_to_assembled(&native).expect("assembled");
+        let fire_clip = BoundClip::new(
+            "Fire_Dahl",
+            30.0,
+            3,
+            vec![
+                Some(vec![BoneTransform::new(id, [0.0; 3]); 3]),
+                Some(vec![
+                    BoneTransform::new(id, [0.0, -4.0, 4.0]),
+                    BoneTransform::new(id, [0.0, 1.0, 4.0]),
+                    BoneTransform::new(id, [0.0, -4.0, 4.0]),
+                ]),
+                None,
+            ],
+        );
+        let reload_clip = BoundClip::new(
+            "Reload_Dahl",
+            30.0,
+            3,
+            vec![
+                Some(vec![BoneTransform::new(id, [0.0; 3]); 3]),
+                None,
+                Some(vec![
+                    BoneTransform::new(id, [0.0, 1.0, -3.0]),
+                    BoneTransform::new(id, [0.0, 1.0, -11.0]),
+                    BoneTransform::new(id, [0.0, 1.0, -3.0]),
+                ]),
+            ],
+        );
+        let clips = WeaponAnimClips {
+            fire_clip: Some(fire_clip),
+            reload_clip: Some(reload_clip),
+            ..WeaponAnimClips::default()
+        };
+        let slot0 = WeaponVisualSlot::from_assembled("Synth Dahl", WeaponFamily::Pistol, assembled.clone(), Vec::new())
+            .expect("slot0")
+            .with_anim_clips(clips);
+        let slot1 = WeaponVisualSlot::from_assembled("Synth Backup", WeaponFamily::Smg, assembled, Vec::new())
+            .expect("slot1");
+        let mut visuals = LoadoutVisuals::new(vec![Some(slot0), Some(slot1)]);
+
+        // Initially at bind pose.
+        let s0 = visuals.active_slot().unwrap();
+        assert_eq!(s0.active_palette(), s0.bind_palette.as_slice());
+
+        // Mid-Fire: Slide bone palette entry differs from bind_palette while Root stays identical.
+        visuals.sync_action_animation(ArmsAction::Fire, 0.125, 0.25);
+        let s0 = visuals.active_slot().unwrap();
+        assert_ne!(
+            s0.active_palette(),
+            s0.bind_palette.as_slice(),
+            "Fire clip sampling must deform weapon palette away from bind_palette"
+        );
+        assert_eq!(s0.active_palette()[0], s0.bind_palette[0]);
+        assert_ne!(s0.active_palette()[1], s0.bind_palette[1]);
+
+        // Mid-Reload: Mag bone palette entry differs from bind_palette.
+        visuals.sync_action_animation(ArmsAction::Reload, 0.90, 1.80);
+        let s0 = visuals.active_slot().unwrap();
+        assert_ne!(
+            s0.active_palette(),
+            s0.bind_palette.as_slice(),
+            "Reload clip sampling must deform weapon palette away from bind_palette"
+        );
+        assert_ne!(s0.active_palette()[2], s0.bind_palette[2]);
+
+        // Idle: cleanly resets back to bind_palette.
+        visuals.sync_action_animation(ArmsAction::Idle, 0.0, 0.0);
+        let s0 = visuals.active_slot().unwrap();
+        assert_eq!(
+            s0.active_palette(),
+            s0.bind_palette.as_slice(),
+            "Idle must cleanly reset weapon palette back to bind_palette"
+        );
+
+        // Non-finite inputs reset cleanly to bind_palette without panicking.
+        visuals.sync_action_animation(ArmsAction::Fire, 0.125, 0.25);
+        visuals.sync_action_animation(ArmsAction::Fire, f64::NAN, 0.25);
+        assert_eq!(
+            visuals.active_slot().unwrap().active_palette(),
+            visuals.active_slot().unwrap().bind_palette.as_slice()
+        );
+
+        // Switching slots resets previous slot back to bind_palette.
+        visuals.sync_action_animation(ArmsAction::Fire, 0.125, 0.25);
+        visuals.set_active(1);
+        assert_eq!(
+            visuals.slot(0).unwrap().active_palette(),
+            visuals.slot(0).unwrap().bind_palette.as_slice()
+        );
+    }
+
+    #[test]
+    fn procedural_weapon_recoil_fallback_animates_slide_bolt_cylinder_mag_only_when_no_cooked_clip() {
+        use ow_assets::skeletal::{Bone, BoneTransform, Influence, SkinSection, SkinVertex};
+        use ow_assets::skeletal_lods::NativeSkeletalMesh;
+
+        let id = [0.0f32, 0.0, 0.0, 1.0];
+        let build_slot = |bones: Vec<Bone>| -> WeaponVisualSlot {
+            let mesh = SkeletalMesh::new(
+                bones,
+                vec![
+                    SkinVertex::new([0.0, 0.0, 0.0], [0.0, 0.0], 0, vec![Influence::new(0, 1.0)]),
+                    SkinVertex::new([1.0, 0.0, 0.0], [1.0, 0.0], 1, vec![Influence::new(0, 1.0)]),
+                    SkinVertex::new([0.0, 1.0, 0.0], [0.0, 1.0], 2, vec![Influence::new(0, 1.0)]),
+                ],
+                vec![0, 1, 2],
+                vec![SkinSection::new(0, 0, 1)],
+                vec!["None".to_string()],
+            );
+            let native = NativeSkeletalMesh::new(
+                mesh,
+                vec![[0.0, 0.0, 1.0]; 3],
+                vec!["None".to_string()],
+                Vec::new(),
+                [0.0; 3],
+                [5.0; 3],
+            );
+            let assembled = native_skeletal_weapon_to_assembled(&native).expect("assembled");
+            WeaponVisualSlot::from_assembled("Synth Fallback", WeaponFamily::Pistol, assembled, Vec::new())
+                .expect("slot")
+        };
+
+        // 1. Skeleton with Slide, Bolt, Cylinder, Mag and NO cooked clips uses procedural fallback.
+        let mut rig = build_slot(vec![
+            Bone::new("Root", None, BoneTransform::new(id, [0.0; 3])),
+            Bone::new("Slide", Some(0), BoneTransform::new(id, [0.0, -2.0, 3.0])),
+            Bone::new("Bolt", Some(0), BoneTransform::new(id, [0.0, 0.0, 2.5])),
+            Bone::new("Cylinder", Some(0), BoneTransform::new(id, [0.0, -3.0, 1.5])),
+            Bone::new("Mag", Some(0), BoneTransform::new(id, [0.0, 1.0, -4.0])),
+        ]);
+        rig.sync_action_animation(ArmsAction::Fire, 0.05, 0.20); // frac = 0.25 peak
+        assert_eq!(rig.active_palette()[0], rig.bind_palette[0]);
+        assert_ne!(rig.active_palette()[1], rig.bind_palette[1], "Slide must recoil on Fire");
+        assert_ne!(rig.active_palette()[2], rig.bind_palette[2], "Bolt must recoil on Fire");
+        assert_ne!(rig.active_palette()[3], rig.bind_palette[3], "Cylinder must advance on Fire");
+        assert_eq!(rig.active_palette()[4], rig.bind_palette[4], "Mag stays still on Fire");
+
+        rig.sync_action_animation(ArmsAction::Reload, 0.50, 1.00);
+        assert_ne!(rig.active_palette()[4], rig.bind_palette[4], "Mag must move on Reload");
+        assert_ne!(rig.active_palette()[3], rig.bind_palette[3], "Cylinder must spin on Reload");
+
+        rig.sync_action_animation(ArmsAction::Fire, 0.0, 0.20);
+        assert_eq!(rig.active_palette(), rig.bind_palette.as_slice());
+        rig.sync_action_animation(ArmsAction::Fire, 0.20, 0.20);
+        assert_eq!(rig.active_palette(), rig.bind_palette.as_slice());
+        rig.sync_action_animation(ArmsAction::Idle, 0.0, 0.0);
+        assert_eq!(rig.active_palette(), rig.bind_palette.as_slice());
+
+        // 2. Skeleton with NO recognizable moving bones stays cleanly at bind_palette.
+        let mut plain = build_slot(vec![
+            Bone::new("Root", None, BoneTransform::new(id, [0.0; 3])),
+            Bone::new("Body", Some(0), BoneTransform::new(id, [0.0, -2.0, 0.0])),
+        ]);
+        plain.sync_action_animation(ArmsAction::Fire, 0.05, 0.20);
+        assert_eq!(plain.active_palette(), plain.bind_palette.as_slice());
+        plain.sync_action_animation(ArmsAction::Reload, 0.50, 1.00);
+        assert_eq!(plain.active_palette(), plain.bind_palette.as_slice());
+    }
+
+    #[test]
+    #[ignore = "requires local Borderlands 2 installation"]
+    fn real_install_binds_cooked_weapon_anim_sequences_for_all_six_families_and_frames_reload_hand() {
+        use std::path::PathBuf;
+        use ow_core::ParityMode;
+        use ow_defs::identity::IdentityPolicy;
+        use crate::loadout::{GestaltParts, LoadoutSlot};
+        use crate::scene::SceneAssets;
+        use crate::weapon::WeaponStats;
+
+        let root = std::env::var_os("OPENWILLOW_BL2")
+            .or_else(|| std::env::var_os("OW_BL2_ROOT"))
+            .or_else(|| std::env::var_os("OW_GAME_DIR"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2"));
+        let cooked = ow_core::install::cooked_or_join(&root).expect("cooked dir");
+        let mut defs = DefStore::open(
+            cooked.clone(),
+            IdentityPolicy::FirstInScanOrder,
+            ParityMode::Off,
+        )
+        .expect("DefStore");
+        let mut space = ObjectSpace::new();
+        let mut anim_cache: DetMap<String, Option<AnimSet>> = DetMap::new();
+
+        // 1. Verify cooked weapon AnimSequence binding + live palette deformation for all 6 weapon families.
+        let families: [(WeaponFamily, &str, &str, &str); 6] = [
+            (
+                WeaponFamily::Pistol,
+                "Dahl",
+                "GD_Weap_Pistol.A_Weapons.WeaponType_Dahl_Pistol",
+                "Weap_Pistol.GestaltDef_Pistol",
+            ),
+            (
+                WeaponFamily::Smg,
+                "Dahl",
+                "GD_Weap_SMG.A_Weapons.WT_SMG_Dahl",
+                "Weap_SMG.GestaltDef_SMG",
+            ),
+            (
+                WeaponFamily::AssaultRifle,
+                "Dahl",
+                "GD_Weap_AssaultRifle.A_Weapons.WT_Dahl_AssaultRifle",
+                "Weap_AssaultRifles.GestaltDef_AssaultRifle",
+            ),
+            (
+                WeaponFamily::Shotgun,
+                "Jakobs",
+                "GD_Weap_Shotgun.A_Weapons.WT_Jakobs_Shotgun",
+                "Weap_Shotguns.GestaltDef_Shotgun",
+            ),
+            (
+                WeaponFamily::SniperRifle,
+                "Jakobs",
+                "GD_Weap_SniperRifles.A_Weapons.WeaponType_Jakobs_Sniper",
+                "Weap_SniperRifles.GestaltDef_SniperRifle",
+            ),
+            (
+                WeaponFamily::Launcher,
+                "Torgue",
+                "GD_Weap_Launchers.A_Weapons.WT_Torgue_Launcher",
+                "Weap_Launchers.GestaltDef_Launcher",
+            ),
+        ];
+
+        for (family, mfr, wt_path, gestalt_path) in families {
+            let def_parsed = ObjectPath::parse(gestalt_path).expect("gestalt path");
+            let def_obj = defs
+                .find(&mut space, &def_parsed)
+                .expect("find gestalt")
+                .expect("gestalt exists");
+            let Origin::Export { package: def_pkg_id, index: def_idx } =
+                space.heap.get(def_obj).expect("heap").origin
+            else {
+                panic!("gestalt def {gestalt_path} not export");
+            };
+            let def_pkg = defs.packages().get(def_pkg_id);
+            let def = decode_gestalt_def(def_pkg, def_idx).expect("decode gestalt def");
+            let mesh_ref = def.skeletal_mesh_ref;
+            assert!(mesh_ref > 0, "expected local skeletal mesh export for {gestalt_path}");
+            let native = lod0_to_skeletal_mesh(def_pkg, mesh_ref).expect("decode base mesh");
+            let assembled = native_skeletal_weapon_to_assembled(&native).expect("assembled base mesh");
+
+            let mut slot = LoadoutSlot::new(
+                format!("{mfr} {}", family.label()),
+                mfr,
+                family,
+                "Common",
+                1,
+                WeaponStats::new(50.0, 0.2, Some(1.8), Some(5000.0)),
+                GestaltParts::default(),
+            );
+            slot.weapon_type_path = Some(wt_path.to_string());
+
+            let clips = bind_weapon_anim_clips(&slot, &assembled.mesh, &mut defs, &mut space, &mut anim_cache);
+            assert!(
+                clips.fire_clip.is_some(),
+                "{family:?} ({mfr}) must bind cooked fire_clip from {:?}",
+                clips.anim_set_path
+            );
+            assert!(
+                clips.reload_clip.is_some(),
+                "{family:?} ({mfr}) must bind cooked reload_clip from {:?}",
+                clips.anim_set_path
+            );
+
+            let mut visual =
+                WeaponVisualSlot::from_assembled(slot.formatted_title(), family, assembled, Vec::new())
+                    .expect("visual slot")
+                    .with_anim_clips(clips);
+            visual.sync_action_animation(ArmsAction::Fire, 0.12, 0.30);
+            assert_ne!(
+                visual.active_palette(),
+                visual.bind_palette.as_slice(),
+                "{family:?} cooked fire_clip must animate weapon bones"
+            );
+            visual.sync_action_animation(ArmsAction::Reload, 0.90, 2.00);
+            assert_ne!(
+                visual.active_palette(),
+                visual.bind_palette.as_slice(),
+                "{family:?} cooked reload_clip must animate weapon bones"
+            );
+            visual.sync_action_animation(ArmsAction::Idle, 0.0, 0.0);
+            assert_eq!(
+                visual.active_palette(),
+                visual.bind_palette.as_slice(),
+                "{family:?} Idle must cleanly reset weapon palette to bind_palette"
+            );
+        }
+
+        // 2. Verify Maya's left mag-swap hand & tilted pistol both stay on-screen (1280x720) during Dahl Pistol reload.
+        let scene = Scene::empty("Sanctuary_P", SceneAssets::new(cooked.clone()));
+        let mut library = MaterialLibrary::default();
+        let (mut arms_layer, _rep) =
+            load_native_maya_arms(&cooked, &mut defs, &mut space, &scene, &mut library)
+                .expect("load_native_maya_arms");
+        arms_layer.set_unarmed(false);
+        arms_layer.set_weapon_family(WeaponFamily::Pistol);
+        arms_layer.set_weapon_manufacturer(Some("Dahl"));
+        arms_layer.set_ads_blend(0.0);
+        arms_layer.set_feel_offset(([0.0; 3], [0.0; 3]));
+        let view = ViewPose {
+            eye: [0.0; 3],
+            rotation: Rotator::default(),
+            fly: false,
+        };
+        let vp = ArmsLayer::view_projection_with_fov(&view, (1280, 720), 45.0).expect("vp");
+        let l_hand_idx = arms_layer
+            .arms()
+            .skeleton
+            .names
+            .iter()
+            .position(|n| n.eq_ignore_ascii_case("L_Hand") || n.eq_ignore_ascii_case("L_Weapon_Bone"))
+            .expect("Maya left hand bone");
+        let weapon_socket = arms_layer.weapon_socket().cloned().expect("weapon socket");
+        let mut max_lhand_py = f64::NEG_INFINITY;
+        let mut min_lhand_py = f64::INFINITY;
+        for tick in [0u32, 18, 36, 54, 72, 90, 105] {
+            let _ = arms_layer
+                .trigger_reload_with_duration(1.8)
+                .expect("trigger Dahl reload");
+            let pose = arms_layer.arms_mut().advance_steps(tick, 1.0 / 60.0).expect("pose");
+            let place = arms_layer
+                .compute_placement_for_pose(&pose, &view)
+                .expect("placement");
+            let lh = pose.model[l_hand_idx].then(&place).translation;
+            let lc = vp.apply([lh[0] as f32, lh[1] as f32, lh[2] as f32, 1.0]);
+            let l_py = (0.5 - (f64::from(lc[1]) / f64::from(lc[3])) * 0.5) * 720.0;
+            let rw = socket_world_affine(
+                &arms_layer.arms().skeleton,
+                &pose,
+                &place,
+                &weapon_socket.bone_name,
+                &weapon_socket.placement(),
+            )
+            .expect("weapon socket");
+            let wc = vp.apply([
+                rw.translation[0] as f32,
+                rw.translation[1] as f32,
+                rw.translation[2] as f32,
+                1.0,
+            ]);
+            let w_py = (0.5 - (f64::from(wc[1]) / f64::from(wc[3])) * 0.5) * 720.0;
+            if (18..=90).contains(&tick) {
+                max_lhand_py = max_lhand_py.max(l_py);
+                min_lhand_py = min_lhand_py.min(l_py);
+            }
+            assert!(
+                w_py > 0.0 && w_py < 720.0,
+                "tilted pistol tick={tick:?} must stay in 0..720, got w_py={w_py:?}"
+            );
+        }
+        assert!(
+            min_lhand_py < 700.0,
+            "Maya's left mag-swap hand must enter and stay framed inside 1280x720 during reload: min={min_lhand_py:?}, max={max_lhand_py:?}"
         );
     }
 }
