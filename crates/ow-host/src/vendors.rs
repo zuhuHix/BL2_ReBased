@@ -28,18 +28,20 @@
 
 use std::path::{Path, PathBuf};
 
-use ow_assets::movement::collide::CollisionWorld;
+use ow_assets::movement::collide::{Brush, CollisionWorld};
 use ow_assets::movement::geom::V3;
+use ow_assets::skeletal_lods;
+use ow_assets::texture::{TextureAsset, TextureMip, read_texture};
 use ow_attr::AttributeSystem;
 use ow_attr::api::{AttrError, AttrWorld, EvalCx, GlobalSlots, NumForms, WorldParts};
 use ow_balance::types::{
     AwesomeLevel, BalanceSnapshot, ExpLevel, GameStage, LevelCapUpgrades, OpLevel, PlayerCount, Playthrough,
 };
 use ow_core::fmt::fmt_f;
-use ow_core::num::{pow_f64, sqrt_f64, trunc_i32_f64};
+use ow_core::num::{pow_f32, pow_f64, sqrt_f64, trunc_i32_f64};
 use ow_core::rand::{CrtRand, CrtStream, Rand15};
 use ow_core::units::Rotator;
-use ow_core::{DetMap, DetSet, NotYet, ObjectPath, ParityMode};
+use ow_core::{DetMap, DetSet, NotYet, ObjectPath, PackageName, ParityMode};
 use ow_defs::DefStore;
 use ow_defs::identity::IdentityPolicy;
 use ow_items::cards::{CURRENCIES, CardText, MISSION_BALANCE_CLASS, fun_stats_markup, presentation_line, weapon_card};
@@ -60,10 +62,15 @@ use ow_mission::vendors::{
 };
 use ow_object::heap::ObjectSpace;
 use ow_object::ids::{ObjRef, PropId};
+use ow_object::prefix::PropertyPrefix;
 use ow_package::package::Package;
+use ow_package::props::{self, NoArrayTypes, PropEntry, PropValue};
+use ow_package::schema::SchemaTyper;
 use ow_package::store::PackageStore;
 
 use crate::doors::transform_aabb;
+use crate::draw::{Batch, BatchKey, DiffuseCandidate, DrawPlan, Instance, MaterialSlot, MeshData};
+use crate::fast_travel_station::{PaintZoneRamp, build_posed_mesh};
 use crate::frame::{Placement as FramePlacement, rotator_axes};
 use crate::gear_visuals::GearVisualSpec;
 use crate::inventory::{
@@ -78,6 +85,8 @@ use crate::loot::{
     build_scoped_interactive_map_census, facing_toward, is_occluded_by_wall, ray_aabb_distance, read_pv_location,
     read_pv_rotation,
 };
+use crate::material::{Blend, DEFAULT_CLIP, cap_texture_asset_mips};
+use crate::scene::Scene;
 use crate::sim::WorldAudioCue;
 use crate::weapon::{DEFAULT_RELOAD_COMPLETE_PERCENT, WeaponEvaluator, WeaponStats};
 
@@ -111,6 +120,75 @@ const VENDOR_AIM_PAD: f64 = 12.0;
 /// Local vending machine bounding box `(min, max)` in uu (**UNVERIFIED** host stand-in).
 const VENDOR_LOCAL_MIN: [f32; 3] = [-46.0, -46.0, 0.0];
 const VENDOR_LOCAL_MAX: [f32; 3] = [46.0, 46.0, 128.0];
+
+/// `SkeletalMesh` object path for Marcus Munitions, Ammo Dump, and Dr. Zed's Meds cabinets.
+pub const VENDING_MESH_PATH: &str = "Prop_VendingMachines.Meshes.Skel_WeaponVendingMachine";
+/// Base diffuse `Texture2D` shared by `Master_VendingBody` material instances.
+pub const VENDING_BODY_DIFFUSE_PATH: &str = "Prop_VendingMachines.Textures.GenericVendingMachine_Dif";
+/// 3-zone paint + highlight/shadow mask `Texture2D` paired with [`VENDING_BODY_DIFFUSE_PATH`].
+pub const VENDING_BODY_MASK_PATH: &str = "Prop_VendingMachines.Textures.GenericVendingMachine_Msk";
+
+/// Cooked `MaterialInstanceConstant` path for Marcus Munitions (Weapons) cabinet body.
+pub const VENDING_MARCUS_BODY_MAT: &str = "Prop_VendingMachines.Materials.Mati_MarcusVendingMachine";
+/// Cooked `MaterialInstanceConstant` path for Marcus Munitions (Weapons) faceplate screen.
+pub const VENDING_MARCUS_FACEPLATE_MAT: &str = "Prop_VendingMachines.Materials.Mati_MarcusVendingFaceplate";
+/// Cooked faceplate diffuse `Texture2D` for Marcus Munitions (Weapons).
+pub const VENDING_MARCUS_FACEPLATE_TEX: &str = "Prop_VendingMachines.Textures.VendFaceplate_MarcusWeap_Dif";
+
+/// Cooked `MaterialInstanceConstant` path for Ammo Dump (Items) cabinet body.
+pub const VENDING_AMMO_BODY_MAT: &str = "Prop_VendingMachines.Materials.Mati_AmmoVendingMachine";
+/// Cooked `MaterialInstanceConstant` path for Ammo Dump (Items) faceplate screen.
+pub const VENDING_AMMO_FACEPLATE_MAT: &str = "Prop_VendingMachines.Materials.Mati_AmmoVendingFaceplate";
+/// Cooked faceplate diffuse `Texture2D` for Ammo Dump (Items).
+pub const VENDING_AMMO_FACEPLATE_TEX: &str = "Prop_VendingMachines.Textures.VendFaceplate_MarcusAmmo_Dif";
+
+/// Cooked `MaterialInstanceConstant` path for Dr. Zed's Meds (Health) cabinet body.
+pub const VENDING_ZED_BODY_MAT: &str = "Prop_VendingMachines.Materials.Mati_ZedVendingMachine";
+/// Cooked `MaterialInstanceConstant` path for Dr. Zed's Meds (Health) faceplate screen.
+pub const VENDING_ZED_FACEPLATE_MAT: &str = "Prop_VendingMachines.Materials.Mati_ZedVendingFaceplate";
+/// Cooked faceplate diffuse `Texture2D` for Dr. Zed's Meds (Health).
+pub const VENDING_ZED_FACEPLATE_TEX: &str = "Prop_VendingMachines.Textures.VendFaceplate_Zed_Dif";
+
+/// Cooked Hyperion Eye `MaterialInstanceConstant` assigned to section slot 2 of `Skel_WeaponVendingMachine`.
+pub const VENDING_EYE_MAT: &str = "Common_Materials.Hyperion.Master_HyperionEye_INST";
+
+/// Synthetic texture-key prefix served from [`VendorsState::textures`] in the host texture closure.
+pub const VENDOR_TEXTURE_PREFIX: &str = "__vendors__/";
+
+/// Maximum dimension (px) used when CPU-compositing per-kind vending cabinet diffuse maps (`UNVERIFIED`).
+const VENDOR_TEXTURE_MAX_DIM: u32 = 512;
+/// Upper bound on linear RGB components accepted from cooked `VectorParameterValues`.
+const VENDOR_MAX_LINEAR_COLOR: f32 = 64.0;
+/// Clean-room glowing cyan linear colour for the Hyperion Eye lens on `Skel_WeaponVendingMachine` (`UNVERIFIED`).
+const VENDING_EYE_COLOR: [f32; 3] = [0.22, 0.88, 1.0];
+const VENDING_EYE_EMISSIVE: [f32; 3] = [0.28, 1.10, 1.40];
+/// Subtle clean-room self-illumination on vending machine faceplate screens (`UNVERIFIED`).
+const VENDING_FACEPLATE_EMISSIVE: [f32; 3] = [0.16, 0.16, 0.16];
+
+/// Decoded 3-zone (`A` / `B` / `C`) paint parameters read from a cooked `Master_VendingBody`
+/// `MaterialInstanceConstant` (`Mati_MarcusVendingMachine`, `Mati_AmmoVendingMachine`,
+/// `Mati_ZedVendingMachine`; **UNVERIFIED** against the stripped shader graph).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VendorBodyPaintParams {
+    pub zone_a: PaintZoneRamp,
+    pub zone_b: PaintZoneRamp,
+    pub zone_c: PaintZoneRamp,
+    pub color_d: [f32; 3],
+    pub highlights_intensity: f32,
+    pub shadows_intensity: f32,
+    pub emissive_scale: [f32; 3],
+}
+
+/// Optional decoded 3D vending machine mesh, per-section material slot indices, per-kind paint tints,
+/// and composited RGBA textures held by [`VendorsState`] (mirroring `FastTravelStationsState`).
+#[derive(Debug, Clone, Default)]
+struct VendorVisualAssets {
+    mesh: Option<MeshData>,
+    section_slots: Vec<usize>,
+    textures: DetMap<String, TextureAsset>,
+    body_fallback_tints: DetMap<u8, [f32; 3]>,
+}
 
 /// Active tab inside the interactive vendor overlay.
 ///
@@ -389,6 +467,8 @@ pub struct VendorsState {
     page: VendorPage,
     selected_index: usize,
     toast: Option<(String, bool, f32)>,
+    /// Optional decoded 3D `Skel_WeaponVendingMachine` mesh + per-kind cooked MIC textures (`UNVERIFIED`).
+    visuals: VendorVisualAssets,
 }
 
 impl Default for VendorsState {
@@ -416,6 +496,7 @@ impl VendorsState {
             page: VendorPage::Buy,
             selected_index: 0,
             toast: None,
+            visuals: VendorVisualAssets::default(),
         }
     }
 
@@ -473,6 +554,7 @@ impl VendorsState {
             page: VendorPage::Buy,
             selected_index: 0,
             toast: None,
+            visuals: VendorVisualAssets::default(),
         }
     }
 
@@ -530,6 +612,7 @@ impl VendorsState {
         let level_names: Vec<String> = map_view.levels.iter().map(|l| l.name.clone()).collect();
         let (cooked, _) = resolve_cooked_and_content_root(cooked_dir);
         let include_dlc = level_names_need_dlc_startup(&cooked, &level_names);
+        let visuals_store = shared_store.as_ref().map(PackageStore::preview_clone);
         let mut ctx = VendorPoolRollSession::open_with_options(
             cooked_dir,
             &level_names,
@@ -602,6 +685,11 @@ impl VendorsState {
         // Release all temporary RollData / Registry / DefStore / WeaponEvaluator buffers immediately.
         drop(ctx);
 
+        let mut visuals = VendorVisualAssets::default();
+        if let Some(store) = visuals_store.as_ref() {
+            load_vendor_visuals_from_store(store, &level_names, &cooked, &mut visuals);
+        }
+
         Self {
             machines,
             rolled_gear,
@@ -624,6 +712,7 @@ impl VendorsState {
             page: VendorPage::Buy,
             selected_index: 0,
             toast: None,
+            visuals,
         }
     }
 
@@ -665,6 +754,7 @@ impl VendorsState {
             page: VendorPage::Buy,
             selected_index: 0,
             toast: None,
+            visuals: VendorVisualAssets::default(),
         }
     }
 
@@ -1820,6 +1910,313 @@ impl VendorsState {
             toast: self.toast.as_ref().map(|(msg, _, _)| msg.clone()),
             toast_is_error: self.toast.as_ref().is_some_and(|(_, err, _)| *err),
         })
+    }
+
+    // -------------------------------------------------------------------------------------------- 3D vending machine visuals & collision
+
+    /// Synthetic texture key for the per-kind painted `Master_VendingBody` diffuse map, or `None` for
+    /// non-cabinet shops (`ShopKind::BlackMarket`).
+    pub fn body_texture_key(kind: ShopKind) -> Option<String> {
+        let slug = shop_kind_slug(kind)?;
+        Some(format!("{VENDOR_TEXTURE_PREFIX}body_{slug}"))
+    }
+
+    /// Synthetic texture key for the per-kind `Master_VendingFacePlate` diffuse map, or `None` for
+    /// non-cabinet shops (`ShopKind::BlackMarket`).
+    pub fn faceplate_texture_key(kind: ShopKind) -> Option<String> {
+        let slug = shop_kind_slug(kind)?;
+        Some(format!("{VENDOR_TEXTURE_PREFIX}faceplate_{slug}"))
+    }
+
+    /// Cooked `(body_material, faceplate_material, eye_material)` paths for a renderable vending cabinet kind.
+    /// Returns `None` for `ShopKind::BlackMarket` (Crazy Earl's door slot uses static level geometry).
+    pub const fn vendor_material_paths(kind: ShopKind) -> Option<(&'static str, &'static str, &'static str)> {
+        match kind {
+            ShopKind::Weapons => Some((
+                VENDING_MARCUS_BODY_MAT,
+                VENDING_MARCUS_FACEPLATE_MAT,
+                VENDING_EYE_MAT,
+            )),
+            ShopKind::Items => Some((
+                VENDING_AMMO_BODY_MAT,
+                VENDING_AMMO_FACEPLATE_MAT,
+                VENDING_EYE_MAT,
+            )),
+            ShopKind::Health => Some((
+                VENDING_ZED_BODY_MAT,
+                VENDING_ZED_FACEPLATE_MAT,
+                VENDING_EYE_MAT,
+            )),
+            _ => None,
+        }
+    }
+
+    /// Decoded static-pose LOD 0 `Skel_WeaponVendingMachine` mesh, if loaded.
+    pub fn mesh(&self) -> Option<&MeshData> {
+        self.visuals.mesh.as_ref()
+    }
+
+    /// Material slot index (`0 = body`, `1 = faceplate`, `2 = Hyperion eye`) per section of [`Self::mesh`].
+    pub fn section_slots(&self) -> &[usize] {
+        &self.visuals.section_slots
+    }
+
+    /// Decoded & paint-composited RGBA vending cabinet textures keyed by [`VENDOR_TEXTURE_PREFIX`] paths.
+    pub fn textures(&self) -> &DetMap<String, TextureAsset> {
+        &self.visuals.textures
+    }
+
+    /// Number of placed machines that render as 3D `Skel_WeaponVendingMachine` cabinets
+    /// (`Weapons`, `Items`, and `Health`; excludes Crazy Earl's `BlackMarket` door slot).
+    pub fn visual_machine_count(&self) -> usize {
+        self.machines
+            .iter()
+            .filter(|m| Self::vendor_material_paths(m.kind).is_some())
+            .count()
+    }
+
+    /// Attaches a synthetic or pre-decoded [`MeshData`] + [`TextureAsset`] map (mirroring
+    /// `FastTravelStationsState::with_mesh_and_textures`, primarily for synthetic tests).
+    pub fn with_mesh_and_textures(
+        mut self,
+        mesh: MeshData,
+        section_slots: Vec<usize>,
+        textures: DetMap<String, TextureAsset>,
+    ) -> Self {
+        self.visuals.mesh = Some(mesh);
+        self.visuals.section_slots = section_slots;
+        self.visuals.textures = textures;
+        self
+    }
+
+    /// Natively decodes `Prop_VendingMachines.Meshes.Skel_WeaponVendingMachine` and per-kind cooked MICs
+    /// (`Mati_MarcusVendingMachine`, `Mati_AmmoVendingMachine`, `Mati_ZedVendingMachine` + faceplates) from
+    /// the loaded levels in `scene`, storing the static-pose mesh and composited textures on `self`.
+    ///
+    /// Returns `true` when `Skel_WeaponVendingMachine` was decoded, or `false` gracefully when absent in a
+    /// synthetic or non-vending scene.
+    pub fn load_visuals_from_scene(&mut self, scene: &Scene, defs: &DefStore) -> bool {
+        let mut pkgs: Vec<(&str, &Package)> = Vec::with_capacity(scene.levels.len());
+        for level in &scene.levels {
+            pkgs.push((level.name.as_str(), defs.packages().get(level.package)));
+        }
+        load_vendor_visuals_from_packages(&pkgs, scene.assets.tfc_root.as_path(), &mut self.visuals)
+    }
+
+    /// Builder companion to [`Self::load_visuals_from_scene`].
+    pub fn with_scene_visuals(mut self, scene: &Scene, defs: &DefStore) -> Self {
+        let _ = self.load_visuals_from_scene(scene, defs);
+        self
+    }
+
+    /// Appends every placed 3D vending machine cabinet (`Weapons`, `Items`, `Health`) onto `plan` using the
+    /// decoded static-pose `Skel_WeaponVendingMachine` mesh and per-kind cooked MICs (`Mati_MarcusVendingMachine`,
+    /// `Mati_AmmoVendingMachine`, `Mati_ZedVendingMachine` + faceplates + Hyperion eye).
+    ///
+    /// Graceful no-op when the mesh is absent or empty (e.g. synthetic scenes without vending packages) or when
+    /// no renderable machines are present. `ShopKind::BlackMarket` (Crazy Earl's door slot) is skipped cleanly.
+    ///
+    /// **Status:** 3-zone paint compositing and faceplate/eye emissive levels are clean-room host approximations
+    /// (**UNVERIFIED** in the running game).
+    pub fn append_to_draw_plan(&self, plan: &mut DrawPlan) {
+        let Some(mesh) = self
+            .visuals
+            .mesh
+            .as_ref()
+            .filter(|m| !m.vertices.is_empty() && !m.indices.is_empty() && !m.sections.is_empty())
+        else {
+            return;
+        };
+        if self.visual_machine_count() == 0 {
+            return;
+        }
+        let Ok(mesh_id) = u32::try_from(plan.meshes.len()) else {
+            return;
+        };
+        plan.meshes.push(mesh.clone());
+
+        // Lazily push 3 MaterialSlots `(body, faceplate, eye)` once per ShopKind present.
+        let mut kind_slots: DetMap<u8, [Option<u32>; 3]> = DetMap::new();
+
+        for machine in &self.machines {
+            let Some((body_mat, face_mat, eye_mat)) = Self::vendor_material_paths(machine.kind) else {
+                continue;
+            };
+            let Some(kind_key) = shop_kind_key(machine.kind) else {
+                continue;
+            };
+            let Some(world_affine) = FramePlacement::new(machine.location, machine.rotation, 1.0, [1.0; 3]).affine()
+            else {
+                continue;
+            };
+
+            let slot_ids = *kind_slots.entry(kind_key).or_insert_with(|| {
+                let body_tex_key = Self::body_texture_key(machine.kind)
+                    .filter(|k| self.visuals.textures.contains_key(k));
+                let face_tex_key = Self::faceplate_texture_key(machine.kind)
+                    .filter(|k| self.visuals.textures.contains_key(k));
+                let fallback_body_rgb = self
+                    .visuals
+                    .body_fallback_tints
+                    .get(&kind_key)
+                    .copied()
+                    .unwrap_or_else(|| default_vendor_body_tint(machine.kind));
+
+                let body_id = u32::try_from(plan.slots.len()).ok();
+                plan.slots.push(MaterialSlot {
+                    path: body_mat.to_string(),
+                    diffuse: vendor_texture_candidate(body_tex_key.as_deref()),
+                    constant: body_tex_key.is_none().then_some(fallback_body_rgb),
+                    blend: Blend::Opaque,
+                    unlit: false,
+                    clip: DEFAULT_CLIP,
+                    sky: None,
+                    normal_candidates: Vec::new(),
+                    emissive_candidates: Vec::new(),
+                    specular_candidates: Vec::new(),
+                    diffuse_tint: [1.0, 1.0, 1.0],
+                    emissive_color: [0.0, 0.0, 0.0],
+                    specular_color: crate::material::DEFAULT_DIELECTRIC_SPECULAR_COLOR,
+                    specular_power: crate::material::DEFAULT_SPECULAR_POWER,
+                    snow_overlay: [0.0; 4],
+                });
+
+                let face_id = u32::try_from(plan.slots.len()).ok();
+                plan.slots.push(MaterialSlot {
+                    path: face_mat.to_string(),
+                    diffuse: vendor_texture_candidate(face_tex_key.as_deref()),
+                    constant: face_tex_key.is_none().then_some(fallback_body_rgb),
+                    blend: Blend::Opaque,
+                    unlit: false,
+                    clip: DEFAULT_CLIP,
+                    sky: None,
+                    normal_candidates: Vec::new(),
+                    emissive_candidates: Vec::new(),
+                    specular_candidates: Vec::new(),
+                    diffuse_tint: [1.0, 1.0, 1.0],
+                    emissive_color: VENDING_FACEPLATE_EMISSIVE,
+                    specular_color: crate::material::DEFAULT_DIELECTRIC_SPECULAR_COLOR,
+                    specular_power: crate::material::DEFAULT_SPECULAR_POWER,
+                    snow_overlay: [0.0; 4],
+                });
+
+                let eye_id = u32::try_from(plan.slots.len()).ok();
+                plan.slots.push(MaterialSlot {
+                    path: eye_mat.to_string(),
+                    diffuse: Vec::new(),
+                    constant: Some(VENDING_EYE_COLOR),
+                    blend: Blend::Opaque,
+                    unlit: false,
+                    clip: DEFAULT_CLIP,
+                    sky: None,
+                    normal_candidates: Vec::new(),
+                    emissive_candidates: Vec::new(),
+                    specular_candidates: Vec::new(),
+                    diffuse_tint: VENDING_EYE_COLOR,
+                    emissive_color: VENDING_EYE_EMISSIVE,
+                    specular_color: crate::material::DEFAULT_DIELECTRIC_SPECULAR_COLOR,
+                    specular_power: crate::material::DEFAULT_SPECULAR_POWER,
+                    snow_overlay: [0.0; 4],
+                });
+
+                [body_id, face_id, eye_id]
+            });
+
+            let mirrored = world_affine.mirrors();
+            let instance = Instance::new(&world_affine);
+            let bounds = (
+                [
+                    machine.world_min[0].min(machine.world_max[0]),
+                    machine.world_min[1].min(machine.world_max[1]),
+                    machine.world_min[2].min(machine.world_max[2]),
+                ],
+                [
+                    machine.world_min[0].max(machine.world_max[0]),
+                    machine.world_min[1].max(machine.world_max[1]),
+                    machine.world_min[2].max(machine.world_max[2]),
+                ],
+            );
+
+            let mut added_sections = 0usize;
+            for (sec_idx, section) in mesh.sections.iter().enumerate() {
+                if section.index_count == 0 {
+                    continue;
+                }
+                let Ok(sec_u32) = u32::try_from(sec_idx) else {
+                    continue;
+                };
+                let slot_idx = self.visuals.section_slots.get(sec_idx).copied().unwrap_or(sec_idx);
+                let mat_id = slot_ids
+                    .get(slot_idx)
+                    .copied()
+                    .flatten()
+                    .or(slot_ids[0]);
+                plan.batches.push(Batch::new(
+                    BatchKey {
+                        mesh: mesh_id,
+                        section: sec_u32,
+                        material: mat_id,
+                        lighting: None,
+                        two_sided: true,
+                        mirrored,
+                    },
+                    vec![instance],
+                    Some(bounds),
+                ));
+                added_sections += 1;
+            }
+
+            if added_sections > 0 {
+                plan.stats.drawn += 1;
+                plan.stats.instances += added_sections;
+                plan.stats.by_blend[0] += added_sections;
+            }
+        }
+    }
+
+    /// Builds one solid convex collision box [`Brush`] per placed 3D vending machine cabinet (`Weapons`,
+    /// `Items`, `Health`) matching `VENDOR_LOCAL_MIN` / `VENDOR_LOCAL_MAX` transformed into world space.
+    ///
+    /// Skips `ShopKind::BlackMarket` (Crazy Earl's door slot already collides with static level geometry)
+    /// and ignores any machine with non-finite transforms cleanly.
+    ///
+    /// **Status:** `VENDOR_LOCAL_MIN`/`VENDOR_LOCAL_MAX` box extent is an **UNVERIFIED** host stand-in.
+    pub fn collision_brushes(&self, source: u32) -> Vec<Brush> {
+        const BOX_TRIS: [[u32; 3]; 12] = [
+            [0, 2, 1], [1, 2, 3], // -Z bottom
+            [4, 5, 6], [5, 7, 6], // +Z top
+            [0, 1, 4], [1, 5, 4], // -Y face
+            [2, 6, 3], [3, 6, 7], // +Y face
+            [0, 4, 2], [2, 4, 6], // -X face
+            [1, 3, 5], [3, 7, 5], // +X face
+        ];
+        let [x0, y0, z0] = VENDOR_LOCAL_MIN;
+        let [x1, y1, z1] = VENDOR_LOCAL_MAX;
+        let local_corners: [[f64; 3]; 8] = [
+            [f64::from(x0), f64::from(y0), f64::from(z0)],
+            [f64::from(x1), f64::from(y0), f64::from(z0)],
+            [f64::from(x0), f64::from(y1), f64::from(z0)],
+            [f64::from(x1), f64::from(y1), f64::from(z0)],
+            [f64::from(x0), f64::from(y0), f64::from(z1)],
+            [f64::from(x1), f64::from(y0), f64::from(z1)],
+            [f64::from(x0), f64::from(y1), f64::from(z1)],
+            [f64::from(x1), f64::from(y1), f64::from(z1)],
+        ];
+
+        let mut brushes = Vec::with_capacity(self.visual_machine_count());
+        for machine in &self.machines {
+            if Self::vendor_material_paths(machine.kind).is_none() {
+                continue;
+            }
+            let Some(affine) = FramePlacement::new(machine.location, machine.rotation, 1.0, [1.0; 3]).affine() else {
+                continue;
+            };
+            let world_corners: [V3; 8] = std::array::from_fn(|i| affine.point(local_corners[i]));
+            if let Ok(brush) = Brush::from_hull(&world_corners, &BOX_TRIS, source) {
+                brushes.push(brush);
+            }
+        }
+        brushes
     }
 }
 
@@ -3987,5 +4384,632 @@ mod perf_fast_load_tests {
         ));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ 3D vending machine decode & paint helpers
+
+fn shop_kind_slug(kind: ShopKind) -> Option<&'static str> {
+    match kind {
+        ShopKind::Weapons => Some("weapons"),
+        ShopKind::Items => Some("items"),
+        ShopKind::Health => Some("health"),
+        _ => None,
+    }
+}
+
+fn shop_kind_key(kind: ShopKind) -> Option<u8> {
+    match kind {
+        ShopKind::Weapons => Some(0),
+        ShopKind::Items => Some(1),
+        ShopKind::Health => Some(2),
+        _ => None,
+    }
+}
+
+/// Clean-room linear fallback tint per cabinet kind used only when no decoded body texture is available (`UNVERIFIED`).
+fn default_vendor_body_tint(kind: ShopKind) -> [f32; 3] {
+    match kind {
+        ShopKind::Weapons => [0.58, 0.24, 0.16],
+        ShopKind::Items => [0.28, 0.56, 0.24],
+        ShopKind::Health => [0.34, 0.56, 0.78],
+        _ => [0.55, 0.55, 0.55],
+    }
+}
+
+fn vendor_texture_candidate(key: Option<&str>) -> Vec<DiffuseCandidate> {
+    match key {
+        Some(path) if !path.is_empty() => vec![DiffuseCandidate {
+            path: path.to_string(),
+            priority: 100,
+            stub: false,
+        }],
+        _ => Vec::new(),
+    }
+}
+
+fn vendor_material_typer() -> SchemaTyper {
+    let mut typer = SchemaTyper::new_empty();
+    let _ = typer.add_text(
+        "VectorParameterValues=StructProperty:VectorParameterValue\n\
+         ScalarParameterValues=StructProperty:ScalarParameterValue\n\
+         TextureParameterValues=StructProperty:TextureParameterValue\n",
+    );
+    typer
+}
+
+fn find_vendor_struct_field<'a>(fields: &'a [PropEntry], name: &str) -> Option<&'a PropValue> {
+    fields
+        .iter()
+        .find(|e| e.index == 0 && e.name.eq_ignore_ascii_case(name))
+        .map(|e| &e.value)
+}
+
+fn parse_vendor_linear_rgb(val: &PropValue) -> Option<[f32; 3]> {
+    let PropValue::Struct { fields, .. } = val else {
+        return None;
+    };
+    let comp = |k: &str| match find_vendor_struct_field(fields, k) {
+        Some(PropValue::Float(v)) if v.is_finite() && *v >= 0.0 => {
+            Some(v.clamp(0.0, VENDOR_MAX_LINEAR_COLOR))
+        }
+        _ => None,
+    };
+    Some([comp("R")?, comp("G")?, comp("B")?])
+}
+
+/// Reads 3-zone (`A`/`B`/`C`) paint parameters and `p_EmissiveScale` from a cooked `Master_VendingBody`
+/// `MaterialInstanceConstant` (`Mati_MarcusVendingMachine`, `Mati_AmmoVendingMachine`, `Mati_ZedVendingMachine`).
+pub fn read_vendor_body_paint_params(pkg: &Package, export_idx: i32) -> Option<VendorBodyPaintParams> {
+    let typer = vendor_material_typer();
+    let walked = props::read_tagged(pkg, export_idx, PropertyPrefix::Ordinary.bytes(), &typer).ok()?;
+    parse_vendor_body_paint_params(&walked.entries)
+}
+
+/// Parses `VectorParameterValues` / `ScalarParameterValues` from a `Master_VendingBody` instance into
+/// [`VendorBodyPaintParams`].
+pub fn parse_vendor_body_paint_params(entries: &[PropEntry]) -> Option<VendorBodyPaintParams> {
+    let mut vectors: Vec<(String, [f32; 3])> = Vec::new();
+    let mut scalars: Vec<(String, f32)> = Vec::new();
+
+    for entry in entries {
+        if entry.name.eq_ignore_ascii_case("VectorParameterValues")
+            && let PropValue::Array(items) = &entry.value
+        {
+            for item in items {
+                if let PropValue::Struct { fields, .. } = item
+                    && let Some(PropValue::Name(param_name)) = find_vendor_struct_field(fields, "ParameterName")
+                    && let Some(val) = find_vendor_struct_field(fields, "ParameterValue")
+                    && let Some(rgb) = parse_vendor_linear_rgb(val)
+                {
+                    vectors.push((param_name.clone(), rgb));
+                }
+            }
+        } else if entry.name.eq_ignore_ascii_case("ScalarParameterValues")
+            && let PropValue::Array(items) = &entry.value
+        {
+            for item in items {
+                if let PropValue::Struct { fields, .. } = item
+                    && let Some(PropValue::Name(param_name)) = find_vendor_struct_field(fields, "ParameterName")
+                    && let Some(PropValue::Float(v)) = find_vendor_struct_field(fields, "ParameterValue")
+                    && v.is_finite()
+                {
+                    scalars.push((param_name.clone(), *v));
+                }
+            }
+        }
+    }
+
+    if vectors.is_empty() {
+        return None;
+    }
+
+    let find_vec = |name: &str, fb: [f32; 3]| -> [f32; 3] {
+        vectors
+            .iter()
+            .rev()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| *v)
+            .unwrap_or(fb)
+    };
+    let find_sca = |name: &str, fb: f32| -> f32 {
+        scalars
+            .iter()
+            .rev()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| *v)
+            .unwrap_or(fb)
+    };
+
+    let color_d = find_vec("p_ColorD", [1.0, 1.0, 1.0]);
+    let zone = |prefix: &str| {
+        let mid = find_vec(&format!("p_{prefix}ColorMidtone"), color_d);
+        let hi = find_vec(&format!("p_{prefix}ColorHilight"), mid);
+        let sh = find_vec(&format!("p_{prefix}ColorShadow"), mid);
+        PaintZoneRamp {
+            shadow: sh,
+            midtone: mid,
+            hilight: hi,
+        }
+    };
+
+    Some(VendorBodyPaintParams {
+        zone_a: zone("A"),
+        zone_b: zone("B"),
+        zone_c: zone("C"),
+        color_d,
+        highlights_intensity: find_sca("p_HighlightsIntensity", 1.0).clamp(0.0, 4.0),
+        shadows_intensity: find_sca("p_ShadowsIntensity", 1.0).clamp(0.0, 4.0),
+        emissive_scale: find_vec("p_EmissiveScale", [0.0, 0.0, 0.0]),
+    })
+}
+
+fn vendor_srgb_u8_to_linear(v: u8) -> f32 {
+    let s = f32::from(v) / 255.0;
+    if s <= 0.04045 {
+        s / 12.92
+    } else {
+        pow_f32((s + 0.055) / 1.055, 2.4)
+    }
+}
+
+fn vendor_linear_to_srgb_u8(v: f32) -> u8 {
+    let c = v.clamp(0.0, 1.0);
+    let s = if c <= 0.003_130_8 {
+        c * 12.92
+    } else {
+        1.055 * pow_f32(c, 1.0 / 2.4) - 0.055
+    };
+    trunc_i32_f64(f64::from(s.clamp(0.0, 1.0)) * 255.0 + 0.5).clamp(0, 255) as u8
+}
+
+fn vendor_lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    let inv = 1.0 - t;
+    [a[0] * inv + b[0] * t, a[1] * inv + b[1] * t, a[2] * inv + b[2] * t]
+}
+
+fn vendor_best_mip(tex: &TextureAsset) -> Option<&TextureMip> {
+    tex.mips
+        .iter()
+        .filter(|m| {
+            m.width > 0
+                && m.height > 0
+                && (m.width as usize)
+                    .checked_mul(m.height as usize)
+                    .and_then(|n| n.checked_mul(4))
+                    .is_some_and(|need| m.rgba.len() >= need)
+        })
+        .max_by_key(|m| u64::from(m.width) * u64::from(m.height))
+}
+
+/// Composites `Master_VendingBody`'s 3-zone (`A`/`B`/`C`) paint model onto a decoded
+/// `GenericVendingMachine_Dif` [`TextureAsset`] using the stacked `GenericVendingMachine_Msk` texture:
+/// - Upper half (`v * 0.5`): `R = highlight map`, `G = shadow map`
+/// - Lower half (`v * 0.5 + 0.5`): `R = Zone A`, `G = Zone B`, `B = Zone C`
+///
+/// Unmasked pixels stay untouched so bare steel trim and hazard wear retain their authored diffuse detail
+/// (**UNVERIFIED** clean-room host approximation of the stripped `Master_VendingBody` shader graph).
+pub fn composite_vendor_body_paint(
+    diffuse: &mut TextureAsset,
+    mask: &TextureAsset,
+    params: &VendorBodyPaintParams,
+) {
+    let srgb_to_linear: [f32; 256] = std::array::from_fn(|i| vendor_srgb_u8_to_linear(i as u8));
+    const LUT_STEPS: usize = 4096;
+    let linear_to_srgb_lut: Vec<u8> = (0..=LUT_STEPS)
+        .map(|i| vendor_linear_to_srgb_u8(i as f32 / LUT_STEPS as f32))
+        .collect();
+    let to_srgb = |v: f32| -> u8 {
+        let q = trunc_i32_f64(f64::from(v.clamp(0.0, 1.0)) * (LUT_STEPS as f64) + 0.5);
+        linear_to_srgb_lut[q.clamp(0, LUT_STEPS as i32) as usize]
+    };
+
+    for d_mip in &mut diffuse.mips {
+        if d_mip.width == 0 || d_mip.height == 0 {
+            continue;
+        }
+        let Some(m_mip) = mask
+            .mips
+            .iter()
+            .find(|m| {
+                m.width == d_mip.width
+                    && m.height == d_mip.height
+                    && (m.width as usize)
+                        .checked_mul(m.height as usize)
+                        .and_then(|n| n.checked_mul(4))
+                        .is_some_and(|need| m.rgba.len() >= need)
+            })
+            .or_else(|| vendor_best_mip(mask))
+        else {
+            continue;
+        };
+        if m_mip.width == 0 || m_mip.height == 0 {
+            continue;
+        }
+        let dw = d_mip.width as usize;
+        let dh = d_mip.height as usize;
+        let mw = m_mip.width as usize;
+        let mh = m_mip.height as usize;
+        let Some(d_needed) = dw.checked_mul(dh).and_then(|n| n.checked_mul(4)) else {
+            continue;
+        };
+        let Some(m_needed) = mw.checked_mul(mh).and_then(|n| n.checked_mul(4)) else {
+            continue;
+        };
+        if d_mip.rgba.len() < d_needed || m_mip.rgba.len() < m_needed {
+            continue;
+        }
+        let same_dim = mw == dw && mh == dh;
+        let half_mh = (mh / 2).max(1);
+
+        for y in 0..dh {
+            let my = if same_dim {
+                y
+            } else {
+                ((y as u64 * mh as u64) / dh as u64) as usize
+            };
+            let my_light = (my / 2).min(half_mh - 1);
+            let my_zone = (half_mh + my / 2).min(mh - 1);
+            let light_row = my_light * mw;
+            let zone_row = my_zone * mw;
+            let d_row = y * dw;
+            for x in 0..dw {
+                let mx = if same_dim {
+                    x
+                } else {
+                    ((x as u64 * mw as u64) / dw as u64) as usize
+                };
+                let z_off = (zone_row + mx) * 4;
+                let za = f32::from(m_mip.rgba[z_off]) / 255.0;
+                let zb = f32::from(m_mip.rgba[z_off + 1]) / 255.0;
+                let zc = f32::from(m_mip.rgba[z_off + 2]) / 255.0;
+                if za <= 1e-3 && zb <= 1e-3 && zc <= 1e-3 {
+                    continue;
+                }
+                let l_off = (light_row + mx) * 4;
+                let high = (f32::from(m_mip.rgba[l_off]) / 255.0 * params.highlights_intensity).clamp(0.0, 1.0);
+                let low = (f32::from(m_mip.rgba[l_off + 1]) / 255.0 * params.shadows_intensity).clamp(0.0, 1.0);
+
+                let mut paint = [1.0f32, 1.0, 1.0];
+                if za > 1e-3 {
+                    paint = vendor_lerp3(paint, params.zone_a.eval(high, low), za);
+                }
+                if zb > 1e-3 {
+                    paint = vendor_lerp3(paint, params.zone_b.eval(high, low), zb);
+                }
+                if zc > 1e-3 {
+                    paint = vendor_lerp3(paint, params.zone_c.eval(high, low), zc);
+                }
+
+                let d_off = (d_row + x) * 4;
+                let dr = srgb_to_linear[usize::from(d_mip.rgba[d_off])] * paint[0];
+                let dg = srgb_to_linear[usize::from(d_mip.rgba[d_off + 1])] * paint[1];
+                let db = srgb_to_linear[usize::from(d_mip.rgba[d_off + 2])] * paint[2];
+                d_mip.rgba[d_off] = to_srgb(dr);
+                d_mip.rgba[d_off + 1] = to_srgb(dg);
+                d_mip.rgba[d_off + 2] = to_srgb(db);
+            }
+        }
+    }
+}
+
+fn load_vendor_visuals_from_store(
+    store: &PackageStore,
+    level_names: &[String],
+    tfc_root: &Path,
+    out: &mut VendorVisualAssets,
+) -> bool {
+    let mut loaded: Vec<(String, &Package)> = Vec::new();
+    for name in level_names {
+        if let Ok(pkg_name) = PackageName::parse(name)
+            && let Ok(Some(pid)) = store.loaded_named(&pkg_name)
+        {
+            loaded.push((name.clone(), store.get(pid)));
+        }
+    }
+    let refs: Vec<(&str, &Package)> = loaded.iter().map(|(n, p)| (n.as_str(), *p)).collect();
+    load_vendor_visuals_from_packages(&refs, tfc_root, out)
+}
+
+fn load_vendor_visuals_from_packages(
+    packages: &[(&str, &Package)],
+    tfc_root: &Path,
+    out: &mut VendorVisualAssets,
+) -> bool {
+    let find_export = |path: &str| -> Option<(&str, &Package, i32)> {
+        for &(level_name, pkg) in packages {
+            if let Ok(Some(exp)) = pkg.find_export(path) {
+                return Some((level_name, pkg, exp));
+            }
+        }
+        None
+    };
+
+    // 1. Decode `Prop_VendingMachines.Meshes.Skel_WeaponVendingMachine` LOD 0 in bind pose.
+    let Some((mesh_level, mesh_pkg, mesh_exp)) = find_export(VENDING_MESH_PATH) else {
+        return false;
+    };
+    let Ok(native_mesh) = skeletal_lods::lod0_to_skeletal_mesh(mesh_pkg, mesh_exp) else {
+        return false;
+    };
+    let Ok((mesh, _positions, section_slots)) = build_posed_mesh(
+        &format!("{mesh_level}:{VENDING_MESH_PATH}"),
+        &native_mesh,
+        None,
+        None,
+    ) else {
+        return false;
+    };
+    out.mesh = Some(mesh);
+    out.section_slots = section_slots;
+
+    // 2. Decode shared body diffuse + mask textures (capped to 512 px for fast CPU compositing).
+    let base_body_diff = find_export(VENDING_BODY_DIFFUSE_PATH).and_then(|(_, pkg, exp)| {
+        read_texture(pkg, exp, PropertyPrefix::Ordinary.bytes(), &NoArrayTypes, tfc_root)
+            .ok()
+            .map(|t| cap_texture_asset_mips(t, VENDOR_TEXTURE_MAX_DIM))
+    });
+    let body_mask = find_export(VENDING_BODY_MASK_PATH).and_then(|(_, pkg, exp)| {
+        read_texture(pkg, exp, PropertyPrefix::Ordinary.bytes(), &NoArrayTypes, tfc_root)
+            .ok()
+            .map(|t| cap_texture_asset_mips(t, VENDOR_TEXTURE_MAX_DIM))
+    });
+
+    // 3. Per-kind cooked MIC body paint + faceplate diffuse texture decoding.
+    let kind_specs: [(ShopKind, &str, &str); 3] = [
+        (ShopKind::Weapons, VENDING_MARCUS_BODY_MAT, VENDING_MARCUS_FACEPLATE_TEX),
+        (ShopKind::Items, VENDING_AMMO_BODY_MAT, VENDING_AMMO_FACEPLATE_TEX),
+        (ShopKind::Health, VENDING_ZED_BODY_MAT, VENDING_ZED_FACEPLATE_TEX),
+    ];
+
+    for (kind, body_mat_path, face_tex_path) in kind_specs {
+        let paint_params =
+            find_export(body_mat_path).and_then(|(_, pkg, exp)| read_vendor_body_paint_params(pkg, exp));
+        if let (Some(key), Some(params)) = (shop_kind_key(kind), paint_params.as_ref()) {
+            out.body_fallback_tints.insert(key, params.zone_a.midtone);
+        }
+        if let (Some(base_diff), Some(tex_key)) = (base_body_diff.as_ref(), VendorsState::body_texture_key(kind)) {
+            let mut baked = base_diff.clone();
+            if let (Some(mask), Some(params)) = (body_mask.as_ref(), paint_params.as_ref()) {
+                composite_vendor_body_paint(&mut baked, mask, params);
+            }
+            baked.path = tex_key.clone();
+            out.textures.insert(tex_key, baked);
+        }
+        if let Some((_, pkg, exp)) = find_export(face_tex_path)
+            && let Ok(face_tex) =
+                read_texture(pkg, exp, PropertyPrefix::Ordinary.bytes(), &NoArrayTypes, tfc_root)
+            && let Some(face_key) = VendorsState::faceplate_texture_key(kind)
+        {
+            let mut face_tex = cap_texture_asset_mips(face_tex, VENDOR_TEXTURE_MAX_DIM);
+            face_tex.path = face_key.clone();
+            out.textures.insert(face_key, face_tex);
+        }
+    }
+
+    true
+}
+
+#[cfg(test)]
+mod vending_visuals_tests {
+    use super::*;
+    use ow_assets::movement::collide::Shape;
+    use ow_assets::texture::PixelFormat;
+    use crate::draw::{PlanStats, SectionRange, Vertex};
+
+    fn synthetic_vendor_mesh() -> MeshData {
+        let v = |p: [f32; 3]| Vertex {
+            position: p,
+            normal: [1.0, 0.0, 0.0],
+            uv: [0.5, 0.5],
+            lightmap_uv: [0.5, 0.5],
+        };
+        MeshData {
+            path: format!("Synth:{VENDING_MESH_PATH}"),
+            vertices: vec![
+                v([-40.0, -40.0, 0.0]),
+                v([40.0, -40.0, 0.0]),
+                v([0.0, 40.0, 120.0]),
+            ],
+            indices: vec![0, 1, 2, 0, 1, 2, 0, 1, 2],
+            sections: vec![
+                SectionRange { first_index: 0, index_count: 3 },
+                SectionRange { first_index: 3, index_count: 3 },
+                SectionRange { first_index: 6, index_count: 3 },
+            ],
+            lightmap_uvs: false,
+        }
+    }
+
+    fn synthetic_vendor_machine(id: &str, kind: ShopKind, location: [f32; 3], yaw: i32) -> VendorMachine {
+        let rotation = Rotator { pitch: 0, yaw, roll: 0 };
+        let affine = FramePlacement::new(location, rotation, 1.0, [1.0; 3])
+            .affine()
+            .unwrap_or(crate::frame::Affine::IDENTITY);
+        let (world_min, world_max) = transform_aabb(VENDOR_LOCAL_MIN, VENDOR_LOCAL_MAX, &affine);
+        VendorMachine {
+            id: id.to_string(),
+            point: format!("TheWorld.PersistentLevel.{id}"),
+            kind,
+            display_name: vendor_display_name(kind).to_string(),
+            location,
+            rotation,
+            world_min,
+            world_max,
+            stock: Vec::new(),
+            restock_count: 0,
+        }
+    }
+
+    fn solid_tex(path: &str, w: u32, h: u32, rgba: Vec<u8>) -> TextureAsset {
+        let bytes = u32::try_from(rgba.len()).unwrap_or(u32::MAX);
+        let mut tex = crate::fast_travel_station::build_projector_lens_texture(path);
+        tex.path = path.to_string();
+        tex.format = PixelFormat::A8R8G8B8;
+        tex.cache_name.clear();
+        tex.serialized_mip_count = 1;
+        tex.mips.truncate(1);
+        let mip = &mut tex.mips[0];
+        mip.index = 0;
+        mip.flags = 0;
+        mip.width = w;
+        mip.height = h;
+        mip.decoded_bytes = bytes;
+        mip.stored_bytes = bytes;
+        mip.offset = 0;
+        mip.rgba = rgba;
+        tex
+    }
+
+    fn empty_plan() -> DrawPlan {
+        DrawPlan {
+            meshes: Vec::new(),
+            slots: Vec::new(),
+            lightings: Vec::new(),
+            batches: Vec::new(),
+            dynamic_placements: DetMap::new(),
+            stats: PlanStats::default(),
+        }
+    }
+
+    #[test]
+    fn append_to_draw_plan_is_graceful_noop_when_mesh_absent() {
+        let machines = vec![
+            synthetic_vendor_machine("V_Weapons", ShopKind::Weapons, [100.0, 0.0, 0.0], 0),
+            synthetic_vendor_machine("V_Ammo", ShopKind::Items, [300.0, 0.0, 0.0], 16384),
+        ];
+        let state = VendorsState::from_machines(machines, 20.0, 8, Vec::new());
+        assert!(state.mesh().is_none());
+        let mut plan = empty_plan();
+        state.append_to_draw_plan(&mut plan);
+        assert!(plan.meshes.is_empty());
+        assert!(plan.slots.is_empty());
+        assert!(plan.batches.is_empty());
+        assert_eq!(plan.stats.drawn, 0);
+        assert_eq!(plan.stats.instances, 0);
+    }
+
+    #[test]
+    fn append_to_draw_plan_assigns_per_kind_mics_faceplates_and_skips_black_market() {
+        let machines = vec![
+            synthetic_vendor_machine("V_Marcus_1", ShopKind::Weapons, [100.0, 0.0, 0.0], 0),
+            synthetic_vendor_machine("V_Marcus_2", ShopKind::Weapons, [250.0, 0.0, 0.0], 16384),
+            synthetic_vendor_machine("V_Ammo_1", ShopKind::Items, [400.0, 0.0, 0.0], 0),
+            synthetic_vendor_machine("V_Zed_1", ShopKind::Health, [550.0, 0.0, 0.0], 32768),
+            synthetic_vendor_machine("V_Earl_BM", ShopKind::BlackMarket, [700.0, 0.0, 0.0], 0),
+        ];
+        let mut textures = DetMap::new();
+        for kind in [ShopKind::Weapons, ShopKind::Items, ShopKind::Health] {
+            let bk = VendorsState::body_texture_key(kind).unwrap();
+            let fk = VendorsState::faceplate_texture_key(kind).unwrap();
+            textures.insert(bk.clone(), solid_tex(&bk, 2, 2, vec![200u8; 16]));
+            textures.insert(fk.clone(), solid_tex(&fk, 2, 2, vec![180u8; 16]));
+        }
+        let state = VendorsState::from_machines(machines, 20.0, 8, Vec::new())
+            .with_mesh_and_textures(synthetic_vendor_mesh(), vec![0, 1, 2], textures);
+
+        assert_eq!(state.visual_machine_count(), 4);
+        assert_eq!(VendorsState::vendor_material_paths(ShopKind::BlackMarket), None);
+
+        let mut plan = empty_plan();
+        state.append_to_draw_plan(&mut plan);
+
+        assert_eq!(plan.meshes.len(), 1);
+        // 3 distinct cabinet kinds * 3 material slots (body, faceplate, eye) = 9 slots.
+        assert_eq!(plan.slots.len(), 9);
+        // 4 renderable machines * 3 sections = 12 batches (BlackMarket skipped).
+        assert_eq!(plan.batches.len(), 12);
+        assert_eq!(plan.stats.drawn, 4);
+        assert_eq!(plan.stats.instances, 12);
+        assert_eq!(plan.stats.blend_count(Blend::Opaque), 12);
+
+        let slot_paths: Vec<&str> = plan.slots.iter().map(|s| s.path.as_str()).collect();
+        assert!(slot_paths.contains(&VENDING_MARCUS_BODY_MAT));
+        assert!(slot_paths.contains(&VENDING_MARCUS_FACEPLATE_MAT));
+        assert!(slot_paths.contains(&VENDING_AMMO_BODY_MAT));
+        assert!(slot_paths.contains(&VENDING_AMMO_FACEPLATE_MAT));
+        assert!(slot_paths.contains(&VENDING_ZED_BODY_MAT));
+        assert!(slot_paths.contains(&VENDING_ZED_FACEPLATE_MAT));
+        assert!(slot_paths.contains(&VENDING_EYE_MAT));
+
+        // Marcus #1 and Marcus #2 share the same body/faceplate/eye MaterialSlot indices.
+        assert_eq!(plan.batches[0].key.material, plan.batches[3].key.material);
+        assert_eq!(plan.batches[1].key.material, plan.batches[4].key.material);
+        // Ammo and Zed use distinct body/faceplate MaterialSlot indices from Marcus.
+        assert_ne!(plan.batches[0].key.material, plan.batches[6].key.material);
+        assert_ne!(plan.batches[0].key.material, plan.batches[9].key.material);
+        assert_ne!(plan.batches[6].key.material, plan.batches[9].key.material);
+
+        // Decoded synthetic texture keys are wired onto body & faceplate DiffuseCandidates.
+        let marcus_body_slot = &plan.slots[plan.batches[0].key.material.unwrap() as usize];
+        assert_eq!(
+            marcus_body_slot.diffuse[0].path,
+            VendorsState::body_texture_key(ShopKind::Weapons).unwrap()
+        );
+        let zed_face_slot = &plan.slots[plan.batches[10].key.material.unwrap() as usize];
+        assert_eq!(
+            zed_face_slot.diffuse[0].path,
+            VendorsState::faceplate_texture_key(ShopKind::Health).unwrap()
+        );
+    }
+
+    #[test]
+    fn collision_brushes_build_solid_boxes_matching_vendor_local_bounds_and_skip_black_market() {
+        let machines = vec![
+            synthetic_vendor_machine("V_Weapons", ShopKind::Weapons, [500.0, 200.0, 0.0], 0),
+            synthetic_vendor_machine("V_Ammo_Rot", ShopKind::Items, [900.0, 200.0, 0.0], 16384),
+            synthetic_vendor_machine("V_Earl", ShopKind::BlackMarket, [1300.0, 200.0, 0.0], 0),
+        ];
+        let state = VendorsState::from_machines(machines, 20.0, 8, Vec::new());
+        let brushes = state.collision_brushes(77);
+        assert_eq!(brushes.len(), 2, "only non-BlackMarket vending cabinets emit collision boxes");
+        assert!(brushes.iter().all(|b| b.source == 77));
+
+        let cw = CollisionWorld::new(brushes);
+        let pawn = Shape::Cylinder { radius: 20.0, half_height: 40.0 };
+
+        // Walking horizontally into the Marcus machine at (500, 200, 0..128) is blocked before X=500-46-20=434.
+        let hit_front = cw.trace(&pawn, [300.0, 200.0, 64.0], [600.0, 200.0, 64.0]);
+        assert!(hit_front.blocked());
+        assert!(hit_front.end[0] <= 435.0 && hit_front.end[0] >= 430.0);
+
+        // Walking past Crazy Earl's BlackMarket coordinate is NOT blocked by a cabinet box.
+        let miss_earl = cw.trace(&pawn, [1150.0, 200.0, 64.0], [1450.0, 200.0, 64.0]);
+        assert!(!miss_earl.blocked());
+    }
+
+    #[test]
+    fn composite_vendor_body_paint_applies_three_zone_ramps_and_preserves_unmasked_pixels() {
+        // 4x2 diffuse (neutral white) + 4x2 stacked mask:
+        //   row 0 (upper half = light/shadow): midtone (R=0, G=0) everywhere
+        //   row 1 (lower half = RGB zone mask):
+        //     x=0: Zone A (255,0,0), x=1: Zone B (0,255,0), x=2: Zone C (0,0,255), x=3: unmasked (0,0,0)
+        let mut diff = solid_tex("diff", 4, 2, vec![255u8; 4 * 2 * 4]);
+        let mut mask_rgba = vec![0u8; 4 * 2 * 4];
+        // lower half row y=1
+        mask_rgba[(4 + 0) * 4] = 255; // Zone A
+        mask_rgba[(4 + 1) * 4 + 1] = 255; // Zone B
+        mask_rgba[(4 + 2) * 4 + 2] = 255; // Zone C
+        let mask = solid_tex("mask", 4, 2, mask_rgba);
+
+        let params = VendorBodyPaintParams {
+            zone_a: PaintZoneRamp { shadow: [0.2, 0.0, 0.0], midtone: [0.8, 0.1, 0.1], hilight: [1.0, 0.2, 0.2] },
+            zone_b: PaintZoneRamp { shadow: [0.0, 0.2, 0.0], midtone: [0.1, 0.8, 0.1], hilight: [0.2, 1.0, 0.2] },
+            zone_c: PaintZoneRamp { shadow: [0.0, 0.0, 0.2], midtone: [0.1, 0.1, 0.8], hilight: [0.2, 0.2, 1.0] },
+            color_d: [1.0, 1.0, 1.0],
+            highlights_intensity: 1.0,
+            shadows_intensity: 1.0,
+            emissive_scale: [1.0, 0.5, 0.0],
+        };
+        composite_vendor_body_paint(&mut diff, &mask, &params);
+        let px = &diff.mips[0].rgba;
+        // x=0 -> Zone A red-dominant
+        assert!(px[0] > px[1] && px[0] > px[2], "Zone A should be red-dominant: {:?}", &px[0..4]);
+        // x=1 -> Zone B green-dominant
+        assert!(px[5] > px[4] && px[5] > px[6], "Zone B should be green-dominant: {:?}", &px[4..8]);
+        // x=2 -> Zone C blue-dominant
+        assert!(px[10] > px[8] && px[10] > px[9], "Zone C should be blue-dominant: {:?}", &px[8..12]);
+        // x=3 -> unmasked stays white (255, 255, 255)
+        assert_eq!(&px[12..15], &[255, 255, 255]);
     }
 }
