@@ -707,6 +707,9 @@ impl InputCollector {
         if look {
             self.drag_look = false;
         } else {
+            if self.wants_cursor_released() {
+                self.drag_look = false;
+            }
             if !self.drag_look {
                 self.turn = [0.0; 2];
             }
@@ -955,16 +958,22 @@ impl InputCollector {
             }
         } else if self.wants_cursor_released() {
             self.ads_held = false;
+            self.drag_look = false;
             if let Some(bridge) = &self.action_bridge {
                 bridge.set_ads_held(false);
             }
         } else if self.interactive {
             if self.look {
+                self.drag_look = false;
                 self.ads_held = true;
                 if let Some(bridge) = &self.action_bridge {
                     bridge.set_ads_held(true);
                 }
             } else {
+                self.ads_held = false;
+                if let Some(bridge) = &self.action_bridge {
+                    bridge.set_ads_held(false);
+                }
                 self.drag_look = true;
             }
         }
@@ -1066,8 +1075,12 @@ impl InputCollector {
             if bridge.take_grab_restore() && self.interactive {
                 self.want_grab = true;
             }
+            if self.look {
+                self.drag_look = false;
+            }
             if self.wants_cursor_released() {
                 self.ads_held = false;
+                self.drag_look = false;
                 self.interact_held = false;
                 self.crouch_held = false;
                 self.grenade_throw = false;
@@ -1105,6 +1118,16 @@ impl InputCollector {
             actions.grenade_throw =
                 std::mem::take(&mut self.grenade_throw) && !self.wants_cursor_released();
             actions.melee = std::mem::take(&mut self.melee) && !self.wants_cursor_released();
+            let ads_now = self.ads_held && !self.wants_cursor_released();
+            actions.ads_held = if ads_now {
+                self.ads_held_sent = true;
+                Some(true)
+            } else if self.ads_held_sent {
+                self.ads_held_sent = false;
+                Some(false)
+            } else {
+                None
+            };
             bridge.push(actions);
         }
         out.toggle_fly = std::mem::take(&mut self.toggle_fly);
@@ -1166,6 +1189,47 @@ mod p3_crouch_input_tests {
         let mut scripted = InputCollector::new(false);
         scripted.key(KeyCode::ControlLeft, true, false, false);
         assert!(!scripted.crouch_held());
+    }
+
+    #[test]
+    fn rmb_take_with_dt_populates_ads_held_and_never_sticks_drag_look_across_toggles() {
+        let bridge = ActionBridge::default();
+        let mut input = InputCollector::new(true).with_action_bridge(bridge.clone());
+
+        // Grabbed RMB press -> take_with_dt populates actions.ads_held = Some(true) AND bridge.is_ads_held().
+        input.set_look(true);
+        input.right_button(true);
+        assert!(input.is_ads_held());
+        assert!(!input.is_drag_looking());
+        let _ = input.take_with_dt(Duration::from_secs_f64(1.0 / 60.0));
+        let drained = bridge.take();
+        assert_eq!(drained.ads_held, Some(true));
+        assert!(bridge.is_ads_held());
+
+        // Grabbed RMB release -> take_with_dt populates actions.ads_held = Some(false).
+        input.right_button(false);
+        let _ = input.take_with_dt(Duration::from_secs_f64(1.0 / 60.0));
+        let drained_rel = bridge.take();
+        assert_eq!(drained_rel.ads_held, Some(false));
+        assert!(!bridge.is_ads_held());
+
+        // Ungrabbed RMB enters drag_look, and opening modal or regaining grab clears drag_look cleanly.
+        input.set_look(false);
+        input.right_button(true);
+        assert!(input.is_drag_looking());
+        assert!(!input.is_ads_held());
+        bridge.set_modal_open(true);
+        let _ = input.take_with_dt(Duration::from_secs_f64(1.0 / 60.0));
+        assert!(!input.is_drag_looking(), "modal open must clear drag_look");
+        assert!(!input.is_ads_held());
+        assert_eq!(bridge.take().ads_held, None);
+
+        // Closing modal and grabbing lets RMB engage ADS immediately without stale drag_look.
+        bridge.set_modal_open(false);
+        input.set_look(true);
+        input.right_button(true);
+        assert!(input.is_ads_held());
+        assert!(!input.is_drag_looking());
     }
 }
 

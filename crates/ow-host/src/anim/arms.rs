@@ -155,50 +155,85 @@ pub const fn foreground_fov_for_stance(family: WeaponFamily, unarmed: bool) -> f
     }
 }
 
+/// Canonical lowercase manufacturer key for Borderlands 2's 8 weapon manufacturers (`"bandit"`, `"dahl"`,
+/// `"hyperion"`, `"jakobs"`, `"maliwan"`, `"tediore"`, `"torgue"`, `"vladof"`). Accepts display names,
+/// `"BanditMade"` clip tokens, or UE3 object paths containing the manufacturer name.
+pub fn canonical_weapon_manufacturer_key(manufacturer: &str) -> Option<&'static str> {
+    let lower = manufacturer.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    match lower.as_str() {
+        "bandit" | "banditmade" | "bandit made" | "scav" => return Some("bandit"),
+        "dahl" => return Some("dahl"),
+        "hyperion" => return Some("hyperion"),
+        "jakobs" => return Some("jakobs"),
+        "maliwan" => return Some("maliwan"),
+        "tediore" => return Some("tediore"),
+        "torgue" => return Some("torgue"),
+        "vladof" => return Some("vladof"),
+        _ => {}
+    }
+    if lower.contains("bandit") || lower.contains("scav") {
+        Some("bandit")
+    } else if lower.contains("dahl") {
+        Some("dahl")
+    } else if lower.contains("hyperion") {
+        Some("hyperion")
+    } else if lower.contains("jakobs") {
+        Some("jakobs")
+    } else if lower.contains("maliwan") {
+        Some("maliwan")
+    } else if lower.contains("tediore") {
+        Some("tediore")
+    } else if lower.contains("torgue") {
+        Some("torgue")
+    } else if lower.contains("vladof") {
+        Some("vladof")
+    } else {
+        None
+    }
+}
+
 /// Returns Borderlands 2's cooked per-weapon-family `PlayerViewOffset` `[forward, right, up]` in uu
 /// (`Startup.upk` `WeaponTypeDefinition.PlayerViewOffset`, `docs/verification/WEAPON_VISUALS.md` section 10):
-/// - Pistol: `(20.0, 4.0, 2.0)` (Dahl starter pistol, Vladof, Hyperion, Tediore; Jakobs/Maliwan/Torgue `(15.0, 4.0, 2.0)`
-///   and Bandit `(20.0, 8.0, 2.0)` are returned by [`player_view_offset_for_weapon`])
-/// - Shotgun: `(12.5, 4.0, 2.0)`
-/// - AssaultRifle: `(12.0, 2.0, 2.0)`
-/// - SMG: `(10.0, 3.0, 0.0)`
-/// - SniperRifle / Launcher: `(12.0, 2.0, 2.0)` (**UNVERIFIED** host stand-in matching rifle class)
+/// - Pistol: `(20.0, 4.0, 2.0)` (Dahl, Hyperion, Tediore, Vladof; Jakobs/Maliwan/Torgue `(15.0, 4.0, 2.0)` and
+///   Bandit `(20.0, 8.0, 2.0)` are returned by [`player_view_offset_for_weapon`])
+/// - Shotgun: `(12.5, 4.0, 2.0)` (all 5 manufacturers)
+/// - AssaultRifle: `(12.0, 2.0, 2.0)` (Dahl, Jakobs, Torgue, Vladof; Bandit `(12.0, 4.0, 3.0)` via
+///   [`player_view_offset_for_weapon`])
+/// - SMG: `(10.0, 3.0, 0.0)` (all 5 manufacturers)
+/// - SniperRifle: `(12.5, 4.0, 2.0)` (all 5 manufacturers in `Startup.upk`)
+/// - Launcher: `(15.0, 4.0, 2.0)` (Maliwan, Tediore, Torgue, Vladof; Bandit `(20.0, 0.0, 2.0)` via
+///   [`player_view_offset_for_weapon`])
 pub const fn player_view_offset_for_family(family: WeaponFamily) -> [f32; 3] {
     match family {
         WeaponFamily::Pistol => [20.0, 4.0, 2.0],
         WeaponFamily::Shotgun => [12.5, 4.0, 2.0],
         WeaponFamily::AssaultRifle => [12.0, 2.0, 2.0],
         WeaponFamily::Smg => [10.0, 3.0, 0.0],
-        // UNVERIFIED host defaults matching long-gun class.
-        WeaponFamily::SniperRifle | WeaponFamily::Launcher => [12.0, 2.0, 2.0],
+        WeaponFamily::SniperRifle => [12.5, 4.0, 2.0],
+        WeaponFamily::Launcher => [15.0, 4.0, 2.0],
     }
 }
 
-/// Returns Borderlands 2's cooked `WeaponTypeDefinition.PlayerViewOffset` `[forward, right, up]` in uu for
-/// `(family, manufacturer)` (`Startup.upk` `WeaponType_*_Pistol` and `docs/verification/WEAPON_VISUALS.md` section 10;
-/// host application is **UNVERIFIED** in the running game).
+/// Returns Borderlands 2's cooked `WeaponTypeDefinition.PlayerViewOffset` `[forward, right, up]` in uu for all 33
+/// `(family, manufacturer)` definitions in `Startup.upk` (host application is **UNVERIFIED** in the running game).
 pub fn player_view_offset_for_weapon(family: WeaponFamily, manufacturer: Option<&str>) -> [f32; 3] {
-    if family == WeaponFamily::Pistol
-        && let Some(mfr) = manufacturer
-    {
-        if mfr.eq_ignore_ascii_case("Bandit") {
-            return [20.0, 8.0, 2.0];
-        }
-        if mfr.eq_ignore_ascii_case("Jakobs")
-            || mfr.eq_ignore_ascii_case("Maliwan")
-            || mfr.eq_ignore_ascii_case("Torgue")
-        {
-            return [15.0, 4.0, 2.0];
-        }
-        if mfr.eq_ignore_ascii_case("Dahl")
-            || mfr.eq_ignore_ascii_case("Hyperion")
-            || mfr.eq_ignore_ascii_case("Tediore")
-            || mfr.eq_ignore_ascii_case("Vladof")
-        {
-            return [20.0, 4.0, 2.0];
-        }
+    let mfr = manufacturer.and_then(canonical_weapon_manufacturer_key);
+    match (family, mfr) {
+        (WeaponFamily::Pistol, Some("bandit")) => [20.0, 8.0, 2.0],
+        (WeaponFamily::Pistol, Some("jakobs" | "maliwan" | "torgue")) => [15.0, 4.0, 2.0],
+        (WeaponFamily::Pistol, Some("dahl" | "hyperion" | "tediore" | "vladof")) => [20.0, 4.0, 2.0],
+        (WeaponFamily::AssaultRifle, Some("bandit")) => [12.0, 4.0, 3.0],
+        (WeaponFamily::AssaultRifle, Some("dahl" | "jakobs" | "torgue" | "vladof")) => [12.0, 2.0, 2.0],
+        (WeaponFamily::Launcher, Some("bandit")) => [20.0, 0.0, 2.0],
+        (WeaponFamily::Launcher, Some("maliwan" | "tediore" | "torgue" | "vladof")) => [15.0, 4.0, 2.0],
+        (WeaponFamily::Smg, _) => [10.0, 3.0, 0.0],
+        (WeaponFamily::Shotgun, _) => [12.5, 4.0, 2.0],
+        (WeaponFamily::SniperRifle, _) => [12.5, 4.0, 2.0],
+        _ => player_view_offset_for_family(family),
     }
-    player_view_offset_for_family(family)
 }
 
 /// Computes the combined camera-space arms origin offset `PlayerViewOffset + CAMERA_BONE_OFFSET_UU` `[forward, right, up]`
@@ -208,10 +243,21 @@ pub fn arms_origin_offset(
     unarmed: bool,
     player_view_offset_override: Option<[f32; 3]>,
 ) -> [f32; 3] {
+    arms_origin_offset_for_weapon(family, None, unarmed, player_view_offset_override)
+}
+
+/// Computes the combined camera-space arms origin offset `PlayerViewOffset(family, manufacturer) + CAMERA_BONE_OFFSET_UU`
+/// `[forward, right, up]` in uu (`Startup.upk` `WeaponTypeDefinition.PlayerViewOffset`; **UNVERIFIED** live).
+pub fn arms_origin_offset_for_weapon(
+    family: WeaponFamily,
+    manufacturer: Option<&str>,
+    unarmed: bool,
+    player_view_offset_override: Option<[f32; 3]>,
+) -> [f32; 3] {
     let view_off = match player_view_offset_override {
         Some(off) if off.iter().all(|c| c.is_finite()) => off,
         _ if unarmed => UNARMED_PLAYER_VIEW_OFFSET_UU,
-        _ => player_view_offset_for_family(family),
+        _ => player_view_offset_for_weapon(family, manufacturer),
     };
     [
         view_off[0] + CAMERA_BONE_OFFSET_UU[0],
@@ -634,6 +680,108 @@ impl NativeHandsClips {
     }
 }
 
+/// Additional per-family ADS sight clips (`Sight_Idle`, `Sight_Walk_F`) and per-manufacturer reload clips
+/// (`Reload_<Manufacturer>` + `_Fast` variants) bound from `GD_Siren_Streaming_SF.upk` (**UNVERIFIED** live).
+///
+/// Kept separate from [`NativeWeaponClips`] / [`NativeHandsClips`] so existing struct literals remain compatible.
+#[derive(Debug, Clone, Default)]
+pub struct NativeWeaponExtendedClips {
+    pub sight_idle: Option<BoundClip>,
+    pub sight_walk_f: Option<BoundClip>,
+    /// Standard reload clips keyed by canonical lowercase manufacturer name (see [`canonical_weapon_manufacturer_key`]).
+    pub reload_by_manufacturer: DetMap<String, BoundClip>,
+    /// Fast reload clip variants (`Reload_<Manufacturer>_Fast`) keyed by canonical lowercase manufacturer name.
+    pub reload_fast_by_manufacturer: DetMap<String, BoundClip>,
+}
+
+/// Collection of extended per-family native clips (ADS `Sight_Idle` / `Sight_Walk_F` and all 33 per-manufacturer
+/// `Reload_<Manufacturer>` + `_Fast` clips) bound onto Maya's `Hands_Siren` skeleton (**UNVERIFIED** live).
+#[derive(Debug, Clone, Default)]
+pub struct NativeHandsExtendedClips {
+    pub by_family: DetMap<WeaponFamily, NativeWeaponExtendedClips>,
+}
+
+impl NativeHandsExtendedClips {
+    pub fn sight_idle_for(&self, family: WeaponFamily) -> Option<&BoundClip> {
+        self.by_family.get(&family).and_then(|w| w.sight_idle.as_ref())
+    }
+
+    pub fn sight_walk_f_for(&self, family: WeaponFamily) -> Option<&BoundClip> {
+        self.by_family.get(&family).and_then(|w| w.sight_walk_f.as_ref())
+    }
+
+    /// Selects the per-manufacturer reload clip for `(family, manufacturer)`, preferring `_Fast` when
+    /// `target_duration_secs` is closer to the fast variant's duration (avoiding extreme playback speedup).
+    /// Returns `(clip, used_fast)`.
+    pub fn reload_for_manufacturer(
+        &self,
+        family: WeaponFamily,
+        manufacturer: Option<&str>,
+        target_duration_secs: Option<f64>,
+    ) -> Option<(&BoundClip, bool)> {
+        let mfr_key = manufacturer.and_then(canonical_weapon_manufacturer_key)?;
+        let fam = self.by_family.get(&family)?;
+        let normal = fam.reload_by_manufacturer.get(mfr_key);
+        let fast = fam.reload_fast_by_manufacturer.get(mfr_key);
+        match (normal, fast) {
+            (Some(n), Some(f)) => {
+                if let Some(target) = target_duration_secs
+                    && target.is_finite()
+                    && target > 0.0
+                {
+                    let n_dur = clip_duration_secs(n);
+                    let f_dur = clip_duration_secs(f);
+                    if f_dur > 0.0 && f_dur < n_dur * 0.95 && target <= f_dur * 1.15 {
+                        return Some((f, true));
+                    }
+                }
+                Some((n, false))
+            }
+            (Some(n), None) => Some((n, false)),
+            (None, Some(f)) => Some((f, true)),
+            (None, None) => None,
+        }
+    }
+
+    /// Looks up a previously chosen `(manufacturer, used_fast)` reload clip for consistent frame-to-frame sampling.
+    pub fn reload_exact(
+        &self,
+        family: WeaponFamily,
+        manufacturer: Option<&str>,
+        use_fast: bool,
+    ) -> Option<&BoundClip> {
+        let mfr_key = manufacturer.and_then(canonical_weapon_manufacturer_key)?;
+        let fam = self.by_family.get(&family)?;
+        if use_fast {
+            fam.reload_fast_by_manufacturer
+                .get(mfr_key)
+                .or_else(|| fam.reload_by_manufacturer.get(mfr_key))
+        } else {
+            fam.reload_by_manufacturer
+                .get(mfr_key)
+                .or_else(|| fam.reload_fast_by_manufacturer.get(mfr_key))
+        }
+    }
+
+    pub fn total_reload_clip_count(&self) -> usize {
+        self.by_family
+            .values()
+            .map(|w| w.reload_by_manufacturer.len())
+            .sum()
+    }
+
+    pub fn total_sight_clip_count(&self) -> usize {
+        self.by_family
+            .values()
+            .map(|w| usize::from(w.sight_idle.is_some()) + usize::from(w.sight_walk_f.is_some()))
+            .sum()
+    }
+}
+
+/// Safe lower and upper playback-rate bounds when time-scaling native reload clips to `gun.reload_duration`.
+const NATIVE_RELOAD_MIN_RATE: f64 = 0.25;
+const NATIVE_RELOAD_MAX_RATE: f64 = 4.0;
+
 fn clip_duration_secs(clip: &BoundClip) -> f64 {
     let rate = f64::from(clip.frame_rate);
     if clip.frame_count == 0 || !rate.is_finite() || rate <= 0.0 {
@@ -826,9 +974,13 @@ pub struct Arms {
     tree_action_duration: f64,
     /// Native `.upk` `AnimSequence` clips decoded directly from `GD_Siren_Streaming_SF.upk` (**UNVERIFIED**).
     native_clips: Option<NativeHandsClips>,
+    /// Extended native per-manufacturer reload (`Reload_<Manufacturer>` + `_Fast`) and ADS sight
+    /// (`Sight_Idle` / `Sight_Walk_F`) clips (**UNVERIFIED**).
+    native_extended_clips: NativeHandsExtendedClips,
     native_idle_time: f64,
     native_action_elapsed: f64,
     native_action_duration: f64,
+    native_action_rate: f64,
     native_blend_in: f64,
     native_blend_out: f64,
     native_transition_from: Option<Vec<Local>>,
@@ -842,6 +994,18 @@ pub struct Arms {
     proc_action_elapsed: f64,
     proc_action_duration: f64,
     weapon_family: WeaponFamily,
+    /// Canonical lowercase manufacturer name of the active weapon (drives per-manufacturer `Reload_*` and
+    /// `PlayerViewOffset` lookup; **UNVERIFIED**).
+    weapon_manufacturer: Option<String>,
+    /// Optional target reload duration in seconds (`gun.reload_duration`) used to time-scale native reload clips.
+    reload_duration_secs: Option<f64>,
+    /// Manufacturer and fast-variant choice captured at the start of the active reload clip.
+    active_reload_manufacturer: Option<String>,
+    active_reload_use_fast: bool,
+    /// Continuous ADS blend in `0.0..=1.0` driving smooth `Idle` -> `Sight_Idle` / `Sight_Walk_F` blending.
+    ads_blend: f32,
+    /// Continuous grounded walk blend in `0.0..=1.0` driving `Sight_Idle` -> `Sight_Walk_F` while aiming.
+    walk_blend: f32,
     /// When `true`, renders Maya's hands in `1st_Person_Unarmed` (`native_clips.unarmed_idle` /
     /// `unarmed_sprint`) and suppresses weapon fire/reload clips (**UNVERIFIED** host mapping).
     unarmed: bool,
@@ -912,9 +1076,11 @@ impl Arms {
             tree_action_elapsed: 0.0,
             tree_action_duration: 0.0,
             native_clips: None,
+            native_extended_clips: NativeHandsExtendedClips::default(),
             native_idle_time: 0.0,
             native_action_elapsed: 0.0,
             native_action_duration: 0.0,
+            native_action_rate: 1.0,
             native_blend_in: 0.0,
             native_blend_out: 0.0,
             native_transition_from: None,
@@ -926,6 +1092,12 @@ impl Arms {
             proc_action_elapsed: 0.0,
             proc_action_duration: 0.0,
             weapon_family: WeaponFamily::Pistol,
+            weapon_manufacturer: None,
+            reload_duration_secs: None,
+            active_reload_manufacturer: None,
+            active_reload_use_fast: false,
+            ads_blend: 0.0,
+            walk_blend: 0.0,
             unarmed: false,
             sprinting: false,
             unarmed_intro: None,
@@ -972,9 +1144,11 @@ impl Arms {
             tree_action_elapsed: 0.0,
             tree_action_duration: 0.0,
             native_clips: Some(native_clips),
+            native_extended_clips: NativeHandsExtendedClips::default(),
             native_idle_time: 0.0,
             native_action_elapsed: 0.0,
             native_action_duration: 0.0,
+            native_action_rate: 1.0,
             native_blend_in: 0.0,
             native_blend_out: 0.0,
             native_transition_from: None,
@@ -986,6 +1160,12 @@ impl Arms {
             proc_action_elapsed: 0.0,
             proc_action_duration: 0.0,
             weapon_family: WeaponFamily::Pistol,
+            weapon_manufacturer: None,
+            reload_duration_secs: None,
+            active_reload_manufacturer: None,
+            active_reload_use_fast: false,
+            ads_blend: 0.0,
+            walk_blend: 0.0,
             unarmed: false,
             sprinting: false,
             unarmed_intro: None,
@@ -1031,9 +1211,11 @@ impl Arms {
             tree_action_elapsed: 0.0,
             tree_action_duration: 0.0,
             native_clips: None,
+            native_extended_clips: NativeHandsExtendedClips::default(),
             native_idle_time: 0.0,
             native_action_elapsed: 0.0,
             native_action_duration: 0.0,
+            native_action_rate: 1.0,
             native_blend_in: 0.0,
             native_blend_out: 0.0,
             native_transition_from: None,
@@ -1045,6 +1227,12 @@ impl Arms {
             proc_action_elapsed: 0.0,
             proc_action_duration: 0.0,
             weapon_family: WeaponFamily::Pistol,
+            weapon_manufacturer: None,
+            reload_duration_secs: None,
+            active_reload_manufacturer: None,
+            active_reload_use_fast: false,
+            ads_blend: 0.0,
+            walk_blend: 0.0,
             unarmed: false,
             sprinting: false,
             unarmed_intro: None,
@@ -1165,6 +1353,7 @@ impl Arms {
                     self.active_clip = Some(intro.name.clone());
                     self.native_action_elapsed = 0.0;
                     self.native_action_duration = duration;
+                    self.native_action_rate = 1.0;
                     self.native_blend_in = 0.0;
                     self.native_blend_out = UNARMED_INTRO_BLEND_OUT_SECS;
                     self.proc_action_elapsed = 0.0;
@@ -1207,6 +1396,222 @@ impl Arms {
     /// Currently active weapon family for native clips and viewmodel stance offsets.
     pub fn weapon_family(&self) -> WeaponFamily {
         self.weapon_family
+    }
+
+    /// Attaches extended per-family native clips (`Sight_Idle`, `Sight_Walk_F`, and per-manufacturer
+    /// `Reload_<Manufacturer>` + `_Fast` variants; **UNVERIFIED** live).
+    pub fn set_native_extended_clips(&mut self, extended: NativeHandsExtendedClips) {
+        self.native_extended_clips = extended;
+    }
+
+    /// Read-only access to the extended per-family native sight & per-manufacturer reload clips.
+    pub fn native_extended_clips(&self) -> &NativeHandsExtendedClips {
+        &self.native_extended_clips
+    }
+
+    /// Sets the active weapon manufacturer (e.g. `"Bandit"`, `"Dahl"`, `"Hyperion"`, `"Jakobs"`, `"Maliwan"`,
+    /// `"Tediore"`, `"Torgue"`, `"Vladof"`) for per-manufacturer `Reload_<Manufacturer>` clip selection and
+    /// cooked `PlayerViewOffset` lookup (**UNVERIFIED** live).
+    pub fn set_weapon_manufacturer(&mut self, manufacturer: Option<&str>) {
+        self.weapon_manufacturer = manufacturer.and_then(|m| {
+            canonical_weapon_manufacturer_key(m)
+                .map(str::to_string)
+                .or_else(|| {
+                    let t = m.trim();
+                    (!t.is_empty()).then(|| t.to_ascii_lowercase())
+                })
+        });
+    }
+
+    /// Canonical lowercase manufacturer key of the active weapon, if configured.
+    pub fn weapon_manufacturer(&self) -> Option<&str> {
+        self.weapon_manufacturer.as_deref()
+    }
+
+    /// Sets the target reload duration in seconds (`gun.reload_duration`) used to time-scale subsequent
+    /// [`ArmsAction::Reload`] clip playback (`rate = (raw_clip_duration / target).clamp(0.25, 4.0)`).
+    pub fn set_reload_duration_secs(&mut self, secs: Option<f32>) {
+        self.reload_duration_secs = secs
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .map(f64::from);
+    }
+
+    /// Configured target reload duration in seconds, if any.
+    pub fn reload_duration_secs(&self) -> Option<f32> {
+        self.reload_duration_secs.map(|s| s as f32)
+    }
+
+    /// Triggers [`ArmsAction::Reload`] with an explicit target `duration_secs` (`gun.reload_duration`),
+    /// selecting the matching per-manufacturer `Reload_<Manufacturer>` (or `_Fast`) clip and time-scaling its
+    /// playback rate so the visual magazine swap finishes in lockstep with `duration_secs`.
+    pub fn trigger_reload_with_duration(
+        &mut self,
+        duration_secs: f32,
+    ) -> Result<ActiveArmsAction, ArmsActionError> {
+        let prev = self.reload_duration_secs;
+        if duration_secs.is_finite() && duration_secs > 0.0 {
+            self.reload_duration_secs = Some(f64::from(duration_secs));
+        }
+        let res = self.trigger_action(ArmsAction::Reload);
+        self.reload_duration_secs = prev;
+        res
+    }
+
+    /// Alias for [`Arms::trigger_reload_with_duration`].
+    pub fn trigger_reload(&mut self, duration_secs: f32) -> Result<ActiveArmsAction, ArmsActionError> {
+        self.trigger_reload_with_duration(duration_secs)
+    }
+
+    /// Normalized progress in `0.0..=1.0` of an active [`ArmsAction::Reload`] clip, or `None` when not reloading.
+    pub fn active_reload_progress(&self) -> Option<f32> {
+        if self.active_action != ArmsAction::Reload {
+            return None;
+        }
+        if self.native_clips.is_some() && self.native_action_duration > 0.0 {
+            Some((self.native_action_elapsed / self.native_action_duration).clamp(0.0, 1.0) as f32)
+        } else if self.procedural && self.proc_action_duration > 0.0 {
+            Some((self.proc_action_elapsed / self.proc_action_duration).clamp(0.0, 1.0) as f32)
+        } else if self.tree_action_duration > 0.0 {
+            Some((self.tree_action_elapsed / self.tree_action_duration).clamp(0.0, 1.0) as f32)
+        } else {
+            None
+        }
+    }
+
+    /// Active playback speed multiplier (`raw_clip_duration / target_duration`, clamped to `0.25..=4.0`) for
+    /// the current native action clip (`1.0` when unscaled).
+    pub fn native_action_rate(&self) -> f64 {
+        self.native_action_rate
+    }
+
+    /// Sets the continuous ADS blend in `0.0..=1.0` driving smooth `Idle` -> `Sight_Idle` / `Sight_Walk_F`
+    /// native clip blending (**UNVERIFIED** live).
+    pub fn set_ads_blend(&mut self, blend: f32) {
+        self.ads_blend = if blend.is_finite() {
+            blend.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+    }
+
+    /// Current continuous ADS blend in `0.0..=1.0`.
+    pub fn ads_blend(&self) -> f32 {
+        self.ads_blend
+    }
+
+    /// Sets the continuous grounded walk blend in `0.0..=1.0` driving `Sight_Idle` -> `Sight_Walk_F` while aiming.
+    pub fn set_walk_blend(&mut self, blend: f32) {
+        self.walk_blend = if blend.is_finite() {
+            blend.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+    }
+
+    /// Current grounded walk blend in `0.0..=1.0`.
+    pub fn walk_blend(&self) -> f32 {
+        self.walk_blend
+    }
+
+    /// Whether a native `Sight_Idle` clip is bound for the active weapon family while armed.
+    pub fn has_native_sight_idle(&self) -> bool {
+        !self.unarmed && self.native_extended_clips.sight_idle_for(self.weapon_family).is_some()
+    }
+
+    /// Camera-space translation delta `[dx_fwd, dy_right, dz_up]` uu that the active family's native
+    /// `Sight_Idle` clip ALREADY applies to `R_Weapon_Bone` relative to `Idle` at `t = 0`, so rig-level ADS
+    /// centering avoids double-shifting on top of `Sight_Idle`'s built-in centering (`None` when unarmed or
+    /// `Sight_Idle` is absent).
+    pub fn native_sight_idle_weapon_delta(&self) -> Option<[f32; 3]> {
+        if self.unarmed {
+            return None;
+        }
+        let native = self.native_clips.as_ref()?;
+        let idle = native.idle_for(self.weapon_family)?;
+        let sight = self.native_extended_clips.sight_idle_for(self.weapon_family)?;
+        let idle_pose = self.skeleton.sample(idle, 0.0, Wrap::Clamp).ok()?;
+        let sight_pose = self.skeleton.sample(sight, 0.0, Wrap::Clamp).ok()?;
+        let idle_cam = idle_pose.model.get(self.camera_bone)?;
+        let sight_cam = sight_pose.model.get(self.camera_bone)?;
+        if !(idle_cam.is_finite() && sight_cam.is_finite()) {
+            return None;
+        }
+        let bone_idx = self
+            .weapon_socket
+            .as_ref()
+            .and_then(|s| self.mesh.bone_index(&s.bone_name))
+            .or_else(|| {
+                WEAPON_ATTACH_BONES
+                    .iter()
+                    .find_map(|name| self.mesh.bone_index(name))
+            })?;
+        let idle_w = idle_pose.model.get(bone_idx)?.then(&rigid_inverse(idle_cam));
+        let sight_w = sight_pose.model.get(bone_idx)?.then(&rigid_inverse(sight_cam));
+        if !(idle_w.is_finite() && sight_w.is_finite()) {
+            return None;
+        }
+        let delta = [
+            crate::frame::to_f32(sight_w.translation[0] - idle_w.translation[0]),
+            crate::frame::to_f32(sight_w.translation[1] - idle_w.translation[1]),
+            crate::frame::to_f32(sight_w.translation[2] - idle_w.translation[2]),
+        ];
+        delta.iter().all(|c| c.is_finite()).then_some(delta)
+    }
+
+    /// Synchronizes the cooked unarmed opening intro clip (`ClaptrapIntro`) directly to `elapsed_sec` so callers
+    /// (such as `PlayDrawer::snapshot`) can advance the intro clock BEFORE querying
+    /// [`Arms::active_intro_camera_delta`] / [`Arms::active_intro_camera_delta_6dof`], eliminating 1-frame
+    /// camera-vs-arms lag (**UNVERIFIED** live).
+    pub fn sync_unarmed_intro_time(&mut self, elapsed_sec: f32) {
+        if !(elapsed_sec.is_finite() && elapsed_sec >= 0.0) {
+            return;
+        }
+        let Some(intro) = self.unarmed_intro.as_ref() else {
+            return;
+        };
+        let duration = clip_duration_secs(intro);
+        if !(duration.is_finite() && duration > 0.0) {
+            return;
+        }
+        let t = f64::from(elapsed_sec);
+        if self.unarmed && !self.unarmed_intro_played && t < duration {
+            self.unarmed_intro_played = true;
+            self.native_idle_time = 0.0;
+            self.native_transition_from = None;
+            self.native_transition_elapsed = 0.0;
+            self.native_transition_duration = 0.0;
+            self.active_action = ArmsAction::Equip;
+            self.active_slot = Some("native_unarmed_intro".to_string());
+            self.active_clip = Some(intro.name.clone());
+            self.native_action_elapsed = t;
+            self.native_action_duration = duration;
+            self.native_action_rate = 1.0;
+            self.native_blend_in = 0.0;
+            self.native_blend_out = UNARMED_INTRO_BLEND_OUT_SECS;
+            return;
+        }
+        if self.unarmed
+            && self.active_action == ArmsAction::Equip
+            && self.active_slot.as_deref() == Some("native_unarmed_intro")
+        {
+            if t >= self.native_action_duration {
+                self.active_action = ArmsAction::Idle;
+                self.active_slot = None;
+                self.active_clip = None;
+                self.native_action_elapsed = 0.0;
+                self.native_action_duration = 0.0;
+                self.native_action_rate = 1.0;
+            } else {
+                self.native_action_elapsed = t;
+            }
+        }
+    }
+
+    /// Duration in seconds of the bound unarmed opening intro clip (`ClaptrapIntro`), if present.
+    pub fn unarmed_intro_duration_secs(&self) -> Option<f32> {
+        let intro = self.unarmed_intro.as_ref()?;
+        let dur = clip_duration_secs(intro);
+        (dur.is_finite() && dur > 0.0).then_some(dur as f32)
     }
 
     /// Updates whether the player is actively sprinting so unarmed hands smoothly cross-fade into
@@ -1328,8 +1733,13 @@ impl Arms {
                 self.active_clip = None;
                 self.native_action_elapsed = 0.0;
                 self.native_action_duration = 0.0;
+                self.native_action_rate = 1.0;
+                self.active_reload_use_fast = false;
                 return Ok(self.active_action());
             }
+            let mut action_rate = 1.0_f64;
+            let mut chosen_reload_mfr: Option<String> = None;
+            let mut chosen_reload_fast = false;
             let (clip_name, duration, blend_in, blend_out, slot_label) = match action {
                 ArmsAction::Idle => unreachable!(),
                 ArmsAction::Fire => match native.fire_for(self.weapon_family) {
@@ -1357,28 +1767,48 @@ impl Arms {
                         });
                     }
                 },
-                ArmsAction::Reload => match native.reload_for(self.weapon_family) {
-                    Some(c) => (
-                        c.name.clone(),
-                        clip_duration_secs(c),
-                        0.10,
-                        0.12,
-                        "native_reload",
-                    ),
-                    None => {
-                        return Err(ArmsActionError::MissingClip {
-                            action,
-                            candidates: vec!["Reload".into()],
-                            not_yet: NotYet::not_read(
-                                format!(
-                                    "UNVERIFIED native reload clip absent for {:?}",
-                                    self.weapon_family
+                ArmsAction::Reload => {
+                    let chosen = self
+                        .native_extended_clips
+                        .reload_for_manufacturer(
+                            self.weapon_family,
+                            self.weapon_manufacturer.as_deref(),
+                            self.reload_duration_secs,
+                        )
+                        .or_else(|| native.reload_for(self.weapon_family).map(|c| (c, false)));
+                    match chosen {
+                        Some((c, used_fast)) => {
+                            let raw_dur = clip_duration_secs(c);
+                            let (rate, effective_dur) = match self.reload_duration_secs {
+                                Some(target) if target.is_finite() && target > 0.0 && raw_dur > 0.0 => {
+                                    let r = (raw_dur / target)
+                                        .clamp(NATIVE_RELOAD_MIN_RATE, NATIVE_RELOAD_MAX_RATE);
+                                    (r, raw_dur / r)
+                                }
+                                _ => (1.0, raw_dur),
+                            };
+                            action_rate = rate;
+                            chosen_reload_mfr = self.weapon_manufacturer.clone();
+                            chosen_reload_fast = used_fast;
+                            let bi = 0.10_f64.min(effective_dur * 0.2);
+                            let bo = 0.12_f64.min(effective_dur * 0.2);
+                            (c.name.clone(), effective_dur, bi, bo, "native_reload")
+                        }
+                        None => {
+                            return Err(ArmsActionError::MissingClip {
+                                action,
+                                candidates: vec!["Reload".into()],
+                                not_yet: NotYet::not_read(
+                                    format!(
+                                        "UNVERIFIED native reload clip absent for {:?}",
+                                        self.weapon_family
+                                    ),
+                                    ACTION_RECORD,
                                 ),
-                                ACTION_RECORD,
-                            ),
-                        });
+                            });
+                        }
                     }
-                },
+                }
                 ArmsAction::Equip if self.unarmed => match self.unarmed_intro.as_ref() {
                     Some(c) => (
                         c.name.clone(),
@@ -1507,6 +1937,9 @@ impl Arms {
             self.active_clip = Some(clip_name);
             self.native_action_elapsed = 0.0;
             self.native_action_duration = duration;
+            self.native_action_rate = action_rate;
+            self.active_reload_manufacturer = chosen_reload_mfr;
+            self.active_reload_use_fast = chosen_reload_fast;
             self.native_blend_in = blend_in;
             self.native_blend_out = blend_out;
             return Ok(self.active_action());
@@ -1517,7 +1950,7 @@ impl Arms {
             self.proc_action_duration = match action {
                 ArmsAction::Idle => 0.0,
                 ArmsAction::Fire => 0.14,
-                ArmsAction::Reload => 1.25,
+                ArmsAction::Reload => self.reload_duration_secs.unwrap_or(1.25),
                 ArmsAction::Equip => 0.35,
                 ArmsAction::Melee => 0.55,
                 ArmsAction::PhaselockCast => PHASELOCK_CAST_CLIP_DURATION_SECS,
@@ -1693,6 +2126,8 @@ impl Arms {
                     self.active_clip = None;
                     self.native_action_elapsed = 0.0;
                     self.native_action_duration = 0.0;
+                    self.native_action_rate = 1.0;
+                    self.active_reload_use_fast = false;
                 }
             }
             let native = self.native_clips.as_ref().expect("checked is_some");
@@ -1705,13 +2140,48 @@ impl Arms {
             } else {
                 native.idle_for(self.weapon_family)
             };
-            let base = match idle_clip {
+            let hip_base = match idle_clip {
                 Some(idle_clip) => self
                     .skeleton
                     .sample(idle_clip, self.native_idle_time, Wrap::Loop)
                     .map_err(|e| e.to_string())?
                     .locals,
                 None => self.skeleton.bind.clone(),
+            };
+            // Smoothly blend native `Sight_Idle` / `Sight_Walk_F` clips into the armed upper-body/locomotion pose
+            // by `self.ads_blend` (and `self.walk_blend` while moving in ADS; **UNVERIFIED** live).
+            let base = if !self.unarmed
+                && self.ads_blend > 1e-4
+                && let Some(sight_idle) = self.native_extended_clips.sight_idle_for(self.weapon_family)
+            {
+                let mut sight_locals = self
+                    .skeleton
+                    .sample(sight_idle, self.native_idle_time, Wrap::Loop)
+                    .map_err(|e| e.to_string())?
+                    .locals;
+                if self.walk_blend > 1e-4
+                    && let Some(sight_walk) = self.native_extended_clips.sight_walk_f_for(self.weapon_family)
+                {
+                    let walk_locals = self
+                        .skeleton
+                        .sample(sight_walk, self.native_idle_time, Wrap::Loop)
+                        .map_err(|e| e.to_string())?
+                        .locals;
+                    let walk_w = f64::from(self.walk_blend);
+                    sight_locals = sight_locals
+                        .iter()
+                        .zip(walk_locals)
+                        .map(|(&s, wk)| blend_local(s, wk, walk_w))
+                        .collect();
+                }
+                let ads_w = f64::from(self.ads_blend);
+                hip_base
+                    .iter()
+                    .zip(sight_locals)
+                    .map(|(&hip, sight)| blend_local(hip, sight, ads_w))
+                    .collect()
+            } else {
+                hip_base
             };
             let effective_action = if self.unarmed
                 && matches!(self.active_action, ArmsAction::Fire | ArmsAction::Reload)
@@ -1759,11 +2229,22 @@ impl Arms {
                         self.native_blend_in,
                         self.native_blend_out,
                     );
-                    match native.reload_for(self.weapon_family) {
+                    let reload_clip = self
+                        .native_extended_clips
+                        .reload_exact(
+                            self.weapon_family,
+                            self.active_reload_manufacturer.as_deref(),
+                            self.active_reload_use_fast,
+                        )
+                        .or_else(|| native.reload_for(self.weapon_family));
+                    match reload_clip {
                         Some(clip) if w > 1e-6 => {
+                            let raw_dur = clip_duration_secs(clip);
+                            let sample_t = (self.native_action_elapsed * self.native_action_rate)
+                                .clamp(0.0, raw_dur.max(0.0));
                             let act = self
                                 .skeleton
-                                .sample(clip, self.native_action_elapsed, Wrap::Clamp)
+                                .sample(clip, sample_t, Wrap::Clamp)
                                 .map_err(|e| e.to_string())?
                                 .locals;
                             base.iter()
@@ -1967,11 +2448,13 @@ impl Arms {
             .map_err(|e| e.to_string())
     }
 
-    /// Computes the posed `Camera` bone's displacement `(pos - rest_pos, relative_rotator)` relative to its
-    /// standing-idle / bind rest pose while the cooked unarmed opening intro clip (`ClaptrapIntro`) is actively
-    /// playing (`None` once finished or cancelled, strictly finite-guarded; **UNVERIFIED** sign/scale until
-    /// live verified in `Borderlands2.exe`).
-    pub fn active_intro_camera_delta(&self) -> Option<([f32; 3], Rotator)> {
+    /// Computes the posed `Camera` bone's full 6-DOF displacement `([dX, dY, dZ], Rotator(dPitch, dYaw, dRoll))`
+    /// relative to the `ClaptrapIntro` clip's own standing end pose (`t = clip_duration`, key `k = 643`, eliminating
+    /// static pitch bias against `unarmed_idle` frame 0), with smooth 1.0 s blend-out at the end of the clip.
+    ///
+    /// For degenerate constant-frame synthetic clips where start/mid/end `Camera` bone transforms are identical,
+    /// `force_end_pose_reference == false` falls back to `unarmed_idle(0)` / bind pose for backward compatibility.
+    fn compute_intro_camera_delta(&self, force_end_pose_reference: bool) -> Option<([f32; 3], Rotator)> {
         if !(self.unarmed
             && self.active_action == ArmsAction::Equip
             && self.active_slot.as_deref() == Some("native_unarmed_intro")
@@ -1993,13 +2476,46 @@ impl Arms {
         if !(w.is_finite() && w > 0.0) {
             return None;
         }
-        let rest_locals = self
-            .native_clips
-            .as_ref()
-            .and_then(|n| n.unarmed_idle.as_ref())
-            .and_then(|idle| self.skeleton.sample(idle, 0.0, Wrap::Clamp).ok())
-            .map(|p| p.locals)
-            .unwrap_or_else(|| self.skeleton.bind.clone());
+        let end_pose = self
+            .skeleton
+            .sample(intro, self.native_action_duration, Wrap::Clamp)
+            .ok()?;
+        let end_cam = end_pose.model.get(self.camera_bone)?;
+        if !end_cam.is_finite() {
+            return None;
+        }
+        let use_end_pose = if force_end_pose_reference {
+            true
+        } else {
+            let start_pose = self.skeleton.sample(intro, 0.0, Wrap::Clamp).ok()?;
+            let mid_pose = self
+                .skeleton
+                .sample(intro, self.native_action_duration * 0.5, Wrap::Clamp)
+                .ok()?;
+            let differs = |p: &Pose| -> bool {
+                let Some(c) = p.model.get(self.camera_bone) else {
+                    return false;
+                };
+                if !c.is_finite() {
+                    return false;
+                }
+                let dt = (0..3).any(|k| (c.translation[k] - end_cam.translation[k]).abs() > 1e-3);
+                let dr = (0..3)
+                    .any(|i| (0..3).any(|j| (c.rows[i][j] - end_cam.rows[i][j]).abs() > 1e-4));
+                dt || dr
+            };
+            differs(&start_pose) || differs(&mid_pose)
+        };
+        let rest_locals = if use_end_pose {
+            end_pose.locals
+        } else {
+            self.native_clips
+                .as_ref()
+                .and_then(|n| n.unarmed_idle.as_ref())
+                .and_then(|idle| self.skeleton.sample(idle, 0.0, Wrap::Clamp).ok())
+                .map(|p| p.locals)
+                .unwrap_or_else(|| self.skeleton.bind.clone())
+        };
         let intro_locals = self
             .skeleton
             .sample(intro, self.native_action_elapsed, Wrap::Clamp)
@@ -2031,6 +2547,21 @@ impl Arms {
         }
         let delta_rot = crate::frame::rotator_from_engine(&delta.to_engine())?;
         Some((delta_pos, delta_rot))
+    }
+
+    /// Computes the posed `Camera` bone's full 6-DOF displacement `([dX, dY, dZ], Rotator(dPitch, dYaw, dRoll))`
+    /// relative to the `ClaptrapIntro` clip's standing end pose (`t = clip_duration`) while the cooked unarmed
+    /// opening intro clip is actively playing (`None` once finished or cancelled, strictly finite-guarded;
+    /// **UNVERIFIED** sign/scale until live verified in `Borderlands2.exe`).
+    pub fn active_intro_camera_delta(&self) -> Option<([f32; 3], Rotator)> {
+        self.compute_intro_camera_delta(false)
+    }
+
+    /// Computes the posed `Camera` bone's full 6-DOF displacement `([dX, dY, dZ], Rotator(dPitch, dYaw, dRoll))`
+    /// strictly relative to the intro clip's standing end pose (`t = clip_duration`, key `k = 643`) with smooth
+    /// 1.0 s blend-out at clip end (**UNVERIFIED** live).
+    pub fn active_intro_camera_delta_6dof(&self) -> Option<([f32; 3], Rotator)> {
+        self.compute_intro_camera_delta(true)
     }
 
     /// The mesh's placement in the world for `pose` seen from `view` (module notes). `None` when the eye's placement
@@ -2073,12 +2604,12 @@ pub struct ArmsLayer {
     viewmodel_fov_override_deg: Option<f32>,
     /// Optional explicit `PlayerViewOffset` `[forward, right, up]` override in uu.
     player_view_offset_override: Option<[f32; 3]>,
-    /// Camera-space weapon/arms feel offset `(pos_uu, [pitch, yaw, roll]_rad)` from `WeaponFeel::local_offset()`.
+    /// Camera-space weapon/arms feel offset `(pos_uu, [pitch, yaw, roll]_rad)` from `PlayWorld` (`WeaponFeel` +
+    /// single ADS-damped `ViewModelSway`).
     feel_offset: ([f32; 3], [f32; 3]),
-    /// Native viewmodel look-lead sway (`ViewModelRotationOriginOffset`, `LeadingSpeed = 6.0`; **UNVERIFIED**).
+    /// Retained for API compatibility (`viewmodel_sway` / `viewmodel_sway_mut`); NOT stepped or added in
+    /// [`ArmsLayer::encode`] because `PlayWorld` owns the single ADS-damped `ViewModelSway` baked into `feel_offset`.
     viewmodel_sway: ViewModelSway,
-    /// Previous frame view rotation for computing frame-to-frame camera look deltas for viewmodel sway.
-    prev_view_rotation: Option<Rotator>,
     /// Last evaluated pose and world placement, retained for rigid bone attachment (`weapon_attachment`).
     last_pose: Option<Pose>,
     last_placement: Option<Affine>,
@@ -2106,7 +2637,6 @@ impl ArmsLayer {
             player_view_offset_override: None,
             feel_offset: ([0.0; 3], [0.0; 3]),
             viewmodel_sway: ViewModelSway::new(),
-            prev_view_rotation: None,
             last_pose: None,
             last_placement: None,
             last_view_proj: None,
@@ -2179,25 +2709,50 @@ impl ArmsLayer {
         match self.player_view_offset_override {
             Some(off) => off,
             None if self.arms.is_unarmed() => UNARMED_PLAYER_VIEW_OFFSET_UU,
-            None => player_view_offset_for_family(self.arms.weapon_family()),
+            None => player_view_offset_for_weapon(
+                self.arms.weapon_family(),
+                self.arms.weapon_manufacturer(),
+            ),
         }
     }
 
     /// Combined camera-space arms origin offset (`PlayerViewOffset + CAMERA_BONE_OFFSET_UU`) applied to native clips.
     pub fn effective_arms_origin_offset(&self) -> [f32; 3] {
-        arms_origin_offset(
+        arms_origin_offset_for_weapon(
             self.arms.weapon_family(),
+            self.arms.weapon_manufacturer(),
             self.arms.is_unarmed(),
             self.player_view_offset_override,
         )
     }
 
-    /// Current native viewmodel look-lead sway state (`ViewModelRotationOriginOffset`, `LeadingSpeed = 6.0`).
+    /// Combined camera-space `(pos_uu, [pitch, yaw, roll]_rad)` offset applied by [`ArmsLayer::encode`]:
+    /// `origin_offset + self.feel_offset` (NO duplicate undamped `ViewModelSway`; `PlayWorld` owns the single
+    /// ADS-damped sway baked into `feel_offset`).
+    pub fn combined_camera_offset(&self) -> ([f32; 3], [f32; 3]) {
+        let origin_offset = if self.arms.has_native_clips() || self.player_view_offset_override.is_some()
+        {
+            self.effective_arms_origin_offset()
+        } else {
+            [0.0; 3]
+        };
+        (
+            [
+                origin_offset[0] + self.feel_offset.0[0],
+                origin_offset[1] + self.feel_offset.0[1],
+                origin_offset[2] + self.feel_offset.0[2],
+            ],
+            self.feel_offset.1,
+        )
+    }
+
+    /// Retained viewmodel look-lead sway accessor for API compatibility (`PlayWorld` owns the single active
+    /// ADS-damped `ViewModelSway` baked into `feel_offset`; [`ArmsLayer::encode`] does not step or add this copy).
     pub fn viewmodel_sway(&self) -> &ViewModelSway {
         &self.viewmodel_sway
     }
 
-    /// Mutable access to the native viewmodel look-lead sway state.
+    /// Retained mutable viewmodel look-lead sway accessor for API compatibility.
     pub fn viewmodel_sway_mut(&mut self) -> &mut ViewModelSway {
         &mut self.viewmodel_sway
     }
@@ -2208,9 +2763,95 @@ impl ArmsLayer {
         self.feel_offset = offset;
     }
 
+    /// Attaches extended per-family native clips (`Sight_Idle`, `Sight_Walk_F`, and per-manufacturer
+    /// `Reload_<Manufacturer>` + `_Fast` variants; **UNVERIFIED** live).
+    pub fn with_native_extended_clips(mut self, extended: NativeHandsExtendedClips) -> Self {
+        self.arms.set_native_extended_clips(extended);
+        self
+    }
+
+    /// Replaces the extended per-family native sight & per-manufacturer reload clips.
+    pub fn set_native_extended_clips(&mut self, extended: NativeHandsExtendedClips) {
+        self.arms.set_native_extended_clips(extended);
+    }
+
+    /// Read-only access to the extended per-family native sight & per-manufacturer reload clips.
+    pub fn native_extended_clips(&self) -> &NativeHandsExtendedClips {
+        self.arms.native_extended_clips()
+    }
+
     /// Updates the held weapon family for native `.upk` per-family clips or procedural arm grip stances.
     pub fn set_weapon_family(&mut self, family: WeaponFamily) {
         self.arms.set_weapon_family(family);
+    }
+
+    /// Sets the active weapon manufacturer for per-manufacturer `Reload_<Manufacturer>` clip selection and
+    /// cooked `PlayerViewOffset` lookup (**UNVERIFIED** live).
+    pub fn set_weapon_manufacturer(&mut self, manufacturer: Option<&str>) {
+        self.arms.set_weapon_manufacturer(manufacturer);
+    }
+
+    /// Canonical lowercase manufacturer key of the active weapon, if configured.
+    pub fn weapon_manufacturer(&self) -> Option<&str> {
+        self.arms.weapon_manufacturer()
+    }
+
+    /// Sets the target reload duration in seconds (`gun.reload_duration`) used to time-scale reload clips.
+    pub fn set_reload_duration_secs(&mut self, secs: Option<f32>) {
+        self.arms.set_reload_duration_secs(secs);
+    }
+
+    /// Configured target reload duration in seconds, if any.
+    pub fn reload_duration_secs(&self) -> Option<f32> {
+        self.arms.reload_duration_secs()
+    }
+
+    /// Triggers [`ArmsAction::Reload`] time-scaled to `duration_secs` using the matching per-manufacturer clip.
+    pub fn trigger_reload_with_duration(
+        &mut self,
+        duration_secs: f32,
+    ) -> Result<ActiveArmsAction, ArmsActionError> {
+        self.arms.trigger_reload_with_duration(duration_secs)
+    }
+
+    /// Alias for [`ArmsLayer::trigger_reload_with_duration`].
+    pub fn trigger_reload(&mut self, duration_secs: f32) -> Result<ActiveArmsAction, ArmsActionError> {
+        self.arms.trigger_reload(duration_secs)
+    }
+
+    /// Normalized progress in `0.0..=1.0` of an active reload clip, or `None` when not reloading.
+    pub fn active_reload_progress(&self) -> Option<f32> {
+        self.arms.active_reload_progress()
+    }
+
+    /// Sets continuous ADS blend in `0.0..=1.0` driving native `Sight_Idle` / `Sight_Walk_F` pose blending.
+    pub fn set_ads_blend(&mut self, blend: f32) {
+        self.arms.set_ads_blend(blend);
+    }
+
+    /// Current continuous ADS blend in `0.0..=1.0`.
+    pub fn ads_blend(&self) -> f32 {
+        self.arms.ads_blend()
+    }
+
+    /// Sets continuous grounded walk blend in `0.0..=1.0` driving `Sight_Idle` -> `Sight_Walk_F` while aiming.
+    pub fn set_walk_blend(&mut self, blend: f32) {
+        self.arms.set_walk_blend(blend);
+    }
+
+    /// Current grounded walk blend in `0.0..=1.0`.
+    pub fn walk_blend(&self) -> f32 {
+        self.arms.walk_blend()
+    }
+
+    /// Whether a native `Sight_Idle` clip is bound for the active weapon family while armed.
+    pub fn has_native_sight_idle(&self) -> bool {
+        self.arms.has_native_sight_idle()
+    }
+
+    /// Camera-space translation delta that native `Sight_Idle` already applies to `R_Weapon_Bone` relative to `Idle`.
+    pub fn native_sight_idle_weapon_delta(&self) -> Option<[f32; 3]> {
+        self.arms.native_sight_idle_weapon_delta()
     }
 
     /// Toggles Maya's unarmed hands stance (`1st_Person_Unarmed` idle clip; suppresses weapon fire/reload clips).
@@ -2285,11 +2926,29 @@ impl ArmsLayer {
         self.arms.has_unarmed_intro_clip()
     }
 
-    /// Posed `Camera` bone displacement `(pos - rest_pos, relative_rotator)` relative to its standing-idle / bind
-    /// rest pose while the cooked unarmed opening intro clip (`ClaptrapIntro`) is actively playing (`None` once
-    /// finished or cancelled, strictly finite-guarded; **UNVERIFIED** sign/scale until live verified).
+    /// Posed `Camera` bone displacement `(pos - rest_pos, relative_rotator)` relative to the intro clip's
+    /// standing end pose while the cooked unarmed opening intro clip (`ClaptrapIntro`) is actively playing
+    /// (`None` once finished or cancelled, strictly finite-guarded; **UNVERIFIED** sign/scale until live verified).
     pub fn active_intro_camera_delta(&self) -> Option<([f32; 3], Rotator)> {
         self.arms.active_intro_camera_delta()
+    }
+
+    /// Full 6-DOF `Camera` bone displacement `([dX, dY, dZ], Rotator(dPitch, dYaw, dRoll))` strictly relative
+    /// to the intro clip's standing end pose (`t = clip_duration`, key `k = 643`) with smooth 1.0 s blend-out.
+    pub fn active_intro_camera_delta_6dof(&self) -> Option<([f32; 3], Rotator)> {
+        self.arms.active_intro_camera_delta_6dof()
+    }
+
+    /// Synchronizes the unarmed opening intro clip clock directly to `elapsed_sec` before querying
+    /// [`ArmsLayer::active_intro_camera_delta`] / [`ArmsLayer::active_intro_camera_delta_6dof`], eliminating
+    /// 1-frame camera-vs-arms lag.
+    pub fn sync_unarmed_intro_time(&mut self, elapsed_sec: f32) {
+        self.arms.sync_unarmed_intro_time(elapsed_sec);
+    }
+
+    /// Duration in seconds of the bound unarmed opening intro clip (`ClaptrapIntro`), if present.
+    pub fn unarmed_intro_duration_secs(&self) -> Option<f32> {
+        self.arms.unarmed_intro_duration_secs()
     }
 
     /// World-space [`Affine`] of Maya's weapon attachment socket from the most recent [`ArmsLayer::encode`] call,
@@ -2503,20 +3162,6 @@ impl ArmsLayer {
         let view = self.view.ok_or("the arms have no view yet")?;
         let steps = self.steps_due();
         let step_s = crate::play::step_seconds();
-        let dt_s = (f64::from(steps) * step_s) as f32;
-        if let Some(prev_rot) = self.prev_view_rotation
-            && dt_s > 0.0
-        {
-            let wrap_ru = |delta: i32| -> f32 {
-                let d = delta.rem_euclid(65536);
-                let signed = if d > 32768 { d - 65536 } else { d };
-                (f64::from(signed) * (std::f64::consts::PI / 32768.0)) as f32
-            };
-            let dyaw = wrap_ru(view.rotation.yaw.wrapping_sub(prev_rot.yaw));
-            let dpitch = wrap_ru(view.rotation.pitch.wrapping_sub(prev_rot.pitch));
-            self.viewmodel_sway.step(dt_s, dyaw, dpitch, 0.0);
-        }
-        self.prev_view_rotation = Some(view.rotation);
 
         let pose = self.arms.advance_steps(steps, step_s)?;
         let base_placement = self
@@ -2524,23 +3169,9 @@ impl ArmsLayer {
             .placement(&pose, &view)
             .ok_or("the arms' placement is not finite")?;
 
-        let origin_offset = if self.arms.has_native_clips() || self.player_view_offset_override.is_some()
-        {
-            self.effective_arms_origin_offset()
-        } else {
-            [0.0; 3]
-        };
-        let (sway_pos, sway_rot) = self.viewmodel_sway.local_offset();
-        let combined_pos = [
-            origin_offset[0] + self.feel_offset.0[0] + sway_pos[0],
-            origin_offset[1] + self.feel_offset.0[1] + sway_pos[1],
-            origin_offset[2] + self.feel_offset.0[2] + sway_pos[2],
-        ];
-        let combined_rot = [
-            self.feel_offset.1[0] + sway_rot[0],
-            self.feel_offset.1[1] + sway_rot[1],
-            self.feel_offset.1[2] + sway_rot[2],
-        ];
+        // `PlayWorld` owns the single ADS-damped `ViewModelSway` and bakes it into `Snapshot::weapon_feel_offset`
+        // -> `self.feel_offset`. Do NOT step or add a second undamped `ViewModelSway` here.
+        let (combined_pos, combined_rot) = self.combined_camera_offset();
 
         let placement = if (combined_pos != [0.0; 3] || combined_rot != [0.0; 3])
             && let Some(cam) = pose.model.get(self.arms.camera_bone)
@@ -3533,5 +4164,268 @@ mod phaselock_arms_tests {
         // Ends cleanly after 0.867 s.
         let _ = arms.advance_steps(20, 1.0 / 60.0).unwrap();
         assert_eq!(arms.action(), ArmsAction::Idle);
+    }
+
+    #[test]
+    fn native_reload_scales_playback_duration_to_weapon_reload_time() {
+        let id = [0.0f32, 0.0, 0.0, 1.0];
+        let mesh = SkeletalMesh::new(
+            vec![
+                Bone::new("Camera", None, BoneTransform::new(id, [0.0; 3])),
+                Bone::new("R_Weapon_Bone", Some(0), BoneTransform::new(id, [20.0, 8.0, -4.0])),
+            ],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let skeleton = Skeleton::new(&mesh).expect("skeleton");
+        // Synthetic 4.367 s Dahl SMG reload clip (131 frames @ 30 fps) moving R_Weapon_Bone X linearly 20 -> 60.
+        let make_ramp_clip = |name: &str, frames: usize, end_x: f32| -> BoundClip {
+            let cam = vec![BoneTransform::new(id, [0.0; 3]); frames];
+            let weap = (0..frames)
+                .map(|i| {
+                    let u = if frames > 1 { i as f32 / (frames - 1) as f32 } else { 1.0 };
+                    BoneTransform::new(id, [20.0 + (end_x - 20.0) * u, 8.0, -4.0])
+                })
+                .collect();
+            BoundClip::new(name, 30.0, frames, vec![Some(cam), Some(weap)])
+        };
+        let make_const_clip = |name: &str, pos: [f32; 3]| -> BoundClip {
+            BoundClip::new(
+                name,
+                30.0,
+                4,
+                vec![
+                    Some(vec![BoneTransform::new(id, [0.0; 3]); 4]),
+                    Some(vec![BoneTransform::new(id, pos); 4]),
+                ],
+            )
+        };
+        let mut by_family = DetMap::new();
+        by_family.insert(
+            WeaponFamily::Smg,
+            NativeWeaponClips {
+                idle: Some(make_const_clip("SMG_Idle", [20.0, 8.0, -4.0])),
+                reload: Some(make_ramp_clip("Reload_Fallback", 90, 40.0)),
+                ..NativeWeaponClips::default()
+            },
+        );
+        let native_clips = NativeHandsClips {
+            by_family,
+            anim_set_count: 1,
+            sequence_count: 2,
+            ..NativeHandsClips::default()
+        };
+        let mut ext_by_family = DetMap::new();
+        let mut smg_ext = NativeWeaponExtendedClips {
+            sight_idle: Some(make_const_clip("Sight_Idle", [18.0, 0.0, 0.0])),
+            sight_walk_f: Some(make_const_clip("Sight_Walk_F", [18.0, 0.5, 0.25])),
+            ..NativeWeaponExtendedClips::default()
+        };
+        smg_ext
+            .reload_by_manufacturer
+            .insert("dahl".to_string(), make_ramp_clip("Reload_Dahl", 131, 60.0));
+        smg_ext
+            .reload_by_manufacturer
+            .insert("bandit".to_string(), make_ramp_clip("Reload_BanditMade", 171, 75.0));
+        ext_by_family.insert(WeaponFamily::Smg, smg_ext);
+
+        let arms = Arms::from_native_clips(
+            mesh,
+            skeleton,
+            TreeDef::empty("Syn.ScaledReload"),
+            ClipLibrary::new(),
+            Vec::new(),
+            0,
+            native_clips,
+        )
+        .expect("native arms");
+        let mut layer = ArmsLayer::new(arms)
+            .with_native_extended_clips(NativeHandsExtendedClips {
+                by_family: ext_by_family,
+            });
+        layer.set_weapon_family(WeaponFamily::Smg);
+        layer.set_weapon_manufacturer(Some("Dahl"));
+
+        // Per-manufacturer PlayerViewOffset lookup covers all cooked Startup.upk variants.
+        assert_eq!(player_view_offset_for_weapon(WeaponFamily::AssaultRifle, Some("Bandit")), [12.0, 4.0, 3.0]);
+        assert_eq!(player_view_offset_for_weapon(WeaponFamily::Launcher, Some("Bandit")), [20.0, 0.0, 2.0]);
+        assert_eq!(player_view_offset_for_weapon(WeaponFamily::Launcher, Some("Maliwan")), [15.0, 4.0, 2.0]);
+        assert_eq!(player_view_offset_for_weapon(WeaponFamily::SniperRifle, Some("Jakobs")), [12.5, 4.0, 2.0]);
+
+        // Trigger Reload_Dahl (raw 4.367 s) time-scaled to target weapon reload_time = 2.3 s.
+        let active = layer.trigger_reload_with_duration(2.3).expect("trigger Dahl reload");
+        assert_eq!(active.clip.as_deref(), Some("Reload_Dahl"));
+        let expected_rate = (131.0 / 30.0) / 2.3;
+        assert!(
+            (layer.arms().native_action_rate() - expected_rate).abs() < 1e-4,
+            "rate must equal raw/target ({expected_rate}), got {}",
+            layer.arms().native_action_rate()
+        );
+
+        // At t = 1.15 s (half of 2.3 s): normalized progress ~0.50 and R_Weapon_Bone X ~40.0.
+        let mid = layer.arms_mut().advance_steps(69, 1.0 / 60.0).expect("mid reload"); // 1.15 s
+        let prog_mid = layer.active_reload_progress().expect("still reloading at 1.15 s");
+        assert!((prog_mid - 0.5).abs() < 0.02, "expected progress ~0.5 at 1.15 s, got {prog_mid}");
+        assert!(
+            (mid.model[1].translation[0] - 40.0).abs() < 1.5,
+            "mid-reload bone X should be near 40.0, got {}",
+            mid.model[1].translation[0]
+        );
+
+        // At t = 2.283 s (1 tick before 2.3 s): still reloading near progress 1.0.
+        let _ = layer.arms_mut().advance_steps(68, 1.0 / 60.0).expect("near end"); // 2.283 s
+        assert_eq!(layer.action(), ArmsAction::Reload);
+        assert!(layer.active_reload_progress().unwrap() > 0.98);
+
+        // One more tick crosses 2.3 s -> returns cleanly to ArmsAction::Idle!
+        let _ = layer.arms_mut().advance_steps(2, 1.0 / 60.0).expect("finish reload"); // 2.317 s
+        assert_eq!(layer.action(), ArmsAction::Idle);
+        assert_eq!(layer.active_reload_progress(), None);
+
+        // Switching manufacturer selects Reload_BanditMade.
+        layer.set_weapon_manufacturer(Some("Bandit"));
+        let bandit_act = layer.trigger_reload(3.0).expect("Bandit reload");
+        assert_eq!(bandit_act.clip.as_deref(), Some("Reload_BanditMade"));
+        let _ = layer.trigger_action(ArmsAction::Idle);
+
+        // Native Sight_Idle / Sight_Walk_F blend smoothly by ads_blend and walk_blend.
+        layer.set_ads_blend(1.0);
+        let sight_pose = layer.arms_mut().advance_steps(1, 1.0 / 60.0).expect("sight idle");
+        assert!(
+            sight_pose.model[1].translation[1].abs() < 1e-3 && sight_pose.model[1].translation[2].abs() < 1e-3,
+            "full ads_blend must blend cleanly to Sight_Idle [18, 0, 0], got {:?}",
+            sight_pose.model[1].translation
+        );
+        let sight_delta = layer
+            .native_sight_idle_weapon_delta()
+            .expect("native sight delta");
+        assert!((sight_delta[1] - (-8.0)).abs() < 1e-3 && (sight_delta[2] - 4.0).abs() < 1e-3);
+        layer.set_walk_blend(1.0);
+        let sight_walk_pose = layer.arms_mut().advance_steps(1, 1.0 / 60.0).expect("sight walk");
+        assert!((sight_walk_pose.model[1].translation[1] - 0.5).abs() < 1e-3);
+    }
+
+    #[test]
+    fn intro_camera_delta_relative_to_standing_end_pose_approaches_zero_at_clip_end() {
+        let id = [0.0f32, 0.0, 0.0, 1.0];
+        // Unarmed idle has a static -30 deg pitch bias (simulating the bias seen when referencing unarmed_idle!).
+        let half_neg30 = (-15.0_f32).to_radians();
+        let biased_idle_rot = [0.0, half_neg30.sin(), 0.0, half_neg30.cos()];
+        let end_pos = [9.4f32, -2.1, -0.4];
+        let start_pos = [3.4f32, -26.1, -125.4];
+        // Standing end pose has identity rotation; start pose has +30 deg pitch / +20 deg yaw / -10 deg roll.
+        let q_axis = |axis: [f32; 3], deg: f32| -> [f32; 4] {
+            let h = (deg * 0.5).to_radians();
+            [axis[0] * h.sin(), axis[1] * h.sin(), axis[2] * h.sin(), h.cos()]
+        };
+        let q_mul_f32 = |a: [f32; 4], b: [f32; 4]| -> [f32; 4] {
+            [
+                a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+                a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+                a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+                a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+            ]
+        };
+        let start_rot = q_mul_f32(q_axis([0.0, 0.0, 1.0], 20.0), q_axis([0.0, -1.0, 0.0], 30.0));
+
+        let mesh = SkeletalMesh::new(
+            vec![
+                Bone::new("Camera", None, BoneTransform::new(biased_idle_rot, [0.0; 3])),
+                Bone::new("R_Hand", Some(0), BoneTransform::new(id, [10.0, 0.0, 0.0])),
+            ],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let skeleton = Skeleton::new(&mesh).expect("skeleton");
+        // 301 frames @ 10 fps = 30.1 s clip transitioning linearly from lying-in-snow to standing end pose.
+        let frames = 301usize;
+        let cam_track: Vec<BoneTransform> = (0..frames)
+            .map(|i| {
+                let u = i as f32 / (frames - 1) as f32;
+                let pos = [
+                    start_pos[0] + (end_pos[0] - start_pos[0]) * u,
+                    start_pos[1] + (end_pos[1] - start_pos[1]) * u,
+                    start_pos[2] + (end_pos[2] - start_pos[2]) * u,
+                ];
+                let rot = if u >= 0.99 {
+                    id
+                } else {
+                    let dot = start_rot[3];
+                    let raw = [
+                        start_rot[0] * (1.0 - u),
+                        start_rot[1] * (1.0 - u),
+                        start_rot[2] * (1.0 - u),
+                        dot * (1.0 - u) + u,
+                    ];
+                    let len = (raw[0] * raw[0] + raw[1] * raw[1] + raw[2] * raw[2] + raw[3] * raw[3]).sqrt();
+                    [raw[0] / len, raw[1] / len, raw[2] / len, raw[3] / len]
+                };
+                BoneTransform::new(rot, pos)
+            })
+            .collect();
+        let hand_track = vec![BoneTransform::new(id, [10.0, 0.0, 0.0]); frames];
+        let intro_clip = BoundClip::new("ClaptrapIntro", 10.0, frames, vec![Some(cam_track), Some(hand_track)]);
+        let idle_clip = BoundClip::new(
+            "1st_Person_Unarmed_Idle",
+            10.0,
+            4,
+            vec![
+                Some(vec![BoneTransform::new(biased_idle_rot, [0.0; 3]); 4]),
+                Some(vec![BoneTransform::new(id, [10.0, 0.0, 0.0]); 4]),
+            ],
+        );
+        let native_clips = NativeHandsClips {
+            unarmed_idle: Some(idle_clip),
+            anim_set_count: 1,
+            sequence_count: 1,
+            ..NativeHandsClips::default()
+        };
+        let arms = Arms::from_native_clips(
+            mesh,
+            skeleton,
+            TreeDef::empty("Syn.Intro6Dof"),
+            ClipLibrary::new(),
+            Vec::new(),
+            0,
+            native_clips,
+        )
+        .expect("native arms");
+        let mut layer = ArmsLayer::new(arms).with_unarmed_intro_clip(Some(intro_clip));
+        layer.set_unarmed(true);
+
+        // Sync directly to t = 0.0 -> full 6-DOF delta relative to standing end pose (NO -30 deg idle bias!).
+        layer.sync_unarmed_intro_time(0.0);
+        let (d0, r0) = layer
+            .active_intro_camera_delta()
+            .expect("intro camera delta at t=0");
+        assert_eq!(layer.active_intro_camera_delta_6dof(), Some((d0, r0)));
+        assert!((d0[0] - (start_pos[0] - end_pos[0])).abs() < 1e-2, "dX={}", d0[0]);
+        assert!((d0[1] - (start_pos[1] - end_pos[1])).abs() < 1e-2, "dY={}", d0[1]);
+        assert!((d0[2] - (start_pos[2] - end_pos[2])).abs() < 1e-2, "dZ={}", d0[2]);
+        assert!(r0.pitch.abs() > 2000 && r0.yaw.abs() > 2000, "must preserve 6-DOF pitch+yaw: {r0:?}");
+
+        // Sync near clip end (within final 1.0 s blend-out at t = 29.95 s of 30.1 s) -> approaches exact zero!
+        layer.sync_unarmed_intro_time(29.95);
+        let (dend, rend) = layer
+            .active_intro_camera_delta_6dof()
+            .expect("intro camera delta near clip end");
+        assert!(
+            dend[0].abs() < 0.5 && dend[1].abs() < 0.5 && dend[2].abs() < 0.5,
+            "translation delta must approach 0 near clip end, got {dend:?}"
+        );
+        assert!(
+            rend.pitch.abs() < 100 && rend.yaw.abs() < 100 && rend.roll.abs() < 100,
+            "rotation delta must approach 0 near clip end (no static unarmed_idle pitch bias!), got {rend:?}"
+        );
+
+        // Syncing past clip duration finishes cleanly to Idle and clears camera delta to None.
+        layer.sync_unarmed_intro_time(30.2);
+        assert_eq!(layer.action(), ArmsAction::Idle);
+        assert_eq!(layer.active_intro_camera_delta(), None);
+        assert_eq!(layer.active_intro_camera_delta_6dof(), None);
     }
 }
