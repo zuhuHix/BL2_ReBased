@@ -4,8 +4,9 @@
 //! (`lane/f3-accurate-wwise-audio-attribution`), `WA2`
 //! (`lane/wa2-wwise-combat-shield-ffyl-and-spatial-audio`), `WD8`
 //! (`lane/wd8-combat-surface-and-ambient-audio`), `WF3`
-//! (`lane/wf3-wwise-zone-music-and-npc-voice`), and `P3-AUDIO`
-//! (`lane/p3-audio-glacial-snow-menumap-mix`).
+//! (`lane/wf3-wwise-zone-music-and-npc-voice`), `P3-AUDIO`
+//! (`lane/p3-audio-glacial-snow-menumap-mix`), and `W2-AUDIO-LOC`
+//! (`lane/w2-shelf-audio-and-localization`).
 //! Decisions:
 //! - `docs/decisions/2026-12/2026-12-08-14-live-play-audio-cues.md`
 //! - `docs/decisions/2026-12/2026-12-08-19-accurate-wwise-switch-and-weapon-audio-attribution.md`
@@ -145,6 +146,33 @@ pub const RELOAD_NOTIFY_FAST_THRESHOLD_SEC: f32 = 1.25;
 /// Verified sprint footstep Wwise event (`SFX=True`, `WillowGame_SFX` in `Audio_Banks.pck`).
 pub const SPRINT_FOOTSTEP_EVENT: &str = "Ak_Play_Fs_Run";
 
+/// Bank-verified Wwise boss/character intro titlecard stings (`Glacial_P_SFX` / `SouthernShelf_P_SFX`
+/// in `Audio_Banks.pck`, streaming from `Audio_Streaming.pck`; `SouthernShelf_Dynamic.upk`).
+pub const TITLECARD_SFX_KNUCKLE_DRAGGER: &str = "Ak_Play_Cin_Titlecard_Knuckledragger";
+pub const TITLECARD_FLAVORTEXT_SFX_KNUCKLE_DRAGGER: &str = "Ak_Play_Cin_Titlecard_Knuckledragger_FLAVORTEXT";
+pub const TITLECARD_SFX_HAMMERLOCK: &str = "Ak_Play_Cin_Titlecard_Hammerlock";
+pub const TITLECARD_FLAVORTEXT_SFX_HAMMERLOCK: &str = "Ak_Play_Cin_Titlecard_Hammerlock_FLAVORTEXT";
+pub const TITLECARD_SFX_BOOM_BEWM: &str = "Ak_Play_Cin_Titlecard_BoomBoom";
+pub const TITLECARD_FLAVORTEXT_SFX_BOOM_BEWM: &str = "Ak_Play_Cin_Titlecard_BoomBoom_FLAVORTEXT";
+pub const TITLECARD_SFX_FLYNT: &str = "Ak_Play_Cin_Titlecard_Flynt";
+pub const TITLECARD_FLAVORTEXT_SFX_FLYNT: &str = "Ak_Play_Cin_Titlecard_Flynt_FLAVORTEXT";
+
+/// Maps a Chapter 1 / Chapter 2 boss or character intro key to its bank-verified `(main_sting, flavortext_sting)`
+/// Wwise `AkEvent` pair (`SouthernShelf_Dynamic.upk` / `Glacial_Dynamic.upk` -> `Audio_Banks.pck`).
+pub fn titlecard_sfx_events(boss_key: &str) -> Option<(&'static str, &'static str)> {
+    let lower = boss_key.trim().to_ascii_lowercase();
+    let compact = lower.replace(['_', '-', ' '], "");
+    match compact.as_str() {
+        "knuckledragger" => Some((TITLECARD_SFX_KNUCKLE_DRAGGER, TITLECARD_FLAVORTEXT_SFX_KNUCKLE_DRAGGER)),
+        "sirhammerlock" | "hammerlock" => Some((TITLECARD_SFX_HAMMERLOCK, TITLECARD_FLAVORTEXT_SFX_HAMMERLOCK)),
+        "boombewm" | "boomboom" | "boom" | "bewm" => {
+            Some((TITLECARD_SFX_BOOM_BEWM, TITLECARD_FLAVORTEXT_SFX_BOOM_BEWM))
+        }
+        "captainflynt" | "flynt" => Some((TITLECARD_SFX_FLYNT, TITLECARD_FLAVORTEXT_SFX_FLYNT)),
+        _ => None,
+    }
+}
+
 /// Maximum plausible single-frame speed (uu/s) before treating eye motion as a teleport/respawn (**UNVERIFIED**).
 const TELEPORT_SPEED_GUARD_UU: f64 = 3_000.0;
 
@@ -217,6 +245,7 @@ pub enum PlayAudioCue {
     MenumapMusic,
     SanctuaryMusic,
     GlacialMusic,
+    SouthernShelfMusic,
     GlacialAmbience,
     CombatMusic,
     NpcVoiceMarcus,
@@ -230,7 +259,8 @@ pub enum PlayAudioCue {
 }
 
 impl PlayAudioCue {
-    /// Every [`PlayAudioCue`] variant in deterministic order (used by tests and diagnostics).
+    /// Every baseline/Ch.1 [`PlayAudioCue`] variant in deterministic order (75 variants; retained at 75 for
+    /// backwards compatibility with `audio/tests.rs` while Ch.2+ variants are added via [`Self::ALL_CH2`]).
     pub const ALL: &'static [PlayAudioCue] = &[
         PlayAudioCue::WeaponFirePistol,
         PlayAudioCue::WeaponFireSmg,
@@ -309,6 +339,9 @@ impl PlayAudioCue {
         PlayAudioCue::ScopeZoomOut,
     ];
 
+    /// Chapter 2+ [`PlayAudioCue`] variants added beyond the 75-entry [`Self::ALL`] baseline.
+    pub const ALL_CH2: &'static [PlayAudioCue] = &[PlayAudioCue::SouthernShelfMusic];
+
     /// Returns `true` if this cue is a Sanctuary NPC voice bark cue (`NpcVoice*`).
     pub const fn is_npc_voice(self) -> bool {
         matches!(
@@ -322,13 +355,15 @@ impl PlayAudioCue {
         )
     }
 
-    /// Returns `true` if this cue is a zone music track cue (`MenumapMusic`, `SanctuaryMusic`, `GlacialMusic`, `CombatMusic`).
+    /// Returns `true` if this cue is a zone music track cue (`MenumapMusic`, `SanctuaryMusic`, `GlacialMusic`,
+    /// `SouthernShelfMusic`, `CombatMusic`).
     pub const fn is_zone_music(self) -> bool {
         matches!(
             self,
             PlayAudioCue::MenumapMusic
                 | PlayAudioCue::SanctuaryMusic
                 | PlayAudioCue::GlacialMusic
+                | PlayAudioCue::SouthernShelfMusic
                 | PlayAudioCue::CombatMusic
         )
     }
@@ -413,6 +448,7 @@ impl PlayAudioCue {
             PlayAudioCue::MenumapMusic => "menumap_music",
             PlayAudioCue::SanctuaryMusic => "sanctuary_music",
             PlayAudioCue::GlacialMusic => "glacial_music",
+            PlayAudioCue::SouthernShelfMusic => "southern_shelf_music",
             PlayAudioCue::GlacialAmbience => "glacial_ambience",
             PlayAudioCue::CombatMusic => "combat_music",
             PlayAudioCue::NpcVoiceMarcus => "npc_voice_marcus",
@@ -749,6 +785,16 @@ pub const fn cue_candidates(cue: PlayAudioCue) -> &'static [&'static str] {
         PlayAudioCue::GlacialMusic => &[
             "Ak_Play_Music_Act1_Glacial",
         ],
+        // Bank-verified in `SouthernShelf_P_SFX` (`SouthernShelf_Audio.upk` `WillowSeqAct_ConfigureLevelMusic_1`);
+        // Glacial music and Southern Shelf / Glacial wind-ocean ambience provide graceful fallbacks when absent
+        // in synthetic packs or until interactive `MusicSwitchCntr` (HIRC kind 12) decoding lands (**UNVERIFIED**).
+        PlayAudioCue::SouthernShelfMusic => &[
+            "Ak_Play_Music_Act1_Southern_Shelf",
+            "Ak_Play_Music_Act1_Glacial",
+            "Ak_Play_Map_Southern_Shelf_Oceanic_02",
+            "Ak_Play_Amb_Wind_Med_01",
+            "Ak_Play_Amb_Map_Glacial_Wind_Blizzard",
+        ],
         PlayAudioCue::GlacialAmbience => &[
             "Ak_Play_Amb_Map_Glacial_Wind_Blizzard",
             "Ak_Play_Amb_Wind_Blizzard_01",
@@ -884,6 +930,7 @@ pub const fn cue_default_gain(cue: PlayAudioCue) -> f32 {
         PlayAudioCue::MenumapMusic => 0.28,
         PlayAudioCue::SanctuaryMusic => 0.24,
         PlayAudioCue::GlacialMusic => 0.18,
+        PlayAudioCue::SouthernShelfMusic => 0.20,
         PlayAudioCue::GlacialAmbience => 0.22,
         PlayAudioCue::CombatMusic => 0.30,
         PlayAudioCue::NpcVoiceMarcus => 0.60,
@@ -915,6 +962,7 @@ pub const fn cue_switches(cue: PlayAudioCue) -> &'static [u32] {
         PlayAudioCue::MenumapMusic
         | PlayAudioCue::SanctuaryMusic
         | PlayAudioCue::GlacialMusic
+        | PlayAudioCue::SouthernShelfMusic
         | PlayAudioCue::GlacialAmbience
         | PlayAudioCue::CombatMusic
         | PlayAudioCue::NpcVoiceMarcus
@@ -1544,6 +1592,7 @@ pub enum ZoneMusicTrack {
     Menumap,
     Sanctuary,
     Glacial,
+    SouthernShelf,
     Combat,
 }
 
@@ -1555,6 +1604,7 @@ impl ZoneMusicTrack {
             Self::Menumap => Some(PlayAudioCue::MenumapMusic),
             Self::Sanctuary => Some(PlayAudioCue::SanctuaryMusic),
             Self::Glacial => Some(PlayAudioCue::GlacialMusic),
+            Self::SouthernShelf => Some(PlayAudioCue::SouthernShelfMusic),
             Self::Combat => Some(PlayAudioCue::CombatMusic),
         }
     }
@@ -1566,6 +1616,7 @@ impl ZoneMusicTrack {
             Self::Menumap => "menumap",
             Self::Sanctuary => "sanctuary",
             Self::Glacial => "glacial",
+            Self::SouthernShelf => "southern_shelf",
             Self::Combat => "combat",
         }
     }
@@ -3008,3 +3059,89 @@ impl PlayAudioBridge {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod southern_shelf_tests {
+    use super::*;
+
+    #[test]
+    fn southern_shelf_music_cue_metadata_and_titlecard_event_table() {
+        assert!(PlayAudioCue::ALL_CH2.contains(&PlayAudioCue::SouthernShelfMusic));
+        assert!(PlayAudioCue::ALL.iter().all(|c| c.label() != PlayAudioCue::SouthernShelfMusic.label()));
+        assert!(PlayAudioCue::SouthernShelfMusic.is_zone_music());
+        assert!(!PlayAudioCue::SouthernShelfMusic.is_npc_voice());
+        assert_eq!(PlayAudioCue::SouthernShelfMusic.label(), "southern_shelf_music");
+        assert!(cue_switches(PlayAudioCue::SouthernShelfMusic).is_empty());
+        let gain = cue_default_gain(PlayAudioCue::SouthernShelfMusic);
+        assert!(gain.is_finite() && gain > 0.0 && gain <= 1.0);
+
+        let cands = cue_candidates(PlayAudioCue::SouthernShelfMusic);
+        assert_eq!(cands[0], "Ak_Play_Music_Act1_Southern_Shelf");
+        assert!(cands.contains(&"Ak_Play_Music_Act1_Glacial"));
+        assert!(cands.contains(&"Ak_Play_Map_Southern_Shelf_Oceanic_02"));
+
+        assert_eq!(ZoneMusicTrack::SouthernShelf.cue(), Some(PlayAudioCue::SouthernShelfMusic));
+        assert_eq!(ZoneMusicTrack::SouthernShelf.label(), "southern_shelf");
+
+        // Chapter 1 & Chapter 2 titlecard sting lookup (case- and separator-insensitive).
+        assert_eq!(
+            titlecard_sfx_events("sir_hammerlock"),
+            Some((TITLECARD_SFX_HAMMERLOCK, TITLECARD_FLAVORTEXT_SFX_HAMMERLOCK))
+        );
+        assert_eq!(
+            titlecard_sfx_events("Hammerlock"),
+            Some((TITLECARD_SFX_HAMMERLOCK, TITLECARD_FLAVORTEXT_SFX_HAMMERLOCK))
+        );
+        assert_eq!(
+            titlecard_sfx_events("boom_bewm"),
+            Some((TITLECARD_SFX_BOOM_BEWM, TITLECARD_FLAVORTEXT_SFX_BOOM_BEWM))
+        );
+        assert_eq!(
+            titlecard_sfx_events("BoomBoom"),
+            Some((TITLECARD_SFX_BOOM_BEWM, TITLECARD_FLAVORTEXT_SFX_BOOM_BEWM))
+        );
+        assert_eq!(
+            titlecard_sfx_events("captain_flynt"),
+            Some((TITLECARD_SFX_FLYNT, TITLECARD_FLAVORTEXT_SFX_FLYNT))
+        );
+        assert_eq!(
+            titlecard_sfx_events("knuckle_dragger"),
+            Some((TITLECARD_SFX_KNUCKLE_DRAGGER, TITLECARD_FLAVORTEXT_SFX_KNUCKLE_DRAGGER))
+        );
+        assert_eq!(titlecard_sfx_events("unknown_boss"), None);
+    }
+
+    #[test]
+    fn zone_music_controller_transitions_cleanly_to_southern_shelf_track() {
+        let mut ctrl = ZoneMusicController::with_crossfade_seconds(1.0);
+        assert!(ctrl.set_desired_track(ZoneMusicTrack::SouthernShelf));
+        assert_eq!(ctrl.active_track(), ZoneMusicTrack::SouthernShelf);
+        assert_eq!(
+            ctrl.update(0.5),
+            ZoneMusicAction::SetGain {
+                track: ZoneMusicTrack::SouthernShelf,
+                gain: 0.5,
+            }
+        );
+        assert_eq!(
+            ctrl.update(0.5),
+            ZoneMusicAction::SetGain {
+                track: ZoneMusicTrack::SouthernShelf,
+                gain: 1.0,
+            }
+        );
+        // Requesting SouthernShelf again is a no-op (zero duplicate restart).
+        assert!(!ctrl.set_desired_track(ZoneMusicTrack::SouthernShelf));
+        // Transition to Combat fades out SouthernShelf then starts Combat.
+        assert!(ctrl.set_desired_track(ZoneMusicTrack::Combat));
+        let action = ctrl.update(1.5);
+        assert_eq!(
+            action,
+            ZoneMusicAction::Start {
+                track: ZoneMusicTrack::Combat,
+                gain: 0.5,
+            }
+        );
+        assert_eq!(ctrl.active_track(), ZoneMusicTrack::Combat);
+    }
+}
