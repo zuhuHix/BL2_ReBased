@@ -7,7 +7,7 @@
 //! (`lane/polish-party-list-row-font-fix`), lane UI-PARITY-B
 //! (`lane/ui-parity-b-title-menus-text-parity`), and lane WD-2
 //! (`lane/wd-2-pause-options-menu`, Flaw #32: interactive Pause & Front-End Options submenu,
-//! Quit confirmation modal, and zero-dependency `local/config/options.ini` persistence).
+//! Quit confirmation modal, and zero-dependency `local/config/options.cfg` persistence).
 //! Native Borderlands 2 Scaleform `UI_FrontEnd_TitleMenusClik.TitleMenusClik` Pause Menu and
 //! Front-End Title Menu (`Continue`, `New Game`, `Select Character`, `Options`, `Quit`) driver
 //! for `ow-host` over embedded Ruffle 0.7.1 (`crate::ui::RuffleMoviePlayer`) using
@@ -66,7 +66,7 @@
 //!   sway / character-select orbit / options pan, and all WD-2 interactive Options & persistence
 //!   defaults/ranges/layouts (`HostUserOptions`, `OptionsCategory`, `OptionsRow`, `OptionsMenuState`,
 //!   `PauseMovieState`, `DEFAULT_KEYBIND_TABLE`, two-choice Quit confirmation modal rows, and
-//!   `local/config/options.ini` plain `key=value` persistence).
+//!   `local/config/options.cfg` plain `key=value` persistence).
 //! - Live-confirmed on `Menumap` (`FrontendGFxMovie`, 2026-12-13 `bl-sdk` probe): `"MAIN MENU"`
 //!   header, `menu.lobbyMenuDeco._visible = false`, 2-line tooltips
 //!   (`"[Enter] Select    [Escape] Back"` / `"[C] Select Character    [N] Network Mode"`),
@@ -1152,7 +1152,7 @@ pub const HOST_OPTION_VOICE_VOLUME_DEFAULT: f32 = 0.90;
 
 /// Relative path to the host's user-editable plain-INI options file under ignored `local/`
 /// (**UNVERIFIED** host persistence path).
-pub const HOST_OPTIONS_DEFAULT_REL_PATH: &str = "local/config/options.ini";
+pub const HOST_OPTIONS_DEFAULT_REL_PATH: &str = "local/config/options.cfg";
 
 /// Rejects `NaN` / `±Inf` (falling back to `default`) and clamps finite values strictly into
 /// `[min, max]` (**UNVERIFIED** host sanitization helper).
@@ -1230,7 +1230,7 @@ fn format_volume_percent_value(vol: f32, default: f32) -> String {
 }
 
 /// Live-adjustable host user options persisted as plain `key=value` lines in
-/// `local/config/options.ini` (**UNVERIFIED** defaults, ranges, and INI schema;
+/// `local/config/options.cfg` (**UNVERIFIED** defaults, ranges, and INI schema;
 /// AI-assisted (Antigravity / Gemini 4 Neon), Lane WD-2).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HostUserOptions {
@@ -1279,11 +1279,11 @@ impl Default for HostUserOptions {
 }
 
 impl HostUserOptions {
-    /// Resolves the default local options config path (`local/config/options.ini`; **UNVERIFIED**).
+    /// Resolves the default local options config path (`local/config/options.cfg`; **UNVERIFIED**).
     pub fn default_config_path() -> std::path::PathBuf {
         std::path::PathBuf::from("local")
             .join("config")
-            .join("options.ini")
+            .join("options.cfg")
     }
 
     /// Returns a strictly sanitized copy where any `NaN`/`±Inf` float is rejected back to its
@@ -1497,7 +1497,7 @@ impl HostUserOptions {
         Ok(Self::parse_ini_str(&text))
     }
 
-    /// Loads options from [`Self::default_config_path`] (`local/config/options.ini`), falling back
+    /// Loads options from [`Self::default_config_path`] (`local/config/options.cfg`), falling back
     /// cleanly to defaults when absent.
     pub fn load_default() -> Self {
         Self::load_from_path(Self::default_config_path())
@@ -1527,7 +1527,7 @@ impl HostUserOptions {
             .file_name()
             .and_then(|n| n.to_str())
             .filter(|s| !s.is_empty())
-            .unwrap_or("options.ini");
+            .unwrap_or("options.cfg");
         let tmp_name = format!(".{file_name}.tmp.{}.{seq}", std::process::id());
         let tmp_path = match path.parent() {
             Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
@@ -1554,7 +1554,7 @@ impl HostUserOptions {
         Ok(())
     }
 
-    /// Saves options to [`Self::default_config_path`] (`local/config/options.ini`).
+    /// Saves options to [`Self::default_config_path`] (`local/config/options.cfg`).
     pub fn save_default(&self) -> std::io::Result<()> {
         self.save_to_path(Self::default_config_path())
     }
@@ -1981,7 +1981,7 @@ impl OptionsMenuState {
         Self::new(options).with_config_path(path)
     }
 
-    /// Loads options from [`HostUserOptions::default_config_path`] (`local/config/options.ini`)
+    /// Loads options from [`HostUserOptions::default_config_path`] (`local/config/options.cfg`)
     /// and binds that path for future persistence.
     pub fn load_default() -> Self {
         Self::load_from_path(HostUserOptions::default_config_path())
@@ -2510,7 +2510,7 @@ impl PauseMovieState {
     }
 
     /// Loads [`HostUserOptions`] from [`HostUserOptions::default_config_path`]
-    /// (`local/config/options.ini`) and binds that path for persistence.
+    /// (`local/config/options.cfg`) and binds that path for persistence.
     pub fn load_with_default_config() -> Self {
         Self::load_from_config(HostUserOptions::default_config_path())
     }
@@ -2599,7 +2599,7 @@ impl PauseMovieState {
         self.options_menu.take_options_changed()
     }
 
-    /// Persists [`HostUserOptions`] to the attached `config_path` (or `local/config/options.ini`).
+    /// Persists [`HostUserOptions`] to the attached `config_path` (or `local/config/options.cfg`).
     pub fn save_options(&self) -> std::io::Result<()> {
         self.options_menu.save_options()
     }
@@ -9995,7 +9995,7 @@ mod tests {
             def_path,
             std::path::PathBuf::from("local")
                 .join("config")
-                .join("options.ini")
+                .join("options.cfg")
         );
 
         let unique = format!(
@@ -10006,7 +10006,7 @@ mod tests {
                 .map_or(0, |d| d.as_nanos())
         );
         let root_tmp = std::env::temp_dir().join(unique);
-        let nested_ini = root_tmp.join("nested").join("config").join("options.ini");
+        let nested_ini = root_tmp.join("nested").join("config").join("options.cfg");
 
         // 1. Missing file falls back cleanly to defaults without panicking.
         assert_eq!(
@@ -10030,8 +10030,8 @@ mod tests {
         };
         custom
             .save_to_path(&nested_ini)
-            .expect("save_to_path must create parent dirs and write options.ini");
-        let raw_ini = std::fs::read_to_string(&nested_ini).expect("read saved options.ini");
+            .expect("save_to_path must create parent dirs and write options.cfg");
+        let raw_ini = std::fs::read_to_string(&nested_ini).expect("read saved options.cfg");
         assert!(raw_ini.contains("fov_deg=104.0"), "got {raw_ini}");
         assert!(raw_ini.contains("mouse_sensitivity=1.7"), "got {raw_ini}");
         assert!(raw_ini.contains("invert_y=true"), "got {raw_ini}");
@@ -10057,7 +10057,7 @@ mod tests {
             .collect();
         assert_eq!(
             siblings,
-            vec!["options.ini".to_string()],
+            vec!["options.cfg".to_string()],
             "atomic save must leave zero stray temp files: {siblings:?}"
         );
 
@@ -10139,7 +10139,7 @@ mod tests {
                 .map_or(0, |d| d.as_nanos())
         );
         let root_tmp = std::env::temp_dir().join(unique);
-        let cfg_path = root_tmp.join("options.ini");
+        let cfg_path = root_tmp.join("options.cfg");
 
         let mut pm = PauseMovieState::load_from_config(&cfg_path);
         assert!(!pm.is_options_dirty());

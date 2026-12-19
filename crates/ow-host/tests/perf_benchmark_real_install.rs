@@ -316,7 +316,12 @@ struct PackageLoadMeasurement {
     repeat_us: f64,
 }
 
+static PACKAGE_CACHE_BENCH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn measure_cold_and_repeat_package_load(label: &str, path: &Path) -> PackageLoadMeasurement {
+    let _cache_guard = PACKAGE_CACHE_BENCH_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let disk_bytes = std::fs::metadata(path)
         .unwrap_or_else(|e| panic!("failed to stat {}: {e}", path.display()))
         .len();

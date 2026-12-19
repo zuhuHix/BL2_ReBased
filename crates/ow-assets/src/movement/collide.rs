@@ -667,7 +667,7 @@ impl CollisionWorld {
             hi[i] = start[i].max(end[i]) + pad[i];
         }
         let mut best = Hit { fraction: 1.0, end, normal: [0.0; 3], brush: None, start_solid: false };
-        if self.bvh_nodes.is_empty() || !is_finite(pad) {
+        if self.bvh_nodes.is_empty() || !is_finite(pad) || !is_finite(start) || !is_finite(end) {
             return best;
         }
 
