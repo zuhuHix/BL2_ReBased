@@ -24,6 +24,9 @@ use ow_core::{DetMap, DetSet};
 use ow_core::num::{cos_f64, sin_f64, sqrt_f64};
 use ow_core::units::Rotator;
 use ow_mission::interactive::PLAYER_INTERACTION_DISTANCE;
+use ow_object::prefix::PropertyPrefix;
+use ow_package::package::Package;
+use ow_package::props::{self, NoArrayTypes, PropValue};
 
 use crate::draw::world_affine;
 use crate::frame::{Affine, ToEngine, rotator_axes};
@@ -313,11 +316,80 @@ impl Door {
     }
 }
 
+/// Real-game door ownership and player-usability classification (grounded in live
+/// `oracle_v1/glacial_world_truth.json` and read-only cooked `Glacial_Dynamic`,
+/// `SouthernShelf_Dynamic`, `Ice_Dynamic`, and `Sanctuary_Dynamic` package inspection;
+/// host fallback heuristics remain **UNVERIFIED** in the running game).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DoorInteractivityClass {
+    /// Genuine player-usable door (`bCanBeUsedByPlayer == true`, not Kismet-owned, not story-locked).
+    PlayerUsable,
+    /// Driven by Kismet / Matinee (`SeqVar_Object` / `SeqVar_ObjectList` -> `SeqAct_Interp` /
+    /// `SeqAct_Toggle`) or story triggers; never surfaces `[E] Open` and never opens on player `[E]`.
+    KismetScripted,
+    /// Elevator or lift platform/door (`PanelHousePlatform`, `*Elevator*`, `*Lift*`); operated solely
+    /// by switches/levers, never by pressing `[E]` on the platform/door itself.
+    Elevator,
+    /// Powered barrier, switch-driven retracting door, Hyperion barge door, container door, or
+    /// compound gate (`CorrugatedGate*`, `FlyntMainGate*`, `BugBuildings*Door`, `DropshipDoor*`,
+    /// `HyperionContainerDoor`); controlled by switches, fuse boxes, or story beats.
+    SwitchOrPowerGate,
+    /// Non-interactive world obstacle or decorative door prop (`SlateBoulder*`, Bank `Vault`,
+    /// non-colliding cinematic prop, `NonInteractive`, or `bCanBeUsedByPlayer == false`).
+    NonInteractive,
+}
+
+impl DoorInteractivityClass {
+    /// True only for genuine player-usable doors that may show `[E] Open` and toggle on `[E]`.
+    pub const fn allows_player_use(self) -> bool {
+        matches!(self, Self::PlayerUsable)
+    }
+}
+
+/// Classifies a discovered [`Door`] into its default [`DoorInteractivityClass`] from mesh/path
+/// category before optional cooked Kismet ownership inspection (**UNVERIFIED** host heuristic).
+pub fn classify_door_interactivity(door: &Door) -> DoorInteractivityClass {
+    let mesh_lower = door.mesh.to_ascii_lowercase();
+    let mesh_short = mesh_lower.rsplit('.').next().unwrap_or(&mesh_lower);
+    let path_lower = door.path.to_ascii_lowercase();
+
+    if door.display_name == "Boulder"
+        || mesh_lower.contains("slateboulder")
+        || mesh_short == "vault"
+        || mesh_lower.contains("prop_bank.meshes.vault")
+        || path_lower.contains("noninteractive")
+        || path_lower.contains("non_interactive")
+    {
+        return DoorInteractivityClass::NonInteractive;
+    }
+
+    if mesh_short.contains("panelhouseplatform")
+        || mesh_short.contains("elevator")
+        || mesh_short.contains("lift")
+    {
+        return DoorInteractivityClass::Elevator;
+    }
+
+    if mesh_lower.contains("hyperioncontainerdoor")
+        || mesh_lower.contains("dropshipdoor")
+        || mesh_lower.contains("flyntmaingate")
+        || mesh_lower.contains("corrugatedgate")
+        || mesh_lower.contains("bugbuildingsdoor")
+        || mesh_lower.contains("bugbuildingslongdoor")
+    {
+        return DoorInteractivityClass::SwitchOrPowerGate;
+    }
+
+    DoorInteractivityClass::PlayerUsable
+}
+
 /// Per-door player interaction and locked-prompt visibility policy stored by [`DoorsState`]
-/// (**UNVERIFIED** host heuristic; defaults to `(true, true)` for backwards compatibility with
-/// synthetic tests, while scripted container/story doors disable player `[E]` toggling).
+/// (**UNVERIFIED** host heuristic: genuine player-usable doors allow `[E]`, while Kismet-driven,
+/// elevator, switch/power-gate, and non-interactive doors disable player `[E]` toggling).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DoorInteractionPolicy {
+    class: DoorInteractivityClass,
     player_interactive: bool,
     show_locked_prompt: bool,
 }
@@ -325,6 +397,7 @@ struct DoorInteractionPolicy {
 impl Default for DoorInteractionPolicy {
     fn default() -> Self {
         Self {
+            class: DoorInteractivityClass::PlayerUsable,
             player_interactive: true,
             show_locked_prompt: true,
         }
@@ -332,15 +405,250 @@ impl Default for DoorInteractionPolicy {
 }
 
 fn default_policy_for_door(door: &Door) -> DoorInteractionPolicy {
-    // Colliding `HyperionContainerDoor` (`InterpActor_2`) is a scripted Crevasse container door,
-    // not a generic player-openable house door (`UNVERIFIED` host heuristic).
-    if door.mesh.to_ascii_lowercase().contains("hyperioncontainerdoor") {
-        DoorInteractionPolicy {
+    let class = classify_door_interactivity(door);
+    match class {
+        DoorInteractivityClass::PlayerUsable => DoorInteractionPolicy {
+            class,
+            player_interactive: true,
+            show_locked_prompt: true,
+        },
+        DoorInteractivityClass::KismetScripted
+        | DoorInteractivityClass::Elevator
+        | DoorInteractivityClass::SwitchOrPowerGate => DoorInteractionPolicy {
+            class,
+            player_interactive: false,
+            show_locked_prompt: door.story_tag.is_some(),
+        },
+        DoorInteractivityClass::NonInteractive => DoorInteractionPolicy {
+            class,
             player_interactive: false,
             show_locked_prompt: false,
+        },
+    }
+}
+
+struct DoorKismetArrayTyper;
+
+impl props::ArrayTyper for DoorKismetArrayTyper {
+    fn element(
+        &self,
+        scope: &props::ArrayScope<'_>,
+        property: &str,
+    ) -> Option<props::ElementType> {
+        if !scope.path.is_empty() {
+            return None;
         }
-    } else {
-        DoorInteractionPolicy::default()
+        if property.eq_ignore_ascii_case("ObjList") {
+            Some(props::ElementType::Object)
+        } else {
+            None
+        }
+    }
+}
+
+fn is_interp_actor_export(pkg: &Package, export_idx: i32) -> bool {
+    let Ok(obj) = pkg.object(export_idx) else {
+        return false;
+    };
+    pkg.path_of(obj.class)
+        .is_ok_and(|cls| cls == "Engine.InterpActor")
+}
+
+/// Dynamically scanned per-package `Engine.InterpActor` door ownership & usability flags.
+#[derive(Default)]
+struct CookedDoorOwnershipScan {
+    kismet_owned: DetSet<i32>,
+    non_usable: DetSet<i32>,
+    initially_open: DetSet<i32>,
+}
+
+/// Dynamically inspects a cooked level `.upk` package read-only for `Engine.InterpActor` exports
+/// owned by Kismet (`SeqVar_Object.ObjValue` / `SeqVar_ObjectList.ObjList`) or carrying explicit
+/// usability / initial-state flags (`bCanBeUsedByPlayer == false`, `bCanBeUsed == false`,
+/// `bIsInitiallyOpen == true`, or `NonInteractive` tag). Zero hardcoded export indices or map
+/// coordinates (`AGENTS.md` Rule 1).
+fn scan_package_kismet_door_ownership(pkg: &Package) -> CookedDoorOwnershipScan {
+    let mut scan = CookedDoorOwnershipScan::default();
+
+    for idx in 1..=(pkg.exports.len() as i32) {
+        let Ok(obj) = pkg.object(idx) else {
+            continue;
+        };
+        let Ok(cls) = pkg.path_of(obj.class) else {
+            continue;
+        };
+        if cls == "Engine.SeqVar_Object" {
+            if let Ok(stream) =
+                props::read_tagged(pkg, idx, PropertyPrefix::Ordinary.bytes(), &NoArrayTypes)
+            {
+                for entry in &stream.entries {
+                    if entry.name.eq_ignore_ascii_case("ObjValue")
+                        && let PropValue::Object(target) = entry.value
+                        && target > 0
+                        && is_interp_actor_export(pkg, target)
+                    {
+                        scan.kismet_owned.insert(target);
+                    }
+                }
+            }
+        } else if cls == "Engine.SeqVar_ObjectList" {
+            if let Ok(stream) = props::read_tagged(
+                pkg,
+                idx,
+                PropertyPrefix::Ordinary.bytes(),
+                &DoorKismetArrayTyper,
+            ) {
+                for entry in &stream.entries {
+                    if entry.name.eq_ignore_ascii_case("ObjList")
+                        && let PropValue::Array(items) = &entry.value
+                    {
+                        for item in items {
+                            if let PropValue::Object(target) = *item
+                                && target > 0
+                                && is_interp_actor_export(pkg, target)
+                            {
+                                scan.kismet_owned.insert(target);
+                            }
+                        }
+                    }
+                }
+            }
+        } else if cls == "Engine.InterpActor"
+            && let Ok(stream) =
+                props::read_tagged(pkg, idx, PropertyPrefix::PlacedActor.bytes(), &NoArrayTypes)
+        {
+            for entry in &stream.entries {
+                if (entry.name.eq_ignore_ascii_case("bCanBeUsedByPlayer")
+                    || entry.name.eq_ignore_ascii_case("bCanBeUsed"))
+                    && matches!(entry.value, PropValue::Bool(false))
+                {
+                    scan.non_usable.insert(idx);
+                } else if entry.name.eq_ignore_ascii_case("bIsInitiallyOpen")
+                    && matches!(entry.value, PropValue::Bool(true))
+                {
+                    scan.initially_open.insert(idx);
+                } else if entry.name.eq_ignore_ascii_case("Tag") {
+                    let tag_str = match &entry.value {
+                        PropValue::Name(n) => Some(n.as_str()),
+                        PropValue::Str(s) => Some(s.as_str()),
+                        _ => None,
+                    };
+                    if let Some(tag) = tag_str {
+                        let low = tag.to_ascii_lowercase();
+                        if low.contains("noninteractive")
+                            || low.contains("non_interactive")
+                            || low.contains("nouse")
+                        {
+                            scan.non_usable.insert(idx);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    scan
+}
+
+/// Applies cooked Kismet ownership, initial-open state, and explicit non-usability metadata from
+/// loaded level packages onto `doors` and `interactivity`.
+fn apply_cooked_kismet_door_ownership(
+    scene: &Scene,
+    collision: &LevelCollision,
+    doors: &mut [Door],
+    interactivity: &mut [DoorInteractionPolicy],
+) {
+    let has_collision_world = !collision.world.brushes().is_empty();
+    let mut levels_to_scan: DetSet<u32> = DetSet::new();
+
+    for (door, policy) in doors.iter().zip(interactivity.iter_mut()) {
+        if has_collision_world && door.collision_source.is_none() && policy.class.allows_player_use()
+        {
+            // On a populated collision world, a non-colliding `InterpActor` door prop (e.g.
+            // decorative bank vaults or Episode 8 cinematic door props) is never player-usable.
+            policy.class = DoorInteractivityClass::NonInteractive;
+            policy.player_interactive = false;
+            policy.show_locked_prompt = false;
+        }
+        levels_to_scan.insert(door.key.level);
+    }
+
+    if levels_to_scan.is_empty() {
+        return;
+    }
+
+    let cooked = &scene.assets.tfc_root;
+    if !cooked.is_dir() {
+        return;
+    }
+
+    let mut level_scans: DetMap<u32, (CookedDoorOwnershipScan, DetMap<i32, i32>)> = DetMap::new();
+    for &lvl in &levels_to_scan {
+        let Some(level_info) = scene.levels.get(lvl as usize) else {
+            continue;
+        };
+        let level_name = level_info.name.trim();
+        if level_name.is_empty() {
+            continue;
+        }
+        let upk_name = format!("{level_name}.upk");
+        let resolved = ow_core::install::resolve(cooked, &upk_name)
+            .ok()
+            .flatten()
+            .or_else(|| {
+                let direct = cooked.join(&upk_name);
+                direct.is_file().then_some(direct)
+            });
+        let Some(upk_path) = resolved else {
+            continue;
+        };
+        let Ok(pkg) = Package::load(&upk_path) else {
+            continue;
+        };
+        let scan = scan_package_kismet_door_ownership(&pkg);
+        let mut comp_to_owner: DetMap<i32, i32> = DetMap::new();
+        for door in doors.iter() {
+            if door.key.level == lvl
+                && let Ok(obj) = pkg.object(door.key.export)
+            {
+                let owner = if obj.outer > 0 && is_interp_actor_export(&pkg, obj.outer) {
+                    obj.outer
+                } else if is_interp_actor_export(&pkg, door.key.export) {
+                    door.key.export
+                } else {
+                    0
+                };
+                if owner > 0 {
+                    comp_to_owner.insert(door.key.export, owner);
+                }
+            }
+        }
+        level_scans.insert(lvl, (scan, comp_to_owner));
+    }
+
+    for (door, policy) in doors.iter_mut().zip(interactivity.iter_mut()) {
+        let Some((scan, comp_to_owner)) = level_scans.get(&door.key.level) else {
+            continue;
+        };
+        let Some(&owner_actor) = comp_to_owner.get(&door.key.export) else {
+            continue;
+        };
+        if scan.initially_open.contains(&owner_actor) && !door.is_locked() {
+            door.phase = DoorPhase::Open;
+            door.progress = 1.0;
+        }
+        if !policy.class.allows_player_use() {
+            continue;
+        }
+        if scan.non_usable.contains(&owner_actor) {
+            policy.class = DoorInteractivityClass::NonInteractive;
+            policy.player_interactive = false;
+            policy.show_locked_prompt = false;
+        } else if scan.kismet_owned.contains(&owner_actor) {
+            policy.class = DoorInteractivityClass::KismetScripted;
+            policy.player_interactive = false;
+            policy.show_locked_prompt = door.story_tag.is_some();
+        }
     }
 }
 
@@ -361,7 +669,8 @@ impl DoorsState {
 
     /// Discovers interactive door `Engine.InterpActor` placements from `scene` and maps each to its optional
     /// collision source in `collision` (**UNVERIFIED** host heuristic). Also attaches inset window/porthole/glass
-    /// placements nested inside a door's closed bounds so they swing and toggle collision with their door.
+    /// placements nested inside a door's closed bounds so they swing and toggle collision with their door,
+    /// and classifies Kismet-scripted, elevator, switch/power-gate, and non-interactive doors as non-player-usable.
     pub fn from_scene(scene: &Scene, collision: &LevelCollision) -> Self {
         let mut doors = Vec::new();
         for (&key, placement) in scene.placements.iter() {
@@ -370,7 +679,9 @@ impl DoorsState {
             }
         }
         attach_door_insets(scene, Some(collision), &mut doors);
-        let interactivity = doors.iter().map(default_policy_for_door).collect();
+        let mut interactivity: Vec<DoorInteractionPolicy> =
+            doors.iter().map(default_policy_for_door).collect();
+        apply_cooked_kismet_door_ownership(scene, collision, &mut doors, &mut interactivity);
         Self {
             doors,
             interactivity,
@@ -398,23 +709,47 @@ impl DoorsState {
         let Some(door) = self.doors.get(idx) else {
             return false;
         };
-        // Story-only scripted world obstacles (e.g. Frostbite Crevasse canyon `SlateBoulder`)
-        // are moved and cleared solely by story triggers, never via `[E]` player prompts (`UNVERIFIED`).
-        if door.display_name == "Boulder" {
+        let policy = self.policy_at(idx);
+        if policy.class == DoorInteractivityClass::NonInteractive || door.display_name == "Boulder"
+        {
             return false;
         }
-        let policy = self.policy_at(idx);
         policy.player_interactive || (policy.show_locked_prompt && door.is_locked())
+    }
+
+    /// Returns the classified [`DoorInteractivityClass`] for door `idx`, if in bounds.
+    pub fn door_interactivity_class(&self, idx: usize) -> Option<DoorInteractivityClass> {
+        (idx < self.doors.len()).then(|| self.policy_at(idx).class)
     }
 
     /// Returns whether door `idx` allows direct player `[E]` open/close interaction.
     pub fn is_player_interactive(&self, idx: usize) -> bool {
-        idx < self.doors.len() && self.policy_at(idx).player_interactive
+        idx < self.doors.len()
+            && self.policy_at(idx).class != DoorInteractivityClass::NonInteractive
+            && self.policy_at(idx).player_interactive
     }
 
     /// Returns whether door `idx` surfaces a `[LOCKED] ...` aim prompt while locked.
     pub fn shows_locked_prompt(&self, idx: usize) -> bool {
         idx < self.doors.len() && self.policy_at(idx).show_locked_prompt
+    }
+
+    /// Applies an explicit `bCanBeUsedByPlayer` override to door `idx`: setting `false` marks the
+    /// door non-usable (suppressing `[E] Open` and refusing `[E]`), while `true` enables direct
+    /// player interaction on non-locked doors (`UNVERIFIED` host policy).
+    pub fn set_can_be_used_by_player(&mut self, idx: usize, can_be_used: bool) {
+        if let Some(policy) = self.interactivity.get_mut(idx) {
+            if can_be_used {
+                policy.class = DoorInteractivityClass::PlayerUsable;
+                policy.player_interactive = true;
+                policy.show_locked_prompt = true;
+            } else {
+                policy.class = DoorInteractivityClass::NonInteractive;
+                policy.player_interactive = false;
+                policy.show_locked_prompt = false;
+            }
+            self.refresh_aimed_prompt();
+        }
     }
 
     /// Sets `player_interactive` and `show_locked_prompt` on door `idx`.
@@ -425,6 +760,9 @@ impl DoorsState {
         show_locked_prompt: bool,
     ) {
         if let Some(policy) = self.interactivity.get_mut(idx) {
+            if interactive && policy.class == DoorInteractivityClass::NonInteractive {
+                policy.class = DoorInteractivityClass::PlayerUsable;
+            }
             policy.player_interactive = interactive;
             policy.show_locked_prompt = show_locked_prompt;
             self.refresh_aimed_prompt();
@@ -434,6 +772,9 @@ impl DoorsState {
     /// Sets `player_interactive` on every discovered door (`UNVERIFIED` host policy).
     pub fn set_all_player_interactive(&mut self, interactive: bool) {
         for policy in &mut self.interactivity {
+            if interactive && policy.class == DoorInteractivityClass::NonInteractive {
+                policy.class = DoorInteractivityClass::PlayerUsable;
+            }
             policy.player_interactive = interactive;
         }
         self.refresh_aimed_prompt();
@@ -457,6 +798,9 @@ impl DoorsState {
                 .as_deref()
                 .is_some_and(|t| t.eq_ignore_ascii_case(tag))
             {
+                if interactive && policy.class == DoorInteractivityClass::NonInteractive {
+                    policy.class = DoorInteractivityClass::PlayerUsable;
+                }
                 policy.player_interactive = interactive;
                 policy.show_locked_prompt = show_locked_prompt;
                 changed = true;
@@ -468,15 +812,46 @@ impl DoorsState {
     }
 
     /// Disables direct player `[E]` toggling on all doors while preserving `[LOCKED] ...` prompts
-    /// ONLY on story-tagged progression doors with `display_name != "Boulder"` while locked, so
-    /// players never `[E]`-open unbound scripted doors or re-close Claptrap's unlocked doors
-    /// (`UNVERIFIED` host policy).
+    /// ONLY on story-tagged progression doors with `display_name != "Boulder"` and
+    /// `class != NonInteractive` while locked, so players never `[E]`-open unbound scripted doors
+    /// or re-close Claptrap's unlocked doors (`UNVERIFIED` host policy).
     pub fn set_story_doors_non_interactive(&mut self) {
         for (door, policy) in self.doors.iter().zip(self.interactivity.iter_mut()) {
+            if policy.class == DoorInteractivityClass::PlayerUsable {
+                policy.class = DoorInteractivityClass::KismetScripted;
+            }
             policy.player_interactive = false;
-            policy.show_locked_prompt = door.story_tag.is_some() && door.display_name != "Boulder";
+            policy.show_locked_prompt = door.story_tag.is_some()
+                && door.display_name != "Boulder"
+                && policy.class != DoorInteractivityClass::NonInteractive;
         }
         self.refresh_aimed_prompt();
+    }
+
+    /// Remotely opens or closes door `idx` for Kismet/story scripts regardless of player `[E]`
+    /// interactivity, while still refusing to open a locked door (`UNVERIFIED` host helper).
+    pub fn set_open_index(&mut self, idx: usize, open: bool) -> Option<DoorAudioCue> {
+        let door = self.doors.get_mut(idx)?;
+        let cue = if open {
+            if door.is_locked() {
+                return None;
+            }
+            if matches!(door.phase, DoorPhase::Closed | DoorPhase::Closing(_)) {
+                door.phase = DoorPhase::Opening(door.progress);
+                Some(DoorAudioCue::Open)
+            } else {
+                None
+            }
+        } else if matches!(door.phase, DoorPhase::Open | DoorPhase::Opening(_)) {
+            door.phase = DoorPhase::Closing(door.progress);
+            Some(DoorAudioCue::Close)
+        } else {
+            None
+        };
+        if cue.is_some() {
+            self.refresh_aimed_prompt();
+        }
+        cue
     }
 
     pub fn len(&self) -> usize {
@@ -647,15 +1022,18 @@ impl DoorsState {
     }
 
     /// Toggles the currently aimed door between opening and closing, returning the audio cue if a door toggled.
-    /// Locked or barrier-blocked doors refuse to open and return `None`.
+    /// Locked, non-interactive, or barrier-blocked doors refuse to open and return `None`.
     pub fn toggle_aimed(&mut self) -> Option<DoorAudioCue> {
         self.try_toggle_aimed().and_then(DoorToggleOutcome::audio_cue)
     }
 
-    /// Toggles door `idx` between opening and closing, returning the audio cue emitted.
-    /// Locked or barrier-blocked doors refuse to open and return `None`.
+    /// Programmatically toggles door `idx` between opening and closing (e.g. animation tests and
+    /// Kismet helpers), returning the audio cue emitted. Locked or barrier-blocked doors refuse to
+    /// open and return `None`; player `[E]` interaction goes through [`Self::toggle_aimed`] /
+    /// [`Self::try_toggle_index`], which enforce [`DoorInteractivityClass`].
     pub fn toggle_index(&mut self, idx: usize) -> Option<DoorAudioCue> {
-        self.try_toggle_index(idx).and_then(DoorToggleOutcome::audio_cue)
+        let is_open_or_opening = self.doors.get(idx)?.phase.is_open_or_opening();
+        self.set_open_index(idx, !is_open_or_opening)
     }
 
     /// Unlocks all doors matching `tag` (ASCII case-insensitive), returning how many blocked doors were unlocked.
@@ -815,6 +1193,13 @@ impl DoorsState {
         door.story_tag = Some(trimmed.to_string());
         if !door.phase.is_open_or_opening() {
             door.lock_state = lock_state;
+        }
+        let is_boulder = door.display_name == "Boulder";
+        if let Some(policy) = self.interactivity.get_mut(idx)
+            && policy.class != DoorInteractivityClass::NonInteractive
+            && !is_boulder
+        {
+            policy.show_locked_prompt = true;
         }
         self.refresh_aimed_prompt();
         true
@@ -3094,6 +3479,7 @@ const _: fn() = || {
     is_send::<DoorPhase>();
     is_send::<DoorAudioCue>();
     is_send::<DoorLockState>();
+    is_send::<DoorInteractivityClass>();
     is_send::<DoorToggleOutcome>();
     is_send::<DoorTransformUpdate>();
     is_send::<DoorAttachment>();
@@ -3855,8 +4241,15 @@ mod p3_door_parity_tests {
         assert_eq!(state.doors()[0].attachments[0].key, near_cube_key);
         assert_eq!(state.doors()[0].attachments[0].collision_source, Some(30));
 
-        // Opening the barge door automatically disables the attached CollisionCube blocker's collision.
-        assert_eq!(state.toggle_index(0), Some(DoorAudioCue::Open));
+        // Barge `DropshipDoorFront` is a scripted/power gate, NOT player `[E]`-openable;
+        // story-controlled opening automatically disables the attached CollisionCube blocker.
+        assert_eq!(
+            state.door_interactivity_class(0),
+            Some(DoorInteractivityClass::SwitchOrPowerGate)
+        );
+        assert!(!state.is_player_interactive(0));
+        assert_eq!(state.try_toggle_index(0), None);
+        assert_eq!(state.set_open_index(0, true), Some(DoorAudioCue::Open));
         let player_shape = Shape::Cylinder {
             radius: 42.0,
             half_height: 80.0,
@@ -4646,5 +5039,261 @@ mod p3_door_parity_tests {
             matches!(motion, DoorMotion::Slide { delta_local } if delta_local[2] > 100.0),
             "elevator door motion must slide vertically along +Z, got {motion:?}"
         );
+    }
+
+    #[test]
+    fn p5_12_door_interactivity_classification_kismet_ownership_and_initially_open() {
+        use ow_assets::scene::SceneLevel;
+        use ow_package::testkit::{Export, PackageBuilder};
+
+        // 1. Verify mesh-level classification across all DoorInteractivityClass variants.
+        let make_door_with_mesh = |export: i32, mesh: &str, name: &str, x: f64| -> Door {
+            let mut d = super::story_tests::synthetic_story_door(
+                export,
+                name,
+                x,
+                "",
+                DoorLockState::Unlocked,
+            );
+            d.story_tag = None;
+            d.mesh = mesh.to_string();
+            d
+        };
+        assert_eq!(
+            classify_door_interactivity(&make_door_with_mesh(
+                1,
+                "Prop_Doors.Meshes.MetalDoor_01",
+                "Door",
+                100.0,
+            )),
+            DoorInteractivityClass::PlayerUsable
+        );
+        assert_eq!(
+            classify_door_interactivity(&make_door_with_mesh(
+                2,
+                "Prop_Doors.Meshes.CellBarsSliding",
+                "Door",
+                200.0,
+            )),
+            DoorInteractivityClass::PlayerUsable
+        );
+        assert_eq!(
+            classify_door_interactivity(&make_door_with_mesh(
+                3,
+                "Prop_Ship.Meshes.FlyntShipElevator",
+                "Elevator",
+                300.0,
+            )),
+            DoorInteractivityClass::Elevator
+        );
+        assert_eq!(
+            classify_door_interactivity(&make_door_with_mesh(
+                4,
+                "Prop_Platforms.Meshes.PanelHousePlatform",
+                "Elevator",
+                400.0,
+            )),
+            DoorInteractivityClass::Elevator
+        );
+        for gate_mesh in [
+            "Prop_Gates.Meshes.CorrugatedGateHoles",
+            "Prop_Gates.Meshes.FlyntMainGate",
+            "Prop_Doors.Meshes.BugBuildingsDoor",
+            "Prop_Dropship.Meshes.DropshipDoorFront",
+            "Prop_Containers.Meshes.HyperionContainerDoor",
+        ] {
+            assert_eq!(
+                classify_door_interactivity(&make_door_with_mesh(5, gate_mesh, "Gate", 500.0)),
+                DoorInteractivityClass::SwitchOrPowerGate,
+                "{gate_mesh:?} must classify as SwitchOrPowerGate"
+            );
+        }
+        assert_eq!(
+            classify_door_interactivity(&make_door_with_mesh(
+                6,
+                "Prop_Rocks.Meshes.SlateBoulder_02",
+                "Boulder",
+                600.0,
+            )),
+            DoorInteractivityClass::NonInteractive
+        );
+        assert_eq!(
+            classify_door_interactivity(&make_door_with_mesh(
+                7,
+                "Prop_Bank.Meshes.Vault",
+                "Vault",
+                700.0,
+            )),
+            DoorInteractivityClass::NonInteractive
+        );
+
+        // 2. Build a synthetic level package with 5 `Engine.InterpActor` door actors:
+        //    - InterpActor_0: owned by `Engine.SeqVar_Object.ObjValue` -> KismetScripted
+        //    - InterpActor_1: owned by `Engine.SeqVar_ObjectList.ObjList` -> KismetScripted
+        //    - InterpActor_2: `bCanBeUsedByPlayer = false` -> NonInteractive
+        //    - InterpActor_3: unreferenced, `bCanBeUsedByPlayer = true`, `bIsInitiallyOpen = true`
+        //                     -> PlayerUsable + starts DoorPhase::Open (progress == 1.0)
+        //    - InterpActor_4: unreferenced colliding MetalDoor_01 -> PlayerUsable + starts Closed
+        let mut b = PackageBuilder::new_empty();
+        let eng_pkg = b.add_import("Core", "Package", 0, "Engine");
+        let cls_interp = b.add_import("Core", "Class", eng_pkg, "InterpActor");
+        let cls_smc = b.add_import("Core", "Class", eng_pkg, "StaticMeshComponent");
+        let cls_svo = b.add_import("Core", "Class", eng_pkg, "SeqVar_Object");
+        let cls_svol = b.add_import("Core", "Class", eng_pkg, "SeqVar_ObjectList");
+
+        let mut actor_body_plain = vec![0u8; PropertyPrefix::PlacedActor.bytes()];
+        actor_body_plain.extend(b.none());
+
+        let make_smc = |b: &mut PackageBuilder, name: &str, owner: i32| -> i32 {
+            let mut ex = Export::new(cls_smc, name, b.none());
+            ex.outer = owner;
+            b.add_export_with(ex)
+        };
+
+        let ia0 = b.add_export_with(Export::new(cls_interp, "InterpActor_0", actor_body_plain.clone()));
+        let smc0 = make_smc(&mut b, "StaticMeshComponent_0", ia0);
+
+        let ia1 = b.add_export_with(Export::new(cls_interp, "InterpActor_1", actor_body_plain.clone()));
+        let smc1 = make_smc(&mut b, "StaticMeshComponent_1", ia1);
+
+        let mut ia2_body = vec![0u8; PropertyPrefix::PlacedActor.bytes()];
+        ia2_body.extend(b.bool_tag("bCanBeUsedByPlayer", false));
+        ia2_body.extend(b.none());
+        let ia2 = b.add_export_with(Export::new(cls_interp, "InterpActor_2", ia2_body));
+        let smc2 = make_smc(&mut b, "StaticMeshComponent_2", ia2);
+
+        let mut ia3_body = vec![0u8; PropertyPrefix::PlacedActor.bytes()];
+        ia3_body.extend(b.bool_tag("bCanBeUsedByPlayer", true));
+        ia3_body.extend(b.bool_tag("bIsInitiallyOpen", true));
+        ia3_body.extend(b.none());
+        let ia3 = b.add_export_with(Export::new(cls_interp, "InterpActor_3", ia3_body));
+        let smc3 = make_smc(&mut b, "StaticMeshComponent_3", ia3);
+
+        let ia4 = b.add_export_with(Export::new(cls_interp, "InterpActor_4", actor_body_plain));
+        let smc4 = make_smc(&mut b, "StaticMeshComponent_4", ia4);
+
+        // Kismet `SeqVar_Object` referencing `ia0`.
+        let mut svo_body = vec![0u8; PropertyPrefix::Ordinary.bytes()];
+        svo_body.extend(b.object_tag("ObjValue", ia0));
+        svo_body.extend(b.none());
+        let _ = b.add_export_with(Export::new(cls_svo, "SeqVar_Object_0", svo_body));
+
+        // Kismet `SeqVar_ObjectList` referencing `ia1`.
+        let mut svol_body = vec![0u8; PropertyPrefix::Ordinary.bytes()];
+        svol_body.extend(b.array_tag("ObjList", 1, &ia1.to_le_bytes()));
+        svol_body.extend(b.none());
+        let _ = b.add_export_with(Export::new(cls_svol, "SeqVar_ObjectList_0", svol_body));
+
+        let pkg_bytes = b.build();
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "ow_host_p5_12_doors_test_{:?}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+        let upk_path = tmp_dir.join("SynthDoorsKismet_Dynamic.upk");
+        std::fs::write(&upk_path, &pkg_bytes).expect("write synthetic upk");
+
+        let mut scene = Scene::empty("SynthDoorsKismet", SceneAssets::new(tmp_dir.clone()));
+        scene.levels.push(SceneLevel {
+            name: "SynthDoorsKismet_Dynamic".to_string(),
+            package: 0,
+        });
+        let door_mesh = "SynthProps.Meshes.MetalDoor_01";
+        scene.meshes.insert(
+            door_mesh.to_string(),
+            synthetic_box_mesh([-8.0, -50.0, 0.0], [8.0, 50.0, 200.0]),
+        );
+
+        let mut brushes = Vec::new();
+        let mut sources = DetMap::new();
+        for (slot, &smc) in [smc0, smc1, smc2, smc3, smc4].iter().enumerate() {
+            let x = 200.0 + (slot as f32) * 400.0;
+            let key = ExportKey { level: 0, export: smc };
+            scene.placements.insert(
+                key,
+                Placement {
+                    path: format!("TheWorld.PersistentLevel.InterpActor_{slot}.StaticMeshComponent_{slot}"),
+                    owner_class: "Engine.InterpActor".to_string(),
+                    mesh: door_mesh.to_string(),
+                    pose: attached_pose([x, 0.0, 0.0]),
+                    hidden: HiddenFlags::default(),
+                    materials: Vec::new(),
+                },
+            );
+            let src_id = 100 + slot as u32;
+            let x64 = f64::from(x);
+            brushes.push(
+                Brush::from_hull(
+                    &[
+                        [x64 - 8.0, -50.0, 0.0],
+                        [x64 + 8.0, -50.0, 0.0],
+                        [x64 - 8.0, 50.0, 0.0],
+                        [x64 - 8.0, -50.0, 200.0],
+                    ],
+                    &[],
+                    src_id,
+                )
+                .unwrap(),
+            );
+            sources.insert(key, src_id);
+        }
+        let collision = LevelCollision::from_world(CollisionWorld::new(brushes), sources);
+
+        let mut state = DoorsState::from_scene(&scene, &collision);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        assert_eq!(state.len(), 5);
+        let idx_for = |exp: i32| -> usize {
+            state
+                .doors()
+                .iter()
+                .position(|d| d.key.export == exp)
+                .expect("door export present")
+        };
+        let i0 = idx_for(smc0);
+        let i1 = idx_for(smc1);
+        let i2 = idx_for(smc2);
+        let i3 = idx_for(smc3);
+        let i4 = idx_for(smc4);
+
+        assert_eq!(state.door_interactivity_class(i0), Some(DoorInteractivityClass::KismetScripted));
+        assert!(!state.is_player_interactive(i0));
+        assert_eq!(state.try_toggle_index(i0), None, "Kismet SeqVar_Object door must refuse [E]");
+        assert_eq!(state.set_open_index(i0, true), Some(DoorAudioCue::Open), "Kismet remote open still works");
+
+        assert_eq!(state.door_interactivity_class(i1), Some(DoorInteractivityClass::KismetScripted));
+        assert!(!state.is_player_interactive(i1));
+        assert_eq!(state.try_toggle_index(i1), None, "Kismet SeqVar_ObjectList door must refuse [E]");
+
+        assert_eq!(state.door_interactivity_class(i2), Some(DoorInteractivityClass::NonInteractive));
+        assert!(!state.is_player_interactive(i2));
+        assert_eq!(state.try_toggle_index(i2), None, "bCanBeUsedByPlayer=false door must refuse [E]");
+
+        assert_eq!(state.door_interactivity_class(i3), Some(DoorInteractivityClass::PlayerUsable));
+        assert!(state.is_player_interactive(i3));
+        assert_eq!(state.doors()[i3].phase, DoorPhase::Open, "bIsInitiallyOpen=true door starts open");
+        assert_eq!(state.doors()[i3].progress, 1.0);
+        assert_eq!(state.try_toggle_index(i3), Some(DoorToggleOutcome::Closed));
+
+        assert_eq!(state.door_interactivity_class(i4), Some(DoorInteractivityClass::PlayerUsable));
+        assert!(state.is_player_interactive(i4));
+        assert_eq!(state.doors()[i4].phase, DoorPhase::Closed);
+        assert_eq!(state.try_toggle_index(i4), Some(DoorToggleOutcome::Opened));
+
+        // Explicit `set_can_be_used_by_player(i4, false)` immediately revokes player `[E]` use.
+        state.set_can_be_used_by_player(i4, false);
+        assert_eq!(state.door_interactivity_class(i4), Some(DoorInteractivityClass::NonInteractive));
+        assert!(!state.is_player_interactive(i4));
+        assert_eq!(state.try_toggle_index(i4), None);
+
+        // Aiming at Kismet-scripted `i1` suppresses any `[E] Open` prompt.
+        let i1_x = 200.0 + 400.0;
+        let prompt_i1 = state.update_aim(
+            &collision.world,
+            [i1_x - 100.0, 0.0, 90.0],
+            Rotator::new(0, 0, 0),
+        );
+        assert_eq!(prompt_i1, None, "Kismet-owned door must never show [E] Open prompt");
     }
 }
