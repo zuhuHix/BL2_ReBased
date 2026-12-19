@@ -157,9 +157,33 @@ const MAT_FROZEN_LAKE_SNOW_COVERAGE: f32 = 0.65;
 /// Ice-rock master whose cooked `p_InternalGlowTexture` is `Ice_Dif` while its primary surface is `Snow_Dif`
 /// tinted by `p_DiffuseColor` (UNVERIFIED host visual approximation).
 const ICE_ROCK_MASTER: &str = "Prop_Skybox.MoveMe.Master_IceRock";
+/// Claptrap's Place igloo wall master (`Glacial_P.upk` verified: carries `IceBlocks_Dif`, `IceBlocks_Nrm`,
+/// `p_InternalGlowTexture = Prop_Skybox.MoveMe.Ice_Dif`, and `p_DiffuseColor = [0.959, 0.994, 1.110]`).
+const IGLOO_WALLS_MASTER: &str = "Prop_Igloo.Materials.Master_IglooWalls";
+/// Cool glacial blue-ice linear absorption multiplier applied to `Master_IglooWalls` / `Master_IglooWallsNoGlow`
+/// over neutral grey `IceBlocks_Dif` (fitted to real BL2 `04_switch_fov90.png` igloo-vs-metal chromaticity
+/// `R:G:B ~ 0.32:0.64:1.0` and `Env_Glacial.Materials.Mati_IglooTownWall_Dark` cooked `p_DiffMod`; prevents
+/// indoor fire-barrel/lamp baked `VertLM` from turning Claptrap's ice blocks into flat salmon-peach slabs;
+/// UNVERIFIED host visual approximation).
+const IGLOO_WALLS_ICE_TINT_LINEAR: [f32; 3] = [0.32, 0.54, 0.80];
 /// Glacial ice-pack material whose cooked textures include bright cyan `Ice_Dif` alongside `SnowDrift_01_Dif`
 /// (UNVERIFIED host visual approximation).
 const MAT_ICE_PATH: &str = "Prop_Skybox.MoveMe.Mat_Ice";
+/// No-emissive ice-pack material (`Glacial_P.upk` verified: used on `Prop_IcePack.Mesh.IcePack_Optimized`
+/// floor rubble shards inside Claptrap's Place and outdoors; cooked textures `[Ice_Dif, SnowDrift_01_Dif]`).
+const MAT_ICE_NO_EMISSIVE_PATH: &str = "Test_Carl.Materials.Mat_Ice_NoEmissive";
+/// Cool glacial slate-blue linear albedo tint applied to `Test_Carl.Materials.Mat_Ice_NoEmissive` over bright
+/// white `SnowDrift_01_Dif` (fitted to real BL2 `03_cabinet_fov90.png` cool blue-grey `IcePack_Optimized` shards
+/// and sibling `Prop_IcePack.Material.Mat_IceFalls` cooked `p_DiffuseColor = [0.212, 0.292, 0.360]`; prevents
+/// indoor fire-barrel/lamp lightmaps from turning ice shards neon pink/salmon/yellow; UNVERIFIED host approximation).
+const MAT_ICE_NO_EMISSIVE_TINT_LINEAR: [f32; 3] = [0.24, 0.40, 0.62];
+/// Glacial ice-falls material (`Glacial_P.upk` verified: carries cooked `p_DiffuseColor = [0.212, 0.292, 0.360]`
+/// over `DirtySnow_Dif` + `Falls_Nrm`).
+const MAT_ICE_FALLS_PATH: &str = "Prop_IcePack.Material.Mat_IceFalls";
+/// Partial single-multiplier blend weight for `Master_World` `sw_Colorize = true` instances whose primary painted
+/// zone is driven by cooked `p_AColorMidtone` (keeps unpainted trim/bolts readable without per-pixel `p_Masks`
+/// sampling while preserving distinct painted variants across maps; UNVERIFIED host approximation).
+const MASTER_WORLD_COLORIZE_BLEND: f32 = 0.55;
 /// Radial sphere falloff texture (`border_max_rgb == 0`, white center) used to approximate
 /// [`VOLUMETRIC_ENV_MASTER`] additively without hard quad edges (UNVERIFIED).
 const VOLUMETRIC_ENV_SPHERE_TEX: &str = "FX_Shared_Gradients.Textures.Round_Sphere_Dif";
@@ -511,6 +535,8 @@ pub const SNOW_OVERLAY_BASE_LINEAR: [f32; 3] = [0.32, 0.35, 0.38];
 
 /// Empirically inspected glacier and ice-rock base materials whose stripped cooked graphs blend a
 /// snow diffuse (`Snow_Dif` / `SnowDrift_01_Dif`) onto upward-facing rock/ice tops (UNVERIFIED host approximation).
+/// Excludes `Test_Carl.Materials.Mat_Ice_NoEmissive` so indoor `IcePack_Optimized` floor shards keep their
+/// cool glacial ice albedo rather than neutral white top-snow that reflects indoor firelight as pink/salmon.
 const SNOW_CAPPED_GLACIER_BASES: &[&str] = &[
     "Prop_Glacier.Materials.Mat_Glacier",
     "Prop_Glacier.Materials.Mat_GlacierNoEmissive",
@@ -521,7 +547,6 @@ const SNOW_CAPPED_GLACIER_BASES: &[&str] = &[
     "Env_Glacial.Materials.Mat_GlacierLightEmissiveVertexPaintLight",
     "Prop_Skybox.MoveMe.Master_IceRock",
     "Prop_Skybox.MoveMe.Mat_Ice",
-    "Test_Carl.Materials.Mat_Ice_NoEmissive",
 ];
 
 /// Ported from `tools/prepare_level.py` `INSPECTED_SCENE_MATERIAL_RECIPES` (UNVERIFIED host visual approximations).
@@ -4597,7 +4622,7 @@ impl Reader<'_> {
                 material,
                 eff_material,
                 &info,
-                &|t| self.texture_class(t),
+                &|t| self.diffuse_texture_class(t),
             );
         } else if is_luminous_fogsheet(&info) {
             // Luminous `Mat_Fogsheet` instances (`Color > 0.001 && Opacity > 0.0`): register soft radial
@@ -4610,7 +4635,7 @@ impl Reader<'_> {
                 material,
                 eff_material,
                 &info,
-                &|t| self.texture_class(t),
+                &|t| self.diffuse_texture_class(t),
             );
         } else if is_volumetric_light_cone_material(&info) {
             // `FX_Shared_Mesh.Materials.Mat_VolumetricLightCone`: soft additive two-sided spotlight beam
@@ -4623,7 +4648,7 @@ impl Reader<'_> {
                 material,
                 eff_material,
                 &info,
-                &|t| self.texture_class(t),
+                &|t| self.diffuse_texture_class(t),
             );
         } else if is_enabled_aurora(path, &info) {
             // Enabled aurora borealis ribbons (`AURORA_MASTER` / `Env_Glacial.Materials.Mat_Aurora`):
@@ -4635,7 +4660,7 @@ impl Reader<'_> {
                 material,
                 eff_material,
                 &info,
-                &|t| self.texture_class(t),
+                &|t| self.diffuse_texture_class(t),
             );
         } else if let Some(regular_tex) =
             self.regular_diffuse_fallback(path, immediate_parent.as_deref())
@@ -4647,7 +4672,7 @@ impl Reader<'_> {
                 material,
                 eff_material,
                 &info,
-                &|t| self.texture_class(t),
+                &|t| self.diffuse_texture_class(t),
             );
         }
         // `unconnected_diffuse_constant`: an opaque material with no diffuse and an empty cooked list.
@@ -5217,6 +5242,46 @@ impl Reader<'_> {
             .get(path)
             .or_else(|| self.extra.get(path))
             .map(|t| t.class.clone())
+    }
+
+    /// Diffuse-safe class lookup: rejects any cooked `Engine.Texture2D` whose `Format` or
+    /// `CompressionSettings` marks it as a tangent-space normal map (`PF_V8U8`, `PF_BC5`,
+    /// `TC_Normalmap*`) so misnamed normal maps can never be selected as diffuse albedo.
+    fn diffuse_texture_class(&self, path: &str) -> Option<String> {
+        let tex = self
+            .scene
+            .textures
+            .get(path)
+            .or_else(|| self.extra.get(path))?;
+        if tex.class.eq_ignore_ascii_case("Engine.Texture2D")
+            && let Some(holder) = &tex.holder
+        {
+            let pkg = self.defs.packages().get(holder.package);
+            if let Ok(walked) = props::read_tagged(
+                pkg,
+                holder.export,
+                PropertyPrefix::Ordinary.bytes(),
+                &NoArrayTypes,
+            ) {
+                let mut fmt: Option<&str> = None;
+                let mut comp: Option<&str> = None;
+                for entry in &walked.entries {
+                    let val = match &entry.value {
+                        PropValue::Enum(s) | PropValue::Name(s) => Some(s.as_str()),
+                        _ => None,
+                    };
+                    if entry.name.eq_ignore_ascii_case("Format") {
+                        fmt = val;
+                    } else if entry.name.eq_ignore_ascii_case("CompressionSettings") {
+                        comp = val;
+                    }
+                }
+                if is_normal_texture_format(fmt, comp) {
+                    return None;
+                }
+            }
+        }
+        Some(tex.class.clone())
     }
 
     fn path_of(&self, o: ObjRef) -> Result<String, String> {
@@ -6165,10 +6230,38 @@ pub fn resolve_diffuse_tint(path: &str, info: &MaterialInfo) -> [f32; 3] {
         {
             return rgb;
         }
+        if actual_base.eq_ignore_ascii_case(IGLOO_WALLS_MASTER) {
+            // Cooked `Master_IglooWalls` / `Master_IglooWallsNoGlow` combine neutral grey `IceBlocks_Dif`
+            // with glacial blue `Ice_Dif` and cooked `p_DiffuseColor` (default `[0.959, 0.994, 1.110]`);
+            // apply cool blue-ice absorption so indoor firelight does not turn ice walls salmon-peach
+            // (`UNVERIFIED` host approximation fitted to real BL2 `04_switch_fov90.png`).
+            let p_diff = info
+                .vector("p_DiffuseColor")
+                .and_then(valid_rgb)
+                .filter(|rgb| rgb.iter().all(|&c| (0.05..=2.0).contains(&c)))
+                .unwrap_or([1.0, 1.0, 1.0]);
+            return [
+                (p_diff[0] * IGLOO_WALLS_ICE_TINT_LINEAR[0]).clamp(0.05, 1.5),
+                (p_diff[1] * IGLOO_WALLS_ICE_TINT_LINEAR[1]).clamp(0.05, 1.5),
+                (p_diff[2] * IGLOO_WALLS_ICE_TINT_LINEAR[2]).clamp(0.05, 1.5),
+            ];
+        }
         if short.eq_ignore_ascii_case(MAT_ICE_PATH)
             && actual_base.eq_ignore_ascii_case(MAT_ICE_PATH)
         {
             return MAT_ICE_TINT_LINEAR;
+        }
+        if short.eq_ignore_ascii_case(MAT_ICE_NO_EMISSIVE_PATH)
+            || actual_base.eq_ignore_ascii_case(MAT_ICE_NO_EMISSIVE_PATH)
+        {
+            return MAT_ICE_NO_EMISSIVE_TINT_LINEAR;
+        }
+        if (short.eq_ignore_ascii_case(MAT_ICE_FALLS_PATH)
+            || actual_base.eq_ignore_ascii_case(MAT_ICE_FALLS_PATH))
+            && let Some(rgb) = info.vector("p_DiffuseColor").and_then(valid_rgb)
+            && rgb.iter().all(|&c| (0.05..=2.0).contains(&c))
+        {
+            return rgb;
         }
         if short.eq_ignore_ascii_case(MAT_FROZEN_LAKE_PATH)
             || actual_base.eq_ignore_ascii_case(MAT_FROZEN_LAKE_PATH)
@@ -6182,10 +6275,49 @@ pub fn resolve_diffuse_tint(path: &str, info: &MaterialInfo) -> [f32; 3] {
         if let Some(rgb) = info.vector(param).and_then(valid_rgb)
             && rgb.iter().all(|&c| (0.05..=2.0).contains(&c))
         {
-            return rgb;
+            let is_identity = (rgb[0] - 1.0).abs() <= 1e-3
+                && (rgb[1] - 1.0).abs() <= 1e-3
+                && (rgb[2] - 1.0).abs() <= 1e-3;
+            if !is_identity {
+                return rgb;
+            }
         }
     }
+    if let Some(rgb) = resolve_master_world_colorize_tint(info) {
+        return rgb;
+    }
     [1.0, 1.0, 1.0]
+}
+
+/// Bounded single-multiplier diffuse tint for `Common_Materials.Environment.Master_World` instances with
+/// cooked `sw_Colorize = true` and a non-identity `p_AColorMidtone` (Zone A primary painted surface) when
+/// `p_DiffMod` is default white (`[1, 1, 1]`). Blends partially toward `p_AColorMidtone` so painted props
+/// (Hyperion containers, trash compactors, wrecked vehicles, bandit houses/flags) show their authentic
+/// variant hues without crushing unpainted steel trim to black (`UNVERIFIED` host approximation).
+fn resolve_master_world_colorize_tint(info: &MaterialInfo) -> Option<[f32; 3]> {
+    if info.unlit()
+        || !matches!(info.blend, Blend::Opaque | Blend::Masked)
+        || !info.is_master_world()
+        || info.static_switch("sw_Colorize") != Some(true)
+    {
+        return None;
+    }
+    let rgb = info.vector("p_AColorMidtone").and_then(valid_rgb)?;
+    if rgb[0].max(rgb[1]).max(rgb[2]) <= 0.01 {
+        return None;
+    }
+    let is_identity = (rgb[0] - 1.0).abs() <= 1e-3
+        && (rgb[1] - 1.0).abs() <= 1e-3
+        && (rgb[2] - 1.0).abs() <= 1e-3;
+    if is_identity {
+        return None;
+    }
+    let t = MASTER_WORLD_COLORIZE_BLEND;
+    Some([
+        1.0 + (rgb[0].clamp(0.0, 1.4) - 1.0) * t,
+        1.0 + (rgb[1].clamp(0.0, 1.4) - 1.0) * t,
+        1.0 + (rgb[2].clamp(0.0, 1.4) - 1.0) * t,
+    ])
 }
 
 /// Whether `slot_path` names a glowing power-breaker / `GenericButton` dome material
@@ -6511,6 +6643,7 @@ pub fn is_auxiliary_name(path: &str) -> bool {
             "_specular",
             "_specmap",
             "_specularmap",
+            "_em",
             "_emi",
             "_emis",
             "_emissive",
@@ -6522,8 +6655,13 @@ pub fn is_auxiliary_name(path: &str) -> bool {
             "_masks",
             "_msk",
             "_maskmap",
+            "_colormask",
+            "_color_mask",
+            "_tintmask",
+            "_tint_mask",
             "_comp",
             "_lm",
+            "_shadowmap",
             "noise",
             "_cube",
             "_cubemap",
@@ -6638,6 +6776,30 @@ pub fn diffuse_parameter_priority(name: &str) -> Option<i32> {
     None
 }
 
+/// Whether cooked UE3 `Texture2D` `Format` / `CompressionSettings` metadata identifies a
+/// tangent-space normal map (`PF_V8U8`, `PF_BC5`, `PF_G16R16`, or `TC_Normalmap*`) that must
+/// never be bound as an RGB diffuse albedo map (`UNVERIFIED` host guard; format/compression enum
+/// names verified against cooked BL2 `Texture2D` exports).
+pub fn is_normal_texture_format(format: Option<&str>, compression: Option<&str>) -> bool {
+    if let Some(fmt) = format {
+        let f = fmt.trim().to_ascii_lowercase();
+        if matches!(
+            f.as_str(),
+            "pf_v8u8" | "pf_bc5" | "pf_g16r16" | "pf_r8g8" | "pf_r16g16"
+        ) || f.contains("v8u8")
+            || f.contains("bc5")
+        {
+            return true;
+        }
+    }
+    if let Some(comp) = compression
+        && comp.trim().to_ascii_lowercase().contains("normalmap")
+    {
+        return true;
+    }
+    false
+}
+
 /// Whether `path` names a normal, bump, specular, mask, emissive, stub, or utility texture that
 /// must never be selected as a diffuse albedo map (`UNVERIFIED` host guard).
 pub fn is_non_diffuse_texture(path: &str) -> bool {
@@ -6649,8 +6811,9 @@ pub fn is_non_diffuse_texture(path: &str) -> bool {
     {
         return true;
     }
-    // Also reject mid-name channel tags (`Cabinet_Normal_01`, `Locker_Masks_RGB`, `Pipe_Spec_A`)
-    // while preserving explicit `_Dif`/`_Diff` assets whose subject happens to be a mask (e.g. `BanditMask_Dif`).
+    // Also reject mid-name channel tags (`Cabinet_Normal_01`, `Locker_Masks_RGB`, `Pipe_Spec_A`,
+    // `Crate_MSK_01`, `Lamp_EM_02`, `Prop_AO_01`) while preserving explicit `_Dif`/`_Diff` assets
+    // whose subject happens to be a mask (e.g. `BanditMask_Dif`, `DeadPsychoMask_Dif`).
     if is_diffuse_name(path) {
         return false;
     }
@@ -6665,10 +6828,20 @@ pub fn is_non_diffuse_texture(path: &str) -> bool {
         "_specular_",
         "_masks_",
         "_mask_",
+        "_msk_",
+        "_em_",
+        "_emi_",
+        "_emis_",
+        "_glow_",
+        "_lm_",
+        "_ao_",
+        "_comp_",
         "normalmap",
         "bumpmap",
         "specularmap",
         "maskmap",
+        "colormask",
+        "tintmask",
         "normalscopesemissive",
     ]
     .iter()
@@ -7903,5 +8076,290 @@ mod s2_3_tests {
             [0.0, 0.0, 0.0]
         );
         assert!(!is_switch_dome_emissive_slot("Synth.IndustrialWall"));
+    }
+}
+
+#[cfg(test)]
+mod p5_17_tests {
+    use super::*;
+
+    #[test]
+    fn igloo_walls_and_ice_no_emissive_resolve_cool_glacial_tints_without_peach_reflection() {
+        // Synthetic check for Claptrap's Place igloo wall (`Master_IglooWalls` / `Master_IglooWallsNoGlow`),
+        // ice-pack rubble (`Test_Carl.Materials.Mat_Ice_NoEmissive`), and `Prop_IcePack.Material.Mat_IceFalls`.
+        let empty_mat = SceneMaterial {
+            class: "Engine.Material".into(),
+            parent: None,
+            textures: Vec::new(),
+            two_sided: None,
+            status: crate::scene::MaterialStatus::Read,
+        };
+
+        let mut igloo = MaterialInfo::empty();
+        igloo.base = Some(IGLOO_WALLS_MASTER.into());
+        igloo.vectors = vec![("p_DiffuseColor".into(), [0.96, 0.99, 1.11, 1.0])];
+        let igloo_tint = resolve_diffuse_tint("Prop_Igloo.Materials.Master_IglooWallsNoGlow", &igloo);
+        assert!(
+            igloo_tint[0] < 0.35 && igloo_tint[0] < igloo_tint[1] && igloo_tint[1] < igloo_tint[2],
+            "igloo walls must absorb red firelight with cool glacial blue-ice tint, got {igloo_tint:?}"
+        );
+
+        let mut ice_no_em = MaterialInfo::empty();
+        ice_no_em.base = Some(MAT_ICE_NO_EMISSIVE_PATH.into());
+        ice_no_em.cooked_textures = vec![
+            "Prop_Skybox.MoveMe.Ice_Dif".into(),
+            "Prop_Aliens.Textures.SnowDrift_01_Dif".into(),
+        ];
+        let shard_tint = resolve_diffuse_tint(MAT_ICE_NO_EMISSIVE_PATH, &ice_no_em);
+        assert_eq!(shard_tint, MAT_ICE_NO_EMISSIVE_TINT_LINEAR);
+        assert!(
+            shard_tint[0] < 0.30 && shard_tint[0] < shard_tint[1] && shard_tint[1] < shard_tint[2],
+            "Mat_Ice_NoEmissive must use cool slate-blue tint over white SnowDrift_01_Dif, got {shard_tint:?}"
+        );
+        assert_eq!(
+            resolve_snow_overlay(&empty_mat, &ice_no_em),
+            [0.0; 4],
+            "Mat_Ice_NoEmissive must not receive white snow overlay on indoor floor shards"
+        );
+
+        let mut ice_falls = MaterialInfo::empty();
+        ice_falls.base = Some(MAT_ICE_FALLS_PATH.into());
+        ice_falls.vectors = vec![("p_DiffuseColor".into(), [0.21, 0.29, 0.36, 1.0])];
+        assert_eq!(
+            resolve_diffuse_tint(MAT_ICE_FALLS_PATH, &ice_falls),
+            [0.21, 0.29, 0.36]
+        );
+    }
+
+    #[test]
+    fn master_world_sw_colorize_resolves_bounded_zone_a_tint_and_respects_p_diffmod() {
+        let mut yellow = MaterialInfo::empty();
+        yellow.base = Some(MASTER_WORLD_PATH.into());
+        yellow.static_switches = vec![("sw_Colorize".into(), true)];
+        yellow.vectors = vec![
+            ("p_DiffMod".into(), [1.0, 1.0, 1.0, 1.0]),
+            ("p_AColorMidtone".into(), [0.68, 0.43, 0.0, 1.0]),
+        ];
+        let y_tint = resolve_diffuse_tint("Synth.Mati_ContainerYellow", &yellow);
+        assert!(
+            y_tint[0] > y_tint[1] && y_tint[1] > y_tint[2] && y_tint[2] >= 0.40,
+            "sw_Colorize yellow container must tint warm yellow without crushing zero B channel, got {y_tint:?}"
+        );
+
+        let mut red = yellow.clone();
+        red.vectors = vec![
+            ("p_DiffMod".into(), [1.0, 1.0, 1.0, 1.0]),
+            ("p_AColorMidtone".into(), [0.39, 0.11, 0.07, 1.0]),
+        ];
+        let r_tint = resolve_diffuse_tint("Synth.Mati_ContainerRed", &red);
+        assert!(
+            r_tint[0] > r_tint[1] + 0.10 && r_tint != y_tint,
+            "sw_Colorize red variant must differ distinctly from yellow, got {r_tint:?}"
+        );
+
+        // Disabled sw_Colorize stays neutral [1, 1, 1].
+        let mut off = yellow.clone();
+        off.static_switches = vec![("sw_Colorize".into(), false)];
+        assert_eq!(resolve_diffuse_tint("Synth.Mati_SingleBed", &off), [1.0, 1.0, 1.0]);
+
+        // Identity p_AColorMidtone stays neutral [1, 1, 1].
+        let mut identity_a = yellow.clone();
+        identity_a.vectors = vec![("p_AColorMidtone".into(), [1.0, 1.0, 1.0, 1.0])];
+        assert_eq!(
+            resolve_diffuse_tint("Synth.Mati_Carpet", &identity_a),
+            [1.0, 1.0, 1.0]
+        );
+
+        // Explicit non-identity p_DiffMod takes precedence over sw_Colorize.
+        let mut custom_mod = yellow;
+        custom_mod.vectors.push(("p_DiffMod".into(), [0.43, 0.51, 0.54, 1.0]));
+        custom_mod.vectors.remove(0);
+        assert_eq!(
+            resolve_diffuse_tint("Synth.Mati_CustomMod", &custom_mod),
+            [0.43, 0.51, 0.54]
+        );
+    }
+
+    #[test]
+    fn non_diffuse_texture_and_normal_format_guards_reject_auxiliary_maps() {
+        for bad in [
+            "Synth.Prop_EM",
+            "Synth.Prop_MSK",
+            "Synth.Prop_ColorMask",
+            "Synth.Prop_Tint_Mask",
+            "Synth.Prop_MSK_01",
+            "Synth.Prop_EM_02",
+            "Synth.Prop_Glow_A",
+            "Synth.Prop_LM_01",
+            "Synth.Prop_AO_Bake",
+            "Synth.Prop_Comp_01",
+            "Synth.Prop_ShadowMap",
+        ] {
+            assert!(
+                is_non_diffuse_texture(bad),
+                "{bad} must be rejected as non-diffuse"
+            );
+        }
+        // Explicit `_Dif` assets whose subject happens to mention "Mask" remain valid diffuse maps.
+        assert!(!is_non_diffuse_texture("Synth.Textures.BanditPsychoMask_Dif"));
+        assert!(!is_non_diffuse_texture("Synth.Textures.SingleBed_Dif"));
+        assert!(!is_non_diffuse_texture("Synth.Textures.RedneckCouch_Dif"));
+
+        assert!(is_normal_texture_format(Some("PF_V8U8"), None));
+        assert!(is_normal_texture_format(Some("PF_BC5"), None));
+        assert!(is_normal_texture_format(Some("PF_DXT1"), Some("TC_Normalmap")));
+        assert!(is_normal_texture_format(Some("PF_DXT5"), Some("TC_NormalmapAlpha")));
+        assert!(!is_normal_texture_format(Some("PF_DXT1"), Some("TC_Default")));
+        assert!(!is_normal_texture_format(Some("PF_DXT5"), None));
+    }
+
+    #[test]
+    #[ignore = "reads the installed game (OW_BL2_ROOT)"]
+    fn glacial_p_single_bed_redneck_couch_and_rubble_material_audit() {
+        use crate::draw::{DrawPlan, pick_from};
+        use crate::scene::SceneAssets;
+        use ow_defs::identity::IdentityPolicy;
+        use ow_object::heap::ObjectSpace;
+
+        let root = std::env::var_os("OW_BL2_ROOT")
+            .expect("set OW_BL2_ROOT to the Borderlands 2 install directory");
+        let install = crate::find_install(std::path::Path::new(&root)).expect("BL2 install");
+        let mut defs = DefStore::open(
+            install.cooked.clone(),
+            IdentityPolicy::FirstInScanOrder,
+            ow_core::ParityMode::Off,
+        )
+        .expect("DefStore::open");
+        let mut space = ObjectSpace::new();
+        let map_pkg = ow_core::PackageName::parse("Glacial_P").expect("Glacial_P");
+        let scene = Scene::load(
+            &mut defs,
+            &mut space,
+            &SceneAssets::new(install.cooked.clone()),
+            &map_pkg,
+        )
+        .expect("Scene::load Glacial_P");
+        let library = MaterialLibrary::read(&mut defs, &mut space, &scene);
+        let plan = DrawPlan::build_lit(&scene, Some(&library), None);
+
+        let find_slot = |mat: &str| {
+            plan.slots
+                .iter()
+                .find(|s| s.path.eq_ignore_ascii_case(mat))
+                .unwrap_or_else(|| panic!("missing Glacial_P slot {mat}"))
+        };
+
+        // 1. SingleBed & RedneckCouch resolve real diffuse textures (no mask/normal/stub/peach fallback).
+        for (mat, want_leaf) in [
+            ("Prop_Furniture.Mati_SingleBed", "SingleBed_Dif"),
+            ("Prop_Furniture.Materials.Mati_RedneckCouch", "RedneckCouch_Dif"),
+        ] {
+            let slot = find_slot(mat);
+            let picked = pick_from(&slot.diffuse, &|_| true)
+                .map(|c| c.path.as_str())
+                .unwrap_or_else(|| panic!("{mat} has no diffuse candidate"));
+            assert!(
+                picked.ends_with(want_leaf) && !is_non_diffuse_texture(picked),
+                "{mat} picked unexpected diffuse {picked:?}"
+            );
+            assert_eq!(slot.constant, None, "{mat} must not fall back to constant color");
+            assert_eq!(slot.diffuse_tint, [1.0, 1.0, 1.0], "{mat} tint");
+            let tex = decode_texture_capped(&defs, &scene, &library, picked, Some(64))
+                .expect("decode furniture diffuse");
+            let mip = tex.mips.first().expect("mip 0");
+            let n = (mip.rgba.len() / 4).max(1) as u64;
+            let (mut sr, mut sg, mut sb) = (0u64, 0u64, 0u64);
+            for px in mip.rgba.chunks_exact(4) {
+                sr += u64::from(px[0]);
+                sg += u64::from(px[1]);
+                sb += u64::from(px[2]);
+            }
+            let avg = (sr / n, sg / n, sb / n);
+            eprintln!(
+                "AUDIT {mat}: picked={picked} avg_rgb={avg:?} tint={:?} snow={:?}",
+                slot.diffuse_tint, slot.snow_overlay
+            );
+            assert!(
+                avg.0 < 150,
+                "{mat} decoded diffuse must not be salmon-peach, got avg={avg:?}"
+            );
+        }
+
+        // 2. Claptrap's Place igloo blocks & ice-pack rubble resolve cool glacial blue-ice tints
+        //    (preventing baked indoor firelight/lamp maps from turning them bright salmon-peach/pink).
+        for mat in [
+            "Prop_Igloo.Materials.Master_IglooWalls",
+            "Prop_Igloo.Materials.Master_IglooWallsNoGlow",
+            "Test_Carl.Materials.Mat_Ice_NoEmissive",
+            "Prop_IcePack.Material.Mat_IceFalls",
+        ] {
+            let slot = find_slot(mat);
+            let picked = pick_from(&slot.diffuse, &|_| true).map(|c| c.path.as_str());
+            eprintln!(
+                "AUDIT {mat}: picked={picked:?} tint={:?} snow={:?}",
+                slot.diffuse_tint, slot.snow_overlay
+            );
+            assert!(
+                slot.diffuse_tint[0] < 0.36
+                    && slot.diffuse_tint[0] < slot.diffuse_tint[1]
+                    && slot.diffuse_tint[1] < slot.diffuse_tint[2],
+                "{mat} must have cool glacial ice tint (R < G < B, R < 0.36), got {:?}",
+                slot.diffuse_tint
+            );
+        }
+        assert_eq!(
+            find_slot("Test_Carl.Materials.Mat_Ice_NoEmissive").snow_overlay,
+            [0.0; 4],
+            "Mat_Ice_NoEmissive floor rubble must not receive white snow overlay"
+        );
+
+        // 3. Master_World sw_Colorize=true container variants resolve distinct non-identity tints.
+        let yellow = find_slot("prop_containers.Materials.Mati_HyperionContainerYellow");
+        let red = find_slot("prop_containers.Materials.Mati_HyperionContainerRed");
+        eprintln!(
+            "AUDIT sw_Colorize: Yellow={:?} Red={:?}",
+            yellow.diffuse_tint, red.diffuse_tint
+        );
+        assert_ne!(yellow.diffuse_tint, [1.0, 1.0, 1.0]);
+        assert_ne!(red.diffuse_tint, [1.0, 1.0, 1.0]);
+        assert!(yellow.diffuse_tint[1] > red.diffuse_tint[1] + 0.10);
+
+        // 4. Zero normal-compressed (PF_V8U8 / PF_BC5 / TC_Normalmap*) textures bound as diffuse across Glacial_P.
+        let mut normal_as_diffuse = 0usize;
+        for slot in &plan.slots {
+            if let Some(tp) = pick_from(&slot.diffuse, &|_| true).map(|c| c.path.as_str())
+                && let Some(st) = library.texture(&scene, tp)
+                && let Some(h) = &st.holder
+                && let Ok(walked) = props::read_tagged(
+                    defs.packages().get(h.package),
+                    h.export,
+                    PropertyPrefix::Ordinary.bytes(),
+                    &NoArrayTypes,
+                )
+            {
+                let mut fmt: Option<&str> = None;
+                let mut comp: Option<&str> = None;
+                for e in &walked.entries {
+                    let v = match &e.value {
+                        PropValue::Enum(s) | PropValue::Name(s) => Some(s.as_str()),
+                        _ => None,
+                    };
+                    if e.name.eq_ignore_ascii_case("Format") {
+                        fmt = v;
+                    } else if e.name.eq_ignore_ascii_case("CompressionSettings") {
+                        comp = v;
+                    }
+                }
+                if is_normal_texture_format(fmt, comp) {
+                    normal_as_diffuse += 1;
+                    eprintln!("NORMAL_AS_DIFFUSE: {} -> {tp} ({fmt:?}, {comp:?})", slot.path);
+                }
+            }
+        }
+        eprintln!(
+            "AUDIT Glacial_P summary: slots={} normal_as_diffuse={normal_as_diffuse}",
+            plan.slots.len()
+        );
+        assert_eq!(normal_as_diffuse, 0);
     }
 }
