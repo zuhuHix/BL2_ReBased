@@ -713,6 +713,12 @@ pub enum StoryAnimRole {
     /// Cooked blinded locomotion after Claptrap's eye is stolen (`Anim_Claptrap.Blind_Move_F_var*`;
     /// explicit role not in [`Self::ALL`]; **UNVERIFIED**).
     BlindMove,
+    /// Cooked Knuckle Dragger eye-rip ambush clip (`Anim_Glacial.Anim_Knuckledragger.Titlecard_Knuckledragger`,
+    /// 301 frames / `10.0333 s`; explicit role not in [`Self::ALL`]; **UNVERIFIED**).
+    EyeRip,
+    /// Cooked Claptrap eye-rip victim clip (`Anim_Glacial.Anim_Glacial_Claptrap.Titlecard_Knuckledragger_Claptrap`,
+    /// 281 frames / `9.3667 s`; explicit role not in [`Self::ALL`]; **UNVERIFIED**).
+    EyeRipVictim,
 }
 
 impl StoryAnimRole {
@@ -1527,7 +1533,7 @@ pub fn score_story_anim_for_role(sequence_name: &str, role: StoryAnimRole) -> Op
     }
 
     match role {
-        StoryAnimRole::TitleCard => None,
+        StoryAnimRole::TitleCard | StoryAnimRole::EyeRip | StoryAnimRole::EyeRipVictim => None,
         StoryAnimRole::Typing => {
             if n == "typing_loop" {
                 return Some(100);
@@ -1549,6 +1555,9 @@ pub fn score_story_anim_for_role(sequence_name: &str, role: StoryAnimRole) -> Op
         StoryAnimRole::DoorEnter => {
             if n == "barge_door_enter" {
                 return Some(100);
+            }
+            if n == "anim_claptrap_andopen" || n == "andopen" {
+                return Some(96);
             }
             if n == "barge_door_exit" {
                 return Some(88);
@@ -4232,6 +4241,33 @@ fn title_card_candidate(set: &str, name: &str, hints: &[&str]) -> bool {
     false
 }
 
+/// Matches the cooked Windshear Waste Eye-Rip ambush (`InterpData_11`) clips to their dedicated
+/// [`StoryAnimRole::EyeRip`] (Knuckle Dragger) and [`StoryAnimRole::EyeRipVictim`] (Claptrap)
+/// roles without admitting unrelated sets (`UNVERIFIED` host classification).
+fn eye_rip_candidate(set: &str, name: &str, hints: &[&str]) -> Option<StoryAnimRole> {
+    if !hints.iter().any(|hint| hint.eq_ignore_ascii_case(set)) {
+        return None;
+    }
+    let lower_leaf = path_leaf(set).to_ascii_lowercase();
+    let lower_name = name.to_ascii_lowercase();
+    if lower_name == "titlecard_knuckledragger" && lower_leaf == "anim_knuckledragger" {
+        return Some(StoryAnimRole::EyeRip);
+    }
+    if lower_name == "titlecard_knuckledragger_claptrap" && lower_leaf.ends_with("claptrap") {
+        return Some(StoryAnimRole::EyeRipVictim);
+    }
+    None
+}
+
+/// Matches Knuckle Dragger's cooked Frostbite Crevasse Arena Boss Title Card (`InterpData_1`,
+/// `Anim_Glacial.Anim_Knuckledragger.Shot_1`, 311 frames / `10.3667 s`) without admitting generic
+/// `Shot_1` clips from other AnimSets (`UNVERIFIED` host classification).
+fn arena_boss_shot_candidate(set: &str, name: &str, hints: &[&str]) -> bool {
+    set.eq_ignore_ascii_case("anim_glacial.anim_knuckledragger")
+        && hints.iter().any(|hint| hint.eq_ignore_ascii_case(set))
+        && name.eq_ignore_ascii_case("shot_1")
+}
+
 fn load_clips_for_mesh(
     pkgs: &[&Package],
     mesh: &SkeletalMesh,
@@ -4265,7 +4301,17 @@ fn load_clips_for_mesh(
             continue;
         };
         for (seq_idx, seq) in anim_set.sequences.iter().enumerate() {
-            if title_card_candidate(&key.1, &seq.name, anim_set_hints) {
+            if let Some(eye_role) = eye_rip_candidate(&key.1, &seq.name, anim_set_hints) {
+                per_role.entry(eye_role).or_default().push((100, set_order, seq_idx));
+            }
+            if arena_boss_shot_candidate(&key.1, &seq.name, anim_set_hints) {
+                // Prefer `Shot_1` (`InterpData_1` Arena Boss Card) over `Titlecard_Knuckledragger`
+                // (`InterpData_11` Eye-Rip) for Knuckle Dragger's `TitleCard` role.
+                per_role
+                    .entry(StoryAnimRole::TitleCard)
+                    .or_default()
+                    .push((110, set_order, seq_idx));
+            } else if title_card_candidate(&key.1, &seq.name, anim_set_hints) {
                 per_role.entry(StoryAnimRole::TitleCard).or_default().push((100, set_order, seq_idx));
             } else if let Some(role) = classify_story_anim_role(&seq.name)
                 && let Some(score) = score_story_anim_for_role(&seq.name, role)
@@ -4290,8 +4336,8 @@ fn load_clips_for_mesh(
             };
             let _ = align_root_track_to_bind_convention(mesh, &mut bound);
             // Keep cooked cinematic horizontal root motion on one-shot intro clips (`IntroDig`),
-            // while anchoring interactive clips and `TitleCard` poses cleanly at the actor's
-            // live world anchor so `title_view` never misses an airborne Matinee leap.
+            // while anchoring interactive clips and `TitleCard`/`EyeRip*` poses cleanly at the
+            // actor's live world anchor so cameras never miss an airborne Matinee leap.
             // `TitleCard` clips align their heading to the freeze-pose roar window instead of
             // frame 0 so initial approach turns never misorient the title card.
             let is_title_card = role == StoryAnimRole::TitleCard;
@@ -4326,10 +4372,14 @@ fn load_clips_for_mesh(
             break;
         }
     }
-    // The host's last-resort fallback takes any available clip. A title-only set
+    // The host's last-resort fallback takes any available clip. A title/cutscene-only set
     // must not turn into the actor's idle or attack when gameplay clips are absent.
-    if clips.len() == 1 {
-        clips.remove(&StoryAnimRole::TitleCard);
+    if !clips.is_empty()
+        && clips
+            .keys()
+            .all(|r| matches!(r, StoryAnimRole::TitleCard | StoryAnimRole::EyeRip | StoryAnimRole::EyeRipVictim))
+    {
+        clips.clear();
     }
     clips
 }
@@ -6437,16 +6487,36 @@ mod tests {
         assert_eq!(classify_story_anim_role("Typing_Frustrated"), Some(StoryAnimRole::Typing));
         assert_eq!(classify_story_anim_role("idle_typing_loop"), Some(StoryAnimRole::Work));
         assert_eq!(classify_story_anim_role("Barge_Door_Enter"), Some(StoryAnimRole::DoorEnter));
+        assert_eq!(classify_story_anim_role("Anim_Claptrap_AndOpen"), Some(StoryAnimRole::DoorEnter));
+        assert_eq!(classify_story_anim_role("ChargeDoor"), Some(StoryAnimRole::DoorEnter));
         assert_eq!(classify_story_anim_role("Barge_Door_Exit"), Some(StoryAnimRole::DoorEnter));
         assert_eq!(classify_story_anim_role("idle_Blind"), Some(StoryAnimRole::BlindIdle));
         assert_eq!(classify_story_anim_role("idle_Blind_Panic_var1"), Some(StoryAnimRole::BlindIdle));
         assert_eq!(classify_story_anim_role("Blind_Move_F_var1"), Some(StoryAnimRole::BlindMove));
+        let kd_hints = StoryActorArchetype::BossKnuckleDragger.mesh_search_hints().anim_sets;
+        let ct_hints = StoryActorArchetype::Claptrap.mesh_search_hints().anim_sets;
+        assert_eq!(
+            eye_rip_candidate("anim_glacial.anim_knuckledragger", "Titlecard_Knuckledragger", kd_hints),
+            Some(StoryAnimRole::EyeRip)
+        );
+        assert_eq!(
+            eye_rip_candidate(
+                "anim_glacial.anim_glacial_claptrap",
+                "Titlecard_Knuckledragger_Claptrap",
+                ct_hints
+            ),
+            Some(StoryAnimRole::EyeRipVictim)
+        );
+        assert!(arena_boss_shot_candidate("anim_glacial.anim_knuckledragger", "Shot_1", kd_hints));
+        assert!(!arena_boss_shot_candidate("synthetic.anim_titan", "Shot_1", &["synthetic.anim_titan"]));
         for explicit_role in [
             StoryAnimRole::TitleCard,
             StoryAnimRole::Typing,
             StoryAnimRole::DoorEnter,
             StoryAnimRole::BlindIdle,
             StoryAnimRole::BlindMove,
+            StoryAnimRole::EyeRip,
+            StoryAnimRole::EyeRipVictim,
         ] {
             assert!(
                 !StoryAnimRole::ALL.contains(&explicit_role),
