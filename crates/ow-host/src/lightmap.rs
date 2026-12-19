@@ -29,15 +29,109 @@
 //! per-component scale; every `ShadowMap2D` of Sanctuary carries the dominant directional light's `LightGuid`.
 //! How the game combines them is **UNVERIFIED** (the renderer's decode is a labelled fit: `crate::render`).
 
-use ow_core::{DetSet, OrderedMap};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use ow_core::{DetMap, DetSet, OrderedMap};
 use ow_defs::DefStore;
 use ow_object::prefix::PropertyPrefix;
+use ow_package::PackageId;
 use ow_package::package::Package;
 use ow_package::props::{
     self, ArrayScope, ArrayTyper, ElementType, NoArrayTypes, PropEntry, PropValue,
 };
+use ow_package::store::PackageStore;
 
 use crate::scene::{ExportKey, Holder, Scene};
+
+/// Minimum unique work items before [`SceneLighting`] spawns scoped worker threads
+/// (keeps small synthetic tests zero-overhead sequential; host heuristic, UNVERIFIED).
+pub const PARALLEL_DECODE_THRESHOLD: usize = 4;
+
+/// Maximum scoped worker threads spawned for parallel lightmap/shadowmap reads and texture decoding
+/// (`min(work.len(), available_parallelism.min(MAX_DECODE_WORKERS))`; host heuristic, UNVERIFIED).
+pub const MAX_DECODE_WORKERS: usize = 8;
+
+/// Bounded worker count for `work_len` independent tasks: `1` below `threshold`, else
+/// `min(work_len, available_parallelism.min(MAX_DECODE_WORKERS))`.
+fn worker_count(work_len: usize, threshold: usize) -> usize {
+    if work_len < threshold || work_len <= 1 {
+        return 1;
+    }
+    let cpus = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1);
+    cpus.clamp(1, MAX_DECODE_WORKERS).min(work_len)
+}
+
+/// Maps `f` over `items` with per-worker state `S`, sequentially below `threshold` or across up to
+/// [`MAX_DECODE_WORKERS`] `std::thread::scope` threads with dynamic work-stealing above it,
+/// reassembling results in exact input index order.
+fn parallel_map_with_state<T, S, R, Init, F>(
+    items: &[T],
+    threshold: usize,
+    init_state: Init,
+    f: F,
+) -> Vec<R>
+where
+    T: Sync,
+    R: Send,
+    Init: Fn() -> S + Sync,
+    F: Fn(&mut S, &T) -> R + Sync,
+{
+    let workers = worker_count(items.len(), threshold);
+    if workers <= 1 {
+        let mut state = init_state();
+        return items.iter().map(|item| f(&mut state, item)).collect();
+    }
+    let next = AtomicUsize::new(0);
+    let init_ref = &init_state;
+    let f_ref = &f;
+    let next_ref = &next;
+    let per_worker: Vec<Vec<(usize, R)>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(move || {
+                    let mut state = init_ref();
+                    let mut local = Vec::new();
+                    loop {
+                        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if idx >= items.len() {
+                            break;
+                        }
+                        local.push((idx, f_ref(&mut state, &items[idx])));
+                    }
+                    local
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+            .collect()
+    });
+    let mut slots: Vec<Option<R>> = (0..items.len()).map(|_| None).collect();
+    for batch in per_worker {
+        for (idx, value) in batch {
+            slots[idx] = Some(value);
+        }
+    }
+    slots
+        .into_iter()
+        .map(|slot| slot.expect("every parallel lightmap work item was processed"))
+        .collect()
+}
+
+/// Stateless variant of [`parallel_map_with_state`], returning results in exact input order.
+fn parallel_map_with_threshold<T, R, F>(items: &[T], threshold: usize, f: F) -> Vec<R>
+where
+    T: Sync,
+    R: Send,
+    F: Fn(&T) -> R + Sync,
+{
+    parallel_map_with_state(items, threshold, || (), |_, item| f(item))
+}
 
 /// Zero-allocation [`ArrayTyper`] that decodes top-level `StaticMeshComponent.IrrelevantLights` (`array<Guid>`).
 struct IrrelevantLightsTyper;
@@ -380,6 +474,24 @@ pub struct SceneLighting {
 /// How many refusal reasons [`SceneLighting::errors`] keeps.
 const KEPT_ERRORS: usize = 20;
 
+/// Per-worker cache for lighting texture export class & canonical key validation.
+struct CachedTexMeta {
+    class: Result<String, String>,
+    key: Option<Result<String, String>>,
+}
+
+/// Pure read-only result of parsing one placed `StaticMeshComponent`'s lightmap and shadowmap data.
+struct PlacementReadOutcome {
+    shadow_vertex_buffers: usize,
+    override_colors: usize,
+    other_shadow_maps: usize,
+    second_sun_shadow_maps: usize,
+    /// Texture references discovered in exact visit order before completion or refusal:
+    /// `(canonical_key, class_name, holder)`.
+    discovered_textures: Vec<(String, String, Holder)>,
+    result: Result<(ComponentLight, bool), String>,
+}
+
 impl SceneLighting {
     /// Returns `true` when placement `key` lists the dominant directional light in `IrrelevantLights`
     /// (with no overriding sun shadow map), so direct dominant sun/moon light is fully occluded.
@@ -390,11 +502,39 @@ impl SceneLighting {
     /// Reads every placement's component of `scene` (loaded through `defs`); `sun_guid` is the dominant directional
     /// light's `LightGuid` ([`crate::lighting::Sun::light_guid`]), which picks the shadow map.
     pub fn read(defs: &DefStore, scene: &Scene, sun_guid: Option<[i32; 4]>) -> SceneLighting {
+        Self::read_from_packages(defs.packages(), scene, sun_guid)
+    }
+
+    /// PackageStore-backed variant of [`SceneLighting::read`] for pipelines sharing already-open packages.
+    ///
+    /// Parses mesh `LightMapCoordinateIndex` tags and placement component lightmap/shadowmap tails concurrently
+    /// across up to [`MAX_DECODE_WORKERS`] scoped threads when work reaches [`PARALLEL_DECODE_THRESHOLD`], then
+    /// reassembles all maps, censuses, deduplicated texture entries, and refusal reasons in exact deterministic order.
+    pub fn read_from_packages(
+        packages: &PackageStore,
+        scene: &Scene,
+        sun_guid: Option<[i32; 4]>,
+    ) -> SceneLighting {
+        Self::read_with_threshold(packages, scene, sun_guid, PARALLEL_DECODE_THRESHOLD)
+    }
+
+    /// Internal [`SceneLighting::read`] implementation parameterized by parallel work-item threshold so tests can
+    /// verify exact bit-identity between strictly sequential (`usize::MAX`) and parallel execution.
+    pub(crate) fn read_with_threshold(
+        packages: &PackageStore,
+        scene: &Scene,
+        sun_guid: Option<[i32; 4]>,
+        threshold: usize,
+    ) -> SceneLighting {
         let mut out = SceneLighting::default();
-        for (path, mesh) in scene.meshes.iter() {
-            let Some(holder) = &mesh.holder else { continue };
-            let pkg = defs.packages().get(holder.package);
-            let index = props::read_tagged(
+        let mesh_jobs: Vec<(&str, &Holder)> = scene
+            .meshes
+            .iter()
+            .filter_map(|(path, mesh)| mesh.holder.as_ref().map(|holder| (path.as_str(), holder)))
+            .collect();
+        let mesh_results = parallel_map_with_threshold(&mesh_jobs, threshold, |&(_, holder)| {
+            let pkg = packages.get(holder.package);
+            props::read_tagged(
                 pkg,
                 holder.export,
                 PropertyPrefix::Ordinary.bytes(),
@@ -404,10 +544,12 @@ impl SceneLighting {
             .and_then(|t| match int_of(&t.entries, "LightMapCoordinateIndex") {
                 None => Ok(0),
                 Some(i) => usize::try_from(i).map_err(|_| format!("LightMapCoordinateIndex {i}")),
-            });
+            })
+        });
+        for ((path, _), index) in mesh_jobs.into_iter().zip(mesh_results) {
             match index {
                 Ok(index) => {
-                    out.uv_sets.insert(path.clone(), index);
+                    out.uv_sets.insert(path.to_string(), index);
                 }
                 Err(e) => {
                     out.census.uv_set_unread += 1;
@@ -418,6 +560,8 @@ impl SceneLighting {
                 }
             }
         }
+
+        let mut placement_jobs: Vec<(ExportKey, &str, PackageId)> = Vec::new();
         for (key, _) in scene.placements.iter() {
             out.census.placements += 1;
             if key.export <= 0 {
@@ -430,7 +574,30 @@ impl SceneLighting {
             else {
                 continue;
             };
-            match out.component(defs, level.package, key.export, sun_guid) {
+            placement_jobs.push((*key, level.name.as_str(), level.package));
+        }
+
+        let placement_outcomes = parallel_map_with_state(
+            &placement_jobs,
+            threshold,
+            BTreeMap::<(PackageId, i32), CachedTexMeta>::new,
+            |tex_cache, &(key, _level_name, package)| {
+                read_component_readonly(packages, package, key.export, sun_guid, tex_cache)
+            },
+        );
+
+        let mut seen_textures: DetSet<String> = DetSet::new();
+        for ((key, level_name, _), outcome) in placement_jobs.into_iter().zip(placement_outcomes) {
+            out.census.shadow_vertex_buffers += outcome.shadow_vertex_buffers;
+            out.census.override_colors += outcome.override_colors;
+            out.census.other_shadow_maps += outcome.other_shadow_maps;
+            out.census.second_sun_shadow_maps += outcome.second_sun_shadow_maps;
+            for (tex_key, found_class, holder) in outcome.discovered_textures {
+                if seen_textures.insert(tex_key.clone()) {
+                    out.textures.insert(tex_key, (found_class, holder));
+                }
+            }
+            match outcome.result {
                 Ok((light, sun_occluded)) => {
                     out.census.parsed += 1;
                     match &light.light_map {
@@ -441,15 +608,15 @@ impl SceneLighting {
                     out.census.shadowed += usize::from(light.shadow.is_some());
                     if sun_occluded {
                         out.census.sun_occluded += 1;
-                        out.sun_occluded.insert(*key);
+                        out.sun_occluded.insert(key);
                     }
-                    out.components.insert(*key, light);
+                    out.components.insert(key, light);
                 }
                 Err(e) => {
                     out.census.refused += 1;
                     if out.errors.len() < KEPT_ERRORS {
                         out.errors
-                            .push(format!("{}:{}: {e}", level.name, key.export));
+                            .push(format!("{level_name}:{}: {e}", key.export));
                     }
                 }
             }
@@ -457,175 +624,14 @@ impl SceneLighting {
         out
     }
 
-    /// LOD 0 of component `export` of `package`, plus whether `IrrelevantLights` occludes the dominant sun.
-    fn component(
-        &mut self,
-        defs: &DefStore,
-        package: ow_package::PackageId,
-        export: i32,
-        sun_guid: Option<[i32; 4]>,
-    ) -> Result<(ComponentLight, bool), String> {
-        let pkg = defs.packages().get(package);
-        let object = pkg.object(export).map_err(|e| e.to_string())?;
-        let offset = usize::try_from(object.offset).map_err(|_| "a negative export offset")?;
-        let size = usize::try_from(object.size).map_err(|_| "a negative export size")?;
-        let tagged = props::read_tagged(
-            pkg,
-            export,
-            PropertyPrefix::Component.bytes(),
-            &IrrelevantLightsTyper,
-        )
-        .map_err(|e| e.to_string())?;
-        let irrelevant_sun = sun_guid.is_some_and(|g| {
-            irrelevant_lights_of(&tagged.entries).contains(&g)
-        });
-        let end = offset
-            .checked_add(size)
-            .ok_or("the export's end overflows")?;
-        let tail_at = offset
-            .checked_add(tagged.end)
-            .ok_or("the tail's position overflows")?;
-        let tail = pkg
-            .data
-            .get(tail_at..end)
-            .ok_or("the tail is past the data")?;
-        let lods = parse_lods(tail, tail_at)?;
-        let Some(lod) = lods.first() else {
-            return Ok((ComponentLight::default(), irrelevant_sun));
-        };
-        self.census.shadow_vertex_buffers += lod.shadow_vertex_buffers.len();
-        self.census.override_colors += usize::from(lod.override_colors.is_some());
-        let light_map = match &lod.light_map {
-            RawLightMap::None => None,
-            RawLightMap::Vertex {
-                owner,
-                samples,
-                scales,
-                ..
-            } => {
-                if *owner != export {
-                    return Err(format!(
-                        "a per-vertex light map owned by {owner}, not by the component"
-                    ));
-                }
-                Some(LightMap::Vertex {
-                    samples: samples.clone(),
-                    scales: *scales,
-                })
-            }
-            RawLightMap::Texture {
-                textures,
-                scales,
-                uv_scale,
-                uv_bias,
-                ..
-            } => {
-                let mut keys: [Option<String>; COEFFICIENTS] = Default::default();
-                for (k, &t) in keys.iter_mut().zip(textures) {
-                    if t != 0 {
-                        *k = Some(self.texture(pkg, package, t, "LightMapTexture2D")?);
-                    }
-                }
-                Some(LightMap::Texture {
-                    textures: keys,
-                    scales: *scales,
-                    uv_scale: *uv_scale,
-                    uv_bias: *uv_bias,
-                })
-            }
-        };
-        let mut shadow = None;
-        for &r in &lod.shadow_maps {
-            let class = class_of(pkg, r)?;
-            if class != "ShadowMap2D" {
-                return Err(format!("a shadow map reference to a {class}"));
-            }
-            let entries =
-                props::read_tagged(pkg, r, PropertyPrefix::Ordinary.bytes(), &NoArrayTypes)
-                    .map_err(|e| e.to_string())?
-                    .entries;
-            if sun_guid.is_none() || guid_of(&entries, "LightGuid") != sun_guid {
-                self.census.other_shadow_maps += 1;
-                continue;
-            }
-            if shadow.is_some() {
-                self.census.second_sun_shadow_maps += 1;
-                continue;
-            }
-            let texture = match entries
-                .iter()
-                .find(|e| e.name == "Texture")
-                .map(|e| &e.value)
-            {
-                Some(PropValue::Object(t)) if *t > 0 => {
-                    self.texture(pkg, package, *t, "ShadowMapTexture2D")?
-                }
-                _ => return Err("a shadow map with no texture".into()),
-            };
-            shadow = Some(ShadowMap {
-                texture,
-                uv_scale: vector2_of(&entries, "CoordinateScale").ok_or("no CoordinateScale")?,
-                uv_bias: vector2_of(&entries, "CoordinateBias").ok_or("no CoordinateBias")?,
-                shadow_factor: entries
-                    .iter()
-                    .find_map(|e| match (e.name.as_str(), &e.value) {
-                        ("bIsShadowFactorTexture", PropValue::Bool(b)) => Some(*b),
-                        _ => None,
-                    })
-                    .unwrap_or(true),
-            });
+    /// Collects all unique lighting texture decode work items deterministically in a [`BTreeMap`] keyed by
+    /// canonical lighting texture key (`lightmap:<file>.<path>`).
+    pub fn unique_texture_work(&self) -> BTreeMap<String, Holder> {
+        let mut work = BTreeMap::new();
+        for (key, (_, holder)) in self.textures.iter() {
+            work.entry(key.clone()).or_insert_with(|| holder.clone());
         }
-        let mut sun_shadow_1d = false;
-        if irrelevant_sun && shadow.is_none() && let Some(g) = sun_guid {
-            for &r in &lod.shadow_vertex_buffers {
-                if class_of(pkg, r).is_ok_and(|c| c == "ShadowMap1D")
-                    && let Ok(sm1d) =
-                        props::read_tagged(pkg, r, PropertyPrefix::Ordinary.bytes(), &NoArrayTypes)
-                    && guid_of(&sm1d.entries, "LightGuid") == Some(g)
-                {
-                    sun_shadow_1d = true;
-                    break;
-                }
-            }
-        }
-        let sun_occluded = irrelevant_sun && shadow.is_none() && !sun_shadow_1d;
-        let override_colors = lod.override_colors.clone();
-        Ok((
-            ComponentLight {
-                light_map,
-                shadow,
-                override_colors,
-            },
-            sun_occluded,
-        ))
-    }
-
-    /// The key of export `index` of `pkg`, which must be of class `class`; recorded with its holder.
-    fn texture(
-        &mut self,
-        pkg: &Package,
-        package: ow_package::PackageId,
-        index: i32,
-        class: &str,
-    ) -> Result<String, String> {
-        let found = class_of(pkg, index)?;
-        if found != class {
-            return Err(format!("a {class} reference to a {found}"));
-        }
-        let key = format!(
-            "{KEY_PREFIX}{}.{}",
-            pkg.name,
-            pkg.path_of(index).map_err(|e| e.to_string())?
-        );
-        if !self.textures.contains_key(key.as_str()) {
-            let holder = Holder {
-                package,
-                file: pkg.name.clone(),
-                export: index,
-            };
-            self.textures.insert(key.clone(), (found, holder));
-        }
-        Ok(key)
+        work
     }
 
     /// Decodes lighting texture `key` through `ow_assets::texture::read_lighting_texture`.
@@ -635,19 +641,443 @@ impl SceneLighting {
         scene: &Scene,
         key: &str,
     ) -> Result<ow_assets::texture::TextureAsset, String> {
+        self.decode_from_packages(defs.packages(), &scene.assets.tfc_root, key)
+    }
+
+    /// PackageStore-backed variant of [`SceneLighting::decode`].
+    pub fn decode_from_packages(
+        &self,
+        packages: &PackageStore,
+        tfc_root: &Path,
+        key: &str,
+    ) -> Result<ow_assets::texture::TextureAsset, String> {
         let (_, holder) = self
             .textures
             .get(key)
             .ok_or_else(|| format!("{key} is not a lighting texture of the scene"))?;
         ow_assets::texture::read_lighting_texture(
-            defs.packages().get(holder.package),
+            packages.get(holder.package),
             holder.export,
             PropertyPrefix::Ordinary.bytes(),
             &NoArrayTypes,
-            &scene.assets.tfc_root,
+            tfc_root,
         )
         .map_err(|e| e.to_string())
     }
+
+    /// Decodes lighting texture `key` for GPU upload through `ow_assets::texture::read_lighting_texture_for_gpu`
+    /// (preserving raw validated BC1/BC3 blocks for `PF_DXT1` / `PF_DXT5`).
+    pub fn decode_for_gpu(
+        &self,
+        defs: &DefStore,
+        scene: &Scene,
+        key: &str,
+    ) -> Result<ow_assets::texture::GpuTexture, String> {
+        self.decode_for_gpu_from_packages(defs.packages(), &scene.assets.tfc_root, key)
+    }
+
+    /// PackageStore-backed variant of [`SceneLighting::decode_for_gpu`].
+    pub fn decode_for_gpu_from_packages(
+        &self,
+        packages: &PackageStore,
+        tfc_root: &Path,
+        key: &str,
+    ) -> Result<ow_assets::texture::GpuTexture, String> {
+        let (_, holder) = self
+            .textures
+            .get(key)
+            .ok_or_else(|| format!("{key} is not a lighting texture of the scene"))?;
+        ow_assets::texture::read_lighting_texture_for_gpu(
+            packages.get(holder.package),
+            holder.export,
+            PropertyPrefix::Ordinary.bytes(),
+            &NoArrayTypes,
+            tfc_root,
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    /// Decodes every unique lighting texture in [`SceneLighting::textures`] in parallel across up to
+    /// [`MAX_DECODE_WORKERS`] scoped threads (gated by [`PARALLEL_DECODE_THRESHOLD`]), reassembling results in
+    /// deterministic [`BTreeMap`] key order.
+    pub fn decode_all(
+        &self,
+        defs: &DefStore,
+        scene: &Scene,
+    ) -> DetMap<String, Result<ow_assets::texture::TextureAsset, String>> {
+        self.decode_all_from_packages(defs.packages(), &scene.assets.tfc_root)
+    }
+
+    /// PackageStore-backed variant of [`SceneLighting::decode_all`].
+    pub fn decode_all_from_packages(
+        &self,
+        packages: &PackageStore,
+        tfc_root: &Path,
+    ) -> DetMap<String, Result<ow_assets::texture::TextureAsset, String>> {
+        self.decode_keys(packages, tfc_root, self.textures.keys().map(String::as_str))
+    }
+
+    /// Decodes every unique lighting texture in [`SceneLighting::textures`] for GPU upload in parallel across up to
+    /// [`MAX_DECODE_WORKERS`] scoped threads (gated by [`PARALLEL_DECODE_THRESHOLD`]), reassembling results in
+    /// deterministic [`BTreeMap`] key order.
+    pub fn decode_all_for_gpu(
+        &self,
+        defs: &DefStore,
+        scene: &Scene,
+    ) -> DetMap<String, Result<ow_assets::texture::GpuTexture, String>> {
+        self.decode_all_for_gpu_from_packages(defs.packages(), &scene.assets.tfc_root)
+    }
+
+    /// PackageStore-backed variant of [`SceneLighting::decode_all_for_gpu`].
+    pub fn decode_all_for_gpu_from_packages(
+        &self,
+        packages: &PackageStore,
+        tfc_root: &Path,
+    ) -> DetMap<String, Result<ow_assets::texture::GpuTexture, String>> {
+        self.decode_keys_for_gpu(packages, tfc_root, self.textures.keys().map(String::as_str))
+    }
+
+    /// Deduplicates `keys` via a canonical [`BTreeMap`] so shared texture references are decoded once, decodes all
+    /// unique lighting textures in parallel via `std::thread::scope` (gated by [`PARALLEL_DECODE_THRESHOLD`]), and
+    /// reassembles results in exact deterministic [`BTreeMap`] order.
+    pub fn decode_keys<'a, I>(
+        &self,
+        packages: &PackageStore,
+        tfc_root: &Path,
+        keys: I,
+    ) -> DetMap<String, Result<ow_assets::texture::TextureAsset, String>>
+    where
+        I: IntoIterator<Item = &'a str>,
+    {
+        self.decode_keys_with(packages, keys, PARALLEL_DECODE_THRESHOLD, |_key, holder| {
+            ow_assets::texture::read_lighting_texture(
+                packages.get(holder.package),
+                holder.export,
+                PropertyPrefix::Ordinary.bytes(),
+                &NoArrayTypes,
+                tfc_root,
+            )
+            .map_err(|e| e.to_string())
+        })
+    }
+
+    /// GPU-native variant of [`SceneLighting::decode_keys`] using `read_lighting_texture_for_gpu`.
+    pub fn decode_keys_for_gpu<'a, I>(
+        &self,
+        packages: &PackageStore,
+        tfc_root: &Path,
+        keys: I,
+    ) -> DetMap<String, Result<ow_assets::texture::GpuTexture, String>>
+    where
+        I: IntoIterator<Item = &'a str>,
+    {
+        self.decode_keys_with(packages, keys, PARALLEL_DECODE_THRESHOLD, |_key, holder| {
+            ow_assets::texture::read_lighting_texture_for_gpu(
+                packages.get(holder.package),
+                holder.export,
+                PropertyPrefix::Ordinary.bytes(),
+                &NoArrayTypes,
+                tfc_root,
+            )
+            .map_err(|e| e.to_string())
+        })
+    }
+
+    /// Deduplicates requested texture keys in a [`BTreeMap`], executes `decode_one` once per unique known key
+    /// (sequentially below `threshold`, or in parallel via `std::thread::scope` with LPT scheduling above it), and
+    /// returns results in deterministic [`BTreeMap`] key order.
+    pub(crate) fn decode_keys_with<'a, I, V, F>(
+        &self,
+        packages: &PackageStore,
+        keys: I,
+        threshold: usize,
+        decode_one: F,
+    ) -> DetMap<String, Result<V, String>>
+    where
+        I: IntoIterator<Item = &'a str>,
+        V: Send,
+        F: Fn(&str, &Holder) -> Result<V, String> + Sync,
+    {
+        let mut unique: BTreeMap<String, Option<Holder>> = BTreeMap::new();
+        for key in keys {
+            if unique.contains_key(key) {
+                continue;
+            }
+            let holder = self.textures.get(key).map(|(_, h)| h.clone());
+            unique.insert(key.to_string(), holder);
+        }
+
+        let mut out: DetMap<String, Result<V, String>> = DetMap::new();
+        let mut work: Vec<(String, Holder)> = Vec::new();
+        for (key, holder) in unique {
+            match holder {
+                Some(h) => work.push((key, h)),
+                None => {
+                    out.insert(
+                        key.clone(),
+                        Err(format!("{key} is not a lighting texture of the scene")),
+                    );
+                }
+            }
+        }
+
+        if work.is_empty() {
+            return out;
+        }
+
+        let mut order: Vec<usize> = (0..work.len()).collect();
+        if worker_count(work.len(), threshold) > 1 {
+            // Schedule largest texture exports first (LPT, tie-broken by canonical key order) to reduce tail latency
+            // without changing deterministic output ordering.
+            order.sort_by(|&a, &b| {
+                let size_a = packages
+                    .get(work[a].1.package)
+                    .object(work[a].1.export)
+                    .map_or(0, |e| e.size);
+                let size_b = packages
+                    .get(work[b].1.package)
+                    .object(work[b].1.export)
+                    .map_or(0, |e| e.size);
+                size_b.cmp(&size_a).then_with(|| a.cmp(&b))
+            });
+        }
+
+        let decoded = parallel_map_with_threshold(&order, threshold, |&orig_idx| {
+            let (key, holder) = &work[orig_idx];
+            (orig_idx, decode_one(key, holder))
+        });
+
+        let mut slots: Vec<Option<Result<V, String>>> = (0..work.len()).map(|_| None).collect();
+        for (orig_idx, result) in decoded {
+            slots[orig_idx] = Some(result);
+        }
+        for ((key, _), result) in work.into_iter().zip(slots) {
+            out.insert(key, result.expect("every unique lighting texture was decoded"));
+        }
+        out
+    }
+}
+
+/// Validates lighting texture reference `index` of `pkg` against `expected_class`, caching `(package, index)`
+/// lookups per worker and recording `(key, class, holder)` in visit order.
+fn resolve_texture_ref(
+    pkg: &Package,
+    package: PackageId,
+    index: i32,
+    expected_class: &str,
+    tex_cache: &mut BTreeMap<(PackageId, i32), CachedTexMeta>,
+    discovered: &mut Vec<(String, String, Holder)>,
+) -> Result<String, String> {
+    let entry = tex_cache
+        .entry((package, index))
+        .or_insert_with(|| CachedTexMeta {
+            class: class_of(pkg, index),
+            key: None,
+        });
+    let found = entry.class.as_ref().map_err(Clone::clone)?.clone();
+    if found != expected_class {
+        return Err(format!("a {expected_class} reference to a {found}"));
+    }
+    let key = entry
+        .key
+        .get_or_insert_with(|| {
+            pkg.path_of(index)
+                .map(|path| format!("{KEY_PREFIX}{}.{path}", pkg.name))
+                .map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map_err(Clone::clone)?
+        .clone();
+    discovered.push((
+        key.clone(),
+        found,
+        Holder {
+            package,
+            file: pkg.name.clone(),
+            export: index,
+        },
+    ));
+    Ok(key)
+}
+
+/// Pure read-only parse of LOD 0 of component `export` of `package`, plus whether `IrrelevantLights` occludes the
+/// dominant sun.
+fn read_component_readonly(
+    packages: &PackageStore,
+    package: PackageId,
+    export: i32,
+    sun_guid: Option<[i32; 4]>,
+    tex_cache: &mut BTreeMap<(PackageId, i32), CachedTexMeta>,
+) -> PlacementReadOutcome {
+    let mut outcome = PlacementReadOutcome {
+        shadow_vertex_buffers: 0,
+        override_colors: 0,
+        other_shadow_maps: 0,
+        second_sun_shadow_maps: 0,
+        discovered_textures: Vec::new(),
+        result: Ok((ComponentLight::default(), false)),
+    };
+    outcome.result = read_component_body(
+        packages,
+        package,
+        export,
+        sun_guid,
+        tex_cache,
+        &mut outcome,
+    );
+    outcome
+}
+
+fn read_component_body(
+    packages: &PackageStore,
+    package: PackageId,
+    export: i32,
+    sun_guid: Option<[i32; 4]>,
+    tex_cache: &mut BTreeMap<(PackageId, i32), CachedTexMeta>,
+    outcome: &mut PlacementReadOutcome,
+) -> Result<(ComponentLight, bool), String> {
+    let pkg = packages.get(package);
+    let object = pkg.object(export).map_err(|e| e.to_string())?;
+    let offset = usize::try_from(object.offset).map_err(|_| "a negative export offset")?;
+    let size = usize::try_from(object.size).map_err(|_| "a negative export size")?;
+    let tagged = props::read_tagged(
+        pkg,
+        export,
+        PropertyPrefix::Component.bytes(),
+        &IrrelevantLightsTyper,
+    )
+    .map_err(|e| e.to_string())?;
+    let irrelevant_sun = sun_guid.is_some_and(|g| irrelevant_lights_of(&tagged.entries).contains(&g));
+    let end = offset
+        .checked_add(size)
+        .ok_or("the export's end overflows")?;
+    let tail_at = offset
+        .checked_add(tagged.end)
+        .ok_or("the tail's position overflows")?;
+    let tail = pkg
+        .data
+        .get(tail_at..end)
+        .ok_or("the tail is past the data")?;
+    let lods = parse_lods(tail, tail_at)?;
+    let Some(lod) = lods.first() else {
+        return Ok((ComponentLight::default(), irrelevant_sun));
+    };
+    outcome.shadow_vertex_buffers += lod.shadow_vertex_buffers.len();
+    outcome.override_colors += usize::from(lod.override_colors.is_some());
+    let light_map = match &lod.light_map {
+        RawLightMap::None => None,
+        RawLightMap::Vertex {
+            owner,
+            samples,
+            scales,
+            ..
+        } => {
+            if *owner != export {
+                return Err(format!(
+                    "a per-vertex light map owned by {owner}, not by the component"
+                ));
+            }
+            Some(LightMap::Vertex {
+                samples: samples.clone(),
+                scales: *scales,
+            })
+        }
+        RawLightMap::Texture {
+            textures,
+            scales,
+            uv_scale,
+            uv_bias,
+            ..
+        } => {
+            let mut keys: [Option<String>; COEFFICIENTS] = Default::default();
+            for (k, &t) in keys.iter_mut().zip(textures) {
+                if t != 0 {
+                    *k = Some(resolve_texture_ref(
+                        pkg,
+                        package,
+                        t,
+                        "LightMapTexture2D",
+                        tex_cache,
+                        &mut outcome.discovered_textures,
+                    )?);
+                }
+            }
+            Some(LightMap::Texture {
+                textures: keys,
+                scales: *scales,
+                uv_scale: *uv_scale,
+                uv_bias: *uv_bias,
+            })
+        }
+    };
+    let mut shadow = None;
+    for &r in &lod.shadow_maps {
+        let class = class_of(pkg, r)?;
+        if class != "ShadowMap2D" {
+            return Err(format!("a shadow map reference to a {class}"));
+        }
+        let entries = props::read_tagged(pkg, r, PropertyPrefix::Ordinary.bytes(), &NoArrayTypes)
+            .map_err(|e| e.to_string())?
+            .entries;
+        if sun_guid.is_none() || guid_of(&entries, "LightGuid") != sun_guid {
+            outcome.other_shadow_maps += 1;
+            continue;
+        }
+        if shadow.is_some() {
+            outcome.second_sun_shadow_maps += 1;
+            continue;
+        }
+        let texture = match entries
+            .iter()
+            .find(|e| e.name == "Texture")
+            .map(|e| &e.value)
+        {
+            Some(PropValue::Object(t)) if *t > 0 => resolve_texture_ref(
+                pkg,
+                package,
+                *t,
+                "ShadowMapTexture2D",
+                tex_cache,
+                &mut outcome.discovered_textures,
+            )?,
+            _ => return Err("a shadow map with no texture".into()),
+        };
+        shadow = Some(ShadowMap {
+            texture,
+            uv_scale: vector2_of(&entries, "CoordinateScale").ok_or("no CoordinateScale")?,
+            uv_bias: vector2_of(&entries, "CoordinateBias").ok_or("no CoordinateBias")?,
+            shadow_factor: entries
+                .iter()
+                .find_map(|e| match (e.name.as_str(), &e.value) {
+                    ("bIsShadowFactorTexture", PropValue::Bool(b)) => Some(*b),
+                    _ => None,
+                })
+                .unwrap_or(true),
+        });
+    }
+    let mut sun_shadow_1d = false;
+    if irrelevant_sun && shadow.is_none() && let Some(g) = sun_guid {
+        for &r in &lod.shadow_vertex_buffers {
+            if class_of(pkg, r).is_ok_and(|c| c == "ShadowMap1D")
+                && let Ok(sm1d) =
+                    props::read_tagged(pkg, r, PropertyPrefix::Ordinary.bytes(), &NoArrayTypes)
+                && guid_of(&sm1d.entries, "LightGuid") == Some(g)
+            {
+                sun_shadow_1d = true;
+                break;
+            }
+        }
+    }
+    let sun_occluded = irrelevant_sun && shadow.is_none() && !sun_shadow_1d;
+    let override_colors = lod.override_colors.clone();
+    Ok((
+        ComponentLight {
+            light_map,
+            shadow,
+            override_colors,
+        },
+        sun_occluded,
+    ))
 }
 
 /// The class name of export `index` (an export of a class the file imports or exports).
