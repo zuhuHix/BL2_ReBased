@@ -2260,8 +2260,15 @@ fn expand_reload_tooltip_string(raw: &str, key_hint: Option<&str>, fallback: &st
         }
     }
     if let Some(hint) = key_hint {
-        if out.contains("%s") {
+        let bare = hint.trim_start_matches('[').trim_end_matches(']');
+        if out.contains("[%s]") {
+            out = out.replace("[%s]", &format!("[{bare}]"));
+            replaced_token = true;
+        } else if out.contains("%s") {
             out = out.replace("%s", hint);
+            replaced_token = true;
+        } else if out.contains("[%1]") {
+            out = out.replace("[%1]", &format!("[{bare}]"));
             replaced_token = true;
         } else if out.contains("%1") {
             out = out.replace("%1", hint);

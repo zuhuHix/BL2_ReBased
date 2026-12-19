@@ -2755,6 +2755,14 @@ pub(super) fn draw_world(
     let story_actors_ref: &crate::story_actors::StoryActorLayer = story_actors;
     let loot_containers_ref: &crate::loot_meshes::LootContainerMeshLayer = loot_container_meshes;
     let mut vm_err: Option<String> = None;
+    // `hdr_target` is allocated at the post-process scaled resolution (e.g. `0.75x` on integrated GPUs
+    // or `OW_RENDER_SCALE < 1.0`), so `encode_viewmodel_pass` MUST draw arms/weapons and allocate
+    // their shared `Depth32Float` attachment at `vm_size`, not the unscaled swapchain `size`.
+    let vm_size = crate::postprocess::scaled_size(
+        size.0,
+        size.1,
+        renderer.post_process().render_scale(),
+    );
     let encode_vm = |enc: &mut wgpu::CommandEncoder, hdr_target: &wgpu::TextureView| {
         // Forward `arms.depth_texture_view()` into L8-1's post-process viewmodel-depth ink pass so
         // world ink/SSAO never bleed onto the viewmodel and foreground edges render cleanly.
@@ -2763,7 +2771,7 @@ pub(super) fn draw_world(
             queue,
             enc,
             hdr_target,
-            size,
+            vm_size,
             view,
             lighting,
             feel_offset,
@@ -5623,6 +5631,16 @@ mod tests {
         assert_eq!(dir_view.rotation, Rotator::new(100, 16384, 0));
         assert_eq!(drawer.title_card_fov_deg, Some(45.0));
         drawer.set_matinee_director_camera(None);
+    }
+
+    #[test]
+    fn viewmodel_scaled_size_matches_hdr_target_under_integrated_gpu_render_scale() {
+        // Integrated GPUs (`render_scale = 0.75`) allocate `hdr_target` at `960x540` for a
+        // `1280x720` swapchain; `draw_world` must pass the same scaled dimensions into
+        // `encode_viewmodel_pass` so `SkinnedMesh`'s `Depth32Float` matches `hdr_target`.
+        assert_eq!(crate::postprocess::scaled_size(1280, 720, 1.0), (1280, 720));
+        assert_eq!(crate::postprocess::scaled_size(1280, 720, 0.75), (960, 540));
+        assert_eq!(crate::postprocess::scaled_size(1920, 1080, 0.75), (1440, 810));
     }
 }
 
