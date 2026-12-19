@@ -22,6 +22,7 @@
 //! - Weapon bone attachment (`R_Weapon_Bone` / `Weapon` / `R_Hand`) with `+90°` yaw alignment (mapping BL2's `-Y`
 //!   barrel axis onto `+X` forward) and `Muzzle` socket world-space lookup via `anim::gpu::socket_world_affine`.
 
+use std::cell::Cell;
 use std::path::Path;
 
 use ow_assets::anim_seq::{load_anim_set, load_siren_hands_anim_sets};
@@ -33,7 +34,7 @@ use ow_assets::gestalt_mesh::{
 use ow_assets::skeletal::{BoneTransform, SkeletalMesh};
 use ow_assets::skeletal_lods::{NativeSkeletalMesh, lod0_to_skeletal_mesh};
 use ow_assets::texture::{GpuTexture, TextureAsset, read_texture, read_texture_for_gpu};
-use ow_core::num::{acos_f64, cos_f64, exp_f64, pow_f32, sin_f64, sqrt_f64, trunc_i32_f64};
+use ow_core::num::{acos_f64, atan2_f64, cos_f64, exp_f64, pow_f32, sin_f64, sqrt_f64, trunc_i32_f64};
 use ow_core::units::Rotator;
 use ow_core::{DetMap, ObjectPath};
 use ow_defs::DefStore;
@@ -70,7 +71,10 @@ use crate::material::{
 use crate::render::Lighting;
 use crate::scene::Scene;
 use crate::sim::ViewPose;
-use crate::weapon::{WeaponOpticKind, infer_weapon_optic_kind};
+use crate::weapon::{
+    ADS_FOV_LERP_PCT, ADS_IN_DURATION_S, AdsState, WeaponOpticKind, infer_weapon_optic_kind,
+    zoom_fov_for_sight_and_manufacturer,
+};
 
 /// Package holding Maya's native first-person arms mesh (`Char_Siren.Hands_Siren`) and textures.
 pub const SIREN_STREAMING_PACKAGE: &str = "GD_Siren_Streaming_SF.upk";
@@ -243,9 +247,9 @@ impl ViewModelSway {
 
         let yaw = (self.yaw_lead_rad * rot_scale).clamp(-0.18, 0.18);
         let pitch = (self.pitch_lead_rad * rot_scale).clamp(-0.15, 0.15);
-        // Reduce procedural roll sway amplitude by ~65% (0.45 -> 0.16, clamp 0.12 -> 0.04) so turning while
-        // running stays level without crooked cant (UNVERIFIED host calibration).
-        let roll = (self.yaw_lead_rad * 0.16 * rot_scale).clamp(-0.04, 0.04);
+        // Keep horizontal look-sway nearly level during walking/running (max ±0.015 rad ≈ ±0.86°) so turning
+        // never introduces a crooked sideways tilt (UNVERIFIED host calibration).
+        let roll = (self.yaw_lead_rad * 0.05 * rot_scale).clamp(-0.015, 0.015);
 
         // Lever-arm translation across right (Y) and up (Z) scaled by `ViewModelTranslationAmt` and pivot offset.
         let dy = (self.yaw_lead_rad * trans_scale * 8.0 * pivot_factor).clamp(-3.5, 3.5);
@@ -2470,9 +2474,9 @@ fn combat_smoothstep(t: f32) -> f32 {
 /// Clean-room camera-space `(pos_uu, [pitch, yaw, roll]_rad)` feel delta for first-person sprinting with
 /// native arms (**UNVERIFIED** host calibration).
 ///
-/// Lowers the weapon slightly with mild downward pitch and near-zero roll (`+0.03 rad` max instead of the
-/// former crooked `+0.24 rad` cant) so running stays level and centered when pivoted around the weapon grip.
-/// Non-finite or non-positive `sprint_blend` returns zero; finite values clamp to `0.0..=1.0`.
+/// Lowers the weapon smoothly straight down with a clean downward muzzle pitch (`-0.15 rad`) and exact zero
+/// leftward lateral/yaw/roll twist so sprinting keeps a natural forward lowered carry rather than canting
+/// crookedly sideways. Non-finite or non-positive `sprint_blend` returns zero; finite values clamp to `0.0..=1.0`.
 pub fn native_arms_sprint_feel_delta(sprint_blend: f32) -> ([f32; 3], [f32; 3]) {
     let sb = if sprint_blend.is_finite() {
         sprint_blend.clamp(0.0, 1.0)
@@ -2482,77 +2486,243 @@ pub fn native_arms_sprint_feel_delta(sprint_blend: f32) -> ([f32; 3], [f32; 3]) 
     if sb <= 1e-6 {
         return ([0.0; 3], [0.0; 3]);
     }
-    (
-        [0.5 * sb, -0.8 * sb, -3.2 * sb],
-        [-0.14 * sb, -0.06 * sb, 0.03 * sb],
-    )
+    ([0.5 * sb, 0.0, -3.4 * sb], [-0.15 * sb, 0.0, 0.0])
 }
 
-/// Evaluates `slot`'s cooked sight-line socket (`EyeSocket`, midpoint of `RearSight` + `FrontSight`,
-/// `RearSight`, or `FrontSight`) in weapon-local space (`-Y` barrel forward, `+X` right, `+Z` up)
-/// (**UNVERIFIED**).
-pub fn weapon_sight_local_pos_uu(slot: &WeaponVisualSlot) -> Option<[f32; 3]> {
-    let eval_socket = |name: &str| -> Option<[f64; 3]> {
-        let mapped = slot.assembled.socket(name).or_else(|| {
-            slot.assembled.sockets.iter().find_map(|(alias, s)| {
-                (alias.eq_ignore_ascii_case(name) || s.socket.socket_name.eq_ignore_ascii_case(name))
-                    .then_some(s)
-            })
-        })?;
-        let relative = Placement::new(
-            mapped.socket.relative_location,
-            mapped.socket.relative_rotation,
-            1.0,
-            mapped.socket.relative_scale,
-        );
-        let local = socket_world_affine(
-            &slot.skeleton,
-            &slot.bind_pose,
-            &Affine::IDENTITY,
-            &mapped.socket.bone_name,
-            &relative,
-        )?;
-        local.translation.iter().all(|c| c.is_finite()).then_some(local.translation)
-    };
+/// Maximum coaxial pitch/yaw correction angle (radians, `~12.6°`) applied to align non-coaxial cooked
+/// `RearSight` and `FrontSight` sockets onto camera `+X` during full ADS (**UNVERIFIED** host calibration).
+pub const ADS_COAXIAL_MAX_ROT_RAD: f32 = 0.22;
 
-    let chosen = eval_socket("EyeSocket")
-        .or_else(|| eval_socket("Eye"))
-        .or_else(|| eval_socket("SightSocket"))
-        .or_else(|| match (eval_socket("RearSight"), eval_socket("FrontSight")) {
-            (Some(r), Some(f)) => Some([
-                0.5 * (r[0] + f[0]),
-                0.5 * (r[1] + f[1]),
-                0.5 * (r[2] + f[2]),
-            ]),
-            (Some(r), None) => Some(r),
-            (None, Some(f)) => Some(f),
-            (None, None) => None,
+/// Complete coaxial ADS sight alignment solved for a weapon slot at hip rest (`UNVERIFIED` host calibration):
+/// - `eye_cam_pos_uu`: camera-space sight anchor `[ex, ey, ez]` uu *after* `coaxial_rot_rad` pivots around the
+///   weapon origin (matching `ArmsLayer::compute_placement_for_pose`), so translating by `(-ey, -ez)` places both
+///   `RearSight` and `FrontSight` (or `EyeSocket1` on mounted optics) coaxially on `(Y = 0, Z = 0)`.
+/// - `coaxial_rot_rad`: `[pitch, yaw, 0.0]` rad aligning the `RearSight -> FrontSight` line straight down camera `+X`
+///   (`[0.0; 3]` when a single-point mounted optic socket such as `EyeSocket1` is active).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AdsSightAlignment {
+    pub eye_cam_pos_uu: [f32; 3],
+    pub coaxial_rot_rad: [f32; 3],
+}
+
+thread_local! {
+    /// Exact-bit handoff pairing [`compute_eye_socket_camera_pos_uu`] with the immediately following
+    /// [`ads_rig_camera_offset_for_arms`] call on the same thread (e.g. `PlayDrawer`), carrying the coaxial
+    /// `[pitch, yaw, 0.0]` rotation without altering existing call signatures or leaking to unrelated synthetic calls.
+    static LAST_COAXIAL_ADS_ROT: Cell<Option<([u32; 3], [f32; 3])>> = const { Cell::new(None) };
+}
+
+fn eval_weapon_socket_local_f64(slot: &WeaponVisualSlot, name: &str) -> Option<[f64; 3]> {
+    let mapped = slot.assembled.socket(name).or_else(|| {
+        slot.assembled.sockets.iter().find_map(|(alias, s)| {
+            (alias.eq_ignore_ascii_case(name) || s.socket.socket_name.eq_ignore_ascii_case(name))
+                .then_some(s)
+        })
+    })?;
+    let relative = Placement::new(
+        mapped.socket.relative_location,
+        mapped.socket.relative_rotation,
+        1.0,
+        mapped.socket.relative_scale,
+    );
+    let local = socket_world_affine(
+        &slot.skeleton,
+        &slot.bind_pose,
+        &Affine::IDENTITY,
+        &mapped.socket.bone_name,
+        &relative,
+    )?;
+    local
+        .translation
+        .iter()
+        .all(|c| c.is_finite())
+        .then_some(local.translation)
+}
+
+/// Evaluates one named weapon socket (e.g. `"EyeSocket1"`, `"RearSight"`, `"FrontSight"`, `"EyeSocket2"`) in
+/// weapon-local space (`-Y` barrel forward, `+X` right, `+Z` up) (`UNVERIFIED`).
+pub fn weapon_sight_socket_local_pos_uu(slot: &WeaponVisualSlot, name: &str) -> Option<[f32; 3]> {
+    let p = eval_weapon_socket_local_f64(slot, name)?;
+    let out = [p[0] as f32, p[1] as f32, p[2] as f32];
+    out.iter().all(|c| c.is_finite()).then_some(out)
+}
+
+fn coaxial_rot_from_camera_delta(d_cam: [f64; 3]) -> [f32; 3] {
+    if !d_cam.iter().all(|c| c.is_finite()) || d_cam[0] <= 1.0 {
+        return [0.0; 3];
+    }
+    let max_rot = f64::from(ADS_COAXIAL_MAX_ROT_RAD);
+    // In `rotator_axes(Rotator(p, y, 0))`, multiplying `[dx, dy, dz]` on the left yields:
+    //   z' = dx*sin(p) + dz*cos(p) = 0  =>  p = -atan2(dz, dx)
+    //   y' = r_xz*sin(y) + dy*cos(y) = 0  =>  y = -atan2(dy, sqrt(dx^2 + dz^2))
+    let pitch = (-atan2_f64(d_cam[2], d_cam[0])).clamp(-max_rot, max_rot);
+    let r_xz = sqrt_f64(d_cam[0] * d_cam[0] + d_cam[2] * d_cam[2]);
+    if !(r_xz.is_finite() && r_xz > 1e-6) {
+        return [0.0; 3];
+    }
+    let yaw = (-atan2_f64(d_cam[1], r_xz)).clamp(-max_rot, max_rot);
+    let out = [
+        if pitch.abs() > 1e-6 { pitch as f32 } else { 0.0 },
+        if yaw.abs() > 1e-6 { yaw as f32 } else { 0.0 },
+        0.0,
+    ];
+    if out.iter().all(|c| c.is_finite()) {
+        out
+    } else {
+        [0.0; 3]
+    }
+}
+
+/// Evaluates `slot`'s cooked sight-line socket in weapon-local space (`-Y` barrel forward, `+X` right, `+Z` up)
+/// (**UNVERIFIED**):
+/// 1. Explicit optic socket: `EyeSocket` / `Eye` / `SightSocket` / `EyeSocket1` (cooked lens socket mounted on all
+///    `*_Scope_*` reflex and magnifying sight Gestalt fragments in `Startup.upk`),
+/// 2. Iron sights: midpoint of `RearSight` + `FrontSight` (paired with [`weapon_sight_coaxial_rot_rad`] so both
+///    align coaxially along camera `+X`), else single `FrontSight` or `RearSight`,
+/// 3. Fallback: `EyeSocket2` (body camera-rear anchor when no front/rear sight exists).
+pub fn weapon_sight_local_pos_uu(slot: &WeaponVisualSlot) -> Option<[f32; 3]> {
+    let chosen = eval_weapon_socket_local_f64(slot, "EyeSocket")
+        .or_else(|| eval_weapon_socket_local_f64(slot, "Eye"))
+        .or_else(|| eval_weapon_socket_local_f64(slot, "SightSocket"))
+        .or_else(|| eval_weapon_socket_local_f64(slot, "EyeSocket1"))
+        .or_else(|| {
+            match (
+                eval_weapon_socket_local_f64(slot, "RearSight"),
+                eval_weapon_socket_local_f64(slot, "FrontSight"),
+            ) {
+                (Some(r), Some(f)) => Some([
+                    0.5 * (r[0] + f[0]),
+                    0.5 * (r[1] + f[1]),
+                    0.5 * (r[2] + f[2]),
+                ]),
+                (None, Some(f)) => Some(f),
+                (Some(r), None) => Some(r),
+                (None, None) => eval_weapon_socket_local_f64(slot, "EyeSocket2"),
+            }
         })?;
     let out = [chosen[0] as f32, chosen[1] as f32, chosen[2] as f32];
     out.iter().all(|c| c.is_finite()).then_some(out)
 }
 
-/// Transforms `slot`'s cooked `EyeSocket` / iron-sight notch (`RearSight` / `FrontSight`) through the weapon's
+/// Computes the weapon's intrinsic camera-space coaxial sight rotation `[pitch, yaw, 0.0]` rad aligning cooked
+/// `RearSight -> FrontSight` along camera `+X` (assuming standard BL2 weapon axes `-Y -> +X`, `+X -> +Y`,
+/// `+Z -> +Z`). Returns `[0.0; 3]` when a mounted optic socket (`EyeSocket` / `EyeSocket1`) is present or when
+/// either iron sight is missing (**UNVERIFIED** host calibration).
+pub fn weapon_sight_coaxial_rot_rad(slot: &WeaponVisualSlot) -> [f32; 3] {
+    if eval_weapon_socket_local_f64(slot, "EyeSocket").is_some()
+        || eval_weapon_socket_local_f64(slot, "Eye").is_some()
+        || eval_weapon_socket_local_f64(slot, "SightSocket").is_some()
+        || eval_weapon_socket_local_f64(slot, "EyeSocket1").is_some()
+    {
+        return [0.0; 3];
+    }
+    let (Some(r), Some(f)) = (
+        eval_weapon_socket_local_f64(slot, "RearSight"),
+        eval_weapon_socket_local_f64(slot, "FrontSight"),
+    ) else {
+        return [0.0; 3];
+    };
+    coaxial_rot_from_camera_delta([r[1] - f[1], f[0] - r[0], f[2] - r[2]])
+}
+
+/// Solves both the camera-space sight anchor and coaxial `[pitch, yaw, 0.0]` rotation for `slot` at hip rest
+/// (`weapon_in_camera_space`), accounting for the exact weapon-origin-pivoted `Rotator` applied by
+/// `ArmsLayer::compute_placement_for_pose` so BOTH `RearSight` and `FrontSight` (or `EyeSocket1` on mounted optics)
+/// project coaxially onto camera `(Y = 0, Z = 0)` at `ads_blend = 1.0` (**UNVERIFIED** host calibration).
+pub fn compute_ads_sight_alignment(
+    weapon_in_camera_space: &Affine,
+    slot: &WeaponVisualSlot,
+) -> Option<AdsSightAlignment> {
+    if !weapon_in_camera_space.is_finite() {
+        return None;
+    }
+    let r = &weapon_in_camera_space.rows;
+    let t = &weapon_in_camera_space.translation;
+    let map_rel = |p: [f64; 3]| -> [f64; 3] {
+        [
+            p[0] * r[0][0] + p[1] * r[1][0] + p[2] * r[2][0],
+            p[0] * r[0][1] + p[1] * r[1][1] + p[2] * r[2][1],
+            p[0] * r[0][2] + p[1] * r[1][2] + p[2] * r[2][2],
+        ]
+    };
+
+    let (local, coaxial_rot) = if let Some(optic) = eval_weapon_socket_local_f64(slot, "EyeSocket")
+        .or_else(|| eval_weapon_socket_local_f64(slot, "Eye"))
+        .or_else(|| eval_weapon_socket_local_f64(slot, "SightSocket"))
+        .or_else(|| eval_weapon_socket_local_f64(slot, "EyeSocket1"))
+    {
+        (optic, [0.0; 3])
+    } else if let (Some(rear), Some(front)) = (
+        eval_weapon_socket_local_f64(slot, "RearSight"),
+        eval_weapon_socket_local_f64(slot, "FrontSight"),
+    ) {
+        let d_cam = map_rel([front[0] - rear[0], front[1] - rear[1], front[2] - rear[2]]);
+        let rot = coaxial_rot_from_camera_delta(d_cam);
+        let mid = [
+            0.5 * (rear[0] + front[0]),
+            0.5 * (rear[1] + front[1]),
+            0.5 * (rear[2] + front[2]),
+        ];
+        (mid, rot)
+    } else if let Some(single) = eval_weapon_socket_local_f64(slot, "FrontSight")
+        .or_else(|| eval_weapon_socket_local_f64(slot, "RearSight"))
+        .or_else(|| eval_weapon_socket_local_f64(slot, "EyeSocket2"))
+    {
+        (single, [0.0; 3])
+    } else {
+        return None;
+    };
+
+    let mut rel_cam = map_rel(local);
+    if coaxial_rot.iter().any(|&a| a.abs() > 1e-6) {
+        // Apply the exact quantized `Rotator` that `ArmsLayer::compute_placement_for_pose` uses around the
+        // weapon origin pivot so translation centering leaves zero quantization residual on screen.
+        let rot_aff = feel_local_affine([0.0; 3], coaxial_rot);
+        let rr = &rot_aff.rows;
+        rel_cam = [
+            rel_cam[0] * rr[0][0] + rel_cam[1] * rr[1][0] + rel_cam[2] * rr[2][0],
+            rel_cam[0] * rr[0][1] + rel_cam[1] * rr[1][1] + rel_cam[2] * rr[2][1],
+            rel_cam[0] * rr[0][2] + rel_cam[1] * rr[1][2] + rel_cam[2] * rr[2][2],
+        ];
+    }
+
+    let eye_cam_pos_uu = [
+        (rel_cam[0] + t[0]) as f32,
+        (rel_cam[1] + t[1]) as f32,
+        (rel_cam[2] + t[2]) as f32,
+    ];
+    if !eye_cam_pos_uu.iter().all(|c| c.is_finite()) {
+        return None;
+    }
+    Some(AdsSightAlignment {
+        eye_cam_pos_uu,
+        coaxial_rot_rad: coaxial_rot,
+    })
+}
+
+/// Transforms `slot`'s cooked `EyeSocket1` / iron-sight notch (`RearSight` / `FrontSight`) through the weapon's
 /// hip-rest camera-space [`Affine`] (`weapon_in_camera_space`), returning `[ex, ey, ez]` uu for
-/// [`ads_rig_camera_offset_for_arms`] so full ADS (`ads_blend = 1.0`) centers the sight dead-on `(Y = 0, Z = 0)`
-/// (**UNVERIFIED** host calibration).
+/// [`ads_rig_camera_offset_for_arms`] so full ADS (`ads_blend = 1.0`) aligns the sight coaxially dead-on
+/// `(Y = 0, Z = 0)` (**UNVERIFIED** host calibration).
 pub fn compute_eye_socket_camera_pos_uu(
     weapon_in_camera_space: &Affine,
     slot: &WeaponVisualSlot,
 ) -> Option<[f32; 3]> {
-    if !weapon_in_camera_space.is_finite() {
-        return None;
-    }
-    let local = weapon_sight_local_pos_uu(slot)?;
-    let p = [f64::from(local[0]), f64::from(local[1]), f64::from(local[2])];
-    let r = &weapon_in_camera_space.rows;
-    let t = &weapon_in_camera_space.translation;
-    let cam = [
-        (p[0] * r[0][0] + p[1] * r[1][0] + p[2] * r[2][0] + t[0]) as f32,
-        (p[0] * r[0][1] + p[1] * r[1][1] + p[2] * r[2][1] + t[1]) as f32,
-        (p[0] * r[0][2] + p[1] * r[1][2] + p[2] * r[2][2] + t[2]) as f32,
-    ];
-    cam.iter().all(|c| c.is_finite()).then_some(cam)
+    let aligned = compute_ads_sight_alignment(weapon_in_camera_space, slot)?;
+    let has_rot = aligned.coaxial_rot_rad.iter().any(|&a| a.abs() > 1e-6);
+    LAST_COAXIAL_ADS_ROT.with(|cell| {
+        if has_rot {
+            let key = [
+                aligned.eye_cam_pos_uu[0].to_bits(),
+                aligned.eye_cam_pos_uu[1].to_bits(),
+                aligned.eye_cam_pos_uu[2].to_bits(),
+            ];
+            cell.set(Some((key, aligned.coaxial_rot_rad)));
+        } else {
+            cell.set(None);
+        }
+    });
+    Some(aligned.eye_cam_pos_uu)
 }
 
 /// Data-driven per-family camera-space ADS centering delta `[dx_fwd, dy_right, dz_up]` in uu for the **locked
@@ -2581,12 +2751,13 @@ fn ads_rig_center_delta_for_family(family: WeaponFamily) -> [f32; 3] {
 /// `pose.ads_blend` is applied linearly (NOT smoothstepped a second time, because `PlayWorld` already feeds
 /// `AdsState::smooth_blend()` into `pose.ads_blend`).
 pub fn ads_rig_camera_offset(family: WeaponFamily, pose: CombatViewmodelPose) -> ([f32; 3], [f32; 3]) {
-    ads_rig_camera_offset_for_arms(family, pose, None, None)
+    ads_rig_camera_offset_for_arms_coaxial(family, pose, None, None, None)
 }
 
 /// Socket- and native-`Sight_Idle`-aware variant of [`ads_rig_camera_offset`]:
-/// - When `eye_socket_camera_pos_uu` is `Some([ex, ey, ez])` (the weapon's cooked `EyeSocket` position in
-///   camera space at hip rest), centers that socket onto `(Y = 0, Z = 0)` with near-plane-safe X pull.
+/// - When `eye_socket_camera_pos_uu` is `Some([ex, ey, ez])` (from [`compute_eye_socket_camera_pos_uu`]), centers
+///   that sight anchor onto `(Y = 0, Z = 0)` with near-plane-safe X pull and applies any matching coaxial
+///   `RearSight -> FrontSight` pitch/yaw alignment solved by [`compute_ads_sight_alignment`].
 /// - When `native_sight_idle_delta_uu` is `Some(sight_delta)` (from [`Arms::native_sight_idle_weapon_delta`]),
 ///   subtracts any centering already performed by the native `Sight_Idle` clip so the rig does not double-shift.
 /// - Applies `pose.ads_blend` linearly (no double smoothstep).
@@ -2595,6 +2766,32 @@ pub fn ads_rig_camera_offset_for_arms(
     pose: CombatViewmodelPose,
     native_sight_idle_delta_uu: Option<[f32; 3]>,
     eye_socket_camera_pos_uu: Option<[f32; 3]>,
+) -> ([f32; 3], [f32; 3]) {
+    let coaxial = eye_socket_camera_pos_uu.and_then(|pos| {
+        let key = [pos[0].to_bits(), pos[1].to_bits(), pos[2].to_bits()];
+        LAST_COAXIAL_ADS_ROT.with(|cell| {
+            cell.get()
+                .and_then(|(stored_key, rot)| (stored_key == key).then_some(rot))
+        })
+    });
+    ads_rig_camera_offset_for_arms_coaxial(
+        family,
+        pose,
+        native_sight_idle_delta_uu,
+        eye_socket_camera_pos_uu,
+        coaxial,
+    )
+}
+
+/// Stateless coaxial variant of [`ads_rig_camera_offset_for_arms`] accepting explicit `coaxial_rot_rad`
+/// (typically from [`compute_ads_sight_alignment`]) so both `RearSight` and `FrontSight` align coaxially down
+/// camera `+X` at `(Y = 0, Z = 0)` with zero hand detachment (**UNVERIFIED** host calibration).
+pub fn ads_rig_camera_offset_for_arms_coaxial(
+    family: WeaponFamily,
+    pose: CombatViewmodelPose,
+    native_sight_idle_delta_uu: Option<[f32; 3]>,
+    eye_socket_camera_pos_uu: Option<[f32; 3]>,
+    coaxial_rot_rad: Option<[f32; 3]>,
 ) -> ([f32; 3], [f32; 3]) {
     let p = pose.sanitized();
     if p.is_neutral() {
@@ -2634,7 +2831,7 @@ pub fn ads_rig_camera_offset_for_arms(
         }
     }
 
-    // 2. Locked-rig ADS iron-sight centering (linear in `p.ads_blend`, yielding smoothly to melee).
+    // 2. Locked-rig ADS iron-sight & optic centering (linear in `p.ads_blend`, yielding smoothly to melee).
     if p.ads_blend > 0.0 {
         let ads_w = p.ads_blend * (1.0 - melee_env);
         let fallback = ads_rig_center_delta_for_family(family);
@@ -2651,12 +2848,12 @@ pub fn ads_rig_camera_offset_for_arms(
         let target = match eye_socket_camera_pos_uu {
             Some([ex, ey, ez]) if ex.is_finite() && ey.is_finite() && ez.is_finite() => {
                 // Exact socket solve: `ey + sy + target_y == 0.0` and `ez + sz + target_z == 0.0` so
-                // `EyeSocket` / `RearSight` / `FrontSight` lands dead-center on `(Y = 0, Z = 0)` at `ads_blend = 1.0`.
+                // `EyeSocket1` or coaxially-rotated `RearSight` + `FrontSight` land dead-center on `(Y = 0, Z = 0)`.
                 let (sx, sy, sz) = sight_delta.map(|d| (d[0], d[1], d[2])).unwrap_or((0.0, 0.0, 0.0));
                 [
                     subtract_aligned(fallback[0], sx).clamp(VIEWMODEL_MIN_FORWARD_OFFSET_UU, 4.0),
                     (-ey - sy).clamp(-36.0, 36.0),
-                    (-ez - sz).clamp(-18.0, 18.0),
+                    (-ez - sz).clamp(-24.0, 24.0),
                 ]
             }
             _ => {
@@ -2673,6 +2870,13 @@ pub fn ads_rig_camera_offset_for_arms(
         dx += target[0] * ads_w;
         dy += target[1] * ads_w;
         dz += target[2] * ads_w;
+        if let Some([cp, cy, cr]) =
+            coaxial_rot_rad.filter(|r| r.iter().all(|c| c.is_finite()))
+        {
+            pitch += cp.clamp(-ADS_COAXIAL_MAX_ROT_RAD, ADS_COAXIAL_MAX_ROT_RAD) * ads_w;
+            yaw += cy.clamp(-ADS_COAXIAL_MAX_ROT_RAD, ADS_COAXIAL_MAX_ROT_RAD) * ads_w;
+            roll += cr.clamp(-ADS_COAXIAL_MAX_ROT_RAD, ADS_COAXIAL_MAX_ROT_RAD) * ads_w;
+        }
     }
 
     // 3. Grenade throw dip (weapon + arms dip smoothly down & slightly right while tossing).
@@ -3013,8 +3217,8 @@ pub const fn viewmodel_class_framing(class: WeaponViewmodelClass) -> ViewmodelCl
         WeaponViewmodelClass::Pistol => ViewmodelClassFraming {
             ads_iron_sight_pos_uu: [-2.2, -7.2, 2.7],
             ads_iron_sight_rot_rad: [0.005, 0.0, 0.0],
-            sprint_lower_pos_uu: [1.5, -1.8, -5.2],
-            sprint_lower_rot_rad: [-0.30, -0.34, 0.16],
+            sprint_lower_pos_uu: [1.2, 0.0, -4.6],
+            sprint_lower_rot_rad: [-0.24, 0.0, 0.0],
             equip_dip_z_uu: -9.0,
             equip_pitch_rad: -0.45,
             reload_dip_pos_uu: [-0.8, -1.2, -5.5],
@@ -3026,8 +3230,8 @@ pub const fn viewmodel_class_framing(class: WeaponViewmodelClass) -> ViewmodelCl
         WeaponViewmodelClass::Smg => ViewmodelClassFraming {
             ads_iron_sight_pos_uu: [-2.6, -7.8, 2.9],
             ads_iron_sight_rot_rad: [0.006, 0.0, 0.0],
-            sprint_lower_pos_uu: [1.8, -2.6, -5.6],
-            sprint_lower_rot_rad: [-0.28, -0.44, 0.22],
+            sprint_lower_pos_uu: [1.5, 0.0, -5.0],
+            sprint_lower_rot_rad: [-0.25, 0.0, 0.0],
             equip_dip_z_uu: -10.0,
             equip_pitch_rad: -0.48,
             reload_dip_pos_uu: [-1.0, -1.6, -6.2],
@@ -3039,8 +3243,8 @@ pub const fn viewmodel_class_framing(class: WeaponViewmodelClass) -> ViewmodelCl
         WeaponViewmodelClass::Shotgun => ViewmodelClassFraming {
             ads_iron_sight_pos_uu: [-2.8, -7.9, 2.8],
             ads_iron_sight_rot_rad: [0.008, 0.0, 0.0],
-            sprint_lower_pos_uu: [2.2, -3.2, -6.2],
-            sprint_lower_rot_rad: [-0.32, -0.52, 0.24],
+            sprint_lower_pos_uu: [1.8, 0.0, -5.4],
+            sprint_lower_rot_rad: [-0.26, 0.0, 0.0],
             equip_dip_z_uu: -11.5,
             equip_pitch_rad: -0.52,
             reload_dip_pos_uu: [-1.2, -2.0, -6.8],
@@ -3052,8 +3256,8 @@ pub const fn viewmodel_class_framing(class: WeaponViewmodelClass) -> ViewmodelCl
         WeaponViewmodelClass::AssaultRifle => ViewmodelClassFraming {
             ads_iron_sight_pos_uu: [-3.1, -8.2, 3.0],
             ads_iron_sight_rot_rad: [0.006, 0.0, 0.0],
-            sprint_lower_pos_uu: [2.0, -3.4, -6.0],
-            sprint_lower_rot_rad: [-0.30, -0.56, 0.25],
+            sprint_lower_pos_uu: [1.6, 0.0, -5.2],
+            sprint_lower_rot_rad: [-0.26, 0.0, 0.0],
             equip_dip_z_uu: -11.0,
             equip_pitch_rad: -0.50,
             reload_dip_pos_uu: [-1.2, -1.8, -6.5],
@@ -3065,8 +3269,8 @@ pub const fn viewmodel_class_framing(class: WeaponViewmodelClass) -> ViewmodelCl
         WeaponViewmodelClass::SniperRifle => ViewmodelClassFraming {
             ads_iron_sight_pos_uu: [-3.6, -8.5, 3.3],
             ads_iron_sight_rot_rad: [0.004, 0.0, 0.0],
-            sprint_lower_pos_uu: [2.4, -3.8, -6.8],
-            sprint_lower_rot_rad: [-0.36, -0.58, 0.22],
+            sprint_lower_pos_uu: [2.0, 0.0, -5.8],
+            sprint_lower_rot_rad: [-0.28, 0.0, 0.0],
             equip_dip_z_uu: -12.5,
             equip_pitch_rad: -0.56,
             reload_dip_pos_uu: [-1.4, -2.2, -7.2],
@@ -3078,8 +3282,8 @@ pub const fn viewmodel_class_framing(class: WeaponViewmodelClass) -> ViewmodelCl
         WeaponViewmodelClass::RocketLauncher => ViewmodelClassFraming {
             ads_iron_sight_pos_uu: [-2.0, -6.8, 2.3],
             ads_iron_sight_rot_rad: [0.005, 0.0, 0.0],
-            sprint_lower_pos_uu: [2.6, -1.5, -7.4],
-            sprint_lower_rot_rad: [-0.38, -0.28, 0.18],
+            sprint_lower_pos_uu: [2.2, 0.0, -6.2],
+            sprint_lower_rot_rad: [-0.30, 0.0, 0.0],
             equip_dip_z_uu: -14.0,
             equip_pitch_rad: -0.60,
             reload_dip_pos_uu: [-1.0, -1.4, -7.8],
@@ -3118,8 +3322,9 @@ pub fn class_ads_framing_offset(class: WeaponViewmodelClass, ads_blend: f32) -> 
     )
 }
 
-/// Computes near-plane-safe per-class sprint-lower pose offset `(pos_uu, rot_rad)` with figure-8 stride sway for
-/// `sprint_blend` in `0.0..=1.0` (`UNVERIFIED` host stand-in).
+/// Computes near-plane-safe per-class sprint-lower pose offset `(pos_uu, rot_rad)` with subtle natural figure-8
+/// stride sway for `sprint_blend` in `0.0..=1.0` (clean forward lowered carry, zero sideways yaw twist;
+/// `UNVERIFIED` host calibration).
 pub fn class_sprint_lower_offset(
     class: WeaponViewmodelClass,
     sprint_blend: f32,
@@ -3135,9 +3340,9 @@ pub fn class_sprint_lower_offset(
     } else {
         0.0
     };
-    let stride_y = (sin_f64(phase) as f32) * 1.15 * w;
-    let stride_z = (cos_f64(phase * 2.0) as f32) * 0.70 * w;
-    let stride_roll = (sin_f64(phase) as f32) * 0.045 * w;
+    let stride_y = (sin_f64(phase) as f32) * 0.75 * w;
+    let stride_z = (cos_f64(phase * 2.0) as f32) * 0.50 * w;
+    let stride_roll = (sin_f64(phase) as f32) * 0.012 * w;
     clamp_viewmodel_offset_near_plane_safe(
         [
             f.sprint_lower_pos_uu[0] * w,
@@ -4111,8 +4316,34 @@ impl WeaponVisualSlot {
         }
     }
 
-    /// Infers this weapon slot's [`WeaponOpticKind`] from its weapon family, Gestalt sight fragments, or title
-    /// (lane WE1; **UNVERIFIED** host stand-in presentation).
+    /// Returns the first sight/scope Gestalt fragment name bound on this weapon slot, if any.
+    pub fn sight_fragment_hint(&self) -> Option<&str> {
+        let is_sight_hint = |name: &str| {
+            let lower = name.to_ascii_lowercase();
+            lower.contains("sight")
+                || lower.contains("scope")
+                || lower.contains("reflex")
+                || lower.contains("holo")
+                || lower.contains("reddot")
+                || lower.contains("red_dot")
+        };
+        let key_frags = self
+            .key
+            .as_ref()
+            .map(|k| k.gestalt_fragments.as_slice())
+            .unwrap_or(&[]);
+        key_frags
+            .iter()
+            .chain(self.assembled.kept_fragments.iter())
+            .find(|frag| is_sight_hint(frag))
+            .map(String::as_str)
+    }
+
+    /// Infers this weapon slot's [`WeaponOpticKind`] from its weapon family, Gestalt sight fragments, or title,
+    /// matching all 40/40 live-confirmed `bScoped` sight parts in `Borderlands2.exe`
+    /// (`docs/verification/WAVE_DE_REALGAME_PARITY.md` — including cooked `*_Scope_*` Gestalt fragments that represent
+    /// unscoped reflex sights such as `Pistol_Scope_Dahl`, `SMG_Scope_Hyperion`, `SG_Scope_Torgue`,
+    /// `AR_Scope_Torgue`/`Vladof`, and `L_Scope_Torgue`).
     pub fn optic_kind(&self) -> WeaponOpticKind {
         if matches!(self.family, WeaponFamily::SniperRifle) {
             let key_frags = self
@@ -4123,7 +4354,10 @@ impl WeaponVisualSlot {
             let has_unscoped = key_frags
                 .iter()
                 .chain(self.assembled.kept_fragments.iter())
-                .any(|f| infer_weapon_optic_kind(WeaponFamily::SniperRifle, Some(f)) == WeaponOpticKind::IronSights);
+                .any(|f| {
+                    gestalt_sight_fragment_optic_kind(WeaponFamily::SniperRifle, f)
+                        == WeaponOpticKind::IronSights
+                });
             return if has_unscoped {
                 WeaponOpticKind::IronSights
             } else {
@@ -4151,7 +4385,7 @@ impl WeaponVisualSlot {
                 continue;
             }
             saw_sight_fragment = true;
-            match infer_weapon_optic_kind(self.family, Some(frag)) {
+            match gestalt_sight_fragment_optic_kind(self.family, frag) {
                 WeaponOpticKind::MagnifyingScope => return WeaponOpticKind::MagnifyingScope,
                 WeaponOpticKind::ReflexSight => best = WeaponOpticKind::ReflexSight,
                 WeaponOpticKind::IronSights => {}
@@ -4161,6 +4395,35 @@ impl WeaponVisualSlot {
             return best;
         }
         infer_weapon_optic_kind(self.family, Some(&self.title))
+    }
+
+    /// Resolves real-game ADS zoom timing, `ZoomedEndFOV`, `ZoomedFOVLerpPct`, scope overlay handoff, and viewmodel
+    /// hide threshold for this weapon slot (`exact_scoped_pistol_trace.json`, `ads_and_use_ground_truth.json`,
+    /// `docs/verification/WAVE_DE_REALGAME_PARITY.md`).
+    pub fn scoped_ads_handoff(&self, manufacturer_hint: Option<&str>) -> ScopedAdsHandoff {
+        let optic_kind = self.optic_kind();
+        let sight_hint = self.sight_fragment_hint();
+        let is_scoped = optic_kind == WeaponOpticKind::MagnifyingScope;
+        let zoomed_end_fov_deg =
+            zoom_fov_for_sight_and_manufacturer(self.family, manufacturer_hint, sight_hint);
+        // Confirmed in running Borderlands2.exe (`ads_and_use_ground_truth.json`): scoped Assault Rifle sights
+        // (`AR_Sight_Bandit`, `AR_Sight_Dahl`, `AR_Sight_Jakobs`) use `ZoomedFOVLerpPct = 0.0`; all other loaded
+        // sights use `0.35` (`ADS_FOV_LERP_PCT`).
+        let zoomed_fov_lerp_pct = if self.family == WeaponFamily::AssaultRifle && is_scoped {
+            0.0
+        } else {
+            ADS_FOV_LERP_PCT
+        };
+        ScopedAdsHandoff {
+            optic_kind,
+            is_scoped,
+            zoom_time_s: ADS_IN_DURATION_S,
+            zoomed_fov_lerp_pct,
+            zoomed_end_fov_deg,
+            scope_overlay_start_blend: SCOPED_OVERLAY_START_BLEND,
+            scope_overlay_full_blend: SCOPED_OVERLAY_FULL_BLEND,
+            viewmodel_hide_blend: is_scoped.then_some(SCOPED_VIEWMODEL_HIDE_BLEND),
+        }
     }
 
     /// Uploads this weapon's mesh and full live GPU `Master_Gun` + normal-map material specs via
@@ -4207,6 +4470,105 @@ impl WeaponVisualSlot {
             world.translation[2] as f32,
         ];
         pos.iter().all(|c| c.is_finite()).then_some(pos)
+    }
+}
+
+/// ADS blend threshold at which the magnifying scope overlay begins fading in (matching
+/// [`AdsState::scope_overlay_alpha`]; `UNVERIFIED` host transition curve).
+pub const SCOPED_OVERLAY_START_BLEND: f32 = 0.72;
+/// ADS blend threshold at which the magnifying scope overlay reaches full opacity (matching
+/// [`AdsState::scope_overlay_alpha`]; `UNVERIFIED` host transition curve).
+pub const SCOPED_OVERLAY_FULL_BLEND: f32 = 0.92;
+/// ADS blend threshold at which [`AdsState::should_hide_viewmodel`] (`scope_overlay_alpha() >= 0.55`) hides the
+/// first-person arms and weapon mesh on scoped weapons (`0.72 + 0.5335 * 0.20 ≈ 0.8267`; confirmed in
+/// `WillowWeapon.DisplayScope` that arms + weapon mesh hide together when scope engages, host blend curve
+/// `UNVERIFIED`).
+pub const SCOPED_VIEWMODEL_HIDE_BLEND: f32 = 0.827;
+
+/// Classifies a cooked Borderlands 2 Gestalt sight/scope fragment name (`*_Scope_<Mfr>` or `*_Sight_<Mfr>`) into
+/// [`WeaponOpticKind`], matching all 40/40 live-confirmed `bScoped` sight parts in `Borderlands2.exe`
+/// (`docs/verification/WAVE_DE_REALGAME_PARITY.md`).
+///
+/// Cooked `Startup.upk` Gestalt meshes name every mounted sight fragment `*_Scope_<Mfr>` even when the sight is an
+/// unscoped reflex optic (`bScoped = false`: Pistol Dahl/Jakobs/Maliwan/Torgue, SMG Dahl/Hyperion/Maliwan, Shotgun
+/// Torgue, AR Torgue/Vladof, Launcher Torgue). Normalizing `*_scope_<known>` to `*_sight_<known>` before delegating
+/// to [`infer_weapon_optic_kind`] prevents reflex optics from falsely triggering magnifying scope overlays and
+/// viewmodel hiding.
+pub fn gestalt_sight_fragment_optic_kind(family: WeaponFamily, fragment: &str) -> WeaponOpticKind {
+    let lower = fragment.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return infer_weapon_optic_kind(family, None);
+    }
+    const KNOWN_SIGHT_SUFFIXES: [&str; 12] = [
+        "bandit",
+        "dahl",
+        "hyperion",
+        "jakobs",
+        "maliwan",
+        "tedior",
+        "torgue",
+        "vladof",
+        "none",
+        "buffalo",
+        "longbow",
+        "fremington",
+    ];
+    if lower.contains("_scope_") && KNOWN_SIGHT_SUFFIXES.iter().any(|s| lower.contains(s)) {
+        let normalized = lower.replace("_scope_", "_sight_");
+        return infer_weapon_optic_kind(family, Some(&normalized));
+    }
+    infer_weapon_optic_kind(family, Some(fragment))
+}
+
+/// Per-weapon scoped / reflex / iron-sight ADS timing, `ZoomedEndFOV`, `ZoomedFOVLerpPct`, and scope overlay handoff
+/// parameters resolved from a [`WeaponVisualSlot`].
+///
+/// Confirmed in running `Borderlands2.exe` (`docs/verification/WAVE_DE_REALGAME_PARITY.md`):
+/// - `zoom_time_s = 0.20` (`WeaponTypeDefinition.ZoomTime` across all 6 weapon families),
+/// - `zoomed_end_fov_deg = base / (1 + 0.13 * GradeIncrease)` (`Pistol_Sight_Hyperion = 14.9701°`,
+///   `Pistol_Sight_Dahl = 26.1780°`, `SG_Sight_Hyperion = 17.9641°`),
+/// - `zoomed_fov_lerp_pct = 0.0` on scoped Assault Rifle sights (`AR_Sight_{Bandit,Dahl,Jakobs}`), `0.35` otherwise,
+/// - `is_scoped` matches all 40/40 loaded sight parts' `bScoped` flag.
+/// The host smoothstep overlay ramp (`0.72..=0.92`, viewmodel hide at `0.827`) matches [`AdsState`] and remains
+/// `UNVERIFIED` as the exact frame-level GFx fade curve.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScopedAdsHandoff {
+    pub optic_kind: WeaponOpticKind,
+    pub is_scoped: bool,
+    pub zoom_time_s: f32,
+    pub zoomed_fov_lerp_pct: f32,
+    pub zoomed_end_fov_deg: f32,
+    pub scope_overlay_start_blend: f32,
+    pub scope_overlay_full_blend: f32,
+    pub viewmodel_hide_blend: Option<f32>,
+}
+
+impl ScopedAdsHandoff {
+    /// Scope overlay opacity in `0.0..=1.0` at `ads_blend`, matching [`AdsState::scope_overlay_alpha`].
+    pub fn scope_overlay_alpha(&self, ads_blend: f32) -> f32 {
+        if !self.is_scoped || !ads_blend.is_finite() {
+            return 0.0;
+        }
+        let span = self.scope_overlay_full_blend - self.scope_overlay_start_blend;
+        if !(span.is_finite() && span > 1e-6) {
+            return if ads_blend >= self.scope_overlay_full_blend { 1.0 } else { 0.0 };
+        }
+        let t = ((ads_blend - self.scope_overlay_start_blend) / span).clamp(0.0, 1.0);
+        combat_smoothstep(t)
+    }
+
+    /// Whether the 1st-person arms + weapon viewmodel should hide at `ads_blend`, matching
+    /// [`AdsState::should_hide_viewmodel`] (`scope_overlay_alpha >= 0.55` on scoped weapons, `false` otherwise).
+    pub fn should_hide_viewmodel(&self, ads_blend: f32) -> bool {
+        self.is_scoped && self.scope_overlay_alpha(ads_blend) >= 0.55
+    }
+
+    /// Constructs a synchronized [`AdsState`] configured with this weapon's optic kind and exact `zoomed_end_fov_deg`.
+    pub fn configured_ads_state(&self, family: WeaponFamily) -> AdsState {
+        let mut ads = AdsState::new(family);
+        ads.set_weapon_family_and_optic(family, self.optic_kind);
+        ads.zoom_fov_deg = self.zoomed_end_fov_deg;
+        ads
     }
 }
 
@@ -4418,12 +4780,35 @@ impl LoadoutVisuals {
     }
 
     /// Infers the active weapon slot's [`WeaponOpticKind`] (`IronSights`, `ReflexSight`, or `MagnifyingScope`)
-    /// from its sight/part names or weapon family via [`infer_weapon_optic_kind`]
-    /// (lane WE1; **UNVERIFIED** host stand-in presentation).
+    /// from its sight/part names or weapon family via [`gestalt_sight_fragment_optic_kind`]
+    /// (matching all 40/40 live-confirmed `bScoped` sight parts in `Borderlands2.exe`).
     pub fn active_optic_kind(&self) -> WeaponOpticKind {
         self.active_slot()
             .map(WeaponVisualSlot::optic_kind)
             .unwrap_or(WeaponOpticKind::IronSights)
+    }
+
+    /// Resolves real-game scoped/reflex/iron ADS zoom timing, `ZoomedEndFOV`, `ZoomedFOVLerpPct`, and viewmodel hide
+    /// handoff for the active weapon slot.
+    pub fn active_scoped_ads_handoff(&self) -> ScopedAdsHandoff {
+        if let Some(slot) = self.active_slot() {
+            slot.scoped_ads_handoff(Some(&slot.title))
+        } else {
+            ScopedAdsHandoff {
+                optic_kind: WeaponOpticKind::IronSights,
+                is_scoped: false,
+                zoom_time_s: ADS_IN_DURATION_S,
+                zoomed_fov_lerp_pct: ADS_FOV_LERP_PCT,
+                zoomed_end_fov_deg: zoom_fov_for_sight_and_manufacturer(
+                    WeaponFamily::Pistol,
+                    None,
+                    None,
+                ),
+                scope_overlay_start_blend: SCOPED_OVERLAY_START_BLEND,
+                scope_overlay_full_blend: SCOPED_OVERLAY_FULL_BLEND,
+                viewmodel_hide_blend: None,
+            }
+        }
     }
 
     /// Uploads every assembled weapon slot to the GPU, honoring [`LoadoutVisuals::with_target_format`]
@@ -6242,13 +6627,21 @@ mod w2_viewmodel_feel_tests {
             assert!(ads_pos[1] < -5.0, "{class:?} ADS must shift left toward screen center: {ads_pos:?}");
             assert!(ads_pos[2] > 1.5, "{class:?} ADS must raise sight line: {ads_pos:?}");
 
-            // Full sprint lowers weapon (-Z) and tilts muzzle down/inward (-pitch, -yaw, +roll).
+            // Full sprint lowers weapon (-Z) with clean forward muzzle pitch (-pitch) and zero crooked sideways
+            // yaw twist or excessive roll cant.
             let (spr_pos, spr_rot) = class_sprint_lower_offset(class, 1.0, 0.5);
             assert!(spr_pos.iter().all(|c| c.is_finite()) && spr_rot.iter().all(|c| c.is_finite()));
             assert!(spr_pos[0] >= VIEWMODEL_MIN_FORWARD_OFFSET_UU);
             assert!(spr_pos[2] < -3.5, "{class:?} sprint must lower viewmodel: {spr_pos:?}");
             assert!(spr_rot[0] < -0.2, "{class:?} sprint must pitch down: {spr_rot:?}");
-            assert!(spr_rot[1] < -0.2, "{class:?} sprint must yaw inward: {spr_rot:?}");
+            assert!(
+                spr_rot[1].abs() <= 1e-6,
+                "{class:?} sprint must not yaw sideways crookedly: {spr_rot:?}"
+            );
+            assert!(
+                spr_rot[2].abs() <= 0.02,
+                "{class:?} sprint roll stride must stay minimal (<= 0.02 rad): {spr_rot:?}"
+            );
         }
 
         // Distinct classes produce distinct framing profiles (e.g. SniperRifle vs Pistol vs RocketLauncher).
@@ -6819,22 +7212,17 @@ mod w2_viewmodel_feel_tests {
         assert_eq!(native_arms_sprint_feel_delta(f32::INFINITY), ([0.0; 3], [0.0; 3]));
 
         let (sp, sr) = native_arms_sprint_feel_delta(1.0);
-        assert!((sp[0] - 0.5).abs() < 1e-6 && (sp[1] - (-0.8)).abs() < 1e-6 && (sp[2] - (-3.2)).abs() < 1e-6);
-        assert!((sr[0] - (-0.14)).abs() < 1e-6 && (sr[1] - (-0.06)).abs() < 1e-6);
-        assert!(
-            sr[2].abs() <= 0.03 + 1e-6,
-            "sprint roll must stay near-zero (<= 0.03 rad), got {:?}",
-            sr[2]
-        );
+        assert!((sp[0] - 0.5).abs() < 1e-6 && sp[1].abs() < 1e-6 && (sp[2] - (-3.4)).abs() < 1e-6);
+        assert!((sr[0] - (-0.15)).abs() < 1e-6 && sr[1].abs() < 1e-6 && sr[2].abs() < 1e-6);
         assert_eq!(native_arms_sprint_feel_delta(2.5), (sp, sr));
 
-        // 2. ViewModelSway roll amplitude stays tightly bounded (<= 0.04 rad) on hard hipfire turns.
+        // 2. ViewModelSway roll amplitude stays tightly bounded (<= 0.015 rad) on hard hipfire turns.
         let mut sway = ViewModelSway::new();
         sway.step(1.0 / 60.0, 0.5, 0.25, 0.0);
         let (_, sway_rot) = sway.local_offset();
         assert!(
-            sway_rot[2].abs() <= 0.04 + 1e-6,
-            "hipfire look-sway roll must stay <= 0.04 rad, got {:?}",
+            sway_rot[2].abs() <= 0.015 + 1e-6,
+            "hipfire look-sway roll must stay <= 0.015 rad, got {:?}",
             sway_rot[2]
         );
 
@@ -7298,5 +7686,699 @@ mod w2_viewmodel_feel_tests {
             min_lhand_py < 700.0,
             "Maya's left mag-swap hand must enter and stay framed inside 1280x720 during reload: min={min_lhand_py:?}, max={max_lhand_py:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests_p5_03_ads_parity {
+    use super::*;
+
+    fn synthetic_weapon_slot_with_sockets(
+        title: &str,
+        family: WeaponFamily,
+        sockets: Vec<ow_assets::skeletal_lods::SkeletalSocket>,
+        gestalt_fragments: Vec<&str>,
+    ) -> WeaponVisualSlot {
+        let mesh = ow_assets::skeletal::SkeletalMesh::new(
+            vec![ow_assets::skeletal::Bone::new(
+                "Root",
+                None,
+                ow_assets::skeletal::BoneTransform::IDENTITY,
+            )],
+            vec![
+                ow_assets::skeletal::SkinVertex::new(
+                    [0.0, 0.0, 0.0],
+                    [0.0, 0.0],
+                    0,
+                    vec![ow_assets::skeletal::Influence::new(0, 1.0)],
+                ),
+                ow_assets::skeletal::SkinVertex::new(
+                    [2.0, -35.0, 0.0],
+                    [1.0, 0.0],
+                    1,
+                    vec![ow_assets::skeletal::Influence::new(0, 1.0)],
+                ),
+                ow_assets::skeletal::SkinVertex::new(
+                    [0.0, -35.0, 8.0],
+                    [0.0, 1.0],
+                    2,
+                    vec![ow_assets::skeletal::Influence::new(0, 1.0)],
+                ),
+            ],
+            vec![0, 1, 2],
+            vec![ow_assets::skeletal::SkinSection::new(0, 0, 1)],
+            vec!["None".to_string()],
+        );
+        let native = NativeSkeletalMesh::new(
+            mesh,
+            vec![[0.0, 0.0, 1.0]; 3],
+            vec!["None".to_string()],
+            sockets,
+            [0.0, -17.5, 4.0],
+            [2.0, 17.5, 4.0],
+        );
+        let assembled = native_skeletal_weapon_to_assembled(&native).expect("assembled weapon");
+        let mut slot =
+            WeaponVisualSlot::from_assembled(title, family, assembled, Vec::new()).expect("slot");
+        slot.key = Some(WeaponVisualKey {
+            title: title.to_string(),
+            balance_path: None,
+            gestalt_def_path: None,
+            gestalt_fragments: gestalt_fragments.into_iter().map(String::from).collect(),
+            nongestalt_meshes: Vec::new(),
+            skin_material_path: None,
+        });
+        slot
+    }
+
+    fn project_weapon_socket_1280x720(
+        vp: &Mat4,
+        weapon_world: &Affine,
+        slot: &WeaponVisualSlot,
+        socket_name: &str,
+    ) -> Option<(f64, f64, f64, f64)> {
+        let loc = weapon_sight_socket_local_pos_uu(slot, socket_name)?;
+        let p = [f64::from(loc[0]), f64::from(loc[1]), f64::from(loc[2])];
+        let r = &weapon_world.rows;
+        let t = &weapon_world.translation;
+        let cam = [
+            p[0] * r[0][0] + p[1] * r[1][0] + p[2] * r[2][0] + t[0],
+            p[0] * r[0][1] + p[1] * r[1][1] + p[2] * r[2][1] + t[1],
+            p[0] * r[0][2] + p[1] * r[1][2] + p[2] * r[2][2] + t[2],
+        ];
+        let clip = vp.apply([cam[0] as f32, cam[1] as f32, cam[2] as f32, 1.0]);
+        if !clip.iter().all(|c| c.is_finite()) || clip[3].abs() <= 1e-6 {
+            return None;
+        }
+        let ndc_x = f64::from(clip[0]) / f64::from(clip[3]);
+        let ndc_y = f64::from(clip[1]) / f64::from(clip[3]);
+        let px = (ndc_x * 0.5 + 0.5) * 1280.0;
+        let py = (0.5 - ndc_y * 0.5) * 720.0;
+        Some((ndc_x, ndc_y, px, py))
+    }
+
+    #[test]
+    fn coaxial_iron_sight_alignment_centers_misaligned_rear_and_front_sights_within_one_pixel() {
+        use ow_assets::skeletal_lods::SkeletalSocket;
+
+        let view = ViewPose {
+            eye: [0.0; 3],
+            rotation: Rotator::default(),
+            fly: false,
+        };
+        let vp = ArmsLayer::view_projection_with_fov(&view, (1280, 720), 45.0).expect("vp");
+
+        // 1. Iron-sight weapon with BOTH vertical (2.5 uu) AND lateral (3.0 uu) height/offset mismatch between
+        //    RearSight and FrontSight (mirroring mixed-manufacturer pistols, shotguns, snipers, and launchers).
+        let iron_slot = synthetic_weapon_slot_with_sockets(
+            "Synth Mixed Iron",
+            WeaponFamily::Pistol,
+            vec![
+                SkeletalSocket::new("RearSight", "Root", [1.8, -8.0, 14.5], Rotator::default(), [1.0; 3]),
+                SkeletalSocket::new("FrontSight", "Root", [-1.2, -32.0, 12.0], Rotator::default(), [1.0; 3]),
+                SkeletalSocket::new("EyeSocket2", "Root", [0.0, 20.0, 18.0], Rotator::default(), [1.0; 3]),
+            ],
+            vec!["Pistol_Body_Dahl", "Pistol_Barrel_Tediore"],
+        );
+        let weapon_ref = Placement::new([25.0, 12.5, -18.0], Rotator::new(0, 16384, 0), 1.0, [1.0; 3])
+            .affine()
+            .expect("weapon_ref");
+        let sight_delta = [-1.5f32, -3.2, 2.4];
+
+        let eye_cam = compute_eye_socket_camera_pos_uu(&weapon_ref, &iron_slot).expect("eye_cam");
+        let (dpos, drot) = ads_rig_camera_offset_for_arms(
+            WeaponFamily::Pistol,
+            CombatViewmodelPose::new(1.0, 0.0, 0.0),
+            Some(sight_delta),
+            Some(eye_cam),
+        );
+        assert!(
+            drot[0].abs() > 0.05 && drot[1].abs() > 0.05 && drot[2].abs() < 1e-6,
+            "non-coaxial iron sights must solve both pitch and yaw with zero roll: {drot:?}"
+        );
+
+        // Apply the exact weapon-origin-pivoted feel transform used by `ArmsLayer::compute_placement_for_pose`.
+        let pivot = [
+            weapon_ref.translation[0] + f64::from(sight_delta[0]),
+            weapon_ref.translation[1] + f64::from(sight_delta[1]),
+            weapon_ref.translation[2] + f64::from(sight_delta[2]),
+        ];
+        let mut weapon_pre_feel = weapon_ref;
+        weapon_pre_feel.translation = pivot;
+        let rot_only = feel_local_affine([0.0; 3], drot);
+        let to_pivot = Affine {
+            rows: Affine::IDENTITY.rows,
+            translation: [-pivot[0], -pivot[1], -pivot[2]],
+        };
+        let from_pivot = Affine {
+            rows: Affine::IDENTITY.rows,
+            translation: [
+                pivot[0] + f64::from(dpos[0]),
+                pivot[1] + f64::from(dpos[1]),
+                pivot[2] + f64::from(dpos[2]),
+            ],
+        };
+        let weapon_ads = weapon_pre_feel.then(&to_pivot).then(&rot_only).then(&from_pivot);
+
+        let (r_nx, r_ny, r_px, r_py) =
+            project_weapon_socket_1280x720(&vp, &weapon_ads, &iron_slot, "RearSight").expect("rear");
+        let (f_nx, f_ny, f_px, f_py) =
+            project_weapon_socket_1280x720(&vp, &weapon_ads, &iron_slot, "FrontSight").expect("front");
+        assert!(
+            r_nx.abs() < 0.005 && r_ny.abs() < 0.005 && (r_px - 640.0).abs() <= 1.0 && (r_py - 360.0).abs() <= 1.0,
+            "RearSight must project within 1 px of (640, 360): ndc=({r_nx:?},{r_ny:?}) px=({r_px:?},{r_py:?})"
+        );
+        assert!(
+            f_nx.abs() < 0.005 && f_ny.abs() < 0.005 && (f_px - 640.0).abs() <= 1.0 && (f_py - 360.0).abs() <= 1.0,
+            "FrontSight must project coaxially within 1 px of (640, 360): ndc=({f_nx:?},{f_ny:?}) px=({f_px:?},{f_py:?})"
+        );
+
+        // 2. Unrelated synthetic `eye_socket_camera_pos_uu` MUST NOT inherit the cached coaxial rotation.
+        let (_, unrelated_rot) = ads_rig_camera_offset_for_arms(
+            WeaponFamily::Pistol,
+            CombatViewmodelPose::new(1.0, 0.0, 0.0),
+            None,
+            Some([40.0, 10.0, -5.0]),
+        );
+        assert_eq!(unrelated_rot, [0.0; 3]);
+
+        // 3. Mounted optic (`EyeSocket1`) takes priority over underlying iron sights with ZERO barrel tilt.
+        let reflex_slot = synthetic_weapon_slot_with_sockets(
+            "Synth Dahl Reflex",
+            WeaponFamily::Pistol,
+            vec![
+                SkeletalSocket::new("RearSight", "Root", [0.0, -8.0, 12.0], Rotator::default(), [1.0; 3]),
+                SkeletalSocket::new("FrontSight", "Root", [0.0, -32.0, 10.0], Rotator::default(), [1.0; 3]),
+                SkeletalSocket::new("EyeSocket1", "Root", [0.0, -14.0, 16.5], Rotator::default(), [1.0; 3]),
+            ],
+            vec!["Pistol_Body_Dahl", "Pistol_Barrel_Dahl", "Pistol_Scope_Dahl"],
+        );
+        let reflex_al = compute_ads_sight_alignment(&weapon_ref, &reflex_slot).expect("reflex_al");
+        assert_eq!(reflex_al.coaxial_rot_rad, [0.0; 3]);
+        assert!((reflex_al.eye_cam_pos_uu[2] - (-1.5)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn scoped_vs_reflex_gestalt_classification_and_handoff_match_real_game_traces() {
+        // Exact 40/40 live-confirmed `bScoped` classification across cooked `Startup.upk` `*_Scope_*` fragments
+        // (`exact_scoped_pistol_trace.json`, `ads_and_use_ground_truth.json`).
+        let expected_gestalt: [(WeaponFamily, &str, WeaponOpticKind); 34] = [
+            // Pistol: 4 scoped, 4 reflex
+            (WeaponFamily::Pistol, "Pistol_Scope_Bandit", WeaponOpticKind::MagnifyingScope),
+            (WeaponFamily::Pistol, "Pistol_Scope_Hyperion", WeaponOpticKind::MagnifyingScope),
+            (WeaponFamily::Pistol, "Pistol_Scope_Tediore", WeaponOpticKind::MagnifyingScope),
+            (WeaponFamily::Pistol, "Pistol_Scope_Vladof", WeaponOpticKind::MagnifyingScope),
+            (WeaponFamily::Pistol, "Pistol_Scope_Dahl", WeaponOpticKind::ReflexSight),
+            (WeaponFamily::Pistol, "Pistol_Scope_Jakobs", WeaponOpticKind::ReflexSight),
+            (WeaponFamily::Pistol, "Pistol_Scope_Maliwan", WeaponOpticKind::ReflexSight),
+            (WeaponFamily::Pistol, "Pistol_Scope_Torgue", WeaponOpticKind::ReflexSight),
+            // SMG: 2 scoped, 3 reflex
+            (WeaponFamily::Smg, "SMG_Scope_Bandit", WeaponOpticKind::MagnifyingScope),
+            (WeaponFamily::Smg, "SMG_Scope_Tediore", WeaponOpticKind::MagnifyingScope),
+            (WeaponFamily::Smg, "SMG_Scope_Dahl", WeaponOpticKind::ReflexSight),
+            (WeaponFamily::Smg, "SMG_Scope_Hyperion", WeaponOpticKind::ReflexSight),
+            (WeaponFamily::Smg, "SMG_Scope_Maliwan", WeaponOpticKind::ReflexSight),
+            // Shotgun: 4 scoped, 1 reflex
+            (WeaponFamily::Shotgun, "SG_Scope_Bandit", WeaponOpticKind::MagnifyingScope),
+            (WeaponFamily::Shotgun, "SG_Scope_Hyperion", WeaponOpticKind::MagnifyingScope),
+            (WeaponFamily::Shotgun, "SG_Scope_Jakobs", WeaponOpticKind::MagnifyingScope),
+            (WeaponFamily::Shotgun, "SG_Scope_Tediore", WeaponOpticKind::MagnifyingScope),
+            (WeaponFamily::Shotgun, "SG_Scope_Torgue", WeaponOpticKind::ReflexSight),
+            // Assault Rifle: 3 scoped, 2 reflex
+            (WeaponFamily::AssaultRifle, "AR_Scope_Bandit", WeaponOpticKind::MagnifyingScope),
+            (WeaponFamily::AssaultRifle, "AR_Scope_Dahl", WeaponOpticKind::MagnifyingScope),
+            (WeaponFamily::AssaultRifle, "AR_Scope_Jakobs", WeaponOpticKind::MagnifyingScope),
+            (WeaponFamily::AssaultRifle, "AR_Scope_Torgue", WeaponOpticKind::ReflexSight),
+            (WeaponFamily::AssaultRifle, "AR_Scope_Vladof", WeaponOpticKind::ReflexSight),
+            // Launcher: 4 scoped, 1 reflex
+            (WeaponFamily::Launcher, "L_Scope_Bandit", WeaponOpticKind::MagnifyingScope),
+            (WeaponFamily::Launcher, "L_Scope_Maliwan", WeaponOpticKind::MagnifyingScope),
+            (WeaponFamily::Launcher, "L_Scope_Tediore", WeaponOpticKind::MagnifyingScope),
+            (WeaponFamily::Launcher, "L_Scope_Vladof", WeaponOpticKind::MagnifyingScope),
+            (WeaponFamily::Launcher, "L_Scope_Torgue", WeaponOpticKind::ReflexSight),
+            // Sniper Rifle: 5 scoped + Fremington's Edge; Buffalo/Longbow iron
+            (WeaponFamily::SniperRifle, "SR_Scope_Dahl", WeaponOpticKind::MagnifyingScope),
+            (WeaponFamily::SniperRifle, "SR_Scope_Hyperion", WeaponOpticKind::MagnifyingScope),
+            (WeaponFamily::SniperRifle, "SR_Scope_Jakobs", WeaponOpticKind::MagnifyingScope),
+            (WeaponFamily::SniperRifle, "SR_Scope_Maliwan", WeaponOpticKind::MagnifyingScope),
+            (WeaponFamily::SniperRifle, "SR_Scope_Vladof", WeaponOpticKind::MagnifyingScope),
+            (WeaponFamily::SniperRifle, "Sniper_Sight_None_Buffalo", WeaponOpticKind::IronSights),
+        ];
+        for (family, frag, want) in expected_gestalt {
+            assert_eq!(
+                gestalt_sight_fragment_optic_kind(family, frag),
+                want,
+                "{family:?} {frag}"
+            );
+        }
+
+        // Verify live-confirmed `ZoomTime = 0.20`, `ZoomedEndFOV`, `ZoomedFOVLerpPct`, and viewmodel hide handoff.
+        let scoped_pistol = synthetic_weapon_slot_with_sockets(
+            "Hyperion Scoped Pistol",
+            WeaponFamily::Pistol,
+            Vec::new(),
+            vec!["Pistol_Body_Hyperion", "Pistol_Scope_Hyperion"],
+        );
+        let h_scoped = scoped_pistol.scoped_ads_handoff(Some("Hyperion"));
+        assert!(h_scoped.is_scoped);
+        assert_eq!(h_scoped.optic_kind, WeaponOpticKind::MagnifyingScope);
+        assert!((h_scoped.zoom_time_s - 0.20).abs() < 1e-6);
+        assert!((h_scoped.zoomed_fov_lerp_pct - 0.35).abs() < 1e-6);
+        assert!((h_scoped.zoomed_end_fov_deg - 14.9701).abs() < 0.001);
+        assert!(!h_scoped.should_hide_viewmodel(0.72));
+        assert!(h_scoped.should_hide_viewmodel(0.83));
+        assert_eq!(h_scoped.scope_overlay_alpha(0.72), 0.0);
+        assert!((h_scoped.scope_overlay_alpha(0.92) - 1.0).abs() < 1e-6);
+
+        let mut ads_state = h_scoped.configured_ads_state(WeaponFamily::Pistol);
+        ads_state.blend = 0.83;
+        assert_eq!(ads_state.should_hide_viewmodel(), h_scoped.should_hide_viewmodel(0.83));
+
+        let reflex_pistol = synthetic_weapon_slot_with_sockets(
+            "Dahl Reflex Pistol",
+            WeaponFamily::Pistol,
+            Vec::new(),
+            vec!["Pistol_Body_Dahl", "Pistol_Scope_Dahl"],
+        );
+        let h_reflex = reflex_pistol.scoped_ads_handoff(Some("Dahl"));
+        assert!(!h_reflex.is_scoped);
+        assert_eq!(h_reflex.optic_kind, WeaponOpticKind::ReflexSight);
+        assert!((h_reflex.zoomed_end_fov_deg - 26.1780).abs() < 0.001);
+        assert_eq!(h_reflex.viewmodel_hide_blend, None);
+        assert!(!h_reflex.should_hide_viewmodel(1.0));
+        assert_eq!(h_reflex.scope_overlay_alpha(1.0), 0.0);
+
+        let scoped_sg = synthetic_weapon_slot_with_sockets(
+            "Hyperion Scoped Shotgun",
+            WeaponFamily::Shotgun,
+            Vec::new(),
+            vec!["SG_Body_Hyperion", "SG_Scope_Hyperion"],
+        );
+        let h_sg = scoped_sg.scoped_ads_handoff(Some("Hyperion"));
+        assert!(h_sg.is_scoped);
+        assert!((h_sg.zoomed_end_fov_deg - 17.9641).abs() < 0.001);
+
+        let scoped_ar = synthetic_weapon_slot_with_sockets(
+            "Dahl Scoped AR",
+            WeaponFamily::AssaultRifle,
+            Vec::new(),
+            vec!["AR_Body_Dahl", "AR_Scope_Dahl"],
+        );
+        let h_ar = scoped_ar.scoped_ads_handoff(Some("Dahl"));
+        assert!(h_ar.is_scoped);
+        assert_eq!(
+            h_ar.zoomed_fov_lerp_pct, 0.0,
+            "scoped AR sights use ZoomedFOVLerpPct = 0.0 in running BL2"
+        );
+    }
+
+    #[test]
+    fn running_and_sprinting_gun_posture_stays_straight_and_level() {
+        // Native sprint feel delta lowers cleanly forward with zero sideways yaw or roll cant.
+        for sb in [0.25f32, 0.5, 1.0] {
+            let (p, r) = native_arms_sprint_feel_delta(sb);
+            assert!(p[1].abs() < 1e-6, "sprint must not drag weapon sideways (sb={sb}): {p:?}");
+            assert!(p[2] < 0.0, "sprint must lower weapon (sb={sb}): {p:?}");
+            assert!(r[0] < 0.0, "sprint must pitch muzzle down (sb={sb}): {r:?}");
+            assert!(r[1].abs() < 1e-6, "sprint must not yaw left crookedly (sb={sb}): {r:?}");
+            assert!(r[2].abs() < 1e-6, "sprint must not roll crookedly (sb={sb}): {r:?}");
+        }
+
+        // Per-class sprint framing keeps zero yaw twist and <= 0.015 rad stride roll across all 6 classes.
+        for class in WeaponViewmodelClass::ALL {
+            for step in 0..12 {
+                let phase = (step as f32) * (std::f32::consts::TAU / 12.0);
+                let (pos, rot) = class_sprint_lower_offset(class, 1.0, phase);
+                assert!(pos[2] < -3.5, "{class:?} phase={phase}: {pos:?}");
+                assert!(rot[1].abs() < 1e-6, "{class:?} phase={phase} yaw must be 0: {rot:?}");
+                assert!(
+                    rot[2].abs() <= 0.015,
+                    "{class:?} phase={phase} roll must stay <= 0.015 rad: {rot:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires local Borderlands 2 installation"]
+    fn real_install_ads_projects_dahl_pistol_and_all_six_families_within_4px_of_center() {
+        use std::path::PathBuf;
+        use ow_core::ParityMode;
+        use ow_defs::identity::IdentityPolicy;
+        use crate::scene::SceneAssets;
+
+        let root = std::env::var_os("OPENWILLOW_BL2")
+            .or_else(|| std::env::var_os("OW_BL2_ROOT"))
+            .or_else(|| std::env::var_os("OW_GAME_DIR"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2")
+            });
+        let cooked = ow_core::install::cooked_or_join(&root).expect("cooked dir");
+        let mut defs = DefStore::open(
+            cooked.clone(),
+            IdentityPolicy::FirstInScanOrder,
+            ParityMode::Off,
+        )
+        .expect("DefStore");
+        let mut space = ObjectSpace::new();
+        let scene = Scene::empty("Glacial_P", SceneAssets::new(cooked.clone()));
+        let mut library = MaterialLibrary::default();
+        let (mut arms_layer, _rep) =
+            load_native_maya_arms(&cooked, &mut defs, &mut space, &scene, &mut library)
+                .expect("load_native_maya_arms");
+        let weapon_socket = arms_layer.weapon_socket().cloned().expect("weapon socket");
+        let r_hand_idx = arms_layer
+            .arms()
+            .mesh
+            .bone_index("R_Hand")
+            .expect("R_Hand bone");
+
+        let view = ViewPose {
+            eye: [0.0; 3],
+            rotation: Rotator::default(),
+            fly: false,
+        };
+        let dist3 = |a: [f64; 3], b: [f64; 3]| -> f64 {
+            let dx = a[0] - b[0];
+            let dy = a[1] - b[1];
+            let dz = a[2] - b[2];
+            sqrt_f64(dx * dx + dy * dy + dz * dz)
+        };
+        let ypr = |w: &Affine| -> (f64, f64, f64) {
+            let f = w.direction([0.0, -1.0, 0.0]);
+            let r = w.direction([1.0, 0.0, 0.0]);
+            let u = w.direction([0.0, 0.0, 1.0]);
+            let h = sqrt_f64(f[0] * f[0] + f[1] * f[1]);
+            (
+                atan2_f64(f[1], f[0]).to_degrees(),
+                atan2_f64(f[2], h).to_degrees(),
+                atan2_f64(r[2], u[2]).to_degrees(),
+            )
+        };
+
+        let mut verify_slot =
+            |label: &str, family: WeaponFamily, mfr: &str, slot: &WeaponVisualSlot, want_optic: Option<WeaponOpticKind>| {
+                if let Some(expected_optic) = want_optic {
+                    assert_eq!(
+                        slot.optic_kind(),
+                        expected_optic,
+                        "[{label}] optic_kind mismatch"
+                    );
+                }
+
+                // 1. Hipfire & full-sprint posture sanity (straight barrel, minimal roll, rigid hand lock).
+                arms_layer.set_unarmed(false);
+                arms_layer.set_weapon_family(family);
+                arms_layer.set_weapon_manufacturer(Some(mfr));
+                let _ = arms_layer.trigger_action(ArmsAction::Idle);
+                arms_layer.set_ads_blend(0.0);
+                arms_layer.set_walk_blend(0.0);
+                arms_layer.set_feel_offset(([0.0; 3], [0.0; 3]));
+                let hip_pose = arms_layer.arms_mut().advance_steps(30, 1.0 / 60.0).expect("hip pose");
+                let hip_place = arms_layer.compute_placement_for_pose(&hip_pose, &view).expect("hip place");
+                let hip_w = socket_world_affine(
+                    &arms_layer.arms().skeleton,
+                    &hip_pose,
+                    &hip_place,
+                    &weapon_socket.bone_name,
+                    &weapon_socket.placement(),
+                )
+                .expect("hip_w");
+                let hip_hand_sep = dist3(
+                    hip_pose.model[r_hand_idx].then(&hip_place).translation,
+                    hip_w.translation,
+                );
+                let (hy, _hp, hr) = ypr(&hip_w);
+                assert!(
+                    hy.abs() <= 1.0 && hr.abs() <= 1.5,
+                    "[{label}] hipfire must sit straight & level: yaw={hy:?} roll={hr:?}"
+                );
+
+                // Sprint feel delta keeps gun straight forward (no crooked sideways yaw or roll cant).
+                arms_layer.set_feel_offset(native_arms_sprint_feel_delta(1.0));
+                let spr_place = arms_layer.compute_placement_for_pose(&hip_pose, &view).expect("spr place");
+                let spr_w = socket_world_affine(
+                    &arms_layer.arms().skeleton,
+                    &hip_pose,
+                    &spr_place,
+                    &weapon_socket.bone_name,
+                    &weapon_socket.placement(),
+                )
+                .expect("spr_w");
+                let (sy, sp, sr) = ypr(&spr_w);
+                assert!(
+                    sy.abs() <= 1.0 && sp < -5.0 && sr.abs() <= 1.5,
+                    "[{label}] sprint carry must pitch down straight without crooked yaw/roll: ypr=({sy:?},{sp:?},{sr:?})"
+                );
+
+                // 2. Full ADS through exact `drawer.rs` path (after 30 steps + 1 live frame advance).
+                arms_layer.set_ads_blend(1.0);
+                arms_layer.set_walk_blend(0.0);
+                let _ = arms_layer.arms_mut().advance_steps(29, 1.0 / 60.0).expect("ads settle");
+                let ref_aff = arms_layer
+                    .ads_reference_weapon_in_camera_space()
+                    .expect("ads_reference_weapon_in_camera_space");
+                let eye_cam = compute_eye_socket_camera_pos_uu(&ref_aff, slot);
+                let sight_delta = arms_layer.native_sight_idle_weapon_delta();
+                let (dpos, drot) = ads_rig_camera_offset_for_arms(
+                    family,
+                    CombatViewmodelPose::new(1.0, 0.0, 0.0),
+                    sight_delta,
+                    eye_cam,
+                );
+                arms_layer.set_feel_offset((dpos, drot));
+                let ads_pose = arms_layer.arms_mut().advance_steps(1, 1.0 / 60.0).expect("ads frame");
+                let ads_place = arms_layer.compute_placement_for_pose(&ads_pose, &view).expect("ads place");
+                let ads_w = socket_world_affine(
+                    &arms_layer.arms().skeleton,
+                    &ads_pose,
+                    &ads_place,
+                    &weapon_socket.bone_name,
+                    &weapon_socket.placement(),
+                )
+                .expect("ads_w");
+                let ads_hand_sep = dist3(
+                    ads_pose.model[r_hand_idx].then(&ads_place).translation,
+                    ads_w.translation,
+                );
+                assert!(
+                    (ads_hand_sep - hip_hand_sep).abs() < 0.15,
+                    "[{label}] R_Hand detached during ADS: hip={hip_hand_sep:?} ads={ads_hand_sep:?}"
+                );
+
+                let fov = f64::from(foreground_fov_for_stance(family, false));
+                let vp = ArmsLayer::view_projection_with_fov(&view, (1280, 720), fov).expect("vp");
+
+                let has_eye1 = weapon_sight_socket_local_pos_uu(slot, "EyeSocket1").is_some();
+                let has_rear = weapon_sight_socket_local_pos_uu(slot, "RearSight").is_some();
+                let has_front = weapon_sight_socket_local_pos_uu(slot, "FrontSight").is_some();
+
+                let check_socket = |sname: &str| {
+                    let (nx, ny, px, py) = project_weapon_socket_1280x720(&vp, &ads_w, slot, sname)
+                        .unwrap_or_else(|| panic!("[{label}] failed to project {sname}"));
+                    let err_x = px - 640.0;
+                    let err_y = py - 360.0;
+                    let dp_deg = f64::from(drot[0]).to_degrees();
+                    let dy_deg = f64::from(drot[1]).to_degrees();
+                    println!(
+                        "AFTER [{label}] {sname}: ndc=({nx:?},{ny:?}) px=({px:?},{py:?}) err=({err_x:?},{err_y:?})px drot=({dp_deg:?},{dy_deg:?})deg"
+                    );
+                    assert!(
+                        nx.abs() < 0.015
+                            && ny.abs() < 0.015
+                            && err_x.abs() <= 4.0
+                            && err_y.abs() <= 4.0,
+                        "[{label}] {sname} must project within <= 4 px (|ndc| < 0.015) of (640, 360), got px=({px:?},{py:?}) ndc=({nx:?},{ny:?})"
+                    );
+                };
+
+                if has_eye1 {
+                    check_socket("EyeSocket1");
+                } else {
+                    assert!(
+                        has_rear || has_front,
+                        "[{label}] iron-sight weapon must have RearSight or FrontSight"
+                    );
+                    if has_rear {
+                        check_socket("RearSight");
+                    }
+                    if has_front {
+                        check_socket("FrontSight");
+                    }
+                }
+            };
+
+        // 1. Starter Dahl Pistol (`roll_bl2_starter_pistol`) + rolled starter loadout.
+        let mut base_cache: DetMap<String, NativeSkeletalMesh> = DetMap::new();
+        let starter_pistol = crate::loadout::roll_bl2_starter_pistol(
+            &cooked,
+            1,
+            crate::loadout::DEFAULT_LOADOUT_SEED,
+        )
+        .expect("roll_bl2_starter_pistol");
+        let (sp_vis, _) = assemble_weapon_slot_visual(
+            0,
+            &starter_pistol,
+            &mut defs,
+            &mut space,
+            &scene,
+            &mut library,
+            &mut base_cache,
+        )
+        .expect("assemble starter pistol");
+        verify_slot(
+            &format!("BL2_Starter:{}", starter_pistol.formatted_title()),
+            starter_pistol.weapon_type,
+            &starter_pistol.manufacturer,
+            &sp_vis,
+            Some(WeaponOpticKind::IronSights),
+        );
+
+        let rolled = crate::loadout::roll_starter_loadout(
+            &cooked,
+            crate::loadout::DEFAULT_LOADOUT_SEED,
+            crate::loadout::DEFAULT_LOADOUT_LEVEL,
+            None,
+        );
+        for (idx, s) in rolled.slots.iter().enumerate() {
+            let (vis, _) = assemble_weapon_slot_visual(
+                idx,
+                s,
+                &mut defs,
+                &mut space,
+                &scene,
+                &mut library,
+                &mut base_cache,
+            )
+            .expect("assemble rolled slot");
+            verify_slot(
+                &format!("Rolled[{idx}]:{}", s.formatted_title()),
+                s.weapon_type,
+                &s.manufacturer,
+                &vis,
+                None,
+            );
+        }
+
+        // 2. Cooked iron-sight, reflex, and scoped Gestalt weapons across ALL 6 families & ALL 8 manufacturers.
+        let gestalt_specs: [(WeaponFamily, &str, &[(&str, &[&str], Option<WeaponOpticKind>)]); 6] = [
+            (
+                WeaponFamily::Pistol,
+                "Weap_Pistol.GestaltDef_Pistol",
+                &[
+                    ("Dahl+Dahl_Iron", &["Pistol_Body_Dahl", "Pistol_Barrel_Dahl"], Some(WeaponOpticKind::IronSights)),
+                    ("Dahl+Tediore_Iron", &["Pistol_Body_Dahl", "Pistol_Barrel_Tediore"], Some(WeaponOpticKind::IronSights)),
+                    ("Tediore+Tediore_Iron", &["Pistol_Body_Tediore", "Pistol_Barrel_Tediore"], Some(WeaponOpticKind::IronSights)),
+                    ("Jakobs+Jakobs_Iron", &["Pistol_Body_Jakobs", "Pistol_Barrel_Jakobs"], Some(WeaponOpticKind::IronSights)),
+                    ("Hyperion+Hyperion_Iron", &["Pistol_Body_Hyperion", "Pistol_Barrel_Hyperion"], Some(WeaponOpticKind::IronSights)),
+                    ("Vladof+Vladof_Iron", &["Pistol_Body_Vladof", "Pistol_Barrel_Vladof"], Some(WeaponOpticKind::IronSights)),
+                    ("Maliwan+Maliwan_Iron", &["Pistol_Body_Maliwan", "Pistol_Barrel_Maliwan"], Some(WeaponOpticKind::IronSights)),
+                    ("Bandit+Bandit_Iron", &["Pistol_Body_Bandit", "Pistol_Barrel_Bandit"], Some(WeaponOpticKind::IronSights)),
+                    ("Torgue+Torgue_Iron", &["Pistol_Body_Torgue", "Pistol_Barrel_Torgue"], Some(WeaponOpticKind::IronSights)),
+                    ("Dahl+Dahl_Reflex", &["Pistol_Body_Dahl", "Pistol_Barrel_Dahl", "Pistol_Scope_Dahl"], Some(WeaponOpticKind::ReflexSight)),
+                    ("Hyperion+Hyperion_Scope", &["Pistol_Body_Hyperion", "Pistol_Barrel_Hyperion", "Pistol_Scope_Hyperion"], Some(WeaponOpticKind::MagnifyingScope)),
+                ],
+            ),
+            (
+                WeaponFamily::Smg,
+                "Weap_SMG.GestaltDef_SMG",
+                &[
+                    ("Dahl+Dahl_Iron", &["SMG_Body_Dahl", "SMG_Barrel_Dahl"], Some(WeaponOpticKind::IronSights)),
+                    ("DahlVar1+Dahl_Iron", &["SMG_Body_Dahl_Var1", "SMG_Barrel_Dahl"], Some(WeaponOpticKind::IronSights)),
+                    ("Tediore+Tediore_Iron", &["SMG_Body_Tediore", "SMG_Barrel_Tediore"], Some(WeaponOpticKind::IronSights)),
+                    ("Hyperion+Hyperion_Iron", &["SMG_Body_Hyperion", "SMG_Barrel_Hyperion"], Some(WeaponOpticKind::IronSights)),
+                    ("Maliwan+Maliwan_Iron", &["SMG_Body_Maliwan", "SMG_Barrel_Maliwan"], Some(WeaponOpticKind::IronSights)),
+                    ("Bandit+Bandit_Iron", &["SMG_Body_Bandit", "SMG_Barrel_Bandit"], Some(WeaponOpticKind::IronSights)),
+                    ("Hyperion+Hyperion_Reflex", &["SMG_Body_Hyperion", "SMG_Barrel_Hyperion", "SMG_Scope_Hyperion"], Some(WeaponOpticKind::ReflexSight)),
+                ],
+            ),
+            (
+                WeaponFamily::AssaultRifle,
+                "Weap_AssaultRifles.GestaltDef_AssaultRifle",
+                &[
+                    ("Dahl+Dahl_Iron", &["AR_Body_Dahl", "AR_Barrel_Dahl"], Some(WeaponOpticKind::IronSights)),
+                    ("Jakobs+Jakobs_Iron", &["AR_Body_Jakobs", "AR_Barrel_Jakobs"], Some(WeaponOpticKind::IronSights)),
+                    ("Vladof+Vladof_Iron", &["AR_Body_Vladof", "AR_Barrel_Vladof"], Some(WeaponOpticKind::IronSights)),
+                    ("Bandit+Bandit_Iron", &["AR_Body_Bandit", "AR_Barrel_Bandit"], Some(WeaponOpticKind::IronSights)),
+                    ("Torgue+Torgue_Iron", &["AR_Body_Torgue", "AR_Barrel_Torgue"], Some(WeaponOpticKind::IronSights)),
+                    ("Vladof+Vladof_Reflex", &["AR_Body_Vladof", "AR_Barrel_Vladof", "AR_Scope_Vladof"], Some(WeaponOpticKind::ReflexSight)),
+                    ("Dahl+Dahl_Scope", &["AR_Body_Dahl", "AR_Barrel_Dahl", "AR_Scope_Dahl"], Some(WeaponOpticKind::MagnifyingScope)),
+                ],
+            ),
+            (
+                WeaponFamily::Shotgun,
+                "Weap_Shotguns.GestaltDef_Shotgun",
+                &[
+                    ("Jakobs+Jakobs_Iron", &["SG_Body_Jakobs", "SG_Barrel_Jakobs"], Some(WeaponOpticKind::IronSights)),
+                    ("Hyperion+Hyperion_Iron", &["SG_Body_Hyperion", "SG_Barrel_Hyperion"], Some(WeaponOpticKind::IronSights)),
+                    ("Tediore+Tediore_Iron", &["SG_Body_Tediore", "SG_Barrel_Tediore"], Some(WeaponOpticKind::IronSights)),
+                    ("Bandit+Bandit_Iron", &["SG_Body_Bandit", "SG_Barrel_Bandit"], Some(WeaponOpticKind::IronSights)),
+                    ("Torgue+Torgue_Iron", &["SG_Body_Torgue", "SG_Barrel_Torgue"], Some(WeaponOpticKind::IronSights)),
+                    ("Bandit+Jakobs_Iron", &["SG_Body_Bandit", "SG_Barrel_Jakobs"], Some(WeaponOpticKind::IronSights)),
+                    ("Torgue+Torgue_Reflex", &["SG_Body_Torgue", "SG_Barrel_Torgue", "SG_Scope_Torgue"], Some(WeaponOpticKind::ReflexSight)),
+                    ("Hyperion+Hyperion_Scope", &["SG_Body_Hyperion", "SG_Barrel_Hyperion", "SG_Scope_Hyperion"], Some(WeaponOpticKind::MagnifyingScope)),
+                ],
+            ),
+            (
+                WeaponFamily::SniperRifle,
+                "Weap_SniperRifles.GestaltDef_SniperRifle",
+                &[
+                    ("Dahl+Dahl_Iron", &["SR_Body_Dahl", "SR_Barrel_Dahl"], None),
+                    ("Hyperion+Hyperion_Iron", &["SR_Body_Hyperion", "SR_Barrel_Hyperion"], None),
+                    ("Jakobs+Jakobs_Iron", &["SR_Body_Jakobs", "SR_Barrel_Jakobs"], None),
+                    ("Vladof+Vladof_Iron", &["SR_Body_Vladof", "SR_Barrel_Vladof"], None),
+                    ("Maliwan+Maliwan_Iron", &["SR_Body_Maliwan", "SR_Barrel_Maliwan"], None),
+                    ("Dahl+Dahl_Scope", &["SR_Body_Dahl", "SR_Barrel_Dahl", "SR_Scope_Dahl"], Some(WeaponOpticKind::MagnifyingScope)),
+                ],
+            ),
+            (
+                WeaponFamily::Launcher,
+                "Weap_Launchers.GestaltDef_Launcher",
+                &[
+                    ("Torgue+Torgue_Iron", &["L_Body_Torgue", "L_Barrel_Torgue"], None),
+                    ("Bandit+Bandit_Iron", &["L_Body_Bandit", "L_Barrel_Bandit"], None),
+                    ("Vladof+Vladof_Iron", &["L_Body_Vladof", "L_Barrel_Vladof"], None),
+                    ("Maliwan+Maliwan_Iron", &["L_Body_Maliwan", "L_Barrel_Maliwan"], None),
+                    ("Tediore+Tediore_Iron", &["L_Body_Tediore", "L_Barrel_Tediore"], None),
+                    ("Torgue+Torgue_Reflex", &["L_Body_Torgue", "L_Barrel_Torgue", "L_Scope_Torgue"], Some(WeaponOpticKind::ReflexSight)),
+                    ("Maliwan+Maliwan_Scope", &["L_Body_Maliwan", "L_Barrel_Maliwan", "L_Scope_Maliwan"], Some(WeaponOpticKind::MagnifyingScope)),
+                ],
+            ),
+        ];
+
+        for (family, gestalt_path, cases) in gestalt_specs {
+            let def_parsed = ObjectPath::parse(gestalt_path).expect("parse gestalt path");
+            let def_obj = defs
+                .find(&mut space, &def_parsed)
+                .expect("find gestalt def")
+                .expect("gestalt def object");
+            let Origin::Export { package: def_pkg_id, index: def_idx } =
+                space.heap.get(def_obj).expect("heap get").origin
+            else {
+                panic!("gestalt def is not an export");
+            };
+            let def_pkg = defs.packages().get(def_pkg_id);
+            let def = decode_gestalt_def(def_pkg, def_idx).expect("decode gestalt def");
+            let native = lod0_to_skeletal_mesh(def_pkg, def.skeletal_mesh_ref).expect("lod0");
+            for &(case_name, frags, want_optic) in cases {
+                let assembled = filter_gestalt_mesh(&native, &def, frags).expect("filter gestalt");
+                let mfr = case_name
+                    .split('+')
+                    .next()
+                    .unwrap_or("Dahl")
+                    .trim_end_matches("Var1");
+                let visual =
+                    WeaponVisualSlot::from_assembled(case_name, family, assembled, Vec::new())
+                        .expect("slot");
+                verify_slot(
+                    &format!("{family:?}/{case_name}"),
+                    family,
+                    mfr,
+                    &visual,
+                    want_optic,
+                );
+            }
+        }
     }
 }
