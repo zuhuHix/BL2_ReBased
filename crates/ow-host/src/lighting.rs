@@ -1047,8 +1047,82 @@ impl PostProcessSettings {
     }
 }
 
+/// Per-field UE3 `FPostProcessSettings::bOverride_*` mask governing which properties of a
+/// [`BoundedPostProcessVolume`] overwrite inherited lower-priority / `WorldInfo` settings during
+/// spatial priority stacking.
+///
+/// UE3 `Default__PostProcessVolume.Settings` defaults (`Engine.upk`) enable bloom/scene grading
+/// overrides while leaving `bOverride_Scene_Colorize`, `bOverride_Scene_TonemapperScale`, and
+/// `bOverride_Scene_ColorGradingLUT` `false` unless explicitly enabled, so a higher-priority volume
+/// with `bOverride_Scene_Colorize = false` (e.g. `Sanctuary_Light.PostProcessVolume_1`) or
+/// `bOverride_Bloom_Tint = false` (e.g. `Glacial_P.PostProcessVolume_0`) preserves inherited values
+/// instead of clobbering them with CDO defaults.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PostProcessOverrideMask {
+    pub enable_bloom: bool,
+    pub bloom_scale: bool,
+    pub bloom_threshold: bool,
+    pub bloom_tint: bool,
+    pub tonemapper_scale: bool,
+    pub desaturation: bool,
+    pub shadows: bool,
+    pub mid_tones: bool,
+    pub high_lights: bool,
+    pub colorize: bool,
+    pub rim_shader_color: bool,
+    pub color_grading_lut: bool,
+}
+
+impl Default for PostProcessOverrideMask {
+    fn default() -> Self {
+        Self::all()
+    }
+}
+
+impl PostProcessOverrideMask {
+    /// All fields override (default for manually constructed [`BoundedPostProcessVolume::new`] so
+    /// existing synthetic callers remain 100% backwards compatible).
+    pub const fn all() -> Self {
+        Self {
+            enable_bloom: true,
+            bloom_scale: true,
+            bloom_threshold: true,
+            bloom_tint: true,
+            tonemapper_scale: true,
+            desaturation: true,
+            shadows: true,
+            mid_tones: true,
+            high_lights: true,
+            colorize: true,
+            rim_shader_color: true,
+            color_grading_lut: true,
+        }
+    }
+
+    /// UE3 `Engine.upk` `Default__PostProcessVolume.Settings` `bOverride_*` defaults:
+    /// bloom/grading flags default to `true`, while `Scene_Colorize`, `Scene_TonemapperScale`,
+    /// `Scene_ColorGradingLUT`, and `RimShader_Color` default to `false` unless explicitly enabled.
+    pub const fn ue3_defaults() -> Self {
+        Self {
+            enable_bloom: true,
+            bloom_scale: true,
+            bloom_threshold: true,
+            bloom_tint: true,
+            tonemapper_scale: false,
+            desaturation: true,
+            shadows: true,
+            mid_tones: true,
+            high_lights: true,
+            colorize: false,
+            rim_shader_color: false,
+            color_grading_lut: false,
+        }
+    }
+}
+
 /// Bounded spatial `PostProcessVolume` pairing [`PostProcessSettings`] with an axis-aligned world-space box
-/// (`bounds_min_uu..=bounds_max_uu`), outer fade distance (`blend_radius_uu`), and blend weight (`blend_weight`)
+/// (`bounds_min_uu..=bounds_max_uu`), outer fade distance (`blend_radius_uu`), blend weight (`blend_weight`),
+/// and UE3 `bOverride_*` stacking mask (`override_mask`)
 /// (`docs/verification/SANCTUARY_SCENE_IMPORT_GAPS.md:45-46,129`; **UNVERIFIED** host approximation for UE3
 /// brush bounds + `BlendRadius` / `BlendWeight`).
 #[non_exhaustive]
@@ -1059,10 +1133,12 @@ pub struct BoundedPostProcessVolume {
     pub bounds_max_uu: [f32; 3],
     pub blend_radius_uu: f32,
     pub blend_weight: f32,
+    pub override_mask: PostProcessOverrideMask,
 }
 
 impl BoundedPostProcessVolume {
-    /// Constructs a bounded volume with `blend_weight = 1.0` and `settings.b_unbound = false`.
+    /// Constructs a bounded volume with `blend_weight = 1.0`, `settings.b_unbound = false`, and
+    /// `override_mask = PostProcessOverrideMask::all()`.
     pub fn new(
         mut settings: PostProcessSettings,
         bounds_min_uu: [f32; 3],
@@ -1076,12 +1152,19 @@ impl BoundedPostProcessVolume {
             bounds_max_uu,
             blend_radius_uu,
             blend_weight: 1.0,
+            override_mask: PostProcessOverrideMask::all(),
         }
     }
 
     /// Overrides the maximum blend weight in `[0.0, 1.0]`.
     pub fn with_blend_weight(mut self, blend_weight: f32) -> Self {
         self.blend_weight = blend_weight;
+        self
+    }
+
+    /// Sets the UE3 `bOverride_*` mask applied when stacking this volume over lower-priority settings.
+    pub fn with_override_mask(mut self, override_mask: PostProcessOverrideMask) -> Self {
+        self.override_mask = override_mask;
         self
     }
 
@@ -1133,7 +1216,13 @@ impl BoundedPostProcessVolume {
 }
 
 fn lerp_f32(a: f32, b: f32, w: f32) -> f32 {
-    a + (b - a) * w
+    if w <= 0.0 {
+        a
+    } else if w >= 1.0 {
+        b
+    } else {
+        a + (b - a) * w
+    }
 }
 
 fn lerp_rgb(a: [f32; 3], b: [f32; 3], w: f32) -> [f32; 3] {
@@ -1144,25 +1233,35 @@ fn lerp_rgb(a: [f32; 3], b: [f32; 3], w: f32) -> [f32; 3] {
     ]
 }
 
-fn blend_post_process(base: &PostProcessSettings, over: &PostProcessSettings, w: f32) -> PostProcessSettings {
+fn blend_post_process_masked(
+    base: &PostProcessSettings,
+    over: &PostProcessSettings,
+    mask: PostProcessOverrideMask,
+    w: f32,
+) -> PostProcessSettings {
     let w = if w.is_finite() { w.clamp(0.0, 1.0) } else { 0.0 };
     if w <= 0.0 {
         return base.clone();
     }
     let over_s = over.sanitized();
-    let rim_shader_color = match (base.rim_shader_color, over_s.rim_shader_color) {
-        (Some(a), Some(b)) => Some(lerp_rgb(a, b, w)),
-        (None, Some(b)) => Some(lerp_rgb([0.0, 0.0, 0.0], b, w)),
-        (Some(a), None) => {
-            if w >= 1.0 {
-                None
-            } else {
-                Some(lerp_rgb(a, [0.0, 0.0, 0.0], w))
+    let rim_shader_color = if mask.rim_shader_color {
+        match (base.rim_shader_color, over_s.rim_shader_color) {
+            (Some(a), Some(b)) => Some(lerp_rgb(a, b, w)),
+            (None, Some(b)) => Some(lerp_rgb([0.0, 0.0, 0.0], b, w)),
+            (Some(a), None) => {
+                if w >= 1.0 {
+                    None
+                } else {
+                    Some(lerp_rgb(a, [0.0, 0.0, 0.0], w))
+                }
             }
+            (None, None) => None,
         }
-        (None, None) => None,
+    } else {
+        base.rim_shader_color
     };
     let take_discrete = w >= 0.5;
+    let take_lut = mask.color_grading_lut && take_discrete && over_s.color_grading_lut.is_some();
     PostProcessSettings {
         source: if take_discrete && !over_s.source.is_empty() {
             over_s.source.clone()
@@ -1171,24 +1270,64 @@ fn blend_post_process(base: &PostProcessSettings, over: &PostProcessSettings, w:
         },
         b_unbound: if take_discrete { over_s.b_unbound } else { base.b_unbound },
         priority: if take_discrete { over_s.priority } else { base.priority },
-        enable_bloom: if take_discrete { over_s.enable_bloom } else { base.enable_bloom },
-        bloom_scale: lerp_f32(base.bloom_scale, over_s.bloom_scale, w),
-        bloom_threshold: lerp_f32(base.bloom_threshold, over_s.bloom_threshold, w),
-        bloom_tint: lerp_rgb(base.bloom_tint, over_s.bloom_tint, w),
-        tonemapper_scale: lerp_f32(base.tonemapper_scale, over_s.tonemapper_scale, w),
-        desaturation: lerp_f32(base.desaturation, over_s.desaturation, w),
-        shadows: lerp_rgb(base.shadows, over_s.shadows, w),
-        mid_tones: lerp_rgb(base.mid_tones, over_s.mid_tones, w),
-        high_lights: lerp_rgb(base.high_lights, over_s.high_lights, w),
-        colorize: lerp_rgb(base.colorize, over_s.colorize, w),
+        enable_bloom: if mask.enable_bloom && take_discrete {
+            over_s.enable_bloom
+        } else {
+            base.enable_bloom
+        },
+        bloom_scale: if mask.bloom_scale {
+            lerp_f32(base.bloom_scale, over_s.bloom_scale, w)
+        } else {
+            base.bloom_scale
+        },
+        bloom_threshold: if mask.bloom_threshold {
+            lerp_f32(base.bloom_threshold, over_s.bloom_threshold, w)
+        } else {
+            base.bloom_threshold
+        },
+        bloom_tint: if mask.bloom_tint {
+            lerp_rgb(base.bloom_tint, over_s.bloom_tint, w)
+        } else {
+            base.bloom_tint
+        },
+        tonemapper_scale: if mask.tonemapper_scale {
+            lerp_f32(base.tonemapper_scale, over_s.tonemapper_scale, w)
+        } else {
+            base.tonemapper_scale
+        },
+        desaturation: if mask.desaturation {
+            lerp_f32(base.desaturation, over_s.desaturation, w)
+        } else {
+            base.desaturation
+        },
+        shadows: if mask.shadows {
+            lerp_rgb(base.shadows, over_s.shadows, w)
+        } else {
+            base.shadows
+        },
+        mid_tones: if mask.mid_tones {
+            lerp_rgb(base.mid_tones, over_s.mid_tones, w)
+        } else {
+            base.mid_tones
+        },
+        high_lights: if mask.high_lights {
+            lerp_rgb(base.high_lights, over_s.high_lights, w)
+        } else {
+            base.high_lights
+        },
+        colorize: if mask.colorize {
+            lerp_rgb(base.colorize, over_s.colorize, w)
+        } else {
+            base.colorize
+        },
         rim_shader_color,
         has_explicit_settings: base.has_explicit_settings || over_s.has_explicit_settings,
-        color_grading_lut: if take_discrete && over_s.color_grading_lut.is_some() {
+        color_grading_lut: if take_lut {
             over_s.color_grading_lut.clone()
         } else {
             base.color_grading_lut.clone()
         },
-        color_grading_lut_holder: if take_discrete && over_s.color_grading_lut.is_some() {
+        color_grading_lut_holder: if take_lut {
             over_s.color_grading_lut_holder
         } else {
             base.color_grading_lut_holder
@@ -1212,8 +1351,8 @@ impl PostProcessVolumeSet {
 
     /// Evaluates the effective [`PostProcessSettings`] at world position `pos_uu` by starting from
     /// `self.global` and blending every active bounded volume over it in ascending `priority` order
-    /// (higher priority wins; distance falloff controlled by each volume's `blend_radius_uu` and
-    /// `blend_weight`; non-finite `pos_uu` returns `self.global.sanitized()`).
+    /// (higher priority wins, respecting each volume's UE3 `bOverride_*` mask; distance falloff
+    /// controlled by `blend_radius_uu` and `blend_weight`; non-finite `pos_uu` returns `self.global.sanitized()`).
     pub fn sample_post_process_at(&self, pos_uu: [f32; 3]) -> PostProcessSettings {
         let mut blended = self.global.sanitized();
         if !pos_uu.iter().all(|c| c.is_finite()) || self.bounded.is_empty() {
@@ -1236,7 +1375,7 @@ impl PostProcessVolumeSet {
                 .then_with(|| a.0.cmp(&b.0))
         });
         for (_, weight, vol) in active {
-            blended = blend_post_process(&blended, &vol.settings, weight);
+            blended = blend_post_process_masked(&blended, &vol.settings, vol.override_mask, weight);
         }
         blended.sanitized()
     }
@@ -1773,10 +1912,10 @@ impl SceneLights {
         let eye_finite = eye.iter().all(|c| c.is_finite());
 
         // Collect all active enabled volumes: unbound (weight 1.0) + bounded with positive spatial weight.
-        let mut active: Vec<(usize, f32, &PostProcessSettings)> = Vec::new();
+        let mut active: Vec<(usize, f32, PostProcessOverrideMask, &PostProcessSettings)> = Vec::new();
         for (idx, vol) in self.post_process_volumes.iter().enumerate() {
             if vol.b_unbound {
-                active.push((idx, 1.0, vol));
+                active.push((idx, 1.0, PostProcessOverrideMask::all(), vol));
             }
         }
         let unbound_offset = self.post_process_volumes.len();
@@ -1784,7 +1923,7 @@ impl SceneLights {
             for (idx, bvol) in self.bounded_post_process_volumes.iter().enumerate() {
                 let w = bvol.weight_at(eye);
                 if w > 0.0 {
-                    active.push((unbound_offset + idx, w, &bvol.settings));
+                    active.push((unbound_offset + idx, w, bvol.override_mask, &bvol.settings));
                 }
             }
         }
@@ -1815,15 +1954,15 @@ impl SceneLights {
             .unwrap_or_default();
 
         active.sort_by(|a, b| {
-            let pa = if a.2.priority.is_finite() { a.2.priority } else { 0.0 };
-            let pb = if b.2.priority.is_finite() { b.2.priority } else { 0.0 };
+            let pa = if a.3.priority.is_finite() { a.3.priority } else { 0.0 };
+            let pb = if b.3.priority.is_finite() { b.3.priority } else { 0.0 };
             pa.total_cmp(&pb)
-                .then_with(|| a.2.source.cmp(&b.2.source))
+                .then_with(|| a.3.source.cmp(&b.3.source))
                 .then_with(|| a.0.cmp(&b.0))
         });
 
-        for (_, weight, settings) in active {
-            blended = blend_post_process(&blended, settings, weight);
+        for (_, weight, mask, settings) in active {
+            blended = blend_post_process_masked(&blended, settings, mask, weight);
         }
         blended.sanitized()
     }
@@ -2449,7 +2588,9 @@ fn read_height_fog_raw(
         let brightness = read_float(space, o, "LightBrightness").unwrap_or(1.0);
         let density = read_float(space, o, "Density")?;
         let start_distance = read_float(space, o, "StartDistance").unwrap_or(0.0);
-        let extinction_distance = read_float(space, o, "ExtinctionDistance").unwrap_or(100_000.0);
+        // UE3 Default__HeightFogComponent.ExtinctionDistance = 100_000_000.0 (confirmed live in
+        // Borderlands2.exe on Glacial_P.HeightFog_0 where ExtinctionDistance is omitted in the export).
+        let extinction_distance = read_float(space, o, "ExtinctionDistance").unwrap_or(100_000_000.0);
         if !height.is_finite()
             || !color.iter().all(|c| c.is_finite())
             || !brightness.is_finite()
@@ -2493,7 +2634,7 @@ fn read_height_fog_raw(
     let mut brightness = 1.0f32;
     let mut density: Option<f32> = None;
     let mut start_distance = 0.0f32;
-    let mut extinction_distance = 100_000.0f32;
+    let mut extinction_distance = 100_000_000.0f32;
     for e in &tagged.entries {
         match (e.name.as_str(), &e.value) {
             ("bEnabled", PropValue::Bool(b)) => enabled = *b,
@@ -3415,18 +3556,52 @@ fn inspect_serialized_pp_tags(pkg: &Package, index: i32, prop_name: &str) -> Raw
     }
 }
 
-/// Parses a `PostProcessSettings` struct directly from raw tagged `PropEntry` fields (fallback for
-/// minimal/synthetic packages without full Engine CDO schemas).
-fn parse_post_process_tagged_fields(
+/// Parses a `PostProcessSettings` struct and its UE3 `bOverride_*` mask directly from raw tagged
+/// `PropEntry` fields (fallback for minimal/synthetic packages without full Engine CDO schemas).
+///
+/// Any explicitly serialized `bOverride_*` boolean is honored verbatim; in CDO-less synthetic
+/// packages where a property tag (e.g. `Scene_TonemapperScale`, `Scene_Colorize`, `RimShader_Color`,
+/// `ColorGrading_LookupTable`) is authored without a corresponding `bOverride_*` tag, that field's
+/// override bit defaults to `true`.
+fn parse_post_process_tagged_fields_with_mask(
     defs: &DefStore,
     scene: &Scene,
     package: PackageId,
     fields: &[PropEntry],
-) -> PostProcessSettings {
+) -> (PostProcessSettings, PostProcessOverrideMask) {
     let mut out = PostProcessSettings::default();
+    let mut mask = PostProcessOverrideMask::ue3_defaults();
+    let mut explicit_override_tonemap = None;
+    let mut explicit_override_colorize = None;
+    let mut explicit_override_rim = None;
+    let mut explicit_override_lut = None;
     out.has_explicit_settings = !fields.is_empty();
     for f in fields {
         match (f.name.as_str(), &f.value) {
+            ("bOverride_EnableBloom", PropValue::Bool(b)) => mask.enable_bloom = *b,
+            ("bOverride_Bloom_Scale", PropValue::Bool(b)) => mask.bloom_scale = *b,
+            ("bOverride_Bloom_Threshold", PropValue::Bool(b)) => mask.bloom_threshold = *b,
+            ("bOverride_Bloom_Tint", PropValue::Bool(b)) => mask.bloom_tint = *b,
+            ("bOverride_Scene_TonemapperScale", PropValue::Bool(b)) => {
+                explicit_override_tonemap = Some(*b);
+                mask.tonemapper_scale = *b;
+            }
+            ("bOverride_Scene_Desaturation", PropValue::Bool(b)) => mask.desaturation = *b,
+            ("bOverride_Scene_Shadows", PropValue::Bool(b)) => mask.shadows = *b,
+            ("bOverride_Scene_MidTones", PropValue::Bool(b)) => mask.mid_tones = *b,
+            ("bOverride_Scene_HighLights", PropValue::Bool(b)) => mask.high_lights = *b,
+            ("bOverride_Scene_Colorize", PropValue::Bool(b)) => {
+                explicit_override_colorize = Some(*b);
+                mask.colorize = *b;
+            }
+            ("bOverride_OverrideRimShaderColor", PropValue::Bool(b)) => {
+                explicit_override_rim = Some(*b);
+                mask.rim_shader_color = *b;
+            }
+            ("bOverride_Scene_ColorGradingLUT", PropValue::Bool(b)) => {
+                explicit_override_lut = Some(*b);
+                mask.color_grading_lut = *b;
+            }
             ("bEnableBloom", PropValue::Bool(b)) => out.enable_bloom = *b,
             ("Bloom_Scale", PropValue::Float(v)) if v.is_finite() => out.bloom_scale = *v,
             ("Bloom_Threshold", PropValue::Float(v)) if v.is_finite() => out.bloom_threshold = *v,
@@ -3435,7 +3610,12 @@ fn parse_post_process_tagged_fields(
                     out.bloom_tint = rgb;
                 }
             }
-            ("Scene_TonemapperScale", PropValue::Float(v)) if v.is_finite() => out.tonemapper_scale = *v,
+            ("Scene_TonemapperScale", PropValue::Float(v)) if v.is_finite() => {
+                out.tonemapper_scale = *v;
+                if explicit_override_tonemap.is_none() {
+                    mask.tonemapper_scale = true;
+                }
+            }
             ("Scene_Desaturation", PropValue::Float(v)) if v.is_finite() => out.desaturation = *v,
             ("Scene_Shadows", PropValue::Struct { fields: vf, .. }) => {
                 if let Some(rgb) = tagged_vec3_or_linear_fields(vf) {
@@ -3457,6 +3637,9 @@ fn parse_post_process_tagged_fields(
                     && rgb[0].max(rgb[1]).max(rgb[2]) > 1e-4
                 {
                     out.colorize = rgb;
+                    if explicit_override_colorize.is_none() {
+                        mask.colorize = true;
+                    }
                 }
             }
             ("RimShader_Color", PropValue::Struct { fields: rf, .. }) => {
@@ -3464,6 +3647,9 @@ fn parse_post_process_tagged_fields(
                     && rgb[0].max(rgb[1]).max(rgb[2]) > 1e-4
                 {
                     out.rim_shader_color = Some(rgb);
+                    if explicit_override_rim.is_none() {
+                        mask.rim_shader_color = true;
+                    }
                 }
             }
             ("ColorGrading_LookupTable", PropValue::Object(obj_idx)) if *obj_idx != 0 => {
@@ -3479,12 +3665,54 @@ fn parse_post_process_tagged_fields(
                 } else {
                     None
                 };
+                if explicit_override_lut.is_none() {
+                    mask.color_grading_lut = true;
+                }
                 let _ = scene;
             }
             _ => {}
         }
     }
-    out
+    if !mask.colorize {
+        out.colorize = [1.0, 1.0, 1.0];
+    }
+    if !mask.tonemapper_scale {
+        out.tonemapper_scale = 1.0;
+    }
+    if !mask.rim_shader_color {
+        out.rim_shader_color = None;
+    }
+    (out, mask)
+}
+
+/// Parses UE3 `bOverride_*` booleans from a `DefStore`-decoded `PostProcessSettings` struct value.
+fn parse_post_process_override_mask(
+    space: &ObjectSpace,
+    pp_val: &Value,
+    raw: &RawPostProcessTags,
+) -> PostProcessOverrideMask {
+    let mut mask = PostProcessOverrideMask::ue3_defaults();
+    let read_flag = |name: &str, default: bool| -> bool {
+        match struct_field(space, pp_val, name) {
+            Some(Value::Bool(b)) => *b,
+            _ => default,
+        }
+    };
+    mask.enable_bloom = read_flag("bOverride_EnableBloom", mask.enable_bloom);
+    mask.bloom_scale = read_flag("bOverride_Bloom_Scale", mask.bloom_scale);
+    mask.bloom_threshold = read_flag("bOverride_Bloom_Threshold", mask.bloom_threshold);
+    mask.bloom_tint = read_flag("bOverride_Bloom_Tint", mask.bloom_tint);
+    mask.tonemapper_scale = read_flag("bOverride_Scene_TonemapperScale", mask.tonemapper_scale);
+    mask.desaturation = read_flag("bOverride_Scene_Desaturation", mask.desaturation);
+    mask.shadows = read_flag("bOverride_Scene_Shadows", mask.shadows);
+    mask.mid_tones = read_flag("bOverride_Scene_MidTones", mask.mid_tones);
+    mask.high_lights = read_flag("bOverride_Scene_HighLights", mask.high_lights);
+    mask.colorize = read_flag("bOverride_Scene_Colorize", mask.colorize);
+    mask.color_grading_lut = read_flag("bOverride_Scene_ColorGradingLUT", mask.color_grading_lut);
+    let override_rim_flag = read_flag("bOverride_OverrideRimShaderColor", false);
+    let enable_rim_override = read_flag("bOverrideRimShaderColor", false);
+    mask.rim_shader_color = override_rim_flag && (enable_rim_override || raw.explicit_rim_shader_color.is_some());
+    mask
 }
 
 /// Applies explicit serialized tag metadata (`has_explicit_settings`, `Scene_Colorize`, and
@@ -3523,7 +3751,17 @@ fn read_world_info_post_process(
             return Ok(None);
         };
         let mut settings = parse_post_process_struct(defs, space, scene, pp_val);
+        let mask = parse_post_process_override_mask(space, pp_val, &raw);
         apply_raw_pp_metadata(&mut settings, &raw);
+        if !mask.colorize {
+            settings.colorize = [1.0, 1.0, 1.0];
+        }
+        if !mask.tonemapper_scale {
+            settings.tonemapper_scale = 1.0;
+        }
+        if !mask.rim_shader_color {
+            settings.rim_shader_color = None;
+        }
         settings.source = format!("{level}:{path}");
         settings.b_unbound = true;
         settings.priority = 0.0;
@@ -3538,7 +3776,7 @@ fn read_world_info_post_process(
         .iter()
         .find_map(|e| match (e.name.as_str(), &e.value) {
             ("DefaultPostProcessSettings", PropValue::Struct { fields, .. }) => {
-                Some(parse_post_process_tagged_fields(defs, scene, package, fields))
+                Some(parse_post_process_tagged_fields_with_mask(defs, scene, package, fields).0)
             }
             _ => None,
         })
@@ -3607,7 +3845,7 @@ fn read_post_process_volume(
         }
     }
 
-    let settings = if let Ok(actor) = defs.load_export(space, package, index, PropertyPrefix::PlacedActor) {
+    let (settings, override_mask) = if let Ok(actor) = defs.load_export(space, package, index, PropertyPrefix::PlacedActor) {
         if matches!(read_bool(space, actor, "bEnabled"), Ok(false)) {
             return Ok(None);
         }
@@ -3643,11 +3881,21 @@ fn read_post_process_volume(
             return Ok(None);
         };
         let mut settings = parse_post_process_struct(defs, space, scene, pp_val);
+        let mask = parse_post_process_override_mask(space, pp_val, &raw);
         apply_raw_pp_metadata(&mut settings, &raw);
+        if !mask.colorize {
+            settings.colorize = [1.0, 1.0, 1.0];
+        }
+        if !mask.tonemapper_scale {
+            settings.tonemapper_scale = 1.0;
+        }
+        if !mask.rim_shader_color {
+            settings.rim_shader_color = None;
+        }
         settings.source = format!("{level}:{path}");
         settings.b_unbound = b_unbound;
         settings.priority = if priority.is_finite() { priority } else { 0.0 };
-        settings
+        (settings, mask)
     } else {
         // Raw tagged fallback for minimal/synthetic packages without Engine CDO schemas.
         let Some(entries) = raw.actor_entries.as_deref() else {
@@ -3656,14 +3904,16 @@ fn read_post_process_volume(
         let mut enabled = true;
         let mut b_unbound = false;
         let mut priority = 0.0f32;
-        let mut parsed_settings: Option<PostProcessSettings> = None;
+        let mut parsed: Option<(PostProcessSettings, PostProcessOverrideMask)> = None;
         for e in entries {
             match (e.name.as_str(), &e.value) {
                 ("bEnabled", PropValue::Bool(b)) => enabled = *b,
                 ("bUnbound", PropValue::Bool(b)) => b_unbound = *b,
                 ("Priority", PropValue::Float(f)) if f.is_finite() => priority = *f,
                 ("Settings", PropValue::Struct { fields, .. }) => {
-                    parsed_settings = Some(parse_post_process_tagged_fields(defs, scene, package, fields));
+                    parsed = Some(parse_post_process_tagged_fields_with_mask(
+                        defs, scene, package, fields,
+                    ));
                 }
                 _ => {}
             }
@@ -3671,13 +3921,13 @@ fn read_post_process_volume(
         if !enabled {
             return Ok(None);
         }
-        let Some(mut settings) = parsed_settings else {
+        let Some((mut settings, mask)) = parsed else {
             return Ok(None);
         };
         settings.source = format!("{level}:{path}");
         settings.b_unbound = b_unbound;
         settings.priority = priority;
-        settings
+        (settings, mask)
     };
 
     let bounded = if !settings.b_unbound {
@@ -3695,6 +3945,7 @@ fn read_post_process_volume(
         .map(|(min_uu, max_uu)| {
             BoundedPostProcessVolume::new(settings.clone(), min_uu, max_uu, blend_radius)
                 .with_blend_weight(blend_weight)
+                .with_override_mask(override_mask)
         })
     } else {
         None
@@ -5269,5 +5520,211 @@ mod wf4_tests {
                 sampled.source
             );
         }
+    }
+
+    #[test]
+    fn p5_09_post_process_override_mask_preserves_unoverridden_fields_across_priority_stack() {
+        // Synthetic UE3 bOverride_* stacking test (invented values only, AGENTS.md rule 9):
+        // - WorldInfo default sets tonemapper_scale = 1.5, bloom_tint = [0.6, 0.9, 1.0].
+        // - Priority 1 volume sets bOverride_Scene_Colorize = true ([0.92, 1.0, 1.08]),
+        //   bOverride_Bloom_Tint = true ([0.5, 0.85, 0.95]), bOverride_Scene_TonemapperScale = false
+        //   (so WorldInfo's 1.5 survives!).
+        // - Priority 5 inner volume sets bOverride_Scene_Colorize = false, bOverride_Bloom_Tint = false,
+        //   bOverride_Scene_TonemapperScale = true (0.85), bOverride_Scene_MidTones = true ([1.0, 1.0, 0.8])
+        //   (so Priority 1's colorize & bloom_tint survive while tonemapper_scale & mid_tones update!).
+        let wi = PostProcessSettings {
+            source: "Synth:WorldInfo_0".into(),
+            b_unbound: true,
+            priority: 0.0,
+            bloom_scale: 0.5,
+            bloom_tint: [0.6, 0.9, 1.0],
+            tonemapper_scale: 1.5,
+            desaturation: 0.0,
+            shadows: [0.025, 0.025, 0.025],
+            mid_tones: [1.1, 1.0, 1.0],
+            high_lights: [1.0, 1.0, 1.0],
+            colorize: [1.0, 1.0, 1.0],
+            rim_shader_color: Some([0.4, 0.6, 0.9]),
+            has_explicit_settings: true,
+            ..Default::default()
+        };
+
+        let mut p1_mask = PostProcessOverrideMask::ue3_defaults();
+        p1_mask.colorize = true;
+        p1_mask.tonemapper_scale = false;
+        p1_mask.bloom_tint = true;
+        p1_mask.rim_shader_color = false;
+        let vol_p1 = BoundedPostProcessVolume::new(
+            PostProcessSettings {
+                source: "Synth:Vol_Prio1".into(),
+                priority: 1.0,
+                bloom_scale: 0.7,
+                bloom_tint: [0.5, 0.85, 0.95],
+                tonemapper_scale: 1.0, // NOT overridden -> must NOT clobber WorldInfo 1.5!
+                desaturation: 0.2,
+                colorize: [0.92, 1.0, 1.08],
+                mid_tones: [1.0, 0.8, 0.6],
+                high_lights: [1.05, 1.05, 1.0],
+                shadows: [0.01, -0.02, 0.0],
+                rim_shader_color: None, // NOT overridden -> must NOT wipe WorldInfo rim!
+                has_explicit_settings: true,
+                ..Default::default()
+            },
+            [0.0, 0.0, 0.0],
+            [500.0, 500.0, 500.0],
+            0.0,
+        )
+        .with_override_mask(p1_mask);
+
+        let mut p5_mask = PostProcessOverrideMask::ue3_defaults();
+        p5_mask.colorize = false;
+        p5_mask.bloom_tint = false;
+        p5_mask.tonemapper_scale = true;
+        p5_mask.rim_shader_color = false;
+        let vol_p5 = BoundedPostProcessVolume::new(
+            PostProcessSettings {
+                source: "Synth:Vol_Prio5".into(),
+                priority: 5.0,
+                bloom_scale: 0.35,
+                bloom_tint: [1.0, 1.0, 1.0], // NOT overridden -> must NOT clobber Vol_Prio1 tint!
+                tonemapper_scale: 0.85,      // overridden -> replaces 1.5!
+                desaturation: 0.05,
+                colorize: [1.0, 1.0, 1.0],   // NOT overridden -> must NOT clobber Vol_Prio1 colorize!
+                mid_tones: [1.0, 1.0, 0.8],
+                high_lights: [1.0, 1.0, 1.0],
+                shadows: [0.0, 0.0, 0.0],
+                rim_shader_color: None,
+                has_explicit_settings: true,
+                ..Default::default()
+            },
+            [200.0, 200.0, 0.0],
+            [300.0, 300.0, 500.0],
+            0.0,
+        )
+        .with_override_mask(p5_mask);
+
+        let mut lights = SceneLights::default();
+        lights.world_info_post_process = Some(wi);
+        lights.bounded_post_process_volumes = vec![vol_p5, vol_p1];
+
+        // Inside Priority 1 only: inherits tonemapper_scale = 1.5 and rim_shader_color from WorldInfo,
+        // applies Vol_Prio1 colorize/bloom_tint/mid_tones/shadows (including negative green shadow!).
+        let at_p1 = lights.post_process_for_camera([50.0, 50.0, 100.0]);
+        assert_eq!(at_p1.source, "Synth:Vol_Prio1");
+        assert!((at_p1.tonemapper_scale - 1.5).abs() < 1e-5, "{}", at_p1.tonemapper_scale);
+        assert_eq!(at_p1.colorize, [0.92, 1.0, 1.08]);
+        assert_eq!(at_p1.bloom_tint, [0.5, 0.85, 0.95]);
+        assert_eq!(at_p1.shadows, [0.01, -0.02, 0.0]);
+        assert_eq!(at_p1.rim_shader_color, Some([0.4, 0.6, 0.9]));
+
+        // Inside overlap of Priority 1 + Priority 5: keeps Vol_Prio1 colorize & bloom_tint & WorldInfo rim,
+        // while applying Vol_Prio5 tonemapper_scale = 0.85, bloom_scale = 0.35, mid_tones = [1, 1, 0.8]!
+        let at_p5 = lights.post_process_for_camera([250.0, 250.0, 100.0]);
+        assert_eq!(at_p5.source, "Synth:Vol_Prio5");
+        assert!((at_p5.tonemapper_scale - 0.85).abs() < 1e-5, "{}", at_p5.tonemapper_scale);
+        assert!((at_p5.bloom_scale - 0.35).abs() < 1e-5, "{}", at_p5.bloom_scale);
+        assert_eq!(at_p5.mid_tones, [1.0, 1.0, 0.8]);
+        assert_eq!(at_p5.colorize, [0.92, 1.0, 1.08]);
+        assert_eq!(at_p5.bloom_tint, [0.5, 0.85, 0.95]);
+        assert_eq!(at_p5.rim_shader_color, Some([0.4, 0.6, 0.9]));
+    }
+
+    #[test]
+    fn p5_09_package_decode_honors_explicit_boverride_false_and_heightfog_default_extinction() {
+        let mut b = PackageBuilder::new_empty();
+        b.names(["None"]);
+        let pkg_engine = b.add_import("Core", "Package", 0, "Engine");
+        let cls_world = b.add_import("Core", "Class", pkg_engine, "World");
+        let cls_level = b.add_import("Core", "Class", pkg_engine, "Level");
+        let cls_ppv = b.add_import("Core", "Class", pkg_engine, "PostProcessVolume");
+        let cls_model = b.add_import("Core", "Class", pkg_engine, "Model");
+        let cls_hf = b.add_import("Core", "Class", pkg_engine, "HeightFogComponent");
+
+        let world = b.add_export(cls_world, "TheWorld", vec![0u8; 8]);
+        let pers = b.add_export(cls_level, "PersistentLevel", vec![0u8; 8]);
+        b.set_outer(pers, world);
+
+        // HeightFogComponent omitting ExtinctionDistance must default to UE3's 100_000_000.0.
+        let mut hf_pay = vec![0u8; PropertyPrefix::Component.bytes()];
+        hf_pay.extend(b.bool_tag("bEnabled", true));
+        hf_pay.extend(b.float_tag("Height", 8_500.0));
+        hf_pay.extend(b.float_tag("Density", 0.0003));
+        hf_pay.extend(b.float_tag("LightBrightness", 1.0));
+        hf_pay.extend(b.struct_tag("LightColor", "Color", &[251, 145, 85, 255]));
+        hf_pay.extend(b.none());
+        let hf = b.add_export(cls_hf, "HeightFogComponent_0", hf_pay);
+        b.set_outer(hf, pers);
+
+        // PostProcessVolume explicitly setting bOverride_Bloom_Tint=false & bOverride_Scene_Colorize=false.
+        let ppv = b.add_export(cls_ppv, "PostProcessVolume_0", vec![]);
+        b.set_outer(ppv, pers);
+        let mut model_pay = vec![0u8; PropertyPrefix::Ordinary.bytes()];
+        model_pay.extend(b.none());
+        for f in [0.0f32, 0.0, 0.0, 500.0, 500.0, 500.0, 900.0] {
+            model_pay.extend_from_slice(&f.to_le_bytes());
+        }
+        let model = b.add_export(cls_model, "Model_0", model_pay);
+        b.set_outer(model, ppv);
+
+        let mut pp_inner = Vec::new();
+        pp_inner.extend(b.bool_tag("bOverride_Bloom_Tint", false));
+        pp_inner.extend(b.bool_tag("bOverride_Scene_Colorize", false));
+        pp_inner.extend(b.bool_tag("bOverride_Scene_TonemapperScale", false));
+        pp_inner.extend(b.float_tag("Bloom_Scale", 0.4));
+        pp_inner.extend(b.float_tag("Scene_TonemapperScale", 2.0)); // gated OFF by bOverride=false!
+        pp_inner.extend(b.struct_tag("Scene_Colorize", "Vector", &vec3_bytes([0.7, 0.8, 1.3]))); // gated OFF!
+        pp_inner.extend(b.struct_tag("Scene_MidTones", "Vector", &vec3_bytes([1.0, 0.8, 0.6])));
+        pp_inner.extend(b.none());
+
+        let mut ppv_pay = vec![0u8; PropertyPrefix::PlacedActor.bytes()];
+        ppv_pay.extend(b.bool_tag("bEnabled", true));
+        ppv_pay.extend(b.float_tag("Priority", 1.0));
+        ppv_pay.extend(b.struct_tag("Settings", "PostProcessSettings", &pp_inner));
+        ppv_pay.extend(b.object_tag("Brush", model));
+        ppv_pay.extend(b.struct_tag("Location", "Vector", &vec3_bytes([0.0, 0.0, 0.0])));
+        ppv_pay.extend(b.none());
+        b.set_payload(ppv, ppv_pay);
+
+        let pkg_bytes = container(&b.build(), 0x20000);
+        let dir = std::env::temp_dir().join(format!("ow_p5_09_boverride_{}", std::process::id()));
+        let files: Vec<(&str, &[u8])> = vec![("SynthOverride_P.upk", &pkg_bytes)];
+        let mut defs = DefStore::from_synthetic(
+            &dir,
+            &files,
+            IdentityPolicy::FirstInScanOrder,
+            ParityMode::Off,
+        )
+        .expect("synthetic DefStore");
+        let pkg_id = defs
+            .code_mut()
+            .1
+            .load(&PackageName::parse("SynthOverride_P").unwrap())
+            .unwrap();
+        let mut space = ObjectSpace::new();
+        let mut scene = Scene::empty("SynthOverride_P", SceneAssets::new(&dir));
+        scene.levels.push(SceneLevel {
+            name: "SynthOverride_P".into(),
+            package: pkg_id,
+        });
+
+        let lights = SceneLights::read(&mut defs, &mut space, &scene);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(lights.errors.is_empty(), "{:?}", lights.errors);
+
+        let decoded_hf = lights.height_fog.as_ref().expect("height fog");
+        assert_eq!(decoded_hf.extinction_distance, 100_000_000.0);
+
+        let bvol = lights
+            .bounded_post_process_volumes
+            .first()
+            .expect("bounded volume");
+        assert!(!bvol.override_mask.bloom_tint);
+        assert!(!bvol.override_mask.colorize);
+        assert!(!bvol.override_mask.tonemapper_scale);
+        assert!(bvol.override_mask.bloom_scale);
+        assert!(bvol.override_mask.mid_tones);
+        assert_eq!(bvol.settings.tonemapper_scale, 1.0);
+        assert_eq!(bvol.settings.colorize, [1.0, 1.0, 1.0]);
+        assert_eq!(bvol.settings.mid_tones, [1.0, 0.8, 0.6]);
     }
 }
