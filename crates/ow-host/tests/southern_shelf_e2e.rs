@@ -1375,8 +1375,8 @@ fn southern_shelf_full_playthrough_e2e_bot() {
         .doors()
         .door_by_tag(DOOR_TAG_FLYNT_ELEVATOR)
         .map(|d| {
-            let is_vertical =
-                matches!(d.motion, DoorMotion::Slide { delta_local } if delta_local[2] > 50.0);
+            let world_dz = d.affine_at(1.0).translation[2] - d.affine_at(0.0).translation[2];
+            let is_vertical = matches!(d.motion, DoorMotion::Slide { .. }) && world_dz > 50.0;
             (
                 d.path.clone(),
                 d.mesh.clone(),

@@ -1198,17 +1198,20 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         if (is_translucent_glass || is_translucent_water) {
             let ndotv_fw = clamp(dot(shaded_n, view_dir), 0.0, 1.0);
             let fres_pow = select(3.5, 3.0, is_translucent_water);
-            let fres_term = pow(1.0 - ndotv_fw, fres_pow);
+            let fres_base = max(1.0 - ndotv_fw, 1e-4);
+            let fres_term = pow(fres_base, fres_pow);
             let min_op = select(0.16, 0.24, is_translucent_water);
             let max_op = select(0.78, 0.84, is_translucent_water);
             let fres_alpha = clamp(mix(min_op, max_op, fres_term), 0.06, 0.88);
-            out_alpha = clamp(out_alpha * fres_alpha, 0.06, 0.88);
+            if (out_alpha > 0.001) {
+                out_alpha = clamp(out_alpha * fres_alpha, 0.06, 0.88);
+            }
             let sky_glint = clamp(globals.sky_upper.rgb, vec3<f32>(0.08), vec3<f32>(0.75));
             let glint_tint = select(vec3<f32>(0.85, 0.92, 1.0), vec3<f32>(0.72, 0.86, 0.96), is_translucent_water);
             spec_out = spec_out + sky_glint * glint_tint * (fres_term * 0.28);
         } else if (is_frozen_ice_sheen && !is_frozen_lake) {
             let ndotv_ice = clamp(dot(shaded_n, view_dir), 0.0, 1.0);
-            let ice_fres = pow(1.0 - ndotv_ice, 3.2);
+            let ice_fres = pow(max(1.0 - ndotv_ice, 1e-4), 3.2);
             let ice_glint = vec3<f32>(0.58, 0.76, 0.90) * (ice_fres * 0.16);
             spec_out = spec_out + ice_glint;
         }

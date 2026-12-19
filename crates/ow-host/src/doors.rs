@@ -957,7 +957,7 @@ pub fn is_door_candidate(placement: &Placement) -> bool {
     // elevator platforms and gates (including Captain Flynt's `PanelHousePlatform` elevator on
     // `SouthernShelf_P`) remain discoverable while frames, forklifts, signs, lights, and wall
     // panels stay excluded (UNVERIFIED heuristic).
-    if mesh_short.contains("panelhouseplatform")
+    if (mesh_short.contains("panelhouseplatform") && !mesh_short.contains("frame"))
         || ((mesh_short.contains("elevator") || mesh_short.contains("lift"))
             && !mesh_short.contains("frame")
             && !mesh_short.contains("forklift")
@@ -1464,9 +1464,16 @@ pub fn infer_door_motion(
             && !lower.contains("slide"));
     if vertical_keyword {
         // Slide upward along the local axis most aligned with world +Z by ~88% of its span along that axis.
+        // For thin horizontal elevator platforms (`PanelHousePlatform`), enforce a floor-to-deck
+        // travel distance (~384 uu) instead of only the platform's slab thickness (`UNVERIFIED`).
         let (up_axis, sign, span) = local_up_axis(rest_affine, [dx, dy, dz]);
+        let travel = if lower.contains("panelhouseplatform") {
+            (span * 0.88).max(384.0)
+        } else {
+            span * 0.88
+        };
         let mut delta_local = [0.0f32; 3];
-        delta_local[up_axis] = sign * span * 0.88;
+        delta_local[up_axis] = sign * travel;
         return DoorMotion::Slide { delta_local };
     }
 
