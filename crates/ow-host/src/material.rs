@@ -111,6 +111,16 @@ pub const MATERIAL_FLAG_MASTER_WORLD_VCOLOR: u32 = 1 << 3;
 /// Dedicated material uniform flag bit (`material.flags.y` on non-sky draws) enabling allowlisted
 /// inverse-luminance dark-ink graffiti shading for `Prop_Decals.DMat_GrafittoBurrito` (`UNVERIFIED`).
 pub const MATERIAL_FLAG_GRAFITTO_DECAL: u32 = 1 << 4;
+/// Dedicated material uniform flag bit (`material.flags.y` on non-sky draws) enabling grazing-angle
+/// Fresnel sheen and bounded opacity for translucent architectural/vehicle glass (`UNVERIFIED`).
+pub const MATERIAL_FLAG_TRANSLUCENT_GLASS: u32 = 1 << 5;
+/// Dedicated material uniform flag bit (`material.flags.y` on non-sky draws) enabling grazing-angle
+/// Fresnel reflection and bounded opacity for translucent water and puddles (`UNVERIFIED`).
+pub const MATERIAL_FLAG_TRANSLUCENT_WATER: u32 = 1 << 6;
+/// Dedicated material uniform flag bit (`material.flags.y` on non-sky draws) enabling calibrated
+/// crystalline specular boost and neon-clamped grazing reflection on frozen pond and glacier ice
+/// surfaces (`UNVERIFIED`).
+pub const MATERIAL_FLAG_FROZEN_ICE_SHEEN: u32 = 1 << 7;
 /// Base path for BL2's shared world environment master shader.
 pub const MASTER_WORLD_PATH: &str = "Common_Materials.Environment.Master_World";
 /// Base path for BL2's shared interactive switch/button master shader (`Prop_Switches.Materials.Mati_Button_*`,
@@ -626,6 +636,127 @@ const INSPECTED_EMISSIVE_MULTIPLIERS: &[(&str, &str, &str)] = &[(
     "p_EmissiveScale",
 )];
 
+/// Priority-ordered `(folded_parameter_name, priority)` table broadening UE3/BL2 diffuse/albedo
+/// texture parameter discovery beyond `draw::CHANNEL_NAMES` (`UNVERIFIED` host approximation).
+///
+/// Checked in child-overrides-parent order and strictly paired with [`is_non_diffuse_parameter`]
+/// and [`is_non_diffuse_texture`] so normal, bump, specular, mask, emissive, and stub textures are
+/// never accidentally picked as diffuse albedo.
+const BROADENED_DIFFUSE_PARAMS: &[(&str, i32)] = &[
+    // Primary explicit diffuse / albedo / base texture parameters (priority 100)
+    ("p_diffuse", 100),
+    ("diffuse", 100),
+    ("diffusetexture", 100),
+    ("p_diffusetexture", 100),
+    ("diffuse_texture", 100),
+    ("p_diffuse_texture", 100),
+    ("basetexture", 100),
+    ("p_basetexture", 100),
+    ("base_texture", 100),
+    ("p_base_texture", 100),
+    ("albedo", 100),
+    ("p_albedo", 100),
+    ("albedotexture", 100),
+    ("p_albedotexture", 100),
+    ("albedo_texture", 100),
+    ("albedomap", 100),
+    ("p_albedomap", 100),
+    ("albedo_map", 100),
+    ("basecolor", 100),
+    ("p_basecolor", 100),
+    ("basecolortexture", 100),
+    ("p_basecolortexture", 100),
+    ("base_color", 100),
+    ("p_base_color", 100),
+    ("basecolormap", 100),
+    ("p_basecolormap", 100),
+    ("maintex", 100),
+    ("p_maintex", 100),
+    ("maintexture", 100),
+    ("p_maintexture", 100),
+    ("main_texture", 100),
+    ("p_main_texture", 100),
+    ("diffusemap", 100),
+    ("p_diffusemap", 100),
+    ("diffuse_map", 100),
+    ("p_diffuse_map", 100),
+    ("diffusetex", 100),
+    ("p_diffusetex", 100),
+    ("diffuse_tex", 100),
+    ("tex_diffuse", 100),
+    ("texture_diffuse", 100),
+    ("basediffuse", 100),
+    ("p_basediffuse", 100),
+    ("base_diffuse", 100),
+    ("primarydiffuse", 100),
+    ("p_primarydiffuse", 100),
+    ("surfacediffuse", 100),
+    ("p_surfacediffuse", 100),
+    // Layer / shorthand / numbered diffuse parameters (priority 90)
+    ("p_dif", 90),
+    ("dif", 90),
+    ("p_diff", 90),
+    ("diff", 90),
+    ("ad_diff", 90),
+    ("tex_diff", 90),
+    ("diff_texture", 90),
+    ("diffuse_a", 90),
+    ("diffuse_b", 90),
+    ("diffuse_c", 90),
+    ("p_diffuse_a", 90),
+    ("p_diffuse_b", 90),
+    ("p_diffuse_c", 90),
+    ("diffuse0", 90),
+    ("diffuse1", 90),
+    ("diffuse_0", 90),
+    ("diffuse_1", 90),
+    ("diffuse01", 90),
+    ("p_diffuse01", 90),
+    ("p_diffuse_01", 90),
+    ("p_diffuse0", 90),
+    ("p_diffuse1", 90),
+    ("layer0diffuse", 90),
+    ("layer1diffuse", 90),
+    ("layer_0_diffuse", 90),
+    ("layer_1_diffuse", 90),
+    ("colordiffuse", 90),
+    ("p_colordiffuse", 90),
+    // Generic colour texture parameter names (priority 75; guarded against masks/normals/stubs)
+    ("color", 75),
+    ("p_color", 75),
+    ("colormap", 75),
+    ("p_colormap", 75),
+    ("color_map", 75),
+    ("colortexture", 75),
+    ("p_colortexture", 75),
+    ("color_texture", 75),
+    ("p_color_texture", 75),
+    ("tex_color", 75),
+    ("color_tex", 75),
+    ("p_colortex", 75),
+    // Surface-themed diffuse parameters (priority 65)
+    ("icediffuse", 65),
+    ("p_icediffuse", 65),
+    ("ice_diffuse", 65),
+    ("p_ice_diffuse", 65),
+    ("snowdiffuse", 65),
+    ("p_snowdiffuse", 65),
+    ("snow_diffuse", 65),
+    ("p_snow_diffuse", 65),
+    ("rockdiffuse", 65),
+    ("p_rockdiffuse", 65),
+    ("rock_diffuse", 65),
+    ("metaldiffuse", 65),
+    ("p_metaldiffuse", 65),
+    // Detail diffuse fallback (priority 55; always yields to primary diffuse parameters)
+    ("detaildiffuse", 55),
+    ("p_detaildiffuse", 55),
+    ("detail_diffuse", 55),
+    ("p_detail_diffuse", 55),
+    ("detail_dif", 55),
+    ("p_detail_dif", 55),
+];
+
 /// Priority-ordered vector parameter names treated as a diffuse tint multiplier (UNVERIFIED host approximation).
 /// Deliberately restricted to explicit diffuse-tint names so generic shader parameters (`p_Color`, `p_Tint`) that
 /// drive masked overlays or secondary layers do not darken or blow out unrelated meshes.
@@ -750,6 +881,10 @@ pub enum DiffuseSource {
     /// Selected by an inspected colour fallback, glacier primary surface, or scene recipe (`INSPECTED_COLOR_FALLBACKS`;
     /// UNVERIFIED host approximation).
     InspectedFallback(String),
+    /// Resolved from broadened UE3/BL2 diffuse/albedo texture parameters (`DiffuseTexture`, `BaseTexture`, `Albedo`,
+    /// `Color`, `DetailDiffuse`, `SnowDiffuse`, `IceDiffuse`, etc.) or walked across a `MaterialInstanceConstant`
+    /// parent chain (`UNVERIFIED` host approximation).
+    ParameterFallback(String),
     /// A sole unnamed sample parameter whose texture ends in `_Dif`.
     Unnamed(String),
     /// The sole `_Dif`/`_Diff` `Texture2D` of the cooked list.
@@ -766,6 +901,9 @@ pub enum DiffuseSource {
     /// A linear RGB colour read from `VectorParameterValues` (or `INSPECTED_UNLIT_CONSTANT_COLORS`) on an untextured
     /// material (UNVERIFIED host approximation).
     VectorColor([f32; 3]),
+    /// Grounded weathered neutral linear RGB fallback for an untextured opaque/masked material whose diffuse could
+    /// not be resolved or carried only a bright peach/pink/white placeholder colour (`UNVERIFIED` host approximation).
+    FallbackNeutral([f32; 3]),
     /// None of the rules applies.
     None,
 }
@@ -776,6 +914,7 @@ impl DiffuseSource {
         match self {
             DiffuseSource::RegularFallback(t)
             | DiffuseSource::InspectedFallback(t)
+            | DiffuseSource::ParameterFallback(t)
             | DiffuseSource::Unnamed(t)
             | DiffuseSource::CookedDif(t)
             | DiffuseSource::CookedPrimaryDif(t)
@@ -787,7 +926,9 @@ impl DiffuseSource {
     /// The linear RGB constant colour this source names, if any.
     pub fn constant_color(&self) -> Option<[f32; 3]> {
         match self {
-            DiffuseSource::Constant(c) | DiffuseSource::VectorColor(c) => Some(*c),
+            DiffuseSource::Constant(c)
+            | DiffuseSource::VectorColor(c)
+            | DiffuseSource::FallbackNeutral(c) => Some(*c),
             _ => None,
         }
     }
@@ -798,12 +939,14 @@ impl DiffuseSource {
             DiffuseSource::Named => "named",
             DiffuseSource::RegularFallback(_) => "regular diffuse fallback",
             DiffuseSource::InspectedFallback(_) => "inspected colour fallback",
+            DiffuseSource::ParameterFallback(_) => "broadened parameter diffuse",
             DiffuseSource::Unnamed(_) => "unnamed sample parameter",
             DiffuseSource::CookedDif(_) => "sole cooked _Dif texture",
             DiffuseSource::CookedPrimaryDif(_) => "primary cooked _Dif texture",
             DiffuseSource::CookedSole(_) => "sole cooked texture",
             DiffuseSource::Constant(_) => "unconnected DiffuseColor constant",
             DiffuseSource::VectorColor(_) => "vector parameter constant colour",
+            DiffuseSource::FallbackNeutral(_) => "grounded neutral fallback",
             DiffuseSource::None => "none",
         }
     }
@@ -1200,6 +1343,1044 @@ impl MaterialInfo {
             .map(strip_package_prefix)
             .is_some_and(|b| b.eq_ignore_ascii_case(MASTER_WORLD_PATH))
     }
+
+    /// Computes additive host shading hints (grounded fallback surface tint, translucent glass/water
+    /// Fresnel opacity bounds, frozen pond/glacier ice sheen, and `MATERIAL_FLAG_*` bits) for this
+    /// material (`UNVERIFIED` host visual approximation).
+    pub fn shading_hints(&self, path: &str) -> MaterialShadingHints {
+        classify_material_shading(path, self)
+    }
+}
+
+/// Coarse surface category inferred from a material's object/base path when no diffuse texture can
+/// be resolved (`UNVERIFIED` host visual approximation; replaces bright peach, pink, magenta, or
+/// blown-out white placeholder slabs with grounded weathered industrial/slate/arctic tones).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum FallbackSurfaceKind {
+    /// Weathered industrial steel / gunmetal for cabinets, lockers, doors, trims, machinery, crates.
+    IndustrialMetal,
+    /// Grounded architectural slate for concrete, walls, floors, slabs, columns, stone, masonry.
+    ConcreteSlate,
+    /// Muted weathered salvage timber for wood, planks, crates, shacks, branches.
+    WeatheredWood,
+    /// Calibrated arctic snow-slate (`~0.30` linear, matching `SNOW_OVERLAY_BASE_LINEAR`).
+    ArcticSnow,
+    /// Cool muted glacier / frozen pond ice / glass-steel tone without neon cyan blowout.
+    GlacialIce,
+    /// Grounded dark charcoal for rubber, tires, asphalt, wiring, and dark industrial trim.
+    DarkIndustrial,
+    /// Default grounded weathered cool slate when no specific surface category matches.
+    #[default]
+    NeutralSlate,
+}
+
+/// High-level visual shading class inferred from a material's blend mode, identity, textures, and
+/// cooked parameters (`UNVERIFIED` host visual approximation).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum MaterialSurfaceClass {
+    /// Standard opaque, masked, or non-specialized surface.
+    #[default]
+    Standard,
+    /// Translucent glass window, pane, windshield, visor, or lens (`BLEND_Translucent`).
+    TranslucentGlass,
+    /// Translucent liquid water, puddle, pool, river, or stream (`BLEND_Translucent`).
+    TranslucentWater,
+    /// Frozen pond, frozen lake, or glacial ice surface.
+    FrozenPondIce,
+    /// Volumetric fogsheet, spotlight cone, aurora, NoDraw, sky, or other FX surface (excluded from
+    /// glass/water/ice Fresnel overrides).
+    VolumetricOrFx,
+}
+
+/// Grazing-angle Fresnel reflection and bounded opacity hints for translucent glass and water
+/// surfaces (`UNVERIFIED` host visual approximation).
+///
+/// Ensures translucent windows and water surfaces render with crisp grazing-angle Fresnel sheen
+/// instead of appearing invisible (zero alpha / skipped) or like solid milky fog.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FresnelOpacityHints {
+    /// Grazing-angle Fresnel reflection weight (`0.0..=1.0`).
+    pub fresnel_strength: f32,
+    /// Positive Schlick-like Fresnel exponent (`1.0..=12.0`).
+    pub fresnel_power: f32,
+    /// Facing-angle minimum opacity floor (`0.0..=1.0`, always `<= max_opacity`).
+    pub min_opacity: f32,
+    /// Grazing-angle maximum opacity ceiling (`0.0..=1.0`, always `>= min_opacity`).
+    pub max_opacity: f32,
+    /// Linear RGB grazing Fresnel reflection tint (finite, clamped `0.0..=0.95` to prevent neon blowout).
+    pub fresnel_tint: [f32; 3],
+}
+
+impl FresnelOpacityHints {
+    /// Default translucent glass Fresnel & opacity profile (`UNVERIFIED` host visual calibration).
+    pub const GLASS_DEFAULT: Self = Self {
+        fresnel_strength: 0.68,
+        fresnel_power: 4.0,
+        min_opacity: 0.12,
+        max_opacity: 0.78,
+        fresnel_tint: [0.78, 0.86, 0.92],
+    };
+
+    /// Default translucent water / puddle Fresnel & opacity profile (`UNVERIFIED` host visual calibration).
+    pub const WATER_DEFAULT: Self = Self {
+        fresnel_strength: 0.76,
+        fresnel_power: 4.5,
+        min_opacity: 0.16,
+        max_opacity: 0.86,
+        fresnel_tint: [0.68, 0.82, 0.90],
+    };
+
+    /// Default translucent thin ice Fresnel & opacity profile (`UNVERIFIED` host visual calibration).
+    pub const TRANSLUCENT_ICE_DEFAULT: Self = Self {
+        fresnel_strength: 0.58,
+        fresnel_power: 3.2,
+        min_opacity: 0.24,
+        max_opacity: 0.84,
+        fresnel_tint: [0.64, 0.78, 0.88],
+    };
+
+    /// Returns a copy with all fields guaranteed finite and clamped to safe rendering bounds.
+    pub fn sanitized(self) -> Self {
+        let fresnel_strength = if self.fresnel_strength.is_finite() {
+            self.fresnel_strength.clamp(0.0, 1.0)
+        } else {
+            Self::GLASS_DEFAULT.fresnel_strength
+        };
+        let fresnel_power = if self.fresnel_power.is_finite() && self.fresnel_power > 0.0 {
+            self.fresnel_power.clamp(1.0, 12.0)
+        } else {
+            Self::GLASS_DEFAULT.fresnel_power
+        };
+        let min_opacity = if self.min_opacity.is_finite() {
+            self.min_opacity.clamp(0.0, 1.0)
+        } else {
+            Self::GLASS_DEFAULT.min_opacity
+        };
+        let max_opacity = if self.max_opacity.is_finite() {
+            self.max_opacity.clamp(min_opacity, 1.0)
+        } else {
+            Self::GLASS_DEFAULT.max_opacity.max(min_opacity)
+        };
+        let fresnel_tint = clamp_neon_safe_tint(self.fresnel_tint, Self::GLASS_DEFAULT.fresnel_tint);
+        Self {
+            fresnel_strength,
+            fresnel_power,
+            min_opacity,
+            max_opacity,
+            fresnel_tint,
+        }
+    }
+}
+
+/// Specular sheen and grazing ice-reflection hints for frozen pond, frozen lake, and glacial ice
+/// surfaces (`UNVERIFIED` host visual approximation; strictly clamped below HDR neon blowouts).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrozenIceReflectionHints {
+    /// Specular intensity multiplier (`1.0..=2.5`).
+    pub specular_boost: f32,
+    /// Linear RGB grazing Fresnel reflection tint (finite, clamped `0.0..=0.92`, neon-cyan guarded).
+    pub fresnel_tint: [f32; 3],
+    /// Effective surface roughness hint (`0.08..=0.85`; lower = glazed pond ice, higher = frosted glacier).
+    pub roughness_hint: f32,
+    /// Grazing-angle Fresnel reflection weight (`0.0..=0.85`).
+    pub fresnel_strength: f32,
+    /// Positive Fresnel grazing exponent (`1.5..=8.0`).
+    pub fresnel_power: f32,
+    /// True for horizontal frozen pond/lake sheets (distinct from vertical glacier walls/icicles).
+    pub is_frozen_pond_sheet: bool,
+}
+
+impl FrozenIceReflectionHints {
+    /// Calibrated frozen pond / frozen lake ice reflection profile (`UNVERIFIED` host calibration).
+    pub const FROZEN_POND_DEFAULT: Self = Self {
+        specular_boost: 1.65,
+        fresnel_tint: [0.62, 0.76, 0.86],
+        roughness_hint: 0.18,
+        fresnel_strength: 0.52,
+        fresnel_power: 2.8,
+        is_frozen_pond_sheet: true,
+    };
+
+    /// Calibrated glacier wall / ice-rock / icicle crystalline sheen profile (`UNVERIFIED` host calibration).
+    pub const GLACIER_ICE_DEFAULT: Self = Self {
+        specular_boost: 1.35,
+        fresnel_tint: [0.66, 0.78, 0.88],
+        roughness_hint: 0.34,
+        fresnel_strength: 0.36,
+        fresnel_power: 3.2,
+        is_frozen_pond_sheet: false,
+    };
+
+    /// Returns a copy with all fields guaranteed finite and clamped to neon-safe ice bounds.
+    pub fn sanitized(self) -> Self {
+        let def = if self.is_frozen_pond_sheet {
+            Self::FROZEN_POND_DEFAULT
+        } else {
+            Self::GLACIER_ICE_DEFAULT
+        };
+        let specular_boost = if self.specular_boost.is_finite() {
+            self.specular_boost.clamp(1.0, 2.5)
+        } else {
+            def.specular_boost
+        };
+        let roughness_hint = if self.roughness_hint.is_finite() {
+            self.roughness_hint.clamp(0.08, 0.85)
+        } else {
+            def.roughness_hint
+        };
+        let fresnel_strength = if self.fresnel_strength.is_finite() {
+            self.fresnel_strength.clamp(0.0, 0.85)
+        } else {
+            def.fresnel_strength
+        };
+        let fresnel_power = if self.fresnel_power.is_finite() && self.fresnel_power > 0.0 {
+            self.fresnel_power.clamp(1.5, 8.0)
+        } else {
+            def.fresnel_power
+        };
+        let fresnel_tint = clamp_neon_safe_tint(self.fresnel_tint, def.fresnel_tint);
+        Self {
+            specular_boost,
+            fresnel_tint,
+            roughness_hint,
+            fresnel_strength,
+            fresnel_power,
+            is_frozen_pond_sheet: self.is_frozen_pond_sheet,
+        }
+    }
+}
+
+/// Additive shading classification and hint bundle returned by [`classify_material_shading`] and
+/// [`classify_slot_shading`] (`UNVERIFIED` host visual approximation; zero breaking changes to
+/// existing `MaterialInfo` or `MaterialSlot` defaults).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MaterialShadingHints {
+    pub surface_class: MaterialSurfaceClass,
+    pub fallback_surface_kind: FallbackSurfaceKind,
+    pub fallback_tint: [f32; 3],
+    pub translucent_fresnel: Option<FresnelOpacityHints>,
+    pub frozen_ice: Option<FrozenIceReflectionHints>,
+    /// Bitmask of additive `MATERIAL_FLAG_*` bits ready to OR into `material.flags.y` in `render.rs`.
+    pub shader_flags: u32,
+}
+
+impl Default for MaterialShadingHints {
+    fn default() -> Self {
+        Self {
+            surface_class: MaterialSurfaceClass::Standard,
+            fallback_surface_kind: FallbackSurfaceKind::NeutralSlate,
+            fallback_tint: fallback_surface_tint(FallbackSurfaceKind::NeutralSlate),
+            translucent_fresnel: None,
+            frozen_ice: None,
+            shader_flags: 0,
+        }
+    }
+}
+
+impl MaterialShadingHints {
+    /// Returns a copy with all nested Fresnel, opacity, and ice-reflection hints sanitized.
+    pub fn sanitized(self) -> Self {
+        let fallback_tint = if self.fallback_tint.iter().all(|c| c.is_finite() && *c >= 0.0)
+            && !is_placeholder_peach_or_pink(self.fallback_tint)
+        {
+            [
+                self.fallback_tint[0].clamp(0.04, 0.55),
+                self.fallback_tint[1].clamp(0.04, 0.55),
+                self.fallback_tint[2].clamp(0.04, 0.55),
+            ]
+        } else {
+            fallback_surface_tint(self.fallback_surface_kind)
+        };
+        Self {
+            surface_class: self.surface_class,
+            fallback_surface_kind: self.fallback_surface_kind,
+            fallback_tint,
+            translucent_fresnel: self.translucent_fresnel.map(FresnelOpacityHints::sanitized),
+            frozen_ice: self.frozen_ice.map(FrozenIceReflectionHints::sanitized),
+            shader_flags: self.shader_flags,
+        }
+    }
+}
+
+/// Clamps a linear RGB Fresnel tint to finite, non-negative, sub-HDR bounds (`<= 0.92`) with an
+/// anti-neon-cyan saturation guard so ice, water, and glass reflections never blow out (`UNVERIFIED`).
+fn clamp_neon_safe_tint(rgb: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    if !rgb.iter().all(|c| c.is_finite() && *c >= 0.0) {
+        return fallback;
+    }
+    let peak = rgb[0].max(rgb[1]).max(rgb[2]);
+    if peak <= 1e-4 {
+        return fallback;
+    }
+    let scaled = if peak > 0.92 {
+        let s = 0.92 / peak;
+        [rgb[0] * s, rgb[1] * s, rgb[2] * s]
+    } else {
+        rgb
+    };
+    // Guard against oversaturated neon cyan/blue laser tints by lifting a low red channel gently.
+    let cool_peak = scaled[1].max(scaled[2]);
+    let min_r = (cool_peak - 0.34).max(0.0);
+    let r = scaled[0].max(min_r).clamp(0.0, 0.92);
+    let g = scaled[1].clamp(0.0, 0.92);
+    let b = scaled[2].clamp(0.0, 0.92);
+    if is_placeholder_peach_or_pink([r, g, b]) {
+        fallback
+    } else {
+        [r, g, b]
+    }
+}
+
+/// Splits an asset/parameter identifier into lowercase alphanumeric tokens on punctuation,
+/// camelCase transitions (`MetalCabinet` -> `metal`, `cabinet`), and letter/digit boundaries.
+fn identifier_tokens(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let chars: Vec<char> = s.chars().collect();
+    for (i, &ch) in chars.iter().enumerate() {
+        if !ch.is_ascii_alphanumeric() {
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+            continue;
+        }
+        if !cur.is_empty() {
+            let prev = chars[i - 1];
+            let next_lower = chars.get(i + 1).is_some_and(char::is_ascii_lowercase);
+            let camel_split = (prev.is_ascii_lowercase() && ch.is_ascii_uppercase())
+                || (prev.is_ascii_uppercase() && ch.is_ascii_uppercase() && next_lower)
+                || (prev.is_ascii_alphabetic() != ch.is_ascii_alphabetic());
+            if camel_split {
+                out.push(std::mem::take(&mut cur));
+            }
+        }
+        cur.push(ch.to_ascii_lowercase());
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// Extracts the final object name segment of a UE3 path (`Pkg:Group.Sub.Obj` -> `Obj`).
+fn object_short_name(path: &str) -> &str {
+    let stripped = strip_package_prefix(path);
+    stripped.rsplit('.').next().unwrap_or(stripped)
+}
+
+/// Whether a linear RGB colour looks like an uncalibrated bright peach, salmon, pink, magenta,
+/// or over-bright placeholder slab (`UNVERIFIED` host heuristic).
+pub fn is_placeholder_peach_or_pink(rgb: [f32; 3]) -> bool {
+    if !rgb.iter().all(|c| c.is_finite() && *c >= 0.0) {
+        return true;
+    }
+    let [r, g, b] = rgb;
+    let max_c = r.max(g).max(b);
+    let min_c = r.min(g).min(b);
+    // Over-bright untextured lit slab (> 1.15 linear washes out under ACES/bloom).
+    if max_c > 1.15 {
+        return true;
+    }
+    // Magenta / hot pink (strong R and B with suppressed G).
+    if r > 0.30 && b > 0.22 && g < r.min(b) * 0.78 {
+        return true;
+    }
+    // Bright rose / pink (red-dominant with visible blue lift).
+    if r > 0.35 && b > 0.16 && r > g * 1.15 && (r - g) > 0.10 {
+        return true;
+    }
+    // Bright peach / salmon / apricot / pastel tan (warm red-dominant with high G/B floor).
+    if r > 0.38 && g > 0.14 && b > 0.08 && r > g * 1.15 && g >= b * 0.90 && min_c > 0.08 {
+        return true;
+    }
+    false
+}
+
+/// Whether a linear RGB colour on an untextured lit material is either a bright peach/pink/magenta
+/// placeholder or an identity-white/bright-cream multiplier default (`DefaultValue = (1,1,1)`),
+/// which would paint untextured cabinets/slabs bright white or peach (`UNVERIFIED` host heuristic).
+fn is_untextured_placeholder_color(rgb: [f32; 3]) -> bool {
+    if is_placeholder_peach_or_pink(rgb) {
+        return true;
+    }
+    let min_c = rgb[0].min(rgb[1]).min(rgb[2]);
+    let max_c = rgb[0].max(rgb[1]).max(rgb[2]);
+    min_c > 0.62 && max_c > 0.75
+}
+
+fn has_any_token(tokens: &[String], wanted: &[&str]) -> bool {
+    tokens
+        .iter()
+        .any(|tok| wanted.iter().any(|w| tok.as_str() == *w))
+}
+
+fn has_any_substring(lower: &str, wanted: &[&str]) -> bool {
+    wanted.iter().any(|w| lower.contains(w))
+}
+
+/// Classifies an untextured material's surface kind from its object name first, falling back to
+/// its full path and base material path so package prefixes like `Env_Ice.` never override a
+/// concrete object name like `Mati_MetalCabinet` (`UNVERIFIED` host heuristic).
+pub fn classify_fallback_surface(path: &str, base: Option<&str>) -> FallbackSurfaceKind {
+    fn classify_str(raw: &str) -> Option<FallbackSurfaceKind> {
+        if raw.is_empty() {
+            return None;
+        }
+        let lower = raw.to_ascii_lowercase();
+        let tokens = identifier_tokens(raw);
+
+        // 1. Industrial metal / lockers / cabinets / doors / trims / machinery.
+        const METAL_TOKENS: &[&str] = &[
+            "cabinet", "locker", "metal", "steel", "iron", "chrome", "aluminum", "alloy",
+            "pipe", "pipes", "machin", "machine", "machinery", "door", "doors", "gate",
+            "vent", "vents", "grate", "grating", "tank", "tanks", "panel", "panels",
+            "hull", "frame", "trim", "trims", "beam", "beams", "girder", "strut",
+            "railing", "stairs", "catwalk", "scaffold", "container", "chest", "safe",
+            "vault", "ammo", "vending", "tech", "elec", "electronics", "console", "server",
+            "hyperion", "industrial", "silo", "barrel", "barrels", "duct", "hatch",
+            "bollard", "sheetmetal", "corrugated", "plate", "plating", "bracket", "hinge",
+            "crate", "box", "shelf", "rack", "desk", "bench", "switch", "breaker", "fan",
+        ];
+        if has_any_token(&tokens, METAL_TOKENS)
+            || has_any_substring(
+                &lower,
+                &[
+                    "cabinet", "locker", "sheetmetal", "corrugated", "catwalk", "vending",
+                    "console", "girder", "railing", "machinery", "industrial",
+                ],
+            )
+        {
+            return Some(FallbackSurfaceKind::IndustrialMetal);
+        }
+
+        // 2. Frozen pond / glacier / ice / water / glass surfaces.
+        const ICE_EXACT: &[&str] = &[
+            "ice", "iced", "icicle", "icicles", "frozen", "glacier", "galcier", "pond",
+            "lake", "water", "puddle", "glass", "window", "windows", "windshield", "pane",
+            "icepond", "icelake", "frozenlake", "frozenpond", "iceblock", "iceblocks",
+            "icerock", "icepack", "icefalls", "icesheet", "icewall", "icecliff", "icecave",
+            "igloo",
+        ];
+        if has_any_token(&tokens, ICE_EXACT)
+            || has_any_substring(
+                &lower,
+                &["glacier", "galcier", "frozen", "icicle", "igloo", "puddle", "windshield"],
+            )
+        {
+            return Some(FallbackSurfaceKind::GlacialIce);
+        }
+
+        // 3. Arctic snow / frost / tundra.
+        const SNOW_TOKENS: &[&str] = &[
+            "snow", "snowy", "frost", "frosted", "drift", "snowdrift", "tundra", "blizzard",
+            "sleet",
+        ];
+        if has_any_token(&tokens, SNOW_TOKENS)
+            || has_any_substring(&lower, &["snow", "frost", "tundra"])
+        {
+            return Some(FallbackSurfaceKind::ArcticSnow);
+        }
+
+        // 4. Concrete / masonry / structural slabs / stone / architectural walls.
+        const CONCRETE_TOKENS: &[&str] = &[
+            "concrete", "cement", "brick", "bricks", "masonry", "stone", "rock", "rocks",
+            "cliff", "wall", "walls", "floor", "floors", "slab", "slabs", "pillar", "column",
+            "arch", "bridge", "road", "pave", "pavement", "curb", "plaster", "stucco",
+            "building", "buildings", "sancbuild", "struct", "structural", "foundation",
+            "block", "blocks", "tile", "tiles", "bunker", "ruin", "ruins", "terrain",
+            "ground", "dirt", "gravel", "mud", "canyon", "mountain",
+        ];
+        if has_any_token(&tokens, CONCRETE_TOKENS)
+            || has_any_substring(
+                &lower,
+                &[
+                    "concrete", "cement", "masonry", "sancbuild", "structural", "foundation",
+                    "pavement", "bunker", "stucco", "plaster",
+                ],
+            )
+        {
+            return Some(FallbackSurfaceKind::ConcreteSlate);
+        }
+
+        // 5. Weathered timber / wood / planks / shacks.
+        const WOOD_TOKENS: &[&str] = &[
+            "wood", "wooden", "plank", "planks", "timber", "pallet", "board", "boards",
+            "shack", "bark", "tree", "trees", "branch", "log", "logs", "fence", "porch",
+            "dock",
+        ];
+        if has_any_token(&tokens, WOOD_TOKENS)
+            || has_any_substring(&lower, &["timber", "wooden", "plank", "pallet"])
+        {
+            return Some(FallbackSurfaceKind::WeatheredWood);
+        }
+
+        // 6. Dark industrial rubber / asphalt / cables / charcoal trim.
+        const DARK_TOKENS: &[&str] = &[
+            "rubber", "tire", "tires", "asphalt", "tar", "oil", "wire", "wires", "cable",
+            "cables", "hose", "coal", "soot", "charcoal", "dark", "black", "plastic", "vinyl",
+        ];
+        if has_any_token(&tokens, DARK_TOKENS)
+            || has_any_substring(&lower, &["asphalt", "rubber", "charcoal"])
+        {
+            return Some(FallbackSurfaceKind::DarkIndustrial);
+        }
+
+        None
+    }
+
+    // Object short name wins over package prefixes (e.g. `Env_Ice.Materials.Mati_MetalCabinet` -> Metal).
+    if let Some(kind) = classify_str(object_short_name(path)) {
+        return kind;
+    }
+    if let Some(base_path) = base
+        && let Some(kind) = classify_str(object_short_name(base_path))
+    {
+        return kind;
+    }
+    if let Some(kind) = classify_str(strip_package_prefix(path)) {
+        return kind;
+    }
+    if let Some(base_path) = base
+        && let Some(kind) = classify_str(strip_package_prefix(base_path))
+    {
+        return kind;
+    }
+    FallbackSurfaceKind::NeutralSlate
+}
+
+/// Grounded linear RGB albedo for each [`FallbackSurfaceKind`] (`UNVERIFIED` host approximation).
+///
+/// Every entry is strictly muted (`0.09..=0.37` linear) and cool/neutral enough to never read as a
+/// bright peach, pink, magenta, or blown-out white placeholder slab under sunlight or ACES bloom.
+pub fn fallback_surface_tint(kind: FallbackSurfaceKind) -> [f32; 3] {
+    match kind {
+        FallbackSurfaceKind::IndustrialMetal => [0.15, 0.17, 0.19],
+        FallbackSurfaceKind::ConcreteSlate => [0.19, 0.20, 0.21],
+        FallbackSurfaceKind::WeatheredWood => [0.17, 0.14, 0.11],
+        FallbackSurfaceKind::ArcticSnow => [0.30, 0.33, 0.37],
+        FallbackSurfaceKind::GlacialIce => [0.18, 0.24, 0.29],
+        FallbackSurfaceKind::DarkIndustrial => [0.09, 0.10, 0.11],
+        FallbackSurfaceKind::NeutralSlate => [0.17, 0.18, 0.20],
+    }
+}
+
+/// Grounded linear RGB fallback tint for an untextured material at `path` (with optional `base`
+/// material path; `UNVERIFIED` host visual approximation).
+pub fn fallback_untextured_surface_tint(path: &str, base: Option<&str>) -> [f32; 3] {
+    fallback_surface_tint(classify_fallback_surface(path, base))
+}
+
+fn is_fx_or_volumetric_short_name(short: &str) -> bool {
+    let lower = short.to_ascii_lowercase();
+    let tokens = identifier_tokens(short);
+    const FX_TOKENS: &[&str] = &[
+        "fog", "fogsheet", "smoke", "cloud", "cloudlayer", "steam", "mist", "dust",
+        "particle", "particles", "spark", "sparks", "flame", "fire", "aurora", "beam",
+        "cone", "lightcone", "volumetric", "glow", "halo", "flare", "hologram", "holo",
+        "decal", "dmat", "shadow", "nodraw", "collision", "sky", "caustic", "splash",
+        "spray", "drip", "trail", "muzzle", "laser", "energy", "shield",
+    ];
+    has_any_token(&tokens, FX_TOKENS)
+        || has_any_substring(
+            &lower,
+            &[
+                "fogsheet", "cloudlayer", "volumetric", "lightcone", "aurora", "nodraw",
+                "hologram", "particle",
+            ],
+        )
+}
+
+fn is_glass_short_name(short: &str) -> bool {
+    if is_fx_or_volumetric_short_name(short) {
+        return false;
+    }
+    let lower = short.to_ascii_lowercase();
+    let tokens = identifier_tokens(short);
+    const GLASS_TOKENS: &[&str] = &[
+        "glass", "window", "windows", "windshield", "windscreen", "pane", "glasspane",
+        "skylight", "visor", "lens", "bottle", "aquarium", "plexiglass", "acrylic",
+        "transglass", "clearcoat",
+    ];
+    has_any_token(&tokens, GLASS_TOKENS)
+        || has_any_substring(
+            &lower,
+            &[
+                "glass", "window", "windshield", "windscreen", "skylight", "plexiglass",
+                "visor",
+            ],
+        )
+}
+
+fn is_water_short_name(short: &str) -> bool {
+    if is_fx_or_volumetric_short_name(short) {
+        return false;
+    }
+    let lower = short.to_ascii_lowercase();
+    let tokens = identifier_tokens(short);
+    // Do not classify frozen lakes/ponds as liquid water.
+    if has_any_token(
+        &tokens,
+        &[
+            "frozen", "ice", "iced", "glacier", "galcier", "icicle", "icepond", "icelake",
+            "icesheet", "frozenpond", "frozenlake",
+        ],
+    ) || has_any_substring(&lower, &["frozen", "glacier", "galcier", "icicle"])
+    {
+        return false;
+    }
+    const WATER_TOKENS: &[&str] = &[
+        "water", "puddle", "puddles", "river", "stream", "creek", "ocean", "sea",
+        "pond", "lake", "pool", "waterfall", "ripple", "liquid", "sewer", "sludge",
+        "wet", "canal",
+    ];
+    has_any_token(&tokens, WATER_TOKENS)
+        || has_any_substring(&lower, &["water", "puddle", "waterfall", "sewer"])
+}
+
+fn is_frozen_pond_sheet_name(short: &str) -> bool {
+    if is_fx_or_volumetric_short_name(short) {
+        return false;
+    }
+    let lower = short.to_ascii_lowercase();
+    let tokens = identifier_tokens(short);
+    if has_any_token(
+        &tokens,
+        &[
+            "frozenlake", "frozenpond", "icepond", "icelake", "icesheet", "glacierpond",
+            "glacierlake",
+        ],
+    ) || has_any_substring(
+        &lower,
+        &[
+            "frozenlake", "frozen_lake", "frozenpond", "frozen_pond", "glacierpond",
+            "glacierlake",
+        ],
+    ) {
+        return true;
+    }
+    let has_frozen_or_ice = has_any_token(&tokens, &["frozen", "ice", "iced", "glacier", "galcier"]);
+    let has_body = has_any_token(&tokens, &["lake", "pond", "pool", "sheet", "surface"]);
+    has_frozen_or_ice && has_body
+}
+
+fn is_glacier_or_ice_short_name(short: &str) -> bool {
+    if is_fx_or_volumetric_short_name(short) {
+        return false;
+    }
+    if is_frozen_pond_sheet_name(short) {
+        return true;
+    }
+    let lower = short.to_ascii_lowercase();
+    let tokens = identifier_tokens(short);
+    // Token boundary check prevents false positives on "office", "service", "device", "police", etc.
+    const ICE_TOKENS: &[&str] = &[
+        "ice", "iced", "icicle", "icicles", "frozen", "glacier", "galcier", "iceblock",
+        "iceblocks", "icerock", "icepack", "icefalls", "icewall", "icecliff", "icecave",
+        "icesheet", "igloo",
+    ];
+    has_any_token(&tokens, ICE_TOKENS)
+        || has_any_substring(&lower, &["glacier", "galcier", "frozen", "icicle", "igloo"])
+}
+
+/// Whether a material slot should be classified as translucent glass (`BLEND_Translucent` + glass/window
+/// material name, excluding volumetric/FX/aurora/fogsheet materials; `UNVERIFIED`).
+pub fn is_translucent_glass_slot(path: &str, blend: Blend) -> bool {
+    blend == Blend::Translucent && is_glass_short_name(object_short_name(path))
+}
+
+/// Whether a material slot should be classified as translucent water or puddle (`BLEND_Translucent`
+/// + water/puddle/pool material name, excluding frozen ice and FX/fogsheets; `UNVERIFIED`).
+pub fn is_translucent_water_slot(path: &str, blend: Blend) -> bool {
+    blend == Blend::Translucent && is_water_short_name(object_short_name(path))
+}
+
+/// Whether a material slot should receive frozen pond / glacier ice reflection sheen (`UNVERIFIED`).
+pub fn is_frozen_ice_sheen_slot(
+    path: &str,
+    blend: Blend,
+    unlit: bool,
+    diffuse: &[DiffuseCandidate],
+) -> bool {
+    if unlit || matches!(blend, Blend::Additive | Blend::Modulate) {
+        return false;
+    }
+    if is_frozen_lake_slot(path, diffuse) {
+        return true;
+    }
+    let short = object_short_name(path);
+    if is_fx_or_volumetric_short_name(short) {
+        return false;
+    }
+    if blend == Blend::Translucent && (is_glass_short_name(short) || is_water_short_name(short)) {
+        return false;
+    }
+    if is_glacier_or_ice_short_name(short) {
+        return true;
+    }
+    diffuse.iter().any(|c| {
+        !c.stub && is_glacier_or_ice_short_name(object_short_name(&c.path))
+    })
+}
+
+/// Slot-level shading classification for `render.rs` (when only `MaterialSlot` fields are present,
+/// without a full `MaterialInfo` lookup; `UNVERIFIED` host visual approximation).
+pub fn classify_slot_shading(
+    path: &str,
+    blend: Blend,
+    unlit: bool,
+    diffuse: &[DiffuseCandidate],
+) -> MaterialShadingHints {
+    let fallback_surface_kind = classify_fallback_surface(path, None);
+    let fallback_tint = fallback_surface_tint(fallback_surface_kind);
+    let short = object_short_name(path);
+
+    if is_world_map_slot(path) || is_grafitto_decal_slot(path) {
+        return MaterialShadingHints {
+            surface_class: MaterialSurfaceClass::Standard,
+            fallback_surface_kind,
+            fallback_tint,
+            translucent_fresnel: None,
+            frozen_ice: None,
+            shader_flags: 0,
+        };
+    }
+    if matches!(blend, Blend::Additive | Blend::Modulate)
+        || is_fx_or_volumetric_short_name(short)
+    {
+        return MaterialShadingHints {
+            surface_class: MaterialSurfaceClass::VolumetricOrFx,
+            fallback_surface_kind,
+            fallback_tint,
+            translucent_fresnel: None,
+            frozen_ice: None,
+            shader_flags: 0,
+        };
+    }
+
+    if blend == Blend::Translucent {
+        if is_glass_short_name(short) {
+            return MaterialShadingHints {
+                surface_class: MaterialSurfaceClass::TranslucentGlass,
+                fallback_surface_kind,
+                fallback_tint,
+                translucent_fresnel: Some(FresnelOpacityHints::GLASS_DEFAULT),
+                frozen_ice: None,
+                shader_flags: MATERIAL_FLAG_TRANSLUCENT_GLASS,
+            };
+        }
+        if is_water_short_name(short) {
+            return MaterialShadingHints {
+                surface_class: MaterialSurfaceClass::TranslucentWater,
+                fallback_surface_kind,
+                fallback_tint,
+                translucent_fresnel: Some(FresnelOpacityHints::WATER_DEFAULT),
+                frozen_ice: None,
+                shader_flags: MATERIAL_FLAG_TRANSLUCENT_WATER,
+            };
+        }
+    }
+
+    if is_frozen_ice_sheen_slot(path, blend, unlit, diffuse) {
+        let is_exact_frozen_lake = is_frozen_lake_slot(path, diffuse);
+        let is_pond_sheet = is_exact_frozen_lake
+            || is_frozen_pond_sheet_name(short)
+            || diffuse
+                .iter()
+                .any(|c| !c.stub && is_frozen_pond_sheet_name(object_short_name(&c.path)));
+        let ice = if is_pond_sheet {
+            FrozenIceReflectionHints::FROZEN_POND_DEFAULT
+        } else {
+            FrozenIceReflectionHints::GLACIER_ICE_DEFAULT
+        };
+        let mut flags = MATERIAL_FLAG_FROZEN_ICE_SHEEN;
+        if is_exact_frozen_lake {
+            flags |= MATERIAL_FLAG_FROZEN_LAKE;
+        }
+        let translucent_fresnel = (blend == Blend::Translucent)
+            .then_some(FresnelOpacityHints::TRANSLUCENT_ICE_DEFAULT);
+        return MaterialShadingHints {
+            surface_class: MaterialSurfaceClass::FrozenPondIce,
+            fallback_surface_kind,
+            fallback_tint,
+            translucent_fresnel,
+            frozen_ice: Some(ice),
+            shader_flags: flags,
+        };
+    }
+
+    MaterialShadingHints {
+        surface_class: MaterialSurfaceClass::Standard,
+        fallback_surface_kind,
+        fallback_tint,
+        translucent_fresnel: None,
+        frozen_ice: None,
+        shader_flags: 0,
+    }
+}
+
+/// Full material shading classification using `MaterialInfo` (blend mode, lighting model, base
+/// material, cooked textures, and cooked scalar/vector overrides; `UNVERIFIED` host approximation).
+pub fn classify_material_shading(path: &str, info: &MaterialInfo) -> MaterialShadingHints {
+    let base = info.base.as_deref();
+    let fallback_surface_kind = classify_fallback_surface(path, base);
+    let fallback_tint = fallback_surface_tint(fallback_surface_kind);
+
+    if info.sky.is_some()
+        || base
+            .map(strip_package_prefix)
+            .is_some_and(|b| b.eq_ignore_ascii_case(SKY_MASTER))
+        || is_no_draw_material(info)
+        || is_disabled_aurora(info)
+        || is_enabled_aurora(path, info)
+        || is_fogsheet_material(info)
+        || is_volumetric_env_material(info)
+        || is_volumetric_light_cone_material(info)
+        || base
+            .map(strip_package_prefix)
+            .is_some_and(|b| b.eq_ignore_ascii_case(LIGHT_CONE_MOD_MASTER))
+    {
+        return MaterialShadingHints {
+            surface_class: MaterialSurfaceClass::VolumetricOrFx,
+            fallback_surface_kind,
+            fallback_tint,
+            translucent_fresnel: None,
+            frozen_ice: None,
+            shader_flags: 0,
+        };
+    }
+
+    let short = object_short_name(path);
+    let base_short = base.map(object_short_name).unwrap_or("");
+    if is_world_map_slot(path) || is_grafitto_decal_slot(path) {
+        return MaterialShadingHints {
+            surface_class: MaterialSurfaceClass::Standard,
+            fallback_surface_kind,
+            fallback_tint,
+            translucent_fresnel: None,
+            frozen_ice: None,
+            shader_flags: 0,
+        };
+    }
+    if matches!(info.blend, Blend::Additive | Blend::Modulate)
+        || is_fx_or_volumetric_short_name(short)
+        || is_fx_or_volumetric_short_name(base_short)
+    {
+        return MaterialShadingHints {
+            surface_class: MaterialSurfaceClass::VolumetricOrFx,
+            fallback_surface_kind,
+            fallback_tint,
+            translucent_fresnel: None,
+            frozen_ice: None,
+            shader_flags: 0,
+        };
+    }
+
+    let find_scalar = |names: &[&str]| -> Option<f32> {
+        names
+            .iter()
+            .find_map(|&n| info.scalar(n))
+            .filter(|v| v.is_finite())
+    };
+    let find_vec_rgb = |names: &[&str]| -> Option<[f32; 3]> {
+        names
+            .iter()
+            .find_map(|&n| info.vector(n).and_then(valid_rgb))
+            .filter(|rgb| rgb[0].max(rgb[1]).max(rgb[2]) > 0.01)
+    };
+
+    if info.blend == Blend::Translucent {
+        let is_glass = is_glass_short_name(short) || is_glass_short_name(base_short);
+        let is_water = !is_glass && (is_water_short_name(short) || is_water_short_name(base_short));
+        if is_glass || is_water {
+            let mut hints = if is_glass {
+                FresnelOpacityHints::GLASS_DEFAULT
+            } else {
+                FresnelOpacityHints::WATER_DEFAULT
+            };
+            if let Some(op) = find_scalar(&[
+                "Opacity",
+                "p_Opacity",
+                "GlassOpacity",
+                "WaterOpacity",
+                "Alpha",
+                "p_Alpha",
+            ])
+            .filter(|&v| v > 0.0)
+            {
+                let clamped_op = op.clamp(0.0, 1.0);
+                let (min_lo, min_hi) = if is_glass { (0.06, 0.35) } else { (0.08, 0.42) };
+                hints.min_opacity = (clamped_op * 0.45).clamp(min_lo, min_hi);
+                hints.max_opacity = (hints.min_opacity + 0.48 + clamped_op * 0.22).clamp(0.52, 0.88);
+            }
+            if let Some(fp) = find_scalar(&[
+                "FresnelPower",
+                "p_FresnelPower",
+                "FresnelExponent",
+                "p_FresnelExponent",
+                "FresnelExp",
+                "p_FresnelExp",
+            ])
+            .filter(|&v| v > 0.0)
+            {
+                hints.fresnel_power = fp.clamp(1.5, 8.0);
+            }
+            if let Some(fs) = find_scalar(&[
+                "FresnelStrength",
+                "p_FresnelStrength",
+                "FresnelScale",
+                "p_FresnelScale",
+                "Reflectivity",
+                "p_Reflectivity",
+            ])
+            .filter(|&v| v > 0.0)
+            {
+                hints.fresnel_strength = fs.clamp(0.20, 0.95);
+            }
+            if let Some(tint) = find_vec_rgb(&[
+                "p_FresnelColor",
+                "FresnelColor",
+                "p_ReflectColor",
+                "ReflectColor",
+                "p_GlassColor",
+                "GlassColor",
+                "p_WaterColor",
+                "WaterColor",
+            ]) {
+                let safe = clamp_neon_safe_tint(tint, hints.fresnel_tint);
+                hints.fresnel_tint = [
+                    0.5 * hints.fresnel_tint[0] + 0.5 * safe[0],
+                    0.5 * hints.fresnel_tint[1] + 0.5 * safe[1],
+                    0.5 * hints.fresnel_tint[2] + 0.5 * safe[2],
+                ];
+            }
+            return MaterialShadingHints {
+                surface_class: if is_glass {
+                    MaterialSurfaceClass::TranslucentGlass
+                } else {
+                    MaterialSurfaceClass::TranslucentWater
+                },
+                fallback_surface_kind,
+                fallback_tint,
+                translucent_fresnel: Some(hints.sanitized()),
+                frozen_ice: None,
+                shader_flags: if is_glass {
+                    MATERIAL_FLAG_TRANSLUCENT_GLASS
+                } else {
+                    MATERIAL_FLAG_TRANSLUCENT_WATER
+                },
+            };
+        }
+    }
+
+    if !info.unlit() {
+        let is_exact_frozen_lake = is_frozen_lake_material(path, base)
+            || info.diffuse.texture().is_some_and(|t| {
+                strip_package_prefix(t).eq_ignore_ascii_case(MAT_FROZEN_LAKE_TEXTURE)
+            });
+        let is_glacier_base = base
+            .map(strip_package_prefix)
+            .is_some_and(|b| SNOW_CAPPED_GLACIER_BASES.iter().any(|g| b.eq_ignore_ascii_case(g)));
+        let is_ice_name = is_glacier_or_ice_short_name(short)
+            || is_glacier_or_ice_short_name(base_short)
+            || info
+                .diffuse
+                .texture()
+                .is_some_and(|t| is_glacier_or_ice_short_name(object_short_name(t)));
+
+        if is_exact_frozen_lake || is_glacier_base || is_ice_name {
+            let is_pond_sheet = is_exact_frozen_lake
+                || is_frozen_pond_sheet_name(short)
+                || is_frozen_pond_sheet_name(base_short)
+                || info
+                    .diffuse
+                    .texture()
+                    .is_some_and(|t| is_frozen_pond_sheet_name(object_short_name(t)));
+            let mut ice = if is_pond_sheet {
+                FrozenIceReflectionHints::FROZEN_POND_DEFAULT
+            } else {
+                FrozenIceReflectionHints::GLACIER_ICE_DEFAULT
+            };
+            let (spec_pow, _) = unpack_specular_power_and_master_world(info.specular_power);
+            // Higher cooked specular exponent tightens ice roughness within safe glazed/frosted bounds.
+            let norm_gloss = ((spec_pow - MIN_SPECULAR_POWER) / (MAX_SPECULAR_POWER - MIN_SPECULAR_POWER))
+                .clamp(0.0, 1.0);
+            let base_rough = if is_pond_sheet { 0.24 } else { 0.42 };
+            ice.roughness_hint = (base_rough - norm_gloss * 0.14).clamp(0.10, 0.55);
+            if let Some(fp) = find_scalar(&["FresnelPower", "p_FresnelPower", "FresnelExponent"])
+                .filter(|&v| v > 0.0)
+            {
+                ice.fresnel_power = fp.clamp(1.5, 6.0);
+            }
+            if let Some(tint) = find_vec_rgb(&["p_ReflectColor", "ReflectColor", "p_IceColor", "IceColor"]) {
+                let safe = clamp_neon_safe_tint(tint, ice.fresnel_tint);
+                ice.fresnel_tint = [
+                    0.6 * ice.fresnel_tint[0] + 0.4 * safe[0],
+                    0.6 * ice.fresnel_tint[1] + 0.4 * safe[1],
+                    0.6 * ice.fresnel_tint[2] + 0.4 * safe[2],
+                ];
+            }
+            let mut flags = MATERIAL_FLAG_FROZEN_ICE_SHEEN;
+            if is_exact_frozen_lake {
+                flags |= MATERIAL_FLAG_FROZEN_LAKE;
+            }
+            let translucent_fresnel = (info.blend == Blend::Translucent)
+                .then_some(FresnelOpacityHints::TRANSLUCENT_ICE_DEFAULT);
+            return MaterialShadingHints {
+                surface_class: MaterialSurfaceClass::FrozenPondIce,
+                fallback_surface_kind,
+                fallback_tint,
+                translucent_fresnel,
+                frozen_ice: Some(ice.sanitized()),
+                shader_flags: flags,
+            };
+        }
+    }
+
+    MaterialShadingHints {
+        surface_class: MaterialSurfaceClass::Standard,
+        fallback_surface_kind,
+        fallback_tint,
+        translucent_fresnel: None,
+        frozen_ice: None,
+        shader_flags: 0,
+    }
+}
+
+/// Computes the complete `material.flags.y` bitmask for a non-sky [`crate::draw::MaterialSlot`]
+/// in `render.rs`, combining existing flags (`MATERIAL_FLAG_FROZEN_LAKE`, `MATERIAL_FLAG_WORLD_MAP`,
+/// `MATERIAL_FLAG_MOUNTAIN_DISTANT`, `MATERIAL_FLAG_MASTER_WORLD_VCOLOR`,
+/// `MATERIAL_FLAG_GRAFITTO_DECAL`) with the additive translucent Fresnel & frozen ice sheen bits
+/// (`MATERIAL_FLAG_TRANSLUCENT_GLASS`, `MATERIAL_FLAG_TRANSLUCENT_WATER`,
+/// `MATERIAL_FLAG_FROZEN_ICE_SHEEN`; `UNVERIFIED`).
+pub fn material_shader_flags_for_slot(
+    path: &str,
+    blend: Blend,
+    unlit: bool,
+    diffuse: &[DiffuseCandidate],
+    is_master_world_vcolor: bool,
+) -> u32 {
+    let mut flags: u32 = 0;
+    if !unlit && is_frozen_lake_slot(path, diffuse) {
+        flags |= MATERIAL_FLAG_FROZEN_LAKE;
+    }
+    if is_world_map_slot(path) {
+        flags |= MATERIAL_FLAG_WORLD_MAP;
+    }
+    if !unlit && is_mountain_distant_slot(path) {
+        flags |= MATERIAL_FLAG_MOUNTAIN_DISTANT;
+    }
+    if !unlit && (flags & MATERIAL_FLAG_FROZEN_LAKE) == 0 && is_master_world_vcolor {
+        flags |= MATERIAL_FLAG_MASTER_WORLD_VCOLOR;
+    }
+    if is_grafitto_decal_slot(path) {
+        flags |= MATERIAL_FLAG_GRAFITTO_DECAL;
+    }
+    let hints = classify_slot_shading(path, blend, unlit, diffuse);
+    flags |= hints.shader_flags;
+    flags
 }
 
 /// Whether `path` or `base` identifies `Prop_Glacier.Materials.Mat_FrozenLake` (or a child MIC
@@ -2439,11 +3620,11 @@ impl MaterialLibrary {
 
         let mut diffuse: Vec<DiffuseCandidate> = diffuse_candidates(&temp_mat)
             .into_iter()
-            .filter(|c| !c.stub)
+            .filter(|c| !c.stub && !is_non_diffuse_texture(&c.path))
             .collect();
         if diffuse.is_empty()
             && let Some(t) = info.diffuse.texture()
-            && !is_stub_texture(t)
+            && !is_non_diffuse_texture(t)
         {
             diffuse.push(DiffuseCandidate {
                 path: t.to_string(),
@@ -3093,6 +4274,19 @@ impl SkinnedMaterialResolved {
             .get(&name.to_ascii_lowercase())
             .map(String::as_str)
     }
+
+    /// Computes additive host shading hints (grounded fallback surface tint, translucent Fresnel
+    /// opacity bounds, frozen ice sheen, and `MATERIAL_FLAG_*` bits) for this resolved skinned
+    /// material (`UNVERIFIED` host approximation).
+    pub fn shading_hints(&self, path: &str, blend: Blend, unlit: bool) -> MaterialShadingHints {
+        let mut hints = classify_slot_shading(path, blend, unlit, &self.diffuse);
+        if let Some(base) = self.base.as_deref() {
+            let kind = classify_fallback_surface(path, Some(base));
+            hints.fallback_surface_kind = kind;
+            hints.fallback_tint = fallback_surface_tint(kind);
+        }
+        hints.sanitized()
+    }
 }
 
 /// Resolved skinned character or weapon material carrying native GPU-ready ([`ow_assets::texture::GpuTexture`]:
@@ -3141,7 +4335,10 @@ fn bsp_paths_from_material(
     scene_mat: &SceneMaterial,
     info: Option<&MaterialInfo>,
 ) -> BspMaterialPaths {
-    let mut diffuse = diffuse_candidates(scene_mat);
+    let mut diffuse: Vec<DiffuseCandidate> = diffuse_candidates(scene_mat)
+        .into_iter()
+        .filter(|c| !c.stub && !is_non_diffuse_texture(&c.path))
+        .collect();
     let mut normal = normal_candidates(scene_mat);
     let mut tint = [1.0, 1.0, 1.0];
     if let Some(info) = info {
@@ -3154,6 +4351,7 @@ fn bsp_paths_from_material(
             }];
         } else if diffuse.is_empty()
             && let Some(t) = info.diffuse.texture()
+            && !is_stub_texture(t)
         {
             diffuse.push(DiffuseCandidate {
                 path: t.to_string(),
@@ -3249,8 +4447,13 @@ fn collect_chain_textures(
     let Ok(mut cursor) = defs.find(space, &object) else {
         return;
     };
+    let mut visited: Vec<ObjRef> = Vec::new();
     for depth in 0..MAX_CHAIN {
         let Some(m) = cursor else { break };
+        if visited.contains(&m) {
+            break;
+        }
+        visited.push(m);
         if defs.ensure_loaded(space, m).is_err() {
             break;
         }
@@ -3262,10 +4465,7 @@ fn collect_chain_textures(
                 let mut entries: Vec<(Option<String>, ObjRef)> = Vec::new();
                 for item in items.iter() {
                     let param = match struct_field(space, item, "ParameterName") {
-                        Some(Value::Name(n)) => {
-                            let s = space.names.text(*n);
-                            (s != "None").then(|| s.to_string())
-                        }
+                        Some(Value::Name(n)) => scene::parameter_name(&space.names.text(*n)),
                         _ => None,
                     };
                     if let Some(Value::Object(Some(tex_ref))) =
@@ -3310,10 +4510,7 @@ fn collect_chain_textures(
                 }
                 if let Ok(Some(tex_ref)) = read_object(space, expr_ref, "Texture") {
                     let param = match read(space, expr_ref, "ParameterName") {
-                        Ok(Some(Value::Name(n))) => {
-                            let s = space.names.text(*n);
-                            (s != "None").then(|| s.to_string())
-                        }
+                        Ok(Some(Value::Name(n))) => scene::parameter_name(&space.names.text(*n)),
                         _ => None,
                     };
                     record_chain_texture(
@@ -3354,13 +4551,30 @@ struct Reader<'a> {
 impl Reader<'_> {
     fn material(&mut self, path: &str, material: &SceneMaterial) -> MaterialInfo {
         let mut info = MaterialInfo::empty();
-        let (base, immediate_parent) = match self.chain(path, &mut info) {
+        let mut chain_textures: Vec<scene::MaterialTexture> = Vec::new();
+        let (base, immediate_parent) = match self.chain(path, &mut info, &mut chain_textures) {
             Ok((base, parent)) => (base, parent),
             Err(e) => {
                 info.error = Some(e);
                 (None, None)
             }
         };
+        let merged_material: Option<SceneMaterial> = if chain_textures
+            .iter()
+            .any(|t| !material.textures.contains(t))
+        {
+            let mut merged = material.clone();
+            for t in chain_textures {
+                if !merged.textures.contains(&t) {
+                    merged.textures.push(t);
+                }
+            }
+            Some(merged)
+        } else {
+            None
+        };
+        let eff_material = merged_material.as_ref().unwrap_or(material);
+
         if is_no_draw_material(&info) {
             // `Master_NoDraw` is cooked `BLEND_Masked` with zero textures and stripped `OpacityMask = 0.0`;
             // routing its effective blend to `Translucent` with `DiffuseSource::None` lets `DrawPlan` skip it
@@ -3378,33 +4592,63 @@ impl Reader<'_> {
             // (border_max_rgb == 0, white center); approximating it as `Blend::Additive` renders a soft tinted
             // glow halo driven by cooked `Color` / `Opacity` / `Brightness` with zero hard quad edges (UNVERIFIED).
             info.blend = Blend::Additive;
-            info.diffuse = diffuse_source_for(path, material, &info, &|t| self.texture_class(t));
+            info.diffuse = diffuse_source_for_with_chain(
+                path,
+                material,
+                eff_material,
+                &info,
+                &|t| self.texture_class(t),
+            );
         } else if is_luminous_fogsheet(&info) {
             // Luminous `Mat_Fogsheet` instances (`Color > 0.001 && Opacity > 0.0`): register soft radial
             // `Round_Sphere_Dif` in `BLEND_Translucent` so atmospheric fogsheets render soft mist with
             // zero hard quad edges while black shadow fogsheets stay `DiffuseSource::None` (UNVERIFIED).
             let _ = self.ensure_registered_texture(VOLUMETRIC_ENV_SPHERE_TEX);
             info.blend = Blend::Translucent;
-            info.diffuse = diffuse_source_for(path, material, &info, &|t| self.texture_class(t));
+            info.diffuse = diffuse_source_for_with_chain(
+                path,
+                material,
+                eff_material,
+                &info,
+                &|t| self.texture_class(t),
+            );
         } else if is_volumetric_light_cone_material(&info) {
             // `FX_Shared_Mesh.Materials.Mat_VolumetricLightCone`: soft additive two-sided spotlight beam
             // driven by `Volumetric_Spotlight_Dif` (UNVERIFIED host visual approximation).
             let _ = self.ensure_registered_texture(VOLUMETRIC_SPOTLIGHT_TEX);
             info.blend = Blend::Additive;
             info.two_sided = Some(true);
-            info.diffuse = diffuse_source_for(path, material, &info, &|t| self.texture_class(t));
+            info.diffuse = diffuse_source_for_with_chain(
+                path,
+                material,
+                eff_material,
+                &info,
+                &|t| self.texture_class(t),
+            );
         } else if is_enabled_aurora(path, &info) {
             // Enabled aurora borealis ribbons (`AURORA_MASTER` / `Env_Glacial.Materials.Mat_Aurora`):
             // render as subtle additive ribbons that still receive height fog unless cooked
             // `bAllowFog == false` (UNVERIFIED).
             info.blend = Blend::Additive;
-            info.diffuse = diffuse_source_for(path, material, &info, &|t| self.texture_class(t));
+            info.diffuse = diffuse_source_for_with_chain(
+                path,
+                material,
+                eff_material,
+                &info,
+                &|t| self.texture_class(t),
+            );
         } else if let Some(regular_tex) =
             self.regular_diffuse_fallback(path, immediate_parent.as_deref())
         {
             info.diffuse = DiffuseSource::RegularFallback(regular_tex);
         } else {
-            info.diffuse = diffuse_source_for(path, material, &info, &|t| self.texture_class(t));
+            info.diffuse = diffuse_source_for_with_chain(
+                path,
+                material,
+                eff_material,
+                &info,
+                &|t| self.texture_class(t),
+            );
         }
         // `unconnected_diffuse_constant`: an opaque material with no diffuse and an empty cooked list.
         if info.diffuse == DiffuseSource::None
@@ -3413,22 +4657,41 @@ impl Reader<'_> {
             && info.error.is_none()
             && let Some(constant) = base.and_then(|b| unconnected_constant(self.space, b))
         {
-            info.diffuse = DiffuseSource::Constant(constant);
+            if !info.unlit() && is_untextured_placeholder_color(constant) {
+                info.diffuse = DiffuseSource::FallbackNeutral(fallback_untextured_surface_tint(
+                    path,
+                    info.base.as_deref(),
+                ));
+            } else {
+                info.diffuse = DiffuseSource::Constant(constant);
+            }
         }
-        // Untextured vector-parameter colour fallback (opaque/masked only so blended decals stay skipped).
+        // Untextured vector-parameter colour fallback (opaque/masked only so blended decals stay skipped),
+        // falling back to grounded weathered neutral tones instead of bright peach/pink/white slabs (UNVERIFIED).
         if info.diffuse == DiffuseSource::None
             && matches!(info.blend, Blend::Opaque | Blend::Masked)
-            && let Some(rgb) = untextured_vector_color(path, &info)
+            && !is_disabled_aurora(&info)
+            && !is_no_draw_material(&info)
+            && !is_fogsheet_material(&info)
+            && !is_volumetric_env_material(&info)
+            && !is_volumetric_light_cone_material(&info)
         {
-            info.diffuse = DiffuseSource::VectorColor(rgb);
+            if let Some(rgb) = untextured_vector_color(path, &info) {
+                info.diffuse = DiffuseSource::VectorColor(rgb);
+            } else {
+                info.diffuse = DiffuseSource::FallbackNeutral(fallback_untextured_surface_tint(
+                    path,
+                    info.base.as_deref(),
+                ));
+            }
         }
-        info.normal_candidates = resolve_normal_candidates(path, material, &info, &|t| {
+        info.normal_candidates = resolve_normal_candidates(path, eff_material, &info, &|t| {
             self.texture_class(t)
         });
-        info.emissive_candidates = resolve_emissive_candidates(path, material, &info, &|t| {
+        info.emissive_candidates = resolve_emissive_candidates(path, eff_material, &info, &|t| {
             self.texture_class(t)
         });
-        info.specular_candidates = resolve_specular_candidates(material, &info, &|t| {
+        info.specular_candidates = resolve_specular_candidates(eff_material, &info, &|t| {
             self.texture_class(t)
         });
         info.diffuse_tint = resolve_diffuse_tint(path, &info);
@@ -3439,11 +4702,72 @@ impl Reader<'_> {
         // otherwise) so `DrawPlan`'s verbatim `slot.specular_power = info.specular_power` propagates
         // fog bypass into `MaterialSlot` without changing alpha/blend or `MaterialSlot`'s layout (UNVERIFIED).
         info.specular_power = if info.allow_fog { spec_pow } else { -spec_pow };
-        info.snow_overlay = resolve_snow_overlay(material, &info);
+        info.snow_overlay = resolve_snow_overlay(eff_material, &info);
         if info.base.as_deref() == Some(SKY_MASTER) {
-            info.sky = sky_inputs(material, &info);
+            info.sky = sky_inputs(eff_material, &info);
         }
         info
+    }
+
+    /// Merges instance scalar and vector levels (nearest-first slice, applied parent-to-child) over
+    /// base defaults already stored on `info`.
+    fn merge_param_levels(
+        info: &mut MaterialInfo,
+        scalar_levels: &[Vec<(String, f32)>],
+        vector_levels: &[Vec<(String, [f32; 4])>],
+    ) {
+        let mut scalars = std::mem::take(&mut info.scalars);
+        for level in scalar_levels.iter().rev() {
+            for (name, value) in level {
+                let folded = name.to_lowercase();
+                match scalars.iter_mut().find(|(n, _)| n.to_lowercase() == folded) {
+                    Some(slot) => slot.1 = *value,
+                    None => scalars.push((name.clone(), *value)),
+                }
+            }
+        }
+        info.scalars = scalars;
+        let mut vectors = std::mem::take(&mut info.vectors);
+        for level in vector_levels.iter().rev() {
+            for (name, value) in level {
+                let folded = name.to_lowercase();
+                match vectors.iter_mut().find(|(n, _)| n.to_lowercase() == folded) {
+                    Some(slot) => slot.1 = *value,
+                    None => vectors.push((name.clone(), *value)),
+                }
+            }
+        }
+        info.vectors = vectors;
+    }
+
+    /// Records a texture reference discovered while walking a material chain, registering its
+    /// `SceneTexture` handle into `self.extra` when absent from `scene.textures`.
+    fn record_reader_texture(
+        &mut self,
+        tex_ref: ObjRef,
+        parameter: Option<String>,
+        from: scene::TextureSource,
+        depth: u32,
+        out: &mut Vec<scene::MaterialTexture>,
+    ) {
+        let Ok((tex_path, class, holder)) = self.locate(tex_ref) else {
+            return;
+        };
+        if !self.scene.textures.contains_key(tex_path.as_str())
+            && !self.extra.contains_key(tex_path.as_str())
+        {
+            self.extra
+                .insert(tex_path.clone(), SceneTexture { class, holder });
+        }
+        let entry = scene::MaterialTexture {
+            path: tex_path,
+            parameter,
+            from,
+            depth,
+        };
+        if !out.contains(&entry) {
+            out.push(entry);
+        }
     }
 
     /// Checks `REGULAR_DIFFUSE_FALLBACKS` (`prepare_level.py`) and ensures the replacement texture is registered in
@@ -3486,12 +4810,14 @@ impl Reader<'_> {
         Some(located_path)
     }
 
-    /// The chain from `path` to its base material: the instances' scalars and vectors, then the base's properties,
-    /// expressions and cooked texture list. Returns `(base_obj, immediate_parent_path)`.
+    /// The chain from `path` to its base material: the instances' scalars, vectors, textures, and
+    /// static parameters (with explicit cycle detection), then the base's properties, expressions,
+    /// and cooked texture list. Returns `(base_obj, immediate_parent_path)`.
     fn chain(
         &mut self,
         path: &str,
         info: &mut MaterialInfo,
+        chain_textures: &mut Vec<scene::MaterialTexture>,
     ) -> Result<(Option<ObjRef>, Option<String>), String> {
         let object = ObjectPath::parse(path).map_err(|e| e.to_string())?;
         let mut cursor = self
@@ -3502,10 +4828,17 @@ impl Reader<'_> {
         // The instances' scalar and vector levels, nearest first.
         let mut scalar_levels: Vec<Vec<(String, f32)>> = Vec::new();
         let mut vector_levels: Vec<Vec<(String, [f32; 4])>> = Vec::new();
+        let mut visited: Vec<ObjRef> = Vec::new();
         for depth in 0..MAX_CHAIN {
             let Some(m) = cursor else {
+                Self::merge_param_levels(info, &scalar_levels, &vector_levels);
                 return Ok((None, immediate_parent));
             };
+            if visited.contains(&m) {
+                Self::merge_param_levels(info, &scalar_levels, &vector_levels);
+                return Err(format!("material parent chain cycle at depth {depth}"));
+            }
+            visited.push(m);
             self.defs
                 .ensure_loaded(self.space, m)
                 .map_err(|e| e.to_string())?;
@@ -3514,6 +4847,32 @@ impl Reader<'_> {
                 scalar_levels.push(self.named_floats(m, "ScalarParameterValues", "ParameterValue")?);
                 vector_levels
                     .push(self.named_vectors(m, "VectorParameterValues", "ParameterValue")?);
+                if let Ok(Some(Value::Array(items))) = read(self.space, m, "TextureParameterValues") {
+                    let entries: Vec<(Option<String>, ObjRef)> = items
+                        .iter()
+                        .filter_map(|item| {
+                            let param = match struct_field(self.space, item, "ParameterName") {
+                                Some(Value::Name(n)) => {
+                                    scene::parameter_name(&self.space.names.text(*n))
+                                }
+                                _ => None,
+                            };
+                            match struct_field(self.space, item, "ParameterValue") {
+                                Some(Value::Object(Some(tex_ref))) => Some((param, *tex_ref)),
+                                _ => None,
+                            }
+                        })
+                        .collect();
+                    for (param, tex_ref) in entries {
+                        self.record_reader_texture(
+                            tex_ref,
+                            param,
+                            scene::TextureSource::Instance,
+                            depth as u32,
+                            chain_textures,
+                        );
+                    }
+                }
                 // Leaf-to-parent static switches and component masks (`tools/material_static_parameters.py`,
                 // UNVERIFIED): the nearest MIC carrying a static permutation wins for each parameter name.
                 if read_bool(self.space, m, "bHasStaticPermutationResource").ok() == Some(true)
@@ -3550,40 +4909,27 @@ impl Reader<'_> {
             } else if self.space.classes.is_child_of(class, self.base) {
                 // Read whole before the error is reported: a refused cooked list must not cost the instances'
                 // scalars/vectors (the sky's inputs and tints among them).
-                let read = self.base_material(m, info);
+                let read = self.base_material(m, info, depth as u32, chain_textures);
                 // Base defaults first, then each instance from the nearest the base to the material asked for.
-                let mut scalars = std::mem::take(&mut info.scalars);
-                for level in scalar_levels.iter().rev() {
-                    for (name, value) in level {
-                        let folded = name.to_lowercase();
-                        match scalars.iter_mut().find(|(n, _)| n.to_lowercase() == folded) {
-                            Some(slot) => slot.1 = *value,
-                            None => scalars.push((name.clone(), *value)),
-                        }
-                    }
-                }
-                info.scalars = scalars;
-                let mut vectors = std::mem::take(&mut info.vectors);
-                for level in vector_levels.iter().rev() {
-                    for (name, value) in level {
-                        let folded = name.to_lowercase();
-                        match vectors.iter_mut().find(|(n, _)| n.to_lowercase() == folded) {
-                            Some(slot) => slot.1 = *value,
-                            None => vectors.push((name.clone(), *value)),
-                        }
-                    }
-                }
-                info.vectors = vectors;
+                Self::merge_param_levels(info, &scalar_levels, &vector_levels);
                 read?;
                 return Ok((Some(m), immediate_parent));
             } else {
+                Self::merge_param_levels(info, &scalar_levels, &vector_levels);
                 return Err("a material class outside Material and MaterialInstance".into());
             }
         }
+        Self::merge_param_levels(info, &scalar_levels, &vector_levels);
         Err(format!("a chain longer than {MAX_CHAIN} parents"))
     }
 
-    fn base_material(&mut self, m: ObjRef, info: &mut MaterialInfo) -> Result<(), String> {
+    fn base_material(
+        &mut self,
+        m: ObjRef,
+        info: &mut MaterialInfo,
+        depth: u32,
+        chain_textures: &mut Vec<scene::MaterialTexture>,
+    ) -> Result<(), String> {
         info.base = Some(self.path_of(m)?);
         info.blend_name = enum_name(self.space, m, "BlendMode")?;
         info.blend = info
@@ -3613,6 +4959,15 @@ impl Reader<'_> {
                 Some(Value::Name(n)) => scene::parameter_name(&self.space.names.text(*n)),
                 _ => None,
             };
+            if let Ok(Some(tex_ref)) = read_object(self.space, e, "Texture") {
+                self.record_reader_texture(
+                    tex_ref,
+                    name.clone(),
+                    scene::TextureSource::Expression,
+                    depth,
+                    chain_textures,
+                );
+            }
             if let Some(name) = name {
                 match read(self.space, e, "DefaultValue") {
                     Ok(Some(Value::Float(v))) if v.is_finite() => {
@@ -4618,6 +5973,10 @@ fn inspected_unlit_constant_color(path: &str, info: &MaterialInfo) -> Option<[f3
 }
 
 /// Linear RGB colour fallback for an untextured material from its vector parameters (UNVERIFIED host approximation).
+///
+/// On lit materials, rejects bright peach, salmon, pink, magenta, or identity-white placeholder
+/// vectors so untextured cabinets, lockers, trims, and slabs instead receive grounded weathered
+/// tones from [`fallback_untextured_surface_tint`].
 fn untextured_vector_color(path: &str, info: &MaterialInfo) -> Option<[f32; 3]> {
     if let Some(rgb) = inspected_unlit_constant_color(path, info) {
         return Some(rgb);
@@ -4626,6 +5985,9 @@ fn untextured_vector_color(path: &str, info: &MaterialInfo) -> Option<[f32; 3]> 
         if let Some(rgb) = info.vector(param).and_then(valid_rgb)
             && rgb[0].max(rgb[1]).max(rgb[2]) > 0.01
         {
+            if !info.unlit() && is_untextured_placeholder_color(rgb) {
+                continue;
+            }
             return Some(rgb);
         }
     }
@@ -5124,7 +6486,9 @@ pub fn resolve_snow_overlay(material: &SceneMaterial, info: &MaterialInfo) -> [f
     [0.0; 4]
 }
 
-/// `prepare_level.py` `AUXILIARY_TEXTURE`: a name that marks a normal, packed, mask, noise or utility map.
+/// `prepare_level.py` `AUXILIARY_TEXTURE`, broadened to catch `_masks`, `_spc`, `_s`, `_specular`,
+/// `_norm`, `_emi`, `_glow`, `_normalmap`, `_bumpmap`, `_maskmap`, `_specmap`, and packed weapon
+/// maps so normal/specular/mask textures are never picked as diffuse albedo (`UNVERIFIED` host guard).
 pub fn is_auxiliary_name(path: &str) -> bool {
     ends_with_suffix(
         path,
@@ -5132,39 +6496,239 @@ pub fn is_auxiliary_name(path: &str) -> bool {
             "_n",
             "_nm",
             "_nrm",
+            "_norm",
             "normal",
+            "_normalmap",
+            "_nrmmap",
+            "_normmap",
+            "_normalscopesemissive",
             "_gray",
             "_grey",
             "_hs",
+            "_s",
+            "_spc",
             "_spec",
+            "_specular",
+            "_specmap",
+            "_specularmap",
+            "_emi",
             "_emis",
             "_emissive",
+            "_emissivemap",
+            "_glow",
             "_alpha",
+            "_alphamap",
             "_mask",
+            "_masks",
+            "_msk",
+            "_maskmap",
             "_comp",
             "_lm",
             "noise",
             "_cube",
+            "_cubemap",
             "_detail",
             "_rough",
             "_roughness",
+            "_roughnessmap",
             "_height",
+            "_heightmap",
             "_bump",
+            "_bumpmap",
             "_opacity",
+            "_opacitymap",
             "_illum",
             "_lightmap",
             "_gloss",
+            "_glossmap",
             "_metal",
             "_metallic",
             "_ao",
+            "_aomap",
+            "_ambientocclusion",
             "_cavity",
             "_disp",
             "_displacement",
             "_refl",
+            "_reflmap",
             "_reflection",
             "_env",
+            "_envmap",
+            "_orm",
+            "_rma",
         ],
     )
+}
+
+/// Whether `name` is a non-diffuse texture parameter (normal, bump, specular, mask, emissive,
+/// opacity, reflection, cubemap, utility, or vertex-paint mask) that must never be selected as
+/// diffuse albedo (`UNVERIFIED` host guard).
+pub fn is_non_diffuse_parameter(name: &str) -> bool {
+    if matches!(
+        channel_for_parameter(name),
+        Some(Channel::Normal | Channel::Specular | Channel::Emissive)
+    ) {
+        return true;
+    }
+    let lower = name.to_ascii_lowercase();
+    if [
+        "normal",
+        "bump",
+        "specular",
+        "mask",
+        "emissive",
+        "glow",
+        "opacity",
+        "alpha",
+        "reflect",
+        "cubemap",
+        "roughness",
+        "heightmap",
+        "vertexpaint",
+        "vertpaint",
+        "normalscopes",
+        "lightmap",
+        "shadowmap",
+        "occlusion",
+        "displace",
+    ]
+    .iter()
+    .any(|sub| lower.contains(sub))
+    {
+        return true;
+    }
+    let tokens = identifier_tokens(name);
+    const BANNED_PARAM_TOKENS: &[&str] = &[
+        "normal", "nrm", "norm", "bump", "spec", "spc", "specular", "gloss", "rough",
+        "roughness", "metal", "metallic", "mask", "masks", "msk", "alpha", "opacity",
+        "emis", "emi", "emissive", "glow", "illum", "height", "disp", "ao", "cavity",
+        "cube", "env", "envmap", "refl", "noise", "shadow", "splat", "weight", "decal",
+        "pattern", "camo",
+    ];
+    has_any_token(&tokens, BANNED_PARAM_TOKENS)
+}
+
+/// Priority score for a broadened UE3/BL2 diffuse/albedo texture parameter name (`None` when the
+/// parameter is non-diffuse or unrecognized; `UNVERIFIED` host approximation).
+pub fn diffuse_parameter_priority(name: &str) -> Option<i32> {
+    if is_non_diffuse_parameter(name) {
+        return None;
+    }
+    let folded = name.to_ascii_lowercase();
+    if let Some(&(_, prio)) = BROADENED_DIFFUSE_PARAMS
+        .iter()
+        .find(|&&(n, _)| n == folded)
+    {
+        return Some(prio);
+    }
+    if folded.contains("diffuse")
+        || folded.contains("albedo")
+        || folded.contains("basetex")
+        || folded.ends_with("_dif")
+        || folded.ends_with("_diff")
+    {
+        if folded.contains("detail")
+            || folded.contains("overlay")
+            || folded.contains("secondary")
+        {
+            return Some(50);
+        }
+        return Some(60);
+    }
+    None
+}
+
+/// Whether `path` names a normal, bump, specular, mask, emissive, stub, or utility texture that
+/// must never be selected as a diffuse albedo map (`UNVERIFIED` host guard).
+pub fn is_non_diffuse_texture(path: &str) -> bool {
+    if is_stub_texture(path)
+        || is_normal_name(path)
+        || is_specular_name(path)
+        || is_emissive_name(path)
+        || is_auxiliary_name(path)
+    {
+        return true;
+    }
+    // Also reject mid-name channel tags (`Cabinet_Normal_01`, `Locker_Masks_RGB`, `Pipe_Spec_A`)
+    // while preserving explicit `_Dif`/`_Diff` assets whose subject happens to be a mask (e.g. `BanditMask_Dif`).
+    if is_diffuse_name(path) {
+        return false;
+    }
+    let short_lower = object_short_name(path).to_ascii_lowercase();
+    [
+        "_normal_",
+        "_nrm_",
+        "_norm_",
+        "_bump_",
+        "_spec_",
+        "_spc_",
+        "_specular_",
+        "_masks_",
+        "_mask_",
+        "normalmap",
+        "bumpmap",
+        "specularmap",
+        "maskmap",
+        "normalscopesemissive",
+    ]
+    .iter()
+    .any(|marker| short_lower.contains(marker))
+}
+
+/// Resolves the highest-priority non-stub, non-auxiliary `Engine.Texture2D` diffuse candidate from
+/// `material.textures` using [`diffuse_parameter_priority`] in child-overrides-parent order
+/// (`UNVERIFIED` host approximation).
+fn broadened_diffuse_candidate(
+    material: &SceneMaterial,
+    class_of: &dyn Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let mut entries: Vec<_> = material
+        .textures
+        .iter()
+        .filter(|t| t.parameter.is_some())
+        .collect();
+    entries.sort_by_key(|t| std::cmp::Reverse(t.depth));
+    let mut parameters: Vec<(String, &str, u32)> = Vec::new();
+    for t in entries {
+        let Some(name) = t.parameter.as_deref() else {
+            continue;
+        };
+        let folded = name.to_ascii_lowercase();
+        match parameters.iter_mut().find(|(n, _, _)| *n == folded) {
+            Some(slot) => {
+                slot.1 = t.path.as_str();
+                slot.2 = t.depth;
+            }
+            None => parameters.push((folded, t.path.as_str(), t.depth)),
+        }
+    }
+    let mut best: Option<(i32, bool, u32, &str)> = None;
+    for (name, tex_path, depth) in parameters {
+        let Some(prio) = diffuse_parameter_priority(&name) else {
+            continue;
+        };
+        if is_non_diffuse_texture(tex_path) {
+            continue;
+        }
+        if let Some(cls) = class_of(tex_path)
+            && !cls.eq_ignore_ascii_case("Engine.Texture2D")
+        {
+            continue;
+        }
+        let secondary = is_secondary_overlay_name(tex_path);
+        let replace = match best {
+            None => true,
+            Some((best_prio, best_sec, best_depth, _)) => {
+                prio > best_prio
+                    || (prio == best_prio && best_sec && !secondary)
+                    || (prio == best_prio && best_sec == secondary && depth < best_depth)
+            }
+        };
+        if replace {
+            best = Some((prio, secondary, depth, tex_path));
+        }
+    }
+    best.map(|(_, _, _, path)| path.to_string())
 }
 
 /// `materialexpressiontexturesampleparameter2d_<digits>`, the whole name (the tool's `fullmatch`).
@@ -5185,11 +6749,26 @@ pub fn diffuse_source(
 }
 
 /// [`diffuse_source`] with the material's object `path`, enabling `INSPECTED_COLOR_FALLBACKS`,
-/// `INSPECTED_SCENE_RECIPES`, `INSPECTED_UNLIT_CONSTANT_COLORS`, and material-stem matching on multi-`_Dif` cooked
-/// lists (all UNVERIFIED host approximations).
+/// `INSPECTED_SCENE_RECIPES`, `INSPECTED_UNLIT_CONSTANT_COLORS`, broadened UE3/BL2 diffuse
+/// parameter lookup, non-diffuse normal/mask/specular guards, and material-stem matching on
+/// multi-`_Dif` cooked lists (all UNVERIFIED host approximations).
 pub fn diffuse_source_for(
     path: &str,
     material: &SceneMaterial,
+    info: &MaterialInfo,
+    class_of: &dyn Fn(&str) -> Option<String>,
+) -> DiffuseSource {
+    diffuse_source_for_with_chain(path, material, material, info, class_of)
+}
+
+/// Resolves diffuse like [`diffuse_source_for`], returning `DiffuseSource::Named` only when
+/// `caller_material` itself already carries a valid non-stub, non-auxiliary `draw::diffuse_candidates`
+/// entry, while consulting `effective_material` (including chain-walked `TextureParameterValues` and
+/// `Expressions`) for broadened parameter and unnamed-sample discovery (`UNVERIFIED`).
+fn diffuse_source_for_with_chain(
+    path: &str,
+    caller_material: &SceneMaterial,
+    effective_material: &SceneMaterial,
     info: &MaterialInfo,
     class_of: &dyn Fn(&str) -> Option<String>,
 ) -> DiffuseSource {
@@ -5222,7 +6801,14 @@ pub fn diffuse_source_for(
             DiffuseSource::None
         };
     }
-    if !diffuse_candidates(material).is_empty() {
+    let has_valid_named = diffuse_candidates(caller_material).iter().any(|c| {
+        !c.stub
+            && !is_non_diffuse_texture(&c.path)
+            && class_of(&c.path)
+                .as_deref()
+                .is_none_or(|cls| cls.eq_ignore_ascii_case("Engine.Texture2D"))
+    });
+    if has_valid_named {
         return DiffuseSource::Named;
     }
     if let Some(rgb) = inspected_unlit_constant_color(path, info) {
@@ -5239,9 +6825,12 @@ pub fn diffuse_source_for(
     {
         return DiffuseSource::InspectedFallback(found.to_string());
     }
+    if let Some(tex) = broadened_diffuse_candidate(effective_material, class_of) {
+        return DiffuseSource::ParameterFallback(tex);
+    }
     // `unnamed_diffuse_candidate`: the chain's parameter dict (deepest first, nearer replacing), its unnamed sample
-    // parameters whose texture ends in `_Dif` (with an optional `_<digits>`); exactly one.
-    let mut entries: Vec<_> = material
+    // parameters whose texture ends in `_Dif`/`_Diff` (with an optional `_<digits>`); exactly one.
+    let mut entries: Vec<_> = effective_material
         .textures
         .iter()
         .filter(|t| t.parameter.is_some())
@@ -5263,11 +6852,18 @@ pub fn diffuse_source_for(
     }
     let no_diffuse_name = !parameters
         .iter()
-        .any(|(n, _)| channel_for_parameter(n) == Some(Channel::Diffuse));
+        .any(|(n, t)| channel_for_parameter(n) == Some(Channel::Diffuse) && !is_non_diffuse_texture(t));
     if no_diffuse_name {
         let mut unnamed: Vec<&str> = parameters
             .iter()
-            .filter(|(n, t)| is_unnamed_sample(n) && ends_with_suffix(t, &["_dif"]))
+            .filter(|(n, t)| {
+                is_unnamed_sample(n)
+                    && is_diffuse_name(t)
+                    && !is_non_diffuse_texture(t)
+                    && class_of(t)
+                        .as_deref()
+                        .is_none_or(|cls| cls.eq_ignore_ascii_case("Engine.Texture2D"))
+            })
             .map(|&(_, t)| t)
             .collect();
         unnamed.dedup();
@@ -5275,15 +6871,46 @@ pub fn diffuse_source_for(
             return DiffuseSource::Unnamed((*only).to_string());
         }
     }
+    // Direct `MaterialExpressionTextureSample` (unparameterized expression) diffuse fallback when the
+    // cooked list is empty or absent (`UNVERIFIED` host approximation).
+    let expr_difs = dedup_preserve_order(
+        effective_material
+            .textures
+            .iter()
+            .filter(|t| {
+                t.parameter.is_none()
+                    && t.from == scene::TextureSource::Expression
+                    && is_diffuse_name(&t.path)
+                    && !is_non_diffuse_texture(&t.path)
+                    && class_of(&t.path)
+                        .as_deref()
+                        .is_none_or(|cls| cls.eq_ignore_ascii_case("Engine.Texture2D"))
+            })
+            .map(|t| t.path.as_str()),
+    );
+    if let [only] = expr_difs.as_slice() {
+        return DiffuseSource::Unnamed((*only).to_string());
+    }
+    if expr_difs.len() > 1
+        && matches!(info.blend, Blend::Opaque | Blend::Masked)
+        && let Some(primary) = pick_primary_cooked(path, &expr_difs)
+    {
+        return DiffuseSource::Unnamed(primary.to_string());
+    }
     // `cooked_diffuse_candidate` over the base's cooked list, extended for opaque/masked materials with multiple
     // `_Dif`/`_Diff` or plain textures by deterministic primary selection (UNVERIFIED host approximation).
     let planar: Vec<&str> = info
         .cooked_textures
         .iter()
         .map(String::as_str)
-        .filter(|t| is_texture2d_class(class_of(t).as_deref()))
+        .filter(|t| is_texture2d_class(class_of(t).as_deref()) && !is_stub_texture(t))
         .collect();
-    let named = dedup_preserve_order(planar.iter().copied().filter(|t| is_diffuse_name(t)));
+    let named = dedup_preserve_order(
+        planar
+            .iter()
+            .copied()
+            .filter(|t| is_diffuse_name(t) && !is_non_diffuse_texture(t)),
+    );
     if let [only] = named.as_slice() {
         return DiffuseSource::CookedDif((*only).to_string());
     }
@@ -5293,7 +6920,12 @@ pub fn diffuse_source_for(
         }
     }
     if named.is_empty() && matches!(info.blend, Blend::Opaque | Blend::Masked) {
-        let plain = dedup_preserve_order(planar.iter().copied().filter(|t| !is_auxiliary_name(t)));
+        let plain = dedup_preserve_order(
+            planar
+                .iter()
+                .copied()
+                .filter(|t| !is_non_diffuse_texture(t)),
+        );
         if let [only] = plain.as_slice() {
             return DiffuseSource::CookedSole((*only).to_string());
         }

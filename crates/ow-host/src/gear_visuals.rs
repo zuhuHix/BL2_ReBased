@@ -1,10 +1,12 @@
 //! Owner: lane T1-GEAR-INSPECT (`lane/t1-3d-gear-and-vault-inspect`) + lane A4-ROLL-NONWEAPON-GEAR-BALANCES
 //! (`lane/a4-roll-nonweapon-gear-balances`) + lane PP3-3D-AMMO-HEALTH-ERIDIUM-THUMBS
-//! (`lane/pp3-3d-ammo-health-eridium-thumbs`). Real 3D Borderlands 2 non-weapon gear & pickup visual loader AND
-//! package-driven non-weapon gear discovery & rolling for Shields, Grenade Mods, Class Mods, Relics, and
-//! vendor/pickup StaticMeshes (Ammo Boxes, Grenade Pickups, Health Vials, Eridium Bars/Containers) directly from
-//! the player's installed `.upk` packages (`Startup.upk` fast path + opt-in `BaseAndDlc`, no shipped assets,
-//! `AGENTS.md` rule 11).
+//! (`lane/pp3-3d-ammo-health-eridium-thumbs`) + lane WC-2 (`lane/wc-2-deployed-skills-3d-inspect`).
+//! Real 3D Borderlands 2 non-weapon gear & pickup visual loader, package-driven non-weapon gear discovery &
+//! rolling for Shields, Grenade Mods, Class Mods, Relics, and vendor/pickup StaticMeshes (Ammo Boxes,
+//! Grenade Pickups, Health Vials, Eridium Bars/Containers) directly from the player's installed `.upk`
+//! packages (`Startup.upk` fast path + opt-in `BaseAndDlc`, no shipped assets, `AGENTS.md` rule 11), plus
+//! clean-room 3D multi-part deployed Action Skill render descriptors (`DeployedSkillKind`,
+//! `DeployedSkillRenderPart`, `build_deployed_skill_render_parts`, and cooked UE3 asset lookup hints).
 //!
 //! AI-assisted (Antigravity / Gemini 4 Neon).
 //!
@@ -33,6 +35,11 @@
 //!   `Mati_AmmoPickups`, `Mati_HealthVial`, `Eridium_Pickups_Bar`, `Eridium_Pickups_Canister`) via
 //!   `MaterialLibrary::resolve_skinned_material_gpu_with_mip_cap` and
 //!   [`crate::viewmodel::build_gear_skinned_material_spec_gpu_from_resolved`].
+//! - Multi-part 3D deployed Action Skill procedural solid-part descriptors (`DeployedSkillKind`,
+//!   `DeployedSkillRenderPart`, `DeployedSkillVisualOptions`, `build_deployed_skill_render_parts`,
+//!   `build_deployed_skill_render_parts_with_options`, and `DeployedSkillAssetHint` lookup metadata for
+//!   Sabre Turret, Zer0 Holographic Decoy, Deathtrap, off-hand Gunzerk silhouette, and Buzz Axe Rampage):
+//!   clean-room host stand-in geometry & emissive/animation timings, **UNVERIFIED** in the running game.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -52,7 +59,7 @@ use ow_balance::types::{
     AwesomeLevel, BalanceSnapshot, ExpLevel, GameStage, LevelCapUpgrades, OpLevel, PlayerCount, Playthrough,
 };
 use ow_core::fmt::fmt_f;
-use ow_core::num::{f32r, pow_f64, sqrt_f64};
+use ow_core::num::{cos_f64, f32r, pow_f64, sin_f64, sqrt_f64};
 use ow_core::rand::{CrtRand, CrtStream, Rand15};
 use ow_core::{DetMap, DetSet, NotYet, ObjectPath, ParityMode};
 use ow_defs::DefStore;
@@ -86,7 +93,9 @@ use crate::material::{
     MaterialLibrary, SkinnedMaterialGpuResolved, SkinnedMaterialResolved, cap_texture_asset_mips,
     decode_texture_capped,
 };
+use crate::frame::Mat4;
 use crate::scene::Scene;
+use crate::skill_effects::ActionSkillArchetype;
 use crate::vendors::bl2_non_weapon_monetary_value;
 use crate::viewmodel::{WeaponVisualSlot, build_gear_skinned_material_spec_gpu_from_resolved};
 
@@ -3939,6 +3948,1181 @@ pub fn roll_starter_gear_loadout(
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// Multi-Part 3D Deployed Action-Skill Render Descriptors (Lane WC-2, UNVERIFIED clean-room stand-ins)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Maximum aim elevation magnitude (radians, ~71.6 deg) applied to articulated deployed action-skill
+/// heads, barrels, and props (`UNVERIFIED` host guardrail).
+pub const DEPLOYED_SKILL_MAX_AIM_PITCH_RAD: f32 = 1.25;
+
+/// Deployed or active Vault Hunter Action Skill visual archetype rendered in 3D world space
+/// (`UNVERIFIED` clean-room host stand-in; lane WC-2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DeployedSkillKind {
+    /// Axton (Commando) Sabre Turret: grounded tripod legs, armored pedestal, rotating twin-barrel
+    /// head aimed by `yaw_rad`/`aim_pitch_rad`, muzzle-flash glow, and optional Phalanx Shield dome
+    /// and shoulder rocket pods.
+    SabreTurret,
+    /// Zer0 (Assassin) Decepti0n Holographic Decoy: grounding hologram emitter disc + flickering
+    /// cyan upright assassin silhouette with sweeping `sin_f64` scanline pulses.
+    HolographicDecoy,
+    /// Gaige (Mechromancer) Deathtrap companion: smoothly hovering robotic torso, oscillating
+    /// thruster jets, articulated claw arms, and glowing crimson/amber optic eye.
+    Deathtrap,
+    /// Salvador (Gunzerker) off-hand Gunzerk compact solid firearm prop silhouette.
+    OffHandGunzerk,
+    /// Krieg (Psycho) Buzz Axe Rampage compact solid motorized buzz-axe prop with spinning sawblade.
+    BuzzAxe,
+}
+
+impl DeployedSkillKind {
+    /// Every deployed/active action-skill visual archetype handled by [`build_deployed_skill_render_parts`].
+    pub const ALL: [Self; 5] = [
+        Self::SabreTurret,
+        Self::HolographicDecoy,
+        Self::Deathtrap,
+        Self::OffHandGunzerk,
+        Self::BuzzAxe,
+    ];
+
+    /// Maps a combat [`ActionSkillArchetype`] into its corresponding 3D deployed-skill visual archetype
+    /// (`None` for Maya's `Phaselock`, which renders through `vfx.rs`'s dedicated 3D Phaselock vortex).
+    pub const fn from_action_skill_archetype(archetype: ActionSkillArchetype) -> Option<Self> {
+        match archetype {
+            ActionSkillArchetype::DeployTurret => Some(Self::SabreTurret),
+            ActionSkillArchetype::StealthDecoy => Some(Self::HolographicDecoy),
+            ActionSkillArchetype::SummonCompanion => Some(Self::Deathtrap),
+            ActionSkillArchetype::DualWield => Some(Self::OffHandGunzerk),
+            ActionSkillArchetype::MeleeRampage => Some(Self::BuzzAxe),
+            ActionSkillArchetype::Phaselock => None,
+        }
+    }
+
+    /// Human-readable label for diagnostics and HUD/scene debug tooling.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::SabreTurret => "Sabre Turret",
+            Self::HolographicDecoy => "Holographic Decoy",
+            Self::Deathtrap => "Deathtrap",
+            Self::OffHandGunzerk => "Off-Hand Gunzerk",
+            Self::BuzzAxe => "Buzz Axe",
+        }
+    }
+
+    /// Returns cooked UE3 package & skeletal/static mesh lookup hints for this action-skill archetype
+    /// (`UNVERIFIED` candidates for future cooked-mesh loading; zero hardcoded export indices).
+    pub const fn asset_hint(self) -> DeployedSkillAssetHint {
+        deployed_skill_asset_hint(self)
+    }
+}
+
+/// Cooked UE3 package & skeletal/static mesh lookup hints for one [`DeployedSkillKind`]
+/// (**UNVERIFIED** — package names follow `ow_assets::skeletal_lods::vault_hunter_podium_spec` and
+/// `ow_assets::skill_tree`; non-body skill mesh/material names remain unconfirmed candidates until
+/// verified against an installed Borderlands 2 package set).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DeployedSkillAssetHint {
+    pub kind: DeployedSkillKind,
+    /// Installed `.upk` package candidates holding this Vault Hunter's streaming assets.
+    pub package_hints: &'static [&'static str],
+    /// Candidate UE3 `SkeletalMesh` export paths/leaf names for future cooked-mesh loading (`UNVERIFIED`).
+    pub skeletal_mesh_hints: &'static [&'static str],
+    /// Candidate UE3 `StaticMesh` export paths/leaf names for auxiliary parts (`UNVERIFIED`).
+    pub static_mesh_hints: &'static [&'static str],
+    /// Candidate UE3 `MaterialInstanceConstant` / `Material` hints (`UNVERIFIED`).
+    pub material_hints: &'static [&'static str],
+    /// True when this archetype lives in a DLC Vault Hunter streaming package (`Tulip` / `Lilac`).
+    pub is_dlc: bool,
+}
+
+/// Returns cooked UE3 skeletal/static mesh asset hints for `kind` so future cooked-mesh loading
+/// slots straight into `play/drawer.rs` (**UNVERIFIED** runtime parity; never ships game assets).
+pub const fn deployed_skill_asset_hint(kind: DeployedSkillKind) -> DeployedSkillAssetHint {
+    match kind {
+        DeployedSkillKind::SabreTurret => DeployedSkillAssetHint {
+            kind,
+            package_hints: &["GD_Soldier_Streaming_SF.upk"],
+            skeletal_mesh_hints: &[
+                "Char_ScorpioTurret.Mesh.Skel_ScorpioTurret",
+                "Skel_ScorpioTurret",
+            ],
+            static_mesh_hints: &[],
+            material_hints: &["Char_ScorpioTurret.Materials.Mati_ScorpioTurret"],
+            is_dlc: false,
+        },
+        DeployedSkillKind::HolographicDecoy => DeployedSkillAssetHint {
+            kind,
+            package_hints: &[
+                "GD_Assassin_Streaming_SF.upk",
+                "CD_Assassin_Head_Default_SF.upk",
+            ],
+            skeletal_mesh_hints: &[
+                "Char_Assassin.Mesh.Skel_AssassinBody",
+                "CD_Heads_Assassin_MainGame.Skel_Zero000",
+            ],
+            static_mesh_hints: &[],
+            material_hints: &["Char_Assassin.Materials.Mat_HoloDecoy"],
+            is_dlc: false,
+        },
+        DeployedSkillKind::Deathtrap => DeployedSkillAssetHint {
+            kind,
+            package_hints: &[
+                "GD_Tulip_Mechro_Streaming_SF.upk",
+                "DLC/Tulip/Compat/Content/GD_Tulip_Mechro_Streaming_SF.upk",
+            ],
+            skeletal_mesh_hints: &[
+                "Tulip_Char_DeathTrap.Mesh.Skel_DeathTrap",
+                "Skel_DeathTrap",
+            ],
+            static_mesh_hints: &[],
+            material_hints: &["Tulip_Char_DeathTrap.Materials.Mati_DeathTrap"],
+            is_dlc: true,
+        },
+        DeployedSkillKind::OffHandGunzerk => DeployedSkillAssetHint {
+            kind,
+            package_hints: &["GD_Mercenary_Streaming_SF.upk", STARTUP_PACKAGE],
+            skeletal_mesh_hints: &["Char_Merc.Mesh.Char_MercBody"],
+            static_mesh_hints: &[],
+            material_hints: &[],
+            is_dlc: false,
+        },
+        DeployedSkillKind::BuzzAxe => DeployedSkillAssetHint {
+            kind,
+            package_hints: &[
+                "GD_Lilac_Psycho_Streaming_SF.upk",
+                "DLC/Lilac/Compat/Content/GD_Lilac_Psycho_Streaming_SF.upk",
+            ],
+            skeletal_mesh_hints: &[
+                "Lilac_Weap_BuzzAxe.Mesh.Skel_BuzzAxe",
+                "Skel_BuzzAxe",
+                "Lilac_Char_Psycho.Mesh.Skel_PsychoBody",
+            ],
+            static_mesh_hints: &["Lilac_Weap_BuzzAxe.Meshes.BuzzAxe_Blade"],
+            material_hints: &["Lilac_Weap_BuzzAxe.Materials.Mati_BuzzAxe"],
+            is_dlc: true,
+        },
+    }
+}
+
+/// Procedural 3D solid primitive shape used by [`DeployedSkillRenderPart`]
+/// (**UNVERIFIED** clean-room host stand-in).
+///
+/// Every primitive occupies the canonical `[-1.0, 1.0]^3` local cube before [`DeployedSkillRenderPart::world_transform`]
+/// scales by `half_extents`, rotates by `local_axes`, and translates to `world_center`:
+/// - `Box`: solid oriented box covering `[-hx..hx, -hy..hy, -hz..hz]`.
+/// - `Cylinder`: solid cylinder with axis along local `+Z`, radii `(hx, hy)`, half-height `hz`.
+/// - `Sphere`: solid ellipsoid with semi-axes `(hx, hy, hz)`.
+/// - `DomeShell`: translucent hemisphere/energy dome shell aligned around local `+Z` (e.g., Phalanx Shield).
+/// - `Disc`: flat circular disc / emitter plate / sawblade lying in the local `XY` plane (normal `+Z`).
+/// - `Cone`: tapered nozzle / jet plume / muzzle-flash cone aligned along local `+Z` (base at `-1`, apex at `+1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DeployedSkillPrimitive {
+    Box,
+    Cylinder,
+    Sphere,
+    DomeShell,
+    Disc,
+    Cone,
+}
+
+/// Optional visual upgrades toggled on deployed action skills (e.g. Axton's Phalanx Shield dome and
+/// Scorched Earth rocket pods; **UNVERIFIED** host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DeployedSkillVisualOptions {
+    /// When `true` on [`DeployedSkillKind::SabreTurret`], adds a glowing translucent Phalanx Shield
+    /// dome shell and grounded perimeter emitter ring around the turret.
+    pub sabre_shield_dome: bool,
+    /// When `true` on [`DeployedSkillKind::SabreTurret`], mounts twin articulated shoulder rocket pods
+    /// flanking the rotating turret housing.
+    pub sabre_rocket_pods: bool,
+}
+
+impl DeployedSkillVisualOptions {
+    /// Sabre Turret preset with both Phalanx Shield dome and twin shoulder rocket pods enabled.
+    pub const fn sabre_full_kit() -> Self {
+        Self {
+            sabre_shield_dome: true,
+            sabre_rocket_pods: true,
+        }
+    }
+
+    pub const fn with_sabre_shield_dome(mut self, enabled: bool) -> Self {
+        self.sabre_shield_dome = enabled;
+        self
+    }
+
+    pub const fn with_sabre_rocket_pods(mut self, enabled: bool) -> Self {
+        self.sabre_rocket_pods = enabled;
+        self
+    }
+}
+
+/// One 3D solid or emissive sub-part descriptor of a deployed Vault Hunter action skill
+/// (**UNVERIFIED** clean-room host geometry; UE3 left-handed Z-up world units).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DeployedSkillRenderPart {
+    /// Stable semantic sub-part name (e.g. `"tripod_leg_0"`, `"barrel_left"`, `"deathtrap_optic_eye"`).
+    pub part_name: &'static str,
+    /// Canonical primitive shape instanced through [`Self::world_transform`].
+    pub primitive: DeployedSkillPrimitive,
+    /// World-space center in UE3 Unreal units (`+X` forward, `+Y` right, `+Z` up).
+    pub world_center: [f32; 3],
+    /// Positive local half-extents `[hx, hy, hz]` in UE3 Unreal units.
+    pub half_extents: [f32; 3],
+    /// Orthonormal world-space local basis `[axis_x, axis_y, axis_z]` (`det = +1`).
+    pub local_axes: [[f32; 3]; 3],
+    /// Column-major 4x4 model matrix mapping canonical `[-1, 1]^3` primitive coordinates to world uu.
+    pub world_transform: Mat4,
+    /// Linear RGB base albedo tint in `0.0..=1.0`.
+    pub base_color: [f32; 3],
+    /// HDR linear RGB emissive glow (`>= 0.0`) for optics, muzzle flashes, holograms, shields, and jets.
+    pub emissive_color: [f32; 3],
+    /// Surface opacity in `0.0..=1.0` (`1.0` for opaque armor/metal, `< 1.0` for energy/hologram parts).
+    pub opacity: f32,
+    /// Metallic sheen hint in `0.0..=1.0`.
+    pub metallic: f32,
+    /// True when the renderer should draw this part with additive blending (energy domes, scanlines, plumes).
+    pub additive: bool,
+}
+
+impl DeployedSkillRenderPart {
+    /// True when every transform entry, extent, basis vector, and colour component is finite and in range.
+    pub fn is_finite(&self) -> bool {
+        self.world_center.iter().all(|c| c.is_finite())
+            && self.half_extents.iter().all(|c| c.is_finite() && *c > 0.0)
+            && self
+                .local_axes
+                .iter()
+                .all(|axis| axis.iter().all(|c| c.is_finite()))
+            && self.world_transform.is_finite()
+            && self.base_color.iter().all(|c| c.is_finite() && *c >= 0.0)
+            && self.emissive_color.iter().all(|c| c.is_finite() && *c >= 0.0)
+            && self.opacity.is_finite()
+            && (0.0..=1.0).contains(&self.opacity)
+            && self.metallic.is_finite()
+            && (0.0..=1.0).contains(&self.metallic)
+    }
+
+    /// Maps a local point in canonical `[-1, 1]^3` primitive space into world UE3 coordinates.
+    pub fn world_point(&self, local_unit: [f32; 3]) -> [f32; 3] {
+        let p = self
+            .world_transform
+            .apply([local_unit[0], local_unit[1], local_unit[2], 1.0]);
+        [p[0], p[1], p[2]]
+    }
+
+    /// Tight analytical world-space axis-aligned bounding box `(min, max)` of this oriented part.
+    pub fn world_aabb(&self) -> ([f32; 3], [f32; 3]) {
+        let mut mn = [0.0f32; 3];
+        let mut mx = [0.0f32; 3];
+        for axis in 0..3 {
+            let reach = self.local_axes[0][axis].abs() * self.half_extents[0]
+                + self.local_axes[1][axis].abs() * self.half_extents[1]
+                + self.local_axes[2][axis].abs() * self.half_extents[2];
+            mn[axis] = self.world_center[axis] - reach;
+            mx[axis] = self.world_center[axis] + reach;
+        }
+        (mn, mx)
+    }
+}
+
+/// Computes the combined world-space AABB `(min, max)` covering all finite parts in `parts`
+/// (`None` when `parts` is empty).
+pub fn deployed_skill_bounds(parts: &[DeployedSkillRenderPart]) -> Option<([f32; 3], [f32; 3])> {
+    let mut mn = [f32::INFINITY; 3];
+    let mut mx = [f32::NEG_INFINITY; 3];
+    let mut any = false;
+    for part in parts {
+        if !part.is_finite() {
+            continue;
+        }
+        let (p_min, p_max) = part.world_aabb();
+        for axis in 0..3 {
+            mn[axis] = mn[axis].min(p_min[axis]);
+            mx[axis] = mx[axis].max(p_max[axis]);
+        }
+        any = true;
+    }
+    any.then_some((mn, mx))
+}
+
+fn dsv_add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn dsv_sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn dsv_scale(v: [f64; 3], s: f64) -> [f64; 3] {
+    [v[0] * s, v[1] * s, v[2] * s]
+}
+
+fn dsv_dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn dsv_cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn dsv_len(v: [f64; 3]) -> f64 {
+    sqrt_f64(dsv_dot(v, v))
+}
+
+fn dsv_norm(v: [f64; 3], fallback: [f64; 3]) -> [f64; 3] {
+    let len = dsv_len(v);
+    if len.is_finite() && len > 1e-8 {
+        [v[0] / len, v[1] / len, v[2] / len]
+    } else {
+        fallback
+    }
+}
+
+/// Builds a right-handed orthonormal basis `[x, y, z]` (`x × y = z`) whose `+Z` axis points along `z_dir`.
+fn dsv_basis_from_z(z_dir: [f64; 3], ref_hint: [f64; 3]) -> [[f64; 3]; 3] {
+    let z = dsv_norm(z_dir, [0.0, 0.0, 1.0]);
+    let hint = if dsv_dot(z, ref_hint).abs() > 0.95 {
+        if z[0].abs() < 0.9 {
+            [1.0, 0.0, 0.0]
+        } else {
+            [0.0, 1.0, 0.0]
+        }
+    } else {
+        ref_hint
+    };
+    let x = dsv_norm(dsv_cross(hint, z), [1.0, 0.0, 0.0]);
+    let y = dsv_norm(dsv_cross(z, x), [0.0, 1.0, 0.0]);
+    [x, y, z]
+}
+
+fn dsv_offset(origin: [f64; 3], basis: [[f64; 3]; 3], local: [f64; 3]) -> [f64; 3] {
+    [
+        origin[0] + basis[0][0] * local[0] + basis[1][0] * local[1] + basis[2][0] * local[2],
+        origin[1] + basis[0][1] * local[0] + basis[1][1] * local[1] + basis[2][1] * local[2],
+        origin[2] + basis[0][2] * local[0] + basis[1][2] * local[1] + basis[2][2] * local[2],
+    ]
+}
+
+#[derive(Clone, Copy)]
+struct PartMaterial {
+    base: [f32; 3],
+    emissive: [f32; 3],
+    opacity: f32,
+    metallic: f32,
+    additive: bool,
+}
+
+impl PartMaterial {
+    const fn solid(base: [f32; 3], metallic: f32) -> Self {
+        Self {
+            base,
+            emissive: [0.0, 0.0, 0.0],
+            opacity: 1.0,
+            metallic,
+            additive: false,
+        }
+    }
+
+    const fn lit(base: [f32; 3], emissive: [f32; 3], metallic: f32) -> Self {
+        Self {
+            base,
+            emissive,
+            opacity: 1.0,
+            metallic,
+            additive: false,
+        }
+    }
+
+    const fn glow(base: [f32; 3], emissive: [f32; 3], opacity: f32) -> Self {
+        Self {
+            base,
+            emissive,
+            opacity,
+            metallic: 0.0,
+            additive: true,
+        }
+    }
+}
+
+struct PartSpec {
+    name: &'static str,
+    primitive: DeployedSkillPrimitive,
+    center: [f64; 3],
+    half_extents: [f64; 3],
+    basis: [[f64; 3]; 3],
+    material: PartMaterial,
+}
+
+fn make_deployed_part(spec: PartSpec) -> DeployedSkillRenderPart {
+    let clean_f = |v: f32, lo: f32, hi: f32| if v.is_finite() { v.clamp(lo, hi) } else { lo };
+    let hx = spec.half_extents[0].max(0.1) as f32;
+    let hy = spec.half_extents[1].max(0.1) as f32;
+    let hz = spec.half_extents[2].max(0.1) as f32;
+    let ax = [spec.basis[0][0] as f32, spec.basis[0][1] as f32, spec.basis[0][2] as f32];
+    let ay = [spec.basis[1][0] as f32, spec.basis[1][1] as f32, spec.basis[1][2] as f32];
+    let az = [spec.basis[2][0] as f32, spec.basis[2][1] as f32, spec.basis[2][2] as f32];
+    let wc = [spec.center[0] as f32, spec.center[1] as f32, spec.center[2] as f32];
+    let world_transform = Mat4 {
+        cols: [
+            [ax[0] * hx, ax[1] * hx, ax[2] * hx, 0.0],
+            [ay[0] * hy, ay[1] * hy, ay[2] * hy, 0.0],
+            [az[0] * hz, az[1] * hz, az[2] * hz, 0.0],
+            [wc[0], wc[1], wc[2], 1.0],
+        ],
+    };
+    let mat = spec.material;
+    DeployedSkillRenderPart {
+        part_name: spec.name,
+        primitive: spec.primitive,
+        world_center: wc,
+        half_extents: [hx, hy, hz],
+        local_axes: [ax, ay, az],
+        world_transform,
+        base_color: [
+            clean_f(mat.base[0], 0.0, 1.0),
+            clean_f(mat.base[1], 0.0, 1.0),
+            clean_f(mat.base[2], 0.0, 1.0),
+        ],
+        emissive_color: [
+            clean_f(mat.emissive[0], 0.0, 16.0),
+            clean_f(mat.emissive[1], 0.0, 16.0),
+            clean_f(mat.emissive[2], 0.0, 16.0),
+        ],
+        opacity: clean_f(mat.opacity, 0.0, 1.0),
+        metallic: clean_f(mat.metallic, 0.0, 1.0),
+        additive: mat.additive,
+    }
+}
+
+/// Builds clean, self-contained 3D multi-part solid & emissive render descriptors for a deployed or
+/// active Vault Hunter Action Skill (`SabreTurret`, `HolographicDecoy`, `Deathtrap`, `OffHandGunzerk`,
+/// `BuzzAxe`; **UNVERIFIED** clean-room host geometry).
+///
+/// - Returns an empty `Vec` if `world_pos` contains any non-finite coordinate.
+/// - Non-finite `yaw_rad`, `aim_pitch_rad`, `age_s`, or `firing_flash` are sanitized cleanly to `0.0`.
+/// - `aim_pitch_rad` is clamped to `[-DEPLOYED_SKILL_MAX_AIM_PITCH_RAD, DEPLOYED_SKILL_MAX_AIM_PITCH_RAD]`.
+/// - `firing_flash` is clamped to `0.0..=1.0`.
+pub fn build_deployed_skill_render_parts(
+    kind: DeployedSkillKind,
+    world_pos: [f32; 3],
+    yaw_rad: f32,
+    aim_pitch_rad: f32,
+    age_s: f32,
+    firing_flash: f32,
+) -> Vec<DeployedSkillRenderPart> {
+    build_deployed_skill_render_parts_with_options(
+        kind,
+        world_pos,
+        yaw_rad,
+        aim_pitch_rad,
+        age_s,
+        firing_flash,
+        DeployedSkillVisualOptions::default(),
+    )
+}
+
+/// Builds 3D multi-part solid & emissive render descriptors for a deployed Action Skill with
+/// optional skill-tree visual attachments (e.g. Sabre Turret Phalanx Shield dome & shoulder rocket pods;
+/// **UNVERIFIED** clean-room host stand-in).
+pub fn build_deployed_skill_render_parts_with_options(
+    kind: DeployedSkillKind,
+    world_pos: [f32; 3],
+    yaw_rad: f32,
+    aim_pitch_rad: f32,
+    age_s: f32,
+    firing_flash: f32,
+    options: DeployedSkillVisualOptions,
+) -> Vec<DeployedSkillRenderPart> {
+    if !world_pos.iter().all(|c| c.is_finite()) {
+        return Vec::new();
+    }
+    let origin = [
+        f64::from(world_pos[0]),
+        f64::from(world_pos[1]),
+        f64::from(world_pos[2]),
+    ];
+    let yaw = if yaw_rad.is_finite() {
+        f64::from(yaw_rad).rem_euclid(std::f64::consts::TAU)
+    } else {
+        0.0
+    };
+    let pitch = if aim_pitch_rad.is_finite() {
+        f64::from(
+            aim_pitch_rad.clamp(
+                -DEPLOYED_SKILL_MAX_AIM_PITCH_RAD,
+                DEPLOYED_SKILL_MAX_AIM_PITCH_RAD,
+            ),
+        )
+    } else {
+        0.0
+    };
+    let age = if age_s.is_finite() && age_s >= 0.0 {
+        f64::from(age_s)
+    } else {
+        0.0
+    };
+    let flash = if firing_flash.is_finite() {
+        firing_flash.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    let cy = cos_f64(yaw);
+    let sy = sin_f64(yaw);
+    let cp = cos_f64(pitch);
+    let sp = sin_f64(pitch);
+
+    let fwd_xy = [cy, sy, 0.0];
+    let right_xy = [-sy, cy, 0.0];
+    let up_world = [0.0, 0.0, 1.0];
+    let yaw_basis = [fwd_xy, right_xy, up_world];
+
+    let aim_fwd = [cy * cp, sy * cp, sp];
+    let aim_right = right_xy;
+    let aim_up = [-cy * sp, -sy * sp, cp];
+    let aim_basis = [aim_fwd, aim_right, aim_up];
+    // Orthonormal barrel/cone basis whose local `+Z` aligns with `aim_fwd` (`(-aim_up) × aim_right = aim_fwd`).
+    let barrel_basis = [dsv_scale(aim_up, -1.0), aim_right, aim_fwd];
+
+    match kind {
+        DeployedSkillKind::SabreTurret => build_sabre_turret_parts(
+            origin,
+            yaw,
+            age,
+            flash,
+            yaw_basis,
+            aim_basis,
+            barrel_basis,
+            options,
+        ),
+        DeployedSkillKind::HolographicDecoy => {
+            build_holographic_decoy_parts(origin, age, flash, yaw_basis, aim_basis)
+        }
+        DeployedSkillKind::Deathtrap => {
+            build_deathtrap_parts(origin, age, flash, yaw_basis, aim_basis, barrel_basis)
+        }
+        DeployedSkillKind::OffHandGunzerk => {
+            build_offhand_gunzerk_parts(origin, age, flash, aim_basis, barrel_basis)
+        }
+        DeployedSkillKind::BuzzAxe => build_buzz_axe_parts(origin, age, flash, aim_basis),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_sabre_turret_parts(
+    origin: [f64; 3],
+    yaw: f64,
+    age: f64,
+    flash: f32,
+    yaw_basis: [[f64; 3]; 3],
+    aim_basis: [[f64; 3]; 3],
+    barrel_basis: [[f64; 3]; 3],
+    options: DeployedSkillVisualOptions,
+) -> Vec<DeployedSkillRenderPart> {
+    let mut parts = Vec::with_capacity(19);
+    let armor_olive = [0.24, 0.28, 0.21];
+    let gunmetal = [0.16, 0.18, 0.21];
+    let trim_khaki = [0.42, 0.37, 0.24];
+
+    // 1. Grounded tripod legs + foot pads (fixed to ground, 120 deg apart).
+    let leg_names = ["tripod_leg_0", "tripod_leg_1", "tripod_leg_2"];
+    let foot_names = ["tripod_foot_0", "tripod_foot_1", "tripod_foot_2"];
+    let hub_top = dsv_add(origin, [0.0, 0.0, 28.0]);
+    for i in 0..3 {
+        let angle = yaw + (i as f64) * (std::f64::consts::TAU / 3.0) + std::f64::consts::FRAC_PI_3;
+        let leg_dir_xy = [cos_f64(angle), sin_f64(angle), 0.0];
+        let foot_pos = dsv_add(origin, [leg_dir_xy[0] * 31.0, leg_dir_xy[1] * 31.0, 2.0]);
+        let strut_vec = dsv_sub(hub_top, foot_pos);
+        let strut_len = dsv_len(strut_vec);
+        let strut_center = dsv_scale(dsv_add(hub_top, foot_pos), 0.5);
+        let strut_basis = dsv_basis_from_z(strut_vec, [0.0, 0.0, 1.0]);
+        parts.push(make_deployed_part(PartSpec {
+            name: leg_names[i],
+            primitive: DeployedSkillPrimitive::Box,
+            center: strut_center,
+            half_extents: [3.2, 3.8, strut_len * 0.5],
+            basis: strut_basis,
+            material: PartMaterial::solid(gunmetal, 0.72),
+        }));
+        let foot_basis = [
+            leg_dir_xy,
+            [-leg_dir_xy[1], leg_dir_xy[0], 0.0],
+            [0.0, 0.0, 1.0],
+        ];
+        parts.push(make_deployed_part(PartSpec {
+            name: foot_names[i],
+            primitive: DeployedSkillPrimitive::Disc,
+            center: dsv_add(origin, [leg_dir_xy[0] * 32.0, leg_dir_xy[1] * 32.0, 1.8]),
+            half_extents: [7.0, 7.0, 1.8],
+            basis: foot_basis,
+            material: PartMaterial::solid(armor_olive, 0.60),
+        }));
+    }
+
+    // 2. Armored pedestal core + yaw swivel collar.
+    parts.push(make_deployed_part(PartSpec {
+        name: "pedestal_core",
+        primitive: DeployedSkillPrimitive::Cylinder,
+        center: dsv_add(origin, [0.0, 0.0, 25.0]),
+        half_extents: [12.5, 12.5, 14.0],
+        basis: yaw_basis,
+        material: PartMaterial::solid(armor_olive, 0.65),
+    }));
+    let collar_pulse = (0.55 + 0.45 * sin_f64((age * 4.5).rem_euclid(std::f64::consts::TAU))) as f32;
+    let collar_emit = [0.45 * collar_pulse, 0.34 * collar_pulse, 0.06 * collar_pulse];
+    parts.push(make_deployed_part(PartSpec {
+        name: "pedestal_collar",
+        primitive: DeployedSkillPrimitive::Cylinder,
+        center: dsv_add(origin, [0.0, 0.0, 42.0]),
+        half_extents: [15.0, 15.0, 4.2],
+        basis: yaw_basis,
+        material: PartMaterial::lit(gunmetal, collar_emit, 0.78),
+    }));
+
+    // 3. Rotating twin-barrel turret head aimed by yaw_rad & aim_pitch_rad.
+    let pivot = dsv_add(origin, [0.0, 0.0, 51.0]);
+    let recoil = f64::from(flash) * 4.2;
+    parts.push(make_deployed_part(PartSpec {
+        name: "turret_housing",
+        primitive: DeployedSkillPrimitive::Box,
+        center: dsv_offset(pivot, aim_basis, [-2.0 - recoil * 0.35, 0.0, 3.0]),
+        half_extents: [18.0, 13.5, 9.5],
+        basis: aim_basis,
+        material: PartMaterial::solid(armor_olive, 0.58),
+    }));
+    let optic_emit = [1.45 + 1.10 * flash, 0.95 + 0.65 * flash, 0.18 + 0.14 * flash];
+    parts.push(make_deployed_part(PartSpec {
+        name: "turret_optic_sensor",
+        primitive: DeployedSkillPrimitive::Box,
+        center: dsv_offset(pivot, aim_basis, [13.5, 0.0, 13.0]),
+        half_extents: [5.0, 6.2, 3.2],
+        basis: aim_basis,
+        material: PartMaterial::lit(gunmetal, optic_emit, 0.75),
+    }));
+    parts.push(make_deployed_part(PartSpec {
+        name: "turret_ammo_drum",
+        primitive: DeployedSkillPrimitive::Cylinder,
+        center: dsv_offset(pivot, aim_basis, [-19.5, 0.0, 1.5]),
+        half_extents: [8.5, 9.5, 7.5],
+        basis: aim_basis,
+        material: PartMaterial::solid(trim_khaki, 0.55),
+    }));
+
+    let barrel_heat = [flash * 1.4, flash * 0.72, flash * 0.18];
+    let muzzle_emit = [3.4 * flash, 2.1 * flash, 0.55 * flash];
+    let muzzle_opacity = (0.45 + 0.50 * flash).clamp(0.0, 1.0);
+    for (barrel_name, flash_name, lateral) in [
+        ("barrel_left", "muzzle_flash_left", -7.5f64),
+        ("barrel_right", "muzzle_flash_right", 7.5f64),
+    ] {
+        parts.push(make_deployed_part(PartSpec {
+            name: barrel_name,
+            primitive: DeployedSkillPrimitive::Cylinder,
+            center: dsv_offset(pivot, aim_basis, [28.0 - recoil, lateral, 2.0]),
+            half_extents: [2.6, 2.6, 17.5],
+            basis: barrel_basis,
+            material: PartMaterial::lit(gunmetal, barrel_heat, 0.86),
+        }));
+        if flash > 0.01 {
+            let f = f64::from(flash);
+            parts.push(make_deployed_part(PartSpec {
+                name: flash_name,
+                primitive: DeployedSkillPrimitive::Cone,
+                center: dsv_offset(pivot, aim_basis, [49.0 - recoil, lateral, 2.0]),
+                half_extents: [3.5 + 3.2 * f, 3.5 + 3.2 * f, 6.5 + 8.5 * f],
+                basis: barrel_basis,
+                material: PartMaterial::glow([1.0, 0.88, 0.48], muzzle_emit, muzzle_opacity),
+            }));
+        }
+    }
+
+    // 4. Optional Scorched Earth shoulder rocket pods.
+    if options.sabre_rocket_pods {
+        let pod_emit = [0.55 + 0.85 * flash, 0.16 + 0.35 * flash, 0.04];
+        for (pod_name, lateral) in [
+            ("rocket_pod_left", -19.5f64),
+            ("rocket_pod_right", 19.5f64),
+        ] {
+            parts.push(make_deployed_part(PartSpec {
+                name: pod_name,
+                primitive: DeployedSkillPrimitive::Box,
+                center: dsv_offset(pivot, aim_basis, [-1.5, lateral, 7.5]),
+                half_extents: [11.5, 5.2, 5.6],
+                basis: aim_basis,
+                material: PartMaterial::lit(trim_khaki, pod_emit, 0.62),
+            }));
+        }
+    }
+
+    // 5. Optional Phalanx Shield glowing energy dome + grounded ring.
+    if options.sabre_shield_dome {
+        let dome_pulse =
+            (0.84 + 0.16 * sin_f64((age * 3.6).rem_euclid(std::f64::consts::TAU))) as f32;
+        let dome_emit = [0.28 * dome_pulse, 1.25 * dome_pulse, 2.15 * dome_pulse];
+        let ring_emit = [0.35 * dome_pulse, 1.55 * dome_pulse, 2.55 * dome_pulse];
+        parts.push(make_deployed_part(PartSpec {
+            name: "shield_dome_shell",
+            primitive: DeployedSkillPrimitive::DomeShell,
+            center: dsv_add(origin, [0.0, 0.0, 52.0]),
+            half_extents: [142.0, 142.0, 126.0],
+            basis: yaw_basis,
+            material: PartMaterial::glow([0.24, 0.72, 1.0], dome_emit, 0.26),
+        }));
+        parts.push(make_deployed_part(PartSpec {
+            name: "shield_dome_ring",
+            primitive: DeployedSkillPrimitive::Disc,
+            center: dsv_add(origin, [0.0, 0.0, 2.0]),
+            half_extents: [142.0, 142.0, 1.6],
+            basis: yaw_basis,
+            material: PartMaterial::glow([0.32, 0.82, 1.0], ring_emit, 0.42),
+        }));
+    }
+
+    parts
+}
+
+fn build_holographic_decoy_parts(
+    origin: [f64; 3],
+    age: f64,
+    flash: f32,
+    yaw_basis: [[f64; 3]; 3],
+    aim_basis: [[f64; 3]; 3],
+) -> Vec<DeployedSkillRenderPart> {
+    let mut parts = Vec::with_capacity(11);
+    // Flickering holographic pulse driven by ow_core::num::sin_f64.
+    let flicker_slow = sin_f64((age * 11.0).rem_euclid(std::f64::consts::TAU));
+    let flicker_fast = sin_f64((age * 29.0 + 0.7).rem_euclid(std::f64::consts::TAU));
+    let pulse = (0.78 + 0.14 * flicker_slow + 0.08 * flicker_fast).clamp(0.45, 1.10) as f32;
+    let surge = 1.0 + 1.15 * flash;
+    let holo_base = [0.18, 0.88, 1.0];
+    let holo_emit = [0.26 * pulse * surge, 1.75 * pulse * surge, 2.45 * pulse * surge];
+    let holo_opacity = (0.56 * pulse + 0.16 * flash).clamp(0.28, 0.88);
+    let holo_mat = PartMaterial::glow(holo_base, holo_emit, holo_opacity);
+    let arm_mat = PartMaterial::glow(holo_base, holo_emit, holo_opacity * 0.92);
+    let emitter_dark = [0.14, 0.18, 0.22];
+    let emitter_emit = [0.30 * surge, 1.50 * surge, 2.20 * surge];
+    let cone_emit = [0.18 * pulse * surge, 1.10 * pulse * surge, 1.65 * pulse * surge];
+
+    // 1. Grounding hologram emitter disc + projection cone.
+    parts.push(make_deployed_part(PartSpec {
+        name: "emitter_disc",
+        primitive: DeployedSkillPrimitive::Disc,
+        center: dsv_add(origin, [0.0, 0.0, 2.4]),
+        half_extents: [34.0, 34.0, 2.4],
+        basis: yaw_basis,
+        material: PartMaterial {
+            base: emitter_dark,
+            emissive: emitter_emit,
+            opacity: 0.96,
+            metallic: 0.75,
+            additive: false,
+        },
+    }));
+    parts.push(make_deployed_part(PartSpec {
+        name: "emitter_cone",
+        primitive: DeployedSkillPrimitive::Cone,
+        center: dsv_add(origin, [0.0, 0.0, 24.0]),
+        half_extents: [27.0, 27.0, 21.0],
+        basis: yaw_basis,
+        material: PartMaterial::glow(holo_base, cone_emit, 0.26),
+    }));
+
+    // 2. Stylized upright assassin silhouette (split legs, lean coat torso, poised arms, helmet + visor).
+    for (name, lateral) in [("decoy_leg_left", -9.5f64), ("decoy_leg_right", 9.5f64)] {
+        parts.push(make_deployed_part(PartSpec {
+            name,
+            primitive: DeployedSkillPrimitive::Cylinder,
+            center: dsv_offset(origin, yaw_basis, [0.0, lateral, 45.0]),
+            half_extents: [6.2, 6.8, 39.0],
+            basis: yaw_basis,
+            material: holo_mat,
+        }));
+    }
+    let torso_sway_z = 2.2 * sin_f64((age * 2.6).rem_euclid(std::f64::consts::TAU));
+    parts.push(make_deployed_part(PartSpec {
+        name: "decoy_torso",
+        primitive: DeployedSkillPrimitive::Box,
+        center: dsv_offset(origin, yaw_basis, [0.0, 0.0, 113.0 + torso_sway_z]),
+        half_extents: [10.5, 17.5, 28.0],
+        basis: yaw_basis,
+        material: holo_mat,
+    }));
+    parts.push(make_deployed_part(PartSpec {
+        name: "decoy_arm_left",
+        primitive: DeployedSkillPrimitive::Cylinder,
+        center: dsv_offset(origin, yaw_basis, [-2.5, -21.5, 112.0 + torso_sway_z]),
+        half_extents: [4.8, 4.8, 25.0],
+        basis: yaw_basis,
+        material: arm_mat,
+    }));
+    let right_arm_center = dsv_offset(
+        dsv_add(origin, [0.0, 0.0, 118.0 + torso_sway_z]),
+        aim_basis,
+        [11.0, 20.0, -4.0],
+    );
+    parts.push(make_deployed_part(PartSpec {
+        name: "decoy_arm_right",
+        primitive: DeployedSkillPrimitive::Cylinder,
+        center: right_arm_center,
+        half_extents: [4.8, 4.8, 24.0],
+        basis: aim_basis,
+        material: arm_mat,
+    }));
+
+    let head_center = dsv_add(origin, [0.0, 0.0, 155.0 + torso_sway_z]);
+    parts.push(make_deployed_part(PartSpec {
+        name: "decoy_head",
+        primitive: DeployedSkillPrimitive::Sphere,
+        center: head_center,
+        half_extents: [9.5, 9.0, 12.2],
+        basis: aim_basis,
+        material: PartMaterial::glow(holo_base, holo_emit, (holo_opacity + 0.12).clamp(0.0, 1.0)),
+    }));
+    let visor_emit = [1.25 * surge, 2.85 * surge, 3.40 * surge];
+    parts.push(make_deployed_part(PartSpec {
+        name: "decoy_visor_glyph",
+        primitive: DeployedSkillPrimitive::Box,
+        center: dsv_offset(head_center, aim_basis, [8.6, 0.0, 1.0]),
+        half_extents: [1.8, 5.2, 6.2],
+        basis: aim_basis,
+        material: PartMaterial::glow([0.82, 0.98, 1.0], visor_emit, 0.92),
+    }));
+
+    // 3. Sweeping flickering scanline rings along vertical silhouette height.
+    let scan1_z = 92.0 + 68.0 * sin_f64((age * 3.8).rem_euclid(std::f64::consts::TAU));
+    let scan2_z = 92.0 + 62.0 * sin_f64((age * 6.3 + 1.9).rem_euclid(std::f64::consts::TAU));
+    let scan1_emit = [0.55 * surge, 2.40 * surge, 3.10 * surge];
+    let scan2_emit = [0.38 * surge, 1.85 * surge, 2.55 * surge];
+    parts.push(make_deployed_part(PartSpec {
+        name: "decoy_scanline_primary",
+        primitive: DeployedSkillPrimitive::Disc,
+        center: dsv_add(origin, [0.0, 0.0, scan1_z]),
+        half_extents: [24.0, 24.0, 1.4],
+        basis: yaw_basis,
+        material: PartMaterial::glow([0.55, 0.98, 1.0], scan1_emit, (0.50 * pulse).clamp(0.15, 0.95)),
+    }));
+    parts.push(make_deployed_part(PartSpec {
+        name: "decoy_scanline_secondary",
+        primitive: DeployedSkillPrimitive::Disc,
+        center: dsv_add(origin, [0.0, 0.0, scan2_z]),
+        half_extents: [20.5, 20.5, 1.0],
+        basis: yaw_basis,
+        material: PartMaterial::glow([0.45, 0.92, 1.0], scan2_emit, (0.38 * pulse).clamp(0.12, 0.85)),
+    }));
+
+    parts
+}
+
+fn build_deathtrap_parts(
+    origin: [f64; 3],
+    age: f64,
+    flash: f32,
+    yaw_basis: [[f64; 3]; 3],
+    aim_basis: [[f64; 3]; 3],
+    barrel_basis: [[f64; 3]; 3],
+) -> Vec<DeployedSkillRenderPart> {
+    let mut parts = Vec::with_capacity(12);
+    let hover_bob = 10.5 * sin_f64((age * 2.8).rem_euclid(std::f64::consts::TAU));
+    let hover_center = dsv_add(origin, [0.0, 0.0, 92.0 + hover_bob]);
+    let thruster_osc = (0.72 + 0.28 * sin_f64((age * 18.0).rem_euclid(std::f64::consts::TAU))) as f32;
+    let claw_sway = sin_f64((age * 3.4).rem_euclid(std::f64::consts::TAU)) * 6.5;
+    let eye_pulse = (0.85 + 0.15 * sin_f64((age * 7.5).rem_euclid(std::f64::consts::TAU))) as f32;
+
+    let chassis_ochre = [0.64, 0.46, 0.16];
+    let chassis_iron = [0.22, 0.24, 0.28];
+    let claw_steel = [0.46, 0.49, 0.54];
+
+    // 1. Hovering robotic torso & tapered lower spine.
+    parts.push(make_deployed_part(PartSpec {
+        name: "deathtrap_torso",
+        primitive: DeployedSkillPrimitive::Box,
+        center: hover_center,
+        half_extents: [18.5, 22.0, 23.0],
+        basis: yaw_basis,
+        material: PartMaterial::solid(chassis_ochre, 0.74),
+    }));
+    let down_basis = [
+        yaw_basis[0],
+        dsv_scale(yaw_basis[1], -1.0),
+        [0.0, 0.0, -1.0],
+    ];
+    parts.push(make_deployed_part(PartSpec {
+        name: "deathtrap_lower_chassis",
+        primitive: DeployedSkillPrimitive::Cone,
+        center: dsv_add(hover_center, [0.0, 0.0, -34.0]),
+        half_extents: [14.5, 16.0, 14.0],
+        basis: down_basis,
+        material: PartMaterial::solid(chassis_iron, 0.78),
+    }));
+
+    // 2. Oscillating dual thruster jets beneath rear chassis.
+    let jet_len = 13.0 + 7.5 * f64::from(thruster_osc);
+    let jet_emit = [
+        (0.55 + 1.20 * thruster_osc) * (1.0 + 0.4 * flash),
+        (1.35 + 0.90 * thruster_osc) * (1.0 + 0.3 * flash),
+        (2.40 + 1.10 * thruster_osc) * (1.0 + 0.4 * flash),
+    ];
+    let jet_mat = PartMaterial::glow([0.35, 0.78, 1.0], jet_emit, 0.78);
+    for (name, lateral) in [
+        ("deathtrap_thruster_left", -12.5f64),
+        ("deathtrap_thruster_right", 12.5f64),
+    ] {
+        parts.push(make_deployed_part(PartSpec {
+            name,
+            primitive: DeployedSkillPrimitive::Cone,
+            center: dsv_offset(hover_center, yaw_basis, [-14.0, lateral, -24.0 - jet_len * 0.45]),
+            half_extents: [5.8, 5.8, jet_len * 0.5],
+            basis: down_basis,
+            material: jet_mat,
+        }));
+    }
+
+    // 3. Articulated shoulders, arms, and twin claws tracking aim_pitch_rad and swaying with age_s.
+    let claw_emit = [flash * 1.15, flash * 1.85, flash * 2.95];
+    for (shoulder_name, arm_name, claw_name, lateral, phase_sign) in [
+        ("deathtrap_shoulder_left", "deathtrap_arm_left", "deathtrap_claw_left", -27.5f64, 1.0f64),
+        ("deathtrap_shoulder_right", "deathtrap_arm_right", "deathtrap_claw_right", 27.5f64, -1.0f64),
+    ] {
+        let shoulder_pos = dsv_offset(hover_center, yaw_basis, [2.0, lateral, 13.0]);
+        parts.push(make_deployed_part(PartSpec {
+            name: shoulder_name,
+            primitive: DeployedSkillPrimitive::Sphere,
+            center: shoulder_pos,
+            half_extents: [9.5, 9.5, 9.5],
+            basis: yaw_basis,
+            material: PartMaterial::solid(chassis_ochre, 0.72),
+        }));
+        let arm_local = [
+            14.0 + claw_sway * phase_sign * 0.4,
+            lateral.signum() * 3.5,
+            -16.0 + claw_sway * phase_sign,
+        ];
+        let arm_pos = dsv_offset(shoulder_pos, aim_basis, arm_local);
+        parts.push(make_deployed_part(PartSpec {
+            name: arm_name,
+            primitive: DeployedSkillPrimitive::Cylinder,
+            center: arm_pos,
+            half_extents: [5.2, 5.2, 16.5],
+            basis: barrel_basis,
+            material: PartMaterial::solid(chassis_iron, 0.80),
+        }));
+        parts.push(make_deployed_part(PartSpec {
+            name: claw_name,
+            primitive: DeployedSkillPrimitive::Box,
+            center: dsv_offset(arm_pos, aim_basis, [21.0, 0.0, -2.0]),
+            half_extents: [12.5, 4.0, 7.5],
+            basis: aim_basis,
+            material: PartMaterial::lit(claw_steel, claw_emit, 0.90),
+        }));
+    }
+
+    // 4. Head cowl & glowing crimson/amber central optic eye.
+    let head_pos = dsv_add(hover_center, [0.0, 0.0, 30.0]);
+    parts.push(make_deployed_part(PartSpec {
+        name: "deathtrap_head_cowl",
+        primitive: DeployedSkillPrimitive::Box,
+        center: head_pos,
+        half_extents: [12.5, 13.0, 11.5],
+        basis: aim_basis,
+        material: PartMaterial::solid(chassis_iron, 0.78),
+    }));
+    let eye_emit = [
+        (2.85 + 2.40 * flash) * eye_pulse,
+        (0.95 + 1.10 * flash) * eye_pulse,
+        (0.18 + 0.25 * flash) * eye_pulse,
+    ];
+    parts.push(make_deployed_part(PartSpec {
+        name: "deathtrap_optic_eye",
+        primitive: DeployedSkillPrimitive::Sphere,
+        center: dsv_offset(head_pos, aim_basis, [12.0, 0.0, 1.0]),
+        half_extents: [5.2, 5.2, 5.2],
+        basis: aim_basis,
+        material: PartMaterial::lit([1.0, 0.34, 0.12], eye_emit, 0.20),
+    }));
+
+    parts
+}
+
+fn build_offhand_gunzerk_parts(
+    origin: [f64; 3],
+    age: f64,
+    flash: f32,
+    aim_basis: [[f64; 3]; 3],
+    barrel_basis: [[f64; 3]; 3],
+) -> Vec<DeployedSkillRenderPart> {
+    let mut parts = Vec::with_capacity(6);
+    let sway_z = 1.1 * sin_f64((age * 5.2).rem_euclid(std::f64::consts::TAU));
+    let recoil = f64::from(flash) * 2.8;
+    let anchor = dsv_offset(origin, aim_basis, [-recoil, 0.0, sway_z]);
+    let gunmetal = [0.18, 0.20, 0.24];
+    let receiver_steel = [0.30, 0.27, 0.24];
+    let grip_dark = [0.12, 0.13, 0.15];
+    let fury_pulse = (0.72 + 0.28 * sin_f64((age * 9.0).rem_euclid(std::f64::consts::TAU))) as f32;
+
+    parts.push(make_deployed_part(PartSpec {
+        name: "gunzerk_receiver",
+        primitive: DeployedSkillPrimitive::Box,
+        center: anchor,
+        half_extents: [13.0, 3.6, 5.2],
+        basis: aim_basis,
+        material: PartMaterial::solid(receiver_steel, 0.74),
+    }));
+    parts.push(make_deployed_part(PartSpec {
+        name: "gunzerk_barrel",
+        primitive: DeployedSkillPrimitive::Cylinder,
+        center: dsv_offset(anchor, aim_basis, [22.0, 0.0, 1.2]),
+        half_extents: [2.1, 2.1, 11.5],
+        basis: barrel_basis,
+        material: PartMaterial::lit(gunmetal, [flash * 1.1, flash * 0.52, flash * 0.12], 0.88),
+    }));
+    parts.push(make_deployed_part(PartSpec {
+        name: "gunzerk_grip",
+        primitive: DeployedSkillPrimitive::Box,
+        center: dsv_offset(anchor, aim_basis, [-8.5, 0.0, -9.0]),
+        half_extents: [3.2, 2.8, 7.2],
+        basis: aim_basis,
+        material: PartMaterial::solid(grip_dark, 0.35),
+    }));
+    parts.push(make_deployed_part(PartSpec {
+        name: "gunzerk_magazine",
+        primitive: DeployedSkillPrimitive::Box,
+        center: dsv_offset(anchor, aim_basis, [3.5, 0.0, -10.5]),
+        half_extents: [3.6, 2.6, 7.8],
+        basis: aim_basis,
+        material: PartMaterial::solid(gunmetal, 0.68),
+    }));
+    let rail_emit = [
+        (0.95 + 1.45 * flash) * fury_pulse,
+        (0.42 + 0.72 * flash) * fury_pulse,
+        (0.08 + 0.18 * flash) * fury_pulse,
+    ];
+    parts.push(make_deployed_part(PartSpec {
+        name: "gunzerk_rail_accent",
+        primitive: DeployedSkillPrimitive::Box,
+        center: dsv_offset(anchor, aim_basis, [1.5, 0.0, 6.0]),
+        half_extents: [10.0, 1.8, 1.2],
+        basis: aim_basis,
+        material: PartMaterial::lit([0.92, 0.48, 0.14], rail_emit, 0.55),
+    }));
+
+    if flash > 0.01 {
+        let f = f64::from(flash);
+        let flash_emit = [3.2 * flash, 1.9 * flash, 0.45 * flash];
+        parts.push(make_deployed_part(PartSpec {
+            name: "gunzerk_muzzle_flash",
+            primitive: DeployedSkillPrimitive::Cone,
+            center: dsv_offset(anchor, aim_basis, [36.5, 0.0, 1.2]),
+            half_extents: [2.8 + 2.8 * f, 2.8 + 2.8 * f, 5.5 + 6.5 * f],
+            basis: barrel_basis,
+            material: PartMaterial::glow([1.0, 0.85, 0.42], flash_emit, (0.45 + 0.50 * flash).clamp(0.0, 1.0)),
+        }));
+    }
+
+    parts
+}
+
+fn build_buzz_axe_parts(
+    origin: [f64; 3],
+    age: f64,
+    flash: f32,
+    aim_basis: [[f64; 3]; 3],
+) -> Vec<DeployedSkillRenderPart> {
+    let mut parts = Vec::with_capacity(7);
+    let aim_fwd = aim_basis[0];
+    let aim_right = aim_basis[1];
+    let aim_up = aim_basis[2];
+
+    let handle_wrap = [0.22, 0.18, 0.16];
+    let psycho_rust = [0.44, 0.14, 0.11];
+    let blade_steel = [0.58, 0.60, 0.64];
+    let blade_heat = [flash * 2.2, flash * 0.48, flash * 0.14];
+
+    // 1. Handle shaft + weighted pommel + bolted motor collar.
+    parts.push(make_deployed_part(PartSpec {
+        name: "buzzaxe_handle",
+        primitive: DeployedSkillPrimitive::Cylinder,
+        center: origin,
+        half_extents: [2.2, 2.2, 20.0],
+        basis: aim_basis,
+        material: PartMaterial::solid(handle_wrap, 0.42),
+    }));
+    parts.push(make_deployed_part(PartSpec {
+        name: "buzzaxe_pommel",
+        primitive: DeployedSkillPrimitive::Sphere,
+        center: dsv_offset(origin, aim_basis, [0.0, 0.0, -21.5]),
+        half_extents: [3.6, 3.6, 3.6],
+        basis: aim_basis,
+        material: PartMaterial::solid(psycho_rust, 0.70),
+    }));
+    let head_anchor = dsv_offset(origin, aim_basis, [1.5, 0.0, 16.5]);
+    parts.push(make_deployed_part(PartSpec {
+        name: "buzzaxe_collar",
+        primitive: DeployedSkillPrimitive::Box,
+        center: head_anchor,
+        half_extents: [6.2, 4.4, 5.6],
+        basis: aim_basis,
+        material: PartMaterial::lit(psycho_rust, [0.35 * flash, 0.08 * flash, 0.03 * flash], 0.65),
+    }));
+
+    // 2. Heavy forged axe head plate extending forward.
+    parts.push(make_deployed_part(PartSpec {
+        name: "buzzaxe_head",
+        primitive: DeployedSkillPrimitive::Box,
+        center: dsv_offset(head_anchor, aim_basis, [9.5, 0.0, 1.5]),
+        half_extents: [10.2, 2.1, 7.8],
+        basis: aim_basis,
+        material: PartMaterial::lit(blade_steel, blade_heat, 0.85),
+    }));
+
+    // 3. Spinning motorized sawblade disc + hub rotating continuously around `aim_right` via sin_f64/cos_f64.
+    let spin_rad = (age * 22.0).rem_euclid(std::f64::consts::TAU);
+    let sc = cos_f64(spin_rad);
+    let ss = sin_f64(spin_rad);
+    let disc_x = dsv_add(dsv_scale(aim_fwd, -sc), dsv_scale(aim_up, ss));
+    let disc_y = dsv_add(dsv_scale(aim_up, sc), dsv_scale(aim_fwd, ss));
+    let saw_basis = [disc_x, disc_y, aim_right];
+    let saw_center = dsv_offset(head_anchor, aim_basis, [15.5, 0.0, 2.0]);
+    let saw_emit = [0.25 + 2.35 * flash, 0.08 + 0.65 * flash, 0.04 + 0.16 * flash];
+
+    parts.push(make_deployed_part(PartSpec {
+        name: "buzzaxe_sawblade",
+        primitive: DeployedSkillPrimitive::Disc,
+        center: saw_center,
+        half_extents: [12.5, 12.5, 1.1],
+        basis: saw_basis,
+        material: PartMaterial::lit(blade_steel, saw_emit, 0.94),
+    }));
+    parts.push(make_deployed_part(PartSpec {
+        name: "buzzaxe_saw_hub",
+        primitive: DeployedSkillPrimitive::Cylinder,
+        center: saw_center,
+        half_extents: [3.4, 3.4, 2.8],
+        basis: saw_basis,
+        material: PartMaterial::solid(psycho_rust, 0.78),
+    }));
+
+    if flash > 0.01 {
+        let spark_r = 14.5 + 3.0 * f64::from(flash);
+        let spark_emit = [3.2 * flash, 1.35 * flash, 0.25 * flash];
+        parts.push(make_deployed_part(PartSpec {
+            name: "buzzaxe_spark_arc",
+            primitive: DeployedSkillPrimitive::Disc,
+            center: saw_center,
+            half_extents: [spark_r, spark_r, 1.4],
+            basis: saw_basis,
+            material: PartMaterial::glow([1.0, 0.55, 0.20], spark_emit, (0.35 + 0.50 * flash).clamp(0.0, 1.0)),
+        }));
+    }
+
+    parts
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // Unit & Real-Install Diagnostic Tests
 // ---------------------------------------------------------------------------------------------------------------
 
@@ -5392,5 +6576,279 @@ mod tests {
         assert_eq!(CASH_PICKUP_FALLBACK_MESH, "Prop_Pickups.Meshes.Money_02");
         assert!(fallback.is_static_mesh());
         assert!(fallback.has_3d_asset());
+    }
+
+    #[test]
+    fn deployed_skill_all_archetypes_produce_finite_multipart_transforms() {
+        let archetypes = [
+            (ActionSkillArchetype::DeployTurret, Some(DeployedSkillKind::SabreTurret)),
+            (ActionSkillArchetype::StealthDecoy, Some(DeployedSkillKind::HolographicDecoy)),
+            (ActionSkillArchetype::SummonCompanion, Some(DeployedSkillKind::Deathtrap)),
+            (ActionSkillArchetype::DualWield, Some(DeployedSkillKind::OffHandGunzerk)),
+            (ActionSkillArchetype::MeleeRampage, Some(DeployedSkillKind::BuzzAxe)),
+            (ActionSkillArchetype::Phaselock, None),
+        ];
+        for (arch, expected) in archetypes {
+            assert_eq!(DeployedSkillKind::from_action_skill_archetype(arch), expected);
+        }
+
+        let world_pos = [120.0f32, -45.0, 16.0];
+        for kind in DeployedSkillKind::ALL {
+            let hint = kind.asset_hint();
+            assert_eq!(hint.kind, kind);
+            assert!(
+                !hint.package_hints.is_empty(),
+                "{kind:?} must expose package_hints"
+            );
+            assert!(
+                !hint.skeletal_mesh_hints.is_empty(),
+                "{kind:?} must expose skeletal_mesh_hints"
+            );
+            assert!(!kind.label().is_empty());
+
+            let parts = build_deployed_skill_render_parts(kind, world_pos, 0.4, 0.15, 1.25, 0.5);
+            assert!(
+                parts.len() >= 5,
+                "{kind:?} expected multi-part 3D geometry (>=5 parts), got {}",
+                parts.len()
+            );
+
+            for part in &parts {
+                assert!(part.is_finite(), "{kind:?} part {} not finite: {part:?}", part.part_name);
+                assert!(!part.part_name.is_empty());
+                let center_pt = part.world_point([0.0, 0.0, 0.0]);
+                for axis in 0..3 {
+                    assert!(
+                        (center_pt[axis] - part.world_center[axis]).abs() < 1e-3,
+                        "{kind:?} part {} center mismatch on axis {axis}: got {:?} vs {:?}",
+                        part.part_name,
+                        center_pt,
+                        part.world_center
+                    );
+                }
+                // Check basis orthonormality and positive right-handed determinant.
+                let a = [
+                    [
+                        f64::from(part.local_axes[0][0]),
+                        f64::from(part.local_axes[0][1]),
+                        f64::from(part.local_axes[0][2]),
+                    ],
+                    [
+                        f64::from(part.local_axes[1][0]),
+                        f64::from(part.local_axes[1][1]),
+                        f64::from(part.local_axes[1][2]),
+                    ],
+                    [
+                        f64::from(part.local_axes[2][0]),
+                        f64::from(part.local_axes[2][1]),
+                        f64::from(part.local_axes[2][2]),
+                    ],
+                ];
+                for (idx, v) in a.iter().enumerate() {
+                    let len = sqrt_f64(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+                    assert!(
+                        (len - 1.0).abs() < 1e-4,
+                        "{kind:?} part {} axis {idx} non-unit len={len:?}",
+                        part.part_name
+                    );
+                }
+                let cross_xy = [
+                    a[0][1] * a[1][2] - a[0][2] * a[1][1],
+                    a[0][2] * a[1][0] - a[0][0] * a[1][2],
+                    a[0][0] * a[1][1] - a[0][1] * a[1][0],
+                ];
+                let det = cross_xy[0] * a[2][0] + cross_xy[1] * a[2][1] + cross_xy[2] * a[2][2];
+                assert!(
+                    (det - 1.0).abs() < 1e-4,
+                    "{kind:?} part {} basis det={det:?} (expected +1)",
+                    part.part_name
+                );
+            }
+
+            let (mn, mx) = deployed_skill_bounds(&parts).expect("non-empty skill must have bounds");
+            for axis in 0..3 {
+                assert!(
+                    mn[axis].is_finite() && mx[axis].is_finite() && mx[axis] > mn[axis],
+                    "{kind:?} invalid bounds axis {axis}: mn={mn:?} mx={mx:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn deployed_skill_sabre_turret_responds_to_aim_firing_and_optional_upgrades() {
+        let pos = [100.0f32, 200.0, 10.0];
+        let idle = build_deployed_skill_render_parts(DeployedSkillKind::SabreTurret, pos, 0.0, 0.0, 0.5, 0.0);
+        let find = |list: &[DeployedSkillRenderPart], name: &str| -> DeployedSkillRenderPart {
+            *list
+                .iter()
+                .find(|p| p.part_name == name)
+                .unwrap_or_else(|| panic!("missing part {name}"))
+        };
+
+        // Grounded tripod legs + foot pads seated near ground Z.
+        for i in 0..3 {
+            let foot_name = match i {
+                0 => "tripod_foot_0",
+                1 => "tripod_foot_1",
+                _ => "tripod_foot_2",
+            };
+            let foot = find(&idle, foot_name);
+            assert!(
+                (foot.world_center[2] - (pos[2] + 1.8)).abs() < 0.5,
+                "{foot_name} must sit grounded near ground Z: {:?}",
+                foot.world_center
+            );
+        }
+        assert!(idle.iter().all(|p| !p.part_name.starts_with("muzzle_flash")));
+
+        // Rotating yaw by +PI/2 turns barrels from +X toward +Y while pedestal stays anchored.
+        let turned = build_deployed_skill_render_parts(
+            DeployedSkillKind::SabreTurret,
+            pos,
+            std::f32::consts::FRAC_PI_2,
+            0.0,
+            0.5,
+            0.0,
+        );
+        let b_idle = find(&idle, "barrel_left");
+        let b_turn = find(&turned, "barrel_left");
+        assert!(b_idle.world_center[0] > pos[0] + 15.0);
+        assert!(b_turn.world_center[1] > pos[1] + 15.0);
+        assert_eq!(find(&idle, "pedestal_core").world_center, find(&turned, "pedestal_core").world_center);
+
+        // Pitching up raises barrel center Z while tripod stays grounded.
+        let pitched = build_deployed_skill_render_parts(DeployedSkillKind::SabreTurret, pos, 0.0, 0.55, 0.5, 0.0);
+        assert!(
+            find(&pitched, "barrel_left").world_center[2] > b_idle.world_center[2] + 8.0,
+            "positive aim_pitch_rad must elevate Sabre barrels"
+        );
+
+        // Firing flash spawns twin additive muzzle flashes, recoils barrels, and heats barrel glow.
+        let firing = build_deployed_skill_render_parts(DeployedSkillKind::SabreTurret, pos, 0.0, 0.0, 0.5, 0.9);
+        let flash_l = find(&firing, "muzzle_flash_left");
+        let flash_r = find(&firing, "muzzle_flash_right");
+        assert!(flash_l.additive && flash_r.additive);
+        assert!(flash_l.emissive_color[0] > 1.5);
+        assert!(
+            find(&firing, "barrel_left").world_center[0] < b_idle.world_center[0] - 2.0,
+            "firing_flash must recoil Sabre barrels"
+        );
+        assert!(find(&firing, "barrel_left").emissive_color[0] > b_idle.emissive_color[0]);
+
+        // Optional Phalanx Shield dome + shoulder rocket pods.
+        let opts = DeployedSkillVisualOptions::sabre_full_kit();
+        let upgraded = build_deployed_skill_render_parts_with_options(
+            DeployedSkillKind::SabreTurret, pos, 0.2, 0.1, 1.0, 0.5, opts,
+        );
+        let dome = find(&upgraded, "shield_dome_shell");
+        assert_eq!(dome.primitive, DeployedSkillPrimitive::DomeShell);
+        assert!(dome.additive && dome.opacity < 0.5);
+        assert!(upgraded.iter().any(|p| p.part_name == "shield_dome_ring"));
+        assert!(upgraded.iter().any(|p| p.part_name == "rocket_pod_left"));
+        assert!(upgraded.iter().any(|p| p.part_name == "rocket_pod_right"));
+        assert!(upgraded.iter().all(DeployedSkillRenderPart::is_finite));
+    }
+
+    #[test]
+    fn deployed_skill_decoy_deathtrap_gunzerk_and_buzz_axe_respond_to_age_and_flash() {
+        let pos = [0.0f32, 0.0, 0.0];
+        let find = |list: &[DeployedSkillRenderPart], name: &str| -> DeployedSkillRenderPart {
+            *list
+                .iter()
+                .find(|p| p.part_name == name)
+                .unwrap_or_else(|| panic!("missing part {name}"))
+        };
+
+        // 1. Zer0 Holographic Decoy: grounded emitter, cyan upright silhouette, moving scanline pulse, flash surge.
+        let decoy_a = build_deployed_skill_render_parts(DeployedSkillKind::HolographicDecoy, pos, 0.0, 0.0, 0.1, 0.0);
+        let decoy_b = build_deployed_skill_render_parts(DeployedSkillKind::HolographicDecoy, pos, 0.0, 0.0, 0.45, 0.85);
+        assert_eq!(find(&decoy_a, "emitter_disc").primitive, DeployedSkillPrimitive::Disc);
+        let scan_a = find(&decoy_a, "decoy_scanline_primary");
+        let scan_b = find(&decoy_b, "decoy_scanline_primary");
+        assert!(
+            (scan_a.world_center[2] - scan_b.world_center[2]).abs() > 5.0,
+            "Decoy scanline height must sweep smoothly with age_s: a={:?} b={:?}",
+            scan_a.world_center,
+            scan_b.world_center
+        );
+        assert!(
+            find(&decoy_b, "decoy_visor_glyph").emissive_color[2]
+                > find(&decoy_a, "decoy_visor_glyph").emissive_color[2],
+            "Decoy firing_flash must surge hologram emissive intensity"
+        );
+
+        // 2. Gaige Deathtrap: hovers cleanly above ground, bobs with age_s, crimson/amber eye flares with flash.
+        let dt_a = build_deployed_skill_render_parts(DeployedSkillKind::Deathtrap, pos, 0.0, 0.0, 0.0, 0.0);
+        let dt_b = build_deployed_skill_render_parts(DeployedSkillKind::Deathtrap, pos, 0.0, 0.4, 0.55, 1.0);
+        let torso_a = find(&dt_a, "deathtrap_torso");
+        let torso_b = find(&dt_b, "deathtrap_torso");
+        assert!(torso_a.world_center[2] > 70.0, "Deathtrap must hover above ground");
+        assert!(
+            (torso_b.world_center[2] - torso_a.world_center[2]).abs() > 5.0,
+            "Deathtrap hover height must bob smoothly with age_s: a={:?} b={:?}",
+            torso_a.world_center,
+            torso_b.world_center
+        );
+        let eye_a = find(&dt_a, "deathtrap_optic_eye");
+        let eye_b = find(&dt_b, "deathtrap_optic_eye");
+        assert!(
+            eye_a.emissive_color[0] > eye_a.emissive_color[1]
+                && eye_a.emissive_color[1] > eye_a.emissive_color[2],
+            "Deathtrap optic eye must glow warm crimson/amber: {:?}",
+            eye_a.emissive_color
+        );
+        assert!(eye_b.emissive_color[0] > eye_a.emissive_color[0]);
+        assert!(eye_b.world_center[2] > eye_a.world_center[2]);
+
+        // 3. Salvador Off-Hand Gunzerk: aims cleanly and spawns additive muzzle flash when firing.
+        let gz_idle = build_deployed_skill_render_parts(DeployedSkillKind::OffHandGunzerk, pos, 0.0, 0.0, 0.2, 0.0);
+        let gz_fire = build_deployed_skill_render_parts(DeployedSkillKind::OffHandGunzerk, pos, 0.8, 0.35, 0.2, 0.95);
+        assert!(gz_idle.iter().all(|p| p.part_name != "gunzerk_muzzle_flash"));
+        let gz_flash = find(&gz_fire, "gunzerk_muzzle_flash");
+        assert!(gz_flash.additive && gz_flash.emissive_color[0] > 1.0);
+        assert!(find(&gz_fire, "gunzerk_barrel").world_center[2] > find(&gz_idle, "gunzerk_barrel").world_center[2]);
+
+        // 4. Krieg Buzz Axe: spinning sawblade disc rotates continuously with age_s and emits sparks on flash.
+        let axe_a = build_deployed_skill_render_parts(DeployedSkillKind::BuzzAxe, pos, 0.0, 0.0, 0.0, 0.0);
+        let axe_b = build_deployed_skill_render_parts(DeployedSkillKind::BuzzAxe, pos, 0.0, 0.0, 0.08, 0.9);
+        let saw_a = find(&axe_a, "buzzaxe_sawblade");
+        let saw_b = find(&axe_b, "buzzaxe_sawblade");
+        assert_eq!(saw_a.primitive, DeployedSkillPrimitive::Disc);
+        let dot_spin = saw_a.local_axes[0][0] * saw_b.local_axes[0][0]
+            + saw_a.local_axes[0][1] * saw_b.local_axes[0][1]
+            + saw_a.local_axes[0][2] * saw_b.local_axes[0][2];
+        assert!(
+            dot_spin < 0.5,
+            "Buzz Axe sawblade basis must spin with age_s (dot={dot_spin:?})"
+        );
+        assert!(axe_b.iter().any(|p| p.part_name == "buzzaxe_spark_arc" && p.additive));
+    }
+
+    #[test]
+    fn deployed_skill_sanitizes_non_finite_inputs() {
+        for kind in DeployedSkillKind::ALL {
+            assert!(
+                build_deployed_skill_render_parts(kind, [f32::NAN, 0.0, 0.0], 0.0, 0.0, 0.0, 0.0).is_empty(),
+                "{kind:?} must return empty vec on NaN world_pos"
+            );
+            assert!(
+                build_deployed_skill_render_parts(kind, [0.0, f32::INFINITY, 0.0], 0.0, 0.0, 0.0, 0.0).is_empty(),
+                "{kind:?} must return empty vec on Inf world_pos"
+            );
+            let sanitized = build_deployed_skill_render_parts(
+                kind,
+                [10.0, -20.0, 30.0],
+                f32::NAN,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                f32::NAN,
+            );
+            assert!(!sanitized.is_empty(), "{kind:?} must survive non-finite scalars");
+            assert!(
+                sanitized.iter().all(DeployedSkillRenderPart::is_finite),
+                "{kind:?} produced non-finite part from non-finite scalars"
+            );
+        }
     }
 }

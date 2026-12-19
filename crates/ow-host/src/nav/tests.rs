@@ -614,3 +614,300 @@ fn sanctuary_paths_on_the_installed_game() {
         "three bounded routes must have floor samples and clear cylinder sweeps"
     );
 }
+
+#[test]
+fn astar_finds_optimal_path_around_obstacle_and_is_deterministic() {
+    // Synthetic 3x3 grid of 100 uu spacing with center node (1,1) blocked by an obstacle (no edges).
+    // Two asymmetric detours exist from (0,1) -> (2,1):
+    //   Upper detour through (0,2)-(1,2)-(2,2) shifted slightly closer (y = 180)
+    //   Lower detour through (0,0)-(1,0)-(2,0) shifted wider (y = -120)
+    // A* must deterministically pick the shorter upper detour regardless of edge insertion order.
+    let positions = vec![
+        [0.0, 100.0, 0.0],   // 0: start
+        [100.0, 100.0, 0.0], // 1: obstacle center (isolated)
+        [200.0, 100.0, 0.0], // 2: goal
+        [0.0, 180.0, 0.0],   // 3: upper-left (short detour)
+        [100.0, 180.0, 0.0], // 4: upper-mid
+        [200.0, 180.0, 0.0], // 5: upper-right
+        [0.0, -120.0, 0.0],  // 6: lower-left (longer detour)
+        [100.0, -120.0, 0.0], // 7: lower-mid
+        [200.0, -120.0, 0.0], // 8: lower-right
+    ];
+    let edges = vec![
+        (0, 3),
+        (3, 4),
+        (4, 5),
+        (5, 2),
+        (0, 6),
+        (6, 7),
+        (7, 8),
+        (8, 2),
+    ];
+    let mut rev_edges = edges.clone();
+    rev_edges.reverse();
+
+    let g1 = AiMoveNodeGraph::from_edges(&positions, &edges, true);
+    let g2 = AiMoveNodeGraph::from_edges(&positions, &rev_edges, true);
+    let cfg = AStarConfig::default();
+
+    let r1 = find_path_astar(&g1, 0, 2, &cfg);
+    let r2 = g2.find_path_astar(0, 2, &cfg);
+
+    assert!(r1.reached_goal);
+    assert!(!r1.partial_fallback);
+    assert_eq!(r1.node_indices, vec![0, 3, 4, 5, 2]);
+    assert!(!r1.node_indices.contains(&1), "must route around obstacle node");
+    assert!((r1.total_cost_uu - 360.0).abs() < 1e-6, "cost={:?}", r1.total_cost_uu);
+    // Bit-for-bit identical determinism independent of edge insertion order.
+    assert_eq!(r1, r2);
+}
+
+#[test]
+fn astar_prefers_stairs_and_ramps_over_steep_vertical_climb() {
+    // Start at z = 0, goal directly above at (100, 0, 200):
+    //   - Direct cliff edge 0 -> 4 has dz = +200 uu (> 120 uu steep-climb threshold).
+    //   - Staircase detour 0 -> 1 -> 2 -> 3 -> 4 climbs +50 uu per step (all <= 120 uu).
+    let positions = vec![
+        [0.0, 0.0, 0.0],     // 0: bottom start
+        [0.0, 120.0, 50.0],  // 1: stair step 1 (dz = 50)
+        [100.0, 120.0, 100.0], // 2: stair step 2 (dz = 50)
+        [100.0, 60.0, 150.0], // 3: stair step 3 (dz = 50)
+        [100.0, 0.0, 200.0], // 4: upper balcony goal
+    ];
+    let edges = vec![
+        (0, 4), // steep cliff jump (dz = 200 > 120)
+        (0, 1),
+        (1, 2),
+        (2, 3),
+        (3, 4),
+    ];
+    let graph = AiMoveNodeGraph::from_edges(&positions, &edges, false);
+    let cfg = AStarConfig::default();
+
+    let res = find_path_astar(&graph, 0, 4, &cfg);
+    assert!(res.reached_goal);
+    assert!(!res.partial_fallback);
+    assert_eq!(
+        res.node_indices,
+        vec![0, 1, 2, 3, 4],
+        "A* must prefer stairs/ramp over steep cliff climb"
+    );
+
+    // When the cliff is the ONLY edge, default soft penalty still reaches goal (while forbid refuses).
+    let cliff_only = AiMoveNodeGraph::from_edges(&[positions[0], positions[4]], &[(0, 1)], false);
+    let soft = find_path_astar(&cliff_only, 0, 1, &cfg);
+    assert!(soft.reached_goal);
+    assert!(
+        soft.total_cost_uu > dist(positions[0], positions[4]) + DEFAULT_STEEP_CLIMB_FLAT_PENALTY_UU,
+        "steep climb cost must include penalty: {:?}",
+        soft.total_cost_uu
+    );
+
+    let strict_cfg = AStarConfig {
+        forbid_steep_climbs: true,
+        ..cfg
+    };
+    let forbidden = find_path_astar(&cliff_only, 0, 1, &strict_cfg);
+    assert!(!forbidden.reached_goal);
+    assert!(forbidden.partial_fallback);
+    assert_eq!(forbidden.node_indices, vec![0]);
+}
+
+#[test]
+fn astar_disconnected_graph_returns_closest_reachable_node_and_respects_bounds() {
+    // Component A: 0 -> 1 -> 2 (node 2 at x=250 is closest to disconnected goal node 4 at x=400).
+    // Component B: 3 <-> 4 (disconnected across a chasm).
+    let positions = vec![
+        [0.0, 0.0, 0.0],     // 0: start
+        [120.0, 0.0, 0.0],   // 1
+        [250.0, 20.0, 0.0],  // 2: closest reachable to goal
+        [380.0, 100.0, 0.0], // 3: unreachable
+        [400.0, 0.0, 0.0],   // 4: goal (unreachable)
+    ];
+    let graph = AiMoveNodeGraph::from_edges(&positions, &[(0, 1), (1, 2), (3, 4)], true);
+    let cfg = AStarConfig::default();
+
+    let fallback = find_path_astar(&graph, 0, 4, &cfg);
+    assert!(!fallback.reached_goal);
+    assert!(fallback.partial_fallback);
+    assert_eq!(fallback.node_indices, vec![0, 1, 2]);
+    assert_eq!(fallback.waypoints.last(), Some(&positions[2]));
+    assert!(fallback.total_cost_uu > 240.0 && fallback.total_cost_uu < 260.0);
+
+    // Expansion budget cap stops deterministically and returns best partial fallback.
+    let bounded_cfg = AStarConfig {
+        max_expansions: 2,
+        ..cfg
+    };
+    let capped = find_path_astar(&graph, 0, 2, &bounded_cfg);
+    assert!(!capped.reached_goal);
+    assert!(capped.partial_fallback);
+    assert_eq!(capped.expanded_nodes, 2);
+    assert_eq!(capped.node_indices, vec![0, 1]);
+
+    // Invalid indices and non-finite positions degrade cleanly without panics.
+    assert!(find_path_astar(&graph, 99, 0, &cfg).node_indices.is_empty());
+    let same = find_path_astar(&graph, 1, 1, &cfg);
+    assert!(same.reached_goal && same.node_indices == vec![1] && same.total_cost_uu == 0.0);
+
+    let toxic = AiMoveNodeGraph::new(vec![
+        AiMoveNode::new([0.0, 0.0, 0.0], vec![1]),
+        AiMoveNode::new([f64::NAN, 0.0, 0.0], vec![2]),
+        AiMoveNode::new([200.0, 0.0, 0.0], vec![]),
+    ]);
+    let toxic_res = find_path_astar(&toxic, 0, 2, &cfg);
+    assert!(!toxic_res.reached_goal);
+    assert!(toxic_res.partial_fallback);
+    assert_eq!(toxic_res.node_indices, vec![0]);
+}
+
+#[test]
+fn astar_wall_clearance_preference_picks_wider_corridor() {
+    // Symmetric diamond: node 1 has tight wall clearance (8 uu), node 2 has open clearance (80 uu).
+    let nodes = vec![
+        AiMoveNode::new([0.0, 0.0, 0.0], vec![1, 2]),
+        AiMoveNode::new([100.0, 80.0, 0.0], vec![3]).with_wall_clearance(8.0),
+        AiMoveNode::new([100.0, -90.0, 0.0], vec![3]).with_wall_clearance(80.0),
+        AiMoveNode::new([200.0, 0.0, 0.0], vec![]),
+    ];
+    let graph = AiMoveNodeGraph::new(nodes);
+    let cfg = AStarConfig {
+        desired_wall_clearance_uu: 40.0,
+        wall_clearance_penalty_weight: 4.0,
+        ..AStarConfig::default()
+    };
+    let res = find_path_astar(&graph, 0, 3, &cfg);
+    assert!(res.reached_goal);
+    assert_eq!(res.node_indices, vec![0, 2, 3]);
+}
+
+#[test]
+fn patrol_cursor_wraps_cleanly_and_lookahead_steering_curves_smoothly_and_stays_finite() {
+    let square_loop = vec![
+        [0.0, 0.0, 10.0],
+        [240.0, 0.0, 10.0],
+        [240.0, 240.0, 10.0],
+        [0.0, 240.0, 10.0],
+    ];
+
+    // 1. advance_patrol_cursor wraps cleanly from final node back to 0 and increments laps.
+    let c0 = PatrolCursor::new(3);
+    let wrapped = advance_patrol_cursor(&square_loop, c0, [10.0, 235.0, 10.0], 48.0, true);
+    assert_eq!(wrapped.waypoint_index, 0);
+    assert_eq!(wrapped.laps_completed, 1);
+    assert!(!wrapped.completed);
+
+    // Open route stops at the final waypoint with completed = true.
+    let open_end = advance_patrol_cursor(&square_loop, c0, [5.0, 235.0, 10.0], 48.0, false);
+    assert_eq!(open_end.waypoint_index, 3);
+    assert_eq!(open_end.laps_completed, 0);
+    assert!(open_end.completed);
+
+    // 2. Corner-cutting look-ahead (~48 uu) begins curving onto the next leg BEFORE the corner apex.
+    let look = sample_path_lookahead(&square_loop, 1, [210.0, 0.0, 10.0], 48.0, true);
+    assert!((look[0] - 240.0).abs() < 1e-6, "look={look:?}");
+    assert!((look[1] - 18.0).abs() < 1e-6, "expected 18 uu spill onto next leg: look={look:?}");
+
+    // 3. steer_along_path smoothly follows the closed square patrol loop for multiple laps with
+    //    zero dead-stop ticks at intermediate waypoints.
+    let cfg = PathSteeringConfig {
+        lookahead_uu: DEFAULT_STEER_LOOKAHEAD_UU,
+        arrival_radius_uu: DEFAULT_STEER_LOOKAHEAD_UU,
+        move_speed_uu: 180.0,
+        max_turn_rate_rad_per_sec: 4.5,
+        closed_loop: true,
+        ..PathSteeringConfig::default()
+    };
+    let mut pos = [20.0, 0.0, 10.0];
+    let mut yaw = 0.0;
+    let mut cursor = PatrolCursor::new(1);
+    let mut min_speed = f64::INFINITY;
+    for _ in 0..480 {
+        let out = steer_along_path(
+            &square_loop,
+            cursor,
+            pos,
+            yaw,
+            Some(10.0),
+            &[],
+            [0.0, 0.0],
+            &cfg,
+            1.0 / 30.0,
+        );
+        assert!(out.position.iter().all(|c| c.is_finite()));
+        assert!(out.yaw_rad.is_finite());
+        assert!(out.velocity_xy.iter().all(|c| c.is_finite()));
+        assert!(out.lookahead_point.iter().all(|c| c.is_finite()));
+        assert!(out.is_moving, "closed-loop patrol must not halt dead at waypoints");
+        let spd = sqrt_f64(
+            out.velocity_xy[0] * out.velocity_xy[0] + out.velocity_xy[1] * out.velocity_xy[1],
+        );
+        min_speed = min_speed.min(spd);
+        pos = out.position;
+        yaw = out.yaw_rad;
+        cursor = out.cursor;
+    }
+    assert!(
+        cursor.laps_completed >= 2,
+        "expected >= 2 smooth laps, got {:?}",
+        cursor.laps_completed
+    );
+    assert!(min_speed > 50.0, "expected continuous cornering speed, got min={min_speed:?}");
+
+    // 4. Wall-clearance repulsion nudges pawn laterally away from a close wall.
+    let wall = [WallClearanceHint::new([0.0, 1.0], 10.0)];
+    let wall_out = steer_along_path(
+        &square_loop,
+        PatrolCursor::new(1),
+        [100.0, 0.0, 10.0],
+        0.0,
+        Some(10.0),
+        &wall,
+        [0.0, 0.0],
+        &cfg,
+        1.0 / 30.0,
+    );
+    assert!(
+        wall_out.wall_clearance_xy[1] > 50.0 && wall_out.position[1] > 0.0,
+        "wall hint must push pawn away into +Y: {wall_out:?}"
+    );
+
+    // 5. Toxic NaN/Inf inputs stay 100% finite.
+    let toxic_wall = [WallClearanceHint::new([f64::NAN, f64::INFINITY], f64::NAN)];
+    let toxic_out = steer_along_path(
+        &square_loop,
+        PatrolCursor::new(999),
+        [f64::NAN, f64::INFINITY, f64::NEG_INFINITY],
+        f64::NAN,
+        Some(f64::NAN),
+        &toxic_wall,
+        [f64::INFINITY, f64::NAN],
+        &cfg,
+        f64::NAN,
+    );
+    assert!(toxic_out.position.iter().all(|c| c.is_finite()));
+    assert!(toxic_out.yaw_rad.is_finite());
+    assert!(toxic_out.velocity_xy.iter().all(|c| c.is_finite()));
+    assert!(toxic_out.lookahead_point.iter().all(|c| c.is_finite()));
+
+    // 6. PatrolLoopState::step_with_lookahead curves cleanly without stopping on dwell_sec == 0.
+    let patrol_nodes: Vec<PatrolNode> = square_loop
+        .iter()
+        .map(|&p| PatrolNode::new(p, 0.0).with_arrival_radius(48.0))
+        .collect();
+    let mut patrol = PatrolLoopState::new(patrol_nodes, [20.0, 0.0, 10.0], 0.0);
+    let p_cfg = PatrolLoopConfig::default();
+    for _ in 0..360 {
+        let step = patrol.step_with_lookahead(
+            &p_cfg,
+            DEFAULT_STEER_LOOKAHEAD_UU,
+            Some(10.0),
+            &[],
+            [0.0, 0.0],
+            1.0 / 30.0,
+        );
+        assert!(step.position.iter().all(|c| c.is_finite()));
+        assert!(step.yaw_rad.is_finite());
+    }
+    assert!(patrol.laps_completed >= 1);
+}

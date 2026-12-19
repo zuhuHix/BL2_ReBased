@@ -41,6 +41,8 @@
 //!   embedded in this module; all locations and missions are supplied at runtime via
 //!   [`FastTravelMenuState`], and unit tests use clean-room synthetic SWFs only (rule 9).
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use ow_core::DetMap;
 use ow_ui::movie::{AsValue, MovieError, MovieHandle, MoviePlayer};
 
@@ -273,6 +275,143 @@ pub const DEFAULT_WARP_COUNTDOWN_SECONDS: f32 = 3.0;
 /// Maximum clamped Fast Travel warp countdown duration in seconds (`UNVERIFIED` host bound).
 pub const MAX_WARP_COUNTDOWN_SECONDS: f32 = 30.0;
 
+/// Opacity (`_alpha`) applied to locked / undiscovered Fast Travel rows (`UNVERIFIED` host polish).
+const FAST_TRAVEL_LOCKED_ROW_ALPHA: f64 = 48.0;
+
+/// Visual & selection status badge for a Fast Travel destination (`UNVERIFIED` host projection).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FastTravelDestinationStatus {
+    /// Player is already standing at this map (disabled from self-travel; `"CURRENT LOCATION"` tag).
+    CurrentLocation,
+    /// Station is discovered and travelable (selectable for warp).
+    Discovered,
+    /// Station is undiscovered or outbound-only (badged `"LOCKED"` & non-selectable).
+    Locked,
+}
+
+impl FastTravelDestinationStatus {
+    /// True only when this destination can be departed to ([`Self::Discovered`]).
+    pub const fn is_travel_selectable(self) -> bool {
+        matches!(self, FastTravelDestinationStatus::Discovered)
+    }
+
+    /// True when departing to this destination is blocked (`CurrentLocation` or `Locked`).
+    pub const fn is_disabled(self) -> bool {
+        !self.is_travel_selectable()
+    }
+
+    /// Uppercase badge text for tooltips and overlays (`UNVERIFIED` host wording).
+    pub const fn badge_tag(self) -> &'static str {
+        match self {
+            FastTravelDestinationStatus::CurrentLocation => "CURRENT LOCATION",
+            FastTravelDestinationStatus::Discovered => "DISCOVERED",
+            FastTravelDestinationStatus::Locked => "LOCKED",
+        }
+    }
+
+    /// Compact suffix appended to formatted location row labels (`UNVERIFIED` host wording).
+    pub const fn row_suffix(self) -> &'static str {
+        match self {
+            FastTravelDestinationStatus::CurrentLocation => " [CURRENT LOCATION]",
+            FastTravelDestinationStatus::Discovered => "",
+            FastTravelDestinationStatus::Locked => " [LOCKED]",
+        }
+    }
+
+    /// Presentation tint (`0xRRGGBB`; `UNVERIFIED` host palette).
+    pub const fn color_hex(self) -> u32 {
+        match self {
+            FastTravelDestinationStatus::CurrentLocation => 0xFFD100,
+            FastTravelDestinationStatus::Discovered => 0xE6F2FA,
+            FastTravelDestinationStatus::Locked => 0x788896,
+        }
+    }
+
+    /// Scaleform row `_alpha` percent (`48.0` dimmed for locked entries, `100.0` otherwise; `UNVERIFIED`).
+    pub const fn row_alpha(self) -> f64 {
+        match self {
+            FastTravelDestinationStatus::Locked => FAST_TRAVEL_LOCKED_ROW_ALPHA,
+            FastTravelDestinationStatus::CurrentLocation
+            | FastTravelDestinationStatus::Discovered => 100.0,
+        }
+    }
+}
+
+/// Refusal reason returned when attempting to Fast Travel to a non-selectable destination
+/// (`UNVERIFIED` host guard).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FastTravelTravelRefusal {
+    /// Player is already standing at this destination (`"CURRENT LOCATION"`).
+    CurrentLocation,
+    /// Destination has not been discovered yet.
+    Locked,
+    /// Station is one-way outbound-only and cannot receive warps.
+    SendOnly,
+}
+
+/// Priority mission-objective badge rendered beside a Fast Travel destination row (`UNVERIFIED`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FastTravelMissionBadge {
+    /// Highest-priority Scaleform mission icon (`TurnIn` > `InProgressPlot` > `InProgress` > `New` > `More`).
+    pub icon: FastTravelMissionIcon,
+    /// True when this destination holds the player's currently tracked mission waypoint.
+    pub is_tracked_waypoint: bool,
+    /// Number of missions listed at this destination.
+    pub mission_count: usize,
+    /// Compact indicator tag (`"[TRACKED]"`, `"[TRACKED - TURN IN]"`, `"[TURN IN]"`, `"[MISSION]"`, etc.).
+    pub indicator_tag: &'static str,
+    /// RGB highlight color (`0xRRGGBB`).
+    pub color_hex: u32,
+}
+
+/// Campaign progression chapter grouping bucket for Fast Travel stations (`UNVERIFIED` host stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FastTravelChapter {
+    /// Opening glacier & Southern Shelf arc (`Glacial_P`, `SouthernShelf_P`, `Cove_P`).
+    PrologueFrozenFrontier,
+    /// Three Horns & Sanctuary hub arc (`Ice_P`, `Sanctuary_P`, `IceCanyon_P`, `Frost_P`).
+    SanctuaryAndThreeHorns,
+    /// Mid-game Pandora campaign zones (`Dam_P`, `TundraExpress_P`, `Interlude_P`, `Fridge_P`, etc.).
+    MidPandoraCampaign,
+    /// Late-game Hyperion push zones (`Grass_P`, `HyperionCity_P`, `Fyrestone_P`, etc.).
+    LateHyperionPush,
+    /// DLC, arena, or unrecognized synthetic zones.
+    OtherAndDlc,
+}
+
+impl FastTravelChapter {
+    /// Uppercase chapter header label (`UNVERIFIED` host wording).
+    pub const fn label(self) -> &'static str {
+        match self {
+            FastTravelChapter::PrologueFrozenFrontier => "CHAPTER I: FROZEN FRONTIER",
+            FastTravelChapter::SanctuaryAndThreeHorns => "CHAPTER II: SANCTUARY & THREE HORNS",
+            FastTravelChapter::MidPandoraCampaign => "CHAPTER III: PANDORA FRONTIER",
+            FastTravelChapter::LateHyperionPush => "CHAPTER IV: HYPERION PUSH",
+            FastTravelChapter::OtherAndDlc => "OTHER / EXPANSIONS",
+        }
+    }
+
+    /// Maps a [`map_story_order_rank`] value into a deterministic campaign chapter bucket (`UNVERIFIED`).
+    pub const fn from_story_rank(rank: u16) -> Self {
+        match rank {
+            1..=35 => FastTravelChapter::PrologueFrozenFrontier,
+            36..=75 => FastTravelChapter::SanctuaryAndThreeHorns,
+            76..=145 => FastTravelChapter::MidPandoraCampaign,
+            146..=65534 => FastTravelChapter::LateHyperionPush,
+            _ => FastTravelChapter::OtherAndDlc,
+        }
+    }
+}
+
+/// One deterministic chapter group of Fast Travel location indices (`UNVERIFIED`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FastTravelChapterGroup {
+    pub chapter: FastTravelChapter,
+    pub label: &'static str,
+    pub location_indices: Vec<usize>,
+}
+
 /// Station discovery and send-only metadata wrapping [`FastTravelLocationEntry`] without changing
 /// its public fields (`UNVERIFIED` host stand-in).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -313,6 +452,26 @@ impl FastTravelStationMeta {
     /// True when this station should appear in the destination list (`discovered && !send_only`).
     pub const fn is_travelable_destination(&self) -> bool {
         self.discovered && !self.send_only
+    }
+
+    /// Resolves this station's [`FastTravelDestinationStatus`] badge (`CurrentLocation`,
+    /// `Discovered`, or `Locked`; `UNVERIFIED`).
+    pub const fn destination_status(&self) -> FastTravelDestinationStatus {
+        self.entry.destination_status(self.discovered, self.send_only)
+    }
+
+    /// Validates whether the player can depart to this station, refusing `CurrentLocation`,
+    /// `SendOnly`, and undiscovered `Locked` stations (`UNVERIFIED`).
+    pub const fn can_travel_to(&self) -> Result<(), FastTravelTravelRefusal> {
+        if self.entry.is_current {
+            Err(FastTravelTravelRefusal::CurrentLocation)
+        } else if self.send_only {
+            Err(FastTravelTravelRefusal::SendOnly)
+        } else if !self.discovered {
+            Err(FastTravelTravelRefusal::Locked)
+        } else {
+            Ok(())
+        }
     }
 
     /// True when this station represents Sanctuary (`Sanctuary_P` / `"Sanctuary"`).
@@ -772,6 +931,125 @@ pub fn fast_travel_menu_state_from_stations(
     }
 }
 
+/// Builds a [`FastTravelMenuState`] that retains locked/undiscovered stations for visual preview
+/// alongside the set of locked station IDs (ready to pass to
+/// [`Bl2FastTravelMovieDriver::set_locked_location_ids`]; `UNVERIFIED`).
+pub fn fast_travel_menu_state_from_stations_with_locked(
+    stations: &[FastTravelStationMeta],
+    sort_mode: FastTravelSliceSortMode,
+    open: bool,
+    status_note: Option<String>,
+) -> (FastTravelMenuState, BTreeSet<String>) {
+    let ordered = sort_station_indices(stations, sort_mode, true, true);
+    let mut locations = Vec::with_capacity(ordered.len());
+    let mut locked_ids = BTreeSet::new();
+    for idx in ordered {
+        let st = &stations[idx];
+        if st.destination_status() == FastTravelDestinationStatus::Locked {
+            locked_ids.insert(st.entry.id.clone());
+        }
+        locations.push(st.entry.clone());
+    }
+    let selected = locations
+        .iter()
+        .position(|l| l.is_current)
+        .or_else(|| locations.iter().position(|l| !locked_ids.contains(&l.id)))
+        .unwrap_or(0);
+    let state = FastTravelMenuState {
+        open,
+        selected,
+        sort_mode: sort_mode.to_swf_sort_mode(),
+        category_header: sort_mode.header_suffix().to_string(),
+        locations,
+        status_note,
+    };
+    (state, locked_ids)
+}
+
+/// Evaluates a guarded travel confirmation on `stations[index]`, refusing `CurrentLocation`,
+/// `Locked`, and `SendOnly` entries (`UNVERIFIED`).
+pub fn activate_station_guarded(
+    stations: &[FastTravelStationMeta],
+    index: usize,
+) -> Result<FastTravelAction, FastTravelTravelRefusal> {
+    let Some(st) = stations.get(index) else {
+        return Err(FastTravelTravelRefusal::Locked);
+    };
+    st.can_travel_to()?;
+    Ok(FastTravelAction::Travel {
+        location_index: index,
+        location_id: st.entry.id.clone(),
+        outpost_name: st.entry.outpost_name.clone(),
+        display_name: st.entry.display_name.clone(),
+    })
+}
+
+/// Advances selection across `stations` by `delta` (`+1` down, `-1` up), skipping `Locked`
+/// entries so keyboard focus only lands on unlocked (`CurrentLocation` or `Discovered`) stations.
+/// Returns `None` if every entry is locked or `stations` is empty (`UNVERIFIED`).
+pub fn move_selection_skipping_locked(
+    stations: &[FastTravelStationMeta],
+    current: usize,
+    delta: i32,
+) -> Option<usize> {
+    let len = stations.len();
+    if len == 0 {
+        return None;
+    }
+    let selectable: Vec<usize> = stations
+        .iter()
+        .enumerate()
+        .filter_map(|(i, st)| {
+            (st.destination_status() != FastTravelDestinationStatus::Locked).then_some(i)
+        })
+        .collect();
+    if selectable.is_empty() {
+        return None;
+    }
+    if delta == 0 {
+        return if selectable.contains(&current) {
+            Some(current)
+        } else {
+            selectable.first().copied()
+        };
+    }
+    let pos = selectable
+        .iter()
+        .position(|&i| i == current)
+        .unwrap_or(0) as i64;
+    let next_pos = (pos + i64::from(delta)).rem_euclid(selectable.len() as i64) as usize;
+    Some(selectable[next_pos])
+}
+
+/// Classifies `loc` into a deterministic [`FastTravelChapter`] progression bucket (`UNVERIFIED`).
+pub fn classify_destination_chapter(loc: &FastTravelLocationEntry) -> FastTravelChapter {
+    FastTravelChapter::from_story_rank(loc.story_order_rank())
+}
+
+/// Groups `stations` into deterministic [`FastTravelChapterGroup`] buckets in campaign progression
+/// order, optionally excluding `Locked` stations (`UNVERIFIED`).
+pub fn group_stations_by_chapter(
+    stations: &[FastTravelStationMeta],
+    include_locked: bool,
+) -> Vec<FastTravelChapterGroup> {
+    let mut grouped: BTreeMap<FastTravelChapter, Vec<usize>> = BTreeMap::new();
+    for (idx, st) in stations.iter().enumerate() {
+        if !include_locked && st.destination_status() == FastTravelDestinationStatus::Locked {
+            continue;
+        }
+        let chapter = classify_destination_chapter(&st.entry);
+        grouped.entry(chapter).or_default().push(idx);
+    }
+    grouped
+        .into_iter()
+        .map(|(chapter, location_indices)| FastTravelChapterGroup {
+            chapter,
+            label: chapter.label(),
+            location_indices,
+        })
+        .collect()
+}
+
 /// Mission icon type index inside `FastTravelClip.missionIconNames` (`0..=5`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FastTravelMissionIcon {
@@ -906,6 +1184,29 @@ impl FastTravelLocationEntry {
         } else {
             None
         }
+    }
+
+    /// Resolves this entry's [`FastTravelDestinationStatus`] given discovery and send-only flags
+    /// (`UNVERIFIED`).
+    pub const fn destination_status(
+        &self,
+        discovered: bool,
+        send_only: bool,
+    ) -> FastTravelDestinationStatus {
+        if self.is_current {
+            FastTravelDestinationStatus::CurrentLocation
+        } else if !discovered || send_only {
+            FastTravelDestinationStatus::Locked
+        } else {
+            FastTravelDestinationStatus::Discovered
+        }
+    }
+
+    /// Resolves the highest-priority active-mission / tracked-waypoint indicator badge for this
+    /// destination, or `None` when it has neither the tracked waypoint nor listed missions
+    /// (`UNVERIFIED`).
+    pub fn mission_badge(&self) -> Option<FastTravelMissionBadge> {
+        resolve_destination_mission_badge(self)
     }
 
     /// Resolves the [`MapZoneProfile`] for this destination from `outpost_name`, falling back to
@@ -1226,6 +1527,24 @@ impl FastTravelMenuState {
         groups.into_iter().collect()
     }
 
+    /// Deterministically groups [`Self::display_order_indices`] into ordered
+    /// [`FastTravelChapterGroup`] campaign chapter buckets (`UNVERIFIED` host grouping).
+    pub fn group_indices_by_chapter(&self) -> Vec<FastTravelChapterGroup> {
+        let mut groups: BTreeMap<FastTravelChapter, Vec<usize>> = BTreeMap::new();
+        for idx in self.display_order_indices() {
+            let chapter = classify_destination_chapter(&self.locations[idx]);
+            groups.entry(chapter).or_default().push(idx);
+        }
+        groups
+            .into_iter()
+            .map(|(chapter, location_indices)| FastTravelChapterGroup {
+                chapter,
+                label: chapter.label(),
+                location_indices,
+            })
+            .collect()
+    }
+
     /// Returns deterministic indices into [`Self::locations`] ordered by [`FastTravelSliceSortMode`]
     /// (`StoryOrder`, `SanctuaryFirst`, `Alphabetical`, `DiscoveredFirst`; `UNVERIFIED`).
     pub fn display_order_indices_for_slice(&self, sort: FastTravelSliceSortMode) -> Vec<usize> {
@@ -1375,6 +1694,108 @@ pub fn format_fast_travel_location_label(loc: &FastTravelLocationEntry) -> Strin
     }
 }
 
+/// Resolves the highest-priority mission-objective / tracked-waypoint indicator badge for `loc`
+/// (`TurnIn` > `InProgressPlot` > `InProgress` > `New` > `More`; `UNVERIFIED`).
+pub fn resolve_destination_mission_badge(
+    loc: &FastTravelLocationEntry,
+) -> Option<FastTravelMissionBadge> {
+    let icon_priority = |icon: FastTravelMissionIcon| -> u8 {
+        match icon {
+            FastTravelMissionIcon::TurnIn => 5,
+            FastTravelMissionIcon::InProgressPlot => 4,
+            FastTravelMissionIcon::InProgress => 3,
+            FastTravelMissionIcon::New => 2,
+            FastTravelMissionIcon::More => 1,
+            FastTravelMissionIcon::None => 0,
+        }
+    };
+    let best_icon = loc
+        .missions
+        .iter()
+        .map(|m| m.icon)
+        .filter(|&icon| icon != FastTravelMissionIcon::None)
+        .max_by_key(|&icon| icon_priority(icon));
+
+    if !loc.is_waypoint && best_icon.is_none() {
+        return None;
+    }
+    let icon = best_icon.unwrap_or(FastTravelMissionIcon::InProgressPlot);
+    let indicator_tag = match (loc.is_waypoint, icon) {
+        (true, FastTravelMissionIcon::TurnIn) => "[TRACKED - TURN IN]",
+        (true, _) => "[TRACKED]",
+        (false, FastTravelMissionIcon::TurnIn) => "[TURN IN]",
+        (false, FastTravelMissionIcon::InProgressPlot | FastTravelMissionIcon::InProgress) => {
+            "[MISSION]"
+        }
+        (false, FastTravelMissionIcon::New) => "[NEW MISSION]",
+        (false, FastTravelMissionIcon::More | FastTravelMissionIcon::None) => "[MISSIONS]",
+    };
+    let color_hex = if loc.is_waypoint && icon != FastTravelMissionIcon::TurnIn {
+        0xFFD100
+    } else {
+        icon.text_color()
+    };
+    Some(FastTravelMissionBadge {
+        icon,
+        is_tracked_waypoint: loc.is_waypoint,
+        mission_count: loc.missions.len(),
+        indicator_tag,
+        color_hex,
+    })
+}
+
+/// Formats a Fast Travel destination row label combining active-mission indicator badge and
+/// [`FastTravelDestinationStatus`] tag (`[CURRENT LOCATION]` / `[LOCKED]`; `UNVERIFIED`).
+pub fn format_fast_travel_location_badge_label(
+    loc: &FastTravelLocationEntry,
+    status: FastTravelDestinationStatus,
+) -> String {
+    let mut out = loc.display_name.clone();
+    if status != FastTravelDestinationStatus::Locked
+        && let Some(badge) = resolve_destination_mission_badge(loc)
+    {
+        out.push(' ');
+        out.push_str(badge.indicator_tag);
+    }
+    out.push_str(status.row_suffix());
+    out
+}
+
+/// Formats the `#A4E8F3` `SIZE="15"` footer tooltip HTML bar taking destination status
+/// (`CurrentLocation`, `Locked`, tracked mission) and optional `status_note` override into account
+/// (`UNVERIFIED` host wording).
+pub fn format_fast_travel_status_tooltip_html(
+    loc: Option<&FastTravelLocationEntry>,
+    status: Option<FastTravelDestinationStatus>,
+    status_note: Option<&str>,
+) -> String {
+    if let Some(note) = status_note.filter(|s| !s.trim().is_empty()) {
+        return format_fast_travel_tooltip_html(Some(note));
+    }
+    let derived = match (loc, status) {
+        (_, Some(FastTravelDestinationStatus::CurrentLocation)) => {
+            Some("CURRENT LOCATION (Self-travel disabled)".to_string())
+        }
+        (_, Some(FastTravelDestinationStatus::Locked)) => {
+            Some("LOCKED (Undiscovered station)".to_string())
+        }
+        (Some(entry), _) => resolve_destination_mission_badge(entry).and_then(|b| {
+            if b.is_tracked_waypoint {
+                let first_title = entry
+                    .missions
+                    .first()
+                    .map(|m| m.title.as_str())
+                    .unwrap_or("Active Objective");
+                Some(format!("{} {first_title}", b.indicator_tag))
+            } else {
+                None
+            }
+        }),
+        _ => None,
+    };
+    format_fast_travel_tooltip_html(derived.as_deref())
+}
+
 /// Formats the left-panel list header for a [`FastTravelSliceSortMode`] (`UNVERIFIED` host wording).
 pub fn format_fast_travel_list_header_for_slice(
     category: &str,
@@ -1498,6 +1919,14 @@ pub struct Bl2FastTravelMovieDriver {
     last_catalog_hash: Option<u64>,
     last_sort_mode: Option<FastTravelSortMode>,
     last_state_hash: Option<u64>,
+    last_open: Option<bool>,
+    intro_tweens_settled: bool,
+    clip_presence_cache: BTreeMap<String, bool>,
+    last_header_label: Option<String>,
+    last_tooltip_html: Option<String>,
+    last_selected_map_outpost: Option<String>,
+    last_waypoint_map_outpost: Option<String>,
+    locked_location_ids: BTreeSet<String>,
     warp_banner: FastTravelWarpBannerState,
     slice_sort_mode: Option<FastTravelSliceSortMode>,
     settle_frames_remaining: u8,
@@ -1525,6 +1954,14 @@ impl Bl2FastTravelMovieDriver {
             last_catalog_hash: None,
             last_sort_mode: None,
             last_state_hash: None,
+            last_open: None,
+            intro_tweens_settled: false,
+            clip_presence_cache: BTreeMap::new(),
+            last_header_label: None,
+            last_tooltip_html: None,
+            last_selected_map_outpost: None,
+            last_waypoint_map_outpost: None,
+            locked_location_ids: BTreeSet::new(),
             warp_banner: FastTravelWarpBannerState::idle(),
             slice_sort_mode: None,
             settle_frames_remaining: 0,
@@ -1629,6 +2066,33 @@ impl Bl2FastTravelMovieDriver {
         self.slice_sort_mode = Some(next);
         self.last_state_hash = None;
         next
+    }
+
+    /// Replaces the set of locked/undiscovered location IDs that display a dimmed `"LOCKED"`
+    /// badge and cannot be activated by pointer click. Invalidates the diff cache ONLY when the
+    /// set actually changes (zero idle churn; `UNVERIFIED`).
+    pub fn set_locked_location_ids(&mut self, ids: BTreeSet<String>) {
+        if self.locked_location_ids != ids {
+            self.locked_location_ids = ids;
+            self.last_state_hash = None;
+        }
+    }
+
+    /// Currently locked/undiscovered location IDs tracked by this driver (`UNVERIFIED`).
+    pub fn locked_location_ids(&self) -> &BTreeSet<String> {
+        &self.locked_location_ids
+    }
+
+    /// True when `location_id` is currently marked locked/undiscovered on this driver.
+    pub fn is_location_locked(&self, location_id: &str) -> bool {
+        self.locked_location_ids.contains(location_id)
+    }
+
+    /// Resolves the [`FastTravelDestinationStatus`] badge for `loc` under this driver's lock set
+    /// (`UNVERIFIED`).
+    pub fn destination_status_for(&self, loc: &FastTravelLocationEntry) -> FastTravelDestinationStatus {
+        let locked = self.is_location_locked(&loc.id);
+        loc.destination_status(!locked, false)
     }
 
     /// Boots `FastTravelStation.swf` safely within [`FAST_TRAVEL_PREWARM_FRAMES`], jumps to the
@@ -1739,6 +2203,7 @@ impl Bl2FastTravelMovieDriver {
             has_sort_button,
         };
         self.update_3d_tilt(player)?;
+        self.intro_tweens_settled = true;
         self.booted = true;
         self.settle_frames_remaining = FAST_TRAVEL_SETTLE_FRAMES;
         self.last_frames_stepped = player.frames_stepped(self.movie).unwrap_or(0);
@@ -1773,6 +2238,16 @@ impl Bl2FastTravelMovieDriver {
                 FastTravelSliceSortMode::DiscoveredFirst => 14u8,
             };
             state_hash ^= u64::from(tag);
+            state_hash = state_hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        state_hash ^= self.locked_location_ids.len() as u64;
+        state_hash = state_hash.wrapping_mul(0x0000_0100_0000_01b3);
+        for locked_id in &self.locked_location_ids {
+            for &b in locked_id.as_bytes() {
+                state_hash ^= u64::from(b);
+                state_hash = state_hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            state_hash ^= 0xfdu64;
             state_hash = state_hash.wrapping_mul(0x0000_0100_0000_01b3);
         }
         let state_changed = self.last_state_hash != Some(state_hash);
@@ -1920,6 +2395,9 @@ impl Bl2FastTravelMovieDriver {
                 if idx >= state.locations.len() {
                     return None;
                 }
+                if self.is_location_locked(&state.locations[idx].id) {
+                    return None;
+                }
                 state.selected = idx;
                 state.activate_selected()
             }
@@ -1941,19 +2419,27 @@ impl Bl2FastTravelMovieDriver {
         player: &mut RuffleMoviePlayer,
         state: &FastTravelMenuState,
     ) -> Result<(), MovieError> {
-        if self.boot_report.has_teleport {
-            let _ = self.set_bool(player, "teleport._visible", state.open);
-        }
-        if self.clip_exists(player, "ring")? {
-            let _ = self.set_bool(player, "ring._visible", state.open);
+        let reopened = self.last_open != Some(state.open);
+        if reopened {
+            if self.boot_report.has_teleport {
+                let _ = self.set_bool(player, "teleport._visible", state.open);
+            }
+            if self.clip_exists_cached(player, "ring")? {
+                let _ = self.set_bool(player, "ring._visible", state.open);
+            }
+            self.last_open = Some(state.open);
+            if state.open {
+                self.intro_tweens_settled = false;
+            }
         }
         if !state.open {
             return Ok(());
         }
 
-        // Force CLIK intro tweens to end so panels never freeze transparent or off-stage in release.
-        if self.boot_report.has_teleport {
+        // Force CLIK intro tweens to end on boot / reopen so panels never freeze transparent in release.
+        if self.boot_report.has_teleport && !self.intro_tweens_settled {
             self.finish_intro_tweens(player)?;
+            self.intro_tweens_settled = true;
         }
 
         let order = state.display_order_indices();
@@ -2026,6 +2512,8 @@ impl Bl2FastTravelMovieDriver {
             }
             self.last_catalog_hash = Some(catalog_hash);
             self.last_sort_mode = None;
+            self.last_selected_map_outpost = None;
+            self.last_waypoint_map_outpost = None;
         }
 
         // 2. Sync sort mode & `LOCATIONS` header.
@@ -2041,9 +2529,11 @@ impl Bl2FastTravelMovieDriver {
                 ],
             );
             self.last_sort_mode = Some(state.sort_mode);
+            self.last_header_label = None;
         }
         if self.boot_report.has_list_panel
-            && self.clip_exists(player, "teleport.listPanel.header")?
+            && self.last_header_label.as_deref() != Some(header_label.as_str())
+            && self.clip_exists_cached(player, "teleport.listPanel.header")?
         {
             let _ = self.set_html_text(
                 player,
@@ -2053,9 +2543,10 @@ impl Bl2FastTravelMovieDriver {
                     escape_flash_html(&header_label)
                 ),
             );
+            self.last_header_label = Some(header_label);
         }
 
-        // 3. Sync `LocationListPanel` selection, scroll window, and current-location diamond markers.
+        // 3. Sync `LocationListPanel` selection, scroll window, and current-location / locked markers.
         if self.boot_report.has_list_panel {
             self.scroll_top = fast_travel_scroll_top(
                 order.len(),
@@ -2075,39 +2566,43 @@ impl Bl2FastTravelMovieDriver {
                     display_selected as f64,
                 );
             }
-            if self.clip_exists(player, "teleport.listPanel.training")? {
+            if self.clip_exists_cached(player, "teleport.listPanel.training")? {
                 let _ = self.set_bool(player, "teleport.listPanel.training._visible", false);
             }
             let has_up = self.scroll_top > 0;
             let has_down = self.scroll_top.saturating_add(FAST_TRAVEL_VISIBLE_ROWS) < order.len();
-            if self.clip_exists(player, "teleport.listPanel.moreUp")? {
+            if self.clip_exists_cached(player, "teleport.listPanel.moreUp")? {
                 let _ = self.set_bool(player, "teleport.listPanel.moreUp._visible", has_up);
             }
-            if self.clip_exists(player, "teleport.listPanel.moreDown")? {
+            if self.clip_exists_cached(player, "teleport.listPanel.moreDown")? {
                 let _ = self.set_bool(player, "teleport.listPanel.moreDown._visible", has_down);
             }
 
-            // Directly reinforce `sel1..sel13` current-location & waypoint icons for both real
-            // Scaleform clips and synthetic mocks.
+            // Directly reinforce `sel1..sel13` current-location, waypoint, and locked alpha states
+            // for both real Scaleform clips and synthetic mocks.
             for slot in 0..FAST_TRAVEL_VISIBLE_ROWS {
                 let sel_clip = format!("teleport.listPanel.sel{}", slot + 1);
-                if !self.clip_exists(player, &sel_clip)? {
+                if !self.clip_exists_cached(player, &sel_clip)? {
                     continue;
                 }
                 let disp_idx = self.scroll_top + slot;
                 if let Some(&loc_idx) = order.get(disp_idx)
                     && let Some(loc) = state.locations.get(loc_idx)
                 {
+                    let status = self.destination_status_for(loc);
                     let _ = self.set_bool(player, &format!("{sel_clip}._visible"), true);
+                    let _ = self.set_number(player, &format!("{sel_clip}._alpha"), status.row_alpha());
                     let _ = self.invoke_raw(
                         player,
                         &format!("{sel_clip}.markAsCurrentLocation"),
-                        &[AsValue::Bool(loc.is_current)],
+                        &[AsValue::Bool(status == FastTravelDestinationStatus::CurrentLocation)],
                     );
                     let _ = self.invoke_raw(
                         player,
                         &format!("{sel_clip}.markAsCurrentWaypoint"),
-                        &[AsValue::Bool(loc.is_waypoint)],
+                        &[AsValue::Bool(
+                            status != FastTravelDestinationStatus::Locked && loc.is_waypoint,
+                        )],
                     );
                 } else {
                     let _ = self.set_bool(player, &format!("{sel_clip}._visible"), false);
@@ -2132,7 +2627,7 @@ impl Bl2FastTravelMovieDriver {
             let has_missions = !missions.is_empty();
             let _ = self.set_bool(player, "teleport.locationMissions._visible", has_missions);
             if has_missions {
-                if self.clip_exists(player, "teleport.locationMissions.headerText")?
+                if self.clip_exists_cached(player, "teleport.locationMissions.headerText")?
                     && self.needs_placeholder_fallback(
                         player,
                         "teleport.locationMissions.headerText.text",
@@ -2148,7 +2643,7 @@ impl Bl2FastTravelMovieDriver {
                     let line_clip = format!("teleport.locationMissions.line{}", slot + 1);
                     let icon_clip = format!("teleport.locationMissions.missionIcon{}", slot + 1);
                     if let Some(m) = missions.get(slot) {
-                        if self.clip_exists(player, &line_clip)? {
+                        if self.clip_exists_cached(player, &line_clip)? {
                             let _ = self.set_bool(player, &format!("{line_clip}._visible"), true);
                             let _ = self.set_string(player, &format!("{line_clip}.text"), &m.title);
                             let _ = self.set_number(
@@ -2157,7 +2652,7 @@ impl Bl2FastTravelMovieDriver {
                                 f64::from(m.icon.text_color()),
                             );
                         }
-                        if self.clip_exists(player, &icon_clip)? {
+                        if self.clip_exists_cached(player, &icon_clip)? {
                             let _ = self.set_bool(player, &format!("{icon_clip}._visible"), true);
                             let _ = self.invoke_raw(
                                 player,
@@ -2166,11 +2661,11 @@ impl Bl2FastTravelMovieDriver {
                             );
                         }
                     } else {
-                        if self.clip_exists(player, &line_clip)? {
+                        if self.clip_exists_cached(player, &line_clip)? {
                             let _ = self.set_bool(player, &format!("{line_clip}._visible"), false);
                             let _ = self.set_string(player, &format!("{line_clip}.text"), "");
                         }
-                        if self.clip_exists(player, &icon_clip)? {
+                        if self.clip_exists_cached(player, &icon_clip)? {
                             let _ = self.invoke_raw(
                                 player,
                                 &format!("{icon_clip}.gotoAndStop"),
@@ -2194,54 +2689,67 @@ impl Bl2FastTravelMovieDriver {
                     continue;
                 }
                 let pin_path = format!("teleport.maps.{}", loc.outpost_name);
-                if self.clip_exists(player, &pin_path)? {
-                    let is_sel = loc_idx == selected_idx;
-                    let _ = self.set_bool(player, &format!("{pin_path}.disabled"), false);
+                if self.clip_exists_cached(player, &pin_path)? {
+                    let status = self.destination_status_for(loc);
+                    let is_locked = status == FastTravelDestinationStatus::Locked;
+                    let is_sel = loc_idx == selected_idx && !is_locked;
+                    let _ = self.set_bool(player, &format!("{pin_path}.disabled"), is_locked);
                     let _ = self.set_bool(player, &format!("{pin_path}.selected"), is_sel);
                     let _ = self.invoke_raw(
                         player,
                         &format!("{pin_path}.markAsCurrentLocation"),
-                        &[AsValue::Bool(loc.is_current)],
+                        &[AsValue::Bool(status == FastTravelDestinationStatus::CurrentLocation)],
                     );
                     let _ = self.invoke_raw(
                         player,
                         &format!("{pin_path}.markAsCurrentWaypoint"),
-                        &[AsValue::Bool(loc.is_waypoint)],
+                        &[AsValue::Bool(!is_locked && loc.is_waypoint)],
                     );
                 }
             }
             if let Some(sel_loc) = state.locations.get(selected_idx)
                 && !sel_loc.outpost_name.is_empty()
+                && self.last_selected_map_outpost.as_deref() != Some(sel_loc.outpost_name.as_str())
             {
                 let _ = self.invoke_raw(
                     player,
                     "teleport.maps.setSelectedMapLocation",
                     &[AsValue::String(sel_loc.outpost_name.clone())],
                 );
+                self.last_selected_map_outpost = Some(sel_loc.outpost_name.clone());
             }
             if let Some(wp_loc) = state.locations.iter().find(|l| l.is_waypoint)
                 && !wp_loc.outpost_name.is_empty()
+                && self.last_waypoint_map_outpost.as_deref() != Some(wp_loc.outpost_name.as_str())
             {
                 let _ = self.invoke_raw(
                     player,
                     "teleport.maps.setCurrentWaypointLocation",
                     &[AsValue::String(wp_loc.outpost_name.clone())],
                 );
+                self.last_waypoint_map_outpost = Some(wp_loc.outpost_name.clone());
             }
         }
 
         // 6. Universal `#A4E8F3` `SIZE="15"` footer tooltip bar (`teleport.tooltips.tooltips`),
-        // prioritizing any active warp-countdown / cancel banner.
+        // prioritizing any active warp-countdown / cancel banner, then status_note, then
+        // CurrentLocation / Locked / tracked-mission badge context.
         if self.boot_report.has_tooltips {
             let banner_text = self.warp_banner.banner_text();
             let effective_note = banner_text
                 .as_deref()
                 .or(state.status_note.as_deref());
-            let tip_html = format_fast_travel_tooltip_html(effective_note);
-            if self.clip_exists(player, "teleport.tooltips.tooltips")? {
-                let _ = self.set_html_text(player, "teleport.tooltips.tooltips", &tip_html);
-            } else {
-                let _ = self.set_html_text(player, "teleport.tooltips", &tip_html);
+            let selected_loc = state.locations.get(selected_idx);
+            let selected_status = selected_loc.map(|l| self.destination_status_for(l));
+            let tip_html =
+                format_fast_travel_status_tooltip_html(selected_loc, selected_status, effective_note);
+            if self.last_tooltip_html.as_deref() != Some(tip_html.as_str()) {
+                if self.clip_exists_cached(player, "teleport.tooltips.tooltips")? {
+                    let _ = self.set_html_text(player, "teleport.tooltips.tooltips", &tip_html);
+                } else {
+                    let _ = self.set_html_text(player, "teleport.tooltips", &tip_html);
+                }
+                self.last_tooltip_html = Some(tip_html);
             }
         }
 
@@ -2432,6 +2940,19 @@ impl Bl2FastTravelMovieDriver {
             AsValue::String(s) => s.trim().is_empty() || s.contains("$<"),
             _ => true,
         })
+    }
+
+    fn clip_exists_cached(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        path: &str,
+    ) -> Result<bool, MovieError> {
+        if let Some(&exists) = self.clip_presence_cache.get(path) {
+            return Ok(exists);
+        }
+        let exists = self.clip_exists(player, path)?;
+        self.clip_presence_cache.insert(path.to_string(), exists);
+        Ok(exists)
     }
 
     fn clip_exists(
@@ -3509,5 +4030,233 @@ mod tests {
             other => panic!("expected cancelled tooltip html string, got {other:?}"),
         };
         assert!(cancelled_tip.contains("CANCELLED"));
+    }
+
+    #[test]
+    fn fast_travel_destination_status_badges_guards_mission_indicators_chapter_grouping_and_zero_churn() {
+        // 1. Build synthetic station list covering CurrentLocation, Discovered (with tracked mission),
+        //    Locked (undiscovered), and SendOnly stations across multiple chapters.
+        let mut stations = build_vertical_slice_stations(
+            "Sanctuary_P",
+            &["Glacial_P", "SouthernShelf_P", "Sanctuary_P"],
+            &[],
+        );
+        // stations[0]=Glacial_P (Discovered), [1]=SouthernShelf_P (Discovered),
+        // [2]=Ice_P (Locked/undiscovered), [3]=Sanctuary_P (CurrentLocation).
+        stations[1].entry.is_waypoint = true;
+        stations[1].entry.missions = vec![
+            FastTravelMissionEntry {
+                title: "Synth Side Job".to_string(),
+                icon: FastTravelMissionIcon::New,
+            },
+            FastTravelMissionEntry {
+                title: "Synth Main Objective".to_string(),
+                icon: FastTravelMissionIcon::InProgressPlot,
+            },
+        ];
+        stations[0].entry.missions = vec![FastTravelMissionEntry {
+            title: "Synth Ready Report".to_string(),
+            icon: FastTravelMissionIcon::TurnIn,
+        }];
+        let mut send_only_station = FastTravelStationMeta::new(FastTravelLocationEntry {
+            id: "SynthOneWay".to_string(),
+            display_name: "One-Way Outpost".to_string(),
+            outpost_name: "Dam_P".to_string(),
+            category: "Industrial".to_string(),
+            is_current: false,
+            is_waypoint: false,
+            missions: Vec::new(),
+        })
+        .with_discovered(true)
+        .with_send_only(true);
+        send_only_station.discovery_order = 9;
+        stations.push(send_only_station);
+
+        // Status badges & selection guards.
+        assert_eq!(stations[0].destination_status(), FastTravelDestinationStatus::Discovered);
+        assert!(stations[0].destination_status().is_travel_selectable());
+        assert_eq!(stations[1].destination_status(), FastTravelDestinationStatus::Discovered);
+        assert_eq!(stations[2].destination_status(), FastTravelDestinationStatus::Locked);
+        assert!(stations[2].destination_status().is_disabled());
+        assert_eq!(stations[2].destination_status().badge_tag(), "LOCKED");
+        assert_eq!(stations[3].destination_status(), FastTravelDestinationStatus::CurrentLocation);
+        assert!(stations[3].destination_status().is_disabled());
+        assert_eq!(stations[3].destination_status().badge_tag(), "CURRENT LOCATION");
+        assert_eq!(stations[4].destination_status(), FastTravelDestinationStatus::Locked);
+
+        assert_eq!(
+            activate_station_guarded(&stations, 3),
+            Err(FastTravelTravelRefusal::CurrentLocation)
+        );
+        assert_eq!(
+            activate_station_guarded(&stations, 2),
+            Err(FastTravelTravelRefusal::Locked)
+        );
+        assert_eq!(
+            activate_station_guarded(&stations, 4),
+            Err(FastTravelTravelRefusal::SendOnly)
+        );
+        assert!(matches!(
+            activate_station_guarded(&stations, 1),
+            Ok(FastTravelAction::Travel { location_index: 1, .. })
+        ));
+
+        // Keyboard navigation skipping locked entries visits only [0, 1, 3].
+        assert_eq!(move_selection_skipping_locked(&stations, 1, 1), Some(3));
+        assert_eq!(move_selection_skipping_locked(&stations, 3, 1), Some(0));
+        assert_eq!(move_selection_skipping_locked(&stations, 0, -1), Some(3));
+
+        // 2. Active-mission objective indicator badges & row label formatting.
+        let tracked_badge = resolve_destination_mission_badge(&stations[1].entry)
+            .expect("tracked destination must produce mission badge");
+        assert!(tracked_badge.is_tracked_waypoint);
+        assert_eq!(tracked_badge.icon, FastTravelMissionIcon::InProgressPlot);
+        assert_eq!(tracked_badge.indicator_tag, "[TRACKED]");
+        assert_eq!(tracked_badge.mission_count, 2);
+
+        let turnin_badge = resolve_destination_mission_badge(&stations[0].entry)
+            .expect("turn-in destination must produce mission badge");
+        assert!(!turnin_badge.is_tracked_waypoint);
+        assert_eq!(turnin_badge.icon, FastTravelMissionIcon::TurnIn);
+        assert_eq!(turnin_badge.indicator_tag, "[TURN IN]");
+
+        let label_current = format_fast_travel_location_badge_label(
+            &stations[3].entry,
+            FastTravelDestinationStatus::CurrentLocation,
+        );
+        assert!(label_current.contains("[CURRENT LOCATION]"));
+        let label_locked = format_fast_travel_location_badge_label(
+            &stations[2].entry,
+            FastTravelDestinationStatus::Locked,
+        );
+        assert!(label_locked.contains("[LOCKED]"));
+        let label_tracked = format_fast_travel_location_badge_label(
+            &stations[1].entry,
+            FastTravelDestinationStatus::Discovered,
+        );
+        assert!(label_tracked.contains("[TRACKED]"));
+        assert!(!label_tracked.contains("[LOCKED]"));
+
+        // 3. Deterministic chapter grouping across Prologue, Sanctuary/ThreeHorns, and MidPandora.
+        let chapter_groups = group_stations_by_chapter(&stations, true);
+        assert_eq!(chapter_groups.len(), 3);
+        assert_eq!(chapter_groups[0].chapter, FastTravelChapter::PrologueFrozenFrontier);
+        assert_eq!(chapter_groups[0].location_indices, vec![0, 1]);
+        assert_eq!(chapter_groups[1].chapter, FastTravelChapter::SanctuaryAndThreeHorns);
+        assert_eq!(chapter_groups[1].location_indices, vec![2, 3]);
+        assert_eq!(chapter_groups[2].chapter, FastTravelChapter::MidPandoraCampaign);
+        assert_eq!(chapter_groups[2].location_indices, vec![4]);
+
+        let unlocked_chapters = group_stations_by_chapter(&stations, false);
+        assert_eq!(unlocked_chapters.len(), 2);
+        assert_eq!(unlocked_chapters[1].location_indices, vec![3]);
+
+        // 4. Headless Ruffle driver enforces locked badges, refuses click on locked rows, surfaces
+        //    CURRENT LOCATION / LOCKED / TRACKED tooltips, and achieves strictly 0 idle AVM1 churn.
+        let swf = build_synthetic_fast_travel_swf(true);
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new(
+                "UI_FastTravelStation/LockedBadges.swf",
+                swf,
+            ))
+            .expect("load synthetic fast travel swf");
+        let mut driver = Bl2FastTravelMovieDriver::new(handle);
+
+        let mut state = sample_menu_state();
+        // Lock `loc_beta` (index 1, outpost "SynthBeta").
+        let mut locked = BTreeSet::new();
+        locked.insert("loc_beta".to_string());
+        driver.set_locked_location_ids(locked);
+        assert!(driver.is_location_locked("loc_beta"));
+        assert_eq!(
+            driver.destination_status_for(&state.locations[1]),
+            FastTravelDestinationStatus::Locked
+        );
+        assert_eq!(
+            driver.destination_status_for(&state.locations[2]),
+            FastTravelDestinationStatus::CurrentLocation
+        );
+
+        assert!(driver.sync_state(&mut player, &state).unwrap());
+        // Row 2 (`sel2`, loc_beta) is dimmed to locked alpha and its map pin is disabled!
+        assert_eq!(
+            player
+                .get_variable(handle, "teleport.listPanel.sel2._alpha")
+                .unwrap(),
+            AsValue::Number(FAST_TRAVEL_LOCKED_ROW_ALPHA)
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "teleport.maps.SynthBeta.disabled")
+                .unwrap(),
+            AsValue::Bool(true)
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "teleport.maps.SynthAlpha.disabled")
+                .unwrap(),
+            AsValue::Bool(false)
+        );
+        // Tracked waypoint (selected index 0 = loc_alpha) surfaces [TRACKED] in tooltips!
+        match player
+            .get_variable(handle, "teleport.tooltips.tooltips.htmlText")
+            .unwrap()
+        {
+            AsValue::String(s) => assert!(s.contains("[TRACKED]"), "expected [TRACKED] in tooltip: {s}"),
+            other => panic!("expected tooltip html string, got {other:?}"),
+        }
+
+        // Clicking locked row 1 (`loc_beta`) is refused cleanly (`None`).
+        let row1_x = (0.5 * (FALLBACK_LIST_X0 + FALLBACK_LIST_X1)) / (FAST_TRAVEL_STAGE_WIDTH as f32);
+        let row1_y = (FALLBACK_LIST_Y0 + FALLBACK_LIST_ROW_PITCH + 0.5 * FALLBACK_LIST_ROW_HEIGHT)
+            / (FAST_TRAVEL_STAGE_HEIGHT as f32);
+        assert_eq!(
+            driver.pointer_click(row1_x, row1_y, &mut state),
+            None,
+            "clicking a locked Fast Travel station must be refused"
+        );
+
+        // Selecting CurrentLocation (index 2) surfaces CURRENT LOCATION tooltip.
+        state.selected = 2;
+        assert!(driver.sync_state(&mut player, &state).unwrap());
+        match player
+            .get_variable(handle, "teleport.tooltips.tooltips.htmlText")
+            .unwrap()
+        {
+            AsValue::String(s) => {
+                assert!(s.contains("CURRENT LOCATION"), "expected CURRENT LOCATION tooltip: {s}")
+            }
+            other => panic!("expected tooltip html string, got {other:?}"),
+        }
+
+        // Step settle frames and confirm strictly 0 AVM1 calls on idle unchanged ticks!
+        for _ in 0..usize::from(FAST_TRAVEL_SETTLE_FRAMES) + 2 {
+            let _ = player.advance(handle, 1.0 / 24.0).unwrap();
+            let _ = driver.sync_state(&mut player, &state).unwrap();
+        }
+        assert!(!driver.needs_settle_frames());
+        let settled_calls = driver.avm_calls_total();
+        for _ in 0..8 {
+            let _ = player.advance(handle, 1.0 / 24.0).unwrap();
+            assert!(!driver.sync_state(&mut player, &state).unwrap());
+        }
+        assert_eq!(
+            driver.avm_calls_total(),
+            settled_calls,
+            "settled Fast Travel driver must issue 0 AVM1 calls on unchanged frames"
+        );
+
+        // Menu state built with locked helper retains locked IDs and chapter groups deterministically.
+        let (menu_with_locked, locked_set) = fast_travel_menu_state_from_stations_with_locked(
+            &stations,
+            FastTravelSliceSortMode::StoryOrder,
+            true,
+            None,
+        );
+        assert_eq!(menu_with_locked.locations.len(), 5);
+        assert!(locked_set.contains("ThreeHornsDivide"));
+        assert!(locked_set.contains("SynthOneWay"));
+        assert_eq!(menu_with_locked.group_indices_by_chapter().len(), 3);
     }
 }

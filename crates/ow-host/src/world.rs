@@ -60,6 +60,8 @@
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -75,7 +77,12 @@ use ow_defs::identity::IdentityPolicy;
 use ow_object::heap::{ObjectSpace, Origin};
 use ow_object::ids::{ObjRef, PropAddr};
 use ow_object::layout::PropKind;
+use ow_object::prefix::PropertyPrefix;
 use ow_object::value::Value;
+use ow_package::PackageId;
+use ow_package::package::Package;
+use ow_package::props::{self, ArrayScope, ArrayTyper, ElementType, NoArrayTypes, PropValue};
+use ow_package::store::PackageStore;
 use ow_vm::api::{NativePack, Vm};
 use ow_vm::error::VmError;
 use ow_world::actors::ROLE_SIMULATED_PROXY;
@@ -84,8 +91,550 @@ use ow_world::world::mapload::game_info::{GameInfoOptions, installed_default_gam
 use ow_world::world::mapload::player::{
     NetIdAnswer, PlayActor, PlayActorInput, PlayActorOutcome, make_local_player, spawn_play_actor,
 };
-use ow_world::world::mapload::{MapReport, load_map};
+use ow_world::world::mapload::{LEVEL_PATH, MapReport, load_map, read_level_list};
 use ow_world::world::{BalanceState, World, WorldError};
+
+/// Minimum independent sublevels before spawning scoped worker threads for parallel sublevel prewarming or
+/// read-only sublevel extraction (keeps single-level maps zero-overhead sequential; host heuristic, UNVERIFIED).
+pub const SUBLEVEL_PARALLEL_THRESHOLD: usize = 2;
+
+/// Upper bound on scoped worker threads for parallel sublevel I/O and export extraction
+/// (`min(work.len(), available_parallelism.min(MAX_SUBLEVEL_WORKERS))`; host heuristic, UNVERIFIED).
+pub const MAX_SUBLEVEL_WORKERS: usize = 8;
+
+/// Bounded worker count for `work_len` independent sublevel tasks.
+fn sublevel_worker_count(work_len: usize, threshold: usize) -> usize {
+    if work_len < threshold || work_len <= 1 {
+        return 1;
+    }
+    let cpus = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1);
+    cpus.clamp(1, MAX_SUBLEVEL_WORKERS).min(work_len)
+}
+
+/// Maps `f` over `items` sequentially below `threshold`, or across bounded `std::thread::scope` workers with
+/// dynamic work-stealing above it, returning results in exact input order.
+fn parallel_map_sublevels<T, R, F>(items: &[T], threshold: usize, f: F) -> Vec<R>
+where
+    T: Sync,
+    R: Send,
+    F: Fn(&T) -> R + Sync,
+{
+    let workers = sublevel_worker_count(items.len(), threshold);
+    if workers <= 1 {
+        return items.iter().map(f).collect();
+    }
+    let next = AtomicUsize::new(0);
+    let f_ref = &f;
+    let next_ref = &next;
+    let per_worker: Vec<Vec<(usize, R)>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(move || {
+                    let mut local = Vec::new();
+                    loop {
+                        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if idx >= items.len() {
+                            break;
+                        }
+                        local.push((idx, f_ref(&items[idx])));
+                    }
+                    local
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+            .collect()
+    });
+    let mut slots: Vec<Option<R>> = (0..items.len()).map(|_| None).collect();
+    for batch in per_worker {
+        for (idx, value) in batch {
+            slots[idx] = Some(value);
+        }
+    }
+    slots
+        .into_iter()
+        .map(|slot| slot.expect("every parallel sublevel work item was processed"))
+        .collect()
+}
+
+/// Canonical ASCII-lowercase package stem (stripping an optional `.upk`, `.umap`, or `.u` extension).
+fn canonical_package_stem(name: &str) -> String {
+    let trimmed = name.trim();
+    let stem = trimmed
+        .rsplit_once('.')
+        .and_then(|(base, ext)| {
+            if ext.eq_ignore_ascii_case("upk")
+                || ext.eq_ignore_ascii_case("umap")
+                || ext.eq_ignore_ascii_case("u")
+            {
+                Some(base)
+            } else {
+                None
+            }
+        })
+        .unwrap_or(trimmed);
+    stem.to_ascii_lowercase()
+}
+
+/// Shareable (`Send + Sync`) snapshot of already-opened persistent + streaming sublevel `Arc<Package>` handles from a
+/// loaded [`World`], allowing downstream readers (`SceneLighting`, `SceneLights`, `DrawPlan`, `CollisionWorld`,
+/// `Doors`, `Loot`, `StoryCast`) to reuse decoded sublevel packages without reopening `.upk` files on disk.
+#[non_exhaustive]
+#[derive(Debug, Clone, Default)]
+pub struct LoadedLevelPackages {
+    /// Deterministic level names in load order (persistent level first, then streaming sublevels).
+    levels: Vec<String>,
+    /// Canonical lowercase level stem -> shared `Arc<Package>`.
+    by_name: ow_core::DetMap<String, Arc<Package>>,
+    /// Sorted `PackageId` -> shared `Arc<Package>`.
+    by_id: ow_core::DetMap<PackageId, Arc<Package>>,
+}
+
+impl LoadedLevelPackages {
+    /// Captures all already-loaded level packages named by `summary.levels` from `world` without disk I/O or panics.
+    pub fn from_world(world: &World, summary: &LoadSummary) -> Self {
+        let names: Vec<&str> = summary.levels.iter().map(|(name, ..)| name.as_str()).collect();
+        Self::from_store(world.vm.defs.packages(), &names)
+    }
+
+    /// Captures already-loaded packages matching `level_names` (in order) from `store`, without loading from disk.
+    ///
+    /// Panic-free on synthetic packages and partial sublevels: missing, invalid, or unloaded names are skipped cleanly.
+    pub fn from_store(store: &PackageStore, level_names: &[&str]) -> Self {
+        let mut out = LoadedLevelPackages::default();
+        let mut by_folded_stem: ow_core::DetMap<String, PackageId> = ow_core::DetMap::new();
+        for raw_id in 0..store.loaded_count() {
+            let Ok(id) = PackageId::try_from(raw_id) else {
+                break;
+            };
+            let stem = canonical_package_stem(&store.get(id).name);
+            by_folded_stem.entry(stem).or_insert(id);
+        }
+        let mut seen_levels: ow_core::DetSet<String> = ow_core::DetSet::new();
+        for &raw_name in level_names {
+            let stem = canonical_package_stem(raw_name);
+            if stem.is_empty() || !seen_levels.insert(stem.clone()) {
+                continue;
+            }
+            let found_id = PackageName::parse(raw_name)
+                .ok()
+                .and_then(|parsed| store.loaded_named(&parsed).ok().flatten())
+                .or_else(|| by_folded_stem.get(&stem).copied());
+            if let Some(id) = found_id {
+                let pkg = store.shared(id);
+                out.levels.push(raw_name.to_string());
+                out.by_name.insert(stem, Arc::clone(&pkg));
+                out.by_id.insert(id, pkg);
+            }
+        }
+        out
+    }
+
+    /// All already-opened level/sublevel packages keyed by canonical lowercase stem (`BTreeMap` order).
+    pub fn open_packages(&self) -> &ow_core::DetMap<String, Arc<Package>> {
+        &self.by_name
+    }
+
+    /// Returns a shared `Arc<Package>` for sublevel `name` (ASCII case-insensitive; optional `.upk`/`.umap` suffix
+    /// ignored), or `None` if that sublevel is not loaded.
+    pub fn sublevel_package(&self, name: &str) -> Option<Arc<Package>> {
+        let key = canonical_package_stem(name);
+        self.by_name.get(&key).map(Arc::clone)
+    }
+
+    /// Deterministic level names in load order (persistent map first, then streaming sublevels).
+    pub fn level_names(&self) -> &[String] {
+        &self.levels
+    }
+
+    /// Already-opened level packages keyed by sorted `PackageId`.
+    pub fn packages_by_id(&self) -> &ow_core::DetMap<PackageId, Arc<Package>> {
+        &self.by_id
+    }
+
+    /// Consumes `self` and returns the canonical `BTreeMap` of already-opened level/sublevel `Arc<Package>` handles.
+    pub fn into_loaded_packages(self) -> ow_core::DetMap<String, Arc<Package>> {
+        self.by_name
+    }
+
+    /// Adopts every already-opened package with a non-empty source path into `store` in deterministic level load
+    /// order so downstream readers share the decoded `Arc<Package>` buffers without reopening files. Returns how many
+    /// packages were adopted cleanly.
+    pub fn adopt_into(&self, store: &mut PackageStore) -> usize {
+        let mut adopted = 0;
+        for name in &self.levels {
+            let key = canonical_package_stem(name);
+            if let Some(pkg) = self.by_name.get(&key)
+                && !pkg.source.as_os_str().is_empty()
+                && store.adopt(Arc::clone(pkg)).is_ok()
+            {
+                adopted += 1;
+            }
+        }
+        adopted
+    }
+
+    pub fn len(&self) -> usize {
+        self.by_name.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.by_name.is_empty()
+    }
+}
+
+/// Extension helpers on `ow_world::world::World` for reusing already-opened map and streaming sublevel `Package`
+/// handles without reopening `.upk` files on disk.
+pub trait WorldPackageAccess {
+    /// Returns every already-loaded package in the world's store keyed by canonical lowercase stem (`BTreeMap` order).
+    fn open_packages(&self) -> ow_core::DetMap<String, Arc<Package>>;
+
+    /// Returns a shared `Arc<Package>` for an already-loaded level/sublevel `name` (ASCII case-insensitive), without
+    /// touching disk.
+    fn sublevel_package(&self, name: &str) -> Option<Arc<Package>>;
+
+    /// Captures the persistent and streaming sublevel packages named by `summary` as a `Send + Sync`
+    /// [`LoadedLevelPackages`] handle for downstream readers.
+    fn loaded_level_packages(&self, summary: &LoadSummary) -> LoadedLevelPackages;
+
+    /// Returns a `PackageStore::preview_clone()` sharing all loaded `Arc<Package>` buffers, directory scan, and
+    /// global fallback caches with zero disk I/O.
+    fn shared_package_store(&self) -> PackageStore;
+
+    /// Consumes `self` and returns all loaded packages keyed by canonical lowercase stem (`BTreeMap` order).
+    fn into_loaded_packages(self) -> ow_core::DetMap<String, Arc<Package>>;
+}
+
+impl WorldPackageAccess for World {
+    fn open_packages(&self) -> ow_core::DetMap<String, Arc<Package>> {
+        let store = self.vm.defs.packages();
+        let mut out = ow_core::DetMap::new();
+        for raw_id in 0..store.loaded_count() {
+            let Ok(id) = PackageId::try_from(raw_id) else {
+                break;
+            };
+            let pkg = store.shared(id);
+            let stem = canonical_package_stem(&pkg.name);
+            out.entry(stem).or_insert(pkg);
+        }
+        out
+    }
+
+    fn sublevel_package(&self, name: &str) -> Option<Arc<Package>> {
+        let store = self.vm.defs.packages();
+        if let Ok(parsed) = PackageName::parse(name)
+            && let Ok(Some(id)) = store.loaded_named(&parsed)
+        {
+            return Some(store.shared(id));
+        }
+        let target = canonical_package_stem(name);
+        if target.is_empty() {
+            return None;
+        }
+        for raw_id in 0..store.loaded_count() {
+            let Ok(id) = PackageId::try_from(raw_id) else {
+                break;
+            };
+            let pkg = store.get(id);
+            if canonical_package_stem(&pkg.name) == target {
+                return Some(store.shared(id));
+            }
+        }
+        None
+    }
+
+    fn loaded_level_packages(&self, summary: &LoadSummary) -> LoadedLevelPackages {
+        LoadedLevelPackages::from_world(self, summary)
+    }
+
+    fn shared_package_store(&self) -> PackageStore {
+        self.vm.defs.packages().preview_clone()
+    }
+
+    fn into_loaded_packages(self) -> ow_core::DetMap<String, Arc<Package>> {
+        self.open_packages()
+    }
+}
+
+/// Zero-allocation [`ArrayTyper`] that decodes top-level `WorldInfo.StreamingLevels` (`array<Object>`).
+struct StreamingLevelsTyper;
+
+impl ArrayTyper for StreamingLevelsTyper {
+    fn element(&self, scope: &ArrayScope<'_>, property: &str) -> Option<ElementType> {
+        if scope.path.is_empty() && property == "StreamingLevels" {
+            Some(ElementType::Object)
+        } else {
+            None
+        }
+    }
+}
+
+/// Discovers streaming sublevel package names listed on `TheWorld.PersistentLevel`'s `WorldInfo.StreamingLevels`
+/// in exact `StreamingLevels` order (deduplicated by folded name). Pure read-only and 100% panic-free on partial
+/// or synthetic packages.
+pub fn discover_streaming_sublevels(pkg: &Package) -> Vec<String> {
+    let Some(level_export) = pkg.find_export(LEVEL_PATH).ok().flatten() else {
+        return Vec::new();
+    };
+    let Ok(list) = read_level_list(pkg, level_export) else {
+        return Vec::new();
+    };
+    let Some(&wi_export) = list.actors.first().filter(|&&r| r > 0) else {
+        return Vec::new();
+    };
+    let Ok(tagged) = props::read_tagged(
+        pkg,
+        wi_export,
+        PropertyPrefix::PlacedActor.bytes(),
+        &StreamingLevelsTyper,
+    ) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut seen: ow_core::DetSet<String> = ow_core::DetSet::new();
+    for entry in &tagged.entries {
+        if entry.name != "StreamingLevels" {
+            continue;
+        }
+        let PropValue::Array(items) = &entry.value else {
+            continue;
+        };
+        for item in items {
+            let PropValue::Object(r) = *item else {
+                continue;
+            };
+            if r <= 0 {
+                continue;
+            }
+            let Ok(ls_tagged) =
+                props::read_tagged(pkg, r, PropertyPrefix::Ordinary.bytes(), &NoArrayTypes)
+            else {
+                continue;
+            };
+            for field in &ls_tagged.entries {
+                if field.name == "PackageName"
+                    && let PropValue::Name(name) = &field.value
+                    && name != "None"
+                {
+                    let key = canonical_package_stem(name);
+                    if !key.is_empty() && seen.insert(key) {
+                        out.push(name.clone());
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Pre-reads and LZO-decompresses any unloaded streaming sublevel `.upk` files named by `map`'s persistent
+/// `WorldInfo.StreamingLevels` concurrently via `std::thread::scope`, returning strong `Arc<Package>` handles in
+/// deterministic `StreamingLevels` order so the process-wide `Package::load` weak cache serves them to `load_map`
+/// with zero redundant disk reads and zero `PackageId` ordering changes.
+///
+/// Completely panic-free: missing, ambiguous, or unreadable packages are quietly skipped so `load_map` reports the
+/// authoritative error or `missing_levels` entry.
+pub fn prewarm_streaming_sublevels(store: &PackageStore, map: &PackageName) -> Vec<Arc<Package>> {
+    prewarm_streaming_sublevels_with_threshold(store, map, SUBLEVEL_PARALLEL_THRESHOLD)
+}
+
+pub(crate) fn prewarm_streaming_sublevels_with_threshold(
+    store: &PackageStore,
+    map: &PackageName,
+    threshold: usize,
+) -> Vec<Arc<Package>> {
+    let mut pinned: Vec<Arc<Package>> = Vec::new();
+    let persistent = match store.loaded_named(map) {
+        Ok(Some(id)) => store.shared(id),
+        Ok(None) => {
+            let paths = store.paths_named(map.as_str());
+            if paths.len() != 1 {
+                return pinned;
+            }
+            let Ok(pkg) = Package::load(&paths[0]) else {
+                return pinned;
+            };
+            pinned.push(Arc::clone(&pkg));
+            pkg
+        }
+        Err(_) => return pinned,
+    };
+
+    let sublevels = discover_streaming_sublevels(&persistent);
+    if sublevels.is_empty() {
+        return pinned;
+    }
+
+    let mut to_load: Vec<PathBuf> = Vec::new();
+    let mut queued_paths: ow_core::DetSet<PathBuf> = ow_core::DetSet::new();
+    for sub in &sublevels {
+        let Ok(parsed) = PackageName::parse(sub) else {
+            continue;
+        };
+        if !matches!(store.loaded_named(&parsed), Ok(None)) {
+            continue;
+        }
+        let paths = store.paths_named(parsed.as_str());
+        if paths.len() != 1 {
+            continue;
+        }
+        if queued_paths.insert(paths[0].clone()) {
+            to_load.push(paths[0].clone());
+        }
+    }
+
+    if to_load.is_empty() {
+        return pinned;
+    }
+
+    // Schedule largest sublevel files first (LPT, tie-broken by original StreamingLevels index) while reassembling
+    // strong Arc handles in exact StreamingLevels order.
+    let mut order: Vec<usize> = (0..to_load.len()).collect();
+    if sublevel_worker_count(to_load.len(), threshold) > 1 {
+        let sizes: Vec<u64> = to_load
+            .iter()
+            .map(|p| std::fs::metadata(p).map_or(0, |m| m.len()))
+            .collect();
+        order.sort_by(|&a, &b| sizes[b].cmp(&sizes[a]).then_with(|| a.cmp(&b)));
+    }
+
+    let loaded = parallel_map_sublevels(&order, threshold, |&orig_idx| {
+        (orig_idx, Package::load(&to_load[orig_idx]).ok())
+    });
+
+    let mut slots: Vec<Option<Arc<Package>>> = (0..to_load.len()).map(|_| None).collect();
+    for (orig_idx, maybe_pkg) in loaded {
+        slots[orig_idx] = maybe_pkg;
+    }
+    for pkg in slots.into_iter().flatten() {
+        pinned.push(pkg);
+    }
+    pinned
+}
+
+/// One placed actor entry extracted read-only from a sublevel's `TheWorld.PersistentLevel` actor list.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SublevelActorEntry {
+    /// 1-based export index in the sublevel package.
+    pub export: i32,
+    /// Full object path (`<package>.<path>`).
+    pub path: String,
+    /// Export class path (`Package.Class` or `"Class"`).
+    pub class: String,
+    /// Optional export archetype path.
+    pub archetype: Option<String>,
+}
+
+/// Pure read-only actor list extracted from one sublevel package.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SublevelActorList {
+    /// Level package name as listed in [`LoadedLevelPackages::level_names`].
+    pub level: String,
+    /// Total entries in `TheWorld.PersistentLevel`'s actor list (nulls and item 0 included).
+    pub listed: usize,
+    /// Non-null actor entries in exact level list order (item 0 `WorldInfo` first).
+    pub actors: Vec<SublevelActorEntry>,
+    /// Present when the sublevel has no valid `TheWorld.PersistentLevel` list (never panics).
+    pub error: Option<String>,
+}
+
+/// Extracts actor metadata for every sublevel in `packages` concurrently via `std::thread::scope` (gated by
+/// [`SUBLEVEL_PARALLEL_THRESHOLD`]), returning results in exact deterministic sublevel and actor-list order
+/// regardless of thread scheduling.
+pub fn extract_sublevel_actors(packages: &LoadedLevelPackages) -> Vec<SublevelActorList> {
+    extract_sublevel_actors_with_threshold(packages, SUBLEVEL_PARALLEL_THRESHOLD)
+}
+
+pub(crate) fn extract_sublevel_actors_with_threshold(
+    packages: &LoadedLevelPackages,
+    threshold: usize,
+) -> Vec<SublevelActorList> {
+    let work: Vec<(String, Arc<Package>)> = packages
+        .level_names()
+        .iter()
+        .filter_map(|name| {
+            packages
+                .sublevel_package(name)
+                .map(|pkg| (name.clone(), pkg))
+        })
+        .collect();
+    parallel_map_sublevels(&work, threshold, |(level_name, pkg)| {
+        extract_one_sublevel_actors(level_name, pkg)
+    })
+}
+
+fn extract_one_sublevel_actors(level_name: &str, pkg: &Package) -> SublevelActorList {
+    let level_export = match pkg.find_export(LEVEL_PATH) {
+        Ok(Some(idx)) => idx,
+        Ok(None) => {
+            return SublevelActorList {
+                level: level_name.to_string(),
+                listed: 0,
+                actors: Vec::new(),
+                error: Some(format!("{level_name} holds no {LEVEL_PATH}")),
+            };
+        }
+        Err(e) => {
+            return SublevelActorList {
+                level: level_name.to_string(),
+                listed: 0,
+                actors: Vec::new(),
+                error: Some(e.to_string()),
+            };
+        }
+    };
+    let list = match read_level_list(pkg, level_export) {
+        Ok(list) => list,
+        Err(e) => {
+            return SublevelActorList {
+                level: level_name.to_string(),
+                listed: 0,
+                actors: Vec::new(),
+                error: Some(e),
+            };
+        }
+    };
+    let mut class_cache: ow_core::DetMap<i32, String> = ow_core::DetMap::new();
+    let mut actors = Vec::with_capacity(list.actors.len());
+    for &export in &list.actors {
+        if export <= 0 {
+            continue;
+        }
+        let Ok(obj) = pkg.object(export) else {
+            continue;
+        };
+        let path = format!("{}.{}", pkg.name, pkg.path_of(export).unwrap_or_default());
+        let class = if obj.class == 0 {
+            "Class".to_string()
+        } else {
+            class_cache
+                .entry(obj.class)
+                .or_insert_with(|| pkg.path_of(obj.class).unwrap_or_else(|_| "?".to_string()))
+                .clone()
+        };
+        let archetype = (obj.archetype != 0)
+            .then(|| pkg.path_of(obj.archetype).ok())
+            .flatten();
+        actors.push(SublevelActorEntry {
+            export,
+            path,
+            class,
+            archetype,
+        });
+    }
+    SublevelActorList {
+        level: level_name.to_string(),
+        listed: list.actors.len(),
+        actors,
+        error: None,
+    }
+}
 
 /// The class whose placed subclasses are reported as pawns.
 pub const PAWN_CLASS: &str = "Engine.Pawn";
@@ -314,11 +863,15 @@ pub struct WorldLink {
     replies: Receiver<WorldFrame>,
     thread: Option<JoinHandle<()>>,
     last: WorldFrame,
+    loaded_packages: LoadedLevelPackages,
 }
 
 impl std::fmt::Debug for WorldLink {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("WorldLink").field("last", &self.last).finish_non_exhaustive()
+        f.debug_struct("WorldLink")
+            .field("last", &self.last)
+            .field("loaded_packages", &self.loaded_packages.len())
+            .finish_non_exhaustive()
     }
 }
 
@@ -328,14 +881,14 @@ impl WorldLink {
     pub fn spawn(build: Builder) -> Result<(WorldLink, LoadSummary), String> {
         let (request_tx, request_rx) = mpsc::channel::<Request>();
         let (reply_tx, reply_rx) = mpsc::channel::<WorldFrame>();
-        let (load_tx, load_rx) = mpsc::channel::<Result<LoadSummary, String>>();
+        let (load_tx, load_rx) = mpsc::channel::<Result<(LoadSummary, LoadedLevelPackages), String>>();
         let thread = std::thread::Builder::new()
             .name("ow-world".into())
             .stack_size(ow_vm::interp::STACK_SIZE)
             .spawn(move || serve(build, &load_tx, &request_rx, &reply_tx))
             .map_err(|e| format!("cannot start the world thread: {e}"))?;
-        let summary = match load_rx.recv() {
-            Ok(Ok(summary)) => summary,
+        let (summary, loaded_packages) = match load_rx.recv() {
+            Ok(Ok(loaded)) => loaded,
             Ok(Err(e)) => {
                 let _ = thread.join();
                 return Err(e);
@@ -353,7 +906,40 @@ impl WorldLink {
             player: summary.player.clone(),
             ..WorldFrame::default()
         };
-        Ok((WorldLink { requests: Some(request_tx), replies: reply_rx, thread: Some(thread), last }, summary))
+        Ok((
+            WorldLink {
+                requests: Some(request_tx),
+                replies: reply_rx,
+                thread: Some(thread),
+                last,
+                loaded_packages,
+            },
+            summary,
+        ))
+    }
+
+    /// All already-opened level and streaming sublevel packages shared with the world thread (zero file reopens).
+    pub fn open_packages(&self) -> &ow_core::DetMap<String, Arc<Package>> {
+        self.loaded_packages.open_packages()
+    }
+
+    /// Returns a shared `Arc<Package>` handle for sublevel `name` (ASCII case-insensitive), if loaded.
+    pub fn sublevel_package(&self, name: &str) -> Option<Arc<Package>> {
+        self.loaded_packages.sublevel_package(name)
+    }
+
+    /// The shareable [`LoadedLevelPackages`] snapshot captured during world startup.
+    pub fn loaded_packages(&self) -> &LoadedLevelPackages {
+        &self.loaded_packages
+    }
+
+    /// Stops the world thread cleanly and returns all shared level/sublevel `Arc<Package>` handles.
+    pub fn into_loaded_packages(mut self) -> ow_core::DetMap<String, Arc<Package>> {
+        self.requests = None;
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        std::mem::take(&mut self.loaded_packages).into_loaded_packages()
     }
 }
 
@@ -401,7 +987,7 @@ impl Drop for WorldLink {
 /// The world thread: build, report the load, then one tick per request until the channel closes.
 fn serve(
     build: Builder,
-    load: &Sender<Result<LoadSummary, String>>,
+    load: &Sender<Result<(LoadSummary, LoadedLevelPackages), String>>,
     requests: &Receiver<Request>,
     replies: &Sender<WorldFrame>,
 ) {
@@ -435,7 +1021,8 @@ fn serve(
             return;
         }
     }
-    if load.send(Ok(summary)).is_err() {
+    let loaded_packages = LoadedLevelPackages::from_world(&world, &summary);
+    if load.send(Ok((summary, loaded_packages))).is_err() {
         return;
     }
     while let Ok(Request::Tick(dt)) = requests.recv() {
@@ -689,6 +1276,48 @@ fn read_scalar_object(space: &ObjectSpace, o: ObjRef, name: &str) -> Option<ObjR
 /// The Matinee op class (NATIVE_KISMET_MATINEE.md: the op binds its group actors through object-variable links).
 pub const MATINEE_OP_CLASS: &str = "Engine.SeqAct_Interp";
 
+/// Pure read-only export-class table built for one sublevel package without mutating `Vm`.
+struct SublevelExportScan {
+    /// Unique class path strings referenced by exports in this sublevel, in first-seen export order.
+    classes: Vec<String>,
+    /// Valid exports in exact export index order: `(1-based export index, index into `classes`)`.
+    exports: Vec<(i32, usize)>,
+    /// Unreadable class references: `format!("class reference {} ({e})", entry.class) -> count`.
+    bad_class_refs: ow_core::DetMap<String, usize>,
+}
+
+/// Scans one sublevel package's export table read-only, caching `entry.class` path resolution once per distinct
+/// class reference instead of once per export.
+fn scan_sublevel_export_classes(pkg: &Package) -> Result<SublevelExportScan, String> {
+    let mut classes: Vec<String> = Vec::new();
+    let mut exports: Vec<(i32, usize)> = Vec::new();
+    let mut bad_class_refs: ow_core::DetMap<String, usize> = ow_core::DetMap::new();
+    let mut class_cache: ow_core::DetMap<i32, Result<usize, String>> = ow_core::DetMap::new();
+    for (i, entry) in pkg.exports.iter().enumerate() {
+        if entry.class == 0 {
+            continue;
+        }
+        let index = i32::try_from(i + 1).map_err(|e| e.to_string())?;
+        let resolved = class_cache.entry(entry.class).or_insert_with(|| match pkg.path_of(entry.class) {
+            Ok(class) => {
+                let id = classes.len();
+                classes.push(class);
+                Ok(id)
+            }
+            Err(e) => Err(format!("class reference {} ({e})", entry.class)),
+        });
+        match resolved {
+            Ok(class_idx) => exports.push((index, *class_idx)),
+            Err(msg) => *bad_class_refs.entry(msg.clone()).or_insert(0) += 1,
+        }
+    }
+    Ok(SublevelExportScan {
+        classes,
+        exports,
+        bad_class_refs,
+    })
+}
+
 /// The actors a Matinee op in the placed actors' map files names through an object-variable link: every
 /// `SeqAct_Interp` (or subclass) export of those files is loaded, and each linked variable is read
 /// ([`read_op_variables`]). Any link counts, not only the one whose description is a group name, so the bound set errs
@@ -697,46 +1326,58 @@ pub const MATINEE_OP_CLASS: &str = "Engine.SeqAct_Interp";
 /// read (it might be a Matinee op), an op
 /// whose `VariableLinks` is not an array of links, and a linked variable that may hold an actor the scan cannot see.
 /// Loads the ops and their variables into the world's object space.
+///
+/// Sublevel export-class table extraction runs concurrently across independent sublevels via `std::thread::scope`
+/// (gated by [`SUBLEVEL_PARALLEL_THRESHOLD`]) and folds into `vm` in exact sorted `PackageId` and export order.
 pub fn matinee_bound(vm: &mut Vm, packages: &ow_core::DetSet<ow_package::PackageId>) -> Result<MatineeBindings, String> {
+    matinee_bound_with_threshold(vm, packages, SUBLEVEL_PARALLEL_THRESHOLD)
+}
+
+pub(crate) fn matinee_bound_with_threshold(
+    vm: &mut Vm,
+    packages: &ow_core::DetSet<ow_package::PackageId>,
+    threshold: usize,
+) -> Result<MatineeBindings, String> {
     let mut out = MatineeBindings::default();
     let Ok(op_class) = vm.find_class(MATINEE_OP_CLASS) else {
         return Ok(out);
     };
+    let sublevels: Vec<(PackageId, Arc<Package>)> = packages
+        .iter()
+        .map(|&package| (package, vm.defs.packages().shared(package)))
+        .collect();
+    let scans = parallel_map_sublevels(&sublevels, threshold, |(_, pkg)| scan_sublevel_export_classes(pkg));
+
     let mut is_op: ow_core::DetMap<String, Option<bool>> = ow_core::DetMap::new();
-    for &package in packages {
-        let mut exports = Vec::new();
-        {
-            let pkg = vm.defs.packages().get(package);
-            for (i, entry) in pkg.exports.iter().enumerate() {
-                if entry.class == 0 {
-                    continue;
-                }
-                // A class reference whose path cannot be read is counted as unresolved (review r2 of #420), not an
-                // error that fails the map load.
-                let index = i32::try_from(i + 1).map_err(|e| e.to_string())?;
-                match pkg.path_of(entry.class) {
-                    Ok(class) => exports.push((index, class)),
-                    Err(e) => {
-                        *out.unresolved_classes.entry(format!("class reference {} ({e})", entry.class)).or_insert(0) += 1;
-                    }
-                }
-            }
+    for ((package, _), scan_result) in sublevels.into_iter().zip(scans) {
+        let scan = scan_result?;
+        for (reason, count) in scan.bad_class_refs {
+            *out.unresolved_classes.entry(reason).or_insert(0) += count;
         }
-        for (index, class) in exports {
-            let op = match is_op.get(&class) {
-                Some(&known) => known,
+        let mut local_is_op: Vec<Option<Option<bool>>> = vec![None; scan.classes.len()];
+        for (index, class_idx) in scan.exports {
+            let op = match local_is_op[class_idx] {
+                Some(known) => known,
                 None => {
-                    let known = vm.find_class(&class).ok().map(|c| vm.space.classes.is_child_of(c, op_class));
-                    is_op.insert(class.clone(), known);
+                    let class = &scan.classes[class_idx];
+                    let known = match is_op.get(class) {
+                        Some(&known) => known,
+                        None => {
+                            let known = vm.find_class(class).ok().map(|c| vm.space.classes.is_child_of(c, op_class));
+                            is_op.insert(class.clone(), known);
+                            known
+                        }
+                    };
+                    local_is_op[class_idx] = Some(known);
                     known
                 }
             };
             match op {
                 Some(true) => {}
                 Some(false) => continue,
-                None if NOT_OP_CLASSES.contains(&class.as_str()) => continue,
+                None if NOT_OP_CLASSES.contains(&scan.classes[class_idx].as_str()) => continue,
                 None => {
-                    *out.unresolved_classes.entry(class).or_insert(0) += 1;
+                    *out.unresolved_classes.entry(scan.classes[class_idx].clone()).or_insert(0) += 1;
                     continue;
                 }
             }
@@ -851,13 +1492,22 @@ pub fn scan_matinee(vm: &mut Vm, packages: &ow_core::DetSet<ow_package::PackageI
 }
 
 /// The packages of the levels the map load placed (review r1 of #436): the loader's own level list
-/// (`MapReport::levels`, the summary's `levels`), so a streaming level with no placed actor is scanned too. Each is
-/// already loaded; the store returns its id.
+/// (`MapReport::levels`, the summary's `levels`), so a streaming level with no placed actor is scanned too. Checks
+/// already-loaded packages read-only first to avoid redundant loads, falling back to `load` only if absent.
 pub fn level_packages(vm: &mut Vm, summary: &LoadSummary) -> Result<ow_core::DetSet<ow_package::PackageId>, String> {
     let mut out = ow_core::DetSet::new();
+    let mut seen: ow_core::DetSet<String> = ow_core::DetSet::new();
     for (level, ..) in &summary.levels {
+        let stem = canonical_package_stem(level);
+        if !seen.insert(stem) {
+            continue;
+        }
         let name = PackageName::parse(level).map_err(|e| format!("{level}: {e}"))?;
-        out.insert(vm.defs.code_mut().1.load(&name).map_err(|e| format!("{level}: {e}"))?);
+        let id = match vm.defs.packages().loaded_named(&name).map_err(|e| format!("{level}: {e}"))? {
+            Some(id) => id,
+            None => vm.defs.code_mut().1.load(&name).map_err(|e| format!("{level}: {e}"))?,
+        };
+        out.insert(id);
     }
     Ok(out)
 }
@@ -1839,8 +2489,22 @@ pub fn bring_up_play_world_with(
 ///   [`install_physics`] (rule R3).
 /// Runs on the world thread.
 pub fn build_installed(cooked: PathBuf, map: String, mode: ParityMode) -> Result<(World, LoadSummary), String> {
+    let packages = PackageStore::open(cooked.clone()).map_err(|e| e.to_string())?;
+    build_installed_with_packages(cooked, packages, map, mode)
+}
+
+/// [`build_installed`] reusing an already-opened [`PackageStore`] (for example from `defs.packages().preview_clone()`),
+/// sharing already-loaded `Arc<Package>` handles, scanned package paths, and global-fallback caches with zero
+/// redundant disk scans or `.upk` reloads, and prewarming any unloaded streaming sublevels concurrently before
+/// `load_map`.
+pub fn build_installed_with_packages(
+    cooked: PathBuf,
+    packages: PackageStore,
+    map: String,
+    mode: ParityMode,
+) -> Result<(World, LoadSummary), String> {
     let started = Instant::now();
-    let defs = DefStore::open(cooked.clone(), IdentityPolicy::FirstInScanOrder, mode).map_err(|e| e.to_string())?;
+    let defs = DefStore::new(packages, IdentityPolicy::FirstInScanOrder, mode);
     let attrs = AttributeSystem::standard().map_err(|e| e.to_string())?;
     let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(attrs), mode);
     ow_vm::natives_core::register(&mut vm).map_err(|e| e.to_string())?;
@@ -1879,7 +2543,9 @@ pub fn build_installed(cooked: PathBuf, map: String, mode: ParityMode) -> Result
             ),
         );
         let player = make_local_player(&mut world, LOCAL_PLAYER_CLASS).map_err(|e| e.to_string())?;
+        let _pinned_sublevels = prewarm_streaming_sublevels(world.vm.defs.packages(), &name);
         let report = load_map(&mut world, &name).map_err(|e| format!("loading {map} into the world: {e}"))?;
+        drop(_pinned_sublevels);
         if let Some(col_svc) = world.vm.service::<Rc<HostSpawnCollision>>()
             && let Ok(col) = col_svc.try_borrow()
         {
@@ -1922,7 +2588,9 @@ pub fn build_installed(cooked: PathBuf, map: String, mode: ParityMode) -> Result
         summary.load_time = started.elapsed();
         Ok((world, summary))
     } else {
+        let _pinned_sublevels = prewarm_streaming_sublevels(world.vm.defs.packages(), &name);
         let report = load_map(&mut world, &name).map_err(|e| format!("loading {map} into the world: {e}"))?;
+        drop(_pinned_sublevels);
         let actors = world.actors().borrow().list().len();
         let mut summary = LoadSummary::from_report(&map, mode, &report, actors);
         let packages = level_packages(&mut world.vm, &summary)?;

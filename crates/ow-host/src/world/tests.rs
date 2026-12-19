@@ -3129,3 +3129,315 @@ fn sanctuary_gameplay_world_brings_up_live_maya() {
     })
     .unwrap();
 }
+
+// ------------------------------------------------------------ WE-5: parallel sublevel extraction & package reuse
+
+/// Builds a persistent map streaming multiple named sublevels (with `LevelStreaming_0..N` attached to `WorldInfo_0`).
+fn multi_streaming_map(streaming: &[&str], kismet: Kismet) -> Vec<u8> {
+    let mut p = PackageBuilder::new_empty();
+    p.names(["None"]);
+    let engine = p.add_import("Core", "Package", 0, "Engine");
+    let class = |p: &mut PackageBuilder, name: &str| p.add_import("Core", "Class", engine, name);
+    let (world, level, world_info, actor, pawn, level_streaming) = (
+        class(&mut p, "World"),
+        class(&mut p, "Level"),
+        class(&mut p, "WorldInfo"),
+        class(&mut p, "Actor"),
+        class(&mut p, "Pawn"),
+        class(&mut p, "LevelStreaming"),
+    );
+    let add = |p: &mut PackageBuilder,
+               class: i32,
+               name: &str,
+               outer: i32,
+               prefix: usize,
+               tags: Vec<Vec<u8>>,
+               tail: Vec<u8>| {
+        let mut body = vec![0u8; prefix];
+        for t in tags {
+            body.extend_from_slice(&t);
+        }
+        body.extend_from_slice(&p.none());
+        body.extend(tail);
+        let mut export = Export::new(class, name, body);
+        export.outer = outer;
+        p.add_export_with(export)
+    };
+    assert_eq!(add(&mut p, world, "TheWorld", 0, 4, Vec::new(), Vec::new()), 1);
+    let mut tail = ints(&[2, 4, 3, 0, 4, 5]);
+    tail.extend(ints(&[7]));
+    tail.extend_from_slice(b"unreal\0");
+    assert_eq!(add(&mut p, level, "PersistentLevel", 1, 4, Vec::new(), tail), 2);
+    let role = p.byte_tag("Role", 3);
+    let mut wi_tags = vec![role.clone(), p.float_tag("TimeDilation", 1.0)];
+    if !streaming.is_empty() {
+        let refs: Vec<i32> = (0..streaming.len()).map(|i| 6 + i32::try_from(i).unwrap()).collect();
+        wi_tags.push(p.array_tag(
+            "StreamingLevels",
+            i32::try_from(streaming.len()).unwrap(),
+            &ints(&refs),
+        ));
+    }
+    assert_eq!(add(&mut p, world_info, "WorldInfo_0", 2, 26, wi_tags, Vec::new()), 3);
+    assert_eq!(add(&mut p, actor, "Actor_0", 2, 26, vec![role.clone()], Vec::new()), 4);
+    let pawn_tags = vec![role, p.byte_tag("RemoteRole", 0)];
+    assert_eq!(add(&mut p, pawn, "Pawn_0", 2, 26, pawn_tags, Vec::new()), 5);
+    for (i, &sub_name) in streaming.iter().enumerate() {
+        let tags = vec![p.name_tag("PackageName", sub_name)];
+        let expected = 6 + i32::try_from(i).unwrap();
+        assert_eq!(
+            add(&mut p, level_streaming, &format!("LevelStreaming_{i}"), 3, 4, tags, Vec::new()),
+            expected
+        );
+    }
+    if kismet == Kismet::Walk {
+        let core = p.add_import("Core", "Package", 0, "Core");
+        let package_class = p.add_import("Core", "Class", core, "Package");
+        let interp = class(&mut p, "SeqAct_Interp");
+        let unknown = class(&mut p, "NoSuchOp");
+        add(&mut p, interp, "SeqAct_Interp_0", 0, 4, Vec::new(), Vec::new());
+        add(&mut p, unknown, "NoSuchOp_0", 0, 4, Vec::new(), Vec::new());
+        add(&mut p, unknown, "NoSuchOp_1", 0, 4, Vec::new(), Vec::new());
+        add(&mut p, package_class, "SomeGroup", 0, 4, Vec::new(), Vec::new());
+    }
+    p.build()
+}
+
+/// Writes an invented multi-sublevel cooked tree (`Engine.upk`, `MultiMap_P.upk`, 6 streaming sublevels) plus a
+/// missing streaming level reference (`MultiMap_Missing`) to a temp folder.
+fn write_multi_sublevel_tree() -> (std::path::PathBuf, Vec<&'static str>) {
+    let dir = std::env::temp_dir().join(format!(
+        "ow-host-multi-sub-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let existing_subs = vec![
+        "MultiMap_Art",
+        "MultiMap_Design",
+        "MultiMap_Dynamic",
+        "MultiMap_Combat",
+        "MultiMap_Lights",
+        "MultiMap_Audio",
+    ];
+    let mut streaming_refs = existing_subs.clone();
+    streaming_refs.push("MultiMap_Missing");
+
+    std::fs::write(dir.join("Engine.upk"), engine()).unwrap();
+    std::fs::write(
+        dir.join("MultiMap_P.upk"),
+        multi_streaming_map(&streaming_refs, Kismet::Walk),
+    )
+    .unwrap();
+    for (idx, &sub) in existing_subs.iter().enumerate() {
+        let kismet = if idx % 2 == 0 { Kismet::Walk } else { Kismet::None };
+        std::fs::write(dir.join(format!("{sub}.upk")), map(0, None, None, kismet)).unwrap();
+    }
+    (dir, existing_subs)
+}
+
+#[test]
+fn parallel_matinee_bound_across_sublevels_is_bit_identical_to_sequential() {
+    let (dir, subs) = write_multi_sublevel_tree();
+    let load_one = |dir: &std::path::Path| -> (World, LoadSummary, ow_core::DetSet<PackageId>) {
+        let defs = DefStore::open(dir.to_path_buf(), IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+        let vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+        let mut world = World::new(vm, play_balance().unwrap(), &[]).unwrap();
+        let report = load_map(&mut world, &PackageName::parse("MultiMap_P").unwrap()).unwrap();
+        let actors = world.actors().borrow().list().len();
+        let summary = LoadSummary::from_report("MultiMap_P", ParityMode::Off, &report, actors);
+        let pkgs = level_packages(&mut world.vm, &summary).unwrap();
+        (world, summary, pkgs)
+    };
+
+    let (mut world_seq, summary_seq, pkgs_seq) = load_one(&dir);
+    let (mut world_par, summary_par, pkgs_par) = load_one(&dir);
+    let (mut world_def, _summary_def, pkgs_def) = load_one(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(summary_seq.levels.len(), 1 + subs.len());
+    assert_eq!(summary_seq.missing_levels, vec!["MultiMap_Missing".to_string()]);
+    assert_eq!(summary_par.levels, summary_seq.levels);
+
+    let seq = matinee_bound_with_threshold(&mut world_seq.vm, &pkgs_seq, usize::MAX).unwrap();
+    let par = matinee_bound_with_threshold(&mut world_par.vm, &pkgs_par, 1).unwrap();
+    let def = matinee_bound(&mut world_def.vm, &pkgs_def).unwrap();
+
+    // Persistent map + 3 even sublevels each hold 1 SeqAct_Interp and 2 NoSuchOp exports.
+    assert_eq!(seq.ops, 4);
+    assert_eq!(seq.unresolved_classes.get("Engine.NoSuchOp"), Some(&8));
+    assert_eq!(par.ops, seq.ops);
+    assert_eq!(par.empty, seq.empty);
+    assert_eq!(par.unreadable, seq.unreadable);
+    assert_eq!(par.unreadable_ops, seq.unreadable_ops);
+    assert_eq!(par.unresolved, seq.unresolved);
+    assert_eq!(par.unresolved_classes, seq.unresolved_classes);
+    assert_eq!(par.bound.len(), seq.bound.len());
+    assert_eq!(def.ops, seq.ops);
+    assert_eq!(def.unresolved_classes, seq.unresolved_classes);
+}
+
+#[test]
+fn parallel_sublevel_actor_extraction_preserves_exact_deterministic_order() {
+    let (dir, subs) = write_multi_sublevel_tree();
+    let defs = DefStore::open(dir.clone(), IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    let mut world = World::new(vm, play_balance().unwrap(), &[]).unwrap();
+    let report = load_map(&mut world, &PackageName::parse("MultiMap_P").unwrap()).unwrap();
+    let actors = world.actors().borrow().list().len();
+    let summary = LoadSummary::from_report("MultiMap_P", ParityMode::Off, &report, actors);
+    let loaded = world.loaded_level_packages(&summary);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let seq = extract_sublevel_actors_with_threshold(&loaded, usize::MAX);
+    let expected_levels: Vec<String> = std::iter::once("MultiMap_P".to_string())
+        .chain(subs.iter().map(|s| (*s).to_string()))
+        .collect();
+    assert_eq!(
+        seq.iter().map(|l| l.level.clone()).collect::<Vec<_>>(),
+        expected_levels
+    );
+    for (idx, level) in seq.iter().enumerate() {
+        assert_eq!(level.error, None, "level {idx}: {:?}", level.error);
+        assert_eq!(level.listed, 4);
+        assert_eq!(
+            level.actors.iter().map(|a| a.path.as_str()).collect::<Vec<_>>(),
+            vec![
+                format!("{}.TheWorld.PersistentLevel.WorldInfo_0", level.level),
+                format!("{}.TheWorld.PersistentLevel.Actor_0", level.level),
+                format!("{}.TheWorld.PersistentLevel.Pawn_0", level.level),
+            ]
+        );
+    }
+
+    // Repeated parallel runs with forced multi-threading must match sequential ordering identically.
+    for _ in 0..6 {
+        let par = extract_sublevel_actors_with_threshold(&loaded, 1);
+        assert_eq!(par, seq);
+        let def = extract_sublevel_actors(&loaded);
+        assert_eq!(def, seq);
+    }
+
+    // A partial/malformed sublevel without `TheWorld.PersistentLevel` must return an error entry without panicking.
+    let mut partial_store = PackageStore::new_empty();
+    let empty_pkg = Package::from_decoded(
+        std::path::PathBuf::from("synthetic/Partial_Sub.upk"),
+        "Partial_Sub".to_string(),
+        PackageBuilder::new_empty().build(),
+    )
+    .unwrap();
+    partial_store.adopt(Arc::new(empty_pkg)).unwrap();
+    let partial = LoadedLevelPackages::from_store(&partial_store, &["Partial_Sub", "NotLoaded_Sub"]);
+    assert_eq!(partial.len(), 1);
+    let extracted = extract_sublevel_actors(&partial);
+    assert_eq!(extracted.len(), 1);
+    assert!(extracted[0].error.is_some());
+    assert!(extracted[0].actors.is_empty());
+}
+
+#[test]
+fn prewarm_streaming_sublevels_and_world_package_reuse_share_arc_handles() {
+    let (dir, subs) = write_multi_sublevel_tree();
+    let map_name = PackageName::parse("MultiMap_P").unwrap();
+
+    // Verify parallel and sequential prewarming discover and load the exact same sublevels in exact StreamingLevels order.
+    let store_a = PackageStore::open(dir.clone()).unwrap();
+    let pre_seq = prewarm_streaming_sublevels_with_threshold(&store_a, &map_name, usize::MAX);
+    let pre_par = prewarm_streaming_sublevels_with_threshold(&store_a, &map_name, 1);
+    let expected_names: Vec<String> = std::iter::once("MultiMap_P".to_string())
+        .chain(subs.iter().map(|s| (*s).to_string()))
+        .collect();
+    assert_eq!(
+        pre_seq.iter().map(|p| p.name.clone()).collect::<Vec<_>>(),
+        expected_names
+    );
+    assert_eq!(
+        pre_par.iter().map(|p| p.name.clone()).collect::<Vec<_>>(),
+        expected_names
+    );
+    // Because WA-2's weak cache is live while `pre_seq` holds strong Arcs, `pre_par` shares the exact same allocations!
+    for (a, b) in pre_seq.iter().zip(pre_par.iter()) {
+        assert!(Arc::ptr_eq(a, b), "expected zero-copy Arc reuse for {}", a.name);
+    }
+
+    // Build a World using `build_installed_with_packages` with a pre-opened PackageStore (ParityMode::Reference):
+    // verifies zero redundant file opens and exact LoadSummary equivalence with `build_installed`.
+    let mut pre_store = PackageStore::open(dir.clone()).unwrap();
+    let pre_art_id = pre_store.load(&PackageName::parse("MultiMap_Art").unwrap()).unwrap();
+    let pre_art_arc = pre_store.shared(pre_art_id);
+
+    let (world_reused, summary_reused) = build_installed_with_packages(
+        dir.clone(),
+        pre_store.preview_clone(),
+        "MultiMap_P".to_string(),
+        ParityMode::Reference,
+    )
+    .unwrap();
+    let (world_fresh, summary_fresh) =
+        build_installed(dir.clone(), "MultiMap_P".to_string(), ParityMode::Reference).unwrap();
+
+    assert_eq!(summary_reused.levels, summary_fresh.levels);
+    assert_eq!(summary_reused.missing_levels, summary_fresh.missing_levels);
+    assert_eq!(summary_reused.actors, summary_fresh.actors);
+
+    // WorldPackageAccess exposes shared Arc<Package> handles (case-insensitive & optional .upk suffix).
+    let art_via_trait = world_reused
+        .sublevel_package("multimap_art")
+        .expect("sublevel_package finds MultiMap_Art case-insensitively");
+    let art_via_ext = world_reused
+        .sublevel_package("MultiMap_Art.upk")
+        .expect("sublevel_package strips .upk extension");
+    assert!(Arc::ptr_eq(&pre_art_arc, &art_via_trait));
+    assert!(Arc::ptr_eq(&pre_art_arc, &art_via_ext));
+    assert!(world_reused.sublevel_package("MultiMap_Missing").is_none());
+
+    let loaded_levels = world_reused.loaded_level_packages(&summary_reused);
+    assert_eq!(loaded_levels.len(), 1 + subs.len());
+    assert!(Arc::ptr_eq(
+        &pre_art_arc,
+        &loaded_levels.sublevel_package("MultiMap_Art").unwrap()
+    ));
+
+    // Adopting into a fresh downstream PackageStore shares the exact same Arc<Package> handles.
+    let mut downstream = PackageStore::open(dir.clone()).unwrap();
+    let adopted = loaded_levels.adopt_into(&mut downstream);
+    assert_eq!(adopted, 1 + subs.len());
+    let downstream_art = downstream
+        .loaded_named(&PackageName::parse("MultiMap_Art").unwrap())
+        .unwrap()
+        .expect("MultiMap_Art must be adopted");
+    assert!(Arc::ptr_eq(&pre_art_arc, &downstream.shared(downstream_art)));
+
+    // shared_package_store shares all opened packages with zero disk I/O.
+    let shared_store = world_reused.shared_package_store();
+    let shared_lights = shared_store
+        .loaded_named(&PackageName::parse("MultiMap_Lights").unwrap())
+        .unwrap()
+        .expect("MultiMap_Lights must be loaded in shared store");
+    assert!(Arc::ptr_eq(
+        &world_reused.sublevel_package("MultiMap_Lights").unwrap(),
+        &shared_store.shared(shared_lights)
+    ));
+
+    // WorldLink exposes open_packages / sublevel_package / into_loaded_packages across the thread boundary.
+    let dir_for_link = dir.clone();
+    let (link, link_summary) = WorldLink::spawn(Box::new(move || {
+        build_installed(dir_for_link, "MultiMap_P".to_string(), ParityMode::Reference)
+    }))
+    .unwrap();
+    assert_eq!(link_summary.levels.len(), 1 + subs.len());
+    assert_eq!(link.open_packages().len(), 1 + subs.len());
+    let link_art = link.sublevel_package("MultiMap_Art").unwrap();
+    assert!(Arc::ptr_eq(&pre_art_arc, &link_art));
+    let owned_map = link.into_loaded_packages();
+    assert_eq!(owned_map.len(), 1 + subs.len());
+    assert!(Arc::ptr_eq(&pre_art_arc, owned_map.get("multimap_art").unwrap()));
+
+    let all_from_world = world_fresh.into_loaded_packages();
+    assert!(all_from_world.contains_key("multimap_p"));
+    assert!(all_from_world.contains_key("multimap_audio"));
+    drop(pre_seq);
+    drop(pre_par);
+    let _ = std::fs::remove_dir_all(&dir);
+}

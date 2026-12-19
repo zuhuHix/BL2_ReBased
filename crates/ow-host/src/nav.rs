@@ -29,7 +29,7 @@
 //! the host to follow ([`NavLocomotion::path_of`]); following it, and the latent natives, are the host AI lane's.
 
 use std::cmp::{Ordering, Reverse};
-use std::collections::BinaryHeap;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::f64::consts::{PI, TAU};
 use std::fmt;
 use std::rc::Rc;
@@ -1502,6 +1502,983 @@ pub fn step_smoothed_path_motion(input: &SmoothedPathStepInput<'_>) -> SmoothedP
         velocity_xy: [vx, vy],
         separation_xy: sep,
         planar_distance_remaining: remaining,
+    }
+}
+
+// =================================================================================================
+// Wave E (WE-8): WillowAIMoveNode Bounded A* Pathfinding & Look-Ahead Wall-Clearance Steering
+// AI-assisted (Antigravity / Gemini 4 Neon).
+//
+// Status: UNVERIFIED in the running game (AGENTS.md rules 4 & 7).
+// Steep-climb threshold (120 uu), climb penalty weights, look-ahead radius (48 uu), and lateral
+// wall-clearance repulsion bounds are deterministic clean-room host stand-ins.
+// =================================================================================================
+
+/// Upward Z delta (uu) above which a `WillowAIMoveNode` edge is penalized as a steep climb so
+/// NPCs prefer stairs/ramps over teleporting up cliffs (`UNVERIFIED` host stand-in).
+pub const DEFAULT_STEEP_CLIMB_THRESHOLD_UU: f64 = 120.0;
+
+/// Flat path-cost penalty (uu) added when an edge climbs steeper than
+/// [`DEFAULT_STEEP_CLIMB_THRESHOLD_UU`] (`UNVERIFIED` host stand-in).
+pub const DEFAULT_STEEP_CLIMB_FLAT_PENALTY_UU: f64 = 600.0;
+
+/// Additional penalty multiplier per uu of upward climb excess above
+/// [`DEFAULT_STEEP_CLIMB_THRESHOLD_UU`] (`UNVERIFIED` host stand-in).
+pub const DEFAULT_STEEP_CLIMB_PENALTY_MULTIPLIER: f64 = 8.0;
+
+/// Default bounded node-expansion budget for [`find_path_astar`] (`UNVERIFIED` host stand-in).
+pub const DEFAULT_ASTAR_MAX_EXPANSIONS: usize = 4096;
+
+/// Default corner-cutting look-ahead distance (uu) for [`steer_along_path`] (`UNVERIFIED`).
+pub const DEFAULT_STEER_LOOKAHEAD_UU: f64 = 48.0;
+
+/// Default lateral wall-clearance margin (uu) for [`compute_wall_clearance_xy`] (`UNVERIFIED`).
+pub const DEFAULT_WALL_CLEARANCE_UU: f64 = 36.0;
+
+/// Default maximum lateral wall-avoidance push speed (uu/s; `UNVERIFIED` host stand-in).
+pub const DEFAULT_MAX_WALL_PUSH_UU_PER_SEC: f64 = 140.0;
+
+fn is_finite_v3(p: V3) -> bool {
+    p[0].is_finite() && p[1].is_finite() && p[2].is_finite()
+}
+
+fn dist_xy(a: V3, b: V3) -> f64 {
+    let dx = a[0] - b[0];
+    let dy = a[1] - b[1];
+    let d2 = dx * dx + dy * dy;
+    if d2.is_finite() && d2 > 0.0 {
+        sqrt_f64(d2)
+    } else {
+        0.0
+    }
+}
+
+/// One node in a `WillowAIMoveNode` navigation graph (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AiMoveNode {
+    /// World-space position `[x, y, z]` in uu (Z-up).
+    pub position: V3,
+    /// Outgoing directed neighbor indices into [`AiMoveNodeGraph::nodes`].
+    pub neighbors: Vec<usize>,
+    /// Optional lateral wall-clearance margin at this node in uu (`0.0` = unknown / unmeasured).
+    pub wall_clearance_uu: f64,
+}
+
+impl AiMoveNode {
+    /// Creates an [`AiMoveNode`] at `position` with directed outgoing `neighbors`.
+    pub fn new(position: V3, neighbors: Vec<usize>) -> Self {
+        Self {
+            position,
+            neighbors,
+            wall_clearance_uu: 0.0,
+        }
+    }
+
+    /// Attaches a measured lateral wall clearance in uu (non-finite or negative maps to `0.0`).
+    pub fn with_wall_clearance(mut self, clearance_uu: f64) -> Self {
+        self.wall_clearance_uu = sanitize_non_neg(clearance_uu, 0.0, 2000.0);
+        self
+    }
+
+    /// Convenience constructor from `f32` coordinates (e.g. `CookedAiMoveNode::location_uu`).
+    pub fn from_f32(position: [f32; 3], neighbors: impl IntoIterator<Item = usize>) -> Self {
+        Self::new(v(position), neighbors.into_iter().collect())
+    }
+}
+
+/// Deterministic directed navigation graph over `WillowAIMoveNode` waypoints (`UNVERIFIED`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct AiMoveNodeGraph {
+    nodes: Vec<AiMoveNode>,
+}
+
+impl AiMoveNodeGraph {
+    /// Builds a graph while preserving node indices, sorting and deduplicating valid in-bounds
+    /// outgoing neighbor indices for 100% deterministic traversal.
+    pub fn new(mut nodes: Vec<AiMoveNode>) -> Self {
+        let len = nodes.len();
+        for (idx, node) in nodes.iter_mut().enumerate() {
+            node.neighbors.retain(|&nb| nb < len && nb != idx);
+            node.neighbors.sort_unstable();
+            node.neighbors.dedup();
+            node.wall_clearance_uu = sanitize_non_neg(node.wall_clearance_uu, 0.0, 2000.0);
+        }
+        Self { nodes }
+    }
+
+    /// Builds an [`AiMoveNodeGraph`] from `positions` and index `edges` (`(from, to)`), optionally
+    /// mirroring every edge in both directions.
+    pub fn from_edges(positions: &[V3], edges: &[(usize, usize)], bidirectional: bool) -> Self {
+        let len = positions.len();
+        let mut nodes: Vec<AiMoveNode> = positions
+            .iter()
+            .map(|&pos| AiMoveNode::new(pos, Vec::new()))
+            .collect();
+        for &(from, to) in edges {
+            if from < len && to < len && from != to {
+                nodes[from].neighbors.push(to);
+                if bidirectional {
+                    nodes[to].neighbors.push(from);
+                }
+            }
+        }
+        Self::new(nodes)
+    }
+
+    /// All nodes in index order.
+    pub fn nodes(&self) -> &[AiMoveNode] {
+        &self.nodes
+    }
+
+    /// Number of nodes in the graph.
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// True when the graph holds no nodes.
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    /// Returns the index of the finite node closest (3D Euclidean) to `position`, breaking exact
+    /// ties deterministically by lowest node index.
+    pub fn nearest_node(&self, position: V3) -> Option<usize> {
+        if !is_finite_v3(position) {
+            return None;
+        }
+        let mut best: Option<(usize, f64)> = None;
+        for (idx, node) in self.nodes.iter().enumerate() {
+            if !is_finite_v3(node.position) {
+                continue;
+            }
+            let d = dist(position, node.position);
+            if d.is_finite() && best.is_none_or(|(_, bd)| d < bd) {
+                best = Some((idx, d));
+            }
+        }
+        best.map(|(idx, _)| idx)
+    }
+
+    /// Runs bounded deterministic A* from `start_node` to `goal_node` using [`BTreeMap`],
+    /// [`BTreeSet`], and [`BinaryHeap`] (`ow_core::num::sqrt_f64` 3D Euclidean heuristic,
+    /// `dz > 120 uu` steep-climb penalty, and closest-reachable-node fallback on disconnected
+    /// graphs; `UNVERIFIED` host stand-in).
+    pub fn find_path_astar(
+        &self,
+        start_node: usize,
+        goal_node: usize,
+        cfg: &AStarConfig,
+    ) -> AStarPathResult {
+        find_path_astar(self, start_node, goal_node, cfg)
+    }
+}
+
+/// Configuration for [`find_path_astar`] (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AStarConfig {
+    /// Maximum closed-set node expansions before returning the closest reachable fallback path.
+    pub max_expansions: usize,
+    /// Upward `dz` threshold (uu) above which steep-climb penalties apply (default `120.0 uu`).
+    pub steep_climb_threshold_uu: f64,
+    /// Flat cost penalty (uu) added to edges exceeding `steep_climb_threshold_uu`.
+    pub steep_climb_flat_penalty_uu: f64,
+    /// Linear cost multiplier applied to `(dz - steep_climb_threshold_uu)`.
+    pub steep_climb_penalty_multiplier: f64,
+    /// When `true`, edges with `dz > steep_climb_threshold_uu` are refused entirely.
+    pub forbid_steep_climbs: bool,
+    /// Optional desired wall clearance (uu); when `> 0.0`, nodes reporting measured
+    /// `0 < wall_clearance_uu < desired_wall_clearance_uu` incur a clearance penalty.
+    pub desired_wall_clearance_uu: f64,
+    /// Cost weight per uu of missing wall clearance.
+    pub wall_clearance_penalty_weight: f64,
+    /// Optional upper bound on accumulated path cost (`f64::INFINITY` = unbounded).
+    pub max_path_cost_uu: f64,
+}
+
+impl Default for AStarConfig {
+    fn default() -> Self {
+        Self {
+            max_expansions: DEFAULT_ASTAR_MAX_EXPANSIONS,
+            steep_climb_threshold_uu: DEFAULT_STEEP_CLIMB_THRESHOLD_UU,
+            steep_climb_flat_penalty_uu: DEFAULT_STEEP_CLIMB_FLAT_PENALTY_UU,
+            steep_climb_penalty_multiplier: DEFAULT_STEEP_CLIMB_PENALTY_MULTIPLIER,
+            forbid_steep_climbs: false,
+            desired_wall_clearance_uu: 0.0,
+            wall_clearance_penalty_weight: 4.0,
+            max_path_cost_uu: f64::INFINITY,
+        }
+    }
+}
+
+/// Output of [`find_path_astar`] (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct AStarPathResult {
+    /// True when the exact `goal_node` was reached.
+    pub reached_goal: bool,
+    /// True when `goal_node` was unreachable (disconnected component or expansion cap) and
+    /// `node_indices` / `waypoints` hold the optimal path to the closest reachable node instead.
+    pub partial_fallback: bool,
+    /// Ordered sequence of visited `AiMoveNodeGraph` indices from `start_node` to the terminal node.
+    pub node_indices: Vec<usize>,
+    /// World-space `[x, y, z]` waypoints corresponding to [`Self::node_indices`].
+    pub waypoints: Vec<V3>,
+    /// Total penalized path cost in uu along [`Self::node_indices`].
+    pub total_cost_uu: f64,
+    /// Number of distinct nodes expanded during search.
+    pub expanded_nodes: usize,
+}
+
+fn reconstruct_astar_chain(
+    graph: &AiMoveNodeGraph,
+    came_from: &BTreeMap<usize, usize>,
+    start_node: usize,
+    end_node: usize,
+) -> (Vec<usize>, Vec<V3>) {
+    let mut indices = vec![end_node];
+    let mut cur = end_node;
+    let mut guard = 0usize;
+    let max_steps = graph.len();
+    while cur != start_node && guard < max_steps {
+        let Some(&prev) = came_from.get(&cur) else {
+            break;
+        };
+        indices.push(prev);
+        cur = prev;
+        guard += 1;
+    }
+    indices.reverse();
+    let waypoints = indices
+        .iter()
+        .filter_map(|&idx| graph.nodes.get(idx).map(|n| n.position))
+        .collect();
+    (indices, waypoints)
+}
+
+/// Deterministic bounded A* shortest-path search over an [`AiMoveNodeGraph`] (`WillowAIMoveNode`
+/// network; `UNVERIFIED` host stand-in).
+///
+/// - Uses only [`BTreeMap`], [`BTreeSet`], and [`BinaryHeap`] with `f64::total_cmp` and index
+///   tie-breaking for 100% deterministic results.
+/// - Uses an admissible 3D Euclidean heuristic via `ow_core::num::sqrt_f64`.
+/// - Applies a steep-climb penalty when `dz > steep_climb_threshold_uu` (`120 uu` default) so NPCs
+///   prefer stairs and ramps over steep vertical jumps.
+/// - When `goal_node` lies in a disconnected component (or `max_expansions` is exhausted), returns
+///   `reached_goal = false`, `partial_fallback = true`, and the optimal route to the reachable node
+///   closest in 3D Euclidean distance to `goal_node`.
+pub fn find_path_astar(
+    graph: &AiMoveNodeGraph,
+    start_node: usize,
+    goal_node: usize,
+    cfg: &AStarConfig,
+) -> AStarPathResult {
+    let (Some(start), Some(goal)) = (graph.nodes.get(start_node), graph.nodes.get(goal_node))
+    else {
+        return AStarPathResult::default();
+    };
+    if !is_finite_v3(start.position) || !is_finite_v3(goal.position) {
+        return AStarPathResult::default();
+    }
+    if start_node == goal_node {
+        return AStarPathResult {
+            reached_goal: true,
+            partial_fallback: false,
+            node_indices: vec![start_node],
+            waypoints: vec![start.position],
+            total_cost_uu: 0.0,
+            expanded_nodes: 1,
+        };
+    }
+
+    let max_expansions = cfg.max_expansions.max(1);
+    let steep_threshold = sanitize_non_neg(
+        cfg.steep_climb_threshold_uu,
+        DEFAULT_STEEP_CLIMB_THRESHOLD_UU,
+        10_000.0,
+    );
+    let steep_flat = sanitize_non_neg(
+        cfg.steep_climb_flat_penalty_uu,
+        DEFAULT_STEEP_CLIMB_FLAT_PENALTY_UU,
+        1_000_000.0,
+    );
+    let steep_mult = sanitize_non_neg(
+        cfg.steep_climb_penalty_multiplier,
+        DEFAULT_STEEP_CLIMB_PENALTY_MULTIPLIER,
+        1_000.0,
+    );
+    let desired_clearance = sanitize_non_neg(cfg.desired_wall_clearance_uu, 0.0, 2000.0);
+    let clearance_weight = sanitize_non_neg(cfg.wall_clearance_penalty_weight, 4.0, 1000.0);
+    let max_path_cost = if cfg.max_path_cost_uu.is_finite() && cfg.max_path_cost_uu > 0.0 {
+        cfg.max_path_cost_uu
+    } else {
+        f64::INFINITY
+    };
+
+    let goal_pos = goal.position;
+    let mut g_score: BTreeMap<usize, f64> = BTreeMap::new();
+    let mut came_from: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut closed: BTreeSet<usize> = BTreeSet::new();
+    let mut open: BinaryHeap<Reverse<(Cost, usize)>> = BinaryHeap::new();
+
+    g_score.insert(start_node, 0.0);
+    let start_h = dist(start.position, goal_pos);
+    open.push(Reverse((Cost(start_h), start_node)));
+
+    // Tracks (node_id, 3D dist to goal, g_cost) for deterministic disconnected fallback.
+    let mut best_reachable: (usize, f64, f64) = (start_node, start_h, 0.0);
+    let mut expanded_nodes = 0usize;
+
+    while let Some(Reverse((_, u))) = open.pop() {
+        if !closed.insert(u) {
+            continue;
+        }
+        expanded_nodes += 1;
+        let u_pos = graph.nodes[u].position;
+        let u_g = g_score.get(&u).copied().unwrap_or(f64::INFINITY);
+        let d_goal = dist(u_pos, goal_pos);
+        if d_goal.is_finite() {
+            let (best_u, best_d, best_g) = best_reachable;
+            let better = if d_goal < best_d - 1e-9 {
+                true
+            } else if (d_goal - best_d).abs() <= 1e-9 {
+                u_g < best_g - 1e-9 || ((u_g - best_g).abs() <= 1e-9 && u < best_u)
+            } else {
+                false
+            };
+            if better {
+                best_reachable = (u, d_goal, u_g);
+            }
+        }
+
+        if u == goal_node {
+            let (node_indices, waypoints) =
+                reconstruct_astar_chain(graph, &came_from, start_node, goal_node);
+            return AStarPathResult {
+                reached_goal: true,
+                partial_fallback: false,
+                node_indices,
+                waypoints,
+                total_cost_uu: u_g,
+                expanded_nodes,
+            };
+        }
+
+        if expanded_nodes >= max_expansions {
+            break;
+        }
+
+        for &nb in &graph.nodes[u].neighbors {
+            if nb >= graph.nodes.len() || nb == u || closed.contains(&nb) {
+                continue;
+            }
+            let nb_node = &graph.nodes[nb];
+            if !is_finite_v3(nb_node.position) {
+                continue;
+            }
+            let base_step = dist(u_pos, nb_node.position);
+            if !base_step.is_finite() {
+                continue;
+            }
+            let dz = nb_node.position[2] - u_pos[2];
+            let climb_penalty = if dz > steep_threshold {
+                if cfg.forbid_steep_climbs {
+                    continue;
+                }
+                steep_flat + (dz - steep_threshold) * steep_mult
+            } else {
+                0.0
+            };
+            let clearance_penalty = if desired_clearance > 0.0
+                && nb_node.wall_clearance_uu > 0.0
+                && nb_node.wall_clearance_uu < desired_clearance
+            {
+                (desired_clearance - nb_node.wall_clearance_uu) * clearance_weight
+            } else {
+                0.0
+            };
+
+            let cand_g = u_g + base_step + climb_penalty + clearance_penalty;
+            if !cand_g.is_finite() || cand_g > max_path_cost {
+                continue;
+            }
+            let prev_g = g_score.get(&nb).copied().unwrap_or(f64::INFINITY);
+            if cand_g < prev_g - 1e-12 {
+                g_score.insert(nb, cand_g);
+                came_from.insert(nb, u);
+                let h = dist(nb_node.position, goal_pos);
+                let f = cand_g + h;
+                if f.is_finite() {
+                    open.push(Reverse((Cost(f), nb)));
+                }
+            }
+        }
+    }
+
+    let (fallback_node, _, fallback_cost) = best_reachable;
+    let (node_indices, waypoints) =
+        reconstruct_astar_chain(graph, &came_from, start_node, fallback_node);
+    AStarPathResult {
+        reached_goal: false,
+        partial_fallback: true,
+        node_indices,
+        waypoints,
+        total_cost_uu: fallback_cost,
+        expanded_nodes,
+    }
+}
+
+/// Cursor tracking continuous pawn progress along a waypoint list or closed patrol loop
+/// (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PatrolCursor {
+    /// Index of the active waypoint currently targeted.
+    pub waypoint_index: usize,
+    /// Completed full laps around a closed patrol loop.
+    pub laps_completed: u64,
+    /// True once an open (`closed_loop = false`) route reaches its final waypoint.
+    pub completed: bool,
+}
+
+impl PatrolCursor {
+    /// Starts a fresh cursor targeting `waypoint_index`.
+    pub fn new(waypoint_index: usize) -> Self {
+        Self {
+            waypoint_index,
+            laps_completed: 0,
+            completed: false,
+        }
+    }
+}
+
+/// Advances `cursor` smoothly along `waypoints` when `position` enters `advance_radius_uu`
+/// (planar XY) of the current waypoint, wrapping cleanly on closed loops (`closed_loop = true`)
+/// and capping cleanly at the final waypoint on open paths (`UNVERIFIED` host stand-in).
+///
+/// Bounded to at most one lap / `waypoints.len()` steps per call so degenerate or dense
+/// waypoints can never loop indefinitely.
+pub fn advance_patrol_cursor(
+    waypoints: &[V3],
+    cursor: PatrolCursor,
+    position: V3,
+    advance_radius_uu: f64,
+    closed_loop: bool,
+) -> PatrolCursor {
+    let len = waypoints.len();
+    if len == 0 {
+        return PatrolCursor {
+            waypoint_index: 0,
+            laps_completed: cursor.laps_completed,
+            completed: !closed_loop,
+        };
+    }
+    let radius = sanitize_pos(advance_radius_uu, DEFAULT_STEER_LOOKAHEAD_UU, 512.0);
+    let mut idx = if closed_loop {
+        cursor.waypoint_index % len
+    } else {
+        cursor.waypoint_index.min(len - 1)
+    };
+    let mut laps = cursor.laps_completed;
+    let mut completed = !closed_loop && cursor.completed;
+
+    if !is_finite_v3(position) || completed {
+        return PatrolCursor {
+            waypoint_index: idx,
+            laps_completed: laps,
+            completed,
+        };
+    }
+
+    if len == 1 {
+        let wp = waypoints[0];
+        if !closed_loop && (!is_finite_v3(wp) || dist_xy(position, wp) <= radius) {
+            completed = true;
+        }
+        return PatrolCursor {
+            waypoint_index: 0,
+            laps_completed: laps,
+            completed,
+        };
+    }
+
+    let max_advances = if closed_loop { len - 1 } else { len };
+    let mut wrapped_this_call = false;
+    for _ in 0..max_advances {
+        let wp = waypoints[idx];
+        let reached = !is_finite_v3(wp) || dist_xy(position, wp) <= radius;
+        if !reached {
+            break;
+        }
+        if idx + 1 < len {
+            idx += 1;
+        } else if closed_loop {
+            if wrapped_this_call {
+                break;
+            }
+            idx = 0;
+            laps = laps.saturating_add(1);
+            wrapped_this_call = true;
+        } else {
+            completed = true;
+            break;
+        }
+    }
+
+    PatrolCursor {
+        waypoint_index: idx,
+        laps_completed: laps,
+        completed,
+    }
+}
+
+/// Samples a corner-cutting look-ahead target point `lookahead_uu` ahead along `waypoints`
+/// starting from `position` toward `waypoints[cursor_index]` and continuing onto subsequent
+/// segments so pawns curve naturally around corners (`UNVERIFIED` host stand-in).
+pub fn sample_path_lookahead(
+    waypoints: &[V3],
+    cursor_index: usize,
+    position: V3,
+    lookahead_uu: f64,
+    closed_loop: bool,
+) -> V3 {
+    let pos = sanitize_v3(position, [0.0; 3]);
+    let len = waypoints.len();
+    if len == 0 {
+        return pos;
+    }
+    let idx = if closed_loop {
+        cursor_index % len
+    } else {
+        cursor_index.min(len - 1)
+    };
+    let first = sanitize_v3(waypoints[idx], pos);
+    let lookahead = sanitize_pos(lookahead_uu, DEFAULT_STEER_LOOKAHEAD_UU, 1024.0);
+    let d0 = dist_xy(pos, first);
+    if d0 >= lookahead || len == 1 {
+        return first;
+    }
+
+    let mut remaining = lookahead - d0;
+    let mut prev_idx = idx;
+    let mut prev_pt = first;
+
+    for _ in 0..len {
+        let next_idx = if prev_idx + 1 < len {
+            prev_idx + 1
+        } else if closed_loop {
+            0
+        } else {
+            break;
+        };
+        let next_pt = sanitize_v3(waypoints[next_idx], prev_pt);
+        let seg_len = dist_xy(prev_pt, next_pt);
+        if seg_len >= remaining && seg_len > 1e-6 {
+            let t = (remaining / seg_len).clamp(0.0, 1.0);
+            return [
+                prev_pt[0] + (next_pt[0] - prev_pt[0]) * t,
+                prev_pt[1] + (next_pt[1] - prev_pt[1]) * t,
+                prev_pt[2] + (next_pt[2] - prev_pt[2]) * t,
+            ];
+        }
+        remaining = (remaining - seg_len).max(0.0);
+        prev_idx = next_idx;
+        prev_pt = next_pt;
+        if remaining <= 1e-6 {
+            return prev_pt;
+        }
+    }
+    prev_pt
+}
+
+/// Nearby wall surface hint for lateral wall-clearance steering (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WallClearanceHint {
+    /// Outward planar wall normal `[nx, ny]` pointing away from the wall into walkable space.
+    pub normal_xy: [f64; 2],
+    /// Distance from the pawn surface to the wall in uu (`>= 0.0`).
+    pub distance_uu: f64,
+}
+
+impl WallClearanceHint {
+    /// Creates a wall-clearance hint with sanitized non-negative distance.
+    pub fn new(normal_xy: [f64; 2], distance_uu: f64) -> Self {
+        Self {
+            normal_xy,
+            distance_uu: sanitize_non_neg(distance_uu, 0.0, 2000.0),
+        }
+    }
+}
+
+/// Computes a bounded planar lateral wall-avoidance velocity `[wx, wy]` (uu/s) pushing a pawn
+/// away from nearby walls within `desired_clearance_uu` (`UNVERIFIED` host stand-in).
+pub fn compute_wall_clearance_xy(
+    wall_hints: &[WallClearanceHint],
+    desired_clearance_uu: f64,
+    max_push_uu_per_sec: f64,
+) -> [f64; 2] {
+    let desired = sanitize_non_neg(desired_clearance_uu, DEFAULT_WALL_CLEARANCE_UU, 512.0);
+    let max_push = sanitize_non_neg(
+        max_push_uu_per_sec,
+        DEFAULT_MAX_WALL_PUSH_UU_PER_SEC,
+        2000.0,
+    );
+    if desired <= 0.0 || max_push <= 0.0 || wall_hints.is_empty() {
+        return [0.0, 0.0];
+    }
+
+    let mut acc_x = 0.0;
+    let mut acc_y = 0.0;
+    for hint in wall_hints {
+        if !hint.normal_xy[0].is_finite()
+            || !hint.normal_xy[1].is_finite()
+            || !hint.distance_uu.is_finite()
+        {
+            continue;
+        }
+        let d = hint.distance_uu.max(0.0);
+        if d >= desired {
+            continue;
+        }
+        let n_sq = hint.normal_xy[0] * hint.normal_xy[0] + hint.normal_xy[1] * hint.normal_xy[1];
+        if !n_sq.is_finite() || n_sq <= 1e-12 {
+            continue;
+        }
+        let inv_n = 1.0 / sqrt_f64(n_sq);
+        let weight = (1.0 - d / desired).clamp(0.0, 1.0);
+        acc_x += hint.normal_xy[0] * inv_n * weight * max_push;
+        acc_y += hint.normal_xy[1] * inv_n * weight * max_push;
+    }
+
+    let mag_sq = acc_x * acc_x + acc_y * acc_y;
+    if !mag_sq.is_finite() || mag_sq <= 1e-12 {
+        return [0.0, 0.0];
+    }
+    let mag = sqrt_f64(mag_sq);
+    if mag > max_push {
+        let scale = max_push / mag;
+        [acc_x * scale, acc_y * scale]
+    } else {
+        [acc_x, acc_y]
+    }
+}
+
+/// Tuning parameters for [`steer_along_path`] (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PathSteeringConfig {
+    /// Corner-cutting look-ahead distance along the polyline in uu (default `48.0 uu`).
+    pub lookahead_uu: f64,
+    /// Planar cursor advance / endpoint arrival radius in uu (default `48.0 uu`).
+    pub arrival_radius_uu: f64,
+    /// Nominal horizontal travel speed in uu/s.
+    pub move_speed_uu: f64,
+    /// Maximum smooth yaw turn rate in rad/s.
+    pub max_turn_rate_rad_per_sec: f64,
+    /// Minimum forward speed multiplier (`0.0..=1.0`) while rounding sharp bends.
+    pub min_turn_speed_scale: f64,
+    /// Desired lateral clearance from nearby walls in uu (`36.0 uu` default).
+    pub desired_wall_clearance_uu: f64,
+    /// Maximum lateral wall-clearance push velocity in uu/s (`140.0 uu/s` default).
+    pub max_wall_push_uu_per_sec: f64,
+    /// Bounded stair/terrain Z step-up, step-down, and vertical speed limits.
+    pub max_step_up_uu: f64,
+    pub max_step_down_uu: f64,
+    pub max_z_speed_uu: f64,
+    /// When `true`, wraps seamlessly from the final waypoint back to index `0`.
+    pub closed_loop: bool,
+}
+
+impl Default for PathSteeringConfig {
+    fn default() -> Self {
+        Self {
+            lookahead_uu: DEFAULT_STEER_LOOKAHEAD_UU,
+            arrival_radius_uu: DEFAULT_STEER_LOOKAHEAD_UU,
+            move_speed_uu: DEFAULT_PATROL_WALK_SPEED_UU,
+            max_turn_rate_rad_per_sec: DEFAULT_PATROL_TURN_RATE_RAD_PER_SEC,
+            min_turn_speed_scale: 0.35,
+            desired_wall_clearance_uu: DEFAULT_WALL_CLEARANCE_UU,
+            max_wall_push_uu_per_sec: DEFAULT_MAX_WALL_PUSH_UU_PER_SEC,
+            max_step_up_uu: STEP_UP,
+            max_step_down_uu: DEFAULT_MAX_STEP_DOWN_UU,
+            max_z_speed_uu: DEFAULT_MAX_Z_SPEED_UU,
+            closed_loop: false,
+        }
+    }
+}
+
+/// Output pose, velocity, look-ahead carrot, and cursor produced by [`steer_along_path`]
+/// (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PathSteeringOutput {
+    pub position: V3,
+    pub yaw_rad: f64,
+    pub velocity_xy: [f64; 2],
+    pub cursor: PatrolCursor,
+    pub lookahead_point: V3,
+    pub wall_clearance_xy: [f64; 2],
+    pub is_moving: bool,
+}
+
+/// Steers an NPC or enemy smoothly along `waypoints` with corner-cutting look-ahead (`~48 uu`),
+/// seamless patrol loop wrapping, smooth yaw turning, lateral wall-clearance avoidance, crowd
+/// separation, and bounded terrain Z-step clamping (`UNVERIFIED` host stand-in).
+///
+/// Unlike point-to-point braking, intermediate waypoints advance continuously so Sanctuary patrol
+/// guards and Claptrap flow smoothly around curves without stopping dead at every waypoint.
+#[allow(clippy::too_many_arguments)]
+pub fn steer_along_path(
+    waypoints: &[V3],
+    cursor: PatrolCursor,
+    position: V3,
+    yaw_rad: f64,
+    target_ground_z: Option<f64>,
+    wall_hints: &[WallClearanceHint],
+    separation_xy: [f64; 2],
+    cfg: &PathSteeringConfig,
+    dt_sec: f64,
+) -> PathSteeringOutput {
+    let fallback_pos = waypoints
+        .iter()
+        .copied()
+        .find(|&p| is_finite_v3(p))
+        .unwrap_or([0.0; 3]);
+    let pos = sanitize_v3(position, fallback_pos);
+    let yaw = wrap_yaw_rad(yaw_rad);
+    let dt = sanitize_patrol_dt(dt_sec);
+
+    let next_cursor = advance_patrol_cursor(
+        waypoints,
+        cursor,
+        pos,
+        cfg.arrival_radius_uu,
+        cfg.closed_loop,
+    );
+    let wall_xy = compute_wall_clearance_xy(
+        wall_hints,
+        cfg.desired_wall_clearance_uu,
+        cfg.max_wall_push_uu_per_sec,
+    );
+
+    if waypoints.is_empty() || (!cfg.closed_loop && next_cursor.completed) {
+        let end_pt = waypoints
+            .last()
+            .copied()
+            .filter(|&p| is_finite_v3(p))
+            .unwrap_or(pos);
+        let next_z = if dt > 0.0 {
+            let gz = target_ground_z
+                .filter(|z| z.is_finite())
+                .unwrap_or(end_pt[2]);
+            clamp_terrain_z_step(
+                pos[2],
+                gz,
+                cfg.max_step_up_uu,
+                cfg.max_step_down_uu,
+                cfg.max_z_speed_uu,
+                dt,
+            )
+        } else {
+            pos[2]
+        };
+        return PathSteeringOutput {
+            position: [pos[0], pos[1], next_z],
+            yaw_rad: yaw,
+            velocity_xy: [0.0, 0.0],
+            cursor: next_cursor,
+            lookahead_point: end_pt,
+            wall_clearance_xy: wall_xy,
+            is_moving: false,
+        };
+    }
+
+    let lookahead_point = sample_path_lookahead(
+        waypoints,
+        next_cursor.waypoint_index,
+        pos,
+        cfg.lookahead_uu,
+        cfg.closed_loop,
+    );
+
+    if dt <= 0.0 {
+        return PathSteeringOutput {
+            position: pos,
+            yaw_rad: yaw,
+            velocity_xy: [0.0, 0.0],
+            cursor: next_cursor,
+            lookahead_point,
+            wall_clearance_xy: wall_xy,
+            is_moving: false,
+        };
+    }
+
+    let dx = lookahead_point[0] - pos[0];
+    let dy = lookahead_point[1] - pos[1];
+    let dist_sq = dx * dx + dy * dy;
+    let look_dist = if dist_sq.is_finite() && dist_sq > 0.0 {
+        sqrt_f64(dist_sq)
+    } else {
+        0.0
+    };
+
+    let speed = sanitize_non_neg(cfg.move_speed_uu, DEFAULT_PATROL_WALK_SPEED_UU, 3000.0);
+    let turn_rate = sanitize_pos(
+        cfg.max_turn_rate_rad_per_sec,
+        DEFAULT_PATROL_TURN_RATE_RAD_PER_SEC,
+        24.0,
+    );
+    let min_turn_scale = sanitize_non_neg(cfg.min_turn_speed_scale, 0.35, 1.0);
+
+    let on_final_open_leg = !cfg.closed_loop && next_cursor.waypoint_index + 1 >= waypoints.len();
+    let (next_yaw, mut fwd_vx, mut fwd_vy) = if look_dist > 1e-4 && speed > 0.0 {
+        let desired_yaw = atan2_f64(dy, dx);
+        let steered = smooth_steer_yaw(yaw, desired_yaw, turn_rate, dt);
+        let heading_err = shortest_yaw_delta_rad(steered, desired_yaw).abs();
+        let alignment = (1.0 - heading_err / PI).clamp(min_turn_scale, 1.0);
+        let mut eff_speed = speed * alignment;
+        if on_final_open_leg {
+            eff_speed = eff_speed.min(look_dist / dt);
+        }
+        (
+            steered,
+            cos_f64(steered) * eff_speed,
+            sin_f64(steered) * eff_speed,
+        )
+    } else {
+        (yaw, 0.0, 0.0)
+    };
+
+    // Strip forward component pushing directly into a zero-clearance wall so pawns glide smoothly.
+    for hint in wall_hints {
+        if !hint.normal_xy[0].is_finite()
+            || !hint.normal_xy[1].is_finite()
+            || !hint.distance_uu.is_finite()
+            || hint.distance_uu > 1e-3
+        {
+            continue;
+        }
+        let n_sq = hint.normal_xy[0] * hint.normal_xy[0] + hint.normal_xy[1] * hint.normal_xy[1];
+        if !n_sq.is_finite() || n_sq <= 1e-12 {
+            continue;
+        }
+        let inv_n = 1.0 / sqrt_f64(n_sq);
+        let nx = hint.normal_xy[0] * inv_n;
+        let ny = hint.normal_xy[1] * inv_n;
+        let into = fwd_vx * nx + fwd_vy * ny;
+        if into < 0.0 {
+            fwd_vx -= nx * into;
+            fwd_vy -= ny * into;
+        }
+    }
+
+    let sep_x = if separation_xy[0].is_finite() {
+        separation_xy[0].clamp(-2000.0, 2000.0)
+    } else {
+        0.0
+    };
+    let sep_y = if separation_xy[1].is_finite() {
+        separation_xy[1].clamp(-2000.0, 2000.0)
+    } else {
+        0.0
+    };
+
+    let vx = fwd_vx + wall_xy[0] + sep_x;
+    let vy = fwd_vy + wall_xy[1] + sep_y;
+    let next_x = pos[0] + vx * dt;
+    let next_y = pos[1] + vy * dt;
+    let ground_z = target_ground_z
+        .filter(|z| z.is_finite())
+        .unwrap_or(lookahead_point[2]);
+    let next_z = clamp_terrain_z_step(
+        pos[2],
+        ground_z,
+        cfg.max_step_up_uu,
+        cfg.max_step_down_uu,
+        cfg.max_z_speed_uu,
+        dt,
+    );
+
+    let speed_sq = vx * vx + vy * vy;
+    let is_moving = speed_sq.is_finite() && speed_sq > 1e-6;
+
+    PathSteeringOutput {
+        position: [next_x, next_y, next_z],
+        yaw_rad: next_yaw,
+        velocity_xy: [vx, vy],
+        cursor: next_cursor,
+        lookahead_point,
+        wall_clearance_xy: wall_xy,
+        is_moving,
+    }
+}
+
+impl PatrolLoopState {
+    /// Like [`Self::step`], but applies smooth corner-cutting look-ahead (`~48 uu`) on
+    /// pass-through patrol nodes (`dwell_sec == 0.0`) plus optional lateral wall-clearance
+    /// repulsion while still honoring idle dwells (`dwell_sec > 0.0`; `UNVERIFIED` host stand-in).
+    pub fn step_with_lookahead(
+        &mut self,
+        cfg: &PatrolLoopConfig,
+        lookahead_uu: f64,
+        target_ground_z: Option<f64>,
+        wall_hints: &[WallClearanceHint],
+        separation_xy: [f64; 2],
+        dt_sec: f64,
+    ) -> PatrolStepResult {
+        self.sanitize_state();
+        if self.is_dwelling {
+            return self.step(cfg, target_ground_z, separation_xy, dt_sec);
+        }
+        let Some(&node) = self.nodes.get(self.current_index) else {
+            return self.step(cfg, target_ground_z, separation_xy, dt_sec);
+        };
+        if node.dwell_sec > 0.0 {
+            return self.step(cfg, target_ground_z, separation_xy, dt_sec);
+        }
+
+        let waypoints: Vec<V3> = self.nodes.iter().map(|n| n.position).collect();
+        let prev_idx = self.current_index;
+        let steer_cfg = PathSteeringConfig {
+            lookahead_uu,
+            arrival_radius_uu: node.arrival_radius_uu,
+            move_speed_uu: cfg.walk_speed_uu,
+            max_turn_rate_rad_per_sec: cfg.max_turn_rate_rad_per_sec,
+            min_turn_speed_scale: cfg.min_speed_turn_scale,
+            max_step_up_uu: cfg.max_step_up_uu,
+            max_step_down_uu: cfg.max_step_down_uu,
+            max_z_speed_uu: cfg.max_z_speed_uu,
+            closed_loop: cfg.closed_loop,
+            ..PathSteeringConfig::default()
+        };
+        let cursor = PatrolCursor {
+            waypoint_index: self.current_index,
+            laps_completed: self.laps_completed,
+            completed: false,
+        };
+        let out = steer_along_path(
+            &waypoints,
+            cursor,
+            self.position,
+            self.yaw_rad,
+            target_ground_z,
+            wall_hints,
+            separation_xy,
+            &steer_cfg,
+            dt_sec,
+        );
+        self.position = out.position;
+        self.yaw_rad = out.yaw_rad;
+        self.current_index = out.cursor.waypoint_index;
+        self.laps_completed = out.cursor.laps_completed;
+        let arrived_node = if out.cursor.waypoint_index != prev_idx || out.cursor.completed {
+            Some(prev_idx)
+        } else {
+            None
+        };
+        PatrolStepResult {
+            position: self.position,
+            yaw_rad: self.yaw_rad,
+            velocity_xy: out.velocity_xy,
+            arrived_node,
+            is_dwelling: false,
+            laps_completed: self.laps_completed,
+        }
     }
 }
 

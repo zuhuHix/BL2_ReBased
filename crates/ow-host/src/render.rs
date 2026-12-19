@@ -747,6 +747,9 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let is_mountain_distant = (mat_flags & 4u) != 0u;
     let is_master_world_vcolor = (mat_flags & 8u) != 0u;
     let is_grafitto_decal = (mat_flags & 16u) != 0u;
+    let is_translucent_glass = (mat_flags & 32u) != 0u;
+    let is_translucent_water = (mat_flags & 64u) != 0u;
+    let is_frozen_ice_sheen = (mat_flags & 128u) != 0u;
 
     let base = texel * material.color;
     if (material.params.z > 0.5 && base.a < material.params.x) {
@@ -1189,6 +1192,29 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
 
         let raw_spec = spec_albedo * (sun_spec + dynamic_spec + static_spec * 0.25) * globals.params.x;
         spec_out = raw_spec / (vec3<f32>(1.0) + raw_spec * 0.35);
+
+        // WC-7: translucent glass/water Fresnel opacity + grazing sky reflection sheen, and subtle
+        // arctic ice specular sheen on non-FrozenLake glacier sheets (UNVERIFIED host approximation).
+        if (is_translucent_glass || is_translucent_water) {
+            let ndotv_fw = clamp(dot(shaded_n, view_dir), 0.0, 1.0);
+            let fres_pow = select(3.5, 3.0, is_translucent_water);
+            let fres_base = max(1.0 - ndotv_fw, 1e-4);
+            let fres_term = pow(fres_base, fres_pow);
+            let min_op = select(0.16, 0.24, is_translucent_water);
+            let max_op = select(0.78, 0.84, is_translucent_water);
+            let fres_alpha = clamp(mix(min_op, max_op, fres_term), 0.06, 0.88);
+            if (out_alpha > 0.001) {
+                out_alpha = clamp(out_alpha * fres_alpha, 0.06, 0.88);
+            }
+            let sky_glint = clamp(globals.sky_upper.rgb, vec3<f32>(0.08), vec3<f32>(0.75));
+            let glint_tint = select(vec3<f32>(0.85, 0.92, 1.0), vec3<f32>(0.72, 0.86, 0.96), is_translucent_water);
+            spec_out = spec_out + sky_glint * glint_tint * (fres_term * 0.28);
+        } else if (is_frozen_ice_sheen && !is_frozen_lake) {
+            let ndotv_ice = clamp(dot(shaded_n, view_dir), 0.0, 1.0);
+            let ice_fres = pow(max(1.0 - ndotv_ice, 1e-4), 3.2);
+            let ice_glint = vec3<f32>(0.58, 0.76, 0.90) * (ice_fres * 0.16);
+            spec_out = spec_out + ice_glint;
+        }
     }
     var diffuse_lit = base_rgb * light;
     if (material.params.y < 0.5 && !is_world_map && !is_grafitto_decal) {
@@ -3031,25 +3057,13 @@ fn material_bytes_with_sky_time_of_day(
             }
             let (_, is_master_world_vcolor) =
                 crate::material::unpack_specular_power_and_master_world(s.specular_power);
-            let mut mat_flags: u32 = 0;
-            if !is_unlit && crate::material::is_frozen_lake_slot(&s.path, &s.diffuse) {
-                mat_flags |= crate::material::MATERIAL_FLAG_FROZEN_LAKE;
-            }
-            if crate::material::is_world_map_slot(&s.path) {
-                mat_flags |= crate::material::MATERIAL_FLAG_WORLD_MAP;
-            }
-            if !is_unlit && crate::material::is_mountain_distant_slot(&s.path) {
-                mat_flags |= crate::material::MATERIAL_FLAG_MOUNTAIN_DISTANT;
-            }
-            if !is_unlit
-                && (mat_flags & crate::material::MATERIAL_FLAG_FROZEN_LAKE) == 0
-                && is_master_world_vcolor
-            {
-                mat_flags |= crate::material::MATERIAL_FLAG_MASTER_WORLD_VCOLOR;
-            }
-            if crate::material::is_grafitto_decal_slot(&s.path) {
-                mat_flags |= crate::material::MATERIAL_FLAG_GRAFITTO_DECAL;
-            }
+            let mat_flags = crate::material::material_shader_flags_for_slot(
+                &s.path,
+                s.blend,
+                is_unlit,
+                &s.diffuse,
+                is_master_world_vcolor,
+            );
             v[13] = mat_flags as f32;
         }
         v[14] = if pass == Pass::Sky || !normal_strength.is_finite() {
