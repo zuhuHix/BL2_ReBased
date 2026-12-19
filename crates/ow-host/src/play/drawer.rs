@@ -1928,6 +1928,10 @@ impl PlayDrawer {
         let world_pickups = &mut self.world_pickups;
         let pending_loot_pickups_3d = &self.pending_loot_pickups_3d;
         let opening_fade_from_white_alpha = self.opening_fade_from_white_alpha;
+        let matinee_fade_alpha = self
+            .matinee_director_camera
+            .as_ref()
+            .and_then(|c| c.fade_alpha);
         let bsp_renderer = &mut self.bsp_renderer;
         let active_respawn_notice = self.active_respawn_notice.as_ref();
         let in_respawn_cinematic = self.down_phase == DownPhase::Respawning
@@ -1961,6 +1965,7 @@ impl PlayDrawer {
         };
         let hide_viewmodel = self.hide_viewmodel_for_scope
             || self.boss_intro_card.is_some()
+            || self.matinee_director_camera.is_some()
             || front_end_menu.is_some()
             || inventory_ui.is_some()
             || vendor_ui.is_some()
@@ -2402,6 +2407,7 @@ impl PlayDrawer {
             r
         };
         append_opening_fade_from_white_rect(&mut rects, size, opening_fade_from_white_alpha);
+        append_matinee_director_fade_rect(&mut rects, size, matinee_fade_alpha);
         if !rects.is_empty() {
             crate::overlay::paint(&mut rgba, size.0, size.1, &rects);
         }
@@ -3182,6 +3188,32 @@ fn append_opening_fade_from_white_rect(
     });
 }
 
+/// Appends a full-screen black Matinee `InterpTrackFade` quad when `fade_alpha > 0.001`
+/// (lane W6B-INT-WIRE-ALL; **UNVERIFIED**).
+fn append_matinee_director_fade_rect(
+    rects: &mut Vec<crate::overlay::Rect>,
+    size: (u32, u32),
+    fade_alpha: Option<f32>,
+) {
+    let Some(alpha) = fade_alpha else {
+        return;
+    };
+    if !(alpha.is_finite() && alpha > 0.001) || size.0 == 0 || size.1 == 0 {
+        return;
+    }
+    let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+    if a == 0 {
+        return;
+    }
+    rects.push(crate::overlay::Rect {
+        x0: 0.0,
+        y0: 0.0,
+        x1: size.0 as f32,
+        y1: size.1 as f32,
+        srgb: [0, 0, 0, a],
+    });
+}
+
 /// Standing player collision capsule half-height (uu above feet; Maya's `CollisionHeight = 80.0`).
 const PLAYER_CAPSULE_HALF_HEIGHT_UU: f64 = 80.0;
 /// Host floor-clearance safety bound (uu above spawn feet) during the `Glacial_P` opening snow wake-up,
@@ -3691,6 +3723,7 @@ impl Drawer for PlayDrawer {
                 arms.sync_unarmed_intro_time(elapsed);
             }
         }
+        self.set_matinee_director_camera(snapshot.matinee_director_camera.clone());
         self.title_card_fov_deg = None;
         if let Some(mut view) = snapshot.view {
             if !view.fly {
@@ -4462,6 +4495,7 @@ impl Drawer for PlayDrawer {
         };
         let hide_viewmodel = self.hide_viewmodel_for_scope
             || self.boss_intro_card.is_some()
+            || self.matinee_director_camera.is_some()
             || self.front_end_menu.is_some()
             || self.inventory_ui.is_some()
             || self.vendor_ui.is_some()
@@ -5000,6 +5034,13 @@ impl Drawer for PlayDrawer {
                 r
             };
             append_opening_fade_from_white_rect(&mut rects, size, self.opening_fade_from_white_alpha);
+            append_matinee_director_fade_rect(
+                &mut rects,
+                size,
+                self.matinee_director_camera
+                    .as_ref()
+                    .and_then(|c| c.fade_alpha),
+            );
             if !rects.is_empty() {
                 overlay.encode(queue, encoder, target, size, &rects);
             }
@@ -5618,6 +5659,7 @@ mod tests {
             visible: true,
             scale_mul: 1.0,
             emissive_tint: [0.0; 3],
+            matinee_driven: false,
         };
         let close_view = ViewPose {
             eye: [340.0, 0.0, 170.0],
@@ -5853,6 +5895,7 @@ mod tests {
             visible: true,
             scale_mul: 1.0,
             emissive_tint: [0.0; 3],
+            matinee_driven: false,
         };
 
         // 1. Waking snapshot applies low wake-up camera offset + pitch, syncs arms_time, and
@@ -6089,6 +6132,7 @@ mod tests {
             visible: true,
             scale_mul: 1.0,
             emissive_tint: [0.0; 3],
+            matinee_driven: false,
         }];
         drawer.snapshot(&snap);
         let waking_view = drawer.view.expect("waking view");
@@ -6119,13 +6163,16 @@ mod tests {
             fade_alpha: Some(0.25),
             color_scale: Some([1.0, 0.9, 0.8]),
         };
-        drawer.set_matinee_director_camera(Some(cam_state));
+        snap.matinee_director_camera = Some(cam_state);
         drawer.snapshot(&snap);
         let dir_view = drawer.view.expect("director view");
         assert_eq!(dir_view.eye, [420.0, -80.0, 210.0]);
         assert_eq!(dir_view.rotation, Rotator::new(100, 16384, 0));
         assert_eq!(drawer.title_card_fov_deg, Some(45.0));
-        drawer.set_matinee_director_camera(None);
+        snap.matinee_director_camera = None;
+        drawer.snapshot(&snap);
+        assert!(drawer.matinee_director_camera.is_none());
+        assert!(drawer.title_card_fov_deg.is_none());
     }
 
     #[test]
@@ -6468,6 +6515,105 @@ mod tests {
             (off_stand[2] - 7.8).abs() < 1e-2,
             "positive stand-up Z offset must pass through unmodified, got {off_stand:?}"
         );
+    }
+
+    #[test]
+    fn w6b_play_drawer_syncs_snapshot_matinee_director_camera_fade_and_matinee_driven_offset() {
+        let plan = DrawPlan {
+            meshes: Vec::new(),
+            slots: Vec::new(),
+            lightings: Vec::new(),
+            batches: Vec::new(),
+            dynamic_placements: DetMap::new(),
+            stats: crate::draw::PlanStats::default(),
+        };
+        let dummy_tex: TextureSource = Box::new(|_| Err("unused".to_string()));
+        let mut drawer = PlayDrawer::new(
+            plan,
+            Lighting::viewer(),
+            dummy_tex,
+            None,
+            None,
+            None,
+            Rc::new(RefCell::new(PlayDrawReport::default())),
+        );
+        let base_view = ViewPose {
+            eye: [10.0, 20.0, 150.0],
+            rotation: Rotator::new(0, 0, 0),
+            fly: false,
+        };
+        let mut synth_space = ow_object::heap::ObjectSpace::new();
+        let cam_cls = synth_space
+            .classes
+            .define("Engine.CameraActor", None, Vec::new())
+            .expect("define CameraActor");
+        let cam_ref = synth_space
+            .alloc(cam_cls, "EyeRipCam", None, ow_object::heap::Origin::Runtime)
+            .expect("alloc EyeRipCam");
+        let cam_state = crate::world::matinee::DirectorCameraState {
+            view_target: cam_ref,
+            camera_group: "Camera".to_string(),
+            transition_time: 0.0,
+            location: [100.0, 200.0, 900.0],
+            rotation: Rotator::new(-12000, 8192, 0),
+            fov_angle_deg: Some(70.0),
+            fade_alpha: Some(0.6),
+            color_scale: Some([1.0, 1.0, 1.0]),
+        };
+
+        let mut snap = Snapshot::default();
+        snap.view = Some(base_view);
+        snap.matinee_director_camera = Some(cam_state.clone());
+        let mut matinee_actor = StoryActorDrawInstance::new(
+            "eye_rip_knuckle_dragger_prop",
+            ow_assets::story_cast::StoryActorArchetype::BossKnuckleDragger,
+            [560.0, 0.0, 1280.0],
+            0.5,
+        );
+        matinee_actor.matinee_driven = true;
+        let grounded_actor = StoryActorDrawInstance::new(
+            "grounded_npc",
+            ow_assets::story_cast::StoryActorArchetype::Claptrap,
+            [120.0, 0.0, 0.0],
+            0.0,
+        );
+        assert_eq!(matinee_actor.effective_ground_offset_z_uu(-45.0), 0.0);
+        assert_eq!(grounded_actor.effective_ground_offset_z_uu(-45.0), -45.0);
+        snap.story_actors = vec![matinee_actor, grounded_actor];
+
+        drawer.snapshot(&snap);
+        let dir_view = drawer.view.expect("director view");
+        assert_eq!(dir_view.eye, cam_state.location);
+        assert_eq!(dir_view.rotation, cam_state.rotation);
+        assert_eq!(drawer.title_card_fov_deg, Some(70.0));
+        assert_eq!(
+            drawer
+                .matinee_director_camera
+                .as_ref()
+                .and_then(|c| c.fade_alpha),
+            Some(0.6)
+        );
+
+        // Verify Matinee fade quad helper emits black quad for valid alpha and ignores bad inputs.
+        let mut rects = Vec::new();
+        append_matinee_director_fade_rect(&mut rects, (1280, 720), Some(0.6));
+        assert_eq!(rects.len(), 1);
+        assert_eq!(rects[0].srgb, [0, 0, 0, 153]);
+        rects.clear();
+        for bad in [None, Some(0.0), Some(-1.0), Some(f32::NAN), Some(f32::INFINITY)] {
+            append_matinee_director_fade_rect(&mut rects, (1280, 720), bad);
+        }
+        assert!(
+            rects.is_empty(),
+            "zero/negative/non-finite fade_alpha must emit no rect"
+        );
+
+        // Clearing Snapshot::matinee_director_camera restores normal view & clears FOV override.
+        snap.matinee_director_camera = None;
+        drawer.snapshot(&snap);
+        assert!(drawer.matinee_director_camera.is_none());
+        assert!(drawer.title_card_fov_deg.is_none());
+        assert_eq!(drawer.view.expect("restored base view").eye, base_view.eye);
     }
 }
 
