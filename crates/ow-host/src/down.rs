@@ -1237,6 +1237,23 @@ fn standalone_station_obj_ref() -> ObjRef {
     })
 }
 
+/// Cooked `StationTeleporterExitPoint` transform (`location` uu + UE3 `rotation`) registered on
+/// [`HostPlayDownRuntime`] for round-robin New-U station respawn selection
+/// (`docs/verification/SLICE_GATE.md:123-127`; exact counter-advancement rule on initial load
+/// remains **UNVERIFIED**).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RespawnExitPoint {
+    pub location: [f64; 3],
+    pub rotation: Rotator,
+}
+
+impl RespawnExitPoint {
+    /// Creates a new cooked respawn exit transform.
+    pub const fn new(location: [f64; 3], rotation: Rotator) -> Self {
+        Self { location, rotation }
+    }
+}
+
 /// Self-contained, VM-optional interactive Fight-For-Your-Life (FFYL), Second Wind, and New-U Respawn runtime
 /// alongside [`DownController`] (AI-assisted (Antigravity / Gemini 4 Neon); host stand-in timings are **UNVERIFIED**).
 #[derive(Debug, Clone, PartialEq)]
@@ -1259,6 +1276,11 @@ pub struct HostPlayDownRuntime {
     respawn_cash_before_fee: u32,
     respawn_strings: RespawnDialogStrings,
     pending_cost_notice: Option<RespawnCostNotice>,
+    respawn_exit_points: Vec<RespawnExitPoint>,
+    next_respawn_exit_index: usize,
+    last_respawn_exit_index: Option<usize>,
+    last_respawn_fee: Option<u32>,
+    last_respawn_remaining_cash: Option<u32>,
     health_gate: HealthGateTimer,
     config: HostPlayDownConfig,
 }
@@ -1329,18 +1351,82 @@ impl HostPlayDownRuntime {
             respawn_cash_before_fee: 0,
             respawn_strings: RespawnDialogStrings::clean_room_fallback(),
             pending_cost_notice: None,
+            respawn_exit_points: Vec::new(),
+            next_respawn_exit_index: 0,
+            last_respawn_exit_index: None,
+            last_respawn_fee: None,
+            last_respawn_remaining_cash: None,
             health_gate: HealthGateTimer::new(),
             config,
         }
     }
 
-    /// Updates the New-U respawn station transform; ignores coordinates that are non-finite or overflow `f32`.
+    /// Updates the fallback single New-U respawn station transform; ignores coordinates that are
+    /// non-finite or overflow `f32`.
     pub fn set_respawn_station(&mut self, location: [f64; 3], rotation: Rotator) {
         if !is_valid_station_location(location) {
             return;
         }
         self.config.respawn_station_location = location;
         self.config.respawn_station_rotation = rotation;
+    }
+
+    /// Builder configuring cooked `StationTeleporterExitPoint`s for round-robin New-U respawn
+    /// selection (`exit 1` on first respawn after initial start at `exit 0` per
+    /// `docs/verification/SLICE_GATE.md:123-127`, wrapping cleanly modulo `len`; **UNVERIFIED**
+    /// counter rule). Non-finite exit coordinates are filtered out; passing an empty list reverts
+    /// cleanly to [`Self::set_respawn_station`].
+    pub fn with_respawn_exit_points(
+        mut self,
+        exits: impl IntoIterator<Item = RespawnExitPoint>,
+    ) -> Self {
+        self.set_respawn_exit_points(exits);
+        self
+    }
+
+    /// Replaces the ordered cooked `StationTeleporterExitPoint` list used for round-robin New-U
+    /// respawns (`exit 1` on first respawn when `len > 1`, `exit 0` when `len == 1`). Non-finite
+    /// locations are ignored; passing an empty iterator reverts to the single fallback station.
+    pub fn set_respawn_exit_points(
+        &mut self,
+        exits: impl IntoIterator<Item = RespawnExitPoint>,
+    ) {
+        self.respawn_exit_points = exits
+            .into_iter()
+            .filter(|e| is_valid_station_location(e.location))
+            .collect();
+        self.next_respawn_exit_index = if self.respawn_exit_points.len() > 1 {
+            1
+        } else {
+            0
+        };
+        self.last_respawn_exit_index = None;
+    }
+
+    /// Registered cooked `StationTeleporterExitPoint`s for round-robin New-U respawn selection.
+    pub fn respawn_exit_points(&self) -> &[RespawnExitPoint] {
+        &self.respawn_exit_points
+    }
+
+    /// Zero-based index inside [`Self::respawn_exit_points`] that the next New-U respawn will pick
+    /// (`1` after registering `>= 2` exits so the first respawn after start never reuses exit `0`).
+    pub fn next_respawn_exit_index(&self) -> usize {
+        self.next_respawn_exit_index
+    }
+
+    /// Zero-based exit index used by the most recent completed New-U respawn, if any.
+    pub fn last_respawn_exit_index(&self) -> Option<usize> {
+        self.last_respawn_exit_index
+    }
+
+    /// 7% New-U reconstruction fee reported on the most recent completed respawn, if any.
+    pub fn last_respawn_fee(&self) -> Option<u32> {
+        self.last_respawn_fee
+    }
+
+    /// Remaining cash after deducting the 7% New-U fee on the most recent completed respawn.
+    pub fn last_respawn_remaining_cash(&self) -> Option<u32> {
+        self.last_respawn_remaining_cash
     }
 
     /// Current down/respawn lifecycle phase.
@@ -2280,22 +2366,39 @@ impl HostPlayDownRuntime {
         }
     }
 
-    fn build_respawn_handoff(&self) -> RespawnHandoff {
-        let loc = self.config.respawn_station_location;
+    fn build_respawn_handoff(&mut self) -> RespawnHandoff {
+        let (exit_point_index, loc, rot) = if !self.respawn_exit_points.is_empty() {
+            let len = self.respawn_exit_points.len();
+            let idx = self.next_respawn_exit_index % len;
+            let exit = self.respawn_exit_points[idx];
+            self.last_respawn_exit_index = Some(idx);
+            self.next_respawn_exit_index = (idx + 1) % len;
+            (idx, exit.location, exit.rotation)
+        } else {
+            self.last_respawn_exit_index = Some(0);
+            (
+                0,
+                self.config.respawn_station_location,
+                self.config.respawn_station_rotation,
+            )
+        };
+        let fee = compute_new_u_fee(self.respawn_cash_before_fee);
+        self.last_respawn_fee = Some(fee);
+        self.last_respawn_remaining_cash = Some(self.respawn_cash_before_fee.saturating_sub(fee));
         let station_ref = standalone_station_obj_ref();
         RespawnHandoff {
             source: StationSelectionSource::ActiveStation,
             station_actor: None,
             teleport_dest: station_ref,
             exit_point: station_ref,
-            exit_point_index: 0,
+            exit_point_index,
             location: [loc[0] as f32, loc[1] as f32, loc[2] as f32],
-            rotation: self.config.respawn_station_rotation,
+            rotation: rot,
             restored_health: Some(self.config.down_config.respawn_health_fraction),
             max_health: Some(1.0),
             restored_shield: Some(self.config.down_config.respawn_shield_fraction),
             max_shield: Some(1.0),
-            respawn_fee: None,
+            respawn_fee: Some(i64::from(fee)),
         }
     }
 }
@@ -4073,5 +4176,80 @@ mod health_gate_tests {
         assert_eq!(tiny_gate.apply_ai_health_damage(100.0, 100.0, f32::NAN, false), 0.0);
         assert_eq!(tiny_gate.apply_ai_health_damage(100.0, 100.0, -5.0, false), 0.0);
         assert!(!tiny_gate.is_active());
+    }
+
+    #[test]
+    fn host_play_down_round_robin_exits_start_at_exit_1_wrap_and_report_7pct_fee() {
+        let exits = [
+            RespawnExitPoint::new([100.0, 0.0, 50.0], Rotator::new(0, 0, 0)),
+            RespawnExitPoint::new([200.0, 0.0, 50.0], Rotator::new(0, 16384, 0)),
+            RespawnExitPoint::new([300.0, 0.0, 50.0], Rotator::new(0, 32768, 0)),
+            RespawnExitPoint::new([400.0, 0.0, 50.0], Rotator::new(0, -16384, 0)),
+        ];
+        let mut cfg = HostPlayDownConfig::default();
+        cfg.base_ffyl_duration_sec = 0.5;
+        cfg.min_ffyl_duration_sec = 0.5;
+        cfg.bleed_out_anim_sec = 0.25;
+        cfg.respawn_hold_sec = 0.25;
+        cfg.rerez_duration_sec = 0.0;
+
+        // Include a non-finite exit to verify sanitization skips invalid entries cleanly.
+        let mut with_bad = exits.to_vec();
+        with_bad.push(RespawnExitPoint::new([f64::NAN, 0.0, 0.0], Rotator::default()));
+
+        let mut rt = HostPlayDownRuntime::new(cfg).with_respawn_exit_points(with_bad);
+        assert_eq!(rt.respawn_exit_points().len(), 4);
+        // Per SLICE_GATE.md:123-127, initial spawn uses exit 0 so first respawn picks exit 1.
+        assert_eq!(rt.next_respawn_exit_index(), 1);
+        assert_eq!(rt.last_respawn_exit_index(), None);
+
+        let expected_sequence = [1usize, 2, 3, 0, 1];
+        let mut cash = 1000u32;
+        for &expected_idx in &expected_sequence {
+            rt.set_respawn_cash_before_fee(cash);
+            let expected_fee = compute_new_u_fee(cash);
+            let mut hp = 100.0_f32;
+            assert!(rt.force_down(&mut hp).entered_ffyl);
+            let ev = rt.step(1.5);
+            let handoff = ev.respawn_handoff.expect("respawn handoff");
+            assert_eq!(handoff.exit_point_index, expected_idx);
+            assert_eq!(
+                handoff.location,
+                [
+                    exits[expected_idx].location[0] as f32,
+                    exits[expected_idx].location[1] as f32,
+                    exits[expected_idx].location[2] as f32,
+                ]
+            );
+            assert_eq!(handoff.rotation, exits[expected_idx].rotation);
+            assert_eq!(handoff.respawn_fee, Some(i64::from(expected_fee)));
+            assert_eq!(rt.last_respawn_exit_index(), Some(expected_idx));
+            assert_eq!(rt.last_respawn_fee(), Some(expected_fee));
+            assert_eq!(rt.last_respawn_remaining_cash(), Some(cash - expected_fee));
+
+            let notice = rt.take_respawn_cost_notice().expect("cost notice");
+            assert_eq!(notice.fee, expected_fee);
+            assert_eq!(notice.remaining_cash, cash - expected_fee);
+            cash = notice.remaining_cash;
+        }
+
+        // Single exit wraps cleanly at index 0.
+        rt.set_respawn_exit_points([exits[0]]);
+        assert_eq!(rt.next_respawn_exit_index(), 0);
+        let mut hp = 100.0_f32;
+        let _ = rt.force_down(&mut hp);
+        let single_handoff = rt.step(1.5).respawn_handoff.expect("single exit handoff");
+        assert_eq!(single_handoff.exit_point_index, 0);
+        assert_eq!(single_handoff.location, [100.0, 0.0, 50.0]);
+
+        // Clearing exit list reverts cleanly to fallback `set_respawn_station`.
+        let fallback_loc = [999.0, -50.0, 25.0];
+        rt.set_respawn_station(fallback_loc, Rotator::new(0, 8192, 0));
+        rt.set_respawn_exit_points(std::iter::empty());
+        let _ = rt.force_down(&mut hp);
+        let fb_handoff = rt.step(1.5).respawn_handoff.expect("fallback handoff");
+        assert_eq!(fb_handoff.exit_point_index, 0);
+        assert_eq!(fb_handoff.location, [999.0, -50.0, 25.0]);
+        assert_eq!(fb_handoff.rotation, Rotator::new(0, 8192, 0));
     }
 }

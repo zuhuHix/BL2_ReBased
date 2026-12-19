@@ -5514,24 +5514,42 @@ impl BossIntroCardSpec {
 /// compositing is wired.
 pub fn early_game_boss_intro_spec(boss_key: &str) -> Option<BossIntroCardSpec> {
     match boss_key.trim().to_ascii_lowercase().as_str() {
-        "knuckle_dragger" => Some(BossIntroCardSpec::new(
-            "knuckle_dragger",
-            "KNUCKLE DRAGGER",
-            String::new(),
-            BossIntroCardTheme::ArcticBeast,
-        ).with_duration(BOSS_TITLE_WINDOW_SEC)),
-        "boom_bewm" => Some(BossIntroCardSpec::new(
-            "boom_bewm",
-            "BOOM & BEWM",
-            String::new(),
-            BossIntroCardTheme::CrimsonBandit,
-        )),
-        "captain_flynt" => Some(BossIntroCardSpec::new(
-            "captain_flynt",
-            "CAPTAIN FLYNT",
-            String::new(),
-            BossIntroCardTheme::PyroCaptain,
-        )),
+        "knuckle_dragger" => Some(
+            BossIntroCardSpec::new(
+                "knuckle_dragger",
+                "KNUCKLE DRAGGER",
+                String::new(),
+                BossIntroCardTheme::ArcticBeast,
+            )
+            .with_duration(BOSS_TITLE_WINDOW_SEC),
+        ),
+        "sir_hammerlock" => Some(
+            BossIntroCardSpec::new(
+                "sir_hammerlock",
+                "SIR HAMMERLOCK",
+                String::new(),
+                BossIntroCardTheme::HyperionGold,
+            )
+            .with_duration(BOSS_TITLE_WINDOW_SEC),
+        ),
+        "boom_bewm" => Some(
+            BossIntroCardSpec::new(
+                "boom_bewm",
+                "BOOM & BEWM",
+                String::new(),
+                BossIntroCardTheme::CrimsonBandit,
+            )
+            .with_duration(BOSS_TITLE_WINDOW_SEC),
+        ),
+        "captain_flynt" => Some(
+            BossIntroCardSpec::new(
+                "captain_flynt",
+                "CAPTAIN FLYNT",
+                String::new(),
+                BossIntroCardTheme::PyroCaptain,
+            )
+            .with_duration(BOSS_TITLE_WINDOW_SEC),
+        ),
         _ => None,
     }
 }
@@ -9149,22 +9167,30 @@ mod tests {
         assert!(kd.tagline.is_empty(), "early boss intro must not invent host tagline text");
         assert_eq!(kd.duration_sec, BOSS_TITLE_WINDOW_SEC);
 
+        let hl = early_game_boss_intro_spec("sir_hammerlock").expect("sir_hammerlock spec");
+        assert_eq!(hl.boss_id, "sir_hammerlock");
+        assert_eq!(hl.theme, BossIntroCardTheme::HyperionGold);
+        assert!(!hl.title.trim().is_empty());
+        assert!(hl.tagline.is_empty(), "early boss intro must not invent host tagline text");
+        assert!((hl.duration_sec - BOSS_TITLE_WINDOW_SEC).abs() < 1e-6);
+
         let bb = early_game_boss_intro_spec("boom_bewm").expect("boom_bewm spec");
         assert_eq!(bb.boss_id, "boom_bewm");
         assert_eq!(bb.theme, BossIntroCardTheme::CrimsonBandit);
         assert!(!bb.title.trim().is_empty());
         assert!(bb.tagline.is_empty(), "early boss intro must not invent host tagline text");
-        assert!((bb.duration_sec - BOSS_INTRO_DEFAULT_DURATION_SEC).abs() < 1e-6);
+        assert!((bb.duration_sec - BOSS_TITLE_WINDOW_SEC).abs() < 1e-6);
 
         let cf = early_game_boss_intro_spec("captain_flynt").expect("captain_flynt spec");
         assert_eq!(cf.boss_id, "captain_flynt");
         assert_eq!(cf.theme, BossIntroCardTheme::PyroCaptain);
         assert!(!cf.title.trim().is_empty());
         assert!(cf.tagline.is_empty(), "early boss intro must not invent host tagline text");
-        assert!((cf.duration_sec - BOSS_INTRO_DEFAULT_DURATION_SEC).abs() < 1e-6);
+        assert!((cf.duration_sec - BOSS_TITLE_WINDOW_SEC).abs() < 1e-6);
 
         // Case-insensitive and whitespace-trimmed lookup works cleanly.
         assert_eq!(early_game_boss_intro_spec("  Knuckle_Dragger "), Some(kd));
+        assert_eq!(early_game_boss_intro_spec("  Sir_Hammerlock "), Some(hl));
         assert_eq!(early_game_boss_intro_spec("BOOM_BEWM"), Some(bb));
         assert_eq!(early_game_boss_intro_spec("Captain_Flynt"), Some(cf));
 
