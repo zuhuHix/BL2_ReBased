@@ -39,11 +39,12 @@ use crate::fast_travel_movie::{
 use crate::frame::Mat4;
 use crate::hud_movie::{
     Bl2HudDriver, Bl2HudSkillClassOverlay, Bl2HudState, EchoCallerHudState, EnemyBarHealthKind,
-    EnemyBarThreatKind, HUD_PREWARM_FRAMES, HUD_STAGE_CX, HUD_STAGE_CY, HUD_STAGE_HEIGHT,
-    HUD_STAGE_WIDTH, HUD_WAYPOINT_MIN_DISTANCE_M, HUD_WAYPOINT_SCALE_MAX, HUD_WAYPOINT_SCALE_MIN,
-    HudBootupHudState, HudGroundLootCardView, HudMinimapMetadata, HudReloadPromptStrings,
-    HudVaultHunterIcon, MissionFanfareHudState, MissionTrackerState, UsePromptState,
-    WorldDiscoveryHudState, WorldWaypointHudState, bar_frame_down, enemy_bar_frame_down, xp_frame,
+    EnemyBarThreatKind, HUD_MAX_XP_POPUPS, HUD_PREWARM_FRAMES, HUD_STAGE_CX, HUD_STAGE_CY,
+    HUD_STAGE_HEIGHT, HUD_STAGE_WIDTH, HUD_WAYPOINT_MIN_DISTANCE_M, HUD_WAYPOINT_SCALE_MAX,
+    HUD_WAYPOINT_SCALE_MIN, HudBootupHudState, HudGroundLootCardView, HudMinimapMetadata,
+    HudReloadPromptStrings, HudVaultHunterIcon, MissionFanfareHudState, MissionTrackerState,
+    UsePromptState, WorldDiscoveryHudState, WorldWaypointHudState, bar_frame_down,
+    enemy_bar_frame_down, xp_frame,
 };
 use crate::inventory::{InventoryAmmoView, InventoryOverlayView, InventoryPanelFocus};
 use crate::inventory_movie::{
@@ -87,11 +88,12 @@ pub const HUD_STEP_INTERVAL_SECS: f32 = 1.0 / 60.0;
 /// Phaselock, hit arrows, prompts, FFYL) still refresh immediately on that exact frame.
 pub const HUD_ACTIVE_REFRESH_INTERVAL_SEC: f32 = 1.0 / 30.0;
 
-/// Idle refresh cap for Borderlands 2's Scaleform `UI_HUD.HUD` movie when the pushed
+/// Idle refresh policy for Borderlands 2's Scaleform `UI_HUD.HUD` movie when the pushed
 /// [`Bl2HudState`] is unchanged, viewport size is unchanged, and no transient HUD animation is
-/// active (`1 / 15 s` = 15 Hz; **UNVERIFIED** host frame-pacing stand-in). Intermediate frames
-/// reuse the already-rendered cached `wgpu::Texture` directly via `UiCompositor`.
-pub const HUD_IDLE_REFRESH_INTERVAL_SEC: f32 = 1.0 / 15.0;
+/// active (`f32::INFINITY` = strictly event-driven with `0` idle Ruffle rasterizations/sec;
+/// **UNVERIFIED** host frame-pacing stand-in). Intermediate frames reuse the already-rendered
+/// cached `wgpu::Texture` directly via `UiCompositor`.
+pub const HUD_IDLE_REFRESH_INTERVAL_SEC: f32 = f32::INFINITY;
 
 /// Upper bound on accumulated `dt` passed into a single Ruffle HUD advance after a frame stall.
 const MAX_HUD_ADVANCE_DT_SECS: f32 = 0.25;
@@ -443,6 +445,20 @@ pub fn bl2_hud_state_from_sim_snapshot(snapshot: &Snapshot) -> Bl2HudState {
         }
     }
     state.world_waypoint = project_snapshot_waypoint_to_hud(snapshot, None);
+    state.xp_popups = snapshot
+        .xp_popups
+        .iter()
+        .filter(|p| {
+            p.xp_amount > 0
+                && p.age_s.is_finite()
+                && p.max_age_s.is_finite()
+                && p.max_age_s > 0.0
+                && p.age_s >= 0.0
+                && p.age_s <= p.max_age_s
+        })
+        .take(HUD_MAX_XP_POPUPS)
+        .map(|p| (p.xp_amount, (p.age_s / p.max_age_s).clamp(0.0, 1.0)))
+        .collect();
     state
 }
 
@@ -850,6 +866,34 @@ struct DiscreteHudKey {
     dialog_subtitle: Option<(String, String)>,
     hud_booted: bool,
     world_waypoint: Option<(i32, i32, bool, i32, i8, bool, u16)>,
+    xp_popups_summary: u64,
+}
+
+/// Compact deterministic FNV-1a summary of active `(amount, age)` XP popups (capped at
+/// [`HUD_MAX_XP_POPUPS`]), hashing valid count + amounts so popup spawn/stack/expiry trigger an
+/// immediate frame-0 re-render while smooth rise/fade ages pace at 30 Hz via
+/// [`hud_has_active_animation`].
+fn hash_xp_popups_summary(popups: &[(u32, f32)]) -> u64 {
+    let mut count = 0u64;
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &(amount, age) in popups {
+        if count as usize >= HUD_MAX_XP_POPUPS {
+            break;
+        }
+        if amount == 0 || !age.is_finite() || !(0.0..=1.0).contains(&age) {
+            continue;
+        }
+        count += 1;
+        for b in amount.to_le_bytes() {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    if count == 0 {
+        0
+    } else {
+        hash ^ (count << 56)
+    }
 }
 
 impl DiscreteHudKey {
@@ -983,6 +1027,7 @@ impl DiscreteHudKey {
                     )
                 })
             }),
+            xp_popups_summary: hash_xp_popups_summary(&state.xp_popups),
         }
     }
 }
@@ -1132,7 +1177,7 @@ enum HudFrameAction {
 }
 
 /// Returns `true` when gameplay HUD state has an active transient animation or continuous float
-/// delta that warrants `30-60 Hz` pacing instead of `15 Hz` idle caching
+/// delta that warrants `30-60 Hz` pacing instead of zero-churn event-driven idle caching
 /// ([`HUD_IDLE_REFRESH_INTERVAL_SEC`]; **UNVERIFIED** host heuristic).
 #[allow(clippy::too_many_arguments)]
 fn hud_has_active_animation(
@@ -1157,6 +1202,7 @@ fn hud_has_active_animation(
             || d.has_active_subtitle_pagination()
             || d.is_hud_bootup_playing()
             || d.is_echo_closing()
+            || d.has_active_transient_animation()
     }) {
         return true;
     }
@@ -1177,6 +1223,7 @@ fn hud_has_active_animation(
                 || cur.skill_active_remaining.is_some()
                 || (cur.skill_cooldown_remaining.is_finite() && cur.skill_cooldown_remaining > 0.0)
                 || !cur.active_buffs.is_empty()
+                || !cur.xp_popups.is_empty()
                 || matches!(cur.down_phase, DownPhase::Downed | DownPhase::BleedingOut)
                 || cur.second_wind_active
                 || cur.shield_breaking_pulse
@@ -1226,11 +1273,11 @@ const MAX_PENDING_SPECIAL_UI_SOUNDS: usize = 32;
 enum CadenceMode {
     /// Non-BL2 synthetic movies (`--ui-swf`, `--slice-gate --windowed`): advance and render every frame.
     EveryFrame,
-    /// Gameplay BL2 HUD (`UI_HUD.HUD`): dirty-cached two-tier refresh — immediate on first frame,
-    /// deterministic `dt == 0.0` screenshot, resize, or high-priority discrete state change;
+    /// Gameplay BL2 HUD (`UI_HUD.HUD`): dirty-cached event-driven refresh — immediate on first
+    /// frame, deterministic `dt == 0.0` screenshot, resize, or high-priority discrete state change;
     /// capped at 30 Hz ([`HUD_ACTIVE_REFRESH_INTERVAL_SEC`]) during smooth continuous motion /
-    /// transient HUD animations and 15 Hz ([`HUD_IDLE_REFRESH_INTERVAL_SEC`]) while idle
-    /// (**UNVERIFIED** host frame-pacing stand-in).
+    /// transient HUD animations and `0` idle rasterizations/sec when idle (`active_motion == false`;
+    /// **UNVERIFIED** host frame-pacing stand-in).
     HudThrottled { active_motion: bool },
     /// Gameplay BL2 HUD during active `p1.outerequip` ground-loot card slide-in/out tween:
     /// capped at `60 Hz` ([`HUD_STEP_INTERVAL_SECS`]) for smooth 6-frame card motion (**UNVERIFIED**).
@@ -1323,17 +1370,14 @@ impl HudCadence {
                     DiscreteKeyInput::Unused => self.last_discrete_key.is_some(),
                     DiscreteKeyInput::Key(k) => self.last_discrete_key.as_ref() != Some(k),
                 };
-                let refresh_interval = if active_motion {
-                    HUD_ACTIVE_REFRESH_INTERVAL_SEC
-                } else {
-                    HUD_IDLE_REFRESH_INTERVAL_SEC
-                };
+                let active_timer_due =
+                    active_motion && self.dt_accum >= HUD_ACTIVE_REFRESH_INTERVAL_SEC;
                 let needs_render = self.dirty
                     || !has_valid_cache
                     || size_changed
                     || deterministic_zero_dt
                     || discrete_changed
-                    || self.dt_accum >= refresh_interval;
+                    || active_timer_due;
 
                 if needs_render {
                     let advance_dt = self.dt_accum;
@@ -5684,7 +5728,7 @@ mod tests {
     }
 
     #[test]
-    fn hud_cadence_renders_first_frame_and_throttles_idle_15hz_and_active_30hz() {
+    fn hud_cadence_renders_first_frame_zero_idle_churn_and_active_30hz() {
         let mut cadence = HudCadence::default();
         let mut state = sample_state();
         let key0 = hud_key(&state, None);
@@ -5701,9 +5745,9 @@ mod tests {
             HudFrameAction::Render { advance_dt: 0.0 }
         );
 
-        // Unchanged idle state at 60 fps (16 ms frames) reuses cache for 4 frames (64 ms < 1/15 s)
-        // and only re-renders once accumulated dt reaches 15 Hz (66.67 ms).
-        for i in 1..=4 {
+        // Unchanged idle state (`active_motion == false`) must incur ZERO idle Ruffle
+        // rasterizations even across 120 frames (~2.0 s) at 60 fps.
+        for i in 1..=120 {
             assert_eq!(
                 cadence.decide(
                     0.016,
@@ -5713,29 +5757,26 @@ mod tests {
                     DiscreteKeyInput::Unchanged
                 ),
                 HudFrameAction::ReuseCache,
-                "idle frame {i} ({} ms) should reuse cache below 15 Hz threshold",
+                "idle frame {i} ({} ms) must reuse cache with 0 idle Ruffle churn",
                 i * 16
             );
         }
-        match cadence.decide(
-            0.016,
-            CadenceMode::HudThrottled { active_motion: false },
-            true,
-            false,
-            DiscreteKeyInput::Unchanged,
-        ) {
-            HudFrameAction::Render { advance_dt } => {
-                assert!(
-                    (advance_dt - 0.080).abs() < 1e-5,
-                    "expected accumulated idle advance_dt ~0.080, got {advance_dt}"
-                );
-            }
-            HudFrameAction::ReuseCache => panic!("expected Render once idle dt >= 1/15 s"),
-        }
 
-        // Smooth continuous motion (e.g., decaying crosshair_bloom) caps re-rasterization to 30 Hz
-        // (1/30 s = 33.33 ms): 16 ms reuses cache, 2nd 16 ms (32 ms) still reuses, 3rd (48 ms) renders.
+        // Transitioning into smooth continuous motion (e.g. decaying crosshair_bloom) renders once
+        // accumulated dt >= 1/30 s (consuming clamped accumulated dt), then paces strictly at 30 Hz
+        // (16 ms -> cache, 32 ms -> cache, 48 ms -> render).
         state.crosshair_bloom = 0.25;
+        assert_eq!(
+            cadence.decide(
+                0.016,
+                CadenceMode::HudThrottled { active_motion: true },
+                true,
+                false,
+                hud_key(&state, None)
+            ),
+            HudFrameAction::Render { advance_dt: MAX_HUD_ADVANCE_DT_SECS }
+        );
+        state.crosshair_bloom = 0.20;
         assert_eq!(
             cadence.decide(
                 0.016,
@@ -5770,7 +5811,7 @@ mod tests {
             HudFrameAction::Render { advance_dt } => {
                 assert!(
                     (advance_dt - 0.048).abs() < 1e-5,
-                    "expected accumulated active advance_dt ~0.048, got {advance_dt}"
+                    "expected accumulated active advance_dt ~0.048, got {advance_dt:?}"
                 );
             }
             HudFrameAction::ReuseCache => panic!("expected Render once active dt >= 1/30 s"),
@@ -6005,9 +6046,20 @@ mod tests {
             HudFrameAction::ReuseCache
         );
 
-        // Large stall dt is clamped to MAX_HUD_ADVANCE_DT_SECS.
+        // Large stall dt stays cached while idle (0 idle Ruffle churn) and clamps to
+        // MAX_HUD_ADVANCE_DT_SECS as soon as an active animation or discrete change triggers render.
         assert_eq!(
-            cadence.decide(2.5, idle_mode, true, false, key),
+            cadence.decide(2.5, idle_mode, true, false, key.clone()),
+            HudFrameAction::ReuseCache
+        );
+        assert_eq!(
+            cadence.decide(
+                0.016,
+                CadenceMode::HudThrottled { active_motion: true },
+                true,
+                false,
+                key
+            ),
             HudFrameAction::Render { advance_dt: MAX_HUD_ADVANCE_DT_SECS }
         );
     }
@@ -8181,6 +8233,68 @@ mod tests {
             None,
             None,
             Some(&driver),
+            false,
+            0.0,
+        ));
+    }
+
+    #[test]
+    fn w7_2_xp_popups_wire_snapshot_discrete_key_and_active_animation_while_idle_has_zero_churn() {
+        use crate::overlay::XpPopupEntry;
+
+        // 1. `bl2_hud_state_from_sim_snapshot` forwards up to 4 valid XP popups normalized to 0..=1.
+        let mut snap = Snapshot::default();
+        snap.xp_popups = vec![
+            XpPopupEntry { xp_amount: 0, age_s: 0.1, max_age_s: 1.5 }, // ignored
+            XpPopupEntry { xp_amount: 150, age_s: 0.0, max_age_s: 1.5 },
+            XpPopupEntry { xp_amount: 75, age_s: 0.75, max_age_s: 1.5 },
+            XpPopupEntry { xp_amount: 50, age_s: 1.2, max_age_s: 1.5 },
+            XpPopupEntry { xp_amount: 25, age_s: 1.5, max_age_s: 1.5 },
+            XpPopupEntry { xp_amount: 999, age_s: 0.2, max_age_s: 1.5 }, // capped at 4
+        ];
+        let hud_state = bl2_hud_state_from_sim_snapshot(&snap);
+        assert_eq!(hud_state.xp_popups.len(), HUD_MAX_XP_POPUPS);
+        assert_eq!(hud_state.xp_popups[0], (150, 0.0));
+        assert_eq!(hud_state.xp_popups[1].0, 75);
+        assert!((hud_state.xp_popups[1].1 - 0.5).abs() < 1e-5);
+        assert_eq!(hud_state.xp_popups[3], (25, 1.0));
+
+        // 2. DiscreteHudKey changes on XP popup spawn/stack/clear and `hud_has_active_animation`
+        //    tracks active XP popups so idle HUD stays at 0 churn when popups clear.
+        let idle = sample_state();
+        let mut with_xp = idle.clone();
+        with_xp.xp_popups = vec![(150, 0.0)];
+        let mut with_xp_aged = idle.clone();
+        with_xp_aged.xp_popups = vec![(150, 0.4)];
+        let mut with_two_xp = idle.clone();
+        with_two_xp.xp_popups = vec![(150, 0.4), (75, 0.0)];
+
+        let k_idle = DiscreteHudKey::from_state(&idle, None);
+        let k_xp = DiscreteHudKey::from_state(&with_xp, None);
+        let k_xp_aged = DiscreteHudKey::from_state(&with_xp_aged, None);
+        let k_two_xp = DiscreteHudKey::from_state(&with_two_xp, None);
+        assert_ne!(k_idle, k_xp, "spawning +XP popup must change DiscreteHudKey immediately");
+        assert_eq!(
+            k_xp, k_xp_aged,
+            "smooth age tick keeps DiscreteHudKey stable so 30 Hz cadence paces the rise"
+        );
+        assert_ne!(k_xp, k_two_xp, "stacking a second +XP popup must change DiscreteHudKey");
+
+        assert!(hud_has_active_animation(
+            Some(&with_xp),
+            Some(&with_xp),
+            None,
+            None,
+            None,
+            false,
+            0.0,
+        ));
+        assert!(!hud_has_active_animation(
+            Some(&idle),
+            Some(&idle),
+            None,
+            None,
+            None,
             false,
             0.0,
         ));
