@@ -3,8 +3,8 @@
 //! AI-assisted (Antigravity / Gemini 4 Neon). Lanes `A1` (`lane/a1-wwise-audio-crates`), `WA2`
 //! (`lane/wa2-wwise-combat-shield-ffyl-and-spatial-audio`), `WD8`
 //! (`lane/wd8-combat-surface-and-ambient-audio`), `STORY-A2` (`lane/story-a2-wwise-vo-dialog-audio`),
-//! `W2-AUDIO-LOC` (`lane/w2-shelf-audio-and-localization`), and `WD-6`
-//! (`lane/wd-6-audio-spatial-music-v3`).
+//! `W2-AUDIO-LOC` (`lane/w2-shelf-audio-and-localization`), `WD-6`
+//! (`lane/wd-6-audio-spatial-music-v3`), and `P5-13` (`lane/p5-13-wwise-eyerip-loot-combat-audio`).
 //!
 //! Uses the three maintainer-approved audio crates (2026-12-08, `THIRD_PARTY.md`):
 //! - `ww2ogg` (`0.1.0`, `BSD-3-Clause`): converts Wwise RIFF Vorbis `.wem` blobs (`fmt ` tag `0xFFFF`) to standard
@@ -45,8 +45,10 @@ pub const MAX_LOOP_VOICES: usize = 8;
 /// Maximum number of decoded [`PcmClip`]s retained in [`AudioEngine`]'s clip cache.
 pub const MAX_CACHED_CLIPS: usize = 256;
 
-/// Maximum decoded PCM sample memory (bytes) retained in [`AudioEngine`]'s clip cache (64 MiB).
-pub const MAX_CACHED_CLIP_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum decoded PCM sample memory (bytes) retained in [`AudioEngine`]'s clip cache (96 MiB;
+/// **UNVERIFIED** host budget sized so Glacial/Sanctuary music, Eye-Rip/titlecard stems, and hot combat/loot clips
+/// coexist without evicting prewarmed story cues).
+pub const MAX_CACHED_CLIP_BYTES: usize = 96 * 1024 * 1024;
 
 /// Maximum number of resolved event-name lookups cached in [`AudioEngine`].
 pub const MAX_CACHED_EVENTS: usize = 1024;
@@ -63,9 +65,30 @@ pub const MAX_CACHED_VO_BYTES: usize = 32 * 1024 * 1024;
 /// Bounded request queue capacity for [`AudioEngine`]'s background decode worker (**UNVERIFIED** host tuning).
 pub const ASYNC_DECODE_QUEUE_CAPACITY: usize = 256;
 
+/// Default cap on background `.wem` decode submissions dispatched per frame so bursts of uncached world/loot/combat
+/// cues never stall the main thread or flood the decode worker (**UNVERIFIED** host tuning).
+pub const MAX_DECODE_SUBMISSIONS_PER_FRAME: usize = 8;
+
+/// Bounded overflow queue capacity for background decode jobs deferred past [`MAX_DECODE_SUBMISSIONS_PER_FRAME`]
+/// (**UNVERIFIED** host tuning).
+const MAX_DEFERRED_DECODE_JOBS: usize = 64;
+
 /// Maximum staleness window (seconds) for deferred async one-shot playback requests before they are dropped
 /// (**UNVERIFIED** host tuning).
 pub const ASYNC_PLAYBACK_STALENESS_SEC: f64 = 0.5;
+
+/// Extended staleness window (seconds) for deferred async 2D cinematic stems (`Ak_Play_Cin_*`, e.g.
+/// `Ak_Play_Cin_Claptrap_Eye_Stolen` 14.52 s and `Ak_Play_Cin_Titlecard_Knuckledragger` 16.17 s streamed `.wem`
+/// blobs in `Audio_Streaming.pck`) so a cold decode never drops silently (**UNVERIFIED** host tuning).
+pub const ASYNC_CINEMATIC_PLAYBACK_STALENESS_SEC: f64 = 4.0;
+
+/// Maximum inline Wwise switch IDs stored in stack-allocated lookup keys (covers all observed BL2 switch pairs
+/// with zero heap allocation on cache hits; **UNVERIFIED** host tuning).
+const INLINE_SWITCH_CAP: usize = 4;
+
+/// Maximum simultaneous Play-action layers handled on the stack during cache-hit playback with zero heap
+/// allocation (**UNVERIFIED** host tuning).
+const INLINE_LAYER_CAP: usize = 4;
 
 /// Maximum number of deferred one-shot playback requests waiting for async decode (**UNVERIFIED** host tuning).
 const MAX_PENDING_ONESHOTS: usize = 64;
@@ -460,6 +483,86 @@ fn decode_plain_wav(bytes: &[u8]) -> Result<PcmClip, AudioError> {
     Ok(PcmClip { sample_rate, channels, samples })
 }
 
+/// Independent playback volume bus routed inside [`AudioMixer`] (**UNVERIFIED** host bus mapping; BL2's internal
+/// Wwise bus graph and RTPC attenuation hierarchy are not modelled directly).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AudioBus {
+    /// Sound effects: weapons, combat impacts, footsteps, loot containers, UI, cinematics, and world ambience.
+    Sfx,
+    /// Exploration, zone, and combat music loops.
+    Music,
+    /// Story voice-over, ECHO transmissions, and NPC dialogue barks.
+    Dialogue,
+}
+
+/// Independent 4-bus linear volume gains (`Master`, `SFX`, `Music`, `Dialogue`) matching
+/// [`crate::pause_movie::HostUserOptions`] (`0..=100%` -> `0.0..=1.0`; **UNVERIFIED** linear volume curve).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AudioBusVolumes {
+    pub master: f32,
+    pub sfx: f32,
+    pub music: f32,
+    pub dialogue: f32,
+}
+
+impl Default for AudioBusVolumes {
+    fn default() -> Self {
+        Self {
+            master: 1.0,
+            sfx: 1.0,
+            music: 1.0,
+            dialogue: 1.0,
+        }
+    }
+}
+
+impl AudioBusVolumes {
+    /// Converts integer percentage sliders (`0..=100`) into normalized `0.0..=1.0` bus gains (**UNVERIFIED**).
+    pub fn from_percent(master_pct: u8, sfx_pct: u8, music_pct: u8, dialogue_pct: u8) -> Self {
+        Self {
+            master: f32::from(master_pct.min(100)) / 100.0,
+            sfx: f32::from(sfx_pct.min(100)) / 100.0,
+            music: f32::from(music_pct.min(100)) / 100.0,
+            dialogue: f32::from(dialogue_pct.min(100)) / 100.0,
+        }
+    }
+
+    /// Maps live [`crate::pause_movie::HostUserOptions`] volume sliders (`master_volume`, `sfx_volume`,
+    /// `music_volume`, `voice_volume`) into sanitized `0.0..=1.0` mixer bus gains (**UNVERIFIED**).
+    pub fn from_host_options(options: &crate::pause_movie::HostUserOptions) -> Self {
+        Self {
+            master: options.master_volume,
+            sfx: options.sfx_volume,
+            music: options.music_volume,
+            dialogue: options.voice_volume,
+        }
+        .sanitized()
+    }
+
+    /// Clamps finite gains into `0.0..=1.0` and maps non-finite values safely to `0.0`.
+    pub fn sanitized(self) -> Self {
+        Self {
+            master: sanitize_gain(self.master, 1.0),
+            sfx: sanitize_gain(self.sfx, 1.0),
+            music: sanitize_gain(self.music, 1.0),
+            dialogue: sanitize_gain(self.dialogue, 1.0),
+        }
+    }
+}
+
+fn default_bus_for_loop_tag(tag: &str) -> AudioBus {
+    if tag == MUSIC_AMBIENT_LOOP_TAG
+        || tag == MUSIC_COMBAT_LOOP_TAG
+        || tag == cues::ZONE_MUSIC_LOOP_TAG
+        || tag == "music"
+        || tag.starts_with("music_")
+    {
+        AudioBus::Music
+    } else {
+        AudioBus::Sfx
+    }
+}
+
 #[derive(Debug, Clone)]
 struct ActiveVoice {
     clip: Arc<PcmClip>,
@@ -469,6 +572,7 @@ struct ActiveVoice {
     /// When `Some((gain_left, gain_right))`, overrides linear `pan_gains(gain, pan)` with explicit stereo
     /// channel gains (e.g. equal-power 3D spatialization via [`equal_power_pan_gains`]).
     stereo_gains: Option<(f32, f32)>,
+    bus: AudioBus,
 }
 
 /// Applies a subtle ECHO radio voice filter (1-pole high-pass at ~300 Hz + gentle upper-mid presence boost +
@@ -877,6 +981,7 @@ impl VoiceOverBus {
             gain: sanitize_gain(gain, MAX_VOICE_GAIN),
             pan: 0.0,
             stereo_gains: None,
+            bus: AudioBus::Dialogue,
         });
         self.active_line_id = Some(line_id);
         self.external_active = false;
@@ -963,23 +1068,28 @@ impl VoiceOverBus {
     }
 }
 
-/// Stereo `f32` software mixer supporting up to 32 concurrent one-shot voices, named looping ambience voices,
-/// and a dedicated [`VoiceOverBus`] with smooth music/ambient ducking.
+/// Stereo `f32` software mixer supporting up to 32 concurrent one-shot voices, named looping ambience/music voices,
+/// independent Master / SFX / Music / Dialogue volume buses (**UNVERIFIED** linear bus mix), and a dedicated
+/// [`VoiceOverBus`] with smooth music/ambient ducking.
 #[derive(Debug)]
 pub struct AudioMixer {
     output_sample_rate: u32,
     master_gain: f32,
+    sfx_gain: f32,
+    music_gain: f32,
     oneshots: Vec<ActiveVoice>,
     loops: BTreeMap<String, ActiveVoice>,
     voice_over: VoiceOverBus,
 }
 
 impl AudioMixer {
-    /// Creates an empty stereo mixer running at `output_sample_rate` Hz.
+    /// Creates an empty stereo mixer running at `output_sample_rate` Hz with unity (`1.0`) bus gains.
     pub fn new(output_sample_rate: u32) -> Self {
         Self {
             output_sample_rate: output_sample_rate.max(1),
             master_gain: 1.0,
+            sfx_gain: 1.0,
+            music_gain: 1.0,
             oneshots: Vec::with_capacity(MAX_ONESHOT_VOICES),
             loops: BTreeMap::new(),
             voice_over: VoiceOverBus::new(),
@@ -998,10 +1108,64 @@ impl AudioMixer {
         self.master_gain = sanitize_gain(gain, MAX_VOICE_GAIN);
     }
 
-    /// Triggers a one-shot stereo clip (expects `clip.channels == 2` and `clip.sample_rate == self.output_sample_rate`).
+    /// Independent SFX bus linear gain (`0.0..=4.0`, default `1.0`; **UNVERIFIED**).
+    pub fn sfx_gain(&self) -> f32 {
+        self.sfx_gain
+    }
+
+    pub fn set_sfx_gain(&mut self, gain: f32) {
+        self.sfx_gain = sanitize_gain(gain, MAX_VOICE_GAIN);
+    }
+
+    /// Independent Music bus linear gain (`0.0..=4.0`, default `1.0`; **UNVERIFIED**).
+    pub fn music_gain(&self) -> f32 {
+        self.music_gain
+    }
+
+    pub fn set_music_gain(&mut self, gain: f32) {
+        self.music_gain = sanitize_gain(gain, MAX_VOICE_GAIN);
+    }
+
+    /// Independent Dialogue / Voice-Over bus linear gain (`0.0..=4.0`, default `1.0`; **UNVERIFIED**).
+    pub fn dialogue_gain(&self) -> f32 {
+        self.voice_over.bus_gain()
+    }
+
+    pub fn set_dialogue_gain(&mut self, gain: f32) {
+        self.voice_over.set_bus_gain(gain);
+    }
+
+    /// Returns a snapshot of the 4 independent bus gains (`Master`, `SFX`, `Music`, `Dialogue`).
+    pub fn bus_volumes(&self) -> AudioBusVolumes {
+        AudioBusVolumes {
+            master: self.master_gain,
+            sfx: self.sfx_gain,
+            music: self.music_gain,
+            dialogue: self.voice_over.bus_gain(),
+        }
+    }
+
+    /// Applies sanitized `0.0..=1.0` volumes to all 4 independent mixer buses (`Master`, `SFX`, `Music`, `Dialogue`).
+    pub fn set_bus_volumes(&mut self, volumes: AudioBusVolumes) {
+        let clean = volumes.sanitized();
+        self.master_gain = clean.master;
+        self.sfx_gain = clean.sfx;
+        self.music_gain = clean.music;
+        self.voice_over.set_bus_gain(clean.dialogue);
+    }
+
+    /// Triggers a one-shot stereo clip on [`AudioBus::Sfx`] (expects `clip.channels == 2` and
+    /// `clip.sample_rate == self.output_sample_rate`).
     ///
     /// If [`MAX_ONESHOT_VOICES`] are already active, evicts the oldest active one-shot voice.
     pub fn push_oneshot(&mut self, clip: Arc<PcmClip>, gain: f32, pan: f32) {
+        self.push_oneshot_on_bus(clip, gain, pan, AudioBus::Sfx);
+    }
+
+    /// Triggers a one-shot stereo clip routed to an explicit [`AudioBus`].
+    ///
+    /// If [`MAX_ONESHOT_VOICES`] are already active, evicts the oldest active one-shot voice.
+    pub fn push_oneshot_on_bus(&mut self, clip: Arc<PcmClip>, gain: f32, pan: f32, bus: AudioBus) {
         if clip.frame_count() == 0 {
             return;
         }
@@ -1014,14 +1178,26 @@ impl AudioMixer {
             gain: sanitize_gain(gain, MAX_VOICE_GAIN),
             pan: sanitize_pan(pan),
             stereo_gains: None,
+            bus,
         });
     }
 
-    /// Triggers a one-shot stereo clip with explicit per-channel `(gain_left, gain_right)` multipliers (such as
-    /// equal-power 3D spatial gains computed by [`compute_spatial_3d`]).
+    /// Triggers a one-shot stereo clip on [`AudioBus::Sfx`] with explicit per-channel `(gain_left, gain_right)`
+    /// multipliers (such as equal-power 3D spatial gains computed by [`compute_spatial_3d`]).
     ///
     /// If [`MAX_ONESHOT_VOICES`] are already active, evicts the oldest active one-shot voice.
     pub fn push_oneshot_stereo_gains(&mut self, clip: Arc<PcmClip>, gain_left: f32, gain_right: f32) {
+        self.push_oneshot_stereo_gains_on_bus(clip, gain_left, gain_right, AudioBus::Sfx);
+    }
+
+    /// Triggers a one-shot stereo clip routed to an explicit [`AudioBus`] with explicit stereo channel gains.
+    pub fn push_oneshot_stereo_gains_on_bus(
+        &mut self,
+        clip: Arc<PcmClip>,
+        gain_left: f32,
+        gain_right: f32,
+        bus: AudioBus,
+    ) {
         if clip.frame_count() == 0 {
             return;
         }
@@ -1036,11 +1212,19 @@ impl AudioMixer {
             gain: gl.max(gr),
             pan: 0.0,
             stereo_gains: Some((gl, gr)),
+            bus,
         });
     }
 
-    /// Starts or replaces a named looping ambience voice (capped at [`MAX_LOOP_VOICES`]).
+    /// Starts or replaces a named looping voice (capped at [`MAX_LOOP_VOICES`]), automatically routing music loop
+    /// tags (`zone_music`, `music_ambient_slot`, `music_combat_slot`, `"music*"`) to [`AudioBus::Music`] and all
+    /// other ambience/foley loops to [`AudioBus::Sfx`].
     pub fn set_loop(&mut self, tag: &str, clip: Arc<PcmClip>, gain: f32, pan: f32) {
+        self.set_loop_on_bus(tag, clip, gain, pan, default_bus_for_loop_tag(tag));
+    }
+
+    /// Starts or replaces a named looping voice on an explicit [`AudioBus`] (capped at [`MAX_LOOP_VOICES`]).
+    pub fn set_loop_on_bus(&mut self, tag: &str, clip: Arc<PcmClip>, gain: f32, pan: f32, bus: AudioBus) {
         if clip.frame_count() == 0 {
             return;
         }
@@ -1057,6 +1241,7 @@ impl AudioMixer {
                 gain: sanitize_gain(gain, MAX_VOICE_GAIN),
                 pan: sanitize_pan(pan),
                 stereo_gains: None,
+                bus,
             },
         );
     }
@@ -1153,6 +1338,9 @@ impl AudioMixer {
         }
         let frames = out.len() / channels;
         let master = self.master_gain;
+        let sfx_bus = self.sfx_gain;
+        let music_bus = self.music_gain;
+        let dialogue_bus = self.voice_over.bus_gain();
         let sample_rate = self.output_sample_rate;
 
         for frame in 0..frames {
@@ -1164,9 +1352,14 @@ impl AudioMixer {
                 let total = voice.clip.frame_count();
                 if voice.frame_cursor < total {
                     let (l, r) = read_stereo_frame(&voice.clip, voice.frame_cursor);
+                    let bus_mult = match voice.bus {
+                        AudioBus::Sfx => sfx_bus,
+                        AudioBus::Music => music_bus,
+                        AudioBus::Dialogue => dialogue_bus,
+                    };
                     let (gl, gr) = match voice.stereo_gains {
-                        Some((gl, gr)) => (gl, gr),
-                        None => pan_gains(voice.gain, voice.pan),
+                        Some((gl, gr)) => (gl * bus_mult, gr * bus_mult),
+                        None => pan_gains(voice.gain * bus_mult, voice.pan),
                     };
                     left += l * gl;
                     right += r * gr;
@@ -1179,7 +1372,13 @@ impl AudioMixer {
                 if total > 0 {
                     let idx = voice.frame_cursor % total;
                     let (l, r) = read_stereo_frame(&voice.clip, idx);
-                    let (gl, gr) = pan_gains(voice.gain * duck_gain, voice.pan);
+                    let bus_mult = match voice.bus {
+                        AudioBus::Sfx => sfx_bus,
+                        AudioBus::Music => music_bus,
+                        AudioBus::Dialogue => dialogue_bus,
+                    };
+                    let duck = if voice.bus == AudioBus::Dialogue { 1.0 } else { duck_gain };
+                    let (gl, gr) = pan_gains(voice.gain * bus_mult * duck, voice.pan);
                     left += l * gl;
                     right += r * gr;
                     voice.frame_cursor = (idx + 1) % total;
@@ -1569,6 +1768,18 @@ impl DualSlotMusicState {
         )
     }
 
+    /// Equal-power per-slot mixer gains before [`AudioMixer::music_gain`] bus scaling (`normalized_gains * base_gain`).
+    ///
+    /// Used internally when driving `AudioBus::Music` loops so `music_volume` is applied linearly once by
+    /// [`AudioMixer`] rather than squared.
+    fn unscaled_slot_mixer_gains(&self) -> (f32, f32) {
+        let (amb_w, com_w) = self.normalized_gains();
+        (
+            sanitize_gain(amb_w * self.ambient_base_gain, MAX_VOICE_GAIN),
+            sanitize_gain(com_w * self.combat_base_gain, MAX_VOICE_GAIN),
+        )
+    }
+
     /// Advances the combat blend weight smoothly toward `combat_target` by `dt_sec`, returning updated
     /// [`Self::effective_gains`] (`(ambient_gain, combat_gain)` scaled by `music_volume`).
     ///
@@ -1709,9 +1920,31 @@ pub fn is_cinematic_2d_event_name(event_name: &str) -> bool {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct SwitchKey {
+    len: u8,
+    ids: [u32; INLINE_SWITCH_CAP],
+}
+
+impl SwitchKey {
+    #[inline]
+    fn from_slice(switches: &[u32]) -> Option<Self> {
+        if switches.len() > INLINE_SWITCH_CAP {
+            return None;
+        }
+        let mut ids = [0u32; INLINE_SWITCH_CAP];
+        ids[..switches.len()].copy_from_slice(switches);
+        Some(Self {
+            len: switches.len() as u8,
+            ids,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum DecodeKey {
     Clip(WwiseSourceRef),
     DialogLine(u64),
+    VoPrewarm(u32, bool),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1748,6 +1981,15 @@ impl AsyncDecodeResult {
             from_prewarm: true,
         }
     }
+
+    pub(crate) fn prewarm_vo_clip(source_id: u32, is_echo: bool, clip: Option<Arc<PcmClip>>) -> Self {
+        Self {
+            key: DecodeKey::VoPrewarm(source_id, is_echo),
+            clip,
+            dialog_cache: Some(DialogCacheTarget::VoSource(source_id, is_echo)),
+            from_prewarm: true,
+        }
+    }
 }
 
 struct PendingOneshotPlayback {
@@ -1755,6 +1997,8 @@ struct PendingOneshotPlayback {
     gain: f32,
     pan: f32,
     stereo_gains: Option<(f32, f32)>,
+    bus: AudioBus,
+    max_staleness_sec: f64,
     enqueued_at: Instant,
 }
 
@@ -1762,6 +2006,7 @@ struct PendingLoopPlayback {
     src: WwiseSourceRef,
     gain: f32,
     pan: f32,
+    bus: AudioBus,
 }
 
 struct AsyncDecodeWorker {
@@ -1995,9 +2240,12 @@ pub struct AudioEngine {
     vo_clip_cache: BTreeMap<(u32, bool), Arc<PcmClip>>,
     vo_clip_cache_order: VecDeque<(u32, bool)>,
     vo_clip_cache_bytes: usize,
-    event_layers_cache: BTreeMap<(String, Vec<u32>), Vec<Vec<WwiseSourceRef>>>,
-    event_cache_order: VecDeque<(String, Vec<u32>)>,
+    event_layers_cache: BTreeMap<String, BTreeMap<SwitchKey, Arc<[Vec<WwiseSourceRef>]>>>,
+    event_layers_entry_count: usize,
+    event_cache_order: VecDeque<(String, SwitchKey)>,
     dialog_queue: DialogQueueState,
+    master_volume: f32,
+    sfx_volume: f32,
     voice_over_gain: f32,
     pick_counter: u64,
     output_sample_rate: u32,
@@ -2007,6 +2255,10 @@ pub struct AudioEngine {
     async_res_rx: mpsc::Receiver<AsyncDecodeResult>,
     decode_worker: Option<AsyncDecodeWorker>,
     in_flight_decodes: BTreeSet<DecodeKey>,
+    deferred_decode_jobs: VecDeque<(DecodeKey, DecodeJob)>,
+    deferred_decode_keys: BTreeSet<DecodeKey>,
+    max_decode_submissions_per_frame: usize,
+    frame_decode_submissions: usize,
     failed_decode_clips: BTreeSet<WwiseSourceRef>,
     pending_oneshots: VecDeque<PendingOneshotPlayback>,
     pending_loops: BTreeMap<String, PendingLoopPlayback>,
@@ -2037,8 +2289,11 @@ impl AudioEngine {
             vo_clip_cache_order: VecDeque::new(),
             vo_clip_cache_bytes: 0,
             event_layers_cache: BTreeMap::new(),
+            event_layers_entry_count: 0,
             event_cache_order: VecDeque::new(),
             dialog_queue: DialogQueueState::new(),
+            master_volume: 1.0,
+            sfx_volume: 1.0,
             voice_over_gain: 1.0,
             pick_counter: 0,
             output_sample_rate,
@@ -2048,6 +2303,10 @@ impl AudioEngine {
             async_res_rx,
             decode_worker: None,
             in_flight_decodes: BTreeSet::new(),
+            deferred_decode_jobs: VecDeque::new(),
+            deferred_decode_keys: BTreeSet::new(),
+            max_decode_submissions_per_frame: MAX_DECODE_SUBMISSIONS_PER_FRAME,
+            frame_decode_submissions: 0,
             failed_decode_clips: BTreeSet::new(),
             pending_oneshots: VecDeque::new(),
             pending_loops: BTreeMap::new(),
@@ -2080,8 +2339,11 @@ impl AudioEngine {
             vo_clip_cache_order: VecDeque::new(),
             vo_clip_cache_bytes: 0,
             event_layers_cache: BTreeMap::new(),
+            event_layers_entry_count: 0,
             event_cache_order: VecDeque::new(),
             dialog_queue: DialogQueueState::new(),
+            master_volume: 1.0,
+            sfx_volume: 1.0,
             voice_over_gain: 1.0,
             pick_counter: 0,
             output_sample_rate: rate,
@@ -2091,6 +2353,10 @@ impl AudioEngine {
             async_res_rx,
             decode_worker: None,
             in_flight_decodes: BTreeSet::new(),
+            deferred_decode_jobs: VecDeque::new(),
+            deferred_decode_keys: BTreeSet::new(),
+            max_decode_submissions_per_frame: MAX_DECODE_SUBMISSIONS_PER_FRAME,
+            frame_decode_submissions: 0,
             failed_decode_clips: BTreeSet::new(),
             pending_oneshots: VecDeque::new(),
             pending_loops: BTreeMap::new(),
@@ -2118,6 +2384,9 @@ impl AudioEngine {
         } else {
             self.decode_worker = None;
             self.in_flight_decodes.clear();
+            self.deferred_decode_jobs.clear();
+            self.deferred_decode_keys.clear();
+            self.frame_decode_submissions = 0;
             self.pending_oneshots.clear();
             self.pending_loops.clear();
             self.pending_dialog_lines.clear();
@@ -2132,6 +2401,31 @@ impl AudioEngine {
     /// Number of currently in-flight background decode requests.
     pub fn pending_async_decode_count(&self) -> usize {
         self.in_flight_decodes.len()
+    }
+
+    /// Number of decode requests queued locally after hitting the per-frame submission cap.
+    pub fn deferred_decode_count(&self) -> usize {
+        self.deferred_decode_jobs.len()
+    }
+
+    /// Maximum number of background decode jobs submitted to the worker in a single frame (**UNVERIFIED**).
+    pub fn max_decode_submissions_per_frame(&self) -> usize {
+        self.max_decode_submissions_per_frame
+    }
+
+    /// Sets the per-frame background decode submission cap (`>= 1`; **UNVERIFIED** host tuning).
+    pub fn set_max_decode_submissions_per_frame(&mut self, cap: usize) {
+        self.max_decode_submissions_per_frame = cap.max(1);
+    }
+
+    /// Number of background decode jobs submitted during the current frame window.
+    pub fn frame_decode_submissions(&self) -> usize {
+        self.frame_decode_submissions
+    }
+
+    /// Resets the per-frame decode submission counter (called automatically at the start of [`Self::poll_async_decodes`]).
+    pub fn reset_frame_decode_budget(&mut self) {
+        self.frame_decode_submissions = 0;
     }
 
     /// Number of one-shot playback requests currently waiting for an in-flight async decode.
@@ -2177,27 +2471,103 @@ impl AudioEngine {
     }
 
     fn submit_decode_job(&mut self, key: DecodeKey, job: DecodeJob) -> bool {
-        if self.in_flight_decodes.contains(&key) {
+        self.submit_decode_job_with_priority(key, job, false)
+    }
+
+    fn submit_decode_job_with_priority(&mut self, key: DecodeKey, job: DecodeJob, high_priority: bool) -> bool {
+        if self.in_flight_decodes.contains(&key) || self.deferred_decode_keys.contains(&key) {
             return true;
         }
         self.ensure_decode_worker();
-        let Some(tx) = self.decode_worker.as_ref().and_then(|w| w.req_tx.as_ref()) else {
+        if self.decode_worker.as_ref().and_then(|w| w.req_tx.as_ref()).is_none() {
             return false;
-        };
-        match tx.try_send(job) {
-            Ok(()) => {
+        }
+        if !high_priority && self.frame_decode_submissions >= self.max_decode_submissions_per_frame {
+            return self.enqueue_deferred_decode_job(key, job, false);
+        }
+        let send_res = self
+            .decode_worker
+            .as_ref()
+            .and_then(|w| w.req_tx.as_ref())
+            .map(|tx| tx.try_send(job));
+        match send_res {
+            Some(Ok(())) => {
                 self.in_flight_decodes.insert(key);
+                self.frame_decode_submissions = self.frame_decode_submissions.saturating_add(1);
                 true
             }
-            Err(_) => false,
+            Some(Err(mpsc::TrySendError::Full(returned_job))) => {
+                self.enqueue_deferred_decode_job(key, returned_job, high_priority)
+            }
+            Some(Err(mpsc::TrySendError::Disconnected(_))) | None => false,
         }
     }
 
-    /// Non-blocking drain of completed background decodes into the clip caches, immediately triggering any pending
-    /// one-shot, looping, or dialogue playback requests whose clips just arrived.
+    fn enqueue_deferred_decode_job(&mut self, key: DecodeKey, job: DecodeJob, high_priority: bool) -> bool {
+        if self.deferred_decode_keys.contains(&key) {
+            return true;
+        }
+        if self.deferred_decode_jobs.len() >= MAX_DEFERRED_DECODE_JOBS {
+            if high_priority {
+                if let Some((evicted_key, _)) = self.deferred_decode_jobs.pop_back() {
+                    self.deferred_decode_keys.remove(&evicted_key);
+                }
+            } else {
+                return false;
+            }
+        }
+        self.deferred_decode_keys.insert(key);
+        if high_priority {
+            self.deferred_decode_jobs.push_front((key, job));
+        } else {
+            self.deferred_decode_jobs.push_back((key, job));
+        }
+        true
+    }
+
+    fn flush_deferred_decode_jobs(&mut self, budget: usize) -> usize {
+        if self.deferred_decode_jobs.is_empty() || budget == 0 {
+            return 0;
+        }
+        self.ensure_decode_worker();
+        let Some(tx) = self.decode_worker.as_ref().and_then(|w| w.req_tx.as_ref()) else {
+            return 0;
+        };
+        let mut submitted = 0usize;
+        while submitted < budget {
+            let Some((key, job)) = self.deferred_decode_jobs.pop_front() else {
+                break;
+            };
+            self.deferred_decode_keys.remove(&key);
+            if self.in_flight_decodes.contains(&key) {
+                continue;
+            }
+            match tx.try_send(job) {
+                Ok(()) => {
+                    self.in_flight_decodes.insert(key);
+                    self.frame_decode_submissions = self.frame_decode_submissions.saturating_add(1);
+                    submitted += 1;
+                }
+                Err(mpsc::TrySendError::Full(returned_job)) => {
+                    self.deferred_decode_keys.insert(key);
+                    self.deferred_decode_jobs.push_front((key, returned_job));
+                    break;
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    break;
+                }
+            }
+        }
+        submitted
+    }
+
+    /// Non-blocking drain of completed background decodes into the clip caches, resetting the per-frame decode
+    /// submission budget, flushing up to [`Self::max_decode_submissions_per_frame`] deferred jobs, and immediately
+    /// triggering any pending one-shot, looping, or dialogue playback requests whose clips just arrived.
     ///
     /// Returns the number of newly decoded clips received during this poll.
     pub fn poll_async_decodes(&mut self) -> usize {
+        self.frame_decode_submissions = 0;
         let mut received = 0usize;
         while let Ok(res) = self.async_res_rx.try_recv() {
             if self.apply_async_decode_result(res) {
@@ -2218,16 +2588,22 @@ impl AudioEngine {
                 self.ensure_decode_worker();
             }
         }
+        let budget = self.max_decode_submissions_per_frame;
+        let _ = self.flush_deferred_decode_jobs(budget);
         self.dispatch_ready_pending_playbacks();
         received
     }
 
-    /// Waits boundedly until all currently in-flight live async decode jobs complete and drains them into caches
-    /// and playback queues. Intended for deterministic unit tests and clean synchronization.
+    /// Waits boundedly until all currently in-flight and deferred live async decode jobs complete and drains them
+    /// into caches and playback queues. Intended for deterministic unit tests and clean synchronization.
     pub fn drain_async_decodes(&mut self) -> usize {
         let mut total = self.poll_async_decodes();
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !self.in_flight_decodes.is_empty() {
+        while !self.in_flight_decodes.is_empty() || !self.deferred_decode_jobs.is_empty() {
+            let _ = self.flush_deferred_decode_jobs(MAX_DEFERRED_DECODE_JOBS);
+            if self.in_flight_decodes.is_empty() {
+                break;
+            }
             let now = Instant::now();
             if now >= deadline {
                 break;
@@ -2252,11 +2628,15 @@ impl AudioEngine {
         match res.key {
             DecodeKey::Clip(src) => match res.clip {
                 Some(clip) => {
-                    let newly_inserted = self.insert_clip_cache(src, clip);
+                    let newly_inserted = if res.from_prewarm {
+                        self.insert_prewarm_clip_cache(src, clip)
+                    } else {
+                        self.insert_clip_cache(src, clip)
+                    };
                     if res.from_prewarm && newly_inserted {
                         self.async_prewarmed_clips = self.async_prewarmed_clips.saturating_add(1);
                     }
-                    true
+                    newly_inserted || !res.from_prewarm
                 }
                 None => {
                     if !res.from_prewarm && self.failed_decode_clips.len() < MAX_FAILED_DECODE_KEYS {
@@ -2264,6 +2644,16 @@ impl AudioEngine {
                     }
                     false
                 }
+            },
+            DecodeKey::VoPrewarm(source_id, is_echo) => match res.clip {
+                Some(clip) => {
+                    let newly_inserted = self.insert_vo_clip_cache((source_id, is_echo), clip);
+                    if res.from_prewarm && newly_inserted {
+                        self.async_prewarmed_clips = self.async_prewarmed_clips.saturating_add(1);
+                    }
+                    true
+                }
+                None => false,
             },
             DecodeKey::DialogLine(line_id) => {
                 self.pending_dialog_lines.remove(&line_id);
@@ -2294,12 +2684,13 @@ impl AudioEngine {
             let mut still_pending = VecDeque::with_capacity(self.pending_oneshots.len());
             while let Some(req) = self.pending_oneshots.pop_front() {
                 let age_sec = now.saturating_duration_since(req.enqueued_at).as_secs_f64();
-                if age_sec > ASYNC_PLAYBACK_STALENESS_SEC {
+                if age_sec > req.max_staleness_sec {
                     continue;
                 }
                 let waiting = req.sources.iter().any(|src| {
                     !self.clip_cache.contains_key(src)
-                        && self.in_flight_decodes.contains(&DecodeKey::Clip(*src))
+                        && (self.in_flight_decodes.contains(&DecodeKey::Clip(*src))
+                            || self.deferred_decode_keys.contains(&DecodeKey::Clip(*src)))
                 });
                 if waiting {
                     still_pending.push_back(req);
@@ -2322,13 +2713,13 @@ impl AudioEngine {
                                 let layer_gl = gl * layer_scale;
                                 let layer_gr = gr * layer_scale;
                                 for clip in clips {
-                                    mixer.push_oneshot_stereo_gains(clip, layer_gl, layer_gr);
+                                    mixer.push_oneshot_stereo_gains_on_bus(clip, layer_gl, layer_gr, req.bus);
                                 }
                             }
                             None => {
                                 let layer_gain = req.gain * layer_scale;
                                 for clip in clips {
-                                    mixer.push_oneshot(clip, layer_gain, req.pan);
+                                    mixer.push_oneshot_on_bus(clip, layer_gain, req.pan, req.bus);
                                 }
                             }
                         }
@@ -2343,10 +2734,12 @@ impl AudioEngine {
             for (tag, req) in &self.pending_loops {
                 if let Some(clip) = self.clip_cache.get(&req.src) {
                     if let Ok(mut mixer) = self.mixer.lock() {
-                        mixer.set_loop(tag, Arc::clone(clip), req.gain, req.pan);
+                        mixer.set_loop_on_bus(tag, Arc::clone(clip), req.gain, req.pan, req.bus);
                     }
                     resolved_tags.push(tag.clone());
-                } else if !self.in_flight_decodes.contains(&DecodeKey::Clip(req.src)) {
+                } else if !self.in_flight_decodes.contains(&DecodeKey::Clip(req.src))
+                    && !self.deferred_decode_keys.contains(&DecodeKey::Clip(req.src))
+                {
                     resolved_tags.push(tag.clone());
                 }
             }
@@ -2369,6 +2762,9 @@ impl AudioEngine {
         // never re-populate the newly cleared `vo_clip_cache` on the next `poll_async_decodes`.
         while self.async_res_rx.try_recv().is_ok() {}
         self.in_flight_decodes.clear();
+        self.deferred_decode_jobs.clear();
+        self.deferred_decode_keys.clear();
+        self.frame_decode_submissions = 0;
         self.pending_dialog_lines.clear();
         self.vo_catalog = Arc::new(catalog);
         self.vo_clip_cache.clear();
@@ -2385,6 +2781,74 @@ impl AudioEngine {
         if let Ok(mut mixer) = self.mixer.lock() {
             mixer.voice_over_bus_mut().set_bus_gain(self.voice_over_gain);
         }
+    }
+
+    /// Sets the independent **Dialogue / Voice** bus volume (`0.0..=1.0`, matching `HostUserOptions::voice_volume`;
+    /// **UNVERIFIED** linear volume curve).
+    pub fn set_dialogue_volume(&mut self, volume: f32) {
+        self.set_voice_over_gain(sanitize_gain(volume, 1.0));
+    }
+
+    /// Returns the independent **Dialogue / Voice** bus volume (`0.0..=4.0`, default `1.0`).
+    pub fn dialogue_volume(&self) -> f32 {
+        self.voice_over_gain
+    }
+
+    /// Sets the independent **SFX** bus volume (`0.0..=1.0`, matching `HostUserOptions::sfx_volume`;
+    /// **UNVERIFIED** linear volume curve).
+    pub fn set_sfx_volume(&mut self, volume: f32) {
+        self.sfx_volume = sanitize_gain(volume, 1.0);
+        if let Ok(mut mixer) = self.mixer.lock() {
+            mixer.set_sfx_gain(self.sfx_volume);
+        }
+    }
+
+    /// Returns the independent **SFX** bus volume (`0.0..=1.0`, default `1.0`).
+    pub fn sfx_volume(&self) -> f32 {
+        self.sfx_volume
+    }
+
+    /// Sets the normalized **Master** bus volume (`0.0..=1.0`, matching `HostUserOptions::master_volume`;
+    /// **UNVERIFIED** linear volume curve).
+    pub fn set_master_volume(&mut self, volume: f32) {
+        let clamped = sanitize_gain(volume, 1.0);
+        self.master_volume = clamped;
+        self.set_master_gain(clamped);
+    }
+
+    /// Returns the current **Master** bus volume (`0.0..=4.0`, default `1.0`).
+    pub fn master_volume(&self) -> f32 {
+        self.master_volume
+    }
+
+    /// Returns all 4 independent bus volumes (`Master`, `SFX`, `Music`, `Dialogue`).
+    pub fn bus_volumes(&self) -> AudioBusVolumes {
+        AudioBusVolumes {
+            master: self.master_volume,
+            sfx: self.sfx_volume,
+            music: self.music_state.music_volume(),
+            dialogue: self.voice_over_gain,
+        }
+    }
+
+    /// Atomically applies sanitized `0.0..=1.0` volumes to all 4 independent mixer buses
+    /// (`Master`, `SFX`, `Music`, `Dialogue`; **UNVERIFIED** linear volume curve).
+    pub fn set_bus_volumes(&mut self, volumes: AudioBusVolumes) {
+        let clean = volumes.sanitized();
+        self.master_volume = clean.master;
+        self.sfx_volume = clean.sfx;
+        self.music_state.set_music_volume(clean.music);
+        self.voice_over_gain = clean.dialogue;
+        if let Ok(mut mixer) = self.mixer.lock() {
+            mixer.set_bus_volumes(clean);
+        }
+        self.sync_dual_slot_music_gains();
+    }
+
+    /// Applies [`crate::pause_movie::HostUserOptions`] (`master_volume`, `sfx_volume`, `music_volume`,
+    /// `voice_volume`, `0..=100%`) directly to all 4 independent [`AudioMixer`] volume buses (**UNVERIFIED**).
+    pub fn apply_user_options(&mut self, options: &crate::pause_movie::HostUserOptions) {
+        self.set_bus_volumes(AudioBusVolumes::from_host_options(options));
     }
 
     /// Returns the currently active dialogue / ECHO line (if any) so the HUD (`EchoCallerHudState`) can stay
@@ -2435,7 +2899,7 @@ impl AudioEngine {
 
             let outcome = self.dialog_queue.enqueue(request, None);
             if outcome != DialogEnqueueOutcome::DroppedQueueFull && has_sources {
-                let submitted = self.submit_decode_job(
+                let submitted = self.submit_decode_job_with_priority(
                     DecodeKey::DialogLine(line_id),
                     DecodeJob::DialogLine {
                         line_id,
@@ -2445,6 +2909,7 @@ impl AudioEngine {
                         is_echo,
                         pick_counter: pick,
                     },
+                    true,
                 );
                 if submitted {
                     self.pending_dialog_lines.insert(line_id);
@@ -2528,8 +2993,18 @@ impl AudioEngine {
 
     /// Sets the mixer master gain (`0.0..=4.0`).
     pub fn set_master_gain(&mut self, gain: f32) {
+        self.master_volume = sanitize_gain(gain, MAX_VOICE_GAIN);
         if let Ok(mut mixer) = self.mixer.lock() {
-            mixer.set_master_gain(gain);
+            mixer.set_master_gain(self.master_volume);
+        }
+    }
+
+    #[inline]
+    fn default_bus_for_event(event_name: &str) -> AudioBus {
+        if is_vo_event_name(event_name) {
+            AudioBus::Dialogue
+        } else {
+            AudioBus::Sfx
         }
     }
 
@@ -2559,10 +3034,13 @@ impl AudioEngine {
     /// footstep with first-person armor foley) trigger one variation per Play action simultaneously with equal-power
     /// layer scaling (`1 / sqrt(layers)`), deduplicating identical `.wem` sources within the same trigger.
     ///
-    /// When async decode is enabled, cache hits play immediately (`0.0 ms` latency), while cache misses enqueue
-    /// deduplicated decode work to the background `"ow-audio-decode"` worker and return immediately with zero
-    /// main-thread stall; pending voices play on [`Self::poll_async_decodes`] / [`Self::tick_dialog`] within
-    /// [`ASYNC_PLAYBACK_STALENESS_SEC`].
+    /// Voice-over events (`is_vo_event_name`) automatically route to [`AudioBus::Dialogue`]; all other one-shots
+    /// route to [`AudioBus::Sfx`].
+    ///
+    /// When async decode is enabled, cache hits execute on a zero-heap-allocation stack path (`< 50 us`), while
+    /// cache misses enqueue deduplicated decode work (capped per frame by [`MAX_DECODE_SUBMISSIONS_PER_FRAME`], with
+    /// high priority and extended [`ASYNC_CINEMATIC_PLAYBACK_STALENESS_SEC`] for 2D cinematics) and return immediately
+    /// with zero main-thread blocking.
     pub fn play_event_panned_with_switches(
         &mut self,
         event_name: &str,
@@ -2570,13 +3048,59 @@ impl AudioEngine {
         gain: f32,
         pan: f32,
     ) -> bool {
+        let bus = Self::default_bus_for_event(event_name);
+        self.play_event_panned_on_bus_with_switches(event_name, switches, gain, pan, bus)
+    }
+
+    /// Resolves and plays a one-shot Wwise event routed to an explicit [`AudioBus`] with zero-heap-allocation cache
+    /// hits and capped non-blocking async decode on cache misses.
+    pub fn play_event_panned_on_bus_with_switches(
+        &mut self,
+        event_name: &str,
+        switches: &[u32],
+        gain: f32,
+        pan: f32,
+        bus: AudioBus,
+    ) -> bool {
         if self.async_decode_enabled {
-            let selected = self.select_next_layer_sources(event_name, switches);
-            if selected.is_empty() {
+            let (inline_sources, inline_len, overflow) = self.select_next_layer_sources_inline(event_name, switches);
+            let selected_slice: &[WwiseSourceRef] = match overflow.as_deref() {
+                Some(v) => v,
+                None => &inline_sources[..inline_len],
+            };
+            if selected_slice.is_empty() {
                 return false;
             }
-            if selected.iter().all(|src| self.clip_cache.contains_key(src)) {
-                let clips: Vec<Arc<PcmClip>> = selected
+            if selected_slice.iter().all(|src| self.clip_cache.contains_key(src)) {
+                if selected_slice.len() <= INLINE_LAYER_CAP {
+                    let mut stack_clips: [Option<Arc<PcmClip>>; INLINE_LAYER_CAP] = [None, None, None, None];
+                    let mut count = 0usize;
+                    for src in selected_slice {
+                        if let Some(clip) = self.clip_cache.get(src) {
+                            stack_clips[count] = Some(Arc::clone(clip));
+                            count += 1;
+                        }
+                    }
+                    if count == 0 {
+                        return false;
+                    }
+                    let layer_gain = if count > 1 {
+                        gain / (sqrt_f64(count as f64) as f32)
+                    } else {
+                        gain
+                    };
+                    return if let Ok(mut mixer) = self.mixer.lock() {
+                        for slot in stack_clips.iter_mut().take(count) {
+                            if let Some(clip) = slot.take() {
+                                mixer.push_oneshot_on_bus(clip, layer_gain, pan, bus);
+                            }
+                        }
+                        true
+                    } else {
+                        false
+                    };
+                }
+                let clips: Vec<Arc<PcmClip>> = selected_slice
                     .iter()
                     .filter_map(|src| self.clip_cache.get(src).map(Arc::clone))
                     .collect();
@@ -2590,17 +3114,18 @@ impl AudioEngine {
                 };
                 return if let Ok(mut mixer) = self.mixer.lock() {
                     for clip in clips {
-                        mixer.push_oneshot(clip, layer_gain, pan);
+                        mixer.push_oneshot_on_bus(clip, layer_gain, pan, bus);
                     }
                     true
                 } else {
                     false
                 };
             }
+            let is_cinematic = is_cinematic_2d_event_name(event_name);
             let mut any_queued = false;
-            for &src in &selected {
+            for &src in selected_slice {
                 if !self.clip_cache.contains_key(&src) {
-                    if self.submit_decode_job(DecodeKey::Clip(src), DecodeJob::Clip(src)) {
+                    if self.submit_decode_job_with_priority(DecodeKey::Clip(src), DecodeJob::Clip(src), is_cinematic) {
                         any_queued = true;
                     }
                 } else {
@@ -2614,13 +3139,55 @@ impl AudioEngine {
                 self.pending_oneshots.pop_front();
             }
             self.pending_oneshots.push_back(PendingOneshotPlayback {
-                sources: selected,
+                sources: selected_slice.to_vec(),
                 gain,
                 pan,
                 stereo_gains: None,
+                bus,
+                max_staleness_sec: if is_cinematic {
+                    ASYNC_CINEMATIC_PLAYBACK_STALENESS_SEC
+                } else {
+                    ASYNC_PLAYBACK_STALENESS_SEC
+                },
                 enqueued_at: Instant::now(),
             });
             return true;
+        }
+
+        let (inline_sources, inline_len, overflow) = self.select_next_layer_sources_inline(event_name, switches);
+        let selected_slice: &[WwiseSourceRef] = match overflow.as_deref() {
+            Some(v) => v,
+            None => &inline_sources[..inline_len],
+        };
+        if !selected_slice.is_empty()
+            && selected_slice.len() <= INLINE_LAYER_CAP
+            && selected_slice.iter().all(|src| self.clip_cache.contains_key(src))
+        {
+            let mut stack_clips: [Option<Arc<PcmClip>>; INLINE_LAYER_CAP] = [None, None, None, None];
+            let mut count = 0usize;
+            for src in selected_slice {
+                if let Some(clip) = self.clip_cache.get(src) {
+                    stack_clips[count] = Some(Arc::clone(clip));
+                    count += 1;
+                }
+            }
+            if count > 0 {
+                let layer_gain = if count > 1 {
+                    gain / (sqrt_f64(count as f64) as f32)
+                } else {
+                    gain
+                };
+                return if let Ok(mut mixer) = self.mixer.lock() {
+                    for slot in stack_clips.iter_mut().take(count) {
+                        if let Some(clip) = slot.take() {
+                            mixer.push_oneshot_on_bus(clip, layer_gain, pan, bus);
+                        }
+                    }
+                    true
+                } else {
+                    false
+                };
+            }
         }
 
         let clips = self.resolve_and_decode_next_layers(event_name, switches);
@@ -2634,7 +3201,7 @@ impl AudioEngine {
         };
         if let Ok(mut mixer) = self.mixer.lock() {
             for clip in clips {
-                mixer.push_oneshot(clip, layer_gain, pan);
+                mixer.push_oneshot_on_bus(clip, layer_gain, pan, bus);
             }
             true
         } else {
@@ -2651,18 +3218,68 @@ impl AudioEngine {
         gain_left: f32,
         gain_right: f32,
     ) -> bool {
+        let bus = Self::default_bus_for_event(event_name);
+        self.play_event_stereo_gains_on_bus_with_switches(event_name, switches, gain_left, gain_right, bus)
+    }
+
+    /// Resolves and plays a one-shot Wwise event with explicit stereo channel gains on an explicit [`AudioBus`].
+    pub fn play_event_stereo_gains_on_bus_with_switches(
+        &mut self,
+        event_name: &str,
+        switches: &[u32],
+        gain_left: f32,
+        gain_right: f32,
+        bus: AudioBus,
+    ) -> bool {
         let gl = sanitize_gain(gain_left, MAX_VOICE_GAIN);
         let gr = sanitize_gain(gain_right, MAX_VOICE_GAIN);
         if gl.max(gr) <= SPATIAL_SILENCE_GAIN_EPS {
             return false;
         }
         if self.async_decode_enabled {
-            let selected = self.select_next_layer_sources(event_name, switches);
-            if selected.is_empty() {
+            let (inline_sources, inline_len, overflow) = self.select_next_layer_sources_inline(event_name, switches);
+            let selected_slice: &[WwiseSourceRef] = match overflow.as_deref() {
+                Some(v) => v,
+                None => &inline_sources[..inline_len],
+            };
+            if selected_slice.is_empty() {
                 return false;
             }
-            if selected.iter().all(|src| self.clip_cache.contains_key(src)) {
-                let clips: Vec<Arc<PcmClip>> = selected
+            if selected_slice.iter().all(|src| self.clip_cache.contains_key(src)) {
+                if selected_slice.len() <= INLINE_LAYER_CAP {
+                    let mut stack_clips: [Option<Arc<PcmClip>>; INLINE_LAYER_CAP] = [None, None, None, None];
+                    let mut count = 0usize;
+                    for src in selected_slice {
+                        if let Some(clip) = self.clip_cache.get(src) {
+                            stack_clips[count] = Some(Arc::clone(clip));
+                            count += 1;
+                        }
+                    }
+                    if count == 0 {
+                        return false;
+                    }
+                    let layer_scale = if count > 1 {
+                        1.0 / (sqrt_f64(count as f64) as f32)
+                    } else {
+                        1.0
+                    };
+                    return if let Ok(mut mixer) = self.mixer.lock() {
+                        for slot in stack_clips.iter_mut().take(count) {
+                            if let Some(clip) = slot.take() {
+                                mixer.push_oneshot_stereo_gains_on_bus(
+                                    clip,
+                                    gl * layer_scale,
+                                    gr * layer_scale,
+                                    bus,
+                                );
+                            }
+                        }
+                        true
+                    } else {
+                        false
+                    };
+                }
+                let clips: Vec<Arc<PcmClip>> = selected_slice
                     .iter()
                     .filter_map(|src| self.clip_cache.get(src).map(Arc::clone))
                     .collect();
@@ -2676,17 +3293,18 @@ impl AudioEngine {
                 };
                 return if let Ok(mut mixer) = self.mixer.lock() {
                     for clip in clips {
-                        mixer.push_oneshot_stereo_gains(clip, gl * layer_scale, gr * layer_scale);
+                        mixer.push_oneshot_stereo_gains_on_bus(clip, gl * layer_scale, gr * layer_scale, bus);
                     }
                     true
                 } else {
                     false
                 };
             }
+            let is_cinematic = is_cinematic_2d_event_name(event_name);
             let mut any_queued = false;
-            for &src in &selected {
+            for &src in selected_slice {
                 if !self.clip_cache.contains_key(&src) {
-                    if self.submit_decode_job(DecodeKey::Clip(src), DecodeJob::Clip(src)) {
+                    if self.submit_decode_job_with_priority(DecodeKey::Clip(src), DecodeJob::Clip(src), is_cinematic) {
                         any_queued = true;
                     }
                 } else {
@@ -2700,13 +3318,60 @@ impl AudioEngine {
                 self.pending_oneshots.pop_front();
             }
             self.pending_oneshots.push_back(PendingOneshotPlayback {
-                sources: selected,
+                sources: selected_slice.to_vec(),
                 gain: gl.max(gr),
                 pan: 0.0,
                 stereo_gains: Some((gl, gr)),
+                bus,
+                max_staleness_sec: if is_cinematic {
+                    ASYNC_CINEMATIC_PLAYBACK_STALENESS_SEC
+                } else {
+                    ASYNC_PLAYBACK_STALENESS_SEC
+                },
                 enqueued_at: Instant::now(),
             });
             return true;
+        }
+
+        let (inline_sources, inline_len, overflow) = self.select_next_layer_sources_inline(event_name, switches);
+        let selected_slice: &[WwiseSourceRef] = match overflow.as_deref() {
+            Some(v) => v,
+            None => &inline_sources[..inline_len],
+        };
+        if !selected_slice.is_empty()
+            && selected_slice.len() <= INLINE_LAYER_CAP
+            && selected_slice.iter().all(|src| self.clip_cache.contains_key(src))
+        {
+            let mut stack_clips: [Option<Arc<PcmClip>>; INLINE_LAYER_CAP] = [None, None, None, None];
+            let mut count = 0usize;
+            for src in selected_slice {
+                if let Some(clip) = self.clip_cache.get(src) {
+                    stack_clips[count] = Some(Arc::clone(clip));
+                    count += 1;
+                }
+            }
+            if count > 0 {
+                let layer_scale = if count > 1 {
+                    1.0 / (sqrt_f64(count as f64) as f32)
+                } else {
+                    1.0
+                };
+                return if let Ok(mut mixer) = self.mixer.lock() {
+                    for slot in stack_clips.iter_mut().take(count) {
+                        if let Some(clip) = slot.take() {
+                            mixer.push_oneshot_stereo_gains_on_bus(
+                                clip,
+                                gl * layer_scale,
+                                gr * layer_scale,
+                                bus,
+                            );
+                        }
+                    }
+                    true
+                } else {
+                    false
+                };
+            }
         }
 
         let clips = self.resolve_and_decode_next_layers(event_name, switches);
@@ -2720,7 +3385,7 @@ impl AudioEngine {
         };
         if let Ok(mut mixer) = self.mixer.lock() {
             for clip in clips {
-                mixer.push_oneshot_stereo_gains(clip, gl * layer_scale, gr * layer_scale);
+                mixer.push_oneshot_stereo_gains_on_bus(clip, gl * layer_scale, gr * layer_scale, bus);
             }
             true
         } else {
@@ -2890,15 +3555,33 @@ impl AudioEngine {
         switches: &[u32],
         gain: f32,
     ) -> bool {
+        let bus = default_bus_for_loop_tag(tag);
+        self.play_looping_event_on_bus_with_switches(tag, event_name, switches, gain, bus)
+    }
+
+    /// Resolves and starts (or replaces) a named looping voice under `tag` routed to an explicit [`AudioBus`].
+    pub fn play_looping_event_on_bus_with_switches(
+        &mut self,
+        tag: &str,
+        event_name: &str,
+        switches: &[u32],
+        gain: f32,
+        bus: AudioBus,
+    ) -> bool {
         if self.async_decode_enabled {
-            let selected = self.select_next_layer_sources(event_name, switches);
-            let Some(&src) = selected.first() else {
+            let (inline_sources, inline_len, overflow) = self.select_next_layer_sources_inline(event_name, switches);
+            let first = match overflow.as_deref() {
+                Some(v) => v.first().copied(),
+                None if inline_len > 0 => Some(inline_sources[0]),
+                None => None,
+            };
+            let Some(src) = first else {
                 return false;
             };
             if let Some(clip) = self.clip_cache.get(&src).map(Arc::clone) {
                 self.pending_loops.remove(tag);
                 return if let Ok(mut mixer) = self.mixer.lock() {
-                    mixer.set_loop(tag, clip, gain, 0.0);
+                    mixer.set_loop_on_bus(tag, clip, gain, 0.0, bus);
                     true
                 } else {
                     false
@@ -2909,7 +3592,7 @@ impl AudioEngine {
             }
             self.pending_loops.insert(
                 tag.to_string(),
-                PendingLoopPlayback { src, gain, pan: 0.0 },
+                PendingLoopPlayback { src, gain, pan: 0.0, bus },
             );
             return true;
         }
@@ -2919,7 +3602,7 @@ impl AudioEngine {
             return false;
         };
         if let Ok(mut mixer) = self.mixer.lock() {
-            mixer.set_loop(tag, clip, gain, 0.0);
+            mixer.set_loop_on_bus(tag, clip, gain, 0.0, bus);
             true
         } else {
             false
@@ -2958,7 +3641,7 @@ impl AudioEngine {
     }
 
     fn sync_dual_slot_music_gains(&mut self) {
-        let (amb_gain, com_gain) = self.music_state.slot_mixer_gains();
+        let (amb_gain, com_gain) = self.music_state.unscaled_slot_mixer_gains();
         let _ = self.set_loop_gain(MUSIC_AMBIENT_LOOP_TAG, amb_gain);
         let _ = self.set_loop_gain(MUSIC_COMBAT_LOOP_TAG, com_gain);
     }
@@ -2972,14 +3655,20 @@ impl AudioEngine {
         let same_track = self.music_state.ambient_event.as_deref() == Some(event_name);
         self.music_state.ambient_event = Some(event_name.to_string());
         self.music_state.ambient_base_gain = clean_base;
-        let (amb_gain, _) = self.music_state.slot_mixer_gains();
+        let (amb_gain, _) = self.music_state.unscaled_slot_mixer_gains();
         if same_track && self.is_loop_active_or_pending(MUSIC_AMBIENT_LOOP_TAG) {
             return self.set_loop_gain(MUSIC_AMBIENT_LOOP_TAG, amb_gain);
         }
         if !same_track {
             let _ = self.stop_loop(MUSIC_AMBIENT_LOOP_TAG);
         }
-        self.play_looping_event_with_switches(MUSIC_AMBIENT_LOOP_TAG, event_name, &[], amb_gain)
+        self.play_looping_event_on_bus_with_switches(
+            MUSIC_AMBIENT_LOOP_TAG,
+            event_name,
+            &[],
+            amb_gain,
+            AudioBus::Music,
+        )
     }
 
     /// Assigns (or updates without restarting) the dual-slot **combat** music track (`MUSIC_COMBAT_LOOP_TAG`)
@@ -2992,14 +3681,20 @@ impl AudioEngine {
         let same_track = self.music_state.combat_event.as_deref() == Some(event_name);
         self.music_state.combat_event = Some(event_name.to_string());
         self.music_state.combat_base_gain = clean_base;
-        let (_, com_gain) = self.music_state.slot_mixer_gains();
+        let (_, com_gain) = self.music_state.unscaled_slot_mixer_gains();
         if same_track && self.is_loop_active_or_pending(MUSIC_COMBAT_LOOP_TAG) {
             return self.set_loop_gain(MUSIC_COMBAT_LOOP_TAG, com_gain);
         }
         if !same_track {
             let _ = self.stop_loop(MUSIC_COMBAT_LOOP_TAG);
         }
-        self.play_looping_event_with_switches(MUSIC_COMBAT_LOOP_TAG, event_name, &[], com_gain)
+        self.play_looping_event_on_bus_with_switches(
+            MUSIC_COMBAT_LOOP_TAG,
+            event_name,
+            &[],
+            com_gain,
+            AudioBus::Music,
+        )
     }
 
     /// Assigns the dual-slot **ambient / exploration** music track from a [`cues::PlayAudioCue`]'s candidate list.
@@ -3058,9 +3753,14 @@ impl AudioEngine {
         self.music_state.set_combat_target(target_0_to_1);
     }
 
-    /// Sets the user music volume multiplier in `[0.0, 1.0]` and immediately updates both dual-slot music gains.
+    /// Sets the user music volume multiplier in `[0.0, 1.0]` and immediately updates [`AudioMixer`]'s
+    /// [`AudioBus::Music`] bus gain and both dual-slot music tracks.
     pub fn set_music_volume(&mut self, volume: f32) {
         self.music_state.set_music_volume(volume);
+        let vol = self.music_state.music_volume();
+        if let Ok(mut mixer) = self.mixer.lock() {
+            mixer.set_music_gain(vol);
+        }
         self.sync_dual_slot_music_gains();
     }
 
@@ -3118,12 +3818,12 @@ impl AudioEngine {
         switches: &[u32],
         max_clips: usize,
     ) -> usize {
-        let layers = self.lookup_event_layers(event_name, switches);
+        let layers = self.lookup_event_layers_arc(event_name, switches);
         let max_len = layers.iter().map(Vec::len).max().unwrap_or(0);
         let mut count = 0usize;
         let mut seen: Vec<WwiseSourceRef> = Vec::new();
         for idx in 0..max_len {
-            for layer in &layers {
+            for layer in layers.iter() {
                 if count >= max_clips {
                     return count;
                 }
@@ -3147,53 +3847,114 @@ impl AudioEngine {
 
     /// Returns `true` if `event_name` resolves to at least one playable `.wem` source under `switches`.
     pub fn has_event_with_switches(&mut self, event_name: &str, switches: &[u32]) -> bool {
-        !self.lookup_event_layers(event_name, switches).is_empty()
+        !self.lookup_event_layers_arc(event_name, switches).is_empty()
     }
 
-    fn lookup_event_layers(&mut self, event_name: &str, switches: &[u32]) -> Vec<Vec<WwiseSourceRef>> {
-        let key = (event_name.to_string(), switches.to_vec());
-        if let Some(cached) = self.event_layers_cache.get(&key) {
-            return cached.clone();
+    /// Zero-allocation-on-hit lookup into `event_layers_cache` (borrows `event_name: &str` and uses stack-allocated
+    /// `SwitchKey` for up to 4 Wwise switches so hot gameplay triggers perform zero `String`/`Vec` allocations).
+    fn lookup_event_layers_arc(&mut self, event_name: &str, switches: &[u32]) -> Arc<[Vec<WwiseSourceRef>]> {
+        if let Some(sw_key) = SwitchKey::from_slice(switches) {
+            if let Some(cached) = self
+                .event_layers_cache
+                .get(event_name)
+                .and_then(|by_sw| by_sw.get(&sw_key))
+            {
+                return Arc::clone(cached);
+            }
+            let mut layers = self
+                .store
+                .as_ref()
+                .map(|store| store.resolve_event_action_layers_with_switches(event_name, switches))
+                .unwrap_or_default();
+            // Fall back to localized VO archives (`English(US)/Audio_Banks.pck` + `Audio_Streaming.pck`)
+            // for Wwise VO events (`Ak_Play_VO*` / `Play_VO*` / `VOCT` / `VOSQ`) so NPC barks and story
+            // dialogue resolve real BL2 voice lines instead of failing in the SFX-only store.
+            let is_vo = is_vo_event_name(event_name);
+            if layers.is_empty() && is_vo && !self.vo_catalog.is_empty() {
+                let vo_sources = self.vo_catalog.resolve_event_sources(event_name);
+                if !vo_sources.is_empty() {
+                    layers.push(vo_sources);
+                }
+            }
+            let shared: Arc<[Vec<WwiseSourceRef>]> = Arc::from(layers.into_boxed_slice());
+            if !shared.is_empty() || is_vo {
+                while self.event_layers_entry_count >= MAX_CACHED_EVENTS {
+                    let Some((old_name, old_sw)) = self.event_cache_order.pop_front() else {
+                        break;
+                    };
+                    let mut remove_outer = false;
+                    if let Some(inner) = self.event_layers_cache.get_mut(&old_name) {
+                        if inner.remove(&old_sw).is_some() {
+                            self.event_layers_entry_count = self.event_layers_entry_count.saturating_sub(1);
+                        }
+                        remove_outer = inner.is_empty();
+                    }
+                    if remove_outer {
+                        self.event_layers_cache.remove(&old_name);
+                    }
+                }
+                let owned_name = event_name.to_string();
+                self.event_cache_order.push_back((owned_name.clone(), sw_key));
+                let inner = self.event_layers_cache.entry(owned_name).or_default();
+                if inner.insert(sw_key, Arc::clone(&shared)).is_none() {
+                    self.event_layers_entry_count = self.event_layers_entry_count.saturating_add(1);
+                }
+            }
+            return shared;
         }
+
+        // Fallback for rare >4-switch queries (never observed in BL2).
         let mut layers = self
             .store
             .as_ref()
             .map(|store| store.resolve_event_action_layers_with_switches(event_name, switches))
             .unwrap_or_default();
-        // Fall back to localized VO archives (`English(US)/Audio_Banks.pck` + `Audio_Streaming.pck`)
-        // for Wwise VO events (`Ak_Play_VO*` / `Play_VO*` / `VOCT` / `VOSQ`) so NPC barks and story
-        // dialogue resolve real BL2 voice lines instead of failing in the SFX-only store.
-        let is_vo = is_vo_event_name(event_name);
-        if layers.is_empty() && is_vo && !self.vo_catalog.is_empty() {
+        if layers.is_empty() && is_vo_event_name(event_name) && !self.vo_catalog.is_empty() {
             let vo_sources = self.vo_catalog.resolve_event_sources(event_name);
             if !vo_sources.is_empty() {
                 layers.push(vo_sources);
             }
         }
-        if !layers.is_empty() || is_vo {
-            while self.event_layers_cache.len() >= MAX_CACHED_EVENTS {
-                if let Some(old) = self.event_cache_order.pop_front() {
-                    self.event_layers_cache.remove(&old);
-                } else {
-                    break;
-                }
-            }
-            self.event_cache_order.push_back(key.clone());
-            self.event_layers_cache.insert(key, layers.clone());
-        }
-        layers
+        Arc::from(layers.into_boxed_slice())
     }
 
-    fn select_next_layer_sources(&mut self, event_name: &str, switches: &[u32]) -> Vec<WwiseSourceRef> {
-        let layers = self.lookup_event_layers(event_name, switches);
+    fn select_next_layer_sources_inline(
+        &mut self,
+        event_name: &str,
+        switches: &[u32],
+    ) -> ([WwiseSourceRef; INLINE_LAYER_CAP], usize, Option<Vec<WwiseSourceRef>>) {
+        const EMPTY_SRC: WwiseSourceRef = WwiseSourceRef { bank_id: 0, source_id: 0, in_bank: false };
+        let layers = self.lookup_event_layers_arc(event_name, switches);
         if layers.is_empty() {
-            return Vec::new();
+            return ([EMPTY_SRC; INLINE_LAYER_CAP], 0, None);
         }
         // Deterministic round-robin across container variations (random container rule is UNVERIFIED).
         let pick = self.pick_counter as usize;
         self.pick_counter = self.pick_counter.wrapping_add(1);
+
+        if layers.len() <= INLINE_LAYER_CAP {
+            let mut out = [EMPTY_SRC; INLINE_LAYER_CAP];
+            let mut len = 0usize;
+            for layer in layers.iter() {
+                if layer.is_empty() {
+                    continue;
+                }
+                let start = pick % layer.len();
+                for offset in 0..layer.len() {
+                    let candidate = layer[(start + offset) % layer.len()];
+                    if out[..len].contains(&candidate) || self.failed_decode_clips.contains(&candidate) {
+                        continue;
+                    }
+                    out[len] = candidate;
+                    len += 1;
+                    break;
+                }
+            }
+            return (out, len, None);
+        }
+
         let mut selected = Vec::with_capacity(layers.len());
-        for layer in layers {
+        for layer in layers.iter() {
             if layer.is_empty() {
                 continue;
             }
@@ -3207,11 +3968,11 @@ impl AudioEngine {
                 break;
             }
         }
-        selected
+        ([EMPTY_SRC; INLINE_LAYER_CAP], 0, Some(selected))
     }
 
     fn resolve_and_decode_next_layers(&mut self, event_name: &str, switches: &[u32]) -> Vec<Arc<PcmClip>> {
-        let layers = self.lookup_event_layers(event_name, switches);
+        let layers = self.lookup_event_layers_arc(event_name, switches);
         if layers.is_empty() {
             return Vec::new();
         }
@@ -3220,7 +3981,7 @@ impl AudioEngine {
         self.pick_counter = self.pick_counter.wrapping_add(1);
         let mut chosen_clips = Vec::with_capacity(layers.len());
         let mut used_sources: Vec<WwiseSourceRef> = Vec::with_capacity(layers.len());
-        for layer in layers {
+        for layer in layers.iter() {
             if layer.is_empty() {
                 continue;
             }
@@ -3238,6 +3999,25 @@ impl AudioEngine {
             }
         }
         chosen_clips
+    }
+
+    /// Inserts a background-prewarmed clip only while headroom remains inside [`MAX_CACHED_CLIPS`] and
+    /// [`MAX_CACHED_CLIP_BYTES`] so lower-priority tail prewarm items never evict high-priority head items
+    /// (such as Glacial Eye-Rip, Knuckle Dragger titlecard, and core combat/loot cues).
+    fn insert_prewarm_clip_cache(&mut self, src: WwiseSourceRef, ready: Arc<PcmClip>) -> bool {
+        if self.clip_cache.contains_key(&src) {
+            return false;
+        }
+        let clip_bytes = ready.samples.len().saturating_mul(std::mem::size_of::<f32>());
+        if self.clip_cache.len() >= MAX_CACHED_CLIPS
+            || self.clip_cache_bytes.saturating_add(clip_bytes) > MAX_CACHED_CLIP_BYTES
+        {
+            return false;
+        }
+        self.clip_cache.insert(src, ready);
+        self.clip_cache_order.push_back(src);
+        self.clip_cache_bytes = self.clip_cache_bytes.saturating_add(clip_bytes);
+        true
     }
 
     fn insert_clip_cache(&mut self, src: WwiseSourceRef, ready: Arc<PcmClip>) -> bool {
@@ -3307,7 +4087,7 @@ impl AudioEngine {
         Some(ready)
     }
 
-    /// Fast, strictly in-memory cache check for a [`DialogLineRequest`] (zero disk I/O).
+    /// Fast, strictly in-memory cache check for a [`DialogLineRequest`] (zero disk I/O and zero heap alloc on hit).
     fn try_cached_dialog_clip(&self, request: &DialogLineRequest) -> Option<Arc<PcmClip>> {
         if let Some(source_id) = request.wem_source_id
             && let Some(clip) = self.vo_clip_cache.get(&(source_id, request.is_echo))
@@ -3317,20 +4097,34 @@ impl AudioEngine {
         if let Some(event_name) = request.event_name.as_deref()
             && !event_name.is_empty()
         {
-            let key = (event_name.to_string(), vec![SWITCH_FIRST_PERSON]);
-            let layers = self.event_layers_cache.get(&key).cloned().or_else(|| {
-                self.store.as_deref().map(|store| {
-                    store.resolve_event_action_layers_with_switches(event_name, &[SWITCH_FIRST_PERSON])
-                })
-            });
-            if let Some(layers) = layers {
+            if let Some(sw_key) = SwitchKey::from_slice(&[SWITCH_FIRST_PERSON])
+                && let Some(cached_layers) = self
+                    .event_layers_cache
+                    .get(event_name)
+                    .and_then(|by_sw| by_sw.get(&sw_key))
+            {
+                for layer in cached_layers.iter() {
+                    for src in layer {
+                        if let Some(clip) = self.vo_clip_cache.get(&(src.source_id, request.is_echo)) {
+                            return Some(Arc::clone(clip));
+                        }
+                        if !request.is_echo
+                            && let Some(clip) = self.clip_cache.get(src)
+                        {
+                            return Some(Arc::clone(clip));
+                        }
+                    }
+                }
+            } else if let Some(store) = self.store.as_deref() {
+                let layers = store.resolve_event_action_layers_with_switches(event_name, &[SWITCH_FIRST_PERSON]);
                 for layer in layers {
                     for src in layer {
-                        if request.is_echo {
-                            if let Some(clip) = self.vo_clip_cache.get(&(src.source_id, true)) {
-                                return Some(Arc::clone(clip));
-                            }
-                        } else if let Some(clip) = self.clip_cache.get(&src) {
+                        if let Some(clip) = self.vo_clip_cache.get(&(src.source_id, request.is_echo)) {
+                            return Some(Arc::clone(clip));
+                        }
+                        if !request.is_echo
+                            && let Some(clip) = self.clip_cache.get(&src)
+                        {
                             return Some(Arc::clone(clip));
                         }
                     }
@@ -4904,5 +5698,511 @@ mod southern_shelf_audio_tests {
                 ow_core::fmt::fmt_f(f64::from(clip.peak_amplitude()), 4),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod p5_13_audio_tests {
+    use super::*;
+    use crate::audio::cues::{
+        BULLYMONG_ICE_BREAK_SFX, BULLYMONG_ROAR_SFX, EYE_RIP_STOLEN_SFX, EYE_RIP_VO_CLAPTRAP_BLIND,
+        EYE_RIP_VO_CLAPTRAP_PANIC, PlayAudioBridge, PlayAudioCue, SWITCH_PM_FLESH,
+        TITLECARD_FLAVORTEXT_SFX_KNUCKLE_DRAGGER, TITLECARD_SFX_KNUCKLE_DRAGGER, ZoneMusicTrack,
+        cue_candidates, cue_switches,
+    };
+    use crate::pause_movie::HostUserOptions;
+    use ow_assets::wwise::{SWITCH_PM_ICE, SWITCH_PM_METAL_SOLID, SWITCH_PM_SNOW, SWITCH_THIRD_PERSON};
+    use std::fs;
+    use std::path::PathBuf;
+
+    struct P513TempDir(PathBuf);
+
+    impl P513TempDir {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("ow-host-p5-13-{tag}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for P513TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn synth_pcm16_wav_mono(samples_i16: &[i16]) -> Vec<u8> {
+        let sample_rate = 48_000u32;
+        let mut fmt_body = Vec::new();
+        fmt_body.extend_from_slice(&WAVE_FORMAT_PCM.to_le_bytes());
+        fmt_body.extend_from_slice(&1u16.to_le_bytes());
+        fmt_body.extend_from_slice(&sample_rate.to_le_bytes());
+        fmt_body.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+        fmt_body.extend_from_slice(&2u16.to_le_bytes());
+        fmt_body.extend_from_slice(&16u16.to_le_bytes());
+
+        let mut data_body = Vec::with_capacity(samples_i16.len() * 2);
+        for &s in samples_i16 {
+            data_body.extend_from_slice(&s.to_le_bytes());
+        }
+
+        let mut wave = Vec::new();
+        wave.extend_from_slice(b"WAVE");
+        wave.extend_from_slice(b"fmt ");
+        wave.extend_from_slice(&(fmt_body.len() as u32).to_le_bytes());
+        wave.extend_from_slice(&fmt_body);
+        wave.extend_from_slice(b"data");
+        wave.extend_from_slice(&(data_body.len() as u32).to_le_bytes());
+        wave.extend_from_slice(&data_body);
+
+        let mut riff = Vec::new();
+        riff.extend_from_slice(b"RIFF");
+        riff.extend_from_slice(&(wave.len() as u32).to_le_bytes());
+        riff.extend_from_slice(&wave);
+        riff
+    }
+
+    fn build_synth_pck(entries: &[(&str, &[i16])]) -> Vec<u8> {
+        let bank_id = ow_assets::wwise::fnv1_32("Synth_P5_13_Audio_Bank");
+        let chunk = |tag: &[u8; 4], payload: &[u8]| {
+            let mut c = Vec::with_capacity(8 + payload.len());
+            c.extend_from_slice(tag);
+            c.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            c.extend_from_slice(payload);
+            c
+        };
+        let mut bkhd = Vec::new();
+        bkhd.extend_from_slice(&62u32.to_le_bytes());
+        bkhd.extend_from_slice(&bank_id.to_le_bytes());
+        let mut didx = Vec::new();
+        let mut data = Vec::new();
+        let mut hirc_bodies = Vec::new();
+        let mut hirc_count = 0u32;
+        for (idx, &(ev_name, pcm)) in entries.iter().enumerate() {
+            let source_id = 41_000u32 + idx as u32;
+            let sound_id = 141_000u32 + idx as u32;
+            let action_id = 241_000u32 + idx as u32;
+            let wav = synth_pcm16_wav_mono(pcm);
+            let offset = data.len() as u32;
+            data.extend_from_slice(&wav);
+            didx.extend_from_slice(&source_id.to_le_bytes());
+            didx.extend_from_slice(&offset.to_le_bytes());
+            didx.extend_from_slice(&(wav.len() as u32).to_le_bytes());
+
+            hirc_bodies.push(ow_assets::wwise::HIRC_SOUND);
+            hirc_bodies.extend_from_slice(&16u32.to_le_bytes());
+            hirc_bodies.extend_from_slice(&sound_id.to_le_bytes());
+            hirc_bodies.extend_from_slice(&0x0001_0001u32.to_le_bytes());
+            hirc_bodies.extend_from_slice(&0u32.to_le_bytes());
+            hirc_bodies.extend_from_slice(&source_id.to_le_bytes());
+
+            hirc_bodies.push(ow_assets::wwise::HIRC_ACTION);
+            hirc_bodies.extend_from_slice(&17u32.to_le_bytes());
+            hirc_bodies.extend_from_slice(&action_id.to_le_bytes());
+            hirc_bodies.extend_from_slice(&ow_assets::wwise::HIRC_ACTION_PLAY.to_le_bytes());
+            hirc_bodies.extend_from_slice(&sound_id.to_le_bytes());
+            hirc_bodies.extend_from_slice(&[0, 0, 4]);
+            hirc_bodies.extend_from_slice(&bank_id.to_le_bytes());
+
+            hirc_bodies.push(ow_assets::wwise::HIRC_EVENT);
+            hirc_bodies.extend_from_slice(&12u32.to_le_bytes());
+            hirc_bodies.extend_from_slice(&ow_assets::wwise::fnv1_32(ev_name).to_le_bytes());
+            hirc_bodies.extend_from_slice(&1u32.to_le_bytes());
+            hirc_bodies.extend_from_slice(&action_id.to_le_bytes());
+            hirc_count += 3;
+        }
+        let mut hirc = Vec::with_capacity(4 + hirc_bodies.len());
+        hirc.extend_from_slice(&hirc_count.to_le_bytes());
+        hirc.extend_from_slice(&hirc_bodies);
+        let mut bnk = Vec::new();
+        bnk.extend_from_slice(&chunk(b"BKHD", &bkhd));
+        bnk.extend_from_slice(&chunk(b"DIDX", &didx));
+        bnk.extend_from_slice(&chunk(b"DATA", &data));
+        bnk.extend_from_slice(&chunk(b"HIRC", &hirc));
+
+        let header_size = 20 + 4 + 24 + 4 + 4u32;
+        let data_offset = 8 + header_size;
+        let mut pck = Vec::new();
+        pck.extend_from_slice(b"AKPK");
+        pck.extend_from_slice(&header_size.to_le_bytes());
+        pck.extend_from_slice(&1u32.to_le_bytes());
+        pck.extend_from_slice(&4u32.to_le_bytes());
+        pck.extend_from_slice(&24u32.to_le_bytes());
+        pck.extend_from_slice(&4u32.to_le_bytes());
+        pck.extend_from_slice(&4u32.to_le_bytes());
+        pck.extend_from_slice(&0u32.to_le_bytes());
+        pck.extend_from_slice(&1u32.to_le_bytes());
+        pck.extend_from_slice(&bank_id.to_le_bytes());
+        pck.extend_from_slice(&1u32.to_le_bytes());
+        pck.extend_from_slice(&(bnk.len() as u32).to_le_bytes());
+        pck.extend_from_slice(&data_offset.to_le_bytes());
+        pck.extend_from_slice(&0u32.to_le_bytes());
+        pck.extend_from_slice(&0u32.to_le_bytes());
+        pck.extend_from_slice(&0u32.to_le_bytes());
+        pck.extend_from_slice(&bnk);
+        pck
+    }
+
+    #[test]
+    fn p5_13_four_bus_independent_volume_mixing_matches_host_user_options() {
+        // 1. Percentage & HostUserOptions conversion + NaN/Inf sanitization.
+        let pct = AudioBusVolumes::from_percent(80, 50, 25, 120);
+        assert!((pct.master - 0.80).abs() < 1e-6);
+        assert!((pct.sfx - 0.50).abs() < 1e-6);
+        assert!((pct.music - 0.25).abs() < 1e-6);
+        assert!((pct.dialogue - 1.00).abs() < 1e-6);
+
+        let dirty = AudioBusVolumes {
+            master: f32::NAN,
+            sfx: f32::INFINITY,
+            music: -0.5,
+            dialogue: 2.0,
+        }
+        .sanitized();
+        assert_eq!(dirty, AudioBusVolumes { master: 0.0, sfx: 0.0, music: 0.0, dialogue: 1.0 });
+
+        let opts = HostUserOptions {
+            master_volume: 0.8,
+            sfx_volume: 0.5,
+            music_volume: 0.25,
+            voice_volume: 0.75,
+            ..HostUserOptions::default()
+        };
+        let from_opts = AudioBusVolumes::from_host_options(&opts);
+        assert_eq!(
+            from_opts,
+            AudioBusVolumes { master: 0.8, sfx: 0.5, music: 0.25, dialogue: 0.75 }
+        );
+
+        // 2. Direct 4-bus isolation in AudioMixer (SFX / Music / Dialogue / Master).
+        let dc_half = Arc::new(PcmClip {
+            sample_rate: 48_000,
+            channels: 2,
+            samples: vec![0.5; 16],
+        });
+        let mut mixer = AudioMixer::new(48_000);
+
+        // Mute SFX only -> Music and Dialogue stay audible!
+        mixer.set_bus_volumes(AudioBusVolumes { master: 1.0, sfx: 0.0, music: 1.0, dialogue: 1.0 });
+        mixer.push_oneshot_on_bus(Arc::clone(&dc_half), 1.0, 0.0, AudioBus::Sfx);
+        let mut buf = [0.0f32; 4];
+        mixer.mix_into_stereo(&mut buf);
+        assert_eq!(buf[0], 0.0, "muted SFX bus must output silence");
+
+        mixer.set_loop_on_bus(cues::ZONE_MUSIC_LOOP_TAG, Arc::clone(&dc_half), 1.0, 0.0, AudioBus::Music);
+        mixer.mix_into_stereo(&mut buf);
+        assert!((buf[0] - 0.5).abs() < 1e-4, "Music bus unaffected by SFX mute, got {:?}", buf[0]);
+
+        // Mute Music only -> Music silences, SFX and Dialogue remain audible!
+        mixer.stop_all();
+        mixer.set_loop_on_bus(cues::ZONE_MUSIC_LOOP_TAG, Arc::clone(&dc_half), 1.0, 0.0, AudioBus::Music);
+        mixer.set_bus_volumes(AudioBusVolumes { master: 1.0, sfx: 1.0, music: 0.0, dialogue: 1.0 });
+        mixer.mix_into_stereo(&mut buf);
+        assert_eq!(buf[0], 0.0, "muted Music bus must output silence");
+        mixer.push_oneshot_on_bus(Arc::clone(&dc_half), 1.0, 0.0, AudioBus::Sfx);
+        mixer.mix_into_stereo(&mut buf);
+        assert!((buf[0] - 0.5).abs() < 1e-4, "SFX bus unaffected by Music mute, got {:?}", buf[0]);
+
+        // Mute Dialogue only -> VoiceOverBus and Dialogue oneshots silence, SFX remains audible!
+        mixer.stop_all();
+        mixer.set_bus_volumes(AudioBusVolumes { master: 1.0, sfx: 1.0, music: 1.0, dialogue: 0.0 });
+        mixer.set_voice_over(1, Arc::clone(&dc_half), 1.0);
+        mixer.push_oneshot_on_bus(Arc::clone(&dc_half), 1.0, 0.0, AudioBus::Dialogue);
+        mixer.mix_into_stereo(&mut buf);
+        assert_eq!(buf[0], 0.0, "muted Dialogue bus must silence VO and dialogue oneshots");
+
+        // Linear scaling with Master = 0.8, Dialogue = 0.5 -> 0.5 * 0.5 * 0.8 = 0.20!
+        mixer.stop_all();
+        mixer.set_bus_volumes(AudioBusVolumes { master: 0.8, sfx: 0.5, music: 0.25, dialogue: 0.5 });
+        mixer.set_voice_over(2, Arc::clone(&dc_half), 1.0);
+        mixer.mix_into_stereo(&mut buf);
+        assert!((buf[0] - 0.20).abs() < 1e-3, "expected Master(0.8)*Dialogue(0.5)*0.5=0.20, got {:?}", buf[0]);
+
+        // Master = 0.0 silences every bus immediately.
+        mixer.stop_all();
+        mixer.set_bus_volumes(AudioBusVolumes { master: 0.0, sfx: 1.0, music: 1.0, dialogue: 1.0 });
+        mixer.push_oneshot_on_bus(Arc::clone(&dc_half), 1.0, 0.0, AudioBus::Sfx);
+        mixer.set_loop_on_bus(cues::ZONE_MUSIC_LOOP_TAG, Arc::clone(&dc_half), 1.0, 0.0, AudioBus::Music);
+        mixer.set_voice_over(3, Arc::clone(&dc_half), 1.0);
+        mixer.mix_into_stereo(&mut buf);
+        assert_eq!(buf[0], 0.0, "Master = 0.0 must silence all buses");
+
+        // 3. PlayAudioBridge::apply_user_options wires all 4 buses cleanly without double-scaling Music!
+        let dir = P513TempDir::new("four-bus-bridge");
+        let pck = build_synth_pck(&[
+            ("Play_Music_Act1_Glacial", &[16_384, 16_384, 16_384, 16_384]),
+            ("Play_Obj_BullyMong_Pile_Open", &[16_384, 16_384, 16_384, 16_384]),
+            ("Play_VOCT_Claptrap_Quest_New", &[16_384, 16_384, 16_384, 16_384]),
+        ]);
+        fs::write(dir.0.join("Audio_Banks.pck"), &pck).unwrap();
+
+        let mut bridge = PlayAudioBridge::new_headless(Some(&dir.0), 48_000, "Glacial_P");
+        bridge.apply_user_options(&opts);
+        assert_eq!(bridge.bus_volumes(), from_opts);
+
+        // Start Glacial music at full crossfade (1.0): expected linear sample = 0.5 * cue_default_gain * music(0.25) * master(0.8).
+        bridge.set_zone_music(ZoneMusicTrack::Glacial);
+        bridge.update_zone_music(2.0);
+        let expected_music = 0.5 * cues::cue_default_gain(PlayAudioCue::GlacialMusic) * 0.25 * 0.8;
+        bridge.engine().mixer().lock().unwrap().mix_into_stereo(&mut buf);
+        assert!(
+            (buf[0] - expected_music).abs() < 1e-3,
+            "expected linearly scaled music {:?} (no double-scaling), got {:?}",
+            expected_music,
+            buf[0]
+        );
+
+        // NPC voice cue routes through Dialogue bus (voice_volume = 0.0 silences it even when sfx_volume = 1.0).
+        bridge.engine().mixer().lock().unwrap().stop_all();
+        bridge.apply_user_options(&HostUserOptions {
+            master_volume: 1.0,
+            sfx_volume: 1.0,
+            music_volume: 0.0,
+            voice_volume: 0.0,
+            ..HostUserOptions::default()
+        });
+        assert!(bridge.trigger(PlayAudioCue::NpcVoiceClaptrap));
+        bridge.engine().mixer().lock().unwrap().mix_into_stereo(&mut buf);
+        assert_eq!(buf[0], 0.0, "NpcVoice cue must respect Dialogue bus mute independently of SFX");
+    }
+
+    #[test]
+    fn p5_13_async_per_frame_submission_cap_cinematic_priority_and_fast_cache_hit() {
+        let dir = P513TempDir::new("per-frame-cap");
+        let events: Vec<(&str, &[i16])> = vec![
+            ("Play_P513_Sfx_01", &[12_000, -12_000]),
+            ("Play_P513_Sfx_02", &[12_000, -12_000]),
+            ("Play_P513_Sfx_03", &[12_000, -12_000]),
+            ("Play_P513_Sfx_04", &[12_000, -12_000]),
+            ("Play_P513_Sfx_05", &[12_000, -12_000]),
+            ("Play_P513_Sfx_06", &[12_000, -12_000]),
+            ("Play_P513_Sfx_07", &[12_000, -12_000]),
+            ("Play_P513_Sfx_08", &[12_000, -12_000]),
+            ("Play_Cin_Claptrap_Eye_Stolen", &[22_000, -22_000, 22_000, -22_000]),
+        ];
+        fs::write(dir.0.join("Audio_Banks.pck"), build_synth_pck(&events)).unwrap();
+
+        let mut engine = AudioEngine::new_headless(Some(&dir.0), 48_000).with_async_decode(true);
+        assert_eq!(engine.max_decode_submissions_per_frame(), MAX_DECODE_SUBMISSIONS_PER_FRAME);
+        engine.set_max_decode_submissions_per_frame(3);
+
+        // Burst of 8 cold SFX triggers in a single frame: only 3 submitted immediately, 5 deferred without blocking!
+        for i in 1..=8 {
+            let name = format!("Ak_Play_P513_Sfx_{i:02}");
+            assert!(engine.play_event(&name, 0.7));
+        }
+        assert_eq!(engine.frame_decode_submissions(), 3);
+        assert_eq!(engine.deferred_decode_count(), 5);
+
+        // 2D cinematic Eye-Rip event gets high priority even after the per-frame SFX cap is hit!
+        assert!(engine.play_event(EYE_RIP_STOLEN_SFX, 0.9));
+        assert_eq!(engine.frame_decode_submissions(), 4);
+        assert_eq!(engine.deferred_decode_count(), 5);
+
+        // Draining flushes all deferred + in-flight jobs cleanly and populates all 9 clips.
+        let drained = engine.drain_async_decodes();
+        assert_eq!(drained, 9, "expected all 9 clips decoded after drain, got {drained:?}");
+        assert_eq!(engine.cached_clip_count(), 9);
+        assert_eq!(engine.deferred_decode_count(), 0);
+        assert_eq!(engine.pending_async_decode_count(), 0);
+
+        // Measure 200 back-to-back cache hits on hot Eye-Rip & SFX events -> average strictly < 50 us!
+        engine.mixer().lock().unwrap().stop_all();
+        let t0 = Instant::now();
+        for _ in 0..200 {
+            assert!(engine.play_event(EYE_RIP_STOLEN_SFX, 0.8));
+        }
+        let elapsed_us = t0.elapsed().as_micros();
+        let avg_us = (elapsed_us as f64) / 200.0;
+        assert_eq!(engine.pending_async_decode_count(), 0);
+        assert!(
+            avg_us < 50.0,
+            "expected < 50 us average cache-hit latency, got {:?} us (total {elapsed_us:?} us / 200)",
+            avg_us
+        );
+    }
+
+    #[test]
+    #[ignore = "requires local Borderlands 2 installation"]
+    fn real_install_verifies_glacial_eye_rip_loot_and_combat_wwise_cues() {
+        let root = std::env::var_os("OPENWILLOW_BL2")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2"));
+        let cooked = ow_core::install::cooked_or_join(&root).expect("BL2 CookedPCConsole");
+        assert!(cooked.is_dir(), "BL2 CookedPCConsole not found at {}", cooked.display());
+
+        let store = WwiseAudioStore::open(&cooked).expect("open BL2 WwiseAudioStore");
+        let vo_catalog = WwiseVoCatalog::discover(&cooked, None);
+
+        // 1. Verify every P5-13 cue (Eye-Rip, Bullymong, KD intro, loot/ice-pile/Eridium/XP/ECHO/FastTravel,
+        //    shield hit, flesh/metal/snow/ice bullet impacts, FFYL heartbeat) resolves & decodes to finite PCM!
+        eprintln!(
+            "\n{:<26} | {:<46} | {:<22} | {:>4} | {:>10} | {:>8} | {:>6}",
+            "P5-13 CUE", "SELECTED AKEVENT", "BANK", "SRCS", "RATE/CH", "DUR(ms)", "PEAK"
+        );
+        eprintln!("{}", "-".repeat(140));
+
+        let mut verified_p513 = 0usize;
+        for &cue in PlayAudioCue::ALL_P5_13 {
+            let switches = cue_switches(cue);
+            let mut resolved = None;
+            for &cand in cue_candidates(cue) {
+                if let Some(trace) = store.resolve_event_trace_with_switches(cand, switches)
+                    && !trace.sources.is_empty()
+                {
+                    resolved = Some((cand, trace));
+                    break;
+                }
+            }
+            let (winning, trace) = resolved
+                .unwrap_or_else(|| panic!("P5-13 cue {:?} failed to resolve any candidate in local BL2", cue));
+            for ms in &trace.matched_switches {
+                assert_ne!(
+                    ms.matched_switch,
+                    Some(SWITCH_THIRD_PERSON),
+                    "cue {:?} ({winning}) must not hit ThirdPerson",
+                    cue
+                );
+            }
+            // Verify surface bullet impacts select their exact Ground_Textures SwitchCntr branch!
+            let expected_sw = match cue {
+                PlayAudioCue::BulletImpactFlesh => Some(SWITCH_PM_FLESH),
+                PlayAudioCue::BulletImpactMetal => Some(SWITCH_PM_METAL_SOLID),
+                PlayAudioCue::BulletImpactSnow => Some(SWITCH_PM_SNOW),
+                PlayAudioCue::BulletImpactIce => Some(SWITCH_PM_ICE),
+                _ => None,
+            };
+            if let Some(req_sw) = expected_sw {
+                assert!(
+                    trace.matched_switches.iter().any(|ms| ms.matched_switch == Some(req_sw)),
+                    "cue {:?} ({winning}) did not match expected Ground_Textures switch 0x{req_sw:08x}",
+                    cue
+                );
+            }
+
+            let wem = store.read_wem(&trace.sources[0]).expect("read_wem");
+            let clip = decode_wem_to_pcm(&wem).expect("decode_wem_to_pcm");
+            let peak = clip.peak_amplitude();
+            assert!(clip.frame_count() > 0, "{winning} decoded zero frames");
+            assert!(clip.samples.iter().all(|s| s.is_finite()), "{winning} decoded non-finite PCM");
+            assert!(peak > 0.005 && peak <= 2.5, "unexpected peak {:?} for {winning}", peak);
+
+            eprintln!(
+                "{:<26} | {:<46} | {:<22} | {:>4} | {:>5}Hz {}c | {:>8} | {:>6}",
+                cue.label(),
+                winning,
+                trace.bank_name.as_deref().unwrap_or("-"),
+                trace.sources.len(),
+                clip.sample_rate,
+                clip.channels,
+                ow_core::fmt::fmt_f(clip.duration_seconds() * 1_000.0, 1),
+                ow_core::fmt::fmt_f(f64::from(peak), 4),
+            );
+            verified_p513 += 1;
+        }
+        assert_eq!(verified_p513, PlayAudioCue::ALL_P5_13.len());
+
+        // 2. Verify Eye-Rip Claptrap VO lines & upgraded UI/weapon handling events decode cleanly!
+        for vo_ev in [EYE_RIP_VO_CLAPTRAP_PANIC, EYE_RIP_VO_CLAPTRAP_BLIND] {
+            let sources = vo_catalog.resolve_event_sources(vo_ev);
+            assert!(!sources.is_empty(), "Eye-Rip VO {vo_ev} resolved 0 sources in localized VO catalog");
+            let wem = vo_catalog.read_wem_source(&sources[0]).expect("read Eye-Rip VO .wem");
+            let clip = decode_wem_to_pcm(&wem).expect("decode Eye-Rip VO .wem");
+            assert!(clip.frame_count() > 0 && clip.peak_amplitude() > 0.005);
+            eprintln!(
+                "  EYE-RIP-VO-OK {:<44} | {}Hz {}c | dur={} ms | peak={}",
+                vo_ev,
+                clip.sample_rate,
+                clip.channels,
+                ow_core::fmt::fmt_f(clip.duration_seconds() * 1_000.0, 1),
+                ow_core::fmt::fmt_f(f64::from(clip.peak_amplitude()), 4),
+            );
+        }
+
+        for extra_ev in [
+            "Ak_Play_UI_Inventory_Equip",
+            "Ak_Play_UI_Inventory_Drop_Item",
+            "Ak_Play_Fol_Player_Weapon_Down",
+            "Ak_Play_Wep_Pistol_Dahl_Action",
+            "Ak_Play_Wep_SMG_Dahl_Reload_Cock",
+            "Ak_Play_Wep_Rifle_Dahl_Reload_Hammerback",
+            "Ak_Play_Wep_Shotgun_Hyperion_Reload_Cock_Back",
+            "Ak_Play_Wep_Sniper_Jakobs_Reload_Hammer",
+            TITLECARD_SFX_KNUCKLE_DRAGGER,
+            TITLECARD_FLAVORTEXT_SFX_KNUCKLE_DRAGGER,
+        ] {
+            let trace = store
+                .resolve_event_trace_with_switches(extra_ev, &[])
+                .unwrap_or_else(|| panic!("extra event {extra_ev} failed to resolve"));
+            let wem = store.read_wem(&trace.sources[0]).expect("read_wem");
+            let clip = decode_wem_to_pcm(&wem).expect("decode_wem_to_pcm");
+            assert!(clip.frame_count() > 0 && clip.samples.iter().all(|s| s.is_finite()));
+        }
+
+        // 3. Verify non-blocking Glacial background prewarm + < 50 us cache hits on Eye-Rip, loot, and level-up!
+        let mut glacial_bridge =
+            PlayAudioBridge::new_headless_async(Some(&cooked), DEFAULT_HEADLESS_SAMPLE_RATE, "Glacial_P");
+        let spawn_t0 = Instant::now();
+        assert!(
+            glacial_bridge.start_background_prewarm(),
+            "start_background_prewarm should launch background worker for Glacial_P"
+        );
+        let spawn_ms = spawn_t0.elapsed().as_secs_f64() * 1_000.0;
+        assert!(
+            spawn_ms < 50.0,
+            "start_background_prewarm must not block main thread, took {:?} ms",
+            spawn_ms
+        );
+        let prewarmed = glacial_bridge.drain_background_prewarm();
+        assert!(
+            prewarmed >= 40,
+            "expected >= 40 prewarmed Glacial/Eye-Rip/loot/combat clips, got {prewarmed:?}"
+        );
+        eprintln!(
+            "  GLACIAL-BG-PREWARM-OK | spawn={} ms | prewarmed_clips={} | cached_clips={} | resolved_cues={}",
+            ow_core::fmt::fmt_f(spawn_ms, 2),
+            prewarmed,
+            glacial_bridge.engine().cached_clip_count(),
+            glacial_bridge.stats().resolved_cues,
+        );
+
+        let hot_events = [
+            EYE_RIP_STOLEN_SFX,
+            TITLECARD_SFX_KNUCKLE_DRAGGER,
+            BULLYMONG_ROAR_SFX,
+            BULLYMONG_ICE_BREAK_SFX,
+            "Ak_Play_Obj_BullyMong_Pile_Open",
+            "Ak_Play_Metal_Crate_Open",
+            "Ak_Play_UI_Alert_Level_Up",
+        ];
+        for ev in hot_events {
+            // Prime event_layers_cache for &[SWITCH_FIRST_PERSON], then measure 100 repeated cache hits.
+            assert!(glacial_bridge.engine_mut().play_event(ev, 0.7));
+            let t0 = Instant::now();
+            for _ in 0..100 {
+                assert!(glacial_bridge.engine_mut().play_event(ev, 0.7));
+            }
+            let avg_us = (t0.elapsed().as_micros() as f64) / 100.0;
+            assert_eq!(
+                glacial_bridge.engine().pending_async_decode_count(),
+                0,
+                "prewarmed event {ev} should hit cache with 0 pending async decodes"
+            );
+            assert!(
+                avg_us < 50.0,
+                "expected < 50 us prewarmed cache hit for {ev}, got {:?} us",
+                avg_us
+            );
+            eprintln!(
+                "  CACHE-HIT-OK {:<44} | avg={} us/trigger",
+                ev,
+                ow_core::fmt::fmt_f(avg_us, 2),
+            );
+        }
+        eprintln!(
+            "P5-13 REAL BL2 GLACIAL EYE-RIP, LOOT & COMBAT WWISE VERIFICATION: {verified_p513}/{} CUES PASSED",
+            PlayAudioCue::ALL_P5_13.len()
+        );
     }
 }
