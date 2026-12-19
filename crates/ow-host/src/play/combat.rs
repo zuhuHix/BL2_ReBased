@@ -11,6 +11,16 @@ pub struct ProjectileVisualFrame {
     pub explosions: Vec<ExplosionVfxEvent>,
     pub impacts: Vec<([f32; 3], [f32; 3], DamageElement)>,
     pub elemental_tracers: Vec<([f32; 3], [f32; 3], DamageElement)>,
+    /// Shield-hit ripple bursts `(world_pos, surface_normal, element)` (Wave 5B P5-14/P5-19; **UNVERIFIED**).
+    pub shield_hits: Vec<([f32; 3], [f32; 3], DamageElement)>,
+    /// Shield-break shatter bursts `(center_world, radius_uu, optional_nova_element)` (Wave 5B; **UNVERIFIED**).
+    pub shield_breaks: Vec<([f32; 3], f32, Option<DamageElement>)>,
+    /// Critical-hit starburst sparks `(world_pos, surface_normal, element)` (Wave 5B; **UNVERIFIED**).
+    pub crit_sparks: Vec<([f32; 3], [f32; 3], DamageElement)>,
+    /// Container-open dust & rarity shimmer `(world_pos, rarity_rgb)` (Wave 5B; **UNVERIFIED**).
+    pub loot_opens: Vec<([f32; 3], [f32; 3])>,
+    /// Early Phaselock target-kill timeline interrupts (`Option<next_sub_sequence_target_world>`; **UNVERIFIED**).
+    pub phaselock_kills: Vec<Option<[f32; 3]>>,
 }
 
 impl ProjectileVisualFrame {
@@ -19,6 +29,63 @@ impl ProjectileVisualFrame {
             && self.explosions.is_empty()
             && self.impacts.is_empty()
             && self.elemental_tracers.is_empty()
+            && self.shield_hits.is_empty()
+            && self.shield_breaks.is_empty()
+            && self.crit_sparks.is_empty()
+            && self.loot_opens.is_empty()
+            && self.phaselock_kills.is_empty()
+    }
+}
+
+/// Maps a weapon [`DamageElement`] onto [`VfxElement`] for elemental impact, shield ripple, and
+/// critical spark emitters (**UNVERIFIED** host mapping).
+pub(super) const fn damage_element_to_vfx(element: DamageElement) -> VfxElement {
+    match element {
+        DamageElement::Normal => VfxElement::Kinetic,
+        DamageElement::Fire => VfxElement::Fire,
+        DamageElement::Shock => VfxElement::Shock,
+        DamageElement::Corrosive => VfxElement::Corrosive,
+        DamageElement::Explosive => VfxElement::Explosive,
+        DamageElement::Slag => VfxElement::Slag,
+    }
+}
+
+/// Per-frame Wave 5B combat & world VFX events collected by [`PlayWorld`] and delivered to
+/// [`PlayDrawer`] alongside `ProjectileVisualFrame` (zero heap allocation when empty; **UNVERIFIED**).
+#[derive(Debug, Clone, Default)]
+pub(super) struct Wave5VfxQueues {
+    pub(super) shield_hits: Vec<([f32; 3], [f32; 3], DamageElement)>,
+    pub(super) shield_breaks: Vec<([f32; 3], f32, Option<DamageElement>)>,
+    pub(super) crit_sparks: Vec<([f32; 3], [f32; 3], DamageElement)>,
+    pub(super) loot_opens: Vec<([f32; 3], [f32; 3])>,
+    pub(super) phaselock_kills: Vec<Option<[f32; 3]>>,
+}
+
+impl Wave5VfxQueues {
+    pub(super) fn is_empty(&self) -> bool {
+        self.shield_hits.is_empty()
+            && self.shield_breaks.is_empty()
+            && self.crit_sparks.is_empty()
+            && self.loot_opens.is_empty()
+            && self.phaselock_kills.is_empty()
+    }
+
+    pub(super) fn extend_from(&mut self, mut other: Self) {
+        fn push_capped<T>(dst: &mut Vec<T>, mut src: Vec<T>, cap: usize) {
+            if src.is_empty() {
+                return;
+            }
+            dst.append(&mut src);
+            if dst.len() > cap {
+                let drop = dst.len() - cap;
+                dst.drain(0..drop);
+            }
+        }
+        push_capped(&mut self.shield_hits, std::mem::take(&mut other.shield_hits), 64);
+        push_capped(&mut self.shield_breaks, std::mem::take(&mut other.shield_breaks), 32);
+        push_capped(&mut self.crit_sparks, std::mem::take(&mut other.crit_sparks), 64);
+        push_capped(&mut self.loot_opens, std::mem::take(&mut other.loot_opens), 32);
+        push_capped(&mut self.phaselock_kills, std::mem::take(&mut other.phaselock_kills), 16);
     }
 }
 
@@ -589,6 +656,76 @@ impl PlayWorld {
         }
     }
 
+    /// Selects a map-informed surface bullet impact Wwise cue for world geometry hits when no
+    /// explicit UE3 `PhysicalMaterial` name is attached (**UNVERIFIED** host biome heuristic).
+    pub(super) fn map_world_bullet_impact_cue(&self, normal: [f64; 3]) -> PlayAudioCue {
+        let map_lc = self.map_label.to_ascii_lowercase();
+        let is_arctic = map_lc.contains("glacial")
+            || map_lc.contains("southernshelf")
+            || map_lc.contains("ice");
+        if is_arctic {
+            if normal[2].is_finite() && normal[2].abs() < 0.45 {
+                PlayAudioCue::BulletImpactIce
+            } else {
+                PlayAudioCue::BulletImpactSnow
+            }
+        } else {
+            PlayAudioCue::BulletImpactMetal
+        }
+    }
+
+    /// Selects a target-surface bullet impact Wwise cue (`Flesh` / `Armor` -> `Metal` / `Shield` ->
+    /// `ShieldHit`; **UNVERIFIED** host mapping).
+    pub(super) const fn target_surface_impact_cue(surface: TargetSurface) -> PlayAudioCue {
+        match surface {
+            TargetSurface::Flesh => PlayAudioCue::BulletImpactFlesh,
+            TargetSurface::Armor => PlayAudioCue::BulletImpactMetal,
+            TargetSurface::Shield => PlayAudioCue::ShieldHit,
+        }
+    }
+
+    /// Finds the nearest alive enemy world position excluding `exclude_name`, used for Maya's
+    /// Sub-Sequence seeking orb on early Phaselock target kill (**UNVERIFIED** host approximation).
+    pub(super) fn find_next_phaselock_sub_sequence_target(
+        &self,
+        exclude_name: &str,
+    ) -> Option<[f32; 3]> {
+        let origin = self.phaselock_play.orb_position.unwrap_or([
+            self.mover.location[0] as f32,
+            self.mover.location[1] as f32,
+            self.mover.location[2] as f32,
+        ]);
+        let mut best: Option<(f64, [f32; 3])> = None;
+        for t in &self.target_registry.targets {
+            if !t.alive || !t.present || t.name == exclude_name {
+                continue;
+            }
+            if !t.location.iter().all(|c| c.is_finite()) {
+                continue;
+            }
+            let dx = t.location[0] - f64::from(origin[0]);
+            let dy = t.location[1] - f64::from(origin[1]);
+            let dz = t.location[2] - f64::from(origin[2]);
+            let d2 = dx * dx + dy * dy + dz * dz;
+            if d2.is_finite() && best.is_none_or(|(bd, _)| d2 < bd) {
+                best = Some((
+                    d2,
+                    [t.location[0] as f32, t.location[1] as f32, t.location[2] as f32],
+                ));
+            }
+        }
+        best.map(|(_, pos)| pos)
+    }
+
+    /// Queues an early Phaselock VFX timeline kill interrupt when `killed_target_name` is Maya's
+    /// currently locked Phaselock target (**UNVERIFIED** host wiring).
+    pub(super) fn notify_phaselock_target_killed(&mut self, killed_target_name: &str) {
+        if self.is_locked_phaselock_target(killed_target_name) {
+            let next_target = self.find_next_phaselock_sub_sequence_target(killed_target_name);
+            self.pending_wave5_vfx.phaselock_kills.push(next_target);
+        }
+    }
+
     pub(super) fn apply_direct_hit(
         &mut self,
         step: u64,
@@ -596,15 +733,26 @@ impl PlayWorld {
         source_weapon_id: Option<u32>,
         frame_impacts: &mut Vec<([f32; 3], [f32; 3], DamageElement)>,
     ) {
-        frame_impacts.push((
-            [hit.point[0] as f32, hit.point[1] as f32, hit.point[2] as f32],
-            [hit.normal[0] as f32, hit.normal[1] as f32, hit.normal[2] as f32],
-            hit.element,
-        ));
+        let hit_pt_f32 = [hit.point[0] as f32, hit.point[1] as f32, hit.point[2] as f32];
+        let hit_norm_f32 = [hit.normal[0] as f32, hit.normal[1] as f32, hit.normal[2] as f32];
+        frame_impacts.push((hit_pt_f32, hit_norm_f32, hit.element));
         let Some(target) = hit.target else {
+            let surf_cue = self.map_world_bullet_impact_cue(hit.normal);
+            self.push_audio_cue(surf_cue);
             return;
         };
         let surface = self.target_registry.target_surface(target);
+        self.push_audio_cue(Self::target_surface_impact_cue(surface));
+        if surface == TargetSurface::Shield {
+            self.pending_wave5_vfx
+                .shield_hits
+                .push((hit_pt_f32, hit_norm_f32, hit.element));
+        }
+        if hit.is_crit {
+            self.pending_wave5_vfx
+                .crit_sparks
+                .push((hit_pt_f32, hit_norm_f32, hit.element));
+        }
         let slag_mult = self.status_tracker.slag_damage_multiplier(target, hit.element);
         let surf_mult = element_surface_multiplier(hit.element, surface);
         let crit_skill_mult = f64::from(self.gun.skill_modifiers().crit_damage_mult);
@@ -737,6 +885,11 @@ impl PlayWorld {
                     }
                 }
                 if dmg_ev.is_critical {
+                    if !hit.is_crit {
+                        self.pending_wave5_vfx
+                            .crit_sparks
+                            .push((hit_pt_f32, hit_norm_f32, hit.element));
+                    }
                     self.push_audio_cue(PlayAudioCue::CritHit);
                 } else {
                     self.push_audio_cue(PlayAudioCue::EnemyHit);
@@ -744,6 +897,9 @@ impl PlayWorld {
                 let elem_rgb = (range_elem != RangeDamageElement::Kinetic)
                     .then(|| range_elem.color_rgb());
                 self.trigger_hitmarker(dmg_ev.is_critical, dmg_ev.killed, elem_rgb);
+                if dmg_ev.killed {
+                    self.notify_phaselock_target_killed(&name);
+                }
                 for kill_ev in self.sanctuary_range.drain_kill_events() {
                     self.handle_range_kill_event(kill_ev);
                 }
@@ -785,6 +941,7 @@ impl PlayWorld {
                 self.trigger_hitmarker(hit.is_crit, predicted_killed, None);
                 if predicted_killed {
                     self.push_audio_cue(PlayAudioCue::EnemyDeath);
+                    self.notify_phaselock_target_killed(&name);
                     self.maybe_trigger_sweet_release_heal(&name);
                 }
                 if let Some(spec) = scaled_status {
@@ -834,6 +991,7 @@ impl PlayWorld {
                 self.award_player_xp(75u32.saturating_add(self.player_level.saturating_mul(15)));
                 self.status_tracker.clear_target(target);
                 self.mark_snapshot_dead_if_needed(&name);
+                self.notify_phaselock_target_killed(&name);
                 self.maybe_trigger_sweet_release_heal(&name);
                 self.maybe_trigger_host_second_wind();
             } else if let Some(spec) = scaled_status {
@@ -1680,6 +1838,7 @@ impl PlayWorld {
         }
         self.mark_snapshot_dead_if_needed(&target_name);
         self.push_audio_cue(PlayAudioCue::EnemyDeath);
+        self.notify_phaselock_target_killed(&target_name);
         self.maybe_trigger_sweet_release_heal(&target_name);
 
         let masked_world_id = (entity_id as u32) & !SKILL_RANGE_TARGET_ID_BIT;
@@ -1797,7 +1956,7 @@ impl PlayWorld {
         if let Some(veh) = self.vehicles.active_vehicle_mut() {
             let destroyed = veh.apply_damage(reduced_damage);
             if destroyed {
-                let dismount = veh.exit_driver();
+                let dismount = veh.exit_driver_with_collision(Some(&self.world)).position;
                 self.vehicles.active_vehicle_idx = None;
                 self.mover.location = dismount;
                 self.mover.velocity = ZERO;
@@ -1828,6 +1987,30 @@ impl PlayWorld {
             ev.entered_ffyl,
         );
         self.host_shield_delay_timer = self.host_shield_recharge_delay;
+        if prev_shield.is_finite() && prev_shield > 0.0 && self.host_shield < prev_shield {
+            self.push_audio_cue(PlayAudioCue::ShieldHit);
+            let player_pos = [
+                self.mover.location[0] as f32,
+                self.mover.location[1] as f32,
+                self.mover.location[2] as f32,
+            ];
+            let norm = if attacker_pos.iter().all(|c| c.is_finite()) {
+                let dx = (attacker_pos[0] - self.mover.location[0]) as f32;
+                let dy = (attacker_pos[1] - self.mover.location[1]) as f32;
+                let dz = (attacker_pos[2] - self.mover.location[2]) as f32;
+                [dx, dy, dz]
+            } else {
+                [0.0, 0.0, 1.0]
+            };
+            self.pending_wave5_vfx
+                .shield_hits
+                .push((player_pos, norm, DamageElement::Shock));
+            if self.host_shield <= 0.0 {
+                self.pending_wave5_vfx
+                    .shield_breaks
+                    .push((player_pos, 96.0, Some(DamageElement::Shock)));
+            }
+        }
         self.on_player_shield_damaged(prev_shield);
         let _ = self.action_skill.on_player_damaged(reduced_damage);
         if attacker_pos.iter().all(|c| c.is_finite()) {
@@ -2341,6 +2524,8 @@ impl PlayWorld {
 
             let killed = outcome.defeated_actor_ids.iter().any(|id| id == actor_id);
             let dealt = outcome.total_damage_dealt;
+            let mut story_shield_hit = false;
+            let mut story_shield_broke = false;
             if let Some(pose) = self
                 .last_early_campaign_actors
                 .iter_mut()
@@ -2348,9 +2533,16 @@ impl PlayWorld {
             {
                 let mut rem = dealt.max(0.0);
                 if pose.shield > 0.0 {
+                    let prev_sh = pose.shield;
                     let abs = pose.shield.min(rem);
                     pose.shield = (pose.shield - abs).max(0.0);
                     rem -= abs;
+                    if abs > 0.0 {
+                        story_shield_hit = true;
+                        if prev_sh > 0.0 && pose.shield <= 0.0 {
+                            story_shield_broke = true;
+                        }
+                    }
                 }
                 if rem > 0.0 {
                     pose.health = (pose.health - rem).max(0.0);
@@ -2359,6 +2551,20 @@ impl PlayWorld {
                     pose.health = 0.0;
                     pose.alive = false;
                 }
+            }
+            if story_shield_hit {
+                self.push_audio_cue(PlayAudioCue::ShieldHit);
+                self.pending_wave5_vfx
+                    .shield_hits
+                    .push((visual_pos, [0.0, 0.0, 1.0], element));
+                if story_shield_broke {
+                    self.pending_wave5_vfx
+                        .shield_breaks
+                        .push((visual_pos, 96.0, Some(element)));
+                }
+            }
+            if killed {
+                self.notify_phaselock_target_killed(target_name);
             }
             if let Some(entry) = self
                 .target_registry

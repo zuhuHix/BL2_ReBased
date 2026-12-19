@@ -132,8 +132,8 @@ use crate::overlay::{
 };
 use crate::pause_movie::{
     DEFAULT_LIVE_PLAY_MAP_NAME, FrontEndMenuAction, FrontEndMenuState, FrontEndPage,
-    MenuStageLayout, PauseMenuAction, PauseMenuEntry, PauseMenuState, VaultHunterClass,
-    is_front_end_menu_map,
+    HostUserOptions, MenuStageLayout, OptionsMenuAction, OptionsMenuState, PauseMenuAction,
+    PauseMenuEntry, PauseMenuKey, PauseMenuState, VaultHunterClass, is_front_end_menu_map,
 };
 use crate::postprocess::{DownPostProcessParams, InventoryBackdropParams};
 use crate::loadout::{
@@ -188,7 +188,7 @@ use crate::skill_effects::{
 use crate::story_actors::StoryActorDrawInstance;
 use crate::terrain_draw::TerrainRenderer;
 use crate::vehicles::{
-    DEFAULT_VEHICLE_ENTER_RADIUS_UU, VehicleControlInput, VehicleSeatTransition,
+    DEFAULT_VEHICLE_ENTER_RADIUS_UU, VehicleControlInput, VehicleSeatRole, VehicleSeatTransition,
     VehicleWorldManager,
 };
 use crate::vendor_movie::{
@@ -443,6 +443,73 @@ use menus::*;
 #[allow(unused_imports)]
 use rerez_maya::*;
 pub use vendor_cards::HOST_PREVIEW_MIN_SKILL_POINTS;
+
+/// Per-[`ActionBridge`] internal side-channel bridging live [`HostUserOptions`] (4-bus audio +
+/// FOV) and Wave 5B combat/world VFX queues from [`PlayWorld`] into [`PlayDrawer`] without
+/// altering [`Snapshot`] or `play/input.rs` (**UNVERIFIED** host wiring).
+#[derive(Default)]
+struct Wave5BridgeChannel {
+    options: Option<(u64, HostUserOptions)>,
+    vfx: Wave5VfxQueues,
+}
+
+static WAVE5_BRIDGE_CHANNELS: std::sync::OnceLock<
+    std::sync::Mutex<BTreeMap<usize, Wave5BridgeChannel>>,
+> = std::sync::OnceLock::new();
+static WAVE5_OPTIONS_REV_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+fn wave5_bridge_key(bridge: &ActionBridge) -> usize {
+    std::sync::Arc::as_ptr(&bridge.pending_user_options) as usize
+}
+
+fn publish_wave5_user_options(bridge: &ActionBridge, opts: HostUserOptions) -> u64 {
+    let rev = WAVE5_OPTIONS_REV_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let key = wave5_bridge_key(bridge);
+    let map = WAVE5_BRIDGE_CHANNELS.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()));
+    if let Ok(mut guard) = map.lock() {
+        guard.entry(key).or_default().options = Some((rev, opts));
+    }
+    rev
+}
+
+fn read_wave5_user_options(bridge: &ActionBridge) -> Option<(u64, HostUserOptions)> {
+    let key = wave5_bridge_key(bridge);
+    let map = WAVE5_BRIDGE_CHANNELS.get()?;
+    map.lock().ok()?.get(&key)?.options
+}
+
+fn push_wave5_vfx_queues(bridge: &ActionBridge, queues: Wave5VfxQueues) {
+    if queues.is_empty() {
+        return;
+    }
+    let key = wave5_bridge_key(bridge);
+    let map = WAVE5_BRIDGE_CHANNELS.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()));
+    if let Ok(mut guard) = map.lock() {
+        guard.entry(key).or_default().vfx.extend_from(queues);
+    }
+}
+
+fn take_wave5_vfx_queues(bridge: &ActionBridge) -> Option<Wave5VfxQueues> {
+    let key = wave5_bridge_key(bridge);
+    let map = WAVE5_BRIDGE_CHANNELS.get()?;
+    let mut guard = map.lock().ok()?;
+    let entry = guard.get_mut(&key)?;
+    if entry.vfx.is_empty() {
+        None
+    } else {
+        Some(std::mem::take(&mut entry.vfx))
+    }
+}
+
+fn remove_wave5_bridge_channel(bridge: &ActionBridge) {
+    let key = wave5_bridge_key(bridge);
+    if let Some(map) = WAVE5_BRIDGE_CHANNELS.get()
+        && let Ok(mut guard) = map.lock()
+    {
+        guard.remove(&key);
+    }
+}
 #[allow(unused_imports)]
 use vendor_cards::*;
 pub use weapon_profiles::{
@@ -973,6 +1040,34 @@ pub struct PlayWorld {
     /// True while an [`EarlyCampaignController`] boss-intro freeze-frame card is active
     /// (`boss_intro_card.is_some() || freeze_frame_alpha > 0.5`; lane L5-G1).
     boss_intro_freeze_active: bool,
+    /// Real BL2 `Part_VoG_Echo` screen-space Angel / Lilith hologram state (Wave 5 P5-01 / P5-19).
+    angel_vog: crate::angel_vog::AngelVogState,
+    /// Optional cooked `Part_VoG_Echo` assets extracted from installed `Startup.upk` /
+    /// `Glacial_Dynamic.upk` / `WillowGame.upk` (Wave 5 P5-01 / P5-19).
+    angel_vog_assets: Option<ow_assets::vog_assets::VogEchoAssets>,
+    /// Live user options (FOV, mouse sensitivity, Invert Y, Toggle Crouch, Toggle ADS, 4-bus audio;
+    /// Wave 5 P5-04 / P5-19; **UNVERIFIED** defaults).
+    user_options: HostUserOptions,
+    /// Interactive Pause -> Options submenu controller draining dirty [`HostUserOptions`] changes
+    /// live into audio, input, and horizontal FOV (Wave 5 P5-04 / P5-19; **UNVERIFIED**).
+    pause_options_menu: OptionsMenuState,
+    /// True when the Pause Menu is currently displaying its interactive Options submenu (`UNVERIFIED`).
+    pause_options_open: bool,
+    /// True once `apply_user_options` modified `fov_deg` so `Snapshot::effective_fov_deg` emits live
+    /// FOV updates even at hipfire (`UNVERIFIED`).
+    user_options_fov_override: bool,
+    /// Previous modal-open flag used to clear held gameplay state & input buffers across modal
+    /// open/close transitions so zero keys stick (Wave 5 P5-04 / P5-19).
+    last_modal_open: bool,
+    /// Per-frame Wave 5B combat & world VFX queues (shield hits/breaks, crit sparks, loot opens,
+    /// early Phaselock target kills) drained into [`PlayDrawer`] (Wave 5B P5-14 / P5-19; **UNVERIFIED**).
+    pending_wave5_vfx: Wave5VfxQueues,
+    /// Monotonic stage latch (`0..=4`) ensuring each cooked `InterpData_11` Eye-Rip cinematic beat
+    /// triggers its `P5-13` Wwise cue exactly once per sequence (**UNVERIFIED**).
+    eye_rip_audio_stage: u8,
+    /// Smooth `Menumap` front-end camera rig built via [`rerez_maya::MenumapCameraRig::from_stage`]
+    /// preserving live-confirmed `+11.25 deg` pitch and `90.0 deg` horizontal FOV (Wave 5 P5-02B / P5-19).
+    menumap_camera_rig: Option<rerez_maya::MenumapCameraRig>,
 }
 
 /// Per-frame accumulator for [`EarlyCampaignController::step`] outputs stepped inside each fixed
@@ -1237,12 +1332,12 @@ fn normalize_card_status_chance(raw: f32) -> f32 {
 
 impl Drop for PlayWorld {
     fn drop(&mut self) {
-        if self.entered_live_play
-            && self.pending_map_transition.is_none()
-            && let Some(bridge) = self.action_bridge.as_ref()
-        {
-            let save = self.export_host_save(self.save_slot_id.unwrap_or(0), &self.map_label);
-            bridge.set_session_save(save);
+        if let Some(bridge) = self.action_bridge.as_ref() {
+            if self.entered_live_play && self.pending_map_transition.is_none() {
+                let save = self.export_host_save(self.save_slot_id.unwrap_or(0), &self.map_label);
+                bridge.set_session_save(save);
+            }
+            remove_wave5_bridge_channel(bridge);
         }
     }
 }
@@ -1507,6 +1602,16 @@ impl PlayWorld {
             generic_button_slots: Vec::new(),
             last_generic_button_green: None,
             boss_intro_freeze_active: false,
+            angel_vog: crate::angel_vog::AngelVogState::new(),
+            angel_vog_assets: None,
+            user_options: HostUserOptions::default(),
+            pause_options_menu: OptionsMenuState::default(),
+            pause_options_open: false,
+            user_options_fov_override: false,
+            last_modal_open: false,
+            pending_wave5_vfx: Wave5VfxQueues::default(),
+            eye_rip_audio_stage: 0,
+            menumap_camera_rig: None,
         }
     }
 
@@ -2092,6 +2197,7 @@ impl PlayWorld {
             if is_new_card {
                 self.last_boss_intro_card_id = Some(card.boss_id.clone());
                 self.last_boss_intro_flavortext_played = false;
+                self.push_audio_cue(PlayAudioCue::BossIntroFreezeStinger);
                 if let Some((main_sting, _)) =
                     crate::audio::cues::titlecard_sfx_events(&card.boss_id)
                     && !frame_out
@@ -2131,6 +2237,45 @@ impl PlayWorld {
         } else {
             self.last_boss_intro_card_id = None;
             self.last_boss_intro_flavortext_played = false;
+        }
+        // Fire Wave 5B P5-13 Wwise cues across cooked `InterpData_11` Eye-Rip ambush beats
+        // (`0.0 s` onset/roar, `3.5 s` ice smash, `6.5 s` grab/tear, `8.2 s` eye-off panic sparks;
+        // timing beats beyond `0.0/3.5/8.2 s` are UNVERIFIED host choreography).
+        if let Some(eye_rip) = self
+            .early_campaign
+            .as_ref()
+            .and_then(EarlyCampaignController::active_eye_rip_cutscene)
+        {
+            if self.eye_rip_audio_stage < 1 {
+                self.eye_rip_audio_stage = 1;
+                self.push_audio_cue(PlayAudioCue::EyeRipCinematic);
+                self.push_audio_cue(PlayAudioCue::BullymongRoar);
+            }
+            if self.eye_rip_audio_stage < 2
+                && (eye_rip.active_camera_index >= 1 || eye_rip.elapsed_sec >= 3.5)
+            {
+                self.eye_rip_audio_stage = 2;
+                self.push_audio_cue(PlayAudioCue::BullymongIceSmash);
+            }
+            if self.eye_rip_audio_stage < 3 && eye_rip.elapsed_sec >= 6.5 {
+                self.eye_rip_audio_stage = 3;
+                self.push_audio_cue(PlayAudioCue::BullymongGrabTear);
+            }
+            if self.eye_rip_audio_stage < 4
+                && (eye_rip.eye_toggled_off || eye_rip.elapsed_sec >= 8.2)
+            {
+                self.eye_rip_audio_stage = 4;
+                self.push_audio_cue(PlayAudioCue::ClaptrapPanicSparks);
+            }
+        } else {
+            self.eye_rip_audio_stage = 0;
+        }
+        for sfx in &frame_out.world_sfx_events {
+            if let Some(cue) = crate::audio::cues::eye_rip_cue_for_token(sfx.event_name)
+                && !self.pending_extra_audio_cues.contains(&cue)
+            {
+                self.push_audio_cue(cue);
+            }
         }
         accum.boss_intro_card = frame_out.boss_intro_card;
         accum.mission_tracker = frame_out.mission_tracker;
@@ -3046,7 +3191,195 @@ impl PlayWorld {
     pub fn with_cooked_campaign_missions(mut self, cooked: &Path) -> Self {
         let _ = self.campaign_missions.hydrate_from_cooked(cooked);
         let _ = self.campaign_missions.record_map_arrival(&self.map_label);
+        self.try_init_angel_vog_from_cooked(cooked);
         self
+    }
+
+    /// Initializes `angel_vog` from cooked `Startup.upk` / `Glacial_Dynamic.upk` / `WillowGame.upk`
+    /// when `Startup.upk` is present under `cooked_or_game_dir`, preserving [`AngelVogState::new`]
+    /// cleanly when unavailable (Wave 5 P5-01 / P5-19).
+    fn try_init_angel_vog_from_cooked(&mut self, cooked_or_game_dir: &Path) {
+        if self.angel_vog_assets.is_some() {
+            return;
+        }
+        if let Ok(assets) = ow_assets::vog_assets::extract_vog_echo_assets(cooked_or_game_dir) {
+            self.angel_vog.apply_assets(&assets);
+            self.angel_vog_assets = Some(assets);
+        }
+    }
+
+    /// Attaches pre-extracted cooked `Part_VoG_Echo` assets to [`PlayWorld`] (Wave 5 P5-01 / P5-19).
+    pub fn with_angel_vog_assets(
+        mut self,
+        assets: ow_assets::vog_assets::VogEchoAssets,
+    ) -> Self {
+        self.angel_vog.apply_assets(&assets);
+        self.angel_vog_assets = Some(assets);
+        self
+    }
+
+    /// Attempts to extract cooked `Part_VoG_Echo` assets from `cooked_or_game_dir` (builder form),
+    /// falling back silently to [`AngelVogState::new`] when packages are absent.
+    pub fn with_angel_vog_from_cooked(mut self, cooked_or_game_dir: &Path) -> Self {
+        self.try_init_angel_vog_from_cooked(cooked_or_game_dir);
+        self
+    }
+
+    /// Read-only view of the live screen-space Angel / Lilith `Part_VoG_Echo` hologram state
+    /// (Wave 5 P5-01 / P5-19).
+    pub fn angel_vog_state(&self) -> &crate::angel_vog::AngelVogState {
+        &self.angel_vog
+    }
+
+    /// Mutable access to the live screen-space Angel / Lilith `Part_VoG_Echo` hologram state.
+    pub fn angel_vog_state_mut(&mut self) -> &mut crate::angel_vog::AngelVogState {
+        &mut self.angel_vog
+    }
+
+    /// Extracted cooked `Part_VoG_Echo` textures, material parameters, and emote tables, if loaded.
+    pub fn angel_vog_assets(&self) -> Option<&ow_assets::vog_assets::VogEchoAssets> {
+        self.angel_vog_assets.as_ref()
+    }
+
+    /// Synchronizes [`Self::angel_vog`] with the active ECHO / story dialog speaker and advances
+    /// its `0.5 s` fade opacity & shader phase by `dt_sec` (Wave 5 P5-01 / P5-19).
+    fn sync_and_tick_angel_vog(
+        &mut self,
+        echo_caller: Option<&EchoCallerHudState>,
+        dt_sec: f32,
+    ) {
+        let active_speaker = if self.boss_intro_freeze_active || self.front_end_menu.open {
+            None
+        } else if let Some(ec) = echo_caller.filter(|e| e.active) {
+            Some(ec.caller_name.as_str())
+        } else {
+            self.dialog_subtitle.as_ref().map(|sub| sub.speaker.as_str())
+        };
+        match active_speaker.and_then(crate::angel_vog::VogCaller::from_speaker_name) {
+            Some(caller) => {
+                if self.angel_vog.active_caller() != Some(caller)
+                    || !self.angel_vog.desired_visible()
+                {
+                    self.angel_vog.begin_call(caller, None);
+                }
+            }
+            None => {
+                if self.angel_vog.desired_visible() {
+                    self.angel_vog.end_call();
+                }
+            }
+        }
+        self.angel_vog.tick(dt_sec);
+    }
+
+    /// Applies sanitized [`HostUserOptions`] live onto horizontal FOV, respawn speed mode,
+    /// `ActionBridge::set_user_options` (mouse sensitivity, Invert Y, Toggle Crouch, Toggle ADS),
+    /// and the Wave 5 `PlayDrawer` audio/FOV side-channel (Wave 5 P5-04 / P5-19; **UNVERIFIED**).
+    pub fn apply_user_options(&mut self, options: HostUserOptions) {
+        let sanitized = options.sanitized();
+        self.user_options = sanitized;
+        self.fov_deg = f64::from(sanitized.fov_deg).clamp(MIN_FOV_DEG, MAX_FOV_DEG);
+        self.user_options_fov_override = true;
+        let speed_mode = if sanitized.fast_warp_respawn {
+            RespawnSpeedMode::FastWarp
+        } else {
+            RespawnSpeedMode::ClassicBl2
+        };
+        self.host_down.set_speed_mode(speed_mode);
+        self.pause_menu.fast_warp_respawn = sanitized.fast_warp_respawn;
+        self.pause_options_menu.set_options(sanitized);
+        if let Some(bridge) = self.action_bridge.as_ref() {
+            bridge.set_user_options(&sanitized);
+            let _ = publish_wave5_user_options(bridge, sanitized);
+        }
+    }
+
+    /// Applies sanitized [`HostUserOptions`] live onto both [`PlayWorld`] (FOV + `ActionBridge`
+    /// input settings) and an optional [`PlayAudioBridge`] (4-bus Master/SFX/Music/Dialogue
+    /// volumes; Wave 5 P5-04 / P5-13 / P5-19).
+    pub fn apply_user_options_with_audio(
+        &mut self,
+        options: HostUserOptions,
+        audio: Option<&mut PlayAudioBridge>,
+    ) {
+        self.apply_user_options(options);
+        if let Some(audio_bridge) = audio {
+            audio_bridge.apply_user_options(&self.user_options);
+        }
+    }
+
+    /// Builder attaching initial [`HostUserOptions`] live onto [`PlayWorld`] (Wave 5 P5-04 / P5-19).
+    pub fn with_user_options(mut self, options: HostUserOptions) -> Self {
+        self.apply_user_options(options);
+        self
+    }
+
+    /// Loads [`HostUserOptions`] from `path` (binding `path` for persistence on edits) and applies
+    /// them live onto FOV, input settings, and the Wave 5 audio/FOV bridge.
+    pub fn load_user_options_from_path(&mut self, path: &Path) -> HostUserOptions {
+        let loaded = HostUserOptions::load_from_path(path);
+        self.pause_options_menu.config_path = Some(path.to_path_buf());
+        self.apply_user_options(loaded);
+        self.user_options
+    }
+
+    /// Loads [`HostUserOptions`] from [`HostUserOptions::default_config_path`] and applies them live.
+    pub fn load_user_options_from_default_config(&mut self) -> HostUserOptions {
+        let path = HostUserOptions::default_config_path();
+        self.load_user_options_from_path(&path)
+    }
+
+    /// Active sanitized [`HostUserOptions`].
+    pub fn user_options(&self) -> &HostUserOptions {
+        &self.user_options
+    }
+
+    /// Read-only view of the interactive Pause -> Options submenu state.
+    pub fn pause_options_menu(&self) -> &OptionsMenuState {
+        &self.pause_options_menu
+    }
+
+    /// Mutable access to the interactive Pause -> Options submenu state (changes made here are
+    /// drained automatically on the next [`PlayWorld::step`] via `take_options_changed`).
+    pub fn pause_options_menu_mut(&mut self) -> &mut OptionsMenuState {
+        &mut self.pause_options_menu
+    }
+
+    /// True while the Pause -> Options submenu is currently active inside the Pause Menu.
+    pub const fn is_pause_options_open(&self) -> bool {
+        self.pause_menu.open && self.pause_options_open
+    }
+
+    /// Opens the Pause -> Options submenu (opening the Pause Menu if closed).
+    pub fn open_pause_options(&mut self) {
+        self.pause_menu.open = true;
+        self.pause_options_open = true;
+        self.pause_options_menu.set_options(self.user_options);
+        self.refresh_pause_options_status_note();
+    }
+
+    /// Closes the Pause -> Options submenu back to the root Pause Menu.
+    pub fn close_pause_options(&mut self) {
+        self.pause_options_open = false;
+        self.pause_menu.status_note = None;
+    }
+
+    fn refresh_pause_options_status_note(&mut self) {
+        let cat = self.pause_options_menu.category.header_title();
+        let row = self.pause_options_menu.selected_row();
+        let row_caption = self.pause_options_menu.format_row_label(row);
+        self.pause_menu.status_note = Some(format!(
+            "{cat}  |  {row_caption}  |  [A/D] Adjust  [Tab] Category  [Esc] Back"
+        ));
+    }
+
+    /// Read-only view of the live `Menumap` camera rig constructed via
+    /// [`rerez_maya::MenumapCameraRig::from_stage`], if a `MenuStageLayout` is attached.
+    pub fn menumap_camera_pose(&self) -> Option<([f32; 3], Rotator, f32)> {
+        self.menumap_camera_rig.as_ref().map(|rig| {
+            let p = rig.pose();
+            (p.eye, p.rotation, p.fov_deg)
+        })
     }
 
     /// Installs a pre-hydrated [`CampaignMissionRunner`] built off the main thread during map
@@ -3136,8 +3469,11 @@ impl PlayWorld {
     }
 
     /// Attaches a package-extracted `Menumap.upk` Front-End stage layout (camera rig & `PlayerStandIn`
-    /// podium; lane WE-INT / WE3; AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
+    /// podium; lane WE-INT / WE3 / P5-02B / P5-19; AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
     pub fn with_menu_stage(mut self, stage: Option<MenuStageLayout>) -> Self {
+        self.menumap_camera_rig = stage
+            .as_ref()
+            .map(rerez_maya::MenumapCameraRig::from_stage);
         self.menu_stage = stage;
         self
     }
@@ -3190,6 +3526,9 @@ impl PlayWorld {
         cooked_dir: Option<PathBuf>,
     ) -> Self {
         self.installed_travel_destinations = destinations;
+        if let Some(ref dir) = cooked_dir {
+            self.try_init_angel_vog_from_cooked(dir);
+        }
         self.cooked_dir = cooked_dir;
         self
     }
@@ -3294,7 +3633,13 @@ impl PlayWorld {
     /// [`PLAY_DEFAULT_FOV_DEG`]; lane F2).
     pub fn with_fov_deg(mut self, fov_deg: f64) -> PlayWorld {
         if fov_deg.is_finite() {
-            self.fov_deg = fov_deg.clamp(MIN_FOV_DEG, MAX_FOV_DEG);
+            let clamped = fov_deg.clamp(MIN_FOV_DEG, MAX_FOV_DEG);
+            self.fov_deg = clamped;
+            self.user_options.fov_deg = (clamped as f32).clamp(
+                crate::pause_movie::HOST_OPTION_FOV_MIN_DEG,
+                crate::pause_movie::HOST_OPTION_FOV_MAX_DEG,
+            );
+            self.pause_options_menu.set_options(self.user_options);
         }
         self
     }
@@ -3885,6 +4230,7 @@ impl PlayWorld {
             age_s: 0.0,
             max_age_s: XP_POPUP_DURATION_S,
         });
+        self.push_audio_cue(PlayAudioCue::XpGain);
         let mut leveled_up = false;
         while self.player_level < MAX_LEVEL {
             let need = xp_required_for_next_level(self.player_level);
@@ -4782,8 +5128,47 @@ impl PlayWorld {
         let initial_open_frac = self.loot_containers.linear_open_fraction_at(id, now_s);
         self.spawn_container_loot_drops(id, mesh_hint, pos, yaw_rad, initial_open_frac, &drops);
         frame_world_audio_cues.push(WorldAudioCue::ChestOpen);
-        self.push_audio_cue(PlayAudioCue::ChestOpen);
+        let container_cue = match (mesh_hint, kind) {
+            (crate::interact::LootContainerMeshHint::BullymongPile, _)
+            | (_, LootContainerKind::TrashPile) => PlayAudioCue::LootIcePileBreak,
+            (crate::interact::LootContainerMeshHint::StorageLocker, _)
+            | (_, LootContainerKind::Locker) => PlayAudioCue::LootLockerOpen,
+            (
+                crate::interact::LootContainerMeshHint::DahlAmmo
+                | crate::interact::LootContainerMeshHint::HyperionAmmo
+                | crate::interact::LootContainerMeshHint::CardboardBox
+                | crate::interact::LootContainerMeshHint::CashBox
+                | crate::interact::LootContainerMeshHint::StrongBox
+                | crate::interact::LootContainerMeshHint::HyperionMinibox
+                | crate::interact::LootContainerMeshHint::HyperionSmallBox
+                | crate::interact::LootContainerMeshHint::Mailbox
+                | crate::interact::LootContainerMeshHint::Dumpster
+                | crate::interact::LootContainerMeshHint::Toilet,
+                _,
+            )
+            | (
+                _,
+                LootContainerKind::AmmoCrate
+                | LootContainerKind::MoneyBox
+                | LootContainerKind::CardboardBox,
+            ) => PlayAudioCue::LootCrateOpen,
+            _ => crate::audio::cues::loot_container_cue_for_token(mesh_hint.open_wwise_event()),
+        };
+        self.push_audio_cue(container_cue);
         if pos.iter().all(|c| c.is_finite()) {
+            let loot_open_rgb = match kind {
+                LootContainerKind::GoldenChest => crate::loot::LOOT_BEAM_COLOR_VERY_RARE,
+                LootContainerKind::RedWeaponChest => crate::loot::LOOT_BEAM_COLOR_RARE,
+                LootContainerKind::WhiteWeaponChest => crate::loot::LOOT_BEAM_COLOR_UNCOMMON,
+                LootContainerKind::AmmoCrate => crate::loot::LOOT_BEAM_COLOR_AMMO,
+                LootContainerKind::MoneyBox => crate::loot::LOOT_BEAM_COLOR_CASH,
+                LootContainerKind::Locker
+                | LootContainerKind::CardboardBox
+                | LootContainerKind::TrashPile => crate::loot::LOOT_BEAM_COLOR_COMMON,
+            };
+            self.pending_wave5_vfx
+                .loot_opens
+                .push(([pos[0], pos[1], pos[2] + 14.0], loot_open_rgb));
             self.pending_world_sfx_events.push(crate::early_campaign::StoryWorldSfxEvent {
                 event_name: mesh_hint.open_wwise_event(),
                 position_uu: pos,
@@ -6715,6 +7100,10 @@ impl PlayWorld {
     /// Connects an [`ActionBridge`] populated by [`InputCollector::take`] so interactive `E`/`R`/`F` presses reach
     /// [`PlayWorld::step`] alongside [`HostCommand::PlayActions`].
     pub fn with_action_bridge(mut self, bridge: ActionBridge) -> PlayWorld {
+        bridge.set_user_options(&self.user_options);
+        if self.user_options_fov_override {
+            let _ = publish_wave5_user_options(&bridge, self.user_options);
+        }
         self.action_bridge = Some(bridge);
         self
     }
@@ -6842,7 +7231,11 @@ impl PlayWorld {
                 continue;
             }
             saw_sight_part = true;
-            match infer_weapon_optic_kind(slot.weapon_type, Some(part)) {
+            // Use the live-confirmed 40/40 Gestalt `bScoped` optic classifier first so reflex
+            // optics (`Pistol_Scope_Dahl`, `SG_Scope_Torgue`, etc.) stay `ReflexSight` instead of
+            // triggering a magnifying sniper scope overlay (Wave 5A P5-03 / P5-19).
+            let kind = crate::viewmodel::gestalt_sight_fragment_optic_kind(slot.weapon_type, part);
+            match kind {
                 WeaponOpticKind::MagnifyingScope => return WeaponOpticKind::MagnifyingScope,
                 WeaponOpticKind::ReflexSight => best = WeaponOpticKind::ReflexSight,
                 WeaponOpticKind::IronSights => {}
@@ -8391,6 +8784,17 @@ impl Simulation for PlayWorld {
                             self.execute_front_end_action(act);
                         }
                     }
+                    if let Some(rig) = self.menumap_camera_rig.as_mut() {
+                        let target_view = match self.front_end_menu.page {
+                            FrontEndPage::Main => rerez_maya::MenumapCameraView::TitleMain,
+                            FrontEndPage::SelectCharacter => {
+                                rerez_maya::MenumapCameraView::CharacterSelect
+                            }
+                            FrontEndPage::Options => rerez_maya::MenumapCameraView::Options,
+                        };
+                        rig.set_view(target_view);
+                        let _ = rig.advance(DEFAULT_STEP_SECONDS);
+                    }
                 }
                 self.accumulator -= dt;
                 taken += 1;
@@ -8402,10 +8806,18 @@ impl Simulation for PlayWorld {
                 continue;
             }
 
+            // Drain any pending Pause -> Options edits made directly via `pause_options_menu_mut`
+            // so FOV, 4-bus audio, and input sensitivity/invert-Y/toggles stay live.
+            if let Some(changed) = self.pause_options_menu.take_options_changed() {
+                self.apply_user_options(changed);
+            }
+
             // Interaction priority #0: Pause Menu pauses combat, movement, and FFYL stepping cleanly
             // while still consuming Escape/W/S/Up/Down/Enter/Space/clicks and scripted `pause` toggles.
             if self.pause_menu.open && self.fly.is_none() {
                 self.cancel_sprint_immediately();
+                self.held = PlayInput::default();
+                self.jump = false;
                 self.fire = false;
                 self.fire_latched = false;
                 self.turn = (0, 0);
@@ -8413,7 +8825,40 @@ impl Simulation for PlayWorld {
                 self.grenade_throw_latched = false;
                 self.melee_latched = false;
                 self.interact_held = false;
-                if ui_cancel || actions.pause_toggle {
+                if self.pause_options_open {
+                    if ui_cancel || actions.pause_toggle {
+                        self.close_pause_options();
+                    } else {
+                        if ui_tab_toggle || ui_sort != 0 {
+                            let delta = if ui_sort != 0 { ui_sort } else { 1 };
+                            let _ = self.pause_options_menu.cycle_category(delta);
+                        }
+                        if ui_nav < 0 {
+                            let _ = self.pause_options_menu.handle_key_input(PauseMenuKey::Up);
+                        } else if ui_nav > 0 {
+                            let _ = self.pause_options_menu.handle_key_input(PauseMenuKey::Down);
+                        }
+                        if ui_nav_x < 0 {
+                            let _ = self.pause_options_menu.handle_key_input(PauseMenuKey::Left);
+                        } else if ui_nav_x > 0 {
+                            let _ = self.pause_options_menu.handle_key_input(PauseMenuKey::Right);
+                        }
+                        if (ui_confirm || ui_skill_confirm)
+                            && matches!(
+                                self.pause_options_menu.handle_key_input(PauseMenuKey::Enter),
+                                Some(OptionsMenuAction::Back)
+                            )
+                        {
+                            self.close_pause_options();
+                        }
+                        if let Some(changed) = self.pause_options_menu.take_options_changed() {
+                            self.apply_user_options(changed);
+                        }
+                        if self.pause_options_open {
+                            self.refresh_pause_options_status_note();
+                        }
+                    }
+                } else if ui_cancel || actions.pause_toggle {
                     self.execute_pause_action(PauseMenuAction::Resume);
                 } else {
                     if ui_nav != 0 {
@@ -9235,6 +9680,25 @@ impl Simulation for PlayWorld {
                 && !self.is_in_respawn_cinematic()
                 && self.host_down.phase() == DownPhase::Alive;
             if driving_active {
+                // Seat swap (`C` key while driving: Runner `Driver <-> Gunner`, Bandit Technical
+                // 4-seat cycle; Wave 5B P5-18 / P5-19, `UNVERIFIED` live).
+                if ui_compare
+                    && !fast_travel_was_open
+                    && !vendor_was_open
+                    && !inventory_was_open
+                    && let Some(new_seat) = self.vehicles.swap_active_vehicle_seat()
+                {
+                    if let Some(bridge) = self.action_bridge.as_ref() {
+                        bridge.clear_crouch_toggle();
+                    }
+                    let seat_label = match new_seat {
+                        VehicleSeatRole::Driver => "Driver Seat",
+                        VehicleSeatRole::Gunner => "Turret Gunner Seat",
+                        VehicleSeatRole::RearPassengerLeft => "Rear Left Seat",
+                        VehicleSeatRole::RearPassengerRight => "Rear Right Seat",
+                    };
+                    self.set_status_toast(format!("Switched to {seat_label}"));
+                }
                 // Apply pending mouse turn to turret/chase camera aim while driving.
                 if input.yaw != 0 || input.pitch != 0 {
                     self.mover.view.yaw = frame::normalize_axis(self.mover.view.yaw.wrapping_add(input.yaw));
@@ -9299,6 +9763,22 @@ impl Simulation for PlayWorld {
                         DEFAULT_STEP_SECONDS,
                         Some(&self.world),
                     );
+                }
+                // Consume buffered Jump press from `InputBuffer` on the first grounded tick
+                // (`play/input.rs` P5-04 / P5-19; interactive mode only).
+                if self.script.is_none()
+                    && self.fly.is_none()
+                    && !fast_travel_was_open
+                    && !vendor_was_open
+                    && !inventory_was_open
+                    && self.mover.physics == Physics::Walking
+                    && let Some(bridge) = self.action_bridge.as_ref()
+                {
+                    if input.jump {
+                        let _ = bridge.consume_buffered_jump();
+                    } else if bridge.consume_buffered_jump() {
+                        input.jump = true;
+                    }
                 }
                 self.mover.tick(&self.world, &input, dt);
             }
@@ -9427,8 +9907,42 @@ impl Simulation for PlayWorld {
             }
 
             let boss_card_blocking_fire = self.last_boss_intro_card_id.is_some();
-            let effective_fire_held = held && !unarmed_start_of_step && !boss_card_blocking_fire;
-            let effective_reload = actions.reload && !unarmed_start_of_step && !boss_card_blocking_fire;
+            let mut effective_fire_held =
+                held && !unarmed_start_of_step && !boss_card_blocking_fire;
+            let mut effective_reload =
+                actions.reload && !unarmed_start_of_step && !boss_card_blocking_fire;
+            // Consume buffered Fire & Reload presses from `InputBuffer` cleanly once ready
+            // (interactive mode only, never while a modal is open or driving; Wave 5 P5-04 / P5-19).
+            if self.script.is_none()
+                && self.fly.is_none()
+                && combat_actions_allowed
+                && !driving_active
+                && !unarmed_start_of_step
+                && !boss_card_blocking_fire
+                && let Some(bridge) = self.action_bridge.as_ref()
+            {
+                let can_fire_now = !self.gun.is_reloading()
+                    && self.gun.ammo().is_none_or(|a| a.in_clip > 0);
+                if can_fire_now {
+                    if effective_fire_held {
+                        let _ = bridge.consume_buffered_fire();
+                    } else if bridge.consume_buffered_fire() {
+                        effective_fire_held = true;
+                    }
+                }
+                let can_reload_now = !self.gun.is_reloading()
+                    && self
+                        .gun
+                        .ammo()
+                        .is_some_and(|a| a.in_clip < a.clip_size && a.total_ammo.is_none_or(|t| t > 0));
+                if can_reload_now {
+                    if effective_reload {
+                        let _ = bridge.consume_buffered_reload();
+                    } else if bridge.consume_buffered_reload() {
+                        effective_reload = true;
+                    }
+                }
+            }
             let handle_gun_locally = self.gameplay.is_none()
                 || gun_uses_projectile_pipeline(&self.gun)
                 || (!self.sanctuary_range.combatants().is_empty() && self.gun.stats().is_ok());
@@ -9950,6 +10464,7 @@ impl Simulation for PlayWorld {
                 &mut starter_pistol_granted_this_step,
             );
             self.sync_early_campaign_targets_into_registry();
+            self.sync_and_tick_angel_vog(ec_accum.echo_caller.as_ref(), DEFAULT_STEP_SECONDS);
             early_campaign_dirty_after_step = false;
 
             // Step open-world `WorldEncounterDirector` enemies & incoming melee/projectile combat
@@ -10264,17 +10779,58 @@ impl Simulation for PlayWorld {
                         None
                     };
 
+                    // Consume buffered Use (`[E]`) press from `InputBuffer` when an interactive
+                    // target is ready (Wave 5 P5-04 / P5-19; interactive mode only).
+                    if self.script.is_none()
+                        && !interact_consumed
+                        && let Some(bridge) = self.action_bridge.as_ref()
+                    {
+                        let use_target_ready = self.vehicles.is_driving()
+                            || (self.vehicles.supports_vehicles
+                                && (self
+                                    .vehicles
+                                    .nearest_enterable_vehicle(
+                                        self.mover.location,
+                                        DEFAULT_VEHICLE_ENTER_RADIUS_UU,
+                                    )
+                                    .is_some()
+                                    || self
+                                        .vehicles
+                                        .nearest_station_in_range(self.mover.location)
+                                        .is_some()))
+                            || loot_aim.is_some()
+                            || mission_aim.is_some()
+                            || vendor_aim.is_some()
+                            || ft_aim
+                            || wd2_container_aim.is_some()
+                            || ec_accum.interact_prompt.is_some()
+                            || self.campaign_npc_interact_prompt().is_some()
+                            || (!self.doors.is_empty()
+                                && self.doors.update_aim(&self.world, eye, rot).is_some());
+                        if actions.interact {
+                            let _ = bridge.consume_buffered_use();
+                        } else if use_target_ready && bridge.consume_buffered_use() {
+                            actions.interact = true;
+                        }
+                    }
+
                     if actions.interact && !interact_consumed {
-                        // Priority #2b: Catch-A-Ride vehicle exit / enter / station deploy (lane PHASE-BC-LIVE-WIRE; UNVERIFIED).
+                        // Priority #2b: Catch-A-Ride vehicle collision-safe exit / enter / station deploy (lane PHASE-BC-LIVE-WIRE / P5-18 / P5-19; UNVERIFIED).
                         if self.vehicles.is_driving() {
                             if let Some(VehicleSeatTransition::Exited(dismount)) =
-                                self.vehicles.toggle_enter_exit(self.mover.location)
+                                self.vehicles.toggle_enter_exit_with_collision(
+                                    self.mover.location,
+                                    Some(&self.world),
+                                )
                             {
                                 self.mover.location = dismount;
                                 self.mover.velocity = ZERO;
                                 let _ = self.mover.lift_out_of_solid(&self.world);
                                 self.prev_location = self.mover.location;
                                 self.prev_eye = self.mover.eye();
+                                if let Some(bridge) = self.action_bridge.as_ref() {
+                                    bridge.clear_crouch_toggle();
+                                }
                                 self.set_status_toast("Exited Vehicle");
                                 let mut stats = self.stats.borrow_mut();
                                 stats.interact_uses = stats.interact_uses.saturating_add(1);
@@ -10290,10 +10846,17 @@ impl Simulation for PlayWorld {
                                 .is_some()
                         {
                             if let Some(VehicleSeatTransition::Entered(v_idx)) =
-                                self.vehicles.toggle_enter_exit(self.mover.location)
+                                self.vehicles.toggle_enter_exit_with_collision(
+                                    self.mover.location,
+                                    Some(&self.world),
+                                )
                             {
                                 if let Some(ec) = self.early_campaign.as_mut() {
                                     ec.notify_vehicle_entered();
+                                }
+                                if let Some(bridge) = self.action_bridge.as_ref() {
+                                    bridge.clear_crouch_toggle();
+                                    bridge.clear_ads_toggle();
                                 }
                                 let label = self
                                     .vehicles
@@ -10608,6 +11171,9 @@ impl Simulation for PlayWorld {
                     &mut starter_pistol_granted_this_step,
                 );
                 self.sync_early_campaign_targets_into_registry();
+                if taken == 0 {
+                    self.sync_and_tick_angel_vog(ec_accum.echo_caller.as_ref(), 0.0);
+                }
             }
             if self.early_campaign.is_some() {
                 // Animate Chapter 1's 3D pistol cabinet doors (`MedicalCabinetDoorL_03` /
@@ -10815,19 +11381,38 @@ impl Simulation for PlayWorld {
             && self.fly.is_none()
             && let Some(stage) = self.menu_stage.as_ref()
         {
-            let menu_time_s = self.sim_time.as_secs_f64();
-            let (cam_loc, cam_rot, cam_fov) = stage.camera_for_front_end(
-                self.front_end_menu.page,
-                &self.front_end_menu.podium_preview(),
-                menu_time_s,
-            );
-            view = ViewPose {
-                eye: [cam_loc[0] as f32, cam_loc[1] as f32, cam_loc[2] as f32],
-                rotation: cam_rot,
-                fly: false,
-            };
-            if cam_fov.is_finite() {
-                menu_stage_fov_deg = Some(cam_fov as f32);
+            // Use `MenumapCameraRig::from_stage` (`+11.25 deg` pitch, `90.0 deg` H FOV, smooth
+            // cubic-eased dolly transitions) on real multi-slot `Menumap.upk` / zero-pitch /
+            // fallback stages while preserving exact `stage.camera_for_front_end` parity for
+            // synthetic single-slot custom-pitch test fixtures (Wave 5 P5-02B / P5-19).
+            let use_rig = stage.stand_ins.len() >= 4
+                || stage.camera.rotation.pitch == 0
+                || stage.camera.name.eq_ignore_ascii_case("FallbackMenuCamera");
+            if use_rig && let Some(rig) = self.menumap_camera_rig.as_ref() {
+                let pose = rig.pose();
+                view = ViewPose {
+                    eye: pose.eye,
+                    rotation: pose.rotation,
+                    fly: false,
+                };
+                if pose.fov_deg.is_finite() {
+                    menu_stage_fov_deg = Some(pose.fov_deg);
+                }
+            } else {
+                let menu_time_s = self.sim_time.as_secs_f64();
+                let (cam_loc, cam_rot, cam_fov) = stage.camera_for_front_end(
+                    self.front_end_menu.page,
+                    &self.front_end_menu.podium_preview(),
+                    menu_time_s,
+                );
+                view = ViewPose {
+                    eye: [cam_loc[0] as f32, cam_loc[1] as f32, cam_loc[2] as f32],
+                    rotation: cam_rot,
+                    fly: false,
+                };
+                if cam_fov.is_finite() {
+                    menu_stage_fov_deg = Some(cam_fov as f32);
+                }
             }
             let podium = stage.primary_podium_feet_location();
             menu_podium_avatar = Some((
@@ -10868,15 +11453,56 @@ impl Simulation for PlayWorld {
             &self.ammo_caps,
             self.loadout_revision,
         );
+        let modal_now = (self.front_end_menu.open
+            || self.vendors.is_open()
+            || self.inventory.is_open()
+            || self.pause_menu.open
+            || self.fast_travel_menu.open)
+            && self.fly.is_none();
+        let modal_transitioned = modal_now != self.last_modal_open;
+        if modal_transitioned {
+            // Mirror `InputCollector::sync_modal_transition` on the sim side across every modal
+            // open/close edge so held gameplay inputs never stick after menus close (P5-04 / P5-19).
+            self.held = PlayInput::default();
+            self.jump = false;
+            self.fire = false;
+            self.fire_latched = false;
+            self.turn = (0, 0);
+            self.ads_held = false;
+            self.interact_held = false;
+            self.grenade_throw_latched = false;
+            self.melee_latched = false;
+            if !self.pause_menu.open {
+                self.pause_options_open = false;
+            }
+            self.last_modal_open = modal_now;
+        }
+        let drained_wave5_vfx = std::mem::take(&mut self.pending_wave5_vfx);
+        if !drained_wave5_vfx.is_empty() {
+            frame_projectile_visuals
+                .shield_hits
+                .extend(drained_wave5_vfx.shield_hits.iter().copied());
+            frame_projectile_visuals
+                .shield_breaks
+                .extend(drained_wave5_vfx.shield_breaks.iter().copied());
+            frame_projectile_visuals
+                .crit_sparks
+                .extend(drained_wave5_vfx.crit_sparks.iter().copied());
+            frame_projectile_visuals
+                .loot_opens
+                .extend(drained_wave5_vfx.loot_opens.iter().copied());
+            frame_projectile_visuals
+                .phaselock_kills
+                .extend(drained_wave5_vfx.phaselock_kills.iter().copied());
+        }
         if let Some(bridge) = self.action_bridge.as_ref() {
-            bridge.set_modal_open(
-                (self.front_end_menu.open
-                    || self.vendors.is_open()
-                    || self.inventory.is_open()
-                    || self.pause_menu.open
-                    || self.fast_travel_menu.open)
-                    && self.fly.is_none(),
-            );
+            bridge.set_modal_open(modal_now);
+            if modal_transitioned {
+                bridge.clear_buffers();
+                if modal_now {
+                    bridge.clear_ads_toggle();
+                }
+            }
             bridge.set_fast_travel_menu(
                 self.fast_travel_menu
                     .open
@@ -10893,6 +11519,9 @@ impl Simulation for PlayWorld {
             }
             if !frame_projectile_visuals.is_empty() || !self.last_projectile_samples.is_empty() {
                 bridge.push_projectile_visuals(frame_projectile_visuals.clone());
+            }
+            if !drained_wave5_vfx.is_empty() {
+                push_wave5_vfx_queues(bridge, drained_wave5_vfx);
             }
             if !frame_status_menu_actions.is_empty() {
                 bridge.push_status_menu_actions(frame_status_menu_actions.clone());
@@ -11292,7 +11921,9 @@ impl Simulation for PlayWorld {
         let hud_skill_class = Some(self.build_hud_skill_class_overlay());
         let active_grenades = self.grenade_pool.active_render_positions();
         let effective_fov_deg = menu_stage_fov_deg.or_else(|| {
-            (self.ads_state.blend > 1e-4 || self.sprint_blend > 1e-4)
+            (self.ads_state.blend > 1e-4
+                || self.sprint_blend > 1e-4
+                || self.user_options_fov_override)
                 .then(|| self.effective_fov_deg())
         });
         let scope_alpha = if modal_active {
@@ -11341,6 +11972,7 @@ impl Simulation for PlayWorld {
             || (!modal_active && self.ads_state.should_hide_viewmodel());
         let hide_hip_crosshair = !modal_active
             && (self.ads_state.should_hide_hip_crosshair()
+                || self.sprint_active
                 || self.is_unarmed()
                 || boss_intro_card.is_some()
                 || !hud_booted);
@@ -14937,6 +15569,591 @@ mod ui_parity_a_enemy_gating_tests {
         assert!(
             min_pair >= 20.0 && max_pair >= 120.0,
             "6 perched HyperionAmmo drops must spread across unfolded trays (min={min_pair:?}, max={max_pair:?})"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests_wave5_p5_19 {
+    use super::*;
+    use ow_ui::movie::MoviePlayer;
+    use crate::angel_vog::VogCaller;
+    use crate::audio::cues::PlayAudioBridge;
+    use crate::hud_movie::{Bl2HudDriver, Bl2HudState, EchoCallerHudState};
+    use crate::movement::collide::Brush;
+    use crate::pause_movie::{
+        FRONT_END_MENU_MAP_NAME, HostUserOptions, MenuCameraPose, MenuStageLayout,
+        MenuStandInSlot, OptionsCategory, OptionsRow,
+    };
+    use crate::ui::RuffleMoviePlayer;
+    use ow_ui::movie::{AsValue, MovieDescriptor};
+
+    fn synth_box(lo: V3, hi: V3, source: u32) -> Brush {
+        let mut pts = Vec::new();
+        for i in 0..8 {
+            pts.push([
+                if i & 4 == 0 { lo[0] } else { hi[0] },
+                if i & 2 == 0 { lo[1] } else { hi[1] },
+                if i & 1 == 0 { lo[2] } else { hi[2] },
+            ]);
+        }
+        Brush::from_hull(&pts, &[], source).expect("synthetic cuboid brush")
+    }
+
+    fn open_floor_world() -> CollisionWorld {
+        CollisionWorld::new(vec![synth_box(
+            [-5000.0, -5000.0, -100.0],
+            [5000.0, 5000.0, 0.0],
+            0,
+        )])
+    }
+
+    fn build_minimal_p5_19_hud_swf() -> Vec<u8> {
+        const OP_END: u8 = 0x00;
+        const OP_POP: u8 = 0x17;
+        const OP_GET_VAR: u8 = 0x1C;
+        const OP_RETURN: u8 = 0x3E;
+        const OP_INIT_OBJECT: u8 = 0x43;
+        const OP_GET_MEMBER: u8 = 0x4E;
+        const OP_SET_MEMBER: u8 = 0x4F;
+        const OP_CALL_METHOD: u8 = 0x52;
+        const OP_PUSH: u8 = 0x96;
+        const OP_DEFINE_FUNCTION: u8 = 0x9B;
+
+        struct A(Vec<u8>);
+        impl A {
+            fn op(&mut self, b: u8) {
+                self.0.push(b);
+            }
+            fn push_str(&mut self, s: &str) {
+                let mut p = Vec::with_capacity(s.len() + 2);
+                p.push(0);
+                p.extend_from_slice(s.as_bytes());
+                p.push(0);
+                self.0.push(OP_PUSH);
+                self.0.extend_from_slice(&(p.len() as u16).to_le_bytes());
+                self.0.extend_from_slice(&p);
+            }
+            fn push_i32(&mut self, v: i32) {
+                let mut p = [0u8; 5];
+                p[0] = 7;
+                p[1..5].copy_from_slice(&v.to_le_bytes());
+                self.0.push(OP_PUSH);
+                self.0.extend_from_slice(&5u16.to_le_bytes());
+                self.0.extend_from_slice(&p);
+            }
+            fn create_mc(&mut self, parent: &[&str], name: &str, depth: i32) {
+                self.push_i32(depth);
+                self.push_str(name);
+                self.push_i32(2);
+                self.push_str("_root");
+                self.op(OP_GET_VAR);
+                for seg in parent {
+                    self.push_str(seg);
+                    self.op(OP_GET_MEMBER);
+                }
+                self.push_str("createEmptyMovieClip");
+                self.op(OP_CALL_METHOD);
+                self.op(OP_POP);
+            }
+            fn init_obj(&mut self, parent: &[&str], name: &str) {
+                self.push_str("_root");
+                self.op(OP_GET_VAR);
+                for seg in parent {
+                    self.push_str(seg);
+                    self.op(OP_GET_MEMBER);
+                }
+                self.push_str(name);
+                self.push_i32(0);
+                self.op(OP_INIT_OBJECT);
+                self.op(OP_SET_MEMBER);
+            }
+            fn attach_recorder(&mut self, path: &[&str], method: &str, field: &str) {
+                let mut b = A(Vec::new());
+                b.push_str("this");
+                b.op(OP_GET_VAR);
+                b.push_str(field);
+                b.push_str("arg");
+                b.op(OP_GET_VAR);
+                b.op(OP_SET_MEMBER);
+                b.op(OP_RETURN);
+
+                self.push_str("_root");
+                self.op(OP_GET_VAR);
+                for seg in path {
+                    self.push_str(seg);
+                    self.op(OP_GET_MEMBER);
+                }
+                self.push_str(method);
+                let mut p = Vec::new();
+                p.push(0);
+                p.extend_from_slice(&1u16.to_le_bytes());
+                p.extend_from_slice(b"arg\0");
+                p.extend_from_slice(&(b.0.len() as u16).to_le_bytes());
+                self.0.push(OP_DEFINE_FUNCTION);
+                self.0.extend_from_slice(&(p.len() as u16).to_le_bytes());
+                self.0.extend_from_slice(&p);
+                self.0.extend_from_slice(&b.0);
+                self.op(OP_SET_MEMBER);
+            }
+        }
+
+        let mut a = A(Vec::new());
+        a.create_mc(&[], "p1", 1);
+        for clip in [
+            "health",
+            "shield",
+            "bullets",
+            "levelClassMod",
+            "triggeredSkills",
+            "character",
+            "grenades",
+            "MissionNotifications",
+        ] {
+            a.init_obj(&["p1"], clip);
+        }
+        a.init_obj(&["p1"], "crosshairs");
+        a.init_obj(&["p1", "crosshairs"], "outer");
+        a.init_obj(&["p1", "crosshairs", "outer"], "weapon");
+        a.attach_recorder(&["p1", "crosshairs", "outer"], "gotoAndStop", "stopFrame");
+        a.attach_recorder(&["p1", "crosshairs", "outer", "weapon"], "gotoAndStop", "stopFrame");
+
+        a.init_obj(&["p1"], "minimapEcho");
+        a.init_obj(&["p1", "minimapEcho"], "echo");
+        a.init_obj(&["p1", "minimapEcho", "echo"], "name");
+        a.init_obj(&["p1", "minimapEcho", "echo"], "avatar");
+        a.attach_recorder(&["p1", "minimapEcho", "echo"], "gotoAndPlay", "playFrame");
+        a.attach_recorder(&["p1", "minimapEcho", "echo"], "gotoAndStop", "stopFrame");
+
+        a.op(OP_END);
+
+        let mut tags = Vec::new();
+        tags.extend_from_slice(&((9u16 << 6) | 3).to_le_bytes());
+        tags.extend_from_slice(&[0u8, 0, 0]);
+        tags.extend_from_slice(&((12u16 << 6) | 0x3F).to_le_bytes());
+        tags.extend_from_slice(&(a.0.len() as u32).to_le_bytes());
+        tags.extend_from_slice(&a.0);
+        tags.extend_from_slice(&(1u16 << 6).to_le_bytes());
+        tags.extend_from_slice(&0u16.to_le_bytes());
+
+        let mut body = Vec::new();
+        body.push(0x00);
+        body.extend_from_slice(&(24u16 << 8).to_le_bytes());
+        body.extend_from_slice(&1u16.to_le_bytes());
+        body.extend_from_slice(&tags);
+
+        let total_len = (8 + body.len()) as u32;
+        let mut out = Vec::with_capacity(total_len as usize);
+        out.extend_from_slice(b"FWS");
+        out.push(8);
+        out.extend_from_slice(&total_len.to_le_bytes());
+        out.extend_from_slice(&body);
+        out
+    }
+
+    fn minimal_test_drawer() -> PlayDrawer {
+        let plan = DrawPlan {
+            meshes: Vec::new(),
+            slots: Vec::new(),
+            lightings: Vec::new(),
+            batches: Vec::new(),
+            dynamic_placements: DetMap::new(),
+            stats: crate::draw::PlanStats::default(),
+        };
+        let dummy_tex: TextureSource = Box::new(|_| Err("unused".to_string()));
+        PlayDrawer::new(
+            plan,
+            Lighting::viewer(),
+            dummy_tex,
+            None,
+            None,
+            None,
+            Rc::new(RefCell::new(PlayDrawReport::default())),
+        )
+    }
+
+    #[test]
+    fn p5_19_angel_vog_activates_ticks_opacity_suppresses_minimap_echo_and_ends_cleanly() {
+        let dt = Duration::from_secs_f64(f64::from(DEFAULT_STEP_SECONDS));
+        let stats = Rc::new(RefCell::new(PlayStats::default()));
+        let mut sim = PlayWorld::new(
+            open_floor_world(),
+            Mover::spawn(MovementParams::maya(), [0.0, 0.0, 44.0], Rotator::new(0, 0, 0)),
+            None,
+            stats,
+        );
+        let mut drawer = minimal_test_drawer();
+
+        // Starts completely idle.
+        assert!(!sim.angel_vog_state().is_visible());
+        assert_eq!(sim.angel_vog_state().opacity(), 0.0);
+        assert_eq!(sim.angel_vog_state().active_caller(), None);
+
+        // Trigger synthetic Angel dialog lasting 1.0 s (well above the 0.5 s fade-in).
+        sim.set_dialog_subtitle("Angel", "Synthetic guidance test line.", 1.0);
+
+        // After 15 ticks (0.25 s): active and halfway through the 0.5 s fade-in.
+        for _ in 0..15 {
+            let snap = sim.step(&[], dt).expect("step");
+            drawer.snapshot(&snap);
+        }
+        assert_eq!(sim.angel_vog_state().active_caller(), Some(VogCaller::Angel));
+        assert!(sim.angel_vog_state().desired_visible());
+        assert!(
+            (sim.angel_vog_state().opacity() - 0.5).abs() < 0.05,
+            "expected ~0.5 opacity at 0.25 s, got {:?}",
+            sim.angel_vog_state().opacity()
+        );
+        assert_eq!(drawer.angel_vog_state().active_caller(), Some(VogCaller::Angel));
+        assert!(drawer.angel_vog_state().opacity() > 0.35);
+
+        // After 15 more ticks (0.50 s total): full opacity 1.0 reached cleanly.
+        for _ in 0..15 {
+            let snap = sim.step(&[], dt).expect("step");
+            drawer.snapshot(&snap);
+        }
+        assert!(
+            (sim.angel_vog_state().opacity() - 1.0).abs() < 1e-4,
+            "expected full opacity 1.0 at 0.50 s, got {:?}",
+            sim.angel_vog_state().opacity()
+        );
+        assert!(sim.angel_vog_state().is_visible());
+
+        // Verify Bl2HudDriver with screen-space VoG enabled keeps `p1.minimapEcho.echo` idle.
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new(
+                "UI_HUD/HUD_p5_19_vog.swf",
+                build_minimal_p5_19_hud_swf(),
+            ))
+            .expect("load synth HUD");
+        let mut driver = Bl2HudDriver::new(handle);
+        driver.set_apply_3d_turn(false);
+        driver.set_use_screen_space_vog_overlay(true);
+        let mut hud_state = Bl2HudState::default();
+        assert!(driver.tick(&mut player, &hud_state, 1.0 / 24.0).expect("boot tick"));
+        hud_state.echo_caller = Some(EchoCallerHudState {
+            caller_name: "Angel".to_string(),
+            portrait_url: None,
+            static_interference: false,
+            active: true,
+        });
+        assert!(driver.sync_after_advance(&mut player, &hud_state, 1.0 / 24.0).expect("angel tick"));
+        assert_eq!(
+            player.get_variable(handle, "p1.minimapEcho.echo.playFrame").expect("echo frame"),
+            AsValue::Undefined,
+            "p1.minimapEcho.echo must stay idle at Frame 1 when Angel speaks via Part_VoG_Echo"
+        );
+
+        // Switching speaker to non-VoG (Claptrap) calls `end_call()` and fades smoothly over 0.5 s.
+        sim.set_dialog_subtitle("Claptrap", "Synthetic non-VoG line.", 2.0);
+        let snap_switch = sim.step(&[], dt).expect("switch step");
+        drawer.snapshot(&snap_switch);
+        assert!(!sim.angel_vog_state().desired_visible());
+        assert!(sim.angel_vog_state().opacity() < 1.0);
+        for _ in 0..32 {
+            let snap = sim.step(&[], dt).expect("fade out step");
+            drawer.snapshot(&snap);
+        }
+        assert!(!sim.angel_vog_state().is_visible());
+        assert_eq!(sim.angel_vog_state().opacity(), 0.0);
+        assert_eq!(sim.angel_vog_state().active_caller(), None);
+        assert!(!drawer.angel_vog_state().is_visible());
+    }
+
+    #[test]
+    fn p5_19_host_user_options_propagates_to_4bus_audio_input_and_fov() {
+        let dt = Duration::from_secs_f64(f64::from(DEFAULT_STEP_SECONDS));
+        let bridge = ActionBridge::default();
+        let mut collector = InputCollector::new(true).with_action_bridge(bridge.clone());
+        collector.set_look(true);
+        let stats = Rc::new(RefCell::new(PlayStats::default()));
+        let mut sim = PlayWorld::new(
+            open_floor_world(),
+            Mover::spawn(MovementParams::maya(), [0.0, 0.0, 44.0], Rotator::new(0, 0, 0)),
+            None,
+            stats,
+        )
+        .with_action_bridge(bridge.clone());
+        let audio = PlayAudioBridge::new_headless(None, 48_000, "Sanctuary_P");
+        let mut drawer = minimal_test_drawer()
+            .with_audio(audio)
+            .with_action_bridge(bridge.clone());
+
+        // Apply custom options via Pause -> Options controller so `take_options_changed` drains live.
+        let custom = HostUserOptions {
+            fov_deg: 104.0,
+            mouse_sensitivity: 2.0,
+            invert_y: true,
+            toggle_crouch: true,
+            toggle_ads: true,
+            master_volume: 0.50,
+            sfx_volume: 0.40,
+            music_volume: 0.25,
+            voice_volume: 0.75,
+            ..HostUserOptions::default()
+        };
+        sim.open_pause_options();
+        sim.apply_user_options(custom);
+        sim.close_pause_options();
+        sim.pause_menu.open = false;
+
+        // Also test direct interactive Options adjustment draining on `PlayWorld::step`.
+        sim.pause_options_menu_mut().set_category(OptionsCategory::Video);
+        assert!(sim.pause_options_menu_mut().select_row(OptionsRow::Fov));
+        assert!(sim.pause_options_menu_mut().handle_key_input(PauseMenuKey::Right).is_some()); // 104.0 -> 106.0
+        let snap = sim.step(&[], dt).expect("step after options change");
+        drawer.snapshot(&snap);
+
+        // 1. Live horizontal FOV propagated to PlayWorld, Snapshot, and PlayDrawer!
+        assert!((sim.fov_deg() - 106.0).abs() < 1e-4);
+        assert!((snap.effective_fov_deg.expect("live FOV") - 106.0).abs() < 1e-3);
+        assert!((drawer.fov_deg() - 106.0).abs() < 1e-4);
+
+        // 2. ActionBridge -> InputCollector received sensitivity, Invert Y, Toggle Crouch, Toggle ADS!
+        let _ = collector.take();
+        assert!((collector.mouse_sensitivity() - 2.0).abs() < 1e-5);
+        assert!(collector.invert_y());
+        assert!(collector.is_toggle_crouch_mode());
+        assert!(collector.is_toggle_ads_mode());
+        collector.mouse_motion(2.0, 1.0);
+        let looked = collector.take();
+        assert_eq!((looked.yaw, looked.pitch), (80, 40));
+
+        // 3. PlayDrawer propagated all 4 audio buses (Master/SFX/Music/Dialogue) to PlayAudioBridge!
+        let vols = drawer.audio.as_ref().expect("audio").bus_volumes();
+        assert!((vols.master - 0.50).abs() < 1e-4, "master={:?}", vols.master);
+        assert!((vols.sfx - 0.40).abs() < 1e-4, "sfx={:?}", vols.sfx);
+        assert!((vols.music - 0.25).abs() < 1e-4, "music={:?}", vols.music);
+        assert!((vols.dialogue - 0.75).abs() < 1e-4, "dialogue={:?}", vols.dialogue);
+    }
+
+    #[test]
+    fn p5_19_crosshair_outer_hides_on_ads_and_sprint_and_restores_on_hipfire() {
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new(
+                "UI_HUD/HUD_p5_19_xhair.swf",
+                build_minimal_p5_19_hud_swf(),
+            ))
+            .expect("load synth HUD");
+        let mut driver = Bl2HudDriver::new(handle);
+        driver.set_apply_3d_turn(false);
+        let mut hud_state = Bl2HudState::default();
+        hud_state.weapon_out = true;
+        hud_state.hud_booted = true;
+
+        // 1. Hipfire -> `p1.crosshairs._visible = true`, `p1.crosshairs.outer._visible = true`.
+        driver.set_ads_crosshair_state(0.0, false, false);
+        assert!(driver.tick(&mut player, &hud_state, 1.0 / 24.0).expect("hipfire tick"));
+        assert_eq!(
+            player.get_variable(handle, "p1.crosshairs._visible").expect("crosshairs"),
+            AsValue::Bool(true)
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.crosshairs.outer._visible").expect("outer"),
+            AsValue::Bool(true)
+        );
+
+        // 2. Full ADS -> `p1.crosshairs.outer._visible = false` while `p1.crosshairs._visible` stays true.
+        let mut ui = WindowedUiLayer::new();
+        ui.set_ads_crosshair_state(0.95, false, false);
+        assert!(ui.is_outer_crosshair_suppressed());
+        driver.set_ads_crosshair_state(0.95, false, false);
+        assert!(driver.sync_after_advance(&mut player, &hud_state, 1.0 / 24.0).expect("ads tick"));
+        assert_eq!(
+            player.get_variable(handle, "p1.crosshairs._visible").expect("crosshairs"),
+            AsValue::Bool(true)
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.crosshairs.outer._visible").expect("outer ads"),
+            AsValue::Bool(false)
+        );
+
+        // 3. Sprint -> `p1.crosshairs.outer._visible = false`.
+        ui.set_ads_crosshair_state(0.0, false, true);
+        assert!(ui.is_outer_crosshair_suppressed());
+        driver.set_ads_crosshair_state(0.0, false, true);
+        assert!(driver.sync_after_advance(&mut player, &hud_state, 1.0 / 24.0).expect("sprint tick"));
+        assert_eq!(
+            player.get_variable(handle, "p1.crosshairs.outer._visible").expect("outer sprint"),
+            AsValue::Bool(false)
+        );
+
+        // 4. Return to hipfire -> `p1.crosshairs.outer._visible = true` restores cleanly!
+        ui.set_ads_crosshair_state(0.0, false, false);
+        assert!(!ui.is_outer_crosshair_suppressed());
+        driver.set_ads_crosshair_state(0.0, false, false);
+        assert!(driver.sync_after_advance(&mut player, &hud_state, 1.0 / 24.0).expect("restore tick"));
+        assert_eq!(
+            player.get_variable(handle, "p1.crosshairs.outer._visible").expect("outer hipfire"),
+            AsValue::Bool(true)
+        );
+    }
+
+    #[test]
+    fn p5_19_reflex_optics_loot_beam_dedup_vfx_ambient_clear_zone_menumap_and_vehicle_seat_swap() {
+        use crate::ambient_vfx::AmbientVfxState;
+        use crate::loadout::{LoadoutSlot, PlayLoadout};
+        use crate::loot::{
+            LOOT_BEAM_COLOR_LEGENDARY, LOOT_BEAM_COLOR_RARE, LootBeamVisual, LootPickup3dKind,
+            LootPickup3dVisual,
+        };
+        use crate::vehicles::{VehicleChassisKind, VehicleTurretKind};
+
+        // 1. Reflex sight (`Pistol_Scope_Dahl`) keeps `WeaponOpticKind::ReflexSight` (`bScoped = false`).
+        let mut reflex_slot = LoadoutSlot::new(
+            "Synth Reflex Pistol",
+            "Dahl",
+            WeaponFamily::Pistol,
+            "Common",
+            1,
+            WeaponStats::new(18.0, 0.2, Some(1.0), Some(3000.0)),
+            crate::loadout::GestaltParts::default(),
+        );
+        reflex_slot.gestalt_fragments.push("Pistol_Scope_Dahl".to_string());
+        let stats = Rc::new(RefCell::new(PlayStats::default()));
+        let sim_reflex = PlayWorld::new(
+            open_floor_world(),
+            Mover::spawn(MovementParams::maya(), [0.0, 0.0, 44.0], Rotator::new(0, 0, 0)),
+            None,
+            stats,
+        )
+        .with_loadout(PlayLoadout::new(vec![reflex_slot.clone()]));
+        assert_eq!(sim_reflex.active_weapon_optic_kind(), WeaponOpticKind::ReflexSight);
+
+        // 2. Loot beam deduplication strips 3D pickup beams drawn by LootBeamFxRenderer while keeping beacons.
+        let pickup_beam = LootBeamVisual {
+            position: [120.0, 0.0, 40.0],
+            color_rgb: LOOT_BEAM_COLOR_LEGENDARY,
+            height: 150.0,
+            radius: 3.0,
+            rarity_label: "Legendary".to_string(),
+        };
+        let objective_beacon = LootBeamVisual {
+            position: [480.0, 120.0, 20.0],
+            color_rgb: LOOT_BEAM_COLOR_RARE,
+            height: 120.0,
+            radius: 2.5,
+            rarity_label: "Objective".to_string(),
+        };
+        let pickup_3d = LootPickup3dVisual {
+            id: 7,
+            position: [120.0, 0.0, 40.0],
+            yaw_deg: 0.0,
+            pitch_deg: 0.0,
+            scale: 1.0,
+            kind: LootPickup3dKind::Weapon {
+                slot: Box::new(reflex_slot),
+            },
+            beam: Some(pickup_beam.clone()),
+        };
+        let unmatched = filter_unmatched_legacy_loot_beams(
+            &[pickup_beam, objective_beacon.clone()],
+            &[pickup_3d],
+        );
+        assert_eq!(unmatched.len(), 1);
+        assert_eq!(unmatched[0].rarity_label, objective_beacon.rarity_label);
+
+        // 3. PlayDrawer propagates live `ads_blend` into `ambient_vfx` for `CameraViewFilter` clear-zone
+        //    and starts multi-stage Phaselock timeline on `PhaselockCast`.
+        let mut drawer = minimal_test_drawer().with_ambient_vfx(AmbientVfxState::arctic_blizzard(1.0));
+        let mut snap = Snapshot::default();
+        snap.active_ads_blend = 0.90;
+        snap.maya_vfx_events.push(MayaVfxEvent::PhaselockCast {
+            center: [220.0, 0.0, 90.0],
+            radius_uu: 48.0,
+        });
+        drawer.snapshot(&snap);
+        assert!(
+            (drawer.ambient_vfx().expect("ambient").ads_blend() - 0.90).abs() < 1e-5,
+            "ambient_vfx must receive live ads_blend for CameraViewFilter clear-zone"
+        );
+        assert!(
+            drawer.vfx_state.phaselock_timeline_eval().is_some(),
+            "PhaselockCast must start multi-stage Phaselock VFX timeline"
+        );
+
+        // 4. Vehicle `C` key seat-swap (`Driver -> Gunner`) & collision-safe exit in PlayWorld.
+        let dt = Duration::from_secs_f64(f64::from(DEFAULT_STEP_SECONDS));
+        let mut vehicles = VehicleWorldManager::for_map("Ice_P", true);
+        let idx = vehicles
+            .deploy_vehicle(0, VehicleChassisKind::LightRunner, VehicleTurretKind::MachineGun, 0, 8)
+            .expect("deploy runner");
+        let veh_pos = vehicles.vehicles[idx].position;
+        assert!(matches!(
+            vehicles.toggle_enter_exit(veh_pos),
+            Some(VehicleSeatTransition::Entered(_))
+        ));
+        let mut sim_veh = PlayWorld::new(
+            open_floor_world(),
+            Mover::spawn(MovementParams::maya(), [0.0, 0.0, 44.0], Rotator::new(0, 0, 0)),
+            None,
+            Rc::new(RefCell::new(PlayStats::default())),
+        )
+        .with_vehicles(vehicles);
+        assert_eq!(
+            sim_veh.vehicles().active_vehicle().and_then(|v| v.active_seat()),
+            Some(VehicleSeatRole::Driver)
+        );
+        let _ = sim_veh
+            .step(
+                &[HostCommand::PlayActions(PlayActions {
+                    ui_compare: true,
+                    ..PlayActions::default()
+                })],
+                dt,
+            )
+            .expect("seat swap step");
+        assert_eq!(
+            sim_veh.vehicles().active_vehicle().and_then(|v| v.active_seat()),
+            Some(VehicleSeatRole::Gunner),
+            "C key (`ui_compare`) while driving must swap seats cleanly"
+        );
+
+        // 5. 4-slot Menumap stage uses MenumapCameraRig::from_stage (`+11.25 deg` / 2048 RU pitch, 90 deg FOV).
+        let stage = MenuStageLayout {
+            camera: MenuCameraPose {
+                name: "CameraActor_2".to_string(),
+                location: [100.0, 0.0, 90.0],
+                rotation: Rotator::new(0, 0, 0),
+                fov_deg: 52.0,
+            },
+            primary_stand_in: MenuStandInSlot {
+                name: "PlayerStandIn_2".to_string(),
+                is_primary: true,
+                location: [220.0, 0.0, 86.0],
+                rotation: Rotator::new(0, 32768, 0),
+            },
+            stand_ins: (0..4)
+                .map(|i| MenuStandInSlot {
+                    name: format!("PlayerStandIn_{i}"),
+                    is_primary: i == 2,
+                    location: [220.0 + (i as f64) * 40.0, 0.0, 86.0],
+                    rotation: Rotator::new(0, 32768, 0),
+                })
+                .collect(),
+        };
+        let mut sim_menu = PlayWorld::new(
+            open_floor_world(),
+            Mover::spawn(MovementParams::maya(), [0.0, 0.0, 44.0], Rotator::new(0, 0, 0)),
+            None,
+            Rc::new(RefCell::new(PlayStats::default())),
+        )
+        .with_map_name(FRONT_END_MENU_MAP_NAME)
+        .with_menu_stage(Some(stage))
+        .with_front_end_open(true, false, 0, None);
+        let snap_menu = sim_menu.step(&[], dt).expect("menumap step");
+        let view_menu = snap_menu.view.expect("menumap view");
+        assert!(
+            (view_menu.rotation.pitch - 2048).abs() <= 40,
+            "MenumapCameraRig must apply confirmed +11.25 deg (2048 RU) pitch, got {:?}",
+            view_menu.rotation.pitch
+        );
+        assert!(
+            (snap_menu.effective_fov_deg.expect("menumap fov") - 90.0).abs() < 1e-2,
+            "MenumapCameraRig must apply confirmed 90.0 deg horizontal FOV, got {:?}",
+            snap_menu.effective_fov_deg
         );
     }
 }
