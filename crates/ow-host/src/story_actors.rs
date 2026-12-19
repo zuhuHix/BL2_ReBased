@@ -1203,7 +1203,17 @@ pub fn select_story_clip<'a>(
     clips: &'a DetMap<StoryAnimRole, BoundClip>,
     requested: StoryAnimRole,
 ) -> Option<&'a BoundClip> {
-    if let Some(clip) = clips.get(&requested) {
+    let allow_clip = |clip: &BoundClip| -> bool {
+        if requested == StoryAnimRole::BlindIdle {
+            let lower = clip.name.to_ascii_lowercase();
+            !(lower.contains("dance") || lower.contains("donut") || lower.contains("flip_bird"))
+        } else {
+            true
+        }
+    };
+    if let Some(clip) = clips.get(&requested)
+        && allow_clip(clip)
+    {
         return Some(clip);
     }
     let fallbacks: &[StoryAnimRole] = match requested {
@@ -1216,30 +1226,43 @@ pub fn select_story_clip<'a>(
         _ => &[],
     };
     for &sec in fallbacks {
-        if let Some(clip) = clips.get(&sec) {
+        if let Some(clip) = clips.get(&sec)
+            && allow_clip(clip)
+        {
             return Some(clip);
         }
     }
     if requested != StoryAnimRole::Idle
         && let Some(idle) = clips.get(&StoryAnimRole::Idle)
+        && allow_clip(idle)
     {
         return Some(idle);
     }
     for &role in StoryAnimRole::ALL {
-        if let Some(clip) = clips.get(&role) {
+        if let Some(clip) = clips.get(&role)
+            && allow_clip(clip)
+        {
             return Some(clip);
         }
     }
-    clips.values().next()
+    clips.values().find(|c| allow_clip(c))
 }
 
 /// Returns `(sanitized_time_sec, wrap_mode)` for `role` and `anim_time_sec`:
-/// [`StoryAnimRole::Death`] clamps at its final frame (`Wrap::Clamp`), all other roles loop
-/// (`Wrap::Loop`), and non-finite or negative times sanitize to `0.0` (**UNVERIFIED** host rule).
+/// [`StoryAnimRole::Death`], [`StoryAnimRole::HitReact`], and one-shot cinematics
+/// ([`StoryAnimRole::TitleCard`], [`StoryAnimRole::EyeRip`], [`StoryAnimRole::EyeRipVictim`])
+/// clamp at their final frame (`Wrap::Clamp`), all looping gameplay roles loop (`Wrap::Loop`),
+/// and non-finite or negative times sanitize to `0.0` (**UNVERIFIED** host rule).
 pub fn story_anim_playback(role: StoryAnimRole, anim_time_sec: f32) -> (f64, Wrap) {
-    let wrap = match role {
-        StoryAnimRole::Death => Wrap::Clamp,
-        _ => Wrap::Loop,
+    let wrap = if role.clamps_at_end()
+        || matches!(
+            role,
+            StoryAnimRole::TitleCard | StoryAnimRole::EyeRip | StoryAnimRole::EyeRipVictim
+        )
+    {
+        Wrap::Clamp
+    } else {
+        Wrap::Loop
     };
     let t = if anim_time_sec.is_finite() && anim_time_sec >= 0.0 {
         f64::from(anim_time_sec)
@@ -2359,7 +2382,9 @@ impl StoryActorTemplate {
             None
         };
         let (bind_bone_center_xy, bind_bone_min_z) = pose_bone_center_xy_and_min_z(&bind_pose);
-        let foot_clearance_below_lowest_bone_uu = bind_bone_min_z - safe_ground;
+        // Clamp clearance to non-negative when `ground_offset_z_uu` is refined from an animated
+        // `Idle` stance above a hanging bind-pose appendage (e.g. `Skel_PrimalBeast` fingertips).
+        let foot_clearance_below_lowest_bone_uu = (bind_bone_min_z - safe_ground).max(0.0);
         let raw_scale = archetype.default_scale();
         let default_scale = if raw_scale.is_finite() && raw_scale > 0.0 {
             raw_scale
@@ -6184,5 +6209,269 @@ mod tests {
         assert!((sh_override.center[2] - 43.5).abs() < 1e-3);
         assert!(sh_override.opacity < SHADOW_BASE_OPACITY);
         layer.clear_actor_ground_z_overrides();
+    }
+
+    #[test]
+    fn story_anim_playback_clamps_hit_react_and_title_card_and_blind_idle_rejects_dance_fallback() {
+        for clamped in [
+            StoryAnimRole::Death,
+            StoryAnimRole::HitReact,
+            StoryAnimRole::TitleCard,
+            StoryAnimRole::EyeRip,
+            StoryAnimRole::EyeRipVictim,
+        ] {
+            assert_eq!(
+                story_anim_playback(clamped, 6.1),
+                (f64::from(6.1f32), Wrap::Clamp),
+                "{clamped:?} must clamp at its final frame"
+            );
+            assert_eq!(story_anim_playback(clamped, f32::NAN), (0.0, Wrap::Clamp));
+        }
+        for looping in [
+            StoryAnimRole::Idle,
+            StoryAnimRole::Move,
+            StoryAnimRole::BlindIdle,
+            StoryAnimRole::BlindMove,
+            StoryAnimRole::IntroDig,
+        ] {
+            assert_eq!(
+                story_anim_playback(looping, 1.25),
+                (1.25, Wrap::Loop),
+                "{looping:?} must loop"
+            );
+        }
+
+        // BlindIdle must refuse any dance clip even if one were injected into Idle/BlindIdle.
+        let mut clips = DetMap::new();
+        clips.insert(
+            StoryAnimRole::Idle,
+            BoundClip::new("idle_dance_var1", 30.0, 2, vec![None]),
+        );
+        clips.insert(
+            StoryAnimRole::Talk,
+            BoundClip::new("Talk_Loop", 30.0, 2, vec![None]),
+        );
+        let picked = select_story_clip(&clips, StoryAnimRole::BlindIdle)
+            .expect("BlindIdle must skip dance Idle and fall back to non-dance clip");
+        assert_eq!(picked.name, "Talk_Loop");
+
+        // Refined creature ground_offset above a hanging bind bone must clamp foot clearance >= 0.
+        let id = [0.0, 0.0, 0.0, 1.0];
+        let mesh = SkeletalMesh::new(
+            vec![
+                Bone::new("Root", None, BoneTransform::new(id, [0.0; 3])),
+                Bone::new("HangingFinger", Some(0), BoneTransform::new(id, [0.0, 0.0, -25.0])),
+            ],
+            vec![
+                SkinVertex::new([0.0, 0.0, -34.0], [0.0, 0.0], 0, vec![Influence::new(1, 1.0)]),
+                SkinVertex::new([10.0, 0.0, 0.0], [1.0, 0.0], 1, vec![Influence::new(0, 1.0)]),
+                SkinVertex::new([0.0, 10.0, 150.0], [0.5, 1.0], 2, vec![Influence::new(0, 1.0)]),
+            ],
+            vec![0, 1, 2],
+            vec![SkinSection::new(0, 0, 1)],
+            vec!["SynthCreatureMat".to_string()],
+        );
+        let tmpl = StoryActorTemplate::from_parts(
+            StoryActorArchetype::BossKnuckleDragger,
+            mesh,
+            None,
+            Vec::new(),
+            DetMap::new(),
+            -13.5,
+        )
+        .expect("template with refined ground_offset");
+        assert!(
+            tmpl.foot_clearance_below_lowest_bone_uu >= 0.0,
+            "foot clearance must never go negative when bind bone hangs below refined ground_offset"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires local BL2 install; verifies KD Shot_1 upright skinned pose & Claptrap BlindIdle/IntroDig through StoryActorLayer"]
+    fn real_install_story_actor_layer_kd_shot1_and_claptrap_grounding_invariants() {
+        let root = std::env::var_os("OW_BL2_ROOT")
+            .or_else(|| std::env::var_os("OPENWILLOW_BL2"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2")
+            });
+        let cooked = ow_core::install::cooked_folder(&root)
+            .ok()
+            .flatten()
+            .expect("BL2 CookedPCConsole required");
+
+        let cast = load_story_cast_for_map(
+            &cooked,
+            "Glacial_P",
+            &[
+                StoryActorArchetype::BossKnuckleDragger,
+                StoryActorArchetype::Claptrap,
+            ],
+        );
+        let mut layer = StoryActorLayer::new();
+        layer.ingest_loaded_cast(cast);
+
+        let kd_tmpl = layer
+            .templates
+            .get(&StoryActorArchetype::BossKnuckleDragger)
+            .expect("KD template");
+        let skel = &kd_tmpl.skeleton;
+        let find_b = |name: &str| -> usize {
+            skel.names
+                .iter()
+                .position(|n| n.eq_ignore_ascii_case(name))
+                .unwrap_or_else(|| panic!("missing KD bone {name}"))
+        };
+        let b_hips = find_b("Hips");
+        let b_spine2 = find_b("Spine2");
+        let b_head = find_b("Head");
+        let b_lfoot = find_b("LFoot");
+        let b_rfoot = find_b("RFoot");
+        let bind_pose = skel.bind_pose();
+        let bind_spine_up_local = {
+            let r = bind_pose.model[b_spine2].rows;
+            // Column 2 of R^T is row 2 of R: local vector mapping to mesh +Z in bind pose.
+            [r[2][0], r[2][1], r[2][2]]
+        };
+        let floor_z = 200.0f32;
+        let sun = [0.4, 0.3, 0.85];
+
+        // 1. Evaluate KD boss title-card across normalized progress 0.0..=1.0 (t = 5.70..6.10 s).
+        for &progress in &[0.0f32, 0.043, 0.086, 0.5, 1.0] {
+            let t = crate::overlay::boss_title_pose_time(progress);
+            let mut inst = StoryActorDrawInstance::new(
+                "knuckle_dragger",
+                StoryActorArchetype::BossKnuckleDragger,
+                [0.0, 0.0, floor_z],
+                0.0,
+            );
+            inst.anim_role = StoryAnimRole::TitleCard;
+            inst.anim_time_sec = t;
+            let eval = evaluate_actor_frame_cpu(
+                kd_tmpl,
+                &inst,
+                &mut layer.actor_states,
+                &[],
+                Some(floor_z),
+                Some(0.016),
+                sun,
+                1,
+            )
+            .expect("evaluate KD TitleCard");
+            let clip = select_story_clip(&kd_tmpl.clips, StoryAnimRole::TitleCard).expect("Shot_1");
+            let (ts, wrap) = story_anim_playback(StoryAnimRole::TitleCard, t);
+            assert_eq!(wrap, Wrap::Clamp);
+            let pose = skel.sample(clip, ts, wrap).expect("sample Shot_1");
+            let head_z = pose.model[b_head].translation[2];
+            let spine_z = pose.model[b_spine2].translation[2];
+            let hips_z = pose.model[b_hips].translation[2];
+            let foot_z = pose.model[b_lfoot].translation[2].min(pose.model[b_rfoot].translation[2]);
+            let r = pose.model[b_spine2].rows;
+            let spine_up_z = r[2][0] * bind_spine_up_local[0]
+                + r[2][1] * bind_spine_up_local[1]
+                + r[2][2] * bind_spine_up_local[2];
+            assert!(
+                head_z > spine_z && spine_z > hips_z && hips_z > 50.0,
+                "StoryActorLayer KD TitleCard progress={progress:?} t={t:?} must stay upright: head={head_z:?} spine={spine_z:?} hips={hips_z:?}"
+            );
+            assert!(
+                spine_up_z > 0.4,
+                "StoryActorLayer KD TitleCard progress={progress:?} must have positive torso upZ, got {spine_up_z:?}"
+            );
+            if progress >= 0.086 {
+                assert!(
+                    hips_z > foot_z,
+                    "KD TitleCard hold pose must have Hips > Feet, got hips={hips_z:?} foot={foot_z:?}"
+                );
+                // Verify world-skinned vertices land above ground (no subterranean burial!).
+                let pts = crate::anim::skin::skin(&kd_tmpl.mesh, &skin_matrices(skel, &pose))
+                    .expect("skin KD TitleCard");
+                let mut world_min_z = f32::INFINITY;
+                let mut world_max_z = f32::NEG_INFINITY;
+                for p in &pts {
+                    let wp = eval.world_mat.apply([p[0], p[1], p[2], 1.0]);
+                    world_min_z = world_min_z.min(wp[2]);
+                    world_max_z = world_max_z.max(wp[2]);
+                }
+                assert!(
+                    world_min_z >= floor_z - 25.0 && world_min_z <= floor_z + 40.0,
+                    "KD TitleCard hold skinned min_z must sit near floor_z={floor_z:?}, got {world_min_z:?}..{world_max_z:?}"
+                );
+                assert!(
+                    world_max_z - world_min_z > 250.0,
+                    "KD TitleCard hold silhouette must stand full boss height, got span {:?}",
+                    world_max_z - world_min_z
+                );
+            }
+        }
+
+        // 2. Evaluate KD combat Idle grounding: skinned feet/knuckles flush on floor_z (no +30 uu float!).
+        let mut kd_idle = StoryActorDrawInstance::new(
+            "knuckle_dragger_combat",
+            StoryActorArchetype::BossKnuckleDragger,
+            [0.0, 0.0, floor_z],
+            0.0,
+        );
+        kd_idle.anim_role = StoryAnimRole::Idle;
+        kd_idle.anim_time_sec = 0.5;
+        let idle_eval = evaluate_actor_frame_cpu(
+            kd_tmpl,
+            &kd_idle,
+            &mut layer.actor_states,
+            &[],
+            Some(floor_z),
+            Some(0.016),
+            sun,
+            2,
+        )
+        .expect("evaluate KD Idle");
+        let idle_clip = select_story_clip(&kd_tmpl.clips, StoryAnimRole::Idle).expect("Idle");
+        let idle_pose = skel.sample(idle_clip, 0.5, Wrap::Loop).expect("sample Idle");
+        let idle_pts = crate::anim::skin::skin(&kd_tmpl.mesh, &skin_matrices(skel, &idle_pose))
+            .expect("skin KD Idle");
+        let idle_world_min_z = idle_pts
+            .iter()
+            .map(|p| idle_eval.world_mat.apply([p[0], p[1], p[2], 1.0])[2])
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            (idle_world_min_z - floor_z).abs() <= 10.0,
+            "KD combat Idle lowest vertex must land flush on floor_z={floor_z:?}, got {idle_world_min_z:?}"
+        );
+
+        // 3. Evaluate Claptrap BlindIdle & IntroDig: wheel bone present, upright, calm non-dance clip.
+        let ct_tmpl = layer
+            .templates
+            .get(&StoryActorArchetype::Claptrap)
+            .expect("Claptrap template");
+        assert!(
+            ct_tmpl.claptrap_wheel_bone.is_some(),
+            "Claptrap template must locate Bone_Wheel_Roll"
+        );
+        let blind_clip = select_story_clip(&ct_tmpl.clips, StoryAnimRole::BlindIdle)
+            .expect("Claptrap BlindIdle clip");
+        assert!(
+            !blind_clip.name.to_ascii_lowercase().contains("dance"),
+            "Claptrap BlindIdle must never dance, got {:?}",
+            blind_clip.name
+        );
+        let blind_pose = ct_tmpl
+            .skeleton
+            .sample(blind_clip, 0.5, Wrap::Loop)
+            .expect("sample BlindIdle");
+        let blind_pts = crate::anim::skin::skin(
+            &ct_tmpl.mesh,
+            &skin_matrices(&ct_tmpl.skeleton, &blind_pose),
+        )
+        .expect("skin Claptrap BlindIdle");
+        let mut ct_min_z = f32::INFINITY;
+        let mut ct_max_z = f32::NEG_INFINITY;
+        for p in &blind_pts {
+            ct_min_z = ct_min_z.min(p[2]);
+            ct_max_z = ct_max_z.max(p[2]);
+        }
+        assert!(
+            ct_min_z >= -5.0 && ct_min_z <= 5.0 && ct_max_z >= 145.0,
+            "Claptrap BlindIdle must stand upright grounded on wheel, got Z={ct_min_z:?}..{ct_max_z:?}"
+        );
     }
 }
