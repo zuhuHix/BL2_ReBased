@@ -2075,9 +2075,10 @@ fn has_class(vm: &Vm, path: &str) -> Option<ClassId> {
 //   **UNVERIFIED** in the running game.
 // ---------------------------------------------------------------------------------------------------------------
 
-/// Minimum forward-cone cosine for [`LootContainerRegistry::nearest_closed_in_range`] (~38.7 deg half-angle;
+/// Minimum forward-cone cosine for [`LootContainerRegistry::nearest_closed_in_range`] (~23.1 deg half-angle;
+/// tight enough that looking down at an opened chest does not reach past it to closed wall lockers off-axis;
 /// **UNVERIFIED** host stand-in).
-pub const LOOT_CONTAINER_AIM_CONE_MIN_DOT: f32 = 0.78;
+pub const LOOT_CONTAINER_AIM_CONE_MIN_DOT: f32 = 0.92;
 
 /// Vertical aim center offset (uu) above a container's floor origin when testing player aim rays/cones
 /// (**UNVERIFIED** host stand-in).

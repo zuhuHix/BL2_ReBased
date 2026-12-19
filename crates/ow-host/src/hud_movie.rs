@@ -6483,7 +6483,8 @@ impl Bl2HudDriver {
                         f >= f64::from(start) - 0.5 && f <= f64::from(end) + 0.5
                     })
             });
-            if timed_out || returned_to_none || reached_fly_in {
+            let injured_interrupt = matches!(state.down_phase, DownPhase::Downed | DownPhase::BleedingOut);
+            if timed_out || returned_to_none || reached_fly_in || injured_interrupt {
                 self.goto_and_stop_label(player, Some(clip_path), "none")?;
                 self.set_bool(player, &format!("{clip_path}._visible"), false)?;
                 self.restore_hud_modules_after_bootup(player, state)?;
