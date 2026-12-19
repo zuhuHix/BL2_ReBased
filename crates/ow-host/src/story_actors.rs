@@ -314,6 +314,9 @@ pub struct StoryActorDrawInstance {
     pub visible: bool,
     /// Optional emissive hit-flash / Phaselock tint `[r, g, b]` in linear RGB (`[0.0, 0.0, 0.0]` default).
     pub emissive_tint: [f32; 3],
+    /// When `true`, `feet_pos_uu` is an authoritative UE3 Matinee `SkeletalMeshActor.Location`
+    /// placed verbatim without subtracting `ground_offset_z_uu` (lane W6B-INT-WIRE-ALL; **UNVERIFIED**).
+    pub matinee_driven: bool,
 }
 
 impl StoryActorDrawInstance {
@@ -334,6 +337,17 @@ impl StoryActorDrawInstance {
             anim_time_sec: 0.0,
             visible: true,
             emissive_tint: [0.0, 0.0, 0.0],
+            matinee_driven: false,
+        }
+    }
+
+    /// Returns `0.0` when `self.matinee_driven` is true so Matinee skeletal origins land verbatim
+    /// at `SkeletalMeshActor.Location`, otherwise `template_ground_offset_z_uu`.
+    pub fn effective_ground_offset_z_uu(&self, template_ground_offset_z_uu: f32) -> f32 {
+        if self.matinee_driven {
+            0.0
+        } else {
+            template_ground_offset_z_uu
         }
     }
 }
@@ -1720,11 +1734,15 @@ impl StoryActorLayer {
                 1.0
             };
             let effective_scale = template.default_scale * scale_mul;
+            // Matinee-driven actors carry exact UE3 `SkeletalMeshActor.Location` origins and must
+            // land verbatim without subtracting `ground_offset_z_uu` (lane W6B-INT-WIRE-ALL).
+            let ground_offset_z_uu =
+                inst.effective_ground_offset_z_uu(template.ground_offset_z_uu);
             let Some(world_mat) = story_actor_world_matrix(
                 inst.feet_pos_uu,
                 inst.yaw_rad,
                 effective_scale,
-                template.ground_offset_z_uu,
+                ground_offset_z_uu,
             ) else {
                 continue;
             };
@@ -1764,7 +1782,11 @@ impl StoryActorLayer {
             if slot.skin(queue, encoder, palette, &world_mat).is_err() {
                 continue;
             }
-            slot.set_foot_grounding(Some(inst.feet_pos_uu[2]));
+            slot.set_foot_grounding(if inst.matinee_driven {
+                None
+            } else {
+                Some(inst.feet_pos_uu[2])
+            });
             let inst_lighting = apply_emissive_tint_to_lighting(lighting, inst.emissive_tint);
             slot.set_story_actor_view(queue, vp, &inst_lighting);
 
@@ -1797,12 +1819,14 @@ impl StoryActorLayer {
                     });
                 }
             }
-            self.active_ground_shadows.push(template.shadow_bounds.project(
-                inst.feet_pos_uu,
-                inst.yaw_rad,
-                effective_scale,
-                lighting.sun_direction,
-            ));
+            if !inst.matinee_driven {
+                self.active_ground_shadows.push(template.shadow_bounds.project(
+                    inst.feet_pos_uu,
+                    inst.yaw_rad,
+                    effective_scale,
+                    lighting.sun_direction,
+                ));
+            }
 
             *used_slots.entry(inst.archetype).or_insert(0) = slot_idx + 1;
             self.active_draws.push((inst.archetype, slot_idx));
@@ -3539,6 +3563,7 @@ mod tests {
             anim_time_sec: 0.0,
             visible: true,
             emissive_tint: [0.0, 0.0, 0.0],
+            matinee_driven: false,
         }];
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("claptrap_gpu_verify_enc"),

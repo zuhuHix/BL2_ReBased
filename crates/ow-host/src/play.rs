@@ -85,9 +85,9 @@ use crate::down::{
 };
 use crate::draw::DrawPlan;
 use crate::early_campaign::{
-    CookedChapter1Anchors, CookedChapter2Anchors, CookedChapter3Anchors, CookedSanctuaryAnchors,
-    EarlyCampaignActorPose, EarlyCampaignController, EarlyCampaignTravelTarget, StoryAttackKind,
-    StoryHostileAttack,
+    CookedChapter1Anchors, CookedChapter2Anchors, CookedChapter3Anchors, CookedEyeRipMatinee,
+    CookedSanctuaryAnchors, EarlyCampaignActorPose, EarlyCampaignController,
+    EarlyCampaignTravelTarget, StoryAttackKind, StoryHostileAttack,
 };
 use crate::fast_travel_movie::{
     FastTravelAction, FastTravelClickTarget, FastTravelLocationEntry, FastTravelMenuState,
@@ -821,6 +821,10 @@ pub struct PlayWorld {
     script_ads_override: Option<bool>,
     /// Map-extracted interactive loot containers registry (`E` to open + 3D pop-out drops; lane WD-INT / WD2; **UNVERIFIED**).
     loot_containers: LootContainerRegistry,
+    /// Lightweight CPU-only cooked skeletal socket pose table (`SkeletalMeshSocket` + `Open`
+    /// `AnimSequence` clips) for tracking perched loot pickups as containers unfold `0.0 -> 1.0`
+    /// (lane W6B-INT-WIRE-ALL; **UNVERIFIED**).
+    container_socket_poses: crate::loot_meshes::ContainerSocketPoseTable,
     /// Deterministic counter mixed into container drop RNG seeds (lane WD-INT / WD2; **UNVERIFIED**).
     loot_container_open_seq: u64,
     /// Reticle hitmarker confirmation timer `(state, remaining_s)` decaying over `0.20 s` (lane WD-INT / WD3; **UNVERIFIED**).
@@ -884,6 +888,10 @@ pub struct PlayWorld {
     /// Dynamically discovered Chapter 1 (`Glacial_P`) landmark anchors read from the loaded
     /// `Scene`'s packages at runtime (lane REAL-PARITY-UNARMED-ANCHORS; **UNVERIFIED**).
     cooked_ch1_anchors: Option<CookedChapter1Anchors>,
+    /// Dynamically discovered Chapter 1 (`Glacial_P` / `Glacial_Dynamic.upk`) Eye-Rip Matinee
+    /// (`InterpData_11`) driving director cameras and paired skeletal choreography
+    /// (lane W6B-INT-WIRE-ALL; **UNVERIFIED**).
+    cooked_eye_rip_matinee: Option<CookedEyeRipMatinee>,
     /// Dynamically discovered Chapter 2 (`SouthernShelf_P`) landmark anchors read from the loaded
     /// `Scene`'s packages at runtime (lane PERF-4; **UNVERIFIED**).
     cooked_ch2_anchors: Option<CookedChapter2Anchors>,
@@ -922,6 +930,9 @@ pub struct PlayWorld {
     /// Most recent visible `early_campaign` actor poses (used for weapon/melee ray hits and
     /// `p1.ring` / `p1.bossModule` HUD targeting; lane STORY-C3; **UNVERIFIED**).
     last_early_campaign_actors: Vec<EarlyCampaignActorPose>,
+    /// Most recent cooked Matinee director camera cut emitted by `EarlyCampaignController`
+    /// (forwarded into `Snapshot::matinee_director_camera`; lane W6B-INT-WIRE-ALL; **UNVERIFIED**).
+    last_early_campaign_director_camera: Option<crate::world::matinee::DirectorCameraState>,
     /// Per-actor emissive hit-flash timers (s) after damaging an `early_campaign` actor
     /// (lane STORY-C3; **UNVERIFIED**).
     early_campaign_hit_flash_timers: DetMap<String, f32>,
@@ -1433,6 +1444,7 @@ impl PlayWorld {
             last_ads_weapon_key: None,
             script_ads_override: None,
             loot_containers: LootContainerRegistry::new(),
+            container_socket_poses: crate::loot_meshes::ContainerSocketPoseTable::new(),
             loot_container_open_seq: 0,
             hitmarker: None,
             directional_damage_arcs: Vec::new(),
@@ -1459,6 +1471,7 @@ impl PlayWorld {
             early_campaign: None,
             story_portals: None,
             cooked_ch1_anchors: None,
+            cooked_eye_rip_matinee: None,
             cooked_ch2_anchors: None,
             cooked_ch3_anchors: None,
             cooked_sanctuary_anchors: None,
@@ -1472,6 +1485,7 @@ impl PlayWorld {
             pre_rolled_starter_pistol: None,
             saved_campaign_state: None,
             last_early_campaign_actors: Vec::new(),
+            last_early_campaign_director_camera: None,
             early_campaign_hit_flash_timers: DetMap::new(),
             last_damaged_early_actor_id: None,
             last_damaged_early_actor_linger_sec: 0.0,
@@ -1542,6 +1556,16 @@ impl PlayWorld {
             den[2] = self.snap_perched_den_to_floor(*den);
         }
         self.cooked_ch1_anchors = Some(sanitized);
+        if self.early_campaign.is_some() {
+            self.rebuild_early_campaign_for_current_map();
+        }
+        self
+    }
+
+    /// Attaches the dynamically discovered Chapter 1 (`Glacial_P`) cooked Eye-Rip Matinee
+    /// (`InterpData_11`) to [`EarlyCampaignController`] (lane W6B-INT-WIRE-ALL; **UNVERIFIED**).
+    pub fn with_cooked_eye_rip_matinee(mut self, matinee: CookedEyeRipMatinee) -> Self {
+        self.cooked_eye_rip_matinee = Some(matinee);
         if self.early_campaign.is_some() {
             self.rebuild_early_campaign_for_current_map();
         }
@@ -1901,6 +1925,7 @@ impl PlayWorld {
         if !is_early_campaign_story_map(&self.map_label) || is_front_end_menu_map(&self.map_label) {
             self.early_campaign = None;
             self.last_early_campaign_actors.clear();
+            self.last_early_campaign_director_camera = None;
             return;
         }
         self.strip_story_owned_glacial_world_encounters();
@@ -1932,6 +1957,9 @@ impl PlayWorld {
         if let Some(anchors) = self.cooked_ch1_anchors {
             controller = controller.with_cooked_chapter1_anchors(anchors);
         }
+        if let Some(matinee) = self.cooked_eye_rip_matinee.clone() {
+            controller = controller.with_cooked_eye_rip_matinee(matinee);
+        }
         if let Some(anchors) = self.cooked_ch2_anchors {
             controller = controller.with_cooked_chapter2_anchors(anchors);
         }
@@ -1953,6 +1981,7 @@ impl PlayWorld {
         self.saved_campaign_state = Some(controller.save_state().clone());
         self.early_campaign = Some(controller);
         self.last_early_campaign_actors.clear();
+        self.last_early_campaign_director_camera = None;
         if already_got_first_gun && self.is_unarmed() {
             let mut ignored_action = None;
             self.ensure_starter_pistol_equipped(&mut ignored_action);
@@ -2104,6 +2133,7 @@ impl PlayWorld {
         accum.story_dialog_requests.extend(frame_out.dialog_requests);
         accum.story_world_sfx_events.extend(frame_out.world_sfx_events);
         self.last_early_campaign_actors = frame_out.actors;
+        self.last_early_campaign_director_camera = frame_out.director_camera;
         accum.stepped = true;
     }
 
@@ -2900,6 +2930,7 @@ impl PlayWorld {
                 best_aim = Some((actor, dot, dist));
             }
             if actor.is_boss
+                && !actor.suppress_boss_bar
                 && dist <= 2800.0
                 && best_boss.as_ref().is_none_or(|(_, bdist)| dist < *bdist)
             {
@@ -2950,7 +2981,14 @@ impl PlayWorld {
             let id = self.last_damaged_early_boss_id.as_deref()?;
             self.last_early_campaign_actors
                 .iter()
-                .find(|a| a.id == id && a.hostile && a.is_boss && a.alive && a.max_health > 0.0)
+                .find(|a| {
+                    a.id == id
+                        && a.hostile
+                        && a.is_boss
+                        && !a.suppress_boss_bar
+                        && a.alive
+                        && a.max_health > 0.0
+                })
         });
         let boss_hud = boss_actor.map(|b| {
             let hp_frac = (b.health / b.max_health).clamp(0.0, 1.0);
@@ -3290,6 +3328,22 @@ impl PlayWorld {
     /// Read-only view of the WD2 interactive loot container registry (lane WD-INT / WD2).
     pub fn loot_containers(&self) -> &LootContainerRegistry {
         &self.loot_containers
+    }
+
+    /// Attaches a lightweight CPU-only cooked [`crate::loot_meshes::ContainerSocketPoseTable`] for
+    /// tracking perched loot pickups across unfolding container trays (lane W6B-INT-WIRE-ALL;
+    /// **UNVERIFIED**).
+    pub fn with_container_socket_poses(
+        mut self,
+        poses: crate::loot_meshes::ContainerSocketPoseTable,
+    ) -> PlayWorld {
+        self.container_socket_poses = poses;
+        self
+    }
+
+    /// Read-only view of the CPU-only cooked container socket pose table (lane W6B-INT-WIRE-ALL).
+    pub fn container_socket_poses(&self) -> &crate::loot_meshes::ContainerSocketPoseTable {
+        &self.container_socket_poses
     }
 
     /// Current player grenade count (lane WD-INT / WD1; **UNVERIFIED**).
@@ -4365,13 +4419,20 @@ impl PlayWorld {
     }
 
     /// Spawns real 3D [`LootPickup`] items from WD2 [`ContainerLootDropSpec`] entries: stationary
-    /// perched interior-shelf items when `drop_spec.is_perched()` is `true` (all lockers, cabinets,
-    /// safes, boxes, crates, dumpsters, toilets, weapon chests) and parabolic arc-ejected items when
-    /// `!drop_spec.is_perched()` (`BullymongPile`; lanes WD-INT / W5-INT / W5-5; **UNVERIFIED**).
+    /// socket-bound perched items when `drop_spec.is_perched()` is `true` (all lockers, cabinets,
+    /// safes, boxes, crates, dumpsters, toilets, weapon chests) tracking live unfolding tray poses
+    /// via [`Self::container_socket_poses`], and parabolic arc-ejected items when
+    /// `!drop_spec.is_perched()` (`BullymongPile`; lanes WD-INT / W5-INT / W5-5 / W6B-INT-WIRE-ALL;
+    /// **UNVERIFIED**).
+    #[allow(clippy::too_many_arguments)]
     fn spawn_container_loot_drops(
         &mut self,
-        drops: &[crate::interact::ContainerLootDropSpec],
+        container_id: u32,
+        mesh_hint: crate::interact::LootContainerMeshHint,
+        container_pos: [f32; 3],
         container_yaw_rad: f32,
+        initial_open_fraction: f32,
+        drops: &[crate::interact::ContainerLootDropSpec],
     ) {
         let level = self.player_level.max(1);
         let container_yaw_deg = if container_yaw_rad.is_finite() {
@@ -4382,11 +4443,57 @@ impl PlayWorld {
         for (idx, drop_spec) in drops.iter().enumerate() {
             let origin = drop_spec.origin;
             let perched = drop_spec.is_perched();
+            let attachment_socket = drop_spec.attachment_socket;
+            let (spawn_pos, spawn_yaw_deg, spawn_pitch_deg) = if perched
+                && let Some(sock) = attachment_socket
+                && let Some((sock_pos, sock_yaw, sock_pitch)) = self
+                    .container_socket_poses
+                    .evaluate_socket_world_pose(
+                        mesh_hint,
+                        container_pos,
+                        container_yaw_rad,
+                        sock,
+                        initial_open_fraction,
+                    )
+                && sock_pos.iter().all(|c| c.is_finite())
+                && sock_yaw.is_finite()
+                && sock_pitch.is_finite()
+            {
+                (sock_pos, sock_yaw, sock_pitch)
+            } else {
+                (origin, container_yaw_deg, 0.0)
+            };
             let rest_pos = [
                 origin[0] + drop_spec.velocity[0] * 0.38,
                 origin[1] + drop_spec.velocity[1] * 0.38,
                 (origin[2] - 28.0).max((self.mover.location[2] - self.mover.params.shape.half_height()) as f32),
             ];
+            let spawn_perched_item =
+                |loot: &mut LootWorldState,
+                 kind: LootPickupKind,
+                 flavor: Option<crate::loot::StaticPickupFlavor>| {
+                    if let Some(sock) = attachment_socket {
+                        loot.spawn_perched_container_pickup(
+                            spawn_pos,
+                            spawn_yaw_deg,
+                            spawn_pitch_deg,
+                            kind,
+                            flavor,
+                            container_id,
+                            sock,
+                            initial_open_fraction,
+                        );
+                    } else {
+                        loot.spawn_perched_pickup(
+                            spawn_pos,
+                            spawn_yaw_deg,
+                            spawn_pitch_deg,
+                            kind,
+                            flavor,
+                            None,
+                        );
+                    }
+                };
             match drop_spec.item_kind {
                 ContainerDropItemKind::AmmoBox => {
                     let fam = match (self.loot_container_open_seq as usize + idx) % 4 {
@@ -4404,13 +4511,10 @@ impl PlayWorld {
                     };
                     let kind = LootPickupKind::Ammo { family: fam, amount };
                     if perched {
-                        self.loot.spawn_perched_pickup(
-                            origin,
-                            container_yaw_deg,
-                            0.0,
+                        spawn_perched_item(
+                            &mut self.loot,
                             kind,
                             Some(crate::loot::StaticPickupFlavor::AmmoBox(fam)),
-                            None,
                         );
                     } else {
                         self.loot.spawn_pickup_with_arc(origin, rest_pos, kind, None);
@@ -4418,16 +4522,13 @@ impl PlayWorld {
                 }
                 ContainerDropItemKind::GrenadePickup => {
                     if perched {
-                        self.loot.spawn_perched_pickup(
-                            origin,
-                            container_yaw_deg,
-                            0.0,
+                        spawn_perched_item(
+                            &mut self.loot,
                             LootPickupKind::Ammo {
                                 family: WeaponFamily::Launcher,
                                 amount: 1,
                             },
                             Some(crate::loot::StaticPickupFlavor::GrenadePickup),
-                            None,
                         );
                     } else {
                         self.loot.spawn_grenade_pickup(origin, rest_pos, 1, None);
@@ -4436,13 +4537,10 @@ impl PlayWorld {
                 ContainerDropItemKind::HealthVial => {
                     let kind = LootPickupKind::Health { amount: 35.0 };
                     if perched {
-                        self.loot.spawn_perched_pickup(
-                            origin,
-                            container_yaw_deg,
-                            0.0,
+                        spawn_perched_item(
+                            &mut self.loot,
                             kind,
                             Some(crate::loot::StaticPickupFlavor::HealthVial),
-                            None,
                         );
                     } else {
                         self.loot.spawn_pickup_with_arc(origin, rest_pos, kind, None);
@@ -4451,13 +4549,10 @@ impl PlayWorld {
                 ContainerDropItemKind::MoneyStack(amount) => {
                     let kind = LootPickupKind::Cash { amount: amount.max(1) };
                     if perched {
-                        self.loot.spawn_perched_pickup(
-                            origin,
-                            container_yaw_deg,
-                            0.0,
+                        spawn_perched_item(
+                            &mut self.loot,
                             kind,
                             Some(crate::loot::StaticPickupFlavor::CashStack),
-                            None,
                         );
                     } else {
                         self.loot.spawn_pickup_with_arc(origin, rest_pos, kind, None);
@@ -4470,13 +4565,10 @@ impl PlayWorld {
                         } else {
                             crate::loot::StaticPickupFlavor::EridiumBar
                         };
-                        self.loot.spawn_perched_pickup(
-                            origin,
-                            container_yaw_deg,
-                            0.0,
+                        spawn_perched_item(
+                            &mut self.loot,
                             LootPickupKind::Cash { amount: amount.max(1) },
                             Some(flavor),
-                            None,
                         );
                     } else {
                         self.loot
@@ -4510,14 +4602,7 @@ impl PlayWorld {
                     };
                     let kind = LootPickupKind::Weapon { slot: Box::new(slot) };
                     if perched {
-                        self.loot.spawn_perched_pickup(
-                            origin,
-                            container_yaw_deg,
-                            0.0,
-                            kind,
-                            None,
-                            None,
-                        );
+                        spawn_perched_item(&mut self.loot, kind, None);
                     } else {
                         self.loot.spawn_pickup_with_arc(origin, rest_pos, kind, None);
                     }
@@ -4541,14 +4626,7 @@ impl PlayWorld {
                     );
                     let kind = LootPickupKind::Gear { item: Box::new(item) };
                     if perched {
-                        self.loot.spawn_perched_pickup(
-                            origin,
-                            container_yaw_deg,
-                            0.0,
-                            kind,
-                            None,
-                            None,
-                        );
+                        spawn_perched_item(&mut self.loot, kind, None);
                     } else {
                         self.loot.spawn_pickup_with_arc(origin, rest_pos, kind, None);
                     }
@@ -4572,14 +4650,7 @@ impl PlayWorld {
                     );
                     let kind = LootPickupKind::Gear { item: Box::new(item) };
                     if perched {
-                        self.loot.spawn_perched_pickup(
-                            origin,
-                            container_yaw_deg,
-                            0.0,
-                            kind,
-                            None,
-                            None,
-                        );
+                        spawn_perched_item(&mut self.loot, kind, None);
                     } else {
                         self.loot.spawn_pickup_with_arc(origin, rest_pos, kind, None);
                     }
@@ -4588,8 +4659,31 @@ impl PlayWorld {
         }
     }
 
-    /// Opens a closed WD2 container by `id`, emitting `ChestOpen` audio, 3D pop-out drops, and a status toast
-    /// (lane WD-INT / WD2; **UNVERIFIED** host stand-in).
+    /// Synchronizes all container-socket-bound perched pickups with their live cooked skeletal
+    /// socket poses at world timestamp `now_s` as containers unfold `0.0 -> 1.0`
+    /// (lane W6B-INT-WIRE-ALL; **UNVERIFIED**).
+    fn sync_perched_container_pickups_at(&mut self, now_s: f64) {
+        if self.loot_containers.is_empty() || self.loot.pickups().is_empty() {
+            return;
+        }
+        let containers = &self.loot_containers;
+        let socket_poses = &self.container_socket_poses;
+        let _ = self.loot.sync_perched_container_pickups(|cid, sock| {
+            let container = containers.get(cid)?;
+            let open_frac = containers.linear_open_fraction_at(cid, now_s);
+            let (pos, yaw_deg, pitch_deg) = socket_poses.evaluate_socket_world_pose(
+                container.mesh_hint,
+                container.pos,
+                container.yaw_rad,
+                sock,
+                open_frac,
+            )?;
+            Some((open_frac, pos, yaw_deg, pitch_deg))
+        });
+    }
+
+    /// Opens a closed WD2 container by `id`, emitting `ChestOpen` audio, 3D socket-perched or
+    /// ejected drops, and a status toast (lanes WD-INT / WD2 / W6B-INT-WIRE-ALL; **UNVERIFIED**).
     fn open_loot_container_by_id(
         &mut self,
         id: u32,
@@ -4603,13 +4697,23 @@ impl PlayWorld {
         let seed = crate::loot::DEFAULT_LOOT_SEED
             ^ self.loot_container_open_seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
         let level = self.player_level.clamp(1, 80) as u8;
-        let Some(drops) = self
-            .loot_containers
-            .open_container_at(id, level, seed, f64::from(self.sim_time_sec))
-        else {
+        let now_s = f64::from(self.sim_time_sec);
+        let socket_poses = &self.container_socket_poses;
+        let Some(drops) = self.loot_containers.open_container_at_with_socket_pose(
+            id,
+            level,
+            seed,
+            now_s,
+            |hint, c_pos, c_yaw, sock| {
+                socket_poses
+                    .evaluate_socket_world_pose(hint, c_pos, c_yaw, sock, 0.0)
+                    .map(|(p, _, _)| p)
+            },
+        ) else {
             return false;
         };
-        self.spawn_container_loot_drops(&drops, yaw_rad);
+        let initial_open_frac = self.loot_containers.linear_open_fraction_at(id, now_s);
+        self.spawn_container_loot_drops(id, mesh_hint, pos, yaw_rad, initial_open_frac, &drops);
         frame_world_audio_cues.push(WorldAudioCue::ChestOpen);
         self.push_audio_cue(PlayAudioCue::ChestOpen);
         if pos.iter().all(|c| c.is_finite()) {
@@ -9248,7 +9352,9 @@ impl Simulation for PlayWorld {
             self.step_melee(DEFAULT_STEP_SECONDS);
             if !self.loot_containers.is_empty() {
                 self.loot_containers.step(DEFAULT_STEP_SECONDS);
-                let _ = self.loot_containers.step_at(f64::from(self.sim_time_sec));
+                let now_s = f64::from(self.sim_time_sec);
+                let _ = self.loot_containers.step_at(now_s);
+                self.sync_perched_container_pickups_at(now_s);
             }
 
             let effective_fire_held = held && !unarmed_start_of_step;
@@ -10509,17 +10615,25 @@ impl Simulation for PlayWorld {
                 let mut grounded_sync: Vec<(usize, String, f32)> =
                     Vec::with_capacity(self.last_early_campaign_actors.len());
                 for (idx, pose) in self.last_early_campaign_actors.iter().enumerate() {
-                    let snapped_z = self.snap_story_actor_feet_z_with_recovery(pose.feet_pos_uu);
-                    grounded_sync.push((idx, pose.id.clone(), snapped_z));
+                    let world_pos = if pose.matinee_driven {
+                        // Authoritative UE3 Matinee world coordinates bypass ground snapping and
+                        // grounded-Z feedback so roof-leap trajectories & paired actors land verbatim.
+                        pose.feet_pos_uu
+                    } else {
+                        let snapped_z = self.snap_story_actor_feet_z_with_recovery(pose.feet_pos_uu);
+                        grounded_sync.push((idx, pose.id.clone(), snapped_z));
+                        [pose.feet_pos_uu[0], pose.feet_pos_uu[1], snapped_z]
+                    };
                     let mut inst = StoryActorDrawInstance::new(
                         pose.id.clone(),
                         pose.archetype,
-                        [pose.feet_pos_uu[0], pose.feet_pos_uu[1], snapped_z],
+                        world_pos,
                         pose.yaw_rad,
                     );
                     inst.anim_role = pose.anim_role;
                     inst.anim_time_sec = pose.anim_time_sec;
                     inst.visible = true;
+                    inst.matinee_driven = pose.matinee_driven;
                     if self
                         .early_campaign_hit_flash_timers
                         .get(&pose.id)
@@ -10540,6 +10654,7 @@ impl Simulation for PlayWorld {
             }
         } else if is_front_end_menu_map(&self.map_label) {
             self.boss_intro_freeze_active = false;
+            self.last_early_campaign_director_camera = None;
         }
         let world_discovery = ec_accum.world_discovery;
         let echo_caller = ec_accum.echo_caller;
@@ -11387,6 +11502,7 @@ impl Simulation for PlayWorld {
             active_reload_duration_secs,
             active_ads_blend,
             active_walk_blend,
+            matinee_director_camera: self.last_early_campaign_director_camera.clone(),
         })
     }
 }
@@ -14133,10 +14249,19 @@ mod ui_parity_a_enemy_gating_tests {
         );
         assert!(
             sim.last_early_campaign_actors.iter().any(|a| {
-                a.id == "knuckle_dragger"
+                a.id == "eye_rip_knuckle_dragger_prop"
+                    && a.archetype == ow_assets::story_cast::StoryActorArchetype::BossKnuckleDragger
                     && a.anim_role == ow_assets::story_cast::StoryAnimRole::EyeRip
+                    && a.suppress_boss_bar
+                    && a.matinee_driven
             }),
-            "Knuckle Dragger must be staged as EyeRip cutscene actor"
+            "Knuckle Dragger must be staged as non-combat EyeRip cutscene prop"
+        );
+        assert!(
+            !sim.last_early_campaign_actors
+                .iter()
+                .any(|a| a.id == "knuckle_dragger"),
+            "live combat boss knuckle_dragger must remain hidden during EyeRipAmbush"
         );
         assert!(
             snap.hud
@@ -14164,6 +14289,554 @@ mod ui_parity_a_enemy_gating_tests {
         assert!(
             !kd_in_pawn_targets,
             "Knuckle Dragger must be excluded from pawn_targets during EyeRipAmbush cutscene"
+        );
+    }
+
+    #[test]
+    fn w6b_eye_rip_matinee_propagates_director_camera_bypasses_floor_snap_and_suppresses_boss_bar() {
+        use crate::early_campaign::{
+            CookedChapter1Anchors, CookedEyeRipMatinee, CookedMatineeActorGroup,
+            CookedMatineeCameraGroup,
+        };
+        use crate::world::matinee::track::{
+            AnimControlKey, AnimControlTrack, ColorScaleTrack, Curve, DirectorCut, DirectorTrack,
+            EventKey, EventTrack, FadeTrack, FloatCurve, FloatKey, Key, Mode, MoveFrame, MoveTrack,
+            RotMode, SlomoTrack, VisibilityAction, VisibilityCondition, VisibilityKey,
+            VisibilityTrack,
+        };
+
+        let vec_key = |time: f32, value: [f32; 3]| Key {
+            time,
+            value,
+            arrive: [0.0; 3],
+            leave: [0.0; 3],
+            mode: Mode::Linear,
+        };
+        let flt_key = |time: f32, value: f32| FloatKey {
+            time,
+            value,
+            arrive: 0.0,
+            leave: 0.0,
+            mode: Mode::Linear,
+        };
+        // Synthetic elevated Matinee stage (Z = 320 uu above open_floor_world()'s Z = 0 floor)
+        // so any unintended floor-snap immediately flattens Z to 0.0 and gets caught.
+        let stage_pos = [560.0_f32, 0.0, 320.0];
+        let leap_pos = [420.0_f32, 30.0, 1280.0];
+        let cam1_pos = [100.0_f32, 200.0, 900.0];
+        let cam2_pos = [300.0_f32, 400.0, 500.0];
+        let matinee = CookedEyeRipMatinee {
+            interp_length_sec: 12.0,
+            director_group_name: "SynthDir".to_string(),
+            director: DirectorTrack {
+                cuts: vec![
+                    DirectorCut {
+                        time: 0.0,
+                        transition_time: 0.0,
+                        target_cam_group: "Camera".to_string(),
+                    },
+                    DirectorCut {
+                        time: 3.5,
+                        transition_time: 0.0,
+                        target_cam_group: "Camera2".to_string(),
+                    },
+                ],
+                simulate_camera_cuts_on_clients: false,
+            },
+            events: EventTrack {
+                keys: vec![EventKey {
+                    time: 8.2,
+                    event_name: "ToggleEyeOff".to_string(),
+                }],
+                fire_forwards: true,
+                fire_backwards: true,
+                fire_jumping_forwards: false,
+            },
+            slomo: SlomoTrack {
+                curve: FloatCurve {
+                    keys: vec![flt_key(0.0, 1.0), flt_key(12.0, 1.0)],
+                    broken: false,
+                },
+            },
+            fade: FadeTrack {
+                curve: FloatCurve {
+                    keys: vec![flt_key(0.0, 0.8), flt_key(0.5, 0.0)],
+                    broken: false,
+                },
+                persist_fade: false,
+            },
+            color_scale: ColorScaleTrack {
+                curve: Curve::default(),
+            },
+            cameras: vec![
+                CookedMatineeCameraGroup {
+                    group_name: "Camera".to_string(),
+                    move_track: MoveTrack {
+                        position: Curve {
+                            keys: vec![vec_key(0.0, cam1_pos)],
+                            broken: false,
+                        },
+                        euler: Curve {
+                            keys: vec![vec_key(0.0, [0.0, -70.0, -120.0])],
+                            broken: false,
+                        },
+                        frame: MoveFrame::World,
+                        rot_mode: RotMode::Keyframed,
+                        disable_movement: false,
+                        use_quat_interpolation: false,
+                    },
+                    fov_curve: FloatCurve {
+                        keys: vec![flt_key(0.0, 70.0)],
+                        broken: false,
+                    },
+                },
+                CookedMatineeCameraGroup {
+                    group_name: "Camera2".to_string(),
+                    move_track: MoveTrack {
+                        position: Curve {
+                            keys: vec![vec_key(3.5, cam2_pos)],
+                            broken: false,
+                        },
+                        euler: Curve {
+                            keys: vec![vec_key(3.5, [0.0, 15.0, -45.0])],
+                            broken: false,
+                        },
+                        frame: MoveFrame::World,
+                        rot_mode: RotMode::Keyframed,
+                        disable_movement: false,
+                        use_quat_interpolation: false,
+                    },
+                    fov_curve: FloatCurve {
+                        keys: vec![flt_key(3.5, 50.0)],
+                        broken: false,
+                    },
+                },
+            ],
+            claptrap: CookedMatineeActorGroup {
+                group_name: "ClapTrap".to_string(),
+                move_track: MoveTrack {
+                    position: Curve {
+                        keys: vec![vec_key(0.0, stage_pos)],
+                        broken: false,
+                    },
+                    euler: Curve {
+                        keys: vec![vec_key(0.0, [0.0, 0.0, 30.0])],
+                        broken: false,
+                    },
+                    frame: MoveFrame::World,
+                    rot_mode: RotMode::Keyframed,
+                    disable_movement: false,
+                    use_quat_interpolation: false,
+                },
+                anim_track: Some(AnimControlTrack {
+                    keys: vec![AnimControlKey {
+                        start_time: 0.5,
+                        seq_name: "Titlecard_Knuckledragger_Claptrap".to_string(),
+                        start_offset: 0.0,
+                        end_offset: 0.0,
+                        play_rate: 1.0,
+                        looping: false,
+                        reverse: false,
+                    }],
+                    slot_name: String::new(),
+                    enable_root_motion: false,
+                }),
+                visibility_track: Some(VisibilityTrack {
+                    keys: vec![
+                        VisibilityKey {
+                            time: 0.0,
+                            action: VisibilityAction::Show,
+                            active_condition: VisibilityCondition::Always,
+                        },
+                        VisibilityKey {
+                            time: 10.5,
+                            action: VisibilityAction::Hide,
+                            active_condition: VisibilityCondition::Always,
+                        },
+                    ],
+                    fire_forwards: true,
+                    fire_backwards: true,
+                    fire_jumping_forwards: false,
+                }),
+                ak_events: Vec::new(),
+            },
+            bullymong: CookedMatineeActorGroup {
+                group_name: "Bullymong".to_string(),
+                move_track: MoveTrack {
+                    position: Curve {
+                        keys: vec![
+                            vec_key(0.0, stage_pos),
+                            vec_key(10.5, stage_pos),
+                            vec_key(11.1, leap_pos),
+                        ],
+                        broken: false,
+                    },
+                    euler: Curve {
+                        keys: vec![
+                            vec_key(0.0, [0.0, 0.0, 30.0]),
+                            vec_key(10.5, [0.0, 0.0, 30.0]),
+                            vec_key(11.1, [0.0, 0.0, 30.0]),
+                        ],
+                        broken: false,
+                    },
+                    frame: MoveFrame::World,
+                    rot_mode: RotMode::Keyframed,
+                    disable_movement: false,
+                    use_quat_interpolation: true,
+                },
+                anim_track: Some(AnimControlTrack {
+                    keys: vec![AnimControlKey {
+                        start_time: 0.5,
+                        seq_name: "Titlecard_Knuckledragger".to_string(),
+                        start_offset: 0.0,
+                        end_offset: 0.0,
+                        play_rate: 1.0,
+                        looping: false,
+                        reverse: false,
+                    }],
+                    slot_name: String::new(),
+                    enable_root_motion: false,
+                }),
+                visibility_track: Some(VisibilityTrack {
+                    keys: vec![
+                        VisibilityKey {
+                            time: 0.0,
+                            action: VisibilityAction::Show,
+                            active_condition: VisibilityCondition::Always,
+                        },
+                        VisibilityKey {
+                            time: 11.5,
+                            action: VisibilityAction::Hide,
+                            active_condition: VisibilityCondition::Always,
+                        },
+                    ],
+                    fire_forwards: true,
+                    fire_backwards: true,
+                    fire_jumping_forwards: false,
+                }),
+                ak_events: Vec::new(),
+            },
+        };
+
+        let anchors = CookedChapter1Anchors {
+            pistol_cabinet: Some([1200.0, 0.0, 0.0]),
+            knuckle_dragger: Some([3500.0, 0.0, 0.0]),
+            ..CookedChapter1Anchors::default()
+        };
+        let stats = Rc::new(RefCell::new(PlayStats::default()));
+        let mut sim = PlayWorld::new(
+            open_floor_world(),
+            Mover::spawn(MovementParams::maya(), [0.0, 0.0, 44.0], Rotator::new(0, 0, 0)),
+            None,
+            stats,
+        )
+        .with_map_name("Glacial_P")
+        .with_cooked_chapter1_anchors(anchors)
+        .with_cooked_eye_rip_matinee(matinee);
+        sim.rebuild_early_campaign_for_current_map();
+        sim.early_campaign
+            .as_mut()
+            .expect("early_campaign")
+            .skip_opening_cinematic();
+
+        let dt = Duration::from_secs_f64(f64::from(DEFAULT_STEP_SECONDS));
+        let mut first_cutscene_snap = None;
+        for _ in 0..800 {
+            if let Some(ct_pos) = sim
+                .early_campaign
+                .as_ref()
+                .and_then(|c| c.actor_position("claptrap"))
+            {
+                sim.mover.location = [
+                    f64::from(ct_pos[0]) - 80.0,
+                    f64::from(ct_pos[1]),
+                    f64::from(ct_pos[2]) + 44.0,
+                ];
+            }
+            let snap = sim
+                .step(&[HostCommand::Play(PlayInput::default())], dt)
+                .expect("escort step");
+            if sim
+                .early_campaign
+                .as_ref()
+                .is_some_and(|c| c.active_eye_rip_cutscene().is_some())
+            {
+                first_cutscene_snap = Some(snap);
+                break;
+            }
+        }
+        let snap0 = first_cutscene_snap.expect("EyeRipAmbush must trigger");
+        let cam0 = snap0
+            .matinee_director_camera
+            .as_ref()
+            .expect("Snapshot::matinee_director_camera must populate on EyeRipAmbush");
+        assert_eq!(cam0.camera_group, "Camera");
+        assert_eq!(cam0.location, cam1_pos);
+        assert_eq!(cam0.fov_angle_deg, Some(70.0));
+        assert!(
+            cam0.fade_alpha.is_some_and(|a| a.is_finite() && a > 0.0),
+            "expected active fade_alpha at cutscene start, got {:?}",
+            cam0.fade_alpha
+        );
+        let ct_draw = snap0
+            .story_actors
+            .iter()
+            .find(|a| a.id == "claptrap")
+            .expect("matinee claptrap draw instance");
+        assert!(ct_draw.matinee_driven, "claptrap draw must be matinee_driven");
+        assert!(
+            (ct_draw.feet_pos_uu[2] - stage_pos[2]).abs() < 1e-3,
+            "matinee_driven claptrap must bypass floor-snap (expected {:?}, got {:?})",
+            stage_pos[2],
+            ct_draw.feet_pos_uu[2]
+        );
+        assert_eq!(ct_draw.effective_ground_offset_z_uu(-42.0), 0.0);
+        let kd_draw = snap0
+            .story_actors
+            .iter()
+            .find(|a| a.id == "eye_rip_knuckle_dragger_prop")
+            .expect("matinee knuckle dragger prop draw instance");
+        assert!(kd_draw.matinee_driven, "kd prop draw must be matinee_driven");
+        assert!(
+            (kd_draw.feet_pos_uu[2] - stage_pos[2]).abs() < 1e-3,
+            "matinee_driven kd prop must bypass floor-snap (expected {:?}, got {:?})",
+            stage_pos[2],
+            kd_draw.feet_pos_uu[2]
+        );
+
+        // Advance through Camera2 cut and the t = 10.5..11.1 s roof-leap trajectory, then to completion.
+        let mut saw_cam2 = false;
+        let mut saw_roof_leap_verbatim = false;
+        let mut cleared_after_end = false;
+        for _ in 0..850 {
+            let s = sim
+                .step(&[HostCommand::Play(PlayInput::default())], dt)
+                .expect("cutscene tick");
+            if let Some(cam) = s.matinee_director_camera.as_ref() {
+                if cam.camera_group == "Camera2" {
+                    saw_cam2 = true;
+                    assert_eq!(cam.location, cam2_pos);
+                    assert_eq!(cam.fov_angle_deg, Some(50.0));
+                }
+            }
+            if let Some(kd) = s
+                .story_actors
+                .iter()
+                .find(|a| a.id == "eye_rip_knuckle_dragger_prop")
+                && kd.feet_pos_uu[2] > 1000.0
+            {
+                assert!(kd.matinee_driven);
+                saw_roof_leap_verbatim = true;
+            }
+            if sim
+                .early_campaign
+                .as_ref()
+                .is_some_and(|c| c.active_eye_rip_cutscene().is_none())
+            {
+                assert!(
+                    s.matinee_director_camera.is_none(),
+                    "matinee_director_camera must clear once EyeRipAmbush completes"
+                );
+                cleared_after_end = true;
+                break;
+            }
+        }
+        assert!(saw_cam2, "must transition to Camera2 director cut");
+        assert!(
+            saw_roof_leap_verbatim,
+            "matinee_driven KD prop must preserve Z > 1000 uu roof leap without floor-snapping"
+        );
+        assert!(
+            cleared_after_end,
+            "EyeRipAmbush must complete and clear Snapshot::matinee_director_camera"
+        );
+
+        // Defense-in-depth check: even outside an active EyeRip cutscene, an actor with
+        // `suppress_boss_bar: true` must never surface in `boss_enemy_hud`.
+        sim.last_early_campaign_actors.push(EarlyCampaignActorPose {
+            id: "suppressed_boss_synth".to_string(),
+            archetype: ow_assets::story_cast::StoryActorArchetype::BossKnuckleDragger,
+            display_name: "Suppressed Boss".to_string(),
+            feet_pos_uu: [200.0, 0.0, 0.0],
+            yaw_rad: 0.0,
+            anim_role: ow_assets::story_cast::StoryAnimRole::Idle,
+            anim_time_sec: 0.0,
+            hostile: true,
+            is_boss: true,
+            level: 2,
+            health: 100.0,
+            max_health: 100.0,
+            shield: 0.0,
+            max_shield: 0.0,
+            alive: true,
+            mission_giver_marker: None,
+            matinee_driven: false,
+            suppress_boss_bar: true,
+        });
+        let view = ViewPose {
+            eye: [0.0, 0.0, 120.0],
+            rotation: Rotator::new(0, 0, 0),
+            fly: false,
+        };
+        let (_, boss_hud) = sim.select_early_campaign_enemy_hud_bars(view);
+        assert!(
+            boss_hud.is_none(),
+            "suppress_boss_bar actor must be excluded from boss_enemy_hud, got {boss_hud:?}"
+        );
+    }
+
+    #[test]
+    fn w6b_hyperion_ammo_container_spawns_socket_perched_pickups_and_tracks_open_fraction() {
+        use crate::interact::{
+            LootContainerKind, LootContainerPlacement, LootContainerRegistry,
+        };
+
+        let container_pos = [220.0_f32, 0.0, 0.0];
+        let reg = LootContainerRegistry::from_placements([LootContainerPlacement {
+            object_path: "Synth.HyperionAmmo_AlwaysHealth_0".to_string(),
+            kind: LootContainerKind::AmmoCrate,
+            pos: container_pos,
+            yaw_rad: 0.25,
+        }]);
+        let stats = Rc::new(RefCell::new(PlayStats::default()));
+        let mut sim = PlayWorld::new(
+            open_floor_world(),
+            Mover::spawn(MovementParams::maya(), [0.0, 0.0, 44.0], Rotator::new(0, 0, 0)),
+            None,
+            stats,
+        )
+        .with_loot_containers(reg)
+        .with_container_socket_poses(crate::loot_meshes::ContainerSocketPoseTable::new());
+
+        let dt = Duration::from_secs_f64(f64::from(DEFAULT_STEP_SECONDS));
+        // Press [E] while looking directly at the HyperionAmmo crate.
+        let open_snap = sim
+            .step(
+                &[
+                    HostCommand::Play(PlayInput::default()),
+                    HostCommand::PlayActions(PlayActions {
+                        interact: true,
+                        ..PlayActions::default()
+                    }),
+                ],
+                dt,
+            )
+            .expect("open HyperionAmmo crate");
+
+        assert_eq!(
+            sim.loot.pickups().len(),
+            6,
+            "HyperionAmmo_AlwaysHealth must spawn 6 perched socket pickups"
+        );
+        assert_eq!(
+            open_snap.loot_pickups_3d.len(),
+            6,
+            "all 6 perched pickups must emit LootPickup3dVisual entries"
+        );
+        for p in sim.loot.pickups() {
+            assert!(p.perched, "container drop must be perched");
+            assert!(
+                matches!(p.container_socket, Some((1, _))),
+                "perched pickup must stay bound to container id 1 socket, got {:?}",
+                p.container_socket
+            );
+            assert!(
+                p.suppress_beam && p.non_interactive,
+                "perched pickup must suppress beam and prompt at open_fraction=0.0"
+            );
+        }
+
+        // Advance ~0.40 s (24 ticks at 60 Hz; open_fraction ~= 0.40 / 1.6333 ~= 0.245 < 0.45).
+        let mut mid_snap = open_snap;
+        for _ in 0..24 {
+            mid_snap = sim
+                .step(&[HostCommand::Play(PlayInput::default())], dt)
+                .expect("early open tick");
+        }
+        let frac_early = mid_snap
+            .loot_container_updates
+            .first()
+            .expect("container update")
+            .lid_open_fraction;
+        assert!(
+            frac_early > 0.15 && frac_early < crate::loot::PERCHED_CONTAINER_REVEAL_FRACTION,
+            "expected early linear open fraction in (0.15, 0.45), got {frac_early:?}"
+        );
+        assert!(
+            sim.loot
+                .pickups()
+                .iter()
+                .all(|p| p.suppress_beam && p.non_interactive),
+            "perched pickups must stay non-interactive & beam-suppressed below 0.45"
+        );
+
+        // Advance another ~0.50 s (30 ticks -> total ~0.90 s; open_fraction ~= 0.55 >= 0.45).
+        for _ in 0..30 {
+            mid_snap = sim
+                .step(&[HostCommand::Play(PlayInput::default())], dt)
+                .expect("reveal open tick");
+        }
+        let frac_reveal = mid_snap
+            .loot_container_updates
+            .first()
+            .expect("container update")
+            .lid_open_fraction;
+        assert!(
+            frac_reveal >= crate::loot::PERCHED_CONTAINER_REVEAL_FRACTION && frac_reveal < 1.0,
+            "expected reveal open fraction in [0.45, 1.0), got {frac_reveal:?}"
+        );
+        assert!(
+            sim.loot
+                .pickups()
+                .iter()
+                .all(|p| !p.suppress_beam && !p.non_interactive),
+            "perched pickups must become interactive with beams once open_fraction >= 0.45"
+        );
+
+        // Advance past full 1.6333 s open duration (60 more ticks -> total ~1.90 s; open_fraction == 1.0).
+        let mut end_snap = mid_snap;
+        for _ in 0..60 {
+            end_snap = sim
+                .step(&[HostCommand::Play(PlayInput::default())], dt)
+                .expect("fully open tick");
+        }
+        let frac_done = end_snap
+            .loot_container_updates
+            .first()
+            .expect("container update")
+            .lid_open_fraction;
+        assert!(
+            (frac_done - 1.0).abs() < 1e-4,
+            "container must finish at linear open_fraction 1.0, got {frac_done:?}"
+        );
+        assert_eq!(end_snap.loot_pickups_3d.len(), 6);
+        // Verify all 6 perched pickups rest cleanly spread above the unfolded trays (Z >= base + 50 uu).
+        let positions: Vec<[f32; 3]> = end_snap.loot_pickups_3d.iter().map(|v| v.position).collect();
+        for pos in &positions {
+            assert!(
+                pos[2] >= container_pos[2] + 50.0,
+                "perched pickup must rest above open tray (Z >= 50 uu), got {pos:?}"
+            );
+        }
+        let mut min_pair = f64::INFINITY;
+        let mut max_pair = 0.0_f64;
+        for i in 0..positions.len() {
+            for j in (i + 1)..positions.len() {
+                let dx = f64::from(positions[i][0]) - f64::from(positions[j][0]);
+                let dy = f64::from(positions[i][1]) - f64::from(positions[j][1]);
+                let dz = f64::from(positions[i][2]) - f64::from(positions[j][2]);
+                let d = sqrt_f64(dx * dx + dy * dy + dz * dz);
+                if d < min_pair {
+                    min_pair = d;
+                }
+                if d > max_pair {
+                    max_pair = d;
+                }
+            }
+        }
+        assert!(
+            min_pair >= 20.0 && max_pair >= 120.0,
+            "6 perched HyperionAmmo drops must spread across unfolded trays (min={min_pair:?}, max={max_pair:?})"
         );
     }
 }
