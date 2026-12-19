@@ -781,17 +781,18 @@ impl Hud3dWarp {
         }
     }
 
-    /// Default Borderlands 2 gameplay HUD perspective warp (**UNVERIFIED** cluster rects/origins;
-    /// exact homography math from `docs/verification/HUD_PARITY.md`, `docs/verification/HUD_MINIMAP.md`,
-    /// & `tools/hud_overlay/hud_warp.js`):
+    /// Default Borderlands 2 gameplay HUD perspective warp (**UNVERIFIED** live; exact homography
+    /// math from `docs/verification/HUD_PARITY.md`, `docs/verification/HUD_MINIMAP.md`, &
+    /// `tools/hud_overlay/hud_warp.js`, top-right cluster rects measured from `UI_HUD/HUD.swf`
+    /// post-`1.095x` stage layout):
     /// - Bottom-left cluster (Health / Shield / Action Skill): `+25.0 deg`, origin `x = 120.0`,
     ///   stage rect `[0.0, 618.0, 440.0, 720.0]`.
     /// - Bottom-right cluster (Ammo / Grenades): `-25.0 deg`, origin `x = 1160.0`,
     ///   stage rect `[840.0, 618.0, 1280.0, 720.0]`.
-    /// - Top-right minimap (`minimapEcho`): `-20.0 deg`, origin `x = 1160.0`,
-    ///   stage rect `[1020.0, 0.0, 1280.0, 225.0]`.
-    /// - Top-right mission tracker (`MissionNotifications`): `-25.0 deg`, origin `x = 1160.0`,
-    ///   stage rect `[920.0, 225.0, 1280.0, 460.0]`.
+    /// - Top-right minimap & ECHO caller (`minimapEcho`): `-20.0 deg`, origin `x = 1160.0`,
+    ///   stage rect `[900.0, 0.0, 1280.0, 140.0]`.
+    /// - Top-right mission tracker & fanfare (`MissionNotifications`): `-25.0 deg`, origin `x = 1160.0`,
+    ///   stage rect `[720.0, 140.0, 1280.0, 420.0]`.
     ///
     /// Bottom clusters start at `y0 = 618.0` (raised from `572.0`; **UNVERIFIED**) so expanded
     /// 2-3 line top-down BL2 subtitles (`x = 230..1050, y = 532..615`) and `p1.init` (`BOOT SEQUENCE
@@ -814,12 +815,12 @@ impl Hud3dWarp {
             HudWarpRegion {
                 angle_deg: -20.0,
                 origin_x_stage: 1160.0,
-                stage_rect: [1020.0, 0.0, 1280.0, 225.0],
+                stage_rect: [900.0, 0.0, 1280.0, 140.0],
             },
             HudWarpRegion {
                 angle_deg: -25.0,
                 origin_x_stage: 1160.0,
-                stage_rect: [920.0, 225.0, 1280.0, 460.0],
+                stage_rect: [720.0, 140.0, 1280.0, 420.0],
             },
         ])
     }
@@ -5843,10 +5844,10 @@ mod stage_layout_tests {
         assert_eq!(right.region.stage_rect, [840.0, 618.0, 1280.0, 720.0]);
         assert_eq!(minimap.region.angle_deg, -20.0);
         assert_eq!(minimap.region.origin_x_stage, 1160.0);
-        assert_eq!(minimap.region.stage_rect, [1020.0, 0.0, 1280.0, 225.0]);
+        assert_eq!(minimap.region.stage_rect, [900.0, 0.0, 1280.0, 140.0]);
         assert_eq!(mission.region.angle_deg, -25.0);
         assert_eq!(mission.region.origin_x_stage, 1160.0);
-        assert_eq!(mission.region.stage_rect, [920.0, 225.0, 1280.0, 460.0]);
+        assert_eq!(mission.region.stage_rect, [720.0, 140.0, 1280.0, 420.0]);
 
         // Center HUD landmarks (crosshair, XP bar, top-center enemy target bar, boss bar), the
         // `p1.init` bootup center band (`y = 445..508`), AND the expanded top-down subtitle band
@@ -5881,25 +5882,25 @@ mod stage_layout_tests {
 
         // Top-right minimap (`-20 deg`) and mission tracker (`-25 deg`) must be warped cleanly.
         assert!(
-            minimap.contains_src_uv(1150.0 / 1280.0, 110.0 / 720.0),
+            minimap.contains_src_uv(1150.0 / 1280.0, 80.0 / 720.0),
             "minimap center must sit inside minimapEcho warp region"
         );
         assert!(
-            mission.contains_src_uv(1100.0 / 1280.0, 340.0 / 720.0),
+            mission.contains_src_uv(1100.0 / 1280.0, 200.0 / 720.0),
             "mission tracker must sit inside MissionNotifications warp region"
         );
-        let (_, mm_top_outer) = minimap.forward_uv(1240.0 / 1280.0, 40.0 / 720.0).unwrap();
-        let (_, mm_bot_outer) = minimap.forward_uv(1240.0 / 1280.0, 180.0 / 720.0).unwrap();
-        let (_, mm_top_inner) = minimap.forward_uv(1040.0 / 1280.0, 40.0 / 720.0).unwrap();
-        let (_, mm_bot_inner) = minimap.forward_uv(1040.0 / 1280.0, 180.0 / 720.0).unwrap();
+        let (_, mm_top_outer) = minimap.forward_uv(1240.0 / 1280.0, 20.0 / 720.0).unwrap();
+        let (_, mm_bot_outer) = minimap.forward_uv(1240.0 / 1280.0, 120.0 / 720.0).unwrap();
+        let (_, mm_top_inner) = minimap.forward_uv(940.0 / 1280.0, 20.0 / 720.0).unwrap();
+        let (_, mm_bot_inner) = minimap.forward_uv(940.0 / 1280.0, 120.0 / 720.0).unwrap();
         assert!(
             (mm_bot_outer - mm_top_outer) > (mm_bot_inner - mm_top_inner) + 0.005,
             "minimapEcho (-20 deg) must taper toward screen center"
         );
-        let (_, ms_top_outer) = mission.forward_uv(1240.0 / 1280.0, 260.0 / 720.0).unwrap();
-        let (_, ms_bot_outer) = mission.forward_uv(1240.0 / 1280.0, 420.0 / 720.0).unwrap();
-        let (_, ms_top_inner) = mission.forward_uv(960.0 / 1280.0, 260.0 / 720.0).unwrap();
-        let (_, ms_bot_inner) = mission.forward_uv(960.0 / 1280.0, 420.0 / 720.0).unwrap();
+        let (_, ms_top_outer) = mission.forward_uv(1240.0 / 1280.0, 160.0 / 720.0).unwrap();
+        let (_, ms_bot_outer) = mission.forward_uv(1240.0 / 1280.0, 380.0 / 720.0).unwrap();
+        let (_, ms_top_inner) = mission.forward_uv(760.0 / 1280.0, 160.0 / 720.0).unwrap();
+        let (_, ms_bot_inner) = mission.forward_uv(760.0 / 1280.0, 380.0 / 720.0).unwrap();
         assert!(
             (ms_bot_outer - ms_top_outer) > (ms_bot_inner - ms_top_inner) + 0.01,
             "MissionNotifications (-25 deg) must taper toward screen center"
@@ -5983,6 +5984,80 @@ mod stage_layout_tests {
         assert!(
             (right_outer_h - left_outer_h).abs() < 1e-6 && (right_inner_h - left_inner_h).abs() < 1e-6,
             "left and right BL2 clusters must be mirror-symmetric"
+        );
+    }
+
+    #[test]
+    fn w5_3_hud_3d_warp_keeps_top_right_minimap_echo_and_mission_modules_seam_free() {
+        let warp = Hud3dWarp::default_bl2_gameplay();
+        let minimap = &warp.regions()[2];
+        let mission = &warp.regions()[3];
+
+        // All `MissionNotifications` `Module1..4` bands (`y = 143..245`, `x = 760..1240`) —
+        // including points straddling the legacy `x = 1020` and `y = 225` seams — must fall
+        // strictly inside the single unbroken `-25 deg` mission plane.
+        let mission_ys = [143.0_f64, 167.0, 173.0, 191.0, 215.0, 224.0, 225.0, 226.0, 245.0];
+        let mission_xs = [760.0_f64, 920.0, 1019.0, 1020.0, 1021.0, 1160.0, 1240.0];
+        for &sy in &mission_ys {
+            for &sx in &mission_xs {
+                let u = sx / 1280.0;
+                let v = sy / 720.0;
+                assert!(
+                    mission.contains_src_uv(u, v),
+                    "mission module point ({sx}, {sy}) must sit inside -25 deg mission plane"
+                );
+                assert!(
+                    !minimap.contains_src_uv(u, v),
+                    "mission module point ({sx}, {sy}) must not fall into -20 deg minimap plane"
+                );
+                for (idx, reg) in warp.regions().iter().enumerate() {
+                    assert_eq!(
+                        reg.contains_src_uv(u, v),
+                        idx == 3,
+                        "mission point ({sx}, {sy}) matched unexpected warp region {idx}"
+                    );
+                }
+            }
+        }
+
+        // `minimapEcho` (minimap + ECHO caller popup at `y = 0..140`, `x = 900..1280`) must sit
+        // strictly inside the `-20 deg` minimap plane with no seam slicing at `x = 1020`.
+        let minimap_ys = [4.0_f64, 48.0, 80.0, 120.0, 139.0];
+        let minimap_xs = [900.0_f64, 960.0, 1019.0, 1020.0, 1021.0, 1160.0, 1279.5];
+        for &sy in &minimap_ys {
+            for &sx in &minimap_xs {
+                let u = sx / 1280.0;
+                let v = sy / 720.0;
+                assert!(
+                    minimap.contains_src_uv(u, v),
+                    "minimapEcho point ({sx}, {sy}) must sit inside -20 deg minimap plane"
+                );
+                assert!(
+                    !mission.contains_src_uv(u, v),
+                    "minimapEcho point ({sx}, {sy}) must not spill into -25 deg mission plane"
+                );
+            }
+        }
+
+        // Continuity across the legacy seams (`x = 1020` in both top-right planes and `y = 225`
+        // inside `MissionNotifications`): adjacent 1 px samples project smoothly with no shear jump.
+        let (mu_l, mv_l) = minimap.forward_uv(1019.5 / 1280.0, 80.0 / 720.0).unwrap();
+        let (mu_r, mv_r) = minimap.forward_uv(1020.5 / 1280.0, 80.0 / 720.0).unwrap();
+        assert!(
+            (mu_r - mu_l).abs() < 0.003 && (mv_r - mv_l).abs() < 0.003,
+            "minimapEcho must be continuous across x=1020: ({mu_l}, {mv_l}) vs ({mu_r}, {mv_r})"
+        );
+        let (su_l, sv_l) = mission.forward_uv(1019.5 / 1280.0, 180.0 / 720.0).unwrap();
+        let (su_r, sv_r) = mission.forward_uv(1020.5 / 1280.0, 180.0 / 720.0).unwrap();
+        assert!(
+            (su_r - su_l).abs() < 0.003 && (sv_r - sv_l).abs() < 0.003,
+            "MissionNotifications must be continuous across x=1020: ({su_l}, {sv_l}) vs ({su_r}, {sv_r})"
+        );
+        let (yu_t, yv_t) = mission.forward_uv(1050.0 / 1280.0, 224.5 / 720.0).unwrap();
+        let (yu_b, yv_b) = mission.forward_uv(1050.0 / 1280.0, 225.5 / 720.0).unwrap();
+        assert!(
+            (yu_b - yu_t).abs() < 0.003 && (yv_b - yv_t).abs() < 0.003,
+            "MissionNotifications must be continuous across y=225: ({yu_t}, {yv_t}) vs ({yu_b}, {yv_b})"
         );
     }
 
