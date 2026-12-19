@@ -43,8 +43,8 @@ use ow_package::props::{self, NoArrayTypes, PropValue};
 use ow_package::schema::SchemaTyper;
 
 use crate::anim::arms::{
-    Arms, ArmsAction, ArmsLayer, CAMERA_BONE, NativeFireClip, NativeHandsClips, NativeWeaponClips,
-    WeaponSocketTransform, foreground_fov_for_stance,
+    Arms, ArmsAction, ArmsLayer, CAMERA_BONE, NativeFireClip, NativeHandsClips,
+    NativeHandsExtendedClips, NativeWeaponClips, WeaponSocketTransform, foreground_fov_for_stance,
 };
 use crate::anim::gpu::{
     DEFAULT_SKINNED_INK_STRENGTH, DEFAULT_SKINNED_RIM_STRENGTH, DEFAULT_SKINNED_SPECULAR_INTENSITY,
@@ -1914,6 +1914,69 @@ fn reload_candidates_for_family(family: WeaponFamily) -> &'static [&'static str]
     }
 }
 
+/// Manufacturer key -> `(standard_reload_clip, fast_reload_clip)` mapping in `GD_Siren_Streaming_SF.upk`.
+const MANUFACTURER_RELOAD_CLIP_SPECS: [(&str, &str, &str); 8] = [
+    ("bandit", "Reload_BanditMade", "Reload_BanditMade_Fast"),
+    ("dahl", "Reload_Dahl", "Reload_Dahl_Fast"),
+    ("hyperion", "Reload_Hyperion", "Reload_Hyperion_Fast"),
+    ("jakobs", "Reload_Jakobs", "Reload_Jakobs_Fast"),
+    ("maliwan", "Reload_Maliwan", "Reload_Maliwan_Fast"),
+    ("tediore", "Reload_Tediore", "Reload_Tediore_Fast"),
+    ("torgue", "Reload_Torgue", "Reload_Torgue_Fast"),
+    ("vladof", "Reload_Vladof", "Reload_Vladof_Fast"),
+];
+
+/// Binds all per-manufacturer reload clips (`Reload_<Manufacturer>` + `_Fast` variants across all 33
+/// weapon types) and per-family ADS sight clips (`Sight_Idle`, `Sight_Walk_F`) from `GD_Siren_Streaming_SF.upk`
+/// onto Maya's `Hands_Siren` mesh (**UNVERIFIED** in the running game).
+pub fn build_native_hands_extended_clips(
+    mesh: &SkeletalMesh,
+    anim_sets: &[(String, AnimSet)],
+) -> NativeHandsExtendedClips {
+    let mut out = NativeHandsExtendedClips::default();
+    for (set_path, set) in anim_sets {
+        let Some(family) = weapon_family_for_anim_set(set_path) else {
+            continue;
+        };
+        let entry = out.by_family.entry(family).or_default();
+        if entry.sight_idle.is_none() {
+            entry.sight_idle = bind_first_named(set, mesh, &["Sight_Idle"]);
+        }
+        if entry.sight_walk_f.is_none() {
+            entry.sight_walk_f = bind_first_named(set, mesh, &["Sight_Walk_F"]);
+        }
+        for &(mfr_key, normal_clip, fast_clip) in &MANUFACTURER_RELOAD_CLIP_SPECS {
+            if !entry.reload_by_manufacturer.contains_key(mfr_key)
+                && let Some(bound) = bind_first_named(set, mesh, &[normal_clip])
+            {
+                entry
+                    .reload_by_manufacturer
+                    .insert(mfr_key.to_string(), bound);
+            }
+            if !entry.reload_fast_by_manufacturer.contains_key(mfr_key)
+                && let Some(bound) = bind_first_named(set, mesh, &[fast_clip])
+            {
+                entry
+                    .reload_fast_by_manufacturer
+                    .insert(mfr_key.to_string(), bound);
+            }
+        }
+    }
+    out
+}
+
+/// Binds both the base [`NativeHandsClips`] and extended [`NativeHandsExtendedClips`] (all 33 per-manufacturer
+/// `Reload_<Manufacturer>` + `_Fast` clips and per-family `Sight_Idle` / `Sight_Walk_F` clips) in one pass.
+pub fn build_native_hands_clips_full(
+    mesh: &SkeletalMesh,
+    anim_sets: &[(String, AnimSet)],
+) -> (NativeHandsClips, NativeHandsExtendedClips) {
+    (
+        build_native_hands_clips(mesh, anim_sets),
+        build_native_hands_extended_clips(mesh, anim_sets),
+    )
+}
+
 /// Binds decoded native `.upk` `AnimSet`s (`ow_assets::anim_seq::load_siren_hands_anim_sets`) onto Maya's
 /// `Hands_Siren` mesh for per-weapon-family `Idle`, `Draw` equip, `Fire` / `ADD_Fire_Recoil`, `Reload_*`,
 /// `Phase_Lock_Lift`, and `Phase_Lock_Fail` playback (**UNVERIFIED** in the running game).
@@ -2099,39 +2162,48 @@ pub fn load_native_maya_arms(
 
     let loaded_native_clips = load_siren_hands_anim_sets(cooked)
         .ok()
-        .map(|sets| build_native_hands_clips(&native.mesh, &sets))
-        .filter(|clips| clips.idle_for(WeaponFamily::Pistol).is_some());
+        .map(|sets| build_native_hands_clips_full(&native.mesh, &sets))
+        .filter(|(clips, _)| clips.idle_for(WeaponFamily::Pistol).is_some());
 
-    let (arms, procedural_pose, native_anim_sets, native_sequences, has_phaselock_lift, has_phaselock_fail) =
-        if let Some(native_clips) = loaded_native_clips {
-            let set_n = native_clips.anim_set_count;
-            let seq_n = native_clips.sequence_count;
-            let has_pl = native_clips.phaselock_cast.is_some();
-            let has_pl_fail = native_clips.phaselock_miss.is_some();
-            println!(
-                "arms: native AnimSequence clips loaded ({set_n} sets, {seq_n} sequences, Phase_Lock_Lift={has_pl}, Phase_Lock_Fail={has_pl_fail})"
-            );
-            let arms = Arms::from_native_clips(
-                native.mesh,
-                skeleton,
-                tree,
-                ClipLibrary::new(),
-                native.normals,
-                camera_bone,
-                native_clips,
-            )?;
-            (arms, false, set_n, seq_n, has_pl, has_pl_fail)
-        } else {
-            let arms = Arms::from_native_procedural(
-                native.mesh,
-                skeleton,
-                tree,
-                ClipLibrary::new(),
-                native.normals,
-                camera_bone,
-            )?;
-            (arms, true, 0, 0, false, false)
-        };
+    let (
+        arms,
+        procedural_pose,
+        native_anim_sets,
+        native_sequences,
+        has_phaselock_lift,
+        has_phaselock_fail,
+        extended_clips,
+    ) = if let Some((native_clips, extended_clips)) = loaded_native_clips {
+        let set_n = native_clips.anim_set_count;
+        let seq_n = native_clips.sequence_count;
+        let has_pl = native_clips.phaselock_cast.is_some();
+        let has_pl_fail = native_clips.phaselock_miss.is_some();
+        let mfr_reloads = extended_clips.total_reload_clip_count();
+        let sight_clips = extended_clips.total_sight_clip_count();
+        println!(
+            "arms: native AnimSequence clips loaded ({set_n} sets, {seq_n} sequences, {mfr_reloads} mfr reloads, {sight_clips} sight clips, Phase_Lock_Lift={has_pl}, Phase_Lock_Fail={has_pl_fail})"
+        );
+        let arms = Arms::from_native_clips(
+            native.mesh,
+            skeleton,
+            tree,
+            ClipLibrary::new(),
+            native.normals,
+            camera_bone,
+            native_clips,
+        )?;
+        (arms, false, set_n, seq_n, has_pl, has_pl_fail, Some(extended_clips))
+    } else {
+        let arms = Arms::from_native_procedural(
+            native.mesh,
+            skeleton,
+            tree,
+            ClipLibrary::new(),
+            native.normals,
+            camera_bone,
+        )?;
+        (arms, true, 0, 0, false, false, None)
+    };
 
     let report = NativeArmsReport {
         source: format!("{SIREN_STREAMING_PACKAGE}:{SIREN_HANDS_PATH}"),
@@ -2148,10 +2220,13 @@ pub fn load_native_maya_arms(
         has_phaselock_fail,
     };
 
-    let layer = ArmsLayer::new(arms)
+    let mut layer = ArmsLayer::new(arms)
         .with_material_specs(material_specs)
         .with_weapon_socket(if procedural_pose { None } else { weapon_socket })
         .with_unarmed_intro_clip(unarmed_intro);
+    if let Some(ext) = extended_clips {
+        layer = layer.with_native_extended_clips(ext);
+    }
     Ok((layer, report))
 }
 
@@ -2389,24 +2464,42 @@ fn combat_smoothstep(t: f32) -> f32 {
     x * x * (3.0 - 2.0 * x)
 }
 
-/// Conservative per-family camera-space ADS centering delta `[dx_fwd, dy_right, dz_up]` in uu for the **locked
-/// arms + weapon rig** (lane WE1; **UNVERIFIED** host stand-in presentation): moves the entire rig smoothly up and
-/// left toward screen center without clipping the receiver into the near plane or detaching hands from the weapon.
+/// Calibrated per-family camera-space ADS centering delta `[dx_fwd, dy_right, dz_up]` in uu for the **locked
+/// arms + weapon rig** (**UNVERIFIED** host stand-in presentation): centers iron sights accurately on screen center
+/// `(0, 0)` (cancelling hip lateral offset and raising the sight line to eye level without clipping the near plane).
 fn ads_rig_center_delta_for_family(family: WeaponFamily) -> [f32; 3] {
     match family {
-        WeaponFamily::Pistol => [-2.0, -7.2, 2.6],
-        WeaponFamily::Smg => [-2.5, -7.8, 2.8],
-        WeaponFamily::AssaultRifle => [-3.0, -8.2, 3.0],
-        WeaponFamily::SniperRifle => [-3.5, -8.4, 3.2],
-        WeaponFamily::Shotgun => [-2.5, -7.8, 2.8],
-        WeaponFamily::Launcher => [-2.0, -7.0, 2.4],
+        WeaponFamily::Pistol => [-3.5, -11.2, 4.4],
+        WeaponFamily::Smg => [-4.0, -11.4, 4.6],
+        WeaponFamily::AssaultRifle => [-4.5, -11.8, 4.9],
+        WeaponFamily::SniperRifle => [-5.0, -12.0, 5.2],
+        WeaponFamily::Shotgun => [-4.0, -11.5, 4.6],
+        WeaponFamily::Launcher => [-3.0, -10.4, 3.8],
     }
 }
 
 /// Computes camera-space `(pos_uu, [pitch, yaw, roll]_rad)` shift applied to the **entire locked arms + weapon rig**
 /// so both hands remain welded to the weapon during ADS, melee slashes, and grenade throws
-/// (lane WE1; **UNVERIFIED** host stand-in presentation).
+/// (**UNVERIFIED** host stand-in presentation).
+///
+/// `pose.ads_blend` is applied linearly (NOT smoothstepped a second time, because `PlayWorld` already feeds
+/// `AdsState::smooth_blend()` into `pose.ads_blend`).
 pub fn ads_rig_camera_offset(family: WeaponFamily, pose: CombatViewmodelPose) -> ([f32; 3], [f32; 3]) {
+    ads_rig_camera_offset_for_arms(family, pose, None, None)
+}
+
+/// Socket- and native-`Sight_Idle`-aware variant of [`ads_rig_camera_offset`]:
+/// - When `eye_socket_camera_pos_uu` is `Some([ex, ey, ez])` (the weapon's cooked `EyeSocket` position in
+///   camera space at hip rest), centers that socket onto `(Y = 0, Z = 0)` with near-plane-safe X pull.
+/// - When `native_sight_idle_delta_uu` is `Some(sight_delta)` (from [`Arms::native_sight_idle_weapon_delta`]),
+///   subtracts any centering already performed by the native `Sight_Idle` clip so the rig does not double-shift.
+/// - Applies `pose.ads_blend` linearly (no double smoothstep).
+pub fn ads_rig_camera_offset_for_arms(
+    family: WeaponFamily,
+    pose: CombatViewmodelPose,
+    native_sight_idle_delta_uu: Option<[f32; 3]>,
+    eye_socket_camera_pos_uu: Option<[f32; 3]>,
+) -> ([f32; 3], [f32; 3]) {
     let p = pose.sanitized();
     if p.is_neutral() {
         return ([0.0; 3], [0.0; 3]);
@@ -2445,13 +2538,40 @@ pub fn ads_rig_camera_offset(family: WeaponFamily, pose: CombatViewmodelPose) ->
         }
     }
 
-    // 2. Locked-rig ADS iron-sight centering (yields smoothly to an active melee slash).
+    // 2. Locked-rig ADS iron-sight centering (linear in `p.ads_blend`, yielding smoothly to melee).
     if p.ads_blend > 0.0 {
-        let ads_w = combat_smoothstep(p.ads_blend) * (1.0 - melee_env);
-        let center = ads_rig_center_delta_for_family(family);
-        dx += center[0] * ads_w;
-        dy += center[1] * ads_w;
-        dz += center[2] * ads_w;
+        let ads_w = p.ads_blend * (1.0 - melee_env);
+        let fallback = ads_rig_center_delta_for_family(family);
+        let mut target = match eye_socket_camera_pos_uu {
+            Some([ex, ey, ez]) if ex.is_finite() && ey.is_finite() && ez.is_finite() => [
+                fallback[0].clamp(VIEWMODEL_MIN_FORWARD_OFFSET_UU, 4.0),
+                (-ey).clamp(-18.0, 18.0),
+                (-ez).clamp(-12.0, 12.0),
+            ],
+            _ => fallback,
+        };
+        // Avoid double-shifting on top of native `Sight_Idle`'s built-in weapon centering.
+        if let Some([sx, sy, sz]) = native_sight_idle_delta_uu
+            && sx.is_finite()
+            && sy.is_finite()
+            && sz.is_finite()
+        {
+            let subtract_aligned = |want: f32, already: f32| -> f32 {
+                if want * already > 0.0 {
+                    // Already shifted in the desired direction: apply only the remaining residual.
+                    let rem = want - already;
+                    if rem * want > 0.0 { rem } else { 0.0 }
+                } else {
+                    want
+                }
+            };
+            target[0] = subtract_aligned(target[0], sx).clamp(VIEWMODEL_MIN_FORWARD_OFFSET_UU, 4.0);
+            target[1] = subtract_aligned(target[1], sy);
+            target[2] = subtract_aligned(target[2], sz);
+        }
+        dx += target[0] * ads_w;
+        dy += target[1] * ads_w;
+        dz += target[2] * ads_w;
     }
 
     // 3. Grenade throw dip (weapon + arms dip smoothly down & slightly right while tossing).
@@ -2563,9 +2683,9 @@ fn combat_pose_delta(family: WeaponFamily, pose: CombatViewmodelPose) -> ([f32; 
         }
     }
 
-    // 2. ADS iron-sight centering (yields smoothly to an active melee slash).
+    // 2. ADS iron-sight centering (linear in `p.ads_blend` — `PlayWorld` already applies `smooth_blend()`; yields to melee).
     if p.ads_blend > 0.0 {
-        let ads_w = combat_smoothstep(p.ads_blend) * (1.0 - melee_env);
+        let ads_w = p.ads_blend * (1.0 - melee_env);
         let center = ads_center_delta_for_family(family);
         dx += center[0] * ads_w;
         dy += center[1] * ads_w;
@@ -3019,304 +3139,6 @@ impl CriticallyDampedSpring {
         }
         self.value
     }
-}
-
-/// Stateful per-weapon-class first-person viewmodel feel controller combining ADS iron-sight framing,
-/// sprint-lower pose blend, critically-damped equip-raise / reload-dip transitions, and critically-damped
-/// recoil pitch/roll/kickback recovery (`UNVERIFIED` host stand-in).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ViewmodelFeelController {
-    class: WeaponViewmodelClass,
-    ads_spring: CriticallyDampedSpring,
-    sprint_spring: CriticallyDampedSpring,
-    equip_spring: CriticallyDampedSpring,
-    reload_spring: CriticallyDampedSpring,
-    recoil_pitch_spring: CriticallyDampedSpring,
-    recoil_roll_spring: CriticallyDampedSpring,
-    recoil_back_spring: CriticallyDampedSpring,
-    stride_phase_rad: f32,
-}
-
-impl Default for ViewmodelFeelController {
-    fn default() -> Self {
-        Self::new(WeaponViewmodelClass::Pistol)
-    }
-}
-
-impl ViewmodelFeelController {
-    pub fn new(class: WeaponViewmodelClass) -> Self {
-        let framing = viewmodel_class_framing(class);
-        Self {
-            class,
-            ads_spring: CriticallyDampedSpring::new(0.0, 18.0),
-            sprint_spring: CriticallyDampedSpring::new(0.0, 14.0),
-            equip_spring: CriticallyDampedSpring::new(0.0, 12.0),
-            reload_spring: CriticallyDampedSpring::new(0.0, 11.0),
-            recoil_pitch_spring: CriticallyDampedSpring::new(0.0, framing.recoil_stiffness),
-            recoil_roll_spring: CriticallyDampedSpring::new(0.0, framing.recoil_stiffness * 0.9),
-            recoil_back_spring: CriticallyDampedSpring::new(0.0, framing.recoil_stiffness * 1.15),
-            stride_phase_rad: 0.0,
-        }
-    }
-
-    pub fn for_family(family: WeaponFamily) -> Self {
-        Self::new(WeaponViewmodelClass::from_family(family))
-    }
-
-    pub const fn class(&self) -> WeaponViewmodelClass {
-        self.class
-    }
-
-    /// Switches weapon class, updates recoil spring stiffness, and optionally starts an equip-raise draw animation.
-    pub fn set_class(&mut self, class: WeaponViewmodelClass, trigger_equip_raise: bool) {
-        self.class = class;
-        let framing = viewmodel_class_framing(class);
-        self.recoil_pitch_spring.natural_freq = framing.recoil_stiffness;
-        self.recoil_roll_spring.natural_freq = (framing.recoil_stiffness * 0.9).clamp(0.1, 80.0);
-        self.recoil_back_spring.natural_freq = (framing.recoil_stiffness * 1.15).clamp(0.1, 80.0);
-        if trigger_equip_raise {
-            self.trigger_equip_raise();
-        }
-    }
-
-    /// Starts a critically-damped equip-raise transition from below frame into ready pose.
-    pub fn trigger_equip_raise(&mut self) {
-        self.equip_spring.reset(1.0);
-        self.ads_spring.reset(0.0);
-        self.reload_spring.reset(0.0);
-    }
-
-    /// Applies a bounded recoil impulse `(pitch_kick_rad, roll_kick_rad, kickback_uu)` scaled by the class
-    /// framing and attenuated while ADS (`UNVERIFIED` host stand-in).
-    pub fn apply_recoil_kick(
-        &mut self,
-        pitch_kick_rad: f32,
-        roll_kick_rad: f32,
-        kickback_uu: f32,
-        ads_blend: f32,
-    ) {
-        let framing = viewmodel_class_framing(self.class);
-        let ads = if ads_blend.is_finite() {
-            ads_blend.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let ads_damp = 1.0 - 0.55 * ads;
-        let clean = |v: f32, lim: f32| if v.is_finite() { v.clamp(-lim, lim) } else { 0.0 };
-
-        let pitch_v = clean(pitch_kick_rad, 0.45) * framing.recoil_pitch_scale * ads_damp * framing.recoil_stiffness;
-        let roll_v = clean(roll_kick_rad, 0.35) * framing.recoil_roll_scale * ads_damp * framing.recoil_stiffness;
-        let back_v = -clean(kickback_uu.abs(), 4.5) * ads_damp * framing.recoil_stiffness;
-
-        self.recoil_pitch_spring.add_impulse(pitch_v);
-        self.recoil_roll_spring.add_impulse(roll_v);
-        self.recoil_back_spring.add_impulse(back_v);
-    }
-
-    /// Resets all springs and stride phase to neutral rest.
-    pub fn reset(&mut self) {
-        self.ads_spring.reset(0.0);
-        self.sprint_spring.reset(0.0);
-        self.equip_spring.reset(0.0);
-        self.reload_spring.reset(0.0);
-        self.recoil_pitch_spring.reset(0.0);
-        self.recoil_roll_spring.reset(0.0);
-        self.recoil_back_spring.reset(0.0);
-        self.stride_phase_rad = 0.0;
-    }
-
-    /// Advances all critically-damped viewmodel springs over `dt` seconds (NaN/Inf/negative-`dt` safe).
-    ///
-    /// Priority arbitration: active equip/reload smoothly yields ADS and sprint; ADS yields sprint.
-    pub fn step(
-        &mut self,
-        dt: f32,
-        ads_target: f32,
-        sprint_target: f32,
-        reload_active: bool,
-        move_speed_fraction: f32,
-    ) {
-        if !(dt.is_finite() && dt > 0.0) {
-            return;
-        }
-        let dt_c = dt.min(0.25);
-        let equip_val = self.equip_spring.step(0.0, dt_c).clamp(0.0, 1.0);
-        let reload_tgt = if reload_active { 1.0 } else { 0.0 };
-        let reload_val = self.reload_spring.step(reload_tgt, dt_c).clamp(0.0, 1.0);
-
-        let busy = (1.0 - equip_val.max(reload_val)).clamp(0.0, 1.0);
-        let clean_ads = if ads_target.is_finite() {
-            ads_target.clamp(0.0, 1.0)
-        } else {
-            0.0
-        } * busy;
-        let ads_val = self.ads_spring.step(clean_ads, dt_c).clamp(0.0, 1.0);
-
-        let clean_sprint = if sprint_target.is_finite() {
-            sprint_target.clamp(0.0, 1.0)
-        } else {
-            0.0
-        } * busy
-            * (1.0 - ads_val);
-        let sprint_val = self.sprint_spring.step(clean_sprint, dt_c).clamp(0.0, 1.0);
-
-        self.recoil_pitch_spring.step(0.0, dt_c);
-        self.recoil_roll_spring.step(0.0, dt_c);
-        self.recoil_back_spring.step(0.0, dt_c);
-
-        let speed_frac = if move_speed_fraction.is_finite() {
-            move_speed_fraction.clamp(0.0, 2.0)
-        } else {
-            0.0
-        };
-        if sprint_val > 1e-3 && speed_frac > 1e-3 {
-            let omega = 9.5 * speed_frac.max(0.5);
-            let next_phase = (f64::from(self.stride_phase_rad) + f64::from(omega * dt_c)) % std::f64::consts::TAU;
-            self.stride_phase_rad = if next_phase.is_finite() {
-                next_phase as f32
-            } else {
-                0.0
-            };
-        } else {
-            self.stride_phase_rad = 0.0;
-        }
-    }
-
-    pub fn ads_blend(&self) -> f32 {
-        if self.ads_spring.value.is_finite() {
-            self.ads_spring.value.clamp(0.0, 1.0)
-        } else {
-            0.0
-        }
-    }
-
-    pub fn sprint_blend(&self) -> f32 {
-        if self.sprint_spring.value.is_finite() {
-            self.sprint_spring.value.clamp(0.0, 1.0)
-        } else {
-            0.0
-        }
-    }
-
-    pub fn equip_blend(&self) -> f32 {
-        if self.equip_spring.value.is_finite() {
-            self.equip_spring.value.clamp(0.0, 1.0)
-        } else {
-            0.0
-        }
-    }
-
-    pub fn reload_blend(&self) -> f32 {
-        if self.reload_spring.value.is_finite() {
-            self.reload_spring.value.clamp(0.0, 1.0)
-        } else {
-            0.0
-        }
-    }
-
-    pub fn recoil_pitch_rad(&self) -> f32 {
-        if self.recoil_pitch_spring.value.is_finite() {
-            self.recoil_pitch_spring.value.clamp(-0.6, 0.6)
-        } else {
-            0.0
-        }
-    }
-
-    pub fn recoil_roll_rad(&self) -> f32 {
-        if self.recoil_roll_spring.value.is_finite() {
-            self.recoil_roll_spring.value.clamp(-0.5, 0.5)
-        } else {
-            0.0
-        }
-    }
-
-    /// Evaluates the combined camera-space viewmodel offset `(pos_uu, [pitch, yaw, roll]_rad)`, strictly
-    /// clamped by [`clamp_viewmodel_offset_near_plane_safe`] so it never produces NaN or clips into the camera
-    /// near plane (`UNVERIFIED` host stand-in).
-    pub fn evaluate_offset(&self) -> ([f32; 3], [f32; 3]) {
-        let framing = viewmodel_class_framing(self.class);
-        let (ads_pos, ads_rot) = class_ads_framing_offset(self.class, self.ads_blend());
-        let (spr_pos, spr_rot) =
-            class_sprint_lower_offset(self.class, self.sprint_blend(), self.stride_phase_rad);
-
-        let eq = combat_smoothstep(self.equip_blend());
-        let eq_pos = [0.0, 0.0, framing.equip_dip_z_uu * eq];
-        let eq_rot = [framing.equip_pitch_rad * eq, 0.0, 0.14 * eq];
-
-        let rl = combat_smoothstep(self.reload_blend());
-        let rl_pos = [
-            framing.reload_dip_pos_uu[0] * rl,
-            framing.reload_dip_pos_uu[1] * rl,
-            framing.reload_dip_pos_uu[2] * rl,
-        ];
-        let rl_rot = [
-            framing.reload_dip_rot_rad[0] * rl,
-            framing.reload_dip_rot_rad[1] * rl,
-            framing.reload_dip_rot_rad[2] * rl,
-        ];
-
-        let rec_x = if self.recoil_back_spring.value.is_finite() {
-            self.recoil_back_spring.value.clamp(-3.5, 1.5)
-        } else {
-            0.0
-        };
-        let rec_pitch = self.recoil_pitch_rad();
-        let rec_roll = self.recoil_roll_rad();
-
-        clamp_viewmodel_offset_near_plane_safe(
-            [
-                ads_pos[0] + spr_pos[0] + eq_pos[0] + rl_pos[0] + rec_x,
-                ads_pos[1] + spr_pos[1] + eq_pos[1] + rl_pos[1],
-                ads_pos[2] + spr_pos[2] + eq_pos[2] + rl_pos[2],
-            ],
-            [
-                ads_rot[0] + spr_rot[0] + eq_rot[0] + rl_rot[0] + rec_pitch,
-                ads_rot[1] + spr_rot[1] + eq_rot[1] + rl_rot[1],
-                ads_rot[2] + spr_rot[2] + eq_rot[2] + rl_rot[2] + rec_roll,
-            ],
-        )
-    }
-}
-
-/// Composes [`ViewmodelFeelController`] with an existing camera-space `base_feel` and [`CombatViewmodelPose`]
-/// (preserving melee/grenade arcs while avoiding double-applying ADS centering), clamped by
-/// [`clamp_viewmodel_offset_near_plane_safe`] (`UNVERIFIED` host stand-in).
-pub fn combine_feel_with_combat_pose(
-    controller: &ViewmodelFeelController,
-    base_feel: ([f32; 3], [f32; 3]),
-    pose: CombatViewmodelPose,
-) -> ([f32; 3], [f32; 3]) {
-    let clean_pose = pose.sanitized();
-    let ctrl_ads = controller.ads_blend();
-    let non_ads_pose = CombatViewmodelPose::new(0.0, clean_pose.melee_t, clean_pose.grenade_t);
-    let damp = (1.0 - 0.8 * ctrl_ads).clamp(0.2, 1.0);
-    let damped_base = (
-        [
-            if base_feel.0[0].is_finite() { base_feel.0[0] * damp } else { 0.0 },
-            if base_feel.0[1].is_finite() { base_feel.0[1] * damp } else { 0.0 },
-            if base_feel.0[2].is_finite() { base_feel.0[2] * damp } else { 0.0 },
-        ],
-        [
-            if base_feel.1[0].is_finite() { base_feel.1[0] * damp } else { 0.0 },
-            if base_feel.1[1].is_finite() { base_feel.1[1] * damp } else { 0.0 },
-            if base_feel.1[2].is_finite() { base_feel.1[2] * damp } else { 0.0 },
-        ],
-    );
-    let (combat_pos, combat_rot) =
-        apply_combat_pose_to_feel(controller.class().to_family(), damped_base, non_ads_pose);
-    let (feel_pos, feel_rot) = controller.evaluate_offset();
-    clamp_viewmodel_offset_near_plane_safe(
-        [
-            combat_pos[0] + feel_pos[0],
-            combat_pos[1] + feel_pos[1],
-            combat_pos[2] + feel_pos[2],
-        ],
-        [
-            combat_rot[0] + feel_rot[0],
-            combat_rot[1] + feel_rot[1],
-            combat_rot[2] + feel_rot[2],
-        ],
-    )
 }
 
 /// Builds a clean-room procedural first-person pose for Maya's native `Hands_Siren` skeleton (**UNVERIFIED** host
@@ -4842,12 +4664,12 @@ mod w2_tests {
     #[test]
     fn ads_rig_camera_offset_and_apply_combat_pose_to_arms_root_move_locked_rig_rigidly() {
         let expected_ads = [
-            (WeaponFamily::Pistol, [-2.0f32, -7.2, 2.6]),
-            (WeaponFamily::Smg, [-2.5, -7.8, 2.8]),
-            (WeaponFamily::AssaultRifle, [-3.0, -8.2, 3.0]),
-            (WeaponFamily::SniperRifle, [-3.5, -8.4, 3.2]),
-            (WeaponFamily::Shotgun, [-2.5, -7.8, 2.8]),
-            (WeaponFamily::Launcher, [-2.0, -7.0, 2.4]),
+            (WeaponFamily::Pistol, [-3.5f32, -11.2, 4.4]),
+            (WeaponFamily::Smg, [-4.0, -11.4, 4.6]),
+            (WeaponFamily::AssaultRifle, [-4.5, -11.8, 4.9]),
+            (WeaponFamily::SniperRifle, [-5.0, -12.0, 5.2]),
+            (WeaponFamily::Shotgun, [-4.0, -11.5, 4.6]),
+            (WeaponFamily::Launcher, [-3.0, -10.4, 3.8]),
         ];
         for (family, want_pos) in expected_ads {
             let (pos, rot) = ads_rig_camera_offset(family, CombatViewmodelPose::new(1.0, 0.0, 0.0));
@@ -4903,9 +4725,9 @@ mod w2_tests {
         let [fwd, right, up] = rotator_axes(view.rotation);
         for axis in 0..3 {
             let expected = arms_root.translation[axis]
-                + fwd[axis] * (-3.0)
-                + right[axis] * (-8.2)
-                + up[axis] * 3.0;
+                + fwd[axis] * (-4.5)
+                + right[axis] * (-11.8)
+                + up[axis] * 4.9;
             assert!(
                 (ads_root.translation[axis] - expected).abs() < 1e-6,
                 "axis {axis}: got {}, expected {expected}",
@@ -5596,52 +5418,7 @@ mod w2_viewmodel_feel_tests {
     }
 
     #[test]
-    fn feel_controller_handles_equip_raise_reload_dip_recoil_recovery_and_near_plane_safety() {
-        let mut ctrl = ViewmodelFeelController::new(WeaponViewmodelClass::Shotgun);
-        ctrl.trigger_equip_raise();
-        assert!((ctrl.equip_blend() - 1.0).abs() < 1e-5);
-        let (start_pos, start_rot) = ctrl.evaluate_offset();
-        assert!(start_pos[2] < -8.0, "equip start must dip below ready height: {start_pos:?}");
-        assert!(start_rot[0] < -0.35, "equip start must pitch down: {start_rot:?}");
-
-        // Raise over 1.2 s -> settles cleanly to neutral ready pose.
-        for _ in 0..72 {
-            ctrl.step(1.0 / 60.0, 0.0, 0.0, false, 0.0);
-        }
-        assert!(ctrl.equip_blend() < 0.01, "equip raise must settle near 0.0, got {}", ctrl.equip_blend());
-
-        // Reload dip lowers and rolls the weapon, then recovers cleanly once reload finishes.
-        for _ in 0..45 {
-            ctrl.step(1.0 / 60.0, 1.0, 1.0, true, 1.0);
-        }
-        assert!(ctrl.reload_blend() > 0.90);
-        // Reload suppresses ADS and sprint blends.
-        assert!(ctrl.ads_blend() < 0.15 && ctrl.sprint_blend() < 0.15);
-        let (rl_pos, rl_rot) = ctrl.evaluate_offset();
-        assert!(rl_pos[2] < -4.0 && rl_rot[2] > 0.25);
-
-        for _ in 0..90 {
-            ctrl.step(1.0 / 60.0, 0.0, 0.0, false, 0.0);
-        }
-        assert!(ctrl.reload_blend() < 0.01);
-
-        // Recoil pitch/roll/kickback kicks up & back, then smoothly recovers to 0.0 without NaN or near-plane clip.
-        ctrl.apply_recoil_kick(0.18, 0.12, 3.0, 0.0);
-        ctrl.step(1.0 / 60.0, 0.0, 0.0, false, 0.0);
-        let peak_pitch = ctrl.recoil_pitch_rad();
-        let peak_roll = ctrl.recoil_roll_rad();
-        assert!(peak_pitch > 0.05, "recoil pitch kick must register: {peak_pitch}");
-        assert!(peak_roll > 0.02, "recoil roll kick must register: {peak_roll}");
-
-        for _ in 0..120 {
-            ctrl.step(1.0 / 60.0, 0.0, 0.0, false, 0.0);
-            let (p, r) = ctrl.evaluate_offset();
-            assert!(p.iter().all(|c| c.is_finite()) && r.iter().all(|c| c.is_finite()));
-            assert!(p[0] >= VIEWMODEL_MIN_FORWARD_OFFSET_UU);
-        }
-        assert!(ctrl.recoil_pitch_rad().abs() < 1e-4);
-        assert!(ctrl.recoil_roll_rad().abs() < 1e-4);
-
+    fn near_plane_safety_clamps_extreme_and_nan_viewmodel_offsets() {
         // Extreme / NaN inputs never clip past the camera near plane or produce NaN.
         let (clamped_pos, clamped_rot) = clamp_viewmodel_offset_near_plane_safe(
             [-999.0, f32::NAN, f32::INFINITY],
@@ -5656,18 +5433,131 @@ mod w2_viewmodel_feel_tests {
 
         let safe_abs = ensure_camera_space_pos_past_near_plane([-10.0, f32::NAN, 5.0], 3.0);
         assert_eq!(safe_abs, [VIEWMODEL_CAMERA_NEAR_PLANE_UU, 0.0, 5.0]);
+    }
 
-        // Combined helper stays finite and near-plane safe with NaN base_feel + active combat pose.
-        ctrl.set_class(WeaponViewmodelClass::SniperRifle, false);
-        for _ in 0..45 {
-            ctrl.step(1.0 / 60.0, 1.0, 0.0, false, 0.0);
+    #[test]
+    fn ads_rig_camera_offset_does_not_double_smoothstep() {
+        for family in [
+            WeaponFamily::Pistol,
+            WeaponFamily::Smg,
+            WeaponFamily::AssaultRifle,
+            WeaponFamily::SniperRifle,
+            WeaponFamily::Shotgun,
+            WeaponFamily::Launcher,
+        ] {
+            let (full_pos, full_rot) = ads_rig_camera_offset(family, CombatViewmodelPose::new(1.0, 0.0, 0.0));
+            assert_eq!(full_rot, [0.0; 3]);
+            // At ads_blend = 0.25, linear weight must equal exact 0.25 * full_pos (NOT smoothstep(0.25) = 0.15625!).
+            let (q_pos, _) = ads_rig_camera_offset(family, CombatViewmodelPose::new(0.25, 0.0, 0.0));
+            for axis in 0..3 {
+                let expected = full_pos[axis] * 0.25;
+                assert!(
+                    (q_pos[axis] - expected).abs() < 1e-5,
+                    "{family:?} axis {axis}: ads_rig_camera_offset must NOT double-smoothstep (expected {expected}, got {})",
+                    q_pos[axis]
+                );
+            }
+            // At ads_blend = 0.75, exact 0.75 * full_pos (NOT smoothstep(0.75) = 0.84375!).
+            let (t_pos, _) = ads_rig_camera_offset(family, CombatViewmodelPose::new(0.75, 0.0, 0.0));
+            for axis in 0..3 {
+                let expected = full_pos[axis] * 0.75;
+                assert!(
+                    (t_pos[axis] - expected).abs() < 1e-5,
+                    "{family:?} axis {axis}: expected linear 0.75x ({expected}), got {}",
+                    t_pos[axis]
+                );
+            }
         }
-        let (comb_pos, comb_rot) = combine_feel_with_combat_pose(
-            &ctrl,
-            ([f32::NAN, 100.0, -100.0], [f32::INFINITY, 0.0, 0.0]),
-            CombatViewmodelPose::new(1.0, 0.4, 0.2),
+
+        // Socket-aware + native Sight_Idle deduplication avoids double-shifting on top of Sight_Idle.
+        let (sock_pos, _) = ads_rig_camera_offset_for_arms(
+            WeaponFamily::Pistol,
+            CombatViewmodelPose::new(1.0, 0.0, 0.0),
+            Some([-1.0, -4.0, 1.5]),
+            Some([25.0, 10.0, -4.0]),
         );
-        assert!(comb_pos.iter().all(|c| c.is_finite()) && comb_rot.iter().all(|c| c.is_finite()));
-        assert!(comb_pos[0] >= VIEWMODEL_MIN_FORWARD_OFFSET_UU);
+        // EyeSocket at Y=+10, Z=-4 wants [-10, +4] total; Sight_Idle already gave [-4, +1.5], so residual is [-6, +2.5].
+        assert!((sock_pos[1] - (-6.0)).abs() < 1e-5, "dy residual={}", sock_pos[1]);
+        assert!((sock_pos[2] - 2.5).abs() < 1e-5, "dz residual={}", sock_pos[2]);
+    }
+
+    #[test]
+    fn native_arms_suppresses_procedural_reload_and_equip_dip_and_no_double_sway() {
+        use crate::anim::arms::{Arms, ArmsLayer, NativeHandsClips, NativeWeaponClips};
+        use crate::anim::pose::Skeleton;
+        use crate::anim::tree::{ClipLibrary, TreeDef};
+        use crate::loadout::WeaponFeel;
+        use ow_assets::animation::BoundClip;
+        use ow_assets::skeletal::{Bone, BoneTransform, SkeletalMesh};
+
+        // 1. WeaponFeel suppresses procedural reload_offset and equip_dip when native_arms_active is true.
+        let mut feel = WeaponFeel::new();
+        feel.set_native_arms_active(true);
+        feel.kick_equip();
+        feel.set_reload_progress(Some(0.5));
+        let (feel_pos, feel_rot) = feel.local_offset();
+        assert_eq!(feel_pos, [0.0; 3], "native arms must zero procedural reload/equip translation");
+        assert_eq!(feel_rot, [0.0; 3], "native arms must zero procedural reload/equip rotation");
+
+        // 2. PlayWorld's single ADS-damped ViewModelSway is damped to 0.1x at full ADS.
+        let mut hip_sway = ViewModelSway::new();
+        let mut ads_sway = ViewModelSway::new();
+        hip_sway.step(1.0 / 60.0, 0.04, 0.02, 0.0);
+        ads_sway.step(1.0 / 60.0, 0.04, 0.02, 1.0);
+        let (hip_sp, hip_sr) = hip_sway.local_offset();
+        let (ads_sp, ads_sr) = ads_sway.local_offset();
+        assert!((ads_sr[1] / hip_sr[1] - 0.1).abs() < 1e-4, "ADS sway yaw must be damped to 0.1x");
+        assert!((ads_sp[1] / hip_sp[1] - 0.1).abs() < 1e-4, "ADS sway pos must be damped to 0.1x");
+
+        // 3. ArmsLayer::combined_camera_offset applies PlayWorld's feel_offset ONCE with NO second undamped sway!
+        let id = [0.0f32, 0.0, 0.0, 1.0];
+        let mesh = SkeletalMesh::new(
+            vec![Bone::new("Camera", None, BoneTransform::new(id, [0.0; 3]))],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let skeleton = Skeleton::new(&mesh).expect("skeleton");
+        let idle = BoundClip::new("Idle", 30.0, 2, vec![Some(vec![BoneTransform::new(id, [0.0; 3]); 2])]);
+        let mut by_family = DetMap::new();
+        by_family.insert(
+            WeaponFamily::Pistol,
+            NativeWeaponClips {
+                idle: Some(idle),
+                ..NativeWeaponClips::default()
+            },
+        );
+        let arms = Arms::from_native_clips(
+            mesh,
+            skeleton,
+            TreeDef::empty("Syn.NoDoubleSway"),
+            ClipLibrary::new(),
+            Vec::new(),
+            0,
+            NativeHandsClips {
+                by_family,
+                anim_set_count: 1,
+                sequence_count: 1,
+                ..NativeHandsClips::default()
+            },
+        )
+        .expect("native arms");
+        let mut layer = ArmsLayer::new(arms);
+        // Even if the retained compat sway struct were stepped, ArmsLayer must NOT add a duplicate sway on top!
+        layer.viewmodel_sway_mut().step(1.0 / 60.0, 0.08, 0.04, 0.0);
+        layer.set_feel_offset((ads_sp, ads_sr));
+        let origin = layer.effective_arms_origin_offset();
+        let (comb_pos, comb_rot) = layer.combined_camera_offset();
+        for axis in 0..3 {
+            assert!(
+                (comb_pos[axis] - (origin[axis] + ads_sp[axis])).abs() < 1e-6,
+                "ArmsLayer must apply feel_offset once without duplicate sway on pos[{axis}]"
+            );
+            assert!(
+                (comb_rot[axis] - ads_sr[axis]).abs() < 1e-6,
+                "ArmsLayer must apply feel_offset once without duplicate sway on rot[{axis}]"
+            );
+        }
     }
 }
