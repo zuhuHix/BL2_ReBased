@@ -57,6 +57,7 @@
 //! ambient light, and the baked light maps where read.
 
 use ow_assets::mesh::MeshLod;
+use ow_core::num::{cos_f64, sin_f64, sqrt_f64};
 use ow_core::{DetMap, DetSet};
 
 use crate::frame::{self, Affine, Mat4, ToEngine, Ue3Matrix};
@@ -171,6 +172,48 @@ pub const HIDDEN_COLLISION_SOURCES: [&str; 3] = [
     "TheWorld.PersistentLevel.StaticMeshActor_690.StaticMeshComponent_2968",
     "TheWorld.PersistentLevel.StaticMeshCollectionActor_27.StaticMeshActor_SMC_544",
 ];
+/// Stray Scaleform menu background mesh placed in world packages (`UNVERIFIED` host visual policy).
+pub const HIDDEN_FLASH_MENU_BACKGROUND_MESH: &str = "FX_Shared_Mesh.Meshes.FlashMenuBackground";
+
+/// Strict default-deny allowlist of `DecalActor` / `DecalComponent` materials whose projection and
+/// inverse-luminance dark-ink blend are calibrated for Sanctuary (`SANCTUARY_SCENE_IMPORT_GAPS.md` round 3;
+/// `UNVERIFIED` host visual approximation). All other decal materials are denied by default so unverified
+/// projections never pollute walls with artifacts.
+pub const ALLOWLISTED_DECAL_MATERIALS: &[&str] = &[crate::material::DMAT_GRAFITTO_BURRITO_PATH];
+
+/// Small forward surface bias along `HitNormal` (UE3 uu) preventing z-fighting between projected decal quads
+/// and underlying reverse-Z wall meshes (`UNVERIFIED` host visual approximation).
+pub const DECAL_SURFACE_BIAS_UU: f32 = 1.5;
+
+/// Sanity upper bound on a projected decal's width/height in UE3 uu (`UNVERIFIED` host guard).
+pub const DECAL_MAX_DIMENSION_UU: f32 = 4_096.0;
+
+/// Whether `material` is explicitly allowlisted for `DecalActor` quad projection (default-deny).
+pub fn is_allowlisted_decal_material(material: &str) -> bool {
+    let short = strip_package_prefix(material);
+    ALLOWLISTED_DECAL_MATERIALS
+        .iter()
+        .any(|allowed| short.eq_ignore_ascii_case(allowed))
+}
+
+/// Decoded UE3 `DecalActor` / `DecalComponent` projection quad input (`UNVERIFIED` host approximation).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecalProjection {
+    pub level: String,
+    pub material: String,
+    pub texture: String,
+    pub hit_location: [f32; 3],
+    pub hit_normal: [f32; 3],
+    pub hit_tangent: [f32; 3],
+    pub hit_binormal: [f32; 3],
+    pub width: f32,
+    pub height: f32,
+    pub tile_x: f32,
+    pub tile_y: f32,
+    pub offset_x: f32,
+    pub offset_y: f32,
+    pub decal_rotation_deg: f32,
+}
 
 fn strip_package_prefix(path: &str) -> &str {
     path.rsplit_once(':').map_or(path, |(_, tail)| tail)
@@ -225,7 +268,9 @@ pub fn hidden_visual_mesh(
             .flatten()
             .any(|m| !is_collision_or_editor_material(m));
     }
-    if mesh.eq_ignore_ascii_case(HIDDEN_VISUAL_MESH) {
+    if mesh.eq_ignore_ascii_case(HIDDEN_VISUAL_MESH)
+        || mesh.eq_ignore_ascii_case(HIDDEN_FLASH_MENU_BACKGROUND_MESH)
+    {
         return true;
     }
     if mesh.eq_ignore_ascii_case(HIDDEN_CLOUD_MESH)
@@ -917,7 +962,14 @@ impl MaterialSlot {
             slot.diffuse_tint = info.diffuse_tint;
             slot.emissive_color = info.emissive_color;
             slot.specular_color = info.specular_color;
-            slot.specular_power = info.specular_power;
+            slot.specular_power = if info.is_master_world()
+                && !info.unlit()
+                && matches!(info.blend, Blend::Opaque | Blend::Masked)
+            {
+                crate::material::pack_master_world_vcolor_specular_power(info.specular_power)
+            } else {
+                info.specular_power
+            };
             slot.snow_overlay = info.snow_overlay;
             for nrm in &info.normal_candidates {
                 if !slot.normal_candidates.iter().any(|c| c.path == *nrm) {
@@ -969,6 +1021,21 @@ impl MaterialSlot {
                 {
                     slot.constant = Some(info.diffuse_tint);
                 }
+            }
+            // Keep `SkyboxMountainSnow_Dif` attached as a secondary diffuse candidate on `Mat_MountainDistant`
+            // so `render.rs` can bind both rock (`SkyboxMountain_Dif`) and snow (`SkyboxMountainSnow_Dif`) layers.
+            if crate::material::is_mountain_distant_slot(path)
+                && let Some(snow_tex) = info.cooked_textures.iter().find(|t| {
+                    strip_package_prefix(t)
+                        .eq_ignore_ascii_case(crate::material::MAT_MOUNTAIN_SNOW_TEXTURE)
+                })
+                && !slot.diffuse.iter().any(|c| c.path == *snow_tex)
+            {
+                slot.diffuse.push(DiffuseCandidate {
+                    path: snow_tex.clone(),
+                    priority: -10,
+                    stub: is_stub(snow_tex),
+                });
             }
         }
         slot
@@ -1429,15 +1496,283 @@ impl DrawPlan {
                 dynamic_placements.insert(export_key, mapped);
             }
         }
-        DrawPlan {
+        let mut plan = DrawPlan {
             meshes,
             slots,
             lightings,
             batches: batch_vec,
             dynamic_placements,
             stats,
+        };
+        if let Some(lib) = library
+            && !lib.decals.is_empty()
+        {
+            append_allowlisted_decal_quads(&mut plan, &lib.decals, excluded_levels);
         }
+        plan
     }
+}
+
+/// Builds a unit decal quad mesh in local XY (`[-0.5, +0.5]^2`, normal `+Z`) with UV tiling/offset.
+fn build_decal_quad_mesh(
+    name: &str,
+    tile_x: f32,
+    tile_y: f32,
+    offset_x: f32,
+    offset_y: f32,
+) -> MeshData {
+    let tx = if tile_x.is_finite() && tile_x.abs() > 1e-4 {
+        tile_x
+    } else {
+        1.0
+    };
+    let ty = if tile_y.is_finite() && tile_y.abs() > 1e-4 {
+        tile_y
+    } else {
+        1.0
+    };
+    let ox = if offset_x.is_finite() { offset_x } else { 0.0 };
+    let oy = if offset_y.is_finite() { offset_y } else { 0.0 };
+    let corners = [
+        ([-0.5, -0.5, 0.0], [ox, oy]),
+        ([0.5, -0.5, 0.0], [ox + tx, oy]),
+        ([0.5, 0.5, 0.0], [ox + tx, oy + ty]),
+        ([-0.5, 0.5, 0.0], [ox, oy + ty]),
+    ];
+    let vertices = corners
+        .map(|(position, uv)| Vertex {
+            position,
+            normal: [0.0, 0.0, 1.0],
+            uv,
+            lightmap_uv: uv,
+        })
+        .to_vec();
+    MeshData {
+        path: name.to_string(),
+        vertices,
+        indices: vec![0, 1, 2, 0, 2, 3],
+        sections: vec![SectionRange {
+            first_index: 0,
+            index_count: 6,
+        }],
+        lightmap_uvs: false,
+    }
+}
+
+/// Builds an orthonormal world-space [`Instance`] projecting `decal` onto its hit surface, shifted
+/// forward by [`DECAL_SURFACE_BIAS_UU`] along `hit_normal` to prevent reverse-Z fighting (`UNVERIFIED`).
+///
+/// Refuses non-allowlisted decal materials (default-deny), non-finite coordinates, degenerate normals,
+/// or out-of-bounds dimensions.
+pub fn build_decal_quad_instance(decal: &DecalProjection) -> Option<Instance> {
+    if !is_allowlisted_decal_material(&decal.material) {
+        return None;
+    }
+    if !(decal.width.is_finite()
+        && decal.height.is_finite()
+        && decal.width > 1e-2
+        && decal.height > 1e-2
+        && decal.width <= DECAL_MAX_DIMENSION_UU
+        && decal.height <= DECAL_MAX_DIMENSION_UU)
+    {
+        return None;
+    }
+    if !decal.hit_location.iter().all(|v| v.is_finite())
+        || !decal.hit_normal.iter().all(|v| v.is_finite())
+        || !decal.hit_tangent.iter().all(|v| v.is_finite())
+        || !decal.hit_binormal.iter().all(|v| v.is_finite())
+    {
+        return None;
+    }
+    let dot3 = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let cross3 = |a: [f64; 3], b: [f64; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let norm3 = |v: [f64; 3]| -> Option<[f64; 3]> {
+        let l2 = dot3(v, v);
+        if !(l2.is_finite() && l2 > 1e-10) {
+            return None;
+        }
+        let inv = 1.0 / sqrt_f64(l2);
+        Some([v[0] * inv, v[1] * inv, v[2] * inv])
+    };
+
+    let n = norm3(decal.hit_normal.map(f64::from))?;
+    let raw_t = decal.hit_tangent.map(f64::from);
+    let t_dot_n = dot3(raw_t, n);
+    let t_proj = [
+        raw_t[0] - n[0] * t_dot_n,
+        raw_t[1] - n[1] * t_dot_n,
+        raw_t[2] - n[2] * t_dot_n,
+    ];
+    let mut t = norm3(t_proj).or_else(|| {
+        let up = if n[2].abs() > 0.9 {
+            [1.0, 0.0, 0.0]
+        } else {
+            [0.0, 0.0, 1.0]
+        };
+        norm3(cross3(up, n))
+    })?;
+    let raw_b = decal.hit_binormal.map(f64::from);
+    let b_dot_n = dot3(raw_b, n);
+    let b_dot_t = dot3(raw_b, t);
+    let b_proj = [
+        raw_b[0] - n[0] * b_dot_n - t[0] * b_dot_t,
+        raw_b[1] - n[1] * b_dot_n - t[1] * b_dot_t,
+        raw_b[2] - n[2] * b_dot_n - t[2] * b_dot_t,
+    ];
+    let mut b = norm3(b_proj).or_else(|| norm3(cross3(n, t)))?;
+
+    if decal.decal_rotation_deg.is_finite() && decal.decal_rotation_deg.abs() > 1e-4 {
+        let rad = f64::from(decal.decal_rotation_deg) * (std::f64::consts::PI / 180.0);
+        let c = cos_f64(rad);
+        let s = sin_f64(rad);
+        let t_rot = [
+            t[0] * c + b[0] * s,
+            t[1] * c + b[1] * s,
+            t[2] * c + b[2] * s,
+        ];
+        let b_rot = [
+            -t[0] * s + b[0] * c,
+            -t[1] * s + b[1] * c,
+            -t[2] * s + b[2] * c,
+        ];
+        t = t_rot;
+        b = b_rot;
+    }
+
+    let w = f64::from(decal.width);
+    let h = f64::from(decal.height);
+    let bias = f64::from(DECAL_SURFACE_BIAS_UU);
+    let center = [
+        f64::from(decal.hit_location[0]) + n[0] * bias,
+        f64::from(decal.hit_location[1]) + n[1] * bias,
+        f64::from(decal.hit_location[2]) + n[2] * bias,
+    ];
+    let affine = Affine {
+        rows: [
+            [t[0] * w, t[1] * w, t[2] * w],
+            [b[0] * h, b[1] * h, b[2] * h],
+            n,
+        ],
+        translation: center,
+    };
+    if !affine.is_finite() {
+        return None;
+    }
+    Some(Instance::new(&affine))
+}
+
+/// Appends allowlisted `DecalActor` projection quads to `plan` (default-deny for unverified decal
+/// materials, skipping any decal whose owning sublevel matches `excluded_levels`; `UNVERIFIED`).
+/// Returns the number of decal quad instances appended.
+pub fn append_allowlisted_decal_quads(
+    plan: &mut DrawPlan,
+    decals: &[DecalProjection],
+    excluded_levels: &[String],
+) -> usize {
+    if decals.is_empty() {
+        return 0;
+    }
+    let mut unit_mesh_id: Option<u32> = None;
+    let mut slot_by_key: DetMap<(String, String), u32> = DetMap::new();
+    let mut grouped: DetMap<(u32, u32), Vec<Instance>> = DetMap::new();
+    let mut appended = 0usize;
+
+    for decal in decals {
+        if excluded_levels
+            .iter()
+            .any(|ex| ex.eq_ignore_ascii_case(&decal.level))
+        {
+            continue;
+        }
+        if decal.texture.is_empty() {
+            continue;
+        }
+        let Some(inst) = build_decal_quad_instance(decal) else {
+            continue;
+        };
+        let default_uv = (decal.tile_x - 1.0).abs() < 1e-4
+            && (decal.tile_y - 1.0).abs() < 1e-4
+            && decal.offset_x.abs() < 1e-4
+            && decal.offset_y.abs() < 1e-4;
+        let mesh_id = if default_uv {
+            *unit_mesh_id.get_or_insert_with(|| {
+                plan.meshes.push(build_decal_quad_mesh(
+                    "OpenWillow.DecalQuad.Unit",
+                    1.0,
+                    1.0,
+                    0.0,
+                    0.0,
+                ));
+                u32::try_from(plan.meshes.len() - 1).unwrap_or(u32::MAX)
+            })
+        } else {
+            plan.meshes.push(build_decal_quad_mesh(
+                "OpenWillow.DecalQuad.Tiled",
+                decal.tile_x,
+                decal.tile_y,
+                decal.offset_x,
+                decal.offset_y,
+            ));
+            u32::try_from(plan.meshes.len() - 1).unwrap_or(u32::MAX)
+        };
+        let mat_key = (
+            decal.material.to_ascii_lowercase(),
+            decal.texture.to_ascii_lowercase(),
+        );
+        let slot_id = *slot_by_key.entry(mat_key).or_insert_with(|| {
+            plan.slots.push(MaterialSlot {
+                path: decal.material.clone(),
+                diffuse: vec![DiffuseCandidate {
+                    path: decal.texture.clone(),
+                    priority: 100,
+                    stub: is_stub(&decal.texture),
+                }],
+                constant: None,
+                blend: Blend::Translucent,
+                unlit: true,
+                clip: DEFAULT_CLIP,
+                sky: None,
+                normal_candidates: Vec::new(),
+                emissive_candidates: Vec::new(),
+                specular_candidates: Vec::new(),
+                diffuse_tint: [1.0, 1.0, 1.0],
+                emissive_color: [0.0, 0.0, 0.0],
+                specular_color: DEFAULT_DIELECTRIC_SPECULAR_COLOR,
+                specular_power: DEFAULT_SPECULAR_POWER,
+                snow_overlay: [0.0, 0.0, 0.0, 0.0],
+            });
+            u32::try_from(plan.slots.len() - 1).unwrap_or(u32::MAX)
+        });
+        grouped.entry((mesh_id, slot_id)).or_default().push(inst);
+        appended += 1;
+    }
+
+    for ((mesh_id, slot_id), instances) in grouped {
+        let local = plan
+            .meshes
+            .get(mesh_id as usize)
+            .and_then(MeshData::local_bounds);
+        let bounds = instances_world_bounds(local, &instances);
+        plan.batches.push(Batch {
+            key: BatchKey {
+                mesh: mesh_id,
+                section: 0,
+                material: Some(slot_id),
+                lighting: None,
+                two_sided: true,
+                mirrored: false,
+            },
+            instances,
+            bounds,
+        });
+    }
+    appended
 }
 
 #[cfg(test)]
@@ -1671,5 +2006,171 @@ mod l6_7_tests {
             }
         }
         assert_eq!((occluded_count, df_count, none_count), (1, 1, 1));
+    }
+
+    #[test]
+    fn flash_menu_background_mesh_is_hidden_cleanly() {
+        assert!(hidden_visual_mesh(
+            HIDDEN_FLASH_MENU_BACKGROUND_MESH,
+            &[Some("FX_Shared_Mesh.Materials.Mat_FlashMenuBaseBackground".into())],
+            "TheWorld.PersistentLevel.StaticMeshActor_1.StaticMeshComponent_1",
+            Some("Sanctuary_P"),
+            false,
+        ));
+        assert!(hidden_visual_mesh(
+            "Sanctuary_P:FX_Shared_Mesh.Meshes.FlashMenuBackground",
+            &[],
+            "TheWorld.PersistentLevel.StaticMeshActor_2.StaticMeshComponent_2",
+            None,
+            false,
+        ));
+        // Unrelated regular mesh is unaffected.
+        assert!(!hidden_visual_mesh(
+            "Prop_SancBuildings.Meshes.SancWall_01",
+            &[Some("Prop_SancBuildings.Material.Mati_SancBuild1a".into())],
+            "TheWorld.PersistentLevel.StaticMeshActor_3.StaticMeshComponent_3",
+            Some("Sanctuary_P"),
+            false,
+        ));
+    }
+
+    #[test]
+    fn master_world_slot_packs_vcolor_flag_and_mountain_distant_attaches_snow_tex() {
+        use crate::material::{
+            MAT_MOUNTAIN_DISTANT_PATH, MAT_MOUNTAIN_ROCK_TEXTURE, MAT_MOUNTAIN_SNOW_TEXTURE,
+            MASTER_WORLD_PATH, MaterialInfo, MaterialLibrary,
+            unpack_specular_power_and_master_world,
+        };
+
+        let (mut s, _, _, _) = synth_scene_with_three_placements();
+        s.materials.insert(
+            "Prop_SancBuildings_02.Material.Mati_Wall".into(),
+            SceneMaterial {
+                class: "Engine.MaterialInstanceConstant".into(),
+                parent: Some(MASTER_WORLD_PATH.into()),
+                textures: Vec::new(),
+                two_sided: Some(false),
+                status: MaterialStatus::Read,
+            },
+        );
+        s.materials.insert(
+            MAT_MOUNTAIN_DISTANT_PATH.into(),
+            SceneMaterial {
+                class: "Engine.Material".into(),
+                parent: None,
+                textures: Vec::new(),
+                two_sided: Some(true),
+                status: MaterialStatus::Read,
+            },
+        );
+
+        let mut lib = MaterialLibrary::default();
+        let mut mw_info = MaterialInfo::empty();
+        mw_info.base = Some(MASTER_WORLD_PATH.into());
+        mw_info.blend = Blend::Opaque;
+        mw_info.specular_power = 32.0;
+        lib.materials
+            .insert("Prop_SancBuildings_02.Material.Mati_Wall".into(), mw_info);
+
+        let mut md_info = MaterialInfo::empty();
+        md_info.base = Some(MAT_MOUNTAIN_DISTANT_PATH.into());
+        md_info.blend = Blend::Opaque;
+        md_info.diffuse = DiffuseSource::InspectedFallback(MAT_MOUNTAIN_ROCK_TEXTURE.into());
+        md_info.cooked_textures = vec![
+            MAT_MOUNTAIN_SNOW_TEXTURE.into(),
+            MAT_MOUNTAIN_ROCK_TEXTURE.into(),
+        ];
+        lib.materials
+            .insert(MAT_MOUNTAIN_DISTANT_PATH.into(), md_info);
+
+        let mw_slot = MaterialSlot::new(
+            "Prop_SancBuildings_02.Material.Mati_Wall",
+            s.materials
+                .get("Prop_SancBuildings_02.Material.Mati_Wall")
+                .unwrap(),
+            Some(&lib),
+        );
+        assert_eq!(
+            unpack_specular_power_and_master_world(mw_slot.specular_power),
+            (32.0, true)
+        );
+
+        let md_slot = MaterialSlot::new(
+            MAT_MOUNTAIN_DISTANT_PATH,
+            s.materials.get(MAT_MOUNTAIN_DISTANT_PATH).unwrap(),
+            Some(&lib),
+        );
+        assert_eq!(md_slot.diffuse.len(), 2);
+        assert_eq!(md_slot.diffuse[0].path, MAT_MOUNTAIN_ROCK_TEXTURE);
+        assert_eq!(md_slot.diffuse[1].path, MAT_MOUNTAIN_SNOW_TEXTURE);
+        assert_eq!(
+            pick_from(&md_slot.diffuse, &|_| true).map(|c| c.path.as_str()),
+            Some(MAT_MOUNTAIN_ROCK_TEXTURE)
+        );
+    }
+
+    #[test]
+    fn allowlisted_decal_projection_accepts_grafitto_and_default_denies_unverified() {
+        let (s, _, _, _) = synth_scene_with_three_placements();
+        let mut plan = DrawPlan::build(&s);
+        let base_batches = plan.batches.len();
+
+        let allowlisted = DecalProjection {
+            level: "Synth_P".into(),
+            material: crate::material::DMAT_GRAFITTO_BURRITO_PATH.into(),
+            texture: "Prop_Decals.GraffitoBurrito_Dif".into(),
+            hit_location: [100.0, 200.0, 50.0],
+            hit_normal: [-1.0, 0.0, 0.0],
+            hit_tangent: [0.0, 1.0, 0.0],
+            hit_binormal: [0.0, 0.0, 1.0],
+            width: 320.0,
+            height: 180.0,
+            tile_x: 1.0,
+            tile_y: 1.0,
+            offset_x: 0.0,
+            offset_y: 0.0,
+            decal_rotation_deg: 0.0,
+        };
+        let denied = DecalProjection {
+            material: "Prop_Decals.DMat_WallConcrete_02".into(),
+            ..allowlisted.clone()
+        };
+        let degenerate = DecalProjection {
+            hit_normal: [0.0, 0.0, 0.0],
+            ..allowlisted.clone()
+        };
+        let excluded_level = DecalProjection {
+            level: "Synth_Outer".into(),
+            ..allowlisted.clone()
+        };
+
+        assert!(is_allowlisted_decal_material(
+            "Sanctuary_P:Prop_Decals.DMat_GrafittoBurrito"
+        ));
+        assert!(!is_allowlisted_decal_material("Prop_Decals.DMat_WallConcrete_02"));
+
+        let added = append_allowlisted_decal_quads(
+            &mut plan,
+            &[allowlisted, denied, degenerate, excluded_level],
+            &["Synth_Outer".into()],
+        );
+        assert_eq!(added, 1, "only the valid allowlisted decal must be appended");
+        assert_eq!(plan.batches.len(), base_batches + 1);
+
+        let batch = plan.batches.last().unwrap();
+        assert_eq!(batch.instances.len(), 1);
+        let inst = &batch.instances[0];
+        // Center shifted forward along hit_normal (-X) by DECAL_SURFACE_BIAS_UU.
+        let center = inst.world.apply([0.0, 0.0, 0.0, 1.0]);
+        assert!((center[0] - (100.0 - DECAL_SURFACE_BIAS_UU)).abs() < 1e-4);
+        assert!((center[1] - 200.0).abs() < 1e-4);
+        assert!((center[2] - 50.0).abs() < 1e-4);
+        // Local (+0.5, +0.5, 0) maps to +half_width * tangent (+Y) and +half_height * binormal (+Z).
+        let corner = inst.world.apply([0.5, 0.5, 0.0, 1.0]);
+        assert!((corner[1] - 360.0).abs() < 1e-3);
+        assert!((corner[2] - 140.0).abs() < 1e-3);
+        let slot = &plan.slots[batch.key.material.unwrap() as usize];
+        assert_eq!(slot.blend, Blend::Translucent);
+        assert!(slot.unlit);
     }
 }

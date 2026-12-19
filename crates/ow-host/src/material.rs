@@ -50,12 +50,14 @@ use ow_defs::DefStore;
 use ow_object::heap::{ObjectSpace, Origin};
 use ow_object::ids::{ClassId, ObjRef};
 use ow_object::layout::PropKind;
+use ow_object::prefix::PropertyPrefix;
 use ow_object::value::Value;
 use ow_package::PackageId;
+use ow_package::props::{self, NoArrayTypes, PropEntry, PropValue};
 
 use crate::draw::{
-    Channel, DiffuseCandidate, channel_for_parameter, diffuse_candidates, emissive_candidates,
-    normal_candidates, specular_candidates,
+    Channel, DecalProjection, DiffuseCandidate, channel_for_parameter, diffuse_candidates,
+    emissive_candidates, is_allowlisted_decal_material, normal_candidates, specular_candidates,
 };
 use crate::scene::{
     self, Holder, Scene, SceneMaterial, SceneTexture, read, read_bool, read_float, read_object,
@@ -97,6 +99,36 @@ pub const MAT_FROZEN_LAKE_TEXTURE: &str = "Prop_Glacier.Textures.FrozenLake";
 /// Dedicated material uniform flag bit (`material.flags.y` on non-sky draws) enabling the compiled
 /// `Mat_FrozenLake` parallax-ice + `OverrideVertexColors` shoreline snow shader in `render.rs`.
 pub const MATERIAL_FLAG_FROZEN_LAKE: u32 = 1 << 0;
+/// Dedicated material uniform flag bit (`material.flags.y` on non-sky draws) enabling 3-channel
+/// R/G/B mask colorization for Roland's HQ holographic `Mat_WorldMap` (`UNVERIFIED` host approximation).
+pub const MATERIAL_FLAG_WORLD_MAP: u32 = 1 << 1;
+/// Dedicated material uniform flag bit (`material.flags.y` on non-sky draws) enabling world-up
+/// rock/snow layer blending for `Prop_Glacier.Materials.Mat_MountainDistant` (`UNVERIFIED` host approximation).
+pub const MATERIAL_FLAG_MOUNTAIN_DISTANT: u32 = 1 << 2;
+/// Dedicated material uniform flag bit (`material.flags.y` on non-sky draws) enabling subtle
+/// `OverrideVertexColors` modulation on non-FrozenLake `Master_World` meshes (`UNVERIFIED` host approximation).
+pub const MATERIAL_FLAG_MASTER_WORLD_VCOLOR: u32 = 1 << 3;
+/// Dedicated material uniform flag bit (`material.flags.y` on non-sky draws) enabling allowlisted
+/// inverse-luminance dark-ink graffiti shading for `Prop_Decals.DMat_GrafittoBurrito` (`UNVERIFIED`).
+pub const MATERIAL_FLAG_GRAFITTO_DECAL: u32 = 1 << 4;
+/// Base path for BL2's shared world environment master shader.
+pub const MASTER_WORLD_PATH: &str = "Common_Materials.Environment.Master_World";
+/// Roland's HQ holographic map table material (`Prop_Electronics.Materials.Mat_WorldMap`).
+pub const MAT_WORLD_MAP_PATH: &str = "Prop_Electronics.Materials.Mat_WorldMap";
+/// 3-channel mask atlas for [`MAT_WORLD_MAP_PATH`] (R=land/contours, G=grid, B=markers).
+pub const MAT_WORLD_MAP_TEXTURE: &str = "Prop_Electronics.Textures.WorldMap_Comp";
+/// Distant skybox mountain material (`Prop_Glacier.Materials.Mat_MountainDistant`).
+pub const MAT_MOUNTAIN_DISTANT_PATH: &str = "Prop_Glacier.Materials.Mat_MountainDistant";
+/// Cooked rock-and-snow base diffuse for [`MAT_MOUNTAIN_DISTANT_PATH`].
+pub const MAT_MOUNTAIN_ROCK_TEXTURE: &str = "Prop_Skybox.Textures.SkyboxMountain_Dif";
+/// Cooked snow-cap diffuse for [`MAT_MOUNTAIN_DISTANT_PATH`].
+pub const MAT_MOUNTAIN_SNOW_TEXTURE: &str = "Prop_Skybox.Textures.SkyboxMountainSnow_Dif";
+/// Allowlisted Sanctuary street graffiti decal material (`SANCTUARY_SCENE_IMPORT_GAPS.md` round 3; `UNVERIFIED`).
+pub const DMAT_GRAFITTO_BURRITO_PATH: &str = "Prop_Decals.DMat_GrafittoBurrito";
+/// Exact power-of-two magnitude offset packed into `MaterialSlot::specular_power` (preserving the negative
+/// `allow_fog == false` sign bit and `[4..=128]` exponent verbatim) to signal `Master_World` vertex-color
+/// modulation without changing `MaterialSlot`'s struct layout (`UNVERIFIED`).
+pub const MASTER_WORLD_VCOLOR_SPEC_POWER_OFFSET: f32 = 1024.0;
 /// Calibrated shoreline snow overlay weight for `Prop_Glacier.Materials.Mat_FrozenLake` when its
 /// cooked textures include `Prop_Terrain.Textures.Snow_Dif` (UNVERIFIED host visual calibration).
 const MAT_FROZEN_LAKE_SNOW_COVERAGE: f32 = 0.65;
@@ -274,9 +306,9 @@ pub const INSPECTED_COLOR_FALLBACKS: &[InspectedColorFallback] = &[
         emissive: None,
     },
     InspectedColorFallback {
-        material: "Prop_Glacier.Materials.Mat_MountainDistant",
+        material: MAT_MOUNTAIN_DISTANT_PATH,
         base: None,
-        color: "Prop_Skybox.Textures.SkyboxMountainSnow_Dif",
+        color: MAT_MOUNTAIN_ROCK_TEXTURE,
         normal: None,
         emissive: None,
     },
@@ -528,12 +560,20 @@ const INSPECTED_SCENE_RECIPES: &[InspectedSceneRecipe] = &[
     },
 ];
 
-/// Ported from `tools/prepare_level.py` `INSPECTED_DIFFUSE_TINTS` (UNVERIFIED host approximation).
-const INSPECTED_DIFFUSE_TINTS: &[(&str, &str, &str)] = &[(
-    "Common_Materials.Environment.Master_World",
-    "p_diffmod",
-    "Prop_SancBuildings.",
-)];
+/// Ported from `tools/prepare_level.py` `INSPECTED_DIFFUSE_TINTS`, broadened to include
+/// `Prop_SancBuildings_02.` `Master_World` instances alongside `Prop_SancBuildings.` (UNVERIFIED host approximation).
+const INSPECTED_DIFFUSE_TINTS: &[(&str, &str, &str)] = &[
+    (
+        "Common_Materials.Environment.Master_World",
+        "p_diffmod",
+        "Prop_SancBuildings.",
+    ),
+    (
+        "Common_Materials.Environment.Master_World",
+        "p_diffmod",
+        "Prop_SancBuildings_02.",
+    ),
+];
 
 /// Ported from `tools/prepare_level.py` `INSPECTED_UNLIT_CONSTANT_COLORS` (UNVERIFIED host approximation).
 const INSPECTED_UNLIT_CONSTANT_COLORS: &[(&str, &str, &str)] = &[
@@ -1139,6 +1179,14 @@ impl MaterialInfo {
             .map(strip_package_prefix)
             .is_some_and(|b| b.eq_ignore_ascii_case(MAT_FROZEN_LAKE_PATH))
     }
+
+    /// Whether this material chain's base is [`MASTER_WORLD_PATH`].
+    pub fn is_master_world(&self) -> bool {
+        self.base
+            .as_deref()
+            .map(strip_package_prefix)
+            .is_some_and(|b| b.eq_ignore_ascii_case(MASTER_WORLD_PATH))
+    }
 }
 
 /// Whether `path` or `base` identifies `Prop_Glacier.Materials.Mat_FrozenLake` (or a child MIC
@@ -1162,6 +1210,95 @@ pub fn is_frozen_lake_slot(path: &str, diffuse: &[DiffuseCandidate]) -> bool {
     diffuse
         .iter()
         .any(|c| strip_package_prefix(&c.path).eq_ignore_ascii_case(MAT_FROZEN_LAKE_TEXTURE))
+}
+
+/// Whether a material slot is Roland's HQ holographic map table (`Prop_Electronics.Materials.Mat_WorldMap`)
+/// that executes 3-channel R/G/B mask colorization in `render.rs` (`UNVERIFIED`).
+pub fn is_world_map_slot(path: &str) -> bool {
+    strip_package_prefix(path).eq_ignore_ascii_case(MAT_WORLD_MAP_PATH)
+}
+
+/// Whether a material slot is `Prop_Glacier.Materials.Mat_MountainDistant`, which blends cooked rock
+/// (`SkyboxMountain_Dif`) and snow (`SkyboxMountainSnow_Dif`) layers in `render.rs` (`UNVERIFIED`).
+pub fn is_mountain_distant_slot(path: &str) -> bool {
+    strip_package_prefix(path).eq_ignore_ascii_case(MAT_MOUNTAIN_DISTANT_PATH)
+}
+
+/// Whether a material slot is the allowlisted Sanctuary graffiti decal (`Prop_Decals.DMat_GrafittoBurrito`; `UNVERIFIED`).
+pub fn is_grafitto_decal_slot(path: &str) -> bool {
+    strip_package_prefix(path).eq_ignore_ascii_case(DMAT_GRAFITTO_BURRITO_PATH)
+}
+
+/// Packs the `Master_World` `OverrideVertexColors` eligibility bit into `MaterialSlot::specular_power`
+/// while preserving any negative `allow_fog == false` sign bit and `[MIN_SPECULAR_POWER..=MAX_SPECULAR_POWER]`
+/// magnitude cleanly (`UNVERIFIED`).
+pub fn pack_master_world_vcolor_specular_power(spec_power: f32) -> f32 {
+    if !spec_power.is_finite() {
+        return DEFAULT_SPECULAR_POWER + MASTER_WORLD_VCOLOR_SPEC_POWER_OFFSET;
+    }
+    let mag = spec_power.abs();
+    let base_mag = if mag >= MASTER_WORLD_VCOLOR_SPEC_POWER_OFFSET * 0.5 {
+        mag
+    } else {
+        mag + MASTER_WORLD_VCOLOR_SPEC_POWER_OFFSET
+    };
+    if spec_power.is_sign_negative() {
+        -base_mag
+    } else {
+        base_mag
+    }
+}
+
+/// Unpacks `(specular_power_magnitude, is_master_world_vcolor)` from a packed `MaterialSlot::specular_power`.
+pub fn unpack_specular_power_and_master_world(packed: f32) -> (f32, bool) {
+    if !packed.is_finite() {
+        return (DEFAULT_SPECULAR_POWER, false);
+    }
+    let mag = packed.abs();
+    let is_mw = mag >= MASTER_WORLD_VCOLOR_SPEC_POWER_OFFSET * 0.5;
+    let raw = if is_mw {
+        mag - MASTER_WORLD_VCOLOR_SPEC_POWER_OFFSET
+    } else {
+        mag
+    };
+    let clamped = if raw > 0.0 {
+        raw.clamp(MIN_SPECULAR_POWER, MAX_SPECULAR_POWER)
+    } else {
+        DEFAULT_SPECULAR_POWER
+    };
+    (clamped, is_mw)
+}
+
+/// Recalibrates Sanctuary landmark HDR emissive drives on GPU upload for Loop 7's 2.0-wide linear
+/// `TBloomGather` ramp and `exp2(-3 * luma)` luminance-attenuated bloom composite (`UNVERIFIED` host
+/// calibration; preserves `resolve_emissive_color` for metadata inspection while giving neon signs,
+/// string bulbs, and customization swirls readable daylight bloom).
+pub fn bloom_recalibrated_emissive_color(slot_path: &str, base_emissive: [f32; 3]) -> [f32; 3] {
+    if !base_emissive.iter().all(|c| c.is_finite() && *c >= 0.0) {
+        return [0.0; 3];
+    }
+    if base_emissive.iter().all(|&c| c <= 0.0) {
+        return base_emissive;
+    }
+    let short = strip_package_prefix(slot_path);
+    if short.eq_ignore_ascii_case("Prop_Signs_02.Materials.Mat_SanctuaryMoxxis") {
+        // Hot magenta-pink neon tubes clearing the 2.0-wide bloom ramp against Sanctuary daylight (UNVERIFIED).
+        return [6.80, 0.72, 2.30];
+    }
+    if short.eq_ignore_ascii_case("Prop_Carnival.Materials.Mati_LightStrips_01") {
+        // Warm golden carnival bulb glow compensating for LightStrip_Comp's dark linear avg (UNVERIFIED).
+        return [7.80, 5.80, 3.20];
+    }
+    if short.eq_ignore_ascii_case("Prop_Wiretech.MAT_WireXMasWhite") {
+        // Warm amber overhead string-light bulbs preserving [1.0, 0.62, 0.28] hue at 7.2x HDR drive (UNVERIFIED).
+        return [7.20, 4.46, 2.02];
+    }
+    if short.eq_ignore_ascii_case("Prop_CustomizationMachine.Materials.Master_CharacterCustomization")
+    {
+        // Electric cyan swirl display clearing Loop 7's daylight exp2(-3*luma) attenuation (UNVERIFIED).
+        return [0.55, 4.60, 6.40];
+    }
+    base_emissive
 }
 
 /// Default bounded capacity of [`DecodedTextureCache`] inside [`MaterialLibrary`] (`UNVERIFIED` host tuning).
@@ -1713,6 +1850,9 @@ pub struct MaterialLibrary {
     pub materials: OrderedMap<String, MaterialInfo>,
     /// Textures named only by a cooked list, by object path.
     pub textures: OrderedMap<String, SceneTexture>,
+    /// Allowlisted `DecalActor` / `DecalComponent` projections extracted from `scene.levels`
+    /// (default-deny for unverified decal materials; `UNVERIFIED` host approximation).
+    pub decals: Vec<DecalProjection>,
     /// Bounded LRU cache of decoded textures (transparent to `PartialEq`).
     decoded_cache: SharedDecodedTextureCache,
     /// Bounded LRU cache of native GPU-ready (`GpuTexture`) payloads (transparent to `PartialEq`).
@@ -1727,12 +1867,15 @@ pub struct MaterialLibrary {
 
 impl PartialEq for MaterialLibrary {
     fn eq(&self, other: &Self) -> bool {
-        self.materials == other.materials && self.textures == other.textures
+        self.materials == other.materials
+            && self.textures == other.textures
+            && self.decals == other.decals
     }
 }
 
 impl MaterialLibrary {
-    /// Reads every material of `scene` through `defs` and `space` (the store and space the scene was loaded with).
+    /// Reads every material of `scene` through `defs` and `space` (the store and space the scene was loaded with),
+    /// plus allowlisted `DecalActor` / `DecalComponent` projections (`DMat_GrafittoBurrito`, default-deny).
     pub fn read(defs: &mut DefStore, space: &mut ObjectSpace, scene: &Scene) -> MaterialLibrary {
         let mut library = MaterialLibrary::default();
         let classes = (
@@ -1765,6 +1908,7 @@ impl MaterialLibrary {
             };
             library.materials.insert(path.clone(), info);
         }
+        library.decals = read_allowlisted_decals(defs, scene, &mut library.textures);
         library
     }
 
@@ -5630,5 +5774,320 @@ mod decoded_cache_tests {
                 MAT_FROZEN_LAKE_SNOW_COVERAGE,
             ]
         );
+    }
+}
+
+/// Extracts allowlisted `DecalActor` / `DecalComponent` projection quads from `scene.levels`
+/// (starting with `Prop_Decals.DMat_GrafittoBurrito`, strict default-deny for all unverified decal
+/// materials; `UNVERIFIED` host approximation). Registers each allowlisted `DecalMaterial`'s sole
+/// cooked `Engine.Texture2D` into `extra_textures` so `decode_texture` resolves it automatically.
+fn read_allowlisted_decals(
+    defs: &DefStore,
+    scene: &Scene,
+    extra_textures: &mut OrderedMap<String, SceneTexture>,
+) -> Vec<DecalProjection> {
+    fn prop_float(entries: &[PropEntry], name: &str) -> Option<f32> {
+        entries.iter().find_map(|e| match (e.name.as_str(), &e.value) {
+            (n, PropValue::Float(f)) if n == name && f.is_finite() => Some(*f),
+            _ => None,
+        })
+    }
+    fn prop_bool(entries: &[PropEntry], name: &str) -> Option<bool> {
+        entries.iter().find_map(|e| match (e.name.as_str(), &e.value) {
+            (n, PropValue::Bool(b)) if n == name => Some(*b),
+            _ => None,
+        })
+    }
+    fn prop_object(entries: &[PropEntry], name: &str) -> Option<i32> {
+        entries.iter().find_map(|e| match (e.name.as_str(), &e.value) {
+            (n, PropValue::Object(i)) if n == name && *i != 0 => Some(*i),
+            _ => None,
+        })
+    }
+    fn prop_vector(entries: &[PropEntry], name: &str) -> Option<[f32; 3]> {
+        let fields = entries.iter().find_map(|e| match (e.name.as_str(), &e.value) {
+            (n, PropValue::Struct { fields, .. }) if n == name => Some(fields.as_slice()),
+            _ => None,
+        })?;
+        Some([
+            prop_float(fields, "X")?,
+            prop_float(fields, "Y")?,
+            prop_float(fields, "Z")?,
+        ])
+    }
+
+    // Index allowlisted DecalMaterial exports across loaded levels to resolve their sole cooked Texture2D.
+    let mut decal_tex_by_mat: DetMap<String, String> = DetMap::new();
+    for level in &scene.levels {
+        let pkg = defs.packages().get(level.package);
+        let count = i32::try_from(pkg.exports.len()).unwrap_or(i32::MAX);
+        for exp in 1..=count {
+            let Ok(obj) = pkg.object(exp) else { continue };
+            if obj.class == 0 {
+                continue;
+            }
+            let Ok(cls) = pkg.path_of(obj.class) else { continue };
+            if !cls.rsplit('.').next().is_some_and(|c| c == "DecalMaterial") {
+                continue;
+            }
+            let Ok(mat_path) = pkg.path_of(exp) else { continue };
+            if !is_allowlisted_decal_material(&mat_path) {
+                continue;
+            }
+            let key = mat_path.to_ascii_lowercase();
+            if decal_tex_by_mat.contains_key(&key) {
+                continue;
+            }
+            let Ok(tagged) = props::read_tagged(pkg, exp, PropertyPrefix::Ordinary.bytes(), &NoArrayTypes) else {
+                continue;
+            };
+            let (Ok(offset), Ok(size)) = (usize::try_from(obj.offset), usize::try_from(obj.size)) else {
+                continue;
+            };
+            let Some(end) = offset.checked_add(size) else { continue };
+            let Some(tail_at) = offset.checked_add(tagged.end) else { continue };
+            let Some(tail) = pkg.data.get(tail_at..end) else { continue };
+            let Ok(refs) = cooked_texture_references(tail) else { continue };
+            if refs.len() != 1 || refs[0] <= 0 {
+                continue;
+            }
+            let tex_exp = refs[0];
+            let Ok(tex_obj) = pkg.object(tex_exp) else { continue };
+            if tex_obj.class == 0 {
+                continue;
+            }
+            let Ok(tex_cls) = pkg.path_of(tex_obj.class) else { continue };
+            if !scene::is_texture_class(&tex_cls) {
+                continue;
+            }
+            let Ok(tex_path) = scene::full_path(pkg, tex_exp) else { continue };
+            if !scene.textures.contains_key(tex_path.as_str())
+                && !extra_textures.contains_key(tex_path.as_str())
+            {
+                extra_textures.insert(
+                    tex_path.clone(),
+                    SceneTexture {
+                        class: tex_cls,
+                        holder: Some(Holder {
+                            package: level.package,
+                            file: pkg.name.clone(),
+                            export: tex_exp,
+                        }),
+                    },
+                );
+            }
+            decal_tex_by_mat.insert(key, tex_path);
+        }
+    }
+
+    if decal_tex_by_mat.is_empty() {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    for level in &scene.levels {
+        let pkg = defs.packages().get(level.package);
+        let count = i32::try_from(pkg.exports.len()).unwrap_or(i32::MAX);
+        for exp in 1..=count {
+            let Ok(obj) = pkg.object(exp) else { continue };
+            if obj.class == 0 {
+                continue;
+            }
+            let Ok(cls) = pkg.path_of(obj.class) else { continue };
+            if !cls.rsplit('.').next().is_some_and(|c| c == "DecalActor") {
+                continue;
+            }
+            let Ok(actor_path) = pkg.path_of(exp) else { continue };
+            if !actor_path.starts_with("TheWorld.PersistentLevel.") {
+                continue;
+            }
+            let Ok(actor_tagged) =
+                props::read_tagged(pkg, exp, PropertyPrefix::PlacedActor.bytes(), &NoArrayTypes)
+            else {
+                continue;
+            };
+            if prop_bool(&actor_tagged.entries, "bHidden") == Some(true) {
+                continue;
+            }
+            let Some(comp_ref) = prop_object(&actor_tagged.entries, "Decal") else {
+                continue;
+            };
+            if comp_ref <= 0 {
+                continue;
+            }
+            let Ok(comp_obj) = pkg.object(comp_ref) else { continue };
+            if comp_obj.class == 0 {
+                continue;
+            }
+            let Ok(comp_cls) = pkg.path_of(comp_obj.class) else { continue };
+            if !comp_cls.rsplit('.').next().is_some_and(|c| c == "DecalComponent") {
+                continue;
+            }
+            let Ok(comp_tagged) =
+                props::read_tagged(pkg, comp_ref, PropertyPrefix::Component.bytes(), &NoArrayTypes)
+            else {
+                continue;
+            };
+            if prop_bool(&comp_tagged.entries, "HiddenGame") == Some(true) {
+                continue;
+            }
+            let Some(mat_ref) = prop_object(&comp_tagged.entries, "DecalMaterial") else {
+                continue;
+            };
+            let Ok(mat_path) = pkg.path_of(mat_ref) else { continue };
+            if !is_allowlisted_decal_material(&mat_path) {
+                continue;
+            }
+            let Some(tex_path) = decal_tex_by_mat.get(&mat_path.to_ascii_lowercase()) else {
+                continue;
+            };
+            let Some(hit_location) = prop_vector(&comp_tagged.entries, "HitLocation")
+                .or_else(|| prop_vector(&actor_tagged.entries, "Location"))
+            else {
+                continue;
+            };
+            let (Some(hit_normal), Some(hit_tangent), Some(hit_binormal)) = (
+                prop_vector(&comp_tagged.entries, "HitNormal"),
+                prop_vector(&comp_tagged.entries, "HitTangent"),
+                prop_vector(&comp_tagged.entries, "HitBinormal"),
+            ) else {
+                continue;
+            };
+            // Default Width/Height follow UE3 DecalComponent class defaults (200.0 uu; UNVERIFIED).
+            let width = prop_float(&comp_tagged.entries, "Width").unwrap_or(200.0);
+            let height = prop_float(&comp_tagged.entries, "Height").unwrap_or(200.0);
+            let tile_x = prop_float(&comp_tagged.entries, "TileX").unwrap_or(1.0);
+            let tile_y = prop_float(&comp_tagged.entries, "TileY").unwrap_or(1.0);
+            let offset_x = prop_float(&comp_tagged.entries, "OffsetX").unwrap_or(0.0);
+            let offset_y = prop_float(&comp_tagged.entries, "OffsetY").unwrap_or(0.0);
+            let decal_rotation_deg = prop_float(&comp_tagged.entries, "DecalRotation").unwrap_or(0.0);
+            out.push(DecalProjection {
+                level: level.name.clone(),
+                material: mat_path,
+                texture: tex_path.clone(),
+                hit_location,
+                hit_normal,
+                hit_tangent,
+                hit_binormal,
+                width,
+                height,
+                tile_x,
+                tile_y,
+                offset_x,
+                offset_y,
+                decal_rotation_deg,
+            });
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod s2_3_tests {
+    use super::*;
+    use crate::scene::{MaterialStatus, SceneMaterial};
+
+    #[test]
+    fn prop_sanc_buildings_02_resolves_p_diffmod_including_deep_rust_tints() {
+        let mut info = MaterialInfo::empty();
+        info.base = Some(MASTER_WORLD_PATH.into());
+        info.blend = Blend::Opaque;
+        // Deep rust p_diffmod with B < 0.05 (rejected by generic DIFFUSE_TINT_PARAMS floor 0.05,
+        // accepted via INSPECTED_DIFFUSE_TINTS for both Prop_SancBuildings. and Prop_SancBuildings_02.).
+        info.vectors = vec![("p_diffmod".into(), [0.82, 0.24, 0.03, 1.0])];
+
+        let tint_01 = resolve_diffuse_tint("Prop_SancBuildings.Material.Mati_SancBuild1a", &info);
+        let tint_02 =
+            resolve_diffuse_tint("Prop_SancBuildings_02.Material.Mati_SanctuaryBuildingWall", &info);
+        let tint_02_prefixed = resolve_diffuse_tint(
+            "Sanctuary_Dynamic:Prop_SancBuildings_02.Meshes.Mati_SancBuildPillar_01",
+            &info,
+        );
+        assert_eq!(tint_01, [0.82, 0.24, 0.03]);
+        assert_eq!(tint_02, [0.82, 0.24, 0.03]);
+        assert_eq!(tint_02_prefixed, [0.82, 0.24, 0.03]);
+
+        // Unrelated scope still respects generic 0.05 floor and falls back to neutral white.
+        let unrelated = resolve_diffuse_tint("Prop_Other.Material.Mati_Rust", &info);
+        assert_eq!(unrelated, [1.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn mat_mountain_distant_resolves_rock_primary_and_identifies_slot() {
+        let tex2d = |_: &str| Some("Engine.Texture2D".to_string());
+        let empty = SceneMaterial {
+            class: "Engine.Material".into(),
+            parent: None,
+            textures: Vec::new(),
+            two_sided: Some(true),
+            status: MaterialStatus::Read,
+        };
+        let mut info = MaterialInfo::empty();
+        info.base = Some(MAT_MOUNTAIN_DISTANT_PATH.into());
+        info.cooked_textures = vec![
+            MAT_MOUNTAIN_SNOW_TEXTURE.into(),
+            MAT_MOUNTAIN_ROCK_TEXTURE.into(),
+        ];
+        assert_eq!(
+            diffuse_source_for(MAT_MOUNTAIN_DISTANT_PATH, &empty, &info, &tex2d),
+            DiffuseSource::InspectedFallback(MAT_MOUNTAIN_ROCK_TEXTURE.into())
+        );
+        assert!(is_mountain_distant_slot(MAT_MOUNTAIN_DISTANT_PATH));
+        assert!(is_mountain_distant_slot(
+            "Sanctuary_Land:Prop_Glacier.Materials.Mat_MountainDistant"
+        ));
+        assert!(!is_mountain_distant_slot("Prop_Glacier.Materials.Mat_Glacier"));
+    }
+
+    #[test]
+    fn bloom_recalibrated_emissives_boost_sanctuary_landmarks_for_loop7_bloom() {
+        let moxxi = bloom_recalibrated_emissive_color(
+            "Sanctuary_P:Prop_Signs_02.Materials.Mat_SanctuaryMoxxis",
+            [4.20, 0.55, 1.35],
+        );
+        assert!(moxxi[0] > 6.0 && moxxi[0] > moxxi[2] && moxxi[2] > moxxi[1]);
+
+        let strips = bloom_recalibrated_emissive_color(
+            "Prop_Carnival.Materials.Mati_LightStrips_01",
+            [4.80, 3.80, 2.40],
+        );
+        assert!(strips[0] > 7.0 && strips[1] > 5.0 && strips[2] > 2.5);
+
+        let xmas = bloom_recalibrated_emissive_color(
+            "Prop_Wiretech.MAT_WireXMasWhite",
+            [4.00, 2.48, 1.12],
+        );
+        assert!(xmas[0] > 6.5 && xmas[0] > xmas[1] && xmas[1] > xmas[2]);
+
+        let custom = bloom_recalibrated_emissive_color(
+            "Prop_CustomizationMachine.Materials.Master_CharacterCustomization",
+            [0.36, 3.20, 4.40],
+        );
+        assert!(custom[2] > 6.0 && custom[1] > 4.0 && custom[0] < 1.0);
+
+        // Zero emissive stays zero; unrelated materials pass through verbatim.
+        assert_eq!(
+            bloom_recalibrated_emissive_color("Prop_Signs_02.Materials.Mat_SanctuaryMoxxis", [0.0; 3]),
+            [0.0; 3]
+        );
+        assert_eq!(
+            bloom_recalibrated_emissive_color("Synth.OtherEmissive", [1.5, 2.0, 2.5]),
+            [1.5, 2.0, 2.5]
+        );
+    }
+
+    #[test]
+    fn master_world_vcolor_specular_power_pack_round_trip_preserves_fog_sign_bit() {
+        let packed_fog_on = pack_master_world_vcolor_specular_power(24.0);
+        assert!(packed_fog_on > 0.0);
+        assert_eq!(unpack_specular_power_and_master_world(packed_fog_on), (24.0, true));
+
+        let packed_fog_off = pack_master_world_vcolor_specular_power(-48.0);
+        assert!(packed_fog_off < 0.0, "negative allow_fog == false sign bit must be preserved");
+        assert_eq!(unpack_specular_power_and_master_world(packed_fog_off), (48.0, true));
+
+        // Unpacked regular specular power stays non-Master_World.
+        assert_eq!(unpack_specular_power_and_master_world(32.0), (32.0, false));
+        assert_eq!(unpack_specular_power_and_master_world(-32.0), (32.0, false));
     }
 }
