@@ -19,7 +19,8 @@ use ow_assets::movement::collide::{CollisionWorld, Shape};
 use ow_assets::movement::geom::V3;
 use ow_assets::movement::level::LevelCollision;
 use ow_assets::scene::{ExportKey, Placement, Scene};
-use ow_core::num::{cos_f64, sin_f64, sqrt_f64};
+use ow_core::fmt::fmt_f;
+use ow_core::num::{cos_f64, pow_f64, sin_f64, sqrt_f64};
 use ow_core::units::Rotator;
 use ow_core::{DetMap, DetSet};
 use ow_defs::identity::{Census, CensusEntry, Owner};
@@ -31,12 +32,13 @@ use crate::doors::{mesh_local_bounds, smoothstep, transform_aabb};
 use crate::draw::world_affine;
 use crate::frame::{Affine, Placement as FramePlacement, ToEngine, rotator_axes};
 use crate::gear_visuals::GearVisualSpec;
-use crate::inventory::{GearItem, GearSlotKind};
+use crate::inventory::{GearItem, GearSlotKind, GearStatRow};
 use crate::loadout::{
-    CookedGlobalsData, LoadoutSlot, WeaponFamily, installed_cooked_globals, rarity_color_for_band,
-    rarity_linear_color_for_band_with,
+    CookedGlobalsData, GestaltParts, LoadoutSlot, WeaponFamily, installed_cooked_globals,
+    rarity_color_for_band, rarity_linear_color_for_band_with,
 };
 use crate::sim::WorldAudioCue;
+use crate::weapon::WeaponStats;
 
 #[cfg(test)]
 mod tests;
@@ -61,6 +63,30 @@ pub const AUTO_PICKUP_RADIUS_UU: f32 = 100.0;
 
 /// Maximum vertical delta in uu between the player's feet and a walk-over auto-pickup (**UNVERIFIED**).
 pub const AUTO_PICKUP_VERTICAL_DELTA_UU: f32 = 110.0;
+
+/// Maximum permitted walk-over auto-pickup radius in uu (**UNVERIFIED** host safety bound).
+pub const MAX_AUTO_PICKUP_RADIUS_UU: f32 = 600.0;
+
+/// Maximum horizontal/3D spawn scatter speed in uu/s for popped ground pickups (**UNVERIFIED** host safety bound).
+pub const MAX_SCATTER_SPEED_UU_S: f32 = 900.0;
+
+/// Minimum pop-out bounce arc duration in seconds (**UNVERIFIED** host safety bound).
+pub const MIN_PICKUP_ARC_SECONDS: f32 = 0.05;
+
+/// Maximum pop-out bounce arc duration in seconds (**UNVERIFIED** host safety bound).
+pub const MAX_PICKUP_ARC_SECONDS: f32 = 4.0;
+
+/// Maximum pop-out bounce arc vertical apex height in uu (**UNVERIFIED** host safety bound).
+pub const MAX_PICKUP_ARC_APEX_UU: f32 = 320.0;
+
+/// Maximum single-step delta time (seconds) accepted by [`LootWorldState::step`] (**UNVERIFIED** host safety bound).
+pub const MAX_LOOT_STEP_DT_SEC: f32 = 60.0;
+
+/// Maximum tracked ground-pickup age in seconds, preventing runaway float accumulation (**UNVERIFIED** host safety bound).
+pub const MAX_PICKUP_AGE_SEC: f32 = 3600.0;
+
+/// Maximum player Eridium wallet cap (**UNVERIFIED** host stand-in).
+pub const MAX_PLAYER_ERIDIUM: u32 = 500;
 
 /// Borderlands Eridium beam linear RGB colour (**UNVERIFIED** host palette).
 pub const LOOT_BEAM_COLOR_ERIDIUM: [f32; 3] = [0.76, 0.34, 0.98];
@@ -543,6 +569,26 @@ impl LootPickup {
         )
     }
 
+    /// Returns `true` when this ground pickup is an Eridium bar or Eridium container (**UNVERIFIED**).
+    pub const fn is_eridium(&self) -> bool {
+        matches!(
+            self.flavor,
+            Some(StaticPickupFlavor::EridiumBar | StaticPickupFlavor::EridiumContainer)
+        )
+    }
+
+    /// Returns the Eridium bar quantity carried by this pickup, or `None` for non-Eridium pickups.
+    pub const fn eridium_amount(&self) -> Option<u32> {
+        if self.is_eridium() {
+            match self.kind {
+                LootPickupKind::Cash { amount } => Some(amount),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    }
+
     /// Human-readable item label honoring `self.flavor` (e.g. `"4 Eridium"`, `"3 Grenades"`)
     /// so prompts and collection receipts stay in lockstep.
     pub fn display_label(&self) -> String {
@@ -722,6 +768,53 @@ pub struct CollectedPickup {
     pub label: String,
     pub kind: LootPickupKind,
     pub audio_cue: WorldAudioCue,
+    /// Optional static pickup flavor preserved from the collected [`LootPickup`] (e.g.
+    /// [`StaticPickupFlavor::EridiumBar`], [`StaticPickupFlavor::EridiumContainer`], or
+    /// [`StaticPickupFlavor::GrenadePickup`]).
+    pub flavor: Option<StaticPickupFlavor>,
+}
+
+impl CollectedPickup {
+    /// Returns `true` when this receipt came from an Eridium bar or Eridium container pickup.
+    pub const fn is_eridium(&self) -> bool {
+        matches!(
+            self.flavor,
+            Some(StaticPickupFlavor::EridiumBar | StaticPickupFlavor::EridiumContainer)
+        )
+    }
+
+    /// Returns the Eridium bar quantity credited by this receipt, or `None` for non-Eridium pickups.
+    pub const fn eridium_amount(&self) -> Option<u32> {
+        if self.is_eridium() {
+            match self.kind {
+                LootPickupKind::Cash { amount } => Some(amount),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    }
+
+    /// Credits any Eridium carried by this receipt into `player_eridium` (clamped cleanly to
+    /// [`MAX_PLAYER_ERIDIUM`] with zero overflow) and returns the actual Eridium delta added.
+    pub fn apply_eridium_to(&self, player_eridium: &mut u32) -> u32 {
+        let Some(amount) = self.eridium_amount() else {
+            return 0;
+        };
+        let before = (*player_eridium).min(MAX_PLAYER_ERIDIUM);
+        let after = before.saturating_add(amount).min(MAX_PLAYER_ERIDIUM);
+        *player_eridium = after;
+        after.saturating_sub(before)
+    }
+
+    /// Credits any Eridium carried by this receipt directly into an [`crate::loadout::EridiumSduState`]
+    /// wallet, returning the actual Eridium delta added.
+    pub fn apply_eridium_to_sdu(&self, sdu: &mut crate::loadout::EridiumSduState) -> u32 {
+        let Some(amount) = self.eridium_amount() else {
+            return 0;
+        };
+        sdu.add_eridium(amount)
+    }
 }
 
 /// Interactive Sanctuary loot container & 3D ground pickup controller owned by [`crate::play::PlayWorld`].
@@ -882,6 +975,105 @@ impl LootWorldState {
             [0.0; 3]
         };
         self.spawn_pickup_internal(init_pos, arc, kind, None, source_container)
+    }
+
+    /// Spawns a 3D Eridium bar pickup at `position` (uu, immediately settled) with a purple
+    /// [`LOOT_BEAM_COLOR_ERIDIUM`] beam and walk-over auto-pickup eligibility once settled
+    /// (**UNVERIFIED** host stand-in).
+    pub fn spawn_eridium_bar(
+        &mut self,
+        position: [f32; 3],
+        amount: u32,
+        source_container: Option<usize>,
+    ) -> u64 {
+        let safe_pos = sanitize_finite_vec3(position, [0.0; 3]);
+        self.spawn_pickup_internal(
+            safe_pos,
+            None,
+            LootPickupKind::Cash { amount: amount.max(1) },
+            Some(StaticPickupFlavor::EridiumBar),
+            source_container,
+        )
+    }
+
+    /// Spawns a 3D world pickup launched from `spawn_pos` with bounded `scatter_velocity_uu_s`,
+    /// parabolic arc `duration_sec`, and vertical `apex_uu` (**UNVERIFIED** host stand-in).
+    ///
+    /// Non-finite (`NaN`/`Inf`) positions, velocities, durations, or apex values sanitize cleanly
+    /// within [`MAX_SCATTER_SPEED_UU_S`], [`MIN_PICKUP_ARC_SECONDS`]..=[`MAX_PICKUP_ARC_SECONDS`],
+    /// and `0.0..=`[`MAX_PICKUP_ARC_APEX_UU`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_pickup_with_scatter(
+        &mut self,
+        spawn_pos: [f32; 3],
+        scatter_velocity_uu_s: [f32; 3],
+        duration_sec: f32,
+        apex_uu: f32,
+        kind: LootPickupKind,
+        flavor: Option<StaticPickupFlavor>,
+        source_container: Option<usize>,
+    ) -> u64 {
+        let origin = sanitize_finite_vec3(spawn_pos, [0.0; 3]);
+        let vel = sanitize_scatter_velocity(scatter_velocity_uu_s);
+        let dur = sanitize_arc_duration(duration_sec);
+        let apex = sanitize_arc_apex(apex_uu);
+        let rest_pos = [
+            origin[0] + vel[0] * dur,
+            origin[1] + vel[1] * dur,
+            origin[2] + vel[2] * dur,
+        ];
+        let arc = PickupBounceArc::new(origin, rest_pos, dur, apex);
+        let init_pos = if arc.is_some() { origin } else { rest_pos };
+        self.spawn_pickup_internal(init_pos, arc, kind, flavor, source_container)
+    }
+
+    /// Spawns a batch of [`LootDropEntry`] drops radiating from `origin` with bounded scatter arcs.
+    pub fn spawn_loot_drop_entries(
+        &mut self,
+        origin: [f32; 3],
+        entries: Vec<LootDropEntry>,
+        source_container: Option<usize>,
+    ) -> Vec<u64> {
+        let base = sanitize_finite_vec3(origin, [0.0; 3]);
+        let pop_origin = [base[0], base[1], base[2] + 16.0];
+        entries
+            .into_iter()
+            .map(|entry| {
+                self.spawn_pickup_with_scatter(
+                    pop_origin,
+                    entry.scatter_velocity,
+                    DEFAULT_PICKUP_ARC_SECONDS,
+                    DEFAULT_PICKUP_ARC_APEX_UU,
+                    entry.kind,
+                    entry.flavor,
+                    source_container,
+                )
+            })
+            .collect()
+    }
+
+    /// Rolls and spawns level-scaled drops for a Southern Shelf boss at `origin` (**UNVERIFIED**).
+    pub fn spawn_southern_shelf_boss_loot(
+        &mut self,
+        boss: SouthernShelfBossKind,
+        origin: [f32; 3],
+        level: u32,
+    ) -> Vec<u64> {
+        self.seed = mix_u64(self.seed ^ (u64::from(level) << 16) ^ boss.seed_salt());
+        let entries = roll_southern_shelf_boss_drops(boss, level, self.seed);
+        self.spawn_loot_drop_entries(origin, entries, None)
+    }
+
+    /// Rolls and spawns level-scaled drops for a Sanctuary loot chest at `origin` (**UNVERIFIED**).
+    pub fn spawn_sanctuary_chest_loot(
+        &mut self,
+        chest: SanctuaryChestKind,
+        origin: [f32; 3],
+        level: u32,
+    ) -> Vec<u64> {
+        self.seed = mix_u64(self.seed ^ (u64::from(level) << 16) ^ chest.seed_salt());
+        let entries = roll_sanctuary_chest_drops(chest, level, self.seed);
+        self.spawn_loot_drop_entries(origin, entries, None)
     }
 
     /// Spawns a 3D Eridium bar or container pickup (`GearVisualSpec::eridium_bar` / `eridium_container`) with
@@ -1199,13 +1391,15 @@ impl LootWorldState {
             label,
             kind: pickup.kind,
             audio_cue,
+            flavor: pickup.flavor,
         })
     }
 
     /// Collects all settled walk-over auto-pickups (`Cash`, `Eridium`, `Ammo`, `Grenade`, `Health`)
-    /// within horizontal `radius_uu` and vertical `AUTO_PICKUP_VERTICAL_DELTA_UU` (`110.0 uu`) of
-    /// `player_feet_uu` whose age is at least [`AUTO_PICKUP_SETTLE_SEC`] (`0.35 s`) and for which
-    /// `can_collect(pickup)` returns `true` (**UNVERIFIED** host walk-over heuristic).
+    /// within horizontal `radius_uu` (clamped to [`MAX_AUTO_PICKUP_RADIUS_UU`]) and vertical
+    /// `AUTO_PICKUP_VERTICAL_DELTA_UU` (`110.0 uu`) of `player_feet_uu` whose age is at least
+    /// [`AUTO_PICKUP_SETTLE_SEC`] (`0.35 s`) and for which `can_collect(pickup)` returns `true`
+    /// (**UNVERIFIED** host walk-over heuristic).
     pub fn collect_auto_pickups(
         &mut self,
         player_feet_uu: [f32; 3],
@@ -1215,7 +1409,7 @@ impl LootWorldState {
         if !player_feet_uu.iter().all(|c| c.is_finite()) || !radius_uu.is_finite() || radius_uu < 0.0 {
             return Vec::new();
         }
-        let r = f64::from(radius_uu);
+        let r = f64::from(radius_uu.min(MAX_AUTO_PICKUP_RADIUS_UU));
         let r_sq = r * r;
         let max_dz = f64::from(AUTO_PICKUP_VERTICAL_DELTA_UU);
         let fx = f64::from(player_feet_uu[0]);
@@ -1233,7 +1427,7 @@ impl LootWorldState {
                     let dx = f64::from(pickup.position[0]) - fx;
                     let dy = f64::from(pickup.position[1]) - fy;
                     let dz = (f64::from(pickup.position[2]) - fz).abs();
-                    dx * dx + dy * dy <= r_sq && dz <= max_dz
+                    dx.is_finite() && dy.is_finite() && dz.is_finite() && dx * dx + dy * dy <= r_sq && dz <= max_dz
                 }
                 && can_collect(&pickup);
 
@@ -1249,12 +1443,30 @@ impl LootWorldState {
                     label,
                     kind: pickup.kind,
                     audio_cue,
+                    flavor: pickup.flavor,
                 });
             } else {
                 remaining.push(pickup);
             }
         }
         self.pickups = remaining;
+        collected
+    }
+
+    /// Collects settled walk-over auto-pickups like [`Self::collect_auto_pickups`] and cleanly
+    /// increments `player_eridium` (clamped at [`MAX_PLAYER_ERIDIUM`]) for every collected Eridium
+    /// bar or container pickup (**UNVERIFIED** host helper).
+    pub fn collect_auto_pickups_with_eridium(
+        &mut self,
+        player_feet_uu: [f32; 3],
+        radius_uu: f32,
+        player_eridium: &mut u32,
+        can_collect: impl Fn(&LootPickup) -> bool,
+    ) -> Vec<CollectedPickup> {
+        let collected = self.collect_auto_pickups(player_feet_uu, radius_uu, can_collect);
+        for item in &collected {
+            let _ = item.apply_eridium_to(player_eridium);
+        }
         collected
     }
 
@@ -1332,8 +1544,14 @@ impl LootWorldState {
         if !dt.is_finite() || dt <= 0.0 {
             return Vec::new();
         }
+        let dt = dt.min(MAX_LOOT_STEP_DT_SEC);
         for pickup in &mut self.pickups {
-            pickup.age_sec += dt;
+            let base_age = if pickup.age_sec.is_finite() && pickup.age_sec >= 0.0 {
+                pickup.age_sec
+            } else {
+                0.0
+            };
+            pickup.age_sec = (base_age + dt).min(MAX_PICKUP_AGE_SEC);
             pickup.step_arc(dt);
         }
         if self.containers.is_empty() {
@@ -2105,6 +2323,488 @@ fn compute_drop_floor_position(eye: V3, forward: V3, world: &CollisionWorld) -> 
     [drop_x as f32, drop_y as f32, drop_z as f32]
 }
 
+// ------------------------------------------------------------------------------------------------
+// Southern Shelf Boss & Sanctuary Chest Level-Scaled Drop Tables (UNVERIFIED host stand-in)
+// ------------------------------------------------------------------------------------------------
+
+/// Southern Shelf campaign boss archetypes for level-scaled clean-room drop rolls (`UNVERIFIED`).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SouthernShelfBossKind {
+    Boom,
+    Bewm,
+    CaptainFlynt,
+}
+
+impl SouthernShelfBossKind {
+    const fn seed_salt(self) -> u64 {
+        match self {
+            SouthernShelfBossKind::Boom => 0x424F_4F4D_0001,
+            SouthernShelfBossKind::Bewm => 0x4245_574D_0002,
+            SouthernShelfBossKind::CaptainFlynt => 0x464C_594E_0003,
+        }
+    }
+}
+
+/// Sanctuary loot chest styles for level-scaled clean-room drop rolls (`UNVERIFIED`).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SanctuaryChestKind {
+    /// Standard Sanctuary white weapon chest (`UNVERIFIED`).
+    WhiteChest,
+    /// High-tier Sanctuary red weapon chest (`UNVERIFIED`).
+    RedChest,
+    /// Moxxi's lounge tip-jar reward style drop (`UNVERIFIED`).
+    MoxxiTipJar,
+    /// Crimson Raiders HQ style tactical loot chest (`UNVERIFIED`).
+    CrimsonRaidersHq,
+}
+
+impl SanctuaryChestKind {
+    const fn seed_salt(self) -> u64 {
+        match self {
+            SanctuaryChestKind::WhiteChest => 0x5748_4954_0010,
+            SanctuaryChestKind::RedChest => 0x5245_4443_0020,
+            SanctuaryChestKind::MoxxiTipJar => 0x4D4F_5858_0030,
+            SanctuaryChestKind::CrimsonRaidersHq => 0x4352_4851_0040,
+        }
+    }
+}
+
+/// One rolled drop item with optional static pickup flavor and bounded scatter velocity (`UNVERIFIED`).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct LootDropEntry {
+    pub kind: LootPickupKind,
+    pub flavor: Option<StaticPickupFlavor>,
+    pub scatter_velocity: [f32; 3],
+}
+
+fn sanitize_finite_vec3(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    if v.iter().all(|c| c.is_finite()) {
+        v
+    } else {
+        fallback
+    }
+}
+
+fn sanitize_scatter_velocity(vel: [f32; 3]) -> [f32; 3] {
+    if !vel.iter().all(|c| c.is_finite()) {
+        return [0.0; 3];
+    }
+    let vx = f64::from(vel[0]);
+    let vy = f64::from(vel[1]);
+    let vz = f64::from(vel[2]);
+    let speed_sq = vx * vx + vy * vy + vz * vz;
+    let max_speed = f64::from(MAX_SCATTER_SPEED_UU_S);
+    if !speed_sq.is_finite() {
+        return [0.0; 3];
+    }
+    if speed_sq > max_speed * max_speed {
+        let scale = max_speed / sqrt_f64(speed_sq);
+        [(vx * scale) as f32, (vy * scale) as f32, (vz * scale) as f32]
+    } else {
+        vel
+    }
+}
+
+fn sanitize_arc_duration(duration_sec: f32) -> f32 {
+    if !duration_sec.is_finite() || duration_sec <= 0.0 {
+        DEFAULT_PICKUP_ARC_SECONDS
+    } else {
+        duration_sec.clamp(MIN_PICKUP_ARC_SECONDS, MAX_PICKUP_ARC_SECONDS)
+    }
+}
+
+fn sanitize_arc_apex(apex_uu: f32) -> f32 {
+    if !apex_uu.is_finite() || apex_uu < 0.0 {
+        DEFAULT_PICKUP_ARC_APEX_UU
+    } else {
+        apex_uu.clamp(0.0, MAX_PICKUP_ARC_APEX_UU)
+    }
+}
+
+fn level_scale_factor(level: u32) -> f64 {
+    let clamped = level.clamp(1, 80);
+    pow_f64(1.13, f64::from(clamped - 1))
+}
+
+fn radial_scatter_velocity(index: usize, total: usize, speed_uu_s: f32) -> [f32; 3] {
+    let denom = total.max(1) as f64;
+    let angle = (index as f64 / denom) * std::f64::consts::TAU;
+    let clamped_speed = f64::from(speed_uu_s.clamp(40.0, MAX_SCATTER_SPEED_UU_S));
+    [
+        (cos_f64(angle) * clamped_speed) as f32,
+        (sin_f64(angle) * clamped_speed) as f32,
+        -42.0,
+    ]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_scaled_standin_weapon(
+    display_name: &str,
+    manufacturer: &str,
+    family: WeaponFamily,
+    rarity_name: &str,
+    level: u32,
+    base_damage: f64,
+    fire_interval: f64,
+    pellets: f64,
+    clip_size: i32,
+    reload_time: f64,
+    element: Option<&str>,
+) -> LoadoutSlot {
+    let lvl = level.clamp(1, 80);
+    let scale = level_scale_factor(lvl);
+    let mut stats = WeaponStats::new(
+        (base_damage * scale).max(1.0).round(),
+        fire_interval.clamp(0.05, 3.0),
+        Some(pellets.max(1.0)),
+        Some(4800.0),
+    );
+    stats.clip_size = Some(clip_size.max(1));
+    stats.reload_time = Some(reload_time.clamp(0.6, 5.0));
+    let mut slot = LoadoutSlot::new(
+        display_name,
+        manufacturer,
+        family,
+        rarity_name,
+        lvl,
+        stats,
+        GestaltParts::default(),
+    );
+    if let Some(elem) = element {
+        slot.card_element = Some(elem.to_string());
+        if matches!(elem, "fire" | "shock" | "corrosive") {
+            slot.card_status_dps = Some(((base_damage * 0.45 * scale) as f32).max(1.0).round());
+            slot.card_status_chance = Some(18.0);
+        }
+    }
+    slot
+}
+
+fn make_scaled_standin_shield(
+    id_seed: u64,
+    title: &str,
+    manufacturer: &str,
+    rarity_name: &str,
+    level: u32,
+    base_capacity: f64,
+    element_resist: Option<&str>,
+) -> GearItem {
+    let lvl = level.clamp(1, 80);
+    let scale = level_scale_factor(lvl);
+    let capacity = ((base_capacity * scale).max(20.0).round()) as f32;
+    let recharge_rate = ((base_capacity * 0.22 * scale).max(5.0).round()) as f32;
+    let delay = 2.8_f32;
+    let monetary_value = ((40.0 * scale).round() as i32).max(10);
+    let mut item = GearItem::new(
+        (id_seed & 0x0FFF_FFFF) | 0x4000_0000,
+        GearSlotKind::Shield,
+        title,
+        manufacturer,
+        rarity_name,
+        lvl,
+        monetary_value,
+        vec![
+            GearStatRow::new("capacity", "Capacity", capacity, format!("{}", capacity as i32), 0, Some(true)),
+            GearStatRow::new(
+                "rechargerate",
+                "Recharge Rate",
+                recharge_rate,
+                format!("{}", recharge_rate as i32),
+                0,
+                Some(true),
+            ),
+            GearStatRow::new("rechargedelay", "Recharge Delay", delay, fmt_f(f64::from(delay), 1), 1, Some(false)),
+        ],
+        None,
+    );
+    if let Some(elem) = element_resist {
+        item = item.with_element(Some(elem.to_string()));
+    }
+    item
+}
+
+/// Rolls level-scaled drops for a Southern Shelf boss (`Boom`, `Bewm`, or `CaptainFlynt`) using
+/// own-words generic stand-in item names and deterministic scatter velocities (**UNVERIFIED**).
+///
+/// Guarantees a level-appropriate explosive/incendiary Rare weapon, a level-scaled shield, ammo,
+/// level-scaled cash, and an Eridium bar/container roll. Zero verbatim game item names appear here.
+pub fn roll_southern_shelf_boss_drops(
+    boss: SouthernShelfBossKind,
+    level: u32,
+    seed: u64,
+) -> Vec<LootDropEntry> {
+    let lvl = level.clamp(1, 80);
+    let mut rng = mix_u64(seed ^ boss.seed_salt() ^ u64::from(lvl));
+    let mut next_u64 = || -> u64 {
+        rng = mix_u64(rng);
+        rng
+    };
+    let scale = level_scale_factor(lvl);
+
+    let (weapon, shield, ammo_family, ammo_amount, eridium_bars) = match boss {
+        SouthernShelfBossKind::Boom => (
+            make_scaled_standin_weapon(
+                "Explosive Artillery Pistol",
+                "Torgue",
+                WeaponFamily::Pistol,
+                "Rare",
+                lvl,
+                34.0,
+                0.34,
+                1.0,
+                10,
+                2.1,
+                Some("explosive"),
+            ),
+            make_scaled_standin_shield(
+                next_u64(),
+                "Blast-Guard Patrol Shield",
+                "Anshin",
+                "Uncommon",
+                lvl,
+                62.0,
+                None,
+            ),
+            WeaponFamily::Pistol,
+            18,
+            1 + (next_u64() % 2) as u32,
+        ),
+        SouthernShelfBossKind::Bewm => (
+            make_scaled_standin_weapon(
+                "Explosive Mortar Shotgun",
+                "Torgue",
+                WeaponFamily::Shotgun,
+                "Rare",
+                lvl,
+                22.0,
+                0.72,
+                6.0,
+                6,
+                2.6,
+                Some("explosive"),
+            ),
+            make_scaled_standin_shield(
+                next_u64(),
+                "Ironclad Bunker Shield",
+                "Pangolin",
+                "Rare",
+                lvl,
+                74.0,
+                None,
+            ),
+            WeaponFamily::Shotgun,
+            8,
+            1 + (next_u64() % 2) as u32,
+        ),
+        SouthernShelfBossKind::CaptainFlynt => (
+            make_scaled_standin_weapon(
+                "Incendiary Deck Repeater",
+                "Bandit",
+                WeaponFamily::Pistol,
+                "Rare",
+                lvl,
+                29.0,
+                0.18,
+                1.0,
+                18,
+                2.2,
+                Some("fire"),
+            ),
+            make_scaled_standin_shield(
+                next_u64(),
+                "Heatproof Captain Shield",
+                "Maliwan",
+                "Rare",
+                lvl,
+                78.0,
+                Some("fire"),
+            ),
+            WeaponFamily::Smg,
+            24,
+            2 + (next_u64() % 3) as u32,
+        ),
+    };
+
+    let cash_amount = (((28.0 + (next_u64() % 32) as f64) * scale).round() as u32).max(10);
+    let eridium_flavor = if eridium_bars >= 4 {
+        StaticPickupFlavor::EridiumContainer
+    } else {
+        StaticPickupFlavor::EridiumBar
+    };
+
+    let raw: Vec<(LootPickupKind, Option<StaticPickupFlavor>)> = vec![
+        (LootPickupKind::Weapon { slot: Box::new(weapon) }, None),
+        (LootPickupKind::Gear { item: Box::new(shield) }, None),
+        (LootPickupKind::Ammo { family: ammo_family, amount: ammo_amount }, None),
+        (LootPickupKind::Cash { amount: cash_amount }, None),
+        (LootPickupKind::Cash { amount: eridium_bars }, Some(eridium_flavor)),
+    ];
+
+    let total = raw.len();
+    raw.into_iter()
+        .enumerate()
+        .map(|(i, (kind, flavor))| LootDropEntry {
+            kind,
+            flavor,
+            scatter_velocity: radial_scatter_velocity(i, total, 145.0),
+        })
+        .collect()
+}
+
+/// Rolls level-scaled drops for a Sanctuary loot chest (`WhiteChest`, `RedChest`, `MoxxiTipJar`,
+/// or `CrimsonRaidersHq`) using own-words generic stand-in item names (**UNVERIFIED**).
+pub fn roll_sanctuary_chest_drops(
+    chest: SanctuaryChestKind,
+    level: u32,
+    seed: u64,
+) -> Vec<LootDropEntry> {
+    let lvl = level.clamp(1, 80);
+    let mut rng = mix_u64(seed ^ chest.seed_salt() ^ u64::from(lvl));
+    let mut next_u64 = || -> u64 {
+        rng = mix_u64(rng);
+        rng
+    };
+    let scale = level_scale_factor(lvl);
+    let mut raw: Vec<(LootPickupKind, Option<StaticPickupFlavor>)> = Vec::new();
+
+    match chest {
+        SanctuaryChestKind::WhiteChest => {
+            let rarity = if (next_u64() % 3) == 0 { "Uncommon" } else { "Common" };
+            let wep = make_scaled_standin_weapon(
+                "Sanctuary Service Carbine",
+                "Dahl",
+                WeaponFamily::AssaultRifle,
+                rarity,
+                lvl,
+                21.0,
+                0.15,
+                1.0,
+                24,
+                2.1,
+                None,
+            );
+            let cash = (((20.0 + (next_u64() % 25) as f64) * scale).round() as u32).max(5);
+            raw.push((LootPickupKind::Weapon { slot: Box::new(wep) }, None));
+            raw.push((LootPickupKind::Ammo { family: WeaponFamily::AssaultRifle, amount: 18 }, None));
+            raw.push((LootPickupKind::Cash { amount: cash }, None));
+        }
+        SanctuaryChestKind::RedChest => {
+            let rarity_a = if (next_u64() % 3) == 0 { "Epic" } else { "Rare" };
+            let wep_a = make_scaled_standin_weapon(
+                "Sanctuary Red-Vault Rifle",
+                "Vladof",
+                WeaponFamily::AssaultRifle,
+                rarity_a,
+                lvl,
+                27.0,
+                0.12,
+                1.0,
+                32,
+                2.0,
+                None,
+            );
+            let wep_b = make_scaled_standin_weapon(
+                "Sanctuary Red-Vault SMG",
+                "Hyperion",
+                WeaponFamily::Smg,
+                "Rare",
+                lvl,
+                24.0,
+                0.11,
+                1.0,
+                34,
+                1.9,
+                Some("shock"),
+            );
+            let shield = make_scaled_standin_shield(
+                next_u64(),
+                "Sanctuary Red-Vault Shield",
+                "Hyperion",
+                "Rare",
+                lvl,
+                84.0,
+                Some("shock"),
+            );
+            let eridium = 1 + (next_u64() % 2) as u32;
+            raw.push((LootPickupKind::Weapon { slot: Box::new(wep_a) }, None));
+            raw.push((LootPickupKind::Weapon { slot: Box::new(wep_b) }, None));
+            raw.push((LootPickupKind::Gear { item: Box::new(shield) }, None));
+            raw.push((LootPickupKind::Cash { amount: eridium }, Some(StaticPickupFlavor::EridiumBar)));
+            raw.push((LootPickupKind::Ammo { family: WeaponFamily::Smg, amount: 24 }, None));
+        }
+        SanctuaryChestKind::MoxxiTipJar => {
+            let element = if (next_u64() % 2) == 0 { "fire" } else { "corrosive" };
+            let smg = make_scaled_standin_weapon(
+                "Encore Lounge Elemental SMG",
+                "Maliwan",
+                WeaponFamily::Smg,
+                "Rare",
+                lvl,
+                25.0,
+                0.12,
+                1.0,
+                30,
+                1.85,
+                Some(element),
+            );
+            let cash = (((35.0 + (next_u64() % 35) as f64) * scale).round() as u32).max(15);
+            raw.push((LootPickupKind::Weapon { slot: Box::new(smg) }, None));
+            raw.push((LootPickupKind::Cash { amount: cash }, None));
+            raw.push((LootPickupKind::Cash { amount: 1 }, Some(StaticPickupFlavor::EridiumBar)));
+        }
+        SanctuaryChestKind::CrimsonRaidersHq => {
+            let rarity = if (next_u64() % 2) == 0 { "Epic" } else { "Rare" };
+            let rifle = make_scaled_standin_weapon(
+                "Raiders Command Rifle",
+                "Dahl",
+                WeaponFamily::AssaultRifle,
+                rarity,
+                lvl,
+                28.0,
+                0.13,
+                1.0,
+                28,
+                1.95,
+                Some("corrosive"),
+            );
+            let shield = make_scaled_standin_shield(
+                next_u64(),
+                "Raiders Bulwark Shield",
+                "Anshin",
+                "Rare",
+                lvl,
+                88.0,
+                None,
+            );
+            let eridium = 2 + (next_u64() % 3) as u32;
+            let eridium_flavor = if eridium >= 4 {
+                StaticPickupFlavor::EridiumContainer
+            } else {
+                StaticPickupFlavor::EridiumBar
+            };
+            let cash = (((32.0 + (next_u64() % 28) as f64) * scale).round() as u32).max(15);
+            raw.push((LootPickupKind::Weapon { slot: Box::new(rifle) }, None));
+            raw.push((LootPickupKind::Gear { item: Box::new(shield) }, None));
+            raw.push((LootPickupKind::Cash { amount: eridium }, Some(eridium_flavor)));
+            raw.push((LootPickupKind::Ammo { family: WeaponFamily::AssaultRifle, amount: 18 }, None));
+            raw.push((LootPickupKind::Cash { amount: cash }, None));
+        }
+    }
+
+    let total = raw.len();
+    raw.into_iter()
+        .enumerate()
+        .map(|(i, (kind, flavor))| LootDropEntry {
+            kind,
+            flavor,
+            scatter_velocity: radial_scatter_velocity(i, total, 130.0),
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod perf_fast_load_tests {
     use super::*;
@@ -2387,5 +3087,204 @@ mod auto_pickup_tests {
         assert!(world.remove_pickup(id));
         assert!(world.pickups().is_empty());
         assert!(!world.remove_pickup(id));
+    }
+}
+
+#[cfg(test)]
+mod w2_boss_chest_and_eridium_tests {
+    use super::*;
+
+    #[test]
+    fn eridium_bar_has_purple_beam_auto_pickups_at_cash_radius_and_clamps_player_counter() {
+        let mut world = LootWorldState::empty();
+        let feet = [200.0_f32, -100.0, 40.0];
+        let bar_id = world.spawn_eridium_bar([260.0, -100.0, 40.0], 3, None);
+        let cash_id = world.spawn_pickup([240.0, -100.0, 40.0], LootPickupKind::Cash { amount: 25 }, None);
+
+        let bar = world.pickups().iter().find(|p| p.id == bar_id).expect("eridium bar present");
+        assert!(bar.is_eridium());
+        assert_eq!(bar.eridium_amount(), Some(3));
+        assert!(bar.is_auto_pickup());
+        assert_eq!(bar.display_label(), "3 Eridium");
+        let beam = bar.beam_visual();
+        assert_eq!(beam.color_rgb, LOOT_BEAM_COLOR_ERIDIUM);
+        assert_eq!(beam.rarity_label, "Eridium");
+
+        // Must wait for AUTO_PICKUP_SETTLE_SEC before collecting.
+        let mut eridium_counter = MAX_PLAYER_ERIDIUM - 2;
+        assert!(
+            world
+                .collect_auto_pickups_with_eridium(feet, AUTO_PICKUP_RADIUS_UU, &mut eridium_counter, |_| true)
+                .is_empty()
+        );
+        assert_eq!(eridium_counter, MAX_PLAYER_ERIDIUM - 2);
+
+        // Once settled, both Eridium bar and cash auto-collect; Eridium counter clamps cleanly at MAX_PLAYER_ERIDIUM.
+        world.step(AUTO_PICKUP_SETTLE_SEC);
+        let collected = world.collect_auto_pickups_with_eridium(
+            feet,
+            AUTO_PICKUP_RADIUS_UU,
+            &mut eridium_counter,
+            |_| true,
+        );
+        assert_eq!(collected.len(), 2);
+        assert_eq!(eridium_counter, MAX_PLAYER_ERIDIUM);
+        let eridium_receipt = collected.iter().find(|c| c.id == bar_id).expect("eridium receipt");
+        assert!(eridium_receipt.is_eridium());
+        assert_eq!(eridium_receipt.eridium_amount(), Some(3));
+        let mut sdu_wallet = crate::loadout::EridiumSduState::new(4);
+        assert_eq!(eridium_receipt.apply_eridium_to_sdu(&mut sdu_wallet), 3);
+        assert_eq!(sdu_wallet.eridium(), 7);
+        let cash_receipt = collected.iter().find(|c| c.id == cash_id).expect("cash receipt");
+        assert!(!cash_receipt.is_eridium());
+        assert_eq!(cash_receipt.eridium_amount(), None);
+        assert_eq!(cash_receipt.apply_eridium_to(&mut eridium_counter), 0);
+        assert_eq!(cash_receipt.apply_eridium_to_sdu(&mut sdu_wallet), 0);
+    }
+
+    #[test]
+    fn southern_shelf_boss_drop_tables_scale_by_level_and_guarantee_weapon_shield_and_eridium() {
+        for (boss, expected_elem) in [
+            (SouthernShelfBossKind::Boom, "explosive"),
+            (SouthernShelfBossKind::Bewm, "explosive"),
+            (SouthernShelfBossKind::CaptainFlynt, "fire"),
+        ] {
+            let low = roll_southern_shelf_boss_drops(boss, 3, 0x1234_5678);
+            let high = roll_southern_shelf_boss_drops(boss, 15, 0x1234_5678);
+            assert!(low.len() >= 5);
+
+            let low_wep = low
+                .iter()
+                .find_map(|d| match &d.kind {
+                    LootPickupKind::Weapon { slot } => Some(slot.as_ref()),
+                    _ => None,
+                })
+                .expect("boss must drop guaranteed weapon");
+            let high_wep = high
+                .iter()
+                .find_map(|d| match &d.kind {
+                    LootPickupKind::Weapon { slot } => Some(slot.as_ref()),
+                    _ => None,
+                })
+                .expect("high-level boss must drop guaranteed weapon");
+
+            assert_eq!(low_wep.level, 3);
+            assert_eq!(high_wep.level, 15);
+            assert_eq!(low_wep.card_element.as_deref(), Some(expected_elem));
+            assert_eq!(low_wep.rarity_name, "Rare");
+            assert!(
+                high_wep.stats.damage > low_wep.stats.damage * 2.0,
+                "level 15 boss weapon damage ({}) must scale above level 3 ({})",
+                high_wep.stats.damage,
+                low_wep.stats.damage
+            );
+
+            assert!(low.iter().any(|d| matches!(
+                &d.kind,
+                LootPickupKind::Gear { item } if item.slot == GearSlotKind::Shield && item.level == 3
+            )));
+            assert!(low.iter().any(|d| matches!(
+                d.flavor,
+                Some(StaticPickupFlavor::EridiumBar | StaticPickupFlavor::EridiumContainer)
+            )));
+        }
+
+        // Spawning boss loot into LootWorldState produces finite airborne scatter arcs that settle cleanly.
+        let mut world = LootWorldState::empty();
+        let ids = world.spawn_southern_shelf_boss_loot(
+            SouthernShelfBossKind::CaptainFlynt,
+            [500.0, 200.0, 100.0],
+            4,
+        );
+        assert_eq!(ids.len(), 5);
+        assert!(world.pickups().iter().all(|p| p.position.iter().all(|c| c.is_finite())));
+        world.step(1.0);
+        assert!(world.pickups().iter().all(|p| !p.is_airborne() && p.position.iter().all(|c| c.is_finite())));
+    }
+
+    #[test]
+    fn sanctuary_chest_drop_tables_cover_white_red_moxxi_and_crimson_raiders_hq() {
+        let white = roll_sanctuary_chest_drops(SanctuaryChestKind::WhiteChest, 8, 42);
+        let red = roll_sanctuary_chest_drops(SanctuaryChestKind::RedChest, 8, 42);
+        let moxxi = roll_sanctuary_chest_drops(SanctuaryChestKind::MoxxiTipJar, 9, 42);
+        let hq = roll_sanctuary_chest_drops(SanctuaryChestKind::CrimsonRaidersHq, 8, 42);
+
+        assert!(white.iter().any(|d| matches!(&d.kind, LootPickupKind::Weapon { slot } if slot.level == 8)));
+        assert_eq!(
+            red.iter().filter(|d| matches!(d.kind, LootPickupKind::Weapon { .. })).count(),
+            2
+        );
+        assert!(red.iter().any(|d| matches!(d.flavor, Some(StaticPickupFlavor::EridiumBar))));
+        assert!(moxxi.iter().any(|d| matches!(
+            &d.kind,
+            LootPickupKind::Weapon { slot }
+            if slot.weapon_type == WeaponFamily::Smg
+                && matches!(slot.card_element.as_deref(), Some("fire" | "corrosive"))
+                && slot.level == 9
+        )));
+        assert!(hq.iter().any(|d| matches!(
+            &d.kind,
+            LootPickupKind::Gear { item } if item.slot == GearSlotKind::Shield && item.level == 8
+        )));
+        assert!(hq.iter().any(|d| matches!(
+            d.flavor,
+            Some(StaticPickupFlavor::EridiumBar | StaticPickupFlavor::EridiumContainer)
+        )));
+
+        let mut world = LootWorldState::empty();
+        let spawned = world.spawn_sanctuary_chest_loot(SanctuaryChestKind::RedChest, [0.0, 0.0, 0.0], 8);
+        assert_eq!(spawned.len(), red.len());
+    }
+
+    #[test]
+    fn nan_inf_and_huge_scatter_velocity_settle_time_and_auto_pickup_radius_are_guarded() {
+        let mut world = LootWorldState::empty();
+
+        // NaN/Inf scatter velocity, huge velocity, and NaN/negative/huge arc duration & apex sanitize cleanly.
+        let pid_nan = world.spawn_pickup_with_scatter(
+            [f32::NAN, 10.0, 20.0],
+            [f32::INFINITY, f32::NAN, -100.0],
+            f32::NAN,
+            f32::NEG_INFINITY,
+            LootPickupKind::Cash { amount: 15 },
+            None,
+            None,
+        );
+        let pid_fast = world.spawn_pickup_with_scatter(
+            [0.0, 0.0, 0.0],
+            [100_000.0, 0.0, 0.0],
+            100.0,
+            10_000.0,
+            LootPickupKind::Cash { amount: 20 },
+            Some(StaticPickupFlavor::EridiumBar),
+            None,
+        );
+
+        let p_nan = world.pickups().iter().find(|p| p.id == pid_nan).unwrap();
+        assert!(p_nan.position.iter().all(|c| c.is_finite()));
+        assert!(p_nan.rest_position().iter().all(|c| c.is_finite()));
+
+        let p_fast = world.pickups().iter().find(|p| p.id == pid_fast).unwrap();
+        let rest_fast = p_fast.rest_position();
+        assert!(rest_fast.iter().all(|c| c.is_finite()));
+        let max_expected_reach = MAX_SCATTER_SPEED_UU_S * MAX_PICKUP_ARC_SECONDS + 1.0;
+        assert!(rest_fast[0] <= max_expected_reach);
+
+        // Huge finite dt clamps cleanly without overflowing age_sec to Inf.
+        world.step(f32::MAX);
+        for p in world.pickups() {
+            assert!(p.age_sec.is_finite() && p.age_sec <= MAX_PICKUP_AGE_SEC);
+            assert!(p.position.iter().all(|c| c.is_finite()));
+            assert!(!p.is_airborne());
+        }
+
+        // Auto-pickup clamps huge finite radius at MAX_AUTO_PICKUP_RADIUS_UU and rejects NaN/Inf/negative.
+        let far_id = world.spawn_eridium_bar([MAX_AUTO_PICKUP_RADIUS_UU + 50.0, 0.0, 0.0], 2, None);
+        world.step(AUTO_PICKUP_SETTLE_SEC);
+        assert!(world.collect_auto_pickups([0.0, 0.0, 0.0], f32::INFINITY, |_| true).is_empty());
+        assert!(world.collect_auto_pickups([0.0, 0.0, 0.0], f32::NAN, |_| true).is_empty());
+        assert!(world.collect_auto_pickups([0.0, 0.0, 0.0], -10.0, |_| true).is_empty());
+        let collected = world.collect_auto_pickups([0.0, 0.0, 0.0], 99_999.0, |_| true);
+        assert!(!collected.iter().any(|c| c.id == far_id), "radius must clamp to MAX_AUTO_PICKUP_RADIUS_UU");
     }
 }

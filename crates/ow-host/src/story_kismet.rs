@@ -15,11 +15,15 @@
 //!   offsets (zero invented offsets) with clean fallback when a property is absent or raw.
 //! - **Live execution engine ([`StoryKismetRunner`])**: deterministic, NaN/Inf-safe, strictly bounded
 //!   per-tick impulse evaluator (`MAX_KISMET_STEPS_PER_TICK`) using `ow_core::DetMap` / `DetSet`.
-//! - **Early-game campaign stand-in graphs ([`build_early_game_kismet_graph`])**: clean-room host
-//!   stand-in event graphs for `GlacialIntro_P` / `Glacial_P` (Windshear Waste), `SouthernShelf_P`
-//!   (Southern Shelf / Liar's Berg), and `Ice_P` (Three Horns Divide). All coordinates, trigger
-//!   extents, subtitles, and timing constants in those stand-in graphs are **UNVERIFIED** against the
-//!   running game (AGENTS.md rules 1 and 7); zero verbatim game text or payloads appear in this file.
+//! - **Early-game & hub stand-in graphs ([`build_early_game_kismet_graph`],
+//!   [`build_southern_shelf_kismet_graph_with_anchors`], [`build_sanctuary_kismet_graph_with_anchors`])**:
+//!   clean-room host stand-in event graphs for `GlacialIntro_P` / `Glacial_P` (Windshear Waste),
+//!   `SouthernShelf_P` (Southern Shelf / Liar's Berg / Boom & Bewm / Captain Flynt / Claptrap ferry),
+//!   `Ice_P` (Three Horns Divide), and `Sanctuary_P` (Firing Range / Marcus intro gate / Fast Travel
+//!   plaza / Moxxi / Zed / Crazy Earl). All default anchor coordinates, trigger extents, own-words
+//!   subtitles, and timing constants in those stand-in graphs are **UNVERIFIED** against the running
+//!   game (AGENTS.md rules 1 and 7); zero verbatim game text, real map coordinates, or payloads appear
+//!   in this file.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -1150,6 +1154,7 @@ fn canonical_level_stem(raw: &str) -> String {
         "glacialintro_p" | "glacialintro" | "glacial" | "windshearwaste" => "Glacial_P".to_string(),
         "southernshelf" | "liarsberg" => "SouthernShelf_P".to_string(),
         "ice" | "threehornsdivide_p" | "threehornsdivide" => "Ice_P".to_string(),
+        "sanctuary_p" | "sanctuary" | "sanctuary_hub" => "Sanctuary_P".to_string(),
         _ => no_ext.to_string(),
     }
 }
@@ -1298,6 +1303,18 @@ impl StoryKismetRunner {
     /// Convenience constructor loading the early-game stand-in story graph for `map_stem` (`UNVERIFIED`).
     pub fn for_early_game_map(map_stem: &str) -> Self {
         Self::new(build_early_game_kismet_graph(map_stem))
+    }
+
+    /// Convenience constructor loading the `SouthernShelf_P` stand-in graph driven by runtime-supplied
+    /// world anchors (`UNVERIFIED`; non-finite coordinates sanitize to neutral synthetic defaults).
+    pub fn for_southern_shelf_with_anchors(anchors: &SouthernShelfKismetAnchors) -> Self {
+        Self::new(build_southern_shelf_kismet_graph_with_anchors(anchors))
+    }
+
+    /// Convenience constructor loading the `Sanctuary_P` stand-in graph driven by runtime-supplied
+    /// world anchors (`UNVERIFIED`; non-finite coordinates sanitize to neutral synthetic defaults).
+    pub fn for_sanctuary_with_anchors(anchors: &SanctuaryKismetAnchors) -> Self {
+        Self::new(build_sanctuary_kismet_graph_with_anchors(anchors))
     }
 
     /// Borrows the underlying [`MapKismetGraph`].
@@ -1863,25 +1880,163 @@ pub fn sample_matinee_keyframes(keyframes: &[MatineeKeyframe], time_sec: f32) ->
 // Early-Game Story Graph Builder (UNVERIFIED host stand-in graphs)
 // ------------------------------------------------------------------------------------------------
 
-/// Builds a clean-room early-game Kismet story graph for `map_stem` (`UNVERIFIED` host stand-in).
+/// Runtime-supplied world anchor coordinates for the `SouthernShelf_P` stand-in Kismet graph
+/// (`UNVERIFIED`; default values are neutral synthetic offsets containing zero real map coordinates).
 ///
-/// Supported early-game maps:
+/// Any non-finite (`NaN` / `Inf`) coordinate supplied at runtime sanitizes cleanly to its neutral
+/// synthetic default via [`Self::sanitized`].
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct SouthernShelfKismetAnchors {
+    pub liars_berg_gate: [f32; 3],
+    pub hammerlock_talk_zone: [f32; 3],
+    pub boom_bewm_courtyard: [f32; 3],
+    pub flynt_ship_lift: [f32; 3],
+    pub flynt_ship_deck: [f32; 3],
+    pub claptrap_ferry_dock: [f32; 3],
+    pub claptrap_ferry_exit: [f32; 3],
+}
+
+impl Default for SouthernShelfKismetAnchors {
+    fn default() -> Self {
+        Self {
+            liars_berg_gate: [2400.0, -300.0, 0.0],
+            hammerlock_talk_zone: [2650.0, -250.0, 0.0],
+            boom_bewm_courtyard: [4800.0, -200.0, 0.0],
+            flynt_ship_lift: [6200.0, 150.0, 0.0],
+            flynt_ship_deck: [6400.0, 150.0, 720.0],
+            claptrap_ferry_dock: [7600.0, 200.0, 0.0],
+            claptrap_ferry_exit: [8800.0, 200.0, 0.0],
+        }
+    }
+}
+
+impl SouthernShelfKismetAnchors {
+    /// Returns a NaN/Inf-safe copy where any non-finite anchor falls back to its neutral synthetic default.
+    pub fn sanitized(&self) -> Self {
+        let d = Self::default();
+        Self {
+            liars_berg_gate: sanitize_anchor_vec3(self.liars_berg_gate, d.liars_berg_gate),
+            hammerlock_talk_zone: sanitize_anchor_vec3(self.hammerlock_talk_zone, d.hammerlock_talk_zone),
+            boom_bewm_courtyard: sanitize_anchor_vec3(self.boom_bewm_courtyard, d.boom_bewm_courtyard),
+            flynt_ship_lift: sanitize_anchor_vec3(self.flynt_ship_lift, d.flynt_ship_lift),
+            flynt_ship_deck: sanitize_anchor_vec3(self.flynt_ship_deck, d.flynt_ship_deck),
+            claptrap_ferry_dock: sanitize_anchor_vec3(self.claptrap_ferry_dock, d.claptrap_ferry_dock),
+            claptrap_ferry_exit: sanitize_anchor_vec3(self.claptrap_ferry_exit, d.claptrap_ferry_exit),
+        }
+    }
+}
+
+/// Runtime-supplied world anchor coordinates and trigger extents for the `Sanctuary_P` stand-in
+/// Kismet graph (`UNVERIFIED`; default values are neutral synthetic offsets containing zero real map
+/// coordinates).
+///
+/// Any non-finite (`NaN` / `Inf`) coordinate or non-positive extent sanitizes cleanly via
+/// [`Self::sanitized`].
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct SanctuaryKismetAnchors {
+    pub firing_range_entry: [f32; 3],
+    pub firing_range_half_extents: [f32; 3],
+    pub fast_travel_plaza: [f32; 3],
+    pub fast_travel_half_extents: [f32; 3],
+    pub moxxi_plaza: [f32; 3],
+    pub zed_plaza: [f32; 3],
+    pub crazy_earl_plaza: [f32; 3],
+    pub npc_plaza_half_extents: [f32; 3],
+}
+
+impl Default for SanctuaryKismetAnchors {
+    fn default() -> Self {
+        Self {
+            firing_range_entry: [1200.0, 0.0, 0.0],
+            firing_range_half_extents: [250.0, 250.0, 180.0],
+            fast_travel_plaza: [0.0, 1200.0, 0.0],
+            fast_travel_half_extents: [300.0, 300.0, 200.0],
+            moxxi_plaza: [-1200.0, 600.0, 0.0],
+            zed_plaza: [1200.0, 1200.0, 0.0],
+            crazy_earl_plaza: [-1200.0, -1200.0, 0.0],
+            npc_plaza_half_extents: [260.0, 260.0, 180.0],
+        }
+    }
+}
+
+impl SanctuaryKismetAnchors {
+    /// Returns a NaN/Inf-safe copy where non-finite anchors fall back to neutral synthetic defaults
+    /// and trigger half-extents clamp to `[10.0, 2000.0]` uu.
+    pub fn sanitized(&self) -> Self {
+        let d = Self::default();
+        Self {
+            firing_range_entry: sanitize_anchor_vec3(self.firing_range_entry, d.firing_range_entry),
+            firing_range_half_extents: sanitize_half_extents(
+                self.firing_range_half_extents,
+                d.firing_range_half_extents,
+            ),
+            fast_travel_plaza: sanitize_anchor_vec3(self.fast_travel_plaza, d.fast_travel_plaza),
+            fast_travel_half_extents: sanitize_half_extents(
+                self.fast_travel_half_extents,
+                d.fast_travel_half_extents,
+            ),
+            moxxi_plaza: sanitize_anchor_vec3(self.moxxi_plaza, d.moxxi_plaza),
+            zed_plaza: sanitize_anchor_vec3(self.zed_plaza, d.zed_plaza),
+            crazy_earl_plaza: sanitize_anchor_vec3(self.crazy_earl_plaza, d.crazy_earl_plaza),
+            npc_plaza_half_extents: sanitize_half_extents(
+                self.npc_plaza_half_extents,
+                d.npc_plaza_half_extents,
+            ),
+        }
+    }
+}
+
+fn sanitize_anchor_vec3(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    if is_finite_vec3(v) {
+        [
+            v[0].clamp(-1_000_000.0, 1_000_000.0),
+            v[1].clamp(-1_000_000.0, 1_000_000.0),
+            v[2].clamp(-1_000_000.0, 1_000_000.0),
+        ]
+    } else {
+        fallback
+    }
+}
+
+fn sanitize_half_extents(ext: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    if is_finite_vec3(ext) && ext[0] > 0.0 && ext[1] > 0.0 && ext[2] > 0.0 {
+        [
+            ext[0].clamp(10.0, 2000.0),
+            ext[1].clamp(10.0, 2000.0),
+            ext[2].clamp(10.0, 2000.0),
+        ]
+    } else {
+        fallback
+    }
+}
+
+/// Builds a clean-room early-game or Sanctuary hub Kismet story graph for `map_stem` (`UNVERIFIED`
+/// host stand-in).
+///
+/// Supported maps:
 /// - **`GlacialIntro_P` / `Glacial_P`** (Windshear Waste): wake-up -> HUD bootup -> Claptrap escort
 ///   -> pistol cabinet -> exit gate unlock -> Knuckle Dragger ambush -> eye recovery.
-/// - **`SouthernShelf_P`** (Southern Shelf / Liar's Berg): Liar's Berg discovery -> Hammerlock &
-///   raider clear -> electric fence fuse box -> Boom Bewm -> Captain Flynt ship lift.
+/// - **`SouthernShelf_P`** (Southern Shelf / Liar's Berg): Liar's Berg discovery -> Hammerlock intro &
+///   raider clear -> electric fence fuse box -> Boom & Bewm gate breach -> Captain Flynt ship lift &
+///   deck defeat -> Claptrap ferry exit to `Ice_P`.
 /// - **`Ice_P`** (Three Horns Divide): discovery -> Catch-A-Ride station -> Reiss power core ambush
 ///   -> Sanctuary gate power-up & lift.
+/// - **`Sanctuary_P`** (Sanctuary hub): discovery -> Firing Range entry & Marcus range intro gate ->
+///   Fast Travel plaza proximity -> Moxxi / Dr. Zed / Crazy Earl plaza event signals.
 ///
 /// Unknown map stems yield a minimal stand-in graph containing a single `LevelLoaded` node.
-/// Every coordinate, trigger volume, duration, and own-words subtitle here is an **UNVERIFIED** host
-/// stand-in until full cooked Kismet property bindings are verified against the running game.
+/// Every default coordinate, trigger volume, duration, and own-words subtitle here is an
+/// **UNVERIFIED** host stand-in until full cooked Kismet property bindings are verified against the
+/// running game.
 pub fn build_early_game_kismet_graph(map_stem: &str) -> MapKismetGraph {
     let canonical = canonical_level_stem(map_stem);
     match canonical.to_ascii_lowercase().as_str() {
         "glacial_p" => build_glacial_story_graph(),
         "southernshelf_p" => build_southern_shelf_story_graph(),
         "ice_p" => build_three_horns_divide_story_graph(),
+        "sanctuary_p" => build_sanctuary_kismet_graph_with_anchors(&SanctuaryKismetAnchors::default()),
         _ => MapKismetGraph {
             map_stem: canonical,
             nodes: vec![KismetNode::new(
@@ -1921,6 +2076,46 @@ impl StandInBuilder {
         self.graph
             .nodes
             .push(KismetNode::new(id, name, cls, kind).with_outputs(outputs));
+    }
+
+    fn node_with_edges(
+        &mut self,
+        id: NodeId,
+        name: &str,
+        cls: &str,
+        kind: KismetNodeKind,
+        outputs: Vec<KismetOutputEdge>,
+    ) {
+        self.graph
+            .nodes
+            .push(KismetNode::new(id, name, cls, kind).with_outputs(outputs));
+    }
+
+    fn trigger_with_edges(
+        &mut self,
+        id: NodeId,
+        name: &str,
+        volume_id: &str,
+        center: [f32; 3],
+        half_extents: [f32; 3],
+        once_only: bool,
+        outputs: Vec<KismetOutputEdge>,
+    ) {
+        self.graph
+            .triggers
+            .push(StoryTriggerVolume::new(volume_id, center, half_extents, once_only));
+        self.node_with_edges(
+            id,
+            name,
+            "Engine.SeqEvent_Touch",
+            KismetNodeKind::TriggerVolumeTouch {
+                volume_id: volume_id.to_string(),
+                center,
+                half_extents,
+                once_only,
+            },
+            outputs,
+        );
     }
 
     fn trigger(
@@ -2249,238 +2444,438 @@ fn build_glacial_story_graph() -> MapKismetGraph {
     b.finish()
 }
 
-/// Chapter 2 (`SouthernShelf_P` — Liar's Berg / Boom Bewm / Captain Flynt; **UNVERIFIED** host stand-in).
+/// Chapter 2 (`SouthernShelf_P` — Liar's Berg -> Hammerlock intro -> Boom & Bewm gate breach ->
+/// Captain Flynt ship deck -> Claptrap ferry exit to `Ice_P`; **UNVERIFIED** host stand-in).
 fn build_southern_shelf_story_graph() -> MapKismetGraph {
+    build_southern_shelf_kismet_graph_with_anchors(&SouthernShelfKismetAnchors::default())
+}
+
+/// Builds the full Chapter 2 (`SouthernShelf_P`) clean-room stand-in Kismet graph driven by
+/// runtime-supplied [`SouthernShelfKismetAnchors`] (`UNVERIFIED` host stand-in; non-finite anchors
+/// fall back cleanly to neutral synthetic defaults).
+///
+/// Event chain:
+/// 1. Level load -> Liar's Berg discovery -> Hammerlock intro dialog -> clear Liar's Berg objective.
+/// 2. Liar's Berg gate trigger -> spawn 3 raiders -> defeat counter -> disable electric fence objective.
+/// 3. Hammerlock intro interactable (`interact:hammerlock_liars_berg`) -> ferry & Boom/Bewm briefing.
+/// 4. Electric fence fuse box -> unlock/open electric fence gate -> Boom & Bewm objective.
+/// 5. Boom & Bewm courtyard trigger -> boss intro & spawn -> defeat counter + gate breach
+///    (`interact:boom_bewm_gate_breach`) -> unlock/open Flynt ship gate.
+/// 6. Captain Flynt ship lift pad -> Matinee ascent -> Captain Flynt boss intro & deck spawn.
+/// 7. Captain Flynt defeat counter -> unlock/open ship deck exit -> board Claptrap ferry objective.
+/// 8. Claptrap ferry dock trigger + helm activation (`interact:claptrap_ferry_helm`) -> ferry voyage
+///    Matinee -> unlock/open `Ice_P` transition gate (`three_horns_transition_gate`).
+pub fn build_southern_shelf_kismet_graph_with_anchors(
+    anchors: &SouthernShelfKismetAnchors,
+) -> MapKismetGraph {
+    let a = anchors.sanitized();
+    let lift_top_z = if a.flynt_ship_deck[2] > a.flynt_ship_lift[2] {
+        a.flynt_ship_deck[2]
+    } else {
+        a.flynt_ship_lift[2] + 720.0
+    };
+    let lift_top_pos = [a.flynt_ship_lift[0], a.flynt_ship_lift[1], lift_top_z];
+
     let mut b = StandInBuilder::new("SouthernShelf_P");
 
     // Beat 1: Arrival -> Liar's Berg discovery + Hammerlock intro mission
     b.node(1, "Shelf_LevelLoaded", "Engine.SeqEvent_LevelLoaded", KismetNodeKind::LevelLoaded, Some(2));
-    b.node(
-        2,
-        "Shelf_WorldDiscovery",
-        "WillowGame.WillowSeqAct_Discovery",
-        KismetNodeKind::EmitCommand(StoryKismetCommand::ShowWorldDiscovery {
-            area_name: "Liar's Berg".to_string(),
-            is_first: true,
-        }),
-        Some(3),
-    );
-    b.node(
-        3,
-        "Shelf_HammerlockIntroDialog",
-        "WillowGame.WillowSeqAct_PlayDialog",
-        KismetNodeKind::EmitCommand(StoryKismetCommand::PlayDialog {
-            speaker: "Sir Hammerlock".to_string(),
-            line_key: "story_shelf_hammerlock_intro".to_string(),
-            subtitle: "[Stand-in] Sir Hammerlock requests help clearing raiders from Liar's Berg.".to_string(),
-            portrait_hint: "hammerlock".to_string(),
-            is_echo: true,
-        }),
-        Some(4),
-    );
-    b.node(
-        4,
-        "Shelf_MissionReachBerg",
-        "WillowGame.WillowSeqAct_UpdateMission",
-        KismetNodeKind::EmitCommand(StoryKismetCommand::AdvanceMission {
-            mission_id: "cleaning_up_the_berg".to_string(),
-            objective_id: "clear_liars_berg".to_string(),
-        }),
-        None,
-    );
+    b.node(2, "Shelf_WorldDiscovery", "WillowGame.WillowSeqAct_Discovery", KismetNodeKind::EmitCommand(StoryKismetCommand::ShowWorldDiscovery {
+        area_name: "Liar's Berg".to_string(),
+        is_first: true,
+    }), Some(3));
+    b.node(3, "Shelf_HammerlockIntroDialog", "WillowGame.WillowSeqAct_PlayDialog", KismetNodeKind::EmitCommand(StoryKismetCommand::PlayDialog {
+        speaker: "Sir Hammerlock".to_string(),
+        line_key: "story_shelf_hammerlock_intro".to_string(),
+        subtitle: "[Stand-in] Sir Hammerlock requests help clearing raiders from Liar's Berg.".to_string(),
+        portrait_hint: "hammerlock".to_string(),
+        is_echo: true,
+    }), Some(4));
+    b.node(4, "Shelf_MissionReachBerg", "WillowGame.WillowSeqAct_UpdateMission", KismetNodeKind::EmitCommand(StoryKismetCommand::AdvanceMission {
+        mission_id: "cleaning_up_the_berg".to_string(),
+        objective_id: "clear_liars_berg".to_string(),
+    }), None);
 
     // Beat 2: Enter Liar's Berg -> spawn raider wave
-    b.trigger(5, "Shelf_TouchLiarsBerg", "liars_berg_town_gate", [2400.0, -300.0, 0.0], [500.0, 500.0, 300.0], true, Some(6));
-    b.node(
-        6,
-        "Shelf_SpawnBergRaiders",
-        "WillowGame.WillowSeqAct_SpawnWave",
-        KismetNodeKind::EmitCommand(StoryKismetCommand::SpawnEncounterWave {
-            wave_tag: "liars_berg_raiders".to_string(),
-            enemy_kind: "MarauderRanged".to_string(),
-            count: 3,
-            origin: [2400.0, -300.0, 0.0],
-        }),
-        None,
-    );
+    b.trigger(5, "Shelf_TouchLiarsBerg", "liars_berg_town_gate", a.liars_berg_gate, [500.0, 500.0, 300.0], true, Some(6));
+    b.node(6, "Shelf_SpawnBergRaiders", "WillowGame.WillowSeqAct_SpawnWave", KismetNodeKind::EmitCommand(StoryKismetCommand::SpawnEncounterWave {
+        wave_tag: "liars_berg_raiders".to_string(),
+        enemy_kind: "MarauderRanged".to_string(),
+        count: 3,
+        origin: a.liars_berg_gate,
+    }), None);
 
     // Beat 3: Defeat 3 raiders -> Hammerlock objective to disable electric fence fuse box
-    b.node(
-        7,
-        "Shelf_OnBergRaiderDefeated",
-        "Engine.SeqEvent_RemoteEvent",
-        KismetNodeKind::RemoteEvent {
-            event_name: "enemy_defeated:liars_berg_raiders".to_string(),
-            once_only: false,
-        },
-        Some(8),
-    );
+    b.node(7, "Shelf_OnBergRaiderDefeated", "Engine.SeqEvent_RemoteEvent", KismetNodeKind::RemoteEvent {
+        event_name: "enemy_defeated:liars_berg_raiders".to_string(),
+        once_only: false,
+    }, Some(8));
     b.node(8, "Shelf_BergRaiderCounter", "Engine.SeqAct_Counter", KismetNodeKind::Counter { target_count: 3, current: 0 }, Some(9));
-    b.node(
-        9,
-        "Shelf_MissionDisableFence",
-        "WillowGame.WillowSeqAct_UpdateMission",
-        KismetNodeKind::EmitCommand(StoryKismetCommand::AdvanceMission {
-            mission_id: "best_minion_ever".to_string(),
-            objective_id: "disable_electric_fence".to_string(),
-        }),
-        None,
-    );
+    b.node(9, "Shelf_MissionDisableFence", "WillowGame.WillowSeqAct_UpdateMission", KismetNodeKind::EmitCommand(StoryKismetCommand::AdvanceMission {
+        mission_id: "best_minion_ever".to_string(),
+        objective_id: "disable_electric_fence".to_string(),
+    }), None);
 
     // Beat 4: Electric fence fuse box -> unlock & open electric fence gate -> proceed to Boom Bewm
-    b.node(
-        10,
-        "Shelf_OnFuseBoxDisabled",
-        "Engine.SeqEvent_RemoteEvent",
-        KismetNodeKind::RemoteEvent {
-            event_name: "interact:southern_shelf_fuse_box".to_string(),
-            once_only: true,
-        },
-        Some(11),
-    );
-    b.node(
-        11,
-        "Shelf_UnlockElectricFence",
-        "WillowGame.WillowSeqAct_UnlockDoor",
-        KismetNodeKind::EmitCommand(StoryKismetCommand::UnlockDoor {
-            tag: "electric_fence_gate".to_string(),
-        }),
-        Some(12),
-    );
-    b.node(
-        12,
-        "Shelf_OpenElectricFence",
-        "WillowGame.WillowSeqAct_SetDoorOpen",
-        KismetNodeKind::EmitCommand(StoryKismetCommand::SetDoorOpen {
-            tag: "electric_fence_gate".to_string(),
-            open: true,
-        }),
-        Some(13),
-    );
-    b.node(
-        13,
-        "Shelf_MissionBoomBewm",
-        "WillowGame.WillowSeqAct_UpdateMission",
-        KismetNodeKind::EmitCommand(StoryKismetCommand::AdvanceMission {
-            mission_id: "best_minion_ever".to_string(),
-            objective_id: "defeat_boom_bewm".to_string(),
-        }),
-        None,
-    );
+    b.node(10, "Shelf_OnFuseBoxDisabled", "Engine.SeqEvent_RemoteEvent", KismetNodeKind::RemoteEvent {
+        event_name: "interact:southern_shelf_fuse_box".to_string(),
+        once_only: true,
+    }, Some(11));
+    b.node(11, "Shelf_UnlockElectricFence", "WillowGame.WillowSeqAct_UnlockDoor", KismetNodeKind::EmitCommand(StoryKismetCommand::UnlockDoor {
+        tag: "electric_fence_gate".to_string(),
+    }), Some(12));
+    b.node(12, "Shelf_OpenElectricFence", "WillowGame.WillowSeqAct_SetDoorOpen", KismetNodeKind::EmitCommand(StoryKismetCommand::SetDoorOpen {
+        tag: "electric_fence_gate".to_string(),
+        open: true,
+    }), Some(13));
+    b.node(13, "Shelf_MissionBoomBewm", "WillowGame.WillowSeqAct_UpdateMission", KismetNodeKind::EmitCommand(StoryKismetCommand::AdvanceMission {
+        mission_id: "best_minion_ever".to_string(),
+        objective_id: "defeat_boom_bewm".to_string(),
+    }), None);
 
     // Beat 5: Boom Bewm courtyard trigger -> boss intro -> spawn Boom Bewm
-    b.trigger(14, "Shelf_TouchBoomBewmCourtyard", "boom_bewm_courtyard", [4800.0, -200.0, 0.0], [550.0, 550.0, 300.0], true, Some(15));
-    b.node(
-        15,
-        "Shelf_BossIntroBoomBewm",
-        "WillowGame.WillowSeqAct_BossIntro",
-        KismetNodeKind::EmitCommand(StoryKismetCommand::ShowBossIntro {
-            boss_name: "Boom Bewm".to_string(),
-            subtitle_tag: "bandit_artillery_standin".to_string(),
-        }),
-        Some(16),
-    );
-    b.node(
-        16,
-        "Shelf_SpawnBoomBewm",
-        "WillowGame.WillowSeqAct_SpawnWave",
-        KismetNodeKind::EmitCommand(StoryKismetCommand::SpawnEncounterWave {
-            wave_tag: "boom_bewm_encounter".to_string(),
-            enemy_kind: "BossBoomBewm".to_string(),
-            count: 1,
-            origin: [4800.0, -200.0, 0.0],
-        }),
-        None,
-    );
+    b.trigger(14, "Shelf_TouchBoomBewmCourtyard", "boom_bewm_courtyard", a.boom_bewm_courtyard, [550.0, 550.0, 300.0], true, Some(15));
+    b.node(15, "Shelf_BossIntroBoomBewm", "WillowGame.WillowSeqAct_BossIntro", KismetNodeKind::EmitCommand(StoryKismetCommand::ShowBossIntro {
+        boss_name: "Boom Bewm".to_string(),
+        subtitle_tag: "bandit_artillery_standin".to_string(),
+    }), Some(16));
+    b.node(16, "Shelf_SpawnBoomBewm", "WillowGame.WillowSeqAct_SpawnWave", KismetNodeKind::EmitCommand(StoryKismetCommand::SpawnEncounterWave {
+        wave_tag: "boom_bewm_encounter".to_string(),
+        enemy_kind: "BossBoomBewm".to_string(),
+        count: 1,
+        origin: a.boom_bewm_courtyard,
+    }), None);
 
     // Beat 6: Defeat Boom Bewm -> unlock Flynt ship gate
-    b.node(
-        17,
-        "Shelf_OnBoomBewmDefeated",
-        "Engine.SeqEvent_RemoteEvent",
-        KismetNodeKind::RemoteEvent {
-            event_name: "enemy_defeated:boom_bewm_encounter".to_string(),
-            once_only: false,
-        },
-        Some(18),
-    );
+    b.node(17, "Shelf_OnBoomBewmDefeated", "Engine.SeqEvent_RemoteEvent", KismetNodeKind::RemoteEvent {
+        event_name: "enemy_defeated:boom_bewm_encounter".to_string(),
+        once_only: false,
+    }, Some(18));
     b.node(18, "Shelf_BoomBewmCounter", "Engine.SeqAct_Counter", KismetNodeKind::Counter { target_count: 1, current: 0 }, Some(19));
-    b.node(
-        19,
-        "Shelf_UnlockFlyntGate",
-        "WillowGame.WillowSeqAct_UnlockDoor",
-        KismetNodeKind::EmitCommand(StoryKismetCommand::UnlockDoor {
-            tag: "flynt_ship_gate".to_string(),
-        }),
-        Some(20),
-    );
-    b.node(
-        20,
-        "Shelf_OpenFlyntGate",
-        "WillowGame.WillowSeqAct_SetDoorOpen",
-        KismetNodeKind::EmitCommand(StoryKismetCommand::SetDoorOpen {
-            tag: "flynt_ship_gate".to_string(),
-            open: true,
-        }),
-        Some(21),
-    );
-    b.node(
-        21,
-        "Shelf_MissionBoardShip",
-        "WillowGame.WillowSeqAct_UpdateMission",
-        KismetNodeKind::EmitCommand(StoryKismetCommand::AdvanceMission {
-            mission_id: "best_minion_ever".to_string(),
-            objective_id: "ride_flynt_ship_lift".to_string(),
-        }),
-        None,
-    );
+    b.node(19, "Shelf_UnlockFlyntGate", "WillowGame.WillowSeqAct_UnlockDoor", KismetNodeKind::EmitCommand(StoryKismetCommand::UnlockDoor {
+        tag: "flynt_ship_gate".to_string(),
+    }), Some(20));
+    b.node(20, "Shelf_OpenFlyntGate", "WillowGame.WillowSeqAct_SetDoorOpen", KismetNodeKind::EmitCommand(StoryKismetCommand::SetDoorOpen {
+        tag: "flynt_ship_gate".to_string(),
+        open: true,
+    }), Some(21));
+    b.node(21, "Shelf_MissionBoardShip", "WillowGame.WillowSeqAct_UpdateMission", KismetNodeKind::EmitCommand(StoryKismetCommand::AdvanceMission {
+        mission_id: "best_minion_ever".to_string(),
+        objective_id: "ride_flynt_ship_lift".to_string(),
+    }), None);
 
     // Beat 7: Captain Flynt ship lift pad -> Matinee vertical lift -> Captain Flynt intro & spawn
-    b.trigger(22, "Shelf_TouchFlyntLift", "flynt_ship_lift_pad", [6200.0, 150.0, 0.0], [300.0, 300.0, 200.0], true, Some(23));
-    b.matinee(
-        23,
-        "Shelf_FlyntShipLiftMatinee",
-        "matinee_flynt_ship_lift",
-        "flynt_ship_lift",
-        vec![
-            MatineeKeyframe::new(0.0, [6200.0, 150.0, 0.0], 0.0),
-            MatineeKeyframe::new(3.0, [6200.0, 150.0, 720.0], 0.0),
-        ],
-        3.0,
-        Some(24),
-    );
-    b.node(
-        24,
-        "Shelf_BossIntroCaptainFlynt",
-        "WillowGame.WillowSeqAct_BossIntro",
-        KismetNodeKind::EmitCommand(StoryKismetCommand::ShowBossIntro {
-            boss_name: "Captain Flynt".to_string(),
-            subtitle_tag: "bandit_captain_standin".to_string(),
-        }),
-        Some(25),
-    );
-    b.node(
-        25,
-        "Shelf_SpawnCaptainFlynt",
-        "WillowGame.WillowSeqAct_SpawnWave",
-        KismetNodeKind::EmitCommand(StoryKismetCommand::SpawnEncounterWave {
-            wave_tag: "captain_flynt_encounter".to_string(),
-            enemy_kind: "BossCaptainFlynt".to_string(),
-            count: 1,
-            origin: [6400.0, 150.0, 720.0],
-        }),
-        Some(26),
-    );
-    b.node(
-        26,
-        "Shelf_MissionDefeatFlynt",
-        "WillowGame.WillowSeqAct_UpdateMission",
-        KismetNodeKind::EmitCommand(StoryKismetCommand::AdvanceMission {
-            mission_id: "best_minion_ever".to_string(),
-            objective_id: "defeat_captain_flynt".to_string(),
-        }),
-        None,
-    );
+    b.trigger(22, "Shelf_TouchFlyntLift", "flynt_ship_lift_pad", a.flynt_ship_lift, [300.0, 300.0, 200.0], true, Some(23));
+    let lift_keys = vec![
+        MatineeKeyframe::new(0.0, a.flynt_ship_lift, 0.0),
+        MatineeKeyframe::new(3.0, lift_top_pos, 0.0),
+    ];
+    b.matinee(23, "Shelf_FlyntShipLiftMatinee", "matinee_flynt_ship_lift", "flynt_ship_lift", lift_keys, 3.0, Some(24));
+    b.node(24, "Shelf_BossIntroCaptainFlynt", "WillowGame.WillowSeqAct_BossIntro", KismetNodeKind::EmitCommand(StoryKismetCommand::ShowBossIntro {
+        boss_name: "Captain Flynt".to_string(),
+        subtitle_tag: "bandit_captain_standin".to_string(),
+    }), Some(25));
+    b.node(25, "Shelf_SpawnCaptainFlynt", "WillowGame.WillowSeqAct_SpawnWave", KismetNodeKind::EmitCommand(StoryKismetCommand::SpawnEncounterWave {
+        wave_tag: "captain_flynt_encounter".to_string(),
+        enemy_kind: "BossCaptainFlynt".to_string(),
+        count: 1,
+        origin: a.flynt_ship_deck,
+    }), Some(26));
+    b.node(26, "Shelf_MissionDefeatFlynt", "WillowGame.WillowSeqAct_UpdateMission", KismetNodeKind::EmitCommand(StoryKismetCommand::AdvanceMission {
+        mission_id: "best_minion_ever".to_string(),
+        objective_id: "defeat_captain_flynt".to_string(),
+    }), None);
+
+    // Beat 3b: Hammerlock intro briefing in Liar's Berg -> Claptrap ferry & Boom/Bewm gate briefing
+    b.node(27, "Shelf_OnHammerlockIntro", "Engine.SeqEvent_RemoteEvent", KismetNodeKind::RemoteEvent {
+        event_name: "interact:hammerlock_liars_berg".to_string(),
+        once_only: true,
+    }, Some(28));
+    b.node(28, "Shelf_HammerlockBriefDialog", "WillowGame.WillowSeqAct_PlayDialog", KismetNodeKind::EmitCommand(StoryKismetCommand::PlayDialog {
+        speaker: "Sir Hammerlock".to_string(),
+        line_key: "story_shelf_hammerlock_ferry_brief".to_string(),
+        subtitle: "[Stand-in] Sir Hammerlock points toward Claptrap's ferry past Boom and Bewm's gate.".to_string(),
+        portrait_hint: "hammerlock".to_string(),
+        is_echo: false,
+    }), Some(29));
+    b.node(29, "Shelf_MissionBreachGate", "WillowGame.WillowSeqAct_UpdateMission", KismetNodeKind::EmitCommand(StoryKismetCommand::AdvanceMission {
+        mission_id: "best_minion_ever".to_string(),
+        objective_id: "breach_boom_bewm_gate".to_string(),
+    }), None);
+
+    // Beat 5b: Boom & Bewm gate breach charge/switch -> open breach gate toward Flynt's ship
+    b.node(30, "Shelf_OnBoomBewmGateBreach", "Engine.SeqEvent_RemoteEvent", KismetNodeKind::RemoteEvent {
+        event_name: "interact:boom_bewm_gate_breach".to_string(),
+        once_only: true,
+    }, Some(31));
+    b.node(31, "Shelf_UnlockBoomBewmBreachGate", "WillowGame.WillowSeqAct_UnlockDoor", KismetNodeKind::EmitCommand(StoryKismetCommand::UnlockDoor {
+        tag: "boom_bewm_breach_gate".to_string(),
+    }), Some(32));
+    b.node(32, "Shelf_OpenBoomBewmBreachGate", "WillowGame.WillowSeqAct_SetDoorOpen", KismetNodeKind::EmitCommand(StoryKismetCommand::SetDoorOpen {
+        tag: "boom_bewm_breach_gate".to_string(),
+        open: true,
+    }), Some(33));
+    b.node(33, "Shelf_GateBreachClaptrapDialog", "WillowGame.WillowSeqAct_PlayDialog", KismetNodeKind::EmitCommand(StoryKismetCommand::PlayDialog {
+        speaker: "Claptrap".to_string(),
+        line_key: "story_shelf_gate_breached".to_string(),
+        subtitle: "[Stand-in] Boom and Bewm's gate is breached; push onward to Captain Flynt's ship.".to_string(),
+        portrait_hint: "claptrap".to_string(),
+        is_echo: true,
+    }), None);
+
+    // Beat 8: Defeat Captain Flynt on ship deck -> unlock deck exit -> board Claptrap's ferry
+    b.node(34, "Shelf_OnCaptainFlyntDefeated", "Engine.SeqEvent_RemoteEvent", KismetNodeKind::RemoteEvent {
+        event_name: "enemy_defeated:captain_flynt_encounter".to_string(),
+        once_only: false,
+    }, Some(35));
+    b.node(35, "Shelf_CaptainFlyntCounter", "Engine.SeqAct_Counter", KismetNodeKind::Counter { target_count: 1, current: 0 }, Some(36));
+    b.node(36, "Shelf_UnlockFlyntDeckExit", "WillowGame.WillowSeqAct_UnlockDoor", KismetNodeKind::EmitCommand(StoryKismetCommand::UnlockDoor {
+        tag: "flynt_deck_exit_gate".to_string(),
+    }), Some(37));
+    b.node(37, "Shelf_OpenFlyntDeckExit", "WillowGame.WillowSeqAct_SetDoorOpen", KismetNodeKind::EmitCommand(StoryKismetCommand::SetDoorOpen {
+        tag: "flynt_deck_exit_gate".to_string(),
+        open: true,
+    }), Some(38));
+    b.node(38, "Shelf_FlyntDefeatedDialog", "WillowGame.WillowSeqAct_PlayDialog", KismetNodeKind::EmitCommand(StoryKismetCommand::PlayDialog {
+        speaker: "Claptrap".to_string(),
+        line_key: "story_shelf_flynt_defeated".to_string(),
+        subtitle: "[Stand-in] Captain Flynt is defeated; head down to Claptrap's ferry dock.".to_string(),
+        portrait_hint: "claptrap".to_string(),
+        is_echo: true,
+    }), Some(39));
+    b.node(39, "Shelf_MissionBoardFerry", "WillowGame.WillowSeqAct_UpdateMission", KismetNodeKind::EmitCommand(StoryKismetCommand::AdvanceMission {
+        mission_id: "best_minion_ever".to_string(),
+        objective_id: "board_claptrap_ferry".to_string(),
+    }), None);
+
+    // Beat 9: Claptrap ferry dock proximity + ferry voyage Matinee -> Ice_P transition gate
+    b.trigger(40, "Shelf_TouchClaptrapFerryDock", "claptrap_ferry_dock", a.claptrap_ferry_dock, [360.0, 360.0, 220.0], true, Some(41));
+    b.node(41, "Shelf_ClaptrapFerryReadyDialog", "WillowGame.WillowSeqAct_PlayDialog", KismetNodeKind::EmitCommand(StoryKismetCommand::PlayDialog {
+        speaker: "Claptrap".to_string(),
+        line_key: "story_shelf_ferry_ready".to_string(),
+        subtitle: "[Stand-in] Claptrap signals the ferry is ready to depart for Three Horns.".to_string(),
+        portrait_hint: "claptrap".to_string(),
+        is_echo: false,
+    }), Some(42));
+    b.node(42, "Shelf_UnlockFerryHelm", "WillowGame.WillowSeqAct_UnlockDoor", KismetNodeKind::EmitCommand(StoryKismetCommand::UnlockDoor {
+        tag: "claptrap_ferry_helm".to_string(),
+    }), None);
+    b.node(43, "Shelf_OnFerryDepart", "Engine.SeqEvent_RemoteEvent", KismetNodeKind::RemoteEvent {
+        event_name: "interact:claptrap_ferry_helm".to_string(),
+        once_only: true,
+    }, Some(44));
+    let ferry_keys = vec![
+        MatineeKeyframe::new(0.0, a.claptrap_ferry_dock, 0.0),
+        MatineeKeyframe::new(3.5, a.claptrap_ferry_exit, 0.0),
+    ];
+    b.matinee(44, "Shelf_ClaptrapFerryMatinee", "matinee_claptrap_ferry_voyage", "claptrap_ferry", ferry_keys, 3.5, Some(45));
+    b.node(45, "Shelf_UnlockIceTransitionGate", "WillowGame.WillowSeqAct_UnlockDoor", KismetNodeKind::EmitCommand(StoryKismetCommand::UnlockDoor {
+        tag: "three_horns_transition_gate".to_string(),
+    }), Some(46));
+    b.node(46, "Shelf_OpenIceTransitionGate", "WillowGame.WillowSeqAct_SetDoorOpen", KismetNodeKind::EmitCommand(StoryKismetCommand::SetDoorOpen {
+        tag: "three_horns_transition_gate".to_string(),
+        open: true,
+    }), Some(47));
+    b.node(47, "Shelf_MissionDepartToIce", "WillowGame.WillowSeqAct_UpdateMission", KismetNodeKind::EmitCommand(StoryKismetCommand::AdvanceMission {
+        mission_id: "the_road_to_sanctuary".to_string(),
+        objective_id: "travel_to_three_horns_divide".to_string(),
+    }), None);
+
+    b.finish()
+}
+
+/// Builds the `Sanctuary_P` clean-room stand-in Kismet graph driven by runtime-supplied
+/// [`SanctuaryKismetAnchors`] (`UNVERIFIED` host stand-in; zero hardcoded real-map coordinates;
+/// non-finite anchors sanitize cleanly to neutral synthetic defaults).
+///
+/// Sequences included:
+/// 1. Level load -> Sanctuary discovery -> hub exploration objective.
+/// 2. Firing Range entry trigger -> Marcus range intro `SeqAct_Gate` (auto-close, re-openable via
+///    `marcus_range_gate_open` / `interact:marcus_range_counter`, closable via
+///    `marcus_range_gate_close`) -> Marcus intro dialog -> unlock/open firing range gate ->
+///    elemental trials mission objective.
+/// 3. Fast Travel plaza proximity trigger -> Sanctuary Plaza discovery -> Fast Travel station unlock
+///    -> Roland ECHO confirmation.
+/// 4. Moxxi / Dr. Zed / Crazy Earl plaza proximity triggers and interactable/plaza remote event
+///    signals (`interact:moxxi_bar_counter` / `sanctuary:moxxi_tip_jar`,
+///    `interact:zed_clinic_door` / `sanctuary:zed_clinic_event`,
+///    `interact:crazy_earl_shutter` / `sanctuary:crazy_earl_black_market`).
+pub fn build_sanctuary_kismet_graph_with_anchors(anchors: &SanctuaryKismetAnchors) -> MapKismetGraph {
+    let a = anchors.sanitized();
+    let mut b = StandInBuilder::new("Sanctuary_P");
+
+    // Beat 1: Map load -> Sanctuary discovery + hub intro objective
+    b.node(1, "Sanctuary_LevelLoaded", "Engine.SeqEvent_LevelLoaded", KismetNodeKind::LevelLoaded, Some(2));
+    b.node(2, "Sanctuary_WorldDiscovery", "WillowGame.WillowSeqAct_Discovery", KismetNodeKind::EmitCommand(StoryKismetCommand::ShowWorldDiscovery {
+        area_name: "Sanctuary".to_string(),
+        is_first: true,
+    }), Some(3));
+    b.node(3, "Sanctuary_HubIntroMission", "WillowGame.WillowSeqAct_UpdateMission", KismetNodeKind::EmitCommand(StoryKismetCommand::AdvanceMission {
+        mission_id: "sanctuary_hub_intro".to_string(),
+        objective_id: "explore_sanctuary_plaza".to_string(),
+    }), None);
+
+    // Beat 2: Firing Range entry trigger -> Marcus range intro gate -> unlock range gate & elemental trial mission
+    b.trigger_with_edges(4, "Sanctuary_TouchFiringRangeEntry", "sanctuary_firing_range_entry", a.firing_range_entry, a.firing_range_half_extents, false, vec![KismetOutputEdge::to_input(5, GATE_INPUT_IN)]);
+    b.node(5, "Sanctuary_MarcusRangeIntroGate", "Engine.SeqAct_Gate", KismetNodeKind::Gate { open: true, auto_close: true }, Some(8));
+    b.node_with_edges(6, "Sanctuary_OnMarcusRangeGateOpen", "Engine.SeqEvent_RemoteEvent", KismetNodeKind::RemoteEvent {
+        event_name: "marcus_range_gate_open".to_string(),
+        once_only: false,
+    }, vec![KismetOutputEdge::to_input(5, GATE_INPUT_OPEN)]);
+    b.node_with_edges(7, "Sanctuary_OnMarcusRangeGateClose", "Engine.SeqEvent_RemoteEvent", KismetNodeKind::RemoteEvent {
+        event_name: "marcus_range_gate_close".to_string(),
+        once_only: false,
+    }, vec![KismetOutputEdge::to_input(5, GATE_INPUT_CLOSE)]);
+    b.node(8, "Sanctuary_MarcusRangeIntroDialog", "WillowGame.WillowSeqAct_PlayDialog", KismetNodeKind::EmitCommand(StoryKismetCommand::PlayDialog {
+        speaker: "Marcus".to_string(),
+        line_key: "story_sanctuary_marcus_range_intro".to_string(),
+        subtitle: "[Stand-in] Marcus welcomes the Vault Hunter to the elemental firing range.".to_string(),
+        portrait_hint: "marcus".to_string(),
+        is_echo: false,
+    }), Some(9));
+    b.node(9, "Sanctuary_UnlockFiringRangeGate", "WillowGame.WillowSeqAct_UnlockDoor", KismetNodeKind::EmitCommand(StoryKismetCommand::UnlockDoor {
+        tag: "sanctuary_firing_range_gate".to_string(),
+    }), Some(10));
+    b.node(10, "Sanctuary_OpenFiringRangeGate", "WillowGame.WillowSeqAct_SetDoorOpen", KismetNodeKind::EmitCommand(StoryKismetCommand::SetDoorOpen {
+        tag: "sanctuary_firing_range_gate".to_string(),
+        open: true,
+    }), Some(11));
+    b.node(11, "Sanctuary_MissionRangeTrials", "WillowGame.WillowSeqAct_UpdateMission", KismetNodeKind::EmitCommand(StoryKismetCommand::AdvanceMission {
+        mission_id: "rock_paper_genocide".to_string(),
+        objective_id: "test_elemental_weapons".to_string(),
+    }), None);
+    b.node(12, "Sanctuary_OnMarcusCounterInteract", "Engine.SeqEvent_RemoteEvent", KismetNodeKind::RemoteEvent {
+        event_name: "interact:marcus_range_counter".to_string(),
+        once_only: false,
+    }, Some(13));
+    b.node(13, "Sanctuary_ReopenRangeGate", "Engine.SeqAct_ActivateRemoteEvent", KismetNodeKind::ActivateRemoteEvent {
+        event_name: "marcus_range_gate_open".to_string(),
+    }, Some(14));
+    b.node(14, "Sanctuary_MissionStartTrials", "WillowGame.WillowSeqAct_UpdateMission", KismetNodeKind::EmitCommand(StoryKismetCommand::AdvanceMission {
+        mission_id: "rock_paper_genocide".to_string(),
+        objective_id: "start_elemental_trials".to_string(),
+    }), None);
+
+    // Beat 3: Fast Travel plaza proximity trigger
+    b.trigger(15, "Sanctuary_TouchFastTravelPlaza", "sanctuary_fast_travel_plaza", a.fast_travel_plaza, a.fast_travel_half_extents, true, Some(16));
+    b.node(16, "Sanctuary_PlazaDiscovery", "WillowGame.WillowSeqAct_Discovery", KismetNodeKind::EmitCommand(StoryKismetCommand::ShowWorldDiscovery {
+        area_name: "Sanctuary Plaza".to_string(),
+        is_first: false,
+    }), Some(17));
+    b.node(17, "Sanctuary_UnlockFastTravel", "WillowGame.WillowSeqAct_UnlockDoor", KismetNodeKind::EmitCommand(StoryKismetCommand::UnlockDoor {
+        tag: "sanctuary_fast_travel_station".to_string(),
+    }), Some(18));
+    b.node(18, "Sanctuary_FastTravelDialog", "WillowGame.WillowSeqAct_PlayDialog", KismetNodeKind::EmitCommand(StoryKismetCommand::PlayDialog {
+        speaker: "Roland".to_string(),
+        line_key: "story_sanctuary_fast_travel_online".to_string(),
+        subtitle: "[Stand-in] Sanctuary central plaza Fast Travel station is online.".to_string(),
+        portrait_hint: "roland".to_string(),
+        is_echo: true,
+    }), None);
+
+    // Beat 4: Moxxi plaza proximity & bar/tip-jar event signals
+    b.trigger(19, "Sanctuary_TouchMoxxiPlaza", "sanctuary_moxxi_plaza", a.moxxi_plaza, a.npc_plaza_half_extents, true, Some(20));
+    b.node(20, "Sanctuary_MoxxiPlazaDialog", "WillowGame.WillowSeqAct_PlayDialog", KismetNodeKind::EmitCommand(StoryKismetCommand::PlayDialog {
+        speaker: "Moxxi".to_string(),
+        line_key: "story_sanctuary_moxxi_plaza".to_string(),
+        subtitle: "[Stand-in] Entering Moxxi's lounge off the Sanctuary plaza.".to_string(),
+        portrait_hint: "moxxi".to_string(),
+        is_echo: true,
+    }), None);
+    b.node(21, "Sanctuary_OnMoxxiBarInteract", "Engine.SeqEvent_RemoteEvent", KismetNodeKind::RemoteEvent {
+        event_name: "interact:moxxi_bar_counter".to_string(),
+        once_only: false,
+    }, Some(22));
+    b.node(22, "Sanctuary_MoxxiGreetingDialog", "WillowGame.WillowSeqAct_PlayDialog", KismetNodeKind::EmitCommand(StoryKismetCommand::PlayDialog {
+        speaker: "Moxxi".to_string(),
+        line_key: "story_sanctuary_moxxi_greeting".to_string(),
+        subtitle: "[Stand-in] Moxxi greets the Vault Hunter at the lounge bar.".to_string(),
+        portrait_hint: "moxxi".to_string(),
+        is_echo: false,
+    }), Some(23));
+    b.node(23, "Sanctuary_UnlockMoxxiTipJarChest", "WillowGame.WillowSeqAct_UnlockDoor", KismetNodeKind::EmitCommand(StoryKismetCommand::UnlockDoor {
+        tag: "moxxi_tip_jar_chest".to_string(),
+    }), Some(24));
+    b.node(24, "Sanctuary_MissionVisitMoxxi", "WillowGame.WillowSeqAct_UpdateMission", KismetNodeKind::EmitCommand(StoryKismetCommand::AdvanceMission {
+        mission_id: "sanctuary_plaza_tour".to_string(),
+        objective_id: "visit_moxxi_bar".to_string(),
+    }), None);
+    b.node(25, "Sanctuary_OnMoxxiTipJarSignal", "Engine.SeqEvent_RemoteEvent", KismetNodeKind::RemoteEvent {
+        event_name: "sanctuary:moxxi_tip_jar".to_string(),
+        once_only: false,
+    }, Some(22));
+
+    // Beat 5: Dr. Zed plaza proximity & clinic event signals
+    b.trigger(26, "Sanctuary_TouchZedPlaza", "sanctuary_zed_plaza", a.zed_plaza, a.npc_plaza_half_extents, true, Some(27));
+    b.node(27, "Sanctuary_ZedPlazaDialog", "WillowGame.WillowSeqAct_PlayDialog", KismetNodeKind::EmitCommand(StoryKismetCommand::PlayDialog {
+        speaker: "Dr. Zed".to_string(),
+        line_key: "story_sanctuary_zed_plaza".to_string(),
+        subtitle: "[Stand-in] Approaching Dr. Zed's medical clinic on the Sanctuary plaza.".to_string(),
+        portrait_hint: "zed".to_string(),
+        is_echo: true,
+    }), None);
+    b.node(28, "Sanctuary_OnZedClinicInteract", "Engine.SeqEvent_RemoteEvent", KismetNodeKind::RemoteEvent {
+        event_name: "interact:zed_clinic_door".to_string(),
+        once_only: false,
+    }, Some(29));
+    b.node(29, "Sanctuary_UnlockZedClinicDoor", "WillowGame.WillowSeqAct_UnlockDoor", KismetNodeKind::EmitCommand(StoryKismetCommand::UnlockDoor {
+        tag: "zed_clinic_door".to_string(),
+    }), Some(30));
+    b.node(30, "Sanctuary_OpenZedClinicDoor", "WillowGame.WillowSeqAct_SetDoorOpen", KismetNodeKind::EmitCommand(StoryKismetCommand::SetDoorOpen {
+        tag: "zed_clinic_door".to_string(),
+        open: true,
+    }), Some(31));
+    b.node(31, "Sanctuary_ZedGreetingDialog", "WillowGame.WillowSeqAct_PlayDialog", KismetNodeKind::EmitCommand(StoryKismetCommand::PlayDialog {
+        speaker: "Dr. Zed".to_string(),
+        line_key: "story_sanctuary_zed_greeting".to_string(),
+        subtitle: "[Stand-in] Dr. Zed welcomes the Vault Hunter into the medical clinic.".to_string(),
+        portrait_hint: "zed".to_string(),
+        is_echo: false,
+    }), Some(32));
+    b.node(32, "Sanctuary_MissionVisitZed", "WillowGame.WillowSeqAct_UpdateMission", KismetNodeKind::EmitCommand(StoryKismetCommand::AdvanceMission {
+        mission_id: "sanctuary_plaza_tour".to_string(),
+        objective_id: "visit_zed_clinic".to_string(),
+    }), None);
+    b.node(33, "Sanctuary_OnZedClinicSignal", "Engine.SeqEvent_RemoteEvent", KismetNodeKind::RemoteEvent {
+        event_name: "sanctuary:zed_clinic_event".to_string(),
+        once_only: false,
+    }, Some(29));
+
+    // Beat 6: Crazy Earl plaza proximity & black market shutter event signals
+    b.trigger(34, "Sanctuary_TouchCrazyEarlPlaza", "sanctuary_crazy_earl_plaza", a.crazy_earl_plaza, a.npc_plaza_half_extents, true, Some(35));
+    b.node(35, "Sanctuary_CrazyEarlPlazaDialog", "WillowGame.WillowSeqAct_PlayDialog", KismetNodeKind::EmitCommand(StoryKismetCommand::PlayDialog {
+        speaker: "Crazy Earl".to_string(),
+        line_key: "story_sanctuary_earl_plaza".to_string(),
+        subtitle: "[Stand-in] Approaching Crazy Earl's black market door.".to_string(),
+        portrait_hint: "crazy_earl".to_string(),
+        is_echo: true,
+    }), None);
+    b.node(36, "Sanctuary_OnCrazyEarlShutterInteract", "Engine.SeqEvent_RemoteEvent", KismetNodeKind::RemoteEvent {
+        event_name: "interact:crazy_earl_shutter".to_string(),
+        once_only: false,
+    }, Some(37));
+    b.node(37, "Sanctuary_UnlockCrazyEarlShutter", "WillowGame.WillowSeqAct_UnlockDoor", KismetNodeKind::EmitCommand(StoryKismetCommand::UnlockDoor {
+        tag: "crazy_earl_black_market_shutter".to_string(),
+    }), Some(38));
+    b.node(38, "Sanctuary_OpenCrazyEarlShutter", "WillowGame.WillowSeqAct_SetDoorOpen", KismetNodeKind::EmitCommand(StoryKismetCommand::SetDoorOpen {
+        tag: "crazy_earl_black_market_shutter".to_string(),
+        open: true,
+    }), Some(39));
+    b.node(39, "Sanctuary_CrazyEarlGreetingDialog", "WillowGame.WillowSeqAct_PlayDialog", KismetNodeKind::EmitCommand(StoryKismetCommand::PlayDialog {
+        speaker: "Crazy Earl".to_string(),
+        line_key: "story_sanctuary_earl_greeting".to_string(),
+        subtitle: "[Stand-in] Crazy Earl opens the black market shutter for Eridium SDU trades.".to_string(),
+        portrait_hint: "crazy_earl".to_string(),
+        is_echo: false,
+    }), Some(40));
+    b.node(40, "Sanctuary_MissionVisitCrazyEarl", "WillowGame.WillowSeqAct_UpdateMission", KismetNodeKind::EmitCommand(StoryKismetCommand::AdvanceMission {
+        mission_id: "sanctuary_plaza_tour".to_string(),
+        objective_id: "visit_crazy_earl".to_string(),
+    }), None);
+    b.node(41, "Sanctuary_OnCrazyEarlSignal", "Engine.SeqEvent_RemoteEvent", KismetNodeKind::RemoteEvent {
+        event_name: "sanctuary:crazy_earl_black_market".to_string(),
+        once_only: false,
+    }, Some(37));
 
     b.finish()
 }
@@ -2639,6 +3034,15 @@ fn build_three_horns_divide_story_graph() -> MapKismetGraph {
 
     b.finish()
 }
+
+// Compile-time Send guarantees for snapshot / worker-thread handoff.
+const _: fn() = || {
+    fn is_send<T: Send>() {}
+    is_send::<MapKismetGraph>();
+    is_send::<StoryKismetRunner>();
+    is_send::<SouthernShelfKismetAnchors>();
+    is_send::<SanctuaryKismetAnchors>();
+};
 
 // ------------------------------------------------------------------------------------------------
 // Unit & Local-Install Tests
@@ -3769,7 +4173,225 @@ mod tests {
         // Mixed-case .Upk extension & whitespace trim cleanly.
         assert_eq!(canonical_level_stem("  GlacialIntro_P.Upk "), "Glacial_P");
         assert_eq!(canonical_level_stem("SouthernShelf_P.uPk"), "SouthernShelf_P");
+        assert_eq!(canonical_level_stem("Sanctuary_P.UPK"), "Sanctuary_P");
+        assert_eq!(canonical_level_stem("sanctuary"), "Sanctuary_P");
         assert_eq!(canonical_level_stem("€Map.Upk"), "€Map");
+    }
+
+    #[test]
+    fn sanctuary_kismet_graph_handles_firing_range_gate_fast_travel_and_plaza_npcs_with_runtime_anchors() {
+        let anchors = SanctuaryKismetAnchors {
+            firing_range_entry: [400.0, 100.0, 0.0],
+            firing_range_half_extents: [120.0, 120.0, 100.0],
+            fast_travel_plaza: [-400.0, 200.0, 0.0],
+            fast_travel_half_extents: [150.0, 150.0, 100.0],
+            moxxi_plaza: [0.0, 600.0, 0.0],
+            zed_plaza: [800.0, 600.0, 0.0],
+            crazy_earl_plaza: [-800.0, -400.0, 0.0],
+            npc_plaza_half_extents: [140.0, 140.0, 100.0],
+        };
+        let mut runner = StoryKismetRunner::for_sanctuary_with_anchors(&anchors);
+        assert!(runner.graph().is_stand_in);
+        assert_eq!(runner.graph().map_stem, "Sanctuary_P");
+
+        // Tick 1 at origin: only LevelLoaded fires (neutral origin is outside all trigger anchors).
+        let boot = runner.step(0.0, [0.0, 0.0, 0.0], &[]);
+        assert_eq!(
+            boot,
+            vec![
+                StoryKismetCommand::ShowWorldDiscovery {
+                    area_name: "Sanctuary".to_string(),
+                    is_first: true,
+                },
+                StoryKismetCommand::AdvanceMission {
+                    mission_id: "sanctuary_hub_intro".to_string(),
+                    objective_id: "explore_sanctuary_plaza".to_string(),
+                },
+            ]
+        );
+
+        // Enter Firing Range anchor -> Marcus range intro gate fires and auto-closes.
+        let range1 = runner.step(0.1, [400.0, 100.0, 0.0], &[]);
+        assert!(range1.iter().any(|c| matches!(
+            c,
+            StoryKismetCommand::PlayDialog { speaker, line_key, .. }
+            if speaker == "Marcus" && line_key == "story_sanctuary_marcus_range_intro"
+        )));
+        assert!(range1.iter().any(|c| matches!(
+            c,
+            StoryKismetCommand::UnlockDoor { tag } if tag == "sanctuary_firing_range_gate"
+        )));
+        assert!(range1.iter().any(|c| matches!(
+            c,
+            StoryKismetCommand::AdvanceMission { mission_id, objective_id }
+            if mission_id == "rock_paper_genocide" && objective_id == "test_elemental_weapons"
+        )));
+
+        // Leaving and re-entering while Marcus gate is auto-closed does not re-fire intro.
+        assert!(runner.step(0.1, [0.0, 0.0, 0.0], &[]).is_empty());
+        assert!(runner.step(0.1, [400.0, 100.0, 0.0], &[]).is_empty());
+
+        // Interacting with Marcus counter re-opens gate and advances trial start; next entry re-fires.
+        let counter_cmds = runner.step(0.1, [0.0, 0.0, 0.0], &[StoryKismetSignal::InteractableActivated {
+            tag: "marcus_range_counter".to_string(),
+        }]);
+        assert_eq!(
+            counter_cmds,
+            vec![StoryKismetCommand::AdvanceMission {
+                mission_id: "rock_paper_genocide".to_string(),
+                objective_id: "start_elemental_trials".to_string(),
+            }]
+        );
+        let range2 = runner.step(0.1, [400.0, 100.0, 0.0], &[]);
+        assert!(range2.iter().any(|c| matches!(
+            c,
+            StoryKismetCommand::PlayDialog { line_key, .. } if line_key == "story_sanctuary_marcus_range_intro"
+        )));
+
+        // Fast Travel plaza proximity trigger fires once.
+        let ft = runner.step(0.1, [-400.0, 200.0, 0.0], &[]);
+        assert!(ft.iter().any(|c| matches!(
+            c,
+            StoryKismetCommand::UnlockDoor { tag } if tag == "sanctuary_fast_travel_station"
+        )));
+        assert!(runner.step(0.1, [0.0, 0.0, 0.0], &[]).is_empty());
+        assert!(runner.step(0.1, [-400.0, 200.0, 0.0], &[]).is_empty());
+
+        // Moxxi, Dr. Zed, and Crazy Earl proximity + remote plaza signals all fire cleanly.
+        let moxxi_prox = runner.step(0.1, [0.0, 600.0, 0.0], &[]);
+        assert!(moxxi_prox.iter().any(|c| matches!(
+            c,
+            StoryKismetCommand::PlayDialog { speaker, .. } if speaker == "Moxxi"
+        )));
+        let zed_prox = runner.step(0.1, [800.0, 600.0, 0.0], &[]);
+        assert!(zed_prox.iter().any(|c| matches!(
+            c,
+            StoryKismetCommand::PlayDialog { speaker, .. } if speaker == "Dr. Zed"
+        )));
+        let earl_prox = runner.step(0.1, [-800.0, -400.0, 0.0], &[]);
+        assert!(earl_prox.iter().any(|c| matches!(
+            c,
+            StoryKismetCommand::PlayDialog { speaker, .. } if speaker == "Crazy Earl"
+        )));
+
+        let plaza_signals = runner.step(0.1, [0.0, 0.0, 0.0], &[
+            StoryKismetSignal::RemoteEvent("sanctuary:moxxi_tip_jar".to_string()),
+            StoryKismetSignal::RemoteEvent("sanctuary:zed_clinic_event".to_string()),
+            StoryKismetSignal::RemoteEvent("sanctuary:crazy_earl_black_market".to_string()),
+        ]);
+        assert!(plaza_signals.iter().any(|c| matches!(
+            c,
+            StoryKismetCommand::UnlockDoor { tag } if tag == "moxxi_tip_jar_chest"
+        )));
+        assert!(plaza_signals.iter().any(|c| matches!(
+            c,
+            StoryKismetCommand::SetDoorOpen { tag, open: true } if tag == "zed_clinic_door"
+        )));
+        assert!(plaza_signals.iter().any(|c| matches!(
+            c,
+            StoryKismetCommand::SetDoorOpen { tag, open: true } if tag == "crazy_earl_black_market_shutter"
+        )));
+        assert_eq!(runner.step_budget_exceeded_count(), 0);
+    }
+
+    #[test]
+    fn southern_shelf_full_chain_to_claptrap_ferry_exit_and_nan_anchor_sanitization() {
+        // Non-finite anchors sanitize cleanly back to neutral synthetic defaults.
+        let bad_sanctuary = SanctuaryKismetAnchors {
+            firing_range_entry: [f32::NAN, 0.0, 0.0],
+            firing_range_half_extents: [-50.0, f32::INFINITY, 0.0],
+            ..SanctuaryKismetAnchors::default()
+        };
+        let sanitized_sanc = bad_sanctuary.sanitized();
+        assert_eq!(sanitized_sanc.firing_range_entry, SanctuaryKismetAnchors::default().firing_range_entry);
+        assert_eq!(
+            sanitized_sanc.firing_range_half_extents,
+            SanctuaryKismetAnchors::default().firing_range_half_extents
+        );
+
+        let custom_shelf = SouthernShelfKismetAnchors {
+            liars_berg_gate: [1000.0, 0.0, 0.0],
+            hammerlock_talk_zone: [1100.0, 50.0, 0.0],
+            boom_bewm_courtyard: [2000.0, 0.0, 0.0],
+            flynt_ship_lift: [3000.0, 0.0, 0.0],
+            flynt_ship_deck: [3200.0, 0.0, 500.0],
+            claptrap_ferry_dock: [4000.0, 0.0, 0.0],
+            claptrap_ferry_exit: [5000.0, 0.0, 0.0],
+        };
+        let mut runner = StoryKismetRunner::for_southern_shelf_with_anchors(&custom_shelf);
+
+        // Hammerlock intro + Boom & Bewm gate breach signals.
+        let _ = runner.step(0.0, [0.0, 0.0, 0.0], &[]);
+        let hl = runner.step(0.1, [1100.0, 50.0, 0.0], &[
+            StoryKismetSignal::InteractableActivated { tag: "hammerlock_liars_berg".to_string() },
+            StoryKismetSignal::InteractableActivated { tag: "boom_bewm_gate_breach".to_string() },
+        ]);
+        assert!(hl.iter().any(|c| matches!(
+            c,
+            StoryKismetCommand::AdvanceMission { objective_id, .. } if objective_id == "breach_boom_bewm_gate"
+        )));
+        assert!(hl.iter().any(|c| matches!(
+            c,
+            StoryKismetCommand::SetDoorOpen { tag, open: true } if tag == "boom_bewm_breach_gate"
+        )));
+
+        // Captain Flynt lift -> deck spawn -> defeat -> ferry dock -> ferry voyage Matinee -> Ice_P gate!
+        let lift_start = runner.step(0.1, [3000.0, 0.0, 0.0], &[]);
+        assert!(lift_start.iter().any(|c| matches!(
+            c,
+            StoryKismetCommand::MoveStoryActor { actor_tag, pos, .. }
+            if actor_tag == "flynt_ship_lift" && *pos == [3000.0, 0.0, 0.0]
+        )));
+        let lift_end = runner.step(3.0, [3000.0, 0.0, 0.0], &[]);
+        assert!(lift_end.iter().any(|c| matches!(
+            c,
+            StoryKismetCommand::SpawnEncounterWave { wave_tag, origin, .. }
+            if wave_tag == "captain_flynt_encounter" && *origin == [3200.0, 0.0, 500.0]
+        )));
+
+        let flynt_down = runner.step(0.1, [3200.0, 0.0, 500.0], &[StoryKismetSignal::EnemyDefeated {
+            wave_tag: "captain_flynt_encounter".to_string(),
+        }]);
+        assert!(flynt_down.iter().any(|c| matches!(
+            c,
+            StoryKismetCommand::SetDoorOpen { tag, open: true } if tag == "flynt_deck_exit_gate"
+        )));
+        assert!(flynt_down.iter().any(|c| matches!(
+            c,
+            StoryKismetCommand::AdvanceMission { objective_id, .. } if objective_id == "board_claptrap_ferry"
+        )));
+
+        let dock = runner.step(0.1, [4000.0, 0.0, 0.0], &[]);
+        assert!(dock.iter().any(|c| matches!(
+            c,
+            StoryKismetCommand::UnlockDoor { tag } if tag == "claptrap_ferry_helm"
+        )));
+
+        let depart = runner.step(0.1, [4000.0, 0.0, 0.0], &[StoryKismetSignal::InteractableActivated {
+            tag: "claptrap_ferry_helm".to_string(),
+        }]);
+        assert!(depart.iter().any(|c| matches!(
+            c,
+            StoryKismetCommand::MoveStoryActor { actor_tag, pos, .. }
+            if actor_tag == "claptrap_ferry" && *pos == [4000.0, 0.0, 0.0]
+        )));
+
+        let arrive_ice = runner.step(3.5, [4000.0, 0.0, 0.0], &[]);
+        assert!(arrive_ice.iter().any(|c| matches!(
+            c,
+            StoryKismetCommand::MoveStoryActor { actor_tag, pos, .. }
+            if actor_tag == "claptrap_ferry" && *pos == [5000.0, 0.0, 0.0]
+        )));
+        assert!(arrive_ice.iter().any(|c| matches!(
+            c,
+            StoryKismetCommand::SetDoorOpen { tag, open: true } if tag == "three_horns_transition_gate"
+        )));
+        assert!(arrive_ice.iter().any(|c| matches!(
+            c,
+            StoryKismetCommand::AdvanceMission { mission_id, objective_id }
+            if mission_id == "the_road_to_sanctuary" && objective_id == "travel_to_three_horns_divide"
+        )));
+        assert_eq!(runner.step_budget_exceeded_count(), 0);
     }
 
     #[test]
