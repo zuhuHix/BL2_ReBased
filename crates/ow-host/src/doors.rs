@@ -1762,6 +1762,18 @@ impl StoryInteractable {
         self
     }
 
+    /// Returns the bloom-ready HDR emissive RGB tint for a [`StoryInteractableKind::PowerSwitch`]
+    /// breaker dome (`Some([0.18, 2.2, 0.35])` emerald green when ready/unflipped vs
+    /// `Some([2.0, 0.14, 0.10])` crimson red when flipped/activated), or `None` for other kinds
+    /// (**UNVERIFIED** host stand-in).
+    pub const fn power_switch_emissive_rgb(&self) -> Option<[f32; 3]> {
+        if !matches!(self.kind, StoryInteractableKind::PowerSwitch) {
+            return None;
+        }
+        let activated = matches!(self.state, StoryInteractableState::Activated);
+        Some(button_emissive_rgb(activated))
+    }
+
     pub fn with_target_door_tag(mut self, tag: impl Into<String>) -> Self {
         let tag = tag.into();
         self.target_door_tag = if tag.trim().is_empty() { None } else { Some(tag) };
@@ -2481,6 +2493,53 @@ fn ray_sphere_distance(
     (t >= 0.0 && t <= max_dist).then_some(t)
 }
 
+/// Bloom-ready HDR linear emissive RGB tint for a ready/unflipped power breaker button dome
+/// (emerald green; **UNVERIFIED** host stand-in).
+pub const GENERIC_BUTTON_READY_EMISSIVE_RGB: [f32; 3] = [0.18, 2.2, 0.35];
+
+/// Bloom-ready HDR linear emissive RGB tint for a flipped/locked power breaker button dome
+/// (crimson red; **UNVERIFIED** host stand-in).
+pub const GENERIC_BUTTON_FLIPPED_EMISSIVE_RGB: [f32; 3] = [2.0, 0.14, 0.10];
+
+/// Returns the bloom-ready HDR linear emissive RGB tint for a power breaker / `GenericButton` dome:
+/// emerald green (`[0.18, 2.2, 0.35]`) when ready/unflipped (`activated == false`) vs crimson red
+/// (`[2.0, 0.14, 0.10]`) when flipped/locked (`activated == true`; **UNVERIFIED** host stand-in).
+pub const fn button_emissive_rgb(activated: bool) -> [f32; 3] {
+    if activated {
+        GENERIC_BUTTON_FLIPPED_EMISSIVE_RGB
+    } else {
+        GENERIC_BUTTON_READY_EMISSIVE_RGB
+    }
+}
+
+/// Live ready/flipped visual state for a [`GenericButtonSlot`] power breaker switch, identifying
+/// which dome bulb (`ButtonGreen` vs `ButtonRed`) is active/hidden along with its bloom-ready HDR
+/// linear emissive RGB tint (**UNVERIFIED** host stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GenericButtonVisualState {
+    /// Bulb placement key currently visible (`green_key` when ready, `red_key` when flipped).
+    pub active_key: ExportKey,
+    /// Opposite bulb placement key currently hidden (`red_key` when ready, `green_key` when flipped).
+    pub hidden_key: ExportKey,
+    /// `false` when ready/unflipped (emerald green), `true` when flipped/locked (crimson red).
+    pub activated: bool,
+    /// Bloom-ready HDR linear emissive RGB tint (`button_emissive_rgb(activated)`).
+    pub emissive_rgb: [f32; 3],
+}
+
+impl GenericButtonVisualState {
+    /// True when the breaker button is ready/unflipped (emerald green).
+    pub const fn is_ready(self) -> bool {
+        !self.activated
+    }
+
+    /// True when the breaker button has been flipped/locked (crimson red).
+    pub const fn is_flipped(self) -> bool {
+        self.activated
+    }
+}
+
 /// Paired red and green bulb placements of a synthesized `GenericButton` switch, capturing their
 /// keys and rest transforms so callers can swap red <-> green glowing bulbs via [`DoorTransformUpdate`]
 /// (**UNVERIFIED** host helper).
@@ -2491,6 +2550,55 @@ pub struct GenericButtonSlot {
     pub green_key: ExportKey,
     pub red_rest_affine: Affine,
     pub green_rest_affine: Affine,
+}
+
+impl GenericButtonSlot {
+    /// Resolves the live [`GenericButtonVisualState`] for this breaker button slot (`false` =
+    /// ready/unflipped emerald green, `true` = flipped/locked crimson red; **UNVERIFIED**).
+    pub const fn visual_state(&self, activated: bool) -> GenericButtonVisualState {
+        let (active_key, hidden_key) = if activated {
+            (self.red_key, self.green_key)
+        } else {
+            (self.green_key, self.red_key)
+        };
+        GenericButtonVisualState {
+            active_key,
+            hidden_key,
+            activated,
+            emissive_rgb: button_emissive_rgb(activated),
+        }
+    }
+
+    /// Emits `[red_update, green_update]` showing the green bulb at rest when ready
+    /// (`activated == false`) and swapping to the red bulb when flipped (`activated == true`;
+    /// **UNVERIFIED** host stand-in).
+    pub fn bulb_transform_updates(&self, activated: bool) -> [DoorTransformUpdate; 2] {
+        const HIDDEN_MATRIX: [[f32; 4]; 4] = [
+            [0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let (red_matrix, green_matrix) = if activated {
+            (self.red_rest_affine.to_engine().cols, HIDDEN_MATRIX)
+        } else {
+            (HIDDEN_MATRIX, self.green_rest_affine.to_engine().cols)
+        };
+        [
+            DoorTransformUpdate {
+                key: self.red_key,
+                world_matrix: red_matrix,
+                collision_source: None,
+                collision_enabled: false,
+            },
+            DoorTransformUpdate {
+                key: self.green_key,
+                world_matrix: green_matrix,
+                collision_source: None,
+                collision_enabled: false,
+            },
+        ]
+    }
 }
 
 /// Extracts paired `ButtonRed` / `ButtonGreen` bulb slots from synthesized `GenericButton`
@@ -2809,6 +2917,7 @@ const _: fn() = || {
     is_send::<DoorTransformUpdate>();
     is_send::<DoorAttachment>();
     is_send::<GenericButtonSlot>();
+    is_send::<GenericButtonVisualState>();
     is_send::<SouthernShelfLeverKind>();
     is_send::<SouthernShelfLeverSlot>();
     is_send::<Door>();
@@ -4077,5 +4186,83 @@ mod p3_door_parity_tests {
         assert_eq!(thrown_u.key, fl_handle);
         assert_ne!(rest_u.world_matrix, thrown_u.world_matrix);
         assert!(thrown_u.world_matrix.iter().flatten().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn power_breaker_button_emissive_and_visual_state_toggle_ready_green_vs_flipped_red() {
+        // Standalone helper returns bloom-ready emerald green (ready) vs crimson red (flipped).
+        let ready_rgb = button_emissive_rgb(false);
+        let flipped_rgb = button_emissive_rgb(true);
+        assert_eq!(ready_rgb, [0.18, 2.2, 0.35]);
+        assert_eq!(flipped_rgb, [2.0, 0.14, 0.10]);
+        assert!(ready_rgb[1] > 1.0 && ready_rgb[1] > ready_rgb[0] && ready_rgb[1] > ready_rgb[2]);
+        assert!(
+            flipped_rgb[0] > 1.0
+                && flipped_rgb[0] > flipped_rgb[1]
+                && flipped_rgb[0] > flipped_rgb[2]
+        );
+
+        let slot = GenericButtonSlot {
+            red_key: ExportKey { level: 0, export: -101 },
+            green_key: ExportKey { level: 0, export: -102 },
+            red_rest_affine: Affine {
+                rows: Affine::IDENTITY.rows,
+                translation: [100.0, 200.0, 50.0],
+            },
+            green_rest_affine: Affine {
+                rows: Affine::IDENTITY.rows,
+                translation: [100.0, 200.0, 50.0],
+            },
+        };
+
+        let ready_vis = slot.visual_state(false);
+        assert!(ready_vis.is_ready());
+        assert!(!ready_vis.is_flipped());
+        assert_eq!(ready_vis.active_key, slot.green_key);
+        assert_eq!(ready_vis.hidden_key, slot.red_key);
+        assert_eq!(ready_vis.emissive_rgb, GENERIC_BUTTON_READY_EMISSIVE_RGB);
+
+        let flipped_vis = slot.visual_state(true);
+        assert!(flipped_vis.is_flipped());
+        assert!(!flipped_vis.is_ready());
+        assert_eq!(flipped_vis.active_key, slot.red_key);
+        assert_eq!(flipped_vis.hidden_key, slot.green_key);
+        assert_eq!(flipped_vis.emissive_rgb, GENERIC_BUTTON_FLIPPED_EMISSIVE_RGB);
+
+        // Bulb transform updates swap green-visible -> red-visible with finite matrices.
+        let ready_upds = slot.bulb_transform_updates(false);
+        assert_eq!(ready_upds[0].key, slot.red_key);
+        assert_eq!(ready_upds[1].key, slot.green_key);
+        assert_eq!(ready_upds[0].world_matrix[0][0], 0.0);
+        assert_ne!(ready_upds[1].world_matrix[0][0], 0.0);
+
+        let flipped_upds = slot.bulb_transform_updates(true);
+        assert_ne!(flipped_upds[0].world_matrix[0][0], 0.0);
+        assert_eq!(flipped_upds[1].world_matrix[0][0], 0.0);
+        assert!(
+            flipped_upds
+                .iter()
+                .all(|u| u.world_matrix.iter().flatten().all(|v| v.is_finite()))
+        );
+
+        // StoryInteractable::power_switch_emissive_rgb tracks Ready -> Activated and returns None
+        // for non-switch interactables.
+        let mut breaker = StoryInteractable::power_switch(
+            "synth_breaker",
+            "Breaker",
+            [100.0, 200.0, 50.0],
+            Some("synth_gate".to_string()),
+        );
+        assert_eq!(breaker.power_switch_emissive_rgb(), Some([0.18, 2.2, 0.35]));
+        breaker.state = StoryInteractableState::Activated;
+        assert_eq!(breaker.power_switch_emissive_rgb(), Some([2.0, 0.14, 0.10]));
+
+        let pickup = StoryInteractable::story_pickup(
+            "synth_pickup",
+            "Core",
+            [120.0, 200.0, 50.0],
+            None,
+        );
+        assert_eq!(pickup.power_switch_emissive_rgb(), None);
     }
 }

@@ -40,6 +40,10 @@ const FALLBACK_CYCLE_DURATION: f32 = 1.0;
 /// arctic lighting, confirmed against live `Borderlands2.exe` (`bl-sdk` session, 2026-12-15).
 pub const GLACIAL_INITIAL_CYCLE_FRACTION: f32 = 0.36;
 
+/// Normalized cycle position (`t / duration`) for `SouthernShelf_P`'s crisp sunlit daytime anchor
+/// on `SouthernShelf_Light`'s 200 s Day/Night Matinee cycle (**UNVERIFIED**).
+pub const SOUTHERN_SHELF_INITIAL_CYCLE_FRACTION: f32 = 0.0;
+
 /// Default normalized cycle position (`t / duration`) for `Sanctuary_P` and other sunlit maps
 /// (`0.0` preserves Sanctuary's crisp daytime lighting at frame 0 while allowing live progression;
 /// **UNVERIFIED**).
@@ -1023,8 +1027,8 @@ impl DayNightCycle {
     }
 
     /// Clean opt-in daytime anchor timestamp (`duration * DEFAULT_DAYTIME_CYCLE_FRACTION = 0.0`)
-    /// so `Sanctuary_P` (and other sunlit maps) can cycle live without starting in pitch night
-    /// (**UNVERIFIED**).
+    /// so `Sanctuary_P`, `SouthernShelf_P`, and other sunlit maps start in crisp daylight without
+    /// starting in pitch night (**UNVERIFIED**).
     pub fn daytime_anchor_time(&self) -> f32 {
         self.sanitized_duration() * DEFAULT_DAYTIME_CYCLE_FRACTION
     }
@@ -1034,15 +1038,19 @@ impl DayNightCycle {
     /// - On `Glacial_P`, returns `duration * GLACIAL_INITIAL_CYCLE_FRACTION` (~0.36), reproducing
     ///   the live-confirmed cool arctic twilight/early-morning lighting from the 2026-12-15
     ///   `Borderlands2.exe` `bl-sdk` session.
+    /// - On `SouthernShelf_P`, returns `duration * SOUTHERN_SHELF_INITIAL_CYCLE_FRACTION` (`0.0`,
+    ///   matching [`Self::daytime_anchor_time`]) for `SouthernShelf_Light`'s crisp sunlit daytime
+    ///   anchor (**UNVERIFIED**).
     /// - On `Sanctuary_P` and other maps, returns [`Self::daytime_anchor_time`]
     ///   (`duration * DEFAULT_DAYTIME_CYCLE_FRACTION = 0.0`), preserving Sanctuary's crisp sunlit
     ///   daytime lighting while allowing live progression (**UNVERIFIED**).
     pub fn initial_time_for_map(&self, map_name: &str) -> f32 {
         let dur = self.sanitized_duration();
-        if is_glacial_map(map_name) {
-            dur * GLACIAL_INITIAL_CYCLE_FRACTION
-        } else {
+        let frac = initial_cycle_fraction_for_map(map_name);
+        if frac == DEFAULT_DAYTIME_CYCLE_FRACTION {
             self.daytime_anchor_time()
+        } else {
+            dur * frac
         }
     }
 
@@ -1094,11 +1102,31 @@ impl DayNightCycle {
     }
 }
 
+/// Normalized initial cycle fraction (`t / duration` in `0.0..1.0`) for `map_name`.
+///
+/// - `Glacial_P` / `GlacialIntro_P`: [`GLACIAL_INITIAL_CYCLE_FRACTION`] (`0.36`, live-confirmed
+///   arctic twilight).
+/// - `SouthernShelf_P`: [`SOUTHERN_SHELF_INITIAL_CYCLE_FRACTION`] (`0.0`, sunlit daytime anchor
+///   for `SouthernShelf_Light`'s 200 s cycle; **UNVERIFIED**).
+/// - `Sanctuary_P` and all other maps: [`DEFAULT_DAYTIME_CYCLE_FRACTION`] (`0.0`; **UNVERIFIED**).
+pub fn initial_cycle_fraction_for_map(map_name: &str) -> f32 {
+    if is_glacial_map(map_name) {
+        GLACIAL_INITIAL_CYCLE_FRACTION
+    } else if is_southern_shelf_map(map_name) {
+        SOUTHERN_SHELF_INITIAL_CYCLE_FRACTION
+    } else {
+        DEFAULT_DAYTIME_CYCLE_FRACTION
+    }
+}
+
 /// Whether `SceneLights::read` should apply `DayNightCycle::initial_time_for_map` automatically on
-/// load (`Glacial_P` only, where live `Borderlands2.exe` confirmed the Day/Night Matinee drives the
-/// opening cool arctic lighting; leaves `Sanctuary_P` static daytime lighting untouched).
+/// load:
+/// - `Glacial_P`: `true` (applies live-confirmed twilight `0.36`).
+/// - `SouthernShelf_P`: `true` (applies `SouthernShelf_Light`'s crisp sunlit daytime anchor `0.0`;
+///   **UNVERIFIED**).
+/// - `Sanctuary_P` and other maps: `false` (leaves `Sanctuary_P` static daytime lighting untouched).
 pub fn should_apply_initial_on_load(map_name: &str) -> bool {
-    is_glacial_map(map_name)
+    is_glacial_map(map_name) || is_southern_shelf_map(map_name)
 }
 
 /// Finds the index of the streaming `*_Light` (non-Kismet, non-exponential) [`HeightFog`] layer
@@ -1268,6 +1296,15 @@ fn is_glacial_map(map_name: &str) -> bool {
     matches!(
         strip_upk_suffix(map_name).to_ascii_lowercase().as_str(),
         "glacial_p" | "glacial" | "glacialintro_p" | "glacialintro"
+    )
+}
+
+/// Returns `true` when `map_name` names Southern Shelf (`SouthernShelf_P`, `SouthernShelf`, or
+/// `Southern_Shelf`, ignoring `.upk` suffix, surrounding whitespace, and ASCII case; **UNVERIFIED**).
+pub fn is_southern_shelf_map(map_name: &str) -> bool {
+    matches!(
+        strip_upk_suffix(map_name).to_ascii_lowercase().as_str(),
+        "southernshelf_p" | "southernshelf" | "southern_shelf" | "southern_shelf_p"
     )
 }
 
@@ -2985,6 +3022,157 @@ mod tests {
         assert_eq!(lights.height_fogs[0].max_opacity, Some(0.8));
         assert_eq!(lights.height_fogs[0].height_falloff, Some(2.5));
         assert_eq!(lights.height_fogs[0].start_distance, 6000.0);
+    }
+
+    #[test]
+    fn southern_shelf_map_uses_daytime_anchor_while_glacial_and_sanctuary_stay_invariant() {
+        // `is_southern_shelf_map` matches canonical & alias stems cleanly (case/whitespace/`.upk` insensitive).
+        for matching in [
+            "SouthernShelf_P",
+            "southernshelf_p",
+            "SouthernShelf_P.upk",
+            "SouthernShelf",
+            "southernshelf",
+            "southern_shelf",
+            "  Southern_Shelf.upk ",
+        ] {
+            assert!(
+                is_southern_shelf_map(matching),
+                "expected is_southern_shelf_map({matching:?}) == true"
+            );
+            assert!(
+                should_apply_initial_on_load(matching),
+                "expected should_apply_initial_on_load({matching:?}) == true"
+            );
+            assert_eq!(
+                initial_cycle_fraction_for_map(matching),
+                SOUTHERN_SHELF_INITIAL_CYCLE_FRACTION
+            );
+            assert_eq!(initial_cycle_fraction_for_map(matching), 0.0);
+        }
+
+        // Non-SouthernShelf maps do not match `is_southern_shelf_map`.
+        for non_matching in ["Glacial_P", "Sanctuary_P", "Cove_P", "Ice_P", ""] {
+            assert!(
+                !is_southern_shelf_map(non_matching),
+                "expected is_southern_shelf_map({non_matching:?}) == false"
+            );
+        }
+
+        // Synthetic 200 s day/night cycle matching SouthernShelf_Light's duration.
+        let cycle = DayNightCycle {
+            duration: 200.0,
+            sun_color: Some(ColorCurve {
+                points: vec![
+                    ColorKeyframe {
+                        time: 0.0,
+                        rgb: [0.95, 0.90, 0.80],
+                    },
+                    ColorKeyframe {
+                        time: 100.0,
+                        rgb: [0.10, 0.14, 0.25],
+                    },
+                ],
+            }),
+            sun_brightness: Some(FloatCurve {
+                points: vec![
+                    FloatKeyframe {
+                        time: 0.0,
+                        value: 3.0,
+                    },
+                    FloatKeyframe {
+                        time: 100.0,
+                        value: 0.2,
+                    },
+                ],
+            }),
+            sky_upper_color: Some(ColorCurve {
+                points: vec![
+                    ColorKeyframe {
+                        time: 0.0,
+                        rgb: [0.20, 0.35, 0.60],
+                    },
+                    ColorKeyframe {
+                        time: 100.0,
+                        rgb: [0.02, 0.04, 0.08],
+                    },
+                ],
+            }),
+            sky_upper_brightness: Some(FloatCurve {
+                points: vec![
+                    FloatKeyframe {
+                        time: 0.0,
+                        value: 0.9,
+                    },
+                    FloatKeyframe {
+                        time: 100.0,
+                        value: 0.15,
+                    },
+                ],
+            }),
+            sky_lower_color: None,
+            sky_lower_brightness: None,
+            fog_color: None,
+            fog_density: Some(FloatCurve {
+                points: vec![
+                    FloatKeyframe {
+                        time: 0.0,
+                        value: 2.5e-6,
+                    },
+                    FloatKeyframe {
+                        time: 100.0,
+                        value: 8.0e-6,
+                    },
+                ],
+            }),
+            fog_brightness: None,
+            fog_start: None,
+            fog_height: None,
+            sky_time_of_day: None,
+        };
+
+        // SouthernShelf_P anchors at crisp sunlit daytime (0.0 s), Glacial_P stays at twilight
+        // (0.36 * 200 = 72.0 s), and Sanctuary_P stays at 0.0 s with should_apply_initial_on_load == false.
+        assert_eq!(cycle.initial_time_for_map("SouthernShelf_P"), 0.0);
+        assert_eq!(cycle.initial_time_for_map("SouthernShelf_P"), cycle.daytime_anchor_time());
+        assert!((cycle.initial_time_for_map("Glacial_P") - 72.0).abs() < 1.0e-4);
+        assert_eq!(initial_cycle_fraction_for_map("Glacial_P"), GLACIAL_INITIAL_CYCLE_FRACTION);
+        assert!(should_apply_initial_on_load("Glacial_P"));
+        assert_eq!(cycle.initial_time_for_map("Sanctuary_P"), 0.0);
+        assert_eq!(initial_cycle_fraction_for_map("Sanctuary_P"), DEFAULT_DAYTIME_CYCLE_FRACTION);
+        assert!(!should_apply_initial_on_load("Sanctuary_P"));
+
+        // Applying the initial SouthernShelf_P sample sets sunlit daytime values onto SceneLights.
+        let mut lights = SceneLights::default();
+        lights.sun = Some(Sun {
+            path: "SynthSun".into(),
+            level: "SouthernShelf_Light".into(),
+            rotation: Rotator::new(-8192, 0, 0),
+            color: [0.1, 0.1, 0.1],
+            brightness: 0.1,
+            tags_at: 0,
+            light_guid: None,
+        });
+        lights.sky = Some(SkyLight {
+            path: "SynthSky".into(),
+            level: "SouthernShelf_Light".into(),
+            color: [0.05, 0.05, 0.05],
+            brightness: 0.1,
+            lower_color: [0.05, 0.05, 0.05],
+            lower_brightness: 0.1,
+        });
+        lights.height_fogs = vec![HeightFog {
+            path: "SynthFog".into(),
+            level: "SouthernShelf_Light".into(),
+            density: 1.0e-4,
+            ..Default::default()
+        }];
+        let sample = cycle.sample_at(cycle.initial_time_for_map("SouthernShelf_P"));
+        apply_daynight_sample(&mut lights, &sample);
+        assert!(lights.day_night_applied);
+        assert_eq!(lights.sun.as_ref().unwrap().brightness, 3.0);
+        assert_eq!(lights.sky.as_ref().unwrap().brightness, 0.9);
+        assert!((lights.height_fogs[0].density - 2.5e-6).abs() < 1.0e-9);
     }
 
     #[test]
