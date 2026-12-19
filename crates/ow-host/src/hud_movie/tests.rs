@@ -2492,3 +2492,790 @@ fn real_bl2_hud_renders_six_classes_and_active_buffs_with_zero_magenta_placehold
         errors.lock().unwrap()
     );
 }
+
+// ------------------------------------------------------------------------------------------------ Lane WD-1: In-world Weapon_Card ground loot popup & rich minimap overlays
+
+/// Builds a minimal synthetic 1-frame SWF with real nested `MovieClip`s `p1`, `p1.minimapEcho`,
+/// and `p1.minimapEcho.minimap` so `_root.__ow_weapon_card` and
+/// `p1.minimapEcho.minimap.__ow_mm_extra` vector drawing can be verified headlessly in Ruffle
+/// without any game bytes (AGENTS.md rule 9).
+fn build_synthetic_wd1_minimap_and_card_swf() -> Vec<u8> {
+    const OP_END: u8 = 0x00;
+    const OP_POP: u8 = 0x17;
+    const OP_GET_VAR: u8 = 0x1C;
+    const OP_GET_MEMBER: u8 = 0x4E;
+    const OP_CALL_METHOD: u8 = 0x52;
+    const OP_PUSH: u8 = 0x96;
+
+    struct MiniAsm(Vec<u8>);
+    impl MiniAsm {
+        fn new() -> Self {
+            Self(Vec::new())
+        }
+        fn op(&mut self, c: u8) {
+            self.0.push(c);
+        }
+        fn push_str(&mut self, s: &str) {
+            let mut p = Vec::with_capacity(s.len() + 2);
+            p.push(0);
+            p.extend_from_slice(s.as_bytes());
+            p.push(0);
+            self.0.push(OP_PUSH);
+            self.0.extend_from_slice(&(p.len() as u16).to_le_bytes());
+            self.0.extend_from_slice(&p);
+        }
+        fn push_i32(&mut self, v: i32) {
+            let mut p = [0u8; 5];
+            p[0] = 7;
+            p[1..5].copy_from_slice(&v.to_le_bytes());
+            self.0.push(OP_PUSH);
+            self.0.extend_from_slice(&5u16.to_le_bytes());
+            self.0.extend_from_slice(&p);
+        }
+        fn create_mc(&mut self, parent: &[&str], name: &str, depth: i32) {
+            self.push_i32(depth);
+            self.push_str(name);
+            self.push_i32(2);
+            self.push_str("_root");
+            self.op(OP_GET_VAR);
+            for seg in parent {
+                self.push_str(seg);
+                self.op(OP_GET_MEMBER);
+            }
+            self.push_str("createEmptyMovieClip");
+            self.op(OP_CALL_METHOD);
+            self.op(OP_POP);
+        }
+    }
+
+    let mut a = MiniAsm::new();
+    a.create_mc(&[], "p1", 1);
+    a.create_mc(&["p1"], "minimapEcho", 2);
+    a.create_mc(&["p1", "minimapEcho"], "minimap", 3);
+    a.create_mc(&["p1", "minimapEcho", "minimap"], "DirArrow", 4);
+    a.create_mc(&["p1", "minimapEcho", "minimap"], "north", 5);
+    a.create_mc(&["p1", "minimapEcho", "minimap"], "flash", 6);
+    a.op(OP_END);
+
+    let header = Header {
+        compression: Compression::None,
+        version: 9,
+        stage_size: Rectangle {
+            x_min: Twips::ZERO,
+            x_max: Twips::from_pixels(1280.0),
+            y_min: Twips::ZERO,
+            y_max: Twips::from_pixels(720.0),
+        },
+        frame_rate: Fixed8::from_f32(30.0),
+        num_frames: 1,
+    };
+    let tags = vec![
+        Tag::FileAttributes(FileAttributes::empty()),
+        Tag::DoAction(&a.0),
+        Tag::ShowFrame,
+    ];
+    let mut out = Vec::new();
+    swf::write_swf(&header, &tags, &mut out).expect("WD-1 synthetic SWF must serialize");
+    out
+}
+
+#[test]
+fn wd1_ground_loot_card_rarity_tiers_compare_arrows_and_hold_clamping() {
+    // 1. All 7 BL2 rarity tiers (0=White .. 6=Pearlescent) map to distinct non-zero colors & hexes.
+    let expected: &[(u8, &str, u32, &str)] = &[
+        (0, "Common", 0xE8EEF2, "#E8EEF2"),
+        (1, "Uncommon", 0x3CE04A, "#3CE04A"),
+        (2, "Rare", 0x3C9BFF, "#3C9BFF"),
+        (3, "Epic", 0xB45CFF, "#B45CFF"),
+        (4, "Legendary", 0xFF9C20, "#FF9C20"),
+        (5, "E-Tech", 0xFF42C4, "#FF42C4"),
+        (6, "Pearlescent", 0x42F0FF, "#42F0FF"),
+    ];
+    let mut seen_rgbs = std::collections::BTreeSet::new();
+    for &(tier, name, rgb, hex) in expected {
+        let style = ground_loot_rarity_style(tier);
+        assert_eq!(style.tier, tier);
+        assert_eq!(style.name, name);
+        assert_eq!(style.rgb_u32, rgb);
+        assert_eq!(style.hex, hex);
+        assert!(seen_rgbs.insert(rgb), "duplicate rarity RGB for tier {tier}");
+    }
+    // Out-of-range rarity tiers clamp cleanly to Pearlescent (6).
+    for overflow in [7u8, 42, u8::MAX] {
+        let clamped = ground_loot_rarity_style(overflow);
+        assert_eq!(clamped, ground_loot_rarity_style(GROUND_LOOT_MAX_RARITY_TIER));
+    }
+
+    // 2. Compare delta normalization (+1 green up, -1 red down, 0 neutral).
+    assert_eq!(normalize_compare_delta(1), 1);
+    assert_eq!(normalize_compare_delta(12), 1);
+    assert_eq!(normalize_compare_delta(0), 0);
+    assert_eq!(normalize_compare_delta(-1), -1);
+    assert_eq!(normalize_compare_delta(-99), -1);
+    assert_eq!(compare_delta_to_arrow(1), HudLootCompareArrow::Better);
+    assert_eq!(compare_delta_to_arrow(-1), HudLootCompareArrow::Worse);
+    assert_eq!(compare_delta_to_arrow(0), HudLootCompareArrow::Equal);
+
+    // 3. Hold-to-equip progress clamping (0.0..=1.0, NaN/Inf-safe) & full snapshot sanitization.
+    let mut raw_stats = Vec::new();
+    for i in 0..8 {
+        raw_stats.push(GroundLootStatRow {
+            label: format!("  Stat {i}  "),
+            value_text: format!("  {i}5  "),
+            compare_delta: match i % 3 {
+                0 => 5,
+                1 => -7,
+                _ => 0,
+            },
+        });
+    }
+    let raw = GroundLootCardSnapshot {
+        title: "  Synth <Blaster> & Co  ".to_string(),
+        manufacturer: "  Hyperion  ".to_string(),
+        item_type: "  Pistol  ".to_string(),
+        rarity_tier: 99,
+        required_level: 200,
+        cash_value: u32::MAX,
+        stat_rows: raw_stats,
+        element_label: Some("  Shock  ".to_string()),
+        element_rgb: Some(0xFF_58CEFF),
+        red_flavor_text: Some("  Synth crimson flavor line.  ".to_string()),
+        primary_prompt: "  [E]   Pick   Up  ".to_string(),
+        hold_prompt: Some("  Hold   [E]   Equip  ".to_string()),
+        hold_progress_0_to_1: f32::NAN,
+    };
+    let clean = raw.sanitized();
+    assert_eq!(clean.title, "Synth <Blaster> & Co");
+    assert_eq!(clean.manufacturer, "Hyperion");
+    assert_eq!(clean.item_type, "Pistol");
+    assert_eq!(clean.rarity_tier, GROUND_LOOT_MAX_RARITY_TIER);
+    assert_eq!(clean.required_level, 99);
+    assert_eq!(clean.cash_value, 99_999_999);
+    assert_eq!(clean.stat_rows.len(), GROUND_LOOT_CARD_MAX_STAT_ROWS);
+    assert_eq!(clean.stat_rows[0].compare_delta, 1);
+    assert_eq!(clean.stat_rows[1].compare_delta, -1);
+    assert_eq!(clean.stat_rows[2].compare_delta, 0);
+    assert_eq!(clean.element_label.as_deref(), Some("Shock"));
+    assert_eq!(clean.element_rgb, Some(0x58CEFF));
+    assert_eq!(clean.resolved_element_rgb(), Some(0x58CEFF));
+    assert_eq!(clean.red_flavor_text.as_deref(), Some("Synth crimson flavor line."));
+    assert_eq!(clean.primary_prompt, "[E] Pick Up");
+    assert_eq!(clean.hold_prompt.as_deref(), Some("Hold [E] Equip"));
+    assert_eq!(clean.hold_progress_0_to_1, 0.0);
+
+    for (raw_progress, expected_progress) in [
+        (f32::NAN, 0.0f32),
+        (f32::INFINITY, 0.0),
+        (f32::NEG_INFINITY, 0.0),
+        (-0.5, 0.0),
+        (0.0, 0.0),
+        (0.42, 0.42),
+        (1.0, 1.0),
+        (2.5, 1.0),
+    ] {
+        let snap = GroundLootCardSnapshot {
+            hold_progress_0_to_1: raw_progress,
+            ..GroundLootCardSnapshot::default()
+        };
+        assert!(
+            (snap.sanitized_hold_progress() - expected_progress).abs() < 1e-6,
+            "raw_progress={raw_progress:?} expected={expected_progress:?} got={:?}",
+            snap.sanitized_hold_progress()
+        );
+    }
+
+    // Default element RGB inference when `element_rgb` is None.
+    let fire_inferred = GroundLootCardSnapshot {
+        element_label: Some("Incendiary".to_string()),
+        element_rgb: None,
+        ..GroundLootCardSnapshot::default()
+    };
+    assert_eq!(fire_inferred.resolved_element_rgb(), Some(0xFF7624));
+    let none_elem = GroundLootCardSnapshot {
+        element_label: Some("None".to_string()),
+        element_rgb: None,
+        ..GroundLootCardSnapshot::default()
+    };
+    assert_eq!(none_elem.sanitized().element_label, None);
+    assert_eq!(none_elem.resolved_element_rgb(), None);
+}
+
+#[test]
+fn wd1_weapon_card_overlay_renders_updates_hold_progress_diff_skips_and_hides_cleanly() {
+    let mut player = RuffleMoviePlayer::new_headless();
+    let handle = player
+        .load(&MovieDescriptor::new(
+            "SynthPkg.Wd1WeaponCard",
+            build_synthetic_mock_hud_swf(),
+        ))
+        .unwrap();
+
+    let mut driver = Bl2HudDriver::new(handle);
+    driver.set_apply_3d_turn(false);
+    let mut state = Bl2HudState::default();
+
+    // 1. Idle HUD without a ground loot card must NOT allocate `__ow_weapon_card`.
+    assert!(driver.tick(&mut player, &state, 1.0 / 30.0).unwrap());
+    assert_eq!(driver.ground_loot_card(), None);
+    assert_eq!(
+        player
+            .get_variable(handle, &format!("{HUD_WEAPON_CARD_ROOT_CLIP}._visible"))
+            .unwrap(),
+        AsValue::Undefined
+    );
+
+    // 2. Show a complete Legendary Weapon_Card with 5 stat rows, element + RGB, red flavor text,
+    //    primary prompt, and `Hold [E] Equip` at progress 0.0.
+    let mut card = GroundLootCardSnapshot {
+        title: "Synth <Hornet> Prototype".to_string(),
+        manufacturer: "Dahl".to_string(),
+        item_type: "Pistol".to_string(),
+        rarity_tier: 4,
+        required_level: 12,
+        cash_value: 1250,
+        stat_rows: vec![
+            GroundLootStatRow::new("Damage", "88", 1),
+            GroundLootStatRow::new("Accuracy", "92.4", -1),
+            GroundLootStatRow::new("Fire Rate", "7.2", 0),
+            GroundLootStatRow::new("Reload Speed", "1.6", 1),
+            GroundLootStatRow::new("Magazine Size", "24", -1),
+        ],
+        element_label: Some("Corrosive".to_string()),
+        element_rgb: Some(0x6CEE42),
+        red_flavor_text: Some("Synth red text line.".to_string()),
+        primary_prompt: "[E] Pick Up".to_string(),
+        hold_prompt: Some("Hold [E] Equip".to_string()),
+        hold_progress_0_to_1: 0.0,
+    };
+    driver.set_ground_loot_card(Some(&card));
+    assert!(driver.ground_loot_card().is_some());
+    assert!(driver.tick(&mut player, &state, 1.0 / 30.0).unwrap());
+
+    assert_eq!(
+        player
+            .get_variable(handle, &format!("{HUD_WEAPON_CARD_ROOT_CLIP}._visible"))
+            .unwrap(),
+        AsValue::Bool(true)
+    );
+    assert_eq!(
+        player
+            .get_variable(handle, &format!("{HUD_WEAPON_CARD_ROOT_CLIP}.rarityTier"))
+            .unwrap(),
+        AsValue::Number(4.0)
+    );
+    assert_eq!(
+        player
+            .get_variable(handle, &format!("{HUD_WEAPON_CARD_ROOT_CLIP}.rarityHex"))
+            .unwrap(),
+        AsValue::String("#FF9C20".to_string())
+    );
+    assert_eq!(
+        player
+            .get_variable(handle, &format!("{HUD_WEAPON_CARD_ROOT_CLIP}.statCount"))
+            .unwrap(),
+        AsValue::Number(5.0)
+    );
+
+    let header_html = match player
+        .get_variable(handle, &format!("{HUD_WEAPON_CARD_ROOT_CLIP}.header_tf.htmlText"))
+        .unwrap()
+    {
+        AsValue::String(s) => s,
+        other => panic!("expected header_tf.htmlText String, got {other:?}"),
+    };
+    assert!(
+        header_html.contains("$WillowCompact")
+            && header_html.contains("#FF9C20")
+            && header_html.contains("Synth &lt;Hornet&gt; Prototype"),
+        "unexpected header_html={header_html:?}"
+    );
+    let flavor_html = match player
+        .get_variable(handle, &format!("{HUD_WEAPON_CARD_ROOT_CLIP}.flavor_tf.htmlText"))
+        .unwrap()
+    {
+        AsValue::String(s) => s,
+        other => panic!("expected flavor_tf.htmlText String, got {other:?}"),
+    };
+    assert!(
+        flavor_html.contains("#FF3B3B") && flavor_html.contains("Synth red text line."),
+        "unexpected flavor_html={flavor_html:?}"
+    );
+    let elem_html = match player
+        .get_variable(handle, &format!("{HUD_WEAPON_CARD_ROOT_CLIP}.elem_tf.htmlText"))
+        .unwrap()
+    {
+        AsValue::String(s) => s,
+        other => panic!("expected elem_tf.htmlText String, got {other:?}"),
+    };
+    assert!(
+        elem_html.contains("#6CEE42") && elem_html.contains("CORROSIVE"),
+        "unexpected elem_html={elem_html:?}"
+    );
+    let prompt_html = match player
+        .get_variable(handle, &format!("{HUD_WEAPON_CARD_ROOT_CLIP}.prompt_tf.htmlText"))
+        .unwrap()
+    {
+        AsValue::String(s) => s,
+        other => panic!("expected prompt_tf.htmlText String, got {other:?}"),
+    };
+    assert!(
+        prompt_html.contains("[E] Pick Up") && prompt_html.contains("Hold [E] Equip"),
+        "unexpected prompt_html={prompt_html:?}"
+    );
+
+    // Compare arrow value coloring: +1 green (#68FF82), -1 red (#FF6E6E), 0 white (#FFFFFF).
+    let stat0_val = match player
+        .get_variable(handle, &format!("{HUD_WEAPON_CARD_ROOT_CLIP}.stat0_val.htmlText"))
+        .unwrap()
+    {
+        AsValue::String(s) => s,
+        other => panic!("expected stat0_val String, got {other:?}"),
+    };
+    let stat1_val = match player
+        .get_variable(handle, &format!("{HUD_WEAPON_CARD_ROOT_CLIP}.stat1_val.htmlText"))
+        .unwrap()
+    {
+        AsValue::String(s) => s,
+        other => panic!("expected stat1_val String, got {other:?}"),
+    };
+    let stat2_val = match player
+        .get_variable(handle, &format!("{HUD_WEAPON_CARD_ROOT_CLIP}.stat2_val.htmlText"))
+        .unwrap()
+    {
+        AsValue::String(s) => s,
+        other => panic!("expected stat2_val String, got {other:?}"),
+    };
+    assert!(stat0_val.contains("#68FF82"), "got {stat0_val:?}");
+    assert!(stat1_val.contains("#FF6E6E"), "got {stat1_val:?}");
+    assert!(stat2_val.contains("#FFFFFF"), "got {stat2_val:?}");
+
+    // Drawn vector geometry exists on `bg` and `arrows`; hold bar track visible, fill hidden at 0.0.
+    let bg_bounds = player
+        .get_bounds(handle, &format!("{HUD_WEAPON_CARD_ROOT_CLIP}.bg"))
+        .unwrap()
+        .expect("weapon card bg must have drawn vector bounds");
+    assert!(
+        bg_bounds.x_max > bg_bounds.x_min + 200.0 && bg_bounds.y_max > bg_bounds.y_min + 150.0,
+        "unexpected bg_bounds={bg_bounds:?}"
+    );
+    let arr_bounds = player
+        .get_bounds(handle, &format!("{HUD_WEAPON_CARD_ROOT_CLIP}.arrows"))
+        .unwrap()
+        .expect("weapon card arrows must have drawn vector bounds");
+    assert!(
+        arr_bounds.y_max > arr_bounds.y_min + 50.0,
+        "unexpected arr_bounds={arr_bounds:?}"
+    );
+    assert_eq!(
+        player
+            .get_variable(handle, &format!("{HUD_WEAPON_CARD_ROOT_CLIP}.hold_track._visible"))
+            .unwrap(),
+        AsValue::Bool(true)
+    );
+    assert_eq!(
+        player
+            .get_variable(handle, &format!("{HUD_WEAPON_CARD_ROOT_CLIP}.hold_fill._visible"))
+            .unwrap(),
+        AsValue::Bool(false)
+    );
+
+    // 3. Steady tick with unchanged card emits ZERO extra AVM1 calls.
+    let calls_steady = driver.avm_calls_total();
+    driver.sync_state(&mut player, &state).unwrap();
+    assert_eq!(driver.avm_calls_total(), calls_steady);
+
+    // 4. Hold-to-equip progress update (0.0 -> 0.5 -> 1.75 clamped -> NaN clamped) updates ONLY
+    //    hold bar without redrawing card body.
+    let calls_before_hold = driver.avm_calls_total();
+    card.hold_progress_0_to_1 = 0.5;
+    driver.set_ground_loot_card(Some(&card));
+    driver.sync_state(&mut player, &state).unwrap();
+    let hold_only_calls = driver.avm_calls_total() - calls_before_hold;
+    assert!(
+        hold_only_calls <= 4,
+        "hold-progress-only update must not redraw whole card (calls={hold_only_calls})"
+    );
+    assert_eq!(
+        player
+            .get_variable(handle, &format!("{HUD_WEAPON_CARD_ROOT_CLIP}.hold_fill._visible"))
+            .unwrap(),
+        AsValue::Bool(true)
+    );
+    assert_eq!(
+        player
+            .get_variable(handle, &format!("{HUD_WEAPON_CARD_ROOT_CLIP}.hold_fill._xscale"))
+            .unwrap(),
+        AsValue::Number(50.0)
+    );
+
+    card.hold_progress_0_to_1 = 1.75;
+    driver.set_ground_loot_card(Some(&card));
+    driver.sync_state(&mut player, &state).unwrap();
+    assert_eq!(
+        player
+            .get_variable(handle, &format!("{HUD_WEAPON_CARD_ROOT_CLIP}.hold_fill._xscale"))
+            .unwrap(),
+        AsValue::Number(100.0)
+    );
+
+    card.hold_progress_0_to_1 = f32::NAN;
+    driver.set_ground_loot_card(Some(&card));
+    driver.sync_state(&mut player, &state).unwrap();
+    assert_eq!(
+        player
+            .get_variable(handle, &format!("{HUD_WEAPON_CARD_ROOT_CLIP}.hold_fill._visible"))
+            .unwrap(),
+        AsValue::Bool(false)
+    );
+    assert_eq!(
+        player
+            .get_variable(handle, &format!("{HUD_WEAPON_CARD_ROOT_CLIP}.hold_fill._xscale"))
+            .unwrap(),
+        AsValue::Number(0.0)
+    );
+
+    // 5. Cycle through all 7 rarity tiers reusing the exact same persistent clip cleanly.
+    for tier in 0..=GROUND_LOOT_MAX_RARITY_TIER {
+        card.rarity_tier = tier;
+        driver.set_ground_loot_card(Some(&card));
+        driver.sync_state(&mut player, &state).unwrap();
+        let style = ground_loot_rarity_style(tier);
+        assert_eq!(
+            player
+                .get_variable(handle, &format!("{HUD_WEAPON_CARD_ROOT_CLIP}.rarityHex"))
+                .unwrap(),
+            AsValue::String(style.hex.to_string())
+        );
+    }
+
+    // 6. Hiding via `None`, pre-ECHO (`hud_booted = false`), or boss intro card hides cleanly.
+    driver.set_ground_loot_card(None);
+    driver.sync_state(&mut player, &state).unwrap();
+    assert_eq!(
+        player
+            .get_variable(handle, &format!("{HUD_WEAPON_CARD_ROOT_CLIP}._visible"))
+            .unwrap(),
+        AsValue::Bool(false)
+    );
+    let calls_hidden = driver.avm_calls_total();
+    driver.sync_state(&mut player, &state).unwrap();
+    assert_eq!(driver.avm_calls_total(), calls_hidden);
+
+    // Re-show and confirm boss intro hides it, then clears back to visible.
+    driver.set_ground_loot_card(Some(&card));
+    driver.sync_state(&mut player, &state).unwrap();
+    assert_eq!(
+        player
+            .get_variable(handle, &format!("{HUD_WEAPON_CARD_ROOT_CLIP}._visible"))
+            .unwrap(),
+        AsValue::Bool(true)
+    );
+    state.boss_intro_card = Some(crate::overlay::BossIntroCardView {
+        boss_id: "synth_boss".to_string(),
+        title: "SYNTH BOSS".to_string(),
+        tagline: String::new(),
+        theme: crate::overlay::BossIntroCardTheme::ArcticBeast,
+        progress: 0.4,
+        freeze_alpha: 1.0,
+    });
+    driver.sync_state(&mut player, &state).unwrap();
+    assert_eq!(
+        player
+            .get_variable(handle, &format!("{HUD_WEAPON_CARD_ROOT_CLIP}._visible"))
+            .unwrap(),
+        AsValue::Bool(false)
+    );
+    state.boss_intro_card = None;
+    state.hud_booted = false;
+    driver.sync_state(&mut player, &state).unwrap();
+    assert_eq!(
+        player
+            .get_variable(handle, &format!("{HUD_WEAPON_CARD_ROOT_CLIP}._visible"))
+            .unwrap(),
+        AsValue::Bool(false)
+    );
+    state.hud_booted = true;
+    driver.sync_state(&mut player, &state).unwrap();
+    assert_eq!(
+        player
+            .get_variable(handle, &format!("{HUD_WEAPON_CARD_ROOT_CLIP}._visible"))
+            .unwrap(),
+        AsValue::Bool(true)
+    );
+}
+
+#[test]
+fn wd1_minimap_elevation_thresholds_and_loot_priority_cap() {
+    // 1. Exact +/-180 uu elevation thresholds (strictly > +180 Above, strictly < -180 Below, |dz| <= 180 Level).
+    assert_eq!(classify_minimap_elevation(180.01), MinimapElevation::Above);
+    assert_eq!(classify_minimap_elevation(500.0), MinimapElevation::Above);
+    assert_eq!(classify_minimap_elevation(180.0), MinimapElevation::Level);
+    assert_eq!(classify_minimap_elevation(0.0), MinimapElevation::Level);
+    assert_eq!(classify_minimap_elevation(-180.0), MinimapElevation::Level);
+    assert_eq!(classify_minimap_elevation(-180.01), MinimapElevation::Below);
+    assert_eq!(classify_minimap_elevation(-420.0), MinimapElevation::Below);
+    assert_eq!(classify_minimap_elevation(f64::NAN), MinimapElevation::Level);
+    assert_eq!(classify_minimap_elevation(f64::INFINITY), MinimapElevation::Level);
+    assert_eq!(classify_minimap_elevation(f64::NEG_INFINITY), MinimapElevation::Level);
+
+    // 2. Loot priority (higher rarity tiers beat nearby White drops) and strict cap <= 16.
+    let mut markers = Vec::new();
+    // 12 very close White drops (tier 0)
+    for i in 0..12 {
+        markers.push(MinimapExtraMarker::loot(100.0 + (i as f64) * 20.0, 0.0, 0.0, 0));
+    }
+    // 6 Green drops (tier 1)
+    for i in 0..6 {
+        markers.push(MinimapExtraMarker::loot(1200.0 + (i as f64) * 50.0, 100.0, 250.0, 1));
+    }
+    // 4 Blue drops (tier 2)
+    for i in 0..4 {
+        markers.push(MinimapExtraMarker::loot(2000.0 + (i as f64) * 50.0, -100.0, -250.0, 2));
+    }
+    // 3 Purple drops (tier 3)
+    for i in 0..3 {
+        markers.push(MinimapExtraMarker::loot(2800.0 + (i as f64) * 50.0, 200.0, 0.0, 3));
+    }
+    // 2 Legendary drops (tier 4)
+    markers.push(MinimapExtraMarker::loot(3600.0, 0.0, 300.0, 4));
+    markers.push(MinimapExtraMarker::loot(3400.0, 0.0, -300.0, 4));
+    // 1 Pearlescent drop (tier 6)
+    markers.push(MinimapExtraMarker::loot(4000.0, 0.0, 0.0, 6));
+    // Out-of-radar Legendary & NaN drop must be ignored cleanly.
+    markers.push(MinimapExtraMarker::loot(12_000.0, 0.0, 0.0, 4));
+    markers.push(MinimapExtraMarker::loot(f64::NAN, 0.0, 0.0, 6));
+
+    // Also include Enemy, NPC, and on-radar Objective with Above/Level/Below elevations.
+    markers.push(MinimapExtraMarker::enemy(500.0, 0.0, 240.0));
+    markers.push(MinimapExtraMarker::enemy(600.0, 0.0, 0.0));
+    markers.push(MinimapExtraMarker::npc(700.0, 0.0, -240.0));
+    markers.push(MinimapExtraMarker::objective(800.0, 0.0, 300.0));
+
+    let layout = compute_hud_minimap_extra_layout(0.0, 0.0, 0.0, 0.0, &markers);
+    assert_eq!(layout.loot_dots.len(), MINIMAP_MAX_LOOT_MARKERS);
+    // All 16 slots go to Green+ drops (1 Pearl + 2 Orange + 3 Purple + 4 Blue + 6 Green = 16; 0 White).
+    assert_eq!(layout.loot_dots[0].rarity_tier, 6);
+    assert_eq!(layout.loot_dots[0].color_rgb, ground_loot_rarity_style(6).rgb_u32);
+    assert_eq!(layout.loot_dots[1].rarity_tier, 4);
+    assert_eq!(layout.loot_dots[2].rarity_tier, 4);
+    // Closer Legendary (3400 uu -> y = -27.2) sorts ahead of farther Legendary (3600 uu -> y = -28.8).
+    assert!(
+        layout.loot_dots[1].y > layout.loot_dots[2].y,
+        "closer Legendary must sort first: {:?}",
+        (layout.loot_dots[1].y, layout.loot_dots[2].y)
+    );
+    assert_eq!(layout.loot_dots[1].elevation, MinimapElevation::Below);
+    assert_eq!(layout.loot_dots[2].elevation, MinimapElevation::Above);
+    assert!(
+        layout.loot_dots.iter().all(|l| l.rarity_tier >= 1),
+        "Green+ drops must outrank White trash when capping at 16"
+    );
+
+    // Elevation markers preserve Above / Level / Below across Enemy, NPC, and Objective.
+    assert_eq!(layout.elevation_markers.len(), 4);
+    assert_eq!(layout.elevation_markers[0].kind, MinimapExtraMarkerKind::Enemy);
+    assert_eq!(layout.elevation_markers[0].elevation, MinimapElevation::Above);
+    assert_eq!(layout.elevation_markers[1].kind, MinimapExtraMarkerKind::Enemy);
+    assert_eq!(layout.elevation_markers[1].elevation, MinimapElevation::Level);
+    assert_eq!(layout.elevation_markers[2].kind, MinimapExtraMarkerKind::Npc);
+    assert_eq!(layout.elevation_markers[2].elevation, MinimapElevation::Below);
+    assert_eq!(layout.elevation_markers[3].kind, MinimapExtraMarkerKind::Objective);
+    assert_eq!(layout.elevation_markers[3].elevation, MinimapElevation::Above);
+    assert!(layout.edge_objectives.is_empty());
+
+    // 3. Tie-breaking by nearest distance when 24 equal-rarity Green drops compete for 16 slots.
+    let mut same_tier = Vec::new();
+    for i in (1..=24).rev() {
+        same_tier.push(MinimapExtraMarker::loot((i as f64) * 200.0, 0.0, 0.0, 1));
+    }
+    let nearest_layout = compute_hud_minimap_extra_layout(0.0, 0.0, 0.0, 0.0, &same_tier);
+    assert_eq!(nearest_layout.loot_dots.len(), MINIMAP_MAX_LOOT_MARKERS);
+    // Nearest drop is at x = 200 uu -> iy = -1.6; 16th nearest is at x = 3200 uu -> iy = -25.6.
+    assert!((nearest_layout.loot_dots[0].y - (-1.6)).abs() < 0.06);
+    assert!((nearest_layout.loot_dots[15].y - (-25.6)).abs() < 0.06);
+}
+
+#[test]
+fn wd1_minimap_edge_objective_clamping_and_pointing_angles_all_directions() {
+    // At yaw = 0 (facing North +X), check N/S/E/W + NE/SE/SW/NW perimeter clamping & atan2_f64 angles.
+    let cases: &[(&str, f64, f64, f64, f64, f64)] = &[
+        ("N", 12_000.0, 0.0, 0.0, -48.0, -90.0),
+        ("S", -12_000.0, 0.0, 0.0, 48.0, 90.0),
+        ("E", 0.0, 12_000.0, 58.0, 0.0, 0.0),
+        ("W", 0.0, -12_000.0, -58.0, 0.0, 180.0),
+        ("NE", 12_000.0, 12_000.0, 48.0, -48.0, -45.0),
+        ("SE", -12_000.0, 12_000.0, 48.0, 48.0, 45.0),
+        ("SW", -12_000.0, -12_000.0, -48.0, 48.0, 135.0),
+        ("NW", 12_000.0, -12_000.0, -48.0, -48.0, -135.0),
+    ];
+    for &(dir, wx, wy, exp_x, exp_y, exp_deg) in cases {
+        let layout = compute_hud_minimap_extra_layout(
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            &[MinimapExtraMarker::objective(wx, wy, 260.0)],
+        );
+        assert_eq!(layout.edge_objectives.len(), 1, "dir={dir}");
+        let edge = layout.edge_objectives[0];
+        assert!(
+            (edge.x - exp_x).abs() < 0.06 && (edge.y - exp_y).abs() < 0.06,
+            "dir={dir} clamped=({:?}, {:?}) expected=({:?}, {:?})",
+            edge.x,
+            edge.y,
+            exp_x,
+            exp_y
+        );
+        assert!(
+            (edge.angle_deg - exp_deg).abs() < 0.05,
+            "dir={dir} angle_deg={:?} expected={:?}",
+            edge.angle_deg,
+            exp_deg
+        );
+        assert_eq!(edge.elevation, MinimapElevation::Above, "dir={dir}");
+    }
+
+    // Rotated player yaw = +90 deg (facing East +Y):
+    // - East objective lies straight ahead -> top center (0, -48), angle -90 deg.
+    // - North objective lies to player's left -> left center (-58, 0), angle +180 deg.
+    let rot_layout = compute_hud_minimap_extra_layout(
+        0.0,
+        0.0,
+        0.0,
+        90.0,
+        &[
+            MinimapExtraMarker::objective(0.0, 12_000.0, 0.0),
+            MinimapExtraMarker::objective(12_000.0, 0.0, -300.0),
+        ],
+    );
+    assert_eq!(rot_layout.edge_objectives.len(), 2);
+    let ahead = rot_layout.edge_objectives[0];
+    assert!((ahead.x - 0.0).abs() < 0.06 && (ahead.y - (-48.0)).abs() < 0.06);
+    assert!((ahead.angle_deg - (-90.0)).abs() < 0.05, "ahead={ahead:?}");
+    let left = rot_layout.edge_objectives[1];
+    assert!((left.x - (-58.0)).abs() < 0.06 && (left.y - 0.0).abs() < 0.06);
+    assert!((left.angle_deg - 180.0).abs() < 0.05, "left={left:?}");
+    assert_eq!(left.elevation, MinimapElevation::Below);
+}
+
+#[test]
+fn wd1_minimap_extra_overlay_driver_draws_loot_chevrons_edge_arrows_and_hides_cleanly() {
+    let mut player = RuffleMoviePlayer::new_headless();
+    let handle = player
+        .load(&MovieDescriptor::new(
+            "SynthPkg.Wd1MinimapOverlay",
+            build_synthetic_wd1_minimap_and_card_swf(),
+        ))
+        .unwrap();
+
+    let mut driver = Bl2HudDriver::new(handle);
+    driver.set_apply_3d_turn(false);
+    let mut state = Bl2HudState::default();
+    state.show_minimap = true;
+    state.minimap = Some(HudMinimapState {
+        player_x: 0.0,
+        player_y: 0.0,
+        yaw_deg: 0.0,
+        icons: Vec::new(),
+    });
+
+    // 1. Idle minimap with no extra markers does not allocate `__ow_mm_extra`.
+    assert!(driver.tick(&mut player, &state, 1.0 / 30.0).unwrap());
+    let overlay_path = format!("p1.minimapEcho.minimap.{HUD_MINIMAP_OVERLAY_CLIP}");
+    assert_eq!(
+        player
+            .get_variable(handle, &format!("{overlay_path}._visible"))
+            .unwrap(),
+        AsValue::Undefined
+    );
+
+    // 2. Push 20 synthetic loot drops + elevated enemy/NPC + off-radar NE objective.
+    let mut markers = Vec::new();
+    for i in 0..20 {
+        let tier = if i < 2 { 4 } else if i < 8 { 2 } else { 0 };
+        let z = if i == 0 { 300.0 } else { 0.0 };
+        markers.push(MinimapExtraMarker::loot(400.0 + (i as f64) * 120.0, 200.0, z, tier));
+    }
+    markers.push(MinimapExtraMarker::enemy(1000.0, -500.0, 260.0));
+    markers.push(MinimapExtraMarker::npc(-800.0, 400.0, -260.0));
+    markers.push(MinimapExtraMarker::objective(10_000.0, 10_000.0, 260.0));
+
+    let extra = HudMinimapExtraMarkers::new(0.0, markers);
+    driver.set_minimap_extra_markers(Some(&extra));
+    assert!(driver.minimap_extra_markers().is_some());
+    assert!(driver.tick(&mut player, &state, 1.0 / 30.0).unwrap());
+
+    assert_eq!(
+        player
+            .get_variable(handle, &format!("{overlay_path}._visible"))
+            .unwrap(),
+        AsValue::Bool(true)
+    );
+    assert_eq!(
+        player
+            .get_variable(handle, &format!("{overlay_path}.lootCount"))
+            .unwrap(),
+        AsValue::Number(MINIMAP_MAX_LOOT_MARKERS as f64)
+    );
+    assert_eq!(
+        player
+            .get_variable(handle, &format!("{overlay_path}.edgeArrowCount"))
+            .unwrap(),
+        AsValue::Number(1.0)
+    );
+    assert_eq!(
+        player
+            .get_variable(handle, &format!("{overlay_path}.chevronCount"))
+            .unwrap(),
+        AsValue::Number(4.0) // 1 elevated loot + 1 elevated enemy + 1 below NPC + 1 elevated edge objective
+    );
+    let angle = match player
+        .get_variable(handle, &format!("{overlay_path}.edgeArrow0Angle"))
+        .unwrap()
+    {
+        AsValue::Number(v) => v,
+        other => panic!("expected Number for edgeArrow0Angle, got {other:?}"),
+    };
+    assert!((angle - (-45.0)).abs() < 0.05, "angle={angle:?}");
+
+    let bounds = player
+        .get_bounds(handle, &overlay_path)
+        .unwrap()
+        .expect("minimap extra overlay must have drawn vector bounds");
+    assert!(
+        bounds.x_max > bounds.x_min + 20.0 && bounds.y_max > bounds.y_min + 20.0,
+        "unexpected minimap overlay bounds={bounds:?}"
+    );
+
+    // 3. Unchanged frame diff-skips with 0 extra AVM1 calls.
+    let calls_steady = driver.avm_calls_total();
+    driver.sync_state(&mut player, &state).unwrap();
+    assert_eq!(driver.avm_calls_total(), calls_steady);
+
+    // 4. Clearing extra markers or hiding minimap hides `__ow_mm_extra` cleanly.
+    driver.set_minimap_extra_markers(None);
+    driver.sync_state(&mut player, &state).unwrap();
+    assert_eq!(
+        player
+            .get_variable(handle, &format!("{overlay_path}._visible"))
+            .unwrap(),
+        AsValue::Bool(false)
+    );
+
+    driver.set_minimap_extra_markers(Some(&extra));
+    driver.sync_state(&mut player, &state).unwrap();
+    assert_eq!(
+        player
+            .get_variable(handle, &format!("{overlay_path}._visible"))
+            .unwrap(),
+        AsValue::Bool(true)
+    );
+    state.show_minimap = false;
+    driver.sync_state(&mut player, &state).unwrap();
+    assert_eq!(
+        player
+            .get_variable(handle, &format!("{overlay_path}._visible"))
+            .unwrap(),
+        AsValue::Bool(false)
+    );
+}
