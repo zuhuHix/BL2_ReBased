@@ -36,6 +36,7 @@ use ow_assets::animation::read_psa_file;
 use ow_assets::skeletal::{
     Bone, BoneTransform, Influence, SkeletalMesh, SkinSection, SkinVertex, read_psk_file,
 };
+use ow_core::num::{cos_f64, exp_f64, sin_f64, sqrt_f64};
 use ow_core::units::Rotator;
 use ow_core::{DetMap, ObjectPath, OrderedMap};
 use ow_defs::DefStore;
@@ -45,7 +46,7 @@ use ow_object::value::Value;
 
 use super::arms::whole_steps;
 use super::gpu::{SkinnedMesh, bind_normals};
-use super::math::nlerp;
+use super::math::{Quat, conjugate, mul, nlerp, normalize, rotate};
 use super::pose::{Local, Pose, Skeleton, Wrap};
 use super::skin::skin_matrices;
 use super::tree::eval::DriverState;
@@ -359,7 +360,21 @@ fn select_enemy_clip_direct(kind: EnemyAnimClipKind, lower_clips: &[String]) -> 
             })
         }
         EnemyAnimClipKind::HitStagger => {
-            let ex = ["death", "dead", "melee_hit", "attack_hit"];
+            let ex = [
+                "death",
+                "dead",
+                "melee_hit",
+                "attack_hit",
+                "loop",
+                "idle",
+                "walk",
+                "run",
+                "sprint",
+                "jog",
+                "move_",
+                "add_",
+                "paint",
+            ];
             match_clip_patterns(
                 lower_clips,
                 &[
@@ -367,10 +382,13 @@ fn select_enemy_clip_direct(kind: EnemyAnimClipKind, lower_clips: &[String]) -> 
                     "hitstagger",
                     "hit_react",
                     "hitreact",
+                    "hardflinch",
+                    "hard_flinch",
                     "flinch",
                     "stagger",
                     "recoil_hit",
                     "pain",
+                    "hurt",
                 ],
                 &ex,
             )
@@ -414,31 +432,74 @@ fn select_enemy_clip_direct(kind: EnemyAnimClipKind, lower_clips: &[String]) -> 
                 )
             })
         }
-        EnemyAnimClipKind::Death => match_clip_patterns(
-            lower_clips,
-            &[
-                "death_front",
-                "death_back",
-                "death_head",
-                "death_crit",
-                "death_shield",
-                "death_var",
-                "death_a",
-                "death_b",
-                "death_ragdoll",
-                "death_collapse",
-                "die_",
-            ],
-            &[],
-        )
-        .or_else(|| {
+        EnemyAnimClipKind::Death => {
+            // Prefer grounded front/back collapse animations over gib/vaporize/explosion clips
+            // (**UNVERIFIED** host mapping).
+            let gore_ex = [
+                "gib",
+                "vaporize",
+                "vapour",
+                "disintegrate",
+                "explode",
+                "shatter",
+                "melt",
+                "neardeath",
+                "near_death",
+            ];
             match_clip_patterns(
                 lower_clips,
-                &["death", "die", "dead", "kill", "collapse", "fall_dead"],
-                &[],
+                &[
+                    "death_front",
+                    "death_back",
+                    "death_collapse",
+                    "fall_dead",
+                    "death_ragdoll",
+                    "death_head",
+                    "death_crit",
+                    "death_shield",
+                    "death_var",
+                    "death_a",
+                    "death_b",
+                    "die_",
+                ],
+                &gore_ex,
             )
-        }),
+            .or_else(|| {
+                match_clip_patterns(
+                    lower_clips,
+                    &["death", "collapse", "fall_dead", "killed", "die", "dead"],
+                    &gore_ex,
+                )
+            })
+            .or_else(|| {
+                match_clip_patterns(
+                    lower_clips,
+                    &["death", "die", "dead", "kill", "collapse", "explode", "gib", "vaporize"],
+                    &["neardeath", "near_death"],
+                )
+            })
+        }
     }
+}
+
+/// Deterministically selects the best direct `AnimSequence` clip match for `kind` without falling
+/// back to [`EnemyAnimClipKind::Idle`] (**UNVERIFIED** host mapping).
+///
+/// Use this when callers need to know whether an archetype actually provides a cooked `HitStagger`
+/// or `Death` sequence (as opposed to falling back to procedural flinch or procedural death
+/// collapse).
+pub fn select_enemy_clip_direct_name(
+    kind: EnemyAnimClipKind,
+    available_clips: &[&str],
+) -> Option<usize> {
+    if available_clips.is_empty() {
+        return None;
+    }
+    let lower: Vec<String> = available_clips
+        .iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    select_enemy_clip_direct(kind, &lower)
 }
 
 /// Deterministically selects the best matching `AnimSequence` clip index from `available_clips` for
@@ -492,14 +553,1145 @@ const CANONICAL_ENEMY_CLIP_PROBES: &[&str] = &[
     "Attack_ThrowRock_var4",
     "Hit_React",
     "Hit_Stagger",
+    "HardFlinch_Crit_Head",
     "Flinch",
+    "Stagger",
     "PhaseLock_Loop",
     "Phase_Lock_Lift",
     "Death",
     "Death_Front",
+    "Death_Back",
+    "Death_Collapse",
     "Death_Shield",
     "Death_Var1",
 ];
+
+// --- Wave B Lane WB-4: Hit-Stagger / Flinch, Death Collapse, Elemental/Slag Aura & Status Proc ---
+
+/// Default damped-spring hit-stagger impulse duration in seconds (**UNVERIFIED** host calibration).
+pub const HIT_STAGGER_DURATION_S: f32 = 0.24;
+
+/// Minimum seconds between consecutive hit-stagger triggers so rapid SMG fire does not permastun-
+/// jiggle the mesh (**UNVERIFIED** host calibration).
+pub const HIT_STAGGER_COOLDOWN_S: f32 = 0.35;
+
+/// Impulse multiplier applied on critical hits and heavy melee impacts (**UNVERIFIED** host calibration).
+pub const HIT_STAGGER_CRIT_MULTIPLIER: f32 = 1.65;
+
+/// Nominal upper-torso tilt angle (radians, ~12.6 deg) at unit hit strength (**UNVERIFIED** host calibration).
+pub const HIT_STAGGER_BASE_ANGLE_RAD: f32 = 0.22;
+
+/// Maximum upper-torso tilt angle (radians, ~24 deg) for crits / heavy melee (**UNVERIFIED** host calibration).
+pub const HIT_STAGGER_MAX_ANGLE_RAD: f32 = 0.42;
+
+/// Maximum procedural upper-body knockback recoil offset in uu (**UNVERIFIED** host calibration).
+pub const HIT_STAGGER_MAX_RECOIL_UU: f32 = 8.0;
+
+/// Smooth procedural fall-to-ground collapse duration in seconds when an archetype has no cooked
+/// `Death` clip (**UNVERIFIED** host calibration).
+pub const DEATH_COLLAPSE_DURATION_S: f32 = 0.55;
+
+/// Target ground-collapse tilt angle in radians (`85 deg`, **UNVERIFIED** host calibration).
+pub const DEATH_COLLAPSE_TARGET_ANGLE_RAD: f32 = 85.0 * std::f32::consts::PI / 180.0;
+
+/// Duration in seconds a collapsed corpse lingers at full opacity before dissolving
+/// (**UNVERIFIED** host calibration).
+pub const CORPSE_LINGER_DURATION_S: f32 = 6.0;
+
+/// Duration in seconds a corpse smoothly dissolves from alpha `1.0` to `0.0`
+/// (**UNVERIFIED** host calibration).
+pub const CORPSE_DISSOLVE_DURATION_S: f32 = 1.8;
+
+/// Fallback standing pawn capsule height in uu used by procedural death collapse when caller does
+/// not supply a cooked `CylinderComponent` height (**UNVERIFIED** host calibration).
+pub const DEFAULT_CORPSE_CAPSULE_HEIGHT_UU: f32 = 160.0;
+
+/// Fallback fallen body ground-contact radius in uu preventing collapsed corpses from sinking below
+/// `z = 0` (**UNVERIFIED** host calibration).
+pub const DEFAULT_CORPSE_GROUND_RADIUS_UU: f32 = 14.0;
+
+/// Periodic VFX particle-burst cadence in seconds while an elemental or Slag aura is active
+/// (**UNVERIFIED** host calibration).
+pub const ELEMENTAL_AURA_BURST_INTERVAL_S: f32 = 0.18;
+
+/// Final tail fade window in seconds during which an expiring elemental/Slag aura smoothly ramps
+/// down its emissive intensity (**UNVERIFIED** host calibration).
+pub const ELEMENTAL_AURA_FADE_TAIL_S: f32 = 0.35;
+
+/// Normalizes a pawn-local horizontal direction `[x, y, _]` onto the unit XY circle, falling back
+/// cleanly to backward `[-1.0, 0.0]` when the input is non-finite or near zero.
+fn normalize_horizontal_dir_local(dir_local: [f32; 3]) -> [f64; 2] {
+    if dir_local[0].is_finite() && dir_local[1].is_finite() {
+        let dx = f64::from(dir_local[0]);
+        let dy = f64::from(dir_local[1]);
+        let len_sq = dx * dx + dy * dy;
+        if len_sq.is_finite() && len_sq > 1e-8 {
+            let inv = 1.0 / sqrt_f64(len_sq);
+            if inv.is_finite() {
+                return [dx * inv, dy * inv];
+            }
+        }
+    }
+    [-1.0, 0.0]
+}
+
+/// Builds a right-handed unit quaternion tipping local `+Z` toward horizontal unit direction
+/// `dir_xy = [dx, dy]` by `angle_rad` radians (rotation axis `Z x [dx, dy, 0] = [-dy, dx, 0]`).
+fn tilt_quat_towards_xy(dir_xy: [f64; 2], angle_rad: f64) -> Quat {
+    if !angle_rad.is_finite() || angle_rad.abs() <= 1e-9 {
+        return [0.0, 0.0, 0.0, 1.0];
+    }
+    let half = 0.5 * angle_rad;
+    let s = sin_f64(half);
+    let c = cos_f64(half);
+    if !s.is_finite() || !c.is_finite() {
+        return [0.0, 0.0, 0.0, 1.0];
+    }
+    [-dir_xy[1] * s, dir_xy[0] * s, 0.0, c]
+}
+
+/// Critically-damped spring pulse over `u in [0.0, 1.0]`: starts at `0.0`, peaks quickly near
+/// `u ≈ 0.23` (`~0.055 s` for a `0.24 s` stagger), and decays smoothly back to exact `0.0` at
+/// `u = 1.0` (**UNVERIFIED** host calibration).
+fn damped_stagger_envelope(u: f64) -> f64 {
+    if !u.is_finite() || u <= 0.0 || u >= 1.0 {
+        return 0.0;
+    }
+    const PEAK_NORM: f64 = 1.0 / 0.3065;
+    let raw = (1.0 - u) * sin_f64(std::f64::consts::PI * u) * exp_f64(-2.2 * u);
+    if raw.is_finite() {
+        (raw * PEAK_NORM).clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Strictly monotonic gravity-accelerated fall curve with exponential ground-impact damping over
+/// `u in [0.0, 1.0]`, permanently clamped at `1.0` for `u >= 1.0` (**UNVERIFIED** host calibration).
+fn monotonic_collapse_progress(u: f64) -> f64 {
+    if !u.is_finite() || u <= 0.0 {
+        return 0.0;
+    }
+    if u >= 1.0 {
+        return 1.0;
+    }
+    let denom = 1.0 - exp_f64(-5.0);
+    let num = 1.0 - exp_f64(-5.0 * u * u);
+    if denom.is_finite() && denom > 0.0 && num.is_finite() {
+        (num / denom).clamp(0.0, 1.0)
+    } else {
+        u
+    }
+}
+
+/// Evaluated per-frame hit-stagger / flinch impulse sample (**UNVERIFIED** host calibration).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HitStaggerSample {
+    /// `true` while a hit-stagger impulse is actively deforming the torso or driving a `HitReact` clip.
+    pub active: bool,
+    /// Damped spring impulse weight (`0.0` at rest, peaks early and decays smoothly to `0.0`).
+    pub weight: f32,
+    /// Total tilt magnitude in radians away from incoming impact (`0.0..=HIT_STAGGER_MAX_ANGLE_RAD`).
+    pub angle_rad: f32,
+    /// Rotation around pawn-local `+Y` (positive tilts forward `+X`, negative tilts backward `-X`).
+    pub pitch_rad: f32,
+    /// Rotation around pawn-local `+X` (negative tilts right `+Y`, positive tilts left `-Y`).
+    pub roll_rad: f32,
+    /// Unit horizontal push direction `[dx, dy]` in pawn-local space.
+    pub dir_xy: [f32; 2],
+    /// Unit quaternion tipping `+Z` along `dir_xy` by `angle_rad`.
+    pub tilt_quat: Quat,
+    /// Subtle damped upper-body recoil translation in pawn-local uu.
+    pub recoil_offset_local: [f32; 3],
+    /// Elapsed stagger time in seconds (`0.0..=duration_s`) for sampling a cooked `HitReact` clip
+    /// with [`Wrap::Clamp`].
+    pub clip_time_sec: f32,
+}
+
+impl Default for HitStaggerSample {
+    fn default() -> Self {
+        Self {
+            active: false,
+            weight: 0.0,
+            angle_rad: 0.0,
+            pitch_rad: 0.0,
+            roll_rad: 0.0,
+            dir_xy: [-1.0, 0.0],
+            tilt_quat: [0.0, 0.0, 0.0, 1.0],
+            recoil_offset_local: [0.0; 3],
+            clip_time_sec: 0.0,
+        }
+    }
+}
+
+/// Self-contained damped-spring hit-stagger / flinch controller with SMG spam cooldown throttling
+/// (**UNVERIFIED** host calibration).
+///
+/// AI-assisted (Antigravity / Gemini 4 Neon). Usable standalone by `story_actors.rs` /
+/// `play/combat.rs` per enemy instance or through [`Pawn::trigger_hit_stagger`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct HitStaggerState {
+    active: bool,
+    elapsed_s: f32,
+    duration_s: f32,
+    cooldown_s: f32,
+    cooldown_remaining_s: f32,
+    dir_xy: [f64; 2],
+    amplitude: f32,
+    last_was_crit: bool,
+}
+
+impl Default for HitStaggerState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HitStaggerState {
+    /// Creates an idle hit-stagger controller calibrated to `~0.24 s` duration and `~0.35 s`
+    /// cooldown (**UNVERIFIED** host calibration).
+    pub fn new() -> Self {
+        Self {
+            active: false,
+            elapsed_s: 0.0,
+            duration_s: HIT_STAGGER_DURATION_S,
+            cooldown_s: HIT_STAGGER_COOLDOWN_S,
+            cooldown_remaining_s: 0.0,
+            dir_xy: [-1.0, 0.0],
+            amplitude: 0.0,
+            last_was_crit: false,
+        }
+    }
+
+    /// Triggers a short damped-spring flinch impulse pushing the upper torso/head along
+    /// `hit_dir_local` (the incoming impact travel direction in pawn-local space; stronger on
+    /// crits / heavy melee). Returns `false` when throttled by the `~0.35 s` cooldown or when
+    /// `strength` is non-positive / non-finite (**UNVERIFIED** host calibration).
+    pub fn trigger_hit_stagger(
+        &mut self,
+        hit_dir_local: [f32; 3],
+        strength: f32,
+        is_crit: bool,
+    ) -> bool {
+        if self.cooldown_remaining_s > 0.0 || !strength.is_finite() || strength <= 0.0 {
+            return false;
+        }
+        let base = strength.clamp(0.05, 2.0);
+        let amp = if is_crit {
+            (base * HIT_STAGGER_CRIT_MULTIPLIER).min(2.5)
+        } else {
+            base
+        };
+        self.dir_xy = normalize_horizontal_dir_local(hit_dir_local);
+        self.amplitude = amp;
+        self.elapsed_s = 0.0;
+        self.active = true;
+        self.last_was_crit = is_crit;
+        self.cooldown_remaining_s = self.cooldown_s;
+        true
+    }
+
+    /// Advances the stagger timer and spam-throttle cooldown by `dt_sec` seconds (non-finite or
+    /// non-positive `dt_sec` is ignored) and returns the current [`HitStaggerSample`].
+    pub fn tick(&mut self, dt_sec: f32) -> HitStaggerSample {
+        if dt_sec.is_finite() && dt_sec > 0.0 {
+            self.cooldown_remaining_s = (self.cooldown_remaining_s - dt_sec).max(0.0);
+            if self.active {
+                self.elapsed_s += dt_sec;
+                if self.elapsed_s >= self.duration_s {
+                    self.elapsed_s = self.duration_s;
+                    self.active = false;
+                }
+            }
+        }
+        self.sample()
+    }
+
+    /// Evaluates the current damped-spring flinch sample without mutating state.
+    pub fn sample(&self) -> HitStaggerSample {
+        if !self.active || !(self.duration_s.is_finite() && self.duration_s > 0.0) {
+            return HitStaggerSample::default();
+        }
+        let u = (f64::from(self.elapsed_s) / f64::from(self.duration_s)).clamp(0.0, 1.0);
+        let env = damped_stagger_envelope(u);
+        let amp = f64::from(self.amplitude.clamp(0.0, 2.5));
+        let weight = (env * amp).clamp(0.0, 2.5) as f32;
+        let angle = (env * amp * f64::from(HIT_STAGGER_BASE_ANGLE_RAD))
+            .min(f64::from(HIT_STAGGER_MAX_ANGLE_RAD));
+        let pitch_rad = (angle * self.dir_xy[0]) as f32;
+        let roll_rad = (-angle * self.dir_xy[1]) as f32;
+        let tilt_quat = tilt_quat_towards_xy(self.dir_xy, angle);
+        let recoil_mag = (env * amp * 3.5).min(f64::from(HIT_STAGGER_MAX_RECOIL_UU));
+        let recoil_offset_local = [
+            (recoil_mag * self.dir_xy[0]) as f32,
+            (recoil_mag * self.dir_xy[1]) as f32,
+            0.0,
+        ];
+        HitStaggerSample {
+            active: true,
+            weight,
+            angle_rad: angle as f32,
+            pitch_rad,
+            roll_rad,
+            dir_xy: [self.dir_xy[0] as f32, self.dir_xy[1] as f32],
+            tilt_quat,
+            recoil_offset_local,
+            clip_time_sec: self.elapsed_s.clamp(0.0, self.duration_s),
+        }
+    }
+
+    /// `true` while a stagger impulse is currently active.
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    /// Remaining cooldown seconds before another hit-stagger impulse can fire.
+    pub fn cooldown_remaining_s(&self) -> f32 {
+        self.cooldown_remaining_s
+    }
+
+    /// Whether the most recent triggered stagger came from a critical hit.
+    pub fn last_was_crit(&self) -> bool {
+        self.last_was_crit
+    }
+
+    /// Resets the controller back to idle with zero cooldown.
+    pub fn reset(&mut self) {
+        self.active = false;
+        self.elapsed_s = 0.0;
+        self.cooldown_remaining_s = 0.0;
+        self.amplitude = 0.0;
+        self.last_was_crit = false;
+    }
+}
+
+/// Evaluated per-frame procedural death-collapse & corpse-dissolve sample
+/// (**UNVERIFIED** host calibration).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DeathCollapseSample {
+    /// `true` once death collapse has been triggered.
+    pub active: bool,
+    /// Monotonic collapse progress in `0.0..=1.0`, permanently clamped at `1.0` once grounded.
+    pub progress: f32,
+    /// Monotonic fall angle in radians (`0.0..=85 deg`), clamped permanently at target angle.
+    pub fall_angle_rad: f32,
+    /// Directional pitch component around pawn-local `+Y`.
+    pub pitch_rad: f32,
+    /// Directional roll component around pawn-local `+X`.
+    pub roll_rad: f32,
+    /// Unit quaternion tipping local `+Z` along `fall_dir_local` by `fall_angle_rad`.
+    pub fall_quat: Quat,
+    /// Downward shift of the pawn's torso center in uu (`0.0` standing, monotonically increasing).
+    pub center_drop_uu: f32,
+    /// Resulting height of the pawn's torso center above ground `z = 0` (`>= ground_radius_uu`,
+    /// guaranteeing zero floor sinking).
+    pub center_height_uu: f32,
+    /// Upward root-pivot clearance lift in uu (`ground_radius_uu * (1 - cos(fall_angle))`) so a
+    /// feet-origin mesh rests on the floor without dipping below `z = 0`.
+    pub root_lift_uu: f32,
+    /// Corpse visibility / dissolve alpha in `0.0..=1.0` (`1.0` during collapse and linger, smooth
+    /// fade to `0.0` during dissolve).
+    pub dissolve_alpha: f32,
+    /// Elapsed death time in seconds for sampling a cooked `Death` clip with [`Wrap::Clamp`].
+    pub clip_time_sec: f32,
+    /// `true` once the body has reached its grounded rest angle (`progress >= 1.0`).
+    pub collapsed: bool,
+    /// `true` once the corpse linger + dissolve phases have finished (`dissolve_alpha <= 0.0`).
+    pub fully_dissolved: bool,
+}
+
+impl Default for DeathCollapseSample {
+    fn default() -> Self {
+        Self {
+            active: false,
+            progress: 0.0,
+            fall_angle_rad: 0.0,
+            pitch_rad: 0.0,
+            roll_rad: 0.0,
+            fall_quat: [0.0, 0.0, 0.0, 1.0],
+            center_drop_uu: 0.0,
+            center_height_uu: DEFAULT_CORPSE_CAPSULE_HEIGHT_UU * 0.5,
+            root_lift_uu: 0.0,
+            dissolve_alpha: 1.0,
+            clip_time_sec: 0.0,
+            collapsed: false,
+            fully_dissolved: false,
+        }
+    }
+}
+
+/// Self-contained death-collapse & corpse-dissolve controller (`~0.55 s` smooth fall to `~85 deg`
+/// with zero floor sinking, followed by corpse linger and `1.0 -> 0.0` dissolve alpha;
+/// **UNVERIFIED** host calibration).
+///
+/// AI-assisted (Antigravity / Gemini 4 Neon). Drives either a discovered cooked `Death` clip
+/// (clamped at its final frame) or the procedural fall-to-ground transform when no cooked death
+/// sequence exists for the archetype.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeathCollapseState {
+    active: bool,
+    elapsed_s: f32,
+    collapse_duration_s: f32,
+    linger_duration_s: f32,
+    dissolve_duration_s: f32,
+    dir_xy: [f64; 2],
+}
+
+impl Default for DeathCollapseState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DeathCollapseState {
+    /// Creates an inactive death-collapse controller with default host timings
+    /// (`collapse = 0.55 s`, `linger = 6.0 s`, `dissolve = 1.8 s`; **UNVERIFIED**).
+    pub fn new() -> Self {
+        Self {
+            active: false,
+            elapsed_s: 0.0,
+            collapse_duration_s: DEATH_COLLAPSE_DURATION_S,
+            linger_duration_s: CORPSE_LINGER_DURATION_S,
+            dissolve_duration_s: CORPSE_DISSOLVE_DURATION_S,
+            dir_xy: [-1.0, 0.0],
+        }
+    }
+
+    /// Creates a death-collapse controller with custom finite non-negative timings (**UNVERIFIED**).
+    pub fn with_timings(
+        collapse_duration_s: f32,
+        linger_duration_s: f32,
+        dissolve_duration_s: f32,
+    ) -> Self {
+        let clean = |v: f32, fallback: f32| {
+            if v.is_finite() && v >= 0.0 { v } else { fallback }
+        };
+        Self {
+            active: false,
+            elapsed_s: 0.0,
+            collapse_duration_s: clean(collapse_duration_s, DEATH_COLLAPSE_DURATION_S),
+            linger_duration_s: clean(linger_duration_s, CORPSE_LINGER_DURATION_S),
+            dissolve_duration_s: clean(dissolve_duration_s, CORPSE_DISSOLVE_DURATION_S),
+            dir_xy: [-1.0, 0.0],
+        }
+    }
+
+    /// Begins a death collapse falling along `fall_dir_local` (normalized horizontal XY in
+    /// pawn-local space; defaults to backward `[-1, 0]` for non-finite/zero input). Idempotent once
+    /// already dying/dead (returns `false` on duplicate triggers so follow-up pellets do not reset
+    /// a collapsing corpse upright).
+    pub fn trigger_death_collapse(&mut self, fall_dir_local: [f32; 3]) -> bool {
+        if self.active {
+            return false;
+        }
+        self.dir_xy = normalize_horizontal_dir_local(fall_dir_local);
+        self.elapsed_s = 0.0;
+        self.active = true;
+        true
+    }
+
+    /// Advances the death collapse / linger / dissolve clock by `dt_sec` seconds and returns a
+    /// [`DeathCollapseSample`] using default capsule dimensions.
+    pub fn tick(&mut self, dt_sec: f32) -> DeathCollapseSample {
+        if self.active && dt_sec.is_finite() && dt_sec > 0.0 {
+            self.elapsed_s += dt_sec;
+        }
+        self.sample(
+            DEFAULT_CORPSE_CAPSULE_HEIGHT_UU,
+            DEFAULT_CORPSE_GROUND_RADIUS_UU,
+        )
+    }
+
+    /// Evaluates the collapse kinematics and corpse dissolve alpha for a pawn of standing height
+    /// `capsule_height_uu` and resting body radius `ground_radius_uu` without mutating state.
+    pub fn sample(
+        &self,
+        capsule_height_uu: f32,
+        ground_radius_uu: f32,
+    ) -> DeathCollapseSample {
+        let h = if capsule_height_uu.is_finite() && capsule_height_uu > 0.0 {
+            f64::from(capsule_height_uu)
+        } else {
+            f64::from(DEFAULT_CORPSE_CAPSULE_HEIGHT_UU)
+        };
+        let r_raw = if ground_radius_uu.is_finite() && ground_radius_uu >= 0.0 {
+            f64::from(ground_radius_uu)
+        } else {
+            f64::from(DEFAULT_CORPSE_GROUND_RADIUS_UU)
+        };
+        let r = r_raw.min(h * 0.5);
+
+        if !self.active {
+            return DeathCollapseSample {
+                center_height_uu: (h * 0.5) as f32,
+                ..DeathCollapseSample::default()
+            };
+        }
+
+        let u = if self.collapse_duration_s > 0.0 {
+            f64::from(self.elapsed_s) / f64::from(self.collapse_duration_s)
+        } else {
+            1.0
+        };
+        let progress = monotonic_collapse_progress(u);
+        let fall_angle = f64::from(DEATH_COLLAPSE_TARGET_ANGLE_RAD) * progress;
+        let cos_a = cos_f64(fall_angle);
+        let center_drop = (h * 0.5 - r).max(0.0) * (1.0 - cos_a);
+        let center_height = (h * 0.5 - center_drop).max(r);
+        let root_lift = r * (1.0 - cos_a);
+        let fall_quat = tilt_quat_towards_xy(self.dir_xy, fall_angle);
+        let pitch_rad = (fall_angle * self.dir_xy[0]) as f32;
+        let roll_rad = (-fall_angle * self.dir_xy[1]) as f32;
+        let dissolve_alpha = self.dissolve_alpha();
+
+        DeathCollapseSample {
+            active: true,
+            progress: progress as f32,
+            fall_angle_rad: fall_angle as f32,
+            pitch_rad,
+            roll_rad,
+            fall_quat,
+            center_drop_uu: center_drop as f32,
+            center_height_uu: center_height as f32,
+            root_lift_uu: root_lift as f32,
+            dissolve_alpha,
+            clip_time_sec: self.elapsed_s.max(0.0),
+            collapsed: progress >= 1.0 - 1e-6,
+            fully_dissolved: dissolve_alpha <= 0.0,
+        }
+    }
+
+    /// `true` once death collapse has been triggered.
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    /// Current corpse visibility alpha in `0.0..=1.0` (`1.0` while standing, collapsing, or
+    /// lingering; decays linearly to `0.0` across `dissolve_duration_s`).
+    pub fn dissolve_alpha(&self) -> f32 {
+        if !self.active {
+            return 1.0;
+        }
+        let linger_end = self.collapse_duration_s + self.linger_duration_s;
+        if self.elapsed_s <= linger_end {
+            return 1.0;
+        }
+        if self.dissolve_duration_s <= 0.0 {
+            return 0.0;
+        }
+        (1.0 - (self.elapsed_s - linger_end) / self.dissolve_duration_s).clamp(0.0, 1.0)
+    }
+
+    /// `true` once collapse, linger, and dissolve have all completed (`dissolve_alpha == 0.0`).
+    pub fn is_fully_dissolved(&self) -> bool {
+        self.active && self.dissolve_alpha() <= 0.0
+    }
+
+    /// Resets back to standing/alive state (e.g. if an actor is respawned/reused).
+    pub fn reset(&mut self) {
+        self.active = false;
+        self.elapsed_s = 0.0;
+    }
+}
+
+/// Active elemental / Slag visual status aura category for pawn shading & VFX bursts
+/// (**UNVERIFIED** host presentation).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ElementalAuraKind {
+    /// Flickering fiery orange incendiary burn.
+    Burn,
+    /// Crackling electric blue-white electrocution.
+    Shock,
+    /// Bubbling toxic green acid corrosion.
+    Corrosive,
+    /// Saturated glowing purple Slag coating (visual priority when active alongside DoTs).
+    Slag,
+}
+
+impl From<crate::ai::ElementalDotKind> for ElementalAuraKind {
+    fn from(kind: crate::ai::ElementalDotKind) -> Self {
+        match kind {
+            crate::ai::ElementalDotKind::Fire => Self::Burn,
+            crate::ai::ElementalDotKind::Shock => Self::Shock,
+            crate::ai::ElementalDotKind::Corrosive => Self::Corrosive,
+            crate::ai::ElementalDotKind::Slag => Self::Slag,
+        }
+    }
+}
+
+/// Per-frame elemental & Slag visual aura output consumed by `story_actors.rs` / `anim/gpu.rs`
+/// (**UNVERIFIED** host calibration).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ElementalAuraSample {
+    /// Linear RGB emissive tint (`[0.0, 0.0, 0.0]` when no status aura is active; clamped `<= 4.0`).
+    pub emissive_tint_rgb: [f32; 3],
+    /// Scalar emissive aura strength (`0.0` when inactive, `> 0.0` when active).
+    pub emissive_strength: f32,
+    /// `true` on fresh status onset and at periodic cadence ticks when VFX should emit a burst.
+    pub particle_burst_due: bool,
+    /// Primary aura element driving visual tone (`Slag` takes priority when active alongside DoTs).
+    pub dominant_element: Option<ElementalAuraKind>,
+}
+
+impl Default for ElementalAuraSample {
+    fn default() -> Self {
+        Self {
+            emissive_tint_rgb: [0.0, 0.0, 0.0],
+            emissive_strength: 0.0,
+            particle_burst_due: false,
+            dominant_element: None,
+        }
+    }
+}
+
+impl ElementalAuraSample {
+    /// Unpacks the core 3-tuple `(emissive_tint_rgb, emissive_strength, particle_burst_due)` for
+    /// direct consumption by `story_actors.rs` / `anim/gpu.rs`.
+    pub const fn to_tuple(&self) -> ([f32; 3], f32, bool) {
+        (
+            self.emissive_tint_rgb,
+            self.emissive_strength,
+            self.particle_burst_due,
+        )
+    }
+}
+
+/// Tracks active `Burn`, `Shock`, `Corrosive`, and `Slag` visual status timers on a pawn and
+/// evaluates per-frame emissive tint, strength, and particle-burst timing
+/// (**UNVERIFIED** host visual calibration).
+///
+/// AI-assisted (Antigravity / Gemini 4 Neon). When `Slag` is active alongside one or more DoTs,
+/// Slag's saturated purple coating remains unmistakably visible while subtly blending the active
+/// DoT glow.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ElementalAuraState {
+    burn_remaining_s: f32,
+    shock_remaining_s: f32,
+    corrosive_remaining_s: f32,
+    slag_remaining_s: f32,
+    elapsed_s: f64,
+    burst_accum_s: f32,
+    burst_interval_s: f32,
+    pending_onset_burst: bool,
+    particle_burst_due: bool,
+}
+
+impl Default for ElementalAuraState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ElementalAuraState {
+    /// Creates an empty elemental/Slag aura tracker with zero active timers.
+    pub fn new() -> Self {
+        Self {
+            burn_remaining_s: 0.0,
+            shock_remaining_s: 0.0,
+            corrosive_remaining_s: 0.0,
+            slag_remaining_s: 0.0,
+            elapsed_s: 0.0,
+            burst_accum_s: 0.0,
+            burst_interval_s: ELEMENTAL_AURA_BURST_INTERVAL_S,
+            pending_onset_burst: false,
+            particle_burst_due: false,
+        }
+    }
+
+    /// Applies or refreshes `kind` for `duration_s` seconds (never shortening an existing longer
+    /// timer; non-finite or non-positive `duration_s` is ignored). Schedules an immediate onset
+    /// particle burst.
+    pub fn apply(&mut self, kind: ElementalAuraKind, duration_s: f32) {
+        if !duration_s.is_finite() || duration_s <= 0.0 {
+            return;
+        }
+        let slot = match kind {
+            ElementalAuraKind::Burn => &mut self.burn_remaining_s,
+            ElementalAuraKind::Shock => &mut self.shock_remaining_s,
+            ElementalAuraKind::Corrosive => &mut self.corrosive_remaining_s,
+            ElementalAuraKind::Slag => &mut self.slag_remaining_s,
+        };
+        if duration_s > *slot {
+            *slot = duration_s;
+        }
+        self.pending_onset_burst = true;
+        self.particle_burst_due = true;
+    }
+
+    /// Clears a single status aura timer.
+    pub fn clear_kind(&mut self, kind: ElementalAuraKind) {
+        match kind {
+            ElementalAuraKind::Burn => self.burn_remaining_s = 0.0,
+            ElementalAuraKind::Shock => self.shock_remaining_s = 0.0,
+            ElementalAuraKind::Corrosive => self.corrosive_remaining_s = 0.0,
+            ElementalAuraKind::Slag => self.slag_remaining_s = 0.0,
+        }
+        if !self.any_active() {
+            self.pending_onset_burst = false;
+            self.particle_burst_due = false;
+            self.burst_accum_s = 0.0;
+        }
+    }
+
+    /// Clears all elemental and Slag aura timers immediately.
+    pub fn clear(&mut self) {
+        self.burn_remaining_s = 0.0;
+        self.shock_remaining_s = 0.0;
+        self.corrosive_remaining_s = 0.0;
+        self.slag_remaining_s = 0.0;
+        self.pending_onset_burst = false;
+        self.particle_burst_due = false;
+        self.burst_accum_s = 0.0;
+    }
+
+    /// Remaining active duration in seconds for `kind` (`0.0` when inactive).
+    pub fn remaining_s(&self, kind: ElementalAuraKind) -> f32 {
+        match kind {
+            ElementalAuraKind::Burn => self.burn_remaining_s,
+            ElementalAuraKind::Shock => self.shock_remaining_s,
+            ElementalAuraKind::Corrosive => self.corrosive_remaining_s,
+            ElementalAuraKind::Slag => self.slag_remaining_s,
+        }
+    }
+
+    /// `true` when `kind` has remaining duration `> 0.0`.
+    pub fn is_active(&self, kind: ElementalAuraKind) -> bool {
+        self.remaining_s(kind) > 0.0
+    }
+
+    /// `true` when Slag coating is currently active.
+    pub fn is_slagged(&self) -> bool {
+        self.slag_remaining_s > 0.0
+    }
+
+    /// `true` when at least one elemental or Slag aura is active.
+    pub fn any_active(&self) -> bool {
+        self.burn_remaining_s > 0.0
+            || self.shock_remaining_s > 0.0
+            || self.corrosive_remaining_s > 0.0
+            || self.slag_remaining_s > 0.0
+    }
+
+    /// Advances all status timers and procedural flicker/crackle/bubble phase by `dt_sec` seconds
+    /// and returns the current frame's [`ElementalAuraSample`].
+    pub fn tick(&mut self, dt_sec: f32) -> ElementalAuraSample {
+        if dt_sec.is_finite() && dt_sec > 0.0 {
+            self.burn_remaining_s = (self.burn_remaining_s - dt_sec).max(0.0);
+            self.shock_remaining_s = (self.shock_remaining_s - dt_sec).max(0.0);
+            self.corrosive_remaining_s = (self.corrosive_remaining_s - dt_sec).max(0.0);
+            self.slag_remaining_s = (self.slag_remaining_s - dt_sec).max(0.0);
+            self.elapsed_s += f64::from(dt_sec);
+
+            if !self.any_active() {
+                self.pending_onset_burst = false;
+                self.particle_burst_due = false;
+                self.burst_accum_s = 0.0;
+            } else if self.pending_onset_burst {
+                self.pending_onset_burst = false;
+                self.particle_burst_due = true;
+                self.burst_accum_s = 0.0;
+            } else {
+                self.burst_accum_s += dt_sec;
+                if self.burst_interval_s > 0.0 && self.burst_accum_s >= self.burst_interval_s {
+                    self.particle_burst_due = true;
+                    self.burst_accum_s = self.burst_accum_s.rem_euclid(self.burst_interval_s);
+                } else {
+                    self.particle_burst_due = false;
+                }
+            }
+        }
+        self.sample()
+    }
+
+    /// Evaluates the current frame's `(emissive_tint_rgb, emissive_strength, particle_burst_due)`
+    /// without mutating timers (**UNVERIFIED** host visual calibration).
+    pub fn sample(&self) -> ElementalAuraSample {
+        if !self.any_active() {
+            return ElementalAuraSample::default();
+        }
+        let t = self.elapsed_s;
+        let tail = |rem: f32| -> f64 {
+            if rem <= 0.0 || !rem.is_finite() {
+                0.0
+            } else {
+                (f64::from(rem) / f64::from(ELEMENTAL_AURA_FADE_TAIL_S)).clamp(0.0, 1.0)
+            }
+        };
+
+        // Accumulate active DoT elements (Burn, Shock, Corrosive) independently of Slag coating.
+        let mut dot_rgb = [0.0f64; 3];
+        let mut dot_weight_sum = 0.0f64;
+        let mut dot_max_strength = 0.0f64;
+        let mut best_dot: Option<(ElementalAuraKind, f32)> = None;
+
+        if self.burn_remaining_s > 0.0 {
+            let fade = tail(self.burn_remaining_s);
+            let flicker =
+                0.78 + 0.22 * (0.65 * sin_f64(t * 23.0) + 0.35 * sin_f64(t * 41.0));
+            let s = 1.15 * flicker * fade;
+            let rgb = [1.35 * flicker, 0.42 * flicker, 0.06 * flicker];
+            for k in 0..3 {
+                dot_rgb[k] += rgb[k] * s;
+            }
+            dot_weight_sum += s;
+            dot_max_strength = dot_max_strength.max(s);
+            best_dot = Some((ElementalAuraKind::Burn, self.burn_remaining_s));
+        }
+
+        if self.shock_remaining_s > 0.0 {
+            let fade = tail(self.shock_remaining_s);
+            let s1 = sin_f64(t * 53.0);
+            let s2 = cos_f64(t * 97.0);
+            let crackle_spike = s1 * s2 > 0.55;
+            let amp = if crackle_spike {
+                1.35
+            } else {
+                0.74 + 0.26 * s1.abs()
+            };
+            let s = 1.20 * amp * fade;
+            let rgb = if crackle_spike {
+                [0.95, 1.18, 1.68]
+            } else {
+                [0.42 * amp, 0.84 * amp, 1.55 * amp]
+            };
+            for k in 0..3 {
+                dot_rgb[k] += rgb[k] * s;
+            }
+            dot_weight_sum += s;
+            dot_max_strength = dot_max_strength.max(s);
+            if best_dot.is_none_or(|(_, r)| self.shock_remaining_s > r) {
+                best_dot = Some((ElementalAuraKind::Shock, self.shock_remaining_s));
+            }
+        }
+
+        if self.corrosive_remaining_s > 0.0 {
+            let fade = tail(self.corrosive_remaining_s);
+            let bubble = 0.76 + 0.24 * (0.60 * sin_f64(t * 11.5) + 0.40 * cos_f64(t * 19.0));
+            let s = 1.10 * bubble * fade;
+            let rgb = [0.32 * bubble, 1.38 * bubble, 0.14 * bubble];
+            for k in 0..3 {
+                dot_rgb[k] += rgb[k] * s;
+            }
+            dot_weight_sum += s;
+            dot_max_strength = dot_max_strength.max(s);
+            if best_dot.is_none_or(|(_, r)| self.corrosive_remaining_s > r) {
+                best_dot = Some((ElementalAuraKind::Corrosive, self.corrosive_remaining_s));
+            }
+        }
+
+        let dot_norm = if dot_weight_sum > 1e-9 {
+            Some([
+                dot_rgb[0] / dot_weight_sum,
+                dot_rgb[1] / dot_weight_sum,
+                dot_rgb[2] / dot_weight_sum,
+            ])
+        } else {
+            None
+        };
+
+        // Slag coating carries BL2's iconic saturated glowing purple intensity and remains clearly
+        // purple even when paired with Burn/Shock/Corrosive DoTs (**UNVERIFIED**).
+        let (final_rgb, final_strength, dominant) = if self.slag_remaining_s > 0.0 {
+            let fade = tail(self.slag_remaining_s);
+            let shimmer = 0.90 + 0.10 * sin_f64(t * 7.5);
+            let slag_strength = 1.55 * shimmer * fade;
+            let slag_rgb = [0.98 * shimmer, 0.14 * shimmer, 1.72 * shimmer];
+            if let Some(d_rgb) = dot_norm {
+                // Keep Slag purple unmistakably dominant (70%) while letting DoT color show (30%).
+                let blended = [
+                    0.70 * slag_rgb[0] + 0.30 * d_rgb[0],
+                    0.70 * slag_rgb[1] + 0.30 * d_rgb[1],
+                    0.70 * slag_rgb[2] + 0.30 * d_rgb[2],
+                ];
+                let strength = slag_strength.max(dot_max_strength) * 1.12;
+                (blended, strength, Some(ElementalAuraKind::Slag))
+            } else {
+                (slag_rgb, slag_strength, Some(ElementalAuraKind::Slag))
+            }
+        } else if let Some(d_rgb) = dot_norm {
+            (d_rgb, dot_max_strength, best_dot.map(|(k, _)| k))
+        } else {
+            ([0.0; 3], 0.0, None)
+        };
+
+        let clamp_c = |v: f64| -> f32 {
+            if v.is_finite() && v > 0.0 {
+                (v as f32).min(4.0)
+            } else {
+                0.0
+            }
+        };
+        let strength_f32 = if final_strength.is_finite() && final_strength > 0.0 {
+            (final_strength as f32).min(2.5)
+        } else {
+            0.0
+        };
+
+        ElementalAuraSample {
+            emissive_tint_rgb: [
+                clamp_c(final_rgb[0]),
+                clamp_c(final_rgb[1]),
+                clamp_c(final_rgb[2]),
+            ],
+            emissive_strength: strength_f32,
+            particle_burst_due: self.particle_burst_due,
+            dominant_element: dominant,
+        }
+    }
+}
+
+/// Deterministic BL2-style probabilistic elemental status proc roll (**UNVERIFIED** host stand-in
+/// until native `ApplyDamage` status chance / resistance scaling is confirmed in-game).
+///
+/// Strictly honors:
+/// - `proc_chance_0_to_1 <= 0.0` (or non-finite) -> always `false` (never procs),
+/// - `proc_chance_0_to_1 >= 1.0` -> always `true`,
+/// - intermediate `p in (0.0, 1.0)` -> unbiased comparison of `rng_u32 / 2^32 < p` (never forcing
+///   100% status procs on elemental hits).
+pub fn roll_elemental_proc(proc_chance_0_to_1: f32, rng_u32: u32) -> bool {
+    if !proc_chance_0_to_1.is_finite() || proc_chance_0_to_1 <= 0.0 {
+        return false;
+    }
+    if proc_chance_0_to_1 >= 1.0 {
+        return true;
+    }
+    let u = f64::from(rng_u32) / 4_294_967_296.0;
+    u < f64::from(proc_chance_0_to_1)
+}
+
+/// Combined pawn combat-reaction & elemental/Slag visual aura state (**UNVERIFIED** host stand-in).
+///
+/// Embedded inside [`Pawn`] and directly reusable per enemy entity inside `story_actors.rs` /
+/// `play/combat.rs`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PawnReactionState {
+    pub stagger: HitStaggerState,
+    pub death: DeathCollapseState,
+    pub aura: ElementalAuraState,
+}
+
+impl PawnReactionState {
+    /// Creates an idle reaction controller with zero active stagger, collapse, or elemental aura.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Triggers a hit-stagger impulse when the pawn is still alive and not throttled by cooldown.
+    pub fn trigger_hit_stagger(
+        &mut self,
+        hit_dir_local: [f32; 3],
+        strength: f32,
+        is_crit: bool,
+    ) -> bool {
+        if self.death.is_active() {
+            return false;
+        }
+        self.stagger
+            .trigger_hit_stagger(hit_dir_local, strength, is_crit)
+    }
+
+    /// Triggers a death collapse (clearing any in-flight hit stagger so collapse transitions cleanly).
+    pub fn trigger_death_collapse(&mut self, fall_dir_local: [f32; 3]) -> bool {
+        if self.death.trigger_death_collapse(fall_dir_local) {
+            self.stagger.reset();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Applies or refreshes an elemental / Slag visual status aura timer.
+    pub fn apply_elemental_aura(&mut self, kind: ElementalAuraKind, duration_s: f32) {
+        self.aura.apply(kind, duration_s);
+    }
+
+    /// Advances stagger, death collapse, and elemental aura timers by `dt_sec` seconds.
+    pub fn tick(&mut self, dt_sec: f32) {
+        let _ = self.stagger.tick(dt_sec);
+        let _ = self.death.tick(dt_sec);
+        let _ = self.aura.tick(dt_sec);
+    }
+
+    /// Evaluates the current hit-stagger sample.
+    pub fn sample_stagger(&self) -> HitStaggerSample {
+        self.stagger.sample()
+    }
+
+    /// Evaluates the current death-collapse sample for the given capsule dimensions.
+    pub fn sample_death(
+        &self,
+        capsule_height_uu: f32,
+        ground_radius_uu: f32,
+    ) -> DeathCollapseSample {
+        self.death.sample(capsule_height_uu, ground_radius_uu)
+    }
+
+    /// Evaluates the current elemental / Slag aura visual sample.
+    pub fn sample_aura(&self) -> ElementalAuraSample {
+        self.aura.sample()
+    }
+
+    /// `true` once death collapse has begun.
+    pub fn is_dead(&self) -> bool {
+        self.death.is_active()
+    }
+}
+
+/// Computes each bone's parent mesh-space rotation quaternion from `locals` in topological bone
+/// order (`skeleton.parents[i] < i`).
+fn parent_model_rotations(skeleton: &Skeleton, locals: &[Local]) -> Vec<Quat> {
+    let mut model_rot: Vec<Quat> = Vec::with_capacity(locals.len());
+    let mut parent_rot: Vec<Quat> = Vec::with_capacity(locals.len());
+    for (idx, local) in locals.iter().enumerate() {
+        let p_q = match skeleton.parents.get(idx).copied().flatten() {
+            Some(p) => model_rot.get(p).copied().unwrap_or([0.0, 0.0, 0.0, 1.0]),
+            None => [0.0, 0.0, 0.0, 1.0],
+        };
+        let l_q = normalize(local.rotation).unwrap_or([0.0, 0.0, 0.0, 1.0]);
+        let m_q = normalize(mul(p_q, l_q)).unwrap_or(p_q);
+        parent_rot.push(p_q);
+        model_rot.push(m_q);
+    }
+    parent_rot
+}
+
+/// Layers a procedural upper-torso/head damped-spring hit stagger onto `pose` in mesh space so
+/// pawns without a cooked `HitReact` sequence visibly pitch/tilt away from incoming fire
+/// (**UNVERIFIED** host procedural pose layer).
+pub fn apply_hit_stagger_to_pose(
+    skeleton: &Skeleton,
+    pose: &Pose,
+    sample: &HitStaggerSample,
+) -> Result<Pose, super::pose::AnimError> {
+    if !sample.active
+        || !(sample.angle_rad.is_finite() && sample.angle_rad.abs() > 1e-6)
+        || pose.locals.is_empty()
+    {
+        return Ok(pose.clone());
+    }
+
+    let mut torso_idx: Option<usize> = None;
+    let mut head_idx: Option<usize> = None;
+    for (idx, name) in skeleton.names.iter().enumerate() {
+        let low = name.to_ascii_lowercase();
+        if torso_idx.is_none()
+            && (low.contains("spine")
+                || low.contains("torso")
+                || low.contains("chest")
+                || low.contains("upperbody"))
+        {
+            torso_idx = Some(idx);
+        } else if head_idx.is_none() && (low.contains("head") || low.contains("neck")) {
+            head_idx = Some(idx);
+        }
+    }
+
+    let targets: [(Option<usize>, f64); 2] = match (torso_idx, head_idx) {
+        (Some(t), Some(h)) => [(Some(t), 0.55), (Some(h), 0.45)],
+        (Some(t), None) => [(Some(t), 1.0), (None, 0.0)],
+        (None, Some(h)) => [(Some(h), 1.0), (None, 0.0)],
+        (None, None) => {
+            let fallback = if pose.locals.len() >= 2 { 1 } else { 0 };
+            [(Some(fallback), 1.0), (None, 0.0)]
+        }
+    };
+
+    let mut locals = pose.locals.clone();
+    let parent_rots = parent_model_rotations(skeleton, &locals);
+    let dir_xy = [f64::from(sample.dir_xy[0]), f64::from(sample.dir_xy[1])];
+    let angle = f64::from(sample.angle_rad);
+    let recoil_mesh = [
+        f64::from(sample.recoil_offset_local[0]),
+        f64::from(sample.recoil_offset_local[1]),
+        f64::from(sample.recoil_offset_local[2]),
+    ];
+
+    let mut applied_recoil = false;
+    for (bone_opt, frac) in targets {
+        let Some(bone_idx) = bone_opt else { continue };
+        let Some(local) = locals.get_mut(bone_idx) else {
+            continue;
+        };
+        let p_q = parent_rots
+            .get(bone_idx)
+            .copied()
+            .unwrap_or([0.0, 0.0, 0.0, 1.0]);
+        let inv_p = conjugate(p_q);
+        let q_step_mesh = tilt_quat_towards_xy(dir_xy, angle * frac);
+        let q_step_parent = mul(inv_p, mul(q_step_mesh, p_q));
+        if let Some(next_rot) = normalize(mul(q_step_parent, local.rotation)) {
+            local.rotation = next_rot;
+        }
+        if !applied_recoil && recoil_mesh.iter().all(|c| c.is_finite()) {
+            let recoil_parent = rotate(inv_p, recoil_mesh);
+            for k in 0..3 {
+                local.translation[k] += recoil_parent[k];
+            }
+            applied_recoil = true;
+        }
+    }
+
+    skeleton.pose_from_locals(locals)
+}
+
+/// Applies a procedural fall-to-ground death collapse transform onto `pose` (`0 -> ~85 deg` tip
+/// around the pawn's root with ground-radius clearance and zero floor sinking below `z = 0`;
+/// **UNVERIFIED** host procedural pose layer).
+pub fn apply_death_collapse_to_pose(
+    skeleton: &Skeleton,
+    pose: &Pose,
+    sample: &DeathCollapseSample,
+) -> Result<Pose, super::pose::AnimError> {
+    if !sample.active
+        || !(sample.fall_angle_rad.is_finite() && sample.fall_angle_rad.abs() > 1e-6)
+        || pose.locals.is_empty()
+    {
+        return Ok(pose.clone());
+    }
+
+    let mut locals = pose.locals.clone();
+    let root_rot = normalize(mul(sample.fall_quat, locals[0].rotation)).unwrap_or(locals[0].rotation);
+    let root_trans_rot = rotate(sample.fall_quat, locals[0].translation);
+    locals[0].rotation = root_rot;
+    locals[0].translation = [
+        root_trans_rot[0],
+        root_trans_rot[1],
+        root_trans_rot[2] + f64::from(sample.root_lift_uu),
+    ];
+
+    let collapsed = skeleton.pose_from_locals(locals.clone())?;
+    // Zero-floor-sinking guard: if any skeleton bone dipped below `z = 0`, lift the root cleanly
+    // so every bone stays at or above the floor plane.
+    let min_z = collapsed
+        .model
+        .iter()
+        .map(|m| m.translation[2])
+        .fold(f64::INFINITY, f64::min);
+    if min_z.is_finite() && min_z < 0.0 {
+        locals[0].translation[2] += -min_z;
+        return skeleton.pose_from_locals(locals);
+    }
+    Ok(collapsed)
+}
+
+/// Applies an active elemental/Slag emissive tint onto a pawn's per-draw [`Lighting`] without
+/// altering scene lighting when the tint is zero (**UNVERIFIED** host presentation).
+fn apply_aura_tint_to_lighting(lighting: &Lighting, tint: [f32; 3]) -> Lighting {
+    let mut out = *lighting;
+    let sanitize = |c: f32| if c.is_finite() && c > 0.0 { c.min(4.0) } else { 0.0 };
+    let t = [sanitize(tint[0]), sanitize(tint[1]), sanitize(tint[2])];
+    if t[0] > 0.0 || t[1] > 0.0 || t[2] > 0.0 {
+        for k in 0..3 {
+            out.sky_upper[k] = (out.sky_upper[k] + t[k]).min(4.0);
+            out.sky_lower[k] = (out.sky_lower[k] + t[k] * 0.85).min(4.0);
+        }
+    }
+    out
+}
 
 fn sanitize_clip_time_s(t: f32) -> f32 {
     if t.is_finite() && t > 0.0 { t } else { 0.0 }
@@ -876,6 +2068,12 @@ pub struct Pawn {
     crossfade_elapsed_s: f32,
     crossfade_duration_s: f32,
     resolved_clip_name: Option<String>,
+    reaction: PawnReactionState,
+    stagger_restore_clip: Option<Option<EnemyAnimClipKind>>,
+    stagger_driving_clip: bool,
+    death_base_pose: Option<Pose>,
+    capsule_height_uu: f32,
+    ground_radius_uu: f32,
 }
 
 /// The driver's inputs for a pawn (module notes).
@@ -1055,6 +2253,12 @@ impl Pawn {
             crossfade_elapsed_s: 0.0,
             crossfade_duration_s: DEFAULT_ENEMY_CLIP_CROSSFADE_S,
             resolved_clip_name: None,
+            reaction: PawnReactionState::new(),
+            stagger_restore_clip: None,
+            stagger_driving_clip: false,
+            death_base_pose: None,
+            capsule_height_uu: DEFAULT_CORPSE_CAPSULE_HEIGHT_UU,
+            ground_radius_uu: DEFAULT_CORPSE_GROUND_RADIUS_UU,
         };
         // Evaluate once at load, so a broken set-up fails here and not on the first frame.
         pawn.advance_steps(0, 0.0)?;
@@ -1106,6 +2310,118 @@ impl Pawn {
     /// The resolved `AnimSequence` clip name matched for the active [`EnemyAnimClipKind`], if any.
     pub fn resolved_clip_name(&self) -> Option<&str> {
         self.resolved_clip_name.as_deref()
+    }
+
+    /// Returns `true` when this pawn has a direct cooked `AnimSequence` match for `kind` inside
+    /// [`Pawn::clips`] without falling back to [`EnemyAnimClipKind::Idle`] (**UNVERIFIED**).
+    pub fn has_direct_enemy_clip(&self, kind: EnemyAnimClipKind) -> bool {
+        let refs: Vec<&str> = self.available_clips.iter().map(String::as_str).collect();
+        let Some(idx) = select_enemy_clip_direct_name(kind, &refs) else {
+            return false;
+        };
+        self.available_clips
+            .get(idx)
+            .is_some_and(|name| self.clips.find(name).is_some())
+    }
+
+    /// Borrows this pawn's combined hit-stagger, death-collapse, and elemental/Slag aura state.
+    pub fn reaction(&self) -> &PawnReactionState {
+        &self.reaction
+    }
+
+    /// Mutably borrows this pawn's combined hit-stagger, death-collapse, and elemental/Slag aura state.
+    pub fn reaction_mut(&mut self) -> &mut PawnReactionState {
+        &mut self.reaction
+    }
+
+    /// Overrides standing capsule height and resting body radius (uu) used when evaluating
+    /// procedural death collapse (**UNVERIFIED** host calibration).
+    pub fn set_corpse_dimensions(&mut self, capsule_height_uu: f32, ground_radius_uu: f32) {
+        if capsule_height_uu.is_finite() && capsule_height_uu > 0.0 {
+            self.capsule_height_uu = capsule_height_uu;
+        }
+        if ground_radius_uu.is_finite() && ground_radius_uu >= 0.0 {
+            self.ground_radius_uu = ground_radius_uu;
+        }
+    }
+
+    /// Triggers a short `~0.24 s` hit-stagger / flinch reaction with `~0.35 s` spam cooldown
+    /// throttling (**UNVERIFIED** host calibration).
+    ///
+    /// When this pawn owns a direct cooked [`EnemyAnimClipKind::HitStagger`] clip, plays that clip
+    /// and restores the previous clip once the impulse completes; otherwise applies a procedural
+    /// damped-spring upper-torso/head tilt away from `hit_dir_local` on top of the evaluated pose.
+    pub fn trigger_hit_stagger(
+        &mut self,
+        hit_dir_local: [f32; 3],
+        strength: f32,
+        is_crit: bool,
+    ) -> bool {
+        if self.pose_state.is_dead() || self.reaction.is_dead() {
+            return false;
+        }
+        if !self
+            .reaction
+            .trigger_hit_stagger(hit_dir_local, strength, is_crit)
+        {
+            return false;
+        }
+        if self.has_direct_enemy_clip(EnemyAnimClipKind::HitStagger) {
+            if !self.stagger_driving_clip {
+                self.stagger_restore_clip = Some(self.enemy_clip);
+            }
+            self.stagger_driving_clip = true;
+            self.set_enemy_clip(Some(EnemyAnimClipKind::HitStagger), 0.0);
+        } else {
+            self.stagger_driving_clip = false;
+            self.stagger_restore_clip = None;
+        }
+        true
+    }
+
+    /// Triggers a death collapse falling along `fall_dir_local` (**UNVERIFIED** host calibration).
+    ///
+    /// Transitions into the pawn's cooked [`EnemyAnimClipKind::Death`] clip (clamped at its final
+    /// frame) when available, or captures the current standing pose and drives a smooth `~0.55 s`
+    /// procedural collapse (`0 -> ~85 deg`, ground-radius clearance, zero floor sinking) followed
+    /// by corpse linger and `1.0 -> 0.0` dissolve alpha.
+    pub fn trigger_death_collapse(&mut self, fall_dir_local: [f32; 3]) -> bool {
+        if !self.reaction.trigger_death_collapse(fall_dir_local) {
+            return false;
+        }
+        self.stagger_driving_clip = false;
+        self.stagger_restore_clip = None;
+        if self.has_direct_enemy_clip(EnemyAnimClipKind::Death) {
+            self.death_base_pose = None;
+            self.pose_state = PawnPoseState::from_enemy_clip(Some(EnemyAnimClipKind::Death), 0.0);
+            self.set_enemy_clip(Some(EnemyAnimClipKind::Death), 0.0);
+            self.visible = true;
+        } else {
+            let base = self
+                .last_pose
+                .clone()
+                .unwrap_or_else(|| self.skeleton.bind_pose());
+            self.death_base_pose = Some(base);
+            self.set_enemy_clip(None, 0.0);
+            self.pose_state = PawnPoseState::Dead;
+            self.visible = true;
+        }
+        true
+    }
+
+    /// Applies or refreshes an elemental or Slag visual status aura on this pawn.
+    pub fn apply_elemental_aura(&mut self, kind: ElementalAuraKind, duration_s: f32) {
+        self.reaction.apply_elemental_aura(kind, duration_s);
+    }
+
+    /// Evaluates this pawn's current elemental / Slag visual aura sample.
+    pub fn elemental_aura_sample(&self) -> ElementalAuraSample {
+        self.reaction.sample_aura()
+    }
+
+    /// Current corpse visibility / dissolve alpha in `0.0..=1.0`.
+    pub fn corpse_dissolve_alpha(&self) -> f32 {
+        self.reaction.death.dissolve_alpha()
     }
 
     /// Sets or clears the active enemy combat clip and playback time, starting a smooth pose crossfade
@@ -1167,6 +2483,10 @@ impl Pawn {
 
     /// Updates this pawn's pose state and derives its visibility from `dead_visibility`.
     pub fn set_pose_state(&mut self, state: PawnPoseState, dead_visibility: DeadVisibility) {
+        if !state.is_dead() && self.reaction.is_dead() {
+            self.reaction.death.reset();
+            self.death_base_pose = None;
+        }
         self.pose_state = state;
         self.sync_enemy_clip_from_pose_state(state);
         self.visible = match state {
@@ -1183,13 +2503,30 @@ impl Pawn {
     /// Ticks the tree (or active enemy combat `AnimSequence` clip with smooth crossfading) `steps` times by
     /// `step` seconds and returns the pose.
     /// When [`Pawn::pose_state`] is [`PawnPoseState::Dead`] with no active enemy clip, playback freezes on the
-    /// last evaluated pose (or the bind pose if never evaluated) without advancing the AnimTree driver.
+    /// last evaluated pose (or evaluates procedural death collapse when [`Pawn::trigger_death_collapse`] is
+    /// active) without advancing the AnimTree driver.
     pub fn advance_steps(&mut self, steps: u32, step: f64) -> Result<Pose, String> {
         if !step.is_finite() || step < 0.0 {
             return Err(EvalError::BadStep.to_string());
         }
+        let dt_total = (f64::from(steps) * step) as f32;
+        if dt_total.is_finite()
+            && dt_total > 0.0
+            && (self.reaction.stagger.is_active()
+                || self.reaction.stagger.cooldown_remaining_s() > 0.0
+                || self.reaction.death.is_active()
+                || self.reaction.aura.any_active())
+        {
+            self.reaction.tick(dt_total);
+        }
+        if self.stagger_driving_clip && !self.reaction.stagger.is_active() {
+            self.stagger_driving_clip = false;
+            if let Some(prev) = self.stagger_restore_clip.take() {
+                self.set_enemy_clip(prev, 0.0);
+            }
+        }
         if let Some(kind) = self.enemy_clip {
-            let dt = (f64::from(steps) * step) as f32;
+            let dt = dt_total;
             if dt.is_finite() && dt > 0.0 {
                 self.clip_time_s = sanitize_clip_time_s(self.clip_time_s + dt);
                 if self.crossfade_from_pose.is_some() {
@@ -1201,7 +2538,7 @@ impl Pawn {
                 }
             }
             let target_pose = self.sample_enemy_clip_pose(kind)?;
-            let final_pose = if let Some(prev) = &self.crossfade_from_pose {
+            let blended_pose = if let Some(prev) = &self.crossfade_from_pose {
                 let w = self.crossfade_weight();
                 if w < 1.0 && prev.locals.len() == target_pose.locals.len() {
                     blend_poses(&self.skeleton, prev, &target_pose, f64::from(w))
@@ -1212,10 +2549,31 @@ impl Pawn {
             } else {
                 target_pose
             };
+            let final_pose = if !self.stagger_driving_clip && self.reaction.stagger.is_active() {
+                let st = self.reaction.sample_stagger();
+                apply_hit_stagger_to_pose(&self.skeleton, &blended_pose, &st)
+                    .map_err(|e| e.to_string())?
+            } else {
+                blended_pose
+            };
             self.last_pose = Some(final_pose.clone());
             return Ok(final_pose);
         }
         if self.pose_state == PawnPoseState::Dead {
+            if self.reaction.death.is_active() {
+                let base = self
+                    .death_base_pose
+                    .clone()
+                    .or_else(|| self.last_pose.clone())
+                    .unwrap_or_else(|| self.skeleton.bind_pose());
+                let sample = self
+                    .reaction
+                    .sample_death(self.capsule_height_uu, self.ground_radius_uu);
+                let collapsed = apply_death_collapse_to_pose(&self.skeleton, &base, &sample)
+                    .map_err(|e| e.to_string())?;
+                self.last_pose = Some(collapsed.clone());
+                return Ok(collapsed);
+            }
             let frozen = self
                 .last_pose
                 .clone()
@@ -1251,10 +2609,17 @@ impl Pawn {
         // Notifies are reported, not applied (H7); a long session must not keep them.
         d.log.notifies.clear();
         self.state = Some(d.into_state());
-        let pose = self
+        let base_pose = self
             .skeleton
             .pose_from_locals(locals)
             .map_err(|e| e.to_string())?;
+        let pose = if !self.stagger_driving_clip && self.reaction.stagger.is_active() {
+            let st = self.reaction.sample_stagger();
+            apply_hit_stagger_to_pose(&self.skeleton, &base_pose, &st)
+                .map_err(|e| e.to_string())?
+        } else {
+            base_pose
+        };
         self.last_pose = Some(pose.clone());
         Ok(pose)
     }
@@ -1699,7 +3064,13 @@ impl PawnLayer {
             pawn.palette_into(&pose, &mut self.palette);
             let gpu = gpu.as_ref().ok_or("the pawns are not attached")?;
             gpu.skin(queue, encoder, &self.palette, &placement.to_engine())?;
-            gpu.set_view(queue, view_proj, lighting);
+            let aura = pawn.elemental_aura_sample();
+            if aura.emissive_strength > 0.0 {
+                let tinted = apply_aura_tint_to_lighting(lighting, aura.emissive_tint_rgb);
+                gpu.set_view(queue, view_proj, &tinted);
+            } else {
+                gpu.set_view(queue, view_proj, lighting);
+            }
         }
         Ok(())
     }
