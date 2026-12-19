@@ -30,13 +30,14 @@
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
+use std::f64::consts::{PI, TAU};
 use std::fmt;
 use std::rc::Rc;
 
 use ow_ai::awareness::Vec3;
 use ow_ai::awareness::actions::Locomotion;
 use ow_assets::navmesh::{NONE, NavMesh};
-use ow_core::num::sqrt_f64;
+use ow_core::num::{atan2_f64, cos_f64, sin_f64, sqrt_f64};
 use ow_core::{DetMap, NotYet};
 use ow_object::ids::ObjRef;
 use ow_vm::api::Vm;
@@ -821,5 +822,902 @@ fn host_only(vm: &Vm) -> Result<(), VmError> {
     Ok(())
 }
 
+// =================================================================================================
+// Wave 3 (W3-NAV-STATS-VEHICLES): Sanctuary Citizen Patrol Loops & Enemy Pathing Smoothing
+// AI-assisted (Antigravity / Gemini 4 Neon).
+//
+// Status: UNVERIFIED in the running game (AGENTS.md rules 4 & 7).
+// All stroll speeds, yaw turn rates, dwell clamps, stair/terrain Z-step bounds, and local
+// separation margins below are clean-room host stand-ins awaiting live bl-sdk calibration.
+// =================================================================================================
+
+/// Maximum delta time (seconds) accepted by patrol and path-smoothing helpers so frame hitches
+/// never teleport pawns or blow up steering math (`UNVERIFIED`).
+pub const MAX_PATROL_DT_SEC: f64 = 0.25;
+
+/// Default planar arrival radius (uu) around a patrol waypoint (`UNVERIFIED`).
+pub const DEFAULT_PATROL_ARRIVAL_RADIUS_UU: f64 = 48.0;
+
+/// Default citizen stroll speed in uu/s for Sanctuary patrol loops (`UNVERIFIED`).
+pub const DEFAULT_PATROL_WALK_SPEED_UU: f64 = 165.0;
+
+/// Default maximum smooth yaw turn rate in rad/s, preventing instant 180-degree snaps (`UNVERIFIED`).
+pub const DEFAULT_PATROL_TURN_RATE_RAD_PER_SEC: f64 = 3.6;
+
+/// Default bounded step-down distance (uu) for stairs and sloped snow ridges (`UNVERIFIED`).
+pub const DEFAULT_MAX_STEP_DOWN_UU: f64 = 45.0;
+
+/// Default maximum vertical Z smoothing speed in uu/s (`UNVERIFIED`).
+pub const DEFAULT_MAX_Z_SPEED_UU: f64 = 180.0;
+
+/// Upper bound (seconds) on per-node idle dwell duration (`UNVERIFIED`).
+pub const MAX_PATROL_DWELL_SEC: f64 = 300.0;
+
+/// Golden angle (radians) used as a deterministic zero-distance separation tie-breaker (`UNVERIFIED`).
+const SEPARATION_TIE_BREAK_ANGLE_RAD: f64 = 2.399_963_229_728_653;
+
+fn sanitize_patrol_dt(dt_sec: f64) -> f64 {
+    if !dt_sec.is_finite() || dt_sec <= 0.0 {
+        0.0
+    } else {
+        dt_sec.min(MAX_PATROL_DT_SEC)
+    }
+}
+
+fn sanitize_v3(p: V3, fallback: V3) -> V3 {
+    [
+        if p[0].is_finite() { p[0] } else { fallback[0] },
+        if p[1].is_finite() { p[1] } else { fallback[1] },
+        if p[2].is_finite() { p[2] } else { fallback[2] },
+    ]
+}
+
+fn sanitize_non_neg(v: f64, fallback: f64, max: f64) -> f64 {
+    if v.is_finite() && v >= 0.0 {
+        v.min(max)
+    } else {
+        fallback
+    }
+}
+
+fn sanitize_pos(v: f64, fallback: f64, max: f64) -> f64 {
+    if v.is_finite() && v > 0.0 {
+        v.min(max)
+    } else {
+        fallback
+    }
+}
+
+/// Wraps a finite yaw angle in radians into `(-PI, PI]`; non-finite inputs map to `0.0` (`UNVERIFIED`).
+pub fn wrap_yaw_rad(rad: f64) -> f64 {
+    if !rad.is_finite() {
+        return 0.0;
+    }
+    let shifted = (rad + PI).rem_euclid(TAU) - PI;
+    if shifted <= -PI {
+        PI
+    } else {
+        shifted
+    }
+}
+
+/// Returns the shortest signed yaw delta in `(-PI, PI]` from `from_yaw` to `to_yaw`.
+/// Non-finite inputs return `0.0` (`UNVERIFIED`).
+pub fn shortest_yaw_delta_rad(from_yaw: f64, to_yaw: f64) -> f64 {
+    if !from_yaw.is_finite() || !to_yaw.is_finite() {
+        return 0.0;
+    }
+    wrap_yaw_rad(wrap_yaw_rad(to_yaw) - wrap_yaw_rad(from_yaw))
+}
+
+/// Smoothly rotates `current_yaw` toward `target_yaw` at most `max_turn_rate_rad_per_sec * dt_sec`
+/// radians, avoiding instant 180-degree snaps (`UNVERIFIED` host stand-in).
+pub fn smooth_steer_yaw(
+    current_yaw: f64,
+    target_yaw: f64,
+    max_turn_rate_rad_per_sec: f64,
+    dt_sec: f64,
+) -> f64 {
+    let cur = wrap_yaw_rad(current_yaw);
+    if !target_yaw.is_finite() {
+        return cur;
+    }
+    let dt = sanitize_patrol_dt(dt_sec);
+    if dt <= 0.0 || !max_turn_rate_rad_per_sec.is_finite() || max_turn_rate_rad_per_sec <= 0.0 {
+        return cur;
+    }
+    let max_step = (max_turn_rate_rad_per_sec * dt).min(PI * 0.95);
+    let delta = shortest_yaw_delta_rad(cur, target_yaw);
+    let clamped = delta.clamp(-max_step, max_step);
+    wrap_yaw_rad(cur + clamped)
+}
+
+/// Clamps a vertical terrain/stair Z transition from `current_z` toward `target_z` within bounded
+/// step-up, step-down, and vertical rate limits (`UNVERIFIED` host stand-in).
+///
+/// Prevents pawns climbing Sanctuary stairs or Southern Shelf snow ridges from teleporting
+/// vertically when floor probes jitter or encounter steep ledges.
+pub fn clamp_terrain_z_step(
+    current_z: f64,
+    target_z: f64,
+    max_step_up_uu: f64,
+    max_step_down_uu: f64,
+    max_z_speed_uu: f64,
+    dt_sec: f64,
+) -> f64 {
+    let cur = if current_z.is_finite() {
+        current_z
+    } else if target_z.is_finite() {
+        target_z
+    } else {
+        0.0
+    };
+    if !target_z.is_finite() {
+        return cur;
+    }
+    let dt = sanitize_patrol_dt(dt_sec);
+    if dt <= 0.0 {
+        return cur;
+    }
+    let up_cap = sanitize_non_neg(max_step_up_uu, STEP_UP, 512.0);
+    let down_cap = sanitize_non_neg(max_step_down_uu, DEFAULT_MAX_STEP_DOWN_UU, 512.0);
+    let speed_cap = sanitize_non_neg(max_z_speed_uu, DEFAULT_MAX_Z_SPEED_UU, 2000.0);
+
+    let desired_delta = (target_z - cur).clamp(-down_cap, up_cap);
+    let rate_limit = speed_cap * dt;
+    cur + desired_delta.clamp(-rate_limit, rate_limit)
+}
+
+/// Neighbor pawn descriptor for planar local separation (`UNVERIFIED`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SeparationAgent {
+    pub position: V3,
+    pub radius_uu: f64,
+}
+
+impl SeparationAgent {
+    pub fn new(position: V3, radius_uu: f64) -> Self {
+        Self {
+            position: sanitize_v3(position, [0.0; 3]),
+            radius_uu: sanitize_pos(radius_uu, 24.0, 500.0),
+        }
+    }
+}
+
+/// Tuning parameters for planar local crowd separation (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SeparationConfig {
+    /// Extra planar buffer (uu) added beyond `self_radius + neighbor_radius`.
+    pub personal_space_margin_uu: f64,
+    /// Ignore neighbors separated vertically by more than this height (uu), e.g. different floors.
+    pub max_vertical_delta_uu: f64,
+    /// Repulsion velocity scale (uu/s) at full overlap.
+    pub strength_uu_per_sec: f64,
+    /// Hard cap (uu/s) on the total separation velocity impulse.
+    pub max_impulse_uu_per_sec: f64,
+}
+
+impl Default for SeparationConfig {
+    fn default() -> Self {
+        Self {
+            personal_space_margin_uu: 18.0,
+            max_vertical_delta_uu: 110.0,
+            strength_uu_per_sec: 260.0,
+            max_impulse_uu_per_sec: 320.0,
+        }
+    }
+}
+
+/// Computes a bounded planar `(vx, vy)` local separation impulse (uu/s) pushing a pawn away from
+/// overlapping nearby pawns (Bullymong packs, Marauders, or Sanctuary citizens) so they do not
+/// stack on top of each other (`UNVERIFIED` host stand-in).
+///
+/// Non-finite inputs are ignored safely; exact zero-distance overlaps use a deterministic angular
+/// tie-breaker rather than dividing by zero.
+pub fn compute_local_separation_xy(
+    self_pos: V3,
+    self_radius_uu: f64,
+    neighbors: &[SeparationAgent],
+    cfg: &SeparationConfig,
+) -> [f64; 2] {
+    if !self_pos.iter().all(|v| v.is_finite()) {
+        return [0.0, 0.0];
+    }
+    let self_r = sanitize_pos(self_radius_uu, 24.0, 500.0);
+    let margin = sanitize_non_neg(cfg.personal_space_margin_uu, 18.0, 500.0);
+    let max_dz = sanitize_pos(cfg.max_vertical_delta_uu, 110.0, 2000.0);
+    let strength = sanitize_non_neg(cfg.strength_uu_per_sec, 260.0, 4000.0);
+    let max_impulse = sanitize_non_neg(cfg.max_impulse_uu_per_sec, 320.0, 4000.0);
+    if strength <= 0.0 || max_impulse <= 0.0 {
+        return [0.0, 0.0];
+    }
+
+    let mut acc_x = 0.0;
+    let mut acc_y = 0.0;
+
+    for (idx, neighbor) in neighbors.iter().enumerate() {
+        if !neighbor.position.iter().all(|v| v.is_finite()) {
+            continue;
+        }
+        let dz = (self_pos[2] - neighbor.position[2]).abs();
+        if dz > max_dz {
+            continue;
+        }
+        let nb_r = sanitize_pos(neighbor.radius_uu, 24.0, 500.0);
+        let min_sep = self_r + nb_r + margin;
+        if min_sep <= 0.0 {
+            continue;
+        }
+        let dx = self_pos[0] - neighbor.position[0];
+        let dy = self_pos[1] - neighbor.position[1];
+        let dist_sq = dx * dx + dy * dy;
+        if !dist_sq.is_finite() || dist_sq >= min_sep * min_sep {
+            continue;
+        }
+        if dist_sq <= 1e-10 {
+            // Deterministic unit separation vector when two pawns share exact coordinates.
+            let angle = (idx as f64 + 1.0) * SEPARATION_TIE_BREAK_ANGLE_RAD;
+            acc_x += cos_f64(angle) * strength;
+            acc_y += sin_f64(angle) * strength;
+        } else {
+            let d = sqrt_f64(dist_sq);
+            let weight = (1.0 - d / min_sep).clamp(0.0, 1.0);
+            acc_x += (dx / d) * weight * strength;
+            acc_y += (dy / d) * weight * strength;
+        }
+    }
+
+    let mag_sq = acc_x * acc_x + acc_y * acc_y;
+    if !mag_sq.is_finite() || mag_sq <= 1e-12 {
+        return [0.0, 0.0];
+    }
+    let mag = sqrt_f64(mag_sq);
+    if mag > max_impulse {
+        let scale = max_impulse / mag;
+        [acc_x * scale, acc_y * scale]
+    } else {
+        [acc_x, acc_y]
+    }
+}
+
+/// One node in a citizen or guard patrol route (e.g. Sanctuary `WillowAIMoveNode` loop; `UNVERIFIED`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PatrolNode {
+    pub position: V3,
+    /// Idle pause duration at this node in seconds (`0.0` = pass straight through).
+    pub dwell_sec: f64,
+    /// Planar arrival tolerance in uu.
+    pub arrival_radius_uu: f64,
+}
+
+impl PatrolNode {
+    /// Creates a patrol node with sanitized coordinates and dwell time.
+    pub fn new(position: V3, dwell_sec: f64) -> Self {
+        Self {
+            position: sanitize_v3(position, [0.0; 3]),
+            dwell_sec: sanitize_non_neg(dwell_sec, 0.0, MAX_PATROL_DWELL_SEC),
+            arrival_radius_uu: DEFAULT_PATROL_ARRIVAL_RADIUS_UU,
+        }
+    }
+
+    /// Overrides the planar arrival radius (clamped to positive finite bounds).
+    pub fn with_arrival_radius(mut self, radius_uu: f64) -> Self {
+        self.arrival_radius_uu = sanitize_pos(radius_uu, DEFAULT_PATROL_ARRIVAL_RADIUS_UU, 512.0);
+        self
+    }
+}
+
+/// Configuration for [`PatrolLoopState::step`] (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PatrolLoopConfig {
+    /// Nominal horizontal walk speed in uu/s.
+    pub walk_speed_uu: f64,
+    /// Maximum yaw angular velocity in rad/s.
+    pub max_turn_rate_rad_per_sec: f64,
+    /// Maximum bounded stair/terrain step-up in uu.
+    pub max_step_up_uu: f64,
+    /// Maximum bounded stair/terrain step-down in uu.
+    pub max_step_down_uu: f64,
+    /// Maximum vertical Z smoothing speed in uu/s.
+    pub max_z_speed_uu: f64,
+    /// When `true`, wraps from the final node back to node `0` indefinitely.
+    pub closed_loop: bool,
+    /// Minimum forward speed multiplier (`0.0..=1.0`) while turning sharply toward the next node.
+    pub min_speed_turn_scale: f64,
+}
+
+impl Default for PatrolLoopConfig {
+    fn default() -> Self {
+        Self {
+            walk_speed_uu: DEFAULT_PATROL_WALK_SPEED_UU,
+            max_turn_rate_rad_per_sec: DEFAULT_PATROL_TURN_RATE_RAD_PER_SEC,
+            max_step_up_uu: STEP_UP,
+            max_step_down_uu: DEFAULT_MAX_STEP_DOWN_UU,
+            max_z_speed_uu: DEFAULT_MAX_Z_SPEED_UU,
+            closed_loop: true,
+            min_speed_turn_scale: 0.25,
+        }
+    }
+}
+
+/// Outcome of one [`PatrolLoopState::step`] tick (`UNVERIFIED`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PatrolStepResult {
+    pub position: V3,
+    pub yaw_rad: f64,
+    pub velocity_xy: [f64; 2],
+    /// Index of the patrol node reached on this tick, if any.
+    pub arrived_node: Option<usize>,
+    /// Whether the pawn is currently pausing for an idle dwell at a node.
+    pub is_dwelling: bool,
+    /// Completed closed-loop laps so far.
+    pub laps_completed: u64,
+}
+
+/// Stateful runner for closed (or open) waypoint patrol loops with idle node dwells, smooth yaw
+/// steering, bounded terrain Z-step clamping, and local separation (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PatrolLoopState {
+    nodes: Vec<PatrolNode>,
+    pub current_index: usize,
+    pub position: V3,
+    pub yaw_rad: f64,
+    pub dwell_remaining_sec: f64,
+    pub is_dwelling: bool,
+    pub laps_completed: u64,
+}
+
+impl PatrolLoopState {
+    /// Builds a patrol loop from `nodes`, discarding any node with non-finite coordinates and
+    /// sanitizing initial pose.
+    pub fn new(nodes: Vec<PatrolNode>, start_position: V3, start_yaw_rad: f64) -> Self {
+        let clean_nodes: Vec<PatrolNode> = nodes
+            .into_iter()
+            .filter(|n| n.position.iter().all(|c| c.is_finite()))
+            .map(|n| PatrolNode {
+                position: n.position,
+                dwell_sec: sanitize_non_neg(n.dwell_sec, 0.0, MAX_PATROL_DWELL_SEC),
+                arrival_radius_uu: sanitize_pos(
+                    n.arrival_radius_uu,
+                    DEFAULT_PATROL_ARRIVAL_RADIUS_UU,
+                    512.0,
+                ),
+            })
+            .collect();
+        let fallback_pos = clean_nodes.first().map_or([0.0; 3], |n| n.position);
+        Self {
+            nodes: clean_nodes,
+            current_index: 0,
+            position: sanitize_v3(start_position, fallback_pos),
+            yaw_rad: wrap_yaw_rad(start_yaw_rad),
+            dwell_remaining_sec: 0.0,
+            is_dwelling: false,
+            laps_completed: 0,
+        }
+    }
+
+    /// Number of valid finite nodes in this patrol loop.
+    pub fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Returns the patrol node currently being approached or dwelt at.
+    pub fn target_node(&self) -> Option<&PatrolNode> {
+        self.nodes.get(self.current_index)
+    }
+
+    /// Advances the patrol pawn by `dt_sec`, applying smooth yaw steering, optional node dwell,
+    /// planar separation impulse, and bounded Z-step clamping (`UNVERIFIED`).
+    pub fn step(
+        &mut self,
+        cfg: &PatrolLoopConfig,
+        target_ground_z: Option<f64>,
+        separation_xy: [f64; 2],
+        dt_sec: f64,
+    ) -> PatrolStepResult {
+        self.sanitize_state();
+        let dt = sanitize_patrol_dt(dt_sec);
+        let Some(&node) = self.nodes.get(self.current_index) else {
+            return PatrolStepResult {
+                position: self.position,
+                yaw_rad: self.yaw_rad,
+                velocity_xy: [0.0, 0.0],
+                arrived_node: None,
+                is_dwelling: false,
+                laps_completed: self.laps_completed,
+            };
+        };
+
+        let ground_z = target_ground_z
+            .filter(|z| z.is_finite())
+            .unwrap_or(node.position[2]);
+
+        if dt <= 0.0 {
+            return PatrolStepResult {
+                position: self.position,
+                yaw_rad: self.yaw_rad,
+                velocity_xy: [0.0, 0.0],
+                arrived_node: None,
+                is_dwelling: self.is_dwelling,
+                laps_completed: self.laps_completed,
+            };
+        }
+
+        // Idle pause dwell at current patrol node.
+        if self.is_dwelling {
+            self.dwell_remaining_sec = (self.dwell_remaining_sec - dt).max(0.0);
+            self.position[2] = clamp_terrain_z_step(
+                self.position[2],
+                ground_z,
+                cfg.max_step_up_uu,
+                cfg.max_step_down_uu,
+                cfg.max_z_speed_uu,
+                dt,
+            );
+            if self.dwell_remaining_sec <= 0.0 {
+                self.is_dwelling = false;
+                self.advance_node_index(cfg.closed_loop);
+            }
+            return PatrolStepResult {
+                position: self.position,
+                yaw_rad: self.yaw_rad,
+                velocity_xy: [0.0, 0.0],
+                arrived_node: None,
+                is_dwelling: self.is_dwelling,
+                laps_completed: self.laps_completed,
+            };
+        }
+
+        let dx = node.position[0] - self.position[0];
+        let dy = node.position[1] - self.position[1];
+        let dist_sq = dx * dx + dy * dy;
+        let planar_dist = if dist_sq.is_finite() && dist_sq > 0.0 {
+            sqrt_f64(dist_sq)
+        } else {
+            0.0
+        };
+
+        let arrival_r = sanitize_pos(node.arrival_radius_uu, DEFAULT_PATROL_ARRIVAL_RADIUS_UU, 512.0);
+        if planar_dist <= arrival_r {
+            let reached = self.current_index;
+            self.position[2] = clamp_terrain_z_step(
+                self.position[2],
+                ground_z,
+                cfg.max_step_up_uu,
+                cfg.max_step_down_uu,
+                cfg.max_z_speed_uu,
+                dt,
+            );
+            if node.dwell_sec > 0.0 {
+                self.is_dwelling = true;
+                self.dwell_remaining_sec = node.dwell_sec;
+            } else {
+                self.advance_node_index(cfg.closed_loop);
+            }
+            return PatrolStepResult {
+                position: self.position,
+                yaw_rad: self.yaw_rad,
+                velocity_xy: [0.0, 0.0],
+                arrived_node: Some(reached),
+                is_dwelling: self.is_dwelling,
+                laps_completed: self.laps_completed,
+            };
+        }
+
+        let desired_yaw = atan2_f64(dy, dx);
+        let turn_rate = sanitize_pos(
+            cfg.max_turn_rate_rad_per_sec,
+            DEFAULT_PATROL_TURN_RATE_RAD_PER_SEC,
+            24.0,
+        );
+        self.yaw_rad = smooth_steer_yaw(self.yaw_rad, desired_yaw, turn_rate, dt);
+
+        let walk_speed = sanitize_non_neg(cfg.walk_speed_uu, DEFAULT_PATROL_WALK_SPEED_UU, 2000.0);
+        let min_turn_scale = sanitize_non_neg(cfg.min_speed_turn_scale, 0.25, 1.0);
+        let heading_err = shortest_yaw_delta_rad(self.yaw_rad, desired_yaw).abs();
+        let alignment = (1.0 - heading_err / PI).clamp(min_turn_scale, 1.0);
+        let eff_speed = (walk_speed * alignment).min(planar_dist / dt);
+
+        let sep_x = if separation_xy[0].is_finite() {
+            separation_xy[0].clamp(-2000.0, 2000.0)
+        } else {
+            0.0
+        };
+        let sep_y = if separation_xy[1].is_finite() {
+            separation_xy[1].clamp(-2000.0, 2000.0)
+        } else {
+            0.0
+        };
+
+        let vx = cos_f64(self.yaw_rad) * eff_speed + sep_x;
+        let vy = sin_f64(self.yaw_rad) * eff_speed + sep_y;
+
+        self.position[0] += vx * dt;
+        self.position[1] += vy * dt;
+        self.position[2] = clamp_terrain_z_step(
+            self.position[2],
+            ground_z,
+            cfg.max_step_up_uu,
+            cfg.max_step_down_uu,
+            cfg.max_z_speed_uu,
+            dt,
+        );
+
+        PatrolStepResult {
+            position: self.position,
+            yaw_rad: self.yaw_rad,
+            velocity_xy: [vx, vy],
+            arrived_node: None,
+            is_dwelling: false,
+            laps_completed: self.laps_completed,
+        }
+    }
+
+    fn advance_node_index(&mut self, closed_loop: bool) {
+        if self.nodes.is_empty() {
+            self.current_index = 0;
+            return;
+        }
+        let next = self.current_index + 1;
+        if next >= self.nodes.len() {
+            if closed_loop {
+                self.current_index = 0;
+                self.laps_completed = self.laps_completed.saturating_add(1);
+            } else {
+                self.current_index = self.nodes.len() - 1;
+            }
+        } else {
+            self.current_index = next;
+        }
+    }
+
+    fn sanitize_state(&mut self) {
+        let fallback = self.nodes.first().map_or([0.0; 3], |n| n.position);
+        self.position = sanitize_v3(self.position, fallback);
+        self.yaw_rad = wrap_yaw_rad(self.yaw_rad);
+        self.dwell_remaining_sec = sanitize_non_neg(
+            self.dwell_remaining_sec,
+            0.0,
+            MAX_PATROL_DWELL_SEC,
+        );
+        if self.nodes.is_empty() {
+            self.current_index = 0;
+            self.is_dwelling = false;
+        } else if self.current_index >= self.nodes.len() {
+            self.current_index %= self.nodes.len();
+        }
+    }
+}
+
+/// Inputs for one smoothed enemy pathing tick (e.g. Southern Shelf Bullymongs and Marauders
+/// navigating uneven snow/ice terrain without stacking or snapping; `UNVERIFIED`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SmoothedPathStepInput<'a> {
+    pub position: V3,
+    pub yaw_rad: f64,
+    pub target_waypoint: V3,
+    pub target_ground_z: Option<f64>,
+    pub move_speed_uu: f64,
+    pub max_turn_rate_rad_per_sec: f64,
+    pub max_step_up_uu: f64,
+    pub max_step_down_uu: f64,
+    pub max_z_speed_uu: f64,
+    pub self_radius_uu: f64,
+    pub neighbors: &'a [SeparationAgent],
+    pub separation_cfg: SeparationConfig,
+    pub dt_sec: f64,
+}
+
+/// Output pose and planar velocity produced by [`step_smoothed_path_motion`] (`UNVERIFIED`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SmoothedPathStepOutput {
+    pub position: V3,
+    pub yaw_rad: f64,
+    pub velocity_xy: [f64; 2],
+    pub separation_xy: [f64; 2],
+    pub planar_distance_remaining: f64,
+}
+
+/// Advances an enemy pawn one step toward `target_waypoint` with smooth yaw steering, local
+/// crowd separation impulse, and bounded terrain/stair Z-step clamping (`UNVERIFIED` host stand-in).
+pub fn step_smoothed_path_motion(input: &SmoothedPathStepInput<'_>) -> SmoothedPathStepOutput {
+    let pos = sanitize_v3(input.position, [0.0; 3]);
+    let target = sanitize_v3(input.target_waypoint, pos);
+    let yaw = wrap_yaw_rad(input.yaw_rad);
+    let dt = sanitize_patrol_dt(input.dt_sec);
+
+    let dx = target[0] - pos[0];
+    let dy = target[1] - pos[1];
+    let dist_sq = dx * dx + dy * dy;
+    let planar_dist = if dist_sq.is_finite() && dist_sq > 0.0 {
+        sqrt_f64(dist_sq)
+    } else {
+        0.0
+    };
+
+    let sep = compute_local_separation_xy(
+        pos,
+        input.self_radius_uu,
+        input.neighbors,
+        &input.separation_cfg,
+    );
+
+    if dt <= 0.0 {
+        return SmoothedPathStepOutput {
+            position: pos,
+            yaw_rad: yaw,
+            velocity_xy: [0.0, 0.0],
+            separation_xy: sep,
+            planar_distance_remaining: planar_dist,
+        };
+    }
+
+    let speed = sanitize_non_neg(input.move_speed_uu, DEFAULT_PATROL_WALK_SPEED_UU, 3000.0);
+    let turn_rate = sanitize_pos(
+        input.max_turn_rate_rad_per_sec,
+        DEFAULT_PATROL_TURN_RATE_RAD_PER_SEC,
+        24.0,
+    );
+
+    let (next_yaw, fwd_vx, fwd_vy) = if planar_dist > 1e-4 {
+        let desired_yaw = atan2_f64(dy, dx);
+        let steered = smooth_steer_yaw(yaw, desired_yaw, turn_rate, dt);
+        let heading_err = shortest_yaw_delta_rad(steered, desired_yaw).abs();
+        let alignment = (1.0 - heading_err / PI).clamp(0.30, 1.0);
+        let eff_speed = (speed * alignment).min(planar_dist / dt);
+        (steered, cos_f64(steered) * eff_speed, sin_f64(steered) * eff_speed)
+    } else {
+        (yaw, 0.0, 0.0)
+    };
+
+    let vx = fwd_vx + sep[0];
+    let vy = fwd_vy + sep[1];
+    let next_x = pos[0] + vx * dt;
+    let next_y = pos[1] + vy * dt;
+    let target_z = input
+        .target_ground_z
+        .filter(|z| z.is_finite())
+        .unwrap_or(target[2]);
+    let next_z = clamp_terrain_z_step(
+        pos[2],
+        target_z,
+        input.max_step_up_uu,
+        input.max_step_down_uu,
+        input.max_z_speed_uu,
+        dt,
+    );
+
+    let rem_dx = target[0] - next_x;
+    let rem_dy = target[1] - next_y;
+    let rem_sq = rem_dx * rem_dx + rem_dy * rem_dy;
+    let remaining = if rem_sq.is_finite() && rem_sq > 0.0 {
+        sqrt_f64(rem_sq)
+    } else {
+        0.0
+    };
+
+    SmoothedPathStepOutput {
+        position: [next_x, next_y, next_z],
+        yaw_rad: next_yaw,
+        velocity_xy: [vx, vy],
+        separation_xy: sep,
+        planar_distance_remaining: remaining,
+    }
+}
+
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod patrol_smoothing_tests {
+    use super::*;
+
+    #[test]
+    fn smooth_yaw_steering_avoids_instant_180_snap_and_wraps_cleanly() {
+        // Opposite direction (+PI): must rotate gradually, never snap 180 deg in one tick.
+        let dt = 1.0 / 60.0;
+        let turn_rate = 3.0; // rad/s -> ~0.05 rad per 60 Hz tick
+        let mut yaw = 0.0;
+        for _ in 0..10 {
+            let next = smooth_steer_yaw(yaw, PI, turn_rate, dt);
+            let step = shortest_yaw_delta_rad(yaw, next).abs();
+            assert!(
+                step <= turn_rate * dt + 1e-9,
+                "yaw jumped too fast: step={step}"
+            );
+            yaw = next;
+        }
+        assert!(
+            shortest_yaw_delta_rad(yaw, PI).abs() > 1.5,
+            "should still be turning after 10 ticks, not snapped to PI: yaw={yaw}"
+        );
+
+        // Continue until converged near PI.
+        for _ in 0..120 {
+            yaw = smooth_steer_yaw(yaw, PI, turn_rate, dt);
+        }
+        assert!(
+            shortest_yaw_delta_rad(yaw, PI).abs() < 1e-4,
+            "should converge smoothly to PI: yaw={yaw}"
+        );
+
+        // Crossing the -PI/+PI seam takes the short arc (0.2 rad, not ~6.08 rad).
+        let seam_next = smooth_steer_yaw(PI - 0.1, -PI + 0.1, 10.0, 0.05);
+        let seam_delta = shortest_yaw_delta_rad(PI - 0.1, seam_next);
+        assert!(seam_delta > 0.0 && seam_delta <= 0.2 + 1e-9);
+    }
+
+    #[test]
+    fn closed_patrol_loop_handles_dwells_wraps_laps_and_sanitizes_nan() {
+        let sanitized_node = PatrolNode::new([f64::NAN, 50.0, 0.0], f64::INFINITY);
+        assert!(sanitized_node.position.iter().all(|c| c.is_finite()));
+        assert_eq!(sanitized_node.dwell_sec, 0.0);
+
+        let nodes = vec![
+            PatrolNode::new([0.0, 0.0, 10.0], 0.5).with_arrival_radius(20.0),
+            PatrolNode::new([120.0, 0.0, 18.0], 0.25).with_arrival_radius(20.0),
+            PatrolNode::new([120.0, 120.0, 12.0], 0.0).with_arrival_radius(20.0),
+            // Raw non-finite node struct must be filtered out on PatrolLoopState::new.
+            PatrolNode {
+                position: [f64::NAN, 50.0, 0.0],
+                dwell_sec: f64::INFINITY,
+                arrival_radius_uu: f64::NAN,
+            },
+        ];
+        let mut patrol = PatrolLoopState::new(nodes, [0.0, 0.0, 10.0], 0.0);
+        assert_eq!(patrol.node_count(), 3);
+
+        let cfg = PatrolLoopConfig {
+            walk_speed_uu: 200.0,
+            max_turn_rate_rad_per_sec: 6.0,
+            closed_loop: true,
+            ..PatrolLoopConfig::default()
+        };
+
+        // Tick 1: starts right on node 0 -> triggers dwell (0.5 s).
+        let r0 = patrol.step(&cfg, Some(10.0), [0.0, 0.0], 0.1);
+        assert_eq!(r0.arrived_node, Some(0));
+        assert!(r0.is_dwelling);
+
+        // Remain dwelling for 0.4 s, then exit dwell on 0.2 s step.
+        let r1 = patrol.step(&cfg, Some(10.0), [0.0, 0.0], 0.2);
+        assert!(r1.is_dwelling);
+        let r2 = patrol.step(&cfg, Some(10.0), [0.0, 0.0], 0.2);
+        assert!(r2.is_dwelling);
+        let r3 = patrol.step(&cfg, Some(10.0), [0.0, 0.0], 0.2);
+        assert!(!r3.is_dwelling);
+        assert_eq!(patrol.current_index, 1);
+
+        // Step through full closed loop until at least 1 lap completes.
+        for _ in 0..400 {
+            let res = patrol.step(&cfg, None, [0.0, 0.0], 1.0 / 30.0);
+            assert!(res.position.iter().all(|c| c.is_finite()));
+            assert!(res.yaw_rad.is_finite());
+        }
+        assert!(
+            patrol.laps_completed >= 1,
+            "closed loop should wrap and count completed laps: {}",
+            patrol.laps_completed
+        );
+
+        // Toxic NaN/Inf inputs never corrupt state.
+        let bad = patrol.step(
+            &cfg,
+            Some(f64::NAN),
+            [f64::INFINITY, f64::NEG_INFINITY],
+            f64::NAN,
+        );
+        assert!(bad.position.iter().all(|c| c.is_finite()));
+        assert!(bad.yaw_rad.is_finite());
+    }
+
+    #[test]
+    fn terrain_z_step_clamping_bounds_stair_and_ledge_jumps() {
+        // Large sudden jump upward (+200 uu) is bounded by max_step_up and z speed.
+        let stepped_up = clamp_terrain_z_step(100.0, 300.0, 35.0, 45.0, 180.0, 0.1);
+        // Rate limit = 180 * 0.1 = 18 uu (smaller than step_up 35 uu).
+        assert!((stepped_up - 118.0).abs() < 1e-6, "stepped_up={stepped_up}");
+
+        // Even with high z speed, single step cannot exceed max_step_up (35 uu).
+        let capped_up = clamp_terrain_z_step(100.0, 300.0, 35.0, 45.0, 2000.0, 0.25);
+        assert!((capped_up - 135.0).abs() < 1e-6, "capped_up={capped_up}");
+
+        // Large drop (-300 uu) is bounded by max_step_down (45 uu).
+        let capped_down = clamp_terrain_z_step(100.0, -200.0, 35.0, 45.0, 2000.0, 0.25);
+        assert!((capped_down - 55.0).abs() < 1e-6, "capped_down={capped_down}");
+
+        // Non-finite target keeps current_z unchanged.
+        assert_eq!(
+            clamp_terrain_z_step(42.0, f64::NAN, 35.0, 45.0, 180.0, 0.1),
+            42.0
+        );
+    }
+
+    #[test]
+    fn local_separation_pushes_clustered_and_stacked_pawns_apart_by_floor() {
+        let cfg = SeparationConfig::default();
+
+        // Two overlapping Bullymongs at same Z: self at (0,0,0), neighbor at (20,0,0).
+        let nearby = [SeparationAgent::new([20.0, 0.0, 0.0], 30.0)];
+        let imp = compute_local_separation_xy([0.0, 0.0, 0.0], 30.0, &nearby, &cfg);
+        assert!(imp[0] < -50.0, "should push away along -X: {:?}", imp);
+        assert!(imp[1].abs() < 1e-6);
+
+        // Neighbor on a balcony 200 uu higher is ignored.
+        let upstairs = [SeparationAgent::new([5.0, 0.0, 200.0], 30.0)];
+        let imp_up = compute_local_separation_xy([0.0, 0.0, 0.0], 30.0, &upstairs, &cfg);
+        assert_eq!(imp_up, [0.0, 0.0]);
+
+        // Exact zero-distance stack gets deterministic finite non-zero repulsion.
+        let stacked = [SeparationAgent::new([10.0, 10.0, 0.0], 28.0)];
+        let imp_stack = compute_local_separation_xy([10.0, 10.0, 0.0], 28.0, &stacked, &cfg);
+        let mag = sqrt_f64(imp_stack[0] * imp_stack[0] + imp_stack[1] * imp_stack[1]);
+        assert!(mag > 100.0 && mag <= cfg.max_impulse_uu_per_sec + 1e-6);
+
+        // Many stacked neighbors stay clamped to max_impulse_uu_per_sec.
+        let crowd = vec![SeparationAgent::new([1.0, 0.0, 0.0], 35.0); 12];
+        let imp_crowd = compute_local_separation_xy([0.0, 0.0, 0.0], 35.0, &crowd, &cfg);
+        let crowd_mag = sqrt_f64(imp_crowd[0] * imp_crowd[0] + imp_crowd[1] * imp_crowd[1]);
+        assert!(crowd_mag <= cfg.max_impulse_uu_per_sec + 1e-6);
+    }
+
+    #[test]
+    fn smoothed_enemy_path_motion_separates_pair_approaching_same_waypoint() {
+        let mut a_pos = [0.0, 0.0, 0.0];
+        let mut a_yaw = 0.0;
+        let mut b_pos = [4.0, 2.0, 0.0];
+        let mut b_yaw = 0.0;
+        let goal = [400.0, 0.0, 20.0];
+        let sep_cfg = SeparationConfig::default();
+
+        for _ in 0..45 {
+            let nb_for_a = [SeparationAgent::new(b_pos, 32.0)];
+            let nb_for_b = [SeparationAgent::new(a_pos, 32.0)];
+            let out_a = step_smoothed_path_motion(&SmoothedPathStepInput {
+                position: a_pos,
+                yaw_rad: a_yaw,
+                target_waypoint: goal,
+                target_ground_z: Some(20.0),
+                move_speed_uu: 260.0,
+                max_turn_rate_rad_per_sec: 4.5,
+                max_step_up_uu: STEP_UP,
+                max_step_down_uu: DEFAULT_MAX_STEP_DOWN_UU,
+                max_z_speed_uu: DEFAULT_MAX_Z_SPEED_UU,
+                self_radius_uu: 32.0,
+                neighbors: &nb_for_a,
+                separation_cfg: sep_cfg,
+                dt_sec: 1.0 / 30.0,
+            });
+            let out_b = step_smoothed_path_motion(&SmoothedPathStepInput {
+                position: b_pos,
+                yaw_rad: b_yaw,
+                target_waypoint: goal,
+                target_ground_z: Some(20.0),
+                move_speed_uu: 260.0,
+                max_turn_rate_rad_per_sec: 4.5,
+                max_step_up_uu: STEP_UP,
+                max_step_down_uu: DEFAULT_MAX_STEP_DOWN_UU,
+                max_z_speed_uu: DEFAULT_MAX_Z_SPEED_UU,
+                self_radius_uu: 32.0,
+                neighbors: &nb_for_b,
+                separation_cfg: sep_cfg,
+                dt_sec: 1.0 / 30.0,
+            });
+            a_pos = out_a.position;
+            a_yaw = out_a.yaw_rad;
+            b_pos = out_b.position;
+            b_yaw = out_b.yaw_rad;
+        }
+
+        let pair_sep = sqrt_f64(
+            (a_pos[0] - b_pos[0]) * (a_pos[0] - b_pos[0])
+                + (a_pos[1] - b_pos[1]) * (a_pos[1] - b_pos[1]),
+        );
+        assert!(
+            pair_sep > 45.0,
+            "pair should separate cleanly rather than stack: pair_sep={pair_sep}"
+        );
+        assert!(a_pos[0] > 150.0 && b_pos[0] > 150.0);
+        assert!((a_pos[2] - 20.0).abs() < 1e-3);
+    }
+}
