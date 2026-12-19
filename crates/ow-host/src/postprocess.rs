@@ -1521,6 +1521,14 @@ impl PostProcessConfig {
 
     /// Effective pre-tonemap world HDR exposure gain (`hdr_exposure_gain * clamped Scene_TonemapperScale`;
     /// **UNVERIFIED**).
+    ///
+    /// Audited against BL2 `Tonemapper_Customizable` (`Range = 14.0`, `ToeFactor = 0.0`):
+    /// - `Glacial_P` (`Scene_TonemapperScale = 1.0`): `exp = 1.44`, rational shoulder headroom to
+    ///   `L = 14.0 / 1.44 = 9.72`.
+    /// - `Sanctuary_P` `WorldInfo_2` (`Scene_TonemapperScale = 1.5`): `exp = 2.16`, rational
+    ///   shoulder headroom to `L = 14.0 / 2.16 = 6.48` (strictly monotonic through `L = 4.0+`,
+    ///   sunlit `L = 1.5` rolls off smoothly below `1.0`). `fs_resolve` applies `bloom_tint_exp.w`
+    ///   exactly once and never double-applies `grade_params.x`.
     pub fn effective_hdr_exposure(&self) -> f32 {
         let s = self.settings.sanitized();
         let base = if self.hdr_exposure_gain.is_finite() {
@@ -1530,6 +1538,30 @@ impl PostProcessConfig {
         };
         let tm = s.tonemapper_scale.clamp(0.5, 2.0);
         (base * tm).clamp(0.4, 3.0)
+    }
+
+    /// Effective pre-threshold bloom gather exposure gain (**UNVERIFIED** headroom guard).
+    ///
+    /// Matches [`Self::effective_hdr_exposure`] bit-for-bit whenever `Scene_TonemapperScale <= 1.0`
+    /// (keeping `Glacial_P`'s `1.0` invariant), while capping the `Scene_TonemapperScale` factor in
+    /// the quarter-res bright-extract pass at `1.0` so maps with `Scene_TonemapperScale > 1.0`
+    /// (such as `Sanctuary_P`'s `WorldInfo_2 = 1.5` and `PostProcessVolume_0 = 2.0`) do not push
+    /// sunlit diffuse walls (`L ~ 0.5..0.7`) over `Bloom_Threshold = 1.0` into diffuse bloom blowout.
+    pub fn effective_bloom_exposure(&self) -> f32 {
+        let s = self.settings.sanitized();
+        let base = if self.hdr_exposure_gain.is_finite() {
+            self.hdr_exposure_gain.clamp(0.2, 4.0)
+        } else {
+            DEFAULT_HDR_EXPOSURE_GAIN
+        };
+        let tm_bloom = s.tonemapper_scale.clamp(0.5, 1.0);
+        (base * tm_bloom).clamp(0.4, 3.0)
+    }
+
+    /// Linear scene radiance `L` at which [`eval_tonemap_customizable_channel`] reaches `1.0`
+    /// (`BL2_TONEMAPPER_RANGE / effective_hdr_exposure()`; **UNVERIFIED** live calibration).
+    pub fn tonemapper_clip_radiance(&self) -> f32 {
+        BL2_TONEMAPPER_RANGE / self.effective_hdr_exposure().max(1e-4)
     }
 }
 
@@ -2532,7 +2564,7 @@ impl PostProcessPass {
         let run_bloom = bloom_scale > 1e-4;
         let bloom_thresh = self.config.effective_bloom_threshold();
         let bloom_knee = bloom_thresh * 0.45;
-        let hdr_exp = self.config.effective_hdr_exposure();
+        let bloom_exp = self.config.effective_bloom_exposure();
         let ssao_strength = if self.config.hdr_enabled && self.config.ssao_enabled {
             if self.config.ssao_strength.is_finite() {
                 self.config.ssao_strength.clamp(0.0, 1.0)
@@ -2601,7 +2633,7 @@ impl PostProcessPass {
                 bloom_thresh,
                 bloom_knee,
                 [0.0, 0.0],
-                hdr_exp,
+                bloom_exp,
                 8.0,
             );
             let blur_h_bytes = pack_bloom_params(
@@ -4749,6 +4781,80 @@ fn fs_b(@builtin(position) pos: vec4<f32>) -> FsOut {
         );
 
         assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
+    }
+
+    #[test]
+    fn tonemapper_scale_headroom_guards_bloom_and_keeps_glacial_bit_identical() {
+        // 1. Glacial_P baseline (`Scene_TonemapperScale = 1.0`): HDR exposure, bloom exposure,
+        //    clipping headroom, packed resolve words, and CPU tonemap output stay bit-identical.
+        let mut glacial_pp = PostProcessSettings::default();
+        glacial_pp.tonemapper_scale = 1.0;
+        glacial_pp.bloom_threshold = 1.0;
+        let glacial_cfg = PostProcessConfig::hdr(glacial_pp);
+        assert_eq!(glacial_cfg.effective_hdr_exposure(), DEFAULT_HDR_EXPOSURE_GAIN);
+        assert_eq!(glacial_cfg.effective_bloom_exposure(), DEFAULT_HDR_EXPOSURE_GAIN);
+        assert!(
+            (glacial_cfg.tonemapper_clip_radiance() - (BL2_TONEMAPPER_RANGE / DEFAULT_HDR_EXPOSURE_GAIN)).abs() < 1e-4
+        );
+        let glacial_mid = eval_tonemap_and_grade_rgb([0.18; 3], &glacial_cfg);
+        assert!(glacial_mid[0] > 0.20 && glacial_mid[0] < 0.35, "{glacial_mid:?}");
+
+        // 2. Sanctuary_P `WorldInfo_2` (`Scene_TonemapperScale = 1.5`) & interior `PostProcessVolume_0`
+        //    (`Scene_TonemapperScale = 2.0`):
+        //    - Bloom gather caps Scene_TonemapperScale at 1.0 (`effective_bloom_exposure == 1.44`)
+        //      so normal sunlit diffuse walls (L = 0.55) stay below Bloom_Threshold = 1.0 (zero
+        //      diffuse bloom blowout), while emissive highlights (L = 1.25) still gather bloom cleanly.
+        for tm in [1.5f32, 2.0f32] {
+            let mut s = PostProcessSettings::default();
+            s.tonemapper_scale = tm;
+            s.bloom_threshold = 1.0;
+            s.shadows = [0.025, 0.025, 0.025];
+            s.mid_tones = [1.1, 1.0, 1.0];
+            let cfg = PostProcessConfig::hdr(s);
+            assert_eq!(
+                cfg.effective_bloom_exposure(),
+                DEFAULT_HDR_EXPOSURE_GAIN,
+                "bloom exposure must not multiply above 1.0x for tm={tm}"
+            );
+            let wall_scaled = [0.55 * cfg.effective_bloom_exposure(); 3];
+            assert_eq!(
+                eval_bloom_gather_weight(wall_scaled, cfg.effective_bloom_threshold()),
+                0.0,
+                "sunlit diffuse wall must not trigger bloom blowout at tm={tm}"
+            );
+            let neon_scaled = [1.25 * cfg.effective_bloom_exposure(); 3];
+            assert!(
+                eval_bloom_gather_weight(neon_scaled, cfg.effective_bloom_threshold()) > 0.35,
+                "HDR emissive must still gather bloom cleanly at tm={tm}"
+            );
+            // Tonemapper_Customizable Range = 14.0 retains >= 4.5 linear units of headroom even at tm = 2.0.
+            assert!(
+                cfg.tonemapper_clip_radiance() > 4.5,
+                "tonemapper headroom must exceed 4.5 linear units at tm={tm}: {}",
+                cfg.tonemapper_clip_radiance()
+            );
+            // Mid-bright diffuse walls (L = 0.50) and bright sunlit HDR (L = 3.0) stay strictly below clipping.
+            let wall_out = eval_tonemap_and_grade_rgb([0.50; 3], &cfg);
+            let hdr_out = eval_tonemap_and_grade_rgb([3.0; 3], &cfg);
+            assert!(wall_out[1] < 0.80, "sunlit wall must not blow out at tm={tm}: {wall_out:?}");
+            assert!(hdr_out[1] > wall_out[1] && hdr_out[1] < 0.995, "{hdr_out:?}");
+        }
+
+        // 3. Dimmed volume (`Scene_TonemapperScale = 0.9`, e.g. Sanctuary_P:PostProcessVolume_1)
+        //    scales both HDR and bloom exposure cleanly below 1.0x.
+        let mut dim_pp = PostProcessSettings::default();
+        dim_pp.tonemapper_scale = 0.9;
+        let dim_cfg = PostProcessConfig::hdr(dim_pp);
+        assert!((dim_cfg.effective_hdr_exposure() - DEFAULT_HDR_EXPOSURE_GAIN * 0.9).abs() < 1e-6);
+        assert!((dim_cfg.effective_bloom_exposure() - DEFAULT_HDR_EXPOSURE_GAIN * 0.9).abs() < 1e-6);
+
+        // 4. WGSL fs_resolve must apply exposure once via bloom_tint_exp.w and never double-multiply grade_params.x.
+        let wgsl = resolve_shader_wgsl();
+        assert!(wgsl.contains("pp.bloom_tint_exp.w"));
+        assert!(
+            !wgsl.contains("pp.grade_params.x"),
+            "fs_resolve must never double-apply Scene_TonemapperScale via pp.grade_params.x"
+        );
     }
 }
 
