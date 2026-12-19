@@ -695,11 +695,11 @@ fn loot_beam_colors_and_rarity_heights_scale_monotonically_and_collect_removes_b
         let idx = state.pickups().iter().position(|p| p.id == id).unwrap();
         state.loot_beams()[idx].clone()
     };
-    assert_eq!(beam_of(eridium_id).color_rgb, [0.76, 0.34, 0.98]);
+    assert_eq!(beam_of(eridium_id).color_rgb, LOOT_BEAM_COLOR_ERIDIUM);
     assert_eq!(beam_of(eridium_id).rarity_label, "Eridium");
-    assert_eq!(beam_of(ammo_id).color_rgb, [0.20, 0.96, 0.35]);
-    assert_eq!(beam_of(health_id).color_rgb, [0.98, 0.24, 0.28]);
-    assert_eq!(beam_of(cash_id).color_rgb, [0.98, 0.84, 0.22]);
+    assert_eq!(beam_of(ammo_id).color_rgb, LOOT_BEAM_COLOR_AMMO);
+    assert_eq!(beam_of(health_id).color_rgb, LOOT_BEAM_COLOR_HEALTH);
+    assert_eq!(beam_of(cash_id).color_rgb, LOOT_BEAM_COLOR_CASH);
 
     // Collecting a pickup cleanly removes BOTH its rarity beam AND its 3D ground visual.
     let before_count = state.pickups().len();
