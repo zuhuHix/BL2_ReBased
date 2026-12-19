@@ -52,6 +52,46 @@ pub const CAMERA_FOV_MIN_DEG: f32 = 40.0;
 pub const CAMERA_FOV_MAX_DEG: f32 = 125.0;
 /// Exponential smoothing rate (1/s) for eye-height transitions (**UNVERIFIED** host stand-in).
 pub const EYE_HEIGHT_SMOOTH_RATE: f32 = 14.0;
+/// Minimum user-configurable base horizontal FOV in degrees (`70..=110` PC video option range; **UNVERIFIED**).
+pub const USER_BASE_FOV_MIN_DEG: f32 = 70.0;
+/// Maximum user-configurable base horizontal FOV in degrees (`70..=110` PC video option range; **UNVERIFIED**).
+pub const USER_BASE_FOV_MAX_DEG: f32 = 110.0;
+/// Default user base horizontal FOV in degrees (**UNVERIFIED** host stand-in).
+pub const DEFAULT_USER_BASE_FOV_DEG: f32 = 90.0;
+/// Minimum safe horizontal FOV during scoped ADS zoom in degrees (**UNVERIFIED** host safety bound).
+pub const ADS_FOV_MIN_DEG: f32 = 10.0;
+/// Additive sprint FOV widening kick in degrees when `is_sprinting && !is_ads` (**UNVERIFIED** host feel).
+pub const SPRINT_FOV_KICK_DEG: f32 = 5.0;
+/// Exponential smoothing rate (1/s) for sprint FOV widening and return (**UNVERIFIED** host feel).
+pub const SPRINT_FOV_SMOOTH_RATE: f32 = 10.0;
+/// Exponential smoothing rate (1/s) for ADS FOV transitions (**UNVERIFIED** host feel).
+pub const ADS_FOV_SMOOTH_RATE: f32 = 16.0;
+/// Minimum downward landing impact speed (uu/s) that triggers a landing camera dip (aligned with WA-9; **UNVERIFIED**).
+pub const LANDING_DIP_MIN_IMPACT_SPEED_UU_S: f32 = 120.0;
+/// Downward landing impact speed (uu/s) at which landing dip reaches full amplitude (**UNVERIFIED** host feel).
+pub const LANDING_DIP_MAX_IMPACT_SPEED_UU_S: f32 = 1200.0;
+/// Minimum downward landing camera Z dip in uu at threshold impact speed (**UNVERIFIED** host feel).
+pub const LANDING_DIP_MIN_UU: f32 = 4.0;
+/// Maximum downward landing camera Z dip in uu at heavy impact speed (**UNVERIFIED** host feel).
+pub const LANDING_DIP_MAX_UU: f32 = 14.0;
+/// Minimum downward landing pitch nod in degrees at threshold impact speed (**UNVERIFIED** host feel).
+pub const LANDING_PITCH_NOD_MIN_DEG: f32 = 1.0;
+/// Maximum downward landing pitch nod in degrees at heavy impact speed (**UNVERIFIED** host feel).
+pub const LANDING_PITCH_NOD_MAX_DEG: f32 = 3.0;
+/// Target ~95% critically-damped recovery duration (seconds) for landing dip and nod (**UNVERIFIED** host feel).
+pub const LANDING_DIP_RECOVERY_SEC: f32 = 0.28;
+/// Maximum directional damage hit-flinch angular kick in degrees (**UNVERIFIED** host feel).
+pub const DAMAGE_FLINCH_MAX_DEG: f32 = 2.5;
+/// Target ~95% critically-damped recovery duration (seconds) for damage hit-flinch (**UNVERIFIED** host feel).
+pub const DAMAGE_FLINCH_RECOVERY_SEC: f32 = 0.18;
+/// Exponential decay rate (1/s) for rapid-gunfire flinch suppression (**UNVERIFIED** host anti-nausea tuning).
+const DAMAGE_FLINCH_SUPPRESSION_DECAY_RATE: f32 = 5.0;
+/// Suppression increment added per damage hit to damp rapid consecutive gunfire (**UNVERIFIED** host anti-nausea tuning).
+const DAMAGE_FLINCH_SUPPRESSION_PER_HIT: f32 = 0.45;
+/// Maximum impulse attenuation fraction under sustained rapid gunfire (`1 - 0.65 = 35%` floor; **UNVERIFIED**).
+const DAMAGE_FLINCH_MAX_ATTENUATION: f32 = 0.65;
+/// Critically-damped impulse-response `omega * T_95` constant (`5.6 * exp(1 - 5.6) ~= 0.056`).
+const CRITICALLY_DAMPED_T95_PRODUCT: f64 = 5.6;
 /// Maximum roll limit in rotator units (`±45°`) applied when sanitizing boss-card camera poses
 /// (**UNVERIFIED** host safety bound).
 const ROLL_LIMIT: f32 = 8192.0;
@@ -785,6 +825,632 @@ impl BossCardCameraBlend {
     }
 }
 
+// =================================================================================================
+// Wave E (WE-8): First-Person Camera Feel Polish (Landing Dip, Sprint FOV Kick, Damage Flinch & ADS)
+// AI-assisted (Antigravity / Gemini 4 Neon).
+//
+// Status: UNVERIFIED in the running game (AGENTS.md rules 4 & 7).
+// All spring frequencies, dip amplitudes, sprint FOV kick (+5.0 deg), damage flinch bounds
+// (<= 2.5 deg over ~0.18 s), and exponential ADS smoothing rates are host feel stand-ins.
+// =================================================================================================
+
+fn sanitize_user_base_fov_deg(fov_deg: f32) -> f32 {
+    sanitize_finite(fov_deg, DEFAULT_USER_BASE_FOV_DEG)
+        .clamp(USER_BASE_FOV_MIN_DEG, USER_BASE_FOV_MAX_DEG)
+}
+
+fn sanitize_ads_render_fov_deg(fov_deg: f32, fallback: f32) -> f32 {
+    let base = if fov_deg.is_finite() {
+        fov_deg
+    } else if fallback.is_finite() {
+        fallback
+    } else {
+        DEFAULT_USER_BASE_FOV_DEG
+    };
+    base.clamp(ADS_FOV_MIN_DEG, CAMERA_FOV_MAX_DEG)
+}
+
+/// Exact analytical 1D critically-damped spring around zero equilibrium (`zeta = 1.0`).
+///
+/// Unconditionally stable for any finite `dt > 0` using `ow_core::num::exp_f64`, with zero
+/// overshoot on single impulses.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+struct CriticallyDampedSpring {
+    value: f64,
+    velocity: f64,
+}
+
+impl CriticallyDampedSpring {
+    fn is_active(&self) -> bool {
+        self.value.abs() > 1e-4 || self.velocity.abs() > 1e-3
+    }
+
+    fn reset(&mut self) {
+        self.value = 0.0;
+        self.velocity = 0.0;
+    }
+
+    fn step(&mut self, omega: f64, dt_sec: f64) {
+        if !self.value.is_finite() || !self.velocity.is_finite() {
+            self.reset();
+            return;
+        }
+        if !dt_sec.is_finite() || dt_sec <= 0.0 || !omega.is_finite() || omega <= 0.0 {
+            return;
+        }
+        let dt = dt_sec.min(10.0);
+        let prod = omega * dt;
+        if prod > 40.0 {
+            self.reset();
+            return;
+        }
+        let e = exp_f64(-prod);
+        let c1 = self.value;
+        let c2 = self.velocity + omega * self.value;
+        self.value = (c1 + c2 * dt) * e;
+        self.velocity = (self.velocity - omega * c2 * dt) * e;
+        if !self.value.is_finite()
+            || !self.velocity.is_finite()
+            || (self.value.abs() < 1e-4 && self.velocity.abs() < 1e-3)
+        {
+            self.reset();
+        }
+    }
+}
+
+/// Exponentially damped FOV interpolation between `current_fov_deg` and `target_fov_deg` with
+/// zero `NaN`/`Inf` on any `dt_sec`, `rate_per_sec`, or FOV input (**UNVERIFIED** host stand-in).
+pub fn damp_ads_fov_deg(
+    current_fov_deg: f32,
+    target_fov_deg: f32,
+    rate_per_sec: f32,
+    dt_sec: f32,
+) -> f32 {
+    let cur = sanitize_ads_render_fov_deg(current_fov_deg, DEFAULT_USER_BASE_FOV_DEG);
+    let target = sanitize_ads_render_fov_deg(target_fov_deg, cur);
+    if !dt_sec.is_finite() || dt_sec <= 0.0 || !rate_per_sec.is_finite() || rate_per_sec <= 0.0 {
+        return cur;
+    }
+    let rate = f64::from(rate_per_sec).min(1000.0);
+    let dt = f64::from(dt_sec).min(10.0);
+    let prod = (rate * dt).min(40.0);
+    let alpha = (1.0 - exp_f64(-prod)).clamp(0.0, 1.0);
+    let next = f64::from(cur) + (f64::from(target) - f64::from(cur)) * alpha;
+    if !next.is_finite() || (next - f64::from(target)).abs() < 1e-4 {
+        target
+    } else {
+        (next as f32).clamp(ADS_FOV_MIN_DEG, CAMERA_FOV_MAX_DEG)
+    }
+}
+
+/// Per-frame gameplay inputs feeding [`CameraFeelState::tick`] (**UNVERIFIED** host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CameraFeelInput {
+    /// Player's configured base horizontal FOV in degrees (clamped to `70.0..=110.0`).
+    pub base_fov_deg: f32,
+    /// True while the player is actively sprinting (`+5.0 deg` FOV kick when `!is_ads`).
+    pub is_sprinting: bool,
+    /// True while aiming down sights (overrides sprint FOV kick and zooms to `ads_zoom_fov_deg`).
+    pub is_ads: bool,
+    /// Target weapon zoom horizontal FOV in degrees while `is_ads` is true (e.g. `32.0..=65.0`).
+    pub ads_zoom_fov_deg: f32,
+}
+
+impl Default for CameraFeelInput {
+    fn default() -> Self {
+        Self {
+            base_fov_deg: DEFAULT_USER_BASE_FOV_DEG,
+            is_sprinting: false,
+            is_ads: false,
+            ads_zoom_fov_deg: 50.0,
+        }
+    }
+}
+
+/// Instantaneous first-person camera feel offsets emitted by [`CameraFeelState`]
+/// (**UNVERIFIED** host stand-in; AI-assisted (Antigravity / Gemini 4 Neon)).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CameraFeelSample {
+    /// Smoothed effective horizontal FOV in degrees after user base FOV (`70..=110`), sprint kick
+    /// (`+5.0 deg`), and exponentially damped ADS transition.
+    pub effective_fov_deg: f32,
+    /// Current additive sprint FOV widening in degrees (`0.0..=SPRINT_FOV_KICK_DEG`).
+    pub sprint_fov_kick_deg: f32,
+    /// Current exponentially damped ADS transition weight (`0.0` hipfire, `1.0` full ADS).
+    pub ads_fov_blend: f32,
+    /// Downward camera landing Z dip in UU (`<= 0.0`, clamped above pawn knees).
+    pub landing_z_offset_uu: f32,
+    /// Subtle downward camera landing pitch nod in degrees (`<= 0.0`, bounded to `-3.0..=0.0`).
+    pub landing_pitch_offset_deg: f32,
+    /// Directional damage hit-flinch pitch kick in degrees (`|pitch| <= 2.5`).
+    pub flinch_pitch_offset_deg: f32,
+    /// Directional damage hit-flinch roll kick in degrees (`|roll| <= 2.5`).
+    pub flinch_roll_offset_deg: f32,
+}
+
+impl Default for CameraFeelSample {
+    fn default() -> Self {
+        Self {
+            effective_fov_deg: DEFAULT_USER_BASE_FOV_DEG,
+            sprint_fov_kick_deg: 0.0,
+            ads_fov_blend: 0.0,
+            landing_z_offset_uu: 0.0,
+            landing_pitch_offset_deg: 0.0,
+            flinch_pitch_offset_deg: 0.0,
+            flinch_roll_offset_deg: 0.0,
+        }
+    }
+}
+
+impl CameraFeelSample {
+    /// True when every field is finite.
+    pub fn is_finite(&self) -> bool {
+        self.effective_fov_deg.is_finite()
+            && self.sprint_fov_kick_deg.is_finite()
+            && self.ads_fov_blend.is_finite()
+            && self.landing_z_offset_uu.is_finite()
+            && self.landing_pitch_offset_deg.is_finite()
+            && self.flinch_pitch_offset_deg.is_finite()
+            && self.flinch_roll_offset_deg.is_finite()
+    }
+
+    /// Combined additive pitch offset in degrees (`landing_pitch_offset_deg + flinch_pitch_offset_deg`).
+    pub fn total_pitch_offset_deg(&self) -> f32 {
+        sanitize_finite(
+            self.landing_pitch_offset_deg + self.flinch_pitch_offset_deg,
+            0.0,
+        )
+    }
+
+    /// Combined additive roll offset in degrees (`flinch_roll_offset_deg`).
+    pub fn total_roll_offset_deg(&self) -> f32 {
+        sanitize_finite(self.flinch_roll_offset_deg, 0.0)
+    }
+
+    /// Converts positional/angular feel offsets into a [`CameraImpulseSample`] (additive FOV set to
+    /// [`Self::sprint_fov_kick_deg`]; callers rendering ADS zoom should use [`Self::effective_fov_deg`]
+    /// directly).
+    pub fn to_impulse_sample(&self) -> CameraImpulseSample {
+        CameraImpulseSample {
+            fov_offset_deg: sanitize_finite(self.sprint_fov_kick_deg, 0.0),
+            pitch_offset_deg: self.total_pitch_offset_deg(),
+            yaw_offset_deg: 0.0,
+            roll_offset_deg: self.total_roll_offset_deg(),
+            eye_height_offset_uu: sanitize_finite(self.landing_z_offset_uu, 0.0),
+        }
+    }
+
+    /// Composes this feel sample with an existing [`CombatCameraFeel`] [`CameraImpulseSample`]
+    /// (Phaselock FOV kick, melee punch, explosion trauma, and eye-height offset).
+    pub fn combine_with_combat_impulse(
+        &self,
+        combat: &CameraImpulseSample,
+    ) -> CameraImpulseSample {
+        CameraImpulseSample {
+            fov_offset_deg: sanitize_finite(
+                self.sprint_fov_kick_deg + sanitize_finite(combat.fov_offset_deg, 0.0),
+                0.0,
+            ),
+            pitch_offset_deg: sanitize_finite(
+                self.total_pitch_offset_deg() + sanitize_finite(combat.pitch_offset_deg, 0.0),
+                0.0,
+            ),
+            yaw_offset_deg: sanitize_finite(combat.yaw_offset_deg, 0.0),
+            roll_offset_deg: sanitize_finite(
+                self.total_roll_offset_deg() + sanitize_finite(combat.roll_offset_deg, 0.0),
+                0.0,
+            ),
+            eye_height_offset_uu: sanitize_finite(
+                self.landing_z_offset_uu + sanitize_finite(combat.eye_height_offset_uu, 0.0),
+                0.0,
+            ),
+        }
+    }
+
+    /// Applies landing pitch nod and damage hit-flinch pitch/roll kicks onto `base`, clamping final
+    /// pitch to `[-PITCH_LIMIT, PITCH_LIMIT]` and roll to `[-ROLL_LIMIT, ROLL_LIMIT]`.
+    pub fn apply_to_rotator(&self, base: Rotator) -> Rotator {
+        self.to_impulse_sample().apply_to_rotator(base)
+    }
+}
+
+/// Critically-damped first-person camera feel controller providing:
+/// - **Landing camera dip**: spring-damped downward Z dip (`4..=14 uu`) + subtle pitch nod
+///   (`1..=3 deg`), clamped above knees and recovering smoothly in `~0.28 s`.
+/// - **Sprint FOV kick**: smooth `+5.0 deg` widening while `is_sprinting && !is_ads`, respecting
+///   user base FOV `70..=110 deg` with zero snap.
+/// - **Damage hit-flinch**: directional micro-roll/pitch kick (`<= 2.5 deg`), decaying over
+///   `~0.18 s` with rapid-gunfire suppression so repeated hits never spin or nauseate.
+/// - **Smooth ADS FOV transition**: exponentially damped interpolation between hipfire FOV and
+///   weapon zoom FOV with zero `NaN`/`Inf` on any `dt`.
+///
+/// Status: **UNVERIFIED** host camera feel stand-in (AI-assisted (Antigravity / Gemini 4 Neon)).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CameraFeelState {
+    base_fov_deg: f32,
+    sprint_fov_kick_deg: f32,
+    ads_fov_blend: f32,
+    smoothed_ads_zoom_fov_deg: f32,
+    max_safe_landing_dip_uu: f32,
+    landing_z_spring: CriticallyDampedSpring,
+    landing_pitch_spring: CriticallyDampedSpring,
+    flinch_pitch_spring: CriticallyDampedSpring,
+    flinch_roll_spring: CriticallyDampedSpring,
+    flinch_suppression: f32,
+}
+
+impl Default for CameraFeelState {
+    fn default() -> Self {
+        Self::new(DEFAULT_USER_BASE_FOV_DEG)
+    }
+}
+
+impl CameraFeelState {
+    /// Creates an idle camera feel controller configured for `base_fov_deg` (clamped to `70..=110`).
+    pub fn new(base_fov_deg: f32) -> Self {
+        let safe_base = sanitize_user_base_fov_deg(base_fov_deg);
+        Self {
+            base_fov_deg: safe_base,
+            sprint_fov_kick_deg: 0.0,
+            ads_fov_blend: 0.0,
+            smoothed_ads_zoom_fov_deg: 50.0_f32.min(safe_base),
+            max_safe_landing_dip_uu: LANDING_DIP_MAX_UU,
+            landing_z_spring: CriticallyDampedSpring::default(),
+            landing_pitch_spring: CriticallyDampedSpring::default(),
+            flinch_pitch_spring: CriticallyDampedSpring::default(),
+            flinch_roll_spring: CriticallyDampedSpring::default(),
+            flinch_suppression: 0.0,
+        }
+    }
+
+    /// Configured user base horizontal FOV in degrees (`70.0..=110.0`).
+    pub fn base_fov_deg(&self) -> f32 {
+        self.base_fov_deg
+    }
+
+    /// Updates the configured user base horizontal FOV in degrees (`70.0..=110.0`; ignores non-finite).
+    pub fn set_base_fov_deg(&mut self, base_fov_deg: f32) {
+        if base_fov_deg.is_finite() {
+            self.base_fov_deg = base_fov_deg.clamp(USER_BASE_FOV_MIN_DEG, USER_BASE_FOV_MAX_DEG);
+        }
+    }
+
+    /// Updates the maximum safe downward landing dip magnitude (uu, clamped to `0.0..=14.0`) so the
+    /// eye never clips below the pawn's knees (e.g. from [`crate::movement::safe_landing_dip_limit_for_mover`]).
+    pub fn set_max_safe_landing_dip_uu(&mut self, max_safe_dip_uu: f32) {
+        if max_safe_dip_uu.is_finite() {
+            let cap = max_safe_dip_uu.clamp(0.0, LANDING_DIP_MAX_UU);
+            self.max_safe_landing_dip_uu = cap;
+            let floor = -f64::from(cap);
+            if self.landing_z_spring.value < floor {
+                self.landing_z_spring.value = floor;
+                if self.landing_z_spring.velocity < 0.0 {
+                    self.landing_z_spring.velocity = 0.0;
+                }
+            }
+        }
+    }
+
+    /// Consumes `landing_impact_speed_uu_s` (from WA-9 `Mover` or
+    /// [`crate::movement::landing_impact_speed_from_events`]) and triggers a critically-damped
+    /// downward Z dip (`4..=14 uu`) plus subtle downward pitch nod (`1..=3 deg`), clamped to the
+    /// configured knee-clearance limit and recovering smoothly in `~0.28 s` (**UNVERIFIED**).
+    ///
+    /// Returns the target downward dip magnitude in uu (`0.0` if below threshold or invalid).
+    pub fn trigger_landing_dip(&mut self, landing_impact_speed_uu_s: f32) -> f32 {
+        self.trigger_landing_dip_with_clearance(
+            landing_impact_speed_uu_s,
+            self.max_safe_landing_dip_uu,
+        )
+    }
+
+    /// Like [`Self::trigger_landing_dip`], updating the knee-clearance dip cap simultaneously
+    /// (**UNVERIFIED**).
+    pub fn trigger_landing_dip_with_clearance(
+        &mut self,
+        landing_impact_speed_uu_s: f32,
+        max_safe_dip_uu: f32,
+    ) -> f32 {
+        self.set_max_safe_landing_dip_uu(max_safe_dip_uu);
+        if !landing_impact_speed_uu_s.is_finite()
+            || landing_impact_speed_uu_s < LANDING_DIP_MIN_IMPACT_SPEED_UU_S
+        {
+            return 0.0;
+        }
+        let span = LANDING_DIP_MAX_IMPACT_SPEED_UU_S - LANDING_DIP_MIN_IMPACT_SPEED_UU_S;
+        let t = ((landing_impact_speed_uu_s - LANDING_DIP_MIN_IMPACT_SPEED_UU_S) / span)
+            .clamp(0.0, 1.0);
+        let raw_dip = LANDING_DIP_MIN_UU + (LANDING_DIP_MAX_UU - LANDING_DIP_MIN_UU) * t;
+        let target_dip = raw_dip.min(self.max_safe_landing_dip_uu);
+        if target_dip <= 0.0 {
+            return 0.0;
+        }
+        let pitch_scale = if raw_dip > 1e-5 {
+            (target_dip / raw_dip).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let target_nod =
+            (LANDING_PITCH_NOD_MIN_DEG + (LANDING_PITCH_NOD_MAX_DEG - LANDING_PITCH_NOD_MIN_DEG) * t)
+                * pitch_scale;
+
+        let omega = CRITICALLY_DAMPED_T95_PRODUCT / f64::from(LANDING_DIP_RECOVERY_SEC);
+        let max_dip_f64 = f64::from(self.max_safe_landing_dip_uu);
+        let z_headroom = (max_dip_f64 + self.landing_z_spring.value).clamp(0.0, max_dip_f64);
+        let z_impulse = -f64::from(target_dip) * omega * std::f64::consts::E;
+        let z_min_vel = -z_headroom * omega * std::f64::consts::E;
+        self.landing_z_spring.velocity =
+            (self.landing_z_spring.velocity + z_impulse).max(z_min_vel);
+
+        let max_nod_f64 = f64::from(LANDING_PITCH_NOD_MAX_DEG);
+        let pitch_headroom =
+            (max_nod_f64 + self.landing_pitch_spring.value).clamp(0.0, max_nod_f64);
+        let pitch_impulse = -f64::from(target_nod) * omega * std::f64::consts::E;
+        let pitch_min_vel = -pitch_headroom * omega * std::f64::consts::E;
+        self.landing_pitch_spring.velocity =
+            (self.landing_pitch_spring.velocity + pitch_impulse).max(pitch_min_vel);
+
+        target_dip
+    }
+
+    /// Consumes a [`crate::movement::MovementCameraTelemetry`] snapshot, updating knee-clearance
+    /// dip bounds and triggering a landing dip when `telemetry.landing_impact_speed_uu_s > 0.0`.
+    pub fn consume_movement_telemetry(
+        &mut self,
+        telemetry: &crate::movement::MovementCameraTelemetry,
+    ) -> f32 {
+        self.trigger_landing_dip_with_clearance(
+            telemetry.landing_impact_speed_uu_s,
+            telemetry.safe_max_landing_dip_uu,
+        )
+    }
+
+    /// Triggers a short directional micro-roll/pitch damage hit-flinch (`<= 2.5 deg`, decaying
+    /// over `~0.18 s`), damped by rapid-gunfire suppression so automatic fire never spins or
+    /// nauseates the player (**UNVERIFIED**).
+    ///
+    /// - `right_component`: `> 0` hit originated from the player's right (tilts camera roll
+    ///   counter-clockwise / negative); `< 0` hit originated from the left (positive roll).
+    /// - `forward_component`: `> 0` hit originated from ahead (pitches slightly upward); `< 0` hit
+    ///   originated from behind (pitches slightly downward).
+    /// - `intensity`: normalized severity in `0.0..=1.0`.
+    pub fn trigger_damage_flinch(
+        &mut self,
+        right_component: f32,
+        forward_component: f32,
+        intensity: f32,
+    ) {
+        if !intensity.is_finite() || intensity <= 0.0 {
+            return;
+        }
+        let r = f64::from(sanitize_finite(right_component, 0.0));
+        let f = f64::from(sanitize_finite(forward_component, 0.0));
+        let norm_sq = r * r + f * f;
+        let (pitch_dir, roll_dir) = if norm_sq.is_finite() && norm_sq > 1e-10 {
+            let inv = 1.0 / sqrt_f64(norm_sq);
+            (f * inv, -r * inv)
+        } else {
+            // Non-directional damage (DOT/splash): subtle upward nudge, zero roll to prevent spin.
+            (0.5, 0.0)
+        };
+
+        let attenuation = 1.0
+            - f64::from(DAMAGE_FLINCH_MAX_ATTENUATION)
+                * f64::from(self.flinch_suppression.clamp(0.0, 1.0));
+        let peak_deg = f64::from(intensity.clamp(0.0, 1.0))
+            * f64::from(DAMAGE_FLINCH_MAX_DEG)
+            * attenuation;
+        self.flinch_suppression =
+            (self.flinch_suppression + DAMAGE_FLINCH_SUPPRESSION_PER_HIT).clamp(0.0, 1.0);
+
+        let omega = CRITICALLY_DAMPED_T95_PRODUCT / f64::from(DAMAGE_FLINCH_RECOVERY_SEC);
+        let max_vel = f64::from(DAMAGE_FLINCH_MAX_DEG) * omega * std::f64::consts::E;
+        let vp = self.flinch_pitch_spring.velocity + pitch_dir * peak_deg * omega * std::f64::consts::E;
+        let vr = self.flinch_roll_spring.velocity + roll_dir * peak_deg * omega * std::f64::consts::E;
+        let v_sq = vp * vp + vr * vr;
+        if v_sq.is_finite() && v_sq > max_vel * max_vel {
+            let scale = max_vel / sqrt_f64(v_sq);
+            self.flinch_pitch_spring.velocity = vp * scale;
+            self.flinch_roll_spring.velocity = vr * scale;
+        } else if v_sq.is_finite() {
+            self.flinch_pitch_spring.velocity = vp;
+            self.flinch_roll_spring.velocity = vr;
+        }
+    }
+
+    /// World-space convenience wrapper for [`Self::trigger_damage_flinch`] projecting
+    /// `damage_origin - camera_pos` into the player's local `(right, forward)` plane given
+    /// `camera_yaw_rad` (UE3 Z-up: yaw `0` faces `+X`, `+pi/2` faces `+Y`; **UNVERIFIED**).
+    pub fn trigger_damage_flinch_world(
+        &mut self,
+        camera_pos: Vec3,
+        camera_yaw_rad: f32,
+        damage_origin: Vec3,
+        intensity: f32,
+    ) {
+        if !camera_pos.iter().all(|v| v.is_finite())
+            || !damage_origin.iter().all(|v| v.is_finite())
+            || !camera_yaw_rad.is_finite()
+        {
+            return;
+        }
+        let dx = f64::from(damage_origin[0]) - f64::from(camera_pos[0]);
+        let dy = f64::from(damage_origin[1]) - f64::from(camera_pos[1]);
+        let cy = cos_f64(f64::from(camera_yaw_rad));
+        let sy = sin_f64(f64::from(camera_yaw_rad));
+        // Forward = (cos yaw, sin yaw); Right (UE3 left-handed XY) = (-sin yaw, cos yaw).
+        let forward = (dx * cy + dy * sy) as f32;
+        let right = (-dx * sy + dy * cy) as f32;
+        self.trigger_damage_flinch(right, forward, intensity);
+    }
+
+    /// True while any landing dip, damage flinch, sprint FOV kick, or ADS blend is non-zero.
+    pub fn is_active(&self) -> bool {
+        self.landing_z_spring.is_active()
+            || self.landing_pitch_spring.is_active()
+            || self.flinch_pitch_spring.is_active()
+            || self.flinch_roll_spring.is_active()
+            || self.sprint_fov_kick_deg.abs() > 1e-4
+            || self.ads_fov_blend > 1e-4
+    }
+
+    /// Resets all transient camera feel springs, flinch, sprint FOV kick, and ADS blend while
+    /// preserving the user's configured [`Self::base_fov_deg`].
+    pub fn reset(&mut self) {
+        self.sprint_fov_kick_deg = 0.0;
+        self.ads_fov_blend = 0.0;
+        self.landing_z_spring.reset();
+        self.landing_pitch_spring.reset();
+        self.flinch_pitch_spring.reset();
+        self.flinch_roll_spring.reset();
+        self.flinch_suppression = 0.0;
+    }
+
+    /// Evaluates the current finite [`CameraFeelSample`] without advancing timers (**UNVERIFIED**).
+    pub fn sample(&self) -> CameraFeelSample {
+        let base = sanitize_user_base_fov_deg(self.base_fov_deg);
+        let sprint_kick = sanitize_finite(self.sprint_fov_kick_deg, 0.0)
+            .clamp(0.0, SPRINT_FOV_KICK_DEG);
+        let ads_blend = sanitize_finite(self.ads_fov_blend, 0.0).clamp(0.0, 1.0);
+        let zoom_fov = sanitize_ads_render_fov_deg(self.smoothed_ads_zoom_fov_deg, base)
+            .min(base);
+        let hipfire_fov = (base + sprint_kick).clamp(USER_BASE_FOV_MIN_DEG, CAMERA_FOV_MAX_DEG);
+        let effective_fov_deg =
+            (hipfire_fov + (zoom_fov - hipfire_fov) * ads_blend)
+                .clamp(ADS_FOV_MIN_DEG, CAMERA_FOV_MAX_DEG);
+
+        let landing_z_offset_uu = sanitize_finite(self.landing_z_spring.value as f32, 0.0)
+            .clamp(-self.max_safe_landing_dip_uu, 0.0);
+        let landing_pitch_offset_deg =
+            sanitize_finite(self.landing_pitch_spring.value as f32, 0.0)
+                .clamp(-LANDING_PITCH_NOD_MAX_DEG, 0.0);
+        let flinch_pitch_offset_deg = sanitize_finite(self.flinch_pitch_spring.value as f32, 0.0)
+            .clamp(-DAMAGE_FLINCH_MAX_DEG, DAMAGE_FLINCH_MAX_DEG);
+        let flinch_roll_offset_deg = sanitize_finite(self.flinch_roll_spring.value as f32, 0.0)
+            .clamp(-DAMAGE_FLINCH_MAX_DEG, DAMAGE_FLINCH_MAX_DEG);
+
+        CameraFeelSample {
+            effective_fov_deg,
+            sprint_fov_kick_deg: sprint_kick,
+            ads_fov_blend: ads_blend,
+            landing_z_offset_uu,
+            landing_pitch_offset_deg,
+            flinch_pitch_offset_deg,
+            flinch_roll_offset_deg,
+        }
+    }
+
+    /// Advances critically-damped landing dip, damage hit-flinch, sprint FOV kick, and ADS FOV
+    /// interpolation by `dt_sec`, returning a guaranteed-finite [`CameraFeelSample`].
+    /// Non-finite or non-positive `dt_sec` leaves spring/filter timers unchanged (**UNVERIFIED**).
+    pub fn tick(&mut self, input: &CameraFeelInput, dt_sec: f32) -> CameraFeelSample {
+        if input.base_fov_deg.is_finite() {
+            self.base_fov_deg =
+                input.base_fov_deg.clamp(USER_BASE_FOV_MIN_DEG, USER_BASE_FOV_MAX_DEG);
+        }
+        let safe_zoom_target =
+            sanitize_ads_render_fov_deg(input.ads_zoom_fov_deg, self.base_fov_deg)
+                .min(self.base_fov_deg);
+
+        if dt_sec.is_finite() && dt_sec > 0.0 {
+            let dt = f64::from(dt_sec).min(10.0);
+
+            // 1. Sprint FOV kick (+5.0 deg while sprinting and NOT aiming down sights).
+            let target_sprint_kick = if input.is_sprinting && !input.is_ads {
+                f64::from(SPRINT_FOV_KICK_DEG)
+            } else {
+                0.0
+            };
+            let sprint_prod = (f64::from(SPRINT_FOV_SMOOTH_RATE) * dt).min(40.0);
+            let sprint_alpha = (1.0 - exp_f64(-sprint_prod)).clamp(0.0, 1.0);
+            let next_kick = f64::from(self.sprint_fov_kick_deg)
+                + (target_sprint_kick - f64::from(self.sprint_fov_kick_deg)) * sprint_alpha;
+            self.sprint_fov_kick_deg = if !next_kick.is_finite()
+                || (next_kick - target_sprint_kick).abs() < 1e-4
+            {
+                target_sprint_kick as f32
+            } else {
+                (next_kick as f32).clamp(0.0, SPRINT_FOV_KICK_DEG)
+            };
+
+            // 2. Smooth exponentially damped ADS FOV transition.
+            if self.ads_fov_blend <= 1e-4 && !input.is_ads {
+                self.smoothed_ads_zoom_fov_deg = safe_zoom_target;
+            } else {
+                self.smoothed_ads_zoom_fov_deg = damp_ads_fov_deg(
+                    self.smoothed_ads_zoom_fov_deg,
+                    safe_zoom_target,
+                    ADS_FOV_SMOOTH_RATE,
+                    dt as f32,
+                )
+                .min(self.base_fov_deg);
+            }
+            let target_ads = if input.is_ads { 1.0 } else { 0.0 };
+            let ads_prod = (f64::from(ADS_FOV_SMOOTH_RATE) * dt).min(40.0);
+            let ads_alpha = (1.0 - exp_f64(-ads_prod)).clamp(0.0, 1.0);
+            let next_ads = f64::from(self.ads_fov_blend)
+                + (target_ads - f64::from(self.ads_fov_blend)) * ads_alpha;
+            self.ads_fov_blend =
+                if !next_ads.is_finite() || (next_ads - target_ads).abs() < 1e-4 {
+                    target_ads as f32
+                } else {
+                    (next_ads as f32).clamp(0.0, 1.0)
+                };
+
+            // 3. Critically-damped landing Z dip & pitch nod (~0.28 s recovery, clamped above knees).
+            let omega_land = CRITICALLY_DAMPED_T95_PRODUCT / f64::from(LANDING_DIP_RECOVERY_SEC);
+            self.landing_z_spring.step(omega_land, dt);
+            let z_floor = -f64::from(self.max_safe_landing_dip_uu);
+            if self.landing_z_spring.value < z_floor {
+                self.landing_z_spring.value = z_floor;
+                if self.landing_z_spring.velocity < 0.0 {
+                    self.landing_z_spring.velocity = 0.0;
+                }
+            } else if self.landing_z_spring.value > 0.0 {
+                self.landing_z_spring.value = 0.0;
+                if self.landing_z_spring.velocity > 0.0 {
+                    self.landing_z_spring.velocity = 0.0;
+                }
+            }
+            self.landing_pitch_spring.step(omega_land, dt);
+            let pitch_floor = -f64::from(LANDING_PITCH_NOD_MAX_DEG);
+            if self.landing_pitch_spring.value < pitch_floor {
+                self.landing_pitch_spring.value = pitch_floor;
+                if self.landing_pitch_spring.velocity < 0.0 {
+                    self.landing_pitch_spring.velocity = 0.0;
+                }
+            } else if self.landing_pitch_spring.value > 0.0 {
+                self.landing_pitch_spring.value = 0.0;
+                if self.landing_pitch_spring.velocity > 0.0 {
+                    self.landing_pitch_spring.velocity = 0.0;
+                }
+            }
+
+            // 4. Critically-damped damage hit-flinch (~0.18 s recovery, strict <= 2.5 deg vector bound).
+            let omega_flinch =
+                CRITICALLY_DAMPED_T95_PRODUCT / f64::from(DAMAGE_FLINCH_RECOVERY_SEC);
+            self.flinch_pitch_spring.step(omega_flinch, dt);
+            self.flinch_roll_spring.step(omega_flinch, dt);
+            let fp = self.flinch_pitch_spring.value;
+            let fr = self.flinch_roll_spring.value;
+            let mag_sq = fp * fp + fr * fr;
+            let max_flinch = f64::from(DAMAGE_FLINCH_MAX_DEG);
+            if mag_sq.is_finite() && mag_sq > max_flinch * max_flinch {
+                let scale = max_flinch / sqrt_f64(mag_sq);
+                self.flinch_pitch_spring.value = fp * scale;
+                self.flinch_roll_spring.value = fr * scale;
+            }
+            let supp_prod = (f64::from(DAMAGE_FLINCH_SUPPRESSION_DECAY_RATE) * dt).min(40.0);
+            let supp_keep = exp_f64(-supp_prod);
+            self.flinch_suppression = (f64::from(self.flinch_suppression) * supp_keep) as f32;
+            if !self.flinch_suppression.is_finite() || self.flinch_suppression < 1e-4 {
+                self.flinch_suppression = 0.0;
+            }
+        }
+        self.sample()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1026,5 +1692,254 @@ mod tests {
         assert!((pose.fov_deg - 92.5).abs() < 1e-4);
         assert!(pose.view_projection(1280, 720).unwrap().is_finite());
         assert!(cam.view_projection_with_fov(1280, 720, f32::NAN).unwrap().is_finite());
+    }
+
+    #[test]
+    fn landing_dip_scales_with_impact_clamps_safely_and_recovers_in_0_28s() {
+        let dt = 1.0_f32 / 60.0;
+        let idle = CameraFeelInput::default();
+
+        // Below threshold (< 120 uu/s) and non-finite inputs trigger zero dip.
+        let mut quiet = CameraFeelState::new(90.0);
+        assert_eq!(quiet.trigger_landing_dip(0.0), 0.0);
+        assert_eq!(quiet.trigger_landing_dip(119.0), 0.0);
+        assert_eq!(quiet.trigger_landing_dip(f32::NAN), 0.0);
+        assert_eq!(quiet.trigger_landing_dip(-500.0), 0.0);
+        assert!(!quiet.is_active());
+
+        // Gentle vs heavy landing scale proportionally in ~4..14 uu and ~1..3 deg pitch nod.
+        let run_landing = |impact_speed: f32, max_safe_dip: f32| -> (f32, f32, f32, f32) {
+            let mut feel = CameraFeelState::new(90.0);
+            let target = feel.trigger_landing_dip_with_clearance(impact_speed, max_safe_dip);
+            assert!(target > 0.0);
+            let mut max_z_dip = 0.0_f32;
+            let mut max_pitch_nod = 0.0_f32;
+            let mut at_0_28s = 0.0_f32;
+            for step in 1..=36 {
+                let s = feel.tick(&idle, dt);
+                assert!(s.is_finite());
+                assert!(
+                    s.landing_z_offset_uu <= 0.0 && s.landing_z_offset_uu >= -max_safe_dip - 1e-4,
+                    "dip out of knee-safe bounds: {:?}",
+                    s.landing_z_offset_uu
+                );
+                assert!(
+                    s.landing_pitch_offset_deg <= 0.0
+                        && s.landing_pitch_offset_deg >= -LANDING_PITCH_NOD_MAX_DEG - 1e-4,
+                    "pitch nod out of bounds: {:?}",
+                    s.landing_pitch_offset_deg
+                );
+                max_z_dip = max_z_dip.max(-s.landing_z_offset_uu);
+                max_pitch_nod = max_pitch_nod.max(-s.landing_pitch_offset_deg);
+                if step == 17 {
+                    // 17 / 60 ~= 0.283 s.
+                    at_0_28s = -s.landing_z_offset_uu;
+                }
+            }
+            let settled = feel.tick(&idle, 0.5);
+            assert_eq!(settled.landing_z_offset_uu, 0.0);
+            assert_eq!(settled.landing_pitch_offset_deg, 0.0);
+            (target, max_z_dip, max_pitch_nod, at_0_28s)
+        };
+
+        let (_, light_dip, light_nod, light_028) = run_landing(150.0, LANDING_DIP_MAX_UU);
+        let (_, jump_dip, jump_nod, _) = run_landing(630.0, LANDING_DIP_MAX_UU);
+        let (_, heavy_dip, heavy_nod, heavy_028) = run_landing(1500.0, LANDING_DIP_MAX_UU);
+
+        assert!(light_dip >= 3.8 && light_dip <= 5.0, "light_dip={light_dip:?}");
+        assert!(jump_dip > light_dip + 2.0 && jump_dip < heavy_dip - 2.0, "jump_dip={jump_dip:?}");
+        assert!(heavy_dip >= 13.5 && heavy_dip <= 14.01, "heavy_dip={heavy_dip:?}");
+        assert!(light_nod >= 0.9 && light_nod <= 1.3, "light_nod={light_nod:?}");
+        assert!(jump_nod > light_nod && jump_nod < heavy_nod, "jump_nod={jump_nod:?}");
+        assert!(heavy_nod >= 2.8 && heavy_nod <= 3.01, "heavy_nod={heavy_nod:?}");
+        // Critically damped: >90% recovered by 0.28 s.
+        assert!(heavy_028 < heavy_dip * 0.10, "heavy_028={heavy_028:?} heavy_dip={heavy_dip:?}");
+        assert!(light_028 < light_dip * 0.10, "light_028={light_028:?} light_dip={light_dip:?}");
+
+        // Tight knee-clearance cap (e.g. eye only 5 uu above knees) clamps dip safely to <= 5 uu.
+        let (clamped_target, clamped_dip, _, _) = run_landing(2000.0, 5.0);
+        assert!((clamped_target - 5.0).abs() < 1e-4);
+        assert!(clamped_dip <= 5.01, "clamped_dip={clamped_dip:?}");
+
+        // Repeated rapid landings stay clamped within knee clearance.
+        let mut hop = CameraFeelState::new(90.0);
+        for _ in 0..8 {
+            hop.trigger_landing_dip_with_clearance(1800.0, 6.0);
+            let s = hop.tick(&idle, dt);
+            assert!(s.landing_z_offset_uu >= -6.01 && s.landing_z_offset_uu <= 0.0);
+        }
+    }
+
+    #[test]
+    fn sprint_fov_widens_smoothly_by_5_deg_respects_user_base_and_yields_to_ads() {
+        let dt = 1.0_f32 / 60.0;
+
+        // Works across the full user-configured base FOV range 70..=110 deg.
+        for base in [70.0_f32, 90.0, 110.0] {
+            let mut feel = CameraFeelState::new(base);
+            let sprint_in = CameraFeelInput {
+                base_fov_deg: base,
+                is_sprinting: true,
+                is_ads: false,
+                ads_zoom_fov_deg: 45.0,
+            };
+
+            // First frame advances smoothly with zero snap to +5.0.
+            let s1 = feel.tick(&sprint_in, dt);
+            assert!(
+                s1.sprint_fov_kick_deg > 0.2 && s1.sprint_fov_kick_deg < SPRINT_FOV_KICK_DEG * 0.5,
+                "must ease smoothly without snapping: {:?}",
+                s1.sprint_fov_kick_deg
+            );
+            assert!((s1.effective_fov_deg - (base + s1.sprint_fov_kick_deg)).abs() < 1e-4);
+
+            // Converges cleanly to base + 5.0 deg.
+            let mut prev = s1.effective_fov_deg;
+            for _ in 0..90 {
+                let s = feel.tick(&sprint_in, dt);
+                assert!(s.effective_fov_deg >= prev - 1e-5);
+                prev = s.effective_fov_deg;
+            }
+            assert!(
+                (prev - (base + SPRINT_FOV_KICK_DEG)).abs() < 1e-3,
+                "expected base+5 for base={base:?}, got {prev:?}"
+            );
+
+            // Entering ADS while sprinting overrides sprint FOV kick and zooms smoothly to 45 deg.
+            let ads_sprint_in = CameraFeelInput {
+                base_fov_deg: base,
+                is_sprinting: true,
+                is_ads: true,
+                ads_zoom_fov_deg: 45.0,
+            };
+            let first_ads = feel.tick(&ads_sprint_in, dt);
+            assert!(
+                first_ads.effective_fov_deg < prev && first_ads.effective_fov_deg > 45.0,
+                "ADS transition must be smooth with zero snap: {:?}",
+                first_ads.effective_fov_deg
+            );
+            assert!(first_ads.sprint_fov_kick_deg < SPRINT_FOV_KICK_DEG);
+
+            for _ in 0..90 {
+                feel.tick(&ads_sprint_in, dt);
+            }
+            let full_ads = feel.sample();
+            assert!((full_ads.effective_fov_deg - 45.0).abs() < 1e-3, "full_ads={full_ads:?}");
+            assert!(full_ads.sprint_fov_kick_deg < 1e-3);
+
+            // Releasing ADS and sprint returns cleanly to configured base FOV.
+            let hip_in = CameraFeelInput {
+                base_fov_deg: base,
+                is_sprinting: false,
+                is_ads: false,
+                ads_zoom_fov_deg: 45.0,
+            };
+            for _ in 0..90 {
+                feel.tick(&hip_in, dt);
+            }
+            let back_hip = feel.sample();
+            assert!(
+                (back_hip.effective_fov_deg - base).abs() < 1e-3,
+                "expected return to base={base:?}, got {:?}",
+                back_hip.effective_fov_deg
+            );
+        }
+    }
+
+    #[test]
+    fn damage_flinch_is_directional_bounded_and_anti_nausea_under_rapid_gunfire() {
+        let dt = 1.0_f32 / 60.0;
+        let idle = CameraFeelInput::default();
+
+        // Hit from right produces negative roll; mirror hit from left produces positive roll.
+        let mut right_hit = CameraFeelState::new(90.0);
+        right_hit.trigger_damage_flinch(1.0, 0.0, 1.0);
+        let mut left_hit = CameraFeelState::new(90.0);
+        left_hit.trigger_damage_flinch(-1.0, 0.0, 1.0);
+
+        let sr = right_hit.tick(&idle, 0.032);
+        let sl = left_hit.tick(&idle, 0.032);
+        assert!(sr.flinch_roll_offset_deg < -1.5 && sr.flinch_roll_offset_deg >= -DAMAGE_FLINCH_MAX_DEG - 1e-4);
+        assert!(sl.flinch_roll_offset_deg > 1.5 && sl.flinch_roll_offset_deg <= DAMAGE_FLINCH_MAX_DEG + 1e-4);
+        assert!((sr.flinch_roll_offset_deg + sl.flinch_roll_offset_deg).abs() < 1e-4);
+
+        // Decays over ~0.18 s (>90% recovered).
+        let after_018 = right_hit.tick(&idle, 0.148);
+        assert!(
+            after_018.flinch_roll_offset_deg.abs() < DAMAGE_FLINCH_MAX_DEG * 0.12,
+            "flinch should mostly decay in 0.18 s: {:?}",
+            after_018.flinch_roll_offset_deg
+        );
+        let settled = right_hit.tick(&idle, 0.35);
+        assert_eq!(settled.flinch_roll_offset_deg, 0.0);
+        assert_eq!(settled.flinch_pitch_offset_deg, 0.0);
+
+        // Sustained rapid automatic gunfire (30 hits in 0.5 s) stays strictly <= 2.5 deg and damped.
+        let mut rapid = CameraFeelState::new(90.0);
+        for i in 0..30 {
+            let side = if i % 2 == 0 { 1.0 } else { -1.0 };
+            rapid.trigger_damage_flinch(side, 0.4, 1.0);
+            let s = rapid.tick(&idle, dt);
+            assert!(s.is_finite());
+            let mag = sqrt_f64(
+                f64::from(s.flinch_pitch_offset_deg) * f64::from(s.flinch_pitch_offset_deg)
+                    + f64::from(s.flinch_roll_offset_deg) * f64::from(s.flinch_roll_offset_deg),
+            ) as f32;
+            assert!(
+                mag <= DAMAGE_FLINCH_MAX_DEG + 1e-3,
+                "rapid gunfire exceeded max flinch bound: mag={mag:?}"
+            );
+        }
+
+        // World-space direction helper: attacker directly to player's right (+Y when yaw = 0).
+        let mut world_hit = CameraFeelState::new(90.0);
+        world_hit.trigger_damage_flinch_world([0.0, 0.0, 0.0], 0.0, [0.0, 200.0, 0.0], 0.8);
+        let sw = world_hit.tick(&idle, 0.032);
+        assert!(sw.flinch_roll_offset_deg < -1.0);
+        assert!(sw.flinch_pitch_offset_deg.abs() < 1e-3);
+    }
+
+    #[test]
+    fn smooth_ads_fov_and_feel_state_never_produce_nan_on_extreme_dt() {
+        for bad_dt in [
+            0.0_f32,
+            -0.016,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            1e-9,
+            100.0,
+            f32::MAX,
+        ] {
+            let out = damp_ads_fov_deg(90.0, 32.0, ADS_FOV_SMOOTH_RATE, bad_dt);
+            assert!(
+                out.is_finite() && out >= ADS_FOV_MIN_DEG && out <= CAMERA_FOV_MAX_DEG,
+                "bad_dt={bad_dt:?} out={out:?}"
+            );
+        }
+        assert!(damp_ads_fov_deg(f32::NAN, f32::INFINITY, f32::NAN, 0.016).is_finite());
+
+        // Extreme dt values never poison CameraFeelState even with active springs.
+        let mut feel = CameraFeelState::new(95.0);
+        feel.trigger_landing_dip(900.0);
+        feel.trigger_damage_flinch(0.7, 0.7, 1.0);
+        let toxic_input = CameraFeelInput {
+            base_fov_deg: f32::NAN,
+            is_sprinting: true,
+            is_ads: true,
+            ads_zoom_fov_deg: f32::INFINITY,
+        };
+        for dt in [f32::NAN, f32::NEG_INFINITY, f32::INFINITY, -1.0, 0.0, f32::MAX] {
+            let s = feel.tick(&toxic_input, dt);
+            assert!(s.is_finite(), "non-finite sample for dt={dt:?}: {s:?}");
+        }
+
+        // Compose with CombatCameraFeel cleanly.
+        let mut combat = CombatCameraFeel::new();
+        combat.trigger_phaselock_pulse();
+        let combined = feel.sample().combine_with_combat_impulse(&combat.sample());
+        assert!(combined.is_finite());
+        let rot = feel.sample().apply_to_rotator(Rotator::new(15900, 0, 0));
+        assert!(rot.pitch <= PITCH_LIMIT as i32 && rot.pitch >= -(PITCH_LIMIT as i32));
     }
 }
