@@ -416,7 +416,7 @@ pub fn normalize_boss_slug(raw: &str) -> String {
         "captainflint" | "captainflynt" | "flynt" | "flint" => {
             return "captain_flynt".to_string();
         }
-        "sirhammerlock" | "hammerlock" => return "sir_hammerlock".to_string(),
+        "sirhammerlock" | "hammerlock" | "hammerlockr" => return "sir_hammerlock".to_string(),
         "badmaw" | "badmaw2" => return "bad_maw".to_string(),
         "midgemong" => return "midge_mong".to_string(),
         "docmercy" => return "doc_mercy".to_string(),
@@ -2589,6 +2589,112 @@ mod tests {
         assert!(
             top_alpha_px < 400_000 && bottom_alpha_px < 400_000,
             "background outside lettering must remain transparent (no opaque black box!)"
+        );
+    }
+
+    #[test]
+    fn normalize_boss_slug_handles_hammerlock_typo_and_ch2_bosses() {
+        assert_eq!(normalize_boss_slug("Hammerlockr"), "sir_hammerlock");
+        assert_eq!(normalize_boss_slug("SirHammerlock"), "sir_hammerlock");
+        assert_eq!(normalize_boss_slug("BoomBoom"), "boom_bewm");
+        assert_eq!(normalize_boss_slug("Flynt"), "captain_flynt");
+        assert_eq!(normalize_boss_slug("CaptainFlint"), "captain_flynt");
+    }
+
+    #[test]
+    #[ignore = "requires local Borderlands 2 installation (SouthernShelf_Dynamic.upk + Textures.tfc)"]
+    fn local_install_loads_southern_shelf_titlecard_textures() {
+        let default_root = PathBuf::from(
+            std::env::var("BL2_INSTALL_ROOT").unwrap_or_else(|_| {
+                r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2".to_string()
+            }),
+        );
+        let cards = load_titlecards_for_map(&default_root, "SouthernShelf_P");
+        assert!(
+            cards.len() >= 3,
+            "SouthernShelf_Dynamic.upk must decode at least 3 titlecards, got {}",
+            cards.len()
+        );
+
+        for slug in ["boom_bewm", "captain_flynt", "sir_hammerlock"] {
+            let assets = cards
+                .get(slug)
+                .unwrap_or_else(|| panic!("SouthernShelf_Dynamic.upk missing titlecard for {slug}"));
+            assert_eq!(assets.boss_slug, slug);
+            assert_eq!(
+                (assets.names_texture.width, assets.names_texture.height),
+                (1024, 1024),
+                "{slug} names_texture must decode at 1024x1024"
+            );
+            let bg = assets
+                .background_texture
+                .as_ref()
+                .unwrap_or_else(|| panic!("{slug} background_texture must decode"));
+            assert_eq!(
+                (bg.width, bg.height),
+                (1024, 512),
+                "{slug} background_texture must decode at 1024x512"
+            );
+            let grunge = assets
+                .shared_grunge_texture
+                .as_ref()
+                .expect("Tex_TCBackground must decode");
+            assert_eq!((grunge.width, grunge.height), (1024, 512));
+
+            let top_alpha_px = assets.names_texture.count_decoded_alpha_pixels(
+                0,
+                512,
+                &assets.title_params,
+                0.1,
+            );
+            let bottom_alpha_px = assets.names_texture.count_decoded_alpha_pixels(
+                512,
+                1024,
+                &assets.flavor_params,
+                0.1,
+            );
+            println!(
+                "Loaded {} from {}: names={}x{} (top_alpha_px={}, bottom_alpha_px={}), bg={}x{}, grunge={}x{}, title_color_a={:?}, flavor_color_a={:?}, flavor_top_bottom={}, splat_color={:?}",
+                assets.boss_slug,
+                assets.source_package,
+                assets.names_texture.width,
+                assets.names_texture.height,
+                top_alpha_px,
+                bottom_alpha_px,
+                bg.width,
+                bg.height,
+                grunge.width,
+                grunge.height,
+                assets.title_params.color_a,
+                assets.flavor_params.color_a,
+                assets.flavor_params.top_bottom,
+                assets.background_params.splat_color,
+            );
+            assert!(
+                top_alpha_px > 10_000,
+                "{slug} top half (title art) must have non-zero decoded alpha pixels, got {top_alpha_px}"
+            );
+            assert!(
+                bottom_alpha_px > 10_000,
+                "{slug} bottom half (flavor art) must have non-zero decoded alpha pixels, got {bottom_alpha_px}"
+            );
+            assert!(
+                top_alpha_px < 450_000 && bottom_alpha_px < 450_000,
+                "{slug} background outside lettering must remain transparent"
+            );
+        }
+
+        // Verify `Mati_TCText_HammerlockrB` flavor params loaded onto `sir_hammerlock`.
+        let hl = &cards["sir_hammerlock"];
+        assert!(
+            hl.flavor_params.top_bottom >= 0.5,
+            "Mati_TCText_HammerlockrB must select bottom half (top_bottom >= 0.5), got {}",
+            hl.flavor_params.top_bottom
+        );
+        assert_ne!(
+            hl.flavor_params,
+            TcTextOverlayParams::default_flavor(),
+            "Mati_TCText_HammerlockrB MIC parameters must override default flavor params"
         );
     }
 }
