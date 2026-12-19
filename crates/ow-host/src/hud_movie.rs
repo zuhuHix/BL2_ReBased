@@ -1695,6 +1695,26 @@ fn format_willow_body_html(text: &str, size_px: u32, color_hex: &str, align: &st
 /// (`docs/verification/NATIVE_HUD_RING_AND_NOTIFICATIONS.md`; **UNVERIFIED** live).
 pub const WORLD_DISCOVERY_DISP_HEIGHT_PAD: f64 = 30.0;
 
+/// Auto-expire display duration in seconds for a single `p1.WorldDiscovery` banner (`sequence_id`)
+/// so area discovery banners (`YOU HAVE DISCOVERED ...`) hide cleanly (`"stop"` + `_visible = false`)
+/// after ~3.5 s rather than sticking indefinitely while walking around (lane W4-ECHO-TRACKER-OVERLAP,
+/// AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** live).
+pub const HUD_WORLD_DISCOVERY_AUTO_EXPIRE_SEC: f32 = 3.5;
+
+/// Minimum downward clearance shift (in `p1` / 720p stage pixels) applied to
+/// `p1.MissionNotifications._y` while `p1.minimapEcho.echo` is active so ECHO caller portraits
+/// never slice across mission titles or objectives (lane W4-ECHO-TRACKER-OVERLAP,
+/// AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** live).
+pub const HUD_MISSION_TRACKER_ECHO_SHIFT_Y: f64 = 92.0;
+
+/// Extra vertical clearance margin (in `p1` stage pixels) added below `p1.minimapEcho.echo`'s
+/// measured bottom edge when computing dynamic mission-tracker clearance (**UNVERIFIED** live).
+pub const HUD_MISSION_TRACKER_ECHO_CLEARANCE_PAD: f64 = 16.0;
+
+/// Upper bound on dynamic downward shift applied to `p1.MissionNotifications._y` while an ECHO
+/// portrait is active so unexpected movie bounds cannot push the tracker off-screen (**UNVERIFIED**).
+const HUD_MISSION_TRACKER_ECHO_MAX_SHIFT_Y: f64 = 200.0;
+
 /// Default English banner header for first-time `p1.WorldDiscovery` when `discovered_label` is `None`
 /// (**UNVERIFIED** live; real game reads localized `WillowMenu.WorldDiscovery`).
 pub const DEFAULT_WORLD_DISCOVERY_LABEL: &str = "YOU HAVE DISCOVERED";
@@ -3163,6 +3183,15 @@ pub struct Bl2HudDriver {
     reload_strings: HudReloadPromptStrings,
     reload_prompt_reapply_ticks: u8,
     reload_prompt_check_due: bool,
+    /// Captured unshifted baseline `p1.MissionNotifications._y` (booted / post-3D-turn) so
+    /// [`Self::sync_mission_notifications_echo_offset`] shifts cleanly below `p1.minimapEcho.echo`
+    /// while an ECHO call is active and restores the exact baseline when it hides (**UNVERIFIED** live).
+    mission_notifications_base_y: Option<f64>,
+    /// Whether `p1.MissionNotifications._y` is currently shifted down for an active ECHO portrait.
+    echo_active: bool,
+    /// Per-`sequence_id` elapsed display timer for `p1.WorldDiscovery` so discovery banners
+    /// auto-expire cleanly after [`HUD_WORLD_DISCOVERY_AUTO_EXPIRE_SEC`] (**UNVERIFIED** live).
+    world_discovery_elapsed: Option<(u64, f32)>,
     avm_calls_total: u64,
 }
 
@@ -3208,6 +3237,9 @@ impl Bl2HudDriver {
             reload_strings: HudReloadPromptStrings::default(),
             reload_prompt_reapply_ticks: 0,
             reload_prompt_check_due: false,
+            mission_notifications_base_y: None,
+            echo_active: false,
+            world_discovery_elapsed: None,
             avm_calls_total: 0,
         }
     }
@@ -3539,6 +3571,9 @@ impl Bl2HudDriver {
                     self.cash_closing = true;
                 }
             }
+            if let Some((_, elapsed)) = self.world_discovery_elapsed.as_mut() {
+                *elapsed += delta_seconds;
+            }
         }
         self.sync_state(player, state)?;
         if self.apply_3d_turn
@@ -3618,6 +3653,14 @@ impl Bl2HudDriver {
             self.set_bool(player, "p1.reload._visible", false)?;
             self.set_string(player, "p1.reload.desc", "")?;
         }
+        // Capture unshifted `p1.MissionNotifications._y` baseline on boot so ECHO caller overlap
+        // clearance can shift down and restore cleanly (lane W4-ECHO-TRACKER-OVERLAP; UNVERIFIED live).
+        if self.p1_keys.contains("MissionNotifications") {
+            let base_y = self.get_number(player, "p1.MissionNotifications._y")?;
+            if base_y.is_finite() {
+                self.mission_notifications_base_y = Some(base_y);
+            }
+        }
         // Establish clean idle baselines for story HUD clips so default frames emit 0 extra AVM1 calls.
         self.last.world_discovery = Some(None);
         self.last.echo_caller = Some(None);
@@ -3628,6 +3671,8 @@ impl Bl2HudDriver {
         self.last.p1_visible = Some(true);
         self.last.world_waypoint = Some(None);
         self.last.reload_prompt = Some(("none", String::new()));
+        self.echo_active = false;
+        self.world_discovery_elapsed = None;
         self.booted = true;
         Ok(true)
     }
@@ -4945,6 +4990,19 @@ impl Bl2HudDriver {
             if d.sequence_id == 0 || area.is_empty() {
                 return None;
             }
+            // Enforce ~3.5 s display window per `sequence_id` so area discovery banners
+            // (`YOU HAVE DISCOVERED ...`) auto-expire cleanly rather than sticking indefinitely
+            // while walking around (lane W4-ECHO-TRACKER-OVERLAP; UNVERIFIED live).
+            match self.world_discovery_elapsed {
+                Some((seq, elapsed)) if seq == d.sequence_id => {
+                    if elapsed >= HUD_WORLD_DISCOVERY_AUTO_EXPIRE_SEC {
+                        return None;
+                    }
+                }
+                _ => {
+                    self.world_discovery_elapsed = Some((d.sequence_id, 0.0));
+                }
+            }
             let header = d
                 .discovered_label
                 .as_deref()
@@ -4958,6 +5016,9 @@ impl Bl2HudDriver {
                 sequence_id: d.sequence_id,
             })
         });
+        if discovery.is_none_or(|d| d.sequence_id == 0 || d.area_name.trim().is_empty()) {
+            self.world_discovery_elapsed = None;
+        }
         if self.last.world_discovery.as_ref() == Some(&desired) {
             return Ok(());
         }
@@ -5068,7 +5129,9 @@ impl Bl2HudDriver {
                 static_interference: e.static_interference,
             })
         });
-        if self.last.echo_caller.as_ref() == Some(&desired) {
+        if self.last.echo_caller.as_ref() == Some(&desired)
+            && self.echo_active == desired.is_some()
+        {
             return Ok(());
         }
 
@@ -5125,7 +5188,83 @@ impl Bl2HudDriver {
                 }
             }
         }
+        self.sync_mission_notifications_echo_offset(player, desired.is_some())?;
         self.last.echo_caller = Some(desired);
+        Ok(())
+    }
+
+    /// Shifts `p1.MissionNotifications._y` below `p1.minimapEcho.echo` while an ECHO caller
+    /// portrait is active so mission titles and objectives never collide with the portrait card,
+    /// and restores the captured baseline `_y` when the ECHO call hides
+    /// (lane W4-ECHO-TRACKER-OVERLAP, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** live).
+    fn sync_mission_notifications_echo_offset(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        echo_active: bool,
+    ) -> Result<(), MovieError> {
+        if self.echo_active == echo_active {
+            return Ok(());
+        }
+        self.echo_active = echo_active;
+        if !self.p1_keys.contains("MissionNotifications") {
+            return Ok(());
+        }
+        let base_y = match self.mission_notifications_base_y {
+            Some(y) => y,
+            None => {
+                let y = self.get_number(player, "p1.MissionNotifications._y")?;
+                if !y.is_finite() {
+                    return Ok(());
+                }
+                self.mission_notifications_base_y = Some(y);
+                y
+            }
+        };
+        let target_y = if echo_active {
+            let mut y = base_y + HUD_MISSION_TRACKER_ECHO_SHIFT_Y;
+            if self.p1_keys.contains("minimapEcho") {
+                let me_y = self.get_number(player, "p1.minimapEcho._y")?;
+                let me_ys_raw = self.get_number(player, "p1.minimapEcho._yscale")?;
+                let me_ys = if me_ys_raw.is_finite() && me_ys_raw > 0.0 {
+                    me_ys_raw / 100.0
+                } else {
+                    1.0
+                };
+                let echo_y = self.get_number(player, "p1.minimapEcho.echo._y")?;
+                let echo_ys_raw = self.get_number(player, "p1.minimapEcho.echo._yscale")?;
+                let echo_ys = if echo_ys_raw.is_finite() && echo_ys_raw > 0.0 {
+                    echo_ys_raw / 100.0
+                } else {
+                    1.0
+                };
+                if me_y.is_finite() && echo_y.is_finite() {
+                    let echo_bottom_local = match player.get_bounds(self.movie, "p1.minimapEcho.echo")? {
+                        Some(b) if b.y_max.is_finite() && b.y_max > b.y_min => {
+                            self.avm_calls_total += 1;
+                            Some(b.y_max * echo_ys)
+                        }
+                        _ => {
+                            let h = self.get_number(player, "p1.minimapEcho.echo._height")?;
+                            (h.is_finite() && h > 0.0).then_some(h)
+                        }
+                    };
+                    if let Some(bottom_local) = echo_bottom_local {
+                        let echo_bottom_p1 = me_y + me_ys * (echo_y + bottom_local);
+                        if echo_bottom_p1.is_finite() {
+                            let clearance_y = (echo_bottom_p1 + HUD_MISSION_TRACKER_ECHO_CLEARANCE_PAD)
+                                .min(base_y + HUD_MISSION_TRACKER_ECHO_MAX_SHIFT_Y);
+                            y = y.max(clearance_y);
+                        }
+                    }
+                }
+            }
+            y
+        } else {
+            base_y
+        };
+        if target_y.is_finite() {
+            self.set_number(player, "p1.MissionNotifications._y", target_y)?;
+        }
         Ok(())
     }
 
@@ -5286,6 +5425,7 @@ impl Bl2HudDriver {
                                 let inner = format!("{module}.inner");
                                 self.set_bool(player, &format!("{inner}._visible"), true)?;
                                 self.goto_and_stop_label(player, Some(&inner), inner_label)?;
+                                self.set_bool(player, &format!("{inner}.text.multiline"), false)?;
                                 self.set_bool(player, &format!("{inner}.text.wordWrap"), false)?;
                                 self.set_string(player, &format!("{inner}.text.autoSize"), "right")?;
                                 self.set_bool(player, &format!("{inner}.text.html"), true)?;
@@ -6633,7 +6773,16 @@ impl Bl2HudDriver {
         let p1y = HUD_STAGE_CY + (py - HUD_STAGE_CY) * HUD_3D_SCALE;
 
         let mut turned = Vec::new();
+        let was_echo_shifted = self.echo_active;
         if !self.use_gpu_hud_warp {
+            // Temporarily restore unshifted baseline `p1.MissionNotifications._y` before projecting
+            // turned clips so 3D projection never bakes an active ECHO offset into the baseline.
+            if was_echo_shifted
+                && self.p1_keys.contains("MissionNotifications")
+                && let Some(base_y) = self.mission_notifications_base_y
+            {
+                self.set_number(player, "p1.MissionNotifications._y", base_y)?;
+            }
             let keys: Vec<String> = self.p1_keys.iter().cloned().collect();
             for name in keys {
                 // Skip `minimapEcho` because its getBounds includes parked library template icons far to
@@ -6675,8 +6824,9 @@ impl Bl2HudDriver {
                 {
                     continue;
                 }
+                let next_y = (proj.y0 - p1y) / HUD_3D_SCALE;
                 self.set_number(player, &format!("{clip}._x"), (proj.x0 - p1x) / HUD_3D_SCALE)?;
-                self.set_number(player, &format!("{clip}._y"), (proj.y0 - p1y) / HUD_3D_SCALE)?;
+                self.set_number(player, &format!("{clip}._y"), next_y)?;
                 self.set_number(
                     player,
                     &format!("{clip}._xscale"),
@@ -6687,7 +6837,14 @@ impl Bl2HudDriver {
                     &format!("{clip}._yscale"),
                     100.0 * ys * proj.sy / HUD_3D_SCALE,
                 )?;
+                if name == "MissionNotifications" && next_y.is_finite() {
+                    self.mission_notifications_base_y = Some(next_y);
+                }
                 turned.push(name);
+            }
+            if was_echo_shifted && self.p1_keys.contains("MissionNotifications") {
+                self.echo_active = false;
+                self.sync_mission_notifications_echo_offset(player, true)?;
             }
         }
 
@@ -6756,6 +6913,7 @@ impl Bl2HudDriver {
         txt: &str,
     ) -> Result<(), MovieError> {
         let text_field = format!("{inner}.text");
+        self.set_bool(player, &format!("{text_field}.multiline"), false)?;
         self.set_bool(player, &format!("{text_field}.wordWrap"), false)?;
         self.set_string(player, &format!("{text_field}.autoSize"), "right")?;
         self.set_text_field(player, &text_field, txt)?;
@@ -10238,6 +10396,208 @@ mod story_a1_hud_tests {
         let calls_hidden = driver.avm_calls_total();
         driver.sync_state(&mut player, &state).unwrap();
         assert_eq!(driver.avm_calls_total(), calls_hidden);
+    }
+
+    #[test]
+    fn mission_notifications_y_shifts_clear_of_echo_caller_and_restores_baseline() {
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new(
+                "UI_HUD/HUD.swf",
+                build_story_hud_swf(false),
+            ))
+            .unwrap();
+
+        // Seed synthetic stage coordinates modeling `p1.MissionNotifications`, `p1.minimapEcho`,
+        // and `p1.minimapEcho.echo` before `Bl2HudDriver` boots so baseline `_y` is captured.
+        const BASE_MISSION_Y: f64 = 131.0;
+        const MINIMAP_ECHO_Y: f64 = 74.0;
+        const ECHO_LOCAL_Y: f64 = -29.0;
+        const ECHO_HEIGHT: f64 = 140.0;
+        player
+            .set_variable(handle, "p1.MissionNotifications._y", AsValue::Number(BASE_MISSION_Y))
+            .unwrap();
+        player
+            .set_variable(handle, "p1.minimapEcho._y", AsValue::Number(MINIMAP_ECHO_Y))
+            .unwrap();
+        player
+            .set_variable(handle, "p1.minimapEcho._yscale", AsValue::Number(100.0))
+            .unwrap();
+        player
+            .set_variable(handle, "p1.minimapEcho.echo._y", AsValue::Number(ECHO_LOCAL_Y))
+            .unwrap();
+        player
+            .set_variable(handle, "p1.minimapEcho.echo._yscale", AsValue::Number(100.0))
+            .unwrap();
+        player
+            .set_variable(handle, "p1.minimapEcho.echo._height", AsValue::Number(ECHO_HEIGHT))
+            .unwrap();
+
+        let mut driver = Bl2HudDriver::new(handle);
+        driver.set_apply_3d_turn(false);
+
+        let read_y = |p: &mut RuffleMoviePlayer| -> f64 {
+            match p.get_variable(handle, "p1.MissionNotifications._y").unwrap() {
+                AsValue::Number(n) => n,
+                other => panic!("expected Number at p1.MissionNotifications._y, got {other:?}"),
+            }
+        };
+
+        let mut state = Bl2HudState::default();
+        state.mission_tracker = Some(MissionTrackerState::new(
+            "SYNTHETIC SECTOR CLEAR",
+            vec![MissionTrackerLine::new(
+                "Clear synthetic targets in Sector 4 (0/3)",
+                false,
+                false,
+            )],
+        ));
+        assert!(driver.tick(&mut player, &state, 1.0 / 30.0).unwrap());
+        assert!(
+            (read_y(&mut player) - BASE_MISSION_Y).abs() < 1e-6,
+            "baseline MissionNotifications._y must stay unshifted when ECHO is idle"
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.MissionNotifications.Module2.inner.text.multiline")
+                .unwrap(),
+            AsValue::Bool(false)
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.MissionNotifications.Module2.inner.text.wordWrap")
+                .unwrap(),
+            AsValue::Bool(false)
+        );
+
+        // Activate ECHO caller: MissionNotifications must shift down by at least
+        // `HUD_MISSION_TRACKER_ECHO_SHIFT_Y` and clear below `p1.minimapEcho.echo`'s bottom edge.
+        state.echo_caller = Some(EchoCallerHudState {
+            caller_name: "Relay Operator".to_string(),
+            portrait_url: None,
+            static_interference: false,
+            active: true,
+        });
+        driver.sync_state(&mut player, &state).unwrap();
+        let shifted_y = read_y(&mut player);
+        let echo_bottom = MINIMAP_ECHO_Y + ECHO_LOCAL_Y + ECHO_HEIGHT;
+        assert!(
+            shifted_y >= BASE_MISSION_Y + HUD_MISSION_TRACKER_ECHO_SHIFT_Y - 1e-6,
+            "expected shifted _y >= {}, got {shifted_y}",
+            BASE_MISSION_Y + HUD_MISSION_TRACKER_ECHO_SHIFT_Y
+        );
+        assert!(
+            shifted_y >= echo_bottom + HUD_MISSION_TRACKER_ECHO_CLEARANCE_PAD - 1e-6,
+            "expected shifted _y ({shifted_y}) clear below echo bottom ({echo_bottom})"
+        );
+
+        // Steady-state frame while ECHO stays active emits 0 extra AVM1 calls and does not drift.
+        let calls_active = driver.avm_calls_total();
+        driver.sync_state(&mut player, &state).unwrap();
+        assert_eq!(driver.avm_calls_total(), calls_active);
+        assert!((read_y(&mut player) - shifted_y).abs() < 1e-6);
+
+        // Switching to a second active ECHO caller keeps the shifted position without compounding.
+        state.echo_caller = Some(EchoCallerHudState {
+            caller_name: "Signal Tech".to_string(),
+            portrait_url: None,
+            static_interference: true,
+            active: true,
+        });
+        driver.sync_state(&mut player, &state).unwrap();
+        assert!((read_y(&mut player) - shifted_y).abs() < 1e-6);
+
+        // Hiding ECHO caller cleanly restores exact baseline `_y`.
+        state.echo_caller = None;
+        driver.sync_state(&mut player, &state).unwrap();
+        assert!(
+            (read_y(&mut player) - BASE_MISSION_Y).abs() < 1e-6,
+            "hiding ECHO must restore exact baseline _y={BASE_MISSION_Y}, got {}",
+            read_y(&mut player)
+        );
+        let calls_restored = driver.avm_calls_total();
+        driver.sync_state(&mut player, &state).unwrap();
+        assert_eq!(driver.avm_calls_total(), calls_restored);
+    }
+
+    #[test]
+    fn world_discovery_driver_auto_expires_after_window_and_retriggers_on_new_sequence() {
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new(
+                "UI_HUD/HUD.swf",
+                build_story_hud_swf(false),
+            ))
+            .unwrap();
+        let mut driver = Bl2HudDriver::new(handle);
+        driver.set_apply_3d_turn(false);
+
+        let mut state = Bl2HudState::default();
+        assert!(driver.tick(&mut player, &state, 1.0 / 30.0).unwrap());
+
+        state.world_discovery = Some(WorldDiscoveryHudState {
+            area_name: "SYNTHETIC HUB".to_string(),
+            discovered_label: None,
+            is_first_discovery: true,
+            sequence_id: 1,
+        });
+        assert!(driver.tick(&mut player, &state, 1.0 / 30.0).unwrap());
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.WorldDiscovery._visible")
+                .unwrap(),
+            AsValue::Bool(true)
+        );
+
+        // Still visible before `HUD_WORLD_DISCOVERY_AUTO_EXPIRE_SEC` (3.5 s).
+        assert!(driver.tick(&mut player, &state, 2.0).unwrap());
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.WorldDiscovery._visible")
+                .unwrap(),
+            AsValue::Bool(true)
+        );
+
+        // Once total elapsed >= 3.5 s, auto-hides even if caller still supplies sequence_id=1.
+        assert!(driver.tick(&mut player, &state, 1.6).unwrap());
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.WorldDiscovery._visible")
+                .unwrap(),
+            AsValue::Bool(false)
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.WorldDiscovery.stopFrame")
+                .unwrap(),
+            AsValue::String("stop".to_string())
+        );
+
+        // Subsequent ticks with the same expired sequence_id emit 0 extra AVM1 calls.
+        let calls_expired = driver.avm_calls_total();
+        assert!(driver.tick(&mut player, &state, 0.5).unwrap());
+        assert_eq!(driver.avm_calls_total(), calls_expired);
+
+        // A new discovery sequence_id retriggers cleanly.
+        state.world_discovery = Some(WorldDiscoveryHudState {
+            area_name: "SYNTHETIC OUTPOST".to_string(),
+            discovered_label: None,
+            is_first_discovery: false,
+            sequence_id: 2,
+        });
+        assert!(driver.tick(&mut player, &state, 1.0 / 30.0).unwrap());
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.WorldDiscovery._visible")
+                .unwrap(),
+            AsValue::Bool(true)
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.WorldDiscovery.playFrame")
+                .unwrap(),
+            AsValue::String("revisit".to_string())
+        );
     }
 
     #[test]

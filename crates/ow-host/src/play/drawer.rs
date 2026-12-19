@@ -279,6 +279,10 @@ pub(super) struct DayNightRuntime {
 pub struct PlayDrawer {
     pub(super) plan: Option<DrawPlan>,
     pub(super) lighting: Lighting,
+    /// Baseline `RimShader_Color` captured from initial lighting / level post-process so
+    /// [`Self::sync_camera_post_process`] restores it cleanly when exiting a bounded
+    /// `PostProcessVolume` back to global `WorldInfo` (lane W4-ECHO-TRACKER-OVERLAP; **UNVERIFIED**).
+    pub(super) base_rim_color: Option<[f32; 3]>,
     /// Optional live Pandora Day/Night Matinee progression state (presentation-only; **UNVERIFIED**).
     pub(super) day_night: Option<DayNightRuntime>,
     pub(super) post_process: Option<PostProcessSettings>,
@@ -487,6 +491,10 @@ pub struct PlayDrawer {
     pub(super) boss_intro_card: Option<crate::overlay::BossIntroCardView>,
     /// Native `p1.WorldDiscovery` state from `Snapshot::world_discovery`.
     pub(super) world_discovery: Option<crate::hud_movie::WorldDiscoveryHudState>,
+    /// Per-`sequence_id` elapsed display timer for `world_discovery` so area discovery banners
+    /// auto-expire cleanly after `HUD_WORLD_DISCOVERY_AUTO_EXPIRE_SEC` (~3.5 s) while walking
+    /// around (lane W4-ECHO-TRACKER-OVERLAP; **UNVERIFIED** live).
+    pub(super) world_discovery_timer: Option<(u64, f32)>,
     /// Native `p1.minimapEcho.echo` state from `Snapshot::echo_caller`.
     pub(super) echo_caller: Option<crate::hud_movie::EchoCallerHudState>,
     /// Native `p1.MissionNotifications` state from `Snapshot::mission_fanfare`.
@@ -572,9 +580,11 @@ impl PlayDrawer {
         end_shot: Option<PathBuf>,
         report: Rc<RefCell<PlayDrawReport>>,
     ) -> PlayDrawer {
+        let base_rim_color = lighting.rim_color();
         PlayDrawer {
             plan: Some(plan),
             lighting,
+            base_rim_color,
             day_night: None,
             post_process: None,
             post_process_lut: None,
@@ -686,6 +696,7 @@ impl PlayDrawer {
             pending_loot_container_updates: Vec::new(),
             boss_intro_card: None,
             world_discovery: None,
+            world_discovery_timer: None,
             echo_caller: None,
             mission_fanfare: None,
             hud_bootup: None,
@@ -821,6 +832,7 @@ impl PlayDrawer {
             && let Some(rim) = settings.as_ref().and_then(|pp| pp.rim_shader_color)
         {
             self.lighting = self.lighting.with_rim_color(Some(rim));
+            self.base_rim_color = self.lighting.rim_color();
         }
         self.post_process = settings;
         self.post_process_lut = lut;
@@ -862,17 +874,73 @@ impl PlayDrawer {
         if self.last_camera_post_process.as_ref() == Some(&next_pp) {
             return false;
         }
-        if let Some(rim) = next_pp.rim_shader_color {
-            self.lighting = self.lighting.with_rim_color(Some(rim));
+        let prev_rim = self.lighting.rim_color();
+        let target_rim = next_pp.rim_shader_color.or(self.base_rim_color);
+        let next_lighting = self.lighting.with_rim_color(target_rim);
+        let rim_changed = next_lighting.rim_color() != prev_rim;
+        if rim_changed {
+            self.lighting = next_lighting;
         }
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.post_process_mut().config_mut().settings = next_pp.clone();
-            if next_pp.rim_shader_color.is_some() {
+            if rim_changed {
                 renderer.set_lighting(self.lighting);
             }
         }
         self.last_camera_post_process = Some(next_pp);
         true
+    }
+
+    /// Returns the currently displayable `WorldDiscoveryHudState` without advancing elapsed time,
+    /// suppressing a banner whose `sequence_id` has already exceeded
+    /// [`crate::hud_movie::HUD_WORLD_DISCOVERY_AUTO_EXPIRE_SEC`] (~3.5 s; **UNVERIFIED** live).
+    pub(super) fn active_world_discovery(&self) -> Option<crate::hud_movie::WorldDiscoveryHudState> {
+        let wd = self.world_discovery.as_ref()?;
+        if wd.sequence_id == 0 || wd.area_name.trim().is_empty() {
+            return None;
+        }
+        if let Some((seq, elapsed)) = self.world_discovery_timer
+            && seq == wd.sequence_id
+            && elapsed >= crate::hud_movie::HUD_WORLD_DISCOVERY_AUTO_EXPIRE_SEC
+        {
+            return None;
+        }
+        Some(wd.clone())
+    }
+
+    /// Advances the per-`sequence_id` display timer for `self.world_discovery` by `dt_sec`
+    /// (clamped to `0.25 s` per frame to guard against initial compile hitches) and returns
+    /// `None` once [`crate::hud_movie::HUD_WORLD_DISCOVERY_AUTO_EXPIRE_SEC`] (~3.5 s) has elapsed
+    /// so discovery banners never stick indefinitely while walking around (**UNVERIFIED** live).
+    pub(super) fn advance_world_discovery_timer(
+        &mut self,
+        dt_sec: f32,
+    ) -> Option<crate::hud_movie::WorldDiscoveryHudState> {
+        let Some(wd) = self.world_discovery.as_ref() else {
+            self.world_discovery_timer = None;
+            return None;
+        };
+        if wd.sequence_id == 0 || wd.area_name.trim().is_empty() {
+            self.world_discovery_timer = None;
+            return None;
+        }
+        let step = if dt_sec.is_finite() && dt_sec > 0.0 {
+            dt_sec.min(0.25)
+        } else {
+            0.0
+        };
+        match self.world_discovery_timer.as_mut() {
+            Some((seq, elapsed)) if *seq == wd.sequence_id => {
+                *elapsed += step;
+                if *elapsed >= crate::hud_movie::HUD_WORLD_DISCOVERY_AUTO_EXPIRE_SEC {
+                    return None;
+                }
+            }
+            _ => {
+                self.world_discovery_timer = Some((wd.sequence_id, 0.0));
+            }
+        }
+        Some(wd.clone())
     }
 
     /// Attaches a decoded cooked Pandora [`crate::daynight::DayNightCycle`] for smooth real-time
@@ -1644,6 +1712,7 @@ impl PlayDrawer {
             .ok_or("the view's matrices are not finite")?;
         let _ = self.sync_frame_dynamic_lights(queue, view.eye);
         let _ = self.sync_camera_post_process(view.eye);
+        let active_world_discovery = self.active_world_discovery();
         let renderer = self.renderer.as_mut().ok_or("the scene is not attached")?;
         if !self.pending_door_updates.is_empty() {
             for u in self.pending_door_updates.drain(..) {
@@ -1752,7 +1821,7 @@ impl PlayDrawer {
                 let boss_card_active = self.boss_intro_card.is_some();
                 st.hud_booted = self.hud_booted;
                 st.boss_intro_card = self.boss_intro_card.clone();
-                st.world_discovery = (!boss_card_active).then(|| self.world_discovery.clone()).flatten();
+                st.world_discovery = (!boss_card_active).then(|| active_world_discovery.clone()).flatten();
                 st.echo_caller = (!boss_card_active).then(|| self.echo_caller.clone()).flatten();
                 st.mission_fanfare = (!boss_card_active).then(|| self.mission_fanfare.clone()).flatten();
                 st.hud_bootup = (!boss_card_active).then_some(self.hud_bootup).flatten();
@@ -3153,6 +3222,9 @@ impl Drawer for PlayDrawer {
             && let Some(rim) = pp.rim_shader_color
         {
             self.lighting = self.lighting.with_rim_color(Some(rim));
+            if self.base_rim_color.is_none() {
+                self.base_rim_color = self.lighting.rim_color();
+            }
         }
         renderer.set_post_process(device, queue, pp, post_process_lut.as_ref());
         drop(post_process_lut);
@@ -4347,6 +4419,18 @@ impl Drawer for PlayDrawer {
         let mut bl2_pause_ready = false;
         let mut bl2_fast_travel_ready = false;
         let mut bl2_scope_ready = false;
+        let active_world_discovery = if self.boss_intro_card.is_some()
+            || self.front_end_menu.is_some()
+            || self.pause_menu.is_some()
+            || self.fast_travel_menu.is_some()
+            || self.vendor_ui.is_some()
+            || self.inventory_ui.is_some()
+            || in_respawn_cinematic
+        {
+            self.active_world_discovery()
+        } else {
+            self.advance_world_discovery_timer(dt.as_secs_f32())
+        };
         let perf_ui_start = perf_log.then(Instant::now);
         if let Some(ui) = &mut self.ui {
             if let Some(ref fe_state) = self.front_end_menu {
@@ -4421,7 +4505,9 @@ impl Drawer for PlayDrawer {
                     let boss_card_active = self.boss_intro_card.is_some();
                     st.hud_booted = self.hud_booted;
                     st.boss_intro_card = self.boss_intro_card.clone();
-                    st.world_discovery = (!boss_card_active).then(|| self.world_discovery.clone()).flatten();
+                    st.world_discovery = (!boss_card_active)
+                        .then(|| active_world_discovery.clone())
+                        .flatten();
                     st.echo_caller = (!boss_card_active).then(|| self.echo_caller.clone()).flatten();
                     st.mission_fanfare = (!boss_card_active).then(|| self.mission_fanfare.clone()).flatten();
                     st.hud_bootup = (!boss_card_active).then_some(self.hud_bootup).flatten();
@@ -5933,6 +6019,131 @@ mod tests {
             !drawer.vfx_state.is_empty(),
             "all Maya capstone VFX emitters must populate VfxState"
         );
+    }
+
+    #[test]
+    fn sync_camera_post_process_restores_baseline_rim_color_on_volume_exit() {
+        use crate::lighting::{BoundedPostProcessVolume, PostProcessSettings, SceneLights};
+
+        let mut outdoor = PostProcessSettings::default();
+        outdoor.bloom_scale = 0.25;
+        outdoor.rim_shader_color = None;
+        outdoor.has_explicit_settings = true;
+        let mut indoor = PostProcessSettings::default();
+        indoor.bloom_scale = 0.85;
+        indoor.rim_shader_color = Some([0.9, 0.45, 0.2]);
+        indoor.priority = 10.0;
+        indoor.has_explicit_settings = true;
+
+        let mut lights = SceneLights::default();
+        lights.world_info_post_process = Some(outdoor);
+        lights
+            .bounded_post_process_volumes
+            .push(BoundedPostProcessVolume::new(
+                indoor,
+                [100.0, 100.0, 0.0],
+                [300.0, 300.0, 200.0],
+                0.0,
+            ));
+
+        let make_drawer = |lighting: Lighting, l: SceneLights| {
+            let plan = DrawPlan {
+                meshes: Vec::new(),
+                slots: Vec::new(),
+                lightings: Vec::new(),
+                batches: Vec::new(),
+                dynamic_placements: DetMap::new(),
+                stats: crate::draw::PlanStats::default(),
+            };
+            let dummy_tex: TextureSource = Box::new(|_| Err("unused".to_string()));
+            PlayDrawer::new(
+                plan,
+                lighting,
+                dummy_tex,
+                None,
+                None,
+                None,
+                Rc::new(RefCell::new(PlayDrawReport::default())),
+            )
+            .with_scene_lights_post_process(l)
+        };
+
+        // Case 1: Baseline lighting has no rim color (`None`); exiting volume must clear rim latch.
+        let mut drawer_none = make_drawer(Lighting::viewer(), lights.clone());
+        assert_eq!(drawer_none.lighting.rim_color(), None);
+        assert!(drawer_none.sync_camera_post_process([0.0, 0.0, 50.0]));
+        assert_eq!(drawer_none.lighting.rim_color(), None);
+        assert!(drawer_none.sync_camera_post_process([200.0, 200.0, 100.0]));
+        assert_eq!(drawer_none.lighting.rim_color(), Some([0.9, 0.45, 0.2]));
+        assert!(drawer_none.sync_camera_post_process([0.0, 0.0, 50.0]));
+        assert_eq!(
+            drawer_none.lighting.rim_color(),
+            None,
+            "exiting bounded volume must clear latched rim color back to None"
+        );
+
+        // Case 2: Baseline lighting carries a global rim color; exiting volume restores it.
+        let base_rim = [0.2, 0.35, 0.5];
+        let mut drawer_base = make_drawer(Lighting::viewer().with_rim_color(Some(base_rim)), lights);
+        assert_eq!(drawer_base.lighting.rim_color(), Some(base_rim));
+        assert!(drawer_base.sync_camera_post_process([200.0, 200.0, 100.0]));
+        assert_eq!(drawer_base.lighting.rim_color(), Some([0.9, 0.45, 0.2]));
+        assert!(drawer_base.sync_camera_post_process([0.0, 0.0, 50.0]));
+        assert_eq!(
+            drawer_base.lighting.rim_color(),
+            Some(base_rim),
+            "exiting bounded volume must restore exact baseline rim color"
+        );
+    }
+
+    #[test]
+    fn world_discovery_timer_auto_expires_and_resets_on_new_sequence() {
+        let plan = DrawPlan {
+            meshes: Vec::new(),
+            slots: Vec::new(),
+            lightings: Vec::new(),
+            batches: Vec::new(),
+            dynamic_placements: DetMap::new(),
+            stats: crate::draw::PlanStats::default(),
+        };
+        let dummy_tex: TextureSource = Box::new(|_| Err("unused".to_string()));
+        let mut drawer = PlayDrawer::new(
+            plan,
+            Lighting::viewer(),
+            dummy_tex,
+            None,
+            None,
+            None,
+            Rc::new(RefCell::new(PlayDrawReport::default())),
+        );
+        drawer.world_discovery = Some(crate::hud_movie::WorldDiscoveryHudState {
+            area_name: "SYNTHETIC TOWN".to_string(),
+            discovered_label: None,
+            is_first_discovery: true,
+            sequence_id: 1,
+        });
+
+        // Initial frame initializes timer at 0.0 s (does not expire on a huge single hitch frame).
+        assert!(drawer.advance_world_discovery_timer(5.0).is_some());
+        assert!(drawer.active_world_discovery().is_some());
+
+        // Advance in 0.25 s steps up to 3.25 s -> still visible.
+        for _ in 0..13 {
+            assert!(drawer.advance_world_discovery_timer(0.25).is_some());
+        }
+        // One more 0.25 s step crosses 3.5 s -> expires cleanly for both live encode and shoot().
+        assert!(drawer.advance_world_discovery_timer(0.25).is_none());
+        assert!(drawer.active_world_discovery().is_none());
+
+        // New sequence_id resets the display window cleanly.
+        drawer.world_discovery = Some(crate::hud_movie::WorldDiscoveryHudState {
+            area_name: "SYNTHETIC CANYON".to_string(),
+            discovered_label: None,
+            is_first_discovery: false,
+            sequence_id: 2,
+        });
+        assert!(drawer.advance_world_discovery_timer(0.016).is_some());
+        assert!(drawer.active_world_discovery().is_some());
     }
 }
 
