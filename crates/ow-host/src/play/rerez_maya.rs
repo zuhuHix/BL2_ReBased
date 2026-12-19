@@ -1,13 +1,20 @@
 //! 3rd-person Vault Hunter podium / New-U re-materialization skeletal renderer (`RerezMayaRenderer`),
-//! multi-slot hero material resolution, grounded podium contact shadow, and smooth `Menumap` dolly
-//! camera controller (`MenumapCameraRig`).
+//! multi-slot hero material resolution, grounded podium contact shadow, 4-slot co-op lobby
+//! stand-in support, and smooth `Menumap` dolly camera controller (`MenumapCameraRig`).
 //!
 //! Extracted from `play.rs` without behaviour change, upgraded in lane WF2 to support all 6
-//! Borderlands 2 Vault Hunters lazily on the live `Menumap` podium, and extended in Wave C lane
+//! Borderlands 2 Vault Hunters lazily on the live `Menumap` podium, extended in Wave C lane
 //! WC-10 (Flaw #30) with per-material-slot hero diffuse/normal/mask binding, right-hand weapon
 //! socket world-transform queries, grounded `Podium`-mode radial contact shadows, and smooth
-//! cubic-eased `MenumapCameraRig` dolly transitions (`UNVERIFIED` host presentation; AI-assisted
-//! (Antigravity / Gemini 4 Neon)).
+//! cubic-eased `MenumapCameraRig` dolly transitions, and calibrated in Wave 5A lane P5-02B against
+//! the 2026-12-13 `bl-sdk` running-game `menumap` ground truth (`docs/verification/WAVE_DE_REALGAME_PARITY.md`:
+//! live `CameraActor_2` `Pitch = +11.25 deg / 2048 RU`, `Yaw = +112.5 deg / 20480 RU`,
+//! `Roll = 0 deg`, `FOV = 90.0 deg` horizontal, `184.395 uu` horizontal distance,
+//! `Z = stand_in.z + 7.994 uu`; primary `PlayerStandIn_2` `SkeletalMeshComponent.Translation =
+//! [0, 0, -86.0]`, `DrawScale = 1.0`, `DrawScale3D = [1, 1, 1]`, `ExtraPlayerMeshOffset = [0, 0, 0]`,
+//! `Idle_Inventory` `weight = 1.0`, `rate = 1.0`, plus secondary lobby stand-ins `PlayerStandIn_0/1/3`;
+//! non-captured sub-views `CharacterSelect`/`SelectClassCloseUp`/`Options`/`ContinueStart`/`Lobby`,
+//! contact shadow, and multi-slot renderer remain `UNVERIFIED`; AI-assisted (Antigravity / Gemini 4 Neon)).
 
 use ow_assets::skeletal_lods::{
     LoadedVaultHunterPodiumMesh, PlayerSkinPaintParams, SKELETAL_MESH_PROPERTY_OFFSET,
@@ -897,6 +904,7 @@ pub(super) const PODIUM_WEAPON_SOCKET_NAMES: &[&str] = &[
     "Weapon",
     "R_Weapon",
     "R_Weapon_Socket",
+    "R_Weapon_Bone",
     "RightHandWeapon",
     "WeaponPoint",
     "R_Hand_Weapon",
@@ -913,6 +921,35 @@ pub(super) const PODIUM_WEAPON_BONE_NAMES: &[&str] = &[
     "R_Hand",
     "Bip01_R_Hand",
 ];
+
+fn sanitized_socket_placement(sock: &SkeletalSocket) -> Option<Placement> {
+    if !sock.relative_location.iter().all(|c| c.is_finite()) {
+        return None;
+    }
+    let scale = [
+        if sock.relative_scale[0].is_finite() && sock.relative_scale[0].abs() > 1e-6 {
+            sock.relative_scale[0]
+        } else {
+            1.0
+        },
+        if sock.relative_scale[1].is_finite() && sock.relative_scale[1].abs() > 1e-6 {
+            sock.relative_scale[1]
+        } else {
+            1.0
+        },
+        if sock.relative_scale[2].is_finite() && sock.relative_scale[2].abs() > 1e-6 {
+            sock.relative_scale[2]
+        } else {
+            1.0
+        },
+    ];
+    Some(Placement::new(
+        sock.relative_location,
+        frame::normalize(sock.relative_rotation),
+        1.0,
+        scale,
+    ))
+}
 
 /// Resolves the world-space [`Affine`] of the active hero skeleton's right-hand weapon socket
 /// (`Weapon` socket / `R_Weapon_Bone` / `RightHand`) at `pose` and `world_placement` (`UNVERIFIED`
@@ -932,18 +969,11 @@ pub(super) fn resolve_hero_weapon_socket_affine(
         if let Some(sock) = sockets
             .iter()
             .find(|s| s.socket_name.eq_ignore_ascii_case(wanted))
-        {
-            let rel = Placement::new(
-                sock.relative_location,
-                sock.relative_rotation,
-                1.0,
-                sock.relative_scale,
-            );
-            if let Some(world) =
+            && let Some(rel) = sanitized_socket_placement(sock)
+            && let Some(world) =
                 socket_world_affine(skeleton, pose, world_placement, &sock.bone_name, &rel)
-            {
-                return Some(world);
-            }
+        {
+            return Some(world);
         }
     }
 
@@ -956,18 +986,11 @@ pub(super) fn resolve_hero_weapon_socket_affine(
             && !s_low.starts_with("l_")
             && !b_low.contains("left")
             && !b_low.starts_with("l_")
-        {
-            let rel = Placement::new(
-                sock.relative_location,
-                sock.relative_rotation,
-                1.0,
-                sock.relative_scale,
-            );
-            if let Some(world) =
+            && let Some(rel) = sanitized_socket_placement(sock)
+            && let Some(world) =
                 socket_world_affine(skeleton, pose, world_placement, &sock.bone_name, &rel)
-            {
-                return Some(world);
-            }
+        {
+            return Some(world);
         }
     }
 
@@ -981,8 +1004,32 @@ pub(super) fn resolve_hero_weapon_socket_affine(
     None
 }
 
+/// Resolves the world-space [`Affine`] of the hero's right-hand weapon socket with an optional
+/// weapon-hold local offset (`weapon_local_offset.then(&socket_world)`, `UNVERIFIED` host
+/// attachment pose).
+#[allow(dead_code)]
+pub(super) fn resolve_hero_weapon_socket_with_offset(
+    skeleton: &Skeleton,
+    pose: &Pose,
+    sockets: &[SkeletalSocket],
+    world_placement: &Affine,
+    weapon_local_offset: Option<&Placement>,
+) -> Option<Affine> {
+    let socket_world =
+        resolve_hero_weapon_socket_affine(skeleton, pose, sockets, world_placement)?;
+    match weapon_local_offset {
+        Some(local) => {
+            let local_affine = local.affine()?;
+            let composed = local_affine.then(&socket_world);
+            composed.is_finite().then_some(composed)
+        }
+        None => Some(socket_world),
+    }
+}
+
 /// Resolves the live world-space 4x4 column-major transform matrix (`Mat4::cols`) for attaching a
 /// held podium weapon to the hero's right hand (`UNVERIFIED` host attachment pose).
+#[allow(dead_code)]
 pub(super) fn resolve_hero_weapon_socket_matrix(
     skeleton: &Skeleton,
     pose: &Pose,
@@ -1137,8 +1184,57 @@ impl PodiumContactShadow {
         })
     }
 
+    /// Builds a grounded contact shadow descriptor directly beneath `grounded_feet_pos` (boots Z),
+    /// scaling hero footprint extents by `scale_xy` and `scale_z` (`DrawScale` * `DrawScale3D` *
+    /// `SkeletalMeshComponent.Scale`), returning `None` if `grounded_feet_pos` contains any
+    /// non-finite coordinate (`UNVERIFIED`).
+    #[allow(dead_code)]
+    pub(super) fn for_podium_feet_scaled(
+        grounded_feet_pos: [f32; 3],
+        sun_direction: [f32; 3],
+        half_extent_xy: [f32; 2],
+        hero_height_uu: f32,
+        scale_xy: [f32; 2],
+        scale_z: f32,
+    ) -> Option<Self> {
+        let sx = if scale_xy[0].is_finite() && scale_xy[0] > 0.0 {
+            scale_xy[0].clamp(0.25, 4.0)
+        } else {
+            1.0
+        };
+        let sy = if scale_xy[1].is_finite() && scale_xy[1] > 0.0 {
+            scale_xy[1].clamp(0.25, 4.0)
+        } else {
+            1.0
+        };
+        let sz = if scale_z.is_finite() && scale_z > 0.0 {
+            scale_z.clamp(0.25, 4.0)
+        } else {
+            1.0
+        };
+        let scaled_xy = [
+            if half_extent_xy[0].is_finite() && half_extent_xy[0] > 0.0 {
+                half_extent_xy[0] * sx
+            } else {
+                PODIUM_SHADOW_DEFAULT_RADIUS_UU * sx
+            },
+            if half_extent_xy[1].is_finite() && half_extent_xy[1] > 0.0 {
+                half_extent_xy[1] * sy
+            } else {
+                PODIUM_SHADOW_DEFAULT_RADIUS_UU * sy
+            },
+        ];
+        let scaled_h = if hero_height_uu.is_finite() && hero_height_uu > 0.0 {
+            hero_height_uu * sz
+        } else {
+            170.0 * sz
+        };
+        Self::for_podium_feet(grounded_feet_pos, sun_direction, scaled_xy, scaled_h)
+    }
+
     /// Mode-gated helper: returns `Some(shadow)` in `Podium` mode (`hologram == false`) and
     /// strictly returns `None` in `Hologram` / ECHO-menu mode (`hologram == true`).
+    #[allow(dead_code)]
     pub(super) fn for_draw_mode(
         hologram: bool,
         grounded_feet_pos: [f32; 3],
@@ -1179,17 +1275,21 @@ impl PodiumContactShadow {
             (1.0, 0.0)
         };
         let minor = [-dy, dx];
-        let r_maj = f64::from(
+        let safe_maj = if self.radius_major_uu.is_finite() {
             self.radius_major_uu
-                .clamp(PODIUM_SHADOW_MIN_RADIUS_UU, PODIUM_SHADOW_MAX_RADIUS_UU),
-        );
-        let r_min = f64::from(
+        } else {
+            PODIUM_SHADOW_DEFAULT_RADIUS_UU
+        };
+        let safe_min = if self.radius_minor_uu.is_finite() {
             self.radius_minor_uu
-                .clamp(PODIUM_SHADOW_MIN_RADIUS_UU, PODIUM_SHADOW_MAX_RADIUS_UU),
-        );
-        let cx = f64::from(self.center[0]);
-        let cy = f64::from(self.center[1]);
-        let cz = self.center[2];
+        } else {
+            PODIUM_SHADOW_DEFAULT_RADIUS_UU
+        };
+        let r_maj = f64::from(safe_maj.clamp(PODIUM_SHADOW_MIN_RADIUS_UU, PODIUM_SHADOW_MAX_RADIUS_UU));
+        let r_min = f64::from(safe_min.clamp(PODIUM_SHADOW_MIN_RADIUS_UU, PODIUM_SHADOW_MAX_RADIUS_UU));
+        let cx = if self.center[0].is_finite() { f64::from(self.center[0]) } else { 0.0 };
+        let cy = if self.center[1].is_finite() { f64::from(self.center[1]) } else { 0.0 };
+        let cz = if self.center[2].is_finite() { self.center[2] } else { 0.0 };
         let corners = [(-1.0f64, -1.0f64), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
         corners.map(|(u, v)| {
             [
@@ -1402,6 +1502,9 @@ impl PodiumContactShadowPass {
     }
 
     fn upload(&self, queue: &wgpu::Queue, vp: &Mat4, shadow: &PodiumContactShadow) {
+        if !shadow.is_valid() || !vp.cols.iter().flatten().all(|v| v.is_finite()) {
+            return;
+        }
         let mut u_bytes = Vec::with_capacity(PODIUM_SHADOW_UNIFORM_BYTES as usize);
         for col in &vp.cols {
             for &v in col {
@@ -1440,8 +1543,40 @@ impl PodiumContactShadowPass {
 }
 
 // ------------------------------------------------------------------------------------------------
-// Smooth Menumap Dolly Camera Transitions (`MenumapCameraRig`, WC-10; UNVERIFIED host presentation)
+// Smooth Menumap Dolly Camera Transitions (`MenumapCameraRig`, WC-10 / P5-02B)
 // ------------------------------------------------------------------------------------------------
+
+/// Confirmed in running `Borderlands2.exe` (`bl-sdk` 2026-12-13 `menumap` capture,
+/// `docs/verification/WAVE_DE_REALGAME_PARITY.md`): live `CameraActor_2` upward pitch
+/// (`+11.25 deg` = `2048` UE3 rotator units).
+#[allow(dead_code)]
+pub(super) const MENUMAP_LIVE_CAMERA_PITCH_RU: i32 = 2048;
+/// Confirmed in running `Borderlands2.exe` (`bl-sdk` 2026-12-13 `menumap` capture):
+/// live `CameraActor_2` yaw (`+112.5 deg` = `20480` UE3 rotator units).
+#[allow(dead_code)]
+pub(super) const MENUMAP_LIVE_CAMERA_YAW_RU: i32 = 20480;
+/// Confirmed in running `Borderlands2.exe` (`bl-sdk` 2026-12-13 `menumap` capture):
+/// live `CameraActor_2` roll (`0.0 deg` = `0` UE3 rotator units).
+#[allow(dead_code)]
+pub(super) const MENUMAP_LIVE_CAMERA_ROLL_RU: i32 = 0;
+/// Confirmed live `CameraActor_2` upward pitch in degrees (`2048 * 360 / 65536 = 11.25 deg`).
+#[allow(dead_code)]
+pub(super) const MENUMAP_LIVE_CAMERA_PITCH_DEG: f64 = 11.25;
+/// Confirmed live `CameraActor_2` yaw in degrees (`20480 * 360 / 65536 = 112.5 deg`).
+#[allow(dead_code)]
+pub(super) const MENUMAP_LIVE_CAMERA_YAW_DEG: f64 = 112.5;
+/// Confirmed live `CameraActor_2` horizontal FOV in degrees (`90.0 deg`; `58.7155 deg` vertical
+/// at 16:9).
+#[allow(dead_code)]
+pub(super) const MENUMAP_LIVE_CAMERA_FOV_DEG: f64 = 90.0;
+/// Confirmed live `CameraActor_2` horizontal distance from `PlayerStandIn_2` in UE3 uu
+/// (post-Matinee pullback from static ~114 uu pre-Matinee `Menumap.upk` placement).
+#[allow(dead_code)]
+pub(super) const MENUMAP_LIVE_CAMERA_HORIZ_DIST_UU: f64 = 184.395;
+/// Confirmed live `CameraActor_2` vertical offset above `PlayerStandIn_2.Location.Z` in UE3 uu
+/// (`+7.994 uu`).
+#[allow(dead_code)]
+pub(super) const MENUMAP_LIVE_CAMERA_Z_OFFSET_UU: f64 = 7.994;
 
 /// Default smooth cubic ease-out dolly transition duration between `Menumap` front-end views
 /// (`UNVERIFIED` host cinematic camera calibration).
@@ -1456,43 +1591,81 @@ pub(super) const MENUMAP_SWAY_MAX_DEG: f32 = 0.15;
 
 const MENUMAP_FOV_MIN_DEG: f64 = 25.0;
 const MENUMAP_FOV_MAX_DEG: f64 = 120.0;
-const MENUMAP_DEFAULT_FOV_DEG: f64 = 90.0;
+const MENUMAP_DEFAULT_FOV_DEG: f64 = MENUMAP_LIVE_CAMERA_FOV_DEG;
 const MENUMAP_SWAY_CLOCK_WRAP_SECS: f64 = 10_000.0;
 const MENUMAP_SWAY_MAX_STEP_SECS: f64 = 10.0;
 const MENUMAP_ROTATOR_UNITS_PER_DEG: f64 = 65536.0 / 360.0;
 
-/// Front-end `Menumap` camera framing destinations driven by [`MenumapCameraRig`] (`UNVERIFIED`
-/// host camera presets).
+/// Front-end `Menumap` camera framing destinations driven by [`MenumapCameraRig`].
+///
+/// Verification status (`AGENTS.md` rule 7):
+/// - [`MenumapCameraView::TitleMain`]: live-confirmed in running `Borderlands2.exe` (`bl-sdk`
+///   2026-12-13 `menumap` capture: `CameraActor_2` `Pitch = +11.25 deg / 2048 RU`,
+///   `Yaw = +112.5 deg / 20480 RU`, `Roll = 0 deg`, `FOV = 90.0 deg` horizontal, `184.395 uu`
+///   horizontal distance from `PlayerStandIn_2`, `Z = stand_in.z + 7.994 uu`).
+/// - [`MenumapCameraView::CharacterSelect`], [`MenumapCameraView::SelectClassCloseUp`],
+///   [`MenumapCameraView::Options`], [`MenumapCameraView::ContinueStart`], and
+///   [`MenumapCameraView::Lobby`]: **`UNVERIFIED`** host presets (not captured in the 2026-12-13
+///   real-game probe).
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub(super) enum MenumapCameraView {
-    /// Default Main / Title Menu framing showing the Vault Hunter on the Pandora podium.
+    /// Default Main / Title Menu framing honoring live BL2 `CameraActor_2` (`+11.25 deg` pitch,
+    /// `+112.5 deg` yaw, `90.0 deg` horizontal FOV, `184.395 uu` horiz distance).
     #[default]
     TitleMain,
-    /// Select Character carousel framing pulled slightly closer with subtle heroic orbit.
+    /// Select Character carousel framing pulled slightly closer with subtle heroic orbit
+    /// (`UNVERIFIED` — not captured in real BL2).
     CharacterSelect,
-    /// Close-up inspection framing highlighting the selected Vault Hunter's face & upper armor.
+    /// Close-up inspection framing highlighting the selected Vault Hunter's face & upper armor
+    /// (`UNVERIFIED` — not captured in real BL2).
     SelectClassCloseUp,
-    /// Options screen framing panning gently right with slightly wider FOV beside the UI list.
+    /// Options screen framing panning gently right with slightly wider FOV beside the UI list
+    /// (`UNVERIFIED` — not captured in real BL2).
     Options,
-    /// Continue / New Game push-in dolly framing toward the hero before entering live play.
+    /// Continue / New Game push-in dolly framing toward the hero before entering live play
+    /// (`UNVERIFIED` — not captured in real BL2).
     ContinueStart,
+    /// Co-op lobby wide framing covering primary `PlayerStandIn_2` plus secondary lobby stand-ins
+    /// `PlayerStandIn_0/1/3` (`UNVERIFIED` — not captured in real BL2).
+    Lobby,
 }
 
 impl MenumapCameraView {
     #[allow(dead_code)]
-    pub(super) const ALL: [MenumapCameraView; 5] = [
+    pub(super) const ALL: [MenumapCameraView; 6] = [
         MenumapCameraView::TitleMain,
         MenumapCameraView::CharacterSelect,
         MenumapCameraView::SelectClassCloseUp,
         MenumapCameraView::Options,
         MenumapCameraView::ContinueStart,
+        MenumapCameraView::Lobby,
     ];
+
+    /// True iff this view's framing parameters are confirmed in the running original game.
+    #[allow(dead_code)]
+    pub(super) const fn is_realgame_confirmed(self) -> bool {
+        matches!(self, MenumapCameraView::TitleMain)
+    }
 
     /// Maps a [`FrontEndPage`] (plus whether the user is in a close-up class inspection) to its
     /// corresponding [`MenumapCameraView`].
     #[allow(dead_code)]
     pub(super) const fn from_front_end_page(page: FrontEndPage, class_close_up: bool) -> Self {
+        Self::from_front_end_state(page, class_close_up, false)
+    }
+
+    /// Maps a [`FrontEndPage`], close-up class inspection flag, and co-op lobby flag to its
+    /// corresponding [`MenumapCameraView`].
+    #[allow(dead_code)]
+    pub(super) const fn from_front_end_state(
+        page: FrontEndPage,
+        class_close_up: bool,
+        lobby_open: bool,
+    ) -> Self {
+        if lobby_open {
+            return MenumapCameraView::Lobby;
+        }
         match page {
             FrontEndPage::Main => MenumapCameraView::TitleMain,
             FrontEndPage::SelectCharacter => {
@@ -1507,30 +1680,65 @@ impl MenumapCameraView {
     }
 }
 
-/// Sanitized internal double-precision camera anchor `(eye, target, fov_deg)` used as endpoints
-/// for [`MenumapCameraRig`] interpolation (`UNVERIFIED`).
+/// Sanitized internal double-precision camera anchor `(eye, target, fov_deg, rotation)` used as
+/// endpoints for [`MenumapCameraRig`] interpolation.
+///
+/// When `rotation` is `Some(rot)`, [`Self::resolved_rotation`] preserves that exact UE3 `Rotator`
+/// (such as real BL2's live `CameraActor_2` `+11.25 deg / 2048 RU` pitch and `+112.5 deg / 20480 RU`
+/// yaw) instead of flattening the camera onto a chest look-at line.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct MenumapCameraAnchor {
     pub(super) eye: [f64; 3],
     pub(super) target: [f64; 3],
     pub(super) fov_deg: f64,
+    pub(super) rotation: Option<Rotator>,
 }
 
 impl MenumapCameraAnchor {
     #[allow(dead_code)]
     pub(super) fn new(eye: [f32; 3], target: [f32; 3], fov_deg: f32) -> Self {
-        Self::from_f64(
+        Self::from_f64_with_rotation(
             [f64::from(eye[0]), f64::from(eye[1]), f64::from(eye[2])],
             [
                 f64::from(target[0]),
                 f64::from(target[1]),
                 f64::from(target[2]),
             ],
+            None,
             f64::from(fov_deg),
         )
     }
 
+    #[allow(dead_code)]
+    pub(super) fn with_rotation(
+        eye: [f32; 3],
+        target: [f32; 3],
+        rotation: Rotator,
+        fov_deg: f32,
+    ) -> Self {
+        Self::from_f64_with_rotation(
+            [f64::from(eye[0]), f64::from(eye[1]), f64::from(eye[2])],
+            [
+                f64::from(target[0]),
+                f64::from(target[1]),
+                f64::from(target[2]),
+            ],
+            Some(frame::normalize(rotation)),
+            f64::from(fov_deg),
+        )
+    }
+
+    #[allow(dead_code)]
     fn from_f64(eye: [f64; 3], target: [f64; 3], fov_deg: f64) -> Self {
+        Self::from_f64_with_rotation(eye, target, None, fov_deg)
+    }
+
+    fn from_f64_with_rotation(
+        eye: [f64; 3],
+        target: [f64; 3],
+        rotation: Option<Rotator>,
+        fov_deg: f64,
+    ) -> Self {
         let safe_v3 = |v: [f64; 3], fb: [f64; 3]| -> [f64; 3] {
             [
                 if v[0].is_finite() { v[0] } else { fb[0] },
@@ -1538,7 +1746,7 @@ impl MenumapCameraAnchor {
                 if v[2].is_finite() { v[2] } else { fb[2] },
             ]
         };
-        let safe_eye = safe_v3(eye, [-180.0, 0.0, 96.0]);
+        let safe_eye = safe_v3(eye, [-MENUMAP_LIVE_CAMERA_HORIZ_DIST_UU, 0.0, 94.0]);
         let mut safe_target = safe_v3(target, [0.0, 0.0, 92.0]);
         let dx = safe_target[0] - safe_eye[0];
         let dy = safe_target[1] - safe_eye[1];
@@ -1556,13 +1764,29 @@ impl MenumapCameraAnchor {
             eye: safe_eye,
             target: safe_target,
             fov_deg: safe_fov,
+            rotation: rotation.map(frame::normalize),
         }
+    }
+
+    pub(super) fn resolved_rotation(&self) -> Rotator {
+        self.rotation
+            .map(frame::normalize)
+            .unwrap_or_else(|| menumap_look_rotator(self.eye, self.target))
     }
 
     fn lerp(a: Self, b: Self, t: f64) -> Self {
         let u = if t.is_finite() { t.clamp(0.0, 1.0) } else { 1.0 };
         let inv = 1.0 - u;
-        Self::from_f64(
+        let rot = if a.rotation.is_some() || b.rotation.is_some() {
+            Some(menumap_lerp_rotator_shortest(
+                a.resolved_rotation(),
+                b.resolved_rotation(),
+                u,
+            ))
+        } else {
+            None
+        };
+        Self::from_f64_with_rotation(
             [
                 a.eye[0] * inv + b.eye[0] * u,
                 a.eye[1] * inv + b.eye[1] * u,
@@ -1573,13 +1797,13 @@ impl MenumapCameraAnchor {
                 a.target[1] * inv + b.target[1] * u,
                 a.target[2] * inv + b.target[2] * u,
             ],
+            rot,
             a.fov_deg * inv + b.fov_deg * u,
         )
     }
 }
 
-/// Finite, NaN-safe evaluated camera pose returned by [`MenumapCameraRig`] (`UNVERIFIED` host
-/// presentation).
+/// Finite, NaN-safe evaluated camera pose returned by [`MenumapCameraRig`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct MenumapCameraPose {
     pub(super) eye: [f32; 3],
@@ -1596,6 +1820,21 @@ impl MenumapCameraPose {
             && self.fov_deg.is_finite()
             && self.fov_deg >= MENUMAP_FOV_MIN_DEG as f32
             && self.fov_deg <= MENUMAP_FOV_MAX_DEG as f32
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn pitch_deg(&self) -> f64 {
+        f64::from(frame::normalize_axis(self.rotation.pitch)) / MENUMAP_ROTATOR_UNITS_PER_DEG
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn yaw_deg(&self) -> f64 {
+        f64::from(frame::normalize_axis(self.rotation.yaw)) / MENUMAP_ROTATOR_UNITS_PER_DEG
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn roll_deg(&self) -> f64 {
+        f64::from(frame::normalize_axis(self.rotation.roll)) / MENUMAP_ROTATOR_UNITS_PER_DEG
     }
 
     /// Converts this rig pose into a [`ViewPose`] ready for `PlayWorld` / `PlayDrawer`.
@@ -1627,6 +1866,23 @@ fn menumap_deg_to_rotator_units(deg: f64) -> i32 {
     trunc_i64_wrap_i32(round_half_even(deg * MENUMAP_ROTATOR_UNITS_PER_DEG))
 }
 
+fn menumap_lerp_rotator_shortest(a: Rotator, b: Rotator, t: f64) -> Rotator {
+    let u = if t.is_finite() { t.clamp(0.0, 1.0) } else { 1.0 };
+    let na = frame::normalize(a);
+    let nb = frame::normalize(b);
+    let dp = f64::from(frame::normalize_axis(nb.pitch.wrapping_sub(na.pitch)));
+    let dy = f64::from(frame::normalize_axis(nb.yaw.wrapping_sub(na.yaw)));
+    let dr = f64::from(frame::normalize_axis(nb.roll.wrapping_sub(na.roll)));
+    frame::normalize(Rotator::new(
+        na.pitch
+            .wrapping_add(trunc_i64_wrap_i32(round_half_even(dp * u))),
+        na.yaw
+            .wrapping_add(trunc_i64_wrap_i32(round_half_even(dy * u))),
+        na.roll
+            .wrapping_add(trunc_i64_wrap_i32(round_half_even(dr * u))),
+    ))
+}
+
 fn menumap_look_rotator(eye: [f64; 3], target: [f64; 3]) -> Rotator {
     let dx = target[0] - eye[0];
     let dy = target[1] - eye[1];
@@ -1644,10 +1900,32 @@ fn menumap_look_rotator(eye: [f64; 3], target: [f64; 3]) -> Rotator {
     ))
 }
 
-fn build_parametric_menumap_presets(
+fn menumap_target_along_rotator(eye: [f64; 3], rot: Rotator, horiz_dist: f64) -> [f64; 3] {
+    let fwd = rotator_axes(rot)[0];
+    let safe_horiz = if horiz_dist.is_finite() && horiz_dist > 1.0 {
+        horiz_dist
+    } else {
+        MENUMAP_LIVE_CAMERA_HORIZ_DIST_UU
+    };
+    let fwd_horiz = sqrt_f64(fwd[0] * fwd[0] + fwd[1] * fwd[1]);
+    let ray_dist = if fwd_horiz.is_finite() && fwd_horiz > 0.25 {
+        safe_horiz / fwd_horiz
+    } else {
+        safe_horiz
+    };
+    [
+        eye[0] + fwd[0] * ray_dist,
+        eye[1] + fwd[1] * ray_dist,
+        eye[2] + fwd[2] * ray_dist,
+    ]
+}
+
+fn build_parametric_menumap_presets_with_lobby(
     base_eye_in: [f64; 3],
     stand_in_feet_in: [f64; 3],
     base_fov_in: f64,
+    base_rot_override: Option<Rotator>,
+    lobby_stand_ins: &[crate::pause_movie::MenuStandInSlot],
 ) -> BTreeMap<MenumapCameraView, MenumapCameraAnchor> {
     let safe_v3 = |v: [f64; 3], fb: [f64; 3]| -> [f64; 3] {
         [
@@ -1657,7 +1935,15 @@ fn build_parametric_menumap_presets(
         ]
     };
     let feet = safe_v3(stand_in_feet_in, [0.0, 0.0, 0.0]);
-    let mut base_eye = safe_v3(base_eye_in, [feet[0] - 184.0, feet[1], feet[2] + 94.0]);
+    let stand_in_actor_z = feet[2] + f64::from(MAYA_STANDIN_MESH_OFFSET_Z);
+    let mut base_eye = safe_v3(
+        base_eye_in,
+        [
+            feet[0] - MENUMAP_LIVE_CAMERA_HORIZ_DIST_UU,
+            feet[1],
+            stand_in_actor_z + MENUMAP_LIVE_CAMERA_Z_OFFSET_UU,
+        ],
+    );
     let base_fov = if base_fov_in.is_finite() {
         base_fov_in.clamp(MENUMAP_FOV_MIN_DEG, MENUMAP_FOV_MAX_DEG)
     } else {
@@ -1670,9 +1956,9 @@ fn build_parametric_menumap_presets(
     let mut rel_z = base_eye[2] - chest_target[2];
     let horiz = sqrt_f64(rel_x * rel_x + rel_y * rel_y);
     if !horiz.is_finite() || horiz < 12.0 {
-        rel_x = -184.0;
+        rel_x = -MENUMAP_LIVE_CAMERA_HORIZ_DIST_UU;
         rel_y = 0.0;
-        rel_z = 2.0;
+        rel_z = (stand_in_actor_z + MENUMAP_LIVE_CAMERA_Z_OFFSET_UU) - chest_target[2];
         base_eye = [
             chest_target[0] + rel_x,
             chest_target[1] + rel_y,
@@ -1685,6 +1971,23 @@ fn build_parametric_menumap_presets(
     let fwd_y = -rel_y / eff_horiz;
     let right_x = -fwd_y;
     let right_y = fwd_x;
+
+    // Live-confirmed `TitleMain` orientation: preserve the caller/stage camera rotator verbatim
+    // (real BL2 `CameraActor_2`: `Pitch = +11.25 deg / 2048 RU`, `Yaw = +112.5 deg / 20480 RU`,
+    // `Roll = 0`), or default to the confirmed `+11.25 deg` upward framing pitch along the yaw
+    // facing the primary stand-in when no explicit rotation was supplied.
+    let title_rot = match base_rot_override {
+        Some(rot) => frame::normalize(rot),
+        None => {
+            let yaw_deg = atan2_f64(fwd_y, fwd_x) * (180.0 / std::f64::consts::PI);
+            frame::normalize(Rotator::new(
+                MENUMAP_LIVE_CAMERA_PITCH_RU,
+                menumap_deg_to_rotator_units(yaw_deg),
+                MENUMAP_LIVE_CAMERA_ROLL_RU,
+            ))
+        }
+    };
+    let title_target = menumap_target_along_rotator(base_eye, title_rot, eff_horiz);
 
     let orbit_eye = |scale: f64, yaw_deg: f64, z_bias: f64, lateral_right: f64| -> [f64; 3] {
         let rad = yaw_deg * (std::f64::consts::PI / 180.0);
@@ -1700,52 +2003,158 @@ fn build_parametric_menumap_presets(
     };
 
     let mut presets = BTreeMap::new();
+    // 1. TitleMain: LIVE-CONFIRMED 2026-12-13 real-game BL2 `CameraActor_2` framing.
     presets.insert(
         MenumapCameraView::TitleMain,
-        MenumapCameraAnchor::from_f64(base_eye, chest_target, base_fov),
+        MenumapCameraAnchor::from_f64_with_rotation(base_eye, title_target, Some(title_rot), base_fov),
     );
+
+    // 2. CharacterSelect: UNVERIFIED host sub-view (closer orbit, slight pitch leveling).
+    let char_eye = orbit_eye(0.86, 8.0, -4.0, 0.0);
+    let char_rot = frame::normalize(Rotator::new(
+        title_rot
+            .pitch
+            .wrapping_sub(menumap_deg_to_rotator_units(3.5)),
+        title_rot
+            .yaw
+            .wrapping_add(menumap_deg_to_rotator_units(8.0)),
+        title_rot.roll,
+    ));
+    let char_target = menumap_target_along_rotator(char_eye, char_rot, eff_horiz * 0.86);
     presets.insert(
         MenumapCameraView::CharacterSelect,
-        MenumapCameraAnchor::from_f64(
-            orbit_eye(0.86, 8.0, -4.0, 0.0),
-            [feet[0], feet[1], feet[2] + 86.0],
+        MenumapCameraAnchor::from_f64_with_rotation(
+            char_eye,
+            char_target,
+            Some(char_rot),
             base_fov - 4.0,
         ),
     );
+
+    // 3. SelectClassCloseUp: UNVERIFIED host sub-view (portrait inspection of face & upper torso).
+    let closeup_eye = orbit_eye(0.62, -6.0, 26.0, 0.0);
+    let closeup_target = [feet[0], feet[1], feet[2] + 126.0];
+    let closeup_rot = menumap_look_rotator(closeup_eye, closeup_target);
     presets.insert(
         MenumapCameraView::SelectClassCloseUp,
-        MenumapCameraAnchor::from_f64(
-            orbit_eye(0.62, -6.0, 26.0, 0.0),
-            [feet[0], feet[1], feet[2] + 126.0],
+        MenumapCameraAnchor::from_f64_with_rotation(
+            closeup_eye,
+            closeup_target,
+            Some(closeup_rot),
             base_fov - 16.0,
         ),
     );
+
+    // 4. Options: UNVERIFIED host sub-view (gentle right pan & wider FOV keeping upward pitch).
+    let options_eye = orbit_eye(1.08, 0.0, 2.0, 18.0);
+    let options_rot = frame::normalize(Rotator::new(
+        title_rot.pitch,
+        title_rot
+            .yaw
+            .wrapping_add(menumap_deg_to_rotator_units(2.5)),
+        title_rot.roll,
+    ));
+    let options_target = menumap_target_along_rotator(options_eye, options_rot, eff_horiz * 1.08);
     presets.insert(
         MenumapCameraView::Options,
-        MenumapCameraAnchor::from_f64(
-            orbit_eye(1.08, 0.0, 2.0, 18.0),
-            [
-                chest_target[0] + right_x * 14.0,
-                chest_target[1] + right_y * 14.0,
-                chest_target[2],
-            ],
+        MenumapCameraAnchor::from_f64_with_rotation(
+            options_eye,
+            options_target,
+            Some(options_rot),
             base_fov + 4.0,
         ),
     );
+
+    // 5. ContinueStart: UNVERIFIED host sub-view (push-in dolly toward hero before live load).
+    let cont_eye = orbit_eye(0.54, 0.0, 10.0, 0.0);
+    let cont_target = [feet[0], feet[1], feet[2] + 104.0];
+    let cont_rot = menumap_look_rotator(cont_eye, cont_target);
     presets.insert(
         MenumapCameraView::ContinueStart,
-        MenumapCameraAnchor::from_f64(
-            orbit_eye(0.54, 0.0, 10.0, 0.0),
-            [feet[0], feet[1], feet[2] + 104.0],
+        MenumapCameraAnchor::from_f64_with_rotation(
+            cont_eye,
+            cont_target,
+            Some(cont_rot),
             base_fov - 12.0,
         ),
     );
+
+    // 6. Lobby: UNVERIFIED host sub-view (pulled-back wide framing covering primary + secondary
+    //    4-slot co-op stand-ins `PlayerStandIn_0/1/2/3`).
+    let lobby_eye = orbit_eye(1.28, -10.0, 18.0, -20.0);
+    let mut sum_x = 0.0f64;
+    let mut sum_y = 0.0f64;
+    let mut valid_slots = 0usize;
+    for slot in lobby_stand_ins.iter().take(MENUMAP_LOBBY_MAX_SLOTS) {
+        if !slot.location.iter().all(|c| c.is_finite()) {
+            continue;
+        }
+        let sdx = slot.location[0] - feet[0];
+        let sdy = slot.location[1] - feet[1];
+        let dist = sqrt_f64(sdx * sdx + sdy * sdy);
+        if dist.is_finite() && dist <= 2500.0 {
+            sum_x += slot.location[0];
+            sum_y += slot.location[1];
+            valid_slots += 1;
+        }
+    }
+    let lobby_pitch = title_rot
+        .pitch
+        .wrapping_sub(menumap_deg_to_rotator_units(2.0));
+    let lobby_rot = if valid_slots >= 2 {
+        let cx = sum_x / (valid_slots as f64);
+        let cy = sum_y / (valid_slots as f64);
+        let ldx = cx - lobby_eye[0];
+        let ldy = cy - lobby_eye[1];
+        let lhoriz = sqrt_f64(ldx * ldx + ldy * ldy);
+        if lhoriz.is_finite() && lhoriz > 1.0 {
+            let yaw_deg = atan2_f64(ldy, ldx) * (180.0 / std::f64::consts::PI);
+            frame::normalize(Rotator::new(
+                lobby_pitch,
+                menumap_deg_to_rotator_units(yaw_deg),
+                title_rot.roll,
+            ))
+        } else {
+            frame::normalize(Rotator::new(
+                lobby_pitch,
+                title_rot
+                    .yaw
+                    .wrapping_sub(menumap_deg_to_rotator_units(10.0)),
+                title_rot.roll,
+            ))
+        }
+    } else {
+        frame::normalize(Rotator::new(
+            lobby_pitch,
+            title_rot
+                .yaw
+                .wrapping_sub(menumap_deg_to_rotator_units(10.0)),
+            title_rot.roll,
+        ))
+    };
+    let lobby_target = menumap_target_along_rotator(lobby_eye, lobby_rot, eff_horiz * 1.28);
+    presets.insert(
+        MenumapCameraView::Lobby,
+        MenumapCameraAnchor::from_f64_with_rotation(
+            lobby_eye,
+            lobby_target,
+            Some(lobby_rot),
+            base_fov + 6.0,
+        ),
+    );
+
     presets
 }
 
 /// Self-contained smooth `Menumap` front-end dolly camera controller supporting cubic-eased
 /// transitions (`~0.55 s`) across [`MenumapCameraView`] presets and bounded idle handheld
-/// breathing sway (`<= 0.60 uu`, `<= 0.15 deg`; `UNVERIFIED` host presentation).
+/// breathing sway (`<= 0.60 uu`, `<= 0.15 deg`).
+///
+/// `TitleMain` honors the live-confirmed 2026-12-13 real-game BL2 `CameraActor_2` pose
+/// (`Pitch = +11.25 deg / 2048 RU`, `Yaw = +112.5 deg / 20480 RU`, `Roll = 0 deg`,
+/// `FOV = 90.0 deg` horizontal, `184.395 uu` horizontal distance, `Z = stand_in.z + 7.994 uu`);
+/// all non-captured sub-views (`CharacterSelect`, `SelectClassCloseUp`, `Options`,
+/// `ContinueStart`, `Lobby`), cubic dolly timing, and breathing sway remain **`UNVERIFIED`**.
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub(super) struct MenumapCameraRig {
@@ -1762,41 +2171,114 @@ pub(super) struct MenumapCameraRig {
 #[allow(dead_code)]
 impl MenumapCameraRig {
     /// Constructs a rig parametrically from a package-extracted [`MenuStageLayout`] starting at
-    /// [`MenumapCameraView::TitleMain`].
+    /// [`MenumapCameraView::TitleMain`], preserving live `CameraActor_2`'s confirmed `+11.25 deg`
+    /// (`2048 RU`) pitch, `+112.5 deg` (`20480 RU`) yaw, `90.0 deg` horizontal FOV, and applying
+    /// the confirmed `184.395 uu` / `+7.994 uu` Matinee pullback when the stage camera sits at its
+    /// closer pre-Matinee rest distance (`< 160 uu`).
     pub(super) fn from_stage(stage: &MenuStageLayout) -> Self {
-        let stand_in_raw = stage.primary_stand_in.location;
+        let safe_v3 = |v: [f64; 3], fb: [f64; 3]| -> [f64; 3] {
+            [
+                if v[0].is_finite() { v[0] } else { fb[0] },
+                if v[1].is_finite() { v[1] } else { fb[1] },
+                if v[2].is_finite() { v[2] } else { fb[2] },
+            ]
+        };
+        let stand_in_raw = safe_v3(
+            stage.primary_stand_in.location,
+            [0.0, 0.0, f64::from(MAYA_STANDIN_MESH_OFFSET_Z)],
+        );
         let stand_in_feet = [
             stand_in_raw[0],
             stand_in_raw[1],
             stand_in_raw[2] - f64::from(MAYA_STANDIN_MESH_OFFSET_Z),
         ];
-        let mut base_eye = stage.camera.location;
-        let mut base_fov = stage.camera.fov_deg;
+        let mut base_eye = safe_v3(
+            stage.camera.location,
+            [
+                stand_in_raw[0] - MENUMAP_LIVE_CAMERA_HORIZ_DIST_UU,
+                stand_in_raw[1],
+                stand_in_raw[2] + MENUMAP_LIVE_CAMERA_Z_OFFSET_UU,
+            ],
+        );
+        let mut base_fov = if stage.camera.fov_deg.is_finite() {
+            stage
+                .camera
+                .fov_deg
+                .clamp(MENUMAP_FOV_MIN_DEG, MENUMAP_FOV_MAX_DEG)
+        } else {
+            MENUMAP_LIVE_CAMERA_FOV_DEG
+        };
         let dx = base_eye[0] - stand_in_raw[0];
         let dy = base_eye[1] - stand_in_raw[1];
         let horiz = sqrt_f64(dx * dx + dy * dy);
-        if horiz.is_finite() && horiz > 1.0 && horiz < 160.0 {
+        let applied_matinee_pullback = horiz.is_finite() && horiz > 1.0 && horiz < 160.0;
+        if applied_matinee_pullback {
             let pull_x = dx / horiz;
             let pull_y = dy / horiz;
             base_eye = [
-                stand_in_raw[0] + pull_x * 184.4,
-                stand_in_raw[1] + pull_y * 184.4,
-                stand_in_raw[2] + 8.0,
+                stand_in_raw[0] + pull_x * MENUMAP_LIVE_CAMERA_HORIZ_DIST_UU,
+                stand_in_raw[1] + pull_y * MENUMAP_LIVE_CAMERA_HORIZ_DIST_UU,
+                stand_in_raw[2] + MENUMAP_LIVE_CAMERA_Z_OFFSET_UU,
             ];
-            base_fov = MENUMAP_DEFAULT_FOV_DEG;
+            base_fov = MENUMAP_LIVE_CAMERA_FOV_DEG;
         }
-        let presets = build_parametric_menumap_presets(base_eye, stand_in_feet, base_fov);
+
+        let stage_rot = frame::normalize(stage.camera.rotation);
+        let to_x = stand_in_raw[0] - base_eye[0];
+        let to_y = stand_in_raw[1] - base_eye[1];
+        let to_horiz = sqrt_f64(to_x * to_x + to_y * to_y);
+        let fwd = rotator_axes(stage_rot)[0];
+        let fwd_horiz = sqrt_f64(fwd[0] * fwd[0] + fwd[1] * fwd[1]);
+        let horiz_facing_dot = if to_horiz > 1e-6 && fwd_horiz > 1e-6 {
+            (fwd[0] * to_x + fwd[1] * to_y) / (fwd_horiz * to_horiz)
+        } else {
+            0.0
+        };
+        let is_fallback_cam = stage.camera.name.eq_ignore_ascii_case("FallbackMenuCamera");
+        let base_rot = if !is_fallback_cam && horiz_facing_dot > 0.25 {
+            if applied_matinee_pullback && stage_rot.pitch == 0 {
+                frame::normalize(Rotator::new(
+                    MENUMAP_LIVE_CAMERA_PITCH_RU,
+                    stage_rot.yaw,
+                    stage_rot.roll,
+                ))
+            } else {
+                stage_rot
+            }
+        } else if to_horiz > 1e-6 {
+            let yaw_deg = atan2_f64(to_y, to_x) * (180.0 / std::f64::consts::PI);
+            frame::normalize(Rotator::new(
+                MENUMAP_LIVE_CAMERA_PITCH_RU,
+                menumap_deg_to_rotator_units(yaw_deg),
+                MENUMAP_LIVE_CAMERA_ROLL_RU,
+            ))
+        } else {
+            frame::normalize(Rotator::new(
+                MENUMAP_LIVE_CAMERA_PITCH_RU,
+                MENUMAP_LIVE_CAMERA_YAW_RU,
+                MENUMAP_LIVE_CAMERA_ROLL_RU,
+            ))
+        };
+
+        let presets = build_parametric_menumap_presets_with_lobby(
+            base_eye,
+            stand_in_feet,
+            base_fov,
+            Some(base_rot),
+            &stage.stand_ins,
+        );
         Self::with_presets(presets, MenumapCameraView::TitleMain)
     }
 
     /// Constructs a rig parametrically from a base camera eye, grounded podium feet position, and
-    /// horizontal FOV (degrees), starting at [`MenumapCameraView::TitleMain`].
+    /// horizontal FOV (degrees), starting at [`MenumapCameraView::TitleMain`] with the confirmed
+    /// real BL2 `+11.25 deg` (`2048 RU`) upward framing pitch.
     pub(super) fn from_anchor(
         base_eye: [f32; 3],
         stand_in_feet: [f32; 3],
         base_fov_deg: f32,
     ) -> Self {
-        let presets = build_parametric_menumap_presets(
+        let presets = build_parametric_menumap_presets_with_lobby(
             [
                 f64::from(base_eye[0]),
                 f64::from(base_eye[1]),
@@ -1808,6 +2290,35 @@ impl MenumapCameraRig {
                 f64::from(stand_in_feet[2]),
             ],
             f64::from(base_fov_deg),
+            None,
+            &[],
+        );
+        Self::with_presets(presets, MenumapCameraView::TitleMain)
+    }
+
+    /// Constructs a rig parametrically from a base camera eye, grounded podium feet position,
+    /// explicit UE3 camera `Rotator`, and horizontal FOV (degrees), starting at
+    /// [`MenumapCameraView::TitleMain`].
+    pub(super) fn from_anchor_with_rotation(
+        base_eye: [f32; 3],
+        stand_in_feet: [f32; 3],
+        base_rotation: Rotator,
+        base_fov_deg: f32,
+    ) -> Self {
+        let presets = build_parametric_menumap_presets_with_lobby(
+            [
+                f64::from(base_eye[0]),
+                f64::from(base_eye[1]),
+                f64::from(base_eye[2]),
+            ],
+            [
+                f64::from(stand_in_feet[0]),
+                f64::from(stand_in_feet[1]),
+                f64::from(stand_in_feet[2]),
+            ],
+            f64::from(base_fov_deg),
+            Some(base_rotation),
+            &[],
         );
         Self::with_presets(presets, MenumapCameraView::TitleMain)
     }
@@ -1822,7 +2333,21 @@ impl MenumapCameraRig {
             .get(&initial)
             .copied()
             .or_else(|| presets.values().next().copied())
-            .unwrap_or_else(|| MenumapCameraAnchor::new([-184.0, 0.0, 94.0], [0.0, 0.0, 92.0], 90.0));
+            .unwrap_or_else(|| {
+                let eye = [-MENUMAP_LIVE_CAMERA_HORIZ_DIST_UU, 0.0, 94.0];
+                let rot = frame::normalize(Rotator::new(
+                    MENUMAP_LIVE_CAMERA_PITCH_RU,
+                    0,
+                    MENUMAP_LIVE_CAMERA_ROLL_RU,
+                ));
+                let target = menumap_target_along_rotator(eye, rot, MENUMAP_LIVE_CAMERA_HORIZ_DIST_UU);
+                MenumapCameraAnchor::from_f64_with_rotation(
+                    eye,
+                    target,
+                    Some(rot),
+                    MENUMAP_LIVE_CAMERA_FOV_DEG,
+                )
+            });
         for view in MenumapCameraView::ALL {
             presets.entry(view).or_insert(fallback);
         }
@@ -1882,6 +2407,22 @@ impl MenumapCameraRig {
         fov_deg: f32,
     ) {
         let anchor = MenumapCameraAnchor::new(eye, target, fov_deg);
+        self.presets.insert(view, anchor);
+        if self.active_view == view {
+            self.target_anchor = anchor;
+        }
+    }
+
+    /// Replaces the preset anchor for `view` with an explicit UE3 `Rotator` override.
+    pub(super) fn set_preset_with_rotation(
+        &mut self,
+        view: MenumapCameraView,
+        eye: [f32; 3],
+        target: [f32; 3],
+        rotation: Rotator,
+        fov_deg: f32,
+    ) {
+        let anchor = MenumapCameraAnchor::with_rotation(eye, target, rotation, fov_deg);
         self.presets.insert(view, anchor);
         if self.active_view == view {
             self.target_anchor = anchor;
@@ -1978,7 +2519,7 @@ impl MenumapCameraRig {
     /// Returns the exact interpolated base camera pose WITHOUT handheld breathing sway.
     pub(super) fn base_pose(&self) -> MenumapCameraPose {
         let a = self.current_base_anchor();
-        let rot = menumap_look_rotator(a.eye, a.target);
+        let rot = a.resolved_rotation();
         MenumapCameraPose {
             eye: [a.eye[0] as f32, a.eye[1] as f32, a.eye[2] as f32],
             target: [a.target[0] as f32, a.target[1] as f32, a.target[2] as f32],
@@ -1991,7 +2532,7 @@ impl MenumapCameraRig {
     /// (`<= 0.60 uu` translation, `<= 0.15 deg` angular sway when `sway_enabled` is true).
     pub(super) fn pose(&self) -> MenumapCameraPose {
         let a = self.current_base_anchor();
-        let base_rot = menumap_look_rotator(a.eye, a.target);
+        let base_rot = a.resolved_rotation();
         if !self.sway_enabled {
             return MenumapCameraPose {
                 eye: [a.eye[0] as f32, a.eye[1] as f32, a.eye[2] as f32],
@@ -2069,23 +2610,87 @@ pub(super) struct LoadedRerezMaya {
 }
 
 impl LoadedRerezMaya {
-    /// Advances the bound `Idle_Inventory` clip to `elapsed_secs` (looping) and refreshes the body
-    /// and master-pose head skin palettes (`UNVERIFIED` host presentation). No-op when no idle clip
-    /// is bound (preserves precomputed bind-pose palettes).
+    /// Live-confirmed `Idle_Inventory` playback rate on `Menumap` `PlayerStandIn_2` (2026-12-13
+    /// `bl-sdk` probe: `weight = 1.0`, `rate = 1.0`).
+    pub(super) const IDLE_ANIM_RATE: f64 = 1.0;
+    /// Live-confirmed `Idle_Inventory` blend weight on `Menumap` `PlayerStandIn_2` (2026-12-13
+    /// `bl-sdk` probe: `weight = 1.0`, `rate = 1.0`).
+    pub(super) const IDLE_ANIM_WEIGHT: f32 = 1.0;
+
+    /// Advances the bound `Idle_Inventory` clip to `elapsed_secs` (looping at confirmed
+    /// `rate = 1.0, weight = 1.0`) and refreshes the body and master-pose head skin palettes.
+    /// No-op when no idle clip is bound (preserves precomputed bind-pose palettes).
     pub(super) fn update_pose_at(&mut self, elapsed_secs: f64) {
+        self.update_pose_with_rate_and_weight(
+            elapsed_secs,
+            Self::IDLE_ANIM_RATE,
+            Self::IDLE_ANIM_WEIGHT,
+        );
+    }
+
+    /// Advances the bound `Idle_Inventory` clip to `elapsed_secs * rate` blended against bind
+    /// pose by `weight` (`0.0..=1.0`), refreshing body and master-pose head skin palettes.
+    /// Non-finite or negative inputs sanitize cleanly to finite defaults (`rate = 1.0`,
+    /// `weight = 1.0`).
+    pub(super) fn update_pose_with_rate_and_weight(
+        &mut self,
+        elapsed_secs: f64,
+        rate: f64,
+        weight: f32,
+    ) {
         let Some(ref clip) = self.idle_clip else {
             return;
         };
+        let safe_rate = if rate.is_finite() && rate >= 0.0 {
+            rate.min(8.0)
+        } else {
+            Self::IDLE_ANIM_RATE
+        };
+        let safe_weight = if weight.is_finite() {
+            weight.clamp(0.0, 1.0)
+        } else {
+            Self::IDLE_ANIM_WEIGHT
+        };
         let t = if elapsed_secs.is_finite() && elapsed_secs >= 0.0 {
-            elapsed_secs
+            let scaled = elapsed_secs * safe_rate;
+            if scaled.is_finite() { scaled } else { 0.0 }
         } else {
             0.0
         };
-        let Ok(body_pose) = self
+        let Ok(sampled_pose) = self
             .body_skeleton
             .sample(clip, t, crate::anim::pose::Wrap::Loop)
         else {
             return;
+        };
+        let body_pose = if safe_weight <= 0.0 {
+            self.body_skeleton.bind_pose()
+        } else if safe_weight >= 1.0 {
+            sampled_pose
+        } else {
+            let w = f64::from(safe_weight);
+            let inv = 1.0 - w;
+            let bind = self.body_skeleton.bind_pose();
+            let blended_locals: Vec<crate::anim::pose::Local> = bind
+                .locals
+                .iter()
+                .zip(sampled_pose.locals.iter())
+                .map(|(b, s)| {
+                    let rot =
+                        crate::anim::math::nlerp(b.rotation, s.rotation, w).unwrap_or(s.rotation);
+                    let mut loc = *b;
+                    loc.rotation = rot;
+                    loc.translation = [
+                        b.translation[0] * inv + s.translation[0] * w,
+                        b.translation[1] * inv + s.translation[1] * w,
+                        b.translation[2] * inv + s.translation[2] * w,
+                    ];
+                    loc
+                })
+                .collect();
+            self.body_skeleton
+                .pose_from_locals(blended_locals)
+                .unwrap_or(sampled_pose)
         };
         self.body_palette = skin_matrices(&self.body_skeleton, &body_pose)
             .iter()
@@ -2105,13 +2710,28 @@ impl LoadedRerezMaya {
         self.body_pose = body_pose;
     }
 
+    /// Computes the live world-space [`Affine`] of this hero's right-hand weapon socket
+    /// (`Weapon` / `R_Weapon_Bone` / `RightHand`), or `None` if not yet positioned or no matching
+    /// socket/bone exists (`UNVERIFIED`).
+    #[allow(dead_code)]
+    pub(super) fn weapon_socket_affine(&self) -> Option<Affine> {
+        let world = self.last_world_affine.as_ref()?;
+        resolve_hero_weapon_socket_affine(
+            &self.body_skeleton,
+            &self.body_pose,
+            &self.body_sockets,
+            world,
+        )
+    }
+
     /// Computes the live world-space 4x4 column-major transform (`Mat4::cols`) of this hero's
     /// right-hand weapon socket (`Weapon` / `R_Weapon_Bone` / `RightHand`), or `None` if not yet
     /// positioned or no matching socket/bone exists (`UNVERIFIED`).
     #[allow(dead_code)]
     pub(super) fn weapon_socket_transform(&self) -> Option<[[f32; 4]; 4]> {
-        let world = self.last_world_affine.as_ref()?;
-        resolve_hero_weapon_socket_matrix(&self.body_skeleton, &self.body_pose, &self.body_sockets, world)
+        let affine = self.weapon_socket_affine()?;
+        let mat = affine.to_engine();
+        mat.is_finite().then_some(mat.cols)
     }
 }
 
@@ -2125,6 +2745,7 @@ pub(super) enum RerezMayaState {
 pub(super) enum ActiveDrawTarget {
     Hologram,
     Podium(VaultHunterId),
+    Lobby,
 }
 
 /// Material parameters for [`RerezMayaRenderer::load_with_style`] distinguishing the cyan
@@ -2164,9 +2785,310 @@ pub(super) fn maya_renderer_style(hologram: bool) -> MayaRendererStyle {
 }
 
 /// Confirmed in running `Borderlands2.exe` (2026-12-13 `bl-sdk` live probe on `Menumap`):
-/// `PlayerStandIn_2.SkeletalMeshComponent.Translation = [0.0, 0.0, -86.0]` (`Location.Z = 24272.836`,
-/// `feet_z_from_bounds = 24187.246`).
+/// `PlayerStandIn_2.SkeletalMeshComponent.Translation = [0.0, 0.0, -86.0]`.
 pub(super) const MAYA_STANDIN_MESH_OFFSET_Z: f32 = 86.0;
+/// Confirmed in running `Borderlands2.exe` (2026-12-13 `bl-sdk` live probe on `Menumap`):
+/// `PlayerStandIn.DrawScale = 1.0` across all 4 `PlayerStandIn` actors (`PlayerStandIn_0..=3`).
+#[allow(dead_code)]
+pub(super) const MENUMAP_STANDIN_DEFAULT_DRAW_SCALE: f32 = 1.0;
+/// Confirmed in running `Borderlands2.exe` (2026-12-13 `bl-sdk` live probe on `Menumap`):
+/// `PlayerStandIn.DrawScale3D = [1.0, 1.0, 1.0]` across all 4 `PlayerStandIn` actors.
+#[allow(dead_code)]
+pub(super) const MENUMAP_STANDIN_DEFAULT_DRAW_SCALE_3D: [f32; 3] = [1.0, 1.0, 1.0];
+/// Confirmed in running `Borderlands2.exe` (2026-12-13 `bl-sdk` live probe on `Menumap`):
+/// `PlayerStandIn.ExtraPlayerMeshOffset = [0.0, 0.0, 0.0]` on Siren `PlayerStandIn_2`.
+#[allow(dead_code)]
+pub(super) const MENUMAP_STANDIN_DEFAULT_EXTRA_MESH_OFFSET: [f32; 3] = [0.0, 0.0, 0.0];
+/// Confirmed `AnimNodeSequence` name active on `PlayerStandIn_2` (`weight = 1.0`, `rate = 1.0`).
+#[allow(dead_code)]
+pub(super) const MENUMAP_STANDIN_IDLE_ANIM_NAME: &str = "Idle_Inventory";
+/// Confirmed maximum `PlayerStandIn` lobby slot count in `Menumap` (`PlayerStandIn_2` primary +
+/// secondary `PlayerStandIn_0/1/3`).
+pub(super) const MENUMAP_LOBBY_MAX_SLOTS: usize = 4;
+
+const STANDIN_SCALE_MIN: f32 = 0.05;
+const STANDIN_SCALE_MAX: f32 = 8.0;
+
+fn sanitize_standin_scale(v: f32) -> f32 {
+    if v.is_finite() && v > 0.0 {
+        v.clamp(STANDIN_SCALE_MIN, STANDIN_SCALE_MAX)
+    } else {
+        1.0
+    }
+}
+
+fn sanitize_standin_vec3(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    [
+        if v[0].is_finite() { v[0] } else { fallback[0] },
+        if v[1].is_finite() { v[1] } else { fallback[1] },
+        if v[2].is_finite() { v[2] } else { fallback[2] },
+    ]
+}
+
+/// Complete UE3 `WillowGame.PlayerStandIn` actor + `SkeletalMeshComponent` placement parameters
+/// composing `Location`, `Rotation`, `DrawScale`, `DrawScale3D`,
+/// `SkeletalMeshComponent.Translation` (confirmed `[0, 0, -86.0]`), `ExtraPlayerMeshOffset`
+/// (confirmed `[0, 0, 0]`), and `SkeletalMeshComponent.Scale` (confirmed `1.0`).
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct MenumapStandInTransform {
+    pub(super) location: [f32; 3],
+    pub(super) rotation: Rotator,
+    pub(super) draw_scale: f32,
+    pub(super) draw_scale_3d: [f32; 3],
+    pub(super) mesh_translation: [f32; 3],
+    pub(super) extra_player_mesh_offset: [f32; 3],
+    pub(super) mesh_scale: f32,
+}
+
+#[allow(dead_code)]
+impl MenumapStandInTransform {
+    /// Builds a stand-in transform from actor `location` and `rotation` using the live-confirmed
+    /// real BL2 `PlayerStandIn_2` defaults (`DrawScale = 1.0`, `DrawScale3D = [1, 1, 1]`,
+    /// `mesh_translation = [0, 0, -86.0]`, `ExtraPlayerMeshOffset = [0, 0, 0]`, `mesh_scale = 1.0`).
+    pub(super) fn from_location_rotation(location: [f32; 3], rotation: Rotator) -> Self {
+        Self {
+            location,
+            rotation: frame::normalize(rotation),
+            draw_scale: MENUMAP_STANDIN_DEFAULT_DRAW_SCALE,
+            draw_scale_3d: MENUMAP_STANDIN_DEFAULT_DRAW_SCALE_3D,
+            mesh_translation: [0.0, 0.0, -MAYA_STANDIN_MESH_OFFSET_Z],
+            extra_player_mesh_offset: MENUMAP_STANDIN_DEFAULT_EXTRA_MESH_OFFSET,
+            mesh_scale: 1.0,
+        }
+    }
+
+    /// Builds a stand-in transform from a package-extracted [`crate::pause_movie::MenuStandInSlot`].
+    pub(super) fn from_stage_slot(slot: &crate::pause_movie::MenuStandInSlot) -> Self {
+        let loc = [
+            slot.location[0] as f32,
+            slot.location[1] as f32,
+            slot.location[2] as f32,
+        ];
+        Self::from_location_rotation(loc, Rotator::new(0, frame::normalize_axis(slot.rotation.yaw), 0))
+    }
+
+    pub(super) fn with_draw_scale(mut self, draw_scale: f32, draw_scale_3d: [f32; 3]) -> Self {
+        self.draw_scale = draw_scale;
+        self.draw_scale_3d = draw_scale_3d;
+        self
+    }
+
+    pub(super) fn with_extra_mesh_offset(mut self, offset: [f32; 3]) -> Self {
+        self.extra_player_mesh_offset = offset;
+        self
+    }
+
+    pub(super) fn with_mesh_translation(mut self, translation: [f32; 3]) -> Self {
+        self.mesh_translation = translation;
+        self
+    }
+
+    pub(super) fn with_mesh_scale(mut self, mesh_scale: f32) -> Self {
+        self.mesh_scale = mesh_scale;
+        self
+    }
+
+    /// Returns sanitized effective `(scale_xy, scale_z)` multipliers (`DrawScale * DrawScale3D *
+    /// mesh_scale`).
+    pub(super) fn effective_scale_xy_z(&self) -> ([f32; 2], f32) {
+        let ds = sanitize_standin_scale(self.draw_scale);
+        let ms = sanitize_standin_scale(self.mesh_scale);
+        let sx = sanitize_standin_scale(self.draw_scale_3d[0]) * ds * ms;
+        let sy = sanitize_standin_scale(self.draw_scale_3d[1]) * ds * ms;
+        let sz = sanitize_standin_scale(self.draw_scale_3d[2]) * ds * ms;
+        ([sx, sy], sz)
+    }
+
+    /// Composes the UE3 `SkeletalMeshComponent` world [`Affine`] (`component.then(&actor)`),
+    /// returning `None` if `self.location` contains any non-finite coordinate.
+    pub(super) fn world_affine(&self) -> Option<Affine> {
+        if !self.location.iter().all(|c| c.is_finite()) {
+            return None;
+        }
+        let draw_scale = sanitize_standin_scale(self.draw_scale);
+        let draw_scale_3d = [
+            sanitize_standin_scale(self.draw_scale_3d[0]),
+            sanitize_standin_scale(self.draw_scale_3d[1]),
+            sanitize_standin_scale(self.draw_scale_3d[2]),
+        ];
+        let mesh_scale = sanitize_standin_scale(self.mesh_scale);
+        let mesh_t =
+            sanitize_standin_vec3(self.mesh_translation, [0.0, 0.0, -MAYA_STANDIN_MESH_OFFSET_Z]);
+        let extra =
+            sanitize_standin_vec3(self.extra_player_mesh_offset, MENUMAP_STANDIN_DEFAULT_EXTRA_MESH_OFFSET);
+        let combined_local = [
+            mesh_t[0] + extra[0],
+            mesh_t[1] + extra[1],
+            mesh_t[2] + extra[2],
+        ];
+        let actor = Placement::new(
+            self.location,
+            frame::normalize(self.rotation),
+            draw_scale,
+            draw_scale_3d,
+        );
+        let component = Placement::new(
+            combined_local,
+            Rotator::default(),
+            mesh_scale,
+            [1.0, 1.0, 1.0],
+        );
+        let world = component.affine()?.then(&actor.affine()?);
+        world.is_finite().then_some(world)
+    }
+
+    /// Computes the world-space grounded feet coordinates `[x, y, z]` produced by composing
+    /// `mesh_translation` (`-86.0` Z) + `extra_player_mesh_offset` through the stand-in's
+    /// `rotation`, `draw_scale`, and `draw_scale_3d`.
+    pub(super) fn grounded_feet_pos(&self) -> Option<[f32; 3]> {
+        let world = self.world_affine()?;
+        let feet = [
+            world.translation[0] as f32,
+            world.translation[1] as f32,
+            world.translation[2] as f32,
+        ];
+        feet.iter().all(|c| c.is_finite()).then_some(feet)
+    }
+}
+
+/// One occupied `Menumap` podium / co-op lobby stand-in slot (`PlayerStandIn_2` primary plus up
+/// to 3 secondary lobby stand-ins `PlayerStandIn_0/1/3`).
+///
+/// Primary `PlayerStandIn_2` placement/animation parameters (`-86.0` Z, `DrawScale = 1.0`,
+/// `Idle_Inventory` `weight = 1.0`, `rate = 1.0`) and presence of secondary `PlayerStandIn_0/1/3`
+/// actors are live-confirmed (2026-12-13); multi-slot party assignment order and phase stagger
+/// are **`UNVERIFIED`** host choices.
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct MenumapLobbySlot {
+    pub(super) slot_name: String,
+    pub(super) is_primary: bool,
+    pub(super) class: VaultHunterClass,
+    pub(super) transform: MenumapStandInTransform,
+    /// Looping `Idle_Inventory` phase offset in seconds (`0.0` for primary; `UNVERIFIED` stagger
+    /// for secondary lobby slots).
+    pub(super) idle_phase_offset_s: f64,
+    /// `Idle_Inventory` playback rate (live-confirmed `1.0` on primary `PlayerStandIn_2`).
+    pub(super) idle_anim_rate: f64,
+    /// `Idle_Inventory` blend weight (live-confirmed `1.0` on primary `PlayerStandIn_2`).
+    pub(super) idle_anim_weight: f32,
+}
+
+#[allow(dead_code)]
+impl MenumapLobbySlot {
+    /// Builds one lobby stand-in slot with live-confirmed `Idle_Inventory` `rate = 1.0, weight = 1.0`.
+    pub(super) fn new(
+        slot_name: impl Into<String>,
+        is_primary: bool,
+        class: VaultHunterClass,
+        transform: MenumapStandInTransform,
+        idle_phase_offset_s: f64,
+    ) -> Self {
+        Self {
+            slot_name: slot_name.into(),
+            is_primary,
+            class,
+            transform,
+            idle_phase_offset_s: if idle_phase_offset_s.is_finite() && idle_phase_offset_s >= 0.0 {
+                idle_phase_offset_s
+            } else {
+                0.0
+            },
+            idle_anim_rate: LoadedRerezMaya::IDLE_ANIM_RATE,
+            idle_anim_weight: LoadedRerezMaya::IDLE_ANIM_WEIGHT,
+        }
+    }
+}
+
+/// Deterministic 1-to-4-slot `Menumap` podium & co-op lobby stand-in roster derived from
+/// [`MenuStageLayout`] (`PlayerStandIn_2` primary + up to 3 secondary `PlayerStandIn_0/1/3`
+/// slots; multi-slot co-op assignment order is `UNVERIFIED` host choice).
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(super) struct MenumapLobbyStandIns {
+    pub(super) slots: Vec<MenumapLobbySlot>,
+}
+
+#[allow(dead_code)]
+impl MenumapLobbyStandIns {
+    /// Assigns `primary_class` to `stage.primary_stand_in` (slot 0) and up to 3 additional
+    /// `party_classes` to the non-primary stand-in slots in `stage.stand_ins`, sorted
+    /// deterministically by ascending horizontal distance from `primary_stand_in` (tie-broken by
+    /// slot name for N7 determinism).
+    pub(super) fn from_stage(
+        stage: &MenuStageLayout,
+        primary_class: VaultHunterClass,
+        party_classes: &[VaultHunterClass],
+    ) -> Self {
+        let mut slots = Vec::with_capacity(MENUMAP_LOBBY_MAX_SLOTS);
+        let primary_transform = MenumapStandInTransform::from_stage_slot(&stage.primary_stand_in);
+        slots.push(MenumapLobbySlot::new(
+            stage.primary_stand_in.name.clone(),
+            true,
+            primary_class,
+            primary_transform,
+            0.0,
+        ));
+
+        let p_loc = stage.primary_stand_in.location;
+        let mut secondary_candidates: Vec<(f64, &crate::pause_movie::MenuStandInSlot)> = stage
+            .stand_ins
+            .iter()
+            .filter(|s| {
+                !s.is_primary
+                    && !s.name.eq_ignore_ascii_case(&stage.primary_stand_in.name)
+                    && s.location.iter().all(|c| c.is_finite())
+            })
+            .map(|s| {
+                let dx = s.location[0] - p_loc[0];
+                let dy = s.location[1] - p_loc[1];
+                let dz = s.location[2] - p_loc[2];
+                let d2 = dx * dx + dy * dy + dz * dz;
+                (if d2.is_finite() { d2 } else { f64::MAX }, s)
+            })
+            .collect();
+        secondary_candidates.sort_by(|(da, sa), (db, sb)| {
+            da.total_cmp(db).then_with(|| sa.name.cmp(&sb.name))
+        });
+
+        // Subtle deterministic phase offsets (seconds) so secondary teammates do not breathe in
+        // lockstep (`UNVERIFIED` host polish).
+        const PHASE_STAGGER_S: [f64; 3] = [0.73, 1.49, 2.27];
+        for (idx, (&class, (_, stage_slot))) in party_classes
+            .iter()
+            .zip(secondary_candidates.into_iter())
+            .take(MENUMAP_LOBBY_MAX_SLOTS - 1)
+            .enumerate()
+        {
+            slots.push(MenumapLobbySlot::new(
+                stage_slot.name.clone(),
+                false,
+                class,
+                MenumapStandInTransform::from_stage_slot(stage_slot),
+                PHASE_STAGGER_S[idx],
+            ));
+        }
+
+        Self { slots }
+    }
+
+    pub(super) fn primary(&self) -> Option<&MenumapLobbySlot> {
+        self.slots.first()
+    }
+
+    pub(super) fn secondary(&self) -> &[MenumapLobbySlot] {
+        if self.slots.len() > 1 {
+            &self.slots[1..]
+        } else {
+            &[]
+        }
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.slots.len()
+    }
+}
 
 /// Converts a UE3 pawn capsule center (`Pawn.Location`, e.g. New-U re-rez) to grounded
 /// world-space feet coordinates by subtracting Maya's 80 UU capsule half-height (`UNVERIFIED`
@@ -2177,6 +3099,7 @@ pub(super) fn maya_grounded_feet_pos(capsule_center: [f32; 3]) -> [f32; 3] {
 
 /// Converts a `Menumap` `PlayerStandIn` actor location to grounded 3rd-person Vault Hunter feet
 /// coordinates using the live-confirmed `-86.0 UU` `SkeletalMeshComponent.Translation.Z` offset.
+#[allow(dead_code)]
 pub(super) fn maya_standin_feet_pos(stand_in_loc: [f32; 3]) -> [f32; 3] {
     [
         stand_in_loc[0],
@@ -2185,22 +3108,53 @@ pub(super) fn maya_standin_feet_pos(stand_in_loc: [f32; 3]) -> [f32; 3] {
     ]
 }
 
+/// Computes grounded world-space Vault Hunter feet coordinates from a `Menumap` `PlayerStandIn`
+/// taking `Rotation`, `DrawScale`, `DrawScale3D`, and `ExtraPlayerMeshOffset` into account
+/// alongside the live-confirmed `[0.0, 0.0, -86.0]` `SkeletalMeshComponent.Translation`.
+#[allow(dead_code)]
+pub(super) fn maya_standin_feet_pos_with_transform(
+    stand_in_loc: [f32; 3],
+    rotation: Rotator,
+    draw_scale: f32,
+    draw_scale_3d: [f32; 3],
+    extra_player_mesh_offset: [f32; 3],
+) -> Option<[f32; 3]> {
+    MenumapStandInTransform::from_location_rotation(stand_in_loc, rotation)
+        .with_draw_scale(draw_scale, draw_scale_3d)
+        .with_extra_mesh_offset(extra_player_mesh_offset)
+        .grounded_feet_pos()
+}
+
 pub(super) struct RerezMayaRenderer {
     /// Hologram (`RespawnStage::ReMaterializing`) Maya state, preserved for 100% backwards
     /// compatibility with the New-U re-materialization path.
     pub(super) state: RerezMayaState,
-    /// Lazy per-Vault-Hunter GPU mesh/texture cache for `Menumap` podium rendering (`!hologram`).
+    /// Lazy per-Vault-Hunter GPU mesh/texture cache for primary `Menumap` podium rendering
+    /// (`!hologram`, slot 0).
     pub(super) podium_cache: BTreeMap<VaultHunterId, RerezMayaState>,
+    /// Lazy per-slot GPU mesh/texture cache for secondary co-op lobby stand-ins (`slots 1..=3`,
+    /// keyed by `(slot_index, VaultHunterId)` so duplicate classes in a 4-player lobby never share
+    /// skinned vertex buffers).
+    pub(super) lobby_secondary_cache: BTreeMap<(usize, VaultHunterId), RerezMayaState>,
     /// Active Vault Hunter class selected for `Menumap` podium mode (defaults to `Siren`).
     pub(super) active_class: VaultHunterClass,
     /// Which prepared cache slot [`Self::draw`] should submit for the current frame.
     pub(super) active_draw_target: Option<ActiveDrawTarget>,
     pub(super) ready_to_draw: bool,
-    /// Active grounded podium contact shadow descriptor (`Some` strictly in `Podium` mode;
+    /// Active grounded podium contact shadow descriptor (`Some` strictly in `Podium`/`Lobby` mode;
     /// `None` in `Hologram` mode or when not prepared; `UNVERIFIED`).
     pub(super) active_contact_shadow: Option<PodiumContactShadow>,
-    /// Lazy GPU contact-shadow quad pass created only on first `Podium` draw.
+    /// Lazy GPU contact-shadow quad pass created only on first `Podium`/`Lobby` draw (slot 0).
     pub(super) contact_shadow_gpu: Option<PodiumContactShadowPass>,
+    /// Ordered prepared `(slot_index, VaultHunterId)` draws for multi-slot `Lobby` mode (`slot 0`
+    /// lives in `podium_cache`; `slots 1..=3` live in `lobby_secondary_cache`).
+    pub(super) active_lobby_draws: Vec<(usize, VaultHunterId)>,
+    /// Prepared grounded radial contact shadows for all active lobby stand-in slots.
+    pub(super) active_lobby_shadows: Vec<PodiumContactShadow>,
+    /// Lazy GPU contact-shadow passes for secondary lobby stand-ins (`slots 1..=3`).
+    pub(super) lobby_shadow_passes: Vec<PodiumContactShadowPass>,
+    /// Number of secondary lobby shadow passes uploaded for the current frame.
+    pub(super) active_secondary_shadow_count: usize,
 }
 
 impl RerezMayaRenderer {
@@ -2208,25 +3162,36 @@ impl RerezMayaRenderer {
         Self {
             state: RerezMayaState::Uninitialized,
             podium_cache: BTreeMap::new(),
+            lobby_secondary_cache: BTreeMap::new(),
             active_class: VaultHunterClass::Siren,
             active_draw_target: None,
             ready_to_draw: false,
             active_contact_shadow: None,
             contact_shadow_gpu: None,
+            active_lobby_draws: Vec::new(),
+            active_lobby_shadows: Vec::new(),
+            lobby_shadow_passes: Vec::new(),
+            active_secondary_shadow_count: 0,
         }
     }
 
     /// Selects the active Vault Hunter class for `Menumap` podium rendering (`!hologram`).
     /// Does not perform any disk or GPU work eagerly; the selected class is loaded lazily on the
-    /// next [`Self::prepare_at_feet`] call.
+    /// next [`Self::prepare_at_feet`] / [`Self::prepare_at_standin`] call.
     #[allow(dead_code)]
     pub(super) fn set_active_vault_hunter(&mut self, class: VaultHunterClass) {
         if self.active_class != class {
             self.active_class = class;
-            if matches!(self.active_draw_target, Some(ActiveDrawTarget::Podium(_))) {
+            if matches!(
+                self.active_draw_target,
+                Some(ActiveDrawTarget::Podium(_) | ActiveDrawTarget::Lobby)
+            ) {
                 self.ready_to_draw = false;
                 self.active_draw_target = None;
                 self.active_contact_shadow = None;
+                self.active_lobby_draws.clear();
+                self.active_lobby_shadows.clear();
+                self.active_secondary_shadow_count = 0;
             }
         }
     }
@@ -2251,32 +3216,116 @@ impl RerezMayaRenderer {
         self.podium_cache.len()
     }
 
-    /// Returns the live world-space 4x4 column-major transform (`Mat4::cols`) of the active
-    /// `Menumap` podium hero's right-hand weapon socket (`Weapon` / `R_Weapon_Bone` / `RightHand`),
-    /// or `None` when not in `Podium` mode, not ready, or the skeleton carries no weapon socket
-    /// (`UNVERIFIED` host attachment pose).
+    /// Returns the number of prepared stand-in slots ready for the current frame (`1` in single
+    /// `Podium` mode, `1..=4` in `Lobby` mode, `0` when not prepared or in `Hologram` mode).
     #[allow(dead_code)]
-    pub(super) fn podium_weapon_socket_transform(&self) -> Option<[[f32; 4]; 4]> {
+    pub(super) fn active_lobby_slot_count(&self) -> usize {
+        if !self.ready_to_draw {
+            return 0;
+        }
+        match self.active_draw_target {
+            Some(ActiveDrawTarget::Podium(_)) => 1,
+            Some(ActiveDrawTarget::Lobby) => self.active_lobby_draws.len(),
+            Some(ActiveDrawTarget::Hologram) | None => 0,
+        }
+    }
+
+    /// Returns all active grounded podium contact shadows for the current frame (empty in
+    /// `Hologram` mode; 1..=4 in `Lobby` mode; `UNVERIFIED`).
+    #[allow(dead_code)]
+    pub(super) fn lobby_contact_shadows(&self) -> &[PodiumContactShadow] {
+        if !self.ready_to_draw
+            || !matches!(
+                self.active_draw_target,
+                Some(ActiveDrawTarget::Podium(_) | ActiveDrawTarget::Lobby)
+            )
+        {
+            return &[];
+        }
+        &self.active_lobby_shadows
+    }
+
+    /// Returns the live world-space [`Affine`] of the active primary podium hero's right-hand
+    /// weapon socket (`Weapon` / `R_Weapon_Bone` / `RightHand`), or `None` when not in
+    /// `Podium`/`Lobby` mode or unavailable (`UNVERIFIED` host attachment pose).
+    #[allow(dead_code)]
+    pub(super) fn podium_weapon_socket_affine(&self) -> Option<Affine> {
         if !self.ready_to_draw {
             return None;
         }
-        let Some(ActiveDrawTarget::Podium(id)) = self.active_draw_target else {
-            return None;
-        };
-        let Some(RerezMayaState::Ready(loaded)) = self.podium_cache.get(&id) else {
-            return None;
-        };
-        loaded.weapon_socket_transform()
+        match self.active_draw_target {
+            Some(ActiveDrawTarget::Podium(id)) => {
+                let Some(RerezMayaState::Ready(loaded)) = self.podium_cache.get(&id) else {
+                    return None;
+                };
+                loaded.weapon_socket_affine()
+            }
+            Some(ActiveDrawTarget::Lobby) => {
+                let &(slot_idx, id) = self.active_lobby_draws.first()?;
+                let state = if slot_idx == 0 {
+                    self.podium_cache.get(&id)
+                } else {
+                    self.lobby_secondary_cache.get(&(slot_idx, id))
+                };
+                let Some(RerezMayaState::Ready(loaded)) = state else {
+                    return None;
+                };
+                loaded.weapon_socket_affine()
+            }
+            Some(ActiveDrawTarget::Hologram) | None => None,
+        }
     }
 
-    /// Returns the active grounded podium contact shadow descriptor (`Some` strictly in `Podium`
-    /// mode while prepared, strictly `None` in `Hologram` mode; `UNVERIFIED`).
+    /// Returns the live world-space 4x4 column-major transform (`Mat4::cols`) of the active
+    /// `Menumap` podium hero's right-hand weapon socket (`Weapon` / `R_Weapon_Bone` / `RightHand`),
+    /// or `None` when not in `Podium`/`Lobby` mode, not ready, or the skeleton carries no weapon
+    /// socket (`UNVERIFIED` host attachment pose).
+    #[allow(dead_code)]
+    pub(super) fn podium_weapon_socket_transform(&self) -> Option<[[f32; 4]; 4]> {
+        let affine = self.podium_weapon_socket_affine()?;
+        let mat = affine.to_engine();
+        mat.is_finite().then_some(mat.cols)
+    }
+
+    /// Returns the live world-space 4x4 column-major transform (`Mat4::cols`) of lobby stand-in
+    /// slot `slot_index` (`0..4`)'s right-hand weapon socket (`UNVERIFIED` host attachment pose).
+    #[allow(dead_code)]
+    pub(super) fn lobby_weapon_socket_transform(&self, slot_index: usize) -> Option<[[f32; 4]; 4]> {
+        if !self.ready_to_draw {
+            return None;
+        }
+        match self.active_draw_target {
+            Some(ActiveDrawTarget::Podium(_)) if slot_index == 0 => {
+                self.podium_weapon_socket_transform()
+            }
+            Some(ActiveDrawTarget::Lobby) => {
+                let &(idx, id) = self
+                    .active_lobby_draws
+                    .iter()
+                    .find(|(s, _)| *s == slot_index)?;
+                let state = if idx == 0 {
+                    self.podium_cache.get(&id)
+                } else {
+                    self.lobby_secondary_cache.get(&(idx, id))
+                };
+                let Some(RerezMayaState::Ready(loaded)) = state else {
+                    return None;
+                };
+                loaded.weapon_socket_transform()
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns the active grounded podium contact shadow descriptor (`Some` strictly in
+    /// `Podium`/`Lobby` mode while prepared, strictly `None` in `Hologram` mode; `UNVERIFIED`).
     #[allow(dead_code)]
     pub(super) fn active_contact_shadow(&self) -> Option<PodiumContactShadow> {
         if !self.is_contact_shadow_visible() {
             return None;
         }
         self.active_contact_shadow
+            .or_else(|| self.active_lobby_shadows.first().copied())
     }
 
     /// Returns the active podium contact shadow converted to [`GroundShadowVisual`] for optional
@@ -2288,14 +3337,16 @@ impl RerezMayaRenderer {
     }
 
     /// True iff the grounded podium contact shadow is active for the current frame (strictly
-    /// `true` only in prepared `Podium` mode, strictly `false` in `Hologram` mode).
+    /// `true` only in prepared `Podium`/`Lobby` mode, strictly `false` in `Hologram` mode).
     #[allow(dead_code)]
     pub(super) fn is_contact_shadow_visible(&self) -> bool {
         self.ready_to_draw
-            && matches!(self.active_draw_target, Some(ActiveDrawTarget::Podium(_)))
-            && self
-                .active_contact_shadow
-                .is_some_and(|s| s.is_valid())
+            && matches!(
+                self.active_draw_target,
+                Some(ActiveDrawTarget::Podium(_) | ActiveDrawTarget::Lobby)
+            )
+            && (self.active_contact_shadow.is_some_and(|s| s.is_valid())
+                || self.active_lobby_shadows.iter().any(PodiumContactShadow::is_valid))
     }
 
     /// CPU-side lazy podium asset loader with missing-DLC caching: returns the decoded
@@ -2517,6 +3568,9 @@ impl RerezMayaRenderer {
         self.ready_to_draw = false;
         self.active_draw_target = None;
         self.active_contact_shadow = None;
+        self.active_lobby_draws.clear();
+        self.active_lobby_shadows.clear();
+        self.active_secondary_shadow_count = 0;
         let Some(vis) = visual else {
             return;
         };
@@ -2534,9 +3588,9 @@ impl RerezMayaRenderer {
             return;
         };
         let _ = &loaded.body_skeleton;
-        let yaw_ru = frame::normalize_axis(
-            (f64::from(vis.yaw_rad) * (65536.0 / std::f64::consts::TAU)).round() as i32,
-        );
+        let yaw_ru = frame::normalize_axis(trunc_i64_wrap_i32(round_half_even(
+            f64::from(vis.yaw_rad) * (65536.0 / std::f64::consts::TAU),
+        )));
         // Maya's capsule half-height is 80 uu (`ow-assets/src/movement/mover.rs:90`); `Skel_SirenBody`
         // has feet at local Z = 0 facing +X.
         let feet_pos = maya_grounded_feet_pos(vis.location);
@@ -2582,9 +3636,9 @@ impl RerezMayaRenderer {
     /// Skins the active Vault Hunter's 3rd-person body + head at a `PlayerStandIn` actor location
     /// `feet_pos` (subtracting the live-confirmed `86.0 UU` `SkeletalMeshComponent.Translation.Z`
     /// offset so boots ground cleanly on the Pandora dirt) facing `rotation.yaw` under natural
-    /// scene `lighting`, animated in `Idle_Inventory`, used for the live
-    /// `Menumap.upk` Front-End podium (`PlayerStandIn`; lane WE-INT / WE3 / WE-POLISH / WF2 /
-    /// WC-10; AI-assisted (Antigravity / Gemini 4 Neon)).
+    /// scene `lighting`, animated in `Idle_Inventory` (`weight = 1.0`, `rate = 1.0`), used for
+    /// the live `Menumap.upk` Front-End podium (`PlayerStandIn`; lane WE-INT / WE3 / WE-POLISH /
+    /// WF2 / WC-10 / P5-02B; AI-assisted (Antigravity / Gemini 4 Neon)).
     ///
     /// In `Podium` mode (`!hologram`), also prepares the grounded soft radial contact-shadow pass
     /// beneath the hero's boots and enables near-boot grounded AO. In `Hologram` mode (`hologram`),
@@ -2607,21 +3661,50 @@ impl RerezMayaRenderer {
         rotation: Rotator,
         hologram: bool,
     ) {
+        let standin = MenumapStandInTransform::from_location_rotation(
+            feet_pos,
+            Rotator::new(0, frame::normalize_axis(rotation.yaw), 0),
+        );
+        self.prepare_at_standin(
+            device,
+            queue,
+            encoder,
+            scene_format,
+            vp,
+            lighting,
+            cooked,
+            &standin,
+            hologram,
+        );
+    }
+
+    /// Skins the active Vault Hunter's 3rd-person body + head at a full UE3
+    /// [`MenumapStandInTransform`] (`Location`, `Rotation`, `DrawScale`, `DrawScale3D`,
+    /// `SkeletalMeshComponent.Translation`, `ExtraPlayerMeshOffset`, `mesh_scale`), scaling the
+    /// grounded radial contact shadow proportionally in `Podium` mode (`!hologram`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prepare_at_standin(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        scene_format: wgpu::TextureFormat,
+        vp: &Mat4,
+        lighting: &crate::render::Lighting,
+        cooked: Option<&Path>,
+        standin: &MenumapStandInTransform,
+        hologram: bool,
+    ) {
         self.ready_to_draw = false;
         self.active_draw_target = None;
         self.active_contact_shadow = None;
-        if !feet_pos.iter().all(|c| c.is_finite()) {
+        self.active_lobby_draws.clear();
+        self.active_lobby_shadows.clear();
+        self.active_secondary_shadow_count = 0;
+        let Some(world_affine) = standin.world_affine() else {
             return;
-        }
-        let yaw_ru = frame::normalize_axis(rotation.yaw);
-        let grounded_pos = maya_standin_feet_pos(feet_pos);
-        let Some(world_affine) = Placement::new(
-            grounded_pos,
-            Rotator::new(0, yaw_ru, 0),
-            1.0,
-            [1.0, 1.0, 1.0],
-        )
-        .affine() else {
+        };
+        let Some(grounded_pos) = standin.grounded_feet_pos() else {
             return;
         };
         let world_mat = world_affine.to_engine();
@@ -2690,7 +3773,11 @@ impl RerezMayaRenderer {
         };
         loaded.last_world_affine = Some(world_affine);
         let elapsed_secs = loaded.anim_origin.elapsed().as_secs_f64();
-        loaded.update_pose_at(elapsed_secs);
+        loaded.update_pose_with_rate_and_weight(
+            elapsed_secs,
+            LoadedRerezMaya::IDLE_ANIM_RATE,
+            LoadedRerezMaya::IDLE_ANIM_WEIGHT,
+        );
         if loaded
             .body_gpu
             .skin(queue, encoder, &loaded.body_palette, &world_mat)
@@ -2711,12 +3798,14 @@ impl RerezMayaRenderer {
 
         let shadow_half_xy = loaded.shadow_half_xy;
         let hero_height_uu = loaded.hero_height_uu;
-        let contact_shadow = PodiumContactShadow::for_draw_mode(
-            false,
+        let (scale_xy, scale_z) = standin.effective_scale_xy_z();
+        let contact_shadow = PodiumContactShadow::for_podium_feet_scaled(
             grounded_pos,
             lighting.sun_direction,
             shadow_half_xy,
             hero_height_uu,
+            scale_xy,
+            scale_z,
         );
         if let Some(ref shadow) = contact_shadow {
             let needs_init = self
@@ -2729,35 +3818,244 @@ impl RerezMayaRenderer {
             if let Some(ref shadow_pass) = self.contact_shadow_gpu {
                 shadow_pass.upload(queue, vp, shadow);
             }
+            self.active_lobby_shadows.push(*shadow);
         }
         self.active_contact_shadow = contact_shadow;
         self.active_draw_target = Some(ActiveDrawTarget::Podium(active_id));
         self.ready_to_draw = true;
     }
 
+    /// Skins up to [`MENUMAP_LOBBY_MAX_SLOTS`] (`4`) simultaneous Vault Hunter stand-ins
+    /// (`PlayerStandIn_2` primary at index 0 + up to 3 secondary co-op lobby stand-ins
+    /// `PlayerStandIn_0/1/3`), each with its own [`MenumapStandInTransform`], `Idle_Inventory`
+    /// playback (`weight = 1.0`, `rate = 1.0`), grounded radial contact shadow, and weapon socket
+    /// transform (`UNVERIFIED` multi-slot lobby renderer).
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub(super) fn prepare_lobby_standins(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        scene_format: wgpu::TextureFormat,
+        vp: &Mat4,
+        lighting: &crate::render::Lighting,
+        cooked: Option<&Path>,
+        slots: &[MenumapLobbySlot],
+    ) {
+        self.ready_to_draw = false;
+        self.active_draw_target = None;
+        self.active_contact_shadow = None;
+        self.active_lobby_draws.clear();
+        self.active_lobby_shadows.clear();
+        self.active_secondary_shadow_count = 0;
+
+        if slots.is_empty() {
+            return;
+        }
+        if let Some(first) = slots.first() {
+            self.active_class = first.class;
+        }
+
+        let mut secondary_shadow_idx = 0usize;
+        for (slot_idx, slot) in slots.iter().take(MENUMAP_LOBBY_MAX_SLOTS).enumerate() {
+            let Some(world_affine) = slot.transform.world_affine() else {
+                continue;
+            };
+            let Some(grounded_pos) = slot.transform.grounded_feet_pos() else {
+                continue;
+            };
+            let world_mat = world_affine.to_engine();
+            let id = vault_hunter_to_asset_id(slot.class);
+
+            if slot_idx == 0 {
+                if !self.podium_cache.contains_key(&id) {
+                    if let Ok(cpu_mesh) =
+                        self.load_podium_cpu_or_mark_unavailable(slot.class, cooked)
+                    {
+                        match Self::upload_podium_mesh_with_cooked(
+                            device,
+                            queue,
+                            scene_format,
+                            cpu_mesh,
+                            cooked,
+                            false,
+                        ) {
+                            Ok(loaded) => {
+                                self.podium_cache
+                                    .insert(id, RerezMayaState::Ready(Box::new(loaded)));
+                            }
+                            Err(_) => {
+                                self.podium_cache.insert(id, RerezMayaState::Unavailable);
+                            }
+                        }
+                    }
+                }
+            } else if !self.lobby_secondary_cache.contains_key(&(slot_idx, id)) {
+                let loaded_state = match cooked {
+                    Some(dir) => {
+                        match ow_assets::skeletal_lods::load_vault_hunter_podium_mesh(dir, id) {
+                            Ok(cpu_mesh) => match Self::upload_podium_mesh_with_cooked(
+                                device,
+                                queue,
+                                scene_format,
+                                cpu_mesh,
+                                cooked,
+                                false,
+                            ) {
+                                Ok(loaded) => RerezMayaState::Ready(Box::new(loaded)),
+                                Err(_) => RerezMayaState::Unavailable,
+                            },
+                            Err(_) => RerezMayaState::Unavailable,
+                        }
+                    }
+                    None => RerezMayaState::Unavailable,
+                };
+                self.lobby_secondary_cache
+                    .insert((slot_idx, id), loaded_state);
+            }
+
+            let target_state = if slot_idx == 0 {
+                self.podium_cache.get_mut(&id)
+            } else {
+                self.lobby_secondary_cache.get_mut(&(slot_idx, id))
+            };
+            let Some(RerezMayaState::Ready(loaded)) = target_state else {
+                continue;
+            };
+
+            loaded.last_world_affine = Some(world_affine);
+            let elapsed_secs = loaded.anim_origin.elapsed().as_secs_f64() + slot.idle_phase_offset_s;
+            loaded.update_pose_with_rate_and_weight(
+                elapsed_secs,
+                slot.idle_anim_rate,
+                slot.idle_anim_weight,
+            );
+            if loaded
+                .body_gpu
+                .skin(queue, encoder, &loaded.body_palette, &world_mat)
+                .is_err()
+            {
+                continue;
+            }
+            loaded.body_gpu.set_foot_grounding(Some(grounded_pos[2]));
+            loaded.body_gpu.set_view(queue, vp, lighting);
+            if let Some((_, head_palette, head_gpu)) = loaded.head.as_mut()
+                && head_gpu.skin(queue, encoder, head_palette, &world_mat).is_ok()
+            {
+                head_gpu.set_foot_grounding(None);
+                head_gpu.set_view(queue, vp, lighting);
+            }
+
+            let (scale_xy, scale_z) = slot.transform.effective_scale_xy_z();
+            let shadow = PodiumContactShadow::for_podium_feet_scaled(
+                grounded_pos,
+                lighting.sun_direction,
+                loaded.shadow_half_xy,
+                loaded.hero_height_uu,
+                scale_xy,
+                scale_z,
+            );
+            if let Some(s) = shadow {
+                if slot_idx == 0 {
+                    let needs_init = self
+                        .contact_shadow_gpu
+                        .as_ref()
+                        .is_none_or(|p| p.format != scene_format);
+                    if needs_init {
+                        self.contact_shadow_gpu =
+                            Some(PodiumContactShadowPass::new(device, scene_format));
+                    }
+                    if let Some(ref shadow_pass) = self.contact_shadow_gpu {
+                        shadow_pass.upload(queue, vp, &s);
+                    }
+                    self.active_contact_shadow = Some(s);
+                } else {
+                    if secondary_shadow_idx >= self.lobby_shadow_passes.len() {
+                        self.lobby_shadow_passes
+                            .push(PodiumContactShadowPass::new(device, scene_format));
+                    } else if self.lobby_shadow_passes[secondary_shadow_idx].format != scene_format
+                    {
+                        self.lobby_shadow_passes[secondary_shadow_idx] =
+                            PodiumContactShadowPass::new(device, scene_format);
+                    }
+                    self.lobby_shadow_passes[secondary_shadow_idx].upload(queue, vp, &s);
+                    secondary_shadow_idx += 1;
+                }
+                self.active_lobby_shadows.push(s);
+            }
+            self.active_lobby_draws.push((slot_idx, id));
+        }
+
+        self.active_secondary_shadow_count = secondary_shadow_idx;
+        if !self.active_lobby_draws.is_empty() {
+            if self.active_contact_shadow.is_none() {
+                self.active_contact_shadow = self.active_lobby_shadows.first().copied();
+            }
+            self.active_draw_target = Some(ActiveDrawTarget::Lobby);
+            self.ready_to_draw = true;
+        }
+    }
+
     pub(super) fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
         if !self.ready_to_draw {
             return;
         }
-        let target_state = match self.active_draw_target {
-            Some(ActiveDrawTarget::Hologram) => Some(&self.state),
-            Some(ActiveDrawTarget::Podium(id)) => self.podium_cache.get(&id),
-            None => None,
-        };
-        if let Some(RerezMayaState::Ready(loaded)) = target_state {
-            // Draw the grounded podium contact shadow BEFORE the hero body/head in Podium mode so
-            // the shadow darkens the Pandoran dirt cleanly beneath the boots while the hero mesh
-            // overwrites every boot/leg pixel on top (strictly disabled in Hologram mode).
-            if matches!(self.active_draw_target, Some(ActiveDrawTarget::Podium(_)))
-                && self.active_contact_shadow.is_some()
-                && let Some(ref shadow_pass) = self.contact_shadow_gpu
-            {
-                shadow_pass.draw(pass);
+        match self.active_draw_target {
+            Some(ActiveDrawTarget::Hologram) => {
+                if let RerezMayaState::Ready(loaded) = &self.state {
+                    loaded.body_gpu.draw_in(pass);
+                    if let Some((_, _, head_gpu)) = loaded.head.as_ref() {
+                        head_gpu.draw_in(pass);
+                    }
+                }
             }
-            loaded.body_gpu.draw_in(pass);
-            if let Some((_, _, head_gpu)) = loaded.head.as_ref() {
-                head_gpu.draw_in(pass);
+            Some(ActiveDrawTarget::Podium(id)) => {
+                if let Some(RerezMayaState::Ready(loaded)) = self.podium_cache.get(&id) {
+                    // Draw the grounded podium contact shadow BEFORE the hero body/head in Podium
+                    // mode so the shadow darkens the Pandoran dirt cleanly beneath the boots while
+                    // the hero mesh overwrites every boot/leg pixel on top (strictly disabled in
+                    // Hologram mode).
+                    if self.active_contact_shadow.is_some()
+                        && let Some(ref shadow_pass) = self.contact_shadow_gpu
+                    {
+                        shadow_pass.draw(pass);
+                    }
+                    loaded.body_gpu.draw_in(pass);
+                    if let Some((_, _, head_gpu)) = loaded.head.as_ref() {
+                        head_gpu.draw_in(pass);
+                    }
+                }
             }
+            Some(ActiveDrawTarget::Lobby) => {
+                // Draw all grounded podium contact shadows first so every hero's boots render
+                // cleanly over the darkened Pandoran dirt.
+                if self.active_contact_shadow.is_some()
+                    && let Some(ref shadow_pass) = self.contact_shadow_gpu
+                {
+                    shadow_pass.draw(pass);
+                }
+                for shadow_pass in self
+                    .lobby_shadow_passes
+                    .iter()
+                    .take(self.active_secondary_shadow_count)
+                {
+                    shadow_pass.draw(pass);
+                }
+                for &(slot_idx, id) in &self.active_lobby_draws {
+                    let state = if slot_idx == 0 {
+                        self.podium_cache.get(&id)
+                    } else {
+                        self.lobby_secondary_cache.get(&(slot_idx, id))
+                    };
+                    if let Some(RerezMayaState::Ready(loaded)) = state {
+                        loaded.body_gpu.draw_in(pass);
+                        if let Some((_, _, head_gpu)) = loaded.head.as_ref() {
+                            head_gpu.draw_in(pass);
+                        }
+                    }
+                }
+            }
+            None => {}
         }
     }
 }
@@ -3572,5 +4870,596 @@ mod tests {
         assert!((mat_cols[3][0] - 26.0).abs() < 1e-2, "got {:?}", mat_cols[3]);
         assert!((mat_cols[3][1] - 149.0).abs() < 1e-2, "got {:?}", mat_cols[3]);
         assert!((mat_cols[3][2] - 111.0).abs() < 1e-2, "got {:?}", mat_cols[3]);
+    }
+
+    #[test]
+    fn menumap_camera_rig_title_main_matches_confirmed_realgame_pitch_yaw_fov_and_pullback() {
+        // Synthetic stand-in origin with confirmed real BL2 relative offsets (184.395 uu horiz,
+        // Z = stand_in.z + 7.994 uu, Pitch = +11.25 deg / 2048 RU, Yaw = +112.5 deg / 20480 RU,
+        // Roll = 0, FOV = 90.0 deg horizontal).
+        let stand_in_loc = [1000.0f64, 2000.0, 500.0];
+        let yaw_rad = MENUMAP_LIVE_CAMERA_YAW_DEG * (std::f64::consts::PI / 180.0);
+        // Camera sits behind the optical axis along -fwd_xy at confirmed 184.395 uu horiz distance.
+        let live_eye = [
+            stand_in_loc[0] - cos_f64(yaw_rad) * MENUMAP_LIVE_CAMERA_HORIZ_DIST_UU,
+            stand_in_loc[1] - sin_f64(yaw_rad) * MENUMAP_LIVE_CAMERA_HORIZ_DIST_UU,
+            stand_in_loc[2] + MENUMAP_LIVE_CAMERA_Z_OFFSET_UU,
+        ];
+        let live_rot = Rotator::new(
+            MENUMAP_LIVE_CAMERA_PITCH_RU,
+            MENUMAP_LIVE_CAMERA_YAW_RU,
+            MENUMAP_LIVE_CAMERA_ROLL_RU,
+        );
+        let live_stage = MenuStageLayout {
+            camera: MenuCameraPose {
+                name: "CameraActor_2".to_string(),
+                location: live_eye,
+                rotation: live_rot,
+                fov_deg: MENUMAP_LIVE_CAMERA_FOV_DEG,
+            },
+            primary_stand_in: MenuStandInSlot {
+                name: "PlayerStandIn_2".to_string(),
+                is_primary: true,
+                location: stand_in_loc,
+                rotation: Rotator::new(0, -15328, 0),
+            },
+            stand_ins: Vec::new(),
+        };
+
+        let rig = MenumapCameraRig::from_stage(&live_stage).with_breathing_sway(false);
+        let pose = rig.base_pose();
+        assert!(pose.is_finite());
+        assert_eq!(pose.rotation, live_rot, "TitleMain must preserve confirmed +11.25 deg pitch / +112.5 deg yaw");
+        assert!((pose.pitch_deg() - 11.25).abs() < 1e-6, "got pitch_deg={}", pose.pitch_deg());
+        assert!((pose.yaw_deg() - 112.5).abs() < 1e-6, "got yaw_deg={}", pose.yaw_deg());
+        assert!(pose.roll_deg().abs() < 1e-6, "got roll_deg={}", pose.roll_deg());
+        assert!((pose.fov_deg - 90.0).abs() < 1e-5, "got fov_deg={}", pose.fov_deg);
+
+        // Even with breathing sway enabled, frame 0 (t = 0) matches exact confirmed pose with zero jump.
+        let rig_sway = MenumapCameraRig::from_stage(&live_stage);
+        let pose0 = rig_sway.pose();
+        assert_eq!(pose0.rotation, live_rot);
+        assert_eq!(pose0.eye, pose.eye);
+
+        // Pre-Matinee close camera (~114 uu horiz, 55 deg static FOV) pulls back to confirmed
+        // 184.395 uu horiz, stand_in.z + 7.994 uu, 90.0 deg FOV, preserving +11.25 deg pitch.
+        let pre_matinee_eye = [
+            stand_in_loc[0] - cos_f64(yaw_rad) * 114.0,
+            stand_in_loc[1] - sin_f64(yaw_rad) * 114.0,
+            stand_in_loc[2] + 22.0,
+        ];
+        let pre_stage = MenuStageLayout {
+            camera: MenuCameraPose {
+                name: "CameraActor_2".to_string(),
+                location: pre_matinee_eye,
+                rotation: live_rot,
+                fov_deg: 55.0,
+            },
+            ..live_stage.clone()
+        };
+        let pre_rig = MenumapCameraRig::from_stage(&pre_stage).with_breathing_sway(false);
+        let pre_pose = pre_rig.base_pose();
+        assert_eq!(pre_pose.rotation, live_rot);
+        assert!((pre_pose.fov_deg - 90.0).abs() < 1e-5);
+        let pdx = f64::from(pre_pose.eye[0]) - stand_in_loc[0];
+        let pdy = f64::from(pre_pose.eye[1]) - stand_in_loc[1];
+        let phoriz = sqrt_f64(pdx * pdx + pdy * pdy);
+        assert!(
+            (phoriz - MENUMAP_LIVE_CAMERA_HORIZ_DIST_UU).abs() < 1e-2,
+            "expected pullback horiz {MENUMAP_LIVE_CAMERA_HORIZ_DIST_UU}, got {phoriz}"
+        );
+        assert!(
+            (f64::from(pre_pose.eye[2]) - (stand_in_loc[2] + MENUMAP_LIVE_CAMERA_Z_OFFSET_UU)).abs()
+                < 1e-2,
+            "expected pullback Z {}, got {}",
+            stand_in_loc[2] + MENUMAP_LIVE_CAMERA_Z_OFFSET_UU,
+            pre_pose.eye[2]
+        );
+
+        // FallbackMenuCamera (flat synthesized fallback) and from_anchor both apply +11.25 deg pitch.
+        let fb_stage = MenuStageLayout {
+            camera: MenuCameraPose {
+                name: "FallbackMenuCamera".to_string(),
+                location: live_eye,
+                rotation: Rotator::new(0, MENUMAP_LIVE_CAMERA_YAW_RU, 0),
+                fov_deg: 90.0,
+            },
+            ..live_stage
+        };
+        let fb_pose = MenumapCameraRig::from_stage(&fb_stage)
+            .with_breathing_sway(false)
+            .base_pose();
+        assert_eq!(fb_pose.rotation.pitch, MENUMAP_LIVE_CAMERA_PITCH_RU);
+
+        let anchor_rig = MenumapCameraRig::from_anchor(
+            [live_eye[0] as f32, live_eye[1] as f32, live_eye[2] as f32],
+            [
+                stand_in_loc[0] as f32,
+                stand_in_loc[1] as f32,
+                (stand_in_loc[2] - f64::from(MAYA_STANDIN_MESH_OFFSET_Z)) as f32,
+            ],
+            90.0,
+        )
+        .with_breathing_sway(false);
+        assert_eq!(anchor_rig.base_pose().rotation.pitch, MENUMAP_LIVE_CAMERA_PITCH_RU);
+        assert!((anchor_rig.base_pose().pitch_deg() - 11.25).abs() < 1e-6);
+
+        let explicit_rig = MenumapCameraRig::from_anchor_with_rotation(
+            [live_eye[0] as f32, live_eye[1] as f32, live_eye[2] as f32],
+            [
+                stand_in_loc[0] as f32,
+                stand_in_loc[1] as f32,
+                (stand_in_loc[2] - f64::from(MAYA_STANDIN_MESH_OFFSET_Z)) as f32,
+            ],
+            live_rot,
+            90.0,
+        )
+        .with_breathing_sway(false);
+        assert_eq!(explicit_rig.base_pose().rotation, live_rot);
+
+        // Honest verification status: only TitleMain is confirmed in running BL2; all other
+        // sub-views remain UNVERIFIED.
+        assert!(MenumapCameraView::TitleMain.is_realgame_confirmed());
+        for view in [
+            MenumapCameraView::CharacterSelect,
+            MenumapCameraView::SelectClassCloseUp,
+            MenumapCameraView::Options,
+            MenumapCameraView::ContinueStart,
+            MenumapCameraView::Lobby,
+        ] {
+            assert!(!view.is_realgame_confirmed(), "{view:?} must stay marked UNVERIFIED");
+        }
+    }
+
+    #[test]
+    fn menumap_camera_rig_smooth_interpolation_across_all_views_lobby_wrap_and_nan_guards() {
+        let primary = MenuStandInSlot {
+            name: "PlayerStandIn_2".to_string(),
+            is_primary: true,
+            location: [500.0, 1000.0, 300.0],
+            rotation: Rotator::new(0, -15328, 0),
+        };
+        let yaw_rad = MENUMAP_LIVE_CAMERA_YAW_DEG * (std::f64::consts::PI / 180.0);
+        let live_rot = Rotator::new(
+            MENUMAP_LIVE_CAMERA_PITCH_RU,
+            MENUMAP_LIVE_CAMERA_YAW_RU,
+            0,
+        );
+        let stage = MenuStageLayout {
+            camera: MenuCameraPose {
+                name: "CameraActor_2".to_string(),
+                location: [
+                    primary.location[0] - cos_f64(yaw_rad) * MENUMAP_LIVE_CAMERA_HORIZ_DIST_UU,
+                    primary.location[1] - sin_f64(yaw_rad) * MENUMAP_LIVE_CAMERA_HORIZ_DIST_UU,
+                    primary.location[2] + MENUMAP_LIVE_CAMERA_Z_OFFSET_UU,
+                ],
+                rotation: live_rot,
+                fov_deg: 90.0,
+            },
+            primary_stand_in: primary.clone(),
+            stand_ins: vec![
+                primary,
+                MenuStandInSlot {
+                    name: "PlayerStandIn_3".to_string(),
+                    is_primary: false,
+                    location: [590.0, 1215.0, 301.0],
+                    rotation: Rotator::new(0, -12672, 0),
+                },
+                MenuStandInSlot {
+                    name: "PlayerStandIn_1".to_string(),
+                    is_primary: false,
+                    location: [140.0, 1245.0, 329.0],
+                    rotation: Rotator::new(0, -9664, 0),
+                },
+                MenuStandInSlot {
+                    name: "PlayerStandIn_0".to_string(),
+                    is_primary: false,
+                    location: [35.0, 1500.0, 342.0],
+                    rotation: Rotator::new(0, -16928, 0),
+                },
+            ],
+        };
+
+        let mut rig = MenumapCameraRig::from_stage(&stage).with_breathing_sway(false);
+        let initial_title = rig.base_pose();
+        assert_eq!(initial_title.rotation, live_rot);
+
+        // Smoothly cycle across all 6 views and back to TitleMain.
+        let tour = [
+            MenumapCameraView::CharacterSelect,
+            MenumapCameraView::SelectClassCloseUp,
+            MenumapCameraView::Options,
+            MenumapCameraView::ContinueStart,
+            MenumapCameraView::Lobby,
+            MenumapCameraView::TitleMain,
+        ];
+        for view in tour {
+            let before = rig.pose();
+            rig.set_view(view);
+            assert!(rig.is_transitioning());
+            // Zero discontinuity at t = 0.
+            let at_zero = rig.advance(0.0);
+            assert_eq!(at_zero.eye, before.eye);
+            assert_eq!(at_zero.rotation, before.rotation);
+            assert!((at_zero.fov_deg - before.fov_deg).abs() < 1e-5);
+
+            // Smooth midpoint progress.
+            let mid = rig.advance(MENUMAP_DOLLY_DURATION_SECS * 0.4);
+            assert!(mid.is_finite());
+            assert!(rig.is_transitioning());
+
+            // Settles cleanly on target.
+            let settled = rig.advance(MENUMAP_DOLLY_DURATION_SECS);
+            assert!(settled.is_finite());
+            assert!(!rig.is_transitioning());
+        }
+        // Returning to TitleMain restores exact real-game pitch, yaw, roll, and FOV.
+        let final_title = rig.base_pose();
+        assert_eq!(final_title.rotation, live_rot);
+        assert!((final_title.fov_deg - 90.0).abs() < 1e-5);
+
+        // Shortest-arc rotator interpolation across +/-180 deg yaw boundary (+170 -> -170 deg
+        // crosses +/-180 deg at midpoint, never flipping through 0 deg).
+        let yaw_pos_170 = menumap_deg_to_rotator_units(170.0);
+        let yaw_neg_170 = menumap_deg_to_rotator_units(-170.0);
+        rig.set_preset_with_rotation(
+            MenumapCameraView::TitleMain,
+            [0.0, 0.0, 100.0],
+            [-100.0, 0.0, 100.0],
+            Rotator::new(2048, yaw_pos_170, 0),
+            90.0,
+        );
+        rig.set_preset_with_rotation(
+            MenumapCameraView::Lobby,
+            [0.0, 0.0, 100.0],
+            [-100.0, 0.0, 100.0],
+            Rotator::new(2048, yaw_neg_170, 0),
+            96.0,
+        );
+        rig.snap_to_view(MenumapCameraView::TitleMain);
+        rig.set_transition_duration(1.0);
+        rig.set_view(MenumapCameraView::Lobby);
+        // At u = 0.2063 -> eased = 1 - (1 - 0.2063)^3 ~= 0.5 -> yaw crosses +/-180 deg!
+        let mid_wrap = rig.advance(0.2063);
+        assert!(
+            mid_wrap.yaw_deg().abs() > 170.0,
+            "shortest-arc lerp across +/-180 must stay near +/-180 deg, got {} deg",
+            mid_wrap.yaw_deg()
+        );
+        assert_eq!(mid_wrap.rotation.pitch, 2048);
+
+        // Lobby flag mapping.
+        assert_eq!(
+            MenumapCameraView::from_front_end_state(FrontEndPage::Main, false, true),
+            MenumapCameraView::Lobby
+        );
+        assert_eq!(
+            MenumapCameraView::from_front_end_state(FrontEndPage::Options, false, true),
+            MenumapCameraView::Lobby
+        );
+        assert_eq!(
+            MenumapCameraView::from_front_end_state(FrontEndPage::Options, false, false),
+            MenumapCameraView::Options
+        );
+
+        // Hostile NaN/Inf stage never panics and always yields finite poses across all views.
+        let hostile_stage = MenuStageLayout {
+            camera: MenuCameraPose {
+                name: "BadCam".to_string(),
+                location: [f64::NAN, f64::INFINITY, f64::NEG_INFINITY],
+                rotation: Rotator::new(i32::MAX, i32::MIN, 0),
+                fov_deg: f64::NAN,
+            },
+            primary_stand_in: MenuStandInSlot {
+                name: "BadStandIn".to_string(),
+                is_primary: true,
+                location: [f64::INFINITY, f64::NAN, 0.0],
+                rotation: Rotator::default(),
+            },
+            stand_ins: vec![MenuStandInSlot {
+                name: "BadSecondary".to_string(),
+                is_primary: false,
+                location: [f64::NAN, 0.0, 0.0],
+                rotation: Rotator::default(),
+            }],
+        };
+        let mut hostile_rig = MenumapCameraRig::from_stage(&hostile_stage);
+        for view in MenumapCameraView::ALL {
+            hostile_rig.set_view(view);
+            assert!(hostile_rig.advance(0.25).is_finite());
+            assert!(hostile_rig.advance(f32::NAN).is_finite());
+            assert!(hostile_rig.advance(f32::INFINITY).is_finite());
+            assert!(hostile_rig.advance(-5.0).is_finite());
+        }
+    }
+
+    #[test]
+    fn standin_transform_composes_feet_z_draw_scale_extra_offset_and_guards_non_finite() {
+        // Default live-confirmed parameters: DrawScale = 1.0, DrawScale3D = [1, 1, 1],
+        // SkeletalMeshComponent.Translation = [0, 0, -86.0], ExtraPlayerMeshOffset = [0, 0, 0].
+        let base_loc = [250.0f32, -400.0, 686.0];
+        let default_tf =
+            MenumapStandInTransform::from_location_rotation(base_loc, Rotator::new(0, -15328, 0));
+        assert_eq!(default_tf.draw_scale, 1.0);
+        assert_eq!(default_tf.draw_scale_3d, [1.0, 1.0, 1.0]);
+        assert_eq!(default_tf.mesh_translation, [0.0, 0.0, -86.0]);
+        assert_eq!(default_tf.extra_player_mesh_offset, [0.0, 0.0, 0.0]);
+        let feet = default_tf.grounded_feet_pos().expect("finite default feet");
+        assert_eq!(feet, maya_standin_feet_pos(base_loc));
+        assert_eq!(feet, [250.0, -400.0, 600.0]);
+
+        // Composing non-unit DrawScale, DrawScale3D, ExtraPlayerMeshOffset, and +90 deg actor yaw:
+        // local offset = [0,0,-86] + [10,-4,6] = [10,-4,-80].
+        // actor rows for +90 deg yaw (16384 RU) with scale [1.25, 1.25, 1.0]:
+        //   row0 (local +X) = [0, +1.25, 0]
+        //   row1 (local +Y) = [-1.25, 0, 0]
+        //   row2 (local +Z) = [0, 0, 1.0]
+        // local * rows = [(-4)*(-1.25), 10*(1.25), (-80)*1.0] = [+5.0, +12.5, -80.0].
+        let scaled_tf = MenumapStandInTransform::from_location_rotation(
+            [100.0, 200.0, 500.0],
+            Rotator::new(0, 16384, 0),
+        )
+        .with_draw_scale(1.25, [1.0, 1.0, 0.8])
+        .with_extra_mesh_offset([10.0, -4.0, 6.0]);
+        let scaled_feet = scaled_tf.grounded_feet_pos().expect("scaled feet");
+        assert!((scaled_feet[0] - 105.0).abs() < 1e-3, "got {:?}", scaled_feet);
+        assert!((scaled_feet[1] - 212.5).abs() < 1e-3, "got {:?}", scaled_feet);
+        assert!((scaled_feet[2] - 420.0).abs() < 1e-3, "got {:?}", scaled_feet);
+
+        let helper_feet = maya_standin_feet_pos_with_transform(
+            [100.0, 200.0, 500.0],
+            Rotator::new(0, 16384, 0),
+            1.25,
+            [1.0, 1.0, 0.8],
+            [10.0, -4.0, 6.0],
+        )
+        .expect("helper scaled feet");
+        assert_eq!(helper_feet, scaled_feet);
+
+        // Non-finite actor location rejected cleanly.
+        assert!(
+            MenumapStandInTransform::from_location_rotation([f32::NAN, 0.0, 100.0], Rotator::default())
+                .world_affine()
+                .is_none()
+        );
+        // Hostile scale / extra offset sanitize cleanly without NaN or inversion.
+        let hostile_tf = MenumapStandInTransform::from_location_rotation(base_loc, Rotator::default())
+            .with_draw_scale(-3.0, [f32::NAN, 0.0, f32::INFINITY])
+            .with_extra_mesh_offset([f32::NAN, f32::INFINITY, f32::NEG_INFINITY])
+            .with_mesh_scale(0.0);
+        let hostile_affine = hostile_tf.world_affine().expect("sanitized affine");
+        assert!(hostile_affine.is_finite());
+        assert!(hostile_affine.determinant() > 0.0);
+        assert_eq!(hostile_tf.grounded_feet_pos(), Some([250.0, -400.0, 600.0]));
+    }
+
+    #[test]
+    fn lobby_four_slot_roster_assigns_primary_and_secondary_standins_deterministically() {
+        let primary = MenuStandInSlot {
+            name: "PlayerStandIn_2".to_string(),
+            is_primary: true,
+            location: [1000.0, 1000.0, 586.0],
+            rotation: Rotator::new(0, -15328, 0),
+        };
+        let stage = MenuStageLayout {
+            camera: MenuCameraPose {
+                name: "CameraActor_2".to_string(),
+                location: [1072.0, 830.0, 594.0],
+                rotation: Rotator::new(2048, 20480, 0),
+                fov_deg: 90.0,
+            },
+            primary_stand_in: primary.clone(),
+            stand_ins: vec![
+                MenuStandInSlot {
+                    name: "PlayerStandIn_0".to_string(),
+                    is_primary: false,
+                    location: [540.0, 1500.0, 628.0], // farthest (~680 uu)
+                    rotation: Rotator::new(0, -16928, 0),
+                },
+                primary,
+                MenuStandInSlot {
+                    name: "PlayerStandIn_1".to_string(),
+                    is_primary: false,
+                    location: [640.0, 1240.0, 616.0], // mid (~432 uu)
+                    rotation: Rotator::new(0, -9664, 0),
+                },
+                MenuStandInSlot {
+                    name: "PlayerStandIn_3".to_string(),
+                    is_primary: false,
+                    location: [1090.0, 1215.0, 587.0], // closest (~233 uu)
+                    rotation: Rotator::new(0, -12672, 0),
+                },
+                MenuStandInSlot {
+                    name: "PlayerStandIn_Bad".to_string(),
+                    is_primary: false,
+                    location: [f64::NAN, 0.0, 0.0],
+                    rotation: Rotator::default(),
+                },
+            ],
+        };
+
+        // Solo session populates primary only with confirmed Idle_Inventory rate=1.0, weight=1.0.
+        let solo = MenumapLobbyStandIns::from_stage(&stage, VaultHunterClass::Siren, &[]);
+        assert_eq!(solo.len(), 1);
+        let p = solo.primary().expect("primary slot");
+        assert!(p.is_primary);
+        assert_eq!(p.slot_name, "PlayerStandIn_2");
+        assert_eq!(p.class, VaultHunterClass::Siren);
+        assert_eq!(p.idle_phase_offset_s, 0.0);
+        assert_eq!(p.idle_anim_rate, 1.0);
+        assert_eq!(p.idle_anim_weight, 1.0);
+        assert_eq!(p.transform.grounded_feet_pos(), Some([1000.0, 1000.0, 500.0]));
+        assert!(solo.secondary().is_empty());
+
+        // Full 4-player lobby (with duplicate classes + overflow 5th teammate cleanly capped at 4)
+        // fills secondary stand-ins in ascending distance order: _3, _1, _0.
+        let squad = MenumapLobbyStandIns::from_stage(
+            &stage,
+            VaultHunterClass::Siren,
+            &[
+                VaultHunterClass::Gunzerker,
+                VaultHunterClass::Siren,
+                VaultHunterClass::Assassin,
+                VaultHunterClass::Psycho,
+            ],
+        );
+        assert_eq!(squad.len(), MENUMAP_LOBBY_MAX_SLOTS);
+        assert_eq!(squad.slots[0].slot_name, "PlayerStandIn_2");
+        assert_eq!(squad.slots[1].slot_name, "PlayerStandIn_3");
+        assert_eq!(squad.slots[2].slot_name, "PlayerStandIn_1");
+        assert_eq!(squad.slots[3].slot_name, "PlayerStandIn_0");
+        assert_eq!(squad.slots[1].class, VaultHunterClass::Gunzerker);
+        assert_eq!(squad.slots[2].class, VaultHunterClass::Siren);
+        assert_eq!(squad.slots[3].class, VaultHunterClass::Assassin);
+        for slot in &squad.slots {
+            assert_eq!(slot.idle_anim_rate, 1.0);
+            assert_eq!(slot.idle_anim_weight, 1.0);
+            let feet = slot.transform.grounded_feet_pos().expect("finite lobby feet");
+            assert!(feet.iter().all(|c| c.is_finite()));
+        }
+        assert!(squad.slots[1].idle_phase_offset_s > 0.0);
+        assert!(squad.slots[2].idle_phase_offset_s > squad.slots[1].idle_phase_offset_s);
+        assert!(squad.slots[3].idle_phase_offset_s > squad.slots[2].idle_phase_offset_s);
+    }
+
+    #[test]
+    fn podium_weapon_socket_sanitization_and_scaled_contact_shadow_stability() {
+        let world_placement = Placement::new(
+            [100.0, 200.0, 300.0],
+            Rotator::new(0, 0, 0),
+            1.0,
+            [1.0, 1.0, 1.0],
+        )
+        .affine()
+        .expect("finite placement");
+
+        // Socket with degenerate [0, 0, 0] / NaN scale still resolves cleanly via 1.0 scale guard.
+        let native_zero_scale = synth_multi_section_native_mesh(
+            vec!["Synth.Body".to_string()],
+            &[0],
+            synth_hero_skeleton_with_hand(true, "R_Hand"),
+            vec![SkeletalSocket::new(
+                "Weapon",
+                "R_Weapon_Bone",
+                [4.0, -2.0, 5.0],
+                Rotator::default(),
+                [0.0, f32::NAN, -0.0],
+            )],
+        );
+        let skel = Skeleton::new(&native_zero_scale.mesh).expect("skeleton");
+        let pose = skel.bind_pose();
+        let aff = resolve_hero_weapon_socket_affine(
+            &skel,
+            &pose,
+            &native_zero_scale.sockets,
+            &world_placement,
+        )
+        .expect("zero-scale socket sanitized cleanly");
+        assert!(aff.is_finite());
+        assert!((aff.translation[0] - 128.0).abs() < 1e-3);
+        assert!((aff.translation[1] - 222.0).abs() < 1e-3);
+        assert!((aff.translation[2] - 416.0).abs() < 1e-3);
+
+        // Composing an additional weapon hold local offset shifts the attachment cleanly.
+        let hold_offset = Placement::new([3.0, 1.0, -2.0], Rotator::default(), 1.0, [1.0, 1.0, 1.0]);
+        let aff_offset = resolve_hero_weapon_socket_with_offset(
+            &skel,
+            &pose,
+            &native_zero_scale.sockets,
+            &world_placement,
+            Some(&hold_offset),
+        )
+        .expect("weapon hold offset affine");
+        assert!((aff_offset.translation[0] - 131.0).abs() < 1e-3);
+        assert!((aff_offset.translation[1] - 223.0).abs() < 1e-3);
+        assert!((aff_offset.translation[2] - 414.0).abs() < 1e-3);
+
+        // Non-finite socket location is skipped cleanly and falls back to R_Weapon_Bone.
+        let bad_sockets = vec![SkeletalSocket::new(
+            "Weapon",
+            "R_Weapon_Bone",
+            [f32::NAN, 0.0, 0.0],
+            Rotator::default(),
+            [1.0, 1.0, 1.0],
+        )];
+        let fallback_aff =
+            resolve_hero_weapon_socket_affine(&skel, &pose, &bad_sockets, &world_placement)
+                .expect("fallback to R_Weapon_Bone when socket has NaN location");
+        assert!((fallback_aff.translation[0] - 124.0).abs() < 1e-3);
+        assert!((fallback_aff.translation[1] - 224.0).abs() < 1e-3);
+        assert!((fallback_aff.translation[2] - 411.0).abs() < 1e-3);
+
+        // Scaled radial contact shadow respects DrawScale/DrawScale3D and clamps within safe bounds.
+        let grounded = [1000.0, -500.0, 2000.0];
+        let shadow_1x = PodiumContactShadow::for_podium_feet_scaled(
+            grounded,
+            [0.3, -0.4, 0.85],
+            [24.0, 20.0],
+            170.0,
+            [1.0, 1.0],
+            1.0,
+        )
+        .expect("1x shadow");
+        let shadow_15x = PodiumContactShadow::for_podium_feet_scaled(
+            grounded,
+            [0.3, -0.4, 0.85],
+            [24.0, 20.0],
+            170.0,
+            [1.5, 1.5],
+            1.5,
+        )
+        .expect("1.5x shadow");
+        assert!(shadow_15x.is_valid());
+        assert!(shadow_15x.radius_major_uu > shadow_1x.radius_major_uu);
+        assert!(shadow_15x.radius_minor_uu > shadow_1x.radius_minor_uu);
+        assert!(shadow_15x.radius_major_uu <= PODIUM_SHADOW_MAX_RADIUS_UU);
+
+        // Non-finite scale falls back cleanly to 1.0x without NaN.
+        let shadow_bad_scale = PodiumContactShadow::for_podium_feet_scaled(
+            grounded,
+            [0.3, -0.4, 0.85],
+            [24.0, 20.0],
+            170.0,
+            [f32::NAN, -2.0],
+            f32::INFINITY,
+        )
+        .expect("sanitized scale shadow");
+        assert_eq!(shadow_bad_scale, shadow_1x);
+
+        // Malformed contact shadow quad_vertices still produces finite vertices.
+        let broken = PodiumContactShadow {
+            center: [f32::NAN, f32::INFINITY, f32::NEG_INFINITY],
+            podium_ground_z: f32::NAN,
+            dir_xy: [f32::NAN, 0.0],
+            radius_major_uu: f32::NAN,
+            radius_minor_uu: f32::INFINITY,
+            opacity: 0.5,
+            color_rgb: PODIUM_SHADOW_COLOR_RGB,
+        };
+        assert!(!broken.is_valid());
+        for v in broken.quad_vertices() {
+            assert!(v.iter().all(|c| c.is_finite()));
+        }
+
+        // Renderer Lobby target exposes lobby shadows & slot count while Hologram strictly hides them.
+        let mut renderer = RerezMayaRenderer::new();
+        renderer.ready_to_draw = true;
+        renderer.active_contact_shadow = Some(shadow_1x);
+        renderer.active_lobby_draws = vec![
+            (0, VaultHunterId::Siren),
+            (1, VaultHunterId::Gunzerker),
+        ];
+        renderer.active_lobby_shadows = vec![shadow_1x, shadow_15x];
+        renderer.active_draw_target = Some(ActiveDrawTarget::Lobby);
+        assert_eq!(renderer.active_lobby_slot_count(), 2);
+        assert!(renderer.is_contact_shadow_visible());
+        assert_eq!(renderer.lobby_contact_shadows().len(), 2);
+        assert_eq!(renderer.active_contact_shadow(), Some(shadow_1x));
+
+        renderer.active_draw_target = Some(ActiveDrawTarget::Hologram);
+        assert_eq!(renderer.active_lobby_slot_count(), 0);
+        assert!(!renderer.is_contact_shadow_visible());
+        assert!(renderer.lobby_contact_shadows().is_empty());
+        assert!(renderer.active_contact_shadow().is_none());
     }
 }
