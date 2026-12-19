@@ -1060,13 +1060,20 @@ impl PlayDrawer {
     pub(super) fn sync_frame_dynamic_lights(&mut self, queue: &wgpu::Queue, eye: [f32; 3]) -> bool {
         let has_static = !self.dynamic_lights.is_empty();
         let has_transient = !self.transient_lights.is_empty();
-        if !should_reupload_dynamic_lights(
-            has_static,
-            has_transient,
-            self.last_light_upload_eye,
-            self.last_light_upload_had_transient,
-            eye,
-        ) {
+        let skinned_needs_seed = (has_static || has_transient)
+            && self
+                .story_actors
+                .shared_pipelines()
+                .is_some_and(|shared| shared.dynamic_light_count() == 0);
+        if !skinned_needs_seed
+            && !should_reupload_dynamic_lights(
+                has_static,
+                has_transient,
+                self.last_light_upload_eye,
+                self.last_light_upload_had_transient,
+                eye,
+            )
+        {
             return false;
         }
         let Some(renderer) = self.renderer.as_ref() else {
@@ -1094,6 +1101,9 @@ impl PlayDrawer {
         let uploaded = renderer.update_dynamic_lights(queue, &merged);
         if let Some(bsp) = self.bsp_renderer.as_mut() {
             let _ = bsp.set_dynamic_lights_capped(queue, &merged, cap);
+        }
+        if let Some(shared_skinned) = self.story_actors.shared_pipelines() {
+            let _ = shared_skinned.set_dynamic_lights(queue, &merged, cap);
         }
         self.last_light_upload_eye = Some(eye);
         self.last_light_upload_had_transient = has_transient;
@@ -2596,6 +2606,11 @@ pub fn render_projectile_visual_frame(vfx: &mut VfxState, frame: &ProjectileVisu
                 ];
                 vfx.spawn_tracer(tail, pos, color);
                 vfx.spawn_muzzle_flash(pos, 10.5);
+                let _ = vfx.spawn_rocket_smoke_puff(
+                    pos,
+                    [dir[0] as f32, dir[1] as f32, dir[2] as f32],
+                    color,
+                );
             }
             ProjectileKind::ThrownWeapon => {
                 let tail_len = step_len.clamp(28.0, 72.0);
@@ -2680,9 +2695,26 @@ pub fn render_projectile_visual_frame(vfx: &mut VfxState, frame: &ProjectileVisu
             }
         }
         vfx.spawn_impact(origin, normal);
+        let scorch_r = if exp.radius.is_finite() && exp.radius > 0.0 {
+            (exp.radius as f32 * 0.14).clamp(18.0, 64.0)
+        } else {
+            28.0
+        };
+        let _ = vfx.spawn_impact_decal(origin, normal, scorch_r, crate::vfx::ImpactDecalKind::ScorchRing);
     }
-    for &(pos, normal, _) in &frame.impacts {
-        vfx.spawn_impact(pos, normal);
+    for &(pos, normal, elem) in &frame.impacts {
+        let elem_rgb = if matches!(elem, DamageElement::Normal) {
+            None
+        } else {
+            Some(element_vfx_color(elem))
+        };
+        let _ = vfx.spawn_surface_impact(
+            pos,
+            normal,
+            crate::vfx::ImpactSurfaceKind::Metal,
+            elem_rgb,
+        );
+        let _ = vfx.spawn_impact_decal(pos, normal, 8.5, crate::vfx::ImpactDecalKind::BulletHole);
     }
     for &(start, end, elem) in &frame.elemental_tracers {
         vfx.spawn_tracer(start, end, element_vfx_color(elem));
@@ -2936,6 +2968,12 @@ fn encode_viewmodel_pass<'a>(
             );
         } else {
             weapons.set_combat_pose(0.0, 0.0, 0.0);
+        }
+        if let Some((action, elapsed, duration)) = arms
+            .as_ref()
+            .map(crate::anim::arms::ArmsLayer::active_action_anim_state)
+        {
+            weapons.sync_action_animation(action, elapsed, duration);
         }
         weapons.encode_with_arms_mode(
             device,
@@ -4090,13 +4128,44 @@ impl Drawer for PlayDrawer {
                     }
                     self.vfx_state.spawn_tracer_default(muzzle, ev.end_point);
                     if let Some(normal) = ev.hit_normal {
-                        self.vfx_state.spawn_impact(ev.end_point, normal);
+                        let map_lc = self.map_name.to_ascii_lowercase();
+                        let is_arctic = map_lc.contains("glacial")
+                            || map_lc.contains("southernshelf")
+                            || map_lc.contains("ice");
+                        let (surface, decal_kind) = if is_arctic {
+                            (
+                                crate::vfx::ImpactSurfaceKind::Snow,
+                                crate::vfx::ImpactDecalKind::IceCrack,
+                            )
+                        } else {
+                            (
+                                crate::vfx::ImpactSurfaceKind::Metal,
+                                crate::vfx::ImpactDecalKind::BulletHole,
+                            )
+                        };
+                        let _ = self
+                            .vfx_state
+                            .spawn_surface_impact(ev.end_point, normal, surface, None);
+                        let _ = self
+                            .vfx_state
+                            .spawn_impact_decal(ev.end_point, normal, 8.5, decal_kind);
                     }
                 }
             }
         }
         for &(center, elem, radius) in &snapshot.elemental_bursts {
             let _ = self.vfx_state.spawn_elemental_burst(center, elem, radius);
+            let scorch_r = if radius.is_finite() && radius > 0.0 {
+                (radius * 0.14).clamp(18.0, 64.0)
+            } else {
+                28.0
+            };
+            let _ = self.vfx_state.spawn_impact_decal(
+                center,
+                [0.0, 0.0, 1.0],
+                scorch_r,
+                crate::vfx::ImpactDecalKind::ScorchRing,
+            );
         }
         for maya_ev in &snapshot.maya_vfx_events {
             match maya_ev {

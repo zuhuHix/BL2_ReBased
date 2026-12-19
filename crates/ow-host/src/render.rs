@@ -5669,6 +5669,22 @@ impl SceneRenderer {
         let fallback_vm_depth = self.pending_vm_depth.take();
         let vm_depth = returned_vm_depth.or(fallback_vm_depth);
         self.postprocess.set_ink_fog_density(fog_ink_density);
+        if let Some(sec) = self.lighting.fog.secondary {
+            self.postprocess
+                .set_secondary_fog_ink_params(sec.density, sec.start, sec.max_opacity);
+        } else {
+            self.postprocess
+                .set_secondary_fog_ink_params(0.0, 0.0, 1.0);
+        }
+        if self.lighting.fog.density <= 1e-6
+            && self.lighting.fog.max_opacity > 0.01
+            && self.lighting.fog.end > self.lighting.fog.start
+        {
+            self.postprocess
+                .set_fog_ink_far_dissolve(self.lighting.fog.start, self.lighting.fog.end);
+        } else {
+            self.postprocess.set_fog_ink_far_dissolve(0.0, 0.0);
+        }
         self.postprocess.encode_resolve_with_backdrop_and_vm_depth(
             device,
             queue,
