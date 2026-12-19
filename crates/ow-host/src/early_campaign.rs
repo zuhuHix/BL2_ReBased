@@ -111,6 +111,8 @@ pub const FLAG_ICE_SANCTUARY_GATE_UNLOCKED: &str = "ice_sanctuary_gate_unlocked"
 
 /// Boss identifier for Knuckle Dragger (matches [`early_game_boss_intro_spec`]).
 pub const BOSS_ID_KNUCKLE_DRAGGER: &str = "knuckle_dragger";
+/// Title-card identifier for Sir Hammerlock (matches [`early_game_boss_intro_spec`]).
+pub const BOSS_ID_SIR_HAMMERLOCK: &str = "sir_hammerlock";
 /// Boss identifier for Boom & Bewm (matches [`early_game_boss_intro_spec`]).
 pub const BOSS_ID_BOOM_BEWM: &str = "boom_bewm";
 /// Boss identifier for Captain Flynt (matches [`early_game_boss_intro_spec`]).
@@ -133,6 +135,8 @@ pub const INTERACTABLE_CLAPTRAP_EYE: &str = "claptrap_eye";
 pub const INTERACTABLE_LIARS_BERG_FUSE_BOX: &str = "liars_berg_fuse_box";
 /// Chapter 2 Boom & Bewm hostile cannon turret ID (`UNVERIFIED` host stand-in).
 pub const INTERACTABLE_BIG_BERTHA_TURRET: &str = "big_bertha_turret";
+/// Chapter 2 Captain Flynt ship elevator lever ID (`GenericFloorLever`; `UNVERIFIED` host stand-in).
+pub const INTERACTABLE_FLYNT_ELEVATOR_LEVER: &str = "flynt_elevator_lever";
 /// Chapter 3 Three Horns Divide Catch-A-Ride terminal ID (`UNVERIFIED` host stand-in).
 pub const INTERACTABLE_THREE_HORNS_CATCH_A_RIDE: &str = "three_horns_catch_a_ride";
 /// Chapter 3 Reiss Power Core pickup ID (`UNVERIFIED` host stand-in).
@@ -210,6 +214,23 @@ const CLAPTRAP_EYE_PICKUP_SFX: &str = "Ak_Play_Obj_Pickup_Claptraps_Eye";
 const KNUCKLE_DRAGGER_TITLECARD_SFX: &str = "Ak_Play_Cin_Titlecard_Knuckledragger";
 const KNUCKLE_DRAGGER_FLAVORTEXT_SFX: &str = "Ak_Play_Cin_Titlecard_Knuckledragger_FLAVORTEXT";
 const CLAPTRAP_EYE_STOLEN_SFX: &str = "Ak_Play_Cin_Claptrap_Eye_Stolen";
+/// Verified BL2 Wwise Episode 2 (`SouthernShelf_Dynamic.upk`) boss/NPC titlecard & sequence stings
+/// (**UNVERIFIED** live-game trigger timing and attenuation).
+pub const WWISE_CIN_TITLECARD_HAMMERLOCK: &str = "Ak_Play_Cin_Titlecard_Hammerlock";
+pub const WWISE_CIN_TITLECARD_HAMMERLOCK_FLAVORTEXT: &str =
+    "Ak_Play_Cin_Titlecard_Hammerlock_FLAVORTEXT";
+pub const WWISE_CIN_TITLECARD_BOOM_BOOM: &str = "Ak_Play_Cin_Titlecard_BoomBoom";
+pub const WWISE_CIN_TITLECARD_BOOM_BOOM_FLAVORTEXT: &str =
+    "Ak_Play_Cin_Titlecard_BoomBoom_FLAVORTEXT";
+pub const WWISE_CIN_TITLECARD_FLYNT: &str = "Ak_Play_Cin_Titlecard_Flynt";
+pub const WWISE_CIN_TITLECARD_FLYNT_FLAVORTEXT: &str = "Ak_Play_Cin_Titlecard_Flynt_FLAVORTEXT";
+pub const WWISE_SEQ_EP02_LIARSBERG_GEN_ON: &str = "Ak_Play_Seq_Ep02_Liarsberg_Gen_on";
+pub const WWISE_SEQ_EP02_LIARSBERG_REAR_GATE_OPEN: &str =
+    "Ak_Play_Seq_Ep02_Liarsberg_Rear_Gate_Open";
+pub const WWISE_SEQ_EP02_HAMMERLOCK_EYE_FIX: &str = "Ak_Play_Seq_Ep02_Hammerlock_Eye_Fix";
+pub const WWISE_SEQ_EP02_BOOM_BOOM_CANNON_FIRE: &str = "Ak_Play_Seq_Ep02_Boom_Boom_Cannon_Fire";
+pub const WWISE_SEQ_EP02_FIRE_DECK_ON: &str = "Ak_Play_Seq_Ep02_FireDeck_On";
+pub const WWISE_SEQ_EP02_GATEFALL: &str = "Ak_Play_Seq_Ep02_Gatefall";
 /// Verified BL2 Wwise Claptrap locomotion and servo/foley cues confirmed `SFX=True` in
 /// `Audio_Banks.pck` (cadence & cooldowns are **UNVERIFIED** host heuristics).
 const CLAPTRAP_RUN_START_SFX: &str = "Ak_Play_Claptrap_Run_Start_V2";
@@ -264,8 +285,8 @@ const CLAPTRAP_MOVE_AUDIO_INTERVAL_SEC: f32 = 1.6;
 const CLAPTRAP_SERVO_AUDIO_COOLDOWN_SEC: f32 = 1.6;
 /// Distance (uu) at which Claptrap auto-opens Claptrap's Place front entrance door (**UNVERIFIED**).
 const CLAPTRAP_FRONT_DOOR_OPEN_RANGE_UU: f64 = 320.0;
-/// UNVERIFIED host timing shared with the overlay's delayed sting.
-const KNUCKLE_DRAGGER_FLAVORTEXT_PROGRESS: f32 = crate::overlay::BOSS_INTRO_FLAVOR_START;
+/// UNVERIFIED host timing shared with the overlay's delayed `*_FLAVORTEXT` sting (`0.301`).
+const BOSS_INTRO_FLAVORTEXT_PROGRESS: f32 = crate::overlay::BOSS_INTRO_FLAVOR_START;
 /// Flanking Bullymong minion spawn offsets relative to Knuckle Dragger (`>= 240 uu` lateral
 /// separation so the right-hand minion never clips Knuckle Dragger's arm; **UNVERIFIED**).
 const KD_FLANK_MONGLET_FORWARD_OFFSET_UU: f32 = -140.0;
@@ -290,6 +311,21 @@ pub const BULLYMONG_BRAT_HEALTH_MULT: f32 = 2.0;
 pub const BULLYMONG_ADULT_HEALTH_MULT: f32 = 6.0;
 /// Cooked `Glacial_Dynamic.upk` `Attribute_HealthMultiplier` for `BossKnuckleDragger` (`12.0x`).
 pub const KNUCKLE_DRAGGER_HEALTH_MULT: f32 = 12.0;
+/// Cooked `SouthernShelf_Dynamic.upk` `Attribute_HealthMultiplier` for `CharClass_Boom` (`5.0x`;
+/// host scaling **UNVERIFIED** live).
+pub const BOSS_BOOM_HEALTH_MULT: f32 = 5.0;
+/// Cooked `SouthernShelf_Dynamic.upk` `Attribute_HealthMultiplier` for `CharClass_BoomBoom` / Bewm
+/// (`10.0x`; host scaling **UNVERIFIED** live).
+pub const BOSS_BEWM_HEALTH_MULT: f32 = 10.0;
+/// Cooked `SouthernShelf_Dynamic.upk` `Attribute_HealthMultiplier` for `CharClass_Flynt` (`18.0x`;
+/// host scaling **UNVERIFIED** live).
+pub const BOSS_CAPTAIN_FLYNT_HEALTH_MULT: f32 = 18.0;
+/// Cooked `SouthernShelf_Dynamic.upk` `Attribute_HealthMultiplier` for `CharClass_Psycho` (`1.0x`;
+/// host scaling **UNVERIFIED** live).
+pub const BANDIT_PSYCHO_HEALTH_MULT: f32 = 1.0;
+/// Cooked `SouthernShelf_Dynamic.upk` `Attribute_HealthMultiplier` for `CharClass_MarauderRegular`
+/// (`2.0x`; host scaling **UNVERIFIED** live).
+pub const BANDIT_MARAUDER_HEALTH_MULT: f32 = 2.0;
 /// Cooked `Glacial_Dynamic.upk` `Attribute_EnemyNonWeaponDamageMultiplier` for `BullymongMonglet` (`0.75x`).
 pub const BULLYMONG_MONGLET_MELEE_MULT: f32 = 0.75;
 /// Cooked `Glacial_Dynamic.upk` `Attribute_EnemyNonWeaponDamageMultiplier` for `BossKnuckleDragger`
@@ -303,6 +339,21 @@ pub const BULLYMONG_MONGLET_CYLINDER_RADIUS_UU: f32 = 64.0;
 pub const KNUCKLE_DRAGGER_CYLINDER_RADIUS_UU: f32 = 100.0;
 /// Cooked `CylinderComponent.CollisionRadius` (uu) for `BullymongAdult` (`Glacial_Dynamic.upk`).
 pub const BULLYMONG_ADULT_CYLINDER_RADIUS_UU: f32 = 150.0;
+/// Cooked `CylinderComponent.CollisionRadius` (uu) for `BossBoom` (`SouthernShelf_Dynamic.upk`).
+pub const BOSS_BOOM_CYLINDER_RADIUS_UU: f32 = 32.0;
+/// Cooked `CylinderComponent.CollisionRadius` (uu) for `BossBewm` (`SouthernShelf_Dynamic.upk`).
+pub const BOSS_BEWM_CYLINDER_RADIUS_UU: f32 = 48.0;
+/// Cooked `CylinderComponent.CollisionRadius` (uu) for `BossCaptainFlynt` (`SouthernShelf_Dynamic.upk`).
+pub const BOSS_CAPTAIN_FLYNT_CYLINDER_RADIUS_UU: f32 = 64.0;
+/// Cooked `CylinderComponent.CollisionRadius` (uu) for `BanditMarauder` (`SouthernShelf_Dynamic.upk`).
+pub const BANDIT_MARAUDER_CYLINDER_RADIUS_UU: f32 = 30.0;
+/// Cooked `CylinderComponent.CollisionRadius` (uu) for `BanditPsycho` (`SouthernShelf_Dynamic.upk`).
+pub const BANDIT_PSYCHO_CYLINDER_RADIUS_UU: f32 = 37.53;
+/// Cooked `CylinderComponent.CollisionRadius` (uu) for `Claptrap` (`Glacial_Dynamic.upk` / `SouthernShelf_Dynamic.upk`).
+pub const CLAPTRAP_CYLINDER_RADIUS_UU: f32 = 40.0;
+/// Ambient Sanctuary citizen/NPC patrol walk speed along `Sanctuary_Combat` `WillowAIMoveNode`
+/// loops (`94-95 uu/s`; **UNVERIFIED** host calibration).
+pub const SANCTUARY_AMBIENT_PATROL_SPEED_UU_PER_SEC: f64 = 94.5;
 /// Cooked `Phat_PrimalBeast` `Head` crit sphere base radius (uu at `scale = 1.0`).
 pub const PRIMAL_BEAST_HEAD_CRIT_RADIUS_UU: f32 = 22.95;
 /// Cooked `Phat_PrimalBeast` `Neck` crit sphere base radius (uu at `scale = 1.0`).
@@ -348,14 +399,22 @@ pub fn bl2_p1_enemy_applied_melee_damage(level: u32, non_weapon_damage_multiplie
     }
 }
 
-/// Returns the cooked `CylinderComponent.CollisionRadius` (uu) for Bullymong / Knuckle Dragger
-/// archetypes (`Glacial_Dynamic.upk`: Monglet `64.0`, Knuckle Dragger `100.0`, Adult `150.0`),
-/// falling back to the clean-room capsule heuristic for other archetypes (**UNVERIFIED**).
+/// Returns the cooked `CylinderComponent.CollisionRadius` (uu) for early-campaign archetypes
+/// (`Glacial_Dynamic.upk` & `SouthernShelf_Dynamic.upk`: Monglet `64.0`, Knuckle Dragger `100.0`,
+/// Adult `150.0`, BossBoom `32.0`, BossBewm `48.0`, BossCaptainFlynt `64.0`, BanditMarauder
+/// `30.0`, BanditPsycho `37.53`, Claptrap `40.0`), falling back to the clean-room capsule
+/// heuristic for other archetypes (**UNVERIFIED**).
 pub fn actor_cylinder_radius_uu(archetype: StoryActorArchetype) -> f32 {
     match archetype {
         StoryActorArchetype::BullymongMonglet => BULLYMONG_MONGLET_CYLINDER_RADIUS_UU,
         StoryActorArchetype::BossKnuckleDragger => KNUCKLE_DRAGGER_CYLINDER_RADIUS_UU,
         StoryActorArchetype::BullymongAdult => BULLYMONG_ADULT_CYLINDER_RADIUS_UU,
+        StoryActorArchetype::BossBoom => BOSS_BOOM_CYLINDER_RADIUS_UU,
+        StoryActorArchetype::BossBewm => BOSS_BEWM_CYLINDER_RADIUS_UU,
+        StoryActorArchetype::BossCaptainFlynt => BOSS_CAPTAIN_FLYNT_CYLINDER_RADIUS_UU,
+        StoryActorArchetype::BanditMarauder => BANDIT_MARAUDER_CYLINDER_RADIUS_UU,
+        StoryActorArchetype::BanditPsycho => BANDIT_PSYCHO_CYLINDER_RADIUS_UU,
+        StoryActorArchetype::Claptrap => CLAPTRAP_CYLINDER_RADIUS_UU,
         _ => (0.45 * archetype.capsule_height_uu()).max(48.0),
     }
 }
@@ -1503,9 +1562,18 @@ pub fn discover_cooked_chapter1_anchors(scene: &Scene) -> CookedChapter1Anchors 
 pub struct CookedChapter2Anchors {
     /// Placed `WillowAIPawn` whose class, archetype, or path matches `Hammerlock` (`Pawn_Hammerlock`).
     pub hammerlock: Option<[f32; 3]>,
-    /// Placed `PopulationOpportunityDen` or `WillowAIPawn` whose references match Boom & Bewm
-    /// (`PopDef_BoomBoom` / `PopDef_Boom`).
+    /// Placed `WillowAIPawn` whose class, archetype, or path matches `Pawn_ClapTrap_Ep2`
+    /// (falling back to generic `Pawn_ClapTrap` if absent).
+    pub claptrap_ep2: Option<[f32; 3]>,
+    /// Placed `PopulationOpportunityDen` or `WillowAIPawn` whose references match Boom
+    /// (`PopDef_Boom`, falling back to `PopDef_BoomBoom` when no distinct `PopDef_Boom` exists).
     pub boom_bewm_arena: Option<[f32; 3]>,
+    /// Placed `PopulationOpportunityDen` or `WillowAIPawn` whose references match Bewm
+    /// (`PopDef_BoomBoom`, distinct from `PopDef_Boom`).
+    pub bewm_arena: Option<[f32; 3]>,
+    /// Placed `PopulationOpportunityPoint` / `PopulationOpportunityDen` / `WillowAIPawn` whose
+    /// references match Big Bertha (`PopDef_CannonTurret`).
+    pub big_bertha_turret: Option<[f32; 3]>,
     /// Placed `PopulationOpportunityDen` or `WillowAIPawn` whose references match Captain Flynt
     /// (`PopDef_Flynt`).
     pub captain_flynt_arena: Option<[f32; 3]>,
@@ -1513,6 +1581,9 @@ pub struct CookedChapter2Anchors {
     /// fuse box / power switch (`MO_Ep2_FuseBox`, `MO_Ep2b_ElectricalFuse`, or fallback
     /// `GenericSwitch` / `GenericFloorLever`).
     pub liars_berg_switch: Option<[f32; 3]>,
+    /// Placed `WillowInteractiveObject` whose `InteractiveObjectDefinition` matches Captain Flynt's
+    /// ship elevator lever (`GenericFloorLever`).
+    pub flynt_elevator_lever: Option<[f32; 3]>,
 }
 
 impl CookedChapter2Anchors {
@@ -1520,28 +1591,41 @@ impl CookedChapter2Anchors {
     pub fn sanitized(self) -> Self {
         Self {
             hammerlock: self.hammerlock.filter(|p| is_finite_vec3(*p)),
+            claptrap_ep2: self.claptrap_ep2.filter(|p| is_finite_vec3(*p)),
             boom_bewm_arena: self.boom_bewm_arena.filter(|p| is_finite_vec3(*p)),
+            bewm_arena: self.bewm_arena.filter(|p| is_finite_vec3(*p)),
+            big_bertha_turret: self.big_bertha_turret.filter(|p| is_finite_vec3(*p)),
             captain_flynt_arena: self.captain_flynt_arena.filter(|p| is_finite_vec3(*p)),
             liars_berg_switch: self.liars_berg_switch.filter(|p| is_finite_vec3(*p)),
+            flynt_elevator_lever: self.flynt_elevator_lever.filter(|p| is_finite_vec3(*p)),
         }
     }
 
     /// Returns `true` when at least one finite Chapter 2 anchor coordinate is populated.
     pub fn has_any(&self) -> bool {
         self.hammerlock.is_some_and(is_finite_vec3)
+            || self.claptrap_ep2.is_some_and(is_finite_vec3)
             || self.boom_bewm_arena.is_some_and(is_finite_vec3)
+            || self.bewm_arena.is_some_and(is_finite_vec3)
+            || self.big_bertha_turret.is_some_and(is_finite_vec3)
             || self.captain_flynt_arena.is_some_and(is_finite_vec3)
             || self.liars_berg_switch.is_some_and(is_finite_vec3)
+            || self.flynt_elevator_lever.is_some_and(is_finite_vec3)
     }
 }
 
 #[derive(Default)]
 struct Chapter2AnchorCandidates {
     hammerlock: Vec<(String, [f32; 3])>,
-    boom_bewm_arena: Vec<(String, [f32; 3])>,
+    claptrap_ep2_primary: Vec<(String, [f32; 3])>,
+    claptrap_ep2_fallback: Vec<(String, [f32; 3])>,
+    boom_primary: Vec<(String, [f32; 3])>,
+    bewm_arena: Vec<(String, [f32; 3])>,
+    big_bertha_turret: Vec<(String, [f32; 3])>,
     captain_flynt_arena: Vec<(String, [f32; 3])>,
     liars_berg_fuse_box: Vec<(String, [f32; 3])>,
     liars_berg_switch_fallback: Vec<(String, [f32; 3])>,
+    flynt_elevator_lever: Vec<(String, [f32; 3])>,
 }
 
 impl Chapter2AnchorCandidates {
@@ -1550,13 +1634,21 @@ impl Chapter2AnchorCandidates {
             list.sort_by(|a, b| a.0.cmp(&b.0));
             list.first().map(|(_, pos)| *pos)
         };
+        let claptrap_ep2 = pick(&mut self.claptrap_ep2_primary)
+            .or_else(|| pick(&mut self.claptrap_ep2_fallback));
+        let bewm_arena = pick(&mut self.bewm_arena);
+        let boom_bewm_arena = pick(&mut self.boom_primary).or(bewm_arena);
         let liars_berg_switch =
             pick(&mut self.liars_berg_fuse_box).or_else(|| pick(&mut self.liars_berg_switch_fallback));
         CookedChapter2Anchors {
             hammerlock: pick(&mut self.hammerlock),
-            boom_bewm_arena: pick(&mut self.boom_bewm_arena),
+            claptrap_ep2,
+            boom_bewm_arena,
+            bewm_arena,
+            big_bertha_turret: pick(&mut self.big_bertha_turret),
             captain_flynt_arena: pick(&mut self.captain_flynt_arena),
             liars_berg_switch,
+            flynt_elevator_lever: pick(&mut self.flynt_elevator_lever),
         }
         .sanitized()
     }
@@ -1588,6 +1680,8 @@ fn scan_package_for_chapter2_anchors(pkg: &Package, out: &mut Chapter2AnchorCand
             class_short,
             "PopulationOpportunityDen"
                 | "WillowPopulationOpportunityDen"
+                | "PopulationOpportunityPoint"
+                | "WillowPopulationOpportunityPoint"
                 | "WillowPopulationPoint"
                 | "PopulationPoint"
         );
@@ -1613,12 +1707,16 @@ fn scan_package_for_chapter2_anchors(pkg: &Package, out: &mut Chapter2AnchorCand
                     || def_lower.contains("fusebox")
                     || def_lower.contains("electricalfuse")
                 {
-                    out.liars_berg_fuse_box.push((sort_key, location));
+                    out.liars_berg_fuse_box.push((sort_key.clone(), location));
                 } else if def_lower.contains("genericswitch")
                     || def_lower.contains("genericfloorlever")
                     || def_lower.contains("genericbutton")
                 {
-                    out.liars_berg_switch_fallback.push((sort_key, location));
+                    out.liars_berg_switch_fallback
+                        .push((sort_key.clone(), location));
+                }
+                if def_lower.contains("genericfloorlever") {
+                    out.flynt_elevator_lever.push((sort_key, location));
                 }
             }
             continue;
@@ -1638,22 +1736,37 @@ fn scan_package_for_chapter2_anchors(pkg: &Package, out: &mut Chapter2AnchorCand
         if is_ai_pawn && matches_any("hammerlock") {
             out.hammerlock.push((sort_key.clone(), location));
         }
-        if (is_pop_den || is_ai_pawn)
-            && (matches_any("popdef_boom")
-                || matches_any("pawn_boom")
+        if is_ai_pawn {
+            if matches_any("pawn_claptrap_ep2") || matches_any("claptrap_ep2") {
+                out.claptrap_ep2_primary.push((sort_key.clone(), location));
+            } else if matches_any("pawn_claptrap") || matches_any("claptrap") {
+                out.claptrap_ep2_fallback.push((sort_key.clone(), location));
+            }
+        }
+        if is_pop_den || is_ai_pawn {
+            let is_bewm = matches_any("popdef_boomboom")
+                || matches_any("pawn_boomboom")
                 || matches_any("boom_bewm")
                 || matches_any("boombewm")
-                || matches_any("bewm"))
-        {
-            out.boom_bewm_arena.push((sort_key.clone(), location));
-        }
-        if (is_pop_den || is_ai_pawn)
-            && (matches_any("popdef_flynt")
+                || matches_any("bewm");
+            if is_bewm {
+                out.bewm_arena.push((sort_key.clone(), location));
+            } else if matches_any("popdef_boom") || matches_any("pawn_boom") {
+                out.boom_primary.push((sort_key.clone(), location));
+            }
+            if matches_any("popdef_cannonturret")
+                || matches_any("pawn_cannonturret")
+                || matches_any("cannonturret")
+            {
+                out.big_bertha_turret.push((sort_key.clone(), location));
+            }
+            if matches_any("popdef_flynt")
                 || matches_any("pawn_flynt")
                 || matches_any("captainflynt")
-                || matches_any("captain_flynt"))
-        {
-            out.captain_flynt_arena.push((sort_key, location));
+                || matches_any("captain_flynt")
+            {
+                out.captain_flynt_arena.push((sort_key, location));
+            }
         }
     }
 }
@@ -1883,6 +1996,529 @@ pub fn discover_cooked_chapter3_anchors(scene: &Scene) -> CookedChapter3Anchors 
     candidates.finalize()
 }
 
+/// World-space actor pose (`location_uu` + UE3 `yaw_rad`) discovered dynamically from cooked map
+/// packages (**UNVERIFIED** host anchor mapping; zero hardcoded map coordinates).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct CookedAnchorPose {
+    pub location_uu: [f32; 3],
+    pub yaw_rad: f32,
+}
+
+impl CookedAnchorPose {
+    /// Constructs a new pose with `location_uu` and `yaw_rad`.
+    pub const fn new(location_uu: [f32; 3], yaw_rad: f32) -> Self {
+        Self { location_uu, yaw_rad }
+    }
+
+    /// Returns `Some(sanitized)` iff `location_uu` is finite, clamping non-finite `yaw_rad` to `0.0`.
+    pub fn sanitized(self) -> Option<Self> {
+        if !is_finite_vec3(self.location_uu) {
+            return None;
+        }
+        Some(Self {
+            location_uu: self.location_uu,
+            yaw_rad: if self.yaw_rad.is_finite() { self.yaw_rad } else { 0.0 },
+        })
+    }
+}
+
+/// Dynamically discovered runtime world-space NPC poses, Firing Range waypoint, and ambient patrol
+/// loops for Sanctuary (`Sanctuary_Dynamic.upk` + `Sanctuary_Combat.upk`; AI-assisted
+/// (Antigravity / Gemini 4 Neon); **UNVERIFIED** host anchor mapping; zero hardcoded coordinates).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CookedSanctuaryAnchors {
+    /// Placed `WillowAIPawn` matching Marcus (`Pawn_Marcus`).
+    pub marcus: Option<CookedAnchorPose>,
+    /// Placed `WillowAIPawn` matching Sir Hammerlock (`Pawn_Hammerlock`).
+    pub hammerlock: Option<CookedAnchorPose>,
+    /// Placed `WillowAIPawn` matching Claptrap (`Pawn_ClapTrap`).
+    pub claptrap: Option<CookedAnchorPose>,
+    /// Placed `WillowAIPawn` matching Roland (`Pawn_RolandNPC`).
+    pub roland: Option<CookedAnchorPose>,
+    /// Placed `WillowAIPawn` matching Lilith (`Pawn_LilithNPC`).
+    pub lilith: Option<CookedAnchorPose>,
+    /// Placed `WillowAIPawn` matching Patricia Tannis (`Pawn_TannisNPC`).
+    pub tannis: Option<CookedAnchorPose>,
+    /// Placed `WillowAIPawn` matching Dr. Zed (`Pawn_Zed`).
+    pub zed: Option<CookedAnchorPose>,
+    /// Placed `PopulationOpportunityDen` / `WillowAIPawn` matching Scooter (`Pop_Scooter`).
+    pub scooter: Option<CookedAnchorPose>,
+    /// Placed `WillowPopulationOpportunityPoint` / `PopulationOpportunityDen` / `WillowAIPawn`
+    /// matching Moxxi (`Pop_Moxxi`).
+    pub moxxi: Option<CookedAnchorPose>,
+    /// Placed `WillowPopulationOpportunityPoint` / `PopulationOpportunityDen` / `WillowAIPawn`
+    /// matching Crazy Earl (`CrazyEarl_BlackMarket`).
+    pub crazy_earl: Option<CookedAnchorPose>,
+    /// Placed `WillowWaypoint_9` Firing Range anchor (`Sanctuary_Dynamic.upk`).
+    pub firing_range_anchor: Option<CookedAnchorPose>,
+    /// Directed ambient patrol loops (`>= 2` waypoints each) reconstructed from `Sanctuary_Combat`
+    /// `WillowAIMoveNode` `NextNodes` / `PreviousNodes` links (`94-95 uu/s`, **UNVERIFIED**).
+    pub patrol_loops: Vec<Vec<[f32; 3]>>,
+}
+
+impl CookedSanctuaryAnchors {
+    /// Returns a copy with any non-finite pose or waypoint removed.
+    pub fn sanitized(self) -> Self {
+        let patrol_loops = self
+            .patrol_loops
+            .into_iter()
+            .map(|pts| {
+                pts.into_iter()
+                    .filter(|p| is_finite_vec3(*p))
+                    .collect::<Vec<_>>()
+            })
+            .filter(|pts| pts.len() >= 2)
+            .collect();
+        Self {
+            marcus: self.marcus.and_then(CookedAnchorPose::sanitized),
+            hammerlock: self.hammerlock.and_then(CookedAnchorPose::sanitized),
+            claptrap: self.claptrap.and_then(CookedAnchorPose::sanitized),
+            roland: self.roland.and_then(CookedAnchorPose::sanitized),
+            lilith: self.lilith.and_then(CookedAnchorPose::sanitized),
+            tannis: self.tannis.and_then(CookedAnchorPose::sanitized),
+            zed: self.zed.and_then(CookedAnchorPose::sanitized),
+            scooter: self.scooter.and_then(CookedAnchorPose::sanitized),
+            moxxi: self.moxxi.and_then(CookedAnchorPose::sanitized),
+            crazy_earl: self.crazy_earl.and_then(CookedAnchorPose::sanitized),
+            firing_range_anchor: self
+                .firing_range_anchor
+                .and_then(CookedAnchorPose::sanitized),
+            patrol_loops,
+        }
+    }
+
+    /// Returns `true` when at least one finite NPC pose, Firing Range anchor, or patrol loop is set.
+    pub fn has_any(&self) -> bool {
+        self.npc_count() > 0
+            || self
+                .firing_range_anchor
+                .is_some_and(|p| is_finite_vec3(p.location_uu))
+            || self
+                .patrol_loops
+                .iter()
+                .any(|l| l.iter().filter(|p| is_finite_vec3(**p)).count() >= 2)
+    }
+
+    /// Counts how many of the 10 named Sanctuary NPC poses are populated with finite coordinates.
+    pub fn npc_count(&self) -> usize {
+        [
+            self.marcus,
+            self.hammerlock,
+            self.claptrap,
+            self.roland,
+            self.lilith,
+            self.tannis,
+            self.zed,
+            self.scooter,
+            self.moxxi,
+            self.crazy_earl,
+        ]
+        .into_iter()
+        .filter(|opt| opt.is_some_and(|p| is_finite_vec3(p.location_uu)))
+        .count()
+    }
+}
+
+struct SanctuaryMoveNodeCandidate {
+    sort_key: String,
+    obj_path_lower: String,
+    location_uu: [f32; 3],
+    prev_keys: Vec<(String, String)>,
+    next_keys: Vec<(String, String)>,
+}
+
+#[derive(Default)]
+struct SanctuaryAnchorCandidates {
+    marcus: Vec<(String, CookedAnchorPose)>,
+    hammerlock: Vec<(String, CookedAnchorPose)>,
+    claptrap: Vec<(String, CookedAnchorPose)>,
+    roland: Vec<(String, CookedAnchorPose)>,
+    lilith: Vec<(String, CookedAnchorPose)>,
+    tannis: Vec<(String, CookedAnchorPose)>,
+    zed: Vec<(String, CookedAnchorPose)>,
+    scooter: Vec<(String, CookedAnchorPose)>,
+    moxxi: Vec<(String, CookedAnchorPose)>,
+    crazy_earl: Vec<(String, CookedAnchorPose)>,
+    firing_range_anchor: Vec<(String, CookedAnchorPose)>,
+    move_nodes: Vec<SanctuaryMoveNodeCandidate>,
+}
+
+fn extract_sanctuary_patrol_loops(mut raw_nodes: Vec<SanctuaryMoveNodeCandidate>) -> Vec<Vec<[f32; 3]>> {
+    raw_nodes.sort_by(|a, b| a.sort_key.cmp(&b.sort_key));
+    raw_nodes.dedup_by(|a, b| a.sort_key == b.sort_key);
+    let n = raw_nodes.len();
+    if n < 2 {
+        return Vec::new();
+    }
+
+    let mut by_sort_key: DetMap<String, usize> = DetMap::new();
+    let mut by_obj_path: DetMap<String, usize> = DetMap::new();
+    for (idx, node) in raw_nodes.iter().enumerate() {
+        by_sort_key.insert(node.sort_key.clone(), idx);
+        by_obj_path.entry(node.obj_path_lower.clone()).or_insert(idx);
+    }
+
+    let resolve_ref = |(sk, pl): &(String, String)| -> Option<usize> {
+        by_sort_key
+            .get(sk)
+            .copied()
+            .or_else(|| by_obj_path.get(pl).copied())
+    };
+
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut in_degree: Vec<usize> = vec![0; n];
+    for (idx, node) in raw_nodes.iter().enumerate() {
+        for next_ref in &node.next_keys {
+            if let Some(target) = resolve_ref(next_ref)
+                && target != idx
+                && !adj[idx].contains(&target)
+            {
+                adj[idx].push(target);
+                in_degree[target] += 1;
+            }
+        }
+        for prev_ref in &node.prev_keys {
+            if let Some(src) = resolve_ref(prev_ref)
+                && src != idx
+                && !adj[src].contains(&idx)
+            {
+                adj[src].push(idx);
+                in_degree[idx] += 1;
+            }
+        }
+    }
+    for neighbors in &mut adj {
+        neighbors.sort_unstable();
+    }
+
+    let mut used = vec![false; n];
+    let mut loops: Vec<Vec<[f32; 3]>> = Vec::new();
+
+    // Pass 1: Trace directed cycles (`u -> ... -> u`) greedily in deterministic sorted order.
+    for start in 0..n {
+        if used[start] || adj[start].is_empty() {
+            continue;
+        }
+        let mut chain = vec![start];
+        let mut in_chain = vec![false; n];
+        in_chain[start] = true;
+        let mut cur = start;
+        let mut closed = false;
+        for _ in 0..n {
+            if adj[cur].contains(&start) && chain.len() >= 2 {
+                closed = true;
+                break;
+            }
+            let next = adj[cur]
+                .iter()
+                .copied()
+                .find(|&v| !used[v] && !in_chain[v]);
+            match next {
+                Some(v) => {
+                    in_chain[v] = true;
+                    chain.push(v);
+                    cur = v;
+                }
+                None => {
+                    // Check if we can close a sub-cycle back to an earlier node in `chain`.
+                    if let Some(back_pos) = chain
+                        .iter()
+                        .position(|&earlier| adj[cur].contains(&earlier))
+                        && chain.len() - back_pos >= 2
+                    {
+                        chain.drain(0..back_pos);
+                        closed = true;
+                    }
+                    break;
+                }
+            }
+        }
+        if closed && chain.len() >= 2 {
+            let mut pts = Vec::with_capacity(chain.len());
+            for &u in &chain {
+                used[u] = true;
+                pts.push(raw_nodes[u].location_uu);
+            }
+            loops.push(pts);
+        }
+    }
+
+    // Pass 2: Capture remaining directed chains (`>= 2` waypoints), preferring chain heads.
+    let mut start_order: Vec<usize> = (0..n).filter(|&i| !used[i] && !adj[i].is_empty()).collect();
+    start_order.sort_by_key(|&i| (in_degree[i], i));
+    for start in start_order {
+        if used[start] || adj[start].is_empty() {
+            continue;
+        }
+        let mut chain = vec![start];
+        used[start] = true;
+        let mut cur = start;
+        for _ in 0..n {
+            let next = adj[cur].iter().copied().find(|&v| !used[v]);
+            match next {
+                Some(v) => {
+                    used[v] = true;
+                    chain.push(v);
+                    cur = v;
+                }
+                None => break,
+            }
+        }
+        if chain.len() >= 2 {
+            loops.push(chain.into_iter().map(|u| raw_nodes[u].location_uu).collect());
+        }
+    }
+
+    loops
+}
+
+impl SanctuaryAnchorCandidates {
+    fn finalize(mut self) -> CookedSanctuaryAnchors {
+        let pick = |list: &mut Vec<(String, CookedAnchorPose)>| -> Option<CookedAnchorPose> {
+            list.sort_by(|a, b| a.0.cmp(&b.0));
+            list.first().map(|(_, pose)| *pose)
+        };
+        let patrol_loops = extract_sanctuary_patrol_loops(self.move_nodes);
+        CookedSanctuaryAnchors {
+            marcus: pick(&mut self.marcus),
+            hammerlock: pick(&mut self.hammerlock),
+            claptrap: pick(&mut self.claptrap),
+            roland: pick(&mut self.roland),
+            lilith: pick(&mut self.lilith),
+            tannis: pick(&mut self.tannis),
+            zed: pick(&mut self.zed),
+            scooter: pick(&mut self.scooter),
+            moxxi: pick(&mut self.moxxi),
+            crazy_earl: pick(&mut self.crazy_earl),
+            firing_range_anchor: pick(&mut self.firing_range_anchor),
+            patrol_loops,
+        }
+        .sanitized()
+    }
+}
+
+fn scan_package_for_sanctuary_anchors(pkg: &Package, out: &mut SanctuaryAnchorCandidates) {
+    let pkg_key = pkg.name.to_ascii_lowercase();
+    let count = i32::try_from(pkg.exports.len()).unwrap_or(i32::MAX);
+    for idx in 1..=count {
+        let Ok(exp) = pkg.object(idx) else {
+            continue;
+        };
+        if exp.class == 0 {
+            continue;
+        }
+        let Ok(obj_path) = pkg.path_of(idx) else {
+            continue;
+        };
+        if is_default_subobject_path(&obj_path) {
+            continue;
+        }
+        let Ok(class_path) = pkg.path_of(exp.class) else {
+            continue;
+        };
+        let class_short = class_path.rsplit('.').next().unwrap_or(&class_path);
+        let is_ai_pawn = class_short.eq_ignore_ascii_case("WillowAIPawn");
+        let is_ai_move_node = class_short.eq_ignore_ascii_case("WillowAIMoveNode");
+        let is_waypoint = class_short.eq_ignore_ascii_case("WillowWaypoint");
+        let is_pop_anchor = matches!(
+            class_short,
+            "PopulationOpportunityDen"
+                | "WillowPopulationOpportunityDen"
+                | "PopulationOpportunityPoint"
+                | "WillowPopulationOpportunityPoint"
+                | "WillowPopulationPoint"
+                | "PopulationPoint"
+        );
+        if !is_ai_pawn && !is_pop_anchor && !is_ai_move_node && !is_waypoint {
+            continue;
+        }
+
+        let Some(entries) = (if is_ai_move_node {
+            read_move_node_props(pkg, idx)
+        } else {
+            read_placed_actor_props(pkg, idx)
+        }) else {
+            continue;
+        };
+        let Some(location) = anchor_prop_vec3(&entries, "Location") else {
+            continue;
+        };
+        let yaw_rad = anchor_prop_rotator_yaw_rad(&entries, "Rotation");
+        let pose = CookedAnchorPose::new(location, yaw_rad);
+        let obj_path_lower = obj_path.to_ascii_lowercase();
+        let obj_leaf_lower = obj_path_lower.rsplit('.').next().unwrap_or(&obj_path_lower);
+        let sort_key = format!("{pkg_key}:{obj_path_lower}");
+
+        if is_waypoint {
+            if obj_leaf_lower == "willowwaypoint_9" {
+                out.firing_range_anchor.push((sort_key, pose));
+            }
+            continue;
+        }
+
+        if is_ai_move_node {
+            let mut prev_keys = Vec::new();
+            for prev_ref in anchor_prop_object_refs(&entries, "PreviousNodes") {
+                if let Ok(prev_path) = pkg.path_of(prev_ref)
+                    && !prev_path.is_empty()
+                {
+                    let pl = prev_path.to_ascii_lowercase();
+                    prev_keys.push((format!("{pkg_key}:{pl}"), pl));
+                }
+            }
+            let mut next_keys = Vec::new();
+            for next_ref in anchor_prop_object_refs(&entries, "NextNodes") {
+                if let Ok(next_path) = pkg.path_of(next_ref)
+                    && !next_path.is_empty()
+                {
+                    let nl = next_path.to_ascii_lowercase();
+                    next_keys.push((format!("{pkg_key}:{nl}"), nl));
+                }
+            }
+            out.move_nodes.push(SanctuaryMoveNodeCandidate {
+                sort_key,
+                obj_path_lower,
+                location_uu: location,
+                prev_keys,
+                next_keys,
+            });
+            continue;
+        }
+
+        let mut hints = vec![obj_path.clone()];
+        if exp.archetype != 0
+            && let Ok(arch_path) = pkg.path_of(exp.archetype)
+        {
+            hints.push(arch_path);
+        }
+        collect_object_ref_paths(pkg, idx, &entries, &mut hints);
+        let hints_lower: Vec<String> = hints.iter().map(|h| h.to_ascii_lowercase()).collect();
+        let matches_any = |needle: &str| hints_lower.iter().any(|h| h.contains(needle));
+
+        // Prefer placed `WillowAIPawn` exports (`0:` prefix) over population dens (`1:` prefix)
+        // when both exist for the same NPC.
+        let ranked_key = format!("{}:{sort_key}", if is_ai_pawn { "0" } else { "1" });
+
+        if is_ai_pawn {
+            if matches_any("pawn_marcus") || matches_any("gd_marcus") {
+                out.marcus.push((ranked_key.clone(), pose));
+            }
+            if matches_any("pawn_hammerlock") || matches_any("gd_hammerlock") {
+                out.hammerlock.push((ranked_key.clone(), pose));
+            }
+            if matches_any("pawn_claptrap") || matches_any("gd_claptrap") {
+                out.claptrap.push((ranked_key.clone(), pose));
+            }
+            if matches_any("pawn_roland") || matches_any("gd_roland") {
+                out.roland.push((ranked_key.clone(), pose));
+            }
+            if matches_any("pawn_lilith") || matches_any("gd_lilith") {
+                out.lilith.push((ranked_key.clone(), pose));
+            }
+            if matches_any("pawn_tannis") || matches_any("gd_tannis") {
+                out.tannis.push((ranked_key.clone(), pose));
+            }
+            if (matches_any("pawn_zed") || matches_any("gd_zed."))
+                && !matches_any("surgerypatient")
+            {
+                out.zed.push((ranked_key.clone(), pose));
+            }
+            if matches_any("pawn_scooter") || matches_any("gd_scooter") {
+                out.scooter.push((ranked_key.clone(), pose));
+            }
+            if matches_any("pawn_moxxi") || matches_any("gd_moxxi") {
+                out.moxxi.push((ranked_key.clone(), pose));
+            }
+            if matches_any("crazyearl") || matches_any("crazy_earl") {
+                out.crazy_earl.push((ranked_key, pose));
+            }
+        } else if is_pop_anchor {
+            if matches_any("pop_scooter") || matches_any("gd_scooter") {
+                out.scooter.push((ranked_key.clone(), pose));
+            }
+            if matches_any("pop_moxxi") || matches_any("gd_moxxi") {
+                out.moxxi.push((ranked_key.clone(), pose));
+            }
+            if matches_any("crazyearl_blackmarket")
+                || matches_any("crazyearl")
+                || matches_any("crazy_earl")
+            {
+                out.crazy_earl.push((ranked_key.clone(), pose));
+            }
+            if matches_any("pop_marcus") || matches_any("gd_marcus") {
+                out.marcus.push((ranked_key.clone(), pose));
+            }
+            if matches_any("pop_hammerlock") || matches_any("gd_hammerlock") {
+                out.hammerlock.push((ranked_key.clone(), pose));
+            }
+            if matches_any("pop_claptrap") || matches_any("gd_claptrap") {
+                out.claptrap.push((ranked_key.clone(), pose));
+            }
+            if matches_any("pop_roland") || matches_any("gd_roland") {
+                out.roland.push((ranked_key.clone(), pose));
+            }
+            if matches_any("pop_lilith") || matches_any("gd_lilith") {
+                out.lilith.push((ranked_key.clone(), pose));
+            }
+            if matches_any("pop_tannis") || matches_any("gd_tannis") {
+                out.tannis.push((ranked_key.clone(), pose));
+            }
+            if (matches_any("pop_zed") || matches_any("gd_zed."))
+                && !matches_any("surgerypatient")
+            {
+                out.zed.push((ranked_key, pose));
+            }
+        }
+    }
+}
+
+/// Scans an explicit slice of already-loaded Sanctuary `.upk` packages read-only for cooked NPC
+/// poses (`Marcus`, `Hammerlock`, `Claptrap`, `Roland`, `Lilith`, `Tannis`, `Zed`, `Scooter`,
+/// `Moxxi`, `Crazy Earl`), `WillowWaypoint_9` Firing Range anchor, and `WillowAIMoveNode` ambient
+/// patrol loops (**UNVERIFIED** host extraction; zero hardcoded map coordinates).
+pub fn discover_cooked_sanctuary_anchors_in_packages(
+    packages: &[&Package],
+) -> CookedSanctuaryAnchors {
+    let mut candidates = SanctuaryAnchorCandidates::default();
+    for pkg in packages {
+        scan_package_for_sanctuary_anchors(pkg, &mut candidates);
+    }
+    candidates.finalize()
+}
+
+/// Dynamically scans installed Sanctuary cooked packages (`Sanctuary_Dynamic.upk`,
+/// `Sanctuary_Combat.upk`, and `Sanctuary_P.upk`) under `cooked_dir` (accepting either
+/// `CookedPCConsole` directly or a Borderlands 2 install root) for exact Sanctuary NPC poses,
+/// `WillowWaypoint_9` Firing Range anchor, and `WillowAIMoveNode` ambient patrol loops
+/// (AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host extraction; zero hardcoded
+/// coordinates).
+pub fn discover_cooked_sanctuary_anchors(cooked_dir: &Path) -> CookedSanctuaryAnchors {
+    let resolved_dir = ow_core::install::cooked_folder(cooked_dir)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| cooked_dir.to_path_buf());
+    let mut loaded: Vec<std::sync::Arc<Package>> = Vec::new();
+    for name in ["Sanctuary_Dynamic.upk", "Sanctuary_Combat.upk", "Sanctuary_P.upk"] {
+        if let Some(pkg_path) = resolve_scene_level_upk(&resolved_dir, name)
+            && let Ok(pkg) = Package::load(&pkg_path)
+        {
+            loaded.push(pkg);
+        }
+    }
+    let refs: Vec<&Package> = loaded.iter().map(std::sync::Arc::as_ref).collect();
+    discover_cooked_sanctuary_anchors_in_packages(&refs)
+}
+
+/// Dynamically scans the loaded [`Scene`]'s persistent and streamed Sanctuary level packages for
+/// [`CookedSanctuaryAnchors`] (**UNVERIFIED** host extraction).
+pub fn discover_cooked_sanctuary_anchors_from_scene(scene: &Scene) -> CookedSanctuaryAnchors {
+    let mut candidates = SanctuaryAnchorCandidates::default();
+    visit_scene_level_packages(scene, |pkg| {
+        scan_package_for_sanctuary_anchors(pkg, &mut candidates);
+    });
+    candidates.finalize()
+}
+
 /// One 3D-spatialized one-shot Wwise world SFX event emitted by [`EarlyCampaignController`]
 /// (e.g. Claptrap snow-rummaging / shoveling foley in Windshear Waste; **UNVERIFIED** host stand-in).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -2035,6 +2671,12 @@ struct ManagedStoryActor {
     /// Remaining seconds to hold `StoryAnimRole::Attack` visibly during a mid-range rock-throw
     /// swing (**UNVERIFIED** host animation hold window).
     throw_anim_timer_sec: f32,
+    /// Optional repeating ambient patrol waypoint loop (e.g. `Sanctuary_Combat` `WillowAIMoveNode`
+    /// loop; **UNVERIFIED** host ambient locomotion).
+    patrol_loop_uu: Vec<[f32; 3]>,
+    /// Optional patrol walk speed override in uu/s (defaults to [`SANCTUARY_AMBIENT_PATROL_SPEED_UU_PER_SEC`]
+    /// for Sanctuary ambient loops; **UNVERIFIED**).
+    patrol_speed_uu_per_sec: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2092,6 +2734,8 @@ impl ManagedStoryActor {
             pain_sfx_cooldown_sec: 0.0,
             ranged_cooldown_sec: 0.0,
             throw_anim_timer_sec: 0.0,
+            patrol_loop_uu: Vec::new(),
+            patrol_speed_uu_per_sec: None,
         }
     }
 
@@ -2144,6 +2788,8 @@ impl ManagedStoryActor {
             pain_sfx_cooldown_sec: 0.0,
             ranged_cooldown_sec: 1.4,
             throw_anim_timer_sec: 0.0,
+            patrol_loop_uu: Vec::new(),
+            patrol_speed_uu_per_sec: None,
         }
     }
 
@@ -2161,6 +2807,21 @@ impl ManagedStoryActor {
                 self.move_waypoints_uu.push_back(wp);
             }
         }
+    }
+
+    fn set_patrol_loop(&mut self, waypoints: Vec<[f32; 3]>, speed_uu_per_sec: f64) {
+        let clean: Vec<[f32; 3]> = waypoints
+            .into_iter()
+            .filter(|wp| is_finite_vec3(*wp))
+            .collect();
+        if clean.len() < 2 || !speed_uu_per_sec.is_finite() || speed_uu_per_sec <= 0.0 {
+            self.patrol_loop_uu.clear();
+            self.patrol_speed_uu_per_sec = None;
+            return;
+        }
+        self.patrol_loop_uu = clean.clone();
+        self.patrol_speed_uu_per_sec = Some(speed_uu_per_sec);
+        self.set_move_path(clean);
     }
 
     fn hit_center_uu(&self) -> [f32; 3] {
@@ -2218,6 +2879,7 @@ pub struct EarlyCampaignController {
     cooked_ch1_anchors: CookedChapter1Anchors,
     cooked_ch2_anchors: CookedChapter2Anchors,
     cooked_ch3_anchors: CookedChapter3Anchors,
+    cooked_sanctuary_anchors: CookedSanctuaryAnchors,
     text_catalog: GameTextCatalog,
     discovered_area_names: Vec<String>,
     pistol_cabinet_open_frac: f32,
@@ -2254,7 +2916,7 @@ pub struct EarlyCampaignController {
     claptrap_vo_cursor: usize,
     prev_boss_progress: f32,
     active_boss_intro_key: Option<&'static str>,
-    kd_flavortext_sfx_emitted: bool,
+    boss_flavortext_sfx_emitted: bool,
     last_player_pos_uu: Option<[f32; 3]>,
     next_dialog_line_id: u64,
     next_discovery_seq: u64,
@@ -2345,7 +3007,7 @@ impl EarlyCampaignController {
                 );
             }
             MapMode::SanctuaryHub => {
-                init_sanctuary_hub(origin, spawn_yaw, &mut save, &mut actors);
+                init_sanctuary_hub(origin, spawn_yaw, &mut save, &mut actors, None);
             }
             MapMode::Unknown => {}
         }
@@ -2369,6 +3031,7 @@ impl EarlyCampaignController {
             cooked_ch1_anchors: CookedChapter1Anchors::default(),
             cooked_ch2_anchors: CookedChapter2Anchors::default(),
             cooked_ch3_anchors: CookedChapter3Anchors::default(),
+            cooked_sanctuary_anchors: CookedSanctuaryAnchors::default(),
             text_catalog: GameTextCatalog::default(),
             discovered_area_names: Vec::new(),
             pistol_cabinet_open_frac: initial_cabinet_open,
@@ -2401,7 +3064,7 @@ impl EarlyCampaignController {
             claptrap_vo_cursor: 0,
             prev_boss_progress: 0.0,
             active_boss_intro_key: None,
-            kd_flavortext_sfx_emitted: false,
+            boss_flavortext_sfx_emitted: false,
             last_player_pos_uu: None,
             next_dialog_line_id: 1,
             next_discovery_seq: 1,
@@ -2557,6 +3220,9 @@ impl EarlyCampaignController {
             return self;
         }
 
+        let flynt_done = self.save.is_boss_defeated(BOSS_ID_CAPTAIN_FLYNT)
+            || self.save.has_story_flag(FLAG_CAPTAIN_FLYNT_DEFEATED);
+
         if let Some(pos) = sanitized.hammerlock {
             if let Some(hl) = self.actors.iter_mut().find(|a| a.id == "sir_hammerlock") {
                 hl.feet_pos_uu = pos;
@@ -2582,9 +3248,8 @@ impl EarlyCampaignController {
                 ad.home_pos_uu = p;
             }
             // Place Claptrap beside Hammerlock in Liar's Berg (or by the ship portal once Flynt is
-            // already defeated in a continued save).
-            let flynt_done = self.save.is_boss_defeated(BOSS_ID_CAPTAIN_FLYNT)
-                || self.save.has_story_flag(FLAG_CAPTAIN_FLYNT_DEFEATED);
+            // already defeated in a continued save), unless a cooked `Pawn_ClapTrap_Ep2` anchor
+            // overrides below.
             let ct_target = if flynt_done {
                 self.portal_position_for_destination("Ice_P")
                     .map(|p| anchor_yaw(p, self.spawn_yaw_rad, [-110.0, -70.0, 0.0]))
@@ -2596,6 +3261,14 @@ impl EarlyCampaignController {
                 ct.feet_pos_uu = ct_target;
                 ct.home_pos_uu = ct_target;
             }
+        }
+
+        if let Some(pos) = sanitized.claptrap_ep2
+            && !flynt_done
+            && let Some(ct) = self.actors.iter_mut().find(|a| a.id == "claptrap")
+        {
+            ct.feet_pos_uu = pos;
+            ct.home_pos_uu = pos;
         }
 
         if let Some(pos) = sanitized.liars_berg_switch
@@ -2613,18 +3286,59 @@ impl EarlyCampaignController {
                 boom.feet_pos_uu = pos;
                 boom.home_pos_uu = pos;
             }
-            if let Some(bewm) = self.actors.iter_mut().find(|a| a.id == "bewm") {
+            if sanitized.bewm_arena.is_none()
+                && let Some(bewm) = self.actors.iter_mut().find(|a| a.id == "bewm")
+            {
                 let p = anchor_yaw(pos, self.spawn_yaw_rad, [100.0, 180.0, 0.0]);
                 bewm.feet_pos_uu = p;
                 bewm.home_pos_uu = p;
             }
-            if let Some(turret) = self
+            if sanitized.big_bertha_turret.is_none()
+                && let Some(turret) = self
+                    .interactables
+                    .items_mut()
+                    .iter_mut()
+                    .find(|it| it.id.eq_ignore_ascii_case(INTERACTABLE_BIG_BERTHA_TURRET))
+            {
+                turret.position_uu = anchor_yaw(pos, self.spawn_yaw_rad, [180.0, 350.0, 60.0]);
+            }
+        }
+
+        if let Some(pos) = sanitized.bewm_arena
+            && let Some(bewm) = self.actors.iter_mut().find(|a| a.id == "bewm")
+        {
+            bewm.feet_pos_uu = pos;
+            bewm.home_pos_uu = pos;
+        }
+
+        if let Some(pos) = sanitized.big_bertha_turret
+            && let Some(turret) = self
                 .interactables
                 .items_mut()
                 .iter_mut()
                 .find(|it| it.id.eq_ignore_ascii_case(INTERACTABLE_BIG_BERTHA_TURRET))
+        {
+            turret.position_uu = pos;
+        }
+
+        if let Some(pos) = sanitized.flynt_elevator_lever {
+            if let Some(lever) = self
+                .interactables
+                .items_mut()
+                .iter_mut()
+                .find(|it| it.id.eq_ignore_ascii_case(INTERACTABLE_FLYNT_ELEVATOR_LEVER))
             {
-                turret.position_uu = anchor_yaw(pos, self.spawn_yaw_rad, [180.0, 350.0, 60.0]);
+                lever.position_uu = pos;
+            } else {
+                self.interactables.push(
+                    StoryInteractable::power_switch(
+                        INTERACTABLE_FLYNT_ELEVATOR_LEVER,
+                        "Elevator Lever",
+                        pos,
+                        None,
+                    )
+                    .with_prompt("[E] Operate Elevator Lever"),
+                );
             }
         }
 
@@ -2725,6 +3439,33 @@ impl EarlyCampaignController {
     /// Returns the active Chapter 3 cooked landmark anchors attached to this controller.
     pub fn cooked_chapter3_anchors(&self) -> CookedChapter3Anchors {
         self.cooked_ch3_anchors
+    }
+
+    /// Overrides Sanctuary (`Sanctuary_P` / `Sanctuary_Dynamic` + `Sanctuary_Combat`) NPC poses
+    /// and ambient patrol loops with dynamically discovered [`CookedSanctuaryAnchors`], falling
+    /// back cleanly to the spawn-relative plaza cluster for any missing pose (AI-assisted
+    /// (Antigravity / Gemini 4 Neon); **UNVERIFIED** host placement).
+    pub fn with_cooked_sanctuary_anchors(mut self, anchors: CookedSanctuaryAnchors) -> Self {
+        let sanitized = anchors.sanitized();
+        self.cooked_sanctuary_anchors = sanitized;
+        if self.mode != MapMode::SanctuaryHub {
+            return self;
+        }
+        let mut rebuilt_actors = Vec::new();
+        init_sanctuary_hub(
+            self.spawn_origin_uu,
+            self.spawn_yaw_rad,
+            &mut self.save,
+            &mut rebuilt_actors,
+            Some(&self.cooked_sanctuary_anchors),
+        );
+        self.actors = rebuilt_actors;
+        self
+    }
+
+    /// Borrows the active Sanctuary cooked landmark anchors attached to this controller.
+    pub fn cooked_sanctuary_anchors(&self) -> &CookedSanctuaryAnchors {
+        &self.cooked_sanctuary_anchors
     }
 
     /// Attaches a runtime [`GameTextCatalog`] extracted from the user's installed Borderlands 2
@@ -3149,21 +3890,37 @@ impl EarlyCampaignController {
             } else {
                 prev_boss_p
             };
-            if self.active_boss_intro_key == Some(BOSS_ID_KNUCKLE_DRAGGER)
-                && !self.kd_flavortext_sfx_emitted
-                && prev_boss_p < KNUCKLE_DRAGGER_FLAVORTEXT_PROGRESS
-                && cur_boss_p >= KNUCKLE_DRAGGER_FLAVORTEXT_PROGRESS
+            if !self.boss_flavortext_sfx_emitted
+                && prev_boss_p < BOSS_INTRO_FLAVORTEXT_PROGRESS
+                && cur_boss_p >= BOSS_INTRO_FLAVORTEXT_PROGRESS
             {
-                self.kd_flavortext_sfx_emitted = true;
-                let kd_pos = self
-                    .actor_position("knuckle_dragger")
-                    .unwrap_or(self.spawn_origin_uu);
-                self.pending_world_sfx.push(StoryWorldSfxEvent {
-                    event_name: KNUCKLE_DRAGGER_FLAVORTEXT_SFX,
-                    position_uu: kd_pos,
-                    gain: 0.90,
-                    max_distance_uu: 8_000.0,
-                });
+                let flavortext = match self.active_boss_intro_key {
+                    Some(BOSS_ID_KNUCKLE_DRAGGER) => {
+                        Some((KNUCKLE_DRAGGER_FLAVORTEXT_SFX, "knuckle_dragger"))
+                    }
+                    Some(BOSS_ID_SIR_HAMMERLOCK) => {
+                        Some((WWISE_CIN_TITLECARD_HAMMERLOCK_FLAVORTEXT, "sir_hammerlock"))
+                    }
+                    Some(BOSS_ID_BOOM_BEWM) => {
+                        Some((WWISE_CIN_TITLECARD_BOOM_BOOM_FLAVORTEXT, "boom"))
+                    }
+                    Some(BOSS_ID_CAPTAIN_FLYNT) => {
+                        Some((WWISE_CIN_TITLECARD_FLYNT_FLAVORTEXT, "captain_flynt"))
+                    }
+                    _ => None,
+                };
+                if let Some((event_name, actor_id)) = flavortext {
+                    self.boss_flavortext_sfx_emitted = true;
+                    let pos = self
+                        .actor_position(actor_id)
+                        .unwrap_or(self.spawn_origin_uu);
+                    self.pending_world_sfx.push(StoryWorldSfxEvent {
+                        event_name,
+                        position_uu: pos,
+                        gain: 0.90,
+                        max_distance_uu: 8_000.0,
+                    });
+                }
             }
             if self.boss_intro.is_active() {
                 self.prev_boss_progress = cur_boss_p;
@@ -3228,6 +3985,14 @@ impl EarlyCampaignController {
                             .map(|it| it.display_name.clone())
                             .filter(|n| !n.trim().is_empty())
                             .unwrap_or_else(|| "Turret".to_string());
+                        if id.eq_ignore_ascii_case(INTERACTABLE_BIG_BERTHA_TURRET) {
+                            self.pending_world_sfx.push(StoryWorldSfxEvent {
+                                event_name: WWISE_SEQ_EP02_BOOM_BOOM_CANNON_FIRE,
+                                position_uu: origin,
+                                gain: 0.92,
+                                max_distance_uu: 5_000.0,
+                            });
+                        }
                         hostile_attacks.push(StoryHostileAttack {
                             source_id: id,
                             source_name,
@@ -3839,19 +4604,25 @@ impl EarlyCampaignController {
                     .map(|it| it.position_uu)
                 {
                     let barrier_active = !self.save.has_story_flag(FLAG_LIARS_BERG_POWER_ON);
-                    let _ = doors.bind_nearest_story_door(
+                    let _ = bind_matching_story_door(
+                        doors,
                         fuse_pos,
-                        1800.0,
+                        2_400.0,
                         DOOR_TAG_LIARS_BERG_BARRIER,
                         DoorLockState::PoweredBarrier {
                             fuse_box_id: INTERACTABLE_LIARS_BERG_FUSE_BOX.to_string(),
                             active: barrier_active,
                         },
+                        &["CorrugatedGateHoles"],
+                        &[],
+                        true,
+                        false,
                     );
                 }
                 if let Some(bb_pos) = self
                     .cooked_ch2_anchors
                     .boom_bewm_arena
+                    .or(self.cooked_ch2_anchors.bewm_arena)
                     .or_else(|| self.actor_position("boom"))
                 {
                     let bb_done = self.save.is_boss_defeated(BOSS_ID_BOOM_BEWM)
@@ -3863,7 +4634,17 @@ impl EarlyCampaignController {
                             reason: "Defeat Boom & Bewm".to_string(),
                         }
                     };
-                    let _ = doors.bind_nearest_story_door(bb_pos, 2400.0, DOOR_TAG_BOOM_BEWM_GATE, lock);
+                    let _ = bind_matching_story_door(
+                        doors,
+                        bb_pos,
+                        4_800.0,
+                        DOOR_TAG_BOOM_BEWM_GATE,
+                        lock,
+                        &["FlyntMainGateDestroyed", "CorrugatedGateMed"],
+                        &[],
+                        true,
+                        false,
+                    );
                 }
             }
             MapMode::Chapter3ThreeHornsDivide | MapMode::SanctuaryHub | MapMode::Unknown => {}
@@ -4349,6 +5130,22 @@ impl EarlyCampaignController {
             }
         }
 
+        // Chapter 2: Sir Hammerlock's one-shot graphic-novel intro title card fires on first
+        // Liar's Berg arrival/approach (`<= 1200 uu`, `UNVERIFIED` host trigger range), without
+        // interrupting an already-active boss intro card.
+        if boss_to_trigger.is_none()
+            && !self.boss_intro.is_active()
+            && self.mode == MapMode::Chapter2SouthernShelf
+            && !self.save.has_shown_boss_intro(BOSS_ID_SIR_HAMMERLOCK)
+            && let Some(hl) = self
+                .actors
+                .iter()
+                .find(|a| a.id == "sir_hammerlock" && a.visible && a.alive)
+            && dist_sq_f64(player_pos_uu, hl.feet_pos_uu).is_some_and(|d2| d2 <= aggro_r_sq)
+        {
+            boss_to_trigger = Some(BOSS_ID_SIR_HAMMERLOCK);
+        }
+
         if let Some(boss_key) = boss_to_trigger {
             self.trigger_boss_intro_once(boss_key, player_pos_uu);
         }
@@ -4386,9 +5183,9 @@ impl EarlyCampaignController {
                 }
             }
         }
+        self.boss_flavortext_sfx_emitted = false;
         match boss_key {
             BOSS_ID_KNUCKLE_DRAGGER => {
-                self.kd_flavortext_sfx_emitted = false;
                 let kd_pos = self
                     .actor_position("knuckle_dragger")
                     .unwrap_or(self.spawn_origin_uu);
@@ -4418,7 +5215,28 @@ impl EarlyCampaignController {
                     Some(VO_EP1_KNUCKLE_DRAGGER),
                 );
             }
+            BOSS_ID_SIR_HAMMERLOCK => {
+                let hl_pos = self
+                    .actor_position("sir_hammerlock")
+                    .unwrap_or(self.spawn_origin_uu);
+                self.pending_world_sfx.push(StoryWorldSfxEvent {
+                    event_name: WWISE_CIN_TITLECARD_HAMMERLOCK,
+                    position_uu: hl_pos,
+                    gain: 0.90,
+                    max_distance_uu: 8_000.0,
+                });
+            }
             BOSS_ID_BOOM_BEWM => {
+                let bb_pos = self
+                    .actor_position("boom")
+                    .or_else(|| self.actor_position("bewm"))
+                    .unwrap_or(self.spawn_origin_uu);
+                self.pending_world_sfx.push(StoryWorldSfxEvent {
+                    event_name: WWISE_CIN_TITLECARD_BOOM_BOOM,
+                    position_uu: bb_pos,
+                    gain: 0.90,
+                    max_distance_uu: 8_000.0,
+                });
                 self.queue_dialog_and_echo(
                     "Sir Hammerlock",
                     "Echo-SirHammerlock",
@@ -4427,6 +5245,21 @@ impl EarlyCampaignController {
                 );
             }
             BOSS_ID_CAPTAIN_FLYNT => {
+                let flynt_pos = self
+                    .actor_position("captain_flynt")
+                    .unwrap_or(self.spawn_origin_uu);
+                self.pending_world_sfx.push(StoryWorldSfxEvent {
+                    event_name: WWISE_CIN_TITLECARD_FLYNT,
+                    position_uu: flynt_pos,
+                    gain: 0.90,
+                    max_distance_uu: 8_000.0,
+                });
+                self.pending_world_sfx.push(StoryWorldSfxEvent {
+                    event_name: WWISE_SEQ_EP02_FIRE_DECK_ON,
+                    position_uu: flynt_pos,
+                    gain: 0.86,
+                    max_distance_uu: 6_000.0,
+                });
                 self.queue_dialog_and_echo(
                     "Captain Flynt",
                     "Echo-Flynt",
@@ -4652,8 +5485,17 @@ impl EarlyCampaignController {
                 }
 
                 let is_claptrap = actor.id == "claptrap";
+                let is_ambient_patrol = actor.patrol_loop_uu.len() >= 2;
+                if is_ambient_patrol
+                    && actor.move_waypoints_uu.is_empty()
+                    && actor.talk_timer_sec <= 0.0
+                {
+                    let loop_pts = actor.patrol_loop_uu.clone();
+                    actor.set_move_path(loop_pts);
+                }
                 let wait_sq = CLAPTRAP_WAIT_PLAYER_DIST_UU * CLAPTRAP_WAIT_PLAYER_DIST_UU;
                 let player_too_far = is_claptrap
+                    && !is_ambient_patrol
                     && !actor.move_waypoints_uu.is_empty()
                     && player_pos_valid
                     && dist_sq_f64(actor.feet_pos_uu, player_pos_uu).is_some_and(|d2| d2 > wait_sq);
@@ -4662,10 +5504,14 @@ impl EarlyCampaignController {
                 if player_too_far {
                     actor.waiting_for_player = true;
                     actor.yaw_rad = yaw_toward_f32(actor.feet_pos_uu, player_pos_uu, actor.yaw_rad);
+                } else if is_ambient_patrol && actor.talk_timer_sec > 0.0 {
+                    actor.waiting_for_player = false;
                 } else {
                     actor.waiting_for_player = false;
                     const NPC_ARRIVE_DIST_UU: f64 = 12.0;
-                    let move_speed = if is_claptrap {
+                    let move_speed = if let Some(patrol_speed) = actor.patrol_speed_uu_per_sec {
+                        patrol_speed
+                    } else if is_claptrap {
                         CLAPTRAP_MOVE_SPEED_UU_PER_SEC
                     } else {
                         210.0
@@ -5280,6 +6126,13 @@ impl EarlyCampaignController {
                     );
                     self.save.complete_mission(MISSION_CLEANING_UP_THE_BERG);
                     self.save.unlock_fast_travel("Station_LiarsBerg");
+                    let hl_pos = self.actors[actor_idx].feet_pos_uu;
+                    self.pending_world_sfx.push(StoryWorldSfxEvent {
+                        event_name: WWISE_SEQ_EP02_HAMMERLOCK_EYE_FIX,
+                        position_uu: hl_pos,
+                        gain: 0.88,
+                        max_distance_uu: 3_000.0,
+                    });
                     grant_starter_shield = true;
                     xp_reward = 250;
                     cash_reward = 120;
@@ -5380,6 +6233,24 @@ impl EarlyCampaignController {
             self.save.mark_story_flag(FLAG_LIARS_BERG_POWER_ON);
             doors.disable_barrier_by_fuse_box(INTERACTABLE_LIARS_BERG_FUSE_BOX);
             doors.unlock_by_tag(DOOR_TAG_LIARS_BERG_BARRIER);
+            if let Some(fuse_pos) = self
+                .interactables
+                .get_by_id(INTERACTABLE_LIARS_BERG_FUSE_BOX)
+                .map(|it| it.position_uu)
+            {
+                self.pending_world_sfx.push(StoryWorldSfxEvent {
+                    event_name: WWISE_SEQ_EP02_LIARSBERG_GEN_ON,
+                    position_uu: fuse_pos,
+                    gain: 0.88,
+                    max_distance_uu: 4_000.0,
+                });
+                self.pending_world_sfx.push(StoryWorldSfxEvent {
+                    event_name: WWISE_SEQ_EP02_LIARSBERG_REAR_GATE_OPEN,
+                    position_uu: fuse_pos,
+                    gain: 0.88,
+                    max_distance_uu: 4_000.0,
+                });
+            }
             if !unlocked_door_tags
                 .iter()
                 .any(|t| t.eq_ignore_ascii_case(DOOR_TAG_LIARS_BERG_BARRIER))
@@ -5469,6 +6340,12 @@ impl EarlyCampaignController {
                 }
                 doors.unlock_by_tag(DOOR_TAG_BOOM_BEWM_GATE);
                 let _ = doors.set_open_by_tag(DOOR_TAG_BOOM_BEWM_GATE, true);
+                self.pending_world_sfx.push(StoryWorldSfxEvent {
+                    event_name: WWISE_SEQ_EP02_GATEFALL,
+                    position_uu: pos,
+                    gain: 0.90,
+                    max_distance_uu: 6_000.0,
+                });
                 if !unlocked_door_tags
                     .iter()
                     .any(|t| t.eq_ignore_ascii_case(DOOR_TAG_BOOM_BEWM_GATE))
@@ -6227,6 +7104,11 @@ fn init_chapter2_southern_shelf(
         MissionSaveStatus::ReadyToTurnIn | MissionSaveStatus::Completed
     );
     let fuse_destroyed = save.has_story_flag(FLAG_LIARS_BERG_POWER_ON);
+    if save.mission_status(MISSION_CLEANING_UP_THE_BERG) == MissionSaveStatus::Completed
+        || fuse_destroyed
+    {
+        save.record_boss_intro_shown(BOSS_ID_SIR_HAMMERLOCK);
+    }
     let boom_bewm_defeated = save.is_boss_defeated(BOSS_ID_BOOM_BEWM)
         || save.has_story_flag(FLAG_BOOM_BEWM_DEFEATED);
     if boom_bewm_defeated {
@@ -6340,14 +7222,19 @@ fn init_chapter2_southern_shelf(
     }
     interactables.push(big_bertha);
 
-    // Boom & Bewm (active once fuse box is destroyed, unless already defeated).
+    // Boom & Bewm (active once fuse box is destroyed, unless already defeated; cooked
+    // `bl2_p1_enemy_max_health` multipliers from `SouthernShelf_Dynamic.upk`, live scaling UNVERIFIED).
     let bb_visible = fuse_destroyed && !boom_bewm_defeated;
     actors.push(ManagedStoryActor::hostile(
         "boom",
         StoryActorArchetype::BossBoom,
         anchor_yaw(origin, spawn_yaw_rad, [2100.0, -90.0, 0.0]),
         face_player_yaw,
-        ActorVitals { level: 4, max_health: 190.0, max_shield: 40.0 },
+        ActorVitals {
+            level: 4,
+            max_health: bl2_p1_enemy_max_health(4, BOSS_BOOM_HEALTH_MULT), // UNVERIFIED
+            max_shield: 40.0,
+        },
         Some(BOSS_ID_BOOM_BEWM),
         Some("boom_bewm_wave"),
         bb_visible,
@@ -6358,21 +7245,30 @@ fn init_chapter2_southern_shelf(
         StoryActorArchetype::BossBewm,
         anchor_yaw(origin, spawn_yaw_rad, [2200.0, 90.0, 0.0]),
         face_player_yaw,
-        ActorVitals { level: 4, max_health: 210.0, max_shield: 50.0 },
+        ActorVitals {
+            level: 4,
+            max_health: bl2_p1_enemy_max_health(4, BOSS_BEWM_HEALTH_MULT), // UNVERIFIED
+            max_shield: 50.0,
+        },
         Some(BOSS_ID_BOOM_BEWM),
         Some("boom_bewm_wave"),
         bb_visible,
         !boom_bewm_defeated,
     ));
 
-    // Captain Flynt + Bandit Psycho & Bandit Marauder escorts (active once Boom & Bewm defeated).
+    // Captain Flynt + Bandit Psycho & Bandit Marauder escorts (active once Boom & Bewm defeated;
+    // cooked `bl2_p1_enemy_max_health` multipliers, live scaling UNVERIFIED).
     let flynt_visible = boom_bewm_defeated && !flynt_defeated;
     actors.push(ManagedStoryActor::hostile(
         "captain_flynt",
         StoryActorArchetype::BossCaptainFlynt,
         anchor_yaw(origin, spawn_yaw_rad, [3050.0, 0.0, 0.0]),
         face_player_yaw,
-        ActorVitals { level: 5, max_health: 360.0, max_shield: 120.0 },
+        ActorVitals {
+            level: 5,
+            max_health: bl2_p1_enemy_max_health(5, BOSS_CAPTAIN_FLYNT_HEALTH_MULT), // UNVERIFIED
+            max_shield: 120.0,
+        },
         Some(BOSS_ID_CAPTAIN_FLYNT),
         Some("captain_flynt_wave"),
         flynt_visible,
@@ -6383,7 +7279,11 @@ fn init_chapter2_southern_shelf(
         StoryActorArchetype::BanditPsycho,
         anchor_yaw(origin, spawn_yaw_rad, [2920.0, -140.0, 0.0]),
         face_player_yaw,
-        ActorVitals { level: 4, max_health: 110.0, max_shield: 0.0 },
+        ActorVitals {
+            level: 4,
+            max_health: bl2_p1_enemy_max_health(4, BANDIT_PSYCHO_HEALTH_MULT), // UNVERIFIED
+            max_shield: 0.0,
+        },
         None,
         Some("captain_flynt_wave"),
         flynt_visible,
@@ -6394,7 +7294,11 @@ fn init_chapter2_southern_shelf(
         StoryActorArchetype::BanditMarauder,
         anchor_yaw(origin, spawn_yaw_rad, [2920.0, 140.0, 0.0]),
         face_player_yaw,
-        ActorVitals { level: 4, max_health: 125.0, max_shield: 30.0 },
+        ActorVitals {
+            level: 4,
+            max_health: bl2_p1_enemy_max_health(4, BANDIT_MARAUDER_HEALTH_MULT), // UNVERIFIED
+            max_shield: 30.0,
+        },
         None,
         Some("captain_flynt_wave"),
         flynt_visible,
@@ -6508,41 +7412,85 @@ fn init_sanctuary_hub(
     spawn_yaw_rad: f32,
     save: &mut CampaignSaveState,
     actors: &mut Vec<ManagedStoryActor>,
+    cooked_anchors: Option<&CookedSanctuaryAnchors>,
 ) {
     let face_player_yaw = spawn_yaw_rad + std::f32::consts::PI;
     save.new_game_intro_completed = true;
     save.unlock_fast_travel("Station_Sanctuary");
 
-    // Visible friendly Sanctuary hub NPCs spaced cleanly across the plaza beyond immediate
-    // frame-1 interaction range (`UNVERIFIED` host stand-in).
+    let pose_or = |cooked: Option<CookedAnchorPose>, fallback_offset: [f32; 3]| -> ([f32; 3], f32) {
+        if let Some(p) = cooked.and_then(CookedAnchorPose::sanitized) {
+            (p.location_uu, p.yaw_rad)
+        } else {
+            (anchor_yaw(origin, spawn_yaw_rad, fallback_offset), face_player_yaw)
+        }
+    };
+
+    let (marcus_pos, marcus_yaw) = pose_or(
+        cooked_anchors.and_then(|a| a.marcus),
+        [360.0, 160.0, 0.0],
+    );
+    let (scooter_pos, scooter_yaw) = pose_or(
+        cooked_anchors.and_then(|a| a.scooter),
+        [380.0, -140.0, 0.0],
+    );
+    let (hammerlock_pos, hammerlock_yaw) = pose_or(
+        cooked_anchors.and_then(|a| a.hammerlock),
+        [480.0, -80.0, 0.0],
+    );
+    let (claptrap_pos, claptrap_yaw) = pose_or(
+        cooked_anchors.and_then(|a| a.claptrap),
+        [440.0, 15.0, 0.0],
+    );
+
+    // Friendly Sanctuary hub NPCs: uses exact cooked `Sanctuary_Dynamic` poses when supplied,
+    // falling back cleanly to the synthetic plaza cluster when no cooked anchors are provided
+    // (`UNVERIFIED` host stand-in).
     actors.push(ManagedStoryActor::friendly(
         "marcus",
         StoryActorArchetype::Marcus,
-        anchor_yaw(origin, spawn_yaw_rad, [360.0, 160.0, 0.0]),
-        face_player_yaw,
+        marcus_pos,
+        marcus_yaw,
         8u32,
     ));
     actors.push(ManagedStoryActor::friendly(
         "scooter",
         StoryActorArchetype::Scooter,
-        anchor_yaw(origin, spawn_yaw_rad, [380.0, -140.0, 0.0]),
-        face_player_yaw,
+        scooter_pos,
+        scooter_yaw,
         8u32,
     ));
     actors.push(ManagedStoryActor::friendly(
         "sir_hammerlock",
         StoryActorArchetype::SirHammerlock,
-        anchor_yaw(origin, spawn_yaw_rad, [480.0, -80.0, 0.0]),
-        face_player_yaw,
+        hammerlock_pos,
+        hammerlock_yaw,
         8u32,
     ));
-    actors.push(ManagedStoryActor::friendly(
+    let mut claptrap = ManagedStoryActor::friendly(
         "claptrap",
         StoryActorArchetype::Claptrap,
-        anchor_yaw(origin, spawn_yaw_rad, [440.0, 15.0, 0.0]),
-        face_player_yaw,
+        claptrap_pos,
+        claptrap_yaw,
         8u32,
-    ));
+    );
+    if let Some(loops) = cooked_anchors.map(|a| &a.patrol_loops)
+        && !loops.is_empty()
+    {
+        // Select the patrol loop whose starting waypoint is nearest to Claptrap (deterministic).
+        let best_loop = loops
+            .iter()
+            .filter(|l| l.len() >= 2)
+            .min_by(|a, b| {
+                let da = dist_sq_f64(claptrap_pos, a[0]).unwrap_or(f64::INFINITY);
+                let db = dist_sq_f64(claptrap_pos, b[0]).unwrap_or(f64::INFINITY);
+                da.total_cmp(&db)
+            });
+        if let Some(patrol) = best_loop {
+            claptrap.set_patrol_loop(patrol.clone(), SANCTUARY_AMBIENT_PATROL_SPEED_UU_PER_SEC);
+        }
+    }
+    actors.push(claptrap);
 }
 
 fn build_spawn_anchored_portals(
@@ -7694,9 +8642,9 @@ mod tests {
             .find(|a| a.id == "bewm")
             .expect("bewm")
             .feet_pos_uu;
-        let _ = ch2.apply_weapon_damage_at(boom_pos, 30.0, 500.0, &mut ch2_doors);
+        let _ = ch2.apply_weapon_damage_at(boom_pos, 30.0, 1200.0, &mut ch2_doors);
         assert!(!ch2.save_state().is_boss_defeated(BOSS_ID_BOOM_BEWM));
-        let bb_kill = ch2.apply_weapon_damage_at(bewm_pos, 30.0, 500.0, &mut ch2_doors);
+        let bb_kill = ch2.apply_weapon_damage_at(bewm_pos, 30.0, 1200.0, &mut ch2_doors);
         assert!(bb_kill.defeated_boss_ids.iter().any(|b| b == BOSS_ID_BOOM_BEWM));
         assert!(
             !ch2_doors
@@ -7706,8 +8654,8 @@ mod tests {
             "boom_bewm_gate must unlock once both Boom and Bewm are defeated"
         );
 
-        // Clear boss intro timer, then approach Captain Flynt -> captain_flynt intro + kill.
-        let _ = ch2.step(3.0, bewm_pos, 0.0, &mut ch2_doors);
+        // Clear boss intro timer (4.65 s), then approach Captain Flynt -> captain_flynt intro + kill.
+        let _ = ch2.step(5.0, bewm_pos, 0.0, &mut ch2_doors);
         let flynt_preview = ch2.step(0.05, bewm_pos, 0.0, &mut ch2_doors);
         let flynt_pos = flynt_preview
             .actors
@@ -7724,7 +8672,7 @@ mod tests {
                 .map(|c| c.boss_id.as_str()),
             Some(BOSS_ID_CAPTAIN_FLYNT)
         );
-        let flynt_kill = ch2.apply_weapon_damage_at(flynt_pos, 90.0, 1000.0, &mut ch2_doors);
+        let flynt_kill = ch2.apply_weapon_damage_at(flynt_pos, 90.0, 2500.0, &mut ch2_doors);
         assert!(flynt_kill.defeated_boss_ids.iter().any(|b| b == BOSS_ID_CAPTAIN_FLYNT));
         assert_eq!(
             ch2.save_state().mission_status(MISSION_BEST_MINION_EVER),
@@ -8042,7 +8990,7 @@ mod tests {
             f_hold.freeze_frame_alpha >= 0.99,
             "freeze_frame_alpha should peak during mid-card hold"
         );
-        let f_done = ch2.step(3.0, [flynt_pos[0] - 400.0, 0.0, 0.0], 0.0, &mut doors);
+        let f_done = ch2.step(4.0, [flynt_pos[0] - 400.0, 0.0, 0.0], 0.0, &mut doors);
         assert!(f_done.boss_intro_card.is_none());
         assert_eq!(f_done.freeze_frame_alpha, 0.0);
     }
@@ -8197,7 +9145,7 @@ mod tests {
         let first_frame = ch2.step(5.0, [0.0, 0.0, 0.0], 0.0, &mut doors);
         assert!(first_frame.world_discovery.is_some());
 
-        let dmg_bb = ch2.apply_weapon_damage_at([2150.0, 0.0, 0.0], 400.0, 900.0, &mut doors);
+        let dmg_bb = ch2.apply_weapon_damage_at([2150.0, 0.0, 0.0], 400.0, 1200.0, &mut doors);
         assert_eq!(dmg_bb.defeated_boss_ids, vec![BOSS_ID_BOOM_BEWM.to_string()]);
         assert_eq!(dmg_bb.unlocked_door_tags, vec![DOOR_TAG_BOOM_BEWM_GATE.to_string()]);
         let after_bb = ch2.step(0.05, [2150.0, 0.0, 0.0], 0.0, &mut doors);
@@ -8864,6 +9812,7 @@ mod tests {
             boom_bewm_arena: Some(syn_bb),
             captain_flynt_arena: Some(syn_flynt),
             liars_berg_switch: Some(syn_sw),
+            ..Default::default()
         };
         assert!(anchors.has_any());
 
@@ -8932,6 +9881,7 @@ mod tests {
             boom_bewm_arena: None,
             captain_flynt_arena: Some([f32::INFINITY, 1.0, 2.0]),
             liars_berg_switch: Some(syn_sw),
+            ..Default::default()
         });
         assert_eq!(
             partial
@@ -9320,16 +10270,16 @@ mod tests {
             intro_f.hostile_attacks.is_empty(),
             "Big Bertha and bosses must NOT fire on the exact boss intro trigger tick"
         );
-        let hold_f = ch2.step(0.3, approach, 0.0, &mut doors);
+        let hold_f = ch2.step(0.5, approach, 0.0, &mut doors);
         assert!(hold_f.freeze_frame_alpha > 0.5);
         assert!(
             hold_f.hostile_attacks.is_empty(),
             "hostiles and Big Bertha must stay frozen during boss intro card"
         );
 
-        // Expire the boss intro freeze card, then step combat ticks: Boom/Bewm close distance
-        // and fire ranged attacks while Big Bertha fires ExplosiveCannon volleys.
-        let _ = ch2.step(3.0, approach, 0.0, &mut doors);
+        // Expire the boss intro freeze card (4.65 s), then step combat ticks: Boom/Bewm close
+        // distance and fire ranged attacks while Big Bertha fires ExplosiveCannon volleys.
+        let _ = ch2.step(5.0, approach, 0.0, &mut doors);
         let mut saw_ranged = false;
         let mut saw_cannon = false;
         for _ in 0..8 {
@@ -9359,8 +10309,8 @@ mod tests {
         // Defeat Boom & Bewm -> Big Bertha is silenced and Captain Flynt activates and fires
         // signature IncendiaryFlame attacks + awards boss XP and loot drop positions.
         let bewm_pos = ch2.actors.iter().find(|a| a.id == "bewm").unwrap().feet_pos_uu;
-        let boom_kill = ch2.apply_weapon_damage_at(boom_after, 90.0, 900.0, &mut doors);
-        let bb_kill = ch2.apply_weapon_damage_at(bewm_pos, 90.0, 900.0, &mut doors);
+        let boom_kill = ch2.apply_weapon_damage_at(boom_after, 90.0, 1200.0, &mut doors);
+        let bb_kill = ch2.apply_weapon_damage_at(bewm_pos, 90.0, 1200.0, &mut doors);
         assert!(boom_kill.xp_reward + bb_kill.xp_reward > 0);
         assert!(!boom_kill.loot_drop_positions.is_empty() || !bb_kill.loot_drop_positions.is_empty());
         assert_eq!(
@@ -9379,7 +10329,7 @@ mod tests {
             .feet_pos_uu;
         let flynt_approach = [flynt_pos[0] - 600.0, flynt_pos[1], flynt_pos[2]];
         let _ = ch2.step(0.05, flynt_approach, 0.0, &mut doors); // triggers Flynt intro card
-        let _ = ch2.step(3.0, flynt_approach, 0.0, &mut doors); // clears Flynt intro card
+        let _ = ch2.step(5.0, flynt_approach, 0.0, &mut doors); // clears Flynt intro card (4.65 s)
         let mut saw_flame = false;
         for _ in 0..6 {
             let f = ch2.step(0.5, flynt_approach, 0.0, &mut doors);
@@ -9452,6 +10402,7 @@ mod tests {
             boom_bewm_arena: Some(syn_bb),
             captain_flynt_arena: Some(syn_flynt),
             liars_berg_switch: Some(syn_fuse),
+            ..Default::default()
         });
 
         // Liar's Berg Bullymongs must be anchored near Hammerlock (not back at spawn origin).
@@ -9524,8 +10475,8 @@ mod tests {
         // Defeat Boom & Bewm -> auto-bound boom_bewm_gate unlocks & opens!
         let boom_p = ch2.actors.iter().find(|a| a.id == "boom").unwrap().feet_pos_uu;
         let bewm_p = ch2.actors.iter().find(|a| a.id == "bewm").unwrap().feet_pos_uu;
-        let _ = ch2.apply_weapon_damage_at(boom_p, 80.0, 900.0, &mut doors);
-        let _ = ch2.apply_weapon_damage_at(bewm_p, 80.0, 900.0, &mut doors);
+        let _ = ch2.apply_weapon_damage_at(boom_p, 80.0, 1200.0, &mut doors);
+        let _ = ch2.apply_weapon_damage_at(bewm_p, 80.0, 1200.0, &mut doors);
         assert!(
             !doors
                 .door_by_tag(DOOR_TAG_BOOM_BEWM_GATE)
@@ -9537,7 +10488,7 @@ mod tests {
         // waypoint AND 3D portal beacon point to forward `Ice_P` ship portal (NOT `Glacial_P`).
         let (wp_flynt, _) = ch2.active_objective_waypoint().expect("Captain Flynt waypoint");
         assert_eq!(wp_flynt, syn_flynt);
-        let flynt_kill = ch2.apply_weapon_damage_at(syn_flynt, 90.0, 1200.0, &mut doors);
+        let flynt_kill = ch2.apply_weapon_damage_at(syn_flynt, 90.0, 2500.0, &mut doors);
         assert_eq!(flynt_kill.loot_drop_positions.len(), 2);
         let (wp_ship, wp_label) = ch2.active_objective_waypoint().expect("ship exit waypoint");
         assert_eq!(wp_ship, syn_ship);
@@ -11461,6 +12412,495 @@ mod tests {
         assert!(
             monglet_melee_seen.is_some_and(|d| (d - l1_monglet_dmg).abs() < 1e-3),
             "L1 Monglet melee damage must match cooked 4.50, got {monglet_melee_seen:?}"
+        );
+    }
+
+    #[test]
+    fn southern_shelf_titlecards_flavortext_wwise_radii_and_enemy_hp_parity() {
+        // 1. Cooked cylinder radii for Chapter 2 bosses, bandits, and Claptrap.
+        assert_eq!(actor_cylinder_radius_uu(StoryActorArchetype::BossBoom), 32.0);
+        assert_eq!(actor_cylinder_radius_uu(StoryActorArchetype::BossBewm), 48.0);
+        assert_eq!(actor_cylinder_radius_uu(StoryActorArchetype::BossCaptainFlynt), 64.0);
+        assert_eq!(actor_cylinder_radius_uu(StoryActorArchetype::BanditMarauder), 30.0);
+        assert_eq!(actor_cylinder_radius_uu(StoryActorArchetype::BanditPsycho), 37.53);
+        assert_eq!(actor_cylinder_radius_uu(StoryActorArchetype::Claptrap), 40.0);
+
+        // 2. Chapter 2 enemy HP uses `bl2_p1_enemy_max_health(level, mult)` instead of stand-ins.
+        let mut save = CampaignSaveState::default();
+        save.start_mission(MISSION_CLEANING_UP_THE_BERG, true);
+        let mut doors = DoorsState::empty();
+        let mut ch2 = EarlyCampaignController::for_map(
+            "SouthernShelf_P",
+            [0.0, 0.0, 0.0],
+            save,
+            LevelTravelPortalSet::empty(),
+        );
+
+        let check_hp = |id: &str, expected: f32| {
+            let a = ch2.actors.iter().find(|a| a.id == id).unwrap();
+            assert!(
+                (a.max_health - expected).abs() < 1e-3,
+                "{id} max_health expected {expected}, got {}",
+                a.max_health
+            );
+        };
+        check_hp("boom", bl2_p1_enemy_max_health(4, BOSS_BOOM_HEALTH_MULT));
+        check_hp("bewm", bl2_p1_enemy_max_health(4, BOSS_BEWM_HEALTH_MULT));
+        check_hp("captain_flynt", bl2_p1_enemy_max_health(5, BOSS_CAPTAIN_FLYNT_HEALTH_MULT));
+        check_hp("flynt_psycho_1", bl2_p1_enemy_max_health(4, BANDIT_PSYCHO_HEALTH_MULT));
+        check_hp("flynt_marauder_1", bl2_p1_enemy_max_health(4, BANDIT_MARAUDER_HEALTH_MULT));
+
+        // 3. Sir Hammerlock one-shot title card triggers on first Liar's Berg approach (<= 1200 uu)
+        //    and emits `Ak_Play_Cin_Titlecard_Hammerlock` on trigger + `*_FLAVORTEXT` at 0.301.
+        let hl_pos = ch2.actor_position("sir_hammerlock").unwrap();
+        let far_pos = [hl_pos[0] - 2_000.0, hl_pos[1], hl_pos[2]];
+        let f_far = ch2.step(0.05, far_pos, 0.0, &mut doors);
+        assert!(f_far.boss_intro_card.is_none());
+
+        let near_hl = [hl_pos[0] - 600.0, hl_pos[1], hl_pos[2]];
+        let f_hl = ch2.step(0.05, near_hl, 0.0, &mut doors);
+        assert_eq!(
+            f_hl.boss_intro_card.as_ref().map(|c| c.boss_id.as_str()),
+            Some(BOSS_ID_SIR_HAMMERLOCK)
+        );
+        assert!(
+            f_hl.world_sfx_events
+                .iter()
+                .any(|e| e.event_name == WWISE_CIN_TITLECARD_HAMMERLOCK),
+            "Hammerlock titlecard trigger must emit {WWISE_CIN_TITLECARD_HAMMERLOCK}"
+        );
+        // Step past `BOSS_INTRO_FLAVOR_START` (0.301 * 4.65 s ~= 1.40 s) -> emits FLAVORTEXT once.
+        let f_hl_pre = ch2.step(1.0, near_hl, 0.0, &mut doors);
+        assert!(
+            !f_hl_pre
+                .world_sfx_events
+                .iter()
+                .any(|e| e.event_name == WWISE_CIN_TITLECARD_HAMMERLOCK_FLAVORTEXT)
+        );
+        let f_hl_flavor = ch2.step(0.55, near_hl, 0.0, &mut doors);
+        assert!(
+            f_hl_flavor
+                .world_sfx_events
+                .iter()
+                .any(|e| e.event_name == WWISE_CIN_TITLECARD_HAMMERLOCK_FLAVORTEXT),
+            "Hammerlock titlecard must emit {WWISE_CIN_TITLECARD_HAMMERLOCK_FLAVORTEXT} at 0.301"
+        );
+        // Expire card and verify it does NOT re-trigger.
+        let _ = ch2.step(4.0, near_hl, 0.0, &mut doors);
+        let f_hl_again = ch2.step(0.1, near_hl, 0.0, &mut doors);
+        assert!(f_hl_again.boss_intro_card.is_none());
+
+        // 4. Boom & Bewm + Captain Flynt title cards emit their titlecard + FLAVORTEXT + Ep02 cues.
+        let fuse_pos = ch2
+            .interactables()
+            .get_by_id(INTERACTABLE_LIARS_BERG_FUSE_BOX)
+            .unwrap()
+            .position_uu;
+        let _ = ch2.apply_weapon_damage_at(fuse_pos, 40.0, 200.0, &mut doors);
+        let f_gen = ch2.step(0.05, far_pos, 0.0, &mut doors);
+        assert!(
+            f_gen
+                .world_sfx_events
+                .iter()
+                .any(|e| e.event_name == WWISE_SEQ_EP02_LIARSBERG_GEN_ON)
+        );
+        assert!(
+            f_gen
+                .world_sfx_events
+                .iter()
+                .any(|e| e.event_name == WWISE_SEQ_EP02_LIARSBERG_REAR_GATE_OPEN)
+        );
+
+        let boom_pos = ch2.actor_position("boom").unwrap();
+        let near_bb = [boom_pos[0] - 500.0, boom_pos[1], boom_pos[2]];
+        let f_bb = ch2.step(0.05, near_bb, 0.0, &mut doors);
+        assert_eq!(
+            f_bb.boss_intro_card.as_ref().map(|c| c.boss_id.as_str()),
+            Some(BOSS_ID_BOOM_BEWM)
+        );
+        assert!(
+            f_bb.world_sfx_events
+                .iter()
+                .any(|e| e.event_name == WWISE_CIN_TITLECARD_BOOM_BOOM)
+        );
+        let f_bb_flavor = ch2.step(1.5, near_bb, 0.0, &mut doors);
+        assert!(
+            f_bb_flavor
+                .world_sfx_events
+                .iter()
+                .any(|e| e.event_name == WWISE_CIN_TITLECARD_BOOM_BOOM_FLAVORTEXT)
+        );
+
+        // Defeat Boom & Bewm -> Gatefall cue + Captain Flynt titlecard + FireDeck_On + FLAVORTEXT.
+        let bewm_pos = ch2.actor_position("bewm").unwrap();
+        let _ = ch2.apply_weapon_damage_at(boom_pos, 60.0, 1200.0, &mut doors);
+        let _ = ch2.apply_weapon_damage_at(bewm_pos, 60.0, 1200.0, &mut doors);
+        let f_gatefall = ch2.step(4.0, far_pos, 0.0, &mut doors);
+        assert!(
+            f_gatefall
+                .world_sfx_events
+                .iter()
+                .any(|e| e.event_name == WWISE_SEQ_EP02_GATEFALL)
+        );
+
+        let flynt_pos = ch2.actor_position("captain_flynt").unwrap();
+        let near_flynt = [flynt_pos[0] - 500.0, flynt_pos[1], flynt_pos[2]];
+        let f_flynt = ch2.step(0.05, near_flynt, 0.0, &mut doors);
+        assert_eq!(
+            f_flynt.boss_intro_card.as_ref().map(|c| c.boss_id.as_str()),
+            Some(BOSS_ID_CAPTAIN_FLYNT)
+        );
+        assert!(
+            f_flynt
+                .world_sfx_events
+                .iter()
+                .any(|e| e.event_name == WWISE_CIN_TITLECARD_FLYNT)
+        );
+        assert!(
+            f_flynt
+                .world_sfx_events
+                .iter()
+                .any(|e| e.event_name == WWISE_SEQ_EP02_FIRE_DECK_ON)
+        );
+        let f_flynt_flavor = ch2.step(1.5, near_flynt, 0.0, &mut doors);
+        assert!(
+            f_flynt_flavor
+                .world_sfx_events
+                .iter()
+                .any(|e| e.event_name == WWISE_CIN_TITLECARD_FLYNT_FLAVORTEXT)
+        );
+    }
+
+    #[test]
+    fn cooked_chapter2_extended_anchors_and_4800_uu_gate_binding() {
+        use ow_package::testkit::{Export, PackageBuilder};
+
+        let mut b = PackageBuilder::new_empty();
+        let core_pkg = b.add_import("Core", "Package", 0, "WillowGame");
+        let cls_io = b.add_import("Core", "Class", core_pkg, "WillowInteractiveObject");
+        let cls_ai = b.add_import("Core", "Class", core_pkg, "WillowAIPawn");
+        let cls_den = b.add_import("Core", "Class", core_pkg, "PopulationOpportunityDen");
+        let cls_pt = b.add_import("Core", "Class", core_pkg, "PopulationOpportunityPoint");
+        let def_pkg = b.add_import("Core", "Package", 0, "SynCh2Ext");
+        let arch_hl = b.add_import("WillowGame", "WillowAIPawn", def_pkg, "Pawn_Hammerlock");
+        let arch_ct = b.add_import("WillowGame", "WillowAIPawn", def_pkg, "Pawn_ClapTrap_Ep2");
+        let def_boom = b.add_import("WillowGame", "PopulationDefinition", def_pkg, "PopDef_Boom");
+        let def_bewm =
+            b.add_import("WillowGame", "PopulationDefinition", def_pkg, "PopDef_BoomBoom");
+        let def_turret =
+            b.add_import("WillowGame", "PopulationDefinition", def_pkg, "PopDef_CannonTurret");
+        let def_flynt = b.add_import("WillowGame", "PopulationDefinition", def_pkg, "PopDef_Flynt");
+        let def_fuse =
+            b.add_import("WillowGame", "InteractiveObjectDefinition", def_pkg, "MO_Ep2_FuseBox");
+        let def_lever = b.add_import(
+            "WillowGame",
+            "InteractiveObjectDefinition",
+            def_pkg,
+            "GenericFloorLever",
+        );
+
+        let vec_bytes = |v: [f32; 3]| -> Vec<u8> { v.iter().flat_map(|c| c.to_le_bytes()).collect() };
+
+        // Synthetic placed actors covering all 8 Chapter 2 anchor slots.
+        let syn_hl = [100.0, 200.0, 10.0];
+        let syn_ct = [160.0, 240.0, 12.0];
+        let syn_boom = [1200.0, -300.0, 40.0];
+        let syn_bewm = [1450.0, -180.0, 50.0];
+        let syn_turret = [1520.0, -120.0, 85.0];
+        let syn_flynt = [3100.0, 400.0, 160.0];
+        let syn_fuse = [620.0, 150.0, 30.0];
+        let syn_lever = [2850.0, 340.0, 95.0];
+
+        let mut add_pawn = |name: &str, arch: i32, loc: [f32; 3]| {
+            let mut pl = vec![0u8; PropertyPrefix::PlacedActor.bytes()];
+            pl.extend(b.struct_tag("Location", "Vector", &vec_bytes(loc)));
+            pl.extend(b.none());
+            let mut exp = Export::new(cls_ai, name, pl);
+            exp.archetype = arch;
+            b.add_export_with(exp);
+        };
+        add_pawn("WillowAIPawn_HL", arch_hl, syn_hl);
+        add_pawn("WillowAIPawn_CT", arch_ct, syn_ct);
+
+        let mut add_pop = |cls: i32, name: &str, def: i32, loc: [f32; 3]| {
+            let mut pl = vec![0u8; PropertyPrefix::PlacedActor.bytes()];
+            pl.extend(b.struct_tag("Location", "Vector", &vec_bytes(loc)));
+            pl.extend(b.object_tag("PopulationDef", def));
+            pl.extend(b.none());
+            b.add_export_with(Export::new(cls, name, pl));
+        };
+        add_pop(cls_den, "Den_Boom", def_boom, syn_boom);
+        add_pop(cls_den, "Den_Bewm", def_bewm, syn_bewm);
+        add_pop(cls_pt, "Point_Turret", def_turret, syn_turret);
+        add_pop(cls_den, "Den_Flynt", def_flynt, syn_flynt);
+
+        let mut add_io = |name: &str, def: i32, loc: [f32; 3]| {
+            let mut pl = vec![0u8; PropertyPrefix::PlacedActor.bytes()];
+            pl.extend(b.struct_tag("Location", "Vector", &vec_bytes(loc)));
+            pl.extend(b.object_tag("InteractiveObjectDefinition", def));
+            pl.extend(b.none());
+            b.add_export_with(Export::new(cls_io, name, pl));
+        };
+        add_io("IO_Fuse", def_fuse, syn_fuse);
+        add_io("IO_Lever", def_lever, syn_lever);
+
+        let raw_bytes = b.build();
+        let pkg = Package::from_bytes(
+            std::path::PathBuf::from("SynCh2Ext.upk"),
+            "SynCh2Ext".to_string(),
+            &raw_bytes,
+        )
+        .unwrap();
+        let discovered = discover_cooked_chapter2_anchors_in_packages(&[&pkg]);
+        assert_eq!(discovered.hammerlock, Some(syn_hl));
+        assert_eq!(discovered.claptrap_ep2, Some(syn_ct));
+        assert_eq!(discovered.boom_bewm_arena, Some(syn_boom));
+        assert_eq!(discovered.bewm_arena, Some(syn_bewm));
+        assert_eq!(discovered.big_bertha_turret, Some(syn_turret));
+        assert_eq!(discovered.captain_flynt_arena, Some(syn_flynt));
+        assert_eq!(discovered.liars_berg_switch, Some(syn_fuse));
+        assert_eq!(discovered.flynt_elevator_lever, Some(syn_lever));
+
+        // Verify `with_cooked_chapter2_anchors` applies all 4 new anchors cleanly.
+        let mut ch2 = EarlyCampaignController::for_map(
+            "SouthernShelf_P",
+            [0.0, 0.0, 0.0],
+            CampaignSaveState::default(),
+            LevelTravelPortalSet::empty(),
+        )
+        .with_cooked_chapter2_anchors(discovered);
+        assert_eq!(ch2.actor_position("claptrap"), Some(syn_ct));
+        assert_eq!(
+            ch2.actors.iter().find(|a| a.id == "boom").unwrap().feet_pos_uu,
+            syn_boom
+        );
+        assert_eq!(
+            ch2.actors.iter().find(|a| a.id == "bewm").unwrap().feet_pos_uu,
+            syn_bewm
+        );
+        assert_eq!(
+            ch2.interactables()
+                .get_by_id(INTERACTABLE_BIG_BERTHA_TURRET)
+                .unwrap()
+                .position_uu,
+            syn_turret
+        );
+        assert_eq!(
+            ch2.interactables()
+                .get_by_id(INTERACTABLE_FLYNT_ELEVATOR_LEVER)
+                .unwrap()
+                .position_uu,
+            syn_lever
+        );
+
+        // Verify 4,800 uu Boom-Bewm gate bind prefers `FlyntMainGateDestroyed` / `CorrugatedGateMed`
+        // over a closer generic door, and Liar's Berg gate prefers `CorrugatedGateHoles`.
+        let make_door = |idx: i32, mesh: &str, center: [f32; 3]| Door {
+            key: ExportKey { level: 0, export: idx },
+            path: format!("SynSS.PersistentLevel.{mesh}_{idx}"),
+            mesh: mesh.to_string(),
+            display_name: mesh.to_string(),
+            rest_affine: Affine::IDENTITY,
+            local_min: [-40.0, -40.0, 0.0],
+            local_max: [40.0, 40.0, 160.0],
+            motion: DoorMotion::Slide {
+                delta_local: [0.0, 0.0, 160.0],
+            },
+            travel_seconds: 0.5,
+            phase: DoorPhase::Closed,
+            progress: 0.0,
+            collision_source: None,
+            collision_enabled: true,
+            world_min: [center[0] - 40.0, center[1] - 40.0, center[2]],
+            world_max: [center[0] + 40.0, center[1] + 40.0, center[2] + 160.0],
+            rest_world_min: [center[0] - 40.0, center[1] - 40.0, center[2]],
+            rest_world_max: [center[0] + 40.0, center[1] + 40.0, center[2] + 160.0],
+            lock_state: DoorLockState::Unlocked,
+            story_tag: None,
+            attachments: Vec::new(),
+        };
+        let d_generic_near_fuse = make_door(1, "GenericWallDoor", [syn_fuse[0] + 100.0, syn_fuse[1], syn_fuse[2]]);
+        let d_liars_gate = make_door(2, "CorrugatedGateHoles", [syn_fuse[0] + 600.0, syn_fuse[1], syn_fuse[2]]);
+        let d_generic_near_bb = make_door(3, "GenericSideDoor", [syn_boom[0] + 300.0, syn_boom[1], syn_boom[2]]);
+        // Placed 3,600 uu from Boom (> old 2,400 uu cap, <= new 4,800 uu cap!).
+        let d_bb_gate = make_door(4, "FlyntMainGateDestroyed", [syn_boom[0] + 3_600.0, syn_boom[1], syn_boom[2]]);
+        let mut doors = DoorsState::from_doors(vec![
+            d_generic_near_fuse,
+            d_liars_gate,
+            d_generic_near_bb,
+            d_bb_gate,
+        ]);
+
+        let _ = ch2.step(0.05, [0.0, 0.0, 0.0], 0.0, &mut doors);
+        assert_eq!(
+            doors
+                .door_by_tag(DOOR_TAG_LIARS_BERG_BARRIER)
+                .map(|d| d.mesh.as_str()),
+            Some("CorrugatedGateHoles"),
+            "Liar's Berg gate must prefer CorrugatedGateHoles"
+        );
+        assert_eq!(
+            doors
+                .door_by_tag(DOOR_TAG_BOOM_BEWM_GATE)
+                .map(|d| d.mesh.as_str()),
+            Some("FlyntMainGateDestroyed"),
+            "Boom & Bewm gate must bind FlyntMainGateDestroyed within 4,800 uu"
+        );
+    }
+
+    #[test]
+    fn cooked_sanctuary_anchors_discover_npcs_waypoint9_and_patrol_loops() {
+        use ow_package::testkit::{Export, PackageBuilder};
+
+        let mut b = PackageBuilder::new_empty();
+        let core_pkg = b.add_import("Core", "Package", 0, "WillowGame");
+        let cls_ai = b.add_import("Core", "Class", core_pkg, "WillowAIPawn");
+        let cls_den = b.add_import("Core", "Class", core_pkg, "PopulationOpportunityDen");
+        let cls_pt = b.add_import("Core", "Class", core_pkg, "WillowPopulationOpportunityPoint");
+        let cls_wp = b.add_import("Core", "Class", core_pkg, "WillowWaypoint");
+        let cls_mn = b.add_import("Core", "Class", core_pkg, "WillowAIMoveNode");
+        let def_pkg = b.add_import("Core", "Package", 0, "SynSanct");
+
+        let arch_marcus = b.add_import("WillowGame", "WillowAIPawn", def_pkg, "Pawn_Marcus");
+        let arch_hl = b.add_import("WillowGame", "WillowAIPawn", def_pkg, "Pawn_Hammerlock");
+        let arch_ct = b.add_import("WillowGame", "WillowAIPawn", def_pkg, "Pawn_ClapTrap");
+        let arch_roland = b.add_import("WillowGame", "WillowAIPawn", def_pkg, "Pawn_RolandNPC");
+        let arch_lilith = b.add_import("WillowGame", "WillowAIPawn", def_pkg, "Pawn_LilithNPC");
+        let arch_tannis = b.add_import("WillowGame", "WillowAIPawn", def_pkg, "Pawn_TannisNPC");
+        let arch_zed = b.add_import("WillowGame", "WillowAIPawn", def_pkg, "Pawn_Zed");
+        let pop_scooter = b.add_import("WillowGame", "PopulationDefinition", def_pkg, "Pop_Scooter");
+        let pop_moxxi = b.add_import("WillowGame", "PopulationDefinition", def_pkg, "Pop_Moxxi");
+        let pop_earl = b.add_import(
+            "WillowGame",
+            "PopulationDefinition",
+            def_pkg,
+            "CrazyEarl_BlackMarket",
+        );
+
+        let vec_bytes = |v: [f32; 3]| -> Vec<u8> { v.iter().flat_map(|c| c.to_le_bytes()).collect() };
+        let rot_bytes = |yaw_units: i32| -> Vec<u8> {
+            [0i32, yaw_units, 0i32]
+                .iter()
+                .flat_map(|c| c.to_le_bytes())
+                .collect()
+        };
+
+        // Synthetic positions only (never real map coordinates).
+        let p_marcus = [110.0, 220.0, 10.0];
+        let p_hl = [210.0, 320.0, 10.0];
+        let p_ct = [310.0, 420.0, 10.0];
+        let p_roland = [410.0, 520.0, 20.0];
+        let p_lilith = [510.0, 620.0, 20.0];
+        let p_tannis = [610.0, 720.0, 20.0];
+        let p_zed = [710.0, 820.0, 15.0];
+        let p_scooter = [810.0, 920.0, 15.0];
+        let p_moxxi = [910.0, 1020.0, 15.0];
+        let p_earl = [1010.0, 1120.0, 15.0];
+        let p_range = [115.0, 195.0, 10.0];
+
+        let mut add_pawn = |name: &str, arch: i32, loc: [f32; 3], yaw_u: i32| {
+            let mut pl = vec![0u8; PropertyPrefix::PlacedActor.bytes()];
+            pl.extend(b.struct_tag("Location", "Vector", &vec_bytes(loc)));
+            pl.extend(b.struct_tag("Rotation", "Rotator", &rot_bytes(yaw_u)));
+            pl.extend(b.none());
+            let mut exp = Export::new(cls_ai, name, pl);
+            exp.archetype = arch;
+            b.add_export_with(exp);
+        };
+        add_pawn("WillowAIPawn_Marcus", arch_marcus, p_marcus, 16384);
+        add_pawn("WillowAIPawn_HL", arch_hl, p_hl, 0);
+        add_pawn("WillowAIPawn_CT", arch_ct, p_ct, 32768);
+        add_pawn("WillowAIPawn_Roland", arch_roland, p_roland, 0);
+        add_pawn("WillowAIPawn_Lilith", arch_lilith, p_lilith, 0);
+        add_pawn("WillowAIPawn_Tannis", arch_tannis, p_tannis, 0);
+        add_pawn("WillowAIPawn_Zed", arch_zed, p_zed, 0);
+
+        let mut add_pop = |cls: i32, name: &str, def: i32, loc: [f32; 3]| {
+            let mut pl = vec![0u8; PropertyPrefix::PlacedActor.bytes()];
+            pl.extend(b.struct_tag("Location", "Vector", &vec_bytes(loc)));
+            pl.extend(b.object_tag("PopulationDef", def));
+            pl.extend(b.none());
+            b.add_export_with(Export::new(cls, name, pl));
+        };
+        add_pop(cls_den, "Den_Scooter", pop_scooter, p_scooter);
+        add_pop(cls_pt, "Point_Moxxi", pop_moxxi, p_moxxi);
+        add_pop(cls_pt, "Point_Earl", pop_earl, p_earl);
+
+        // WillowWaypoint_9 Firing Range anchor.
+        let mut wp_pl = vec![0u8; PropertyPrefix::PlacedActor.bytes()];
+        wp_pl.extend(b.struct_tag("Location", "Vector", &vec_bytes(p_range)));
+        wp_pl.extend(b.none());
+        b.add_export_with(Export::new(cls_wp, "WillowWaypoint_9", wp_pl));
+
+        // 3-node closed WillowAIMoveNode patrol loop (mn1 -> mn2 -> mn3 -> mn1).
+        let loop_a = [310.0, 420.0, 10.0];
+        let loop_b = [410.0, 420.0, 10.0];
+        let loop_c = [410.0, 520.0, 10.0];
+        // Exports added so far: 7 pawns + 3 pops + 1 wp = 11 exports -> move nodes are 12, 13, 14.
+        let mn1_idx = 12i32;
+        let mn2_idx = 13i32;
+        let mn3_idx = 14i32;
+        let mut add_mn = |name: &str, loc: [f32; 3], next_idx: i32| {
+            let mut pl = vec![0u8; PropertyPrefix::PlacedActor.bytes()];
+            pl.extend(b.struct_tag("Location", "Vector", &vec_bytes(loc)));
+            pl.extend(b.array_tag("NextNodes", 1, &next_idx.to_le_bytes()));
+            pl.extend(b.none());
+            b.add_export_with(Export::new(cls_mn, name, pl));
+        };
+        add_mn("WillowAIMoveNode_1", loop_a, mn2_idx);
+        add_mn("WillowAIMoveNode_2", loop_b, mn3_idx);
+        add_mn("WillowAIMoveNode_3", loop_c, mn1_idx);
+
+        let raw_bytes = b.build();
+        let pkg = Package::from_bytes(
+            std::path::PathBuf::from("SynSanctuary.upk"),
+            "SynSanctuary".to_string(),
+            &raw_bytes,
+        )
+        .unwrap();
+        let anchors = discover_cooked_sanctuary_anchors_in_packages(&[&pkg]);
+        assert!(anchors.has_any());
+        assert_eq!(anchors.npc_count(), 10);
+        assert_eq!(anchors.marcus.unwrap().location_uu, p_marcus);
+        assert!((anchors.marcus.unwrap().yaw_rad - std::f32::consts::FRAC_PI_2).abs() < 1e-4);
+        assert_eq!(anchors.hammerlock.unwrap().location_uu, p_hl);
+        assert_eq!(anchors.claptrap.unwrap().location_uu, p_ct);
+        assert_eq!(anchors.roland.unwrap().location_uu, p_roland);
+        assert_eq!(anchors.lilith.unwrap().location_uu, p_lilith);
+        assert_eq!(anchors.tannis.unwrap().location_uu, p_tannis);
+        assert_eq!(anchors.zed.unwrap().location_uu, p_zed);
+        assert_eq!(anchors.scooter.unwrap().location_uu, p_scooter);
+        assert_eq!(anchors.moxxi.unwrap().location_uu, p_moxxi);
+        assert_eq!(anchors.crazy_earl.unwrap().location_uu, p_earl);
+        assert_eq!(anchors.firing_range_anchor.unwrap().location_uu, p_range);
+        assert_eq!(anchors.patrol_loops.len(), 1);
+        assert_eq!(anchors.patrol_loops[0], vec![loop_a, loop_b, loop_c]);
+
+        // Without cooked anchors, Sanctuary preserves the existing plaza fallback.
+        let fallback_ctrl = EarlyCampaignController::for_map(
+            "Sanctuary_P",
+            [0.0, 0.0, 0.0],
+            CampaignSaveState::default(),
+            LevelTravelPortalSet::empty(),
+        );
+        assert_ne!(fallback_ctrl.actor_position("marcus"), Some(p_marcus));
+
+        // With cooked anchors, Sanctuary places NPCs at cooked poses and patrols at ~94.5 uu/s.
+        let mut ctrl = fallback_ctrl.with_cooked_sanctuary_anchors(anchors.clone());
+        assert_eq!(ctrl.cooked_sanctuary_anchors(), &anchors);
+        assert_eq!(ctrl.actor_position("marcus"), Some(p_marcus));
+        assert_eq!(ctrl.actor_position("scooter"), Some(p_scooter));
+        assert_eq!(ctrl.actor_position("sir_hammerlock"), Some(p_hl));
+        assert_eq!(ctrl.actor_position("claptrap"), Some(p_ct));
+
+        // Step 0.5 s far from player: Claptrap advances along patrol loop at ~94.5 uu/s (~47.25 uu).
+        let mut doors = DoorsState::empty();
+        let _ = ctrl.step(0.5, [5000.0, 5000.0, 0.0], 0.0, &mut doors);
+        let ct_after = ctrl.actor_position("claptrap").unwrap();
+        let moved = sqrt_f64(dist_sq_f64(p_ct, ct_after).unwrap());
+        assert!(
+            (moved - 0.5 * SANCTUARY_AMBIENT_PATROL_SPEED_UU_PER_SEC).abs() < 2.0,
+            "Sanctuary patrol should move at ~94.5 uu/s (~47.25 uu in 0.5 s), moved {moved}"
         );
     }
 }

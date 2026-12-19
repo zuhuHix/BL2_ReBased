@@ -204,6 +204,574 @@ impl FastTravelBrowseSort {
     }
 }
 
+/// Vertical-slice 4-mode Fast Travel sort order (`StoryOrder`, `SanctuaryFirst`, `Alphabetical`,
+/// `DiscoveredFirst`; **UNVERIFIED** host stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum FastTravelSliceSortMode {
+    #[default]
+    StoryOrder,
+    SanctuaryFirst,
+    Alphabetical,
+    DiscoveredFirst,
+}
+
+impl FastTravelSliceSortMode {
+    /// Deterministic 4-state cycle: `StoryOrder -> SanctuaryFirst -> Alphabetical -> DiscoveredFirst -> StoryOrder`.
+    pub const fn next(self) -> Self {
+        match self {
+            FastTravelSliceSortMode::StoryOrder => FastTravelSliceSortMode::SanctuaryFirst,
+            FastTravelSliceSortMode::SanctuaryFirst => FastTravelSliceSortMode::Alphabetical,
+            FastTravelSliceSortMode::Alphabetical => FastTravelSliceSortMode::DiscoveredFirst,
+            FastTravelSliceSortMode::DiscoveredFirst => FastTravelSliceSortMode::StoryOrder,
+        }
+    }
+
+    /// Concise display label (`UNVERIFIED` host wording).
+    pub const fn label(self) -> &'static str {
+        match self {
+            FastTravelSliceSortMode::StoryOrder => "Story Order",
+            FastTravelSliceSortMode::SanctuaryFirst => "Sanctuary First",
+            FastTravelSliceSortMode::Alphabetical => "Alphabetical",
+            FastTravelSliceSortMode::DiscoveredFirst => "Discovered First",
+        }
+    }
+
+    /// Concise list-panel header suffix (`UNVERIFIED` host wording).
+    pub const fn header_suffix(self) -> &'static str {
+        match self {
+            FastTravelSliceSortMode::StoryOrder => "LOCATIONS (STORY)",
+            FastTravelSliceSortMode::SanctuaryFirst => "LOCATIONS (SANCTUARY)",
+            FastTravelSliceSortMode::Alphabetical => "LOCATIONS (A-Z)",
+            FastTravelSliceSortMode::DiscoveredFirst => "LOCATIONS (DISCOVERED)",
+        }
+    }
+
+    /// Maps to Scaleform's 2-state [`FastTravelSortMode`].
+    pub const fn to_swf_sort_mode(self) -> FastTravelSortMode {
+        match self {
+            FastTravelSliceSortMode::Alphabetical => FastTravelSortMode::Alphabetical,
+            FastTravelSliceSortMode::StoryOrder
+            | FastTravelSliceSortMode::SanctuaryFirst
+            | FastTravelSliceSortMode::DiscoveredFirst => FastTravelSortMode::GameOrder,
+        }
+    }
+}
+
+/// Core vertical-slice maps `(map_stem, station_id, display_name)` covered seamlessly by the
+/// Fast Travel UI (`Glacial_P`, `SouthernShelf_P`, `Ice_P`, `Sanctuary_P`; **UNVERIFIED** host list).
+pub const VERTICAL_SLICE_MAPS: [(&str, &str, &str); 4] = [
+    ("Glacial_P", "WindshearWaste", "Windshear Waste"),
+    ("SouthernShelf_P", "SouthernShelf", "Liar's Berg"),
+    ("Ice_P", "ThreeHornsDivide", "Three Horns - Divide"),
+    ("Sanctuary_P", "Sanctuary", "Sanctuary"),
+];
+
+/// Default Fast Travel warp countdown duration in seconds (`UNVERIFIED` host stand-in).
+pub const DEFAULT_WARP_COUNTDOWN_SECONDS: f32 = 3.0;
+
+/// Maximum clamped Fast Travel warp countdown duration in seconds (`UNVERIFIED` host bound).
+pub const MAX_WARP_COUNTDOWN_SECONDS: f32 = 30.0;
+
+/// Station discovery and send-only metadata wrapping [`FastTravelLocationEntry`] without changing
+/// its public fields (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FastTravelStationMeta {
+    pub entry: FastTravelLocationEntry,
+    pub discovered: bool,
+    /// True for one-way outbound-only stations (cannot be selected as a warp destination).
+    pub send_only: bool,
+    /// Monotonic discovery sequence for deterministic [`FastTravelSliceSortMode::DiscoveredFirst`] ordering.
+    pub discovery_order: u32,
+}
+
+impl FastTravelStationMeta {
+    pub fn new(entry: FastTravelLocationEntry) -> Self {
+        Self {
+            entry,
+            discovered: true,
+            send_only: false,
+            discovery_order: 0,
+        }
+    }
+
+    pub fn with_discovered(mut self, discovered: bool) -> Self {
+        self.discovered = discovered;
+        self
+    }
+
+    pub fn with_send_only(mut self, send_only: bool) -> Self {
+        self.send_only = send_only;
+        self
+    }
+
+    pub fn with_discovery_order(mut self, order: u32) -> Self {
+        self.discovery_order = order;
+        self
+    }
+
+    /// True when this station should appear in the destination list (`discovered && !send_only`).
+    pub const fn is_travelable_destination(&self) -> bool {
+        self.discovered && !self.send_only
+    }
+
+    /// True when this station represents Sanctuary (`Sanctuary_P` / `"Sanctuary"`).
+    pub fn is_sanctuary(&self) -> bool {
+        is_sanctuary_destination(&self.entry)
+    }
+
+    /// Builds a [`FastTravelStationMeta`] from a runtime cooked [`InstalledTravelDestination`].
+    pub fn from_installed_destination(
+        dest: &InstalledTravelDestination,
+        discovered: bool,
+        send_only: bool,
+        discovery_order: u32,
+    ) -> Self {
+        Self {
+            entry: FastTravelLocationEntry::from_installed_destination(dest),
+            discovered,
+            send_only,
+            discovery_order,
+        }
+    }
+}
+
+/// Phase of the Fast Travel warp-countdown / cancel UI banner (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, PartialEq)]
+pub enum FastTravelWarpBannerPhase {
+    Idle,
+    CountingDown {
+        target_id: String,
+        target_display_name: String,
+        target_outpost: String,
+        remaining_seconds: f32,
+        total_seconds: f32,
+    },
+    ReadyToWarp {
+        target_id: String,
+        target_display_name: String,
+        target_outpost: String,
+    },
+    Cancelled {
+        target_display_name: String,
+    },
+}
+
+/// Explicit Fast Travel warp-countdown & cancel UI banner state machine, strictly safe against
+/// `NaN`, `±Inf`, and negative `dt` inputs (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FastTravelWarpBannerState {
+    pub phase: FastTravelWarpBannerPhase,
+}
+
+impl Default for FastTravelWarpBannerState {
+    fn default() -> Self {
+        Self::idle()
+    }
+}
+
+impl FastTravelWarpBannerState {
+    pub const fn idle() -> Self {
+        Self {
+            phase: FastTravelWarpBannerPhase::Idle,
+        }
+    }
+
+    /// Begins a warp countdown to the given destination, sanitizing non-finite or `<= 0` durations.
+    pub fn begin(
+        target_id: impl Into<String>,
+        target_display_name: impl Into<String>,
+        target_outpost: impl Into<String>,
+        duration_seconds: f32,
+    ) -> Self {
+        let total = if duration_seconds.is_finite() && duration_seconds > 0.0 {
+            duration_seconds.clamp(0.1, MAX_WARP_COUNTDOWN_SECONDS)
+        } else {
+            DEFAULT_WARP_COUNTDOWN_SECONDS
+        };
+        Self {
+            phase: FastTravelWarpBannerPhase::CountingDown {
+                target_id: target_id.into(),
+                target_display_name: target_display_name.into(),
+                target_outpost: target_outpost.into(),
+                remaining_seconds: total,
+                total_seconds: total,
+            },
+        }
+    }
+
+    /// Begins a warp countdown from a [`FastTravelLocationEntry`], returning `None` if the player
+    /// is already standing in that map.
+    pub fn begin_from_location(loc: &FastTravelLocationEntry, duration_seconds: f32) -> Option<Self> {
+        if loc.is_current {
+            return None;
+        }
+        Some(Self::begin(
+            loc.id.clone(),
+            loc.display_name.clone(),
+            loc.outpost_name.clone(),
+            duration_seconds,
+        ))
+    }
+
+    /// Advances the warp countdown by `dt_seconds`. Ignores `NaN`, `±Inf`, and `dt <= 0.0`.
+    /// Returns `true` on the tick that transitions from `CountingDown` into `ReadyToWarp`.
+    pub fn tick(&mut self, dt_seconds: f32) -> bool {
+        if !dt_seconds.is_finite() || dt_seconds <= 0.0 {
+            return false;
+        }
+        let next_ready = match &mut self.phase {
+            FastTravelWarpBannerPhase::CountingDown {
+                target_id,
+                target_display_name,
+                target_outpost,
+                remaining_seconds,
+                ..
+            } => {
+                let next = (*remaining_seconds - dt_seconds).max(0.0);
+                *remaining_seconds = next;
+                if next <= 0.0 {
+                    Some((
+                        target_id.clone(),
+                        target_display_name.clone(),
+                        target_outpost.clone(),
+                    ))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some((target_id, target_display_name, target_outpost)) = next_ready {
+            self.phase = FastTravelWarpBannerPhase::ReadyToWarp {
+                target_id,
+                target_display_name,
+                target_outpost,
+            };
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Cancels an active or ready warp, transitioning into [`FastTravelWarpBannerPhase::Cancelled`].
+    pub fn cancel(&mut self) -> bool {
+        let cancelled_name = match &self.phase {
+            FastTravelWarpBannerPhase::CountingDown {
+                target_display_name,
+                ..
+            }
+            | FastTravelWarpBannerPhase::ReadyToWarp {
+                target_display_name,
+                ..
+            } => Some(target_display_name.clone()),
+            _ => None,
+        };
+        if let Some(target_display_name) = cancelled_name {
+            self.phase = FastTravelWarpBannerPhase::Cancelled {
+                target_display_name,
+            };
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Resets the banner back to [`FastTravelWarpBannerPhase::Idle`].
+    pub fn reset(&mut self) {
+        self.phase = FastTravelWarpBannerPhase::Idle;
+    }
+
+    /// True while a countdown is running or warp is ready to execute.
+    pub const fn is_active(&self) -> bool {
+        matches!(
+            self.phase,
+            FastTravelWarpBannerPhase::CountingDown { .. }
+                | FastTravelWarpBannerPhase::ReadyToWarp { .. }
+        )
+    }
+
+    /// True once the countdown reached zero and warp is ready.
+    pub const fn is_ready(&self) -> bool {
+        matches!(self.phase, FastTravelWarpBannerPhase::ReadyToWarp { .. })
+    }
+
+    /// Normalized completion progress in `[0.0, 1.0]` (strictly finite).
+    pub fn progress_fraction(&self) -> f32 {
+        match &self.phase {
+            FastTravelWarpBannerPhase::Idle | FastTravelWarpBannerPhase::Cancelled { .. } => 0.0,
+            FastTravelWarpBannerPhase::ReadyToWarp { .. } => 1.0,
+            FastTravelWarpBannerPhase::CountingDown {
+                remaining_seconds,
+                total_seconds,
+                ..
+            } => {
+                if !total_seconds.is_finite() || *total_seconds <= 0.0 || !remaining_seconds.is_finite() {
+                    return 0.0;
+                }
+                (1.0 - (*remaining_seconds / *total_seconds)).clamp(0.0, 1.0)
+            }
+        }
+    }
+
+    /// Plain-text warp banner suitable for the Fast Travel footer or status banner (`UNVERIFIED`).
+    pub fn banner_text(&self) -> Option<String> {
+        match &self.phase {
+            FastTravelWarpBannerPhase::Idle => None,
+            FastTravelWarpBannerPhase::CountingDown {
+                target_display_name,
+                remaining_seconds,
+                ..
+            } => {
+                let secs = if remaining_seconds.is_finite() && *remaining_seconds > 0.0 {
+                    remaining_seconds.ceil().clamp(1.0, 99.0) as u32
+                } else {
+                    0
+                };
+                Some(format!(
+                    "TRAVELING TO {target_display_name} IN {secs}s ([Escape] Cancel)"
+                ))
+            }
+            FastTravelWarpBannerPhase::ReadyToWarp {
+                target_display_name,
+                ..
+            } => Some(format!("ENGAGING FAST TRAVEL: {target_display_name}")),
+            FastTravelWarpBannerPhase::Cancelled {
+                target_display_name,
+            } => Some(format!("FAST TRAVEL CANCELLED ({target_display_name})")),
+        }
+    }
+
+    /// Flash-escaped `$WillowBody` HTML banner for the active warp phase (`UNVERIFIED`).
+    pub fn banner_html(&self) -> Option<String> {
+        let text = self.banner_text()?;
+        let color = match self.phase {
+            FastTravelWarpBannerPhase::CountingDown { .. } => "#FFD100",
+            FastTravelWarpBannerPhase::ReadyToWarp { .. } => "#66FF00",
+            FastTravelWarpBannerPhase::Cancelled { .. } => "#FF6666",
+            FastTravelWarpBannerPhase::Idle => TOOLTIP_COLOR,
+        };
+        Some(format!(
+            "<p align=\"center\"><font face=\"$WillowBody\" size=\"{TOOLTIP_SIZE}\" color=\"{color}\">{}</font></p>",
+            escape_flash_html(&text)
+        ))
+    }
+}
+
+fn normalize_map_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stem = trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(trimmed);
+    let no_ext = stem
+        .strip_suffix(".upk")
+        .or_else(|| stem.strip_suffix(".UPK"))
+        .unwrap_or(stem);
+    let no_p = no_ext
+        .strip_suffix("_P")
+        .or_else(|| no_ext.strip_suffix("_p"))
+        .unwrap_or(no_ext);
+    no_p.to_ascii_lowercase()
+}
+
+fn is_sanctuary_destination(loc: &FastTravelLocationEntry) -> bool {
+    normalize_map_key(&loc.outpost_name) == "sanctuary"
+        || normalize_map_key(&loc.id) == "sanctuary"
+        || loc.display_name.trim().eq_ignore_ascii_case("sanctuary")
+}
+
+/// Builds the vertical-slice destination catalog (`Glacial_P`, `SouthernShelf_P`, `Ice_P`,
+/// `Sanctuary_P`) merged with any additional runtime-supplied cooked station rows (`UNVERIFIED`).
+pub fn build_vertical_slice_stations(
+    current_map: &str,
+    discovered_maps: &[&str],
+    cooked_rows: &[InstalledTravelDestination],
+) -> Vec<FastTravelStationMeta> {
+    let current_key = normalize_map_key(current_map);
+    let discovered_keys: Vec<String> = discovered_maps
+        .iter()
+        .map(|m| normalize_map_key(m))
+        .collect();
+    let is_discovered_key = |key: &str| -> bool {
+        (!current_key.is_empty() && key == current_key)
+            || discovered_keys.iter().any(|d| d == key)
+    };
+
+    let mut stations = Vec::new();
+    let mut seen_keys: Vec<String> = Vec::new();
+    let mut order_counter: u32 = 0;
+
+    for (map_stem, station_id, display_name) in VERTICAL_SLICE_MAPS {
+        let key = normalize_map_key(map_stem);
+        let cooked_match = cooked_rows
+            .iter()
+            .find(|c| normalize_map_key(&c.map_package_name) == key);
+        let profile = map_zone_profile_for(map_stem);
+        let is_current = !current_key.is_empty() && key == current_key;
+        let discovered = is_discovered_key(&key);
+        let entry = if let Some(c) = cooked_match {
+            FastTravelLocationEntry::from_installed_destination(c).with_current(is_current)
+        } else {
+            FastTravelLocationEntry {
+                id: station_id.to_string(),
+                display_name: display_name.to_string(),
+                outpost_name: map_stem.to_string(),
+                category: profile.biome.label().to_string(),
+                is_current,
+                is_waypoint: false,
+                missions: Vec::new(),
+            }
+        };
+        stations.push(
+            FastTravelStationMeta::new(entry)
+                .with_discovered(discovered)
+                .with_discovery_order(order_counter),
+        );
+        seen_keys.push(key);
+        order_counter = order_counter.saturating_add(1);
+    }
+
+    // Merge any additional runtime-supplied cooked stations without duplicating map stems.
+    for cooked in cooked_rows {
+        let key = normalize_map_key(&cooked.map_package_name);
+        if key.is_empty() || seen_keys.iter().any(|s| s == &key) {
+            continue;
+        }
+        let is_current = cooked.is_current_map || (!current_key.is_empty() && key == current_key);
+        let discovered = cooked.installed && (is_discovered_key(&key) || discovered_maps.is_empty());
+        let entry =
+            FastTravelLocationEntry::from_installed_destination(cooked).with_current(is_current);
+        stations.push(
+            FastTravelStationMeta::new(entry)
+                .with_discovered(discovered)
+                .with_discovery_order(order_counter),
+        );
+        seen_keys.push(key);
+        order_counter = order_counter.saturating_add(1);
+    }
+
+    stations
+}
+
+/// Returns indices of stations that are both discovered and not send-only (`UNVERIFIED`).
+pub fn filter_travelable_stations(stations: &[FastTravelStationMeta]) -> Vec<usize> {
+    stations
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, st)| st.is_travelable_destination().then_some(idx))
+        .collect()
+}
+
+/// Deterministically filters and sorts [`FastTravelStationMeta`] indices by [`FastTravelSliceSortMode`]
+/// (`UNVERIFIED` host stand-in).
+pub fn sort_station_indices(
+    stations: &[FastTravelStationMeta],
+    mode: FastTravelSliceSortMode,
+    include_undiscovered: bool,
+    include_send_only: bool,
+) -> Vec<usize> {
+    let mut indices: Vec<usize> = stations
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, st)| {
+            if !include_undiscovered && !st.discovered {
+                return None;
+            }
+            if !include_send_only && st.send_only {
+                return None;
+            }
+            Some(idx)
+        })
+        .collect();
+
+    match mode {
+        FastTravelSliceSortMode::StoryOrder => {
+            indices.sort_by(|&a, &b| {
+                let la = &stations[a].entry;
+                let lb = &stations[b].entry;
+                la.story_order_rank()
+                    .cmp(&lb.story_order_rank())
+                    .then_with(|| {
+                        la.display_name
+                            .to_ascii_lowercase()
+                            .cmp(&lb.display_name.to_ascii_lowercase())
+                    })
+                    .then_with(|| a.cmp(&b))
+            });
+        }
+        FastTravelSliceSortMode::SanctuaryFirst => {
+            indices.sort_by(|&a, &b| {
+                let sa = &stations[a];
+                let sb = &stations[b];
+                sb.is_sanctuary()
+                    .cmp(&sa.is_sanctuary())
+                    .then_with(|| sb.entry.is_current.cmp(&sa.entry.is_current))
+                    .then_with(|| sa.entry.story_order_rank().cmp(&sb.entry.story_order_rank()))
+                    .then_with(|| {
+                        sa.entry
+                            .display_name
+                            .to_ascii_lowercase()
+                            .cmp(&sb.entry.display_name.to_ascii_lowercase())
+                    })
+                    .then_with(|| a.cmp(&b))
+            });
+        }
+        FastTravelSliceSortMode::Alphabetical => {
+            indices.sort_by(|&a, &b| {
+                let da = stations[a].entry.display_name.to_ascii_lowercase();
+                let db = stations[b].entry.display_name.to_ascii_lowercase();
+                da.cmp(&db).then_with(|| a.cmp(&b))
+            });
+        }
+        FastTravelSliceSortMode::DiscoveredFirst => {
+            indices.sort_by(|&a, &b| {
+                let sa = &stations[a];
+                let sb = &stations[b];
+                sb.discovered
+                    .cmp(&sa.discovered)
+                    .then_with(|| sa.discovery_order.cmp(&sb.discovery_order))
+                    .then_with(|| sa.entry.story_order_rank().cmp(&sb.entry.story_order_rank()))
+                    .then_with(|| {
+                        sa.entry
+                            .display_name
+                            .to_ascii_lowercase()
+                            .cmp(&sb.entry.display_name.to_ascii_lowercase())
+                    })
+                    .then_with(|| a.cmp(&b))
+            });
+        }
+    }
+    indices
+}
+
+/// Builds a [`FastTravelMenuState`] from `stations`, filtering out undiscovered & send-only rows
+/// and applying `sort_mode` deterministically (`UNVERIFIED` host helper).
+pub fn fast_travel_menu_state_from_stations(
+    stations: &[FastTravelStationMeta],
+    sort_mode: FastTravelSliceSortMode,
+    open: bool,
+    status_note: Option<String>,
+) -> FastTravelMenuState {
+    let ordered = sort_station_indices(stations, sort_mode, false, false);
+    let locations: Vec<FastTravelLocationEntry> = ordered
+        .into_iter()
+        .map(|idx| stations[idx].entry.clone())
+        .collect();
+    let selected = locations
+        .iter()
+        .position(|l| l.is_current)
+        .unwrap_or(0);
+    FastTravelMenuState {
+        open,
+        selected,
+        sort_mode: sort_mode.to_swf_sort_mode(),
+        category_header: sort_mode.header_suffix().to_string(),
+        locations,
+        status_note,
+    }
+}
+
 /// Mission icon type index inside `FastTravelClip.missionIconNames` (`0..=5`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FastTravelMissionIcon {
@@ -657,6 +1225,83 @@ impl FastTravelMenuState {
         }
         groups.into_iter().collect()
     }
+
+    /// Returns deterministic indices into [`Self::locations`] ordered by [`FastTravelSliceSortMode`]
+    /// (`StoryOrder`, `SanctuaryFirst`, `Alphabetical`, `DiscoveredFirst`; `UNVERIFIED`).
+    pub fn display_order_indices_for_slice(&self, sort: FastTravelSliceSortMode) -> Vec<usize> {
+        let mut indices: Vec<usize> = (0..self.locations.len()).collect();
+        match sort {
+            FastTravelSliceSortMode::StoryOrder => {
+                indices.sort_by(|&a, &b| {
+                    let la = &self.locations[a];
+                    let lb = &self.locations[b];
+                    la.story_order_rank()
+                        .cmp(&lb.story_order_rank())
+                        .then_with(|| {
+                            la.display_name
+                                .to_ascii_lowercase()
+                                .cmp(&lb.display_name.to_ascii_lowercase())
+                        })
+                        .then_with(|| a.cmp(&b))
+                });
+            }
+            FastTravelSliceSortMode::SanctuaryFirst => {
+                indices.sort_by(|&a, &b| {
+                    let la = &self.locations[a];
+                    let lb = &self.locations[b];
+                    is_sanctuary_destination(lb)
+                        .cmp(&is_sanctuary_destination(la))
+                        .then_with(|| lb.is_current.cmp(&la.is_current))
+                        .then_with(|| la.story_order_rank().cmp(&lb.story_order_rank()))
+                        .then_with(|| {
+                            la.display_name
+                                .to_ascii_lowercase()
+                                .cmp(&lb.display_name.to_ascii_lowercase())
+                        })
+                        .then_with(|| a.cmp(&b))
+                });
+            }
+            FastTravelSliceSortMode::Alphabetical => {
+                indices.sort_by(|&a, &b| {
+                    let da = self.locations[a].display_name.to_ascii_lowercase();
+                    let db = self.locations[b].display_name.to_ascii_lowercase();
+                    da.cmp(&db).then_with(|| a.cmp(&b))
+                });
+            }
+            FastTravelSliceSortMode::DiscoveredFirst => {
+                // Entries in `FastTravelMenuState::locations` are discovered; preserve discovery
+                // arrival order deterministically.
+            }
+        }
+        indices
+    }
+
+    /// Reorders [`Self::locations`] in-place according to `sort`, keeping [`Self::selected`]
+    /// anchored to the same destination and updating [`Self::sort_mode`] and [`Self::category_header`]
+    /// (`UNVERIFIED` host helper).
+    pub fn apply_slice_sort(&mut self, sort: FastTravelSliceSortMode) {
+        if self.locations.is_empty() {
+            self.selected = 0;
+            self.sort_mode = sort.to_swf_sort_mode();
+            self.category_header = sort.header_suffix().to_string();
+            return;
+        }
+        let prev_selected = self.selected.min(self.locations.len() - 1);
+        let order = self.display_order_indices_for_slice(sort);
+        let new_selected = order
+            .iter()
+            .position(|&idx| idx == prev_selected)
+            .unwrap_or(0);
+        let old = std::mem::take(&mut self.locations);
+        let mut slots: Vec<Option<FastTravelLocationEntry>> = old.into_iter().map(Some).collect();
+        self.locations = order
+            .into_iter()
+            .filter_map(|idx| slots.get_mut(idx).and_then(Option::take))
+            .collect();
+        self.selected = new_selected.min(self.locations.len().saturating_sub(1));
+        self.sort_mode = sort.to_swf_sort_mode();
+        self.category_header = sort.header_suffix().to_string();
+    }
 }
 
 /// Interactive click / hover target inside `UI_FastTravelStation.FastTravelStation`.
@@ -717,6 +1362,29 @@ pub fn format_fast_travel_list_header(category: &str, sort_mode: FastTravelSortM
         format!("{cat} (A-Z)")
     } else {
         cat.to_string()
+    }
+}
+
+/// Formats a location row label with an explicit `[CURRENT]` badge when the player is standing in
+/// that map (`UNVERIFIED` host wording).
+pub fn format_fast_travel_location_label(loc: &FastTravelLocationEntry) -> String {
+    if loc.is_current {
+        format!("{} [CURRENT]", loc.display_name)
+    } else {
+        loc.display_name.clone()
+    }
+}
+
+/// Formats the left-panel list header for a [`FastTravelSliceSortMode`] (`UNVERIFIED` host wording).
+pub fn format_fast_travel_list_header_for_slice(
+    category: &str,
+    sort: FastTravelSliceSortMode,
+) -> String {
+    let cat = category.trim();
+    if cat.is_empty() {
+        sort.header_suffix().to_string()
+    } else {
+        format!("{cat} ({})", sort.label())
     }
 }
 
@@ -830,6 +1498,8 @@ pub struct Bl2FastTravelMovieDriver {
     last_catalog_hash: Option<u64>,
     last_sort_mode: Option<FastTravelSortMode>,
     last_state_hash: Option<u64>,
+    warp_banner: FastTravelWarpBannerState,
+    slice_sort_mode: Option<FastTravelSliceSortMode>,
     settle_frames_remaining: u8,
     last_frames_stepped: u64,
     avm_calls_total: u64,
@@ -855,6 +1525,8 @@ impl Bl2FastTravelMovieDriver {
             last_catalog_hash: None,
             last_sort_mode: None,
             last_state_hash: None,
+            warp_banner: FastTravelWarpBannerState::idle(),
+            slice_sort_mode: None,
             settle_frames_remaining: 0,
             last_frames_stepped: 0,
             avm_calls_total: 0,
@@ -899,6 +1571,64 @@ impl Bl2FastTravelMovieDriver {
     /// Most recently hovered interactive target from [`Self::pointer_move`].
     pub const fn hovered_target(&self) -> Option<FastTravelClickTarget> {
         self.hovered
+    }
+
+    /// Current warp-countdown / cancel banner state (`UNVERIFIED` host UI state).
+    pub fn warp_banner(&self) -> &FastTravelWarpBannerState {
+        &self.warp_banner
+    }
+
+    /// Updates the active warp-countdown / cancel banner state, forcing a diff sync if its banner
+    /// text changed (`UNVERIFIED`).
+    pub fn set_warp_banner(&mut self, banner: FastTravelWarpBannerState) {
+        if self.warp_banner != banner {
+            self.warp_banner = banner;
+            self.last_state_hash = None;
+        }
+    }
+
+    /// Advances the active warp countdown by `dt_seconds` (safe against `NaN`/`±Inf`/negative `dt`).
+    /// Returns `true` when the countdown finishes and transitions to `ReadyToWarp`.
+    pub fn tick_warp_banner(&mut self, dt_seconds: f32) -> bool {
+        let prev_text = self.warp_banner.banner_text();
+        let ready = self.warp_banner.tick(dt_seconds);
+        if self.warp_banner.banner_text() != prev_text {
+            self.last_state_hash = None;
+        }
+        ready
+    }
+
+    /// Cancels an active warp countdown and surfaces the cancel banner on next sync (`UNVERIFIED`).
+    pub fn cancel_warp_banner(&mut self) -> bool {
+        let cancelled = self.warp_banner.cancel();
+        if cancelled {
+            self.last_state_hash = None;
+        }
+        cancelled
+    }
+
+    /// Optional active 4-mode [`FastTravelSliceSortMode`] tracked on this driver (`UNVERIFIED`).
+    pub const fn slice_sort_mode(&self) -> Option<FastTravelSliceSortMode> {
+        self.slice_sort_mode
+    }
+
+    /// Sets the active 4-mode [`FastTravelSliceSortMode`] (`UNVERIFIED`).
+    pub fn set_slice_sort_mode(&mut self, mode: Option<FastTravelSliceSortMode>) {
+        if self.slice_sort_mode != mode {
+            self.slice_sort_mode = mode;
+            self.last_state_hash = None;
+        }
+    }
+
+    /// Cycles the driver's [`FastTravelSliceSortMode`] deterministically through all 4 modes
+    /// (`StoryOrder -> SanctuaryFirst -> Alphabetical -> DiscoveredFirst -> StoryOrder`).
+    pub fn cycle_slice_sort_mode(&mut self) -> FastTravelSliceSortMode {
+        let next = self
+            .slice_sort_mode
+            .map_or(FastTravelSliceSortMode::StoryOrder, FastTravelSliceSortMode::next);
+        self.slice_sort_mode = Some(next);
+        self.last_state_hash = None;
+        next
     }
 
     /// Boots `FastTravelStation.swf` safely within [`FAST_TRAVEL_PREWARM_FRAMES`], jumps to the
@@ -1028,7 +1758,23 @@ impl Bl2FastTravelMovieDriver {
             self.boot(player)?;
         }
 
-        let state_hash = hash_fast_travel_state(state);
+        let mut state_hash = hash_fast_travel_state(state);
+        if let Some(banner) = self.warp_banner.banner_text() {
+            for &b in banner.as_bytes() {
+                state_hash ^= u64::from(b);
+                state_hash = state_hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        if let Some(mode) = self.slice_sort_mode {
+            let tag = match mode {
+                FastTravelSliceSortMode::StoryOrder => 11u8,
+                FastTravelSliceSortMode::SanctuaryFirst => 12u8,
+                FastTravelSliceSortMode::Alphabetical => 13u8,
+                FastTravelSliceSortMode::DiscoveredFirst => 14u8,
+            };
+            state_hash ^= u64::from(tag);
+            state_hash = state_hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
         let state_changed = self.last_state_hash != Some(state_hash);
         if !state_changed && self.settle_frames_remaining == 0 {
             return Ok(false);
@@ -1484,9 +2230,14 @@ impl Bl2FastTravelMovieDriver {
             }
         }
 
-        // 6. Universal `#A4E8F3` `SIZE="15"` footer tooltip bar (`teleport.tooltips.tooltips`).
+        // 6. Universal `#A4E8F3` `SIZE="15"` footer tooltip bar (`teleport.tooltips.tooltips`),
+        // prioritizing any active warp-countdown / cancel banner.
         if self.boot_report.has_tooltips {
-            let tip_html = format_fast_travel_tooltip_html(state.status_note.as_deref());
+            let banner_text = self.warp_banner.banner_text();
+            let effective_note = banner_text
+                .as_deref()
+                .or(state.status_note.as_deref());
+            let tip_html = format_fast_travel_tooltip_html(effective_note);
             if self.clip_exists(player, "teleport.tooltips.tooltips")? {
                 let _ = self.set_html_text(player, "teleport.tooltips.tooltips", &tip_html);
             } else {
@@ -2624,5 +3375,139 @@ mod tests {
             let _ = driver.sync_state(&mut player, &state).unwrap();
         }
         assert!(!driver.needs_settle_frames());
+    }
+
+    #[test]
+    fn vertical_slice_stations_sort_modes_filtering_and_warp_countdown_banner() {
+        // 1. Build vertical-slice stations (Glacial_P, SouthernShelf_P, Ice_P, Sanctuary_P)
+        //    plus a runtime-supplied cooked station row and a send-only / undiscovered station.
+        let cooked_extra = InstalledTravelDestination {
+            station_id: "DustOutpost".to_string(),
+            display_name: "Synth Dust Station".to_string(),
+            map_package_name: "Grass_P".to_string(),
+            upk_path: None,
+            is_current_map: false,
+            installed: true,
+        };
+        let mut stations = build_vertical_slice_stations(
+            "Sanctuary_P",
+            &["Glacial_P", "SouthernShelf_P", "Sanctuary_P", "Grass_P"],
+            &[cooked_extra],
+        );
+        // Glacial_P, SouthernShelf_P, Ice_P (undiscovered!), Sanctuary_P, Grass_P.
+        assert_eq!(stations.len(), 5);
+        assert!(stations.iter().any(|s| s.entry.outpost_name == "Glacial_P" && s.discovered));
+        assert!(stations.iter().any(|s| s.entry.outpost_name == "SouthernShelf_P" && s.discovered));
+        assert!(stations.iter().any(|s| s.entry.outpost_name == "Ice_P" && !s.discovered));
+        assert!(stations.iter().any(|s| s.entry.outpost_name == "Sanctuary_P" && s.entry.is_current));
+        assert!(stations.iter().any(|s| s.entry.outpost_name == "Grass_P" && s.discovered));
+
+        // Mark Grass_P as send-only and verify filtering removes both undiscovered (Ice_P) and send-only.
+        stations[4].send_only = true;
+        let travelable = filter_travelable_stations(&stations);
+        assert_eq!(travelable.len(), 3);
+        assert!(!travelable.contains(&2)); // Ice_P undiscovered
+        assert!(!travelable.contains(&4)); // Grass_P send-only
+
+        // 2. Deterministic 4-mode cycle.
+        let m0 = FastTravelSliceSortMode::StoryOrder;
+        let m1 = m0.next();
+        let m2 = m1.next();
+        let m3 = m2.next();
+        assert_eq!(m1, FastTravelSliceSortMode::SanctuaryFirst);
+        assert_eq!(m2, FastTravelSliceSortMode::Alphabetical);
+        assert_eq!(m3, FastTravelSliceSortMode::DiscoveredFirst);
+        assert_eq!(m3.next(), FastTravelSliceSortMode::StoryOrder);
+
+        // SanctuaryFirst places Sanctuary at index 0.
+        let sanc_first = sort_station_indices(&stations, FastTravelSliceSortMode::SanctuaryFirst, false, false);
+        assert!(stations[sanc_first[0]].is_sanctuary());
+
+        // Alphabetical sorts Liar's Berg -> Sanctuary -> Windshear Waste.
+        let alpha = sort_station_indices(&stations, FastTravelSliceSortMode::Alphabetical, false, false);
+        let alpha_names: Vec<&str> = alpha
+            .iter()
+            .map(|&i| stations[i].entry.display_name.as_str())
+            .collect();
+        assert_eq!(alpha_names, vec!["Liar's Berg", "Sanctuary", "Windshear Waste"]);
+
+        // Menu state constructed from stations preserves current-location badge & selection.
+        let mut menu = fast_travel_menu_state_from_stations(
+            &stations,
+            FastTravelSliceSortMode::SanctuaryFirst,
+            true,
+            None,
+        );
+        assert_eq!(menu.locations.len(), 3);
+        assert!(menu.is_selected_current_map());
+        assert_eq!(
+            format_fast_travel_location_label(menu.selected_location().unwrap()),
+            "Sanctuary [CURRENT]"
+        );
+
+        // In-place slice sort keeps selected destination anchored.
+        menu.apply_slice_sort(FastTravelSliceSortMode::Alphabetical);
+        assert!(menu.is_selected_current_map());
+        assert_eq!(menu.selected_location().unwrap().display_name, "Sanctuary");
+
+        // 3. Warp countdown & cancel banner (NaN / Inf / negative dt safe).
+        assert!(
+            FastTravelWarpBannerState::begin_from_location(menu.selected_location().unwrap(), 3.0)
+                .is_none(),
+            "cannot warp to current location"
+        );
+        let remote = menu.locations.iter().find(|l| !l.is_current).unwrap().clone();
+        let mut banner = FastTravelWarpBannerState::begin_from_location(&remote, f32::NAN)
+            .expect("remote destination starts countdown with default duration");
+        assert!(banner.is_active());
+        assert!(!banner.tick(f32::NAN));
+        assert!(!banner.tick(f32::INFINITY));
+        assert!(!banner.tick(-5.0));
+        assert_eq!(banner.progress_fraction(), 0.0);
+        assert!(banner.banner_text().unwrap().contains("3s"));
+        assert!(banner.banner_html().unwrap().contains("#FFD100"));
+
+        // Tick midway and cancel.
+        assert!(!banner.tick(1.5));
+        assert!(banner.progress_fraction() > 0.4 && banner.progress_fraction() < 0.6);
+        assert!(banner.cancel());
+        assert!(!banner.is_active());
+        assert!(banner.banner_text().unwrap().contains("CANCELLED"));
+
+        // Fresh countdown ticks to ReadyToWarp.
+        let mut banner2 = FastTravelWarpBannerState::begin_from_location(&remote, 2.0).unwrap();
+        assert!(!banner2.tick(1.0));
+        assert!(banner2.tick(1.5));
+        assert!(banner2.is_ready());
+        assert_eq!(banner2.progress_fraction(), 1.0);
+        assert!(banner2.banner_text().unwrap().contains("ENGAGING FAST TRAVEL"));
+
+        // Headless Ruffle driver surfaces the active warp countdown banner cleanly in tooltips.
+        let swf = build_synthetic_fast_travel_swf(true);
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new("UI_FastTravelStation/WarpBanner.swf", swf))
+            .expect("load synthetic fast travel swf");
+        let mut driver = Bl2FastTravelMovieDriver::new(handle);
+        driver.set_warp_banner(FastTravelWarpBannerState::begin_from_location(&remote, 3.0).unwrap());
+        assert!(driver.sync_state(&mut player, &menu).unwrap());
+        let tip = match player
+            .get_variable(handle, "teleport.tooltips.tooltips.htmlText")
+            .unwrap()
+        {
+            AsValue::String(s) => s,
+            other => panic!("expected tooltip html string, got {other:?}"),
+        };
+        assert!(tip.contains("TRAVELING TO") && tip.contains("3s"));
+        assert!(driver.cancel_warp_banner());
+        assert!(driver.sync_state(&mut player, &menu).unwrap());
+        let cancelled_tip = match player
+            .get_variable(handle, "teleport.tooltips.tooltips.htmlText")
+            .unwrap()
+        {
+            AsValue::String(s) => s,
+            other => panic!("expected cancelled tooltip html string, got {other:?}"),
+        };
+        assert!(cancelled_tip.contains("CANCELLED"));
     }
 }

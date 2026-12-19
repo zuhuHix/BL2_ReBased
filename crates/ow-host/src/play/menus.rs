@@ -500,10 +500,33 @@ impl PlayWorld {
     }
 
     /// Attaches loaded Sanctuary Fast Travel stations and New-U respawn exit points
-    /// (Wave 2, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
+    /// (Wave 2 / W3-INTEGRATION-HOST, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
     pub fn with_fast_travel_stations(mut self, stations: FastTravelStationsState) -> Self {
         if let Some(primary) = stations.primary_fast_travel() {
             self.rerez_station_loc = primary.location;
+        }
+        let respawn_station = stations
+            .primary_fast_travel()
+            .filter(|s| !s.exit_points.is_empty())
+            .or_else(|| {
+                stations
+                    .stations()
+                    .iter()
+                    .find(|s| s.can_resurrect && !s.exit_points.is_empty())
+            });
+        if let Some(station) = respawn_station {
+            let exits = station.exit_points.iter().map(|ep| {
+                let yaw_ru = (f64::from(ep.yaw_deg) * 65536.0 / 360.0).round() as i32;
+                crate::down::RespawnExitPoint::new(
+                    [
+                        f64::from(ep.location[0]),
+                        f64::from(ep.location[1]),
+                        f64::from(ep.location[2]),
+                    ],
+                    Rotator::new(0, frame::normalize_axis(yaw_ru), 0),
+                )
+            });
+            self.host_down.set_respawn_exit_points(exits);
         }
         self.fast_travel_stations = stations;
         self
@@ -850,12 +873,8 @@ impl PlayWorld {
         vendor_view: &VendorOverlayView,
         player_level: u32,
     ) -> (VendorMovieDetails, VendorThumbPayload) {
-        let grenades_cur = self
-            .last_hud
-            .as_ref()
-            .and_then(|_| None::<i32>)
-            .unwrap_or(3);
-        let grenades_max = 3i32;
+        let grenades_cur = i32::try_from(self.grenade_count).unwrap_or(0);
+        let grenades_max = i32::try_from(self.grenade_max).unwrap_or(3).max(grenades_cur);
         let ammo_panel = VendorAmmoPanelSnapshot {
             pistol: VendorAmmoPoolEntry {
                 current: self.ammo_reserves[0],
@@ -893,6 +912,22 @@ impl PlayWorld {
             shield_current: self.host_shield.max(0.0),
             shield_max: self.host_max_shield.max(0.0),
         };
+
+        if self.is_open_vendor_black_market() {
+            let (_, bm_details) = self.black_market.build_overlay_view(
+                self.player_eridium,
+                self.black_market_selected_index,
+                self.black_market_toast.clone(),
+            );
+            let details = bm_details
+                .with_player_level(player_level)
+                .with_eridium(self.player_eridium)
+                .with_backpack(self.inventory.used(), self.inventory.capacity())
+                .with_ammo_panel(ammo_panel)
+                .with_health_shield(health_shield)
+                .with_external_thumbnails(false);
+            return (details, VendorThumbPayload::default());
+        }
 
         let equipped_compare = self.loadout.as_ref().and_then(PlayLoadout::active_slot);
         let active_weapon_idx = self.loadout.as_ref().map(|l| l.active);
@@ -1363,12 +1398,109 @@ impl PlayWorld {
         }
     }
 
-    /// Executes one vendor buy/sell confirmation and syncs loadout, ammo, and health side effects.
+    /// Executes one vendor buy/sell confirmation (including Crazy Earl's Black Market Eridium SDU
+    /// upgrades) and syncs loadout, backpack, ammo caps, grenade cap, and health side effects.
     pub(super) fn confirm_open_vendor(
         &mut self,
         frame_world_audio_cues: &mut Vec<WorldAudioCue>,
         frame_arms_action: &mut Option<ArmsAction>,
     ) {
+        if self.is_open_vendor_black_market() {
+            let Some(kind) = self
+                .black_market
+                .rows
+                .get(self.black_market_selected_index)
+                .map(|r| r.kind)
+            else {
+                return;
+            };
+            match self.black_market.try_purchase(kind, &mut self.player_eridium) {
+                Ok(updated) => {
+                    let new_cap = updated.current_capacity;
+                    let tier = updated.current_tier;
+                    let max_tier = updated.max_tier;
+                    match kind {
+                        BlackMarketSduKind::Backpack => {
+                            let target_cap = new_cap as usize;
+                            let cur_cap = self.inventory.capacity();
+                            if target_cap > cur_cap {
+                                let _ = self.inventory.upgrade_capacity(target_cap - cur_cap);
+                            }
+                        }
+                        BlackMarketSduKind::Bank => {}
+                        BlackMarketSduKind::Pistol => {
+                            let idx = family_index(WeaponFamily::Pistol);
+                            self.ammo_caps[idx] = self.ammo_caps[idx].max(new_cap as i32);
+                        }
+                        BlackMarketSduKind::Smg => {
+                            let idx = family_index(WeaponFamily::Smg);
+                            self.ammo_caps[idx] = self.ammo_caps[idx].max(new_cap as i32);
+                        }
+                        BlackMarketSduKind::AssaultRifle => {
+                            let idx = family_index(WeaponFamily::AssaultRifle);
+                            self.ammo_caps[idx] = self.ammo_caps[idx].max(new_cap as i32);
+                        }
+                        BlackMarketSduKind::Shotgun => {
+                            let idx = family_index(WeaponFamily::Shotgun);
+                            self.ammo_caps[idx] = self.ammo_caps[idx].max(new_cap as i32);
+                        }
+                        BlackMarketSduKind::Sniper => {
+                            let idx = family_index(WeaponFamily::SniperRifle);
+                            self.ammo_caps[idx] = self.ammo_caps[idx].max(new_cap as i32);
+                        }
+                        BlackMarketSduKind::RocketLauncher => {
+                            let idx = family_index(WeaponFamily::Launcher);
+                            self.ammo_caps[idx] = self.ammo_caps[idx].max(new_cap as i32);
+                        }
+                        BlackMarketSduKind::Grenade => {
+                            self.grenade_max = self.grenade_max.max(new_cap);
+                            self.inventory.set_grenades(
+                                i32::try_from(self.grenade_count).unwrap_or(0),
+                                i32::try_from(self.grenade_max).unwrap_or(3),
+                            );
+                        }
+                    }
+                    let msg = format!(
+                        "Purchased {} (Tier {tier}/{max_tier} -> {new_cap} {})",
+                        kind.display_name(),
+                        kind.unit_label()
+                    );
+                    self.black_market_toast = Some((msg.clone(), false));
+                    frame_world_audio_cues.push(WorldAudioCue::VendorBuy);
+                    {
+                        let mut stats = self.stats.borrow_mut();
+                        stats.interact_uses = stats.interact_uses.saturating_add(1);
+                    }
+                    if self.echo {
+                        println!(
+                            "black market: {msg} (eridium: {})",
+                            self.player_eridium
+                        );
+                    }
+                }
+                Err(BlackMarketPurchaseError::InsufficientEridium {
+                    required,
+                    available,
+                }) => {
+                    self.black_market_toast = Some((
+                        format!("Need {required} Eridium (have {available})"),
+                        true,
+                    ));
+                    frame_world_audio_cues.push(WorldAudioCue::VendorDenied);
+                }
+                Err(BlackMarketPurchaseError::AlreadyMaxed) => {
+                    self.black_market_toast = Some((
+                        format!("{} already maxed", kind.display_name()),
+                        true,
+                    ));
+                    frame_world_audio_cues.push(WorldAudioCue::VendorDenied);
+                }
+                Err(BlackMarketPurchaseError::UnknownUpgrade) => {
+                    frame_world_audio_cues.push(WorldAudioCue::VendorDenied);
+                }
+            }
+            return;
+        }
         let hp_before = self.host_health;
         let mut ctx = VendorTransactionContext {
             player_money: &mut self.player_money,
@@ -1437,6 +1569,8 @@ impl PlayWorld {
             self.pause_menu.open = false;
             self.fast_travel_menu.open = false;
             if let Some(cue) = self.vendors.open_index(idx) {
+                self.black_market_selected_index = 0;
+                self.black_market_toast = None;
                 frame_world_audio_cues.push(cue);
             }
         }
@@ -1482,6 +1616,8 @@ impl PlayWorld {
             self.pause_menu.open = false;
             self.fast_travel_menu.open = false;
             if let Some(cue) = self.vendors.open_index(idx) {
+                self.black_market_selected_index = 0;
+                self.black_market_toast = None;
                 frame_world_audio_cues.push(cue);
             }
         }

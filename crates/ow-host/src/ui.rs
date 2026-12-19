@@ -4792,6 +4792,410 @@ impl UiCompositor {
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Lane W2-HUD-INTERACT: Borderlands-Style Elemental Floating Combat Callouts & Banner Styling
+//
+// AI-assisted (Antigravity / Gemini 4 Neon).
+//
+// **UNVERIFIED host stand-in scope (AGENTS.md rules 4 & 7):**
+// - Color palette, outline RGBA, scale/pop curves, banner headers (`CRITICAL!`, `RESIST`), lifetime bounds,
+//   rise velocity, and deterministic horizontal pellet jitter are clean-room host stand-ins for floating
+//   combat feedback and have not been confirmed against the running `Borderlands2.exe`.
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Minimum clamped lifetime (seconds) for a floating combat callout (**UNVERIFIED**).
+pub const COMBAT_CALLOUT_MIN_LIFETIME_SEC: f32 = 0.25;
+
+/// Maximum clamped lifetime (seconds) for a floating combat callout (**UNVERIFIED**).
+pub const COMBAT_CALLOUT_MAX_LIFETIME_SEC: f32 = 3.0;
+
+/// Default horizontal spread radius (stage pixels) for simultaneous pellet bursts (**UNVERIFIED**).
+pub const COMBAT_CALLOUT_DEFAULT_JITTER_RADIUS_PX: f32 = 28.0;
+
+/// Maximum horizontal jitter radius clamp (stage pixels; **UNVERIFIED**).
+pub const COMBAT_CALLOUT_MAX_JITTER_RADIUS_PX: f32 = 256.0;
+
+/// Maximum number of floating combat callouts evaluated in one batch by default (**UNVERIFIED**).
+pub const COMBAT_CALLOUT_DEFAULT_MAX_VISIBLE: usize = 64;
+
+/// Floating combat popup visual category (**UNVERIFIED** host stand-in presets).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CombatCalloutKind {
+    Normal,
+    Critical,
+    Fire,
+    Shock,
+    Corrosive,
+    Slag,
+    Explosive,
+    Heal,
+    Resist,
+}
+
+/// Visual styling preset for one [`CombatCalloutKind`] (**UNVERIFIED** host stand-in palette & scales).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CombatCalloutStyle {
+    pub kind: CombatCalloutKind,
+    /// Primary sRGB fill RGBA (`0..=255`).
+    pub fill_srgb: [u8; 4],
+    /// High-contrast dark ink outline RGBA (`0..=255`).
+    pub outline_srgb: [u8; 4],
+    /// Optional uppercase banner above the number (`Some("CRITICAL!")` / `Some("RESIST")`).
+    pub banner_text: Option<&'static str>,
+    /// Optional banner tint RGBA when `banner_text` is `Some`.
+    pub banner_color_srgb: Option<[u8; 4]>,
+    /// Settled display scale multiplier (`1.0` = baseline damage number).
+    pub base_scale: f32,
+    /// Initial impact pop scale multiplier decaying smoothly toward `base_scale`.
+    pub pop_peak_scale: f32,
+    /// Default total popup lifetime in seconds.
+    pub lifetime_sec: f32,
+    /// Upward drift speed in `1280x720` stage pixels per second.
+    pub rise_px_per_sec: f32,
+}
+
+impl CombatCalloutKind {
+    /// Returns the static color, banner, scale, and lifetime preset for this callout kind (**UNVERIFIED**).
+    pub const fn style(self) -> CombatCalloutStyle {
+        const INK_OUTLINE: [u8; 4] = [14, 14, 18, 245];
+        match self {
+            Self::Normal => CombatCalloutStyle {
+                kind: self,
+                fill_srgb: [245, 245, 245, 255],
+                outline_srgb: INK_OUTLINE,
+                banner_text: None,
+                banner_color_srgb: None,
+                base_scale: 1.0,
+                pop_peak_scale: 1.24,
+                lifetime_sec: 1.15,
+                rise_px_per_sec: 46.0,
+            },
+            Self::Critical => CombatCalloutStyle {
+                kind: self,
+                fill_srgb: [255, 64, 52, 255],
+                outline_srgb: INK_OUTLINE,
+                banner_text: Some("CRITICAL!"),
+                banner_color_srgb: Some([255, 224, 72, 255]),
+                base_scale: 1.45,
+                pop_peak_scale: 1.82,
+                lifetime_sec: 1.35,
+                rise_px_per_sec: 54.0,
+            },
+            Self::Fire => CombatCalloutStyle {
+                kind: self,
+                fill_srgb: [255, 118, 36, 255],
+                outline_srgb: INK_OUTLINE,
+                banner_text: None,
+                banner_color_srgb: None,
+                base_scale: 1.06,
+                pop_peak_scale: 1.30,
+                lifetime_sec: 1.15,
+                rise_px_per_sec: 48.0,
+            },
+            Self::Shock => CombatCalloutStyle {
+                kind: self,
+                fill_srgb: [88, 206, 255, 255],
+                outline_srgb: INK_OUTLINE,
+                banner_text: None,
+                banner_color_srgb: None,
+                base_scale: 1.06,
+                pop_peak_scale: 1.30,
+                lifetime_sec: 1.15,
+                rise_px_per_sec: 48.0,
+            },
+            Self::Corrosive => CombatCalloutStyle {
+                kind: self,
+                fill_srgb: [108, 238, 66, 255],
+                outline_srgb: INK_OUTLINE,
+                banner_text: None,
+                banner_color_srgb: None,
+                base_scale: 1.06,
+                pop_peak_scale: 1.30,
+                lifetime_sec: 1.15,
+                rise_px_per_sec: 48.0,
+            },
+            Self::Slag => CombatCalloutStyle {
+                kind: self,
+                fill_srgb: [188, 86, 255, 255],
+                outline_srgb: INK_OUTLINE,
+                banner_text: None,
+                banner_color_srgb: None,
+                base_scale: 1.08,
+                pop_peak_scale: 1.34,
+                lifetime_sec: 1.20,
+                rise_px_per_sec: 48.0,
+            },
+            Self::Explosive => CombatCalloutStyle {
+                kind: self,
+                fill_srgb: [255, 214, 56, 255],
+                outline_srgb: INK_OUTLINE,
+                banner_text: None,
+                banner_color_srgb: None,
+                base_scale: 1.14,
+                pop_peak_scale: 1.42,
+                lifetime_sec: 1.25,
+                rise_px_per_sec: 50.0,
+            },
+            Self::Heal => CombatCalloutStyle {
+                kind: self,
+                fill_srgb: [78, 242, 148, 255],
+                outline_srgb: INK_OUTLINE,
+                banner_text: None,
+                banner_color_srgb: None,
+                base_scale: 0.96,
+                pop_peak_scale: 1.18,
+                lifetime_sec: 1.05,
+                rise_px_per_sec: 42.0,
+            },
+            Self::Resist => CombatCalloutStyle {
+                kind: self,
+                fill_srgb: [168, 194, 214, 255],
+                outline_srgb: INK_OUTLINE,
+                banner_text: Some("RESIST"),
+                banner_color_srgb: Some([198, 218, 234, 255]),
+                base_scale: 0.88,
+                pop_peak_scale: 1.04,
+                lifetime_sec: 1.00,
+                rise_px_per_sec: 36.0,
+            },
+        }
+    }
+
+    /// Hex color string matching [`Self::style`]'s `fill_srgb` (**UNVERIFIED**).
+    pub const fn fill_hex(self) -> &'static str {
+        match self {
+            Self::Normal => "#F5F5F5",
+            Self::Critical => "#FF4034",
+            Self::Fire => "#FF7624",
+            Self::Shock => "#58CEFF",
+            Self::Corrosive => "#6CEE42",
+            Self::Slag => "#BC56FF",
+            Self::Explosive => "#FFD638",
+            Self::Heal => "#4EF294",
+            Self::Resist => "#A8C2D6",
+        }
+    }
+
+    /// Formats a sanitized combat number string (e.g., `"+48"` for `Heal`, `"420"` for damage,
+    /// `"RESIST"` when `Resist` carries zero/tiny damage).
+    pub fn format_number_text(self, amount: f32) -> String {
+        let clamped = if amount.is_finite() {
+            amount.abs().min(999_999_999.0)
+        } else {
+            0.0
+        };
+        let rounded = clamped.round() as u64;
+        match self {
+            Self::Heal => format!("+{}", rounded.max(1)),
+            Self::Resist if rounded == 0 => "RESIST".to_string(),
+            _ => rounded.to_string(),
+        }
+    }
+}
+
+fn splitmix64_callout(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// Computes a deterministic, non-overlapping horizontal pixel offset in `[-spread_radius_px, +spread_radius_px]`
+/// for simultaneous shotgun / SMG pellets sharing the same hit coordinate (**UNVERIFIED** host stand-in).
+///
+/// Uses a 16-slot outward-alternating fan combined with a bounded deterministic micro-jitter from
+/// `(burst_seed, pellet_index)` so consecutive pellets (`0..10`) are guaranteed separated by at least
+/// `0.13 * spread_radius_px` and never stack invisibly on the same pixel. Returns `0.0` on non-finite
+/// or non-positive `spread_radius_px`.
+pub fn combat_callout_horizontal_jitter_px(
+    burst_seed: u64,
+    pellet_index: u32,
+    spread_radius_px: f32,
+) -> f32 {
+    if !spread_radius_px.is_finite() || spread_radius_px <= 0.0 {
+        return 0.0;
+    }
+    const SLOTS: [f32; 16] = [
+        0.10, -0.30, 0.50, -0.70, 0.90, -0.10, 0.30, -0.50,
+        0.70, -0.90, 0.20, -0.40, 0.60, -0.80, -0.20, 0.40,
+    ];
+    let radius = spread_radius_px.min(COMBAT_CALLOUT_MAX_JITTER_RADIUS_PX);
+    let sign = if (splitmix64_callout(burst_seed) & 1) == 0 {
+        1.0_f32
+    } else {
+        -1.0_f32
+    };
+    let slot_base = SLOTS[(pellet_index as usize) % SLOTS.len()] * sign;
+    let h = splitmix64_callout(
+        burst_seed ^ (u64::from(pellet_index).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+    );
+    // Map upper 24 bits deterministically into [-0.035, +0.035].
+    let unit = ((h >> 40) as f32) / ((1u32 << 24) as f32);
+    let micro = (unit * 2.0 - 1.0) * 0.035;
+    ((slot_base + micro).clamp(-1.0, 1.0)) * radius
+}
+
+/// Input specification for evaluating one floating combat callout (**UNVERIFIED** host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CombatCalloutSpec {
+    pub kind: CombatCalloutKind,
+    pub amount: f32,
+    pub anchor_px: [f32; 2],
+    pub age_sec: f32,
+    /// Optional lifetime override (clamped to `[COMBAT_CALLOUT_MIN_LIFETIME_SEC, COMBAT_CALLOUT_MAX_LIFETIME_SEC]`).
+    pub lifetime_sec: Option<f32>,
+    /// Deterministic burst identifier shared by simultaneous pellets from one shot.
+    pub burst_seed: u64,
+    /// 0-based index of this pellet/hit within the burst.
+    pub pellet_index: u32,
+    /// Horizontal spread radius in pixels (`0.0` disables jitter).
+    pub jitter_radius_px: f32,
+    /// True for periodic elemental DoT ticks (renders slightly smaller than direct impacts).
+    pub is_dot: bool,
+}
+
+impl CombatCalloutSpec {
+    /// Creates a direct-hit floating combat callout spec with default pellet jitter radius.
+    pub fn new(kind: CombatCalloutKind, amount: f32, anchor_px: [f32; 2], age_sec: f32) -> Self {
+        Self {
+            kind,
+            amount,
+            anchor_px,
+            age_sec,
+            lifetime_sec: None,
+            burst_seed: 0,
+            pellet_index: 0,
+            jitter_radius_px: COMBAT_CALLOUT_DEFAULT_JITTER_RADIUS_PX,
+            is_dot: false,
+        }
+    }
+
+    pub fn with_burst(mut self, burst_seed: u64, pellet_index: u32) -> Self {
+        self.burst_seed = burst_seed;
+        self.pellet_index = pellet_index;
+        self
+    }
+
+    pub fn with_lifetime(mut self, lifetime_sec: f32) -> Self {
+        self.lifetime_sec = Some(lifetime_sec);
+        self
+    }
+
+    pub fn with_jitter_radius(mut self, radius_px: f32) -> Self {
+        self.jitter_radius_px = radius_px;
+        self
+    }
+
+    pub fn with_dot(mut self, is_dot: bool) -> Self {
+        self.is_dot = is_dot;
+        self
+    }
+}
+
+/// Evaluated, finite screen-space styling output for one active floating combat callout (**UNVERIFIED**).
+#[derive(Debug, Clone, PartialEq)]
+pub struct EvaluatedCombatCallout {
+    pub kind: CombatCalloutKind,
+    pub style: CombatCalloutStyle,
+    pub number_text: String,
+    pub banner_text: Option<&'static str>,
+    pub screen_pos_px: [f32; 2],
+    pub scale: f32,
+    pub alpha: f32,
+    pub normalized_age: f32,
+}
+
+/// Evaluates one [`CombatCalloutSpec`] into finite screen-space coordinates, impact pop scale, fade alpha,
+/// and formatted text/banner (**UNVERIFIED** host stand-in).
+///
+/// Returns `None` on non-finite `anchor_px`, `age_sec`, or `amount`, negative `age_sec`, or expired callouts.
+pub fn evaluate_combat_callout(spec: &CombatCalloutSpec) -> Option<EvaluatedCombatCallout> {
+    if !spec.anchor_px[0].is_finite()
+        || !spec.anchor_px[1].is_finite()
+        || !spec.age_sec.is_finite()
+        || spec.age_sec < 0.0
+        || !spec.amount.is_finite()
+    {
+        return None;
+    }
+
+    let style = spec.kind.style();
+    let lifetime = match spec.lifetime_sec {
+        Some(lt) if lt.is_finite() && lt > 0.0 => {
+            lt.clamp(COMBAT_CALLOUT_MIN_LIFETIME_SEC, COMBAT_CALLOUT_MAX_LIFETIME_SEC)
+        }
+        _ => style
+            .lifetime_sec
+            .clamp(COMBAT_CALLOUT_MIN_LIFETIME_SEC, COMBAT_CALLOUT_MAX_LIFETIME_SEC),
+    };
+    if spec.age_sec >= lifetime {
+        return None;
+    }
+
+    let norm_age = (spec.age_sec / lifetime).clamp(0.0, 1.0);
+    let jitter_x =
+        combat_callout_horizontal_jitter_px(spec.burst_seed, spec.pellet_index, spec.jitter_radius_px);
+    // Ease-out upward drift: quick initial lift that decelerates gently.
+    let rise_progress = 1.0 - (1.0 - norm_age) * (1.0 - norm_age);
+    let rise_px = style.rise_px_per_sec * lifetime * rise_progress;
+    let screen_pos_px = [spec.anchor_px[0] + jitter_x, spec.anchor_px[1] - rise_px];
+    if !screen_pos_px[0].is_finite() || !screen_pos_px[1].is_finite() {
+        return None;
+    }
+
+    // Brief impact pop over the first 18% of lifetime decaying smoothly to base_scale.
+    let pop_t = (norm_age / 0.18).clamp(0.0, 1.0);
+    let mut scale = style.pop_peak_scale + (style.base_scale - style.pop_peak_scale) * pop_t;
+    if spec.is_dot {
+        scale *= 0.82;
+    }
+    let alpha = if norm_age <= 0.65 {
+        1.0
+    } else {
+        ((1.0 - norm_age) / 0.35).clamp(0.0, 1.0)
+    };
+
+    Some(EvaluatedCombatCallout {
+        kind: spec.kind,
+        style,
+        number_text: spec.kind.format_number_text(spec.amount),
+        banner_text: style.banner_text,
+        screen_pos_px,
+        scale,
+        alpha,
+        normalized_age: norm_age,
+    })
+}
+
+/// Evaluates a slice of [`CombatCalloutSpec`] entries, dropping invalid/expired entries and capping output
+/// to `max_visible` (preserving `Critical` hits and freshest callouts first deterministically; **UNVERIFIED**).
+pub fn evaluate_combat_callout_batch(
+    specs: &[CombatCalloutSpec],
+    max_visible: usize,
+) -> Vec<EvaluatedCombatCallout> {
+    if max_visible == 0 || specs.is_empty() {
+        return Vec::new();
+    }
+    let mut active: Vec<(usize, EvaluatedCombatCallout)> = specs
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, s)| evaluate_combat_callout(s).map(|ev| (idx, ev)))
+        .collect();
+    if active.len() > max_visible {
+        active.sort_by(|(idx_a, a), (idx_b, b)| {
+            let crit_a = matches!(a.kind, CombatCalloutKind::Critical);
+            let crit_b = matches!(b.kind, CombatCalloutKind::Critical);
+            crit_b
+                .cmp(&crit_a)
+                .then_with(|| a.normalized_age.total_cmp(&b.normalized_age))
+                .then_with(|| idx_a.cmp(idx_b))
+        });
+        active.truncate(max_visible);
+    }
+    active.into_iter().map(|(_, ev)| ev).collect()
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -5909,5 +6313,129 @@ mod stage_layout_tests {
             validation_err.is_none(),
             "expected 0 wgpu validation errors in hud warp pipeline, got {validation_err:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod combat_callout_styling_tests {
+    use super::*;
+
+    #[test]
+    fn all_nine_combat_callout_presets_have_distinct_colors_and_expected_banners() {
+        let kinds = [
+            CombatCalloutKind::Normal,
+            CombatCalloutKind::Critical,
+            CombatCalloutKind::Fire,
+            CombatCalloutKind::Shock,
+            CombatCalloutKind::Corrosive,
+            CombatCalloutKind::Slag,
+            CombatCalloutKind::Explosive,
+            CombatCalloutKind::Heal,
+            CombatCalloutKind::Resist,
+        ];
+        let mut seen_fills = std::collections::BTreeSet::new();
+        for kind in kinds {
+            let style = kind.style();
+            assert!(seen_fills.insert(style.fill_srgb), "duplicate color for {kind:?}");
+            assert!(style.base_scale > 0.0 && style.pop_peak_scale >= style.base_scale);
+            assert!(
+                (COMBAT_CALLOUT_MIN_LIFETIME_SEC..=COMBAT_CALLOUT_MAX_LIFETIME_SEC)
+                    .contains(&style.lifetime_sec)
+            );
+            assert!(kind.fill_hex().starts_with('#') && kind.fill_hex().len() == 7);
+        }
+        assert_eq!(CombatCalloutKind::Critical.style().banner_text, Some("CRITICAL!"));
+        assert_eq!(CombatCalloutKind::Resist.style().banner_text, Some("RESIST"));
+        assert_eq!(CombatCalloutKind::Fire.style().banner_text, None);
+        assert_eq!(CombatCalloutKind::Heal.format_number_text(42.4), "+42");
+        assert_eq!(CombatCalloutKind::Resist.format_number_text(0.0), "RESIST");
+    }
+
+    #[test]
+    fn simultaneous_shotgun_pellets_spread_deterministically_without_pixel_overlap() {
+        let radius = COMBAT_CALLOUT_DEFAULT_JITTER_RADIUS_PX;
+        let offsets: Vec<f32> = (0..10)
+            .map(|pellet| combat_callout_horizontal_jitter_px(0x1234_ABCD, pellet, radius))
+            .collect();
+        // Deterministic across repeated calls.
+        for (idx, &off) in offsets.iter().enumerate() {
+            assert_eq!(
+                off,
+                combat_callout_horizontal_jitter_px(0x1234_ABCD, idx as u32, radius)
+            );
+            assert!(off.is_finite() && off.abs() <= radius);
+        }
+        // Every pair of pellets in a 10-pellet burst stays clearly separated (>= 3.5 px at 28 px radius).
+        for i in 0..offsets.len() {
+            for j in (i + 1)..offsets.len() {
+                let sep = (offsets[i] - offsets[j]).abs();
+                assert!(
+                    sep >= 3.5,
+                    "pellets {i} ({}) and {j} ({}) overlapped too closely (sep={sep})",
+                    offsets[i],
+                    offsets[j]
+                );
+            }
+        }
+        // Non-finite or non-positive spread radius returns 0.0 safely.
+        assert_eq!(combat_callout_horizontal_jitter_px(7, 0, f32::NAN), 0.0);
+        assert_eq!(combat_callout_horizontal_jitter_px(7, 0, f32::INFINITY), 0.0);
+        assert_eq!(combat_callout_horizontal_jitter_px(7, 0, -5.0), 0.0);
+    }
+
+    #[test]
+    fn evaluate_combat_callout_clamps_lifetime_sanitizes_nan_and_computes_pop_fade() {
+        // Non-finite / negative / expired inputs return None.
+        assert!(evaluate_combat_callout(&CombatCalloutSpec::new(
+            CombatCalloutKind::Fire,
+            f32::NAN,
+            [640.0, 360.0],
+            0.1
+        ))
+        .is_none());
+        assert!(evaluate_combat_callout(&CombatCalloutSpec::new(
+            CombatCalloutKind::Shock,
+            50.0,
+            [f32::INFINITY, 360.0],
+            0.1
+        ))
+        .is_none());
+        assert!(evaluate_combat_callout(&CombatCalloutSpec::new(
+            CombatCalloutKind::Slag,
+            50.0,
+            [640.0, 360.0],
+            -0.05
+        ))
+        .is_none());
+        assert!(evaluate_combat_callout(&CombatCalloutSpec::new(
+            CombatCalloutKind::Normal,
+            50.0,
+            [640.0, 360.0],
+            1.15
+        ))
+        .is_none());
+
+        // Extreme lifetime clamps cleanly to COMBAT_CALLOUT_MAX_LIFETIME_SEC (3.0s).
+        let clamped_spec = CombatCalloutSpec::new(CombatCalloutKind::Critical, 999.0, [640.0, 360.0], 0.0)
+            .with_lifetime(999.0);
+        let at_start = evaluate_combat_callout(&clamped_spec).expect("valid start");
+        assert_eq!(at_start.banner_text, Some("CRITICAL!"));
+        assert_eq!(at_start.number_text, "999");
+        assert!((at_start.scale - CombatCalloutKind::Critical.style().pop_peak_scale).abs() < 1e-5);
+        assert!((at_start.alpha - 1.0).abs() < 1e-5);
+
+        let expired_clamped = CombatCalloutSpec::new(CombatCalloutKind::Critical, 999.0, [640.0, 360.0], 3.01)
+            .with_lifetime(999.0);
+        assert!(evaluate_combat_callout(&expired_clamped).is_none());
+
+        // Batch cap prioritizes Critical hits over older Normal ticks.
+        let batch = vec![
+            CombatCalloutSpec::new(CombatCalloutKind::Normal, 12.0, [600.0, 300.0], 0.5),
+            CombatCalloutSpec::new(CombatCalloutKind::Corrosive, 18.0, [600.0, 300.0], 0.4).with_dot(true),
+            CombatCalloutSpec::new(CombatCalloutKind::Critical, 250.0, [600.0, 300.0], 0.6),
+        ];
+        let out = evaluate_combat_callout_batch(&batch, 1);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].kind, CombatCalloutKind::Critical);
     }
 }

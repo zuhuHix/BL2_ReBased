@@ -8580,6 +8580,7 @@ fn parity_wire_campaign_start_profile_glacial_hud_and_sanctuary_preservation() {
         boom_bewm_arena: Some([1850.0, 320.0, 45.0]),
         captain_flynt_arena: Some([3200.0, -260.0, 90.0]),
         liars_berg_switch: Some([1150.0, 180.0, 50.0]),
+        ..Default::default()
     };
     let mut ch2_sim = PlayWorld::new(
         world(),

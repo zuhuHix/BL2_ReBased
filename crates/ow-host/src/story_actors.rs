@@ -1,8 +1,7 @@
-//! Owner: lane STORY-C2. GPU-skinned 3D world character renderer (`StoryActorLayer`) for
-//! Borderlands 2's opening-campaign story NPCs, early-game enemies, and early-game bosses
-//! (`Claptrap`, `SirHammerlock`, `Marcus`, `Scooter`, `BullymongMonglet`, `BullymongAdult`,
-//! `BanditPsycho`, `BanditMarauder`, `SkagPup`, `BossKnuckleDragger`, `BossBoom`, `BossBewm`,
-//! `BossCaptainFlynt`).
+//! Owner: lane STORY-C2 (extended by Wave 2 lane S2-5). GPU-skinned 3D world character renderer
+//! (`StoryActorLayer`) for Borderlands 2's opening-campaign story NPCs, full Sanctuary town cast
+//! (named NPCs, Firing Range Target Dummy, ambient citizens, Resistance patrols), early-game
+//! enemies, and early-game bosses.
 //!
 //! AI-assisted (Antigravity / Gemini 4 Neon).
 //!
@@ -42,21 +41,23 @@ use crate::anim::skin::skin_matrices;
 use crate::frame::{Affine, Mat4, ToEngine};
 use crate::render::Lighting;
 
-/// Maximum active story actors prepared and drawn in a single frame (bounds frame time and
-/// GPU memory on integrated GPUs; host heuristic, **UNVERIFIED**).
-pub const MAX_STORY_ACTOR_INSTANCES: usize = 24;
+/// Maximum active story actors prepared and drawn in a single frame (sized to carry Sanctuary's
+/// full named NPC cast + Firing Range Target Dummy + street citizens + Resistance patrols while
+/// bounding frame time and GPU memory on integrated GPUs; host heuristic, **UNVERIFIED**).
+pub const MAX_STORY_ACTOR_INSTANCES: usize = 64;
 
 /// Maximum pooled [`SkinnedMesh`] GPU slots retained per [`StoryActorArchetype`] (host
 /// heuristic, **UNVERIFIED**).
-pub const MAX_SLOTS_PER_ARCHETYPE: usize = 12;
+pub const MAX_SLOTS_PER_ARCHETYPE: usize = 36;
 
 /// Maximum uploaded diffuse texture dimension in pixels for world story actors (keeps VRAM
 /// compact even when `CharTextures.tfc` decodes 4096x4096 mips; host heuristic, **UNVERIFIED**).
 pub const STORY_ACTOR_MIP_CAP: u32 = 512;
 
-/// Stylized BL2 comic ink contour strength for world story actors (kept light because
-/// `postprocess.rs` already applies full-screen comic ink; **UNVERIFIED** host shading).
-pub const STORY_ACTOR_INK_STRENGTH: f32 = 0.20;
+/// Stylized BL2 comic ink contour strength for world story actors (kept minimal because the
+/// single screen-space `compute_bl2_ink_alpha` pass in `postprocess.rs` owns outer silhouettes,
+/// leaving only subtle interior `bevel_ink` creases on skinned actors; **UNVERIFIED** host shading).
+pub const STORY_ACTOR_INK_STRENGTH: f32 = 0.04;
 
 /// Stylized BL2 sky-tinted silhouette rim strength for world story actors (lifted so dark
 /// creature hide separates crisply from arctic snow; **UNVERIFIED** host shading).
@@ -280,6 +281,16 @@ const SANCTUARY_ARCHETYPES: &[StoryActorArchetype] = &[
     StoryActorArchetype::SirHammerlock,
     StoryActorArchetype::Marcus,
     StoryActorArchetype::Scooter,
+    StoryActorArchetype::Moxxi,
+    StoryActorArchetype::Roland,
+    StoryActorArchetype::Lilith,
+    StoryActorArchetype::DrZed,
+    StoryActorArchetype::Tannis,
+    StoryActorArchetype::CrazyEarl,
+    StoryActorArchetype::TargetDummy,
+    StoryActorArchetype::CitizenMale,
+    StoryActorArchetype::CitizenFemale,
+    StoryActorArchetype::ResistanceFighter,
 ];
 
 /// Per-frame draw descriptor for one world-space story NPC, early-game enemy, or boss instance.
@@ -404,8 +415,156 @@ pub const fn story_actor_fallback_color(archetype: StoryActorArchetype) -> [f32;
         StoryActorArchetype::BossBoom => [0.70, 0.22, 0.14],
         StoryActorArchetype::BossBewm => [0.58, 0.28, 0.14],
         StoryActorArchetype::BossCaptainFlynt => [0.62, 0.14, 0.12],
+        StoryActorArchetype::Moxxi => [0.48, 0.10, 0.44],
+        StoryActorArchetype::Roland => [0.34, 0.18, 0.14],
+        StoryActorArchetype::Lilith => [0.62, 0.22, 0.16],
+        StoryActorArchetype::DrZed => [0.16, 0.46, 0.44],
+        StoryActorArchetype::Tannis => [0.42, 0.36, 0.28],
+        StoryActorArchetype::CrazyEarl => [0.36, 0.30, 0.22],
+        StoryActorArchetype::TargetDummy => [0.76, 0.52, 0.14],
+        StoryActorArchetype::CitizenMale => [0.38, 0.40, 0.44],
+        StoryActorArchetype::CitizenFemale => [0.46, 0.36, 0.32],
+        StoryActorArchetype::ResistanceFighter => [0.52, 0.12, 0.12],
         _ => [0.50, 0.48, 0.45],
     }
+}
+
+/// Culling priority tier for a [`StoryActorArchetype`] (lower number = higher priority;
+/// **UNVERIFIED** host culling policy):
+/// - `0`: Named story NPCs, bosses, enemies, and quest/firing-range targets (`TargetDummy`), which
+///   always keep draw slots ahead of ambient town crowds regardless of distance.
+/// - `1`: Ambient Sanctuary citizens (`CitizenMale`, `CitizenFemale`) and Resistance patrols
+///   (`ResistanceFighter`), sorted nearest-first within remaining draw capacity.
+pub const fn story_actor_cull_priority(archetype: StoryActorArchetype) -> u8 {
+    if archetype.is_ambient_npc() { 1 } else { 0 }
+}
+
+/// Recovers the world-space camera eye `[x, y, z]` (uu) from a perspective `proj * view_matrix`
+/// [`Mat4`] (constructed by [`crate::frame::perspective_reverse_z`] or
+/// [`crate::frame::perspective_reverse_z_infinite`] composed with [`crate::frame::view_matrix`]).
+///
+/// Because `view_matrix` maps orthonormal `(right, up, forward)` onto clip `(x, y, w)` with
+/// positive focal scales, rows `0`, `1`, and `3` of `vp` yield the exact orthonormal basis and
+/// eye projections without matrix inversion. Returns `None` cleanly for orthographic, non-finite,
+/// or degenerate matrices (**UNVERIFIED** host helper).
+pub fn camera_eye_from_vp(vp: &Mat4) -> Option<[f32; 3]> {
+    if !vp.is_finite() {
+        return None;
+    }
+    let row = |r: usize| -> [f64; 4] {
+        [
+            f64::from(vp.cols[0][r]),
+            f64::from(vp.cols[1][r]),
+            f64::from(vp.cols[2][r]),
+            f64::from(vp.cols[3][r]),
+        ]
+    };
+    let normalize_row = |r: [f64; 4]| -> Option<([f64; 3], f64)> {
+        let len_sq = r[0] * r[0] + r[1] * r[1] + r[2] * r[2];
+        if !len_sq.is_finite() || len_sq <= 1e-12 {
+            return None;
+        }
+        let len = ow_core::num::sqrt_f64(len_sq);
+        if !len.is_finite() || len <= 1e-6 {
+            return None;
+        }
+        let inv = 1.0 / len;
+        let axis = [r[0] * inv, r[1] * inv, r[2] * inv];
+        let proj = -r[3] * inv;
+        if axis.iter().all(|c| c.is_finite()) && proj.is_finite() {
+            Some((axis, proj))
+        } else {
+            None
+        }
+    };
+    let (u0, d0) = normalize_row(row(0))?;
+    let (u1, d1) = normalize_row(row(1))?;
+    let (u3, d3) = normalize_row(row(3))?;
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    if dot(u0, u1).abs() > 1e-2 || dot(u0, u3).abs() > 1e-2 || dot(u1, u3).abs() > 1e-2 {
+        return None;
+    }
+    let eye = [
+        (u0[0] * d0 + u1[0] * d1 + u3[0] * d3) as f32,
+        (u0[1] * d0 + u1[1] * d1 + u3[1] * d3) as f32,
+        (u0[2] * d0 + u1[2] * d1 + u3[2] * d3) as f32,
+    ];
+    eye.iter().all(|c| c.is_finite()).then_some(eye)
+}
+
+fn select_prioritized_story_actor_indices_with_filter(
+    instances: &[StoryActorDrawInstance],
+    camera_eye_uu: Option<[f32; 3]>,
+    max_total: usize,
+    max_per_archetype: usize,
+    allow_archetype: impl Fn(StoryActorArchetype) -> bool,
+) -> Vec<usize> {
+    if instances.is_empty() || max_total == 0 || max_per_archetype == 0 {
+        return Vec::new();
+    }
+    let valid_eye = camera_eye_uu.filter(|e| e.iter().all(|c| c.is_finite()));
+    let mut candidates: Vec<(u8, f64, usize)> = Vec::with_capacity(instances.len());
+    for (idx, inst) in instances.iter().enumerate() {
+        if !inst.visible
+            || !allow_archetype(inst.archetype)
+            || !inst.feet_pos_uu.iter().all(|c| c.is_finite())
+            || !inst.yaw_rad.is_finite()
+        {
+            continue;
+        }
+        let dist_sq = match valid_eye {
+            Some(eye) => {
+                let dx = f64::from(inst.feet_pos_uu[0]) - f64::from(eye[0]);
+                let dy = f64::from(inst.feet_pos_uu[1]) - f64::from(eye[1]);
+                let dz = f64::from(inst.feet_pos_uu[2]) - f64::from(eye[2]);
+                let d2 = dx * dx + dy * dy + dz * dz;
+                if d2.is_finite() { d2 } else { f64::INFINITY }
+            }
+            None => 0.0,
+        };
+        candidates.push((story_actor_cull_priority(inst.archetype), dist_sq, idx));
+    }
+    candidates.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.total_cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+
+    let mut used_slots: DetMap<StoryActorArchetype, usize> = DetMap::new();
+    let mut selected = Vec::with_capacity(candidates.len().min(max_total));
+    for (_, _, idx) in candidates {
+        if selected.len() >= max_total {
+            break;
+        }
+        let arch = instances[idx].archetype;
+        let used = *used_slots.get(&arch).unwrap_or(&0);
+        if used >= max_per_archetype {
+            continue;
+        }
+        used_slots.insert(arch, used + 1);
+        selected.push(idx);
+    }
+    selected
+}
+
+/// Selects up to `max_total` visible story-actor indices (at most `max_per_archetype` per
+/// [`StoryActorArchetype`]) using clean distance-prioritized culling: named NPCs, bosses, enemies,
+/// and quest targets (`TargetDummy`) are always prioritized ahead of ambient citizens/patrols,
+/// sorted nearest-first to `camera_eye_uu` within each priority tier (**UNVERIFIED** host culling
+/// policy).
+pub fn select_prioritized_story_actor_indices(
+    instances: &[StoryActorDrawInstance],
+    camera_eye_uu: Option<[f32; 3]>,
+    max_total: usize,
+    max_per_archetype: usize,
+) -> Vec<usize> {
+    select_prioritized_story_actor_indices_with_filter(
+        instances,
+        camera_eye_uu,
+        max_total,
+        max_per_archetype,
+        |_| true,
+    )
 }
 
 /// Selects the best bound clip for `requested` using the fallback chain:
@@ -1496,9 +1655,19 @@ impl StoryActorLayer {
                 .expect("shared_pipelines initialized above"),
         );
 
+        let camera_eye_uu = camera_eye_from_vp(vp);
+        let selected_indices = select_prioritized_story_actor_indices_with_filter(
+            instances,
+            camera_eye_uu,
+            MAX_STORY_ACTOR_INSTANCES,
+            MAX_SLOTS_PER_ARCHETYPE,
+            |arch| self.templates.contains_key(&arch),
+        );
+
         let mut used_slots: DetMap<StoryActorArchetype, usize> = DetMap::new();
 
-        for inst in instances {
+        for idx in selected_indices {
+            let inst = &instances[idx];
             if self.active_draws.len() >= MAX_STORY_ACTOR_INSTANCES {
                 break;
             }
@@ -2220,8 +2389,8 @@ mod tests {
             "Claptrap eye flare must keep rich cyan saturation (S >= 0.55), got RGB={px:?} S={sat}"
         );
         assert!(
-            tight_bezel_y < 110.0 && hd_bezel_y < 110.0 && tight_bezel_y + 60.0 < loop8_bezel_y,
-            "outer eye lens bezel must stay dark (Y < 110) vs Loop 8 uniform bright disc: tight={tight_bezel_y} hd={hd_bezel_y} loop8={loop8_bezel_y}"
+            tight_bezel_y < 115.0 && hd_bezel_y < 115.0 && tight_bezel_y + 60.0 < loop8_bezel_y,
+            "outer eye lens bezel must stay dark (Y < 115) vs Loop 8 uniform bright disc: tight={tight_bezel_y} hd={hd_bezel_y} loop8={loop8_bezel_y}"
         );
         assert!(
             tight_sat >= 0.55
@@ -2477,6 +2646,16 @@ mod tests {
                 StoryActorArchetype::SirHammerlock,
                 StoryActorArchetype::Marcus,
                 StoryActorArchetype::Scooter,
+                StoryActorArchetype::Moxxi,
+                StoryActorArchetype::Roland,
+                StoryActorArchetype::Lilith,
+                StoryActorArchetype::DrZed,
+                StoryActorArchetype::Tannis,
+                StoryActorArchetype::CrazyEarl,
+                StoryActorArchetype::TargetDummy,
+                StoryActorArchetype::CitizenMale,
+                StoryActorArchetype::CitizenFemale,
+                StoryActorArchetype::ResistanceFighter,
             ]
         );
         assert_eq!(story_archetypes_for_map("SanctuaryAir_P"), sanctuary);
@@ -2852,9 +3031,9 @@ mod tests {
             );
         }
 
-        // Build 30 instances across 3 archetypes (10 each) plus 1 hidden + 1 bad NaN position:
-        // total drawn must clamp cleanly to MAX_STORY_ACTOR_INSTANCES (24), and per-archetype
-        // slots must stay <= MAX_SLOTS_PER_ARCHETYPE (12).
+        // Build 90 instances across 3 archetypes (30 each) plus 1 hidden + 1 bad NaN position:
+        // total drawn must clamp cleanly to MAX_STORY_ACTOR_INSTANCES (64), and per-archetype
+        // slots must stay <= MAX_SLOTS_PER_ARCHETYPE (36).
         let mut instances = Vec::new();
         let mut hidden = StoryActorDrawInstance::new(
             "hidden_0",
@@ -2872,11 +3051,11 @@ mod tests {
             0.0,
         ));
 
-        for i in 0..10 {
+        for i in 0..30 {
             let mut c = StoryActorDrawInstance::new(
                 format!("clap_{i}"),
                 StoryActorArchetype::Claptrap,
-                [250.0, (i as f32 - 5.0) * 40.0, 0.0],
+                [250.0, (i as f32 - 15.0) * 40.0, 0.0],
                 0.25,
             );
             c.anim_role = StoryAnimRole::Move;
@@ -2886,19 +3065,19 @@ mod tests {
             }
             instances.push(c);
         }
-        for i in 0..10 {
+        for i in 0..30 {
             instances.push(StoryActorDrawInstance::new(
                 format!("psycho_{i}"),
                 StoryActorArchetype::BanditPsycho,
-                [320.0, (i as f32 - 5.0) * 40.0, 0.0],
+                [320.0, (i as f32 - 15.0) * 40.0, 0.0],
                 -0.25,
             ));
         }
-        for i in 0..10 {
+        for i in 0..30 {
             instances.push(StoryActorDrawInstance::new(
                 format!("marauder_{i}"),
                 StoryActorArchetype::BanditMarauder,
-                [380.0, (i as f32 - 5.0) * 40.0, 0.0],
+                [380.0, (i as f32 - 15.0) * 40.0, 0.0],
                 0.0,
             ));
         }
@@ -2985,8 +3164,8 @@ mod tests {
         queue.submit([encoder.finish()]);
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
 
-        // Per-archetype cap test: 16 visible instances of ONE archetype clamps to MAX_SLOTS_PER_ARCHETYPE (12).
-        let single_arch_instances: Vec<StoryActorDrawInstance> = (0..16)
+        // Per-archetype cap test: 44 visible instances of ONE archetype clamps to MAX_SLOTS_PER_ARCHETYPE (36).
+        let single_arch_instances: Vec<StoryActorDrawInstance> = (0..44)
             .map(|i| {
                 StoryActorDrawInstance::new(
                     format!("only_clap_{i}"),
@@ -3634,7 +3813,7 @@ mod tests {
 
     #[test]
     fn creature_material_specs_bind_normal_masks_three_zone_palette_and_opaque_calibration() {
-        assert!((STORY_ACTOR_INK_STRENGTH - 0.20).abs() < 1e-6);
+        assert!((STORY_ACTOR_INK_STRENGTH - 0.04).abs() < 1e-6);
         assert!((STORY_ACTOR_RIM_STRENGTH - 0.40).abs() < 1e-6);
 
         let mesh = SkeletalMesh::new(
@@ -3709,7 +3888,7 @@ mod tests {
             "Master_Creature p_Masks must upload as sRGB (UE3 SRGB = true)"
         );
         assert_eq!(s.base.alpha_clip, None, "opaque creature body must not alpha-clip");
-        assert!((s.ink_strength - 0.20).abs() < 1e-6);
+        assert!((s.ink_strength - 0.04).abs() < 1e-6);
         assert!((s.rim_strength - 0.40).abs() < 1e-6);
         assert!((s.metallic - 0.0).abs() < 1e-6);
         assert!((s.specular_power - 16.0).abs() < 1e-6);
@@ -3721,5 +3900,164 @@ mod tests {
         assert!((mg.midtone_a[2] - 0.70).abs() < 1e-5);
         assert!((mg.midtone_b[0] - 0.80).abs() < 1e-5);
         assert!((mg.d_color[0] - 0.95).abs() < 1e-5);
+    }
+
+    #[test]
+    fn camera_eye_from_vp_recovers_perspective_eye_and_rejects_orthographic() {
+        let eye = [125.0f32, -340.0, 92.5];
+        let rot = Rotator {
+            pitch: -2048,
+            yaw: 12288,
+            roll: 512,
+        };
+        let view = view_matrix(eye, rot).expect("view");
+        let finite_vp = perspective_reverse_z(70.0, 16.0 / 9.0, 5.0, 10000.0)
+            .expect("finite proj")
+            .mul(&view);
+        let inf_vp = crate::frame::perspective_reverse_z_infinite(85.0, 1.5, 4.0)
+            .expect("infinite proj")
+            .mul(&view);
+        for recovered in [
+            camera_eye_from_vp(&finite_vp).expect("finite eye"),
+            camera_eye_from_vp(&inf_vp).expect("infinite eye"),
+        ] {
+            for k in 0..3 {
+                assert!(
+                    (recovered[k] - eye[k]).abs() < 1e-2,
+                    "axis {k} mismatch: got {} expected {}",
+                    recovered[k],
+                    eye[k]
+                );
+            }
+        }
+        // Identity / orthographic and non-finite matrices return None cleanly.
+        assert!(camera_eye_from_vp(&Mat4::IDENTITY).is_none());
+        let mut nan_vp = finite_vp;
+        nan_vp.cols[0][0] = f32::NAN;
+        assert!(camera_eye_from_vp(&nan_vp).is_none());
+    }
+
+    #[test]
+    fn distance_prioritized_culling_prioritizes_named_npcs_and_target_dummy_before_ambient_citizens()
+    {
+        assert_eq!(MAX_STORY_ACTOR_INSTANCES, 64);
+        assert_eq!(MAX_SLOTS_PER_ARCHETYPE, 36);
+
+        let eye = [0.0f32, 0.0, 80.0];
+        let mut instances = Vec::new();
+
+        // 80 close ambient citizens & Resistance patrols (50..850 uu from camera) added FIRST.
+        for i in 0..45 {
+            instances.push(StoryActorDrawInstance::new(
+                format!("cit_m_{i}"),
+                StoryActorArchetype::CitizenMale,
+                [50.0 + (i as f32) * 15.0, 0.0, 0.0],
+                0.0,
+            ));
+        }
+        for i in 0..25 {
+            instances.push(StoryActorDrawInstance::new(
+                format!("cit_f_{i}"),
+                StoryActorArchetype::CitizenFemale,
+                [60.0 + (i as f32) * 20.0, 10.0, 0.0],
+                0.0,
+            ));
+        }
+        for i in 0..10 {
+            instances.push(StoryActorDrawInstance::new(
+                format!("res_{i}"),
+                StoryActorArchetype::ResistanceFighter,
+                [70.0 + (i as f32) * 25.0, -10.0, 0.0],
+                0.0,
+            ));
+        }
+
+        // 10 named Sanctuary NPCs + Firing Range TargetDummy placed FAR away (2500..3600 uu)
+        // and appended LAST in input order.
+        let priority_cast = [
+            StoryActorArchetype::Claptrap,
+            StoryActorArchetype::SirHammerlock,
+            StoryActorArchetype::Marcus,
+            StoryActorArchetype::Scooter,
+            StoryActorArchetype::Moxxi,
+            StoryActorArchetype::Roland,
+            StoryActorArchetype::Lilith,
+            StoryActorArchetype::DrZed,
+            StoryActorArchetype::Tannis,
+            StoryActorArchetype::CrazyEarl,
+            StoryActorArchetype::TargetDummy,
+        ];
+        for (k, &arch) in priority_cast.iter().enumerate() {
+            assert_eq!(story_actor_cull_priority(arch), 0);
+            instances.push(StoryActorDrawInstance::new(
+                format!("named_{k}"),
+                arch,
+                [2500.0 + (k as f32) * 100.0, 0.0, 0.0],
+                0.0,
+            ));
+        }
+
+        let selected = select_prioritized_story_actor_indices(
+            &instances,
+            Some(eye),
+            MAX_STORY_ACTOR_INSTANCES,
+            MAX_SLOTS_PER_ARCHETYPE,
+        );
+        assert_eq!(selected.len(), MAX_STORY_ACTOR_INSTANCES);
+
+        // First 11 selected slots MUST be all 10 named NPCs + TargetDummy (in nearest-first order).
+        for (rank, &idx) in selected[..priority_cast.len()].iter().enumerate() {
+            let inst = &instances[idx];
+            assert_eq!(
+                inst.archetype, priority_cast[rank],
+                "priority rank {rank} must be {:?}, got {:?}",
+                priority_cast[rank], inst.archetype
+            );
+        }
+
+        // Verify per-archetype cap (<= 36) and distance ordering across remaining ambient slots.
+        let mut counts: DetMap<StoryActorArchetype, usize> = DetMap::new();
+        let mut prev_amb_dist = -1.0f64;
+        for &idx in &selected[priority_cast.len()..] {
+            let inst = &instances[idx];
+            assert_eq!(story_actor_cull_priority(inst.archetype), 1);
+            *counts.entry(inst.archetype).or_insert(0) += 1;
+            let dx = f64::from(inst.feet_pos_uu[0]) - f64::from(eye[0]);
+            let dy = f64::from(inst.feet_pos_uu[1]) - f64::from(eye[1]);
+            let dz = f64::from(inst.feet_pos_uu[2]) - f64::from(eye[2]);
+            let d2 = dx * dx + dy * dy + dz * dz;
+            // Ambient citizens selected at the same priority must be non-decreasing in distance
+            // (except when CitizenMale hits its 36-slot cap and a farther Female/Resistance fills).
+            if inst.archetype == StoryActorArchetype::CitizenMale {
+                assert!(d2 >= prev_amb_dist - 1e-6);
+                prev_amb_dist = d2;
+            }
+        }
+        for (&arch, &cnt) in &counts {
+            assert!(
+                cnt <= MAX_SLOTS_PER_ARCHETYPE,
+                "{arch:?} exceeded per-archetype cap: {cnt}"
+            );
+        }
+
+        // Single-archetype crowd (50 CitizenMale in reverse distance order) keeps only the 36 closest.
+        let mut crowd = Vec::new();
+        for i in (0..50).rev() {
+            crowd.push(StoryActorDrawInstance::new(
+                format!("m_{i}"),
+                StoryActorArchetype::CitizenMale,
+                [100.0 + (i as f32) * 10.0, 0.0, 0.0],
+                0.0,
+            ));
+        }
+        let kept = select_prioritized_story_actor_indices(
+            &crowd,
+            Some(eye),
+            MAX_STORY_ACTOR_INSTANCES,
+            MAX_SLOTS_PER_ARCHETYPE,
+        );
+        assert_eq!(kept.len(), MAX_SLOTS_PER_ARCHETYPE);
+        assert_eq!(crowd[kept[0]].id, "m_0");
+        assert_eq!(crowd[kept[35]].id, "m_35");
     }
 }

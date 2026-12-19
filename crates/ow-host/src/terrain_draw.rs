@@ -23,9 +23,11 @@ use ow_core::num::{cos_f64, sin_f64};
 use wgpu::util::DeviceExt;
 
 use crate::frame::Mat4;
+use crate::lighting::DynamicLight;
 use crate::render::{
-    CLEAR, DEFAULT_RIM_COLOR_BLEND, DEPTH_FORMAT, FRONT_FACE, FogLayerParams, FogParams, Lighting,
-    capture_order, sanitize_rim_color, supports_scene_target,
+    CLEAR, DEFAULT_RIM_COLOR_BLEND, DEPTH_FORMAT, FRONT_FACE, FogLayerParams, FogParams,
+    LIGHTS_BUFFER_BYTES, Lighting, capture_order, pack_dynamic_lights, pack_dynamic_lights_capped,
+    sanitize_rim_color, supports_scene_target,
 };
 
 /// Bytes per packed GPU terrain vertex:
@@ -38,6 +40,10 @@ pub const TERRAIN_FRAME_UNIFORM_BYTES: usize = 240;
 
 /// Bytes of the per-mesh layer UV parameter uniform buffer (8 `vec4<f32>` rows = 128 bytes).
 pub const TERRAIN_LAYER_PARAMS_BYTES: usize = 128;
+
+/// Flat tangent-space normal texel `(0, 0, 1)` encoded as RGBA8 linear bytes for terrain layers
+/// without a cooked `*_Nrm` texture.
+pub const FLAT_TERRAIN_NORMAL: [u8; 4] = [128, 128, 255, 255];
 
 /// Neutral snow/rock sRGB fallback colours used when a terrain layer has no diffuse texture or its
 /// texture fails to decode (UNVERIFIED host stand-in).
@@ -65,30 +71,52 @@ struct FrameUniforms {
     fog_color: vec4<f32>,
     // x = fog_height_falloff (1/uu), y = fog_inscatter_strength, z = fog_is_slab (0/1), w = fog_extinction_distance (uu)
     fog_height_params: vec4<f32>,
-    // xyz = cooked PostProcessSettings.RimShader_Color linear RGB, w = blend weight (0.0 disables; UNVERIFIED)
+    // Reserved legacy slot (uniform layout parity; compiled BL2 D3D9 BasePass has zero RimShader_Color)
     rim_color: vec4<f32>,
     // xyz = secondary stacked height-fog linear RGB colour, w = secondary fog_max_opacity (0.0 disables)
     fog2_color_max: vec4<f32>,
     // x = fog2_start (uu), y = fog2_density (1/uu), z = fog2_height (world Z uu), w = fog2_height_falloff (1/uu)
     fog2_params: vec4<f32>,
-    // x = fog2_is_slab (0/1), y = fog2_extinction_distance (uu), z/w = unused
+    // x = fog2_is_slab (0/1), y = fog2_extinction_distance (uu), z = twilight_weight (0..1), w = unused
     fog2_extra: vec4<f32>,
+};
+
+struct GpuLight {
+    // xyz = world position (uu), w = 1.0 / radius
+    pos_inv_radius: vec4<f32>,
+    // xyz = linear colour * brightness, w = kind (0.0 = point, 1.0 = spot)
+    color_kind: vec4<f32>,
+    // xyz = unit shine direction (spot), w = cos(outer_cone)
+    dir_cos_outer: vec4<f32>,
+    // x = cos(inner_cone), y = falloff_exponent, z = is_static_baked (1.0 = baked static, 0.0 = dynamic), w = unused
+    cone_params: vec4<f32>,
+};
+
+struct LightBuffer {
+    // x = active dynamic light count (0..=128)
+    count: vec4<u32>,
+    lights: array<GpuLight, 128>,
 };
 
 struct LayerParams {
     // xy = uv scale, zw = uv pan
     uv_scale_pan: array<vec4<f32>, 4>,
-    // x = cos(rot), y = sin(rot), z = unused, w = unused
+    // x = cos(rot), y = sin(rot), z = normal_map_strength (0.0 disables cooked *_Nrm), w = unused
     uv_rot: array<vec4<f32>, 4>,
 };
 
 @group(0) @binding(0) var<uniform> frame: FrameUniforms;
+@group(0) @binding(1) var<uniform> dynamic_lights: LightBuffer;
 @group(1) @binding(0) var layer_tex_0: texture_2d<f32>;
 @group(1) @binding(1) var layer_tex_1: texture_2d<f32>;
 @group(1) @binding(2) var layer_tex_2: texture_2d<f32>;
 @group(1) @binding(3) var layer_tex_3: texture_2d<f32>;
 @group(1) @binding(4) var layer_sampler: sampler;
 @group(1) @binding(5) var<uniform> layer_params: LayerParams;
+@group(1) @binding(6) var layer_nrm_0: texture_2d<f32>;
+@group(1) @binding(7) var layer_nrm_1: texture_2d<f32>;
+@group(1) @binding(8) var layer_nrm_2: texture_2d<f32>;
+@group(1) @binding(9) var layer_nrm_3: texture_2d<f32>;
 
 struct VertexIn {
     @location(0) position: vec3<f32>,
@@ -235,14 +263,54 @@ fn eval_fog_inscatter_color(
     return mix(fog_color, inscatter_target, scatter);
 }
 
+// Clean-room guarded screen-space cotangent perturbation matching render.rs (UNVERIFIED).
+fn perturb_terrain_normal(
+    unit_n: vec3<f32>,
+    dp1: vec3<f32>,
+    dp2: vec3<f32>,
+    duv1: vec2<f32>,
+    duv2: vec2<f32>,
+    tangent_xy: vec2<f32>,
+    tangent_z: f32,
+) -> vec3<f32> {
+    let dp2_perp = cross(dp2, unit_n);
+    let dp1_perp = cross(unit_n, dp1);
+    let tangent = dp2_perp * duv1.x + dp1_perp * duv2.x;
+    let bitangent = dp2_perp * duv1.y + dp1_perp * duv2.y;
+    let max_sq = max(dot(tangent, tangent), dot(bitangent, bitangent));
+    if (max_sq <= 1e-8) {
+        return unit_n;
+    }
+    let inv_max = inverseSqrt(max_sq);
+    let t = tangent * inv_max;
+    let b = bitangent * inv_max;
+    let perturbed = t * tangent_xy.x + b * tangent_xy.y + unit_n * max(tangent_z, 0.001);
+    let p_len = length(perturbed);
+    if (p_len <= 1e-6) {
+        return unit_n;
+    }
+    return perturbed / p_len;
+}
+
 @fragment
 fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    // Sample all four layer textures in uniform control flow for valid derivatives.
-    let s0 = textureSample(layer_tex_0, layer_sampler, layer_uv(in.uv, 0u)).rgb;
-    let s1 = textureSample(layer_tex_1, layer_sampler, layer_uv(in.uv, 1u)).rgb;
-    let s2 = textureSample(layer_tex_2, layer_sampler, layer_uv(in.uv, 2u)).rgb;
-    let s3 = textureSample(layer_tex_3, layer_sampler, layer_uv(in.uv, 3u)).rgb;
+    // Sample all four diffuse and normal layer textures in uniform control flow for valid derivatives.
+    let uv0 = layer_uv(in.uv, 0u);
+    let uv1 = layer_uv(in.uv, 1u);
+    let uv2 = layer_uv(in.uv, 2u);
+    let uv3 = layer_uv(in.uv, 3u);
+
+    let s0 = textureSample(layer_tex_0, layer_sampler, uv0).rgb;
+    let s1 = textureSample(layer_tex_1, layer_sampler, uv1).rgb;
+    let s2 = textureSample(layer_tex_2, layer_sampler, uv2).rgb;
+    let s3 = textureSample(layer_tex_3, layer_sampler, uv3).rgb;
     var samples = array<vec3<f32>, 4>(s0, s1, s2, s3);
+
+    let n0 = textureSample(layer_nrm_0, layer_sampler, uv0).xyz;
+    let n1 = textureSample(layer_nrm_1, layer_sampler, uv1).xyz;
+    let n2 = textureSample(layer_nrm_2, layer_sampler, uv2).xyz;
+    let n3 = textureSample(layer_nrm_3, layer_sampler, uv3).xyz;
+    var nrm_samples = array<vec3<f32>, 4>(n0, n1, n2, n3);
 
     let i0 = min(in.layer_indices.x, 3u);
     let i1 = min(in.layer_indices.y, 3u);
@@ -272,15 +340,52 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     if (view_len > 1e-6) {
         view_dir = view_raw / view_len;
     }
-    // Screen-space derivatives in uniform control flow for subtle snow/rock micro-bump relief
-    // even when a terrain layer carries no separate normal texture (soft powdery gain 3.2,
-    // fades cleanly by 1100 uu so snow reads smooth rather than gritty gravel; UNVERIFIED).
+    // Screen-space derivatives in uniform control flow for cooked *_Nrm tangent-space perturbation
+    // and subtle micro-bump fallback on layers without cooked normal maps (UNVERIFIED).
     let dp1 = dpdx(in.world_pos);
     let dp2 = dpdy(in.world_pos);
+    let duv1 = dpdx(in.uv);
+    let duv2 = dpdy(in.uv);
     let luma = dot(albedo, vec3<f32>(0.299, 0.587, 0.114));
     let dl1 = dpdx(luma);
     let dl2 = dpdy(luma);
-    let bump_fade = 1.0 - smoothstep(350.0, 1100.0, view_len);
+
+    // Blend per-layer tangent-space normal maps rotated back into the base terrain UV tangent frame.
+    var blend_nrm_xy = vec2<f32>(0.0, 0.0);
+    var blend_nrm_z = 0.0;
+    var nrm_coverage = 0.0;
+    var slot_indices = array<u32, 4>(i0, i1, i2, i3);
+    var slot_weights = array<f32, 4>(w.x, w.y, w.z, w.w);
+    for (var k = 0u; k < 4u; k = k + 1u) {
+        let wt = slot_weights[k];
+        if (wt > 0.0) {
+            let slot = slot_indices[k];
+            let rot = layer_params.uv_rot[slot];
+            let strength = rot.z;
+            if (strength > 0.0) {
+                let ns = nrm_samples[slot];
+                let raw_xy = (ns.xy * 2.0 - 1.0) * strength;
+                let rot_xy = vec2<f32>(
+                    raw_xy.x * rot.x + raw_xy.y * rot.y,
+                    -raw_xy.x * rot.y + raw_xy.y * rot.x,
+                );
+                let raw_z = max(ns.z * 2.0 - 1.0, 0.001);
+                blend_nrm_xy = blend_nrm_xy + rot_xy * wt;
+                blend_nrm_z = blend_nrm_z + raw_z * wt;
+                nrm_coverage = nrm_coverage + wt;
+            } else {
+                blend_nrm_z = blend_nrm_z + wt;
+            }
+        }
+    }
+    if (nrm_coverage > 1e-3) {
+        unit_n = perturb_terrain_normal(unit_n, dp1, dp2, duv1, duv2, blend_nrm_xy, blend_nrm_z);
+    }
+
+    // Subtle fallback luma micro-relief only on un-normal-mapped layer weight (gain 0.85, fades
+    // smoothly 250..900 uu; completely bypassed when cooked *_Nrm maps cover the pixel; UNVERIFIED).
+    let unmapped_weight = clamp(1.0 - nrm_coverage, 0.0, 1.0);
+    let bump_fade = (1.0 - smoothstep(250.0, 900.0, view_len)) * unmapped_weight;
     if (bump_fade > 1e-3) {
         let r1 = cross(dp2, unit_n);
         let r2 = cross(unit_n, dp1);
@@ -288,54 +393,139 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         if (abs(det) > 1e-5) {
             let surf_grad = (r1 * dl1 + r2 * dl2) / det;
             let grad_len = length(surf_grad);
-            let clamped_grad = surf_grad * (min(grad_len, 0.04) / max(grad_len, 1e-6));
-            unit_n = normalize(unit_n - clamped_grad * (3.2 * bump_fade));
+            let clamped_grad = surf_grad * (min(grad_len, 0.025) / max(grad_len, 1e-6));
+            unit_n = normalize(unit_n - clamped_grad * (0.85 * bump_fade));
         }
     }
+
     let ndotv = clamp(dot(unit_n, view_dir), 0.0, 1.0);
     let one_minus_nv = 1.0 - ndotv;
     let one_minus_nv2 = one_minus_nv * one_minus_nv;
     let fresnel_schlick = 0.04 + 0.96 * (one_minus_nv2 * one_minus_nv2 * one_minus_nv);
+    let reflect_dir = reflect(-view_dir, unit_n);
+    let spec_power = 16.0;
+    let spec_norm = (spec_power + 8.0) / 25.1327412;
+
+    // Exact compiled D3D9 quadratic SkyLight hemisphere (0.25 each at horizon N.z = 0).
+    let n_up = 0.5 * unit_n.z + 0.5;
+    let n_down = 0.5 - 0.5 * unit_n.z;
+    let w_up = n_up * n_up;
+    let w_down = n_down * n_down;
+    let sky_term = w_up * frame.sky_upper_fog_max.rgb + w_down * frame.sky_lower.rgb;
 
     let sun_len = length(frame.sun_dir_fog_start.xyz);
     var sun_term = vec3<f32>(0.0);
-    var spec_term = vec3<f32>(0.0);
-    var sun_rim_weight = 0.0;
+    var sun_spec = vec3<f32>(0.0);
     if (sun_len > 1e-6) {
         let sun_dir = frame.sun_dir_fog_start.xyz / sun_len;
         let sun_ndotl = max(dot(unit_n, sun_dir), 0.0);
         sun_term = frame.sun_color_fog_end.rgb * sun_ndotl;
-        sun_rim_weight = clamp(dot(unit_n, sun_dir) * 0.5 + 0.5, 0.0, 1.0);
-        // Subtle matte dielectric Blinn-Phong specular on snow/rock terrain matching render.rs (UNVERIFIED).
+        // Exact compiled D3D9 Phong sun specular matching render.rs (UNVERIFIED live calibration).
         if (sun_ndotl > 0.0) {
-            let half_raw = sun_dir + view_dir;
-            let half_len = length(half_raw);
-            if (half_len > 1e-6) {
-                let half_vec = half_raw / half_len;
-                let ndoth = max(dot(unit_n, half_vec), 0.0);
-                let spec_lobe = pow(ndoth, 16.0);
-                let spec_norm = (16.0 + 8.0) / 25.1327412;
-                spec_term = frame.sun_color_fog_end.rgb * (0.10 * spec_lobe * spec_norm * fresnel_schlick);
+            let rdotl = max(dot(reflect_dir, sun_dir), 0.0);
+            if (rdotl > 0.0) {
+                let spec_lobe = pow(rdotl, spec_power);
+                sun_spec = frame.sun_color_fog_end.rgb * (spec_lobe * spec_norm * fresnel_schlick);
             }
         }
     }
-    let sky_term = mix(frame.sky_lower.rgb, frame.sky_upper_fog_max.rgb, unit_n.z * 0.5 + 0.5);
-    let exposure = frame.camera_pos_exposure.w;
-    // Subtle BL2 comic rim matching render.rs, luminance-gated so dark areas stay natural (UNVERIFIED).
-    let rim_pow = one_minus_nv2 * one_minus_nv;
-    let up_weight = clamp(unit_n.z * 0.5 + 0.5, 0.0, 1.0);
-    let lit_luma = max(dot(sky_term + sun_term, vec3<f32>(0.299, 0.587, 0.114)), 0.0);
-    let ambient_gate = clamp(lit_luma * 2.0, 0.0, 1.0);
-    var rim_base = (frame.sky_upper_fog_max.rgb * (up_weight * 0.45)
-        + frame.sun_color_fog_end.rgb * (sun_rim_weight * 0.55))
-        * exposure;
-    if (frame.rim_color.w > 0.0) {
-        let rim_w = clamp(frame.rim_color.w, 0.0, 1.0);
-        let rim_tint = frame.rim_color.rgb * (0.45 + 0.55 * up_weight);
-        rim_base = mix(rim_base, rim_tint, rim_w);
+
+    // Dynamic point and spot lights: exact compiled D3D9 quadratic radial falloff
+    // `pow(1 - clamp(d^2 / r^2, 0, 1), falloff)`, squared linear spot cone, and Phong specular
+    // matching render.rs (UNVERIFIED live calibration).
+    var dynamic_sum = vec3<f32>(0.0, 0.0, 0.0);
+    var dynamic_spec = vec3<f32>(0.0, 0.0, 0.0);
+    var static_sum = vec3<f32>(0.0, 0.0, 0.0);
+    var static_spec = vec3<f32>(0.0, 0.0, 0.0);
+    let light_count = min(dynamic_lights.count.x, 128u);
+    if (light_count > 0u) {
+        for (var i = 0u; i < light_count; i = i + 1u) {
+            let dl = dynamic_lights.lights[i];
+            let is_static_baked = dl.cone_params.z > 0.5;
+            let to_light = dl.pos_inv_radius.xyz - in.world_pos;
+            let dist_sq = dot(to_light, to_light);
+            let inv_r = dl.pos_inv_radius.w;
+            if (inv_r > 0.0 && dist_sq > 1e-8) {
+                let norm_d_sq = dist_sq * (inv_r * inv_r);
+                if (norm_d_sq < 1.0) {
+                    let n_dot_to_light = dot(unit_n, to_light);
+                    if (n_dot_to_light > 0.0) {
+                        let dist = sqrt(dist_sq);
+                        let inv_dist = 1.0 / dist;
+                        let l_dir = to_light * inv_dist;
+                        let ndotl = n_dot_to_light * inv_dist;
+                        var spot_atten = 1.0;
+                        if (dl.color_kind.w > 0.5) {
+                            let spot_dir_len = length(dl.dir_cos_outer.xyz);
+                            if (spot_dir_len > 1e-6) {
+                                let spot_dir = dl.dir_cos_outer.xyz / spot_dir_len;
+                                let cos_theta = dot(l_dir, -spot_dir);
+                                let cos_outer = clamp(dl.dir_cos_outer.w, -1.0, 0.9999);
+                                if (cos_theta <= cos_outer) {
+                                    spot_atten = 0.0;
+                                } else {
+                                    let cos_inner = clamp(max(dl.cone_params.x, cos_outer + 1e-4), cos_outer + 1e-4, 1.0);
+                                    let s = clamp((cos_theta - cos_outer) / max(cos_inner - cos_outer, 1e-4), 0.0, 1.0);
+                                    spot_atten = s * s;
+                                }
+                            } else {
+                                spot_atten = 0.0;
+                            }
+                        }
+                        if (spot_atten > 0.0) {
+                            let base_atten = 1.0 - clamp(norm_d_sq, 0.0, 1.0);
+                            let falloff = clamp(dl.cone_params.y, 0.25, 16.0);
+                            var atten = 0.0;
+                            if (base_atten > 0.0) {
+                                atten = pow(base_atten, falloff) * spot_atten;
+                            }
+                            if (atten > 0.0) {
+                                let contrib = dl.color_kind.rgb * (ndotl * atten);
+                                if (is_static_baked) {
+                                    static_sum = static_sum + contrib;
+                                } else {
+                                    dynamic_sum = dynamic_sum + contrib;
+                                }
+                                if (atten > 0.02) {
+                                    let rdotl = max(dot(reflect_dir, l_dir), 0.0);
+                                    if (rdotl > 0.0) {
+                                        let spec_lobe = pow(rdotl, spec_power);
+                                        let spec_contrib = dl.color_kind.rgb * (spec_lobe * spec_norm * fresnel_schlick * atten);
+                                        if (is_static_baked) {
+                                            static_spec = static_spec + spec_contrib;
+                                        } else {
+                                            dynamic_spec = dynamic_spec + spec_contrib;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
-    let rim_term = rim_base * (rim_pow * 0.14 * ambient_gate);
-    var lit = albedo * (sky_term + sun_term) * exposure + spec_term * exposure + rim_term;
+
+    let exposure = frame.camera_pos_exposure.w;
+    let dyn_exposed = dynamic_sum * exposure;
+    let dyn_soft = dyn_exposed / (vec3<f32>(1.0) + dyn_exposed * 0.35);
+    let static_exposed = static_sum * (exposure * 0.50);
+    let static_soft = static_exposed / (vec3<f32>(1.0) + static_exposed * 0.75);
+    let light = (sky_term + sun_term) * exposure + dyn_soft + static_soft;
+
+    let raw_spec = vec3<f32>(0.10) * (sun_spec + dynamic_spec + static_spec * 0.25) * exposure;
+    let spec_out = raw_spec / (vec3<f32>(1.0) + raw_spec * 0.35);
+
+    var diffuse_lit = albedo * light;
+    // Chroma-preserving soft highlight shoulder on lit diffuse radiance above linear luma 0.36
+    // (asymptote 0.48) matching render.rs (UNVERIFIED).
+    let diff_luma = dot(diffuse_lit, vec3<f32>(0.299, 0.587, 0.114));
+    if (diff_luma > 0.36) {
+        let excess = diff_luma - 0.36;
+        let shoulder = 0.36 + excess / (1.0 + excess / 0.12);
+        diffuse_lit = diffuse_lit * (shoulder / diff_luma);
+    }
+    var lit = diffuse_lit + spec_out;
 
     let fog_start = frame.sun_dir_fog_start.w;
     let fog_end = frame.sun_color_fog_end.w;
@@ -392,7 +582,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             }
             let w_sum = max(f1 + f2, 1e-5);
             let base_fog_color = (frame.fog_color.rgb * f1 + frame.fog2_color_max.rgb * f2) / w_sum;
-            let fog_rgb = eval_fog_inscatter_color(
+            var fog_rgb = eval_fog_inscatter_color(
                 base_fog_color,
                 ray_dir,
                 frame.sun_dir_fog_start.xyz,
@@ -400,6 +590,16 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                 exposure,
                 fog_inscatter,
             );
+            // Near-range twilight HeightFog blue-excess guard matching render.rs:1109-1122
+            // (bit-invariant when twilight == 0.0; UNVERIFIED live calibration).
+            let twilight = clamp(frame.fog2_extra.z, 0.0, 1.0);
+            if (twilight > 0.0) {
+                let near_weight = twilight * (1.0 - smoothstep(0.14, 0.52, fog_factor));
+                let exposed_fog = fog_rgb * clamp(exposure, 0.22, 1.0);
+                let blue_excess = max(exposed_fog.b - max(exposed_fog.r, exposed_fog.g), 0.0);
+                let near_fog_rgb = exposed_fog + blue_excess * vec3<f32>(0.02, 0.04, -0.62);
+                fog_rgb = mix(fog_rgb, near_fog_rgb, near_weight);
+            }
             lit = mix(lit, fog_rgb, fog_factor);
         }
     }
@@ -641,7 +841,48 @@ pub struct TerrainDrawStats {
     pub index_bytes: u64,
     pub textures_uploaded: usize,
     pub textures_fallback: usize,
+    pub normal_maps_uploaded: usize,
     pub texture_bytes: u64,
+}
+
+/// Derives companion cooked normal-map texture path candidates (e.g. `*_Dif` -> `*_Nrm`, `*_Norm`)
+/// from a terrain layer's diffuse texture object path (**UNVERIFIED** naming convention).
+pub fn derive_terrain_normal_candidates(diffuse_path: &str) -> Vec<String> {
+    let trimmed = diffuse_path.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let (prefix, leaf) = match trimmed.rfind('.') {
+        Some(idx) => (&trimmed[..=idx], &trimmed[idx + 1..]),
+        None => ("", trimmed),
+    };
+    if leaf.is_empty() {
+        return Vec::new();
+    }
+    let lower = leaf.to_ascii_lowercase();
+    let mut out = Vec::new();
+    let mut push_unique = |stem: &str, suffix: &str| {
+        let candidate = format!("{prefix}{stem}{suffix}");
+        if candidate != trimmed && !out.contains(&candidate) {
+            out.push(candidate);
+        }
+    };
+    if lower.ends_with("_diff") && leaf.len() > 5 {
+        let stem = &leaf[..leaf.len() - 5];
+        push_unique(stem, "_Nrm");
+        push_unique(stem, "_Norm");
+    } else if lower.ends_with("_dif") && leaf.len() > 4 {
+        let stem = &leaf[..leaf.len() - 4];
+        push_unique(stem, "_Nrm");
+        push_unique(stem, "_Norm");
+    } else if lower.ends_with("_d") && leaf.len() > 2 {
+        let stem = &leaf[..leaf.len() - 2];
+        push_unique(stem, "_Nrm");
+        push_unique(stem, "_N");
+    } else {
+        push_unique(leaf, "_Nrm");
+    }
+    out
 }
 
 // ----------------------------------------------------------------------------------------- pure CPU packing
@@ -697,9 +938,23 @@ pub fn pack_terrain_indices(
 
 /// Packs [`TerrainCameraUniform`] and [`TerrainLightingUniform`] into the
 /// [`TERRAIN_FRAME_UNIFORM_BYTES`]-byte WGSL `FrameUniforms` layout, refusing any non-finite float.
+///
+/// Sets `twilight_weight = 0.0` (bit-invariant near fog on static maps). Use
+/// [`pack_frame_uniforms_with_twilight`] to supply an active twilight near-fog weight.
 pub fn pack_frame_uniforms(
     camera: &TerrainCameraUniform,
     lighting: &TerrainLightingUniform,
+) -> Result<[u8; TERRAIN_FRAME_UNIFORM_BYTES], TerrainDrawError> {
+    pack_frame_uniforms_with_twilight(camera, lighting, 0.0)
+}
+
+/// Packs [`TerrainCameraUniform`], [`TerrainLightingUniform`], and an explicit twilight near-fog
+/// weight (`0.0..=1.0`, bit-invariant at `0.0`) into the [`TERRAIN_FRAME_UNIFORM_BYTES`]-byte WGSL
+/// `FrameUniforms` layout, refusing any non-finite float.
+pub fn pack_frame_uniforms_with_twilight(
+    camera: &TerrainCameraUniform,
+    lighting: &TerrainLightingUniform,
+    twilight_weight: f32,
 ) -> Result<[u8; TERRAIN_FRAME_UNIFORM_BYTES], TerrainDrawError> {
     if !camera.view_proj.is_finite()
         || !camera.camera_pos.iter().all(|v| v.is_finite())
@@ -717,6 +972,7 @@ pub fn pack_frame_uniforms(
         || !lighting.fog_density.is_finite()
         || !lighting.fog_inscatter_strength.is_finite()
         || !lighting.fog_extinction_distance.is_finite()
+        || !twilight_weight.is_finite()
         || lighting.fog_secondary.is_some_and(|l2| {
             !l2.color.iter().all(|v| v.is_finite())
                 || !l2.start.is_finite()
@@ -732,6 +988,7 @@ pub fn pack_frame_uniforms(
     {
         return Err(TerrainDrawError::NonFiniteData("frame uniform"));
     }
+    let twilight = twilight_weight.clamp(0.0, 1.0);
     let mut out = [0u8; TERRAIN_FRAME_UNIFORM_BYTES];
     let mut pos = 0usize;
     let mut push = |v: f32| {
@@ -805,13 +1062,15 @@ pub fn pack_frame_uniforms(
             push(l2.height_falloff);
             push(if l2.is_slab { 1.0 } else { 0.0 });
             push(l2.extinction_distance);
-            push(0.0);
+            push(twilight);
             push(0.0);
         }
         _ => {
-            for _ in 0..12 {
+            for _ in 0..10 {
                 push(0.0);
             }
+            push(twilight);
+            push(0.0);
         }
     }
 
@@ -820,10 +1079,23 @@ pub fn pack_frame_uniforms(
 }
 
 /// Packs per-layer UV scale/pan/rotation metadata for up to 4 layers into the
-/// [`TERRAIN_LAYER_PARAMS_BYTES`]-byte WGSL `LayerParams` layout.
+/// [`TERRAIN_LAYER_PARAMS_BYTES`]-byte WGSL `LayerParams` layout (with normal strengths zeroed).
 pub fn pack_layer_params(
     layers: &[TerrainLayerInfo],
 ) -> Result<[u8; TERRAIN_LAYER_PARAMS_BYTES], TerrainDrawError> {
+    pack_layer_params_with_normals(layers, [0.0; MAX_BLEND_LAYERS])
+}
+
+/// Packs per-layer UV scale/pan/rotation metadata and per-layer cooked normal-map strengths
+/// (`0.0` disables tangent perturbation for that slot) into the [`TERRAIN_LAYER_PARAMS_BYTES`]-byte
+/// WGSL `LayerParams` layout.
+pub fn pack_layer_params_with_normals(
+    layers: &[TerrainLayerInfo],
+    normal_strengths: [f32; MAX_BLEND_LAYERS],
+) -> Result<[u8; TERRAIN_LAYER_PARAMS_BYTES], TerrainDrawError> {
+    if !normal_strengths.iter().all(|s| s.is_finite() && *s >= 0.0) {
+        return Err(TerrainDrawError::NonFiniteData("layer normal strength"));
+    }
     let mut out = [0u8; TERRAIN_LAYER_PARAMS_BYTES];
     let mut pos = 0usize;
     let mut push = |v: f32| {
@@ -851,10 +1123,10 @@ pub fn pack_layer_params(
         }
         *rot_slot = [c, s];
     }
-    for [c, s] in rots {
+    for (slot, [c, s]) in rots.into_iter().enumerate() {
         push(c);
         push(s);
-        push(0.0);
+        push(normal_strengths[slot]);
         push(0.0);
     }
     debug_assert_eq!(pos, TERRAIN_LAYER_PARAMS_BYTES);
@@ -894,11 +1166,12 @@ fn mip_chain(texture: &TextureAsset, max_dimension: u32) -> Vec<usize> {
     chain
 }
 
-fn upload_rgba_srgb(
+fn upload_rgba(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     label: &str,
     levels: &[(u32, u32, &[u8])],
+    srgb: bool,
 ) -> wgpu::TextureView {
     let (width, height) = levels.first().map_or((1, 1), |l| (l.0, l.1));
     let texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -911,7 +1184,11 @@ fn upload_rgba_srgb(
         mip_level_count: u32::try_from(levels.len().max(1)).unwrap_or(1),
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        format: if srgb {
+            wgpu::TextureFormat::Rgba8UnormSrgb
+        } else {
+            wgpu::TextureFormat::Rgba8Unorm
+        },
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
@@ -949,27 +1226,44 @@ struct GpuTerrainMesh {
 }
 
 /// Self-contained `wgpu 30.0.1` terrain renderer matching `crate::render`'s reverse-Z depth and
-/// lighting pipeline.
+/// compiled D3D9 lighting pipeline.
 pub struct TerrainRenderer {
     format: wgpu::TextureFormat,
     pipeline: wgpu::RenderPipeline,
     frame_buffer: wgpu::Buffer,
+    lights_buffer: wgpu::Buffer,
     frame_group: wgpu::BindGroup,
     meshes: Vec<GpuTerrainMesh>,
     stats: TerrainDrawStats,
+    dynamic_light_count: usize,
+    twilight_weight: f32,
 }
 
 impl TerrainRenderer {
-    /// Uploads `meshes` and up to 4 diffuse layer textures per terrain mesh for drawing into
-    /// `format` colour targets with [`DEPTH_FORMAT`] reverse-Z depth.
+    /// Uploads `meshes` and up to 4 diffuse + optional companion `*_Nrm` normal layer textures per
+    /// terrain mesh for drawing into `format` colour targets with [`DEPTH_FORMAT`] reverse-Z depth.
     ///
-    /// Missing or undecodable diffuse textures fall back cleanly to [`FALLBACK_LAYER_COLORS`].
+    /// Missing or undecodable diffuse textures fall back cleanly to [`FALLBACK_LAYER_COLORS`];
+    /// missing or undecodable normal textures fall back cleanly to [`FLAT_TERRAIN_NORMAL`].
     pub fn from_meshes(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         format: wgpu::TextureFormat,
         meshes: &[TerrainMesh],
         textures: &mut dyn FnMut(&str) -> Result<TextureAsset, String>,
+    ) -> Result<Self, TerrainDrawError> {
+        Self::from_meshes_with_normals(device, queue, format, meshes, textures, &mut |_, _| None)
+    }
+
+    /// Like [`TerrainRenderer::from_meshes`], with an optional per-`(mesh_index, layer_slot)`
+    /// explicit cooked normal-map path resolver checked before derived `*_Nrm` candidates.
+    pub fn from_meshes_with_normals(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+        meshes: &[TerrainMesh],
+        textures: &mut dyn FnMut(&str) -> Result<TextureAsset, String>,
+        normal_paths: &mut dyn FnMut(usize, usize) -> Option<String>,
     ) -> Result<Self, TerrainDrawError> {
         if !supports_scene_target(format) {
             return Err(TerrainDrawError::UnsupportedTargetFormat(format));
@@ -1015,7 +1309,10 @@ impl TerrainRenderer {
 
         let frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("terrain frame layout"),
-            entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT)],
+            entries: &[
+                uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT),
+                uniform_entry(1, wgpu::ShaderStages::FRAGMENT),
+            ],
         });
         let layer_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("terrain layer layout"),
@@ -1031,6 +1328,10 @@ impl TerrainRenderer {
                     count: None,
                 },
                 uniform_entry(5, wgpu::ShaderStages::FRAGMENT),
+                tex_entry(6),
+                tex_entry(7),
+                tex_entry(8),
+                tex_entry(9),
             ],
         });
 
@@ -1093,13 +1394,25 @@ impl TerrainRenderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let zero_lights = vec![0u8; LIGHTS_BUFFER_BYTES as usize];
+        let lights_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("terrain dynamic lights"),
+            contents: &zero_lights,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
         let frame_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("terrain frame bind group"),
             layout: &frame_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: frame_buffer.as_entire_binding(),
-            }],
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: frame_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: lights_buffer.as_entire_binding(),
+                },
+            ],
         });
 
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -1114,22 +1427,31 @@ impl TerrainRenderer {
             ..Default::default()
         });
 
-        // Pre-upload 1x1 neutral snow/rock fallback textures for missing diffuse slots.
+        // Pre-upload 1x1 neutral snow/rock fallback diffuse textures and 1x1 flat linear normal.
         let fallbacks: [wgpu::TextureView; MAX_BLEND_LAYERS] = std::array::from_fn(|i| {
-            upload_rgba_srgb(
+            upload_rgba(
                 device,
                 queue,
                 "terrain fallback layer",
                 &[(1, 1, &FALLBACK_LAYER_COLORS[i][..])],
+                true,
             )
         });
+        let flat_normal = upload_rgba(
+            device,
+            queue,
+            "terrain fallback flat normal",
+            &[(1, 1, &FLAT_TERRAIN_NORMAL[..])],
+            false,
+        );
 
         let max_dim = device.limits().max_texture_dimension_2d;
-        let mut cache: DetMap<String, Option<wgpu::TextureView>> = DetMap::new();
+        let mut diffuse_cache: DetMap<String, Option<wgpu::TextureView>> = DetMap::new();
+        let mut normal_cache: DetMap<String, Option<wgpu::TextureView>> = DetMap::new();
         let mut stats = TerrainDrawStats::default();
         let mut gpu_meshes = Vec::with_capacity(meshes.len());
 
-        for mesh in meshes {
+        for (mesh_index, mesh) in meshes.iter().enumerate() {
             if mesh.indices.is_empty() || mesh.vertices.is_empty() {
                 continue;
             }
@@ -1145,14 +1467,10 @@ impl TerrainRenderer {
             check_buf("vertex", vertex_bytes.len() as u64)?;
             check_buf("index", index_bytes.len() as u64)?;
 
-            let layer_params_bytes = pack_layer_params(&mesh.layers)?;
-            let layer_params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("terrain layer params"),
-                contents: &layer_params_bytes,
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
-
             let mut slot_views: Vec<wgpu::TextureView> = Vec::with_capacity(MAX_BLEND_LAYERS);
+            let mut nrm_views: Vec<wgpu::TextureView> = Vec::with_capacity(MAX_BLEND_LAYERS);
+            let mut normal_strengths = [0.0f32; MAX_BLEND_LAYERS];
+
             for slot in 0..MAX_BLEND_LAYERS {
                 let path = mesh
                     .layers
@@ -1160,7 +1478,7 @@ impl TerrainRenderer {
                     .and_then(|l| l.diffuse_texture_path.as_deref());
                 let resolved_view = match path {
                     Some(p) => {
-                        if let Some(cached) = cache.get(p) {
+                        if let Some(cached) = diffuse_cache.get(p) {
                             cached.clone()
                         } else {
                             let decoded = textures(p).ok();
@@ -1180,11 +1498,11 @@ impl TerrainRenderer {
                                     stats.texture_bytes +=
                                         levels.iter().map(|l| l.2.len() as u64).sum::<u64>();
                                     stats.textures_uploaded += 1;
-                                    Some(upload_rgba_srgb(device, queue, p, &levels))
+                                    Some(upload_rgba(device, queue, p, &levels, true))
                                 }
                                 _ => None,
                             };
-                            cache.insert(p.to_string(), view.clone());
+                            diffuse_cache.insert(p.to_string(), view.clone());
                             view
                         }
                     }
@@ -1199,7 +1517,74 @@ impl TerrainRenderer {
                         slot_views.push(fallbacks[slot].clone());
                     }
                 }
+
+                // Resolve optional cooked normal map: explicit override first, then derived *_Nrm candidates.
+                let mut nrm_candidates: Vec<String> = Vec::new();
+                if let Some(explicit) = normal_paths(mesh_index, slot)
+                    && !explicit.trim().is_empty()
+                {
+                    nrm_candidates.push(explicit);
+                }
+                if let Some(p) = path {
+                    for cand in derive_terrain_normal_candidates(p) {
+                        if !nrm_candidates.contains(&cand) {
+                            nrm_candidates.push(cand);
+                        }
+                    }
+                }
+                let mut resolved_nrm: Option<wgpu::TextureView> = None;
+                for cand in &nrm_candidates {
+                    if let Some(cached) = normal_cache.get(cand.as_str()) {
+                        if let Some(v) = cached {
+                            resolved_nrm = Some(v.clone());
+                            break;
+                        }
+                        continue;
+                    }
+                    let decoded = textures(cand.as_str()).ok();
+                    let chain = decoded
+                        .as_ref()
+                        .map(|t| mip_chain(t, max_dim))
+                        .unwrap_or_default();
+                    let view = match (&decoded, chain.is_empty()) {
+                        (Some(tex), false) => {
+                            let levels: Vec<(u32, u32, &[u8])> = chain
+                                .iter()
+                                .map(|&mi| {
+                                    let m = &tex.mips[mi];
+                                    (m.width, m.height, m.rgba.as_slice())
+                                })
+                                .collect();
+                            stats.texture_bytes +=
+                                levels.iter().map(|l| l.2.len() as u64).sum::<u64>();
+                            stats.normal_maps_uploaded += 1;
+                            Some(upload_rgba(device, queue, cand.as_str(), &levels, false))
+                        }
+                        _ => None,
+                    };
+                    normal_cache.insert(cand.clone(), view.clone());
+                    if let Some(v) = view {
+                        resolved_nrm = Some(v);
+                        break;
+                    }
+                }
+                match resolved_nrm {
+                    Some(view) => {
+                        nrm_views.push(view);
+                        normal_strengths[slot] = 1.0;
+                    }
+                    None => {
+                        nrm_views.push(flat_normal.clone());
+                    }
+                }
             }
+
+            let layer_params_bytes = pack_layer_params_with_normals(&mesh.layers, normal_strengths)?;
+            let layer_params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("terrain layer params"),
+                contents: &layer_params_bytes,
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
 
             let layer_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("terrain layer bind group"),
@@ -1228,6 +1613,22 @@ impl TerrainRenderer {
                     wgpu::BindGroupEntry {
                         binding: 5,
                         resource: layer_params_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: wgpu::BindingResource::TextureView(&nrm_views[0]),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: wgpu::BindingResource::TextureView(&nrm_views[1]),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 8,
+                        resource: wgpu::BindingResource::TextureView(&nrm_views[2]),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 9,
+                        resource: wgpu::BindingResource::TextureView(&nrm_views[3]),
                     },
                 ],
             });
@@ -1261,9 +1662,12 @@ impl TerrainRenderer {
             format,
             pipeline,
             frame_buffer,
+            lights_buffer,
             frame_group,
             meshes: gpu_meshes,
             stats,
+            dynamic_light_count: 0,
+            twilight_weight: 0.0,
         })
     }
 
@@ -1277,15 +1681,83 @@ impl TerrainRenderer {
         self.meshes.len()
     }
 
-    /// Writes `camera` and `lighting` into the GPU frame uniform buffer after validating all
-    /// floats are finite.
+    /// Uploads up to [`crate::lighting::MAX_DYNAMIC_LIGHTS`] finite point/spot lights into the
+    /// terrain renderer's GPU light buffer, returning the active light count packed.
+    pub fn set_dynamic_lights(&mut self, queue: &wgpu::Queue, lights: &[DynamicLight]) -> usize {
+        let (bytes, active) = pack_dynamic_lights(lights);
+        queue.write_buffer(&self.lights_buffer, 0, &bytes);
+        self.dynamic_light_count = active;
+        active
+    }
+
+    /// Uploads up to `max_lights` finite point/spot lights into the terrain renderer's GPU light
+    /// buffer, returning the active light count packed.
+    pub fn set_dynamic_lights_capped(
+        &mut self,
+        queue: &wgpu::Queue,
+        lights: &[DynamicLight],
+        max_lights: usize,
+    ) -> usize {
+        let (bytes, active) = pack_dynamic_lights_capped(lights, max_lights);
+        queue.write_buffer(&self.lights_buffer, 0, &bytes);
+        self.dynamic_light_count = active;
+        active
+    }
+
+    /// Writes an already-packed [`LIGHTS_BUFFER_BYTES`]-byte dynamic light buffer (e.g. from
+    /// [`crate::render::SceneRenderer`]'s frustum-culled light pass) directly onto the GPU.
+    pub fn write_dynamic_lights_packed(
+        &mut self,
+        queue: &wgpu::Queue,
+        packed_bytes: &[u8],
+        active_count: usize,
+    ) {
+        if packed_bytes.len() == LIGHTS_BUFFER_BYTES as usize {
+            queue.write_buffer(&self.lights_buffer, 0, packed_bytes);
+            self.dynamic_light_count = active_count;
+        }
+    }
+
+    /// Number of active dynamic point/spot lights currently uploaded to the terrain GPU buffer.
+    pub fn dynamic_light_count(&self) -> usize {
+        self.dynamic_light_count
+    }
+
+    /// Sets the twilight near-fog blue-excess guard weight (`0.0..=1.0`; `0.0` is bit-invariant).
+    pub fn set_twilight_weight(&mut self, weight: f32) {
+        self.twilight_weight = if weight.is_finite() {
+            weight.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+    }
+
+    /// Current twilight near-fog guard weight (`0.0..=1.0`).
+    pub fn twilight_weight(&self) -> f32 {
+        self.twilight_weight
+    }
+
+    /// Writes `camera`, `lighting`, and this renderer's twilight weight into the GPU frame uniform
+    /// buffer after validating all floats are finite.
     pub fn update_uniforms(
         &self,
         queue: &wgpu::Queue,
         camera: &TerrainCameraUniform,
         lighting: &TerrainLightingUniform,
     ) -> Result<(), TerrainDrawError> {
-        let bytes = pack_frame_uniforms(camera, lighting)?;
+        self.update_uniforms_with_twilight(queue, camera, lighting, self.twilight_weight)
+    }
+
+    /// Writes `camera`, `lighting`, and an explicit `twilight_weight` (`0.0..=1.0`) into the GPU
+    /// frame uniform buffer after validating all floats are finite.
+    pub fn update_uniforms_with_twilight(
+        &self,
+        queue: &wgpu::Queue,
+        camera: &TerrainCameraUniform,
+        lighting: &TerrainLightingUniform,
+        twilight_weight: f32,
+    ) -> Result<(), TerrainDrawError> {
+        let bytes = pack_frame_uniforms_with_twilight(camera, lighting, twilight_weight)?;
         queue.write_buffer(&self.frame_buffer, 0, &bytes);
         Ok(())
     }
@@ -1474,3 +1946,452 @@ impl TerrainRenderer {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod compiled_shader_tests {
+    use super::*;
+    use crate::camera::FlyCamera;
+    use crate::executor::block_on;
+    use crate::lighting::DynamicLight;
+    use ow_assets::terrain::{
+        TERRAIN_PREFIX, TerrainLayerInfo, TerrainMesh, TerrainUvMapping, TerrainVertex,
+        decode_terrain_mesh,
+    };
+    use ow_core::units::Rotator;
+    use ow_package::package::Package;
+    use ow_package::props::NoArrayTypes;
+    use ow_package::testkit::{PackageBuilder, words};
+
+    fn read_f32_le(bytes: &[u8], offset: usize) -> f32 {
+        f32::from_le_bytes([
+            bytes[offset],
+            bytes[offset + 1],
+            bytes[offset + 2],
+            bytes[offset + 3],
+        ])
+    }
+
+    fn headless_gpu() -> Option<(wgpu::Device, wgpu::Queue, Arc<Mutex<Vec<String>>>)> {
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .ok()
+        .or_else(|| {
+            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+            .ok()
+        })?;
+        let (device, queue) =
+            block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()?;
+        let errors = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&errors);
+        device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
+            if let Ok(mut list) = sink.lock() {
+                list.push(e.to_string());
+            }
+        }));
+        Some((device, queue, errors))
+    }
+
+    fn solid_tex(name: &str, rgba: [u8; 4]) -> TextureAsset {
+        let bgra = [rgba[2], rgba[1], rgba[0], rgba[3]];
+        let mut b = PackageBuilder::new_empty();
+        b.names(["None"]);
+        let class = b.add_import("Core", "Class", 0, "Texture2D");
+        let mut payload = words(&[0]);
+        let detail = b.fname("EPixelFormat", 0);
+        let value = b.fname("PF_A8R8G8B8", 0);
+        payload.extend(b.tag_detail("Format", "ByteProperty", &detail, &value));
+        payload.extend(b.none());
+        payload.extend(vec![0u8; 16]);
+        payload.extend(words(&[2]));
+        for size in [2u32, 1] {
+            let bytes = size * size * 4;
+            payload.extend(words(&[0, bytes, bytes, 0]));
+            for _ in 0..(size * size) {
+                payload.extend_from_slice(&bgra);
+            }
+            payload.extend(words(&[size, size]));
+        }
+        b.add_export(class, name, payload);
+        let package = Package::from_decoded(Default::default(), "tex".into(), b.build()).unwrap();
+        ow_assets::texture::read_texture(&package, 1, 4, &NoArrayTypes, std::path::Path::new("."))
+            .unwrap()
+    }
+
+    fn synthetic_quad_terrain(
+        positions: [[f32; 3]; 4],
+        normal: [f32; 3],
+        diffuse_path: &str,
+    ) -> TerrainMesh {
+        // Construct a valid base TerrainMesh via the public decoder, then populate synthetic quad.
+        let mut b = PackageBuilder::new_empty();
+        b.names(["None"]);
+        let cls_terrain = b.add_import("Engine", "Class", 0, "Terrain");
+        let tref = b.add_export(cls_terrain, "Terrain_SynthQuad", Vec::new());
+        let mut p = vec![0u8; TERRAIN_PREFIX];
+        p.extend(b.int_tag("NumPatchesX", 1));
+        p.extend(b.int_tag("NumPatchesY", 1));
+        p.extend(b.none());
+        p.extend(4u32.to_le_bytes());
+        for _ in 0..4 {
+            p.extend(32768u16.to_le_bytes());
+        }
+        p.extend(4u32.to_le_bytes());
+        p.extend_from_slice(&[0u8; 4]);
+        b.set_payload(tref, p);
+        let pkg = Package::from_decoded(Default::default(), "synth_quad".into(), b.build()).unwrap();
+        let mut mesh = decode_terrain_mesh(&pkg, tref).unwrap();
+
+        let uvs = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let vertices = (0..4)
+            .map(|i| TerrainVertex {
+                position: positions[i],
+                normal,
+                uv: uvs[i],
+                layer_weights: [1.0, 0.0, 0.0, 0.0],
+                layer_indices: [0, 0, 0, 0],
+            })
+            .collect();
+        let mut layer = TerrainLayerInfo::new(0, "SynthLayer", TerrainUvMapping::default());
+        layer.diffuse_texture_path = Some(diffuse_path.to_string());
+        mesh.vertices = vertices;
+        mesh.indices = vec![0, 1, 2, 0, 2, 3];
+        mesh.layers = vec![layer];
+        mesh
+    }
+
+    fn dark_lighting() -> TerrainLightingUniform {
+        TerrainLightingUniform {
+            sun_direction: [0.0, 0.0, 1.0],
+            sun_color: [0.0, 0.0, 0.0],
+            sky_upper: [0.0, 0.0, 0.0],
+            sky_lower: [0.0, 0.0, 0.0],
+            exposure: 1.0,
+            fog_color: [0.0, 0.0, 0.0],
+            fog_start: 0.0,
+            fog_end: 0.0,
+            fog_max_opacity: 0.0,
+            fog_height: crate::render::DEFAULT_FOG_HEIGHT,
+            fog_height_falloff: 0.0,
+            fog_density: 0.0,
+            fog_inscatter_strength: 0.0,
+            fog_is_slab: false,
+            fog_extinction_distance: 100_000.0,
+            fog_secondary: None,
+            rim_color: None,
+        }
+    }
+
+    #[test]
+    fn terrain_wgsl_shader_compiled_d3d9_parity_and_layout() {
+        // Compiled D3D9 quadratic SkyLight, Phong reflect_dir specular, dynamic lights,
+        // diffuse highlight shoulder, twilight near-fog guard, and *_Nrm bindings.
+        assert!(TERRAIN_SHADER.contains("let n_up = 0.5 * unit_n.z + 0.5;"));
+        assert!(TERRAIN_SHADER.contains("let w_up = n_up * n_up;"));
+        assert!(TERRAIN_SHADER.contains("let w_down = n_down * n_down;"));
+        assert!(TERRAIN_SHADER.contains("let reflect_dir = reflect(-view_dir, unit_n);"));
+        assert!(TERRAIN_SHADER.contains("dot(reflect_dir, sun_dir)"));
+        assert!(TERRAIN_SHADER.contains("struct GpuLight"));
+        assert!(TERRAIN_SHADER.contains("struct LightBuffer"));
+        assert!(TERRAIN_SHADER.contains("@group(0) @binding(1) var<uniform> dynamic_lights: LightBuffer;"));
+        assert!(TERRAIN_SHADER.contains("if (diff_luma > 0.36)"));
+        assert!(TERRAIN_SHADER.contains("smoothstep(0.14, 0.52, fog_factor)"));
+        assert!(TERRAIN_SHADER.contains("vec3<f32>(0.02, 0.04, -0.62)"));
+        assert!(TERRAIN_SHADER.contains("@group(1) @binding(6) var layer_nrm_0: texture_2d<f32>;"));
+        assert!(TERRAIN_SHADER.contains("fn perturb_terrain_normal("));
+
+        // Zero legacy Blinn-Phong ndoth, zero unverified RimShader_Color fake rim, zero harsh 3.2 bump.
+        assert!(!TERRAIN_SHADER.contains("ndoth"));
+        assert!(!TERRAIN_SHADER.contains("rim_term"));
+        assert!(!TERRAIN_SHADER.contains("rim_base"));
+        assert!(!TERRAIN_SHADER.contains("sun_rim_weight"));
+        assert!(!TERRAIN_SHADER.contains("3.2 * bump_fade"));
+    }
+
+    #[test]
+    fn terrain_normal_candidates_and_uniform_packing_with_twilight_and_normals() {
+        assert_eq!(
+            derive_terrain_normal_candidates("Pkg.Grp.SnowRock_Dif"),
+            vec!["Pkg.Grp.SnowRock_Nrm", "Pkg.Grp.SnowRock_Norm"]
+        );
+        assert_eq!(
+            derive_terrain_normal_candidates("Pkg.Grp.Dirt_Diff"),
+            vec!["Pkg.Grp.Dirt_Nrm", "Pkg.Grp.Dirt_Norm"]
+        );
+        assert_eq!(
+            derive_terrain_normal_candidates("Ground_D"),
+            vec!["Ground_Nrm", "Ground_N"]
+        );
+        assert_eq!(
+            derive_terrain_normal_candidates("PlainTile"),
+            vec!["PlainTile_Nrm"]
+        );
+        assert!(derive_terrain_normal_candidates("   ").is_empty());
+
+        let cam = TerrainCameraUniform {
+            view_proj: Mat4::IDENTITY,
+            camera_pos: [10.0, 20.0, 30.0],
+        };
+        let lighting = TerrainLightingUniform::viewer();
+        let default_bytes = pack_frame_uniforms(&cam, &lighting).unwrap();
+        assert_eq!(read_f32_le(&default_bytes, 232), 0.0);
+
+        let tw_bytes = pack_frame_uniforms_with_twilight(&cam, &lighting, 0.75).unwrap();
+        assert!((read_f32_le(&tw_bytes, 232) - 0.75).abs() < 1e-6);
+        assert!(matches!(
+            pack_frame_uniforms_with_twilight(&cam, &lighting, f32::NAN),
+            Err(TerrainDrawError::NonFiniteData(_))
+        ));
+
+        let layers = [TerrainLayerInfo::new(0, "L0", TerrainUvMapping::default())];
+        let no_nrm = pack_layer_params(&layers).unwrap();
+        assert_eq!(read_f32_le(&no_nrm, 72), 0.0);
+        let with_nrm = pack_layer_params_with_normals(&layers, [1.0, 0.5, 0.0, 0.0]).unwrap();
+        assert_eq!(read_f32_le(&with_nrm, 72), 1.0);
+        assert_eq!(read_f32_le(&with_nrm, 88), 0.5);
+        assert!(matches!(
+            pack_layer_params_with_normals(&layers, [-0.5, 0.0, 0.0, 0.0]),
+            Err(TerrainDrawError::NonFiniteData(_))
+        ));
+    }
+
+    #[test]
+    fn terrain_gpu_compiled_d3d9_quadratic_skylight_zero_rim_phong_dynamic_lights_and_normals() {
+        let Some((device, queue, errors)) = headless_gpu() else {
+            return;
+        };
+
+        // 1. Vertical terrain quad at X = 200 facing -X (normal = [-1, 0, 0], so N.z = 0.0).
+        //    CCW winding facing -X camera at origin looking along +X.
+        let wall_mesh = synthetic_quad_terrain(
+            [
+                [200.0, -150.0, -150.0],
+                [200.0, 150.0, -150.0],
+                [200.0, 150.0, 150.0],
+                [200.0, -150.0, 150.0],
+            ],
+            [-1.0, 0.0, 0.0],
+            "SynthWhite_Dif",
+        );
+        let mut white_tex = |path: &str| -> Result<TextureAsset, String> {
+            match path {
+                "SynthWhite_Dif" => Ok(solid_tex(path, [255, 255, 255, 255])),
+                other => Err(format!("absent {other}")),
+            }
+        };
+        let mut wall_renderer = TerrainRenderer::from_meshes(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            std::slice::from_ref(&wall_mesh),
+            &mut white_tex,
+        )
+        .unwrap();
+        assert_eq!(wall_renderer.stats().normal_maps_uploaded, 0);
+
+        let cam = FlyCamera::at([0.0, 0.0, 0.0], Rotator::default());
+        let vp = cam.view_projection(32, 32).unwrap();
+        let cam_u = TerrainCameraUniform {
+            view_proj: vp,
+            camera_pos: [0.0, 0.0, 0.0],
+        };
+
+        // (a) Quadratic SkyLight at N.z = 0: w_up = 0.25, w_down = 0.25 -> 0.5 * 0.6 = 0.30 linear
+        //     (~149 sRGB), strictly lower than linear hemisphere 0.60 (~177 sRGB after shoulder).
+        let mut sky_only = dark_lighting();
+        sky_only.sky_upper = [0.6, 0.6, 0.6];
+        sky_only.sky_lower = [0.6, 0.6, 0.6];
+        let rgba_sky = wall_renderer
+            .capture(&device, &queue, (32, 32), &cam_u, &sky_only)
+            .unwrap();
+        let px_sky = &rgba_sky[(16 * 32 + 16) * 4..][..4];
+        assert!(
+            (138..=160).contains(&px_sky[0])
+                && (138..=160).contains(&px_sky[1])
+                && (138..=160).contains(&px_sky[2]),
+            "quadratic SkyLight at N.z=0 must produce ~0.30 linear (~149 sRGB), got {px_sky:?}"
+        );
+
+        // (b) Zero RimShader_Color fake rim: cyan rim_color produces bit-for-bit identical pixels.
+        let sky_with_rim = sky_only.with_rim_color(Some([0.0, 1.0, 1.0]));
+        let rgba_rim = wall_renderer
+            .capture(&device, &queue, (32, 32), &cam_u, &sky_with_rim)
+            .unwrap();
+        assert_eq!(
+            rgba_sky, rgba_rim,
+            "compiled D3D9 terrain shader must emit zero RimShader_Color fake rim"
+        );
+
+        // (c) Dynamic point & spot lights illuminate dark terrain and respect spot cone cutoff.
+        let black = dark_lighting();
+        let rgba_dark = wall_renderer
+            .capture(&device, &queue, (32, 32), &cam_u, &black)
+            .unwrap();
+        let px_dark = &rgba_dark[(16 * 32 + 16) * 4..][..4];
+        assert_eq!(px_dark[0], 0);
+        assert_eq!(px_dark[1], 0);
+        assert_eq!(px_dark[2], 0);
+
+        let warm_point = DynamicLight::point(
+            "SynthLamp",
+            [120.0, 0.0, 0.0],
+            [1.0, 0.55, 0.15],
+            2.2,
+            400.0,
+        );
+        assert_eq!(wall_renderer.set_dynamic_lights(&queue, &[warm_point]), 1);
+        assert_eq!(wall_renderer.dynamic_light_count(), 1);
+        let rgba_pt = wall_renderer
+            .capture(&device, &queue, (32, 32), &cam_u, &black)
+            .unwrap();
+        let px_pt = &rgba_pt[(16 * 32 + 16) * 4..][..4];
+        assert!(
+            px_pt[0] > 120 && px_pt[0] > px_pt[2].saturating_add(40),
+            "warm dynamic point light must illuminate terrain, got {px_pt:?}"
+        );
+
+        // Spot light aimed away from wall produces zero light; aimed at wall illuminates it.
+        let spot_away = DynamicLight::spot(
+            "SynthSpotAway",
+            [120.0, 0.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            [0.2, 0.9, 0.3],
+            3.0,
+            500.0,
+            15.0,
+            30.0,
+        );
+        assert_eq!(wall_renderer.set_dynamic_lights(&queue, &[spot_away]), 1);
+        let rgba_spot_away = wall_renderer
+            .capture(&device, &queue, (32, 32), &cam_u, &black)
+            .unwrap();
+        assert_eq!(&rgba_spot_away[(16 * 32 + 16) * 4..][..3], &[0, 0, 0]);
+
+        let spot_at = DynamicLight::spot(
+            "SynthSpotAt",
+            [120.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.2, 0.9, 0.3],
+            3.0,
+            500.0,
+            15.0,
+            30.0,
+        );
+        assert_eq!(wall_renderer.set_dynamic_lights(&queue, &[spot_at]), 1);
+        let rgba_spot_at = wall_renderer
+            .capture(&device, &queue, (32, 32), &cam_u, &black)
+            .unwrap();
+        let px_spot = &rgba_spot_at[(16 * 32 + 16) * 4..][..4];
+        assert!(
+            px_spot[1] > 120 && px_spot[1] > px_spot[0].saturating_add(30),
+            "spot light aimed at terrain must illuminate it green, got {px_spot:?}"
+        );
+        assert_eq!(wall_renderer.set_dynamic_lights(&queue, &[]), 0);
+
+        // (d) Twilight near-fog blue-excess guard: bit-invariant at twilight=0, tempers near blue when >0.
+        let near_blue_fog = sky_only.with_fog([0.12, 0.36, 2.40], 100.0, 500.0, 0.90);
+        wall_renderer.set_twilight_weight(0.0);
+        let rgba_fog_t0 = wall_renderer
+            .capture(&device, &queue, (32, 32), &cam_u, &near_blue_fog)
+            .unwrap();
+        wall_renderer.set_twilight_weight(0.95);
+        let rgba_fog_tw = wall_renderer
+            .capture(&device, &queue, (32, 32), &cam_u, &near_blue_fog)
+            .unwrap();
+        let px_t0 = &rgba_fog_t0[(16 * 32 + 16) * 4..][..4];
+        let px_tw = &rgba_fog_tw[(16 * 32 + 16) * 4..][..4];
+        assert!(
+            px_tw[2] + 15 < px_t0[2],
+            "twilight near-fog guard must temper excess blue at short optical depth: t0={px_t0:?} tw={px_tw:?}"
+        );
+        wall_renderer.set_twilight_weight(0.0);
+
+        // (e) Phong specular (reflect_dir) on black diffuse: peaks along reflection vector (-1, 0, 0),
+        //     zero when R.L <= 0 even though N.L > 0 (e.g. grazing sun at [-0.3, 0.954, 0.0]).
+        let black_wall = synthetic_quad_terrain(
+            [
+                [200.0, -150.0, -150.0],
+                [200.0, 150.0, -150.0],
+                [200.0, 150.0, 150.0],
+                [200.0, -150.0, 150.0],
+            ],
+            [-1.0, 0.0, 0.0],
+            "SynthBlack_Dif",
+        );
+        let mut black_tex = |path: &str| -> Result<TextureAsset, String> {
+            match path {
+                "SynthBlack_Dif" => Ok(solid_tex(path, [0, 0, 0, 255])),
+                other => Err(format!("absent {other}")),
+            }
+        };
+        let spec_renderer = TerrainRenderer::from_meshes(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            std::slice::from_ref(&black_wall),
+            &mut black_tex,
+        )
+        .unwrap();
+        let mut spec_on_axis = dark_lighting();
+        spec_on_axis.sun_direction = [-1.0, 0.0, 0.0];
+        spec_on_axis.sun_color = [6.0, 6.0, 6.0];
+        let rgba_spec_on = spec_renderer
+            .capture(&device, &queue, (32, 32), &cam_u, &spec_on_axis)
+            .unwrap();
+        let mut spec_off_axis = spec_on_axis;
+        spec_off_axis.sun_direction = [-0.2, 0.98, 0.0];
+        let rgba_spec_off = spec_renderer
+            .capture(&device, &queue, (32, 32), &cam_u, &spec_off_axis)
+            .unwrap();
+        let px_on = &rgba_spec_on[(16 * 32 + 16) * 4..][..4];
+        let px_off = &rgba_spec_off[(16 * 32 + 16) * 4..][..4];
+        assert!(
+            px_on[0] > 40 && px_off[0] < 10,
+            "compiled Phong specular must peak along reflect_dir and drop off-axis: on={px_on:?} off={px_off:?}"
+        );
+
+        // (f) Optional per-layer cooked *_Nrm texture perturbs normal and shifts shading cleanly.
+        let mut nrm_tex = |path: &str| -> Result<TextureAsset, String> {
+            match path {
+                "SynthWhite_Dif" => Ok(solid_tex(path, [220, 220, 220, 255])),
+                // Tilted tangent-space normal (+X/+Y tilt in tangent frame, valid Z > 0).
+                "SynthWhite_Nrm" => Ok(solid_tex(path, [240, 128, 170, 255])),
+                other => Err(format!("absent {other}")),
+            }
+        };
+        let nrm_renderer = TerrainRenderer::from_meshes(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            std::slice::from_ref(&wall_mesh),
+            &mut nrm_tex,
+        )
+        .unwrap();
+        assert_eq!(nrm_renderer.stats().normal_maps_uploaded, 1);
+
+        let mut grazing_sun = dark_lighting();
+        grazing_sun.sun_direction = [-0.25, 0.968, 0.0];
+        grazing_sun.sun_color = [0.8, 0.8, 0.8];
+        let rgba_flat = wall_renderer
+            .capture(&device, &queue, (32, 32), &cam_u, &grazing_sun)
+            .unwrap();
+        let rgba_nrm = nrm_renderer
+            .capture(&device, &queue, (32, 32), &cam_u, &grazing_sun)
+            .unwrap();
+        let px_flat = &rgba_flat[(16 * 32 + 16) * 4..][..4];
+        let px_nrm = &rgba_nrm[(16 * 32 + 16) * 4..][..4];
+        assert!(
+            px_nrm[0] > px_flat[0].saturating_add(20),
+            "cooked *_Nrm tilted normal must measurably shift terrain shading: flat={px_flat:?} nrm={px_nrm:?}"
+        );
+
+        let errs = errors.lock().unwrap();
+        assert!(errs.is_empty(), "wgpu validation errors: {:?}", *errs);
+    }
+}

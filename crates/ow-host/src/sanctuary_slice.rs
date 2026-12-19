@@ -2,8 +2,11 @@
 //! lane WA1-COMBAT-AI-AND-ELEMENTAL-DOTS (`lane/wa1-combat-elemental-dots-crit-and-ai`),
 //! lane WD5-OUTDOOR-ENCOUNTERS-AND-6CLASS-ACTION-SKILLS (`lane/wd5-outdoor-encounters-and-6class-action-skills`),
 //! lane WG2 (`lane/wg2-live-play-14link-phase4-gate`, interactive `--play` 14-link vertical-slice gate evaluator),
-//! and lane PHASE-B3-MULTI-MISSION (`lane/phase-b3-data-driven-multi-mission`, data-driven
-//! `CampaignMissionRunner` with NPC `!`/`?` markers, objective waypoints, and turn-in payouts).
+//! lane PHASE-B3-MULTI-MISSION (`lane/phase-b3-data-driven-multi-mission`, data-driven
+//! `CampaignMissionRunner` with NPC `!`/`?` markers, objective waypoints, and turn-in payouts),
+//! and lane W1-SANCTUARY-SLICE-FT (`lane/w1-sanctuary-slice-and-fast-travel`, multi-elemental
+//! Rock, Paper, Genocide firing-range trials, range target respawn/ray-hit registration, and live
+//! slice-link telemetry).
 //! Self-contained interactive Sanctuary Fire Mission lifecycle, firing-range & outdoor multi-map
 //! enemy encounter spawner (`MapEncounterPack`), and 6-Vault-Hunter action skill runtime
 //! (`ActionSkillRuntime`) for `ow-host --play` (extended with elemental damage/DoTs, shields,
@@ -49,6 +52,11 @@
 //!     and sequential objective tags (`UNVERIFIED` in the running game; real `MissionDefinition`
 //!     titles/summaries/rewards are hydrated at runtime from the player's installed `.upk`/`.int`
 //!     data via `CampaignMissionRunner::hydrate_from_cooked`).
+//!   - Multi-elemental Rock, Paper, Genocide firing-range trial states (`RockPaperGenocideState`:
+//!     Fire, Shock, Corrosive, Slag), default dummy HP/shield capacities, respawn timer
+//!     (`DEFAULT_RANGE_DUMMY_RESPAWN_SEC = 8.0 s`), invulnerable range-test mode, ray-vs-capsule
+//!     hit registration, fallback XP/credit rewards, and live slice-link telemetry snapshots
+//!     (`PlaySliceTelemetrySnapshot`, `PlaySliceMilestoneEvent`; all `UNVERIFIED` host stand-ins).
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -86,6 +94,16 @@ pub type MapLandmark = MapLandmarkView;
 
 /// Object path of Sanctuary's Fire Mission in `Startup.upk` (`GD_Z1_RockPaperGenocide`).
 pub const SANCTUARY_FIRE_MISSION_PATH: &str = "GD_Z1_RockPaperGenocide.M_RockPaperGenocide_Fire";
+
+/// Object path of Sanctuary's Shock Mission in `Startup.upk` (`GD_Z1_RockPaperGenocide`).
+pub const SANCTUARY_SHOCK_MISSION_PATH: &str = "GD_Z1_RockPaperGenocide.M_RockPaperGenocide_Shock";
+
+/// Object path of Sanctuary's Corrosive Mission in `Startup.upk` (`GD_Z1_RockPaperGenocide`).
+pub const SANCTUARY_CORROSIVE_MISSION_PATH: &str =
+    "GD_Z1_RockPaperGenocide.M_RockPaperGenocide_Corrosive";
+
+/// Object path of Sanctuary's Slag Mission in `Startup.upk` (`GD_Z1_RockPaperGenocide`).
+pub const SANCTUARY_SLAG_MISSION_PATH: &str = "GD_Z1_RockPaperGenocide.M_RockPaperGenocide_Slag";
 
 /// Default mission giver name used in aim prompts and map markers (NPC name only; `AGENTS.md` rule 1).
 pub const DEFAULT_GIVER_NAME: &str = "Marcus";
@@ -148,6 +166,34 @@ pub const RANGE_SKIRMISHER_NAME: &str = "Range Skirmisher";
 
 /// Default HP for [`RANGE_TARGET_DUMMY_ID`] (`UNVERIFIED` host stand-in).
 pub const DEFAULT_RANGE_DUMMY_HP: f64 = 120.0;
+
+/// Default shield capacity for the Shock trial range target dummy (`UNVERIFIED` host stand-in).
+pub const DEFAULT_SHOCK_DUMMY_SHIELD: f64 = 100.0;
+
+/// Default HP for the Corrosive armored range target dummy (`UNVERIFIED` host stand-in).
+pub const DEFAULT_ARMORED_DUMMY_HP: f64 = 140.0;
+
+/// Default HP for the Slag trial range target dummy (`UNVERIFIED` host stand-in).
+pub const DEFAULT_SLAG_DUMMY_HP: f64 = 160.0;
+
+/// Default respawn delay in seconds for firing-range target dummies (`COMBAT_RANGE.md`: `8 s`,
+/// `UNVERIFIED` host choice).
+pub const DEFAULT_RANGE_DUMMY_RESPAWN_SEC: f32 = 8.0;
+
+/// Upper bound on combatant respawn delay in seconds (`UNVERIFIED` host guard).
+pub const MAX_RANGE_DUMMY_RESPAWN_SEC: f32 = 300.0;
+
+/// Actor path for the Fire trial firing-range dummy (`UNVERIFIED` host stand-in).
+pub const RANGE_DUMMY_FIRE_ID: &str = "SanctuarySlice.RangeDummy_Fire";
+
+/// Actor path for the Shock trial firing-range dummy (`UNVERIFIED` host stand-in).
+pub const RANGE_DUMMY_SHOCK_ID: &str = "SanctuarySlice.RangeDummy_Shock";
+
+/// Actor path for the Corrosive trial firing-range dummy (`UNVERIFIED` host stand-in).
+pub const RANGE_DUMMY_CORROSIVE_ID: &str = "SanctuarySlice.RangeDummy_Corrosive";
+
+/// Actor path for the Slag trial firing-range dummy (`UNVERIFIED` host stand-in).
+pub const RANGE_DUMMY_SLAG_ID: &str = "SanctuarySlice.RangeDummy_Slag";
 
 /// Default HP for [`RANGE_SKIRMISHER_ID`] (`UNVERIFIED` host stand-in).
 pub const DEFAULT_RANGE_SKIRMISHER_HP: f64 = 150.0;
@@ -542,6 +588,9 @@ pub struct SanctuaryFireMissionState {
     fire_bonus_achieved: bool,
     player_level: u32,
     player_xp_percent: u8,
+    turn_in_claimed: bool,
+    claimed_xp: u32,
+    claimed_credits: u32,
     revision: u64,
 }
 
@@ -572,6 +621,9 @@ impl SanctuaryFireMissionState {
             fire_bonus_achieved: false,
             player_level: 8,
             player_xp_percent: 0,
+            turn_in_claimed: false,
+            claimed_xp: 0,
+            claimed_credits: 0,
             revision: 1,
         }
     }
@@ -706,6 +758,16 @@ impl SanctuaryFireMissionState {
     /// True when the range target kill used incendiary / fire damage.
     pub const fn fire_bonus_achieved(&self) -> bool {
         self.fire_bonus_achieved
+    }
+
+    /// True once Marcus turn-in payout has been claimed (guards turn-in idempotency).
+    pub const fn turn_in_claimed(&self) -> bool {
+        self.turn_in_claimed
+    }
+
+    /// Total `(xp, credits)` claimed on Marcus turn-in (idempotent: non-zero at most once).
+    pub const fn claimed_rewards(&self) -> (u32, u32) {
+        (self.claimed_xp, self.claimed_credits)
     }
 
     /// Underlying extracted mission definition, when supplied.
@@ -1048,10 +1110,17 @@ impl SanctuaryFireMissionState {
                 status_toast: format!("Objective: {}", self.kill_target_label()),
             }),
             SanctuaryFireMissionStage::ReadyToTurnIn => {
+                if self.turn_in_claimed {
+                    self.stage = SanctuaryFireMissionStage::Complete;
+                    return None;
+                }
                 self.stage = SanctuaryFireMissionStage::Complete;
+                self.turn_in_claimed = true;
                 self.bump_revision();
                 let reward_xp = self.reward_xp();
                 let reward_credits = self.reward_credits();
+                self.claimed_xp = reward_xp;
+                self.claimed_credits = reward_credits;
                 let drop_pos = self.compute_reward_drop_pos(eye);
                 let bonus_note = if self.fire_bonus_achieved {
                     " [Incendiary Bonus]"
@@ -1144,6 +1213,32 @@ impl SanctuaryFireMissionState {
         true
     }
 
+    /// Records an elemental range hit on the Sanctuary Fire Mission dummy (`UNVERIFIED` host
+    /// stand-in matching `SANCTUARY_RPG_MISSION.md`, where `FireDamage.OnTakeDamage` completes the
+    /// Fire objective on fire damage without strictly requiring a kill).
+    ///
+    /// - When `element == DamageElement::Fire` and (`dot_applied || killed`), advances
+    ///   `KillTargetWithFire -> ReadyToTurnIn` with `fire_bonus_achieved = true`.
+    /// - When `killed` and `!self.require_fire`, advances via [`Self::on_range_target_killed`].
+    pub fn on_elemental_range_hit(
+        &mut self,
+        element: DamageElement,
+        dot_applied: bool,
+        killed: bool,
+    ) -> bool {
+        if self.stage != SanctuaryFireMissionStage::KillTargetWithFire {
+            return false;
+        }
+        let is_fire = element == DamageElement::Fire;
+        if is_fire && (dot_applied || killed) {
+            return self.on_range_target_killed(true);
+        }
+        if killed {
+            return self.on_range_target_killed(is_fire);
+        }
+        false
+    }
+
     /// Directly forces a stage transition for scripted `--play-script` verification.
     pub fn force_stage(&mut self, stage: SanctuaryFireMissionStage) {
         if self.stage != stage {
@@ -1155,6 +1250,11 @@ impl SanctuaryFireMissionState {
                     | SanctuaryFireMissionStage::KillTargetWithFire
             ) {
                 self.fire_bonus_achieved = false;
+            }
+            if stage != SanctuaryFireMissionStage::Complete {
+                self.turn_in_claimed = false;
+                self.claimed_xp = 0;
+                self.claimed_credits = 0;
             }
             self.bump_revision();
         }
@@ -1566,6 +1666,21 @@ pub struct SanctuaryRangeCombatant {
     /// When `true`, drives full aggro -> chase -> melee windup/strike + Bullymong leap/throw phase machine
     /// instead of legacy ranged skirmisher cadence (`UNVERIFIED` host stand-in).
     pub melee_combat_ai: bool,
+    /// Optional automatic respawn delay in seconds after death (`None` = stay dead;
+    /// `Some(DEFAULT_RANGE_DUMMY_RESPAWN_SEC)` for auto-respawning firing-range dummies;
+    /// `COMBAT_RANGE.md`, `UNVERIFIED` host stand-in).
+    pub respawn_delay_sec: Option<f32>,
+    /// Remaining seconds until automatic respawn while dead (`UNVERIFIED` host stand-in).
+    pub respawn_remaining_sec: f32,
+    /// Number of times this combatant has respawned cleanly (`UNVERIFIED` host telemetry).
+    pub respawn_count: u32,
+    /// When `true` (`COMBAT_RANGE.md` `invulnerable` mode), hits and elemental DoTs record damage
+    /// numbers and feedback without reducing HP or shield (`UNVERIFIED` host stand-in).
+    pub invulnerable: bool,
+    /// Total direct + DoT hits registered on this combatant (`UNVERIFIED` host telemetry).
+    pub hits_registered: u64,
+    /// Cumulative finite damage applied to this combatant across its lifetime (`UNVERIFIED`).
+    pub total_damage_taken: f64,
 }
 
 impl SanctuaryRangeCombatant {
@@ -1623,6 +1738,12 @@ impl SanctuaryRangeCombatant {
             death_elapsed_s: 0.0,
             death_duration_sec: DEFAULT_DEATH_ANIM_DURATION_SEC,
             melee_combat_ai: false,
+            respawn_delay_sec: None,
+            respawn_remaining_sec: 0.0,
+            respawn_count: 0,
+            invulnerable: false,
+            hits_registered: 0,
+            total_damage_taken: 0.0,
         }
     }
 
@@ -1680,7 +1801,34 @@ impl SanctuaryRangeCombatant {
             death_elapsed_s: 0.0,
             death_duration_sec: DEFAULT_DEATH_ANIM_DURATION_SEC,
             melee_combat_ai: false,
+            respawn_delay_sec: None,
+            respawn_remaining_sec: 0.0,
+            respawn_count: 0,
+            invulnerable: false,
+            hits_registered: 0,
+            total_damage_taken: 0.0,
         }
+    }
+
+    /// Creates a firing-range target dummy configured for one of Marcus's four elemental
+    /// Rock, Paper, Genocide trials (`Fire` = Flesh, `Shock` = Shielded, `Corrosive` = Armored,
+    /// `Slag` = Flesh; `UNVERIFIED` host stand-in).
+    pub fn new_elemental_trial_dummy(
+        trial: RockPaperGenocideElement,
+        location: [f64; 3],
+    ) -> Self {
+        let mut dummy = Self::new_target_dummy(location);
+        dummy.id = trial.dummy_id().to_string();
+        dummy.name = trial.dummy_name().to_string();
+        dummy.armor_kind = trial.dummy_armor_kind();
+        let hp = trial.dummy_hp();
+        dummy.hp = hp;
+        dummy.max_hp = hp;
+        let shield = trial.dummy_shield_capacity();
+        if shield > 0.0 {
+            dummy = dummy.with_shield(shield);
+        }
+        dummy
     }
 
     /// Creates a dynamic melee/Bullymong enemy combatant using the full [`EnemyBehaviorPhase`] state
@@ -1806,6 +1954,58 @@ impl SanctuaryRangeCombatant {
     pub fn with_death_duration(mut self, duration_sec: f32) -> Self {
         self.death_duration_sec = sanitize_positive_f32(duration_sec, DEFAULT_DEATH_ANIM_DURATION_SEC);
         self
+    }
+
+    /// Opt-in builder enabling automatic range target respawn after `delay_sec` seconds
+    /// (`COMBAT_RANGE.md`, `UNVERIFIED` host stand-in). Non-finite or non-positive values disable
+    /// auto-respawn cleanly.
+    pub fn with_respawn_delay(mut self, delay_sec: f32) -> Self {
+        if delay_sec.is_finite() && delay_sec > 0.0 {
+            self.respawn_delay_sec = Some(delay_sec.min(MAX_RANGE_DUMMY_RESPAWN_SEC));
+        } else {
+            self.respawn_delay_sec = None;
+            self.respawn_remaining_sec = 0.0;
+        }
+        self
+    }
+
+    /// Opt-in builder enabling invulnerable range-test mode (`COMBAT_RANGE.md`, `UNVERIFIED`):
+    /// hits and elemental DoTs emit feedback/damage events while HP and shield stay intact.
+    pub fn with_invulnerable(mut self, invulnerable: bool) -> Self {
+        self.invulnerable = invulnerable;
+        self
+    }
+
+    /// Returns `true` when this combatant can accept new hits (`COMBAT_RANGE.md`: dead/dying
+    /// targets take no hits so explosions/shots skip corpses while waiting to respawn).
+    pub const fn can_take_hits(&self) -> bool {
+        self.alive
+    }
+
+    /// Cleanly revives this combatant at `spawn_location` with full HP/shield and all status
+    /// effects cleared so no DoT from a previous life ticks into the next life (`COMBAT_RANGE.md`,
+    /// `UNVERIFIED` host stand-in).
+    pub fn reset_for_respawn(&mut self) {
+        let fallback_hp = if self.hostile {
+            DEFAULT_RANGE_SKIRMISHER_HP
+        } else {
+            DEFAULT_RANGE_DUMMY_HP
+        };
+        self.spawn_location = sanitize_v3(self.spawn_location, DEFAULT_RANGE_CENTER);
+        self.location = self.spawn_location;
+        self.max_hp = sanitize_positive_f64(self.max_hp, fallback_hp);
+        self.hp = self.max_hp;
+        self.max_shield = sanitize_non_negative_f64(self.max_shield, 0.0);
+        self.shield = self.max_shield;
+        self.shield_delay_remaining_sec = 0.0;
+        self.alive = true;
+        self.loot_dropped = false;
+        self.clear_active_effects();
+        self.behavior_phase = EnemyBehaviorPhase::Idle;
+        self.phase_elapsed_s = 0.0;
+        self.death_elapsed_s = 0.0;
+        self.respawn_remaining_sec = 0.0;
+        self.respawn_count = self.respawn_count.saturating_add(1);
     }
 
     /// Resolves the current [`EnemyAnimClipKind`] for this combatant's [`Self::behavior_phase`].
@@ -1958,6 +2158,17 @@ impl SanctuaryRangeCombatant {
         self.death_duration_sec =
             sanitize_positive_f32(self.death_duration_sec, DEFAULT_DEATH_ANIM_DURATION_SEC);
         self.death_elapsed_s = sanitize_non_negative_f32(self.death_elapsed_s, 0.0);
+        self.respawn_delay_sec = self
+            .respawn_delay_sec
+            .filter(|d| d.is_finite() && *d > 0.0)
+            .map(|d| d.min(MAX_RANGE_DUMMY_RESPAWN_SEC));
+        self.respawn_remaining_sec = match self.respawn_delay_sec {
+            Some(delay) if !self.alive => {
+                sanitize_non_negative_f32(self.respawn_remaining_sec, delay).min(delay)
+            }
+            _ => 0.0,
+        };
+        self.total_damage_taken = sanitize_non_negative_f64(self.total_damage_taken, 0.0);
         if !self.alive {
             if !matches!(
                 self.behavior_phase,
@@ -2086,6 +2297,8 @@ pub struct SanctuaryRangeCombatState {
     recent_damage_events: Vec<CombatDamageEvent>,
     pending_kill_events: Vec<RangeKillEvent>,
     rng_state: u64,
+    total_hits_registered: u64,
+    total_respawns: u32,
     revision: u64,
 }
 
@@ -2105,6 +2318,8 @@ impl SanctuaryRangeCombatState {
             recent_damage_events: Vec::new(),
             pending_kill_events: Vec::new(),
             rng_state: DEFAULT_COMBAT_RNG_SEED,
+            total_hits_registered: 0,
+            total_respawns: 0,
             revision: 1,
         }
     }
@@ -2112,6 +2327,21 @@ impl SanctuaryRangeCombatState {
     /// All currently tracked combatants (alive and dead).
     pub fn combatants(&self) -> &[SanctuaryRangeCombatant] {
         &self.combatants
+    }
+
+    /// Looks up a tracked combatant by actor `id`.
+    pub fn combatant_by_id(&self, id: &str) -> Option<&SanctuaryRangeCombatant> {
+        self.combatants.iter().find(|c| c.id == id)
+    }
+
+    /// Total direct + DoT hits registered across all combatants in this range (`UNVERIFIED` telemetry).
+    pub const fn total_hits_registered(&self) -> u64 {
+        self.total_hits_registered
+    }
+
+    /// Total automatic range target respawns completed in this range (`UNVERIFIED` telemetry).
+    pub const fn total_respawns(&self) -> u32 {
+        self.total_respawns
     }
 
     /// Live floating damage events (capped at [`MAX_RECENT_DAMAGE_EVENTS`], lifetime
@@ -2281,6 +2511,21 @@ impl SanctuaryRangeCombatState {
         self.spawn_combatant(SanctuaryRangeCombatant::new_target_dummy(location))
     }
 
+    /// Spawns or resets a Rock, Paper, Genocide elemental trial dummy (`Fire`, `Shock`,
+    /// `Corrosive`, or `Slag`) at `location` with optional auto-respawn delay (`UNVERIFIED`).
+    pub fn spawn_elemental_trial_dummy(
+        &mut self,
+        trial: RockPaperGenocideElement,
+        location: [f64; 3],
+        respawn_delay_sec: Option<f32>,
+    ) -> bool {
+        let mut dummy = SanctuaryRangeCombatant::new_elemental_trial_dummy(trial, location);
+        if let Some(delay) = respawn_delay_sec {
+            dummy = dummy.with_respawn_delay(delay);
+        }
+        self.spawn_combatant(dummy)
+    }
+
     /// Spawns or resets the hostile [`RANGE_SKIRMISHER_ID`] at `location`.
     pub fn spawn_hostile_skirmisher(&mut self, location: [f64; 3]) -> bool {
         self.spawn_combatant(SanctuaryRangeCombatant::new_hostile_skirmisher(location))
@@ -2361,6 +2606,9 @@ impl SanctuaryRangeCombatState {
             return None;
         }
 
+        let saved_hp = target.hp;
+        let saved_shield = target.shield;
+
         let mut total_applied = 0.0_f64;
         let mut shield_broken = false;
         let mut remaining_base = base_damage;
@@ -2370,13 +2618,17 @@ impl SanctuaryRangeCombatState {
             let shield_potential = remaining_base * shield_mult;
             if !shield_potential.is_finite() || shield_potential >= target.shield {
                 let absorbed = target.shield;
-                target.shield = 0.0;
-                shield_broken = true;
+                if !target.invulnerable {
+                    target.shield = 0.0;
+                    shield_broken = true;
+                }
                 total_applied += absorbed;
                 let consumed_base = absorbed / shield_mult;
                 remaining_base = (remaining_base - consumed_base).max(0.0);
             } else {
-                target.shield = (target.shield - shield_potential).max(0.0);
+                if !target.invulnerable {
+                    target.shield = (target.shield - shield_potential).max(0.0);
+                }
                 total_applied += shield_potential;
                 remaining_base = 0.0;
             }
@@ -2392,22 +2644,37 @@ impl SanctuaryRangeCombatState {
             let hp_mult = element.multiplier_vs_armor_kind(hp_surface);
             let hp_damage = remaining_base * hp_mult;
             if hp_damage.is_finite() && hp_damage > 0.0 {
-                target.hp = (target.hp - hp_damage).max(0.0);
+                if !target.invulnerable {
+                    target.hp = (target.hp - hp_damage).max(0.0);
+                }
                 total_applied += hp_damage;
             } else if !hp_damage.is_finite() {
                 total_applied += target.hp;
-                target.hp = 0.0;
+                if !target.invulnerable {
+                    target.hp = 0.0;
+                }
             }
         }
 
-        if target.max_shield > 0.0 {
+        if target.invulnerable {
+            target.hp = saved_hp;
+            target.shield = saved_shield;
+        } else if target.max_shield > 0.0 {
             target.shield_delay_remaining_sec = sanitize_non_negative_f32(
                 target.shield_recharge_delay_sec,
                 DEFAULT_SHIELD_RECHARGE_DELAY_SEC,
             );
         }
 
-        let killed = target.hp <= 0.0;
+        target.hits_registered = target.hits_registered.saturating_add(1);
+        if total_applied.is_finite() && total_applied > 0.0 {
+            let next_total = sanitize_non_negative_f64(target.total_damage_taken, 0.0) + total_applied;
+            if next_total.is_finite() {
+                target.total_damage_taken = next_total;
+            }
+        }
+
+        let killed = !target.invulnerable && target.hp <= 0.0;
         let kill_event = if killed {
             target.alive = false;
             target.hp = 0.0;
@@ -2416,6 +2683,10 @@ impl SanctuaryRangeCombatState {
             target.behavior_phase = EnemyBehaviorPhase::Dying;
             target.phase_elapsed_s = 0.0;
             target.death_elapsed_s = 0.0;
+            target.respawn_remaining_sec = target
+                .respawn_delay_sec
+                .filter(|d| d.is_finite() && *d > 0.0)
+                .map_or(0.0, |d| d.min(MAX_RANGE_DUMMY_RESPAWN_SEC));
             let spawn_loot_drop = !target.loot_dropped;
             target.loot_dropped = true;
             Some(RangeKillEvent {
@@ -2510,6 +2781,8 @@ impl SanctuaryRangeCombatState {
         let mut new_damage_events = Vec::new();
         let mut new_kill_events = Vec::new();
         let mut state_mutated = false;
+        let mut new_respawns = 0u32;
+        let mut new_dot_hits = 0u64;
 
         for c in &mut self.combatants {
             if !all_finite_v3(c.location) {
@@ -2528,6 +2801,21 @@ impl SanctuaryRangeCombatState {
                     c.phase_elapsed_s = next;
                     if next >= dur {
                         c.behavior_phase = EnemyBehaviorPhase::Dead;
+                        state_mutated = true;
+                    }
+                }
+                if let Some(delay) = c.respawn_delay_sec.filter(|d| d.is_finite() && *d > 0.0) {
+                    let rem = if c.respawn_remaining_sec.is_finite() && c.respawn_remaining_sec > 0.0 {
+                        (c.respawn_remaining_sec - step_dt).max(0.0)
+                    } else if c.respawn_remaining_sec.is_finite() {
+                        0.0
+                    } else {
+                        delay.min(MAX_RANGE_DUMMY_RESPAWN_SEC)
+                    };
+                    c.respawn_remaining_sec = rem;
+                    if rem <= 0.0 {
+                        c.reset_for_respawn();
+                        new_respawns = new_respawns.saturating_add(1);
                         state_mutated = true;
                     }
                 }
@@ -2580,6 +2868,7 @@ impl SanctuaryRangeCombatState {
                     {
                         took_dot_damage = true;
                         state_mutated = true;
+                        new_dot_hits = new_dot_hits.saturating_add(1);
                         new_damage_events.push(ev);
                         if let Some(k) = kill_ev {
                             new_kill_events.push(k);
@@ -3125,6 +3414,8 @@ impl SanctuaryRangeCombatState {
         for k in new_kill_events {
             self.push_pending_kill_event(k);
         }
+        self.total_hits_registered = self.total_hits_registered.saturating_add(new_dot_hits);
+        self.total_respawns = self.total_respawns.saturating_add(new_respawns);
         if state_mutated {
             self.bump_revision();
         }
@@ -3194,9 +3485,93 @@ impl SanctuaryRangeCombatState {
         if let Some(kill_ev) = kill_event {
             self.push_pending_kill_event(kill_ev);
         }
+        self.total_hits_registered = self.total_hits_registered.saturating_add(1);
         self.push_damage_event(dmg_event.clone());
         self.bump_revision();
         Some(dmg_event)
+    }
+
+    /// Traces a 3D firing ray `(origin, direction)` up to `max_range_uu` against all alive
+    /// (`can_take_hits()`) range combatants' vertical capsules, registering the nearest hit with
+    /// automatic headshot critical detection, elemental effectiveness, and status-effect procs
+    /// (`UNVERIFIED` host stand-in).
+    ///
+    /// Rejects non-finite vectors, zero-length directions, and non-positive ranges/damage cleanly.
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_ray_hit(
+        &mut self,
+        origin: [f64; 3],
+        direction: [f64; 3],
+        max_range_uu: f64,
+        raw_damage: f64,
+        element: DamageElement,
+        status_dps: f64,
+        status_chance: f32,
+    ) -> Option<RangeHitRegistration> {
+        if !all_finite_v3(origin)
+            || !all_finite_v3(direction)
+            || !max_range_uu.is_finite()
+            || max_range_uu <= 0.0
+            || !raw_damage.is_finite()
+            || raw_damage <= 0.0
+        {
+            return None;
+        }
+        let dir_sq = direction[0] * direction[0]
+            + direction[1] * direction[1]
+            + direction[2] * direction[2];
+        if !dir_sq.is_finite() || dir_sq <= 1.0e-12 {
+            return None;
+        }
+        let dir_len = sqrt_f64(dir_sq);
+        let dir = [
+            direction[0] / dir_len,
+            direction[1] / dir_len,
+            direction[2] / dir_len,
+        ];
+
+        let mut best: Option<(usize, f64, [f64; 3])> = None;
+        for (idx, c) in self.combatants.iter().enumerate() {
+            if !c.can_take_hits() || !all_finite_v3(c.location) {
+                continue;
+            }
+            if let Some((t, hit_pos)) = ray_intersect_combatant_capsule(origin, dir, max_range_uu, c)
+                && best.is_none_or(|(_, best_t, _)| t < best_t)
+            {
+                best = Some((idx, t, hit_pos));
+            }
+        }
+
+        let (idx, distance_uu, hit_world_pos) = best?;
+        let target_id = self.combatants[idx].id.clone();
+        let is_headshot = is_headshot_hit(&self.combatants[idx], hit_world_pos);
+        let kills_before = self.pending_kill_events.len();
+        let damage_event = self.apply_elemental_damage(
+            &target_id,
+            raw_damage,
+            element,
+            is_headshot,
+            status_dps,
+            status_chance,
+            Some(hit_world_pos),
+        )?;
+        let kill_event = if damage_event.killed && self.pending_kill_events.len() > kills_before {
+            self.pending_kill_events
+                .iter()
+                .rposition(|k| k.path == target_id)
+                .map(|pos| self.pending_kill_events[pos].clone())
+        } else {
+            None
+        };
+
+        Some(RangeHitRegistration {
+            target_id,
+            distance_uu,
+            hit_world_pos,
+            is_headshot,
+            damage_event,
+            kill_event,
+        })
     }
 
     /// Applies non-critical [`DamageElement::Kinetic`] damage to an alive combatant by `actor_id`
@@ -3399,6 +3774,968 @@ impl SanctuaryRangeCombatState {
             }
         }
         spawned
+    }
+}
+
+/// Detailed outcome of a 3D ray hit registered against an alive firing-range combatant
+/// (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RangeHitRegistration {
+    pub target_id: String,
+    pub distance_uu: f64,
+    pub hit_world_pos: [f64; 3],
+    pub is_headshot: bool,
+    pub damage_event: CombatDamageEvent,
+    pub kill_event: Option<RangeKillEvent>,
+}
+
+/// Intersects a unit ray `(origin, dir)` over `[0, max_range_uu]` against a combatant's upright
+/// vertical cylinder/capsule approximation `[z - half_h, z + half_h]` with radius `r` (`UNVERIFIED`).
+fn ray_intersect_combatant_capsule(
+    origin: [f64; 3],
+    dir: [f64; 3],
+    max_range_uu: f64,
+    c: &SanctuaryRangeCombatant,
+) -> Option<(f64, [f64; 3])> {
+    let half_h = sanitize_positive_f64(
+        c.capsule_half_height_uu,
+        DEFAULT_COMBATANT_CAPSULE_HALF_HEIGHT_UU,
+    );
+    let radius = sanitize_positive_f64(c.capsule_radius_uu, DEFAULT_COMBATANT_CAPSULE_RADIUS_UU);
+    let z_min = c.location[2] - half_h;
+    let z_max = c.location[2] + half_h;
+
+    let ox = origin[0] - c.location[0];
+    let oy = origin[1] - c.location[1];
+    let a = dir[0] * dir[0] + dir[1] * dir[1];
+    let b = 2.0 * (ox * dir[0] + oy * dir[1]);
+    let cc = ox * ox + oy * oy - radius * radius;
+
+    let mut best_t: Option<f64> = None;
+
+    // 1. Cylindrical side wall intersections.
+    if a > 1.0e-12 {
+        let disc = b * b - 4.0 * a * cc;
+        if disc.is_finite() && disc >= 0.0 {
+            let root = sqrt_f64(disc);
+            for t in [(-b - root) / (2.0 * a), (-b + root) / (2.0 * a)] {
+                if t.is_finite() && t >= 0.0 && t <= max_range_uu {
+                    let hz = origin[2] + dir[2] * t;
+                    if hz.is_finite() && hz >= z_min && hz <= z_max {
+                        if best_t.is_none_or(|cur| t < cur) {
+                            best_t = Some(t);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Top & bottom horizontal cap discs (handles vertical / steep-angle shots).
+    if dir[2].abs() > 1.0e-9 {
+        for cap_z in [z_min, z_max] {
+            let t = (cap_z - origin[2]) / dir[2];
+            if t.is_finite() && t >= 0.0 && t <= max_range_uu {
+                let hx = origin[0] + dir[0] * t - c.location[0];
+                let hy = origin[1] + dir[1] * t - c.location[1];
+                let r_sq = hx * hx + hy * hy;
+                if r_sq.is_finite() && r_sq <= radius * radius {
+                    if best_t.is_none_or(|cur| t < cur) {
+                        best_t = Some(t);
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Ray origin already inside the capsule cylinder.
+    if cc <= 0.0 && origin[2] >= z_min && origin[2] <= z_max {
+        best_t = Some(0.0);
+    }
+
+    let t = best_t?;
+    let hit = [
+        origin[0] + dir[0] * t,
+        origin[1] + dir[1] * t,
+        origin[2] + dir[2] * t,
+    ];
+    all_finite_v3(hit).then_some((t, hit))
+}
+
+// ------------------------------------------------------------------------------------------------ Part 2b: Multi-Elemental Rock, Paper, Genocide Firing-Range Trials (lane W1-SANCTUARY-SLICE-FT; UNVERIFIED)
+
+/// The four sequential elemental trials in Marcus's Sanctuary firing-range questline
+/// (`GD_Z1_RockPaperGenocide`: Fire, Shock, Corrosive, Slag; `UNVERIFIED` host stand-in).
+///
+/// AI-assisted (Antigravity / Gemini 4 Neon). Uses neutral own-words fallback labels and object
+/// paths only (`AGENTS.md` rule 1).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+pub enum RockPaperGenocideElement {
+    #[default]
+    Fire,
+    Shock,
+    Corrosive,
+    Slag,
+}
+
+impl RockPaperGenocideElement {
+    /// All four elemental firing-range trials in canonical Borderlands 2 progression order.
+    pub const ALL: [RockPaperGenocideElement; 4] = [
+        RockPaperGenocideElement::Fire,
+        RockPaperGenocideElement::Shock,
+        RockPaperGenocideElement::Corrosive,
+        RockPaperGenocideElement::Slag,
+    ];
+
+    /// 0-based canonical index (`0..4`).
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Fire => 0,
+            Self::Shock => 1,
+            Self::Corrosive => 2,
+            Self::Slag => 3,
+        }
+    }
+
+    /// Next elemental trial in sequence (`Fire -> Shock -> Corrosive -> Slag -> None`).
+    pub const fn next(self) -> Option<Self> {
+        match self {
+            Self::Fire => Some(Self::Shock),
+            Self::Shock => Some(Self::Corrosive),
+            Self::Corrosive => Some(Self::Slag),
+            Self::Slag => None,
+        }
+    }
+
+    /// UE3 `MissionDefinition` object path in `Startup.upk` (`AGENTS.md` rule 1: object names only).
+    pub const fn mission_path(self) -> &'static str {
+        match self {
+            Self::Fire => SANCTUARY_FIRE_MISSION_PATH,
+            Self::Shock => SANCTUARY_SHOCK_MISSION_PATH,
+            Self::Corrosive => SANCTUARY_CORROSIVE_MISSION_PATH,
+            Self::Slag => SANCTUARY_SLAG_MISSION_PATH,
+        }
+    }
+
+    /// Required elemental damage type for this trial (`UNVERIFIED` host rule).
+    pub const fn required_element(self) -> DamageElement {
+        match self {
+            Self::Fire => DamageElement::Fire,
+            Self::Shock => DamageElement::Shock,
+            Self::Corrosive => DamageElement::Corrosive,
+            Self::Slag => DamageElement::Slag,
+        }
+    }
+
+    /// Armor / defense surface of the firing-range dummy for this trial (`UNVERIFIED` host stand-in).
+    pub const fn dummy_armor_kind(self) -> EnemyArmorKind {
+        match self {
+            Self::Fire | Self::Slag => EnemyArmorKind::Flesh,
+            Self::Shock => EnemyArmorKind::Shielded,
+            Self::Corrosive => EnemyArmorKind::Armored,
+        }
+    }
+
+    /// Starting shield pool for the trial dummy (`UNVERIFIED` host stand-in).
+    pub const fn dummy_shield_capacity(self) -> f64 {
+        match self {
+            Self::Shock => DEFAULT_SHOCK_DUMMY_SHIELD,
+            Self::Fire | Self::Corrosive | Self::Slag => 0.0,
+        }
+    }
+
+    /// Starting HP for the trial dummy (`UNVERIFIED` host stand-in).
+    pub const fn dummy_hp(self) -> f64 {
+        match self {
+            Self::Fire => DEFAULT_RANGE_DUMMY_HP,
+            Self::Shock => DEFAULT_RANGE_DUMMY_HP,
+            Self::Corrosive => DEFAULT_ARMORED_DUMMY_HP,
+            Self::Slag => DEFAULT_SLAG_DUMMY_HP,
+        }
+    }
+
+    /// Stable actor path ID for this trial's firing-range dummy (`UNVERIFIED` host stand-in).
+    pub const fn dummy_id(self) -> &'static str {
+        match self {
+            Self::Fire => RANGE_DUMMY_FIRE_ID,
+            Self::Shock => RANGE_DUMMY_SHOCK_ID,
+            Self::Corrosive => RANGE_DUMMY_CORROSIVE_ID,
+            Self::Slag => RANGE_DUMMY_SLAG_ID,
+        }
+    }
+
+    /// Neutral own-words display name for this trial's firing-range dummy (`UNVERIFIED`).
+    pub const fn dummy_name(self) -> &'static str {
+        match self {
+            Self::Fire => "Fire Range Target Dummy",
+            Self::Shock => "Shielded Range Target Dummy",
+            Self::Corrosive => "Armored Range Target Dummy",
+            Self::Slag => "Slag Range Target Dummy",
+        }
+    }
+
+    /// Neutral own-words fallback title used only when no [`ExtractedMissionDef`] is supplied (`UNVERIFIED`).
+    pub const fn fallback_title(self) -> &'static str {
+        match self {
+            Self::Fire => "Range Training: Fire",
+            Self::Shock => "Range Training: Shock",
+            Self::Corrosive => "Range Training: Corrosive",
+            Self::Slag => "Range Training: Slag",
+        }
+    }
+
+    /// Neutral own-words fallback objective label (`UNVERIFIED`).
+    pub const fn fallback_objective_label(self) -> &'static str {
+        match self {
+            Self::Fire => "Ignite flesh range target with Fire",
+            Self::Shock => "Strip shielded range target with Shock",
+            Self::Corrosive => "Melt armored range target with Corrosive",
+            Self::Slag => "Slag range target and deal amplified follow-up damage",
+        }
+    }
+
+    /// Default fallback XP reward granted on Marcus turn-in when no [`ExtractedMissionDef`] is
+    /// attached (`UNVERIFIED` host stand-in).
+    pub const fn default_reward_xp(self) -> u32 {
+        match self {
+            Self::Fire => 225,
+            Self::Shock => 250,
+            Self::Corrosive => 275,
+            Self::Slag => 300,
+        }
+    }
+
+    /// Default fallback cash/credits reward granted on Marcus turn-in when no
+    /// [`ExtractedMissionDef`] is attached (`UNVERIFIED` host stand-in).
+    pub const fn default_reward_credits(self) -> u32 {
+        match self {
+            Self::Fire => 75,
+            Self::Shock => 100,
+            Self::Corrosive => 125,
+            Self::Slag => 150,
+        }
+    }
+}
+
+/// Firing-range dummy behavior state mirrored from `SANCTUARY_RPG_MISSION.md`
+/// (`Idle`, `Targetable`, elemental trial active, `Slagged`, `ObjectiveComplete`, `ResetTarget`;
+/// `UNVERIFIED` host stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RangeDummyTrialState {
+    /// Retracted / inactive before entering the firing range.
+    Idle,
+    /// Deployed on the range rail and ready for hits.
+    Targetable,
+    /// Actively evaluating hits for the specified elemental trial.
+    ElementalActive(RockPaperGenocideElement),
+    /// Slagged by a Slag hit; awaiting a non-Slag amplified follow-up hit (`SLAG_DAMAGE_MULTIPLIER`).
+    SlagPrimed,
+    /// Current elemental objective satisfied; awaiting Marcus turn-in.
+    ObjectiveComplete,
+    /// Resetting / respawning on the range rail.
+    Resetting { remaining_sec: f32 },
+}
+
+/// Structured feedback returned by [`RockPaperGenocideState::register_dummy_hit`] when a shot lands
+/// on the active elemental firing-range target dummy (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ElementalRangeHitFeedback {
+    pub trial: RockPaperGenocideElement,
+    pub hit_element: DamageElement,
+    pub damage_dealt: f64,
+    pub effectiveness_multiplier: f64,
+    pub is_effective_match: bool,
+    pub dot_or_slag_applied: bool,
+    pub slag_amp_triggered: bool,
+    pub objective_completed: bool,
+    pub dummy_killed: bool,
+    pub dummy_state: RangeDummyTrialState,
+    pub feedback_toast: String,
+}
+
+/// Per-element progress and idempotent payout record inside [`RockPaperGenocideState`] (`UNVERIFIED`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RockPaperGenocideStageRecord {
+    pub element: RockPaperGenocideElement,
+    pub stage: SanctuaryFireMissionStage,
+    pub elemental_hits: u32,
+    pub dot_or_slag_procs: u32,
+    pub slag_amp_hits: u32,
+    pub turned_in: bool,
+    pub reward_xp_awarded: u32,
+    pub reward_credits_awarded: u32,
+}
+
+impl RockPaperGenocideStageRecord {
+    fn new(element: RockPaperGenocideElement) -> Self {
+        Self {
+            element,
+            stage: SanctuaryFireMissionStage::NotStarted,
+            elemental_hits: 0,
+            dot_or_slag_procs: 0,
+            slag_amp_hits: 0,
+            turned_in: false,
+            reward_xp_awarded: 0,
+            reward_credits_awarded: 0,
+        }
+    }
+}
+
+/// Idempotent Marcus turn-in reward payout for one elemental firing-range trial (`UNVERIFIED`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RockPaperGenocideTurnInPayout {
+    pub element: RockPaperGenocideElement,
+    pub reward_xp: u32,
+    pub reward_credits: u32,
+    pub reward_drop_pos: [f64; 3],
+    pub next_element: Option<RockPaperGenocideElement>,
+    pub all_trials_complete: bool,
+    pub status_toast: String,
+}
+
+/// Multi-elemental Sanctuary firing-range controller implementing all four Rock, Paper, Genocide
+/// elemental trials (`Fire -> Shock -> Corrosive -> Slag`) with elemental vulnerability & DoT/Slag
+/// feedback, dummy state progression, and strictly idempotent Marcus XP/cash turn-in payouts
+/// (`UNVERIFIED` host stand-in; lane W1-SANCTUARY-SLICE-FT, AI-assisted (Antigravity / Gemini 4 Neon)).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RockPaperGenocideState {
+    definitions: [Option<ExtractedMissionDef>; 4],
+    records: [RockPaperGenocideStageRecord; 4],
+    active_element: RockPaperGenocideElement,
+    dummy_state: RangeDummyTrialState,
+    giver_name: String,
+    giver_location: [f64; 3],
+    range_center: [f64; 3],
+    range_radius: f64,
+    strict_elemental_match: bool,
+    total_xp_awarded: u32,
+    total_credits_awarded: u32,
+    revision: u64,
+}
+
+impl Default for RockPaperGenocideState {
+    fn default() -> Self {
+        Self::new(
+            DEFAULT_GIVER_LOCATION,
+            DEFAULT_RANGE_CENTER,
+            DEFAULT_RANGE_RADIUS_UU,
+        )
+    }
+}
+
+impl RockPaperGenocideState {
+    /// Creates a new 4-stage multi-elemental firing-range trial controller starting at
+    /// [`RockPaperGenocideElement::Fire`].
+    pub fn new(giver_location: [f64; 3], range_center: [f64; 3], range_radius: f64) -> Self {
+        Self {
+            definitions: [None, None, None, None],
+            records: [
+                RockPaperGenocideStageRecord::new(RockPaperGenocideElement::Fire),
+                RockPaperGenocideStageRecord::new(RockPaperGenocideElement::Shock),
+                RockPaperGenocideStageRecord::new(RockPaperGenocideElement::Corrosive),
+                RockPaperGenocideStageRecord::new(RockPaperGenocideElement::Slag),
+            ],
+            active_element: RockPaperGenocideElement::Fire,
+            dummy_state: RangeDummyTrialState::Idle,
+            giver_name: DEFAULT_GIVER_NAME.to_string(),
+            giver_location: sanitize_v3(giver_location, DEFAULT_GIVER_LOCATION),
+            range_center: sanitize_v3(range_center, DEFAULT_RANGE_CENTER),
+            range_radius: sanitize_positive_f64(range_radius, DEFAULT_RANGE_RADIUS_UU),
+            strict_elemental_match: true,
+            total_xp_awarded: 0,
+            total_credits_awarded: 0,
+            revision: 1,
+        }
+    }
+
+    /// Attaches an [`ExtractedMissionDef`] read from the player's installed packages for one
+    /// elemental trial (`Fire`, `Shock`, `Corrosive`, or `Slag`).
+    pub fn set_definition(
+        &mut self,
+        element: RockPaperGenocideElement,
+        def: ExtractedMissionDef,
+    ) -> &mut Self {
+        self.definitions[element.index()] = Some(def);
+        self.bump_revision();
+        self
+    }
+
+    /// Configures whether elemental trials strictly require matching elemental/Slag-amp hits
+    /// (default `true`; setting `false` allows any kill as a softlock-safe fallback).
+    pub fn set_strict_elemental_match(&mut self, strict: bool) -> &mut Self {
+        if self.strict_elemental_match != strict {
+            self.strict_elemental_match = strict;
+            self.bump_revision();
+        }
+        self
+    }
+
+    /// Currently active elemental trial (`Fire`, `Shock`, `Corrosive`, or `Slag`).
+    pub const fn active_element(&self) -> RockPaperGenocideElement {
+        self.active_element
+    }
+
+    /// Current firing-range dummy state (`UNVERIFIED`).
+    pub const fn dummy_state(&self) -> RangeDummyTrialState {
+        self.dummy_state
+    }
+
+    /// Lifecycle stage of the currently active elemental trial.
+    pub const fn active_stage(&self) -> SanctuaryFireMissionStage {
+        self.records[self.active_element.index()].stage
+    }
+
+    /// Per-element progress and payout record.
+    pub const fn record(&self, element: RockPaperGenocideElement) -> &RockPaperGenocideStageRecord {
+        &self.records[element.index()]
+    }
+
+    /// Number of elemental trials turned in (`0..=4`).
+    pub fn completed_trial_count(&self) -> u8 {
+        self.records.iter().filter(|r| r.turned_in).count() as u8
+    }
+
+    /// True once all four elemental trials (`Fire`, `Shock`, `Corrosive`, `Slag`) have been
+    /// completed and turned in.
+    pub fn all_trials_complete(&self) -> bool {
+        self.records.iter().all(|r| r.turned_in)
+    }
+
+    /// Cumulative XP granted across all turned-in elemental trials.
+    pub const fn total_xp_awarded(&self) -> u32 {
+        self.total_xp_awarded
+    }
+
+    /// Cumulative cash/credits granted across all turned-in elemental trials.
+    pub const fn total_credits_awarded(&self) -> u32 {
+        self.total_credits_awarded
+    }
+
+    /// Monotonic revision counter bumped on every state mutation.
+    pub const fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn bump_revision(&mut self) {
+        self.revision = self.revision.saturating_add(1);
+    }
+
+    /// Title for `element` (from [`ExtractedMissionDef`] when supplied, else neutral fallback).
+    pub fn title_for(&self, element: RockPaperGenocideElement) -> &str {
+        self.definitions[element.index()]
+            .as_ref()
+            .map(|d| d.name.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| element.fallback_title())
+    }
+
+    /// Objective label for `element` (from [`ExtractedMissionDef`] when supplied, else neutral fallback).
+    pub fn objective_label_for(&self, element: RockPaperGenocideElement) -> &str {
+        if let Some(def) = self.definitions[element.index()].as_ref() {
+            let obj = if def.objectives.len() >= 2 {
+                Some(&def.objectives[1])
+            } else {
+                def.objectives.first()
+            };
+            if let Some(o) = obj {
+                if !o.progress_message.is_empty() {
+                    return o.progress_message.as_str();
+                }
+                if !o.name.is_empty() {
+                    return o.name.as_str();
+                }
+            }
+        }
+        element.fallback_objective_label()
+    }
+
+    /// Reward XP for `element` (from [`ExtractedMissionDef`] if `> 0`, else clean-room fallback).
+    pub fn reward_xp_for(&self, element: RockPaperGenocideElement) -> u32 {
+        self.definitions[element.index()]
+            .as_ref()
+            .map(|d| d.xp)
+            .filter(|&xp| xp > 0)
+            .unwrap_or_else(|| element.default_reward_xp())
+    }
+
+    /// Reward credits for `element` (from [`ExtractedMissionDef`] if `> 0`, else clean-room fallback).
+    pub fn reward_credits_for(&self, element: RockPaperGenocideElement) -> u32 {
+        self.definitions[element.index()]
+            .as_ref()
+            .map(|d| d.credits)
+            .filter(|&c| c > 0)
+            .unwrap_or_else(|| element.default_reward_credits())
+    }
+
+    fn is_aiming_at_giver(&self, eye: [f64; 3], rot: Rotator) -> bool {
+        let Some(dist) = distance_v3(eye, self.giver_location) else {
+            return false;
+        };
+        if dist > GIVER_INTERACTION_DISTANCE_UU {
+            return false;
+        }
+        if dist <= 1.0e-6 {
+            return true;
+        }
+        let fwd = rotator_axes(rot)[0];
+        if !all_finite_v3(fwd) {
+            return false;
+        }
+        let dx = (self.giver_location[0] - eye[0]) / dist;
+        let dy = (self.giver_location[1] - eye[1]) / dist;
+        let dz = (self.giver_location[2] - eye[2]) / dist;
+        let cos_angle = dx * fwd[0] + dy * fwd[1] + dz * fwd[2];
+        cos_angle.is_finite() && cos_angle >= GIVER_AIM_CONE_COS
+    }
+
+    fn compute_reward_drop_pos(&self, player_eye: [f64; 3]) -> [f64; 3] {
+        let mut drop = self.giver_location;
+        if all_finite_v3(player_eye) {
+            let dx = player_eye[0] - self.giver_location[0];
+            let dy = player_eye[1] - self.giver_location[1];
+            let horiz_sq = dx * dx + dy * dy;
+            if horiz_sq.is_finite() && horiz_sq > 1.0e-6 {
+                let horiz = sqrt_f64(horiz_sq);
+                let step = REWARD_DROP_FORWARD_OFFSET_UU.min(horiz * 0.5);
+                let nx = self.giver_location[0] + (dx / horiz) * step;
+                let ny = self.giver_location[1] + (dy / horiz) * step;
+                if nx.is_finite() && ny.is_finite() {
+                    drop[0] = nx;
+                    drop[1] = ny;
+                }
+            }
+        }
+        drop
+    }
+
+    /// Accepts the currently active elemental trial (`NotStarted -> GoToRange`). Returns `false` if
+    /// already started or all trials are already complete.
+    pub fn accept_active_trial(&mut self) -> bool {
+        let idx = self.active_element.index();
+        if self.records[idx].stage != SanctuaryFireMissionStage::NotStarted {
+            return false;
+        }
+        self.records[idx].stage = SanctuaryFireMissionStage::GoToRange;
+        self.dummy_state = RangeDummyTrialState::Idle;
+        self.bump_revision();
+        true
+    }
+
+    /// Advances `GoToRange -> KillTargetWithFire` once Maya steps inside the firing-range zone and
+    /// transitions the dummy into [`RangeDummyTrialState::ElementalActive`].
+    pub fn on_player_position(&mut self, loc: [f64; 3]) -> bool {
+        let elem = self.active_element;
+        let idx = elem.index();
+        if self.records[idx].stage != SanctuaryFireMissionStage::GoToRange {
+            return false;
+        }
+        let Some(dist) = distance_v3(loc, self.range_center) else {
+            return false;
+        };
+        if dist <= self.range_radius {
+            self.records[idx].stage = SanctuaryFireMissionStage::KillTargetWithFire;
+            self.dummy_state = RangeDummyTrialState::ElementalActive(elem);
+            self.bump_revision();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Spawns (or resets) the range target dummy configured for [`Self::active_element`] inside
+    /// `range` at `location` with optional auto-respawn delay (`UNVERIFIED`).
+    pub fn spawn_active_dummy(
+        &mut self,
+        range: &mut SanctuaryRangeCombatState,
+        location: [f64; 3],
+        respawn_delay_sec: Option<f32>,
+    ) -> bool {
+        let elem = self.active_element;
+        let spawned = range.spawn_elemental_trial_dummy(elem, location, respawn_delay_sec);
+        if spawned {
+            self.dummy_state = if self.active_stage() == SanctuaryFireMissionStage::KillTargetWithFire
+            {
+                RangeDummyTrialState::ElementalActive(elem)
+            } else {
+                RangeDummyTrialState::Targetable
+            };
+            self.bump_revision();
+        }
+        spawned
+    }
+
+    /// Applies an elemental shot against the active trial's firing-range dummy in `range`, returning
+    /// structured vulnerability, DoT/Slag proc, and objective-progression feedback (`UNVERIFIED`).
+    ///
+    /// - **Fire**: Flesh dummy (`1.5x` Fire multiplier); completes on Fire damage with Burn DoT or
+    ///   effective Fire kill.
+    /// - **Shock**: Shielded dummy (`2.0x` Shock vs shield); completes on Shock hit that strips/damages
+    ///   shields or applies Electrocute DoT.
+    /// - **Corrosive**: Armored dummy (`1.5x` Corrosive vs armor); completes on Corrosive damage with
+    ///   Corrode DoT or Corrosive kill.
+    /// - **Slag**: Flesh dummy; first a `Slag` hit primes [`RangeDummyTrialState::SlagPrimed`], then
+    ///   a non-Slag follow-up hit benefits from [`SLAG_DAMAGE_MULTIPLIER`] (`2.0x`) and completes
+    ///   the Slag objective.
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_dummy_hit(
+        &mut self,
+        range: &mut SanctuaryRangeCombatState,
+        raw_damage: f64,
+        element: DamageElement,
+        is_critical: bool,
+        status_dps: f64,
+        status_chance: f32,
+        hit_world_pos: Option<[f64; 3]>,
+    ) -> Option<ElementalRangeHitFeedback> {
+        if !raw_damage.is_finite() || raw_damage <= 0.0 {
+            return None;
+        }
+        let trial = self.active_element;
+        let dummy_id = trial.dummy_id();
+        let (was_slagged_before, had_shield_before, armor_before) = {
+            let d = range.combatant_by_id(dummy_id)?;
+            if !d.can_take_hits() {
+                return None;
+            }
+            (
+                d.is_slagged(),
+                d.max_shield > 0.0 && d.shield > 0.0,
+                d.armor_kind,
+            )
+        };
+
+        let effectiveness_multiplier = if was_slagged_before && element != DamageElement::Slag {
+            let surface_mult = if had_shield_before {
+                element.multiplier_vs_shield()
+            } else {
+                element.multiplier_vs_armor_kind(armor_before)
+            };
+            surface_mult * SLAG_DAMAGE_MULTIPLIER
+        } else if had_shield_before {
+            element.multiplier_vs_shield()
+        } else {
+            element.multiplier_vs_armor_kind(armor_before)
+        };
+
+        let dmg_ev = range.apply_elemental_damage(
+            dummy_id,
+            raw_damage,
+            element,
+            is_critical,
+            status_dps,
+            status_chance,
+            hit_world_pos,
+        )?;
+
+        let (dot_or_slag_applied, is_slagged_after) = match range.combatant_by_id(dummy_id) {
+            Some(d) if d.alive => match element {
+                DamageElement::Fire => (d.is_burning(), d.is_slagged()),
+                DamageElement::Shock => (d.is_electrocuted(), d.is_slagged()),
+                DamageElement::Corrosive => (d.is_corroding(), d.is_slagged()),
+                DamageElement::Slag => (d.is_slagged(), d.is_slagged()),
+                DamageElement::Kinetic | DamageElement::Explosive => (false, d.is_slagged()),
+            },
+            _ => (false, false),
+        };
+
+        let slag_amp_triggered = was_slagged_before && element != DamageElement::Slag;
+        let is_effective_match = match trial {
+            RockPaperGenocideElement::Fire => element == DamageElement::Fire,
+            RockPaperGenocideElement::Shock => element == DamageElement::Shock,
+            RockPaperGenocideElement::Corrosive => element == DamageElement::Corrosive,
+            RockPaperGenocideElement::Slag => element == DamageElement::Slag || slag_amp_triggered,
+        };
+
+        let idx = trial.index();
+        let active_for_objective = self.records[idx].stage == SanctuaryFireMissionStage::KillTargetWithFire;
+        let mut objective_completed = false;
+
+        if is_effective_match {
+            self.records[idx].elemental_hits = self.records[idx].elemental_hits.saturating_add(1);
+        }
+        if dot_or_slag_applied {
+            self.records[idx].dot_or_slag_procs =
+                self.records[idx].dot_or_slag_procs.saturating_add(1);
+        }
+        if slag_amp_triggered {
+            self.records[idx].slag_amp_hits = self.records[idx].slag_amp_hits.saturating_add(1);
+        }
+
+        if active_for_objective {
+            match trial {
+                RockPaperGenocideElement::Fire => {
+                    if (element == DamageElement::Fire && (dot_or_slag_applied || dmg_ev.killed || effectiveness_multiplier > 1.0))
+                        || (!self.strict_elemental_match && dmg_ev.killed)
+                    {
+                        objective_completed = true;
+                    }
+                }
+                RockPaperGenocideElement::Shock => {
+                    if (element == DamageElement::Shock && (dmg_ev.shield_broken || dot_or_slag_applied || dmg_ev.killed || had_shield_before))
+                        || (!self.strict_elemental_match && dmg_ev.killed)
+                    {
+                        objective_completed = true;
+                    }
+                }
+                RockPaperGenocideElement::Corrosive => {
+                    if (element == DamageElement::Corrosive && (dot_or_slag_applied || dmg_ev.killed || effectiveness_multiplier > 1.0))
+                        || (!self.strict_elemental_match && dmg_ev.killed)
+                    {
+                        objective_completed = true;
+                    }
+                }
+                RockPaperGenocideElement::Slag => {
+                    if slag_amp_triggered || (!self.strict_elemental_match && dmg_ev.killed) {
+                        objective_completed = true;
+                    } else if element == DamageElement::Slag && (dot_or_slag_applied || is_slagged_after) {
+                        self.dummy_state = RangeDummyTrialState::SlagPrimed;
+                    }
+                }
+            }
+
+            if objective_completed {
+                self.records[idx].stage = SanctuaryFireMissionStage::ReadyToTurnIn;
+                self.dummy_state = RangeDummyTrialState::ObjectiveComplete;
+            }
+        }
+
+        if dmg_ev.killed && !objective_completed {
+            let rem = range
+                .combatant_by_id(dummy_id)
+                .map_or(0.0, |d| d.respawn_remaining_sec);
+            if rem > 0.0 {
+                self.dummy_state = RangeDummyTrialState::Resetting { remaining_sec: rem };
+            }
+        }
+
+        let feedback_toast = if objective_completed {
+            format!(
+                "Trial objective complete: {} — return to {}",
+                self.title_for(trial),
+                self.giver_name
+            )
+        } else if trial == RockPaperGenocideElement::Slag
+            && self.dummy_state == RangeDummyTrialState::SlagPrimed
+        {
+            "Target slagged — switch to a non-Slag weapon for 2x damage".to_string()
+        } else if is_effective_match {
+            format!(
+                "Effective {:?} hit ({}x multiplier)",
+                element,
+                fmt_f(effectiveness_multiplier, 2)
+            )
+        } else {
+            format!(
+                "Ineffective {:?} hit — try {:?} for this range trial",
+                element,
+                trial.required_element()
+            )
+        };
+
+        self.bump_revision();
+        Some(ElementalRangeHitFeedback {
+            trial,
+            hit_element: element,
+            damage_dealt: f64::from(dmg_ev.amount),
+            effectiveness_multiplier,
+            is_effective_match,
+            dot_or_slag_applied,
+            slag_amp_triggered,
+            objective_completed,
+            dummy_killed: dmg_ev.killed,
+            dummy_state: self.dummy_state,
+            feedback_toast,
+        })
+    }
+
+    /// Turns in the currently active elemental trial at Marcus (strictly idempotent: awards XP and
+    /// credits at most once per elemental trial, and advances [`Self::active_element`] to the next
+    /// trial in `Fire -> Shock -> Corrosive -> Slag` when available).
+    ///
+    /// Returns `None` if Maya is out of range / not aiming at Marcus, if the active trial is not in
+    /// [`SanctuaryFireMissionStage::ReadyToTurnIn`], or if it was already turned in.
+    pub fn try_turn_in(
+        &mut self,
+        eye: [f64; 3],
+        rot: Rotator,
+    ) -> Option<RockPaperGenocideTurnInPayout> {
+        if !self.is_aiming_at_giver(eye, rot) {
+            return None;
+        }
+        let elem = self.active_element;
+        let idx = elem.index();
+        if self.records[idx].turned_in
+            || self.records[idx].stage != SanctuaryFireMissionStage::ReadyToTurnIn
+        {
+            return None;
+        }
+
+        let reward_xp = self.reward_xp_for(elem);
+        let reward_credits = self.reward_credits_for(elem);
+        let drop_pos = self.compute_reward_drop_pos(eye);
+
+        self.records[idx].stage = SanctuaryFireMissionStage::Complete;
+        self.records[idx].turned_in = true;
+        self.records[idx].reward_xp_awarded = reward_xp;
+        self.records[idx].reward_credits_awarded = reward_credits;
+        self.total_xp_awarded = self.total_xp_awarded.saturating_add(reward_xp);
+        self.total_credits_awarded = self.total_credits_awarded.saturating_add(reward_credits);
+
+        let next_element = elem.next();
+        if let Some(next_elem) = next_element {
+            self.active_element = next_elem;
+            self.dummy_state = RangeDummyTrialState::Idle;
+        } else {
+            self.dummy_state = RangeDummyTrialState::ObjectiveComplete;
+        }
+        let all_trials_complete = self.all_trials_complete();
+        let status_toast = format!(
+            "Mission Complete: {} (+{} XP, +${})",
+            self.title_for(elem),
+            reward_xp,
+            reward_credits
+        );
+
+        self.bump_revision();
+        Some(RockPaperGenocideTurnInPayout {
+            element: elem,
+            reward_xp,
+            reward_credits,
+            reward_drop_pos: drop_pos,
+            next_element,
+            all_trials_complete,
+            status_toast,
+        })
+    }
+
+    /// Unified Marcus interaction helper (`NotStarted -> accept`, `ReadyToTurnIn -> idempotent
+    /// turn-in`, in-progress -> reminder toast, all complete -> `None`).
+    pub fn try_interact_marcus(
+        &mut self,
+        eye: [f64; 3],
+        rot: Rotator,
+    ) -> Option<SanctuaryMissionInteraction> {
+        if self.all_trials_complete() || !self.is_aiming_at_giver(eye, rot) {
+            return None;
+        }
+        let elem = self.active_element;
+        match self.active_stage() {
+            SanctuaryFireMissionStage::NotStarted => {
+                self.accept_active_trial();
+                Some(SanctuaryMissionInteraction {
+                    accepted: true,
+                    completed: false,
+                    reward_xp: 0,
+                    reward_credits: 0,
+                    reward_drop_pos: None,
+                    status_toast: format!("Mission Accepted: {}", self.title_for(elem)),
+                })
+            }
+            SanctuaryFireMissionStage::GoToRange => Some(SanctuaryMissionInteraction {
+                accepted: false,
+                completed: false,
+                reward_xp: 0,
+                reward_credits: 0,
+                reward_drop_pos: None,
+                status_toast: format!("Objective: {FALLBACK_GO_TO_RANGE_LABEL}"),
+            }),
+            SanctuaryFireMissionStage::KillTargetWithFire => Some(SanctuaryMissionInteraction {
+                accepted: false,
+                completed: false,
+                reward_xp: 0,
+                reward_credits: 0,
+                reward_drop_pos: None,
+                status_toast: format!("Objective: {}", self.objective_label_for(elem)),
+            }),
+            SanctuaryFireMissionStage::ReadyToTurnIn => {
+                let payout = self.try_turn_in(eye, rot)?;
+                Some(SanctuaryMissionInteraction {
+                    accepted: false,
+                    completed: true,
+                    reward_xp: payout.reward_xp,
+                    reward_credits: payout.reward_credits,
+                    reward_drop_pos: Some(payout.reward_drop_pos),
+                    status_toast: payout.status_toast,
+                })
+            }
+            SanctuaryFireMissionStage::Complete => None,
+        }
+    }
+
+    /// Produces a HUD mission tracker snapshot for the active elemental trial (`UNVERIFIED`).
+    pub fn to_hud_tracker(&self) -> Option<MissionTrackerState> {
+        let elem = self.active_element;
+        match self.active_stage() {
+            SanctuaryFireMissionStage::NotStarted | SanctuaryFireMissionStage::Complete => None,
+            SanctuaryFireMissionStage::GoToRange => Some(MissionTrackerState::new(
+                self.title_for(elem),
+                vec![MissionTrackerLine::new(
+                    FALLBACK_GO_TO_RANGE_LABEL,
+                    false,
+                    false,
+                )],
+            )),
+            SanctuaryFireMissionStage::KillTargetWithFire => {
+                let mut lines = vec![
+                    MissionTrackerLine::new(FALLBACK_GO_TO_RANGE_LABEL, true, false),
+                    MissionTrackerLine::new(self.objective_label_for(elem), false, false),
+                ];
+                if elem == RockPaperGenocideElement::Slag
+                    && self.dummy_state == RangeDummyTrialState::SlagPrimed
+                {
+                    lines.push(MissionTrackerLine::new(
+                        "Target Slagged — strike with non-Slag weapon",
+                        false,
+                        true,
+                    ));
+                }
+                Some(MissionTrackerState::new(self.title_for(elem), lines))
+            }
+            SanctuaryFireMissionStage::ReadyToTurnIn => {
+                let mut state = MissionTrackerState::new(
+                    self.title_for(elem),
+                    vec![
+                        MissionTrackerLine::new(FALLBACK_GO_TO_RANGE_LABEL, true, false),
+                        MissionTrackerLine::new(self.objective_label_for(elem), true, false),
+                    ],
+                );
+                state.turn_in = true;
+                Some(state)
+            }
+        }
+    }
+
+    /// Produces dynamic tactical-map landmarks for the active elemental trial (`UNVERIFIED`).
+    pub fn map_landmarks(&self) -> Vec<MapLandmark> {
+        if self.all_trials_complete() {
+            return Vec::new();
+        }
+        let elem = self.active_element;
+        match self.active_stage() {
+            SanctuaryFireMissionStage::NotStarted => vec![MapLandmarkView {
+                label: self.giver_name.clone(),
+                kind: "eligible".to_string(),
+                position: v3_to_f32(self.giver_location),
+            }],
+            SanctuaryFireMissionStage::GoToRange => vec![MapLandmarkView {
+                label: FALLBACK_GO_TO_RANGE_LABEL.to_string(),
+                kind: "objective".to_string(),
+                position: v3_to_f32(self.range_center),
+            }],
+            SanctuaryFireMissionStage::KillTargetWithFire => vec![MapLandmarkView {
+                label: self.objective_label_for(elem).to_string(),
+                kind: "objective".to_string(),
+                position: v3_to_f32(self.range_center),
+            }],
+            SanctuaryFireMissionStage::ReadyToTurnIn => vec![MapLandmarkView {
+                label: self.giver_name.clone(),
+                kind: "turnin".to_string(),
+                position: v3_to_f32(self.giver_location),
+            }],
+            SanctuaryFireMissionStage::Complete => Vec::new(),
+        }
     }
 }
 
@@ -4595,8 +5932,85 @@ impl PlaySliceGateReport {
     }
 }
 
+/// Single newly-unlocked vertical-slice milestone event emitted by [`PlaySliceGateObserver`] for
+/// live `ow-host --play` telemetry (`UNVERIFIED` host telemetry; lane W1-SANCTUARY-SLICE-FT).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaySliceMilestoneEvent {
+    pub link: PlaySliceLink,
+    pub step: u64,
+    pub detail: String,
+}
+
+/// Non-consuming live vertical-slice progress snapshot reported by
+/// [`PlaySliceGateObserver::telemetry_snapshot`] for `ow-host --play` overlays and diagnostics
+/// (`UNVERIFIED` host telemetry; not real-game parity per `AGENTS.md` rule 7).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlaySliceTelemetrySnapshot {
+    pub observed_steps: u64,
+    pub passed_count: usize,
+    pub total_count: usize,
+    pub completion_ratio: f32,
+    pub all_passed: bool,
+    pub next_pending_link: Option<PlaySliceLink>,
+    pub last_completed_link: Option<PlaySliceLink>,
+    pub completed_links_in_order: Vec<PlaySliceLink>,
+    pub milestone_steps: [Option<u64>; 14],
+    pub elemental_trials_completed: u8,
+    pub elemental_trials_total: u8,
+    pub range_hits_recorded: u64,
+    pub range_respawns_recorded: u32,
+    pub saw_fall_through: bool,
+}
+
+impl PlaySliceTelemetrySnapshot {
+    /// Renders a single-line live HUD/log telemetry summary using `ow_core::fmt::fmt_f`
+    /// (`UNVERIFIED` host diagnostic).
+    pub fn compact_hud_line(&self) -> String {
+        let pct = if self.completion_ratio.is_finite() {
+            (self.completion_ratio * 100.0).clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        let next_str = match self.next_pending_link {
+            Some(link) => format!("{} {}", link.code(), link.id()),
+            None => "COMPLETE".to_string(),
+        };
+        format!(
+            "SLICE {}/{} ({}%) | next: {} | elem: {}/{} | range_hits: {} | respawns: {}",
+            self.passed_count,
+            self.total_count,
+            fmt_f(f64::from(pct), 1),
+            next_str,
+            self.elemental_trials_completed,
+            self.elemental_trials_total,
+            self.range_hits_recorded,
+            self.range_respawns_recorded
+        )
+    }
+
+    /// Formats the chronological milestone log of every link unlocked so far (`UNVERIFIED`).
+    pub fn format_milestone_log(&self) -> String {
+        let mut out = format!(
+            "PlaySlice live milestones ({}/{} passed, steps={}):\n",
+            self.passed_count, self.total_count, self.observed_steps
+        );
+        for &link in &self.completed_links_in_order {
+            let step = self.milestone_steps[link.index()].unwrap_or(0);
+            out.push_str(&format!(
+                "  step {:>5}: {} {} ({})\n",
+                step,
+                link.code(),
+                link.id(),
+                link.label()
+            ));
+        }
+        out
+    }
+}
+
 /// Stateful clean-room observer evaluating all 14 Phase 4 interactive `--play` vertical-slice
-/// links across [`Snapshot`]s and live [`PlayWorld`] ticks (`lane/wg2-live-play-14link-phase4-gate`).
+/// links across [`Snapshot`]s and live [`PlayWorld`] ticks (`lane/wg2-live-play-14link-phase4-gate`,
+/// extended with live milestone telemetry by `lane/w1-sanctuary-slice-and-fast-travel`).
 ///
 /// AI-assisted (Antigravity / Gemini 4 Neon). **UNVERIFIED** parity check (`AGENTS.md` rule 7):
 /// proves `ow-host --play` executed each link end-to-end without asserting real-game parity.
@@ -4604,6 +6018,12 @@ impl PlaySliceGateReport {
 pub struct PlaySliceGateObserver {
     observed_steps: u64,
     outcomes: [Option<String>; 14],
+    milestone_steps: [Option<u64>; 14],
+    completed_order: Vec<PlaySliceLink>,
+    pending_milestone_events: Vec<PlaySliceMilestoneEvent>,
+    elemental_trials_completed: u8,
+    range_hits_recorded: u64,
+    range_respawns_recorded: u32,
     initial_eye: Option<[f64; 3]>,
     initial_mover_loc: Option<[f64; 3]>,
     initial_loadout_revision: Option<u64>,
@@ -4637,6 +6057,12 @@ impl PlaySliceGateObserver {
         Self {
             observed_steps: 0,
             outcomes: std::array::from_fn(|_| None),
+            milestone_steps: [None; 14],
+            completed_order: Vec::new(),
+            pending_milestone_events: Vec::new(),
+            elemental_trials_completed: 0,
+            range_hits_recorded: 0,
+            range_respawns_recorded: 0,
             initial_eye: None,
             initial_mover_loc: None,
             initial_loadout_revision: None,
@@ -4669,15 +6095,35 @@ impl PlaySliceGateObserver {
         self.outcomes[link.index()].is_some()
     }
 
+    fn record_milestone_unlock(&mut self, link: PlaySliceLink, detail: &str) {
+        let idx = link.index();
+        if self.milestone_steps[idx].is_none() {
+            self.milestone_steps[idx] = Some(self.observed_steps);
+            if !self.completed_order.contains(&link) {
+                self.completed_order.push(link);
+            }
+            self.pending_milestone_events.push(PlaySliceMilestoneEvent {
+                link,
+                step: self.observed_steps,
+                detail: detail.to_string(),
+            });
+        }
+    }
+
     fn mark_passed(&mut self, link: PlaySliceLink, detail: String) {
-        let slot = &mut self.outcomes[link.index()];
-        if slot.is_none() {
-            *slot = Some(detail);
+        let idx = link.index();
+        if self.outcomes[idx].is_none() {
+            self.record_milestone_unlock(link, &detail);
+            self.outcomes[idx] = Some(detail);
         }
     }
 
     fn set_detail_passed(&mut self, link: PlaySliceLink, detail: String) {
-        self.outcomes[link.index()] = Some(detail);
+        let idx = link.index();
+        if self.outcomes[idx].is_none() {
+            self.record_milestone_unlock(link, &detail);
+        }
+        self.outcomes[idx] = Some(detail);
     }
 
     fn update_l4_fight_and_kill(&mut self) {
@@ -4753,7 +6199,11 @@ impl PlaySliceGateObserver {
 
     fn record_fall_through(&mut self) {
         self.saw_fall_through = true;
-        self.outcomes[PlaySliceLink::L2WalkAndCollide.index()] = None;
+        let idx = PlaySliceLink::L2WalkAndCollide.index();
+        self.outcomes[idx] = None;
+        self.milestone_steps[idx] = None;
+        self.completed_order
+            .retain(|&link| link != PlaySliceLink::L2WalkAndCollide);
     }
 
     /// Observes one simulation [`Snapshot`] across all snapshot-visible vertical-slice links.
@@ -5085,7 +6535,8 @@ impl PlaySliceGateObserver {
             );
         }
 
-        // L4 Range combatant defeat.
+        // L4 Range combatant defeat + live firing-range hit/respawn telemetry.
+        self.observe_range_state(sim.sanctuary_range());
         if sim.sanctuary_range().combatants().iter().any(|c| !c.alive) {
             self.saw_enemy_kill = true;
             self.update_l4_fight_and_kill();
@@ -5248,6 +6699,87 @@ impl PlaySliceGateObserver {
                 save.missions.len()
             );
             self.update_l14_save_and_fast_travel(Some(&save_summary));
+        }
+    }
+
+    /// Feeds live Sanctuary firing-range hit and respawn telemetry into the slice observer
+    /// (`UNVERIFIED` host telemetry).
+    pub fn observe_range_state(&mut self, range: &SanctuaryRangeCombatState) {
+        self.range_hits_recorded = self
+            .range_hits_recorded
+            .max(range.total_hits_registered());
+        self.range_respawns_recorded = self
+            .range_respawns_recorded
+            .max(range.total_respawns());
+    }
+
+    /// Feeds live multi-elemental Rock, Paper, Genocide trial progress into the slice observer,
+    /// mirroring elemental trial completion counts and crediting L9 / L10 milestones cleanly
+    /// (`UNVERIFIED` host telemetry).
+    pub fn observe_elemental_trials(&mut self, rpg: &RockPaperGenocideState) {
+        let completed = rpg.completed_trial_count();
+        self.elemental_trials_completed = self.elemental_trials_completed.max(completed);
+        let any_started = RockPaperGenocideElement::ALL
+            .iter()
+            .any(|&e| rpg.record(e).stage != SanctuaryFireMissionStage::NotStarted);
+        if any_started {
+            self.mark_passed(
+                PlaySliceLink::L9MissionAccept,
+                format!(
+                    "Rock, Paper, Genocide elemental trial active ({:?})",
+                    rpg.active_element()
+                ),
+            );
+        }
+        if completed > 0 {
+            self.set_detail_passed(
+                PlaySliceLink::L10MissionComplete,
+                format!(
+                    "Rock, Paper, Genocide elemental trials completed ({completed}/4, +{} XP, +${})",
+                    rpg.total_xp_awarded(),
+                    rpg.total_credits_awarded()
+                ),
+            );
+        }
+    }
+
+    /// Drains newly unlocked [`PlaySliceMilestoneEvent`]s since the last drain so `ow-host --play`
+    /// can emit exact one-shot milestone telemetry without duplicate logs (`UNVERIFIED`).
+    pub fn drain_milestone_events(&mut self) -> Vec<PlaySliceMilestoneEvent> {
+        std::mem::take(&mut self.pending_milestone_events)
+    }
+
+    /// Produces a non-consuming live [`PlaySliceTelemetrySnapshot`] of all 14 vertical-slice links,
+    /// chronological milestone steps, elemental trial completion, and firing-range hit/respawn
+    /// counters (`UNVERIFIED` host diagnostic).
+    pub fn telemetry_snapshot(&self) -> PlaySliceTelemetrySnapshot {
+        let total_count = PlaySliceLink::ALL.len();
+        let passed_count = self.outcomes.iter().filter(|o| o.is_some()).count();
+        let completion_ratio = if total_count > 0 {
+            (passed_count as f32 / total_count as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let next_pending_link = PlaySliceLink::ALL
+            .iter()
+            .copied()
+            .find(|&link| self.outcomes[link.index()].is_none());
+        let last_completed_link = self.completed_order.last().copied();
+        PlaySliceTelemetrySnapshot {
+            observed_steps: self.observed_steps,
+            passed_count,
+            total_count,
+            completion_ratio,
+            all_passed: total_count > 0 && passed_count == total_count,
+            next_pending_link,
+            last_completed_link,
+            completed_links_in_order: self.completed_order.clone(),
+            milestone_steps: self.milestone_steps,
+            elemental_trials_completed: self.elemental_trials_completed,
+            elemental_trials_total: RockPaperGenocideElement::ALL.len() as u8,
+            range_hits_recorded: self.range_hits_recorded,
+            range_respawns_recorded: self.range_respawns_recorded,
+            saw_fall_through: self.saw_fall_through,
         }
     }
 
@@ -8961,5 +10493,390 @@ mod tests {
         let objectives = landmarks.iter().filter(|l| l.kind == "objective").count();
         assert_eq!(turnins, 1);
         assert_eq!(objectives, 0, "ReadyToTurnIn fallback must not emit duplicate objective landmark");
+    }
+
+    #[test]
+    fn rock_paper_genocide_all_four_elemental_stages_dots_and_turn_in_idempotency() {
+        let giver = [100.0, 200.0, 50.0];
+        let range_center = [700.0, 200.0, 50.0];
+        let eye_facing_marcus = [-50.0, 200.0, 50.0]; // +X faces Marcus at 150 uu
+        let face_plus_x = Rotator::default();
+
+        let mut rpg = RockPaperGenocideState::new(giver, range_center, 220.0);
+        let mut range = SanctuaryRangeCombatState::empty();
+
+        assert_eq!(rpg.active_element(), RockPaperGenocideElement::Fire);
+        assert_eq!(rpg.active_stage(), SanctuaryFireMissionStage::NotStarted);
+        assert_eq!(rpg.completed_trial_count(), 0);
+        assert!(!rpg.all_trials_complete());
+        assert_eq!(rpg.map_landmarks()[0].kind, "eligible");
+
+        // --- Stage 1: Fire (Flesh dummy, 1.5x multiplier, Burn DoT) ---
+        let acc1 = rpg
+            .try_interact_marcus(eye_facing_marcus, face_plus_x)
+            .expect("accept Fire trial");
+        assert!(acc1.accepted && !acc1.completed);
+        assert_eq!(rpg.active_stage(), SanctuaryFireMissionStage::GoToRange);
+        assert!(rpg.on_player_position(range_center));
+        assert_eq!(
+            rpg.active_stage(),
+            SanctuaryFireMissionStage::KillTargetWithFire
+        );
+        assert!(rpg.spawn_active_dummy(&mut range, range_center, Some(DEFAULT_RANGE_DUMMY_RESPAWN_SEC)));
+
+        // Wrong element (Corrosive vs Flesh) does not advance strict Fire trial.
+        let wrong_fire = rpg
+            .register_dummy_hit(&mut range, 20.0, DamageElement::Corrosive, false, 0.0, 0.0, None)
+            .expect("wrong element hit still registers");
+        assert!(!wrong_fire.is_effective_match);
+        assert!(!wrong_fire.objective_completed);
+        assert_eq!(rpg.active_stage(), SanctuaryFireMissionStage::KillTargetWithFire);
+
+        // Matching Fire hit with Burn DoT proc triggers 1.5x effectiveness and completes Fire stage.
+        let good_fire = rpg
+            .register_dummy_hit(&mut range, 20.0, DamageElement::Fire, false, 15.0, 1.0, None)
+            .expect("Fire hit registers");
+        assert!(good_fire.is_effective_match);
+        assert!((good_fire.effectiveness_multiplier - 1.5).abs() < 1.0e-6);
+        assert!((good_fire.damage_dealt - 30.0).abs() < 1.0e-3);
+        assert!(good_fire.dot_or_slag_applied);
+        assert!(good_fire.objective_completed);
+        assert_eq!(rpg.dummy_state(), RangeDummyTrialState::ObjectiveComplete);
+        assert_eq!(rpg.active_stage(), SanctuaryFireMissionStage::ReadyToTurnIn);
+        assert_eq!(rpg.map_landmarks()[0].kind, "turnin");
+        assert!(rpg.to_hud_tracker().expect("turn-in tracker").turn_in);
+
+        // Turn in Fire at Marcus -> awards Fire XP/cash and advances active_element to Shock.
+        let pay_fire = rpg
+            .try_turn_in(eye_facing_marcus, face_plus_x)
+            .expect("Fire turn-in payout");
+        assert_eq!(pay_fire.element, RockPaperGenocideElement::Fire);
+        assert_eq!(pay_fire.reward_xp, RockPaperGenocideElement::Fire.default_reward_xp());
+        assert_eq!(
+            pay_fire.reward_credits,
+            RockPaperGenocideElement::Fire.default_reward_credits()
+        );
+        assert_eq!(pay_fire.next_element, Some(RockPaperGenocideElement::Shock));
+        assert!(!pay_fire.all_trials_complete);
+        // Immediate duplicate try_turn_in must be rejected (idempotency: Shock is NotStarted).
+        assert!(rpg.try_turn_in(eye_facing_marcus, face_plus_x).is_none());
+        assert_eq!(rpg.total_xp_awarded(), pay_fire.reward_xp);
+        assert_eq!(rpg.total_credits_awarded(), pay_fire.reward_credits);
+
+        // --- Stage 2: Shock (Shielded dummy, 2.0x vs shield, Electrocute DoT) ---
+        assert_eq!(rpg.active_element(), RockPaperGenocideElement::Shock);
+        assert!(rpg.accept_active_trial());
+        assert!(rpg.on_player_position(range_center));
+        assert!(rpg.spawn_active_dummy(&mut range, range_center, Some(DEFAULT_RANGE_DUMMY_RESPAWN_SEC)));
+        let shock_dummy = range
+            .combatant_by_id(RANGE_DUMMY_SHOCK_ID)
+            .expect("Shock dummy spawned");
+        assert_eq!(shock_dummy.armor_kind, EnemyArmorKind::Shielded);
+        assert_eq!(shock_dummy.max_shield, DEFAULT_SHOCK_DUMMY_SHIELD);
+
+        // Fire vs Shield is 0.75x and does not complete Shock trial.
+        let wrong_shock = rpg
+            .register_dummy_hit(&mut range, 20.0, DamageElement::Fire, false, 0.0, 0.0, None)
+            .expect("Fire vs shield registers");
+        assert!(!wrong_shock.is_effective_match);
+        assert!((wrong_shock.effectiveness_multiplier - 0.75).abs() < 1.0e-6);
+        assert!(!wrong_shock.objective_completed);
+
+        // Shock vs Shield is 2.0x and completes Shock trial with Electrocute DoT.
+        let good_shock = rpg
+            .register_dummy_hit(&mut range, 30.0, DamageElement::Shock, false, 18.0, 1.0, None)
+            .expect("Shock hit registers");
+        assert!(good_shock.is_effective_match);
+        assert!((good_shock.effectiveness_multiplier - 2.0).abs() < 1.0e-6);
+        assert!((good_shock.damage_dealt - 60.0).abs() < 1.0e-3);
+        assert!(good_shock.dot_or_slag_applied);
+        assert!(good_shock.objective_completed);
+        let pay_shock = rpg
+            .try_turn_in(eye_facing_marcus, face_plus_x)
+            .expect("Shock turn-in");
+        assert_eq!(pay_shock.element, RockPaperGenocideElement::Shock);
+        assert_eq!(pay_shock.next_element, Some(RockPaperGenocideElement::Corrosive));
+
+        // --- Stage 3: Corrosive (Armored dummy, 1.5x vs armor, Corrode DoT) ---
+        assert!(rpg.accept_active_trial());
+        assert!(rpg.on_player_position(range_center));
+        assert!(rpg.spawn_active_dummy(&mut range, range_center, Some(DEFAULT_RANGE_DUMMY_RESPAWN_SEC)));
+        let corr_dummy = range
+            .combatant_by_id(RANGE_DUMMY_CORROSIVE_ID)
+            .expect("Corrosive dummy spawned");
+        assert_eq!(corr_dummy.armor_kind, EnemyArmorKind::Armored);
+
+        let wrong_corr = rpg
+            .register_dummy_hit(&mut range, 20.0, DamageElement::Fire, false, 0.0, 0.0, None)
+            .expect("Fire vs armor registers");
+        assert!(!wrong_corr.is_effective_match);
+        assert!((wrong_corr.effectiveness_multiplier - 0.75).abs() < 1.0e-6);
+        assert!(!wrong_corr.objective_completed);
+
+        let good_corr = rpg
+            .register_dummy_hit(&mut range, 20.0, DamageElement::Corrosive, false, 14.0, 1.0, None)
+            .expect("Corrosive hit registers");
+        assert!(good_corr.is_effective_match);
+        assert!((good_corr.effectiveness_multiplier - 1.5).abs() < 1.0e-6);
+        assert!((good_corr.damage_dealt - 30.0).abs() < 1.0e-3);
+        assert!(good_corr.dot_or_slag_applied);
+        assert!(good_corr.objective_completed);
+        let pay_corr = rpg
+            .try_turn_in(eye_facing_marcus, face_plus_x)
+            .expect("Corrosive turn-in");
+        assert_eq!(pay_corr.element, RockPaperGenocideElement::Corrosive);
+        assert_eq!(pay_corr.next_element, Some(RockPaperGenocideElement::Slag));
+
+        // --- Stage 4: Slag (Slag priming -> non-Slag 2.0x amplified follow-up) ---
+        assert!(rpg.accept_active_trial());
+        assert!(rpg.on_player_position(range_center));
+        assert!(rpg.spawn_active_dummy(&mut range, range_center, Some(DEFAULT_RANGE_DUMMY_RESPAWN_SEC)));
+
+        // Non-Slag before slagging does NOT complete Slag trial.
+        let unslagged_hit = rpg
+            .register_dummy_hit(&mut range, 15.0, DamageElement::Kinetic, false, 0.0, 0.0, None)
+            .expect("unslagged kinetic hit");
+        assert!(!unslagged_hit.slag_amp_triggered);
+        assert!(!unslagged_hit.objective_completed);
+
+        // Slag hit primes SlagPrimed without completing yet.
+        let slag_prime = rpg
+            .register_dummy_hit(&mut range, 10.0, DamageElement::Slag, false, 0.0, 1.0, None)
+            .expect("Slag prime hit");
+        assert!(slag_prime.is_effective_match);
+        assert!(slag_prime.dot_or_slag_applied);
+        assert!(!slag_prime.objective_completed);
+        assert_eq!(slag_prime.dummy_state, RangeDummyTrialState::SlagPrimed);
+        assert!(rpg.to_hud_tracker().unwrap().lines.iter().any(|l| l.optional));
+
+        // Non-Slag follow-up hit gets 2.0x Slag amplification and completes Slag trial!
+        let slag_followup = rpg
+            .register_dummy_hit(&mut range, 25.0, DamageElement::Kinetic, false, 0.0, 0.0, None)
+            .expect("Slag amplified follow-up");
+        assert!(slag_followup.slag_amp_triggered);
+        assert!((slag_followup.effectiveness_multiplier - SLAG_DAMAGE_MULTIPLIER).abs() < 1.0e-6);
+        assert!((slag_followup.damage_dealt - 50.0).abs() < 1.0e-3);
+        assert!(slag_followup.objective_completed);
+
+        let pay_slag = rpg
+            .try_turn_in(eye_facing_marcus, face_plus_x)
+            .expect("Slag turn-in");
+        assert_eq!(pay_slag.element, RockPaperGenocideElement::Slag);
+        assert_eq!(pay_slag.next_element, None);
+        assert!(pay_slag.all_trials_complete);
+        assert_eq!(rpg.completed_trial_count(), 4);
+        assert!(rpg.all_trials_complete());
+        assert!(rpg.map_landmarks().is_empty());
+
+        // Turn-in idempotency after all 4 stages complete: repeated interactions yield None and
+        // never double-credit XP or cash.
+        let xp_after = rpg.total_xp_awarded();
+        let cash_after = rpg.total_credits_awarded();
+        assert_eq!(xp_after, 225 + 250 + 275 + 300);
+        assert_eq!(cash_after, 75 + 100 + 125 + 150);
+        assert!(rpg.try_turn_in(eye_facing_marcus, face_plus_x).is_none());
+        assert!(rpg.try_interact_marcus(eye_facing_marcus, face_plus_x).is_none());
+        assert_eq!(rpg.total_xp_awarded(), xp_after);
+        assert_eq!(rpg.total_credits_awarded(), cash_after);
+
+        // Single-stage SanctuaryFireMissionState turn-in idempotency & elemental hit helper.
+        let mut single = SanctuaryFireMissionState::new(Some(synthetic_mission_def()), giver, range_center, 220.0)
+            .with_require_fire(true);
+        assert!(single.try_interact(eye_facing_marcus, face_plus_x).unwrap().accepted);
+        assert!(single.on_player_position(range_center));
+        assert!(!single.on_elemental_range_hit(DamageElement::Kinetic, false, true));
+        assert!(single.on_elemental_range_hit(DamageElement::Fire, true, false));
+        let first_turnin = single.try_interact(eye_facing_marcus, face_plus_x).unwrap();
+        assert!(first_turnin.completed);
+        assert!(single.turn_in_claimed());
+        assert_eq!(single.claimed_rewards(), (395, 120));
+        assert!(single.try_interact(eye_facing_marcus, face_plus_x).is_none());
+    }
+
+    #[test]
+    fn range_target_auto_respawn_invulnerable_mode_and_ray_hit_registration_with_nan_guards() {
+        let dummy_loc = [500.0, 0.0, 100.0];
+        let mut range = SanctuaryRangeCombatState::empty();
+        assert!(range.spawn_elemental_trial_dummy(
+            RockPaperGenocideElement::Shock,
+            dummy_loc,
+            Some(1.0),
+        ));
+
+        // 1. Ray hit registration: headshot band (top 25% of capsule [18..182], top is z=182 -> z=170 is headshot).
+        let headshot = range
+            .register_ray_hit(
+                [0.0, 0.0, 170.0],
+                [1.0, 0.0, 0.0],
+                1000.0,
+                40.0,
+                DamageElement::Shock,
+                20.0,
+                1.0,
+            )
+            .expect("ray must hit Shock dummy head");
+        assert_eq!(headshot.target_id, RANGE_DUMMY_SHOCK_ID);
+        assert!(headshot.is_headshot);
+        assert!(headshot.damage_event.is_critical);
+        assert!(headshot.damage_event.shield_broken); // 40 * 2.0 crit * 2.0 shock vs 100 shield breaks shield!
+        assert!(range.total_hits_registered() >= 1);
+
+        // 2. Lethal body shot kills dummy; dead dummy refuses further hits and clears active DoTs.
+        let kill_shot = range
+            .register_ray_hit(
+                [0.0, 0.0, 100.0],
+                [1.0, 0.0, 0.0],
+                1000.0,
+                500.0,
+                DamageElement::Fire,
+                30.0,
+                1.0,
+            )
+            .expect("lethal body ray hit");
+        assert!(!kill_shot.is_headshot);
+        assert!(kill_shot.damage_event.killed);
+        assert!(kill_shot.kill_event.is_some());
+        let dead_dummy = range.combatant_by_id(RANGE_DUMMY_SHOCK_ID).unwrap();
+        assert!(!dead_dummy.can_take_hits());
+        assert!(!dead_dummy.is_burning() && !dead_dummy.is_electrocuted());
+        // Dead dummy takes no ray hits while waiting to respawn.
+        assert!(
+            range
+                .register_ray_hit(
+                    [0.0, 0.0, 100.0],
+                    [1.0, 0.0, 0.0],
+                    1000.0,
+                    50.0,
+                    DamageElement::Kinetic,
+                    0.0,
+                    0.0,
+                )
+                .is_none()
+        );
+
+        // 3. Stepping past respawn_delay_sec (1.0 s in 0.25 s steps) revives dummy with full HP/shield
+        //    and zero residual DoTs.
+        for _ in 0..4 {
+            range.step(0.25, [0.0, 0.0, 100.0], true);
+        }
+        let revived = range.combatant_by_id(RANGE_DUMMY_SHOCK_ID).unwrap();
+        assert!(revived.can_take_hits());
+        assert_eq!(revived.hp, revived.max_hp);
+        assert_eq!(revived.shield, revived.max_shield);
+        assert_eq!(revived.respawn_count, 1);
+        assert_eq!(range.total_respawns(), 1);
+        assert!(!revived.is_burning() && !revived.is_electrocuted());
+
+        // 4. Invulnerable range-test mode preserves HP/shield while still emitting damage events.
+        let invuln_dummy = SanctuaryRangeCombatant::new_target_dummy([800.0, 0.0, 100.0])
+            .with_shield(50.0)
+            .with_invulnerable(true);
+        assert!(range.spawn_combatant(invuln_dummy));
+        let ev = range
+            .apply_elemental_damage(
+                RANGE_TARGET_DUMMY_ID,
+                200.0,
+                DamageElement::Fire,
+                true,
+                0.0,
+                0.0,
+                None,
+            )
+            .expect("invulnerable target still emits damage event");
+        assert!(!ev.killed);
+        assert!(ev.amount > 0.0);
+        let after_invuln = range.combatant_by_id(RANGE_TARGET_DUMMY_ID).unwrap();
+        assert!(after_invuln.alive);
+        assert_eq!(after_invuln.hp, after_invuln.max_hp);
+        assert_eq!(after_invuln.shield, after_invuln.max_shield);
+
+        // 5. NaN / Inf / zero-dir / non-positive range guards.
+        assert!(
+            range
+                .register_ray_hit([f64::NAN, 0.0, 0.0], [1.0, 0.0, 0.0], 500.0, 10.0, DamageElement::Kinetic, 0.0, 0.0)
+                .is_none()
+        );
+        assert!(
+            range
+                .register_ray_hit([0.0, 0.0, 100.0], [0.0, 0.0, 0.0], 500.0, 10.0, DamageElement::Kinetic, 0.0, 0.0)
+                .is_none()
+        );
+        assert!(
+            range
+                .register_ray_hit([0.0, 0.0, 100.0], [1.0, 0.0, 0.0], f64::INFINITY, 10.0, DamageElement::Kinetic, 0.0, 0.0)
+                .is_none()
+        );
+        assert!(
+            range
+                .register_ray_hit([0.0, 0.0, 100.0], [1.0, 0.0, 0.0], 500.0, -5.0, DamageElement::Kinetic, 0.0, 0.0)
+                .is_none()
+        );
+        // Non-finite respawn delay is sanitized to None.
+        let bad_respawn = SanctuaryRangeCombatant::new_target_dummy([0.0, 0.0, 0.0])
+            .with_respawn_delay(f32::NAN)
+            .sanitized();
+        assert_eq!(bad_respawn.respawn_delay_sec, None);
+    }
+
+    #[test]
+    fn play_slice_live_telemetry_milestones_elemental_trials_and_fall_revocation() {
+        let mut obs = PlaySliceGateObserver::new();
+        let t0 = obs.telemetry_snapshot();
+        assert_eq!(t0.passed_count, 0);
+        assert_eq!(t0.total_count, 14);
+        assert_eq!(t0.next_pending_link, Some(PlaySliceLink::L1SpawnMaya));
+        assert_eq!(t0.last_completed_link, None);
+        assert!(t0.compact_hud_line().contains("SLICE 0/14"));
+
+        // Step 1: spawn Maya (L1)
+        let mut snap = Snapshot::default();
+        snap.view = Some(crate::sim::ViewPose {
+            eye: [0.0, 0.0, 100.0],
+            rotation: Rotator::default(),
+            fly: false,
+        });
+        obs.observe_snapshot(&snap);
+        let ev1 = obs.drain_milestone_events();
+        assert_eq!(ev1.len(), 1);
+        assert_eq!(ev1[0].link, PlaySliceLink::L1SpawnMaya);
+        assert_eq!(ev1[0].step, 1);
+
+        // Step 2: walk 50 uu (L2)
+        snap.view.as_mut().unwrap().eye = [50.0, 0.0, 100.0];
+        obs.observe_snapshot(&snap);
+        let ev2 = obs.drain_milestone_events();
+        assert_eq!(ev2.len(), 1);
+        assert_eq!(ev2[0].link, PlaySliceLink::L2WalkAndCollide);
+        assert_eq!(ev2[0].step, 2);
+
+        // Feed firing-range & elemental trial progress into live telemetry.
+        let mut range = SanctuaryRangeCombatState::empty();
+        range.spawn_elemental_trial_dummy(RockPaperGenocideElement::Fire, [300.0, 0.0, 100.0], Some(0.25));
+        let mut rpg = RockPaperGenocideState::new([0.0, 0.0, 100.0], [300.0, 0.0, 100.0], 200.0);
+        assert!(rpg.accept_active_trial());
+        assert!(rpg.on_player_position([300.0, 0.0, 100.0]));
+        assert!(rpg.register_dummy_hit(&mut range, 250.0, DamageElement::Fire, false, 20.0, 1.0, None).is_some());
+        range.step(0.25, [0.0, 0.0, 100.0], true); // dummy respawns
+        assert!(rpg.try_turn_in([-100.0, 0.0, 100.0], Rotator::default()).is_some());
+
+        obs.observe_range_state(&range);
+        obs.observe_elemental_trials(&rpg);
+        let t_mid = obs.telemetry_snapshot();
+        assert_eq!(t_mid.passed_count, 4); // L1, L2, L9, L10
+        assert_eq!(t_mid.elemental_trials_completed, 1);
+        assert_eq!(t_mid.range_hits_recorded, 1);
+        assert_eq!(t_mid.range_respawns_recorded, 1);
+        assert!(t_mid.compact_hud_line().contains("SLICE 4/14"));
+        assert!(t_mid.compact_hud_line().contains("elem: 1/4"));
+        assert!(t_mid.format_milestone_log().contains("L9 mission_accept"));
+
+        // Fall-through must revoke L2 from live telemetry & completed order.
+        snap.view.as_mut().unwrap().eye = [50.0, 0.0, (PLAY_SLICE_FALL_FLOOR_Z_UU - 10.0) as f32];
+        obs.observe_snapshot(&snap);
+        let t_fall = obs.telemetry_snapshot();
+        assert!(t_fall.saw_fall_through);
+        assert!(!obs.is_passed(PlaySliceLink::L2WalkAndCollide));
+        assert!(!t_fall.completed_links_in_order.contains(&PlaySliceLink::L2WalkAndCollide));
+        assert_eq!(t_fall.next_pending_link, Some(PlaySliceLink::L2WalkAndCollide));
     }
 }

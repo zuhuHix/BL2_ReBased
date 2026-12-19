@@ -656,6 +656,216 @@ pub struct InteractiveObjectSocket {
     pub world_affine: crate::placement::Affine,
 }
 
+/// Cooked collision-mode flags read from an `Engine.StaticMesh` export's tagged properties.
+///
+/// In UE3, `UseSimpleBoxCollision = False` (or `UseSimpleLineCollision = False`) marks hollow or
+/// complex meshes (such as cliffs, ship hulls, bridges, ice caves, walkways, and doorways) that
+/// should use per-polygon triangle collision rather than a coarse sealing `RB_BodySetup` box/hull.
+/// **UNVERIFIED** against the running game's complete collision filter.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StaticMeshCollisionFlags {
+    /// `UseSimpleBoxCollision` / `bUseSimpleBoxCollision` tagged bool, if present (`None` = UE3 default `true`).
+    pub use_simple_box_collision: Option<bool>,
+    /// `UseSimpleLineCollision` / `bUseSimpleLineCollision` tagged bool, if present (`None` = UE3 default `true`).
+    pub use_simple_line_collision: Option<bool>,
+    /// `UseSimpleRigidBodyCollision` / `bUseSimpleRigidBodyCollision` tagged bool, if present (`None` = UE3 default `true`).
+    pub use_simple_rigid_body_collision: Option<bool>,
+}
+
+impl StaticMeshCollisionFlags {
+    /// Effective `UseSimpleBoxCollision` flag (defaults to `true` when untagged).
+    pub fn uses_simple_box_collision(self) -> bool {
+        self.use_simple_box_collision.unwrap_or(true)
+    }
+
+    /// Effective `UseSimpleLineCollision` flag (defaults to `true` when untagged).
+    pub fn uses_simple_line_collision(self) -> bool {
+        self.use_simple_line_collision.unwrap_or(true)
+    }
+
+    /// True when the mesh explicitly disables simple box or simple line collision and should use
+    /// per-polygon triangle collision instead of a coarse `RB_BodySetup` box/hull (**UNVERIFIED**).
+    pub fn requires_per_poly_collision(self) -> bool {
+        self.use_simple_box_collision == Some(false) || self.use_simple_line_collision == Some(false)
+    }
+}
+
+/// Category of a runtime-extracted named level anchor actor (`Scene::extract_named_actors`).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum NamedActorKind {
+    WillowWaypoint,
+    WillowPopulationPoint,
+    InterpActor,
+    DecalActor,
+}
+
+/// A named placed actor extracted at runtime from a map's loaded level packages (zero hardcoded
+/// coordinates; **UNVERIFIED** against live `Borderlands2.exe`).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct NamedActorPlacement {
+    /// Level index (into [`Scene::levels`]) and export index in that level package.
+    pub key: ExportKey,
+    /// Owning level package name (e.g. `"Sanctuary_Dynamic"`).
+    pub level: String,
+    /// Export path inside its level package (e.g. `"TheWorld.PersistentLevel.WillowWaypoint_9"`).
+    pub path: String,
+    /// Export leaf name (e.g. `"WillowWaypoint_9"`, `"WillowPopulationPoint_40"`, `"InterpActor_13"`).
+    pub name: String,
+    /// Full UE3 class path of the actor export.
+    pub class: String,
+    /// Broad anchor kind.
+    pub kind: NamedActorKind,
+    /// Serialized actor pose in uu and rotator units (all float components strictly finite).
+    pub pose: ActorPose,
+    /// Optional actor `Tag` name (when set and not `"None"`).
+    pub tag: Option<String>,
+    /// Actor's serialized `bHidden` flag (`false` when untagged).
+    pub hidden: bool,
+    /// Optional cylinder trigger/collision radius from a child or referenced `CylinderComponent` (uu, `>= 0`).
+    pub collision_radius: Option<f32>,
+    /// Optional cylinder trigger/collision half-height from a child or referenced `CylinderComponent` (uu, `>= 0`).
+    pub collision_height: Option<f32>,
+}
+
+/// A cooked `Engine.DecalActor` + `Engine.DecalComponent` wall/surface decal extracted at runtime
+/// from loaded level packages (**UNVERIFIED** UE3 decal projection defaults when properties are untagged).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecalPlacement {
+    /// Level index (into [`Scene::levels`]) and `DecalActor` export index.
+    pub key: ExportKey,
+    /// Owning level package name.
+    pub level: String,
+    /// `DecalActor` export path inside its level package.
+    pub actor_path: String,
+    /// `DecalComponent` export path inside its level package.
+    pub component_path: String,
+    /// Resolved `DecalMaterial` object path, when set.
+    pub material: Option<String>,
+    /// `DecalActor` world pose in uu and rotator units (strictly finite).
+    pub pose: ActorPose,
+    /// Serialized hidden flags (`DecalComponent.HiddenGame` and `DecalActor.bHidden`).
+    pub hidden: HiddenFlags,
+    /// Optional actor `Tag` name (when set and not `"None"`).
+    pub tag: Option<String>,
+    /// Decal projection width in uu (`Default__DecalComponent` fallback `200.0`, **UNVERIFIED**).
+    pub width: f32,
+    /// Decal projection height in uu (`Default__DecalComponent` fallback `200.0`, **UNVERIFIED**).
+    pub height: f32,
+    /// Decal projection thickness in uu (`Default__DecalComponent` fallback `10.0`, **UNVERIFIED**).
+    pub thickness: f32,
+    /// Decal near plane distance in uu (`Default__DecalComponent` fallback `0.0`, **UNVERIFIED**).
+    pub near_plane: f32,
+    /// Decal far plane distance in uu (`Default__DecalComponent` fallback `300.0`, **UNVERIFIED**).
+    pub far_plane: f32,
+    /// Decal projection field of view in degrees (`Default__DecalComponent` fallback `80.0`, **UNVERIFIED**).
+    pub field_of_view: f32,
+    /// Horizontal UV tiling factor (default `1.0`).
+    pub tile_x: f32,
+    /// Vertical UV tiling factor (default `1.0`).
+    pub tile_y: f32,
+    /// In-plane decal rotation in degrees (default `0.0`).
+    pub decal_rotation: f32,
+    /// Optional baked `DecalComponent.HitLocation` (uu, finite).
+    pub hit_location: Option<[f32; 3]>,
+    /// Optional baked `DecalComponent.HitNormal` (finite).
+    pub hit_normal: Option<[f32; 3]>,
+    /// Optional baked `DecalComponent.HitTangent` (finite).
+    pub hit_tangent: Option<[f32; 3]>,
+    /// Optional baked `DecalComponent.HitBinormal` (finite).
+    pub hit_binormal: Option<[f32; 3]>,
+}
+
+/// A cooked `Engine.SkeletalMeshActor` / `Engine.SkeletalMeshActorMAT` world prop (such as
+/// `Sanctuary_Px` cloth banner meshes) extracted at runtime from loaded level packages (**UNVERIFIED**
+/// against live `Borderlands2.exe`).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct SkeletalActorPlacement {
+    /// Level index (into [`Scene::levels`]) and actor export index.
+    pub key: ExportKey,
+    /// Owning level package name (e.g. `"Sanctuary_Px"`).
+    pub level: String,
+    /// Actor export path inside its level package.
+    pub actor_path: String,
+    /// `SkeletalMeshComponent` export path inside its level package.
+    pub component_path: String,
+    /// Actor class path (e.g. `"Engine.SkeletalMeshActor"`).
+    pub actor_class: String,
+    /// Resolved `SkeletalMesh` object path.
+    pub skeletal_mesh: String,
+    /// Export holder of `skeletal_mesh` when found in the scene's loaded level packages.
+    pub mesh_holder: Option<Holder>,
+    /// Override `Materials` array from `SkeletalMeshComponent` (`None` for empty slots).
+    pub materials: Vec<Option<String>>,
+    /// Placed actor pose in uu and rotator units.
+    pub actor_pose: ActorPose,
+    /// Component pose relative to its owner actor.
+    pub component_pose: ComponentPose,
+    /// Composed world-space UE3 affine transform (`component_to_world`, strictly finite).
+    pub world_affine: crate::placement::Affine,
+    /// Serialized hidden flags (`SkeletalMeshComponent.HiddenGame` and actor `bHidden`).
+    pub hidden: HiddenFlags,
+    /// Optional actor `Tag` name (when set and not `"None"`).
+    pub tag: Option<String>,
+    /// `true` when the component enables cloth simulation (`bEnableClothSimulation == true`).
+    pub is_cloth: bool,
+}
+
+/// Cooked lighting metadata read from a placed `Engine.StaticMeshComponent`'s tagged properties
+/// (`IrrelevantLights`, `bAcceptsLights`, `bAcceptsDynamicLights`).
+///
+/// Defaults match UE3 `Default__PrimitiveComponent` (`accepts_lights = true`,
+/// `accepts_dynamic_lights = true`, empty `irrelevant_lights`; **UNVERIFIED** against live
+/// `Borderlands2.exe` for every subclass).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlacementLightingMetadata {
+    /// Light GUIDs `(A, B, C, D)` listed in `StaticMeshComponent.IrrelevantLights`.
+    pub irrelevant_lights: Vec<[i32; 4]>,
+    /// Effective `bAcceptsLights` value (`true` when untagged).
+    pub accepts_lights: bool,
+    /// Effective `bAcceptsDynamicLights` value (`true` when untagged).
+    pub accepts_dynamic_lights: bool,
+    /// `true` when `bAcceptsLights` was explicitly tagged on the component export.
+    pub accepts_lights_tagged: bool,
+    /// `true` when `bAcceptsDynamicLights` was explicitly tagged on the component export.
+    pub accepts_dynamic_lights_tagged: bool,
+}
+
+impl Default for PlacementLightingMetadata {
+    fn default() -> Self {
+        Self {
+            irrelevant_lights: Vec::new(),
+            accepts_lights: true,
+            accepts_dynamic_lights: true,
+            accepts_lights_tagged: false,
+            accepts_dynamic_lights_tagged: false,
+        }
+    }
+}
+
+impl PlacementLightingMetadata {
+    /// Returns `true` when `irrelevant_lights` contains at least one light GUID.
+    pub fn has_irrelevant_lights(&self) -> bool {
+        !self.irrelevant_lights.is_empty()
+    }
+
+    /// Returns `true` when `light_guid` is listed in `IrrelevantLights`.
+    pub fn is_light_irrelevant(&self, light_guid: [i32; 4]) -> bool {
+        self.irrelevant_lights.contains(&light_guid)
+    }
+
+    /// Returns `true` when `sun_guid` is present and listed in `IrrelevantLights` (or when
+    /// `accepts_lights` is explicitly false).
+    pub fn is_sun_occluded(&self, sun_guid: Option<[i32; 4]>) -> bool {
+        !self.accepts_lights || sun_guid.is_some_and(|g| self.irrelevant_lights.contains(&g))
+    }
+}
+
 /// A map's scene. See the module documentation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Scene {
@@ -789,6 +999,594 @@ impl Scene {
         if !self.textures.contains_key(path.as_str()) {
             self.textures.insert(path, texture);
         }
+    }
+
+    /// Reads cooked complex-collision flags (`UseSimpleBoxCollision`, `UseSimpleLineCollision`,
+    /// `UseSimpleRigidBodyCollision`) from the `Engine.StaticMesh` export backing `mesh_path`, if
+    /// present in [`Scene::meshes`] with a resolved holder.
+    pub fn mesh_collision_flags(
+        &self,
+        defs: &DefStore,
+        mesh_path: &str,
+    ) -> Option<StaticMeshCollisionFlags> {
+        let holder = self.meshes.get(mesh_path)?.holder.as_ref()?;
+        read_static_mesh_collision_flags(defs.packages().get(holder.package), holder.export)
+    }
+
+    /// Extracts cooked named level anchors (`WillowWaypoint`, `WillowPopulationPoint`,
+    /// `InterpActor`, `DecalActor`) across all loaded levels in deterministic level + export order.
+    ///
+    /// Actors with non-finite `Location`, `DrawScale`, or `DrawScale3D` are rejected. Zero
+    /// hardcoded map coordinates (**UNVERIFIED** against live `Borderlands2.exe`).
+    pub fn extract_named_actors(&self, defs: &DefStore) -> Vec<NamedActorPlacement> {
+        self.extract_named_actors_excluding(defs, &[])
+    }
+
+    /// [`Scene::extract_named_actors`], skipping any level listed in `excluded_levels` (matched
+    /// ASCII case-insensitively).
+    pub fn extract_named_actors_excluding(
+        &self,
+        defs: &DefStore,
+        excluded_levels: &[String],
+    ) -> Vec<NamedActorPlacement> {
+        let mut out = Vec::new();
+        let packages = defs.packages();
+        for (level_idx, level) in self.levels.iter().enumerate() {
+            if excluded_levels
+                .iter()
+                .any(|ex| ex.eq_ignore_ascii_case(&level.name))
+            {
+                continue;
+            }
+            let level_u32 = u32::try_from(level_idx).unwrap_or(u32::MAX);
+            let pkg = packages.get(level.package);
+            let count = i32::try_from(pkg.exports.len()).unwrap_or(i32::MAX);
+
+            // Pre-index direct child CylinderComponents by outer actor export so waypoints resolve
+            // their cooked cylinder bounds in O(1) without quadratic scans.
+            let mut child_cylinders: DetMap<i32, i32> = DetMap::new();
+            for export in 1..=count {
+                let Ok(entry) = pkg.object(export) else { continue };
+                if entry.outer <= 0 || entry.class == 0 {
+                    continue;
+                }
+                let Ok(cls) = pkg.path_of(entry.class) else { continue };
+                if cls
+                    .rsplit('.')
+                    .next()
+                    .is_some_and(|c| c.eq_ignore_ascii_case("CylinderComponent"))
+                {
+                    child_cylinders.entry(entry.outer).or_insert(export);
+                }
+            }
+
+            for export in 1..=count {
+                let Ok(entry) = pkg.object(export) else { continue };
+                if entry.class == 0 {
+                    continue;
+                }
+                let Ok(class) = pkg.path_of(entry.class) else { continue };
+                let class_short = class.rsplit('.').next().unwrap_or(&class);
+                let Some(kind) = classify_named_actor(class_short) else {
+                    continue;
+                };
+                let Ok(path) = pkg.path_of(export) else { continue };
+                if !path.starts_with(LEVEL_PREFIX) || is_default_object_path(&path) {
+                    continue;
+                }
+                let Some(entries) = read_placed_actor_tags(pkg, export) else {
+                    continue;
+                };
+                let Some(pose) = read_actor_pose_strict(&entries) else {
+                    continue;
+                };
+                let tag = io_prop_name_or_str(&entries, "Tag")
+                    .filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("None"))
+                    .map(str::to_string);
+                let hidden = io_prop_bool(&entries, "bHidden").unwrap_or(false);
+                let cyl_exp = io_prop_object(&entries, "CollisionComponent")
+                    .filter(|&r| r > 0)
+                    .or_else(|| child_cylinders.get(&export).copied());
+                let (collision_radius, collision_height) = cyl_exp
+                    .and_then(|c| read_cylinder_dimensions(pkg, c))
+                    .unwrap_or((None, None));
+                let name = path.rsplit('.').next().unwrap_or(&path).to_string();
+                out.push(NamedActorPlacement {
+                    key: ExportKey {
+                        level: level_u32,
+                        export,
+                    },
+                    level: level.name.clone(),
+                    path,
+                    name,
+                    class,
+                    kind,
+                    pose,
+                    tag,
+                    hidden,
+                    collision_radius,
+                    collision_height,
+                });
+            }
+        }
+        out
+    }
+
+    /// Finds the first cooked [`NamedActorPlacement`] matching `name_or_path` (matches leaf actor
+    /// name like `"WillowWaypoint_9"`, full export path like
+    /// `"TheWorld.PersistentLevel.WillowWaypoint_9"`, or `"<Level>:<Path>"`, ASCII
+    /// case-insensitively).
+    pub fn find_named_actor(
+        &self,
+        defs: &DefStore,
+        name_or_path: &str,
+    ) -> Option<NamedActorPlacement> {
+        let needle = name_or_path.trim();
+        if needle.is_empty() {
+            return None;
+        }
+        self.extract_named_actors(defs).into_iter().find(|a| {
+            a.name.eq_ignore_ascii_case(needle)
+                || a.path.eq_ignore_ascii_case(needle)
+                || needle
+                    .split_once(':')
+                    .is_some_and(|(lvl, rest)| {
+                        a.level.eq_ignore_ascii_case(lvl)
+                            && (a.path.eq_ignore_ascii_case(rest)
+                                || a.name.eq_ignore_ascii_case(rest))
+                    })
+        })
+    }
+
+    /// Extracts cooked `Engine.DecalActor` + `Engine.DecalComponent` placements across all loaded
+    /// levels in deterministic level + export order (**UNVERIFIED** fallback defaults for untagged
+    /// `DecalComponent` projection dimensions).
+    pub fn extract_decals(&self, defs: &DefStore) -> Vec<DecalPlacement> {
+        self.extract_decals_excluding(defs, &[])
+    }
+
+    /// [`Scene::extract_decals`], skipping any level listed in `excluded_levels` (matched ASCII
+    /// case-insensitively).
+    pub fn extract_decals_excluding(
+        &self,
+        defs: &DefStore,
+        excluded_levels: &[String],
+    ) -> Vec<DecalPlacement> {
+        // Public UE3 Default__DecalComponent fallback dimensions (UNVERIFIED on live BL2).
+        const DEFAULT_WIDTH: f32 = 200.0;
+        const DEFAULT_HEIGHT: f32 = 200.0;
+        const DEFAULT_THICKNESS: f32 = 10.0;
+        const DEFAULT_NEAR_PLANE: f32 = 0.0;
+        const DEFAULT_FAR_PLANE: f32 = 300.0;
+        const DEFAULT_FOV: f32 = 80.0;
+
+        let mut out = Vec::new();
+        let packages = defs.packages();
+        for (level_idx, level) in self.levels.iter().enumerate() {
+            if excluded_levels
+                .iter()
+                .any(|ex| ex.eq_ignore_ascii_case(&level.name))
+            {
+                continue;
+            }
+            let level_u32 = u32::try_from(level_idx).unwrap_or(u32::MAX);
+            let pkg = packages.get(level.package);
+            let count = i32::try_from(pkg.exports.len()).unwrap_or(i32::MAX);
+
+            let mut child_decals: DetMap<i32, i32> = DetMap::new();
+            for export in 1..=count {
+                let Ok(entry) = pkg.object(export) else { continue };
+                if entry.outer <= 0 || entry.class == 0 {
+                    continue;
+                }
+                let Ok(cls) = pkg.path_of(entry.class) else { continue };
+                if cls
+                    .rsplit('.')
+                    .next()
+                    .is_some_and(|c| c.eq_ignore_ascii_case("DecalComponent"))
+                {
+                    child_decals.entry(entry.outer).or_insert(export);
+                }
+            }
+
+            for export in 1..=count {
+                let Ok(entry) = pkg.object(export) else { continue };
+                if entry.class == 0 {
+                    continue;
+                }
+                let Ok(cls) = pkg.path_of(entry.class) else { continue };
+                if !cls
+                    .rsplit('.')
+                    .next()
+                    .is_some_and(|c| c.eq_ignore_ascii_case("DecalActor"))
+                {
+                    continue;
+                }
+                let Ok(actor_path) = pkg.path_of(export) else { continue };
+                if !actor_path.starts_with(LEVEL_PREFIX) || is_default_object_path(&actor_path) {
+                    continue;
+                }
+                let Some(actor_entries) = read_placed_actor_tags(pkg, export) else {
+                    continue;
+                };
+                let Some(pose) = read_actor_pose_strict(&actor_entries) else {
+                    continue;
+                };
+                let owner_hidden = io_prop_bool(&actor_entries, "bHidden").unwrap_or(false);
+                let tag = io_prop_name_or_str(&actor_entries, "Tag")
+                    .filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("None"))
+                    .map(str::to_string);
+
+                let comp_exp = io_prop_object(&actor_entries, "Decal")
+                    .filter(|&r| r > 0)
+                    .or_else(|| child_decals.get(&export).copied());
+                let Some(comp_exp) = comp_exp else {
+                    continue;
+                };
+                let Ok(comp_entry) = pkg.object(comp_exp) else { continue };
+                if comp_entry.class == 0 {
+                    continue;
+                }
+                let Ok(comp_cls) = pkg.path_of(comp_entry.class) else { continue };
+                if !comp_cls
+                    .rsplit('.')
+                    .next()
+                    .is_some_and(|c| c.eq_ignore_ascii_case("DecalComponent"))
+                {
+                    continue;
+                }
+                let Ok(component_path) = pkg.path_of(comp_exp) else { continue };
+                let Ok(comp_stream) = props::read_tagged(
+                    pkg,
+                    comp_exp,
+                    PropertyPrefix::Component.bytes(),
+                    &NoArrayTypes,
+                ) else {
+                    continue;
+                };
+                let comp_entries = &comp_stream.entries;
+                let Some(width) = strict_prop_nonneg_float(comp_entries, "Width", DEFAULT_WIDTH)
+                else {
+                    continue;
+                };
+                let Some(height) = strict_prop_nonneg_float(comp_entries, "Height", DEFAULT_HEIGHT)
+                else {
+                    continue;
+                };
+                let Some(thickness) =
+                    strict_prop_nonneg_float(comp_entries, "Thickness", DEFAULT_THICKNESS)
+                else {
+                    continue;
+                };
+                let Some(near_plane) =
+                    strict_prop_nonneg_float(comp_entries, "NearPlane", DEFAULT_NEAR_PLANE)
+                else {
+                    continue;
+                };
+                let Some(far_plane) =
+                    strict_prop_nonneg_float(comp_entries, "FarPlane", DEFAULT_FAR_PLANE)
+                else {
+                    continue;
+                };
+                let Some(field_of_view) =
+                    strict_prop_nonneg_float(comp_entries, "FieldOfView", DEFAULT_FOV)
+                else {
+                    continue;
+                };
+                let Some(tile_x) = strict_prop_float(comp_entries, "TileX", 1.0) else {
+                    continue;
+                };
+                let Some(tile_y) = strict_prop_float(comp_entries, "TileY", 1.0) else {
+                    continue;
+                };
+                let Some(decal_rotation) = strict_prop_float(comp_entries, "DecalRotation", 0.0)
+                else {
+                    continue;
+                };
+                let Ok(hit_location) = strict_prop_opt_vec3(comp_entries, "HitLocation") else {
+                    continue;
+                };
+                let Ok(hit_normal) = strict_prop_opt_vec3(comp_entries, "HitNormal") else {
+                    continue;
+                };
+                let Ok(hit_tangent) = strict_prop_opt_vec3(comp_entries, "HitTangent") else {
+                    continue;
+                };
+                let Ok(hit_binormal) = strict_prop_opt_vec3(comp_entries, "HitBinormal") else {
+                    continue;
+                };
+                let material = io_prop_object(comp_entries, "DecalMaterial")
+                    .filter(|&r| r != 0)
+                    .and_then(|r| full_path(pkg, r).ok());
+                let hidden_game = io_prop_bool(comp_entries, "HiddenGame").unwrap_or(false);
+
+                out.push(DecalPlacement {
+                    key: ExportKey {
+                        level: level_u32,
+                        export,
+                    },
+                    level: level.name.clone(),
+                    actor_path,
+                    component_path,
+                    material,
+                    pose,
+                    hidden: HiddenFlags {
+                        hidden_game,
+                        owner_hidden,
+                    },
+                    tag,
+                    width,
+                    height,
+                    thickness,
+                    near_plane,
+                    far_plane,
+                    field_of_view,
+                    tile_x,
+                    tile_y,
+                    decal_rotation,
+                    hit_location,
+                    hit_normal,
+                    hit_tangent,
+                    hit_binormal,
+                });
+            }
+        }
+        out
+    }
+
+    /// Extracts cooked placed `Engine.SkeletalMeshActor` / `Engine.SkeletalMeshActorMAT` world
+    /// props (such as `Sanctuary_Px` cloth banner meshes) across all loaded levels in deterministic
+    /// level + export order (**UNVERIFIED** against live `Borderlands2.exe`).
+    pub fn extract_skeletal_actors(&self, defs: &DefStore) -> Vec<SkeletalActorPlacement> {
+        self.extract_skeletal_actors_excluding(defs, &[])
+    }
+
+    /// [`Scene::extract_skeletal_actors`], skipping any level listed in `excluded_levels` (matched
+    /// ASCII case-insensitively).
+    pub fn extract_skeletal_actors_excluding(
+        &self,
+        defs: &DefStore,
+        excluded_levels: &[String],
+    ) -> Vec<SkeletalActorPlacement> {
+        let packages = defs.packages();
+        // Index SkeletalMesh exports across all loaded scene levels so cross-level imports
+        // (e.g. Sanctuary_Px -> Sanctuary_P) resolve their Holder without disk I/O.
+        let mut skel_mesh_holders: DetMap<String, Holder> = DetMap::new();
+        for level in &self.levels {
+            let pkg = packages.get(level.package);
+            let count = i32::try_from(pkg.exports.len()).unwrap_or(i32::MAX);
+            for export in 1..=count {
+                let Ok(entry) = pkg.object(export) else { continue };
+                if entry.class == 0 {
+                    continue;
+                }
+                let Ok(cls) = pkg.path_of(entry.class) else { continue };
+                if !cls
+                    .rsplit('.')
+                    .next()
+                    .is_some_and(|c| c.eq_ignore_ascii_case("SkeletalMesh"))
+                {
+                    continue;
+                }
+                let holder = Holder {
+                    package: level.package,
+                    file: pkg.name.clone(),
+                    export,
+                };
+                if let Ok(rel) = pkg.path_of(export) {
+                    skel_mesh_holders
+                        .entry(rel.to_ascii_lowercase())
+                        .or_insert_with(|| holder.clone());
+                }
+                if let Ok(full) = full_path(pkg, export) {
+                    skel_mesh_holders
+                        .entry(full.to_ascii_lowercase())
+                        .or_insert(holder);
+                }
+            }
+        }
+
+        let mut out = Vec::new();
+        for (level_idx, level) in self.levels.iter().enumerate() {
+            if excluded_levels
+                .iter()
+                .any(|ex| ex.eq_ignore_ascii_case(&level.name))
+            {
+                continue;
+            }
+            let level_u32 = u32::try_from(level_idx).unwrap_or(u32::MAX);
+            let pkg = packages.get(level.package);
+            let count = i32::try_from(pkg.exports.len()).unwrap_or(i32::MAX);
+
+            let mut child_skel_comps: DetMap<i32, i32> = DetMap::new();
+            for export in 1..=count {
+                let Ok(entry) = pkg.object(export) else { continue };
+                if entry.outer <= 0 || entry.class == 0 {
+                    continue;
+                }
+                let Ok(cls) = pkg.path_of(entry.class) else { continue };
+                if cls
+                    .rsplit('.')
+                    .next()
+                    .is_some_and(|c| c.eq_ignore_ascii_case("SkeletalMeshComponent"))
+                {
+                    child_skel_comps.entry(entry.outer).or_insert(export);
+                }
+            }
+
+            for export in 1..=count {
+                let Ok(entry) = pkg.object(export) else { continue };
+                if entry.class == 0 {
+                    continue;
+                }
+                let Ok(actor_class) = pkg.path_of(entry.class) else { continue };
+                let class_short = actor_class.rsplit('.').next().unwrap_or(&actor_class);
+                if !class_short.eq_ignore_ascii_case("SkeletalMeshActor")
+                    && !class_short.eq_ignore_ascii_case("SkeletalMeshActorMAT")
+                {
+                    continue;
+                }
+                let Ok(actor_path) = pkg.path_of(export) else { continue };
+                if !actor_path.starts_with(LEVEL_PREFIX) || is_default_object_path(&actor_path) {
+                    continue;
+                }
+                let Some(actor_entries) = read_placed_actor_tags(pkg, export) else {
+                    continue;
+                };
+                let Some(actor_pose) = read_actor_pose_strict(&actor_entries) else {
+                    continue;
+                };
+                let owner_hidden = io_prop_bool(&actor_entries, "bHidden").unwrap_or(false);
+                let tag = io_prop_name_or_str(&actor_entries, "Tag")
+                    .filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("None"))
+                    .map(str::to_string);
+
+                let comp_exp = io_prop_object(&actor_entries, "SkeletalMeshComponent")
+                    .filter(|&r| r > 0)
+                    .or_else(|| child_skel_comps.get(&export).copied());
+                let Some(comp_exp) = comp_exp else {
+                    continue;
+                };
+                let Ok(component_path) = pkg.path_of(comp_exp) else { continue };
+                let Ok(comp_stream) = props::read_tagged(
+                    pkg,
+                    comp_exp,
+                    PropertyPrefix::Component.bytes(),
+                    &MaterialsOnlyTyper,
+                ) else {
+                    continue;
+                };
+                let comp_entries = &comp_stream.entries;
+                let Some(mesh_ref) = io_prop_object(comp_entries, "SkeletalMesh").filter(|&r| r != 0)
+                else {
+                    continue;
+                };
+                let Ok(skeletal_mesh) = full_path(pkg, mesh_ref) else {
+                    continue;
+                };
+                let mesh_holder = if mesh_ref > 0 {
+                    Some(Holder {
+                        package: level.package,
+                        file: pkg.name.clone(),
+                        export: mesh_ref,
+                    })
+                } else {
+                    let lower = skeletal_mesh.to_ascii_lowercase();
+                    skel_mesh_holders.get(&lower).cloned().or_else(|| {
+                        pkg.path_of(mesh_ref)
+                            .ok()
+                            .and_then(|p| skel_mesh_holders.get(&p.to_ascii_lowercase()).cloned())
+                    })
+                };
+                let Some(component_pose) = read_component_pose_strict(comp_entries) else {
+                    continue;
+                };
+                let actor_pl = crate::placement::Placement::new(
+                    actor_pose.location,
+                    actor_pose.rotation,
+                    actor_pose.draw_scale,
+                    actor_pose.draw_scale3d,
+                );
+                let comp_pl = crate::placement::Placement::new(
+                    component_pose.translation,
+                    component_pose.rotation,
+                    component_pose.scale,
+                    component_pose.scale3d,
+                );
+                let Some(world_affine) = crate::placement::component_to_world(&comp_pl, &actor_pl)
+                else {
+                    continue;
+                };
+                if !world_affine.is_finite() {
+                    continue;
+                }
+                let materials = io_prop_object_array(comp_entries, "Materials")
+                    .into_iter()
+                    .map(|r| {
+                        if r == 0 {
+                            None
+                        } else {
+                            full_path(pkg, r).ok()
+                        }
+                    })
+                    .collect();
+                let hidden_game = io_prop_bool(comp_entries, "HiddenGame").unwrap_or(false);
+                let is_cloth = io_prop_bool(comp_entries, "bEnableClothSimulation") == Some(true)
+                    || io_prop_bool(comp_entries, "bEnableClothBendConstraints") == Some(true)
+                    || skeletal_mesh.to_ascii_lowercase().contains("cloth")
+                    || skeletal_mesh.to_ascii_lowercase().contains("banner");
+
+                out.push(SkeletalActorPlacement {
+                    key: ExportKey {
+                        level: level_u32,
+                        export,
+                    },
+                    level: level.name.clone(),
+                    actor_path,
+                    component_path,
+                    actor_class,
+                    skeletal_mesh,
+                    mesh_holder,
+                    materials,
+                    actor_pose,
+                    component_pose,
+                    world_affine,
+                    hidden: HiddenFlags {
+                        hidden_game,
+                        owner_hidden,
+                    },
+                    tag,
+                    is_cloth,
+                });
+            }
+        }
+        out
+    }
+
+    /// Reads cooked lighting metadata (`IrrelevantLights`, `bAcceptsLights`,
+    /// `bAcceptsDynamicLights`) for a single placement `key` in [`Scene::placements`].
+    ///
+    /// Returns `None` if `key` is not in [`Scene::placements`], or default metadata for synthesized
+    /// placements (`key.export <= 0`).
+    pub fn placement_lighting(
+        &self,
+        defs: &DefStore,
+        key: ExportKey,
+    ) -> Option<PlacementLightingMetadata> {
+        if !self.placements.contains_key(&key) {
+            return None;
+        }
+        if key.export <= 0 {
+            return Some(PlacementLightingMetadata::default());
+        }
+        let level = self.levels.get(key.level as usize)?;
+        read_component_lighting_metadata(defs.packages().get(level.package), key.export)
+    }
+
+    /// Extracts cooked lighting metadata (`IrrelevantLights`, `bAcceptsLights`,
+    /// `bAcceptsDynamicLights`) for every placement in [`Scene::placements`] in deterministic
+    /// placement order.
+    pub fn extract_placement_lighting(
+        &self,
+        defs: &DefStore,
+    ) -> OrderedMap<ExportKey, PlacementLightingMetadata> {
+        let mut out = OrderedMap::new();
+        let packages = defs.packages();
+        for &key in self.placements.keys() {
+            if key.export <= 0 {
+                out.insert(key, PlacementLightingMetadata::default());
+                continue;
+            }
+            let Some(level) = self.levels.get(key.level as usize) else {
+                continue;
+            };
+            if let Some(meta) =
+                read_component_lighting_metadata(packages.get(level.package), key.export)
+            {
+                out.insert(key, meta);
+            }
+        }
+        out
     }
 
     /// Returns the first cooked [`InteractiveObjectSocket`] whose `definition` path contains
@@ -4647,6 +5445,759 @@ mod parallel_scene_tests {
             .expect("synthesize repeat");
         assert_eq!(scene.interactive_object_sockets.len(), 1);
     }
+
+    #[test]
+    fn extract_named_actors_decals_skeletal_props_lighting_and_mesh_collision_flags_synthetic() {
+        let dir = TempDir::new("w2-scene-extractors");
+        let core = core_pkg();
+        let engine = {
+            let mut d = Declarations::new(&["Bool", "Float", "Struct", "Object", "Array", "Name"]);
+            let core_imp = d.p.add_import("Core", "Package", 0, "Core");
+            let object = d.p.add_import("Core", "Class", core_imp, "Object");
+            let component = d.p.add_import("Core", "Class", core_imp, "Component");
+            let vector = d.p.add_import("Core", "ScriptStruct", object, "Vector");
+            let rotator = d.p.add_import("Core", "ScriptStruct", object, "Rotator");
+            let one = f32s(&[1.0, 1.0, 1.0]);
+
+            let actor = d.cls("Actor", object);
+            d.prop("Struct", actor, "Location", vector);
+            d.prop("Struct", actor, "Rotation", rotator);
+            d.prop("Float", actor, "DrawScale", 0);
+            d.prop("Struct", actor, "DrawScale3D", vector);
+            d.prop("Bool", actor, "bHidden", 0);
+            let mut cdo = ints(&[0]);
+            cdo.extend(d.p.float_tag("DrawScale", 1.0));
+            cdo.extend(d.p.struct_tag("DrawScale3D", "Vector", &one));
+            cdo.extend_from_slice(&d.none);
+            d.p.add_export(actor, "Default__Actor", cdo);
+
+            let actor_component = d.cls("ActorComponent", component);
+            d.default_object(actor_component, "ActorComponent");
+            let primitive = d.cls("PrimitiveComponent", actor_component);
+            for flag in DUPLICATE_FLAGS {
+                d.prop("Bool", primitive, flag, 0);
+            }
+            d.prop("Struct", primitive, "Translation", vector);
+            d.prop("Struct", primitive, "Rotation", rotator);
+            d.prop("Float", primitive, "Scale", 0);
+            d.prop("Struct", primitive, "Scale3D", vector);
+            let mut cdo = ints(&[0]);
+            cdo.extend(d.p.float_tag("Scale", 1.0));
+            cdo.extend(d.p.struct_tag("Scale3D", "Vector", &one));
+            cdo.extend_from_slice(&d.none);
+            d.p.add_export(primitive, "Default__PrimitiveComponent", cdo);
+
+            let mesh_component = d.cls("StaticMeshComponent", primitive);
+            d.prop("Object", mesh_component, "StaticMesh", object);
+            d.array_of(mesh_component, "Materials", "Object", object);
+            d.default_object(mesh_component, "StaticMeshComponent");
+
+            let streaming = d.cls("LevelStreaming", object);
+            d.prop("Name", streaming, "PackageName", 0);
+            d.default_object(streaming, "LevelStreaming");
+            let kismet = d.cls("LevelStreamingKismet", streaming);
+            d.default_object(kismet, "LevelStreamingKismet");
+            for (name, super_ref) in [
+                ("StaticMeshActor", actor),
+                ("InterpActor", actor),
+                ("DecalActor", actor),
+                ("SkeletalMeshActor", actor),
+                ("PlayerStart", actor),
+                ("LightComponent", actor_component),
+                ("CylinderComponent", primitive),
+                ("DecalComponent", primitive),
+                ("SkeletalMeshComponent", primitive),
+                ("SkeletalMesh", object),
+                ("Terrain", actor),
+                ("Level", object),
+                ("World", object),
+            ] {
+                let cls = d.cls(name, super_ref);
+                d.default_object(cls, name);
+            }
+            let mat_if = d.cls("MaterialInterface", object);
+            d.default_object(mat_if, "MaterialInterface");
+            let mat = d.cls("Material", mat_if);
+            d.array_of(mat, "Expressions", "Object", object);
+            d.default_object(mat, "Material");
+            let decal_mat = d.cls("DecalMaterial", mat);
+            d.default_object(decal_mat, "DecalMaterial");
+            let mat_inst = d.cls("MaterialInstance", mat_if);
+            d.prop("Object", mat_inst, "Parent", mat_if);
+            d.default_object(mat_inst, "MaterialInstance");
+            d.build()
+        };
+        let willow = {
+            let mut d = Declarations::new(&["Object"]);
+            let eng_pkg = d.p.add_import("Core", "Package", 0, "Engine");
+            let actor_cls = d.p.add_import("Core", "Class", eng_pkg, "Actor");
+            for name in ["WillowWaypoint", "WillowPopulationPoint"] {
+                let cls = d.cls(name, actor_cls);
+                d.default_object(cls, name);
+            }
+            d.build()
+        };
+
+        let guid_bytes = |g: [i32; 4]| -> Vec<u8> {
+            g.iter().flat_map(|v| v.to_le_bytes()).collect()
+        };
+        let rot_bytes = |r: super::Rotator| -> Vec<u8> {
+            [r.pitch, r.yaw, r.roll]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect()
+        };
+
+        let level_bytes = {
+            let mut p = PackageBuilder::new_empty();
+            let core_imp = p.add_import("Core", "Package", 0, "Core");
+            let eng_imp = p.add_import("Core", "Package", 0, "Engine");
+            let wg_imp = p.add_import("Core", "Package", 0, "WillowGame");
+            let pkg_cls = p.add_import("Core", "Class", core_imp, "Package");
+            let world_cls = p.add_import("Core", "Class", eng_imp, "World");
+            let level_cls = p.add_import("Core", "Class", eng_imp, "Level");
+            let sma_cls = p.add_import("Core", "Class", eng_imp, "StaticMeshActor");
+            let smc_cls = p.add_import("Core", "Class", eng_imp, "StaticMeshComponent");
+            let sm_cls = p.add_import("Core", "Class", eng_imp, "StaticMesh");
+            let interp_cls = p.add_import("Core", "Class", eng_imp, "InterpActor");
+            let decal_actor_cls = p.add_import("Core", "Class", eng_imp, "DecalActor");
+            let decal_comp_cls = p.add_import("Core", "Class", eng_imp, "DecalComponent");
+            let decal_mat_cls = p.add_import("Core", "Class", eng_imp, "DecalMaterial");
+            let skel_actor_cls = p.add_import("Core", "Class", eng_imp, "SkeletalMeshActor");
+            let skel_comp_cls = p.add_import("Core", "Class", eng_imp, "SkeletalMeshComponent");
+            let skel_mesh_cls = p.add_import("Core", "Class", eng_imp, "SkeletalMesh");
+            let cyl_cls = p.add_import("Core", "Class", eng_imp, "CylinderComponent");
+            let mat_cls = p.add_import("Core", "Class", eng_imp, "Material");
+            let wp_cls = p.add_import("Core", "Class", wg_imp, "WillowWaypoint");
+            let pop_cls = p.add_import("Core", "Class", wg_imp, "WillowPopulationPoint");
+
+            let make_exp = |p: &mut PackageBuilder, cls: i32, name: &str, outer: i32, data: Vec<u8>| {
+                let mut e = Export::new(cls, name, data);
+                e.outer = outer;
+                p.add_export_with(e)
+            };
+            let empty_obj = |p: &mut PackageBuilder| {
+                let mut b = vec![0u8; 4];
+                b.extend(p.none());
+                b
+            };
+
+            let w_data = empty_obj(&mut p);
+            let world = make_exp(&mut p, world_cls, "TheWorld", 0, w_data);
+            let l_data = empty_obj(&mut p);
+            let level = make_exp(&mut p, level_cls, "PersistentLevel", world, l_data);
+            let g_data = empty_obj(&mut p);
+            let group = make_exp(&mut p, pkg_cls, "SynthAssets", 0, g_data);
+            let mat_data = empty_obj(&mut p);
+            let mat = make_exp(&mut p, mat_cls, "SynthMat", group, mat_data);
+            let dmat_data = empty_obj(&mut p);
+            let decal_mat = make_exp(&mut p, decal_mat_cls, "SynthDecalMat", group, dmat_data);
+            let skel_data = empty_obj(&mut p);
+            let skel_mesh = make_exp(&mut p, skel_mesh_cls, "SynthBannerCloth", group, skel_data);
+
+            // 1. StaticMeshes with UseSimpleBoxCollision=false and bUseSimpleLineCollision=false.
+            let mut sm_complex_data = synthetic_mesh_payload(&mut p, mat, 10.0, 0);
+            // Prepend UseSimpleBoxCollision = false before the `None` terminator (offset 4).
+            let mut sm_box_false = ints(&[0]);
+            sm_box_false.extend(p.bool_tag("UseSimpleBoxCollision", false));
+            sm_box_false.extend_from_slice(&sm_complex_data[4..]);
+            let mesh_box_false = make_exp(&mut p, sm_cls, "MeshComplexBox", group, sm_box_false);
+
+            let mut sm_line_false = ints(&[0]);
+            sm_line_false.extend(p.bool_tag("bUseSimpleLineCollision", false));
+            sm_line_false.extend_from_slice(&sm_complex_data[4..]);
+            let mesh_line_false = make_exp(&mut p, sm_cls, "MeshComplexLine", group, sm_line_false);
+            let _ = &mut sm_complex_data;
+
+            // StaticMeshActor #1 with IrrelevantLights (2 GUIDs) + bAcceptsLights=false + bAcceptsDynamicLights=false.
+            let mut sma1_data = vec![0u8; 26];
+            sma1_data.extend(p.none());
+            let sma1 = make_exp(&mut p, sma_cls, "StaticMeshActor_Lit", level, sma1_data);
+            let mut irr_bytes = Vec::new();
+            irr_bytes.extend(guid_bytes([11, 22, 33, 44]));
+            irr_bytes.extend(guid_bytes([55, 66, 77, 88]));
+            let mut smc1_data = vec![0u8; 8];
+            smc1_data.extend(p.object_tag("StaticMesh", mesh_box_false));
+            smc1_data.extend(p.array_tag("IrrelevantLights", 2, &irr_bytes));
+            smc1_data.extend(p.bool_tag("bAcceptsLights", false));
+            smc1_data.extend(p.bool_tag("bAcceptsDynamicLights", false));
+            smc1_data.extend(p.none());
+            make_exp(&mut p, smc_cls, "StaticMeshComponent_Lit", sma1, smc1_data);
+
+            // StaticMeshActor #2 with default untagged lighting flags.
+            let mut sma2_data = vec![0u8; 26];
+            sma2_data.extend(p.none());
+            let sma2 = make_exp(&mut p, sma_cls, "StaticMeshActor_Default", level, sma2_data);
+            let mut smc2_data = vec![0u8; 8];
+            smc2_data.extend(p.object_tag("StaticMesh", mesh_line_false));
+            smc2_data.extend(p.none());
+            make_exp(&mut p, smc_cls, "StaticMeshComponent_Default", sma2, smc2_data);
+
+            // 2. Named WillowWaypoint with CylinderComponent + corrupt NaN WillowWaypoint (must be skipped).
+            let mut wp_data = vec![0u8; 26];
+            wp_data.extend(p.struct_tag("Location", "Vector", &f32s(&[120.0, 240.0, 36.0])));
+            wp_data.extend(p.name_tag("Tag", "RangeMarker"));
+            wp_data.extend(p.none());
+            let wp = make_exp(&mut p, wp_cls, "WillowWaypoint_Synth9", level, wp_data);
+            let mut cyl_data = vec![0u8; 8];
+            cyl_data.extend(p.float_tag("CollisionRadius", 320.0));
+            cyl_data.extend(p.float_tag("CollisionHeight", 140.0));
+            cyl_data.extend(p.none());
+            make_exp(&mut p, cyl_cls, "CylinderComponent_0", wp, cyl_data);
+
+            let mut wp_nan = vec![0u8; 26];
+            wp_nan.extend(p.struct_tag("Location", "Vector", &f32s(&[f32::NAN, 0.0, 0.0])));
+            wp_nan.extend(p.none());
+            make_exp(&mut p, wp_cls, "WillowWaypoint_Nan", level, wp_nan);
+
+            // 3. WillowPopulationPoint and InterpActor.
+            let mut pop_data = vec![0u8; 26];
+            pop_data.extend(p.struct_tag("Location", "Vector", &f32s(&[400.0, -50.0, 20.0])));
+            pop_data.extend(p.struct_tag("Rotation", "Rotator", &rot_bytes(super::Rotator::new(0, 16384, 0))));
+            pop_data.extend(p.none());
+            make_exp(&mut p, pop_cls, "WillowPopulationPoint_Synth40", level, pop_data);
+
+            let mut interp_data = vec![0u8; 26];
+            interp_data.extend(p.struct_tag("Location", "Vector", &f32s(&[500.0, 600.0, 70.0])));
+            interp_data.extend(p.bool_tag("bHidden", true));
+            interp_data.extend(p.none());
+            make_exp(&mut p, interp_cls, "InterpActor_Synth13", level, interp_data);
+
+            // 4. Valid DecalActor + corrupt negative-width DecalActor.
+            let mut da_data = vec![0u8; 26];
+            da_data.extend(p.struct_tag("Location", "Vector", &f32s(&[10.0, 20.0, 30.0])));
+            da_data.extend(p.name_tag("Tag", "WallGraffiti"));
+            da_data.extend(p.none());
+            let da = make_exp(&mut p, decal_actor_cls, "DecalActor_Synth0", level, da_data);
+            let mut dc_data = vec![0u8; 8];
+            dc_data.extend(p.object_tag("DecalMaterial", decal_mat));
+            dc_data.extend(p.float_tag("Width", 128.0));
+            dc_data.extend(p.float_tag("Height", 64.0));
+            dc_data.extend(p.float_tag("Thickness", 12.0));
+            dc_data.extend(p.float_tag("FarPlane", 180.0));
+            dc_data.extend(p.struct_tag("HitNormal", "Vector", &f32s(&[0.0, 1.0, 0.0])));
+            dc_data.extend(p.none());
+            make_exp(&mut p, decal_comp_cls, "DecalComponent_0", da, dc_data);
+
+            let mut da_bad = vec![0u8; 26];
+            da_bad.extend(p.struct_tag("Location", "Vector", &f32s(&[15.0, 25.0, 35.0])));
+            da_bad.extend(p.none());
+            let da_bad_exp = make_exp(&mut p, decal_actor_cls, "DecalActor_BadWidth", level, da_bad);
+            let mut dc_bad = vec![0u8; 8];
+            dc_bad.extend(p.float_tag("Width", -5.0));
+            dc_bad.extend(p.none());
+            make_exp(&mut p, decal_comp_cls, "DecalComponent_Bad", da_bad_exp, dc_bad);
+
+            // 5. Cloth SkeletalMeshActor (Sanctuary_Px banner analogue).
+            let mut sk_actor_data = vec![0u8; 26];
+            sk_actor_data.extend(p.struct_tag("Location", "Vector", &f32s(&[100.0, 200.0, 300.0])));
+            sk_actor_data.extend(p.struct_tag("Rotation", "Rotator", &rot_bytes(super::Rotator::new(0, 16384, 0))));
+            sk_actor_data.extend(p.none());
+            let sk_actor = make_exp(&mut p, skel_actor_cls, "SkeletalMeshActor_Banner0", level, sk_actor_data);
+            let mut sk_comp_data = vec![0u8; 8];
+            sk_comp_data.extend(p.object_tag("SkeletalMesh", skel_mesh));
+            sk_comp_data.extend(p.array_tag("Materials", 1, &mat.to_le_bytes()));
+            sk_comp_data.extend(p.struct_tag("Translation", "Vector", &f32s(&[10.0, 0.0, 5.0])));
+            sk_comp_data.extend(p.bool_tag("bEnableClothSimulation", true));
+            sk_comp_data.extend(p.none());
+            make_exp(&mut p, skel_comp_cls, "SkeletalMeshComponent_0", sk_actor, sk_comp_data);
+
+            p.build()
+        };
+
+        let root = dir.0.join("run");
+        let files: [(&str, &[u8]); 4] = [
+            ("Core.upk", &core),
+            ("Engine.upk", &engine),
+            ("WillowGame.upk", &willow),
+            ("ExtractorTest_P.upk", &level_bytes),
+        ];
+        let mut defs = DefStore::from_synthetic(
+            &root,
+            &files,
+            IdentityPolicy::FirstInScanOrder,
+            ParityMode::Off,
+        )
+        .expect("synthetic DefStore");
+        let mut space = ObjectSpace::new();
+        let map = PackageName::parse("ExtractorTest_P").unwrap();
+        let scene = Scene::load(&mut defs, &mut space, &SceneAssets::new(&root), &map)
+            .expect("Scene::load");
+
+        // 1. StaticMeshCollisionFlags
+        let box_flags = scene
+            .mesh_collision_flags(&defs, "SynthAssets.MeshComplexBox")
+            .expect("box flags");
+        assert_eq!(box_flags.use_simple_box_collision, Some(false));
+        assert!(box_flags.requires_per_poly_collision());
+        let line_flags = scene
+            .mesh_collision_flags(&defs, "SynthAssets.MeshComplexLine")
+            .expect("line flags");
+        assert_eq!(line_flags.use_simple_line_collision, Some(false));
+        assert!(line_flags.requires_per_poly_collision());
+
+        // 2. Named actors (NaN waypoint must be rejected).
+        let named = scene.extract_named_actors(&defs);
+        assert!(named.iter().all(|a| a.name != "WillowWaypoint_Nan"));
+        let wp = scene
+            .find_named_actor(&defs, "willowwaypoint_synth9")
+            .expect("waypoint");
+        assert_eq!(wp.kind, super::NamedActorKind::WillowWaypoint);
+        assert_eq!(wp.pose.location, [120.0, 240.0, 36.0]);
+        assert_eq!(wp.tag.as_deref(), Some("RangeMarker"));
+        assert_eq!(wp.collision_radius, Some(320.0));
+        assert_eq!(wp.collision_height, Some(140.0));
+
+        let pop = scene
+            .find_named_actor(&defs, "ExtractorTest_P:WillowPopulationPoint_Synth40")
+            .expect("pop point");
+        assert_eq!(pop.kind, super::NamedActorKind::WillowPopulationPoint);
+        assert_eq!(pop.pose.location, [400.0, -50.0, 20.0]);
+        assert_eq!(pop.pose.rotation.yaw, 16384);
+
+        let interp = scene
+            .find_named_actor(&defs, "TheWorld.PersistentLevel.InterpActor_Synth13")
+            .expect("interp actor");
+        assert_eq!(interp.kind, super::NamedActorKind::InterpActor);
+        assert!(interp.hidden);
+
+        // 3. Decals (negative-width decal rejected).
+        let decals = scene.extract_decals(&defs);
+        assert_eq!(decals.len(), 1);
+        assert_eq!(decals[0].material.as_deref(), Some("SynthAssets.SynthDecalMat"));
+        assert_eq!(decals[0].width, 128.0);
+        assert_eq!(decals[0].height, 64.0);
+        assert_eq!(decals[0].thickness, 12.0);
+        assert_eq!(decals[0].far_plane, 180.0);
+        assert_eq!(decals[0].hit_normal, Some([0.0, 1.0, 0.0]));
+        assert_eq!(decals[0].tag.as_deref(), Some("WallGraffiti"));
+
+        // 4. SkeletalMeshActor (cloth banner prop).
+        let skels = scene.extract_skeletal_actors(&defs);
+        assert_eq!(skels.len(), 1);
+        assert_eq!(skels[0].skeletal_mesh, "SynthAssets.SynthBannerCloth");
+        assert!(skels[0].mesh_holder.is_some());
+        assert!(skels[0].is_cloth);
+        assert_eq!(skels[0].materials, vec![Some("SynthAssets.SynthMat".to_string())]);
+        // Yaw +90 deg maps local (+10, 0, +5) -> world (0, +10, +5) + (100, 200, 300) = (100, 210, 305).
+        assert!((skels[0].world_affine.translation[0] - 100.0).abs() < 1e-4);
+        assert!((skels[0].world_affine.translation[1] - 210.0).abs() < 1e-4);
+        assert!((skels[0].world_affine.translation[2] - 305.0).abs() < 1e-4);
+
+        // 5. Placement lighting metadata (IrrelevantLights + bAcceptsLights + bAcceptsDynamicLights).
+        let lighting = scene.extract_placement_lighting(&defs);
+        assert_eq!(lighting.len(), 2);
+        let (&lit_key, _) = scene
+            .placements
+            .iter()
+            .find(|(_, p)| p.path.ends_with("StaticMeshComponent_Lit"))
+            .expect("lit placement");
+        let lit_meta = scene.placement_lighting(&defs, lit_key).expect("lit meta");
+        assert_eq!(lit_meta.irrelevant_lights, vec![[11, 22, 33, 44], [55, 66, 77, 88]]);
+        assert!(lit_meta.has_irrelevant_lights());
+        assert!(lit_meta.is_light_irrelevant([11, 22, 33, 44]));
+        assert!(!lit_meta.accepts_lights);
+        assert!(!lit_meta.accepts_dynamic_lights);
+        assert!(lit_meta.accepts_lights_tagged);
+        assert!(lit_meta.accepts_dynamic_lights_tagged);
+        assert!(lit_meta.is_sun_occluded(Some([55, 66, 77, 88])));
+
+        let (&def_key, _) = scene
+            .placements
+            .iter()
+            .find(|(_, p)| p.path.ends_with("StaticMeshComponent_Default"))
+            .expect("default placement");
+        let def_meta = lighting.get(&def_key).expect("default meta");
+        assert!(!def_meta.has_irrelevant_lights());
+        assert!(def_meta.accepts_lights);
+        assert!(def_meta.accepts_dynamic_lights);
+        assert!(!def_meta.accepts_lights_tagged);
+        assert!(!def_meta.accepts_dynamic_lights_tagged);
+        assert!(!def_meta.is_sun_occluded(Some([11, 22, 33, 44])));
+    }
+
+    #[test]
+    #[ignore = "requires local Borderlands 2 installation"]
+    fn real_install_sanctuary_and_southern_shelf_anchors_decals_banners_and_lighting() {
+        let root = std::env::var_os("OPENWILLOW_BL2")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2"));
+        let cooked = ow_core::install::cooked_or_join(&root).expect("BL2 CookedPCConsole");
+
+        // 1. Sanctuary_P: firing range anchors, decals, Sanctuary_Px cloth banners, lighting metadata.
+        {
+            let mut defs = DefStore::open(
+                cooked.clone(),
+                IdentityPolicy::FirstInScanOrder,
+                ParityMode::Off,
+            )
+            .expect("DefStore");
+            let mut space = ObjectSpace::new();
+            let assets = SceneAssets::new(&cooked);
+            let map = PackageName::parse("Sanctuary_P").expect("map name");
+            let scene = Scene::load(&mut defs, &mut space, &assets, &map).expect("Scene::load");
+
+            for anchor_name in [
+                "WillowWaypoint_9",
+                "WillowPopulationPoint_40",
+                "InterpActor_13",
+                "InterpActor_4",
+            ] {
+                let anchor = scene
+                    .find_named_actor(&defs, anchor_name)
+                    .unwrap_or_else(|| panic!("Sanctuary_P missing {anchor_name}"));
+                assert!(anchor.pose.location.iter().all(|c| c.is_finite()));
+            }
+            let wp9 = scene.find_named_actor(&defs, "WillowWaypoint_9").unwrap();
+            assert!(wp9.collision_radius.is_some_and(|r| r > 0.0));
+            assert!(wp9.collision_height.is_some_and(|h| h > 0.0));
+
+            let decals = scene.extract_decals(&defs);
+            assert!(decals.len() >= 200, "expected >= 200 Sanctuary decals, got {}", decals.len());
+
+            let skels = scene.extract_skeletal_actors(&defs);
+            let px_banners: Vec<_> = skels
+                .iter()
+                .filter(|s| s.level.eq_ignore_ascii_case("Sanctuary_Px"))
+                .collect();
+            assert!(
+                px_banners.len() >= 20,
+                "expected >= 20 Sanctuary_Px skeletal banners, got {}",
+                px_banners.len()
+            );
+
+            let lighting = scene.extract_placement_lighting(&defs);
+            let with_irr = lighting.values().filter(|m| m.has_irrelevant_lights()).count();
+            let no_lights = lighting.values().filter(|m| !m.accepts_lights).count();
+            let no_dyn = lighting.values().filter(|m| !m.accepts_dynamic_lights).count();
+            eprintln!(
+                "Sanctuary_P: decals={} skel_actors={} px_banners={} lighting_total={} with_irrelevant_lights={} accepts_lights_false={} accepts_dyn_false={}",
+                decals.len(),
+                skels.len(),
+                px_banners.len(),
+                lighting.len(),
+                with_irr,
+                no_lights,
+                no_dyn,
+            );
+            assert!(with_irr > 0, "expected Sanctuary_P SMCs with IrrelevantLights");
+        }
+
+        // 2. SouthernShelf_P: complex StaticMeshes + IrrelevantLights census.
+        {
+            let mut defs = DefStore::open(
+                cooked.clone(),
+                IdentityPolicy::FirstInScanOrder,
+                ParityMode::Off,
+            )
+            .expect("DefStore");
+            let mut space = ObjectSpace::new();
+            let assets = SceneAssets::new(&cooked);
+            let map = PackageName::parse("SouthernShelf_P").expect("map name");
+            let scene = Scene::load(&mut defs, &mut space, &assets, &map).expect("Scene::load");
+
+            let complex_box = scene
+                .meshes
+                .keys()
+                .filter(|m| {
+                    scene
+                        .mesh_collision_flags(&defs, m)
+                        .is_some_and(|f| f.use_simple_box_collision == Some(false))
+                })
+                .count();
+            let complex_any = scene
+                .meshes
+                .keys()
+                .filter(|m| {
+                    scene
+                        .mesh_collision_flags(&defs, m)
+                        .is_some_and(super::StaticMeshCollisionFlags::requires_per_poly_collision)
+                })
+                .count();
+            let lighting = scene.extract_placement_lighting(&defs);
+            let with_irr = lighting.values().filter(|m| m.has_irrelevant_lights()).count();
+            eprintln!(
+                "SouthernShelf_P: placements={} meshes={} complex_box={} complex_any={} lighting_total={} with_irrelevant_lights={}",
+                scene.placements.len(),
+                scene.meshes.len(),
+                complex_box,
+                complex_any,
+                lighting.len(),
+                with_irr,
+            );
+            assert!(
+                complex_box >= 40,
+                "expected >= 40 SouthernShelf_P StaticMeshes with UseSimpleBoxCollision=false, got {complex_box}"
+            );
+            assert!(
+                with_irr >= 1000,
+                "expected >= 1000 SouthernShelf_P SMCs with IrrelevantLights, got {with_irr}"
+            );
+        }
+    }
+}
+
+/// Reads cooked collision-mode flags (`UseSimpleBoxCollision`, `UseSimpleLineCollision`,
+/// `UseSimpleRigidBodyCollision`, accepting both bare and `b`-prefixed UE3 names) from an
+/// `Engine.StaticMesh` export's tagged properties.
+pub fn read_static_mesh_collision_flags(
+    package: &Package,
+    export: i32,
+) -> Option<StaticMeshCollisionFlags> {
+    let tagged = props::read_tagged(
+        package,
+        export,
+        PropertyPrefix::Ordinary.bytes(),
+        &NoArrayTypes,
+    )
+    .ok()?;
+    let mut flags = StaticMeshCollisionFlags::default();
+    for entry in &tagged.entries {
+        let PropValue::Bool(v) = entry.value else {
+            continue;
+        };
+        if entry.name.eq_ignore_ascii_case("UseSimpleBoxCollision")
+            || entry.name.eq_ignore_ascii_case("bUseSimpleBoxCollision")
+        {
+            flags.use_simple_box_collision = Some(v);
+        } else if entry.name.eq_ignore_ascii_case("UseSimpleLineCollision")
+            || entry.name.eq_ignore_ascii_case("bUseSimpleLineCollision")
+        {
+            flags.use_simple_line_collision = Some(v);
+        } else if entry.name.eq_ignore_ascii_case("UseSimpleRigidBodyCollision")
+            || entry.name.eq_ignore_ascii_case("bUseSimpleRigidBodyCollision")
+        {
+            flags.use_simple_rigid_body_collision = Some(v);
+        }
+    }
+    Some(flags)
+}
+
+/// Reads cooked lighting metadata (`IrrelevantLights`, `bAcceptsLights`, `bAcceptsDynamicLights`)
+/// from a `StaticMeshComponent` (or `PrimitiveComponent`) export's tagged properties.
+pub fn read_component_lighting_metadata(
+    package: &Package,
+    export: i32,
+) -> Option<PlacementLightingMetadata> {
+    let tagged = props::read_tagged(
+        package,
+        export,
+        PropertyPrefix::Component.bytes(),
+        &IrrelevantLightsTyper,
+    )
+    .ok()?;
+    let mut meta = PlacementLightingMetadata::default();
+    for entry in &tagged.entries {
+        if entry.name.eq_ignore_ascii_case("IrrelevantLights") {
+            match &entry.value {
+                PropValue::Array(items) => {
+                    for item in items {
+                        if let PropValue::Struct { fields, .. } = item
+                            && let (Some(a), Some(b), Some(c), Some(d)) = (
+                                io_prop_int(fields, "A"),
+                                io_prop_int(fields, "B"),
+                                io_prop_int(fields, "C"),
+                                io_prop_int(fields, "D"),
+                            )
+                        {
+                            meta.irrelevant_lights.push([a, b, c, d]);
+                        }
+                    }
+                }
+                PropValue::Raw(bytes) if bytes.len() % 16 == 0 => {
+                    for chunk in bytes.chunks_exact(16) {
+                        let a = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                        let b = i32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+                        let c = i32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
+                        let d = i32::from_le_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]);
+                        meta.irrelevant_lights.push([a, b, c, d]);
+                    }
+                }
+                _ => {}
+            }
+        } else if entry.name.eq_ignore_ascii_case("bAcceptsLights")
+            && let PropValue::Bool(v) = entry.value
+        {
+            meta.accepts_lights = v;
+            meta.accepts_lights_tagged = true;
+        } else if entry.name.eq_ignore_ascii_case("bAcceptsDynamicLights")
+            && let PropValue::Bool(v) = entry.value
+        {
+            meta.accepts_dynamic_lights = v;
+            meta.accepts_dynamic_lights_tagged = true;
+        }
+    }
+    Some(meta)
+}
+
+struct IrrelevantLightsTyper;
+
+impl props::ArrayTyper for IrrelevantLightsTyper {
+    fn element(&self, scope: &props::ArrayScope<'_>, property: &str) -> Option<props::ElementType> {
+        if scope.path.is_empty() && property.eq_ignore_ascii_case("IrrelevantLights") {
+            Some(props::ElementType::Struct("Guid".to_string()))
+        } else {
+            None
+        }
+    }
+}
+
+struct MaterialsOnlyTyper;
+
+impl props::ArrayTyper for MaterialsOnlyTyper {
+    fn element(
+        &self,
+        _scope: &props::ArrayScope<'_>,
+        property: &str,
+    ) -> Option<props::ElementType> {
+        if property.eq_ignore_ascii_case("Materials") {
+            Some(props::ElementType::Object)
+        } else {
+            None
+        }
+    }
+}
+
+fn classify_named_actor(class_short: &str) -> Option<NamedActorKind> {
+    if class_short.eq_ignore_ascii_case("WillowWaypoint") {
+        Some(NamedActorKind::WillowWaypoint)
+    } else if class_short.eq_ignore_ascii_case("WillowPopulationPoint")
+        || class_short.eq_ignore_ascii_case("PopulationPoint")
+    {
+        Some(NamedActorKind::WillowPopulationPoint)
+    } else if class_short.eq_ignore_ascii_case("InterpActor") {
+        Some(NamedActorKind::InterpActor)
+    } else if class_short.eq_ignore_ascii_case("DecalActor") {
+        Some(NamedActorKind::DecalActor)
+    } else {
+        None
+    }
+}
+
+fn is_default_object_path(path: &str) -> bool {
+    path.split('.')
+        .any(|seg| seg.len() >= 9 && seg[..9].eq_ignore_ascii_case("Default__"))
+}
+
+fn read_placed_actor_tags(package: &Package, export: i32) -> Option<Vec<props::PropEntry>> {
+    for prefix in [PropertyPrefix::PlacedActor, PropertyPrefix::Ordinary] {
+        if let Ok(stream) = props::read_tagged(package, export, prefix.bytes(), &NoArrayTypes) {
+            return Some(stream.entries);
+        }
+    }
+    None
+}
+
+fn strict_prop_float(entries: &[props::PropEntry], name: &str, default: f32) -> Option<f32> {
+    let mut found = None;
+    for e in entries {
+        if e.name.eq_ignore_ascii_case(name) {
+            let PropValue::Float(v) = e.value else {
+                return None;
+            };
+            if !v.is_finite() {
+                return None;
+            }
+            found = Some(v);
+            break;
+        }
+    }
+    Some(found.unwrap_or(default))
+}
+
+fn strict_prop_nonneg_float(
+    entries: &[props::PropEntry],
+    name: &str,
+    default: f32,
+) -> Option<f32> {
+    let v = strict_prop_float(entries, name, default)?;
+    (v >= 0.0).then_some(v)
+}
+
+fn strict_prop_opt_vec3(entries: &[props::PropEntry], name: &str) -> Result<Option<[f32; 3]>, ()> {
+    for e in entries {
+        if e.name.eq_ignore_ascii_case(name) {
+            let PropValue::Struct { fields, .. } = &e.value else {
+                return Err(());
+            };
+            let x = strict_prop_float(fields, "X", 0.0).ok_or(())?;
+            let y = strict_prop_float(fields, "Y", 0.0).ok_or(())?;
+            let z = strict_prop_float(fields, "Z", 0.0).ok_or(())?;
+            return Ok(Some([x, y, z]));
+        }
+    }
+    Ok(None)
+}
+
+fn read_actor_pose_strict(entries: &[props::PropEntry]) -> Option<ActorPose> {
+    let location = strict_prop_opt_vec3(entries, "Location").ok()?.unwrap_or([0.0; 3]);
+    let rotation = io_prop_rotator(entries, "Rotation").unwrap_or_default();
+    let draw_scale = strict_prop_float(entries, "DrawScale", 1.0)?;
+    let draw_scale3d = strict_prop_opt_vec3(entries, "DrawScale3D")
+        .ok()?
+        .unwrap_or([1.0; 3]);
+    Some(ActorPose {
+        location,
+        rotation,
+        draw_scale,
+        draw_scale3d,
+    })
+}
+
+fn read_component_pose_strict(entries: &[props::PropEntry]) -> Option<ComponentPose> {
+    let translation = strict_prop_opt_vec3(entries, "Translation")
+        .ok()?
+        .unwrap_or([0.0; 3]);
+    let rotation = io_prop_rotator(entries, "Rotation").unwrap_or_default();
+    let scale = strict_prop_float(entries, "Scale", 1.0)?;
+    let scale3d = strict_prop_opt_vec3(entries, "Scale3D")
+        .ok()?
+        .unwrap_or([1.0; 3]);
+    Some(ComponentPose {
+        translation,
+        rotation,
+        scale,
+        scale3d,
+    })
+}
+
+fn read_cylinder_dimensions(package: &Package, export: i32) -> Option<(Option<f32>, Option<f32>)> {
+    let entry = package.object(export).ok()?;
+    if entry.class == 0 {
+        return None;
+    }
+    let cls = package.path_of(entry.class).ok()?;
+    if !cls
+        .rsplit('.')
+        .next()
+        .is_some_and(|c| c.eq_ignore_ascii_case("CylinderComponent"))
+    {
+        return None;
+    }
+    let stream = props::read_tagged(
+        package,
+        export,
+        PropertyPrefix::Component.bytes(),
+        &NoArrayTypes,
+    )
+    .ok()?;
+    let read_opt_nonneg = |name: &str| -> Option<f32> {
+        stream.entries.iter().find_map(|e| {
+            if e.name.eq_ignore_ascii_case(name)
+                && let PropValue::Float(v) = e.value
+                && v.is_finite()
+                && v >= 0.0
+            {
+                Some(v)
+            } else {
+                None
+            }
+        })
+    };
+    Some((
+        read_opt_nonneg("CollisionRadius"),
+        read_opt_nonneg("CollisionHeight"),
+    ))
 }
 
 fn io_prop_bool(entries: &[ow_package::props::PropEntry], name: &str) -> Option<bool> {

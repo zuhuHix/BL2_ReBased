@@ -29,12 +29,16 @@ use ow_object::value::Value;
 use ow_package::props::NoArrayTypes;
 
 use super::collide::{Brush, CollisionWorld};
-use super::geom::V3;
+use super::geom::{V3, is_finite};
 use crate::placement::{Affine, Placement as FramePlacement, Ue3Matrix, component_to_world};
-use crate::scene::{ExportKey, MeshStatus, Pose, Scene};
+use crate::scene::{ExportKey, MeshStatus, Pose, Scene, StaticMeshCollisionFlags};
 
 /// The record a `NotYet` of this module names.
 pub const RECORD: &str = "docs/decisions/2026-11/2026-11-16-52-host-movement-and-collision-h4.md";
+
+/// Strict upper bound on per-polygon triangle brushes emitted for any single static-mesh placement
+/// (host safety cap against corrupt or pathological high-poly meshes; **UNVERIFIED**).
+pub const MAX_PER_POLY_TRIANGLES_PER_PLACEMENT: usize = 65_536;
 
 /// Options controlling which scene geometry is converted into collision brushes by [`build_with_options`].
 #[non_exhaustive]
@@ -101,8 +105,12 @@ pub struct CollisionCensus {
     pub flags_unreadable: DetMap<String, usize>,
     /// Blocking placements by what their mesh gave.
     pub placed_with_hulls: usize,
-    /// Blocking placements without hulls that received per-polygon LOD 0 triangle brushes.
+    /// Blocking placements without hulls (or with complex per-polygon collision enabled) that received
+    /// per-polygon LOD 0 triangle brushes.
     pub placed_per_poly: usize,
+    /// Subset of [`Self::placed_per_poly`] whose `Engine.StaticMesh` explicitly requested complex per-polygon
+    /// collision (`UseSimpleBoxCollision = False` or `UseSimpleLineCollision = False`).
+    pub placed_complex_mesh: usize,
     pub mesh_without_body: usize,
     pub mesh_not_decoded: usize,
     pub body_refused: usize,
@@ -208,7 +216,7 @@ pub fn build_with_options(
 ) -> LevelCollision {
     let mut census = CollisionCensus::default();
     let mut bodies: DetMap<String, BodyState> = DetMap::new();
-    let mut use_simple_box_cache: DetMap<String, Option<bool>> = DetMap::new();
+    let mut collision_flags_cache: DetMap<String, Option<StaticMeshCollisionFlags>> = DetMap::new();
     let mut brushes = Vec::new();
     let mut placement_sources: DetMap<ExportKey, u32> = DetMap::new();
     let mut extra_source_labels: DetMap<u32, String> = DetMap::new();
@@ -270,16 +278,20 @@ pub fn build_with_options(
         }
         let source = u32::try_from(placement_idx).unwrap_or(u32::MAX);
         // When `per_poly_fallback` is enabled, honor `Engine.StaticMesh.UseSimpleBoxCollision = False`
-        // (hollow doorways/archways whose `RB_BodySetup` is a single solid box/convex hull) by emitting
-        // per-polygon LOD 0 triangles instead of sealing the opening. Kept inactive for `walk_default()`
-        // (`per_poly_fallback == false`) so H4 `--walk` baselines remain bit-identical. UNVERIFIED.
-        let use_simple_box = if options.per_poly_fallback {
-            *use_simple_box_cache
+        // and `UseSimpleLineCollision = False` (`bUseSimpleLineCollision = False`) for hollow/complex
+        // meshes (cliffs, ship hulls, bridges, ice caves, walkways, doorways) so they emit per-polygon
+        // LOD 0 triangles instead of sealing walkable paths with a coarse `RB_BodySetup` box/convex hull.
+        // Kept inactive for `walk_default()` (`per_poly_fallback == false`) so H4 `--walk` baselines
+        // remain bit-identical. UNVERIFIED.
+        let collision_flags = if options.per_poly_fallback {
+            *collision_flags_cache
                 .entry(placement.mesh.clone())
-                .or_insert_with(|| mesh_use_simple_box_collision(scene, defs, &placement.mesh))
+                .or_insert_with(|| scene.mesh_collision_flags(defs, &placement.mesh))
         } else {
             None
         };
+        let requires_complex =
+            collision_flags.is_some_and(StaticMeshCollisionFlags::requires_per_poly_collision);
         let mut fallback_needed = match bodies.get(placement.mesh.as_str()) {
             Some(BodyState::Decoded(b)) if !b.hulls.is_empty() => false,
             Some(BodyState::Decoded(_)) => {
@@ -292,7 +304,7 @@ pub fn build_with_options(
             }
             Some(BodyState::Refused(_)) => {
                 census.body_refused = census.body_refused.saturating_add(1);
-                if use_simple_box == Some(false) {
+                if requires_complex {
                     true
                 } else {
                     continue;
@@ -303,7 +315,7 @@ pub fn build_with_options(
                 continue;
             }
         };
-        if options.per_poly_fallback && use_simple_box == Some(false) {
+        if options.per_poly_fallback && requires_complex {
             fallback_needed = true;
         }
         if fallback_needed {
@@ -330,6 +342,9 @@ pub fn build_with_options(
             );
             if added > 0 {
                 census.placed_per_poly = census.placed_per_poly.saturating_add(1);
+                if requires_complex {
+                    census.placed_complex_mesh = census.placed_complex_mesh.saturating_add(1);
+                }
                 placement_sources.insert(*key, source);
             }
             continue;
@@ -477,6 +492,29 @@ fn append_mesh_per_poly(
     brushes: &mut Vec<Brush>,
     census: &mut CollisionCensus,
 ) -> usize {
+    append_mesh_per_poly_with_budget(
+        scene,
+        mesh_path,
+        affine,
+        source,
+        level_name,
+        MAX_PER_POLY_TRIANGLES_PER_PLACEMENT,
+        brushes,
+        census,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_mesh_per_poly_with_budget(
+    scene: &Scene,
+    mesh_path: &str,
+    affine: &Affine,
+    source: u32,
+    level_name: &str,
+    max_triangles: usize,
+    brushes: &mut Vec<Brush>,
+    census: &mut CollisionCensus,
+) -> usize {
     let Some(mesh) = scene.meshes.get(mesh_path) else {
         return 0;
     };
@@ -489,19 +527,52 @@ fn append_mesh_per_poly(
     if lod.vertices.is_empty() || lod.indices.len() < 3 {
         return 0;
     }
-    let world_verts: Vec<V3> = lod
+    let world_verts: Vec<Option<V3>> = lod
         .vertices
         .iter()
-        .map(|v| affine.point([f64::from(v.position[0]), f64::from(v.position[1]), f64::from(v.position[2])]))
+        .map(|v| {
+            if !v.position.iter().all(|c| c.is_finite()) {
+                return None;
+            }
+            let p = affine.point([
+                f64::from(v.position[0]),
+                f64::from(v.position[1]),
+                f64::from(v.position[2]),
+            ]);
+            is_finite(p).then_some(p)
+        })
         .collect();
     let mut added = 0usize;
-    let mut emit_slice = |slice: &[u32]| {
+    let mut emit_slice = |slice: &[u32]| -> bool {
         for tri in slice.chunks_exact(3) {
-            let (Some(&a), Some(&b), Some(&c)) = (
-                world_verts.get(tri[0] as usize),
-                world_verts.get(tri[1] as usize),
-                world_verts.get(tri[2] as usize),
+            if added >= max_triangles {
+                bump(
+                    &mut census.brushes_refused,
+                    "per-poly triangle budget exceeded".to_string(),
+                );
+                return true;
+            }
+            let (i0, i1, i2) = (tri[0], tri[1], tri[2]);
+            if i0 == i1 || i1 == i2 || i0 == i2 {
+                bump(&mut census.brushes_refused, "degenerate triangle".to_string());
+                continue;
+            }
+            let (Some(va), Some(vb), Some(vc)) = (
+                world_verts.get(i0 as usize),
+                world_verts.get(i1 as usize),
+                world_verts.get(i2 as usize),
             ) else {
+                bump(
+                    &mut census.brushes_refused,
+                    "triangle vertex index out of range".to_string(),
+                );
+                continue;
+            };
+            let (Some(a), Some(b), Some(c)) = (*va, *vb, *vc) else {
+                bump(
+                    &mut census.brushes_refused,
+                    "non-finite triangle vertex".to_string(),
+                );
                 continue;
             };
             match Brush::from_triangle(a, b, c, source) {
@@ -515,9 +586,10 @@ fn append_mesh_per_poly(
                 Err(e) => bump(&mut census.brushes_refused, e.to_string()),
             }
         }
+        false
     };
     if lod.sections.is_empty() {
-        emit_slice(&lod.indices);
+        let _ = emit_slice(&lod.indices);
     } else {
         for sec in &lod.sections {
             if !sec.enable_collision || sec.face_count == 0 {
@@ -528,8 +600,10 @@ fn append_mesh_per_poly(
             let Some(end) = start.checked_add(count) else {
                 continue;
             };
-            if let Some(slice) = lod.indices.get(start..end) {
-                emit_slice(slice);
+            if let Some(slice) = lod.indices.get(start..end)
+                && emit_slice(slice)
+            {
+                break;
             }
         }
     }
@@ -668,31 +742,6 @@ fn append_terrain_collision(
             *next_source = next_source.saturating_add(1);
         }
     }
-}
-
-/// Reads the `Engine.StaticMesh` export's `UseSimpleBoxCollision` tagged bool property, if present.
-/// Returns `Some(false)` when a mesh explicitly disables simple box/convex collision in favor of
-/// per-polygon triangle collision (UNVERIFIED against the running game's full collision filter).
-fn mesh_use_simple_box_collision(scene: &Scene, defs: &DefStore, mesh: &str) -> Option<bool> {
-    let m = scene.meshes.get(mesh)?;
-    let holder = m.holder.as_ref()?;
-    let pkg = defs.packages().get(holder.package);
-    let tagged = ow_package::props::read_tagged(
-        pkg,
-        holder.export,
-        PropertyPrefix::Ordinary.bytes(),
-        &NoArrayTypes,
-    )
-    .ok()?;
-    tagged.entries.iter().find_map(|e| {
-        if e.name.eq_ignore_ascii_case("UseSimpleBoxCollision")
-            && let ow_package::props::PropValue::Bool(v) = e.value
-        {
-            Some(v)
-        } else {
-            None
-        }
-    })
 }
 
 /// The mesh's body: resolved from its `body_setup` reference in the holder package, then read.
@@ -1079,6 +1128,7 @@ mod tests {
         let play_col = build_with_options(&scene, &mut defs, &mut space, &play_opts);
         assert_eq!(play_col.census.placed_with_hulls, 1);
         assert_eq!(play_col.census.placed_per_poly, 1);
+        assert_eq!(play_col.census.placed_complex_mesh, 1);
         assert_eq!(play_col.census.per_poly_brushes, 4);
         assert!(
             !play_col.world.trace(&pawn, [0.0, 0.0, 100.0], [400.0, 0.0, 100.0]).blocked(),
@@ -1094,5 +1144,540 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// Verifies that `UseSimpleLineCollision = false` and `bUseSimpleLineCollision = false` both
+    /// route complex/hollow meshes to per-polygon LOD 0 triangle collision (never sealing openings
+    /// with coarse `RB_BodySetup` boxes), while `walk_default()` remains bit-identical.
+    #[test]
+    fn use_simple_line_collision_false_retains_per_poly_and_guards_nan_inf_degenerate_and_oob() {
+        let core_bytes = {
+            let mut d = Declarations::new(&["Float", "Int"]);
+            let object = d.cls("Object", 0);
+            d.default_object(object, "Object");
+            let vector = d.struct_in(object, "Vector", 0, None);
+            for f in ["Z", "Y", "X"] {
+                d.prop("Float", vector, f, 0);
+            }
+            let rotator = d.struct_in(object, "Rotator", 0, None);
+            for f in ["Roll", "Yaw", "Pitch"] {
+                d.prop("Int", rotator, f, 0);
+            }
+            let component = d.cls("Component", object);
+            d.default_object(component, "Component");
+            d.build()
+        };
+        let engine_bytes = {
+            let mut d = Declarations::new(&["Bool", "Float", "Struct"]);
+            let core = d.p.add_import("Core", "Package", 0, "Core");
+            let object = d.p.add_import("Core", "Class", core, "Object");
+            let component = d.p.add_import("Core", "Class", core, "Component");
+            let vector = d.p.add_import("Core", "ScriptStruct", object, "Vector");
+            let rotator = d.p.add_import("Core", "ScriptStruct", object, "Rotator");
+
+            let actor = d.cls("Actor", object);
+            d.prop("Bool", actor, "bCollideActors", 0);
+            d.prop("Bool", actor, "bBlockActors", 0);
+            d.prop("Struct", actor, "Location", vector);
+            d.prop("Struct", actor, "Rotation", rotator);
+            d.prop("Float", actor, "DrawScale", 0);
+            d.prop("Struct", actor, "DrawScale3D", vector);
+            let mut actor_cdo = ints(&[0]);
+            actor_cdo.extend(d.p.bool_tag("bCollideActors", true));
+            actor_cdo.extend(d.p.bool_tag("bBlockActors", true));
+            actor_cdo.extend(d.p.float_tag("DrawScale", 1.0));
+            actor_cdo.extend(d.p.struct_tag("DrawScale3D", "Vector", &f32s(&[1.0, 1.0, 1.0])));
+            actor_cdo.extend_from_slice(&d.none);
+            d.p.add_export(actor, "Default__Actor", actor_cdo);
+
+            let actor_comp = d.cls("ActorComponent", component);
+            d.default_object(actor_comp, "ActorComponent");
+            let prim = d.cls("PrimitiveComponent", actor_comp);
+            for flag in ["CollideActors", "BlockActors", "BlockNonZeroExtent"] {
+                d.prop("Bool", prim, flag, 0);
+            }
+            let mut prim_cdo = ints(&[0]);
+            for flag in ["CollideActors", "BlockActors", "BlockNonZeroExtent"] {
+                prim_cdo.extend(d.p.bool_tag(flag, true));
+            }
+            prim_cdo.extend_from_slice(&d.none);
+            d.p.add_export(prim, "Default__PrimitiveComponent", prim_cdo);
+
+            let smc = d.cls("StaticMeshComponent", prim);
+            d.default_object(smc, "StaticMeshComponent");
+            for (name, sup) in [
+                ("StaticMeshActor", actor),
+                ("World", object),
+                ("Level", object),
+                ("StaticMesh", object),
+                ("RB_BodySetup", object),
+            ] {
+                let cls = d.cls(name, sup);
+                d.default_object(cls, name);
+            }
+            d.build()
+        };
+
+        let (lvl_bytes, c_line_a, c_line_b, c_dirty, c_nan_pose, m_line_a, m_line_b, m_dirty, body_exp) = {
+            let mut p = PackageBuilder::new_empty();
+            p.names(["None"]);
+            let engine = p.add_import("Core", "Package", 0, "Engine");
+            let cls_world = p.add_import("Core", "Class", engine, "World");
+            let cls_level = p.add_import("Core", "Class", engine, "Level");
+            let cls_sma = p.add_import("Core", "Class", engine, "StaticMeshActor");
+            let cls_smc = p.add_import("Core", "Class", engine, "StaticMeshComponent");
+            let cls_sm = p.add_import("Core", "Class", engine, "StaticMesh");
+            let cls_body = p.add_import("Core", "Class", engine, "RB_BodySetup");
+
+            let world = p.add_export(cls_world, "TheWorld", vec![0u8; 4]);
+            let mut lvl_exp = Export::new(cls_level, "PersistentLevel", vec![0u8; 4]);
+            lvl_exp.outer = world;
+            let level = p.add_export_with(lvl_exp);
+
+            let make_pair = |p: &mut PackageBuilder, suffix: &str| -> i32 {
+                let mut ab = vec![0u8; 26];
+                ab.extend(p.bool_tag("bCollideActors", true));
+                ab.extend(p.bool_tag("bBlockActors", true));
+                ab.extend(p.none());
+                let mut ae = Export::new(cls_sma, &format!("Actor_{suffix}"), ab);
+                ae.outer = level;
+                let a = p.add_export_with(ae);
+
+                let mut cb = vec![0u8; 8];
+                cb.extend(p.bool_tag("CollideActors", true));
+                cb.extend(p.bool_tag("BlockActors", true));
+                cb.extend(p.bool_tag("BlockNonZeroExtent", true));
+                cb.extend(p.none());
+                let mut ce = Export::new(cls_smc, &format!("Comp_{suffix}"), cb);
+                ce.outer = a;
+                p.add_export_with(ce)
+            };
+
+            let c_line_a = make_pair(&mut p, "LineA");
+            let c_line_b = make_pair(&mut p, "LineB");
+            let c_dirty = make_pair(&mut p, "Dirty");
+            let c_nan_pose = make_pair(&mut p, "NanPose");
+
+            // Sealing 40x200x200 BoxElem centered at (0, 0, 100).
+            let mut box_elem = Vec::new();
+            let tm = [
+                [1.0f32, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 100.0, 1.0],
+            ];
+            let mut m = Vec::new();
+            for row in tm {
+                m.extend(plane(row));
+            }
+            box_elem.extend(p.struct_tag("TM", "Matrix", &m));
+            box_elem.extend(p.float_tag("X", 40.0));
+            box_elem.extend(p.float_tag("Y", 200.0));
+            box_elem.extend(p.float_tag("Z", 200.0));
+            box_elem.extend(p.none());
+            let mut agg = Vec::new();
+            agg.extend(p.array_tag("BoxElems", 1, &box_elem));
+            agg.extend(p.none());
+            let mut body_payload = vec![0u8; 4];
+            body_payload.extend(p.struct_tag("AggGeom", "KAggregateGeom", &agg));
+            body_payload.extend(p.none());
+            let body_exp = p.add_export(cls_body, "RB_BodySetup_Box", body_payload);
+
+            let mut sm_a = vec![0u8; 4];
+            sm_a.extend(p.bool_tag("UseSimpleLineCollision", false));
+            sm_a.extend(p.none());
+            let m_line_a = p.add_export(cls_sm, "SynthArchLineA", sm_a);
+
+            let mut sm_b = vec![0u8; 4];
+            sm_b.extend(p.bool_tag("bUseSimpleLineCollision", false));
+            sm_b.extend(p.none());
+            let m_line_b = p.add_export(cls_sm, "SynthArchLineB", sm_b);
+
+            let mut sm_dirty = vec![0u8; 4];
+            sm_dirty.extend(p.bool_tag("UseSimpleBoxCollision", false));
+            sm_dirty.extend(p.none());
+            let m_dirty = p.add_export(cls_sm, "SynthDirtyMesh", sm_dirty);
+
+            (
+                p.build(),
+                c_line_a,
+                c_line_b,
+                c_dirty,
+                c_nan_pose,
+                m_line_a,
+                m_line_b,
+                m_dirty,
+                body_exp,
+            )
+        };
+
+        let scratch = std::env::temp_dir().join(format!(
+            "ow-assets-complex-line-guards-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&scratch);
+        let files: [(&str, &[u8]); 3] = [
+            ("Core.upk", &core_bytes),
+            ("Engine.upk", &engine_bytes),
+            ("ComplexLineTest_P.upk", &lvl_bytes),
+        ];
+        let mut defs = DefStore::from_synthetic(
+            &scratch,
+            &files,
+            IdentityPolicy::FirstInScanOrder,
+            ParityMode::Off,
+        )
+        .expect("synthetic DefStore");
+        let pkg_id = defs
+            .code_mut()
+            .1
+            .load(&PackageName::parse("ComplexLineTest_P").unwrap())
+            .expect("load ComplexLineTest_P");
+
+        // Hollow archway LOD 0 (only left + right jambs; center y = -70..70 is open).
+        let make_arch_mesh = |export: i32| -> SceneMesh {
+            let mut lod = MeshLod::default();
+            for pos in [
+                [0.0, -100.0, 0.0],
+                [0.0, -70.0, 0.0],
+                [0.0, -70.0, 200.0],
+                [0.0, -100.0, 200.0],
+                [0.0, 70.0, 0.0],
+                [0.0, 100.0, 0.0],
+                [0.0, 100.0, 200.0],
+                [0.0, 70.0, 200.0],
+            ] {
+                let mut v = MeshVertex::default();
+                v.position = pos;
+                v.normal = [1.0, 0.0, 0.0];
+                lod.vertices.push(v);
+            }
+            lod.indices = vec![0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7];
+            let mut sec = MeshSection::default();
+            sec.face_count = 4;
+            sec.max_vertex = 7;
+            sec.enable_collision = true;
+            lod.sections.push(sec);
+            let mut asset = MeshAsset::default();
+            asset.body_setup = body_exp;
+            asset.lods.push(lod);
+            SceneMesh {
+                holder: Some(Holder {
+                    package: pkg_id,
+                    file: "ComplexLineTest_P".into(),
+                    export,
+                }),
+                status: MeshStatus::Decoded(asset),
+                section_materials: vec![None],
+            }
+        };
+
+        // Dirty mesh: 2 valid floor tris + 1 NaN tri + 1 Inf tri + 1 collinear tri + 1 dup-index tri + 1 OOB tri.
+        let dirty_mesh = {
+            let mut lod = MeshLod::default();
+            for pos in [
+                // 0..3: valid 400x400 floor quad at Z=0
+                [0.0, 0.0, 0.0],
+                [400.0, 0.0, 0.0],
+                [400.0, 400.0, 0.0],
+                [0.0, 400.0, 0.0],
+                // 4: NaN vertex
+                [f32::NAN, 10.0, 0.0],
+                // 5: Inf vertex
+                [f32::INFINITY, 10.0, 0.0],
+                // 6..8: collinear zero-area triangle
+                [0.0, 50.0, 0.0],
+                [100.0, 50.0, 0.0],
+                [200.0, 50.0, 0.0],
+                // 9: beyond WORLD_BOUND (1_048_576 uu)
+                [2_000_000.0, 0.0, 0.0],
+            ] {
+                let mut v = MeshVertex::default();
+                v.position = pos;
+                v.normal = [0.0, 0.0, 1.0];
+                lod.vertices.push(v);
+            }
+            lod.indices = vec![
+                0, 1, 2, // valid #1
+                0, 2, 3, // valid #2
+                0, 1, 4, // NaN vertex -> refused
+                0, 1, 5, // Inf vertex -> refused
+                6, 7, 8, // collinear -> degenerate triangle
+                0, 0, 1, // duplicate vertex index -> degenerate triangle
+                0, 1, 9, // beyond WORLD_BOUND -> out of bounds
+            ];
+            let mut sec = MeshSection::default();
+            sec.face_count = 7;
+            sec.max_vertex = 9;
+            sec.enable_collision = true;
+            lod.sections.push(sec);
+            let mut asset = MeshAsset::default();
+            asset.body_setup = body_exp;
+            asset.lods.push(lod);
+            SceneMesh {
+                holder: Some(Holder {
+                    package: pkg_id,
+                    file: "ComplexLineTest_P".into(),
+                    export: m_dirty,
+                }),
+                status: MeshStatus::Decoded(asset),
+                section_materials: vec![None],
+            }
+        };
+
+        let mut scene = Scene::empty("ComplexLineTest_P", SceneAssets::new(&scratch));
+        scene.levels.push(SceneLevel {
+            name: "ComplexLineTest_P".into(),
+            package: pkg_id,
+        });
+        scene
+            .meshes
+            .insert("ComplexLineTest_P.SynthArchLineA".into(), make_arch_mesh(m_line_a));
+        scene
+            .meshes
+            .insert("ComplexLineTest_P.SynthArchLineB".into(), make_arch_mesh(m_line_b));
+        scene
+            .meshes
+            .insert("ComplexLineTest_P.SynthDirtyMesh".into(), dirty_mesh);
+
+        let pose_at = |loc: [f32; 3]| Pose::Attached {
+            actor: ActorPose {
+                location: loc,
+                rotation: Rotator::default(),
+                draw_scale: 1.0,
+                draw_scale3d: [1.0; 3],
+            },
+            component: ComponentPose {
+                translation: [0.0; 3],
+                rotation: Rotator::default(),
+                scale: 1.0,
+                scale3d: [1.0; 3],
+            },
+        };
+        scene.placements.insert(
+            ExportKey { level: 0, export: c_line_a },
+            Placement {
+                path: "TheWorld.PersistentLevel.Actor_LineA.Comp_LineA".into(),
+                owner_class: "Engine.StaticMeshActor".into(),
+                mesh: "ComplexLineTest_P.SynthArchLineA".into(),
+                pose: pose_at([200.0, 0.0, 0.0]),
+                hidden: HiddenFlags::default(),
+                materials: Vec::new(),
+            },
+        );
+        scene.placements.insert(
+            ExportKey { level: 0, export: c_line_b },
+            Placement {
+                path: "TheWorld.PersistentLevel.Actor_LineB.Comp_LineB".into(),
+                owner_class: "Engine.StaticMeshActor".into(),
+                mesh: "ComplexLineTest_P.SynthArchLineB".into(),
+                pose: pose_at([600.0, 0.0, 0.0]),
+                hidden: HiddenFlags::default(),
+                materials: Vec::new(),
+            },
+        );
+        scene.placements.insert(
+            ExportKey { level: 0, export: c_dirty },
+            Placement {
+                path: "TheWorld.PersistentLevel.Actor_Dirty.Comp_Dirty".into(),
+                owner_class: "Engine.StaticMeshActor".into(),
+                mesh: "ComplexLineTest_P.SynthDirtyMesh".into(),
+                pose: pose_at([2000.0, 0.0, 0.0]),
+                hidden: HiddenFlags::default(),
+                materials: Vec::new(),
+            },
+        );
+        scene.placements.insert(
+            ExportKey { level: 0, export: c_nan_pose },
+            Placement {
+                path: "TheWorld.PersistentLevel.Actor_NanPose.Comp_NanPose".into(),
+                owner_class: "Engine.StaticMeshActor".into(),
+                mesh: "ComplexLineTest_P.SynthArchLineA".into(),
+                pose: pose_at([f32::NAN, 0.0, 0.0]),
+                hidden: HiddenFlags::default(),
+                materials: Vec::new(),
+            },
+        );
+
+        let mut space = ObjectSpace::new();
+        let pawn = Shape::Cylinder {
+            radius: 30.0,
+            half_height: 80.0,
+        };
+        let mut play_opts = CollisionOptions::walk_default();
+        play_opts.per_poly_fallback = true;
+        let col = build_with_options(&scene, &mut defs, &mut space, &play_opts);
+
+        assert_eq!(col.census.placed_with_hulls, 0);
+        assert_eq!(col.census.placed_per_poly, 3);
+        assert_eq!(col.census.placed_complex_mesh, 3);
+        assert_eq!(col.census.pose_refused, 1, "NaN actor pose must be refused");
+        assert_eq!(
+            col.census.per_poly_brushes,
+            4 + 4 + 2,
+            "4 tris each for LineA/LineB + only 2 valid tris for DirtyMesh"
+        );
+        assert_eq!(
+            col.census.brushes_refused.get("non-finite triangle vertex").copied(),
+            Some(2),
+            "NaN and Inf vertices must both be refused"
+        );
+        assert_eq!(
+            col.census.brushes_refused.get("degenerate triangle").copied(),
+            Some(2),
+            "collinear and duplicate-index triangles must both be refused"
+        );
+        assert_eq!(
+            col.census.brushes_refused.get("a point beyond the world bound").copied(),
+            Some(1),
+            "out-of-bounds vertex beyond WORLD_BOUND must be refused"
+        );
+        // Both UseSimpleLineCollision=false and bUseSimpleLineCollision=false leave openings walkable!
+        assert!(
+            !col.world.trace(&pawn, [0.0, 0.0, 100.0], [800.0, 0.0, 100.0]).blocked(),
+            "both arch openings must be walkable"
+        );
+        // And both still block on their jambs.
+        assert!(
+            col.world.trace(&pawn, [0.0, -85.0, 100.0], [400.0, -85.0, 100.0]).blocked(),
+            "LineA jamb must still block"
+        );
+        assert!(
+            col.world.trace(&pawn, [450.0, 85.0, 100.0], [750.0, 85.0, 100.0]).blocked(),
+            "LineB jamb must still block"
+        );
+        // Every emitted brush must have strictly finite bounds.
+        assert!(col.world.brushes().iter().all(|b| is_finite(b.lo) && is_finite(b.hi)));
+
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn per_poly_triangle_budget_stops_at_cap_and_records_refusal() {
+        let mut lod = MeshLod::default();
+        for i in 0..4u32 {
+            let x = (i as f32) * 100.0;
+            for pos in [[x, 0.0, 0.0], [x + 50.0, 0.0, 0.0], [x, 50.0, 0.0]] {
+                let mut v = MeshVertex::default();
+                v.position = pos;
+                v.normal = [0.0, 0.0, 1.0];
+                lod.vertices.push(v);
+            }
+        }
+        lod.indices = (0..12u32).collect();
+        let mut sec = MeshSection::default();
+        sec.face_count = 4;
+        sec.max_vertex = 11;
+        sec.enable_collision = true;
+        lod.sections.push(sec);
+        let mut asset = MeshAsset::default();
+        asset.lods.push(lod);
+
+        let mut scene = Scene::empty("BudgetTest_P", SceneAssets::new(std::env::temp_dir()));
+        scene.meshes.insert(
+            "BudgetTest_P.QuadMesh".into(),
+            SceneMesh {
+                holder: None,
+                status: MeshStatus::Decoded(asset),
+                section_materials: vec![None],
+            },
+        );
+        let affine = component_to_world(&FramePlacement::default(), &FramePlacement::default())
+            .expect("identity affine");
+        let mut brushes = Vec::new();
+        let mut census = CollisionCensus::default();
+        let added = append_mesh_per_poly_with_budget(
+            &scene,
+            "BudgetTest_P.QuadMesh",
+            &affine,
+            0,
+            "BudgetTest_P",
+            2,
+            &mut brushes,
+            &mut census,
+        );
+        assert_eq!(added, 2);
+        assert_eq!(brushes.len(), 2);
+        assert_eq!(census.per_poly_brushes, 2);
+        assert_eq!(
+            census
+                .brushes_refused
+                .get("per-poly triangle budget exceeded")
+                .copied(),
+            Some(1)
+        );
+    }
+
+    #[test]
+    #[ignore = "requires local Borderlands 2 installation"]
+    fn real_install_southern_shelf_and_sanctuary_complex_collision_parity() {
+        let root = std::env::var_os("OPENWILLOW_BL2")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2")
+            });
+        let cooked = ow_core::install::cooked_or_join(&root).expect("BL2 CookedPCConsole");
+        for map_name in ["SouthernShelf_P", "Sanctuary_P"] {
+            let mut defs = DefStore::open(
+                cooked.clone(),
+                IdentityPolicy::FirstInScanOrder,
+                ParityMode::Off,
+            )
+            .expect("DefStore");
+            let mut space = ObjectSpace::new();
+            let assets = SceneAssets::new(&cooked);
+            let map = PackageName::parse(map_name).expect("map name");
+            let scene = Scene::load(&mut defs, &mut space, &assets, &map).expect("Scene::load");
+            let complex_mesh_count = scene
+                .meshes
+                .keys()
+                .filter(|m| {
+                    scene
+                        .mesh_collision_flags(&defs, m)
+                        .is_some_and(StaticMeshCollisionFlags::requires_per_poly_collision)
+                })
+                .count();
+            let excluded = crate::movement::sanctuary::landed_excluded_levels(map_name);
+            let col = build_with_options(
+                &scene,
+                &mut defs,
+                &mut space,
+                &CollisionOptions::full_play(excluded),
+            );
+            eprintln!(
+                "{map_name}: meshes={} complex_meshes={} placed_complex={} placed_per_poly={} per_poly_brushes={} total_brushes={} refused={:?}",
+                scene.meshes.len(),
+                complex_mesh_count,
+                col.census.placed_complex_mesh,
+                col.census.placed_per_poly,
+                col.census.per_poly_brushes,
+                col.world.brushes().len(),
+                col.census.brushes_refused,
+            );
+            assert!(
+                complex_mesh_count > 0,
+                "{map_name}: expected complex collision StaticMeshes"
+            );
+            assert!(
+                col.census.placed_complex_mesh > 0,
+                "{map_name}: expected placed_complex_mesh > 0"
+            );
+            assert_eq!(
+                col.census
+                    .brushes_refused
+                    .get("per-poly triangle budget exceeded")
+                    .copied()
+                    .unwrap_or(0),
+                0,
+                "{map_name}: real map meshes must not be clipped by MAX_PER_POLY_TRIANGLES_PER_PLACEMENT"
+            );
+            assert!(
+                col.world
+                    .brushes()
+                    .iter()
+                    .all(|b| is_finite(b.lo) && is_finite(b.hi)),
+                "{map_name}: all emitted brushes must have finite bounds"
+            );
+        }
     }
 }

@@ -67,8 +67,47 @@ const SPARK_GRAVITY: f32 = 420.0;
 /// Default Siren purple/magenta linear RGB tint for Maya's Phaselock vortex (**UNVERIFIED** host approximation).
 pub const DEFAULT_PHASELOCK_COLOR: [f32; 3] = [0.82, 0.20, 1.0];
 /// Installed `LiftActionSkill.BubbleFXScale` divisor (`DrawScale = Bounds.SphereRadius / 66.7`;
-/// `docs/verification/NATIVE_PHASELOCK_PRESENTATION.md`, **UNVERIFIED** against live capture).
+/// confirmed in game 2026-10-03 on three bullymong variants, `docs/verification/PHASELOCK_STOCK_DATA.md` Round 5).
 pub const PHASELOCK_BUBBLE_BASE_RADIUS_UU: f32 = 66.7;
+/// Real-game-confirmed visible Phaselock rim radius per `DrawScale` unit (`48.6 uu`, mean of `47.6 / 48.6 / 49.5 uu`
+/// measured across baby/adult/ranged bullymong captures; `docs/verification/PHASELOCK_STOCK_DATA.md` Round 5).
+pub const PHASELOCK_RIM_RADIUS_PER_DRAW_SCALE_UU: f32 = 48.6;
+/// Stock `LiftActionSkill.LiftDuration` in seconds (confirmed live 2026-10-02 & 2026-10-21;
+/// `docs/verification/PHASELOCK_STOCK_DATA.md`).
+pub const PHASELOCK_LIFT_DURATION_SEC: f32 = 0.7;
+/// Stock `LiftActionSkill.LockFadeOutTime` outro duration in seconds (confirmed live 2026-10-02;
+/// `docs/verification/PHASELOCK_STOCK_DATA.md`).
+pub const PHASELOCK_LOCK_FADE_OUT_SEC: f32 = 1.1;
+/// Stock `Default__LiftActionSkill.ReleaseBufferTime` in seconds (confirmed live 2026-11-12;
+/// `docs/verification/PHASELOCK_STOCK_DATA.md`).
+pub const PHASELOCK_RELEASE_BUFFER_SEC: f32 = 1.0;
+/// Stock `Default__PhaseLockDefinition.DropTime` in seconds (`docs/verification/PHASELOCK_STOCK_DATA.md`, **UNVERIFIED**).
+pub const PHASELOCK_DROP_TIME_SEC: f32 = 0.5;
+/// Stock `Default__PhaseLockDefinition.HeightFromGround` lift offset in uu (`docs/verification/PHASELOCK_STOCK_DATA.md`,
+/// **UNVERIFIED**).
+pub const PHASELOCK_HEIGHT_FROM_GROUND_UU: f32 = 200.0;
+/// Stock `LiftActionSkill.LiftSnapTimePct` (`0.5`; first half of lift duration, **UNVERIFIED**).
+pub const PHASELOCK_LIFT_SNAP_TIME_PCT: f32 = 0.5;
+/// Stock `LiftActionSkill.LiftSnapHeightPct` (`0.5`; half of lift height reached at snap time, **UNVERIFIED**).
+pub const PHASELOCK_LIFT_SNAP_HEIGHT_PCT: f32 = 0.5;
+/// Stock `LiftActionSkill.LiftBobAmplitude` in uu (`30.0`, smoothed by `VInterpTo` speed `1.0`; confirmed live
+/// 2026-10-02 with RMS 0.001 uu over 435 frames, `docs/verification/NATIVE_PHASELOCK_TARGETING.md` section 5).
+pub const PHASELOCK_BOB_AMPLITUDE_UU: f32 = 30.0;
+/// Stock `LiftActionSkill.LiftBobFrequency` (`0.5`, giving a `4.0 s` period via `sin(t * 0.5 * pi)`; confirmed live
+/// 2026-10-02, `docs/verification/NATIVE_PHASELOCK_TARGETING.md` section 5).
+pub const PHASELOCK_BOB_FREQUENCY_HZ: f32 = 0.5;
+/// Stock `VInterpTo` smoothing speed (`1.0 / s`) applied to `GetBobLocation` (confirmed live 2026-10-02;
+/// `docs/verification/NATIVE_PHASELOCK_TARGETING.md` section 5).
+pub const PHASELOCK_BOB_VINTERP_SPEED: f32 = 1.0;
+/// Stock `LiftActionSkill.BubbleFXIntroTime` in seconds (`0.2 s`; `docs/verification/NATIVE_PHASELOCK_PRESENTATION.md`
+/// section 4, **UNVERIFIED**).
+pub const PHASELOCK_BUBBLE_INTRO_TIME_SEC: f32 = 0.2;
+/// Stock `LiftActionSkill.BubbleFXOutroOverlapTime` in seconds (`0.2 s`;
+/// `docs/verification/NATIVE_PHASELOCK_PRESENTATION.md` section 4, **UNVERIFIED**).
+pub const PHASELOCK_BUBBLE_OUTRO_OVERLAP_SEC: f32 = 0.2;
+/// Stock `LiftActionSkill.MissTraceDistance` in uu for miss impact placement (`docs/verification/PHASELOCK_STOCK_DATA.md`,
+/// **UNVERIFIED**).
+pub const PHASELOCK_MISS_TRACE_DISTANCE_UU: f32 = 1024.0;
 /// Default duration (seconds) of the Phaselock `SphereCollapse` ramp before release
 /// (`docs/verification/NATIVE_PHASELOCK_PRESENTATION.md`, **UNVERIFIED**).
 pub const PHASELOCK_COLLAPSE_DURATION_SEC: f32 = 2.0;
@@ -77,6 +116,20 @@ pub const PHASELOCK_COLLAPSE_DURATION_SEC: f32 = 2.0;
 pub const PHASELOCK_MAX_COLLAPSE_VALUE: f32 = 0.75;
 /// Procedural outer containment bubble mesh radius multiplier in [`build_phaselock_vortex_mesh`].
 const PHASELOCK_OUTER_BUBBLE_MESH_RADIUS: f32 = 1.48;
+/// Maximum homing Sweet Release healing orbs spawned per kill (Maya rank 1..=5; **UNVERIFIED** host visual cap).
+pub const MAX_SWEET_RELEASE_ORBS: usize = 5;
+/// Swirling billboard clusters emitted per active Cloud Kill corrosive cloud (**UNVERIFIED** host approximation).
+const ACID_CLOUD_BILLBOARDS: usize = 6;
+/// Linear RGB palette for Phaselock iridescent magenta/violet arcs (**UNVERIFIED** host approximation).
+pub const PHASELOCK_TENDRIL_MAGENTA_RGB: [f32; 3] = [1.95, 0.35, 2.95];
+/// Linear RGB palette for Phaselock / Converge electric cyan arcs (**UNVERIFIED** host approximation).
+pub const PHASELOCK_TENDRIL_CYAN_RGB: [f32; 3] = [0.32, 2.05, 3.15];
+/// Linear RGB palette for Converge purple-cyan singularity pull (**UNVERIFIED** host approximation).
+pub const CONVERGE_PULL_RGB: [f32; 3] = [1.45, 0.65, 3.20];
+/// Linear RGB palette for Cloud Kill acidic lime-green corrosive mist (**UNVERIFIED** host approximation).
+pub const CLOUD_KILL_ACID_RGB: [f32; 3] = [0.85, 3.15, 0.24];
+/// Linear RGB palette for Sweet Release homing magenta-pink healing orbs (**UNVERIFIED** host approximation).
+pub const SWEET_RELEASE_ORB_RGB: [f32; 3] = [2.85, 0.52, 2.15];
 
 /// Ballistic brass shell casing lifetime in seconds (from cooked `Assault_Shells` in
 /// `docs/verification/WEAPON_VISUALS.md`; host visual presentation remains **UNVERIFIED**).
@@ -178,6 +231,9 @@ const SHAPE_FLAME_WISP: f32 = 13.0;
 const SHAPE_DRIP: f32 = 14.0;
 const SHAPE_BEACON_FLARE: f32 = 15.0;
 const SHAPE_GROUND_SHADOW: f32 = 16.0;
+const SHAPE_TENDRIL_ARC: f32 = 17.0;
+const SHAPE_ACID_CLOUD: f32 = 18.0;
+const SHAPE_HEALING_ORB: f32 = 19.0;
 
 const _: () = assert!(MAX_AMBIENT_QUADS <= MAX_VFX_QUADS);
 
@@ -199,7 +255,8 @@ struct VertexIn {
     @location(2) color: vec4<f32>,
     // x = shape id (0 tracer, 1 muzzle starburst, 2 impact spark, 3 loot beam, 4 loot gem,
     // 5 smoke wisp, 6 dust mote, 7 holo wisp, 8 brass casing, 9 nova ring, 10 status particle,
-    // 11 snowflake crystal, 12 snow gust wisp, 13 flame plume, 14 drip droplet),
+    // 11 snowflake crystal, 12 snow gust wisp, 13 flame plume, 14 drip droplet, 15 beacon flare,
+    // 16 ground shadow, 17 Siren tendril arc, 18 Cloud Kill acid mist, 19 Sweet Release healing orb),
     // y = animation phase / rotation angle
     @location(3) style: vec2<f32>,
 };
@@ -216,10 +273,10 @@ fn vs_main(v: VertexIn) -> VertexOut {
     var out: VertexOut;
     out.clip = globals.view_proj * vec4<f32>(v.position, 1.0);
     // Shadow receivers can be nearly coplanar or gently undulating snow mounds at grazing
-    // camera angles. Bias only ground shadow quads toward the camera in reverse Z, retaining
-    // the shared Greater test and no depth writes (UNVERIFIED: capped at 0.025 / 12 uu to
-    // clear slight terrain undulations without bleeding through vertical occluders).
-    if (v.style.x > 15.5 && out.clip.w > 2.0) {
+    // camera angles. Bias only ground shadow quads (shape 16) toward the camera in reverse Z,
+    // retaining the shared Greater test and no depth writes (UNVERIFIED: capped at 0.025 / 12 uu
+    // to clear slight terrain undulations without bleeding through vertical occluders).
+    if (v.style.x > 15.5 && v.style.x < 16.5 && out.clip.w > 2.0) {
         out.clip.z *= 1.0 + min(0.025, 12.0 / out.clip.w);
     }
     out.uv = v.uv;
@@ -447,7 +504,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let peak_c = max(in.color.r, max(in.color.g, in.color.b));
         let hot_core = in.color.rgb * 1.45 + vec3<f32>(0.08, 0.28, 0.32) * peak_c;
         rgb = mix(in.color.rgb, hot_core, clamp(core * 0.65, 0.0, 1.0));
-    } else {
+    } else if (shape < 16.5) {
         // Soft directional grounded contact shadow ellipse on the ground plane (rendered through
         // alpha_quad_pipeline; UNVERIFIED host presentation).
         if (r >= 1.0) {
@@ -457,12 +514,53 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         // around the perimeter so the widened ground band blends naturally on snow.
         mask = 1.0 - smoothstep(0.45, 1.0, r);
         rgb = in.color.rgb;
+    } else if (shape < 17.5) {
+        // Swirling / crackling Siren Phaselock energy tendril & Converge singularity pull ribbon (UNVERIFIED).
+        let wave_a = sin(uv.y * 9.5 - phase * 11.0) * 0.24;
+        let wave_b = sin(uv.y * 19.0 + phase * 15.0) * 0.09;
+        let x_dist = abs(uv.x - (wave_a + wave_b));
+        let core = exp(-x_dist * x_dist * 34.0);
+        let plasma = exp(-x_dist * x_dist * 5.2) * 0.56;
+        let pulse = 0.78 + 0.22 * sin(uv.y * 13.0 - phase * 16.0);
+        let end_taper = (1.0 - smoothstep(0.58, 1.0, abs(uv.y))) * smoothstep(1.0, 0.65, abs(uv.x));
+        mask = clamp((core + plasma) * pulse * end_taper, 0.0, 1.0);
+        let iridescence = 0.5 + 0.5 * sin(uv.y * 6.0 + phase * 4.5);
+        let hot_core = mix(vec3<f32>(0.55, 0.95, 1.0), vec3<f32>(1.0, 0.85, 1.0), iridescence) * 2.4;
+        rgb = mix(in.color.rgb, hot_core, clamp(core * 0.58, 0.0, 1.0));
+    } else if (shape < 18.5) {
+        // Cloud Kill lingering acidic lime-green corrosive mist billow with rising toxic bubbles (UNVERIFIED).
+        if (r >= 1.0) {
+            discard;
+        }
+        let radial = clamp(1.0 - smoothstep(0.10, 0.98, r), 0.0, 1.0);
+        let p = uv * 2.8;
+        let swirl_a = 0.5 + 0.5 * sin(p.x * 2.4 + phase * 2.2) * cos(p.y * 2.6 - phase * 1.9);
+        let swirl_b = 0.5 + 0.5 * cos((p.x + p.y) * 3.8 - phase * 3.1);
+        let bubble = pow(clamp(swirl_a * swirl_b, 0.0, 1.0), 2.4) * 0.65;
+        let mist = pow(radial, 1.45) * (0.48 + 0.34 * swirl_a + 0.18 * swirl_b);
+        mask = clamp(mist + bubble * radial, 0.0, 1.0);
+        let toxic_core = vec3<f32>(1.45, 3.45, 0.42);
+        rgb = mix(in.color.rgb, toxic_core, clamp(bubble * 0.85 + (1.0 - r) * 0.25, 0.0, 1.0));
+    } else {
+        // Sweet Release homing magenta-pink healing orb with radiant rose-white heart core (UNVERIFIED).
+        if (r >= 0.96) {
+            discard;
+        }
+        let rn = r / 0.96;
+        let core = exp(-rn * rn * 22.0);
+        let bloom = exp(-rn * rn * 5.4) * 0.65;
+        let halo = exp(-rn * rn * 2.2) * 0.28;
+        let pulse = 0.88 + 0.12 * sin(phase * 7.5);
+        let edge = pow(clamp(1.0 - rn * rn, 0.0, 1.0), 1.8);
+        mask = clamp((core + bloom + halo) * pulse * edge, 0.0, 1.0);
+        let heart = vec3<f32>(3.35, 1.95, 2.85);
+        rgb = mix(in.color.rgb, heart, clamp(core * 0.72, 0.0, 1.0));
     }
 
     rgb = max(rgb, vec3<f32>(0.0));
     // Guard against any non-shadow quad emitting a pitch-black opaque rectangle (UNVERIFIED safety floor).
     let peak_rgb = max(rgb.r, max(rgb.g, rgb.b));
-    if (shape < 15.5 && peak_rgb <= 0.005) {
+    if ((shape < 15.5 && peak_rgb <= 0.005) || (shape > 16.5 && peak_rgb <= 0.005)) {
         discard;
     }
     let alpha = clamp(mask * in.color.a, 0.0, 1.0);
@@ -574,57 +672,69 @@ fn fs_phaselock(in: VertexOut) -> @location(0) vec4<f32> {
     let rim = clamp(1.0 - ndotv, 0.0, 1.0);
 
     let tint = clamp(u.color_alpha.rgb, vec3<f32>(0.0), vec3<f32>(1.5));
-    let deep_violet = tint * vec3<f32>(0.48, 0.22, 0.88);
-    let siren_magenta = tint * vec3<f32>(0.96, 0.32, 0.86);
-    let arcane_cyan = vec3<f32>(0.16, 0.78, 0.96);
+    let deep_violet = tint * vec3<f32>(0.42, 0.18, 0.90);
+    let siren_magenta = tint * vec3<f32>(0.98, 0.30, 0.88);
+    let arcane_cyan = vec3<f32>(0.16, 0.82, 0.98);
+    let collapse = clamp(u.anim_params.z, 0.0, 0.75);
+    let iridescence = 0.5 + 0.5 * sin(rim * 5.4 + in.uv.x * TAU * 2.0 - t * 3.1);
 
     var rgb = siren_magenta;
     var layer_alpha = 0.0;
 
     if (in.part < 0.5) {
-        // Inner 3D energy core: multi-layered Fresnel + scrolling helical Siren plasma bands (UNVERIFIED).
+        // Inner 3D energy core: deep-violet interior contrast + iridescent Fresnel + scrolling helical Siren
+        // plasma filaments (UNVERIFIED host approximation informed by PHASELOCK_STOCK_DATA.md Round 5/14).
         let fresnel_soft = pow(rim, 1.65);
-        let fresnel_edge = pow(rim, 3.2);
-        let helix_a = max(0.5 + 0.5 * sin(in.uv.x * TAU * 4.0 + in.uv.y * TAU * 3.0 - t * 4.6), 0.0);
-        let helix_b = max(0.5 + 0.5 * sin(in.uv.x * TAU * 3.0 - in.uv.y * TAU * 5.0 + t * 3.4), 0.0);
-        let plasma = pow(max(helix_a * 0.62 + helix_b * 0.38, 0.0), 1.8);
-        let cyan_vein = pow(clamp(helix_a * helix_b, 0.0, 1.0), 3.0);
+        let fresnel_edge = pow(rim, 3.1);
+        let helix_a = max(0.5 + 0.5 * sin(in.uv.x * TAU * 4.0 + in.uv.y * TAU * 3.0 - t * 4.8), 0.0);
+        let helix_b = max(0.5 + 0.5 * sin(in.uv.x * TAU * 3.0 - in.uv.y * TAU * 5.0 + t * 3.6), 0.0);
+        let plasma = pow(max(helix_a * 0.62 + helix_b * 0.38, 0.0), 1.75);
+        let cyan_vein = pow(clamp(helix_a * helix_b, 0.0, 1.0), 2.8);
 
-        rgb = mix(deep_violet, siren_magenta, clamp(0.35 + plasma * 0.65, 0.0, 1.0));
-        rgb = mix(rgb, arcane_cyan, clamp(cyan_vein * 0.65 + fresnel_edge * 0.22, 0.0, 0.72));
+        rgb = mix(deep_violet, siren_magenta, clamp(0.32 + plasma * 0.68, 0.0, 1.0));
+        rgb = mix(rgb, arcane_cyan, clamp(cyan_vein * 0.68 + fresnel_edge * (0.20 + 0.16 * iridescence), 0.0, 0.74));
         // Keep per-layer intensity controlled so overlapping shells never clip to flat white.
-        rgb = rgb * (0.58 + 0.42 * fresnel_soft);
+        rgb = rgb * (0.54 + 0.46 * fresnel_soft + 0.10 * collapse);
         layer_alpha = (0.20 + 0.28 * plasma + 0.30 * fresnel_soft) * (0.85 + 0.15 * u.anim_params.w);
     } else if (in.part < 2.5) {
-        // Counter-rotating 3D toroidal energy tether rings (UNVERIFIED).
+        // Counter-rotating 3D toroidal energy tendril rings with crackling plasma knots (UNVERIFIED).
         let is_ring_b = step(1.5, in.part);
         let dir = mix(1.0, -1.0, is_ring_b);
-        let pulse_a = max(0.5 + 0.5 * sin(in.uv.x * TAU * 3.0 - dir * t * 6.2), 0.0);
-        let pulse_b = max(0.5 + 0.5 * sin(in.uv.x * TAU * 7.0 + dir * t * 8.5 + in.uv.y * TAU), 0.0);
-        let energy = 0.35 + 0.45 * pow(pulse_a, 1.6) + 0.20 * pulse_b;
-        let tube_rim = pow(rim, 1.4);
+        let speed_boost = 1.0 + collapse * 0.85;
+        let pulse_a = max(0.5 + 0.5 * sin(in.uv.x * TAU * 3.0 - dir * t * 6.4 * speed_boost), 0.0);
+        let pulse_b = max(0.5 + 0.5 * sin(in.uv.x * TAU * 9.0 + dir * t * 9.2 * speed_boost + in.uv.y * TAU * 2.0), 0.0);
+        let filament = pow(clamp(pulse_a * pulse_b, 0.0, 1.0), 2.2);
+        let energy = 0.34 + 0.44 * pow(pulse_a, 1.6) + 0.22 * pulse_b;
+        let tube_rim = pow(rim, 1.35);
 
-        let base_ring = mix(siren_magenta, deep_violet * 1.15, is_ring_b * 0.45);
-        let cyan_mix = clamp((0.18 + 0.40 * is_ring_b) * (pulse_a * pulse_a) + 0.18 * tube_rim, 0.0, 0.75);
-        rgb = mix(base_ring, arcane_cyan, cyan_mix) * (0.65 + 0.35 * energy);
-        layer_alpha = (0.28 + 0.34 * energy) * (0.72 + 0.28 * (1.0 - rim * 0.4));
+        let base_ring = mix(siren_magenta, deep_violet * 1.18, is_ring_b * 0.45);
+        let cyan_mix = clamp((0.20 + 0.40 * is_ring_b) * (pulse_a * pulse_a) + 0.22 * filament + 0.18 * tube_rim, 0.0, 0.78);
+        rgb = mix(base_ring, arcane_cyan, cyan_mix) * (0.64 + 0.36 * energy);
+        layer_alpha = (0.28 + 0.34 * energy + 0.12 * filament) * (0.72 + 0.28 * (1.0 - rim * 0.4));
     } else {
-        // Outer translucent containment bubble sphere: crisp violet Fresnel rim + swirling arcane bands (UNVERIFIED).
-        let crisp_rim = pow(rim, 2.8);
+        // Outer translucent containment bubble sphere: iridescent violet-magenta-cyan Fresnel rim +
+        // swirling arcane tendril wisps + late-hold SphereCollapse edge frill shimmer (UNVERIFIED).
+        let crisp_rim = pow(rim, 2.75);
         let soft_shell = pow(rim, 1.35) * 0.22;
+        let frill = 1.0 + collapse * 0.32 * sin(in.uv.x * TAU * 11.0 + in.uv.y * TAU * 7.0 - t * 6.0);
         let band_a = max(0.5 + 0.5 * sin(in.uv.y * TAU * 5.0 + in.uv.x * TAU * 2.0 - t * 2.9), 0.0);
         let band_b = max(0.5 + 0.5 * cos(in.uv.y * TAU * 8.0 - in.uv.x * TAU * 3.0 + t * 2.1), 0.0);
-        let arcane_band = pow(band_a, 4.0) * 0.65 + pow(band_b, 5.0) * 0.35;
+        let arcane_band = pow(band_a, 3.8) * 0.65 + pow(band_b, 4.8) * 0.35;
 
-        let collapse = clamp(u.anim_params.z, 0.0, 0.75);
-        rgb = mix(deep_violet, siren_magenta, clamp(crisp_rim * 0.75 + arcane_band * 0.4, 0.0, 1.0));
-        rgb = mix(rgb, arcane_cyan, clamp(arcane_band * crisp_rim * 0.55 + collapse * 0.25, 0.0, 0.55));
-        rgb = rgb * (0.52 + 0.48 * crisp_rim + 0.16 * collapse);
-        layer_alpha = soft_shell * 0.45 + crisp_rim * (0.44 + 0.14 * collapse) + arcane_band * (0.10 + 0.18 * crisp_rim);
+        rgb = mix(deep_violet, siren_magenta, clamp(crisp_rim * 0.72 + arcane_band * 0.42, 0.0, 1.0));
+        rgb = mix(
+            rgb,
+            arcane_cyan,
+            clamp(arcane_band * crisp_rim * 0.58 + crisp_rim * iridescence * 0.24 + collapse * 0.28, 0.0, 0.62),
+        );
+        rgb = rgb * (0.50 + 0.50 * crisp_rim * frill + 0.18 * collapse);
+        layer_alpha = soft_shell * 0.45 + crisp_rim * (0.44 + 0.16 * collapse) + arcane_band * (0.11 + 0.18 * crisp_rim);
     }
 
+    rgb = max(rgb, vec3<f32>(0.0));
+    let peak = max(rgb.r, max(rgb.g, rgb.b));
     let final_alpha = clamp(layer_alpha * u.color_alpha.a, 0.0, 0.85);
-    if (final_alpha <= 0.002) {
+    if (final_alpha <= 0.002 || peak <= 0.005) {
         discard;
     }
     return vec4<f32>(min(rgb, vec3<f32>(1.15)), final_alpha);
@@ -652,14 +762,157 @@ pub struct PhaselockOrb {
 }
 
 /// Computes the Phaselock bubble draw scale (`Bounds.SphereRadius / PHASELOCK_BUBBLE_BASE_RADIUS_UU`)
-/// from a target's mesh bounding sphere radius in uu (`docs/verification/NATIVE_PHASELOCK_PRESENTATION.md`,
-/// **UNVERIFIED**). Returns `None` if `bounds_sphere_radius_uu` is non-finite or `<= 0.0`.
+/// from a target's mesh bounding sphere radius in uu (confirmed in game 2026-10-03 on three bullymong
+/// variants, `docs/verification/PHASELOCK_STOCK_DATA.md` Round 5). Returns `None` if
+/// `bounds_sphere_radius_uu` is non-finite or `<= 0.0`.
 pub fn phaselock_bubble_draw_scale(bounds_sphere_radius_uu: f32) -> Option<f32> {
     if !bounds_sphere_radius_uu.is_finite() || bounds_sphere_radius_uu <= 0.0 {
         return None;
     }
     let scale = bounds_sphere_radius_uu / PHASELOCK_BUBBLE_BASE_RADIUS_UU;
     scale.is_finite().then_some(scale)
+}
+
+/// Computes the real-game-confirmed visible Phaselock bubble rim radius in uu
+/// (`DrawScale * 48.6 = (Bounds.SphereRadius / 66.7) * 48.6`; confirmed in game 2026-10-03,
+/// `docs/verification/PHASELOCK_STOCK_DATA.md` Round 5).
+pub fn phaselock_visible_rim_radius_uu(bounds_sphere_radius_uu: f32) -> Option<f32> {
+    let draw_scale = phaselock_bubble_draw_scale(bounds_sphere_radius_uu)?;
+    let rim = draw_scale * PHASELOCK_RIM_RADIUS_PER_DRAW_SCALE_UU;
+    rim.is_finite().then_some(rim)
+}
+
+/// Geometric circumsphere fallback radius `sqrt(r^2 + hh^2)` from a target collision cylinder's
+/// `(cylinder_radius_uu, cylinder_half_height_uu)` when no skeletal `Mesh.Bounds.SphereRadius` is
+/// available (**UNVERIFIED** host proxy; `PHASELOCK_STOCK_DATA.md` Round 5 confirmed the game reads
+/// `Mesh.Bounds.SphereRadius`, not collision cylinder directly).
+pub fn phaselock_cylinder_bounds_radius(
+    cylinder_radius_uu: f32,
+    cylinder_half_height_uu: f32,
+) -> Option<f32> {
+    if !cylinder_radius_uu.is_finite()
+        || !cylinder_half_height_uu.is_finite()
+        || cylinder_radius_uu <= 0.0
+        || cylinder_half_height_uu <= 0.0
+    {
+        return None;
+    }
+    let r = f64::from(cylinder_radius_uu);
+    let hh = f64::from(cylinder_half_height_uu);
+    let sq = r * r + hh * hh;
+    if !sq.is_finite() || sq <= 0.0 {
+        return None;
+    }
+    let out = sqrt_f64(sq) as f32;
+    (out.is_finite() && out > 0.0).then_some(out)
+}
+
+/// Computes the stock Phaselock `LiftEndLocation.Z` (`ground_z + collision_half_height + height_from_ground`),
+/// optionally clamped beneath `ceiling_z - collision_half_height` and never below the target's standing
+/// centre `ground_z + collision_half_height` (`docs/verification/PHASELOCK_STOCK_DATA.md` &
+/// `docs/verification/NATIVE_PHASELOCK_PRESENTATION.md` section 2.2; ceiling clearance rule **UNVERIFIED**).
+pub fn evaluate_phaselock_lift_end_z(
+    ground_z_uu: f32,
+    collision_half_height_uu: f32,
+    height_from_ground_uu: f32,
+    ceiling_z_uu: Option<f32>,
+) -> Option<f32> {
+    if !ground_z_uu.is_finite()
+        || !collision_half_height_uu.is_finite()
+        || !height_from_ground_uu.is_finite()
+        || collision_half_height_uu < 0.0
+        || height_from_ground_uu < 0.0
+    {
+        return None;
+    }
+    let start_z = f64::from(ground_z_uu) + f64::from(collision_half_height_uu);
+    let mut end_z = start_z + f64::from(height_from_ground_uu);
+    if let Some(ceil) = ceiling_z_uu {
+        if !ceil.is_finite() {
+            return None;
+        }
+        let max_z = (f64::from(ceil) - f64::from(collision_half_height_uu)).max(start_z);
+        end_z = end_z.min(max_z);
+    }
+    let out = end_z as f32;
+    out.is_finite().then_some(out)
+}
+
+/// Evaluates the stock Phaselock lift Z curve over `PHASELOCK_LIFT_DURATION_SEC` (`0.7 s`):
+/// quadratic snap to `50%` height at `0.35 s` (`LiftSnapTimePct` / `LiftSnapHeightPct`), followed by a
+/// C1-smooth quadratic ease-out to `lift_end_z_uu` (`docs/verification/PHASELOCK_STOCK_DATA.md`, **UNVERIFIED**).
+pub fn evaluate_phaselock_lift_z(
+    start_z_uu: f32,
+    lift_end_z_uu: f32,
+    elapsed_since_cast_sec: f32,
+) -> f32 {
+    if !start_z_uu.is_finite() || !lift_end_z_uu.is_finite() {
+        return 0.0;
+    }
+    if !elapsed_since_cast_sec.is_finite() || elapsed_since_cast_sec <= 0.0 {
+        return start_z_uu;
+    }
+    let u = (f64::from(elapsed_since_cast_sec) / f64::from(PHASELOCK_LIFT_DURATION_SEC)).clamp(0.0, 1.0);
+    let snap_t = f64::from(PHASELOCK_LIFT_SNAP_TIME_PCT);
+    let snap_h = f64::from(PHASELOCK_LIFT_SNAP_HEIGHT_PCT);
+    let frac = if u <= snap_t {
+        let s = u / snap_t;
+        snap_h * s * s
+    } else {
+        let s = (u - snap_t) / (1.0 - snap_t);
+        let inv = 1.0 - s;
+        snap_h + (1.0 - snap_h) * (1.0 - inv * inv)
+    };
+    (f64::from(start_z_uu) + (f64::from(lift_end_z_uu) - f64::from(start_z_uu)) * frac) as f32
+}
+
+/// Evaluates the stock raw Phaselock hover bob target Z (`LiftEndLocation.Z + 30 * sin(t * 0.5 * pi)`,
+/// timed from `SkillStartTime`; confirmed live 2026-10-02 in `docs/verification/NATIVE_PHASELOCK_TARGETING.md`
+/// section 5).
+pub fn evaluate_phaselock_bob_target_z(lift_end_z_uu: f32, elapsed_since_cast_sec: f32) -> f32 {
+    if !lift_end_z_uu.is_finite() {
+        return 0.0;
+    }
+    let t = if elapsed_since_cast_sec.is_finite() {
+        f64::from(elapsed_since_cast_sec)
+    } else {
+        0.0
+    };
+    let phase = t * f64::from(PHASELOCK_BOB_FREQUENCY_HZ) * std::f64::consts::PI;
+    (f64::from(lift_end_z_uu) + f64::from(PHASELOCK_BOB_AMPLITUDE_UU) * sin_f64(phase)) as f32
+}
+
+/// Steps a lifted target's Phaselock hover bob Z using the stock `VInterpTo(prev_z, target_z, dt, 1.0)`
+/// first-order lag filter (confirmed in game 2026-10-02 over 435 frames with RMS error 0.001 uu: ~16 uu
+/// visible amplitude, 4.0 s period, ~0.6 s phase lag; `docs/verification/NATIVE_PHASELOCK_TARGETING.md`
+/// section 5).
+pub fn step_phaselock_bob_z(
+    prev_z_uu: f32,
+    lift_end_z_uu: f32,
+    elapsed_since_cast_sec: f32,
+    dt_sec: f32,
+) -> f32 {
+    if !prev_z_uu.is_finite() || !lift_end_z_uu.is_finite() {
+        return if lift_end_z_uu.is_finite() {
+            lift_end_z_uu
+        } else {
+            0.0
+        };
+    }
+    if !dt_sec.is_finite() || dt_sec <= 0.0 {
+        return prev_z_uu;
+    }
+    let target = f64::from(evaluate_phaselock_bob_target_z(
+        lift_end_z_uu,
+        elapsed_since_cast_sec,
+    ));
+    let prev = f64::from(prev_z_uu);
+    let diff = target - prev;
+    if diff * diff < 0.0001 {
+        return target as f32;
+    }
+    let alpha = (f64::from(dt_sec) * f64::from(PHASELOCK_BOB_VINTERP_SPEED)).clamp(0.0, 1.0);
+    (prev + diff * alpha) as f32
 }
 
 /// Evaluates the clamped `SphereCollapse` ramp (`0.0 -> 0.75`) over the final `2.0 s` of a Phaselock
@@ -700,7 +953,7 @@ impl PhaselockOrb {
 
     /// Builds a validated Phaselock orb scaled from a target mesh's `Bounds.SphereRadius` using
     /// `DrawScale = Bounds.SphereRadius / PHASELOCK_BUBBLE_BASE_RADIUS_UU` (`66.7`;
-    /// `docs/verification/NATIVE_PHASELOCK_PRESENTATION.md`, **UNVERIFIED**).
+    /// confirmed in game 2026-10-03, `docs/verification/PHASELOCK_STOCK_DATA.md` Round 5).
     pub fn from_bounds_sphere(
         position: [f32; 3],
         bounds_sphere_radius_uu: f32,
@@ -709,6 +962,19 @@ impl PhaselockOrb {
         let draw_scale = phaselock_bubble_draw_scale(bounds_sphere_radius_uu)?;
         let radius = (PHASELOCK_BUBBLE_BASE_RADIUS_UU * draw_scale) / PHASELOCK_OUTER_BUBBLE_MESH_RADIUS;
         Self::new(position, radius, duration)
+    }
+
+    /// Builds a validated Phaselock orb scaled from a target collision cylinder's
+    /// `(cylinder_radius_uu, cylinder_half_height_uu)` via [`phaselock_cylinder_bounds_radius`]
+    /// (**UNVERIFIED** geometric circumsphere proxy when mesh bounds are unavailable).
+    pub fn from_target_cylinder(
+        position: [f32; 3],
+        cylinder_radius_uu: f32,
+        cylinder_half_height_uu: f32,
+        duration: f32,
+    ) -> Option<Self> {
+        let bounds_r = phaselock_cylinder_bounds_radius(cylinder_radius_uu, cylinder_half_height_uu)?;
+        Self::from_bounds_sphere(position, bounds_r, duration)
     }
 
     pub fn with_color(mut self, color: [f32; 3]) -> Self {
@@ -726,6 +992,12 @@ impl PhaselockOrb {
     /// Effective bubble draw scale relative to [`PHASELOCK_BUBBLE_BASE_RADIUS_UU`] (`66.7 uu`).
     pub fn bubble_draw_scale(&self) -> f32 {
         (self.radius * PHASELOCK_OUTER_BUBBLE_MESH_RADIUS) / PHASELOCK_BUBBLE_BASE_RADIUS_UU
+    }
+
+    /// Real-game-confirmed visible rim radius in uu (`bubble_draw_scale() * 48.6 uu`;
+    /// `docs/verification/PHASELOCK_STOCK_DATA.md` Round 5).
+    pub fn visible_rim_radius_uu(&self) -> f32 {
+        self.bubble_draw_scale() * PHASELOCK_RIM_RADIUS_PER_DRAW_SCALE_UU
     }
 
     fn is_valid(&self) -> bool {
@@ -1031,11 +1303,68 @@ struct ShellCasing {
     duration: f32,
 }
 
-/// Expanding glowing elemental shockwave ring for Helios / Ruin / Explosive splashes (**UNVERIFIED**).
+/// Expanding (or inward-contracting singularity) glowing shockwave ring for Phaselock / Converge /
+/// Helios / Ruin / Explosive splashes (**UNVERIFIED** host approximation).
 #[derive(Debug, Clone, Copy)]
 struct BurstRingEffect {
     center: [f32; 3],
     max_radius: f32,
+    color: [f32; 3],
+    phase_seed: f32,
+    age: f32,
+    duration: f32,
+    inward: bool,
+}
+
+/// Motion kind for a Siren energy tendril / arc ribbon (**UNVERIFIED** host approximation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TendrilMode {
+    /// Orbits around `center` on a tilted ellipse (Phaselock swirling tendrils).
+    Orbiting,
+    /// Pulls inward from `start` toward `end` (Converge singularity pull arcs).
+    ConvergePull,
+    /// Crackling static / expanding arc between `start` and `end` (Ruin / Helios / miss fizzle).
+    StaticArc,
+}
+
+/// Swirling or arcing Siren energy ribbon emitted by Phaselock, Converge, Helios, Ruin, and miss fizzles
+/// (**UNVERIFIED** host approximation).
+#[derive(Debug, Clone, Copy)]
+struct TendrilArcEffect {
+    mode: TendrilMode,
+    start: [f32; 3],
+    end: [f32; 3],
+    orbit_radius: f32,
+    orbit_angle: f32,
+    orbit_speed: f32,
+    orbit_tilt: f32,
+    half_width: f32,
+    color: [f32; 3],
+    phase_seed: f32,
+    age: f32,
+    duration: f32,
+}
+
+/// Lingering acidic lime-green corrosive cloud spawned by Maya's Cloud Kill (**UNVERIFIED** host approximation).
+#[derive(Debug, Clone, Copy)]
+struct AcidCloudEffect {
+    center: [f32; 3],
+    radius: f32,
+    color: [f32; 3],
+    phase_seed: f32,
+    age: f32,
+    duration: f32,
+}
+
+/// Homing magenta-pink healing orb spawned by Maya's Sweet Release (**UNVERIFIED** host approximation).
+#[derive(Debug, Clone, Copy)]
+struct SweetReleaseOrbEffect {
+    origin: [f32; 3],
+    control: [f32; 3],
+    target: [f32; 3],
+    position: [f32; 3],
+    prev_position: [f32; 3],
+    half_size: f32,
     color: [f32; 3],
     phase_seed: f32,
     age: f32,
@@ -1121,6 +1450,9 @@ pub struct VfxState {
     sparks: Vec<SparkEffect>,
     casings: Vec<ShellCasing>,
     burst_rings: Vec<BurstRingEffect>,
+    tendrils: Vec<TendrilArcEffect>,
+    acid_clouds: Vec<AcidCloudEffect>,
+    healing_orbs: Vec<SweetReleaseOrbEffect>,
     status_particles: Vec<StatusParticleEffect>,
     phaselock: Option<PhaselockOrb>,
     loot_beams: Vec<LootBeamVisual>,
@@ -1138,6 +1470,9 @@ impl VfxState {
         self.sparks.clear();
         self.casings.clear();
         self.burst_rings.clear();
+        self.tendrils.clear();
+        self.acid_clouds.clear();
+        self.healing_orbs.clear();
         self.status_particles.clear();
         self.phaselock = None;
         self.loot_beams.clear();
@@ -1156,6 +1491,9 @@ impl VfxState {
             && self.sparks.is_empty()
             && self.casings.is_empty()
             && self.burst_rings.is_empty()
+            && self.tendrils.is_empty()
+            && self.acid_clouds.is_empty()
+            && self.healing_orbs.is_empty()
             && self.status_particles.is_empty()
             && self.phaselock.is_none()
             && self.loot_beams.is_empty()
@@ -1179,6 +1517,18 @@ impl VfxState {
 
     pub fn burst_ring_count(&self) -> usize {
         self.burst_rings.len()
+    }
+
+    pub fn tendril_count(&self) -> usize {
+        self.tendrils.len()
+    }
+
+    pub fn acid_cloud_count(&self) -> usize {
+        self.acid_clouds.len()
+    }
+
+    pub fn healing_orb_count(&self) -> usize {
+        self.healing_orbs.len()
     }
 
     pub fn status_particle_count(&self) -> usize {
@@ -1248,6 +1598,41 @@ impl VfxState {
         self.burst_rings.retain_mut(|r| {
             r.age += dt;
             r.age < r.duration
+        });
+        self.tendrils.retain_mut(|tr| {
+            tr.age += dt;
+            if tr.age >= tr.duration {
+                return false;
+            }
+            if tr.mode == TendrilMode::Orbiting {
+                tr.orbit_angle += tr.orbit_speed * dt;
+            }
+            tr.orbit_angle.is_finite()
+        });
+        self.acid_clouds.retain_mut(|c| {
+            c.age += dt;
+            c.age < c.duration
+        });
+        self.healing_orbs.retain_mut(|o| {
+            o.age += dt;
+            if o.age >= o.duration {
+                return false;
+            }
+            o.prev_position = o.position;
+            let u = f64::from((o.age / o.duration).clamp(0.0, 1.0));
+            // Smooth cubic-in-out progress so orbs fan out cleanly then accelerate into Maya.
+            let t = u * u * (3.0 - 2.0 * u);
+            let inv = 1.0 - t;
+            let next = [0, 1, 2].map(|k| {
+                (inv * inv * f64::from(o.origin[k])
+                    + 2.0 * inv * t * f64::from(o.control[k])
+                    + t * t * f64::from(o.target[k])) as f32
+            });
+            if !is_finite_3(next) {
+                return false;
+            }
+            o.position = next;
+            true
         });
         self.status_particles.retain_mut(|p| {
             p.age += dt;
@@ -1519,6 +1904,7 @@ impl VfxState {
             phase_seed,
             age: 0.0,
             duration: DEFAULT_BURST_RING_DURATION,
+            inward: false,
         });
 
         let speed_base = (f64::from(radius) * 1.45).clamp(75.0, 520.0);
@@ -1636,6 +2022,512 @@ impl VfxState {
         }
     }
 
+    fn push_burst_ring(
+        &mut self,
+        center: [f32; 3],
+        max_radius: f32,
+        color: [f32; 3],
+        duration: f32,
+        inward: bool,
+    ) {
+        if !is_finite_3(center)
+            || !max_radius.is_finite()
+            || max_radius <= 0.0
+            || !is_non_negative_3(color)
+            || !duration.is_finite()
+            || duration <= 0.0
+        {
+            return;
+        }
+        let phase_seed = self.next_unit() * std::f32::consts::TAU;
+        if self.burst_rings.len() >= MAX_VFX_QUADS / 4 {
+            self.burst_rings.remove(0);
+        }
+        self.burst_rings.push(BurstRingEffect {
+            center,
+            max_radius,
+            color,
+            phase_seed,
+            age: 0.0,
+            duration,
+            inward,
+        });
+    }
+
+    fn push_tendril(&mut self, tendril: TendrilArcEffect) {
+        if !is_finite_3(tendril.start)
+            || !is_finite_3(tendril.end)
+            || !is_non_negative_3(tendril.color)
+            || !tendril.half_width.is_finite()
+            || tendril.half_width <= 0.0
+            || !tendril.duration.is_finite()
+            || tendril.duration <= 0.0
+        {
+            return;
+        }
+        if self.tendrils.len() >= MAX_VFX_QUADS / 2 {
+            self.tendrils.remove(0);
+        }
+        self.tendrils.push(tendril);
+    }
+
+    /// Spawns Phaselock cast shockwave ring, orbiting swirling magenta-cyan energy tendrils, and cast sparks
+    /// around a newly Phaselocked target (**UNVERIFIED** host approximation).
+    pub fn spawn_phaselock_cast_fx(&mut self, center_world: [f32; 3], radius_uu: f32) -> bool {
+        if !is_finite_3(center_world) || !radius_uu.is_finite() || radius_uu <= 0.0 {
+            return false;
+        }
+        let radius = radius_uu.clamp(18.0, 600.0);
+        self.push_burst_ring(center_world, radius * 1.45, PHASELOCK_TENDRIL_MAGENTA_RGB, 0.36, false);
+
+        for i in 0..6usize {
+            let angle = (i as f32 / 6.0) * std::f32::consts::TAU + self.next_unit() * 0.35;
+            let color = if i % 2 == 0 {
+                PHASELOCK_TENDRIL_MAGENTA_RGB
+            } else {
+                PHASELOCK_TENDRIL_CYAN_RGB
+            };
+            let dir = if i % 2 == 0 { 1.0 } else { -1.0 };
+            let phase_seed = self.next_unit() * std::f32::consts::TAU;
+            let orbit_speed = dir * (4.2 + self.next_unit() * 2.2);
+            self.push_tendril(TendrilArcEffect {
+                mode: TendrilMode::Orbiting,
+                start: center_world,
+                end: center_world,
+                orbit_radius: radius * (0.92 + 0.16 * (i as f32 % 3.0)),
+                orbit_angle: angle,
+                orbit_speed,
+                orbit_tilt: 0.38 + (i as f32) * 0.24,
+                half_width: (radius * 0.085).clamp(2.2, 11.0),
+                color,
+                phase_seed,
+                age: 0.0,
+                duration: 0.65,
+            });
+        }
+
+        let _ = self.spawn_impact_colored(center_world, [0.0, 0.0, 1.0], PHASELOCK_TENDRIL_CYAN_RGB);
+        true
+    }
+
+    /// Spawns Maya's Phaselock miss-fizzle dissipation burst (contracting violet ring + scattered fizzle
+    /// tendrils and sparks; **UNVERIFIED** host stand-in for `Part_PhaseLock_Miss_Impact` /
+    /// `Part_SirenASHandFizzle`).
+    pub fn spawn_phaselock_miss_fizzle(
+        &mut self,
+        position_world: [f32; 3],
+        forward_dir: [f32; 3],
+    ) -> bool {
+        if !is_finite_3(position_world) || !is_finite_3(forward_dir) {
+            return false;
+        }
+        let fwd = normalize_or_default(forward_dir, [1.0, 0.0, 0.0]);
+        let (t1, t2) = orthonormal_basis(fwd);
+        self.push_burst_ring(position_world, 52.0, [1.55, 0.38, 2.45], 0.28, true);
+
+        for i in 0..4usize {
+            let az = (i as f64 / 4.0) * std::f64::consts::TAU + f64::from(self.next_unit()) * 0.5;
+            let (sa, ca) = (sin_f64(az), cos_f64(az));
+            let spread = 24.0 + f64::from(self.next_unit()) * 22.0;
+            let fwd_reach = 14.0 + f64::from(self.next_unit()) * 18.0;
+            let end = [
+                (f64::from(position_world[0]) + fwd[0] * fwd_reach + (t1[0] * ca + t2[0] * sa) * spread) as f32,
+                (f64::from(position_world[1]) + fwd[1] * fwd_reach + (t1[1] * ca + t2[1] * sa) * spread) as f32,
+                (f64::from(position_world[2]) + fwd[2] * fwd_reach + (t1[2] * ca + t2[2] * sa) * spread) as f32,
+            ];
+            let color = if i % 2 == 0 {
+                PHASELOCK_TENDRIL_MAGENTA_RGB
+            } else {
+                PHASELOCK_TENDRIL_CYAN_RGB
+            };
+            let phase_seed = self.next_unit() * std::f32::consts::TAU;
+            self.push_tendril(TendrilArcEffect {
+                mode: TendrilMode::StaticArc,
+                start: position_world,
+                end,
+                orbit_radius: 0.0,
+                orbit_angle: 0.0,
+                orbit_speed: 0.0,
+                orbit_tilt: 0.0,
+                half_width: 3.4,
+                color,
+                phase_seed,
+                age: 0.0,
+                duration: 0.32,
+            });
+        }
+
+        let _ = self.spawn_impact_colored(
+            position_world,
+            [fwd[0] as f32, fwd[1] as f32, fwd[2] as f32],
+            PHASELOCK_TENDRIL_MAGENTA_RGB,
+        );
+        true
+    }
+
+    /// Spawns Maya's **Converge** inward purple-cyan singularity pull arcs and imploding vortex ring
+    /// (**UNVERIFIED** host approximation). Accepts optional pulled enemy world positions; always adds
+    /// perimeter singularity pull streams so the implosion reads cleanly even when `pulled_positions` is empty.
+    pub fn spawn_converge_pull(
+        &mut self,
+        center_world: [f32; 3],
+        pull_radius_uu: f32,
+        pulled_positions: &[[f32; 3]],
+    ) -> bool {
+        if !is_finite_3(center_world) || !pull_radius_uu.is_finite() || pull_radius_uu <= 0.0 {
+            return false;
+        }
+        let radius = pull_radius_uu.clamp(40.0, 900.0);
+        self.push_burst_ring(center_world, radius, CONVERGE_PULL_RGB, 0.42, true);
+
+        // 1. Dedicated inward singularity pull arcs from each pulled enemy into the Phaselock center.
+        for (idx, &src) in pulled_positions
+            .iter()
+            .filter(|p| is_finite_3(**p))
+            .take(12)
+            .enumerate()
+        {
+            let dx = f64::from(center_world[0] - src[0]);
+            let dy = f64::from(center_world[1] - src[1]);
+            let dz = f64::from(center_world[2] - src[2]);
+            if dx * dx + dy * dy + dz * dz <= 4.0 {
+                continue;
+            }
+            let color = if idx % 2 == 0 {
+                CONVERGE_PULL_RGB
+            } else {
+                PHASELOCK_TENDRIL_CYAN_RGB
+            };
+            let phase_seed = self.next_unit() * std::f32::consts::TAU;
+            self.push_tendril(TendrilArcEffect {
+                mode: TendrilMode::ConvergePull,
+                start: src,
+                end: center_world,
+                orbit_radius: 0.0,
+                orbit_angle: 0.0,
+                orbit_speed: 0.0,
+                orbit_tilt: 0.0,
+                half_width: 5.5,
+                color,
+                phase_seed,
+                age: 0.0,
+                duration: 0.40,
+            });
+        }
+
+        // 2. Six radial perimeter pull arcs converging inward from the singularity rim.
+        for i in 0..6usize {
+            let az = (i as f64 / 6.0) * std::f64::consts::TAU + f64::from(self.next_unit()) * 0.25;
+            let (sa, ca) = (sin_f64(az), cos_f64(az));
+            let z_off = (-0.25 + f64::from(self.next_unit()) * 0.55) * f64::from(radius) * 0.45;
+            let src = [
+                (f64::from(center_world[0]) + ca * f64::from(radius)) as f32,
+                (f64::from(center_world[1]) + sa * f64::from(radius)) as f32,
+                (f64::from(center_world[2]) + z_off) as f32,
+            ];
+            let color = if i % 2 == 0 {
+                PHASELOCK_TENDRIL_CYAN_RGB
+            } else {
+                CONVERGE_PULL_RGB
+            };
+            let phase_seed = self.next_unit() * std::f32::consts::TAU;
+            self.push_tendril(TendrilArcEffect {
+                mode: TendrilMode::ConvergePull,
+                start: src,
+                end: center_world,
+                orbit_radius: 0.0,
+                orbit_angle: 0.0,
+                orbit_speed: 0.0,
+                orbit_tilt: 0.0,
+                half_width: 4.2,
+                color,
+                phase_seed,
+                age: 0.0,
+                duration: 0.38,
+            });
+        }
+
+        // 3. Inward-drawn cyan-violet sparks collapsing into the singularity core.
+        for i in 0..8usize {
+            let az = (i as f64 / 8.0) * std::f64::consts::TAU + f64::from(self.next_unit()) * 0.4;
+            let (sa, ca) = (sin_f64(az), cos_f64(az));
+            let start_r = f64::from(radius) * (0.55 + f64::from(self.next_unit()) * 0.40);
+            let z_off = -24.0 + f64::from(self.next_unit()) * 48.0;
+            let pos = [
+                (f64::from(center_world[0]) + ca * start_r) as f32,
+                (f64::from(center_world[1]) + sa * start_r) as f32,
+                (f64::from(center_world[2]) + z_off) as f32,
+            ];
+            let dur = 0.34;
+            let vel = [
+                ((f64::from(center_world[0]) - f64::from(pos[0])) / f64::from(dur)) as f32,
+                ((f64::from(center_world[1]) - f64::from(pos[1])) / f64::from(dur)) as f32,
+                ((f64::from(center_world[2]) - f64::from(pos[2])) / f64::from(dur)
+                    + 0.5 * f64::from(SPARK_GRAVITY) * f64::from(dur)) as f32,
+            ];
+            if is_finite_3(pos) && is_finite_3(vel) {
+                let half_size = 2.6 + self.next_unit() * 1.4;
+                if self.sparks.len() >= MAX_VFX_QUADS {
+                    self.sparks.remove(0);
+                }
+                self.sparks.push(SparkEffect {
+                    position: pos,
+                    velocity: vel,
+                    half_size,
+                    color: if i % 2 == 0 {
+                        CONVERGE_PULL_RGB
+                    } else {
+                        PHASELOCK_TENDRIL_CYAN_RGB
+                    },
+                    age: 0.0,
+                    duration: dur,
+                });
+            }
+        }
+        true
+    }
+
+    /// Spawns Maya's **Helios** fiery solar ignition flare (dual solar shockwaves, rising fire prominence
+    /// arcs, fiery embers, and rising burn particles; **UNVERIFIED** host approximation).
+    pub fn spawn_helios_flare(&mut self, center_world: [f32; 3], radius_uu: f32) -> bool {
+        if !is_finite_3(center_world) || !radius_uu.is_finite() || radius_uu <= 0.0 {
+            return false;
+        }
+        let radius = radius_uu.clamp(24.0, 900.0);
+        let fire_rgb = VfxElement::Fire.element_color_rgb();
+        let solar_core_rgb = [3.80, 2.15, 0.55];
+        self.push_burst_ring(center_world, radius, fire_rgb, 0.38, false);
+        self.push_burst_ring(center_world, radius * 0.62, solar_core_rgb, 0.24, false);
+
+        for i in 0..6usize {
+            let az = (i as f64 / 6.0) * std::f64::consts::TAU + f64::from(self.next_unit()) * 0.35;
+            let (sa, ca) = (sin_f64(az), cos_f64(az));
+            let reach = f64::from(radius) * (0.65 + f64::from(self.next_unit()) * 0.35);
+            let rise = f64::from(radius) * (0.35 + f64::from(self.next_unit()) * 0.45);
+            let end = [
+                (f64::from(center_world[0]) + ca * reach) as f32,
+                (f64::from(center_world[1]) + sa * reach) as f32,
+                (f64::from(center_world[2]) + rise) as f32,
+            ];
+            let phase_seed = self.next_unit() * std::f32::consts::TAU;
+            self.push_tendril(TendrilArcEffect {
+                mode: TendrilMode::StaticArc,
+                start: center_world,
+                end,
+                orbit_radius: 0.0,
+                orbit_angle: 0.0,
+                orbit_speed: 0.0,
+                orbit_tilt: 0.0,
+                half_width: (radius * 0.065).clamp(3.0, 12.0),
+                color: if i % 2 == 0 { fire_rgb } else { solar_core_rgb },
+                phase_seed,
+                age: 0.0,
+                duration: 0.42,
+            });
+        }
+
+        let _ = self.spawn_impact_colored(center_world, [0.0, 0.0, 1.0], fire_rgb);
+        let _ = self.spawn_status_tick_fx(center_world, VfxElement::Fire);
+        true
+    }
+
+    /// Spawns Maya's **Cloud Kill** lingering acidic lime-green corrosive cloud (`duration_sec` must be
+    /// finite and `> 0.0`, clamped to `0.25..=12.0 s`; **UNVERIFIED** host approximation).
+    pub fn spawn_cloud_kill(
+        &mut self,
+        center_world: [f32; 3],
+        radius_uu: f32,
+        duration_sec: f32,
+    ) -> bool {
+        if !is_finite_3(center_world)
+            || !radius_uu.is_finite()
+            || radius_uu <= 0.0
+            || !duration_sec.is_finite()
+            || duration_sec <= 0.0
+        {
+            return false;
+        }
+        let radius = radius_uu.clamp(24.0, 480.0);
+        let duration = duration_sec.clamp(0.25, 12.0);
+        let phase_seed = self.next_unit() * std::f32::consts::TAU;
+        if self.acid_clouds.len() >= 16 {
+            self.acid_clouds.remove(0);
+        }
+        self.acid_clouds.push(AcidCloudEffect {
+            center: center_world,
+            radius,
+            color: CLOUD_KILL_ACID_RGB,
+            phase_seed,
+            age: 0.0,
+            duration,
+        });
+        let _ = self.spawn_status_tick_fx(center_world, VfxElement::Corrosive);
+        true
+    }
+
+    /// Spawns Maya's **Ruin** multi-elemental capstone detonation combining **Slag purple**,
+    /// **Shock blue**, **Corrosive green**, and **Fire orange** rings, crackling arcs, and embers
+    /// (**UNVERIFIED** host approximation).
+    pub fn spawn_ruin_burst(&mut self, center_world: [f32; 3], radius_uu: f32) -> bool {
+        if !is_finite_3(center_world) || !radius_uu.is_finite() || radius_uu <= 0.0 {
+            return false;
+        }
+        let radius = radius_uu.clamp(32.0, 900.0);
+        let layers: [(VfxElement, f32, f32); 4] = [
+            (VfxElement::Slag, 1.00, 0.42),
+            (VfxElement::Shock, 0.88, 0.36),
+            (VfxElement::Corrosive, 0.76, 0.38),
+            (VfxElement::Fire, 0.66, 0.34),
+        ];
+
+        for (layer_idx, (elem, r_mul, dur)) in layers.into_iter().enumerate() {
+            let color = elem.element_color_rgb();
+            self.push_burst_ring(center_world, radius * r_mul, color, dur, false);
+
+            // 2 crackling elemental arcs per Ruin element (8 total).
+            for arc in 0..2usize {
+                let az = ((layer_idx * 2 + arc) as f64 / 8.0) * std::f64::consts::TAU
+                    + f64::from(self.next_unit()) * 0.3;
+                let (sa, ca) = (sin_f64(az), cos_f64(az));
+                let elev = -0.20 + f64::from(self.next_unit()) * 0.75;
+                let horiz = sqrt_f64((1.0 - elev * elev).max(0.0));
+                let reach = f64::from(radius) * (0.72 + f64::from(self.next_unit()) * 0.32);
+                let end = [
+                    (f64::from(center_world[0]) + ca * horiz * reach) as f32,
+                    (f64::from(center_world[1]) + sa * horiz * reach) as f32,
+                    (f64::from(center_world[2]) + elev * reach) as f32,
+                ];
+                let phase_seed = self.next_unit() * std::f32::consts::TAU;
+                self.push_tendril(TendrilArcEffect {
+                    mode: TendrilMode::StaticArc,
+                    start: center_world,
+                    end,
+                    orbit_radius: 0.0,
+                    orbit_angle: 0.0,
+                    orbit_speed: 0.0,
+                    orbit_tilt: 0.0,
+                    half_width: (radius * 0.055).clamp(2.8, 10.5),
+                    color,
+                    phase_seed,
+                    age: 0.0,
+                    duration: dur,
+                });
+            }
+
+            // 4 radial sparks per Ruin element (16 total).
+            for s in 0..4usize {
+                let az = ((layer_idx * 4 + s) as f64 / 16.0) * std::f64::consts::TAU
+                    + f64::from(self.next_unit()) * 0.3;
+                let elev = -0.15 + f64::from(self.next_unit()) * 0.90;
+                let (sa, ca) = (sin_f64(az), cos_f64(az));
+                let radial = sqrt_f64((1.0 - elev * elev).max(0.0));
+                let speed = (f64::from(radius) * 1.35).clamp(90.0, 480.0)
+                    * (0.65 + f64::from(self.next_unit()) * 0.55);
+                let vel = [
+                    (ca * radial * speed) as f32,
+                    (sa * radial * speed) as f32,
+                    (elev * speed) as f32,
+                ];
+                let half_size = 2.6 + self.next_unit() * 2.0;
+                let spark_dur = dur * (0.85 + self.next_unit() * 0.35);
+                if self.sparks.len() >= MAX_VFX_QUADS {
+                    self.sparks.remove(0);
+                }
+                self.sparks.push(SparkEffect {
+                    position: center_world,
+                    velocity: vel,
+                    half_size,
+                    color,
+                    age: 0.0,
+                    duration: spark_dur,
+                });
+            }
+        }
+        true
+    }
+
+    /// Spawns Maya's **Sweet Release** homing magenta-pink healing orbs (`orb_count` clamped to
+    /// `1..=MAX_SWEET_RELEASE_ORBS`; returns `false` on `orb_count == 0` or non-finite inputs;
+    /// **UNVERIFIED** host approximation).
+    pub fn spawn_sweet_release_orbs(
+        &mut self,
+        origin_world: [f32; 3],
+        target_world: [f32; 3],
+        orb_count: usize,
+    ) -> bool {
+        if orb_count == 0 || !is_finite_3(origin_world) || !is_finite_3(target_world) {
+            return false;
+        }
+        let count = orb_count.min(MAX_SWEET_RELEASE_ORBS);
+        let dir = [
+            f64::from(target_world[0] - origin_world[0]),
+            f64::from(target_world[1] - origin_world[1]),
+            f64::from(target_world[2] - origin_world[2]),
+        ];
+        let fwd = normalize_f64(dir).unwrap_or([1.0, 0.0, 0.0]);
+        let (t1, t2) = orthonormal_basis(fwd);
+
+        for i in 0..count {
+            let fan_angle = if count == 1 {
+                0.35
+            } else {
+                ((i as f64 / (count - 1) as f64) - 0.5) * 2.2
+            };
+            let (sa, ca) = (sin_f64(fan_angle), cos_f64(fan_angle));
+            let mid = [
+                (f64::from(origin_world[0]) + f64::from(target_world[0])) * 0.5,
+                (f64::from(origin_world[1]) + f64::from(target_world[1])) * 0.5,
+                (f64::from(origin_world[2]) + f64::from(target_world[2])) * 0.5,
+            ];
+            let arc_spread = 55.0 + f64::from(self.next_unit()) * 40.0;
+            let arc_lift = 48.0 + f64::from(self.next_unit()) * 36.0;
+            let control = [
+                (mid[0] + (t1[0] * sa + t2[0] * ca) * arc_spread) as f32,
+                (mid[1] + (t1[1] * sa + t2[1] * ca) * arc_spread) as f32,
+                (mid[2] + (t1[2] * sa + t2[2] * ca) * arc_spread + arc_lift) as f32,
+            ];
+            if !is_finite_3(control) {
+                continue;
+            }
+            if self.healing_orbs.len() >= MAX_SWEET_RELEASE_ORBS * 4 {
+                self.healing_orbs.remove(0);
+            }
+            let phase_seed = self.next_unit() * std::f32::consts::TAU;
+            let duration = 0.90 + self.next_unit() * 0.30;
+            let half_size = 9.5 + self.next_unit() * 2.5;
+            let tint = if i % 2 == 0 {
+                SWEET_RELEASE_ORB_RGB
+            } else {
+                [3.10, 0.72, 2.40]
+            };
+            self.healing_orbs.push(SweetReleaseOrbEffect {
+                origin: origin_world,
+                control,
+                target: target_world,
+                position: origin_world,
+                prev_position: origin_world,
+                half_size,
+                color: tint,
+                phase_seed,
+                age: 0.0,
+                duration,
+            });
+        }
+        true
+    }
+
+    /// Updates the homing target position for all active Sweet Release healing orbs.
+    /// Non-finite targets are rejected safely (`false`).
+    pub fn update_sweet_release_target(&mut self, target_world: [f32; 3]) -> bool {
+        if !is_finite_3(target_world) {
+            return false;
+        }
+        for orb in &mut self.healing_orbs {
+            orb.target = target_world;
+        }
+        true
+    }
+
     /// Deterministic xorshift32 step returning a value in `[0.0, 1.0)`.
     fn next_unit(&mut self) -> f32 {
         let mut x = self.seed.wrapping_add(0x9E37_79B9);
@@ -1710,6 +2602,19 @@ fn push_vertex(
     }
 }
 
+fn sanitize_glow_color(color: [f32; 4]) -> Option<[f32; 4]> {
+    if !color.iter().all(|c| c.is_finite())
+        || color[0] < 0.0
+        || color[1] < 0.0
+        || color[2] < 0.0
+        || color[3] < 0.0
+        || color[0].max(color[1]).max(color[2]) <= 0.005
+    {
+        return None;
+    }
+    Some([color[0], color[1], color[2], color[3].clamp(0.0, 1.0)])
+}
+
 #[allow(clippy::too_many_arguments)]
 fn push_billboard(
     out: &mut Vec<u8>,
@@ -1722,9 +2627,18 @@ fn push_billboard(
     color: [f32; 4],
     style: [f32; 2],
 ) {
-    if *quads >= MAX_VFX_QUADS || !half_size.is_finite() || half_size <= 0.0 {
+    if *quads >= MAX_VFX_QUADS
+        || !half_size.is_finite()
+        || half_size <= 0.0
+        || !roll_rad.is_finite()
+        || !style[0].is_finite()
+        || !style[1].is_finite()
+    {
         return;
     }
+    let Some(color) = sanitize_glow_color(color) else {
+        return;
+    };
     let (sr, cr) = (sin_f64(f64::from(roll_rad)), cos_f64(f64::from(roll_rad)));
     let r = [
         (right[0] * cr + up[0] * sr) * f64::from(half_size),
@@ -1776,9 +2690,17 @@ fn push_beam(
     color: [f32; 4],
     style: [f32; 2],
 ) {
-    if *quads >= MAX_VFX_QUADS || !half_width.is_finite() || half_width <= 0.0 {
+    if *quads >= MAX_VFX_QUADS
+        || !half_width.is_finite()
+        || half_width <= 0.0
+        || !style[0].is_finite()
+        || !style[1].is_finite()
+    {
         return;
     }
+    let Some(color) = sanitize_glow_color(color) else {
+        return;
+    };
     let s = [
         f64::from(start[0]),
         f64::from(start[1]),
@@ -1836,9 +2758,18 @@ fn push_horizontal_quad(
     color: [f32; 4],
     style: [f32; 2],
 ) {
-    if *quads >= MAX_VFX_QUADS || !half_size.is_finite() || half_size <= 0.0 || !is_finite_3(center) {
+    if *quads >= MAX_VFX_QUADS
+        || !half_size.is_finite()
+        || half_size <= 0.0
+        || !is_finite_3(center)
+        || !style[0].is_finite()
+        || !style[1].is_finite()
+    {
         return;
     }
+    let Some(color) = sanitize_glow_color(color) else {
+        return;
+    };
     let r = f64::from(half_size);
     let cx = f64::from(center[0]);
     let cy = f64::from(center[1]);
@@ -1896,6 +2827,9 @@ pub fn build_vfx_vertices(
         .len()
         .saturating_add(state.tracers.len())
         .saturating_add(state.burst_rings.len().saturating_mul(2))
+        .saturating_add(state.tendrils.len())
+        .saturating_add(state.healing_orbs.len().saturating_mul(2))
+        .saturating_add(state.acid_clouds.len().saturating_mul(ACID_CLOUD_BILLBOARDS))
         .saturating_add(state.casings.len())
         .saturating_add(state.status_particles.len())
         .saturating_add(state.sparks.len())
@@ -1951,7 +2885,7 @@ pub fn build_vfx_vertices(
         );
     }
 
-    // 3. Expanding elemental nova burst rings (horizontal ground shockwave + camera-facing blast halo).
+    // 3. Expanding (or inward-contracting singularity) shockwave rings.
     for ring in &state.burst_rings {
         if quads >= MAX_VFX_QUADS {
             break;
@@ -1959,8 +2893,16 @@ pub fn build_vfx_vertices(
         let t = (ring.age / ring.duration).clamp(0.0, 1.0);
         let inv = 1.0 - t;
         let ease_out = 1.0 - inv * inv * inv;
-        let radius = ring.max_radius * (0.18 + 0.82 * ease_out);
-        let alpha = (inv * inv).clamp(0.0, 1.0);
+        let radius = if ring.inward {
+            ring.max_radius * (1.0 - 0.84 * ease_out)
+        } else {
+            ring.max_radius * (0.18 + 0.82 * ease_out)
+        };
+        let alpha = if ring.inward {
+            (sin_f64(f64::from(t) * std::f64::consts::PI) as f32).clamp(0.0, 1.0)
+        } else {
+            (inv * inv).clamp(0.0, 1.0)
+        };
         let phase = ring.phase_seed + state.elapsed * 3.0;
         push_horizontal_quad(
             &mut bytes,
@@ -1984,6 +2926,154 @@ pub fn build_vfx_vertices(
             [ring.color[0], ring.color[1], ring.color[2], alpha * 0.62],
             [SHAPE_NOVA_RING, phase + 1.1],
         );
+    }
+
+    // 3b. Swirling Phaselock energy tendrils, Converge singularity pull arcs, and Ruin/Helios arcs.
+    for tr in &state.tendrils {
+        if quads >= MAX_VFX_QUADS {
+            break;
+        }
+        let t = (tr.age / tr.duration).clamp(0.0, 1.0);
+        let fade_in = (t / 0.14).clamp(0.0, 1.0);
+        let fade_out = (1.0 - t) * (1.0 - t * 0.35);
+        let alpha = (fade_in * fade_out * 0.94).clamp(0.0, 1.0);
+        let phase = tr.phase_seed + state.elapsed * 4.5;
+        let (seg_start, seg_end) = match tr.mode {
+            TendrilMode::Orbiting => {
+                let a0 = f64::from(tr.orbit_angle);
+                let a1 = a0 + 1.15;
+                let r = f64::from(tr.orbit_radius);
+                let tilt = f64::from(tr.orbit_tilt);
+                let (st, ct) = (sin_f64(tilt), cos_f64(tilt));
+                let orbit_pt = |a: f64| -> [f32; 3] {
+                    let (sa, ca) = (sin_f64(a), cos_f64(a));
+                    [
+                        (f64::from(tr.start[0]) + r * ca) as f32,
+                        (f64::from(tr.start[1]) + r * sa * ct) as f32,
+                        (f64::from(tr.start[2]) + r * sa * st) as f32,
+                    ]
+                };
+                (orbit_pt(a0), orbit_pt(a1))
+            }
+            TendrilMode::ConvergePull => {
+                // Pull head stays anchored at center while the tail slides inward with `t`.
+                let tail_t = (t * 0.78).clamp(0.0, 0.78);
+                let tail = [0, 1, 2].map(|k| tr.start[k] + (tr.end[k] - tr.start[k]) * tail_t);
+                (tail, tr.end)
+            }
+            TendrilMode::StaticArc => (tr.start, tr.end),
+        };
+        push_beam(
+            &mut bytes,
+            &mut quads,
+            seg_start,
+            seg_end,
+            tr.half_width * (0.85 + 0.30 * (1.0 - t)),
+            cam_pos,
+            right,
+            up,
+            [tr.color[0], tr.color[1], tr.color[2], alpha],
+            [SHAPE_TENDRIL_ARC, phase],
+        );
+    }
+
+    // 3c. Sweet Release homing magenta-pink healing orbs + trailing energy streaks.
+    for orb in &state.healing_orbs {
+        if quads >= MAX_VFX_QUADS {
+            break;
+        }
+        let t = (orb.age / orb.duration).clamp(0.0, 1.0);
+        let fade_in = (t / 0.12).clamp(0.0, 1.0);
+        let fade_out = ((1.0 - t) / 0.14).clamp(0.0, 1.0);
+        let alpha = (fade_in * fade_out * 0.96).clamp(0.0, 1.0);
+        let phase = orb.phase_seed + state.elapsed * 3.5;
+        push_billboard(
+            &mut bytes,
+            &mut quads,
+            orb.position,
+            orb.half_size * (0.85 + 0.25 * (1.0 - t)),
+            right,
+            up,
+            0.0,
+            [orb.color[0], orb.color[1], orb.color[2], alpha],
+            [SHAPE_HEALING_ORB, phase],
+        );
+        if quads >= MAX_VFX_QUADS {
+            break;
+        }
+        // Trailing ribbon behind the moving orb (falls back to origin->position on frame 0).
+        let dx = f64::from(orb.position[0] - orb.prev_position[0]);
+        let dy = f64::from(orb.position[1] - orb.prev_position[1]);
+        let dz = f64::from(orb.position[2] - orb.prev_position[2]);
+        let trail_dir = normalize_f64([dx, dy, dz]).or_else(|| {
+            normalize_f64([
+                f64::from(orb.control[0] - orb.origin[0]),
+                f64::from(orb.control[1] - orb.origin[1]),
+                f64::from(orb.control[2] - orb.origin[2]),
+            ])
+        });
+        if let Some(td) = trail_dir {
+            let trail_len = f64::from(orb.half_size) * 2.8;
+            let tail = [
+                (f64::from(orb.position[0]) - td[0] * trail_len) as f32,
+                (f64::from(orb.position[1]) - td[1] * trail_len) as f32,
+                (f64::from(orb.position[2]) - td[2] * trail_len) as f32,
+            ];
+            push_beam(
+                &mut bytes,
+                &mut quads,
+                tail,
+                orb.position,
+                (orb.half_size * 0.42).clamp(2.0, 6.0),
+                cam_pos,
+                right,
+                up,
+                [orb.color[0], orb.color[1], orb.color[2], alpha * 0.72],
+                [SHAPE_TENDRIL_ARC, phase + 0.9],
+            );
+        }
+    }
+
+    // 3d. Cloud Kill lingering acidic lime-green corrosive mist billows.
+    for cloud in &state.acid_clouds {
+        if quads >= MAX_VFX_QUADS {
+            break;
+        }
+        let t = (cloud.age / cloud.duration).clamp(0.0, 1.0);
+        let fade_in = (cloud.age / 0.25).clamp(0.0, 1.0);
+        let fade_out = ((cloud.duration - cloud.age) / 0.85).clamp(0.0, 1.0);
+        let alpha = (fade_in * fade_out * 0.62).clamp(0.0, 1.0);
+        for b in 0..ACID_CLOUD_BILLBOARDS {
+            if quads >= MAX_VFX_QUADS {
+                break;
+            }
+            let frac = b as f64 / ACID_CLOUD_BILLBOARDS as f64;
+            let ang = frac * std::f64::consts::TAU
+                + f64::from(cloud.phase_seed)
+                + f64::from(state.elapsed) * (0.45 + 0.15 * (b % 2) as f64);
+            let (sa, ca) = (sin_f64(ang), cos_f64(ang));
+            let ring_r = f64::from(cloud.radius) * (0.28 + 0.36 * ((b % 3) as f64 / 2.0));
+            let rise = sin_f64(f64::from(state.elapsed) * 1.4 + frac * std::f64::consts::TAU) * 14.0
+                + (b as f64 * 4.5);
+            let pos = [
+                (f64::from(cloud.center[0]) + ca * ring_r) as f32,
+                (f64::from(cloud.center[1]) + sa * ring_r) as f32,
+                (f64::from(cloud.center[2]) + rise) as f32,
+            ];
+            let half_sz = (cloud.radius * (0.46 + 0.12 * (b % 2) as f32) * (0.85 + 0.20 * t))
+                .clamp(16.0, 220.0);
+            push_billboard(
+                &mut bytes,
+                &mut quads,
+                pos,
+                half_sz,
+                right,
+                up,
+                cloud.phase_seed + (b as f32) * 0.9 + state.elapsed * 0.35,
+                [cloud.color[0], cloud.color[1], cloud.color[2], alpha],
+                [SHAPE_ACID_CLOUD, cloud.phase_seed + state.elapsed + (b as f32) * 0.7],
+            );
+        }
     }
 
     // 4. Spinning ballistic brass shell casings.
@@ -3099,5 +4189,294 @@ mod glacial_vfx_tests {
         let forced = orb.with_sphere_collapse(Some(0.50));
         let forced_anim = evaluate_phaselock_anim(&forced, 2.0);
         assert!((forced_anim.sphere_collapse - 0.50).abs() < 1e-5);
+    }
+}
+
+#[cfg(test)]
+mod phaselock_vfx_tests {
+    use super::*;
+    use crate::anim::arms::capture_with;
+    use crate::anim::gpu::tests::headless;
+    use crate::camera::FlyCamera;
+    use crate::render::SCENE_HDR_FORMAT;
+    use ow_core::units::Rotator;
+
+    fn read_f32_le(bytes: &[u8], off: usize) -> f32 {
+        f32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+    }
+
+    #[test]
+    fn phaselock_stock_bubble_sizing_cylinder_lift_and_harmonic_bob_curve() {
+        // 1. Confirmed DrawScale = Bounds.SphereRadius / 66.7 and visible rim = 48.6 * DrawScale.
+        assert!((PHASELOCK_BUBBLE_BASE_RADIUS_UU - 66.7).abs() < 1e-5);
+        assert!((PHASELOCK_RIM_RADIUS_PER_DRAW_SCALE_UU - 48.6).abs() < 1e-5);
+        let bounds = 109.4_f32;
+        let rim = phaselock_visible_rim_radius_uu(bounds).expect("valid visible rim");
+        assert!((rim - 79.71).abs() < 0.05, "expected ~79.71 uu rim, got {rim}");
+        assert_eq!(phaselock_visible_rim_radius_uu(0.0), None);
+        assert_eq!(phaselock_visible_rim_radius_uu(f32::NAN), None);
+
+        // 2. Cylinder circumsphere proxy sqrt(r^2 + hh^2) scales PhaselockOrb cleanly & rejects bad inputs.
+        let cyl_bounds = phaselock_cylinder_bounds_radius(30.0, 40.0).unwrap();
+        assert!((cyl_bounds - 50.0).abs() < 1e-4);
+        assert_eq!(phaselock_cylinder_bounds_radius(0.0, 40.0), None);
+        assert_eq!(phaselock_cylinder_bounds_radius(30.0, -1.0), None);
+        assert_eq!(phaselock_cylinder_bounds_radius(f32::INFINITY, 40.0), None);
+
+        let cyl_orb = PhaselockOrb::from_target_cylinder([50.0, 0.0, 100.0], 30.0, 40.0, 5.0).unwrap();
+        assert!((cyl_orb.bubble_draw_scale() - (50.0 / 66.7)).abs() < 1e-4);
+        assert!((cyl_orb.visible_rim_radius_uu() - (50.0 / 66.7 * 48.6)).abs() < 1e-3);
+
+        // 3. Lift end height: ground + collision_half_height + 200, ceiling-clamped cleanly.
+        let end_z = evaluate_phaselock_lift_end_z(100.0, 50.0, PHASELOCK_HEIGHT_FROM_GROUND_UU, None).unwrap();
+        assert!((end_z - 350.0).abs() < 1e-4);
+        let clamped_z =
+            evaluate_phaselock_lift_end_z(100.0, 50.0, PHASELOCK_HEIGHT_FROM_GROUND_UU, Some(300.0)).unwrap();
+        assert!((clamped_z - 250.0).abs() < 1e-4);
+        assert_eq!(evaluate_phaselock_lift_end_z(f32::NAN, 50.0, 200.0, None), None);
+        assert_eq!(evaluate_phaselock_lift_end_z(100.0, -10.0, 200.0, None), None);
+
+        // 4. Lift snap curve: 0% at t=0, 50% at t=0.35s, 100% at t=0.70s, strictly monotonic.
+        let start_z = 150.0_f32;
+        let z_0 = evaluate_phaselock_lift_z(start_z, end_z, 0.0);
+        let z_snap = evaluate_phaselock_lift_z(start_z, end_z, 0.35);
+        let z_end = evaluate_phaselock_lift_z(start_z, end_z, 0.70);
+        assert!((z_0 - start_z).abs() < 1e-5);
+        assert!((z_snap - 250.0).abs() < 1e-4, "expected 50% lift at 0.35 s, got {z_snap}");
+        assert!((z_end - end_z).abs() < 1e-4);
+        assert!(evaluate_phaselock_lift_z(start_z, end_z, 0.15) < z_snap);
+        assert!(z_snap < evaluate_phaselock_lift_z(start_z, end_z, 0.55));
+        assert!(evaluate_phaselock_lift_z(start_z, end_z, 0.55) < z_end);
+
+        // 5. Stock VInterpTo-smoothed harmonic bob (confirmed live 2026-10-02: ~16 uu visible amplitude, 4 s period).
+        let dt = 1.0_f32 / 60.0;
+        let mut z = end_z;
+        let mut max_delta = 0.0_f32;
+        let mut min_delta = 0.0_f32;
+        for step_i in 0..300 {
+            let t = PHASELOCK_LIFT_DURATION_SEC + (step_i as f32) * dt;
+            z = step_phaselock_bob_z(z, end_z, t, dt);
+            let d = z - end_z;
+            max_delta = max_delta.max(d);
+            min_delta = min_delta.min(d);
+        }
+        assert!(
+            (14.5..=17.5).contains(&max_delta),
+            "expected VInterpTo bob peak ~16 uu, got {max_delta}"
+        );
+        assert!(
+            (-17.5..=-14.5).contains(&min_delta),
+            "expected VInterpTo bob trough ~-16 uu, got {min_delta}"
+        );
+        // Non-finite bob inputs stay finite.
+        assert!(step_phaselock_bob_z(f32::NAN, end_z, 1.0, dt).is_finite());
+        assert!(step_phaselock_bob_z(z, end_z, f32::NAN, -1.0).is_finite());
+    }
+
+    #[test]
+    fn phaselock_cast_miss_and_capstone_emitters_enforce_budgets_colors_and_non_finite_guards() {
+        // Non-finite and invalid inputs are rejected across all new emitters.
+        let mut bad = VfxState::new();
+        assert!(!bad.spawn_phaselock_cast_fx([f32::NAN, 0.0, 0.0], 45.0));
+        assert!(!bad.spawn_phaselock_cast_fx([10.0, 0.0, 0.0], 0.0));
+        assert!(!bad.spawn_phaselock_miss_fizzle([f32::INFINITY, 0.0, 0.0], [1.0, 0.0, 0.0]));
+        assert!(!bad.spawn_converge_pull([0.0; 3], -20.0, &[]));
+        assert!(!bad.spawn_helios_flare([0.0; 3], f32::NAN));
+        assert!(!bad.spawn_cloud_kill([0.0; 3], 100.0, 0.0));
+        assert!(!bad.spawn_cloud_kill([0.0; 3], 0.0, 4.0));
+        assert!(!bad.spawn_ruin_burst([0.0; 3], -10.0));
+        assert!(!bad.spawn_sweet_release_orbs([0.0; 3], [50.0, 0.0, 0.0], 0));
+        assert!(!bad.spawn_sweet_release_orbs([f32::NAN, 0.0, 0.0], [50.0, 0.0, 0.0], 3));
+        assert!(!bad.update_sweet_release_target([0.0, f32::INFINITY, 0.0]));
+        assert!(bad.is_empty());
+
+        // CPU non-black & NaN color guard blocks pitch-black, negative, and non-finite quads.
+        assert!(sanitize_glow_color([0.0, 0.0, 0.0, 1.0]).is_none());
+        assert!(sanitize_glow_color([0.002, 0.002, 0.002, 1.0]).is_none());
+        assert!(sanitize_glow_color([f32::NAN, 1.0, 1.0, 1.0]).is_none());
+        assert!(sanitize_glow_color([-0.1, 1.0, 1.0, 1.0]).is_none());
+        assert!(sanitize_glow_color([1.0, 0.2, 1.5, -0.1]).is_none());
+        assert_eq!(sanitize_glow_color([1.0, 0.2, 1.5, 0.0]), Some([1.0, 0.2, 1.5, 0.0]));
+        assert_eq!(sanitize_glow_color([1.0, 0.2, 1.5, 1.8]), Some([1.0, 0.2, 1.5, 1.0]));
+
+        // Deterministic cast + miss + Converge + Helios + Cloud Kill + Ruin + Sweet Release check.
+        let mut a = VfxState::new();
+        let mut b = VfxState::new();
+        for s in [&mut a, &mut b] {
+            assert!(s.spawn_phaselock_cast_fx([140.0, 0.0, 80.0], 48.0));
+            assert!(s.spawn_phaselock_miss_fizzle([120.0, 30.0, 60.0], [1.0, 0.0, 0.0]));
+            assert!(s.spawn_converge_pull(
+                [140.0, 0.0, 80.0],
+                220.0,
+                &[[260.0, 60.0, 50.0], [80.0, -90.0, 45.0]],
+            ));
+            assert!(s.spawn_helios_flare([160.0, -25.0, 75.0], 180.0));
+            assert!(s.spawn_cloud_kill([190.0, 20.0, 40.0], 110.0, 5.0));
+            assert!(s.spawn_ruin_burst([150.0, 10.0, 85.0], 170.0));
+            // Requesting 9 orbs clamps cleanly to MAX_SWEET_RELEASE_ORBS (5).
+            assert!(s.spawn_sweet_release_orbs([150.0, 10.0, 85.0], [10.0, 0.0, 55.0], 9));
+        }
+        assert_eq!(a.healing_orb_count(), MAX_SWEET_RELEASE_ORBS);
+        assert_eq!(a.acid_cloud_count(), 1);
+        assert!(a.tendril_count() >= 30);
+
+        a.step(0.08);
+        b.step(0.08);
+        let (va, qa) = build_vfx_vertices([0.0, 0.0, 60.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], &a).unwrap();
+        let (vb, qb) = build_vfx_vertices([0.0, 0.0, 60.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], &b).unwrap();
+        assert_eq!((qa, va.as_slice()), (qb, vb.as_slice()));
+        assert!(qa > 80 && qa <= MAX_VFX_QUADS);
+        assert_eq!(va.len(), qa * 4 * VFX_VERTEX_BYTES);
+
+        // Verify all packed floats are finite, non-black, and contain all new shape IDs & elemental palettes.
+        let mut saw_tendril = false;
+        let mut saw_acid = false;
+        let mut saw_healing = false;
+        let mut saw_fire = false;
+        let mut saw_shock = false;
+        let mut saw_corrosive = false;
+        let mut saw_slag = false;
+        for q in 0..qa {
+            let base = q * 4 * VFX_VERTEX_BYTES;
+            for f_i in 0..(4 * VFX_VERTEX_BYTES / 4) {
+                assert!(read_f32_le(&va, base + f_i * 4).is_finite());
+            }
+            let rgb = [
+                read_f32_le(&va, base + 20),
+                read_f32_le(&va, base + 24),
+                read_f32_le(&va, base + 28),
+            ];
+            let shape = read_f32_le(&va, base + 36);
+            assert!(rgb[0].max(rgb[1]).max(rgb[2]) > 0.005, "emitted pitch-black quad rgb={rgb:?}");
+            if (shape - SHAPE_TENDRIL_ARC).abs() < 1e-4 {
+                saw_tendril = true;
+            } else if (shape - SHAPE_ACID_CLOUD).abs() < 1e-4 {
+                saw_acid = true;
+                assert!(rgb[1] > rgb[0] && rgb[1] > rgb[2], "Cloud Kill must be lime-green: {rgb:?}");
+            } else if (shape - SHAPE_HEALING_ORB).abs() < 1e-4 {
+                saw_healing = true;
+                assert!(rgb[0] > rgb[1] && rgb[2] > rgb[1], "Sweet Release must be magenta-pink: {rgb:?}");
+            }
+            if rgb == VfxElement::Fire.element_color_rgb() {
+                saw_fire = true;
+            } else if rgb == VfxElement::Shock.element_color_rgb() {
+                saw_shock = true;
+            } else if rgb == VfxElement::Corrosive.element_color_rgb() {
+                saw_corrosive = true;
+            } else if rgb == VfxElement::Slag.element_color_rgb() {
+                saw_slag = true;
+            }
+        }
+        assert!(saw_tendril, "expected SHAPE_TENDRIL_ARC quads");
+        assert!(saw_acid, "expected SHAPE_ACID_CLOUD quads");
+        assert!(saw_healing, "expected SHAPE_HEALING_ORB quads");
+        assert!(saw_fire && saw_shock && saw_corrosive && saw_slag, "Ruin must emit all 4 elemental palettes");
+
+        // Sweet Release orbs home smoothly toward updated target and expire cleanly.
+        let mut heal = VfxState::new();
+        assert!(heal.spawn_sweet_release_orbs([200.0, 0.0, 80.0], [0.0, 0.0, 50.0], 3));
+        assert!(heal.update_sweet_release_target([20.0, 10.0, 55.0]));
+        heal.step(0.55);
+        assert_eq!(heal.healing_orb_count(), 3);
+        let mid_x = heal.healing_orbs[0].position[0];
+        assert!(mid_x < 160.0 && mid_x > 20.0, "healing orb must home toward target: x={mid_x}");
+        heal.step(0.85);
+        assert_eq!(heal.healing_orb_count(), 0);
+        assert!(heal.is_empty());
+
+        // Cloud Kill lingers across multiple seconds then decays cleanly.
+        let mut ck = VfxState::new();
+        assert!(ck.spawn_cloud_kill([120.0, 0.0, 40.0], 95.0, 2.5));
+        ck.step(1.2);
+        assert_eq!(ck.acid_cloud_count(), 1);
+        ck.step(1.5);
+        assert_eq!(ck.acid_cloud_count(), 0);
+        assert!(ck.is_empty());
+    }
+
+    #[test]
+    fn phaselock_and_capstone_shaders_smoke_render_without_wgpu_errors() {
+        let Some((device, queue, errors)) = headless() else {
+            return;
+        };
+        let mut hdr_renderer = VfxRenderer::new(&device, SCENE_HDR_FORMAT).unwrap();
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let mut srgb_renderer = VfxRenderer::new(&device, format).unwrap();
+
+        let camera = FlyCamera::at([0.0, 0.0, 60.0], Rotator::default());
+        let vp = camera.view_projection(64, 64).unwrap();
+        let cam_pos = [0.0, 0.0, 60.0];
+        let cam_right = [0.0, 1.0, 0.0];
+        let cam_up = [0.0, 0.0, 1.0];
+
+        let mut state = VfxState::new();
+        state.set_phaselock_orb(PhaselockOrb::from_target_cylinder([110.0, 0.0, 65.0], 24.0, 34.0, 5.0));
+        state.spawn_phaselock_cast_fx([110.0, 0.0, 65.0], 34.0);
+        state.spawn_converge_pull([110.0, 0.0, 65.0], 90.0, &[[140.0, 35.0, 60.0]]);
+        state.spawn_helios_flare([110.0, 0.0, 65.0], 60.0);
+        state.spawn_cloud_kill([110.0, -10.0, 55.0], 45.0, 4.0);
+        state.spawn_ruin_burst([110.0, 0.0, 65.0], 65.0);
+        state.spawn_sweet_release_orbs([110.0, 0.0, 65.0], [35.0, 12.0, 60.0], 3);
+        state.step(0.16);
+
+        let hdr_staged = hdr_renderer
+            .update(&queue, &vp, cam_pos, cam_right, cam_up, &state)
+            .unwrap();
+        let srgb_staged = srgb_renderer
+            .update(&queue, &vp, cam_pos, cam_right, cam_up, &state)
+            .unwrap();
+        assert_eq!(hdr_staged, srgb_staged);
+        assert!(srgb_renderer.has_active_phaselock());
+        assert!(srgb_renderer.active_quad_count() > 30);
+
+        let depth_view = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("phaselock capstone smoke depth"),
+                size: wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: DEPTH_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+
+        let rgba = capture_with(&device, &queue, format, (64, 64), &mut |encoder, view| {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("phaselock capstone smoke pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            srgb_renderer.draw(&mut pass);
+            Ok(())
+        })
+        .unwrap();
+
+        let lit_pixels = rgba
+            .chunks_exact(4)
+            .filter(|p| p[0] > 20 || p[1] > 20 || p[2] > 20)
+            .count();
+        assert!(
+            lit_pixels > 80,
+            "expected visible Phaselock + capstone VFX pixels, found {lit_pixels}"
+        );
+        assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
     }
 }

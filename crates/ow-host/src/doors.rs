@@ -52,8 +52,10 @@ const DEFAULT_STORY_HIT_RADIUS_UU: f32 = 42.0;
 /// Padding (uu) applied around door world AABBs during aim ray tests so thin door leaves are easy to target.
 const AIM_AABB_PAD: f64 = 10.0;
 
-/// Maximum single world-space dimension (uu) for a candidate door (filters out giant sky/ship/bridge movers).
-const MAX_DOOR_WORLD_EXTENT: f64 = 900.0;
+/// Maximum single world-space dimension (uu) for a candidate door (allows large Southern Shelf
+/// corrugated/Flynt gates and long doors up to `1600 uu` while filtering out giant sky/ship/bridge
+/// walls; **UNVERIFIED** host calibration).
+const MAX_DOOR_WORLD_EXTENT: f64 = 1600.0;
 
 /// Minimum largest world-space dimension (uu) for a candidate door (filters out tiny switches/bolts/handles).
 const MIN_DOOR_WORLD_EXTENT: f64 = 40.0;
@@ -805,14 +807,20 @@ pub fn is_door_candidate(placement: &Placement) -> bool {
 
     let mesh_short = mesh_lower.rsplit('.').next().unwrap_or(&mesh_lower);
 
+    // Strictly exclude UI/menu backdrop meshes (e.g. `FX_Shared_Mesh.Meshes.FlashMenuBackground`)
+    // from interactive door discovery regardless of actor/path naming (lane W2-AI-DOORS; UNVERIFIED).
+    if mesh_lower.contains("flashmenubackground") {
+        return false;
+    }
+
     // Explicit door-specific override checked BEFORE generic "ship"/"dropship" exclusions so barge
     // front/back doors (`DropshipDoorFront` / `DropshipDoor`) remain interactive (UNVERIFIED heuristic).
     if mesh_short.contains("dropshipdoorfront") || mesh_short.contains("dropshipdoor") {
         return !mesh_short.contains("frame");
     }
 
-    // Exclusions: giant sky/ship/windmill/fan/sign/light/crane/elevator/prop movers.
-    const EXCLUDE: [&str; 17] = [
+    // Exclusions: giant sky/ship/windmill/fan/sign/light/crane/elevator/prop/menu-backdrop movers.
+    const EXCLUDE: &[&str] = &[
         "windmill",
         "fan",
         "blade",
@@ -830,6 +838,7 @@ pub fn is_door_candidate(placement: &Placement) -> bool {
         "radar",
         "antenna",
         "frame",
+        "flashmenubackground",
     ];
     if EXCLUDE
         .iter()
@@ -838,7 +847,7 @@ pub fn is_door_candidate(placement: &Placement) -> bool {
         return false;
     }
 
-    const INCLUDE: [&str; 7] = [
+    const INCLUDE: &[&str] = &[
         "door",
         "gate",
         "hatch",
@@ -846,6 +855,8 @@ pub fn is_door_candidate(placement: &Placement) -> bool {
         "vault",
         "garage",
         "rollup",
+        "cellbars",
+        "cell_bars",
     ];
     INCLUDE
         .iter()
@@ -1256,8 +1267,9 @@ pub fn infer_door_motion(
     let dy = (local_max[1] - local_min[1]).abs();
     let dz = (local_max[2] - local_min[2]).abs();
 
-    // Downward-retracting doors (e.g., `BugBuildingsDoor` sliding down into the floor; UNVERIFIED calibration).
-    if lower.contains("bugbuildingsdoor") {
+    // Downward-retracting doors (e.g., `BugBuildingsDoor` and `BugBuildingsLongDoor` sliding down
+    // into the floor; UNVERIFIED calibration).
+    if lower.contains("bugbuildingsdoor") || lower.contains("bugbuildingslongdoor") {
         let (up_axis, sign, span) = local_up_axis(rest_affine, [dx, dy, dz]);
         let mut delta_local = [0.0f32; 3];
         delta_local[up_axis] = -sign * span * 0.96;
@@ -1748,6 +1760,18 @@ impl StoryInteractable {
         let prompt = prompt.into();
         self.prompt_override = if prompt.trim().is_empty() { None } else { Some(prompt) };
         self
+    }
+
+    /// Returns the bloom-ready HDR emissive RGB tint for a [`StoryInteractableKind::PowerSwitch`]
+    /// breaker dome (`Some([0.18, 2.2, 0.35])` emerald green when ready/unflipped vs
+    /// `Some([2.0, 0.14, 0.10])` crimson red when flipped/activated), or `None` for other kinds
+    /// (**UNVERIFIED** host stand-in).
+    pub const fn power_switch_emissive_rgb(&self) -> Option<[f32; 3]> {
+        if !matches!(self.kind, StoryInteractableKind::PowerSwitch) {
+            return None;
+        }
+        let activated = matches!(self.state, StoryInteractableState::Activated);
+        Some(button_emissive_rgb(activated))
     }
 
     pub fn with_target_door_tag(mut self, tag: impl Into<String>) -> Self {
@@ -2469,6 +2493,53 @@ fn ray_sphere_distance(
     (t >= 0.0 && t <= max_dist).then_some(t)
 }
 
+/// Bloom-ready HDR linear emissive RGB tint for a ready/unflipped power breaker button dome
+/// (emerald green; **UNVERIFIED** host stand-in).
+pub const GENERIC_BUTTON_READY_EMISSIVE_RGB: [f32; 3] = [0.18, 2.2, 0.35];
+
+/// Bloom-ready HDR linear emissive RGB tint for a flipped/locked power breaker button dome
+/// (crimson red; **UNVERIFIED** host stand-in).
+pub const GENERIC_BUTTON_FLIPPED_EMISSIVE_RGB: [f32; 3] = [2.0, 0.14, 0.10];
+
+/// Returns the bloom-ready HDR linear emissive RGB tint for a power breaker / `GenericButton` dome:
+/// emerald green (`[0.18, 2.2, 0.35]`) when ready/unflipped (`activated == false`) vs crimson red
+/// (`[2.0, 0.14, 0.10]`) when flipped/locked (`activated == true`; **UNVERIFIED** host stand-in).
+pub const fn button_emissive_rgb(activated: bool) -> [f32; 3] {
+    if activated {
+        GENERIC_BUTTON_FLIPPED_EMISSIVE_RGB
+    } else {
+        GENERIC_BUTTON_READY_EMISSIVE_RGB
+    }
+}
+
+/// Live ready/flipped visual state for a [`GenericButtonSlot`] power breaker switch, identifying
+/// which dome bulb (`ButtonGreen` vs `ButtonRed`) is active/hidden along with its bloom-ready HDR
+/// linear emissive RGB tint (**UNVERIFIED** host stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GenericButtonVisualState {
+    /// Bulb placement key currently visible (`green_key` when ready, `red_key` when flipped).
+    pub active_key: ExportKey,
+    /// Opposite bulb placement key currently hidden (`red_key` when ready, `green_key` when flipped).
+    pub hidden_key: ExportKey,
+    /// `false` when ready/unflipped (emerald green), `true` when flipped/locked (crimson red).
+    pub activated: bool,
+    /// Bloom-ready HDR linear emissive RGB tint (`button_emissive_rgb(activated)`).
+    pub emissive_rgb: [f32; 3],
+}
+
+impl GenericButtonVisualState {
+    /// True when the breaker button is ready/unflipped (emerald green).
+    pub const fn is_ready(self) -> bool {
+        !self.activated
+    }
+
+    /// True when the breaker button has been flipped/locked (crimson red).
+    pub const fn is_flipped(self) -> bool {
+        self.activated
+    }
+}
+
 /// Paired red and green bulb placements of a synthesized `GenericButton` switch, capturing their
 /// keys and rest transforms so callers can swap red <-> green glowing bulbs via [`DoorTransformUpdate`]
 /// (**UNVERIFIED** host helper).
@@ -2479,6 +2550,55 @@ pub struct GenericButtonSlot {
     pub green_key: ExportKey,
     pub red_rest_affine: Affine,
     pub green_rest_affine: Affine,
+}
+
+impl GenericButtonSlot {
+    /// Resolves the live [`GenericButtonVisualState`] for this breaker button slot (`false` =
+    /// ready/unflipped emerald green, `true` = flipped/locked crimson red; **UNVERIFIED**).
+    pub const fn visual_state(&self, activated: bool) -> GenericButtonVisualState {
+        let (active_key, hidden_key) = if activated {
+            (self.red_key, self.green_key)
+        } else {
+            (self.green_key, self.red_key)
+        };
+        GenericButtonVisualState {
+            active_key,
+            hidden_key,
+            activated,
+            emissive_rgb: button_emissive_rgb(activated),
+        }
+    }
+
+    /// Emits `[red_update, green_update]` showing the green bulb at rest when ready
+    /// (`activated == false`) and swapping to the red bulb when flipped (`activated == true`;
+    /// **UNVERIFIED** host stand-in).
+    pub fn bulb_transform_updates(&self, activated: bool) -> [DoorTransformUpdate; 2] {
+        const HIDDEN_MATRIX: [[f32; 4]; 4] = [
+            [0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let (red_matrix, green_matrix) = if activated {
+            (self.red_rest_affine.to_engine().cols, HIDDEN_MATRIX)
+        } else {
+            (HIDDEN_MATRIX, self.green_rest_affine.to_engine().cols)
+        };
+        [
+            DoorTransformUpdate {
+                key: self.red_key,
+                world_matrix: red_matrix,
+                collision_source: None,
+                collision_enabled: false,
+            },
+            DoorTransformUpdate {
+                key: self.green_key,
+                world_matrix: green_matrix,
+                collision_source: None,
+                collision_enabled: false,
+            },
+        ]
+    }
 }
 
 /// Extracts paired `ButtonRed` / `ButtonGreen` bulb slots from synthesized `GenericButton`
@@ -2591,6 +2711,201 @@ pub fn extract_generic_button_slots(scene: &Scene) -> Vec<GenericButtonSlot> {
     slots
 }
 
+/// Kind of Southern Shelf interactive lever or wall switch extracted by
+/// [`extract_southern_shelf_lever_slots`] (**UNVERIFIED** host helper).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SouthernShelfLeverKind {
+    /// `GD_GenericSwitches.InteractiveObjects.GenericSwitch` (`SwitchHandle` + optional `SwitchBase`).
+    GenericSwitch,
+    /// `GD_GenericSwitches.InteractiveObjects.GenericFloorLever` (`LeverHandle` + optional `LeverBox`,
+    /// used by Liar's Berg and `BrewstersElevator`).
+    GenericFloorLever,
+}
+
+/// Dynamic handle (and optional paired base housing) placement of a `GenericSwitch` or
+/// `GenericFloorLever` extracted from a loaded [`Scene`], capturing rest transforms and throw angle
+/// so Southern Shelf levers integrate cleanly alongside [`GenericButtonSlot`] via
+/// [`DoorTransformUpdate`] (lane W2-AI-DOORS; **UNVERIFIED** host helper).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SouthernShelfLeverSlot {
+    pub kind: SouthernShelfLeverKind,
+    pub handle_key: ExportKey,
+    pub base_key: Option<ExportKey>,
+    pub handle_rest_affine: Affine,
+    pub base_rest_affine: Option<Affine>,
+    /// Local-X throw angle in radians applied when flipped from rest to activated (**UNVERIFIED**).
+    pub throw_angle_rad: f32,
+}
+
+impl SouthernShelfLeverSlot {
+    /// Evaluates the lever handle's column-major 4x4 engine world matrix at normalized eased throw
+    /// progress `eased` in `0.0..=1.0` (`0.0` = rest, `1.0` = activated; **UNVERIFIED**).
+    pub fn handle_world_matrix_at(&self, eased: f32) -> [[f32; 4]; 4] {
+        let t = f64::from(if eased.is_finite() {
+            eased.clamp(0.0, 1.0)
+        } else {
+            0.0
+        });
+        let angle = f64::from(if self.throw_angle_rad.is_finite() {
+            self.throw_angle_rad
+        } else {
+            0.0
+        }) * t;
+        let local_rot = rotation_around_pivot([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], angle);
+        local_rot.then(&self.handle_rest_affine).to_engine().cols
+    }
+
+    /// Emits a [`DoorTransformUpdate`] moving the lever handle to `activated` (`false` = rest,
+    /// `true` = thrown) over the shared dynamic-transform channel used by [`GenericButtonSlot`]
+    /// (**UNVERIFIED**).
+    pub fn handle_transform_update(&self, activated: bool) -> DoorTransformUpdate {
+        DoorTransformUpdate {
+            key: self.handle_key,
+            world_matrix: self.handle_world_matrix_at(if activated { 1.0 } else { 0.0 }),
+            collision_source: None,
+            collision_enabled: true,
+        }
+    }
+}
+
+/// Extracts `GenericSwitch` (`SwitchHandle` + optional `SwitchBase`) and `GenericFloorLever`
+/// (`LeverHandle` + optional `LeverBox`, used by `BrewstersElevator` and Liar's Berg) lever slots
+/// from `scene`, matching each handle to its base housing by `(level, owner_path)` first and
+/// falling back to world origin proximity within `64.0 uu` (lane W2-AI-DOORS; **UNVERIFIED** host helper).
+pub fn extract_southern_shelf_lever_slots(scene: &Scene) -> Vec<SouthernShelfLeverSlot> {
+    const LEVER_BASE_MATCH_RADIUS_UU: f64 = 64.0; // UNVERIFIED host calibration
+    const GENERIC_SWITCH_THROW_RAD: f32 = std::f32::consts::FRAC_PI_2; // UNVERIFIED host calibration
+    const GENERIC_FLOOR_LEVER_THROW_RAD: f32 = -std::f32::consts::FRAC_PI_3; // UNVERIFIED host calibration
+
+    struct LeverPart {
+        kind: SouthernShelfLeverKind,
+        key: ExportKey,
+        owner: Option<(u32, String)>,
+        affine: Affine,
+    }
+
+    let mut handles: Vec<LeverPart> = Vec::new();
+    let mut bases: Vec<LeverPart> = Vec::new();
+    let mut base_by_owner: DetMap<(u32, String, SouthernShelfLeverKind), usize> = DetMap::new();
+
+    for (&key, placement) in scene.placements.iter() {
+        if placement.is_hidden() {
+            continue;
+        }
+        let leaf = placement
+            .mesh
+            .rsplit('.')
+            .next()
+            .unwrap_or(&placement.mesh);
+        let (is_handle, kind) = if leaf.eq_ignore_ascii_case("SwitchHandle") {
+            (true, SouthernShelfLeverKind::GenericSwitch)
+        } else if leaf.eq_ignore_ascii_case("LeverHandle") {
+            (true, SouthernShelfLeverKind::GenericFloorLever)
+        } else if leaf.eq_ignore_ascii_case("SwitchBase") {
+            (false, SouthernShelfLeverKind::GenericSwitch)
+        } else if leaf.eq_ignore_ascii_case("LeverBox") {
+            (false, SouthernShelfLeverKind::GenericFloorLever)
+        } else {
+            continue;
+        };
+        let Some(affine) = world_affine(&placement.pose) else {
+            continue;
+        };
+        if !affine.is_finite() {
+            continue;
+        }
+        let owner = placement
+            .path
+            .rsplit_once('.')
+            .map(|(prefix, _)| (key.level, prefix.to_ascii_lowercase()));
+        if is_handle {
+            handles.push(LeverPart {
+                kind,
+                key,
+                owner,
+                affine,
+            });
+        } else {
+            let idx = bases.len();
+            if let Some(ref own) = owner {
+                base_by_owner
+                    .entry((own.0, own.1.clone(), kind))
+                    .or_insert(idx);
+            }
+            bases.push(LeverPart {
+                kind,
+                key,
+                owner,
+                affine,
+            });
+        }
+    }
+
+    if handles.is_empty() {
+        return Vec::new();
+    }
+
+    let mut base_used = vec![false; bases.len()];
+    let mut handle_paired: Vec<Option<usize>> = vec![None; handles.len()];
+
+    // Pass 1: exact owner-instance pairing (same level + actor path + lever kind).
+    for (h_idx, handle) in handles.iter().enumerate() {
+        if let Some(ref own) = handle.owner
+            && let Some(&b_idx) = base_by_owner.get(&(own.0, own.1.clone(), handle.kind))
+            && !base_used[b_idx]
+        {
+            base_used[b_idx] = true;
+            handle_paired[h_idx] = Some(b_idx);
+        }
+    }
+
+    // Pass 2: proximity fallback within `LEVER_BASE_MATCH_RADIUS_UU` for matching lever kind.
+    let max_d2 = LEVER_BASE_MATCH_RADIUS_UU * LEVER_BASE_MATCH_RADIUS_UU;
+    for (h_idx, handle) in handles.iter().enumerate() {
+        if handle_paired[h_idx].is_some() {
+            continue;
+        }
+        let mut best: Option<(f64, usize)> = None;
+        for (b_idx, base) in bases.iter().enumerate() {
+            if base_used[b_idx] || base.kind != handle.kind {
+                continue;
+            }
+            let dx = handle.affine.translation[0] - base.affine.translation[0];
+            let dy = handle.affine.translation[1] - base.affine.translation[1];
+            let dz = handle.affine.translation[2] - base.affine.translation[2];
+            let d2 = dx * dx + dy * dy + dz * dz;
+            if d2.is_finite() && d2 <= max_d2 && best.is_none_or(|(bd2, _)| d2 < bd2) {
+                best = Some((d2, b_idx));
+            }
+        }
+        if let Some((_, b_idx)) = best {
+            base_used[b_idx] = true;
+            handle_paired[h_idx] = Some(b_idx);
+        }
+    }
+
+    let mut slots = Vec::with_capacity(handles.len());
+    for (h_idx, b_opt) in handle_paired.into_iter().enumerate() {
+        let handle = &handles[h_idx];
+        let base = b_opt.map(|b_idx| &bases[b_idx]);
+        let throw_angle_rad = match handle.kind {
+            SouthernShelfLeverKind::GenericSwitch => GENERIC_SWITCH_THROW_RAD,
+            SouthernShelfLeverKind::GenericFloorLever => GENERIC_FLOOR_LEVER_THROW_RAD,
+        };
+        slots.push(SouthernShelfLeverSlot {
+            kind: handle.kind,
+            handle_key: handle.key,
+            base_key: base.map(|b| b.key),
+            handle_rest_affine: handle.affine,
+            base_rest_affine: base.map(|b| b.affine),
+            throw_angle_rad,
+        });
+    }
+    slots
+}
+
 // `DoorTransformUpdate`, `DoorAudioCue`, and story interactable types cross the `Send` snapshot boundary (decision D18).
 const _: fn() = || {
     fn is_send<T: Send>() {}
@@ -2602,6 +2917,9 @@ const _: fn() = || {
     is_send::<DoorTransformUpdate>();
     is_send::<DoorAttachment>();
     is_send::<GenericButtonSlot>();
+    is_send::<GenericButtonVisualState>();
+    is_send::<SouthernShelfLeverKind>();
+    is_send::<SouthernShelfLeverSlot>();
     is_send::<Door>();
     is_send::<DoorsState>();
     is_send::<StoryInteractableKind>();
@@ -3565,5 +3883,386 @@ mod p3_door_parity_tests {
         assert_eq!(slots[1].green_key, g2);
         assert_eq!(slots[1].red_rest_affine.translation, [500.0, 100.0, 80.0]);
         assert_eq!(slots[1].green_rest_affine.translation, [502.0, 100.0, 80.0]);
+    }
+
+    #[test]
+    fn southern_shelf_and_sanctuary_doors_build_while_flash_menu_background_and_giant_walls_exclude() {
+        let mut scene = Scene::empty("SynthShelfSancDoors_P", SceneAssets::new("."));
+
+        // Synthetic local bounds matching the real door/gate classes (zero real map coordinates).
+        let door_cases: &[(&str, &str, [f32; 3], [f32; 3], [f32; 3], &str)] = &[
+            (
+                "InterpActor_CorrugatedHoles",
+                "prop_gates.Meshes.CorrugatedGateHoles",
+                [-720.0, -30.0, -235.0],
+                [710.0, 50.0, 310.0],
+                [1000.0, 0.0, 0.0],
+                "Gate",
+            ),
+            (
+                "InterpActor_CorrugatedMed",
+                "prop_gates.Meshes.CorrugatedGateMed",
+                [-455.0, -30.0, -235.0],
+                [455.0, 35.0, 310.0],
+                [2500.0, 0.0, 0.0],
+                "Gate",
+            ),
+            (
+                "InterpActor_FlyntGateDestroyed",
+                "prop_gates.Meshes.FlyntMainGateDestroyed",
+                [-20.0, -295.0, 0.0],
+                [765.0, 205.0, 760.0],
+                [4000.0, 0.0, 0.0],
+                "Gate",
+            ),
+            (
+                "InterpActor_BugLongDoor",
+                "prop_doors.BugBuildingsLongDoor",
+                [-510.0, -125.0, 0.0],
+                [510.0, -5.0, 325.0],
+                [5500.0, 0.0, 0.0],
+                "Door",
+            ),
+            (
+                "InterpActor_13",
+                "prop_doors.Meshes.BanditDoorVar2Door",
+                [-2.0, -20.0, 0.0],
+                [145.0, 8.0, 225.0],
+                [7000.0, 0.0, 0.0],
+                "Door",
+            ),
+            (
+                "InterpActor_42",
+                "Env_Interlude.Mesh.GarageDoor",
+                [-320.0, 60.0, -50.0],
+                [320.0, 72.0, 446.0],
+                [8500.0, 0.0, 0.0],
+                "Garage Door",
+            ),
+            (
+                "InterpActor_5",
+                "prop_doors.Meshes.GenericDoor",
+                [-3.0, -20.0, 0.0],
+                [150.0, 20.0, 223.0],
+                [10000.0, 0.0, 0.0],
+                "Door",
+            ),
+            (
+                "InterpActor_6",
+                "Prop_Jail.Meshes.CellBarsSliding",
+                [-150.0, -12.0, 0.0],
+                [6.0, 0.0, 300.0],
+                [11500.0, 0.0, 0.0],
+                "Cell Gate",
+            ),
+        ];
+
+        for (i, (actor, mesh, lmin, lmax, loc, _expected_name)) in door_cases.iter().enumerate() {
+            scene.meshes.insert((*mesh).into(), synthetic_box_mesh(*lmin, *lmax));
+            let placement = Placement {
+                path: format!("TheWorld.PersistentLevel.{actor}.StaticMeshComponent_0"),
+                owner_class: "Engine.InterpActor".into(),
+                mesh: (*mesh).into(),
+                pose: attached_pose(*loc),
+                hidden: HiddenFlags::default(),
+                materials: Vec::new(),
+            };
+            assert!(
+                is_door_candidate(&placement),
+                "{mesh} ({actor}) must pass is_door_candidate"
+            );
+            scene.placements.insert(
+                ExportKey {
+                    level: 0,
+                    export: (i as i32) + 1,
+                },
+                placement,
+            );
+        }
+
+        // Strictly excluded: `FX_Shared_Mesh.Meshes.FlashMenuBackground` (even with "Door" in path!).
+        scene.meshes.insert(
+            "FX_Shared_Mesh.Meshes.FlashMenuBackground".into(),
+            synthetic_box_mesh([-95.0, -1.0, -60.0], [95.0, 1.0, 60.0]),
+        );
+        let flash_menu_placement = Placement {
+            path: "TheWorld.PersistentLevel.InterpActor_DoorMenuBackdrop.StaticMeshComponent_0"
+                .into(),
+            owner_class: "Engine.InterpActor".into(),
+            mesh: "FX_Shared_Mesh.Meshes.FlashMenuBackground".into(),
+            pose: attached_pose([13000.0, 0.0, 0.0]),
+            hidden: HiddenFlags::default(),
+            materials: Vec::new(),
+        };
+        assert!(
+            !is_door_candidate(&flash_menu_placement),
+            "FX_Shared_Mesh.Meshes.FlashMenuBackground must be strictly excluded"
+        );
+        scene
+            .placements
+            .insert(ExportKey { level: 0, export: 90 }, flash_menu_placement);
+
+        // Strictly excluded: giant > 1600 uu wall/gate mover stays out of door discovery.
+        scene.meshes.insert(
+            "Prop_Walls.Meshes.GiantFortressGateWall".into(),
+            synthetic_box_mesh([-1100.0, -40.0, 0.0], [1100.0, 40.0, 900.0]),
+        );
+        scene.placements.insert(
+            ExportKey { level: 0, export: 91 },
+            Placement {
+                path: "TheWorld.PersistentLevel.InterpActor_GiantWall.StaticMeshComponent_0".into(),
+                owner_class: "Engine.InterpActor".into(),
+                mesh: "Prop_Walls.Meshes.GiantFortressGateWall".into(),
+                pose: attached_pose([15000.0, 0.0, 0.0]),
+                hidden: HiddenFlags::default(),
+                materials: Vec::new(),
+            },
+        );
+
+        let collision = LevelCollision::from_world(CollisionWorld::new(Vec::new()), DetMap::new());
+        let state = DoorsState::from_scene(&scene, &collision);
+        assert_eq!(
+            state.len(),
+            door_cases.len(),
+            "all 8 Southern Shelf & Sanctuary doors/gates must build while FlashMenuBackground & giant wall exclude"
+        );
+        assert!(
+            state
+                .doors()
+                .iter()
+                .all(|d| !d.mesh.to_ascii_lowercase().contains("flashmenubackground"))
+        );
+
+        for (i, (_actor, mesh, _lmin, _lmax, _loc, expected_name)) in door_cases.iter().enumerate() {
+            let key = ExportKey {
+                level: 0,
+                export: (i as i32) + 1,
+            };
+            let door = state
+                .doors()
+                .iter()
+                .find(|d| d.key == key)
+                .unwrap_or_else(|| panic!("expected built door for {mesh}"));
+            assert_eq!(door.display_name, *expected_name);
+            assert!(
+                door.world_matrix_at(1.0)
+                    .iter()
+                    .flatten()
+                    .all(|v| v.is_finite()),
+                "{mesh} open matrix must stay finite"
+            );
+            assert_ne!(
+                door.world_matrix_at(1.0),
+                door.world_matrix_at(0.0),
+                "{mesh} must visibly animate when opened"
+            );
+        }
+
+        // Verify BugBuildingsLongDoor retracts downward and CellBarsSliding slides laterally.
+        let bug_long = state
+            .doors()
+            .iter()
+            .find(|d| d.mesh.contains("BugBuildingsLongDoor"))
+            .unwrap();
+        assert!(
+            matches!(bug_long.motion, DoorMotion::Slide { delta_local } if delta_local[2] < -100.0)
+        );
+        let cell_bars = state
+            .doors()
+            .iter()
+            .find(|d| d.mesh.contains("CellBarsSliding"))
+            .unwrap();
+        assert!(
+            matches!(cell_bars.motion, DoorMotion::Slide { delta_local } if delta_local[0].abs() > 100.0 && delta_local[2].abs() < 1e-4)
+        );
+    }
+
+    #[test]
+    fn extract_southern_shelf_lever_slots_pairs_generic_switch_and_floor_lever_handles() {
+        let mut scene = Scene::empty("SynthLevers_P", SceneAssets::new("."));
+        let sw_handle = ExportKey { level: 0, export: -10 };
+        let sw_base = ExportKey { level: 0, export: -11 };
+        let fl_handle = ExportKey { level: 0, export: -12 };
+        let fl_base = ExportKey { level: 0, export: -13 };
+        let solo_handle = ExportKey { level: 0, export: -14 };
+        let hidden_handle = ExportKey { level: 0, export: -15 };
+
+        // 1. GenericSwitch paired by shared WIO owner path.
+        scene.placements.insert(
+            sw_handle,
+            Placement {
+                path: "TheWorld.PersistentLevel.WillowInteractiveObject_7.Comp_Handle".into(),
+                owner_class: "WillowGame.WillowInteractiveObject".into(),
+                mesh: "Prop_Switches.Meshes.SwitchHandle".into(),
+                pose: attached_pose([200.0, 100.0, 80.0]),
+                hidden: HiddenFlags::default(),
+                materials: Vec::new(),
+            },
+        );
+        scene.placements.insert(
+            sw_base,
+            Placement {
+                path: "TheWorld.PersistentLevel.WillowInteractiveObject_7.Comp_Base".into(),
+                owner_class: "WillowGame.WillowInteractiveObject".into(),
+                mesh: "Prop_Switches.Meshes.SwitchBase".into(),
+                pose: attached_pose([200.0, 102.0, 85.0]),
+                hidden: HiddenFlags::default(),
+                materials: Vec::new(),
+            },
+        );
+
+        // 2. GenericFloorLever (`BrewstersElevator` / Liar's Berg) paired by proximity fallback (~41 uu).
+        scene.placements.insert(
+            fl_handle,
+            Placement {
+                path: "TheWorld.PersistentLevel.BrewstersLeverHandle.Comp_0".into(),
+                owner_class: "WillowGame.WillowInteractiveObject".into(),
+                mesh: "Prop_Levers.Meshes.LeverHandle".into(),
+                pose: attached_pose([602.0, 230.0, 127.0]),
+                hidden: HiddenFlags::default(),
+                materials: Vec::new(),
+            },
+        );
+        scene.placements.insert(
+            fl_base,
+            Placement {
+                path: "TheWorld.PersistentLevel.BrewstersLeverBox.Comp_0".into(),
+                owner_class: "WillowGame.WillowInteractiveObject".into(),
+                mesh: "Prop_Levers.Meshes.LeverBox".into(),
+                pose: attached_pose([600.0, 200.0, 100.0]),
+                hidden: HiddenFlags::default(),
+                materials: Vec::new(),
+            },
+        );
+
+        // 3. Standalone SwitchHandle InterpActor (no SwitchBase) still extracts cleanly.
+        scene.placements.insert(
+            solo_handle,
+            Placement {
+                path: "TheWorld.PersistentLevel.InterpActor_41.StaticMeshComponent_0".into(),
+                owner_class: "Engine.InterpActor".into(),
+                mesh: "Prop_Switches.Meshes.SwitchHandle".into(),
+                pose: attached_pose([950.0, 0.0, 60.0]),
+                hidden: HiddenFlags::default(),
+                materials: Vec::new(),
+            },
+        );
+
+        // 4. Hidden LeverHandle must be skipped.
+        scene.placements.insert(
+            hidden_handle,
+            Placement {
+                path: "TheWorld.PersistentLevel.HiddenLever.Comp_0".into(),
+                owner_class: "WillowGame.WillowInteractiveObject".into(),
+                mesh: "Prop_Levers.Meshes.LeverHandle".into(),
+                pose: attached_pose([1200.0, 0.0, 60.0]),
+                hidden: HiddenFlags {
+                    hidden_game: true,
+                    owner_hidden: false,
+                },
+                materials: Vec::new(),
+            },
+        );
+
+        let slots = extract_southern_shelf_lever_slots(&scene);
+        assert_eq!(slots.len(), 3);
+
+        let sw = slots.iter().find(|s| s.handle_key == sw_handle).unwrap();
+        assert_eq!(sw.kind, SouthernShelfLeverKind::GenericSwitch);
+        assert_eq!(sw.base_key, Some(sw_base));
+
+        let fl = slots.iter().find(|s| s.handle_key == fl_handle).unwrap();
+        assert_eq!(fl.kind, SouthernShelfLeverKind::GenericFloorLever);
+        assert_eq!(fl.base_key, Some(fl_base));
+
+        let solo = slots.iter().find(|s| s.handle_key == solo_handle).unwrap();
+        assert_eq!(solo.kind, SouthernShelfLeverKind::GenericSwitch);
+        assert_eq!(solo.base_key, None);
+
+        // Emitted DoorTransformUpdate animates handle rotation cleanly and stays finite.
+        let rest_u = fl.handle_transform_update(false);
+        let thrown_u = fl.handle_transform_update(true);
+        assert_eq!(rest_u.key, fl_handle);
+        assert_eq!(thrown_u.key, fl_handle);
+        assert_ne!(rest_u.world_matrix, thrown_u.world_matrix);
+        assert!(thrown_u.world_matrix.iter().flatten().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn power_breaker_button_emissive_and_visual_state_toggle_ready_green_vs_flipped_red() {
+        // Standalone helper returns bloom-ready emerald green (ready) vs crimson red (flipped).
+        let ready_rgb = button_emissive_rgb(false);
+        let flipped_rgb = button_emissive_rgb(true);
+        assert_eq!(ready_rgb, [0.18, 2.2, 0.35]);
+        assert_eq!(flipped_rgb, [2.0, 0.14, 0.10]);
+        assert!(ready_rgb[1] > 1.0 && ready_rgb[1] > ready_rgb[0] && ready_rgb[1] > ready_rgb[2]);
+        assert!(
+            flipped_rgb[0] > 1.0
+                && flipped_rgb[0] > flipped_rgb[1]
+                && flipped_rgb[0] > flipped_rgb[2]
+        );
+
+        let slot = GenericButtonSlot {
+            red_key: ExportKey { level: 0, export: -101 },
+            green_key: ExportKey { level: 0, export: -102 },
+            red_rest_affine: Affine {
+                rows: Affine::IDENTITY.rows,
+                translation: [100.0, 200.0, 50.0],
+            },
+            green_rest_affine: Affine {
+                rows: Affine::IDENTITY.rows,
+                translation: [100.0, 200.0, 50.0],
+            },
+        };
+
+        let ready_vis = slot.visual_state(false);
+        assert!(ready_vis.is_ready());
+        assert!(!ready_vis.is_flipped());
+        assert_eq!(ready_vis.active_key, slot.green_key);
+        assert_eq!(ready_vis.hidden_key, slot.red_key);
+        assert_eq!(ready_vis.emissive_rgb, GENERIC_BUTTON_READY_EMISSIVE_RGB);
+
+        let flipped_vis = slot.visual_state(true);
+        assert!(flipped_vis.is_flipped());
+        assert!(!flipped_vis.is_ready());
+        assert_eq!(flipped_vis.active_key, slot.red_key);
+        assert_eq!(flipped_vis.hidden_key, slot.green_key);
+        assert_eq!(flipped_vis.emissive_rgb, GENERIC_BUTTON_FLIPPED_EMISSIVE_RGB);
+
+        // Bulb transform updates swap green-visible -> red-visible with finite matrices.
+        let ready_upds = slot.bulb_transform_updates(false);
+        assert_eq!(ready_upds[0].key, slot.red_key);
+        assert_eq!(ready_upds[1].key, slot.green_key);
+        assert_eq!(ready_upds[0].world_matrix[0][0], 0.0);
+        assert_ne!(ready_upds[1].world_matrix[0][0], 0.0);
+
+        let flipped_upds = slot.bulb_transform_updates(true);
+        assert_ne!(flipped_upds[0].world_matrix[0][0], 0.0);
+        assert_eq!(flipped_upds[1].world_matrix[0][0], 0.0);
+        assert!(
+            flipped_upds
+                .iter()
+                .all(|u| u.world_matrix.iter().flatten().all(|v| v.is_finite()))
+        );
+
+        // StoryInteractable::power_switch_emissive_rgb tracks Ready -> Activated and returns None
+        // for non-switch interactables.
+        let mut breaker = StoryInteractable::power_switch(
+            "synth_breaker",
+            "Breaker",
+            [100.0, 200.0, 50.0],
+            Some("synth_gate".to_string()),
+        );
+        assert_eq!(breaker.power_switch_emissive_rgb(), Some([0.18, 2.2, 0.35]));
+        breaker.state = StoryInteractableState::Activated;
+        assert_eq!(breaker.power_switch_emissive_rgb(), Some([2.0, 0.14, 0.10]));
+
+        let pickup = StoryInteractable::story_pickup(
+            "synth_pickup",
+            "Core",
+            [120.0, 200.0, 50.0],
+            None,
+        );
+        assert_eq!(pickup.power_switch_emissive_rgb(), None);
     }
 }

@@ -97,7 +97,7 @@ use crate::lighting::{
 };
 use crate::material::{
     Blend, BspMaterialPaths, DEFAULT_DIELECTRIC_SPECULAR_COLOR, DEFAULT_SPECULAR_POWER,
-    MAX_SPECULAR_POWER, MIN_SPECULAR_POWER, SKY_HORIZON_ROW, SKY_TIME_AXIS,
+    SKY_HORIZON_ROW, SKY_TIME_AXIS,
 };
 pub use crate::postprocess::{DEFAULT_WORLD_INK_STRENGTH, SCENE_HDR_FORMAT};
 use crate::postprocess::PostProcessPass;
@@ -253,7 +253,10 @@ struct Material {
     params: vec4<f32>,
     // x strip column, y sky brightness, z cloud brightness, w calibrated cloud cap opacity (sky) or fog bypass >= 0.5 (non-sky)
     sky: vec4<f32>,
-    // x sky, y sky horizon row (sky) or shader flag bit (>= 0.5 enables compiled Mat_FrozenLake, non-sky),
+    // x sky, y sky horizon row (sky) or material shader bitmask (non-sky:
+    //   bit 0 = Mat_FrozenLake, bit 1 = Mat_WorldMap 3-channel mask,
+    //   bit 2 = Mat_MountainDistant rock/snow blend, bit 3 = Master_World OverrideVertexColors,
+    //   bit 4 = allowlisted DMat_GrafittoBurrito dark-ink decal),
     // z normal map strength (0 disables), w reserved (0.0)
     flags: vec4<f32>,
     // xyz = linear emissive colour / multiplier, w = has_specular_map (0.0 or 1.0)
@@ -651,7 +654,8 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let sky_col = select(material.sky.x, globals.fog2_extra.z, globals.fog2_extra.w > 0.5);
     let strip_sky = textureSample(colour, strip_sampler, vec2<f32>(sky_col, in.uv.y));
     let strip_cloud = textureSample(colour, strip_sampler, vec2<f32>(sky_col, material.flags.y));
-    let cloud = textureSample(data, colour_sampler, in.uv).r;
+    let data_texel = textureSample(data, colour_sampler, in.uv);
+    let cloud = data_texel.r;
     let normal_texel = textureSample(normal_map, colour_sampler, in.uv).xyz;
     let emissive_texel = textureSample(emissive_map, colour_sampler, in.uv).rgb;
     let specular_texel = textureSample(specular_map, colour_sampler, in.uv).rgb;
@@ -708,15 +712,50 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         }
         return vec4<f32>(sky_rgb, 1.0);
     }
+    let mat_flags = u32(round(max(material.flags.y, 0.0)));
+    let is_frozen_lake = (mat_flags & 1u) != 0u;
+    let is_world_map = (mat_flags & 2u) != 0u;
+    let is_mountain_distant = (mat_flags & 4u) != 0u;
+    let is_master_world_vcolor = (mat_flags & 8u) != 0u;
+    let is_grafitto_decal = (mat_flags & 16u) != 0u;
+
     let base = texel * material.color;
     if (material.params.z > 0.5 && base.a < material.params.x) {
         discard;
     }
     var base_rgb = base.rgb;
+    var out_alpha = base.a;
+    if (is_grafitto_decal) {
+        // Allowlisted `Prop_Decals.DMat_GrafittoBurrito` inverse-luminance dark-ink graffiti decal
+        // (`SANCTUARY_SCENE_IMPORT_GAPS.md` round 3: white-backed Modulate atlas converted to crisp
+        // alpha-blended dark navy-charcoal ink with smooth edge cutoff; UNVERIFIED).
+        let tex_luma = dot(texel.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+        let ink_cov = clamp((1.0 - tex_luma) * 6.0, 0.0, 0.85);
+        if (ink_cov < 0.04) {
+            discard;
+        }
+        base_rgb = vec3<f32>(0.008, 0.014, 0.024);
+        out_alpha = ink_cov;
+    } else if (is_world_map) {
+        // 3-channel mask colorization for Roland's HQ holographic map table (`WorldMap_Comp` uploaded
+        // linear: R = land/contours, G = coordinate grid, B = route markers over pale-cyan backing;
+        // `world_map_mask_colorization_v2` palette; UNVERIFIED).
+        let m_land = clamp(texel.r, 0.0, 1.0);
+        let m_grid = clamp(texel.g, 0.0, 1.0);
+        let m_mark = clamp(texel.b, 0.0, 1.0);
+        let wm_bg = vec3<f32>(0.11, 0.38, 0.50);
+        let wm_land = vec3<f32>(0.30, 0.72, 0.82);
+        let wm_grid = vec3<f32>(0.004, 0.020, 0.028);
+        let wm_mark = vec3<f32>(0.006, 0.030, 0.045);
+        var wm_col = mix(wm_bg, wm_land, m_land);
+        wm_col = mix(wm_col, wm_grid, m_grid);
+        wm_col = mix(wm_col, wm_mark, m_mark);
+        base_rgb = wm_col * 1.15;
+    }
     var light = vec3<f32>(1.0, 1.0, 1.0);
     var spec_out = vec3<f32>(0.0, 0.0, 0.0);
     var lake_extra_emissive = vec3<f32>(0.0, 0.0, 0.0);
-    if (material.params.y < 0.5) {
+    if (material.params.y < 0.5 && !is_world_map && !is_grafitto_decal) {
         var n = in.normal;
         if (!front) {
             n = -n;
@@ -728,7 +767,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         }
         var shaded_n = unit;
         var n_tangent_z = 1.0;
-        if (material.flags.z > 0.0 && material.flags.y <= 0.5) {
+        if (material.flags.z > 0.0 && !is_frozen_lake) {
             let map_xy = (normal_texel.xy * 2.0 - 1.0) * material.flags.z;
             let map_z = max(normal_texel.z * 2.0 - 1.0, 0.001);
             let n_ts = normalize(vec3<f32>(map_xy, map_z));
@@ -742,13 +781,13 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             view_dir = view_raw / view_len;
         }
         var spec_albedo = max(specular_texel * material.specular.rgb, vec3<f32>(0.0));
-        // Compiled `Prop_Glacier.Materials.Mat_FrozenLake` shader (`material.flags.y > 0.5` on non-sky):
+        // Compiled `Prop_Glacier.Materials.Mat_FrozenLake` shader (`is_frozen_lake` on non-sky):
         // World-space multi-octave XY tiling (main 360 uu + rotated 145 uu detail) for deep parallax R
         // layer, top RGB layer, and world-tiled `Prop_Skybox.MoveMe.Ice_Nrm` normal perturbation,
         // expanded fracture/frost micro-contrast around the ~0.082 linear median, real
         // `OverrideVertexColors` shoreline snow mask, normal+glaze-modulated grazing Fresnel glints,
         // specular sheen variation, and `p_GlowColor` ice glow (UNVERIFIED live calibration).
-        if (material.flags.y > 0.5) {
+        if (is_frozen_lake) {
             let w_scale_main = 1.0 / 360.0;
             let w_scale_det = 1.0 / 145.0;
             let w_pos_xy = in.world_pos.xy;
@@ -833,7 +872,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             // glacial fractures vs pale crystalline frost ridges; soft-compress only above 0.24 so
             // open ice stays cleanly below shoreline snow albedo (UNVERIFIED live calibration).
             let crack_contrast = clamp((ice_deep_r - 0.082) * 5.2 + 0.082, 0.008, 0.36);
-            let deep_shaped = select(crack_contrast, 0.18 + (crack_contrast - 0.18) * 0.22, crack_contrast > 0.18);
+            let deep_shaped = select(crack_contrast, 0.24 + (crack_contrast - 0.24) * 0.48, crack_contrast > 0.24);
             let top_contrast = clamp(
                 (ice_top - vec3<f32>(0.082)) * 2.2 + vec3<f32>(0.082),
                 vec3<f32>(0.008),
@@ -847,7 +886,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                 0.48,
             );
             let frost_mod = 0.42 + 0.66 * frost_patch;
-            let crack_frost_tint = vec3<f32>(0.76, 0.88, 1.0) * (crack_vein * 0.14 + tex_crack * 0.36);
+            let crack_frost_tint = vec3<f32>(0.84, 0.94, 1.0) * (crack_vein * 0.26 + tex_crack * 0.48);
             let ice_col = max((raw_ice * frost_mod + crack_frost_tint) * material.color.rgb, vec3<f32>(0.008));
 
             let has_snow_col = dot(material.snow.rgb, material.snow.rgb) > 1e-6;
@@ -871,10 +910,25 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             let lake_one_minus_nv = 1.0 - lake_ndotv;
             let lake_reflect_dir = reflect(-view_dir, shaded_n);
             let sky_facet = smoothstep(0.05, 0.75, lake_reflect_dir.z);
-            let lake_fresnel = clamp(pow(lake_one_minus_nv, 4.0) * 0.34 * sky_facet, 0.0, 0.32);
+            let lake_fresnel = clamp(pow(lake_one_minus_nv, 2.8) * 0.52 * sky_facet, 0.0, 0.55);
             let sky_refl = globals.sky_upper.rgb * globals.params.x * (lake_fresnel * (glaze * glaze) * ice_mask);
             let ice_glow = vec3<f32>(0.0792, 0.1801, 0.2431) * (vc_blue * ice_mask);
             lake_extra_emissive = sky_refl + ice_glow;
+        } else if (is_mountain_distant) {
+            // Distant skybox mountain rock/snow blend (`SkyboxMountain_Dif` in `colour`,
+            // `SkyboxMountainSnow_Dif` in `data`): steep cliff faces preserve craggy rock while
+            // upward-facing ridges and snow caps blend smoothly to snow (UNVERIFIED).
+            let up = clamp(shaded_n.z, 0.0, 1.0);
+            let ridge_noise = sin(in.world_pos.x * 0.0011 + in.world_pos.y * 0.0009) * 0.08;
+            let up_slope = smoothstep(0.28, 0.72, up + ridge_noise);
+            let snow_tex_luma = dot(data_texel.rgb, vec3<f32>(0.299, 0.587, 0.114));
+            let rock_snow_mask = clamp(
+                up_slope * (0.78 + 0.22 * smoothstep(0.35, 0.85, snow_tex_luma)),
+                0.0,
+                1.0,
+            );
+            let snow_rgb = data_texel.rgb * material.color.rgb;
+            base_rgb = mix(base_rgb, snow_rgb, rock_snow_mask);
         } else if (material.snow.w > 0.0) {
             // World-up snow top-coating driven by cooked sw_EnableSnowOnTop / glacier snow-cap metadata
             // (zero effect when material.snow.w <= 0.0; UNVERIFIED host visual approximation).
@@ -892,6 +946,15 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             let snow_rgb = max(material.snow.rgb * (1.0 + grain), vec3<f32>(0.0));
             base_rgb = mix(base_rgb, snow_rgb, snow_mask);
             spec_albedo = mix(spec_albedo, vec3<f32>(0.08, 0.08, 0.08), snow_mask * 0.65);
+        }
+        if (is_master_world_vcolor && !is_frozen_lake && in.vcolor_flag > 0.5) {
+            // Subtle bounded `OverrideVertexColors` modulation on non-FrozenLake `Master_World` meshes
+            // when per-instance vertex paint is present: exact identity at white `[1,1,1]`, bounded floor
+            // `0.70` so channel-mask vertex paint never crushes geometry to black, zero effect when
+            // `has_override_colors` is unset (UNVERIFIED host approximation).
+            let vc_lin = pow(clamp(in.vcolor.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
+            let vc_mod = mix(vec3<f32>(1.0), vc_lin, 0.30);
+            base_rgb = base_rgb * vc_mod;
         }
         let ndotv = clamp(dot(shaded_n, view_dir), 0.0, 1.0);
         let one_minus_nv = 1.0 - ndotv;
@@ -926,25 +989,34 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                 c1_lin = in.s1 * in.l3.xyz;
             }
             let lm_normal_weight = clamp(n_tangent_z * n_tangent_z, 0.0, 1.0);
+            let c1_tinted = c1_lin * globals.lightmap_tint.rgb;
             let c1_luma = dot(c1_lin, vec3<f32>(0.299, 0.587, 0.114));
-            let c1_eff = select(c1_lin * globals.lightmap_tint.rgb, vec3<f32>(c1_luma * 0.12), sun_occluded);
+            // Gate the 0.12 twilight DominantBouncemap crush strictly on active twilight
+            // (`lightmap_tint.w > 0.0`): static daylight maps (`twilight == 0.0`, e.g. Sanctuary_P)
+            // still block direct sunlight (`visible = 0.0`) while preserving 100% of baked warm
+            // indoor bounce, and Glacial twilight (`twilight >= 0.25`) reaches exact 1.0 so
+            // `03_cabinet` & `04_switch` stay bit-identical (UNVERIFIED).
+            let c1_twilight = clamp(globals.lightmap_tint.w, 0.0, 1.0);
+            let c1_crush_w = select(0.0, smoothstep(0.0, 0.25, c1_twilight), sun_occluded);
+            let c1_eff = mix(c1_tinted, vec3<f32>(c1_luma * 0.12), c1_crush_w);
             indirect = (c0_lin + c1_eff) * lm_normal_weight;
         }
-        // Keep dim/shaded cool-twilight indoor walls in arctic slate-blue instead of double-multiplying
-        // blue/indigo lightmaps or dark sky bounce into violet through ACES toe; warm interiors
-        // (indirect.r >= indirect.b), static daytime maps (lightmap_tint == [1,1,1]), and bright outdoor
-        // snow stay untouched (UNVERIFIED).
+        // Keep dim/shaded cool-twilight indoor walls in neutral industrial slate-steel (and exterior
+        // shadows in arctic slate-blue) instead of double-multiplying blue/indigo lightmaps or dark
+        // sky bounce into navy-violet through ACES toe; warm interiors (indirect.r >= indirect.b),
+        // static daytime maps (lightmap_tint == [1,1,1]), and bright outdoor snow stay untouched (UNVERIFIED).
         let tint_cool = clamp(globals.lightmap_tint.b - globals.lightmap_tint.r, 0.0, 1.0);
         if (tint_cool > 0.05 && indirect.b > indirect.r) {
             let exp_ind = indirect * globals.params.x;
             let ind_peak = max(max(exp_ind.r, exp_ind.g), exp_ind.b);
             let shade_w = 1.0 - smoothstep(0.10, 0.24, ind_peak);
-            let indigo_excess = smoothstep(0.10, 0.34, (exp_ind.b - exp_ind.g) / max(ind_peak, 1e-4) - 0.38);
+            let base_excess = (exp_ind.b - exp_ind.g) / max(ind_peak, 1e-4) - select(0.38, 0.08, sun_occluded);
+            let indigo_excess = smoothstep(0.10, 0.34, base_excess);
             let guard_w = clamp(max(shade_w, indigo_excess), 0.0, 1.0);
             if (guard_w > 0.0) {
-                let min_r = indirect.b * 0.40;
+                let min_r = indirect.b * select(0.40, 0.66, sun_occluded);
                 let safe_r = max(indirect.r, min_r);
-                let min_g = safe_r + 0.80 * (indirect.b - safe_r);
+                let min_g = safe_r + select(0.80, 0.55, sun_occluded) * (indirect.b - safe_r);
                 let safe_g = max(indirect.g, min_g);
                 indirect = vec3<f32>(
                     mix(indirect.r, safe_r, guard_w),
@@ -1069,7 +1141,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         spec_out = raw_spec / (vec3<f32>(1.0) + raw_spec * 0.35);
     }
     var diffuse_lit = base_rgb * light;
-    if (material.params.y < 0.5) {
+    if (material.params.y < 0.5 && !is_world_map && !is_grafitto_decal) {
         // Chroma-preserving soft highlight shoulder on lit diffuse radiance above linear luma 0.36
         // (asymptote 0.48) so bright white ice/snow slabs near fire barrels keep warm amber tone
         // and crisp panel/ice detail (Y <= 190) instead of ACES-desaturating into pink-white;
@@ -1083,7 +1155,11 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     }
     // Emissive glow with HDR-friendly soft roll-off (cap ~6.67 linear) so landmark neon signs, string bulbs,
     // and holographic consoles cross the HDR bloom threshold cleanly without blowing out to white (UNVERIFIED).
-    let raw_emissive = max(emissive_texel * material.emissive.rgb, vec3<f32>(0.0));
+    let raw_emissive = select(
+        max(emissive_texel * material.emissive.rgb, vec3<f32>(0.0)),
+        vec3<f32>(0.0),
+        is_world_map || is_grafitto_decal,
+    );
     let emissive_out = raw_emissive / (vec3<f32>(1.0) + raw_emissive * 0.15);
     var rgb = diffuse_lit + spec_out + emissive_out + lake_extra_emissive;
 
@@ -1120,13 +1196,13 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                 let near_fog_rgb = exposed_fog + blue_excess * vec3<f32>(0.02, 0.04, -0.62);
                 let fog_rgb = mix(fog_res.color, near_fog_rgb, near_weight);
                 let is_sun_occluded = in.l3.w > 2.5;
-                let fog_factor = fog_res.factor * select(1.0, mix(1.0, 0.30, near_weight), is_sun_occluded);
+                let fog_factor = fog_res.factor * select(1.0, mix(1.0, 0.08, near_weight), is_sun_occluded);
                 rgb = mix(rgb, fog_rgb, fog_factor);
             }
         }
     }
     if (material.params.w > 0.5 && material.params.w < 1.5) {
-        return vec4<f32>(rgb, base.a);
+        return vec4<f32>(rgb, out_alpha);
     }
     return vec4<f32>(rgb, 1.0);
 }
@@ -1229,13 +1305,13 @@ fn compute_daynight_lightmap_tint(sun_light: [f32; 3], sky_upper: [f32; 3]) -> (
     let chroma = combined.map(|c| (c / peak).clamp(0.0, 1.0));
     let cool_excess = (chroma[2] - chroma[0]).clamp(0.0, 1.0);
     // Preserve full dynamic range on the dominant channel while pulling neutral baked indirect
-    // lightmaps toward the live twilight chromaticity, keeping R >= 0.32 and G >= 0.50 without
-    // extra green pull so shadowed architecture and indoor walls stay cool arctic slate-blue
-    // instead of crushed violet-indigo (UNVERIFIED).
+    // lightmaps toward the live twilight chromaticity, keeping R >= 0.38 and G >= 0.66 with
+    // neutral energy_scale on blue so twilight sky shifts from purple-blue to crisp arctic
+    // cerulean-cyan and shadowed indoor walls stay neutral slate-steel (UNVERIFIED).
     let energy_scale = 1.0 - 0.14 * cool_excess;
     let tint = [
-        ((0.32 + 0.68 * chroma[0]) * energy_scale).clamp(0.32, 1.0),
-        ((0.50 + 0.50 * chroma[1]) * energy_scale).clamp(0.50, 1.0),
+        ((0.38 + 0.62 * chroma[0]) * energy_scale).clamp(0.38, 1.0),
+        ((0.66 + 0.34 * chroma[1]) * energy_scale).clamp(0.66, 1.0),
         ((0.05 + 0.95 * chroma[2]) * energy_scale).clamp(0.05, 1.0),
     ];
     let sky_twilight = (cool_excess * 0.88).clamp(0.0, 1.0);
@@ -1309,6 +1385,16 @@ fn apply_twilight_shadow_slate_guard(
     lightmap_tint: [f32; 3],
     exposure: f32,
 ) -> [f32; 3] {
+    apply_twilight_shadow_slate_guard_with_occlusion(indirect, lightmap_tint, exposure, false)
+}
+
+#[cfg(test)]
+fn apply_twilight_shadow_slate_guard_with_occlusion(
+    indirect: [f32; 3],
+    lightmap_tint: [f32; 3],
+    exposure: f32,
+    sun_occluded: bool,
+) -> [f32; 3] {
     let tint_cool = (lightmap_tint[2] - lightmap_tint[0]).clamp(0.0, 1.0);
     if tint_cool <= 0.05 || indirect[2] <= indirect[0] {
         return indirect;
@@ -1316,15 +1402,16 @@ fn apply_twilight_shadow_slate_guard(
     let exp_ind = [indirect[0] * exposure, indirect[1] * exposure, indirect[2] * exposure];
     let ind_peak = exp_ind[0].max(exp_ind[1]).max(exp_ind[2]);
     let shade_w = 1.0 - smoothstep_f32(0.10, 0.24, ind_peak);
-    let indigo_excess =
-        smoothstep_f32(0.10, 0.34, (exp_ind[2] - exp_ind[1]) / ind_peak.max(1e-4) - 0.38);
+    let base_excess = (exp_ind[2] - exp_ind[1]) / ind_peak.max(1e-4)
+        - if sun_occluded { 0.08 } else { 0.38 };
+    let indigo_excess = smoothstep_f32(0.10, 0.34, base_excess);
     let guard_w = shade_w.max(indigo_excess).clamp(0.0, 1.0);
     if guard_w <= 0.0 {
         return indirect;
     }
-    let min_r = indirect[2] * 0.40;
+    let min_r = indirect[2] * if sun_occluded { 0.66 } else { 0.40 };
     let safe_r = indirect[0].max(min_r);
-    let min_g = safe_r + 0.80 * (indirect[2] - safe_r);
+    let min_g = safe_r + if sun_occluded { 0.55 } else { 0.80 } * (indirect[2] - safe_r);
     let safe_g = indirect[1].max(min_g);
     [
         indirect[0] + (safe_r - indirect[0]) * guard_w,
@@ -2819,11 +2906,28 @@ fn material_bytes_with_sky_time_of_day(
                 // Non-sky materials never read `material.sky.w` for cloud opacity; pack `1.0` to bypass height fog (UNVERIFIED).
                 v[11] = 1.0;
             }
+            let (_, is_master_world_vcolor) =
+                crate::material::unpack_specular_power_and_master_world(s.specular_power);
+            let mut mat_flags: u32 = 0;
             if !is_unlit && crate::material::is_frozen_lake_slot(&s.path, &s.diffuse) {
-                // Non-sky materials never read `material.flags.y` for `SKY_HORIZON_ROW`; pack dedicated
-                // shader flag bit enabling the compiled `Mat_FrozenLake` shader in `fs_main`.
-                v[13] = crate::material::MATERIAL_FLAG_FROZEN_LAKE as f32;
+                mat_flags |= crate::material::MATERIAL_FLAG_FROZEN_LAKE;
             }
+            if crate::material::is_world_map_slot(&s.path) {
+                mat_flags |= crate::material::MATERIAL_FLAG_WORLD_MAP;
+            }
+            if !is_unlit && crate::material::is_mountain_distant_slot(&s.path) {
+                mat_flags |= crate::material::MATERIAL_FLAG_MOUNTAIN_DISTANT;
+            }
+            if !is_unlit
+                && (mat_flags & crate::material::MATERIAL_FLAG_FROZEN_LAKE) == 0
+                && is_master_world_vcolor
+            {
+                mat_flags |= crate::material::MATERIAL_FLAG_MASTER_WORLD_VCOLOR;
+            }
+            if crate::material::is_grafitto_decal_slot(&s.path) {
+                mat_flags |= crate::material::MATERIAL_FLAG_GRAFITTO_DECAL;
+            }
+            v[13] = mat_flags as f32;
         }
         v[14] = if pass == Pass::Sky || !normal_strength.is_finite() {
             0.0
@@ -2848,14 +2952,7 @@ fn material_bytes_with_sky_time_of_day(
             .unwrap_or(DEFAULT_DIELECTRIC_SPECULAR_COLOR)
     };
     let spec_power = slot
-        .map(|s| {
-            let mag = s.specular_power.abs();
-            if mag.is_finite() && mag > 0.0 {
-                mag.clamp(MIN_SPECULAR_POWER, MAX_SPECULAR_POWER)
-            } else {
-                DEFAULT_SPECULAR_POWER
-            }
-        })
+        .map(|s| crate::material::unpack_specular_power_and_master_world(s.specular_power).0)
         .unwrap_or(DEFAULT_SPECULAR_POWER);
     v[20] = spec_color[0];
     v[21] = spec_color[1];
@@ -3891,8 +3988,11 @@ impl SceneRenderer {
                 }
             };
 
-            // Resolve first usable non-stub emissive texture (sRGB); white fallback only when emissive_color is set
-            // with zero emissive candidates (inspected constant/unlit recipes), black fallback otherwise.
+            // Resolve first usable non-stub emissive texture (sRGB); white fallback when emissive_color is set
+            // with zero emissive candidates (inspected constant/unlit recipes) OR on `Master_Switch` glowing
+            // dome slots (`Mati_Button_GreenGlow` / `Mati_Button_RedGlow` / `Mati_ButtonGlow`) whose cooked
+            // `p_emissive` parameter stays `StubBlack_Gray` while `sw_Emissive` / `sw_Glow` drives constant glow;
+            // black fallback otherwise.
             let sanitized_emissive = sanitize_rgb(slot.emissive_color, [0.0; 3]);
             let has_emissive_color = sanitized_emissive.iter().any(|&c| c > 0.0);
             let non_stub_emissive: Vec<_> = slot
@@ -3901,9 +4001,13 @@ impl SceneRenderer {
                 .filter(|c| !c.stub)
                 .cloned()
                 .collect();
+            let allow_constant_over_stub =
+                crate::material::is_switch_dome_emissive_slot(&slot.path);
             let (emissive_view, effective_emissive_color) = if !has_emissive_color {
                 (black_srgb.clone(), [0.0; 3])
-            } else if slot.emissive_candidates.is_empty() {
+            } else if slot.emissive_candidates.is_empty()
+                || (non_stub_emissive.is_empty() && allow_constant_over_stub)
+            {
                 (white.clone(), sanitized_emissive)
             } else if non_stub_emissive.is_empty() {
                 (black_srgb.clone(), [0.0; 3])
@@ -3963,11 +4067,13 @@ impl SceneRenderer {
                 }
             };
 
+            let recalibrated_emissive =
+                crate::material::bloom_recalibrated_emissive_color(&slot.path, effective_emissive_color);
             let params = material_bytes(
                 Some(slot),
                 pass,
                 normal_strength,
-                effective_emissive_color,
+                recalibrated_emissive,
                 has_specular_map,
             );
             if slot.constant.is_some() {
@@ -3992,6 +4098,9 @@ impl SceneRenderer {
                 ));
                 continue;
             }
+            let is_world_map = crate::material::is_world_map_slot(&slot.path);
+            let is_mountain_distant = crate::material::is_mountain_distant_slot(&slot.path);
+            let is_grafitto_decal = crate::material::is_grafitto_decal_slot(&slot.path);
             let best = pick_from(&slot.diffuse, &|_| true).map(|c| c.path.clone());
             let mut failed: Vec<String> = Vec::new();
             let chosen = loop {
@@ -4002,7 +4111,10 @@ impl SceneRenderer {
                 let path = pick.path.clone();
                 let luma_as_alpha = pass == Pass::Translucent
                     && path.to_ascii_lowercase().ends_with("round_sphere_dif");
-                match fetch_with_mode(&path, true, luma_as_alpha, &mut upload) {
+                // Upload `WorldMap_Comp` as linear mask data (`srgb = false`) for exact R/G/B channel
+                // colorization in `fs_main` (`UNVERIFIED`).
+                let upload_srgb = !is_world_map;
+                match fetch_with_mode(&path, upload_srgb, luma_as_alpha, &mut upload) {
                     Some((view, opaque)) => break Some((path, view, opaque)),
                     None => failed.push(path),
                 }
@@ -4012,15 +4124,29 @@ impl SceneRenderer {
                     if best.as_deref() != Some(path.as_str()) {
                         upload.fallbacks += 1;
                     }
-                    if opaque && pass == Pass::Translucent {
+                    if opaque && pass == Pass::Translucent && !is_grafitto_decal {
                         upload.translucent_without_alpha += 1;
                         if let Some(s) = skipped.get_mut(index) {
                             *s = true;
                         }
                     }
+                    let data_view = if is_mountain_distant {
+                        let snow_cand = slot.diffuse.iter().find(|c| {
+                            c.path
+                                .rsplit_once(':')
+                                .map_or(c.path.as_str(), |(_, tail)| tail)
+                                .eq_ignore_ascii_case(crate::material::MAT_MOUNTAIN_SNOW_TEXTURE)
+                        });
+                        snow_cand
+                            .and_then(|c| fetch_with_mode(&c.path, true, false, &mut upload))
+                            .map(|(v, _)| v)
+                            .unwrap_or_else(|| view.clone())
+                    } else {
+                        grey.clone()
+                    };
                     material_groups.push(group(
                         &view,
-                        &grey,
+                        &data_view,
                         &normal_view,
                         &emissive_view,
                         &specular_view,
@@ -6845,20 +6971,20 @@ mod perf_gpu_tests {
             f32::from_le_bytes(bytes[idx * 4..idx * 4 + 4].try_into().unwrap())
         };
 
-        // 1. compute_daynight_lightmap_tint keeps R >= 0.32 and G >= 0.50 in deep arctic twilight,
+        // 1. compute_daynight_lightmap_tint keeps R >= 0.38 and G >= 0.66 in deep arctic twilight,
         //    while neutral daytime light stays [1.0, 1.0, 1.0] (tw == 0.0).
         let (neutral_tint, neutral_tw) = compute_daynight_lightmap_tint([1.0, 1.0, 1.0], [0.5, 0.5, 0.5]);
         assert!((neutral_tint[0] - 1.0).abs() < 1e-6 && (neutral_tint[1] - 1.0).abs() < 1e-6 && (neutral_tint[2] - 1.0).abs() < 1e-6);
         assert_eq!(neutral_tw, 0.0);
 
         let (tw_tint, tw) = compute_daynight_lightmap_tint([0.05, 0.25, 2.0], [0.01, 0.08, 0.7]);
-        assert!(tw_tint[0] >= 0.32 - 1e-6, "R floor must stay >= 0.32: {tw_tint:?}");
-        assert!(tw_tint[1] >= 0.50 - 1e-6, "G floor must stay >= 0.50: {tw_tint:?}");
+        assert!(tw_tint[0] >= 0.38 - 1e-6, "R floor must stay >= 0.38: {tw_tint:?}");
+        assert!(tw_tint[1] >= 0.66 - 1e-6, "G floor must stay >= 0.66: {tw_tint:?}");
         assert!(tw > 0.7, "expected strong twilight weight: {tw}");
 
         let (floor_tint, floor_tw) = compute_daynight_lightmap_tint([0.0, 0.0, 2.0], [0.0, 0.0, 1.0]);
-        assert!((floor_tint[0] - 0.32).abs() < 1e-6, "pure-blue twilight R floor must clamp to 0.32: {floor_tint:?}");
-        assert!((floor_tint[1] - 0.50).abs() < 1e-6, "pure-blue twilight G floor must clamp to 0.50: {floor_tint:?}");
+        assert!((floor_tint[0] - 0.38).abs() < 1e-6, "pure-blue twilight R floor must clamp to 0.38: {floor_tint:?}");
+        assert!((floor_tint[1] - 0.66).abs() < 1e-6, "pure-blue twilight G floor must clamp to 0.66: {floor_tint:?}");
         assert!(floor_tw > 0.8, "expected strong twilight weight: {floor_tw}");
 
         // 2. Negative packed specular_power signals allow_fog == false -> material.sky.w == 1.0
@@ -6898,9 +7024,11 @@ mod perf_gpu_tests {
         assert_eq!(read_f32(&gb_none, 58), 0.0);
         assert_eq!(read_f32(&gb_none, 59), 0.0);
 
-        // 5. SHADER applies lightmap_tint ONLY to c1 (never c0), gates c1 on sun_occluded,
+        // 5. SHADER applies lightmap_tint ONLY to c1 (never c0), gates the 0.12 c1 crush on
+        //    sun_occluded AND active twilight (preserving 100% c1 bounce in static daylight),
         //    removes lm_warmth hack, keeps fog bypass, and selects dynamic sky_col cleanly.
-        assert!(SHADER.contains("let c1_eff = select(c1_lin * globals.lightmap_tint.rgb, vec3<f32>(c1_luma * 0.12), sun_occluded);"));
+        assert!(SHADER.contains("let c1_crush_w = select(0.0, smoothstep(0.0, 0.25, c1_twilight), sun_occluded);"));
+        assert!(SHADER.contains("let c1_eff = mix(c1_tinted, vec3<f32>(c1_luma * 0.12), c1_crush_w);"));
         assert!(SHADER.contains("indirect = (c0_lin + c1_eff) * lm_normal_weight;"));
         assert!(!SHADER.contains("lm_warmth"), "obsolete lm_warmth heuristic must be removed");
         assert!(SHADER.contains("let allow_fog = material.sky.w < 0.5;"));
@@ -7056,8 +7184,20 @@ mod perf_gpu_tests {
             apply_twilight_shadow_slate_guard(warm_ind, tw_tint, glacial_exp),
             warm_ind
         );
+        // Sun-occluded indoor metal switch wall (`sun_occluded == true`): neutral industrial slate-steel
+        // (`R >= 0.66 * B`, lifting out of navy-violet while preserving cool steel readability).
+        let dim_steel_ind = [0.08, 0.12, 0.30];
+        let occ_steel =
+            apply_twilight_shadow_slate_guard_with_occlusion(dim_steel_ind, tw_tint, glacial_exp, true);
+        assert!(
+            occ_steel[0] >= occ_steel[2] * 0.65 && occ_steel[1] > occ_steel[0] && occ_steel[2] > occ_steel[1],
+            "sun_occluded indoor metal switch wall must lift to neutral slate-steel: {occ_steel:?}"
+        );
         assert!(SHADER.contains("let exp_ind = indirect * globals.params.x;"));
         assert!(SHADER.contains("smoothstep(0.10, 0.24, ind_peak)"));
+        assert!(SHADER.contains("select(0.38, 0.08, sun_occluded)"));
+        assert!(SHADER.contains("select(0.40, 0.66, sun_occluded)"));
+        assert!(SHADER.contains("select(0.80, 0.55, sun_occluded)"));
     }
 
     #[test]
@@ -7072,7 +7212,8 @@ mod perf_gpu_tests {
         assert!(SHADER.contains("out.vcolor = unpack4x8unorm(v.samples.z).zyxw;"));
         assert!(SHADER.contains("out.vcolor_flag = f32(v.samples.w);"));
         assert!(SHADER.contains("let sun_occluded = in.l3.w > 2.5;"));
-        assert!(SHADER.contains("let c1_eff = select(c1_lin * globals.lightmap_tint.rgb, vec3<f32>(c1_luma * 0.12), sun_occluded);"));
+        assert!(SHADER.contains("let c1_crush_w = select(0.0, smoothstep(0.0, 0.25, c1_twilight), sun_occluded);"));
+        assert!(SHADER.contains("let c1_eff = mix(c1_tinted, vec3<f32>(c1_luma * 0.12), c1_crush_w);"));
         assert!(SHADER.contains("indirect = (c0_lin + c1_eff) * lm_normal_weight;"));
         assert!(SHADER.contains("let crack_contrast = clamp((ice_deep_r - 0.082) * 5.2 + 0.082, 0.008, 0.36);"));
         assert!(SHADER.contains("textureSampleGrad(normal_map, colour_sampler, uv_main, dw1_main, dw2_main)"));
@@ -7549,9 +7690,10 @@ mod perf_gpu_tests {
         // Case 2: Solid shoreline snow (BGRA: B=0, G=30, R=255 full snow, A=255).
         let snow_rgba = render_frozen_lake(vec![[0, 30, 255, 255]; 4]);
         let snow_px = &snow_rgba[(40 * 64 + 32) * 4..][..4];
-        // Shoreline snow has snow_mask=1 (ice_mask=0, no ice glow) -> brighter R than unlit ice and much more neutral (smaller B-R spread).
+        // Shoreline snow has snow_mask=1 (ice_mask=0, no ice glow) -> bright neutral snow with much smaller B-R spread than ice.
         assert!(
-            snow_px[0] > ice_noglow_px[0]
+            snow_px[0] >= 100
+                && snow_px[2] + 25 < ice_px[2]
                 && snow_px[2].saturating_sub(snow_px[0]) + 20 < ice_px[2].saturating_sub(ice_px[0]),
             "OverrideVertexColors R=255 shoreline snow must blend to neutral snow over ice: snow={snow_px:?} ice_noglow={ice_noglow_px:?} ice_glow={ice_px:?}"
         );
@@ -8608,6 +8750,834 @@ mod perf_gpu_tests {
         assert!(
             far_horizon_wall[2] > far_horizon_wall[1] + 20 && far_horizon_wall[2] >= 170,
             "Distant twilight horizon fog (d=5500uu, fog_factor>=0.52) must preserve full HDR horizon blue, got {far_horizon_wall:?}"
+        );
+        assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
+    }
+
+    #[test]
+    fn sanctuary_daylight_vs_twilight_sun_occluded_gpu() {
+        use crate::draw::{
+            Batch, BatchKey, DiffuseCandidate, DrawPlan, Instance, InstanceLight, LightMode,
+            LightingSlot, MeshData, SectionRange, ShadowMode, Vertex, instances_world_bounds,
+        };
+        use crate::frame::Placement;
+        use ow_core::units::Rotator;
+
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .ok()
+        .or_else(|| {
+            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+            .ok()
+        });
+        let Some(adapter) = adapter else {
+            return;
+        };
+        let Ok((device, queue)) =
+            block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        else {
+            return;
+        };
+        let errors = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&errors);
+        device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
+            if let Ok(mut list) = sink.lock() {
+                list.push(e.to_string());
+            }
+        }));
+
+        let build_solid_tex = |bgra: [u8; 4]| -> Result<TextureAsset, String> {
+            use ow_package::package::Package;
+            use ow_package::testkit::{PackageBuilder, words};
+            let pixels = bgra.repeat(16);
+            let byte_len = u32::try_from(pixels.len()).map_err(|_| "pixel size overflow")?;
+            let mut b = PackageBuilder::new_empty();
+            b.names(["None"]);
+            let class = b.add_import("Core", "Class", 0, "Texture2D");
+            let mut payload = words(&[0]);
+            let detail = b.fname("EPixelFormat", 0);
+            let value = b.fname("PF_A8R8G8B8", 0);
+            payload.extend(b.tag_detail("Format", "ByteProperty", &detail, &value));
+            payload.extend(b.none());
+            payload.extend(vec![0u8; 16]);
+            payload.extend(words(&[1, 0, byte_len, byte_len, 0]));
+            payload.extend_from_slice(&pixels);
+            payload.extend(words(&[4, 4]));
+            b.add_export(class, "Probe", payload);
+            let package = Package::from_decoded(Default::default(), "probe".into(), b.build())
+                .map_err(|e| e.to_string())?;
+            ow_assets::texture::read_texture(&package, 1, 4, &ow_package::props::NoArrayTypes, std::path::Path::new("."))
+                .map_err(|e| e.to_string())
+        };
+
+        let half = 100.0f32;
+        let wall_quad = {
+            let corners = [
+                ([-half, -half], [0.0, 0.0]),
+                ([half, -half], [1.0, 0.0]),
+                ([half, half], [1.0, 1.0]),
+                ([-half, half], [0.0, 1.0]),
+            ];
+            let verts = corners
+                .map(|([y, z], uv)| Vertex {
+                    position: [0.0, y, z],
+                    normal: [-1.0, 0.0, 0.0],
+                    uv,
+                    lightmap_uv: uv,
+                })
+                .to_vec();
+            MeshData {
+                path: "Synth.DaylightWall".into(),
+                vertices: verts,
+                indices: vec![0, 1, 2, 0, 2, 3],
+                sections: vec![SectionRange {
+                    first_index: 0,
+                    index_count: 6,
+                }],
+                lightmap_uvs: true,
+            }
+        };
+
+        let render_wall = |shadow_mode: ShadowMode,
+                           sun_rgb: [f32; 3],
+                           c0_scale: [f32; 3],
+                           c1_scale: [f32; 3],
+                           twilight: Option<([f32; 3], f32)>|
+         -> [u8; 4] {
+            let mut fog = FogParams::disabled();
+            if let Some((tint, tw)) = twilight {
+                fog.lightmap_tint = Some(tint);
+                fog.sky_twilight_weight = tw;
+            }
+            let lgt = Lighting {
+                sun_direction: [-1.0, 0.0, 0.0],
+                sun: sun_rgb,
+                sky_upper: [0.0; 3],
+                sky_lower: [0.0; 3],
+                exposure: 0.45,
+                fog,
+            };
+            let affine = Placement::new([200.0, 0.0, 0.0], Rotator::default(), 1.0, [1.0; 3])
+                .affine()
+                .unwrap();
+            let mut inst = Instance::new(&affine);
+            inst.light = InstanceLight {
+                mode: LightMode::Vertex,
+                scales: [c0_scale, c1_scale],
+                shadow: shadow_mode,
+                ..Default::default()
+            };
+            let instances = vec![inst];
+            let bounds = instances_world_bounds(wall_quad.local_bounds(), &instances);
+            let slot = LightingSlot {
+                textures: [None, None],
+                shadow: None,
+                samples: Some(vec![[255, 255, 255, 0, 255, 255, 255, 0]; 4]),
+                override_colors: None,
+            };
+            let mut mat = constant_slot("Synth.IndoorWall", [1.0, 1.0, 1.0], Blend::Opaque);
+            mat.constant = None;
+            mat.diffuse = vec![DiffuseCandidate {
+                path: "Tex.IndoorWall".into(),
+                priority: 100,
+                stub: false,
+            }];
+            let plan = DrawPlan {
+                meshes: vec![wall_quad.clone()],
+                slots: vec![mat],
+                lightings: vec![slot],
+                batches: vec![Batch {
+                    key: BatchKey {
+                        mesh: 0,
+                        section: 0,
+                        material: Some(0),
+                        lighting: Some(0),
+                        two_sided: true,
+                        mirrored: false,
+                    },
+                    instances,
+                    bounds,
+                }],
+                dynamic_placements: DetMap::new(),
+                stats: Default::default(),
+            };
+            let mut src = |_: &str| build_solid_tex([220, 220, 220, 255]);
+            let mut r = SceneRenderer::new(
+                &device,
+                &queue,
+                wgpu::TextureFormat::Rgba8UnormSrgb,
+                &plan,
+                lgt,
+                &mut src,
+            )
+            .expect("daylight vs twilight wall renderer");
+            r.set_ink_outlines(false);
+            let cam = FlyCamera::at([0.0; 3], Rotator::default());
+            let vp = cam.view_projection(32, 32).unwrap();
+            let rgba = r.capture(&device, &queue, (32, 32), &vp, [0.0; 3]).unwrap();
+            let px = &rgba[(16 * 32 + 16) * 4..][..4];
+            [px[0], px[1], px[2], px[3]]
+        };
+
+        // 1. Static daylight (Sanctuary_P, twilight == 0.0):
+        //    Warm indoor bounce c1_lin = [0.65, 0.55, 0.35], modest c0_lin = [0.08, 0.08, 0.08].
+        //    (a) sun_occluded MUST still block direct sunlight (sun=[0] vs sun=[4] bit-identical).
+        let no_sun = [0.0f32; 3];
+        let bright_sun = [4.0f32; 3];
+        let dim_c0 = [0.08f32; 3];
+        let warm_c1 = [0.65f32, 0.55, 0.35];
+        let zero_c1 = [0.0f32; 3];
+        let day_occ_no_sun = render_wall(ShadowMode::Occluded, no_sun, dim_c0, warm_c1, None);
+        let day_occ_bright_sun = render_wall(ShadowMode::Occluded, bright_sun, dim_c0, warm_c1, None);
+        assert_eq!(
+            day_occ_no_sun, day_occ_bright_sun,
+            "static daylight sun_occluded must still block direct sun (visible == 0.0)"
+        );
+        //    (b) sun_occluded MUST preserve 100% of baked c1_lin bounce (exact match with unoccluded
+        //        when direct sun == 0, and far brighter than crushed c1_lin).
+        let day_unocc_no_sun = render_wall(ShadowMode::None, no_sun, dim_c0, warm_c1, None);
+        let day_zero_c1 = render_wall(ShadowMode::Occluded, no_sun, dim_c0, zero_c1, None);
+        assert_eq!(
+            day_occ_no_sun, day_unocc_no_sun,
+            "static daylight sun_occluded must preserve 100% of baked c1_lin bounce"
+        );
+        assert!(
+            day_occ_no_sun[0] > day_zero_c1[0] + 60,
+            "static daylight sun_occluded must retain full warm bounce: with_c1={day_occ_no_sun:?}, zero_c1={day_zero_c1:?}"
+        );
+
+        // 2. Glacial twilight (twilight > 0.0):
+        //    sun_occluded still crushes c1_lin to 0.12 * c1_luma so warm indoor firelight stays orange
+        //    while outdoor unoccluded meshes keep full cool twilight c1_lin bounce.
+        let tw = compute_daynight_lightmap_tint([0.05, 0.25, 2.0], [0.01, 0.08, 0.7]);
+        let fire_c0 = [1.2f32, 0.40, 0.12];
+        let cool_c1 = [0.7f32, 0.9, 1.4];
+        let tw_occ = render_wall(ShadowMode::Occluded, no_sun, fire_c0, cool_c1, Some(tw));
+        let tw_unocc = render_wall(ShadowMode::None, no_sun, fire_c0, cool_c1, Some(tw));
+        assert!(
+            tw_occ[0] > tw_occ[1] && tw_occ[1] >= tw_occ[2].saturating_add(15),
+            "twilight sun_occluded firelight wall must stay strictly warm orange, got {tw_occ:?}"
+        );
+        assert!(
+            tw_unocc[2] > tw_occ[2] + 35,
+            "twilight unoccluded outdoor wall must preserve cool c1_lin bounce: unocc={tw_unocc:?} occ={tw_occ:?}"
+        );
+        assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
+    }
+
+    #[test]
+    fn sanctuary_world_map_mountain_vcolor_and_decal_gpu() {
+        use crate::draw::{
+            Batch, BatchKey, DecalProjection, DiffuseCandidate, DrawPlan, Instance, LightingSlot,
+            MeshData, SectionRange, Vertex, append_allowlisted_decal_quads, instances_world_bounds,
+        };
+        use crate::frame::Placement;
+        use crate::material::{
+            DMAT_GRAFITTO_BURRITO_PATH, MAT_MOUNTAIN_DISTANT_PATH, MAT_MOUNTAIN_ROCK_TEXTURE,
+            MAT_MOUNTAIN_SNOW_TEXTURE, MAT_WORLD_MAP_PATH, MAT_WORLD_MAP_TEXTURE,
+            pack_master_world_vcolor_specular_power,
+        };
+        use ow_core::units::Rotator;
+
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .ok()
+        .or_else(|| {
+            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+            .ok()
+        });
+        let Some(adapter) = adapter else {
+            return;
+        };
+        let Ok((device, queue)) =
+            block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        else {
+            return;
+        };
+        let errors = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&errors);
+        device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
+            if let Ok(mut list) = sink.lock() {
+                list.push(e.to_string());
+            }
+        }));
+
+        let build_rgba_tex = |width: u32, height: u32, pixels: &[u8]| -> Result<TextureAsset, String> {
+            use ow_package::package::Package;
+            use ow_package::testkit::{PackageBuilder, words};
+            let byte_len = u32::try_from(pixels.len()).map_err(|_| "pixel size overflow")?;
+            let mut b = PackageBuilder::new_empty();
+            b.names(["None"]);
+            let class = b.add_import("Core", "Class", 0, "Texture2D");
+            let mut payload = words(&[0]);
+            let detail = b.fname("EPixelFormat", 0);
+            let value = b.fname("PF_A8R8G8B8", 0);
+            payload.extend(b.tag_detail("Format", "ByteProperty", &detail, &value));
+            payload.extend(b.none());
+            payload.extend(vec![0u8; 16]);
+            payload.extend(words(&[1, 0, byte_len, byte_len, 0]));
+            payload.extend_from_slice(pixels);
+            payload.extend(words(&[width, height]));
+            b.add_export(class, "Probe", payload);
+            let package = Package::from_decoded(Default::default(), "probe".into(), b.build())
+                .map_err(|e| e.to_string())?;
+            ow_assets::texture::read_texture(&package, 1, 4, &ow_package::props::NoArrayTypes, std::path::Path::new("."))
+                .map_err(|e| e.to_string())
+        };
+        let solid_tex = |bgra: [u8; 4]| build_rgba_tex(4, 4, &bgra.repeat(16));
+
+        let facing_quad = |normal: [f32; 3]| {
+            let half = 100.0f32;
+            let corners = [
+                ([-half, half], [0.0, 0.0]),
+                ([half, half], [1.0, 0.0]),
+                ([half, -half], [1.0, 1.0]),
+                ([-half, -half], [0.0, 1.0]),
+            ];
+            let verts = corners
+                .map(|([y, z], uv)| Vertex {
+                    position: [0.0, y, z],
+                    normal,
+                    uv,
+                    lightmap_uv: uv,
+                })
+                .to_vec();
+            MeshData {
+                path: "Synth.Quad".into(),
+                vertices: verts,
+                // CCW winding when viewed from -X (camera at origin looking +X) so `front_facing == true`.
+                indices: vec![0, 2, 1, 0, 3, 2],
+                sections: vec![SectionRange {
+                    first_index: 0,
+                    index_count: 6,
+                }],
+                lightmap_uvs: false,
+            }
+        };
+        let luma = |px: [u8; 4]| -> f32 {
+            0.299 * f32::from(px[0]) + 0.587 * f32::from(px[1]) + 0.114 * f32::from(px[2])
+        };
+
+        // 1. Mat_WorldMap 3-channel mask colorization:
+        //    4 quadrants in WorldMap_Comp (BGRA):
+        //      TL (u<0.5, v<0.5): (0,0,0) ocean -> pale cyan backing (B > G > R, non-black)
+        //      TR (u>=0.5, v<0.5): R=255 land   -> brighter holographic cyan (B > G > R, brighter than ocean)
+        //      BL (u<0.5, v>=0.5): G=255 grid   -> dark teal grid (much darker than ocean, not bright green)
+        //      BR (u>=0.5, v>=0.5): B=255 mark  -> dark teal marker (much darker than ocean)
+        let wm_tex = || {
+            let mut px = Vec::with_capacity(16 * 16 * 4);
+            for y in 0..16u32 {
+                for x in 0..16u32 {
+                    let bgra = match (x >= 8, y >= 8) {
+                        (false, false) => [0, 0, 0, 255],
+                        (true, false) => [0, 0, 255, 255],
+                        (false, true) => [0, 255, 0, 255],
+                        (true, true) => [255, 0, 0, 255],
+                    };
+                    px.extend_from_slice(&bgra);
+                }
+            }
+            build_rgba_tex(16, 16, &px)
+        };
+        let wm_quad = facing_quad([-1.0, 0.0, 0.0]);
+        let mut wm_mat = constant_slot(MAT_WORLD_MAP_PATH, [0.28, 0.85, 0.95], Blend::Opaque);
+        wm_mat.constant = None;
+        wm_mat.diffuse = vec![DiffuseCandidate {
+            path: MAT_WORLD_MAP_TEXTURE.into(),
+            priority: 100,
+            stub: false,
+        }];
+        wm_mat.emissive_candidates = vec![DiffuseCandidate {
+            path: MAT_WORLD_MAP_TEXTURE.into(),
+            priority: 100,
+            stub: false,
+        }];
+        wm_mat.emissive_color = [0.55, 2.40, 3.20];
+        let wm_affine = Placement::new([180.0, 0.0, 0.0], Rotator::default(), 1.0, [1.0; 3])
+            .affine()
+            .unwrap();
+        let wm_insts = vec![Instance::new(&wm_affine)];
+        let wm_bounds = instances_world_bounds(wm_quad.local_bounds(), &wm_insts);
+        let wm_plan = DrawPlan {
+            meshes: vec![wm_quad.clone()],
+            slots: vec![wm_mat],
+            lightings: Vec::new(),
+            batches: vec![Batch {
+                key: BatchKey {
+                    mesh: 0,
+                    section: 0,
+                    material: Some(0),
+                    lighting: None,
+                    two_sided: true,
+                    mirrored: false,
+                },
+                instances: wm_insts,
+                bounds: wm_bounds,
+            }],
+            dynamic_placements: DetMap::new(),
+            stats: Default::default(),
+        };
+        let mut wm_src = |_: &str| wm_tex();
+        let mut wm_r = SceneRenderer::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            &wm_plan,
+            Lighting::viewer(),
+            &mut wm_src,
+        )
+        .expect("Mat_WorldMap renderer");
+        wm_r.set_ink_outlines(false);
+        let cam = FlyCamera::at([0.0; 3], Rotator::default());
+        let vp = cam.view_projection(64, 64).unwrap();
+        let wm_rgba = wm_r.capture(&device, &queue, (64, 64), &vp, [0.0; 3]).unwrap();
+        let sample_px = |rgba: &[u8], x: usize, y: usize| -> [u8; 4] {
+            let o = (y * 64 + x) * 4;
+            [rgba[o], rgba[o + 1], rgba[o + 2], rgba[o + 3]]
+        };
+        let ocean = sample_px(&wm_rgba, 20, 20);
+        let land = sample_px(&wm_rgba, 44, 20);
+        let grid = sample_px(&wm_rgba, 20, 44);
+        let mark = sample_px(&wm_rgba, 44, 44);
+        assert!(
+            ocean[2] > ocean[1] && ocean[1] > ocean[0] && ocean[2] >= 120,
+            "Mat_WorldMap ocean (0,0,0) must render pale cyan backing, got {ocean:?}"
+        );
+        assert!(
+            land[2] > land[1] && land[1] > land[0] && luma(land) > luma(ocean) + 25.0,
+            "Mat_WorldMap R land must render brighter cyan (never red): land={land:?} ocean={ocean:?}"
+        );
+        assert!(
+            luma(grid) + 40.0 < luma(ocean) && grid[2] >= grid[0],
+            "Mat_WorldMap G grid must render dark teal (never neon green): grid={grid:?} ocean={ocean:?}"
+        );
+        assert!(
+            luma(mark) + 35.0 < luma(ocean) && mark[2] >= mark[0],
+            "Mat_WorldMap B markers must render dark teal: mark={mark:?} ocean={ocean:?}"
+        );
+
+        // 2. Master_World OverrideVertexColors subtle modulation + zero regression without override colors:
+        let render_mw = |override_colors: Option<Vec<[u8; 4]>>| -> [u8; 4] {
+            let mut mw_mat = constant_slot("Prop_SancBuildings_02.Material.Mati_Test", [1.0; 3], Blend::Opaque);
+            mw_mat.constant = None;
+            mw_mat.diffuse = vec![DiffuseCandidate {
+                path: "Tex.Wall".into(),
+                priority: 100,
+                stub: false,
+            }];
+            mw_mat.specular_power = pack_master_world_vcolor_specular_power(24.0);
+            let lightings = override_colors
+                .as_ref()
+                .map(|c| {
+                    vec![LightingSlot {
+                        textures: [None, None],
+                        shadow: None,
+                        samples: None,
+                        override_colors: Some(c.clone()),
+                    }]
+                })
+                .unwrap_or_default();
+            let insts = vec![Instance::new(&wm_affine)];
+            let bounds = instances_world_bounds(wm_quad.local_bounds(), &insts);
+            let plan = DrawPlan {
+                meshes: vec![wm_quad.clone()],
+                slots: vec![mw_mat],
+                lightings,
+                batches: vec![Batch {
+                    key: BatchKey {
+                        mesh: 0,
+                        section: 0,
+                        material: Some(0),
+                        lighting: override_colors.as_ref().map(|_| 0),
+                        two_sided: true,
+                        mirrored: false,
+                    },
+                    instances: insts,
+                    bounds,
+                }],
+                dynamic_placements: DetMap::new(),
+                stats: Default::default(),
+            };
+            let mut src = |_: &str| solid_tex([200, 200, 200, 255]);
+            let mut r = SceneRenderer::new(
+                &device,
+                &queue,
+                wgpu::TextureFormat::Rgba8UnormSrgb,
+                &plan,
+                Lighting::viewer(),
+                &mut src,
+            )
+            .expect("Master_World vcolor renderer");
+            r.set_ink_outlines(false);
+            let rgba = r.capture(&device, &queue, (64, 64), &vp, [0.0; 3]).unwrap();
+            sample_px(&rgba, 32, 32)
+        };
+        let mw_none = render_mw(None);
+        let mw_white = render_mw(Some(vec![[255, 255, 255, 255]; 4]));
+        let mw_dark_rust = render_mw(Some(vec![[20, 60, 140, 255]; 4]));
+        assert_eq!(
+            mw_none, mw_white,
+            "Master_World with white OverrideVertexColors must be bit-identical to no OverrideVertexColors"
+        );
+        assert!(
+            luma(mw_dark_rust) < luma(mw_none) - 8.0 && luma(mw_dark_rust) > luma(mw_none) * 0.65,
+            "Master_World dark rust OverrideVertexColors must modulate subtly without black crush: dark={mw_dark_rust:?} base={mw_none:?}"
+        );
+        assert!(
+            mw_dark_rust[0] > mw_dark_rust[2],
+            "warm rust OverrideVertexColors must shift tint slightly warmer: dark={mw_dark_rust:?}"
+        );
+
+        // 3. Mat_MountainDistant rock/snow blend: flat upward cap blends strongly toward bright snow,
+        //    steep cliff face keeps darker rock.
+        let render_mountain = |normal: [f32; 3]| -> [u8; 4] {
+            let quad = facing_quad(normal);
+            let mut md_mat = constant_slot(MAT_MOUNTAIN_DISTANT_PATH, [1.0; 3], Blend::Opaque);
+            md_mat.constant = None;
+            md_mat.diffuse = vec![
+                DiffuseCandidate {
+                    path: MAT_MOUNTAIN_ROCK_TEXTURE.into(),
+                    priority: 100,
+                    stub: false,
+                },
+                DiffuseCandidate {
+                    path: MAT_MOUNTAIN_SNOW_TEXTURE.into(),
+                    priority: -10,
+                    stub: false,
+                },
+            ];
+            let insts = vec![Instance::new(&wm_affine)];
+            let bounds = instances_world_bounds(quad.local_bounds(), &insts);
+            let plan = DrawPlan {
+                meshes: vec![quad],
+                slots: vec![md_mat],
+                lightings: Vec::new(),
+                batches: vec![Batch {
+                    key: BatchKey {
+                        mesh: 0,
+                        section: 0,
+                        material: Some(0),
+                        lighting: None,
+                        two_sided: true,
+                        mirrored: false,
+                    },
+                    instances: insts,
+                    bounds,
+                }],
+                dynamic_placements: DetMap::new(),
+                stats: Default::default(),
+            };
+            let mut src = |p: &str| {
+                if p == MAT_MOUNTAIN_ROCK_TEXTURE {
+                    solid_tex([55, 65, 80, 255])
+                } else {
+                    solid_tex([245, 240, 235, 255])
+                }
+            };
+            let mut r = SceneRenderer::new(
+                &device,
+                &queue,
+                wgpu::TextureFormat::Rgba8UnormSrgb,
+                &plan,
+                Lighting {
+                    sun_direction: [0.0, 0.0, 1.0],
+                    sun: [0.0; 3],
+                    sky_upper: [0.45, 0.45, 0.45],
+                    sky_lower: [0.45, 0.45, 0.45],
+                    exposure: 0.75,
+                    fog: FogParams::disabled(),
+                },
+                &mut src,
+            )
+            .expect("Mat_MountainDistant renderer");
+            r.set_ink_outlines(false);
+            let rgba = r.capture(&device, &queue, (64, 64), &vp, [0.0; 3]).unwrap();
+            sample_px(&rgba, 32, 32)
+        };
+        let cliff_px = render_mountain([-1.0, 0.0, 0.0]);
+        let cap_px = render_mountain([0.0, 0.0, 1.0]);
+        assert!(
+            luma(cap_px) > luma(cliff_px) + 45.0,
+            "Mat_MountainDistant upward cap must blend to bright snow vs steep cliff rock: cap={cap_px:?} cliff={cliff_px:?}"
+        );
+
+        // 4. Synthetic allowlisted DecalActor (DMat_GrafittoBurrito) projection on a bright wall:
+        //    white atlas margins discard cleanly (wall untouched); dark center stroke paints crisp dark ink.
+        let decal_tex = || {
+            let stroke_px = [15u8, 15, 15, 255];
+            let bg_px = [255u8, 255, 255, 255];
+            let mut px = Vec::with_capacity(16 * 16 * 4);
+            for y in 0..16u32 {
+                for x in 0..16u32 {
+                    let is_stroke = (6..10).contains(&x) && (6..10).contains(&y);
+                    px.extend_from_slice(if is_stroke { &stroke_px } else { &bg_px });
+                }
+            }
+            build_rgba_tex(16, 16, &px)
+        };
+        let mut wall_mat = constant_slot("Synth.BrightWall", [1.0; 3], Blend::Opaque);
+        wall_mat.constant = None;
+        wall_mat.diffuse = vec![DiffuseCandidate {
+            path: "Tex.BrightWall".into(),
+            priority: 100,
+            stub: false,
+        }];
+        let wall_insts = vec![Instance::new(&wm_affine)];
+        let wall_bounds = instances_world_bounds(wm_quad.local_bounds(), &wall_insts);
+        let mut decal_plan = DrawPlan {
+            meshes: vec![wm_quad.clone()],
+            slots: vec![wall_mat],
+            lightings: Vec::new(),
+            batches: vec![Batch {
+                key: BatchKey {
+                    mesh: 0,
+                    section: 0,
+                    material: Some(0),
+                    lighting: None,
+                    two_sided: true,
+                    mirrored: false,
+                },
+                instances: wall_insts,
+                bounds: wall_bounds,
+            }],
+            dynamic_placements: DetMap::new(),
+            stats: Default::default(),
+        };
+        let added = append_allowlisted_decal_quads(
+            &mut decal_plan,
+            &[DecalProjection {
+                level: "Synth_P".into(),
+                material: DMAT_GRAFITTO_BURRITO_PATH.into(),
+                texture: "Prop_Decals.GraffitoBurrito_Dif".into(),
+                hit_location: [180.0, 0.0, 0.0],
+                hit_normal: [-1.0, 0.0, 0.0],
+                hit_tangent: [0.0, 1.0, 0.0],
+                hit_binormal: [0.0, 0.0, 1.0],
+                width: 140.0,
+                height: 140.0,
+                tile_x: 1.0,
+                tile_y: 1.0,
+                offset_x: 0.0,
+                offset_y: 0.0,
+                decal_rotation_deg: 0.0,
+            }],
+            &[],
+        );
+        assert_eq!(added, 1);
+        let mut decal_src = |p: &str| {
+            if p == "Prop_Decals.GraffitoBurrito_Dif" {
+                decal_tex()
+            } else {
+                solid_tex([220, 220, 220, 255])
+            }
+        };
+        let mut decal_r = SceneRenderer::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            &decal_plan,
+            Lighting::viewer(),
+            &mut decal_src,
+        )
+        .expect("Grafitto decal renderer");
+        decal_r.set_ink_outlines(false);
+        let decal_rgba = decal_r.capture(&device, &queue, (64, 64), &vp, [0.0; 3]).unwrap();
+        let wall_margin = sample_px(&decal_rgba, 12, 32);
+        let decal_bg = sample_px(&decal_rgba, 22, 32);
+        let decal_ink = sample_px(&decal_rgba, 32, 32);
+        assert_eq!(
+            decal_bg, wall_margin,
+            "white background of GrafittoBurrito_Dif must discard cleanly leaving wall untouched: bg={decal_bg:?} wall={wall_margin:?}"
+        );
+        assert!(
+            luma(decal_ink) + 50.0 < luma(wall_margin),
+            "dark stroke of GrafittoBurrito_Dif must composite crisp dark ink onto wall: ink={decal_ink:?} wall={wall_margin:?}"
+        );
+        assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
+    }
+
+    #[test]
+    fn switch_dome_emissive_renders_bloom_bright_green_over_stub_while_non_switch_stays_dark_gpu() {
+        use crate::draw::{
+            Batch, BatchKey, DiffuseCandidate, DrawPlan, Instance, MeshData, SectionRange, Vertex,
+            instances_world_bounds,
+        };
+        use crate::frame::Placement;
+        use ow_core::units::Rotator;
+
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .ok()
+        .or_else(|| {
+            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+            .ok()
+        });
+        let Some(adapter) = adapter else {
+            return;
+        };
+        let Ok((device, queue)) =
+            block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        else {
+            return;
+        };
+        let errors = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = std::sync::Arc::clone(&errors);
+        device.on_uncaptured_error(std::sync::Arc::new(move |e: wgpu::Error| {
+            if let Ok(mut list) = sink.lock() {
+                list.push(e.to_string());
+            }
+        }));
+
+        let quad = {
+            let half = 60.0f32;
+            let verts = [
+                ([0.0, -half, -half], [0.0, 0.0]),
+                ([0.0, half, -half], [1.0, 0.0]),
+                ([0.0, half, half], [1.0, 1.0]),
+                ([0.0, -half, half], [0.0, 1.0]),
+            ]
+            .map(|(position, uv)| Vertex {
+                position,
+                normal: [-1.0, 0.0, 0.0],
+                uv,
+                lightmap_uv: uv,
+            })
+            .to_vec();
+            MeshData {
+                path: "Synth.SwitchDomeQuad".into(),
+                vertices: verts,
+                indices: vec![0, 1, 2, 0, 2, 3],
+                sections: vec![SectionRange {
+                    first_index: 0,
+                    index_count: 6,
+                }],
+                lightmap_uvs: false,
+            }
+        };
+        let render_with_stub_emissive = |mat_path: &str, emissive_color: [f32; 3]| -> [u8; 4] {
+            let mut slot = constant_slot(mat_path, [1.0, 1.0, 1.0], Blend::Opaque);
+            slot.constant = None;
+            slot.diffuse = vec![DiffuseCandidate {
+                path: "Tex.DarkSwitchHousing".into(),
+                priority: 100,
+                stub: false,
+            }];
+            slot.emissive_candidates = vec![DiffuseCandidate {
+                path: "Common_Textures.Stub.StubBlack_Gray".into(),
+                priority: 100,
+                stub: true,
+            }];
+            slot.emissive_color = emissive_color;
+            let affine = Placement::new([180.0, 0.0, 0.0], Rotator::default(), 1.0, [1.0; 3])
+                .affine()
+                .unwrap();
+            let instances = vec![Instance::new(&affine)];
+            let bounds = instances_world_bounds(quad.local_bounds(), &instances);
+            let plan = DrawPlan {
+                meshes: vec![quad.clone()],
+                slots: vec![slot],
+                lightings: Vec::new(),
+                batches: vec![Batch {
+                    key: BatchKey {
+                        mesh: 0,
+                        section: 0,
+                        material: Some(0),
+                        lighting: None,
+                        two_sided: true,
+                        mirrored: false,
+                    },
+                    instances,
+                    bounds,
+                }],
+                dynamic_placements: DetMap::new(),
+                stats: Default::default(),
+            };
+            // Pitch-dark room (zero sun/sky) so only emissive can light the quad.
+            let dark_room = Lighting {
+                sun_direction: [-1.0, 0.0, 0.0],
+                sun: [0.0; 3],
+                sky_upper: [0.0; 3],
+                sky_lower: [0.0; 3],
+                exposure: 1.0,
+                fog: FogParams::disabled(),
+            };
+            let solid_tex = |bgra: [u8; 4]| -> Result<TextureAsset, String> {
+                use ow_package::package::Package;
+                use ow_package::testkit::{PackageBuilder, words};
+                let pixels = bgra.repeat(16);
+                let byte_len = u32::try_from(pixels.len()).map_err(|_| "pixel size overflow")?;
+                let mut b = PackageBuilder::new_empty();
+                b.names(["None"]);
+                let class = b.add_import("Core", "Class", 0, "Texture2D");
+                let mut payload = words(&[0]);
+                let detail = b.fname("EPixelFormat", 0);
+                let value = b.fname("PF_A8R8G8B8", 0);
+                payload.extend(b.tag_detail("Format", "ByteProperty", &detail, &value));
+                payload.extend(b.none());
+                payload.extend(vec![0u8; 16]);
+                payload.extend(words(&[1, 0, byte_len, byte_len, 0]));
+                payload.extend_from_slice(&pixels);
+                payload.extend(words(&[4, 4]));
+                b.add_export(class, "Probe", payload);
+                let package = Package::from_decoded(Default::default(), "probe".into(), b.build())
+                    .map_err(|e| e.to_string())?;
+                ow_assets::texture::read_texture(&package, 1, 4, &ow_package::props::NoArrayTypes, std::path::Path::new("."))
+                    .map_err(|e| e.to_string())
+            };
+            let mut src = |_: &str| solid_tex([12, 12, 12, 255]);
+            let mut r = SceneRenderer::new(
+                &device,
+                &queue,
+                wgpu::TextureFormat::Rgba8UnormSrgb,
+                &plan,
+                dark_room,
+                &mut src,
+            )
+            .expect("switch dome emissive renderer");
+            r.set_ink_outlines(false);
+            let cam = FlyCamera::at([0.0; 3], Rotator::default());
+            let vp = cam.view_projection(32, 32).unwrap();
+            let rgba = r.capture(&device, &queue, (32, 32), &vp, [0.0; 3]).unwrap();
+            let px = &rgba[(16 * 32 + 16) * 4..][..4];
+            [px[0], px[1], px[2], px[3]]
+        };
+
+        let green_dome = render_with_stub_emissive(
+            "Prop_Switches.Materials.Mati_Button_GreenGlow",
+            crate::material::SWITCH_DOME_GREEN_EMISSIVE,
+        );
+        let non_switch = render_with_stub_emissive(
+            "Synth.NonSwitchStubMaterial",
+            crate::material::SWITCH_DOME_GREEN_EMISSIVE,
+        );
+        assert!(
+            green_dome[1] >= 220 && green_dome[1] > green_dome[0].saturating_add(120),
+            "GenericButton green dome must emit vivid glowing neon green even with StubBlack_Gray p_emissive, got {green_dome:?}"
+        );
+        assert!(
+            non_switch[0] <= 2 && non_switch[1] <= 2 && non_switch[2] <= 2,
+            "non-switch material with stub-only p_emissive must remain dark, got {non_switch:?}"
         );
         assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
     }

@@ -38,7 +38,9 @@ use ow_object::heap::ObjectSpace;
 use ow_object::prefix::PropertyPrefix;
 use ow_object::value::Value;
 use ow_package::PackageId;
-use ow_package::props::NoArrayTypes;
+use ow_package::package::Package;
+use ow_package::props::{self, NoArrayTypes, PropEntry, PropValue};
+use ow_package::schema::SchemaTyper;
 
 use crate::anim::pose::{Skeleton, Wrap};
 use crate::anim::skin;
@@ -46,8 +48,9 @@ use crate::draw::{
     Batch, BatchKey, DiffuseCandidate, DrawPlan, Instance, MaterialSlot, MeshData, SectionRange,
     Vertex,
 };
+use crate::fast_travel_station::build_posed_mesh;
 use crate::frame::{Affine, Placement, component_to_world};
-use crate::material::{Blend, DEFAULT_CLIP};
+use crate::material::{Blend, DEFAULT_CLIP, cap_texture_asset_mips};
 use crate::scene::{self, Scene};
 
 /// Sublevel package holding Sanctuary's central pillar actor, mesh, animation set, and textures.
@@ -1036,6 +1039,1145 @@ fn linear_color_rgba(space: &ObjectSpace, val: &Value) -> Option<[f32; 4]> {
     ])
 }
 
+// ------------------------------------------------------------------------------------------------ Sanctuary_Px cloth banners, Moxxi slot machines & pylons
+
+/// Level actor path prefix in cooked UE3 map packages.
+const PROP_LEVEL_PREFIX: &str = "TheWorld.PersistentLevel.";
+/// Sublevel package holding Sanctuary's PhysX cloth banners, streamers, and tarps.
+pub const CLOTH_LEVEL: &str = "Sanctuary_Px";
+/// Synthetic texture-key prefix served from [`SanctuarySkeletalProps::textures`].
+pub const SKELETAL_PROP_TEXTURE_PREFIX: &str = "__sanctuary_props__/";
+
+/// `SkeletalMesh` path for Moxxi's bar slot machines (`Sanctuary_Dynamic`).
+pub const SLOT_MACHINE_MESH_PATH: &str = "Prop_Machines.Meshes.Skel_SlotMachine";
+/// `InteractiveObjectDefinition` path for Moxxi's bar slot machines (`Sanctuary_Dynamic`).
+pub const SLOT_MACHINE_IO_DEF_PATH: &str = "gd_slotmachine.SlotMachine";
+/// `SkeletalMesh` path for Sanctuary shield pylon fuel cells (`Sanctuary_Dynamic`).
+pub const PYLON_FUEL_CELL_MESH_PATH: &str = "Prop_SancBuildings_02.Meshes.Skel_SanctuaryPylon_FuelCell";
+/// `SkeletalMesh` path for Sanctuary's shield generator (`Sanctuary_Dynamic`).
+pub const SHIELD_GENERATOR_MESH_PATH: &str = "Prop_SancBuildings_02.Meshes.Skel_SanctuaryShieldGenerator";
+
+/// `Sanctuary_Px` cloth banner & streamer `SkeletalMesh` object paths.
+pub const CLOTH_BANNER_MESHES: &[&str] = &[
+    "Prop_Flags_Px.Meshes.ResistanceBanner02_Cloth",
+    "Prop_Flags_Px.Meshes.ResistanceBanner_03_Cloth",
+    "Prop_Flags_Px.Meshes.RaceStreamersNoPoles_Cloth",
+    "Prop_Flags_Px.Meshes.NewStreamers_03",
+];
+
+/// `Sanctuary_Px` cloth tarp `SkeletalMesh` object paths.
+pub const CLOTH_TARP_MESHES: &[&str] = &[
+    "Prop_Tarps_Px.Meshes.BanditHouse_Cloth",
+    "Prop_Tarps_Px.Meshes.BanditHouseExt_BrownCloth",
+    "Prop_Tarps_Px.Meshes.FlatTarp_Cloth",
+    "Prop_Tarps_Px.Meshes.FlatTarp_Cloth_Loose",
+];
+
+/// Maximum texture dimension (px) when decoding skeletal prop diffuse textures (`UNVERIFIED`).
+const SKELETAL_PROP_TEXTURE_MAX_DIM: u32 = 512;
+/// Subtle clean-room cyan emissive accent on Sanctuary power-core / pylon glow slots (`UNVERIFIED`).
+const PYLON_GLOW_EMISSIVE: [f32; 3] = [0.20, 0.72, 1.05];
+
+/// Category of static-posed Sanctuary skeletal prop managed by [`SanctuarySkeletalProps`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SanctuarySkeletalPropKind {
+    /// Crimson Raider banners and race streamers from `Sanctuary_Px.upk` (two-sided, masked/opaque, non-solid).
+    ClothBanner,
+    /// Overhead / exterior cloth tarps from `Sanctuary_Px.upk` (two-sided, non-solid).
+    ClothTarp,
+    /// Moxxi's bar slot machines (`Prop_Machines.Meshes.Skel_SlotMachine` in `Sanctuary_Dynamic`, solid).
+    SlotMachine,
+    /// Sanctuary shield pylon fuel cells (`Skel_SanctuaryPylon_FuelCell` in `Sanctuary_Dynamic`, solid).
+    PylonFuelCell,
+    /// Sanctuary shield generator (`Skel_SanctuaryShieldGenerator` in `Sanctuary_Dynamic`, solid).
+    ShieldGenerator,
+}
+
+impl SanctuarySkeletalPropKind {
+    /// True when the prop should emit solid movement collision brushes (cloth banners and tarps are non-solid).
+    pub const fn is_solid(self) -> bool {
+        matches!(
+            self,
+            SanctuarySkeletalPropKind::SlotMachine
+                | SanctuarySkeletalPropKind::PylonFuelCell
+                | SanctuarySkeletalPropKind::ShieldGenerator
+        )
+    }
+
+    /// True when the prop is a PhysX cloth banner, streamer, or tarp from `Sanctuary_Px`.
+    pub const fn is_cloth(self) -> bool {
+        matches!(
+            self,
+            SanctuarySkeletalPropKind::ClothBanner | SanctuarySkeletalPropKind::ClothTarp
+        )
+    }
+}
+
+/// Resolved material appearance for one skeletal prop material path (`UNVERIFIED` host approximation).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SkeletalPropMaterialSpec {
+    pub material_path: String,
+    pub texture_key: Option<String>,
+    pub blend: Blend,
+    pub two_sided: bool,
+    pub diffuse_tint: [f32; 3],
+    pub emissive_color: [f32; 3],
+}
+
+impl SkeletalPropMaterialSpec {
+    fn to_material_slot(&self) -> MaterialSlot {
+        let diffuse = match self.texture_key.as_deref() {
+            Some(key) if !key.is_empty() => vec![DiffuseCandidate {
+                path: key.to_string(),
+                priority: 100,
+                stub: false,
+            }],
+            _ => Vec::new(),
+        };
+        let constant = diffuse.is_empty().then_some(self.diffuse_tint);
+        MaterialSlot {
+            path: self.material_path.clone(),
+            diffuse,
+            constant,
+            blend: self.blend,
+            unlit: false,
+            clip: DEFAULT_CLIP,
+            sky: None,
+            normal_candidates: Vec::new(),
+            emissive_candidates: Vec::new(),
+            specular_candidates: Vec::new(),
+            diffuse_tint: self.diffuse_tint,
+            emissive_color: self.emissive_color,
+            specular_color: crate::material::DEFAULT_DIELECTRIC_SPECULAR_COLOR,
+            specular_power: crate::material::DEFAULT_SPECULAR_POWER,
+            snow_overlay: [0.0; 4],
+        }
+    }
+}
+
+/// Decoded static-posed LOD 0 skeletal mesh entry owned by [`SanctuarySkeletalProps`].
+#[derive(Debug, Clone)]
+pub struct DecodedSkeletalPropMesh {
+    pub mesh_path: String,
+    pub mesh: MeshData,
+    pub section_slots: Vec<usize>,
+    pub default_materials: Vec<String>,
+    pub local_positions: Vec<[f32; 3]>,
+}
+
+/// One placed static-posed Sanctuary skeletal prop instance (cloth banner/tarp, slot machine, pylon, or shield generator).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlacedSkeletalProp {
+    pub level: String,
+    pub actor_path: String,
+    pub mesh_path: String,
+    pub kind: SanctuarySkeletalPropKind,
+    pub world_affine: Affine,
+    pub world_aabb: Aabb,
+    /// Per-slot material path overrides from the placed component or `InteractiveObjectDefinition`.
+    pub material_overrides: Vec<Option<String>>,
+}
+
+/// Collection of static-posed Sanctuary skeletal props beyond the central monolith:
+/// - `Sanctuary_Px.upk` Crimson Raider cloth banners, race streamers, and tarps
+///   (`ResistanceBanner02_Cloth`, `ResistanceBanner_03_Cloth`, `RaceStreamersNoPoles_Cloth`,
+///   `NewStreamers_03`, `BanditHouse_Cloth`, `BanditHouseExt_BrownCloth`, `FlatTarp_Cloth`,
+///   `FlatTarp_Cloth_Loose`)
+/// - Moxxi's bar slot machines (`Prop_Machines.Meshes.Skel_SlotMachine`)
+/// - Sanctuary shield pylons & shield generator (`Skel_SanctuaryPylon_FuelCell`,
+///   `Skel_SanctuaryShieldGenerator`)
+///
+/// **Status:** Static bind-pose evaluation, cloth material/tint approximations, and solid collision
+/// filtering are clean-room host approximations (**UNVERIFIED** in the running game).
+#[derive(Debug, Clone, Default)]
+pub struct SanctuarySkeletalProps {
+    meshes: DetMap<String, DecodedSkeletalPropMesh>,
+    materials: DetMap<String, SkeletalPropMaterialSpec>,
+    props: Vec<PlacedSkeletalProp>,
+    pub textures: DetMap<String, TextureAsset>,
+}
+
+impl SanctuarySkeletalProps {
+    /// Empty skeletal-prop collection with zero meshes, placements, or textures.
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    /// Constructs a synthetic [`SanctuarySkeletalProps`] collection for clean-room unit tests.
+    pub fn from_synthetic(
+        meshes: Vec<DecodedSkeletalPropMesh>,
+        materials: Vec<SkeletalPropMaterialSpec>,
+        mut props: Vec<PlacedSkeletalProp>,
+        textures: DetMap<String, TextureAsset>,
+    ) -> Self {
+        let mut mesh_map = DetMap::new();
+        for m in meshes {
+            mesh_map.insert(m.mesh_path.to_ascii_lowercase(), m);
+        }
+        let mut mat_map = DetMap::new();
+        for mat in materials {
+            mat_map.insert(mat.material_path.to_ascii_lowercase(), mat);
+        }
+        props.sort_by(|a, b| {
+            a.kind
+                .cmp(&b.kind)
+                .then_with(|| a.level.cmp(&b.level))
+                .then_with(|| a.actor_path.cmp(&b.actor_path))
+        });
+        Self {
+            meshes: mesh_map,
+            materials: mat_map,
+            props,
+            textures,
+        }
+    }
+
+    /// Discovers and natively decodes `Sanctuary_Px` cloth banners/tarps, Moxxi's `Skel_SlotMachine`,
+    /// `Skel_SanctuaryPylon_FuelCell`, and `Skel_SanctuaryShieldGenerator` from the loaded levels in `scene`.
+    ///
+    /// Gracefully returns an empty collection on non-Sanctuary or synthetic scenes where none of these
+    /// exports exist.
+    pub fn load_from_scene(scene: &Scene, defs: &DefStore) -> Self {
+        let tfc_root = scene.assets.tfc_root.as_path();
+        let mut pkgs: Vec<(&str, &Package)> = Vec::with_capacity(scene.levels.len());
+        for level in &scene.levels {
+            pkgs.push((level.name.as_str(), defs.packages().get(level.package)));
+        }
+
+        let mut raw_placements: Vec<RawPropPlacement> = Vec::new();
+        for &(level_name, pkg) in &pkgs {
+            if level_name.eq_ignore_ascii_case(CLOTH_LEVEL) {
+                scan_sanctuary_px_cloth_actors(pkg, level_name, &mut raw_placements);
+            }
+            scan_dynamic_skeletal_prop_actors(pkg, level_name, &mut raw_placements);
+        }
+
+        if raw_placements.is_empty() {
+            return Self::empty();
+        }
+
+        let mut meshes: DetMap<String, DecodedSkeletalPropMesh> = DetMap::new();
+        let mut materials: DetMap<String, SkeletalPropMaterialSpec> = DetMap::new();
+        let mut textures: DetMap<String, TextureAsset> = DetMap::new();
+        let mut tex_path_to_key: DetMap<String, String> = DetMap::new();
+        let mut props = Vec::new();
+
+        for raw in raw_placements {
+            let mesh_key = raw.mesh_path.to_ascii_lowercase();
+            if !meshes.contains_key(&mesh_key) {
+                if let Some(decoded) = decode_skeletal_prop_mesh(&pkgs, &raw.mesh_path) {
+                    meshes.insert(mesh_key.clone(), decoded);
+                } else {
+                    continue;
+                }
+            }
+            let Some(decoded_mesh) = meshes.get(&mesh_key) else {
+                continue;
+            };
+            let Some(world_aabb) = Aabb::from_transformed_points(&decoded_mesh.local_positions, &raw.world_affine)
+            else {
+                continue;
+            };
+
+            // Resolve default mesh materials and per-instance overrides.
+            let slot_count = decoded_mesh
+                .default_materials
+                .len()
+                .max(raw.material_overrides.len())
+                .max(1);
+            for slot_idx in 0..slot_count {
+                let effective_mat = raw
+                    .material_overrides
+                    .get(slot_idx)
+                    .and_then(|o| o.as_deref())
+                    .or_else(|| decoded_mesh.default_materials.get(slot_idx).map(String::as_str));
+                let Some(mat_path) = effective_mat.filter(|p| !p.is_empty()) else {
+                    continue;
+                };
+                let mat_key = mat_path.to_ascii_lowercase();
+                if !materials.contains_key(&mat_key) {
+                    let spec = resolve_skeletal_prop_material(
+                        &pkgs,
+                        tfc_root,
+                        mat_path,
+                        raw.kind,
+                        &mut tex_path_to_key,
+                        &mut textures,
+                    );
+                    materials.insert(mat_key, spec);
+                }
+            }
+
+            props.push(PlacedSkeletalProp {
+                level: raw.level,
+                actor_path: raw.actor_path,
+                mesh_path: raw.mesh_path,
+                kind: raw.kind,
+                world_affine: raw.world_affine,
+                world_aabb,
+                material_overrides: raw.material_overrides,
+            });
+        }
+
+        props.sort_by(|a, b| {
+            a.kind
+                .cmp(&b.kind)
+                .then_with(|| a.level.cmp(&b.level))
+                .then_with(|| a.actor_path.cmp(&b.actor_path))
+        });
+
+        Self {
+            meshes,
+            materials,
+            props,
+            textures,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.props.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.props.is_empty()
+    }
+
+    pub fn props(&self) -> &[PlacedSkeletalProp] {
+        &self.props
+    }
+
+    pub fn mesh_count(&self) -> usize {
+        self.meshes.len()
+    }
+
+    pub fn textures(&self) -> &DetMap<String, TextureAsset> {
+        &self.textures
+    }
+
+    pub fn count_by_kind(&self, kind: SanctuarySkeletalPropKind) -> usize {
+        self.props.iter().filter(|p| p.kind == kind).count()
+    }
+
+    /// Concise startup log summary of discovered Sanctuary cloth banners, tarps, slot machines, and pylons.
+    pub fn summary(&self) -> String {
+        format!(
+            "sanctuary skeletal props: {} placed ({} cloth banners, {} cloth tarps, {} slot machines, {} pylons, {} shield gen; {} meshes, {} textures)",
+            self.props.len(),
+            self.count_by_kind(SanctuarySkeletalPropKind::ClothBanner),
+            self.count_by_kind(SanctuarySkeletalPropKind::ClothTarp),
+            self.count_by_kind(SanctuarySkeletalPropKind::SlotMachine),
+            self.count_by_kind(SanctuarySkeletalPropKind::PylonFuelCell),
+            self.count_by_kind(SanctuarySkeletalPropKind::ShieldGenerator),
+            self.meshes.len(),
+            self.textures.len(),
+        )
+    }
+
+    /// Appends every decoded static-posed skeletal prop mesh, material slot, and placed instance batch onto
+    /// `plan` without disturbing existing batch or dynamic-placement indices.
+    ///
+    /// Graceful no-op when `self` is empty or a placement's mesh is absent.
+    pub fn append_to_draw_plan(&self, plan: &mut DrawPlan) {
+        if self.props.is_empty() || self.meshes.is_empty() {
+            return;
+        }
+
+        let mut mesh_ids: DetMap<String, u32> = DetMap::new();
+        let mut mat_slot_ids: DetMap<String, (Option<u32>, Blend, bool)> = DetMap::new();
+
+        for prop in &self.props {
+            let mesh_key = prop.mesh_path.to_ascii_lowercase();
+            let Some(decoded) = self.meshes.get(&mesh_key) else {
+                continue;
+            };
+            if decoded.mesh.vertices.is_empty()
+                || decoded.mesh.indices.is_empty()
+                || decoded.mesh.sections.is_empty()
+            {
+                continue;
+            }
+            let mesh_id = match mesh_ids.get(&mesh_key) {
+                Some(&id) => id,
+                None => {
+                    let Ok(id) = u32::try_from(plan.meshes.len()) else {
+                        continue;
+                    };
+                    plan.meshes.push(decoded.mesh.clone());
+                    mesh_ids.insert(mesh_key.clone(), id);
+                    id
+                }
+            };
+
+            let mirrored = prop.world_affine.mirrors();
+            let instance = Instance::new(&prop.world_affine);
+            let mut added_sections = 0usize;
+
+            for (sec_idx, section) in decoded.mesh.sections.iter().enumerate() {
+                if section.index_count == 0 {
+                    continue;
+                }
+                let Ok(sec_u32) = u32::try_from(sec_idx) else {
+                    continue;
+                };
+                let slot_idx = decoded.section_slots.get(sec_idx).copied().unwrap_or(sec_idx);
+                let mat_path = prop
+                    .material_overrides
+                    .get(slot_idx)
+                    .and_then(|o| o.as_deref())
+                    .or_else(|| decoded.default_materials.get(slot_idx).map(String::as_str))
+                    .unwrap_or("Prop_SancProps.Fallback");
+                let mat_key = mat_path.to_ascii_lowercase();
+
+                let (mat_id, blend, two_sided) = *mat_slot_ids.entry(mat_key.clone()).or_insert_with(|| {
+                    let spec = self.materials.get(&mat_key).cloned().unwrap_or_else(|| {
+                        SkeletalPropMaterialSpec {
+                            material_path: mat_path.to_string(),
+                            texture_key: None,
+                            blend: Blend::Opaque,
+                            two_sided: prop.kind.is_cloth(),
+                            diffuse_tint: [0.65, 0.65, 0.65],
+                            emissive_color: [0.0, 0.0, 0.0],
+                        }
+                    });
+                    let slot = spec.to_material_slot();
+                    let id = u32::try_from(plan.slots.len()).ok();
+                    plan.slots.push(slot);
+                    (id, spec.blend, spec.two_sided || prop.kind.is_cloth())
+                });
+
+                plan.batches.push(Batch::new(
+                    BatchKey {
+                        mesh: mesh_id,
+                        section: sec_u32,
+                        material: mat_id,
+                        lighting: None,
+                        two_sided,
+                        mirrored,
+                    },
+                    vec![instance],
+                    Some((prop.world_aabb.min, prop.world_aabb.max)),
+                ));
+                let blend_idx = match blend {
+                    Blend::Opaque => 0,
+                    Blend::Masked => 1,
+                    Blend::Translucent => 2,
+                    Blend::Additive => 3,
+                    Blend::Modulate => 4,
+                };
+                if blend_idx < plan.stats.by_blend.len() {
+                    plan.stats.by_blend[blend_idx] += 1;
+                }
+                added_sections += 1;
+            }
+
+            if added_sections > 0 {
+                plan.stats.drawn += 1;
+                plan.stats.instances += added_sections;
+            }
+        }
+    }
+
+    /// Builds world-space collision brushes for solid skeletal props (`SlotMachine`, `PylonFuelCell`,
+    /// `ShieldGenerator`), skipping non-solid hanging cloth banners and tarps.
+    pub fn collision_brushes(&self, source: u32) -> Vec<Brush> {
+        let mut brushes = Vec::new();
+        for prop in &self.props {
+            if !prop.kind.is_solid() {
+                continue;
+            }
+            let Some(decoded) = self.meshes.get(&prop.mesh_path.to_ascii_lowercase()) else {
+                continue;
+            };
+            if decoded.mesh.vertices.is_empty() || decoded.mesh.indices.len() < 3 {
+                continue;
+            }
+            let world_pts: Vec<[f64; 3]> = decoded
+                .mesh
+                .vertices
+                .iter()
+                .map(|v| {
+                    prop.world_affine.point([
+                        f64::from(v.position[0]),
+                        f64::from(v.position[1]),
+                        f64::from(v.position[2]),
+                    ])
+                })
+                .collect();
+            for tri in decoded.mesh.indices.chunks_exact(3) {
+                let (Some(&a), Some(&b), Some(&c)) = (
+                    world_pts.get(tri[0] as usize),
+                    world_pts.get(tri[1] as usize),
+                    world_pts.get(tri[2] as usize),
+                ) else {
+                    continue;
+                };
+                if let Ok(brush) = Brush::from_triangle(a, b, c, source) {
+                    brushes.push(brush);
+                }
+            }
+        }
+        brushes
+    }
+}
+
+/// Convenience entry point appending static-posed Sanctuary cloth banners/tarps, Moxxi slot machines,
+/// and Sanctuary shield pylons / shield generator onto `plan` (keeping [`SanctuaryPillar::append_to_draw_plan`]
+/// 100% backwards-compatible).
+pub fn append_sanctuary_skeletal_props_to_draw_plan(
+    props: &SanctuarySkeletalProps,
+    plan: &mut DrawPlan,
+) {
+    props.append_to_draw_plan(plan);
+}
+
+struct RawPropPlacement {
+    level: String,
+    actor_path: String,
+    mesh_path: String,
+    kind: SanctuarySkeletalPropKind,
+    world_affine: Affine,
+    material_overrides: Vec<Option<String>>,
+}
+
+fn skeletal_prop_typer() -> SchemaTyper {
+    let mut typer = SchemaTyper::new_empty();
+    let _ = typer.add_text(
+        "Materials=ObjectProperty\n\
+         TextureParameterValues=StructProperty:TextureParameterValue\n\
+         VectorParameterValues=StructProperty:VectorParameterValue\n\
+         ScalarParameterValues=StructProperty:ScalarParameterValue\n",
+    );
+    typer
+}
+
+fn classify_cloth_mesh(mesh_path: &str) -> Option<SanctuarySkeletalPropKind> {
+    if CLOTH_BANNER_MESHES
+        .iter()
+        .any(|p| p.eq_ignore_ascii_case(mesh_path))
+    {
+        return Some(SanctuarySkeletalPropKind::ClothBanner);
+    }
+    if CLOTH_TARP_MESHES
+        .iter()
+        .any(|p| p.eq_ignore_ascii_case(mesh_path))
+    {
+        return Some(SanctuarySkeletalPropKind::ClothTarp);
+    }
+    let lower = mesh_path.to_ascii_lowercase();
+    if lower.contains("_cloth") || lower.contains("banner") || lower.contains("streamer") {
+        if lower.contains("tarp") || lower.contains("bandithouse") {
+            Some(SanctuarySkeletalPropKind::ClothTarp)
+        } else {
+            Some(SanctuarySkeletalPropKind::ClothBanner)
+        }
+    } else {
+        None
+    }
+}
+
+fn classify_dynamic_skeletal_mesh(mesh_path: &str) -> Option<SanctuarySkeletalPropKind> {
+    if mesh_path.eq_ignore_ascii_case(SLOT_MACHINE_MESH_PATH) {
+        Some(SanctuarySkeletalPropKind::SlotMachine)
+    } else if mesh_path.eq_ignore_ascii_case(PYLON_FUEL_CELL_MESH_PATH) {
+        Some(SanctuarySkeletalPropKind::PylonFuelCell)
+    } else if mesh_path.eq_ignore_ascii_case(SHIELD_GENERATOR_MESH_PATH) {
+        Some(SanctuarySkeletalPropKind::ShieldGenerator)
+    } else {
+        None
+    }
+}
+
+fn prop_entry_vec3(entries: &[PropEntry], name: &str) -> Option<[f32; 3]> {
+    let PropValue::Struct { fields, .. } = &entries.iter().find(|e| e.name.eq_ignore_ascii_case(name))?.value else {
+        return None;
+    };
+    let axis = |k: &str, idx: usize| -> Option<f32> {
+        if let Some(f) = fields.iter().find(|f| f.name == k)
+            && let PropValue::Float(v) = f.value
+        {
+            return Some(v);
+        }
+        if let Some(f) = fields.get(idx)
+            && let PropValue::Float(v) = f.value
+        {
+            return Some(v);
+        }
+        None
+    };
+    let x = axis("X", 0)?;
+    let y = axis("Y", 1)?;
+    let z = axis("Z", 2)?;
+    (x.is_finite() && y.is_finite() && z.is_finite()).then_some([x, y, z])
+}
+
+fn prop_entry_rotator(entries: &[PropEntry], name: &str) -> Option<Rotator> {
+    let PropValue::Struct { fields, .. } = &entries.iter().find(|e| e.name.eq_ignore_ascii_case(name))?.value else {
+        return None;
+    };
+    let axis = |k: &str, idx: usize| -> Option<i32> {
+        if let Some(f) = fields.iter().find(|f| f.name == k)
+            && let PropValue::Int(v) = f.value
+        {
+            return Some(v);
+        }
+        if let Some(f) = fields.get(idx)
+            && let PropValue::Int(v) = f.value
+        {
+            return Some(v);
+        }
+        None
+    };
+    Some(Rotator {
+        pitch: axis("Pitch", 0)?,
+        yaw: axis("Yaw", 1)?,
+        roll: axis("Roll", 2)?,
+    })
+}
+
+fn prop_entry_f32(entries: &[PropEntry], name: &str) -> Option<f32> {
+    match entries.iter().find(|e| e.name.eq_ignore_ascii_case(name))?.value {
+        PropValue::Float(v) if v.is_finite() => Some(v),
+        _ => None,
+    }
+}
+
+fn prop_entry_bool(entries: &[PropEntry], name: &str) -> Option<bool> {
+    match entries.iter().find(|e| e.name.eq_ignore_ascii_case(name))?.value {
+        PropValue::Bool(v) => Some(v),
+        _ => None,
+    }
+}
+
+fn prop_entry_object(entries: &[PropEntry], name: &str) -> Option<i32> {
+    match entries.iter().find(|e| e.name.eq_ignore_ascii_case(name))?.value {
+        PropValue::Object(r) if r != 0 => Some(r),
+        _ => None,
+    }
+}
+
+fn prop_entry_materials(pkg: &Package, entries: &[PropEntry]) -> Vec<Option<String>> {
+    let Some(PropValue::Array(items)) = entries
+        .iter()
+        .find(|e| e.name.eq_ignore_ascii_case("Materials"))
+        .map(|e| &e.value)
+    else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .map(|item| match *item {
+            PropValue::Object(r) if r != 0 => pkg.path_of(r).ok(),
+            _ => None,
+        })
+        .collect()
+}
+
+fn read_component_entries(pkg: &Package, comp_idx: i32, typer: &SchemaTyper) -> Option<Vec<PropEntry>> {
+    for prefix in [
+        PropertyPrefix::Component.bytes(),
+        PropertyPrefix::Template.bytes(),
+        PropertyPrefix::Ordinary.bytes(),
+    ] {
+        if let Ok(walked) = props::read_tagged(pkg, comp_idx, prefix, typer)
+            && !walked.entries.is_empty()
+        {
+            return Some(walked.entries);
+        }
+    }
+    None
+}
+
+fn placement_from_actor_entries(entries: &[PropEntry]) -> Option<Placement> {
+    let location = prop_entry_vec3(entries, "Location")?;
+    let rotation = prop_entry_rotator(entries, "Rotation").unwrap_or_default();
+    let draw_scale = prop_entry_f32(entries, "DrawScale").unwrap_or(1.0);
+    let draw_scale3d = prop_entry_vec3(entries, "DrawScale3D").unwrap_or([1.0, 1.0, 1.0]);
+    Some(Placement::new(location, rotation, draw_scale, draw_scale3d))
+}
+
+fn placement_from_component_entries(entries: &[PropEntry]) -> Placement {
+    let translation = prop_entry_vec3(entries, "Translation").unwrap_or([0.0; 3]);
+    let rotation = prop_entry_rotator(entries, "Rotation").unwrap_or_default();
+    let scale = prop_entry_f32(entries, "Scale").unwrap_or(1.0);
+    let scale3d = prop_entry_vec3(entries, "Scale3D").unwrap_or([1.0, 1.0, 1.0]);
+    Placement::new(translation, rotation, scale, scale3d)
+}
+
+/// Scans `Sanctuary_Px.upk` for placed `Engine.SkeletalMeshActor` cloth banners, streamers, and tarps.
+fn scan_sanctuary_px_cloth_actors(pkg: &Package, level_name: &str, out: &mut Vec<RawPropPlacement>) {
+    let typer = skeletal_prop_typer();
+    let export_count = i32::try_from(pkg.exports.len()).unwrap_or(i32::MAX);
+
+    // Map each actor export index to its child SkeletalMeshComponent export index.
+    let mut comp_by_actor: DetMap<i32, i32> = DetMap::new();
+    for idx in 1..=export_count {
+        let Ok(entry) = pkg.object(idx) else {
+            continue;
+        };
+        if entry.class == 0 || entry.outer <= 0 {
+            continue;
+        }
+        let Ok(cls) = pkg.path_of(entry.class) else {
+            continue;
+        };
+        if cls.ends_with("SkeletalMeshComponent") {
+            comp_by_actor.entry(entry.outer).or_insert(idx);
+        }
+    }
+
+    for idx in 1..=export_count {
+        let Ok(entry) = pkg.object(idx) else {
+            continue;
+        };
+        if entry.class == 0 {
+            continue;
+        }
+        let Ok(cls) = pkg.path_of(entry.class) else {
+            continue;
+        };
+        if !cls.ends_with("SkeletalMeshActor") {
+            continue;
+        }
+        let Ok(actor_path) = pkg.path_of(idx) else {
+            continue;
+        };
+        if !actor_path.starts_with(PROP_LEVEL_PREFIX) {
+            continue;
+        }
+        let Ok(actor_tagged) = props::read_tagged(pkg, idx, PropertyPrefix::PlacedActor.bytes(), &typer) else {
+            continue;
+        };
+        if prop_entry_bool(&actor_tagged.entries, "bHidden").unwrap_or(false) {
+            continue;
+        }
+        let Some(actor_place) = placement_from_actor_entries(&actor_tagged.entries) else {
+            continue;
+        };
+        let Some(comp_idx) = prop_entry_object(&actor_tagged.entries, "SkeletalMeshComponent")
+            .filter(|&r| r > 0)
+            .or_else(|| comp_by_actor.get(&idx).copied())
+        else {
+            continue;
+        };
+        let Some(comp_entries) = read_component_entries(pkg, comp_idx, &typer) else {
+            continue;
+        };
+        if prop_entry_bool(&comp_entries, "HiddenGame").unwrap_or(false) {
+            continue;
+        }
+        let Some(mesh_ref) = prop_entry_object(&comp_entries, "SkeletalMesh") else {
+            continue;
+        };
+        let Ok(mesh_path) = pkg.path_of(mesh_ref) else {
+            continue;
+        };
+        let Some(kind) = classify_cloth_mesh(&mesh_path) else {
+            continue;
+        };
+        let comp_place = placement_from_component_entries(&comp_entries);
+        let Some(world_affine) = component_to_world(&comp_place, &actor_place) else {
+            continue;
+        };
+        let material_overrides = prop_entry_materials(pkg, &comp_entries);
+        out.push(RawPropPlacement {
+            level: level_name.to_string(),
+            actor_path,
+            mesh_path,
+            kind,
+            world_affine,
+            material_overrides,
+        });
+    }
+}
+
+struct IoSkeletalSpec {
+    mesh_path: String,
+    kind: SanctuarySkeletalPropKind,
+    comp_place: Placement,
+    material_overrides: Vec<Option<String>>,
+}
+
+/// Scans `Sanctuary_Dynamic` (or any loaded sublevel) for Moxxi's `Pop_SlotMachine` opportunity points
+/// and `WillowInteractiveObject` actors backed by `Skel_SanctuaryPylon_FuelCell` or `Skel_SanctuaryShieldGenerator`.
+fn scan_dynamic_skeletal_prop_actors(pkg: &Package, level_name: &str, out: &mut Vec<RawPropPlacement>) {
+    let typer = skeletal_prop_typer();
+    let export_count = i32::try_from(pkg.exports.len()).unwrap_or(i32::MAX);
+
+    // 1. Index child SkeletalMeshComponents owned by InteractiveObjectDefinition exports in this package.
+    let mut io_specs_by_def_idx: DetMap<i32, IoSkeletalSpec> = DetMap::new();
+    let mut slot_machine_spec: Option<IoSkeletalSpec> = None;
+
+    for idx in 1..=export_count {
+        let Ok(entry) = pkg.object(idx) else {
+            continue;
+        };
+        if entry.class == 0 || entry.outer <= 0 {
+            continue;
+        }
+        let Ok(cls) = pkg.path_of(entry.class) else {
+            continue;
+        };
+        if !cls.ends_with("SkeletalMeshComponent") {
+            continue;
+        }
+        let Some(comp_entries) = read_component_entries(pkg, idx, &typer) else {
+            continue;
+        };
+        let Some(mesh_ref) = prop_entry_object(&comp_entries, "SkeletalMesh") else {
+            continue;
+        };
+        let Ok(mesh_path) = pkg.path_of(mesh_ref) else {
+            continue;
+        };
+        let Some(kind) = classify_dynamic_skeletal_mesh(&mesh_path) else {
+            continue;
+        };
+        let comp_place = placement_from_component_entries(&comp_entries);
+        let material_overrides = prop_entry_materials(pkg, &comp_entries);
+        let spec = IoSkeletalSpec {
+            mesh_path,
+            kind,
+            comp_place,
+            material_overrides,
+        };
+        if kind == SanctuarySkeletalPropKind::SlotMachine {
+            if slot_machine_spec.is_none()
+                || pkg
+                    .path_of(entry.outer)
+                    .ok()
+                    .is_some_and(|p| p.eq_ignore_ascii_case(SLOT_MACHINE_IO_DEF_PATH))
+            {
+                slot_machine_spec = Some(IoSkeletalSpec {
+                    mesh_path: spec.mesh_path.clone(),
+                    kind: spec.kind,
+                    comp_place: spec.comp_place,
+                    material_overrides: spec.material_overrides.clone(),
+                });
+            }
+        }
+        // Prefer glowing/powered pylon material override when an IO definition has both off & on components.
+        let replace = match io_specs_by_def_idx.get(&entry.outer) {
+            None => true,
+            Some(_) => spec.material_overrides.iter().any(|m| {
+                m.as_deref()
+                    .is_some_and(|p| p.to_ascii_lowercase().contains("glow") || p.to_ascii_lowercase().contains("shieldgenerator"))
+            }),
+        };
+        if replace {
+            io_specs_by_def_idx.insert(entry.outer, spec);
+        }
+    }
+
+    if io_specs_by_def_idx.is_empty() && slot_machine_spec.is_none() {
+        return;
+    }
+
+    // 2. Scan placed WillowInteractiveObject and WillowPopulationOpportunityPoint actors.
+    for idx in 1..=export_count {
+        let Ok(entry) = pkg.object(idx) else {
+            continue;
+        };
+        if entry.class == 0 {
+            continue;
+        }
+        let Ok(cls) = pkg.path_of(entry.class) else {
+            continue;
+        };
+        let is_io = cls.ends_with("WillowInteractiveObject");
+        let is_pop = cls.ends_with("PopulationOpportunityPoint");
+        if !is_io && !is_pop {
+            continue;
+        }
+        let Ok(actor_path) = pkg.path_of(idx) else {
+            continue;
+        };
+        if !actor_path.starts_with(PROP_LEVEL_PREFIX) {
+            continue;
+        }
+        let Ok(actor_tagged) = props::read_tagged(pkg, idx, PropertyPrefix::PlacedActor.bytes(), &typer) else {
+            continue;
+        };
+        if prop_entry_bool(&actor_tagged.entries, "bHidden").unwrap_or(false) {
+            continue;
+        }
+        let Some(actor_place) = placement_from_actor_entries(&actor_tagged.entries) else {
+            continue;
+        };
+
+        if is_io {
+            let Some(def_ref) = prop_entry_object(&actor_tagged.entries, "InteractiveObjectDefinition") else {
+                continue;
+            };
+            let Some(spec) = io_specs_by_def_idx.get(&def_ref) else {
+                continue;
+            };
+            let Some(world_affine) = component_to_world(&spec.comp_place, &actor_place) else {
+                continue;
+            };
+            out.push(RawPropPlacement {
+                level: level_name.to_string(),
+                actor_path,
+                mesh_path: spec.mesh_path.clone(),
+                kind: spec.kind,
+                world_affine,
+                material_overrides: spec.material_overrides.clone(),
+            });
+        } else if is_pop {
+            let Some(pop_ref) = prop_entry_object(&actor_tagged.entries, "PopulationDef") else {
+                continue;
+            };
+            let Ok(pop_path) = pkg.path_of(pop_ref) else {
+                continue;
+            };
+            if !pop_path.to_ascii_lowercase().contains("pop_slotmachine") {
+                continue;
+            }
+            let comp_place = slot_machine_spec
+                .as_ref()
+                .map(|s| s.comp_place)
+                .unwrap_or_else(|| Placement::new([0.0; 3], Rotator::default(), 1.0, [1.0, 1.0, 1.0]));
+            let material_overrides = slot_machine_spec
+                .as_ref()
+                .map(|s| s.material_overrides.clone())
+                .unwrap_or_default();
+            let Some(world_affine) = component_to_world(&comp_place, &actor_place) else {
+                continue;
+            };
+            out.push(RawPropPlacement {
+                level: level_name.to_string(),
+                actor_path,
+                mesh_path: SLOT_MACHINE_MESH_PATH.to_string(),
+                kind: SanctuarySkeletalPropKind::SlotMachine,
+                world_affine,
+                material_overrides,
+            });
+        }
+    }
+}
+
+fn decode_skeletal_prop_mesh(
+    pkgs: &[(&str, &Package)],
+    mesh_path: &str,
+) -> Option<DecodedSkeletalPropMesh> {
+    let (level_name, pkg, exp) = pkgs.iter().find_map(|&(lname, pkg)| {
+        pkg.find_export(mesh_path)
+            .ok()
+            .flatten()
+            .map(|e| (lname, pkg, e))
+    })?;
+    let native_mesh = skeletal_lods::lod0_to_skeletal_mesh(pkg, exp).ok()?;
+    let (mesh, local_positions, section_slots) =
+        build_posed_mesh(&format!("{level_name}:{mesh_path}"), &native_mesh, None, None).ok()?;
+    Some(DecodedSkeletalPropMesh {
+        mesh_path: mesh_path.to_string(),
+        mesh,
+        section_slots,
+        default_materials: native_mesh.material_paths,
+        local_positions,
+    })
+}
+
+fn find_prop_struct_field<'a>(fields: &'a [PropEntry], name: &str) -> Option<&'a PropValue> {
+    fields
+        .iter()
+        .find(|e| e.index == 0 && e.name.eq_ignore_ascii_case(name))
+        .map(|e| &e.value)
+}
+
+fn parse_prop_linear_rgb(val: &PropValue) -> Option<[f32; 3]> {
+    let PropValue::Struct { fields, .. } = val else {
+        return None;
+    };
+    let comp = |k: &str| match find_prop_struct_field(fields, k) {
+        Some(PropValue::Float(v)) if v.is_finite() && *v >= 0.0 => Some(*v),
+        _ => None,
+    };
+    Some([comp("R")?, comp("G")?, comp("B")?])
+}
+
+/// Known fallback diffuse textures for stripped `Sanctuary_Px` / `Sanctuary_Dynamic` skeletal prop materials
+/// when the cooked material chain does not carry an explicit `p_Diffuse` parameter (`UNVERIFIED`).
+fn fallback_diffuse_texture_for_prop_material(mat_path: &str) -> Option<&'static str> {
+    let lower = mat_path.to_ascii_lowercase();
+    if lower.contains("mati_slotmachine") || lower.contains("master_slotmachine") {
+        Some("Prop_Machines.Textures.SlotMachine_Dif")
+    } else if lower.contains("mati_resistancebanners") {
+        Some("Prop_RolandsResistance.Texture.ResistanceBanners_DIf")
+    } else if lower.contains("redracestreamers") || lower.contains("master_tempwindyflags") {
+        Some("Prop_Flags_Px.Textures.WindStreamers_Px_D")
+    } else if lower.contains("allnewstreamers") {
+        Some("Prop_Flags_Px.Textures.AllNewStreamers_D")
+    } else if lower.contains("flattarp") {
+        Some("Prop_Tarps_Px.Textures.FlatTarp_Dif")
+    } else if lower.contains("bandithouse_ext_px") {
+        Some("Prop_Tarps_Px.Textures.BanditHouse_Ext_NoCloth")
+    } else if lower.contains("bandithousetarp") {
+        Some("Prop_Buildings_02.Textures.BanditHouse_01_Dif")
+    } else if lower.contains("sancshieldgeneratorfuelcell") || lower.contains("sancshieldmachinecell") {
+        Some("Prop_SancBuildings_02.Textures.SancShieldMachineCell_Dif")
+    } else if lower.contains("sancshieldgenerator") {
+        Some("Prop_SancBuildings_02.Textures.SancShieldGenerator_Dif")
+    } else if lower.contains("sancpyloncel") || lower.contains("sanctuary_pylon") {
+        Some("Prop_SancBuildings_02.Textures.SancShieldMachineCell_Dif")
+    } else {
+        None
+    }
+}
+
+fn resolve_skeletal_prop_material(
+    pkgs: &[(&str, &Package)],
+    tfc_root: &std::path::Path,
+    mat_path: &str,
+    kind: SanctuarySkeletalPropKind,
+    tex_path_to_key: &mut DetMap<String, String>,
+    textures: &mut DetMap<String, TextureAsset>,
+) -> SkeletalPropMaterialSpec {
+    let typer = skeletal_prop_typer();
+    let mut diffuse_tex_path: Option<String> = None;
+    let mut blend = Blend::Opaque;
+    let mut two_sided = kind.is_cloth();
+    let mut diffuse_tint = [1.0f32, 1.0, 1.0];
+    let mut emissive_color = [0.0f32, 0.0, 0.0];
+
+    // Walk up to 6 Parent hops across loaded scene packages.
+    let mut cur_path = mat_path.to_string();
+    for _ in 0..6 {
+        let Some((_, pkg, exp)) = pkgs.iter().find_map(|&(lname, pkg)| {
+            pkg.find_export(&cur_path)
+                .ok()
+                .flatten()
+                .map(|e| (lname, pkg, e))
+        }) else {
+            break;
+        };
+        let Ok(walked) = props::read_tagged(pkg, exp, PropertyPrefix::Ordinary.bytes(), &typer) else {
+            break;
+        };
+
+        for entry in &walked.entries {
+            if entry.name.eq_ignore_ascii_case("TwoSided")
+                && let PropValue::Bool(v) = entry.value
+            {
+                two_sided = two_sided || v;
+            } else if entry.name.eq_ignore_ascii_case("BlendMode")
+                && let PropValue::Enum(value) = &entry.value
+            {
+                if value.eq_ignore_ascii_case("BLEND_Masked") {
+                    blend = Blend::Masked;
+                } else if value.eq_ignore_ascii_case("BLEND_Translucent") {
+                    blend = Blend::Translucent;
+                } else if value.eq_ignore_ascii_case("BLEND_Additive") {
+                    blend = Blend::Additive;
+                }
+            } else if entry.name.eq_ignore_ascii_case("TextureParameterValues")
+                && let PropValue::Array(items) = &entry.value
+            {
+                for item in items {
+                    if let PropValue::Struct { fields, .. } = item
+                        && let Some(PropValue::Name(pname)) = find_prop_struct_field(fields, "ParameterName")
+                        && let Some(PropValue::Object(tex_ref)) = find_prop_struct_field(fields, "ParameterValue")
+                        && *tex_ref != 0
+                        && let Ok(tpath) = pkg.path_of(*tex_ref)
+                        && !tpath.to_ascii_lowercase().contains("common_textures.stub")
+                    {
+                        let pl = pname.to_ascii_lowercase();
+                        if diffuse_tex_path.is_none()
+                            && (pl == "p_diffuse" || pl == "diffuse" || pl == "p_dif" || pl == "dif")
+                        {
+                            diffuse_tex_path = Some(tpath);
+                        }
+                    }
+                }
+            } else if entry.name.eq_ignore_ascii_case("VectorParameterValues")
+                && let PropValue::Array(items) = &entry.value
+            {
+                for item in items {
+                    if let PropValue::Struct { fields, .. } = item
+                        && let Some(PropValue::Name(pname)) = find_prop_struct_field(fields, "ParameterName")
+                        && let Some(val) = find_prop_struct_field(fields, "ParameterValue")
+                        && let Some(rgb) = parse_prop_linear_rgb(val)
+                    {
+                        let pl = pname.to_ascii_lowercase();
+                        if (pl == "tarp_color" || pl == "flag_color_1")
+                            && diffuse_tint == [1.0, 1.0, 1.0]
+                        {
+                            diffuse_tint = [
+                                rgb[0].clamp(0.05, 1.0),
+                                rgb[1].clamp(0.05, 1.0),
+                                rgb[2].clamp(0.05, 1.0),
+                            ];
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(parent_ref) = prop_entry_object(&walked.entries, "Parent")
+            && let Ok(parent_path) = pkg.path_of(parent_ref)
+            && !parent_path.eq_ignore_ascii_case(&cur_path)
+        {
+            cur_path = parent_path;
+        } else {
+            break;
+        }
+    }
+
+    if diffuse_tex_path.is_none()
+        && let Some(fb) = fallback_diffuse_texture_for_prop_material(mat_path)
+    {
+        diffuse_tex_path = Some(fb.to_string());
+    }
+
+    let mat_lower = mat_path.to_ascii_lowercase();
+    if matches!(
+        kind,
+        SanctuarySkeletalPropKind::PylonFuelCell | SanctuarySkeletalPropKind::ShieldGenerator
+    ) && (mat_lower.contains("glow") || mat_lower.contains("poweron"))
+    {
+        emissive_color = PYLON_GLOW_EMISSIVE;
+    }
+
+    let texture_key = diffuse_tex_path.and_then(|tex_path| {
+        let lower_key = tex_path.to_ascii_lowercase();
+        if let Some(existing) = tex_path_to_key.get(&lower_key) {
+            return Some(existing.clone());
+        }
+        let (_, tpkg, texp) = pkgs.iter().find_map(|&(lname, pkg)| {
+            pkg.find_export(&tex_path)
+                .ok()
+                .flatten()
+                .map(|e| (lname, pkg, e))
+        })?;
+        let mut decoded = cap_texture_asset_mips(
+            read_texture(
+                tpkg,
+                texp,
+                PropertyPrefix::Ordinary.bytes(),
+                &NoArrayTypes,
+                tfc_root,
+            )
+            .ok()?,
+            SKELETAL_PROP_TEXTURE_MAX_DIM,
+        );
+        let key = format!("{SKELETAL_PROP_TEXTURE_PREFIX}tex_{}", tex_path_to_key.len());
+        decoded.path = key.clone();
+        textures.insert(key.clone(), decoded);
+        tex_path_to_key.insert(lower_key, key.clone());
+        Some(key)
+    });
+
+    SkeletalPropMaterialSpec {
+        material_path: mat_path.to_string(),
+        texture_key,
+        blend,
+        two_sided,
+        diffuse_tint,
+        emissive_color,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1386,5 +2528,186 @@ mod tests {
             "lowest plinth landing z={} should stay above plinth floor",
             ow_core::fmt::fmt_f(min_landing_z, 2)
         );
+    }
+
+    #[test]
+    fn append_sanctuary_skeletal_props_handles_cloth_banners_slot_machines_pylons_and_empty_fallback() {
+        use crate::draw::PlanStats;
+
+        let empty_plan = || DrawPlan {
+            meshes: Vec::new(),
+            slots: Vec::new(),
+            lightings: Vec::new(),
+            batches: Vec::new(),
+            dynamic_placements: DetMap::new(),
+            stats: PlanStats::default(),
+        };
+
+        // 1. Graceful no-op fallback when collection is empty.
+        let mut plan = empty_plan();
+        append_sanctuary_skeletal_props_to_draw_plan(&SanctuarySkeletalProps::empty(), &mut plan);
+        assert!(plan.meshes.is_empty());
+        assert!(plan.slots.is_empty());
+        assert!(plan.batches.is_empty());
+        assert_eq!(plan.stats.drawn, 0);
+
+        // 2. Synthetic cloth banner (non-solid, masked, two-sided) + slot machine & pylon (solid, opaque).
+        let make_tri_mesh = |path: &str, mat: &str| -> DecodedSkeletalPropMesh {
+            let local_positions = vec![
+                [-30.0, -20.0, 0.0],
+                [30.0, -20.0, 0.0],
+                [0.0, 20.0, 120.0],
+            ];
+            let vertices = local_positions
+                .iter()
+                .map(|&p| Vertex {
+                    position: p,
+                    normal: [0.0, 0.0, 1.0],
+                    uv: [0.5, 0.5],
+                    lightmap_uv: [0.5, 0.5],
+                })
+                .collect();
+            DecodedSkeletalPropMesh {
+                mesh_path: path.to_string(),
+                mesh: MeshData {
+                    path: format!("Synth:{path}"),
+                    vertices,
+                    indices: vec![0, 1, 2],
+                    sections: vec![SectionRange { first_index: 0, index_count: 3 }],
+                    lightmap_uvs: false,
+                },
+                section_slots: vec![0],
+                default_materials: vec![mat.to_string()],
+                local_positions,
+            }
+        };
+
+        let banner_mesh = make_tri_mesh(
+            "Prop_Flags_Px.Meshes.ResistanceBanner02_Cloth",
+            "Prop_Flags_Px.Materials.Mati_ResistanceBanners_Wind",
+        );
+        let slot_mesh = make_tri_mesh(
+            SLOT_MACHINE_MESH_PATH,
+            "Prop_Machines.Materials.Mati_SlotMachine",
+        );
+        let pylon_mesh = make_tri_mesh(
+            PYLON_FUEL_CELL_MESH_PATH,
+            "Prop_SancBuildings_02.Material.Mati_SancPylonCel_Glow",
+        );
+
+        let place = |loc: [f32; 3], scale: f32| {
+            let actor = Placement::new(loc, Rotator::default(), scale, [1.0, 1.0, 1.0]);
+            let comp = Placement::new([0.0; 3], Rotator::default(), 1.0, [1.0, 1.0, 1.0]);
+            component_to_world(&comp, &actor).unwrap()
+        };
+
+        let banner_aff = place([100.0, 200.0, 300.0], 1.0);
+        let banner_aabb = Aabb::from_transformed_points(&banner_mesh.local_positions, &banner_aff).unwrap();
+        let slot_aff = place([500.0, 200.0, 0.0], 1.2);
+        let slot_aabb = Aabb::from_transformed_points(&slot_mesh.local_positions, &slot_aff).unwrap();
+        let pylon_aff = place([900.0, 200.0, 0.0], 1.0);
+        let pylon_aabb = Aabb::from_transformed_points(&pylon_mesh.local_positions, &pylon_aff).unwrap();
+
+        let props = SanctuarySkeletalProps::from_synthetic(
+            vec![banner_mesh, slot_mesh, pylon_mesh],
+            vec![
+                SkeletalPropMaterialSpec {
+                    material_path: "Prop_Flags_Px.Materials.Mati_ResistanceBanners_Wind".into(),
+                    texture_key: Some(format!("{SKELETAL_PROP_TEXTURE_PREFIX}tex_0")),
+                    blend: Blend::Masked,
+                    two_sided: true,
+                    diffuse_tint: [1.0, 1.0, 1.0],
+                    emissive_color: [0.0, 0.0, 0.0],
+                },
+                SkeletalPropMaterialSpec {
+                    material_path: "Prop_Machines.Materials.Mati_SlotMachine".into(),
+                    texture_key: Some(format!("{SKELETAL_PROP_TEXTURE_PREFIX}tex_1")),
+                    blend: Blend::Opaque,
+                    two_sided: false,
+                    diffuse_tint: [1.0, 1.0, 1.0],
+                    emissive_color: [0.0, 0.0, 0.0],
+                },
+                SkeletalPropMaterialSpec {
+                    material_path: "Prop_SancBuildings_02.Material.Mati_SancPylonCel_Glow".into(),
+                    texture_key: None,
+                    blend: Blend::Opaque,
+                    two_sided: false,
+                    diffuse_tint: [1.0, 1.0, 1.0],
+                    emissive_color: PYLON_GLOW_EMISSIVE,
+                },
+            ],
+            vec![
+                PlacedSkeletalProp {
+                    level: CLOTH_LEVEL.into(),
+                    actor_path: "TheWorld.PersistentLevel.SkeletalMeshActor_0".into(),
+                    mesh_path: "Prop_Flags_Px.Meshes.ResistanceBanner02_Cloth".into(),
+                    kind: SanctuarySkeletalPropKind::ClothBanner,
+                    world_affine: banner_aff,
+                    world_aabb: banner_aabb,
+                    material_overrides: Vec::new(),
+                },
+                PlacedSkeletalProp {
+                    level: PILLAR_LEVEL.into(),
+                    actor_path: "TheWorld.PersistentLevel.WillowPopulationOpportunityPoint_16".into(),
+                    mesh_path: SLOT_MACHINE_MESH_PATH.into(),
+                    kind: SanctuarySkeletalPropKind::SlotMachine,
+                    world_affine: slot_aff,
+                    world_aabb: slot_aabb,
+                    material_overrides: Vec::new(),
+                },
+                PlacedSkeletalProp {
+                    level: PILLAR_LEVEL.into(),
+                    actor_path: "TheWorld.PersistentLevel.WillowInteractiveObject_9".into(),
+                    mesh_path: PYLON_FUEL_CELL_MESH_PATH.into(),
+                    kind: SanctuarySkeletalPropKind::PylonFuelCell,
+                    world_affine: pylon_aff,
+                    world_aabb: pylon_aabb,
+                    material_overrides: Vec::new(),
+                },
+            ],
+            DetMap::new(),
+        );
+
+        assert_eq!(props.len(), 3);
+        assert_eq!(props.count_by_kind(SanctuarySkeletalPropKind::ClothBanner), 1);
+        assert_eq!(props.count_by_kind(SanctuarySkeletalPropKind::SlotMachine), 1);
+        assert_eq!(props.count_by_kind(SanctuarySkeletalPropKind::PylonFuelCell), 1);
+        assert!((banner_aabb.min[0] - 70.0).abs() < 1e-3 && (banner_aabb.max[2] - 420.0).abs() < 1e-3);
+        assert!((slot_aabb.max[2] - 144.0).abs() < 1e-3, "1.2x slot machine scale must scale Z bounds");
+
+        append_sanctuary_skeletal_props_to_draw_plan(&props, &mut plan);
+        assert_eq!(plan.meshes.len(), 3);
+        assert_eq!(plan.slots.len(), 3);
+        assert_eq!(plan.batches.len(), 3);
+        assert_eq!(plan.stats.drawn, 3);
+        assert_eq!(plan.stats.instances, 3);
+        assert_eq!(plan.stats.blend_count(Blend::Masked), 1);
+        assert_eq!(plan.stats.blend_count(Blend::Opaque), 2);
+        // Cloth banner batch must be two-sided.
+        let banner_batch = plan
+            .batches
+            .iter()
+            .find(|b| b.bounds == Some((banner_aabb.min, banner_aabb.max)))
+            .expect("cloth banner batch");
+        assert!(banner_batch.key.two_sided);
+
+        // Collision brushes are emitted ONLY for solid props (slot machine + pylon), skipping non-solid cloth.
+        let brushes = props.collision_brushes(99);
+        assert_eq!(brushes.len(), 2);
+        assert!(brushes.iter().all(|b| b.source == 99));
+    }
+
+    #[test]
+    fn classify_cloth_and_dynamic_skeletal_prop_paths() {
+        for banner in CLOTH_BANNER_MESHES {
+            assert_eq!(classify_cloth_mesh(banner), Some(SanctuarySkeletalPropKind::ClothBanner));
+        }
+        for tarp in CLOTH_TARP_MESHES {
+            assert_eq!(classify_cloth_mesh(tarp), Some(SanctuarySkeletalPropKind::ClothTarp));
+        }
+        assert_eq!(classify_dynamic_skeletal_mesh(SLOT_MACHINE_MESH_PATH), Some(SanctuarySkeletalPropKind::SlotMachine));
+        assert_eq!(classify_dynamic_skeletal_mesh(PYLON_FUEL_CELL_MESH_PATH), Some(SanctuarySkeletalPropKind::PylonFuelCell));
+        assert_eq!(classify_dynamic_skeletal_mesh(SHIELD_GENERATOR_MESH_PATH), Some(SanctuarySkeletalPropKind::ShieldGenerator));
+        assert_eq!(classify_dynamic_skeletal_mesh(PILLAR_MESH_PATH), None);
     }
 }

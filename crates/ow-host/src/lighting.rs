@@ -148,6 +148,24 @@ impl ArrayTyper for LightCollectionTyper {
     }
 }
 
+/// Scoped `ArrayTyper` for `BrushComponent.BrushAggGeom` (`KAggregateGeom` convex/box hull bounds).
+struct BrushBoundsArrayTyper;
+
+impl ArrayTyper for BrushBoundsArrayTyper {
+    fn element(&self, _scope: &ArrayScope<'_>, property: &str) -> Option<ElementType> {
+        match property {
+            "ConvexElems" => Some(ElementType::Struct("KConvexElem".to_string())),
+            "BoxElems" => Some(ElementType::Struct("KBoxElem".to_string())),
+            "VertexData" | "EdgeDirections" | "FaceNormalDirections" => {
+                Some(ElementType::Struct("Vector".to_string()))
+            }
+            "FaceTriData" => Some(ElementType::Int),
+            "FacePlaneData" => Some(ElementType::Struct("Plane".to_string())),
+            _ => None,
+        }
+    }
+}
+
 /// Whether a decoded dynamic light is omnidirectional (`Point`) or directional-cone (`Spot`).
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1377,10 +1395,20 @@ pub struct SceneLights {
     pub post_process: Option<PostProcessSettings>,
     /// All decoded `PostProcessVolume` entries across the scene's levels (bounded and unbound).
     pub post_process_volumes: Vec<PostProcessSettings>,
+    /// Decoded spatial bounded `PostProcessVolume` entries with world-space AABB bounds
+    /// (from `BrushComponent.BrushAggGeom` / `Brush` `Model` bounds + actor transform) paired
+    /// with `BlendRadius` and `BlendWeight` (**UNVERIFIED** host approximation).
+    pub bounded_post_process_volumes: Vec<BoundedPostProcessVolume>,
+    /// Decoded `WorldInfo.DefaultPostProcessSettings` fallback used by [`Self::post_process_for_camera`].
+    pub world_info_post_process: Option<PostProcessSettings>,
     /// Decoded cooked UE3 Day/Night Matinee cycle (`InterpData` -> `InterpGroup` -> `InterpTrack*`),
     /// if present in the scene's lighting levels (live-confirmed on `Glacial_P`, 2026-12-15;
     /// progression rate and non-Glacial initial times remain **UNVERIFIED**).
     pub day_night: Option<crate::daynight::DayNightCycle>,
+    /// Extended cooked Day/Night Matinee curves (`TimeOfDayDiffuseColor`, `SkyColor` sky/cloud/sun-spot,
+    /// `Aurora`, `FogExponential`, `Moon`, and companion `BuildingLights` / `BuildingLights2`
+    /// `InterpData`s; **UNVERIFIED** live).
+    pub day_night_extended: Option<crate::daynight::DayNightExtendedCurves>,
     /// `true` once [`crate::daynight::apply_daynight_sample`] has applied dynamic Day/Night Matinee
     /// sun/sky colors onto this scene (used to tint baked static lightmaps coherently with the live
     /// dynamic skylight/sun chromaticity while keeping static daytime maps like `Sanctuary_P`
@@ -1655,7 +1683,12 @@ impl SceneLights {
                     }
                     "Engine.PostProcessVolume" if path.starts_with("TheWorld.PersistentLevel.") => {
                         match read_post_process_volume(defs, space, scene, package, index, &level.name, &path) {
-                            Ok(Some(pp)) => lights.post_process_volumes.push(pp),
+                            Ok(Some((pp, bounded))) => {
+                                lights.post_process_volumes.push(pp);
+                                if let Some(bvol) = bounded {
+                                    lights.bounded_post_process_volumes.push(bvol);
+                                }
+                            }
                             Ok(None) => {}
                             Err(e) => lights.errors.push(format!("{}:{path}: {e}", level.name)),
                         }
@@ -1703,8 +1736,14 @@ impl SceneLights {
         collected_fogs.truncate(MAX_HEIGHT_FOG_LAYERS);
         lights.height_fog = collected_fogs.first().cloned();
         lights.height_fogs = collected_fogs;
+        lights.world_info_post_process = world_info_pp.clone();
         lights.post_process = select_global_post_process(world_info_pp, &lights.post_process_volumes);
-        lights.day_night = crate::daynight::DayNightCycle::extract(defs, space, scene);
+        if let Some((cycle, extended)) =
+            crate::daynight::DayNightCycle::extract_with_extended(defs, space, scene)
+        {
+            lights.day_night = Some(cycle);
+            lights.day_night_extended = Some(extended);
+        }
         if crate::daynight::should_apply_initial_on_load(&scene.map)
             && let Some(sample) = lights
                 .day_night
@@ -1714,6 +1753,91 @@ impl SceneLights {
             crate::daynight::apply_daynight_sample(&mut lights, &sample);
         }
         lights
+    }
+
+    /// Evaluates the effective [`PostProcessSettings`] for camera world position `eye` (uu) using
+    /// UE3 `PostProcessVolume` priority stacking (**UNVERIFIED** host blending model):
+    ///
+    /// - Starts from `WorldInfo.DefaultPostProcessSettings` (falling back to `self.post_process`
+    ///   when no explicit `WorldInfo` or active volume applies, or [`PostProcessSettings::default`]).
+    /// - Stacks every enabled unbound volume (`b_unbound == true`, weight `1.0`) and every enabled
+    ///   bounded volume containing `eye` or within its `blend_radius_uu` (`weight_at(eye) > 0.0`)
+    ///   in ascending `Priority` order (higher priority overrides lower priority; equal priorities
+    ///   break deterministically by source path then index).
+    /// - Non-finite `eye` safely skips bounded containment and returns the global/unbound fallback.
+    pub fn post_process_for_camera(&self, eye: [f32; 3]) -> PostProcessSettings {
+        let eye_finite = eye.iter().all(|c| c.is_finite());
+
+        // Collect all active enabled volumes: unbound (weight 1.0) + bounded with positive spatial weight.
+        let mut active: Vec<(usize, f32, &PostProcessSettings)> = Vec::new();
+        for (idx, vol) in self.post_process_volumes.iter().enumerate() {
+            if vol.b_unbound {
+                active.push((idx, 1.0, vol));
+            }
+        }
+        let unbound_offset = self.post_process_volumes.len();
+        if eye_finite {
+            for (idx, bvol) in self.bounded_post_process_volumes.iter().enumerate() {
+                let w = bvol.weight_at(eye);
+                if w > 0.0 {
+                    active.push((unbound_offset + idx, w, &bvol.settings));
+                }
+            }
+        }
+
+        let explicit_wi = self
+            .world_info_post_process
+            .as_ref()
+            .filter(|wi| wi.has_explicit_settings);
+
+        if active.is_empty() {
+            return explicit_wi
+                .or(self.post_process.as_ref())
+                .or(self.world_info_post_process.as_ref())
+                .map(PostProcessSettings::sanitized)
+                .unwrap_or_default();
+        }
+
+        // Start from WorldInfo default (inheriting any WorldInfo LUT), or default when absent.
+        let mut blended = self
+            .world_info_post_process
+            .as_ref()
+            .or_else(|| {
+                self.post_process
+                    .as_ref()
+                    .filter(|pp| pp.b_unbound && pp.has_explicit_settings)
+            })
+            .map(PostProcessSettings::sanitized)
+            .unwrap_or_default();
+
+        active.sort_by(|a, b| {
+            let pa = if a.2.priority.is_finite() { a.2.priority } else { 0.0 };
+            let pb = if b.2.priority.is_finite() { b.2.priority } else { 0.0 };
+            pa.total_cmp(&pb)
+                .then_with(|| a.2.source.cmp(&b.2.source))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+
+        for (_, weight, settings) in active {
+            blended = blend_post_process(&blended, settings, weight);
+        }
+        blended.sanitized()
+    }
+
+    /// Evaluates the full extended Day/Night Matinee snapshot (core 12 tracks + Sanctuary extended
+    /// sky/cloud/aurora/moon/exponential-fog/building-lights tracks) at `time_sec`, if this scene
+    /// decoded a [`crate::daynight::DayNightCycle`].
+    pub fn sample_day_night_extended(
+        &self,
+        time_sec: f32,
+    ) -> Option<crate::daynight::DayNightExtendedSample> {
+        let cycle = self.day_night.as_ref()?;
+        if let Some(ext) = self.day_night_extended.as_ref() {
+            Some(cycle.sample_extended_at(ext, time_sec))
+        } else {
+            let empty = crate::daynight::DayNightExtendedCurves::default();
+            Some(cycle.sample_extended_at(&empty, time_sec))
+        }
     }
 }
 
@@ -3118,7 +3242,9 @@ fn read_world_info_post_process(
     Ok(Some(settings))
 }
 
-/// Reads an enabled `Engine.PostProcessVolume`'s `Settings`, `bUnbound`, and `Priority`.
+/// Reads an enabled `Engine.PostProcessVolume`'s `Settings`, `bUnbound`, `Priority`, and (when
+/// bounded) its world-space AABB from `BrushComponent.BrushAggGeom` / `Brush` `Model` bounds
+/// transformed by the actor's `Location` / `Rotation` / `DrawScale` / `DrawScale3D`.
 fn read_post_process_volume(
     defs: &mut DefStore,
     space: &mut ObjectSpace,
@@ -3127,14 +3253,85 @@ fn read_post_process_volume(
     index: i32,
     level: &str,
     path: &str,
-) -> Result<Option<PostProcessSettings>, String> {
+) -> Result<Option<(PostProcessSettings, Option<BoundedPostProcessVolume>)>, String> {
     let raw = inspect_serialized_pp_tags(defs.packages().get(package), index, "Settings");
-    if let Ok(actor) = defs.load_export(space, package, index, PropertyPrefix::PlacedActor) {
+    let mut blend_radius = 0.0f32;
+    let mut blend_weight = 1.0f32;
+    let mut location = [0.0f32; 3];
+    let mut rotation = Rotator::default();
+    let mut draw_scale = 1.0f32;
+    let mut draw_scale_3d = [1.0f32; 3];
+    let mut brush_comp_ref: Option<i32> = None;
+    let mut brush_model_ref: Option<i32> = None;
+
+    if let Some(entries) = raw.actor_entries.as_deref() {
+        for e in entries {
+            match (e.name.as_str(), &e.value) {
+                ("BlendRadius", PropValue::Float(f)) if f.is_finite() && *f >= 0.0 => {
+                    blend_radius = *f;
+                }
+                ("BlendWeight", PropValue::Float(f)) if f.is_finite() => {
+                    blend_weight = f.clamp(0.0, 1.0);
+                }
+                ("Location", PropValue::Struct { fields, .. }) => {
+                    if let Some(v) = tagged_vec3_fields(fields) {
+                        location = v;
+                    }
+                }
+                ("Rotation", PropValue::Struct { fields, .. }) => {
+                    rotation = tagged_rotator_fields(fields);
+                }
+                ("DrawScale", PropValue::Float(f)) if f.is_finite() && *f != 0.0 => {
+                    draw_scale = *f;
+                }
+                ("DrawScale3D", PropValue::Struct { fields, .. }) => {
+                    if let Some(v) = tagged_vec3_fields(fields) {
+                        draw_scale_3d = v;
+                    }
+                }
+                ("BrushComponent", PropValue::Object(r)) if *r > 0 => {
+                    brush_comp_ref = Some(*r);
+                }
+                ("Brush", PropValue::Object(r)) if *r > 0 => {
+                    brush_model_ref = Some(*r);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let settings = if let Ok(actor) = defs.load_export(space, package, index, PropertyPrefix::PlacedActor) {
         if matches!(read_bool(space, actor, "bEnabled"), Ok(false)) {
             return Ok(None);
         }
         let b_unbound = read_bool(space, actor, "bUnbound").unwrap_or(false);
         let priority = read_float(space, actor, "Priority").unwrap_or(0.0);
+        if let Ok(r) = read_float(space, actor, "BlendRadius")
+            && r.is_finite()
+            && r >= 0.0
+        {
+            blend_radius = r;
+        }
+        if let Ok(w) = read_float(space, actor, "BlendWeight")
+            && w.is_finite()
+        {
+            blend_weight = w.clamp(0.0, 1.0);
+        }
+        if let Ok(loc) = read_vec3(space, actor, "Location") {
+            location = loc;
+        }
+        if let Ok(rot) = read_rotator(space, actor, "Rotation") {
+            rotation = rot;
+        }
+        if let Ok(ds) = read_float(space, actor, "DrawScale")
+            && ds.is_finite()
+            && ds != 0.0
+        {
+            draw_scale = ds;
+        }
+        if let Ok(ds3) = read_vec3(space, actor, "DrawScale3D") {
+            draw_scale_3d = ds3;
+        }
         let Some(pp_val) = read(space, actor, "Settings")? else {
             return Ok(None);
         };
@@ -3143,38 +3340,346 @@ fn read_post_process_volume(
         settings.source = format!("{level}:{path}");
         settings.b_unbound = b_unbound;
         settings.priority = if priority.is_finite() { priority } else { 0.0 };
-        return Ok(Some(settings));
+        settings
+    } else {
+        // Raw tagged fallback for minimal/synthetic packages without Engine CDO schemas.
+        let Some(entries) = raw.actor_entries.as_deref() else {
+            return Ok(None);
+        };
+        let mut enabled = true;
+        let mut b_unbound = false;
+        let mut priority = 0.0f32;
+        let mut parsed_settings: Option<PostProcessSettings> = None;
+        for e in entries {
+            match (e.name.as_str(), &e.value) {
+                ("bEnabled", PropValue::Bool(b)) => enabled = *b,
+                ("bUnbound", PropValue::Bool(b)) => b_unbound = *b,
+                ("Priority", PropValue::Float(f)) if f.is_finite() => priority = *f,
+                ("Settings", PropValue::Struct { fields, .. }) => {
+                    parsed_settings = Some(parse_post_process_tagged_fields(defs, scene, package, fields));
+                }
+                _ => {}
+            }
+        }
+        if !enabled {
+            return Ok(None);
+        }
+        let Some(mut settings) = parsed_settings else {
+            return Ok(None);
+        };
+        settings.source = format!("{level}:{path}");
+        settings.b_unbound = b_unbound;
+        settings.priority = priority;
+        settings
+    };
+
+    let bounded = if !settings.b_unbound {
+        let pkg = defs.packages().get(package);
+        decode_post_process_volume_world_bounds(
+            pkg,
+            index,
+            brush_comp_ref,
+            brush_model_ref,
+            location,
+            rotation,
+            draw_scale,
+            draw_scale_3d,
+        )
+        .map(|(min_uu, max_uu)| {
+            BoundedPostProcessVolume::new(settings.clone(), min_uu, max_uu, blend_radius)
+                .with_blend_weight(blend_weight)
+        })
+    } else {
+        None
+    };
+
+    Ok(Some((settings, bounded)))
+}
+
+/// Decodes the world-space AABB `(min_uu, max_uu)` of a bounded `Engine.PostProcessVolume` from its
+/// `BrushComponent` (`BrushAggGeom.ConvexElems` / `BoxElems`) or `Brush` `Engine.Model` native
+/// `FBoxSphereBounds` / `Points`, transformed by the actor's `Location`, `Rotation`, `DrawScale`,
+/// and `DrawScale3D` (**UNVERIFIED** host approximation).
+#[allow(clippy::too_many_arguments)]
+fn decode_post_process_volume_world_bounds(
+    pkg: &Package,
+    actor_index: i32,
+    brush_comp_ref: Option<i32>,
+    mut brush_model_ref: Option<i32>,
+    location: [f32; 3],
+    rotation: Rotator,
+    draw_scale: f32,
+    draw_scale_3d: [f32; 3],
+) -> Option<([f32; 3], [f32; 3])> {
+    // 1. Resolve BrushComponent export (explicit property or child export with outer == actor_index).
+    let comp_idx = brush_comp_ref.or_else(|| find_child_export_of_class(pkg, actor_index, "BrushComponent"));
+
+    let mut local_points: Vec<[f32; 3]> = Vec::new();
+    if let Some(c_idx) = comp_idx {
+        let comp_tagged = props::read_tagged(pkg, c_idx, PropertyPrefix::Component.bytes(), &BrushBoundsArrayTyper)
+            .or_else(|_| props::read_tagged(pkg, c_idx, PropertyPrefix::Ordinary.bytes(), &BrushBoundsArrayTyper));
+        if let Ok(tagged) = comp_tagged {
+            for e in &tagged.entries {
+                match (e.name.as_str(), &e.value) {
+                    ("Brush", PropValue::Object(r)) if *r > 0 && brush_model_ref.is_none() => {
+                        brush_model_ref = Some(*r);
+                    }
+                    ("BrushAggGeom", PropValue::Struct { fields, .. }) => {
+                        collect_brush_agg_geom_points(fields, &mut local_points);
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 
-    // Raw tagged fallback for minimal/synthetic packages without Engine CDO schemas.
-    let Some(entries) = raw.actor_entries.as_deref() else {
-        return Ok(None);
-    };
-    let mut enabled = true;
-    let mut b_unbound = false;
-    let mut priority = 0.0f32;
-    let mut parsed_settings: Option<PostProcessSettings> = None;
-    for e in entries {
-        match (e.name.as_str(), &e.value) {
-            ("bEnabled", PropValue::Bool(b)) => enabled = *b,
-            ("bUnbound", PropValue::Bool(b)) => b_unbound = *b,
-            ("Priority", PropValue::Float(f)) if f.is_finite() => priority = *f,
-            ("Settings", PropValue::Struct { fields, .. }) => {
-                parsed_settings = Some(parse_post_process_tagged_fields(defs, scene, package, fields));
+    // 2. Fallback: Engine.Model native FBoxSphereBounds (or Points bulk array) when BrushAggGeom is absent.
+    if local_points.is_empty() {
+        let model_idx = brush_model_ref.or_else(|| find_child_export_of_class(pkg, actor_index, "Model"));
+        if let Some(m_idx) = model_idx {
+            collect_model_bounds_points(pkg, m_idx, &mut local_points);
+        }
+    }
+
+    if local_points.is_empty() {
+        return None;
+    }
+
+    // 3. Transform every local vertex/corner through the UE3 actor affine transform into world space.
+    let affine = frame::Placement::new(location, rotation, draw_scale, draw_scale_3d).affine()?;
+    let mut min_w = [f64::INFINITY; 3];
+    let mut max_w = [f64::NEG_INFINITY; 3];
+    let mut count = 0usize;
+    for p in local_points {
+        if !p.iter().all(|c| c.is_finite()) {
+            continue;
+        }
+        let w = affine.point([f64::from(p[0]), f64::from(p[1]), f64::from(p[2])]);
+        if !w.iter().all(|c| c.is_finite()) {
+            continue;
+        }
+        for axis in 0..3 {
+            if w[axis] < min_w[axis] {
+                min_w[axis] = w[axis];
+            }
+            if w[axis] > max_w[axis] {
+                max_w[axis] = w[axis];
+            }
+        }
+        count += 1;
+    }
+    if count == 0 {
+        return None;
+    }
+    let min_f = [min_w[0] as f32, min_w[1] as f32, min_w[2] as f32];
+    let max_f = [max_w[0] as f32, max_w[1] as f32, max_w[2] as f32];
+    if !min_f.iter().chain(&max_f).all(|c| c.is_finite()) {
+        return None;
+    }
+    // Reject completely collapsed zero-volume boxes.
+    let extent_sum = (max_f[0] - min_f[0]).abs() + (max_f[1] - min_f[1]).abs() + (max_f[2] - min_f[2]).abs();
+    if extent_sum <= 1e-4 {
+        return None;
+    }
+    Some((min_f, max_f))
+}
+
+fn find_child_export_of_class(pkg: &Package, outer_index: i32, class_leaf: &str) -> Option<i32> {
+    let count = i32::try_from(pkg.exports.len()).unwrap_or(i32::MAX);
+    (1..=count).find(|&i| {
+        let Ok(obj) = pkg.object(i) else {
+            return false;
+        };
+        if obj.outer != outer_index || obj.class == 0 {
+            return false;
+        }
+        pkg.path_of(obj.class)
+            .ok()
+            .and_then(|c| c.rsplit('.').next().map(|leaf| leaf == class_leaf))
+            .unwrap_or(false)
+    })
+}
+
+fn push_aabb_corners(min: [f32; 3], max: [f32; 3], out: &mut Vec<[f32; 3]>) {
+    let xs = [min[0].min(max[0]), min[0].max(max[0])];
+    let ys = [min[1].min(max[1]), min[1].max(max[1])];
+    let zs = [min[2].min(max[2]), min[2].max(max[2])];
+    for &x in &xs {
+        for &y in &ys {
+            for &z in &zs {
+                out.push([x, y, z]);
+            }
+        }
+    }
+}
+
+/// Extracts local-space vertices or box corners from `KAggregateGeom` (`ConvexElems` / `BoxElems`).
+fn collect_brush_agg_geom_points(agg_fields: &[PropEntry], out: &mut Vec<[f32; 3]>) {
+    for entry in agg_fields {
+        match (entry.name.as_str(), &entry.value) {
+            ("ConvexElems", PropValue::Array(elems)) => {
+                for elem in elems {
+                    let PropValue::Struct { fields: efields, .. } = elem else {
+                        continue;
+                    };
+                    // Prefer VertexData for exact rotated-hull AABB; fall back to ElemBox corners.
+                    let before = out.len();
+                    if let Some(PropValue::Array(verts)) = efields.iter().find_map(|f| {
+                        (f.name == "VertexData").then_some(&f.value)
+                    }) {
+                        for v in verts {
+                            if let PropValue::Struct { fields: vf, .. } = v
+                                && let Some(pt) = tagged_vec3_fields(vf)
+                            {
+                                out.push(pt);
+                            }
+                        }
+                    }
+                    if out.len() == before
+                        && let Some(PropValue::Struct { fields: bf, .. }) =
+                            efields.iter().find_map(|f| (f.name == "ElemBox").then_some(&f.value))
+                    {
+                        let valid = bf
+                            .iter()
+                            .find_map(|f| match (f.name.as_str(), &f.value) {
+                                ("IsValid", PropValue::Byte(v)) => Some(*v != 0),
+                                _ => None,
+                            })
+                            .unwrap_or(true);
+                        if valid {
+                            let min_v = bf.iter().find_map(|f| match (f.name.as_str(), &f.value) {
+                                ("Min", PropValue::Struct { fields, .. }) => tagged_vec3_fields(fields),
+                                _ => None,
+                            });
+                            let max_v = bf.iter().find_map(|f| match (f.name.as_str(), &f.value) {
+                                ("Max", PropValue::Struct { fields, .. }) => tagged_vec3_fields(fields),
+                                _ => None,
+                            });
+                            if let (Some(lo), Some(hi)) = (min_v, max_v) {
+                                push_aabb_corners(lo, hi, out);
+                            }
+                        }
+                    }
+                }
+            }
+            ("BoxElems", PropValue::Array(elems)) => {
+                for elem in elems {
+                    let PropValue::Struct { fields: bfields, .. } = elem else {
+                        continue;
+                    };
+                    let mut center = [0.0f32; 3];
+                    let mut half = [0.0f32; 3];
+                    let mut got_dim = false;
+                    for f in bfields {
+                        match (f.name.as_str(), &f.value) {
+                            ("Center", PropValue::Struct { fields, .. }) => {
+                                if let Some(v) = tagged_vec3_fields(fields) {
+                                    center = v;
+                                }
+                            }
+                            ("X", PropValue::Float(v)) if v.is_finite() && *v > 0.0 => {
+                                half[0] = *v * 0.5;
+                                got_dim = true;
+                            }
+                            ("Y", PropValue::Float(v)) if v.is_finite() && *v > 0.0 => {
+                                half[1] = *v * 0.5;
+                                got_dim = true;
+                            }
+                            ("Z", PropValue::Float(v)) if v.is_finite() && *v > 0.0 => {
+                                half[2] = *v * 0.5;
+                                got_dim = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if got_dim {
+                        let lo = [center[0] - half[0], center[1] - half[1], center[2] - half[2]];
+                        let hi = [center[0] + half[0], center[1] + half[1], center[2] + half[2]];
+                        push_aabb_corners(lo, hi, out);
+                    }
+                }
             }
             _ => {}
         }
     }
-    if !enabled {
-        return Ok(None);
-    }
-    let Some(mut settings) = parsed_settings else {
-        return Ok(None);
+}
+
+/// Extracts local-space AABB corners from an `Engine.Model` export's native `FBoxSphereBounds`
+/// header (28 bytes right after `None`: `Origin[3]`, `BoxExtent[3]`, `SphereRadius`), falling
+/// back to its bulk `Points` array if `FBoxSphereBounds` is zero.
+fn collect_model_bounds_points(pkg: &Package, model_index: i32, out: &mut Vec<[f32; 3]>) {
+    let Ok(obj) = pkg.object(model_index) else {
+        return;
     };
-    settings.source = format!("{level}:{path}");
-    settings.b_unbound = b_unbound;
-    settings.priority = priority;
-    Ok(Some(settings))
+    let (Ok(offset), Ok(size)) = (usize::try_from(obj.offset), usize::try_from(obj.size)) else {
+        return;
+    };
+    let Some(end) = offset.checked_add(size) else {
+        return;
+    };
+    let Some(payload) = pkg.data.get(offset..end) else {
+        return;
+    };
+    let Ok(tagged) = props::read_tagged(pkg, model_index, PropertyPrefix::Ordinary.bytes(), &NoArrayTypes) else {
+        return;
+    };
+    let Some(native) = payload.get(tagged.end..) else {
+        return;
+    };
+    // Native UModel layout (matching ow_assets::bsp::decode_model_native):
+    // 28 bytes FBoxSphereBounds = Origin(3 f32), BoxExtent(3 f32), SphereRadius(f32).
+    if native.len() < 28 {
+        return;
+    }
+    let read_f32 = |buf: &[u8], at: usize| -> f32 {
+        f32::from_le_bytes([buf[at], buf[at + 1], buf[at + 2], buf[at + 3]])
+    };
+    let origin = [read_f32(native, 0), read_f32(native, 4), read_f32(native, 8)];
+    let extent = [read_f32(native, 12), read_f32(native, 16), read_f32(native, 20)];
+    let radius = read_f32(native, 24);
+    if origin.iter().chain(&extent).all(|v| v.is_finite())
+        && radius.is_finite()
+        && extent.iter().all(|v| *v >= 0.0)
+        && (extent[0] > 0.0 || extent[1] > 0.0 || extent[2] > 0.0)
+    {
+        let lo = [origin[0] - extent[0], origin[1] - extent[1], origin[2] - extent[2]];
+        let hi = [origin[0] + extent[0], origin[1] + extent[1], origin[2] + extent[2]];
+        push_aabb_corners(lo, hi, out);
+        return;
+    }
+
+    // Fallback when FBoxSphereBounds is zero: skip Vectors bulk array (stride 12), read Points bulk array (stride 12).
+    let read_i32 = |buf: &[u8], at: usize| -> Option<i32> {
+        let s = buf.get(at..at + 4)?;
+        Some(i32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    };
+    let mut pos = 28usize;
+    let Some(vec_stride) = read_i32(native, pos) else { return };
+    let Some(vec_count) = read_i32(native, pos + 4) else { return };
+    if vec_stride != 12 || vec_count < 0 || vec_count > 1_000_000 {
+        return;
+    }
+    let Some(vec_bytes) = (vec_count as usize).checked_mul(12) else { return };
+    let Some(after_vecs) = pos.checked_add(8).and_then(|p| p.checked_add(vec_bytes)) else { return };
+    pos = after_vecs;
+    let Some(pt_stride) = read_i32(native, pos) else { return };
+    let Some(pt_count) = read_i32(native, pos + 4) else { return };
+    if pt_stride != 12 || pt_count <= 0 || pt_count > 1_000_000 {
+        return;
+    }
+    let Some(pt_bytes) = (pt_count as usize).checked_mul(12) else { return };
+    let Some(pt_start) = pos.checked_add(8) else { return };
+    let Some(pt_end) = pt_start.checked_add(pt_bytes) else { return };
+    if pt_end > native.len() {
+        return;
+    }
+    for i in 0..(pt_count as usize) {
+        let at = pt_start + i * 12;
+        let pt = [read_f32(native, at), read_f32(native, at + 4), read_f32(native, at + 8)];
+        if pt.iter().all(|c| c.is_finite()) {
+            out.push(pt);
+        }
+    }
 }
 
 /// Parses fields from a decoded UE3 `PostProcessSettings` struct value.
@@ -4197,5 +4702,265 @@ mod wf4_tests {
             !mov.is_static_baked,
             "PointLightMovable must stay runtime dynamic"
         );
+    }
+
+    #[test]
+    fn decodes_bounded_post_process_volumes_from_brush_and_model_and_blends_per_camera() {
+        // Synthetic level with:
+        // - WorldInfo default (bloom_scale=0.5, tonemapper_scale=1.5, LUT="Tex.WorldLut")
+        // - Bounded PostProcessVolume_0 (priority 1.0, BlendRadius=50.0, BrushComponent BrushAggGeom
+        //   ElemBox [-100,-50,0]..[100,50,100], Location=[500,0,0], DrawScale3D=[2,1,1] -> world
+        //   X:[300..700], Y:[-50..50], Z:[0..100])
+        // - Bounded PostProcessVolume_1 (priority 5.0, Brush -> Engine.Model FBoxSphereBounds
+        //   Origin=[0,0,50] Extent=[50,25,50], Location=[500,0,0], Yaw=16384 (+90 deg) -> rotated
+        //   world X:[475..525], Y:[-50..50], Z:[0..100], overlapping Volume_0's center!)
+        // - Disabled PostProcessVolume_Off (bEnabled=false -> skipped completely)
+        let mut b = PackageBuilder::new_empty();
+        b.names(["None"]);
+        let pkg_engine = b.add_import("Core", "Package", 0, "Engine");
+        let cls_world = b.add_import("Core", "Class", pkg_engine, "World");
+        let cls_level = b.add_import("Core", "Class", pkg_engine, "Level");
+        let cls_wi = b.add_import("Core", "Class", pkg_engine, "WorldInfo");
+        let cls_ppv = b.add_import("Core", "Class", pkg_engine, "PostProcessVolume");
+        let cls_brush_comp = b.add_import("Core", "Class", pkg_engine, "BrushComponent");
+        let cls_model = b.add_import("Core", "Class", pkg_engine, "Model");
+        let cls_tex = b.add_import("Core", "Class", pkg_engine, "Texture2D");
+
+        let world = b.add_export(cls_world, "TheWorld", vec![0u8; 8]);
+        let pers = b.add_export(cls_level, "PersistentLevel", vec![0u8; 8]);
+        b.set_outer(pers, world);
+        let lut_tex = b.add_export(cls_tex, "WorldLut", vec![0u8; 8]);
+
+        // 1. WorldInfo with explicit settings + LUT.
+        let mut wi_pp = Vec::new();
+        wi_pp.extend(b.float_tag("Bloom_Scale", 0.5));
+        wi_pp.extend(b.float_tag("Scene_TonemapperScale", 1.5));
+        wi_pp.extend(b.float_tag("Scene_Desaturation", 0.0));
+        wi_pp.extend(b.object_tag("ColorGrading_LookupTable", lut_tex));
+        wi_pp.extend(b.none());
+        let mut wi_pay = vec![0u8; PropertyPrefix::PlacedActor.bytes()];
+        wi_pay.extend(b.struct_tag("DefaultPostProcessSettings", "PostProcessSettings", &wi_pp));
+        wi_pay.extend(b.none());
+        let wi = b.add_export(cls_wi, "WorldInfo_0", wi_pay);
+        b.set_outer(wi, pers);
+
+        // 2. PostProcessVolume_0 using BrushComponent.BrushAggGeom.ConvexElems.ElemBox + DrawScale3D.
+        let ppv0 = b.add_export(cls_ppv, "PostProcessVolume_0", vec![]);
+        b.set_outer(ppv0, pers);
+
+        let mut box_bytes = Vec::with_capacity(25);
+        box_bytes.extend_from_slice(&vec3_bytes([-100.0, -50.0, 0.0]));
+        box_bytes.extend_from_slice(&vec3_bytes([100.0, 50.0, 100.0]));
+        box_bytes.push(1u8); // IsValid = 1
+        let mut convex_elem = Vec::new();
+        convex_elem.extend(b.struct_tag("ElemBox", "Box", &box_bytes));
+        convex_elem.extend(b.none());
+        let mut agg_body = Vec::new();
+        agg_body.extend(b.array_tag("ConvexElems", 1, &convex_elem));
+        agg_body.extend(b.none());
+        let mut bc0_pay = vec![0u8; PropertyPrefix::Component.bytes()];
+        bc0_pay.extend(b.struct_tag("BrushAggGeom", "KAggregateGeom", &agg_body));
+        bc0_pay.extend(b.none());
+        let bc0 = b.add_export(cls_brush_comp, "BrushComponent_0", bc0_pay);
+        b.set_outer(bc0, ppv0);
+
+        let mut pp0_inner = Vec::new();
+        pp0_inner.extend(b.float_tag("Bloom_Scale", 1.5));
+        pp0_inner.extend(b.float_tag("Scene_Desaturation", 0.4));
+        pp0_inner.extend(b.float_tag("Scene_TonemapperScale", 1.2));
+        pp0_inner.extend(b.none());
+        let mut ppv0_pay = vec![0u8; PropertyPrefix::PlacedActor.bytes()];
+        ppv0_pay.extend(b.bool_tag("bEnabled", true));
+        ppv0_pay.extend(b.float_tag("Priority", 1.0));
+        ppv0_pay.extend(b.float_tag("BlendRadius", 50.0));
+        ppv0_pay.extend(b.float_tag("BlendWeight", 1.0));
+        ppv0_pay.extend(b.struct_tag("Settings", "PostProcessSettings", &pp0_inner));
+        ppv0_pay.extend(b.object_tag("BrushComponent", bc0));
+        ppv0_pay.extend(b.struct_tag("Location", "Vector", &vec3_bytes([500.0, 0.0, 0.0])));
+        ppv0_pay.extend(b.struct_tag("DrawScale3D", "Vector", &vec3_bytes([2.0, 1.0, 1.0])));
+        ppv0_pay.extend(b.none());
+        b.set_payload(ppv0, ppv0_pay);
+
+        // 3. PostProcessVolume_1 using Engine.Model FBoxSphereBounds + 90-degree Yaw rotation.
+        let ppv1 = b.add_export(cls_ppv, "PostProcessVolume_1", vec![]);
+        b.set_outer(ppv1, pers);
+
+        let mut model1_pay = vec![0u8; PropertyPrefix::Ordinary.bytes()];
+        model1_pay.extend(b.none());
+        // Native FBoxSphereBounds: Origin=(0,0,50), BoxExtent=(50,25,50), SphereRadius=75.
+        for f in [0.0f32, 0.0, 50.0, 50.0, 25.0, 50.0, 75.0] {
+            model1_pay.extend_from_slice(&f.to_le_bytes());
+        }
+        let model1 = b.add_export(cls_model, "Model_1", model1_pay);
+        b.set_outer(model1, ppv1);
+
+        let mut pp1_inner = Vec::new();
+        pp1_inner.extend(b.float_tag("Bloom_Scale", 0.3));
+        pp1_inner.extend(b.float_tag("Scene_Desaturation", 0.8));
+        pp1_inner.extend(b.float_tag("Scene_TonemapperScale", 0.9));
+        pp1_inner.extend(b.none());
+        let mut ppv1_pay = vec![0u8; PropertyPrefix::PlacedActor.bytes()];
+        ppv1_pay.extend(b.bool_tag("bEnabled", true));
+        ppv1_pay.extend(b.float_tag("Priority", 5.0));
+        ppv1_pay.extend(b.struct_tag("Settings", "PostProcessSettings", &pp1_inner));
+        ppv1_pay.extend(b.object_tag("Brush", model1));
+        ppv1_pay.extend(b.struct_tag("Location", "Vector", &vec3_bytes([500.0, 0.0, 0.0])));
+        ppv1_pay.extend(b.struct_tag("Rotation", "Rotator", &rotator_bytes(0, 16384, 0)));
+        ppv1_pay.extend(b.none());
+        b.set_payload(ppv1, ppv1_pay);
+
+        // 4. Disabled PostProcessVolume_Off -> must not be decoded or affect camera blending.
+        let mut pp_off_inner = Vec::new();
+        pp_off_inner.extend(b.float_tag("Bloom_Scale", 4.0));
+        pp_off_inner.extend(b.none());
+        let mut ppv_off_pay = vec![0u8; PropertyPrefix::PlacedActor.bytes()];
+        ppv_off_pay.extend(b.bool_tag("bEnabled", false));
+        ppv_off_pay.extend(b.float_tag("Priority", 99.0));
+        ppv_off_pay.extend(b.struct_tag("Settings", "PostProcessSettings", &pp_off_inner));
+        ppv_off_pay.extend(b.object_tag("BrushComponent", bc0));
+        ppv_off_pay.extend(b.struct_tag("Location", "Vector", &vec3_bytes([500.0, 0.0, 0.0])));
+        ppv_off_pay.extend(b.none());
+        let ppv_off = b.add_export(cls_ppv, "PostProcessVolume_Off", ppv_off_pay);
+        b.set_outer(ppv_off, pers);
+
+        let pkg_bytes = container(&b.build(), 0x20000);
+        let dir = std::env::temp_dir().join(format!("ow_s22_bounded_pp_{}", std::process::id()));
+        let files: Vec<(&str, &[u8])> = vec![("SynthHub_P.upk", &pkg_bytes)];
+        let mut defs = DefStore::from_synthetic(
+            &dir,
+            &files,
+            IdentityPolicy::FirstInScanOrder,
+            ParityMode::Off,
+        )
+        .expect("synthetic DefStore");
+        let pkg_id = defs
+            .code_mut()
+            .1
+            .load(&PackageName::parse("SynthHub_P").unwrap())
+            .unwrap();
+        let mut space = ObjectSpace::new();
+        let mut scene = Scene::empty("SynthHub_P", SceneAssets::new(&dir));
+        scene.levels.push(SceneLevel {
+            name: "SynthHub_P".into(),
+            package: pkg_id,
+        });
+
+        let lights = SceneLights::read(&mut defs, &mut space, &scene);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(lights.errors.is_empty(), "{:?}", lights.errors);
+
+        // Backwards-compatible select_global_post_process still selects WorldInfo_0.
+        assert_eq!(lights.post_process_volumes.len(), 2);
+        assert_eq!(lights.bounded_post_process_volumes.len(), 2);
+        assert!(
+            lights
+                .post_process
+                .as_ref()
+                .expect("global pp")
+                .source
+                .contains("WorldInfo_0")
+        );
+
+        // Verify decoded world AABBs (including DrawScale3D=[2,1,1] and Yaw=+90 deg rotation).
+        let b0 = lights
+            .bounded_post_process_volumes
+            .iter()
+            .find(|v| v.settings.source.contains("PostProcessVolume_0"))
+            .expect("bounded PostProcessVolume_0");
+        assert!((b0.bounds_min_uu[0] - 300.0).abs() < 1e-3 && (b0.bounds_max_uu[0] - 700.0).abs() < 1e-3);
+        assert!((b0.bounds_min_uu[1] - -50.0).abs() < 1e-3 && (b0.bounds_max_uu[1] - 50.0).abs() < 1e-3);
+        assert_eq!(b0.blend_radius_uu, 50.0);
+
+        let b1 = lights
+            .bounded_post_process_volumes
+            .iter()
+            .find(|v| v.settings.source.contains("PostProcessVolume_1"))
+            .expect("bounded PostProcessVolume_1");
+        assert!((b1.bounds_min_uu[0] - 475.0).abs() < 1e-3 && (b1.bounds_max_uu[0] - 525.0).abs() < 1e-3);
+        assert!((b1.bounds_min_uu[1] - -50.0).abs() < 1e-3 && (b1.bounds_max_uu[1] - 50.0).abs() < 1e-3);
+
+        // 1. Far outside all bounded volumes -> exact WorldInfo_0 default.
+        let outside = lights.post_process_for_camera([0.0, 0.0, 50.0]);
+        assert!(outside.source.contains("WorldInfo_0"), "{}", outside.source);
+        assert!((outside.bloom_scale - 0.5).abs() < 1e-5);
+        assert!((outside.tonemapper_scale - 1.5).abs() < 1e-5);
+        assert!(outside.color_grading_lut.as_deref().is_some_and(|p| p.contains("WorldLut")));
+
+        // 2. Halfway across PostProcessVolume_0's 50 uu BlendRadius (x = 725 -> dist = 25 -> weight = 0.5).
+        let edge = lights.post_process_for_camera([725.0, 0.0, 50.0]);
+        assert!((edge.bloom_scale - 1.0).abs() < 1e-4, "expected 0.5->1.5 midpoint 1.0, got {}", edge.bloom_scale);
+        assert!((edge.desaturation - 0.2).abs() < 1e-4, "{}", edge.desaturation);
+
+        // 3. Inside PostProcessVolume_0 only (x = 350) -> full Volume_0 + inherited WorldInfo LUT.
+        let in0 = lights.post_process_for_camera([350.0, 0.0, 50.0]);
+        assert!(in0.source.contains("PostProcessVolume_0"), "{}", in0.source);
+        assert!((in0.bloom_scale - 1.5).abs() < 1e-5);
+        assert!((in0.desaturation - 0.4).abs() < 1e-5);
+        assert!(in0.color_grading_lut.as_deref().is_some_and(|p| p.contains("WorldLut")));
+
+        // 4. Inside overlap of Volume_0 (prio 1.0) and Volume_1 (prio 5.0) at x = 500 -> Volume_1 wins.
+        let in1 = lights.post_process_for_camera([500.0, 0.0, 50.0]);
+        assert!(in1.source.contains("PostProcessVolume_1"), "{}", in1.source);
+        assert!((in1.bloom_scale - 0.3).abs() < 1e-5);
+        assert!((in1.desaturation - 0.8).abs() < 1e-5);
+        assert!((in1.tonemapper_scale - 0.9).abs() < 1e-5);
+
+        // 5. Non-finite camera position safely returns WorldInfo_0 fallback.
+        let bad = lights.post_process_for_camera([f32::NAN, 0.0, 50.0]);
+        assert!(bad.source.contains("WorldInfo_0"), "{}", bad.source);
+    }
+
+    #[test]
+    #[ignore = "reads the installed game (OW_BL2_ROOT)"]
+    fn installed_sanctuary_decodes_four_bounded_pp_volumes_and_blends_per_camera() {
+        use std::path::PathBuf;
+
+        let root = std::env::var_os("OW_BL2_ROOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2")
+            });
+        let install = crate::find_install(&root).expect("BL2 install");
+        let mut defs = DefStore::open(
+            install.cooked.clone(),
+            IdentityPolicy::FirstInScanOrder,
+            ParityMode::Off,
+        )
+        .expect("DefStore");
+        let mut space = ObjectSpace::new();
+        let assets = SceneAssets::new(install.cooked.clone());
+        let name = PackageName::parse("Sanctuary_P").unwrap();
+        let scene = Scene::load(&mut defs, &mut space, &assets, &name).expect("Sanctuary_P scene");
+        let lights = SceneLights::read(&mut defs, &mut space, &scene);
+
+        assert_eq!(
+            lights.bounded_post_process_volumes.len(),
+            4,
+            "Sanctuary_P + Sanctuary_Light must decode all 4 bounded PostProcessVolumes"
+        );
+        let global_wi = lights.post_process.as_ref().expect("WorldInfo_2");
+        assert!(global_wi.source.contains("WorldInfo_2"), "{}", global_wi.source);
+
+        // Far outside all 4 volumes -> WorldInfo_2 fallback.
+        let far = lights.post_process_for_camera([-999_999.0, -999_999.0, -999_999.0]);
+        assert_eq!(far.source, global_wi.source);
+        assert!((far.tonemapper_scale - 1.5).abs() < 1e-4);
+
+        // Each of the 4 bounded volumes activates cleanly when camera is at its midpoint.
+        for bvol in &lights.bounded_post_process_volumes {
+            let mid = [
+                0.5 * (bvol.bounds_min_uu[0] + bvol.bounds_max_uu[0]),
+                0.5 * (bvol.bounds_min_uu[1] + bvol.bounds_max_uu[1]),
+                0.5 * (bvol.bounds_min_uu[2] + bvol.bounds_max_uu[2]),
+            ];
+            assert!(mid.iter().all(|c| c.is_finite()));
+            let sampled = lights.post_process_for_camera(mid);
+            assert!(
+                sampled.source.contains("PostProcessVolume"),
+                "midpoint of {} should activate a bounded PostProcessVolume, got {}",
+                bvol.settings.source,
+                sampled.source
+            );
+        }
     }
 }

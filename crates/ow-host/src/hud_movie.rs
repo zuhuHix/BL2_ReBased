@@ -5296,6 +5296,26 @@ impl Bl2HudDriver {
                                 )?;
                                 let text_w = self.get_number(player, &format!("{inner}.text.textWidth"))?;
                                 if text_w.is_finite() && text_w > 0.0 {
+                                    // Widen the right-anchored textfield before drawing so
+                                    // long `ObjectiveComplete` fanfare strings never clip or
+                                    // wrap mid-word under the minimap (`UNVERIFIED` live).
+                                    let cur_w = self.get_number(player, &format!("{inner}.text._width"))?;
+                                    if cur_w.is_finite() && cur_w > 0.0 && cur_w < text_w + 4.0 {
+                                        let target_w = text_w + 8.0;
+                                        let cur_x = self.get_number(player, &format!("{inner}.text._x"))?;
+                                        if cur_x.is_finite() {
+                                            self.set_number(
+                                                player,
+                                                &format!("{inner}.text._x"),
+                                                cur_x - (target_w - cur_w),
+                                            )?;
+                                        }
+                                        self.set_number(
+                                            player,
+                                            &format!("{inner}.text._width"),
+                                            target_w,
+                                        )?;
+                                    }
                                     self.set_number(
                                         player,
                                         &format!("{inner}.textbkgd._width"),
@@ -6915,6 +6935,813 @@ impl Bl2HudDriver {
             AsValue::String(s) => Some(s),
             _ => None,
         })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Lane W2-HUD-INTERACT: Maya Kill-Skill Buff Timers, Enemy Elemental Badges & Bounded Toast Queue
+//
+// AI-assisted (Antigravity / Gemini 4 Neon).
+//
+// **UNVERIFIED host stand-in scope (AGENTS.md rules 4 & 7):**
+// - Maya kill-skill / buff slot ordering, tag abbreviations, accent colors, enemy elemental badge priority
+//   order (`Slagged` > `Corroding` > `Electrocuted` > `Burning`), and toast queue durations/fade curves are
+//   clean-room host stand-ins and have not been confirmed against the running `Borderlands2.exe`.
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Default bounded capacity for [`HudToastQueue`] (**UNVERIFIED** host stand-in).
+pub const DEFAULT_HUD_TOAST_QUEUE_CAPACITY: usize = 8;
+
+/// Hard upper bound on [`HudToastQueue`] capacity (**UNVERIFIED** host stand-in).
+pub const MAX_HUD_TOAST_QUEUE_CAPACITY: usize = 32;
+
+/// Minimum toast display duration in seconds (**UNVERIFIED** host stand-in).
+pub const MIN_HUD_TOAST_DURATION_SEC: f32 = 0.25;
+
+/// Maximum toast display duration in seconds (**UNVERIFIED** host stand-in).
+pub const MAX_HUD_TOAST_DURATION_SEC: f32 = 15.0;
+
+/// Maya Siren active kill-skill and triggered buff icons rendered into the HUD buff tray
+/// (`p1.triggeredSkills.rush1..=rush5`; **UNVERIFIED** live slot ordering & icon mapping).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MayaKillSkillKind {
+    Accelerate,
+    Fleet,
+    Inertia,
+    KineticReflection,
+    Wreck,
+    Elated,
+    LifeTap,
+    BlightPhoenix,
+}
+
+impl MayaKillSkillKind {
+    /// Deterministic tray slot order (`0..=7`, grouped Motion -> Harmony -> Cataclysm; **UNVERIFIED**).
+    pub const fn slot_order(self) -> u8 {
+        match self {
+            Self::Accelerate => 0,
+            Self::Fleet => 1,
+            Self::Inertia => 2,
+            Self::KineticReflection => 3,
+            Self::Wreck => 4,
+            Self::Elated => 5,
+            Self::LifeTap => 6,
+            Self::BlightPhoenix => 7,
+        }
+    }
+
+    /// Display name for HUD buff tooltips and diagnostics.
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Accelerate => "Accelerate",
+            Self::Fleet => "Fleet",
+            Self::Inertia => "Inertia",
+            Self::KineticReflection => "Kinetic Reflection",
+            Self::Wreck => "Wreck",
+            Self::Elated => "Elated",
+            Self::LifeTap => "Life Tap",
+            Self::BlightPhoenix => "Blight Phoenix",
+        }
+    }
+
+    /// Compact 3-letter badge code for host stand-in icon chips (**UNVERIFIED**).
+    pub const fn short_tag(self) -> &'static str {
+        match self {
+            Self::Accelerate => "ACC",
+            Self::Fleet => "FLT",
+            Self::Inertia => "INR",
+            Self::KineticReflection => "KRF",
+            Self::Wreck => "WRK",
+            Self::Elated => "ELT",
+            Self::LifeTap => "LTP",
+            Self::BlightPhoenix => "BPH",
+        }
+    }
+
+    /// Maya skill tree owning this buff (`"Motion"`, `"Harmony"`, or `"Cataclysm"`).
+    pub const fn tree_name(self) -> &'static str {
+        match self {
+            Self::Accelerate | Self::Fleet | Self::Inertia | Self::KineticReflection => "Motion",
+            Self::Wreck | Self::Elated | Self::LifeTap => "Harmony",
+            Self::BlightPhoenix => "Cataclysm",
+        }
+    }
+
+    /// True for kill-triggered buffs (`Inertia`, `KineticReflection`, `LifeTap`, `BlightPhoenix`).
+    pub const fn is_kill_skill(self) -> bool {
+        matches!(
+            self,
+            Self::Inertia | Self::KineticReflection | Self::LifeTap | Self::BlightPhoenix
+        )
+    }
+
+    /// Accent color hex by Maya skill tree (**UNVERIFIED** host stand-in palette).
+    pub const fn accent_color_hex(self) -> &'static str {
+        match self {
+            Self::Accelerate | Self::Fleet | Self::Inertia | Self::KineticReflection => "#4CD6FF",
+            Self::Wreck | Self::Elated | Self::LifeTap => "#6CE884",
+            Self::BlightPhoenix => "#FF8A38",
+        }
+    }
+}
+
+impl Ord for MayaKillSkillKind {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.slot_order().cmp(&other.slot_order())
+    }
+}
+
+impl PartialOrd for MayaKillSkillKind {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// One active Maya kill-skill or triggered buff timer (**UNVERIFIED** host model).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MayaKillSkillBuff {
+    pub kind: MayaKillSkillKind,
+    pub remaining_sec: f32,
+    pub total_duration_sec: f32,
+    pub stacks: u8,
+}
+
+impl MayaKillSkillBuff {
+    /// Creates a new Maya buff timer; non-finite or non-positive durations sanitize cleanly on query.
+    pub fn new(kind: MayaKillSkillKind, remaining_sec: f32, total_duration_sec: f32) -> Self {
+        Self {
+            kind,
+            remaining_sec,
+            total_duration_sec,
+            stacks: 0,
+        }
+    }
+
+    /// Attaches an optional numeric stack count (`0` hides the counter).
+    pub fn with_stacks(mut self, stacks: u8) -> Self {
+        self.stacks = stacks;
+        self
+    }
+
+    /// Returns normalized remaining duration in `0.0..=1.0`, mapping NaN/Inf/non-positive values to `0.0`.
+    pub fn normalized_remaining(&self) -> f32 {
+        if !self.remaining_sec.is_finite()
+            || !self.total_duration_sec.is_finite()
+            || self.remaining_sec <= 0.0
+            || self.total_duration_sec <= 0.0
+        {
+            return 0.0;
+        }
+        sanitize_unit_frac(self.remaining_sec / self.total_duration_sec)
+    }
+
+    /// True while [`Self::normalized_remaining`] is strictly positive.
+    pub fn is_active(&self) -> bool {
+        self.normalized_remaining() > 0.0
+    }
+
+    /// Converts this Maya buff into a [`HudSkillBuffSlot`] ready for [`Bl2HudState::active_buffs`].
+    pub fn to_hud_buff_slot(&self) -> HudSkillBuffSlot {
+        HudSkillBuffSlot::new(
+            self.kind.display_name(),
+            self.normalized_remaining(),
+            self.stacks,
+            false,
+        )
+    }
+}
+
+/// Deduplicates, filters expired/NaN entries, orders deterministically by [`MayaKillSkillKind::slot_order`],
+/// and caps Maya buffs to [`MAX_HUD_SKILL_BUFF_SLOTS`] (`5`) ready for `Bl2HudDriver` (**UNVERIFIED**).
+pub fn format_maya_buff_slots(entries: &[MayaKillSkillBuff]) -> Vec<HudSkillBuffSlot> {
+    let mut by_kind: BTreeMap<MayaKillSkillKind, MayaKillSkillBuff> = BTreeMap::new();
+    for entry in entries {
+        let frac = entry.normalized_remaining();
+        if frac <= 0.0 {
+            continue;
+        }
+        by_kind
+            .entry(entry.kind)
+            .and_modify(|existing| {
+                if frac > existing.normalized_remaining()
+                    || (frac == existing.normalized_remaining() && entry.stacks > existing.stacks)
+                {
+                    *existing = *entry;
+                }
+            })
+            .or_insert(*entry);
+    }
+    by_kind
+        .values()
+        .take(MAX_HUD_SKILL_BUFF_SLOTS)
+        .map(MayaKillSkillBuff::to_hud_buff_slot)
+        .collect()
+}
+
+/// Stateful timer tracker for Maya's active kill-skills and triggered buffs (**UNVERIFIED** host stand-in).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MayaKillSkillTracker {
+    active: BTreeMap<MayaKillSkillKind, MayaKillSkillBuff>,
+}
+
+impl MayaKillSkillTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Activates or refreshes `kind` for `duration_sec` seconds. Ignores non-finite or non-positive durations.
+    pub fn activate(&mut self, kind: MayaKillSkillKind, duration_sec: f32, stacks: u8) {
+        if !duration_sec.is_finite() || duration_sec <= 0.0 {
+            return;
+        }
+        self.active
+            .insert(kind, MayaKillSkillBuff::new(kind, duration_sec, duration_sec).with_stacks(stacks));
+    }
+
+    /// Clears a single buff (for example when Phaselock ends or shield regenerates for `Fleet`).
+    pub fn clear_kind(&mut self, kind: MayaKillSkillKind) {
+        self.active.remove(&kind);
+    }
+
+    /// Clears all tracked Maya buffs.
+    pub fn clear_all(&mut self) {
+        self.active.clear();
+    }
+
+    /// Advances all active buff timers by `dt_sec` (ignores non-finite or non-positive `dt_sec`)
+    /// and evicts expired entries.
+    pub fn tick(&mut self, dt_sec: f32) {
+        if !dt_sec.is_finite() || dt_sec <= 0.0 {
+            return;
+        }
+        self.active.retain(|_, buff| {
+            buff.remaining_sec -= dt_sec;
+            buff.is_active()
+        });
+    }
+
+    /// Active buffs in deterministic [`MayaKillSkillKind::slot_order`] order.
+    pub fn active_entries(&self) -> Vec<MayaKillSkillBuff> {
+        self.active.values().copied().collect()
+    }
+
+    /// Exports up to [`MAX_HUD_SKILL_BUFF_SLOTS`] (`5`) [`HudSkillBuffSlot`] entries for [`Bl2HudState`].
+    pub fn to_hud_buff_slots(&self) -> Vec<HudSkillBuffSlot> {
+        self.active
+            .values()
+            .filter(|b| b.is_active())
+            .take(MAX_HUD_SKILL_BUFF_SLOTS)
+            .map(MayaKillSkillBuff::to_hud_buff_slot)
+            .collect()
+    }
+}
+
+/// Elemental DoT / debuff status badges displayed alongside the target enemy health bar (`p1.ring`;
+/// **UNVERIFIED** host priority & palette).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EnemyElementalStatusKind {
+    Slagged,
+    Burning,
+    Electrocuted,
+    Corroding,
+}
+
+impl EnemyElementalStatusKind {
+    /// Deterministic display priority when multiple elemental statuses are active simultaneously
+    /// (`0` = highest: `Slagged` > `Corroding` > `Electrocuted` > `Burning`; **UNVERIFIED**).
+    pub const fn priority_rank(self) -> u8 {
+        match self {
+            Self::Slagged => 0,
+            Self::Corroding => 1,
+            Self::Electrocuted => 2,
+            Self::Burning => 3,
+        }
+    }
+
+    /// Uppercase badge text rendered next to the enemy nameplate (**UNVERIFIED**).
+    pub const fn badge_label(self) -> &'static str {
+        match self {
+            Self::Slagged => "SLAGGED",
+            Self::Burning => "BURNING",
+            Self::Electrocuted => "ELECTROCUTED",
+            Self::Corroding => "CORRODING",
+        }
+    }
+
+    /// Compact 3-letter badge code for tight multi-status layouts (**UNVERIFIED**).
+    pub const fn short_code(self) -> &'static str {
+        match self {
+            Self::Slagged => "SLG",
+            Self::Burning => "FIR",
+            Self::Electrocuted => "SHK",
+            Self::Corroding => "COR",
+        }
+    }
+
+    /// Display hex color for `$WillowCompact` HTML badges (**UNVERIFIED** host stand-in).
+    pub const fn color_hex(self) -> &'static str {
+        match self {
+            Self::Slagged => "#BC56FF",
+            Self::Corroding => "#6CEE42",
+            Self::Electrocuted => "#58CEFF",
+            Self::Burning => "#FF7624",
+        }
+    }
+
+    /// Linear/sRGB 8-bit RGBA badge color (**UNVERIFIED** host stand-in).
+    pub const fn color_srgb(self) -> [u8; 4] {
+        match self {
+            Self::Slagged => [188, 86, 255, 255],
+            Self::Corroding => [108, 238, 66, 255],
+            Self::Electrocuted => [88, 206, 255, 255],
+            Self::Burning => [255, 118, 36, 255],
+        }
+    }
+}
+
+impl Ord for EnemyElementalStatusKind {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.priority_rank().cmp(&other.priority_rank())
+    }
+}
+
+impl PartialOrd for EnemyElementalStatusKind {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// One active elemental status badge on a targeted enemy (**UNVERIFIED** host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EnemyElementalStatusBadge {
+    pub kind: EnemyElementalStatusKind,
+    /// Normalized remaining duration in `0.0..=1.0` (sanitized NaN/Inf-safe).
+    pub remaining_frac: f32,
+}
+
+impl EnemyElementalStatusBadge {
+    pub fn new(kind: EnemyElementalStatusKind, remaining_frac: f32) -> Self {
+        Self {
+            kind,
+            remaining_frac: sanitize_unit_frac(remaining_frac),
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        sanitize_unit_frac(self.remaining_frac) > 0.0
+    }
+}
+
+/// Deduplicates, filters inactive/NaN badges, and sorts active enemy elemental statuses by
+/// [`EnemyElementalStatusKind::priority_rank`] (`Slagged` > `Corroding` > `Electrocuted` > `Burning`;
+/// **UNVERIFIED**).
+pub fn ordered_enemy_elemental_badges(
+    badges: &[EnemyElementalStatusBadge],
+) -> Vec<EnemyElementalStatusBadge> {
+    let mut by_kind: BTreeMap<EnemyElementalStatusKind, f32> = BTreeMap::new();
+    for b in badges {
+        let frac = sanitize_unit_frac(b.remaining_frac);
+        if frac <= 0.0 {
+            continue;
+        }
+        by_kind
+            .entry(b.kind)
+            .and_modify(|cur| {
+                if frac > *cur {
+                    *cur = frac;
+                }
+            })
+            .or_insert(frac);
+    }
+    by_kind
+        .into_iter()
+        .map(|(kind, remaining_frac)| EnemyElementalStatusBadge {
+            kind,
+            remaining_frac,
+        })
+        .collect()
+}
+
+/// Returns the highest-priority active elemental status badge for the enemy health bar, if any
+/// (**UNVERIFIED**).
+pub fn primary_enemy_elemental_badge(
+    badges: &[EnemyElementalStatusBadge],
+) -> Option<EnemyElementalStatusBadge> {
+    ordered_enemy_elemental_badges(badges).into_iter().next()
+}
+
+/// Formats active enemy elemental status badges into an escaped `$WillowCompact` HTML strip ordered
+/// by [`EnemyElementalStatusKind::priority_rank`], or `None` when no status is active (**UNVERIFIED**).
+pub fn format_enemy_elemental_badge_html(
+    badges: &[EnemyElementalStatusBadge],
+) -> Option<String> {
+    let ordered = ordered_enemy_elemental_badges(badges);
+    if ordered.is_empty() {
+        return None;
+    }
+    let mut inner = String::new();
+    for (idx, badge) in ordered.iter().enumerate() {
+        if idx > 0 {
+            inner.push_str("<font face=\"$WillowCompact\" size=\"14\" color=\"#DFFBFF\"> | </font>");
+        }
+        let _ = write!(
+            inner,
+            "<font face=\"$WillowCompact\" size=\"14\" color=\"{}\">{}</font>",
+            badge.kind.color_hex(),
+            escape_card_html(badge.kind.badge_label()),
+        );
+    }
+    Some(format!("<p align=\"center\">{inner}</p>"))
+}
+
+/// Toast notification category for [`HudToastQueue`] (**UNVERIFIED** host stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HudToastKind {
+    LevelUp,
+    AreaDiscovery,
+    ChallengeCompleted,
+    EridiumPickup,
+}
+
+impl HudToastKind {
+    /// Deterministic display priority (`0` = highest: `LevelUp` > `AreaDiscovery` > `ChallengeCompleted` >
+    /// `EridiumPickup`; **UNVERIFIED**).
+    pub const fn priority_rank(self) -> u8 {
+        match self {
+            Self::LevelUp => 0,
+            Self::AreaDiscovery => 1,
+            Self::ChallengeCompleted => 2,
+            Self::EridiumPickup => 3,
+        }
+    }
+
+    /// Own-words default toast header (**UNVERIFIED**).
+    pub const fn default_header(self) -> &'static str {
+        match self {
+            Self::LevelUp => "LEVEL UP!",
+            Self::AreaDiscovery => "AREA DISCOVERED",
+            Self::ChallengeCompleted => "CHALLENGE COMPLETED",
+            Self::EridiumPickup => "ERIDIUM",
+        }
+    }
+
+    /// Default display duration in seconds (**UNVERIFIED**).
+    pub const fn default_duration_sec(self) -> f32 {
+        match self {
+            Self::LevelUp => 4.0,
+            Self::AreaDiscovery => 3.5,
+            Self::ChallengeCompleted => 3.5,
+            Self::EridiumPickup => 2.2,
+        }
+    }
+
+    /// Default trailing fade-out window in seconds (**UNVERIFIED**).
+    pub const fn default_fade_out_sec(self) -> f32 {
+        match self {
+            Self::LevelUp | Self::AreaDiscovery | Self::ChallengeCompleted => 0.45,
+            Self::EridiumPickup => 0.35,
+        }
+    }
+
+    /// Accent color hex for toast header styling (**UNVERIFIED**).
+    pub const fn accent_color_hex(self) -> &'static str {
+        match self {
+            Self::LevelUp => "#FFD84D",
+            Self::AreaDiscovery => "#8CE8FF",
+            Self::ChallengeCompleted => "#78F08A",
+            Self::EridiumPickup => "#C05CFF",
+        }
+    }
+}
+
+impl Ord for HudToastKind {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.priority_rank().cmp(&other.priority_rank())
+    }
+}
+
+impl PartialOrd for HudToastKind {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// One queued or active HUD toast notification managed by [`HudToastQueue`] (**UNVERIFIED**).
+#[derive(Debug, Clone, PartialEq)]
+pub struct HudToastItem {
+    pub id: u64,
+    pub kind: HudToastKind,
+    pub title: String,
+    pub detail: Option<String>,
+    pub duration_sec: f32,
+    pub fade_out_sec: f32,
+    pub elapsed_sec: f32,
+}
+
+impl HudToastItem {
+    /// Remaining display time in seconds (`>= 0.0`, NaN-safe).
+    pub fn remaining_sec(&self) -> f32 {
+        if !self.duration_sec.is_finite() || !self.elapsed_sec.is_finite() {
+            return 0.0;
+        }
+        (self.duration_sec - self.elapsed_sec).max(0.0)
+    }
+
+    /// True once `elapsed_sec >= duration_sec` (or on non-finite timers).
+    pub fn is_expired(&self) -> bool {
+        self.remaining_sec() <= 0.0
+    }
+
+    /// Normalized opacity in `0.0..=1.0`, holding `1.0` until the trailing `fade_out_sec` window
+    /// and ramping smoothly to `0.0` at expiry (NaN-safe).
+    pub fn alpha(&self) -> f32 {
+        let rem = self.remaining_sec();
+        if rem <= 0.0 {
+            return 0.0;
+        }
+        if !self.fade_out_sec.is_finite() || self.fade_out_sec <= 0.0 {
+            return 1.0;
+        }
+        if rem >= self.fade_out_sec {
+            1.0
+        } else {
+            sanitize_unit_frac(rem / self.fade_out_sec)
+        }
+    }
+
+    /// Plain text summary suitable for [`Bl2HudState::status_toast`] or host diagnostics.
+    pub fn format_plain_text(&self) -> String {
+        match self.detail.as_deref() {
+            Some(detail) if !detail.is_empty() => format!("{} - {}", self.title, detail),
+            _ => self.title.clone(),
+        }
+    }
+
+    /// Escaped `$WillowCompact` HTML markup for HUD toast rendering (**UNVERIFIED**).
+    pub fn format_html(&self) -> String {
+        let header = format!(
+            "<font face=\"$WillowCompact\" size=\"20\" color=\"{}\">{}</font>",
+            self.kind.accent_color_hex(),
+            escape_card_html(&self.title),
+        );
+        match self.detail.as_deref() {
+            Some(detail) if !detail.is_empty() => format!(
+                "<p align=\"center\">{header}<br/><font face=\"$WillowBody\" size=\"15\" color=\"#EFFBFF\">{}</font></p>",
+                escape_card_html(detail),
+            ),
+            _ => format!("<p align=\"center\">{header}</p>"),
+        }
+    }
+}
+
+/// Bounded FIFO/priority toast queue for Eridium pickups, Area Discovery, Challenge Completed, and
+/// Level-Up banners with deterministic fade-out timing (**UNVERIFIED** host stand-in).
+#[derive(Debug, Clone, PartialEq)]
+pub struct HudToastQueue {
+    capacity: usize,
+    next_id: u64,
+    active: Option<HudToastItem>,
+    pending: Vec<HudToastItem>,
+}
+
+impl Default for HudToastQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HudToastQueue {
+    /// Creates a toast queue with [`DEFAULT_HUD_TOAST_QUEUE_CAPACITY`] (`8`).
+    pub fn new() -> Self {
+        Self::with_capacity(DEFAULT_HUD_TOAST_QUEUE_CAPACITY)
+    }
+
+    /// Creates a toast queue with bounded capacity clamped to `1..=MAX_HUD_TOAST_QUEUE_CAPACITY`.
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.clamp(1, MAX_HUD_TOAST_QUEUE_CAPACITY),
+            next_id: 1,
+            active: None,
+            pending: Vec::new(),
+        }
+    }
+
+    /// Maximum total items (active + queued) held by this queue.
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Currently displaying toast, if any.
+    pub fn active(&self) -> Option<&HudToastItem> {
+        self.active.as_ref()
+    }
+
+    /// Number of waiting toasts behind the active toast.
+    pub fn queued_len(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// Total number of toasts currently held (active + queued).
+    pub fn total_len(&self) -> usize {
+        usize::from(self.active.is_some()) + self.pending.len()
+    }
+
+    /// True when no active or queued toasts exist.
+    pub fn is_empty(&self) -> bool {
+        self.active.is_none() && self.pending.is_empty()
+    }
+
+    /// Clears both the active toast and all queued toasts.
+    pub fn clear(&mut self) {
+        self.active = None;
+        self.pending.clear();
+    }
+
+    /// Enqueues a toast with category default timing. Returns `None` when `title` is blank.
+    pub fn push(
+        &mut self,
+        kind: HudToastKind,
+        title: impl Into<String>,
+        detail: Option<String>,
+    ) -> Option<u64> {
+        self.push_with_timing(
+            kind,
+            title,
+            detail,
+            kind.default_duration_sec(),
+            kind.default_fade_out_sec(),
+        )
+    }
+
+    /// Enqueues a toast with explicit duration and trailing fade-out window (sanitized and clamped).
+    /// When full, evicts the lowest-priority queued item (oldest on tie); if capacity is `1` and an
+    /// active item already exists, a strictly higher-priority toast replaces it, otherwise the new
+    /// lower/equal-priority item is dropped cleanly.
+    pub fn push_with_timing(
+        &mut self,
+        kind: HudToastKind,
+        title: impl Into<String>,
+        detail: Option<String>,
+        duration_sec: f32,
+        fade_out_sec: f32,
+    ) -> Option<u64> {
+        let title_str = title.into();
+        let trimmed_title = title_str.trim();
+        if trimmed_title.is_empty() {
+            return None;
+        }
+        let detail_clean = detail.and_then(|d| {
+            let t = d.trim();
+            (!t.is_empty()).then(|| t.to_string())
+        });
+        let dur = if duration_sec.is_finite() && duration_sec > 0.0 {
+            duration_sec.clamp(MIN_HUD_TOAST_DURATION_SEC, MAX_HUD_TOAST_DURATION_SEC)
+        } else {
+            kind.default_duration_sec()
+        };
+        let fade = if fade_out_sec.is_finite() && fade_out_sec >= 0.0 {
+            fade_out_sec.min(dur)
+        } else {
+            kind.default_fade_out_sec().min(dur)
+        };
+
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        let item = HudToastItem {
+            id,
+            kind,
+            title: trimmed_title.to_string(),
+            detail: detail_clean,
+            duration_sec: dur,
+            fade_out_sec: fade,
+            elapsed_sec: 0.0,
+        };
+
+        if self.active.is_none() {
+            self.active = Some(item);
+            return Some(id);
+        }
+
+        if self.capacity == 1 {
+            if let Some(cur) = self.active.as_ref()
+                && item.kind.priority_rank() < cur.kind.priority_rank()
+            {
+                self.active = Some(item);
+                return Some(id);
+            }
+            return None;
+        }
+
+        let max_pending = self.capacity.saturating_sub(1);
+        if self.pending.len() >= max_pending {
+            // Find the lowest-priority (highest priority_rank), oldest (smallest id) pending toast.
+            let victim_idx = self
+                .pending
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| {
+                    a.kind
+                        .priority_rank()
+                        .cmp(&b.kind.priority_rank())
+                        .then_with(|| b.id.cmp(&a.id))
+                })
+                .map(|(idx, _)| idx);
+            if let Some(idx) = victim_idx {
+                let victim_rank = self.pending[idx].kind.priority_rank();
+                if item.kind.priority_rank() <= victim_rank {
+                    self.pending.remove(idx);
+                } else {
+                    // Queue is full of strictly higher-priority notifications; drop incoming cleanly.
+                    return None;
+                }
+            }
+        }
+
+        self.pending.push(item);
+        // Keep pending sorted by (priority_rank ASC, id ASC) so promotion is deterministic.
+        self.pending.sort_by(|a, b| {
+            a.kind
+                .priority_rank()
+                .cmp(&b.kind.priority_rank())
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Some(id)
+    }
+
+    /// Convenience helper for an Eridium pickup toast (returns `None` if `amount == 0`).
+    pub fn push_eridium(&mut self, amount: u32) -> Option<u64> {
+        if amount == 0 {
+            return None;
+        }
+        self.push(
+            HudToastKind::EridiumPickup,
+            format!("+{amount} ERIDIUM"),
+            None,
+        )
+    }
+
+    /// Convenience helper for an Area Discovery toast.
+    pub fn push_area_discovery(&mut self, area_name: &str) -> Option<u64> {
+        let trimmed = area_name.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        self.push(
+            HudToastKind::AreaDiscovery,
+            HudToastKind::AreaDiscovery.default_header(),
+            Some(trimmed.to_string()),
+        )
+    }
+
+    /// Convenience helper for a Challenge Completed toast.
+    pub fn push_challenge_completed(
+        &mut self,
+        challenge_name: &str,
+        rank_detail: Option<&str>,
+    ) -> Option<u64> {
+        let trimmed = challenge_name.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let detail = match rank_detail.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(rank) => format!("{trimmed} ({rank})"),
+            None => trimmed.to_string(),
+        };
+        self.push(
+            HudToastKind::ChallengeCompleted,
+            HudToastKind::ChallengeCompleted.default_header(),
+            Some(detail),
+        )
+    }
+
+    /// Convenience helper for a Level-Up toast.
+    pub fn push_level_up(&mut self, new_level: u32) -> Option<u64> {
+        let level = new_level.max(1);
+        self.push(
+            HudToastKind::LevelUp,
+            HudToastKind::LevelUp.default_header(),
+            Some(format!("LEVEL {level}")),
+        )
+    }
+
+    /// Advances the active toast timer by `dt_sec`, expiring completed toasts and promoting the
+    /// next highest-priority pending toast. Ignores non-finite or non-positive `dt_sec`.
+    pub fn tick(&mut self, dt_sec: f32) {
+        if !dt_sec.is_finite() || dt_sec <= 0.0 {
+            return;
+        }
+        if let Some(cur) = self.active.as_mut() {
+            cur.elapsed_sec += dt_sec;
+            if cur.is_expired() {
+                self.active = None;
+            }
+        }
+        if self.active.is_none() && !self.pending.is_empty() {
+            self.active = Some(self.pending.remove(0));
+        }
     }
 }
 
@@ -13180,5 +14007,126 @@ mod l7_4_waypoint_and_reload_tests {
             saw_dismiss,
             "p1.init weapon bootup must auto-dismiss cleanly upon reaching F435 fly-in window"
         );
+    }
+}
+
+#[cfg(test)]
+mod w2_killskill_badges_toasts_tests {
+    use super::*;
+
+    #[test]
+    fn maya_kill_skills_order_deterministically_dedup_clamp_and_cap_at_five() {
+        let raw = vec![
+            MayaKillSkillBuff::new(MayaKillSkillKind::BlightPhoenix, 4.0, 7.0),
+            MayaKillSkillBuff::new(MayaKillSkillKind::Wreck, 6.0, 6.0),
+            MayaKillSkillBuff::new(MayaKillSkillKind::Accelerate, 2.5, 5.0),
+            MayaKillSkillBuff::new(MayaKillSkillKind::Inertia, f32::NAN, 7.0),
+            MayaKillSkillBuff::new(MayaKillSkillKind::Inertia, 3.5, 7.0).with_stacks(2),
+            MayaKillSkillBuff::new(MayaKillSkillKind::Fleet, 99.0, 5.0),
+            MayaKillSkillBuff::new(MayaKillSkillKind::Elated, 0.0, 5.0), // expired
+            MayaKillSkillBuff::new(MayaKillSkillKind::LifeTap, 5.0, 7.0),
+            MayaKillSkillBuff::new(MayaKillSkillKind::KineticReflection, 3.0, 7.0),
+        ];
+
+        let slots = format_maya_buff_slots(&raw);
+        assert_eq!(slots.len(), MAX_HUD_SKILL_BUFF_SLOTS);
+        let labels: Vec<&str> = slots.iter().map(|s| s.label.as_str()).collect();
+        // Motion -> Harmony deterministic order, capped to first 5 active entries.
+        assert_eq!(
+            labels,
+            vec!["Accelerate", "Fleet", "Inertia", "Kinetic Reflection", "Wreck"]
+        );
+        assert!((slots[0].clamped_remaining_frac() - 0.5).abs() < 1e-5);
+        assert!((slots[1].clamped_remaining_frac() - 1.0).abs() < 1e-5);
+        assert_eq!(slots[2].stacks, 2);
+        assert!((slots[2].clamped_remaining_frac() - 0.5).abs() < 1e-5);
+        assert!(!slots[0].is_debuff);
+    }
+
+    #[test]
+    fn maya_kill_skill_tracker_ticks_and_evicts_expired_buffs() {
+        let mut tracker = MayaKillSkillTracker::new();
+        tracker.activate(MayaKillSkillKind::LifeTap, 2.0, 0);
+        tracker.activate(MayaKillSkillKind::Wreck, 5.0, 1);
+        tracker.activate(MayaKillSkillKind::Fleet, f32::NAN, 0); // ignored cleanly
+
+        assert_eq!(tracker.active_entries().len(), 2);
+        tracker.tick(f32::NAN); // ignored cleanly
+        tracker.tick(-1.0); // ignored cleanly
+        tracker.tick(2.5);
+
+        let slots = tracker.to_hud_buff_slots();
+        assert_eq!(slots.len(), 1);
+        assert_eq!(slots[0].label, "Wreck");
+        assert!((slots[0].clamped_remaining_frac() - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn enemy_elemental_badges_respect_priority_and_sanitize_nan() {
+        let badges = vec![
+            EnemyElementalStatusBadge::new(EnemyElementalStatusKind::Burning, 0.8),
+            EnemyElementalStatusBadge::new(EnemyElementalStatusKind::Electrocuted, 0.5),
+            EnemyElementalStatusBadge::new(EnemyElementalStatusKind::Corroding, 0.6),
+            EnemyElementalStatusBadge::new(EnemyElementalStatusKind::Slagged, 0.9),
+            EnemyElementalStatusBadge::new(EnemyElementalStatusKind::Burning, f32::NAN),
+        ];
+
+        let ordered = ordered_enemy_elemental_badges(&badges);
+        let kinds: Vec<EnemyElementalStatusKind> = ordered.iter().map(|b| b.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                EnemyElementalStatusKind::Slagged,
+                EnemyElementalStatusKind::Corroding,
+                EnemyElementalStatusKind::Electrocuted,
+                EnemyElementalStatusKind::Burning,
+            ]
+        );
+        assert_eq!(
+            primary_enemy_elemental_badge(&badges).map(|b| b.kind),
+            Some(EnemyElementalStatusKind::Slagged)
+        );
+        let html = format_enemy_elemental_badge_html(&badges).expect("non-empty html");
+        assert!(html.contains("SLAGGED"));
+        assert!(html.contains("CORRODING"));
+        assert!(html.contains("ELECTROCUTED"));
+        assert!(html.contains("BURNING"));
+        assert!(html.find("SLAGGED").unwrap() < html.find("BURNING").unwrap());
+    }
+
+    #[test]
+    fn toast_queue_bounds_capacity_prioritizes_level_up_and_fades_out_cleanly() {
+        let mut queue = HudToastQueue::with_capacity(3);
+        let id1 = queue.push_eridium(4).expect("first toast active");
+        let _id2 = queue.push_eridium(2).expect("second toast queued");
+        let _id3 = queue.push_challenge_completed("Synthetic Shot", Some("Rank 1")).expect("third queued");
+        assert_eq!(queue.total_len(), 3);
+
+        // Capacity is full (active + 2 queued): Level-Up evicts lowest-priority queued Eridium toast.
+        let id_lvl = queue.push_level_up(9).expect("level-up accepted");
+        assert_eq!(queue.total_len(), 3);
+        assert_eq!(queue.active().unwrap().id, id1);
+
+        // Verify fade-out alpha curve on active Eridium toast (2.2s duration, 0.35s fade).
+        queue.tick(1.0);
+        assert!((queue.active().unwrap().alpha() - 1.0).abs() < 1e-5);
+        queue.tick(1.025); // remaining = 0.175s = half of 0.35s fade
+        let mid_alpha = queue.active().unwrap().alpha();
+        assert!((mid_alpha - 0.5).abs() < 0.02, "expected ~0.5 fade alpha, got {mid_alpha}");
+
+        // Expire first toast -> Level-Up promotes ahead of Challenge Completed.
+        queue.tick(0.5);
+        let active = queue.active().expect("level-up promoted");
+        assert_eq!(active.id, id_lvl);
+        assert_eq!(active.kind, HudToastKind::LevelUp);
+        assert_eq!(active.format_plain_text(), "LEVEL UP! - LEVEL 9");
+
+        // Push Area Discovery and check HTML escaping + NaN tick safety.
+        queue.push_area_discovery("Synthetic <Outpost>");
+        queue.tick(f32::NAN);
+        queue.tick(4.1);
+        let disc = queue.active().expect("area discovery promoted ahead of challenge");
+        assert_eq!(disc.kind, HudToastKind::AreaDiscovery);
+        assert!(disc.format_html().contains("Synthetic &lt;Outpost&gt;"));
     }
 }

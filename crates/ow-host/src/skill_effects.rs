@@ -1,7 +1,8 @@
 //! Owner: lane SM2-SKILLS-LIVE-AND-POLISH (`lane/sm2-live-maya-skill-effects-and-card-polish`);
 //! extended by lane WC3-VAULT-HUNTER-PROFILES-AND-CLASS-MODIFIERS
-//! (`lane/wc3-vault-hunter-profiles-and-class-modifiers`) and lane PHASE-C1
-//! (`lane/phase-c1-six-vh-action-skills`).
+//! (`lane/wc3-vault-hunter-profiles-and-class-modifiers`), lane PHASE-C1
+//! (`lane/phase-c1-six-vh-action-skills`), and lane W1-MAYA-SKILLS
+//! (`lane/w1-maya-skills-3-tree-parity`).
 //! Data-driven live skill effect modifiers, multi-class [`VaultHunterCombatProfile`] baselines, and
 //! deterministic 6-Vault-Hunter [`ActionSkillRuntime`] state machines for `ow-host --play`, computed
 //! dynamically at runtime from [`MayaSkillTreeState`] / extracted skill tree stat descriptions
@@ -46,7 +47,7 @@ use crate::pause_movie::VaultHunterClass;
 use crate::weapon::WeaponSkillModifiers;
 
 /// Clean-room verification record cited by this module.
-pub const RECORD: &str = "crates/ow-skills/src/phaselock.rs; docs/verification/NATIVE_ATTRIBUTES.md; docs/verification/NATIVE_PROGRESSION.md; lane SM2-SKILLS-LIVE-AND-POLISH; lane WC3-VAULT-HUNTER-PROFILES-AND-CLASS-MODIFIERS; lane PHASE-C1";
+pub const RECORD: &str = "crates/ow-skills/src/phaselock.rs; docs/verification/NATIVE_ATTRIBUTES.md; docs/verification/NATIVE_PROGRESSION.md; docs/verification/NATIVE_SKILL_BEHAVIOURS.md; docs/verification/NATIVE_SKILL_EFFECTS_AND_CONSTRAINTS.md; docs/verification/PHASELOCK_STOCK_DATA.md; lane SM2-SKILLS-LIVE-AND-POLISH; lane WC3-VAULT-HUNTER-PROFILES-AND-CLASS-MODIFIERS; lane PHASE-C1; lane W1-MAYA-SKILLS";
 
 /// Safe lower/upper bounds for sanitized skill multipliers (**UNVERIFIED** host guardrails).
 const MIN_STAT_MULTIPLIER: f32 = 0.1;
@@ -177,6 +178,812 @@ const MAX_SUB_TICKS_PER_STEP: usize = 32;
 const MAX_PLAYER_LEVEL: u8 = 80;
 const LEVEL_SCALING_BASE: f64 = 1.13;
 
+// ---------------------------------------------------------------------------------------------------------------
+// Maya 3-Tree (Motion / Harmony / Cataclysm) Clean-Room Skill Catalog & Behavior Constants
+// (docs/verification/NATIVE_SKILL_BEHAVIOURS.md, PHASELOCK_STOCK_DATA.md; UNVERIFIED unless noted)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Cumulative branch points required per tier unlock in Maya's 3 trees (`0, 5, 10, 15, 20, 25`).
+pub const MAYA_TIER_UNLOCK_STEP: u32 = 5;
+/// Solo kill-skill duration in seconds (`GD_Globals.General.Globals.KillSkillDurationsPerPlayers[0]`;
+/// `UNVERIFIED` in the running game per `NATIVE_SKILL_BEHAVIOURS.md` section 3.1).
+pub const MAYA_KILL_SKILL_DURATION_SEC: f32 = 7.0;
+/// `Reaper` minimum target health fraction threshold (`> 0.50`; `NATIVE_SKILL_BEHAVIOURS.md` section 4.7; `UNVERIFIED`).
+pub const REAPER_MIN_TARGET_HEALTH_FRAC: f32 = 0.50;
+/// `Converge` behavior-graph singularity radius in Unreal units (`NATIVE_SKILL_BEHAVIOURS.md` section 1.1; `UNVERIFIED`).
+pub const CONVERGE_DATA_PULL_RADIUS_UU: f32 = 2000.0;
+/// `Converge` behavior-graph detonation delay after target selection, seconds (observed live L8, `NATIVE_SKILL_BEHAVIOURS.md` section 1.1).
+pub const CONVERGE_DELAY_SEC: f32 = 1.25;
+/// `Converge` inward pull momentum (`NATIVE_SKILL_BEHAVIOURS.md` section 1.1; `UNVERIFIED`).
+pub const CONVERGE_PULL_MOMENTUM: f32 = -110_000.0;
+/// `Converge` live-corrected L8 damage multiplier on `PlayerSkillDamage` (`NATIVE_SKILL_BEHAVIOURS.md` section 1.1; `UNVERIFIED` beyond L8).
+pub const CONVERGE_DAMAGE_SCALE: f32 = 1.16;
+/// `Helios` detonation delay after target selection, seconds (observed live L8, `NATIVE_SKILL_BEHAVIOURS.md` section 1.7).
+pub const HELIOS_DELAY_SEC: f32 = 0.75;
+/// `Helios` blast radius in Unreal units (`NATIVE_SKILL_BEHAVIOURS.md` section 1.7; `UNVERIFIED`).
+pub const HELIOS_RADIUS_UU: f32 = 650.0;
+/// `Helios` live-corrected L8 damage per rank on `PlayerSkillDamage` (`NATIVE_SKILL_BEHAVIOURS.md` section 1.7; `UNVERIFIED` beyond L8).
+pub const HELIOS_DAMAGE_SCALE_PER_RANK: f32 = 0.29;
+/// `Helios` burn status damage per rank on `PlayerSkillDamage` (`NATIVE_SKILL_BEHAVIOURS.md` section 1.7; `UNVERIFIED`).
+pub const HELIOS_STATUS_SCALE_PER_RANK: f32 = 0.11;
+/// `Ruin` blast radius in Unreal units (`NATIVE_SKILL_BEHAVIOURS.md` section 1.2; `UNVERIFIED`).
+pub const RUIN_RADIUS_UU: f32 = 650.0;
+/// `Ruin` timed elemental pulse offsets after lock (`+1 s` Slag, `+2 s` Shock, `+3 s` Corrosive; observed live L8, `NATIVE_SKILL_BEHAVIOURS.md` section 1.2).
+pub const RUIN_PULSE_DELAYS_SEC: [f32; 3] = [1.0, 2.0, 3.0];
+/// `Ruin` live-corrected L8 damage multiplier on `PlayerSkillDamage` (`NATIVE_SKILL_BEHAVIOURS.md` section 1.2; `UNVERIFIED` beyond L8).
+pub const RUIN_DAMAGE_SCALE: f32 = 1.0;
+/// `Cloud Kill` behavior-graph cloud radius, uu (`NATIVE_SKILL_BEHAVIOURS.md` section 4.2; `UNVERIFIED`).
+pub const CLOUD_KILL_DATA_RADIUS_UU: f32 = 220.0;
+/// `Cloud Kill` behavior-graph damage tick interval, seconds (`NATIVE_SKILL_BEHAVIOURS.md` section 4.2; `UNVERIFIED`).
+pub const CLOUD_KILL_DATA_TICK_INTERVAL_SEC: f32 = 0.25;
+/// `Cloud Kill` behavior-graph internal cooldown (`CloudKill_Feedback`), seconds (`NATIVE_SKILL_BEHAVIOURS.md` section 4.2; `UNVERIFIED`).
+pub const CLOUD_KILL_DATA_COOLDOWN_SEC: f32 = 5.5;
+/// `Cloud Kill` per-tick damage scale on `PlayerSkillDamage` (`NATIVE_SKILL_BEHAVIOURS.md` section 4.2; `UNVERIFIED`).
+pub const CLOUD_KILL_DAMAGE_SCALE_PER_TICK: f32 = 0.25;
+/// `Sub-Sequence` re-lock probability per rank (`0.20 * g`; `NATIVE_SKILL_BEHAVIOURS.md` section 1.5; `UNVERIFIED`).
+pub const SUB_SEQUENCE_CHANCE_PER_RANK: f32 = 0.20;
+/// `Sub-Sequence` homing orb speed, uu/s (`NATIVE_SKILL_BEHAVIOURS.md` section 1.5; `UNVERIFIED`).
+pub const SUB_SEQUENCE_ORB_SPEED_UU_S: f32 = 1200.0;
+/// `Sub-Sequence` homing target search radius, uu (`NATIVE_SKILL_BEHAVIOURS.md` section 1.5; `UNVERIFIED`).
+pub const SUB_SEQUENCE_HOMING_RADIUS_UU: f32 = 4000.0;
+/// `Thoughtlock` Phaselock duration additive bonus, seconds (`NATIVE_SKILL_BEHAVIOURS.md` section 1.3; `UNVERIFIED`).
+pub const THOUGHTLOCK_DURATION_ADD_SEC: f32 = 4.0;
+/// `Thoughtlock` Phaselock cooldown additive penalty, seconds (`NATIVE_SKILL_BEHAVIOURS.md` section 1.3; `UNVERIFIED`).
+pub const THOUGHTLOCK_COOLDOWN_ADD_SEC: f32 = 3.0;
+/// `Thoughtlock` threat priority bonus on charmed enemy (`NATIVE_SKILL_BEHAVIOURS.md` section 1.3; `UNVERIFIED`).
+pub const THOUGHTLOCK_THREAT_PRIORITY_ADD: f32 = 0.5;
+/// `Sweet Release` missing-health heal fraction per orb (`NATIVE_SKILL_BEHAVIOURS.md` section 2.1; `UNVERIFIED`).
+pub const SWEET_RELEASE_HEAL_MISSING_PCT: f32 = 0.15;
+/// `Sweet Release` life orb speed, uu/s (`NATIVE_SKILL_BEHAVIOURS.md` section 2.1; `UNVERIFIED`).
+pub const SWEET_RELEASE_ORB_SPEED_UU_S: f32 = 800.0;
+/// `Sweet Release` life orb lifespan, seconds (`NATIVE_SKILL_BEHAVIOURS.md` section 2.1; `UNVERIFIED`).
+pub const SWEET_RELEASE_ORB_LIFESPAN_SEC: f32 = 12.0;
+/// `Sweet Release` friendly search radius, uu (`NATIVE_SKILL_BEHAVIOURS.md` section 2.1; `UNVERIFIED`).
+pub const SWEET_RELEASE_SEARCH_RADIUS_UU: f32 = 6000.0;
+/// `Scorn` melee-override cooldown, seconds (`NATIVE_SKILL_BEHAVIOURS.md` section 4.1; `UNVERIFIED`).
+pub const SCORN_COOLDOWN_SEC: f32 = 18.0;
+/// `Scorn` cast delay before orb launch, seconds (`NATIVE_SKILL_BEHAVIOURS.md` section 4.1; `UNVERIFIED`).
+pub const SCORN_CAST_DELAY_SEC: f32 = 0.7;
+/// `Scorn` orb flight speed, uu/s (`NATIVE_SKILL_BEHAVIOURS.md` section 4.1; `UNVERIFIED`).
+pub const SCORN_ORB_SPEED_UU_S: f32 = 900.0;
+/// `Scorn` orb maximum flight lifespan, seconds (`NATIVE_SKILL_BEHAVIOURS.md` section 4.1; `UNVERIFIED`).
+pub const SCORN_ORB_LIFESPAN_SEC: f32 = 5.0;
+/// `Scorn` detonation blast radius, uu (`NATIVE_SKILL_BEHAVIOURS.md` section 4.1; `UNVERIFIED`).
+pub const SCORN_EXPLOSION_RADIUS_UU: f32 = 512.0;
+/// `Scorn` detonation damage multiplier on `PlayerSkillDamage` (`NATIVE_SKILL_BEHAVIOURS.md` section 4.1; `UNVERIFIED`).
+pub const SCORN_EXPLOSION_DAMAGE_SCALE: f32 = 10.0;
+/// `Backdraft` melee incendiary damage scale per rank (`NATIVE_SKILL_BEHAVIOURS.md` section 4.3; `UNVERIFIED`).
+pub const BACKDRAFT_MELEE_DAMAGE_SCALE_PER_RANK: f32 = 0.05;
+/// `Backdraft` shield-depleted incendiary nova radius, uu (`NATIVE_SKILL_BEHAVIOURS.md` section 4.3; `UNVERIFIED`).
+pub const BACKDRAFT_NOVA_RADIUS_UU: f32 = 800.0;
+/// `Backdraft` shield-depleted incendiary nova damage scale per rank (`NATIVE_SKILL_BEHAVIOURS.md` section 4.3; `UNVERIFIED`).
+pub const BACKDRAFT_NOVA_DAMAGE_SCALE_PER_RANK: f32 = 0.856;
+/// `Blight Phoenix` corrosive + incendiary AoE radius, uu (`NATIVE_SKILL_BEHAVIOURS.md` section 3.5; `UNVERIFIED`).
+pub const BLIGHT_PHOENIX_RADIUS_UU: f32 = 512.0;
+/// `Blight Phoenix` AoE tick cadence, seconds (`NATIVE_SKILL_BEHAVIOURS.md` section 3.5; `UNVERIFIED`).
+pub const BLIGHT_PHOENIX_TICK_INTERVAL_SEC: f32 = 0.5;
+/// `Blight Phoenix` per-element damage scale per rank on `PlayerMeleeDamage` (`NATIVE_SKILL_BEHAVIOURS.md` section 3.5; `UNVERIFIED`).
+pub const BLIGHT_PHOENIX_MELEE_SCALE_PER_RANK: f32 = 0.02;
+/// `Blight Phoenix` status effect chance (`NATIVE_SKILL_BEHAVIOURS.md` section 3.5; `UNVERIFIED`).
+pub const BLIGHT_PHOENIX_STATUS_CHANCE: f32 = 0.40;
+/// `Kinetic Reflection` & `Chain Reaction` bullet reflection radius, uu (`NATIVE_SKILL_BEHAVIOURS.md` sections 1.6 & 3.2; `UNVERIFIED`).
+pub const BULLET_REFLECTION_RADIUS_UU: f32 = 1800.0;
+/// `Kinetic Reflection` & `Chain Reaction` reflected bullet speed factor (`NATIVE_SKILL_BEHAVIOURS.md` sections 1.6 & 3.2; `UNVERIFIED`).
+pub const BULLET_REFLECTION_SPEED_SCALE: f32 = 0.70;
+/// `Ruin` / `Helios` guaranteed status-chance sentinel (`NATIVE_SKILL_BEHAVIOURS.md` sections 1.2 & 1.7; `UNVERIFIED`).
+pub const GUARANTEED_STATUS_CHANCE: f32 = 9001.0;
+
+/// One of Maya's three skill trees (`Motion`, `Harmony`, `Cataclysm`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MayaSkillBranch {
+    Motion = 0,
+    Harmony = 1,
+    Cataclysm = 2,
+}
+
+impl MayaSkillBranch {
+    pub const ALL: [Self; 3] = [Self::Motion, Self::Harmony, Self::Cataclysm];
+
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    pub const fn from_index(index: usize) -> Option<Self> {
+        match index {
+            0 => Some(Self::Motion),
+            1 => Some(Self::Harmony),
+            2 => Some(Self::Cataclysm),
+            _ => None,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Motion => "Motion",
+            Self::Harmony => "Harmony",
+            Self::Cataclysm => "Cataclysm",
+        }
+    }
+}
+
+/// Functional category of a Maya tree skill (`NATIVE_SKILL_EFFECTS_AND_CONSTRAINTS.md` section 5.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MayaSkillKind {
+    Passive,
+    Kill,
+    ActionAugment,
+    GameChanger,
+    Capstone,
+}
+
+/// Elemental damage channel emitted by Maya's Cataclysm & Harmony payloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MayaElement {
+    Slag,
+    Shock,
+    Corrosive,
+    Fire,
+}
+
+/// Canonical identifier for all 30 skills across Maya's Motion (10), Harmony (10), and Cataclysm (10) trees.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MayaSkillId {
+    // Motion (10)
+    Ward = 0,
+    Accelerate = 1,
+    Suspension = 2,
+    KineticReflection = 3,
+    Fleet = 4,
+    Converge = 5,
+    Inertia = 6,
+    Quicken = 7,
+    SubSequence = 8,
+    Thoughtlock = 9,
+    // Harmony (10)
+    MindsEye = 10,
+    SweetRelease = 11,
+    Restoration = 12,
+    Wreck = 13,
+    Elated = 14,
+    Res = 15,
+    Recompense = 16,
+    Sustenance = 17,
+    LifeTap = 18,
+    Scorn = 19,
+    // Cataclysm (10)
+    Flicker = 20,
+    Foresight = 21,
+    Immolate = 22,
+    Helios = 23,
+    ChainReaction = 24,
+    CloudKill = 25,
+    Backdraft = 26,
+    BlightPhoenix = 27,
+    Reaper = 28,
+    Ruin = 29,
+}
+
+/// Structural descriptor for one Maya tree skill (branch, tier, column, max rank, and kind).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MayaSkillSpec {
+    pub id: MayaSkillId,
+    pub branch: MayaSkillBranch,
+    pub tier: u8,
+    pub column: u8,
+    pub max_rank: u8,
+    pub kind: MayaSkillKind,
+}
+
+impl MayaSkillSpec {
+    /// Cumulative points required in lower tiers of `self.branch` to unlock this skill's tier (`0, 5, 10, 15, 20, 25`).
+    pub const fn required_branch_points(self) -> u32 {
+        (self.tier as u32) * MAYA_TIER_UNLOCK_STEP
+    }
+
+    pub const fn is_kill_skill(self) -> bool {
+        matches!(self.kind, MayaSkillKind::Kill)
+    }
+
+    pub const fn is_action_augment(self) -> bool {
+        matches!(self.kind, MayaSkillKind::ActionAugment)
+    }
+
+    pub const fn is_one_point_skill(self) -> bool {
+        self.max_rank == 1
+    }
+}
+
+impl MayaSkillId {
+    pub const COUNT: usize = 30;
+
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::Ward,
+        Self::Accelerate,
+        Self::Suspension,
+        Self::KineticReflection,
+        Self::Fleet,
+        Self::Converge,
+        Self::Inertia,
+        Self::Quicken,
+        Self::SubSequence,
+        Self::Thoughtlock,
+        Self::MindsEye,
+        Self::SweetRelease,
+        Self::Restoration,
+        Self::Wreck,
+        Self::Elated,
+        Self::Res,
+        Self::Recompense,
+        Self::Sustenance,
+        Self::LifeTap,
+        Self::Scorn,
+        Self::Flicker,
+        Self::Foresight,
+        Self::Immolate,
+        Self::Helios,
+        Self::ChainReaction,
+        Self::CloudKill,
+        Self::Backdraft,
+        Self::BlightPhoenix,
+        Self::Reaper,
+        Self::Ruin,
+    ];
+
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    pub const fn spec(self) -> MayaSkillSpec {
+        use MayaSkillBranch::{Cataclysm, Harmony, Motion};
+        use MayaSkillKind::{ActionAugment, Capstone, GameChanger, Kill, Passive};
+        match self {
+            // Motion
+            Self::Ward => MayaSkillSpec { id: self, branch: Motion, tier: 0, column: 0, max_rank: 5, kind: Passive },
+            Self::Accelerate => MayaSkillSpec { id: self, branch: Motion, tier: 0, column: 2, max_rank: 5, kind: Passive },
+            Self::Suspension => MayaSkillSpec { id: self, branch: Motion, tier: 1, column: 0, max_rank: 5, kind: Passive },
+            Self::KineticReflection => MayaSkillSpec { id: self, branch: Motion, tier: 1, column: 2, max_rank: 5, kind: Kill },
+            Self::Fleet => MayaSkillSpec { id: self, branch: Motion, tier: 2, column: 0, max_rank: 5, kind: Passive },
+            Self::Converge => MayaSkillSpec { id: self, branch: Motion, tier: 2, column: 1, max_rank: 1, kind: GameChanger },
+            Self::Inertia => MayaSkillSpec { id: self, branch: Motion, tier: 2, column: 2, max_rank: 5, kind: Kill },
+            Self::Quicken => MayaSkillSpec { id: self, branch: Motion, tier: 3, column: 1, max_rank: 5, kind: Passive },
+            Self::SubSequence => MayaSkillSpec { id: self, branch: Motion, tier: 4, column: 1, max_rank: 5, kind: ActionAugment },
+            Self::Thoughtlock => MayaSkillSpec { id: self, branch: Motion, tier: 5, column: 1, max_rank: 1, kind: Capstone },
+            // Harmony
+            Self::MindsEye => MayaSkillSpec { id: self, branch: Harmony, tier: 0, column: 0, max_rank: 5, kind: Passive },
+            Self::SweetRelease => MayaSkillSpec { id: self, branch: Harmony, tier: 0, column: 2, max_rank: 5, kind: Passive },
+            Self::Restoration => MayaSkillSpec { id: self, branch: Harmony, tier: 1, column: 0, max_rank: 5, kind: Passive },
+            Self::Wreck => MayaSkillSpec { id: self, branch: Harmony, tier: 1, column: 2, max_rank: 5, kind: Passive },
+            Self::Elated => MayaSkillSpec { id: self, branch: Harmony, tier: 2, column: 0, max_rank: 5, kind: Passive },
+            Self::Res => MayaSkillSpec { id: self, branch: Harmony, tier: 2, column: 1, max_rank: 1, kind: GameChanger },
+            Self::Recompense => MayaSkillSpec { id: self, branch: Harmony, tier: 2, column: 2, max_rank: 5, kind: Passive },
+            Self::Sustenance => MayaSkillSpec { id: self, branch: Harmony, tier: 3, column: 1, max_rank: 5, kind: Passive },
+            Self::LifeTap => MayaSkillSpec { id: self, branch: Harmony, tier: 4, column: 1, max_rank: 5, kind: Kill },
+            Self::Scorn => MayaSkillSpec { id: self, branch: Harmony, tier: 5, column: 1, max_rank: 1, kind: Capstone },
+            // Cataclysm
+            Self::Flicker => MayaSkillSpec { id: self, branch: Cataclysm, tier: 0, column: 0, max_rank: 5, kind: Passive },
+            Self::Foresight => MayaSkillSpec { id: self, branch: Cataclysm, tier: 0, column: 2, max_rank: 5, kind: Passive },
+            Self::Immolate => MayaSkillSpec { id: self, branch: Cataclysm, tier: 1, column: 0, max_rank: 5, kind: Passive },
+            Self::Helios => MayaSkillSpec { id: self, branch: Cataclysm, tier: 1, column: 2, max_rank: 5, kind: Passive },
+            Self::ChainReaction => MayaSkillSpec { id: self, branch: Cataclysm, tier: 2, column: 0, max_rank: 5, kind: ActionAugment },
+            Self::CloudKill => MayaSkillSpec { id: self, branch: Cataclysm, tier: 2, column: 1, max_rank: 1, kind: GameChanger },
+            Self::Backdraft => MayaSkillSpec { id: self, branch: Cataclysm, tier: 2, column: 2, max_rank: 5, kind: Passive },
+            Self::BlightPhoenix => MayaSkillSpec { id: self, branch: Cataclysm, tier: 3, column: 1, max_rank: 5, kind: Kill },
+            Self::Reaper => MayaSkillSpec { id: self, branch: Cataclysm, tier: 4, column: 1, max_rank: 5, kind: Passive },
+            Self::Ruin => MayaSkillSpec { id: self, branch: Cataclysm, tier: 5, column: 1, max_rank: 1, kind: Capstone },
+        }
+    }
+
+    /// Resolves a runtime package object ID or localized display name to one of Maya's 30 tree skills.
+    ///
+    /// Careful token matching prevents short names like `Res` from matching `Restoration` or `Foresight`.
+    pub fn from_node_id_or_name(id: &str, name: &str) -> Option<Self> {
+        let id_l = id.trim().to_ascii_lowercase();
+        let name_l = name.trim().to_ascii_lowercase();
+        let compact_id = strip_separators(&id_l);
+        let compact_name = strip_separators(&name_l);
+
+        let matches_compact = |needle: &str| compact_id.contains(needle) || compact_name.contains(needle);
+
+        if matches_compact("kineticreflection") {
+            return Some(Self::KineticReflection);
+        }
+        if matches_compact("subsequence") {
+            return Some(Self::SubSequence);
+        }
+        if matches_compact("thoughtlock") {
+            return Some(Self::Thoughtlock);
+        }
+        if matches_compact("mindseye") {
+            return Some(Self::MindsEye);
+        }
+        if matches_compact("sweetrelease") {
+            return Some(Self::SweetRelease);
+        }
+        if matches_compact("restoration") {
+            return Some(Self::Restoration);
+        }
+        if matches_compact("recompense") {
+            return Some(Self::Recompense);
+        }
+        if matches_compact("sustenance") {
+            return Some(Self::Sustenance);
+        }
+        if matches_compact("lifetap") {
+            return Some(Self::LifeTap);
+        }
+        if matches_compact("chainreaction") {
+            return Some(Self::ChainReaction);
+        }
+        if matches_compact("cloudkill") {
+            return Some(Self::CloudKill);
+        }
+        if matches_compact("blightphoenix") {
+            return Some(Self::BlightPhoenix);
+        }
+        if matches_compact("accelerate") {
+            return Some(Self::Accelerate);
+        }
+        if matches_compact("suspension") {
+            return Some(Self::Suspension);
+        }
+        if matches_compact("converge") {
+            return Some(Self::Converge);
+        }
+        if matches_compact("inertia") {
+            return Some(Self::Inertia);
+        }
+        if matches_compact("quicken") {
+            return Some(Self::Quicken);
+        }
+        if matches_compact("flicker") {
+            return Some(Self::Flicker);
+        }
+        if matches_compact("foresight") {
+            return Some(Self::Foresight);
+        }
+        if matches_compact("immolate") {
+            return Some(Self::Immolate);
+        }
+        if matches_compact("backdraft") {
+            return Some(Self::Backdraft);
+        }
+        if matches_compact("helios") {
+            return Some(Self::Helios);
+        }
+        if matches_compact("reaper") {
+            return Some(Self::Reaper);
+        }
+        if matches_compact("elated") {
+            return Some(Self::Elated);
+        }
+        if matches_compact("wreck") {
+            return Some(Self::Wreck);
+        }
+        if matches_compact("fleet") {
+            return Some(Self::Fleet);
+        }
+        if matches_compact("scorn") {
+            return Some(Self::Scorn);
+        }
+        if matches_compact("ward") {
+            return Some(Self::Ward);
+        }
+        if matches_compact("ruin") {
+            return Some(Self::Ruin);
+        }
+        if is_exact_res_token(&id_l) || is_exact_res_token(&name_l) {
+            return Some(Self::Res);
+        }
+        None
+    }
+}
+
+fn strip_separators(text: &str) -> String {
+    text.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect()
+}
+
+fn is_exact_res_token(lower: &str) -> bool {
+    if lower == "res" {
+        return true;
+    }
+    let tail = lower.rsplit(['.', ':']).next().unwrap_or(lower);
+    tail == "res" || tail == "skill_res" || tail.ends_with("_res")
+}
+
+/// Validation failure returned by [`validate_maya_build`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MayaBuildValidationError {
+    ActionSkillLocked,
+    ExceedsMaxRank {
+        skill: MayaSkillId,
+        rank: u8,
+        max_rank: u8,
+    },
+    TierLocked {
+        skill: MayaSkillId,
+        branch: MayaSkillBranch,
+        tier: u8,
+        required_points: u32,
+        lower_tier_points: u32,
+    },
+}
+
+/// Returns `true` when `tier` (`0..=5`) of a Maya branch is unlocked (`phaselock_unlocked` AND at
+/// least `tier * 5` points invested in lower tiers of that branch).
+pub const fn is_maya_tier_unlocked(
+    phaselock_unlocked: bool,
+    branch_points_in_lower_tiers: u32,
+    tier: u8,
+) -> bool {
+    phaselock_unlocked && branch_points_in_lower_tiers >= (tier as u32) * MAYA_TIER_UNLOCK_STEP
+}
+
+/// Validates a Maya skill-point investment against `Phaselock` unlock, per-skill max rank (`5` or
+/// `1` for game-changers/capstones), and the 5-point cumulative per-tier gate per branch.
+pub fn validate_maya_build(
+    phaselock_unlocked: bool,
+    ranks: &[(MayaSkillId, u8)],
+) -> Result<(), MayaBuildValidationError> {
+    let mut tier_points = [[0u32; 6]; 3];
+    let mut per_skill = [0u8; MayaSkillId::COUNT];
+
+    for &(skill, rank) in ranks {
+        if rank == 0 {
+            continue;
+        }
+        if !phaselock_unlocked {
+            return Err(MayaBuildValidationError::ActionSkillLocked);
+        }
+        let spec = skill.spec();
+        let total = per_skill[skill.index()].saturating_add(rank);
+        if total > spec.max_rank {
+            return Err(MayaBuildValidationError::ExceedsMaxRank {
+                skill,
+                rank: total,
+                max_rank: spec.max_rank,
+            });
+        }
+        per_skill[skill.index()] = total;
+        tier_points[spec.branch.index()][usize::from(spec.tier)] += u32::from(rank);
+    }
+
+    for skill in MayaSkillId::ALL {
+        let rank = per_skill[skill.index()];
+        if rank == 0 {
+            continue;
+        }
+        let spec = skill.spec();
+        if spec.tier == 0 {
+            continue;
+        }
+        let lower_pts: u32 = tier_points[spec.branch.index()][..usize::from(spec.tier)]
+            .iter()
+            .copied()
+            .sum();
+        let req = spec.required_branch_points();
+        if lower_pts < req {
+            return Err(MayaBuildValidationError::TierLocked {
+                skill,
+                branch: spec.branch,
+                tier: spec.tier,
+                required_points: req,
+                lower_tier_points: lower_pts,
+            });
+        }
+    }
+
+    Ok(())
+}
+
+/// Returns BL2's kill-skill duration (`7 / 8 / 9 / 10 s` for 1..=4 players;
+/// `GD_Globals.General.Globals.KillSkillDurationsPerPlayers`, `NATIVE_SKILL_BEHAVIOURS.md` section 3.1; `UNVERIFIED`).
+pub const fn kill_skill_duration_for_players(num_players: u8) -> f32 {
+    match num_players {
+        0 | 1 => 7.0,
+        2 => 8.0,
+        3 => 9.0,
+        _ => 10.0,
+    }
+}
+
+/// `Init_PlayerSkillDamage = 8 * 1.13^L` (`NATIVE_SKILL_BEHAVIOURS.md` section 0.1; `UNVERIFIED` beyond L8).
+pub fn player_skill_damage(player_level: u8) -> f32 {
+    let lvl = f64::from(player_level.clamp(1, MAX_PLAYER_LEVEL));
+    let raw = 8.0 * pow_f64(LEVEL_SCALING_BASE, lvl);
+    if raw.is_finite() {
+        (raw as f32).clamp(0.0, MAX_ACTION_SKILL_DAMAGE)
+    } else {
+        MAX_ACTION_SKILL_DAMAGE
+    }
+}
+
+/// `Init_PlayerSkillStatusEffectDamage = 1 * 1.13^L` (`NATIVE_SKILL_BEHAVIOURS.md` section 0.1; `UNVERIFIED`).
+pub fn player_skill_status_damage(player_level: u8) -> f32 {
+    let lvl = f64::from(player_level.clamp(1, MAX_PLAYER_LEVEL));
+    let raw = pow_f64(LEVEL_SCALING_BASE, lvl);
+    if raw.is_finite() {
+        (raw as f32).clamp(0.0, MAX_ACTION_SKILL_DAMAGE)
+    } else {
+        MAX_ACTION_SKILL_DAMAGE
+    }
+}
+
+/// `Init_PlayerMeleeDamage = 2.5 * (8 * 1.13^L + InstigatedMeleeDamageAddedBuff)`
+/// (`NATIVE_SKILL_BEHAVIOURS.md` section 0.1; `UNVERIFIED`).
+pub fn player_melee_damage(player_level: u8, melee_added_buff: f32) -> f32 {
+    let buff = f64::from(sanitize_f32(melee_added_buff, 0.0).max(0.0));
+    let lvl = f64::from(player_level.clamp(1, MAX_PLAYER_LEVEL));
+    let raw = 2.5 * (8.0 * pow_f64(LEVEL_SCALING_BASE, lvl) + buff);
+    if raw.is_finite() {
+        (raw as f32).clamp(0.0, MAX_ACTION_SKILL_DAMAGE)
+    } else {
+        MAX_ACTION_SKILL_DAMAGE
+    }
+}
+
+/// `Init_ProjectileDamage = max(6, 8 * 1.13^L)` (`NATIVE_SKILL_BEHAVIOURS.md` section 0.1; `UNVERIFIED`).
+pub fn projectile_damage(level: u8) -> f32 {
+    player_skill_damage(level).max(6.0)
+}
+
+/// Live combat condition snapshot passed to context-aware Maya skill queries (`UNVERIFIED`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MayaCombatContext {
+    pub phaselock_active: bool,
+    pub kill_skill_active: bool,
+    pub shield_current: f32,
+    pub shield_max: f32,
+    pub health_current: f32,
+    pub health_max: f32,
+    pub in_ffyl: bool,
+    /// Target's current health fraction in `0.0..=1.0` (used by `Reaper`'s `> 0.50` gate).
+    pub target_health_fraction: f32,
+    pub on_foot: bool,
+}
+
+impl Default for MayaCombatContext {
+    fn default() -> Self {
+        Self {
+            phaselock_active: false,
+            kill_skill_active: false,
+            shield_current: 1.0,
+            shield_max: 1.0,
+            health_current: 1.0,
+            health_max: 1.0,
+            in_ffyl: false,
+            target_health_fraction: 1.0,
+            on_foot: true,
+        }
+    }
+}
+
+/// Typed `Kinetic Reflection` active state during Maya's kill-skill window (`UNVERIFIED`).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct KineticReflectionPayload {
+    pub active: bool,
+    pub reflect_chance: f32,
+    pub incoming_damage_scale: f32,
+    pub reflected_damage_scale: f32,
+    pub reflect_radius_uu: f32,
+    pub speed_scale: f32,
+}
+
+/// Typed `Converge` Phaselock singularity pull payload (`NATIVE_SKILL_BEHAVIOURS.md` section 1.1; `UNVERIFIED` pull physics).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ConvergePayload {
+    pub delay_sec: f32,
+    pub radius_uu: f32,
+    pub pull_momentum: f32,
+    pub damage: f32,
+    pub with_thoughtlock: bool,
+}
+
+/// Typed `Helios` Phaselock fire nova payload (`NATIVE_SKILL_BEHAVIOURS.md` section 1.7; L8 live-corrected damage, `UNVERIFIED` beyond L8).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HeliosPayload {
+    pub delay_sec: f32,
+    pub radius_uu: f32,
+    pub fire_damage: f32,
+    pub status_damage: f32,
+    pub status_chance: f32,
+}
+
+/// Typed `Ruin` multi-elemental Phaselock payload (`NATIVE_SKILL_BEHAVIOURS.md` section 1.2).
+///
+/// Ruin's behavior graph pulses Slag (`+1 s`), Shock (`+2 s`), and Corrosive (`+3 s`) at `1.0 * PlayerSkillDamage`
+/// (live-confirmed at L8). When `Helios` is also trained on the same Cataclysm build, `fire_damage` carries the
+/// companion `+0.75 s` Incendiary burst so callers receive the full Slag+Shock+Corrosive+Fire combo cleanly (`UNVERIFIED`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RuinPayload {
+    pub radius_uu: f32,
+    pub pulse_delays_sec: [f32; 3],
+    pub slag_damage: f32,
+    pub shock_damage: f32,
+    pub corrosive_damage: f32,
+    pub fire_damage: f32,
+    pub status_damage: f32,
+    pub status_chance: f32,
+}
+
+impl RuinPayload {
+    /// True when the companion `Helios` fire nova is also active alongside Ruin's Slag/Shock/Corrosive pulses.
+    pub fn includes_fire(&self) -> bool {
+        self.fire_damage > 0.0
+    }
+
+    /// Returns the active elemental channels applied by this payload in deterministic order.
+    pub fn elements(&self) -> Vec<MayaElement> {
+        let mut out = vec![
+            MayaElement::Slag,
+            MayaElement::Shock,
+            MayaElement::Corrosive,
+        ];
+        if self.includes_fire() {
+            out.push(MayaElement::Fire);
+        }
+        out
+    }
+}
+
+/// Typed `Cloud Kill` corrosive cloud specification (`NATIVE_SKILL_BEHAVIOURS.md` section 4.2; `UNVERIFIED`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CloudKillPayload {
+    pub radius_uu: f32,
+    pub duration_sec: f32,
+    pub tick_interval_sec: f32,
+    pub cooldown_sec: f32,
+    pub damage_per_tick: f32,
+}
+
+/// Typed `Sub-Sequence` Phaselock re-lock specification (`NATIVE_SKILL_BEHAVIOURS.md` section 1.5; `UNVERIFIED`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SubSequencePayload {
+    pub trigger_chance: f32,
+    pub orb_speed_uu_s: f32,
+    pub homing_radius_uu: f32,
+}
+
+/// Typed `Sweet Release` life-orb burst payload (`NATIVE_SKILL_BEHAVIOURS.md` section 2.1; `UNVERIFIED`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SweetReleasePayload {
+    pub orb_count: u8,
+    pub heal_per_orb: f32,
+    pub total_potential_heal: f32,
+    pub orb_speed_uu_s: f32,
+    pub lifespan_sec: f32,
+    pub search_radius_uu: f32,
+}
+
+/// Typed `Recompense` health-damage reflection payload (`NATIVE_SKILL_BEHAVIOURS.md` section 4.5; `UNVERIFIED`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RecompensePayload {
+    pub reflect_chance: f32,
+    pub reflect_damage: f32,
+}
+
+/// Typed `Immolate` FFYL bonus fire-damage payload (`NATIVE_SKILL_BEHAVIOURS.md` section 4.4; `UNVERIFIED`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ImmolatePayload {
+    pub bonus_fire_damage: f32,
+    pub status_damage: f32,
+}
+
+/// Typed `Backdraft` melee incendiary strike payload (`NATIVE_SKILL_BEHAVIOURS.md` section 4.3; `UNVERIFIED`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BackdraftMeleePayload {
+    pub fire_damage: f32,
+    pub status_damage: f32,
+    pub status_chance: f32,
+}
+
+/// Typed `Backdraft` shield-depleted incendiary nova payload (`NATIVE_SKILL_BEHAVIOURS.md` section 4.3; `UNVERIFIED`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BackdraftNovaPayload {
+    pub radius_uu: f32,
+    pub fire_damage: f32,
+    pub status_damage: f32,
+    pub status_chance: f32,
+}
+
+/// Typed `Blight Phoenix` corrosive + incendiary aura pulse (`NATIVE_SKILL_BEHAVIOURS.md` section 3.5; `UNVERIFIED`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BlightPhoenixPulse {
+    pub radius_uu: f32,
+    pub tick_interval_sec: f32,
+    pub corrosive_damage: f32,
+    pub incendiary_damage: f32,
+    pub status_damage: f32,
+    pub status_chance: f32,
+}
+
+/// Typed `Scorn` melee-override slag orb payload (`NATIVE_SKILL_BEHAVIOURS.md` section 4.1; `UNVERIFIED`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScornPayload {
+    pub cooldown_sec: f32,
+    pub cast_delay_sec: f32,
+    pub speed_uu_s: f32,
+    pub lifespan_sec: f32,
+    pub aura_dps: f32,
+    pub explosion_radius_uu: f32,
+    pub explosion_damage: f32,
+    pub status_damage: f32,
+    pub status_chance: f32,
+}
+
+/// Dedicated Wave 2 combat event channel emitted by Maya's 3-tree skill triggers without altering
+/// [`ActionSkillEffectEvent`] (`UNVERIFIED` host stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub enum MayaCombatEvent {
+    KillSkillsTriggered {
+        duration_sec: f32,
+    },
+    KillSkillsExpired,
+    SubSequenceRelock {
+        previous_target_id: Option<u32>,
+        new_target_id: u32,
+        remaining_duration_sec: f32,
+    },
+    ThoughtlockCharmStarted {
+        target_id: u32,
+        threat_priority_bonus: f32,
+    },
+    ThoughtlockCharmEnded {
+        target_id: u32,
+    },
+    ConvergeSingularity {
+        target_id: u32,
+        payload: ConvergePayload,
+    },
+    HeliosFireNova {
+        target_id: u32,
+        payload: HeliosPayload,
+    },
+    RuinElementalCombo {
+        target_id: u32,
+        payload: RuinPayload,
+    },
+    SweetReleaseOrbs {
+        payload: SweetReleasePayload,
+    },
+    ResReviveAlly {
+        ally_id: u32,
+    },
+    ScornOrbLaunched {
+        origin: [f32; 3],
+        forward: [f32; 3],
+        payload: ScornPayload,
+    },
+    BackdraftMeleeFire {
+        target_id: u32,
+        payload: BackdraftMeleePayload,
+    },
+    BackdraftShieldNova {
+        origin: [f32; 3],
+        payload: BackdraftNovaPayload,
+    },
+    BlightPhoenixAoE {
+        origin: [f32; 3],
+        payload: BlightPhoenixPulse,
+    },
+    RecompenseReflected {
+        attacker_id: u32,
+        damage: f32,
+    },
+    LifeTapHeal {
+        amount: f32,
+    },
+    ImmolateBonusFire {
+        target_id: u32,
+        payload: ImmolatePayload,
+    },
+    InertiaShieldRegen {
+        amount: f32,
+    },
+}
+
 /// Live aggregated Maya skill bonuses computed dynamically from [`MayaSkillTreeState`] (`stats_by_grade` +
 /// Class Mod rank bonuses; **UNVERIFIED** host gameplay projection).
 ///
@@ -232,6 +1039,62 @@ pub struct LiveMayaSkillModifiers {
     pub cloud_kill_rank: u8,
     /// Effective rank (`invested + class_mod_bonus`) of Chain Reaction (`0` if untrained; `UNVERIFIED`).
     pub chain_reaction_rank: u8,
+    /// Always-active fractional melee damage bonus (e.g. Mind's Eye `+6%/rank`; `UNVERIFIED`).
+    pub melee_damage_bonus: f32,
+    /// Always-active fractional maximum health bonus (e.g. Restoration `+3%/rank`; `UNVERIFIED`).
+    pub max_health_bonus: f32,
+    /// Fraction of attack damage converted to ally healing (Restoration `6%/rank`; `UNVERIFIED`).
+    pub restoration_ally_heal_pct: f32,
+    /// Additive Phaselock cooldown adjustment in seconds (Thoughtlock `+3.0 s` before Quicken; `UNVERIFIED`).
+    pub phaselock_cooldown_add_sec: f32,
+    /// Fraction of **missing** health regenerated per second (Sustenance `0.4%/rank`; `UNVERIFIED`).
+    pub sustenance_missing_hp_regen_pct: f32,
+    /// Kill-skill fractional max-shield regeneration per second (Inertia `0.8%/rank`; `UNVERIFIED`).
+    pub kill_skill_shield_regen_pct: f32,
+    /// Kill-skill fractional reload speed bonus (Inertia `+10%/rank`; `UNVERIFIED`).
+    pub kill_skill_reload_speed_bonus: f32,
+    /// Kill-skill incoming bullet damage reduction fraction (Kinetic Reflection `10%/rank`; `UNVERIFIED`).
+    pub kinetic_reflection_damage_reduction_pct: f32,
+    /// Kill-skill reflected bullet damage scale (Kinetic Reflection `20%/rank`; `UNVERIFIED`).
+    pub kinetic_reflection_reflect_damage_scale: f32,
+    /// Kill-skill damage-to-health conversion fraction (Life Tap `1.2%/rank`; `UNVERIFIED`).
+    pub life_tap_lifesteal_pct: f32,
+    /// FFYL-gated bonus Incendiary damage fraction on bullet/rocket hits (Immolate `10%/rank`; `UNVERIFIED`).
+    pub immolate_ffyl_fire_bonus_pct: f32,
+    /// >50%-target-HP-gated gun damage bonus (Reaper `+8%/rank`; `UNVERIFIED`).
+    pub reaper_over_half_hp_gun_damage_bonus: f32,
+    /// Effective rank (`invested + class_mod_bonus`) of Thoughtlock (`0` if untrained; `UNVERIFIED`).
+    pub thoughtlock_rank: u8,
+    /// Effective rank (`invested + class_mod_bonus`) of Sub-Sequence (`0` if untrained; `UNVERIFIED`).
+    pub sub_sequence_rank: u8,
+    /// Effective rank (`invested + class_mod_bonus`) of Sweet Release (`0` if untrained; `UNVERIFIED`).
+    pub sweet_release_rank: u8,
+    /// Effective rank (`invested + class_mod_bonus`) of Recompense (`0` if untrained; `UNVERIFIED`).
+    pub recompense_rank: u8,
+    /// Effective rank (`invested + class_mod_bonus`) of Res (`0` if untrained; `UNVERIFIED`).
+    pub res_rank: u8,
+    /// Effective rank (`invested + class_mod_bonus`) of Scorn (`0` if untrained; `UNVERIFIED`).
+    pub scorn_rank: u8,
+    /// Effective rank (`invested + class_mod_bonus`) of Backdraft (`0` if untrained; `UNVERIFIED`).
+    pub backdraft_rank: u8,
+    /// Effective rank (`invested + class_mod_bonus`) of Blight Phoenix (`0` if untrained; `UNVERIFIED`).
+    pub blight_phoenix_rank: u8,
+    /// Effective rank (`invested + class_mod_bonus`) of Kinetic Reflection (`0` if untrained; `UNVERIFIED`).
+    pub kinetic_reflection_rank: u8,
+    /// Effective rank (`invested + class_mod_bonus`) of Inertia (`0` if untrained; `UNVERIFIED`).
+    pub inertia_rank: u8,
+    /// Effective rank (`invested + class_mod_bonus`) of Life Tap (`0` if untrained; `UNVERIFIED`).
+    pub life_tap_rank: u8,
+    /// Effective rank (`invested + class_mod_bonus`) of Immolate (`0` if untrained; `UNVERIFIED`).
+    pub immolate_rank: u8,
+    /// Effective rank (`invested + class_mod_bonus`) of Reaper (`0` if untrained; `UNVERIFIED`).
+    pub reaper_rank: u8,
+    /// Effective rank (`invested + class_mod_bonus`) of Sustenance (`0` if untrained; `UNVERIFIED`).
+    pub sustenance_rank: u8,
+    /// Effective rank (`invested + class_mod_bonus`) of Restoration (`0` if untrained; `UNVERIFIED`).
+    pub restoration_rank: u8,
+    /// Effective rank (`invested + class_mod_bonus`) indexed by [`MayaSkillId::index`] across all 30 skills.
+    pub skill_ranks: [u8; MayaSkillId::COUNT],
     /// Source [`MayaSkillTreeState::revision`] snapshot that produced these modifiers.
     pub revision: u64,
 }
@@ -260,65 +1123,195 @@ impl LiveMayaSkillModifiers {
 
                 let id_lower = node.id.to_ascii_lowercase();
                 let name_lower = node.name.to_ascii_lowercase();
-                let is_wreck = has_keyword(&id_lower, &name_lower, "wreck");
-                let is_elated = has_keyword(&id_lower, &name_lower, "elated");
-                let is_sweet_release = has_keyword(&id_lower, &name_lower, "sweetrelease")
+                let recognized = MayaSkillId::from_node_id_or_name(&node.id, &node.name);
+                if let Some(skill_id) = recognized {
+                    out.record_skill_rank(skill_id, effective_rank_u8);
+                }
+
+                let is_wreck = recognized == Some(MayaSkillId::Wreck)
+                    || has_keyword(&id_lower, &name_lower, "wreck");
+                let is_elated = recognized == Some(MayaSkillId::Elated)
+                    || has_keyword(&id_lower, &name_lower, "elated");
+                let is_sweet_release = recognized == Some(MayaSkillId::SweetRelease)
+                    || has_keyword(&id_lower, &name_lower, "sweetrelease")
                     || has_keyword(&id_lower, &name_lower, "sweet release")
                     || has_keyword(&id_lower, &name_lower, "sweet_release");
-
-                if has_keyword(&id_lower, &name_lower, "helios") {
-                    out.helios_rank = out.helios_rank.saturating_add(effective_rank_u8);
-                }
-                if has_keyword(&id_lower, &name_lower, "ruin") {
-                    out.ruin_rank = out.ruin_rank.saturating_add(effective_rank_u8);
-                }
-                if has_keyword(&id_lower, &name_lower, "converge") {
-                    out.converge_rank = out.converge_rank.saturating_add(effective_rank_u8);
-                }
-                if has_keyword(&id_lower, &name_lower, "cloudkill")
-                    || has_keyword(&id_lower, &name_lower, "cloud kill")
-                    || has_keyword(&id_lower, &name_lower, "cloud_kill")
-                {
-                    out.cloud_kill_rank = out.cloud_kill_rank.saturating_add(effective_rank_u8);
-                }
-                if has_keyword(&id_lower, &name_lower, "chainreaction")
-                    || has_keyword(&id_lower, &name_lower, "chain reaction")
-                    || has_keyword(&id_lower, &name_lower, "chain_reaction")
-                {
-                    out.chain_reaction_rank = out.chain_reaction_rank.saturating_add(effective_rank_u8);
-                }
+                let is_kill_skill = node.is_kill_skill
+                    || recognized.is_some_and(|s| s.spec().is_kill_skill());
+                let is_sustenance = recognized == Some(MayaSkillId::Sustenance);
+                let is_reaper = recognized == Some(MayaSkillId::Reaper);
+                let is_immolate = recognized == Some(MayaSkillId::Immolate);
+                let is_thoughtlock = recognized == Some(MayaSkillId::Thoughtlock);
 
                 let lines = lines_for_effective_grade(&node.stats_by_grade, effective_grade);
-                for line in lines {
-                    let Some((raw_value, is_percent)) = parse_stat_line_value(line) else {
-                        continue;
-                    };
-                    if !raw_value.is_finite() {
-                        continue;
+                if lines.is_empty() {
+                    if let Some(skill_id) = recognized {
+                        apply_clean_room_skill_curve(&mut out, skill_id, effective_rank_u8);
                     }
-                    let clamped_raw = raw_value.clamp(-MAX_PARSED_MAGNITUDE, MAX_PARSED_MAGNITUDE);
-                    let frac = if is_percent {
-                        clamped_raw / 100.0
-                    } else {
-                        clamped_raw
-                    };
-                    let label = format!("{} {}", line.before, line.after).to_ascii_lowercase();
-                    classify_and_accumulate(
-                        &mut out,
-                        &label,
-                        clamped_raw,
-                        frac,
-                        is_percent,
-                        is_wreck,
-                        is_elated,
-                        is_sweet_release,
-                    );
+                } else {
+                    for line in lines {
+                        let Some((raw_value, is_percent)) = parse_stat_line_value(line) else {
+                            continue;
+                        };
+                        if !raw_value.is_finite() {
+                            continue;
+                        }
+                        let clamped_raw = raw_value.clamp(-MAX_PARSED_MAGNITUDE, MAX_PARSED_MAGNITUDE);
+                        let frac = if is_percent {
+                            clamped_raw / 100.0
+                        } else {
+                            clamped_raw
+                        };
+                        let label = format!("{} {}", line.before, line.after).to_ascii_lowercase();
+                        classify_and_accumulate(
+                            &mut out,
+                            &label,
+                            clamped_raw,
+                            frac,
+                            is_percent,
+                            is_wreck,
+                            is_elated,
+                            is_sweet_release,
+                            is_kill_skill,
+                            is_sustenance,
+                            is_reaper,
+                            is_immolate,
+                            is_thoughtlock,
+                        );
+                    }
                 }
             }
         }
 
         out.sanitize_fields();
         out
+    }
+
+    /// Builds [`LiveMayaSkillModifiers`] directly from explicit `(MayaSkillId, effective_rank)` pairs
+    /// using the documented clean-room BL2 per-rank curves across all 30 Motion/Harmony/Cataclysm
+    /// skills (`UNVERIFIED` except live-confirmed Ward/Fleet/Mind's Eye/Accelerate/Foresight rules).
+    ///
+    /// Untrained entries (`rank == 0`) are ignored cleanly.
+    pub fn from_maya_ranks(phaselock_unlocked: bool, ranks: &[(MayaSkillId, u8)]) -> Self {
+        let mut out = Self {
+            phaselock_unlocked,
+            ..Self::default()
+        };
+        for &(skill, rank) in ranks {
+            if rank == 0 {
+                continue;
+            }
+            out.record_skill_rank(skill, rank);
+            apply_clean_room_skill_curve(&mut out, skill, rank);
+        }
+        out.sanitize_fields();
+        out
+    }
+
+    fn record_skill_rank(&mut self, skill: MayaSkillId, effective_rank: u8) {
+        let slot = &mut self.skill_ranks[skill.index()];
+        *slot = slot.saturating_add(effective_rank);
+        match skill {
+            MayaSkillId::Helios => {
+                self.helios_rank = self.helios_rank.saturating_add(effective_rank);
+            }
+            MayaSkillId::Ruin => {
+                self.ruin_rank = self.ruin_rank.saturating_add(effective_rank);
+            }
+            MayaSkillId::Converge => {
+                self.converge_rank = self.converge_rank.saturating_add(effective_rank);
+            }
+            MayaSkillId::CloudKill => {
+                self.cloud_kill_rank = self.cloud_kill_rank.saturating_add(effective_rank);
+            }
+            MayaSkillId::ChainReaction => {
+                self.chain_reaction_rank = self.chain_reaction_rank.saturating_add(effective_rank);
+            }
+            MayaSkillId::Thoughtlock => {
+                self.thoughtlock_rank = self.thoughtlock_rank.saturating_add(effective_rank);
+            }
+            MayaSkillId::SubSequence => {
+                self.sub_sequence_rank = self.sub_sequence_rank.saturating_add(effective_rank);
+            }
+            MayaSkillId::SweetRelease => {
+                self.sweet_release_rank = self.sweet_release_rank.saturating_add(effective_rank);
+            }
+            MayaSkillId::Recompense => {
+                self.recompense_rank = self.recompense_rank.saturating_add(effective_rank);
+            }
+            MayaSkillId::Res => {
+                self.res_rank = self.res_rank.saturating_add(effective_rank);
+            }
+            MayaSkillId::Scorn => {
+                self.scorn_rank = self.scorn_rank.saturating_add(effective_rank);
+            }
+            MayaSkillId::Backdraft => {
+                self.backdraft_rank = self.backdraft_rank.saturating_add(effective_rank);
+            }
+            MayaSkillId::BlightPhoenix => {
+                self.blight_phoenix_rank = self.blight_phoenix_rank.saturating_add(effective_rank);
+            }
+            MayaSkillId::KineticReflection => {
+                self.kinetic_reflection_rank = self.kinetic_reflection_rank.saturating_add(effective_rank);
+            }
+            MayaSkillId::Inertia => {
+                self.inertia_rank = self.inertia_rank.saturating_add(effective_rank);
+            }
+            MayaSkillId::LifeTap => {
+                self.life_tap_rank = self.life_tap_rank.saturating_add(effective_rank);
+            }
+            MayaSkillId::Immolate => {
+                self.immolate_rank = self.immolate_rank.saturating_add(effective_rank);
+            }
+            MayaSkillId::Reaper => {
+                self.reaper_rank = self.reaper_rank.saturating_add(effective_rank);
+            }
+            MayaSkillId::Sustenance => {
+                self.sustenance_rank = self.sustenance_rank.saturating_add(effective_rank);
+            }
+            MayaSkillId::Restoration => {
+                self.restoration_rank = self.restoration_rank.saturating_add(effective_rank);
+            }
+            _ => {}
+        }
+    }
+
+    /// Returns the effective rank (`invested + class_mod_bonus`) recorded for `skill` (`0` if untrained).
+    pub fn effective_rank(&self, skill: MayaSkillId) -> u8 {
+        let from_table = self.skill_ranks[skill.index()];
+        let from_named = match skill {
+            MayaSkillId::Helios => self.helios_rank,
+            MayaSkillId::Ruin => self.ruin_rank,
+            MayaSkillId::Converge => self.converge_rank,
+            MayaSkillId::CloudKill => self.cloud_kill_rank,
+            MayaSkillId::ChainReaction => self.chain_reaction_rank,
+            MayaSkillId::Thoughtlock => self.thoughtlock_rank,
+            MayaSkillId::SubSequence => self.sub_sequence_rank,
+            MayaSkillId::SweetRelease => self.sweet_release_rank,
+            MayaSkillId::Recompense => self.recompense_rank,
+            MayaSkillId::Res => self.res_rank,
+            MayaSkillId::Scorn => self.scorn_rank,
+            MayaSkillId::Backdraft => self.backdraft_rank,
+            MayaSkillId::BlightPhoenix => self.blight_phoenix_rank,
+            MayaSkillId::KineticReflection => self.kinetic_reflection_rank,
+            MayaSkillId::Inertia => self.inertia_rank,
+            MayaSkillId::LifeTap => self.life_tap_rank,
+            MayaSkillId::Immolate => self.immolate_rank,
+            MayaSkillId::Reaper => self.reaper_rank,
+            MayaSkillId::Sustenance => self.sustenance_rank,
+            MayaSkillId::Restoration => self.restoration_rank,
+            _ => 0,
+        };
+        from_table.max(from_named)
+    }
+
+    /// True if Maya has invested in at least one kill skill (`Kinetic Reflection`, `Inertia`,
+    /// `Life Tap`, or `Blight Phoenix`).
+    pub fn has_any_kill_skill(&self) -> bool {
+        self.effective_rank(MayaSkillId::KineticReflection) > 0
+            || self.effective_rank(MayaSkillId::Inertia) > 0
+            || self.effective_rank(MayaSkillId::LifeTap) > 0
+            || self.effective_rank(MayaSkillId::BlightPhoenix) > 0
     }
 
     /// Converts these live skill bonuses into sanitized [`WeaponSkillModifiers`] for `Gun`.
@@ -356,6 +1349,26 @@ impl LiveMayaSkillModifiers {
         .sanitized()
     }
 
+    /// Context-aware weapon modifiers combining always-active skills (`Accelerate`, `Foresight`,
+    /// `Flicker`, `Mind's Eye`), Phaselock-gated `Wreck`, `>50%` target-HP-gated `Reaper`, and
+    /// kill-skill-gated `Inertia` reload speed (`UNVERIFIED` host projection).
+    pub fn to_weapon_modifiers_with_context(&self, ctx: MayaCombatContext) -> WeaponSkillModifiers {
+        let mut out = self.to_weapon_modifiers(ctx.phaselock_active);
+        let reaper_bonus = self.active_reaper_gun_damage_bonus(ctx.target_health_fraction);
+        if reaper_bonus > 0.0 {
+            out.gun_damage_mult = (out.gun_damage_mult + reaper_bonus)
+                .clamp(MIN_STAT_MULTIPLIER, MAX_STAT_MULTIPLIER);
+        }
+        if ctx.kill_skill_active {
+            let inertia_reload = sanitize_f32(self.kill_skill_reload_speed_bonus, 0.0).clamp(0.0, 9.0);
+            if inertia_reload > 0.0 {
+                out.reload_speed_mult = (out.reload_speed_mult + inertia_reload)
+                    .clamp(MIN_STAT_MULTIPLIER, MAX_STAT_MULTIPLIER);
+            }
+        }
+        out.sanitized()
+    }
+
     /// Computes effective Phaselock duration from `base_duration` via [`ow_skills::phaselock::lock_duration`]
     /// using `ModifierType::PostAdd` (`Att_Phaselock_Duration` stack rule; **UNVERIFIED** for `g > 0`).
     pub fn phaselock_duration(&self, base_duration: f32) -> f32 {
@@ -374,20 +1387,22 @@ impl LiveMayaSkillModifiers {
         }
     }
 
-    /// Computes effective Phaselock cooldown using `base_cooldown / (1.0 + cooldown_rate_bonus.max(0.0))`
-    /// (**UNVERIFIED** standard BL2 cooldown-rate formula).
+    /// Computes effective Phaselock cooldown using `(base_cooldown + phaselock_cooldown_add_sec) / (1.0 + cooldown_rate_bonus.max(0.0))`
+    /// (Thoughtlock `+3 s` `PostAdd` + Quicken cooldown-rate divisor; **UNVERIFIED**).
     pub fn phaselock_cooldown(&self, base_cooldown: f32) -> f32 {
         let base = if base_cooldown.is_finite() && base_cooldown > 0.0 {
             base_cooldown
         } else {
             crate::loadout::PHASELOCK_COOLDOWN_SECONDS
         };
+        let add = sanitize_f32(self.phaselock_cooldown_add_sec, 0.0).clamp(-base * 0.5, 60.0);
+        let adjusted_base = (base + add).clamp(MIN_PHASELOCK_COOLDOWN_SEC, MAX_PHASELOCK_COOLDOWN_SEC);
         let rate = sanitize_f32(self.cooldown_rate_bonus, 0.0).clamp(0.0, MAX_STAT_MULTIPLIER);
-        let raw = base / (1.0 + rate);
+        let raw = adjusted_base / (1.0 + rate);
         if raw.is_finite() {
             raw.clamp(MIN_PHASELOCK_COOLDOWN_SEC, MAX_PHASELOCK_COOLDOWN_SEC)
         } else {
-            base.clamp(MIN_PHASELOCK_COOLDOWN_SEC, MAX_PHASELOCK_COOLDOWN_SEC)
+            adjusted_base.clamp(MIN_PHASELOCK_COOLDOWN_SEC, MAX_PHASELOCK_COOLDOWN_SEC)
         }
     }
 
@@ -485,6 +1500,382 @@ impl LiveMayaSkillModifiers {
         }
     }
 
+    /// Multiplier applied to Maya's maximum health from `Restoration` (`>= 0.1`; `UNVERIFIED`).
+    pub fn max_health_multiplier(&self) -> f32 {
+        let bonus = sanitize_f32(self.max_health_bonus, 0.0);
+        (1.0 + bonus).clamp(MIN_STAT_MULTIPLIER, MAX_STAT_MULTIPLIER)
+    }
+
+    /// Multiplier applied to Maya's melee damage from `Mind's Eye` (`>= 0.1`; `UNVERIFIED`).
+    pub fn melee_damage_multiplier(&self) -> f32 {
+        let bonus = sanitize_f32(self.melee_damage_bonus, 0.0);
+        (1.0 + bonus).clamp(MIN_STAT_MULTIPLIER, MAX_STAT_MULTIPLIER)
+    }
+
+    /// Health restored to an allied player shot by Maya via `Restoration` (`0.06 * g * damage`; `UNVERIFIED`).
+    pub fn restoration_ally_heal(&self, attack_damage: f32) -> f32 {
+        if !attack_damage.is_finite() || attack_damage <= 0.0 {
+            return 0.0;
+        }
+        let pct = sanitize_f32(self.restoration_ally_heal_pct, 0.0).clamp(0.0, 2.0);
+        (attack_damage * pct).clamp(0.0, MAX_BASE_HEALTH)
+    }
+
+    /// Active `(gun_damage_bonus, fire_rate_bonus)` granted by `Wreck` ONLY while Phaselock is active (`UNVERIFIED`).
+    pub fn active_wreck_bonuses(&self, phaselock_active: bool) -> (f32, f32) {
+        if !phaselock_active {
+            return (0.0, 0.0);
+        }
+        (
+            sanitize_f32(self.wreck_gun_damage_bonus, 0.0).clamp(-0.9, 9.0),
+            sanitize_f32(self.wreck_fire_rate_bonus, 0.0).clamp(-0.9, 9.0),
+        )
+    }
+
+    /// Active health regeneration per second from `Elated` ONLY while Phaselock holds a target
+    /// (`0.01 * g * max_health`; `NATIVE_SKILL_BEHAVIOURS.md` section 4.6; `UNVERIFIED`).
+    pub fn active_elated_regen_per_sec(&self, phaselock_active: bool, max_health: f32) -> f32 {
+        if !phaselock_active || !max_health.is_finite() || max_health <= 0.0 {
+            return 0.0;
+        }
+        let pct = sanitize_f32(self.phaselock_health_regen_pct, 0.0).clamp(0.0, 1.0);
+        (max_health.clamp(0.0, MAX_BASE_HEALTH) * pct).clamp(0.0, MAX_BASE_HEALTH)
+    }
+
+    /// Missing-health passive regeneration per second from `Sustenance`
+    /// (`0.004 * g * (max_health - current_health).max(0.0)`; `NATIVE_SKILL_BEHAVIOURS.md` section 4.8; `UNVERIFIED`).
+    pub fn active_sustenance_regen_per_sec(&self, current_health: f32, max_health: f32) -> f32 {
+        if !current_health.is_finite() || !max_health.is_finite() || max_health <= 0.0 {
+            return 0.0;
+        }
+        let missing = (max_health - current_health.max(0.0)).max(0.0).min(MAX_BASE_HEALTH);
+        let pct = sanitize_f32(self.sustenance_missing_hp_regen_pct, 0.0).clamp(0.0, 1.0);
+        (missing * pct).clamp(0.0, MAX_BASE_HEALTH)
+    }
+
+    /// Active `(shield_regen_per_sec, reload_speed_bonus)` from `Inertia` ONLY during the kill-skill window
+    /// (`0.008 * g * max_shield`, `+0.10 * g`; `NATIVE_SKILL_BEHAVIOURS.md` section 3.3; `UNVERIFIED`).
+    pub fn active_inertia_bonuses(&self, kill_skill_active: bool, max_shield: f32) -> (f32, f32) {
+        if !kill_skill_active {
+            return (0.0, 0.0);
+        }
+        let shield_regen = if max_shield.is_finite() && max_shield > 0.0 {
+            let pct = sanitize_f32(self.kill_skill_shield_regen_pct, 0.0).clamp(0.0, 1.0);
+            (max_shield.clamp(0.0, MAX_BASE_HEALTH) * pct).clamp(0.0, MAX_BASE_HEALTH)
+        } else {
+            0.0
+        };
+        let reload = sanitize_f32(self.kill_skill_reload_speed_bonus, 0.0).clamp(0.0, 9.0);
+        (shield_regen, reload)
+    }
+
+    /// Active `Kinetic Reflection` deflection parameters during Maya's kill-skill window while on foot
+    /// (`NATIVE_SKILL_BEHAVIOURS.md` section 3.2; `UNVERIFIED`).
+    pub fn active_kinetic_reflection(
+        &self,
+        kill_skill_active: bool,
+        on_foot: bool,
+    ) -> KineticReflectionPayload {
+        let rank = self.effective_rank(MayaSkillId::KineticReflection);
+        if !kill_skill_active || !on_foot || rank == 0 {
+            return KineticReflectionPayload {
+                active: false,
+                reflect_chance: 0.0,
+                incoming_damage_scale: 1.0,
+                reflected_damage_scale: 0.0,
+                reflect_radius_uu: 0.0,
+                speed_scale: 0.0,
+            };
+        }
+        let dr = sanitize_f32(self.kinetic_reflection_damage_reduction_pct, 0.0).clamp(0.0, 1.0);
+        let refl_scale = sanitize_f32(self.kinetic_reflection_reflect_damage_scale, 0.0).clamp(0.0, 4.0);
+        KineticReflectionPayload {
+            active: true,
+            reflect_chance: 1.0,
+            incoming_damage_scale: (1.0 - dr).clamp(0.0, 1.0),
+            reflected_damage_scale: refl_scale,
+            reflect_radius_uu: BULLET_REFLECTION_RADIUS_UU,
+            speed_scale: BULLET_REFLECTION_SPEED_SCALE,
+        }
+    }
+
+    /// Health restored by `Life Tap` from `damage_dealt` ONLY while Maya's kill-skill window is active
+    /// (`0.012 * g * damage_dealt`; `NATIVE_SKILL_BEHAVIOURS.md` section 3.4; `UNVERIFIED`).
+    pub fn active_life_tap_heal(&self, kill_skill_active: bool, damage_dealt: f32) -> f32 {
+        if !kill_skill_active || !damage_dealt.is_finite() || damage_dealt <= 0.0 {
+            return 0.0;
+        }
+        let pct = sanitize_f32(self.life_tap_lifesteal_pct, 0.0).clamp(0.0, 1.0);
+        (damage_dealt * pct).clamp(0.0, MAX_BASE_HEALTH)
+    }
+
+    /// `Blight Phoenix` dual Corrosive + Incendiary AoE pulse active ONLY during the kill-skill window
+    /// (`NATIVE_SKILL_BEHAVIOURS.md` section 3.5; `UNVERIFIED`).
+    pub fn active_blight_phoenix_pulse(
+        &self,
+        kill_skill_active: bool,
+        player_level: u8,
+    ) -> Option<BlightPhoenixPulse> {
+        let rank = self.effective_rank(MayaSkillId::BlightPhoenix);
+        if !kill_skill_active || rank == 0 {
+            return None;
+        }
+        let g = f32::from(rank);
+        let melee = player_melee_damage(player_level, 0.0);
+        let per_elem = (BLIGHT_PHOENIX_MELEE_SCALE_PER_RANK * g * melee).clamp(0.0, MAX_ACTION_SKILL_DAMAGE);
+        let status = (0.5 * g * player_skill_status_damage(player_level)).clamp(0.0, MAX_ACTION_SKILL_DAMAGE);
+        Some(BlightPhoenixPulse {
+            radius_uu: BLIGHT_PHOENIX_RADIUS_UU,
+            tick_interval_sec: BLIGHT_PHOENIX_TICK_INTERVAL_SEC,
+            corrosive_damage: per_elem,
+            incendiary_damage: per_elem,
+            status_damage: status,
+            status_chance: BLIGHT_PHOENIX_STATUS_CHANCE,
+        })
+    }
+
+    /// Bonus Incendiary damage from `Immolate` on a bullet/rocket hit ONLY while Maya is in Fight For
+    /// Your Life (`in_ffyl == true`; `0.10 * g * hit_damage`; `NATIVE_SKILL_BEHAVIOURS.md` section 4.4; `UNVERIFIED`).
+    pub fn active_immolate_bonus_damage(
+        &self,
+        in_ffyl: bool,
+        hit_damage: f32,
+        player_level: u8,
+    ) -> Option<ImmolatePayload> {
+        if !in_ffyl || !hit_damage.is_finite() || hit_damage <= 0.0 {
+            return None;
+        }
+        let pct = sanitize_f32(self.immolate_ffyl_fire_bonus_pct, 0.0).clamp(0.0, 5.0);
+        if pct <= 0.0 {
+            return None;
+        }
+        let rank = self.effective_rank(MayaSkillId::Immolate).max(1);
+        let bonus = (hit_damage * pct).clamp(0.0, MAX_ACTION_SKILL_DAMAGE);
+        let status = (f32::from(rank) * player_skill_status_damage(player_level))
+            .clamp(0.0, MAX_ACTION_SKILL_DAMAGE);
+        Some(ImmolatePayload {
+            bonus_fire_damage: bonus,
+            status_damage: status,
+        })
+    }
+
+    /// Active gun damage bonus from `Reaper` ONLY against targets strictly above `50%` health
+    /// (`target_health_fraction > 0.50`; `NATIVE_SKILL_BEHAVIOURS.md` section 4.7; `UNVERIFIED`).
+    pub fn active_reaper_gun_damage_bonus(&self, target_health_fraction: f32) -> f32 {
+        if target_health_fraction.is_finite() && target_health_fraction > REAPER_MIN_TARGET_HEALTH_FRAC {
+            sanitize_f32(self.reaper_over_half_hp_gun_damage_bonus, 0.0).clamp(0.0, 9.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// `Sweet Release` life-orb payload spawned when a Phaselocked enemy dies
+    /// (`g` orbs, each healing `15%` of missing health; `NATIVE_SKILL_BEHAVIOURS.md` section 2.1; `UNVERIFIED`).
+    pub fn sweet_release_orb_payload(
+        &self,
+        current_health: f32,
+        max_health: f32,
+    ) -> Option<SweetReleasePayload> {
+        let orbs = self.effective_rank(MayaSkillId::SweetRelease);
+        if orbs == 0 || !current_health.is_finite() || !max_health.is_finite() || max_health <= 0.0 {
+            return None;
+        }
+        let missing = (max_health - current_health.max(0.0)).max(0.0).min(MAX_BASE_HEALTH);
+        let heal_per_orb = (missing * SWEET_RELEASE_HEAL_MISSING_PCT).clamp(0.0, MAX_BASE_HEALTH);
+        let total = (heal_per_orb * f32::from(orbs)).clamp(0.0, missing);
+        Some(SweetReleasePayload {
+            orb_count: orbs,
+            heal_per_orb,
+            total_potential_heal: total,
+            orb_speed_uu_s: SWEET_RELEASE_ORB_SPEED_UU_S,
+            lifespan_sec: SWEET_RELEASE_ORB_LIFESPAN_SEC,
+            search_radius_uu: SWEET_RELEASE_SEARCH_RADIUS_UU,
+        })
+    }
+
+    /// `Recompense` health-damage reflection payload (`10% * g` chance to return equal health damage
+    /// to attacker; shield-only hits, FFYL, and off-foot states return `None`; `NATIVE_SKILL_BEHAVIOURS.md`
+    /// section 4.5; `UNVERIFIED`).
+    pub fn recompense_reflect_payload(
+        &self,
+        health_damage_taken: f32,
+        in_ffyl: bool,
+        on_foot: bool,
+    ) -> Option<RecompensePayload> {
+        let rank = self.effective_rank(MayaSkillId::Recompense);
+        if rank == 0
+            || in_ffyl
+            || !on_foot
+            || !health_damage_taken.is_finite()
+            || health_damage_taken <= 0.0
+        {
+            return None;
+        }
+        let chance = (0.10 * f32::from(rank)).clamp(0.0, 1.0);
+        Some(RecompensePayload {
+            reflect_chance: chance,
+            reflect_damage: health_damage_taken.clamp(0.0, MAX_ACTION_SKILL_DAMAGE),
+        })
+    }
+
+    /// `Sub-Sequence` re-lock probability (`0.20 * g`, clamped `0.0..=1.0`; `NATIVE_SKILL_BEHAVIOURS.md` section 1.5; `UNVERIFIED`).
+    pub fn sub_sequence_relock_chance(&self) -> f32 {
+        (f32::from(self.effective_rank(MayaSkillId::SubSequence)) * SUB_SEQUENCE_CHANCE_PER_RANK)
+            .clamp(0.0, 1.0)
+    }
+
+    /// Full `Sub-Sequence` homing orb specification (`None` when untrained; `UNVERIFIED`).
+    pub fn sub_sequence_payload(&self) -> Option<SubSequencePayload> {
+        let chance = self.sub_sequence_relock_chance();
+        if chance <= 0.0 {
+            return None;
+        }
+        Some(SubSequencePayload {
+            trigger_chance: chance,
+            orb_speed_uu_s: SUB_SEQUENCE_ORB_SPEED_UU_S,
+            homing_radius_uu: SUB_SEQUENCE_HOMING_RADIUS_UU,
+        })
+    }
+
+    /// True when `Thoughtlock` is trained (Phaselock charms liftable targets instead of lifting them; `UNVERIFIED`).
+    pub fn thoughtlock_active(&self) -> bool {
+        self.effective_rank(MayaSkillId::Thoughtlock) > 0
+    }
+
+    /// True when `Res` is trained (Phaselock can instantly revive downed allies in FFYL; `UNVERIFIED`).
+    pub fn res_available(&self) -> bool {
+        self.effective_rank(MayaSkillId::Res) > 0
+    }
+
+    /// `Converge` singularity pull payload (`NATIVE_SKILL_BEHAVIOURS.md` section 1.1; L8 live-corrected damage,
+    /// `UNVERIFIED` pull physics and beyond L8).
+    pub fn converge_singularity_payload(&self, player_level: u8) -> Option<ConvergePayload> {
+        if self.effective_rank(MayaSkillId::Converge) == 0 {
+            return None;
+        }
+        let dmg = (CONVERGE_DAMAGE_SCALE * player_skill_damage(player_level))
+            .clamp(0.0, MAX_ACTION_SKILL_DAMAGE);
+        Some(ConvergePayload {
+            delay_sec: CONVERGE_DELAY_SEC,
+            radius_uu: CONVERGE_DATA_PULL_RADIUS_UU,
+            pull_momentum: CONVERGE_PULL_MOMENTUM,
+            damage: dmg,
+            with_thoughtlock: self.thoughtlock_active(),
+        })
+    }
+
+    /// `Helios` fiery burst payload (`NATIVE_SKILL_BEHAVIOURS.md` section 1.7; L8 live-corrected `0.29 * g`
+    /// damage scaling and `0.75 s` delay, `UNVERIFIED` beyond L8).
+    pub fn helios_nova_payload(&self, player_level: u8) -> Option<HeliosPayload> {
+        let rank = self.effective_rank(MayaSkillId::Helios);
+        if rank == 0 {
+            return None;
+        }
+        let g = f32::from(rank);
+        let base = player_skill_damage(player_level);
+        Some(HeliosPayload {
+            delay_sec: HELIOS_DELAY_SEC,
+            radius_uu: HELIOS_RADIUS_UU,
+            fire_damage: (HELIOS_DAMAGE_SCALE_PER_RANK * g * base).clamp(0.0, MAX_ACTION_SKILL_DAMAGE),
+            status_damage: (HELIOS_STATUS_SCALE_PER_RANK * g * base).clamp(0.0, MAX_ACTION_SKILL_DAMAGE),
+            status_chance: GUARANTEED_STATUS_CHANCE,
+        })
+    }
+
+    /// `Ruin` multi-elemental Phaselock payload (`NATIVE_SKILL_BEHAVIOURS.md` section 1.2: Slag `+1 s`,
+    /// Shock `+2 s`, Corrosive `+3 s` at `1.0 * PlayerSkillDamage`; includes companion `Helios` fire burst
+    /// when `Helios` is also trained).
+    pub fn ruin_payload(&self, player_level: u8) -> Option<RuinPayload> {
+        if self.effective_rank(MayaSkillId::Ruin) == 0 {
+            return None;
+        }
+        let pulse_dmg = (RUIN_DAMAGE_SCALE * player_skill_damage(player_level))
+            .clamp(0.0, MAX_ACTION_SKILL_DAMAGE);
+        let status_dmg = player_skill_status_damage(player_level);
+        let fire_dmg = self
+            .helios_nova_payload(player_level)
+            .map_or(0.0, |h| h.fire_damage);
+        Some(RuinPayload {
+            radius_uu: RUIN_RADIUS_UU,
+            pulse_delays_sec: RUIN_PULSE_DELAYS_SEC,
+            slag_damage: pulse_dmg,
+            shock_damage: pulse_dmg,
+            corrosive_damage: pulse_dmg,
+            fire_damage: fire_dmg,
+            status_damage: status_dmg,
+            status_chance: GUARANTEED_STATUS_CHANCE,
+        })
+    }
+
+    /// `Cloud Kill` behavior-graph corrosive cloud payload (`NATIVE_SKILL_BEHAVIOURS.md` section 4.2; `UNVERIFIED`).
+    pub fn cloud_kill_cloud_payload(&self, player_level: u8) -> Option<CloudKillPayload> {
+        if self.effective_rank(MayaSkillId::CloudKill) == 0 {
+            return None;
+        }
+        let per_tick = (CLOUD_KILL_DAMAGE_SCALE_PER_TICK * player_skill_damage(player_level))
+            .clamp(0.0, MAX_ACTION_SKILL_DAMAGE);
+        Some(CloudKillPayload {
+            radius_uu: CLOUD_KILL_DATA_RADIUS_UU,
+            duration_sec: CLOUD_KILL_DURATION_SEC,
+            tick_interval_sec: CLOUD_KILL_DATA_TICK_INTERVAL_SEC,
+            cooldown_sec: CLOUD_KILL_DATA_COOLDOWN_SEC,
+            damage_per_tick: per_tick,
+        })
+    }
+
+    /// `Backdraft` melee incendiary hit payload (`NATIVE_SKILL_BEHAVIOURS.md` section 4.3; `UNVERIFIED`).
+    pub fn backdraft_melee_payload(&self, player_level: u8) -> Option<BackdraftMeleePayload> {
+        let rank = self.effective_rank(MayaSkillId::Backdraft);
+        if rank == 0 {
+            return None;
+        }
+        let g = f32::from(rank);
+        let fire_damage = (BACKDRAFT_MELEE_DAMAGE_SCALE_PER_RANK * g * player_skill_damage(player_level))
+            .clamp(0.0, MAX_ACTION_SKILL_DAMAGE);
+        Some(BackdraftMeleePayload {
+            fire_damage,
+            status_damage: (0.40 * fire_damage).clamp(0.0, MAX_ACTION_SKILL_DAMAGE),
+            status_chance: 1.0 + 0.45 * g,
+        })
+    }
+
+    /// `Backdraft` shield-depleted incendiary nova payload (`NATIVE_SKILL_BEHAVIOURS.md` section 4.3; `UNVERIFIED`).
+    pub fn backdraft_shield_nova_payload(&self, player_level: u8) -> Option<BackdraftNovaPayload> {
+        let rank = self.effective_rank(MayaSkillId::Backdraft);
+        if rank == 0 {
+            return None;
+        }
+        let g = f32::from(rank);
+        let fire_damage = (BACKDRAFT_NOVA_DAMAGE_SCALE_PER_RANK * g * player_skill_damage(player_level))
+            .clamp(0.0, MAX_ACTION_SKILL_DAMAGE);
+        Some(BackdraftNovaPayload {
+            radius_uu: BACKDRAFT_NOVA_RADIUS_UU,
+            fire_damage,
+            status_damage: (0.23 * fire_damage).clamp(0.0, MAX_ACTION_SKILL_DAMAGE),
+            status_chance: 2.0 + 0.40 * g,
+        })
+    }
+
+    /// `Scorn` melee-override slag orb payload (`NATIVE_SKILL_BEHAVIOURS.md` section 4.1; `UNVERIFIED`).
+    pub fn scorn_orb_payload(&self, player_level: u8) -> Option<ScornPayload> {
+        if self.effective_rank(MayaSkillId::Scorn) == 0 {
+            return None;
+        }
+        let explosion_damage = (SCORN_EXPLOSION_DAMAGE_SCALE * player_skill_damage(player_level))
+            .clamp(0.0, MAX_ACTION_SKILL_DAMAGE);
+        Some(ScornPayload {
+            cooldown_sec: SCORN_COOLDOWN_SEC,
+            cast_delay_sec: SCORN_CAST_DELAY_SEC,
+            speed_uu_s: SCORN_ORB_SPEED_UU_S,
+            lifespan_sec: SCORN_ORB_LIFESPAN_SEC,
+            aura_dps: projectile_damage(player_level),
+            explosion_radius_uu: SCORN_EXPLOSION_RADIUS_UU,
+            explosion_damage,
+            status_damage: player_skill_status_damage(player_level),
+            status_chance: 2.0,
+        })
+    }
+
     fn sanitize_fields(&mut self) {
         self.shield_capacity_bonus = sanitize_f32(self.shield_capacity_bonus, 0.0).clamp(-0.9, 9.0);
         self.shield_recharge_delay_bonus = sanitize_f32(self.shield_recharge_delay_bonus, 0.0).clamp(-9.0, 3.0);
@@ -499,11 +1890,26 @@ impl LiveMayaSkillModifiers {
         self.crit_damage_bonus = sanitize_f32(self.crit_damage_bonus, 0.0).clamp(-0.9, 9.0);
         self.elemental_chance_bonus = sanitize_f32(self.elemental_chance_bonus, 0.0).clamp(-0.9, 9.0);
         self.phaselock_duration_add_sec = sanitize_f32(self.phaselock_duration_add_sec, 0.0).clamp(-4.5, 55.0);
+        self.phaselock_cooldown_add_sec = sanitize_f32(self.phaselock_cooldown_add_sec, 0.0).clamp(-10.0, 60.0);
         self.cooldown_rate_bonus = sanitize_f32(self.cooldown_rate_bonus, 0.0).clamp(0.0, 9.0);
         self.phaselock_health_regen_pct = sanitize_f32(self.phaselock_health_regen_pct, 0.0).clamp(0.0, 1.0);
         self.passive_health_regen_pct = sanitize_f32(self.passive_health_regen_pct, 0.0).clamp(0.0, 1.0);
         self.phaselock_kill_heal_pct = sanitize_f32(self.phaselock_kill_heal_pct, 0.0).clamp(0.0, 2.0);
         self.move_speed_bonus = sanitize_f32(self.move_speed_bonus, 0.0).clamp(-0.5, 2.0);
+        self.melee_damage_bonus = sanitize_f32(self.melee_damage_bonus, 0.0).clamp(-0.9, 9.0);
+        self.max_health_bonus = sanitize_f32(self.max_health_bonus, 0.0).clamp(-0.9, 9.0);
+        self.restoration_ally_heal_pct = sanitize_f32(self.restoration_ally_heal_pct, 0.0).clamp(0.0, 2.0);
+        self.sustenance_missing_hp_regen_pct = sanitize_f32(self.sustenance_missing_hp_regen_pct, 0.0).clamp(0.0, 1.0);
+        self.kill_skill_shield_regen_pct = sanitize_f32(self.kill_skill_shield_regen_pct, 0.0).clamp(0.0, 1.0);
+        self.kill_skill_reload_speed_bonus = sanitize_f32(self.kill_skill_reload_speed_bonus, 0.0).clamp(0.0, 9.0);
+        self.kinetic_reflection_damage_reduction_pct =
+            sanitize_f32(self.kinetic_reflection_damage_reduction_pct, 0.0).clamp(0.0, 1.0);
+        self.kinetic_reflection_reflect_damage_scale =
+            sanitize_f32(self.kinetic_reflection_reflect_damage_scale, 0.0).clamp(0.0, 4.0);
+        self.life_tap_lifesteal_pct = sanitize_f32(self.life_tap_lifesteal_pct, 0.0).clamp(0.0, 1.0);
+        self.immolate_ffyl_fire_bonus_pct = sanitize_f32(self.immolate_ffyl_fire_bonus_pct, 0.0).clamp(0.0, 5.0);
+        self.reaper_over_half_hp_gun_damage_bonus =
+            sanitize_f32(self.reaper_over_half_hp_gun_damage_bonus, 0.0).clamp(0.0, 9.0);
     }
 }
 
@@ -606,6 +2012,102 @@ fn parse_first_signed_number(text: &str) -> Option<(f32, bool)> {
     None
 }
 
+/// Applies clean-room per-rank stat curves for one of Maya's 30 tree skills when constructed from
+/// explicit ranks ([`LiveMayaSkillModifiers::from_maya_ranks`]) or when a trained node carries no
+/// extracted `stats_by_grade` lines (`UNVERIFIED` except live-verified Ward/Fleet/Mind's Eye/Accelerate/Foresight).
+fn apply_clean_room_skill_curve(
+    out: &mut LiveMayaSkillModifiers,
+    skill: MayaSkillId,
+    effective_rank: u8,
+) {
+    if effective_rank == 0 {
+        return;
+    }
+    let g = f32::from(effective_rank);
+    match skill {
+        // Motion (10)
+        MayaSkillId::Ward => {
+            out.shield_capacity_bonus += 0.05 * g;
+            out.shield_recharge_delay_bonus += -0.08 * g;
+        }
+        MayaSkillId::Accelerate => {
+            out.gun_damage_bonus += 0.03 * g;
+            out.projectile_speed_bonus += 0.04 * g;
+        }
+        MayaSkillId::Suspension => {
+            out.phaselock_duration_add_sec += 0.5 * g;
+        }
+        MayaSkillId::KineticReflection => {
+            out.kinetic_reflection_damage_reduction_pct += 0.10 * g;
+            out.kinetic_reflection_reflect_damage_scale += 0.20 * g;
+        }
+        MayaSkillId::Fleet => {
+            out.move_speed_bonus += 0.10 * g;
+        }
+        MayaSkillId::Converge => {}
+        MayaSkillId::Inertia => {
+            out.kill_skill_shield_regen_pct += 0.008 * g;
+            out.kill_skill_reload_speed_bonus += 0.10 * g;
+        }
+        MayaSkillId::Quicken => {
+            out.cooldown_rate_bonus += 0.06 * g;
+        }
+        MayaSkillId::SubSequence => {}
+        MayaSkillId::Thoughtlock => {
+            out.phaselock_duration_add_sec += THOUGHTLOCK_DURATION_ADD_SEC;
+            out.phaselock_cooldown_add_sec += THOUGHTLOCK_COOLDOWN_ADD_SEC;
+        }
+        // Harmony (10)
+        MayaSkillId::MindsEye => {
+            out.crit_damage_bonus += 0.05 * g;
+            out.melee_damage_bonus += 0.06 * g;
+        }
+        MayaSkillId::SweetRelease => {
+            out.phaselock_kill_heal_pct += SWEET_RELEASE_HEAL_MISSING_PCT * g;
+        }
+        MayaSkillId::Restoration => {
+            out.max_health_bonus += 0.03 * g;
+            out.restoration_ally_heal_pct += 0.06 * g;
+        }
+        MayaSkillId::Wreck => {
+            out.wreck_fire_rate_bonus += 0.10 * g;
+            out.wreck_gun_damage_bonus += 0.06 * g;
+        }
+        MayaSkillId::Elated => {
+            out.phaselock_health_regen_pct += 0.01 * g;
+        }
+        MayaSkillId::Res => {}
+        MayaSkillId::Recompense => {}
+        MayaSkillId::Sustenance => {
+            out.sustenance_missing_hp_regen_pct += 0.004 * g;
+        }
+        MayaSkillId::LifeTap => {
+            out.life_tap_lifesteal_pct += 0.012 * g;
+        }
+        MayaSkillId::Scorn => {}
+        // Cataclysm (10)
+        MayaSkillId::Flicker => {
+            out.elemental_chance_bonus += 0.06 * g;
+        }
+        MayaSkillId::Foresight => {
+            out.mag_size_bonus += 0.04 * g;
+            out.reload_speed_bonus += 0.05 * g;
+        }
+        MayaSkillId::Immolate => {
+            out.immolate_ffyl_fire_bonus_pct += 0.10 * g;
+        }
+        MayaSkillId::Helios => {}
+        MayaSkillId::ChainReaction => {}
+        MayaSkillId::CloudKill => {}
+        MayaSkillId::Backdraft => {}
+        MayaSkillId::BlightPhoenix => {}
+        MayaSkillId::Reaper => {
+            out.reaper_over_half_hp_gun_damage_bonus += 0.08 * g;
+        }
+        MayaSkillId::Ruin => {}
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn classify_and_accumulate(
     out: &mut LiveMayaSkillModifiers,
@@ -616,6 +2118,11 @@ fn classify_and_accumulate(
     is_wreck: bool,
     is_elated: bool,
     is_sweet_release: bool,
+    is_kill_skill: bool,
+    is_sustenance: bool,
+    is_reaper: bool,
+    is_immolate: bool,
+    is_thoughtlock: bool,
 ) {
     if label.contains("shield capacity") {
         out.shield_capacity_bonus += frac;
@@ -623,11 +2130,29 @@ fn classify_and_accumulate(
         out.shield_recharge_delay_bonus += frac;
     } else if label.contains("shield recharge rate") {
         out.shield_recharge_rate_bonus += frac;
+    } else if is_kill_skill && label.contains("regenerate") && label.contains("shield") {
+        out.kill_skill_shield_regen_pct += frac.abs();
+    } else if is_kill_skill && label.contains("life steal") {
+        out.life_tap_lifesteal_pct += frac.abs();
+    } else if is_kill_skill && label.contains("damage reduction") {
+        out.kinetic_reflection_damage_reduction_pct += frac.abs();
+    } else if is_kill_skill && label.contains("deflected") && label.contains("damage") {
+        out.kinetic_reflection_reflect_damage_scale += frac.abs();
     } else if label.contains("critical hit damage") || label.contains("critical damage") {
         out.crit_damage_bonus += frac;
+    } else if label.contains("melee damage") {
+        out.melee_damage_bonus += frac;
+    } else if label.contains("max health") || label.contains("maximum health") {
+        out.max_health_bonus += frac;
+    } else if label.contains("allies") && is_percent {
+        out.restoration_ally_heal_pct += frac.abs();
+    } else if is_immolate && is_percent {
+        out.immolate_ffyl_fire_bonus_pct += frac.abs();
     } else if label.contains("gun damage") || label.contains("weapon damage") {
         if is_wreck {
             out.wreck_gun_damage_bonus += frac;
+        } else if is_reaper {
+            out.reaper_over_half_hp_gun_damage_bonus += frac;
         } else {
             out.gun_damage_bonus += frac;
         }
@@ -640,13 +2165,19 @@ fn classify_and_accumulate(
     } else if label.contains("bullet speed") || label.contains("projectile speed") {
         out.projectile_speed_bonus += frac;
     } else if label.contains("reload speed") {
-        out.reload_speed_bonus += frac;
+        if is_kill_skill {
+            out.kill_skill_reload_speed_bonus += frac;
+        } else {
+            out.reload_speed_bonus += frac;
+        }
     } else if label.contains("magazine size") || label.contains("clip size") {
         out.mag_size_bonus += frac;
     } else if label.contains("elemental effect chance") || label.contains("elemental chance") {
         out.elemental_chance_bonus += frac;
     } else if label.contains("phaselock duration") {
         out.phaselock_duration_add_sec += raw_value;
+    } else if is_thoughtlock && label.contains("cooldown") && !is_percent {
+        out.phaselock_cooldown_add_sec += raw_value;
     } else if label.contains("cooldown rate") {
         out.cooldown_rate_bonus += frac;
     } else if label.contains("health regeneration")
@@ -654,6 +2185,8 @@ fn classify_and_accumulate(
     {
         if is_elated || label.contains("phaselock") {
             out.phaselock_health_regen_pct += frac.abs();
+        } else if is_sustenance || label.contains("missing health") {
+            out.sustenance_missing_hp_regen_pct += frac.abs();
         } else {
             out.passive_health_regen_pct += frac.abs();
         }
@@ -1273,6 +2806,14 @@ pub struct ActionSkillRuntime {
     pub anarchy_stacks: u16,
     cloud_kill_zone: Option<ActiveCloudKillZone>,
     cloud_kill_cooldown_sec: f32,
+    kill_skill_remaining_sec: f32,
+    kill_skill_duration_sec: f32,
+    blight_phoenix_tick_accum_sec: f32,
+    scorn_cooldown_remaining_sec: f32,
+    shield_max: f32,
+    shield_was_full: bool,
+    phaselock_charmed: bool,
+    pending_maya_events: Vec<MayaCombatEvent>,
     cached_maya_mods: LiveMayaSkillModifiers,
 }
 
@@ -1304,6 +2845,14 @@ impl ActionSkillRuntime {
             anarchy_stacks: 0,
             cloud_kill_zone: None,
             cloud_kill_cooldown_sec: 0.0,
+            kill_skill_remaining_sec: 0.0,
+            kill_skill_duration_sec: MAYA_KILL_SKILL_DURATION_SEC,
+            blight_phoenix_tick_accum_sec: 0.0,
+            scorn_cooldown_remaining_sec: 0.0,
+            shield_max: 1.0,
+            shield_was_full: true,
+            phaselock_charmed: false,
+            pending_maya_events: Vec::new(),
             cached_maya_mods: LiveMayaSkillModifiers::default(),
         }
     }
@@ -1347,6 +2896,11 @@ impl ActionSkillRuntime {
             self.anarchy_stacks = 0;
             self.cloud_kill_zone = None;
             self.cloud_kill_cooldown_sec = 0.0;
+            self.kill_skill_remaining_sec = 0.0;
+            self.blight_phoenix_tick_accum_sec = 0.0;
+            self.scorn_cooldown_remaining_sec = 0.0;
+            self.phaselock_charmed = false;
+            self.pending_maya_events.clear();
         }
     }
 
@@ -1449,6 +3003,323 @@ impl ActionSkillRuntime {
         sanitize_f32(self.cloud_kill_cooldown_sec, 0.0).max(0.0)
     }
 
+    /// Remaining seconds on Maya's active kill-skill timer (`7.0 s` solo default; `0.0` when inactive; `UNVERIFIED`).
+    pub fn kill_skill_remaining_sec(&self) -> f32 {
+        sanitize_f32(self.kill_skill_remaining_sec, 0.0).max(0.0)
+    }
+
+    /// True while Maya's kill-skill window (`Inertia`, `Kinetic Reflection`, `Life Tap`, `Blight Phoenix`) is active.
+    pub fn is_kill_skill_active(&self) -> bool {
+        self.kill_skill_remaining_sec() > 0.0 && self.cached_maya_mods.has_any_kill_skill()
+    }
+
+    /// Remaining cooldown seconds on Maya's `Scorn` melee-override orb (`18.0 s` base; `0.0` when ready; `UNVERIFIED`).
+    pub fn scorn_cooldown_remaining_sec(&self) -> f32 {
+        sanitize_f32(self.scorn_cooldown_remaining_sec, 0.0).max(0.0)
+    }
+
+    /// True when Maya's current Phaselock target is charmed by `Thoughtlock` rather than lifted (`UNVERIFIED`).
+    pub fn is_phaselock_charmed(&self) -> bool {
+        self.phase == ActionSkillPhase::Active
+            && self.profile.archetype == ActionSkillArchetype::Phaselock
+            && self.phaselock_charmed
+    }
+
+    /// Sets the player's maximum shield capacity used by `Inertia` and `Backdraft` (`UNVERIFIED`).
+    pub fn set_shield_max(&mut self, max_shield: f32) {
+        self.shield_max = if max_shield.is_finite() && max_shield > 0.0 {
+            max_shield.clamp(0.0, MAX_BASE_HEALTH)
+        } else {
+            0.0
+        };
+    }
+
+    /// Drains any queued Wave 2 [`MayaCombatEvent`]s produced by `activate`, `tick`, or trigger hooks.
+    pub fn drain_maya_events(&mut self) -> Vec<MayaCombatEvent> {
+        std::mem::take(&mut self.pending_maya_events)
+    }
+
+    /// Starts or refreshes Maya's kill-skill window (`7.0 s` solo, `8/9/10 s` for 2/3/4 players)
+    /// when at least one kill skill (`Inertia`, `Kinetic Reflection`, `Life Tap`, `Blight Phoenix`)
+    /// is trained (`NATIVE_SKILL_BEHAVIOURS.md` section 3.1; `UNVERIFIED`).
+    pub fn on_enemy_killed(&mut self, num_players: u8) -> bool {
+        if self.profile.class != VaultHunterClass::Siren || !self.cached_maya_mods.has_any_kill_skill() {
+            return false;
+        }
+        let duration = kill_skill_duration_for_players(num_players);
+        self.kill_skill_duration_sec = duration;
+        self.kill_skill_remaining_sec = duration;
+        self.pending_maya_events
+            .push(MayaCombatEvent::KillSkillsTriggered { duration_sec: duration });
+        true
+    }
+
+    /// Immediately clears Maya's kill-skill timer (e.g. on skill tree respec / `ForceKillSkillsOff`).
+    pub fn clear_kill_skills(&mut self) {
+        if self.kill_skill_remaining_sec > 0.0 {
+            self.kill_skill_remaining_sec = 0.0;
+            self.blight_phoenix_tick_accum_sec = 0.0;
+            self.pending_maya_events.push(MayaCombatEvent::KillSkillsExpired);
+        }
+    }
+
+    /// Casts Maya's `Scorn` melee-override slag orb when trained and off its `18.0 s` cooldown
+    /// (`NATIVE_SKILL_BEHAVIOURS.md` section 4.1; `UNVERIFIED`).
+    pub fn try_cast_scorn(
+        &mut self,
+        player_pos: [f32; 3],
+        player_forward: [f32; 3],
+    ) -> Option<MayaCombatEvent> {
+        if self.profile.class != VaultHunterClass::Siren || self.scorn_cooldown_remaining_sec > 0.0 {
+            return None;
+        }
+        let payload = self.cached_maya_mods.scorn_orb_payload(self.player_level)?;
+        let pos = sanitize_pos(player_pos);
+        let (fwd, _) = horizontal_forward_and_yaw(player_forward);
+        self.scorn_cooldown_remaining_sec = payload.cooldown_sec;
+        Some(MayaCombatEvent::ScornOrbLaunched {
+            origin: pos,
+            forward: fwd,
+            payload,
+        })
+    }
+
+    /// Uses Maya's `Res` game-changer to instantly revive a downed friendly player via Phaselock,
+    /// starting full Phaselock cooldown with no lock hold (`NATIVE_SKILL_BEHAVIOURS.md` section 1.4; `UNVERIFIED`).
+    pub fn try_res_ally(&mut self, ally_id: u32) -> Option<MayaCombatEvent> {
+        if self.phase != ActionSkillPhase::Ready
+            || self.profile.archetype != ActionSkillArchetype::Phaselock
+            || !self.cached_maya_mods.res_available()
+        {
+            return None;
+        }
+        let cooldown = self
+            .cached_maya_mods
+            .phaselock_cooldown(self.profile.base_action_cooldown_sec);
+        self.cooldown_duration_sec = cooldown;
+        self.cooldown_remaining_sec = cooldown;
+        self.active_remaining_sec = 0.0;
+        self.phaselock_target_id = None;
+        self.phaselock_charmed = false;
+        self.phase = ActionSkillPhase::Cooldown;
+        Some(MayaCombatEvent::ResReviveAlly { ally_id })
+    }
+
+    /// Updates shield state and triggers Maya's `Backdraft` incendiary nova when her shield depletes
+    /// to `<= 0.0` after having been full (`NATIVE_SKILL_BEHAVIOURS.md` section 4.3; `UNVERIFIED`).
+    pub fn on_shield_changed(
+        &mut self,
+        prev_shield: f32,
+        new_shield: f32,
+        max_shield: f32,
+        player_pos: [f32; 3],
+    ) -> Option<MayaCombatEvent> {
+        self.set_shield_max(max_shield);
+        self.set_shield_current(new_shield);
+        if max_shield.is_finite() && max_shield > 0.0 && prev_shield.is_finite() && prev_shield >= max_shield - 1e-3 {
+            self.shield_was_full = true;
+        }
+        if new_shield.is_finite() && new_shield >= max_shield - 1e-3 && max_shield > 0.0 {
+            self.shield_was_full = true;
+            return None;
+        }
+        if self.profile.class == VaultHunterClass::Siren
+            && self.shield_was_full
+            && new_shield.is_finite()
+            && new_shield <= 0.0
+            && max_shield.is_finite()
+            && max_shield > 0.0
+        {
+            self.shield_was_full = false;
+            if let Some(payload) = self
+                .cached_maya_mods
+                .backdraft_shield_nova_payload(self.player_level)
+            {
+                return Some(MayaCombatEvent::BackdraftShieldNova {
+                    origin: sanitize_pos(player_pos),
+                    payload,
+                });
+            }
+        }
+        None
+    }
+
+    /// Evaluates Maya's `Backdraft` melee incendiary strike on an enemy hit (`UNVERIFIED`).
+    pub fn on_melee_hit_enemy(&self, target_id: u32) -> Option<MayaCombatEvent> {
+        if self.profile.class != VaultHunterClass::Siren {
+            return None;
+        }
+        let payload = self.cached_maya_mods.backdraft_melee_payload(self.player_level)?;
+        Some(MayaCombatEvent::BackdraftMeleeFire { target_id, payload })
+    }
+
+    /// Evaluates Maya's `Recompense` damage reflection when an enemy deals health damage (`> 0`,
+    /// not shield-only, Maya healthy and on foot; `roll_0_to_1` in `0.0..=1.0`; `UNVERIFIED`).
+    pub fn on_health_damage_taken(
+        &self,
+        attacker_id: u32,
+        health_damage: f32,
+        in_ffyl: bool,
+        on_foot: bool,
+        roll_0_to_1: f32,
+    ) -> Option<MayaCombatEvent> {
+        if self.profile.class != VaultHunterClass::Siren || !roll_0_to_1.is_finite() {
+            return None;
+        }
+        let payload = self
+            .cached_maya_mods
+            .recompense_reflect_payload(health_damage, in_ffyl, on_foot)?;
+        if roll_0_to_1.clamp(0.0, 1.0) <= payload.reflect_chance {
+            Some(MayaCombatEvent::RecompenseReflected {
+                attacker_id,
+                damage: payload.reflect_damage,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Evaluates damage-dealt combat triggers for Maya (`Life Tap` lifesteal while kill skills are
+    /// active, and `Immolate` bonus Incendiary damage on bullet/rocket hits while in FFYL; `UNVERIFIED`).
+    pub fn on_player_damage_dealt(
+        &self,
+        target_id: u32,
+        damage_dealt: f32,
+        is_bullet_or_rocket: bool,
+        in_ffyl: bool,
+    ) -> Vec<MayaCombatEvent> {
+        let mut out = Vec::new();
+        if self.profile.class != VaultHunterClass::Siren || !damage_dealt.is_finite() || damage_dealt <= 0.0 {
+            return out;
+        }
+        let heal = self
+            .cached_maya_mods
+            .active_life_tap_heal(self.is_kill_skill_active(), damage_dealt);
+        if heal > 0.0 {
+            out.push(MayaCombatEvent::LifeTapHeal { amount: heal });
+        }
+        if is_bullet_or_rocket
+            && let Some(payload) = self.cached_maya_mods.active_immolate_bonus_damage(
+                in_ffyl,
+                damage_dealt,
+                self.player_level,
+            )
+        {
+            out.push(MayaCombatEvent::ImmolateBonusFire { target_id, payload });
+        }
+        out
+    }
+
+    /// Wave 2 Phaselock target-kill hook supporting `Sweet Release` orbs, `Sub-Sequence` homing
+    /// re-lock onto another alive enemy within `4000 uu` for the remaining Phaselock duration,
+    /// and re-firing `Converge`/`Helios`/`Ruin` on the newly locked target (`NATIVE_SKILL_BEHAVIOURS.md`
+    /// section 1.5; `UNVERIFIED`).
+    pub fn on_phaselock_target_killed_with_subsequence(
+        &mut self,
+        dead_target_pos: [f32; 3],
+        enemies: &[(u32, [f32; 3], bool)],
+        roll_0_to_1: f32,
+        maya_mods: Option<&LiveMayaSkillModifiers>,
+    ) -> (Vec<ActionSkillEffectEvent>, Vec<MayaCombatEvent>) {
+        if let Some(m) = maya_mods {
+            self.set_maya_modifiers(*m);
+        }
+        if self.phase != ActionSkillPhase::Active
+            || self.profile.archetype != ActionSkillArchetype::Phaselock
+        {
+            return (Vec::new(), Vec::new());
+        }
+
+        let mut action_events = Vec::new();
+        let mut maya_events = Vec::new();
+        let prev_target = self.phaselock_target_id;
+        let mods = self.cached_maya_mods;
+
+        // 1. Trigger kill skills on kill (solo 7.0 s default).
+        if self.on_enemy_killed(1) {
+            maya_events.extend(self.pending_maya_events.drain(..));
+        }
+
+        // 2. Sweet Release healing (legacy burst event + typed orb payload).
+        let heal = mods.sweet_release_heal_amount(self.player_max_health);
+        if heal > 0.0 {
+            action_events.push(ActionSkillEffectEvent::HealPlayer { amount: heal });
+        }
+        if let Some(orbs) = mods.sweet_release_orb_payload(0.0, self.player_max_health) {
+            maya_events.push(MayaCombatEvent::SweetReleaseOrbs { payload: orbs });
+        }
+
+        // 3. Sub-Sequence re-lock check (only when remaining duration > 0 and roll succeeds).
+        let chance = mods.sub_sequence_relock_chance();
+        let roll_passes = roll_0_to_1.is_finite() && roll_0_to_1.clamp(0.0, 1.0) <= chance;
+        let origin = sanitize_pos(dead_target_pos);
+        if chance > 0.0 && roll_passes && self.active_remaining_sec > 0.0 {
+            let mut best_next: Option<(u32, f32)> = None;
+            for &(id, pos, alive) in enemies {
+                if !alive || Some(id) == prev_target || !is_finite_pos(pos) {
+                    continue;
+                }
+                let dist = distance_3d(origin, pos);
+                if !dist.is_finite() || dist > SUB_SEQUENCE_HOMING_RADIUS_UU {
+                    continue;
+                }
+                let replace = match best_next {
+                    None => true,
+                    Some((best_id, best_dist)) => dist < best_dist || (dist == best_dist && id < best_id),
+                };
+                if replace {
+                    best_next = Some((id, dist));
+                }
+            }
+
+            if let Some((new_target_id, _)) = best_next {
+                self.phaselock_target_id = Some(new_target_id);
+                self.phaselock_charmed = mods.thoughtlock_active();
+                let remaining = self.active_remaining_sec;
+                maya_events.push(MayaCombatEvent::SubSequenceRelock {
+                    previous_target_id: prev_target,
+                    new_target_id,
+                    remaining_duration_sec: remaining,
+                });
+                let helios_burst = if mods.helios_rank > 0 {
+                    (level_scaled_skill_damage(HELIOS_BASE_BURST_DAMAGE, self.player_level)
+                        * f32::from(mods.helios_rank))
+                    .clamp(0.0, MAX_ACTION_SKILL_DAMAGE)
+                } else {
+                    0.0
+                };
+                action_events.push(ActionSkillEffectEvent::PhaselockHold {
+                    target_id: Some(new_target_id),
+                    converge_pull_radius_uu: mods.converge_pull_radius_uu(),
+                    ruin_slag_corrode_shock: mods.ruin_rank > 0,
+                    helios_burst_damage: helios_burst,
+                });
+                if let Some(conv) = mods.converge_singularity_payload(self.player_level) {
+                    maya_events.push(MayaCombatEvent::ConvergeSingularity {
+                        target_id: new_target_id,
+                        payload: conv,
+                    });
+                }
+                if let Some(helios) = mods.helios_nova_payload(self.player_level) {
+                    maya_events.push(MayaCombatEvent::HeliosFireNova {
+                        target_id: new_target_id,
+                        payload: helios,
+                    });
+                }
+                if let Some(ruin) = mods.ruin_payload(self.player_level) {
+                    maya_events.push(MayaCombatEvent::RuinElementalCombo {
+                        target_id: new_target_id,
+                        payload: ruin,
+                    });
+                }
+                return (action_events, maya_events);
+            }
+        }
+
+        self.enter_cooldown(0.0, &mut action_events);
+        (action_events, maya_events)
+    }
+
     /// True while Salvador's Gunzerking dual-wield stance is active (`UNVERIFIED`).
     pub fn is_dual_wielding(&self) -> bool {
         self.phase == ActionSkillPhase::Active
@@ -1491,7 +3362,18 @@ impl ActionSkillRuntime {
         let mut out = if self.profile.class == VaultHunterClass::Siren {
             let phaselock_active = self.phase == ActionSkillPhase::Active
                 && self.profile.archetype == ActionSkillArchetype::Phaselock;
-            self.cached_maya_mods.to_weapon_modifiers(phaselock_active)
+            let ctx = MayaCombatContext {
+                phaselock_active,
+                kill_skill_active: self.is_kill_skill_active(),
+                shield_current: self.shield_current,
+                shield_max: self.shield_max,
+                health_current: self.player_max_health,
+                health_max: self.player_max_health,
+                in_ffyl: false,
+                target_health_fraction: 0.0,
+                on_foot: true,
+            };
+            self.cached_maya_mods.to_weapon_modifiers_with_context(ctx)
         } else {
             WeaponSkillModifiers {
                 gun_damage_mult: sanitize_scale(self.profile.weapon_damage_scale),
@@ -1519,10 +3401,13 @@ impl ActionSkillRuntime {
         out.sanitized()
     }
 
-    /// Current live melee damage multiplier combining profile baseline with Decepti0n ambush
-    /// (`1.0 -> 6.5x`) and Buzz Axe Rampage (`5.0x`) (`UNVERIFIED` host stand-in).
+    /// Current live melee damage multiplier combining profile baseline with Maya's Mind's Eye,
+    /// Decepti0n ambush (`1.0 -> 6.5x`), and Buzz Axe Rampage (`5.0x`) (`UNVERIFIED` host stand-in).
     pub fn live_melee_multiplier(&self) -> f32 {
         let mut mult = sanitize_scale(self.profile.melee_damage_scale);
+        if self.profile.class == VaultHunterClass::Siren {
+            mult *= self.cached_maya_mods.melee_damage_multiplier();
+        }
         if self.is_cloaked() {
             let (_, melee_mult) = self.break_cloak_bonus();
             mult *= melee_mult;
@@ -1609,9 +3494,10 @@ impl ActionSkillRuntime {
                     self.cooldown_remaining_sec = 0.0;
                     self.phaselock_target_id = Some(target_id);
                     self.phaselock_initial_burst_emitted = true;
+                    let mods = self.cached_maya_mods;
+                    self.phaselock_charmed = mods.thoughtlock_active();
 
                     events.push(ActionSkillEffectEvent::ActionSkillStarted { class, archetype });
-                    let mods = self.cached_maya_mods;
                     let helios_burst = if mods.helios_rank > 0 {
                         (level_scaled_skill_damage(HELIOS_BASE_BURST_DAMAGE, self.player_level)
                             * f32::from(mods.helios_rank))
@@ -1625,6 +3511,33 @@ impl ActionSkillRuntime {
                         ruin_slag_corrode_shock: mods.ruin_rank > 0,
                         helios_burst_damage: helios_burst,
                     });
+                    if self.phaselock_charmed {
+                        self.pending_maya_events
+                            .push(MayaCombatEvent::ThoughtlockCharmStarted {
+                                target_id,
+                                threat_priority_bonus: THOUGHTLOCK_THREAT_PRIORITY_ADD,
+                            });
+                    }
+                    if let Some(conv) = mods.converge_singularity_payload(self.player_level) {
+                        self.pending_maya_events
+                            .push(MayaCombatEvent::ConvergeSingularity {
+                                target_id,
+                                payload: conv,
+                            });
+                    }
+                    if let Some(helios) = mods.helios_nova_payload(self.player_level) {
+                        self.pending_maya_events.push(MayaCombatEvent::HeliosFireNova {
+                            target_id,
+                            payload: helios,
+                        });
+                    }
+                    if let Some(ruin) = mods.ruin_payload(self.player_level) {
+                        self.pending_maya_events
+                            .push(MayaCombatEvent::RuinElementalCombo {
+                                target_id,
+                                payload: ruin,
+                            });
+                    }
                 } else {
                     // Whiff: no alive target in range -> short partial cooldown refund (UNVERIFIED).
                     let whiff_cd = PHASELOCK_WHIFF_COOLDOWN_SEC.min(cooldown);
@@ -1889,8 +3802,53 @@ impl ActionSkillRuntime {
 
         let mut events = Vec::new();
 
-        // 1. Step Maya's Cloud Kill cooldown and active corrosive zone in any phase.
+        // 1. Step Maya's Cloud Kill cooldown, active corrosive zone, Scorn cooldown, and kill-skill timer.
         self.cloud_kill_cooldown_sec = (self.cloud_kill_cooldown_sec - dt).max(0.0);
+        self.scorn_cooldown_remaining_sec = (self.scorn_cooldown_remaining_sec - dt).max(0.0);
+
+        if self.profile.class == VaultHunterClass::Siren && self.kill_skill_remaining_sec > 0.0 {
+            let prev_kill_rem = self.kill_skill_remaining_sec;
+            let kill_dt = dt.min(prev_kill_rem);
+            self.kill_skill_remaining_sec = (prev_kill_rem - dt).max(0.0);
+
+            if kill_dt > 0.0 && self.cached_maya_mods.has_any_kill_skill() {
+                let (inertia_shield_ps, _) = self
+                    .cached_maya_mods
+                    .active_inertia_bonuses(true, self.shield_max);
+                if inertia_shield_ps > 0.0 {
+                    let amt = (inertia_shield_ps * kill_dt).clamp(0.0, MAX_BASE_HEALTH);
+                    if amt > 0.0 {
+                        self.pending_maya_events
+                            .push(MayaCombatEvent::InertiaShieldRegen { amount: amt });
+                    }
+                }
+                if let Some(pulse) = self
+                    .cached_maya_mods
+                    .active_blight_phoenix_pulse(true, self.player_level)
+                {
+                    self.blight_phoenix_tick_accum_sec += kill_dt;
+                    let mut bp_ticks = 0usize;
+                    while self.blight_phoenix_tick_accum_sec >= BLIGHT_PHOENIX_TICK_INTERVAL_SEC
+                        && bp_ticks < MAX_SUB_TICKS_PER_STEP
+                    {
+                        self.blight_phoenix_tick_accum_sec -= BLIGHT_PHOENIX_TICK_INTERVAL_SEC;
+                        bp_ticks += 1;
+                        self.pending_maya_events
+                            .push(MayaCombatEvent::BlightPhoenixAoE {
+                                origin: pos,
+                                payload: pulse,
+                            });
+                    }
+                }
+            }
+
+            if self.kill_skill_remaining_sec <= 0.0 {
+                self.kill_skill_remaining_sec = 0.0;
+                self.blight_phoenix_tick_accum_sec = 0.0;
+                self.pending_maya_events
+                    .push(MayaCombatEvent::KillSkillsExpired);
+            }
+        }
         if let Some(zone) = self.cloud_kill_zone.as_mut() {
             let zone_dt = dt.min(zone.remaining_sec.max(0.0));
             zone.remaining_sec = (zone.remaining_sec - dt).max(0.0);
@@ -2148,10 +4106,17 @@ impl ActionSkillRuntime {
         );
         self.cooldown_duration_sec = cd_total;
         self.cooldown_remaining_sec = (cd_total * (1.0 - refunded)).max(0.0);
+        if self.phaselock_charmed
+            && let Some(tid) = self.phaselock_target_id
+        {
+            self.pending_maya_events
+                .push(MayaCombatEvent::ThoughtlockCharmEnded { target_id: tid });
+        }
         self.active_remaining_sec = 0.0;
         self.deployed_actor = None;
         self.phaselock_target_id = None;
         self.phaselock_initial_burst_emitted = false;
+        self.phaselock_charmed = false;
         self.cloak_broken = false;
         self.phase = if self.cooldown_remaining_sec > 0.0 {
             ActionSkillPhase::Cooldown
@@ -2286,6 +4251,27 @@ const _: fn() = || {
     is_send::<DeployedActorState>();
     is_send::<ActiveCloudKillZone>();
     is_send::<ActionSkillRuntime>();
+    is_send::<MayaSkillBranch>();
+    is_send::<MayaSkillKind>();
+    is_send::<MayaElement>();
+    is_send::<MayaSkillId>();
+    is_send::<MayaSkillSpec>();
+    is_send::<MayaBuildValidationError>();
+    is_send::<MayaCombatContext>();
+    is_send::<KineticReflectionPayload>();
+    is_send::<ConvergePayload>();
+    is_send::<HeliosPayload>();
+    is_send::<RuinPayload>();
+    is_send::<CloudKillPayload>();
+    is_send::<SubSequencePayload>();
+    is_send::<SweetReleasePayload>();
+    is_send::<RecompensePayload>();
+    is_send::<ImmolatePayload>();
+    is_send::<BackdraftMeleePayload>();
+    is_send::<BackdraftNovaPayload>();
+    is_send::<BlightPhoenixPulse>();
+    is_send::<ScornPayload>();
+    is_send::<MayaCombatEvent>();
 };
 
 #[cfg(test)]
@@ -3384,5 +5370,595 @@ mod tests {
             };
             assert!(!rt.trigger_cloud_kill([f32::NAN, 0.0, 0.0], &ck_mods, 5));
         }
+    }
+
+    #[test]
+    fn maya_3_tree_catalog_has_all_30_skills_valid_max_ranks_and_tier_unlock_boundaries() {
+        assert_eq!(MayaSkillId::ALL.len(), 30);
+        let mut by_branch = [0usize; 3];
+        let mut kill_count = 0usize;
+        let mut augment_count = 0usize;
+        let mut one_point_count = 0usize;
+
+        for (i, &skill) in MayaSkillId::ALL.iter().enumerate() {
+            assert_eq!(skill.index(), i);
+            let spec = skill.spec();
+            assert_eq!(spec.id, skill);
+            assert!(spec.tier <= 5);
+            assert!(spec.column <= 2);
+            assert!(spec.max_rank == 5 || spec.max_rank == 1);
+            assert_eq!(spec.required_branch_points(), u32::from(spec.tier) * 5);
+            by_branch[spec.branch.index()] += 1;
+            if spec.is_kill_skill() {
+                kill_count += 1;
+            }
+            if spec.is_action_augment() {
+                augment_count += 1;
+            }
+            if spec.is_one_point_skill() {
+                one_point_count += 1;
+            }
+        }
+        assert_eq!(by_branch, [10, 10, 10]);
+        assert_eq!(kill_count, 4);
+        assert_eq!(augment_count, 2);
+        assert_eq!(one_point_count, 6);
+
+        // Tier-unlock boundary check: 4 -> locked, 5 -> unlocked (and 0/5/10/15/20/25).
+        assert!(!is_maya_tier_unlocked(false, 25, 0));
+        for tier in 0u8..=5 {
+            let req = u32::from(tier) * 5;
+            if req > 0 {
+                assert!(
+                    !is_maya_tier_unlocked(true, req - 1, tier),
+                    "tier {tier} must be locked at {} points",
+                    req - 1
+                );
+            }
+            assert!(
+                is_maya_tier_unlocked(true, req, tier),
+                "tier {tier} must unlock at {req} points"
+            );
+        }
+
+        // validate_maya_build rejects Phaselock locked, over-max-rank, and 4-point tier 1 spend.
+        assert_eq!(
+            validate_maya_build(false, &[(MayaSkillId::Ward, 1)]),
+            Err(MayaBuildValidationError::ActionSkillLocked)
+        );
+        assert_eq!(
+            validate_maya_build(true, &[(MayaSkillId::Ward, 6)]),
+            Err(MayaBuildValidationError::ExceedsMaxRank {
+                skill: MayaSkillId::Ward,
+                rank: 6,
+                max_rank: 5,
+            })
+        );
+        assert_eq!(
+            validate_maya_build(
+                true,
+                &[
+                    (MayaSkillId::Ward, 5),
+                    (MayaSkillId::Suspension, 5),
+                    (MayaSkillId::Converge, 2),
+                ]
+            ),
+            Err(MayaBuildValidationError::ExceedsMaxRank {
+                skill: MayaSkillId::Converge,
+                rank: 2,
+                max_rank: 1,
+            })
+        );
+        assert_eq!(
+            validate_maya_build(
+                true,
+                &[(MayaSkillId::Ward, 4), (MayaSkillId::Suspension, 1)]
+            ),
+            Err(MayaBuildValidationError::TierLocked {
+                skill: MayaSkillId::Suspension,
+                branch: MayaSkillBranch::Motion,
+                tier: 1,
+                required_points: 5,
+                lower_tier_points: 4,
+            })
+        );
+        assert_eq!(
+            validate_maya_build(
+                true,
+                &[(MayaSkillId::Ward, 5), (MayaSkillId::Suspension, 1)]
+            ),
+            Ok(())
+        );
+
+        // Token resolution must NOT confuse "Res" with "Restoration" or "Foresight".
+        assert_eq!(
+            MayaSkillId::from_node_id_or_name("Skill_Restoration", "Restoration"),
+            Some(MayaSkillId::Restoration)
+        );
+        assert_eq!(
+            MayaSkillId::from_node_id_or_name("Skill_Foresight", "Foresight"),
+            Some(MayaSkillId::Foresight)
+        );
+        assert_eq!(
+            MayaSkillId::from_node_id_or_name("Skill_Res", "Res"),
+            Some(MayaSkillId::Res)
+        );
+        assert_eq!(
+            MayaSkillId::from_node_id_or_name("GD_Siren_Skills.Harmony.Res", "Res"),
+            Some(MayaSkillId::Res)
+        );
+    }
+
+    #[test]
+    fn maya_motion_tree_all_10_skills_rank_scaling_and_constraints() {
+        // 1. Ward (1..=5): +5%/rank shield cap, -8%/rank reciprocal delay.
+        for g in 1u8..=5 {
+            let m = LiveMayaSkillModifiers::from_maya_ranks(true, &[(MayaSkillId::Ward, g)]);
+            let gf = f32::from(g);
+            assert!((m.shield_capacity_multiplier() - (1.0 + 0.05 * gf)).abs() < 1e-5);
+            assert!((m.shield_recharge_delay_multiplier() - (1.0 / (1.0 + 0.08 * gf))).abs() < 1e-5);
+        }
+
+        // 2. Accelerate (1..=5): +3%/rank gun damage, +4%/rank projectile speed.
+        for g in 1u8..=5 {
+            let m = LiveMayaSkillModifiers::from_maya_ranks(true, &[(MayaSkillId::Accelerate, g)]);
+            let w = m.to_weapon_modifiers(false);
+            let gf = f32::from(g);
+            assert!((w.gun_damage_mult - (1.0 + 0.03 * gf)).abs() < 1e-5);
+            assert!((w.projectile_speed_mult - (1.0 + 0.04 * gf)).abs() < 1e-5);
+        }
+
+        // 3. Suspension (1..=5): +0.5 s/rank Phaselock duration.
+        for g in 1u8..=5 {
+            let m = LiveMayaSkillModifiers::from_maya_ranks(true, &[(MayaSkillId::Suspension, g)]);
+            assert!((m.phaselock_duration(5.0) - (5.0 + 0.5 * f32::from(g))).abs() < 1e-5);
+        }
+
+        // 4. Kinetic Reflection (1..=5, kill skill): inactive off kill-skill or off-foot, active on kill + on-foot.
+        for g in 1u8..=5 {
+            let m = LiveMayaSkillModifiers::from_maya_ranks(true, &[(MayaSkillId::KineticReflection, g)]);
+            assert!(!m.active_kinetic_reflection(false, true).active);
+            assert!(!m.active_kinetic_reflection(true, false).active);
+            let kr = m.active_kinetic_reflection(true, true);
+            assert!(kr.active);
+            assert!((kr.reflect_chance - 1.0).abs() < 1e-5);
+            assert!((kr.incoming_damage_scale - (1.0 - 0.10 * f32::from(g))).abs() < 1e-5);
+            assert!((kr.reflected_damage_scale - (0.20 * f32::from(g))).abs() < 1e-5);
+        }
+
+        // 5. Fleet (1..=5): +10%/rank ONLY when shield <= 0.
+        for g in 1u8..=5 {
+            let m = LiveMayaSkillModifiers::from_maya_ranks(true, &[(MayaSkillId::Fleet, g)]);
+            assert_eq!(m.active_fleet_move_bonus(10.0), 0.0);
+            assert!((m.active_fleet_move_bonus(0.0) - 0.10 * f32::from(g)).abs() < 1e-5);
+        }
+
+        // 6. Converge (1): singularity pull payload (2000 uu, 1.25 s, -110000 momentum, 1.16x PlayerSkillDamage).
+        let conv_m = LiveMayaSkillModifiers::from_maya_ranks(true, &[(MayaSkillId::Converge, 1)]);
+        let conv = conv_m.converge_singularity_payload(8).expect("converge payload");
+        assert!((conv.radius_uu - CONVERGE_DATA_PULL_RADIUS_UU).abs() < 1e-4);
+        assert!((conv.delay_sec - CONVERGE_DELAY_SEC).abs() < 1e-5);
+        assert!((conv.pull_momentum - CONVERGE_PULL_MOMENTUM).abs() < 1e-3);
+        assert!((conv.damage - CONVERGE_DAMAGE_SCALE * player_skill_damage(8)).abs() < 1e-3);
+        assert!(!conv.with_thoughtlock);
+
+        // 7. Inertia (1..=5, kill skill): 0.8%/rank shield regen + 10%/rank reload speed ONLY when kill skill active.
+        for g in 1u8..=5 {
+            let m = LiveMayaSkillModifiers::from_maya_ranks(true, &[(MayaSkillId::Inertia, g)]);
+            assert_eq!(m.active_inertia_bonuses(false, 200.0), (0.0, 0.0));
+            let (s_regen, reload) = m.active_inertia_bonuses(true, 200.0);
+            assert!((s_regen - (200.0 * 0.008 * f32::from(g))).abs() < 1e-4);
+            assert!((reload - (0.10 * f32::from(g))).abs() < 1e-5);
+        }
+
+        // 8. Quicken (1..=5): +6%/rank cooldown rate.
+        for g in 1u8..=5 {
+            let m = LiveMayaSkillModifiers::from_maya_ranks(true, &[(MayaSkillId::Quicken, g)]);
+            let expected = 13.0 / (1.0 + 0.06 * f32::from(g));
+            assert!((m.phaselock_cooldown(13.0) - expected).abs() < 1e-4);
+        }
+
+        // 9. Sub-Sequence (1..=5): 20%/rank re-lock chance.
+        for g in 1u8..=5 {
+            let m = LiveMayaSkillModifiers::from_maya_ranks(true, &[(MayaSkillId::SubSequence, g)]);
+            assert!((m.sub_sequence_relock_chance() - 0.20 * f32::from(g)).abs() < 1e-5);
+            let ss = m.sub_sequence_payload().expect("sub-sequence payload");
+            assert!((ss.homing_radius_uu - SUB_SEQUENCE_HOMING_RADIUS_UU).abs() < 1e-4);
+        }
+
+        // 10. Thoughtlock (1): +4 s duration, +3 s cooldown (13 -> 16 s), charms target.
+        let tl = LiveMayaSkillModifiers::from_maya_ranks(
+            true,
+            &[(MayaSkillId::Thoughtlock, 1), (MayaSkillId::Converge, 1)],
+        );
+        assert!(tl.thoughtlock_active());
+        assert!((tl.phaselock_duration(5.0) - 9.0).abs() < 1e-5);
+        assert!((tl.phaselock_cooldown(13.0) - 16.0).abs() < 1e-5);
+        assert!(tl.converge_singularity_payload(8).unwrap().with_thoughtlock);
+    }
+
+    #[test]
+    fn maya_harmony_tree_all_10_skills_rank_scaling_and_constraints() {
+        // 1. Mind's Eye (1..=5): +5%/rank crit, +6%/rank melee.
+        for g in 1u8..=5 {
+            let m = LiveMayaSkillModifiers::from_maya_ranks(true, &[(MayaSkillId::MindsEye, g)]);
+            let gf = f32::from(g);
+            assert!((m.to_weapon_modifiers(false).crit_damage_mult - (1.0 + 0.05 * gf)).abs() < 1e-5);
+            assert!((m.melee_damage_multiplier() - (1.0 + 0.06 * gf)).abs() < 1e-5);
+        }
+
+        // 2. Sweet Release (1..=5): g orbs, 15% of missing health each.
+        for g in 1u8..=5 {
+            let m = LiveMayaSkillModifiers::from_maya_ranks(true, &[(MayaSkillId::SweetRelease, g)]);
+            let sr = m.sweet_release_orb_payload(100.0, 300.0).expect("sweet release orbs");
+            assert_eq!(sr.orb_count, g);
+            assert!((sr.heal_per_orb - 30.0).abs() < 1e-4);
+            assert!((sr.total_potential_heal - (30.0 * f32::from(g)).min(200.0)).abs() < 1e-4);
+        }
+
+        // 3. Restoration (1..=5): +3%/rank max health, 6%/rank ally heal on shoot.
+        for g in 1u8..=5 {
+            let m = LiveMayaSkillModifiers::from_maya_ranks(true, &[(MayaSkillId::Restoration, g)]);
+            let gf = f32::from(g);
+            assert!((m.max_health_multiplier() - (1.0 + 0.03 * gf)).abs() < 1e-5);
+            assert!((m.restoration_ally_heal(100.0) - 6.0 * gf).abs() < 1e-4);
+        }
+
+        // 4. Wreck (1..=5): +10%/rank fire rate & +6%/rank gun damage ONLY while Phaselock is active.
+        for g in 1u8..=5 {
+            let m = LiveMayaSkillModifiers::from_maya_ranks(true, &[(MayaSkillId::Wreck, g)]);
+            let gf = f32::from(g);
+            assert_eq!(m.active_wreck_bonuses(false), (0.0, 0.0));
+            let w_off = m.to_weapon_modifiers(false);
+            assert!((w_off.gun_damage_mult - 1.0).abs() < 1e-5);
+            assert!((w_off.fire_rate_mult - 1.0).abs() < 1e-5);
+            let w_on = m.to_weapon_modifiers(true);
+            assert!((w_on.gun_damage_mult - (1.0 + 0.06 * gf)).abs() < 1e-5);
+            assert!((w_on.fire_rate_mult - (1.0 + 0.10 * gf)).abs() < 1e-5);
+        }
+
+        // 5. Elated (1..=5): +1%/rank max HP/s ONLY while Phaselock is active.
+        for g in 1u8..=5 {
+            let m = LiveMayaSkillModifiers::from_maya_ranks(true, &[(MayaSkillId::Elated, g)]);
+            assert_eq!(m.active_elated_regen_per_sec(false, 400.0), 0.0);
+            assert!((m.active_elated_regen_per_sec(true, 400.0) - 4.0 * f32::from(g)).abs() < 1e-4);
+        }
+
+        // 6. Res (1): ally FFYL revive gate.
+        let res = LiveMayaSkillModifiers::from_maya_ranks(true, &[(MayaSkillId::Res, 1)]);
+        assert!(res.res_available());
+        assert!(!LiveMayaSkillModifiers::default().res_available());
+
+        // 7. Recompense (1..=5): 10%/rank reflect chance on health damage only (not shield-only / FFYL).
+        for g in 1u8..=5 {
+            let m = LiveMayaSkillModifiers::from_maya_ranks(true, &[(MayaSkillId::Recompense, g)]);
+            assert!(m.recompense_reflect_payload(0.0, false, true).is_none());
+            assert!(m.recompense_reflect_payload(50.0, true, true).is_none());
+            assert!(m.recompense_reflect_payload(50.0, false, false).is_none());
+            let rec = m.recompense_reflect_payload(50.0, false, true).expect("recompense");
+            assert!((rec.reflect_chance - 0.10 * f32::from(g)).abs() < 1e-5);
+            assert!((rec.reflect_damage - 50.0).abs() < 1e-5);
+        }
+
+        // 8. Sustenance (1..=5): 0.4%/rank of MISSING health per second.
+        for g in 1u8..=5 {
+            let m = LiveMayaSkillModifiers::from_maya_ranks(true, &[(MayaSkillId::Sustenance, g)]);
+            assert_eq!(m.active_sustenance_regen_per_sec(500.0, 500.0), 0.0);
+            let regen = m.active_sustenance_regen_per_sec(250.0, 500.0);
+            assert!((regen - 250.0 * 0.004 * f32::from(g)).abs() < 1e-4);
+        }
+
+        // 9. Life Tap (1..=5, kill skill): 1.2%/rank lifesteal ONLY while kill skill active.
+        for g in 1u8..=5 {
+            let m = LiveMayaSkillModifiers::from_maya_ranks(true, &[(MayaSkillId::LifeTap, g)]);
+            assert_eq!(m.active_life_tap_heal(false, 1000.0), 0.0);
+            assert!((m.active_life_tap_heal(true, 1000.0) - 12.0 * f32::from(g)).abs() < 1e-4);
+        }
+
+        // 10. Scorn (1): 18 s cooldown slag orb payload.
+        let scorn_m = LiveMayaSkillModifiers::from_maya_ranks(true, &[(MayaSkillId::Scorn, 1)]);
+        let scorn = scorn_m.scorn_orb_payload(12).expect("scorn payload");
+        assert!((scorn.cooldown_sec - SCORN_COOLDOWN_SEC).abs() < 1e-5);
+        assert!((scorn.explosion_damage - 10.0 * player_skill_damage(12)).abs() < 1e-2);
+    }
+
+    #[test]
+    fn maya_cataclysm_tree_all_10_skills_rank_scaling_and_payloads() {
+        // 1. Flicker (1..=5): +6%/rank elemental effect chance.
+        for g in 1u8..=5 {
+            let m = LiveMayaSkillModifiers::from_maya_ranks(true, &[(MayaSkillId::Flicker, g)]);
+            assert!(
+                (m.to_weapon_modifiers(false).elemental_chance_mult - (1.0 + 0.06 * f32::from(g)))
+                    .abs()
+                    < 1e-5
+            );
+        }
+
+        // 2. Foresight (1..=5): +4%/rank mag size, +5%/rank reload speed.
+        for g in 1u8..=5 {
+            let m = LiveMayaSkillModifiers::from_maya_ranks(true, &[(MayaSkillId::Foresight, g)]);
+            let w = m.to_weapon_modifiers(false);
+            let gf = f32::from(g);
+            assert!((w.mag_size_mult - (1.0 + 0.04 * gf)).abs() < 1e-5);
+            assert!((w.reload_speed_mult - (1.0 + 0.05 * gf)).abs() < 1e-5);
+        }
+
+        // 3. Immolate (1..=5): +10%/rank fire damage ONLY in FFYL.
+        for g in 1u8..=5 {
+            let m = LiveMayaSkillModifiers::from_maya_ranks(true, &[(MayaSkillId::Immolate, g)]);
+            assert!(m.active_immolate_bonus_damage(false, 200.0, 10).is_none());
+            let imm = m.active_immolate_bonus_damage(true, 200.0, 10).expect("immolate in FFYL");
+            assert!((imm.bonus_fire_damage - 20.0 * f32::from(g)).abs() < 1e-4);
+            assert!(imm.status_damage > 0.0);
+        }
+
+        // 4. Helios (1..=5): +0.75 s fire nova, radius 650 uu, 0.29 * g * PlayerSkillDamage.
+        for g in 1u8..=5 {
+            let m = LiveMayaSkillModifiers::from_maya_ranks(true, &[(MayaSkillId::Helios, g)]);
+            let h = m.helios_nova_payload(8).expect("helios payload");
+            assert!((h.delay_sec - HELIOS_DELAY_SEC).abs() < 1e-5);
+            assert!((h.radius_uu - HELIOS_RADIUS_UU).abs() < 1e-4);
+            assert!(
+                (h.fire_damage - HELIOS_DAMAGE_SCALE_PER_RANK * f32::from(g) * player_skill_damage(8))
+                    .abs()
+                    < 1e-3
+            );
+        }
+
+        // 5. Chain Reaction (1..=5): 8%/rank ricochet ONLY while Phaselock active.
+        for g in 1u8..=5 {
+            let m = LiveMayaSkillModifiers::from_maya_ranks(true, &[(MayaSkillId::ChainReaction, g)]);
+            assert_eq!(m.chain_reaction_ricochet_chance(false), 0.0);
+            assert!((m.chain_reaction_ricochet_chance(true) - 0.08 * f32::from(g)).abs() < 1e-5);
+        }
+
+        // 6. Cloud Kill (1): corrosive cloud payload (220 uu, 5 s, 0.25 s tick, 5.5 s data CD).
+        let ck_m = LiveMayaSkillModifiers::from_maya_ranks(true, &[(MayaSkillId::CloudKill, 1)]);
+        let ck = ck_m.cloud_kill_cloud_payload(10).expect("cloud kill payload");
+        assert!((ck.radius_uu - CLOUD_KILL_DATA_RADIUS_UU).abs() < 1e-4);
+        assert!((ck.duration_sec - CLOUD_KILL_DURATION_SEC).abs() < 1e-5);
+        assert!((ck.tick_interval_sec - CLOUD_KILL_DATA_TICK_INTERVAL_SEC).abs() < 1e-5);
+        assert!((ck.cooldown_sec - CLOUD_KILL_DATA_COOLDOWN_SEC).abs() < 1e-5);
+        assert!((ck.damage_per_tick - 0.25 * player_skill_damage(10)).abs() < 1e-3);
+
+        // 7. Backdraft (1..=5): melee fire bonus + shield-depleted fire nova.
+        for g in 1u8..=5 {
+            let m = LiveMayaSkillModifiers::from_maya_ranks(true, &[(MayaSkillId::Backdraft, g)]);
+            let gf = f32::from(g);
+            let melee = m.backdraft_melee_payload(10).expect("backdraft melee");
+            let nova = m.backdraft_shield_nova_payload(10).expect("backdraft nova");
+            assert!((melee.fire_damage - 0.05 * gf * player_skill_damage(10)).abs() < 1e-3);
+            assert!((nova.radius_uu - BACKDRAFT_NOVA_RADIUS_UU).abs() < 1e-4);
+            assert!((nova.fire_damage - 0.856 * gf * player_skill_damage(10)).abs() < 1e-2);
+        }
+
+        // 8. Blight Phoenix (1..=5, kill skill): 0.5 s Corrosive + Incendiary AoE ONLY during kill skill.
+        for g in 1u8..=5 {
+            let m = LiveMayaSkillModifiers::from_maya_ranks(true, &[(MayaSkillId::BlightPhoenix, g)]);
+            assert!(m.active_blight_phoenix_pulse(false, 10).is_none());
+            let bp = m.active_blight_phoenix_pulse(true, 10).expect("blight phoenix pulse");
+            let expected = 0.02 * f32::from(g) * player_melee_damage(10, 0.0);
+            assert!((bp.radius_uu - BLIGHT_PHOENIX_RADIUS_UU).abs() < 1e-4);
+            assert!((bp.corrosive_damage - expected).abs() < 1e-3);
+            assert!((bp.incendiary_damage - expected).abs() < 1e-3);
+        }
+
+        // 9. Reaper (1..=5): +8%/rank gun damage strictly when target HP fraction > 0.50.
+        for g in 1u8..=5 {
+            let m = LiveMayaSkillModifiers::from_maya_ranks(true, &[(MayaSkillId::Reaper, g)]);
+            assert_eq!(m.active_reaper_gun_damage_bonus(0.50), 0.0);
+            assert_eq!(m.active_reaper_gun_damage_bonus(0.25), 0.0);
+            assert_eq!(m.active_reaper_gun_damage_bonus(f32::NAN), 0.0);
+            assert!((m.active_reaper_gun_damage_bonus(0.501) - 0.08 * f32::from(g)).abs() < 1e-5);
+            let ctx_high = MayaCombatContext {
+                target_health_fraction: 0.75,
+                ..MayaCombatContext::default()
+            };
+            let ctx_low = MayaCombatContext {
+                target_health_fraction: 0.50,
+                ..MayaCombatContext::default()
+            };
+            assert!(
+                (m.to_weapon_modifiers_with_context(ctx_high).gun_damage_mult
+                    - (1.0 + 0.08 * f32::from(g)))
+                .abs()
+                    < 1e-5
+            );
+            assert!((m.to_weapon_modifiers_with_context(ctx_low).gun_damage_mult - 1.0).abs() < 1e-5);
+        }
+
+        // 10. Ruin (1): Slag + Shock + Corrosive (+ Fire when paired with Helios).
+        let ruin_only = LiveMayaSkillModifiers::from_maya_ranks(true, &[(MayaSkillId::Ruin, 1)]);
+        let rp = ruin_only.ruin_payload(8).expect("ruin payload");
+        assert!((rp.radius_uu - RUIN_RADIUS_UU).abs() < 1e-4);
+        assert_eq!(rp.pulse_delays_sec, [1.0, 2.0, 3.0]);
+        assert!((rp.slag_damage - player_skill_damage(8)).abs() < 1e-3);
+        assert!((rp.shock_damage - player_skill_damage(8)).abs() < 1e-3);
+        assert!((rp.corrosive_damage - player_skill_damage(8)).abs() < 1e-3);
+        assert!(!rp.includes_fire());
+        assert_eq!(
+            rp.elements(),
+            vec![MayaElement::Slag, MayaElement::Shock, MayaElement::Corrosive]
+        );
+
+        let ruin_plus_helios = LiveMayaSkillModifiers::from_maya_ranks(
+            true,
+            &[(MayaSkillId::Ruin, 1), (MayaSkillId::Helios, 5)],
+        );
+        let rp_all = ruin_plus_helios.ruin_payload(8).expect("ruin+helios payload");
+        assert!(rp_all.includes_fire());
+        assert_eq!(
+            rp_all.elements(),
+            vec![
+                MayaElement::Slag,
+                MayaElement::Shock,
+                MayaElement::Corrosive,
+                MayaElement::Fire,
+            ]
+        );
+    }
+
+    #[test]
+    fn maya_kill_skill_7s_timer_expiry_sub_sequence_relock_and_combat_hooks() {
+        let mods = LiveMayaSkillModifiers::from_maya_ranks(
+            true,
+            &[
+                (MayaSkillId::Inertia, 5),
+                (MayaSkillId::KineticReflection, 5),
+                (MayaSkillId::LifeTap, 5),
+                (MayaSkillId::BlightPhoenix, 5),
+                (MayaSkillId::SubSequence, 5),
+                (MayaSkillId::Converge, 1),
+                (MayaSkillId::Helios, 5),
+                (MayaSkillId::Ruin, 1),
+                (MayaSkillId::SweetRelease, 3),
+                (MayaSkillId::Backdraft, 5),
+                (MayaSkillId::Immolate, 5),
+                (MayaSkillId::Recompense, 5),
+                (MayaSkillId::Scorn, 1),
+                (MayaSkillId::Res, 1),
+            ],
+        );
+
+        let mut rt = ActionSkillRuntime::for_class(VaultHunterClass::Siren);
+        rt.set_player_level(15);
+        rt.set_player_max_health(400.0);
+        rt.set_shield_max(200.0);
+        rt.set_maya_modifiers(mods);
+
+        // 1. Kill-skill 7.0 s timer starts on enemy kill, boosts Inertia reload + Blight Phoenix + Life Tap, then expires.
+        assert!(!rt.is_kill_skill_active());
+        assert!((rt.live_weapon_multipliers().reload_speed_mult - 1.0).abs() < 1e-5);
+        assert!(rt.on_enemy_killed(1));
+        assert!(rt.is_kill_skill_active());
+        assert!((rt.kill_skill_remaining_sec() - MAYA_KILL_SKILL_DURATION_SEC).abs() < 1e-5);
+        assert!((rt.live_weapon_multipliers().reload_speed_mult - 1.50).abs() < 1e-5);
+        let _ = rt.drain_maya_events();
+
+        // Advance 2.0 s -> 4 Blight Phoenix pulses (0.5 s cadence) + Inertia shield regen; 5.0 s left.
+        let _ = rt.tick(2.0, [0.0; 3], &[], None);
+        let mid_events = rt.drain_maya_events();
+        let bp_count = mid_events
+            .iter()
+            .filter(|e| matches!(e, MayaCombatEvent::BlightPhoenixAoE { .. }))
+            .count();
+        assert_eq!(bp_count, 4);
+        assert!(mid_events
+            .iter()
+            .any(|e| matches!(e, MayaCombatEvent::InertiaShieldRegen { amount } if *amount > 0.0)));
+        assert!((rt.kill_skill_remaining_sec() - 5.0).abs() < 1e-4);
+
+        // Life Tap & Immolate hooks during kill-skill window + FFYL.
+        let dealt_ev = rt.on_player_damage_dealt(99, 1000.0, true, true);
+        assert!(dealt_ev
+            .iter()
+            .any(|e| matches!(e, MayaCombatEvent::LifeTapHeal { amount } if (*amount - 60.0).abs() < 1e-3)));
+        assert!(dealt_ev
+            .iter()
+            .any(|e| matches!(e, MayaCombatEvent::ImmolateBonusFire { target_id: 99, payload } if (payload.bonus_fire_damage - 500.0).abs() < 1e-3)));
+
+        // Advance 5.0 s -> kill-skill timer expires cleanly, Inertia drops back to 1.0x reload!
+        let _ = rt.tick(5.0, [0.0; 3], &[], None);
+        let exp_events = rt.drain_maya_events();
+        assert!(!rt.is_kill_skill_active());
+        assert_eq!(rt.kill_skill_remaining_sec(), 0.0);
+        assert!((rt.live_weapon_multipliers().reload_speed_mult - 1.0).abs() < 1e-5);
+        assert!(exp_events
+            .iter()
+            .any(|e| matches!(e, MayaCombatEvent::KillSkillsExpired)));
+        // After kill-skill expiry, Life Tap no longer heals; non-FFYL no longer triggers Immolate.
+        assert!(rt.on_player_damage_dealt(99, 1000.0, true, false).is_empty());
+
+        // 2. Sub-Sequence re-lock: kill locked target 10 -> re-locks alive neighbor 20 for remaining duration!
+        let enemies = [
+            (10, [300.0, 0.0, 0.0], true),
+            (20, [900.0, 0.0, 0.0], true),
+        ];
+        let _ = rt.activate([0.0; 3], [1.0, 0.0, 0.0], &enemies, None);
+        assert_eq!(rt.phaselock_target_id(), Some(10));
+        let start_maya = rt.drain_maya_events();
+        assert!(start_maya
+            .iter()
+            .any(|e| matches!(e, MayaCombatEvent::ConvergeSingularity { target_id: 10, .. })));
+        assert!(start_maya
+            .iter()
+            .any(|e| matches!(e, MayaCombatEvent::HeliosFireNova { target_id: 10, .. })));
+        assert!(start_maya
+            .iter()
+            .any(|e| matches!(e, MayaCombatEvent::RuinElementalCombo { target_id: 10, .. })));
+
+        // Advance 1.5 s (3.5 s remaining), then kill target 10 -> Sub-Sequence re-locks target 20!
+        let _ = rt.tick(1.5, [0.0; 3], &enemies, None);
+        let remaining_before = rt.active_remaining_sec();
+        let enemies_after_kill = [
+            (10, [300.0, 0.0, 0.0], false),
+            (20, [900.0, 0.0, 0.0], true),
+        ];
+        let (act_ev, sub_ev) = rt.on_phaselock_target_killed_with_subsequence(
+            [300.0, 0.0, 0.0],
+            &enemies_after_kill,
+            0.25,
+            None,
+        );
+        assert_eq!(rt.phase(), ActionSkillPhase::Active);
+        assert_eq!(rt.phaselock_target_id(), Some(20));
+        assert!((rt.active_remaining_sec() - remaining_before).abs() < 1e-5);
+        assert!(act_ev
+            .iter()
+            .any(|e| matches!(e, ActionSkillEffectEvent::PhaselockHold { target_id: Some(20), .. })));
+        assert!(sub_ev.iter().any(|e| matches!(
+            e,
+            MayaCombatEvent::SubSequenceRelock {
+                previous_target_id: Some(10),
+                new_target_id: 20,
+                ..
+            }
+        )));
+        assert!(sub_ev
+            .iter()
+            .any(|e| matches!(e, MayaCombatEvent::SweetReleaseOrbs { payload } if payload.orb_count == 3)));
+
+        // Kill target 20 with no other alive enemy -> transitions cleanly into cooldown.
+        let no_enemies = [
+            (10, [300.0, 0.0, 0.0], false),
+            (20, [900.0, 0.0, 0.0], false),
+        ];
+        let _ = rt.on_phaselock_target_killed_with_subsequence(
+            [900.0, 0.0, 0.0],
+            &no_enemies,
+            0.0,
+            None,
+        );
+        assert_eq!(rt.phase(), ActionSkillPhase::Cooldown);
+
+        // 3. Scorn melee-override cooldown, Backdraft melee & shield-deplete nova, Recompense, Res.
+        let scorn_ev = rt.try_cast_scorn([0.0; 3], [1.0, 0.0, 0.0]);
+        assert!(matches!(scorn_ev, Some(MayaCombatEvent::ScornOrbLaunched { .. })));
+        assert!((rt.scorn_cooldown_remaining_sec() - SCORN_COOLDOWN_SEC).abs() < 1e-5);
+        assert!(rt.try_cast_scorn([0.0; 3], [1.0, 0.0, 0.0]).is_none());
+
+        assert!(matches!(
+            rt.on_melee_hit_enemy(55),
+            Some(MayaCombatEvent::BackdraftMeleeFire { target_id: 55, .. })
+        ));
+        assert!(matches!(
+            rt.on_shield_changed(200.0, 0.0, 200.0, [10.0, 20.0, 0.0]),
+            Some(MayaCombatEvent::BackdraftShieldNova { .. })
+        ));
+        // Second 0-shield hit without refilling to full must NOT re-trigger Backdraft nova.
+        assert!(rt.on_shield_changed(0.0, 0.0, 200.0, [10.0, 20.0, 0.0]).is_none());
+
+        assert!(matches!(
+            rt.on_health_damage_taken(77, 80.0, false, true, 0.40),
+            Some(MayaCombatEvent::RecompenseReflected { attacker_id: 77, damage }) if (damage - 80.0).abs() < 1e-4
+        ));
+        assert!(rt.on_health_damage_taken(77, 80.0, false, true, 0.90).is_none());
+
+        // Recover Phaselock cooldown, then Res revives ally 5 and starts full cooldown.
+        let _ = rt.tick(20.0, [0.0; 3], &[], None);
+        assert_eq!(rt.phase(), ActionSkillPhase::Ready);
+        assert_eq!(rt.try_res_ally(5), Some(MayaCombatEvent::ResReviveAlly { ally_id: 5 }));
+        assert_eq!(rt.phase(), ActionSkillPhase::Cooldown);
+        assert!(rt.scorn_cooldown_remaining_sec() == 0.0);
     }
 }

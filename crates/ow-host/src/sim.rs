@@ -565,6 +565,50 @@ pub struct Snapshot {
     pub player_sprinting: bool,
     /// True once the ECHO HUD has booted (always `true` outside fresh pre-ECHO `Glacial_P`).
     pub hud_booted: bool,
+    /// One-shot Maya Phaselock & 3-tree capstone 3D VFX events drained from `skill_effects::ActionSkillRuntime`
+    /// and host Phaselock (`spawn_phaselock_cast_fx`, `spawn_phaselock_miss_fizzle`, `spawn_converge_pull`,
+    /// `spawn_helios_flare`, `spawn_cloud_kill`, `spawn_ruin_burst`, `spawn_sweet_release_orbs`;
+    /// lane W3-INTEGRATION-HOST, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+    pub maya_vfx_events: Vec<MayaVfxEvent>,
+}
+
+/// One-shot Maya Siren Phaselock & 3-tree capstone 3D VFX dispatch event forwarded across the
+/// `Send` [`Snapshot`] boundary to [`crate::vfx::VfxState`] (lane W3-INTEGRATION-HOST, AI-assisted
+/// (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub enum MayaVfxEvent {
+    PhaselockCast {
+        center: [f32; 3],
+        radius_uu: f32,
+    },
+    PhaselockMiss {
+        position: [f32; 3],
+        forward: [f32; 3],
+    },
+    ConvergePull {
+        center: [f32; 3],
+        pull_radius_uu: f32,
+        pulled_positions: Vec<[f32; 3]>,
+    },
+    HeliosFlare {
+        center: [f32; 3],
+        radius_uu: f32,
+    },
+    CloudKill {
+        center: [f32; 3],
+        radius_uu: f32,
+        duration_sec: f32,
+    },
+    RuinBurst {
+        center: [f32; 3],
+        radius_uu: f32,
+    },
+    SweetReleaseOrbs {
+        origin: [f32; 3],
+        target: [f32; 3],
+        orb_count: usize,
+    },
 }
 
 /// Compact driving telemetry HUD snapshot emitted while the player is driving a Catch-A-Ride vehicle
@@ -676,6 +720,7 @@ impl Default for Snapshot {
             story_world_sfx_events: Vec::new(),
             player_sprinting: false,
             hud_booted: true,
+            maya_vfx_events: Vec::new(),
         }
     }
 }
@@ -943,6 +988,7 @@ impl Simulation for StubWorld {
             story_world_sfx_events: Vec::new(),
             player_sprinting: false,
             hud_booted: true,
+            maya_vfx_events: Vec::new(),
         })
     }
 }
@@ -963,6 +1009,7 @@ const _: fn() = || {
     is_send::<WorldAudioCue>();
     is_send::<LootBeamVisual>();
     is_send::<LootTransformUpdate>();
+    is_send::<MayaVfxEvent>();
     is_send::<VendorOverlayView>();
     is_send::<InventoryOverlayView>();
     is_send::<InventoryMouseCommand>();

@@ -40,6 +40,10 @@ const FALLBACK_CYCLE_DURATION: f32 = 1.0;
 /// arctic lighting, confirmed against live `Borderlands2.exe` (`bl-sdk` session, 2026-12-15).
 pub const GLACIAL_INITIAL_CYCLE_FRACTION: f32 = 0.36;
 
+/// Normalized cycle position (`t / duration`) for `SouthernShelf_P`'s crisp sunlit daytime anchor
+/// on `SouthernShelf_Light`'s 200 s Day/Night Matinee cycle (**UNVERIFIED**).
+pub const SOUTHERN_SHELF_INITIAL_CYCLE_FRACTION: f32 = 0.0;
+
 /// Default normalized cycle position (`t / duration`) for `Sanctuary_P` and other sunlit maps
 /// (`0.0` preserves Sanctuary's crisp daytime lighting at frame 0 while allowing live progression;
 /// **UNVERIFIED**).
@@ -57,6 +61,7 @@ impl ArrayTyper for DayNightArrayTyper {
     fn element(&self, scope: &ArrayScope<'_>, property: &str) -> Option<ElementType> {
         match property {
             "InterpGroups" | "InterpTracks" => Some(ElementType::Object),
+            "EventTrack" => Some(ElementType::Struct("EventTrackKey".to_string())),
             "Points" if scope.owner == "InterpCurveVector" => {
                 Some(ElementType::Struct("InterpCurvePointVector".to_string()))
             }
@@ -640,12 +645,220 @@ pub struct DayNightSample {
     pub sky_time_of_day: Option<f32>,
 }
 
+/// Extended cooked UE3 Day/Night Matinee curves beyond the 12 core sun/sky/height-fog curves
+/// (decoded from `InterpData_2` and companion `BuildingLights` / `BuildingLights2` `InterpData`s
+/// such as `Sanctuary_Light`'s 200 s cycle; **UNVERIFIED** live in the running game).
+///
+/// Kept as a companion struct to [`DayNightCycle`] so all existing callers and struct-literal
+/// fixtures remain 100% backwards-compatible.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct DayNightExtendedCurves {
+    /// `DirectionalLight` -> `TimeOfDayDiffuseColor` (linear RGB).
+    pub sun_tod_diffuse_color: Option<ColorCurve>,
+    /// `DirectionalLight` -> `TimeOfDayDiffuseBrightness`.
+    pub sun_tod_diffuse_brightness: Option<FloatCurve>,
+    /// `DirectionalLight` -> `TimeOfDaySpecularColor` (linear RGB).
+    pub sun_tod_specular_color: Option<ColorCurve>,
+    /// `DirectionalLight` -> `TimeOfDaySpecularBrightness`.
+    pub sun_tod_specular_brightness: Option<FloatCurve>,
+    /// `SkyColor` -> `sky_brightness` material scalar parameter.
+    pub sky_brightness: Option<FloatCurve>,
+    /// `SkyColor` -> `p_CouldBrightness` / `p_CloudBrightness` material scalar parameter.
+    pub cloud_brightness: Option<FloatCurve>,
+    /// `SkyColor` -> `cloud_cap_opacity` material scalar parameter.
+    pub cloud_cap_opacity: Option<FloatCurve>,
+    /// `SkyColor` -> `Sun_spot_brightness` material scalar parameter.
+    pub sun_spot_brightness: Option<FloatCurve>,
+    /// `Aurora` -> `p_EnableAurara` / `p_EnableAurora` material scalar parameter.
+    pub enable_aurora: Option<FloatCurve>,
+    /// `FogExponential` -> `LightInscatteringColor` (linear RGB).
+    pub exp_fog_inscattering_color: Option<ColorCurve>,
+    /// `FogExponential` -> `OppositeLightColor` (linear RGB).
+    pub exp_fog_opposite_color: Option<ColorCurve>,
+    /// `FogExponential` -> `FogDensity`.
+    pub exp_fog_density: Option<FloatCurve>,
+    /// `FogExponential` -> `StartDistance`.
+    pub exp_fog_start_distance: Option<FloatCurve>,
+    /// `FogExponential` -> `FogMaxOpacity`.
+    pub exp_fog_max_opacity: Option<FloatCurve>,
+    /// `FogExponential` -> `FogHeightFalloff`.
+    pub exp_fog_height_falloff: Option<FloatCurve>,
+    /// `FogExponential` -> `LightInscatteringBrightness`.
+    pub exp_fog_inscattering_brightness: Option<FloatCurve>,
+    /// `FogExponential` -> `OppositeLightBrightness`.
+    pub exp_fog_opposite_brightness: Option<FloatCurve>,
+    /// `Moon` -> `p_moonTime` material scalar parameter.
+    pub moon_time: Option<FloatCurve>,
+    /// `Moon` -> `p_DarkColor` material scalar parameter.
+    pub moon_dark_color: Option<FloatCurve>,
+    /// `Moon` -> `Time_of_Day` material scalar parameter.
+    pub moon_time_of_day: Option<FloatCurve>,
+    /// `Moon` -> `p_moonTimeBaseShadow` material scalar parameter.
+    pub moon_base_shadow: Option<FloatCurve>,
+    /// `Moon` -> `Horizion_track_color_multiplier` / `Horizon_track_color_multiplier` vector parameter.
+    pub moon_horizon_color_multiplier: Option<ColorCurve>,
+    /// Direct animated `BuildingLights` vector curve when authored as a multi-keyframe track.
+    pub building_lights: Option<ColorCurve>,
+    /// Direct animated `BuildingLights2` vector curve when authored as a multi-keyframe track.
+    pub building_lights2: Option<ColorCurve>,
+    /// Nighttime ON linear RGB decoded from companion `BuildingLights` `InterpData` exports.
+    pub building_lights_on_color: Option<[f32; 3]>,
+    /// Daytime OFF linear RGB decoded from companion `BuildingLights` `InterpData` exports.
+    pub building_lights_off_color: Option<[f32; 3]>,
+    /// Nighttime ON linear RGB decoded from companion `BuildingLights2` `InterpData` exports.
+    pub building_lights2_on_color: Option<[f32; 3]>,
+    /// Daytime OFF linear RGB decoded from companion `BuildingLights2` `InterpData` exports.
+    pub building_lights2_off_color: Option<[f32; 3]>,
+    /// Cycle timestamp (seconds) of the `DirectionalLight` `"LightsOn"` `InterpTrackEvent`.
+    pub lights_on_time: Option<f32>,
+    /// Cycle timestamp (seconds) of the `DirectionalLight` `"LightsOff"` `InterpTrackEvent`.
+    pub lights_off_time: Option<f32>,
+}
+
+impl DayNightExtendedCurves {
+    /// Counts how many extended curves / companion building-light definitions were decoded.
+    pub fn track_count(&self) -> usize {
+        usize::from(self.sun_tod_diffuse_color.is_some())
+            + usize::from(self.sun_tod_diffuse_brightness.is_some())
+            + usize::from(self.sun_tod_specular_color.is_some())
+            + usize::from(self.sun_tod_specular_brightness.is_some())
+            + usize::from(self.sky_brightness.is_some())
+            + usize::from(self.cloud_brightness.is_some())
+            + usize::from(self.cloud_cap_opacity.is_some())
+            + usize::from(self.sun_spot_brightness.is_some())
+            + usize::from(self.enable_aurora.is_some())
+            + usize::from(self.exp_fog_inscattering_color.is_some())
+            + usize::from(self.exp_fog_opposite_color.is_some())
+            + usize::from(self.exp_fog_density.is_some())
+            + usize::from(self.exp_fog_start_distance.is_some())
+            + usize::from(self.exp_fog_max_opacity.is_some())
+            + usize::from(self.exp_fog_height_falloff.is_some())
+            + usize::from(self.exp_fog_inscattering_brightness.is_some())
+            + usize::from(self.exp_fog_opposite_brightness.is_some())
+            + usize::from(self.moon_time.is_some())
+            + usize::from(self.moon_dark_color.is_some())
+            + usize::from(self.moon_time_of_day.is_some())
+            + usize::from(self.moon_base_shadow.is_some())
+            + usize::from(self.moon_horizon_color_multiplier.is_some())
+            + usize::from(
+                self.building_lights.is_some()
+                    || self.building_lights_on_color.is_some()
+                    || self.building_lights_off_color.is_some(),
+            )
+            + usize::from(
+                self.building_lights2.is_some()
+                    || self.building_lights2_on_color.is_some()
+                    || self.building_lights2_off_color.is_some(),
+            )
+    }
+
+    /// Evaluates a companion `BuildingLights` / `BuildingLights2` channel at wrapped `time_sec`.
+    fn sample_building_channel(
+        curve: Option<&ColorCurve>,
+        on_color: Option<[f32; 3]>,
+        off_color: Option<[f32; 3]>,
+        lights_on: Option<f32>,
+        lights_off: Option<f32>,
+        wrapped_time: f32,
+        duration: f32,
+    ) -> Option<[f32; 3]> {
+        if let Some(c) = curve
+            && c.points.len() >= 2
+        {
+            return c.sample(wrapped_time);
+        }
+        if on_color.is_some() || off_color.is_some() {
+            let off = off_color.unwrap_or([0.0, 0.0, 0.0]);
+            let on = on_color.unwrap_or(off);
+            if let (Some(t_on), Some(t_off)) = (lights_on, lights_off)
+                && t_on.is_finite()
+                && t_off.is_finite()
+                && duration.is_finite()
+                && duration > 0.0
+            {
+                let on_w = wrap_cycle_time(t_on, duration);
+                let off_w = wrap_cycle_time(t_off, duration);
+                let is_on = if on_w < off_w {
+                    wrapped_time >= on_w && wrapped_time < off_w
+                } else if on_w > off_w {
+                    wrapped_time >= on_w || wrapped_time < off_w
+                } else {
+                    false
+                };
+                return Some(if is_on { on } else { off });
+            }
+            return Some(off);
+        }
+        curve.and_then(|c| c.sample(wrapped_time))
+    }
+}
+
+/// Full evaluated snapshot combining [`DayNightSample`] with extended sky/cloud/aurora/moon/
+/// exponential-fog/building-lights parameters (**UNVERIFIED** live in the running game).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct DayNightExtendedSample {
+    /// Core 12-track sun/sky/height-fog/Time_of_Day sample.
+    pub base: DayNightSample,
+    pub sun_tod_diffuse_color: Option<[f32; 3]>,
+    pub sun_tod_diffuse_brightness: Option<f32>,
+    pub sun_tod_specular_color: Option<[f32; 3]>,
+    pub sun_tod_specular_brightness: Option<f32>,
+    pub sky_brightness: Option<f32>,
+    pub cloud_brightness: Option<f32>,
+    pub cloud_cap_opacity: Option<f32>,
+    pub sun_spot_brightness: Option<f32>,
+    pub enable_aurora: Option<f32>,
+    pub exp_fog_inscattering_color: Option<[f32; 3]>,
+    pub exp_fog_opposite_color: Option<[f32; 3]>,
+    pub exp_fog_density: Option<f32>,
+    pub exp_fog_start_distance: Option<f32>,
+    pub exp_fog_max_opacity: Option<f32>,
+    pub exp_fog_height_falloff: Option<f32>,
+    pub exp_fog_inscattering_brightness: Option<f32>,
+    pub exp_fog_opposite_brightness: Option<f32>,
+    pub moon_time: Option<f32>,
+    pub moon_dark_color: Option<f32>,
+    pub moon_time_of_day: Option<f32>,
+    pub moon_base_shadow: Option<f32>,
+    pub moon_horizon_color_multiplier: Option<[f32; 3]>,
+    pub building_lights: Option<[f32; 3]>,
+    pub building_lights2: Option<[f32; 3]>,
+}
+
+fn wrap_cycle_time(time_sec: f32, dur: f32) -> f32 {
+    if !time_sec.is_finite() || !dur.is_finite() || dur <= 0.0 {
+        return 0.0;
+    }
+    let rem = time_sec % dur;
+    let pos = if rem < 0.0 { rem + dur } else { rem };
+    if pos == 0.0 || pos >= dur || !pos.is_finite() {
+        0.0
+    } else {
+        pos
+    }
+}
+
 impl DayNightCycle {
     /// Dynamically extracts the cooked Day/Night `Engine.InterpData` Matinee curves from `scene`'s
     /// loaded level packages (preferring `*_Light` lighting sublevels and selecting the candidate
     /// with the most recognized lighting/fog tracks). Returns `None` when no lighting Matinee exists.
-    pub fn extract(defs: &mut DefStore, _space: &mut ObjectSpace, scene: &Scene) -> Option<DayNightCycle> {
-        let mut best: Option<(usize, bool, DayNightCycle)> = None;
+    pub fn extract(defs: &mut DefStore, space: &mut ObjectSpace, scene: &Scene) -> Option<DayNightCycle> {
+        Self::extract_with_extended(defs, space, scene).map(|(cycle, _)| cycle)
+    }
+
+    /// Dynamically extracts both the core [`DayNightCycle`] and its companion
+    /// [`DayNightExtendedCurves`] (including `TimeOfDayDiffuseColor` / `TimeOfDayDiffuseBrightness`,
+    /// `SkyColor` sky/cloud/sun-spot params, `Aurora` `p_EnableAurara`, `FogExponential`, `Moon`,
+    /// and companion `BuildingLights` / `BuildingLights2` `InterpData`s + `LightsOn`/`LightsOff`
+    /// events; **UNVERIFIED** live).
+    pub fn extract_with_extended(
+        defs: &mut DefStore,
+        _space: &mut ObjectSpace,
+        scene: &Scene,
+    ) -> Option<(DayNightCycle, DayNightExtendedCurves)> {
+        let mut best: Option<(usize, usize, bool, ow_package::PackageId, DayNightCycle, DayNightExtendedCurves)> = None;
 
         for level in &scene.levels {
             let pkg = defs.packages().get(level.package);
@@ -665,21 +878,25 @@ impl DayNightCycle {
                 if class_leaf(&class_path) != "InterpData" {
                     continue;
                 }
-                if let Some((track_count, cycle)) = decode_interp_data(pkg, index) {
+                if let Some((track_count, cycle, ext)) = decode_interp_data(pkg, index) {
+                    let ext_count = ext.track_count();
                     let replace = match &best {
                         None => true,
-                        Some((best_tracks, best_light, _)) => {
-                            (is_light_level, track_count) > (*best_light, *best_tracks)
+                        Some((best_tracks, best_ext, best_light, _, _, _)) => {
+                            (is_light_level, track_count, ext_count) > (*best_light, *best_tracks, *best_ext)
                         }
                     };
                     if replace {
-                        best = Some((track_count, is_light_level, cycle));
+                        best = Some((track_count, ext_count, is_light_level, level.package, cycle, ext));
                     }
                 }
             }
         }
 
-        best.map(|(_, _, cycle)| cycle)
+        let (_, _, _, winning_pkg_id, cycle, mut extended) = best?;
+        let winning_pkg = defs.packages().get(winning_pkg_id);
+        merge_companion_building_lights(winning_pkg, &mut extended);
+        Some((cycle, extended))
     }
 
     /// Returns a sanitized positive cycle duration in seconds.
@@ -691,22 +908,11 @@ impl DayNightCycle {
         }
     }
 
-    /// Evaluates every decoded curve at `time_sec`, wrapping cleanly modulo `duration` (including
-    /// negative and large times; non-finite `time_sec` wraps to `0.0`).
+    /// Evaluates every decoded core curve at `time_sec`, wrapping cleanly modulo `duration`
+    /// (including negative and large times; non-finite `time_sec` wraps to `0.0`).
     pub fn sample_at(&self, time_sec: f32) -> DayNightSample {
         let dur = self.sanitized_duration();
-        let wrapped = if time_sec.is_finite() {
-            let rem = time_sec % dur;
-            let pos = if rem < 0.0 { rem + dur } else { rem };
-            // Guard against `-0.0` or floating rounding reaching `dur`.
-            if pos == 0.0 || pos >= dur || !pos.is_finite() {
-                0.0
-            } else {
-                pos
-            }
-        } else {
-            0.0
-        };
+        let wrapped = wrap_cycle_time(time_sec, dur);
         let normalized_time = (wrapped / dur).clamp(0.0, 1.0);
         DayNightSample {
             time_sec: wrapped,
@@ -726,20 +932,125 @@ impl DayNightCycle {
         }
     }
 
+    /// Evaluates both the core [`DayNightCycle`] and extended [`DayNightExtendedCurves`] at
+    /// `time_sec` (wrapping cleanly modulo `duration`; **UNVERIFIED** live).
+    pub fn sample_extended_at(
+        &self,
+        extended: &DayNightExtendedCurves,
+        time_sec: f32,
+    ) -> DayNightExtendedSample {
+        let base = self.sample_at(time_sec);
+        let dur = self.sanitized_duration();
+        let wrapped = base.time_sec;
+        DayNightExtendedSample {
+            base,
+            sun_tod_diffuse_color: extended
+                .sun_tod_diffuse_color
+                .as_ref()
+                .and_then(|c| c.sample(wrapped)),
+            sun_tod_diffuse_brightness: extended
+                .sun_tod_diffuse_brightness
+                .as_ref()
+                .and_then(|c| c.sample(wrapped)),
+            sun_tod_specular_color: extended
+                .sun_tod_specular_color
+                .as_ref()
+                .and_then(|c| c.sample(wrapped)),
+            sun_tod_specular_brightness: extended
+                .sun_tod_specular_brightness
+                .as_ref()
+                .and_then(|c| c.sample(wrapped)),
+            sky_brightness: extended.sky_brightness.as_ref().and_then(|c| c.sample(wrapped)),
+            cloud_brightness: extended.cloud_brightness.as_ref().and_then(|c| c.sample(wrapped)),
+            cloud_cap_opacity: extended.cloud_cap_opacity.as_ref().and_then(|c| c.sample(wrapped)),
+            sun_spot_brightness: extended
+                .sun_spot_brightness
+                .as_ref()
+                .and_then(|c| c.sample(wrapped)),
+            enable_aurora: extended.enable_aurora.as_ref().and_then(|c| c.sample(wrapped)),
+            exp_fog_inscattering_color: extended
+                .exp_fog_inscattering_color
+                .as_ref()
+                .and_then(|c| c.sample(wrapped)),
+            exp_fog_opposite_color: extended
+                .exp_fog_opposite_color
+                .as_ref()
+                .and_then(|c| c.sample(wrapped)),
+            exp_fog_density: extended.exp_fog_density.as_ref().and_then(|c| c.sample(wrapped)),
+            exp_fog_start_distance: extended
+                .exp_fog_start_distance
+                .as_ref()
+                .and_then(|c| c.sample(wrapped)),
+            exp_fog_max_opacity: extended
+                .exp_fog_max_opacity
+                .as_ref()
+                .and_then(|c| c.sample(wrapped)),
+            exp_fog_height_falloff: extended
+                .exp_fog_height_falloff
+                .as_ref()
+                .and_then(|c| c.sample(wrapped)),
+            exp_fog_inscattering_brightness: extended
+                .exp_fog_inscattering_brightness
+                .as_ref()
+                .and_then(|c| c.sample(wrapped)),
+            exp_fog_opposite_brightness: extended
+                .exp_fog_opposite_brightness
+                .as_ref()
+                .and_then(|c| c.sample(wrapped)),
+            moon_time: extended.moon_time.as_ref().and_then(|c| c.sample(wrapped)),
+            moon_dark_color: extended.moon_dark_color.as_ref().and_then(|c| c.sample(wrapped)),
+            moon_time_of_day: extended.moon_time_of_day.as_ref().and_then(|c| c.sample(wrapped)),
+            moon_base_shadow: extended.moon_base_shadow.as_ref().and_then(|c| c.sample(wrapped)),
+            moon_horizon_color_multiplier: extended
+                .moon_horizon_color_multiplier
+                .as_ref()
+                .and_then(|c| c.sample(wrapped)),
+            building_lights: DayNightExtendedCurves::sample_building_channel(
+                extended.building_lights.as_ref(),
+                extended.building_lights_on_color,
+                extended.building_lights_off_color,
+                extended.lights_on_time,
+                extended.lights_off_time,
+                wrapped,
+                dur,
+            ),
+            building_lights2: DayNightExtendedCurves::sample_building_channel(
+                extended.building_lights2.as_ref(),
+                extended.building_lights2_on_color,
+                extended.building_lights2_off_color,
+                extended.lights_on_time,
+                extended.lights_off_time,
+                wrapped,
+                dur,
+            ),
+        }
+    }
+
+    /// Clean opt-in daytime anchor timestamp (`duration * DEFAULT_DAYTIME_CYCLE_FRACTION = 0.0`)
+    /// so `Sanctuary_P`, `SouthernShelf_P`, and other sunlit maps start in crisp daylight without
+    /// starting in pitch night (**UNVERIFIED**).
+    pub fn daytime_anchor_time(&self) -> f32 {
+        self.sanitized_duration() * DEFAULT_DAYTIME_CYCLE_FRACTION
+    }
+
     /// Returns the initial cycle time (seconds) for `map_name`.
     ///
     /// - On `Glacial_P`, returns `duration * GLACIAL_INITIAL_CYCLE_FRACTION` (~0.36), reproducing
     ///   the live-confirmed cool arctic twilight/early-morning lighting from the 2026-12-15
     ///   `Borderlands2.exe` `bl-sdk` session.
-    /// - On `Sanctuary_P` and other maps, returns `duration * DEFAULT_DAYTIME_CYCLE_FRACTION`
-    ///   (`0.0`), preserving Sanctuary's crisp sunlit daytime lighting while allowing live progression
-    ///   (**UNVERIFIED**).
+    /// - On `SouthernShelf_P`, returns `duration * SOUTHERN_SHELF_INITIAL_CYCLE_FRACTION` (`0.0`,
+    ///   matching [`Self::daytime_anchor_time`]) for `SouthernShelf_Light`'s crisp sunlit daytime
+    ///   anchor (**UNVERIFIED**).
+    /// - On `Sanctuary_P` and other maps, returns [`Self::daytime_anchor_time`]
+    ///   (`duration * DEFAULT_DAYTIME_CYCLE_FRACTION = 0.0`), preserving Sanctuary's crisp sunlit
+    ///   daytime lighting while allowing live progression (**UNVERIFIED**).
     pub fn initial_time_for_map(&self, map_name: &str) -> f32 {
         let dur = self.sanitized_duration();
-        if is_glacial_map(map_name) {
-            dur * GLACIAL_INITIAL_CYCLE_FRACTION
+        let frac = initial_cycle_fraction_for_map(map_name);
+        if frac == DEFAULT_DAYTIME_CYCLE_FRACTION {
+            self.daytime_anchor_time()
         } else {
-            dur * DEFAULT_DAYTIME_CYCLE_FRACTION
+            dur * frac
         }
     }
 
@@ -791,11 +1102,31 @@ impl DayNightCycle {
     }
 }
 
+/// Normalized initial cycle fraction (`t / duration` in `0.0..1.0`) for `map_name`.
+///
+/// - `Glacial_P` / `GlacialIntro_P`: [`GLACIAL_INITIAL_CYCLE_FRACTION`] (`0.36`, live-confirmed
+///   arctic twilight).
+/// - `SouthernShelf_P`: [`SOUTHERN_SHELF_INITIAL_CYCLE_FRACTION`] (`0.0`, sunlit daytime anchor
+///   for `SouthernShelf_Light`'s 200 s cycle; **UNVERIFIED**).
+/// - `Sanctuary_P` and all other maps: [`DEFAULT_DAYTIME_CYCLE_FRACTION`] (`0.0`; **UNVERIFIED**).
+pub fn initial_cycle_fraction_for_map(map_name: &str) -> f32 {
+    if is_glacial_map(map_name) {
+        GLACIAL_INITIAL_CYCLE_FRACTION
+    } else if is_southern_shelf_map(map_name) {
+        SOUTHERN_SHELF_INITIAL_CYCLE_FRACTION
+    } else {
+        DEFAULT_DAYTIME_CYCLE_FRACTION
+    }
+}
+
 /// Whether `SceneLights::read` should apply `DayNightCycle::initial_time_for_map` automatically on
-/// load (`Glacial_P` only, where live `Borderlands2.exe` confirmed the Day/Night Matinee drives the
-/// opening cool arctic lighting; leaves `Sanctuary_P` static daytime lighting untouched).
+/// load:
+/// - `Glacial_P`: `true` (applies live-confirmed twilight `0.36`).
+/// - `SouthernShelf_P`: `true` (applies `SouthernShelf_Light`'s crisp sunlit daytime anchor `0.0`;
+///   **UNVERIFIED**).
+/// - `Sanctuary_P` and other maps: `false` (leaves `Sanctuary_P` static daytime lighting untouched).
 pub fn should_apply_initial_on_load(map_name: &str) -> bool {
-    is_glacial_map(map_name)
+    is_glacial_map(map_name) || is_southern_shelf_map(map_name)
 }
 
 /// Finds the index of the streaming `*_Light` (non-Kismet, non-exponential) [`HeightFog`] layer
@@ -855,6 +1186,64 @@ pub fn apply_daynight_sample(lights: &mut SceneLights, sample: &DayNightSample) 
     }
 }
 
+/// Applies an extended [`DayNightExtendedSample`] onto `lights`: updates core sun/sky/height-fog
+/// via [`apply_daynight_sample`] and updates any non-Kismet exponential [`HeightFog`] layer from
+/// `FogExponential` curves when present (**UNVERIFIED** live).
+pub fn apply_daynight_extended_sample(lights: &mut SceneLights, sample: &DayNightExtendedSample) {
+    apply_daynight_sample(lights, &sample.base);
+    if let Some(exp_idx) = lights
+        .height_fogs
+        .iter()
+        .position(|hf| !hf.kismet_activated && hf.is_exponential && is_light_level_name(&hf.level))
+        .or_else(|| {
+            lights
+                .height_fogs
+                .iter()
+                .position(|hf| !hf.kismet_activated && hf.is_exponential)
+        })
+    {
+        apply_extended_to_exp_fog(&mut lights.height_fogs[exp_idx], sample);
+        lights.height_fog = lights.height_fogs.first().cloned();
+    } else if let Some(hf) = lights.height_fog.as_mut()
+        && !hf.kismet_activated
+        && hf.is_exponential
+    {
+        apply_extended_to_exp_fog(hf, sample);
+    }
+}
+
+fn apply_extended_to_exp_fog(hf: &mut HeightFog, sample: &DayNightExtendedSample) {
+    if let Some(rgb) = sanitize_nonneg_rgb(sample.exp_fog_inscattering_color)
+        .or_else(|| sanitize_nonneg_rgb(sample.exp_fog_opposite_color))
+    {
+        hf.color = rgb;
+    }
+    if let Some(d) = sample.exp_fog_density.filter(|v| v.is_finite() && *v > 0.0) {
+        hf.density = d;
+    }
+    if let Some(b) = sanitize_nonneg_f32(sample.exp_fog_inscattering_brightness)
+        .or_else(|| sanitize_nonneg_f32(sample.exp_fog_opposite_brightness))
+    {
+        hf.brightness = b;
+    }
+    if let Some(start) = sanitize_nonneg_f32(sample.exp_fog_start_distance) {
+        hf.start_distance = start;
+        if hf.extinction_distance.is_finite() {
+            hf.extinction_distance = hf.extinction_distance.max(start);
+        }
+    }
+    if let Some(falloff) = sanitize_nonneg_f32(sample.exp_fog_height_falloff) {
+        hf.height_falloff = Some(falloff);
+    }
+    if let Some(max_op) = sample
+        .exp_fog_max_opacity
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(0.0, 1.0))
+    {
+        hf.max_opacity = Some(max_op);
+    }
+}
+
 fn apply_sample_to_height_fog(hf: &mut HeightFog, sample: &DayNightSample) {
     if let Some(rgb) = sanitize_nonneg_rgb(sample.fog_color) {
         hf.color = rgb;
@@ -910,6 +1299,15 @@ fn is_glacial_map(map_name: &str) -> bool {
     )
 }
 
+/// Returns `true` when `map_name` names Southern Shelf (`SouthernShelf_P`, `SouthernShelf`, or
+/// `Southern_Shelf`, ignoring `.upk` suffix, surrounding whitespace, and ASCII case; **UNVERIFIED**).
+pub fn is_southern_shelf_map(map_name: &str) -> bool {
+    matches!(
+        strip_upk_suffix(map_name).to_ascii_lowercase().as_str(),
+        "southernshelf_p" | "southernshelf" | "southern_shelf" | "southern_shelf_p"
+    )
+}
+
 fn class_leaf(class_path: &str) -> &str {
     class_path.rsplit('.').next().unwrap_or(class_path)
 }
@@ -918,7 +1316,10 @@ fn prop_leaf(prop_name: &str) -> &str {
     prop_name.rsplit('.').next().unwrap_or(prop_name)
 }
 
-fn decode_interp_data(pkg: &Package, data_idx: i32) -> Option<(usize, DayNightCycle)> {
+fn decode_interp_data(
+    pkg: &Package,
+    data_idx: i32,
+) -> Option<(usize, DayNightCycle, DayNightExtendedCurves)> {
     let tagged = props::read_tagged(
         pkg,
         data_idx,
@@ -980,9 +1381,10 @@ fn decode_interp_data(pkg: &Package, data_idx: i32) -> Option<(usize, DayNightCy
         fog_height: None,
         sky_time_of_day: None,
     };
+    let mut extended = DayNightExtendedCurves::default();
 
     for grp_idx in group_indices {
-        decode_interp_group(pkg, grp_idx, &mut cycle);
+        decode_interp_group(pkg, grp_idx, &mut cycle, &mut extended);
     }
 
     let track_count = cycle.track_count();
@@ -1008,7 +1410,102 @@ fn decode_interp_data(pkg: &Package, data_idx: i32) -> Option<(usize, DayNightCy
         cycle.duration = cycle.max_keyframe_time().max(FALLBACK_CYCLE_DURATION);
     }
 
-    Some((track_count, cycle))
+    Some((track_count, cycle, extended))
+}
+
+/// Scans sibling `InterpData` exports in `pkg` (such as `Sanctuary_Light`'s `InterpData_0/3/4/5`)
+/// for `BuildingLights` and `BuildingLights2` `InterpTrackVectorMaterialParam` states and merges
+/// their ON/OFF colours (or animated curves) into `extended`.
+fn merge_companion_building_lights(pkg: &Package, extended: &mut DayNightExtendedCurves) {
+    let count = i32::try_from(pkg.exports.len()).unwrap_or(i32::MAX);
+    let mut scratch_cycle = DayNightCycle {
+        duration: 0.0,
+        sun_color: None,
+        sun_brightness: None,
+        sky_upper_color: None,
+        sky_upper_brightness: None,
+        sky_lower_color: None,
+        sky_lower_brightness: None,
+        fog_color: None,
+        fog_density: None,
+        fog_brightness: None,
+        fog_start: None,
+        fog_height: None,
+        sky_time_of_day: None,
+    };
+
+    for index in 1..=count {
+        let Ok(entry) = pkg.object(index) else {
+            continue;
+        };
+        if entry.class == 0 {
+            continue;
+        }
+        let Ok(class_path) = pkg.path_of(entry.class) else {
+            continue;
+        };
+        if class_leaf(&class_path) != "InterpData" {
+            continue;
+        }
+        let Ok(tagged) = props::read_tagged(
+            pkg,
+            index,
+            PropertyPrefix::Ordinary.bytes(),
+            &DayNightArrayTyper,
+        ) else {
+            continue;
+        };
+        let mut group_indices: Vec<i32> = tagged
+            .entries
+            .iter()
+            .find_map(|e| match (e.name.as_str(), &e.value) {
+                ("InterpGroups", PropValue::Array(items)) => Some(
+                    items
+                        .iter()
+                        .filter_map(|v| match v {
+                            PropValue::Object(idx) if *idx > 0 => Some(*idx),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>(),
+                ),
+                _ => None,
+            })
+            .unwrap_or_default();
+        if group_indices.is_empty() {
+            for g_idx in 1..=count {
+                let Ok(obj) = pkg.object(g_idx) else {
+                    continue;
+                };
+                if obj.outer == index
+                    && obj.class != 0
+                    && pkg.path_of(obj.class).ok().as_deref().map(class_leaf) == Some("InterpGroup")
+                {
+                    group_indices.push(g_idx);
+                }
+            }
+        }
+
+        for grp_idx in group_indices {
+            let Ok(grp_tagged) = props::read_tagged(
+                pkg,
+                grp_idx,
+                PropertyPrefix::Ordinary.bytes(),
+                &DayNightArrayTyper,
+            ) else {
+                continue;
+            };
+            let group_name = grp_tagged.entries.iter().find_map(|e| match (e.name.as_str(), &e.value) {
+                ("GroupName", PropValue::Name(s)) | ("GroupName", PropValue::Str(s)) => Some(s.as_str()),
+                _ => None,
+            });
+            if matches!(
+                group_name.and_then(classify_group_name),
+                Some(DayNightGroupKind::BuildingLights | DayNightGroupKind::BuildingLights2)
+            ) {
+                decode_interp_group(pkg, grp_idx, &mut scratch_cycle, extended);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1016,7 +1513,12 @@ enum DayNightGroupKind {
     DirectionalLight,
     SkyLight,
     Fog,
+    FogExponential,
     SkyColor,
+    Aurora,
+    Moon,
+    BuildingLights,
+    BuildingLights2,
 }
 
 fn classify_group_name(name: &str) -> Option<DayNightGroupKind> {
@@ -1024,12 +1526,22 @@ fn classify_group_name(name: &str) -> Option<DayNightGroupKind> {
         "directionallight" => Some(DayNightGroupKind::DirectionalLight),
         "skylight" => Some(DayNightGroupKind::SkyLight),
         "fog" => Some(DayNightGroupKind::Fog),
+        "fogexponential" => Some(DayNightGroupKind::FogExponential),
         "skycolor" => Some(DayNightGroupKind::SkyColor),
+        "aurora" => Some(DayNightGroupKind::Aurora),
+        "moon" => Some(DayNightGroupKind::Moon),
+        "buildinglights" => Some(DayNightGroupKind::BuildingLights),
+        "buildinglights2" => Some(DayNightGroupKind::BuildingLights2),
         _ => None,
     }
 }
 
-fn decode_interp_group(pkg: &Package, grp_idx: i32, cycle: &mut DayNightCycle) {
+fn decode_interp_group(
+    pkg: &Package,
+    grp_idx: i32,
+    cycle: &mut DayNightCycle,
+    extended: &mut DayNightExtendedCurves,
+) {
     let Ok(tagged) = props::read_tagged(
         pkg,
         grp_idx,
@@ -1078,7 +1590,7 @@ fn decode_interp_group(pkg: &Package, grp_idx: i32, cycle: &mut DayNightCycle) {
     }
 
     for trk_idx in track_indices {
-        decode_interp_track(pkg, trk_idx, group_kind, cycle);
+        decode_interp_track(pkg, trk_idx, group_kind, cycle, extended);
     }
 }
 
@@ -1087,6 +1599,7 @@ fn decode_interp_track(
     trk_idx: i32,
     group_kind: DayNightGroupKind,
     cycle: &mut DayNightCycle,
+    extended: &mut DayNightExtendedCurves,
 ) {
     let Ok(obj) = pkg.object(trk_idx) else {
         return;
@@ -1100,7 +1613,11 @@ fn decode_interp_track(
     let cls_leaf = class_leaf(&cls_path);
     if !matches!(
         cls_leaf,
-        "InterpTrackColorProp" | "InterpTrackFloatProp" | "InterpTrackFloatMaterialParam"
+        "InterpTrackColorProp"
+            | "InterpTrackFloatProp"
+            | "InterpTrackFloatMaterialParam"
+            | "InterpTrackVectorMaterialParam"
+            | "InterpTrackEvent"
     ) {
         return;
     }
@@ -1135,6 +1652,16 @@ fn decode_interp_track(
                 (DayNightGroupKind::DirectionalLight, "lightcolor") if cycle.sun_color.is_none() => {
                     cycle.sun_color = Some(curve);
                 }
+                (DayNightGroupKind::DirectionalLight, "timeofdaydiffusecolor")
+                    if extended.sun_tod_diffuse_color.is_none() =>
+                {
+                    extended.sun_tod_diffuse_color = Some(curve);
+                }
+                (DayNightGroupKind::DirectionalLight, "timeofdayspecularcolor")
+                    if extended.sun_tod_specular_color.is_none() =>
+                {
+                    extended.sun_tod_specular_color = Some(curve);
+                }
                 (DayNightGroupKind::SkyLight, "lightcolor") if cycle.sky_upper_color.is_none() => {
                     cycle.sky_upper_color = Some(curve);
                 }
@@ -1143,6 +1670,16 @@ fn decode_interp_track(
                 }
                 (DayNightGroupKind::Fog, "lightcolor") if cycle.fog_color.is_none() => {
                     cycle.fog_color = Some(curve);
+                }
+                (DayNightGroupKind::FogExponential, "lightinscatteringcolor")
+                    if extended.exp_fog_inscattering_color.is_none() =>
+                {
+                    extended.exp_fog_inscattering_color = Some(curve);
+                }
+                (DayNightGroupKind::FogExponential, "oppositelightcolor")
+                    if extended.exp_fog_opposite_color.is_none() =>
+                {
+                    extended.exp_fog_opposite_color = Some(curve);
                 }
                 _ => {}
             }
@@ -1160,6 +1697,16 @@ fn decode_interp_track(
                     if cycle.sun_brightness.is_none() =>
                 {
                     cycle.sun_brightness = Some(curve);
+                }
+                (DayNightGroupKind::DirectionalLight, "timeofdaydiffusebrightness")
+                    if extended.sun_tod_diffuse_brightness.is_none() =>
+                {
+                    extended.sun_tod_diffuse_brightness = Some(curve);
+                }
+                (DayNightGroupKind::DirectionalLight, "timeofdayspecularbrightness")
+                    if extended.sun_tod_specular_brightness.is_none() =>
+                {
+                    extended.sun_tod_specular_brightness = Some(curve);
                 }
                 (DayNightGroupKind::SkyLight, "brightness")
                     if cycle.sky_upper_brightness.is_none() =>
@@ -1183,24 +1730,194 @@ fn decode_interp_track(
                 (DayNightGroupKind::Fog, "height") if cycle.fog_height.is_none() => {
                     cycle.fog_height = Some(curve);
                 }
+                (DayNightGroupKind::FogExponential, "fogdensity")
+                    if extended.exp_fog_density.is_none() =>
+                {
+                    extended.exp_fog_density = Some(curve);
+                }
+                (DayNightGroupKind::FogExponential, "startdistance")
+                    if extended.exp_fog_start_distance.is_none() =>
+                {
+                    extended.exp_fog_start_distance = Some(curve);
+                }
+                (DayNightGroupKind::FogExponential, "fogmaxopacity")
+                    if extended.exp_fog_max_opacity.is_none() =>
+                {
+                    extended.exp_fog_max_opacity = Some(curve);
+                }
+                (DayNightGroupKind::FogExponential, "fogheightfalloff")
+                    if extended.exp_fog_height_falloff.is_none() =>
+                {
+                    extended.exp_fog_height_falloff = Some(curve);
+                }
+                (DayNightGroupKind::FogExponential, "lightinscatteringbrightness")
+                    if extended.exp_fog_inscattering_brightness.is_none() =>
+                {
+                    extended.exp_fog_inscattering_brightness = Some(curve);
+                }
+                (DayNightGroupKind::FogExponential, "oppositelightbrightness")
+                    if extended.exp_fog_opposite_brightness.is_none() =>
+                {
+                    extended.exp_fog_opposite_brightness = Some(curve);
+                }
                 _ => {}
             }
         }
         "InterpTrackFloatMaterialParam" => {
-            if group_kind != DayNightGroupKind::SkyColor {
-                return;
-            }
             let Some(param_name) = find_name_or_str(&tagged.entries, "ParamName") else {
                 return;
             };
-            if prop_leaf(param_name).eq_ignore_ascii_case("time_of_day")
-                && cycle.sky_time_of_day.is_none()
-                && let Some(curve) = decode_float_curve(&tagged.entries, "FloatTrack")
-            {
-                cycle.sky_time_of_day = Some(curve);
+            let leaf = prop_leaf(param_name).to_ascii_lowercase();
+            let Some(curve) = decode_float_curve(&tagged.entries, "FloatTrack") else {
+                return;
+            };
+            match (group_kind, leaf.as_str()) {
+                (DayNightGroupKind::SkyColor, "time_of_day") if cycle.sky_time_of_day.is_none() => {
+                    cycle.sky_time_of_day = Some(curve);
+                }
+                (DayNightGroupKind::SkyColor, "sky_brightness")
+                    if extended.sky_brightness.is_none() =>
+                {
+                    extended.sky_brightness = Some(curve);
+                }
+                (DayNightGroupKind::SkyColor, "p_couldbrightness" | "p_cloudbrightness")
+                    if extended.cloud_brightness.is_none() =>
+                {
+                    extended.cloud_brightness = Some(curve);
+                }
+                (DayNightGroupKind::SkyColor, "cloud_cap_opacity")
+                    if extended.cloud_cap_opacity.is_none() =>
+                {
+                    extended.cloud_cap_opacity = Some(curve);
+                }
+                (DayNightGroupKind::SkyColor, "sun_spot_brightness")
+                    if extended.sun_spot_brightness.is_none() =>
+                {
+                    extended.sun_spot_brightness = Some(curve);
+                }
+                (DayNightGroupKind::Aurora, "p_enableaurara" | "p_enableaurora")
+                    if extended.enable_aurora.is_none() =>
+                {
+                    extended.enable_aurora = Some(curve);
+                }
+                (DayNightGroupKind::Moon, "p_moontime") if extended.moon_time.is_none() => {
+                    extended.moon_time = Some(curve);
+                }
+                (DayNightGroupKind::Moon, "p_darkcolor") if extended.moon_dark_color.is_none() => {
+                    extended.moon_dark_color = Some(curve);
+                }
+                (DayNightGroupKind::Moon, "time_of_day") if extended.moon_time_of_day.is_none() => {
+                    extended.moon_time_of_day = Some(curve);
+                }
+                (DayNightGroupKind::Moon, "p_moontimebaseshadow")
+                    if extended.moon_base_shadow.is_none() =>
+                {
+                    extended.moon_base_shadow = Some(curve);
+                }
+                _ => {}
+            }
+        }
+        "InterpTrackVectorMaterialParam" => {
+            let Some(param_name) = find_name_or_str(&tagged.entries, "ParamName") else {
+                return;
+            };
+            let leaf = prop_leaf(param_name).to_ascii_lowercase();
+            let Some(curve) = decode_color_curve(&tagged.entries, "VectorTrack") else {
+                return;
+            };
+            match (group_kind, leaf.as_str()) {
+                (
+                    DayNightGroupKind::Moon,
+                    "horizion_track_color_multiplier" | "horizon_track_color_multiplier",
+                ) if extended.moon_horizon_color_multiplier.is_none() => {
+                    extended.moon_horizon_color_multiplier = Some(curve);
+                }
+                (DayNightGroupKind::BuildingLights, "buildinglights") => {
+                    record_building_lights_curve(
+                        curve,
+                        &mut extended.building_lights,
+                        &mut extended.building_lights_on_color,
+                        &mut extended.building_lights_off_color,
+                    );
+                }
+                (DayNightGroupKind::BuildingLights2, "buildinglights" | "buildinglights2") => {
+                    record_building_lights_curve(
+                        curve,
+                        &mut extended.building_lights2,
+                        &mut extended.building_lights2_on_color,
+                        &mut extended.building_lights2_off_color,
+                    );
+                }
+                _ => {}
+            }
+        }
+        "InterpTrackEvent" => {
+            if group_kind != DayNightGroupKind::DirectionalLight {
+                return;
+            }
+            let Some(events) = tagged.entries.iter().find_map(|e| match (e.name.as_str(), &e.value) {
+                ("EventTrack", PropValue::Array(items)) => Some(items.as_slice()),
+                _ => None,
+            }) else {
+                return;
+            };
+            for item in events {
+                let PropValue::Struct { fields, .. } = item else {
+                    continue;
+                };
+                let ev_time = fields.iter().find_map(|f| match (f.name.as_str(), &f.value) {
+                    ("Time", PropValue::Float(v)) if v.is_finite() => Some(*v),
+                    _ => None,
+                });
+                let ev_name = find_name_or_str(fields, "EventName");
+                if let (Some(t), Some(name)) = (ev_time, ev_name) {
+                    match name.trim().to_ascii_lowercase().as_str() {
+                        "lightson" if extended.lights_on_time.is_none() => {
+                            extended.lights_on_time = Some(t);
+                        }
+                        "lightsoff" if extended.lights_off_time.is_none() => {
+                            extended.lights_off_time = Some(t);
+                        }
+                        _ => {}
+                    }
+                }
             }
         }
         _ => {}
+    }
+}
+
+/// Records either an animated multi-keyframe `BuildingLights` curve or a 1-keyframe companion
+/// ON/OFF state (as cooked in `Sanctuary_Light`'s `InterpData_0/3/4/5`).
+fn record_building_lights_curve(
+    curve: ColorCurve,
+    curve_slot: &mut Option<ColorCurve>,
+    on_slot: &mut Option<[f32; 3]>,
+    off_slot: &mut Option<[f32; 3]>,
+) {
+    if curve.points.len() >= 2 {
+        if curve_slot.is_none() {
+            *curve_slot = Some(curve);
+        }
+        return;
+    }
+    if let Some(first) = curve.points.first() {
+        let rgb = [
+            first.rgb[0].max(0.0),
+            first.rgb[1].max(0.0),
+            first.rgb[2].max(0.0),
+        ];
+        let peak = rgb[0].max(rgb[1]).max(rgb[2]);
+        if peak > 1e-4 {
+            if on_slot.is_none() {
+                *on_slot = Some(rgb);
+            }
+        } else if off_slot.is_none() {
+            *off_slot = Some(rgb);
+        }
+        if curve_slot.is_none() {
+            *curve_slot = Some(curve);
+        }
     }
 }
 
@@ -2055,5 +2772,468 @@ mod tests {
         assert_eq!(pp.priority, 1.0);
         assert_eq!(pp.desaturation, 0.0);
         assert!((pp.mid_tones[2] - 0.8).abs() < 1e-4, "{:?}", pp.mid_tones);
+    }
+
+    #[test]
+    fn decodes_extended_sanctuary_style_tracks_building_lights_and_daytime_anchor() {
+        // Synthetic 200 s lighting sublevel exercising every extended InterpData_2 track
+        // (TimeOfDayDiffuseColor/Brightness, sky_brightness, p_CouldBrightness, cloud_cap_opacity,
+        // Sun_spot_brightness, p_EnableAurara, FogExponential, Moon p_moonTime, LightsOn/LightsOff
+        // events) plus companion BuildingLights / BuildingLights2 InterpData exports (invented
+        // values only, AGENTS.md rule 9).
+        let mut b = PackageBuilder::new_empty();
+        b.names(["None"]);
+        let pkg_engine = b.add_import("Core", "Package", 0, "Engine");
+        let cls_world = b.add_import("Core", "Class", pkg_engine, "World");
+        let cls_level = b.add_import("Core", "Class", pkg_engine, "Level");
+        let cls_data = b.add_import("Core", "Class", pkg_engine, "InterpData");
+        let cls_group = b.add_import("Core", "Class", pkg_engine, "InterpGroup");
+        let cls_color = b.add_import("Core", "Class", pkg_engine, "InterpTrackColorProp");
+        let cls_float = b.add_import("Core", "Class", pkg_engine, "InterpTrackFloatProp");
+        let cls_fmat = b.add_import("Core", "Class", pkg_engine, "InterpTrackFloatMaterialParam");
+        let cls_vmat = b.add_import("Core", "Class", pkg_engine, "InterpTrackVectorMaterialParam");
+        let cls_event = b.add_import("Core", "Class", pkg_engine, "InterpTrackEvent");
+
+        let world = b.add_export(cls_world, "TheWorld", vec![0u8; 8]);
+        let pers = b.add_export(cls_level, "PersistentLevel", vec![0u8; 8]);
+        b.set_outer(pers, world);
+
+        let build_vec_mat_payload =
+            |b: &mut PackageBuilder, param_name: &str, keys: &[(f32, [f32; 3])]| -> Vec<u8> {
+                let mut pts_raw = Vec::new();
+                for &(t, rgb) in keys {
+                    pts_raw.extend(build_vector_point(b, t, rgb));
+                }
+                let mut curve_body = Vec::new();
+                curve_body.extend(b.array_tag("Points", keys.len() as i32, &pts_raw));
+                curve_body.extend(b.none());
+                let mut payload = vec![0u8; PropertyPrefix::Ordinary.bytes()];
+                payload.extend(b.name_tag("ParamName", param_name));
+                payload.extend(b.struct_tag("VectorTrack", "InterpCurveVector", &curve_body));
+                payload.extend(b.none());
+                payload
+            };
+
+        let make_group = |b: &mut PackageBuilder, gname: &str, exp_name: &str, tracks: &[i32]| -> i32 {
+            let mut p = vec![0u8; PropertyPrefix::Ordinary.bytes()];
+            p.extend(b.name_tag("GroupName", gname));
+            p.extend(b.array_tag("InterpTracks", tracks.len() as i32, &build_obj_array_bytes(tracks)));
+            p.extend(b.none());
+            b.add_export(cls_group, exp_name, p)
+        };
+
+        let add_color = |b: &mut PackageBuilder, name: &str, prop: &str, keys: &[(f32, [f32; 3])]| -> i32 {
+            let p = build_color_track_payload(b, prop, keys);
+            b.add_export(cls_color, name, p)
+        };
+        let add_float = |b: &mut PackageBuilder, cls: i32, name: &str, key_tag: &str, prop: &str, keys: &[(f32, f32)]| -> i32 {
+            let p = build_float_track_payload(b, key_tag, prop, keys);
+            b.add_export(cls, name, p)
+        };
+        let add_vec_mat = |b: &mut PackageBuilder, name: &str, param: &str, keys: &[(f32, [f32; 3])]| -> i32 {
+            let p = build_vec_mat_payload(b, param, keys);
+            b.add_export(cls_vmat, name, p)
+        };
+
+        // 1. DirectionalLight group: LightColor, Brightness, TimeOfDayDiffuseColor,
+        //    TimeOfDayDiffuseBrightness, plus LightsOn (10 s) / LightsOff (110 s) event track.
+        let t_sun_c = add_color(
+            &mut b,
+            "SunColor",
+            "DominantDirectionalLightComponent0.LightColor",
+            &[(0.0, [1.0, 0.95, 0.85]), (60.0, [0.1, 0.2, 0.6]), (200.0, [1.0, 0.95, 0.85])],
+        );
+        let t_sun_b = add_float(
+            &mut b,
+            cls_float,
+            "SunBright",
+            "PropertyName",
+            "Brightness",
+            &[(0.0, 6.0), (60.0, 1.0), (200.0, 6.0)],
+        );
+        let t_tod_diff_c = add_color(
+            &mut b,
+            "SunTodDiffColor",
+            "DominantDirectionalLightComponent0.TimeOfDayDiffuseColor",
+            &[(0.0, [0.25, 0.45, 0.9]), (100.0, [0.85, 0.55, 0.25]), (200.0, [0.25, 0.45, 0.9])],
+        );
+        let t_tod_diff_b = add_float(
+            &mut b,
+            cls_float,
+            "SunTodDiffBright",
+            "PropertyName",
+            "DominantDirectionalLightComponent0.TimeOfDayDiffuseBrightness",
+            &[(0.0, 0.08), (100.0, 0.24), (200.0, 0.08)],
+        );
+        let mut ev_raw = Vec::new();
+        for &(t, ev_name) in &[(10.0f32, "LightsOn"), (110.0f32, "LightsOff")] {
+            ev_raw.extend(b.float_tag("Time", t));
+            ev_raw.extend(b.name_tag("EventName", ev_name));
+            ev_raw.extend(b.none());
+        }
+        let mut ev_pay = vec![0u8; PropertyPrefix::Ordinary.bytes()];
+        ev_pay.extend(b.array_tag("EventTrack", 2, &ev_raw));
+        ev_pay.extend(b.none());
+        let t_lights_ev = b.add_export(cls_event, "LightsEvents", ev_pay);
+        let g_sun = make_group(
+            &mut b,
+            "DirectionalLight",
+            "Grp_Dir",
+            &[t_sun_c, t_sun_b, t_tod_diff_c, t_tod_diff_b, t_lights_ev],
+        );
+
+        // 2. SkyColor group: Time_of_Day, sky_brightness, p_CouldBrightness, cloud_cap_opacity, Sun_spot_brightness.
+        let t_tod = add_float(&mut b, cls_fmat, "SkyTod", "ParamName", "Time_of_Day", &[(0.0, 75.0), (200.0, 175.0)]);
+        let t_sky_b = add_float(&mut b, cls_fmat, "SkyBright", "ParamName", "sky_brightness", &[(0.0, 9.0), (100.0, 2.0), (200.0, 9.0)]);
+        let t_cloud_b = add_float(&mut b, cls_fmat, "CloudBright", "ParamName", "p_CouldBrightness", &[(0.0, 0.2), (100.0, 0.8), (200.0, 0.2)]);
+        let t_cloud_op = add_float(&mut b, cls_fmat, "CloudCapOpacity", "ParamName", "cloud_cap_opacity", &[(0.0, 1.0), (100.0, 0.3), (200.0, 1.0)]);
+        let t_sun_spot = add_float(&mut b, cls_fmat, "SunSpotBright", "ParamName", "Sun_spot_brightness", &[(0.0, 45.0), (100.0, 5.0), (200.0, 45.0)]);
+        let g_sky = make_group(
+            &mut b,
+            "SkyColor",
+            "Grp_SkyColor",
+            &[t_tod, t_sky_b, t_cloud_b, t_cloud_op, t_sun_spot],
+        );
+
+        // 3. Aurora group: p_EnableAurara.
+        let t_aurora = add_float(&mut b, cls_fmat, "AuroraEnable", "ParamName", "p_EnableAurara", &[(0.0, 0.0), (60.0, 1.0), (200.0, 0.0)]);
+        let g_aurora = make_group(&mut b, "Aurora", "Grp_Aurora", &[t_aurora]);
+
+        // 4. FogExponential group.
+        let t_ef_in = add_color(
+            &mut b,
+            "ExpFogInscatter",
+            "HeightFogComponent0.LightInscatteringColor",
+            &[(0.0, [0.15, 0.45, 0.95]), (100.0, [0.05, 0.15, 0.45])],
+        );
+        let t_ef_den = add_float(&mut b, cls_float, "ExpFogDensity", "PropertyName", "HeightFogComponent0.FogDensity", &[(0.0, 0.05), (100.0, 0.15)]);
+        let t_ef_op = add_float(&mut b, cls_float, "ExpFogMaxOp", "PropertyName", "HeightFogComponent0.FogMaxOpacity", &[(0.0, 0.4), (100.0, 0.8)]);
+        let t_ef_fall = add_float(&mut b, cls_float, "ExpFogFalloff", "PropertyName", "HeightFogComponent0.FogHeightFalloff", &[(0.0, 1.5), (100.0, 2.5)]);
+        let t_ef_start = add_float(&mut b, cls_float, "ExpFogStart", "PropertyName", "HeightFogComponent0.StartDistance", &[(0.0, 4000.0), (100.0, 6000.0)]);
+        let g_exp_fog = make_group(
+            &mut b,
+            "FogExponential",
+            "Grp_ExpFog",
+            &[t_ef_in, t_ef_den, t_ef_op, t_ef_fall, t_ef_start],
+        );
+
+        // 5. Moon group: p_moonTime + Horizion_track_color_multiplier.
+        let t_moon = add_float(&mut b, cls_fmat, "MoonTime", "ParamName", "p_moonTime", &[(0.0, 0.0), (200.0, 1.0)]);
+        let t_moon_hz = add_vec_mat(&mut b, "MoonHorizon", "Horizion_track_color_multiplier", &[(0.0, [10.0, 10.0, 10.0]), (200.0, [14.0, 14.0, 14.0])]);
+        let g_moon = make_group(&mut b, "Moon", "Grp_Moon", &[t_moon, t_moon_hz]);
+
+        // Main InterpData_2 (200 s cycle).
+        let groups_main = [g_sun, g_sky, g_aurora, g_exp_fog, g_moon];
+        let mut d_main_p = vec![0u8; PropertyPrefix::Ordinary.bytes()];
+        d_main_p.extend(b.float_tag("InterpLength", 200.0));
+        d_main_p.extend(b.array_tag("InterpGroups", groups_main.len() as i32, &build_obj_array_bytes(&groups_main)));
+        d_main_p.extend(b.none());
+        let d_main = b.add_export(cls_data, "InterpData_2", d_main_p);
+        b.set_outer(d_main, pers);
+
+        // 6. Companion BuildingLights (OFF + ON) and BuildingLights2 (ON) InterpData exports.
+        let make_bldg_data = |b: &mut PackageBuilder, dname: &str, gname: &str, rgb: [f32; 3]| {
+            let trk_p = build_vec_mat_payload(b, "BuildingLights", &[(0.0, rgb)]);
+            let trk = b.add_export(cls_vmat, &format!("Trk_{dname}"), trk_p);
+            let grp = make_group(b, gname, &format!("Grp_{dname}"), &[trk]);
+            let mut dp = vec![0u8; PropertyPrefix::Ordinary.bytes()];
+            dp.extend(b.array_tag("InterpGroups", 1, &build_obj_array_bytes(&[grp])));
+            dp.extend(b.none());
+            let d = b.add_export(cls_data, dname, dp);
+            b.set_outer(d, pers);
+        };
+        make_bldg_data(&mut b, "InterpData_0", "BuildingLights", [0.0, 0.0, 0.0]);
+        make_bldg_data(&mut b, "InterpData_3", "BuildingLights", [0.55, 0.42, 0.24]);
+        make_bldg_data(&mut b, "InterpData_5", "BuildingLights2", [0.48, 0.36, 0.20]);
+
+        let pkg_bytes = container(&b.build(), 0x20000);
+        let dir = std::env::temp_dir().join(format!("ow_s22_daynight_ext_{}", std::process::id()));
+        let files: Vec<(&str, &[u8])> = vec![("SynthTown_Light.upk", &pkg_bytes)];
+        let mut defs = DefStore::from_synthetic(
+            &dir,
+            &files,
+            IdentityPolicy::FirstInScanOrder,
+            ParityMode::Off,
+        )
+        .expect("synthetic DefStore");
+        let pkg_id = defs
+            .code_mut()
+            .1
+            .load(&PackageName::parse("SynthTown_Light").unwrap())
+            .unwrap();
+        let mut space = ObjectSpace::new();
+        let mut scene = Scene::empty("SynthTown_P", SceneAssets::new(&dir));
+        scene.levels.push(SceneLevel {
+            name: "SynthTown_Light".into(),
+            package: pkg_id,
+        });
+
+        let (cycle, ext) = DayNightCycle::extract_with_extended(&mut defs, &mut space, &scene)
+            .expect("should decode cycle + extended Sanctuary-style tracks");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(cycle.duration, 200.0);
+        assert_eq!(cycle.daytime_anchor_time(), 0.0);
+        assert_eq!(cycle.initial_time_for_map("Sanctuary_P"), 0.0);
+        assert!(!should_apply_initial_on_load("Sanctuary_P"));
+        assert!(should_apply_initial_on_load("Glacial_P"));
+        assert!((cycle.initial_time_for_map("Glacial_P") - 72.0).abs() < 1e-4);
+
+        // Daytime sample at t = 0.0: bright sun, BuildingLights OFF, aurora OFF, moon_time 0.0.
+        let day = cycle.sample_extended_at(&ext, cycle.daytime_anchor_time());
+        assert_eq!(day.base.sun_brightness, Some(6.0));
+        assert_eq!(day.sun_tod_diffuse_color, Some([0.25, 0.45, 0.9]));
+        assert_eq!(day.sun_tod_diffuse_brightness, Some(0.08));
+        assert_eq!(day.sky_brightness, Some(9.0));
+        assert_eq!(day.cloud_brightness, Some(0.2));
+        assert_eq!(day.cloud_cap_opacity, Some(1.0));
+        assert_eq!(day.sun_spot_brightness, Some(45.0));
+        assert_eq!(day.enable_aurora, Some(0.0));
+        assert_eq!(day.moon_time, Some(0.0));
+        assert_eq!(day.moon_horizon_color_multiplier, Some([10.0, 10.0, 10.0]));
+        assert_eq!(day.exp_fog_density, Some(0.05));
+        assert_eq!(day.building_lights, Some([0.0, 0.0, 0.0]));
+        assert_eq!(day.building_lights2, Some([0.0, 0.0, 0.0]));
+
+        // Nighttime sample at t = 60.0 (inside LightsOn=10..LightsOff=110): BuildingLights ON, aurora ON!
+        let night = cycle.sample_extended_at(&ext, 60.0);
+        assert_eq!(night.enable_aurora, Some(1.0));
+        assert_eq!(night.building_lights, Some([0.55, 0.42, 0.24]));
+        assert_eq!(night.building_lights2, Some([0.48, 0.36, 0.20]));
+        assert!((night.moon_time.unwrap() - 0.3).abs() < 1e-5);
+
+        // Afternoon sample at t = 150.0 (past LightsOff=110): BuildingLights back OFF!
+        let afternoon = cycle.sample_extended_at(&ext, 150.0);
+        assert_eq!(afternoon.building_lights, Some([0.0, 0.0, 0.0]));
+        assert_eq!(afternoon.building_lights2, Some([0.0, 0.0, 0.0]));
+
+        // apply_daynight_extended_sample updates exponential HeightFog while preserving Kismet fog.
+        let mut lights = SceneLights::default();
+        let exp_fog = HeightFog {
+            path: "ExpFog".into(),
+            level: "SynthTown_Light".into(),
+            is_exponential: true,
+            ..Default::default()
+        };
+        lights.height_fogs = vec![exp_fog];
+        let mid = cycle.sample_extended_at(&ext, 100.0);
+        apply_daynight_extended_sample(&mut lights, &mid);
+        assert_eq!(lights.height_fogs[0].density, 0.15);
+        assert_eq!(lights.height_fogs[0].max_opacity, Some(0.8));
+        assert_eq!(lights.height_fogs[0].height_falloff, Some(2.5));
+        assert_eq!(lights.height_fogs[0].start_distance, 6000.0);
+    }
+
+    #[test]
+    fn southern_shelf_map_uses_daytime_anchor_while_glacial_and_sanctuary_stay_invariant() {
+        // `is_southern_shelf_map` matches canonical & alias stems cleanly (case/whitespace/`.upk` insensitive).
+        for matching in [
+            "SouthernShelf_P",
+            "southernshelf_p",
+            "SouthernShelf_P.upk",
+            "SouthernShelf",
+            "southernshelf",
+            "southern_shelf",
+            "  Southern_Shelf.upk ",
+        ] {
+            assert!(
+                is_southern_shelf_map(matching),
+                "expected is_southern_shelf_map({matching:?}) == true"
+            );
+            assert!(
+                should_apply_initial_on_load(matching),
+                "expected should_apply_initial_on_load({matching:?}) == true"
+            );
+            assert_eq!(
+                initial_cycle_fraction_for_map(matching),
+                SOUTHERN_SHELF_INITIAL_CYCLE_FRACTION
+            );
+            assert_eq!(initial_cycle_fraction_for_map(matching), 0.0);
+        }
+
+        // Non-SouthernShelf maps do not match `is_southern_shelf_map`.
+        for non_matching in ["Glacial_P", "Sanctuary_P", "Cove_P", "Ice_P", ""] {
+            assert!(
+                !is_southern_shelf_map(non_matching),
+                "expected is_southern_shelf_map({non_matching:?}) == false"
+            );
+        }
+
+        // Synthetic 200 s day/night cycle matching SouthernShelf_Light's duration.
+        let cycle = DayNightCycle {
+            duration: 200.0,
+            sun_color: Some(ColorCurve {
+                points: vec![
+                    ColorKeyframe {
+                        time: 0.0,
+                        rgb: [0.95, 0.90, 0.80],
+                    },
+                    ColorKeyframe {
+                        time: 100.0,
+                        rgb: [0.10, 0.14, 0.25],
+                    },
+                ],
+            }),
+            sun_brightness: Some(FloatCurve {
+                points: vec![
+                    FloatKeyframe {
+                        time: 0.0,
+                        value: 3.0,
+                    },
+                    FloatKeyframe {
+                        time: 100.0,
+                        value: 0.2,
+                    },
+                ],
+            }),
+            sky_upper_color: Some(ColorCurve {
+                points: vec![
+                    ColorKeyframe {
+                        time: 0.0,
+                        rgb: [0.20, 0.35, 0.60],
+                    },
+                    ColorKeyframe {
+                        time: 100.0,
+                        rgb: [0.02, 0.04, 0.08],
+                    },
+                ],
+            }),
+            sky_upper_brightness: Some(FloatCurve {
+                points: vec![
+                    FloatKeyframe {
+                        time: 0.0,
+                        value: 0.9,
+                    },
+                    FloatKeyframe {
+                        time: 100.0,
+                        value: 0.15,
+                    },
+                ],
+            }),
+            sky_lower_color: None,
+            sky_lower_brightness: None,
+            fog_color: None,
+            fog_density: Some(FloatCurve {
+                points: vec![
+                    FloatKeyframe {
+                        time: 0.0,
+                        value: 2.5e-6,
+                    },
+                    FloatKeyframe {
+                        time: 100.0,
+                        value: 8.0e-6,
+                    },
+                ],
+            }),
+            fog_brightness: None,
+            fog_start: None,
+            fog_height: None,
+            sky_time_of_day: None,
+        };
+
+        // SouthernShelf_P anchors at crisp sunlit daytime (0.0 s), Glacial_P stays at twilight
+        // (0.36 * 200 = 72.0 s), and Sanctuary_P stays at 0.0 s with should_apply_initial_on_load == false.
+        assert_eq!(cycle.initial_time_for_map("SouthernShelf_P"), 0.0);
+        assert_eq!(cycle.initial_time_for_map("SouthernShelf_P"), cycle.daytime_anchor_time());
+        assert!((cycle.initial_time_for_map("Glacial_P") - 72.0).abs() < 1.0e-4);
+        assert_eq!(initial_cycle_fraction_for_map("Glacial_P"), GLACIAL_INITIAL_CYCLE_FRACTION);
+        assert!(should_apply_initial_on_load("Glacial_P"));
+        assert_eq!(cycle.initial_time_for_map("Sanctuary_P"), 0.0);
+        assert_eq!(initial_cycle_fraction_for_map("Sanctuary_P"), DEFAULT_DAYTIME_CYCLE_FRACTION);
+        assert!(!should_apply_initial_on_load("Sanctuary_P"));
+
+        // Applying the initial SouthernShelf_P sample sets sunlit daytime values onto SceneLights.
+        let mut lights = SceneLights::default();
+        lights.sun = Some(Sun {
+            path: "SynthSun".into(),
+            level: "SouthernShelf_Light".into(),
+            rotation: Rotator::new(-8192, 0, 0),
+            color: [0.1, 0.1, 0.1],
+            brightness: 0.1,
+            tags_at: 0,
+            light_guid: None,
+        });
+        lights.sky = Some(SkyLight {
+            path: "SynthSky".into(),
+            level: "SouthernShelf_Light".into(),
+            color: [0.05, 0.05, 0.05],
+            brightness: 0.1,
+            lower_color: [0.05, 0.05, 0.05],
+            lower_brightness: 0.1,
+        });
+        lights.height_fogs = vec![HeightFog {
+            path: "SynthFog".into(),
+            level: "SouthernShelf_Light".into(),
+            density: 1.0e-4,
+            ..Default::default()
+        }];
+        let sample = cycle.sample_at(cycle.initial_time_for_map("SouthernShelf_P"));
+        apply_daynight_sample(&mut lights, &sample);
+        assert!(lights.day_night_applied);
+        assert_eq!(lights.sun.as_ref().unwrap().brightness, 3.0);
+        assert_eq!(lights.sky.as_ref().unwrap().brightness, 0.9);
+        assert!((lights.height_fogs[0].density - 2.5e-6).abs() < 1.0e-9);
+    }
+
+    #[test]
+    #[ignore = "reads the installed game (OW_BL2_ROOT)"]
+    fn installed_sanctuary_light_decodes_full_200s_daynight_extended_tracks() {
+        use std::path::PathBuf;
+
+        let root = std::env::var_os("OW_BL2_ROOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2")
+            });
+        let install = crate::find_install(&root).expect("BL2 install");
+        let mut defs = DefStore::open(
+            install.cooked.clone(),
+            IdentityPolicy::FirstInScanOrder,
+            ParityMode::Off,
+        )
+        .expect("DefStore");
+        let mut space = ObjectSpace::new();
+        let assets = SceneAssets::new(install.cooked.clone());
+        let name = PackageName::parse("Sanctuary_P").unwrap();
+        let scene = Scene::load(&mut defs, &mut space, &assets, &name).expect("Sanctuary_P scene");
+        let lights = SceneLights::read(&mut defs, &mut space, &scene);
+
+        let cycle = lights
+            .day_night
+            .as_ref()
+            .expect("Sanctuary_P must decode DayNightCycle from Sanctuary_Light");
+        let ext = lights
+            .day_night_extended
+            .as_ref()
+            .expect("Sanctuary_P must decode DayNightExtendedCurves from Sanctuary_Light");
+        assert!((cycle.duration - 200.0).abs() < 1e-3, "duration={}", cycle.duration);
+        assert_eq!(cycle.track_count(), 12);
+        assert!(ext.sun_tod_diffuse_color.is_some());
+        assert!(ext.sun_tod_diffuse_brightness.is_some());
+        assert!(ext.sky_brightness.is_some());
+        assert!(ext.cloud_brightness.is_some());
+        assert!(ext.cloud_cap_opacity.is_some());
+        assert!(ext.sun_spot_brightness.is_some());
+        assert!(ext.enable_aurora.is_some());
+        assert!(ext.exp_fog_density.is_some());
+        assert!(ext.moon_time.is_some());
+        assert!(ext.building_lights_on_color.is_some());
+        assert!(ext.building_lights2_on_color.is_some());
+        assert!(ext.lights_on_time.is_some() && ext.lights_off_time.is_some());
+
+        // Daytime anchor (0.0 s) starts in sunlit daytime with building lights OFF.
+        let s_day = lights
+            .sample_day_night_extended(cycle.daytime_anchor_time())
+            .expect("extended daytime sample");
+        assert!(s_day.base.sun_brightness.unwrap() > 5.0);
+        assert_eq!(s_day.building_lights, Some([0.0, 0.0, 0.0]));
+
+        // Nighttime window (midpoint between LightsOn and LightsOff) turns BuildingLights ON.
+        let mid_night = 0.5 * (ext.lights_on_time.unwrap() + ext.lights_off_time.unwrap());
+        let s_night = lights
+            .sample_day_night_extended(mid_night)
+            .expect("extended night sample");
+        let bl = s_night.building_lights.expect("BuildingLights at night");
+        assert!(bl[0] > 0.1 && bl[1] > 0.1 && bl[2] > 0.1, "night building_lights={bl:?}");
     }
 }

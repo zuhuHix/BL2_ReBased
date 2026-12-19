@@ -311,7 +311,7 @@ fn scene_window(
     let materials_read = started.elapsed();
     let before = DrawPlan::build(&scene).stats;
     let mut plan = DrawPlan::build_lit_excluding(&scene, Some(&library), Some(&baked), &excluded_levels);
-    let pillar_textures = match ow_host::sanctuary_pillar::load_if_sanctuary(&scene, &mut defs, &mut space) {
+    let mut pillar_textures = match ow_host::sanctuary_pillar::load_if_sanctuary(&scene, &mut defs, &mut space) {
         Ok(Some(pillar)) => {
             pillar.append_to_draw_plan(&mut plan);
             let (verts, tris, texs) = pillar.counts();
@@ -331,6 +331,19 @@ fn scene_window(
             ow_core::DetMap::new()
         }
     };
+    if map.eq_ignore_ascii_case("Sanctuary_P") || map.eq_ignore_ascii_case("Sanctuary") {
+        let skeletal_props = ow_host::sanctuary_pillar::SanctuarySkeletalProps::load_from_scene(&scene, &defs);
+        if !skeletal_props.is_empty() {
+            ow_host::sanctuary_pillar::append_sanctuary_skeletal_props_to_draw_plan(&skeletal_props, &mut plan);
+            println!("{}", skeletal_props.summary());
+            for (k, v) in skeletal_props.textures {
+                pillar_textures.insert(k, v);
+            }
+        }
+    }
+    if !library.decals.is_empty() {
+        println!("allowlisted graffiti decals: {} projection(s) decoded", library.decals.len());
+    }
     // `ObjectSpace` is no longer needed once materials, lights, terrain/BSP, and pillar are read.
     drop(space);
     let planned = started.elapsed();
@@ -1817,7 +1830,8 @@ fn run_weapon_and_vendor_worker(
             let vendors = ow_host::vendors::VendorsState::from_map_view_with_pools_and_context(
                 &map_view,
                 &cooked,
-                ow_host::vendors::DEFAULT_VENDOR_LEVEL,
+                i32::try_from(campaign_profile.level.max(1))
+                    .unwrap_or(ow_host::vendors::DEFAULT_VENDOR_LEVEL),
                 ow_host::loot::DEFAULT_LOOT_SEED as u32,
                 loot_pool_for_vendors,
                 Some(req.shared_store),
@@ -1938,6 +1952,7 @@ struct PreparedWindowedPlayMap {
     )>,
     post_process: Option<ow_host::lighting::PostProcessSettings>,
     post_process_lut: Option<ow_assets::texture::TextureAsset>,
+    bounded_pp_lights: Option<Box<ow_host::lighting::SceneLights>>,
     baked: SceneLighting,
     terrain_meshes: Vec<ow_assets::terrain::TerrainMesh>,
     bsp_batches: Vec<ow_assets::bsp::BspSurfaceBatch>,
@@ -1955,6 +1970,8 @@ struct PreparedWindowedPlayMap {
     vendors_state: ow_host::vendors::VendorsState,
     plan: DrawPlan,
     pillar_textures: ow_core::DetMap<String, ow_assets::texture::TextureAsset>,
+    skeletal_prop_textures: ow_core::DetMap<String, ow_assets::texture::TextureAsset>,
+    vendor_textures: ow_core::DetMap<String, ow_assets::texture::TextureAsset>,
     ft_textures: ow_core::DetMap<String, ow_assets::texture::TextureAsset>,
     ui_movies: Vec<ow_ui::movie::MovieDescriptor>,
     pre_ui_swfs: Option<PreloadedUiSwfs>,
@@ -1977,6 +1994,7 @@ struct PreparedWindowedPlayMap {
     cooked_ch1_anchors: Option<ow_host::early_campaign::CookedChapter1Anchors>,
     cooked_ch2_anchors: Option<ow_host::early_campaign::CookedChapter2Anchors>,
     cooked_ch3_anchors: Option<ow_host::early_campaign::CookedChapter3Anchors>,
+    cooked_sanctuary_anchors: Option<ow_host::early_campaign::CookedSanctuaryAnchors>,
     scripted: bool,
 }
 
@@ -3453,6 +3471,27 @@ fn prepare_windowed_play_map(
     };
     // Sanctuary / map Fast Travel & New-U stations (Wave 2, AI-assisted (Antigravity / Gemini 4 Neon); UNVERIFIED):
     // native `Skel_FastTravel` pedestal + procedural cyan hologram + collision brushes + round-robin respawn exits.
+    let is_sanctuary_hub =
+        map.eq_ignore_ascii_case("Sanctuary_P") || map.eq_ignore_ascii_case("Sanctuary");
+    // Sanctuary_Px cloth banners/tarps, Moxxi slot machines, and shield pylons (lane W3-INTEGRATION-HOST; UNVERIFIED).
+    let sanctuary_skeletal_props = if fast_menu_mode || !is_sanctuary_hub {
+        ow_host::sanctuary_pillar::SanctuarySkeletalProps::empty()
+    } else {
+        let props = ow_host::sanctuary_pillar::SanctuarySkeletalProps::load_from_scene(&scene, &defs);
+        if !props.is_empty() {
+            let prop_source = u32::try_from(labels.len()).unwrap_or(u32::MAX);
+            let prop_brushes = props.collision_brushes(prop_source);
+            let brush_count = prop_brushes.len();
+            if brush_count > 0 {
+                labels.push("Sanctuary_Px.SkeletalProps".to_string());
+                let mut all_brushes = collision.world.brushes().to_vec();
+                all_brushes.extend(prop_brushes);
+                collision.world = ow_host::movement::collide::CollisionWorld::new(all_brushes);
+            }
+            println!("{}, {brush_count} solid collision brush(es)", props.summary());
+        }
+        props
+    };
     let fast_travel_stations = if fast_menu_mode {
         ow_host::fast_travel_station::FastTravelStationsState::empty()
     } else {
@@ -3488,26 +3527,16 @@ fn prepare_windowed_play_map(
         }
     };
     // Opening combat map walkable spawn fallback + data-driven world enemy encounter extraction
-    // (lane PHASE-BC-LIVE-WIRE, AI-assisted (Antigravity / Gemini 4 Neon); UNVERIFIED host stand-in).
-    let is_sanctuary_hub =
-        map.eq_ignore_ascii_case("Sanctuary_P") || map.eq_ignore_ascii_case("Sanctuary");
+    // (lane PHASE-BC-LIVE-WIRE / W3-INTEGRATION-HOST, AI-assisted (Antigravity / Gemini 4 Neon); UNVERIFIED host stand-in).
     if !is_menu_map && !is_sanctuary_hub {
         ensure_combat_map_walkable_spawn(&mut mover, &collision.world, &fast_travel_stations, &map);
     }
     let world_encounters = if !is_menu_map && !is_sanctuary_hub {
         let is_glacial_story = ow_host::ai::is_glacial_story_map(&map);
+        let is_shelf_story = ow_host::ai::is_southern_shelf_story_map(&map);
         let mut spawns =
             ow_host::ai::extract_world_enemy_spawns_from_scene(&install.cooked, &scene);
-        if is_glacial_story {
-            let before = spawns.len();
-            spawns = ow_host::ai::filter_story_owned_glacial_spawns(&map, spawns);
-            let filtered = before.saturating_sub(spawns.len());
-            if filtered > 0 {
-                println!(
-                    "world encounters: filtered {filtered} story-owned Glacial den/boss spawn(s) on {map} (owned by EarlyCampaignController)"
-                );
-            }
-        } else if spawns.is_empty() {
+        if !is_glacial_story && !is_shelf_story && spawns.is_empty() {
             spawns = ow_host::ai::fallback_opening_zone_spawns(&map);
         }
         if spawns.is_empty() {
@@ -3517,14 +3546,25 @@ fn prepare_windowed_play_map(
                 .as_ref()
                 .map(|s| s.character.level.max(1))
                 .unwrap_or(campaign_profile.level);
-            println!(
-                "world encounters: initialized {} den/spawn point(s) on {map} (level {level})",
-                spawns.len()
-            );
-            Some(
-                ow_host::ai::WorldEncounterDirector::new(spawns, 0x574F_524C_445F_4149)
-                    .with_enemy_level(level),
-            )
+            let mut director = ow_host::ai::WorldEncounterDirector::new(spawns, 0x574F_524C_445F_4149)
+                .with_enemy_level(level);
+            if is_glacial_story || is_shelf_story {
+                let filtered = director.filter_story_owned_spawns(&map);
+                if filtered > 0 {
+                    println!(
+                        "world encounters: filtered {filtered} story-owned den/boss spawn(s) on {map} (owned by EarlyCampaignController)"
+                    );
+                }
+            }
+            if director.spawns().is_empty() {
+                None
+            } else {
+                println!(
+                    "world encounters: initialized {} den/spawn point(s) on {map} (level {level})",
+                    director.spawns().len()
+                );
+                Some(director)
+            }
         }
     } else {
         None
@@ -3637,9 +3677,26 @@ fn prepare_windowed_play_map(
     let excluded_levels = sanctuary::landed_excluded_levels(&map);
     let read_started = Instant::now();
     let mut library = MaterialLibrary::read(&mut defs, &mut space, &scene);
+    if !library.decals.is_empty() {
+        println!(
+            "allowlisted graffiti decals: {} projection(s) decoded for DrawPlan",
+            library.decals.len()
+        );
+    }
     let mut lights = SceneLights::read(&mut defs, &mut space, &scene);
     let lighting = Lighting::from_scene(&lights);
-    let post_process = lights.post_process.clone();
+    let spawn_eye = mover.eye();
+    let spawn_eye_f32 = [spawn_eye[0] as f32, spawn_eye[1] as f32, spawn_eye[2] as f32];
+    let has_bounded_pp = !lights.bounded_post_process_volumes.is_empty();
+    let post_process = if has_bounded_pp {
+        println!(
+            "post-process volumes: {} bounded volume(s) wired for per-camera stacking",
+            lights.bounded_post_process_volumes.len()
+        );
+        Some(lights.post_process_for_camera(spawn_eye_f32))
+    } else {
+        lights.post_process.clone()
+    };
     let post_process_lut = match post_process.as_ref() {
         Some(pp) => {
             println!("{}", pp.summary());
@@ -3671,12 +3728,19 @@ fn prepare_windowed_play_map(
     );
     let bsp_materials = library.prepare_bsp_materials(&mut defs, &mut space, &scene, &bsp.batches);
     let dynamic_lights = std::mem::take(&mut lights.dynamic_lights);
-    let day_night_runtime = if let Some(cycle) = lights.day_night.take() {
+    let bounded_pp_lights = has_bounded_pp.then(|| Box::new(lights.clone()));
+    let extended_track_count = lights
+        .day_night_extended
+        .as_ref()
+        .map_or(0, ow_host::daynight::DayNightExtendedCurves::track_count);
+    let day_night_runtime = if let Some(cycle) = lights.day_night.clone() {
         let start_t = cycle.initial_time_for_map(&map);
-        let live_enabled = !is_menu_map && ow_host::daynight::should_apply_initial_on_load(&map);
+        let live_enabled = !is_menu_map
+            && (ow_host::daynight::should_apply_initial_on_load(&map) || extended_track_count > 0);
         println!(
-            "day/night (PERF-1): decoded {} Matinee tracks (duration {}s, start {}s, live={})",
+            "day/night (PERF-1 / S2-2): decoded {} core + {} extended Matinee tracks (duration {}s, start {}s, live={})",
             cycle.track_count(),
+            extended_track_count,
             ow_core::fmt::fmt_f(f64::from(cycle.sanitized_duration()), 1),
             ow_core::fmt::fmt_f(f64::from(start_t), 2),
             live_enabled,
@@ -3975,7 +4039,7 @@ fn prepare_windowed_play_map(
     let snow = ambient_vfx.snowfall_intensity().max(biome_snow);
     let ambient_vfx = ambient_vfx.with_snowfall_intensity(snow);
     println!("{}", ambient_vfx.summary());
-    let (loot_state, vendors_state, pre_wd2_registry, pre_text_catalog) = if fast_menu_mode {
+    let (loot_state, mut vendors_state, pre_wd2_registry, pre_text_catalog) = if fast_menu_mode {
         (
             ow_host::loot::LootWorldState::empty(),
             ow_host::vendors::VendorsState::empty(),
@@ -4061,7 +4125,8 @@ fn prepare_windowed_play_map(
                 let vendors = ow_host::vendors::VendorsState::from_map_view_with_pools_and_context(
                     &map_view,
                     &install.cooked,
-                    ow_host::vendors::DEFAULT_VENDOR_LEVEL,
+                    i32::try_from(campaign_profile.level.max(1))
+                        .unwrap_or(ow_host::vendors::DEFAULT_VENDOR_LEVEL),
                     ow_host::loot::DEFAULT_LOOT_SEED as u32,
                     weapon_pool,
                     Some(defs.packages().preview_clone()),
@@ -4098,6 +4163,36 @@ fn prepare_windowed_play_map(
     let pillar_textures = if let Some(pillar) = pillar {
         pillar.append_to_draw_plan(&mut plan);
         pillar.textures
+    } else {
+        ow_core::DetMap::new()
+    };
+    let skeletal_prop_textures = if !sanctuary_skeletal_props.is_empty() {
+        ow_host::sanctuary_pillar::append_sanctuary_skeletal_props_to_draw_plan(
+            &sanctuary_skeletal_props,
+            &mut plan,
+        );
+        sanctuary_skeletal_props.textures
+    } else {
+        ow_core::DetMap::new()
+    };
+    let vendor_textures = if !fast_menu_mode && !vendors_state.is_empty() {
+        let loaded_mesh = vendors_state.load_visuals_from_scene(&scene, &defs);
+        vendors_state.append_to_draw_plan(&mut plan);
+        let vendor_source = u32::try_from(labels.len()).unwrap_or(u32::MAX);
+        let vendor_brushes = vendors_state.collision_brushes(vendor_source);
+        let v_brush_count = vendor_brushes.len();
+        if v_brush_count > 0 {
+            labels.push("Prop_VendingMachines.Meshes.Skel_WeaponVendingMachine".to_string());
+            let mut all_brushes = collision.world.brushes().to_vec();
+            all_brushes.extend(vendor_brushes);
+            collision.world = ow_host::movement::collide::CollisionWorld::new(all_brushes);
+        }
+        println!(
+            "vending machines 3D: mesh_decoded={loaded_mesh}, cabinets={}, textures={}, collision_brushes={v_brush_count}",
+            vendors_state.visual_machine_count(),
+            vendors_state.textures().len(),
+        );
+        vendors_state.textures().clone()
     } else {
         ow_core::DetMap::new()
     };
@@ -4275,6 +4370,29 @@ fn prepare_windowed_play_map(
             .unwrap_or_else(|| ow_host::down::HostPlayDownRuntime::load_respawn_localization(&install.root));
         let loc_from_game = respawn_loc.from_game_install;
         down_runtime.set_respawn_localization(respawn_loc);
+        let respawn_station = fast_travel_stations
+            .primary_fast_travel()
+            .filter(|s| !s.exit_points.is_empty())
+            .or_else(|| {
+                fast_travel_stations
+                    .stations()
+                    .iter()
+                    .find(|s| s.can_resurrect && !s.exit_points.is_empty())
+            });
+        if let Some(station) = respawn_station {
+            let exits = station.exit_points.iter().map(|ep| {
+                let yaw_ru = (f64::from(ep.yaw_deg) * 65536.0 / 360.0).round() as i32;
+                ow_host::down::RespawnExitPoint::new(
+                    [
+                        f64::from(ep.location[0]),
+                        f64::from(ep.location[1]),
+                        f64::from(ep.location[2]),
+                    ],
+                    ow_core::units::Rotator::new(0, ow_host::frame::normalize_axis(yaw_ru), 0),
+                )
+            });
+            down_runtime.set_respawn_exit_points(exits);
+        }
         let respawn_mode_desc = match window.respawn_speed_mode {
             ow_host::down::RespawnSpeedMode::FastWarp => "FastWarp 2.4s / 0.55s (UNVERIFIED QOL)",
             ow_host::down::RespawnSpeedMode::ClassicBl2 => "Classic BL2 12.3s / 1.8s",
@@ -4503,6 +4621,34 @@ fn prepare_windowed_play_map(
     } else {
         None
     };
+    let cooked_sanctuary_anchors = if !is_menu_map
+        && matches!(map_stem_lower, "sanctuary_p" | "sanctuary" | "sanctuaryair_p")
+    {
+        let anchors = ow_host::early_campaign::discover_cooked_sanctuary_anchors_from_scene(&scene);
+        let named_npcs = [
+            anchors.marcus.is_some(),
+            anchors.hammerlock.is_some(),
+            anchors.claptrap.is_some(),
+            anchors.roland.is_some(),
+            anchors.lilith.is_some(),
+            anchors.tannis.is_some(),
+            anchors.zed.is_some(),
+            anchors.scooter.is_some(),
+            anchors.moxxi.is_some(),
+            anchors.crazy_earl.is_some(),
+        ]
+        .into_iter()
+        .filter(|&b| b)
+        .count();
+        println!(
+            "sanctuary anchors: npcs={named_npcs}/10, firing_range={}, patrol_loops={}",
+            anchors.firing_range_anchor.is_some(),
+            anchors.patrol_loops.len(),
+        );
+        Some(anchors)
+    } else {
+        None
+    };
 
     // Move warm `PackageStore` handles (`Arc<Package>` refs) across the thread boundary while
     // dropping `!Send` `DefStore` instances right here on the loader thread.
@@ -4541,6 +4687,7 @@ fn prepare_windowed_play_map(
         day_night_runtime,
         post_process,
         post_process_lut,
+        bounded_pp_lights,
         baked,
         terrain_meshes: terrains.meshes,
         bsp_batches: bsp.batches,
@@ -4558,6 +4705,8 @@ fn prepare_windowed_play_map(
         vendors_state,
         plan,
         pillar_textures,
+        skeletal_prop_textures,
+        vendor_textures,
         ft_textures,
         ui_movies,
         pre_ui_swfs,
@@ -4577,6 +4726,7 @@ fn prepare_windowed_play_map(
         cooked_ch1_anchors,
         cooked_ch2_anchors,
         cooked_ch3_anchors,
+        cooked_sanctuary_anchors,
         scripted,
     }))
 }
@@ -4625,6 +4775,7 @@ fn assemble_windowed_play_session(
         day_night_runtime,
         post_process,
         post_process_lut,
+        bounded_pp_lights,
         baked,
         terrain_meshes,
         bsp_batches,
@@ -4642,6 +4793,8 @@ fn assemble_windowed_play_session(
         vendors_state,
         plan,
         pillar_textures,
+        skeletal_prop_textures,
+        vendor_textures,
         ft_textures,
         ui_movies,
         pre_ui_swfs,
@@ -4661,6 +4814,7 @@ fn assemble_windowed_play_session(
         cooked_ch1_anchors,
         cooked_ch2_anchors,
         cooked_ch3_anchors,
+        cooked_sanctuary_anchors,
         scripted,
     } = *prepared;
 
@@ -4674,6 +4828,8 @@ fn assemble_windowed_play_session(
     let library_rc = Rc::new(library);
     let baked_rc = Rc::new(baked);
     let pillar_rc = Rc::new(pillar_textures);
+    let skeletal_prop_rc = Rc::new(skeletal_prop_textures);
+    let vendor_rc = Rc::new(vendor_textures);
     let ft_rc = Rc::new(ft_textures);
     let source = {
         let tex_defs = Rc::clone(&defs_cell);
@@ -4681,9 +4837,17 @@ fn assemble_windowed_play_session(
         let tex_lib = Rc::clone(&library_rc);
         let tex_baked = Rc::clone(&baked_rc);
         let tex_pillar = Rc::clone(&pillar_rc);
+        let tex_skeletal = Rc::clone(&skeletal_prop_rc);
+        let tex_vendor = Rc::clone(&vendor_rc);
         let tex_ft = Rc::clone(&ft_rc);
         Box::new(move |path: &str| {
             if let Some(tex) = tex_pillar.get(path) {
+                return Ok(tex.clone());
+            }
+            if let Some(tex) = tex_skeletal.get(path) {
+                return Ok(tex.clone());
+            }
+            if let Some(tex) = tex_vendor.get(path) {
                 return Ok(tex.clone());
             }
             if let Some(tex) = tex_ft.get(path) {
@@ -4694,10 +4858,16 @@ fn assemble_windowed_play_session(
     };
     // Move the final stack handles into `gpu_source` so nothing outside `PlayDrawer` retains
     // references to the map's `DefStore`, `Scene`, `MaterialLibrary`, `SceneLighting`, or baked
-    // pillar/FT textures: once `PlayDrawer::attach` finishes GPU upload and drops `textures` +
-    // `gpu_textures`, all decoded map UPK buffers are freed immediately before gameplay frame 1.
+    // pillar/skeletal/vendor/FT textures: once `PlayDrawer::attach` finishes GPU upload and drops
+    // `textures` + `gpu_textures`, all decoded map UPK buffers are freed immediately before gameplay frame 1.
     let gpu_source = Box::new(move |path: &str| {
         if let Some(tex) = pillar_rc.get(path) {
+            return Ok(ow_assets::texture::GpuTexture::Rgba(tex.clone()));
+        }
+        if let Some(tex) = skeletal_prop_rc.get(path) {
+            return Ok(ow_assets::texture::GpuTexture::Rgba(tex.clone()));
+        }
+        if let Some(tex) = vendor_rc.get(path) {
             return Ok(ow_assets::texture::GpuTexture::Rgba(tex.clone()));
         }
         if let Some(tex) = ft_rc.get(path) {
@@ -4734,6 +4904,9 @@ fn assemble_windowed_play_session(
     .with_inventory_prewarm(!fast_menu_mode);
     if let Some((base_lights, cycle, start_t)) = day_night_runtime {
         drawer = drawer.with_day_night(*base_lights, cycle, start_t);
+    }
+    if let Some(pp_lights) = bounded_pp_lights {
+        drawer = drawer.with_scene_lights_post_process(*pp_lights);
     }
     if let Some(loadout) = play_loadout.as_ref() {
         drawer = drawer.with_prewarm_loadout_slots(loadout.slots.clone());
@@ -5245,6 +5418,9 @@ fn assemble_windowed_play_session(
     }
     if let Some(anchors) = cooked_ch3_anchors {
         sim = sim.with_cooked_chapter3_anchors(anchors);
+    }
+    if let Some(anchors) = cooked_sanctuary_anchors {
+        sim = sim.with_cooked_sanctuary_anchors(anchors);
     }
     if let Some(catalog) = text_catalog {
         sim = sim.with_text_catalog(catalog);

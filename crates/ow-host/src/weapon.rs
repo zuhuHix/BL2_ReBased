@@ -68,8 +68,8 @@ use ow_balance::types::{
     AwesomeLevel, BalanceSnapshot, ExpLevel, GameStage, LevelCapUpgrades, OpLevel, PlayerCount, Playthrough,
 };
 use ow_combat::firing::{
-    AccuracyPool, Burst, Kick, KickData, Offset, Vec3 as CombatVec3, accuracy_offset,
-    momentum_velocity,
+    AccuracyPool, Burst, DOT_PERIOD, Kick, KickData, Offset, Vec3 as CombatVec3, accuracy_offset,
+    dot_advance, dot_finish, momentum_velocity,
 };
 use ow_combat::hit::shot::{BulletImpactOutcome, ImpactRecord, plan_shot, process_instant_hit_bullet};
 use ow_combat::hit::{CombatState, HitReport, ShotParts, hit_with};
@@ -1547,6 +1547,59 @@ impl Gun {
                 }
             })
             .map_err(Clone::clone)
+    }
+
+    /// Effective elemental status proc chance in `[0.0, 1.0]` combining the weapon's [`StatusEffectSpec`]
+    /// with [`WeaponSkillModifiers::elemental_chance_mult`] (`UNVERIFIED` host rule).
+    pub fn effective_elemental_status_chance(&self, level_scale: f64, radius_scale: f64) -> f64 {
+        let Ok(stats) = &self.stats else {
+            return 0.0;
+        };
+        let Some(status) = stats.firing_profile.status else {
+            return 0.0;
+        };
+        let base = status.effective_chance(level_scale, radius_scale);
+        let mult = f64::from(self.skill_modifiers.elemental_chance_mult);
+        if base.is_finite() && base > 0.0 && mult.is_finite() && mult > 0.0 {
+            (base * mult).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Computes effective single-pellet damage against `surface` with optional Slag amplification (`2.0x` on
+    /// non-Slag elements) and critical hit scaling (`base_crit_mult * skill_modifiers.crit_damage_mult`;
+    /// `UNVERIFIED` host rule).
+    pub fn compute_shot_damage_against(
+        &self,
+        surface: DefenseSurface,
+        target_is_slagged: bool,
+        is_crit: bool,
+        base_crit_mult: f64,
+    ) -> Result<f64, NotYet> {
+        let base_damage = self.effective_damage()?;
+        let element = self
+            .stats
+            .as_ref()
+            .map(|s| ElementalType::from_damage_element(s.firing_profile.element))
+            .unwrap_or(ElementalType::NonElemental);
+        let crit_mult = if is_crit {
+            let clean_base = if base_crit_mult.is_finite() && base_crit_mult > 0.0 {
+                base_crit_mult
+            } else {
+                2.0
+            };
+            Some(clean_base * f64::from(self.skill_modifiers.crit_damage_mult))
+        } else {
+            None
+        };
+        Ok(compute_elemental_damage(
+            base_damage,
+            element,
+            surface,
+            target_is_slagged,
+            crit_mult,
+        ))
     }
 
     /// Effective [`WeaponFiringProfile`] with [`WeaponSkillModifiers::projectile_speed_mult`] applied onto projectile
@@ -3380,6 +3433,458 @@ impl MeleeState {
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Normal-Mode Elemental Combat Matrix, DoT Accumulator & Deterministic Proc Helper (W2-GUNPLAY-VM; UNVERIFIED)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Default Burn (Fire) status-effect duration in seconds (`UNVERIFIED` host rule).
+pub const BURN_DOT_DURATION_S: f64 = 5.0;
+
+/// Default Electrocute (Shock) status-effect duration in seconds (`UNVERIFIED` host rule).
+pub const ELECTROCUTE_DOT_DURATION_S: f64 = 2.0;
+
+/// Default Corrode (Corrosive) status-effect duration in seconds (`UNVERIFIED` host rule).
+pub const CORRODE_DOT_DURATION_S: f64 = 8.0;
+
+/// Default Slag debuff duration in seconds (live-observed `8.0 s` in `docs/verification/WEAPON_PROJECTILES.md`
+/// section 4; cooked recipe duration `UNVERIFIED`).
+pub const SLAG_DEBUFF_DURATION_S: f64 = 8.0;
+
+/// Incoming non-Slag damage amplification on a slagged target in Normal/True Vault Hunter Mode (`UNVERIFIED` host
+/// rule; UVHM `3.0x` not modelled here).
+pub const SLAG_AMPLIFICATION_NVHM: f64 = 2.0;
+
+/// BL2 elemental DoT tick period in seconds (`0.33 s`, confirmed live on 94 ticks in
+/// `docs/verification/WEAPON_PROJECTILES.md:69`).
+pub const DOT_TICK_INTERVAL_S: f64 = DOT_PERIOD;
+
+/// Hard cap on simultaneously active status-effect entries inside [`StatusEffectAccumulator`] (host bound,
+/// `UNVERIFIED`).
+pub const MAX_ELEMENTAL_DOT_STACKS: usize = 16;
+
+/// Maximum clamped `dt` accepted by a single [`StatusEffectAccumulator::step`] call (host bound, `UNVERIFIED`).
+pub const MAX_DOT_STEP_DT_S: f64 = 30.0;
+
+/// Borderlands 2 elemental damage type for the Normal-Mode combat matrix (`UNVERIFIED` host taxonomy matching
+/// [`DamageElement`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum ElementalType {
+    #[default]
+    NonElemental,
+    Fire,
+    Shock,
+    Corrosive,
+    Slag,
+    Explosive,
+}
+
+impl ElementalType {
+    /// Lossless conversion from [`DamageElement`].
+    pub const fn from_damage_element(element: DamageElement) -> Self {
+        match element {
+            DamageElement::Normal => Self::NonElemental,
+            DamageElement::Fire => Self::Fire,
+            DamageElement::Shock => Self::Shock,
+            DamageElement::Corrosive => Self::Corrosive,
+            DamageElement::Slag => Self::Slag,
+            DamageElement::Explosive => Self::Explosive,
+        }
+    }
+
+    /// Lossless conversion into [`DamageElement`].
+    pub const fn to_damage_element(self) -> DamageElement {
+        match self {
+            Self::NonElemental => DamageElement::Normal,
+            Self::Fire => DamageElement::Fire,
+            Self::Shock => DamageElement::Shock,
+            Self::Corrosive => DamageElement::Corrosive,
+            Self::Slag => DamageElement::Slag,
+            Self::Explosive => DamageElement::Explosive,
+        }
+    }
+
+    /// Default status-effect duration in seconds (`Burn 5.0 s`, `Electrocute 2.0 s`, `Corrode 8.0 s`,
+    /// `Slag 8.0 s`; `0.0` for non-status elements; `UNVERIFIED` host rules except Slag live observation).
+    pub const fn default_dot_duration_s(self) -> f64 {
+        match self {
+            Self::Fire => BURN_DOT_DURATION_S,
+            Self::Shock => ELECTROCUTE_DOT_DURATION_S,
+            Self::Corrosive => CORRODE_DOT_DURATION_S,
+            Self::Slag => SLAG_DEBUFF_DURATION_S,
+            Self::NonElemental | Self::Explosive => 0.0,
+        }
+    }
+
+    /// True if this element can apply a lingering status effect (`Fire`, `Shock`, `Corrosive`, or `Slag`).
+    pub const fn has_status_effect(self) -> bool {
+        matches!(self, Self::Fire | Self::Shock | Self::Corrosive | Self::Slag)
+    }
+}
+
+impl From<DamageElement> for ElementalType {
+    fn from(element: DamageElement) -> Self {
+        Self::from_damage_element(element)
+    }
+}
+
+impl From<ElementalType> for DamageElement {
+    fn from(element: ElementalType) -> Self {
+        element.to_damage_element()
+    }
+}
+
+/// Target defensive surface layer evaluated by [`normal_mode_elemental_multiplier`] (`UNVERIFIED` host model).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum DefenseSurface {
+    #[default]
+    Flesh,
+    Shield,
+    Armor,
+}
+
+impl From<crate::projectiles::TargetSurface> for DefenseSurface {
+    fn from(surface: crate::projectiles::TargetSurface) -> Self {
+        match surface {
+            crate::projectiles::TargetSurface::Flesh => Self::Flesh,
+            crate::projectiles::TargetSurface::Shield => Self::Shield,
+            crate::projectiles::TargetSurface::Armor => Self::Armor,
+        }
+    }
+}
+
+impl From<DefenseSurface> for crate::projectiles::TargetSurface {
+    fn from(surface: DefenseSurface) -> Self {
+        match surface {
+            DefenseSurface::Flesh => Self::Flesh,
+            DefenseSurface::Shield => Self::Shield,
+            DefenseSurface::Armor => Self::Armor,
+        }
+    }
+}
+
+/// Borderlands 2 Normal Vault Hunter Mode elemental-vs-surface multiplier matrix (`UNVERIFIED` host table;
+/// Fire vs Flesh `1.5x` is noted from live observations in `docs/verification/WEAPON_PROJECTILES.md:102`, while
+/// Shield, Armor, Corrosive `0.8x` Flesh, Shock `2.0x` Shield, Explosive `0.8x` Shield, and NonElemental `0.8x`
+/// Armor entries are `UNVERIFIED` host values).
+pub const fn normal_mode_elemental_multiplier(element: ElementalType, surface: DefenseSurface) -> f64 {
+    match (element, surface) {
+        (ElementalType::NonElemental, DefenseSurface::Flesh) => 1.0,
+        (ElementalType::NonElemental, DefenseSurface::Shield) => 1.0,
+        (ElementalType::NonElemental, DefenseSurface::Armor) => 0.8,
+        (ElementalType::Fire, DefenseSurface::Flesh) => 1.5,
+        (ElementalType::Fire, DefenseSurface::Shield) => 0.75,
+        (ElementalType::Fire, DefenseSurface::Armor) => 0.75,
+        (ElementalType::Shock, DefenseSurface::Flesh) => 1.0,
+        (ElementalType::Shock, DefenseSurface::Shield) => 2.0,
+        (ElementalType::Shock, DefenseSurface::Armor) => 1.0,
+        (ElementalType::Corrosive, DefenseSurface::Flesh) => 0.8,
+        (ElementalType::Corrosive, DefenseSurface::Shield) => 0.75,
+        (ElementalType::Corrosive, DefenseSurface::Armor) => 1.5,
+        (ElementalType::Slag, DefenseSurface::Flesh) => 1.0,
+        (ElementalType::Slag, DefenseSurface::Shield) => 1.0,
+        (ElementalType::Slag, DefenseSurface::Armor) => 1.0,
+        (ElementalType::Explosive, DefenseSurface::Flesh) => 1.0,
+        (ElementalType::Explosive, DefenseSurface::Shield) => 0.8,
+        (ElementalType::Explosive, DefenseSurface::Armor) => 1.0,
+    }
+}
+
+/// Computes elemental hit damage for `base_damage` against `surface`, folding in Normal-Mode effectiveness,
+/// Slag `2.0x` amplification on non-Slag elements, and an optional critical hit multiplier (`UNVERIFIED` host
+/// rule). Returns `0.0` on non-finite or non-positive inputs.
+pub fn compute_elemental_damage(
+    base_damage: f64,
+    element: ElementalType,
+    surface: DefenseSurface,
+    target_is_slagged: bool,
+    crit_multiplier: Option<f64>,
+) -> f64 {
+    if !(base_damage.is_finite() && base_damage > 0.0) {
+        return 0.0;
+    }
+    let surface_mult = normal_mode_elemental_multiplier(element, surface);
+    let slag_mult = if target_is_slagged && element != ElementalType::Slag {
+        SLAG_AMPLIFICATION_NVHM
+    } else {
+        1.0
+    };
+    let crit_mult = match crit_multiplier {
+        Some(c) if c.is_finite() && c > 0.0 => c.clamp(0.0, 100.0),
+        Some(_) => return 0.0,
+        None => 1.0,
+    };
+    let out = base_damage * surface_mult * slag_mult * crit_mult;
+    if out.is_finite() && out > 0.0 { out } else { 0.0 }
+}
+
+/// Deterministic elemental status-effect proc check from a pre-drawn unit roll in `[0.0, 1.0]` (`UNVERIFIED`
+/// host rule). Non-finite or non-positive chance/scales return `false`.
+pub fn deterministic_status_proc_from_unit(
+    chance_01: f64,
+    level_scale: f64,
+    radius_scale: f64,
+    skill_chance_mult: f64,
+    unit_roll: f64,
+) -> bool {
+    if !(chance_01.is_finite()
+        && chance_01 > 0.0
+        && level_scale.is_finite()
+        && level_scale > 0.0
+        && radius_scale.is_finite()
+        && radius_scale > 0.0
+        && skill_chance_mult.is_finite()
+        && skill_chance_mult > 0.0
+        && unit_roll.is_finite())
+    {
+        return false;
+    }
+    let effective = (chance_01 * level_scale * radius_scale * skill_chance_mult).clamp(0.0, 1.0);
+    if effective <= 1e-4 {
+        return false;
+    }
+    if effective >= 1.0 {
+        return true;
+    }
+    unit_roll.clamp(0.0, 1.0) <= effective
+}
+
+/// Deterministic elemental status-effect proc roll using `GameRng` (`CrtStream::FiringSpread`; `UNVERIFIED`
+/// host rule).
+pub fn deterministic_status_proc_roll(
+    chance_01: f64,
+    level_scale: f64,
+    radius_scale: f64,
+    skill_chance_mult: f64,
+    rng: &mut GameRng,
+) -> bool {
+    if !(chance_01.is_finite()
+        && chance_01 > 0.0
+        && level_scale.is_finite()
+        && level_scale > 0.0
+        && radius_scale.is_finite()
+        && radius_scale > 0.0
+        && skill_chance_mult.is_finite()
+        && skill_chance_mult > 0.0)
+    {
+        return false;
+    }
+    let roll = f64::from(frand_f32(rng.crt(CrtStream::FiringSpread)));
+    deterministic_status_proc_from_unit(chance_01, level_scale, radius_scale, skill_chance_mult, roll)
+}
+
+/// One active elemental DoT or Slag debuff entry inside [`StatusEffectAccumulator`] (`UNVERIFIED` host rule).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ActiveDotEntry {
+    pub element: ElementalType,
+    pub dps: f64,
+    pub remaining_s: f64,
+    pub clock_s: f64,
+}
+
+/// One DoT damage tick emitted by [`StatusEffectAccumulator::step`] (`UNVERIFIED` host rule).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DotTickOutput {
+    pub element: ElementalType,
+    /// Unscaled DoT damage for this tick (`dps * tick_dt`).
+    pub raw_damage: f64,
+    /// Damage scaled by [`normal_mode_elemental_multiplier`] and active Slag amplification (`2.0x` on non-Slag).
+    pub surface_damage: f64,
+    /// True if active Slag amplified this tick by [`SLAG_AMPLIFICATION_NVHM`].
+    pub slagged_amplified: bool,
+}
+
+/// Per-target elemental status-effect & DoT tick accumulator for Maya's Cataclysm skills and Sanctuary's
+/// 4-element Firing Range (`UNVERIFIED` host rule; uses live-confirmed `0.33 s` `DOT_PERIOD` from
+/// `docs/verification/WEAPON_PROJECTILES.md:69`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct StatusEffectAccumulator {
+    entries: Vec<ActiveDotEntry>,
+}
+
+impl StatusEffectAccumulator {
+    pub fn new() -> Self {
+        Self { entries: Vec::new() }
+    }
+
+    /// Applies a status effect using its default duration (`Burn 5.0 s`, `Electrocute 2.0 s`,
+    /// `Corrode 8.0 s`, `Slag 8.0 s`) or an explicit positive `duration_override_s`.
+    ///
+    /// - `Shock` and `Slag` refresh their single active entry (retaining existing clock for `Shock`;
+    ///   `WEAPON_PROJECTILES.md:70`, `UNVERIFIED`).
+    /// - `Fire` and `Corrosive` stack in parallel up to [`MAX_ELEMENTAL_DOT_STACKS`], evicting the entry
+    ///   with the least remaining duration when full.
+    pub fn apply(
+        &mut self,
+        element: ElementalType,
+        dps: f64,
+        duration_override_s: Option<f64>,
+    ) -> bool {
+        if !element.has_status_effect() {
+            return false;
+        }
+        let duration_s = match duration_override_s {
+            Some(d) if d.is_finite() && d > 0.0 => d.min(60.0),
+            Some(_) => return false,
+            None => element.default_dot_duration_s(),
+        };
+        if !(duration_s.is_finite() && duration_s > 0.0) {
+            return false;
+        }
+        let clean_dps = if element == ElementalType::Slag {
+            0.0
+        } else if dps.is_finite() && dps >= 0.0 {
+            dps
+        } else {
+            return false;
+        };
+
+        if matches!(element, ElementalType::Shock | ElementalType::Slag) {
+            if let Some(existing) = self.entries.iter_mut().find(|e| e.element == element) {
+                existing.remaining_s = duration_s;
+                existing.dps = clean_dps;
+                return true;
+            }
+        }
+
+        if self.entries.len() >= MAX_ELEMENTAL_DOT_STACKS {
+            if let Some((min_idx, _)) = self
+                .entries
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| a.remaining_s.total_cmp(&b.remaining_s))
+            {
+                self.entries.remove(min_idx);
+            }
+        }
+
+        self.entries.push(ActiveDotEntry {
+            element,
+            dps: clean_dps,
+            remaining_s: duration_s,
+            clock_s: 0.0,
+        });
+        true
+    }
+
+    /// Convenience bridge applying a [`StatusEffectSpec`] directly.
+    pub fn apply_spec(&mut self, spec: StatusEffectSpec) -> bool {
+        let element = ElementalType::from_damage_element(spec.element);
+        let duration_override = if spec.duration_s.is_finite() && spec.duration_s > 0.0 {
+            Some(spec.duration_s)
+        } else {
+            None
+        };
+        self.apply(element, spec.dps, duration_override)
+    }
+
+    /// True if a live Slag debuff is currently active.
+    pub fn is_slagged(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|e| e.element == ElementalType::Slag && e.remaining_s > 1e-9)
+    }
+
+    /// Remaining seconds on the active Slag debuff (`0.0` if not slagged).
+    pub fn slag_remaining_s(&self) -> f64 {
+        self.entries
+            .iter()
+            .filter(|e| e.element == ElementalType::Slag && e.remaining_s > 0.0)
+            .map(|e| e.remaining_s)
+            .fold(0.0_f64, f64::max)
+    }
+
+    /// Returns [`SLAG_AMPLIFICATION_NVHM`] (`2.0`) when slagged and `incoming != Slag`, else `1.0` (`UNVERIFIED`).
+    pub fn slag_multiplier_for(&self, incoming: ElementalType) -> f64 {
+        if incoming != ElementalType::Slag && self.is_slagged() {
+            SLAG_AMPLIFICATION_NVHM
+        } else {
+            1.0
+        }
+    }
+
+    pub fn active_entries(&self) -> &[ActiveDotEntry] {
+        &self.entries
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    /// Advances all active status effects by `dt` seconds against `surface`, clamping NaN/Inf/negative `dt` safely
+    /// to a no-op and substepping coarse steps at [`DOT_TICK_INTERVAL_S`] (`0.33 s`) so Slag expiry and DoT ticks
+    /// interleave accurately (`UNVERIFIED` host rule).
+    pub fn step(&mut self, dt: f64, surface: DefenseSurface) -> Vec<DotTickOutput> {
+        let mut out = Vec::new();
+        if !(dt.is_finite() && dt > 0.0) || self.entries.is_empty() {
+            return out;
+        }
+        let mut rem = dt.min(MAX_DOT_STEP_DT_S);
+        while rem > 1e-9 && !self.entries.is_empty() {
+            let chunk = rem.min(DOT_TICK_INTERVAL_S);
+            rem -= chunk;
+
+            let slagged_for_chunk = self.is_slagged();
+            let mut idx = 0;
+            while idx < self.entries.len() {
+                let eff = &mut self.entries[idx];
+                let step_dt = chunk.min(eff.remaining_s.max(0.0));
+                eff.remaining_s -= step_dt;
+
+                if eff.dps > 0.0 && step_dt > 0.0 {
+                    let tick_raw = dot_advance(&mut eff.clock_s, step_dt, eff.dps, DOT_TICK_INTERVAL_S);
+                    if tick_raw > 0.0 {
+                        let slagged_amplified = slagged_for_chunk && eff.element != ElementalType::Slag;
+                        let surface_damage = compute_elemental_damage(
+                            tick_raw,
+                            eff.element,
+                            surface,
+                            slagged_amplified,
+                            None,
+                        );
+                        out.push(DotTickOutput {
+                            element: eff.element,
+                            raw_damage: tick_raw,
+                            surface_damage,
+                            slagged_amplified,
+                        });
+                    }
+                }
+
+                if eff.remaining_s <= 1e-9 {
+                    if eff.dps > 0.0 {
+                        let final_raw = dot_finish(&mut eff.clock_s, eff.dps);
+                        if final_raw > 0.0 {
+                            let slagged_amplified =
+                                slagged_for_chunk && eff.element != ElementalType::Slag;
+                            let surface_damage = compute_elemental_damage(
+                                final_raw,
+                                eff.element,
+                                surface,
+                                slagged_amplified,
+                                None,
+                            );
+                            out.push(DotTickOutput {
+                                element: eff.element,
+                                raw_damage: final_raw,
+                                surface_damage,
+                                slagged_amplified,
+                            });
+                        }
+                    }
+                    self.entries.remove(idx);
+                } else {
+                    idx += 1;
+                }
+            }
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -4295,5 +4800,218 @@ mod firing_profile_tests {
             "ADS/hip kick ratio must match fov_ratio * zoom_multiplier ({}), got {ratio}",
             expected_fov_ratio * 1.4
         );
+    }
+}
+
+#[cfg(test)]
+mod elemental_matrix_tests {
+    use super::*;
+
+    #[test]
+    fn normal_mode_elemental_effectiveness_matrix_covers_all_elements_and_surfaces() {
+        let cases = [
+            // Fire: 1.5x Flesh / 0.75x Shield / 0.75x Armor
+            (ElementalType::Fire, DefenseSurface::Flesh, 1.5),
+            (ElementalType::Fire, DefenseSurface::Shield, 0.75),
+            (ElementalType::Fire, DefenseSurface::Armor, 0.75),
+            // Shock: 2.0x Shield / 1.0x Flesh & Armor
+            (ElementalType::Shock, DefenseSurface::Flesh, 1.0),
+            (ElementalType::Shock, DefenseSurface::Shield, 2.0),
+            (ElementalType::Shock, DefenseSurface::Armor, 1.0),
+            // Corrosive: 1.5x Armor / 0.8x Flesh / 0.75x Shield
+            (ElementalType::Corrosive, DefenseSurface::Flesh, 0.8),
+            (ElementalType::Corrosive, DefenseSurface::Shield, 0.75),
+            (ElementalType::Corrosive, DefenseSurface::Armor, 1.5),
+            // Slag: 1.0x across all surfaces
+            (ElementalType::Slag, DefenseSurface::Flesh, 1.0),
+            (ElementalType::Slag, DefenseSurface::Shield, 1.0),
+            (ElementalType::Slag, DefenseSurface::Armor, 1.0),
+            // Explosive: 1.0x Flesh / 0.8x Shield / 1.0x Armor
+            (ElementalType::Explosive, DefenseSurface::Flesh, 1.0),
+            (ElementalType::Explosive, DefenseSurface::Shield, 0.8),
+            (ElementalType::Explosive, DefenseSurface::Armor, 1.0),
+            // NonElemental: 1.0x Flesh & Shield / 0.8x Armor
+            (ElementalType::NonElemental, DefenseSurface::Flesh, 1.0),
+            (ElementalType::NonElemental, DefenseSurface::Shield, 1.0),
+            (ElementalType::NonElemental, DefenseSurface::Armor, 0.8),
+        ];
+        for (elem, surf, expected) in cases {
+            let actual = normal_mode_elemental_multiplier(elem, surf);
+            assert!(
+                (actual - expected).abs() < 1e-9,
+                "expected {elem:?} vs {surf:?} = {expected}, got {actual}"
+            );
+            // Round-trip conversion with DamageElement is lossless.
+            assert_eq!(ElementalType::from_damage_element(elem.to_damage_element()), elem);
+        }
+    }
+
+    #[test]
+    fn compute_elemental_damage_applies_slag_amp_crit_and_guards_non_finite() {
+        // Fire on slagged Flesh with 2x crit: 100 * 1.5 * 2.0 * 2.0 = 600.
+        let dmg = compute_elemental_damage(100.0, ElementalType::Fire, DefenseSurface::Flesh, true, Some(2.0));
+        assert!((dmg - 600.0).abs() < 1e-9);
+
+        // Slag damage on a slagged target does NOT self-amplify (stays 1.0x).
+        let slag_on_slag = compute_elemental_damage(100.0, ElementalType::Slag, DefenseSurface::Flesh, true, None);
+        assert!((slag_on_slag - 100.0).abs() < 1e-9);
+
+        // Shock on slagged Shield: 100 * 2.0 * 2.0 = 400.
+        let shock_shield =
+            compute_elemental_damage(100.0, ElementalType::Shock, DefenseSurface::Shield, true, None);
+        assert!((shock_shield - 400.0).abs() < 1e-9);
+
+        // NaN / Inf / negative inputs yield 0.0 safely.
+        assert_eq!(compute_elemental_damage(f64::NAN, ElementalType::Fire, DefenseSurface::Flesh, false, None), 0.0);
+        assert_eq!(
+            compute_elemental_damage(f64::INFINITY, ElementalType::Fire, DefenseSurface::Flesh, false, None),
+            0.0
+        );
+        assert_eq!(compute_elemental_damage(-50.0, ElementalType::Fire, DefenseSurface::Flesh, false, None), 0.0);
+        assert_eq!(
+            compute_elemental_damage(100.0, ElementalType::Fire, DefenseSurface::Flesh, false, Some(f64::NAN)),
+            0.0
+        );
+    }
+
+    #[test]
+    fn status_effect_accumulator_durations_ticks_slag_and_clamping() {
+        assert_eq!(ElementalType::Fire.default_dot_duration_s(), 5.0);
+        assert_eq!(ElementalType::Shock.default_dot_duration_s(), 2.0);
+        assert_eq!(ElementalType::Corrosive.default_dot_duration_s(), 8.0);
+        assert_eq!(ElementalType::Slag.default_dot_duration_s(), 8.0);
+        assert_eq!(ElementalType::NonElemental.default_dot_duration_s(), 0.0);
+        assert_eq!(ElementalType::Explosive.default_dot_duration_s(), 0.0);
+
+        let mut acc = StatusEffectAccumulator::new();
+        // Rejects non-status elements and non-finite inputs.
+        assert!(!acc.apply(ElementalType::NonElemental, 10.0, None));
+        assert!(!acc.apply(ElementalType::Explosive, 10.0, None));
+        assert!(!acc.apply(ElementalType::Fire, f64::NAN, None));
+        assert!(!acc.apply(ElementalType::Fire, -5.0, None));
+        assert!(!acc.apply(ElementalType::Fire, 10.0, Some(f64::NAN)));
+        assert!(!acc.apply(ElementalType::Fire, 10.0, Some(-1.0)));
+
+        // Apply Burn (5.0 s @ 100 dps) + Slag (8.0 s).
+        assert!(acc.apply(ElementalType::Fire, 100.0, None));
+        assert!(acc.apply(ElementalType::Slag, 0.0, None));
+        assert!(acc.is_slagged());
+        assert!((acc.slag_remaining_s() - 8.0).abs() < 1e-9);
+        assert_eq!(acc.slag_multiplier_for(ElementalType::Fire), 2.0);
+        assert_eq!(acc.slag_multiplier_for(ElementalType::Slag), 1.0);
+
+        // NaN / Inf / negative / zero dt must be safe no-ops without altering state.
+        assert!(acc.step(f64::NAN, DefenseSurface::Flesh).is_empty());
+        assert!(acc.step(f64::INFINITY, DefenseSurface::Flesh).is_empty());
+        assert!(acc.step(-0.5, DefenseSurface::Flesh).is_empty());
+        assert!(acc.step(0.0, DefenseSurface::Flesh).is_empty());
+        assert!((acc.slag_remaining_s() - 8.0).abs() < 1e-9);
+
+        // Step 5.0 s at 60 Hz: BL2's live-confirmed `dot_advance` pays per-frame overshoot past `0.33 s` twice
+        // (`WEAPON_PROJECTILES.md:69`), so 60 Hz raw sum is slightly above `500.0` (~515.0) while every tick scales
+        // by `1.5 (Flesh) * 2.0 (Slag) = 3.0x`.
+        let mut raw_sum = 0.0;
+        let mut surf_sum = 0.0;
+        let mut tick_count = 0usize;
+        for _ in 0..300 {
+            for t in acc.step(1.0 / 60.0, DefenseSurface::Flesh) {
+                assert_eq!(t.element, ElementalType::Fire);
+                assert!(t.slagged_amplified);
+                assert!((t.surface_damage - t.raw_damage * 3.0).abs() < 1e-9);
+                raw_sum += t.raw_damage;
+                surf_sum += t.surface_damage;
+                tick_count += 1;
+            }
+        }
+        assert!(tick_count >= 15, "expected >=15 Burn ticks over 5s at 0.33s period, got {tick_count}");
+        assert!(raw_sum >= 500.0 && raw_sum <= 525.0, "expected ~515 raw Burn dmg at 60 Hz, got {raw_sum}");
+        assert!((surf_sum - raw_sum * 3.0).abs() < 1e-6);
+
+        // Zero-overshoot coarse step (5.0 s substepped at exact DOT_TICK_INTERVAL_S) yields exact 500.0 raw / 750.0 Flesh.
+        let mut exact_acc = StatusEffectAccumulator::new();
+        assert!(exact_acc.apply(ElementalType::Fire, 100.0, None));
+        let exact_ticks = exact_acc.step(5.0, DefenseSurface::Flesh);
+        let exact_raw: f64 = exact_ticks.iter().map(|t| t.raw_damage).sum();
+        let exact_surf: f64 = exact_ticks.iter().map(|t| t.surface_damage).sum();
+        assert!((exact_raw - 500.0).abs() < 1e-6, "expected exact 500.0 raw, got {exact_raw}");
+        assert!((exact_surf - 750.0).abs() < 1e-6, "expected exact 750.0 Flesh, got {exact_surf}");
+        // Slag still has ~3.0 s remaining.
+        assert!(acc.is_slagged());
+        assert!((acc.slag_remaining_s() - 3.0).abs() < 1e-6);
+
+        // Advance remaining 3.1 s -> Slag expires cleanly.
+        assert!(acc.step(3.1, DefenseSurface::Flesh).is_empty());
+        assert!(!acc.is_slagged());
+        assert!(acc.is_empty());
+    }
+
+    #[test]
+    fn status_effect_accumulator_shock_refreshes_and_corrosive_stacks_bounded() {
+        let mut acc = StatusEffectAccumulator::new();
+        assert!(acc.apply(ElementalType::Shock, 50.0, None));
+        assert!(acc.apply(ElementalType::Shock, 75.0, None));
+        assert_eq!(acc.active_entries().len(), 1, "Shock must refresh single entry");
+        assert!((acc.active_entries()[0].dps - 75.0).abs() < 1e-9);
+
+        // Corrosive stacks in parallel up to MAX_ELEMENTAL_DOT_STACKS.
+        for i in 0..(MAX_ELEMENTAL_DOT_STACKS + 4) {
+            assert!(acc.apply(ElementalType::Corrosive, 10.0 + i as f64, None));
+        }
+        assert_eq!(acc.active_entries().len(), MAX_ELEMENTAL_DOT_STACKS);
+
+        // Step 8.0 s against Armor -> every Corrosive stack finishes and clears cleanly.
+        let ticks = acc.step(8.0, DefenseSurface::Armor);
+        assert!(!ticks.is_empty());
+        assert!(ticks.iter().all(|t| t.surface_damage.is_finite() && t.surface_damage > 0.0));
+        assert!(acc.is_empty());
+    }
+
+    #[test]
+    fn deterministic_proc_roll_is_repeatable_and_sanitized() {
+        assert!(!deterministic_status_proc_from_unit(0.0, 1.0, 1.0, 1.0, 0.0));
+        assert!(!deterministic_status_proc_from_unit(f64::NAN, 1.0, 1.0, 1.0, 0.0));
+        assert!(!deterministic_status_proc_from_unit(0.5, f64::INFINITY, 1.0, 1.0, 0.0));
+        assert!(!deterministic_status_proc_from_unit(0.5, 1.0, -1.0, 1.0, 0.0));
+        assert!(deterministic_status_proc_from_unit(1.0, 1.0, 1.0, 1.0, 0.99));
+        assert!(deterministic_status_proc_from_unit(0.25, 1.0, 1.0, 2.0, 0.49));
+        assert!(!deterministic_status_proc_from_unit(0.25, 1.0, 1.0, 2.0, 0.51));
+
+        let mut rng_a = GameRng::from_world_seed(0x5EED_CAFE, ParityMode::Off);
+        let mut rng_b = GameRng::from_world_seed(0x5EED_CAFE, ParityMode::Off);
+        let seq_a: Vec<bool> = (0..64)
+            .map(|_| deterministic_status_proc_roll(0.25, 1.0, 1.0, 1.5, &mut rng_a))
+            .collect();
+        let seq_b: Vec<bool> = (0..64)
+            .map(|_| deterministic_status_proc_roll(0.25, 1.0, 1.0, 1.5, &mut rng_b))
+            .collect();
+        assert_eq!(seq_a, seq_b);
+        assert!(seq_a.iter().any(|&p| p) && seq_a.iter().any(|&p| !p));
+    }
+
+    #[test]
+    fn gun_shot_damage_and_status_chance_helpers_apply_skill_modifiers() {
+        let mut ws = WeaponStats::new(100.0, 0.2, Some(1.0), Some(4000.0));
+        ws.firing_profile.element = DamageElement::Corrosive;
+        ws.firing_profile.status = Some(StatusEffectSpec {
+            element: DamageElement::Corrosive,
+            dps: 40.0,
+            duration_s: CORRODE_DOT_DURATION_S,
+            base_chance: 0.20,
+        });
+        let mut gun = Gun::new(Ok(ws));
+        gun.set_skill_modifiers(WeaponSkillModifiers {
+            gun_damage_mult: 1.5,
+            crit_damage_mult: 1.25,
+            elemental_chance_mult: 1.5,
+            ..WeaponSkillModifiers::default()
+        });
+        // Base 100 * 1.5 gun_dmg * 1.5 Armor * 2.0 Slag * (2.0 * 1.25 crit) = 1125.0.
+        let dmg = gun
+            .compute_shot_damage_against(DefenseSurface::Armor, true, true, 2.0)
+            .expect("stats present");
+        assert!((dmg - 1125.0).abs() < 1e-6, "expected 1125.0, got {dmg}");
+
+        let chance = gun.effective_elemental_status_chance(1.0, 1.0);
+        assert!((chance - 0.30).abs() < 1e-6, "expected 0.30 status chance, got {chance}");
     }
 }
