@@ -55,8 +55,10 @@ pub const DEFAULT_PICKUP_ARC_SECONDS: f32 = 0.38;
 /// Default pop-out parabolic bounce arc vertical apex height above midpoint in uu (**UNVERIFIED**).
 pub const DEFAULT_PICKUP_ARC_APEX_UU: f32 = 42.0;
 
-/// Minimum age in seconds before a ground pickup is eligible for walk-over auto-pickup (**UNVERIFIED**).
-pub const AUTO_PICKUP_SETTLE_SEC: f32 = 0.35;
+/// Minimum age in seconds before a floor-ejected ground pickup is eligible for walk-over
+/// auto-pickup (strictly above [`DEFAULT_PICKUP_ARC_SECONDS`] `0.38 s` so ejected consumables
+/// land and remain visible before walk-over collection; **UNVERIFIED**).
+pub const AUTO_PICKUP_SETTLE_SEC: f32 = 0.55;
 
 /// Default horizontal walk-over auto-pickup collection radius in uu (**UNVERIFIED**).
 pub const AUTO_PICKUP_RADIUS_UU: f32 = 100.0;
@@ -394,8 +396,8 @@ impl StaticPickupFlavor {
             StaticPickupFlavor::HealthVial => GearVisualSpec::health_vial(),
             StaticPickupFlavor::EridiumBar => GearVisualSpec::eridium_bar(),
             StaticPickupFlavor::EridiumContainer => GearVisualSpec::eridium_container(),
-            // Clean-room stand-in using the verified Startup.upk ingot StaticMesh tinted gold (UNVERIFIED).
-            StaticPickupFlavor::CashStack => GearVisualSpec::eridium_bar(),
+            // Cooked Startup.upk cash stack StaticMesh (`Prop_Pickups.Meshes.CashPickup`; UNVERIFIED).
+            StaticPickupFlavor::CashStack => GearVisualSpec::cash_pickup(),
         }
     }
 
@@ -557,16 +559,18 @@ pub struct LootPickup {
 }
 
 impl LootPickup {
-    /// Returns `true` for consumable/currency ground pickups that BL2 auto-collects on walk-over
-    /// (`Cash`, `Eridium`, `Ammo`, `Grenade`, and `Health`), and `false` for equippable gear
-    /// (`Weapon`, `Shield`, `ClassMod`, `Relic`, `GrenadeMod`).
+    /// Returns `true` for floor-ejected consumable/currency ground pickups that BL2 auto-collects
+    /// on walk-over (`Cash`, `Eridium`, `Ammo`, `Grenade`, and `Health`), and `false` for
+    /// container-perched shelf items (`self.perched == true`, collected manually with `[E]`) as
+    /// well as equippable gear (`Weapon`, `Shield`, `ClassMod`, `Relic`, `GrenadeMod`).
     pub const fn is_auto_pickup(&self) -> bool {
-        matches!(
-            self.kind,
-            LootPickupKind::Cash { .. }
-                | LootPickupKind::Ammo { .. }
-                | LootPickupKind::Health { .. }
-        )
+        !self.perched
+            && matches!(
+                self.kind,
+                LootPickupKind::Cash { .. }
+                    | LootPickupKind::Ammo { .. }
+                    | LootPickupKind::Health { .. }
+            )
     }
 
     /// Returns `true` when this ground pickup is an Eridium bar or Eridium container (**UNVERIFIED**).
@@ -1175,17 +1179,20 @@ impl LootWorldState {
         id
     }
 
-    /// Spawns a stationary, immediately-settled 3D weapon pickup perched at exact world
-    /// coordinates and orientation (`position` in uu, `yaw_deg`, `pitch_deg`) with zero gravity
-    /// bounce and no ground-drop scattering (e.g. Chapter 1 starter pistol resting on
-    /// `AutoJunkPile` inside `Ep1_WeaponLocker` at the cooked `Item1` socket; **UNVERIFIED** host
-    /// presentation).
-    pub fn spawn_perched_weapon_pickup(
+    /// Spawns a stationary, immediately-settled 3D pickup perched on a container shelf or socket
+    /// (`perched = true`, `bounce_arc = None`, zero ejection velocity) at exact world coordinates
+    /// and orientation (`position` in uu, `yaw_deg`, `pitch_deg`). Perched pickups stay visible
+    /// inside opened containers until manually collected with `[E]` (never auto-vacuumed on
+    /// walk-over; **UNVERIFIED** host presentation).
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_perched_pickup(
         &mut self,
         position: [f32; 3],
         yaw_deg: f32,
         pitch_deg: f32,
-        slot: LoadoutSlot,
+        kind: LootPickupKind,
+        flavor: Option<StaticPickupFlavor>,
+        source_container: Option<usize>,
     ) -> u64 {
         let id = self.next_pickup_id;
         self.next_pickup_id = self.next_pickup_id.saturating_add(1);
@@ -1207,18 +1214,40 @@ impl LootWorldState {
         self.pickups.push(LootPickup {
             id,
             position: safe_pos,
-            kind: LootPickupKind::Weapon { slot: Box::new(slot) },
-            source_container: None,
+            kind,
+            source_container,
             yaw_deg: safe_yaw,
             pitch_deg: safe_pitch,
             perched: true,
             suppress_beam: false,
             non_interactive: false,
-            flavor: None,
+            flavor,
             bounce_arc: None,
             age_sec: 0.0,
         });
         id
+    }
+
+    /// Spawns a stationary, immediately-settled 3D weapon pickup perched at exact world
+    /// coordinates and orientation (`position` in uu, `yaw_deg`, `pitch_deg`) with zero gravity
+    /// bounce and no ground-drop scattering (e.g. Chapter 1 starter pistol resting on
+    /// `AutoJunkPile` inside `Ep1_WeaponLocker` at the cooked `Item1` socket; **UNVERIFIED** host
+    /// presentation).
+    pub fn spawn_perched_weapon_pickup(
+        &mut self,
+        position: [f32; 3],
+        yaw_deg: f32,
+        pitch_deg: f32,
+        slot: LoadoutSlot,
+    ) -> u64 {
+        self.spawn_perched_pickup(
+            position,
+            yaw_deg,
+            pitch_deg,
+            LootPickupKind::Weapon { slot: Box::new(slot) },
+            None,
+            None,
+        )
     }
 
     /// Updates visibility/interaction gates on a live pickup (e.g. keeping a perched cabinet
@@ -1395,10 +1424,13 @@ impl LootWorldState {
         })
     }
 
-    /// Collects all settled walk-over auto-pickups (`Cash`, `Eridium`, `Ammo`, `Grenade`, `Health`)
-    /// within horizontal `radius_uu` (clamped to [`MAX_AUTO_PICKUP_RADIUS_UU`]) and vertical
-    /// `AUTO_PICKUP_VERTICAL_DELTA_UU` (`110.0 uu`) of `player_feet_uu` whose age is at least
-    /// [`AUTO_PICKUP_SETTLE_SEC`] (`0.35 s`) and for which `can_collect(pickup)` returns `true`
+    /// Collects all settled floor-ejected walk-over auto-pickups (`Cash`, `Eridium`, `Ammo`,
+    /// `Grenade`, `Health`) within horizontal `radius_uu` (clamped to [`MAX_AUTO_PICKUP_RADIUS_UU`])
+    /// and vertical `AUTO_PICKUP_VERTICAL_DELTA_UU` (`110.0 uu`) of `player_feet_uu` whose age is at
+    /// least [`AUTO_PICKUP_SETTLE_SEC`] (`0.55 s`) and for which `can_collect(pickup)` returns `true`.
+    ///
+    /// Perched container-shelf pickups (`pickup.perched == true`) are ALWAYS skipped — in BL2, items
+    /// resting inside opened cabinets/lockers/crates stay visible until manually picked up with `[E]`
     /// (**UNVERIFIED** host walk-over heuristic).
     pub fn collect_auto_pickups(
         &mut self,
@@ -1419,7 +1451,8 @@ impl LootWorldState {
         let mut collected = Vec::new();
         let mut remaining = Vec::with_capacity(self.pickups.len());
         for pickup in self.pickups.drain(..) {
-            let eligible = pickup.is_auto_pickup()
+            let eligible = !pickup.perched
+                && pickup.is_auto_pickup()
                 && pickup.age_sec.is_finite()
                 && pickup.age_sec >= AUTO_PICKUP_SETTLE_SEC
                 && pickup.position.iter().all(|c| c.is_finite())
@@ -1478,7 +1511,9 @@ impl LootWorldState {
         self.open_container(idx)
     }
 
-    /// Opens closed container `idx` and spawns 1–3 deterministic BL2 loot drops in front of it.
+    /// Opens closed container `idx` and spawns deterministic BL2 loot drops perched stationary on
+    /// the container's interior shelf (`perched = true`, `bounce_arc = None`, zero launch velocity)
+    /// so items remain neatly visible inside the container until collected with `[E]`.
     pub fn open_container(&mut self, idx: usize) -> Option<OpenedContainerReport> {
         let container = self.containers.get_mut(idx)?;
         if !container.is_closed() {
@@ -1496,7 +1531,17 @@ impl LootWorldState {
             .abs()
             .max((container.world_max[1] - container.world_min[1]).abs())
             * 0.5)
-            .clamp(22.0, 56.0);
+            .clamp(16.0, 56.0);
+        let container_yaw_deg = ow_core::num::atan2_f64(f64::from(forward[1]), f64::from(forward[0]))
+            .to_degrees() as f32;
+        let shelf_z = match kind {
+            ContainerKind::Locker => 52.0_f32,
+            ContainerKind::Safe => 18.0,
+            ContainerKind::AmmoCrate => 24.0,
+            ContainerKind::WeaponChest | ContainerKind::GoldenChest => 28.0,
+            ContainerKind::CardboardBox | ContainerKind::LootBox => 12.0,
+            ContainerKind::LaundryMachine | ContainerKind::Dumpster => 32.0,
+        };
 
         let mut rng_state = mix_u64(
             self.seed
@@ -1506,22 +1551,29 @@ impl LootWorldState {
         let drops = roll_container_drops(kind, &mut rng_state, &mut self.weapon_pool);
         let drop_count = drops.len();
         let mut spawned_pickup_ids = Vec::with_capacity(drop_count);
+        let lateral_span = (extent_xy * 0.85).min(36.0);
+        let forward_inset = (extent_xy * 0.15).min(10.0);
 
-        for (drop_i, drop_kind) in drops.into_iter().enumerate() {
+        for (drop_i, (drop_kind, drop_flavor)) in drops.into_iter().enumerate() {
             let lateral = if drop_count <= 1 {
                 0.0f32
             } else {
                 let frac = (drop_i as f32) / ((drop_count - 1) as f32) - 0.5;
-                frac * 44.0
+                frac * lateral_span
             };
-            let forward_dist = extent_xy + 22.0;
-            let rest_pos = [
-                center[0] + forward[0] * forward_dist + right[0] * lateral,
-                center[1] + forward[1] * forward_dist + right[1] * lateral,
-                base_z + 6.0,
+            let shelf_pos = [
+                center[0] + forward[0] * forward_inset + right[0] * lateral,
+                center[1] + forward[1] * forward_inset + right[1] * lateral,
+                base_z + shelf_z,
             ];
-            let pop_origin = [center[0], center[1], base_z + 20.0];
-            let pid = self.spawn_pickup_with_arc(pop_origin, rest_pos, drop_kind, Some(idx));
+            let pid = self.spawn_perched_pickup(
+                shelf_pos,
+                container_yaw_deg,
+                0.0,
+                drop_kind,
+                drop_flavor,
+                Some(idx),
+            );
             spawned_pickup_ids.push(pid);
         }
 
@@ -2059,84 +2111,184 @@ pub fn build_scoped_interactive_map_census(cooked: &Path, level_names: &[&str]) 
     build_scoped_map_census_impl(cooked, level_names, true)
 }
 
-/// Deterministic BL2 container loot roll (1–3 drops) using package ammo pickup amounts (`VENDORS.md` §7)
-/// and real rolled weapons from `weapon_pool` for weapon/golden chests (**UNVERIFIED** drop table stand-in).
+/// Deterministic BL2 container loot roll aligned with cooked `Startup.upk` / `Glacial_P.upk`
+/// `InteractiveObjectLootListDefinition` configuration weights (`StorageLockerLoot`,
+/// `StrongBox`/`Cashbox`, `Cardboard_Box`, `AmmoCrateLoot`, `Dumpster`, weapon chests) using
+/// package ammo pickup amounts (`VENDORS.md` §7) and real rolled weapons from `weapon_pool`
+/// (**UNVERIFIED** runtime parity).
 fn roll_container_drops(
     kind: ContainerKind,
     rng: &mut u64,
     weapon_pool: &mut Vec<LoadoutSlot>,
-) -> Vec<LootPickupKind> {
+) -> Vec<(LootPickupKind, Option<StaticPickupFlavor>)> {
     let mut next_u64 = || -> u64 {
         *rng = mix_u64(*rng);
         *rng
     };
-    let ammo_pick = |r: u64| -> LootPickupKind {
-        match r % 4 {
+    let ammo_pick = |r: u64| -> (LootPickupKind, Option<StaticPickupFlavor>) {
+        let kind = match r % 4 {
             0 => LootPickupKind::Ammo { family: WeaponFamily::Pistol, amount: 18 },
             1 => LootPickupKind::Ammo { family: WeaponFamily::Smg, amount: 24 },
             2 => LootPickupKind::Ammo { family: WeaponFamily::AssaultRifle, amount: 18 },
             _ => LootPickupKind::Ammo { family: WeaponFamily::Shotgun, amount: 8 },
-        }
+        };
+        (kind, None)
     };
-    let cash_pick = |r: u64| -> LootPickupKind {
+    let cash_pick = |r: u64| -> (LootPickupKind, Option<StaticPickupFlavor>) {
         let amount = 5 + (r % 41) as u32; // $5..=$45
-        LootPickupKind::Cash { amount }
+        (LootPickupKind::Cash { amount }, Some(StaticPickupFlavor::CashStack))
     };
-    let health_pick = || LootPickupKind::Health { amount: 25.0 };
+    let health_pick = || (LootPickupKind::Health { amount: 25.0 }, Some(StaticPickupFlavor::HealthVial));
+    let eridium_pick = |bars: u32| {
+        let flavor = if bars >= 4 {
+            StaticPickupFlavor::EridiumContainer
+        } else {
+            StaticPickupFlavor::EridiumBar
+        };
+        (LootPickupKind::Cash { amount: bars.max(1) }, Some(flavor))
+    };
+    let locker_grenade_mod = |seed: u64| -> (LootPickupKind, Option<StaticPickupFlavor>) {
+        let item = GearItem::new(
+            (seed & 0x0FFF_FFFF) | 0x5000_0000,
+            GearSlotKind::GrenadeMod,
+            "Lobbed Frag Grenade",
+            "Tediore",
+            "Uncommon",
+            4,
+            75,
+            Vec::new(),
+            None,
+        );
+        (LootPickupKind::Gear { item: Box::new(item) }, None)
+    };
 
     let mut out = Vec::new();
     match kind {
         ContainerKind::GoldenChest => {
             if let Some(slot) = take_best_weapon(weapon_pool) {
-                out.push(LootPickupKind::Weapon { slot: Box::new(slot) });
+                out.push((LootPickupKind::Weapon { slot: Box::new(slot) }, None));
             }
             if let Some(slot) = take_best_weapon(weapon_pool) {
-                out.push(LootPickupKind::Weapon { slot: Box::new(slot) });
+                out.push((LootPickupKind::Weapon { slot: Box::new(slot) }, None));
             }
             if out.is_empty() {
                 out.push(cash_pick(next_u64()));
             }
-            out.push(LootPickupKind::Cash { amount: 45 });
+            out.push((LootPickupKind::Cash { amount: 45 }, Some(StaticPickupFlavor::CashStack)));
         }
         ContainerKind::WeaponChest => {
             if let Some(slot) = take_next_weapon(weapon_pool) {
-                out.push(LootPickupKind::Weapon { slot: Box::new(slot) });
+                out.push((LootPickupKind::Weapon { slot: Box::new(slot) }, None));
             } else {
                 out.push(cash_pick(next_u64()));
             }
             out.push(ammo_pick(next_u64()));
             if (next_u64() % 2) == 0 {
-                out.push(cash_pick(next_u64()));
+                out.push(ammo_pick(next_u64()));
             }
         }
         ContainerKind::AmmoCrate => {
-            let count = 2 + (next_u64() % 2) as usize;
+            // Cooked `AmmoCrateLoot` (`DahlAmmo`): up to 6 ammo boxes at `Ammo1..Ammo6`.
+            let count = 4 + (next_u64() % 3) as usize;
             for _ in 0..count {
                 out.push(ammo_pick(next_u64()));
             }
         }
         ContainerKind::Safe => {
-            let count = 1 + (next_u64() % 3) as usize;
-            for i in 0..count {
-                let r = next_u64();
-                if i == 0 && (r % 5) == 0 && !weapon_pool.is_empty() {
-                    if let Some(slot) = take_next_weapon(weapon_pool) {
-                        out.push(LootPickupKind::Weapon { slot: Box::new(slot) });
-                        continue;
-                    }
+            // Cooked `StrongBox` / `Cashbox`: 1 item at `Ammo1` (Cash, rare Eridium).
+            let r = next_u64() % 100;
+            if r < 6 {
+                let bars = if r < 1 { 4 } else { 1 };
+                out.push(eridium_pick(bars));
+            } else {
+                out.push(cash_pick(next_u64()));
+            }
+        }
+        ContainerKind::Locker => {
+            // Cooked `StorageLockerLoot` — rolls 1 weighted configuration:
+            //   VeryCommon (~62%): 1 Cash/Ammo/Health/rare Eridium at `Ammo1`
+            //   Uncommon*1.5 (~14%): 1 Pistol/SMG at `Gun1`
+            //   Uncommon*1.2 (~11%): 1 Shield at `Shield`
+            //   Uncommon*0.8 (~7%):  1 Grenade Mod at `Grenade`
+            //   Uncommoner/Rare (~4%): 1 Eridium Stick/Bar at `Ammo1`
+            //   Rare (~2%): 1 Pistol/SMG at `Gun1` + 1 Grenade Mod at `Grenade`
+            let roll = next_u64() % 100;
+            if roll < 62 {
+                let sub = next_u64() % 100;
+                if sub < 42 {
+                    out.push(cash_pick(next_u64()));
+                } else if sub < 82 {
+                    out.push(ammo_pick(next_u64()));
+                } else if sub < 95 {
+                    out.push(health_pick());
+                } else {
+                    out.push(eridium_pick(if sub >= 99 { 4 } else { 1 }));
                 }
-                match r % 10 {
-                    0..=4 => out.push(cash_pick(next_u64())),
-                    5..=7 => out.push(ammo_pick(next_u64())),
-                    _ => out.push(health_pick()),
+            } else if roll < 76 {
+                if let Some(slot) = take_next_weapon(weapon_pool) {
+                    out.push((LootPickupKind::Weapon { slot: Box::new(slot) }, None));
+                } else {
+                    out.push(cash_pick(next_u64()));
+                }
+            } else if roll < 87 {
+                let shield = make_scaled_standin_shield(
+                    next_u64(),
+                    "Patrol Shield",
+                    "Anshin",
+                    "Uncommon",
+                    4,
+                    58.0,
+                    None,
+                );
+                out.push((LootPickupKind::Gear { item: Box::new(shield) }, None));
+            } else if roll < 94 {
+                out.push(locker_grenade_mod(next_u64()));
+            } else if roll < 98 {
+                out.push(eridium_pick(if roll == 97 { 4 } else { 1 }));
+            } else {
+                if let Some(slot) = take_next_weapon(weapon_pool) {
+                    out.push((LootPickupKind::Weapon { slot: Box::new(slot) }, None));
+                } else {
+                    out.push(cash_pick(next_u64()));
+                }
+                out.push(locker_grenade_mod(next_u64()));
+            }
+        }
+        ContainerKind::CardboardBox => {
+            // Cooked `Cardboard_Box`: 1 item at `Ammo1` (Ammo/Health/rare Eridium) or Uncommon Pistol at `Gun`.
+            let roll = next_u64() % 100;
+            if roll < 10 {
+                if let Some(slot) = take_next_weapon(weapon_pool) {
+                    out.push((LootPickupKind::Weapon { slot: Box::new(slot) }, None));
+                } else {
+                    out.push(ammo_pick(next_u64()));
+                }
+            } else if roll < 14 {
+                out.push(eridium_pick(1));
+            } else if roll < 34 {
+                out.push(health_pick());
+            } else {
+                out.push(ammo_pick(next_u64()));
+            }
+        }
+        ContainerKind::Dumpster => {
+            // Cooked `Dumpster`: 2-3 items at `Ammo1`, `Ammo2`, rare `Gun1`/`Gun2`.
+            out.push(ammo_pick(next_u64()));
+            if (next_u64() % 2) == 0 {
+                out.push(cash_pick(next_u64()));
+            } else {
+                out.push(health_pick());
+            }
+            if (next_u64() % 10) == 0 {
+                if let Some(slot) = take_next_weapon(weapon_pool) {
+                    out.push((LootPickupKind::Weapon { slot: Box::new(slot) }, None));
+                } else {
+                    out.push(ammo_pick(next_u64()));
                 }
             }
         }
-        ContainerKind::Locker
-        | ContainerKind::CardboardBox
-        | ContainerKind::LaundryMachine
-        | ContainerKind::Dumpster
-        | ContainerKind::LootBox => {
+        ContainerKind::LaundryMachine | ContainerKind::LootBox => {
+            // Cooked `HyperionSmallbox` / misc box: 1-3 items at `Ammo1..3`.
             let count = 1 + (next_u64() % 3) as usize;
             for _ in 0..count {
                 let r = next_u64();
@@ -2954,18 +3106,83 @@ mod auto_pickup_tests {
         let eridium_id = world.spawn_eridium_pickup([100.0, 200.0, 70.0], [130.0, 220.0, 50.0], 2, false, None);
         let grenade_id = world.spawn_grenade_pickup([100.0, 200.0, 70.0], [90.0, 220.0, 50.0], 1, None);
 
-        // Freshly spawned pickups (< 0.35 s) must wait before auto-collecting.
+        // Freshly spawned pickups (< AUTO_PICKUP_SETTLE_SEC = 0.55 s) must wait before auto-collecting,
+        // even after the 0.38 s parabolic bounce arc has landed.
+        assert!(AUTO_PICKUP_SETTLE_SEC > DEFAULT_PICKUP_ARC_SECONDS);
         assert!(world.collect_auto_pickups(feet, AUTO_PICKUP_RADIUS_UU, |_| true).is_empty());
         world.step(0.20);
         assert!(world.collect_auto_pickups(feet, AUTO_PICKUP_RADIUS_UU, |_| true).is_empty());
+        world.step(0.20);
+        assert!(
+            world.collect_auto_pickups(feet, AUTO_PICKUP_RADIUS_UU, |_| true).is_empty(),
+            "pickups at t=0.40s must stay visible before AUTO_PICKUP_SETTLE_SEC (0.55s)"
+        );
         assert_eq!(world.pickups().len(), 5);
 
-        // Once settled (>= 0.35 s), walking over collects all 5 currency/consumable pickups.
+        // Once settled (>= 0.55 s), walking over collects all 5 floor-ejected currency/consumable pickups.
         world.step(0.20);
         let collected = world.collect_auto_pickups(feet, AUTO_PICKUP_RADIUS_UU, |_| true);
         let ids: Vec<u64> = collected.iter().map(|c| c.id).collect();
         assert_eq!(ids, vec![cash_id, ammo_id, health_id, eridium_id, grenade_id]);
         assert!(world.pickups().is_empty());
+    }
+
+    #[test]
+    fn cash_stack_resolves_cooked_cash_pickup_mesh_and_perched_consumables_skip_auto_collect() {
+        assert!(
+            AUTO_PICKUP_SETTLE_SEC > DEFAULT_PICKUP_ARC_SECONDS,
+            "AUTO_PICKUP_SETTLE_SEC ({AUTO_PICKUP_SETTLE_SEC}) must exceed DEFAULT_PICKUP_ARC_SECONDS ({DEFAULT_PICKUP_ARC_SECONDS})"
+        );
+        let cash_spec = StaticPickupFlavor::CashStack.gear_visual_spec();
+        assert_eq!(
+            cash_spec.skeletal_mesh_path.as_deref(),
+            Some(crate::gear_visuals::CASH_PICKUP_MESH)
+        );
+        assert_eq!(
+            cash_spec.skeletal_mesh_path.as_deref(),
+            Some("Prop_Pickups.Meshes.CashPickup")
+        );
+
+        let mut world = LootWorldState::empty();
+        let feet = [100.0_f32, 200.0, 50.0];
+        let perched_cash = world.spawn_perched_pickup(
+            feet,
+            45.0,
+            0.0,
+            LootPickupKind::Cash { amount: 25 },
+            Some(StaticPickupFlavor::CashStack),
+            None,
+        );
+        let perched_ammo = world.spawn_perched_pickup(
+            feet,
+            45.0,
+            0.0,
+            LootPickupKind::Ammo { family: WeaponFamily::Pistol, amount: 18 },
+            None,
+            None,
+        );
+        let perched_health = world.spawn_perched_pickup(
+            feet,
+            45.0,
+            0.0,
+            LootPickupKind::Health { amount: 30.0 },
+            Some(StaticPickupFlavor::HealthVial),
+            None,
+        );
+        let floor_cash = world.spawn_pickup(feet, LootPickupKind::Cash { amount: 10 }, None);
+
+        // Even well past AUTO_PICKUP_SETTLE_SEC, perched shelf consumables NEVER auto-vacuum.
+        world.step(2.0);
+        let collected = world.collect_auto_pickups(feet, AUTO_PICKUP_RADIUS_UU, |_| true);
+        assert_eq!(collected.len(), 1);
+        assert_eq!(collected[0].id, floor_cash);
+
+        // All 3 perched shelf pickups remain visible and manually collectible via collect_pickup.
+        let remaining_ids: Vec<u64> = world.pickups().iter().map(|p| p.id).collect();
+        assert_eq!(remaining_ids, vec![perched_cash, perched_ammo, perched_health]);
+        assert!(world.pickups().iter().all(|p| p.perched && !p.is_airborne() && !p.is_auto_pickup()));
+        assert!(world.collect_pickup(perched_cash).is_some());
+        assert_eq!(world.pickups().len(), 2);
     }
 
     #[test]

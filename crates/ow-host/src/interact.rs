@@ -2269,8 +2269,8 @@ impl LootContainerMeshHint {
             Self::Dumpster => &["Skel_Dumpster"],
             Self::HyperionAmmo => &["Skel_HyperionAmmoLocker", "Skel_DahlChest_Ammo"],
             Self::HyperionChest => &["Skel_HyperionChest", "Skel_TreasureChest"],
-            Self::HyperionMinibox => &["Skel_Hyperion_Misc2", "Skel_CardboardBox"],
-            Self::HyperionSmallBox => &["Skel_HyperionMiscLocker", "Skel_StorageLocker"],
+            Self::HyperionMinibox => &["Skel_HyperionMiscLocker", "Skel_StorageLocker"],
+            Self::HyperionSmallBox => &["Skel_Hyperion_Misc2", "Skel_CardboardBox"],
             Self::Mailbox => &["Skel_Mailbox"],
             Self::StorageLocker => &["Skel_StorageLocker", "Skel_HyperionMiscLocker"],
             Self::StrongBox => &["Skel_StrongBox", "Skel_CashBox"],
@@ -2289,8 +2289,8 @@ impl LootContainerMeshHint {
             Self::Dumpster => &["Anim_Dumpster"],
             Self::HyperionAmmo => &["Anim_HyperionAmmoLocker"],
             Self::HyperionChest => &["Anim_HyperionChest"],
-            Self::HyperionMinibox => &["Anim_Hyperion_Misc2"],
-            Self::HyperionSmallBox => &["Anim_HyperionMiscLocker"],
+            Self::HyperionMinibox => &["Anim_HyperionMiscLocker"],
+            Self::HyperionSmallBox => &["Anim_Hyperion_Misc2"],
             Self::Mailbox => &["Anim_Mailbox"],
             Self::StorageLocker => &["Anim_StorageLocker"],
             Self::StrongBox => &["Anim_StrongBox"],
@@ -2316,8 +2316,8 @@ impl LootContainerMeshHint {
             Self::Dumpster => "Ak_Play_Hatch_Open",
             Self::HyperionAmmo => "Ak_Play_Hyperion_AmmoLocker_open",
             Self::HyperionChest => "Ak_Play_HyperionChest_Open",
-            Self::HyperionMinibox => "Ak_Play_Hyperion_SmallAmmo_Open",
-            Self::HyperionSmallBox => "Ak_Play_Hyperion_Misc_Locker_Open",
+            Self::HyperionMinibox => "Ak_Play_Hyperion_Misc_Locker_Open",
+            Self::HyperionSmallBox => "Ak_Play_Hyperion_SmallAmmo_Open",
             Self::StorageLocker => "Ak_Play_Locker_Open",
             Self::Toilet => "Ak_Play_Toilet_Open",
             Self::TreasureChest => "Ak_Play_Chest_Open_01",
@@ -2383,9 +2383,15 @@ impl LootContainerMeshHint {
             Self::DahlAmmo
         } else if combined.contains("hyperionammo") || combined.contains("hyperion_ammo") {
             Self::HyperionAmmo
-        } else if combined.contains("hyperionminibox") || combined.contains("hyperion_misc2") {
+        } else if combined.contains("hyperionminibox")
+            || combined.contains("hyperion_minibox")
+            || combined.contains("hyperionmisclocker")
+        {
             Self::HyperionMinibox
-        } else if combined.contains("hyperionsmallbox") || combined.contains("hyperionmisclocker") {
+        } else if combined.contains("hyperionsmallbox")
+            || combined.contains("hyperion_smallbox")
+            || combined.contains("hyperion_misc2")
+        {
             Self::HyperionSmallBox
         } else if combined.contains("storagelocker") || combined.contains("storage_locker") {
             Self::StorageLocker
@@ -2562,12 +2568,37 @@ pub enum ContainerDropItemKind {
     RolledGrenadeMod,
 }
 
-/// One deterministic 3D pop-out loot drop produced by [`LootContainerRegistry::open_container`].
+/// One deterministic 3D loot drop produced by [`LootContainerRegistry::open_container`].
+///
+/// For cabinets, lockers, safes, boxes, ammo crates, dumpsters, mailboxes, toilets, and weapon
+/// chests, `is_perched` is `true`, `velocity` is `[0.0; 3]`, and `attachment_socket` names the
+/// cooked `SkeletalMeshSocket` on the container's skeleton (`Ammo1`, `Gun1`, `Shield`, `Grenade`,
+/// etc.). Only `BullymongPile` sets `is_perched = false`, `attachment_socket = None`, and a
+/// non-zero parabolic ejection `velocity`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ContainerLootDropSpec {
     pub origin: [f32; 3],
     pub velocity: [f32; 3],
     pub item_kind: ContainerDropItemKind,
+    /// Cooked `SkeletalMeshSocket` name on the container's skeleton, or `None` for floor-ejected
+    /// drops (`BullymongPile`).
+    pub attachment_socket: Option<&'static str>,
+    /// `true` when this drop rests stationary inside the container (never auto-vacuumed on
+    /// walk-over); `false` only for parabolic-ejected drops (`BullymongPile`).
+    pub is_perched: bool,
+}
+
+impl ContainerLootDropSpec {
+    /// Returns the cooked `SkeletalMeshSocket` name where this drop perches, or `None` when
+    /// floor-ejected (`BullymongPile`).
+    pub const fn attachment_socket(&self) -> Option<&'static str> {
+        self.attachment_socket
+    }
+
+    /// Returns `true` when this drop rests stationary on an interior container shelf/socket.
+    pub const fn is_perched(&self) -> bool {
+        self.is_perched
+    }
 }
 
 /// Registry of map-extracted interactive loot containers, aim targeting, lid open animation, and deterministic 3D
@@ -3059,7 +3090,9 @@ impl LootContainerRegistry {
         };
         let pos = container.pos;
         let kind = container.kind;
-        let path_hash = container_fnv1a_64(container.object_path.as_bytes());
+        let mesh_hint = container.mesh_hint;
+        let object_path = container.object_path.clone();
+        let path_hash = container_fnv1a_64(object_path.as_bytes());
 
         container.state = LootContainerOpenState::Opening(0.0);
         container.loot_spawned = true;
@@ -3070,47 +3103,70 @@ impl LootContainerRegistry {
                 ^ (u64::from(id).wrapping_mul(0x9E37_79B9_7F4A_7C15))
                 ^ (u64::from(player_level).wrapping_mul(0xBF58_476D_1CE4_E5B9)),
         );
-        let item_kinds = roll_container_drop_kinds(kind, player_level, &mut rng);
+        let rolled = roll_container_drop_kinds(kind, mesh_hint, &object_path, player_level, &mut rng);
 
         let fwd_x = cos_f64(yaw);
         let fwd_y = sin_f64(yaw);
         let right_x = -fwd_y;
         let right_y = fwd_x;
         let z_off = f64::from(kind.pop_origin_z_offset());
-        let count = item_kinds.len();
+        let count = rolled.len();
+        let is_ejected = mesh_hint == LootContainerMeshHint::BullymongPile;
 
         let mut drops = Vec::with_capacity(count);
-        for (idx, item_kind) in item_kinds.into_iter().enumerate() {
-            rng = container_mix_u64(rng);
-            let r_fwd = ((rng & 0xFFFF) as f64) / 65535.0;
-            let r_up = (((rng >> 16) & 0xFFFF) as f64) / 65535.0;
-            let r_lat = (((rng >> 32) & 0xFFFF) as f64) / 65535.0 - 0.5;
-
+        for (idx, (item_kind, attachment_socket)) in rolled.into_iter().enumerate() {
             let spread_t = if count <= 1 {
                 0.0
             } else {
                 (idx as f64) / ((count - 1) as f64) * 2.0 - 1.0
             };
-            let origin_lat = spread_t * 16.0;
-            let origin = [
-                (f64::from(pos[0]) + fwd_x * 10.0 + right_x * origin_lat) as f32,
-                (f64::from(pos[1]) + fwd_y * 10.0 + right_y * origin_lat) as f32,
-                (f64::from(pos[2]) + z_off) as f32,
-            ];
 
-            let fwd_speed = 75.0 + r_fwd * 55.0;
-            let lat_speed = spread_t * 52.0 + r_lat * 18.0;
-            let up_speed = 185.0 + r_up * 70.0;
-            let velocity = [
-                (fwd_x * fwd_speed + right_x * lat_speed) as f32,
-                (fwd_y * fwd_speed + right_y * lat_speed) as f32,
-                up_speed as f32,
-            ];
-            drops.push(ContainerLootDropSpec {
-                origin,
-                velocity,
-                item_kind,
-            });
+            if is_ejected {
+                rng = container_mix_u64(rng);
+                let r_fwd = ((rng & 0xFFFF) as f64) / 65535.0;
+                let r_up = (((rng >> 16) & 0xFFFF) as f64) / 65535.0;
+                let r_lat = (((rng >> 32) & 0xFFFF) as f64) / 65535.0 - 0.5;
+
+                let origin_lat = spread_t * 16.0;
+                let origin = [
+                    (f64::from(pos[0]) + fwd_x * 10.0 + right_x * origin_lat) as f32,
+                    (f64::from(pos[1]) + fwd_y * 10.0 + right_y * origin_lat) as f32,
+                    (f64::from(pos[2]) + z_off) as f32,
+                ];
+
+                let fwd_speed = 75.0 + r_fwd * 55.0;
+                let lat_speed = spread_t * 52.0 + r_lat * 18.0;
+                let up_speed = 185.0 + r_up * 70.0;
+                let velocity = [
+                    (fwd_x * fwd_speed + right_x * lat_speed) as f32,
+                    (fwd_y * fwd_speed + right_y * lat_speed) as f32,
+                    up_speed as f32,
+                ];
+                drops.push(ContainerLootDropSpec {
+                    origin,
+                    velocity,
+                    item_kind,
+                    attachment_socket: None,
+                    is_perched: false,
+                });
+            } else {
+                // Stationary container shelf placement: zero launch velocity, perched inside
+                // container with exact cooked `attachment_socket` (fallback origin sits neatly
+                // on the container's interior shelf when skeletal socket poses are unavailable).
+                let shelf_lat = spread_t * 12.0;
+                let origin = [
+                    (f64::from(pos[0]) + right_x * shelf_lat) as f32,
+                    (f64::from(pos[1]) + right_y * shelf_lat) as f32,
+                    (f64::from(pos[2]) + z_off) as f32,
+                ];
+                drops.push(ContainerLootDropSpec {
+                    origin,
+                    velocity: [0.0, 0.0, 0.0],
+                    item_kind,
+                    attachment_socket,
+                    is_perched: true,
+                });
+            }
         }
         Some(drops)
     }
@@ -3545,6 +3601,21 @@ fn classify_loot_container_hints(hints: &[String]) -> Option<LootContainerKind> 
         return Some(LootContainerKind::AmmoCrate);
     }
 
+    // Explicit Hyperion mini/small box matching BEFORE `CARDBOARD_BOX` so `HyperionMinibox` is
+    // never dropped and `HyperionSmallbox` is never misclassified as `CardboardBox`.
+    if combined.contains("hyperionminibox")
+        || combined.contains("hyperion_minibox")
+        || combined.contains("hyperionmisclocker")
+    {
+        return Some(LootContainerKind::MoneyBox);
+    }
+    if combined.contains("hyperionsmallbox")
+        || combined.contains("hyperion_smallbox")
+        || combined.contains("hyperion_misc2")
+    {
+        return Some(LootContainerKind::Locker);
+    }
+
     const LOCKER: [&str; 7] = [
         "locker",
         "storage_locker",
@@ -3648,95 +3719,272 @@ fn roll_money_amount(player_level: u8, rng: &mut u64, base_min: u32, base_span: 
     raw.saturating_mul(lvl.saturating_add(1)) / 2
 }
 
+/// Rolls cooked `Startup.upk` / `Glacial_P.upk` container loot configurations and exact
+/// `SkeletalMeshSocket` attachment names (`None` only for floor-ejected `BullymongPile`;
+/// **UNVERIFIED** runtime parity).
 fn roll_container_drop_kinds(
     kind: LootContainerKind,
+    mesh_hint: LootContainerMeshHint,
+    object_path: &str,
     player_level: u8,
     rng: &mut u64,
-) -> Vec<ContainerDropItemKind> {
-    match kind {
-        LootContainerKind::GoldenChest => {
-            let second = match next_container_rng(rng) % 3 {
-                0 => ContainerDropItemKind::RolledWeapon,
-                1 => ContainerDropItemKind::RolledShield,
-                _ => ContainerDropItemKind::RolledGrenadeMod,
-            };
-            vec![ContainerDropItemKind::RolledWeapon, second]
-        }
-        LootContainerKind::RedWeaponChest => {
-            let second = match next_container_rng(rng) % 4 {
-                0 | 1 => ContainerDropItemKind::RolledWeapon,
-                2 => ContainerDropItemKind::RolledShield,
-                _ => ContainerDropItemKind::RolledGrenadeMod,
-            };
-            vec![ContainerDropItemKind::RolledWeapon, second]
-        }
-        LootContainerKind::WhiteWeaponChest => {
-            let first = match next_container_rng(rng) % 3 {
-                0 | 1 => ContainerDropItemKind::RolledWeapon,
-                _ => ContainerDropItemKind::RolledShield,
-            };
-            let second = match next_container_rng(rng) % 3 {
-                0 => ContainerDropItemKind::RolledWeapon,
-                1 => ContainerDropItemKind::RolledShield,
-                _ => ContainerDropItemKind::RolledGrenadeMod,
-            };
-            vec![first, second]
-        }
-        LootContainerKind::AmmoCrate => {
-            let ammo_count = 2 + (next_container_rng(rng) % 2) as usize;
-            let mut out = Vec::with_capacity(ammo_count + 1);
-            for _ in 0..ammo_count {
-                out.push(ContainerDropItemKind::AmmoBox);
-            }
-            out.push(ContainerDropItemKind::GrenadePickup);
-            out
-        }
-        LootContainerKind::Locker => {
-            let cash = roll_money_amount(player_level, rng, 10, 26);
-            vec![
-                ContainerDropItemKind::HealthVial,
-                ContainerDropItemKind::MoneyStack(cash),
-                ContainerDropItemKind::AmmoBox,
-            ]
-        }
-        LootContainerKind::MoneyBox => {
-            let cash = roll_money_amount(player_level, rng, 20, 45);
-            let mut out = vec![ContainerDropItemKind::MoneyStack(cash)];
-            if (next_container_rng(rng) % 100) < 35 {
-                let bars = 1 + (next_container_rng(rng) % 4) as u32;
-                out.push(ContainerDropItemKind::EridiumBar(bars));
-            } else {
-                let bonus = roll_money_amount(player_level, rng, 12, 24);
-                out.push(ContainerDropItemKind::MoneyStack(bonus));
-            }
-            out
-        }
-        LootContainerKind::CardboardBox => {
-            let mut out = Vec::with_capacity(2);
-            let first = match next_container_rng(rng) % 3 {
-                0 => ContainerDropItemKind::AmmoBox,
-                1 => ContainerDropItemKind::MoneyStack(roll_money_amount(player_level, rng, 6, 18)),
-                _ => ContainerDropItemKind::HealthVial,
-            };
-            out.push(first);
+) -> Vec<(ContainerDropItemKind, Option<&'static str>)> {
+    let lower_path = object_path.to_ascii_lowercase();
+    match mesh_hint {
+        // Cooked `ObjectGrade_BullyMongPile` (`StandardPileLoot`): ONLY container with
+        // `AttachmentPointName = "None"` (floor-ejected in a parabolic arc).
+        LootContainerMeshHint::BullymongPile => {
+            let mut out = Vec::with_capacity(3);
             if (next_container_rng(rng) % 2) == 0 {
-                out.push(ContainerDropItemKind::AmmoBox);
+                out.push((ContainerDropItemKind::AmmoBox, None));
+            }
+            let nest = next_container_rng(rng) % 100;
+            let main_drop = if nest < 38 {
+                ContainerDropItemKind::MoneyStack(roll_money_amount(player_level, rng, 5, 16))
+            } else if nest < 74 {
+                ContainerDropItemKind::AmmoBox
+            } else if nest < 90 {
+                ContainerDropItemKind::HealthVial
+            } else if nest < 96 {
+                ContainerDropItemKind::GrenadePickup
+            } else if nest < 99 {
+                ContainerDropItemKind::RolledShield
+            } else {
+                ContainerDropItemKind::RolledWeapon
+            };
+            out.push((main_drop, None));
+            if (next_container_rng(rng) % 4) == 0 {
+                out.push((ContainerDropItemKind::HealthVial, None));
             }
             out
         }
-        LootContainerKind::TrashPile => {
-            let mut out = Vec::with_capacity(2);
-            let first = match next_container_rng(rng) % 4 {
-                0 => ContainerDropItemKind::HealthVial,
-                1 => ContainerDropItemKind::AmmoBox,
-                2 => ContainerDropItemKind::MoneyStack(roll_money_amount(player_level, rng, 5, 16)),
-                _ => ContainerDropItemKind::GrenadePickup,
+
+        // Cooked `ObjectGrade_StorageLocker` (`StorageLockerLoot`): rolls 1 weighted config
+        // (VeryCommon: 1 item at `Ammo1`; Uncommon*1.5: 1 Pistol/SMG at `Gun1`;
+        //  Uncommon*1.2: 1 Shield at `Shield`; Uncommon*0.8: 1 Grenade Mod at `Grenade`;
+        //  Uncommoner/Rare: 1 Eridium at `Ammo1`; Rare: 1 Gun at `Gun1` + 1 Grenade Mod at `Grenade`).
+        LootContainerMeshHint::StorageLocker => {
+            let roll = next_container_rng(rng) % 100;
+            if roll < 62 {
+                let sub = next_container_rng(rng) % 100;
+                let item = if sub < 42 {
+                    ContainerDropItemKind::MoneyStack(roll_money_amount(player_level, rng, 10, 26))
+                } else if sub < 82 {
+                    ContainerDropItemKind::AmmoBox
+                } else if sub < 95 {
+                    ContainerDropItemKind::HealthVial
+                } else {
+                    let bars = if sub >= 99 { 4 } else { 1 };
+                    ContainerDropItemKind::EridiumBar(bars)
+                };
+                vec![(item, Some("Ammo1"))]
+            } else if roll < 76 {
+                vec![(ContainerDropItemKind::RolledWeapon, Some("Gun1"))]
+            } else if roll < 87 {
+                vec![(ContainerDropItemKind::RolledShield, Some("Shield"))]
+            } else if roll < 94 {
+                vec![(ContainerDropItemKind::RolledGrenadeMod, Some("Grenade"))]
+            } else if roll < 98 {
+                let bars = if roll == 97 { 4 } else { 1 };
+                vec![(ContainerDropItemKind::EridiumBar(bars), Some("Ammo1"))]
+            } else {
+                vec![
+                    (ContainerDropItemKind::RolledWeapon, Some("Gun1")),
+                    (ContainerDropItemKind::RolledGrenadeMod, Some("Grenade")),
+                ]
+            }
+        }
+
+        // Cooked `ObjectGrade_StrongBox` & `ObjectGrade_Cashbox`: 1 item at `Ammo1` (Cash, rare Eridium).
+        LootContainerMeshHint::StrongBox | LootContainerMeshHint::CashBox => {
+            let r = next_container_rng(rng) % 100;
+            let item = if r < 8 {
+                let bars = if r < 2 { 4 } else { 1 };
+                ContainerDropItemKind::EridiumBar(bars)
+            } else {
+                ContainerDropItemKind::MoneyStack(roll_money_amount(player_level, rng, 18, 42))
             };
-            out.push(first);
-            if (next_container_rng(rng) % 3) == 0 {
-                out.push(ContainerDropItemKind::HealthVial);
+            vec![(item, Some("Ammo1"))]
+        }
+
+        // Cooked `ObjectGrade_Mailbox` & `ObjectGrade_Toilet`: 1 item at `Ammo1` (Ammo, rare Eridium).
+        LootContainerMeshHint::Mailbox | LootContainerMeshHint::Toilet => {
+            let r = next_container_rng(rng) % 100;
+            let item = if r < 8 {
+                ContainerDropItemKind::EridiumBar(1)
+            } else {
+                ContainerDropItemKind::AmmoBox
+            };
+            vec![(item, Some("Ammo1"))]
+        }
+
+        // Cooked `ObjectGrade_HyperionMinibox` (`Skel_HyperionMiscLocker`): 1 item at `Ammo1`
+        // (Cash, rare Eridium, or Health).
+        LootContainerMeshHint::HyperionMinibox => {
+            let r = next_container_rng(rng) % 100;
+            let item = if r < 72 {
+                ContainerDropItemKind::MoneyStack(roll_money_amount(player_level, rng, 12, 28))
+            } else if r < 92 {
+                ContainerDropItemKind::HealthVial
+            } else {
+                ContainerDropItemKind::EridiumBar(1)
+            };
+            vec![(item, Some("Ammo1"))]
+        }
+
+        // Cooked `ObjectGrade_Cardboard_Box`: 1 item at `Ammo1` (Ammo/Health/rare Eridium) or
+        // Uncommon Pistol at `Gun`.
+        LootContainerMeshHint::CardboardBox => {
+            let r = next_container_rng(rng) % 100;
+            if r < 10 {
+                vec![(ContainerDropItemKind::RolledWeapon, Some("Gun"))]
+            } else if r < 14 {
+                vec![(ContainerDropItemKind::EridiumBar(1), Some("Ammo1"))]
+            } else if r < 34 {
+                vec![(ContainerDropItemKind::HealthVial, Some("Ammo1"))]
+            } else {
+                vec![(ContainerDropItemKind::AmmoBox, Some("Ammo1"))]
+            }
+        }
+
+        // Cooked `ObjectGrade_DahlAmmo` (`AmmoCrateLoot`): up to 6 ammo boxes at `Ammo1..Ammo6`.
+        LootContainerMeshHint::DahlAmmo => {
+            const SOCKETS: [&str; 6] = ["Ammo1", "Ammo2", "Ammo3", "Ammo4", "Ammo5", "Ammo6"];
+            let count = 4 + (next_container_rng(rng) % 3) as usize;
+            SOCKETS[..count]
+                .iter()
+                .map(|&sock| (ContainerDropItemKind::AmmoBox, Some(sock)))
+                .collect()
+        }
+
+        // Cooked `ObjectGrade_HyperionAmmo` (`AmmoCrateLoot_Hyp`): 4 ammo (`Ammo3..6`) +
+        // 1-2 health/ammo (`health1`, `Health2`; `AlwaysHealth` guarantees health on both).
+        LootContainerMeshHint::HyperionAmmo => {
+            let always_health = lower_path.contains("alwayshealth") || lower_path.contains("always_health");
+            let mut out = vec![
+                (ContainerDropItemKind::AmmoBox, Some("Ammo3")),
+                (ContainerDropItemKind::AmmoBox, Some("Ammo4")),
+                (ContainerDropItemKind::AmmoBox, Some("Ammo5")),
+                (ContainerDropItemKind::AmmoBox, Some("Ammo6")),
+            ];
+            if always_health {
+                out.push((ContainerDropItemKind::HealthVial, Some("health1")));
+                out.push((ContainerDropItemKind::HealthVial, Some("Health2")));
+            } else {
+                let first = if (next_container_rng(rng) % 2) == 0 {
+                    ContainerDropItemKind::HealthVial
+                } else {
+                    ContainerDropItemKind::AmmoBox
+                };
+                out.push((first, Some("health1")));
+                if (next_container_rng(rng) % 2) == 0 {
+                    let second = if (next_container_rng(rng) % 2) == 0 {
+                        ContainerDropItemKind::HealthVial
+                    } else {
+                        ContainerDropItemKind::AmmoBox
+                    };
+                    out.push((second, Some("Health2")));
+                }
             }
             out
+        }
+
+        // Cooked `ObjectGrade_HyperionSmallbox` (`Skel_Hyperion_Misc2`): 1-3 items at `Ammo1..3`.
+        LootContainerMeshHint::HyperionSmallBox => {
+            const SOCKETS: [&str; 3] = ["Ammo1", "Ammo2", "Ammo3"];
+            let cfg = next_container_rng(rng) % 100;
+            if cfg < 50 {
+                // 3x ammo (VeryCommon)
+                SOCKETS
+                    .iter()
+                    .map(|&sock| (ContainerDropItemKind::AmmoBox, Some(sock)))
+                    .collect()
+            } else if cfg < 80 {
+                // 1-3x cash (Common)
+                let count = 1 + (next_container_rng(rng) % 3) as usize;
+                SOCKETS[..count]
+                    .iter()
+                    .map(|&sock| {
+                        (
+                            ContainerDropItemKind::MoneyStack(roll_money_amount(player_level, rng, 10, 24)),
+                            Some(sock),
+                        )
+                    })
+                    .collect()
+            } else if cfg < 95 {
+                // Health + Cash
+                vec![
+                    (ContainerDropItemKind::HealthVial, Some("Ammo1")),
+                    (
+                        ContainerDropItemKind::MoneyStack(roll_money_amount(player_level, rng, 10, 24)),
+                        Some("Ammo2"),
+                    ),
+                ]
+            } else {
+                // Very rare Eridium
+                vec![(ContainerDropItemKind::EridiumBar(1), Some("Ammo1"))]
+            }
+        }
+
+        // Cooked `ObjectGrade_Dumpster`: 2-3 items at `Ammo1`, `Ammo2`, rare 10% `Gun1`/`Gun2`.
+        LootContainerMeshHint::Dumpster => {
+            let first = if (next_container_rng(rng) % 2) == 0 {
+                ContainerDropItemKind::AmmoBox
+            } else {
+                ContainerDropItemKind::MoneyStack(roll_money_amount(player_level, rng, 8, 22))
+            };
+            let second = if (next_container_rng(rng) % 2) == 0 {
+                ContainerDropItemKind::HealthVial
+            } else {
+                ContainerDropItemKind::AmmoBox
+            };
+            let mut out = vec![(first, Some("Ammo1")), (second, Some("Ammo2"))];
+            if (next_container_rng(rng) % 10) == 0 {
+                let gun_sock = if (next_container_rng(rng) % 2) == 0 { "Gun1" } else { "Gun2" };
+                out.push((ContainerDropItemKind::RolledWeapon, Some(gun_sock)));
+            }
+            out
+        }
+
+        // Cooked `HyperionChest` / `TreasureChest` (`EpicChest_RedSnow1stChest` / weapon chests / Golden Chest).
+        LootContainerMeshHint::HyperionChest | LootContainerMeshHint::TreasureChest => {
+            if kind == LootContainerKind::GoldenChest {
+                let second = match next_container_rng(rng) % 3 {
+                    0 => ContainerDropItemKind::RolledWeapon,
+                    1 => ContainerDropItemKind::RolledShield,
+                    _ => ContainerDropItemKind::RolledGrenadeMod,
+                };
+                vec![
+                    (ContainerDropItemKind::RolledWeapon, Some("Gun1")),
+                    (second, Some("Gun2")),
+                ]
+            } else if lower_path.contains("1stchest") || lower_path.contains("redsnow1stchest") {
+                // Cooked `ObjectGrade_TreasureChest_1stChest` (`EpicChest_RedSnow1stChest`):
+                // Gun2 = Shotgun, Ammo1..4 = 4x Shotgun Ammo, Grenade1..2 = 2x Chest Ammo.
+                vec![
+                    (ContainerDropItemKind::RolledWeapon, Some("Gun2")),
+                    (ContainerDropItemKind::AmmoBox, Some("Ammo1")),
+                    (ContainerDropItemKind::AmmoBox, Some("Ammo2")),
+                    (ContainerDropItemKind::AmmoBox, Some("Ammo3")),
+                    (ContainerDropItemKind::AmmoBox, Some("Ammo4")),
+                    (ContainerDropItemKind::AmmoBox, Some("Grenade1")),
+                    (ContainerDropItemKind::AmmoBox, Some("Grenade2")),
+                ]
+            } else {
+                let second = match next_container_rng(rng) % 4 {
+                    0 | 1 => ContainerDropItemKind::RolledWeapon,
+                    2 => ContainerDropItemKind::RolledShield,
+                    _ => ContainerDropItemKind::RolledGrenadeMod,
+                };
+                vec![
+                    (ContainerDropItemKind::RolledWeapon, Some("Gun1")),
+                    (second, Some("Gun2")),
+                    (ContainerDropItemKind::AmmoBox, Some("Ammo1")),
+                    (ContainerDropItemKind::AmmoBox, Some("Ammo2")),
+                    (ContainerDropItemKind::AmmoBox, Some("Ammo3")),
+                    (ContainerDropItemKind::AmmoBox, Some("Ammo4")),
+                ]
+            }
         }
     }
 }
@@ -4654,7 +4902,8 @@ mod loot_container_tests {
         assert!(reg.open_container(999, 8, 7).is_none());
 
         let drops = reg.open_container(1, 8, 1234).expect("first open succeeds");
-        assert_eq!(drops.len(), 2);
+        assert_eq!(drops.len(), 6);
+        assert!(drops.iter().all(|d| d.is_perched && d.velocity == [0.0, 0.0, 0.0] && d.attachment_socket.is_some()));
         assert_eq!(reg.get(1).unwrap().state, LootContainerOpenState::Opening(0.0));
         assert!(reg.get(1).unwrap().loot_spawned);
         assert_eq!(reg.lid_open_fraction(1), 0.0);
@@ -4714,12 +4963,18 @@ mod loot_container_tests {
             for drop in &da {
                 assert!(drop.origin.iter().all(|c| c.is_finite()));
                 assert!(drop.velocity.iter().all(|c| c.is_finite()));
-                assert!(drop.velocity[2] > 0.0, "drop must pop upward for {kind:?}");
+                if kind == LootContainerKind::TrashPile {
+                    assert!(!drop.is_perched(), "BullymongPile drops must be ejected");
+                    assert_eq!(drop.attachment_socket(), None);
+                    assert!(drop.velocity[2] > 0.0, "BullymongPile drop must pop upward");
+                } else {
+                    assert!(drop.is_perched(), "{kind:?} drops must perch stationary on container sockets");
+                    assert_eq!(drop.velocity, [0.0, 0.0, 0.0], "{kind:?} drops must have zero launch velocity");
+                    assert!(drop.attachment_socket().is_some(), "{kind:?} drops must carry cooked socket name");
+                }
             }
             match kind {
-                LootContainerKind::GoldenChest
-                | LootContainerKind::RedWeaponChest
-                | LootContainerKind::WhiteWeaponChest => {
+                LootContainerKind::GoldenChest => {
                     assert_eq!(da.len(), 2);
                     assert!(da.iter().all(|d| matches!(
                         d.item_kind,
@@ -4727,38 +4982,35 @@ mod loot_container_tests {
                             | ContainerDropItemKind::RolledShield
                             | ContainerDropItemKind::RolledGrenadeMod
                     )));
-                    // Distinct spread origins for 2 popped items.
                     assert_ne!(da[0].origin, da[1].origin);
                 }
-                LootContainerKind::AmmoCrate => {
-                    let ammo_n = da
-                        .iter()
-                        .filter(|d| matches!(d.item_kind, ContainerDropItemKind::AmmoBox))
-                        .count();
-                    let gren_n = da
-                        .iter()
-                        .filter(|d| matches!(d.item_kind, ContainerDropItemKind::GrenadePickup))
-                        .count();
-                    assert!((2..=3).contains(&ammo_n));
-                    assert_eq!(gren_n, 1);
-                }
-                LootContainerKind::Locker => {
-                    assert!(da.iter().any(|d| matches!(d.item_kind, ContainerDropItemKind::HealthVial)));
-                    assert!(da.iter().any(|d| matches!(d.item_kind, ContainerDropItemKind::MoneyStack(v) if v > 0)));
+                LootContainerKind::RedWeaponChest | LootContainerKind::WhiteWeaponChest => {
+                    assert!(da.len() >= 2);
+                    assert!(da.iter().any(|d| matches!(d.item_kind, ContainerDropItemKind::RolledWeapon)));
                     assert!(da.iter().any(|d| matches!(d.item_kind, ContainerDropItemKind::AmmoBox)));
                 }
-                LootContainerKind::MoneyBox => {
-                    assert!(da.iter().any(|d| matches!(d.item_kind, ContainerDropItemKind::MoneyStack(v) if v > 0)));
+                LootContainerKind::AmmoCrate => {
+                    assert!((4..=6).contains(&da.len()));
+                    assert!(da.iter().all(|d| matches!(
+                        d.item_kind,
+                        ContainerDropItemKind::AmmoBox | ContainerDropItemKind::HealthVial
+                    )));
                 }
-                LootContainerKind::CardboardBox | LootContainerKind::TrashPile => {
+                LootContainerKind::Locker => {
                     assert!((1..=2).contains(&da.len()));
+                }
+                LootContainerKind::MoneyBox | LootContainerKind::CardboardBox => {
+                    assert_eq!(da.len(), 1);
+                }
+                LootContainerKind::TrashPile => {
+                    assert!((1..=3).contains(&da.len()));
                 }
             }
         }
 
         // Verify MoneyBox produces Eridium on at least some deterministic seeds.
         let mut saw_eridium = false;
-        for seed in 0..64u64 {
+        for seed in 0..128u64 {
             let mut m = LootContainerRegistry::from_placements([LootContainerPlacement {
                 object_path: "Synth.MoneyBox".into(),
                 kind: LootContainerKind::MoneyBox,
@@ -4766,6 +5018,9 @@ mod loot_container_tests {
                 yaw_rad: 0.0,
             }]);
             let drops = m.open_container(1, 10, seed).unwrap();
+            assert_eq!(drops.len(), 1);
+            assert!(drops[0].is_perched);
+            assert_eq!(drops[0].attachment_socket, Some("Ammo1"));
             if drops
                 .iter()
                 .any(|d| matches!(d.item_kind, ContainerDropItemKind::EridiumBar(n) if (1..=4).contains(&n)))
@@ -4775,6 +5030,125 @@ mod loot_container_tests {
             }
         }
         assert!(saw_eridium, "MoneyBox should deterministically roll Eridium on some seeds");
+    }
+
+    #[test]
+    fn hyperion_minibox_smallbox_meshes_classification_and_cooked_socket_tables() {
+        // Swapped mesh/anim regression guard:
+        //   HyperionMinibox  -> Skel_HyperionMiscLocker (1 socket Ammo1)
+        //   HyperionSmallBox -> Skel_Hyperion_Misc2     (3 sockets Ammo1..3)
+        assert_eq!(
+            LootContainerMeshHint::HyperionMinibox.skeletal_mesh_leaves()[0],
+            "Skel_HyperionMiscLocker"
+        );
+        assert_eq!(
+            LootContainerMeshHint::HyperionMinibox.anim_set_leaves()[0],
+            "Anim_HyperionMiscLocker"
+        );
+        assert_eq!(
+            LootContainerMeshHint::HyperionSmallBox.skeletal_mesh_leaves()[0],
+            "Skel_Hyperion_Misc2"
+        );
+        assert_eq!(
+            LootContainerMeshHint::HyperionSmallBox.anim_set_leaves()[0],
+            "Anim_Hyperion_Misc2"
+        );
+        assert_eq!(
+            LootContainerMeshHint::from_hints(
+                &["InteractiveObj_HyperionMinibox".into()],
+                LootContainerKind::MoneyBox,
+            ),
+            LootContainerMeshHint::HyperionMinibox
+        );
+        assert_eq!(
+            LootContainerMeshHint::from_hints(
+                &["InteractiveObj_HyperionSmallbox".into()],
+                LootContainerKind::Locker,
+            ),
+            LootContainerMeshHint::HyperionSmallBox
+        );
+
+        // Hint classification explicitly matches HyperionMinibox and does not misclassify
+        // HyperionSmallbox as CardboardBox.
+        let mini_kind = classify_loot_container_hints(&["InteractiveObj_HyperionMinibox".into()]);
+        assert!(mini_kind.is_some(), "HyperionMinibox must classify as a loot container");
+        let small_kind = classify_loot_container_hints(&["InteractiveObj_HyperionSmallbox".into()]);
+        assert!(small_kind.is_some(), "HyperionSmallbox must classify as a loot container");
+        assert_ne!(
+            small_kind,
+            Some(LootContainerKind::CardboardBox),
+            "HyperionSmallbox must NOT be misclassified as CardboardBox"
+        );
+
+        // StorageLocker rolls stationary 1-2 item configs with exact socket names across seeds.
+        let mut saw_ammo1 = false;
+        let mut saw_gun1 = false;
+        let mut saw_shield = false;
+        let mut saw_grenade = false;
+        let mut saw_combo = false;
+        for seed in 0..300u64 {
+            let mut reg = LootContainerRegistry::from_placements([LootContainerPlacement {
+                object_path: "Synth.StorageLocker_0".into(),
+                kind: LootContainerKind::Locker,
+                pos: [100.0, 200.0, 30.0],
+                yaw_rad: 0.25,
+            }]);
+            let drops = reg.open_container(1, 5, seed).expect("open locker");
+            assert!((1..=2).contains(&drops.len()), "StorageLocker must drop 1-2 items, got {}", drops.len());
+            for d in &drops {
+                assert!(d.is_perched);
+                assert_eq!(d.velocity, [0.0, 0.0, 0.0]);
+                assert!(d.attachment_socket.is_some());
+                match d.attachment_socket {
+                    Some("Ammo1") => saw_ammo1 = true,
+                    Some("Gun1") => saw_gun1 = true,
+                    Some("Shield") => saw_shield = true,
+                    Some("Grenade") => saw_grenade = true,
+                    other => panic!("unexpected StorageLocker socket {other:?}"),
+                }
+            }
+            if drops.len() == 2 {
+                saw_combo = true;
+            }
+        }
+        assert!(saw_ammo1 && saw_gun1 && saw_shield && saw_grenade && saw_combo);
+
+        // BullymongPile rolls ejected drops (`is_perched == false`, `attachment_socket == None`, velocity[2] > 0).
+        let mut pile_reg = LootContainerRegistry::from_placements([LootContainerPlacement {
+            object_path: "Synth.BullymongPile_0".into(),
+            kind: LootContainerKind::TrashPile,
+            pos: [50.0, 60.0, 10.0],
+            yaw_rad: 1.0,
+        }]);
+        let pile_drops = pile_reg.open_container(1, 3, 77).expect("open pile");
+        assert!(!pile_drops.is_empty());
+        for d in &pile_drops {
+            assert!(!d.is_perched);
+            assert_eq!(d.attachment_socket, None);
+            assert!(d.velocity[2] > 0.0);
+        }
+
+        // Dumpster & Toilet are stationary (not ejected) despite sharing TrashPile kind.
+        let mut dumpster_reg = LootContainerRegistry::from_placements([
+            LootContainerPlacement {
+                object_path: "Synth.Dumpster_0".into(),
+                kind: LootContainerKind::TrashPile,
+                pos: [0.0, 0.0, 0.0],
+                yaw_rad: 0.0,
+            },
+            LootContainerPlacement {
+                object_path: "Synth.Toilet_0".into(),
+                kind: LootContainerKind::TrashPile,
+                pos: [100.0, 0.0, 0.0],
+                yaw_rad: 0.0,
+            },
+        ]);
+        let dumpster_drops = dumpster_reg.open_container(1, 5, 11).expect("open dumpster");
+        assert!((2..=3).contains(&dumpster_drops.len()));
+        assert!(dumpster_drops.iter().all(|d| d.is_perched && d.velocity == [0.0, 0.0, 0.0] && d.attachment_socket.is_some()));
+        let toilet_drops = dumpster_reg.open_container(2, 5, 11).expect("open toilet");
+        assert_eq!(toilet_drops.len(), 1);
+        assert!(toilet_drops[0].is_perched && toilet_drops[0].attachment_socket == Some("Ammo1"));
     }
 
     #[test]

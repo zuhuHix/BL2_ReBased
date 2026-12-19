@@ -136,6 +136,9 @@ pub const ERIDIUM_CONTAINER_MESH: &str = "Prop_Pickups.Meshes.EridiumContainer";
 pub const ERIDIUM_CONTAINER_FALLBACK_MATERIAL: &str = "Prop_Pickups.Materials.Eridium_Pickups_Canister";
 pub const ERIDIUM_PICKUP_DIFFUSE_TEXTURE: &str = "Prop_Pickups.Textures.Eridium_Pickups";
 
+pub const CASH_PICKUP_MESH: &str = "Prop_Pickups.Meshes.CashPickup";
+pub const CASH_PICKUP_FALLBACK_MESH: &str = "Prop_Pickups.Meshes.Money_02";
+
 fn normalize_mesh_path_tail(path: &str) -> &str {
     let trimmed = path.trim();
     trimmed.rsplit_once(':').map_or(trimmed, |(_, tail)| tail.trim())
@@ -149,6 +152,8 @@ fn is_known_static_mesh_path(path: &str) -> bool {
         || lower.contains("healthvial")
         || lower.contains("eridiumbar")
         || lower.contains("eridiumcontainer")
+        || lower.contains("cashpickup")
+        || lower.contains("money_02")
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -298,6 +303,30 @@ impl GearVisualSpec {
             gestalt_fragments: Vec::new(),
             skeletal_mesh_path: Some(ERIDIUM_CONTAINER_MESH.to_string()),
             material_path: Some(ERIDIUM_CONTAINER_FALLBACK_MATERIAL.to_string()),
+        }
+    }
+
+    /// Real 3D BL2 Cash Stack `StaticMesh` spec (`Startup.upk` `Prop_Pickups.Meshes.CashPickup`,
+    /// with automatic fallback to `Prop_Pickups.Meshes.Money_02`; **UNVERIFIED** runtime parity).
+    pub fn cash_pickup() -> Self {
+        Self {
+            gestalt_def_path: None,
+            gestalt_mesh_path: None,
+            gestalt_fragments: Vec::new(),
+            skeletal_mesh_path: Some(CASH_PICKUP_MESH.to_string()),
+            material_path: None,
+        }
+    }
+
+    /// Fallback 3D BL2 Cash `StaticMesh` spec (`Startup.upk` `Prop_Pickups.Meshes.Money_02`;
+    /// **UNVERIFIED** runtime parity).
+    pub fn cash_pickup_fallback() -> Self {
+        Self {
+            gestalt_def_path: None,
+            gestalt_mesh_path: None,
+            gestalt_fragments: Vec::new(),
+            skeletal_mesh_path: Some(CASH_PICKUP_FALLBACK_MESH.to_string()),
+            material_path: None,
         }
     }
 
@@ -1271,13 +1300,31 @@ pub fn assemble_gear_visual_with_cache(
             .skeletal_mesh_path
             .as_deref()
             .ok_or_else(|| "gear spec has no skeletal_mesh_path".to_string())?;
-        let native = match load_native_mesh_cached(mesh_path, true, defs, space, prewarmed_startup, base_cache) {
+        let load_non_gestalt =
+            |path: &str,
+             defs: &mut DefStore,
+             space: &mut ObjectSpace,
+             startup_pkg: &mut Option<Arc<Package>>,
+             base_cache: &mut DetMap<String, NativeSkeletalMesh>|
+             -> Result<NativeSkeletalMesh, String> {
+                match load_native_mesh_cached(path, true, defs, space, prewarmed_startup, base_cache) {
+                    Ok(n) => Ok(n),
+                    Err(first_err) if prewarmed_startup.is_some() => Err(first_err),
+                    Err(_) => {
+                        if startup_pkg.is_none() {
+                            *startup_pkg = load_startup();
+                        }
+                        load_native_mesh_cached(path, true, defs, space, startup_pkg.as_deref(), base_cache)
+                    }
+                }
+            };
+        let native = match load_non_gestalt(mesh_path, defs, space, &mut startup_pkg, base_cache) {
             Ok(n) => n,
-            Err(first_err) if prewarmed_startup.is_some() => return Err(first_err),
-            Err(_) => {
-                startup_pkg = load_startup();
-                load_native_mesh_cached(mesh_path, true, defs, space, startup_pkg.as_deref(), base_cache)?
+            Err(primary_err) if mesh_path.eq_ignore_ascii_case(CASH_PICKUP_MESH) => {
+                load_non_gestalt(CASH_PICKUP_FALLBACK_MESH, defs, space, &mut startup_pkg, base_cache)
+                    .map_err(|_| primary_err)?
             }
+            Err(err) => return Err(err),
         };
         native_skeletal_to_assembled(&native)?
     };
@@ -5329,5 +5376,21 @@ mod tests {
             rolled_items.len()
         );
         assert_eq!(assembled_ok, rolled_items.len());
+    }
+
+    #[test]
+    fn cash_pickup_spec_uses_cooked_cash_static_mesh_and_fallback() {
+        let cash = GearVisualSpec::cash_pickup();
+        assert_eq!(cash.skeletal_mesh_path.as_deref(), Some(CASH_PICKUP_MESH));
+        assert_eq!(CASH_PICKUP_MESH, "Prop_Pickups.Meshes.CashPickup");
+        assert!(cash.is_static_mesh());
+        assert!(!cash.is_gestalt());
+        assert!(cash.has_3d_asset());
+
+        let fallback = GearVisualSpec::cash_pickup_fallback();
+        assert_eq!(fallback.skeletal_mesh_path.as_deref(), Some(CASH_PICKUP_FALLBACK_MESH));
+        assert_eq!(CASH_PICKUP_FALLBACK_MESH, "Prop_Pickups.Meshes.Money_02");
+        assert!(fallback.is_static_mesh());
+        assert!(fallback.has_3d_asset());
     }
 }
