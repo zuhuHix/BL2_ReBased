@@ -1669,8 +1669,9 @@ pub const ENEMY_SHIELD_RECHARGE_RATE_FRAC: f32 = 0.20;
 /// Minimum floor normal Z treated as walkable by world encounter AI (HOST STAND-IN, UNVERIFIED in game).
 pub const AI_WALKABLE_FLOOR_Z: f64 = 0.65;
 
-/// Maximum single-step stair/curb climb height (uu) for world encounter AI (HOST STAND-IN, UNVERIFIED in game).
-pub const AI_MAX_STEP_HEIGHT_UU: f64 = 36.0;
+/// Maximum single-step stair/curb climb height (uu) for world encounter AI.
+/// Calibrated to cooked `Default__WillowAIPawn.MaxStepHeight = 70.0` (`WillowGame.upk`; UNVERIFIED live).
+pub const AI_MAX_STEP_HEIGHT_UU: f64 = BL2_AI_MAX_STEP_HEIGHT_UU;
 
 /// Downward floor snap probe distance (uu) while grounded on slopes/stairs (HOST STAND-IN, UNVERIFIED in game).
 pub const AI_FLOOR_SNAP_DOWN_UU: f64 = 64.0;
@@ -1737,6 +1738,196 @@ const AI_LOS_PROBE_SHAPE: Shape = Shape::Capsule {
     radius: 1.0,
     half_height: 1.0,
 };
+
+// ---------------------------------------------------------------------------------------------------------------
+// Wave 5B Lane P5-15: Live-Confirmed & Cooked/Script BL2 Enemy AI Ground-Truth Constants
+// AI-assisted (Antigravity / Gemini 4 Neon). Each constant cites whether it is live-confirmed (`bl-sdk`),
+// cooked/script-read from installed `WillowGame.upk` / `Startup.upk` / `Glacial_Dynamic.upk` /
+// `SouthernShelf_Dynamic.upk` (UNVERIFIED live unless stated), or an UNVERIFIED host tuning guardrail.
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Close-quarters proximity threat radius (uu) within which a den member notices the player without LOS or sight
+/// cone when `dist_3d - collision_radius < 768.0`.
+/// Live-confirmed (`AI_AWARENESS_LIVE.md` sec 0 & 8) and cooked `GD_Globals.General.Globals.AICloseThreatRadius` (`Startup.upk`).
+pub const BL2_AI_CLOSE_THREAT_RADIUS_UU: f64 = 768.0;
+
+/// Cosine threshold of the AI forward sight view cone (`cos(90 deg) ~ -4.371e-8`, front half-plane).
+/// Live-confirmed (`AI_AWARENESS_LIVE.md` sec 0 & 8: `WillowMind.SightViewCone`).
+pub const BL2_AI_SIGHT_VIEW_CONE_COS: f64 = -4.371e-8;
+
+/// Nearby-target priority falloff radius (uu) (`TargetIteratorPrioritizeNearbyTarget.MaxDistance = 4096`).
+/// Live-confirmed (`AI_MELEE_TARGETING_LIVE.md` sec 2 & 3.2).
+pub const BL2_AI_TARGET_SEARCH_RADIUS_UU: f64 = 4096.0;
+
+/// AI component target/state update cadence (seconds).
+/// Live-confirmed (`AI_MELEE_TARGETING_LIVE.md` sec 3.1: `AIComponent.UpdateRate = 0.2`).
+pub const BL2_AI_UPDATE_RATE_SEC: f32 = 0.2;
+
+/// Minimum aggro elapsed seconds before `WillowMind.IsAwareOfTarget` flips true after a level 2/3 stamp.
+/// Live-confirmed (`AI_AWARENESS_LIVE.md` sec 2 & 8: `MinAggroTimeToConsiderAwareOfTarget = 0.1`).
+pub const BL2_AI_MIN_AGGRO_AWARE_TIME_SEC: f32 = 0.1;
+
+/// Bullymong den engagement forget duration (seconds) after sight/proximity threat stops refreshing.
+/// Live-confirmed (`AI_AWARENESS_LIVE.md` sec 2 & 8) and cooked `GD_AI_DenDef.AIDenDef_PrimalBeast.MinEngagementTime`.
+pub const BL2_DEN_MIN_ENGAGEMENT_TIME_BULLYMONG_SEC: f32 = 10.0;
+
+/// Bullymong den provoked forget duration (seconds) after taking damage (`NotifyAttackedBy`).
+/// Live-confirmed (`AI_AWARENESS_LIVE.md` sec 2, 3 & 8) and cooked `GD_AI_DenDef.AIDenDef_PrimalBeast.MinProvokedTime`.
+pub const BL2_DEN_MIN_PROVOKED_TIME_BULLYMONG_SEC: f32 = 25.0;
+
+/// Bandit den engagement forget duration (seconds; cooked `Default__WillowAIDenDefinition.MinEngagementTime`,
+/// `WillowGame.upk`; inherited by `GD_AI_DenDef.AIDenDef_Bandits`; UNVERIFIED live).
+pub const BL2_DEN_MIN_ENGAGEMENT_TIME_BANDIT_SEC: f32 = 5.0;
+
+/// Bandit den provoked forget duration (seconds; cooked `Default__WillowAIDenDefinition.MinProvokedTime`,
+/// `WillowGame.upk`; inherited by `GD_AI_DenDef.AIDenDef_Bandits`; UNVERIFIED live).
+pub const BL2_DEN_MIN_PROVOKED_TIME_BANDIT_SEC: f32 = 15.0;
+
+/// Cooked AI pawn step-up ceiling (`Default__WillowAIPawn.MaxStepHeight = 70.0`, `WillowGame.upk`; UNVERIFIED live).
+pub const BL2_AI_MAX_STEP_HEIGHT_UU: f64 = 70.0;
+
+/// Adult Bullymong melee telegraph windup from `Attack` trigger to `MeleeAttack` hit frame (seconds).
+/// Live-confirmed mean `0.4103 s` over 35 swings (`AI_MELEE_TARGETING_LIVE.md` sec 4).
+pub const BL2_BULLYMONG_MELEE_WINDUP_SEC: f32 = 0.41;
+
+/// Adult Bullymong median interval between successive close-melee swings (seconds).
+/// Live-confirmed median `1.249 s` over 35 swings (`AI_MELEE_TARGETING_LIVE.md` sec 4).
+pub const BL2_BULLYMONG_MELEE_INTERVAL_SEC: f32 = 1.25;
+
+/// Bullymong leap take-off launch windup duration (`Attack_Leap_Start` / `Leap_Start` clip length, seconds).
+/// Cooked (`NATIVE_AI_LEAP_THROW.md` sec 3.1; UNVERIFIED live).
+pub const BL2_BULLYMONG_LEAP_LAUNCH_WINDUP_SEC: f32 = 0.833;
+
+/// Bullymong adult leap landing recovery duration (`Attack_Leap_End` clip length, seconds).
+/// Cooked (`NATIVE_AI_LEAP_THROW.md` sec 3.1; UNVERIFIED live).
+pub const BL2_BULLYMONG_LEAP_LAND_RECOVERY_SEC: f32 = 1.233;
+
+/// Bullymong adult/baby leap launch speed (uu/s; cooked `Action_LeapAtTarget.Options.Speed`, `NATIVE_AI_LEAP_THROW.md` sec 3.2; UNVERIFIED live).
+pub const BL2_BULLYMONG_LEAP_SPEED_ADULT_UU_S: f64 = 2500.0;
+
+/// Bullymong regular leap launch speed (uu/s; cooked `Action_LeapAtTarget.Options.Speed`, `NATIVE_AI_LEAP_THROW.md` sec 3.2; UNVERIFIED live).
+pub const BL2_BULLYMONG_LEAP_SPEED_REGULAR_UU_S: f64 = 2000.0;
+
+/// Bullymong adult/regular leap launch angle fraction (`0.4 * 90 = 36 deg` on flat ground; cooked `Action_LeapAtTarget`; UNVERIFIED live).
+pub const BL2_BULLYMONG_LEAP_ANGLE_PCT_ADULT: f64 = 0.4;
+
+/// Bullymong baby leap launch angle fraction (`0.45 * 90 = 40.5 deg` on flat ground; cooked `Action_LeapAtTarget`; UNVERIFIED live).
+pub const BL2_BULLYMONG_LEAP_ANGLE_PCT_BABY: f64 = 0.45;
+
+/// Bullymong leap landing AoE slam radius (uu; cooked `MeleeDef_PrimalBeast_RadiusLeap.DamageRadius = 320`, `Glacial_Dynamic.upk`; UNVERIFIED live).
+pub const BL2_BULLYMONG_LEAP_LANDING_RADIUS_UU: f64 = 320.0;
+
+/// Bullymong thrown ice-rock speed (uu/s; cooked `NATIVE_AI_LEAP_THROW.md` sec 4.2; UNVERIFIED live).
+pub const BL2_BULLYMONG_ROCK_SPEED_UU_S: f64 = 2000.0;
+
+/// Bullymong thrown ice-rock launch angle fraction (`0.3 * 90 = 27 deg` on flat ground; cooked `NATIVE_AI_LEAP_THROW.md` sec 4.2; UNVERIFIED live).
+pub const BL2_BULLYMONG_ROCK_ANGLE_PCT: f64 = 0.3;
+
+/// Bullymong injured-crawl health threshold (`BodyClass_PrimalBeast*.InjuredHealthPct = 0.20`, `Glacial_Dynamic.upk`; UNVERIFIED live).
+pub const BL2_BULLYMONG_INJURED_HEALTH_PCT: f32 = 0.20;
+
+/// Bullymong injured-crawl speed multiplier (`InjuredStance0.SpeedScale = 0.50`, `Glacial_Dynamic.upk`; UNVERIFIED live).
+pub const BL2_BULLYMONG_INJURED_SPEED_SCALE: f32 = 0.50;
+
+/// Minimum stagger recovery rest time (seconds; cooked `Default__StaggerDefinition.StaggeredRestTimeMin = 0.5`, `WillowGame.upk`; UNVERIFIED live).
+pub const BL2_STAGGER_REST_TIME_MIN_SEC: f32 = 0.5;
+
+/// Maximum stagger recovery rest time (seconds; cooked `Default__StaggerDefinition.StaggeredRestTimeMax = 3.0`, `WillowGame.upk`; UNVERIFIED live).
+pub const BL2_STAGGER_REST_TIME_MAX_SEC: f32 = 3.0;
+
+/// Stagger gravity magnitude (uu/s^2; cooked `StaggerDef_{PrimalBeastShared,MarauderShared,Psycho,NomadShared}.StaggeredGravity = -1000`; UNVERIFIED live).
+pub const BL2_STAGGER_GRAVITY_UU_S2: f64 = 1000.0;
+
+/// Default AI weapon burst shot count bounds (`Default__WeaponTypeDefinition.AIBurstCount = 3..=5`, `WillowGame.upk`; UNVERIFIED live).
+pub const BL2_BANDIT_BURST_COUNT_MIN: u32 = 3;
+pub const BL2_BANDIT_BURST_COUNT_MAX: u32 = 5;
+
+/// Default AI inter-burst delay bounds (seconds; `Default__WeaponTypeDefinition.AIBurstDelay = 0.1..=1.0`, `WillowGame.upk`; UNVERIFIED live).
+pub const BL2_BANDIT_BURST_DELAY_MIN_SEC: f32 = 0.1;
+pub const BL2_BANDIT_BURST_DELAY_MAX_SEC: f32 = 1.0;
+
+/// Bandit assault rifle intra-burst shot interval (seconds; cooked `WT_Bandit_AssaultRifle.FireRate = 0.15`, `Startup.upk`; UNVERIFIED live).
+pub const BL2_BANDIT_AR_FIRE_INTERVAL_SEC: f32 = 0.15;
+
+/// Bandit pistol intra-burst shot interval (seconds; cooked `WeaponType_Bandit_Pistol.FireRate = 0.23`, `Startup.upk`; UNVERIFIED live).
+pub const BL2_BANDIT_PISTOL_FIRE_INTERVAL_SEC: f32 = 0.23;
+
+/// Marauder cover-idle and cover-fire timing minimums (seconds; cooked `BodyClass_MarauderShared.CoverIdleTime = 6..12`,
+/// `CoverFireTime = 4..6`, `SouthernShelf_Dynamic.upk`; UNVERIFIED live).
+pub const BL2_BANDIT_COVER_IDLE_MIN_SEC: f32 = 6.0;
+pub const BL2_BANDIT_COVER_FIRE_MIN_SEC: f32 = 4.0;
+
+/// Default AI suppression fire duration (seconds; cooked `Default__WillowAIDefinition.SuppressionFireTime = 3.0`, `WillowGame.upk`; UNVERIFIED live).
+pub const BL2_BANDIT_SUPPRESSION_TIME_SEC: f32 = 3.0;
+
+/// Captain Flynt incendiary impact/DoT damage multiplier (95% fire resistance; cooked
+/// `GD_Flynt.Character.CharClass_Flynt.BaseIncendiaryDamageModifiers.ResistanceToImpact = 0.05`,
+/// `SouthernShelf_Dynamic.upk`; UNVERIFIED live).
+pub const BL2_FLYNT_FIRE_RESISTANCE_MULT: f32 = 0.05;
+
+/// Live-confirmed Phaselock bob vertical sine amplitude (uu; `REALGAME_GROUND_TRUTH.md`, `0.001 uu` RMS over 435 frames).
+pub const BL2_PHASELOCK_BOB_AMPLITUDE_UU: f64 = 30.0;
+
+/// Live-confirmed Phaselock bob angular frequency (`0.5 * PI` rad/s -> 4.0 s period; `REALGAME_GROUND_TRUTH.md`).
+pub const BL2_PHASELOCK_BOB_FREQ_RAD_PER_SEC: f64 = std::f64::consts::FRAC_PI_2;
+
+/// Live-confirmed Phaselock bob `VInterpTo` smoothing speed (`1.0`; `REALGAME_GROUND_TRUTH.md`).
+pub const BL2_PHASELOCK_BOB_INTERP_SPEED: f64 = 1.0;
+
+/// Cooked & host-calibrated combat archetype profile for [`WorldEnemyKind`] (Wave 5B lane P5-15).
+/// Speeds, leap bands, burst counts, injured thresholds, fire resistance, and forget timers come from
+/// installed `.upk` data / live observations where cited; per-host windup/lunge/stagger thresholds remain
+/// `UNVERIFIED` host tuning unless explicitly noted.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EnemyCombatArchetypeProfile {
+    /// Telegraphed melee windup duration before strike connects (seconds; Bullymong Adult `0.41 s` live-confirmed,
+    /// others UNVERIFIED host tuning).
+    pub melee_windup_sec: f32,
+    /// Forward lunge speed multiplier during melee windup (UNVERIFIED host tuning; Flynt sprint `2.5x` cooked).
+    pub melee_lunge_speed_mult: f32,
+    /// Post-swing recovery cooldown (seconds; Bullymong Adult interval `1.25 s` live-confirmed).
+    pub melee_recovery_sec: f32,
+    /// True if this archetype performs ballistic gap-closing leaps (cooked `Action_LeapAtTarget`).
+    pub can_leap: bool,
+    /// Minimum horizontal distance (uu) to initiate a leap (cooked `Action_LeapAtTarget` range).
+    pub leap_min_range_uu: f64,
+    /// Maximum horizontal distance (uu) to initiate a leap (cooked `Action_LeapAtTarget` range).
+    pub leap_max_range_uu: f64,
+    /// Launch windup duration before leaving ground (seconds; cooked `Attack_Leap_Start = 0.833 s`).
+    pub leap_launch_windup_sec: f32,
+    /// Leap launch speed (uu/s; cooked `2500` adult/baby, `2000` regular/default).
+    pub leap_speed_uu_s: f64,
+    /// Leap launch angle fraction (`0.4` adult/Flynt, `0.45` baby; cooked `Action_LeapAtTarget`).
+    pub leap_angle_pct: f64,
+    /// Cooldown between leaps (seconds; UNVERIFIED host stand-in spacing for `AIResource_Leap`).
+    pub leap_cooldown_sec: f32,
+    /// Shots per ranged weapon burst (cooked `AIBurstCount = 3..5`, `Action_AttackLoop` on Boom/Flynt).
+    pub ranged_burst_shots: u32,
+    /// Time between shots inside a single burst (seconds; cooked `WT_Bandit_AssaultRifle.FireRate = 0.15`).
+    pub ranged_burst_shot_interval_sec: f32,
+    /// Recovery pause between consecutive bursts (seconds; within cooked `AIBurstDelay = 0.1..1.0`).
+    pub ranged_burst_pause_sec: f32,
+    /// Preferred minimum standoff fraction of `attack_range_uu` for ranged archetypes (UNVERIFIED).
+    pub preferred_range_min_frac: f64,
+    /// Preferred maximum standoff fraction of `attack_range_uu` for ranged archetypes (UNVERIFIED).
+    pub preferred_range_max_frac: f64,
+    /// Single-hit damage fraction of `max_hp` triggering stagger/flinch (UNVERIFIED host tuning).
+    pub stagger_damage_threshold_frac: f32,
+    /// Stagger interrupt duration (seconds; anchored to cooked `StaggeredRestTimeMin = 0.5 s`, UNVERIFIED split).
+    pub stagger_duration_sec: f32,
+    /// Post-stagger immunity window preventing infinite stun-lock (seconds; UNVERIFIED host tuning).
+    pub stagger_immunity_sec: f32,
+    /// Health fraction below which Bullymongs enter injured crawl (`0.20` cooked; `0.0` on Psycho/Flynt).
+    pub injured_health_pct: f32,
+    /// Movement speed scale while in injured crawl (`0.50` cooked on Bullymongs).
+    pub injured_speed_scale: f32,
+    /// Incoming Fire elemental multiplier (`0.05` cooked on `CharClass_Flynt`, `1.0` otherwise).
+    pub fire_damage_resistance_mult: f32,
+    /// Seconds without LOS before unprovoked combat breaks off to leash (live-confirmed `10 s` Bullymong, cooked `5 s` Bandit).
+    pub den_engagement_forget_sec: f32,
+    /// Seconds without LOS before provoked combat breaks off to leash (live-confirmed `25 s` Bullymong, cooked `15 s` Bandit).
+    pub den_provoked_forget_sec: f32,
+}
 
 /// Elemental damage-over-time category for world combat encounters (HOST STAND-IN, UNVERIFIED in game).
 #[non_exhaustive]
@@ -1834,17 +2025,29 @@ impl WorldEnemyKind {
         }
     }
 
-    /// Base movement speed in Unreal units per second (HOST STAND-IN combat tuning, UNVERIFIED in game).
+    /// Base movement speed in Unreal units per second.
+    /// Bullymong, Psycho, Marauder, Knuckle Dragger, Boom Bewm, and Captain Flynt speeds are calibrated from
+    /// cooked `AIClassDefinition.GroundSpeed` & `RunStance0.SpeedScale` in `Glacial_Dynamic.upk` and
+    /// `SouthernShelf_Dynamic.upk` (UNVERIFIED live); SkagPup and LoaderBot remain UNVERIFIED host stand-ins.
     pub fn move_speed_uu(self) -> f32 {
         match self {
-            WorldEnemyKind::BullymongMonglet => 340.0,
-            WorldEnemyKind::BullymongAdult => 310.0,
-            WorldEnemyKind::PsychoMelee => 360.0,
-            WorldEnemyKind::MarauderRanged => 260.0,
-            WorldEnemyKind::BossKnuckleDragger => 330.0,
-            WorldEnemyKind::BossBoomBewm => 250.0,
-            WorldEnemyKind::BossCaptainFlynt => 275.0,
+            // Cooked `CharClass_PrimalBeastBaby.GroundSpeed = 300`, `RunStance0 = 1.0`.
+            WorldEnemyKind::BullymongMonglet => 300.0,
+            // Cooked `CharClass_PrimalBeast.GroundSpeed = 500 * RunStance0.SpeedScale 0.75 = 375`.
+            WorldEnemyKind::BullymongAdult => 375.0,
+            // Cooked `CharClass_Psycho.GroundSpeed = 622`, `RunStance0 = 1.0`.
+            WorldEnemyKind::PsychoMelee => 622.0,
+            // Cooked `CharClass_Marauder{Grunt,Regular,Midget}.GroundSpeed = 400`.
+            WorldEnemyKind::MarauderRanged => 400.0,
+            // Cooked `CharClass_PrimalBeast_KnuckleDragger.GroundSpeed = 500`.
+            WorldEnemyKind::BossKnuckleDragger => 500.0,
+            // Composite midpoint of cooked `CharClass_Boom = 300` and `CharClass_BoomBoom = 400`.
+            WorldEnemyKind::BossBoomBewm => 350.0,
+            // Cooked `CharClass_Flynt.GroundSpeed = 350`.
+            WorldEnemyKind::BossCaptainFlynt => 350.0,
+            // HOST STAND-IN, UNVERIFIED in game.
             WorldEnemyKind::SkagPup => 350.0,
+            // HOST STAND-IN, UNVERIFIED in game.
             WorldEnemyKind::LoaderBot => 230.0,
         }
     }
@@ -1950,14 +2153,17 @@ impl WorldEnemyKind {
         matches!(self, WorldEnemyKind::LoaderBot)
     }
 
-    /// Time between successive attacks in seconds (HOST STAND-IN combat tuning, UNVERIFIED in game).
+    /// Time between successive attacks in seconds.
+    /// `BullymongAdult` (`1.25 s`) is live-confirmed (`AI_MELEE_TARGETING_LIVE.md` sec 4, median `1.249 s`);
+    /// `MarauderRanged` (`0.85 s`) lies inside cooked `AIBurstDelay = 0.1..1.0` (`WillowGame.upk`);
+    /// remaining values are UNVERIFIED host tuning.
     pub fn attack_cooldown_sec(self) -> f32 {
         match self {
-            WorldEnemyKind::BullymongMonglet => 1.1,
-            WorldEnemyKind::BullymongAdult => 1.35,
-            WorldEnemyKind::PsychoMelee => 0.95,
+            WorldEnemyKind::BullymongMonglet => 1.05,
+            WorldEnemyKind::BullymongAdult => BL2_BULLYMONG_MELEE_INTERVAL_SEC,
+            WorldEnemyKind::PsychoMelee => 0.90,
             WorldEnemyKind::MarauderRanged => 0.85,
-            WorldEnemyKind::BossKnuckleDragger => 1.45,
+            WorldEnemyKind::BossKnuckleDragger => 1.35,
             WorldEnemyKind::BossBoomBewm => 1.15,
             WorldEnemyKind::BossCaptainFlynt => 0.90,
             WorldEnemyKind::SkagPup => 1.0,
@@ -2029,6 +2235,269 @@ impl WorldEnemyKind {
             WorldEnemyKind::BullymongAdult => 4.6,
             WorldEnemyKind::BullymongMonglet => 5.2,
             _ => 0.0,
+        }
+    }
+
+    /// True for archetypes equipped with ballistic gap-closing leaps (cooked `Action_LeapAtTarget` on
+    /// Bullymongs, Knuckle Dragger, and Captain Flynt; SkagPup UNVERIFIED host stand-in).
+    pub fn can_leap(self) -> bool {
+        matches!(
+            self,
+            WorldEnemyKind::BullymongMonglet
+                | WorldEnemyKind::BullymongAdult
+                | WorldEnemyKind::BossKnuckleDragger
+                | WorldEnemyKind::BossCaptainFlynt
+                | WorldEnemyKind::SkagPup
+        )
+    }
+
+    /// Archetype-specific Fire elemental damage resistance multiplier.
+    /// Captain Flynt has cooked `0.05` (`95%` fire resistance; `CharClass_Flynt.BaseIncendiaryDamageModifiers` in
+    /// `SouthernShelf_Dynamic.upk`; UNVERIFIED live). All other archetypes default to `1.0`.
+    pub fn fire_damage_multiplier(self) -> f32 {
+        match self {
+            WorldEnemyKind::BossCaptainFlynt => BL2_FLYNT_FIRE_RESISTANCE_MULT,
+            _ => 1.0,
+        }
+    }
+
+    /// Returns the cooked/live-calibrated combat archetype profile for this enemy kind (Wave 5B lane P5-15).
+    pub fn combat_profile(self) -> EnemyCombatArchetypeProfile {
+        match self {
+            WorldEnemyKind::BullymongMonglet => EnemyCombatArchetypeProfile {
+                melee_windup_sec: 0.34,
+                melee_lunge_speed_mult: 1.25,
+                melee_recovery_sec: 1.05,
+                can_leap: true,
+                // Cooked `AIDef_PrimalBeastBaby`: leap band 480..2048, speed 2500, angle 0.45.
+                leap_min_range_uu: 480.0,
+                leap_max_range_uu: 2048.0,
+                leap_launch_windup_sec: BL2_BULLYMONG_LEAP_LAUNCH_WINDUP_SEC,
+                leap_speed_uu_s: BL2_BULLYMONG_LEAP_SPEED_ADULT_UU_S,
+                leap_angle_pct: BL2_BULLYMONG_LEAP_ANGLE_PCT_BABY,
+                leap_cooldown_sec: 5.0,
+                ranged_burst_shots: 0,
+                ranged_burst_shot_interval_sec: 0.0,
+                ranged_burst_pause_sec: 0.0,
+                preferred_range_min_frac: 0.0,
+                preferred_range_max_frac: 0.0,
+                stagger_damage_threshold_frac: 0.18,
+                stagger_duration_sec: BL2_STAGGER_REST_TIME_MIN_SEC,
+                stagger_immunity_sec: 2.0,
+                injured_health_pct: BL2_BULLYMONG_INJURED_HEALTH_PCT,
+                injured_speed_scale: BL2_BULLYMONG_INJURED_SPEED_SCALE,
+                fire_damage_resistance_mult: 1.0,
+                den_engagement_forget_sec: BL2_DEN_MIN_ENGAGEMENT_TIME_BULLYMONG_SEC,
+                den_provoked_forget_sec: BL2_DEN_MIN_PROVOKED_TIME_BULLYMONG_SEC,
+            },
+            WorldEnemyKind::BullymongAdult => EnemyCombatArchetypeProfile {
+                // Live-confirmed `AI_MELEE_TARGETING_LIVE.md` sec 4: windup 0.41 s, interval 1.25 s.
+                melee_windup_sec: BL2_BULLYMONG_MELEE_WINDUP_SEC,
+                melee_lunge_speed_mult: 1.30,
+                melee_recovery_sec: BL2_BULLYMONG_MELEE_INTERVAL_SEC,
+                can_leap: true,
+                // Cooked `AIDef_PrimalBeastAdult`: leap band 1024..2048, speed 2500, angle 0.40.
+                leap_min_range_uu: 1024.0,
+                leap_max_range_uu: 2048.0,
+                leap_launch_windup_sec: BL2_BULLYMONG_LEAP_LAUNCH_WINDUP_SEC,
+                leap_speed_uu_s: BL2_BULLYMONG_LEAP_SPEED_ADULT_UU_S,
+                leap_angle_pct: BL2_BULLYMONG_LEAP_ANGLE_PCT_ADULT,
+                leap_cooldown_sec: 5.5,
+                ranged_burst_shots: 0,
+                ranged_burst_shot_interval_sec: 0.0,
+                ranged_burst_pause_sec: 0.0,
+                preferred_range_min_frac: 0.0,
+                preferred_range_max_frac: 0.0,
+                stagger_damage_threshold_frac: 0.22,
+                stagger_duration_sec: 0.65,
+                stagger_immunity_sec: 2.5,
+                injured_health_pct: BL2_BULLYMONG_INJURED_HEALTH_PCT,
+                injured_speed_scale: BL2_BULLYMONG_INJURED_SPEED_SCALE,
+                fire_damage_resistance_mult: 1.0,
+                den_engagement_forget_sec: BL2_DEN_MIN_ENGAGEMENT_TIME_BULLYMONG_SEC,
+                den_provoked_forget_sec: BL2_DEN_MIN_PROVOKED_TIME_BULLYMONG_SEC,
+            },
+            WorldEnemyKind::PsychoMelee => EnemyCombatArchetypeProfile {
+                melee_windup_sec: 0.32,
+                melee_lunge_speed_mult: 1.15,
+                melee_recovery_sec: 0.90,
+                can_leap: false,
+                leap_min_range_uu: 0.0,
+                leap_max_range_uu: 0.0,
+                leap_launch_windup_sec: 0.0,
+                leap_speed_uu_s: 0.0,
+                leap_angle_pct: 0.0,
+                leap_cooldown_sec: 0.0,
+                ranged_burst_shots: 0,
+                ranged_burst_shot_interval_sec: 0.0,
+                ranged_burst_pause_sec: 0.0,
+                preferred_range_min_frac: 0.0,
+                preferred_range_max_frac: 0.0,
+                stagger_damage_threshold_frac: 0.20,
+                stagger_duration_sec: BL2_STAGGER_REST_TIME_MIN_SEC,
+                stagger_immunity_sec: 2.2,
+                // Cooked `CharClass_Psycho.InjuredHealthPct = 0.0` (Psychos never crawl).
+                injured_health_pct: 0.0,
+                injured_speed_scale: 1.0,
+                fire_damage_resistance_mult: 1.0,
+                den_engagement_forget_sec: BL2_DEN_MIN_ENGAGEMENT_TIME_BANDIT_SEC,
+                den_provoked_forget_sec: BL2_DEN_MIN_PROVOKED_TIME_BANDIT_SEC,
+            },
+            WorldEnemyKind::MarauderRanged => EnemyCombatArchetypeProfile {
+                melee_windup_sec: 0.35,
+                melee_lunge_speed_mult: 1.0,
+                melee_recovery_sec: 0.85,
+                can_leap: false,
+                leap_min_range_uu: 0.0,
+                leap_max_range_uu: 0.0,
+                leap_launch_windup_sec: 0.0,
+                leap_speed_uu_s: 0.0,
+                leap_angle_pct: 0.0,
+                leap_cooldown_sec: 0.0,
+                // Cooked `AIBurstCount = 3..=5`, `WT_Bandit_AssaultRifle.FireRate = 0.15`, `AIBurstDelay = 0.1..=1.0`.
+                ranged_burst_shots: 4,
+                ranged_burst_shot_interval_sec: BL2_BANDIT_AR_FIRE_INTERVAL_SEC,
+                ranged_burst_pause_sec: 0.85,
+                preferred_range_min_frac: 0.35,
+                preferred_range_max_frac: 0.85,
+                stagger_damage_threshold_frac: 0.20,
+                stagger_duration_sec: BL2_STAGGER_REST_TIME_MIN_SEC,
+                stagger_immunity_sec: 2.2,
+                injured_health_pct: 0.0,
+                injured_speed_scale: 1.0,
+                fire_damage_resistance_mult: 1.0,
+                den_engagement_forget_sec: BL2_DEN_MIN_ENGAGEMENT_TIME_BANDIT_SEC,
+                den_provoked_forget_sec: BL2_DEN_MIN_PROVOKED_TIME_BANDIT_SEC,
+            },
+            WorldEnemyKind::BossKnuckleDragger => EnemyCombatArchetypeProfile {
+                melee_windup_sec: 0.48,
+                melee_lunge_speed_mult: 1.35,
+                melee_recovery_sec: 1.35,
+                can_leap: true,
+                // Cooked `AIDef_PrimalBeast_KnuckleDragger`: leap range 1024..6144, speed 2500, angle 0.40.
+                leap_min_range_uu: 1024.0,
+                leap_max_range_uu: 6144.0,
+                leap_launch_windup_sec: BL2_BULLYMONG_LEAP_LAUNCH_WINDUP_SEC,
+                leap_speed_uu_s: BL2_BULLYMONG_LEAP_SPEED_ADULT_UU_S,
+                leap_angle_pct: BL2_BULLYMONG_LEAP_ANGLE_PCT_ADULT,
+                leap_cooldown_sec: 6.0,
+                ranged_burst_shots: 0,
+                ranged_burst_shot_interval_sec: 0.0,
+                ranged_burst_pause_sec: 0.0,
+                preferred_range_min_frac: 0.0,
+                preferred_range_max_frac: 0.0,
+                stagger_damage_threshold_frac: 0.30,
+                stagger_duration_sec: 0.70,
+                stagger_immunity_sec: 4.5,
+                injured_health_pct: BL2_BULLYMONG_INJURED_HEALTH_PCT,
+                injured_speed_scale: BL2_BULLYMONG_INJURED_SPEED_SCALE,
+                fire_damage_resistance_mult: 1.0,
+                den_engagement_forget_sec: BL2_DEN_MIN_ENGAGEMENT_TIME_BULLYMONG_SEC,
+                den_provoked_forget_sec: BL2_DEN_MIN_PROVOKED_TIME_BULLYMONG_SEC,
+            },
+            WorldEnemyKind::BossBoomBewm => EnemyCombatArchetypeProfile {
+                melee_windup_sec: 0.42,
+                melee_lunge_speed_mult: 1.0,
+                melee_recovery_sec: 1.15,
+                can_leap: false,
+                leap_min_range_uu: 0.0,
+                leap_max_range_uu: 0.0,
+                leap_launch_windup_sec: 0.0,
+                leap_speed_uu_s: 0.0,
+                leap_angle_pct: 0.0,
+                leap_cooldown_sec: 0.0,
+                ranged_burst_shots: 3,
+                ranged_burst_shot_interval_sec: BL2_BANDIT_PISTOL_FIRE_INTERVAL_SEC,
+                ranged_burst_pause_sec: 1.15,
+                preferred_range_min_frac: 0.40,
+                preferred_range_max_frac: 0.88,
+                stagger_damage_threshold_frac: 0.30,
+                stagger_duration_sec: 0.60,
+                stagger_immunity_sec: 4.5,
+                injured_health_pct: 0.0,
+                injured_speed_scale: 1.0,
+                fire_damage_resistance_mult: 1.0,
+                den_engagement_forget_sec: BL2_DEN_MIN_ENGAGEMENT_TIME_BANDIT_SEC,
+                den_provoked_forget_sec: BL2_DEN_MIN_PROVOKED_TIME_BANDIT_SEC,
+            },
+            WorldEnemyKind::BossCaptainFlynt => EnemyCombatArchetypeProfile {
+                melee_windup_sec: 0.40,
+                // Cooked `CharClass_Flynt.SprintStance0 = 2.5`; scaled conservatively for melee lunge.
+                melee_lunge_speed_mult: 1.40,
+                melee_recovery_sec: 0.90,
+                can_leap: true,
+                // Cooked `AIDef_Flynt.Action_LeapAtTarget`: band 1024..2048.
+                leap_min_range_uu: 1024.0,
+                leap_max_range_uu: 2048.0,
+                leap_launch_windup_sec: BL2_BULLYMONG_LEAP_LAUNCH_WINDUP_SEC,
+                leap_speed_uu_s: BL2_BULLYMONG_LEAP_SPEED_REGULAR_UU_S,
+                leap_angle_pct: BL2_BULLYMONG_LEAP_ANGLE_PCT_ADULT,
+                leap_cooldown_sec: 7.0,
+                ranged_burst_shots: 4,
+                ranged_burst_shot_interval_sec: 0.20,
+                ranged_burst_pause_sec: 0.90,
+                preferred_range_min_frac: 0.30,
+                preferred_range_max_frac: 0.85,
+                stagger_damage_threshold_frac: 0.35,
+                stagger_duration_sec: 0.60,
+                stagger_immunity_sec: 5.0,
+                // Cooked `CharClass_Flynt.InjuredHealthPct = 0.0`.
+                injured_health_pct: 0.0,
+                injured_speed_scale: 1.0,
+                fire_damage_resistance_mult: BL2_FLYNT_FIRE_RESISTANCE_MULT,
+                den_engagement_forget_sec: BL2_DEN_MIN_ENGAGEMENT_TIME_BANDIT_SEC,
+                den_provoked_forget_sec: BL2_DEN_MIN_PROVOKED_TIME_BANDIT_SEC,
+            },
+            WorldEnemyKind::SkagPup => EnemyCombatArchetypeProfile {
+                melee_windup_sec: 0.30,
+                melee_lunge_speed_mult: 1.25,
+                melee_recovery_sec: 1.0,
+                can_leap: true,
+                leap_min_range_uu: 420.0,
+                leap_max_range_uu: 1200.0,
+                leap_launch_windup_sec: 0.65,
+                leap_speed_uu_s: BL2_BULLYMONG_LEAP_SPEED_REGULAR_UU_S,
+                leap_angle_pct: BL2_BULLYMONG_LEAP_ANGLE_PCT_ADULT,
+                leap_cooldown_sec: 5.0,
+                ranged_burst_shots: 0,
+                ranged_burst_shot_interval_sec: 0.0,
+                ranged_burst_pause_sec: 0.0,
+                preferred_range_min_frac: 0.0,
+                preferred_range_max_frac: 0.0,
+                stagger_damage_threshold_frac: 0.18,
+                stagger_duration_sec: BL2_STAGGER_REST_TIME_MIN_SEC,
+                stagger_immunity_sec: 2.0,
+                injured_health_pct: 0.0,
+                injured_speed_scale: 1.0,
+                fire_damage_resistance_mult: 1.0,
+                den_engagement_forget_sec: BL2_DEN_MIN_ENGAGEMENT_TIME_BULLYMONG_SEC,
+                den_provoked_forget_sec: BL2_DEN_MIN_PROVOKED_TIME_BULLYMONG_SEC,
+            },
+            WorldEnemyKind::LoaderBot => EnemyCombatArchetypeProfile {
+                melee_windup_sec: 0.45,
+                melee_lunge_speed_mult: 1.0,
+                melee_recovery_sec: 1.05,
+                can_leap: false,
+                leap_min_range_uu: 0.0,
+                leap_max_range_uu: 0.0,
+                leap_launch_windup_sec: 0.0,
+                leap_speed_uu_s: 0.0,
+                leap_angle_pct: 0.0,
+                leap_cooldown_sec: 0.0,
+                ranged_burst_shots: 3,
+                ranged_burst_shot_interval_sec: 0.18,
+                ranged_burst_pause_sec: 1.05,
+                preferred_range_min_frac: 0.40,
+                preferred_range_max_frac: 0.88,
+                stagger_damage_threshold_frac: 0.25,
+                stagger_duration_sec: 0.60,
+                stagger_immunity_sec: 3.0,
+                injured_health_pct: 0.0,
+                injured_speed_scale: 1.0,
+                fire_damage_resistance_mult: 1.0,
+                den_engagement_forget_sec: BL2_DEN_MIN_ENGAGEMENT_TIME_BANDIT_SEC,
+                den_provoked_forget_sec: BL2_DEN_MIN_PROVOKED_TIME_BANDIT_SEC,
+            },
         }
     }
 }
@@ -2873,6 +3342,59 @@ pub enum WorldEnemyAiState {
     Dead,
 }
 
+/// Fine-grained combat action sub-state for an enemy managed by [`WorldEncounterDirector`]
+/// (Wave 5B lane P5-15; live/cooked timings where cited, host state machine UNVERIFIED).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum EnemyCombatAction {
+    Idle,
+    Approaching,
+    /// Telegraphed melee windup before strike connects (Bullymong Adult `0.41 s` live-confirmed).
+    MeleeWindup {
+        remaining_sec: f32,
+        total_sec: f32,
+    },
+    /// Post-melee or post-leap landing recovery window (`Attack_Leap_End = 1.233 s` cooked).
+    MeleeRecovery {
+        remaining_sec: f32,
+    },
+    /// Bullymong / Flynt leap launch windup (`Attack_Leap_Start = 0.833 s` cooked).
+    LeapWindup {
+        remaining_sec: f32,
+        target: [f64; 3],
+    },
+    /// Active ballistic leap flight using BL2's fixed-speed custom-gravity solver.
+    Leaping {
+        remaining_flight_sec: f32,
+        velocity_uu_s: [f64; 3],
+        gravity_uu_s2: f64,
+    },
+    /// Active Bandit / Loader multi-shot weapon burst (`AIBurstCount = 3..=5`, `FireRate = 0.15 s` cooked).
+    RangedBurst {
+        shots_remaining: u32,
+        shot_timer_sec: f32,
+    },
+    /// Bandit lateral strafe / cover peek cadence.
+    CoverPeek {
+        peeking: bool,
+        timer_sec: f32,
+    },
+    /// Heavy-hit stagger / flinch interrupt (`StaggeredRestTimeMin = 0.5 s` cooked).
+    Staggered {
+        remaining_sec: f32,
+    },
+    /// Suspended & frozen by Siren Phaselock.
+    Phaselocked,
+    /// Disengaging back to den home location.
+    Leashing,
+    /// Dead enemy settling vertically onto floor under gravity with zero horizontal slide or attacks.
+    CorpseSettling {
+        remaining_sec: f32,
+    },
+    /// Dead enemy locked cleanly on floor (no slide, no yaw turn, no attacks).
+    CorpseSettled,
+}
+
 /// Live enemy instance managed by [`WorldEncounterDirector`] (HOST STAND-IN, UNVERIFIED in game).
 #[derive(Debug, Clone, PartialEq)]
 pub struct WorldEnemyInstance {
@@ -2919,6 +3441,30 @@ pub struct WorldEnemyInstance {
     pub has_los_to_player: bool,
     /// True once damaged or displaced, allowing idle enemies to engage even if initially occluded (UNVERIFIED).
     pub provoked: bool,
+    /// Fine-grained combat action sub-state (telegraphed windup, leap, burst, stagger, corpse settle).
+    pub combat_action: EnemyCombatAction,
+    /// Remaining cooldown (seconds) before this enemy may initiate another leap (UNVERIFIED).
+    pub leap_cooldown_sec: f32,
+    /// Remaining stagger / flinch interrupt duration (seconds; anchored to cooked `StaggeredRestTimeMin`).
+    pub stagger_remaining_sec: f32,
+    /// Remaining post-stagger immunity window preventing stun-lock (seconds; UNVERIFIED).
+    pub stagger_immunity_sec: f32,
+    /// Remaining cryo / chill movement-slow duration (seconds; UNVERIFIED host stand-in).
+    pub cryo_slow_remaining_sec: f32,
+    /// Speed-reduction fraction `[0.0, 0.75]` while cryo-slowed (UNVERIFIED host stand-in).
+    pub cryo_slow_factor: f32,
+    /// Continuous seconds since the enemy last had clear LOS to the player while engaged (drives den forget).
+    pub time_since_los_sec: f32,
+    /// Remaining shots queued in the current ranged weapon burst.
+    pub burst_shots_remaining: u32,
+    /// Countdown (seconds) until the next shot in an active ranged burst.
+    pub burst_shot_timer_sec: f32,
+    /// True during a ranged enemy's peek/fire window; false during a brief cover-reposition dip.
+    pub cover_peeking: bool,
+    /// Remaining seconds in the current peek or cover-dip window.
+    pub cover_peek_timer_sec: f32,
+    /// True when a Bullymong drops to `<= 20%` HP (`InjuredHealthPct = 0.20` cooked), slowing to `0.5x` and blocking leaps.
+    pub injured_crawl: bool,
 }
 
 impl WorldEnemyInstance {
@@ -2929,6 +3475,49 @@ impl WorldEnemyInstance {
     /// True while this enemy is alive and held frozen/lifted by Phaselock (UNVERIFIED in game).
     pub fn is_phaselocked(&self) -> bool {
         self.is_alive() && self.phaselock_remaining_sec > 0.0
+    }
+
+    /// True while this enemy is alive and interrupted by stagger / flinch.
+    pub fn is_staggered(&self) -> bool {
+        self.is_alive() && self.stagger_remaining_sec > 0.0
+    }
+
+    /// True while this enemy is alive and winding up or mid-flight in a ballistic leap.
+    pub fn is_leaping(&self) -> bool {
+        self.is_alive()
+            && matches!(
+                self.combat_action,
+                EnemyCombatAction::LeapWindup { .. } | EnemyCombatAction::Leaping { .. }
+            )
+    }
+
+    /// True while this enemy is alive and executing a telegraphed melee windup.
+    pub fn is_winding_up_melee(&self) -> bool {
+        self.is_alive() && matches!(self.combat_action, EnemyCombatAction::MeleeWindup { .. })
+    }
+
+    /// True once a dead enemy has finished settling onto the floor and is permanently locked.
+    pub fn is_corpse_settled(&self) -> bool {
+        !self.is_alive() && matches!(self.combat_action, EnemyCombatAction::CorpseSettled)
+    }
+
+    /// True while a cryo / chill movement-slow debuff is active on this alive enemy (UNVERIFIED).
+    pub fn is_cryo_slowed(&self) -> bool {
+        self.is_alive() && self.cryo_slow_remaining_sec > 0.0 && self.cryo_slow_factor > 0.0
+    }
+
+    /// Effective locomotion speed (uu/s) after Bullymong injured-crawl (`0.5x` cooked) and cryo slow.
+    pub fn effective_move_speed_uu(&self) -> f64 {
+        let profile = self.archetype.combat_profile();
+        let mut speed = f64::from(self.archetype.move_speed_uu());
+        if self.injured_crawl && profile.injured_speed_scale.is_finite() && profile.injured_speed_scale > 0.0 {
+            speed *= f64::from(profile.injured_speed_scale);
+        }
+        if self.is_cryo_slowed() {
+            let slow = f64::from(self.cryo_slow_factor).clamp(0.0, 0.75);
+            speed *= 1.0 - slow;
+        }
+        speed.max(1.0)
     }
 
     /// World-space eye position used for LOS traces and projectile launch origins (HOST STAND-IN, UNVERIFIED).
@@ -3001,6 +3590,7 @@ pub struct WorldEncounterDirector {
     activation_range_uu: f64,
     aggro_range_uu: f64,
     leash_range_uu: f64,
+    close_threat_radius_uu: f64,
     total_kills: u64,
     total_xp_awarded: u64,
 }
@@ -3064,6 +3654,7 @@ impl WorldEncounterDirector {
             activation_range_uu: WORLD_ENCOUNTER_ACTIVATION_RANGE_UU,
             aggro_range_uu: WORLD_ENCOUNTER_AGGRO_RANGE_UU,
             leash_range_uu: WORLD_ENCOUNTER_LEASH_RANGE_UU,
+            close_threat_radius_uu: AI_CLOSE_HEAR_RANGE_UU,
             total_kills: 0,
             total_xp_awarded: 0,
         }
@@ -3148,6 +3739,20 @@ impl WorldEncounterDirector {
             self.leash_range_uu = leash_uu;
         }
         self
+    }
+
+    /// Overrides the non-LOS close-proximity notice radius (uu) when finite and non-negative.
+    pub fn with_close_threat_radius(mut self, radius_uu: f64) -> Self {
+        if radius_uu.is_finite() && radius_uu >= 0.0 {
+            self.close_threat_radius_uu = radius_uu;
+        }
+        self
+    }
+
+    /// Enables live-confirmed BL2 `AICloseThreatRadius = 768.0` (`AI_AWARENESS_LIVE.md` sec 0 & 8) for
+    /// proximity aggro (`dist_3d - collision_radius < 768.0`).
+    pub fn with_bl2_close_threat_radius(self) -> Self {
+        self.with_close_threat_radius(BL2_AI_CLOSE_THREAT_RADIUS_UU)
     }
 
     pub fn spawns(&self) -> &[WorldEnemySpawnPoint] {
@@ -3256,6 +3861,18 @@ impl WorldEncounterDirector {
                 last_known_player_pos: None,
                 has_los_to_player: collision.is_none(),
                 provoked: false,
+                combat_action: EnemyCombatAction::Idle,
+                leap_cooldown_sec: 0.0,
+                stagger_remaining_sec: 0.0,
+                stagger_immunity_sec: 0.0,
+                cryo_slow_remaining_sec: 0.0,
+                cryo_slow_factor: 0.0,
+                time_since_los_sec: 0.0,
+                burst_shots_remaining: 0,
+                burst_shot_timer_sec: 0.0,
+                cover_peeking: true,
+                cover_peek_timer_sec: BL2_BANDIT_COVER_FIRE_MIN_SEC,
+                injured_crawl: false,
             };
             self.enemies.insert(entity_id, inst);
             spawned.push(entity_id);
@@ -3326,6 +3943,13 @@ impl WorldEncounterDirector {
             return None;
         }
 
+        let profile = enemy.archetype.combat_profile();
+        let fire_resist = if element == Some(ElementalDotKind::Fire) {
+            enemy.archetype.fire_damage_multiplier()
+        } else {
+            1.0
+        };
+
         let slag_mult = if is_slagged && element != Some(ElementalDotKind::Slag) {
             SLAG_DAMAGE_MULTIPLIER
         } else {
@@ -3335,7 +3959,7 @@ impl WorldEncounterDirector {
         enemy.shield_recharge_delay_sec = ENEMY_SHIELD_RECHARGE_DELAY_SEC;
         enemy.provoked = true;
 
-        let mut remaining_raw = raw_damage;
+        let mut remaining_raw = raw_damage * fire_resist;
         let mut shield_damage = 0.0f32;
         if enemy.shield > 0.0 {
             let shield_mult = element.map_or(1.0, ElementalDotKind::vs_shield_multiplier);
@@ -3380,8 +4004,22 @@ impl WorldEncounterDirector {
             enemy.phaselock_elapsed_sec = 0.0;
             enemy.phaselock_hover_lift_uu = 0.0;
             enemy.knockback_velocity_uu_s = [0.0; 3];
-            enemy.vertical_velocity_uu_s = 0.0;
-            enemy.airborne = false;
+            enemy.stagger_remaining_sec = 0.0;
+            enemy.cryo_slow_remaining_sec = 0.0;
+            enemy.cryo_slow_factor = 0.0;
+            enemy.burst_shots_remaining = 0;
+            enemy.burst_shot_timer_sec = 0.0;
+            enemy.attack_cooldown_sec = 0.0;
+            if enemy.location[2] > enemy.grounded_z + 1.0 {
+                // Killed mid-air (e.g. during Phaselock or leap): drop vertically onto floor with zero horizontal slide.
+                enemy.airborne = true;
+                enemy.vertical_velocity_uu_s = enemy.vertical_velocity_uu_s.min(0.0);
+                enemy.combat_action = EnemyCombatAction::CorpseSettling { remaining_sec: 1.5 };
+            } else {
+                enemy.vertical_velocity_uu_s = 0.0;
+                enemy.airborne = false;
+                enemy.combat_action = EnemyCombatAction::CorpseSettled;
+            }
             if !enemy.loot_emitted {
                 enemy.loot_emitted = true;
                 let origin = [enemy.location[0] as f32, enemy.location[1] as f32, enemy.location[2] as f32];
@@ -3415,6 +4053,33 @@ impl WorldEncounterDirector {
                     xp_awarded,
                 });
             }
+        } else {
+            // Cooked `BodyClass_PrimalBeast*.InjuredHealthPct = 0.20`: Bullymongs drop into injured crawl at <= 20% HP.
+            if profile.injured_health_pct > 0.0 && enemy.health_fraction() <= profile.injured_health_pct {
+                enemy.injured_crawl = true;
+                // Cooked `AIDef_PrimalBeastAdult`: injured Bullymongs cannot initiate or continue a leap windup.
+                if matches!(enemy.combat_action, EnemyCombatAction::LeapWindup { .. }) {
+                    enemy.combat_action = EnemyCombatAction::Approaching;
+                }
+            }
+            // Heavy-hit stagger / flinch interrupt (UNVERIFIED host threshold; Slag lowers threshold by 25%).
+            let slag_stagger_scale = if is_slagged { 0.75 } else { 1.0 };
+            let threshold = enemy.max_hp * profile.stagger_damage_threshold_frac * slag_stagger_scale;
+            if total_damage >= threshold
+                && threshold > 0.0
+                && !enemy.is_phaselocked()
+                && enemy.stagger_immunity_sec <= 0.0
+                && !matches!(enemy.combat_action, EnemyCombatAction::Leaping { .. })
+            {
+                let dur = profile
+                    .stagger_duration_sec
+                    .clamp(BL2_STAGGER_REST_TIME_MIN_SEC, BL2_STAGGER_REST_TIME_MAX_SEC);
+                enemy.stagger_remaining_sec = dur;
+                enemy.stagger_immunity_sec = profile.stagger_immunity_sec;
+                enemy.burst_shots_remaining = 0;
+                enemy.burst_shot_timer_sec = 0.0;
+                enemy.combat_action = EnemyCombatAction::Staggered { remaining_sec: dur };
+            }
         }
 
         Some(WorldEnemyDamageOutcome {
@@ -3424,6 +4089,104 @@ impl WorldEncounterDirector {
             killed,
             loot,
         })
+    }
+
+    /// Explicitly interrupts an alive, non-phaselocked enemy with a stagger / flinch window
+    /// (cancelling active melee windups, leap windups, mid-air leap slams, and ranged bursts).
+    /// Respects `stagger_immunity_sec` to prevent infinite stun-locking; clamps duration to
+    /// `[0.1, BL2_STAGGER_REST_TIME_MAX_SEC]` (cooked `Default__StaggerDefinition.StaggeredRestTimeMax = 3.0`;
+    /// host interrupt wiring UNVERIFIED).
+    pub fn apply_stagger(&mut self, entity_id: u64, duration_sec: f32) -> bool {
+        if !duration_sec.is_finite() || duration_sec <= 0.0 {
+            return false;
+        }
+        let Some(enemy) = self.enemies.get_mut(&entity_id) else {
+            return false;
+        };
+        if !enemy.is_alive() || enemy.is_phaselocked() || enemy.stagger_immunity_sec > 0.0 {
+            return false;
+        }
+        let profile = enemy.archetype.combat_profile();
+        let clamped = duration_sec.clamp(0.1, BL2_STAGGER_REST_TIME_MAX_SEC);
+        if matches!(enemy.combat_action, EnemyCombatAction::Leaping { .. }) {
+            // Interrupted mid-flight: cancel leap landing slam and drop cleanly under normal gravity.
+            enemy.airborne = true;
+            enemy.vertical_velocity_uu_s = enemy.vertical_velocity_uu_s.min(0.0);
+        }
+        enemy.stagger_remaining_sec = clamped;
+        enemy.stagger_immunity_sec = profile.stagger_immunity_sec;
+        enemy.burst_shots_remaining = 0;
+        enemy.burst_shot_timer_sec = 0.0;
+        enemy.combat_action = EnemyCombatAction::Staggered { remaining_sec: clamped };
+        enemy.provoked = true;
+        true
+    }
+
+    /// Applies a cryo / chill movement-slow debuff (`slow_fraction` clamped to `[0.0, 0.75]`) onto an alive enemy
+    /// (aligned with BL2's `EStatusEffectType::Slow = 5` slot in `NATIVE_STATUS_EFFECTS_APPLY_AND_PHASELOCK.md` sec 2;
+    /// host slow fraction and duration tuning UNVERIFIED in game).
+    pub fn apply_cryo_slow(&mut self, entity_id: u64, slow_fraction: f32, duration_sec: f32) -> bool {
+        if !slow_fraction.is_finite()
+            || slow_fraction <= 0.0
+            || !duration_sec.is_finite()
+            || duration_sec <= 0.0
+        {
+            return false;
+        }
+        let Some(enemy) = self.enemies.get_mut(&entity_id) else {
+            return false;
+        };
+        if !enemy.is_alive() {
+            return false;
+        }
+        enemy.cryo_slow_factor = enemy.cryo_slow_factor.max(slow_fraction.clamp(0.0, 0.75));
+        enemy.cryo_slow_remaining_sec = enemy.cryo_slow_remaining_sec.max(duration_sec);
+        enemy.provoked = true;
+        true
+    }
+
+    /// Explicitly requests a ballistic gap-closing leap toward `target` for a leap-capable enemy (Bullymong,
+    /// Knuckle Dragger, Captain Flynt, SkagPup), respecting cooked range bands, injured-crawl suppression,
+    /// cooldowns, and Phaselock/stagger locks (`NATIVE_AI_LEAP_THROW.md` sec 2–3; UNVERIFIED live).
+    pub fn trigger_leap(&mut self, entity_id: u64, target: [f64; 3]) -> bool {
+        if !target.iter().all(|c| c.is_finite()) {
+            return false;
+        }
+        let Some(enemy) = self.enemies.get_mut(&entity_id) else {
+            return false;
+        };
+        if !enemy.is_alive()
+            || enemy.is_phaselocked()
+            || enemy.is_staggered()
+            || enemy.airborne
+            || enemy.injured_crawl
+            || enemy.leap_cooldown_sec > 0.0
+        {
+            return false;
+        }
+        let profile = enemy.archetype.combat_profile();
+        if !profile.can_leap {
+            return false;
+        }
+        let horiz = dist_2d(enemy.location, target);
+        if !horiz.is_finite() || horiz < profile.leap_min_range_uu || horiz > profile.leap_max_range_uu {
+            return false;
+        }
+        if enemy.state == WorldEnemyAiState::Idle {
+            enemy.state = if enemy.archetype.is_ranged() {
+                WorldEnemyAiState::StrafeCover
+            } else {
+                WorldEnemyAiState::RushMelee
+            };
+        }
+        enemy.burst_shots_remaining = 0;
+        enemy.burst_shot_timer_sec = 0.0;
+        enemy.combat_action = EnemyCombatAction::LeapWindup {
+            remaining_sec: profile.leap_launch_windup_sec,
+            target,
+        };
+        enemy.provoked = true;
+        true
     }
 
     /// Applies Phaselock to an alive enemy: freezes AI attacks & horizontal locomotion, smoothly lifts the enemy
@@ -3454,6 +4217,9 @@ impl WorldEncounterDirector {
                 if other.location[2] > other.phaselock_base_z + 1e-3 {
                     other.airborne = true;
                 }
+                if other.is_alive() {
+                    other.combat_action = EnemyCombatAction::Approaching;
+                }
             }
         }
         if let Some(enemy) = self.enemies.get_mut(&target_id) {
@@ -3467,6 +4233,11 @@ impl WorldEncounterDirector {
             enemy.knockback_velocity_uu_s = [0.0; 3];
             enemy.vertical_velocity_uu_s = 0.0;
             enemy.airborne = false;
+            // Phaselock immediately interrupts melee windups, leaps, bursts, and stagger.
+            enemy.stagger_remaining_sec = 0.0;
+            enemy.burst_shots_remaining = 0;
+            enemy.burst_shot_timer_sec = 0.0;
+            enemy.combat_action = EnemyCombatAction::Phaselocked;
             enemy.provoked = true;
             return true;
         }
@@ -3489,6 +4260,9 @@ impl WorldEncounterDirector {
         if enemy.location[2] > enemy.phaselock_base_z + 1e-3 {
             enemy.airborne = true;
         }
+        enemy.combat_action = EnemyCombatAction::Approaching;
+        enemy.cover_peeking = true;
+        enemy.cover_peek_timer_sec = BL2_BANDIT_COVER_FIRE_MIN_SEC;
         true
     }
 
@@ -3757,6 +4531,96 @@ impl WorldEncounterDirector {
             }
         }
 
+        // 1b. Dead corpse vertical settling: dead enemies never slide horizontally, turn yaw, or attack.
+        let settling_dead_ids: Vec<u64> = self
+            .enemies
+            .iter()
+            .filter_map(|(&id, e)| {
+                (!e.is_alive() && matches!(e.combat_action, EnemyCombatAction::CorpseSettling { .. })).then_some(id)
+            })
+            .collect();
+        let dt_f64 = f64::from(dt_sec);
+        for id in settling_dead_ids {
+            let Some(mut dead) = self.enemies.get(&id).cloned() else {
+                continue;
+            };
+            let shape = dead.archetype.collision_shape();
+            dead.knockback_velocity_uu_s = [0.0; 3];
+            dead.burst_shots_remaining = 0;
+            dead.burst_shot_timer_sec = 0.0;
+            dead.stagger_remaining_sec = 0.0;
+            let rem_settle = match dead.combat_action {
+                EnemyCombatAction::CorpseSettling { remaining_sec } => (remaining_sec - dt_sec).max(0.0),
+                _ => 0.0,
+            };
+            let mut vz = dead.vertical_velocity_uu_s.min(0.0);
+            let mut landed = false;
+            let mut rem = dt_f64;
+            while rem > 1e-9 {
+                let sub = rem.min(0.05);
+                rem -= sub;
+                vz = (vz - AI_GRAVITY_UU_S2 * sub).max(-AI_TERMINAL_FALL_SPEED_UU_S);
+                let dz = vz * sub;
+                if let Some(world) = collision {
+                    let target = [dead.location[0], dead.location[1], dead.location[2] + dz];
+                    let hit = world.trace(&shape, dead.location, target);
+                    if !hit.start_solid && hit.blocked() {
+                        dead.location = hit.end;
+                        if hit.normal[2] >= AI_WALKABLE_FLOOR_Z {
+                            vz = 0.0;
+                            dead.grounded_z = dead.location[2];
+                            landed = true;
+                            break;
+                        }
+                    } else if !hit.start_solid {
+                        dead.location = hit.end;
+                        if dead.location[2] <= dead.grounded_z
+                            && probe_walkable_floor_z(
+                                world,
+                                dead.location,
+                                shape.half_height(),
+                                16.0,
+                                AI_GROUND_RECOVERY_DOWN_UU,
+                            )
+                            .is_none()
+                        {
+                            dead.location[2] = dead.grounded_z;
+                            vz = 0.0;
+                            landed = true;
+                            break;
+                        }
+                    } else {
+                        vz = 0.0;
+                        landed = true;
+                        break;
+                    }
+                } else {
+                    dead.location[2] += dz;
+                    if dead.location[2] <= dead.grounded_z {
+                        dead.location[2] = dead.grounded_z;
+                        vz = 0.0;
+                        landed = true;
+                        break;
+                    }
+                }
+            }
+            if landed || rem_settle <= 0.0 {
+                if !landed && dead.location[2] > dead.grounded_z {
+                    dead.location[2] = dead.grounded_z;
+                }
+                dead.vertical_velocity_uu_s = 0.0;
+                dead.airborne = false;
+                dead.combat_action = EnemyCombatAction::CorpseSettled;
+            } else {
+                dead.vertical_velocity_uu_s = vz;
+                dead.airborne = true;
+                dead.combat_action = EnemyCombatAction::CorpseSettling { remaining_sec: rem_settle };
+            }
+            if dead.location.iter().all(|c| c.is_finite()) {
+                self.enemies.insert(id, dead);
+            }
+        }
+
         // Collect alive entity IDs in deterministic BTree order before ticking.
         let ids: Vec<u64> = self
             .enemies
@@ -3823,7 +4687,6 @@ impl WorldEncounterDirector {
         }
 
         // 3. Phaselock freeze/lift, knockback integration, LOS-gated AI state machine, locomotion & grounding.
-        let dt_f64 = f64::from(dt_sec);
         let player_eye = [
             player_location[0],
             player_location[1],
@@ -3838,9 +4701,21 @@ impl WorldEncounterDirector {
             }
 
             let shape = snapshot.archetype.collision_shape();
+            let profile = snapshot.archetype.combat_profile();
             let mut next = snapshot;
             next.attack_cooldown_sec = (next.attack_cooldown_sec - dt_sec).max(0.0);
             next.boulder_cooldown_sec = (next.boulder_cooldown_sec - dt_sec).max(0.0);
+            next.leap_cooldown_sec = (next.leap_cooldown_sec - dt_sec).max(0.0);
+            next.stagger_immunity_sec = (next.stagger_immunity_sec - dt_sec).max(0.0);
+            if next.cryo_slow_remaining_sec > 0.0 {
+                next.cryo_slow_remaining_sec = (next.cryo_slow_remaining_sec - dt_sec).max(0.0);
+                if next.cryo_slow_remaining_sec <= 0.0 {
+                    next.cryo_slow_factor = 0.0;
+                }
+            }
+            if profile.injured_health_pct > 0.0 && next.health_fraction() <= profile.injured_health_pct {
+                next.injured_crawl = true;
+            }
 
             // 3a. Active Phaselock: freeze attacks & horizontal locomotion, smoothly lift enemy, skip floor snap.
             if next.phaselock_remaining_sec > 0.0 {
@@ -3864,6 +4739,10 @@ impl WorldEncounterDirector {
                     next.knockback_velocity_uu_s = [0.0; 3];
                     next.vertical_velocity_uu_s = 0.0;
                     next.airborne = false;
+                    next.stagger_remaining_sec = 0.0;
+                    next.burst_shots_remaining = 0;
+                    next.burst_shot_timer_sec = 0.0;
+                    next.combat_action = EnemyCombatAction::Phaselocked;
                     if next.location.iter().all(|c| c.is_finite()) && next.yaw_deg.is_finite() {
                         self.enemies.insert(id, next);
                     }
@@ -3877,6 +4756,9 @@ impl WorldEncounterDirector {
                 if next.location[2] > next.phaselock_base_z + 1e-3 {
                     next.airborne = true;
                 }
+                next.combat_action = EnemyCombatAction::Approaching;
+                next.cover_peeking = true;
+                next.cover_peek_timer_sec = BL2_BANDIT_COVER_FIRE_MIN_SEC;
             }
 
             // Ensure non-embedded start on floor brushes before horizontal traces when collision is supplied.
@@ -3926,7 +4808,7 @@ impl WorldEncounterDirector {
                 next.knockback_velocity_uu_s[1] = kb_vy;
             }
 
-            // 3c. Evaluate eye-to-eye LOS against CollisionWorld (when provided).
+            // 3c. Evaluate eye-to-eye LOS against CollisionWorld (when provided) and den forget timer.
             let has_los = match collision {
                 Some(world) => has_line_of_sight_world(world, next.eye_location(), player_eye),
                 None => true,
@@ -3934,158 +4816,232 @@ impl WorldEncounterDirector {
             next.has_los_to_player = has_los;
             if has_los {
                 next.last_known_player_pos = Some(player_location);
+                next.time_since_los_sec = 0.0;
+            } else if !matches!(next.state, WorldEnemyAiState::Idle | WorldEnemyAiState::LeashReturn) {
+                next.time_since_los_sec += dt_sec;
             }
 
             let dist_player = dist_3d(next.location, player_location);
             let dist_home = dist_3d(next.location, next.home_location);
+            let forget_limit = if next.provoked {
+                profile.den_provoked_forget_sec
+            } else {
+                profile.den_engagement_forget_sec
+            };
+            let los_forgotten = !matches!(next.state, WorldEnemyAiState::Idle | WorldEnemyAiState::LeashReturn)
+                && !has_los
+                && next.time_since_los_sec >= forget_limit
+                && !matches!(next.combat_action, EnemyCombatAction::Leaping { .. });
 
             if dist_home > self.leash_range_uu
                 || (next.state != WorldEnemyAiState::Idle && dist_player > self.leash_range_uu)
+                || los_forgotten
             {
                 next.state = WorldEnemyAiState::LeashReturn;
+                next.combat_action = EnemyCombatAction::Leashing;
+                next.burst_shots_remaining = 0;
+                next.burst_shot_timer_sec = 0.0;
             }
 
-            // 3d. AI state transitions, swept locomotion, LOS-gated ranged/boulder/melee combat.
+            // 3d. AI state transitions, stagger/leap/windup/burst combat actions & swept locomotion.
+            let mut skip_default_gravity = false;
             if !knockback_staggered {
-                match next.state {
-                    WorldEnemyAiState::Dead => {}
-                    WorldEnemyAiState::LeashReturn => {
-                        let speed = f64::from(next.archetype.move_speed_uu()) * 1.15;
-                        let horiz_home = dist_2d(next.location, next.home_location);
-                        let reached = if collision.is_some() {
-                            horiz_home <= 48.0 && (next.location[2] - next.home_location[2]).abs() <= 180.0
-                        } else {
-                            let step_dist = (speed * dt_f64).min(dist_home);
-                            dist_home <= 48.0 || step_dist >= dist_home - 1e-3
-                        };
-                        if reached {
-                            next.location = next.home_location;
-                            next.state = WorldEnemyAiState::Idle;
-                            next.hp = next.max_hp;
-                            next.shield = next.max_shield;
-                            next.shield_recharge_delay_sec = 0.0;
-                            next.active_dots.clear();
-                            next.provoked = false;
-                            next.last_known_player_pos = None;
-                        } else if let Some(world) = collision {
-                            let step_dist = (speed * dt_f64).min(horiz_home);
-                            if let Some((ux, uy)) = unit_dir_2d(next.location, next.home_location) {
-                                let (moved, _) = move_enemy_horizontal_with_slide(
-                                    world,
-                                    &shape,
-                                    next.location,
-                                    [ux * step_dist, uy * step_dist],
-                                );
-                                next.location = moved;
-                                next.yaw_deg = yaw_deg_from_xy(ux, uy);
-                            }
-                        } else if let Some(dir) = unit_dir_3d(next.location, next.home_location) {
-                            let step_dist = (speed * dt_f64).min(dist_home);
-                            next.location = [
-                                next.location[0] + dir[0] * step_dist,
-                                next.location[1] + dir[1] * step_dist,
-                                next.location[2] + dir[2] * step_dist,
-                            ];
-                            next.yaw_deg = yaw_deg_from_xy(dir[0], dir[1]);
+                if next.state == WorldEnemyAiState::LeashReturn {
+                    let speed = f64::from(next.archetype.move_speed_uu()) * 1.15;
+                    let horiz_home = dist_2d(next.location, next.home_location);
+                    let reached = if collision.is_some() {
+                        horiz_home <= 48.0 && (next.location[2] - next.home_location[2]).abs() <= 180.0
+                    } else {
+                        let step_dist = (speed * dt_f64).min(dist_home);
+                        dist_home <= 48.0 || step_dist >= dist_home - 1e-3
+                    };
+                    if reached {
+                        next.location = next.home_location;
+                        next.state = WorldEnemyAiState::Idle;
+                        next.combat_action = EnemyCombatAction::Idle;
+                        next.hp = next.max_hp;
+                        next.shield = next.max_shield;
+                        next.shield_recharge_delay_sec = 0.0;
+                        next.active_dots.clear();
+                        next.provoked = false;
+                        next.last_known_player_pos = None;
+                        next.time_since_los_sec = 0.0;
+                        next.injured_crawl = false;
+                        next.burst_shots_remaining = 0;
+                        next.burst_shot_timer_sec = 0.0;
+                        next.stagger_remaining_sec = 0.0;
+                        next.cryo_slow_remaining_sec = 0.0;
+                        next.cryo_slow_factor = 0.0;
+                        next.cover_peeking = true;
+                        next.cover_peek_timer_sec = BL2_BANDIT_COVER_FIRE_MIN_SEC;
+                    } else if let Some(world) = collision {
+                        let step_dist = (speed * dt_f64).min(horiz_home);
+                        if let Some((ux, uy)) = unit_dir_2d(next.location, next.home_location) {
+                            let (moved, _) = move_enemy_horizontal_with_slide(
+                                world,
+                                &shape,
+                                next.location,
+                                [ux * step_dist, uy * step_dist],
+                            );
+                            next.location = moved;
+                            next.yaw_deg = yaw_deg_from_xy(ux, uy);
                         }
+                        next.combat_action = EnemyCombatAction::Leashing;
+                    } else if let Some(dir) = unit_dir_3d(next.location, next.home_location) {
+                        let step_dist = (speed * dt_f64).min(dist_home);
+                        next.location = [
+                            next.location[0] + dir[0] * step_dist,
+                            next.location[1] + dir[1] * step_dist,
+                            next.location[2] + dir[2] * step_dist,
+                        ];
+                        next.yaw_deg = yaw_deg_from_xy(dir[0], dir[1]);
+                        next.combat_action = EnemyCombatAction::Leashing;
                     }
-                    WorldEnemyAiState::Idle => {
-                        let can_acquire = dist_player <= self.aggro_range_uu
-                            && (has_los || next.provoked || dist_player <= AI_CLOSE_HEAR_RANGE_UU);
-                        if can_acquire {
-                            next.state = if next.archetype.is_ranged() {
-                                WorldEnemyAiState::StrafeCover
-                            } else {
-                                WorldEnemyAiState::RushMelee
+                } else if next.stagger_remaining_sec > 0.0 {
+                    // Active stagger / flinch interrupt: hold voluntary movement & attacks until recovery ends.
+                    next.stagger_remaining_sec = (next.stagger_remaining_sec - dt_sec).max(0.0);
+                    if next.stagger_remaining_sec > 0.0 {
+                        next.combat_action = EnemyCombatAction::Staggered {
+                            remaining_sec: next.stagger_remaining_sec,
+                        };
+                    } else {
+                        next.combat_action = EnemyCombatAction::Approaching;
+                        next.cover_peeking = true;
+                        next.cover_peek_timer_sec = BL2_BANDIT_COVER_FIRE_MIN_SEC;
+                    }
+                } else if let EnemyCombatAction::LeapWindup {
+                    mut remaining_sec,
+                    target,
+                } = next.combat_action
+                {
+                    if next.injured_crawl {
+                        next.combat_action = EnemyCombatAction::Approaching;
+                    } else {
+                        if let Some((ux, uy)) = unit_dir_2d(next.location, target) {
+                            next.yaw_deg = yaw_deg_from_xy(ux, uy);
+                        }
+                        remaining_sec -= dt_sec;
+                        if remaining_sec > 0.0 {
+                            next.combat_action = EnemyCombatAction::LeapWindup { remaining_sec, target };
+                        } else if let Some(arc) = solve_bl2_fixed_speed_arc(
+                            next.location,
+                            target,
+                            profile.leap_speed_uu_s,
+                            profile.leap_angle_pct,
+                        ) {
+                            next.grounded_z = next.location[2];
+                            next.airborne = true;
+                            next.vertical_velocity_uu_s = arc.initial_velocity[2];
+                            next.combat_action = EnemyCombatAction::Leaping {
+                                remaining_flight_sec: arc.flight_time_sec as f32,
+                                velocity_uu_s: arc.initial_velocity,
+                                gravity_uu_s2: arc.gravity_uu_s2,
                             };
+                            skip_default_gravity = true;
+                        } else {
+                            next.combat_action = EnemyCombatAction::Approaching;
+                            next.leap_cooldown_sec = profile.leap_cooldown_sec;
                         }
                     }
-                    WorldEnemyAiState::RushMelee => {
-                        let attack_range = f64::from(next.archetype.attack_range_uu());
-                        let pursue_target = if has_los {
-                            player_location
-                        } else {
-                            next.last_known_player_pos.unwrap_or(player_location)
-                        };
-                        let mut cur_dist = dist_player;
+                } else if let EnemyCombatAction::Leaping {
+                    mut remaining_flight_sec,
+                    mut velocity_uu_s,
+                    gravity_uu_s2,
+                } = next.combat_action
+                {
+                    skip_default_gravity = true;
+                    let mut landed = false;
+                    let mut rem = dt_f64;
+                    while rem > 1e-9 {
+                        let sub = rem.min(0.05);
+                        rem -= sub;
+                        remaining_flight_sec -= sub as f32;
+                        let dx = velocity_uu_s[0] * sub;
+                        let dy = velocity_uu_s[1] * sub;
                         if let Some(world) = collision {
-                            let horiz_target = dist_2d(next.location, pursue_target);
-                            if let Some((ux, uy)) = unit_dir_2d(next.location, pursue_target) {
-                                next.yaw_deg = yaw_deg_from_xy(ux, uy);
-                                let desired_gap = if has_los { attack_range * 0.85 } else { 24.0 };
-                                if horiz_target > desired_gap {
-                                    let speed_mult = if next.archetype.can_throw_boulder()
-                                        && has_los
-                                        && cur_dist <= attack_range * 2.5
-                                    {
-                                        1.25
-                                    } else {
-                                        1.0
-                                    };
-                                    let max_move = (horiz_target - desired_gap).max(0.0);
-                                    let step_dist =
-                                        (f64::from(next.archetype.move_speed_uu()) * speed_mult * dt_f64).min(max_move);
-                                    let pre_move_loc = next.location;
-                                    let (moved, hit_wall) = move_enemy_horizontal_with_slide(
+                            let (moved, hit_wall) =
+                                move_enemy_horizontal_with_slide(world, &shape, next.location, [dx, dy]);
+                            next.location = moved;
+                            if hit_wall {
+                                velocity_uu_s[0] *= 0.25;
+                                velocity_uu_s[1] *= 0.25;
+                            }
+                        } else {
+                            next.location[0] += dx;
+                            next.location[1] += dy;
+                        }
+                        let dz = velocity_uu_s[2] * sub - 0.5 * gravity_uu_s2 * sub * sub;
+                        velocity_uu_s[2] =
+                            (velocity_uu_s[2] - gravity_uu_s2 * sub).max(-AI_TERMINAL_FALL_SPEED_UU_S);
+                        if let Some(world) = collision {
+                            let z_target = [next.location[0], next.location[1], next.location[2] + dz];
+                            let hit = world.trace(&shape, next.location, z_target);
+                            if !hit.start_solid && hit.blocked() {
+                                next.location = hit.end;
+                                if dz <= 0.0 && hit.normal[2] >= AI_WALKABLE_FLOOR_Z {
+                                    landed = true;
+                                    break;
+                                } else if dz > 0.0 {
+                                    velocity_uu_s[2] = 0.0;
+                                }
+                            } else if !hit.start_solid {
+                                next.location = hit.end;
+                                if velocity_uu_s[2] <= 0.0
+                                    && next.location[2] <= next.grounded_z
+                                    && probe_walkable_floor_z(
                                         world,
-                                        &shape,
                                         next.location,
-                                        [ux * step_dist, uy * step_dist],
-                                    );
-                                    next.location = moved;
-                                    // When occluded and blocked head-on by a wall, attempt a lateral flank around it.
-                                    if !has_los && hit_wall && dist_2d(pre_move_loc, moved) < step_dist * 0.25 {
-                                        let flank_step = f64::from(next.archetype.move_speed_uu())
-                                            * 0.75
-                                            * dt_f64
-                                            * f64::from(next.strafe_dir);
-                                        let (flanked, flank_wall) = move_enemy_horizontal_with_slide(
-                                            world,
-                                            &shape,
-                                            next.location,
-                                            [-uy * flank_step, ux * flank_step],
-                                        );
-                                        next.location = flanked;
-                                        if flank_wall {
-                                            next.strafe_dir = -next.strafe_dir;
-                                        }
-                                    }
-                                    cur_dist = dist_3d(next.location, player_location);
+                                        shape.half_height(),
+                                        16.0,
+                                        AI_GROUND_RECOVERY_DOWN_UU,
+                                    )
+                                    .is_none()
+                                {
+                                    next.location[2] = next.grounded_z;
+                                    landed = true;
+                                    break;
                                 }
                             }
-                        } else if let Some(dir) = unit_dir_3d(next.location, player_location) {
-                            next.yaw_deg = yaw_deg_from_xy(dir[0], dir[1]);
-                            if cur_dist > attack_range {
-                                let speed_mult =
-                                    if next.archetype.can_throw_boulder() && cur_dist <= attack_range * 2.5 {
-                                        1.25
-                                    } else {
-                                        1.0
-                                    };
-                                let desired_gap = attack_range * 0.85;
-                                let max_move = (cur_dist - desired_gap).max(0.0);
-                                let step_dist =
-                                    (f64::from(next.archetype.move_speed_uu()) * speed_mult * dt_f64).min(max_move);
-                                next.location = [
-                                    next.location[0] + dir[0] * step_dist,
-                                    next.location[1] + dir[1] * step_dist,
-                                    next.location[2] + dir[2] * step_dist,
-                                ];
-                                cur_dist = dist_3d(next.location, player_location);
+                        } else {
+                            next.location[2] += dz;
+                            if velocity_uu_s[2] <= 0.0 && next.location[2] <= next.grounded_z {
+                                next.location[2] = next.grounded_z;
+                                landed = true;
+                                break;
                             }
                         }
+                        if remaining_flight_sec <= -0.5 {
+                            landed = true;
+                            break;
+                        }
+                    }
 
-                        // Re-check LOS from post-move eye position before landing melee or throwing a boulder.
+                    if landed {
+                        next.airborne = false;
+                        next.vertical_velocity_uu_s = 0.0;
+                        next.grounded_z = next.location[2];
+                        next.leap_cooldown_sec = profile.leap_cooldown_sec;
+                        next.attack_cooldown_sec = next.attack_cooldown_sec.max(profile.melee_recovery_sec);
+                        next.combat_action = EnemyCombatAction::MeleeRecovery {
+                            remaining_sec: BL2_BULLYMONG_LEAP_LAND_RECOVERY_SEC,
+                        };
                         let post_los = match collision {
                             Some(world) => has_line_of_sight_world(world, next.eye_location(), player_eye),
                             None => true,
                         };
                         next.has_los_to_player = post_los;
-                        if post_los {
-                            next.last_known_player_pos = Some(player_location);
-                        }
-
-                        if post_los && cur_dist <= attack_range && next.attack_cooldown_sec <= 0.0 {
+                        // Cooked `MeleeDef_PrimalBeast_RadiusLeap`: 320 uu radius centered 200 uu ahead, height 192 uu.
+                        let yaw_rad = f64::from(next.yaw_deg) * (std::f64::consts::PI / 180.0);
+                        let slam_center = [
+                            next.location[0] + cos_f64(yaw_rad) * 200.0,
+                            next.location[1] + sin_f64(yaw_rad) * 200.0,
+                            next.location[2],
+                        ];
+                        let in_slam_xy = dist_2d(slam_center, player_location)
+                            <= BL2_BULLYMONG_LEAP_LANDING_RADIUS_UU
+                            || dist_2d(next.location, player_location) <= BL2_BULLYMONG_LEAP_LANDING_RADIUS_UU;
+                        let in_slam_z = (player_location[2] - next.location[2]).abs() <= 192.0;
+                        if post_los && in_slam_xy && in_slam_z {
                             let dmg = next.archetype.damage();
                             let elem = next.archetype.attack_element();
                             report.player_melee_damage += dmg;
@@ -4096,73 +5052,342 @@ impl WorldEncounterDirector {
                                 damage: dmg,
                                 element: elem,
                             });
-                            next.attack_cooldown_sec = next.archetype.attack_cooldown_sec();
-                        } else if post_los
-                            && next.archetype.can_throw_boulder()
-                            && cur_dist >= BOULDER_MIN_RANGE_UU
-                            && cur_dist <= BOULDER_MAX_RANGE_UU
-                            && next.boulder_cooldown_sec <= 0.0
-                        {
-                            // Parabolic Bullymong / Knuckle Dragger boulder throw (UNVERIFIED).
-                            let origin = next.eye_location();
-                            let aim_target = [player_location[0], player_location[1], player_location[2] + 48.0];
-                            if let Some((vel, flight_t)) = solve_ballistic_velocity(
-                                origin,
-                                aim_target,
-                                f64::from(BOULDER_NOMINAL_SPEED_UU_S),
-                                f64::from(BOULDER_GRAVITY_UU_S2),
-                            ) {
-                                let launch_speed =
-                                    sqrt_f64(vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2]);
-                                if launch_speed.is_finite() && launch_speed > 1e-3 {
-                                    report.projectiles.push(EnemyProjectileShot {
-                                        attacker_id: next.entity_id,
-                                        origin: [origin[0] as f32, origin[1] as f32, origin[2] as f32],
-                                        direction: [
-                                            (vel[0] / launch_speed) as f32,
-                                            (vel[1] / launch_speed) as f32,
-                                            (vel[2] / launch_speed) as f32,
-                                        ],
-                                        speed_uu: launch_speed as f32,
-                                        initial_velocity: [vel[0] as f32, vel[1] as f32, vel[2] as f32],
-                                        gravity_uu_s2: BOULDER_GRAVITY_UU_S2,
-                                        flight_time_sec: flight_t as f32,
-                                        is_ballistic: true,
-                                        damage: (next.archetype.damage() * 0.85).max(4.0),
-                                        element: next.archetype.attack_element(),
-                                    });
-                                    next.boulder_cooldown_sec = next.archetype.boulder_cooldown_sec();
+                        }
+                    } else {
+                        next.vertical_velocity_uu_s = velocity_uu_s[2];
+                        next.combat_action = EnemyCombatAction::Leaping {
+                            remaining_flight_sec,
+                            velocity_uu_s,
+                            gravity_uu_s2,
+                        };
+                    }
+                } else if let EnemyCombatAction::MeleeRecovery { mut remaining_sec } = next.combat_action {
+                    if let Some((ux, uy)) = unit_dir_2d(next.location, player_location) {
+                        next.yaw_deg = yaw_deg_from_xy(ux, uy);
+                    }
+                    remaining_sec -= dt_sec;
+                    if remaining_sec > 0.0 {
+                        next.combat_action = EnemyCombatAction::MeleeRecovery { remaining_sec };
+                    } else {
+                        next.combat_action = EnemyCombatAction::Approaching;
+                    }
+                } else {
+                    match next.state {
+                        WorldEnemyAiState::Dead | WorldEnemyAiState::LeashReturn => {}
+                        WorldEnemyAiState::Idle => {
+                            let edge_dist = (dist_player - shape.extent()[0]).max(0.0);
+                            let can_acquire = dist_player <= self.aggro_range_uu
+                                && (has_los || next.provoked || edge_dist < self.close_threat_radius_uu);
+                            if can_acquire {
+                                next.state = if next.archetype.is_ranged() {
+                                    WorldEnemyAiState::StrafeCover
+                                } else {
+                                    WorldEnemyAiState::RushMelee
+                                };
+                                next.combat_action = EnemyCombatAction::Approaching;
+                                next.time_since_los_sec = 0.0;
+                            }
+                        }
+                        WorldEnemyAiState::RushMelee => {
+                            let attack_range = f64::from(next.archetype.attack_range_uu());
+                            let eff_speed = next.effective_move_speed_uu();
+
+                            if let EnemyCombatAction::MeleeWindup {
+                                mut remaining_sec,
+                                total_sec,
+                            } = next.combat_action
+                            {
+                                // Telegraphed melee windup + forward lunge before impact (live-confirmed Bullymong 0.41 s).
+                                let lunge_speed = eff_speed * f64::from(profile.melee_lunge_speed_mult) * 0.55;
+                                let min_lunge_gap = attack_range * 0.45;
+                                if let Some((ux, uy)) = unit_dir_2d(next.location, player_location) {
+                                    next.yaw_deg = yaw_deg_from_xy(ux, uy);
+                                    let horiz_gap = dist_2d(next.location, player_location);
+                                    if horiz_gap > min_lunge_gap {
+                                        let step_dist = (lunge_speed * dt_f64).min(horiz_gap - min_lunge_gap);
+                                        if let Some(world) = collision {
+                                            let (moved, _) = move_enemy_horizontal_with_slide(
+                                                world,
+                                                &shape,
+                                                next.location,
+                                                [ux * step_dist, uy * step_dist],
+                                            );
+                                            next.location = moved;
+                                        } else {
+                                            next.location[0] += ux * step_dist;
+                                            next.location[1] += uy * step_dist;
+                                        }
+                                    }
+                                }
+                                let post_los = match collision {
+                                    Some(world) => has_line_of_sight_world(world, next.eye_location(), player_eye),
+                                    None => true,
+                                };
+                                next.has_los_to_player = post_los;
+                                if post_los {
+                                    next.last_known_player_pos = Some(player_location);
+                                }
+                                let cur_dist = dist_3d(next.location, player_location);
+                                remaining_sec -= dt_sec;
+                                if remaining_sec <= 0.0 {
+                                    if post_los && cur_dist <= attack_range * 1.15 {
+                                        let dmg = next.archetype.damage();
+                                        let elem = next.archetype.attack_element();
+                                        report.player_melee_damage += dmg;
+                                        report.melee_hits.push(EnemyMeleeHit {
+                                            attacker_id: next.entity_id,
+                                            archetype: next.archetype,
+                                            origin: [
+                                                next.location[0] as f32,
+                                                next.location[1] as f32,
+                                                next.location[2] as f32,
+                                            ],
+                                            damage: dmg,
+                                            element: elem,
+                                        });
+                                        next.attack_cooldown_sec = next.archetype.attack_cooldown_sec();
+                                        next.combat_action = EnemyCombatAction::MeleeRecovery {
+                                            remaining_sec: (profile.melee_recovery_sec - total_sec).max(0.25),
+                                        };
+                                    } else {
+                                        // Target dodged outside lunge reach or broke LOS during windup.
+                                        next.attack_cooldown_sec = (profile.melee_recovery_sec * 0.5).max(0.3);
+                                        next.combat_action = EnemyCombatAction::Approaching;
+                                    }
+                                } else {
+                                    next.combat_action = EnemyCombatAction::MeleeWindup {
+                                        remaining_sec,
+                                        total_sec,
+                                    };
+                                }
+                            } else {
+                                let pursue_target = if has_los {
+                                    player_location
+                                } else {
+                                    next.last_known_player_pos.unwrap_or(player_location)
+                                };
+                                let mut cur_dist = dist_player;
+                                if let Some(world) = collision {
+                                    let horiz_target = dist_2d(next.location, pursue_target);
+                                    if let Some((ux, uy)) = unit_dir_2d(next.location, pursue_target) {
+                                        next.yaw_deg = yaw_deg_from_xy(ux, uy);
+                                        let desired_gap = if has_los { attack_range * 0.85 } else { 24.0 };
+                                        if horiz_target > desired_gap {
+                                            let speed_mult = if next.archetype.can_throw_boulder()
+                                                && !next.injured_crawl
+                                                && has_los
+                                                && cur_dist <= attack_range * 2.5
+                                            {
+                                                1.25
+                                            } else {
+                                                1.0
+                                            };
+                                            let max_move = (horiz_target - desired_gap).max(0.0);
+                                            let step_dist = (eff_speed * speed_mult * dt_f64).min(max_move);
+                                            let pre_move_loc = next.location;
+                                            let (moved, hit_wall) = move_enemy_horizontal_with_slide(
+                                                world,
+                                                &shape,
+                                                next.location,
+                                                [ux * step_dist, uy * step_dist],
+                                            );
+                                            next.location = moved;
+                                            // When occluded and blocked head-on by a wall, attempt a lateral flank around it.
+                                            if !has_los && hit_wall && dist_2d(pre_move_loc, moved) < step_dist * 0.25 {
+                                                let flank_step = eff_speed * 0.75 * dt_f64 * f64::from(next.strafe_dir);
+                                                let (flanked, flank_wall) = move_enemy_horizontal_with_slide(
+                                                    world,
+                                                    &shape,
+                                                    next.location,
+                                                    [-uy * flank_step, ux * flank_step],
+                                                );
+                                                next.location = flanked;
+                                                if flank_wall {
+                                                    next.strafe_dir = -next.strafe_dir;
+                                                }
+                                            }
+                                            cur_dist = dist_3d(next.location, player_location);
+                                        }
+                                    }
+                                } else if let Some(dir) = unit_dir_3d(next.location, player_location) {
+                                    next.yaw_deg = yaw_deg_from_xy(dir[0], dir[1]);
+                                    if cur_dist > attack_range {
+                                        let speed_mult = if next.archetype.can_throw_boulder()
+                                            && !next.injured_crawl
+                                            && cur_dist <= attack_range * 2.5
+                                        {
+                                            1.25
+                                        } else {
+                                            1.0
+                                        };
+                                        let desired_gap = attack_range * 0.85;
+                                        let max_move = (cur_dist - desired_gap).max(0.0);
+                                        let step_dist = (eff_speed * speed_mult * dt_f64).min(max_move);
+                                        next.location = [
+                                            next.location[0] + dir[0] * step_dist,
+                                            next.location[1] + dir[1] * step_dist,
+                                            next.location[2] + dir[2] * step_dist,
+                                        ];
+                                        cur_dist = dist_3d(next.location, player_location);
+                                    }
+                                }
+
+                                // Re-check LOS from post-move eye position before melee windup, leap, or boulder throw.
+                                let post_los = match collision {
+                                    Some(world) => has_line_of_sight_world(world, next.eye_location(), player_eye),
+                                    None => true,
+                                };
+                                next.has_los_to_player = post_los;
+                                if post_los {
+                                    next.last_known_player_pos = Some(player_location);
+                                }
+
+                                if post_los && cur_dist <= attack_range && next.attack_cooldown_sec <= 0.0 {
+                                    if cur_dist < 1.0 {
+                                        // Point-blank exact overlap executes an immediate close-quarters strike.
+                                        let dmg = next.archetype.damage();
+                                        let elem = next.archetype.attack_element();
+                                        report.player_melee_damage += dmg;
+                                        report.melee_hits.push(EnemyMeleeHit {
+                                            attacker_id: next.entity_id,
+                                            archetype: next.archetype,
+                                            origin: [
+                                                next.location[0] as f32,
+                                                next.location[1] as f32,
+                                                next.location[2] as f32,
+                                            ],
+                                            damage: dmg,
+                                            element: elem,
+                                        });
+                                        next.attack_cooldown_sec = next.archetype.attack_cooldown_sec();
+                                        next.combat_action = EnemyCombatAction::MeleeRecovery {
+                                            remaining_sec: (profile.melee_recovery_sec - profile.melee_windup_sec)
+                                                .max(0.25),
+                                        };
+                                    } else {
+                                        // Normal combat range opens a telegraphed, dodgeable & interruptible windup.
+                                        next.combat_action = EnemyCombatAction::MeleeWindup {
+                                            remaining_sec: profile.melee_windup_sec,
+                                            total_sec: profile.melee_windup_sec,
+                                        };
+                                    }
+                                } else if post_los
+                                    && profile.can_leap
+                                    && !next.injured_crawl
+                                    && !next.airborne
+                                    && next.leap_cooldown_sec <= 0.0
+                                    && cur_dist >= profile.leap_min_range_uu
+                                    && cur_dist <= profile.leap_max_range_uu
+                                {
+                                    // Cooked Bullymong / Knuckle Dragger gap-closing leap windup (`Attack_Leap_Start = 0.833 s`).
+                                    next.combat_action = EnemyCombatAction::LeapWindup {
+                                        remaining_sec: profile.leap_launch_windup_sec,
+                                        target: player_location,
+                                    };
+                                } else if post_los
+                                    && next.archetype.can_throw_boulder()
+                                    && cur_dist >= BOULDER_MIN_RANGE_UU
+                                    && cur_dist <= BOULDER_MAX_RANGE_UU
+                                    && next.boulder_cooldown_sec <= 0.0
+                                {
+                                    // Parabolic Bullymong / Knuckle Dragger boulder throw (UNVERIFIED).
+                                    let origin = next.eye_location();
+                                    let aim_target =
+                                        [player_location[0], player_location[1], player_location[2] + 48.0];
+                                    if let Some((vel, flight_t)) = solve_ballistic_velocity(
+                                        origin,
+                                        aim_target,
+                                        f64::from(BOULDER_NOMINAL_SPEED_UU_S),
+                                        f64::from(BOULDER_GRAVITY_UU_S2),
+                                    ) {
+                                        let launch_speed =
+                                            sqrt_f64(vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2]);
+                                        if launch_speed.is_finite() && launch_speed > 1e-3 {
+                                            report.projectiles.push(EnemyProjectileShot {
+                                                attacker_id: next.entity_id,
+                                                origin: [origin[0] as f32, origin[1] as f32, origin[2] as f32],
+                                                direction: [
+                                                    (vel[0] / launch_speed) as f32,
+                                                    (vel[1] / launch_speed) as f32,
+                                                    (vel[2] / launch_speed) as f32,
+                                                ],
+                                                speed_uu: launch_speed as f32,
+                                                initial_velocity: [vel[0] as f32, vel[1] as f32, vel[2] as f32],
+                                                gravity_uu_s2: BOULDER_GRAVITY_UU_S2,
+                                                flight_time_sec: flight_t as f32,
+                                                is_ballistic: true,
+                                                damage: (next.archetype.damage() * 0.85).max(4.0),
+                                                element: next.archetype.attack_element(),
+                                            });
+                                            next.boulder_cooldown_sec = next.archetype.boulder_cooldown_sec();
+                                        }
+                                    }
+                                    next.combat_action = EnemyCombatAction::Approaching;
+                                } else {
+                                    next.combat_action = EnemyCombatAction::Approaching;
                                 }
                             }
                         }
-                    }
-                    WorldEnemyAiState::StrafeCover => {
-                        next.strafe_timer_sec -= dt_sec;
-                        if next.strafe_timer_sec <= 0.0 {
-                            next.strafe_dir = -next.strafe_dir;
-                            next.strafe_timer_sec = 1.4 + self.next_unit_f32() * 1.1;
-                        }
-                        let attack_range = f64::from(next.archetype.attack_range_uu());
-                        let speed = f64::from(next.archetype.move_speed_uu());
+                        WorldEnemyAiState::StrafeCover => {
+                            next.strafe_timer_sec -= dt_sec;
+                            if next.strafe_timer_sec <= 0.0 {
+                                next.strafe_dir = -next.strafe_dir;
+                                next.strafe_timer_sec = 1.4 + self.next_unit_f32() * 1.1;
+                            }
+                            if has_los {
+                                next.cover_peek_timer_sec -= dt_sec;
+                                if next.cover_peek_timer_sec <= 0.0 {
+                                    next.cover_peeking = !next.cover_peeking;
+                                    if next.cover_peeking {
+                                        next.cover_peek_timer_sec = BL2_BANDIT_COVER_FIRE_MIN_SEC;
+                                    } else {
+                                        // Brief open-field cover-reposition pause (UNVERIFIED; cooked cover-slot idle is 6..12 s).
+                                        next.cover_peek_timer_sec = 1.2;
+                                        next.burst_shots_remaining = 0;
+                                        next.burst_shot_timer_sec = 0.0;
+                                    }
+                                }
+                            } else {
+                                next.burst_shots_remaining = 0;
+                                next.burst_shot_timer_sec = 0.0;
+                            }
 
-                        if let Some(world) = collision {
-                            if !has_los {
-                                // Occluded by world geometry: suppress ranged fire and advance/flank toward last known player position.
-                                let goal = next.last_known_player_pos.unwrap_or(player_location);
-                                let horiz_goal = dist_2d(next.location, goal);
-                                if let Some((ux, uy)) = unit_dir_2d(next.location, goal) {
-                                    next.yaw_deg = yaw_deg_from_xy(ux, uy);
-                                    let step_dist = (speed * dt_f64).min(horiz_goal);
-                                    if horiz_goal > 64.0 {
-                                        let (moved, hit_wall) = move_enemy_horizontal_with_slide(
-                                            world,
-                                            &shape,
-                                            next.location,
-                                            [ux * step_dist, uy * step_dist],
-                                        );
-                                        next.location = moved;
-                                        if hit_wall {
-                                            let flank_dist = speed * 0.75 * dt_f64 * f64::from(next.strafe_dir);
+                            let attack_range = f64::from(next.archetype.attack_range_uu());
+                            let speed = next.effective_move_speed_uu();
+                            let min_pref = attack_range * profile.preferred_range_min_frac.clamp(0.15, 0.55);
+                            let max_pref = attack_range * profile.preferred_range_max_frac.clamp(0.60, 0.95);
+
+                            if let Some(world) = collision {
+                                if !has_los {
+                                    // Occluded by world geometry: suppress ranged fire and advance/flank toward last known player position.
+                                    let goal = next.last_known_player_pos.unwrap_or(player_location);
+                                    let horiz_goal = dist_2d(next.location, goal);
+                                    if let Some((ux, uy)) = unit_dir_2d(next.location, goal) {
+                                        next.yaw_deg = yaw_deg_from_xy(ux, uy);
+                                        let step_dist = (speed * 0.65 * dt_f64).min(horiz_goal);
+                                        if horiz_goal > 64.0 {
+                                            let (moved, hit_wall) = move_enemy_horizontal_with_slide(
+                                                world,
+                                                &shape,
+                                                next.location,
+                                                [ux * step_dist, uy * step_dist],
+                                            );
+                                            next.location = moved;
+                                            if hit_wall {
+                                                let flank_dist = speed * 0.55 * dt_f64 * f64::from(next.strafe_dir);
+                                                let (flanked, flank_wall) = move_enemy_horizontal_with_slide(
+                                                    world,
+                                                    &shape,
+                                                    next.location,
+                                                    [-uy * flank_dist, ux * flank_dist],
+                                                );
+                                                next.location = flanked;
+                                                if flank_wall {
+                                                    next.strafe_dir = -next.strafe_dir;
+                                                }
+                                            }
+                                        } else {
+                                            let flank_dist = speed * 0.55 * dt_f64 * f64::from(next.strafe_dir);
                                             let (flanked, flank_wall) = move_enemy_horizontal_with_slide(
                                                 world,
                                                 &shape,
@@ -4174,115 +5399,174 @@ impl WorldEncounterDirector {
                                                 next.strafe_dir = -next.strafe_dir;
                                             }
                                         }
+                                    }
+                                } else if let Some((ux, uy)) = unit_dir_2d(next.location, player_location) {
+                                    next.yaw_deg = yaw_deg_from_xy(ux, uy);
+                                    let delta_xy = if dist_player > max_pref {
+                                        let step_dist = (speed * dt_f64).min(dist_player - max_pref);
+                                        [ux * step_dist, uy * step_dist]
+                                    } else if dist_player < min_pref {
+                                        let step_dist = (speed * 0.65 * dt_f64).min(min_pref - dist_player);
+                                        [-ux * step_dist, -uy * step_dist]
                                     } else {
-                                        let flank_dist = speed * 0.75 * dt_f64 * f64::from(next.strafe_dir);
-                                        let (flanked, flank_wall) = move_enemy_horizontal_with_slide(
-                                            world,
-                                            &shape,
-                                            next.location,
-                                            [-uy * flank_dist, ux * flank_dist],
-                                        );
-                                        next.location = flanked;
-                                        if flank_wall {
-                                            next.strafe_dir = -next.strafe_dir;
-                                        }
+                                        // Combat strafe pace (~45% of full GroundSpeed run rate).
+                                        let step_dist = speed * 0.45 * dt_f64 * f64::from(next.strafe_dir);
+                                        [-uy * step_dist, ux * step_dist]
+                                    };
+                                    let (moved, hit_wall) =
+                                        move_enemy_horizontal_with_slide(world, &shape, next.location, delta_xy);
+                                    next.location = moved;
+                                    if hit_wall && dist_player >= min_pref && dist_player <= max_pref {
+                                        next.strafe_dir = -next.strafe_dir;
                                     }
                                 }
-                            } else if let Some((ux, uy)) = unit_dir_2d(next.location, player_location) {
-                                next.yaw_deg = yaw_deg_from_xy(ux, uy);
-                                let min_pref = attack_range * 0.35;
-                                let max_pref = attack_range * 0.85;
-                                let delta_xy = if dist_player > max_pref {
+                            } else if let Some(dir) = unit_dir_3d(next.location, player_location) {
+                                next.yaw_deg = yaw_deg_from_xy(dir[0], dir[1]);
+                                if dist_player > max_pref {
                                     let step_dist = (speed * dt_f64).min(dist_player - max_pref);
-                                    [ux * step_dist, uy * step_dist]
-                                } else if dist_player < min_pref {
-                                    let step_dist = (speed * 0.75 * dt_f64).min(min_pref - dist_player);
-                                    [-ux * step_dist, -uy * step_dist]
-                                } else {
-                                    let step_dist = speed * 0.65 * dt_f64 * f64::from(next.strafe_dir);
-                                    [-uy * step_dist, ux * step_dist]
-                                };
-                                let (moved, hit_wall) =
-                                    move_enemy_horizontal_with_slide(world, &shape, next.location, delta_xy);
-                                next.location = moved;
-                                if hit_wall && dist_player >= min_pref && dist_player <= max_pref {
-                                    next.strafe_dir = -next.strafe_dir;
-                                }
-                            }
-                        } else if let Some(dir) = unit_dir_3d(next.location, player_location) {
-                            next.yaw_deg = yaw_deg_from_xy(dir[0], dir[1]);
-                            let min_pref = attack_range * 0.35;
-                            let max_pref = attack_range * 0.85;
-
-                            if dist_player > max_pref {
-                                let step_dist = (speed * dt_f64).min(dist_player - max_pref);
-                                next.location = [
-                                    next.location[0] + dir[0] * step_dist,
-                                    next.location[1] + dir[1] * step_dist,
-                                    next.location[2] + dir[2] * step_dist,
-                                ];
-                            } else if dist_player < min_pref {
-                                let step_dist = (speed * 0.75 * dt_f64).min(min_pref - dist_player);
-                                next.location = [
-                                    next.location[0] - dir[0] * step_dist,
-                                    next.location[1] - dir[1] * step_dist,
-                                    next.location[2],
-                                ];
-                            } else {
-                                // Lateral strafe perpendicular to player horizontal vector.
-                                let horiz = sqrt_f64(dir[0] * dir[0] + dir[1] * dir[1]);
-                                if horiz > 1e-6 {
-                                    let perp_x = -dir[1] / horiz;
-                                    let perp_y = dir[0] / horiz;
-                                    let step_dist = speed * 0.65 * dt_f64 * f64::from(next.strafe_dir);
                                     next.location = [
-                                        next.location[0] + perp_x * step_dist,
-                                        next.location[1] + perp_y * step_dist,
+                                        next.location[0] + dir[0] * step_dist,
+                                        next.location[1] + dir[1] * step_dist,
+                                        next.location[2] + dir[2] * step_dist,
+                                    ];
+                                } else if dist_player < min_pref {
+                                    let step_dist = (speed * 0.65 * dt_f64).min(min_pref - dist_player);
+                                    next.location = [
+                                        next.location[0] - dir[0] * step_dist,
+                                        next.location[1] - dir[1] * step_dist,
                                         next.location[2],
                                     ];
+                                } else {
+                                    // Lateral strafe perpendicular to player horizontal vector.
+                                    let horiz = sqrt_f64(dir[0] * dir[0] + dir[1] * dir[1]);
+                                    if horiz > 1e-6 {
+                                        let perp_x = -dir[1] / horiz;
+                                        let perp_y = dir[0] / horiz;
+                                        let step_dist = speed * 0.45 * dt_f64 * f64::from(next.strafe_dir);
+                                        next.location = [
+                                            next.location[0] + perp_x * step_dist,
+                                            next.location[1] + perp_y * step_dist,
+                                            next.location[2],
+                                        ];
+                                    }
                                 }
                             }
-                        }
 
-                        // Re-check LOS from post-move eye position before emitting ranged projectile.
-                        let post_los = match collision {
-                            Some(world) => has_line_of_sight_world(world, next.eye_location(), player_eye),
-                            None => true,
-                        };
-                        next.has_los_to_player = post_los;
-                        if post_los {
-                            next.last_known_player_pos = Some(player_location);
-                        }
+                            // Re-check LOS from post-move eye position before emitting ranged burst shot.
+                            let post_los = match collision {
+                                Some(world) => has_line_of_sight_world(world, next.eye_location(), player_eye),
+                                None => true,
+                            };
+                            next.has_los_to_player = post_los;
+                            if post_los {
+                                next.last_known_player_pos = Some(player_location);
+                            }
 
-                        let post_dist = dist_3d(next.location, player_location);
-                        if post_los && post_dist <= attack_range && next.attack_cooldown_sec <= 0.0 {
-                            let muzzle = [next.location[0], next.location[1], next.location[2] + 64.0];
-                            let aim_target = [player_location[0], player_location[1], player_location[2] + 48.0];
-                            if let Some(shot_dir) = unit_dir_3d(muzzle, aim_target) {
-                                let proj_speed = next.archetype.projectile_speed_uu();
-                                let init_vel = [
-                                    (shot_dir[0] * f64::from(proj_speed)) as f32,
-                                    (shot_dir[1] * f64::from(proj_speed)) as f32,
-                                    (shot_dir[2] * f64::from(proj_speed)) as f32,
-                                ];
-                                let flight_t = if proj_speed > 0.0 {
-                                    (dist_3d(muzzle, aim_target) / f64::from(proj_speed)) as f32
-                                } else {
-                                    0.0
-                                };
-                                report.projectiles.push(EnemyProjectileShot {
+                            let post_dist = dist_3d(next.location, player_location);
+                            if !post_los {
+                                next.burst_shots_remaining = 0;
+                                next.burst_shot_timer_sec = 0.0;
+                                next.combat_action = EnemyCombatAction::Approaching;
+                            } else if next.archetype == WorldEnemyKind::BossCaptainFlynt
+                                && post_dist <= 280.0
+                                && next.attack_cooldown_sec <= 0.0
+                                && next.burst_shots_remaining == 0
+                            {
+                                // Captain Flynt close-quarters fire melee/nova strike (cooked `MeleeDef_Flynt_FireNova`).
+                                let dmg = next.archetype.damage();
+                                report.player_melee_damage += dmg;
+                                report.melee_hits.push(EnemyMeleeHit {
                                     attacker_id: next.entity_id,
-                                    origin: [muzzle[0] as f32, muzzle[1] as f32, muzzle[2] as f32],
-                                    direction: [shot_dir[0] as f32, shot_dir[1] as f32, shot_dir[2] as f32],
-                                    speed_uu: proj_speed,
-                                    initial_velocity: init_vel,
-                                    gravity_uu_s2: 0.0,
-                                    flight_time_sec: flight_t,
-                                    is_ballistic: false,
-                                    damage: next.archetype.damage(),
+                                    archetype: next.archetype,
+                                    origin: [
+                                        next.location[0] as f32,
+                                        next.location[1] as f32,
+                                        next.location[2] as f32,
+                                    ],
+                                    damage: dmg,
                                     element: next.archetype.attack_element(),
                                 });
                                 next.attack_cooldown_sec = next.archetype.attack_cooldown_sec();
+                                next.combat_action = EnemyCombatAction::MeleeRecovery { remaining_sec: 0.45 };
+                            } else if post_dist <= attack_range && next.cover_peeking {
+                                let mut fire_now = false;
+                                if next.burst_shots_remaining > 0 {
+                                    next.burst_shot_timer_sec -= dt_sec;
+                                    if next.burst_shot_timer_sec <= 0.0 {
+                                        fire_now = true;
+                                        next.burst_shots_remaining -= 1;
+                                        if next.burst_shots_remaining > 0 {
+                                            next.burst_shot_timer_sec =
+                                                profile.ranged_burst_shot_interval_sec.max(0.05);
+                                        } else {
+                                            next.attack_cooldown_sec = profile.ranged_burst_pause_sec.max(0.1);
+                                        }
+                                    }
+                                } else if next.attack_cooldown_sec <= 0.0 {
+                                    // Cooked `Default__WeaponTypeDefinition.AIBurstCount = 3..=5`.
+                                    let burst_total = if next.archetype == WorldEnemyKind::MarauderRanged {
+                                        let span = BL2_BANDIT_BURST_COUNT_MAX - BL2_BANDIT_BURST_COUNT_MIN + 1;
+                                        BL2_BANDIT_BURST_COUNT_MIN + ((self.next_u64() as u32) % span)
+                                    } else {
+                                        profile.ranged_burst_shots.max(1)
+                                    };
+                                    fire_now = true;
+                                    next.burst_shots_remaining = burst_total.saturating_sub(1);
+                                    if next.burst_shots_remaining > 0 {
+                                        next.burst_shot_timer_sec =
+                                            profile.ranged_burst_shot_interval_sec.max(0.05);
+                                    } else {
+                                        next.attack_cooldown_sec = profile.ranged_burst_pause_sec.max(0.1);
+                                    }
+                                }
+
+                                if fire_now {
+                                    let muzzle = [next.location[0], next.location[1], next.location[2] + 64.0];
+                                    let aim_target =
+                                        [player_location[0], player_location[1], player_location[2] + 48.0];
+                                    if let Some(shot_dir) = unit_dir_3d(muzzle, aim_target) {
+                                        let proj_speed = next.archetype.projectile_speed_uu();
+                                        let init_vel = [
+                                            (shot_dir[0] * f64::from(proj_speed)) as f32,
+                                            (shot_dir[1] * f64::from(proj_speed)) as f32,
+                                            (shot_dir[2] * f64::from(proj_speed)) as f32,
+                                        ];
+                                        let flight_t = if proj_speed > 0.0 {
+                                            (dist_3d(muzzle, aim_target) / f64::from(proj_speed)) as f32
+                                        } else {
+                                            0.0
+                                        };
+                                        report.projectiles.push(EnemyProjectileShot {
+                                            attacker_id: next.entity_id,
+                                            origin: [muzzle[0] as f32, muzzle[1] as f32, muzzle[2] as f32],
+                                            direction: [shot_dir[0] as f32, shot_dir[1] as f32, shot_dir[2] as f32],
+                                            speed_uu: proj_speed,
+                                            initial_velocity: init_vel,
+                                            gravity_uu_s2: 0.0,
+                                            flight_time_sec: flight_t,
+                                            is_ballistic: false,
+                                            damage: next.archetype.damage(),
+                                            element: next.archetype.attack_element(),
+                                        });
+                                    }
+                                }
+
+                                if next.burst_shots_remaining > 0 {
+                                    next.combat_action = EnemyCombatAction::RangedBurst {
+                                        shots_remaining: next.burst_shots_remaining,
+                                        shot_timer_sec: next.burst_shot_timer_sec,
+                                    };
+                                } else {
+                                    next.combat_action = EnemyCombatAction::CoverPeek {
+                                        peeking: next.cover_peeking,
+                                        timer_sec: next.cover_peek_timer_sec,
+                                    };
+                                }
+                            } else {
+                                next.combat_action = EnemyCombatAction::CoverPeek {
+                                    peeking: next.cover_peeking,
+                                    timer_sec: next.cover_peek_timer_sec,
+                                };
                             }
                         }
                     }
@@ -4290,7 +5574,7 @@ impl WorldEncounterDirector {
             }
 
             // 3e. Vertical gravity integration (falling after Phaselock/knockback/ledge) & walkable floor snapping.
-            if next.airborne || next.vertical_velocity_uu_s.abs() > 1e-6 {
+            if !skip_default_gravity && (next.airborne || next.vertical_velocity_uu_s.abs() > 1e-6) {
                 let mut vz = next.vertical_velocity_uu_s;
                 let mut rem = dt_f64;
                 while rem > 1e-9 {
@@ -4343,7 +5627,9 @@ impl WorldEncounterDirector {
                 }
                 next.vertical_velocity_uu_s = vz;
                 next.knockback_velocity_uu_s[2] = vz;
-            } else if let Some(world) = collision {
+            } else if !skip_default_gravity
+                && let Some(world) = collision
+            {
                 if let Some(snapped) = snap_grounded_enemy_to_floor(world, &shape, next.location) {
                     next.location = snapped;
                     next.grounded_z = snapped[2];
@@ -4363,6 +5649,35 @@ impl WorldEncounterDirector {
 
             if next.location.iter().all(|c| c.is_finite()) && next.yaw_deg.is_finite() {
                 self.enemies.insert(id, next);
+            }
+        }
+
+        // 4. Den-shared awareness propagation (live-confirmed `AI_AWARENESS_LIVE.md` sec 2 `WillowAIDenComponent`):
+        //    when one den member acquires the player, idle members of the same den alert together.
+        let alerted_dens: DetSet<String> = self
+            .enemies
+            .values()
+            .filter(|e| {
+                e.is_alive() && matches!(e.state, WorldEnemyAiState::RushMelee | WorldEnemyAiState::StrafeCover)
+            })
+            .map(|e| e.spawn_id.clone())
+            .collect();
+        if !alerted_dens.is_empty() {
+            for enemy in self.enemies.values_mut() {
+                if enemy.is_alive()
+                    && enemy.state == WorldEnemyAiState::Idle
+                    && alerted_dens.contains(&enemy.spawn_id)
+                    && dist_3d(enemy.location, player_location) <= self.leash_range_uu
+                {
+                    enemy.state = if enemy.archetype.is_ranged() {
+                        WorldEnemyAiState::StrafeCover
+                    } else {
+                        WorldEnemyAiState::RushMelee
+                    };
+                    enemy.combat_action = EnemyCombatAction::Approaching;
+                    enemy.last_known_player_pos = Some(player_location);
+                    enemy.time_since_los_sec = 0.0;
+                }
             }
         }
 
@@ -4426,6 +5741,121 @@ pub fn solve_ballistic_velocity(
     } else {
         None
     }
+}
+
+/// Returns `true` when a target at 3D distance `dist_3d_uu` with collision cylinder radius `target_radius_uu`
+/// satisfies BL2's live-confirmed close-proximity threat condition `dist_3d - radius < 768.0`
+/// (`AI_AWARENESS_LIVE.md` sec 0 & 8: `GD_Globals.General.Globals.AICloseThreatRadius`).
+pub fn is_within_bl2_close_threat(dist_3d_uu: f64, target_radius_uu: f64) -> bool {
+    if !dist_3d_uu.is_finite() || dist_3d_uu < 0.0 || !target_radius_uu.is_finite() || target_radius_uu < 0.0 {
+        return false;
+    }
+    (dist_3d_uu - target_radius_uu).max(0.0) < BL2_AI_CLOSE_THREAT_RADIUS_UU
+}
+
+/// Evaluates the live-confirmed BL2 Phaselock hover bob target Z at `elapsed_sec` after lift completion:
+/// `lift_end_z + 30.0 * sin(elapsed_sec * 0.5 * PI)` (`REALGAME_GROUND_TRUTH.md`, `0.001 uu` RMS over 435 frames).
+pub fn phaselock_bob_target_z(lift_end_z: f64, elapsed_sec: f64) -> f64 {
+    if !lift_end_z.is_finite() || !elapsed_sec.is_finite() {
+        return lift_end_z;
+    }
+    lift_end_z + BL2_PHASELOCK_BOB_AMPLITUDE_UU * sin_f64(elapsed_sec * BL2_PHASELOCK_BOB_FREQ_RAD_PER_SEC)
+}
+
+/// Evaluates one frame of BL2's live-confirmed Phaselock vertical bob smoothing `VInterpTo(current_z, target_z, dt, 1.0)`
+/// (`REALGAME_GROUND_TRUTH.md`, `0.001 uu` RMS over 435 frames).
+pub fn phaselock_bob_vinterp(current_z: f64, target_z: f64, dt_sec: f64) -> f64 {
+    if !current_z.is_finite() || !target_z.is_finite() || !dt_sec.is_finite() || dt_sec <= 0.0 {
+        return current_z;
+    }
+    let alpha = (dt_sec * BL2_PHASELOCK_BOB_INTERP_SPEED).clamp(0.0, 1.0);
+    current_z + (target_z - current_z) * alpha
+}
+
+/// Result of BL2's fixed-speed custom-gravity trajectory solver (`NATIVE_AI_LEAP_THROW.md` sec 3.2 & 4.2;
+/// read from `Borderlands2.exe` / `WillowGame.upk`; UNVERIFIED live).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Bl2FixedSpeedArc {
+    /// Launch velocity `(vx, vy, vz)` (uu/s) with fixed magnitude `speed_uu_s`.
+    pub initial_velocity: [f64; 3],
+    /// Exact horizontal flight duration `d_horiz / v_horiz` (seconds).
+    pub flight_time_sec: f64,
+    /// Solved downward gravity magnitude (uu/s^2, positive downward) landing the arc on `target`.
+    pub gravity_uu_s2: f64,
+    /// Equivalent UE3 custom gravity scale `gravity_uu_s2 / 1000.0`.
+    pub custom_gravity_scale: f64,
+    /// Launch elevation angle (radians), clamped to `[1 deg, 85 deg]`.
+    pub launch_angle_rad: f64,
+    /// Peak height above `origin[2]` reached along the arc (uu; `d_horiz * tan(angle) / 4` on flat ground).
+    pub apex_height_above_origin_uu: f64,
+}
+
+/// Solves BL2's fixed-speed, custom-gravity ballistic arc used by Bullymong leaps (`Action_LeapAtTarget`) and
+/// thrown ice rocks (`Behavior_AIThrowProjectileAtTarget`):
+/// - `angle = elev + angle_pct * (PI/2 - elev)`, clamped to `[1 deg, 85 deg]`;
+/// - `v_horiz = speed * cos(angle)`, `v_vert = speed * sin(angle)`;
+/// - `t = d_horiz / v_horiz`;
+/// - `g_down = -2 * (dz - t * v_vert) / t^2`, `custom_gravity_scale = g_down / 1000`.
+///
+/// Read from `Borderlands2.exe` & `WillowGame.upk` (`NATIVE_AI_LEAP_THROW.md` sec 3.2 & 4.2; UNVERIFIED live).
+pub fn solve_bl2_fixed_speed_arc(
+    origin: [f64; 3],
+    target: [f64; 3],
+    speed_uu_s: f64,
+    angle_pct: f64,
+) -> Option<Bl2FixedSpeedArc> {
+    if !origin.iter().chain(target.iter()).all(|c| c.is_finite())
+        || !speed_uu_s.is_finite()
+        || speed_uu_s <= 1.0
+        || !angle_pct.is_finite()
+        || angle_pct <= 0.0
+        || angle_pct >= 1.0
+    {
+        return None;
+    }
+    let dx = target[0] - origin[0];
+    let dy = target[1] - origin[1];
+    let dz = target[2] - origin[2];
+    let d_horiz = sqrt_f64(dx * dx + dy * dy);
+    if !d_horiz.is_finite() || d_horiz < 1.0 {
+        return None;
+    }
+    let elev = atan2_f64(dz, d_horiz);
+    let min_rad = std::f64::consts::PI / 180.0;
+    let max_rad = 85.0 * (std::f64::consts::PI / 180.0);
+    let launch_angle_rad = (elev + angle_pct * (std::f64::consts::FRAC_PI_2 - elev)).clamp(min_rad, max_rad);
+    let v_horiz = speed_uu_s * cos_f64(launch_angle_rad);
+    let v_vert = speed_uu_s * sin_f64(launch_angle_rad);
+    if !v_horiz.is_finite() || v_horiz <= 1e-3 || !v_vert.is_finite() {
+        return None;
+    }
+    let flight_time_sec = d_horiz / v_horiz;
+    if !flight_time_sec.is_finite() || flight_time_sec <= 1e-4 {
+        return None;
+    }
+    let gravity_uu_s2 = -2.0 * (dz - flight_time_sec * v_vert) / (flight_time_sec * flight_time_sec);
+    if !gravity_uu_s2.is_finite() || gravity_uu_s2 <= 1e-3 {
+        return None;
+    }
+    let ux = dx / d_horiz;
+    let uy = dy / d_horiz;
+    let initial_velocity = [ux * v_horiz, uy * v_horiz, v_vert];
+    let apex_height_above_origin_uu = if v_vert > 0.0 {
+        (v_vert * v_vert) / (2.0 * gravity_uu_s2)
+    } else {
+        0.0
+    };
+    if !initial_velocity.iter().all(|c| c.is_finite()) || !apex_height_above_origin_uu.is_finite() {
+        return None;
+    }
+    Some(Bl2FixedSpeedArc {
+        initial_velocity,
+        flight_time_sec,
+        gravity_uu_s2,
+        custom_gravity_scale: gravity_uu_s2 / 1000.0,
+        launch_angle_rad,
+        apex_height_above_origin_uu,
+    })
 }
 
 /// Probes downward for a walkable floor surface Z beneath `(pos[0], pos[1])` using a thin center-line probe
@@ -5505,5 +6935,554 @@ mod world_enemy_tests {
             !glacial.is_empty(),
             "GlacialIntro_P (Glacial_P) should yield extracted PopulationOpportunityDen / WillowPopulationPoint spawns"
         );
+    }
+
+    fn synth_test_spawn(id: &str, loc: [f64; 3], archetype: WorldEnemyKind, max_active: usize) -> WorldEnemySpawnPoint {
+        WorldEnemySpawnPoint {
+            id: id.to_string(),
+            level_name: "SynthParity_P".to_string(),
+            location: loc,
+            yaw_deg: 0.0,
+            archetype,
+            is_boss: archetype.is_boss(),
+            den_radius_uu: 120.0,
+            max_active,
+            respawn_delay_sec: 120.0,
+        }
+    }
+
+    fn synth_box(min: [f64; 3], max: [f64; 3]) -> crate::movement::Brush {
+        let mut pts = Vec::with_capacity(8);
+        for i in 0..8 {
+            pts.push([
+                if i & 1 == 0 { min[0] } else { max[0] },
+                if i & 2 == 0 { min[1] } else { max[1] },
+                if i & 4 == 0 { min[2] } else { max[2] },
+            ]);
+        }
+        crate::movement::Brush::from_hull(&pts, &[], 1).expect("synthetic brush")
+    }
+
+    #[test]
+    fn bl2_cooked_archetype_speeds_profiles_and_flynt_fire_resistance() {
+        assert_eq!(AI_MAX_STEP_HEIGHT_UU, 70.0);
+        assert_eq!(WorldEnemyKind::BullymongMonglet.move_speed_uu(), 300.0);
+        assert_eq!(WorldEnemyKind::BullymongAdult.move_speed_uu(), 375.0);
+        assert_eq!(WorldEnemyKind::PsychoMelee.move_speed_uu(), 622.0);
+        assert_eq!(WorldEnemyKind::MarauderRanged.move_speed_uu(), 400.0);
+        assert_eq!(WorldEnemyKind::BossKnuckleDragger.move_speed_uu(), 500.0);
+        assert_eq!(WorldEnemyKind::BossBoomBewm.move_speed_uu(), 350.0);
+        assert_eq!(WorldEnemyKind::BossCaptainFlynt.move_speed_uu(), 350.0);
+
+        let adult_prof = WorldEnemyKind::BullymongAdult.combat_profile();
+        assert_eq!(adult_prof.melee_windup_sec, BL2_BULLYMONG_MELEE_WINDUP_SEC);
+        assert_eq!(adult_prof.melee_recovery_sec, BL2_BULLYMONG_MELEE_INTERVAL_SEC);
+        assert!(adult_prof.can_leap);
+        assert_eq!(adult_prof.leap_min_range_uu, 1024.0);
+        assert_eq!(adult_prof.leap_max_range_uu, 2048.0);
+        assert_eq!(adult_prof.injured_health_pct, 0.20);
+        assert_eq!(adult_prof.injured_speed_scale, 0.50);
+
+        let psycho_prof = WorldEnemyKind::PsychoMelee.combat_profile();
+        assert!(!psycho_prof.can_leap);
+        assert_eq!(psycho_prof.injured_health_pct, 0.0);
+
+        assert!(is_within_bl2_close_threat(800.0, 44.0)); // 800 - 44 = 756 < 768
+        assert!(!is_within_bl2_close_threat(820.0, 44.0)); // 820 - 44 = 776 >= 768
+        assert!(!is_within_bl2_close_threat(f64::NAN, 44.0));
+
+        // Captain Flynt has cooked 95% Fire resistance (`0.05x` multiplier).
+        let mut dir = WorldEncounterDirector::new(
+            vec![synth_test_spawn(
+                "den.flynt_fire",
+                [400.0, 0.0, 0.0],
+                WorldEnemyKind::BossCaptainFlynt,
+                1,
+            )],
+            701,
+        );
+        let r0 = dir.step([0.0, 0.0, 0.0], 0.05);
+        let fid = r0.spawned_ids[0];
+        // Strip Flynt's 300 shield with kinetic damage first.
+        let _ = dir.apply_damage(fid, 300.0, None);
+        assert_eq!(dir.enemy(fid).unwrap().shield, 0.0);
+        let hp_before = dir.enemy(fid).unwrap().hp;
+        // 100 Fire damage * 0.05 (Flynt resist) * 1.5 (Fire vs flesh) = 7.5 HP damage.
+        let fire_out = dir
+            .apply_damage(fid, 100.0, Some(ElementalDotKind::Fire))
+            .unwrap();
+        assert!(
+            (fire_out.health_damage - 7.5).abs() < 1e-3,
+            "expected Flynt 95% fire resistance (7.5 HP), got {:?}",
+            fire_out.health_damage
+        );
+        assert!((hp_before - dir.enemy(fid).unwrap().hp - 7.5).abs() < 1e-3);
+    }
+
+    #[test]
+    fn melee_telegraphed_windup_lunge_dodge_and_interrupt_cancellation() {
+        // 1. BullymongAdult enters telegraphed MeleeWindup (~0.41 s) with zero hit during telegraph,
+        //    lunges forward, and deals melee damage once windup finishes.
+        let mut dir = WorldEncounterDirector::new(
+            vec![synth_test_spawn(
+                "den.windup_bm",
+                [150.0, 0.0, 0.0],
+                WorldEnemyKind::BullymongAdult,
+                1,
+            )],
+            702,
+        );
+        let init = dir.step([0.0, 0.0, 0.0], 0.05);
+        let eid = init.spawned_ids[0];
+        // Step into RushMelee and start windup.
+        let r1 = dir.step([0.0, 0.0, 0.0], 0.05);
+        assert_eq!(r1.player_melee_damage, 0.0);
+        assert!(
+            dir.enemy(eid).unwrap().is_winding_up_melee(),
+            "expected MeleeWindup telegraph, got {:?}",
+            dir.enemy(eid).unwrap().combat_action
+        );
+        let x_start_windup = dir.enemy(eid).unwrap().location[0];
+
+        // Mid-windup (0.20 s elapsed < 0.41 s): still winding up, lunged closer, 0 damage so far.
+        let r2 = dir.step([0.0, 0.0, 0.0], 0.20);
+        assert_eq!(r2.player_melee_damage, 0.0);
+        assert!(dir.enemy(eid).unwrap().is_winding_up_melee());
+        assert!(
+            dir.enemy(eid).unwrap().location[0] < x_start_windup,
+            "melee windup must lunge forward toward player"
+        );
+
+        // Complete windup (+0.25 s -> 0.45 s >= 0.41 s): hit lands and enters MeleeRecovery.
+        let r3 = dir.step([0.0, 0.0, 0.0], 0.25);
+        assert!(r3.player_melee_damage > 0.0);
+        assert!(matches!(
+            dir.enemy(eid).unwrap().combat_action,
+            EnemyCombatAction::MeleeRecovery { .. }
+        ));
+
+        // 2. Dodging outside melee reach mid-windup whiffs cleanly with zero damage.
+        let mut dodge_dir = WorldEncounterDirector::new(
+            vec![synth_test_spawn(
+                "den.dodge_bm",
+                [140.0, 0.0, 0.0],
+                WorldEnemyKind::BullymongAdult,
+                1,
+            )],
+            703,
+        );
+        let d0 = dodge_dir.step([0.0, 0.0, 0.0], 0.05);
+        let did = d0.spawned_ids[0];
+        let _ = dodge_dir.step([0.0, 0.0, 0.0], 0.05);
+        assert!(dodge_dir.enemy(did).unwrap().is_winding_up_melee());
+        let whiff = dodge_dir.step([-450.0, 0.0, 0.0], 0.50);
+        assert_eq!(whiff.player_melee_damage, 0.0, "dodging outside windup reach must whiff cleanly");
+
+        // 3. Stagger and Phaselock interrupt active melee windup cleanly (0 melee damage).
+        let mut int_dir = WorldEncounterDirector::new(
+            vec![synth_test_spawn(
+                "den.interrupt_bm",
+                [140.0, 0.0, 0.0],
+                WorldEnemyKind::BullymongAdult,
+                1,
+            )],
+            704,
+        );
+        let i0 = int_dir.step([0.0, 0.0, 0.0], 0.05);
+        let iid = i0.spawned_ids[0];
+        let _ = int_dir.step([0.0, 0.0, 0.0], 0.05);
+        assert!(int_dir.enemy(iid).unwrap().is_winding_up_melee());
+        assert!(int_dir.apply_stagger(iid, 0.6));
+        assert!(int_dir.enemy(iid).unwrap().is_staggered());
+        assert!(!int_dir.enemy(iid).unwrap().is_winding_up_melee());
+        let st_rep = int_dir.step([0.0, 0.0, 0.0], 0.50);
+        assert_eq!(st_rep.player_melee_damage, 0.0);
+
+        // Phaselock also cancels windup immediately.
+        assert!(int_dir.apply_phaselock(iid, 1.5, DEFAULT_PHASELOCK_HOVER_LIFT_UU));
+        assert_eq!(int_dir.enemy(iid).unwrap().combat_action, EnemyCombatAction::Phaselocked);
+        let pl_rep = int_dir.step([0.0, 0.0, 0.0], 0.50);
+        assert_eq!(pl_rep.player_melee_damage, 0.0);
+    }
+
+    #[test]
+    fn bullymong_leap_arc_solver_flight_landing_slam_and_injured_crawl_suppression() {
+        // 1. Direct verification of BL2 fixed-speed custom-gravity solver against NATIVE_AI_LEAP_THROW.md tables.
+        let adult_arc = solve_bl2_fixed_speed_arc(
+            [0.0, 0.0, 0.0],
+            [1024.0, 0.0, 0.0],
+            BL2_BULLYMONG_LEAP_SPEED_ADULT_UU_S,
+            BL2_BULLYMONG_LEAP_ANGLE_PCT_ADULT,
+        )
+        .expect("adult leap arc");
+        assert!((adult_arc.flight_time_sec - 0.5063).abs() < 0.01);
+        assert!((adult_arc.apex_height_above_origin_uu - 186.0).abs() < 1.0);
+        // Verify exact landing on target at t = flight_time_sec.
+        let t = adult_arc.flight_time_sec;
+        let land_x = adult_arc.initial_velocity[0] * t;
+        let land_z = adult_arc.initial_velocity[2] * t - 0.5 * adult_arc.gravity_uu_s2 * t * t;
+        assert!((land_x - 1024.0).abs() < 1e-6);
+        assert!(land_z.abs() < 1e-6);
+
+        let baby_arc = solve_bl2_fixed_speed_arc(
+            [0.0, 0.0, 0.0],
+            [1024.0, 0.0, 0.0],
+            BL2_BULLYMONG_LEAP_SPEED_ADULT_UU_S,
+            BL2_BULLYMONG_LEAP_ANGLE_PCT_BABY,
+        )
+        .expect("baby leap arc");
+        assert!((baby_arc.flight_time_sec - 0.5387).abs() < 0.01);
+        assert!((baby_arc.apex_height_above_origin_uu - 218.7).abs() < 1.0);
+
+        let rock_arc = solve_bl2_fixed_speed_arc(
+            [0.0, 0.0, 0.0],
+            [1024.0, 0.0, 0.0],
+            BL2_BULLYMONG_ROCK_SPEED_UU_S,
+            BL2_BULLYMONG_ROCK_ANGLE_PCT,
+        )
+        .expect("rock arc");
+        assert!((rock_arc.flight_time_sec - 0.5746).abs() < 0.01);
+        assert!((rock_arc.apex_height_above_origin_uu - 130.4).abs() < 1.0);
+
+        // 2. Live BullymongAdult at 1250 uu enters LeapWindup -> Leaping -> landing slam -> MeleeRecovery.
+        let floor = synth_box([-500.0, -500.0, -100.0], [2000.0, 500.0, 0.0]);
+        let world = CollisionWorld::new(vec![floor]);
+        let player_loc = [0.0, 0.0, 80.0];
+        let mut dir = WorldEncounterDirector::new(
+            vec![synth_test_spawn(
+                "den.leap_bm",
+                [1250.0, 0.0, 76.0],
+                WorldEnemyKind::BullymongAdult,
+                1,
+            )],
+            705,
+        );
+        let init = dir.step_with_collision(player_loc, 0.05, Some(&world));
+        let eid = init.spawned_ids[0];
+        let mut saw_windup = false;
+        let mut saw_leaping = false;
+        let mut max_z = dir.enemy(eid).unwrap().location[2];
+        let mut slam_dmg = 0.0f32;
+        for _ in 0..45 {
+            let rep = dir.step_with_collision(player_loc, 0.05, Some(&world));
+            slam_dmg += rep.player_melee_damage;
+            let e = dir.enemy(eid).unwrap();
+            if e.location[2] > max_z {
+                max_z = e.location[2];
+            }
+            match e.combat_action {
+                EnemyCombatAction::LeapWindup { .. } => saw_windup = true,
+                EnemyCombatAction::Leaping { .. } => saw_leaping = true,
+                _ => {}
+            }
+        }
+        assert!(saw_windup, "BullymongAdult at 1250 uu must enter LeapWindup");
+        assert!(saw_leaping, "BullymongAdult must transition into Leaping ballistic flight");
+        assert!(max_z > 150.0, "leaping Bullymong must ascend into ballistic arc, max_z={:?}", max_z);
+        assert!(slam_dmg > 0.0, "Bullymong leap landing AoE must deal slam damage");
+        assert!(dir.enemy(eid).unwrap().leap_cooldown_sec > 0.0);
+
+        // 3. Injured Bullymong (<= 20% HP) enters injured_crawl at 0.5x speed and cannot leap.
+        let mut inj_dir = WorldEncounterDirector::new(
+            vec![synth_test_spawn(
+                "den.inj_bm",
+                [1300.0, 0.0, 0.0],
+                WorldEnemyKind::BullymongAdult,
+                1,
+            )],
+            706,
+        );
+        let i0 = inj_dir.step([0.0, 0.0, 0.0], 0.05);
+        let iid = i0.spawned_ids[0];
+        // Drop HP from 180 down to 30 (16.7% <= 20%).
+        let _ = inj_dir.apply_damage(iid, 150.0, None);
+        let injured = inj_dir.enemy(iid).unwrap();
+        assert!(injured.injured_crawl);
+        assert!((injured.effective_move_speed_uu() - 187.5).abs() < 1e-3);
+        assert!(
+            !inj_dir.trigger_leap(iid, [0.0, 0.0, 0.0]),
+            "injured Bullymong must not be allowed to leap"
+        );
+    }
+
+    #[test]
+    fn bandit_marauder_burst_cadence_cover_peek_and_mid_burst_los_cancel() {
+        let floor = synth_box([-500.0, -500.0, -100.0], [1600.0, 500.0, 0.0]);
+        let wall = synth_box([350.0, -400.0, 0.0], [400.0, 400.0, 320.0]);
+        let open_world = CollisionWorld::new(vec![floor.clone()]);
+        let walled_world = CollisionWorld::new(vec![floor, wall]);
+
+        let mut dir = WorldEncounterDirector::new(
+            vec![synth_test_spawn(
+                "den.burst_marauder",
+                [100.0, 0.0, 80.0],
+                WorldEnemyKind::MarauderRanged,
+                1,
+            )],
+            707,
+        );
+        let player_loc = [800.0, 0.0, 80.0];
+        let init = dir.step_with_collision(player_loc, 0.05, Some(&open_world));
+        let mid = init.spawned_ids[0];
+
+        // Observe first burst until it finishes: 3..=5 rapid shots spaced ~0.15 s apart.
+        let mut shot_ticks = Vec::new();
+        let mut saw_burst_action = false;
+        for tick in 0..20 {
+            let rep = dir.step_with_collision(player_loc, 0.05, Some(&open_world));
+            if !rep.projectiles.is_empty() {
+                shot_ticks.push(tick);
+            }
+            if matches!(dir.enemy(mid).unwrap().combat_action, EnemyCombatAction::RangedBurst { .. }) {
+                saw_burst_action = true;
+            }
+            if !shot_ticks.is_empty() && dir.enemy(mid).unwrap().burst_shots_remaining == 0 {
+                break;
+            }
+        }
+        assert!(saw_burst_action, "Marauder must enter EnemyCombatAction::RangedBurst");
+        assert!(
+            shot_ticks.len() >= BL2_BANDIT_BURST_COUNT_MIN as usize
+                && shot_ticks.len() <= BL2_BANDIT_BURST_COUNT_MAX as usize,
+            "first Marauder burst must emit 3..=5 shots, got {:?}",
+            shot_ticks
+        );
+
+        // Next 0.60 s (< 0.85 s inter-burst pause) right after burst 1 ends must hold fire.
+        let mut pause_shots = 0usize;
+        for _ in 0..12 {
+            let rep = dir.step_with_collision(player_loc, 0.05, Some(&open_world));
+            pause_shots += rep.projectiles.len();
+        }
+        assert_eq!(pause_shots, 0, "inter-burst pause must hold fire between volleys");
+
+        // Advancing past 0.85 s resumes burst 2 cleanly.
+        let mut next_burst_shots = 0usize;
+        for _ in 0..10 {
+            let rep = dir.step_with_collision(player_loc, 0.05, Some(&open_world));
+            next_burst_shots += rep.projectiles.len();
+        }
+        assert!(next_burst_shots > 0, "Marauder must resume next burst after inter-burst pause");
+
+        // Advance past BL2_BANDIT_COVER_FIRE_MIN_SEC (4.0 s) and verify cover_peeking toggles cleanly.
+        let mut saw_cover_dip = false;
+        for _ in 0..70 {
+            let _ = dir.step_with_collision(player_loc, 0.05, Some(&open_world));
+            if !dir.enemy(mid).unwrap().cover_peeking {
+                saw_cover_dip = true;
+                break;
+            }
+        }
+        assert!(saw_cover_dip, "Marauder should alternate into brief cover dip after sustained fire window");
+
+        // Trigger a fresh burst on a new Marauder, then slam wall in front mid-burst -> burst cancels with 0 shots.
+        let mut cut_dir = WorldEncounterDirector::new(
+            vec![synth_test_spawn(
+                "den.cut_marauder",
+                [100.0, 0.0, 80.0],
+                WorldEnemyKind::MarauderRanged,
+                1,
+            )],
+            708,
+        );
+        let c0 = cut_dir.step_with_collision(player_loc, 0.05, Some(&open_world));
+        let cid = c0.spawned_ids[0];
+        let _ = cut_dir.step_with_collision(player_loc, 0.05, Some(&open_world));
+        assert!(
+            cut_dir.enemy(cid).unwrap().burst_shots_remaining > 0,
+            "Marauder should be mid-burst right after first shot"
+        );
+        let occluded_rep = cut_dir.step_with_collision(player_loc, 0.15, Some(&walled_world));
+        assert!(occluded_rep.projectiles.is_empty());
+        assert_eq!(
+            cut_dir.enemy(cid).unwrap().burst_shots_remaining,
+            0,
+            "losing LOS mid-burst must cancel remaining burst shots"
+        );
+    }
+
+    #[test]
+    fn heavy_hit_stagger_slag_threshold_cryo_slow_and_stagger_immunity() {
+        // PsychoMelee max_hp = 130.0, threshold = 0.20 (26.0 unslagged, 19.5 when Slagged).
+        let mut dir = WorldEncounterDirector::new(
+            vec![
+                synth_test_spawn("den.st_unslagged", [300.0, 0.0, 0.0], WorldEnemyKind::PsychoMelee, 1),
+                synth_test_spawn("den.st_slagged", [300.0, 200.0, 0.0], WorldEnemyKind::PsychoMelee, 1),
+            ],
+            709,
+        );
+        let init = dir.step([0.0, 0.0, 0.0], 0.05);
+        let uid = init.spawned_ids[0];
+        let sid = init.spawned_ids[1];
+
+        // 22 raw kinetic damage on unslagged Psycho (< 26.0) does NOT stagger.
+        let _ = dir.apply_damage(uid, 22.0, None);
+        assert!(!dir.enemy(uid).unwrap().is_staggered());
+
+        // Slag + 11 raw kinetic damage (= 22.0 effective >= 19.5 Slag threshold) DOES stagger!
+        assert!(dir.apply_elemental_dot(
+            sid,
+            ActiveElementalDot {
+                kind: ElementalDotKind::Slag,
+                dps: 0.0,
+                remaining_sec: 4.0,
+            }
+        ));
+        let _ = dir.apply_damage(sid, 11.0, None);
+        assert!(dir.enemy(sid).unwrap().is_staggered());
+        assert!(dir.enemy(sid).unwrap().stagger_immunity_sec > 0.0);
+
+        // Stagger immunity blocks immediate re-stagger.
+        assert!(!dir.apply_stagger(sid, 1.0));
+
+        // Cryo slow halves movement speed and recovers cleanly on expiry.
+        assert!(dir.apply_cryo_slow(uid, 0.5, 0.4));
+        assert!(dir.enemy(uid).unwrap().is_cryo_slowed());
+        assert!((dir.enemy(uid).unwrap().effective_move_speed_uu() - 311.0).abs() < 1e-3);
+        let _ = dir.step([0.0, 0.0, 0.0], 0.5);
+        assert!(!dir.enemy(uid).unwrap().is_cryo_slowed());
+        assert!((dir.enemy(uid).unwrap().effective_move_speed_uu() - 622.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn den_shared_aggro_bl2_close_threat_and_los_forget_leash_reset() {
+        let floor = synth_box([-500.0, -1000.0, -100.0], [1600.0, 1000.0, 0.0]);
+        let tall_wall = synth_box([350.0, -900.0, 0.0], [400.0, 900.0, 320.0]);
+        let walled_world = CollisionWorld::new(vec![floor.clone(), tall_wall]);
+        let open_world = CollisionWorld::new(vec![floor]);
+
+        // 1. Den-shared aggro + BL2 live-confirmed close-threat radius (768 uu).
+        let mut den_dir = WorldEncounterDirector::new(
+            vec![synth_test_spawn(
+                "den.shared_monglets",
+                [100.0, 0.0, 48.0],
+                WorldEnemyKind::BullymongMonglet,
+                2,
+            )],
+            710,
+        )
+        .with_bl2_close_threat_radius();
+        // Player at x=750 behind solid wall: distance ~650 - 28 = 622 < 768 -> close threat triggers & alerts whole den.
+        let r0 = den_dir.step_with_collision([750.0, 0.0, 80.0], 0.05, Some(&walled_world));
+        assert_eq!(r0.spawned_ids.len(), 2);
+        let _ = den_dir.step_with_collision([750.0, 0.0, 80.0], 0.05, Some(&walled_world));
+        for id in &r0.spawned_ids {
+            assert_eq!(
+                den_dir.enemy(*id).unwrap().state,
+                WorldEnemyAiState::RushMelee,
+                "both den members must share aggro alert"
+            );
+        }
+
+        // 2. LOS forget leash: Marauder engaged in open world, then hidden behind wide wall for > 5.0 s -> LeashReturn -> Idle.
+        let mut forget_dir = WorldEncounterDirector::new(
+            vec![synth_test_spawn(
+                "den.forget_marauder",
+                [100.0, 0.0, 80.0],
+                WorldEnemyKind::MarauderRanged,
+                1,
+            )],
+            711,
+        );
+        let f0 = forget_dir.step_with_collision([800.0, 0.0, 80.0], 0.05, Some(&open_world));
+        let fid = f0.spawned_ids[0];
+        let _ = forget_dir.step_with_collision([800.0, 0.0, 80.0], 0.10, Some(&open_world));
+        assert_eq!(forget_dir.enemy(fid).unwrap().state, WorldEnemyAiState::StrafeCover);
+
+        // Hide behind wide wall for 5.5 s (> BL2_DEN_MIN_ENGAGEMENT_TIME_BANDIT_SEC = 5.0 s).
+        let mut saw_leash = false;
+        for _ in 0..30 {
+            let _ = forget_dir.step_with_collision([800.0, 0.0, 80.0], 0.20, Some(&walled_world));
+            if forget_dir.enemy(fid).unwrap().state == WorldEnemyAiState::LeashReturn {
+                saw_leash = true;
+                break;
+            }
+        }
+        assert!(saw_leash, "Marauder occluded past 5.0 s unprovoked must enter LeashReturn");
+
+        // Let it finish walking home and reset cleanly to Idle.
+        for _ in 0..25 {
+            let _ = forget_dir.step_with_collision([800.0, 0.0, 80.0], 0.20, Some(&walled_world));
+        }
+        let home = forget_dir.enemy(fid).unwrap();
+        assert_eq!(home.state, WorldEnemyAiState::Idle);
+        assert_eq!(home.combat_action, EnemyCombatAction::Idle);
+        assert_eq!(home.time_since_los_sec, 0.0);
+    }
+
+    #[test]
+    fn dead_corpse_vertical_settle_locks_without_horizontal_slide_or_attacks() {
+        let floor = synth_box([-500.0, -500.0, -100.0], [1000.0, 500.0, 0.0]);
+        let world = CollisionWorld::new(vec![floor]);
+        let player_loc = [0.0, 0.0, 80.0];
+
+        let mut dir = WorldEncounterDirector::new(
+            vec![
+                synth_test_spawn("den.dead_air", [400.0, 0.0, 80.0], WorldEnemyKind::MarauderRanged, 1),
+                synth_test_spawn("den.dead_ground", [120.0, 0.0, 80.0], WorldEnemyKind::PsychoMelee, 1),
+            ],
+            712,
+        );
+        let init = dir.step_with_collision(player_loc, 0.05, Some(&world));
+        let air_id = init.spawned_ids[0];
+        let gnd_id = init.spawned_ids[1];
+
+        // Lift Marauder with Phaselock to +140 uu, then kill mid-air.
+        assert!(dir.apply_phaselock(air_id, 3.0, DEFAULT_PHASELOCK_HOVER_LIFT_UU));
+        for _ in 0..5 {
+            let _ = dir.step_with_collision(player_loc, 0.1, Some(&world));
+        }
+        let pre_kill_loc = dir.enemy(air_id).unwrap().location;
+        let pre_kill_yaw = dir.enemy(air_id).unwrap().yaw_deg;
+        assert!(pre_kill_loc[2] > 180.0);
+
+        let air_kill = dir.apply_damage(air_id, 5000.0, None).unwrap();
+        assert!(air_kill.killed);
+        assert!(matches!(
+            dir.enemy(air_id).unwrap().combat_action,
+            EnemyCombatAction::CorpseSettling { .. }
+        ));
+
+        // Kill grounded Psycho -> immediately CorpseSettled.
+        let gnd_kill = dir.apply_damage(gnd_id, 5000.0, None).unwrap();
+        assert!(gnd_kill.killed);
+        assert!(dir.enemy(gnd_id).unwrap().is_corpse_settled());
+        let gnd_dead_loc = dir.enemy(gnd_id).unwrap().location;
+
+        // Dead corpses reject knockback, stagger, and Phaselock.
+        assert!(!dir.apply_knockback_impulse(air_id, [900.0, 0.0, 200.0]));
+        assert!(!dir.apply_stagger(air_id, 1.0));
+        assert!(!dir.apply_phaselock(air_id, 2.0, 140.0));
+
+        // Step world: airborne corpse drops strictly vertically to floor, zero XY slide, zero yaw turn, zero attacks.
+        for _ in 0..25 {
+            let rep = dir.step_with_collision(player_loc, 0.1, Some(&world));
+            assert!(rep.projectiles.is_empty(), "dead corpses must never fire projectiles");
+            assert!(rep.melee_hits.is_empty(), "dead corpses must never deal melee hits");
+            let air_cur = dir.enemy(air_id).unwrap();
+            assert!((air_cur.location[0] - pre_kill_loc[0]).abs() < 1e-6);
+            assert!((air_cur.location[1] - pre_kill_loc[1]).abs() < 1e-6);
+            assert_eq!(air_cur.yaw_deg, pre_kill_yaw);
+            assert_eq!(dir.enemy(gnd_id).unwrap().location, gnd_dead_loc);
+        }
+
+        let settled = dir.enemy(air_id).unwrap();
+        assert!(settled.is_corpse_settled());
+        assert!((settled.location[2] - 80.0).abs() < 1.0);
+        assert_eq!(settled.knockback_velocity_uu_s, [0.0; 3]);
+    }
+
+    #[test]
+    fn phaselock_bob_live_formula_matches_real_game_parameters() {
+        let base_z = 220.0;
+        assert!((phaselock_bob_target_z(base_z, 0.0) - 220.0).abs() < 1e-9);
+        assert!((phaselock_bob_target_z(base_z, 1.0) - 250.0).abs() < 1e-6);
+        assert!((phaselock_bob_target_z(base_z, 2.0) - 220.0).abs() < 1e-6);
+        assert!((phaselock_bob_target_z(base_z, 3.0) - 190.0).abs() < 1e-6);
+        assert!((phaselock_bob_target_z(base_z, 4.0) - 220.0).abs() < 1e-6);
+
+        let z1 = phaselock_bob_vinterp(220.0, 250.0, 0.25);
+        assert!((z1 - 227.5).abs() < 1e-9);
+        assert_eq!(phaselock_bob_vinterp(220.0, 250.0, 0.0), 220.0);
     }
 }
