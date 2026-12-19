@@ -2464,17 +2464,22 @@ fn combat_smoothstep(t: f32) -> f32 {
     x * x * (3.0 - 2.0 * x)
 }
 
-/// Calibrated per-family camera-space ADS centering delta `[dx_fwd, dy_right, dz_up]` in uu for the **locked
-/// arms + weapon rig** (**UNVERIFIED** host stand-in presentation): centers iron sights accurately on screen center
-/// `(0, 0)` (cancelling hip lateral offset and raising the sight line to eye level without clipping the near plane).
+/// Data-driven per-family camera-space ADS centering delta `[dx_fwd, dy_right, dz_up]` in uu for the **locked
+/// arms + weapon rig**, derived from `GD_Siren_Streaming_SF.upk` `Hands_Siren` resting `R_Weapon_Bone + Weapon`
+/// socket positions (`+ PlayerViewOffset + CAMERA_BONE_OFFSET_UU`) and cooked `Startup.upk` `FrontSight`/`RearSight`
+/// local Z heights so every weapon class centers onto `Y = 0.0` (screen center) with iron sights just below the
+/// reticle (`Z_sights ≈ -0.75 uu`, ~12 px below center at 45° hFOV; **UNVERIFIED** live in `Borderlands2.exe`).
 fn ads_rig_center_delta_for_family(family: WeaponFamily) -> [f32; 3] {
     match family {
-        WeaponFamily::Pistol => [-3.5, -11.2, 4.4],
-        WeaponFamily::Smg => [-4.0, -11.4, 4.6],
-        WeaponFamily::AssaultRifle => [-4.5, -11.8, 4.9],
-        WeaponFamily::SniperRifle => [-5.0, -12.0, 5.2],
-        WeaponFamily::Shotgun => [-4.0, -11.5, 4.6],
-        WeaponFamily::Launcher => [-3.0, -10.4, 3.8],
+        // Pistol iron sights sit ~2.5 uu lower than the upper slide/sight median on Tediore/Dahl
+        // Gestalt bodies; lifting `dz` to `3.85` places the front/rear sight notch onto screen center
+        // `y = 360` at 1280x720 (`UNVERIFIED` live in `Borderlands2.exe`).
+        WeaponFamily::Pistol => [-3.5, -12.47, 3.85],
+        WeaponFamily::Smg => [-4.0, -19.02, 3.02],
+        WeaponFamily::AssaultRifle => [-4.5, -17.35, 4.04],
+        WeaponFamily::SniperRifle => [-5.0, -19.35, 3.35],
+        WeaponFamily::Shotgun => [-4.0, -19.39, 2.63],
+        WeaponFamily::Launcher => [-3.0, -33.82, 10.09],
     }
 }
 
@@ -2545,8 +2550,8 @@ pub fn ads_rig_camera_offset_for_arms(
         let mut target = match eye_socket_camera_pos_uu {
             Some([ex, ey, ez]) if ex.is_finite() && ey.is_finite() && ez.is_finite() => [
                 fallback[0].clamp(VIEWMODEL_MIN_FORWARD_OFFSET_UU, 4.0),
-                (-ey).clamp(-18.0, 18.0),
-                (-ez).clamp(-12.0, 12.0),
+                (-ey).clamp(-36.0, 36.0),
+                (-ez).clamp(-14.0, 14.0),
             ],
             _ => fallback,
         };
@@ -3302,16 +3307,18 @@ fn evaluate_procedural_arms_pose_inner(
             r_pitch = 0.08 * kick;
         }
         ArmsAction::Reload => {
-            r_cam[0] -= 2.5 * env;
-            r_cam[1] -= 2.0 * env;
-            r_cam[2] -= 4.0 * env;
-            r_pitch = -0.20 * env;
-            r_roll = 0.35 * env;
-            // Left hand drops to belt and slaps back up toward receiver.
+            // Mirror real BL2 Pistol `Reload_Dahl` trajectory: lift and cant the weapon slightly inward/upward
+            // so the gun and magazine swap remain clearly visible inside the viewport instead of dipping off-screen.
+            r_cam[0] += 2.0 * env;
+            r_cam[1] -= 2.5 * env;
+            r_cam[2] += 2.2 * env;
+            r_pitch = 0.16 * env;
+            r_roll = -0.35 * env;
+            // Left hand drops toward belt and slaps magazine back up into receiver.
             let dip = sin_f64(std::f64::consts::PI * p);
-            l_cam[0] -= 4.0 * dip;
-            l_cam[1] -= 3.0 * dip;
-            l_cam[2] -= 12.0 * dip;
+            l_cam[0] -= 3.0 * dip;
+            l_cam[1] -= 2.5 * dip;
+            l_cam[2] -= 8.0 * dip;
         }
         ArmsAction::PhaselockCast => {
             // Siren Phaselock cast: left hand sweeps up prominently into left-center of screen with fingers open.
@@ -3944,15 +3951,20 @@ impl LoadoutVisuals {
         }
         let align = weapon_bone_local_alignment(family);
         let eye = Placement::new(view.eye, view.rotation, 1.0, [1.0; 3]).affine()?;
-        // Lower-right 3/4 FPS pocket with slight inward cant when no arms rig drives `R_Weapon_Bone` (**UNVERIFIED**).
-        let (base_pos, base_rot) = match family {
-            WeaponFamily::Pistol => ([39.0, 14.5, -12.0], Rotator::new(0, -1024, 0)),
-            WeaponFamily::Smg => ([36.0, 13.5, -13.0], Rotator::new(0, -768, 0)),
-            WeaponFamily::Shotgun => ([37.0, 14.0, -13.0], Rotator::new(0, -768, 0)),
-            WeaponFamily::AssaultRifle | WeaponFamily::SniperRifle | WeaponFamily::Launcher => {
-                ([37.5, 13.0, -13.0], Rotator::new(0, -768, 0))
-            }
+        // Lower-right 3/4 FPS pocket when no arms rig drives `R_Weapon_Bone` (**UNVERIFIED**):
+        // hipfire uses a subtle inward cant (~0.75-1.0 deg) that blends smoothly to exact 0 deg yaw in ADS,
+        // and lateral Y matches `-ads_center_delta_for_family(family)[1]` so full ADS centers cleanly at Y=0.
+        let ads_w = self.combat_pose.sanitized().ads_blend;
+        let (base_pos, hip_yaw_ru) = match family {
+            WeaponFamily::Pistol => ([39.0, 11.5, -12.0], -180i32),
+            WeaponFamily::Smg => ([36.0, 11.6, -13.0], -135i32),
+            WeaponFamily::Shotgun => ([37.0, 11.6, -13.0], -135i32),
+            WeaponFamily::AssaultRifle => ([37.5, 11.8, -13.0], -135i32),
+            WeaponFamily::SniperRifle => ([37.5, 12.0, -13.0], -135i32),
+            WeaponFamily::Launcher => ([37.5, 10.5, -13.0], -135i32),
         };
+        let yaw_ru = trunc_i32_f64(f64::from(hip_yaw_ru) * f64::from(1.0 - ads_w));
+        let base_rot = Rotator::new(0, yaw_ru, 0);
         let base_cam = Placement::new(base_pos, base_rot, 1.0, [1.0; 3]).affine()?;
         let effective_feel = apply_combat_pose_to_feel(family, feel_offset, self.combat_pose);
         let feel = feel_local_affine(effective_feel.0, effective_feel.1);
@@ -4664,12 +4676,12 @@ mod w2_tests {
     #[test]
     fn ads_rig_camera_offset_and_apply_combat_pose_to_arms_root_move_locked_rig_rigidly() {
         let expected_ads = [
-            (WeaponFamily::Pistol, [-3.5f32, -11.2, 4.4]),
-            (WeaponFamily::Smg, [-4.0, -11.4, 4.6]),
-            (WeaponFamily::AssaultRifle, [-4.5, -11.8, 4.9]),
-            (WeaponFamily::SniperRifle, [-5.0, -12.0, 5.2]),
-            (WeaponFamily::Shotgun, [-4.0, -11.5, 4.6]),
-            (WeaponFamily::Launcher, [-3.0, -10.4, 3.8]),
+            (WeaponFamily::Pistol, [-3.5f32, -12.47, 3.85]),
+            (WeaponFamily::Smg, [-4.0, -19.02, 3.02]),
+            (WeaponFamily::AssaultRifle, [-4.5, -17.35, 4.04]),
+            (WeaponFamily::SniperRifle, [-5.0, -19.35, 3.35]),
+            (WeaponFamily::Shotgun, [-4.0, -19.39, 2.63]),
+            (WeaponFamily::Launcher, [-3.0, -33.82, 10.09]),
         ];
         for (family, want_pos) in expected_ads {
             let (pos, rot) = ads_rig_camera_offset(family, CombatViewmodelPose::new(1.0, 0.0, 0.0));
@@ -4726,8 +4738,8 @@ mod w2_tests {
         for axis in 0..3 {
             let expected = arms_root.translation[axis]
                 + fwd[axis] * (-4.5)
-                + right[axis] * (-11.8)
-                + up[axis] * 4.9;
+                + right[axis] * (-17.35)
+                + up[axis] * 4.04;
             assert!(
                 (ads_root.translation[axis] - expected).abs() < 1e-6,
                 "axis {axis}: got {}, expected {expected}",
@@ -5559,5 +5571,387 @@ mod w2_viewmodel_feel_tests {
                 "ArmsLayer must apply feel_offset once without duplicate sway on rot[{axis}]"
             );
         }
+    }
+
+    #[test]
+    fn no_arms_fallback_aligns_straight_in_ads_and_natural_in_hipfire_for_all_six_classes() {
+        use ow_assets::skeletal::{Bone, BoneTransform, Influence, SkinSection, SkinVertex};
+        use ow_assets::skeletal_lods::{NativeSkeletalMesh, SkeletalSocket};
+        use ow_core::num::atan2_f64;
+
+        let view = ViewPose {
+            eye: [0.0; 3],
+            rotation: Rotator::default(),
+            fly: false,
+        };
+        let make_slot = |family: WeaponFamily| -> WeaponVisualSlot {
+            let mesh = SkeletalMesh::new(
+                vec![Bone::new("Root", None, BoneTransform::IDENTITY)],
+                vec![
+                    SkinVertex::new([0.0, 0.0, 0.0], [0.0, 0.0], 0, vec![Influence::new(0, 1.0)]),
+                    SkinVertex::new([2.0, -35.0, 0.0], [1.0, 0.0], 1, vec![Influence::new(0, 1.0)]),
+                    SkinVertex::new([0.0, -35.0, 8.0], [0.0, 1.0], 2, vec![Influence::new(0, 1.0)]),
+                ],
+                vec![0, 1, 2],
+                vec![SkinSection::new(0, 0, 1)],
+                vec!["None".to_string()],
+            );
+            let native = NativeSkeletalMesh::new(
+                mesh,
+                vec![[0.0, 0.0, 1.0]; 3],
+                vec!["None".to_string()],
+                vec![SkeletalSocket::new(
+                    "Muzzle",
+                    "Root",
+                    [0.0, -35.0, 4.0],
+                    Rotator::default(),
+                    [1.0; 3],
+                )],
+                [0.0, -17.5, 4.0],
+                [2.0, 17.5, 4.0],
+            );
+            let assembled = native_skeletal_weapon_to_assembled(&native).expect("synthetic weapon");
+            WeaponVisualSlot::from_assembled("Synth Gun", family, assembled, Vec::new()).expect("slot")
+        };
+
+        for family in [
+            WeaponFamily::Pistol,
+            WeaponFamily::Smg,
+            WeaponFamily::AssaultRifle,
+            WeaponFamily::Shotgun,
+            WeaponFamily::SniperRifle,
+            WeaponFamily::Launcher,
+        ] {
+            // Hipfire: natural subtle yaw within [-1.5 deg, +1.5 deg], no broken 10-15 deg leftward cant.
+            let hip_vis = LoadoutVisuals::new(vec![Some(make_slot(family))]);
+            let hip_w = hip_vis
+                .compute_weapon_world(&view, None, ([0.0; 3], [0.0; 3]))
+                .expect("hip world");
+            let hip_fwd = hip_w.direction([0.0, -1.0, 0.0]);
+            let hip_yaw_deg = atan2_f64(hip_fwd[1], hip_fwd[0]).to_degrees();
+            assert!(
+                hip_yaw_deg.abs() <= 1.5,
+                "{family:?} hipfire yaw must stay within 1.5 deg, got {hip_yaw_deg:?}"
+            );
+
+            // Full ADS: barrel straight down +X (< 1.5 deg yaw/pitch) and centered horizontally (Y ~ 0).
+            let ads_vis = LoadoutVisuals::new(vec![Some(make_slot(family))])
+                .with_combat_pose(1.0, 0.0, 0.0);
+            let ads_w = ads_vis
+                .compute_weapon_world(&view, None, ([0.0; 3], [0.0; 3]))
+                .expect("ads world");
+            let ads_fwd = ads_w.direction([0.0, -1.0, 0.0]);
+            let ads_horiz = sqrt_f64(ads_fwd[0] * ads_fwd[0] + ads_fwd[1] * ads_fwd[1]);
+            let ads_yaw_deg = atan2_f64(ads_fwd[1], ads_fwd[0]).to_degrees();
+            let ads_pitch_deg = atan2_f64(ads_fwd[2], ads_horiz).to_degrees();
+            assert!(
+                ads_yaw_deg.abs() < 0.05 && ads_pitch_deg.abs() < 0.05,
+                "{family:?} ADS barrel must align straight ahead: yaw={ads_yaw_deg:?} pitch={ads_pitch_deg:?}"
+            );
+            assert!(
+                ads_w.translation[1].abs() < 1e-4,
+                "{family:?} ADS weapon must center horizontally on Y=0, got {:?}",
+                ads_w.translation
+            );
+        }
+    }
+
+    #[test]
+    fn procedural_reload_keeps_weapon_visible_inside_viewport_with_motion() {
+        use ow_assets::skeletal::{Bone, BoneTransform, Influence, SkinSection, SkinVertex};
+
+        let bone = |name: &str, parent: Option<usize>, pos: [f32; 3]| {
+            Bone::new(name, parent, BoneTransform::new([0.0, 0.0, 0.0, 1.0], pos))
+        };
+        let bones = vec![
+            bone("Root", None, [0.0, 0.0, 0.0]),
+            bone("Camera", Some(0), [0.0, 0.0, 165.0]),
+            bone("R_UpperArm", Some(0), [5.0, 15.0, 145.0]),
+            bone("R_Forearm", Some(2), [0.0, 5.0, -25.0]),
+            bone("R_Hand", Some(3), [0.0, 0.0, -24.0]),
+            bone("R_Weapon_Bone", Some(4), [0.0, 0.0, 0.0]),
+            bone("L_UpperArm", Some(0), [5.0, -15.0, 145.0]),
+            bone("L_Forearm", Some(6), [0.0, -5.0, -25.0]),
+            bone("L_Hand", Some(7), [0.0, 0.0, -24.0]),
+        ];
+        let v = |i: usize, p: [f32; 3]| SkinVertex::new(p, [0.0, 0.0], i, vec![Influence::new(0, 1.0)]);
+        let mesh = SkeletalMesh::new(
+            bones,
+            vec![v(0, [0.0; 3]), v(1, [1.0, 0.0, 0.0]), v(2, [0.0, 1.0, 0.0])],
+            vec![0, 1, 2],
+            vec![SkinSection::new(0, 0, 1)],
+            vec!["Mat0".to_string()],
+        );
+        let skel = Skeleton::new(&mesh).expect("skeleton");
+        let cam = mesh.bone_index("Camera").unwrap();
+        let wb = mesh.bone_index("R_Weapon_Bone").unwrap();
+        let view = ViewPose {
+            eye: [0.0; 3],
+            rotation: Rotator::default(),
+            fly: false,
+        };
+        let vp = ArmsLayer::view_projection_with_fov(&view, (1280, 720), 60.0).expect("vp");
+
+        let mut min_z = f64::INFINITY;
+        let mut max_z = f64::NEG_INFINITY;
+        for step in 0..=8 {
+            let prog = f64::from(step) / 8.0;
+            let pose = evaluate_procedural_arms_pose(
+                &skel,
+                cam,
+                0.0,
+                ArmsAction::Reload,
+                prog,
+                WeaponFamily::Pistol,
+            )
+            .expect("reload pose");
+            let cam_m = pose.model[cam];
+            let wb_cam = pose.model[wb].then(&rigid_inverse(&cam_m));
+            let p = wb_cam.translation;
+            assert!(p[0] > 15.0, "reload weapon must remain well ahead of camera near plane: {p:?}");
+            let clip = vp.apply([p[0] as f32, p[1] as f32, p[2] as f32, 1.0]);
+            let ndc_x = clip[0] / clip[3];
+            let ndc_y = clip[1] / clip[3];
+            assert!(
+                ndc_x.abs() < 1.0 && ndc_y.abs() < 1.0,
+                "procedural reload progress={prog:?} must keep weapon inside viewport: ndc=({ndc_x:?}, {ndc_y:?})"
+            );
+            min_z = min_z.min(p[2]);
+            max_z = max_z.max(p[2]);
+        }
+        assert!(
+            max_z - min_z > 1.5,
+            "reload must produce visible vertical motion, delta_z={:?}",
+            max_z - min_z
+        );
+    }
+
+    #[test]
+    fn real_install_siren_pistol_and_all_classes_align_straight_in_ads_and_hipfire() {
+        use std::path::PathBuf;
+        use ow_core::num::atan2_f64;
+
+        let root = std::env::var_os("OPENWILLOW_BL2")
+            .or_else(|| std::env::var_os("OW_BL2_ROOT"))
+            .or_else(|| std::env::var_os("OW_GAME_DIR"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2"));
+        let Ok(cooked) = ow_core::install::cooked_or_join(&root) else {
+            return;
+        };
+        let Ok(siren_upk) = ow_core::install::resolve_or_join(&cooked, SIREN_STREAMING_PACKAGE) else {
+            return;
+        };
+        if !siren_upk.is_file() {
+            return;
+        }
+        let pkg = Package::load(&siren_upk).expect("load GD_Siren_Streaming_SF.upk");
+        let hands_idx = (1..=pkg.exports.len())
+            .filter_map(|i| i32::try_from(i).ok())
+            .find(|&exp| {
+                let cls = pkg
+                    .object(exp)
+                    .ok()
+                    .and_then(|e| if e.class != 0 { pkg.path_of(e.class).ok() } else { None })
+                    .unwrap_or_default();
+                cls.ends_with("SkeletalMesh")
+                    && pkg.path_of(exp).is_ok_and(|p| p.eq_ignore_ascii_case(SIREN_HANDS_PATH))
+            })
+            .expect("Hands_Siren export");
+        let native = lod0_to_skeletal_mesh(&pkg, hands_idx).expect("decode Hands_Siren");
+        let skeleton = Skeleton::new(&native.mesh).expect("skeleton");
+        let camera_bone = native.mesh.bone_index(CAMERA_BONE).expect("Camera bone");
+        let r_hand_idx = native.mesh.bone_index("R_Hand").expect("R_Hand bone");
+        let weapon_socket = hands_weapon_socket(&native).expect("cooked Weapon socket");
+        let anim_sets = load_siren_hands_anim_sets(&cooked).expect("load siren hands anim sets");
+        let (native_clips, extended_clips) = build_native_hands_clips_full(&native.mesh, &anim_sets);
+
+        let arms = Arms::from_native_clips(
+            native.mesh,
+            skeleton,
+            TreeDef::empty(HANDS_TREE),
+            ClipLibrary::new(),
+            native.normals,
+            camera_bone,
+            native_clips,
+        )
+        .expect("native arms");
+        let mut layer = ArmsLayer::new(arms)
+            .with_weapon_socket(Some(weapon_socket.clone()))
+            .with_native_extended_clips(extended_clips);
+
+        let view = ViewPose {
+            eye: [0.0; 3],
+            rotation: Rotator::default(),
+            fly: false,
+        };
+        let dist3 = |a: [f64; 3], b: [f64; 3]| -> f64 {
+            let dx = a[0] - b[0];
+            let dy = a[1] - b[1];
+            let dz = a[2] - b[2];
+            sqrt_f64(dx * dx + dy * dy + dz * dz)
+        };
+
+        for family in [
+            WeaponFamily::Pistol,
+            WeaponFamily::Smg,
+            WeaponFamily::AssaultRifle,
+            WeaponFamily::Shotgun,
+            WeaponFamily::SniperRifle,
+            WeaponFamily::Launcher,
+        ] {
+            layer.set_unarmed(false);
+            layer.set_weapon_family(family);
+            layer.set_weapon_manufacturer(Some("Tediore"));
+            let _ = layer.trigger_action(ArmsAction::Idle);
+
+            // 1. Hipfire (`ads_blend == 0.0`): natural orientation, no excessive sideways-left cant.
+            layer.set_ads_blend(0.0);
+            layer.set_feel_offset(([0.0; 3], [0.0; 3]));
+            let hip_pose = layer.arms_mut().advance_steps(30, 1.0 / 60.0).expect("hip pose");
+            let hip_place = layer
+                .compute_placement_for_pose(&hip_pose, &view)
+                .expect("hip placement");
+            let hip_w = socket_world_affine(
+                &layer.arms().skeleton,
+                &hip_pose,
+                &hip_place,
+                &weapon_socket.bone_name,
+                &weapon_socket.placement(),
+            )
+            .expect("hip weapon affine");
+            let hip_fwd = hip_w.direction([0.0, -1.0, 0.0]);
+            let hip_horiz = sqrt_f64(hip_fwd[0] * hip_fwd[0] + hip_fwd[1] * hip_fwd[1]);
+            let hip_yaw = atan2_f64(hip_fwd[1], hip_fwd[0]).to_degrees();
+            let hip_pitch = atan2_f64(hip_fwd[2], hip_horiz).to_degrees();
+            assert!(
+                hip_yaw.abs() < 1.5 && hip_pitch.abs() < 1.5,
+                "{family:?} hipfire must stay natural without excessive leftward cant: yaw={hip_yaw:?} pitch={hip_pitch:?}"
+            );
+            let hip_hand_sep = dist3(
+                hip_pose.model[r_hand_idx].then(&hip_place).translation,
+                hip_w.translation,
+            );
+
+            // 2. Full ADS (`ads_blend == 1.0`, matching `drawer.rs` locked-rig path):
+            //    straight ahead (< 1.5 deg yaw/pitch/roll), centered horizontally on screen, rigid hand lock.
+            layer.set_ads_blend(1.0);
+            let (ads_dpos, ads_drot) = ads_rig_camera_offset_for_arms(
+                family,
+                CombatViewmodelPose::new(1.0, 0.0, 0.0),
+                layer.native_sight_idle_weapon_delta(),
+                None,
+            );
+            layer.set_feel_offset((ads_dpos, ads_drot));
+            let ads_pose = layer.arms_mut().advance_steps(30, 1.0 / 60.0).expect("ads pose");
+            let ads_place = layer
+                .compute_placement_for_pose(&ads_pose, &view)
+                .expect("ads placement");
+            let ads_w = socket_world_affine(
+                &layer.arms().skeleton,
+                &ads_pose,
+                &ads_place,
+                &weapon_socket.bone_name,
+                &weapon_socket.placement(),
+            )
+            .expect("ads weapon affine");
+            let ads_fwd = ads_w.direction([0.0, -1.0, 0.0]);
+            let ads_right = ads_w.direction([1.0, 0.0, 0.0]);
+            let ads_up = ads_w.direction([0.0, 0.0, 1.0]);
+            let ads_horiz = sqrt_f64(ads_fwd[0] * ads_fwd[0] + ads_fwd[1] * ads_fwd[1]);
+            let ads_yaw = atan2_f64(ads_fwd[1], ads_fwd[0]).to_degrees();
+            let ads_pitch = atan2_f64(ads_fwd[2], ads_horiz).to_degrees();
+            let ads_roll = atan2_f64(ads_right[2], ads_up[2]).to_degrees();
+            assert!(
+                ads_yaw.abs() < 1.5 && ads_pitch.abs() < 1.5 && ads_roll.abs() < 1.5,
+                "{family:?} ADS barrel must point straight ahead: yaw={ads_yaw:?} pitch={ads_pitch:?} roll={ads_roll:?}"
+            );
+            assert!(
+                ads_w.translation[1].abs() < 0.25,
+                "{family:?} ADS weapon must center horizontally on crosshair Y=0, got {:?}",
+                ads_w.translation
+            );
+            let ads_hand_sep = dist3(
+                ads_pose.model[r_hand_idx].then(&ads_place).translation,
+                ads_w.translation,
+            );
+            assert!(
+                (ads_hand_sep - hip_hand_sep).abs() < 0.15,
+                "{family:?} R_Hand must remain locked to weapon from hip to ADS: hip={hip_hand_sep:?} ads={ads_hand_sep:?}"
+            );
+        }
+
+        // 3. Manufacturer-specific PlayerViewOffset (e.g. Bandit Pistol [20, 8, 2]) also centers to Y=0 in ADS.
+        layer.set_weapon_family(WeaponFamily::Pistol);
+        layer.set_weapon_manufacturer(Some("Bandit"));
+        layer.set_ads_blend(1.0);
+        let (ads_dpos, ads_drot) = ads_rig_camera_offset_for_arms(
+            WeaponFamily::Pistol,
+            CombatViewmodelPose::new(1.0, 0.0, 0.0),
+            layer.native_sight_idle_weapon_delta(),
+            None,
+        );
+        layer.set_feel_offset((ads_dpos, ads_drot));
+        let bandit_pose = layer.arms_mut().advance_steps(30, 1.0 / 60.0).expect("bandit ads");
+        let bandit_place = layer
+            .compute_placement_for_pose(&bandit_pose, &view)
+            .expect("bandit placement");
+        let bandit_w = socket_world_affine(
+            &layer.arms().skeleton,
+            &bandit_pose,
+            &bandit_place,
+            &weapon_socket.bone_name,
+            &weapon_socket.placement(),
+        )
+        .expect("bandit weapon");
+        assert!(
+            bandit_w.translation[1].abs() < 0.25,
+            "Bandit Pistol ADS must center onto Y=0 despite PlayerViewOffset Y=8, got {:?}",
+            bandit_w.translation
+        );
+
+        // 4. Reload (Dahl Pistol): weapon stays clearly visible inside 1280x720 viewport with animated motion.
+        layer.set_weapon_manufacturer(Some("Dahl"));
+        layer.set_ads_blend(0.0);
+        layer.set_feel_offset(([0.0; 3], [0.0; 3]));
+        let vp = ArmsLayer::view_projection_with_fov(&view, (1280, 720), 45.0).expect("vp");
+        let mut min_py = f64::INFINITY;
+        let mut max_py = f64::NEG_INFINITY;
+        for tick in [0u32, 18, 36, 54, 72, 90, 105] {
+            let _ = layer.trigger_reload_with_duration(1.8).expect("trigger Dahl reload");
+            let rpose = layer.arms_mut().advance_steps(tick, 1.0 / 60.0).expect("reload pose");
+            let rplace = layer
+                .compute_placement_for_pose(&rpose, &view)
+                .expect("reload placement");
+            let rw = socket_world_affine(
+                &layer.arms().skeleton,
+                &rpose,
+                &rplace,
+                &weapon_socket.bone_name,
+                &weapon_socket.placement(),
+            )
+            .expect("reload weapon");
+            let c = vp.apply([
+                rw.translation[0] as f32,
+                rw.translation[1] as f32,
+                rw.translation[2] as f32,
+                1.0,
+            ]);
+            let nx = f64::from(c[0]) / f64::from(c[3]);
+            let ny = f64::from(c[1]) / f64::from(c[3]);
+            let py = (0.5 - ny * 0.5) * 720.0;
+            assert!(
+                rw.translation[0] > 10.0 && nx.abs() < 1.0 && ny.abs() < 1.0,
+                "Dahl Pistol reload tick={tick:?} must stay visible in viewport: pos={:?} ndc=({nx:?}, {ny:?})",
+                rw.translation
+            );
+            min_py = min_py.min(py);
+            max_py = max_py.max(py);
+        }
+        assert!(
+            max_py - min_py > 40.0,
+            "Dahl Pistol reload must visibly animate in viewport, py span={:?}",
+            max_py - min_py
+        );
     }
 }

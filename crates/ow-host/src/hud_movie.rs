@@ -106,6 +106,10 @@ pub const HUD_BOOTUP_COOLDOWN_SEC: f32 = 0.2;
 /// host calibration constant).
 const HUD_RING_FADE_DURATION_SEC: f32 = 10.0 / 30.0;
 
+/// Authored close animation duration (seconds) for `p1.minimapEcho.echo` `"out"` (`F9..F14`,
+/// 6 frames at 24 fps = `0.25 s`, verified in `UI_HUD/HUD.swf` Sprite `878`; **UNVERIFIED** live).
+const HUD_ECHO_OUT_DURATION_SEC: f32 = 6.0 / 24.0;
+
 /// Maya's class action-skill icon movie path (`docs/verification/ACTION_SKILL_HUD.md`).
 pub const MAYA_SKILL_ICON_PATH: &str = "UI_HUD_AAIcons/AA-Siren.swf";
 
@@ -1876,16 +1880,17 @@ impl HudBootupModule {
         }
     }
 
-    /// Authored 30 fps playback duration (seconds, plus a brief settle margin) before `p1.init`
-    /// reaches its trailing `stop()` frame (`UI_HUD/HUD.swf` Sprite `926`; **UNVERIFIED** live).
+    /// Authored 24 fps playback duration ceiling (seconds, plus ~0.5 s safety margin so `p1.init`'s
+    /// own F368 `"none"` / `fly_in_dismiss_frame_range` is the normal exit) for `UI_HUD/HUD.swf`
+    /// Sprite `926` (`HUD.swf` header frame rate is `24.0 fps`; **UNVERIFIED** live).
     pub const fn duration_sec(self) -> f32 {
         match self {
-            Self::Health => 12.5,
-            Self::Weapon => 3.8,
-            Self::Grenade => 4.0,
-            Self::Skills => 3.6,
-            Self::Shield => 3.6,
-            Self::Objective => 4.0,
+            Self::Health => 16.0,
+            Self::Weapon => 4.8,
+            Self::Grenade => 5.3,
+            Self::Skills => 4.7,
+            Self::Shield => 4.6,
+            Self::Objective => 5.1,
         }
     }
 
@@ -3231,6 +3236,10 @@ pub struct Bl2HudDriver {
     mission_notifications_base_y: Option<f64>,
     /// Whether `p1.MissionNotifications._y` is currently shifted down for an active ECHO portrait.
     echo_active: bool,
+    /// True while `p1.minimapEcho.echo` is playing its 6-frame `"out"` close animation (`F9..F14`
+    /// @ 24 fps = `0.25 s`) before hiding `echo._visible = false` (**UNVERIFIED** live).
+    echo_closing: bool,
+    echo_closing_remaining_sec: f32,
     /// Per-`sequence_id` elapsed display timer for `p1.WorldDiscovery` so discovery banners
     /// auto-expire cleanly after [`HUD_WORLD_DISCOVERY_AUTO_EXPIRE_SEC`] (**UNVERIFIED** live).
     world_discovery_elapsed: Option<(u64, f32)>,
@@ -3287,6 +3296,8 @@ impl Bl2HudDriver {
             reload_prompt_check_due: false,
             mission_notifications_base_y: None,
             echo_active: false,
+            echo_closing: false,
+            echo_closing_remaining_sec: 0.0,
             world_discovery_elapsed: None,
             pending_mission_bkgd_widths: Vec::new(),
             mission_notifications_touched: false,
@@ -3388,6 +3399,22 @@ impl Bl2HudDriver {
         self.bootup_auto_dismissed = None;
         self.inspected_init_instances.clear();
         self.bootup_subclip_scan_due = false;
+    }
+
+    /// True while any `p1.init` (or synthetic `p1.bootup`) HUD bootup sequence is actively playing.
+    pub fn is_hud_bootup_playing(&self) -> bool {
+        self.active_bootup_playing.is_some()
+    }
+
+    /// True while the primary `p1.init` `"health"` multi-stage ECHO bootup sequence is playing.
+    pub fn is_health_bootup_playing(&self) -> bool {
+        self.active_bootup_playing
+            .is_some_and(|b| b.module == HudBootupModule::Health)
+    }
+
+    /// True while `p1.minimapEcho.echo` is finishing its 6-frame `"out"` close animation (`0.25 s`).
+    pub fn is_echo_closing(&self) -> bool {
+        self.echo_closing
     }
 
     /// True once the Scaleform 3D cluster-turn 2D approximation (`hud3d.js`) has been applied to `p1`.
@@ -3603,6 +3630,10 @@ impl Bl2HudDriver {
                 self.ring_fade_remaining_sec =
                     (self.ring_fade_remaining_sec - delta_seconds).max(0.0);
             }
+            if self.echo_closing && self.echo_closing_remaining_sec > 0.0 {
+                self.echo_closing_remaining_sec =
+                    (self.echo_closing_remaining_sec - delta_seconds).max(0.0);
+            }
             if let Some(tr) = self.active_training.as_mut()
                 && tr.opened
             {
@@ -3731,6 +3762,8 @@ impl Bl2HudDriver {
         self.last.world_waypoint = Some(None);
         self.last.reload_prompt = Some(("none", String::new()));
         self.echo_active = false;
+        self.echo_closing = false;
+        self.echo_closing_remaining_sec = 0.0;
         self.world_discovery_elapsed = None;
         self.booted = true;
         Ok(true)
@@ -3759,7 +3792,21 @@ impl Bl2HudDriver {
 
         // 0b. Pre-ECHO HUD chrome gating (`!state.hud_booted` hides core gameplay bars, crosshairs,
         //     minimap, and mission notifications so only world subtitles and `[E]` interact prompt show).
-        self.sync_hud_booted_chrome(player, state.hud_booted)?;
+        //     When `hud_booted` flips `false -> true` alongside `HudBootupModule::Health`, keep
+        //     `health`, `xpbar`, `levelClassMod`, `minimapEcho.minimap`, and `crosshairs` hidden so
+        //     `p1.init` F2 -> F134 -> F229 -> F335 owns their progressive reveal with zero 1-frame pop.
+        let health_bootup_starting = state.hud_booted
+            && state.hud_bootup.as_ref().is_some_and(|b| {
+                b.active
+                    && b.module == HudBootupModule::Health
+                    && (!self.p1_keys.contains("init") || !self.played_init_frames.contains("health"))
+                    && self.bootup_auto_dismissed.is_none_or(|d| {
+                        !(d.active && d.module == b.module && d.sequence_id == b.sequence_id)
+                    })
+            });
+        let health_bootup_in_flight =
+            state.hud_booted && (self.is_health_bootup_playing() || health_bootup_starting);
+        self.sync_hud_booted_chrome(player, state.hud_booted, health_bootup_starting)?;
 
         // Resolve effective class icon, character frame, icon path, active-duration drain, buffs,
         // and shield-break pulse (explicit `apply_skill_class_state` overlay takes precedence over `state`).
@@ -4184,18 +4231,26 @@ impl Bl2HudDriver {
         self.last.second_wind_active = state.second_wind_active;
 
         // 10. Mission tracker (`p1.MissionNotifications.Module1..6`).
-        //     Gate writes while a `mission_fanfare` is active so tracker updates never snap
-        //     `Module1..6` to `"NoMovement"` and clobber a running `"Reveal"` / `"Complete"` /
-        //     `"TurnIn"` animation; still record `self.last.mission_tracker` so
-        //     `sync_mission_fanfare` restores the latest tracker immediately once the fanfare ends.
-        let desired_mission_fanfare = resolve_mission_fanfare(state.mission_fanfare.as_ref());
+        //     Gate writes while a `mission_fanfare` is active OR while `p1.init` `"health"` bootup
+        //     is in flight (preventing naked tracker rows from floating in the top-right corner
+        //     before `p1.init` F335 reveals `p1.minimapEcho.minimap`; UNVERIFIED live).
+        let desired_mission_fanfare = if health_bootup_in_flight {
+            None
+        } else {
+            resolve_mission_fanfare(state.mission_fanfare.as_ref())
+        };
+        let desired_mission_tracker = if health_bootup_in_flight {
+            None
+        } else {
+            state.mission_tracker.clone()
+        };
         let mut mission_tracker_applied = false;
-        if self.last.mission_tracker.as_ref() != Some(&state.mission_tracker) {
+        if self.last.mission_tracker.as_ref() != Some(&desired_mission_tracker) {
             if desired_mission_fanfare.is_none() {
-                self.apply_mission_tracker(player, state.mission_tracker.as_ref())?;
+                self.apply_mission_tracker(player, desired_mission_tracker.as_ref())?;
                 mission_tracker_applied = true;
             }
-            self.last.mission_tracker = Some(state.mission_tracker.clone());
+            self.last.mission_tracker = Some(desired_mission_tracker.clone());
         }
 
         // 11. Interaction / use prompt (`p1.tools` + bound `desc` variable), falling back to the active
@@ -4276,24 +4331,44 @@ impl Bl2HudDriver {
 
         // 13. Minimap & ECHO container visibility toggle (`p1.minimapEcho` parents both `minimap` and `echo`).
         //     Keep `p1.minimapEcho` hidden pre-ECHO (`!state.hud_booted`), and once booted keep it
-        //     visible whenever either `show_minimap` is enabled OR an ECHO call is active.
+        //     visible whenever `show_minimap` is enabled OR an ECHO call is active/closing its `"out"`
+        //     animation (`F9..F14`, 0.25 s). During `HudBootupModule::Health`, keep `minimap` hidden on
+        //     frame 0 and never force `minimap._visible = true` so `p1.init` F335 owns its reveal.
         let echo_active = state.echo_caller.as_ref().is_some_and(|e| e.active);
-        let minimap_container_visible = state.hud_booted && (state.show_minimap || echo_active);
+        if self.echo_closing && (!state.hud_booted || (!echo_active && self.echo_closing_remaining_sec <= 0.0)) {
+            if self.p1_keys.contains("minimapEcho") {
+                self.set_bool(player, "p1.minimapEcho.echo._visible", false)?;
+            }
+            self.echo_closing = false;
+            self.echo_closing_remaining_sec = 0.0;
+        }
+        let echo_will_close = state.hud_booted
+            && !echo_active
+            && self.last.echo_caller.as_ref().is_some_and(Option::is_some);
+        let echo_keeping_container = echo_active || self.echo_closing || echo_will_close;
+        let minimap_container_visible =
+            state.hud_booted && (state.show_minimap || echo_keeping_container);
         if self.last.show_minimap != Some(minimap_container_visible)
             && self.p1_keys.contains("minimapEcho")
         {
             self.set_bool(player, "p1.minimapEcho._visible", minimap_container_visible)?;
             self.last.show_minimap = Some(minimap_container_visible);
         }
-        if minimap_container_visible
-            && self.p1_keys.contains("minimapEcho")
-            && self.last.show_minimap_inner != Some(state.show_minimap)
-        {
-            // Only explicitly toggle `p1.minimapEcho.minimap._visible` when ECHO is active without minimap,
-            // or when restoring `minimap._visible = true` after hiding it.
-            if !state.show_minimap || self.last.show_minimap_inner == Some(false) {
-                self.set_bool(player, "p1.minimapEcho.minimap._visible", state.show_minimap)?;
-                self.last.show_minimap_inner = Some(state.show_minimap);
+        if minimap_container_visible && self.p1_keys.contains("minimapEcho") {
+            if health_bootup_starting {
+                if self.last.show_minimap_inner != Some(false) {
+                    self.set_bool(player, "p1.minimapEcho.minimap._visible", false)?;
+                    self.last.show_minimap_inner = Some(false);
+                }
+            } else if !health_bootup_in_flight
+                && self.last.show_minimap_inner != Some(state.show_minimap)
+            {
+                // Only explicitly toggle `p1.minimapEcho.minimap._visible` when ECHO is active without minimap,
+                // or when restoring `minimap._visible = true` after hiding it.
+                if !state.show_minimap || self.last.show_minimap_inner == Some(false) {
+                    self.set_bool(player, "p1.minimapEcho.minimap._visible", state.show_minimap)?;
+                    self.last.show_minimap_inner = Some(state.show_minimap);
+                }
             }
         }
 
@@ -4323,14 +4398,22 @@ impl Bl2HudDriver {
         self.sync_boss_enemy_bar(player, state.boss_enemy.as_ref())?;
 
         // 17. Native BL2 story HUD clips (Lane STORY-A1; diff-cached for 0 extra AVM1 calls when unchanged).
-        self.sync_world_discovery(player, state.world_discovery.as_ref())?;
+        //     Keep `WorldDiscovery` and `MissionNotifications` cleanly suppressed while `p1.init` `"health"`
+        //     is actively booting so discovery banners never collide on top of `"BOOT SEQUENCE INITIATED"`
+        //     (UNVERIFIED live).
+        let effective_world_discovery = if health_bootup_in_flight {
+            None
+        } else {
+            state.world_discovery.as_ref()
+        };
+        self.sync_world_discovery(player, effective_world_discovery)?;
         self.sync_echo_caller(player, state.echo_caller.as_ref())?;
         self.sync_mission_fanfare(
             player,
             desired_mission_fanfare,
-            state.mission_tracker.as_ref(),
+            desired_mission_tracker.as_ref(),
             mission_tracker_applied,
-            state.hud_booted,
+            state.hud_booted && !health_bootup_in_flight,
         )?;
         self.sync_hud_bootup(player, state)?;
         self.sync_dialog_subtitle(
@@ -4352,8 +4435,13 @@ impl Bl2HudDriver {
         self.sync_reload_prompt(player, state, false)?;
 
         // 20. Native BL2 3D world-space mission waypoint diamond (`_root.WorldSpaceClip.SubPanel.ow_obj0`,
-        //     exported `"objective clip"` Sprite 22; lane L7-4, UNVERIFIED live).
-        self.sync_world_waypoint(player, state.world_waypoint.as_ref(), state.hud_booted)?;
+        //     exported `"objective clip"` Sprite 22; lane L7-4, UNVERIFIED live). Hidden during `p1.init`
+        //     `"health"` bootup so no stray waypoint diamond renders before HUD boot completes.
+        self.sync_world_waypoint(
+            player,
+            state.world_waypoint.as_ref(),
+            state.hud_booted && !health_bootup_in_flight,
+        )?;
 
         Ok(())
     }
@@ -5208,6 +5296,8 @@ impl Bl2HudDriver {
             let prev = self.last.echo_caller.as_ref().and_then(|o| o.as_ref());
             match desired.as_ref() {
                 Some(cur) => {
+                    self.echo_closing = false;
+                    self.echo_closing_remaining_sec = 0.0;
                     let was_active = prev.is_some();
                     let name_changed = prev.is_none_or(|p| p.name_html != cur.name_html);
                     let portrait_changed = prev.is_none_or(|p| p.portrait_url != cur.portrait_url);
@@ -5251,8 +5341,17 @@ impl Bl2HudDriver {
                 }
                 None => {
                     if prev.is_some() {
-                        self.goto_and_play_label(player, Some("p1.minimapEcho.echo"), "out")?;
-                        self.set_bool(player, "p1.minimapEcho.echo._visible", false)?;
+                        if self.last.hud_booted != Some(false) {
+                            // Play `p1.minimapEcho.echo` `"out"` (`F9..F14`, 6 frames @ 24 fps = 0.25 s)
+                            // and defer `echo._visible = false` until the close animation completes.
+                            self.goto_and_play_label(player, Some("p1.minimapEcho.echo"), "out")?;
+                            self.echo_closing = true;
+                            self.echo_closing_remaining_sec = HUD_ECHO_OUT_DURATION_SEC;
+                        } else {
+                            self.set_bool(player, "p1.minimapEcho.echo._visible", false)?;
+                            self.echo_closing = false;
+                            self.echo_closing_remaining_sec = 0.0;
+                        }
                     }
                 }
             }
@@ -5663,23 +5762,34 @@ impl Bl2HudDriver {
         &mut self,
         player: &mut RuffleMoviePlayer,
         hud_booted: bool,
+        health_bootup_starting: bool,
     ) -> Result<(), MovieError> {
         if self.last.hud_booted == Some(hud_booted) {
             return Ok(());
         }
+        // Reset `PlayedInitFrames` whenever `hud_booted` transitions `true -> false` (e.g. a
+        // reused HUD driver starting a New Game) so `"health"` can replay cleanly.
+        if !hud_booted && self.last.hud_booted == Some(true) {
+            self.reset_played_init_frames();
+            self.echo_closing = false;
+            self.echo_closing_remaining_sec = 0.0;
+            if self.p1_keys.contains("minimapEcho") {
+                self.set_bool(player, "p1.minimapEcho.echo._visible", false)?;
+            }
+        }
         // Core HUD chrome clips hidden pre-ECHO (`!hud_booted`) and restored once booted;
         // `character`, `shield`, `bullets`, `grenades`, and `minimapEcho` are gated via their
-        // own per-clip visibility caches in `sync_state`.
-        for clip in [
-            "health",
-            "xpbar",
-            "levelClassMod",
-            "crosshairs",
-            "MissionNotifications",
-        ] {
+        // own per-clip visibility caches in `sync_state`. When `hud_booted` flips `false -> true`
+        // alongside `HudBootupModule::Health`, keep `health`, `xpbar`, `levelClassMod`, and
+        // `crosshairs` hidden so `p1.init` F2 -> F134 -> F229 -> F335 owns their progressive reveal.
+        for clip in ["health", "xpbar", "levelClassMod", "crosshairs"] {
             if self.p1_keys.contains(clip) {
-                self.set_bool(player, &format!("p1.{clip}._visible"), hud_booted)?;
+                let visible = hud_booted && !health_bootup_starting;
+                self.set_bool(player, &format!("p1.{clip}._visible"), visible)?;
             }
+        }
+        if self.p1_keys.contains("MissionNotifications") {
+            self.set_bool(player, "p1.MissionNotifications._visible", hud_booted)?;
         }
         self.last.hud_booted = Some(hud_booted);
         Ok(())
@@ -6373,7 +6483,8 @@ impl Bl2HudDriver {
                         f >= f64::from(start) - 0.5 && f <= f64::from(end) + 0.5
                     })
             });
-            if timed_out || returned_to_none || reached_fly_in {
+            let injured_interrupt = matches!(state.down_phase, DownPhase::Downed | DownPhase::BleedingOut);
+            if timed_out || returned_to_none || reached_fly_in || injured_interrupt {
                 self.goto_and_stop_label(player, Some(clip_path), "none")?;
                 self.set_bool(player, &format!("{clip_path}._visible"), false)?;
                 self.restore_hud_modules_after_bootup(player, state)?;
@@ -6418,8 +6529,23 @@ impl Bl2HudDriver {
                             return Ok(());
                         }
                     }
-                    if prev.active && desired.module != prev.module {
+                    if self
+                        .active_bootup_playing
+                        .is_some_and(|p| p.module != desired.module)
+                        || (prev.active && desired.module != prev.module)
+                    {
                         self.restore_hud_modules_after_bootup(player, state)?;
+                    }
+                    if desired.module == HudBootupModule::Health {
+                        for clip in ["health", "xpbar", "levelClassMod", "crosshairs"] {
+                            if self.p1_keys.contains(clip) {
+                                self.set_bool(player, &format!("p1.{clip}._visible"), false)?;
+                            }
+                        }
+                        if self.p1_keys.contains("minimapEcho") {
+                            self.set_bool(player, "p1.minimapEcho.minimap._visible", false)?;
+                            self.last.show_minimap_inner = Some(false);
+                        }
                     }
                     if clip_path == "p1.init" {
                         self.played_init_frames.insert(play_label.to_ascii_lowercase());
@@ -6436,7 +6562,11 @@ impl Bl2HudDriver {
                         self.suppress_p1_init_bracket_subclips(player);
                     }
                 }
-            } else if prev.active || self.active_bootup_playing.is_some() {
+            } else if !state.hud_booted && (prev.active || self.active_bootup_playing.is_some()) {
+                // Only force-abort an in-progress `p1.init` playback if the HUD itself was reset
+                // (`!state.hud_booted`). While `state.hud_booted` remains `true`, let `p1.init`
+                // finish naturally to F368 `"none"` / `fly_in_dismiss_frame_range` / its 24 fps
+                // `duration_sec()` ceiling instead of cutting it off early when sim timers drift.
                 self.goto_and_stop_label(player, Some(clip_path), "none")?;
                 self.set_bool(player, &format!("{clip_path}._visible"), false)?;
                 self.restore_hud_modules_after_bootup(player, state)?;
@@ -6508,7 +6638,7 @@ impl Bl2HudDriver {
         player: &mut RuffleMoviePlayer,
         state: &Bl2HudState,
     ) -> Result<(), MovieError> {
-        for clip in ["health", "xpbar", "levelClassMod", "triggeredSkills"] {
+        for clip in ["health", "xpbar", "levelClassMod", "triggeredSkills", "crosshairs"] {
             if self.p1_keys.contains(clip) {
                 self.set_bool(player, &format!("p1.{clip}._visible"), state.hud_booted)?;
             }
@@ -10751,7 +10881,9 @@ mod story_a1_hud_tests {
             AsValue::String("static".to_string())
         );
 
-        // Hide (`active: false`): plays `"out"`, hides echo and restores `minimapEcho._visible = false`.
+        // Hide (`active: false`): plays `"out"` while keeping `echo._visible = true` for the
+        // 6-frame `"out"` close animation (`0.25 s` @ 24 fps), then hides `echo._visible = false`
+        // and restores `minimapEcho._visible = false` once `"out"` finishes.
         state.echo_caller = Some(EchoCallerHudState {
             caller_name: "Handsome Jack".to_string(),
             portrait_url: None,
@@ -10765,6 +10897,24 @@ mod story_a1_hud_tests {
                 .unwrap(),
             AsValue::String("out".to_string())
         );
+        assert!(driver.is_echo_closing());
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.minimapEcho.echo._visible")
+                .unwrap(),
+            AsValue::Bool(true),
+            "p1.minimapEcho.echo must stay visible while its 6-frame 'out' animation plays"
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.minimapEcho._visible")
+                .unwrap(),
+            AsValue::Bool(true),
+            "p1.minimapEcho container must stay visible until 'out' completes"
+        );
+        // After 0.25 s (6 frames @ 24 fps), `"out"` completes and hides both echo and container.
+        assert!(driver.sync_after_advance(&mut player, &state, 0.30).unwrap());
+        assert!(!driver.is_echo_closing());
         assert_eq!(
             player
                 .get_variable(handle, "p1.minimapEcho.echo._visible")
@@ -11090,13 +11240,32 @@ mod story_a1_hud_tests {
                 }
             }
 
-            // Deactivate -> stops at `"none"` and hides `_visible = false`, then diff-skips.
+            // Dropping `active: false` while `hud_booted == true` must NOT force-abort an
+            // in-progress bootup animation; it finishes cleanly once its 24 fps ceiling elapses.
             state.hud_bootup = Some(HudBootupHudState {
                 active: false,
                 sequence_id: 1,
                 module: HudBootupModule::Health,
             });
             driver.sync_state(&mut player, &state).unwrap();
+            assert!(
+                driver.is_hud_bootup_playing(),
+                "inactive desired state while hud_booted==true must not abort in-progress bootup"
+            );
+            assert_eq!(
+                player
+                    .get_variable(handle, &format!("p1.{clip_name}._visible"))
+                    .unwrap(),
+                AsValue::Bool(true)
+            );
+            // Advance past the active module's 24 fps ceiling -> stops at `"none"` and hides.
+            let finish_dt = if use_bootup_alias {
+                HudBootupModule::Health.duration_sec() + 0.2
+            } else {
+                HudBootupModule::Objective.duration_sec() + 0.2
+            };
+            assert!(driver.tick(&mut player, &state, finish_dt).unwrap());
+            assert!(!driver.is_hud_bootup_playing());
             assert_eq!(
                 player
                     .get_variable(handle, &format!("p1.{clip_name}._visible"))
@@ -11156,9 +11325,18 @@ mod story_a1_hud_tests {
             player.set_variable(handle, path, AsValue::Bool(false)).unwrap();
         }
 
-        // End bootup -> every active HUD module must be restored cleanly while unarmed/no-shield stay hidden.
+        // Dropping `state.hud_bootup = None` early must NOT abort `Health`; advancing past its 24 fps
+        // `16.0 s` ceiling completes bootup and restores every active HUD module cleanly while
+        // unarmed/no-shield stay hidden.
         state.hud_bootup = None;
         driver.sync_state(&mut player, &state).unwrap();
+        assert!(driver.is_health_bootup_playing());
+        assert!(
+            driver
+                .sync_after_advance(&mut player, &state, HudBootupModule::Health.duration_sec() + 0.2)
+                .unwrap()
+        );
+        assert!(!driver.is_hud_bootup_playing());
 
         assert_eq!(player.get_variable(handle, "p1.init._visible").unwrap(), AsValue::Bool(false));
         assert_eq!(player.get_variable(handle, "p1.health._visible").unwrap(), AsValue::Bool(true));
@@ -11988,7 +12166,7 @@ mod story_a1_hud_tests {
     /// `cooldown.icon.placeholderTexture.loadMovie`, `bullets`, `grenades`, `minimapEcho`,
     /// `MissionNotifications`, `crosshairs`, `tools`), `p1.init`, `p1.ring`, and minimap
     /// `attachMovie` / `toggleFogOfWarBlob` recorders (AGENTS.md rule 9; synthetic fixtures only).
-    fn build_p3_hud_swf() -> Vec<u8> {
+    pub(super) fn build_p3_hud_swf() -> Vec<u8> {
         const OP_END: u8 = 0x00;
         const OP_POP: u8 = 0x17;
         const OP_ADD2: u8 = 0x47;
@@ -12293,7 +12471,10 @@ mod story_a1_hud_tests {
     fn native_boss_intro_card_lifecycle_hides_p1_staggers_flavor_and_restores() {
         let mut player = RuffleMoviePlayer::new_headless();
         let handle = player
-            .load(&MovieDescriptor::new("UI_HUD/HUD.swf", build_p3_hud_swf()))
+            .load(&ow_ui::movie::MovieDescriptor::new(
+                "UI_HUD/HUD.swf",
+                super::build_synthetic_hud_swf_for_bootup_test(),
+            ))
             .unwrap();
         let mut driver = Bl2HudDriver::new(handle);
         driver.set_apply_3d_turn(false);
@@ -12425,7 +12606,10 @@ mod story_a1_hud_tests {
     fn action_skill_icon_is_gated_until_level_5() {
         let mut player = RuffleMoviePlayer::new_headless();
         let handle = player
-            .load(&MovieDescriptor::new("UI_HUD/HUD.swf", build_p3_hud_swf()))
+            .load(&ow_ui::movie::MovieDescriptor::new(
+                "UI_HUD/HUD.swf",
+                super::build_synthetic_hud_swf_for_bootup_test(),
+            ))
             .unwrap();
         let mut driver = Bl2HudDriver::new(handle);
         driver.set_apply_3d_turn(false);
@@ -12492,7 +12676,10 @@ mod story_a1_hud_tests {
     fn pre_echo_hud_booted_false_hides_chrome_and_keeps_subtitles_and_interact_prompt() {
         let mut player = RuffleMoviePlayer::new_headless();
         let handle = player
-            .load(&MovieDescriptor::new("UI_HUD/HUD.swf", build_p3_hud_swf()))
+            .load(&ow_ui::movie::MovieDescriptor::new(
+                "UI_HUD/HUD.swf",
+                super::build_synthetic_hud_swf_for_bootup_test(),
+            ))
             .unwrap();
         let mut driver = Bl2HudDriver::new(handle);
         driver.set_apply_3d_turn(false);
@@ -12563,7 +12750,10 @@ mod story_a1_hud_tests {
     fn minimap_attaches_enemy_ally_turnin_newmission_icons_and_drives_progressive_fog() {
         let mut player = RuffleMoviePlayer::new_headless();
         let handle = player
-            .load(&MovieDescriptor::new("UI_HUD/HUD.swf", build_p3_hud_swf()))
+            .load(&ow_ui::movie::MovieDescriptor::new(
+                "UI_HUD/HUD.swf",
+                super::build_synthetic_hud_swf_for_bootup_test(),
+            ))
             .unwrap();
         let mut driver = Bl2HudDriver::new(handle);
         driver.set_apply_3d_turn(false);
@@ -12705,7 +12895,10 @@ mod story_a1_hud_tests {
     fn hud_bootup_enforces_played_init_frames_dedup_and_auto_dismisses_on_timer() {
         let mut player = RuffleMoviePlayer::new_headless();
         let handle = player
-            .load(&MovieDescriptor::new("UI_HUD/HUD.swf", build_p3_hud_swf()))
+            .load(&ow_ui::movie::MovieDescriptor::new(
+                "UI_HUD/HUD.swf",
+                super::build_synthetic_hud_swf_for_bootup_test(),
+            ))
             .unwrap();
         let mut driver = Bl2HudDriver::new(handle);
         driver.set_apply_3d_turn(false);
@@ -12713,7 +12906,7 @@ mod story_a1_hud_tests {
         let mut state = Bl2HudState::default();
         assert!(driver.tick(&mut player, &state, 1.0 / 30.0).unwrap());
 
-        // Trigger Weapon bootup (duration 3.8 s).
+        // Trigger Weapon bootup (24 fps ceiling 4.8 s).
         state.hud_bootup = Some(HudBootupHudState::for_module(HudBootupModule::Weapon, 1));
         assert!(driver.tick(&mut player, &state, 0.1).unwrap());
         assert_eq!(
@@ -12725,9 +12918,18 @@ mod story_a1_hud_tests {
             AsValue::String("weapon".to_string())
         );
 
-        // Advance past `Weapon.duration_sec()` (3.8 s) even while caller leaves `hud_bootup` active:
-        // `p1.init` must auto-dismiss (`stopFrame == "none"`, `_visible == false`).
+        // At 4.0 s (< 4.8 s 24 fps ceiling), Weapon bootup must STILL be playing (not aborted early).
         assert!(driver.tick(&mut player, &state, 4.0).unwrap());
+        assert!(driver.is_hud_bootup_playing());
+        assert_eq!(
+            player.get_variable(handle, "p1.init._visible").unwrap(),
+            AsValue::Bool(true)
+        );
+
+        // Advance past `Weapon.duration_sec()` (4.8 s) even while caller leaves `hud_bootup` active:
+        // `p1.init` must auto-dismiss (`stopFrame == "none"`, `_visible == false`).
+        assert!(driver.tick(&mut player, &state, 1.0).unwrap());
+        assert!(!driver.is_hud_bootup_playing());
         assert_eq!(
             player.get_variable(handle, "p1.init._visible").unwrap(),
             AsValue::Bool(false)
@@ -12754,7 +12956,10 @@ mod story_a1_hud_tests {
     fn target_ring_supports_badass_champion_icon_and_smooth_go_fade_transitions() {
         let mut player = RuffleMoviePlayer::new_headless();
         let handle = player
-            .load(&MovieDescriptor::new("UI_HUD/HUD.swf", build_p3_hud_swf()))
+            .load(&ow_ui::movie::MovieDescriptor::new(
+                "UI_HUD/HUD.swf",
+                super::build_synthetic_hud_swf_for_bootup_test(),
+            ))
             .unwrap();
         let mut driver = Bl2HudDriver::new(handle);
         driver.set_apply_3d_turn(false);
@@ -12812,7 +13017,10 @@ mod story_a1_hud_tests {
     fn boot_hides_radial_wheel_and_p1_init_suppresses_unnamed_bracket_subclips() {
         let mut player = RuffleMoviePlayer::new_headless();
         let handle = player
-            .load(&MovieDescriptor::new("UI_HUD/HUD.swf", build_p3_hud_swf()))
+            .load(&ow_ui::movie::MovieDescriptor::new(
+                "UI_HUD/HUD.swf",
+                super::build_synthetic_hud_swf_for_bootup_test(),
+            ))
             .unwrap();
         let mut driver = Bl2HudDriver::new(handle);
         driver.set_apply_3d_turn(false);
@@ -12904,7 +13112,10 @@ mod story_a1_hud_tests {
     fn subtitle_single_line_65_char_fits_center_band_and_clears_p1_init_warp_and_xp() {
         let mut player = RuffleMoviePlayer::new_headless();
         let handle = player
-            .load(&MovieDescriptor::new("UI_HUD/HUD.swf", build_p3_hud_swf()))
+            .load(&ow_ui::movie::MovieDescriptor::new(
+                "UI_HUD/HUD.swf",
+                super::build_synthetic_hud_swf_for_bootup_test(),
+            ))
             .unwrap();
         let mut driver = Bl2HudDriver::new(handle);
         driver.set_apply_3d_turn(false);
@@ -13049,7 +13260,10 @@ mod story_a1_hud_tests {
         // End-to-end Ruffle driver test: advances across pages over time and displays 100% of words.
         let mut player = RuffleMoviePlayer::new_headless();
         let handle = player
-            .load(&MovieDescriptor::new("UI_HUD/HUD.swf", build_p3_hud_swf()))
+            .load(&ow_ui::movie::MovieDescriptor::new(
+                "UI_HUD/HUD.swf",
+                super::build_synthetic_hud_swf_for_bootup_test(),
+            ))
             .unwrap();
         let mut driver = Bl2HudDriver::new(handle);
         driver.set_apply_3d_turn(false);
@@ -14953,6 +15167,11 @@ mod l7_4_waypoint_and_reload_tests {
 }
 
 #[cfg(test)]
+pub(crate) fn build_synthetic_hud_swf_for_bootup_test() -> Vec<u8> {
+    story_a1_hud_tests::build_p3_hud_swf()
+}
+
+#[cfg(test)]
 mod w2_killskill_badges_toasts_tests {
     use super::*;
 
@@ -15070,5 +15289,114 @@ mod w2_killskill_badges_toasts_tests {
         let disc = queue.active().expect("area discovery promoted ahead of challenge");
         assert_eq!(disc.kind, HudToastKind::AreaDiscovery);
         assert!(disc.format_html().contains("Synthetic &lt;Outpost&gt;"));
+    }
+
+    #[test]
+    fn health_bootup_24fps_survives_early_inactive_no_frame0_flash_and_resets_on_unboot() {
+        assert_eq!(HudBootupModule::Health.duration_sec(), 16.0);
+        assert_eq!(HudBootupModule::Weapon.duration_sec(), 4.8);
+        assert_eq!(HudBootupModule::Grenade.duration_sec(), 5.3);
+        assert_eq!(HudBootupModule::Skills.duration_sec(), 4.7);
+        assert_eq!(HudBootupModule::Shield.duration_sec(), 4.6);
+        assert_eq!(HudBootupModule::Objective.duration_sec(), 5.1);
+
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&ow_ui::movie::MovieDescriptor::new(
+                "UI_HUD/HUD.swf",
+                super::build_synthetic_hud_swf_for_bootup_test(),
+            ))
+            .unwrap();
+        let mut driver = Bl2HudDriver::new(handle);
+        driver.set_apply_3d_turn(false);
+
+        // Start pre-ECHO (`hud_booted == false`).
+        let mut state = Bl2HudState::default().with_hud_booted(false);
+        state.show_minimap = true;
+        assert!(driver.tick(&mut player, &state, 1.0 / 24.0).unwrap());
+        assert!(!driver.is_hud_bootup_playing());
+        assert!(!driver.is_health_bootup_playing());
+
+        // Handover tick: `hud_booted` flips `false -> true` simultaneously with `HudBootupModule::Health`.
+        // Frame 0 MUST NOT flash `health`, `xpbar`, `levelClassMod`, `crosshairs`, or `minimapEcho.minimap`!
+        state.hud_booted = true;
+        state.hud_bootup = Some(HudBootupHudState::for_module(HudBootupModule::Health, 1));
+        assert!(driver.sync_after_advance(&mut player, &state, 1.0 / 24.0).unwrap());
+        assert!(driver.is_hud_bootup_playing());
+        assert!(driver.is_health_bootup_playing());
+        assert_eq!(
+            player.get_variable(handle, "p1.init._visible").unwrap(),
+            AsValue::Bool(true)
+        );
+        for clip in [
+            "p1.health._visible",
+            "p1.xpbar._visible",
+            "p1.levelClassMod._visible",
+            "p1.crosshairs._visible",
+            "p1.minimapEcho.minimap._visible",
+        ] {
+            assert_eq!(
+                player.get_variable(handle, clip).unwrap(),
+                AsValue::Bool(false),
+                "{clip} must stay hidden on Frame 0 of Health bootup (no 1-frame chrome pop)"
+            );
+        }
+
+        // Mid-bootup: caller drops `hud_bootup` early (sim/UI timer drift) AND toggles `show_minimap`
+        // while `hud_booted` stays `true`. `p1.init` MUST stay playing and MUST NOT force minimap visible!
+        state.hud_bootup = None;
+        state.show_minimap = false;
+        assert!(driver.sync_after_advance(&mut player, &state, 12.5).unwrap());
+        state.show_minimap = true;
+        assert!(driver.sync_after_advance(&mut player, &state, 2.5).unwrap());
+        assert!(
+            driver.is_health_bootup_playing(),
+            "Health bootup must survive past old 12.5 s 30 fps cutoff to full 16.0 s 24 fps ceiling"
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.init._visible").unwrap(),
+            AsValue::Bool(true)
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.minimapEcho.minimap._visible")
+                .unwrap(),
+            AsValue::Bool(false),
+            "sync_state must not force minimap._visible = true while Health bootup is playing"
+        );
+
+        // Crossing 16.0 s (+1.2 s -> 16.2 s): `p1.init` completes and restores all HUD modules cleanly.
+        assert!(driver.sync_after_advance(&mut player, &state, 1.2).unwrap());
+        assert!(!driver.is_hud_bootup_playing());
+        assert!(!driver.is_health_bootup_playing());
+        assert_eq!(
+            player.get_variable(handle, "p1.init._visible").unwrap(),
+            AsValue::Bool(false)
+        );
+        for clip in [
+            "p1.health._visible",
+            "p1.xpbar._visible",
+            "p1.levelClassMod._visible",
+            "p1.crosshairs._visible",
+            "p1.minimapEcho.minimap._visible",
+        ] {
+            assert_eq!(
+                player.get_variable(handle, clip).unwrap(),
+                AsValue::Bool(true),
+                "{clip} must restore cleanly once Health bootup finishes"
+            );
+        }
+
+        // Lifecycle hygiene: `hud_booted` turning `true -> false` resets `played_init_frames`
+        // so a reused driver on New Game can replay `HudBootupModule::Health` cleanly!
+        state.hud_booted = false;
+        assert!(driver.sync_after_advance(&mut player, &state, 0.1).unwrap());
+        state.hud_booted = true;
+        state.hud_bootup = Some(HudBootupHudState::for_module(HudBootupModule::Health, 2));
+        assert!(driver.sync_after_advance(&mut player, &state, 0.3).unwrap());
+        assert!(
+            driver.is_health_bootup_playing(),
+            "reset_played_init_frames on hud_booted true->false must allow Health bootup replay"
+        );
     }
 }

@@ -101,6 +101,12 @@ pub(super) const BOSS_ENEMY_DAMAGE_LINGER_SEC: f32 = 6.0;
 /// Target-name prefix identifying live [`crate::ai::WorldEncounterDirector`] enemies inside [`HostTargetRegistry`]
 /// (lane PHASE-BC-LIVE-WIRE, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
 pub(super) const WORLD_ENEMY_TARGET_PREFIX: &str = "world_enemy:";
+/// Target-name prefix identifying live [`crate::early_campaign::EarlyCampaignController`] hostile story actors
+/// inside [`HostTargetRegistry`] (lane W6-4, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+pub(super) const EARLY_CAMPAIGN_ACTOR_TARGET_PREFIX: &str = "early_campaign_actor:";
+/// Target-name prefix identifying intact destructible [`crate::early_campaign::EarlyCampaignController`] story
+/// interactables (e.g. `MO_Ep2_FuseBox`, cannon turrets) inside [`HostTargetRegistry`] (lane W6-4; **UNVERIFIED**).
+pub(super) const EARLY_CAMPAIGN_PROP_TARGET_PREFIX: &str = "early_campaign_prop:";
 
 /// Maximum simultaneous in-flight enemy projectiles simulated by `PlayWorld` (`UNVERIFIED` guardrail).
 const MAX_ACTIVE_ENEMY_PROJECTILES: usize = 64;
@@ -129,6 +135,26 @@ pub(super) fn parse_world_enemy_target_id(name: &str) -> Option<u64> {
 /// Formats a [`crate::ai::WorldEncounterDirector`] entity ID into its deterministic `HostTargetRegistry` name.
 pub(super) fn world_enemy_target_name(entity_id: u64) -> String {
     format!("{WORLD_ENEMY_TARGET_PREFIX}{entity_id}")
+}
+
+/// Formats an [`crate::early_campaign::EarlyCampaignController`] hostile actor ID into its `HostTargetRegistry` name.
+pub(super) fn early_campaign_actor_target_name(actor_id: &str) -> String {
+    format!("{EARLY_CAMPAIGN_ACTOR_TARGET_PREFIX}{actor_id}")
+}
+
+/// Parses an `early_campaign_actor:<id>` target key back into its story actor ID.
+pub(super) fn parse_early_campaign_actor_target_id(name: &str) -> Option<&str> {
+    name.strip_prefix(EARLY_CAMPAIGN_ACTOR_TARGET_PREFIX)
+}
+
+/// Formats a destructible [`crate::early_campaign::EarlyCampaignController`] prop ID into its `HostTargetRegistry` name.
+pub(super) fn early_campaign_prop_target_name(prop_id: &str) -> String {
+    format!("{EARLY_CAMPAIGN_PROP_TARGET_PREFIX}{prop_id}")
+}
+
+/// Parses an `early_campaign_prop:<id>` target key back into its story interactable ID.
+pub(super) fn parse_early_campaign_prop_target_id(name: &str) -> Option<&str> {
+    name.strip_prefix(EARLY_CAMPAIGN_PROP_TARGET_PREFIX)
 }
 
 /// Maps a weapon [`DamageElement`] into [`crate::ai::ElementalDotKind`] (`None` for Kinetic/Explosive).
@@ -632,6 +658,34 @@ impl PlayWorld {
             }
             return;
         }
+        if let Some((name, _, _)) = target_info.as_ref()
+            && self.early_campaign.is_some()
+            && (parse_early_campaign_actor_target_id(name).is_some()
+                || parse_early_campaign_prop_target_id(name).is_some())
+        {
+            let name = name.clone();
+            let base_dmg = hit.damage
+                * slag_mult
+                * surf_mult
+                * if hit.is_crit && crit_skill_mult.is_finite() && crit_skill_mult > 0.0 {
+                    crit_skill_mult
+                } else {
+                    1.0
+                };
+            self.damage_early_campaign_target(
+                step,
+                target,
+                &name,
+                ProjectileDamageKind::Direct,
+                hit.element,
+                base_dmg,
+                Some(hit.point),
+                scaled_status,
+                1.0,
+                source_weapon_id,
+            );
+            return;
+        }
         let is_range_target = target_info
             .as_ref()
             .is_some_and(|(name, _, _)| self.is_sanctuary_range_target(name));
@@ -862,6 +916,26 @@ impl PlayWorld {
             }
             return;
         }
+        if let Some((name, _, _)) = splash_target_info.as_ref()
+            && self.early_campaign.is_some()
+            && (parse_early_campaign_actor_target_id(name).is_some()
+                || parse_early_campaign_prop_target_id(name).is_some())
+        {
+            let name = name.clone();
+            self.damage_early_campaign_target(
+                step,
+                hit.target,
+                &name,
+                ProjectileDamageKind::Splash,
+                hit.element,
+                final_dmg,
+                None,
+                scaled_status,
+                hit.status_radius_scale,
+                source_weapon_id,
+            );
+            return;
+        }
         let is_range_target = splash_target_info
             .as_ref()
             .is_some_and(|(name, _, _)| self.is_sanctuary_range_target(name));
@@ -1048,6 +1122,25 @@ impl PlayWorld {
                     killed: outcome.killed,
                 });
             }
+            return;
+        }
+        if let Some((name, _, _)) = tick_target_info.as_ref()
+            && self.early_campaign.is_some()
+            && parse_early_campaign_actor_target_id(name).is_some()
+        {
+            let name = name.clone();
+            self.damage_early_campaign_target(
+                step,
+                tick.target,
+                &name,
+                ProjectileDamageKind::StatusDot,
+                tick.element,
+                final_dmg,
+                None,
+                None,
+                1.0,
+                None,
+            );
             return;
         }
         let is_range_target = tick_target_info
@@ -1402,14 +1495,11 @@ impl PlayWorld {
                 };
                 self.record_shot(shot, primary_label);
             } else {
-                // LightBullet / RocketProjectile launched into ProjectileWorld: emit muzzle-exit flash VFX & log shot.
-                let muzzle_end = add_v(eye, combat_shot.aim_direction, 75.0);
-                frame_shot_vfx.push(ShotVfxEvent {
-                    end_point: [muzzle_end[0] as f32, muzzle_end[1] as f32, muzzle_end[2] as f32],
-                    hit_normal: None,
-                    weapon_family: family,
-                    primary_pellet: true,
-                });
+                // LightBullet / RocketProjectile launched into ProjectileWorld: live flying tracer
+                // streaks render via `ProjectileVisualFrame::samples` and real impact bursts via
+                // `ProjectileVisualFrame::impacts` (no fake `75 uu` stub `ShotVfxEvent` beam/sparks
+                // in front of the player's face; lane W6-4). `record_shot` drives gunshot audio and
+                // transient muzzle light flash cleanly.
                 let shot = Shot {
                     step: combat_shot.step,
                     origin: combat_shot.origin,
@@ -1994,6 +2084,372 @@ impl PlayWorld {
         let snaps = self.last_pawn_snapshots.get_or_insert_with(Vec::new);
         snaps.retain(|existing| !existing.actor.path.starts_with(WORLD_ENEMY_TARGET_PREFIX));
         snaps.extend(world_snaps);
+    }
+
+    /// Synchronizes alive, visible, hostile [`crate::early_campaign::EarlyCampaignController`] story
+    /// actors and intact destructible story props (`DestructibleFuseBox`, `CannonTurret`) into
+    /// `self.target_registry` (`from_snapshot = false`) using ground-snapped `feet_pos_uu`,
+    /// `actor_cylinder_radius_uu`, and `capsule_height_uu`, so `LightBullet`, `RocketProjectile`,
+    /// `InstantHit`, `Beam`, and splash/DoT weapons hit story enemies directly (lane W6-4,
+    /// AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+    ///
+    /// Non-combat cutscene actors (e.g. Knuckle Dragger during shelter `EyeRipAmbush` while
+    /// `active_eye_rip_cutscene().is_some()`) are strictly excluded.
+    pub(super) fn sync_early_campaign_targets_into_registry(&mut self) {
+        let Some(ec) = self.early_campaign.as_ref() else {
+            for target in &mut self.target_registry.targets {
+                if target.name.starts_with(EARLY_CAMPAIGN_ACTOR_TARGET_PREFIX)
+                    || target.name.starts_with(EARLY_CAMPAIGN_PROP_TARGET_PREFIX)
+                {
+                    target.present = false;
+                    target.alive = false;
+                    self.status_tracker.clear_target(target.obj);
+                }
+            }
+            return;
+        };
+        let eye_rip_active = ec.active_eye_rip_cutscene().is_some();
+
+        // Snapshot live actor hitboxes & destructible props before mutating `self.target_registry`.
+        let mut actor_entries: Vec<(String, V3, Shape, f64, f64)> = Vec::new();
+        for actor in &self.last_early_campaign_actors {
+            if !actor.hostile
+                || !actor.alive
+                || !actor.feet_pos_uu.iter().all(|c| c.is_finite())
+            {
+                continue;
+            }
+            if actor.anim_role == ow_assets::story_cast::StoryAnimRole::EyeRip
+                || (eye_rip_active && actor.id == "knuckle_dragger")
+            {
+                continue;
+            }
+            let snapped_z = self.snap_story_actor_feet_z(actor.feet_pos_uu);
+            if !snapped_z.is_finite() {
+                continue;
+            }
+            let radius =
+                f64::from(crate::early_campaign::actor_cylinder_radius_uu(actor.archetype))
+                    .max(24.0);
+            let half_height = (0.5 * f64::from(actor.archetype.capsule_height_uu())).max(32.0);
+            let center = [
+                f64::from(actor.feet_pos_uu[0]),
+                f64::from(actor.feet_pos_uu[1]),
+                f64::from(snapped_z) + half_height,
+            ];
+            let max_hp = f64::from(actor.max_health.max(1.0));
+            let hp = f64::from(actor.health.max(0.0)).min(max_hp);
+            actor_entries.push((
+                early_campaign_actor_target_name(&actor.id),
+                center,
+                Shape::Cylinder { radius, half_height },
+                hp,
+                max_hp,
+            ));
+        }
+
+        let mut prop_entries: Vec<(String, V3, Shape)> = Vec::new();
+        if let Some(ec) = self.early_campaign.as_ref() {
+            for item in ec.interactables().items() {
+                if !matches!(
+                    item.kind,
+                    crate::doors::StoryInteractableKind::DestructibleFuseBox
+                        | crate::doors::StoryInteractableKind::CannonTurret
+                ) || item.state == crate::doors::StoryInteractableState::Destroyed
+                    || !item.position_uu.iter().all(|c| c.is_finite())
+                {
+                    continue;
+                }
+                let r = f64::from(item.hit_radius_uu.clamp(48.0, 120.0));
+                let center = [
+                    f64::from(item.position_uu[0]),
+                    f64::from(item.position_uu[1]),
+                    f64::from(item.position_uu[2]),
+                ];
+                prop_entries.push((
+                    early_campaign_prop_target_name(&item.id),
+                    center,
+                    Shape::Cylinder {
+                        radius: r,
+                        half_height: r,
+                    },
+                ));
+            }
+        }
+
+        let mut seen_names: Vec<String> =
+            Vec::with_capacity(actor_entries.len() + prop_entries.len());
+        for (name, center, shape, hp, max_hp) in actor_entries {
+            seen_names.push(name.clone());
+            if let Some(existing) = self
+                .target_registry
+                .targets
+                .iter_mut()
+                .find(|t| !t.from_snapshot && t.name == name)
+            {
+                existing.location = center;
+                existing.shape = shape;
+                existing.hp = hp;
+                existing.max_hp = max_hp;
+                existing.alive = true;
+                existing.present = true;
+                existing.surface = TargetSurface::Flesh;
+            } else {
+                let obj = self.target_registry.register(
+                    name,
+                    center,
+                    shape,
+                    max_hp,
+                    TargetSurface::Flesh,
+                    false,
+                );
+                if let Some(added) = self
+                    .target_registry
+                    .targets
+                    .iter_mut()
+                    .find(|t| t.obj == obj)
+                {
+                    added.hp = hp;
+                }
+            }
+        }
+        for (name, center, shape) in prop_entries {
+            seen_names.push(name.clone());
+            if let Some(existing) = self
+                .target_registry
+                .targets
+                .iter_mut()
+                .find(|t| !t.from_snapshot && t.name == name)
+            {
+                existing.location = center;
+                existing.shape = shape;
+                existing.alive = true;
+                existing.present = true;
+                existing.surface = TargetSurface::Armor;
+            } else {
+                let _ = self.target_registry.register(
+                    name,
+                    center,
+                    shape,
+                    100.0,
+                    TargetSurface::Armor,
+                    false,
+                );
+            }
+        }
+        for target in &mut self.target_registry.targets {
+            if (target.name.starts_with(EARLY_CAMPAIGN_ACTOR_TARGET_PREFIX)
+                || target.name.starts_with(EARLY_CAMPAIGN_PROP_TARGET_PREFIX))
+                && !seen_names.iter().any(|n| n == &target.name)
+            {
+                target.present = false;
+                target.alive = false;
+                self.status_tracker.clear_target(target.obj);
+            }
+        }
+    }
+
+    /// Routes direct, splash, or elemental status-DoT projectile damage against an
+    /// `early_campaign_actor:<id>` or `early_campaign_prop:<id>` registry target into
+    /// [`crate::early_campaign::EarlyCampaignController::apply_weapon_damage_at`] and
+    /// [`Self::apply_early_campaign_damage_outcome`] (lane W6-4, AI-assisted (Antigravity / Gemini
+    /// 4 Neon); **UNVERIFIED** host stand-in).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn damage_early_campaign_target(
+        &mut self,
+        step: u64,
+        target: ObjRef,
+        target_name: &str,
+        kind: ProjectileDamageKind,
+        element: DamageElement,
+        damage: f64,
+        direct_hit_point: Option<V3>,
+        scaled_status: Option<StatusEffectSpec>,
+        status_radius_scale: f64,
+        source_weapon_id: Option<u32>,
+    ) {
+        if !(damage.is_finite() && damage > 0.0) {
+            return;
+        }
+        let eye_rip_active = self
+            .early_campaign
+            .as_ref()
+            .is_some_and(|ec| ec.active_eye_rip_cutscene().is_some());
+
+        if let Some(actor_id) = parse_early_campaign_actor_target_id(target_name) {
+            if eye_rip_active && actor_id == "knuckle_dragger" {
+                return;
+            }
+            let actor_snapshot = self
+                .last_early_campaign_actors
+                .iter()
+                .find(|a| a.id == actor_id && a.hostile && a.alive)
+                .map(|a| (a.feet_pos_uu, a.archetype));
+            let Some((feet_pos, archetype)) = actor_snapshot else {
+                return;
+            };
+            let snapped_z_raw = self.snap_story_actor_feet_z(feet_pos);
+            let snapped_z = if snapped_z_raw.is_finite() {
+                snapped_z_raw
+            } else {
+                feet_pos[2]
+            };
+            let half_h = 0.5 * archetype.capsule_height_uu();
+            let logical_center = [feet_pos[0], feet_pos[1], feet_pos[2] + half_h];
+            let visual_center = [feet_pos[0], feet_pos[1], snapped_z + half_h];
+
+            let (query_pos, query_radius, visual_pos) = match direct_hit_point {
+                Some(pt) if pt.iter().all(|c| c.is_finite()) => {
+                    let vis = [pt[0] as f32, pt[1] as f32, pt[2] as f32];
+                    let logical = [vis[0], vis[1], vis[2] - snapped_z + feet_pos[2]];
+                    (logical, 56.0_f32, vis)
+                }
+                _ => (logical_center, 4.0_f32, visual_center),
+            };
+            let dmg_f32 = damage as f32;
+            let mut outcome = if let Some(ec) = self.early_campaign.as_mut() {
+                ec.apply_weapon_damage_to_actor(
+                    actor_id,
+                    query_pos,
+                    query_radius,
+                    dmg_f32,
+                    &mut self.doors,
+                )
+            } else {
+                return;
+            };
+            // Guarantee cylinder-rim grazes on tall/narrow enemies still register on the struck actor.
+            if outcome.hit_actor_ids.is_empty()
+                && direct_hit_point.is_some()
+                && let Some(ec) = self.early_campaign.as_mut()
+            {
+                outcome = ec.apply_weapon_damage_to_actor(
+                    actor_id,
+                    logical_center,
+                    24.0,
+                    dmg_f32,
+                    &mut self.doors,
+                );
+            }
+            if outcome.hit_actor_ids.is_empty() {
+                return;
+            }
+            if let Some(hp_pos) = direct_hit_point {
+                self.maybe_trigger_maya_cloud_kill(hp_pos);
+            }
+            self.apply_early_campaign_damage_outcome(&outcome, visual_pos);
+
+            let killed = outcome.defeated_actor_ids.iter().any(|id| id == actor_id);
+            let dealt = outcome.total_damage_dealt;
+            if let Some(pose) = self
+                .last_early_campaign_actors
+                .iter_mut()
+                .find(|a| a.id == actor_id)
+            {
+                let mut rem = dealt.max(0.0);
+                if pose.shield > 0.0 {
+                    let abs = pose.shield.min(rem);
+                    pose.shield = (pose.shield - abs).max(0.0);
+                    rem -= abs;
+                }
+                if rem > 0.0 {
+                    pose.health = (pose.health - rem).max(0.0);
+                }
+                if killed || pose.health <= 0.0 {
+                    pose.health = 0.0;
+                    pose.alive = false;
+                }
+            }
+            if let Some(entry) = self
+                .target_registry
+                .targets
+                .iter_mut()
+                .find(|t| t.obj == target)
+            {
+                if killed {
+                    entry.hp = 0.0;
+                    entry.alive = false;
+                    entry.present = false;
+                } else {
+                    entry.hp = (entry.hp - f64::from(dealt.max(0.0))).max(0.0);
+                }
+            }
+            if killed {
+                self.status_tracker.clear_target(target);
+            } else if let Some(spec) = scaled_status {
+                self.status_tracker.roll_and_apply(
+                    target,
+                    spec,
+                    1.0,
+                    status_radius_scale,
+                    source_weapon_id,
+                    &mut self.loadout_rng,
+                );
+            }
+            self.push_damage_event(ProjectileDamageEvent {
+                step,
+                target,
+                target_name: target_name.to_string(),
+                kind,
+                element,
+                damage: f64::from(dealt),
+                is_crit: outcome.is_critical,
+                killed,
+            });
+            return;
+        }
+
+        if let Some(prop_id) = parse_early_campaign_prop_target_id(target_name) {
+            let prop_pos = self
+                .early_campaign
+                .as_ref()
+                .and_then(|ec| ec.interactables().get_by_id(prop_id))
+                .map(|it| it.position_uu)
+                .or_else(|| {
+                    direct_hit_point.map(|p| [p[0] as f32, p[1] as f32, p[2] as f32])
+                });
+            let Some(pos) = prop_pos else {
+                return;
+            };
+            let outcome = if let Some(ec) = self.early_campaign.as_mut() {
+                ec.apply_weapon_damage_at(pos, 48.0, damage as f32, &mut self.doors)
+            } else {
+                return;
+            };
+            if outcome.destroyed_interactable_ids.is_empty() && outcome.hit_actor_ids.is_empty() {
+                return;
+            }
+            let visual_pos = direct_hit_point
+                .filter(|p| p.iter().all(|c| c.is_finite()))
+                .map(|p| [p[0] as f32, p[1] as f32, p[2] as f32])
+                .unwrap_or(pos);
+            self.apply_early_campaign_damage_outcome(&outcome, visual_pos);
+            let destroyed = outcome
+                .destroyed_interactable_ids
+                .iter()
+                .any(|id| id == prop_id);
+            if destroyed
+                && let Some(entry) = self
+                    .target_registry
+                    .targets
+                    .iter_mut()
+                    .find(|t| t.obj == target)
+            {
+                entry.hp = 0.0;
+                entry.alive = false;
+                entry.present = false;
+            }
+            self.push_damage_event(ProjectileDamageEvent {
+                step,
+                target,
+                target_name: target_name.to_string(),
+                kind,
+                element,
+                damage,
+                is_crit: false,
+                killed: destroyed,
+            });
+        }
     }
 
     /// Builds the combined `(id, pos, alive)` enemy list consumed by [`crate::skill_effects::ActionSkillRuntime`]

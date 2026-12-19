@@ -405,6 +405,11 @@ impl DoorsState {
         let mut best_cone: Option<(f64, usize)> = None;
 
         for (idx, door) in self.doors.iter().enumerate() {
+            // Story-only scripted world obstacles (e.g. Frostbite Crevasse canyon `SlateBoulder`)
+            // are moved and cleared solely by story triggers, never via `[E]` player prompts (`UNVERIFIED`).
+            if door.display_name == "Boulder" {
+                continue;
+            }
             if !door.world_min.iter().all(|c| c.is_finite())
                 || !door.world_max.iter().all(|c| c.is_finite())
             {
@@ -857,6 +862,7 @@ pub fn is_door_candidate(placement: &Placement) -> bool {
         "rollup",
         "cellbars",
         "cell_bars",
+        "slateboulder",
     ];
     INCLUDE
         .iter()
@@ -880,7 +886,12 @@ fn build_door(
     let ext_y = f64::from(rest_world_max[1] - rest_world_min[1]);
     let ext_z = f64::from(rest_world_max[2] - rest_world_min[2]);
     let max_ext = ext_x.max(ext_y).max(ext_z);
-    if !max_ext.is_finite() || !(MIN_DOOR_WORLD_EXTENT..=MAX_DOOR_WORLD_EXTENT).contains(&max_ext) {
+    let max_allowed_ext = if placement.mesh.to_ascii_lowercase().contains("slateboulder") {
+        3_000.0
+    } else {
+        MAX_DOOR_WORLD_EXTENT
+    };
+    if !max_ext.is_finite() || !(MIN_DOOR_WORLD_EXTENT..=max_allowed_ext).contains(&max_ext) {
         return None;
     }
 
@@ -1237,7 +1248,9 @@ fn attach_door_insets(scene: &Scene, collision: Option<&LevelCollision>, doors: 
 /// Derives a clean player-facing name from a door mesh path (e.g. `"Garage Door"`, `"Gate"`, `"Door"`).
 pub fn derive_door_display_name(mesh: &str) -> String {
     let lower = mesh.to_ascii_lowercase();
-    if lower.contains("garage") || lower.contains("rollup") {
+    if lower.contains("slateboulder") {
+        "Boulder".to_string()
+    } else if lower.contains("garage") || lower.contains("rollup") {
         "Garage Door".to_string()
     } else if lower.contains("cellbars") || lower.contains("cell_bars") {
         "Cell Gate".to_string()
@@ -1267,12 +1280,16 @@ pub fn infer_door_motion(
     let dy = (local_max[1] - local_min[1]).abs();
     let dz = (local_max[2] - local_min[2]).abs();
 
-    // Downward-retracting doors (e.g., `BugBuildingsDoor` and `BugBuildingsLongDoor` sliding down
-    // into the floor; UNVERIFIED calibration).
-    if lower.contains("bugbuildingsdoor") || lower.contains("bugbuildingslongdoor") {
+    // Downward-retracting doors & story-cleared canyon boulders (`BugBuildingsDoor`,
+    // `BugBuildingsLongDoor`, and `SlateBoulder` Frostbite Crevasse blockade; UNVERIFIED calibration).
+    if lower.contains("bugbuildingsdoor")
+        || lower.contains("bugbuildingslongdoor")
+        || lower.contains("slateboulder")
+    {
         let (up_axis, sign, span) = local_up_axis(rest_affine, [dx, dy, dz]);
         let mut delta_local = [0.0f32; 3];
-        delta_local[up_axis] = -sign * span * 0.96;
+        let mult = if lower.contains("slateboulder") { 1.15 } else { 0.96 };
+        delta_local[up_axis] = -sign * span * mult;
         return DoorMotion::Slide { delta_local };
     }
 

@@ -591,6 +591,10 @@ pub struct Snapshot {
     /// Grounded horizontal walk speed blend in `0.0..=1.0` driving native `Sight_Idle` -> `Sight_Walk_F`
     /// blending while aiming (lane W5-INT / W5-2; **UNVERIFIED**).
     pub active_walk_blend: f32,
+    /// Active cooked Matinee director camera cut (`CameraActor` pose, `FOVAngle`, `Fade`, and
+    /// `ColorScale`) driving cinematic camera override in [`crate::play::PlayDrawer`]
+    /// (lane W6B-INT-WIRE-ALL; **UNVERIFIED** host handoff).
+    pub matinee_director_camera: Option<crate::world::matinee::DirectorCameraState>,
 }
 
 /// One-shot Maya Siren Phaselock & 3-tree capstone 3D VFX dispatch event forwarded across the
@@ -749,6 +753,7 @@ impl Default for Snapshot {
             active_reload_duration_secs: None,
             active_ads_blend: 0.0,
             active_walk_blend: 0.0,
+            matinee_director_camera: None,
         }
     }
 }
@@ -1024,6 +1029,7 @@ impl Simulation for StubWorld {
             active_reload_duration_secs: None,
             active_ads_blend: 0.0,
             active_walk_blend: 0.0,
+            matinee_director_camera: None,
         })
     }
 }

@@ -8377,6 +8377,41 @@ fn story_c3_glacial_combat_pistol_pickup_boss_hud_and_level_travel_carryover() {
         .clone();
     assert!(boss_before.health_frac > 0.99);
 
+    // Verify live firing is suppressed while the 3-second boss intro title card is active, then
+    // advance past the title card and verify firing damages Knuckle Dragger + activates target HUD.
+    let mut card_fire = PlayInput::default();
+    card_fire.fire = true;
+    let s_during_card = sim.step(&[HostCommand::Play(card_fire)], FRAME_60).unwrap();
+    let boss_during_card = s_during_card
+        .hud
+        .as_ref()
+        .and_then(|h| h.boss_enemy_hud.as_ref())
+        .expect("Knuckle Dragger must remain in HudSnapshot::boss_enemy_hud during intro card");
+    assert!(
+        (boss_during_card.health_frac - boss_before.health_frac).abs() < 1e-4,
+        "live firing must stay gated while BossIntroCardView is active"
+    );
+    let mut card_dismissed = false;
+    for _ in 0..360 {
+        let s_wait = sim.step(&[], FRAME_60).unwrap();
+        if s_wait.boss_intro_card.is_none() {
+            card_dismissed = true;
+            break;
+        }
+    }
+    assert!(card_dismissed, "BossIntroCardView must dismiss within 6 seconds");
+    let kd_after_card = sim
+        .early_campaign()
+        .unwrap()
+        .actor_position("knuckle_dragger")
+        .unwrap_or(kd);
+    sim.mover.location = [
+        f64::from(kd_after_card[0]) - 220.0,
+        f64::from(kd_after_card[1]),
+        f64::from(kd_after_card[2]) + half_h,
+    ];
+    sim.mover.view = Rotator::new(0, 0, 0);
+
     // Fire the newly equipped starter pistol directly at Knuckle Dragger and verify HP drops + target HUD activates.
     let mut fire_in = PlayInput::default();
     fire_in.fire = true;

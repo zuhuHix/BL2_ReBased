@@ -86,6 +86,18 @@ pub struct LoadedLootContainerTemplate {
     pub open_clip: Option<(BoundClip, f32)>,
 }
 
+impl LoadedLootContainerTemplate {
+    /// Exact cooked `Open` `AnimSequence` clip duration in seconds, falling back to
+    /// [`LootContainerMeshHint::open_duration_s`] when no `Open` clip was decoded.
+    pub fn open_duration_secs(&self) -> f32 {
+        self.open_clip
+            .as_ref()
+            .map(|(_, d)| *d)
+            .filter(|d| d.is_finite() && *d > 0.0)
+            .unwrap_or_else(|| self.hint.open_duration_s())
+    }
+}
+
 /// Complete map-scoped table of decoded loot container skeletal templates.
 pub type LoadedLootContainerTemplates = DetMap<LootContainerMeshHint, LoadedLootContainerTemplate>;
 
@@ -344,36 +356,30 @@ fn container_world_affine(pos_uu: [f32; 3], yaw_rad: f32) -> Option<Affine> {
     affine.is_finite().then_some(affine)
 }
 
-fn fallback_shelf_z_for_hint(hint: LootContainerMeshHint) -> f32 {
-    match hint {
-        LootContainerMeshHint::StorageLocker => 56.0,
-        LootContainerMeshHint::HyperionChest | LootContainerMeshHint::TreasureChest => 38.0,
-        LootContainerMeshHint::DahlAmmo | LootContainerMeshHint::HyperionAmmo => 40.0,
-        LootContainerMeshHint::HyperionSmallBox => 42.0,
-        LootContainerMeshHint::HyperionMinibox => 22.0,
-        LootContainerMeshHint::Dumpster => 36.0,
-        LootContainerMeshHint::Mailbox | LootContainerMeshHint::Toilet => 32.0,
-        LootContainerMeshHint::StrongBox | LootContainerMeshHint::CashBox => 18.0,
-        LootContainerMeshHint::CardboardBox => 12.0,
-        LootContainerMeshHint::BullymongPile => 18.0,
-    }
-}
-
 fn fallback_interior_shelf_pose(
     hint: LootContainerMeshHint,
     actor_pos_uu: [f32; 3],
     actor_yaw_rad: f32,
+    socket_name: &str,
 ) -> Option<([f32; 3], f32, f32)> {
     if !actor_pos_uu.iter().all(|c| c.is_finite()) || !actor_yaw_rad.is_finite() {
         return None;
     }
+    let (local_off, local_yaw_deg, local_pitch_deg) =
+        hint.fallback_socket_local_pose(Some(socket_name), 0, 1);
+    let y = f64::from(actor_yaw_rad);
+    let (sy, cy) = (sin_f64(y), cos_f64(y));
+    let lx = f64::from(local_off[0]);
+    let ly = f64::from(local_off[1]);
+    let lz = f64::from(local_off[2]);
     let pos = [
-        actor_pos_uu[0],
-        actor_pos_uu[1],
-        actor_pos_uu[2] + fallback_shelf_z_for_hint(hint),
+        (f64::from(actor_pos_uu[0]) + cy * lx - sy * ly) as f32,
+        (f64::from(actor_pos_uu[1]) + sy * lx + cy * ly) as f32,
+        (f64::from(actor_pos_uu[2]) + lz) as f32,
     ];
-    let yaw_deg = f64::from(actor_yaw_rad).to_degrees().rem_euclid(360.0) as f32;
-    Some((pos, yaw_deg, 0.0))
+    let yaw_deg = (f64::from(actor_yaw_rad).to_degrees() + f64::from(local_yaw_deg))
+        .rem_euclid(360.0) as f32;
+    Some((pos, yaw_deg, local_pitch_deg))
 }
 
 fn affine_to_world_pose_deg(world: &Affine) -> Option<([f32; 3], f32, f32)> {
@@ -419,7 +425,7 @@ fn eval_socket_pose_on_skeleton(
         .find(|s| s.socket_name.eq_ignore_ascii_case(socket_name))
         .or_else(|| sockets.first());
     let Some(sock) = sock else {
-        return fallback_interior_shelf_pose(hint, actor_pos_uu, actor_yaw_rad);
+        return fallback_interior_shelf_pose(hint, actor_pos_uu, actor_yaw_rad, socket_name);
     };
     let pose = if let Some((clip, dur)) = open_clip {
         let frac = if open_fraction.is_finite() {
@@ -445,7 +451,7 @@ fn eval_socket_pose_on_skeleton(
     {
         return Some(out);
     }
-    fallback_interior_shelf_pose(hint, actor_pos_uu, actor_yaw_rad)
+    fallback_interior_shelf_pose(hint, actor_pos_uu, actor_yaw_rad, socket_name)
 }
 
 /// Pure CPU helper evaluating `actor_world * bone_open_pose * socket_local` for a cooked
@@ -461,7 +467,12 @@ pub fn evaluate_template_socket_world_pose(
     open_fraction: f32,
 ) -> Option<([f32; 3], f32, f32)> {
     let Ok(skeleton) = Skeleton::new(&template.mesh) else {
-        return fallback_interior_shelf_pose(template.hint, actor_pos_uu, actor_yaw_rad);
+        return fallback_interior_shelf_pose(
+            template.hint,
+            actor_pos_uu,
+            actor_yaw_rad,
+            socket_name,
+        );
     };
     eval_socket_pose_on_skeleton(
         template.hint,
@@ -473,6 +484,210 @@ pub fn evaluate_template_socket_world_pose(
         socket_name,
         open_fraction,
     )
+}
+
+#[derive(Debug, Clone)]
+struct ContainerSocketEntry {
+    skeleton: Skeleton,
+    sockets: Vec<SkeletalSocket>,
+    open_clip: Option<(BoundClip, f32)>,
+}
+
+/// Lightweight CPU-only cooked `SkeletalMeshSocket` + `Open` `AnimSequence` pose cache for
+/// [`crate::play::PlayWorld`] and headless tests (zero GPU state and zero TFC/texture decoding).
+///
+/// Evaluates the exact bone-transformed world pose `(pos_uu, yaw_deg, pitch_deg)` for every
+/// container socket (`Ammo3/4` on `Trey02`, `Ammo5/6` on `Trey01`, `health1/Health2` on `Trey03`,
+/// `Ammo1/Gun1/Shield/Grenade` on `Skel_StorageLocker`, `Ammo1..6` on `Skel_DahlChest_Ammo`, etc.)
+/// at any live `open_fraction` in `0.0..=1.0`, falling back cleanly to
+/// [`LootContainerMeshHint::fallback_socket_local_pose`] when an archetype is unloaded
+/// (**UNVERIFIED** host socket pose composition).
+#[derive(Debug, Clone, Default)]
+pub struct ContainerSocketPoseTable {
+    entries: DetMap<LootContainerMeshHint, ContainerSocketEntry>,
+}
+
+impl ContainerSocketPoseTable {
+    pub fn new() -> Self {
+        Self {
+            entries: DetMap::new(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn contains_hint(&self, hint: LootContainerMeshHint) -> bool {
+        self.entries.contains_key(&hint)
+    }
+
+    /// Inserts or replaces the skeleton, sockets, and `Open` clip from `template` without cloning
+    /// any texture buffers. Returns `true` if the template's skeleton was valid.
+    pub fn insert_template(&mut self, template: &LoadedLootContainerTemplate) -> bool {
+        let Ok(skeleton) = Skeleton::new(&template.mesh) else {
+            return false;
+        };
+        self.entries.insert(
+            template.hint,
+            ContainerSocketEntry {
+                skeleton,
+                sockets: template.sockets.clone(),
+                open_clip: template.open_clip.clone(),
+            },
+        );
+        true
+    }
+
+    /// Builds a lightweight CPU pose table from already-decoded [`LoadedLootContainerTemplates`].
+    pub fn from_templates(templates: &LoadedLootContainerTemplates) -> Self {
+        let mut table = Self::new();
+        for tmpl in templates.values() {
+            let _ = table.insert_template(tmpl);
+        }
+        table
+    }
+
+    /// Returns the exact cooked `Open` animation duration in seconds for `hint`, falling back to
+    /// [`LootContainerMeshHint::open_duration_s`] when unloaded or clip-less.
+    pub fn open_duration_secs(&self, hint: LootContainerMeshHint) -> f32 {
+        self.entries
+            .get(&hint)
+            .and_then(|e| e.open_clip.as_ref().map(|(_, d)| *d))
+            .filter(|d| d.is_finite() && *d > 0.0)
+            .unwrap_or_else(|| hint.open_duration_s())
+    }
+
+    /// Returns the decoded `SkeletalSocket` slice for `hint`, if loaded.
+    pub fn sockets(&self, hint: LootContainerMeshHint) -> &[SkeletalSocket] {
+        self.entries
+            .get(&hint)
+            .map(|e| e.sockets.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Evaluates `actor_world * bone_open_pose(open_fraction) * socket_local` for `socket_name`,
+    /// returning `(world_pos_uu, yaw_deg, pitch_deg)`.
+    pub fn evaluate_socket_world_pose(
+        &self,
+        hint: LootContainerMeshHint,
+        actor_pos_uu: [f32; 3],
+        actor_yaw_rad: f32,
+        socket_name: &str,
+        open_fraction: f32,
+    ) -> Option<([f32; 3], f32, f32)> {
+        if let Some(entry) = self.entries.get(&hint) {
+            eval_socket_pose_on_skeleton(
+                hint,
+                &entry.skeleton,
+                &entry.sockets,
+                entry.open_clip.as_ref(),
+                actor_pos_uu,
+                actor_yaw_rad,
+                socket_name,
+                open_fraction,
+            )
+        } else {
+            fallback_interior_shelf_pose(hint, actor_pos_uu, actor_yaw_rad, socket_name)
+        }
+    }
+
+    /// Evaluates the fully-open (`open_fraction = 1.0`) cooked world pose for `socket_name`.
+    pub fn evaluate_open_end_pose(
+        &self,
+        hint: LootContainerMeshHint,
+        actor_pos_uu: [f32; 3],
+        actor_yaw_rad: f32,
+        socket_name: &str,
+    ) -> Option<([f32; 3], f32, f32)> {
+        self.evaluate_socket_world_pose(hint, actor_pos_uu, actor_yaw_rad, socket_name, 1.0)
+    }
+
+    /// Evaluates `(linear_open_fraction, world_pos_uu, yaw_deg, pitch_deg)` for a live
+    /// [`crate::interact::LootContainer`] at world timestamp `now_s`, plugging directly into
+    /// [`crate::loot::LootWorldState::sync_perched_container_pickups`].
+    pub fn evaluate_container_socket_world_pose(
+        &self,
+        container: &crate::interact::LootContainer,
+        socket_name: &str,
+        now_s: f64,
+    ) -> Option<(f32, [f32; 3], f32, f32)> {
+        let open_frac = container.linear_open_fraction_at(now_s);
+        let (pos, yaw_deg, pitch_deg) = self.evaluate_socket_world_pose(
+            container.mesh_hint,
+            container.pos,
+            container.yaw_rad,
+            socket_name,
+            open_frac,
+        )?;
+        Some((open_frac, pos, yaw_deg, pitch_deg))
+    }
+}
+
+/// Decodes a CPU-only [`ContainerSocketPoseTable`] (skeletons, `SkeletalMeshSocket`s, and `Open`
+/// `AnimSequence` clips, skipping all texture/TFC decoding) from an already-loaded package slice.
+pub fn load_container_socket_poses_from_packages(pkgs: &[&Package]) -> ContainerSocketPoseTable {
+    let mut table = ContainerSocketPoseTable::new();
+    for &hint in LootContainerMeshHint::ALL {
+        let Some((pkg_idx, exp)) = find_skeletal_mesh_by_leaves(pkgs, hint.skeletal_mesh_leaves()) else {
+            continue;
+        };
+        let Ok(native_mesh) = lod0_to_skeletal_mesh(pkgs[pkg_idx], exp) else {
+            continue;
+        };
+        if native_mesh.mesh.bones.is_empty() || native_mesh.mesh.bones.len() > MAX_BONES {
+            continue;
+        }
+        let Ok(skeleton) = Skeleton::new(&native_mesh.mesh) else {
+            continue;
+        };
+        let open_clip = find_open_clip(pkgs, &native_mesh.mesh, hint.anim_set_leaves());
+        table.entries.insert(
+            hint,
+            ContainerSocketEntry {
+                skeleton,
+                sockets: native_mesh.sockets,
+                open_clip,
+            },
+        );
+    }
+    table
+}
+
+/// Decodes a CPU-only [`ContainerSocketPoseTable`] from `map_pkg_paths` inside `cooked_dir`
+/// (accepting both absolute paths and filenames relative to `cooked_dir`; missing files are
+/// cleanly skipped).
+pub fn load_container_socket_poses_for_cooked_dir(
+    cooked_dir: &Path,
+    map_pkg_paths: &[PathBuf],
+) -> ContainerSocketPoseTable {
+    let mut pkgs: Vec<Arc<Package>> = Vec::with_capacity(map_pkg_paths.len());
+    for raw_path in map_pkg_paths {
+        if raw_path.as_os_str().is_empty() {
+            continue;
+        }
+        let resolved = if raw_path.is_absolute() {
+            raw_path.clone()
+        } else {
+            let rel = raw_path.to_string_lossy();
+            ow_core::install::resolve_or_join(cooked_dir, &rel)
+                .unwrap_or_else(|_| cooked_dir.join(raw_path))
+        };
+        if resolved.is_file()
+            && let Ok(pkg) = Package::load(&resolved)
+        {
+            pkgs.push(pkg);
+        }
+    }
+    if pkgs.is_empty() {
+        return ContainerSocketPoseTable::new();
+    }
+    let pkg_refs: Vec<&Package> = pkgs.iter().map(Arc::as_ref).collect();
+    load_container_socket_poses_from_packages(&pkg_refs)
 }
 
 struct GpuLootTemplate {
@@ -648,8 +863,35 @@ impl LootContainerMeshLayer {
                 open_fraction,
             )
         } else {
-            fallback_interior_shelf_pose(hint, actor_pos_uu, actor_yaw_rad)
+            fallback_interior_shelf_pose(hint, actor_pos_uu, actor_yaw_rad, socket_name)
         }
+    }
+
+    /// Returns the exact cooked `Open` animation duration in seconds for `hint`, falling back to
+    /// [`LootContainerMeshHint::open_duration_s`] when the template is not yet loaded.
+    pub fn open_duration_secs(&self, hint: LootContainerMeshHint) -> f32 {
+        self.templates
+            .get(&hint)
+            .and_then(|t| t.open_clip.as_ref().map(|(_, d)| *d))
+            .filter(|d| d.is_finite() && *d > 0.0)
+            .unwrap_or_else(|| hint.open_duration_s())
+    }
+
+    /// Exports a lightweight CPU [`ContainerSocketPoseTable`] snapshot of all currently loaded
+    /// container templates.
+    pub fn socket_pose_table(&self) -> ContainerSocketPoseTable {
+        let mut table = ContainerSocketPoseTable::new();
+        for (&hint, tmpl) in &self.templates {
+            table.entries.insert(
+                hint,
+                ContainerSocketEntry {
+                    skeleton: tmpl.skeleton.clone(),
+                    sockets: tmpl.sockets.clone(),
+                    open_clip: tmpl.open_clip.clone(),
+                },
+            );
+        }
+        table
     }
 
     /// Evaluates `actor_world * bone_open_pose * socket_local` for registered container
@@ -930,11 +1172,32 @@ fn fallback_rgb_for_pickup(kind: &LootPickup3dKind) -> [f32; 3] {
     }
 }
 
+/// Computes the upward Z lift (uu) needed so a 3D pickup mesh rests with its lowest vertex flush
+/// on `z = 0` (`(-min_z).max(0.0)`) rather than dipping beneath a container tray or floor surface.
+///
+/// Audited `Startup.upk` static pickup meshes such as `ShotgunPickup` (`min_z = -2.54 uu`),
+/// `RocketLauncherPickup` (`min_z = -2.16 uu`), and `HealthVial` (`min_z = -2.08 uu`) carry
+/// origins slightly above their bottom face (**UNVERIFIED** host grounding heuristic).
+pub fn mesh_ground_lift_z_uu(mesh: &SkeletalMesh) -> f32 {
+    let mut min_z = f32::INFINITY;
+    for v in &mesh.vertices {
+        if v.position[2].is_finite() {
+            min_z = min_z.min(v.position[2]);
+        }
+    }
+    if min_z.is_finite() && min_z < 0.0 {
+        -min_z
+    } else {
+        0.0
+    }
+}
+
 struct WorldPickupTemplate {
     mesh: SkeletalMesh,
     normals: Vec<[f32; 3]>,
     materials: Vec<SkinnedMaterialSpec>,
     bind_palette: Vec<Mat4>,
+    ground_lift_z_uu: f32,
 }
 
 impl WorldPickupTemplate {
@@ -947,6 +1210,7 @@ impl WorldPickupTemplate {
         {
             return None;
         }
+        let ground_lift_z_uu = mesh_ground_lift_z_uu(&mesh);
         let normals = if slot.assembled.normals.len() == mesh.vertices.len()
             && slot
                 .assembled
@@ -973,6 +1237,7 @@ impl WorldPickupTemplate {
             normals,
             materials,
             bind_palette,
+            ground_lift_z_uu,
         })
     }
 
@@ -1064,6 +1329,7 @@ impl WorldPickupTemplate {
             normals,
             materials: vec![mat],
             bind_palette: vec![Mat4::IDENTITY],
+            ground_lift_z_uu: 0.0,
         }
     }
 
@@ -1270,10 +1536,6 @@ impl WorldPickupMeshLayer {
         let mut used_per_key: DetMap<WorldPickupMeshKey, usize> = DetMap::new();
         for (_, p_idx) in ranked {
             let p = &pickups[p_idx];
-            let Some(world_mat) = world_pickup_matrix(p.position, p.yaw_deg, p.pitch_deg, p.scale)
-            else {
-                continue;
-            };
             let key = self.resolve_or_cache_key(
                 p,
                 &mut gear_builder,
@@ -1281,6 +1543,16 @@ impl WorldPickupMeshLayer {
                 prewarmed_startup,
             );
             let Some(tmpl) = self.templates.get(&key) else {
+                continue;
+            };
+            let mut render_pos = p.position;
+            // Lift flat pickups whose cooked origin sits above their bottom face (`min_z < 0`) so
+            // they sit flush ON TOP of open container trays and floor surfaces without clipping.
+            if p.pitch_deg.abs() < 15.0 && tmpl.ground_lift_z_uu > 0.0 {
+                render_pos[2] += tmpl.ground_lift_z_uu * p.scale;
+            }
+            let Some(world_mat) = world_pickup_matrix(render_pos, p.yaw_deg, p.pitch_deg, p.scale)
+            else {
                 continue;
             };
 
@@ -1690,5 +1962,264 @@ mod tests {
         assert!(loaded.contains_key(&LootContainerMeshHint::HyperionChest));
         assert!(loaded.contains_key(&LootContainerMeshHint::HyperionAmmo));
         assert!(loaded.contains_key(&LootContainerMeshHint::CardboardBox));
+    }
+
+    #[test]
+    fn w6_5_container_socket_pose_table_tracks_tray_bones_and_ground_lift() {
+        use crate::interact::{LootContainerPlacement, LootContainerRegistry};
+        use crate::loadout::WeaponFamily;
+        use crate::loot::{
+            LootPickupKind, LootWorldState, PERCHED_CONTAINER_REVEAL_FRACTION, StaticPickupFlavor,
+        };
+        use ow_core::units::Rotator;
+
+        // Synthetic 3-tray skeletal container (`Root`, `Trey01`, `Trey02`, `Trey03`) whose trays
+        // rise and unfold over a 1.6333s `Open` clip (synthetic fixture per AGENTS.md rule 9).
+        let s45 = std::f32::consts::FRAC_1_SQRT_2;
+        let mesh = SkeletalMesh::new(
+            vec![
+                Bone::new("Root", None, BoneTransform::new([0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0])),
+                Bone::new("Trey01", Some(0), BoneTransform::new([0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 20.0])),
+                Bone::new("Trey02", Some(0), BoneTransform::new([0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 14.0])),
+                Bone::new("Trey03", Some(0), BoneTransform::new([0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 10.0])),
+            ],
+            vec![
+                SkinVertex::new([0.0, 0.0, -2.5], [0.0, 0.0], 0, vec![Influence::new(0, 1.0)]),
+                SkinVertex::new([10.0, 0.0, 0.0], [1.0, 0.0], 1, vec![Influence::new(0, 1.0)]),
+                SkinVertex::new([0.0, 10.0, 12.0], [0.0, 1.0], 2, vec![Influence::new(0, 1.0)]),
+            ],
+            vec![0, 1, 2],
+            vec![SkinSection::new(0, 0, 1)],
+            vec!["SynthTrayMat".to_string()],
+        );
+        // `mesh_ground_lift_z_uu` lifts meshes with negative `min_z` cleanly back to z >= 0.
+        assert!((mesh_ground_lift_z_uu(&mesh) - 2.5).abs() < 1e-5);
+        assert_eq!(mesh_ground_lift_z_uu(&WorldPickupTemplate::fallback_box([1.0, 1.0, 1.0]).mesh), 0.0);
+
+        let sockets = vec![
+            SkeletalSocket::new("Ammo3", "Trey02", [12.0, -10.0, 0.0], Rotator::default(), [1.0; 3]),
+            SkeletalSocket::new("Ammo4", "Trey02", [12.0, 12.0, 0.0], Rotator::default(), [1.0; 3]),
+            SkeletalSocket::new("Ammo5", "Trey01", [-12.0, -10.0, 0.0], Rotator::default(), [1.0; 3]),
+            SkeletalSocket::new("Ammo6", "Trey01", [-12.0, 12.0, 0.0], Rotator::default(), [1.0; 3]),
+            SkeletalSocket::new("health1", "Trey03", [-10.0, 0.0, 0.0], Rotator::default(), [1.0; 3]),
+            SkeletalSocket::new("Health2", "Trey03", [10.0, 0.0, 0.0], Rotator::default(), [1.0; 3]),
+        ];
+        // Frame 0 (closed) -> Frame 1 (open): trays unfold to left (-60 Y), right (+65 Y), center (+58 Z).
+        let open_clip = BoundClip::new(
+            "Open",
+            1.0 / 1.6333,
+            2,
+            vec![
+                None,
+                Some(vec![
+                    BoneTransform::new([0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 20.0]),
+                    BoneTransform::new([0.0, 0.0, -s45, s45], [0.0, -60.0, 60.0]),
+                ]),
+                Some(vec![
+                    BoneTransform::new([0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 14.0]),
+                    BoneTransform::new([0.0, 0.0, s45, s45], [0.0, 65.0, 60.0]),
+                ]),
+                Some(vec![
+                    BoneTransform::new([0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 10.0]),
+                    BoneTransform::new([0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 56.0]),
+                ]),
+            ],
+        );
+
+        let tmpl = LoadedLootContainerTemplate {
+            hint: LootContainerMeshHint::HyperionAmmo,
+            mesh,
+            normals: Vec::new(),
+            material_diffuses: vec![None],
+            material_normals: vec![None],
+            sockets,
+            open_clip: Some((open_clip, 1.6333)),
+        };
+        assert!((tmpl.open_duration_secs() - 1.6333).abs() < 1e-4);
+
+        let mut loaded = LoadedLootContainerTemplates::new();
+        loaded.insert(LootContainerMeshHint::HyperionAmmo, tmpl);
+        let table = ContainerSocketPoseTable::from_templates(&loaded);
+        assert_eq!(table.len(), 1);
+        assert!(table.contains_hint(LootContainerMeshHint::HyperionAmmo));
+        assert!((table.open_duration_secs(LootContainerMeshHint::HyperionAmmo) - 1.6333).abs() < 1e-4);
+
+        let mut layer = LootContainerMeshLayer::new();
+        layer.ingest_loaded(loaded);
+        assert!((layer.open_duration_secs(LootContainerMeshHint::HyperionAmmo) - 1.6333).abs() < 1e-4);
+        assert_eq!(layer.socket_pose_table().len(), 1);
+
+        // Open a HyperionAmmo container at t = 10.0 and attach all 6 drops to their tray sockets.
+        let actor_pos = [200.0_f32, 300.0, 40.0];
+        let mut reg = LootContainerRegistry::from_placements([LootContainerPlacement {
+            object_path: "Synth.HyperionAmmo_AlwaysHealth_1".into(),
+            kind: LootContainerKind::AmmoCrate,
+            pos: actor_pos,
+            yaw_rad: 0.0,
+        }]);
+        let drops = reg.open_container_at(1, 5, 99, 10.0).expect("open");
+        assert_eq!(drops.len(), 6);
+        let mut loot_world = LootWorldState::empty();
+        for d in &drops {
+            let sock = d.attachment_socket.expect("socket");
+            let (p0, y0, pt0) = table
+                .evaluate_socket_world_pose(LootContainerMeshHint::HyperionAmmo, actor_pos, 0.0, sock, 0.0)
+                .expect("closed pose");
+            loot_world.spawn_perched_container_pickup(
+                p0,
+                y0,
+                pt0,
+                LootPickupKind::Ammo {
+                    family: WeaponFamily::Pistol,
+                    amount: 18,
+                },
+                Some(StaticPickupFlavor::AmmoBox(WeaponFamily::Pistol)),
+                1,
+                sock,
+                0.0,
+            );
+        }
+
+        // At t = 10.0 (open_fraction = 0.0): beams hidden, items inside closed trays (z < 65).
+        assert!(loot_world.loot_beams().is_empty());
+        let z0_ammo3 = loot_world.pickups()[0].position[2];
+
+        // At t = 10.40 (~24.5% open, < 0.45): items have risen, beams still hidden.
+        let synced_early = loot_world.sync_perched_container_pickups(|cid, sock| {
+            let c = reg.get(cid)?;
+            table.evaluate_container_socket_world_pose(c, sock, 10.40)
+        });
+        assert_eq!(synced_early, 6);
+        assert!(loot_world.loot_beams().is_empty());
+        assert!(loot_world.pickups()[0].position[2] > z0_ammo3 + 5.0);
+
+        // At t = 10.82 (~50.2% open, >= PERCHED_CONTAINER_REVEAL_FRACTION): beams reveal!
+        assert!(reg.linear_open_fraction_at(1, 10.82) >= PERCHED_CONTAINER_REVEAL_FRACTION);
+        let synced_mid = loot_world.sync_perched_container_pickups(|cid, sock| {
+            let c = reg.get(cid)?;
+            table.evaluate_container_socket_world_pose(c, sock, 10.82)
+        });
+        assert_eq!(synced_mid, 6);
+        assert_eq!(loot_world.loot_beams().len(), 6);
+
+        // At t = 12.0 (100% open): all 6 items rest cleanly on unfolded Trey01/02/03 above Z+55
+        // and pairwise distance >= 15 uu, matching evaluate_open_end_pose bit-for-bit.
+        let _ = reg.step_at(12.0);
+        let synced_done = loot_world.sync_perched_container_pickups(|cid, sock| {
+            let c = reg.get(cid)?;
+            table.evaluate_container_socket_world_pose(c, sock, 12.0)
+        });
+        assert_eq!(synced_done, 6);
+        let final_positions: Vec<[f32; 3]> = loot_world.pickups().iter().map(|p| p.position).collect();
+        for (p, d) in loot_world.pickups().iter().zip(&drops) {
+            let sock = d.attachment_socket.unwrap();
+            let (end_pos, _, _) = table
+                .evaluate_open_end_pose(LootContainerMeshHint::HyperionAmmo, actor_pos, 0.0, sock)
+                .expect("open end pose");
+            assert_eq!(p.position, end_pos);
+            assert!(p.position[2] >= actor_pos[2] + 55.0);
+        }
+        let mut min_dist = f64::INFINITY;
+        for i in 0..final_positions.len() {
+            for j in (i + 1)..final_positions.len() {
+                let dx = f64::from(final_positions[i][0] - final_positions[j][0]);
+                let dy = f64::from(final_positions[i][1] - final_positions[j][1]);
+                let dz = f64::from(final_positions[i][2] - final_positions[j][2]);
+                min_dist = min_dist.min(sqrt_f64(dx * dx + dy * dy + dz * dz));
+            }
+        }
+        assert!(min_dist >= 15.0, "expected >= 15 uu pairwise tray spread, got {min_dist:?}");
+
+        // Missing directory/files load an empty table cleanly without panicking.
+        let empty_tbl = load_container_socket_poses_for_cooked_dir(
+            Path::new("nonexistent_w6_5_dir"),
+            &[PathBuf::from("Missing.upk"), PathBuf::new()],
+        );
+        assert!(empty_tbl.is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires local Borderlands 2 installation"]
+    fn real_install_audit_container_sockets_open_durations_and_pickup_bounds() {
+        use crate::gear_visuals::assemble_gear_visual_with_cache;
+        use crate::loadout::WeaponFamily;
+        use crate::material::MaterialLibrary;
+        use crate::scene::Scene;
+        use ow_defs::DefStore;
+        use ow_object::heap::ObjectSpace;
+
+        let root = std::env::var_os("OPENWILLOW_BL2")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2"));
+        let cooked = ow_core::install::cooked_or_join(&root).expect("BL2 CookedPCConsole");
+        let pkgs: Vec<PathBuf> = ["Glacial_P.upk", "Glacial_Dynamic.upk", "Startup.upk"]
+            .into_iter()
+            .filter_map(|f| ow_core::install::resolve(&cooked, f).ok().flatten())
+            .collect();
+        let loaded = load_loot_container_templates(&cooked, &pkgs);
+        let socket_table = load_container_socket_poses_for_cooked_dir(&cooked, &pkgs);
+        assert_eq!(socket_table.len(), loaded.len());
+        assert!(socket_table.open_duration_secs(LootContainerMeshHint::HyperionAmmo) > 1.5);
+        for (hint, tmpl) in &loaded {
+            assert!(
+                (tmpl.open_duration_secs() - hint.open_duration_s()).abs() < 0.02,
+                "{hint:?}: template dur {:?} vs hint dur {:?}",
+                tmpl.open_duration_secs(),
+                hint.open_duration_s()
+            );
+        }
+
+        // Verify all 11 Startup.upk world pickup static meshes decode non-empty with diffuse maps.
+        let startup_path = ow_core::install::resolve(&cooked, "Startup.upk")
+            .ok()
+            .flatten()
+            .expect("Startup.upk");
+        let startup_pkg = Package::load(&startup_path).expect("load Startup.upk");
+        let mut defs = DefStore::open(
+            cooked.clone(),
+            ow_defs::identity::IdentityPolicy::FirstInScanOrder,
+            ow_core::ParityMode::Off,
+        )
+        .expect("DefStore::open");
+        let mut space = ObjectSpace::new();
+        let scene = Scene::empty("WorldPickupAudit", ow_assets::scene::SceneAssets::new(cooked.clone()));
+        let mut library = MaterialLibrary::default();
+        let mut base_cache = DetMap::new();
+        let specs: [(&str, GearVisualSpec); 11] = [
+            ("PistolAmmo", GearVisualSpec::ammo_pickup(WeaponFamily::Pistol, false)),
+            ("SmgAmmo", GearVisualSpec::ammo_pickup(WeaponFamily::Smg, false)),
+            ("ArAmmo", GearVisualSpec::ammo_pickup(WeaponFamily::AssaultRifle, false)),
+            ("ShotgunAmmo", GearVisualSpec::ammo_pickup(WeaponFamily::Shotgun, false)),
+            ("SniperAmmo", GearVisualSpec::ammo_pickup(WeaponFamily::SniperRifle, false)),
+            ("LauncherAmmo", GearVisualSpec::ammo_pickup(WeaponFamily::Launcher, false)),
+            ("GrenadePickup", GearVisualSpec::ammo_pickup(WeaponFamily::Pistol, true)),
+            ("HealthVial", GearVisualSpec::health_vial()),
+            ("CashPickup", GearVisualSpec::cash_pickup()),
+            ("EridiumBar", GearVisualSpec::eridium_bar()),
+            ("EridiumContainer", GearVisualSpec::eridium_container()),
+        ];
+        for (label, spec) in &specs {
+            let slot = assemble_gear_visual_with_cache(
+                &cooked,
+                &mut defs,
+                &mut space,
+                &scene,
+                &mut library,
+                spec,
+                [1.0, 1.0, 1.0],
+                Some(WORLD_PICKUP_MIP_CAP),
+                Some(&startup_pkg),
+                &mut base_cache,
+            )
+            .unwrap_or_else(|e| panic!("failed to decode {label}: {e}"));
+            assert!(!slot.assembled.mesh.vertices.is_empty(), "{label} empty vertices");
+            assert!(!slot.assembled.mesh.indices.is_empty(), "{label} empty indices");
+            assert!(
+                slot.materials.iter().any(|m| m.gpu_diffuse.is_some()),
+                "{label} missing diffuse texture"
+            );
+            let lift = mesh_ground_lift_z_uu(&slot.assembled.mesh);
+            assert!(lift.is_finite() && lift >= 0.0 && lift < 10.0, "{label} unexpected lift {lift:?}");
+        }
     }
 }

@@ -1441,6 +1441,7 @@ struct ParallelVendorPhase2Out {
         String,
     >,
     wd2_registry: ow_host::interact::LootContainerRegistry,
+    container_socket_poses: ow_host::loot_meshes::ContainerSocketPoseTable,
     text_catalog: ow_assets::localization::GameTextCatalog,
 }
 
@@ -1845,9 +1846,10 @@ fn run_weapon_and_vendor_worker(
     drop(scoped_census);
     drop(vendor_evaluator);
 
-    let (wd2_registry, text_catalog) = if is_menu_map {
+    let (wd2_registry, container_socket_poses, text_catalog) = if is_menu_map {
         (
             ow_host::interact::LootContainerRegistry::new(),
+            ow_host::loot_meshes::ContainerSocketPoseTable::new(),
             ow_assets::localization::GameTextCatalog::default(),
         )
     } else {
@@ -1855,12 +1857,17 @@ fn run_weapon_and_vendor_worker(
             &cooked,
             &req.wd2_pkg_paths,
         );
+        let socket_poses = ow_host::loot_meshes::load_container_socket_poses_for_cooked_dir(
+            &cooked,
+            &req.wd2_pkg_paths,
+        );
         let loc = ow_assets::localization::GameTextCatalog::load_for_map(&cooked, &req.wd2_pkg_paths);
-        (reg, loc)
+        (reg, socket_poses, loc)
     };
     Some(Box::new(ParallelVendorPhase2Out {
         loot_vendors,
         wd2_registry,
+        container_socket_poses,
         text_catalog,
     }))
 }
@@ -1986,6 +1993,7 @@ struct PreparedWindowedPlayMap {
     world_encounters: Option<ow_host::ai::WorldEncounterDirector>,
     travel_destinations: Vec<ow_host::fast_travel_station::InstalledTravelDestination>,
     loot_containers: ow_host::interact::LootContainerRegistry,
+    container_socket_poses: ow_host::loot_meshes::ContainerSocketPoseTable,
     story_cast_handle: Option<ow_host::story_actors::StoryCastLoadHandle>,
     loot_container_meshes_handle: Option<ow_host::loot_meshes::LootContainerMeshLoadHandle>,
     text_catalog: Option<ow_assets::localization::GameTextCatalog>,
@@ -1993,6 +2001,7 @@ struct PreparedWindowedPlayMap {
     generic_button_slots: Vec<ow_host::doors::GenericButtonSlot>,
     story_portals: ow_host::fast_travel_station::LevelTravelPortalSet,
     cooked_ch1_anchors: Option<ow_host::early_campaign::CookedChapter1Anchors>,
+    cooked_eye_rip_matinee: Option<ow_host::early_campaign::CookedEyeRipMatinee>,
     cooked_ch2_anchors: Option<ow_host::early_campaign::CookedChapter2Anchors>,
     cooked_ch3_anchors: Option<ow_host::early_campaign::CookedChapter3Anchors>,
     cooked_sanctuary_anchors: Option<ow_host::early_campaign::CookedSanctuaryAnchors>,
@@ -4074,10 +4083,11 @@ fn prepare_windowed_play_map(
     let snow = ambient_vfx.snowfall_intensity().max(biome_snow);
     let ambient_vfx = ambient_vfx.with_snowfall_intensity(snow);
     println!("{}", ambient_vfx.summary());
-    let (loot_state, mut vendors_state, pre_wd2_registry, pre_text_catalog) = if fast_menu_mode {
+    let (loot_state, mut vendors_state, pre_wd2_registry, pre_container_socket_poses, pre_text_catalog) = if fast_menu_mode {
         (
             ow_host::loot::LootWorldState::empty(),
             ow_host::vendors::VendorsState::empty(),
+            None,
             None,
             None,
         )
@@ -4087,6 +4097,7 @@ fn prepare_windowed_play_map(
             Some(ParallelVendorPhase2Out {
                 loot_vendors: Ok((treasure_containers, vendors, elapsed)),
                 wd2_registry,
+                container_socket_poses,
                 text_catalog,
             }) => {
                 let mut loot = ow_host::loot::LootWorldState::from_scene_with_collision(&scene, Some(&collision));
@@ -4106,11 +4117,18 @@ fn prepare_windowed_play_map(
                     vendors.len(),
                     ow_core::fmt::fmt_f(f64::from(vendors.reset_interval_seconds()), 0),
                 );
-                (loot, vendors, Some(wd2_registry), Some(text_catalog))
+                (
+                    loot,
+                    vendors,
+                    Some(wd2_registry),
+                    Some(container_socket_poses),
+                    Some(text_catalog),
+                )
             }
             Some(ParallelVendorPhase2Out {
                 loot_vendors: Err(e),
                 wd2_registry,
+                container_socket_poses,
                 text_catalog,
             }) => {
                 println!("loot & vendors: MapView unavailable ({e}); falling back to scene-only containers");
@@ -4118,6 +4136,7 @@ fn prepare_windowed_play_map(
                     ow_host::loot::LootWorldState::from_scene_with_collision(&scene, Some(&collision)),
                     ow_host::vendors::VendorsState::empty(),
                     Some(wd2_registry),
+                    Some(container_socket_poses),
                     Some(text_catalog),
                 )
             }
@@ -4126,6 +4145,7 @@ fn prepare_windowed_play_map(
                 (
                     ow_host::loot::LootWorldState::from_scene_with_collision(&scene, Some(&collision)),
                     ow_host::vendors::VendorsState::empty(),
+                    None,
                     None,
                     None,
                 )
@@ -4181,13 +4201,14 @@ fn prepare_windowed_play_map(
                     vendors.len(),
                     ow_core::fmt::fmt_f(f64::from(vendors.reset_interval_seconds()), 0),
                 );
-                (loot, vendors, None, None)
+                (loot, vendors, None, None, None)
             }
             Err(e) => {
                 println!("loot & vendors: MapView unavailable ({e}); falling back to scene-only containers");
                 (
                     ow_host::loot::LootWorldState::from_scene_with_collision(&scene, Some(&collision)),
                     ow_host::vendors::VendorsState::empty(),
+                    None,
                     None,
                     None,
                 )
@@ -4558,6 +4579,16 @@ fn prepare_windowed_play_map(
         }
         (regs, extracted_count)
     };
+    let container_socket_poses = if is_menu_map {
+        ow_host::loot_meshes::ContainerSocketPoseTable::new()
+    } else {
+        pre_container_socket_poses.unwrap_or_else(|| {
+            ow_host::loot_meshes::load_container_socket_poses_for_cooked_dir(
+                &install.cooked,
+                &map_wd2_pkg_paths,
+            )
+        })
+    };
     let text_catalog = if is_menu_map {
         None
     } else {
@@ -4578,8 +4609,9 @@ fn prepare_windowed_play_map(
         Some(catalog)
     };
     println!(
-        "loot containers (WD2): {} container(s) ready for {map} (extracted={wd2_extracted_count})",
+        "loot containers (WD2): {} container(s) ready for {map} (extracted={wd2_extracted_count}, socket_templates={})",
         loot_containers.len(),
+        container_socket_poses.len(),
     );
 
     // Extract cooked physical level-travel portals before dropping `defs` (falling back cleanly to
@@ -4610,22 +4642,24 @@ fn prepare_windowed_play_map(
     let map_stem_lower = map_leaf_lower
         .strip_suffix(".upk")
         .unwrap_or(&map_leaf_lower);
-    let cooked_ch1_anchors = if !is_menu_map
+    let (cooked_ch1_anchors, cooked_eye_rip_matinee) = if !is_menu_map
         && matches!(
             map_stem_lower,
             "glacial_p" | "glacial" | "glacialintro_p" | "glacialintro" | "windshearwaste"
         ) {
         let anchors = ow_host::early_campaign::discover_cooked_chapter1_anchors(&scene);
+        let eye_rip = ow_host::early_campaign::discover_cooked_chapter1_eye_rip_matinee(&scene);
         println!(
-            "chapter1 anchors: claptrap_hub={}, pistol_cabinet={}, power_switch={}, knuckle_dragger={}",
+            "chapter1 anchors: claptrap_hub={}, pistol_cabinet={}, power_switch={}, knuckle_dragger={}, eye_rip_matinee={}",
             anchors.claptrap_hub.is_some(),
             anchors.pistol_cabinet.is_some(),
             anchors.power_switch.is_some(),
             anchors.knuckle_dragger.is_some(),
+            eye_rip.is_some(),
         );
-        Some(anchors)
+        (Some(anchors), eye_rip)
     } else {
-        None
+        (None, None)
     };
     let cooked_ch2_anchors = if !is_menu_map
         && matches!(map_stem_lower, "southernshelf_p" | "southernshelf" | "liarsberg")
@@ -4753,6 +4787,7 @@ fn prepare_windowed_play_map(
         world_encounters,
         travel_destinations,
         loot_containers,
+        container_socket_poses,
         story_cast_handle,
         loot_container_meshes_handle,
         text_catalog,
@@ -4760,6 +4795,7 @@ fn prepare_windowed_play_map(
         generic_button_slots,
         story_portals,
         cooked_ch1_anchors,
+        cooked_eye_rip_matinee,
         cooked_ch2_anchors,
         cooked_ch3_anchors,
         cooked_sanctuary_anchors,
@@ -4842,6 +4878,7 @@ fn assemble_windowed_play_session(
         world_encounters,
         travel_destinations,
         loot_containers,
+        container_socket_poses,
         story_cast_handle,
         loot_container_meshes_handle,
         text_catalog,
@@ -4849,6 +4886,7 @@ fn assemble_windowed_play_session(
         generic_button_slots,
         story_portals,
         cooked_ch1_anchors,
+        cooked_eye_rip_matinee,
         cooked_ch2_anchors,
         cooked_ch3_anchors,
         cooked_sanctuary_anchors,
@@ -5416,6 +5454,7 @@ fn assemble_windowed_play_session(
         .with_doors(doors)
         .with_loot(loot_state)
         .with_loot_containers(loot_containers)
+        .with_container_socket_poses(container_socket_poses)
         .with_vendors(vendors_state)
         .with_fast_travel_stations(fast_travel_stations)
         .with_story_portals(story_portals)
@@ -5455,6 +5494,9 @@ fn assemble_windowed_play_session(
     }
     if let Some(anchors) = cooked_ch1_anchors {
         sim = sim.with_cooked_chapter1_anchors(anchors);
+    }
+    if let Some(matinee) = cooked_eye_rip_matinee {
+        sim = sim.with_cooked_eye_rip_matinee(matinee);
     }
     if let Some(anchors) = cooked_ch2_anchors {
         sim = sim.with_cooked_chapter2_anchors(anchors);

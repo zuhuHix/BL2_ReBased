@@ -570,6 +570,10 @@ pub struct PlayDrawer {
     /// Last NPC subtitle speaker name routed through `PlayAudioBridge::try_play_npc_voice` so one line
     /// triggers one voice attempt without per-frame spam (lane WFG-INT / WF3).
     pub(super) last_npc_subtitle_speaker: Option<String>,
+    /// True once a real `VoiceOverBus` story/ECHO dialog line has been queued or played on `self.audio`,
+    /// letting `resolved_echo_and_subtitle` treat `audio.engine().active_dialog()` as authoritative
+    /// without letting stale fallback timers resurrect finished ECHO banners (UNVERIFIED host sync).
+    pub(super) audio_saw_story_dialog: bool,
     /// Accumulator pacing periodic elemental status-tick VFX particles on afflicted enemies (lane WAB-INT; UNVERIFIED).
     pub(super) status_vfx_accum: f32,
     /// Horizontal world field of view in degrees at 16:9 (`MIN_FOV_DEG..=MAX_FOV_DEG`, default
@@ -740,6 +744,7 @@ impl PlayDrawer {
             biome_atmosphere: None,
             driving_vehicle_hud: None,
             last_npc_subtitle_speaker: None,
+            audio_saw_story_dialog: false,
             status_vfx_accum: 0.0,
             fov_deg: PLAY_DEFAULT_FOV_DEG,
             format: None,
@@ -1858,20 +1863,31 @@ impl PlayDrawer {
                     st.weapon_out = false;
                 }
                 let boss_card_active = self.boss_intro_card.is_some();
+                let (live_echo, live_subtitle, live_subtitle_dur) = if boss_card_active {
+                    (None, None, None)
+                } else {
+                    resolve_live_echo_and_subtitle(
+                        self.audio.is_some(),
+                        self.audio_saw_story_dialog,
+                        self.audio.as_ref().and_then(|a| a.engine().active_dialog()),
+                        self.audio
+                            .as_ref()
+                            .is_some_and(|a| a.engine().dialog_queue().pending_count() > 0),
+                        self.echo_caller.as_ref(),
+                        self.dialog_subtitle
+                            .as_ref()
+                            .map(|sub| (sub.speaker.clone(), sub.line.clone())),
+                    )
+                };
                 st.hud_booted = self.hud_booted;
                 st.boss_intro_card = self.boss_intro_card.clone();
                 st.world_discovery = (!boss_card_active).then(|| active_world_discovery.clone()).flatten();
-                st.echo_caller = (!boss_card_active).then(|| self.echo_caller.clone()).flatten();
+                st.echo_caller = live_echo;
                 st.mission_fanfare = (!boss_card_active).then(|| self.mission_fanfare.clone()).flatten();
                 st.hud_bootup = (!boss_card_active).then_some(self.hud_bootup).flatten();
                 st.world_waypoint = (!boss_card_active).then_some(self.world_waypoint).flatten();
-                st.dialog_subtitle = (!boss_card_active)
-                    .then(|| {
-                        self.dialog_subtitle
-                            .as_ref()
-                            .map(|sub| (sub.speaker.clone(), sub.line.clone()))
-                    })
-                    .flatten();
+                st.dialog_subtitle = live_subtitle;
+                st.dialog_subtitle_duration_sec = live_subtitle_dur;
                 if ui
                     .as_ref()
                     .is_some_and(WindowedUiLayer::is_bl2_minimap_ready)
@@ -1928,6 +1944,10 @@ impl PlayDrawer {
         let world_pickups = &mut self.world_pickups;
         let pending_loot_pickups_3d = &self.pending_loot_pickups_3d;
         let opening_fade_from_white_alpha = self.opening_fade_from_white_alpha;
+        let matinee_fade_alpha = self
+            .matinee_director_camera
+            .as_ref()
+            .and_then(|c| c.fade_alpha);
         let bsp_renderer = &mut self.bsp_renderer;
         let active_respawn_notice = self.active_respawn_notice.as_ref();
         let in_respawn_cinematic = self.down_phase == DownPhase::Respawning
@@ -1961,6 +1981,7 @@ impl PlayDrawer {
         };
         let hide_viewmodel = self.hide_viewmodel_for_scope
             || self.boss_intro_card.is_some()
+            || self.matinee_director_camera.is_some()
             || front_end_menu.is_some()
             || inventory_ui.is_some()
             || vendor_ui.is_some()
@@ -2402,6 +2423,7 @@ impl PlayDrawer {
             r
         };
         append_opening_fade_from_white_rect(&mut rects, size, opening_fade_from_white_alpha);
+        append_matinee_director_fade_rect(&mut rects, size, matinee_fade_alpha);
         if !rects.is_empty() {
             crate::overlay::paint(&mut rgba, size.0, size.1, &rects);
         }
@@ -3182,13 +3204,53 @@ fn append_opening_fade_from_white_rect(
     });
 }
 
+/// Appends a full-screen black Matinee `InterpTrackFade` quad when `fade_alpha > 0.001`
+/// (lane W6B-INT-WIRE-ALL; **UNVERIFIED**).
+fn append_matinee_director_fade_rect(
+    rects: &mut Vec<crate::overlay::Rect>,
+    size: (u32, u32),
+    fade_alpha: Option<f32>,
+) {
+    let Some(alpha) = fade_alpha else {
+        return;
+    };
+    if !(alpha.is_finite() && alpha > 0.001) || size.0 == 0 || size.1 == 0 {
+        return;
+    }
+    let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+    if a == 0 {
+        return;
+    }
+    rects.push(crate::overlay::Rect {
+        x0: 0.0,
+        y0: 0.0,
+        x1: size.0 as f32,
+        y1: size.1 as f32,
+        srgb: [0, 0, 0, a],
+    });
+}
+
+/// Standing player collision capsule half-height (uu above feet; Maya's `CollisionHeight = 80.0`).
+const PLAYER_CAPSULE_HALF_HEIGHT_UU: f64 = 80.0;
+/// Host floor-clearance safety bound (uu above spawn feet) during the `Glacial_P` opening snow wake-up,
+/// keeping the camera and its `10 uu` near clip plane safely above sloped snow terrain even when
+/// `Hands_Siren`'s `Camera` bone (`166.7 uu` standing vs `144-150 uu` pawn standing eye) drops `-140.7 uu`
+/// (**UNVERIFIED**).
+const INTRO_CAMERA_MIN_FEET_CLEARANCE_UU: f64 = 36.0;
+/// Host horizontal sanity bound (`|dX|, |dY| <= 60 uu`) for cooked intro `Camera` bone displacement
+/// (all 902 frames of `ClaptrapIntro` stay within `dX in [-0.01, +41.9]`, `dY in [-8.5, +7.2]`; **UNVERIFIED**).
+const INTRO_CAMERA_MAX_HORIZ_OFFSET_UU: f64 = 60.0;
+
 /// Resolves opening wake-up camera full 6-DOF `(world_pos_offset_uu, rot_offset)` from the cooked
 /// `Camera` bone displacement (`ArmsLayer::active_intro_camera_delta_6dof`) across the full
 /// `30.0667 s` `Act1SnowWake` duration with smooth `1.0 s` (`UNARMED_INTRO_BLEND_OUT_SECS`) tail
-/// blend-out, yaw rotation of `[dX, dY, dZ]`, and eye-height scaling (`eye_height / 64.0`).
+/// blend-out, yaw rotation of `[dX, dY, dZ]`, eye-height scaling (capped at `1.0` so standing
+/// `STANDING_EYE_HEIGHT = 70.0` does not over-scale cooked `Camera` bone motion), horizontal sanity
+/// bounds (`±60 uu`), and a snow-surface ground-clearance floor (`>= 36 uu` above spawn feet;
+/// **UNVERIFIED**).
 ///
 /// Falls back to [`crate::early_campaign::wake_camera_offset`] ONLY when no native arms intro clip
-/// delta is available (headless / synthetic tests; lane W5-INT / W5-2 / W5-4; **UNVERIFIED**).
+/// delta is available (headless / synthetic tests; lane W5-INT / W5-2 / W5-4 / W6-3; **UNVERIFIED**).
 fn resolve_wake_camera_offset(
     elapsed: f32,
     clip_duration_secs: Option<f32>,
@@ -3222,17 +3284,30 @@ fn resolve_wake_camera_offset(
         } else {
             1.0
         };
-        let eye_scale = if eye_height_uu.is_finite() && eye_height_uu > 0.0 {
-            f64::from((eye_height_uu / 64.0).clamp(0.5, 1.5))
+        let effective_eye_height = if eye_height_uu.is_finite() && eye_height_uu > 0.0 {
+            f64::from(eye_height_uu)
         } else {
-            1.0
+            64.0
         };
+        // Cap eye_scale at 1.0 so Maya's 70 uu STANDING_EYE_HEIGHT does not amplify already-1:1
+        // cooked `Hands_Siren` Camera bone drops by 70/64 (1.09375x), while still scaling down for
+        // shorter/crouched eye heights.
+        let eye_scale = (effective_eye_height / 64.0).clamp(0.5, 1.0);
+        // Host snow-surface ground-clearance safety bound (UNVERIFIED): keep camera eye at least
+        // `INTRO_CAMERA_MIN_FEET_CLEARANCE_UU` (36 uu) above spawn feet (`feet_z = eye_z - (80 + eye_height)`).
+        let max_safe_drop_z = (PLAYER_CAPSULE_HALF_HEIGHT_UU + effective_eye_height
+            - INTRO_CAMERA_MIN_FEET_CLEARANCE_UU)
+            .max(0.0);
+        let dx_local = (f64::from(dpos[0]) * eye_scale)
+            .clamp(-INTRO_CAMERA_MAX_HORIZ_OFFSET_UU, INTRO_CAMERA_MAX_HORIZ_OFFSET_UU);
+        let dy_local = (f64::from(dpos[1]) * eye_scale)
+            .clamp(-INTRO_CAMERA_MAX_HORIZ_OFFSET_UU, INTRO_CAMERA_MAX_HORIZ_OFFSET_UU);
+        let dz_local = (f64::from(dpos[2]) * eye_scale).max(-max_safe_drop_z);
         let [yaw_fwd, yaw_right, _] = rotator_axes(Rotator::new(0, base_yaw, 0));
-        let scale = eye_scale * tail_weight;
         let world_offset = [
-            ((yaw_fwd[0] * f64::from(dpos[0]) + yaw_right[0] * f64::from(dpos[1])) * scale) as f32,
-            ((yaw_fwd[1] * f64::from(dpos[0]) + yaw_right[1] * f64::from(dpos[1])) * scale) as f32,
-            (f64::from(dpos[2]) * scale) as f32,
+            ((yaw_fwd[0] * dx_local + yaw_right[0] * dy_local) * tail_weight) as f32,
+            ((yaw_fwd[1] * dx_local + yaw_right[1] * dy_local) * tail_weight) as f32,
+            (dz_local * tail_weight) as f32,
         ];
         if world_offset.iter().all(|c| c.is_finite()) {
             let rot_offset = Rotator::new(
@@ -3664,6 +3739,7 @@ impl Drawer for PlayDrawer {
                 arms.sync_unarmed_intro_time(elapsed);
             }
         }
+        self.set_matinee_director_camera(snapshot.matinee_director_camera.clone());
         self.title_card_fov_deg = None;
         if let Some(mut view) = snapshot.view {
             if !view.fly {
@@ -3836,6 +3912,9 @@ impl Drawer for PlayDrawer {
             // currently playing so Claptrap never speaks two overlapping lines simultaneously.
             let story_vo_busy = !snapshot.story_dialog_requests.is_empty()
                 || audio.engine().active_dialog().is_some();
+            if story_vo_busy {
+                self.audio_saw_story_dialog = true;
+            }
             if current_speaker != self.last_npc_subtitle_speaker {
                 if !story_vo_busy
                     && let Some(ref speaker) = current_speaker
@@ -4435,6 +4514,7 @@ impl Drawer for PlayDrawer {
         };
         let hide_viewmodel = self.hide_viewmodel_for_scope
             || self.boss_intro_card.is_some()
+            || self.matinee_director_camera.is_some()
             || self.front_end_menu.is_some()
             || self.inventory_ui.is_some()
             || self.vendor_ui.is_some()
@@ -4685,22 +4765,33 @@ impl Drawer for PlayDrawer {
                         st.weapon_out = false;
                     }
                     let boss_card_active = self.boss_intro_card.is_some();
+                    let (live_echo, live_subtitle, live_subtitle_dur) = if boss_card_active {
+                        (None, None, None)
+                    } else {
+                        resolve_live_echo_and_subtitle(
+                            self.audio.is_some(),
+                            self.audio_saw_story_dialog,
+                            self.audio.as_ref().and_then(|a| a.engine().active_dialog()),
+                            self.audio
+                                .as_ref()
+                                .is_some_and(|a| a.engine().dialog_queue().pending_count() > 0),
+                            self.echo_caller.as_ref(),
+                            self.dialog_subtitle
+                                .as_ref()
+                                .map(|sub| (sub.speaker.clone(), sub.line.clone())),
+                        )
+                    };
                     st.hud_booted = self.hud_booted;
                     st.boss_intro_card = self.boss_intro_card.clone();
                     st.world_discovery = (!boss_card_active)
                         .then(|| active_world_discovery.clone())
                         .flatten();
-                    st.echo_caller = (!boss_card_active).then(|| self.echo_caller.clone()).flatten();
+                    st.echo_caller = live_echo;
                     st.mission_fanfare = (!boss_card_active).then(|| self.mission_fanfare.clone()).flatten();
                     st.hud_bootup = (!boss_card_active).then_some(self.hud_bootup).flatten();
                     st.world_waypoint = (!boss_card_active).then_some(self.world_waypoint).flatten();
-                    st.dialog_subtitle = (!boss_card_active)
-                        .then(|| {
-                            self.dialog_subtitle
-                                .as_ref()
-                                .map(|sub| (sub.speaker.clone(), sub.line.clone()))
-                        })
-                        .flatten();
+                    st.dialog_subtitle = live_subtitle;
+                    st.dialog_subtitle_duration_sec = live_subtitle_dur;
                     if ui.is_bl2_minimap_ready()
                         && let Some(ref mm) = self.minimap
                         && mm.visible
@@ -4735,6 +4826,16 @@ impl Drawer for PlayDrawer {
                         size.1,
                         self.inv_presentation.transition_t(),
                     );
+                }
+            }
+        }
+        if let Some(ui) = self.ui.as_mut() {
+            let special_sounds = ui.drain_special_ui_sounds();
+            if let Some(audio) = self.audio.as_mut() {
+                for sound_name in special_sounds {
+                    if let Some(wwise_event) = wwise_event_for_special_ui_sound(&sound_name) {
+                        let _ = audio.engine_mut().play_event(wwise_event, 0.85);
+                    }
                 }
             }
         }
@@ -4973,6 +5074,13 @@ impl Drawer for PlayDrawer {
                 r
             };
             append_opening_fade_from_white_rect(&mut rects, size, self.opening_fade_from_white_alpha);
+            append_matinee_director_fade_rect(
+                &mut rects,
+                size,
+                self.matinee_director_camera
+                    .as_ref()
+                    .and_then(|c| c.fade_alpha),
+            );
             if !rects.is_empty() {
                 overlay.encode(queue, encoder, target, size, &rects);
             }
@@ -5591,6 +5699,7 @@ mod tests {
             visible: true,
             scale_mul: 1.0,
             emissive_tint: [0.0; 3],
+            matinee_driven: false,
         };
         let close_view = ViewPose {
             eye: [340.0, 0.0, 170.0],
@@ -5826,6 +5935,7 @@ mod tests {
             visible: true,
             scale_mul: 1.0,
             emissive_tint: [0.0; 3],
+            matinee_driven: false,
         };
 
         // 1. Waking snapshot applies low wake-up camera offset + pitch, syncs arms_time, and
@@ -6062,12 +6172,17 @@ mod tests {
             visible: true,
             scale_mul: 1.0,
             emissive_tint: [0.0; 3],
+            matinee_driven: false,
         }];
         drawer.snapshot(&snap);
         let waking_view = drawer.view.expect("waking view");
+        // At eye_height_uu = 64.0 (standing eye 144.0 uu above feet), ground-clearance floor
+        // clamps a -126.0 uu drop to -108.0 uu (keeping eye >= feet_z + 36.0 uu -> 150.0 - 108.0 = 42.0).
+        let expected_clamped_drop =
+            (PLAYER_CAPSULE_HALF_HEIGHT_UU + 64.0 - INTRO_CAMERA_MIN_FEET_CLEARANCE_UU) as f32;
         assert!(
-            (waking_view.eye[2] - (150.0 - 126.0)).abs() < 1e-2,
-            "expected cooked Camera bone Z=-126 to drive wake eye Z=24, got {}",
+            (waking_view.eye[2] - (150.0 - expected_clamped_drop)).abs() < 1e-2,
+            "expected cooked Camera bone Z=-126 to clamp to ground-clearance floor -108 (eye Z=42), got {}",
             waking_view.eye[2]
         );
 
@@ -6088,13 +6203,16 @@ mod tests {
             fade_alpha: Some(0.25),
             color_scale: Some([1.0, 0.9, 0.8]),
         };
-        drawer.set_matinee_director_camera(Some(cam_state));
+        snap.matinee_director_camera = Some(cam_state);
         drawer.snapshot(&snap);
         let dir_view = drawer.view.expect("director view");
         assert_eq!(dir_view.eye, [420.0, -80.0, 210.0]);
         assert_eq!(dir_view.rotation, Rotator::new(100, 16384, 0));
         assert_eq!(drawer.title_card_fov_deg, Some(45.0));
-        drawer.set_matinee_director_camera(None);
+        snap.matinee_director_camera = None;
+        drawer.snapshot(&snap);
+        assert!(drawer.matinee_director_camera.is_none());
+        assert!(drawer.title_card_fov_deg.is_none());
     }
 
     #[test]
@@ -6357,6 +6475,332 @@ mod tests {
         assert!(drawer.advance_world_discovery_timer(0.016).is_some());
         assert!(drawer.active_world_discovery().is_some());
     }
+
+    #[test]
+    fn resolve_wake_camera_offset_enforces_snow_surface_ground_clearance_floor() {
+        // 1. Standing at eye_height_uu = 64.0 (standing eye = feet_z + 80 + 64 = feet_z + 144):
+        //    even an extreme -150 uu clip drop must clamp world_offset[2] to -108 uu so eye_z
+        //    never drops below feet_z + INTRO_CAMERA_MIN_FEET_CLEARANCE_UU (36 uu).
+        let feet_z = 250.0_f32;
+        let standing_eye_64 = feet_z + (PLAYER_CAPSULE_HALF_HEIGHT_UU as f32) + 64.0;
+        let (off_150, rot_150) = resolve_wake_camera_offset(
+            5.0,
+            Some(30.0667),
+            Some(([24.0, -2.0, -150.0], Rotator::new(-4000, 1200, -500))),
+            0,
+            64.0,
+        );
+        let eye_z_150 = standing_eye_64 + off_150[2];
+        assert!(
+            (off_150[2] - (-108.0)).abs() < 1e-3,
+            "expected -150 uu drop clamped to -108 uu at eye_height=64, got {:?}",
+            off_150
+        );
+        assert!(
+            eye_z_150 >= feet_z + (INTRO_CAMERA_MIN_FEET_CLEARANCE_UU as f32) - 1e-3,
+            "eye_z ({eye_z_150:?}) must stay >= feet_z + 36 uu"
+        );
+        assert_eq!(rot_150, Rotator::new(-4000, 1200, -500));
+
+        // 2. Live Maya standing eye height (STANDING_EYE_HEIGHT = 70.0 -> standing eye = feet_z + 150):
+        //    a -140.7 uu drop must NOT be amplified by 70/64 (which used to push eye_z below feet_z)
+        //    and must clamp cleanly to -114 uu (eye_z = feet_z + 36 uu).
+        let standing_eye_70 =
+            feet_z + (PLAYER_CAPSULE_HALF_HEIGHT_UU as f32) + (crate::down::STANDING_EYE_HEIGHT as f32);
+        let (off_maya, _) = resolve_wake_camera_offset(
+            20.0,
+            Some(30.0667),
+            Some(([22.1, 2.4, -140.7], Rotator::new(-320, -2016, 840))),
+            0,
+            crate::down::STANDING_EYE_HEIGHT as f32,
+        );
+        let eye_z_maya = standing_eye_70 + off_maya[2];
+        assert!(
+            (off_maya[0] - 22.1).abs() < 1e-2 && (off_maya[1] - 2.4).abs() < 1e-2,
+            "standing eye_height=70 must not amplify horizontal displacement by 70/64, got {off_maya:?}"
+        );
+        assert!(
+            (off_maya[2] - (-114.0)).abs() < 1e-3,
+            "expected -140.7 uu drop clamped to -114 uu at eye_height=70, got {off_maya:?}"
+        );
+        assert!(
+            eye_z_maya >= feet_z + (INTRO_CAMERA_MIN_FEET_CLEARANCE_UU as f32) - 1e-3,
+            "Maya eye_z ({eye_z_maya:?}) must stay >= feet_z + 36 uu"
+        );
+
+        // 3. Extreme horizontal displacements are bounded to +/- 60 uu while safe drops and positive
+        //    stand-up Z offsets pass through unmodified.
+        let (off_horiz, _) = resolve_wake_camera_offset(
+            10.0,
+            Some(30.0667),
+            Some(([-120.0, 95.0, -50.0], Rotator::new(0, 0, 0))),
+            0,
+            64.0,
+        );
+        assert!(
+            (off_horiz[0] - (-60.0)).abs() < 1e-3
+                && (off_horiz[1] - 60.0).abs() < 1e-3
+                && (off_horiz[2] - (-50.0)).abs() < 1e-3,
+            "horizontal offsets must clamp to +/-60 uu while safe -50 uu Z passes through, got {off_horiz:?}"
+        );
+
+        let (off_stand, _) = resolve_wake_camera_offset(
+            27.0,
+            Some(30.0667),
+            Some(([21.5, 7.1, 7.8], Rotator::new(-4770, -560, 400))),
+            0,
+            crate::down::STANDING_EYE_HEIGHT as f32,
+        );
+        assert!(
+            (off_stand[2] - 7.8).abs() < 1e-2,
+            "positive stand-up Z offset must pass through unmodified, got {off_stand:?}"
+        );
+    }
+
+    #[test]
+    fn w6b_play_drawer_syncs_snapshot_matinee_director_camera_fade_and_matinee_driven_offset() {
+        let plan = DrawPlan {
+            meshes: Vec::new(),
+            slots: Vec::new(),
+            lightings: Vec::new(),
+            batches: Vec::new(),
+            dynamic_placements: DetMap::new(),
+            stats: crate::draw::PlanStats::default(),
+        };
+        let dummy_tex: TextureSource = Box::new(|_| Err("unused".to_string()));
+        let mut drawer = PlayDrawer::new(
+            plan,
+            Lighting::viewer(),
+            dummy_tex,
+            None,
+            None,
+            None,
+            Rc::new(RefCell::new(PlayDrawReport::default())),
+        );
+        let base_view = ViewPose {
+            eye: [10.0, 20.0, 150.0],
+            rotation: Rotator::new(0, 0, 0),
+            fly: false,
+        };
+        let mut synth_space = ow_object::heap::ObjectSpace::new();
+        let cam_cls = synth_space
+            .classes
+            .define("Engine.CameraActor", None, Vec::new())
+            .expect("define CameraActor");
+        let cam_ref = synth_space
+            .alloc(cam_cls, "EyeRipCam", None, ow_object::heap::Origin::Runtime)
+            .expect("alloc EyeRipCam");
+        let cam_state = crate::world::matinee::DirectorCameraState {
+            view_target: cam_ref,
+            camera_group: "Camera".to_string(),
+            transition_time: 0.0,
+            location: [100.0, 200.0, 900.0],
+            rotation: Rotator::new(-12000, 8192, 0),
+            fov_angle_deg: Some(70.0),
+            fade_alpha: Some(0.6),
+            color_scale: Some([1.0, 1.0, 1.0]),
+        };
+
+        let mut snap = Snapshot::default();
+        snap.view = Some(base_view);
+        snap.matinee_director_camera = Some(cam_state.clone());
+        let mut matinee_actor = StoryActorDrawInstance::new(
+            "eye_rip_knuckle_dragger_prop",
+            ow_assets::story_cast::StoryActorArchetype::BossKnuckleDragger,
+            [560.0, 0.0, 1280.0],
+            0.5,
+        );
+        matinee_actor.matinee_driven = true;
+        let grounded_actor = StoryActorDrawInstance::new(
+            "grounded_npc",
+            ow_assets::story_cast::StoryActorArchetype::Claptrap,
+            [120.0, 0.0, 0.0],
+            0.0,
+        );
+        assert_eq!(matinee_actor.effective_ground_offset_z_uu(-45.0), 0.0);
+        assert_eq!(grounded_actor.effective_ground_offset_z_uu(-45.0), -45.0);
+        snap.story_actors = vec![matinee_actor, grounded_actor];
+
+        drawer.snapshot(&snap);
+        let dir_view = drawer.view.expect("director view");
+        assert_eq!(dir_view.eye, cam_state.location);
+        assert_eq!(dir_view.rotation, cam_state.rotation);
+        assert_eq!(drawer.title_card_fov_deg, Some(70.0));
+        assert_eq!(
+            drawer
+                .matinee_director_camera
+                .as_ref()
+                .and_then(|c| c.fade_alpha),
+            Some(0.6)
+        );
+
+        // Verify Matinee fade quad helper emits black quad for valid alpha and ignores bad inputs.
+        let mut rects = Vec::new();
+        append_matinee_director_fade_rect(&mut rects, (1280, 720), Some(0.6));
+        assert_eq!(rects.len(), 1);
+        assert_eq!(rects[0].srgb, [0, 0, 0, 153]);
+        rects.clear();
+        for bad in [None, Some(0.0), Some(-1.0), Some(f32::NAN), Some(f32::INFINITY)] {
+            append_matinee_director_fade_rect(&mut rects, (1280, 720), bad);
+        }
+        assert!(
+            rects.is_empty(),
+            "zero/negative/non-finite fade_alpha must emit no rect"
+        );
+
+        // Clearing Snapshot::matinee_director_camera restores normal view & clears FOV override.
+        snap.matinee_director_camera = None;
+        drawer.snapshot(&snap);
+        assert!(drawer.matinee_director_camera.is_none());
+        assert!(drawer.title_card_fov_deg.is_none());
+        assert_eq!(drawer.view.expect("restored base view").eye, base_view.eye);
+    }
+
+    #[test]
+    fn w6b_live_audio_dialog_drives_angel_echo_and_subtitle_without_early_expiry() {
+        let mut q = crate::audio::DialogQueueState::new();
+        let _ = q.enqueue(
+            crate::audio::DialogLineRequest {
+                line_id: 1,
+                speaker: "Claptrap".to_string(),
+                subtitle_text: "Synthetic follow line".to_string(),
+                portrait_hint: None,
+                wem_source_id: None,
+                event_name: Some("VO_SYNTH_FOLLOW".to_string()),
+                is_echo: false,
+                priority: 92,
+                fallback_duration_sec: 4.5,
+            },
+            None,
+        );
+        let _ = q.enqueue(
+            crate::audio::DialogLineRequest {
+                line_id: 2,
+                speaker: "Angel".to_string(),
+                subtitle_text: "Synthetic angel echo line".to_string(),
+                portrait_hint: Some("Echo-Angel".to_string()),
+                wem_source_id: None,
+                event_name: Some("VO_SYNTH_ANGEL".to_string()),
+                is_echo: true,
+                priority: 90,
+                fallback_duration_sec: 8.5,
+            },
+            None,
+        );
+
+        // While Claptrap speaks in person (non-ECHO), ECHO banner stays hidden even if fallback says active.
+        let stale_fallback = EchoCallerHudState {
+            caller_name: "Angel".to_string(),
+            portrait_url: None,
+            static_interference: false,
+            active: true,
+        };
+        let (echo_0, sub_0, dur_0) = resolve_live_echo_and_subtitle(
+            true,
+            true,
+            q.active_dialog(),
+            q.pending_count() > 0,
+            Some(&stale_fallback),
+            Some(("Angel".to_string(), "Stale".to_string())),
+        );
+        assert!(echo_0.is_none(), "non-ECHO speaker must not raise Angel's ECHO banner");
+        assert_eq!(sub_0, Some(("Claptrap".to_string(), "Synthetic follow line".to_string())));
+        assert_eq!(dur_0, Some(4.5));
+
+        // Advance past Claptrap's 4.5s line: Angel promotes automatically even when fallback has expired (None).
+        let _ = q.advance(4.6);
+        let (echo_1, sub_1, dur_1) = resolve_live_echo_and_subtitle(
+            true,
+            true,
+            q.active_dialog(),
+            q.pending_count() > 0,
+            None,
+            None,
+        );
+        let echo_1 = echo_1.expect("Angel ECHO banner must appear as soon as Angel starts on VoiceOverBus");
+        assert_eq!(echo_1.caller_name, "Angel");
+        assert!(echo_1.active);
+        assert!(echo_1.portrait_url.as_deref().is_some_and(|u| u.ends_with(".swf")));
+        assert_eq!(sub_1, Some(("Angel".to_string(), "Synthetic angel echo line".to_string())));
+        assert_eq!(dur_1, Some(8.5));
+
+        // Advance past Angel's full 8.5s clip: ECHO clears cleanly even if a fallback banner still lingers.
+        let _ = q.advance(9.0);
+        let (echo_2, _, _) = resolve_live_echo_and_subtitle(
+            true,
+            true,
+            q.active_dialog(),
+            q.pending_count() > 0,
+            Some(&stale_fallback),
+            None,
+        );
+        assert!(echo_2.is_none(), "finished Wwise ECHO must not be resurrected by stale fallback");
+
+        // Headless/no-audio fallback still works when audio_attached == false.
+        let (echo_hl, sub_hl, dur_hl) = resolve_live_echo_and_subtitle(
+            false,
+            false,
+            None,
+            false,
+            Some(&stale_fallback),
+            Some(("Angel".to_string(), "Headless line".to_string())),
+        );
+        assert_eq!(echo_hl.as_ref().map(|e| e.caller_name.as_str()), Some("Angel"));
+        assert_eq!(sub_hl, Some(("Angel".to_string(), "Headless line".to_string())));
+        assert!(dur_hl.is_none());
+    }
+}
+
+/// Maps ActionScript `ExternalInterface.call("PlaySpecialUISound", "<name>")` cues (e.g.,
+/// `"BootupLong"` / `"BootupGeneric"` from `UI_HUD/HUD.swf` `p1.init`) onto real cooked Wwise
+/// events in `Startup.upk` (UNVERIFIED live gain/routing).
+fn wwise_event_for_special_ui_sound(name: &str) -> Option<&'static str> {
+    if name.eq_ignore_ascii_case("BootupLong")
+        || name.eq_ignore_ascii_case("BootupShort")
+        || name.eq_ignore_ascii_case("BootupGeneric")
+    {
+        Some("Ak_Play_UI_HUD_Initialize_Sequence")
+    } else {
+        None
+    }
+}
+
+/// Pure helper resolving HUD `(echo_caller, dialog_subtitle, dialog_subtitle_duration_sec)` from the
+/// live [`crate::audio::ActiveDialogLine`] when audio is attached, falling back to `EarlyCampaignController`
+/// timers only in headless/no-audio runs (UNVERIFIED host sync).
+fn resolve_live_echo_and_subtitle(
+    audio_attached: bool,
+    audio_saw_story_dialog: bool,
+    live_line: Option<&crate::audio::ActiveDialogLine>,
+    live_pending: bool,
+    fallback_echo: Option<&EchoCallerHudState>,
+    fallback_subtitle: Option<(String, String)>,
+) -> (
+    Option<EchoCallerHudState>,
+    Option<(String, String)>,
+    Option<f32>,
+) {
+    if audio_attached {
+        if let Some(line) = live_line {
+            let echo = line.is_echo.then(|| EchoCallerHudState {
+                caller_name: line.speaker.clone(),
+                portrait_url: Some(ow_assets::swf_movie::resolve_echo_portrait_url(
+                    line.portrait_hint.as_deref().unwrap_or(&line.speaker),
+                )),
+                static_interference: false,
+                active: true,
+            });
+            let subtitle = (!line.subtitle_text.trim().is_empty())
+                .then(|| (line.speaker.clone(), line.subtitle_text.clone()));
+            let duration = (line.total_duration_sec.is_finite() && line.total_duration_sec > 0.0)
+                .then_some(line.total_duration_sec);
+            return (echo, subtitle, duration);
+        }
+        if live_pending || audio_saw_story_dialog {
+            return (None, fallback_subtitle, None);
+        }
+    }
+    (fallback_echo.cloned(), fallback_subtitle, None)
 }
 
 /// Computes the vertical ceiling (`y` in pixels) above which `+XP` popups and level-up banners

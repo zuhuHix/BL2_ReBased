@@ -960,7 +960,12 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             // scale mist by `globals.params.x` (exposure) and remove the excess horizon blue lift
             // without inflating R/G linear luminance before `Tonemapper_Customizable`'s pow(c, 1/2.2)
             // toe, then return smoothly to the shared horizon haze as actors recede (UNVERIFIED).
-            let near_weight = twilight * (1.0 - smoothstep(0.35, 0.80, fog.factor));
+            // Keep near-range tempering active whenever a Kismet-locked HDR-blue height-fog layer
+            // (`fog.color.b >> max(r, g)`) is present, even after Day/Night advances out of twilight
+            // into warm sunrise/daytime (`UNVERIFIED` host guard).
+            let hdr_blue_fog = smoothstep(0.60, 1.40, fog.color.b - max(fog.color.r, fog.color.g));
+            let fog_guard = max(twilight, hdr_blue_fog);
+            let near_weight = fog_guard * (1.0 - smoothstep(0.35, 0.80, fog.factor));
             let exposed_fog = fog.color * clamp(globals.params.x, 0.15, 1.0);
             let blue_excess = max(exposed_fog.b - max(exposed_fog.r, exposed_fog.g), 0.0);
             let mist = exposed_fog + blue_excess * vec3<f32>(0.042, 0.020, -0.77);

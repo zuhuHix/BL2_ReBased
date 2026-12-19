@@ -2075,9 +2075,10 @@ fn has_class(vm: &Vm, path: &str) -> Option<ClassId> {
 //   **UNVERIFIED** in the running game.
 // ---------------------------------------------------------------------------------------------------------------
 
-/// Minimum forward-cone cosine for [`LootContainerRegistry::nearest_closed_in_range`] (~38.7 deg half-angle;
+/// Minimum forward-cone cosine for [`LootContainerRegistry::nearest_closed_in_range`] (~23.1 deg half-angle;
+/// tight enough that looking down at an opened chest does not reach past it to closed wall lockers off-axis;
 /// **UNVERIFIED** host stand-in).
-pub const LOOT_CONTAINER_AIM_CONE_MIN_DOT: f32 = 0.78;
+pub const LOOT_CONTAINER_AIM_CONE_MIN_DOT: f32 = 0.92;
 
 /// Vertical aim center offset (uu) above a container's floor origin when testing player aim rays/cones
 /// (**UNVERIFIED** host stand-in).
@@ -2135,15 +2136,29 @@ impl LootContainerKind {
         }
     }
 
-    /// Lid/door open animation duration in seconds (**UNVERIFIED** host stand-in).
+    /// Cooked Borderlands 2 `Open` `AnimSequence` duration in seconds for this container's primary
+    /// archetype (`Glacial_P.upk` / `Glacial_Dynamic.upk` / `Startup.upk`; live-game playback
+    /// rate overrides remain **UNVERIFIED**).
+    ///
+    /// Prefer [`LootContainer::open_duration_s`] or [`LootContainerMeshHint::open_duration_s`] when
+    /// the exact skeletal archetype (`HyperionAmmo` vs `DahlAmmo`, `HyperionChest` vs
+    /// `TreasureChest`, `Dumpster` vs `Toilet` vs `BullymongPile`, etc.) is known.
     pub const fn open_duration_s(&self) -> f32 {
         match self {
-            LootContainerKind::GoldenChest => 0.70,
-            LootContainerKind::RedWeaponChest | LootContainerKind::WhiteWeaponChest => 0.55,
-            LootContainerKind::AmmoCrate | LootContainerKind::Locker => 0.35,
-            LootContainerKind::MoneyBox => 0.30,
-            LootContainerKind::CardboardBox => 0.25,
-            LootContainerKind::TrashPile => 0.20,
+            // `Anim_TreasureChest` `Open`: 60 frames @ 16.35 fps (`SequenceLength = 3.6697s`, clip = 3.6086s).
+            LootContainerKind::GoldenChest | LootContainerKind::WhiteWeaponChest => 3.6086,
+            // `Anim_HyperionChest` `Open`: 73 frames @ 30.00 fps (`SequenceLength = 2.4333s`, clip = 2.4000s).
+            LootContainerKind::RedWeaponChest => 2.40,
+            // `Anim_HyperionAmmoLocker` `Open`: 50 frames @ 30.00 fps (`SequenceLength = 1.6667s`, clip = 1.6333s).
+            LootContainerKind::AmmoCrate => 1.6333,
+            // `Anim_StorageLocker` `Open`: 16 frames @ 30.00 fps (`SequenceLength = 0.5333s`, clip = 0.5000s).
+            LootContainerKind::Locker => 0.50,
+            // `Anim_StrongBox` `Open`: 27 frames @ 30.00 fps (`SequenceLength = 0.9000s`, clip = 0.8667s).
+            LootContainerKind::MoneyBox => 0.8667,
+            // `Anim_CardboardBox` `Open`: 26 frames @ 30.00 fps (`SequenceLength = 0.8667s`, clip = 0.8333s).
+            LootContainerKind::CardboardBox => 0.8333,
+            // `Anim_BullymongPile` `Open`: 151 frames @ 30.00 fps (`SequenceLength = 5.0333s`, clip = 5.0000s).
+            LootContainerKind::TrashPile => 5.00,
         }
     }
 
@@ -2299,6 +2314,219 @@ impl LootContainerMeshHint {
         }
     }
 
+    /// Exact cooked `Open` `AnimSequence` clip duration `(NumFrames - 1) / FrameRate` in seconds
+    /// measured from `Glacial_P.upk` / `Glacial_Dynamic.upk` / `Startup.upk` (runtime playback
+    /// rate overrides remain **UNVERIFIED**).
+    pub const fn open_duration_s(self) -> f32 {
+        match self {
+            Self::BullymongPile => 5.00,
+            Self::CardboardBox => 0.8333,
+            Self::CashBox => 0.7667,
+            Self::DahlAmmo => 1.20,
+            Self::Dumpster => 0.80,
+            Self::HyperionAmmo => 1.6333,
+            Self::HyperionChest => 2.40,
+            Self::HyperionMinibox => 1.2333,
+            Self::HyperionSmallBox => 2.00,
+            Self::Mailbox => 1.2667,
+            Self::StorageLocker => 0.50,
+            Self::StrongBox => 0.8667,
+            Self::Toilet => 0.4667,
+            Self::TreasureChest => 3.6086,
+        }
+    }
+
+    /// Fallback local `(offset_uu, local_yaw_deg, pitch_deg)` on the fully-open container tray for
+    /// `socket_name` when no live [`crate::loot_meshes::ContainerSocketPoseTable`] is loaded (such
+    /// as in synthetic unit tests or before cooked skeletons finish loading).
+    ///
+    /// Coordinates match the cooked `open_fraction = 1.0` `SkeletalMeshSocket` poses audited from
+    /// `Glacial_P.upk` / `Glacial_Dynamic.upk` / `Startup.upk` so perched drops always land cleanly
+    /// on top of each unfolded tray rather than bunching inside the closed chassis (**UNVERIFIED**
+    /// runtime parity).
+    pub fn fallback_socket_local_pose(
+        self,
+        socket_name: Option<&str>,
+        idx: usize,
+        count: usize,
+    ) -> ([f32; 3], f32, f32) {
+        let sock = socket_name.unwrap_or("").trim();
+        let eq = |name: &str| sock.eq_ignore_ascii_case(name);
+        match self {
+            // `Skel_HyperionAmmoLocker` (chassis z = 0..62.4 uu):
+            // Trey02 (right wing, y ≈ +67), Trey01 (left wing, y ≈ -61.5), Trey03 (center raised).
+            Self::HyperionAmmo => {
+                if eq("Ammo3") {
+                    ([20.2, 67.3, 60.8], 90.0, 0.0)
+                } else if eq("Ammo4") {
+                    ([-11.0, 66.8, 60.8], 90.0, 0.0)
+                } else if eq("Ammo5") {
+                    ([-7.5, -61.7, 60.8], 270.0, 0.0)
+                } else if eq("Ammo6") {
+                    ([21.2, -61.2, 60.8], 270.0, 0.0)
+                } else if eq("health1") {
+                    ([-11.7, 0.7, 58.1], 270.0, 0.0)
+                } else if eq("Health2") {
+                    ([12.0, 2.2, 52.6], 270.0, 0.0)
+                } else {
+                    const SLOTS: [([f32; 3], f32); 6] = [
+                        ([20.2, 67.3, 60.8], 90.0),
+                        ([-11.0, 66.8, 60.8], 90.0),
+                        ([-7.5, -61.7, 60.8], 270.0),
+                        ([21.2, -61.2, 60.8], 270.0),
+                        ([-11.7, 0.7, 58.1], 270.0),
+                        ([12.0, 2.2, 52.6], 270.0),
+                    ];
+                    let (p, y) = SLOTS[idx % SLOTS.len()];
+                    (p, y, 0.0)
+                }
+            }
+            // `Skel_DahlChest_Ammo`: 2x3 ammo tray at z = 44.0 uu.
+            Self::DahlAmmo => {
+                if eq("Ammo1") {
+                    ([-13.1, 0.0, 44.0], 270.6, 0.0)
+                } else if eq("Ammo2") {
+                    ([16.0, 43.1, 44.0], 270.6, 0.0)
+                } else if eq("Ammo3") {
+                    ([16.8, -40.9, 44.0], 270.6, 0.0)
+                } else if eq("Ammo4") {
+                    ([16.5, 0.1, 44.0], 270.6, 0.0)
+                } else if eq("Ammo5") {
+                    ([-13.3, -42.3, 44.0], 270.6, 0.0)
+                } else if eq("Ammo6") {
+                    ([-14.2, 42.2, 44.0], 270.6, 0.0)
+                } else {
+                    const SLOTS: [[f32; 3]; 6] = [
+                        [-13.1, 0.0, 44.0],
+                        [16.0, 43.1, 44.0],
+                        [16.8, -40.9, 44.0],
+                        [16.5, 0.1, 44.0],
+                        [-13.3, -42.3, 44.0],
+                        [-14.2, 42.2, 44.0],
+                    ];
+                    (SLOTS[idx % SLOTS.len()], 270.6, 0.0)
+                }
+            }
+            // `Skel_StorageLocker` (tall locker z = 0..184.4 uu): shelf sockets at z = 61..98 uu.
+            Self::StorageLocker => {
+                if eq("Ammo1") {
+                    ([1.2, 5.8, 61.5], 3.5, 0.0)
+                } else if eq("Gun1") {
+                    ([1.2, -4.6, 97.7], 90.0, 0.0)
+                } else if eq("Shield") {
+                    ([6.4, -4.6, 97.7], 90.0, 0.0)
+                } else if eq("Grenade") {
+                    ([-5.7, -7.6, 66.7], 329.6, 0.0)
+                } else {
+                    let z = if idx % 2 == 0 { 61.5 } else { 97.7 };
+                    ([1.2, 0.0, z], 0.0, 0.0)
+                }
+            }
+            // `Skel_HyperionMiscLocker` (chassis z = 0..36 uu; `Table` bone rises to z = 49.35 uu).
+            Self::HyperionMinibox => ([0.2, 0.0, 49.3], 0.0, 0.0),
+            // `Skel_Hyperion_Misc2`: `Shelf` slides forward to x ≈ +37.2 uu across 3 shelf levels.
+            Self::HyperionSmallBox => {
+                if eq("Ammo1") {
+                    ([37.2, 1.2, 38.3], 90.0, 0.0)
+                } else if eq("Ammo2") {
+                    ([37.2, -0.8, 61.1], 270.9, 0.0)
+                } else if eq("Ammo3") {
+                    ([37.2, -1.0, 16.6], 271.2, 0.0)
+                } else {
+                    const SLOTS: [[f32; 3]; 3] = [
+                        [37.2, 1.2, 38.3],
+                        [37.2, -0.8, 61.1],
+                        [37.2, -1.0, 16.6],
+                    ];
+                    (SLOTS[idx % SLOTS.len()], 90.0, 0.0)
+                }
+            }
+            // `Skel_HyperionChest` (chassis z = 0..87.1 uu; unfolded panels at z = 94..164 uu).
+            Self::HyperionChest => {
+                if eq("Gun1") {
+                    ([34.3, -15.3, 94.4], 163.6, 0.0)
+                } else if eq("Gun2") {
+                    ([-19.6, 76.1, 109.7], 359.8, 0.0)
+                } else if eq("Ammo1") {
+                    ([-12.6, -95.4, 106.2], 282.5, 0.0)
+                } else if eq("Ammo2") {
+                    ([-5.3, -128.1, 105.5], 282.5, 0.0)
+                } else if eq("Ammo3") {
+                    ([-0.4, 159.4, 120.3], 96.7, 0.0)
+                } else if eq("Ammo4") {
+                    ([-1.0, 164.6, 163.9], 96.7, 0.0)
+                } else if eq("Grenade1") {
+                    ([-16.6, -147.6, 119.1], 291.3, 0.0)
+                } else if eq("Grenade2") {
+                    ([-30.2, -86.2, 119.5], 282.5, 0.0)
+                } else {
+                    let spread = spread_centered(idx, count, 48.0);
+                    ([0.0, spread, 96.0], 0.0, 0.0)
+                }
+            }
+            // `Skel_TreasureChest` (chassis z = 0..71.9 uu; raised bottom + left/right side shelves).
+            Self::TreasureChest => {
+                if eq("Gun1") {
+                    ([40.0, -5.6, 85.6], 269.9, 0.0)
+                } else if eq("Gun2") {
+                    ([-40.0, 20.3, 70.7], 89.9, 0.0)
+                } else if eq("Ammo1") {
+                    ([-166.5, -11.2, 96.1], 0.0, 0.0)
+                } else if eq("Ammo2") {
+                    ([-128.6, -8.2, 94.3], 0.0, 0.0)
+                } else if eq("Ammo3") {
+                    ([-166.1, 16.8, 79.9], 0.0, 0.0)
+                } else if eq("Ammo4") {
+                    ([-129.0, 23.2, 76.2], 0.0, 0.0)
+                } else if eq("Grenade1") {
+                    ([127.1, -8.8, 94.3], 0.0, 0.0)
+                } else if eq("Grenade2") {
+                    ([164.5, -10.1, 95.0], 0.0, 0.0)
+                } else if eq("Grenade3") {
+                    ([127.0, 20.6, 77.3], 1.5, 0.0)
+                } else if eq("Grenade4") {
+                    ([164.5, 19.3, 78.0], 0.0, 0.0)
+                } else {
+                    let spread = spread_centered(idx, count, 64.0);
+                    ([spread, 0.0, 82.0], 0.0, 0.0)
+                }
+            }
+            // `Skel_Dumpster` (chassis z = 0..110.4 uu; interior rim shelf at z = 83..94 uu).
+            Self::Dumpster => {
+                if eq("Ammo1") {
+                    ([-70.2, -24.2, 83.6], 132.0, 0.0)
+                } else if eq("Ammo2") {
+                    ([61.6, 16.3, 90.0], 1.3, 0.0)
+                } else if eq("Gun1") {
+                    ([-25.2, 9.1, 93.1], 69.4, 0.0)
+                } else if eq("Gun2") {
+                    ([24.8, 7.1, 93.8], 286.0, 0.0)
+                } else {
+                    let spread = spread_centered(idx, count, 50.0);
+                    ([spread, 0.0, 88.0], 0.0, 0.0)
+                }
+            }
+            // `Skel_Mailbox` (post + box z = -16.3..138.3 uu; compartment floor at z = 96.8 uu).
+            Self::Mailbox => ([5.1, 2.5, 96.8], 91.1, 0.0),
+            // `Skel_Toilet` (z = 0..68.6 uu; seat/bowl socket at z = 19.6 uu).
+            Self::Toilet => ([0.5, 4.7, 19.6], 156.3, 0.0),
+            // `Skel_StrongBox` (z = -0.1..46.2 uu; interior base socket at z ≈ 3.75..4.0 uu).
+            Self::StrongBox => ([0.0, 0.0, 4.0], 0.0, 0.0),
+            // `Skel_CashBox` (z = 0..23.4 uu; interior tray socket at z ≈ 2.5 uu).
+            Self::CashBox => ([0.0, 0.0, 2.5], 0.0, 0.0),
+            // `Skel_CardboardBox` (z = 0..20.4 uu; hollow box floor at z = 1.0..5.2 uu).
+            Self::CardboardBox => {
+                if eq("Gun") {
+                    ([-0.2, 0.1, 5.2], 1.6, 0.0)
+                } else {
+                    ([0.3, 0.1, 1.0], 1.6, 0.0)
+                }
+            }
+            // `Skel_BullymongPile` ejects drops rather than perching; fallback stays above ground.
+            Self::BullymongPile => ([0.0, 0.0, 20.0], 0.0, 0.0),
+        }
+    }
+
     /// Returns `true` when this lootable container archetype can be smashed open by melee or
     /// gunfire in addition to `[E]` (e.g. Bullymong piles; **UNVERIFIED** live-game trigger parity).
     pub const fn is_smashable(self) -> bool {
@@ -2433,6 +2661,15 @@ fn ease_out_cubic(t: f32) -> f32 {
     (1.0 - u * u * u).clamp(0.0, 1.0)
 }
 
+fn spread_centered(idx: usize, count: usize, half_span: f32) -> f32 {
+    if count <= 1 {
+        0.0
+    } else {
+        let t = (idx as f32) / ((count - 1) as f32) * 2.0 - 1.0;
+        t * half_span
+    }
+}
+
 /// Extracted static placement data for one interactive loot container in a map package.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LootContainerPlacement {
@@ -2471,13 +2708,24 @@ impl LootContainer {
         self.kind.open_prompt()
     }
 
+    /// Exact cooked `Open` `AnimSequence` duration in seconds for this container's skeletal
+    /// archetype (uses [`LootContainerKind::GoldenChest`] `3.6086 s` for the Sanctuary Golden
+    /// Chest and [`LootContainerMeshHint::open_duration_s`] for every other archetype).
+    pub const fn open_duration_s(&self) -> f32 {
+        if matches!(self.kind, LootContainerKind::GoldenChest) {
+            LootContainerKind::GoldenChest.open_duration_s()
+        } else {
+            self.mesh_hint.open_duration_s()
+        }
+    }
+
     /// Linear un-eased open progress in `0.0..=1.0`, NaN-safe and clamped.
     fn raw_open_fraction(&self, now_s: f64) -> f32 {
         match self.state {
             LootContainerOpenState::Closed => 0.0,
             LootContainerOpenState::Open => 1.0,
             LootContainerOpenState::Opening(elapsed_s) => {
-                let dur = self.kind.open_duration_s();
+                let dur = self.open_duration_s();
                 if !elapsed_s.is_finite() || !dur.is_finite() || dur <= 0.0 {
                     0.0
                 } else {
@@ -2485,7 +2733,7 @@ impl LootContainer {
                 }
             }
             LootContainerOpenState::OpeningSince(started_s) => {
-                let dur = f64::from(self.kind.open_duration_s());
+                let dur = f64::from(self.open_duration_s());
                 if !now_s.is_finite() || !started_s.is_finite() || !dur.is_finite() || dur <= 0.0 {
                     0.0
                 } else {
@@ -2503,13 +2751,24 @@ impl LootContainer {
     /// Backwards-compatible linear normalized lid open progress in `0.0..=1.0` (`0.0` closed -> `1.0` open).
     ///
     /// For containers opened via [`LootContainerRegistry::open_container_at`] (`OpeningSince`), prefer
-    /// [`Self::lid_open_fraction_at`] with the current world timestamp `now_s`.
+    /// [`Self::linear_open_fraction_at`] (for cooked skeletal `Open` clips) or
+    /// [`Self::lid_open_fraction_at`] (for eased procedural lid pitch) with the current world
+    /// timestamp `now_s`.
     pub fn lid_open_fraction(&self) -> f32 {
         self.raw_open_fraction(0.0)
     }
 
+    /// Exact linear cooked animation open progress in `0.0..=1.0` (`0.0` closed -> `1.0` open over
+    /// [`Self::open_duration_s`], NaN-safe and clamped).
+    ///
+    /// Cooked UE3 `Open` `AnimSequence` clips already bake artist easing into their keyframes, so
+    /// skeletal container playback and socket tracking advance linearly with world time.
+    pub fn linear_open_fraction_at(&self, now_s: f64) -> f32 {
+        self.raw_open_fraction(now_s)
+    }
+
     /// Smooth ease-out lid/door open progress in `0.0..=1.0` (`0.0` closed -> `1.0` open over
-    /// `kind.open_duration_s()`, NaN-safe and clamped; **UNVERIFIED** host stand-in).
+    /// [`Self::open_duration_s`], NaN-safe and clamped; **UNVERIFIED** host stand-in).
     pub fn lid_open_fraction_at(&self, now_s: f64) -> f32 {
         ease_out_cubic(self.raw_open_fraction(now_s))
     }
@@ -2527,17 +2786,22 @@ impl LootContainer {
     }
 
     /// Computes a [`LootContainerTransformUpdate`] snapshot for this container at `now_s`.
+    ///
+    /// Emits exact 1:1 linear `lid_open_fraction` so GPU skeletal `Open` clips play at their
+    /// authentic cooked `SequenceLength` speed (without triple-speed cubic easing), while keeping
+    /// `lid_pitch_rad` and `glow_intensity` smooth-eased.
     pub fn transform_update(&self, now_s: f64) -> LootContainerTransformUpdate {
-        let lid_open_fraction = self.lid_open_fraction_at(now_s);
-        let lid_pitch_rad = lid_open_fraction * self.kind.max_lid_pitch_rad();
-        let glow_intensity = self.kind.glow_intensity_at(lid_open_fraction);
+        let linear_frac = self.raw_open_fraction(now_s);
+        let eased_frac = ease_out_cubic(linear_frac);
+        let lid_pitch_rad = eased_frac * self.kind.max_lid_pitch_rad();
+        let glow_intensity = self.kind.glow_intensity_at(eased_frac);
         LootContainerTransformUpdate {
             id: self.id,
             kind: self.kind,
             mesh_hint: self.mesh_hint,
             pos: self.pos,
             yaw_rad: self.yaw_rad,
-            lid_open_fraction,
+            lid_open_fraction: linear_frac,
             lid_pitch_rad,
             glow_intensity,
         }
@@ -3150,14 +3414,18 @@ impl LootContainerRegistry {
                     is_perched: false,
                 });
             } else {
-                // Stationary container shelf placement: zero launch velocity, perched inside
-                // container with exact cooked `attachment_socket` (fallback origin sits neatly
-                // on the container's interior shelf when skeletal socket poses are unavailable).
-                let shelf_lat = spread_t * 12.0;
+                // Stationary container shelf placement: zero launch velocity, perched on the
+                // container's cooked `attachment_socket` tray pose (`open_fraction = 1.0` fallback
+                // when no live skeletal `ContainerSocketPoseTable` overrides the pose).
+                let (local_off, _local_yaw_deg, _local_pitch_deg) =
+                    mesh_hint.fallback_socket_local_pose(attachment_socket, idx, count);
+                let lx = f64::from(local_off[0]);
+                let ly = f64::from(local_off[1]);
+                let lz = f64::from(local_off[2]);
                 let origin = [
-                    (f64::from(pos[0]) + right_x * shelf_lat) as f32,
-                    (f64::from(pos[1]) + right_y * shelf_lat) as f32,
-                    (f64::from(pos[2]) + z_off) as f32,
+                    (f64::from(pos[0]) + fwd_x * lx + right_x * ly) as f32,
+                    (f64::from(pos[1]) + fwd_y * lx + right_y * ly) as f32,
+                    (f64::from(pos[2]) + lz) as f32,
                 ];
                 drops.push(ContainerLootDropSpec {
                     origin,
@@ -3190,8 +3458,42 @@ impl LootContainerRegistry {
         Some(drops)
     }
 
+    /// Opens closed container `id` at world timestamp `now_s` and overrides each perched drop's
+    /// `origin` with the exact world position returned by `eval_socket(mesh_hint, pos, yaw_rad,
+    /// socket_name)` (e.g. backed by [`crate::loot_meshes::ContainerSocketPoseTable`]).
+    ///
+    /// Falls back cleanly to [`LootContainerMeshHint::fallback_socket_local_pose`] whenever
+    /// `eval_socket` returns `None` or a non-finite coordinate.
+    pub fn open_container_at_with_socket_pose<F>(
+        &mut self,
+        id: u32,
+        player_level: u8,
+        rng_seed: u64,
+        now_s: f64,
+        mut eval_socket: F,
+    ) -> Option<Vec<ContainerLootDropSpec>>
+    where
+        F: FnMut(LootContainerMeshHint, [f32; 3], f32, &str) -> Option<[f32; 3]>,
+    {
+        let (mesh_hint, pos, yaw_rad) = {
+            let c = self.get(id)?;
+            (c.mesh_hint, c.pos, c.yaw_rad)
+        };
+        let mut drops = self.open_container_at(id, player_level, rng_seed, now_s)?;
+        for drop in &mut drops {
+            if drop.is_perched
+                && let Some(sock) = drop.attachment_socket
+                && let Some(sock_pos) = eval_socket(mesh_hint, pos, yaw_rad, sock)
+                && sock_pos.iter().all(|v| v.is_finite())
+            {
+                drop.origin = sock_pos;
+            }
+        }
+        Some(drops)
+    }
+
     /// Advances all [`LootContainerOpenState::Opening`] animations smoothly by `dt` seconds, transitioning to
-    /// [`LootContainerOpenState::Open`] once [`LootContainerKind::open_duration_s`] elapses.
+    /// [`LootContainerOpenState::Open`] once [`LootContainer::open_duration_s`] elapses.
     ///
     /// Ignores non-finite or non-positive `dt`.
     pub fn step(&mut self, dt: f32) {
@@ -3200,7 +3502,7 @@ impl LootContainerRegistry {
         }
         for c in &mut self.containers {
             if let LootContainerOpenState::Opening(elapsed_s) = c.state {
-                let dur = c.kind.open_duration_s();
+                let dur = c.open_duration_s();
                 let base = if elapsed_s.is_finite() && elapsed_s >= 0.0 {
                     elapsed_s
                 } else {
@@ -3230,7 +3532,7 @@ impl LootContainerRegistry {
         let mut finished = 0usize;
         for c in &mut self.containers {
             if let LootContainerOpenState::OpeningSince(started_s) = c.state {
-                let dur = f64::from(c.kind.open_duration_s());
+                let dur = f64::from(c.open_duration_s());
                 if !started_s.is_finite() || !dur.is_finite() || dur <= 0.0 {
                     c.state = LootContainerOpenState::Open;
                     finished += 1;
@@ -3248,10 +3550,16 @@ impl LootContainerRegistry {
 
     /// Returns linear normalized lid open progress (`0.0..=1.0`) for container `id` (`0.0` if unknown or closed).
     ///
-    /// For containers opened via [`Self::open_container_at`], call [`Self::lid_open_fraction_at`] (or finalize
-    /// via [`Self::step_at`]).
+    /// For containers opened via [`Self::open_container_at`], call [`Self::linear_open_fraction_at`]
+    /// or [`Self::lid_open_fraction_at`] (or finalize via [`Self::step_at`]).
     pub fn lid_open_fraction(&self, id: u32) -> f32 {
         self.get(id).map_or(0.0, LootContainer::lid_open_fraction)
+    }
+
+    /// Returns exact linear cooked animation open progress (`0.0..=1.0`) for container `id` at
+    /// world time `now_s`.
+    pub fn linear_open_fraction_at(&self, id: u32, now_s: f64) -> f32 {
+        self.get(id).map_or(0.0, |c| c.linear_open_fraction_at(now_s))
     }
 
     /// Returns smooth eased lid open progress (`0.0..=1.0`) for container `id` at world time `now_s`.
@@ -4783,12 +5091,12 @@ mod loot_container_tests {
         assert!(!red.loot_spawned);
         assert_eq!(red.kind.display_name(), "Red Weapon Chest");
         assert_eq!(red.kind.open_prompt(), "[E] OPEN WEAPON CHEST");
-        assert_eq!(red.kind.open_duration_s(), 0.55);
+        assert!((red.kind.open_duration_s() - 2.40).abs() < 1e-4);
 
         let ammo = &reg.containers()[2];
         assert_eq!(ammo.kind, LootContainerKind::AmmoCrate);
         assert_eq!(ammo.kind.open_prompt(), "[E] OPEN AMMO CRATE");
-        assert_eq!(ammo.kind.open_duration_s(), 0.35);
+        assert!((ammo.kind.open_duration_s() - 1.6333).abs() < 1e-4);
     }
 
     #[test]
@@ -4909,20 +5217,23 @@ mod loot_container_tests {
         assert_eq!(reg.lid_open_fraction(1), 0.0);
 
         // Double-open refusal does not reset progress or spawn duplicate drops.
-        reg.step(0.275);
+        let red_dur = LootContainerKind::RedWeaponChest.open_duration_s();
+        let ammo_dur = LootContainerKind::AmmoCrate.open_duration_s();
+        let half_red = red_dur * 0.5;
+        reg.step(half_red);
         assert!((reg.lid_open_fraction(1) - 0.5).abs() < 1e-4);
         assert!(reg.open_container(1, 8, 1234).is_none());
         assert!((reg.lid_open_fraction(1) - 0.5).abs() < 1e-4);
 
-        // Open the ammo crate (0.35s) mid-way through chest opening and finish both.
+        // Open the ammo crate (cooked 1.6333s) mid-way through chest opening (cooked 2.40s) and finish both.
         assert!(reg.open_container(2, 8, 1234).is_some());
-        reg.step(0.275);
+        reg.step(half_red);
         assert_eq!(reg.get(1).unwrap().state, LootContainerOpenState::Open);
         assert_eq!(reg.lid_open_fraction(1), 1.0);
         assert!(matches!(reg.get(2).unwrap().state, LootContainerOpenState::Opening(_)));
-        assert!((reg.lid_open_fraction(2) - (0.275 / 0.35)).abs() < 1e-3);
+        assert!((reg.lid_open_fraction(2) - (half_red / ammo_dur)).abs() < 1e-3);
 
-        reg.step(0.10);
+        reg.step(ammo_dur);
         assert_eq!(reg.get(2).unwrap().state, LootContainerOpenState::Open);
         assert_eq!(reg.lid_open_fraction(2), 1.0);
         assert!(reg.open_container(2, 8, 1234).is_none());
@@ -5323,7 +5634,8 @@ mod loot_container_tests {
         assert_eq!(closed[4].glow_intensity, 0.0);
         assert_eq!(closed[5].glow_intensity, 0.0);
 
-        // Open GoldenChest (id=1, dur=0.70s) at t=10.0 via timestamped open_container_at.
+        // Open GoldenChest (id=1, cooked TreasureChest Open = 3.6086s) at t=10.0 via timestamped open_container_at.
+        let golden_dur = f64::from(LootContainerKind::GoldenChest.open_duration_s());
         let drops = reg.open_container_at(1, 8, 99, 10.0).expect("open golden chest");
         assert_eq!(drops.len(), 2);
 
@@ -5334,29 +5646,33 @@ mod loot_container_tests {
         assert_eq!(g.lid_open_fraction_at(f64::INFINITY), 0.0);
         assert_eq!(g.lid_pitch_rad(f64::NAN), 0.0);
 
-        // Mid-open (50% linear = 0.35s elapsed): cubic ease-out is 1 - 0.5^3 = 0.875 (> 0.5 linear).
-        let mid_frac = g.lid_open_fraction_at(10.35);
-        assert!((mid_frac - 0.875).abs() < 1e-4, "expected 0.875 ease-out, got {mid_frac}");
-        assert!((reg.lid_open_fraction_at(1, 10.35) - 0.875).abs() < 1e-4);
-        let mid_pitch = g.lid_pitch_rad(10.35);
+        // Mid-open (50% linear): linear_open_fraction_at is 0.50; lid_open_fraction_at ease-out is 0.875.
+        let t_mid = 10.0 + golden_dur * 0.5;
+        let t_done = 10.0 + golden_dur + 0.25;
+        assert!((g.linear_open_fraction_at(t_mid) - 0.5).abs() < 1e-4);
+        assert!((reg.linear_open_fraction_at(1, t_mid) - 0.5).abs() < 1e-4);
+        let mid_frac = g.lid_open_fraction_at(t_mid);
+        assert!((mid_frac - 0.875).abs() < 1e-4, "expected 0.875 ease-out, got {mid_frac:?}");
+        assert!((reg.lid_open_fraction_at(1, t_mid) - 0.875).abs() < 1e-4);
+        let mid_pitch = g.lid_pitch_rad(t_mid);
         assert!((mid_pitch - 0.875 * LootContainerKind::GoldenChest.max_lid_pitch_rad()).abs() < 1e-4);
 
         // Monotonic progression from 0.0 -> 1.0 over open_duration_s.
         let mut prev = -1.0_f32;
         for step in 0..=10 {
-            let t = 10.0 + (step as f64) * 0.08;
+            let t = 10.0 + (step as f64) * (golden_dur / 10.0);
             let f = g.lid_open_fraction_at(t);
             assert!(f.is_finite() && (0.0..=1.0).contains(&f));
-            assert!(f >= prev, "ease-out must be monotonic: {prev} -> {f}");
+            assert!(f >= prev, "ease-out must be monotonic: {prev:?} -> {f:?}");
             prev = f;
         }
-        assert_eq!(g.lid_open_fraction_at(11.0), 1.0);
-        assert!((g.lid_pitch_rad(11.0) - LootContainerKind::GoldenChest.max_lid_pitch_rad()).abs() < 1e-5);
+        assert_eq!(g.lid_open_fraction_at(t_done), 1.0);
+        assert!((g.lid_pitch_rad(t_done) - LootContainerKind::GoldenChest.max_lid_pitch_rad()).abs() < 1e-5);
 
         // step_at(now_s) transitions OpeningSince -> Open once open_duration_s elapses.
-        assert_eq!(reg.step_at(10.35), 0);
+        assert_eq!(reg.step_at(t_mid), 0);
         assert!(!reg.get(1).unwrap().is_open());
-        assert_eq!(reg.step_at(11.0), 1);
+        assert_eq!(reg.step_at(t_done), 1);
         assert!(reg.get(1).unwrap().is_open());
         assert_eq!(reg.lid_open_fraction(1), 1.0);
         assert_eq!(reg.get(1).unwrap().lid_open_fraction(), 1.0);
@@ -5365,15 +5681,17 @@ mod loot_container_tests {
         for id in 2..=6 {
             assert!(reg.open_container(id, 8, 77).is_some());
         }
-        reg.step(0.275); // Red chest 50% linear -> 0.875 ease-out; AmmoCrate 78.6% -> ~0.99; Cardboard/Money/Locker >= 78%.
-        let updates = reg.collect_transform_updates(11.0);
+        let red_half = LootContainerKind::RedWeaponChest.open_duration_s() * 0.5;
+        reg.step(red_half); // Red chest 50% linear -> transform_update carries linear 0.50 for 1:1 cooked clip playback.
+        let updates = reg.collect_transform_updates(t_done);
         assert_eq!(updates[0].lid_open_fraction, 1.0);
         assert_eq!(updates[0].glow_intensity, 1.0);
-        assert!((updates[1].lid_open_fraction - 0.875).abs() < 1e-4);
+        assert!((updates[1].lid_open_fraction - 0.5).abs() < 1e-4);
+        assert!((updates[1].lid_pitch_rad - 0.875 * LootContainerKind::RedWeaponChest.max_lid_pitch_rad()).abs() < 1e-4);
         assert!(updates[1].glow_intensity > closed[1].glow_intensity);
         // Distinct realistic open angles across container kinds once fully open.
-        reg.step(1.0);
-        let full = reg.collect_transform_updates(12.0);
+        reg.step(5.0);
+        let full = reg.collect_transform_updates(t_done + 5.0);
         for upd in &full {
             assert_eq!(upd.lid_open_fraction, 1.0);
             assert!(
@@ -5500,6 +5818,113 @@ mod loot_container_tests {
             reg.nearest_closed_smashable_on_segment([0.0, 0.0, 35.0], [160.0, 0.0, 35.0], 85.0),
             None
         );
+    }
+
+    #[test]
+    fn w6_5_cooked_open_durations_and_hyperion_ammo_tray_spread() {
+        // 1. Cooked Open durations match audited AnimSequence lengths (HyperionAmmo > 1.0s, not 0.35s).
+        assert!(
+            LootContainerMeshHint::HyperionAmmo.open_duration_s() > 1.5,
+            "HyperionAmmo cooked Open duration must exceed 1.5s, got {:?}",
+            LootContainerMeshHint::HyperionAmmo.open_duration_s()
+        );
+        assert!(
+            LootContainerKind::AmmoCrate.open_duration_s() > 1.5,
+            "AmmoCrate Open duration must exceed 1.5s, got {:?}",
+            LootContainerKind::AmmoCrate.open_duration_s()
+        );
+        assert!((LootContainerMeshHint::DahlAmmo.open_duration_s() - 1.20).abs() < 1e-3);
+        assert!((LootContainerMeshHint::StorageLocker.open_duration_s() - 0.50).abs() < 1e-3);
+        assert!((LootContainerMeshHint::HyperionChest.open_duration_s() - 2.40).abs() < 1e-3);
+        assert!((LootContainerMeshHint::TreasureChest.open_duration_s() - 3.6086).abs() < 1e-3);
+        assert!((LootContainerMeshHint::HyperionSmallBox.open_duration_s() - 2.00).abs() < 1e-3);
+        assert!((LootContainerMeshHint::HyperionMinibox.open_duration_s() - 1.2333).abs() < 1e-3);
+        for &hint in LootContainerMeshHint::ALL {
+            let d = hint.open_duration_s();
+            assert!(d.is_finite() && d >= 0.45 && d <= 5.5, "unexpected open duration {d:?} for {hint:?}");
+        }
+
+        // 2. HyperionAmmo_AlwaysHealth spawns 6 drops (`Ammo3..6`, `health1`, `Health2`) spread
+        //    cleanly across the 3 unfolded trays (`Trey01`, `Trey02`, `Trey03`) above Z + 50 uu
+        //    with minimum pairwise distance >= 20 uu (NEVER crammed into a +/-12 uu line!).
+        let base_pos = [1000.0_f32, 2000.0, 300.0];
+        let mut reg = LootContainerRegistry::from_placements([LootContainerPlacement {
+            object_path: "Synth.HyperionAmmo_AlwaysHealth_0".into(),
+            kind: LootContainerKind::AmmoCrate,
+            pos: base_pos,
+            yaw_rad: 0.35,
+        }]);
+        let drops = reg.open_container(1, 5, 1337).expect("open HyperionAmmo_AlwaysHealth");
+        assert_eq!(drops.len(), 6, "AlwaysHealth HyperionAmmo must spawn 6 perched drops");
+        let sockets: Vec<Option<&'static str>> = drops.iter().map(|d| d.attachment_socket).collect();
+        assert_eq!(
+            sockets,
+            vec![
+                Some("Ammo3"),
+                Some("Ammo4"),
+                Some("Ammo5"),
+                Some("Ammo6"),
+                Some("health1"),
+                Some("Health2"),
+            ]
+        );
+        for d in &drops {
+            assert!(d.is_perched);
+            assert_eq!(d.velocity, [0.0, 0.0, 0.0]);
+            assert!(
+                d.origin[2] >= base_pos[2] + 50.0,
+                "HyperionAmmo drop {:?} must rest on open tray above Z+50, got z={:?}",
+                d.attachment_socket,
+                d.origin[2]
+            );
+        }
+        let mut min_pair_dist = f64::INFINITY;
+        let mut max_pair_dist = 0.0_f64;
+        for i in 0..drops.len() {
+            for j in (i + 1)..drops.len() {
+                let dx = f64::from(drops[i].origin[0] - drops[j].origin[0]);
+                let dy = f64::from(drops[i].origin[1] - drops[j].origin[1]);
+                let dz = f64::from(drops[i].origin[2] - drops[j].origin[2]);
+                let dist = sqrt_f64(dx * dx + dy * dy + dz * dz);
+                min_pair_dist = min_pair_dist.min(dist);
+                max_pair_dist = max_pair_dist.max(dist);
+            }
+        }
+        assert!(
+            min_pair_dist >= 20.0,
+            "HyperionAmmo tray drops must spread cleanly (>= 20 uu apart), min_pair_dist={min_pair_dist:?}"
+        );
+        assert!(
+            max_pair_dist >= 120.0,
+            "HyperionAmmo drops must span Trey01..Trey02 wings (>= 120 uu), max_pair_dist={max_pair_dist:?}"
+        );
+
+        // 3. DahlAmmo spawns its 2x3 grid at z = base_z + 44 uu with wide spacing, and
+        //    open_container_at_with_socket_pose applies caller-supplied cooked socket poses.
+        let mut dahl_reg = LootContainerRegistry::from_placements([LootContainerPlacement {
+            object_path: "Synth.DahlAmmo_0".into(),
+            kind: LootContainerKind::AmmoCrate,
+            pos: [50.0, 60.0, 10.0],
+            yaw_rad: 0.0,
+        }]);
+        let dahl_drops = dahl_reg
+            .open_container_at_with_socket_pose(1, 5, 42, 100.0, |hint, pos, _yaw, sock| {
+                assert_eq!(hint, LootContainerMeshHint::DahlAmmo);
+                if sock == "Ammo1" {
+                    Some([pos[0] + 1.0, pos[1] + 2.0, pos[2] + 44.5])
+                } else {
+                    None
+                }
+            })
+            .expect("open DahlAmmo");
+        assert!(dahl_drops.len() >= 4);
+        assert_eq!(dahl_drops[0].origin, [51.0, 62.0, 54.5]);
+        for d in &dahl_drops[1..] {
+            assert!((d.origin[2] - 54.0).abs() < 1e-3);
+        }
+        // DahlAmmo uses its own 1.20s cooked Open duration (not HyperionAmmo's 1.6333s).
+        assert_eq!(dahl_reg.get(1).unwrap().open_duration_s(), 1.20);
+        assert!((dahl_reg.linear_open_fraction_at(1, 100.60) - 0.5).abs() < 1e-4);
     }
 }
 
