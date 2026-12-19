@@ -2131,3 +2131,138 @@ fn sol_r5_preview_panic_unwind_leaves_live_store_and_heap_untouched() {
     let p_clip = world.w.prop(thing_cls, "ClipSize").unwrap();
     assert_eq!(world.w.read(cold, PropAddr::scalar(p_clip)).unwrap(), &Value::Int(7));
 }
+
+#[test]
+fn first_in_scan_order_and_owners_skip_unrelated_same_root_packages() {
+    // Build a synthetic package tree where 6 packages share the exact same root package name
+    // `GD_Shared`, plus an unreadable `Broken.upk`:
+    //   - `A_Noise1.upk`, `B_Noise2.upk`, `D_Noise3.upk`, `F_Noise4.upk`: export other objects under `GD_Shared`.
+    //   - `C_Winner.upk`: exports `GD_Shared.Target` with ClipSize = 11.
+    //   - `E_Shadow.upk`: also exports `GD_Shared.Target` with ClipSize = 99.
+    //   - `Z_Broken.upk`: corrupt bytes (unreadable, after `C_Winner` in scan order).
+    let make_pkg = |obj_name: &str, clip: i32| -> Vec<u8> {
+        let mut p = PackageBuilder::new_empty();
+        let (thing, _, _, _, pkg_cls) = class_imports(&mut p);
+        let none = p.none();
+        let root = p.add_export(pkg_cls, "GD_Shared", ints(&[0]));
+        let mut body = ints(&[0]);
+        body.extend(p.int_tag("ClipSize", clip));
+        body.extend_from_slice(&none);
+        let exp = p.add_export(thing, obj_name, body);
+        p.set_outer(exp, root);
+        p.build()
+    };
+
+    let dir = std::env::temp_dir().join(format!("ow-defs-w410-filtered-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let core_bytes = core();
+    let engine_bytes = engine();
+    let noise1 = make_pkg("OtherA", 1);
+    let noise2 = make_pkg("OtherB", 2);
+    let winner = make_pkg("Target", 11);
+    let noise3 = make_pkg("OtherC", 3);
+    let shadow = make_pkg("Target", 99);
+    let noise4 = make_pkg("OtherD", 4);
+    let files: [(&str, &[u8]); 9] = [
+        ("Core.upk", &core_bytes),
+        ("Engine.upk", &engine_bytes),
+        ("A_Noise1.upk", &noise1),
+        ("B_Noise2.upk", &noise2),
+        ("C_Winner.upk", &winner),
+        ("D_Noise3.upk", &noise3),
+        ("E_Shadow.upk", &shadow),
+        ("F_Noise4.upk", &noise4),
+        ("Z_Broken.upk", &[0xDE, 0xAD, 0xBE]),
+    ];
+
+    // 1. `FirstInScanOrder` holder lookup finds `C_Winner` and indexes ONLY `C_Winner` (never
+    //    touching the 4 unrelated `GD_Shared` noise files, `E_Shadow`, or `Z_Broken`).
+    let mut defs = DefStore::from_synthetic(
+        &dir,
+        &files,
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut w = ObjectSpace::new();
+    let target = ObjectPath::parse("GD_Shared.Target").unwrap();
+    let obj = defs.find(&mut w, &target).unwrap().expect("Target found");
+    let clip_prop = defs.key(&mut w, "Core.Thing", "ClipSize").unwrap();
+    assert_eq!(w.read(obj, PropAddr::scalar(clip_prop)).unwrap(), &Value::Int(11));
+
+    let indexed_stems = |defs: &DefStore| -> Vec<String> {
+        let mut s: Vec<String> = defs
+            .handles
+            .borrow()
+            .files
+            .keys()
+            .map(|p| p.file_stem().unwrap().to_string_lossy().into_owned())
+            .collect();
+        s.sort();
+        s
+    };
+    assert_eq!(
+        indexed_stems(&defs),
+        ["C_Winner"],
+        "FirstInScanOrder must only load/index the winning matching candidate file"
+    );
+
+    // 2. `owners()` returns both matching holders in scan order + `Z_Broken` failure, while STILL
+    //    never loading/indexing any of the 4 unrelated same-root noise files.
+    let holders = defs.owners(&target).unwrap();
+    let holder_names: Vec<&str> = holders.holders.iter().map(|o| o.package.as_str()).collect();
+    assert_eq!(holder_names, ["C_Winner", "E_Shadow"]);
+    assert_eq!(holders.failures.len(), 1);
+    assert!(holders.failures[0].file.ends_with("Z_Broken.upk"));
+    assert_eq!(
+        indexed_stems(&defs),
+        ["C_Winner", "E_Shadow", "Z_Broken"],
+        "owners() must skip all unrelated same-root packages and index only matching/unreadable files"
+    );
+
+    // 3. Same-size in-place rewrite invalidates both the global index cache and `FileIndex` cache
+    //    on a fresh `DefStore`.
+    let alt_a = make_pkg("SwapA", 41);
+    let alt_b = make_pkg("SwapB", 42);
+    assert_eq!(alt_a.len(), alt_b.len());
+    let swap_path = dir.join("G_Swap.upk");
+    std::fs::write(&swap_path, &alt_a).unwrap();
+
+    let mut defs1 = DefStore::open(
+        dir.clone(),
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut w1 = ObjectSpace::new();
+    let obj_a = defs1
+        .find(&mut w1, &ObjectPath::parse("GD_Shared.SwapA").unwrap())
+        .unwrap()
+        .expect("SwapA present");
+    let clip1 = defs1.key(&mut w1, "Core.Thing", "ClipSize").unwrap();
+    assert_eq!(w1.read(obj_a, PropAddr::scalar(clip1)).unwrap(), &Value::Int(41));
+
+    // Overwrite in place with exact same byte length (`SwapA` -> `SwapB`).
+    std::fs::write(&swap_path, &alt_b).unwrap();
+    let mut defs2 = DefStore::open(
+        dir.clone(),
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut w2 = ObjectSpace::new();
+    assert_eq!(
+        defs2
+            .find(&mut w2, &ObjectPath::parse("GD_Shared.SwapA").unwrap())
+            .unwrap(),
+        None
+    );
+    let obj_b = defs2
+        .find(&mut w2, &ObjectPath::parse("GD_Shared.SwapB").unwrap())
+        .unwrap()
+        .expect("SwapB present after same-size rewrite");
+    let clip2 = defs2.key(&mut w2, "Core.Thing", "ClipSize").unwrap();
+    assert_eq!(w2.read(obj_b, PropAddr::scalar(clip2)).unwrap(), &Value::Int(42));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

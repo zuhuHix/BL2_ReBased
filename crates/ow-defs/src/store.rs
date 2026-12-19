@@ -143,24 +143,26 @@
 //! stand-ins (decision 2026-11-15-08, architecture section 6.1). The store adds none of its own.
 //!
 //! **Cost.** Under [`IdentityPolicy::FirstInScanOrder`] the first holder lookup builds the package store's global index
-//! (`PackageStore::global_candidates`), which reads every package of the tree once, as the C++ global fallback does on
-//! its first use (about 6.6 s for the 934 files of the installed `CookedPCConsole`, measured locally; since lane
-//! FIX-SCENE-LOAD the store reads them on worker threads, about 1 s for Sanctuary's load). Holder answers are cached
-//! per path. A candidate file a lookup reads is kept only as a list of its export paths; only holders' files stay
-//! loaded in the package store. Since lane FIX-SCENE-LOAD (decision 2026-11-16-68) a path's candidate list is asked of
-//! the package store once per first segment, the first lookup of a segment reads all its candidates' export paths
-//! together on worker threads, a holder file read that way is handed to the package store (`PackageStore::adopt`)
-//! instead of being decoded again, and a loaded definition's slots move into its handle without a walk over the heap
+//! (`PackageStore::global_candidates_matching`), which reads every package of the tree once (with a bounded
+//! process-wide index cache across stores) and records each readable file's 64-bit export-path hashes. Holder answers
+//! are cached per path. Each exact-path lookup asks `PackageStore::global_candidates_matching(path)` for only the
+//! candidate files whose export-path hashes may hold that path (plus uncached, unreadable, stale, or truncated-walk
+//! files in exact scan order), prefetching unread matching candidates on worker threads when two or more remain, keeping
+//! per-file export path maps in `Handles::files`, handing a holder file to the package store (`PackageStore::adopt`)
+//! instead of decoding it again, and moving loaded definitions' slots into their handles without walking the heap
 //! (`ObjectSpace::free_newest`). The answers are unchanged: the same holders, ids and objects.
 //!
 //! Status: implemented (W3-DEFS, decision 2026-11-15-16). Identity, the holder rules, the prefix rule and the overlay
 //! formats are this project's conventions or the tools', UNVERIFIED as rules of the game; the decode is W3-DECODE's.
 
 use std::cell::RefCell;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, RwLock};
 
 use ow_container::ContainerError;
 use ow_core::{FixedHashMap, FixedHashSet, NotYet, ObjectPath, ParityMode};
@@ -503,9 +505,10 @@ struct Handles {
     tainted_skipped: FixedHashMap<ObjRef, Vec<(PropId, u64)>>,
     /// The export paths of every candidate file a holder lookup read, or why it could not be read: read once, and no
     /// package kept for it (only a holder's file is loaded into the package store).
-    files: FixedHashMap<PathBuf, Result<Rc<FileIndex>, PackageError>>,
-    /// The global index's candidate files by a path's first segment ([`candidate_segment`]): asked of the package
-    /// store once per segment (lane FIX-SCENE-LOAD; the store builds a new list on every call).
+    files: FixedHashMap<PathBuf, Result<Arc<FileIndex>, PackageError>>,
+    /// The global index's candidate files by a path's first segment ([`candidate_segment`]): kept for unit tests
+    /// verifying segment-level candidate agreement (`candidate_lists_are_the_store_s_and_a_prefetched_holder_is_adopted_once`).
+    #[cfg(test)]
     candidates: FixedHashMap<String, Rc<[PathBuf]>>,
     /// A holder's file -> its package store id, once loaded (the store keeps every package it loads, so the id holds
     /// for the store's life).
@@ -518,9 +521,22 @@ struct Handles {
 }
 
 impl Handles {
+    /// The files `PackageStore::global_candidates_matching` gives for exact `path` (pruned by each readable file's
+    /// 64-bit `FileExports` path hashes), prefetching any unread candidates on worker threads when two or more remain.
+    /// Unlike [`Self::candidates`] (segment-wide), this avoids decompressing and indexing unrelated files that share
+    /// `path`'s first segment.
+    fn matching_candidates(&mut self, store: &mut PackageStore, path: &str) -> Vec<PathBuf> {
+        let files = store.global_candidates_matching(path);
+        if files.len() >= 2 {
+            self.prefetch(&files, path);
+        }
+        files
+    }
+
     /// The files `PackageStore::global_candidates` gives for `path`, asked once per first segment: the store's list
     /// depends on the segment alone, and its global index stays as built while the tree is not scanned again (the
     /// caches here already assume that).
+    #[cfg(test)]
     fn candidates(&mut self, store: &mut PackageStore, path: &str) -> Rc<[PathBuf]> {
         let segment = candidate_segment(path);
         if let Some(files) = self.candidates.get(&segment) {
@@ -544,15 +560,25 @@ impl Handles {
         if todo.len() < 2 {
             return;
         }
-        let read = parallel_map(&todo, |file| match FileIndex::read_with_package(file) {
-            Ok((index, package)) => {
-                let holds = matches!(index.find(path), Ok(Some(_)));
-                (Ok(index), holds.then_some(package))
+        let cache = file_index_cache();
+        let read = parallel_map(&todo, |file| {
+            let key_and_gen = file_index_cache_key(file).map(|k| (k, cache.generation()));
+            match FileIndex::read_with_package(file) {
+                Ok((index, package)) => {
+                    let index = Arc::new(index);
+                    if let Some((key, generation)) = key_and_gen {
+                        if file_index_stamp_matches(file, &key) {
+                            cache.insert(key, Arc::clone(&index), generation);
+                        }
+                    }
+                    let holds = matches!(index.find(path), Ok(Some(_)));
+                    (Ok(index), holds.then_some(package))
+                }
+                Err(e) => (Err(e), None),
             }
-            Err(e) => (Err(e), None),
         });
         for (file, (index, package)) in todo.into_iter().zip(read) {
-            self.files.insert(file.clone(), index.map(Rc::new));
+            self.files.insert(file.clone(), index);
             if let Some(package) = package {
                 self.held.insert(file.clone(), package);
             }
@@ -564,17 +590,36 @@ impl Handles {
         self.held.clear();
     }
 
-    /// The export paths of `file`, read on first use; with the package itself when this call read it, for
-    /// [`Handles::file_id`] to keep.
+    /// The export paths of `file`, read on first use (sharing a bounded process-wide `FileIndex` cache across
+    /// stores); with the package itself when this call decoded it, for [`Handles::file_id`] to keep.
     fn file_index(
         &mut self,
         file: &Path,
-    ) -> (Result<Rc<FileIndex>, PackageError>, Option<Arc<Package>>) {
+    ) -> (Result<Arc<FileIndex>, PackageError>, Option<Arc<Package>>) {
         if let Some(index) = self.files.get(file) {
             return (index.clone(), self.held.remove(file));
         }
+        let cache = file_index_cache();
+        let cache_key = file_index_cache_key(file);
+        let mut cache_gen = None;
+        if let Some(ref key) = cache_key {
+            let (generation, hit) = cache.get(key);
+            if let Some(cached) = hit {
+                self.files.insert(file.to_path_buf(), Ok(Arc::clone(&cached)));
+                return (Ok(cached), None);
+            }
+            cache_gen = Some(generation);
+        }
         let (index, package) = match FileIndex::read_with_package(file) {
-            Ok((index, package)) => (Ok(Rc::new(index)), Some(package)),
+            Ok((index, package)) => {
+                let index = Arc::new(index);
+                if let (Some(key), Some(generation)) = (cache_key, cache_gen) {
+                    if file_index_stamp_matches(file, &key) {
+                        cache.insert(key, Arc::clone(&index), generation);
+                    }
+                }
+                (Ok(index), Some(package))
+            }
             Err(e) => (Err(e), None),
         };
         self.files.insert(file.to_path_buf(), index.clone());
@@ -991,20 +1036,23 @@ impl Linker<'_> {
         let mut answer = None;
         match self.policy {
             IdentityPolicy::FirstInScanOrder => {
-                let files = self.handles.borrow_mut().candidates(cx.store, path);
-                for file in files.iter() {
+                // Visit matching candidates in exact scan order and stop immediately once the first
+                // confirmed holder is found, avoiding stat-checking and decompressing later files
+                // that hold shadowed copies of shared assets.
+                let winner = cx.store.visit_global_candidates_matching(path, |file| {
                     // As the store's global fallback: a file that fails to load or whose search fails is no holder.
                     let (index, fresh) = self.handles.borrow_mut().file_index(file);
                     let found = index.and_then(|index| index.find(path));
                     if let Ok(Some(export)) = found {
-                        // Only the holder's file is loaded: its definition is decoded from it.
-                        let id = self.handles.borrow_mut().file_id(cx.store, file, fresh);
-                        self.handles.borrow_mut().release();
-                        answer = cx.code.resolve_ref(cx.store, id?, export);
-                        break;
+                        return ControlFlow::Break((file.to_path_buf(), export, fresh));
                     }
+                    ControlFlow::Continue(())
+                });
+                if let Some((file, export, fresh)) = winner {
+                    // Only the holder's file is loaded: its definition is decoded from it.
+                    let id = self.handles.borrow_mut().file_id(cx.store, &file, fresh);
+                    answer = cx.code.resolve_ref(cx.store, id?, export);
                 }
-                self.handles.borrow_mut().release();
             }
             IdentityPolicy::Loaded(set) => {
                 for name in &set.packages {
@@ -1027,11 +1075,166 @@ impl Linker<'_> {
 
 /// The key `PackageStore::global_candidates` files a path under: its first `.`-separated segment, ASCII case folded
 /// (the store's `first_segment`). [`Handles::candidates`] caches by it; a test checks the two agree.
+#[cfg(test)]
 fn candidate_segment(path: &str) -> String {
     path.split('.')
         .next()
         .unwrap_or_default()
         .to_ascii_lowercase()
+}
+
+/// Upper bound on cached per-file [`FileIndex`] maps shared across `DefStore` instances.
+const FILE_INDEX_CACHE_MAX_ENTRIES: usize = 128;
+
+/// Small files (`<= 256 KiB`, covering synthetic test packages) include an FNV-1a 64-bit content
+/// hash so rapid same-size in-place rewrites within one filesystem `mtime` tick always invalidate.
+const SMALL_FILE_FINGERPRINT_LIMIT: u64 = 256 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct FileIndexCacheKey {
+    path: PathBuf,
+    file_len: u64,
+    modified_nanos: u128,
+    content_hash: u64,
+}
+
+struct FileIndexCacheState {
+    entries: BTreeMap<FileIndexCacheKey, Arc<FileIndex>>,
+    order: VecDeque<FileIndexCacheKey>,
+    generation: u64,
+}
+
+struct FileIndexCache {
+    state: RwLock<FileIndexCacheState>,
+    max_entries: usize,
+}
+
+impl FileIndexCache {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            state: RwLock::new(FileIndexCacheState {
+                entries: BTreeMap::new(),
+                order: VecDeque::new(),
+                generation: 0,
+            }),
+            max_entries,
+        }
+    }
+
+    fn generation(&self) -> u64 {
+        self.state.read().unwrap_or_else(|e| e.into_inner()).generation
+    }
+
+    fn get(&self, key: &FileIndexCacheKey) -> (u64, Option<Arc<FileIndex>>) {
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        (state.generation, state.entries.get(key).cloned())
+    }
+
+    fn insert(&self, key: FileIndexCacheKey, value: Arc<FileIndex>, start_generation: u64) {
+        if self.max_entries == 0 {
+            return;
+        }
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        if state.generation != start_generation || state.entries.contains_key(&key) {
+            return;
+        }
+        let stale_keys: Vec<FileIndexCacheKey> = state
+            .entries
+            .range(
+                FileIndexCacheKey {
+                    path: key.path.clone(),
+                    file_len: 0,
+                    modified_nanos: 0,
+                    content_hash: 0,
+                }..=FileIndexCacheKey {
+                    path: key.path.clone(),
+                    file_len: u64::MAX,
+                    modified_nanos: u128::MAX,
+                    content_hash: u64::MAX,
+                },
+            )
+            .map(|(k, _)| k.clone())
+            .filter(|k| k != &key && k.modified_nanos <= key.modified_nanos)
+            .collect();
+        if !stale_keys.is_empty() {
+            let FileIndexCacheState { entries, order, .. } = &mut *state;
+            for stale in &stale_keys {
+                entries.remove(stale);
+            }
+            order.retain(|k| entries.contains_key(k));
+        }
+        while state.entries.len() >= self.max_entries {
+            let Some(oldest) = state.order.pop_front() else {
+                break;
+            };
+            state.entries.remove(&oldest);
+        }
+        state.order.push_back(key.clone());
+        state.entries.insert(key, value);
+    }
+    fn clear(&self) {
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        state.generation = state.generation.wrapping_add(1);
+        state.entries.clear();
+        state.order.clear();
+    }
+}
+
+fn file_index_cache() -> &'static FileIndexCache {
+    static CACHE: OnceLock<FileIndexCache> = OnceLock::new();
+    CACHE.get_or_init(|| FileIndexCache::new(FILE_INDEX_CACHE_MAX_ENTRIES))
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3_u64);
+    }
+    hash
+}
+
+fn file_index_cache_key(path: &Path) -> Option<FileIndexCacheKey> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let file_len = meta.len();
+    let modified_nanos = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    let content_hash = if file_len <= SMALL_FILE_FINGERPRINT_LIMIT {
+        let raw = std::fs::read(path).ok()?;
+        if raw.len() as u64 != file_len {
+            return None;
+        }
+        fnv1a_64(&raw)
+    } else {
+        0
+    };
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    Some(FileIndexCacheKey {
+        path: abs,
+        file_len,
+        modified_nanos,
+        content_hash,
+    })
+}
+
+fn file_index_stamp_matches(path: &Path, key: &FileIndexCacheKey) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    meta.is_file()
+        && meta.len() == key.file_len
+        && meta
+            .modified()
+            .ok()
+            .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+            .is_some_and(|d| d.as_nanos() == key.modified_nanos)
 }
 
 /// The most worker threads [`Handles::prefetch`] uses.
@@ -1998,6 +2201,11 @@ impl DefStore {
         Ok(Self::new(PackageStore::open(cooked_root)?, policy, mode))
     }
 
+    /// Clears the process-wide bounded per-file `FileIndex` cache shared across `DefStore` instances.
+    pub fn clear_file_index_cache() {
+        file_index_cache().clear();
+    }
+
     /// Test support: writes each `(relative file name, bytes)` under `dir` (created if missing; sub-folders in the
     /// name are created too), then [`DefStore::open`]s `dir`. Meant for synthetic packages built with
     /// `ow_package::testkit` (AGENTS.md rule 9); the caller owns `dir` and removes it.
@@ -2671,17 +2879,16 @@ impl DefStore {
     /// Every file holding `path`, in the store's scan order, whatever the policy (for audits: the policy's choice is
     /// the first under `FirstInScanOrder`), each holder's file loaded into the package store (so `Owner::id` is set),
     /// and the candidate files that failed to load or search, reported in `Holders::failures`. Only the files the
-    /// store's global index lists as candidates for the path are read; a candidate that does not hold the path is read
-    /// once for its export paths and not kept loaded.
+    /// store's global index hash-matches for `path` (plus unreadable, stale, or truncated-walk candidates) are read; a
+    /// candidate that does not hold the path is read once for its export paths and not kept loaded.
     pub fn owners(&mut self, path: &ObjectPath) -> Result<Holders, DefError> {
         let mut out = Holders::default();
         let path = dotted(path.as_str());
         let files = self
             .handles
             .borrow_mut()
-            .candidates(&mut self.packages, &path);
-        for file in files.iter() {
-            let file = file.clone();
+            .matching_candidates(&mut self.packages, &path);
+        for file in files {
             let (index, fresh) = self.handles.borrow_mut().file_index(&file);
             let found = index.and_then(|index| index.find(&path));
             let export = match found {
