@@ -177,8 +177,10 @@ pub const HIDDEN_FLASH_MENU_BACKGROUND_MESH: &str = "FX_Shared_Mesh.Meshes.Flash
 
 /// Strict default-deny allowlist of `DecalActor` / `DecalComponent` materials whose projection and
 /// inverse-luminance dark-ink blend are calibrated for Sanctuary (`SANCTUARY_SCENE_IMPORT_GAPS.md` round 3;
-/// `UNVERIFIED` host visual approximation). All other decal materials are denied by default so unverified
-/// projections never pollute walls with artifacts.
+/// `UNVERIFIED` host visual approximation). Audited across all 28 visible `Sanctuary_P` decal materials:
+/// all other `BLEND_Modulate` decals use packed `CompressionNoAlpha` masks or unverified blend graphs,
+/// `SlaughterArena_Posters` references an imported texture absent from local exports, and translucent road
+/// markings remain unverified against the running game, so default-deny keeps only `DMat_GrafittoBurrito`.
 pub const ALLOWLISTED_DECAL_MATERIALS: &[&str] = &[crate::material::DMAT_GRAFITTO_BURRITO_PATH];
 
 /// Small forward surface bias along `HitNormal` (UE3 uu) preventing z-fighting between projected decal quads
@@ -188,14 +190,27 @@ pub const DECAL_SURFACE_BIAS_UU: f32 = 1.5;
 /// Sanity upper bound on a projected decal's width/height in UE3 uu (`UNVERIFIED` host guard).
 pub const DECAL_MAX_DIMENSION_UU: f32 = 4_096.0;
 
-/// Projection depth behind `HitLocation` along `-HitNormal` (UE3 uu) when clipping a decal against
-/// opaque wall triangles so walls/panels receive the projection without bleeding onto interior back
-/// walls (`UNVERIFIED` host projection rule).
+/// Near-hit projection depth behind `HitLocation` along `-HitNormal` (UE3 uu) checked first so decals
+/// already sitting on a facade wall clip tightly without bleeding onto interior back walls (`UNVERIFIED`).
 const DECAL_CLIP_DEPTH_BACK_UU: f64 = 36.0;
 
-/// Projection depth in front of `HitLocation` along `+HitNormal` (UE3 uu) when clipping a decal
-/// against proud wall trim on the hit face (`UNVERIFIED` host projection rule).
-const DECAL_CLIP_DEPTH_FRONT_UU: f64 = 20.0;
+/// Near-hit projection depth in front of `HitLocation` along `+HitNormal` (UE3 uu) checked first
+/// against proud wall trim and slightly recessed `HitLocation` origins (`UNVERIFIED` host rule).
+const DECAL_CLIP_DEPTH_FRONT_UU: f64 = 28.0;
+
+/// Extended UE3 projector search depth behind `HitLocation` along `-HitNormal` (UE3 uu, matching the
+/// 128 uu depth cap in `SANCTUARY_SCENE_IMPORT_GAPS.md` / `tools/prepare_level.py`; `UNVERIFIED`). Used
+/// when an off-wall `DecalActor` projector has no receiver in the near-hit slab so it snaps onto its
+/// real backing wall instead of hovering in mid-air.
+const DECAL_CLIP_SEARCH_BACK_UU: f64 = 128.0;
+
+/// Extended projector search depth in front of `HitLocation` along `+HitNormal` (UE3 uu; `UNVERIFIED`).
+const DECAL_CLIP_SEARCH_FRONT_UU: f64 = 32.0;
+
+/// Tight depth slab behind and in front of an extended-search wall anchor depth so snapped projections
+/// stay locked to the frontmost backing facade without bleeding into interior rooms (`UNVERIFIED`).
+const DECAL_SLAB_BACK_UU: f64 = 28.0;
+const DECAL_SLAB_FRONT_UU: f64 = 24.0;
 
 /// Minimum normal alignment `dot(n_surface, hit_normal)` required for a scene triangle to receive a
 /// projected decal so 90-degree corner side walls, floors, and back faces never smear (`UNVERIFIED`).
@@ -204,10 +219,29 @@ const DECAL_CLIP_MIN_NORMAL_DOT: f64 = 0.55;
 /// Per-decal upper bound on clipped receiver triangles (`UNVERIFIED` host safety guard).
 const DECAL_MAX_CLIPPED_TRIS: usize = 512;
 
-/// Minimum clipped UV-space coverage fraction (`0..=1`) required to accept clipped static-mesh
-/// receiver geometry instead of falling back to the unclipped quad, preventing a tiny prop/bracket
-/// bolted to a BSP wall from capturing and hiding a large wall decal (`UNVERIFIED` host heuristic).
+/// Per-decal upper bound on candidate receiver polygons collected during depth-slab search (`UNVERIFIED`).
+const DECAL_MAX_CANDIDATE_POLYS: usize = 2_048;
+
+/// Minimum clipped UV-space coverage fraction (`0..=1`) required to validate a backing opaque surface
+/// for a decal in a populated scene; decals below this threshold are skipped instead of floating in
+/// mid-air or overhanging wildly into empty air (`UNVERIFIED` host heuristic).
 const DECAL_CLIP_MIN_COVERAGE: f64 = 0.15;
+
+/// Minimum instance count in a non-dynamic opaque/masked batch before spatial clustering splits it
+/// into coarse 3D spatial cells for tighter frustum culling (`UNVERIFIED` host render-batching policy).
+pub const SPATIAL_CLUSTER_MIN_INSTANCES: usize = 8;
+
+/// World AABB diagonal threshold (UE3 uu) above which a wide opaque/masked instanced batch triggers
+/// spatial clustering (`UNVERIFIED` host render-batching policy).
+pub const SPATIAL_CLUSTER_MIN_DIAGONAL_UU: f64 = 4_096.0;
+
+/// Base 3D spatial grid cell edge length (UE3 uu) for partitioning map-wide opaque/masked batches
+/// (`UNVERIFIED` host render-batching policy).
+pub const SPATIAL_CLUSTER_CELL_SIZE_UU: f64 = 4_096.0;
+
+/// Upper bound on spatially split sub-batches emitted per render-state `BatchKey` so sparse map-wide
+/// props tighten frustum AABBs without blowing up GPU draw call counts (`UNVERIFIED` host policy).
+pub const SPATIAL_CLUSTER_MAX_SUB_BATCHES: usize = 16;
 
 /// Whether `material` is explicitly allowlisted for `DecalActor` quad projection (default-deny).
 pub fn is_allowlisted_decal_material(material: &str) -> bool {
@@ -887,6 +921,12 @@ pub struct PlanStats {
     pub shadow_no_uvs: usize,
     /// Drawn placements whose dominant directional sun/moon light is fully occluded via `IrrelevantLights`.
     pub sun_occluded: usize,
+    /// Allowlisted decals skipped in populated scenes because no valid opaque backing surface existed
+    /// within projection tolerance (prevents floating mid-air quads; `UNVERIFIED` host policy).
+    pub decals_skipped_unbacked: usize,
+    /// Map-wide opaque/masked instanced batches split into multiple spatial sub-batches for tighter
+    /// frustum culling (`UNVERIFIED` host policy).
+    pub spatial_split_batches: usize,
 }
 
 impl PlanStats {
@@ -1459,29 +1499,42 @@ impl DrawPlan {
         }
         let mesh_bounds: Vec<Option<([f32; 3], [f32; 3])>> =
             meshes.iter().map(MeshData::local_bounds).collect();
-        let mut batch_vec: Vec<Batch> = batches
-            .into_iter()
-            .map(|(key, instances)| {
-                let is_sky = key
-                    .material
-                    .and_then(|m| slots.get(m as usize))
-                    .is_some_and(|s| s.sky.is_some());
-                let is_dynamic = dynamic_batch_keys.contains(&key);
-                let bounds = if is_sky || is_dynamic {
-                    None
-                } else {
-                    let local = mesh_bounds.get(key.mesh as usize).copied().flatten();
-                    instances_world_bounds(local, &instances)
-                };
-                Batch {
+        let mut batch_vec: Vec<Batch> = Vec::with_capacity(batches.len());
+        for (key, instances) in batches {
+            let slot = key.material.and_then(|m| slots.get(m as usize));
+            let is_sky = slot.is_some_and(|s| s.sky.is_some());
+            let is_dynamic = dynamic_batch_keys.contains(&key);
+            let is_opaque_or_masked =
+                slot.map_or(true, |s| matches!(s.blend, Blend::Opaque | Blend::Masked));
+            if is_sky || is_dynamic {
+                batch_vec.push(Batch {
+                    key,
+                    instances,
+                    bounds: None,
+                });
+                continue;
+            }
+            let local = mesh_bounds.get(key.mesh as usize).copied().flatten();
+            let bounds = instances_world_bounds(local, &instances);
+            if is_opaque_or_masked
+                && let (Some(local_aabb), Some(full_bounds)) = (local, bounds)
+            {
+                let clustered = split_wide_opaque_batch(key, instances, local_aabb, full_bounds);
+                if clustered.len() > 1 {
+                    stats.spatial_split_batches += 1;
+                }
+                batch_vec.extend(clustered);
+            } else {
+                batch_vec.push(Batch {
                     key,
                     instances,
                     bounds,
-                }
-            })
-            .collect();
+                });
+            }
+        }
         // Group batches by render-state hierarchy (pipeline sidedness/mirroring, blend mode, material slot,
-        // lighting slot, mesh buffers, section) to minimize GPU state switches in the render pass.
+        // lighting slot, mesh buffers, section) to minimize GPU state switches in the render pass. Rust's
+        // stable sort preserves deterministic spatial cell order among sub-batches sharing a `BatchKey`.
         batch_vec.sort_by_key(|b| {
             let blend_rank = b
                 .key
@@ -1500,7 +1553,9 @@ impl DrawPlan {
         });
         let mut batch_indices: DetMap<BatchKey, usize> = DetMap::new();
         for (idx, b) in batch_vec.iter().enumerate() {
-            batch_indices.insert(b.key, idx);
+            if dynamic_batch_keys.contains(&b.key) {
+                batch_indices.insert(b.key, idx);
+            }
         }
         let mut dynamic_placements: DetMap<ExportKey, Vec<DynamicInstanceRef>> = DetMap::new();
         for (export_key, refs) in dynamic_entries {
@@ -1759,6 +1814,215 @@ fn aabb_overlaps(a: ([f32; 3], [f32; 3]), b: ([f32; 3], [f32; 3])) -> bool {
         && b.0[2] <= a.1[2]
 }
 
+/// Euclidean diagonal length of a world-space AABB `(min, max)` in `f64` using `ow_core::num::sqrt_f64`.
+pub fn aabb_diagonal_f64(bounds: ([f32; 3], [f32; 3])) -> f64 {
+    let dx = f64::from(bounds.1[0]) - f64::from(bounds.0[0]);
+    let dy = f64::from(bounds.1[1]) - f64::from(bounds.0[1]);
+    let dz = f64::from(bounds.1[2]) - f64::from(bounds.0[2]);
+    sqrt_f64(dx * dx + dy * dy + dz * dz)
+}
+
+fn spatial_cell_coord(v: f64, cell_size: f64) -> i32 {
+    let q = (v / cell_size).floor();
+    if !q.is_finite() {
+        0
+    } else if q <= -1_000_000.0 {
+        -1_000_000
+    } else if q >= 1_000_000.0 {
+        1_000_000
+    } else {
+        q as i32
+    }
+}
+
+/// Partitions a wide non-dynamic opaque/masked instanced batch (`instances.len() >= 8` and world AABB
+/// diagonal `> 4096.0 uu`) into deterministic 3D coarse-grid spatial sub-batches so map-wide props
+/// tighten their frustum-culling AABBs (`UNVERIFIED` host render-batching policy).
+///
+/// Uses a `BTreeMap<(i32, i32, i32), Vec<usize>>` for deterministic cell order, coalesces singleton
+/// orphan cells into their closest 26-adjacent populated neighbor cell, and steps cell size up by
+/// `1.5x` if needed to stay within `min(SPATIAL_CLUSTER_MAX_SUB_BATCHES, instances.len() / 2)`
+/// sub-batches. Every instance's transform, normal matrix, and `InstanceLight` metadata is preserved
+/// bit-for-bit, and every resulting sub-batch receives its exact recomputed world `Aabb`.
+pub fn split_wide_opaque_batch(
+    key: BatchKey,
+    instances: Vec<Instance>,
+    local_bounds: ([f32; 3], [f32; 3]),
+    full_bounds: ([f32; 3], [f32; 3]),
+) -> Vec<Batch> {
+    if instances.len() < SPATIAL_CLUSTER_MIN_INSTANCES {
+        return vec![Batch {
+            key,
+            instances,
+            bounds: Some(full_bounds),
+        }];
+    }
+    let diag = aabb_diagonal_f64(full_bounds);
+    if !diag.is_finite() || diag <= SPATIAL_CLUSTER_MIN_DIAGONAL_UU {
+        return vec![Batch {
+            key,
+            instances,
+            bounds: Some(full_bounds),
+        }];
+    }
+
+    let mut items: Vec<(Instance, ([f32; 3], [f32; 3]), [f64; 3])> =
+        Vec::with_capacity(instances.len());
+    for inst in &instances {
+        let Some(ib) = transform_aabb(local_bounds, &inst.world) else {
+            return vec![Batch {
+                key,
+                instances,
+                bounds: Some(full_bounds),
+            }];
+        };
+        let center = [
+            (f64::from(ib.0[0]) + f64::from(ib.1[0])) * 0.5,
+            (f64::from(ib.0[1]) + f64::from(ib.1[1])) * 0.5,
+            (f64::from(ib.0[2]) + f64::from(ib.1[2])) * 0.5,
+        ];
+        items.push((*inst, ib, center));
+    }
+
+    let max_sub_batches = SPATIAL_CLUSTER_MAX_SUB_BATCHES
+        .min(instances.len() / 2)
+        .max(2);
+    let mut cell_size = SPATIAL_CLUSTER_CELL_SIZE_UU;
+    let mut chosen_cells: std::collections::BTreeMap<(i32, i32, i32), Vec<usize>> =
+        std::collections::BTreeMap::new();
+
+    for step in 0..8usize {
+        let mut cells: std::collections::BTreeMap<(i32, i32, i32), Vec<usize>> =
+            std::collections::BTreeMap::new();
+        for (idx, &(_, _, center)) in items.iter().enumerate() {
+            let cell = (
+                spatial_cell_coord(center[0], cell_size),
+                spatial_cell_coord(center[1], cell_size),
+                spatial_cell_coord(center[2], cell_size),
+            );
+            cells.entry(cell).or_default().push(idx);
+        }
+        if cells.len() <= 1 {
+            return vec![Batch {
+                key,
+                instances,
+                bounds: Some(full_bounds),
+            }];
+        }
+
+        // Coalesce singleton orphan cells into their closest 26-adjacent populated neighbor cell so
+        // tiny edge stragglers do not spend an extra draw call while truly isolated distant instances
+        // stay separated instead of stretching another cluster's AABB across the map.
+        let singletons: Vec<(i32, i32, i32)> = cells
+            .iter()
+            .filter_map(|(&k, v)| (v.len() == 1).then_some(k))
+            .collect();
+        for sk in singletons {
+            let Some(only_idx) = cells.get(&sk).and_then(|v| (v.len() == 1).then_some(v[0])) else {
+                continue;
+            };
+            let sc = items[only_idx].2;
+            let mut best_neighbor: Option<(f64, (i32, i32, i32))> = None;
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    for dz in -1..=1 {
+                        if dx == 0 && dy == 0 && dz == 0 {
+                            continue;
+                        }
+                        let nk = (
+                            sk.0.saturating_add(dx),
+                            sk.1.saturating_add(dy),
+                            sk.2.saturating_add(dz),
+                        );
+                        let Some(nlist) = cells.get(&nk) else {
+                            continue;
+                        };
+                        if nlist.is_empty() {
+                            continue;
+                        }
+                        let inv = 1.0 / (nlist.len() as f64);
+                        let mut nc = [0.0f64; 3];
+                        for &ni in nlist {
+                            let c = items[ni].2;
+                            nc[0] += c[0];
+                            nc[1] += c[1];
+                            nc[2] += c[2];
+                        }
+                        nc[0] *= inv;
+                        nc[1] *= inv;
+                        nc[2] *= inv;
+                        let d2 = (nc[0] - sc[0]) * (nc[0] - sc[0])
+                            + (nc[1] - sc[1]) * (nc[1] - sc[1])
+                            + (nc[2] - sc[2]) * (nc[2] - sc[2]);
+                        let better = match best_neighbor {
+                            None => true,
+                            Some((best_d2, best_k)) => {
+                                d2 < best_d2 - 1e-6
+                                    || ((d2 - best_d2).abs() <= 1e-6 && nk < best_k)
+                            }
+                        };
+                        if better {
+                            best_neighbor = Some((d2, nk));
+                        }
+                    }
+                }
+            }
+            if let Some((_, nk)) = best_neighbor {
+                cells.remove(&sk);
+                if let Some(target) = cells.get_mut(&nk) {
+                    target.push(only_idx);
+                }
+            }
+        }
+
+        if cells.len() <= max_sub_batches || step == 7 {
+            chosen_cells = cells;
+            break;
+        }
+        cell_size *= 1.5;
+    }
+
+    if chosen_cells.len() <= 1 {
+        return vec![Batch {
+            key,
+            instances,
+            bounds: Some(full_bounds),
+        }];
+    }
+
+    let mut out = Vec::with_capacity(chosen_cells.len());
+    for mut idxs in chosen_cells.into_values() {
+        if idxs.is_empty() {
+            continue;
+        }
+        idxs.sort_unstable();
+        let mut sub_instances = Vec::with_capacity(idxs.len());
+        let mut sub_bounds: Option<([f32; 3], [f32; 3])> = None;
+        for idx in idxs {
+            let (inst, ib, _) = items[idx];
+            sub_instances.push(inst);
+            sub_bounds = Some(match sub_bounds {
+                Some(prev) => union_aabb(prev, ib),
+                None => ib,
+            });
+        }
+        out.push(Batch {
+            key,
+            instances: sub_instances,
+            bounds: sub_bounds,
+        });
+    }
+    if out.is_empty() {
+        vec![Batch {
+            key,
+            instances,
+            bounds: Some(full_bounds),
+        }]
+    } else {
+        out
+    }
+}
+
 fn clip_poly_plane(
     src: &[[f64; 3]],
     dst: &mut Vec<[f64; 3]>,
@@ -1796,10 +2060,247 @@ fn clip_poly_plane(
     }
 }
 
-/// Clips a decal frustum against opaque front-facing wall triangles already in `plan` so wide decals
-/// terminate cleanly at wall corners instead of overhanging into empty air or smearing onto 90-degree
-/// side walls (`UNVERIFIED` host projection rule). Returns `None` when no receiver wall geometry
-/// intersects the frustum (allowing synthetic scenes without walls to fall back to the unit quad).
+fn clip_poly_2d_halfspace(
+    src: &[[f64; 2]],
+    dst: &mut Vec<[f64; 2]>,
+    a: f64,
+    b: f64,
+    c: f64,
+) {
+    dst.clear();
+    if src.len() < 3 {
+        return;
+    }
+    let eval = |p: [f64; 2]| a * p[0] + b * p[1] + c;
+    let mut prev = src[src.len() - 1];
+    let mut prev_val = eval(prev);
+    let mut prev_in = prev_val >= 0.0;
+    for &curr in src {
+        let curr_val = eval(curr);
+        let curr_in = curr_val >= 0.0;
+        if curr_in != prev_in {
+            let denom = prev_val - curr_val;
+            if denom.abs() > 1e-12 {
+                let t = (prev_val / denom).clamp(0.0, 1.0);
+                dst.push([
+                    prev[0] + (curr[0] - prev[0]) * t,
+                    prev[1] + (curr[1] - prev[1]) * t,
+                ]);
+            }
+        }
+        if curr_in {
+            dst.push(curr);
+        }
+        prev = curr;
+        prev_val = curr_val;
+        prev_in = curr_in;
+    }
+}
+
+/// Validates that `backing_aabb` lies within the decal's normal projection tolerance (`[-128, +32] uu`
+/// along `HitNormal`) and clips the decal quad corners strictly against `backing_aabb`, preserving
+/// exact proportional UVs without stretching (`UNVERIFIED` host projection rule).
+///
+/// Returns `None` when `decal` is rejected/degenerate, `backing_aabb` is non-finite or inverted,
+/// the decal floats outside the backing AABB's normal tolerance, or the clipped overlap is empty.
+pub fn clip_decal_quad_to_aabb(
+    decal: &DecalProjection,
+    backing_aabb: ([f32; 3], [f32; 3]),
+) -> Option<MeshData> {
+    let basis = build_decal_basis(decal)?;
+    let (bmin, bmax) = backing_aabb;
+    if !bmin.iter().all(|v| v.is_finite())
+        || !bmax.iter().all(|v| v.is_finite())
+        || (0..3).any(|k| bmin[k] > bmax[k])
+    {
+        return None;
+    }
+
+    // Project all 8 AABB corners onto `basis.n` relative to `center_raw` to validate backing depth.
+    let mut n_min = f64::INFINITY;
+    let mut n_max = f64::NEG_INFINITY;
+    for &x in &[f64::from(bmin[0]), f64::from(bmax[0])] {
+        for &y in &[f64::from(bmin[1]), f64::from(bmax[1])] {
+            for &z in &[f64::from(bmin[2]), f64::from(bmax[2])] {
+                let d = dot3_f64(
+                    [
+                        x - basis.center_raw[0],
+                        y - basis.center_raw[1],
+                        z - basis.center_raw[2],
+                    ],
+                    basis.n,
+                );
+                n_min = n_min.min(d);
+                n_max = n_max.max(d);
+            }
+        }
+    }
+    let overlap_min = n_min.max(-DECAL_CLIP_SEARCH_BACK_UU);
+    let overlap_max = n_max.min(DECAL_CLIP_SEARCH_FRONT_UU);
+    if !overlap_min.is_finite() || !overlap_max.is_finite() || overlap_min > overlap_max {
+        return None;
+    }
+    let anchor_d = 0.0_f64.clamp(overlap_min, overlap_max);
+
+    let mut poly_a: Vec<[f64; 2]> = vec![[-0.5, -0.5], [0.5, -0.5], [0.5, 0.5], [-0.5, 0.5]];
+    let mut poly_b: Vec<[f64; 2]> = Vec::with_capacity(12);
+    let eps = 1e-3;
+    for k in 0..3 {
+        let origin_k = basis.center_raw[k] + basis.n[k] * anchor_d;
+        let du_k = basis.u[k] * basis.w;
+        let dv_k = basis.v[k] * basis.h;
+        // origin_k + du_k * lx + dv_k * ly >= bmin[k] - eps
+        clip_poly_2d_halfspace(
+            &poly_a,
+            &mut poly_b,
+            du_k,
+            dv_k,
+            origin_k - (f64::from(bmin[k]) - eps),
+        );
+        // origin_k + du_k * lx + dv_k * ly <= bmax[k] + eps
+        clip_poly_2d_halfspace(
+            &poly_b,
+            &mut poly_a,
+            -du_k,
+            -dv_k,
+            (f64::from(bmax[k]) + eps) - origin_k,
+        );
+        if poly_a.len() < 3 {
+            return None;
+        }
+    }
+
+    let mut area2 = 0.0f64;
+    for i in 0..poly_a.len() {
+        let a = poly_a[i];
+        let b = poly_a[(i + 1) % poly_a.len()];
+        area2 += a[0] * b[1] - b[0] * a[1];
+    }
+    if !area2.is_finite() || 0.5 * area2.abs() < 1e-4 {
+        return None;
+    }
+    if area2 > 0.0 {
+        poly_a.reverse();
+    }
+
+    let (tx, ty, ox, oy) =
+        sanitize_decal_uv_params(decal.tile_x, decal.tile_y, decal.offset_x, decal.offset_y);
+    let bias = f64::from(DECAL_SURFACE_BIAS_UU);
+    let out_normal = [basis.n[0] as f32, basis.n[1] as f32, basis.n[2] as f32];
+    let mut vertices = Vec::with_capacity(poly_a.len());
+    for &[lx, ly] in &poly_a {
+        let wx = basis.center_raw[0]
+            + basis.u[0] * (lx * basis.w)
+            + basis.v[0] * (ly * basis.h)
+            + basis.n[0] * (anchor_d + bias);
+        let wy = basis.center_raw[1]
+            + basis.u[1] * (lx * basis.w)
+            + basis.v[1] * (ly * basis.h)
+            + basis.n[1] * (anchor_d + bias);
+        let wz = basis.center_raw[2]
+            + basis.u[2] * (lx * basis.w)
+            + basis.v[2] * (ly * basis.h)
+            + basis.n[2] * (anchor_d + bias);
+        let uv = [ox + (lx as f32 + 0.5) * tx, oy + (ly as f32 + 0.5) * ty];
+        if !wx.is_finite()
+            || !wy.is_finite()
+            || !wz.is_finite()
+            || !uv[0].is_finite()
+            || !uv[1].is_finite()
+        {
+            return None;
+        }
+        vertices.push(Vertex {
+            position: [wx as f32, wy as f32, wz as f32],
+            normal: out_normal,
+            uv,
+            lightmap_uv: uv,
+        });
+    }
+    let m = vertices.len();
+    let mut indices = Vec::with_capacity((m - 2) * 3);
+    for i in 1..(m - 1) {
+        indices.push(0);
+        indices.push(u32::try_from(i).ok()?);
+        indices.push(u32::try_from(i + 1).ok()?);
+    }
+    let index_count = u32::try_from(indices.len()).ok()?;
+    Some(MeshData {
+        path: "OpenWillow.DecalQuad.ClippedAabb".to_string(),
+        vertices,
+        indices,
+        sections: vec![SectionRange {
+            first_index: 0,
+            index_count,
+        }],
+        lightmap_uvs: false,
+    })
+}
+
+fn is_opaque_decal_receiver_batch(plan: &DrawPlan, batch: &Batch) -> bool {
+    if batch.instances.is_empty() {
+        return false;
+    }
+    if let Some(slot_id) = batch.key.material
+        && let Some(slot) = plan.slots.get(slot_id as usize)
+        && (slot.sky.is_some() || slot.blend != Blend::Opaque)
+    {
+        return false;
+    }
+    true
+}
+
+struct ClippedDecalCandidate {
+    poly: Vec<[f64; 3]>,
+    area: f64,
+    avg_d: f64,
+    min_d: f64,
+    max_d: f64,
+}
+
+fn poly_2d_signed_area2(poly: &[[f64; 3]]) -> f64 {
+    let mut area2 = 0.0f64;
+    for i in 0..poly.len() {
+        let a = poly[i];
+        let b = poly[(i + 1) % poly.len()];
+        area2 += a[0] * b[1] - b[0] * a[1];
+    }
+    area2
+}
+
+fn candidate_slab_coverage(
+    candidates: &[ClippedDecalCandidate],
+    slab_min: f64,
+    slab_max: f64,
+    tmp_a: &mut Vec<[f64; 3]>,
+    tmp_b: &mut Vec<[f64; 3]>,
+) -> f64 {
+    let mut covered = 0.0f64;
+    for cand in candidates {
+        if cand.max_d < slab_min || cand.min_d > slab_max {
+            continue;
+        }
+        if cand.min_d >= slab_min && cand.max_d <= slab_max {
+            covered += cand.area;
+            continue;
+        }
+        clip_poly_plane(&cand.poly, tmp_a, 2, slab_min, true);
+        clip_poly_plane(tmp_a, tmp_b, 2, slab_max, false);
+        if tmp_b.len() >= 3 {
+            let area2 = poly_2d_signed_area2(tmp_b);
+            if area2.is_finite() && area2.abs() >= 1e-7 {
+                covered += 0.5 * area2.abs();
+            }
+        }
+    }
+    covered
+}
+
+/// Clips a decal frustum against opaque front-facing wall triangles already in `plan` using
+/// two-stage depth anchoring so wide decals terminate cleanly at wall corners, off-wall UE3
+/// `DecalActor` projectors within `[-128, +32] uu` snap onto their frontmost backing wall without
+/// bleeding onto interior rooms behind it, and floating mid-air decals with no backing surface
+/// return `None` (`UNVERIFIED` host projection rule).
 fn clip_decal_to_scene_walls(
     plan: &DrawPlan,
     base_batches_len: usize,
@@ -1810,26 +2311,23 @@ fn clip_decal_to_scene_walls(
     offset_y: f32,
 ) -> Option<MeshData> {
     let (tx, ty, ox, oy) = sanitize_decal_uv_params(tile_x, tile_y, offset_x, offset_y);
-    let max_depth = DECAL_CLIP_DEPTH_BACK_UU.max(DECAL_CLIP_DEPTH_FRONT_UU);
     let half_w = basis.w * 0.5;
     let half_h = basis.h * 0.5;
+    let depth_mid = (DECAL_CLIP_SEARCH_FRONT_UU - DECAL_CLIP_SEARCH_BACK_UU) * 0.5;
+    let depth_half = (DECAL_CLIP_SEARCH_FRONT_UU + DECAL_CLIP_SEARCH_BACK_UU) * 0.5;
     let mut d_min = [0.0f32; 3];
     let mut d_max = [0.0f32; 3];
     for k in 0..3 {
+        let mid_k = basis.center_raw[k] + basis.n[k] * depth_mid;
         let ext = basis.u[k].abs() * half_w
             + basis.v[k].abs() * half_h
-            + basis.n[k].abs() * max_depth;
-        d_min[k] = (basis.center_raw[k] - ext) as f32;
-        d_max[k] = (basis.center_raw[k] + ext) as f32;
+            + basis.n[k].abs() * depth_half;
+        d_min[k] = (mid_k - ext) as f32;
+        d_max[k] = (mid_k + ext) as f32;
     }
     let decal_aabb = (d_min, d_max);
 
-    let bias = f64::from(DECAL_SURFACE_BIAS_UU);
-    let out_normal = [basis.n[0] as f32, basis.n[1] as f32, basis.n[2] as f32];
-    let mut vertices: Vec<Vertex> = Vec::new();
-    let mut indices: Vec<u32> = Vec::new();
-    let mut emitted_tris = 0usize;
-    let mut covered_uv_area = 0.0f64;
+    let mut candidates: Vec<ClippedDecalCandidate> = Vec::new();
     let mut poly_a: Vec<[f64; 3]> = Vec::with_capacity(12);
     let mut poly_b: Vec<[f64; 3]> = Vec::with_capacity(12);
 
@@ -1846,16 +2344,12 @@ fn clip_decal_to_scene_walls(
         ]
     };
 
-    'batches: for batch in &plan.batches[..base_batches_len] {
-        let Some(batch_bounds) = batch.bounds else {
-            continue;
-        };
-        if !aabb_overlaps(batch_bounds, decal_aabb) {
+    'collect: for batch in &plan.batches[..base_batches_len] {
+        if !is_opaque_decal_receiver_batch(plan, batch) {
             continue;
         }
-        if let Some(slot_id) = batch.key.material
-            && let Some(slot) = plan.slots.get(slot_id as usize)
-            && (slot.sky.is_some() || slot.blend != Blend::Opaque)
+        if let Some(batch_bounds) = batch.bounds
+            && !aabb_overlaps(batch_bounds, decal_aabb)
         {
             continue;
         }
@@ -1946,67 +2440,153 @@ fn clip_decal_to_scene_walls(
                 clip_poly_plane(&poly_b, &mut poly_a, 0, 0.5, false);
                 clip_poly_plane(&poly_a, &mut poly_b, 1, -0.5, true);
                 clip_poly_plane(&poly_b, &mut poly_a, 1, 0.5, false);
-                clip_poly_plane(&poly_a, &mut poly_b, 2, -DECAL_CLIP_DEPTH_BACK_UU, true);
-                clip_poly_plane(&poly_b, &mut poly_a, 2, DECAL_CLIP_DEPTH_FRONT_UU, false);
+                clip_poly_plane(&poly_a, &mut poly_b, 2, -DECAL_CLIP_SEARCH_BACK_UU, true);
+                clip_poly_plane(&poly_b, &mut poly_a, 2, DECAL_CLIP_SEARCH_FRONT_UU, false);
 
                 if poly_a.len() < 3 {
                     continue;
                 }
-                // Enforce CCW screen-space winding when viewed from `+n`: since local +X is
-                // screen-right and local +Y is screen-down, CCW in NDC has negative 2D signed area.
-                let mut area2 = 0.0f64;
-                for i in 0..poly_a.len() {
-                    let a = poly_a[i];
-                    let b = poly_a[(i + 1) % poly_a.len()];
-                    area2 += a[0] * b[1] - b[0] * a[1];
-                }
+                let area2 = poly_2d_signed_area2(&poly_a);
                 if !area2.is_finite() || area2.abs() < 1e-7 {
                     continue;
                 }
-                covered_uv_area += 0.5 * area2.abs();
-                if area2 > 0.0 {
-                    poly_a.reverse();
+                let mut min_d = f64::INFINITY;
+                let mut max_d = f64::NEG_INFINITY;
+                let mut sum_d = 0.0f64;
+                for p in &poly_a {
+                    min_d = min_d.min(p[2]);
+                    max_d = max_d.max(p[2]);
+                    sum_d += p[2];
                 }
-
-                let Ok(base) = u32::try_from(vertices.len()) else {
-                    break 'batches;
-                };
-                for &[lx, ly, ld] in &poly_a {
-                    let wx = basis.center_raw[0]
-                        + basis.u[0] * (lx * basis.w)
-                        + basis.v[0] * (ly * basis.h)
-                        + basis.n[0] * (ld + bias);
-                    let wy = basis.center_raw[1]
-                        + basis.u[1] * (lx * basis.w)
-                        + basis.v[1] * (ly * basis.h)
-                        + basis.n[1] * (ld + bias);
-                    let wz = basis.center_raw[2]
-                        + basis.u[2] * (lx * basis.w)
-                        + basis.v[2] * (ly * basis.h)
-                        + basis.n[2] * (ld + bias);
-                    let uv = [ox + (lx as f32 + 0.5) * tx, oy + (ly as f32 + 0.5) * ty];
-                    vertices.push(Vertex {
-                        position: [wx as f32, wy as f32, wz as f32],
-                        normal: out_normal,
-                        uv,
-                        lightmap_uv: uv,
-                    });
-                }
-                let m = poly_a.len();
-                for i in 1..(m - 1) {
-                    indices.push(base);
-                    indices.push(base + i as u32);
-                    indices.push(base + (i + 1) as u32);
-                    emitted_tris += 1;
-                    if emitted_tris >= DECAL_MAX_CLIPPED_TRIS {
-                        break 'batches;
-                    }
+                let avg_d = sum_d / (poly_a.len() as f64);
+                candidates.push(ClippedDecalCandidate {
+                    poly: poly_a.clone(),
+                    area: 0.5 * area2.abs(),
+                    avg_d,
+                    min_d,
+                    max_d,
+                });
+                if candidates.len() >= DECAL_MAX_CANDIDATE_POLYS {
+                    break 'collect;
                 }
             }
         }
     }
 
-    if indices.is_empty() || covered_uv_area < DECAL_CLIP_MIN_COVERAGE {
+    if candidates.is_empty() {
+        return None;
+    }
+
+    // Stage 1: prefer the tight near-hit slab around `HitLocation` so decals already flush on a wall
+    // never bleed onto interior rooms behind the facade.
+    let near_slab = (-DECAL_CLIP_DEPTH_BACK_UU, DECAL_CLIP_DEPTH_FRONT_UU);
+    let chosen_slab = if candidate_slab_coverage(
+        &candidates,
+        near_slab.0,
+        near_slab.1,
+        &mut poly_a,
+        &mut poly_b,
+    ) >= DECAL_CLIP_MIN_COVERAGE
+    {
+        Some(near_slab)
+    } else {
+        // Stage 2: for UE3 DecalActor projectors positioned off the wall along `+HitNormal`, snap to
+        // the frontmost receiver surface (closest to `0`, preferring `d <= 0` behind the projector on
+        // ties) whose tight slab meets minimum backing coverage.
+        let mut anchors: Vec<f64> = candidates.iter().map(|c| c.avg_d).collect();
+        anchors.sort_by(|&a, &b| {
+            a.abs()
+                .total_cmp(&b.abs())
+                .then_with(|| (a > 0.0).cmp(&(b > 0.0)))
+                .then_with(|| a.total_cmp(&b))
+        });
+        let mut last_tested: Option<f64> = None;
+        let mut found = None;
+        for anchor_d in anchors {
+            if last_tested.is_some_and(|prev| (anchor_d - prev).abs() < 1.0) {
+                continue;
+            }
+            last_tested = Some(anchor_d);
+            let smin = (anchor_d - DECAL_SLAB_BACK_UU).max(-DECAL_CLIP_SEARCH_BACK_UU);
+            let smax = (anchor_d + DECAL_SLAB_FRONT_UU).min(DECAL_CLIP_SEARCH_FRONT_UU);
+            if candidate_slab_coverage(&candidates, smin, smax, &mut poly_a, &mut poly_b)
+                >= DECAL_CLIP_MIN_COVERAGE
+            {
+                found = Some((smin, smax));
+                break;
+            }
+        }
+        found
+    };
+
+    let (slab_min, slab_max) = chosen_slab?;
+
+    let bias = f64::from(DECAL_SURFACE_BIAS_UU);
+    let out_normal = [basis.n[0] as f32, basis.n[1] as f32, basis.n[2] as f32];
+    let mut vertices: Vec<Vertex> = Vec::new();
+    let mut indices: Vec<u32> = Vec::new();
+    let mut emitted_tris = 0usize;
+
+    'emit: for cand in &candidates {
+        if cand.max_d < slab_min || cand.min_d > slab_max {
+            continue;
+        }
+        if cand.min_d >= slab_min && cand.max_d <= slab_max {
+            poly_a.clear();
+            poly_a.extend_from_slice(&cand.poly);
+        } else {
+            clip_poly_plane(&cand.poly, &mut poly_b, 2, slab_min, true);
+            clip_poly_plane(&poly_b, &mut poly_a, 2, slab_max, false);
+        }
+        if poly_a.len() < 3 {
+            continue;
+        }
+        // Enforce CCW screen-space winding when viewed from `+n`: since local +X is
+        // screen-right and local +Y is screen-down, CCW in NDC has negative 2D signed area.
+        let area2 = poly_2d_signed_area2(&poly_a);
+        if !area2.is_finite() || area2.abs() < 1e-7 {
+            continue;
+        }
+        if area2 > 0.0 {
+            poly_a.reverse();
+        }
+        let Ok(base) = u32::try_from(vertices.len()) else {
+            break 'emit;
+        };
+        for &[lx, ly, ld] in &poly_a {
+            let wx = basis.center_raw[0]
+                + basis.u[0] * (lx * basis.w)
+                + basis.v[0] * (ly * basis.h)
+                + basis.n[0] * (ld + bias);
+            let wy = basis.center_raw[1]
+                + basis.u[1] * (lx * basis.w)
+                + basis.v[1] * (ly * basis.h)
+                + basis.n[1] * (ld + bias);
+            let wz = basis.center_raw[2]
+                + basis.u[2] * (lx * basis.w)
+                + basis.v[2] * (ly * basis.h)
+                + basis.n[2] * (ld + bias);
+            let uv = [ox + (lx as f32 + 0.5) * tx, oy + (ly as f32 + 0.5) * ty];
+            vertices.push(Vertex {
+                position: [wx as f32, wy as f32, wz as f32],
+                normal: out_normal,
+                uv,
+                lightmap_uv: uv,
+            });
+        }
+        let m = poly_a.len();
+        for i in 1..(m - 1) {
+            indices.push(base);
+            indices.push(base + i as u32);
+            indices.push(base + (i + 1) as u32);
+            emitted_tris += 1;
+            if emitted_tris >= DECAL_MAX_CLIPPED_TRIS {
+                break 'emit;
+            }
+        }
+    }
+
+    if indices.is_empty() {
         return None;
     }
     let index_count = u32::try_from(indices.len()).ok()?;
@@ -2024,9 +2604,13 @@ fn clip_decal_to_scene_walls(
 
 /// Appends allowlisted `DecalActor` projection meshes to `plan` (default-deny for unverified decal
 /// materials, skipping any decal whose owning sublevel matches `excluded_levels`; `UNVERIFIED`).
-/// Clips each decal against intersecting opaque wall triangles in `plan` to avoid corner overhang
-/// and falls back to an outward-facing unit quad when no wall mesh intersects the frustum.
-/// Returns the number of decal instances appended.
+///
+/// When `plan` already contains opaque scene geometry, every decal must validate and clip against
+/// front-facing opaque receiver triangles (with two-stage depth anchoring up to 128 uu behind
+/// `HitLocation`); floating mid-air decals with no backing surface are skipped and counted in
+/// [`PlanStats::decals_skipped_unbacked`]. When `plan` has no opaque geometry at all (isolated basis
+/// tests), falls back to the outward-facing unit/tiled quad. Returns the number of decal instances
+/// appended.
 pub fn append_allowlisted_decal_quads(
     plan: &mut DrawPlan,
     decals: &[DecalProjection],
@@ -2036,6 +2620,9 @@ pub fn append_allowlisted_decal_quads(
         return 0;
     }
     let base_batches_len = plan.batches.len();
+    let has_opaque_scene = plan.batches[..base_batches_len]
+        .iter()
+        .any(|b| is_opaque_decal_receiver_batch(plan, b));
     let mut unit_mesh_id: Option<u32> = None;
     let mut slot_by_key: DetMap<(String, String), u32> = DetMap::new();
     let mut grouped: DetMap<(u32, u32), Vec<Instance>> = DetMap::new();
@@ -2057,15 +2644,19 @@ pub fn append_allowlisted_decal_quads(
         let Some(fallback_inst) = build_decal_quad_instance(decal) else {
             continue;
         };
-        let (mesh_id, inst) = if let Some(clipped) = clip_decal_to_scene_walls(
-            plan,
-            base_batches_len,
-            &basis,
-            decal.tile_x,
-            decal.tile_y,
-            decal.offset_x,
-            decal.offset_y,
-        ) {
+        let (mesh_id, inst) = if has_opaque_scene {
+            let Some(clipped) = clip_decal_to_scene_walls(
+                plan,
+                base_batches_len,
+                &basis,
+                decal.tile_x,
+                decal.tile_y,
+                decal.offset_x,
+                decal.offset_y,
+            ) else {
+                plan.stats.decals_skipped_unbacked += 1;
+                continue;
+            };
             plan.meshes.push(clipped);
             let id = u32::try_from(plan.meshes.len() - 1).unwrap_or(u32::MAX);
             (id, Instance::new(&Affine::IDENTITY))
@@ -2487,8 +3078,14 @@ mod l6_7_tests {
 
     #[test]
     fn allowlisted_decal_projection_accepts_grafitto_and_default_denies_unverified() {
-        let (s, _, _, _) = synth_scene_with_three_placements();
-        let mut plan = DrawPlan::build(&s);
+        let mut plan = DrawPlan {
+            meshes: Vec::new(),
+            slots: Vec::new(),
+            lightings: Vec::new(),
+            batches: Vec::new(),
+            dynamic_placements: DetMap::new(),
+            stats: PlanStats::default(),
+        };
         let base_batches = plan.batches.len();
 
         let allowlisted = DecalProjection {
@@ -2527,7 +3124,7 @@ mod l6_7_tests {
 
         let added = append_allowlisted_decal_quads(
             &mut plan,
-            &[allowlisted, denied, degenerate, excluded_level],
+            &[allowlisted.clone(), denied, degenerate, excluded_level],
             &["Synth_Outer".into()],
         );
         assert_eq!(added, 1, "only the valid allowlisted decal must be appended");
@@ -2543,17 +3140,27 @@ mod l6_7_tests {
         assert!((center[2] - 50.0).abs() < 1e-4);
         // Local (-0.5, -0.5, 0) = UV (0, 0) top-left -> screen-left (-Y) and screen-up (+Z).
         let tl = inst.world.apply([-0.5, -0.5, 0.0, 1.0]);
-        assert!((tl[1] - 40.0).abs() < 1e-3, "top-left Y={}", tl[1]);
-        assert!((tl[2] - 140.0).abs() < 1e-3, "top-left Z={}", tl[2]);
+        assert!((tl[1] - 40.0).abs() < 1e-3, "top-left Y={:?}", tl[1]);
+        assert!((tl[2] - 140.0).abs() < 1e-3, "top-left Z={:?}", tl[2]);
         // Local (+0.5, +0.5, 0) = UV (1, 1) bottom-right -> screen-right (+Y) and screen-down (-Z).
         let br = inst.world.apply([0.5, 0.5, 0.0, 1.0]);
-        assert!((br[1] - 360.0).abs() < 1e-3, "bottom-right Y={}", br[1]);
-        assert!((br[2] - (-40.0)).abs() < 1e-3, "bottom-right Z={}", br[2]);
+        assert!((br[1] - 360.0).abs() < 1e-3, "bottom-right Y={:?}", br[1]);
+        assert!((br[2] - (-40.0)).abs() < 1e-3, "bottom-right Z={:?}", br[2]);
         assert!(!batch.key.two_sided, "wall decals must cull back faces");
         assert!(!batch.key.mirrored, "wall decals must have positive determinant");
         let slot = &plan.slots[batch.key.material.unwrap() as usize];
         assert_eq!(slot.blend, Blend::Translucent);
         assert!(slot.unlit);
+
+        // On a populated opaque scene with no wall near `[100, 200, 50]`, the same floating decal
+        // must be rejected cleanly instead of hovering in mid-air.
+        let (s, _, _, _) = synth_scene_with_three_placements();
+        let mut populated = DrawPlan::build(&s);
+        let before = populated.batches.len();
+        let floating_added = append_allowlisted_decal_quads(&mut populated, &[allowlisted], &[]);
+        assert_eq!(floating_added, 0, "floating mid-air decal must be skipped on opaque scene");
+        assert_eq!(populated.stats.decals_skipped_unbacked, 1);
+        assert_eq!(populated.batches.len(), before);
     }
 
     #[test]
