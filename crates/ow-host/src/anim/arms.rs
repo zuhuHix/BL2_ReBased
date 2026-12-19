@@ -2533,19 +2533,30 @@ impl Arms {
         if !(rest_cam.is_finite() && cur_cam.is_finite()) {
             return None;
         }
-        let delta = cur_cam.then(&rigid_inverse(rest_cam));
-        if !delta.is_finite() {
+        let inv_rest = rigid_inverse(rest_cam);
+        let delta_rot_affine = cur_cam.then(&inv_rest);
+        if !delta_rot_affine.is_finite() {
             return None;
         }
+        // Express pure model-space `Camera` displacement `(t_cur - t_rest)` directly in `rest_cam`'s
+        // orthonormal basis (`(t_cur - t_rest) * R_rest^T`), so standing `Camera` height (~144-167 uu
+        // above `Root`) is never rotated by `cur_cam`'s pitched/rolled lying orientation and avoids
+        // subtracting two large rotated height vectors near clip end.
+        let disp_model = [
+            cur_cam.translation[0] - rest_cam.translation[0],
+            cur_cam.translation[1] - rest_cam.translation[1],
+            cur_cam.translation[2] - rest_cam.translation[2],
+        ];
+        let disp_rest = inv_rest.direction(disp_model);
         let delta_pos = [
-            crate::frame::to_f32(delta.translation[0]),
-            crate::frame::to_f32(delta.translation[1]),
-            crate::frame::to_f32(delta.translation[2]),
+            crate::frame::to_f32(disp_rest[0]),
+            crate::frame::to_f32(disp_rest[1]),
+            crate::frame::to_f32(disp_rest[2]),
         ];
         if !delta_pos.iter().all(|c| c.is_finite()) {
             return None;
         }
-        let delta_rot = crate::frame::rotator_from_engine(&delta.to_engine())?;
+        let delta_rot = crate::frame::rotator_from_engine(&delta_rot_affine.to_engine())?;
         Some((delta_pos, delta_rot))
     }
 
@@ -4440,5 +4451,108 @@ mod phaselock_arms_tests {
         assert_eq!(layer.action(), ArmsAction::Idle);
         assert_eq!(layer.active_intro_camera_delta(), None);
         assert_eq!(layer.active_intro_camera_delta_6dof(), None);
+    }
+
+    #[test]
+    fn intro_camera_delta_6dof_is_pure_displacement_uncorrupted_by_standing_height_and_lying_rotation() {
+        let id = [0.0f32, 0.0, 0.0, 1.0];
+        let rest_pos = [0.0f32, 0.0, 144.0];
+        let cur_pos = [0.0f32, 0.0, 30.0];
+        // In ow-host's Hamilton quat -> UE3 row-vector convention:
+        //   +pitch rotates around -Y; +roll rotates around -X; roll-then-pitch = quat_mul(q_pitch, q_roll).
+        let q_axis = |axis: [f64; 3], deg: f64| -> [f64; 4] {
+            let h = (deg * 0.5).to_radians();
+            let s = ow_core::num::sin_f64(h);
+            [axis[0] * s, axis[1] * s, axis[2] * s, ow_core::num::cos_f64(h)]
+        };
+        let q_pitch_pos45 = q_axis([0.0, -1.0, 0.0], 45.0);
+        let q_roll_neg12 = q_axis([-1.0, 0.0, 0.0], -12.0);
+        let q_lying_f64 = quat_mul(q_pitch_pos45, q_roll_neg12);
+        let cur_rot = [
+            q_lying_f64[0] as f32,
+            q_lying_f64[1] as f32,
+            q_lying_f64[2] as f32,
+            q_lying_f64[3] as f32,
+        ];
+
+        let mesh = SkeletalMesh::new(
+            vec![
+                Bone::new("Camera", None, BoneTransform::new(id, rest_pos)),
+                Bone::new("R_Hand", Some(0), BoneTransform::new(id, [20.0, 8.0, -10.0])),
+            ],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let skeleton = Skeleton::new(&mesh).expect("skeleton");
+        // 100 frames @ 10 fps = 10.0 s; frames 0..99 hold pitched+rolled lying pose at z=30,
+        // final frame (standing end pose) sits upright at z=144.
+        let frames = 100usize;
+        let mut cam_track = vec![BoneTransform::new(cur_rot, cur_pos); frames];
+        cam_track[frames - 1] = BoneTransform::new(id, rest_pos);
+        let hand_track = vec![BoneTransform::new(id, [20.0, 8.0, -10.0]); frames];
+        let intro_clip = BoundClip::new("ClaptrapIntro", 10.0, frames, vec![Some(cam_track), Some(hand_track)]);
+        let idle_clip = BoundClip::new(
+            "1st_Person_Unarmed_Idle",
+            10.0,
+            4,
+            vec![
+                Some(vec![BoneTransform::new(id, rest_pos); 4]),
+                Some(vec![BoneTransform::new(id, [20.0, 8.0, -10.0]); 4]),
+            ],
+        );
+        let native_clips = NativeHandsClips {
+            unarmed_idle: Some(idle_clip),
+            anim_set_count: 1,
+            sequence_count: 1,
+            ..NativeHandsClips::default()
+        };
+        let arms = Arms::from_native_clips(
+            mesh,
+            skeleton,
+            TreeDef::empty("Syn.PureDisp6Dof"),
+            ClipLibrary::new(),
+            Vec::new(),
+            0,
+            native_clips,
+        )
+        .expect("native arms");
+        let mut layer = ArmsLayer::new(arms).with_unarmed_intro_clip(Some(intro_clip));
+        layer.set_unarmed(true);
+        layer.sync_unarmed_intro_time(1.0);
+
+        let (dpos, drot) = layer
+            .active_intro_camera_delta_6dof()
+            .expect("6-DOF intro delta");
+        assert!(
+            dpos[0].abs() < 1e-3 && dpos[1].abs() < 1e-3 && (dpos[2] - (-114.0)).abs() < 1e-3,
+            "dpos must be pure [0, 0, -114] displacement (not rotated by cur_cam pitch/roll), got {dpos:?}"
+        );
+        let expected_pitch = (45.0 * ow_core::units::ROTATOR_UNITS_PER_DEGREE).round() as i32;
+        let expected_roll = (-12.0 * ow_core::units::ROTATOR_UNITS_PER_DEGREE).round() as i32;
+        assert!(
+            (drot.pitch - expected_pitch).abs() <= 2
+                && drot.yaw.abs() <= 2
+                && (drot.roll - expected_roll).abs() <= 2,
+            "expected pitch={expected_pitch} (+45 deg), yaw=0, roll={expected_roll} (-12 deg), got {drot:?}"
+        );
+
+        // Verify arms.placement(pose, view) keeps the Camera bone anchored exactly at `view.eye`.
+        let pose = layer.arms_mut().advance_steps(1, 1.0 / 60.0).expect("pose");
+        let view = ViewPose {
+            eye: [10.0, -5.0, 30.0],
+            rotation: drot,
+            fly: false,
+        };
+        let placed = layer.arms().placement(&pose, &view).expect("placement");
+        let cam_world = pose.model[0].then(&placed);
+        assert!(
+            (cam_world.translation[0] - 10.0).abs() < 1e-3
+                && (cam_world.translation[1] - (-5.0)).abs() < 1e-3
+                && (cam_world.translation[2] - 30.0).abs() < 1e-3,
+            "Camera bone must map exactly to view.eye, got {:?}",
+            cam_world.translation
+        );
     }
 }

@@ -3182,13 +3182,27 @@ fn append_opening_fade_from_white_rect(
     });
 }
 
+/// Standing player collision capsule half-height (uu above feet; Maya's `CollisionHeight = 80.0`).
+const PLAYER_CAPSULE_HALF_HEIGHT_UU: f64 = 80.0;
+/// Host floor-clearance safety bound (uu above spawn feet) during the `Glacial_P` opening snow wake-up,
+/// keeping the camera and its `10 uu` near clip plane safely above sloped snow terrain even when
+/// `Hands_Siren`'s `Camera` bone (`166.7 uu` standing vs `144-150 uu` pawn standing eye) drops `-140.7 uu`
+/// (**UNVERIFIED**).
+const INTRO_CAMERA_MIN_FEET_CLEARANCE_UU: f64 = 36.0;
+/// Host horizontal sanity bound (`|dX|, |dY| <= 60 uu`) for cooked intro `Camera` bone displacement
+/// (all 902 frames of `ClaptrapIntro` stay within `dX in [-0.01, +41.9]`, `dY in [-8.5, +7.2]`; **UNVERIFIED**).
+const INTRO_CAMERA_MAX_HORIZ_OFFSET_UU: f64 = 60.0;
+
 /// Resolves opening wake-up camera full 6-DOF `(world_pos_offset_uu, rot_offset)` from the cooked
 /// `Camera` bone displacement (`ArmsLayer::active_intro_camera_delta_6dof`) across the full
 /// `30.0667 s` `Act1SnowWake` duration with smooth `1.0 s` (`UNARMED_INTRO_BLEND_OUT_SECS`) tail
-/// blend-out, yaw rotation of `[dX, dY, dZ]`, and eye-height scaling (`eye_height / 64.0`).
+/// blend-out, yaw rotation of `[dX, dY, dZ]`, eye-height scaling (capped at `1.0` so standing
+/// `STANDING_EYE_HEIGHT = 70.0` does not over-scale cooked `Camera` bone motion), horizontal sanity
+/// bounds (`±60 uu`), and a snow-surface ground-clearance floor (`>= 36 uu` above spawn feet;
+/// **UNVERIFIED**).
 ///
 /// Falls back to [`crate::early_campaign::wake_camera_offset`] ONLY when no native arms intro clip
-/// delta is available (headless / synthetic tests; lane W5-INT / W5-2 / W5-4; **UNVERIFIED**).
+/// delta is available (headless / synthetic tests; lane W5-INT / W5-2 / W5-4 / W6-3; **UNVERIFIED**).
 fn resolve_wake_camera_offset(
     elapsed: f32,
     clip_duration_secs: Option<f32>,
@@ -3222,17 +3236,30 @@ fn resolve_wake_camera_offset(
         } else {
             1.0
         };
-        let eye_scale = if eye_height_uu.is_finite() && eye_height_uu > 0.0 {
-            f64::from((eye_height_uu / 64.0).clamp(0.5, 1.5))
+        let effective_eye_height = if eye_height_uu.is_finite() && eye_height_uu > 0.0 {
+            f64::from(eye_height_uu)
         } else {
-            1.0
+            64.0
         };
+        // Cap eye_scale at 1.0 so Maya's 70 uu STANDING_EYE_HEIGHT does not amplify already-1:1
+        // cooked `Hands_Siren` Camera bone drops by 70/64 (1.09375x), while still scaling down for
+        // shorter/crouched eye heights.
+        let eye_scale = (effective_eye_height / 64.0).clamp(0.5, 1.0);
+        // Host snow-surface ground-clearance safety bound (UNVERIFIED): keep camera eye at least
+        // `INTRO_CAMERA_MIN_FEET_CLEARANCE_UU` (36 uu) above spawn feet (`feet_z = eye_z - (80 + eye_height)`).
+        let max_safe_drop_z = (PLAYER_CAPSULE_HALF_HEIGHT_UU + effective_eye_height
+            - INTRO_CAMERA_MIN_FEET_CLEARANCE_UU)
+            .max(0.0);
+        let dx_local = (f64::from(dpos[0]) * eye_scale)
+            .clamp(-INTRO_CAMERA_MAX_HORIZ_OFFSET_UU, INTRO_CAMERA_MAX_HORIZ_OFFSET_UU);
+        let dy_local = (f64::from(dpos[1]) * eye_scale)
+            .clamp(-INTRO_CAMERA_MAX_HORIZ_OFFSET_UU, INTRO_CAMERA_MAX_HORIZ_OFFSET_UU);
+        let dz_local = (f64::from(dpos[2]) * eye_scale).max(-max_safe_drop_z);
         let [yaw_fwd, yaw_right, _] = rotator_axes(Rotator::new(0, base_yaw, 0));
-        let scale = eye_scale * tail_weight;
         let world_offset = [
-            ((yaw_fwd[0] * f64::from(dpos[0]) + yaw_right[0] * f64::from(dpos[1])) * scale) as f32,
-            ((yaw_fwd[1] * f64::from(dpos[0]) + yaw_right[1] * f64::from(dpos[1])) * scale) as f32,
-            (f64::from(dpos[2]) * scale) as f32,
+            ((yaw_fwd[0] * dx_local + yaw_right[0] * dy_local) * tail_weight) as f32,
+            ((yaw_fwd[1] * dx_local + yaw_right[1] * dy_local) * tail_weight) as f32,
+            (dz_local * tail_weight) as f32,
         ];
         if world_offset.iter().all(|c| c.is_finite()) {
             let rot_offset = Rotator::new(
@@ -6065,9 +6092,13 @@ mod tests {
         }];
         drawer.snapshot(&snap);
         let waking_view = drawer.view.expect("waking view");
+        // At eye_height_uu = 64.0 (standing eye 144.0 uu above feet), ground-clearance floor
+        // clamps a -126.0 uu drop to -108.0 uu (keeping eye >= feet_z + 36.0 uu -> 150.0 - 108.0 = 42.0).
+        let expected_clamped_drop =
+            (PLAYER_CAPSULE_HALF_HEIGHT_UU + 64.0 - INTRO_CAMERA_MIN_FEET_CLEARANCE_UU) as f32;
         assert!(
-            (waking_view.eye[2] - (150.0 - 126.0)).abs() < 1e-2,
-            "expected cooked Camera bone Z=-126 to drive wake eye Z=24, got {}",
+            (waking_view.eye[2] - (150.0 - expected_clamped_drop)).abs() < 1e-2,
+            "expected cooked Camera bone Z=-126 to clamp to ground-clearance floor -108 (eye Z=42), got {}",
             waking_view.eye[2]
         );
 
@@ -6356,6 +6387,87 @@ mod tests {
         });
         assert!(drawer.advance_world_discovery_timer(0.016).is_some());
         assert!(drawer.active_world_discovery().is_some());
+    }
+
+    #[test]
+    fn resolve_wake_camera_offset_enforces_snow_surface_ground_clearance_floor() {
+        // 1. Standing at eye_height_uu = 64.0 (standing eye = feet_z + 80 + 64 = feet_z + 144):
+        //    even an extreme -150 uu clip drop must clamp world_offset[2] to -108 uu so eye_z
+        //    never drops below feet_z + INTRO_CAMERA_MIN_FEET_CLEARANCE_UU (36 uu).
+        let feet_z = 250.0_f32;
+        let standing_eye_64 = feet_z + (PLAYER_CAPSULE_HALF_HEIGHT_UU as f32) + 64.0;
+        let (off_150, rot_150) = resolve_wake_camera_offset(
+            5.0,
+            Some(30.0667),
+            Some(([24.0, -2.0, -150.0], Rotator::new(-4000, 1200, -500))),
+            0,
+            64.0,
+        );
+        let eye_z_150 = standing_eye_64 + off_150[2];
+        assert!(
+            (off_150[2] - (-108.0)).abs() < 1e-3,
+            "expected -150 uu drop clamped to -108 uu at eye_height=64, got {:?}",
+            off_150
+        );
+        assert!(
+            eye_z_150 >= feet_z + (INTRO_CAMERA_MIN_FEET_CLEARANCE_UU as f32) - 1e-3,
+            "eye_z ({eye_z_150:?}) must stay >= feet_z + 36 uu"
+        );
+        assert_eq!(rot_150, Rotator::new(-4000, 1200, -500));
+
+        // 2. Live Maya standing eye height (STANDING_EYE_HEIGHT = 70.0 -> standing eye = feet_z + 150):
+        //    a -140.7 uu drop must NOT be amplified by 70/64 (which used to push eye_z below feet_z)
+        //    and must clamp cleanly to -114 uu (eye_z = feet_z + 36 uu).
+        let standing_eye_70 =
+            feet_z + (PLAYER_CAPSULE_HALF_HEIGHT_UU as f32) + (crate::down::STANDING_EYE_HEIGHT as f32);
+        let (off_maya, _) = resolve_wake_camera_offset(
+            20.0,
+            Some(30.0667),
+            Some(([22.1, 2.4, -140.7], Rotator::new(-320, -2016, 840))),
+            0,
+            crate::down::STANDING_EYE_HEIGHT as f32,
+        );
+        let eye_z_maya = standing_eye_70 + off_maya[2];
+        assert!(
+            (off_maya[0] - 22.1).abs() < 1e-2 && (off_maya[1] - 2.4).abs() < 1e-2,
+            "standing eye_height=70 must not amplify horizontal displacement by 70/64, got {off_maya:?}"
+        );
+        assert!(
+            (off_maya[2] - (-114.0)).abs() < 1e-3,
+            "expected -140.7 uu drop clamped to -114 uu at eye_height=70, got {off_maya:?}"
+        );
+        assert!(
+            eye_z_maya >= feet_z + (INTRO_CAMERA_MIN_FEET_CLEARANCE_UU as f32) - 1e-3,
+            "Maya eye_z ({eye_z_maya:?}) must stay >= feet_z + 36 uu"
+        );
+
+        // 3. Extreme horizontal displacements are bounded to +/- 60 uu while safe drops and positive
+        //    stand-up Z offsets pass through unmodified.
+        let (off_horiz, _) = resolve_wake_camera_offset(
+            10.0,
+            Some(30.0667),
+            Some(([-120.0, 95.0, -50.0], Rotator::new(0, 0, 0))),
+            0,
+            64.0,
+        );
+        assert!(
+            (off_horiz[0] - (-60.0)).abs() < 1e-3
+                && (off_horiz[1] - 60.0).abs() < 1e-3
+                && (off_horiz[2] - (-50.0)).abs() < 1e-3,
+            "horizontal offsets must clamp to +/-60 uu while safe -50 uu Z passes through, got {off_horiz:?}"
+        );
+
+        let (off_stand, _) = resolve_wake_camera_offset(
+            27.0,
+            Some(30.0667),
+            Some(([21.5, 7.1, 7.8], Rotator::new(-4770, -560, 400))),
+            0,
+            crate::down::STANDING_EYE_HEIGHT as f32,
+        );
+        assert!(
+            (off_stand[2] - 7.8).abs() < 1e-2,
+            "positive stand-up Z offset must pass through unmodified, got {off_stand:?}"
+        );
     }
 }
 
