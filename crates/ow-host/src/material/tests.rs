@@ -1932,3 +1932,742 @@ fn resolve_snow_overlay_supports_vertex_painted_snow_rocks_and_keeps_sanctuary_u
     ];
     assert_eq!(resolve_snow_overlay(&sanc_building, &sanc_info), [0.0; 4]);
 }
+
+#[test]
+fn broadened_diffuse_params_resolve_and_reject_normal_mask_specular_textures() {
+    // AI-assisted (Antigravity / Gemini 4 Neon). Synthetic verification of broadened UE3/BL2
+    // diffuse parameter lookup and strict rejection of normal/bump/specular/mask albedo traps.
+    let planar = |t: &str| {
+        if t.ends_with("Cube") {
+            Some("Engine.TextureCube".to_string())
+        } else {
+            Some("Engine.Texture2D".to_string())
+        }
+    };
+    let opaque_empty = info(Blend::Opaque, &[]);
+
+    // 1. Direct draw::CHANNEL_NAMES diffuse params resolve Named; broadened UE3/BL2 params resolve ParameterFallback.
+    for (param, tex_path) in [
+        ("Diffuse", "Synth.WallMain_Dif"),
+        ("p_Diffuse", "Synth.SteelMain_Dif"),
+        ("Albedo", "Synth.SteelAlbedo"),
+    ] {
+        let mat = scene_material(vec![texture(tex_path, Some(param), 0)]);
+        assert_eq!(
+            diffuse_source_for("Synth.Mat_Prop", &mat, &opaque_empty, &planar),
+            DiffuseSource::Named,
+            "direct channel parameter {param} should resolve Named"
+        );
+    }
+    for (param, tex_path) in [
+        ("DiffuseTexture", "Synth.Locker_Dif"),
+        ("BaseTexture", "Synth.CabinetBase"),
+        ("AlbedoTexture", "Synth.SteelAlbedoTex"),
+        ("Color", "Synth.TrimColorTex"),
+        ("DetailDiffuse", "Synth.MetalDetail_Dif"),
+        ("SnowDiffuse", "Synth.ArcticSnow_Dif"),
+        ("IceDiffuse", "Synth.GlacierIce_Dif"),
+    ] {
+        let mat = scene_material(vec![texture(tex_path, Some(param), 0)]);
+        assert_eq!(
+            diffuse_source_for("Synth.Mat_Prop", &mat, &opaque_empty, &planar),
+            DiffuseSource::ParameterFallback(tex_path.into()),
+            "parameter {param} should resolve {tex_path}"
+        );
+    }
+
+    // 2. Primary DiffuseTexture beats lower-priority DetailDiffuse and ignores non-diffuse siblings.
+    let multi = scene_material(vec![
+        texture("Synth.Cabinet_Nrm", Some("NormalMap"), 0),
+        texture("Synth.Cabinet_Bump", Some("Bump"), 0),
+        texture("Synth.Cabinet_Masks", Some("p_Masks"), 0),
+        texture("Synth.Cabinet_Spec", Some("Specular"), 0),
+        texture("Synth.MetalDetail_Dif", Some("DetailDiffuse"), 0),
+        texture("Synth.CabinetPrimary_Dif", Some("DiffuseTexture"), 1),
+    ]);
+    assert_eq!(
+        diffuse_source_for("Synth.Mati_Cabinet", &multi, &opaque_empty, &planar),
+        DiffuseSource::ParameterFallback("Synth.CabinetPrimary_Dif".into())
+    );
+
+    // 3. Nearer child MIC overrides parent MIC for both same-name and equal-priority aliases.
+    let child_override = scene_material(vec![
+        texture("Synth.ParentSteel_Dif", Some("DiffuseTexture"), 2),
+        texture("Synth.ChildLocker_Dif", Some("BaseTexture"), 0),
+    ]);
+    assert_eq!(
+        diffuse_source_for("Synth.Mati_ChildLocker", &child_override, &opaque_empty, &planar),
+        DiffuseSource::ParameterFallback("Synth.ChildLocker_Dif".into())
+    );
+
+    // 4. Normal, bump, specular, and mask parameters & textures are NEVER picked as diffuse albedo.
+    let only_non_diffuse_params = scene_material(vec![
+        texture("Synth.Cabinet_Nrm", Some("Normal"), 0),
+        texture("Synth.Cabinet_NormalMap", Some("NormalMap"), 0),
+        texture("Synth.Cabinet_Norm", Some("p_Normal"), 0),
+        texture("Synth.Cabinet_Bump", Some("Bump"), 0),
+        texture("Synth.Cabinet_Spec", Some("Specular"), 0),
+        texture("Synth.Cabinet_Mask", Some("Mask"), 0),
+        texture("Synth.Cabinet_Masks", Some("p_Masks"), 0),
+    ]);
+    assert_eq!(
+        diffuse_source_for("Synth.Mati_OnlyAux", &only_non_diffuse_params, &opaque_empty, &planar),
+        DiffuseSource::None
+    );
+
+    // Even if a normal/mask/specular/stub/cube texture is mistakenly wired into a diffuse parameter,
+    // it must be rejected.
+    for bad_tex in [
+        "Synth.Cabinet_Nrm",
+        "Synth.Cabinet_Norm",
+        "Synth.Cabinet_Normal",
+        "Synth.Cabinet_Bump",
+        "Synth.Cabinet_Spec",
+        "Synth.Cabinet_SPC",
+        "Synth.Cabinet_S",
+        "Synth.Cabinet_Mask",
+        "Synth.Cabinet_Masks",
+        "Common_Textures.Stub.StubGrey",
+        "Synth.EnvReflection_Cube",
+    ] {
+        let bad_mat = scene_material(vec![texture(bad_tex, Some("DiffuseTexture"), 0)]);
+        assert_eq!(
+            diffuse_source_for("Synth.Mati_BadTex", &bad_mat, &opaque_empty, &planar),
+            DiffuseSource::None,
+            "{bad_tex} must never be accepted as diffuse albedo"
+        );
+    }
+
+    // Cooked-list fallback must also reject _Masks, _SPC, _Norm, _Bump, _S so CookedSole never
+    // picks a packed mask or normal map.
+    let aux_cooked = info(
+        Blend::Opaque,
+        &[
+            "Synth.Cabinet_Norm",
+            "Synth.Cabinet_Bump",
+            "Synth.Cabinet_Masks",
+            "Synth.Cabinet_SPC",
+            "Synth.Cabinet_S",
+            "Synth.Cabinet_Glow",
+        ],
+    );
+    assert_eq!(
+        diffuse_source_for("Synth.Mati_AuxCooked", &scene_material(vec![]), &aux_cooked, &planar),
+        DiffuseSource::None
+    );
+
+    // A stub in p_Diffuse must not block a real DiffuseTexture or cooked _Dif.
+    let stub_plus_real = scene_material(vec![
+        texture("Common_Textures.Stub.StubGrey", Some("p_Diffuse"), 0),
+        texture("Synth.RealLocker_Dif", Some("DiffuseTexture"), 1),
+    ]);
+    assert_eq!(
+        diffuse_source_for("Synth.Mati_StubOverridden", &stub_plus_real, &opaque_empty, &planar),
+        DiffuseSource::ParameterFallback("Synth.RealLocker_Dif".into())
+    );
+
+    // Explicit `_Dif` asset whose subject happens to mention "Mask" stays allowed as diffuse.
+    let subject_mask_dif = scene_material(vec![texture(
+        "Synth.BanditMask_Dif",
+        Some("DiffuseTexture"),
+        0,
+    )]);
+    assert_eq!(
+        diffuse_source_for("Synth.Mati_Bandit", &subject_mask_dif, &opaque_empty, &planar),
+        DiffuseSource::ParameterFallback("Synth.BanditMask_Dif".into())
+    );
+}
+
+#[test]
+fn multi_hop_mic_chain_diffuse_resolution_cycle_safety_and_peach_fallback_suppression() {
+    // AI-assisted (Antigravity / Gemini 4 Neon). End-to-end synthetic DefStore verification of:
+    // - 3-hop MaterialInstanceConstant parent chain diffuse texture inheritance & override,
+    // - unparameterized MaterialExpressionTextureSample diffuse recovery,
+    // - 2-hop and self-parent cycle detection (terminating cleanly without hanging or losing params),
+    // - bright peach/pink/magenta/white untextured placeholder rejection -> grounded neutral fallback.
+    use ow_defs::identity::IdentityPolicy;
+    use ow_object::heap::ObjectSpace;
+    use ow_package::testkit::reflect::Declarations;
+    use ow_package::testkit::{Export, PackageBuilder};
+
+    let f32s = |vals: &[f32]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_le_bytes()).collect() };
+    let add = |p: &mut PackageBuilder, class: i32, name: &str, outer: i32, payload: Vec<u8>| {
+        let mut e = Export::new(class, name, payload);
+        e.outer = outer;
+        p.add_export_with(e)
+    };
+
+    let core_bytes = {
+        let mut d = Declarations::new(&["Byte", "Float"]);
+        let object = d.cls("Object", 0);
+        d.default_object(object, "Object");
+        let color = d.struct_in(object, "Color", 0, None);
+        for f in ["A", "R", "G", "B"] {
+            d.prop("Byte", color, f, 0);
+        }
+        let lcolor = d.struct_in(object, "LinearColor", 0, None);
+        for f in ["A", "B", "G", "R"] {
+            d.prop("Float", lcolor, f, 0);
+        }
+        let package = d.cls("Package", object);
+        d.default_object(package, "Package");
+        d.build()
+    };
+
+    let engine_bytes = {
+        let mut d = Declarations::new(&["Int", "Float", "Struct", "Object", "Array", "Name"]);
+        let core = d.p.add_import("Core", "Package", 0, "Core");
+        let object = d.p.add_import("Core", "Class", core, "Object");
+        let lcolor = d.p.add_import("Core", "ScriptStruct", object, "LinearColor");
+        let texture = d.cls("Texture", object);
+        d.default_object(texture, "Texture");
+        let tex2d = d.cls("Texture2D", texture);
+        d.default_object(tex2d, "Texture2D");
+        let interface = d.cls("MaterialInterface", object);
+        d.default_object(interface, "MaterialInterface");
+        let material = d.cls("Material", interface);
+        d.array_of(material, "Expressions", "Object", object);
+        d.default_object(material, "Material");
+        let instance = d.cls("MaterialInstance", interface);
+        d.prop("Object", instance, "Parent", interface);
+        let scalar = d.struct_in(instance, "ScalarParameterValue", 0, None);
+        d.prop("Float", scalar, "ParameterValue", 0);
+        d.prop("Name", scalar, "ParameterName", 0);
+        d.array_of(instance, "ScalarParameterValues", "Struct", scalar);
+        let vector = d.struct_in(instance, "VectorParameterValue", 0, None);
+        d.prop("Struct", vector, "ParameterValue", lcolor);
+        d.prop("Name", vector, "ParameterName", 0);
+        d.array_of(instance, "VectorParameterValues", "Struct", vector);
+        let tex_param = d.struct_in(instance, "TextureParameterValue", 0, None);
+        d.prop("Object", tex_param, "ParameterValue", texture);
+        d.prop("Name", tex_param, "ParameterName", 0);
+        d.array_of(instance, "TextureParameterValues", "Struct", tex_param);
+        d.default_object(instance, "MaterialInstance");
+        let constant = d.cls("MaterialInstanceConstant", instance);
+        d.default_object(constant, "MaterialInstanceConstant");
+        let expr = d.cls("MaterialExpression", object);
+        d.default_object(expr, "MaterialExpression");
+        let tex_sample = d.cls("MaterialExpressionTextureSample", expr);
+        d.prop("Object", tex_sample, "Texture", texture);
+        d.default_object(tex_sample, "MaterialExpressionTextureSample");
+        d.build()
+    };
+
+    let mats_bytes = {
+        let mut p = PackageBuilder::new_empty();
+        p.names(["None"]);
+        let engine = p.add_import("Core", "Package", 0, "Engine");
+        let mat_cls = p.add_import("Core", "Class", engine, "Material");
+        let mic_cls = p.add_import("Core", "Class", engine, "MaterialInstanceConstant");
+        let tex_cls = p.add_import("Core", "Class", engine, "Texture2D");
+        let sample_cls = p.add_import("Core", "Class", engine, "MaterialExpressionTextureSample");
+
+        let tex_payload = |p: &mut PackageBuilder, shade: u8| {
+            let mut out = vec![0u8; 4];
+            let detail = p.fname("EPixelFormat", 0);
+            let value = p.fname("PF_G8", 0);
+            out.extend(p.tag_detail("Format", "ByteProperty", &detail, &value));
+            out.extend(p.none());
+            out.extend(vec![0u8; 16]);
+            out.extend(words(&[1, 0, 16, 16, 0]));
+            out.extend([shade; 16]);
+            out.extend(words(&[4, 4]));
+            out
+        };
+        let make_tex_entry = |p: &mut PackageBuilder, name: &str, tex_export: i32| {
+            let mut e = p.name_tag("ParameterName", name);
+            e.extend(p.object_tag("ParameterValue", tex_export));
+            e.extend(p.none());
+            e
+        };
+        let make_vec_entry = |p: &mut PackageBuilder, name: &str, rgba: [f32; 4]| {
+            let mut e = p.name_tag("ParameterName", name);
+            e.extend(p.struct_tag("ParameterValue", "LinearColor", &f32s(&rgba)));
+            e.extend(p.none());
+            e
+        };
+        let make_scalar_entry = |p: &mut PackageBuilder, name: &str, v: f32| {
+            let mut e = p.name_tag("ParameterName", name);
+            e.extend(p.float_tag("ParameterValue", v));
+            e.extend(p.none());
+            e
+        };
+
+        // Textures
+        let t_steel = tex_payload(&mut p, 120);
+        let steel_dif = add(&mut p, tex_cls, "SteelBase_Dif", 0, t_steel);
+        let t_nrm = tex_payload(&mut p, 128);
+        let steel_nrm = add(&mut p, tex_cls, "SteelBase_Nrm", 0, t_nrm);
+        let t_masks = tex_payload(&mut p, 90);
+        let steel_masks = add(&mut p, tex_cls, "SteelBase_Masks", 0, t_masks);
+        let t_slab = tex_payload(&mut p, 140);
+        let slab_dif = add(&mut p, tex_cls, "ConcreteSlab_Dif", 0, t_slab);
+        let t_cycle = tex_payload(&mut p, 110);
+        let cycle_dif = add(&mut p, tex_cls, "CycleMetal_Dif", 0, t_cycle);
+
+        // Base material with empty cooked list (forces chain TextureParameterValues lookup)
+        let mut base_empty = vec![0u8; 4];
+        base_empty.extend(p.none());
+        base_empty.extend(words(&[0, 0, 7, 1, 2, 3, 4, 9, 0]));
+        let mat_master = add(&mut p, mat_cls, "Mat_IndustrialMaster", 0, base_empty);
+
+        // 3-hop chain: Leaf_MetalLocker -> Mid_Cabinet -> Top_Steel -> Mat_IndustrialMaster
+        let mut top_texs = make_tex_entry(&mut p, "DiffuseTexture", steel_dif);
+        top_texs.extend(make_tex_entry(&mut p, "NormalMap", steel_nrm));
+        let mut top_bytes = vec![0u8; 4];
+        top_bytes.extend(p.object_tag("Parent", mat_master));
+        top_bytes.extend(p.array_tag("TextureParameterValues", 2, &top_texs));
+        top_bytes.extend(p.none());
+        let top_mic = add(&mut p, mic_cls, "Mati_TopSteel", 0, top_bytes);
+
+        let mid_texs = make_tex_entry(&mut p, "p_Masks", steel_masks);
+        let mut mid_bytes = vec![0u8; 4];
+        mid_bytes.extend(p.object_tag("Parent", top_mic));
+        mid_bytes.extend(p.array_tag("TextureParameterValues", 1, &mid_texs));
+        mid_bytes.extend(p.none());
+        let mid_mic = add(&mut p, mic_cls, "Mati_MidCabinet", 0, mid_bytes);
+
+        let mut leaf_bytes = vec![0u8; 4];
+        leaf_bytes.extend(p.object_tag("Parent", mid_mic));
+        leaf_bytes.extend(p.none());
+        add(&mut p, mic_cls, "Mati_LeafLocker", 0, leaf_bytes);
+
+        // Unparameterized MaterialExpressionTextureSample on a base Material
+        let mut expr_bytes = vec![0u8; 4];
+        expr_bytes.extend(p.object_tag("Texture", slab_dif));
+        expr_bytes.extend(p.none());
+        let sample_expr = add(&mut p, sample_cls, "TexSample_0", 0, expr_bytes);
+        let mut slab_mat = vec![0u8; 4];
+        slab_mat.extend(p.array_tag("Expressions", 1, &words(&[sample_expr])));
+        slab_mat.extend(p.none());
+        slab_mat.extend(words(&[0, 0, 7, 1, 2, 3, 4, 9, 0]));
+        let slab_mat_idx = add(&mut p, mat_cls, "Mat_ExprSampleSlab", 0, slab_mat);
+
+        // 2-hop parent cycle: CycleA -> CycleB -> CycleA (export indices follow slab_mat_idx sequentially).
+        let idx_a = slab_mat_idx + 1;
+        let idx_b = idx_a + 1;
+        let cyc_a_tex = make_tex_entry(&mut p, "DiffuseTexture", cycle_dif);
+        let cyc_a_sc = make_scalar_entry(&mut p, "SpecularPower", 40.0);
+        let mut cyc_a_bytes = vec![0u8; 4];
+        cyc_a_bytes.extend(p.object_tag("Parent", idx_b));
+        cyc_a_bytes.extend(p.array_tag("TextureParameterValues", 1, &cyc_a_tex));
+        cyc_a_bytes.extend(p.array_tag("ScalarParameterValues", 1, &cyc_a_sc));
+        cyc_a_bytes.extend(p.none());
+        assert_eq!(add(&mut p, mic_cls, "Mati_CycleA", 0, cyc_a_bytes), idx_a);
+
+        let cyc_b_vec = make_vec_entry(&mut p, "p_Color", [0.22, 0.28, 0.34, 1.0]);
+        let mut cyc_b_bytes = vec![0u8; 4];
+        cyc_b_bytes.extend(p.object_tag("Parent", idx_a));
+        cyc_b_bytes.extend(p.array_tag("VectorParameterValues", 1, &cyc_b_vec));
+        cyc_b_bytes.extend(p.none());
+        assert_eq!(add(&mut p, mic_cls, "Mati_CycleB", 0, cyc_b_bytes), idx_b);
+
+        // Self-cycle MIC: SelfLoop -> SelfLoop
+        let idx_self = idx_b + 1;
+        let mut self_bytes = vec![0u8; 4];
+        self_bytes.extend(p.object_tag("Parent", idx_self));
+        self_bytes.extend(p.none());
+        assert_eq!(add(&mut p, mic_cls, "Mati_SelfLoop", 0, self_bytes), idx_self);
+
+        // Untextured metal cabinet with bright peach p_Color = [0.95, 0.58, 0.44, 1.0] -> must NOT
+        // emit peach; must fall back to grounded weathered industrial steel!
+        let peach_vec = make_vec_entry(&mut p, "p_Color", [0.95, 0.58, 0.44, 1.0]);
+        let mut peach_cab_bytes = vec![0u8; 4];
+        peach_cab_bytes.extend(p.object_tag("Parent", mat_master));
+        peach_cab_bytes.extend(p.array_tag("VectorParameterValues", 1, &peach_vec));
+        peach_cab_bytes.extend(p.none());
+        add(&mut p, mic_cls, "Mati_PeachCabinet", 0, peach_cab_bytes);
+
+        // Untextured concrete slab with hot magenta p_DiffuseColor = [1.0, 0.0, 1.0, 1.0] -> grounded slate!
+        let mag_vec = make_vec_entry(&mut p, "p_DiffuseColor", [1.0, 0.0, 1.0, 1.0]);
+        let mut mag_slab_bytes = vec![0u8; 4];
+        mag_slab_bytes.extend(p.object_tag("Parent", mat_master));
+        mag_slab_bytes.extend(p.array_tag("VectorParameterValues", 1, &mag_vec));
+        mag_slab_bytes.extend(p.none());
+        add(&mut p, mic_cls, "Mati_MagentaConcreteSlab", 0, mag_slab_bytes);
+
+        // Untextured glacial ice with identity white p_Color = [1.0, 1.0, 1.0, 1.0] -> grounded ice tone!
+        let white_vec = make_vec_entry(&mut p, "p_Color", [1.0, 1.0, 1.0, 1.0]);
+        let mut white_ice_bytes = vec![0u8; 4];
+        white_ice_bytes.extend(p.object_tag("Parent", mat_master));
+        white_ice_bytes.extend(p.array_tag("VectorParameterValues", 1, &white_vec));
+        white_ice_bytes.extend(p.none());
+        add(&mut p, mic_cls, "Mati_UntexturedIceSheet", 0, white_ice_bytes);
+
+        p.build()
+    };
+
+    let dir = std::env::temp_dir().join(format!("ow-host-wc7-chain-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let files = [
+        ("Core.upk", core_bytes),
+        ("Engine.upk", engine_bytes),
+        ("ChainMats.upk", mats_bytes),
+    ];
+    let refs: Vec<(&str, &[u8])> = files.iter().map(|(n, b)| (*n, b.as_slice())).collect();
+    let mut defs = DefStore::from_synthetic(
+        &dir,
+        &refs,
+        IdentityPolicy::FirstInScanOrder,
+        ow_core::ParityMode::Off,
+    )
+    .expect("synthetic chain store");
+    let mut space = ObjectSpace::new();
+    let mut scene = Scene::empty("ChainMats", crate::scene::SceneAssets::new(dir.clone()));
+    for path in [
+        "ChainMats.Mati_LeafLocker",
+        "ChainMats.Mat_ExprSampleSlab",
+        "ChainMats.Mati_CycleA",
+        "ChainMats.Mati_SelfLoop",
+        "ChainMats.Mati_PeachCabinet",
+        "ChainMats.Mati_MagentaConcreteSlab",
+        "ChainMats.Mati_UntexturedIceSheet",
+    ] {
+        scene.materials.insert(path.into(), scene_material(vec![]));
+    }
+
+    let mut library = MaterialLibrary::read(&mut defs, &mut space, &scene);
+
+    // 1. 3-hop MIC parent chain resolves inherited DiffuseTexture and normal without picking p_Masks.
+    let leaf = library.materials.get("ChainMats.Mati_LeafLocker").unwrap();
+    assert_eq!(
+        leaf.diffuse,
+        DiffuseSource::ParameterFallback("ChainMats.SteelBase_Dif".into())
+    );
+    assert_eq!(leaf.diffuse.texture(), Some("ChainMats.SteelBase_Dif"));
+    assert_eq!(leaf.normal_candidates, vec!["ChainMats.SteelBase_Nrm".to_string()]);
+    assert!(leaf.error.is_none(), "unexpected error: {:?}", leaf.error);
+
+    // 2. Unparameterized MaterialExpressionTextureSample resolves ConcreteSlab_Dif.
+    let expr_slab = library.materials.get("ChainMats.Mat_ExprSampleSlab").unwrap();
+    assert_eq!(
+        expr_slab.diffuse,
+        DiffuseSource::Unnamed("ChainMats.ConcreteSlab_Dif".into())
+    );
+
+    // 3. 2-hop parent cycle terminates immediately with cycle error while retaining collected params & diffuse.
+    let cyc_a = library.materials.get("ChainMats.Mati_CycleA").unwrap();
+    assert!(
+        cyc_a.error.as_deref().is_some_and(|e| e.contains("cycle")),
+        "expected cycle error, got {:?}",
+        cyc_a.error
+    );
+    assert_eq!(cyc_a.scalar("SpecularPower"), Some(40.0));
+    assert_eq!(cyc_a.vector("p_Color"), Some([0.22, 0.28, 0.34, 1.0]));
+    assert_eq!(
+        cyc_a.diffuse,
+        DiffuseSource::ParameterFallback("ChainMats.CycleMetal_Dif".into())
+    );
+
+    // Self-loop also terminates cleanly and resolves grounded neutral fallback rather than looping.
+    let self_loop = library.materials.get("ChainMats.Mati_SelfLoop").unwrap();
+    assert!(
+        self_loop.error.as_deref().is_some_and(|e| e.contains("cycle")),
+        "expected self-cycle error, got {:?}",
+        self_loop.error
+    );
+    assert!(matches!(self_loop.diffuse, DiffuseSource::FallbackNeutral(_)));
+
+    // Skinned material resolution over cyclic MIC chain also terminates cleanly without duplicates.
+    let skinned_cyc = library.resolve_skinned_material(&mut defs, &mut space, &scene, "ChainMats.Mati_CycleA");
+    assert_eq!(skinned_cyc.diffuse.len(), 1);
+    assert_eq!(skinned_cyc.diffuse[0].path, "ChainMats.CycleMetal_Dif");
+
+    // 4. Peach/magenta/white placeholder untextured slabs fall back to grounded weathered neutral tones.
+    for (mat_path, expected_kind) in [
+        ("ChainMats.Mati_PeachCabinet", FallbackSurfaceKind::IndustrialMetal),
+        ("ChainMats.Mati_MagentaConcreteSlab", FallbackSurfaceKind::ConcreteSlate),
+        ("ChainMats.Mati_UntexturedIceSheet", FallbackSurfaceKind::GlacialIce),
+    ] {
+        let m = library.materials.get(mat_path).unwrap();
+        let expected_rgb = fallback_surface_tint(expected_kind);
+        assert_eq!(
+            m.diffuse,
+            DiffuseSource::FallbackNeutral(expected_rgb),
+            "{mat_path} should reject placeholder colour and emit grounded {expected_kind:?}"
+        );
+        assert_eq!(m.diffuse.constant_color(), Some(expected_rgb));
+        assert!(
+            !is_placeholder_peach_or_pink(expected_rgb),
+            "fallback colour for {mat_path} must never look peach/pink: {expected_rgb:?}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fallback_surface_classifier_produces_grounded_muted_tones_and_never_peach_or_magenta() {
+    // AI-assisted (Antigravity / Gemini 4 Neon). Synthetic verification of untextured fallback
+    // surface classification and placeholder peach/pink/salmon/magenta detection.
+    assert!(is_placeholder_peach_or_pink([0.95, 0.58, 0.44])); // bright peach
+    assert!(is_placeholder_peach_or_pink([0.88, 0.34, 0.25])); // salmon
+    assert!(is_placeholder_peach_or_pink([1.0, 0.42, 0.56])); // pastel pink
+    assert!(is_placeholder_peach_or_pink([1.0, 0.0, 1.0])); // hot magenta
+    assert!(is_placeholder_peach_or_pink([1.6, 1.1, 0.9])); // over-bright lit slab
+    assert!(is_placeholder_peach_or_pink([f32::NAN, 0.2, 0.2]));
+
+    // Grounded muted colours must NOT be flagged as placeholders.
+    assert!(!is_placeholder_peach_or_pink([0.20, 0.50, 0.70]));
+    assert!(!is_placeholder_peach_or_pink([0.2195, 0.0, 0.0]));
+    assert!(!is_placeholder_peach_or_pink([0.16, 0.18, 0.20]));
+
+    let cases: &[(&str, Option<&str>, FallbackSurfaceKind)] = &[
+        (
+            "Prop_SancBuildings.Materials.Mati_MetalCabinet_01",
+            Some("Common_Materials.Environment.Master_World"),
+            FallbackSurfaceKind::IndustrialMetal,
+        ),
+        (
+            "Env_Ice.Materials.Mati_LockerDoor",
+            Some("Common_Materials.Environment.Master_World"),
+            FallbackSurfaceKind::IndustrialMetal,
+        ),
+        (
+            "Env_Sanctuary.Materials.Mat_ConcreteSlab",
+            None,
+            FallbackSurfaceKind::ConcreteSlate,
+        ),
+        (
+            "Prop_Buildings.Materials.Mat_OfficeWall",
+            None,
+            FallbackSurfaceKind::ConcreteSlate,
+        ),
+        (
+            "Prop_Shack.Materials.Mat_WeatheredPlank",
+            None,
+            FallbackSurfaceKind::WeatheredWood,
+        ),
+        (
+            "Env_Glacial.Materials.Mat_SnowDrift",
+            None,
+            FallbackSurfaceKind::ArcticSnow,
+        ),
+        (
+            "Prop_Glacier.Materials.Mat_FrozenPond",
+            None,
+            FallbackSurfaceKind::GlacialIce,
+        ),
+        (
+            "Prop_Vehicles.Materials.Mat_RubberTire",
+            None,
+            FallbackSurfaceKind::DarkIndustrial,
+        ),
+        (
+            "Synth.Materials.Mat_UnclassifiedProp",
+            None,
+            FallbackSurfaceKind::NeutralSlate,
+        ),
+    ];
+
+    for &(path, base, expected_kind) in cases {
+        let kind = classify_fallback_surface(path, base);
+        assert_eq!(kind, expected_kind, "{path}");
+        let rgb = fallback_untextured_surface_tint(path, base);
+        assert!(
+            rgb.iter().all(|c| c.is_finite() && (0.05..=0.45).contains(c)),
+            "{path} fallback tint must be finite and grounded in [0.05, 0.45], got {rgb:?}"
+        );
+        assert!(
+            !is_placeholder_peach_or_pink(rgb),
+            "{path} fallback tint must never be peach/pink/salmon/magenta, got {rgb:?}"
+        );
+    }
+}
+
+#[test]
+fn translucent_glass_water_and_frozen_pond_ice_classification_yields_valid_bounded_hints() {
+    // AI-assisted (Antigravity / Gemini 4 Neon). Synthetic verification of translucent glass/water
+    // Fresnel opacity bounds, frozen pond/glacier ice sheen hints, neon-blowout clamping, and
+    // strict FX/opaque/substring exclusions.
+
+    // 1. Translucent glass window -> crisp grazing Fresnel sheen, never invisible or milky fog.
+    let mut glass_info = MaterialInfo::empty();
+    glass_info.blend = Blend::Translucent;
+    glass_info.scalars.push(("Opacity".into(), 1.0)); // hostile milky 1.0 must be clamped below milky fog
+    glass_info.scalars.push(("FresnelPower".into(), 3.5));
+    let glass = glass_info.shading_hints("Env_Sanctuary.Materials.Mat_WindowGlass");
+    assert_eq!(glass.surface_class, MaterialSurfaceClass::TranslucentGlass);
+    assert_eq!(glass.shader_flags, MATERIAL_FLAG_TRANSLUCENT_GLASS);
+    assert!(glass.frozen_ice.is_none());
+    let gf = glass.translucent_fresnel.expect("glass Fresnel hints");
+    assert!(gf.fresnel_strength.is_finite() && (0.2..=1.0).contains(&gf.fresnel_strength), "{gf:?}");
+    assert!(gf.fresnel_power.is_finite() && gf.fresnel_power > 0.0, "{gf:?}");
+    assert!(
+        (0.05..=0.40).contains(&gf.min_opacity)
+            && (gf.min_opacity..=0.90).contains(&gf.max_opacity)
+            && gf.max_opacity > gf.min_opacity,
+        "glass opacity must stay visible yet non-milky: {gf:?}"
+    );
+    assert!(
+        gf.fresnel_tint.iter().all(|c| c.is_finite() && (0.0..=0.95).contains(c)),
+        "{gf:?}"
+    );
+    assert!(is_translucent_glass_slot("Env_Sanctuary.Materials.Mat_WindowGlass", Blend::Translucent));
+    assert!(!is_translucent_glass_slot("Env_Sanctuary.Materials.Mat_WindowGlass", Blend::Opaque));
+
+    // Hostile zero / NaN glass scalars still produce valid finite Fresnel & opacity bounds.
+    let mut hostile_glass = MaterialInfo::empty();
+    hostile_glass.blend = Blend::Translucent;
+    hostile_glass.scalars.push(("Opacity".into(), 0.0));
+    hostile_glass.scalars.push(("FresnelPower".into(), f32::NAN));
+    hostile_glass.vectors.push(("p_GlassColor".into(), [f32::NAN, 99.0, 99.0, 1.0]));
+    let hg = hostile_glass
+        .shading_hints("Prop_Vehicle.Materials.Mati_Windshield")
+        .translucent_fresnel
+        .expect("hostile glass fallback hints");
+    assert!(hg.min_opacity > 0.0 && hg.max_opacity <= 1.0 && hg.min_opacity <= hg.max_opacity, "{hg:?}");
+    assert!(hg.fresnel_power.is_finite() && hg.fresnel_power > 0.0, "{hg:?}");
+    assert!(hg.fresnel_tint.iter().all(|c| c.is_finite() && *c >= 0.0), "{hg:?}");
+
+    // 2. Translucent water / street puddle -> strong water Fresnel, clear facing opacity.
+    let mut water_info = MaterialInfo::empty();
+    water_info.blend = Blend::Translucent;
+    water_info.scalars.push(("Opacity".into(), 0.35));
+    let water = water_info.shading_hints("Env_Sanctuary.Materials.Mat_StreetPuddle");
+    assert_eq!(water.surface_class, MaterialSurfaceClass::TranslucentWater);
+    assert_eq!(water.shader_flags, MATERIAL_FLAG_TRANSLUCENT_WATER);
+    assert!(water.frozen_ice.is_none());
+    let wf = water.translucent_fresnel.expect("water Fresnel hints");
+    assert!(wf.fresnel_strength.is_finite() && wf.fresnel_strength > 0.5, "{wf:?}");
+    assert!(wf.fresnel_power.is_finite() && wf.fresnel_power > 0.0, "{wf:?}");
+    assert!(
+        (0.05..=0.50).contains(&wf.min_opacity)
+            && (wf.min_opacity..=0.92).contains(&wf.max_opacity),
+        "{wf:?}"
+    );
+    assert!(wf.fresnel_tint.iter().all(|c| c.is_finite() && (0.0..=0.95).contains(c)), "{wf:?}");
+    assert!(is_translucent_water_slot("Env_Sanctuary.Materials.Mat_StreetPuddle", Blend::Translucent));
+    assert!(!is_translucent_water_slot("Prop_Glacier.Materials.Mat_FrozenPond", Blend::Translucent));
+
+    // 3. Frozen pond / Mat_FrozenLake vs glacier ice wall + neon cyan blowout guard.
+    let mut pond_info = MaterialInfo::empty();
+    pond_info.base = Some(MAT_FROZEN_LAKE_PATH.into());
+    pond_info.blend = Blend::Opaque;
+    pond_info.specular_power = 64.0;
+    // Hostile oversaturated neon cyan reflect vector must be clamped below neon blowout.
+    pond_info.vectors.push(("p_ReflectColor".into(), [0.0, 12.0, 16.0, 1.0]));
+    let pond = pond_info.shading_hints(MAT_FROZEN_LAKE_PATH);
+    assert_eq!(pond.surface_class, MaterialSurfaceClass::FrozenPondIce);
+    assert_eq!(
+        pond.shader_flags,
+        MATERIAL_FLAG_FROZEN_LAKE | MATERIAL_FLAG_FROZEN_ICE_SHEEN
+    );
+    assert!(pond.translucent_fresnel.is_none());
+    let p_ice = pond.frozen_ice.expect("Mat_FrozenLake ice hints");
+    assert!(p_ice.is_frozen_pond_sheet);
+    assert!(p_ice.specular_boost > 1.2 && p_ice.specular_boost <= 2.5, "{p_ice:?}");
+    assert!(p_ice.roughness_hint.is_finite() && (0.08..=0.55).contains(&p_ice.roughness_hint), "{p_ice:?}");
+    assert!(
+        p_ice.fresnel_tint.iter().all(|c| c.is_finite() && (0.0..=0.92).contains(c)),
+        "frozen pond Fresnel tint must stay sub-HDR (no neon blowout): {p_ice:?}"
+    );
+    assert!(
+        p_ice.fresnel_tint[0] >= 0.45,
+        "anti-neon-cyan guard must keep silvery red balance on ice reflection: {p_ice:?}"
+    );
+
+    // Non-Mat_FrozenLake frozen pond gets MATERIAL_FLAG_FROZEN_ICE_SHEEN without MATERIAL_FLAG_FROZEN_LAKE.
+    let mut other_pond = MaterialInfo::empty();
+    other_pond.blend = Blend::Opaque;
+    let other_pond_hints = other_pond.shading_hints("Env_Glacial.Materials.Mat_FrozenPond");
+    assert_eq!(other_pond_hints.surface_class, MaterialSurfaceClass::FrozenPondIce);
+    assert_eq!(other_pond_hints.shader_flags, MATERIAL_FLAG_FROZEN_ICE_SHEEN);
+    assert!(other_pond_hints.frozen_ice.unwrap().is_frozen_pond_sheet);
+
+    // Glacier wall has frosted roughness > glazed frozen pond sheet.
+    let mut glacier_info = MaterialInfo::empty();
+    glacier_info.base = Some("Prop_Glacier.Materials.Mat_GlacierNoEmissive".into());
+    glacier_info.blend = Blend::Opaque;
+    let glacier_hints = glacier_info.shading_hints("Prop_Glacier.Materials.Mat_GlacierNoEmissive");
+    assert_eq!(glacier_hints.surface_class, MaterialSurfaceClass::FrozenPondIce);
+    let g_ice = glacier_hints.frozen_ice.expect("glacier ice hints");
+    assert!(!g_ice.is_frozen_pond_sheet);
+    assert!(g_ice.roughness_hint > p_ice.roughness_hint, "glacier={g_ice:?} pond={p_ice:?}");
+
+    // Translucent thin ice sheet carries both frozen_ice and translucent_fresnel hints.
+    let mut trans_ice_info = MaterialInfo::empty();
+    trans_ice_info.blend = Blend::Translucent;
+    let trans_ice = trans_ice_info.shading_hints("Env_Glacial.Materials.Mat_IceSheet");
+    assert_eq!(trans_ice.surface_class, MaterialSurfaceClass::FrozenPondIce);
+    assert!(trans_ice.frozen_ice.is_some());
+    assert!(trans_ice.translucent_fresnel.is_some());
+
+    // 4. Strict exclusions: opaque window frame, additive aurora/cones, fogsheets, NoDraw,
+    //    modulate decals, and non-ice words containing "ice" ("Office", "Service", "Device").
+    let mut opaque_frame = MaterialInfo::empty();
+    opaque_frame.blend = Blend::Opaque;
+    assert_eq!(
+        opaque_frame.shading_hints("Env_Sanctuary.Materials.Mat_WindowFrame").surface_class,
+        MaterialSurfaceClass::Standard
+    );
+    for non_ice_word in [
+        "Prop_Buildings.Materials.Mat_OfficeWall",
+        "Prop_Buildings.Materials.Mat_officewall",
+        "Prop_Buildings.Materials.Mat_PoliceBlock",
+        "Prop_Doors.Materials.Mat_ServiceDoor",
+        "Prop_Tech.Materials.Mati_DevicePanel",
+        "Env_Ice.Materials.Mati_MetalCabinet",
+    ] {
+        let h = opaque_frame.shading_hints(non_ice_word);
+        assert_eq!(h.surface_class, MaterialSurfaceClass::Standard, "{non_ice_word}");
+        assert!(h.frozen_ice.is_none(), "{non_ice_word}");
+        assert_eq!(h.shader_flags, 0, "{non_ice_word}");
+    }
+
+    let mut fog_ice = MaterialInfo::empty();
+    fog_ice.base = Some(FOGSHEET_MASTER.into());
+    fog_ice.blend = Blend::Translucent;
+    fog_ice.lighting_model = Some("MLM_Unlit".into());
+    assert_eq!(
+        fog_ice.shading_hints("Common_Meshes.FogSheets.Mati_FogsheetIce").surface_class,
+        MaterialSurfaceClass::VolumetricOrFx
+    );
+    assert!(fog_ice.shading_hints("Common_Meshes.FogSheets.Mati_FogsheetIce").translucent_fresnel.is_none());
+
+    let mut aurora_info = MaterialInfo::empty();
+    aurora_info.base = Some(AURORA_MASTER.into());
+    aurora_info.blend = Blend::Additive;
+    aurora_info.lighting_model = Some("MLM_Unlit".into());
+    assert_eq!(
+        aurora_info.shading_hints(GLACIAL_AURORA_PATH).surface_class,
+        MaterialSurfaceClass::VolumetricOrFx
+    );
+
+    // 5. Slot-level integration helper for render.rs combines legacy and WC-7 flags cleanly.
+    let flags_glass = material_shader_flags_for_slot(
+        "Env_Sanctuary.Materials.Mat_WindowGlass",
+        Blend::Translucent,
+        false,
+        &[],
+        false,
+    );
+    assert_eq!(flags_glass, MATERIAL_FLAG_TRANSLUCENT_GLASS);
+
+    let flags_water = material_shader_flags_for_slot(
+        "Env_Sanctuary.Materials.Mat_StreetPuddle",
+        Blend::Translucent,
+        false,
+        &[],
+        false,
+    );
+    assert_eq!(flags_water, MATERIAL_FLAG_TRANSLUCENT_WATER);
+
+    let flags_lake = material_shader_flags_for_slot(
+        MAT_FROZEN_LAKE_PATH,
+        Blend::Opaque,
+        false,
+        &[],
+        true,
+    );
+    assert_eq!(flags_lake, MATERIAL_FLAG_FROZEN_LAKE | MATERIAL_FLAG_FROZEN_ICE_SHEEN);
+
+    let flags_decal = material_shader_flags_for_slot(
+        DMAT_GRAFITTO_BURRITO_PATH,
+        Blend::Modulate,
+        false,
+        &[],
+        false,
+    );
+    assert_eq!(flags_decal, MATERIAL_FLAG_GRAFITTO_DECAL);
+}
