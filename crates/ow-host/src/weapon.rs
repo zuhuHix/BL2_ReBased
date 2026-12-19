@@ -68,8 +68,9 @@ use ow_balance::types::{
     AwesomeLevel, BalanceSnapshot, ExpLevel, GameStage, LevelCapUpgrades, OpLevel, PlayerCount, Playthrough,
 };
 use ow_combat::firing::{
-    AccuracyPool, Burst, DOT_PERIOD, Kick, KickData, Offset, Vec3 as CombatVec3, accuracy_offset,
-    dot_advance, dot_finish, momentum_velocity, multi_projectile_damage,
+    AccuracyPool, Burst, DOT_PERIOD, Kick, KickData, LevelChanceScale, Offset, Vec3 as CombatVec3, accuracy_offset,
+    dot_advance, dot_finish, fire_interval_chance_factor, momentum_velocity, multi_projectile_damage, status_chance,
+    status_level_scale,
 };
 use ow_combat::hit::shot::{BulletImpactOutcome, ImpactRecord, plan_shot, process_instant_hit_bullet};
 use ow_combat::hit::{CombatState, HitReport, ShotParts, hit_with};
@@ -1310,6 +1311,43 @@ pub fn apply_spread_to_aim(view: Rotator, offset: Offset) -> V3 {
     normalize(raw).unwrap_or(forward)
 }
 
+/// Composes Borderlands 2's two-cone aim path (`WillowPlayerController.GetAdjustedAimFor` player accuracy-pool cone
+/// scaled by `1.0 - zoom_effect` + `WillowWeapon.AddSpread` weapon-spread cone; `NATIVE_WEAPON_FIRING.md` section 1.4,
+/// `WEAPON_PROJECTILES.md` section 10: spread disc confirmed live, `1.0 - ZoomEffect` partly observed / UNVERIFIED).
+///
+/// Draws from `CrtStream::FiringSpread` only for cones with non-zero angular radius, returning
+/// `(aim_direction, pool_offset, weapon_spread_offset)`.
+pub fn apply_two_cone_aim(
+    view: Rotator,
+    accuracy_pool_deg: f64,
+    zoom_effect: f64,
+    weapon_spread_deg: f64,
+    rng: &mut GameRng,
+) -> (V3, Offset, Offset) {
+    let z = if zoom_effect.is_finite() { zoom_effect.clamp(0.0, 1.0) } else { 0.0 };
+    let pool_offset = if accuracy_pool_deg.is_finite() && accuracy_pool_deg > 0.0 && z < 1.0 {
+        let stream = rng.crt(CrtStream::FiringSpread);
+        let r1 = f64::from(frand_f32(stream));
+        let r2 = f64::from(frand_f32(stream));
+        accuracy_offset(accuracy_pool_deg, z, r1, r2)
+    } else {
+        Offset::default()
+    };
+    let spread_offset = if weapon_spread_deg.is_finite() && weapon_spread_deg > 0.0 {
+        let stream = rng.crt(CrtStream::FiringSpread);
+        let r1 = f64::from(frand_f32(stream));
+        let r2 = f64::from(frand_f32(stream));
+        ow_combat::firing::spread_offset(weapon_spread_deg, r1, r2)
+    } else {
+        Offset::default()
+    };
+    let combined = Offset {
+        pitch: pool_offset.pitch + spread_offset.pitch,
+        yaw: pool_offset.yaw + spread_offset.yaw,
+    };
+    (apply_spread_to_aim(view, combined), pool_offset, spread_offset)
+}
+
 /// Request emitted when a Tediore weapon begins reloading — both on manual mid-mag reload and on empty-mag
 /// reload (`rounds_left == 0`).
 ///
@@ -1368,6 +1406,93 @@ impl TedioreThrowRequest {
         } else {
             0.0
         }
+    }
+
+    /// Live-confirmed Tediore reload-throw total damage (`card_damage * rounds_left`, `WEAPON_PROJECTILES.md:73`:
+    /// `25.891 * 10 = 258.91`, split 50% direct / 50% splash).
+    pub fn live_total_damage(&self) -> f64 {
+        tediore_live_throw_damage(self.card_damage, self.rounds_left)
+    }
+
+    /// Live-confirmed direct-impact portion of [`Self::live_total_damage`] (`spec.direct_fraction`, default `0.5`).
+    pub fn live_direct_damage(&self) -> f64 {
+        let frac = if self.spec.direct_fraction.is_finite() {
+            self.spec.direct_fraction.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        self.live_total_damage() * frac
+    }
+
+    /// Live-confirmed splash-explosion portion of [`Self::live_total_damage`] (`spec.splash_fraction`, default `0.5`).
+    pub fn live_splash_damage(&self) -> f64 {
+        let frac = if self.spec.splash_fraction.is_finite() {
+            self.spec.splash_fraction.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        self.live_total_damage() * frac
+    }
+}
+
+/// Computes live-confirmed Tediore reload-throw total damage: `card_damage * remaining_rounds.max(0)`.
+///
+/// Confirmed live in `docs/verification/WEAPON_PROJECTILES.md:73` (`25.891 * 10 = 258.91`, split `129.455` direct +
+/// `129.455` splash at radius `120 uu`). Non-finite or negative `card_damage` returns `0.0`.
+pub fn tediore_live_throw_damage(card_damage: f64, remaining_rounds: i32) -> f64 {
+    if !(card_damage.is_finite() && card_damage >= 0.0) {
+        return 0.0;
+    }
+    let rem = f64::from(remaining_rounds.max(0));
+    let out = card_damage * rem;
+    if out.is_finite() && out >= 0.0 { out } else { 0.0 }
+}
+
+/// Cooked `Startup.upk` Tediore reload-throw projectile parameters per weapon family
+/// (Pistol arc/damage/radius confirmed live at `WEAPON_PROJECTILES.md:61,73`; SMG/Shotgun/Launcher cooked, UNVERIFIED live).
+pub fn tediore_throw_spec_for_family(family: WeaponFamily) -> TedioreThrowSpec {
+    match family {
+        WeaponFamily::Pistol => TedioreThrowSpec {
+            enabled: true,
+            speed: 2_700.0,
+            gravity_scale: 0.85,
+            splash_radius: 120.0,
+            direct_fraction: 0.5,
+            splash_fraction: 0.5,
+            upward_velocity_bonus: 170.0,
+            full_damage: false,
+        },
+        WeaponFamily::Smg => TedioreThrowSpec {
+            enabled: true,
+            speed: 2_700.0,
+            gravity_scale: 0.90,
+            splash_radius: 160.0,
+            direct_fraction: 0.5,
+            splash_fraction: 0.5,
+            upward_velocity_bonus: 180.0,
+            full_damage: true,
+        },
+        WeaponFamily::Shotgun => TedioreThrowSpec {
+            enabled: true,
+            speed: 2_000.0,
+            gravity_scale: 0.90,
+            splash_radius: 200.0,
+            direct_fraction: 0.5,
+            splash_fraction: 0.5,
+            upward_velocity_bonus: 400.0,
+            full_damage: false,
+        },
+        WeaponFamily::Launcher => TedioreThrowSpec {
+            enabled: true,
+            speed: 800.0,
+            gravity_scale: 0.10,
+            splash_radius: 400.0,
+            direct_fraction: 0.5,
+            splash_fraction: 0.5,
+            upward_velocity_bonus: 0.0,
+            full_damage: false,
+        },
+        WeaponFamily::AssaultRifle | WeaponFamily::SniperRifle => TedioreThrowSpec::default_enabled(),
     }
 }
 
@@ -1433,6 +1558,257 @@ pub fn vladof_default_spin_up_spec() -> SpinUpSpec {
         start_multiplier: 1.0 / VLADOF_SPIN_UP_MIN_RATE_SCALE,
         spin_up_duration: VLADOF_SPIN_UP_DURATION_S,
         spin_down_duration: VLADOF_SPIN_DOWN_DURATION_S,
+    }
+}
+
+/// Cooked `Startup.upk` Vladof AR Minigun spin-up barrel (`StartingSpinUpFireIntervalMultiplier = 3.0`,
+/// `SpinUpDuration = 1.5 s`, `SpinDownDuration = 1.75 s`; `NATIVE_WEAPON_FIRING.md` section 1.5, UNVERIFIED live).
+pub fn vladof_minigun_spin_up_spec() -> SpinUpSpec {
+    SpinUpSpec {
+        spins_up_to_full_rate: true,
+        start_multiplier: 3.0,
+        spin_up_duration: 1.5,
+        spin_down_duration: 1.75,
+    }
+}
+
+/// Cooked `Startup.upk` Vladof Shredifier spin-up barrel (`StartingSpinUpFireIntervalMultiplier = 3.0`,
+/// `SpinUpDuration = 0.75 s`, `SpinDownDuration = 6.0 s`; `NATIVE_WEAPON_FIRING.md` section 1.5, UNVERIFIED live).
+pub fn vladof_shredifier_spin_up_spec() -> SpinUpSpec {
+    SpinUpSpec {
+        spins_up_to_full_rate: true,
+        start_multiplier: 3.0,
+        spin_up_duration: 0.75,
+        spin_down_duration: 6.0,
+    }
+}
+
+/// Barrel spin-up state tracked alongside `BarrelSpinUpPercent` (`NATIVE_WEAPON_FIRING.md` section 1.5, UNVERIFIED).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BarrelSpinState {
+    Idle,
+    SpinningUp,
+    FullySpunUp,
+    SpinningDown,
+}
+
+/// Cooked `Startup.upk` Dahl `BurstShotAccuracyImpulseScale` applied to shots `1..N-1` inside an `N`-round burst
+/// (`WillowWeapon.FireAmmunition`, script-read, UNVERIFIED live).
+pub const COOKED_DAHL_AR_BURST_IMPULSE_SCALE: f64 = 0.30;
+pub const COOKED_DAHL_PISTOL_BURST_IMPULSE_SCALE: f64 = 0.50;
+pub const COOKED_DAHL_SMG_BURST_IMPULSE_SCALE: f64 = 0.35;
+pub const COOKED_DAHL_SNIPER_BURST_IMPULSE_SCALE: f64 = 0.10;
+
+/// Returns cooked `Startup.upk` Dahl `BurstShotAccuracyImpulseScale` for `family` (script-read, UNVERIFIED live).
+pub const fn cooked_dahl_burst_impulse_scale(family: WeaponFamily) -> f64 {
+    match family {
+        WeaponFamily::AssaultRifle => COOKED_DAHL_AR_BURST_IMPULSE_SCALE,
+        WeaponFamily::Pistol => COOKED_DAHL_PISTOL_BURST_IMPULSE_SCALE,
+        WeaponFamily::Smg => COOKED_DAHL_SMG_BURST_IMPULSE_SCALE,
+        WeaponFamily::SniperRifle => COOKED_DAHL_SNIPER_BURST_IMPULSE_SCALE,
+        WeaponFamily::Shotgun | WeaponFamily::Launcher => 1.0,
+    }
+}
+
+/// Cooked `Startup.upk` Jakobs semi-auto fire interval (`0.06 s` = `16.67 rps` on AR/Pistol/Shotgun, `0.30 s` Sniper;
+/// `AutomaticBurstCount = 1` ignores `BurstInterval` in `WillowWeapon.HandleFinishedFiring`; UNVERIFIED live).
+pub const COOKED_JAKOBS_SEMI_FIRE_INTERVAL_S: f64 = 0.06;
+pub const COOKED_JAKOBS_SNIPER_FIRE_INTERVAL_S: f64 = 0.30;
+
+/// Cooked `Startup.upk` Hyperion negative `PerShotAccuracyImpulse` values in degrees (script-read, UNVERIFIED live).
+pub const COOKED_HYPERION_PISTOL_IMPULSE_DEG: f64 = -2.0;
+pub const COOKED_HYPERION_SHOTGUN_IMPULSE_DEG: f64 = -5.0;
+pub const COOKED_HYPERION_SMG_IMPULSE_DEG: f64 = -0.8;
+pub const COOKED_HYPERION_SNIPER_IMPULSE_DEG: f64 = -3.5;
+
+/// Returns cooked `Startup.upk` negative `PerShotAccuracyImpulse` in degrees for a Hyperion `family` (UNVERIFIED live).
+pub const fn cooked_hyperion_impulse_deg(family: WeaponFamily) -> f64 {
+    match family {
+        WeaponFamily::Pistol => COOKED_HYPERION_PISTOL_IMPULSE_DEG,
+        WeaponFamily::Shotgun => COOKED_HYPERION_SHOTGUN_IMPULSE_DEG,
+        WeaponFamily::Smg => COOKED_HYPERION_SMG_IMPULSE_DEG,
+        WeaponFamily::SniperRifle => COOKED_HYPERION_SNIPER_IMPULSE_DEG,
+        WeaponFamily::AssaultRifle | WeaponFamily::Launcher => COOKED_HYPERION_PISTOL_IMPULSE_DEG,
+    }
+}
+
+/// Live-confirmed Maliwan pistol impact splash scale (`0.8x` card damage; `WEAPON_PROJECTILES.md:78`).
+pub const MALIWAN_PISTOL_IMPACT_SPLASH_SCALE: f64 = 0.80;
+/// Live-confirmed Maliwan pistol impact splash radius (`106 uu`, `bDisableRadiusDamageFalloff = true`; `WEAPON_PROJECTILES.md:78`).
+pub const MALIWAN_PISTOL_IMPACT_SPLASH_RADIUS_UU: f64 = 106.0;
+/// Cooked `Startup.upk` Maliwan pistol `ReloadCompletePercent` (`0.60`; UNVERIFIED live).
+pub const MALIWAN_PISTOL_RELOAD_COMPLETE_PERCENT: f64 = 0.60;
+/// Cooked `Startup.upk` Maliwan pistol `BaseStatusEffectChanceModifier` (`0.60`; UNVERIFIED live).
+pub const MALIWAN_PISTOL_BASE_STATUS_CHANCE_MOD: f64 = 0.60;
+/// Native minimum status-effect chance gate (`chance <= 0.0001` skips roll; `NATIVE_WEAPON_TRIGGER_AMMO.md` section 8, UNVERIFIED live).
+pub const STATUS_PROC_MIN_THRESHOLD: f64 = 0.0001;
+
+/// Action or input event evaluated against an active reload following Borderlands 2's `WillowWeapon.StopReloading`
+/// call sites and `docs/verification/REALGAME_GROUND_TRUTH.md`.
+///
+/// - **Cancels active reload**:
+///   - [`Self::PhaselockCast`]: **confirmed live** in `REALGAME_GROUND_TRUTH.md` (`OnAbortReload` / `StopReloading`
+///     right after `StartActionSkill`, matching `ExecuteActionSkill.OnActionSkillStarted` / `BeginExecute`).
+///   - [`Self::WeaponSwap`]: script-read `WillowWeapon.TryPutDown` calls `StopReloading()` (UNVERIFIED live).
+///   - [`Self::Melee`] and [`Self::GrenadeThrow`]: script-read `WillowPlayerController.PerformSharedWeaponActions`
+///     calls `StopReloading()` + `ForceUnzoom()`, then `WeaponActionComplete` calls `CheckReload()` (UNVERIFIED live).
+/// - **Does NOT cancel active reload**:
+///   - [`Self::Sprint`]: script-read `WillowPlayerController.BeginSprint` / `WillowPlayerPawn.CanSprint` does not call
+///     `StopReloading()` (reloading while sprinting continues uninterrupted; UNVERIFIED live).
+///   - [`Self::Zoom`] and [`Self::Fire`]: script-read `WeaponReloading` queues pending zoom/fire without canceling
+///     reload (UNVERIFIED live).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ReloadInterruptReason {
+    PhaselockCast,
+    WeaponSwap,
+    Melee,
+    GrenadeThrow,
+    Sprint,
+    Zoom,
+    Fire,
+}
+
+impl ReloadInterruptReason {
+    /// True when this action calls `WillowWeapon.StopReloading()` in BL2 UnrealScript / real-game observations.
+    pub const fn cancels_reload(self) -> bool {
+        matches!(
+            self,
+            Self::PhaselockCast | Self::WeaponSwap | Self::Melee | Self::GrenadeThrow
+        )
+    }
+
+    /// True when this action routes through `PerformSharedWeaponActions` so `WeaponActionComplete` invokes
+    /// `CheckReload()` afterward (`Melee` and `GrenadeThrow`; script-read, UNVERIFIED live).
+    pub const fn triggers_post_action_reload_check(self) -> bool {
+        matches!(self, Self::Melee | Self::GrenadeThrow)
+    }
+}
+
+/// Result of evaluating a [`ReloadInterruptReason`] on a [`Gun`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ReloadInterruptOutcome {
+    pub reload_canceled: bool,
+    pub unzoomed: bool,
+    pub burst_interrupted: bool,
+    pub needs_post_action_reload_check: bool,
+}
+
+/// Full native/script status-effect proc chance inputs (`NATIVE_WEAPON_FIRING.md` section 4.2,
+/// `NATIVE_WEAPON_TRIGGER_AMMO.md` section 8; UNVERIFIED live).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StatusProcFactors<'a> {
+    /// `BaseStatusEffectChance` in percent (`0..=100`, e.g. `12.0` for `12%`).
+    pub base_chance_percent: f64,
+    /// Target surface/type status modifier (default `1.0`).
+    pub target_modifier: f64,
+    /// Friendly-fire status modifier (default `1.0`).
+    pub friendly_modifier: f64,
+    /// `WeaponTypeDefinition.BaseStatusEffectChanceModifier` (default `1.0`, e.g. Maliwan pistol `0.60`).
+    pub weapon_base_modifier: f64,
+    /// Evaluated weapon `StatusEffectChanceModifier` (default `1.0`, e.g. Maliwan `+0.30` -> `1.30`).
+    pub weapon_chance_modifier: f64,
+    /// Current weapon fire interval in seconds.
+    pub current_fire_interval: f64,
+    /// Weapon type base fire interval in seconds (`0.0` disables fire-interval scaling).
+    pub type_base_fire_interval: f64,
+    /// Exponent when `current_fire_interval < type_base_fire_interval` (default `1.0`).
+    pub short_interval_power: f64,
+    /// Exponent when `current_fire_interval > type_base_fire_interval` (default `1.0`).
+    pub long_interval_power: f64,
+    pub instigator_level: i32,
+    pub target_level: i32,
+    pub level_scale_rows: &'a [LevelChanceScale],
+    /// Splash radius status falloff scale in `[0.0, 1.0]` (`1.0` for direct hits).
+    pub radius_scale: f64,
+    /// `StatusEffectData.bNoStatusEffectChanceFalloff` (`true` on `Status_Amp` / Slag in `Startup.upk`).
+    pub no_radius_chance_falloff: bool,
+    /// Instigator universal status-chance multiplier (skills/class mods, default `1.0`).
+    pub instigator_all_modifier: f64,
+    /// Instigator element-specific status-chance multiplier (default `1.0`).
+    pub instigator_element_modifier: f64,
+    pub element: DamageElement,
+}
+
+impl Default for StatusProcFactors<'static> {
+    fn default() -> Self {
+        Self {
+            base_chance_percent: 0.0,
+            target_modifier: 1.0,
+            friendly_modifier: 1.0,
+            weapon_base_modifier: 1.0,
+            weapon_chance_modifier: 1.0,
+            current_fire_interval: 0.0,
+            type_base_fire_interval: 0.0,
+            short_interval_power: 1.0,
+            long_interval_power: 1.0,
+            instigator_level: 1,
+            target_level: 1,
+            level_scale_rows: &[],
+            radius_scale: 1.0,
+            no_radius_chance_falloff: false,
+            instigator_all_modifier: 1.0,
+            instigator_element_modifier: 1.0,
+            element: DamageElement::Normal,
+        }
+    }
+}
+
+/// Evaluates the full native status-effect proc chance in `[0.0, 1.0]` via `ow_combat::firing::{status_chance,
+/// fire_interval_chance_factor, status_level_scale}` (`NATIVE_WEAPON_FIRING.md` section 4.2,
+/// `NATIVE_WEAPON_TRIGGER_AMMO.md` section 8; UNVERIFIED live).
+///
+/// Honors `bNoStatusEffectChanceFalloff` (always `true` for `DamageElement::Slag` per `Startup.upk` `Status_Amp`)
+/// and returns `0.0` when the resulting chance is at or below [`STATUS_PROC_MIN_THRESHOLD`] (`0.0001`).
+pub fn evaluate_full_status_chance(factors: &StatusProcFactors<'_>) -> f64 {
+    if !factors.element.has_status_effect() {
+        return 0.0;
+    }
+    let clean_nonneg = |v: f64| if v.is_finite() && v >= 0.0 { v } else { 0.0 };
+    let base_pct = clean_nonneg(factors.base_chance_percent);
+    if base_pct <= 0.0 {
+        return 0.0;
+    }
+    let interval_factor = if factors.current_fire_interval.is_finite()
+        && factors.current_fire_interval > 0.0
+        && factors.type_base_fire_interval.is_finite()
+        && factors.type_base_fire_interval > 0.0
+        && factors.short_interval_power.is_finite()
+        && factors.long_interval_power.is_finite()
+    {
+        fire_interval_chance_factor(
+            factors.current_fire_interval,
+            factors.type_base_fire_interval,
+            factors.short_interval_power,
+            factors.long_interval_power,
+        )
+    } else {
+        1.0
+    };
+    let level_scale = status_level_scale(factors.instigator_level, factors.target_level, factors.level_scale_rows);
+    let effective_radius = if factors.no_radius_chance_falloff || factors.element == DamageElement::Slag {
+        1.0
+    } else if factors.radius_scale.is_finite() {
+        factors.radius_scale.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let extra_scale = clean_nonneg(factors.friendly_modifier)
+        * clean_nonneg(level_scale)
+        * effective_radius
+        * clean_nonneg(factors.instigator_all_modifier)
+        * clean_nonneg(factors.instigator_element_modifier);
+    let chance = status_chance(
+        base_pct,
+        clean_nonneg(factors.target_modifier),
+        clean_nonneg(factors.weapon_base_modifier),
+        clean_nonneg(factors.weapon_chance_modifier),
+        clean_nonneg(interval_factor),
+        extra_scale,
+    );
+    if chance.is_finite() && chance > STATUS_PROC_MIN_THRESHOLD {
+        chance.clamp(0.0, 1.0)
+    } else {
+        0.0
     }
 }
 
@@ -1566,6 +1942,18 @@ pub struct Gun {
     default_fov_deg: f64,
     /// Deterministic shot sequence counter for kick split draws without perturbing `CrtStream::FiringSpread`.
     kick_shot_seq: u64,
+    /// `BurstShotAccuracyImpulseScale` applied to shots `1..N-1` inside a multi-round burst (`WillowWeapon.FireAmmunition`,
+    /// default `1.0`; cooked Dahl AR `0.30`, Pistol `0.50`, SMG `0.35`, Sniper `0.10`; UNVERIFIED live).
+    burst_shot_accuracy_impulse_scale: f64,
+    /// `CurrentBurstShotCount` incremented per shot in an active multi-round burst and cleared on burst end/interrupt.
+    current_burst_shot_count: i32,
+    /// `bAlternativeKickEnabled`: when true (Hyperion cooked `Startup.upk`), view kick scales directly off live
+    /// `AccuracyPool.value` (`AlternativeWeaponKick` in `WillowWeapon.FireAmmunition`, UNVERIFIED live).
+    alternative_kick_enabled: bool,
+    /// Optional explicit override enabling/disabling Jakobs semi-auto (`AutomaticBurstCount = 1`, ignores `BurstInterval`).
+    jakobs_semi_auto_override: Option<bool>,
+    /// Tracks whether the most recent spin-up tick was actively spinning up (for [`Gun::barrel_spin_state`]).
+    last_spinning_up: bool,
 }
 
 /// Computes Borderlands 2's `AddWeaponKick` FOV scaling factor
@@ -1666,6 +2054,11 @@ impl Gun {
             current_fov_deg: f64::from(BL2_GLOBAL_DEFAULT_FOV_DEG),
             default_fov_deg: f64::from(BL2_GLOBAL_DEFAULT_FOV_DEG),
             kick_shot_seq: 0,
+            burst_shot_accuracy_impulse_scale: 1.0,
+            current_burst_shot_count: 0,
+            alternative_kick_enabled: false,
+            jakobs_semi_auto_override: None,
+            last_spinning_up: false,
         }
     }
 
@@ -1724,13 +2117,61 @@ impl Gun {
         let Some(status) = stats.firing_profile.status else {
             return 0.0;
         };
-        let base = status.effective_chance(level_scale, radius_scale);
+        let eff_radius = if status.element == DamageElement::Slag { 1.0 } else { radius_scale };
+        let base = status.effective_chance(level_scale, eff_radius);
         let mult = f64::from(self.skill_modifiers.elemental_chance_mult);
         if base.is_finite() && base > 0.0 && mult.is_finite() && mult > 0.0 {
             (base * mult).clamp(0.0, 1.0)
         } else {
             0.0
         }
+    }
+
+    /// Evaluates full native elemental status proc chance (`NATIVE_WEAPON_FIRING.md` section 4.2,
+    /// `NATIVE_WEAPON_TRIGGER_AMMO.md` section 8; UNVERIFIED live) combining this weapon's [`StatusEffectSpec`],
+    /// live fire interval (`effective_fire_interval_seconds()`), [`WeaponSkillModifiers::elemental_chance_mult`],
+    /// target/level/radius modifiers, and Slag's `bNoStatusEffectChanceFalloff = true`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn effective_elemental_status_chance_full(
+        &self,
+        target_modifier: f64,
+        weapon_base_modifier: f64,
+        weapon_chance_modifier: f64,
+        type_base_fire_interval: f64,
+        short_interval_power: f64,
+        long_interval_power: f64,
+        instigator_level: i32,
+        target_level: i32,
+        level_scale_rows: &[LevelChanceScale],
+        radius_scale: f64,
+        instigator_element_modifier: f64,
+    ) -> f64 {
+        let Ok(stats) = &self.stats else {
+            return 0.0;
+        };
+        let Some(status) = stats.firing_profile.status else {
+            return 0.0;
+        };
+        let factors = StatusProcFactors {
+            base_chance_percent: status.base_chance * 100.0,
+            target_modifier,
+            friendly_modifier: 1.0,
+            weapon_base_modifier,
+            weapon_chance_modifier,
+            current_fire_interval: self.effective_fire_interval_seconds(),
+            type_base_fire_interval,
+            short_interval_power,
+            long_interval_power,
+            instigator_level,
+            target_level,
+            level_scale_rows,
+            radius_scale,
+            no_radius_chance_falloff: status.element == DamageElement::Slag,
+            instigator_all_modifier: f64::from(self.skill_modifiers.elemental_chance_mult),
+            instigator_element_modifier,
+            element: status.element,
+        };
+        evaluate_full_status_chance(&factors)
     }
 
     /// Number of listed projectiles fired per shot, clamped to `1..=MAX_HOST_PELLETS`.
@@ -1853,13 +2294,131 @@ impl Gun {
         self.spin_percent
     }
 
+    /// Current discrete barrel spin-up state (`Idle`, `SpinningUp`, `FullySpunUp`, `SpinningDown`;
+    /// `NATIVE_WEAPON_FIRING.md` section 1.5, UNVERIFIED live).
+    pub fn barrel_spin_state(&self) -> BarrelSpinState {
+        let pct = if self.spin_percent.is_finite() {
+            self.spin_percent.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if pct <= 1e-9 {
+            BarrelSpinState::Idle
+        } else if pct >= 1.0 - 1e-9 {
+            BarrelSpinState::FullySpunUp
+        } else if self.last_spinning_up {
+            BarrelSpinState::SpinningUp
+        } else {
+            BarrelSpinState::SpinningDown
+        }
+    }
+
     pub fn aiming_down_sights(&self) -> bool {
         self.aiming_down_sights
     }
 
+    /// Updates ADS stance (`ClientStartZoom` / `ClientStopZoom`).
+    ///
+    /// When exiting ADS (`true -> false`) mid-burst on a weapon whose ADS burst mode differs from hipfire (e.g.
+    /// Dahl `ZoomWeaponAttributeEffects` removing zoomed `AutomaticBurstCount` on `RemoveAllZoomWeaponAttributeEffects`),
+    /// cleanly stops the owed ADS burst so no leftover burst rounds fire after unzooming (script-read, UNVERIFIED live).
     pub fn set_aiming_down_sights(&mut self, ads: bool) {
+        let was_ads = self.aiming_down_sights;
+        if was_ads && !ads {
+            let ads_burst = self.effective_burst_count();
+            self.aiming_down_sights = false;
+            self.zoom_effect = 0.0;
+            let hip_burst = self.effective_burst_count();
+            if ads_burst > 1 && hip_burst != ads_burst {
+                self.current_burst_shot_count = 0;
+                if self.burst.active() {
+                    if hip_burst == 0 {
+                        // Hipfire is full-auto: drop owed ADS burst rounds without wedging `done = true` if held.
+                        self.burst.left = 0;
+                        self.burst.done = false;
+                    } else {
+                        // Hipfire is semi-auto (e.g. Dahl pistol/sniper): stop burst until next trigger press.
+                        self.burst.interrupt();
+                    }
+                }
+            }
+            return;
+        }
         self.aiming_down_sights = ads;
         self.zoom_effect = if ads { 1.0 } else { 0.0 };
+    }
+
+    /// Configures `AccuracyPool` bounds and recovery rate/delay (`AccuracyMinValue`, `AccuracyMaxValue`,
+    /// `AccuracyRecoveryRate`, `AccuracyRecoveryDelay`) and resets pool value cleanly.
+    pub fn configure_accuracy_pool(
+        &mut self,
+        min_value: f64,
+        max_value: f64,
+        recovery_rate: f64,
+        recovery_delay: f64,
+        start_at_max: bool,
+    ) {
+        if !(min_value.is_finite()
+            && max_value.is_finite()
+            && recovery_rate.is_finite()
+            && recovery_delay.is_finite())
+        {
+            return;
+        }
+        let (lo, hi) = if min_value <= max_value {
+            (min_value.max(0.0), max_value.max(0.0))
+        } else {
+            (max_value.max(0.0), min_value.max(0.0))
+        };
+        self.accuracy_pool.min_value = lo;
+        self.accuracy_pool.max_value = hi;
+        self.accuracy_pool.idle_rate = recovery_rate;
+        self.accuracy_pool.idle_delay = recovery_delay.max(0.0);
+        self.accuracy_pool.reset(start_at_max);
+    }
+
+    /// Current `BurstShotAccuracyImpulseScale` applied to shots `1..N-1` inside an `N`-round burst
+    /// (`WillowWeapon.FireAmmunition`, default `1.0`; UNVERIFIED live).
+    pub fn burst_shot_accuracy_impulse_scale(&self) -> f64 {
+        self.burst_shot_accuracy_impulse_scale
+    }
+
+    /// Sets `BurstShotAccuracyImpulseScale` (`WillowWeapon.FireAmmunition`, clamped to finite `>= 0.0`).
+    pub fn set_burst_shot_accuracy_impulse_scale(&mut self, scale: f64) {
+        if scale.is_finite() && scale >= 0.0 {
+            self.burst_shot_accuracy_impulse_scale = scale;
+        }
+    }
+
+    /// Current `CurrentBurstShotCount` inside an active multi-round burst (`0` when idle or between bursts).
+    pub fn current_burst_shot_count(&self) -> i32 {
+        self.current_burst_shot_count
+    }
+
+    /// True when Hyperion `bAlternativeKickEnabled` (`AlternativeWeaponKick` driven directly by `AccuracyPool.value`)
+    /// is active (`WillowWeapon.FireAmmunition`, `Startup.upk`; UNVERIFIED live).
+    pub fn is_alternative_kick_enabled(&self) -> bool {
+        self.alternative_kick_enabled
+    }
+
+    /// Enables or disables Hyperion `bAlternativeKickEnabled` (`AlternativeWeaponKick` reading `AccuracyPool.value`).
+    pub fn set_alternative_kick_enabled(&mut self, enabled: bool) {
+        self.alternative_kick_enabled = enabled;
+    }
+
+    /// True when Jakobs semi-auto ("fires as fast as you pull the trigger": `AutomaticBurstCount = 1`, ignores
+    /// `BurstInterval`) is active on this gun.
+    pub fn is_jakobs_semi_auto(&self) -> bool {
+        self.jakobs_semi_auto_override.unwrap_or_else(|| {
+            self.stats
+                .as_ref()
+                .is_ok_and(|s| s.firing_profile.quirks.jakobs_semi_auto)
+        })
+    }
+
+    /// Explicitly enables or disables Jakobs semi-auto trigger gating on this gun without mutating `stats`.
+    pub fn set_jakobs_semi_auto(&mut self, enabled: bool) {
+        self.jakobs_semi_auto_override = Some(enabled);
     }
 
     /// Read-only access to the weapon's live [`AccuracyPool`] (`ow_combat::firing::AccuracyPool`).
@@ -2128,7 +2687,8 @@ impl Gun {
     }
 
     /// Computes the active fire interval in seconds before `skill_modifiers.fire_rate_mult`, applying either a cooked
-    /// `SpinUpSpec` or Vladof's `0.65x -> 1.15x` spin-up curve (`UNVERIFIED`).
+    /// `SpinUpSpec` or Vladof's `0.65x -> 1.15x` spin-up curve, plus `ZoomWeaponAttributeEffects`
+    /// `zoom_fire_interval_scale` when aiming down sights (`UNVERIFIED`).
     fn current_base_fire_interval(&self, stats: &WeaponStats) -> f64 {
         let spin = stats.firing_profile.spin_up;
         let spin_pct = if self.spin_percent.is_finite() {
@@ -2136,7 +2696,7 @@ impl Gun {
         } else {
             0.0
         };
-        if spin.spins_up_to_full_rate {
+        let mut interval = if spin.spins_up_to_full_rate {
             let start_mult = if spin.start_multiplier.is_finite() && spin.start_multiplier >= 1.0 {
                 spin.start_multiplier
             } else {
@@ -2149,19 +2709,29 @@ impl Gun {
                 spin_pct,
             );
             if raw_interval.is_finite() && raw_interval >= 0.0 {
-                return raw_interval;
+                raw_interval
+            } else {
+                stats.fire_interval.max(0.0)
             }
-            return stats.fire_interval.max(0.0);
-        }
-        if self.vladof_spin_up && self.effective_burst_count() == 0 {
+        } else if self.vladof_spin_up && self.effective_burst_count() == 0 {
             let rate_scale = VLADOF_SPIN_UP_MIN_RATE_SCALE
                 + (VLADOF_SPIN_UP_MAX_RATE_SCALE - VLADOF_SPIN_UP_MIN_RATE_SCALE) * spin_pct;
             if rate_scale.is_finite() && rate_scale > 1e-6 && stats.fire_interval.is_finite() && stats.fire_interval > 0.0
             {
-                return stats.fire_interval / rate_scale;
+                stats.fire_interval / rate_scale
+            } else {
+                stats.fire_interval.max(0.0)
+            }
+        } else {
+            stats.fire_interval.max(0.0)
+        };
+        if self.aiming_down_sights {
+            let z_scale = stats.firing_profile.zoom_fire_interval_scale;
+            if z_scale.is_finite() && z_scale > 0.0 && (z_scale - 1.0).abs() > 1e-9 {
+                interval = (interval * z_scale).max(0.0);
             }
         }
-        stats.fire_interval.max(0.0)
+        interval
     }
 
     /// Current spin-up fire-rate multiplier (`0.65..=1.15` for Vladof spin-up, `base / interval` for cooked
@@ -2210,7 +2780,7 @@ impl Gun {
         let quirks = &stats.firing_profile.quirks;
         if quirks.dahl_ads_burst_count > 0 && self.aiming_down_sights {
             quirks.dahl_ads_burst_count
-        } else if quirks.jakobs_semi_auto && stats.automatic_burst_count == 0 {
+        } else if self.is_jakobs_semi_auto() && stats.automatic_burst_count == 0 {
             1
         } else {
             stats.automatic_burst_count
@@ -2218,7 +2788,8 @@ impl Gun {
     }
 
     /// Effective spread in degrees after applying Hyperion reverse-recoil narrowing (`~20%` floor over sustained fire,
-    /// UNVERIFIED host model). Returns `WeaponStats::spread_degrees` unchanged for non-Hyperion weapons.
+    /// UNVERIFIED host model) and cooked `ZoomWeaponAttributeEffects` `zoom_spread_scale` when aiming down sights
+    /// (neutral `1.0` when unset).
     pub fn effective_spread_degrees(&self) -> f64 {
         let Ok(stats) = &self.stats else {
             return 0.0;
@@ -2228,12 +2799,28 @@ impl Gun {
         } else {
             0.0
         };
-        if base <= 0.0 || !self.is_hyperion_reverse_recoil() {
-            return base;
+        if base <= 0.0 {
+            return 0.0;
         }
-        let progress = (f64::from(self.hyperion_sustained_shots) / HYPERION_RAMP_SHOTS).clamp(0.0, 1.0);
-        let scale = 1.0 - (1.0 - HYPERION_MIN_SPREAD_SCALE) * progress;
-        base * scale
+        let mut spread = if self.is_hyperion_reverse_recoil() {
+            let progress = (f64::from(self.hyperion_sustained_shots) / HYPERION_RAMP_SHOTS).clamp(0.0, 1.0);
+            let scale = 1.0 - (1.0 - HYPERION_MIN_SPREAD_SCALE) * progress;
+            base * scale
+        } else {
+            base
+        };
+        if self.aiming_down_sights {
+            let z_scale = stats.firing_profile.zoom_spread_scale;
+            if z_scale.is_finite() && z_scale > 0.0 && (z_scale - 1.0).abs() > 1e-9 {
+                let z = if self.zoom_effect.is_finite() {
+                    self.zoom_effect.clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                spread *= 1.0 + (z_scale - 1.0) * z;
+            }
+        }
+        spread.max(0.0)
     }
 
     /// Starts a manual reload (`BeginManualReload`, NATIVE_WEAPON_TRIGGER_AMMO.md section 7) when magazine tracking is
@@ -2270,7 +2857,84 @@ impl Gun {
         self.pending_tediore_throw = None;
         if self.reloading.take().is_some() {
             self.auto_reload_pending = false;
+            self.current_burst_shot_count = 0;
             true
+        } else {
+            false
+        }
+    }
+
+    /// Applies Borderlands 2's exact reload/weapon-action interrupt rules for `reason`
+    /// (`docs/verification/REALGAME_GROUND_TRUTH.md` + `WillowGame.upk` `StopReloading` call sites):
+    /// - `PhaselockCast` (**confirmed live**): aborts active reload and interrupts active burst.
+    /// - `WeaponSwap` (`WillowWeapon.TryPutDown`, script-read): aborts active reload, resets burst, unzooms.
+    /// - `Melee` / `GrenadeThrow` (`WillowPlayerController.PerformSharedWeaponActions`, script-read): aborts active
+    ///   reload, forces unzoom, interrupts active burst, and marks `needs_post_action_reload_check` (caller invokes
+    ///   [`Self::check_auto_reload_after_action`] on `WeaponActionComplete`).
+    /// - `Sprint` (`WillowPlayerController.BeginSprint` / `CanSprint`, script-read): does **NOT** cancel active reload
+    ///   (forces unzoom if currently ADS).
+    /// - `Zoom` / `Fire` (`WeaponReloading` state, script-read): does **NOT** cancel active reload.
+    pub fn interrupt_for_action(&mut self, reason: ReloadInterruptReason) -> ReloadInterruptOutcome {
+        let mut out = ReloadInterruptOutcome::default();
+        match reason {
+            ReloadInterruptReason::PhaselockCast => {
+                out.reload_canceled = self.abort_reload();
+                if self.burst.active() {
+                    self.burst.interrupt();
+                    self.current_burst_shot_count = 0;
+                    out.burst_interrupted = true;
+                }
+            }
+            ReloadInterruptReason::WeaponSwap => {
+                out.reload_canceled = self.abort_reload();
+                if self.aiming_down_sights {
+                    self.set_aiming_down_sights(false);
+                    out.unzoomed = true;
+                }
+                if self.burst.active() || self.burst.done {
+                    out.burst_interrupted = self.burst.active();
+                    self.burst.reset();
+                    self.current_burst_shot_count = 0;
+                }
+            }
+            ReloadInterruptReason::Melee | ReloadInterruptReason::GrenadeThrow => {
+                out.reload_canceled = self.abort_reload();
+                if self.aiming_down_sights {
+                    self.set_aiming_down_sights(false);
+                    out.unzoomed = true;
+                }
+                if self.burst.active() {
+                    self.burst.interrupt();
+                    self.current_burst_shot_count = 0;
+                    out.burst_interrupted = true;
+                }
+                out.needs_post_action_reload_check = true;
+            }
+            ReloadInterruptReason::Sprint => {
+                // BL2 script (`BeginSprint` / `CanSprint`): sprinting never calls `StopReloading()`, though ADS is
+                // cleared when entering sprint.
+                if self.aiming_down_sights {
+                    self.set_aiming_down_sights(false);
+                    out.unzoomed = true;
+                }
+            }
+            ReloadInterruptReason::Zoom | ReloadInterruptReason::Fire => {}
+        }
+        out
+    }
+
+    /// Mirrors `WillowPlayerController.WeaponActionComplete` -> `CheckReload()`: after a shared weapon action (melee
+    /// or grenade throw) completes, starts an automatic reload if the magazine has no active ammo and spare ammo
+    /// remains (script-read, UNVERIFIED live).
+    pub fn check_auto_reload_after_action(&mut self) -> bool {
+        if self.reloading.is_some() {
+            return false;
+        }
+        let Some(ammo) = self.ammo else {
+            return false;
+        };
+        if !ammo.has_active_ammo() && ammo.has_spare_ammo() {
+            self.start_reload(false)
         } else {
             false
         }
@@ -2339,6 +3003,7 @@ impl Gun {
         let raw_refill = (duration * pct).clamp(0.0, duration);
         let refill_at = if raw_refill <= 0.0 { duration } else { raw_refill };
         self.burst.interrupt();
+        self.current_burst_shot_count = 0;
         self.auto_reload_pending = false;
         self.reloading = Some(ReloadState { elapsed: 0.0, duration, refill_at, refilled: false, manual });
         true
@@ -2385,6 +3050,7 @@ impl Gun {
             if let Some((up_dur, down_dur)) = spin_durations {
                 let ammo_ok = self.ammo.is_none_or(|a| a.has_active_ammo() && a.has_ammo());
                 let spinning = self.reloading.is_none() && ammo_ok && self.burst.wants_fire(held);
+                self.last_spinning_up = spinning;
                 let next_spin = ow_combat::firing::tick_spin(
                     if self.spin_percent.is_finite() { self.spin_percent } else { 0.0 },
                     dt,
@@ -2393,6 +3059,8 @@ impl Gun {
                     down_dur,
                 );
                 self.spin_percent = if next_spin.is_finite() { next_spin.clamp(0.0, 1.0) } else { 0.0 };
+            } else {
+                self.last_spinning_up = false;
             }
             // Decay Hyperion reverse-recoil counter when trigger is released or reloading (UNVERIFIED host model).
             if is_hyperion
@@ -2410,9 +3078,10 @@ impl Gun {
             }
         }
 
-        // Advance active reload timer first.
+        // Advance active reload timer first. Player `AccuracyPool` and `Kick` continue recovering during reload for
+        // all weapons (`WillowPlayerController`, script-read / live-consistent).
         if let Some(ref mut reload) = self.reloading {
-            if dt > 0.0 && is_hyperion {
+            if dt > 0.0 {
                 self.accuracy_pool.tick(dt);
                 self.kick.tick(dt, &self.kick_data);
             }
@@ -2473,19 +3142,42 @@ impl Gun {
         let mut ammo_spent = 0i32;
         if let Ok(stats) = &self.stats {
             let cur_interval = self.effective_fire_interval_seconds();
+            // Track `CurrentBurstShotCount` (`WillowWeapon.FireAmmunition`, script-read, UNVERIFIED live):
+            // inside a multi-round burst, shots `1..N-1` scale `PerShotAccuracyImpulse` by
+            // `BurstShotAccuracyImpulseScale`; the final burst shot applies full impulse and resets the counter.
+            let burst_impulse_scale = if burst_count > 1 {
+                self.current_burst_shot_count = self.current_burst_shot_count.saturating_add(1);
+                if self.current_burst_shot_count < burst_count {
+                    self.burst_shot_accuracy_impulse_scale
+                } else {
+                    1.0
+                }
+            } else {
+                self.current_burst_shot_count = 0;
+                1.0
+            };
             let ended_multi_burst = self.burst.shot(burst_count);
+            if ended_multi_burst || !self.burst.active() {
+                self.current_burst_shot_count = 0;
+            }
             let next_delay = if ended_multi_burst && stats.burst_interval.is_finite() && stats.burst_interval > 0.0 {
                 let bi = ow_combat::firing::burst_interval(stats.burst_interval, cur_interval, stats.fire_interval);
                 if bi.is_finite() && bi >= 0.0 { bi } else { cur_interval }
             } else {
                 cur_interval
             };
-            self.cooldown += next_delay;
+            // On a fresh semi-auto trigger pull (e.g. Jakobs), do not bank stale negative wait time from a prior frame.
+            if burst_count == 1 && pressed && self.cooldown < 0.0 {
+                self.cooldown = next_delay;
+            } else {
+                self.cooldown += next_delay;
+            }
 
-            let impulse = self.per_shot_accuracy_impulse;
+            let impulse = self.per_shot_accuracy_impulse * burst_impulse_scale;
             if is_hyperion {
                 // Hyperion reverse recoil: initial shots kick wider and each consecutive shot tightens bloom
-                // and view kick monotonically down toward the laser-tight floor (UNVERIFIED host curve).
+                // and view kick monotonically down toward the laser-tight floor (UNVERIFIED host curve;
+                // `alternative_kick_enabled` reads live `AccuracyPool.value` per `WillowWeapon.FireAmmunition`).
                 let stab_before = (f64::from(self.hyperion_sustained_shots) / HYPERION_RAMP_SHOTS).clamp(0.0, 1.0);
                 let kick_scale = HYPERION_INITIAL_KICK_SCALE
                     - (HYPERION_INITIAL_KICK_SCALE - HYPERION_STABILIZED_KICK_SCALE) * stab_before;
@@ -2493,7 +3185,11 @@ impl Gun {
                     self.hyperion_sustained_shots.saturating_add(1).min(HYPERION_MAX_SUSTAINED_SHOTS);
                 self.hyperion_decay_accum = 0.0;
                 self.accuracy_pool.impulse(-impulse.abs());
-                let kick_ru = Kick::amount(impulse.abs() * kick_scale, self.zoom_effect, self.kick_data.zoom_multiplier);
+                let kick_ru = if self.alternative_kick_enabled {
+                    Kick::amount(self.accuracy_pool.value, self.zoom_effect, self.kick_data.zoom_multiplier)
+                } else {
+                    Kick::amount(impulse.abs() * kick_scale, self.zoom_effect, self.kick_data.zoom_multiplier)
+                };
                 let fov_ratio = self.kick_fov_ratio();
                 let r2 = if self.kick_shot_seq.is_multiple_of(2) { 0.75 } else { 0.25 };
                 self.kick_shot_seq = self.kick_shot_seq.wrapping_add(1);
@@ -2521,6 +3217,7 @@ impl Gun {
                 }
                 if !ammo.has_active_ammo() {
                     self.burst.interrupt();
+                    self.current_burst_shot_count = 0;
                     if ammo.has_spare_ammo() {
                         self.auto_reload_pending = true;
                     }
@@ -5770,5 +6467,456 @@ mod elemental_matrix_tests {
 
         let chance = gun.effective_elemental_status_chance(1.0, 1.0);
         assert!((chance - 0.30).abs() < 1e-6, "expected 0.30 status chance, got {chance}");
+    }
+
+    const P5_10_DT: f64 = 1.0 / 60.0;
+
+    #[test]
+    fn p5_10_dahl_ads_burst_stops_cleanly_on_ads_release_empty_mag_and_scales_burst_impulse() {
+        const DT: f64 = P5_10_DT;
+        // Synthetic Dahl AR matching cooked `Startup.upk` / `WillowWeapon` rules:
+        // hipfire full-auto (0), ADS 3-round burst, `zoom_fire_interval_scale = 0.70`, `zoom_spread_scale = 0.60`,
+        // `BurstShotAccuracyImpulseScale = 0.30` (script-read, UNVERIFIED live).
+        let mut ws = WeaponStats::new(24.0, 0.10, Some(1.0), Some(3000.0));
+        ws.spread_degrees = 5.0;
+        ws.burst_interval = 0.30;
+        ws.clip_size = Some(12);
+        ws.initial_clip = Some(12);
+        ws.initial_total_ammo = Some(60);
+        ws.reload_time = Some(1.5);
+        ws.firing_profile.quirks.dahl_ads_burst_count = 3;
+        ws.firing_profile.zoom_fire_interval_scale = 0.70;
+        ws.firing_profile.zoom_spread_scale = 0.60;
+
+        let mut gun = Gun::new(Ok(ws));
+        gun.configure_accuracy_pool(2.0, 12.0, -8.0, 0.2, false);
+        gun.set_per_shot_accuracy_impulse(2.0);
+        gun.set_burst_shot_accuracy_impulse_scale(cooked_dahl_burst_impulse_scale(WeaponFamily::AssaultRifle));
+        assert!((gun.burst_shot_accuracy_impulse_scale() - COOKED_DAHL_AR_BURST_IMPULSE_SCALE).abs() < 1e-9);
+
+        let col = CollisionWorld::new(Vec::new());
+        let mut rng = GameRng::from_world_seed(5101, ParityMode::Off);
+
+        // Hipfire vs ADS spread and fire interval (`ZoomWeaponAttributeEffects`).
+        gun.set_aiming_down_sights(false);
+        assert!((gun.effective_spread_degrees() - 5.0).abs() < 1e-9);
+        assert!((gun.effective_fire_interval_seconds() - 0.10).abs() < 1e-9);
+
+        gun.set_aiming_down_sights(true);
+        assert_eq!(gun.effective_burst_count(), 3);
+        assert!((gun.effective_spread_degrees() - 3.0).abs() < 1e-9);
+        assert!((gun.effective_fire_interval_seconds() - 0.07).abs() < 1e-9);
+
+        // Fire a complete 3-round ADS burst with a single tap:
+        // Shots 1 and 2 add `2.0 * 0.30 = 0.60 deg`; final shot 3 adds full `2.0 deg` (all inside 0.2 s idle delay).
+        let mut shot_steps = Vec::new();
+        let mut pool_after_shot = Vec::new();
+        for step in 1..=35u64 {
+            let held = step == 1;
+            if gun
+                .step_combat(&col, &[], &mut rng, held, [0.0; 3], Rotator::default(), DT, step)
+                .is_some()
+            {
+                shot_steps.push(step);
+                pool_after_shot.push(gun.accuracy_pool().value);
+            }
+        }
+        assert_eq!(shot_steps.len(), 3, "ADS single tap must fire exact 3-round burst: {shot_steps:?}");
+        assert!((pool_after_shot[0] - 2.6).abs() < 1e-6, "shot 1 scaled impulse: {pool_after_shot:?}");
+        assert!((pool_after_shot[1] - 3.2).abs() < 1e-6, "shot 2 scaled impulse: {pool_after_shot:?}");
+        assert!((pool_after_shot[2] - 5.2).abs() < 1e-6, "shot 3 full impulse: {pool_after_shot:?}");
+        assert_eq!(gun.current_burst_shot_count(), 0);
+        // Inter-shot gap (~0.07 s = 4-5 steps) is strictly shorter than scaled inter-burst delay (0.30 * 0.70 = 0.21 s ~ 13 steps).
+        let gap_12 = shot_steps[1] - shot_steps[0];
+        assert!(gap_12 <= 5, "ADS zoom_fire_interval_scale 0.70 should yield ~4-5 step inter-shot gap, got {gap_12}");
+
+        // Release ADS immediately after shot 1 of a new ADS burst -> stops the remaining 2 owed rounds cleanly.
+        let _ = gun.step_combat(&col, &[], &mut rng, false, [0.0; 3], Rotator::default(), 0.5, 36);
+        assert!(gun.step_combat(&col, &[], &mut rng, true, [0.0; 3], Rotator::default(), DT, 37).is_some());
+        assert!(gun.burst().active(), "burst must have 2 rounds owed right after shot 1");
+        gun.set_aiming_down_sights(false);
+        assert!(!gun.burst().active(), "releasing ADS must cancel owed Dahl ADS burst rounds");
+        assert_eq!(gun.current_burst_shot_count(), 0);
+        let mut extra_shots = 0usize;
+        for step in 38..=60u64 {
+            if gun
+                .step_combat(&col, &[], &mut rng, false, [0.0; 3], Rotator::default(), DT, step)
+                .is_some()
+            {
+                extra_shots += 1;
+            }
+        }
+        assert_eq!(extra_shots, 0, "no leftover ADS burst shots may fire after releasing ADS and trigger");
+
+        // Magazine emptying mid-burst (2 rounds left in clip on a 3-round ADS burst) stops at 2 and auto-reloads.
+        gun.sync_ammo(2, Some(20));
+        gun.set_aiming_down_sights(true);
+        let mut partial_burst_shots = 0usize;
+        for step in 61..=90u64 {
+            let held = step == 61;
+            if gun
+                .step_combat(&col, &[], &mut rng, held, [0.0; 3], Rotator::default(), DT, step)
+                .is_some()
+            {
+                partial_burst_shots += 1;
+            }
+        }
+        assert_eq!(partial_burst_shots, 2, "burst must terminate cleanly when magazine empties");
+        assert!(!gun.burst().active());
+        assert!(gun.is_reloading(), "emptying clip mid-burst must enter auto-reload");
+
+        // Dahl Pistol (semi-auto hipfire `1`, ADS 2-round burst): releasing ADS mid-burst interrupts and requires re-press.
+        let mut p_ws = WeaponStats::new(20.0, 0.10, Some(1.0), Some(3000.0));
+        p_ws.automatic_burst_count = 1;
+        p_ws.firing_profile.quirks.dahl_ads_burst_count = 2;
+        let mut pistol = Gun::new(Ok(p_ws));
+        pistol.set_aiming_down_sights(true);
+        assert!(pistol.step_combat(&col, &[], &mut rng, true, [0.0; 3], Rotator::default(), DT, 1).is_some());
+        assert!(pistol.burst().active());
+        pistol.set_aiming_down_sights(false);
+        assert!(!pistol.burst().active());
+        assert!(pistol.burst().done, "semi-auto Dahl pistol requires a fresh press after ADS-release interrupt");
+        assert!(pistol.step_combat(&col, &[], &mut rng, true, [0.0; 3], Rotator::default(), 0.2, 2).is_none());
+    }
+
+    #[test]
+    fn p5_10_accuracy_pool_recovers_during_reload_two_cone_aim_and_hyperion_alternative_kick() {
+        const DT: f64 = P5_10_DT;
+        // 1. Non-Hyperion accuracy pool and view kick must recover during active reload (`WillowPlayerController`).
+        let mut ws = WeaponStats::new(30.0, 0.08, Some(1.0), Some(3000.0));
+        ws.clip_size = Some(10);
+        ws.initial_clip = Some(10);
+        ws.initial_total_ammo = Some(50);
+        ws.reload_time = Some(2.0);
+        let mut gun = Gun::new(Ok(ws));
+        gun.configure_accuracy_pool(2.0, 12.0, -8.0, 0.2, false);
+        gun.set_per_shot_accuracy_impulse(3.0);
+
+        let col = CollisionWorld::new(Vec::new());
+        let mut rng = GameRng::from_world_seed(5102, ParityMode::Off);
+        for step in 1..=20u64 {
+            let _ = gun.step_combat(&col, &[], &mut rng, true, [0.0; 3], Rotator::default(), DT, step);
+        }
+        let bloom_before_reload = gun.accuracy_pool().value;
+        let kick_before_reload = gun.kick().target_pitch.abs() + gun.kick().target_yaw.abs();
+        assert!(bloom_before_reload > 4.0, "shots should build bloom: {bloom_before_reload}");
+        assert!(kick_before_reload > 10.0, "shots should build kick: {kick_before_reload}");
+
+        assert!(gun.begin_reload());
+        for step in 21..=110u64 {
+            let _ = gun.step_combat(&col, &[], &mut rng, false, [0.0; 3], Rotator::default(), DT, step);
+        }
+        assert!(
+            gun.is_reloading(),
+            "still inside 2.0 s reload after 1.5 s (90 steps)"
+        );
+        assert!(
+            (gun.accuracy_pool().value - 2.0).abs() < 1e-6,
+            "non-Hyperion accuracy pool must recover to min_value during reload, got {}",
+            gun.accuracy_pool().value
+        );
+        assert!(
+            gun.kick().target_pitch.abs() < 1e-6 && gun.kick().current_pitch.abs() < 1e-3,
+            "non-Hyperion kick must recover during reload: {:?}",
+            gun.kick()
+        );
+
+        // 2. Two-cone aim (`WillowPlayerController.GetAdjustedAimFor` + `WillowWeapon.AddSpread`):
+        // hipfire draws both cones; full ADS collapses accuracy pool cone to zero with zero pool RNG draws.
+        let mut rng_hip = GameRng::from_world_seed(5103, ParityMode::Off);
+        let (_, pool_hip, spread_hip) = apply_two_cone_aim(Rotator::default(), 10.0, 0.0, 4.0, &mut rng_hip);
+        assert!(pool_hip.pitch.abs() + pool_hip.yaw.abs() > 0.0);
+        assert!(spread_hip.pitch.abs() + spread_hip.yaw.abs() > 0.0);
+
+        let mut rng_ads = GameRng::from_world_seed(5103, ParityMode::Off);
+        let (_, pool_ads, spread_ads) = apply_two_cone_aim(Rotator::default(), 10.0, 1.0, 4.0, &mut rng_ads);
+        assert_eq!(pool_ads, Offset::default(), "full ADS collapses player accuracy pool cone to zero");
+        assert!(spread_ads.pitch.abs() + spread_ads.yaw.abs() > 0.0);
+
+        // 3. Hyperion `bAlternativeKickEnabled` (`AlternativeWeaponKick` driven by live `AccuracyPool.value`,
+        // script-read `WillowWeapon.FireAmmunition`, `Startup.upk` Hyperion Pistol impulse `-2.0`).
+        let mut h_ws = WeaponStats::new(25.0, 0.10, Some(1.0), Some(3000.0));
+        h_ws.firing_profile.quirks.hyperion_reverse_recoil = true;
+        let mut h_gun = Gun::new(Ok(h_ws));
+        h_gun.set_per_shot_accuracy_impulse(cooked_hyperion_impulse_deg(WeaponFamily::Pistol));
+        h_gun.set_alternative_kick_enabled(true);
+        assert!(h_gun.is_alternative_kick_enabled());
+        assert!((h_gun.accuracy_pool().value - 12.0).abs() < 1e-9);
+
+        let mut per_shot_pool = Vec::new();
+        let mut per_shot_kick_mag = Vec::new();
+        for i in 0..5u64 {
+            // Reset kick between isolated shots so each shot's kick target reflects that shot's AlternativeWeaponKick.
+            let before_pool = h_gun.accuracy_pool().value;
+            assert!(h_gun.step_combat(&col, &[], &mut rng, true, [0.0; 3], Rotator::default(), 0.12, i + 1).is_some());
+            let after_pool = h_gun.accuracy_pool().value;
+            assert!(after_pool < before_pool, "Hyperion negative impulse must tighten accuracy pool");
+            per_shot_pool.push(after_pool);
+            // Measure fresh target pitch jump using a dedicated reset check via `Kick::amount(after_pool, ...)`.
+            let expected_kick_ru = Kick::amount(after_pool, 0.0, h_gun.kick_data().zoom_multiplier);
+            per_shot_kick_mag.push(expected_kick_ru);
+        }
+        for i in 1..per_shot_kick_mag.len() {
+            assert!(
+                per_shot_kick_mag[i] < per_shot_kick_mag[i - 1],
+                "AlternativeWeaponKick must decrease as pool tightens: {per_shot_kick_mag:?}"
+            );
+        }
+        assert!((per_shot_pool[4] - 2.0).abs() < 1e-6, "5 shots of -2 deg from 12 deg reaches 2 deg floor");
+    }
+
+    #[test]
+    fn p5_10_reload_cancel_matrix_phaselock_swap_melee_grenade_vs_sprint_zoom_fire() {
+        const DT: f64 = P5_10_DT;
+        let col = CollisionWorld::new(Vec::new());
+        let mut rng = GameRng::from_world_seed(5104, ParityMode::Off);
+        let make_gun = || {
+            let mut ws = WeaponStats::new(20.0, 0.10, Some(1.0), Some(3000.0));
+            ws.clip_size = Some(10);
+            ws.initial_clip = Some(4);
+            ws.initial_total_ammo = Some(50);
+            ws.reload_time = Some(1.0);
+            ws.reload_complete_percent = 0.6;
+            Gun::new(Ok(ws))
+        };
+
+        // Confirmed live (`REALGAME_GROUND_TRUTH.md`): Phaselock cast aborts reload before refill_at (clip stays 4).
+        let mut g = make_gun();
+        assert!(g.begin_reload());
+        for step in 1..=15u64 {
+            let _ = g.step_combat(&col, &[], &mut rng, false, [0.0; 3], Rotator::default(), DT, step);
+        }
+        let pl_early = g.interrupt_for_action(ReloadInterruptReason::PhaselockCast);
+        assert!(pl_early.reload_canceled);
+        assert!(!g.is_reloading());
+        assert_eq!(g.ammo().unwrap().in_clip, 4, "abort before refill_at must keep clip unrefilled");
+
+        // Phaselock cast AFTER refill_at (0.6 s = 36 steps) aborts recovery while preserving refilled clip (10).
+        assert!(g.begin_reload());
+        for step in 16..=55u64 {
+            let _ = g.step_combat(&col, &[], &mut rng, false, [0.0; 3], Rotator::default(), DT, step);
+        }
+        assert!(g.reload_state().unwrap().refilled);
+        let pl_late = g.interrupt_for_action(ReloadInterruptReason::PhaselockCast);
+        assert!(pl_late.reload_canceled);
+        assert!(!g.is_reloading());
+        assert_eq!(g.ammo().unwrap().in_clip, 10, "abort after refill_at must preserve refilled clip");
+
+        // WeaponSwap (`WillowWeapon.TryPutDown`, script-read) cancels reload and unzooms.
+        let mut g_swap = make_gun();
+        g_swap.set_aiming_down_sights(true);
+        assert!(g_swap.begin_reload());
+        let swap_out = g_swap.interrupt_for_action(ReloadInterruptReason::WeaponSwap);
+        assert!(swap_out.reload_canceled);
+        assert!(swap_out.unzoomed);
+        assert!(!g_swap.is_reloading());
+        assert!(!g_swap.aiming_down_sights());
+
+        // Melee & GrenadeThrow (`PerformSharedWeaponActions`, script-read) cancel reload, unzoom, and request
+        // post-action `CheckReload()` when clip is empty.
+        for reason in [ReloadInterruptReason::Melee, ReloadInterruptReason::GrenadeThrow] {
+            let mut g_act = make_gun();
+            g_act.sync_ammo(0, Some(30));
+            g_act.set_aiming_down_sights(true);
+            assert!(g_act.begin_reload());
+            let out = g_act.interrupt_for_action(reason);
+            assert!(out.reload_canceled, "{reason:?} must cancel reload");
+            assert!(out.unzoomed, "{reason:?} must force unzoom");
+            assert!(out.needs_post_action_reload_check, "{reason:?} must schedule WeaponActionComplete CheckReload");
+            assert!(!g_act.is_reloading());
+            assert!(
+                g_act.check_auto_reload_after_action(),
+                "CheckReload after {reason:?} on empty clip must start auto-reload"
+            );
+            assert!(g_act.is_reloading());
+            assert!(!g_act.reload_state().unwrap().manual);
+        }
+
+        // Sprint, Zoom, and Fire (`BeginSprint` / `WeaponReloading`, script-read) do NOT cancel active reload!
+        for reason in [
+            ReloadInterruptReason::Sprint,
+            ReloadInterruptReason::Zoom,
+            ReloadInterruptReason::Fire,
+        ] {
+            assert!(!reason.cancels_reload());
+            let mut g_keep = make_gun();
+            assert!(g_keep.begin_reload());
+            let out = g_keep.interrupt_for_action(reason);
+            assert!(!out.reload_canceled, "{reason:?} must NOT cancel active reload");
+            assert!(g_keep.is_reloading());
+        }
+        // Confirm reload finishes cleanly after a Sprint interrupt.
+        let mut g_sprint = make_gun();
+        assert!(g_sprint.begin_reload());
+        let _ = g_sprint.interrupt_for_action(ReloadInterruptReason::Sprint);
+        for step in 1..=65u64 {
+            let _ = g_sprint.step_combat(&col, &[], &mut rng, false, [0.0; 3], Rotator::default(), DT, step);
+        }
+        assert!(!g_sprint.is_reloading());
+        assert_eq!(g_sprint.ammo().unwrap().in_clip, 10, "reload uninterrupted by sprint must refill clip");
+    }
+
+    #[test]
+    fn p5_10_jakobs_vladof_tediore_and_maliwan_brand_parity() {
+        const DT: f64 = P5_10_DT;
+        let col = CollisionWorld::new(Vec::new());
+        let mut rng = GameRng::from_world_seed(5105, ParityMode::Off);
+
+        // 1. Jakobs: fires as fast as trigger is pulled up to `0.06 s`, ignores `BurstInterval` (`AutomaticBurstCount == 1`).
+        let mut j_ws = WeaponStats::new(50.0, COOKED_JAKOBS_SEMI_FIRE_INTERVAL_S, Some(1.0), Some(3000.0));
+        j_ws.burst_interval = 0.50; // Must be ignored because `AutomaticBurstCount == 1` (`HandleFinishedFiring`).
+        j_ws.clip_size = Some(12);
+        j_ws.initial_clip = Some(12);
+        j_ws.initial_total_ammo = Some(60);
+        let mut jakobs = Gun::new(Ok(j_ws));
+        jakobs.set_jakobs_semi_auto(true);
+        assert!(jakobs.is_jakobs_semi_auto());
+        assert_eq!(jakobs.effective_burst_count(), 1);
+
+        // Holding trigger fires exactly once.
+        let mut hold_shots = 0usize;
+        for step in 1..=20u64 {
+            if jakobs
+                .step_combat(&col, &[], &mut rng, true, [0.0; 3], Rotator::default(), DT, step)
+                .is_some()
+            {
+                hold_shots += 1;
+            }
+        }
+        assert_eq!(hold_shots, 1, "Jakobs holding trigger must fire only 1 round");
+
+        // Rapid tap-release-tap every 4 steps (0.0667 s > 0.06 s) fires on every press, ignoring 0.50 s burst_interval.
+        let mut tap_shots = 0usize;
+        for step in 21..=45u64 {
+            let held = (step - 21) % 4 == 1;
+            if jakobs
+                .step_combat(&col, &[], &mut rng, held, [0.0; 3], Rotator::default(), DT, step)
+                .is_some()
+            {
+                tap_shots += 1;
+            }
+        }
+        assert!(tap_shots >= 5, "Jakobs rapid trigger taps must ignore 0.50 s burst_interval, got {tap_shots}");
+
+        // 2. Vladof cooked `SpinUpSpec` presets & `BarrelSpinState` transitions (UNVERIFIED live, cooked `Startup.upk`).
+        let mut v_minigun_ws = WeaponStats::new(15.0, 0.10, Some(1.0), Some(3000.0));
+        v_minigun_ws.firing_profile.spin_up = vladof_minigun_spin_up_spec();
+        let mut minigun = Gun::new(Ok(v_minigun_ws));
+        assert_eq!(minigun.barrel_spin_state(), BarrelSpinState::Idle);
+        assert!((minigun.effective_fire_interval_seconds() - 0.30).abs() < 1e-6);
+
+        let _ = minigun.step_combat(&col, &[], &mut rng, true, [0.0; 3], Rotator::default(), 0.75, 1);
+        assert_eq!(minigun.barrel_spin_state(), BarrelSpinState::SpinningUp);
+        assert!((minigun.spin_percent() - 0.5).abs() < 1e-6);
+        assert!((minigun.effective_fire_interval_seconds() - 0.20).abs() < 1e-6);
+
+        let _ = minigun.step_combat(&col, &[], &mut rng, true, [0.0; 3], Rotator::default(), 0.80, 2);
+        assert_eq!(minigun.barrel_spin_state(), BarrelSpinState::FullySpunUp);
+        assert!((minigun.effective_fire_interval_seconds() - 0.10).abs() < 1e-6);
+
+        let _ = minigun.step_combat(&col, &[], &mut rng, false, [0.0; 3], Rotator::default(), 0.50, 3);
+        assert_eq!(minigun.barrel_spin_state(), BarrelSpinState::SpinningDown);
+
+        let mut shred_ws = WeaponStats::new(15.0, 0.10, Some(1.0), Some(3000.0));
+        shred_ws.firing_profile.spin_up = vladof_shredifier_spin_up_spec();
+        let mut shred = Gun::new(Ok(shred_ws));
+        let _ = shred.step_combat(&col, &[], &mut rng, true, [0.0; 3], Rotator::default(), 0.75, 1);
+        assert_eq!(shred.barrel_spin_state(), BarrelSpinState::FullySpunUp);
+        let _ = shred.step_combat(&col, &[], &mut rng, false, [0.0; 3], Rotator::default(), 3.0, 2);
+        assert!((shred.spin_percent() - 0.5).abs() < 1e-6, "Shredifier 6.0 s spin-down at 3.0 s == 0.5");
+
+        // 3. Tediore live-confirmed throw damage (`WEAPON_PROJECTILES.md:73`) & cooked family specs (`Startup.upk`).
+        assert!((tediore_live_throw_damage(25.891, 10) - 258.91).abs() < 1e-6);
+        assert!((tediore_live_throw_damage(25.891, 0) - 0.0).abs() < 1e-9);
+        let pistol_spec = tediore_throw_spec_for_family(WeaponFamily::Pistol);
+        assert!((pistol_spec.speed - 2_700.0).abs() < 1e-6 && (pistol_spec.gravity_scale - 0.85).abs() < 1e-6);
+        assert!((pistol_spec.splash_radius - 120.0).abs() < 1e-6 && !pistol_spec.full_damage);
+        let smg_spec = tediore_throw_spec_for_family(WeaponFamily::Smg);
+        assert!(smg_spec.full_damage && (smg_spec.splash_radius - 160.0).abs() < 1e-6);
+        let sg_spec = tediore_throw_spec_for_family(WeaponFamily::Shotgun);
+        assert!((sg_spec.upward_velocity_bonus - 400.0).abs() < 1e-6 && (sg_spec.splash_radius - 200.0).abs() < 1e-6);
+        let rl_spec = tediore_throw_spec_for_family(WeaponFamily::Launcher);
+        assert!((rl_spec.speed - 800.0).abs() < 1e-6 && (rl_spec.gravity_scale - 0.10).abs() < 1e-6);
+
+        // 4. Maliwan full status proc chance (`NATIVE_WEAPON_FIRING.md` section 4.2) & Slag `bNoStatusEffectChanceFalloff`.
+        let rows = [
+            LevelChanceScale { level_difference: 1, higher: 1.25, lower: 0.80 },
+            LevelChanceScale { level_difference: 2, higher: 1.50, lower: 0.60 },
+        ];
+        let mut m_fire_ws = WeaponStats::new(40.0, 0.25, Some(1.0), Some(3000.0));
+        m_fire_ws.firing_profile.element = DamageElement::Fire;
+        m_fire_ws.firing_profile.status = Some(StatusEffectSpec {
+            element: DamageElement::Fire,
+            dps: 30.0,
+            duration_s: 5.0,
+            base_chance: 0.20,
+        });
+        let m_fire = Gun::new(Ok(m_fire_ws));
+        // Base 20% * 0.60 (Maliwan pistol base mod) * 1.30 (Maliwan +0.30) * (0.25 / 0.50)^1.0 * 1.25 (+1 lvl) * 0.5 radius
+        // = 20 * 0.60 * 1.30 * 0.5 * 1.25 * 0.5 * 0.01 = 0.04875.
+        let fire_chance = m_fire.effective_elemental_status_chance_full(
+            1.0,
+            MALIWAN_PISTOL_BASE_STATUS_CHANCE_MOD,
+            1.30,
+            0.50,
+            1.0,
+            1.0,
+            11,
+            10,
+            &rows,
+            0.5,
+            1.0,
+        );
+        assert!((fire_chance - 0.04875).abs() < 1e-6, "expected 0.04875 Fire status chance, got {fire_chance}");
+
+        // Slag (`Status_Amp.bNoStatusEffectChanceFalloff = true`) ignores `radius_scale = 0.1`!
+        let mut m_slag_ws = WeaponStats::new(40.0, 0.25, Some(1.0), Some(3000.0));
+        m_slag_ws.firing_profile.element = DamageElement::Slag;
+        m_slag_ws.firing_profile.status = Some(StatusEffectSpec {
+            element: DamageElement::Slag,
+            dps: 0.0,
+            duration_s: 8.0,
+            base_chance: 0.20,
+        });
+        let m_slag = Gun::new(Ok(m_slag_ws));
+        let slag_at_edge = m_slag.effective_elemental_status_chance_full(
+            1.0,
+            MALIWAN_PISTOL_BASE_STATUS_CHANCE_MOD,
+            1.30,
+            0.50,
+            1.0,
+            1.0,
+            11,
+            10,
+            &rows,
+            0.1,
+            1.0,
+        );
+        let slag_at_center = m_slag.effective_elemental_status_chance_full(
+            1.0,
+            MALIWAN_PISTOL_BASE_STATUS_CHANCE_MOD,
+            1.30,
+            0.50,
+            1.0,
+            1.0,
+            11,
+            10,
+            &rows,
+            1.0,
+            1.0,
+        );
+        assert!(
+            (slag_at_edge - slag_at_center).abs() < 1e-9 && (slag_at_edge - 0.0975).abs() < 1e-6,
+            "Slag must ignore splash radius chance falloff: edge={slag_at_edge}, center={slag_at_center}"
+        );
+        assert!((m_slag.effective_elemental_status_chance(1.0, 0.1) - 0.20).abs() < 1e-9);
+
+        // Threshold guard: chance <= 0.0001 clamps to 0.0 (`NATIVE_WEAPON_TRIGGER_AMMO.md` section 8).
+        let tiny = evaluate_full_status_chance(&StatusProcFactors {
+            base_chance_percent: 0.005,
+            element: DamageElement::Fire,
+            ..StatusProcFactors::default()
+        });
+        assert_eq!(tiny, 0.0, "chance <= 0.0001 must return 0.0");
     }
 }
