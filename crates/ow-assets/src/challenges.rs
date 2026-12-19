@@ -16,9 +16,13 @@
 //! - Standalone `Package` extraction without `ow-balance` `EvalCx` and CDO-omitted default reward
 //!   fallbacks (`1.0` base / scale on `BadassPointReward`) are **UNVERIFIED** in the running game.
 
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::{Arc, OnceLock, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use ow_core::install::{self, PathCaseError};
 use ow_package::package::{Package, PackageError};
@@ -26,6 +30,15 @@ use ow_package::props::{self, ArrayScope, ArrayTyper, ElementType, NoArrayTypes,
 
 /// Standard UE3 property stream byte offset for ordinary definition exports (4-byte NetIndex).
 pub const CHALLENGE_PROPERTY_OFFSET: usize = 4;
+
+/// Maximum file byte length hashed with FNV-1a 64-bit inside cache keys so synthetic same-size
+/// in-place rewrites within one filesystem `mtime` tick never collide (`UNVERIFIED` host cache
+/// tuning constant).
+const SMALL_FILE_FINGERPRINT_LIMIT: u64 = 256 * 1024;
+
+/// Maximum number of extracted `Startup.upk` challenge tables retained in the process-wide
+/// bounded cache (`UNVERIFIED` host cache capacity constant).
+const CHALLENGES_CACHE_MAX_ENTRIES: usize = 16;
 
 // ------------------------------------------------------------------------------------------------ Errors
 
@@ -183,12 +196,159 @@ fn entry_obj_array(entries: &[PropEntry], name: &str) -> Vec<i32> {
         .collect()
 }
 
-fn export_class_name<'a>(pkg: &'a Package, export_idx: i32) -> Option<&'a str> {
-    let obj = pkg.object(export_idx).ok()?;
-    if obj.class == 0 {
-        return Some("Class");
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChallengeExportKind {
+    Category,
+    Definition,
+    Other,
+}
+
+fn classify_class_ref(
+    pkg: &Package,
+    class_ref: i32,
+    class_cache: &mut BTreeMap<i32, ChallengeExportKind>,
+) -> ChallengeExportKind {
+    if let Some(&kind) = class_cache.get(&class_ref) {
+        return kind;
     }
-    pkg.object(obj.class).ok().map(|c| c.name.as_str())
+    let kind = if class_ref == 0 {
+        ChallengeExportKind::Other
+    } else {
+        match pkg.object(class_ref).ok().map(|c| c.name.as_str()) {
+            Some("ChallengeCategoryDefinition") => ChallengeExportKind::Category,
+            Some("ChallengeDefinition") => ChallengeExportKind::Definition,
+            _ => ChallengeExportKind::Other,
+        }
+    };
+    class_cache.insert(class_ref, kind);
+    kind
+}
+
+fn cmp_ascii_ci(a: &str, b: &str) -> Ordering {
+    a.bytes()
+        .map(|c| c.to_ascii_lowercase())
+        .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
+}
+
+// ------------------------------------------------------------------------------------------------ Bounded thread-safe cache
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct FileFingerprint {
+    path: PathBuf,
+    file_len: u64,
+    modified_nanos: i128,
+    content_hash: u64,
+}
+
+struct CachedChallenges {
+    last_used: AtomicU64,
+    defs: Arc<Vec<ExtractedChallengeDef>>,
+}
+
+static CHALLENGES_CACHE: OnceLock<RwLock<BTreeMap<FileFingerprint, CachedChallenges>>> =
+    OnceLock::new();
+static CHALLENGES_CACHE_SEQ: AtomicU64 = AtomicU64::new(1);
+#[cfg(test)]
+static CHALLENGES_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+
+fn challenges_cache() -> &'static RwLock<BTreeMap<FileFingerprint, CachedChallenges>> {
+    CHALLENGES_CACHE.get_or_init(|| RwLock::new(BTreeMap::new()))
+}
+
+fn next_cache_seq() -> u64 {
+    CHALLENGES_CACHE_SEQ.fetch_add(1, AtomicOrdering::Relaxed)
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3_u64);
+    }
+    hash
+}
+
+fn system_time_to_nanos(time: SystemTime) -> i128 {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(dur) => i128::try_from(dur.as_nanos()).unwrap_or(i128::MAX),
+        Err(err) => {
+            let neg = i128::try_from(err.duration().as_nanos()).unwrap_or(i128::MAX);
+            -neg
+        }
+    }
+}
+
+fn normalize_cache_path(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn fingerprint_file(path: &Path) -> Option<FileFingerprint> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let file_len = meta.len();
+    let modified = meta.modified().ok()?;
+    let content_hash = if file_len <= SMALL_FILE_FINGERPRINT_LIMIT {
+        let raw = std::fs::read(path).ok()?;
+        if raw.len() as u64 != file_len {
+            return None;
+        }
+        fnv1a_64(&raw)
+    } else {
+        0
+    };
+    Some(FileFingerprint {
+        path: normalize_cache_path(path),
+        file_len,
+        modified_nanos: system_time_to_nanos(modified),
+        content_hash,
+    })
+}
+
+fn cache_get_challenges(key: &FileFingerprint) -> Option<Arc<Vec<ExtractedChallengeDef>>> {
+    let guard = challenges_cache()
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    let entry = guard.get(key)?;
+    entry
+        .last_used
+        .store(next_cache_seq(), AtomicOrdering::Relaxed);
+    #[cfg(test)]
+    CHALLENGES_CACHE_HITS.fetch_add(1, AtomicOrdering::Relaxed);
+    Some(Arc::clone(&entry.defs))
+}
+
+fn cache_insert_challenges(key: FileFingerprint, defs: Arc<Vec<ExtractedChallengeDef>>) {
+    let mut guard = challenges_cache()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    while guard.len() >= CHALLENGES_CACHE_MAX_ENTRIES && !guard.contains_key(&key) {
+        let Some(oldest_key) = guard
+            .iter()
+            .min_by_key(|(_, entry)| entry.last_used.load(AtomicOrdering::Relaxed))
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        guard.remove(&oldest_key);
+    }
+    guard.insert(
+        key,
+        CachedChallenges {
+            last_used: AtomicU64::new(next_cache_seq()),
+            defs,
+        },
+    );
+}
+
+/// Clears the process-wide bounded cache used by [`extract_challenges_from_cooked`].
+pub fn clear_challenges_cache() {
+    if let Some(lock) = CHALLENGES_CACHE.get() {
+        lock.write().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+    #[cfg(test)]
+    CHALLENGES_CACHE_HITS.store(0, AtomicOrdering::Relaxed);
 }
 
 /// Decodes a UE3 `AttributeInitializationData` struct (`BadassPointReward` / `BPReward`) into
@@ -282,36 +442,40 @@ fn decode_level_entry(
 pub fn extract_challenges_from_package(
     pkg: &Package,
 ) -> Result<Vec<ExtractedChallengeDef>, ChallengeExtractError> {
-    // 1. Collect all `ChallengeCategoryDefinition` export names (`CategoryName` -> fallback object name).
+    // 1. Single-pass export classification: collect `ChallengeCategoryDefinition` names and record
+    //    `ChallengeDefinition` export indices with a per-class lookup cache.
+    let mut class_cache: BTreeMap<i32, ChallengeExportKind> = BTreeMap::new();
     let mut categories: BTreeMap<i32, String> = BTreeMap::new();
-    for raw_idx in 1..=pkg.exports.len() {
-        let idx = raw_idx as i32;
-        if export_class_name(pkg, idx) != Some("ChallengeCategoryDefinition") {
-            continue;
-        }
-        let fallback_name = pkg.object(idx)?.name.clone();
-        let cat_name = props::read_tagged(pkg, idx, CHALLENGE_PROPERTY_OFFSET, &NoArrayTypes)
-            .ok()
-            .and_then(|w| {
-                entry_str(&w.entries, "CategoryName")
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-            })
-            .unwrap_or(fallback_name);
-        if !cat_name.is_empty() {
-            categories.insert(idx, cat_name);
+    let mut challenge_indices: Vec<i32> = Vec::new();
+    for (raw_zero, obj) in pkg.exports.iter().enumerate() {
+        let idx = (raw_zero + 1) as i32;
+        match classify_class_ref(pkg, obj.class, &mut class_cache) {
+            ChallengeExportKind::Category => {
+                let fallback_name = obj.name.clone();
+                let cat_name = props::read_tagged(pkg, idx, CHALLENGE_PROPERTY_OFFSET, &NoArrayTypes)
+                    .ok()
+                    .and_then(|w| {
+                        entry_str(&w.entries, "CategoryName")
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    })
+                    .unwrap_or(fallback_name);
+                if !cat_name.is_empty() {
+                    categories.insert(idx, cat_name);
+                }
+            }
+            ChallengeExportKind::Definition => {
+                challenge_indices.push(idx);
+            }
+            ChallengeExportKind::Other => {}
         }
     }
 
-    // 2. Walk every `ChallengeDefinition` export.
+    // 2. Walk only the indexed `ChallengeDefinition` exports.
     let mut cond_cache: BTreeMap<i32, Option<u32>> = BTreeMap::new();
-    let mut out = Vec::new();
-    for raw_idx in 1..=pkg.exports.len() {
-        let idx = raw_idx as i32;
-        if export_class_name(pkg, idx) != Some("ChallengeDefinition") {
-            continue;
-        }
+    let mut out = Vec::with_capacity(challenge_indices.len());
+    for idx in challenge_indices {
         let object_path = pkg.path_of(idx)?;
         let Ok(walked) =
             props::read_tagged(pkg, idx, CHALLENGE_PROPERTY_OFFSET, &ChallengeArrayTyper)
@@ -392,15 +556,9 @@ pub fn extract_challenges_from_package(
     }
 
     out.sort_by(|a, b| {
-        a.category
-            .to_ascii_lowercase()
-            .cmp(&b.category.to_ascii_lowercase())
-            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
-            .then_with(|| {
-                a.object_path
-                    .to_ascii_lowercase()
-                    .cmp(&b.object_path.to_ascii_lowercase())
-            })
+        cmp_ascii_ci(&a.category, &b.category)
+            .then_with(|| cmp_ascii_ci(&a.name, &b.name))
+            .then_with(|| cmp_ascii_ci(&a.object_path, &b.object_path))
             .then_with(|| a.category.cmp(&b.category))
             .then_with(|| a.name.cmp(&b.name))
             .then_with(|| a.object_path.cmp(&b.object_path))
@@ -411,12 +569,26 @@ pub fn extract_challenges_from_package(
 /// Extracts all named `WillowGame.ChallengeDefinition` entries from `Startup.upk` inside the
 /// player's installed `CookedPCConsole` directory (`cooked`, resolved case-insensitively via
 /// `ow_core::install`).
+///
+/// Results are cached in a bounded thread-safe process-wide table keyed by normalized `Startup.upk`
+/// path, byte length, `mtime`, and (for files `<= 256 KiB`) an FNV-1a 64-bit content fingerprint.
+/// Errors are never cached.
 pub fn extract_challenges_from_cooked(
     cooked: &Path,
 ) -> Result<Vec<ExtractedChallengeDef>, ChallengeExtractError> {
     let startup_path = install::resolve_or_join(cooked, "Startup.upk")?;
+    let cache_key = fingerprint_file(&startup_path);
+    if let Some(ref key) = cache_key
+        && let Some(cached) = cache_get_challenges(key)
+    {
+        return Ok((*cached).clone());
+    }
     let startup = Package::load(&startup_path)?;
-    extract_challenges_from_package(&startup)
+    let extracted = extract_challenges_from_package(&startup)?;
+    if let Some(key) = cache_key {
+        cache_insert_challenges(key, Arc::new(extracted.clone()));
+    }
+    Ok(extracted)
 }
 
 // ------------------------------------------------------------------------------------------------ Tests
@@ -638,6 +810,193 @@ mod tests {
                     reward_points: 5,
                 },
             ]
+        );
+    }
+
+    fn global_cache_test_guard() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    struct ScratchDir(PathBuf);
+
+    impl ScratchDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let n = COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "ow_challenges_cache_{label}_{}_{n}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn build_synthetic_startup_challenge_bytes(
+        challenge_name: &str,
+        category_name: &str,
+        goal_value: i32,
+        reward_points: i32,
+    ) -> Vec<u8> {
+        use ow_package::testkit::{Export, PackageBuilder};
+
+        let mut b = PackageBuilder::new_empty();
+        let pkg_core = b.add_import("Core", "Package", 0, "Core");
+        let cls_pkg = b.add_import("Core", "Class", pkg_core, "Package");
+        let pkg_game = b.add_import("Core", "Package", 0, "SyntheticGame");
+        let cls_cat = b.add_import("Core", "Class", pkg_game, "ChallengeCategoryDefinition");
+        let cls_def = b.add_import("Core", "Class", pkg_game, "ChallengeDefinition");
+
+        let grp_root = b.add_export(cls_pkg, "SynthGroup", Vec::new());
+        let cat_payload = synthetic_net_index_payload(
+            &[b.str_tag("CategoryName", category_name)],
+            &mut b,
+        );
+        let cat_export = b.add_export_with(Export {
+            outer: grp_root,
+            ..Export::new(cls_cat, "Cat_Cache", cat_payload)
+        });
+
+        let ch_payload = synthetic_net_index_payload(
+            &[
+                b.str_tag("ChallengeName", challenge_name),
+                b.str_tag("Description", "Synthetic cache drill."),
+                b.object_tag("ChallengeCategoryDef", cat_export),
+                b.int_tag("GoalValue", goal_value),
+                b.int_tag("RewardPoints", reward_points),
+            ],
+            &mut b,
+        );
+        let _ch = b.add_export_with(Export {
+            outer: grp_root,
+            ..Export::new(cls_def, "Ch_Cache", ch_payload)
+        });
+        b.build()
+    }
+
+    #[test]
+    fn synthetic_challenges_cache_hit_identity_and_same_size_rewrite_invalidation() {
+        let _guard = global_cache_test_guard();
+        clear_challenges_cache();
+
+        let dir = ScratchDir::new("hit_inval");
+        std::fs::create_dir_all(dir.0.join("sub")).expect("create sub dir");
+        let startup_path = dir.0.join("Startup.upk");
+        let unnormalized_cooked = dir.0.join("sub").join("..");
+
+        let bytes_v1 = build_synthetic_startup_challenge_bytes("Alpha Drill", "Cat Alpha", 10, 5);
+        let bytes_v2 = build_synthetic_startup_challenge_bytes("Omega Drill", "Cat Omega", 20, 9);
+        assert_eq!(
+            bytes_v1.len(),
+            bytes_v2.len(),
+            "synthetic rewrite fixture must have identical byte size"
+        );
+        std::fs::write(&startup_path, &bytes_v1).expect("write v1 Startup.upk");
+
+        let first = extract_challenges_from_cooked(&dir.0).expect("first extract");
+        assert_eq!(CHALLENGES_CACHE_HITS.load(AtomicOrdering::Relaxed), 0);
+        assert_eq!(
+            challenges_cache().read().unwrap_or_else(|e| e.into_inner()).len(),
+            1
+        );
+
+        // Repeat call through an unnormalized path must hit the cache and return bit-identical output.
+        let second = extract_challenges_from_cooked(&unnormalized_cooked).expect("second extract");
+        assert_eq!(first, second);
+        assert_eq!(CHALLENGES_CACHE_HITS.load(AtomicOrdering::Relaxed), 1);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].name, "Alpha Drill");
+        assert_eq!(first[0].category, "Cat Alpha");
+        assert_eq!(first[0].levels[0].goal_value, 10);
+        assert_eq!(first[0].levels[0].reward_points, 5);
+
+        // Same-size in-place rewrite must invalidate immediately via the FNV-1a small-file fingerprint.
+        std::fs::write(&startup_path, &bytes_v2).expect("rewrite v2 Startup.upk");
+        let third = extract_challenges_from_cooked(&dir.0).expect("third extract after rewrite");
+        assert_eq!(CHALLENGES_CACHE_HITS.load(AtomicOrdering::Relaxed), 1);
+        assert_eq!(third.len(), 1);
+        assert_eq!(third[0].name, "Omega Drill");
+        assert_eq!(third[0].category, "Cat Omega");
+        assert_eq!(third[0].levels[0].goal_value, 20);
+        assert_eq!(third[0].levels[0].reward_points, 9);
+
+        // Clearing the cache removes all entries without altering future results.
+        clear_challenges_cache();
+        assert_eq!(
+            challenges_cache().read().unwrap_or_else(|e| e.into_inner()).len(),
+            0
+        );
+        let fourth = extract_challenges_from_cooked(&dir.0).expect("fourth extract after clear");
+        assert_eq!(third, fourth);
+        assert_eq!(CHALLENGES_CACHE_HITS.load(AtomicOrdering::Relaxed), 0);
+    }
+
+    #[test]
+    fn synthetic_challenges_cache_preserves_strict_errors_on_missing_and_corrupt_packages() {
+        let _guard = global_cache_test_guard();
+        clear_challenges_cache();
+
+        let dir = ScratchDir::new("errors");
+        let startup_path = dir.0.join("Startup.upk");
+
+        // 1. Missing Startup.upk must return PackageError::Open and never populate the cache.
+        let missing_err = extract_challenges_from_cooked(&dir.0)
+            .expect_err("missing Startup.upk must fail");
+        assert_eq!(missing_err, ChallengeExtractError::Package(PackageError::Open));
+        assert_eq!(
+            challenges_cache().read().unwrap_or_else(|e| e.into_inner()).len(),
+            0
+        );
+
+        // 2. Populate cache with a valid synthetic Startup.upk.
+        let valid_bytes = build_synthetic_startup_challenge_bytes("Valid Drill", "Cat Valid", 5, 2);
+        std::fs::write(&startup_path, &valid_bytes).expect("write valid Startup.upk");
+        let ok = extract_challenges_from_cooked(&dir.0).expect("valid Startup.upk must succeed");
+        assert_eq!(ok.len(), 1);
+        assert_eq!(ok[0].name, "Valid Drill");
+
+        // 3. Overwriting with same-size corrupt bytes must fail strictly (never serve stale cache
+        //    and never cache errors).
+        let corrupt_same_size = vec![0xDEu8; valid_bytes.len()];
+        std::fs::write(&startup_path, &corrupt_same_size).expect("write corrupt Startup.upk");
+        let corrupt_err = extract_challenges_from_cooked(&dir.0)
+            .expect_err("corrupt Startup.upk must fail");
+        assert!(
+            matches!(corrupt_err, ChallengeExtractError::Package(_)),
+            "expected Package error on corrupt bytes, got {corrupt_err:?}"
+        );
+        let corrupt_err_repeat = extract_challenges_from_cooked(&dir.0)
+            .expect_err("corrupt Startup.upk must keep failing on repeat calls");
+        assert_eq!(corrupt_err, corrupt_err_repeat);
+
+        // 4. Cyclic outer chain on a ChallengeDefinition export must fail strictly with OuterChain.
+        let mut b = ow_package::testkit::PackageBuilder::new_empty();
+        let pkg_game = b.add_import("Core", "Package", 0, "SyntheticGame");
+        let cls_def = b.add_import("Core", "Class", pkg_game, "ChallengeDefinition");
+        let cyclic_payload = synthetic_net_index_payload(
+            &[b.str_tag("ChallengeName", "Cyclic Challenge")],
+            &mut b,
+        );
+        let _cyclic = b.add_export_with(ow_package::testkit::Export {
+            outer: 1, // self-cycle on export #1
+            ..ow_package::testkit::Export::new(cls_def, "Ch_Cyclic", cyclic_payload)
+        });
+        std::fs::write(&startup_path, b.build()).expect("write cyclic Startup.upk");
+        let cyclic_err = extract_challenges_from_cooked(&dir.0)
+            .expect_err("cyclic outer chain must fail strictly");
+        assert_eq!(
+            cyclic_err,
+            ChallengeExtractError::Package(PackageError::OuterChain)
         );
     }
 

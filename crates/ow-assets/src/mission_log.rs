@@ -18,7 +18,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::{Arc, OnceLock, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use ow_core::install::{self, PathCaseError};
 use ow_core::num::pow_f64;
@@ -39,9 +42,31 @@ use crate::swf_movie::{SwfMovieError, decode_int_text};
 /// Standard UE3 property stream byte offset for ordinary definition exports.
 pub const MISSION_LOG_PROPERTY_OFFSET: usize = 4;
 
+/// Maximum file byte length hashed with FNV-1a 64-bit inside cache keys so synthetic same-size
+/// in-place rewrites within one filesystem `mtime` tick never collide (`UNVERIFIED` host cache
+/// tuning constant).
+const SMALL_FILE_FINGERPRINT_LIMIT: u64 = 256 * 1024;
+
+/// Maximum number of extracted [`MissionLogBundle`] entries retained in the process-wide bounded
+/// cache (`UNVERIFIED` host cache capacity constant).
+const MISSION_LOG_BUNDLE_CACHE_MAX_ENTRIES: usize = 16;
+
+/// Maximum number of extracted [`ExtractedMissionDef`] lookup results retained in the process-wide
+/// bounded cache (`UNVERIFIED` host cache capacity constant).
+const MISSION_DEF_CACHE_MAX_ENTRIES: usize = 64;
+
+/// Maximum number of parsed `.int` localization directories retained in the process-wide bounded
+/// cache (`UNVERIFIED` host cache capacity constant).
+const MISSION_INT_TABLE_CACHE_MAX_ENTRIES: usize = 16;
+
+/// Maximum number of per-package `ConstantAttributeValueResolver*` outer indices retained in the
+/// process-wide bounded cache (`UNVERIFIED` host cache capacity constant).
+const MISSION_OUTER_INDEX_CACHE_MAX_ENTRIES: usize = 16;
+
 const STATUS_DEF_PATH: &str = "UI_StatusMenu.StatusMenu_Definition";
 const LIST_CONFIG_PATH: &str = "UI_StatusMenu.GFxTextList_Missions";
 const GLOBALS_PATH: &str = "GD_Globals.General.Globals";
+const CDO_SUPPORT_PACKAGES: [&str; 3] = ["Core.upk", "Engine.upk", "GFxUI.upk"];
 
 // ------------------------------------------------------------------------------------------------ Errors
 
@@ -509,8 +534,17 @@ fn load_startup_objects(
 ) -> Result<BTreeMap<String, PlainStruct>, MissionLogError> {
     let targets = [STATUS_DEF_PATH, LIST_CONFIG_PATH, GLOBALS_PATH];
     let mut export_indices: BTreeMap<&str, i32> = BTreeMap::new();
-    for raw_idx in 1..=startup.exports.len() {
-        let idx = raw_idx as i32;
+    for (raw_zero, obj) in startup.exports.iter().enumerate() {
+        if !obj.name.is_empty()
+            && !matches!(
+                obj.name.as_str(),
+                "StatusMenu_Definition" | "GFxTextList_Missions" | "Globals"
+            )
+            && !obj.name.contains('.')
+        {
+            continue;
+        }
+        let idx = (raw_zero + 1) as i32;
         let path = startup.path_of(idx)?;
         for target in targets {
             if path == target {
@@ -653,6 +687,452 @@ fn decode_difficulty(props: Option<&PlainStruct>) -> MissionDifficultyThresholds
     diff
 }
 
+// ------------------------------------------------------------------------------------------------ Bounded thread-safe caches
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct FileFingerprint {
+    path: PathBuf,
+    file_len: u64,
+    modified_nanos: i128,
+    content_hash: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct DirIntFingerprint {
+    dir: PathBuf,
+    files: Vec<FileFingerprint>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct MissionLogBundleCacheKey {
+    cooked_dir: PathBuf,
+    startup: FileFingerprint,
+    willow_game: Option<FileFingerprint>,
+    support_pkgs: Vec<Option<FileFingerprint>>,
+    int_dir: Option<DirIntFingerprint>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct MissionDefCacheKey {
+    cooked_dir: PathBuf,
+    mission_path: String,
+    candidates: Vec<FileFingerprint>,
+}
+
+struct CachedIntTable {
+    last_used: AtomicU64,
+    table: Arc<MissionIntTable>,
+}
+
+struct CachedMissionLogBundle {
+    last_used: AtomicU64,
+    bundle: Arc<MissionLogBundle>,
+}
+
+struct CachedMissionDef {
+    last_used: AtomicU64,
+    int_dir: Option<DirIntFingerprint>,
+    def: Option<Arc<ExtractedMissionDef>>,
+}
+
+struct CachedOuterIndex {
+    last_used: AtomicU64,
+    const_resolvers_by_outer: Arc<BTreeMap<i32, Vec<i32>>>,
+}
+
+static MISSION_INT_TABLE_CACHE: OnceLock<RwLock<BTreeMap<DirIntFingerprint, CachedIntTable>>> =
+    OnceLock::new();
+static MISSION_LOG_BUNDLE_CACHE: OnceLock<
+    RwLock<BTreeMap<MissionLogBundleCacheKey, CachedMissionLogBundle>>,
+> = OnceLock::new();
+static MISSION_DEF_CACHE: OnceLock<RwLock<BTreeMap<MissionDefCacheKey, CachedMissionDef>>> =
+    OnceLock::new();
+static MISSION_OUTER_INDEX_CACHE: OnceLock<RwLock<BTreeMap<FileFingerprint, CachedOuterIndex>>> =
+    OnceLock::new();
+static MISSION_CACHE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(test)]
+static MISSION_BUNDLE_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+static MISSION_DEF_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+static MISSION_INT_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+
+fn int_table_cache() -> &'static RwLock<BTreeMap<DirIntFingerprint, CachedIntTable>> {
+    MISSION_INT_TABLE_CACHE.get_or_init(|| RwLock::new(BTreeMap::new()))
+}
+
+fn bundle_cache() -> &'static RwLock<BTreeMap<MissionLogBundleCacheKey, CachedMissionLogBundle>> {
+    MISSION_LOG_BUNDLE_CACHE.get_or_init(|| RwLock::new(BTreeMap::new()))
+}
+
+fn mission_def_cache() -> &'static RwLock<BTreeMap<MissionDefCacheKey, CachedMissionDef>> {
+    MISSION_DEF_CACHE.get_or_init(|| RwLock::new(BTreeMap::new()))
+}
+
+fn outer_index_cache() -> &'static RwLock<BTreeMap<FileFingerprint, CachedOuterIndex>> {
+    MISSION_OUTER_INDEX_CACHE.get_or_init(|| RwLock::new(BTreeMap::new()))
+}
+
+fn next_cache_seq() -> u64 {
+    MISSION_CACHE_SEQ.fetch_add(1, AtomicOrdering::Relaxed)
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3_u64);
+    }
+    hash
+}
+
+fn system_time_to_nanos(time: SystemTime) -> i128 {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(dur) => i128::try_from(dur.as_nanos()).unwrap_or(i128::MAX),
+        Err(err) => {
+            let neg = i128::try_from(err.duration().as_nanos()).unwrap_or(i128::MAX);
+            -neg
+        }
+    }
+}
+
+fn normalize_cache_path(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn fingerprint_file(path: &Path) -> Option<FileFingerprint> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let file_len = meta.len();
+    let modified = meta.modified().ok()?;
+    let content_hash = if file_len <= SMALL_FILE_FINGERPRINT_LIMIT {
+        let raw = std::fs::read(path).ok()?;
+        if raw.len() as u64 != file_len {
+            return None;
+        }
+        fnv1a_64(&raw)
+    } else {
+        0
+    };
+    Some(FileFingerprint {
+        path: normalize_cache_path(path),
+        file_len,
+        modified_nanos: system_time_to_nanos(modified),
+        content_hash,
+    })
+}
+
+fn collect_sorted_int_files(dir: &Path) -> Result<Vec<PathBuf>, MissionLogError> {
+    let dir_entries = std::fs::read_dir(dir).map_err(|e| MissionLogError::Io {
+        path: dir.display().to_string(),
+        message: e.to_string(),
+    })?;
+    let mut files = Vec::new();
+    for entry in dir_entries {
+        let entry = entry.map_err(|e| MissionLogError::Io {
+            path: dir.display().to_string(),
+            message: e.to_string(),
+        })?;
+        let path = entry.path();
+        if path.is_file()
+            && path
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("int"))
+        {
+            files.push(path);
+        }
+    }
+    // Apply base files first, `Patched*` overrides second (matching `skill_tree.rs` & `swf_movie.rs`).
+    files.sort_by(|a, b| {
+        let an = a
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let bn = b
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let ap = an.starts_with("patched");
+        let bp = bn.starts_with("patched");
+        ap.cmp(&bp).then_with(|| an.cmp(&bn))
+    });
+    Ok(files)
+}
+
+fn fingerprint_sorted_int_files(dir: &Path, files: &[PathBuf]) -> Option<DirIntFingerprint> {
+    let mut fps = Vec::with_capacity(files.len());
+    for path in files {
+        fps.push(fingerprint_file(path)?);
+    }
+    Some(DirIntFingerprint {
+        dir: normalize_cache_path(dir),
+        files: fps,
+    })
+}
+
+fn try_fingerprint_int_dir(dir: &Path) -> Option<DirIntFingerprint> {
+    let files = collect_sorted_int_files(dir).ok()?;
+    fingerprint_sorted_int_files(dir, &files)
+}
+
+fn try_fingerprint_auto_int_dir(
+    cooked: &Path,
+    loc_dir: Option<&Path>,
+) -> Option<Option<DirIntFingerprint>> {
+    match loc_dir {
+        Some(dir) => try_fingerprint_int_dir(dir).map(Some),
+        None => {
+            let Some(parent) = cooked.parent() else {
+                return Some(None);
+            };
+            let resolved = install::resolve(parent, "Localization/INT").ok()?;
+            if let Some(auto_int) = resolved
+                && auto_int.is_dir()
+            {
+                try_fingerprint_int_dir(&auto_int).map(Some)
+            } else {
+                Some(None)
+            }
+        }
+    }
+}
+
+fn build_const_resolvers_by_outer(pkg: &Package) -> BTreeMap<i32, Vec<i32>> {
+    let mut map: BTreeMap<i32, Vec<i32>> = BTreeMap::new();
+    for (raw_zero, obj) in pkg.exports.iter().enumerate() {
+        if obj.outer > 0 && obj.name.starts_with("ConstantAttributeValueResolver") {
+            map.entry(obj.outer)
+                .or_default()
+                .push((raw_zero + 1) as i32);
+        }
+    }
+    map
+}
+
+fn cached_const_resolvers_by_outer(
+    pkg: &Package,
+    fp: Option<&FileFingerprint>,
+) -> Arc<BTreeMap<i32, Vec<i32>>> {
+    if let Some(key) = fp {
+        let hit = {
+            let guard = outer_index_cache()
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.get(key).map(|entry| {
+                entry
+                    .last_used
+                    .store(next_cache_seq(), AtomicOrdering::Relaxed);
+                Arc::clone(&entry.const_resolvers_by_outer)
+            })
+        };
+        if let Some(found) = hit {
+            return found;
+        }
+    }
+    let built = Arc::new(build_const_resolvers_by_outer(pkg));
+    if let Some(key) = fp {
+        let mut guard = outer_index_cache()
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        while guard.len() >= MISSION_OUTER_INDEX_CACHE_MAX_ENTRIES && !guard.contains_key(key) {
+            let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used.load(AtomicOrdering::Relaxed))
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            guard.remove(&oldest_key);
+        }
+        guard.insert(
+            key.clone(),
+            CachedOuterIndex {
+                last_used: AtomicU64::new(next_cache_seq()),
+                const_resolvers_by_outer: Arc::clone(&built),
+            },
+        );
+    }
+    built
+}
+
+fn load_cached_int_table(dir: &Path) -> Result<Arc<MissionIntTable>, MissionLogError> {
+    let files = collect_sorted_int_files(dir)?;
+    let fp = fingerprint_sorted_int_files(dir, &files);
+    if let Some(ref key) = fp {
+        let hit = {
+            let guard = int_table_cache()
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.get(key).map(|entry| {
+                entry
+                    .last_used
+                    .store(next_cache_seq(), AtomicOrdering::Relaxed);
+                #[cfg(test)]
+                MISSION_INT_CACHE_HITS.fetch_add(1, AtomicOrdering::Relaxed);
+                Arc::clone(&entry.table)
+            })
+        };
+        if let Some(table) = hit {
+            return Ok(table);
+        }
+    }
+    let table = Arc::new(MissionIntTable::load_from_sorted_files(&files)?);
+    if let Some(key) = fp {
+        let mut guard = int_table_cache()
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        while guard.len() >= MISSION_INT_TABLE_CACHE_MAX_ENTRIES && !guard.contains_key(&key) {
+            let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used.load(AtomicOrdering::Relaxed))
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            guard.remove(&oldest_key);
+        }
+        guard.insert(
+            key,
+            CachedIntTable {
+                last_used: AtomicU64::new(next_cache_seq()),
+                table: Arc::clone(&table),
+            },
+        );
+    }
+    Ok(table)
+}
+
+fn cache_get_mission_log_bundle(key: &MissionLogBundleCacheKey) -> Option<Arc<MissionLogBundle>> {
+    let guard = bundle_cache()
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    let entry = guard.get(key)?;
+    entry
+        .last_used
+        .store(next_cache_seq(), AtomicOrdering::Relaxed);
+    #[cfg(test)]
+    MISSION_BUNDLE_CACHE_HITS.fetch_add(1, AtomicOrdering::Relaxed);
+    Some(Arc::clone(&entry.bundle))
+}
+
+fn cache_insert_mission_log_bundle(
+    key: MissionLogBundleCacheKey,
+    bundle: Arc<MissionLogBundle>,
+) {
+    let mut guard = bundle_cache()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    while guard.len() >= MISSION_LOG_BUNDLE_CACHE_MAX_ENTRIES && !guard.contains_key(&key) {
+        let Some(oldest_key) = guard
+            .iter()
+            .min_by_key(|(_, entry)| entry.last_used.load(AtomicOrdering::Relaxed))
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        guard.remove(&oldest_key);
+    }
+    guard.insert(
+        key,
+        CachedMissionLogBundle {
+            last_used: AtomicU64::new(next_cache_seq()),
+            bundle,
+        },
+    );
+}
+
+fn cache_get_mission_def(
+    cooked: &Path,
+    key: &MissionDefCacheKey,
+) -> Option<Option<ExtractedMissionDef>> {
+    let candidate = {
+        let guard = mission_def_cache()
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(key)
+            .map(|entry| (entry.int_dir.clone(), entry.def.as_ref().map(Arc::clone)))
+    };
+    let (expected_int_dir, def_opt) = candidate?;
+    if def_opt.is_some() {
+        let current_int_dir = try_fingerprint_auto_int_dir(cooked, None)?;
+        if current_int_dir != expected_int_dir {
+            return None;
+        }
+    }
+    {
+        let guard = mission_def_cache()
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get(key) {
+            entry
+                .last_used
+                .store(next_cache_seq(), AtomicOrdering::Relaxed);
+        }
+    }
+    #[cfg(test)]
+    MISSION_DEF_CACHE_HITS.fetch_add(1, AtomicOrdering::Relaxed);
+    Some(def_opt.map(|arc| (*arc).clone()))
+}
+
+fn cache_insert_mission_def(
+    key: MissionDefCacheKey,
+    int_dir: Option<DirIntFingerprint>,
+    def: Option<Arc<ExtractedMissionDef>>,
+) {
+    let mut guard = mission_def_cache()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    while guard.len() >= MISSION_DEF_CACHE_MAX_ENTRIES && !guard.contains_key(&key) {
+        let Some(oldest_key) = guard
+            .iter()
+            .min_by_key(|(_, entry)| entry.last_used.load(AtomicOrdering::Relaxed))
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        guard.remove(&oldest_key);
+    }
+    guard.insert(
+        key,
+        CachedMissionDef {
+            last_used: AtomicU64::new(next_cache_seq()),
+            int_dir,
+            def,
+        },
+    );
+}
+
+/// Clears all process-wide bounded caches used by [`extract_mission_log_bundle`] and
+/// [`extract_mission_definition`] (bundle cache, mission definition cache, `.int` localization
+/// table cache, and per-package outer resolver index cache).
+pub fn clear_mission_log_cache() {
+    if let Some(lock) = MISSION_LOG_BUNDLE_CACHE.get() {
+        lock.write().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+    if let Some(lock) = MISSION_DEF_CACHE.get() {
+        lock.write().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+    if let Some(lock) = MISSION_INT_TABLE_CACHE.get() {
+        lock.write().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+    if let Some(lock) = MISSION_OUTER_INDEX_CACHE.get() {
+        lock.write().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+    #[cfg(test)]
+    {
+        MISSION_BUNDLE_CACHE_HITS.store(0, AtomicOrdering::Relaxed);
+        MISSION_DEF_CACHE_HITS.store(0, AtomicOrdering::Relaxed);
+        MISSION_INT_CACHE_HITS.store(0, AtomicOrdering::Relaxed);
+    }
+}
+
 // ------------------------------------------------------------------------------------------------ Localization & PC key aliases
 
 /// Parsed `.int` localization table keyed by lowercase `(file_stem, section, key)`.
@@ -662,47 +1142,10 @@ pub(crate) struct MissionIntTable {
 }
 
 impl MissionIntTable {
-    fn load_dir(dir: &Path) -> Result<Self, MissionLogError> {
-        let dir_entries = std::fs::read_dir(dir).map_err(|e| MissionLogError::Io {
-            path: dir.display().to_string(),
-            message: e.to_string(),
-        })?;
-        let mut files = Vec::new();
-        for entry in dir_entries {
-            let entry = entry.map_err(|e| MissionLogError::Io {
-                path: dir.display().to_string(),
-                message: e.to_string(),
-            })?;
-            let path = entry.path();
-            if path.is_file()
-                && path
-                    .extension()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("int"))
-            {
-                files.push(path);
-            }
-        }
-        // Apply base files first, `Patched*` overrides second (matching `skill_tree.rs` & `swf_movie.rs`).
-        files.sort_by(|a, b| {
-            let an = a
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let bn = b
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let ap = an.starts_with("patched");
-            let bp = bn.starts_with("patched");
-            ap.cmp(&bp).then_with(|| an.cmp(&bn))
-        });
-
+    fn load_from_sorted_files(files: &[PathBuf]) -> Result<Self, MissionLogError> {
         let mut table = Self::default();
         for path in files {
-            let raw = std::fs::read(&path).map_err(|e| MissionLogError::Io {
+            let raw = std::fs::read(path).map_err(|e| MissionLogError::Io {
                 path: path.display().to_string(),
                 message: e.to_string(),
             })?;
@@ -1103,8 +1546,15 @@ fn extract_markup_from_willow_game(cooked: &Path) -> MissionLogMarkup {
         return markup;
     };
 
-    for raw_idx in 1..=pkg.exports.len() {
-        let idx = raw_idx as i32;
+    for (raw_zero, obj) in pkg.exports.iter().enumerate() {
+        if !obj.name.is_empty()
+            && obj.name != "GetMissionDescriptionForUI"
+            && obj.name != "extSetupMissionLogScreen"
+            && !obj.name.contains('.')
+        {
+            continue;
+        }
+        let idx = (raw_zero + 1) as i32;
         let Ok(path) = pkg.path_of(idx) else {
             continue;
         };
@@ -1149,20 +1599,50 @@ fn export_payload_slice(pkg: &Package, idx: i32) -> Option<&[u8]> {
 fn load_auto_int_table(
     cooked: &Path,
     loc_dir: Option<&Path>,
-) -> Result<MissionIntTable, MissionLogError> {
+) -> Result<Arc<MissionIntTable>, MissionLogError> {
     match loc_dir {
-        Some(dir) => MissionIntTable::load_dir(dir),
+        Some(dir) => load_cached_int_table(dir),
         None => {
             if let Some(parent) = cooked.parent()
                 && let Some(auto_int) = install::resolve(parent, "Localization/INT")?
                 && auto_int.is_dir()
             {
-                MissionIntTable::load_dir(&auto_int)
+                load_cached_int_table(&auto_int)
             } else {
-                Ok(MissionIntTable::default())
+                Ok(Arc::new(MissionIntTable::default()))
             }
         }
     }
+}
+
+fn build_mission_log_bundle_cache_key(
+    cooked: &Path,
+    startup_path: &Path,
+    loc_dir: Option<&Path>,
+) -> Option<MissionLogBundleCacheKey> {
+    let startup = fingerprint_file(startup_path)?;
+    let int_dir = try_fingerprint_auto_int_dir(cooked, loc_dir)?;
+    let willow_game = match install::resolve(cooked, "WillowGame.upk") {
+        Ok(Some(path)) if path.is_file() => Some(fingerprint_file(&path)?),
+        Ok(_) => None,
+        Err(_) => None,
+    };
+    let mut support_pkgs = Vec::with_capacity(CDO_SUPPORT_PACKAGES.len());
+    for name in CDO_SUPPORT_PACKAGES {
+        let fp = match install::resolve(cooked, name) {
+            Ok(Some(path)) if path.is_file() => Some(fingerprint_file(&path)?),
+            Ok(_) => None,
+            Err(_) => None,
+        };
+        support_pkgs.push(fp);
+    }
+    Some(MissionLogBundleCacheKey {
+        cooked_dir: normalize_cache_path(cooked),
+        startup,
+        willow_game,
+        support_pkgs,
+        int_dir,
+    })
 }
 
 /// Extracts a complete [`MissionLogBundle`] from `Startup.upk` (and optional `WillowGame.upk` +
@@ -1170,11 +1650,22 @@ fn load_auto_int_table(
 ///
 /// If `loc_dir` is `None`, resolves `<install>/WillowGame/Localization/INT` relative to `cooked`
 /// when present, and falls back to clean `UNVERIFIED` own-words defaults for any absent key.
+///
+/// Results are cached in a bounded thread-safe process-wide table keyed by normalized paths, byte
+/// lengths, `mtime`s, and (for files `<= 256 KiB`) FNV-1a 64-bit content fingerprints. Errors are
+/// never cached.
 pub fn extract_mission_log_bundle(
     cooked: &Path,
     loc_dir: Option<&Path>,
 ) -> Result<MissionLogBundle, MissionLogError> {
     let startup_path = install::resolve_or_join(cooked, "Startup.upk")?;
+    let cache_key = build_mission_log_bundle_cache_key(cooked, &startup_path, loc_dir);
+    if let Some(ref key) = cache_key
+        && let Some(cached) = cache_get_mission_log_bundle(key)
+    {
+        return Ok((*cached).clone());
+    }
+
     let startup = Package::load(&startup_path)?;
     let objects = load_startup_objects(cooked, &startup)?;
 
@@ -1186,13 +1677,18 @@ pub fn extract_mission_log_bundle(
     let strings = build_mission_strings(&ints);
     let markup = extract_markup_from_willow_game(cooked);
 
-    Ok(MissionLogBundle {
+    let bundle = MissionLogBundle {
         presentation,
         list,
         difficulty,
         strings,
         markup,
-    })
+    };
+    if let Some(key) = cache_key {
+        cache_insert_mission_log_bundle(key, Arc::new(bundle.clone()));
+    }
+
+    Ok(bundle)
 }
 
 // ------------------------------------------------------------------------------------------------ MissionDefinition extraction
@@ -1292,7 +1788,11 @@ fn non_empty_opt(s: Option<&str>) -> Option<String> {
 /// Reads a constant attribute value from an `AttributeDefinition` / `DesignerAttributeDefinition`
 /// export inside `pkg` (`ConstantValue`, `BaseValue`, `ValueResolver`, `ValueResolverChain`, or a
 /// child `ConstantAttributeValueResolver_*` export; `UNVERIFIED` standalone helper).
-fn resolve_pkg_attribute_constant(pkg: &Package, attr_ref: i32) -> Option<f64> {
+fn resolve_pkg_attribute_constant(
+    pkg: &Package,
+    attr_ref: i32,
+    const_resolvers_by_outer: Option<&BTreeMap<i32, Vec<i32>>>,
+) -> Option<f64> {
     if attr_ref <= 0 {
         return None;
     }
@@ -1339,13 +1839,28 @@ fn resolve_pkg_attribute_constant(pkg: &Package, attr_ref: i32) -> Option<f64> {
             return Some(c);
         }
     }
-    for raw_idx in 1..=pkg.exports.len() {
-        let idx = raw_idx as i32;
-        if let Ok(obj) = pkg.object(idx)
-            && obj.outer == attr_ref
+    if let Some(outer_index) = const_resolvers_by_outer {
+        if let Some(children) = outer_index.get(&attr_ref) {
+            for &idx in children {
+                if let Ok(res_props) =
+                    props::read_tagged(pkg, idx, MISSION_LOG_PROPERTY_OFFSET, &NoArrayTypes)
+                    && let Some(c) = entry_f64(&res_props.entries, "ConstantValue")
+                {
+                    return Some(c);
+                }
+            }
+        }
+        return None;
+    }
+    for (raw_zero, obj) in pkg.exports.iter().enumerate() {
+        if obj.outer == attr_ref
             && obj.name.starts_with("ConstantAttributeValueResolver")
-            && let Ok(res_props) =
-                props::read_tagged(pkg, idx, MISSION_LOG_PROPERTY_OFFSET, &NoArrayTypes)
+            && let Ok(res_props) = props::read_tagged(
+                pkg,
+                (raw_zero + 1) as i32,
+                MISSION_LOG_PROPERTY_OFFSET,
+                &NoArrayTypes,
+            )
             && let Some(c) = entry_f64(&res_props.entries, "ConstantValue")
         {
             return Some(c);
@@ -1357,7 +1872,11 @@ fn resolve_pkg_attribute_constant(pkg: &Package, attr_ref: i32) -> Option<f64> {
 /// Evaluates an `ExperienceRewardPercentage` property (plain `Int`/`Float`, or UE3
 /// `AttributeInitializationData` struct with `BaseValueConstant`, `BaseValueAttribute`,
 /// `BaseValueScaleConstant`) inside `pkg`.
-fn resolve_reward_percentage(pkg: &Package, value: &PropValue) -> Option<f64> {
+fn resolve_reward_percentage(
+    pkg: &Package,
+    value: &PropValue,
+    const_resolvers_by_outer: Option<&BTreeMap<i32, Vec<i32>>>,
+) -> Option<f64> {
     match value {
         PropValue::Int(v) if *v > 0 => Some(f64::from(*v)),
         PropValue::Float(f) if f.is_finite() && *f > 0.0 => Some(f64::from(*f)),
@@ -1365,7 +1884,8 @@ fn resolve_reward_percentage(pkg: &Package, value: &PropValue) -> Option<f64> {
             let mut base = entry_f64(fields, "BaseValueConstant").unwrap_or(0.0);
             if base == 0.0
                 && let Some(attr_ref) = entry_obj(fields, "BaseValueAttribute")
-                && let Some(attr_val) = resolve_pkg_attribute_constant(pkg, attr_ref)
+                && let Some(attr_val) =
+                    resolve_pkg_attribute_constant(pkg, attr_ref, const_resolvers_by_outer)
             {
                 base = attr_val;
             }
@@ -1397,7 +1917,12 @@ fn exp_level_span_estimate(level: u32) -> f64 {
     }
 }
 
-fn decode_mission_xp(pkg: &Package, entries: &[PropEntry], level: u32) -> u32 {
+fn decode_mission_xp(
+    pkg: &Package,
+    entries: &[PropEntry],
+    level: u32,
+    const_resolvers_by_outer: Option<&BTreeMap<i32, Vec<i32>>>,
+) -> u32 {
     if let Some(xp) = entry_i32(entries, "RewardExperience")
         .and_then(|v| u32::try_from(v).ok())
         .filter(|&v| v > 0)
@@ -1415,7 +1940,9 @@ fn decode_mission_xp(pkg: &Package, entries: &[PropEntry], level: u32) -> u32 {
 
     let pct_entry = find_prop_entry(entries, "ExperienceRewardPercentage")
         .or_else(|| reward_fields.and_then(|r| find_prop_entry(r, "ExperienceRewardPercentage")));
-    let Some(pct) = pct_entry.and_then(|e| resolve_reward_percentage(pkg, &e.value)) else {
+    let Some(pct) =
+        pct_entry.and_then(|e| resolve_reward_percentage(pkg, &e.value, const_resolvers_by_outer))
+    else {
         return 0;
     };
 
@@ -1528,10 +2055,17 @@ fn find_mission_export_index(pkg: &Package, mission_path: &str) -> Result<Option
     } else {
         trimmed
     };
+    let wanted_leaf = stripped.rsplit('.').next().unwrap_or(stripped);
 
     let mut ci_match = None;
-    for raw_idx in 1..=pkg.exports.len() {
-        let idx = raw_idx as i32;
+    for (raw_zero, obj) in pkg.exports.iter().enumerate() {
+        if !obj.name.is_empty()
+            && !obj.name.eq_ignore_ascii_case(wanted_leaf)
+            && !obj.name.contains('.')
+        {
+            continue;
+        }
+        let idx = (raw_zero + 1) as i32;
         let path = pkg.path_of(idx)?;
         if path == trimmed || path == stripped {
             return Ok(Some(idx));
@@ -1553,6 +2087,14 @@ fn find_mission_export_index(pkg: &Package, mission_path: &str) -> Result<Option
 pub fn extract_mission_definition_from_package(
     pkg: &Package,
     mission_path: &str,
+) -> Result<Option<ExtractedMissionDef>, MissionLogError> {
+    extract_mission_definition_from_package_with_index(pkg, mission_path, None)
+}
+
+fn extract_mission_definition_from_package_with_index(
+    pkg: &Package,
+    mission_path: &str,
+    const_resolvers_by_outer: Option<&BTreeMap<i32, Vec<i32>>>,
 ) -> Result<Option<ExtractedMissionDef>, MissionLogError> {
     let Some(export_idx) = find_mission_export_index(pkg, mission_path)? else {
         return Ok(None);
@@ -1587,7 +2129,7 @@ pub fn extract_mission_definition_from_package(
         .and_then(|v| u32::try_from(v).ok())
         .filter(|&v| v > 0)
         .unwrap_or(1);
-    let xp = decode_mission_xp(pkg, entries, level);
+    let xp = decode_mission_xp(pkg, entries, level, const_resolvers_by_outer);
     let credits = decode_mission_credits(entries);
 
     let mut visited_sets = BTreeSet::new();
@@ -1650,6 +2192,10 @@ fn expand_extracted_mission_strings(def: &mut ExtractedMissionDef, ints: &Missio
 ///
 /// Expands any `<StringAliasMap:...>` or `<Strings:...>` tokens when `Localization/INT` sits next
 /// to `cooked`. Returns `Ok(None)` if no searched package contains `mission_path`.
+///
+/// Results are cached in a bounded thread-safe process-wide table keyed by normalized paths,
+/// candidate package fingerprints, and auto-discovered `.int` localization fingerprints. Errors
+/// are never cached.
 pub fn extract_mission_definition(
     cooked: &Path,
     mission_path: &str,
@@ -1670,19 +2216,63 @@ pub fn extract_mission_definition(
         }
     }
 
-    for candidate in candidates {
-        let Some(pkg_path) = install::resolve(cooked, &candidate)? else {
+    let mut resolved_candidates: Vec<(PathBuf, Option<FileFingerprint>)> = Vec::new();
+    let mut all_candidate_fps_valid = true;
+    for candidate in &candidates {
+        let Some(pkg_path) = install::resolve(cooked, candidate)? else {
             continue;
         };
         if !pkg_path.is_file() {
             continue;
         }
-        let pkg = Package::load(&pkg_path)?;
-        if let Some(mut def) = extract_mission_definition_from_package(&pkg, trimmed)? {
+        let fp = fingerprint_file(&pkg_path);
+        if fp.is_none() {
+            all_candidate_fps_valid = false;
+        }
+        resolved_candidates.push((pkg_path, fp));
+    }
+
+    let cache_key = if all_candidate_fps_valid {
+        let fps: Vec<FileFingerprint> = resolved_candidates
+            .iter()
+            .filter_map(|(_, fp)| fp.clone())
+            .collect();
+        Some(MissionDefCacheKey {
+            cooked_dir: normalize_cache_path(cooked),
+            mission_path: trimmed.to_string(),
+            candidates: fps,
+        })
+    } else {
+        None
+    };
+
+    if let Some(ref key) = cache_key
+        && let Some(cached) = cache_get_mission_def(cooked, key)
+    {
+        return Ok(cached);
+    }
+
+    for (pkg_path, fp) in &resolved_candidates {
+        let pkg = Package::load(pkg_path)?;
+        let outer_index = cached_const_resolvers_by_outer(&pkg, fp.as_ref());
+        if let Some(mut def) = extract_mission_definition_from_package_with_index(
+            &pkg,
+            trimmed,
+            Some(outer_index.as_ref()),
+        )? {
             let ints = load_auto_int_table(cooked, None)?;
             expand_extracted_mission_strings(&mut def, &ints);
+            if let Some(key) = cache_key
+                && let Some(int_dir_fp) = try_fingerprint_auto_int_dir(cooked, None)
+            {
+                cache_insert_mission_def(key, int_dir_fp, Some(Arc::new(def.clone())));
+            }
             return Ok(Some(def));
         }
+    }
+
+    if let Some(key) = cache_key {
+        cache_insert_mission_def(key, None, None);
     }
 
     Ok(None)
@@ -2321,6 +2911,311 @@ mod tests {
         assert_eq!(extracted.objectives[0].name, "StepOne");
         assert_eq!(extracted.objectives[1].name, "StepTwo");
         assert_eq!(extracted.objectives[1].count, 2);
+    }
+
+    fn global_cache_test_guard() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    struct ScratchDir(PathBuf);
+
+    impl ScratchDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let n = COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "ow_mission_log_cache_{label}_{}_{n}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn build_synthetic_mission_startup_bytes(
+        impossible_diff: i32,
+        mission_name: &str,
+        attr_const_val: f32,
+    ) -> Vec<u8> {
+        use ow_package::testkit::{Export, PackageBuilder};
+
+        let mut b = PackageBuilder::new_empty();
+        let pkg_core = b.add_import("Core", "Package", 0, "Core");
+        let cls_pkg = b.add_import("Core", "Class", pkg_core, "Package");
+        let pkg_game = b.add_import("Core", "Package", 0, "SyntheticGame");
+        let cls_globals = b.add_import("Core", "Class", pkg_game, "GlobalsDefinition");
+        let cls_mission = b.add_import("Core", "Class", pkg_game, "MissionDefinition");
+        let cls_attr = b.add_import("Core", "Class", pkg_game, "AttributeDefinition");
+        let cls_const =
+            b.add_import("Core", "Class", pkg_game, "ConstantAttributeValueResolver");
+
+        // GD_Globals.General.Globals
+        let grp_globals = b.add_export(cls_pkg, "GD_Globals", Vec::new());
+        let grp_general = b.add_export_with(Export {
+            outer: grp_globals,
+            ..Export::new(cls_pkg, "General", Vec::new())
+        });
+        let globals_payload = synthetic_net_index_payload(
+            &[
+                b.int_tag("LevelDifference_Impossible", impossible_diff),
+                b.int_tag("LevelDifference_Hard", 3),
+                b.int_tag("LevelDifference_Tough", 1),
+                b.int_tag("LevelDifference_Normal", -2),
+            ],
+            &mut b,
+        );
+        let _globals = b.add_export_with(Export {
+            outer: grp_general,
+            ..Export::new(cls_globals, "Globals", globals_payload)
+        });
+
+        // MissionDefinition with child ConstantAttributeValueResolver_0 (exercises outer index!)
+        let grp_missions = b.add_export(cls_pkg, "SynthMissions", Vec::new());
+        let attr_empty = synthetic_net_index_payload(&[], &mut b);
+        let attr_idx = b.add_export_with(Export {
+            outer: grp_missions,
+            ..Export::new(cls_attr, "Attr_XpPct", attr_empty)
+        });
+        let resolver_payload =
+            synthetic_net_index_payload(&[b.float_tag("ConstantValue", attr_const_val)], &mut b);
+        let _resolver = b.add_export_with(Export {
+            outer: attr_idx,
+            ..Export::new(cls_const, "ConstantAttributeValueResolver_0", resolver_payload)
+        });
+
+        let xp_pct_body = synthetic_struct_body(
+            &[
+                b.object_tag("BaseValueAttribute", attr_idx),
+                b.float_tag("BaseValueScaleConstant", 1.0),
+            ],
+            &mut b,
+        );
+        let reward_body = synthetic_struct_body(
+            &[
+                b.struct_tag(
+                    "ExperienceRewardPercentage",
+                    "AttributeInitializationData",
+                    &xp_pct_body,
+                ),
+                b.int_tag("RewardCredits", 75),
+            ],
+            &mut b,
+        );
+        let mission_payload = synthetic_net_index_payload(
+            &[
+                b.str_tag("MissionName", mission_name),
+                b.str_tag("MissionSummary", "<Strings:WillowGame.Missions.SynthTag>"),
+                b.int_tag("GameStage", 8),
+                b.struct_tag("Reward", "MissionRewardData", &reward_body),
+            ],
+            &mut b,
+        );
+        let _mission = b.add_export_with(Export {
+            outer: grp_missions,
+            ..Export::new(cls_mission, "M_SynthCache", mission_payload)
+        });
+
+        b.build()
+    }
+
+    fn build_synthetic_willow_markup_bytes(opt_color_hex: &str) -> Vec<u8> {
+        use ow_package::testkit::{Export, PackageBuilder};
+
+        let mut b = PackageBuilder::new_empty();
+        let pkg_core = b.add_import("Core", "Package", 0, "Core");
+        let cls_class = b.add_import("Core", "Class", pkg_core, "Class");
+        let cls_fn = b.add_import("Core", "Class", pkg_core, "Function");
+
+        let cls_pc = b.add_export(cls_class, "WillowPlayerController", Vec::new());
+        let mut fn_payload = Vec::new();
+        fn_payload.extend_from_slice(b"\x00\x1F");
+        fn_payload.extend_from_slice(format!("<font color='{opt_color_hex}'>\0").as_bytes());
+        let _fn_desc = b.add_export_with(Export {
+            outer: cls_pc,
+            ..Export::new(cls_fn, "GetMissionDescriptionForUI", fn_payload)
+        });
+        b.build()
+    }
+
+    #[test]
+    fn synthetic_mission_log_bundle_and_def_cache_hit_and_same_size_rewrite_invalidation() {
+        let _guard = global_cache_test_guard();
+        clear_mission_log_cache();
+
+        let root = ScratchDir::new("hit_inval");
+        let cooked = root.0.join("CookedPCConsole");
+        let loc_dir = root.0.join("Localization").join("INT");
+        std::fs::create_dir_all(&cooked).expect("create cooked");
+        std::fs::create_dir_all(&loc_dir).expect("create Localization/INT");
+        let unnormalized_cooked = root.0.join(".").join("CookedPCConsole");
+
+        let startup_path = cooked.join("Startup.upk");
+        let willow_path = cooked.join("WillowGame.upk");
+        let int_path = loc_dir.join("WillowGame.int");
+
+        let startup_v1 = build_synthetic_mission_startup_bytes(6, "Drill Alpha", 0.05);
+        let startup_v2 = build_synthetic_mission_startup_bytes(9, "Drill Omega", 0.10);
+        assert_eq!(startup_v1.len(), startup_v2.len(), "startup rewrite must be same size");
+
+        let willow_v1 = build_synthetic_willow_markup_bytes("#112233");
+        let willow_v2 = build_synthetic_willow_markup_bytes("#445566");
+        assert_eq!(willow_v1.len(), willow_v2.len(), "willow rewrite must be same size");
+
+        let int_v1 = encode_utf16le_bom(
+            "[StatusMenuExGFxMovie]\r\n\
+             MissionLogMyMissions=\"Quest Alpha\"\r\n\
+             [Missions]\r\n\
+             SynthTag=\"Summary Alpha\"\r\n",
+        );
+        let int_v2 = encode_utf16le_bom(
+            "[StatusMenuExGFxMovie]\r\n\
+             MissionLogMyMissions=\"Quest Omega\"\r\n\
+             [Missions]\r\n\
+             SynthTag=\"Summary Omega\"\r\n",
+        );
+        assert_eq!(int_v1.len(), int_v2.len(), "int rewrite must be same size");
+
+        std::fs::write(&startup_path, &startup_v1).expect("write startup v1");
+        std::fs::write(&willow_path, &willow_v1).expect("write willow v1");
+        std::fs::write(&int_path, &int_v1).expect("write int v1");
+
+        // 1. MissionLogBundle: cold extract, then repeat hit via unnormalized path.
+        let b1 = extract_mission_log_bundle(&cooked, None).expect("first bundle extract");
+        assert_eq!(MISSION_BUNDLE_CACHE_HITS.load(AtomicOrdering::Relaxed), 0);
+        assert_eq!(b1.difficulty.impossible, 6);
+        assert_eq!(b1.strings.my_missions, "Quest Alpha");
+        assert_eq!(b1.markup.optional_objective_open, "<font color='#112233'>");
+
+        let b2 = extract_mission_log_bundle(&unnormalized_cooked, None)
+            .expect("second bundle extract");
+        assert_eq!(b1, b2);
+        assert_eq!(MISSION_BUNDLE_CACHE_HITS.load(AtomicOrdering::Relaxed), 1);
+
+        // 2. MissionDefinition: cold extract reuses cached MissionIntTable, then repeat hits def cache.
+        let d1 = extract_mission_definition(&cooked, "SynthMissions.M_SynthCache")
+            .expect("first def extract")
+            .expect("mission must exist");
+        assert_eq!(MISSION_INT_CACHE_HITS.load(AtomicOrdering::Relaxed), 1);
+        assert_eq!(MISSION_DEF_CACHE_HITS.load(AtomicOrdering::Relaxed), 0);
+        assert_eq!(d1.name, "Drill Alpha");
+        assert_eq!(d1.summary, "Summary Alpha");
+        assert_eq!(d1.xp, 395);
+
+        let d2 = extract_mission_definition(&unnormalized_cooked, "SynthMissions.M_SynthCache")
+            .expect("second def extract")
+            .expect("mission must exist");
+        assert_eq!(d1, d2);
+        assert_eq!(MISSION_DEF_CACHE_HITS.load(AtomicOrdering::Relaxed), 1);
+
+        // 3. Same-size rewrite of `Startup.upk` invalidates both bundle and definition caches.
+        std::fs::write(&startup_path, &startup_v2).expect("rewrite startup v2");
+        let b3 = extract_mission_log_bundle(&cooked, None).expect("bundle after startup rewrite");
+        assert_eq!(b3.difficulty.impossible, 9);
+        let d3 = extract_mission_definition(&cooked, "SynthMissions.M_SynthCache")
+            .expect("def after startup rewrite")
+            .expect("mission must exist");
+        assert_eq!(d3.name, "Drill Omega");
+        assert_eq!(d3.xp, 791);
+
+        // 4. Same-size rewrite of `WillowGame.int` invalidates bundle, def, and int caches.
+        std::fs::write(&int_path, &int_v2).expect("rewrite int v2");
+        let b4 = extract_mission_log_bundle(&cooked, None).expect("bundle after int rewrite");
+        assert_eq!(b4.strings.my_missions, "Quest Omega");
+        let d4 = extract_mission_definition(&cooked, "SynthMissions.M_SynthCache")
+            .expect("def after int rewrite")
+            .expect("mission must exist");
+        assert_eq!(d4.summary, "Summary Omega");
+
+        // 5. Same-size rewrite of `WillowGame.upk` invalidates bundle markup cleanly.
+        std::fs::write(&willow_path, &willow_v2).expect("rewrite willow v2");
+        let b5 = extract_mission_log_bundle(&cooked, None).expect("bundle after willow rewrite");
+        assert_eq!(b5.markup.optional_objective_open, "<font color='#445566'>");
+
+        clear_mission_log_cache();
+        assert_eq!(
+            bundle_cache().read().unwrap_or_else(|e| e.into_inner()).len(),
+            0
+        );
+        assert_eq!(
+            mission_def_cache()
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            0
+        );
+        assert_eq!(
+            int_table_cache()
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            0
+        );
+    }
+
+    #[test]
+    fn synthetic_mission_log_cache_preserves_strict_errors() {
+        let _guard = global_cache_test_guard();
+        clear_mission_log_cache();
+
+        let root = ScratchDir::new("errors");
+        let cooked = root.0.join("CookedPCConsole");
+        std::fs::create_dir_all(&cooked).expect("create cooked");
+        let startup_path = cooked.join("Startup.upk");
+
+        // 1. Missing Startup.upk fails strictly without populating cache.
+        let missing_err = extract_mission_log_bundle(&cooked, None)
+            .expect_err("missing Startup.upk must fail");
+        assert_eq!(missing_err, MissionLogError::Package(PackageError::Open));
+        assert_eq!(
+            bundle_cache().read().unwrap_or_else(|e| e.into_inner()).len(),
+            0
+        );
+
+        // 2. Valid Startup.upk with missing explicit loc_dir fails strictly with Io error.
+        let valid_startup = build_synthetic_mission_startup_bytes(5, "Valid Mission", 0.05);
+        std::fs::write(&startup_path, &valid_startup).expect("write valid Startup.upk");
+        let missing_loc = root.0.join("DoesNotExistLoc");
+        let loc_err = extract_mission_log_bundle(&cooked, Some(&missing_loc))
+            .expect_err("missing explicit loc_dir must fail");
+        assert!(
+            matches!(loc_err, MissionLogError::Io { .. }),
+            "expected Io error for missing explicit loc_dir, got {loc_err:?}"
+        );
+
+        // 3. Populate both caches with valid Startup.upk, then overwrite with same-size corrupt bytes.
+        let ok_bundle =
+            extract_mission_log_bundle(&cooked, None).expect("valid bundle extract must succeed");
+        assert_eq!(ok_bundle.difficulty.impossible, 5);
+        let ok_def = extract_mission_definition(&cooked, "SynthMissions.M_SynthCache")
+            .expect("valid def extract")
+            .expect("mission must exist");
+        assert_eq!(ok_def.name, "Valid Mission");
+
+        let corrupt_same_size = vec![0xADu8; valid_startup.len()];
+        std::fs::write(&startup_path, &corrupt_same_size).expect("write corrupt Startup.upk");
+
+        let bundle_err = extract_mission_log_bundle(&cooked, None)
+            .expect_err("corrupt Startup.upk must fail bundle extraction strictly");
+        assert!(
+            matches!(bundle_err, MissionLogError::Package(_)),
+            "expected Package error on corrupt Startup.upk, got {bundle_err:?}"
+        );
+        let def_err = extract_mission_definition(&cooked, "SynthMissions.M_SynthCache")
+            .expect_err("corrupt Startup.upk must fail mission definition extraction strictly");
+        assert!(
+            matches!(def_err, MissionLogError::Package(_)),
+            "expected Package error on corrupt Startup.upk, got {def_err:?}"
+        );
     }
 
     #[test]
