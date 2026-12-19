@@ -205,10 +205,13 @@ fn bytes_to_kib(bytes: usize) -> f64 {
 fn collision_world_memory_stats(world: &CollisionWorld) -> (usize, usize, usize) {
     let brushes = world.brushes();
     let brush_count = brushes.len();
-    let plane_count: usize = brushes.iter().map(|b| b.planes.len()).sum();
-    let approx_bytes = brush_count
-        .saturating_mul(size_of::<Brush>())
-        .saturating_add(plane_count.saturating_mul(size_of::<Plane>()));
+    let plane_arena = world.plane_arena();
+    let plane_count = plane_arena.len();
+    let brush_bytes = brushes
+        .iter()
+        .next()
+        .map_or(0, |b| brush_count.saturating_mul(std::mem::size_of_val(b)));
+    let approx_bytes = brush_bytes.saturating_add(plane_count.saturating_mul(size_of::<Plane>()));
     (brush_count, plane_count, approx_bytes)
 }
 

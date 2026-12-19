@@ -1869,7 +1869,7 @@ impl PlayWorld {
         let Some(report) = self
             .world_encounters
             .as_mut()
-            .map(|d| d.step(player_loc, dt_sec))
+            .map(|d| d.step_with_collision(player_loc, dt_sec, Some(&self.world)))
         else {
             return;
         };
