@@ -2633,6 +2633,692 @@ pub fn viewmodel_combat_offset(
     )
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Weapon-Class ADS Framing, Sprint Lower & Critically-Damped Equip/Reload/Recoil Feel (W2-GUNPLAY-VM; UNVERIFIED)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Foreground camera near-plane safety floor in camera-space `+X` forward uu (`UNVERIFIED` host safety bound).
+pub const VIEWMODEL_CAMERA_NEAR_PLANE_UU: f32 = 3.0;
+
+/// Minimum camera-space forward offset delta (`dx_fwd`, uu) allowed by [`clamp_viewmodel_offset_near_plane_safe`]
+/// so ADS pullback, recoil kickback, and reload/equip dips never push the receiver into the camera near plane
+/// (`UNVERIFIED` host safety bound).
+pub const VIEWMODEL_MIN_FORWARD_OFFSET_UU: f32 = -7.5;
+
+/// Maximum camera-space forward offset delta (`dx_fwd`, uu) (`UNVERIFIED` host safety bound).
+pub const VIEWMODEL_MAX_FORWARD_OFFSET_UU: f32 = 18.0;
+
+/// Maximum camera-space lateral offset delta (`|dy_right|`, uu) (`UNVERIFIED` host safety bound).
+pub const VIEWMODEL_MAX_LATERAL_OFFSET_UU: f32 = 20.0;
+
+/// Maximum camera-space vertical offset delta (`|dz_up|`, uu) (`UNVERIFIED` host safety bound).
+pub const VIEWMODEL_MAX_VERTICAL_OFFSET_UU: f32 = 18.0;
+
+/// Maximum viewmodel local Euler rotation component magnitude, radians (`UNVERIFIED` host safety bound).
+pub const VIEWMODEL_MAX_ROTATION_RAD: f32 = 1.25;
+
+/// First-person weapon class for per-class ADS iron-sight framing, sprint-lower tuck, equip-raise, reload-dip,
+/// and recoil spring tuning (`UNVERIFIED` host taxonomy).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum WeaponViewmodelClass {
+    #[default]
+    Pistol,
+    Smg,
+    Shotgun,
+    AssaultRifle,
+    SniperRifle,
+    RocketLauncher,
+}
+
+impl WeaponViewmodelClass {
+    /// All 6 Borderlands 2 first-person weapon classes in canonical order.
+    pub const ALL: [WeaponViewmodelClass; 6] = [
+        WeaponViewmodelClass::Pistol,
+        WeaponViewmodelClass::Smg,
+        WeaponViewmodelClass::Shotgun,
+        WeaponViewmodelClass::AssaultRifle,
+        WeaponViewmodelClass::SniperRifle,
+        WeaponViewmodelClass::RocketLauncher,
+    ];
+
+    /// Lossless conversion from [`WeaponFamily`].
+    pub const fn from_family(family: WeaponFamily) -> Self {
+        match family {
+            WeaponFamily::Pistol => Self::Pistol,
+            WeaponFamily::Smg => Self::Smg,
+            WeaponFamily::Shotgun => Self::Shotgun,
+            WeaponFamily::AssaultRifle => Self::AssaultRifle,
+            WeaponFamily::SniperRifle => Self::SniperRifle,
+            WeaponFamily::Launcher => Self::RocketLauncher,
+        }
+    }
+
+    /// Lossless conversion into [`WeaponFamily`].
+    pub const fn to_family(self) -> WeaponFamily {
+        match self {
+            Self::Pistol => WeaponFamily::Pistol,
+            Self::Smg => WeaponFamily::Smg,
+            Self::Shotgun => WeaponFamily::Shotgun,
+            Self::AssaultRifle => WeaponFamily::AssaultRifle,
+            Self::SniperRifle => WeaponFamily::SniperRifle,
+            Self::RocketLauncher => WeaponFamily::Launcher,
+        }
+    }
+}
+
+impl From<WeaponFamily> for WeaponViewmodelClass {
+    fn from(family: WeaponFamily) -> Self {
+        Self::from_family(family)
+    }
+}
+
+impl From<WeaponViewmodelClass> for WeaponFamily {
+    fn from(class: WeaponViewmodelClass) -> Self {
+        class.to_family()
+    }
+}
+
+/// Sanitizes and clamps a camera-space viewmodel offset `(pos_uu, [pitch, yaw, roll]_rad)` so no NaN/Inf or
+/// extreme translation/rotation can clip the weapon into the camera near plane (`UNVERIFIED` host safety bound).
+pub fn clamp_viewmodel_offset_near_plane_safe(
+    pos_uu: [f32; 3],
+    rot_rad: [f32; 3],
+) -> ([f32; 3], [f32; 3]) {
+    let clean = |v: f32, lo: f32, hi: f32| if v.is_finite() { v.clamp(lo, hi) } else { 0.0 };
+    (
+        [
+            clean(pos_uu[0], VIEWMODEL_MIN_FORWARD_OFFSET_UU, VIEWMODEL_MAX_FORWARD_OFFSET_UU),
+            clean(pos_uu[1], -VIEWMODEL_MAX_LATERAL_OFFSET_UU, VIEWMODEL_MAX_LATERAL_OFFSET_UU),
+            clean(pos_uu[2], -VIEWMODEL_MAX_VERTICAL_OFFSET_UU, VIEWMODEL_MAX_VERTICAL_OFFSET_UU),
+        ],
+        [
+            clean(rot_rad[0], -VIEWMODEL_MAX_ROTATION_RAD, VIEWMODEL_MAX_ROTATION_RAD),
+            clean(rot_rad[1], -VIEWMODEL_MAX_ROTATION_RAD, VIEWMODEL_MAX_ROTATION_RAD),
+            clean(rot_rad[2], -VIEWMODEL_MAX_ROTATION_RAD, VIEWMODEL_MAX_ROTATION_RAD),
+        ],
+    )
+}
+
+/// Guarantees an absolute camera-space position `[x_fwd, y_right, z_up]` stays strictly ahead of `near_plane_uu`
+/// (floored at [`VIEWMODEL_CAMERA_NEAR_PLANE_UU`]) and replaces non-finite coordinates safely (`UNVERIFIED`).
+pub fn ensure_camera_space_pos_past_near_plane(pos_uu: [f32; 3], near_plane_uu: f32) -> [f32; 3] {
+    let floor_x = if near_plane_uu.is_finite() {
+        near_plane_uu.max(VIEWMODEL_CAMERA_NEAR_PLANE_UU)
+    } else {
+        VIEWMODEL_CAMERA_NEAR_PLANE_UU
+    };
+    let x = if pos_uu[0].is_finite() {
+        pos_uu[0].max(floor_x)
+    } else {
+        floor_x
+    };
+    let y = if pos_uu[1].is_finite() { pos_uu[1] } else { 0.0 };
+    let z = if pos_uu[2].is_finite() { pos_uu[2] } else { 0.0 };
+    [x, y, z]
+}
+
+/// Per-weapon-class ADS iron-sight framing, sprint-lower pose, equip-raise, reload-dip, and recoil spring
+/// descriptor (`UNVERIFIED` host stand-in tuning).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ViewmodelClassFraming {
+    /// Camera-space `[dx_fwd, dy_right, dz_up]` uu shift at full ADS (`ads_blend == 1.0`).
+    pub ads_iron_sight_pos_uu: [f32; 3],
+    /// Local `[pitch, yaw, roll]` rad iron-sight alignment at full ADS.
+    pub ads_iron_sight_rot_rad: [f32; 3],
+    /// Camera-space `[dx_fwd, dy_right, dz_up]` uu shift when fully lowered for sprint (`sprint_blend == 1.0`).
+    pub sprint_lower_pos_uu: [f32; 3],
+    /// Local `[pitch, yaw, roll]` rad cant when fully lowered for sprint.
+    pub sprint_lower_rot_rad: [f32; 3],
+    /// Downward Z offset (uu, negative) at the start of an equip-raise draw (`equip_blend == 1.0`).
+    pub equip_dip_z_uu: f32,
+    /// Downward pitch (rad, negative) at the start of an equip-raise draw.
+    pub equip_pitch_rad: f32,
+    /// Camera-space `[dx_fwd, dy_right, dz_up]` uu dip during reload (`reload_blend == 1.0`).
+    pub reload_dip_pos_uu: [f32; 3],
+    /// Local `[pitch, yaw, roll]` rad tilt during reload.
+    pub reload_dip_rot_rad: [f32; 3],
+    /// Critically-damped natural angular frequency (rad/s) for recoil recovery (heavier classes recover slower).
+    pub recoil_stiffness: f32,
+    /// Per-class recoil pitch response scale.
+    pub recoil_pitch_scale: f32,
+    /// Per-class recoil roll response scale.
+    pub recoil_roll_scale: f32,
+}
+
+/// Returns per-weapon-class ADS iron-sight framing, sprint-lower, equip/reload, and recoil tuning (`UNVERIFIED`
+/// host stand-in).
+pub const fn viewmodel_class_framing(class: WeaponViewmodelClass) -> ViewmodelClassFraming {
+    match class {
+        WeaponViewmodelClass::Pistol => ViewmodelClassFraming {
+            ads_iron_sight_pos_uu: [-2.2, -7.2, 2.7],
+            ads_iron_sight_rot_rad: [0.005, 0.0, 0.0],
+            sprint_lower_pos_uu: [1.5, -1.8, -5.2],
+            sprint_lower_rot_rad: [-0.30, -0.34, 0.16],
+            equip_dip_z_uu: -9.0,
+            equip_pitch_rad: -0.45,
+            reload_dip_pos_uu: [-0.8, -1.2, -5.5],
+            reload_dip_rot_rad: [-0.26, -0.14, 0.34],
+            recoil_stiffness: 22.0,
+            recoil_pitch_scale: 1.0,
+            recoil_roll_scale: 0.75,
+        },
+        WeaponViewmodelClass::Smg => ViewmodelClassFraming {
+            ads_iron_sight_pos_uu: [-2.6, -7.8, 2.9],
+            ads_iron_sight_rot_rad: [0.006, 0.0, 0.0],
+            sprint_lower_pos_uu: [1.8, -2.6, -5.6],
+            sprint_lower_rot_rad: [-0.28, -0.44, 0.22],
+            equip_dip_z_uu: -10.0,
+            equip_pitch_rad: -0.48,
+            reload_dip_pos_uu: [-1.0, -1.6, -6.2],
+            reload_dip_rot_rad: [-0.28, -0.18, 0.38],
+            recoil_stiffness: 20.0,
+            recoil_pitch_scale: 0.90,
+            recoil_roll_scale: 0.85,
+        },
+        WeaponViewmodelClass::Shotgun => ViewmodelClassFraming {
+            ads_iron_sight_pos_uu: [-2.8, -7.9, 2.8],
+            ads_iron_sight_rot_rad: [0.008, 0.0, 0.0],
+            sprint_lower_pos_uu: [2.2, -3.2, -6.2],
+            sprint_lower_rot_rad: [-0.32, -0.52, 0.24],
+            equip_dip_z_uu: -11.5,
+            equip_pitch_rad: -0.52,
+            reload_dip_pos_uu: [-1.2, -2.0, -6.8],
+            reload_dip_rot_rad: [-0.22, -0.20, 0.42],
+            recoil_stiffness: 15.0,
+            recoil_pitch_scale: 1.45,
+            recoil_roll_scale: 1.15,
+        },
+        WeaponViewmodelClass::AssaultRifle => ViewmodelClassFraming {
+            ads_iron_sight_pos_uu: [-3.1, -8.2, 3.0],
+            ads_iron_sight_rot_rad: [0.006, 0.0, 0.0],
+            sprint_lower_pos_uu: [2.0, -3.4, -6.0],
+            sprint_lower_rot_rad: [-0.30, -0.56, 0.25],
+            equip_dip_z_uu: -11.0,
+            equip_pitch_rad: -0.50,
+            reload_dip_pos_uu: [-1.2, -1.8, -6.5],
+            reload_dip_rot_rad: [-0.25, -0.18, 0.40],
+            recoil_stiffness: 18.0,
+            recoil_pitch_scale: 1.10,
+            recoil_roll_scale: 0.95,
+        },
+        WeaponViewmodelClass::SniperRifle => ViewmodelClassFraming {
+            ads_iron_sight_pos_uu: [-3.6, -8.5, 3.3],
+            ads_iron_sight_rot_rad: [0.004, 0.0, 0.0],
+            sprint_lower_pos_uu: [2.4, -3.8, -6.8],
+            sprint_lower_rot_rad: [-0.36, -0.58, 0.22],
+            equip_dip_z_uu: -12.5,
+            equip_pitch_rad: -0.56,
+            reload_dip_pos_uu: [-1.4, -2.2, -7.2],
+            reload_dip_rot_rad: [-0.24, -0.22, 0.36],
+            recoil_stiffness: 13.5,
+            recoil_pitch_scale: 1.55,
+            recoil_roll_scale: 1.05,
+        },
+        WeaponViewmodelClass::RocketLauncher => ViewmodelClassFraming {
+            ads_iron_sight_pos_uu: [-2.0, -6.8, 2.3],
+            ads_iron_sight_rot_rad: [0.005, 0.0, 0.0],
+            sprint_lower_pos_uu: [2.6, -1.5, -7.4],
+            sprint_lower_rot_rad: [-0.38, -0.28, 0.18],
+            equip_dip_z_uu: -14.0,
+            equip_pitch_rad: -0.60,
+            reload_dip_pos_uu: [-1.0, -1.4, -7.8],
+            reload_dip_rot_rad: [-0.32, -0.16, 0.30],
+            recoil_stiffness: 11.0,
+            recoil_pitch_scale: 1.70,
+            recoil_roll_scale: 1.25,
+        },
+    }
+}
+
+/// Convenience wrapper returning [`ViewmodelClassFraming`] for a [`WeaponFamily`] (`UNVERIFIED`).
+pub const fn viewmodel_family_framing(family: WeaponFamily) -> ViewmodelClassFraming {
+    viewmodel_class_framing(WeaponViewmodelClass::from_family(family))
+}
+
+/// Computes near-plane-safe per-class ADS iron-sight framing offset `(pos_uu, rot_rad)` for `ads_blend` in
+/// `0.0..=1.0` (`UNVERIFIED` host stand-in).
+pub fn class_ads_framing_offset(class: WeaponViewmodelClass, ads_blend: f32) -> ([f32; 3], [f32; 3]) {
+    let w = combat_smoothstep(ads_blend);
+    if w <= 1e-6 {
+        return ([0.0; 3], [0.0; 3]);
+    }
+    let f = viewmodel_class_framing(class);
+    clamp_viewmodel_offset_near_plane_safe(
+        [
+            f.ads_iron_sight_pos_uu[0] * w,
+            f.ads_iron_sight_pos_uu[1] * w,
+            f.ads_iron_sight_pos_uu[2] * w,
+        ],
+        [
+            f.ads_iron_sight_rot_rad[0] * w,
+            f.ads_iron_sight_rot_rad[1] * w,
+            f.ads_iron_sight_rot_rad[2] * w,
+        ],
+    )
+}
+
+/// Computes near-plane-safe per-class sprint-lower pose offset `(pos_uu, rot_rad)` with figure-8 stride sway for
+/// `sprint_blend` in `0.0..=1.0` (`UNVERIFIED` host stand-in).
+pub fn class_sprint_lower_offset(
+    class: WeaponViewmodelClass,
+    sprint_blend: f32,
+    stride_phase_rad: f32,
+) -> ([f32; 3], [f32; 3]) {
+    let w = combat_smoothstep(sprint_blend);
+    if w <= 1e-6 {
+        return ([0.0; 3], [0.0; 3]);
+    }
+    let f = viewmodel_class_framing(class);
+    let phase = if stride_phase_rad.is_finite() {
+        f64::from(stride_phase_rad)
+    } else {
+        0.0
+    };
+    let stride_y = (sin_f64(phase) as f32) * 1.15 * w;
+    let stride_z = (cos_f64(phase * 2.0) as f32) * 0.70 * w;
+    let stride_roll = (sin_f64(phase) as f32) * 0.045 * w;
+    clamp_viewmodel_offset_near_plane_safe(
+        [
+            f.sprint_lower_pos_uu[0] * w,
+            f.sprint_lower_pos_uu[1] * w + stride_y,
+            f.sprint_lower_pos_uu[2] * w + stride_z,
+        ],
+        [
+            f.sprint_lower_rot_rad[0] * w,
+            f.sprint_lower_rot_rad[1] * w,
+            f.sprint_lower_rot_rad[2] * w + stride_roll,
+        ],
+    )
+}
+
+/// Unconditionally stable analytical critically-damped scalar spring (`UNVERIFIED` host feel primitive):
+/// integrates $y'' + 2\omega y' + \omega^2 y = 0$ in closed form using `exp_f64`, so it never overshoots,
+/// oscillates, or produces NaN/Inf for any finite `dt`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CriticallyDampedSpring {
+    pub value: f32,
+    pub velocity: f32,
+    pub natural_freq: f32,
+}
+
+impl Default for CriticallyDampedSpring {
+    fn default() -> Self {
+        Self::new(0.0, 14.0)
+    }
+}
+
+impl CriticallyDampedSpring {
+    const REST_EPS: f64 = 1e-5;
+    const MAX_DT_S: f64 = 0.25;
+
+    pub fn new(initial: f32, natural_freq: f32) -> Self {
+        Self {
+            value: if initial.is_finite() { initial } else { 0.0 },
+            velocity: 0.0,
+            natural_freq: if natural_freq.is_finite() && natural_freq > 0.1 {
+                natural_freq.clamp(0.1, 80.0)
+            } else {
+                14.0
+            },
+        }
+    }
+
+    /// Resets position to `value` and zeroes velocity (non-finite inputs map to `0.0`).
+    pub fn reset(&mut self, value: f32) {
+        self.value = if value.is_finite() { value } else { 0.0 };
+        self.velocity = 0.0;
+    }
+
+    /// Adds a bounded velocity impulse (non-finite inputs ignored).
+    pub fn add_impulse(&mut self, impulse_vel: f32) {
+        if impulse_vel.is_finite() {
+            let next = f64::from(self.velocity) + f64::from(impulse_vel);
+            if next.is_finite() {
+                self.velocity = (next.clamp(-200.0, 200.0)) as f32;
+            }
+        }
+    }
+
+    /// Advances the spring toward `target` by `dt` seconds and returns the new finite value.
+    pub fn step(&mut self, target: f32, dt: f32) -> f32 {
+        if !self.value.is_finite() {
+            self.value = 0.0;
+        }
+        if !self.velocity.is_finite() {
+            self.velocity = 0.0;
+        }
+        let tgt = if target.is_finite() { f64::from(target) } else { f64::from(self.value) };
+        if !(dt.is_finite() && dt > 0.0) {
+            return self.value;
+        }
+        let dt_f = f64::from(dt).min(Self::MAX_DT_S);
+        let omega = if self.natural_freq.is_finite() && self.natural_freq > 0.1 {
+            f64::from(self.natural_freq.clamp(0.1, 80.0))
+        } else {
+            14.0
+        };
+
+        let y0 = f64::from(self.value) - tgt;
+        let v0 = f64::from(self.velocity);
+        let decay = exp_f64(-omega * dt_f);
+        let temp = v0 + omega * y0;
+        let y_next = (y0 + temp * dt_f) * decay;
+        let v_next = (v0 - omega * temp * dt_f) * decay;
+
+        if !y_next.is_finite() || !v_next.is_finite() {
+            self.value = tgt as f32;
+            self.velocity = 0.0;
+            return self.value;
+        }
+        if y_next.abs() < Self::REST_EPS && v_next.abs() < Self::REST_EPS {
+            self.value = tgt as f32;
+            self.velocity = 0.0;
+        } else {
+            self.value = (tgt + y_next) as f32;
+            self.velocity = v_next as f32;
+        }
+        self.value
+    }
+}
+
+/// Stateful per-weapon-class first-person viewmodel feel controller combining ADS iron-sight framing,
+/// sprint-lower pose blend, critically-damped equip-raise / reload-dip transitions, and critically-damped
+/// recoil pitch/roll/kickback recovery (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ViewmodelFeelController {
+    class: WeaponViewmodelClass,
+    ads_spring: CriticallyDampedSpring,
+    sprint_spring: CriticallyDampedSpring,
+    equip_spring: CriticallyDampedSpring,
+    reload_spring: CriticallyDampedSpring,
+    recoil_pitch_spring: CriticallyDampedSpring,
+    recoil_roll_spring: CriticallyDampedSpring,
+    recoil_back_spring: CriticallyDampedSpring,
+    stride_phase_rad: f32,
+}
+
+impl Default for ViewmodelFeelController {
+    fn default() -> Self {
+        Self::new(WeaponViewmodelClass::Pistol)
+    }
+}
+
+impl ViewmodelFeelController {
+    pub fn new(class: WeaponViewmodelClass) -> Self {
+        let framing = viewmodel_class_framing(class);
+        Self {
+            class,
+            ads_spring: CriticallyDampedSpring::new(0.0, 18.0),
+            sprint_spring: CriticallyDampedSpring::new(0.0, 14.0),
+            equip_spring: CriticallyDampedSpring::new(0.0, 12.0),
+            reload_spring: CriticallyDampedSpring::new(0.0, 11.0),
+            recoil_pitch_spring: CriticallyDampedSpring::new(0.0, framing.recoil_stiffness),
+            recoil_roll_spring: CriticallyDampedSpring::new(0.0, framing.recoil_stiffness * 0.9),
+            recoil_back_spring: CriticallyDampedSpring::new(0.0, framing.recoil_stiffness * 1.15),
+            stride_phase_rad: 0.0,
+        }
+    }
+
+    pub fn for_family(family: WeaponFamily) -> Self {
+        Self::new(WeaponViewmodelClass::from_family(family))
+    }
+
+    pub const fn class(&self) -> WeaponViewmodelClass {
+        self.class
+    }
+
+    /// Switches weapon class, updates recoil spring stiffness, and optionally starts an equip-raise draw animation.
+    pub fn set_class(&mut self, class: WeaponViewmodelClass, trigger_equip_raise: bool) {
+        self.class = class;
+        let framing = viewmodel_class_framing(class);
+        self.recoil_pitch_spring.natural_freq = framing.recoil_stiffness;
+        self.recoil_roll_spring.natural_freq = (framing.recoil_stiffness * 0.9).clamp(0.1, 80.0);
+        self.recoil_back_spring.natural_freq = (framing.recoil_stiffness * 1.15).clamp(0.1, 80.0);
+        if trigger_equip_raise {
+            self.trigger_equip_raise();
+        }
+    }
+
+    /// Starts a critically-damped equip-raise transition from below frame into ready pose.
+    pub fn trigger_equip_raise(&mut self) {
+        self.equip_spring.reset(1.0);
+        self.ads_spring.reset(0.0);
+        self.reload_spring.reset(0.0);
+    }
+
+    /// Applies a bounded recoil impulse `(pitch_kick_rad, roll_kick_rad, kickback_uu)` scaled by the class
+    /// framing and attenuated while ADS (`UNVERIFIED` host stand-in).
+    pub fn apply_recoil_kick(
+        &mut self,
+        pitch_kick_rad: f32,
+        roll_kick_rad: f32,
+        kickback_uu: f32,
+        ads_blend: f32,
+    ) {
+        let framing = viewmodel_class_framing(self.class);
+        let ads = if ads_blend.is_finite() {
+            ads_blend.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let ads_damp = 1.0 - 0.55 * ads;
+        let clean = |v: f32, lim: f32| if v.is_finite() { v.clamp(-lim, lim) } else { 0.0 };
+
+        let pitch_v = clean(pitch_kick_rad, 0.45) * framing.recoil_pitch_scale * ads_damp * framing.recoil_stiffness;
+        let roll_v = clean(roll_kick_rad, 0.35) * framing.recoil_roll_scale * ads_damp * framing.recoil_stiffness;
+        let back_v = -clean(kickback_uu.abs(), 4.5) * ads_damp * framing.recoil_stiffness;
+
+        self.recoil_pitch_spring.add_impulse(pitch_v);
+        self.recoil_roll_spring.add_impulse(roll_v);
+        self.recoil_back_spring.add_impulse(back_v);
+    }
+
+    /// Resets all springs and stride phase to neutral rest.
+    pub fn reset(&mut self) {
+        self.ads_spring.reset(0.0);
+        self.sprint_spring.reset(0.0);
+        self.equip_spring.reset(0.0);
+        self.reload_spring.reset(0.0);
+        self.recoil_pitch_spring.reset(0.0);
+        self.recoil_roll_spring.reset(0.0);
+        self.recoil_back_spring.reset(0.0);
+        self.stride_phase_rad = 0.0;
+    }
+
+    /// Advances all critically-damped viewmodel springs over `dt` seconds (NaN/Inf/negative-`dt` safe).
+    ///
+    /// Priority arbitration: active equip/reload smoothly yields ADS and sprint; ADS yields sprint.
+    pub fn step(
+        &mut self,
+        dt: f32,
+        ads_target: f32,
+        sprint_target: f32,
+        reload_active: bool,
+        move_speed_fraction: f32,
+    ) {
+        if !(dt.is_finite() && dt > 0.0) {
+            return;
+        }
+        let dt_c = dt.min(0.25);
+        let equip_val = self.equip_spring.step(0.0, dt_c).clamp(0.0, 1.0);
+        let reload_tgt = if reload_active { 1.0 } else { 0.0 };
+        let reload_val = self.reload_spring.step(reload_tgt, dt_c).clamp(0.0, 1.0);
+
+        let busy = (1.0 - equip_val.max(reload_val)).clamp(0.0, 1.0);
+        let clean_ads = if ads_target.is_finite() {
+            ads_target.clamp(0.0, 1.0)
+        } else {
+            0.0
+        } * busy;
+        let ads_val = self.ads_spring.step(clean_ads, dt_c).clamp(0.0, 1.0);
+
+        let clean_sprint = if sprint_target.is_finite() {
+            sprint_target.clamp(0.0, 1.0)
+        } else {
+            0.0
+        } * busy
+            * (1.0 - ads_val);
+        let sprint_val = self.sprint_spring.step(clean_sprint, dt_c).clamp(0.0, 1.0);
+
+        self.recoil_pitch_spring.step(0.0, dt_c);
+        self.recoil_roll_spring.step(0.0, dt_c);
+        self.recoil_back_spring.step(0.0, dt_c);
+
+        let speed_frac = if move_speed_fraction.is_finite() {
+            move_speed_fraction.clamp(0.0, 2.0)
+        } else {
+            0.0
+        };
+        if sprint_val > 1e-3 && speed_frac > 1e-3 {
+            let omega = 9.5 * speed_frac.max(0.5);
+            let next_phase = (f64::from(self.stride_phase_rad) + f64::from(omega * dt_c)) % std::f64::consts::TAU;
+            self.stride_phase_rad = if next_phase.is_finite() {
+                next_phase as f32
+            } else {
+                0.0
+            };
+        } else {
+            self.stride_phase_rad = 0.0;
+        }
+    }
+
+    pub fn ads_blend(&self) -> f32 {
+        if self.ads_spring.value.is_finite() {
+            self.ads_spring.value.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    pub fn sprint_blend(&self) -> f32 {
+        if self.sprint_spring.value.is_finite() {
+            self.sprint_spring.value.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    pub fn equip_blend(&self) -> f32 {
+        if self.equip_spring.value.is_finite() {
+            self.equip_spring.value.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    pub fn reload_blend(&self) -> f32 {
+        if self.reload_spring.value.is_finite() {
+            self.reload_spring.value.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    pub fn recoil_pitch_rad(&self) -> f32 {
+        if self.recoil_pitch_spring.value.is_finite() {
+            self.recoil_pitch_spring.value.clamp(-0.6, 0.6)
+        } else {
+            0.0
+        }
+    }
+
+    pub fn recoil_roll_rad(&self) -> f32 {
+        if self.recoil_roll_spring.value.is_finite() {
+            self.recoil_roll_spring.value.clamp(-0.5, 0.5)
+        } else {
+            0.0
+        }
+    }
+
+    /// Evaluates the combined camera-space viewmodel offset `(pos_uu, [pitch, yaw, roll]_rad)`, strictly
+    /// clamped by [`clamp_viewmodel_offset_near_plane_safe`] so it never produces NaN or clips into the camera
+    /// near plane (`UNVERIFIED` host stand-in).
+    pub fn evaluate_offset(&self) -> ([f32; 3], [f32; 3]) {
+        let framing = viewmodel_class_framing(self.class);
+        let (ads_pos, ads_rot) = class_ads_framing_offset(self.class, self.ads_blend());
+        let (spr_pos, spr_rot) =
+            class_sprint_lower_offset(self.class, self.sprint_blend(), self.stride_phase_rad);
+
+        let eq = combat_smoothstep(self.equip_blend());
+        let eq_pos = [0.0, 0.0, framing.equip_dip_z_uu * eq];
+        let eq_rot = [framing.equip_pitch_rad * eq, 0.0, 0.14 * eq];
+
+        let rl = combat_smoothstep(self.reload_blend());
+        let rl_pos = [
+            framing.reload_dip_pos_uu[0] * rl,
+            framing.reload_dip_pos_uu[1] * rl,
+            framing.reload_dip_pos_uu[2] * rl,
+        ];
+        let rl_rot = [
+            framing.reload_dip_rot_rad[0] * rl,
+            framing.reload_dip_rot_rad[1] * rl,
+            framing.reload_dip_rot_rad[2] * rl,
+        ];
+
+        let rec_x = if self.recoil_back_spring.value.is_finite() {
+            self.recoil_back_spring.value.clamp(-3.5, 1.5)
+        } else {
+            0.0
+        };
+        let rec_pitch = self.recoil_pitch_rad();
+        let rec_roll = self.recoil_roll_rad();
+
+        clamp_viewmodel_offset_near_plane_safe(
+            [
+                ads_pos[0] + spr_pos[0] + eq_pos[0] + rl_pos[0] + rec_x,
+                ads_pos[1] + spr_pos[1] + eq_pos[1] + rl_pos[1],
+                ads_pos[2] + spr_pos[2] + eq_pos[2] + rl_pos[2],
+            ],
+            [
+                ads_rot[0] + spr_rot[0] + eq_rot[0] + rl_rot[0] + rec_pitch,
+                ads_rot[1] + spr_rot[1] + eq_rot[1] + rl_rot[1],
+                ads_rot[2] + spr_rot[2] + eq_rot[2] + rl_rot[2] + rec_roll,
+            ],
+        )
+    }
+}
+
+/// Composes [`ViewmodelFeelController`] with an existing camera-space `base_feel` and [`CombatViewmodelPose`]
+/// (preserving melee/grenade arcs while avoiding double-applying ADS centering), clamped by
+/// [`clamp_viewmodel_offset_near_plane_safe`] (`UNVERIFIED` host stand-in).
+pub fn combine_feel_with_combat_pose(
+    controller: &ViewmodelFeelController,
+    base_feel: ([f32; 3], [f32; 3]),
+    pose: CombatViewmodelPose,
+) -> ([f32; 3], [f32; 3]) {
+    let clean_pose = pose.sanitized();
+    let ctrl_ads = controller.ads_blend();
+    let non_ads_pose = CombatViewmodelPose::new(0.0, clean_pose.melee_t, clean_pose.grenade_t);
+    let damp = (1.0 - 0.8 * ctrl_ads).clamp(0.2, 1.0);
+    let damped_base = (
+        [
+            if base_feel.0[0].is_finite() { base_feel.0[0] * damp } else { 0.0 },
+            if base_feel.0[1].is_finite() { base_feel.0[1] * damp } else { 0.0 },
+            if base_feel.0[2].is_finite() { base_feel.0[2] * damp } else { 0.0 },
+        ],
+        [
+            if base_feel.1[0].is_finite() { base_feel.1[0] * damp } else { 0.0 },
+            if base_feel.1[1].is_finite() { base_feel.1[1] * damp } else { 0.0 },
+            if base_feel.1[2].is_finite() { base_feel.1[2] * damp } else { 0.0 },
+        ],
+    );
+    let (combat_pos, combat_rot) =
+        apply_combat_pose_to_feel(controller.class().to_family(), damped_base, non_ads_pose);
+    let (feel_pos, feel_rot) = controller.evaluate_offset();
+    clamp_viewmodel_offset_near_plane_safe(
+        [
+            combat_pos[0] + feel_pos[0],
+            combat_pos[1] + feel_pos[1],
+            combat_pos[2] + feel_pos[2],
+        ],
+        [
+            combat_rot[0] + feel_rot[0],
+            combat_rot[1] + feel_rot[1],
+            combat_rot[2] + feel_rot[2],
+        ],
+    )
+}
+
 /// Builds a clean-room procedural first-person pose for Maya's native `Hands_Siren` skeleton (**UNVERIFIED** host
 /// stand-in when no UModel `.psa` clips are loaded).
 ///
@@ -4845,5 +5531,143 @@ mod w2_tests {
             "muzzle must project ahead of weapon origin along +X: muzzle={muzzle:?}, origin={:?}",
             world.translation
         );
+    }
+}
+
+#[cfg(test)]
+mod w2_viewmodel_feel_tests {
+    use super::*;
+
+    #[test]
+    fn per_class_ads_framing_and_sprint_lower_cover_all_six_weapon_classes() {
+        for class in WeaponViewmodelClass::ALL {
+            assert_eq!(WeaponViewmodelClass::from_family(class.to_family()), class);
+
+            // Neutral blend returns exact zero offset.
+            assert_eq!(class_ads_framing_offset(class, 0.0), ([0.0; 3], [0.0; 3]));
+            assert_eq!(class_sprint_lower_offset(class, 0.0, 1.0), ([0.0; 3], [0.0; 3]));
+
+            // Full ADS shifts left (-Y toward screen center), raises (+Z), pulls slightly back (-X) within near-plane floor.
+            let (ads_pos, ads_rot) = class_ads_framing_offset(class, 1.0);
+            assert!(ads_pos.iter().all(|c| c.is_finite()) && ads_rot.iter().all(|c| c.is_finite()));
+            assert!(ads_pos[0] >= VIEWMODEL_MIN_FORWARD_OFFSET_UU);
+            assert!(ads_pos[1] < -5.0, "{class:?} ADS must shift left toward screen center: {ads_pos:?}");
+            assert!(ads_pos[2] > 1.5, "{class:?} ADS must raise sight line: {ads_pos:?}");
+
+            // Full sprint lowers weapon (-Z) and tilts muzzle down/inward (-pitch, -yaw, +roll).
+            let (spr_pos, spr_rot) = class_sprint_lower_offset(class, 1.0, 0.5);
+            assert!(spr_pos.iter().all(|c| c.is_finite()) && spr_rot.iter().all(|c| c.is_finite()));
+            assert!(spr_pos[0] >= VIEWMODEL_MIN_FORWARD_OFFSET_UU);
+            assert!(spr_pos[2] < -3.5, "{class:?} sprint must lower viewmodel: {spr_pos:?}");
+            assert!(spr_rot[0] < -0.2, "{class:?} sprint must pitch down: {spr_rot:?}");
+            assert!(spr_rot[1] < -0.2, "{class:?} sprint must yaw inward: {spr_rot:?}");
+        }
+
+        // Distinct classes produce distinct framing profiles (e.g. SniperRifle vs Pistol vs RocketLauncher).
+        assert_ne!(
+            class_ads_framing_offset(WeaponViewmodelClass::SniperRifle, 1.0),
+            class_ads_framing_offset(WeaponViewmodelClass::Pistol, 1.0)
+        );
+        assert_ne!(
+            class_sprint_lower_offset(WeaponViewmodelClass::RocketLauncher, 1.0, 0.0),
+            class_sprint_lower_offset(WeaponViewmodelClass::Smg, 1.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn critically_damped_spring_converges_monotonically_without_overshoot_or_nan() {
+        let mut spring = CriticallyDampedSpring::new(1.0, 14.0);
+        let mut prev = spring.value;
+        for _ in 0..120 {
+            let v = spring.step(0.0, 1.0 / 60.0);
+            assert!(v.is_finite());
+            assert!(v >= 0.0, "critically-damped decay must not overshoot below 0.0, got {v}");
+            assert!(v <= prev + 1e-6, "critically-damped decay must decrease monotonically: {prev} -> {v}");
+            prev = v;
+        }
+        assert_eq!(spring.value, 0.0, "spring must settle cleanly to 0.0");
+
+        // NaN / Inf / negative dt are safe and preserve finiteness.
+        spring.add_impulse(f32::NAN);
+        spring.add_impulse(f32::INFINITY);
+        let v_nan = spring.step(f32::NAN, f32::NAN);
+        let v_neg = spring.step(1.0, -0.5);
+        assert!(v_nan.is_finite() && v_neg.is_finite());
+    }
+
+    #[test]
+    fn feel_controller_handles_equip_raise_reload_dip_recoil_recovery_and_near_plane_safety() {
+        let mut ctrl = ViewmodelFeelController::new(WeaponViewmodelClass::Shotgun);
+        ctrl.trigger_equip_raise();
+        assert!((ctrl.equip_blend() - 1.0).abs() < 1e-5);
+        let (start_pos, start_rot) = ctrl.evaluate_offset();
+        assert!(start_pos[2] < -8.0, "equip start must dip below ready height: {start_pos:?}");
+        assert!(start_rot[0] < -0.35, "equip start must pitch down: {start_rot:?}");
+
+        // Raise over 1.2 s -> settles cleanly to neutral ready pose.
+        for _ in 0..72 {
+            ctrl.step(1.0 / 60.0, 0.0, 0.0, false, 0.0);
+        }
+        assert!(ctrl.equip_blend() < 0.01, "equip raise must settle near 0.0, got {}", ctrl.equip_blend());
+
+        // Reload dip lowers and rolls the weapon, then recovers cleanly once reload finishes.
+        for _ in 0..45 {
+            ctrl.step(1.0 / 60.0, 1.0, 1.0, true, 1.0);
+        }
+        assert!(ctrl.reload_blend() > 0.90);
+        // Reload suppresses ADS and sprint blends.
+        assert!(ctrl.ads_blend() < 0.15 && ctrl.sprint_blend() < 0.15);
+        let (rl_pos, rl_rot) = ctrl.evaluate_offset();
+        assert!(rl_pos[2] < -4.0 && rl_rot[2] > 0.25);
+
+        for _ in 0..90 {
+            ctrl.step(1.0 / 60.0, 0.0, 0.0, false, 0.0);
+        }
+        assert!(ctrl.reload_blend() < 0.01);
+
+        // Recoil pitch/roll/kickback kicks up & back, then smoothly recovers to 0.0 without NaN or near-plane clip.
+        ctrl.apply_recoil_kick(0.18, 0.12, 3.0, 0.0);
+        ctrl.step(1.0 / 60.0, 0.0, 0.0, false, 0.0);
+        let peak_pitch = ctrl.recoil_pitch_rad();
+        let peak_roll = ctrl.recoil_roll_rad();
+        assert!(peak_pitch > 0.05, "recoil pitch kick must register: {peak_pitch}");
+        assert!(peak_roll > 0.02, "recoil roll kick must register: {peak_roll}");
+
+        for _ in 0..120 {
+            ctrl.step(1.0 / 60.0, 0.0, 0.0, false, 0.0);
+            let (p, r) = ctrl.evaluate_offset();
+            assert!(p.iter().all(|c| c.is_finite()) && r.iter().all(|c| c.is_finite()));
+            assert!(p[0] >= VIEWMODEL_MIN_FORWARD_OFFSET_UU);
+        }
+        assert!(ctrl.recoil_pitch_rad().abs() < 1e-4);
+        assert!(ctrl.recoil_roll_rad().abs() < 1e-4);
+
+        // Extreme / NaN inputs never clip past the camera near plane or produce NaN.
+        let (clamped_pos, clamped_rot) = clamp_viewmodel_offset_near_plane_safe(
+            [-999.0, f32::NAN, f32::INFINITY],
+            [f32::NEG_INFINITY, 99.0, f32::NAN],
+        );
+        assert_eq!(clamped_pos[0], VIEWMODEL_MIN_FORWARD_OFFSET_UU);
+        assert_eq!(clamped_pos[1], 0.0);
+        assert_eq!(clamped_pos[2], 0.0);
+        assert_eq!(clamped_rot[0], 0.0);
+        assert_eq!(clamped_rot[1], VIEWMODEL_MAX_ROTATION_RAD);
+        assert_eq!(clamped_rot[2], 0.0);
+
+        let safe_abs = ensure_camera_space_pos_past_near_plane([-10.0, f32::NAN, 5.0], 3.0);
+        assert_eq!(safe_abs, [VIEWMODEL_CAMERA_NEAR_PLANE_UU, 0.0, 5.0]);
+
+        // Combined helper stays finite and near-plane safe with NaN base_feel + active combat pose.
+        ctrl.set_class(WeaponViewmodelClass::SniperRifle, false);
+        for _ in 0..45 {
+            ctrl.step(1.0 / 60.0, 1.0, 0.0, false, 0.0);
+        }
+        let (comb_pos, comb_rot) = combine_feel_with_combat_pose(
+            &ctrl,
+            ([f32::NAN, 100.0, -100.0], [f32::INFINITY, 0.0, 0.0]),
+            CombatViewmodelPose::new(1.0, 0.4, 0.2),
+        );
+        assert!(comb_pos.iter().all(|c| c.is_finite()) && comb_rot.iter().all(|c| c.is_finite()));
+        assert!(comb_pos[0] >= VIEWMODEL_MIN_FORWARD_OFFSET_UU);
     }
 }
