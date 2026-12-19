@@ -304,7 +304,7 @@ fn save_weapon_to_loadout_slot(rec: &SaveWeaponRecord) -> LoadoutSlot {
         stats.burst_interval = finite_f64_or(d.burst_interval, 0.0).max(0.0);
         stats.spread_degrees = finite_f64_or(d.spread_degrees, 0.0).max(0.0);
         stats.clip_size = d.clip_size.filter(|&c| c > 0);
-        stats.shot_cost = d.shot_cost;
+        stats.shot_cost = d.shot_cost.max(0);
         stats.reload_time = d.reload_time.filter(|v| v.is_finite() && *v > 0.0);
         stats.reload_complete_percent = if d.reload_complete_percent.is_finite()
             && d.reload_complete_percent > 0.0

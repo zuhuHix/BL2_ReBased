@@ -4230,81 +4230,43 @@ impl PlayWorld {
                 }
             }
         }
-        // Handle WB-3 grenade mod archetype signals: Bouncing Betty pulses, Singularity pull,
-        // Transfusion heal orbs, and Elemental Nova bursts (UNVERIFIED host stand-in).
-        for pulse in &report.bouncing_betty_pulses {
-            let vfx_elem = match pulse.element {
-                DamageElement::Fire => VfxElement::Fire,
-                DamageElement::Shock => VfxElement::Shock,
-                DamageElement::Corrosive => VfxElement::Corrosive,
-                DamageElement::Slag => VfxElement::Slag,
-                DamageElement::Explosive => VfxElement::Explosive,
-                DamageElement::Normal => VfxElement::Kinetic,
-            };
+        // Handle WB-3 grenade mod archetype signals: Bouncing Betty pop cue, Singularity pull VFX,
+        // and Transfusion heal orbs (`report.detonations` above already handles pulse/nova AoE
+        // damage and primary burst VFX without double-applying; UNVERIFIED host stand-in).
+        for _pulse in &report.bouncing_betty_pulses {
             self.push_audio_cue(PlayAudioCue::GrenadeBounce);
-            self.pending_elemental_bursts
-                .push((pulse.center_uu, vfx_elem, pulse.radius_uu.max(180.0)));
-            let synth_det = crate::projectiles::GrenadeDetonationEvent {
-                pos: pulse.center_uu,
-                blast_radius_uu: pulse.radius_uu,
-                damage: pulse.damage,
-                element: vfx_elem,
-                shake_intensity: 0.25,
-                is_child: true,
-            };
-            let world_targets: Vec<(u64, [f64; 3])> = self
-                .world_encounters
-                .as_ref()
-                .map(|d| {
-                    d.enemies()
-                        .iter()
-                        .filter_map(|(&id, e)| e.is_alive().then_some((id, e.location)))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let world_elem = match vfx_elem {
-                VfxElement::Fire => Some(crate::ai::ElementalDotKind::Fire),
-                VfxElement::Shock => Some(crate::ai::ElementalDotKind::Shock),
-                VfxElement::Corrosive => Some(crate::ai::ElementalDotKind::Corrosive),
-                VfxElement::Slag => Some(crate::ai::ElementalDotKind::Slag),
-                VfxElement::Kinetic | VfxElement::Explosive => None,
-            };
-            for (eid, loc) in world_targets {
-                let dmg = grenade_aoe_damage(&synth_det, [loc[0] as f32, loc[1] as f32, loc[2] as f32]);
-                if dmg > 0.0 {
-                    let _ = self.damage_world_enemy(eid, dmg, world_elem, false, dmg * 0.2, 2.5, Some(loc));
-                }
-            }
         }
         for pull in &report.singularity_pulls {
+            let pulled_positions: Vec<[f32; 3]> = pull
+                .target_impulses
+                .iter()
+                .filter_map(|&(idx, _)| enemy_positions.get(idx).copied())
+                .collect();
             self.pending_maya_vfx.push(MayaVfxEvent::ConvergePull {
                 center: pull.origin,
                 pull_radius_uu: pull.pull_radius_uu,
-                pulled_positions: Vec::new(),
+                pulled_positions,
             });
         }
         let player_eye = self.mover.eye();
         let player_pos_f32 = [player_eye[0] as f32, player_eye[1] as f32, player_eye[2] as f32];
         for trans in &report.transfusion_spawns {
-            let heal = trans.heal_per_orb.max(0.0) * f32::from(trans.orb_count.max(1));
-            self.heal_host_player(heal);
-            self.pending_maya_vfx.push(MayaVfxEvent::SweetReleaseOrbs {
-                origin: trans.origin,
-                target: player_pos_f32,
-                orb_count: usize::from(trans.orb_count.max(1)),
+            let r_sq = trans.blast_radius_uu.max(1.0) * trans.blast_radius_uu.max(1.0);
+            let hit_enemy = enemy_positions.iter().any(|p| {
+                let dx = p[0] - trans.origin[0];
+                let dy = p[1] - trans.origin[1];
+                let dz = p[2] - trans.origin[2];
+                dx * dx + dy * dy + dz * dz <= r_sq
             });
-        }
-        for nova in &report.elemental_novas {
-            let vfx_elem = match nova.element {
-                DamageElement::Fire => VfxElement::Fire,
-                DamageElement::Shock => VfxElement::Shock,
-                DamageElement::Corrosive => VfxElement::Corrosive,
-                DamageElement::Slag => VfxElement::Slag,
-                DamageElement::Explosive => VfxElement::Explosive,
-                DamageElement::Normal => VfxElement::Kinetic,
-            };
-            self.pending_elemental_bursts
-                .push((nova.origin, vfx_elem, nova.nova_radius_uu.max(240.0)));
+            if hit_enemy {
+                let heal = trans.heal_per_orb.max(0.0) * f32::from(trans.orb_count.max(1));
+                self.heal_host_player(heal);
+                self.pending_maya_vfx.push(MayaVfxEvent::SweetReleaseOrbs {
+                    origin: trans.origin,
+                    target: player_pos_f32,
+                    orb_count: usize::from(trans.orb_count.max(1)),
+                });
+            }
         }
     }
 

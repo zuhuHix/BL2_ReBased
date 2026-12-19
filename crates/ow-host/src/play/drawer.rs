@@ -1060,7 +1060,8 @@ impl PlayDrawer {
     pub(super) fn sync_frame_dynamic_lights(&mut self, queue: &wgpu::Queue, eye: [f32; 3]) -> bool {
         let has_static = !self.dynamic_lights.is_empty();
         let has_transient = !self.transient_lights.is_empty();
-        let skinned_needs_seed = (has_static || has_transient)
+        let skinned_needs_seed = self.last_light_upload_count > 0
+            && (has_static || has_transient)
             && self
                 .story_actors
                 .shared_pipelines()
