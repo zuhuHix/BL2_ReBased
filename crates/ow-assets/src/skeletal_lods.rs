@@ -78,8 +78,10 @@
 //! either no entry or one word per material (each zero, the only value seen, refused otherwise), and an array of
 //! exactly four finite floats (the only shape seen). **The last byte read must be the export's last.**
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use ow_core::install;
 use ow_core::num::{pow_f64, sqrt_f64, trunc_i32_f64};
@@ -93,7 +95,7 @@ use crate::animation::{AnimSet, BoundClip};
 use crate::skeletal::{Bone, BoneTransform, Influence, MAX_INFLUENCES, SkeletalMesh, SkinSection, SkinVertex, conjugate};
 use crate::skill_tree::VaultHunterId;
 use crate::texture::{
-    AssetError, GpuTexture, TextureAsset, TextureMip, check, class_name, count, read_texture_for_gpu, read_u16, real,
+    AssetError, GpuTexture, TextureAsset, TextureMip, check, class_name, count, read_texture_for_gpu, real,
 };
 
 /// Standard UE3 property stream byte offset for `SkeletalMesh` and `SkeletalMeshSocket` exports.
@@ -117,10 +119,34 @@ pub const VERTEX_BASE_BYTES: usize = 28;
 pub const VERTEX_INFLUENCE_AT: usize = 8;
 /// The packed-vector checks of a vertex (fitted from the census): a zero vector is shorter than this.
 const PACKED_ZERO: f32 = 0.01;
+const PACKED_ZERO_SQ: f32 = PACKED_ZERO * PACKED_ZERO;
 /// A unit vector's length is within this of 1.
 const PACKED_UNIT: f32 = 0.02;
+const PACKED_UNIT_LOW: f32 = (1.0 - PACKED_UNIT) * (1.0 - PACKED_UNIT);
+const PACKED_UNIT_HIGH: f32 = (1.0 + PACKED_UNIT) * (1.0 + PACKED_UNIT);
 /// The two packed vectors' dot product is at most this far from 0.
 const PACKED_RIGHT_ANGLE: f32 = 0.03;
+/// Exact lookup table for `f32::from(b) / 127.5 - 1.0` over all `u8` values.
+const UNPACK_U8_LUT: [f32; 256] = {
+    let mut lut = [0.0f32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        lut[i] = (i as f32) / 127.5 - 1.0;
+        i += 1;
+    }
+    lut
+};
+/// Exact lookup table for `(f64::from(w) * (1.0 / 255.0)) as f32` over all 8-bit bone weights.
+const WEIGHT_255_LUT: [f32; 256] = {
+    let mut lut = [0.0f32; 256];
+    let inv = 1.0f64 / 255.0f64;
+    let mut i = 0usize;
+    while i < 256 {
+        lut[i] = ((i as f64) * inv) as f32;
+        i += 1;
+    }
+    lut
+};
 /// The UV sets whose halves must be finite (sets 2 and 3 are read unchecked; [`check_vertex`]).
 const CHECKED_UV_SETS: usize = 2;
 /// A bone rotation's squared length lies in `UNIT_LOW..=UNIT_HIGH`: within a thousandth of 1 in length (the census'
@@ -497,20 +523,27 @@ pub fn read_lod_models(
     property_offset: usize,
     typer: &dyn ArrayTyper,
 ) -> Result<SkeletalLodModels, LodCountError> {
-    let (models, _) = read_export_full(package, index, property_offset, typer, false)?;
-    Ok(models)
+    match read_export_full(package, index, property_offset, typer, false)? {
+        ExportReadResult::Models(models) => Ok(models),
+        ExportReadResult::Lod0(_) => Err(misfit(0, "LOD 0 model", 0)),
+    }
+}
+
+enum ExportReadResult {
+    Models(SkeletalLodModels),
+    Lod0(DecodedLod0),
 }
 
 /// Internal full-export reader shared by [`read_lod_models`] and [`read_lod0`]. Every structural oracle of
 /// [`read_lod_models`] runs regardless of `capture_lod0`; when `capture_lod0` is true, LOD 0 geometry, material refs,
-/// and `Sockets` exports are also retained.
+/// and `Sockets` exports are returned directly without cloning `prefix` or `skeleton`.
 fn read_export_full(
     package: &Package,
     index: i32,
     property_offset: usize,
     typer: &dyn ArrayTyper,
     capture_lod0: bool,
-) -> Result<(SkeletalLodModels, Option<DecodedLod0>), LodCountError> {
+) -> Result<ExportReadResult, LodCountError> {
     let Prefix {
         lods: prefix,
         vertex_colors,
@@ -521,14 +554,17 @@ fn read_export_full(
     let mut r = package.reader();
     r.set_pos(prefix.lods_at);
     r.set_limit(prefix.object_end);
-    let mut models = Vec::with_capacity(prefix.lod_count);
+    let mut models = if capture_lod0 { Vec::new() } else { Vec::with_capacity(prefix.lod_count) };
     let mut captured_lod0 = None;
     for lod in 0..prefix.lod_count {
         let (model, captured) = read_model(&mut r, lod, &prefix, vertex_colors, capture_lod0 && lod == 0)?;
-        if lod == 0 {
-            captured_lod0 = captured;
+        if capture_lod0 {
+            if lod == 0 {
+                captured_lod0 = captured;
+            }
+        } else {
+            models.push(model);
         }
-        models.push(model);
     }
     // The bone-name map: one (name, bone) pair per bone, each name the bone's own, each bone once.
     let entries = count(&mut r, 12)?;
@@ -574,22 +610,22 @@ fn read_export_full(
         return Err(LodCountError::Leftover { bytes: prefix.object_end.saturating_sub(r.pos()) });
     }
     let skeleton = name_bones(package, skeleton)?;
-    let decoded_lod0 = if let Some(raw) = captured_lod0 {
+    if capture_lod0 {
+        let raw = captured_lod0.ok_or_else(|| misfit(0, "LOD 0 model", 0))?;
         let sockets = read_sockets(package, &socket_refs, property_offset, typer)?;
-        Some(DecodedLod0 {
-            prefix: prefix.clone(),
+        Ok(ExportReadResult::Lod0(DecodedLod0 {
+            prefix,
             material_refs,
-            skeleton: skeleton.clone(),
+            skeleton,
             sections: raw.sections,
             indices: raw.indices,
             chunks: raw.chunks,
             vertices: raw.vertices,
             sockets,
-        })
+        }))
     } else {
-        None
-    };
-    Ok((SkeletalLodModels { prefix, models, skeleton }, decoded_lod0))
+        Ok(ExportReadResult::Models(SkeletalLodModels { prefix, models, skeleton }))
+    }
 }
 
 /// The text length of name-table entry `(index, number)`: the entry's own, plus `_` and the digits of `number - 1`
@@ -635,81 +671,178 @@ fn bone(index: u16, lod: usize, prefix: &SkeletalLods, field: &'static str) -> R
 }
 
 /// A packed unit-vector byte as a number in -1..=1 (`b / 127.5 - 1`).
+#[inline]
 fn unpack(b: u8) -> f32 {
-    f32::from(b) / 127.5 - 1.0
+    UNPACK_U8_LUT[usize::from(b)]
 }
 
 /// The three packed components at `v[at..at + 3]`, and their squared length (compared against squared bounds, so
 /// no root is taken: rule N3 keeps float functions in `ow_core::num`).
+#[inline]
 fn packed_vector(v: &[u8], at: usize) -> ([f32; 3], f32) {
     let x = [unpack(v[at]), unpack(v[at + 1]), unpack(v[at + 2])];
     (x, x[0] * x[0] + x[1] * x[1] + x[2] * x[2])
 }
 
 /// A half-precision float's bits hold a finite number (its exponent bits are not all set).
+#[inline]
 fn finite_half(bits: u16) -> bool {
     bits & 0x7C00 != 0x7C00
 }
 
-/// One vertex of the GPU-skin buffer, every field decoded (module documentation, item 8). The meanings are fitted
-/// from the census and UNVERIFIED; the checks are the oracles that fit holds to in every census vertex.
-fn check_vertex(v: &[u8], lod: usize, map: usize, uv_sets: usize, prefix: &SkeletalLods) -> Result<(), LodCountError> {
+/// Validates one vertex of the GPU-skin buffer (module documentation, item 8) without retaining fields.
+/// Every check and error order matches the census structural oracles identically.
+#[inline]
+fn check_vertex(
+    v: &[u8],
+    lod: usize,
+    map: usize,
+    checked_uv_sets: usize,
+    bounds_origin: [f32; 3],
+    bounds_limit: [f32; 3],
+) -> Result<(), LodCountError> {
+    let head = &v[..VERTEX_BASE_BYTES];
     // Bytes 0-7: two packed vectors (by fit, the tangent basis' X and Z), each unit length or a zero vector, at right
     // angles; byte 3 is 127 or 128, byte 7 (by fit, the basis' sign) 0 or 255.
-    let (x, x_square) = packed_vector(v, 0);
-    let (z, z_square) = packed_vector(v, 4);
-    let (unit_low, unit_high) = ((1.0 - PACKED_UNIT) * (1.0 - PACKED_UNIT), (1.0 + PACKED_UNIT) * (1.0 + PACKED_UNIT));
-    for (square, field) in [(x_square, "vertex packed vector X"), (z_square, "vertex packed vector Z")] {
-        let zero = square < PACKED_ZERO * PACKED_ZERO;
-        if !(zero || (unit_low..=unit_high).contains(&square)) {
-            return Err(misfit(lod, field, (square * 1000.0) as i64));
-        }
+    let (x, x_square) = packed_vector(head, 0);
+    let (z, z_square) = packed_vector(head, 4);
+    if !(x_square < PACKED_ZERO_SQ || (PACKED_UNIT_LOW..=PACKED_UNIT_HIGH).contains(&x_square)) {
+        return Err(misfit(lod, "vertex packed vector X", (x_square * 1000.0) as i64));
+    }
+    if !(z_square < PACKED_ZERO_SQ || (PACKED_UNIT_LOW..=PACKED_UNIT_HIGH).contains(&z_square)) {
+        return Err(misfit(lod, "vertex packed vector Z", (z_square * 1000.0) as i64));
     }
     let dot = x[0] * z[0] + x[1] * z[1] + x[2] * z[2];
     if dot.abs() > PACKED_RIGHT_ANGLE {
         return Err(misfit(lod, "vertex packed vectors' angle", (dot * 1000.0) as i64));
     }
-    if v[3] != 127 && v[3] != 128 {
-        return Err(misfit(lod, "vertex byte 3", i64::from(v[3])));
+    if head[3] != 127 && head[3] != 128 {
+        return Err(misfit(lod, "vertex byte 3", i64::from(head[3])));
     }
-    if v[7] != 0 && v[7] != 255 {
-        return Err(misfit(lod, "vertex byte 7", i64::from(v[7])));
+    if head[7] != 0 && head[7] != 255 {
+        return Err(misfit(lod, "vertex byte 7", i64::from(head[7])));
     }
     // Bytes 8-15: the influences. The weights sum to 255, and every weighted index names an entry of the chunk's
     // bone map.
-    let at = VERTEX_INFLUENCE_AT;
-    let (bones, weights) = (&v[at..at + 4], &v[at + 4..at + 8]);
-    let total: u32 = weights.iter().map(|&w| u32::from(w)).sum();
+    let total = u32::from(head[12]) + u32::from(head[13]) + u32::from(head[14]) + u32::from(head[15]);
     if total != 255 {
         return Err(misfit(lod, "vertex weight total", i64::from(total)));
     }
-    if let Some(k) = (0..4).find(|&k| weights[k] > 0 && usize::from(bones[k]) >= map) {
-        return Err(misfit(lod, "vertex bone index", i64::from(bones[k])));
-    }
-    // Bytes 16-27: the position, three finite floats inside the mesh's bounds (origin plus or minus the extent, with
-    // a slack of a thousandth of the largest extent, at least a thousandth of a unit).
-    let o = &prefix.bounds_origin;
-    let e = &prefix.bounds_extent;
-    let slack = 1e-3 * e.iter().fold(1.0f32, |m, &x| m.max(x));
-    for axis in 0..3 {
-        let p = f32::from_le_bytes([v[16 + 4 * axis], v[17 + 4 * axis], v[18 + 4 * axis], v[19 + 4 * axis]]);
-        if !p.is_finite() || (p - o[axis]).abs() > e[axis] + slack {
-            return Err(misfit(lod, "vertex position", axis as i64));
+    for k in 0..4 {
+        if head[12 + k] > 0 && usize::from(head[8 + k]) >= map {
+            return Err(misfit(lod, "vertex bone index", i64::from(head[8 + k])));
         }
+    }
+    // Bytes 16-27: the position, three finite floats inside the mesh's bounds.
+    let p0 = f32::from_le_bytes([head[16], head[17], head[18], head[19]]);
+    if !p0.is_finite() || (p0 - bounds_origin[0]).abs() > bounds_limit[0] {
+        return Err(misfit(lod, "vertex position", 0));
+    }
+    let p1 = f32::from_le_bytes([head[20], head[21], head[22], head[23]]);
+    if !p1.is_finite() || (p1 - bounds_origin[1]).abs() > bounds_limit[1] {
+        return Err(misfit(lod, "vertex position", 1));
+    }
+    let p2 = f32::from_le_bytes([head[24], head[25], head[26], head[27]]);
+    if !p2.is_finite() || (p2 - bounds_origin[2]).abs() > bounds_limit[2] {
+        return Err(misfit(lod, "vertex position", 2));
     }
     // Bytes 28 on: one pair of 16-bit values per UV set. Sets 0 and 1 are finite half floats. Sets 2 and 3 are read
     // as fixed-width 16-bit pairs with no check: in three composite (gestalt) meshes of the census they hold values
     // that are not finite halves, so their meaning there is not settled.
-    for set in 0..uv_sets {
-        for half in 0..2 {
-            let at = VERTEX_BASE_BYTES + 4 * set + 2 * half;
-            let bits = u16::from_le_bytes([v[at], v[at + 1]]);
-            if set < CHECKED_UV_SETS && !finite_half(bits) {
-                return Err(misfit(lod, "vertex UV", set as i64));
-            }
+    for set in 0..checked_uv_sets {
+        let off = VERTEX_BASE_BYTES + 4 * set;
+        let u_bits = u16::from_le_bytes([v[off], v[off + 1]]);
+        let v_bits = u16::from_le_bytes([v[off + 2], v[off + 3]]);
+        if !finite_half(u_bits) || !finite_half(v_bits) {
+            return Err(misfit(lod, "vertex UV", set as i64));
         }
     }
     Ok(())
+}
+
+/// Validates and decodes one LOD 0 GPU-skin vertex in a single pass, reusing the unpacked tangent Z,
+/// position, influences, and checked half-float UV bits without redundant parsing.
+#[inline]
+fn check_and_decode_lod0_vertex(
+    v: &[u8],
+    lod: usize,
+    map: usize,
+    uv_sets: usize,
+    bounds_origin: [f32; 3],
+    bounds_limit: [f32; 3],
+) -> Result<Lod0Vertex, LodCountError> {
+    let head = &v[..VERTEX_BASE_BYTES + 4];
+    let (x, x_square) = packed_vector(head, 0);
+    let (z, z_square) = packed_vector(head, 4);
+    if !(x_square < PACKED_ZERO_SQ || (PACKED_UNIT_LOW..=PACKED_UNIT_HIGH).contains(&x_square)) {
+        return Err(misfit(lod, "vertex packed vector X", (x_square * 1000.0) as i64));
+    }
+    let tangent_z_zero = z_square < PACKED_ZERO_SQ;
+    if !(tangent_z_zero || (PACKED_UNIT_LOW..=PACKED_UNIT_HIGH).contains(&z_square)) {
+        return Err(misfit(lod, "vertex packed vector Z", (z_square * 1000.0) as i64));
+    }
+    let dot = x[0] * z[0] + x[1] * z[1] + x[2] * z[2];
+    if dot.abs() > PACKED_RIGHT_ANGLE {
+        return Err(misfit(lod, "vertex packed vectors' angle", (dot * 1000.0) as i64));
+    }
+    if head[3] != 127 && head[3] != 128 {
+        return Err(misfit(lod, "vertex byte 3", i64::from(head[3])));
+    }
+    if head[7] != 0 && head[7] != 255 {
+        return Err(misfit(lod, "vertex byte 7", i64::from(head[7])));
+    }
+    let bone_indices = [head[8], head[9], head[10], head[11]];
+    let bone_weights = [head[12], head[13], head[14], head[15]];
+    let total = u32::from(bone_weights[0])
+        + u32::from(bone_weights[1])
+        + u32::from(bone_weights[2])
+        + u32::from(bone_weights[3]);
+    if total != 255 {
+        return Err(misfit(lod, "vertex weight total", i64::from(total)));
+    }
+    for k in 0..4 {
+        if bone_weights[k] > 0 && usize::from(bone_indices[k]) >= map {
+            return Err(misfit(lod, "vertex bone index", i64::from(bone_indices[k])));
+        }
+    }
+    let p0 = f32::from_le_bytes([head[16], head[17], head[18], head[19]]);
+    if !p0.is_finite() || (p0 - bounds_origin[0]).abs() > bounds_limit[0] {
+        return Err(misfit(lod, "vertex position", 0));
+    }
+    let p1 = f32::from_le_bytes([head[20], head[21], head[22], head[23]]);
+    if !p1.is_finite() || (p1 - bounds_origin[1]).abs() > bounds_limit[1] {
+        return Err(misfit(lod, "vertex position", 1));
+    }
+    let p2 = f32::from_le_bytes([head[24], head[25], head[26], head[27]]);
+    if !p2.is_finite() || (p2 - bounds_origin[2]).abs() > bounds_limit[2] {
+        return Err(misfit(lod, "vertex position", 2));
+    }
+    let u0_bits = u16::from_le_bytes([head[28], head[29]]);
+    let v0_bits = u16::from_le_bytes([head[30], head[31]]);
+    if !finite_half(u0_bits) || !finite_half(v0_bits) {
+        return Err(misfit(lod, "vertex UV", 0));
+    }
+    let uv0 = [decode_half_finite(u0_bits), decode_half_finite(v0_bits)];
+    let uv1 = if uv_sets >= 2 {
+        let uv1_bytes = &v[VERTEX_BASE_BYTES + 4..VERTEX_BASE_BYTES + 8];
+        let u1_bits = u16::from_le_bytes([uv1_bytes[0], uv1_bytes[1]]);
+        let v1_bits = u16::from_le_bytes([uv1_bytes[2], uv1_bytes[3]]);
+        if !finite_half(u1_bits) || !finite_half(v1_bits) {
+            return Err(misfit(lod, "vertex UV", 1));
+        }
+        [decode_half_finite(u1_bits), decode_half_finite(v1_bits)]
+    } else {
+        uv0
+    };
+    Ok(Lod0Vertex {
+        tangent_z: z,
+        tangent_z_zero,
+        bone_indices,
+        bone_weights,
+        position: [p0, p1, p2],
+        uv0,
+        uv1,
+    })
 }
 
 /// One LOD model (module documentation, "The LOD models"). When `capture` is true, retains the decoded sections,
@@ -726,18 +859,19 @@ fn read_model(
     if sections == 0 {
         return Err(misfit(lod, "section count", 0));
     }
+    let section_bytes = r.take(sections * SECTION_BYTES)?;
     let mut triangles = 0usize;
     let mut spans = Vec::with_capacity(sections);
     let mut captured_sections = if capture { Vec::with_capacity(sections) } else { Vec::new() };
-    for _ in 0..sections {
+    for s in section_bytes.chunks_exact(SECTION_BYTES) {
         // The material index is not checked: a placeholder cube in the census holds 255 against one material.
-        let material_index = read_u16(r)?;
-        let chunk_u16 = read_u16(r)?;
+        let material_index = u16::from_le_bytes([s[0], s[1]]);
+        let chunk_u16 = u16::from_le_bytes([s[2], s[3]]);
         let chunk = usize::from(chunk_u16);
-        let first = r.u32()? as usize;
-        let tris = r.u32()? as usize;
+        let first = u32::from_le_bytes([s[4], s[5], s[6], s[7]]) as usize;
+        let tris = u32::from_le_bytes([s[8], s[9], s[10], s[11]]) as usize;
         triangles = triangles.checked_add(tris).ok_or(misfit(lod, "section triangle count", tris as i64))?;
-        let sort = byte(r)?;
+        let sort = s[12];
         spans.push((chunk, first, tris));
         if capture {
             captured_sections.push(Lod0Section {
@@ -749,7 +883,8 @@ fn read_model(
             });
         }
     }
-    // 2. The index buffer, every index decoded.
+    // 2. The index buffer, every index decoded (into `Vec<u32>` when capturing LOD 0; validated directly
+    // from the zero-copy byte slice otherwise).
     let access = r.u32()?;
     if access > 1 {
         return Err(misfit(lod, "index CPU-access word", i64::from(access)));
@@ -762,23 +897,29 @@ fn read_model(
     if stride != u32::from(width) {
         return Err(misfit(lod, "index stride", i64::from(stride)));
     }
-    let count_of_indices = count(r, usize::from(width))?;
+    let width_usize = usize::from(width);
+    let count_of_indices = count(r, width_usize)?;
     if Some(count_of_indices) != triangles.checked_mul(3) {
         return Err(misfit(lod, "index count", count_of_indices as i64));
     }
-    let mut indices = Vec::with_capacity(count_of_indices);
+    let index_bytes = r.take(count_of_indices * width_usize)?;
     let mut captured_indices = if capture { Vec::with_capacity(count_of_indices) } else { Vec::new() };
-    for _ in 0..count_of_indices {
-        let raw = if width == 2 { u32::from(read_u16(r)?) } else { r.u32()? };
-        indices.push(raw as usize);
-        if capture {
-            captured_indices.push(raw);
+    if capture {
+        if width == 2 {
+            for b in index_bytes.chunks_exact(2) {
+                captured_indices.push(u32::from(u16::from_le_bytes([b[0], b[1]])));
+            }
+        } else {
+            for b in index_bytes.chunks_exact(4) {
+                captured_indices.push(u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+            }
         }
     }
     // 3. The active bones.
     let active = count(r, 2)?;
-    for _ in 0..active {
-        bone(read_u16(r)?, lod, prefix, "active bone")?;
+    let active_bytes = r.take(active * 2)?;
+    for b in active_bytes.chunks_exact(2) {
+        bone(u16::from_le_bytes([b[0], b[1]]), lod, prefix, "active bone")?;
     }
     // 4. The chunks, each starting where the one before ends: (first vertex, vertex count, bone map length).
     let chunk_count = count(r, CHUNK_MIN_BYTES)?;
@@ -797,12 +938,13 @@ fn read_model(
             }
         }
         let map = count(r, 2)?;
+        let map_bytes = r.take(map * 2)?;
         let mut bone_map = if capture { Vec::with_capacity(map) } else { Vec::new() };
-        for _ in 0..map {
-            let b = read_u16(r)?;
-            bone(b, lod, prefix, "chunk bone map entry")?;
+        for b in map_bytes.chunks_exact(2) {
+            let entry = u16::from_le_bytes([b[0], b[1]]);
+            bone(entry, lod, prefix, "chunk bone map entry")?;
             if capture {
-                bone_map.push(b);
+                bone_map.push(entry);
             }
         }
         let mut own = 0usize;
@@ -827,20 +969,66 @@ fn read_model(
     }
     // The sections against the index buffer and the chunks (review r1 of #673, item 3): each span fits the index
     // buffer, with checked arithmetic, and every index it covers names a vertex of the section's own chunk.
+    let mut prev_span_end = 0usize;
+    let mut spans_partition_all = true;
     for &(chunk, first, tris) in &spans {
         let Some(&(chunk_first, chunk_vertices, _)) = chunks.get(chunk) else {
             return Err(misfit(lod, "section chunk", chunk as i64));
         };
-        let end = tris.checked_mul(3).and_then(|n| first.checked_add(n)).filter(|&e| e <= indices.len());
+        let end = tris.checked_mul(3).and_then(|n| first.checked_add(n)).filter(|&e| e <= count_of_indices);
         let Some(end) = end else {
             return Err(misfit(lod, "section index span", first as i64));
         };
-        if let Some(&i) = indices[first..end].iter().find(|&&i| i < chunk_first || i - chunk_first >= chunk_vertices) {
-            return Err(misfit(lod, "section index", i as i64));
+        if capture {
+            for &raw in &captured_indices[first..end] {
+                let i = raw as usize;
+                if i < chunk_first || i - chunk_first >= chunk_vertices {
+                    return Err(misfit(lod, "section index", i as i64));
+                }
+            }
+        } else if width == 2 {
+            for b in index_bytes[first * 2..end * 2].chunks_exact(2) {
+                let i = usize::from(u16::from_le_bytes([b[0], b[1]]));
+                if i < chunk_first || i - chunk_first >= chunk_vertices {
+                    return Err(misfit(lod, "section index", i as i64));
+                }
+            }
+        } else {
+            for b in index_bytes[first * 4..end * 4].chunks_exact(4) {
+                let i = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize;
+                if i < chunk_first || i - chunk_first >= chunk_vertices {
+                    return Err(misfit(lod, "section index", i as i64));
+                }
+            }
+        }
+        if first == prev_span_end {
+            prev_span_end = end;
+        } else {
+            spans_partition_all = false;
         }
     }
-    if let Some(&i) = indices.iter().find(|&&i| i >= vertices) {
-        return Err(misfit(lod, "index", i as i64));
+    // Every index inside a validated chunk span already satisfies `i < chunk_first + chunk_vertices <= vertices`,
+    // so the whole-buffer vertex-range sweep is only needed when section spans do not partition `0..count_of_indices`.
+    if !(spans_partition_all && prev_span_end == count_of_indices) {
+        if capture {
+            if let Some(&i) = captured_indices.iter().find(|&&i| (i as usize) >= vertices) {
+                return Err(misfit(lod, "index", i64::from(i)));
+            }
+        } else if width == 2 {
+            for b in index_bytes.chunks_exact(2) {
+                let i = usize::from(u16::from_le_bytes([b[0], b[1]]));
+                if i >= vertices {
+                    return Err(misfit(lod, "index", i as i64));
+                }
+            }
+        } else {
+            for b in index_bytes.chunks_exact(4) {
+                let i = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize;
+                if i >= vertices {
+                    return Err(misfit(lod, "index", i as i64));
+                }
+            }
+        }
     }
     // 5. An unidentified word (not checked), then the vertex count.
     r.u32()?;
@@ -850,8 +1038,9 @@ fn read_model(
     }
     // 6. The required bones, one byte each.
     let required = count(r, 1)?;
-    for _ in 0..required {
-        bone(u16::from(byte(r)?), lod, prefix, "required bone")?;
+    let req_bytes = r.take(required)?;
+    for &b in req_bytes {
+        bone(u16::from(b), lod, prefix, "required bone")?;
     }
     // 7. A bulk-data block: flags, element count, size, and its own position in the package. It must be empty (the
     // only state seen): its elements are not decoded (review r1 of #673, item 2).
@@ -898,13 +1087,39 @@ fn read_model(
     }
     // Each vertex decoded field by field (fitted, UNVERIFIED meanings; reviews r1 and r2 of #673): module
     // documentation, item 8.
+    let vertex_bytes = r.take(vertices * stride)?;
+    let bounds_origin = prefix.bounds_origin;
+    let bounds_extent = prefix.bounds_extent;
+    let bounds_slack = 1e-3 * 1.0f32.max(bounds_extent[0]).max(bounds_extent[1]).max(bounds_extent[2]);
+    let bounds_limit = [
+        bounds_extent[0] + bounds_slack,
+        bounds_extent[1] + bounds_slack,
+        bounds_extent[2] + bounds_slack,
+    ];
+    let checked_uv_sets = uv_sets.min(CHECKED_UV_SETS);
     let mut captured_vertices = if capture { Vec::with_capacity(vertices) } else { Vec::new() };
-    for &(_, own, map) in &chunks {
-        for _ in 0..own {
-            let vertex = r.take(stride)?;
-            check_vertex(vertex, lod, map, uv_sets, prefix)?;
-            if capture {
-                captured_vertices.push(decode_lod0_vertex(vertex, uv_sets)?);
+    let mut remaining_vertices = vertex_bytes;
+    if capture {
+        for &(_, own, map) in &chunks {
+            let (chunk_slice, rest) = remaining_vertices.split_at(own * stride);
+            remaining_vertices = rest;
+            for vertex in chunk_slice.chunks_exact(stride) {
+                captured_vertices.push(check_and_decode_lod0_vertex(
+                    vertex,
+                    lod,
+                    map,
+                    uv_sets,
+                    bounds_origin,
+                    bounds_limit,
+                )?);
+            }
+        }
+    } else {
+        for &(_, own, map) in &chunks {
+            let (chunk_slice, rest) = remaining_vertices.split_at(own * stride);
+            remaining_vertices = rest;
+            for vertex in chunk_slice.chunks_exact(stride) {
+                check_vertex(vertex, lod, map, checked_uv_sets, bounds_origin, bounds_limit)?;
             }
         }
     }
@@ -916,9 +1131,7 @@ fn read_model(
         if stride != 4 || colours != vertices {
             return Err(misfit(lod, "colour buffer count", colours as i64));
         }
-        for _ in 0..colours {
-            r.u32()?;
-        }
+        r.skip(colours * 4)?;
     }
     // 10. The trailing count.
     let trailing = r.i32()?;
@@ -1091,8 +1304,10 @@ pub fn read_lod0(
     property_offset: usize,
     typer: &dyn ArrayTyper,
 ) -> Result<DecodedLod0, LodCountError> {
-    let (_, decoded) = read_export_full(package, export_index, property_offset, typer, true)?;
-    decoded.ok_or_else(|| misfit(0, "LOD 0 model", 0))
+    match read_export_full(package, export_index, property_offset, typer, true)? {
+        ExportReadResult::Lod0(decoded) => Ok(decoded),
+        ExportReadResult::Models(_) => Err(misfit(0, "LOD 0 model", 0)),
+    }
 }
 
 /// Decodes a `SkeletalMesh` export's LOD 0 directly into a [`NativeSkeletalMesh`] using the standard UE3 property
@@ -1110,7 +1325,45 @@ pub fn lod0_to_skeletal_mesh_with_offset(
     typer: &dyn ArrayTyper,
 ) -> Result<NativeSkeletalMesh, LodCountError> {
     let decoded = read_lod0(package, export_index, property_offset, typer)?;
-    to_skeletal_mesh(package, &decoded)
+    into_skeletal_mesh(package, decoded)
+}
+
+/// Converts an owned [`DecodedLod0`] into a [`NativeSkeletalMesh`] without cloning bone names, indices, or sockets.
+fn into_skeletal_mesh(package: &Package, decoded: DecodedLod0) -> Result<NativeSkeletalMesh, LodCountError> {
+    if decoded.skeleton.is_empty() {
+        return Err(LodCountError::Asset(AssetError::NegativeCount));
+    }
+    let material_paths = resolve_material_paths(package, &decoded.material_refs)?;
+    let mut bones = Vec::with_capacity(decoded.skeleton.len());
+    for (bone_idx, b) in decoded.skeleton.into_iter().enumerate() {
+        if !b.rotation.iter().all(|c| c.is_finite()) || !b.position.iter().all(|c| c.is_finite()) {
+            return Err(LodCountError::NonFinite { bone: bone_idx });
+        }
+        let rot = normalize_quat(b.rotation).ok_or(LodCountError::NotUnit { bone: bone_idx })?;
+        bones.push(Bone::new(b.name, b.parent, BoneTransform::new(rot, b.position)));
+    }
+    let (vertices, normals, sections) = build_skeletal_mesh_geometry(
+        &decoded.chunks,
+        &decoded.vertices,
+        &decoded.indices,
+        &decoded.sections,
+        bones.len(),
+    )?;
+    let mesh = SkeletalMesh::new(
+        bones,
+        vertices,
+        decoded.indices,
+        sections,
+        material_paths.clone(),
+    );
+    Ok(NativeSkeletalMesh {
+        mesh,
+        normals,
+        material_paths,
+        sockets: decoded.sockets,
+        bounds_origin: decoded.prefix.bounds_origin,
+        bounds_extent: decoded.prefix.bounds_extent,
+    })
 }
 
 /// Converts a validated [`DecodedLod0`] into a [`NativeSkeletalMesh`], resolving material paths from `package`,
@@ -1121,14 +1374,7 @@ pub fn to_skeletal_mesh(package: &Package, decoded: &DecodedLod0) -> Result<Nati
     if decoded.skeleton.is_empty() {
         return Err(LodCountError::Asset(AssetError::NegativeCount));
     }
-    let mut material_paths = Vec::with_capacity(decoded.material_refs.len());
-    for &mat_ref in &decoded.material_refs {
-        if mat_ref != 0 {
-            material_paths.push(package.path_of(mat_ref)?);
-        } else {
-            material_paths.push(String::from("None"));
-        }
-    }
+    let material_paths = resolve_material_paths(package, &decoded.material_refs)?;
 
     // RefBone.rotation already matches ow_assets::skeletal::BoneTransform.rotation directly across all 106 census
     // meshes (1,398 bones, decision 2026-11-25-27); only unit-normalize for clean f32 length.
@@ -1145,112 +1391,13 @@ pub fn to_skeletal_mesh(package: &Package, decoded: &DecodedLod0) -> Result<Nati
         ));
     }
 
-    // Validate chunk coverage and build SkinVertices + unpacked normals.
-    let vertex_count = decoded.vertices.len();
-    let mut covered = 0usize;
-    let mut vertices = Vec::with_capacity(vertex_count);
-    let mut normals = Vec::with_capacity(vertex_count);
-    let mut zero_normal_flags = Vec::with_capacity(vertex_count);
-    let mut needs_face_normals = false;
-
-    for chunk in &decoded.chunks {
-        if chunk.first_vertex != covered {
-            return Err(misfit(0, "chunk first vertex", chunk.first_vertex as i64));
-        }
-        let chunk_end = chunk
-            .first_vertex
-            .checked_add(chunk.vertex_count)
-            .filter(|&e| e <= vertex_count)
-            .ok_or_else(|| misfit(0, "chunk vertex count", chunk.vertex_count as i64))?;
-        for vi in chunk.first_vertex..chunk_end {
-            let v = &decoded.vertices[vi];
-            if !v.position.iter().all(|c| c.is_finite()) {
-                return Err(misfit(0, "vertex position", vi as i64));
-            }
-            if !v.uv0.iter().all(|c| c.is_finite()) {
-                return Err(misfit(0, "vertex UV", 0));
-            }
-            if !v.uv1.iter().all(|c| c.is_finite()) {
-                return Err(misfit(0, "vertex UV", 1));
-            }
-            let total_u32: u32 = v.bone_weights.iter().map(|&w| u32::from(w)).sum();
-            if total_u32 == 0 {
-                return Err(misfit(0, "vertex weight total", 0));
-            }
-            let mut influences: Vec<Influence> = Vec::with_capacity(MAX_INFLUENCES);
-            let inv_total = 1.0f64 / f64::from(total_u32);
-            for k in 0..MAX_INFLUENCES {
-                let raw_w = v.bone_weights[k];
-                if raw_w == 0 {
-                    continue;
-                }
-                let local_bone = usize::from(v.bone_indices[k]);
-                let &skel_u16 = chunk
-                    .bone_map
-                    .get(local_bone)
-                    .ok_or_else(|| misfit(0, "vertex bone index", i64::from(v.bone_indices[k])))?;
-                let skel_bone = usize::from(skel_u16);
-                if skel_bone >= bones.len() {
-                    return Err(misfit(0, "chunk bone map entry", i64::from(skel_u16)));
-                }
-                let w = (f64::from(raw_w) * inv_total) as f32;
-                if let Some(existing) = influences.iter_mut().find(|inf| inf.bone == skel_bone) {
-                    existing.weight += w;
-                } else {
-                    influences.push(Influence::new(skel_bone, w));
-                }
-            }
-            vertices.push(SkinVertex::new(v.position, v.uv0, vi, influences).with_uv1(v.uv1));
-
-            if v.tangent_z_zero {
-                needs_face_normals = true;
-                normals.push([0.0, 0.0, 0.0]);
-                zero_normal_flags.push(true);
-            } else if let Some(unit) = normalize_vec3(v.tangent_z) {
-                normals.push(unit);
-                zero_normal_flags.push(false);
-            } else {
-                needs_face_normals = true;
-                normals.push([0.0, 0.0, 0.0]);
-                zero_normal_flags.push(true);
-            }
-        }
-        covered = chunk_end;
-    }
-    if covered != vertex_count {
-        return Err(misfit(0, "vertex buffer count", vertex_count as i64));
-    }
-
-    if decoded.indices.len() % 3 != 0 {
-        return Err(misfit(0, "index count", decoded.indices.len() as i64));
-    }
-    for &idx in &decoded.indices {
-        if (idx as usize) >= vertex_count {
-            return Err(misfit(0, "index", i64::from(idx)));
-        }
-    }
-
-    let mut sections = Vec::with_capacity(decoded.sections.len());
-    for s in &decoded.sections {
-        let end = s
-            .triangle_count
-            .checked_mul(3)
-            .and_then(|n| s.first_index.checked_add(n))
-            .filter(|&e| e <= decoded.indices.len())
-            .ok_or_else(|| misfit(0, "section index span", s.first_index as i64))?;
-        let _ = end;
-        sections.push(SkinSection::new(
-            usize::from(s.material_index),
-            s.first_index,
-            s.triangle_count,
-        ));
-    }
-
-    // Native UE3 LOD 0 indices are already in game winding order (no corner swap; ActorX .psk only swaps corners to
-    // undo UModel's Y-mirror export). Fill any zero packed normals using UE3 outward face normals (-(e1 x e2)).
-    if needs_face_normals {
-        fill_zero_normals(&vertices, &decoded.indices, &zero_normal_flags, &mut normals);
-    }
+    let (vertices, normals, sections) = build_skeletal_mesh_geometry(
+        &decoded.chunks,
+        &decoded.vertices,
+        &decoded.indices,
+        &decoded.sections,
+        bones.len(),
+    )?;
 
     let mesh = SkeletalMesh::new(
         bones,
@@ -1269,54 +1416,191 @@ pub fn to_skeletal_mesh(package: &Package, decoded: &DecodedLod0) -> Result<Nati
     })
 }
 
-/// Decodes one already-validated LOD 0 vertex slice into [`Lod0Vertex`].
-fn decode_lod0_vertex(v: &[u8], uv_sets: usize) -> Result<Lod0Vertex, LodCountError> {
-    let (z, z_square) = packed_vector(v, 4);
-    let tangent_z_zero = z_square < PACKED_ZERO * PACKED_ZERO;
-    let at = VERTEX_INFLUENCE_AT;
-    let bone_indices = [v[at], v[at + 1], v[at + 2], v[at + 3]];
-    let bone_weights = [v[at + 4], v[at + 5], v[at + 6], v[at + 7]];
-    let position = [
-        f32::from_le_bytes([v[16], v[17], v[18], v[19]]),
-        f32::from_le_bytes([v[20], v[21], v[22], v[23]]),
-        f32::from_le_bytes([v[24], v[25], v[26], v[27]]),
-    ];
-    let u0_bits = u16::from_le_bytes([v[VERTEX_BASE_BYTES], v[VERTEX_BASE_BYTES + 1]]);
-    let v0_bits = u16::from_le_bytes([v[VERTEX_BASE_BYTES + 2], v[VERTEX_BASE_BYTES + 3]]);
-    let uv0 = [decode_half(u0_bits)?, decode_half(v0_bits)?];
-    let uv1 = if uv_sets >= 2 {
-        let off = VERTEX_BASE_BYTES + 4;
-        let u1_bits = u16::from_le_bytes([v[off], v[off + 1]]);
-        let v1_bits = u16::from_le_bytes([v[off + 2], v[off + 3]]);
-        [decode_half(u1_bits)?, decode_half(v1_bits)?]
+fn resolve_material_paths(package: &Package, material_refs: &[i32]) -> Result<Vec<String>, LodCountError> {
+    let mut material_paths = Vec::with_capacity(material_refs.len());
+    for &mat_ref in material_refs {
+        if mat_ref != 0 {
+            material_paths.push(package.path_of(mat_ref)?);
+        } else {
+            material_paths.push(String::from("None"));
+        }
+    }
+    Ok(material_paths)
+}
+
+#[allow(clippy::type_complexity)]
+fn build_skeletal_mesh_geometry(
+    chunks: &[Lod0Chunk],
+    decoded_vertices: &[Lod0Vertex],
+    indices: &[u32],
+    decoded_sections: &[Lod0Section],
+    bones_len: usize,
+) -> Result<(Vec<SkinVertex>, Vec<[f32; 3]>, Vec<SkinSection>), LodCountError> {
+    // Validate chunk coverage and build SkinVertices + unpacked normals.
+    let vertex_count = decoded_vertices.len();
+    let mut covered = 0usize;
+    let mut vertices = Vec::with_capacity(vertex_count);
+    let mut normals = Vec::with_capacity(vertex_count);
+    // Lazily allocated only if at least one vertex has a zero/non-normalizable packed tangent Z.
+    let mut zero_normal_flags: Vec<bool> = Vec::new();
+
+    for chunk in chunks {
+        if chunk.first_vertex != covered {
+            return Err(misfit(0, "chunk first vertex", chunk.first_vertex as i64));
+        }
+        let chunk_end = chunk
+            .first_vertex
+            .checked_add(chunk.vertex_count)
+            .filter(|&e| e <= vertex_count)
+            .ok_or_else(|| misfit(0, "chunk vertex count", chunk.vertex_count as i64))?;
+        let bone_map = chunk.bone_map.as_slice();
+        let bone_map_all_valid = bone_map.iter().all(|&b| usize::from(b) < bones_len);
+        for (vi, v) in decoded_vertices[chunk.first_vertex..chunk_end]
+            .iter()
+            .enumerate()
+            .map(|(offset, v)| (chunk.first_vertex + offset, v))
+        {
+            if !(v.position[0].is_finite() && v.position[1].is_finite() && v.position[2].is_finite()) {
+                return Err(misfit(0, "vertex position", vi as i64));
+            }
+            if !(v.uv0[0].is_finite() && v.uv0[1].is_finite()) {
+                return Err(misfit(0, "vertex UV", 0));
+            }
+            if !(v.uv1[0].is_finite() && v.uv1[1].is_finite()) {
+                return Err(misfit(0, "vertex UV", 1));
+            }
+            let bw = v.bone_weights;
+            let bi = v.bone_indices;
+            let total_u32 = u32::from(bw[0]) + u32::from(bw[1]) + u32::from(bw[2]) + u32::from(bw[3]);
+            if total_u32 == 0 {
+                return Err(misfit(0, "vertex weight total", 0));
+            }
+            let influences = if bw[0] == 255 && total_u32 == 255 {
+                let &skel_u16 = bone_map
+                    .get(usize::from(bi[0]))
+                    .ok_or_else(|| misfit(0, "vertex bone index", i64::from(bi[0])))?;
+                let skel_bone = usize::from(skel_u16);
+                if !bone_map_all_valid && skel_bone >= bones_len {
+                    return Err(misfit(0, "chunk bone map entry", i64::from(skel_u16)));
+                }
+                vec![Influence::new(skel_bone, WEIGHT_255_LUT[255])]
+            } else {
+                let mut stack_infs = [Influence::new(0, 0.0); MAX_INFLUENCES];
+                let mut inf_len = 0usize;
+                let exact_255 = total_u32 == 255;
+                let inv_total = if exact_255 { 0.0 } else { 1.0f64 / f64::from(total_u32) };
+                for k in 0..MAX_INFLUENCES {
+                    let raw_w = bw[k];
+                    if raw_w == 0 {
+                        continue;
+                    }
+                    let &skel_u16 = bone_map
+                        .get(usize::from(bi[k]))
+                        .ok_or_else(|| misfit(0, "vertex bone index", i64::from(bi[k])))?;
+                    let skel_bone = usize::from(skel_u16);
+                    if !bone_map_all_valid && skel_bone >= bones_len {
+                        return Err(misfit(0, "chunk bone map entry", i64::from(skel_u16)));
+                    }
+                    let w = if exact_255 {
+                        WEIGHT_255_LUT[usize::from(raw_w)]
+                    } else {
+                        (f64::from(raw_w) * inv_total) as f32
+                    };
+                    let mut merged = false;
+                    for existing in &mut stack_infs[..inf_len] {
+                        if existing.bone == skel_bone {
+                            existing.weight += w;
+                            merged = true;
+                            break;
+                        }
+                    }
+                    if !merged {
+                        stack_infs[inf_len] = Influence::new(skel_bone, w);
+                        inf_len += 1;
+                    }
+                }
+                stack_infs[..inf_len].to_vec()
+            };
+            vertices.push(SkinVertex::new(v.position, v.uv0, vi, influences).with_uv1(v.uv1));
+
+            if v.tangent_z_zero {
+                if zero_normal_flags.is_empty() {
+                    zero_normal_flags.resize(vertex_count, false);
+                }
+                zero_normal_flags[vi] = true;
+                normals.push([0.0, 0.0, 0.0]);
+            } else if let Some(unit) = normalize_vec3(v.tangent_z) {
+                normals.push(unit);
+            } else {
+                if zero_normal_flags.is_empty() {
+                    zero_normal_flags.resize(vertex_count, false);
+                }
+                zero_normal_flags[vi] = true;
+                normals.push([0.0, 0.0, 0.0]);
+            }
+        }
+        covered = chunk_end;
+    }
+    if covered != vertex_count {
+        return Err(misfit(0, "vertex buffer count", vertex_count as i64));
+    }
+
+    if indices.len() % 3 != 0 {
+        return Err(misfit(0, "index count", indices.len() as i64));
+    }
+    for &idx in indices {
+        if (idx as usize) >= vertex_count {
+            return Err(misfit(0, "index", i64::from(idx)));
+        }
+    }
+
+    let mut sections = Vec::with_capacity(decoded_sections.len());
+    for s in decoded_sections {
+        let end = s
+            .triangle_count
+            .checked_mul(3)
+            .and_then(|n| s.first_index.checked_add(n))
+            .filter(|&e| e <= indices.len())
+            .ok_or_else(|| misfit(0, "section index span", s.first_index as i64))?;
+        let _ = end;
+        sections.push(SkinSection::new(
+            usize::from(s.material_index),
+            s.first_index,
+            s.triangle_count,
+        ));
+    }
+
+    // Native UE3 LOD 0 indices are already in game winding order (no corner swap; ActorX .psk only swaps corners to
+    // undo UModel's Y-mirror export). Fill any zero packed normals using UE3 outward face normals (-(e1 x e2)).
+    if !zero_normal_flags.is_empty() {
+        fill_zero_normals(&vertices, indices, &zero_normal_flags, &mut normals);
+    }
+
+    Ok((vertices, normals, sections))
+}
+
+/// Decodes an IEEE-754 binary16 half-float whose exponent has already been verified finite (`bits & 0x7C00 != 0x7C00`).
+/// Bit-for-bit identical to [`decode_half`] for every finite half-float, with no float library calls (rule N3).
+#[inline]
+fn decode_half_finite(bits: u16) -> f32 {
+    let sign = u32::from(bits & 0x8000) << 16;
+    let exp = u32::from((bits >> 10) & 31);
+    let mant = u32::from(bits & 1023);
+    if exp != 0 {
+        f32::from_bits(sign | ((exp + 112) << 23) | (mant << 13))
+    } else if mant == 0 {
+        f32::from_bits(sign)
     } else {
-        uv0
-    };
-    Ok(Lod0Vertex {
-        tangent_z: z,
-        tangent_z_zero,
-        bone_indices,
-        bone_weights,
-        position,
-        uv0,
-        uv1,
-    })
+        let mag = (mant as f32) * power_of_two(-24);
+        f32::from_bits(sign | mag.to_bits())
+    }
 }
 
 /// Decodes an IEEE-754 binary16 half-float (matching `crate::mesh::half`, no float library calls: rule N3).
+#[cfg(test)]
 fn decode_half(bits: u16) -> Result<f32, AssetError> {
-    let exponent = i32::from((bits >> 10) & 31);
-    let mantissa = f32::from(bits & 1023);
-    check(exponent != 31, AssetError::NonFiniteHalf)?;
-    let sign = if bits & 0x8000 != 0 { -1.0f32 } else { 1.0 };
-    let magnitude = if exponent != 0 {
-        (1024.0 + mantissa) * power_of_two(exponent - 25)
-    } else {
-        mantissa * power_of_two(-24)
-    };
-    let value = sign * magnitude;
-    check(value.is_finite(), AssetError::NonFiniteHalf)?;
-    Ok(value)
+    check(finite_half(bits), AssetError::NonFiniteHalf)?;
+    Ok(decode_half_finite(bits))
 }
 
 /// Exact `2^e` for `e` in `-24..=5`, built from IEEE-754 float bits.
@@ -1790,22 +2074,21 @@ pub struct LoadedVaultHunterPodiumMesh {
 /// Maps each bone in `child` to its matching bone index in `master` (exact name first, then ASCII
 /// case-insensitive), matching UE3 `ParentAnimComponent` master-pose bone transfer (**UNVERIFIED**).
 pub fn build_master_pose_bone_map(master: &SkeletalMesh, child: &SkeletalMesh) -> Vec<Option<usize>> {
-    child
-        .bones
-        .iter()
-        .map(|bone| {
+    let mut exact = BTreeMap::new();
+    for (i, m) in master.bones.iter().enumerate() {
+        exact.entry(m.name.as_str()).or_insert(i);
+    }
+    let mut out = Vec::with_capacity(child.bones.len());
+    for bone in &child.bones {
+        let found = exact.get(bone.name.as_str()).copied().or_else(|| {
             master
                 .bones
                 .iter()
-                .position(|m| m.name == bone.name)
-                .or_else(|| {
-                    master
-                        .bones
-                        .iter()
-                        .position(|m| m.name.eq_ignore_ascii_case(&bone.name))
-                })
-        })
-        .collect()
+                .position(|m| m.name.eq_ignore_ascii_case(&bone.name))
+        });
+        out.push(found);
+    }
+    out
 }
 
 /// Binds sequence `seq_idx` of `anim_set` to `mesh`, trying strict [`AnimSet::bind`] first and
@@ -1822,39 +2105,41 @@ pub fn bind_sequence_by_bone_name(
     }
     let seq = anim_set.sequences.get(seq_idx)?;
     let tracks_n = anim_set.track_bones.len();
-    if tracks_n == 0
-        || seq.frame_count == 0
-        || seq.keys.len() < seq.frame_count.saturating_mul(tracks_n)
-    {
+    let total_needed = seq.frame_count.checked_mul(tracks_n)?;
+    if tracks_n == 0 || seq.frame_count == 0 || seq.keys.len() < total_needed {
         return None;
+    }
+    let mut exact = BTreeMap::new();
+    for (i, b) in mesh.bones.iter().enumerate() {
+        exact.entry(b.name.as_str()).or_insert(i);
     }
     let mut tracks: Vec<Option<Vec<BoneTransform>>> = vec![None; mesh.bones.len()];
     let mut matched = 0usize;
     for (t, track_name) in anim_set.track_bones.iter().enumerate() {
-        let Some(bone_idx) = mesh
-            .bones
-            .iter()
-            .position(|b| b.name == *track_name)
-            .or_else(|| {
-                mesh.bones
-                    .iter()
-                    .position(|b| b.name.eq_ignore_ascii_case(track_name))
-            })
-        else {
+        let Some(bone_idx) = exact.get(track_name.as_str()).copied().or_else(|| {
+            mesh.bones
+                .iter()
+                .position(|b| b.name.eq_ignore_ascii_case(track_name))
+        }) else {
             continue;
         };
         if tracks[bone_idx].is_some() {
             continue;
         }
         let mut keys = Vec::with_capacity(seq.frame_count);
-        for frame in 0..seq.frame_count {
-            let k = seq.key(frame, t, tracks_n)?;
-            let rotation = if t > 0 {
-                conjugate(k.rotation)
-            } else {
-                k.rotation
-            };
-            keys.push(BoneTransform::new(rotation, k.translation));
+        let mut idx = t;
+        if t > 0 {
+            for _ in 0..seq.frame_count {
+                let k = &seq.keys[idx];
+                idx += tracks_n;
+                keys.push(BoneTransform::new(conjugate(k.rotation), k.translation));
+            }
+        } else {
+            for _ in 0..seq.frame_count {
+                let k = &seq.keys[idx];
+                idx += tracks_n;
+                keys.push(BoneTransform::new(k.rotation, k.translation));
+            }
         }
         tracks[bone_idx] = Some(keys);
         matched += 1;
@@ -1948,11 +2233,25 @@ fn resolve_podium_package(game_root: &Path, cooked: &Path, hints: &[&str]) -> Op
     None
 }
 
+fn export_class_ends_with(pkg: &Package, class_ref: i32, suffix: &str) -> bool {
+    if class_ref == 0 {
+        return false;
+    }
+    let Ok(cls_obj) = pkg.object(class_ref) else {
+        return false;
+    };
+    cls_obj.name.ends_with(suffix)
+}
+
 fn find_skeletal_mesh_export(pkg: &Package, full_path: &str) -> Option<i32> {
+    let wanted_leaf = full_path.rsplit('.').next().unwrap_or(full_path);
     for idx in 1..=pkg.exports.len() {
         let Ok(exp) = i32::try_from(idx) else { break };
         let Ok(obj) = pkg.object(exp) else { continue };
-        if obj.class == 0 {
+        if !export_class_ends_with(pkg, obj.class, "SkeletalMesh") {
+            continue;
+        }
+        if !obj.name.contains('.') && !obj.name.eq_ignore_ascii_case(wanted_leaf) {
             continue;
         }
         let Ok(cls) = pkg.path_of(obj.class) else { continue };
@@ -1975,10 +2274,14 @@ fn find_texture2d_export(pkg: &Package, candidates: &[&str]) -> Option<i32> {
     }
     // Pass 1: exact (ASCII case-insensitive) export path match.
     for &wanted in candidates {
+        let wanted_leaf = wanted.rsplit('.').next().unwrap_or(wanted);
         for idx in 1..=pkg.exports.len() {
             let Ok(exp) = i32::try_from(idx) else { break };
             let Ok(obj) = pkg.object(exp) else { continue };
-            if obj.class == 0 {
+            if !export_class_ends_with(pkg, obj.class, "Texture2D") {
+                continue;
+            }
+            if !obj.name.contains('.') && !obj.name.eq_ignore_ascii_case(wanted_leaf) {
                 continue;
             }
             let Ok(cls) = pkg.path_of(obj.class) else { continue };
@@ -1996,10 +2299,18 @@ fn find_texture2d_export(pkg: &Package, candidates: &[&str]) -> Option<i32> {
     // Pass 2: case-insensitive leaf name match for packages with renamed group prefixes.
     for &wanted in candidates {
         let leaf = wanted.rsplit('.').next().unwrap_or(wanted).to_ascii_lowercase();
+        let leaf_len = leaf.len();
         for idx in 1..=pkg.exports.len() {
             let Ok(exp) = i32::try_from(idx) else { break };
             let Ok(obj) = pkg.object(exp) else { continue };
-            if obj.class == 0 {
+            if !export_class_ends_with(pkg, obj.class, "Texture2D") {
+                continue;
+            }
+            if !obj.name.is_empty()
+                && !obj.name.contains('.')
+                && (obj.name.len() < leaf_len
+                    || !obj.name[obj.name.len() - leaf_len..].eq_ignore_ascii_case(&leaf))
+            {
                 continue;
             }
             let Ok(cls) = pkg.path_of(obj.class) else { continue };
@@ -2404,7 +2715,7 @@ pub fn extract_skin_mati_from_package(
     for idx in 1..=pkg.exports.len() {
         let Ok(exp) = i32::try_from(idx) else { break };
         let Ok(obj) = pkg.object(exp) else { continue };
-        if obj.class == 0 {
+        if !export_class_ends_with(pkg, obj.class, "MaterialInstanceConstant") {
             continue;
         }
         let Ok(cls) = pkg.path_of(obj.class) else { continue };
@@ -2520,20 +2831,35 @@ fn select_mask_mip<'a>(mask: &'a TextureAsset, d_w: u32, d_h: u32) -> Option<&'a
 /// Layout and parameter names are confirmed from installed BL2 `.upk` packages across all 6 Vault
 /// Hunters; the clean-room compositing formula remains **UNVERIFIED** in the running game
 /// (AI-assisted (Antigravity / Gemini 4 Neon)).
+const SKIN_SRGB_LUT_STEPS: usize = 4096;
+
+fn skin_srgb_to_linear_lut() -> &'static [f32; 256] {
+    static LUT: OnceLock<[f32; 256]> = OnceLock::new();
+    LUT.get_or_init(|| std::array::from_fn(|i| skin_srgb_u8_to_linear(i as u8)))
+}
+
+fn skin_linear_to_srgb_lut() -> &'static [u8; SKIN_SRGB_LUT_STEPS + 1] {
+    static LUT: OnceLock<Box<[u8; SKIN_SRGB_LUT_STEPS + 1]>> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut table = Box::new([0u8; SKIN_SRGB_LUT_STEPS + 1]);
+        for (i, slot) in table.iter_mut().enumerate() {
+            *slot = skin_linear_to_srgb_u8(i as f32 / SKIN_SRGB_LUT_STEPS as f32);
+        }
+        table
+    })
+}
+
 pub fn composite_player_skin_paint(
     diffuse: &mut TextureAsset,
     mask: &TextureAsset,
     params: &PlayerSkinPaintParams,
 ) {
-    let srgb_to_linear: [f32; 256] = std::array::from_fn(|i| skin_srgb_u8_to_linear(i as u8));
-    const LUT_STEPS: usize = 4096;
-    let linear_to_srgb_lut: Vec<u8> = (0..=LUT_STEPS)
-        .map(|i| skin_linear_to_srgb_u8(i as f32 / LUT_STEPS as f32))
-        .collect();
+    let srgb_to_linear = skin_srgb_to_linear_lut();
+    let linear_to_srgb_lut = skin_linear_to_srgb_lut();
     let to_srgb = |v: f32| -> u8 {
         let clamped = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
-        let q = trunc_i32_f64(f64::from(clamped) * (LUT_STEPS as f64) + 0.5);
-        let idx = q.clamp(0, LUT_STEPS as i32) as usize;
+        let q = trunc_i32_f64(f64::from(clamped) * (SKIN_SRGB_LUT_STEPS as f64) + 0.5);
+        let idx = q.clamp(0, SKIN_SRGB_LUT_STEPS as i32) as usize;
         linear_to_srgb_lut[idx]
     };
 
@@ -2576,13 +2902,7 @@ pub fn composite_player_skin_paint(
             let m_row = my * mw;
             let d_row = y * dw;
             for x in 0..dw {
-                let (zone_off, high, low) = if two_half {
-                    let mx_light = if half_mw == dw {
-                        x
-                    } else {
-                        ((x as u64 * half_mw as u64) / dw as u64) as usize
-                    }
-                    .min(half_mw - 1);
+                let zone_off = if two_half {
                     let mx_zone = half_mw
                         + if right_w == dw {
                             x
@@ -2590,30 +2910,46 @@ pub fn composite_player_skin_paint(
                             ((x as u64 * right_w as u64) / dw as u64) as usize
                         }
                         .min(right_w - 1);
-                    let z_off = (m_row + mx_zone) * 4;
-                    let l_off = (m_row + mx_light) * 4;
-                    let hi = (f32::from(m_mip.rgba[l_off]) / 255.0 * hi_scale).clamp(0.0, 1.0);
-                    let lo = (f32::from(m_mip.rgba[l_off + 1]) / 255.0 * lo_scale).clamp(0.0, 1.0);
-                    (z_off, hi, lo)
+                    (m_row + mx_zone) * 4
                 } else {
-                    ((m_row) * 4, 0.0, 0.0)
+                    m_row * 4
                 };
 
-                let za_w = f32::from(m_mip.rgba[zone_off]) / 255.0;
-                let zb_w = f32::from(m_mip.rgba[zone_off + 1]) / 255.0;
-                let zc_w = f32::from(m_mip.rgba[zone_off + 2]) / 255.0;
-                if za_w <= 1e-3 && zb_w <= 1e-3 && zc_w <= 1e-3 {
+                // Fast-skip unmasked pixels before reading the light half: for any u8 byte `b`,
+                // `f32::from(b) / 255.0 <= 1e-3` holds if and only if `b == 0`.
+                let za_b = m_mip.rgba[zone_off];
+                let zb_b = m_mip.rgba[zone_off + 1];
+                let zc_b = m_mip.rgba[zone_off + 2];
+                if (za_b | zb_b | zc_b) == 0 {
                     continue;
                 }
 
+                let (high, low) = if two_half {
+                    let mx_light = if half_mw == dw {
+                        x
+                    } else {
+                        ((x as u64 * half_mw as u64) / dw as u64) as usize
+                    }
+                    .min(half_mw - 1);
+                    let l_off = (m_row + mx_light) * 4;
+                    let hi = (f32::from(m_mip.rgba[l_off]) / 255.0 * hi_scale).clamp(0.0, 1.0);
+                    let lo = (f32::from(m_mip.rgba[l_off + 1]) / 255.0 * lo_scale).clamp(0.0, 1.0);
+                    (hi, lo)
+                } else {
+                    (0.0, 0.0)
+                };
+
                 let mut paint = [1.0f32, 1.0, 1.0];
-                if za_w > 1e-3 {
+                if za_b != 0 {
+                    let za_w = f32::from(za_b) / 255.0;
                     paint = lerp3(paint, eval_clean(&zone_a, high, low), za_w);
                 }
-                if zb_w > 1e-3 {
+                if zb_b != 0 {
+                    let zb_w = f32::from(zb_b) / 255.0;
                     paint = lerp3(paint, eval_clean(&zone_b, high, low), zb_w);
                 }
-                if zc_w > 1e-3 {
+                if zc_b != 0 {
+                    let zc_w = f32::from(zc_b) / 255.0;
                     paint = lerp3(paint, eval_clean(&zone_c, high, low), zc_w);
                 }
 

@@ -741,3 +741,964 @@ fn decode_uniform_rotation_identity_single_key_does_not_read_stream() {
     assert!(times.is_none());
     assert_eq!(end, 0);
 }
+
+fn ref_decode_polar32(packed: u32) -> [f32; 4] {
+    let sx = if ((packed >> 31) & 1) != 0 { 1.0 } else { -1.0 };
+    let sy = if ((packed >> 30) & 1) != 0 { 1.0 } else { -1.0 };
+    let sz = if ((packed >> 29) & 1) != 0 { 1.0 } else { -1.0 };
+    let b18 = (packed >> 11) & 0x3_FFFF;
+    let b11 = packed & 0x7FF;
+    let ring = isqrt_u32(b18);
+    let rem = b18 - ring * ring;
+    let theta = (f64::from(ring) / 511.0) * POLAR_HALF_PI;
+    let phi = if ring > 0 {
+        (f64::from(rem) / f64::from(2 * ring)) * POLAR_HALF_PI
+    } else {
+        0.0
+    };
+    let uw = f64::from(b11) / 2047.0;
+    let w = 1.0 - uw * uw;
+    let rad = sqrt_f64((1.0 - w * w).max(0.0));
+    let st = sin_f64(theta);
+    let ct = cos_f64(theta);
+    normalize_quat_f64([
+        sx * rad * st * cos_f64(phi),
+        sy * rad * st * sin_f64(phi),
+        sz * rad * ct,
+        w,
+    ])
+}
+
+fn ref_decode_polar48(bytes: &[u8]) -> [f32; 4] {
+    let b16 = u16::from_le_bytes([bytes[0], bytes[1]]);
+    let hi = u32::from_le_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]);
+    let sx = if ((hi >> 31) & 1) != 0 { 1.0 } else { -1.0 };
+    let sy = if ((hi >> 30) & 1) != 0 { 1.0 } else { -1.0 };
+    let sz = if ((hi >> 29) & 1) != 0 { 1.0 } else { -1.0 };
+    let idx = hi & 0x1FFF_FFFF;
+    let ring = isqrt_u32(idx);
+    let rem = idx - ring * ring;
+    let theta = (f64::from(ring) / 16383.0) * POLAR_HALF_PI;
+    let phi = if ring > 0 {
+        (f64::from(rem) / f64::from(2 * ring)) * POLAR_HALF_PI
+    } else {
+        0.0
+    };
+    let uw = f64::from(b16) / 65535.0;
+    let w = 1.0 - uw * uw;
+    let rad = sqrt_f64((1.0 - w * w).max(0.0));
+    let st = sin_f64(theta);
+    let ct = cos_f64(theta);
+    normalize_quat_f64([
+        sx * rad * st * cos_f64(phi),
+        sy * rad * st * sin_f64(phi),
+        sz * rad * ct,
+        w,
+    ])
+}
+
+fn ref_slerp_quat(a: [f32; 4], b: [f32; 4], t: f64) -> [f32; 4] {
+    if t <= 0.0 {
+        return a;
+    }
+    if t >= 1.0 {
+        return b;
+    }
+    let qa = [
+        f64::from(a[0]),
+        f64::from(a[1]),
+        f64::from(a[2]),
+        f64::from(a[3]),
+    ];
+    let mut qb = [
+        f64::from(b[0]),
+        f64::from(b[1]),
+        f64::from(b[2]),
+        f64::from(b[3]),
+    ];
+    let mut dot = qa[0] * qb[0] + qa[1] * qb[1] + qa[2] * qb[2] + qa[3] * qb[3];
+    if dot < 0.0 {
+        dot = -dot;
+        for c in &mut qb {
+            *c = -*c;
+        }
+    }
+    if dot > 0.9995 {
+        let inv = 1.0 - t;
+        return normalize_quat_f64([
+            qa[0] * inv + qb[0] * t,
+            qa[1] * inv + qb[1] * t,
+            qa[2] * inv + qb[2] * t,
+            qa[3] * inv + qb[3] * t,
+        ]);
+    }
+    let theta = acos_f64(dot.clamp(-1.0, 1.0));
+    let sin_theta = sin_f64(theta);
+    if sin_theta.abs() <= 1e-12 {
+        return a;
+    }
+    let s0 = sin_f64((1.0 - t) * theta) / sin_theta;
+    let s1 = sin_f64(t * theta) / sin_theta;
+    normalize_quat_f64([
+        qa[0] * s0 + qb[0] * s1,
+        qa[1] * s0 + qb[1] * s1,
+        qa[2] * s0 + qb[2] * s1,
+        qa[3] * s0 + qb[3] * s1,
+    ])
+}
+
+#[test]
+fn polar_slerp_and_direct_resampling_match_reference_bit_for_bit() {
+    // 1. PolarEncoded32 bit-for-bit check across all 8 sign octants, zero/max b11, and boundary rings.
+    for signs in 0u32..8 {
+        for b11 in [0u32, 1, 511, 1024, 2047] {
+            for ring in [0u32, 1, 17, 255, 511] {
+                let rems: &[u32] = if ring == 0 {
+                    &[0]
+                } else {
+                    &[0, 1, ring, 2 * ring]
+                };
+                for &rem in rems {
+                    let b18 = ring * ring + rem;
+                    if b18 > 0x3_FFFF {
+                        continue;
+                    }
+                    let packed = (signs << 29) | (b18 << 11) | b11;
+                    let got = decode_polar32(packed);
+                    let expected = ref_decode_polar32(packed);
+                    assert_eq!(
+                        got.map(f32::to_bits),
+                        expected.map(f32::to_bits),
+                        "polar32 bit mismatch for packed={packed:#010x}: got {got:?} vs {expected:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. PolarEncoded48 bit-for-bit check across sign octants, zero/max b16, and boundary rings.
+    for signs in 0u32..8 {
+        for b16 in [0u16, 1, 32767, 65535] {
+            for ring in [0u32, 1, 500, 16383] {
+                let rems: &[u32] = if ring == 0 {
+                    &[0]
+                } else {
+                    &[0, 1, ring, 2 * ring]
+                };
+                for &rem in rems {
+                    let idx = ring * ring + rem;
+                    let hi = (signs << 29) | (idx & 0x1FFF_FFFF);
+                    let lo_b = b16.to_le_bytes();
+                    let hi_b = hi.to_le_bytes();
+                    let raw = [lo_b[0], lo_b[1], hi_b[0], hi_b[1], hi_b[2], hi_b[3]];
+                    let got = decode_polar48(&raw, 0).expect("valid polar48");
+                    let expected = ref_decode_polar48(&raw);
+                    assert_eq!(
+                        got.map(f32::to_bits),
+                        expected.map(f32::to_bits),
+                        "polar48 bit mismatch for ring={ring} rem={rem} b16={b16}: got {got:?} vs {expected:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    // 3. Cached SlerpSpan / slerp_quat matches direct reference bit-for-bit.
+    let pairs: [([f32; 4], [f32; 4]); 4] = [
+        ([0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.01, 0.99995]),   // linear threshold (> 0.9995)
+        ([0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.6, 0.8]),        // acute spherical
+        ([0.0, 0.0, 0.6, 0.8], [0.0, 0.0, -0.6, -0.8]),      // antipodal / hemisphere flip
+        ([0.5, -0.5, 0.5, 0.5], [-0.5, -0.5, -0.5, 0.5]),    // obtuse hemisphere flip
+    ];
+    for (a, b) in pairs {
+        let span = SlerpSpan::new(a, b);
+        for t in [0.0, 0.1, 0.25, 0.5, 0.75, 0.9, 1.0] {
+            let expected = ref_slerp_quat(a, b, t);
+            assert_eq!(
+                slerp_quat(a, b, t).map(f32::to_bits),
+                expected.map(f32::to_bits),
+                "slerp_quat mismatch for t={t:?}"
+            );
+            if t > 0.0 && t < 1.0 {
+                assert_eq!(
+                    span.sample(t).map(f32::to_bits),
+                    expected.map(f32::to_bits),
+                    "SlerpSpan mismatch for t={t:?}"
+                );
+            }
+        }
+    }
+
+    // 4. Direct-to-out_keys resampling with monotonic cursor matches binary-search `sample_time_table`
+    // bit-for-bit across duplicate timestamps, constant timestamps, and both root & non-root tracks.
+    let pos_keys = [
+        [0.0f32, 1.0, -2.0],
+        [3.0, 4.0, 5.0],
+        [6.0, -1.0, 2.0],
+        [9.0, 2.0, -4.0],
+        [12.0, 5.0, 8.0],
+    ];
+    let rot_keys = [
+        [0.0f32, 0.0, 0.0, 1.0],
+        [0.0, 0.0, 0.6, 0.8],
+        [0.5, -0.5, 0.5, 0.5],
+        [-0.5, 0.5, -0.5, 0.5],
+        [0.0, 0.0, 1.0, 0.0],
+    ];
+    let dup_times = [0u16, 4, 4, 9, 12];
+    let frame_count = 15usize;
+    let track_count = 2usize;
+    let mut out = vec![
+        RawKey {
+            translation: [0.0; 3],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+        };
+        frame_count * track_count
+    ];
+    for track in 0..track_count {
+        write_resampled_translations(&mut out, track, track_count, frame_count, &pos_keys, Some(&dup_times))
+            .expect("resample pos");
+        write_resampled_rotations(&mut out, track, track_count, frame_count, &rot_keys, Some(&dup_times))
+            .expect("resample rot");
+        for frame in 0..frame_count {
+            let (i0, i1, alpha) = sample_time_table(&dup_times, frame);
+            let exp_pos = lerp_vec3(pos_keys[i0], pos_keys[i1], alpha);
+            let exp_rot_raw = ref_slerp_quat(rot_keys[i0], rot_keys[i1], alpha);
+            let exp_rot = if track == 0 { exp_rot_raw } else { conjugate(exp_rot_raw) };
+            let got = out[frame * track_count + track];
+            assert_eq!(got.translation.map(f32::to_bits), exp_pos.map(f32::to_bits));
+            assert_eq!(got.rotation.map(f32::to_bits), exp_rot.map(f32::to_bits));
+        }
+    }
+
+    // Constant-timestamp edge case (`t_first == t_last == 3`).
+    let const_pos = [[1.0f32, 2.0, 3.0], [4.0, 5.0, 6.0]];
+    let const_rot = [[0.0f32, 0.0, 0.0, 1.0], [0.0, 0.0, 0.6, 0.8]];
+    let const_ts = [3u16, 3];
+    let mut out_c = vec![
+        RawKey {
+            translation: [0.0; 3],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+        };
+        6
+    ];
+    write_resampled_translations(&mut out_c, 0, 1, 6, &const_pos, Some(&const_ts)).unwrap();
+    write_resampled_rotations(&mut out_c, 0, 1, 6, &const_rot, Some(&const_ts)).unwrap();
+    for frame in 0..6 {
+        let (i0, i1, alpha) = sample_time_table(&const_ts, frame);
+        let exp_pos = lerp_vec3(const_pos[i0], const_pos[i1], alpha);
+        let exp_rot = ref_slerp_quat(const_rot[i0], const_rot[i1], alpha);
+        assert_eq!(out_c[frame].translation.map(f32::to_bits), exp_pos.map(f32::to_bits));
+        assert_eq!(out_c[frame].rotation.map(f32::to_bits), exp_rot.map(f32::to_bits));
+    }
+}
+
+fn build_seq_payload(pb: &mut PackageBuilder, spec: &SyntheticSeqSpec<'_>) -> Vec<u8> {
+    let mut payload = vec![0u8; ANIM_PROPERTY_OFFSET];
+    payload.extend_from_slice(&pb.name_tag("SequenceName", spec.seq_name));
+    payload.extend_from_slice(&pb.int_tag("NumFrames", spec.num_frames));
+    payload.extend_from_slice(&pb.float_tag("SequenceLength", spec.seq_len));
+    if let Some(rs) = spec.rate_scale {
+        payload.extend_from_slice(&pb.float_tag("RateScale", rs));
+    }
+    if let Some(ke) = spec.key_encoding {
+        payload.extend_from_slice(&push_enum_tag(
+            pb,
+            "KeyEncodingFormat",
+            "AnimationKeyFormat",
+            ke,
+        ));
+    }
+    if let Some(tf) = spec.trans_fmt {
+        payload.extend_from_slice(&push_enum_tag(
+            pb,
+            "TranslationCompressionFormat",
+            "AnimationCompressionFormat",
+            tf,
+        ));
+    }
+    if let Some(rf) = spec.rot_fmt {
+        payload.extend_from_slice(&push_enum_tag(
+            pb,
+            "RotationCompressionFormat",
+            "AnimationCompressionFormat",
+            rf,
+        ));
+    }
+    if !spec.offsets.is_empty() {
+        payload.extend_from_slice(&push_int_array_tag(
+            pb,
+            "CompressedTrackOffsets",
+            spec.offsets,
+        ));
+    }
+    payload.extend_from_slice(&pb.fname("None", 0));
+    payload.extend_from_slice(&spec.raw_track_count.to_le_bytes());
+    payload.extend_from_slice(spec.raw_tracks_bytes);
+    payload.extend_from_slice(&(spec.stream.len() as i32).to_le_bytes());
+    payload.extend_from_slice(spec.stream);
+    payload.extend_from_slice(spec.trailing_bytes);
+    payload
+}
+
+fn assert_anim_seq_bit_identical(a: &AnimSequence, b: &AnimSequence) {
+    assert_eq!(a.name, b.name);
+    assert_eq!(a.group, b.group);
+    assert_eq!(a.frame_rate.to_bits(), b.frame_rate.to_bits());
+    assert_eq!(a.frame_count, b.frame_count);
+    assert_eq!(a.track_time.to_bits(), b.track_time.to_bits());
+    assert_eq!(a.keys.len(), b.keys.len());
+    for (i, (ka, kb)) in a.keys.iter().zip(&b.keys).enumerate() {
+        assert_eq!(
+            ka.translation.map(f32::to_bits),
+            kb.translation.map(f32::to_bits),
+            "key {i} translation bits differ in {}",
+            a.name
+        );
+        assert_eq!(
+            ka.rotation.map(f32::to_bits),
+            kb.rotation.map(f32::to_bits),
+            "key {i} rotation bits differ in {}",
+            a.name
+        );
+    }
+}
+
+fn assert_anim_result_bit_identical(
+    a: &Result<AnimSequence, AnimSeqError>,
+    b: &Result<AnimSequence, AnimSeqError>,
+) {
+    match (a, b) {
+        (Ok(sa), Ok(sb)) => assert_anim_seq_bit_identical(sa, sb),
+        (Err(ea), Err(eb)) => assert_eq!(ea, eb),
+        (lhs, rhs) => panic!("result mismatch: parallel={lhs:?} vs sequential={rhs:?}"),
+    }
+}
+
+#[test]
+fn decode_anim_sequences_parallel_matches_sequential_bit_for_bit_including_mixed_errors() {
+    let mut pb = PackageBuilder::new_empty();
+    let cls_set = pb.add_import("Core", "Class", 0, "AnimSet");
+    let cls_seq = pb.add_import("Core", "Class", 0, "AnimSequence");
+    let cls_mesh = pb.add_import("Core", "Class", 0, "StaticMesh");
+    let pkg_cls = pb.add_import("Core", "Class", 0, "Package");
+    let group_ref = pb.add_export(pkg_cls, "ToyBatchGroup", Vec::new());
+
+    let bones = vec![
+        "ToyRoot".to_string(),
+        "ToySpine".to_string(),
+        "ToyHand".to_string(),
+    ];
+
+    // Export A: ConstantKeyLerp + IntervalFixed32NoW trans + PolarEncoded32 rot (7 frames, 3 tracks)
+    let mut s_a = Vec::new();
+    for f in [1.0f32, -2.0, 3.0] {
+        s_a.extend_from_slice(&f.to_le_bytes());
+    }
+    for f in [0.0f32, 0.0, -0.6] {
+        s_a.extend_from_slice(&f.to_le_bytes());
+    }
+    let a_t1 = s_a.len() as i32;
+    for f in [10.0f32, 20.0, 30.0, 2.0, 4.0, 6.0] {
+        s_a.extend_from_slice(&f.to_le_bytes());
+    }
+    for pk in [511u32 | (1023 << 10) | (1023 << 21), 1022 | (2046 << 21)] {
+        s_a.extend_from_slice(&pk.to_le_bytes());
+    }
+    let a_r1 = s_a.len() as i32;
+    for q in [[0.0, 0.0, 0.0, 1.0], [0.5, -0.5, 0.5, 0.5], [0.0, 0.0, 0.6, 0.8]] {
+        s_a.extend_from_slice(&encode_polar32(q).to_le_bytes());
+    }
+    let off_a = [0, 1, 12, 1, a_t1, 2, a_r1, 3, -1, 0, -1, 0];
+    let p_a = build_seq_payload(
+        &mut pb,
+        &SyntheticSeqSpec {
+            seq_name: "Batch_ConstPolar32",
+            num_frames: 7,
+            seq_len: 0.35,
+            rate_scale: Some(1.5),
+            key_encoding: Some("AKF_ConstantKeyLerp"),
+            trans_fmt: Some("ACF_IntervalFixed32NoW"),
+            rot_fmt: Some("ACF_PolarEncoded32"),
+            offsets: &off_a,
+            raw_tracks_bytes: &[],
+            raw_track_count: 0,
+            stream: &s_a,
+            trailing_bytes: &[],
+        },
+    );
+    let exp_a = pb.add_export(cls_seq, "SeqA", p_a) as usize;
+
+    // Export B: VariableKeyLerp + ACF_None trans + ACF_Fixed48NoW rot with u8 time tables (12 frames)
+    let mut s_b = Vec::new();
+    for f in [0.0f32, 0.0, 0.0, 3.0, 6.0, 9.0, 12.0, 15.0, 18.0] {
+        s_b.extend_from_slice(&f.to_le_bytes());
+    }
+    s_b.extend_from_slice(&[0u8, 5, 11, 0]);
+    let b_r0 = s_b.len() as i32;
+    for u in [32767u16, 32767, 32767, 32767, 32767, 13107, 45000, 32767, 32767] {
+        s_b.extend_from_slice(&u.to_le_bytes());
+    }
+    s_b.extend_from_slice(&[0u8, 0]); // pad 18 -> 20 before time table
+    s_b.extend_from_slice(&[0u8, 6, 11, 0]);
+    let off_b = [0, 3, b_r0, 3, -1, 0, -1, 0, -1, 0, -1, 0];
+    let p_b = build_seq_payload(
+        &mut pb,
+        &SyntheticSeqSpec {
+            seq_name: "Batch_VarFixed48",
+            num_frames: 12,
+            seq_len: 0.4,
+            rate_scale: None,
+            key_encoding: Some("AKF_VariableKeyLerp"),
+            trans_fmt: Some("ACF_None"),
+            rot_fmt: Some("ACF_Fixed48NoW"),
+            offsets: &off_b,
+            raw_tracks_bytes: &[],
+            raw_track_count: 0,
+            stream: &s_b,
+            trailing_bytes: &[],
+        },
+    );
+    let exp_b = pb.add_export(cls_seq, "SeqB", p_b) as usize;
+
+    // Export C: PerTrackCompression + partial-mask Float96 + PolarEncoded48 + u16 time tables (270 frames)
+    let mut s_c = Vec::new();
+    let c_r0 = s_c.len() as i32;
+    let hdr_c_r0: u32 = (10u32 << 28) | (1u32 << 27) | (7u32 << 24) | 3;
+    s_c.extend_from_slice(&hdr_c_r0.to_le_bytes());
+    for q in [[0.0, 0.0, 0.0, 1.0], [0.5, -0.5, 0.5, 0.5], [0.0, 0.0, 0.6, 0.8]] {
+        s_c.extend_from_slice(&encode_polar48(q));
+    }
+    s_c.extend_from_slice(&[0u8; 2]); // 4+18=22 -> 24
+    for t in [0u16, 120, 269] {
+        s_c.extend_from_slice(&t.to_le_bytes());
+    }
+    s_c.extend_from_slice(&[0u8; 2]); // 24+6=30 -> 32
+    let c_t1 = s_c.len() as i32;
+    let hdr_c_t1: u32 = (1u32 << 28) | (1u32 << 27) | (0b101u32 << 24) | 2;
+    s_c.extend_from_slice(&hdr_c_t1.to_le_bytes());
+    for f in [2.5f32, -1.5, 7.5, 4.5] {
+        s_c.extend_from_slice(&f.to_le_bytes());
+    }
+    for t in [0u16, 269] {
+        s_c.extend_from_slice(&t.to_le_bytes());
+    }
+    let c_r2 = s_c.len() as i32;
+    let hdr_c_r2: u32 = (2u32 << 28) | (0b010u32 << 24) | 2; // Fixed48NoW mask=Y only
+    s_c.extend_from_slice(&hdr_c_r2.to_le_bytes());
+    for u in [32767u16, 16384] {
+        s_c.extend_from_slice(&u.to_le_bytes());
+    }
+    let off_c = [-1, c_r0, c_t1, -1, -1, c_r2];
+    let p_c = build_seq_payload(
+        &mut pb,
+        &SyntheticSeqSpec {
+            seq_name: "Batch_PerTrackPolar48",
+            num_frames: 270,
+            seq_len: 9.0,
+            rate_scale: None,
+            key_encoding: Some("AKF_PerTrackCompression"),
+            trans_fmt: Some("ACF_Identity"),
+            rot_fmt: Some("ACF_Identity"),
+            offsets: &off_c,
+            raw_tracks_bytes: &[],
+            raw_track_count: 0,
+            stream: &s_c,
+            trailing_bytes: &[],
+        },
+    );
+    let exp_c = pb.add_export(cls_seq, "SeqC", p_c) as usize;
+
+    // Export D: PerTrackCompression + partial-mask IntervalFixed32 + Fixed32NoW + Float32NoW (5 frames)
+    let mut s_d = Vec::new();
+    let d_t0 = s_d.len() as i32;
+    let hdr_d_t0: u32 = (3u32 << 28) | (0b011u32 << 24) | 2; // X+Y
+    s_d.extend_from_slice(&hdr_d_t0.to_le_bytes());
+    for f in [1.0f32, 2.0, -3.0, 4.0] {
+        s_d.extend_from_slice(&f.to_le_bytes());
+    }
+    for pk in [511u32 | (1023 << 10), 1022 | (2046 << 10)] {
+        s_d.extend_from_slice(&pk.to_le_bytes());
+    }
+    let d_r0 = s_d.len() as i32;
+    let hdr_d_r0: u32 = (4u32 << 28) | (7u32 << 24) | 2; // Fixed32NoW
+    s_d.extend_from_slice(&hdr_d_r0.to_le_bytes());
+    for pk in [(1023u32 << 21) | (1023 << 10) | 511, (1023 << 21) | (1023 << 10) | 767] {
+        s_d.extend_from_slice(&pk.to_le_bytes());
+    }
+    let d_r1 = s_d.len() as i32;
+    let hdr_d_r1: u32 = (5u32 << 28) | (7u32 << 24) | 2; // Float32NoW
+    s_d.extend_from_slice(&hdr_d_r1.to_le_bytes());
+    for pk in [0u32, 0u32] {
+        s_d.extend_from_slice(&pk.to_le_bytes());
+    }
+    let off_d = [d_t0, d_r0, -1, d_r1, -1, -1];
+    let p_d = build_seq_payload(
+        &mut pb,
+        &SyntheticSeqSpec {
+            seq_name: "Batch_PerTrackFixedFloat32",
+            num_frames: 5,
+            seq_len: 0.25,
+            rate_scale: None,
+            key_encoding: Some("AKF_PerTrackCompression"),
+            trans_fmt: Some("ACF_Identity"),
+            rot_fmt: Some("ACF_Identity"),
+            offsets: &off_d,
+            raw_tracks_bytes: &[],
+            raw_track_count: 0,
+            stream: &s_d,
+            trailing_bytes: &[],
+        },
+    );
+    let exp_d = pb.add_export(cls_seq, "SeqD", p_d) as usize;
+
+    // Export E: ConstantKeyLerp + Fixed48NoW trans + Float96NoW rot (4 frames)
+    let mut s_e = Vec::new();
+    for u in [32767u16, 32767, 32767, 49150, 16384, 32767] {
+        s_e.extend_from_slice(&u.to_le_bytes());
+    }
+    let e_r0 = s_e.len() as i32;
+    for f in [0.0f32, 0.0, 0.0, 0.0, 0.0, -0.6] {
+        s_e.extend_from_slice(&f.to_le_bytes());
+    }
+    let off_e = [0, 2, e_r0, 2, -1, 0, -1, 0, -1, 0, -1, 0];
+    let p_e = build_seq_payload(
+        &mut pb,
+        &SyntheticSeqSpec {
+            seq_name: "Batch_Fixed48Float96",
+            num_frames: 4,
+            seq_len: 0.2,
+            rate_scale: None,
+            key_encoding: Some("AKF_ConstantKeyLerp"),
+            trans_fmt: Some("ACF_Fixed48NoW"),
+            rot_fmt: Some("ACF_Float96NoW"),
+            offsets: &off_e,
+            raw_tracks_bytes: &[],
+            raw_track_count: 0,
+            stream: &s_e,
+            trailing_bytes: &[],
+        },
+    );
+    let exp_e = pb.add_export(cls_seq, "SeqE", p_e) as usize;
+
+    // Export F: RawAnimationData fallback (3 tracks, 4 frames)
+    let mut raw_f = Vec::new();
+    for t in 0..3 {
+        raw_f.extend_from_slice(&2i32.to_le_bytes());
+        for f in [t as f32, 0.0, 1.0, (t + 2) as f32, 2.0, -1.0] {
+            raw_f.extend_from_slice(&f.to_le_bytes());
+        }
+        raw_f.extend_from_slice(&1i32.to_le_bytes());
+        for f in [0.0f32, 0.0, 0.6, 0.8] {
+            raw_f.extend_from_slice(&f.to_le_bytes());
+        }
+    }
+    let p_f = build_seq_payload(
+        &mut pb,
+        &SyntheticSeqSpec {
+            seq_name: "Batch_RawTracks",
+            num_frames: 4,
+            seq_len: 0.2,
+            rate_scale: None,
+            key_encoding: None,
+            trans_fmt: None,
+            rot_fmt: None,
+            offsets: &[],
+            raw_tracks_bytes: &raw_f,
+            raw_track_count: 3,
+            stream: &[],
+            trailing_bytes: &[],
+        },
+    );
+    let exp_f = pb.add_export(cls_seq, "SeqF", p_f) as usize;
+
+    // Export G: All-identity PerTrackCompression (6 frames)
+    let off_g = [-1, -1, -1, -1, -1, -1];
+    let p_g = build_seq_payload(
+        &mut pb,
+        &SyntheticSeqSpec {
+            seq_name: "Batch_AllIdentity",
+            num_frames: 6,
+            seq_len: 0.3,
+            rate_scale: None,
+            key_encoding: Some("AKF_PerTrackCompression"),
+            trans_fmt: Some("ACF_Identity"),
+            rot_fmt: Some("ACF_Identity"),
+            offsets: &off_g,
+            raw_tracks_bytes: &[],
+            raw_track_count: 0,
+            stream: &[],
+            trailing_bytes: &[],
+        },
+    );
+    let exp_g = pb.add_export(cls_seq, "SeqG", p_g) as usize;
+
+    // Export H: PerTrackCompression ACF_None full 16B quats (3 frames)
+    let mut s_h = Vec::new();
+    let hdr_h: u32 = (0u32 << 28) | (7u32 << 24) | 2;
+    s_h.extend_from_slice(&hdr_h.to_le_bytes());
+    for f in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.6, 0.8] {
+        s_h.extend_from_slice(&f.to_le_bytes());
+    }
+    let off_h = [-1, 0, -1, -1, -1, -1];
+    let p_h = build_seq_payload(
+        &mut pb,
+        &SyntheticSeqSpec {
+            seq_name: "Batch_PerTrackNoneQuat",
+            num_frames: 3,
+            seq_len: 0.15,
+            rate_scale: None,
+            key_encoding: Some("AKF_PerTrackCompression"),
+            trans_fmt: Some("ACF_Identity"),
+            rot_fmt: Some("ACF_Identity"),
+            offsets: &off_h,
+            raw_tracks_bytes: &[],
+            raw_track_count: 0,
+            stream: &s_h,
+            trailing_bytes: &[],
+        },
+    );
+    let exp_h = pb.add_export(cls_seq, "SeqH", p_h) as usize;
+
+    // Invalid exports for mixed-error verification:
+    let exp_wrong_cls = pb.add_export(cls_mesh, "NotAnAnim", vec![0u8; 16]) as usize;
+    let p_trunc = build_seq_payload(
+        &mut pb,
+        &SyntheticSeqSpec {
+            seq_name: "Batch_BadTrunc",
+            num_frames: 3,
+            seq_len: 0.1,
+            rate_scale: None,
+            key_encoding: Some("AKF_PerTrackCompression"),
+            trans_fmt: Some("ACF_Identity"),
+            rot_fmt: Some("ACF_Identity"),
+            offsets: &[-1, 0, -1, -1, -1, -1],
+            raw_tracks_bytes: &[],
+            raw_track_count: 0,
+            stream: &[0x01, 0x00, 0x00, 0x97, 0xAA, 0xBB],
+            trailing_bytes: &[],
+        },
+    );
+    let exp_trunc = pb.add_export(cls_seq, "SeqBadTrunc", p_trunc) as usize;
+
+    let p_trail = build_seq_payload(
+        &mut pb,
+        &SyntheticSeqSpec {
+            seq_name: "Batch_BadTail",
+            num_frames: 2,
+            seq_len: 0.1,
+            rate_scale: None,
+            key_encoding: Some("AKF_PerTrackCompression"),
+            trans_fmt: Some("ACF_Identity"),
+            rot_fmt: Some("ACF_Identity"),
+            offsets: &[-1, -1, -1, -1, -1, -1],
+            raw_tracks_bytes: &[],
+            raw_track_count: 0,
+            stream: &[],
+            trailing_bytes: &[0xCA, 0xFE, 0xBA],
+        },
+    );
+    let exp_trail = pb.add_export(cls_seq, "SeqBadTail", p_trail) as usize;
+
+    let p_delta = build_seq_payload(
+        &mut pb,
+        &SyntheticSeqSpec {
+            seq_name: "Batch_BadDelta",
+            num_frames: 2,
+            seq_len: 0.1,
+            rate_scale: None,
+            key_encoding: Some("AKF_ConstantKeyLerp"),
+            trans_fmt: Some("ACF_None"),
+            rot_fmt: Some("ACF_Delta48NoW"),
+            offsets: &[-1, 0, 0, 2, -1, 0, -1, 0, -1, 0, -1, 0],
+            raw_tracks_bytes: &[],
+            raw_track_count: 0,
+            stream: &[0u8; 16],
+            trailing_bytes: &[],
+        },
+    );
+    let exp_delta = pb.add_export(cls_seq, "SeqBadDelta", p_delta) as usize;
+
+    // Valid AnimSet with 8 sequences (>= PARALLEL_ANIM_DECODE_MIN_EXPORTS)
+    let valid_refs: Vec<i32> = [exp_a, exp_b, exp_c, exp_d, exp_e, exp_f, exp_g, exp_h]
+        .into_iter()
+        .map(|u| u as i32)
+        .collect();
+    let mut set_ok_payload = vec![0u8; ANIM_PROPERTY_OFFSET];
+    set_ok_payload.extend_from_slice(&push_name_array_tag(
+        &mut pb,
+        "TrackBoneNames",
+        &["ToyRoot", "ToySpine", "ToyHand"],
+    ));
+    set_ok_payload.extend_from_slice(&push_obj_array_tag(&mut pb, "Sequences", &valid_refs));
+    set_ok_payload.extend_from_slice(&pb.fname("None", 0));
+    let mut set_ok_exp = Export::new(cls_set, "ParallelValidSet", set_ok_payload);
+    set_ok_exp.outer = group_ref;
+    pb.add_export_with(set_ok_exp);
+
+    // Mixed-error AnimSet (valid + trunc + trail) must deterministically return the first error (exp_trunc).
+    let mixed_set_refs = [
+        exp_a as i32,
+        exp_b as i32,
+        exp_trunc as i32,
+        exp_c as i32,
+        exp_trail as i32,
+    ];
+    let mut set_err_payload = vec![0u8; ANIM_PROPERTY_OFFSET];
+    set_err_payload.extend_from_slice(&push_name_array_tag(
+        &mut pb,
+        "TrackBoneNames",
+        &["ToyRoot", "ToySpine", "ToyHand"],
+    ));
+    set_err_payload.extend_from_slice(&push_obj_array_tag(&mut pb, "Sequences", &mixed_set_refs));
+    set_err_payload.extend_from_slice(&pb.fname("None", 0));
+    let mut set_err_exp = Export::new(cls_set, "ParallelErrSet", set_err_payload);
+    set_err_exp.outer = group_ref;
+    pb.add_export_with(set_err_exp);
+
+    let pkg = Package::from_decoded(std::path::PathBuf::new(), "BatchPkg".into(), pb.build())
+        .expect("valid batch synthetic package");
+
+    // 1. Empty batch
+    assert!(decode_anim_sequences_parallel(&pkg, &[], &bones).is_empty());
+
+    // 2. Below parallel threshold (< 4): sequential path
+    let small_batch = [exp_a, exp_wrong_cls, exp_c];
+    assert!(small_batch.len() < PARALLEL_ANIM_DECODE_MIN_EXPORTS);
+    let small_par = decode_anim_sequences_parallel(&pkg, &small_batch, &bones);
+    assert_eq!(small_par.len(), small_batch.len());
+    for (&exp_idx, par_res) in small_batch.iter().zip(&small_par) {
+        let seq_res = decode_anim_sequence(&pkg, exp_idx, &bones);
+        assert_anim_result_bit_identical(par_res, &seq_res);
+    }
+
+    // 3. Above parallel threshold (>= 4): mixed valid, invalid, out-of-range, zero, and duplicate indices
+    let large_batch = [
+        exp_a,
+        exp_wrong_cls,
+        exp_c,
+        0,
+        exp_b,
+        exp_trunc,
+        exp_d,
+        exp_e,
+        999,
+        exp_f,
+        exp_trail,
+        exp_g,
+        exp_delta,
+        exp_h,
+        exp_c, // duplicate export index in same batch
+        exp_a,
+    ];
+    assert!(large_batch.len() >= PARALLEL_ANIM_DECODE_MIN_EXPORTS);
+    let par_results = decode_anim_sequences_parallel(&pkg, &large_batch, &bones);
+    assert_eq!(par_results.len(), large_batch.len());
+    let mut ok_count = 0usize;
+    let mut err_count = 0usize;
+    for (&exp_idx, par_res) in large_batch.iter().zip(&par_results) {
+        let seq_res = decode_anim_sequence(&pkg, exp_idx, &bones);
+        assert_anim_result_bit_identical(par_res, &seq_res);
+        if par_res.is_ok() {
+            ok_count += 1;
+        } else {
+            err_count += 1;
+        }
+    }
+    assert_eq!(ok_count, 10);
+    assert_eq!(err_count, 6);
+
+    // 4. load_anim_set exercises parallel decoding for 8 valid sequences and preserves exact order & bits.
+    let anim_set = load_anim_set(&pkg, "ToyBatchGroup.ParallelValidSet")
+        .expect("parallel load_anim_set succeeds");
+    assert_eq!(anim_set.sequences.len(), 8);
+    for (seq, &exp_ref) in anim_set.sequences.iter().zip(&valid_refs) {
+        let expected = decode_anim_sequence(&pkg, exp_ref as usize, &bones).unwrap();
+        assert_anim_seq_bit_identical(seq, &expected);
+    }
+
+    // 5. load_anim_set with multiple bad exports deterministically surfaces the first failing export's error.
+    let err = load_anim_set(&pkg, "ToyBatchGroup.ParallelErrSet").unwrap_err();
+    let expected_err = decode_anim_sequence(&pkg, exp_trunc, &bones).unwrap_err();
+    assert_eq!(err, expected_err);
+}
+
+#[test]
+fn strict_anim_track_bounds_checks_reject_truncated_and_corrupt_tracks() {
+    let bones = vec!["ToyRoot".to_string()];
+
+    // 1. Huge claimed key count on tiny stream must fail with TruncatedStream BEFORE allocation.
+    for (trans_fmt, rot_fmt, offsets) in [
+        ("ACF_Float96NoW", "ACF_Identity", [0, MAX_ANIM_FRAMES as i32, -1, 0]),
+        ("ACF_Fixed48NoW", "ACF_Identity", [0, MAX_ANIM_FRAMES as i32, -1, 0]),
+        ("ACF_IntervalFixed32NoW", "ACF_Identity", [0, MAX_ANIM_FRAMES as i32, -1, 0]),
+        ("ACF_Identity", "ACF_Float96NoW", [-1, 0, 0, MAX_ANIM_FRAMES as i32]),
+        ("ACF_Identity", "ACF_Fixed48NoW", [-1, 0, 0, MAX_ANIM_FRAMES as i32]),
+        ("ACF_Identity", "ACF_Fixed32NoW", [-1, 0, 0, MAX_ANIM_FRAMES as i32]),
+        ("ACF_Identity", "ACF_Float32NoW", [-1, 0, 0, MAX_ANIM_FRAMES as i32]),
+        ("ACF_Identity", "ACF_PolarEncoded32", [-1, 0, 0, MAX_ANIM_FRAMES as i32]),
+        ("ACF_Identity", "ACF_PolarEncoded48", [-1, 0, 0, MAX_ANIM_FRAMES as i32]),
+    ] {
+        let pkg = build_single_seq_pkg(&SyntheticSeqSpec {
+            seq_name: "HugeClaim",
+            num_frames: 4,
+            seq_len: 0.2,
+            rate_scale: None,
+            key_encoding: Some("AKF_ConstantKeyLerp"),
+            trans_fmt: Some(trans_fmt),
+            rot_fmt: Some(rot_fmt),
+            offsets: &offsets,
+            raw_tracks_bytes: &[],
+            raw_track_count: 0,
+            stream: &[0u8; 24],
+            trailing_bytes: &[],
+        });
+        assert!(
+            matches!(
+                decode_anim_sequence(&pkg, 1, &bones),
+                Err(AnimSeqError::TruncatedStream { .. })
+            ),
+            "expected TruncatedStream for ({trans_fmt}, {rot_fmt})"
+        );
+    }
+
+    // 2. Identity track with VariableKeyLerp time table on empty stream must reject TruncatedStream.
+    let pkg_id_tt = build_single_seq_pkg(&SyntheticSeqSpec {
+        seq_name: "IdentMissingTT",
+        num_frames: 10,
+        seq_len: 0.5,
+        rate_scale: None,
+        key_encoding: Some("AKF_VariableKeyLerp"),
+        trans_fmt: Some("ACF_Identity"),
+        rot_fmt: Some("ACF_Identity"),
+        offsets: &[0, 5, -1, 0],
+        raw_tracks_bytes: &[],
+        raw_track_count: 0,
+        stream: &[],
+        trailing_bytes: &[],
+    });
+    assert!(matches!(
+        decode_anim_sequence(&pkg_id_tt, 1, &bones),
+        Err(AnimSeqError::TruncatedStream { .. })
+    ));
+
+    // 3. Non-finite float inside compressed Float96NoW track is strictly refused.
+    let mut nan_stream = Vec::new();
+    for f in [1.0f32, f32::NAN, 0.0] {
+        nan_stream.extend_from_slice(&f.to_le_bytes());
+    }
+    let pkg_nan = build_single_seq_pkg(&SyntheticSeqSpec {
+        seq_name: "NanTrans",
+        num_frames: 2,
+        seq_len: 0.1,
+        rate_scale: None,
+        key_encoding: Some("AKF_ConstantKeyLerp"),
+        trans_fmt: Some("ACF_Float96NoW"),
+        rot_fmt: Some("ACF_Identity"),
+        offsets: &[0, 1, -1, 0],
+        raw_tracks_bytes: &[],
+        raw_track_count: 0,
+        stream: &nan_stream,
+        trailing_bytes: &[],
+    });
+    assert!(matches!(
+        decode_anim_sequence(&pkg_nan, 1, &bones),
+        Err(AnimSeqError::InvalidMetadata(_))
+    ));
+
+    // 4. Non-monotonic time table and out-of-range key time are strictly refused.
+    let mut bad_tt = Vec::new();
+    for f in [0.0f32, 0.0, 0.0, 1.0, 2.0, 3.0] {
+        bad_tt.extend_from_slice(&f.to_le_bytes());
+    }
+    bad_tt.extend_from_slice(&[3u8, 1u8, 0, 0]); // non-monotonic: 3 then 1
+    let pkg_non_mono = build_single_seq_pkg(&SyntheticSeqSpec {
+        seq_name: "NonMonoTT",
+        num_frames: 5,
+        seq_len: 0.25,
+        rate_scale: None,
+        key_encoding: Some("AKF_VariableKeyLerp"),
+        trans_fmt: Some("ACF_None"),
+        rot_fmt: Some("ACF_Identity"),
+        offsets: &[0, 2, -1, 0],
+        raw_tracks_bytes: &[],
+        raw_track_count: 0,
+        stream: &bad_tt,
+        trailing_bytes: &[],
+    });
+    assert!(matches!(
+        decode_anim_sequence(&pkg_non_mono, 1, &bones),
+        Err(AnimSeqError::MalformedTrackData { track: 0, .. })
+    ));
+
+    let mut oob_tt = bad_tt.clone();
+    oob_tt[24] = 0;
+    oob_tt[25] = 5; // >= frame_count (5)
+    let pkg_oob_tt = build_single_seq_pkg(&SyntheticSeqSpec {
+        seq_name: "OobTT",
+        num_frames: 5,
+        seq_len: 0.25,
+        rate_scale: None,
+        key_encoding: Some("AKF_VariableKeyLerp"),
+        trans_fmt: Some("ACF_None"),
+        rot_fmt: Some("ACF_Identity"),
+        offsets: &[0, 2, -1, 0],
+        raw_tracks_bytes: &[],
+        raw_track_count: 0,
+        stream: &oob_tt,
+        trailing_bytes: &[],
+    });
+    assert!(matches!(
+        decode_anim_sequence(&pkg_oob_tt, 1, &bones),
+        Err(AnimSeqError::MalformedTrackData { track: 0, .. })
+    ));
+
+    // 5. Unconsumed trailing bytes inside CompressedByteStream are refused.
+    let mut leftover_stream = Vec::new();
+    for f in [0.0f32, 0.0, 0.0] {
+        leftover_stream.extend_from_slice(&f.to_le_bytes());
+    }
+    leftover_stream.extend_from_slice(&[0u8; 4]);
+    let pkg_leftover = build_single_seq_pkg(&SyntheticSeqSpec {
+        seq_name: "StreamLeftover",
+        num_frames: 2,
+        seq_len: 0.1,
+        rate_scale: None,
+        key_encoding: Some("AKF_ConstantKeyLerp"),
+        trans_fmt: Some("ACF_None"),
+        rot_fmt: Some("ACF_Identity"),
+        offsets: &[0, 1, -1, 0],
+        raw_tracks_bytes: &[],
+        raw_track_count: 0,
+        stream: &leftover_stream,
+        trailing_bytes: &[],
+    });
+    assert!(matches!(
+        decode_anim_sequence(&pkg_leftover, 1, &bones),
+        Err(AnimSeqError::TrailingBytes { leftover: 4, .. })
+    ));
+
+    // 6. Per-track partial-mask truncation (mask = 0b101 -> 8B/key, stream only has 6B after header).
+    let mut pt_trunc = Vec::new();
+    let hdr_pt: u32 = (1u32 << 28) | (0b101u32 << 24) | 2;
+    pt_trunc.extend_from_slice(&hdr_pt.to_le_bytes());
+    pt_trunc.extend_from_slice(&[0u8; 6]);
+    let pkg_pt_trunc = build_single_seq_pkg(&SyntheticSeqSpec {
+        seq_name: "PerTrackPartialTrunc",
+        num_frames: 3,
+        seq_len: 0.15,
+        rate_scale: None,
+        key_encoding: Some("AKF_PerTrackCompression"),
+        trans_fmt: Some("ACF_Identity"),
+        rot_fmt: Some("ACF_Identity"),
+        offsets: &[0, -1],
+        raw_tracks_bytes: &[],
+        raw_track_count: 0,
+        stream: &pt_trunc,
+        trailing_bytes: &[],
+    });
+    assert!(matches!(
+        decode_anim_sequence(&pkg_pt_trunc, 1, &bones),
+        Err(AnimSeqError::TruncatedStream { .. })
+    ));
+}
