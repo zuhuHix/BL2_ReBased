@@ -29,14 +29,15 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use ow_assets::skill_tree::{SkillStatLine, SkillTreeBundle, SkillTreeStrings};
+use ow_assets::skill_tree::{SkillStatLine, SkillTreeBundle, SkillTreeStrings, VaultHunterId};
 use ow_ui::movie::{AsValue, MovieError, MovieHandle, MoviePlayer};
 
 use crate::inventory_movie::status_tabs::{
-    MAYA_TREE_COUNT, MayaSkillTreeState, POINTS_PER_TIER, SkillNodeDesc, SkillSpendError,
-    StatusMenuTab, point_in_rect,
+    ACTION_SKILL_TREE_INDEX, MAYA_TREE_COUNT, MayaSkillTreeState, POINTS_PER_TIER,
+    SKILL_TRAINING_LEVEL, SkillNodeDesc, SkillSpendError, StatusMenuTab, point_in_rect,
 };
 use crate::inventory_movie::escape_flash_html;
+use crate::pause_movie::VaultHunterClass;
 use crate::ui::{ClipBounds, Menu3dTilt, RuffleMoviePlayer};
 
 /// Clean-room verification records cited by this module.
@@ -139,9 +140,31 @@ pub const SKILL_COLOR_CURRENT: &str = "#FF9A1F";
 pub const SKILL_COLOR_MAXED: &str = "#00FF00";
 pub const SKILL_COLOR_LOCKED: &str = "#8A929A";
 pub const SKILL_COLOR_CLASS_MOD: &str = "#33FFFF";
+/// Highlight colour for tier-lock requirement hints inside `InformationBox.SetInfo` (`UNVERIFIED`).
+pub const SKILL_COLOR_TIER_LOCK_HINT: &str = "#FF6B6B";
 const SKILL_GRADE_DEFAULT_HEX: &str = "E6F2FA";
 const SKILL_GRADE_BONUS_HEX: &str = "33FFFF";
 const SKILL_TOOLTIP_HEX: &str = "#A4E8F3";
+
+/// Minimum Quick-Change respec cash fee when at least one skill point is invested (`UNVERIFIED`).
+pub const RESPEC_MIN_CASH_COST: u32 = 25;
+/// Maximum Quick-Change respec cash fee clamp (`UNVERIFIED`).
+pub const RESPEC_MAX_CASH_COST: u32 = 50_000;
+/// Level-squared multiplier for modest Quick-Change respec fee (`UNVERIFIED`).
+pub const RESPEC_LEVEL_COST_FACTOR: u32 = 5;
+
+/// Maps a host [`VaultHunterClass`] to its [`ow_assets::skill_tree::VaultHunterId`] across all
+/// six playable Borderlands 2 classes (`UNVERIFIED`).
+pub const fn vault_hunter_id_for_class(class: VaultHunterClass) -> VaultHunterId {
+    match class {
+        VaultHunterClass::Siren => VaultHunterId::Siren,
+        VaultHunterClass::Commando => VaultHunterId::Commando,
+        VaultHunterClass::Gunzerker => VaultHunterId::Gunzerker,
+        VaultHunterClass::Assassin => VaultHunterId::Assassin,
+        VaultHunterClass::Mechromancer => VaultHunterId::Mechromancer,
+        VaultHunterClass::Psycho => VaultHunterId::Psycho,
+    }
+}
 
 // ------------------------------------------------------------------------------------------------ public types
 
@@ -167,6 +190,12 @@ impl SkillsMovieMetadata {
 
     /// Clean synthetic metadata used when installed game packages are unavailable (tests / offline fallback).
     pub fn synthetic_default() -> Self {
+        Self::synthetic_for_class(VaultHunterClass::Siren)
+    }
+
+    /// Clean synthetic metadata for any of the 6 playable Borderlands 2 Vault Hunter classes
+    /// (`UNVERIFIED` host fallback; zero game-derived descriptions).
+    pub fn synthetic_for_class(class: VaultHunterClass) -> Self {
         let mut strings = SkillTreeStrings::default();
         strings.next_level = "Next Level".to_string();
         strings.spend_point = "[Enter] Spend Point".to_string();
@@ -177,7 +206,7 @@ impl SkillsMovieMetadata {
         strings.point_singular = "point".to_string();
         strings.point_plural = "points".to_string();
         Self {
-            class_name: "SIREN".to_string(),
+            class_name: class.class_title().to_ascii_uppercase(),
             points_title: "SKILL POINTS".to_string(),
             portrait_url: String::new(),
             strings,
@@ -210,12 +239,18 @@ impl LoadedSkillsRuntime {
     /// Builds a clean synthetic 3-branch (`Motion`, `Harmony`, `Cataclysm`) Skills runtime with zero
     /// game-derived payloads for tests and package-free fallback sessions.
     pub fn synthetic_fallback(player_level: u32) -> Self {
-        let mut tree = MayaSkillTreeState::new_maya_fallback(player_level);
-        // Center on Harmony (branch 1) with Phaselock selected, matching `tools/hud_overlay/skills.js:28`.
+        Self::synthetic_fallback_for_class(VaultHunterClass::Siren, player_level)
+    }
+
+    /// Builds a clean synthetic 3-branch Skills runtime for any of the 6 playable Borderlands 2
+    /// Vault Hunter classes with zero game-derived payloads (`UNVERIFIED` host fallback).
+    pub fn synthetic_fallback_for_class(class: VaultHunterClass, player_level: u32) -> Self {
+        let mut tree = MayaSkillTreeState::new_for_class_fallback(class, player_level);
+        // Center on middle branch (1) with Action Skill selected, matching `tools/hud_overlay/skills.js:28`.
         let _ = tree.focus_tree(1);
         let _ = tree.select_action_skill();
         Self {
-            metadata: SkillsMovieMetadata::synthetic_default(),
+            metadata: SkillsMovieMetadata::synthetic_for_class(class),
             tree,
             virtual_assets: BTreeMap::new(),
             is_from_installed_packages: false,
@@ -230,13 +265,30 @@ impl LoadedSkillsRuntime {
         loc_dir: Option<&Path>,
         player_level: u32,
     ) -> Self {
+        Self::load_for_class_or_fallback(VaultHunterClass::Siren, cooked_dir, loc_dir, player_level)
+    }
+
+    /// Loads cooked localized skill names, descriptions, per-grade stat lines, and converted
+    /// icon/portrait SWFs dynamically for any of the 6 playable Vault Hunter classes from
+    /// `cooked_dir` (and optional `loc_dir`), falling back cleanly to
+    /// [`Self::synthetic_fallback_for_class`] if packages are absent or unreadable (`UNVERIFIED`).
+    pub fn load_for_class_or_fallback(
+        class: VaultHunterClass,
+        cooked_dir: Option<&Path>,
+        loc_dir: Option<&Path>,
+        player_level: u32,
+    ) -> Self {
         if let Some(dir) = cooked_dir
             && dir.is_dir()
-            && let Ok(bundle) = ow_assets::skill_tree::extract_siren_skill_tree_bundle(dir, loc_dir)
+            && let Ok(bundle) = ow_assets::skill_tree::extract_vault_hunter_skill_tree_bundle(
+                dir,
+                loc_dir,
+                vault_hunter_id_for_class(class),
+            )
         {
             return Self::from_bundle(&bundle, player_level);
         }
-        Self::synthetic_fallback(player_level)
+        Self::synthetic_fallback_for_class(class, player_level)
     }
 }
 
@@ -286,6 +338,291 @@ pub struct TierLockVisual {
     pub unlocked: bool,
     pub overview_alpha: f64,
     pub progress_frame: u32,
+}
+
+/// Reason why a hovered or selected skill node cannot currently accept a skill point (`UNVERIFIED`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TierLockReason {
+    /// Player has not reached Level 5 (`SKILL_TRAINING_LEVEL`) to earn their first skill point.
+    LevelTooLow {
+        current_level: u32,
+        required_level: u32,
+    },
+    /// Class Action Skill must be unlocked first (1 point) before branch tiers open.
+    ActionSkillRequired {
+        action_skill_name: String,
+    },
+    /// Target tier requires additional invested points in `tree_name`.
+    NeedBranchPoints {
+        tree_name: String,
+        tier: usize,
+        current_points: u32,
+        required_points: u32,
+        points_needed: u32,
+    },
+}
+
+/// Human-readable tier-lock progress preview shown in the skill info box when hovering a locked
+/// node (`UNVERIFIED` host UI polish).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TierLockPreview {
+    pub reason: TierLockReason,
+    /// Clear requirement hint (e.g. `"Need 3 more points in Motion to unlock"`).
+    pub message: String,
+}
+
+/// Formats a tier-lock point-progress hint (`"Need N more point(s) in <Tree> to unlock"`), or
+/// returns `None` once `current_points >= required_points` (`UNVERIFIED`).
+pub fn format_tier_lock_progress(
+    tree_name: &str,
+    current_points: u32,
+    required_points: u32,
+) -> Option<String> {
+    if current_points >= required_points {
+        return None;
+    }
+    let needed = required_points - current_points;
+    let unit = if needed == 1 { "point" } else { "points" };
+    let tree = tree_name.trim();
+    if tree.is_empty() {
+        Some(format!("Need {needed} more {unit} in this tree to unlock"))
+    } else {
+        Some(format!("Need {needed} more {unit} in {tree} to unlock"))
+    }
+}
+
+/// Computes the [`TierLockPreview`] explaining why `(branch_idx, node_idx)` is currently locked,
+/// or `None` if the node's tier (or Action Skill) is already unlocked (`UNVERIFIED`).
+pub fn tier_lock_preview_for_node(
+    skills: &MayaSkillTreeState,
+    branch_idx: usize,
+    node_idx: usize,
+) -> Option<TierLockPreview> {
+    if branch_idx == ACTION_SKILL_TREE_INDEX {
+        if !skills.action_skill_unlocked()
+            && skills.player_level() < SKILL_TRAINING_LEVEL
+            && skills.available_points() == 0
+        {
+            let current_level = skills.player_level();
+            let action_name = skills.action_skill().name.as_str();
+            return Some(TierLockPreview {
+                reason: TierLockReason::LevelTooLow {
+                    current_level,
+                    required_level: SKILL_TRAINING_LEVEL,
+                },
+                message: format!(
+                    "Reach Level {SKILL_TRAINING_LEVEL} to unlock {action_name} (currently Level {current_level})"
+                ),
+            });
+        }
+        return None;
+    }
+
+    let branch = skills.branches().get(branch_idx)?;
+    let node = branch.nodes.get(node_idx)?;
+
+    if !skills.action_skill_unlocked() {
+        let action_name = skills.action_skill().name.clone();
+        if skills.player_level() < SKILL_TRAINING_LEVEL && skills.available_points() == 0 {
+            let current_level = skills.player_level();
+            return Some(TierLockPreview {
+                reason: TierLockReason::LevelTooLow {
+                    current_level,
+                    required_level: SKILL_TRAINING_LEVEL,
+                },
+                message: format!(
+                    "Reach Level {SKILL_TRAINING_LEVEL} and unlock {action_name} to open {}",
+                    branch.name
+                ),
+            });
+        }
+        return Some(TierLockPreview {
+            reason: TierLockReason::ActionSkillRequired {
+                action_skill_name: action_name.clone(),
+            },
+            message: format!("Unlock {action_name} first (1 point) to open {}", branch.name),
+        });
+    }
+
+    let required_points = branch.tier_required_points(node.tier);
+    let current_points = branch.points_spent();
+    if current_points < required_points {
+        let points_needed = required_points - current_points;
+        let message = format_tier_lock_progress(&branch.name, current_points, required_points)
+            .unwrap_or_default();
+        return Some(TierLockPreview {
+            reason: TierLockReason::NeedBranchPoints {
+                tree_name: branch.name.clone(),
+                tier: node.tier,
+                current_points,
+                required_points,
+                points_needed,
+            },
+            message,
+        });
+    }
+
+    None
+}
+
+/// Computes the [`TierLockPreview`] for whichever skill node (Action Skill or tree cell) is
+/// currently highlighted in `skills`, or `None` when unlocked (`UNVERIFIED`).
+pub fn selected_tier_lock_preview(skills: &MayaSkillTreeState) -> Option<TierLockPreview> {
+    if skills.is_action_skill_selected() {
+        tier_lock_preview_for_node(skills, ACTION_SKILL_TREE_INDEX, 0)
+    } else {
+        tier_lock_preview_for_node(skills, skills.selected_tree(), skills.cursor_index())
+    }
+}
+
+/// Computes Quick-Change skill-tree respec refund & modest level-scaled cash cost:
+/// returns `(refunded_points, cash_cost)` where `(0, 0)` is returned when `invested_points == 0`
+/// (`UNVERIFIED` host stand-in formula).
+pub const fn compute_respec_refund(invested_points: u32, player_level: u32) -> (u32, u32) {
+    if invested_points == 0 {
+        return (0, 0);
+    }
+    let lvl = if player_level < 1 {
+        1u64
+    } else if player_level > 80 {
+        80u64
+    } else {
+        player_level as u64
+    };
+    let raw = lvl * lvl * (RESPEC_LEVEL_COST_FACTOR as u64);
+    let cost = if raw < RESPEC_MIN_CASH_COST as u64 {
+        RESPEC_MIN_CASH_COST
+    } else if raw > RESPEC_MAX_CASH_COST as u64 {
+        RESPEC_MAX_CASH_COST
+    } else {
+        raw as u32
+    };
+    (invested_points, cost)
+}
+
+/// Snapshot of a pending or simulated Quick-Change skill-tree respec (`UNVERIFIED`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RespecSummary {
+    pub invested_points: u32,
+    pub refunded_points: u32,
+    pub cash_cost: u32,
+    pub player_cash: u32,
+    pub can_afford: bool,
+}
+
+impl RespecSummary {
+    /// Computes the respec summary for `skills` against the player's current `player_cash`.
+    pub fn for_tree(skills: &MayaSkillTreeState, player_cash: u32) -> Self {
+        let invested_points = skills.total_points_spent();
+        let (refunded_points, cash_cost) =
+            compute_respec_refund(invested_points, skills.player_level());
+        let can_afford = player_cash >= cash_cost;
+        Self {
+            invested_points,
+            refunded_points,
+            cash_cost,
+            player_cash,
+            can_afford,
+        }
+    }
+
+    /// True when at least one point is invested and the player can afford the respec fee.
+    pub const fn can_respec(&self) -> bool {
+        self.refunded_points > 0 && self.can_afford
+    }
+
+    /// Concise prompt or refusal string suitable for the Skills footer bar (`UNVERIFIED`).
+    pub fn prompt_text(&self) -> String {
+        if self.refunded_points == 0 {
+            "No skill points invested to respec".to_string()
+        } else if !self.can_afford {
+            format!(
+                "Respec requires ${} (have ${})",
+                self.cash_cost, self.player_cash
+            )
+        } else {
+            let unit = if self.refunded_points == 1 {
+                "point"
+            } else {
+                "points"
+            };
+            format!(
+                "Respec {} {unit} for ${}? [Enter] Confirm   [Escape] Cancel",
+                self.refunded_points, self.cash_cost
+            )
+        }
+    }
+}
+
+/// Two-step confirmation state machine for Quick-Change skill respec (`UNVERIFIED`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RespecConfirmState {
+    #[default]
+    Idle,
+    AwaitingConfirm(RespecSummary),
+}
+
+impl RespecConfirmState {
+    /// Requests a respec confirmation for `skills` and `player_cash`. Transitions to
+    /// [`Self::AwaitingConfirm`] only when points are invested and affordable; returns the summary.
+    pub fn request(&mut self, skills: &MayaSkillTreeState, player_cash: u32) -> RespecSummary {
+        let summary = RespecSummary::for_tree(skills, player_cash);
+        if summary.can_respec() {
+            *self = RespecConfirmState::AwaitingConfirm(summary);
+        } else {
+            *self = RespecConfirmState::Idle;
+        }
+        summary
+    }
+
+    /// Cancels any pending respec confirmation. Returns `true` if state transitioned to `Idle`.
+    pub fn cancel(&mut self) -> bool {
+        if matches!(self, RespecConfirmState::AwaitingConfirm(_)) {
+            *self = RespecConfirmState::Idle;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Executes the pending respec, re-validating invested points and cash affordability before
+    /// deducting `cash_cost` and refunding all points. Returns `Some(executed_summary)` on success.
+    pub fn confirm(
+        &mut self,
+        skills: &mut MayaSkillTreeState,
+        player_cash: &mut u32,
+    ) -> Option<RespecSummary> {
+        if !matches!(self, RespecConfirmState::AwaitingConfirm(_)) {
+            return None;
+        }
+        *self = RespecConfirmState::Idle;
+        let summary = RespecSummary::for_tree(skills, *player_cash);
+        if !summary.can_respec() {
+            return None;
+        }
+        *player_cash = player_cash.saturating_sub(summary.cash_cost);
+        let _ = skills.set_overview_mode(false);
+        let actual_refunded = skills.refund_all();
+        let _ = skills.select_action_skill();
+        Some(RespecSummary {
+            refunded_points: actual_refunded,
+            player_cash: *player_cash,
+            ..summary
+        })
+    }
+
+    /// Returns the pending [`RespecSummary`] when awaiting confirmation.
+    pub const fn pending(&self) -> Option<RespecSummary> {
+        match *self {
+            RespecConfirmState::Idle => None,
+            RespecConfirmState::AwaitingConfirm(s) => Some(s),
+        }
+    }
+
+    /// True while awaiting user confirmation of a skill respec.
+    pub const fn is_awaiting_confirm(&self) -> bool {
+        matches!(self, RespecConfirmState::AwaitingConfirm(_))
+    }
 }
 
 /// Formats a live skill rank badge (`"N/5"`, `"N/1"`, or boosted Class Mod `"M/5"`) and reports
@@ -859,6 +1196,28 @@ pub fn skill_info_html(
     html
 }
 
+/// Builds Scaleform Flash HTML for `InformationBox.SetInfo` using [`skill_info_html`] and appends
+/// a highlighted tier-lock progress preview line (e.g. `"Need 3 more points in Motion to unlock"`)
+/// whenever `lock_preview` is `Some` (`UNVERIFIED` host UI polish).
+pub fn skill_info_html_with_lock_preview(
+    skill: &SkillNodeDesc,
+    locked: bool,
+    bonus: u8,
+    strings: &SkillTreeStrings,
+    lock_preview: Option<&TierLockPreview>,
+) -> String {
+    let mut html = skill_info_html(skill, locked, bonus, strings);
+    if let Some(preview) = lock_preview
+        && !preview.message.is_empty()
+    {
+        html.push_str(&format!(
+            "\n\n<font color='{SKILL_COLOR_TIER_LOCK_HINT}'>{}</font>",
+            escape_flash_html(&preview.message)
+        ));
+    }
+    html
+}
+
 /// Replaces any unexpanded `<StringAliasMap:...>` token in a localized tooltip string with
 /// `fallback_key` (or falls back to `default_label` if empty) so Flash HTML never strips key hints.
 fn format_tooltip_with_key(raw: &str, fallback_key: &str, default_label: &str) -> String {
@@ -928,12 +1287,13 @@ pub struct Bl2SkillsDriver {
     booted: bool,
     entered_skills: bool,
     populated: bool,
+    needs_repopulate: bool,
     boot_ticks: u32,
     has_real_layout: bool,
     tilt: Menu3dTilt,
     wrapper_home_y: Option<f64>,
     bkgd_home_yscale: Option<f64>,
-    last_sync_key: Option<(u64, u64)>,
+    last_sync_key: Option<(u64, u64, RespecConfirmState)>,
     last_class_mod_title: Option<String>,
     last_points: Option<u32>,
     last_selected_branch: Option<usize>,
@@ -941,7 +1301,13 @@ pub struct Bl2SkillsDriver {
     selected_clip: Option<SelectedClip>,
     displayed_progress: [Option<u32>; MAYA_TREE_COUNT],
     displayed_cell_states: BTreeMap<String, String>,
+    displayed_cell_badges: BTreeMap<String, (bool, String)>,
+    displayed_cell_alphas: BTreeMap<String, u16>,
     displayed_action_state: Option<u8>,
+    displayed_action_badge: Option<String>,
+    last_info_key: Option<(String, String)>,
+    last_tooltip_html: Option<String>,
+    respec_confirm: RespecConfirmState,
     action_ow_icon_created: bool,
     hovered_nav_tab: Option<usize>,
     hit_rects: Vec<SkillsHitRect>,
@@ -965,6 +1331,7 @@ impl Bl2SkillsDriver {
             booted: false,
             entered_skills: false,
             populated: false,
+            needs_repopulate: false,
             boot_ticks: 0,
             has_real_layout: false,
             tilt: Menu3dTilt::from_movie_pose(DEFAULT_SKILLS_Y_ROTATION_DEG, 640.0, 360.0),
@@ -978,7 +1345,13 @@ impl Bl2SkillsDriver {
             selected_clip: None,
             displayed_progress: [None; MAYA_TREE_COUNT],
             displayed_cell_states: BTreeMap::new(),
+            displayed_cell_badges: BTreeMap::new(),
+            displayed_cell_alphas: BTreeMap::new(),
             displayed_action_state: None,
+            displayed_action_badge: None,
+            last_info_key: None,
+            last_tooltip_html: None,
+            respec_confirm: RespecConfirmState::Idle,
             action_ow_icon_created: false,
             hovered_nav_tab: None,
             hit_rects: Vec::new(),
@@ -1037,8 +1410,86 @@ impl Bl2SkillsDriver {
             self.meta = meta;
             self.last_sync_key = None;
             self.last_class_mod_title = None;
+            self.last_info_key = None;
+            self.last_tooltip_html = None;
             self.settle_frames_remaining = self.settle_frames_remaining.max(2);
         }
+    }
+
+    /// Re-initializes the driver for a Vault Hunter class switch (any of the 6 BL2 classes),
+    /// clearing cached per-cell visuals and scheduling a clean repopulation of `SetCharacter`,
+    /// `SetTreeName`, and `SetCellVisible` on the next sync (`UNVERIFIED`).
+    pub fn reset_for_class_switch(&mut self, meta: SkillsMovieMetadata) {
+        self.meta = meta;
+        self.needs_repopulate = true;
+        self.last_sync_key = None;
+        self.last_class_mod_title = None;
+        self.last_points = None;
+        self.last_selected_branch = None;
+        self.last_overview = None;
+        self.selected_clip = None;
+        self.displayed_progress = [None; MAYA_TREE_COUNT];
+        self.displayed_cell_states.clear();
+        self.displayed_cell_badges.clear();
+        self.displayed_cell_alphas.clear();
+        self.displayed_action_state = None;
+        self.displayed_action_badge = None;
+        self.last_info_key = None;
+        self.last_tooltip_html = None;
+        self.respec_confirm = RespecConfirmState::Idle;
+        self.settle_frames_remaining = self.settle_frames_remaining.max(SKILLS_TRANSITION_SETTLE_FRAMES);
+    }
+
+    /// Current two-step Quick-Change respec confirmation state (`UNVERIFIED`).
+    pub const fn respec_confirm(&self) -> RespecConfirmState {
+        self.respec_confirm
+    }
+
+    /// Opens (or evaluates) a Quick-Change respec confirmation prompt against `player_cash`.
+    /// When points are invested and affordable, surfaces the confirmation banner in the Skills
+    /// footer on the next sync (`UNVERIFIED`).
+    pub fn request_respec_confirm(
+        &mut self,
+        skills: &MayaSkillTreeState,
+        player_cash: u32,
+    ) -> RespecSummary {
+        let prev = self.respec_confirm;
+        let summary = self.respec_confirm.request(skills, player_cash);
+        if self.respec_confirm != prev {
+            self.last_tooltip_html = None;
+            self.settle_frames_remaining = self.settle_frames_remaining.max(2);
+        }
+        summary
+    }
+
+    /// Cancels a pending respec confirmation prompt. Returns `true` if a prompt was active.
+    pub fn cancel_respec_confirm(&mut self) -> bool {
+        if self.respec_confirm.cancel() {
+            self.last_tooltip_html = None;
+            self.settle_frames_remaining = self.settle_frames_remaining.max(2);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Confirms a pending Quick-Change respec, deducts `cash_cost` from `player_cash`, refunds all
+    /// invested points, and immediately diff-pushes the updated tree into the booted movie
+    /// (`UNVERIFIED`).
+    pub fn confirm_respec_and_sync(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        skills: &mut MayaSkillTreeState,
+        player_cash: &mut u32,
+    ) -> Result<Option<RespecSummary>, MovieError> {
+        let executed = self.respec_confirm.confirm(skills, player_cash);
+        if executed.is_some() {
+            self.last_tooltip_html = None;
+            if self.booted {
+                let _ = self.sync_after_advance(player, skills)?;
+            }
+        }
+        Ok(executed)
     }
 
     /// Dispatches a keyboard or controller [`SkillsInputAction`] against `skills` and immediately
@@ -1140,7 +1591,16 @@ impl Bl2SkillsDriver {
             return Ok(false);
         }
 
-        let sync_key = (skills.revision(), hash_class_mod_context(skills));
+        if self.needs_repopulate {
+            self.populate_once(player, skills)?;
+            self.needs_repopulate = false;
+        }
+
+        let sync_key = (
+            skills.revision(),
+            hash_class_mod_context(skills),
+            self.respec_confirm,
+        );
         let state_changed = self.last_sync_key != Some(sync_key);
         if !state_changed && self.settle_frames_remaining == 0 {
             return Ok(true);
@@ -1616,7 +2076,8 @@ impl Bl2SkillsDriver {
             transition_triggered = true;
         }
 
-        // 4. Cell alpha dimming for locked tiers in Overview mode (`_alpha = 55`, else `100`).
+        // 4. Cell alpha dimming for locked tiers in Overview mode (`_alpha = 55`, else `100`),
+        //    diff-skipped per cell so cursor moves never rewrite unchanged `_alpha` properties.
         for (branch_idx, branch) in skills.branches().iter().enumerate() {
             for node in &branch.nodes {
                 let open = skills.is_tier_unlocked(branch_idx, node.tier);
@@ -1626,7 +2087,11 @@ impl Bl2SkillsDriver {
                 } else {
                     100.0
                 };
-                self.set_number(player, &format!("{cell}._alpha"), alpha)?;
+                let alpha_tenths = (alpha * 10.0).round() as u16;
+                if self.displayed_cell_alphas.get(&cell).copied() != Some(alpha_tenths) {
+                    self.set_number(player, &format!("{cell}._alpha"), alpha)?;
+                    self.displayed_cell_alphas.insert(cell, alpha_tenths);
+                }
             }
         }
 
@@ -1674,23 +2139,34 @@ impl Bl2SkillsDriver {
                         )?;
                     }
                     self.displayed_cell_states.insert(cell.clone(), state);
+                    // `SetState` can reset internal cell child clips; force badge re-push.
+                    self.displayed_cell_badges.remove(&cell);
                 }
 
                 // Class Mod bonuses apply once at least 1 skill point is invested.
                 let raw_bonus = skills.skill_bonus(&node.id);
                 let (badge_text, overclocked) = format_rank_badge(node.rank, raw_bonus, node.max_rank);
-                self.set_bool(player, &format!("{cell}.overclocked._visible"), overclocked)?;
-                if !is_disabled {
-                    let colour = overclocked.then_some(SKILL_GRADE_BONUS_HEX);
-                    self.set_grade_text(
-                        player,
-                        &format!("{cell}.points"),
-                        &badge_text,
-                        colour,
-                    )?;
+                let target_badge = if is_disabled {
+                    String::new()
                 } else {
-                    // Clear any stale badge left behind when a tier re-locks after a respec.
-                    self.set_string(player, &format!("{cell}.points.htmlText"), "")?;
+                    badge_text
+                };
+                let next_badge_key = (overclocked, target_badge);
+                if self.displayed_cell_badges.get(&cell) != Some(&next_badge_key) {
+                    self.set_bool(player, &format!("{cell}.overclocked._visible"), overclocked)?;
+                    if !next_badge_key.1.is_empty() {
+                        let colour = overclocked.then_some(SKILL_GRADE_BONUS_HEX);
+                        self.set_grade_text(
+                            player,
+                            &format!("{cell}.points"),
+                            &next_badge_key.1,
+                            colour,
+                        )?;
+                    } else {
+                        // Clear any stale badge left behind when a tier re-locks after a respec.
+                        self.set_string(player, &format!("{cell}.points.htmlText"), "")?;
+                    }
+                    self.displayed_cell_badges.insert(cell, next_badge_key);
                 }
             }
         }
@@ -1745,17 +2221,25 @@ impl Bl2SkillsDriver {
                 )?;
             }
             self.displayed_action_state = Some(action_state);
+            self.displayed_action_badge = None;
         }
-        if grade > 0 || points > 0 {
-            let (action_badge, _) = format_rank_badge(grade, 0, action.max_rank);
-            self.set_grade_text(
-                player,
-                &format!("{action_bg}.points"),
-                &action_badge,
-                None,
-            )?;
+        let target_action_badge = if grade > 0 || points > 0 {
+            format_rank_badge(grade, 0, action.max_rank).0
         } else {
-            self.set_string(player, &format!("{action_bg}.points.htmlText"), "")?;
+            String::new()
+        };
+        if self.displayed_action_badge.as_deref() != Some(target_action_badge.as_str()) {
+            if !target_action_badge.is_empty() {
+                self.set_grade_text(
+                    player,
+                    &format!("{action_bg}.points"),
+                    &target_action_badge,
+                    None,
+                )?;
+            } else {
+                self.set_string(player, &format!("{action_bg}.points.htmlText"), "")?;
+            }
+            self.displayed_action_badge = Some(target_action_badge);
         }
         Ok(())
     }
@@ -1928,35 +2412,46 @@ impl Bl2SkillsDriver {
         }
 
         // Re-assert plate + info card fit and populate `InformationBox.SetInfo` + `$WillowBody` name.
-        self.apply_info_card(player)?;
-        let body_html = skill_info_html(selected_node, locked, bonus, &self.meta.strings);
+        let lock_preview = selected_tier_lock_preview(skills);
+        let body_html = skill_info_html_with_lock_preview(
+            selected_node,
+            locked,
+            bonus,
+            &self.meta.strings,
+            lock_preview.as_ref(),
+        );
         let wrapped_desc = format!(
             "<textformat leading=\"{DESCRIPTION_LEADING}\"><font face=\"$WillowBody\" size=\"{DESCRIPTION_SIZE}\">{body_html}</font></textformat>"
         );
-        self.invoke_raw(
-            player,
-            "skills.InformationBox.SetInfo",
-            &[
-                AsValue::String(selected_node.name.clone()),
-                AsValue::String(wrapped_desc),
-            ],
-        )?;
-        // Re-assert the `DescriptionBkgd._yscale` floor immediately after `SetInfo` so there is
-        // zero 1-frame shrink flash before the next settle tick (`UNVERIFIED` visual polish).
-        if let Some(home_ys) = self.bkgd_home_yscale {
-            let bkgd_ys_path = "skills.InformationBox.infoWrapper.DescriptionBkgd._yscale";
-            let cur_bkgd_ys = self.get_number(player, bkgd_ys_path)?;
-            let min_ys = home_ys * CARD_BKGD_MIN_Y_RATIO;
-            if !cur_bkgd_ys.is_finite() || cur_bkgd_ys + 0.5 < min_ys {
-                self.set_number(player, bkgd_ys_path, min_ys)?;
+        let next_info_key = (selected_node.name.clone(), wrapped_desc);
+        if clip_changed || self.last_info_key.as_ref() != Some(&next_info_key) {
+            self.apply_info_card(player)?;
+            self.invoke_raw(
+                player,
+                "skills.InformationBox.SetInfo",
+                &[
+                    AsValue::String(next_info_key.0.clone()),
+                    AsValue::String(next_info_key.1.clone()),
+                ],
+            )?;
+            // Re-assert the `DescriptionBkgd._yscale` floor immediately after `SetInfo` so there is
+            // zero 1-frame shrink flash before the next settle tick (`UNVERIFIED` visual polish).
+            if let Some(home_ys) = self.bkgd_home_yscale {
+                let bkgd_ys_path = "skills.InformationBox.infoWrapper.DescriptionBkgd._yscale";
+                let cur_bkgd_ys = self.get_number(player, bkgd_ys_path)?;
+                let min_ys = home_ys * CARD_BKGD_MIN_Y_RATIO;
+                if !cur_bkgd_ys.is_finite() || cur_bkgd_ys + 0.5 < min_ys {
+                    self.set_number(player, bkgd_ys_path, min_ys)?;
+                }
             }
+            let escaped_name = escape_flash_html(&next_info_key.0);
+            self.set_string(
+                player,
+                "skills.InformationBox.infoWrapper.SkillName.htmlText",
+                &format!("<font face=\"$WillowBody\">{escaped_name}</font>"),
+            )?;
+            self.last_info_key = Some(next_info_key);
         }
-        let escaped_name = escape_flash_html(&selected_node.name);
-        self.set_string(
-            player,
-            "skills.InformationBox.infoWrapper.SkillName.htmlText",
-            &format!("<font face=\"$WillowBody\">{escaped_name}</font>"),
-        )?;
         Ok(clip_changed)
     }
 
@@ -1966,49 +2461,61 @@ impl Bl2SkillsDriver {
         skills: &MayaSkillTreeState,
         overview: bool,
     ) -> Result<(), MovieError> {
-        let can_spend = if overview {
-            false
-        } else if skills.is_action_skill_selected() {
-            skills
-                .can_allocate_node(crate::inventory_movie::ACTION_SKILL_TREE_INDEX, 0)
-                .is_ok()
+        let html = if let Some(summary) = self.respec_confirm.pending() {
+            let prompt = escape_flash_html(&summary.prompt_text());
+            format!(
+                "<textformat leading=\"{SKILL_TOOLTIP_LEADING}\"><p align=\"center\"><font face=\"$WillowBody\" size=\"15\" color=\"{SKILL_COLOR_CURRENT}\">{prompt}</font></p></textformat>"
+            )
         } else {
-            skills
-                .can_allocate_node(skills.selected_tree(), skills.cursor_index())
-                .is_ok()
+            let can_spend = if overview {
+                false
+            } else if skills.is_action_skill_selected() {
+                skills
+                    .can_allocate_node(ACTION_SKILL_TREE_INDEX, 0)
+                    .is_ok()
+            } else {
+                skills
+                    .can_allocate_node(skills.selected_tree(), skills.cursor_index())
+                    .is_ok()
+            };
+
+            let spend_label = format_tooltip_with_key(
+                &self.meta.strings.spend_point,
+                "[Enter]",
+                "[Enter] Spend Point",
+            );
+            let overview_label = format_tooltip_with_key(
+                &self.meta.strings.overview,
+                "[Q]",
+                "[Q] Toggle Overview",
+            );
+            let close_label = format_tooltip_with_key(
+                &self.meta.strings.close,
+                "[Escape]",
+                "[Escape] Close",
+            )
+            .replace("[Esc]", "[Escape]");
+
+            let mut tips: Vec<&str> = Vec::with_capacity(3);
+            if can_spend {
+                tips.push(spend_label.as_str());
+            }
+            tips.push(overview_label.as_str());
+            tips.push(close_label.as_str());
+
+            let escaped_tips: Vec<String> = tips.into_iter().map(escape_flash_html).collect();
+            format!(
+                "<textformat leading=\"{SKILL_TOOLTIP_LEADING}\"><p align=\"center\"><font face=\"$WillowBody\" size=\"15\" color=\"{SKILL_TOOLTIP_HEX}\">{}</font></p></textformat>",
+                escaped_tips.join("    ")
+            )
         };
-
-        let spend_label = format_tooltip_with_key(
-            &self.meta.strings.spend_point,
-            "[Enter]",
-            "[Enter] Spend Point",
-        );
-        let overview_label = format_tooltip_with_key(
-            &self.meta.strings.overview,
-            "[Q]",
-            "[Q] Toggle Overview",
-        );
-        let close_label = format_tooltip_with_key(
-            &self.meta.strings.close,
-            "[Escape]",
-            "[Escape] Close",
-        )
-        .replace("[Esc]", "[Escape]");
-
-        let mut tips: Vec<&str> = Vec::with_capacity(3);
-        if can_spend {
-            tips.push(spend_label.as_str());
+        if self.last_tooltip_html.as_deref() == Some(html.as_str()) {
+            return Ok(());
         }
-        tips.push(overview_label.as_str());
-        tips.push(close_label.as_str());
-
-        let escaped_tips: Vec<String> = tips.into_iter().map(escape_flash_html).collect();
-        let html = format!(
-            "<textformat leading=\"{SKILL_TOOLTIP_LEADING}\"><p align=\"center\"><font face=\"$WillowBody\" size=\"15\" color=\"{SKILL_TOOLTIP_HEX}\">{}</font></p></textformat>",
-            escaped_tips.join("    ")
-        );
         self.set_bool(player, "tooltips.tooltips.html", true)?;
-        self.set_string(player, "tooltips.tooltips.htmlText", &html)
+        self.set_string(player, "tooltips.tooltips.htmlText", &html)?;
+        self.last_tooltip_html = Some(html);
+        Ok(())
     }
 
     fn set_grade_text(
@@ -3132,6 +3639,251 @@ mod tests {
                 .unwrap(),
             AsValue::String(String::new()),
             "respec must clear stale rank badge on re-locked tier cell"
+        );
+    }
+
+    #[test]
+    fn tier_lock_progress_preview_explains_level_action_skill_and_branch_point_requirements() {
+        // Pure point-progress formatter handles singular, plural, empty tree name, and unlocked tiers.
+        assert_eq!(
+            format_tier_lock_progress("Motion", 4, 5),
+            Some("Need 1 more point in Motion to unlock".to_string())
+        );
+        assert_eq!(
+            format_tier_lock_progress("Harmony", 2, 5),
+            Some("Need 3 more points in Harmony to unlock".to_string())
+        );
+        assert_eq!(
+            format_tier_lock_progress("", 0, 5),
+            Some("Need 5 more points in this tree to unlock".to_string())
+        );
+        assert_eq!(format_tier_lock_progress("Cataclysm", 5, 5), None);
+        assert_eq!(format_tier_lock_progress("Cataclysm", 12, 10), None);
+
+        // Level < 5 with 0 points -> LevelTooLow preview on both Action Skill and branch cells.
+        let mut lv3 = MayaSkillTreeState::new_maya_fallback(3);
+        let lv3_action = selected_tier_lock_preview(&lv3).expect("lv3 action skill must show lock preview");
+        assert_eq!(
+            lv3_action.reason,
+            TierLockReason::LevelTooLow {
+                current_level: 3,
+                required_level: SKILL_TRAINING_LEVEL,
+            }
+        );
+        assert!(lv3_action.message.contains("Level 5"));
+        assert!(lv3.select_node(0, 0));
+        let lv3_node = selected_tier_lock_preview(&lv3).expect("lv3 branch node must show lock preview");
+        assert!(matches!(lv3_node.reason, TierLockReason::LevelTooLow { .. }));
+
+        // Level 15 (11 points) before unlocking Action Skill -> ActionSkillRequired on branch node.
+        let mut skills = MayaSkillTreeState::new_maya_fallback(15);
+        assert!(selected_tier_lock_preview(&skills).is_none()); // Action skill itself is unlockable!
+        assert!(skills.select_node(0, 0));
+        let pre_action = selected_tier_lock_preview(&skills).expect("pre-action branch node must preview requirement");
+        assert_eq!(
+            pre_action.reason,
+            TierLockReason::ActionSkillRequired {
+                action_skill_name: "Phaselock".to_string(),
+            }
+        );
+        assert!(pre_action.message.contains("Phaselock"));
+        assert!(pre_action.message.contains("Motion"));
+
+        // Unlock Phaselock -> Tier 0 unlocked (`None`), Tier 1 needs 5 more points in Motion.
+        assert_eq!(skills.allocate_action_skill(), Ok(1));
+        assert!(selected_tier_lock_preview(&skills).is_none());
+        assert!(skills.select_node(0, 2)); // Tier 1 node
+        let t1_need5 = selected_tier_lock_preview(&skills).expect("tier 1 locked at 0 pts");
+        assert_eq!(
+            t1_need5.reason,
+            TierLockReason::NeedBranchPoints {
+                tree_name: "Motion".to_string(),
+                tier: 1,
+                current_points: 0,
+                required_points: 5,
+                points_needed: 5,
+            }
+        );
+        assert_eq!(t1_need5.message, "Need 5 more points in Motion to unlock");
+
+        // Invest 4 points in Motion Tier 0 -> Tier 1 preview updates to singular "1 more point".
+        assert!(skills.select_node(0, 0));
+        for _ in 0..4 {
+            assert!(skills.allocate_selected().is_ok());
+        }
+        assert!(skills.select_node(0, 2));
+        let t1_need1 = selected_tier_lock_preview(&skills).expect("tier 1 locked at 4 pts");
+        assert_eq!(t1_need1.message, "Need 1 more point in Motion to unlock");
+
+        // Info box HTML helper appends highlighted lock hint without breaking locked wrapper.
+        let node = skills.selected_skill_desc().unwrap();
+        let strings = SkillsMovieMetadata::synthetic_default().strings;
+        let html = skill_info_html_with_lock_preview(node, true, 0, &strings, Some(&t1_need1));
+        assert!(html.starts_with(&format!("<font color=\"{SKILL_COLOR_LOCKED}\">")));
+        assert!(html.contains("Need 1 more point in Motion to unlock"));
+        assert!(html.contains(SKILL_COLOR_TIER_LOCK_HINT));
+
+        // 5th point unlocks Tier 1 -> preview clears to None!
+        assert!(skills.select_node(0, 0));
+        assert_eq!(skills.allocate_selected(), Ok(5));
+        assert!(skills.select_node(0, 2));
+        assert!(selected_tier_lock_preview(&skills).is_none());
+    }
+
+    #[test]
+    fn respec_refund_cost_and_two_step_confirm_flow_with_driver_sync() {
+        // 0 invested points -> (0, 0) at every level.
+        assert_eq!(compute_respec_refund(0, 1), (0, 0));
+        assert_eq!(compute_respec_refund(0, 50), (0, 0));
+        assert_eq!(compute_respec_refund(0, 80), (0, 0));
+
+        // Modest level-scaled Quick-Change respec cost scales monotonically and clamps safely.
+        let (r1, c1) = compute_respec_refund(3, 1);
+        let (r5, c5) = compute_respec_refund(3, 5);
+        let (r20, c20) = compute_respec_refund(10, 20);
+        let (r80, c80) = compute_respec_refund(40, 80);
+        let (r_max, c_max) = compute_respec_refund(40, u32::MAX);
+        assert_eq!((r1, r5, r20, r80, r_max), (3, 3, 10, 40, 40));
+        assert!(c1 >= RESPEC_MIN_CASH_COST);
+        assert!(c1 < c5 && c5 < c20 && c20 < c80);
+        assert_eq!(c80, c_max, "levels above 80 must clamp cleanly without overflow");
+        assert!(c80 <= RESPEC_MAX_CASH_COST);
+
+        // Drive two-step confirmation through Bl2SkillsDriver on synthetic SWF.
+        let swf = build_synthetic_skills_status_menu_swf();
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new("UI_StatusMenu/RespecConfirm.swf", swf))
+            .expect("load synthetic skills SWF");
+        let mut driver = Bl2SkillsDriver::from_metadata(handle, SkillsMovieMetadata::synthetic_default());
+        let mut skills = MayaSkillTreeState::new_maya_fallback(12); // Lv 12 -> 8 points, cost 720
+        for _ in 0..8 {
+            if driver.tick(&mut player, &skills, 1.0 / 30.0).unwrap() {
+                break;
+            }
+        }
+        assert!(driver.is_booted());
+
+        // Nothing invested yet -> request stays Idle.
+        let empty_req = driver.request_respec_confirm(&skills, 5_000);
+        assert!(!empty_req.can_respec());
+        assert!(!driver.respec_confirm().is_awaiting_confirm());
+
+        // Invest 3 points (Action Skill + 2 in Motion T0).
+        assert_eq!(skills.allocate_action_skill(), Ok(1));
+        assert_eq!(skills.allocate_node(0, 0), Ok(1));
+        assert_eq!(skills.allocate_node(0, 0), Ok(2));
+
+        // Insufficient cash refuses confirmation cleanly.
+        let poor_req = driver.request_respec_confirm(&skills, 10);
+        assert!(!poor_req.can_afford);
+        assert!(!poor_req.can_respec());
+        assert!(!driver.respec_confirm().is_awaiting_confirm());
+        assert!(poor_req.prompt_text().contains("requires $"));
+
+        // Sufficient cash enters AwaitingConfirm and surfaces confirmation prompt in movie tooltips.
+        let mut cash = 2_000u32;
+        let ok_req = driver.request_respec_confirm(&skills, cash);
+        assert!(ok_req.can_respec());
+        assert_eq!(ok_req.refunded_points, 3);
+        assert!(driver.respec_confirm().is_awaiting_confirm());
+        assert!(driver.tick(&mut player, &skills, 1.0 / 30.0).unwrap());
+        match player
+            .get_variable(handle, "tooltips.tooltips.htmlText")
+            .unwrap()
+        {
+            AsValue::String(s) => {
+                assert!(s.contains("Respec 3 points"), "expected respec confirm prompt, got {s}");
+                assert!(s.contains("[Enter] Confirm"), "got {s}");
+            }
+            other => panic!("expected tooltip htmlText string, got {other:?}"),
+        }
+
+        // Cancel returns cleanly to Idle without spending cash or refunding points.
+        assert!(driver.cancel_respec_confirm());
+        assert!(!driver.respec_confirm().is_awaiting_confirm());
+        assert_eq!(skills.total_points_spent(), 3);
+        assert_eq!(cash, 2_000);
+
+        // Request again and confirm -> deducts cash_cost, refunds all 3 points, syncs movie to 8 pts.
+        let req2 = driver.request_respec_confirm(&skills, cash);
+        assert!(req2.can_respec());
+        let executed = driver
+            .confirm_respec_and_sync(&mut player, &mut skills, &mut cash)
+            .unwrap()
+            .expect("confirmed respec must execute");
+        assert_eq!(executed.refunded_points, 3);
+        assert_eq!(cash, 2_000 - executed.cash_cost);
+        assert_eq!(skills.available_points(), 8);
+        assert_eq!(skills.total_points_spent(), 0);
+        assert!(!driver.respec_confirm().is_awaiting_confirm());
+        assert_eq!(
+            player.get_variable(handle, "rec_pts").unwrap(),
+            AsValue::Number(8.0)
+        );
+    }
+
+    #[test]
+    fn all_six_vault_hunter_class_trees_switch_cleanly_with_zero_idle_churn() {
+        let swf = build_synthetic_skills_status_menu_swf();
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new("UI_StatusMenu/AllSixClasses.swf", swf))
+            .expect("load synthetic skills SWF");
+
+        let mut runtime = LoadedSkillsRuntime::synthetic_fallback_for_class(VaultHunterClass::Siren, 20);
+        let mut driver = Bl2SkillsDriver::from_metadata(handle, runtime.metadata.clone());
+        for _ in 0..8 {
+            if driver.tick(&mut player, &runtime.tree, 1.0 / 30.0).unwrap() {
+                break;
+            }
+        }
+        assert!(driver.is_booted());
+
+        for class in VaultHunterClass::ALL {
+            let preview = class.podium_preview();
+            runtime = LoadedSkillsRuntime::synthetic_fallback_for_class(class, 20);
+            assert_eq!(runtime.metadata.class_name, class.class_title().to_ascii_uppercase());
+            assert_eq!(runtime.tree.action_skill().name, class.action_skill_name());
+            assert_eq!(runtime.tree.branches()[0].name, preview.skill_trees[0]);
+            assert_eq!(runtime.tree.branches()[1].name, preview.skill_trees[1]);
+            assert_eq!(runtime.tree.branches()[2].name, preview.skill_trees[2]);
+            assert_eq!(runtime.tree.available_points(), 16);
+
+            // Also verify package-absent loader falls back cleanly for every class.
+            let loaded_fallback = LoadedSkillsRuntime::load_for_class_or_fallback(class, None, None, 20);
+            assert!(!loaded_fallback.is_from_installed_packages);
+            assert_eq!(loaded_fallback.metadata.class_name, runtime.metadata.class_name);
+
+            driver.reset_for_class_switch(runtime.metadata.clone());
+            assert!(driver.tick(&mut player, &runtime.tree, 1.0 / 30.0).unwrap());
+            assert_eq!(
+                player.get_variable(handle, "rec_cls").unwrap(),
+                AsValue::String(class.class_title().to_ascii_uppercase())
+            );
+            assert_eq!(
+                player.get_variable(handle, "rec_last_tree_name").unwrap(),
+                AsValue::String(preview.skill_trees[2].to_string())
+            );
+            assert_eq!(
+                player.get_variable(handle, "rec_info_name").unwrap(),
+                AsValue::String(class.action_skill_name().to_string())
+            );
+        }
+
+        // Step through settle frames, then verify strictly 0 AVM1 calls on idle ticks.
+        for _ in 0..usize::from(SKILLS_TRANSITION_SETTLE_FRAMES) + 3 {
+            let _ = driver.tick(&mut player, &runtime.tree, 1.0 / 30.0).unwrap();
+        }
+        assert!(!driver.needs_settle_frames());
+        let calls_settled = driver.avm_calls_total();
+        for _ in 0..8 {
+            assert!(driver.tick(&mut player, &runtime.tree, 1.0 / 30.0).unwrap());
+        }
+        assert_eq!(
+            driver.avm_calls_total(),
+            calls_settled,
+            "settled Skills driver must issue 0 AVM1 calls across unchanged idle ticks"
         );
     }
 

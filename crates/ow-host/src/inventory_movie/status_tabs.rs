@@ -29,6 +29,7 @@ use ow_skills::skills::SkillType;
 use ow_skills::tree::{SkillTree, TRAINING_LEVEL};
 
 use crate::inventory::{GearSlotKind, InventoryOverlayView};
+use crate::pause_movie::VaultHunterClass;
 use crate::ui::{ClipBounds, Menu3dTilt};
 
 /// Sentinel tree index returned by `hit_test_skill_node` when the player clicks the top
@@ -138,10 +139,32 @@ impl StatusMenuTab {
         Self::ALL[next]
     }
 
+    /// Advances to the next top-bar tab with wrap-around (`Tab` / `E` / `.` shortcut; `UNVERIFIED`).
+    pub const fn next(self) -> Self {
+        self.cycle(1)
+    }
+
+    /// Steps to the previous top-bar tab with wrap-around (`Shift+Tab` / `Q` / `,` shortcut; `UNVERIFIED`).
+    pub const fn prev(self) -> Self {
+        self.cycle(-1)
+    }
+
     /// True when this tab is [`StatusMenuTab::Inventory`].
     pub const fn is_inventory(self) -> bool {
         matches!(self, StatusMenuTab::Inventory)
     }
+}
+
+/// High-level top-bar tab switching action for `UI_StatusMenu.StatusMenu` (`Tab`/`Q`/`E`/`1..5`;
+/// `UNVERIFIED` host input abstraction).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StatusMenuTabSwitch {
+    /// Step backward one tab (`Q` / `Shift+Tab` / `,`).
+    PrevTab,
+    /// Step forward one tab (`E` / `Tab` / `.`).
+    NextTab,
+    /// Jump directly to a specific tab (`1..5` or header click).
+    Select(StatusMenuTab),
 }
 
 // ------------------------------------------------------------------------------------------------ Maya Skills Tree (UNVERIFIED host UI projection)
@@ -306,13 +329,23 @@ impl MayaSkillTreeState {
     ///
     /// Uses short own-words labels only (`AGENTS.md` rule 1; **UNVERIFIED** fallback).
     pub fn new_maya_fallback(player_level: u32) -> Self {
+        Self::new_for_class_fallback(VaultHunterClass::Siren, player_level)
+    }
+
+    /// Builds a clean synthetic 3-branch skill tree descriptor for any of the 6 playable
+    /// Borderlands 2 Vault Hunter classes (`Siren`, `Commando`, `Gunzerker`, `Assassin`,
+    /// `Mechromancer`, `Psycho`) with available points derived from `player_level`
+    /// (`level.saturating_sub(4)` so level 5 unlocks the 1st point for the class Action Skill).
+    ///
+    /// Uses short own-words labels only (`AGENTS.md` rule 1; **UNVERIFIED** host fallback).
+    pub fn new_for_class_fallback(class: VaultHunterClass, player_level: u32) -> Self {
         let level = player_level.max(1);
         let available_points = earned_points_for_level(level);
         Self {
             player_level: level,
             available_points,
-            action_skill: fallback_phaselock_node(),
-            branches: fallback_maya_branches(),
+            action_skill: fallback_action_skill_for_class(class),
+            branches: fallback_branches_for_class(class),
             selected_tree: 0,
             cursor_index: 0,
             action_skill_selected: true,
@@ -1013,6 +1046,17 @@ impl MayaSkillTreeState {
         (cur < req).then_some((cur, req))
     }
 
+    /// Display name of the currently focused branch (`Motion`, `Harmony`, `Cataclysm`, etc.).
+    pub fn selected_branch_name(&self) -> Option<&str> {
+        self.branches.get(self.selected_tree).map(|b| b.name.as_str())
+    }
+
+    /// Additional points required in `tree_idx` to unlock `tier` (`0` if already met).
+    pub fn tier_points_needed(&self, tree_idx: usize, tier: usize) -> u32 {
+        self.tier_required_points(tree_idx, tier)
+            .saturating_sub(self.points_in_tree(tree_idx))
+    }
+
     /// Hit-tests `1280x720` stage coordinates `(stage_x, stage_y)` against the Action Skill plate
     /// and all skill tree nodes projected by `tilt`. Returns `Some((ACTION_SKILL_TREE_INDEX, 0))`
     /// for Phaselock or `Some((tree_idx, node_idx))` for a tree node.
@@ -1082,11 +1126,23 @@ fn read_string_prop(space: &ObjectSpace, obj: ObjRef, prop_name: &str) -> Option
 }
 
 fn fallback_phaselock_node() -> SkillNodeDesc {
+    fallback_action_skill_for_class(VaultHunterClass::Siren)
+}
+
+fn fallback_action_skill_for_class(class: VaultHunterClass) -> SkillNodeDesc {
     let summary =
         "Action skill placeholder (load installed packages for full skill text).".to_string();
+    let id = match class {
+        VaultHunterClass::Siren => "Siren_ActionSkill_Phaselock",
+        VaultHunterClass::Commando => "Commando_ActionSkill_SabreTurret",
+        VaultHunterClass::Gunzerker => "Gunzerker_ActionSkill_Gunzerking",
+        VaultHunterClass::Assassin => "Assassin_ActionSkill_Decepti0n",
+        VaultHunterClass::Mechromancer => "Mechromancer_ActionSkill_Deathtrap",
+        VaultHunterClass::Psycho => "Psycho_ActionSkill_BuzzAxeRampage",
+    };
     SkillNodeDesc {
-        id: "Siren_ActionSkill_Phaselock".to_string(),
-        name: "Phaselock".to_string(),
+        id: id.to_string(),
+        name: class.action_skill_name().to_string(),
         summary: summary.clone(),
         description_html: summary,
         icon_url: String::new(),
@@ -1098,6 +1154,31 @@ fn fallback_phaselock_node() -> SkillNodeDesc {
         is_kill_skill: false,
         is_action_skill: true,
     }
+}
+
+fn fallback_branches_for_class(class: VaultHunterClass) -> [SkillBranchDesc; MAYA_TREE_COUNT] {
+    if class == VaultHunterClass::Siren {
+        return fallback_maya_branches();
+    }
+    let preview = class.podium_preview();
+    let accents: [u32; MAYA_TREE_COUNT] = match class {
+        VaultHunterClass::Siren => [0x3CA8E8, 0x4ED47A, 0xE8683C],
+        VaultHunterClass::Commando => [0x4CB858, 0xE0A838, 0x3C98D8],
+        VaultHunterClass::Gunzerker => [0x48C060, 0x4CA0E8, 0xE85838],
+        VaultHunterClass::Assassin => [0x48C868, 0x4CA0E8, 0xE84848],
+        VaultHunterClass::Mechromancer => [0x4ED47A, 0x48A8E8, 0xE85868],
+        VaultHunterClass::Psycho => [0x4ED47A, 0x48A8E8, 0xE84838],
+    };
+    let class_prefix = class.class_title().to_ascii_lowercase();
+    std::array::from_fn(|idx| {
+        let name = preview.skill_trees[idx];
+        let slug: String = name
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        fallback_tree(name, &format!("{class_prefix}_{slug}"), accents[idx])
+    })
 }
 
 fn fallback_tree(name: &str, key_prefix: &str, accent_rgb: u32) -> SkillBranchDesc {
@@ -1436,6 +1517,17 @@ impl StatusMenuTabState {
         let next = self.active_tab.cycle(delta);
         let _ = self.set_active_tab(next);
         next
+    }
+
+    /// Applies a [`StatusMenuTabSwitch`] (`PrevTab` / `NextTab` / `Select`), bumping `revision`
+    /// only when the active tab actually changes (zero idle churn; `UNVERIFIED`).
+    pub fn apply_tab_switch(&mut self, action: StatusMenuTabSwitch) -> bool {
+        let target = match action {
+            StatusMenuTabSwitch::PrevTab => self.active_tab.prev(),
+            StatusMenuTabSwitch::NextTab => self.active_tab.next(),
+            StatusMenuTabSwitch::Select(tab) => tab,
+        };
+        self.set_active_tab(target)
     }
 
     /// Read-only snapshot of the Mission Log tab (`header.nav1`).
@@ -1927,5 +2019,40 @@ mod status_tabs_landmark_tests {
         // Identical update must not bump revision (zero steady-state churn).
         assert!(!tabs.set_map_landmarks(vec![marker]));
         assert_eq!(tabs.revision(), rev1);
+    }
+
+    #[test]
+    fn tab_switch_next_prev_and_all_six_class_skill_trees_stay_deterministic() {
+        let mut tabs = StatusMenuTabState::default();
+        assert_eq!(tabs.active_tab(), StatusMenuTab::Inventory);
+        let rev0 = tabs.revision();
+
+        // NextTab / PrevTab step cleanly with wrap-around across all 5 tabs.
+        assert!(tabs.apply_tab_switch(StatusMenuTabSwitch::NextTab));
+        assert_eq!(tabs.active_tab(), StatusMenuTab::Skills);
+        assert!(tabs.apply_tab_switch(StatusMenuTabSwitch::NextTab));
+        assert_eq!(tabs.active_tab(), StatusMenuTab::BadassRank);
+        assert!(tabs.apply_tab_switch(StatusMenuTabSwitch::NextTab));
+        assert_eq!(tabs.active_tab(), StatusMenuTab::MissionLog);
+        assert!(tabs.apply_tab_switch(StatusMenuTabSwitch::PrevTab));
+        assert_eq!(tabs.active_tab(), StatusMenuTab::BadassRank);
+        assert!(tabs.revision() > rev0);
+
+        // Selecting the already-active tab is a zero-churn no-op.
+        let rev_same = tabs.revision();
+        assert!(!tabs.apply_tab_switch(StatusMenuTabSwitch::Select(StatusMenuTab::BadassRank)));
+        assert_eq!(tabs.revision(), rev_same);
+
+        // All 6 Vault Hunter classes construct clean 3-branch synthetic trees with matching names.
+        for class in VaultHunterClass::ALL {
+            let preview = class.podium_preview();
+            let tree = MayaSkillTreeState::new_for_class_fallback(class, 10);
+            assert_eq!(tree.action_skill().name, class.action_skill_name());
+            assert_eq!(tree.available_points(), 6);
+            assert_eq!(tree.branches()[0].name, preview.skill_trees[0]);
+            assert_eq!(tree.branches()[1].name, preview.skill_trees[1]);
+            assert_eq!(tree.branches()[2].name, preview.skill_trees[2]);
+            assert_eq!(tree.tier_points_needed(0, 1), POINTS_PER_TIER);
+        }
     }
 }

@@ -25,7 +25,8 @@ use ow_ui::movie::{AsValue, MovieError, MovieHandle, MoviePlayer};
 
 use crate::inventory::{
     CompareArrow, GearSlotKind, InventoryAmmoView, InventoryItemCardView, InventoryOverlayView,
-    InventoryPanelFocus, InventorySortMode, InventoryStatRowView, ItemMark,
+    InventoryPanelFocus, InventorySortMode as StockInventorySortMode, InventoryStatRowView,
+    ItemMark,
 };
 use crate::loadout::WeaponFamily;
 use crate::ui::{ClipBounds, Menu3dTilt, RuffleMoviePlayer};
@@ -36,7 +37,7 @@ pub use status_tabs::{
     ACTION_SKILL_TREE_INDEX, BadassRankTabView, BadassStatBonusView, MAYA_TREE_COUNT,
     MapLandmarkView, MapTabView, MayaSkillTreeState, MissionEntryView, MissionLogTabView,
     MissionObjectiveView, POINTS_PER_TIER, SKILL_TRAINING_LEVEL, SkillBranchDesc, SkillNodeDesc,
-    SkillSpendError, StatusMenuTab, StatusMenuTabState,
+    SkillSpendError, StatusMenuTab, StatusMenuTabState, StatusMenuTabSwitch,
 };
 
 /// Clean-room verification records cited by this module.
@@ -454,6 +455,414 @@ impl ItemMarkBadge {
 /// clearing the mark if it was already set (`UNVERIFIED`).
 pub const fn toggle_item_mark(current: ItemMark, target_favorite: bool) -> ItemMark {
     current.toggled(target_favorite)
+}
+
+/// Visual & toast feedback payload emitted when an item's Favorite (`star`) / Trash (`X`) mark
+/// changes (`UNVERIFIED` host UI feedback).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarkBadgeFeedback {
+    pub item_id: u64,
+    pub badge: ItemMarkBadge,
+    pub scaleform_code: i32,
+    pub toast_text: String,
+    pub color_hex: u32,
+}
+
+/// Formats deterministic Favorite (`star`) / Trash (`X`) visual badge & toast feedback for an item
+/// (`UNVERIFIED` host UI wording).
+pub fn format_item_mark_feedback(item_id: u64, title: &str, new_mark: ItemMark) -> MarkBadgeFeedback {
+    let badge = ItemMarkBadge::from_mark(new_mark);
+    let clean_title = title.trim();
+    let item_label = if clean_title.is_empty() {
+        "Item"
+    } else {
+        clean_title
+    };
+    let toast_text = match badge {
+        ItemMarkBadge::FavoriteStar => format!("Marked {item_label} as Favorite (*)"),
+        ItemMarkBadge::TrashCross => format!("Marked {item_label} as Trash (X)"),
+        ItemMarkBadge::None => format!("Cleared mark on {item_label}"),
+    };
+    MarkBadgeFeedback {
+        item_id,
+        badge,
+        scaleform_code: badge.scaleform_code(),
+        toast_text,
+        color_hex: badge.color_hex(),
+    }
+}
+
+/// Deterministic backpack sort mode for the Inventory movie (`Type`, `Rarity`, `Value`, `Level`,
+/// `Manufacturer`, cycling via `PgUp` / `PgDn`; `UNVERIFIED` host sort ordering).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum InventorySortMode {
+    #[default]
+    Type,
+    Rarity,
+    Value,
+    Level,
+    Manufacturer,
+}
+
+/// Explicit alias for [`InventorySortMode`] when imported alongside [`crate::inventory::InventorySortMode`].
+pub type BackpackSortMode = InventorySortMode;
+
+impl InventorySortMode {
+    /// All 5 deterministic sort modes in `PgDn` cycle order.
+    pub const ALL: [InventorySortMode; 5] = [
+        InventorySortMode::Type,
+        InventorySortMode::Rarity,
+        InventorySortMode::Value,
+        InventorySortMode::Level,
+        InventorySortMode::Manufacturer,
+    ];
+
+    /// Zero-based index (`0..5`) inside [`Self::ALL`].
+    pub const fn index(self) -> usize {
+        match self {
+            InventorySortMode::Type => 0,
+            InventorySortMode::Rarity => 1,
+            InventorySortMode::Value => 2,
+            InventorySortMode::Level => 3,
+            InventorySortMode::Manufacturer => 4,
+        }
+    }
+
+    /// Maps an index modulo 5 back to [`InventorySortMode`].
+    pub const fn from_index(idx: usize) -> Self {
+        match idx % 5 {
+            0 => InventorySortMode::Type,
+            1 => InventorySortMode::Rarity,
+            2 => InventorySortMode::Value,
+            3 => InventorySortMode::Level,
+            _ => InventorySortMode::Manufacturer,
+        }
+    }
+
+    /// Cycles forward (`PgDn`: `Type -> Rarity -> Value -> Level -> Manufacturer -> Type`).
+    pub const fn next(self) -> Self {
+        Self::from_index((self.index() + 1) % 5)
+    }
+
+    /// Cycles backward (`PgUp`: `Type -> Manufacturer -> Level -> Value -> Rarity -> Type`).
+    pub const fn prev(self) -> Self {
+        Self::from_index((self.index() + 4) % 5)
+    }
+
+    /// Steps by any signed `delta` (`+1` = `PgDn`, `-1` = `PgUp`) with Euclidean wrap-around.
+    pub fn step(self, delta: i32) -> Self {
+        let idx = (self.index() as i64 + i64::from(delta)).rem_euclid(5) as usize;
+        Self::from_index(idx)
+    }
+
+    /// Concise uppercase header label for `storagePanel.SetSortLabel` (`UNVERIFIED`).
+    pub const fn label(self) -> &'static str {
+        match self {
+            InventorySortMode::Type => "TYPE",
+            InventorySortMode::Rarity => "RARITY",
+            InventorySortMode::Value => "VALUE",
+            InventorySortMode::Level => "LEVEL",
+            InventorySortMode::Manufacturer => "MANUFACTURER",
+        }
+    }
+
+    /// Maps this movie sort mode to the closest stock [`crate::inventory::InventorySortMode`].
+    pub const fn to_stock_sort_mode(self) -> StockInventorySortMode {
+        match self {
+            InventorySortMode::Type => StockInventorySortMode::Types,
+            InventorySortMode::Rarity | InventorySortMode::Level => StockInventorySortMode::All,
+            InventorySortMode::Value => StockInventorySortMode::Value,
+            InventorySortMode::Manufacturer => StockInventorySortMode::Brands,
+        }
+    }
+
+    /// Converts a stock [`crate::inventory::InventorySortMode`] into a corresponding movie sort mode.
+    pub const fn from_stock_sort_mode(mode: StockInventorySortMode) -> Self {
+        match mode {
+            StockInventorySortMode::All => InventorySortMode::Rarity,
+            StockInventorySortMode::Types | StockInventorySortMode::Items => InventorySortMode::Type,
+            StockInventorySortMode::Brands => InventorySortMode::Manufacturer,
+            StockInventorySortMode::Value => InventorySortMode::Value,
+        }
+    }
+}
+
+/// Deterministic backpack filter preset for the Inventory movie (`UNVERIFIED` host stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum InventoryFilterMode {
+    #[default]
+    All,
+    Weapons,
+    Gear,
+    Favorites,
+    Trash,
+}
+
+impl InventoryFilterMode {
+    pub const ALL: [InventoryFilterMode; 5] = [
+        InventoryFilterMode::All,
+        InventoryFilterMode::Weapons,
+        InventoryFilterMode::Gear,
+        InventoryFilterMode::Favorites,
+        InventoryFilterMode::Trash,
+    ];
+
+    pub const fn index(self) -> usize {
+        match self {
+            InventoryFilterMode::All => 0,
+            InventoryFilterMode::Weapons => 1,
+            InventoryFilterMode::Gear => 2,
+            InventoryFilterMode::Favorites => 3,
+            InventoryFilterMode::Trash => 4,
+        }
+    }
+
+    pub const fn from_index(idx: usize) -> Self {
+        match idx % 5 {
+            0 => InventoryFilterMode::All,
+            1 => InventoryFilterMode::Weapons,
+            2 => InventoryFilterMode::Gear,
+            3 => InventoryFilterMode::Favorites,
+            _ => InventoryFilterMode::Trash,
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        Self::from_index((self.index() + 1) % 5)
+    }
+
+    pub const fn prev(self) -> Self {
+        Self::from_index((self.index() + 4) % 5)
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            InventoryFilterMode::All => "ALL",
+            InventoryFilterMode::Weapons => "WEAPONS",
+            InventoryFilterMode::Gear => "GEAR",
+            InventoryFilterMode::Favorites => "FAVORITES",
+            InventoryFilterMode::Trash => "TRASH",
+        }
+    }
+
+    /// Returns `true` when `card` matches this filter preset.
+    pub const fn matches(self, card: &InventoryItemCardView) -> bool {
+        match self {
+            InventoryFilterMode::All => true,
+            InventoryFilterMode::Weapons => card.is_weapon,
+            InventoryFilterMode::Gear => !card.is_weapon,
+            InventoryFilterMode::Favorites => matches!(card.mark, ItemMark::Favorite),
+            InventoryFilterMode::Trash => matches!(card.mark, ItemMark::Junk),
+        }
+    }
+}
+
+/// Deterministic numeric quality rank for rarity names (higher = rarer; `UNVERIFIED`).
+pub fn rarity_sort_rank(rarity_name: &str) -> u8 {
+    match rarity_name.trim().to_ascii_lowercase().as_str() {
+        "pearlescent" | "pearl" | "cyan" | "effervescent" | "rainbow" => 7,
+        "seraph" | "pink" => 6,
+        "legendary" | "orange" => 5,
+        "e-tech" | "etech" | "magenta" => 4,
+        "epic" | "very rare" | "purple" => 3,
+        "rare" | "blue" => 2,
+        "uncommon" | "green" => 1,
+        _ => 0,
+    }
+}
+
+/// Deterministic type bucket rank for [`InventorySortMode::Type`] (weapons by family, then gear
+/// slots in BL2 character-sheet order; `UNVERIFIED`).
+pub const fn item_type_sort_rank(card: &InventoryItemCardView) -> u8 {
+    if card.is_weapon {
+        match card.weapon_family {
+            Some(WeaponFamily::Pistol) => 0,
+            Some(WeaponFamily::Smg) => 1,
+            Some(WeaponFamily::AssaultRifle) => 2,
+            Some(WeaponFamily::Shotgun) => 3,
+            Some(WeaponFamily::SniperRifle) => 4,
+            Some(WeaponFamily::Launcher) => 5,
+            None => 6,
+        }
+    } else {
+        match card.gear_slot {
+            Some(GearSlotKind::Shield) => 10,
+            Some(GearSlotKind::GrenadeMod) => 11,
+            Some(GearSlotKind::ClassMod) => 12,
+            Some(GearSlotKind::Relic) => 13,
+            None => 14,
+        }
+    }
+}
+
+/// Strict total-order comparator for [`InventoryItemCardView`] across all 5 [`InventorySortMode`]
+/// variants (`Type`, `Rarity`, `Value`, `Level`, `Manufacturer`) with deterministic tie-breaking
+/// terminating on `(title_lowercase, id)` (`UNVERIFIED`).
+pub fn compare_item_cards(
+    a: &InventoryItemCardView,
+    b: &InventoryItemCardView,
+    mode: InventorySortMode,
+) -> std::cmp::Ordering {
+    let type_cmp = || item_type_sort_rank(a).cmp(&item_type_sort_rank(b));
+    let rarity_desc = || rarity_sort_rank(&b.rarity_name).cmp(&rarity_sort_rank(&a.rarity_name));
+    let level_desc = || b.level.cmp(&a.level);
+    let value_desc = || b.monetary_value.cmp(&a.monetary_value);
+    let mfr_asc = || {
+        a.manufacturer
+            .trim()
+            .to_ascii_lowercase()
+            .cmp(&b.manufacturer.trim().to_ascii_lowercase())
+    };
+    let title_asc = || {
+        a.title
+            .trim()
+            .to_ascii_lowercase()
+            .cmp(&b.title.trim().to_ascii_lowercase())
+    };
+    let id_asc = || a.id.cmp(&b.id);
+
+    match mode {
+        InventorySortMode::Type => type_cmp()
+            .then_with(rarity_desc)
+            .then_with(level_desc)
+            .then_with(value_desc)
+            .then_with(title_asc)
+            .then_with(id_asc),
+        InventorySortMode::Rarity => rarity_desc()
+            .then_with(level_desc)
+            .then_with(value_desc)
+            .then_with(type_cmp)
+            .then_with(title_asc)
+            .then_with(id_asc),
+        InventorySortMode::Value => value_desc()
+            .then_with(rarity_desc)
+            .then_with(level_desc)
+            .then_with(type_cmp)
+            .then_with(title_asc)
+            .then_with(id_asc),
+        InventorySortMode::Level => level_desc()
+            .then_with(rarity_desc)
+            .then_with(value_desc)
+            .then_with(type_cmp)
+            .then_with(title_asc)
+            .then_with(id_asc),
+        InventorySortMode::Manufacturer => mfr_asc()
+            .then_with(type_cmp)
+            .then_with(rarity_desc)
+            .then_with(level_desc)
+            .then_with(value_desc)
+            .then_with(title_asc)
+            .then_with(id_asc),
+    }
+}
+
+/// Returns deterministic indices into `cards` sorted by `mode` (`UNVERIFIED`).
+pub fn sort_backpack_card_indices(
+    cards: &[InventoryItemCardView],
+    mode: InventorySortMode,
+) -> Vec<usize> {
+    let mut indices: Vec<usize> = (0..cards.len()).collect();
+    indices.sort_by(|&a, &b| {
+        compare_item_cards(&cards[a], &cards[b], mode).then_with(|| a.cmp(&b))
+    });
+    indices
+}
+
+/// Filters `cards` by `filter` and sorts the surviving indices deterministically by `sort`
+/// (`UNVERIFIED`).
+pub fn filter_and_sort_backpack_indices(
+    cards: &[InventoryItemCardView],
+    filter: InventoryFilterMode,
+    sort: InventorySortMode,
+) -> Vec<usize> {
+    let mut indices: Vec<usize> = cards
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, card)| filter.matches(card).then_some(idx))
+        .collect();
+    indices.sort_by(|&a, &b| {
+        compare_item_cards(&cards[a], &cards[b], sort).then_with(|| a.cmp(&b))
+    });
+    indices
+}
+
+/// Resolution result for one-click / quick-equip from the Backpack into an Equipped slot
+/// (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuickEquipTarget {
+    /// Equip weapon into unlocked weapon slot `slot_index` (`0..4`), optionally replacing an item.
+    WeaponSlot {
+        slot_index: usize,
+        replaces_item_id: Option<u64>,
+    },
+    /// Equip non-weapon gear into its matching [`GearSlotKind`], optionally replacing an item.
+    GearSlot {
+        slot: GearSlotKind,
+        replaces_item_id: Option<u64>,
+    },
+    /// Item's required level exceeds `player_level`.
+    LevelTooLow {
+        required_level: u32,
+        player_level: u32,
+    },
+    /// Item is already equipped.
+    AlreadyEquipped,
+}
+
+/// Determines the deterministic target slot for quick-equipping `card` given the current
+/// [`InventoryOverlayView`] (`UNVERIFIED`):
+/// - Enforces `card.level <= view.player_level`.
+/// - Gear maps directly to its matching [`GearSlotKind`].
+/// - Weapons prefer the first empty unlocked weapon slot (`0..slots_unlocked`), otherwise replace
+///   the currently active weapon (or `equipped_cursor` if it points to an unlocked weapon slot,
+///   falling back to slot `0`).
+pub fn resolve_quick_equip_target(
+    view: &InventoryOverlayView,
+    card: &InventoryItemCardView,
+) -> QuickEquipTarget {
+    if card.equipped {
+        return QuickEquipTarget::AlreadyEquipped;
+    }
+    if card.level > view.player_level {
+        return QuickEquipTarget::LevelTooLow {
+            required_level: card.level,
+            player_level: view.player_level,
+        };
+    }
+    if let Some(gear_slot) = card.gear_slot {
+        let replaces_item_id = view.equipped_gear[gear_slot.index()]
+            .as_ref()
+            .map(|existing| existing.id);
+        return QuickEquipTarget::GearSlot {
+            slot: gear_slot,
+            replaces_item_id,
+        };
+    }
+    let unlocked = view.slots_unlocked.clamp(1, 4);
+    for slot_index in 0..unlocked {
+        if view.equipped_weapons[slot_index].is_none() {
+            return QuickEquipTarget::WeaponSlot {
+                slot_index,
+                replaces_item_id: None,
+            };
+        }
+    }
+    let fallback_slot = view
+        .equipped_weapons
+        .iter()
+        .take(unlocked)
+        .position(|w| w.as_ref().is_some_and(|c| c.active_weapon))
+        .or_else(|| (view.equipped_cursor < unlocked).then_some(view.equipped_cursor))
+        .unwrap_or(0);
+    let replaces_item_id = view.equipped_weapons[fallback_slot]
+        .as_ref()
+        .map(|existing| existing.id);
+    QuickEquipTarget::WeaponSlot {
+        slot_index: fallback_slot,
+        replaces_item_id,
+    }
 }
 
 /// Result of querying sellable trash-tagged backpack items for one-click vendor bulk sell
@@ -1123,11 +1532,11 @@ struct AppliedSlotKey {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AppliedBackpackWindowKey {
-    rows: Vec<(u64, u32, i32, Option<String>)>,
+    rows: Vec<(u64, u32, Option<String>)>,
     focus: InventoryPanelFocus,
     compare_mode: bool,
     backpack_origin_transfer: bool,
-    sort_mode: InventorySortMode,
+    sort_mode: StockInventorySortMode,
     first_entry: usize,
     backpack_capacity: usize,
     peek_height_tenths: i32,
@@ -1136,6 +1545,7 @@ struct AppliedBackpackWindowKey {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AppliedBackpackKey {
     window: AppliedBackpackWindowKey,
+    row_marks: Vec<(u64, i32)>,
     selected_id: Option<u64>,
     selected_empty_index: Option<usize>,
 }
@@ -1145,7 +1555,7 @@ struct AppliedInventoryCache {
     presentation: Option<StatusMenuPresentation>,
     focus: Option<InventoryPanelFocus>,
     compare_mode: Option<bool>,
-    sort_mode: Option<InventorySortMode>,
+    sort_mode: Option<StockInventorySortMode>,
     backpack_used: Option<usize>,
     backpack_capacity: Option<usize>,
     money: Option<u32>,
@@ -1232,6 +1642,7 @@ pub struct Bl2InventoryDriver {
     active_row_names: Vec<String>,
     active_visible_rows: Vec<ActiveRowSlot>,
     active_backpack_cell_paths: Vec<String>,
+    displayed_cell_marks: BTreeMap<String, i32>,
     last_local_panel_bounds: Option<ClipBounds>,
     last_row_width: f64,
     last_row_pitch: f64,
@@ -1303,6 +1714,7 @@ impl Bl2InventoryDriver {
             active_row_names: Vec::new(),
             active_visible_rows: Vec::new(),
             active_backpack_cell_paths: Vec::new(),
+            displayed_cell_marks: BTreeMap::new(),
             last_local_panel_bounds: None,
             last_row_width: 0.0,
             last_row_pitch: ROW_PITCH,
@@ -1513,6 +1925,69 @@ impl Bl2InventoryDriver {
         }
     }
 
+    /// Diff-pushes a Favorite (`star`) / Trash (`X`) / Clear visual mark badge onto a Scaleform
+    /// cell clip (`SetTrashFavoriteMark` + `bTrashFavoritesEnabled = true`).
+    ///
+    /// Issues **0 AVM1 calls** when the cell already displays `mark` (`UNVERIFIED`).
+    pub fn sync_cell_mark_badge(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        cell_path: &str,
+        mark: ItemMark,
+    ) -> Result<bool, MovieError> {
+        if !self.booted || cell_path.is_empty() {
+            return Ok(false);
+        }
+        let code = item_mark_code(mark);
+        if self.displayed_cell_marks.get(cell_path).copied() == Some(code) {
+            return Ok(false);
+        }
+        self.set_bool(player, &format!("{cell_path}.bTrashFavoritesEnabled"), true)?;
+        self.invoke_raw(
+            player,
+            &format!("{cell_path}.SetTrashFavoriteMark"),
+            &[AsValue::Number(f64::from(code))],
+        )?;
+        self.displayed_cell_marks
+            .insert(cell_path.to_string(), code);
+        self.settle_frames_remaining = self.settle_frames_remaining.max(2);
+        Ok(true)
+    }
+
+    /// Diff-pushes a Favorite (`star`) / Trash (`X`) visual mark badge onto equipped slot `slot`
+    /// (`0..8`), issuing **0 AVM1 calls** when unchanged (`UNVERIFIED`).
+    pub fn sync_equipped_mark_badge(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        slot: usize,
+        mark: ItemMark,
+    ) -> Result<bool, MovieError> {
+        let Some(cell_path) = Self::equipped_cell_path(slot) else {
+            return Ok(false);
+        };
+        self.sync_cell_mark_badge(player, &cell_path, mark)
+    }
+
+    /// Diff-pushes a Favorite (`star`) / Trash (`X`) visual mark badge in-place onto the currently
+    /// visible backpack row carrying `item_id` (zero `owRows` teardown; **0 AVM1 calls** when
+    /// unchanged or scrolled off-screen; `UNVERIFIED`).
+    pub fn sync_backpack_item_mark_badge(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        item_id: u64,
+        mark: ItemMark,
+    ) -> Result<bool, MovieError> {
+        let Some(cell_path) = self
+            .active_visible_rows
+            .iter()
+            .find(|r| r.item_id == Some(item_id))
+            .map(|r| r.path.clone())
+        else {
+            return Ok(false);
+        };
+        self.sync_cell_mark_badge(player, &cell_path, mark)
+    }
+
     /// Drives Flash `onRollOver` / `onRollOut` hover transitions on equipped or backpack cells so
     /// Favorite / Trash hover icons reveal cleanly (`tools/hud_overlay/inventory.js:750-758`).
     pub fn set_hovered_cell(
@@ -1595,7 +2070,9 @@ impl Bl2InventoryDriver {
         let (changed, needs_odometer_settle) = self.sync_view_inner(player, view)?;
         let bounds_moved = if self.presentation == StatusMenuPresentation::NativeFullPanels
             && self.has_real_layout
-            && (frame_advanced || changed)
+            && (changed
+                || (frame_advanced
+                    && (self.reassert_frames_remaining > 0 || self.settle_frames_remaining > 0)))
         {
             let sig = self.open_bounds_signature(player)?;
             !sig.is_empty() && sig != self.last_synced_bounds_sig
@@ -2206,10 +2683,17 @@ impl Bl2InventoryDriver {
         depth += 1;
         let info_body = if let Some(sel) = skills.selected_skill_desc() {
             let status_line = if !sel.is_action_skill && !skills.action_skill_unlocked() {
-                "<font color=\"#e84848\">Unlock Phaselock first (1 pt)</font>".to_string()
-            } else if let Some((cur, req)) = skills.selected_tier_lock() {
                 format!(
-                    "<font color=\"#e84848\">Tier locked: {cur}/{req} pts in tree</font>"
+                    "<font color=\"#e84848\">Unlock {} first (1 pt)</font>",
+                    escape_flash_html(&skills.action_skill().name)
+                )
+            } else if let Some((cur, req)) = skills.selected_tier_lock() {
+                let needed = req.saturating_sub(cur);
+                let unit = if needed == 1 { "point" } else { "points" };
+                let tree_name = skills.selected_branch_name().unwrap_or("this tree");
+                format!(
+                    "<font color=\"#e84848\">Need {needed} more {unit} in {} to unlock ({cur}/{req})</font>",
+                    escape_flash_html(tree_name)
                 )
             } else if sel.rank >= sel.max_rank {
                 "<font color=\"#d8a828\">MAX RANK</font>".to_string()
@@ -3057,15 +3541,13 @@ impl Bl2InventoryDriver {
                 if shown_occupied {
                     self.set_bool(player, &format!("{cell}.bTrashFavoritesEnabled"), true)?;
                 }
+                let mark_code = if shown_occupied { slot.mark_code } else { 0 };
                 self.invoke_raw(
                     player,
                     &format!("{cell}.SetTrashFavoriteMark"),
-                    &[AsValue::Number(if shown_occupied {
-                        f64::from(slot.mark_code)
-                    } else {
-                        0.0
-                    })],
+                    &[AsValue::Number(f64::from(mark_code))],
                 )?;
+                self.displayed_cell_marks.insert(cell.clone(), mark_code);
                 self.invoke_raw(
                     player,
                     &format!("{cell}.SetSelected"),
@@ -3088,8 +3570,23 @@ impl Bl2InventoryDriver {
                 .as_ref()
                 .is_some_and(|prev| prev.window == bp_key.window)
                 && !self.active_visible_rows.is_empty();
+            let marks_changed = self
+                .last
+                .backpack
+                .as_ref()
+                .is_none_or(|prev| prev.row_marks != bp_key.row_marks);
             if self.has_real_layout {
                 if window_unchanged {
+                    if marks_changed {
+                        for &(item_id, code) in &bp_key.row_marks {
+                            let mark = match code {
+                                1 => ItemMark::Junk,
+                                2 => ItemMark::Favorite,
+                                _ => ItemMark::None,
+                            };
+                            let _ = self.sync_backpack_item_mark_badge(player, item_id, mark)?;
+                        }
+                    }
                     self.update_backpack_selection_in_place(
                         player,
                         view,
@@ -3884,6 +4381,8 @@ impl Bl2InventoryDriver {
             let _ = self.invoke_raw(player, &format!("{row_group}.{name}.removeMovieClip"), &[]);
         }
         self.active_visible_rows.clear();
+        self.displayed_cell_marks
+            .retain(|k, _| !k.starts_with("inventory.storagePanel.owRows."));
         let prev_headers = std::mem::take(&mut self.list_header_names);
         for name in prev_headers {
             let _ = self.invoke_raw(player, &format!("{row_group}.{name}.removeMovieClip"), &[]);
@@ -3925,7 +4424,7 @@ impl Bl2InventoryDriver {
         );
 
         let selected_id = view.selected_card.as_ref().map(|c| c.id);
-        let has_headers = view.sort_mode != InventorySortMode::Value
+        let has_headers = view.sort_mode != StockInventorySortMode::Value
             && view.backpack_rows.iter().any(|r| r.category_header.is_some());
         let list_top = if bp_focus {
             LIST_TOP_FOCUS + if has_headers { 0.0 } else { LIST_TOP_NO_HEADERS }
@@ -4031,11 +4530,14 @@ impl Bl2InventoryDriver {
                         &[AsValue::Number(f64::from(color_hex))],
                     )?;
                     self.set_bool(player, &format!("{cell_path}.bTrashFavoritesEnabled"), true)?;
+                    let row_mark_code = item_mark_code(item.mark);
                     self.invoke_raw(
                         player,
                         &format!("{cell_path}.SetTrashFavoriteMark"),
-                        &[AsValue::Number(f64::from(item_mark_code(item.mark)))],
+                        &[AsValue::Number(f64::from(row_mark_code))],
                     )?;
+                    self.displayed_cell_marks
+                        .insert(cell_path.clone(), row_mark_code);
                     let row_selected = selected_id == Some(item.id);
                     // Lime `owFrame` ONLY on Backpack-origin transfer (`inventory.js:1880`).
                     let green_frame = row_selected && bp_origin_transfer;
@@ -5095,6 +5597,9 @@ impl Bl2InventoryDriver {
 /// Alias for [`Bl2InventoryDriver`] reflecting multi-tab `UI_StatusMenu.StatusMenu` ownership.
 pub type StatusMenuMovieDriver = Bl2InventoryDriver;
 
+/// Alias for [`Bl2InventoryDriver`] matching callers referencing `Bl2InventoryMovieDriver`.
+pub type Bl2InventoryMovieDriver = Bl2InventoryDriver;
+
 fn build_backpack_entries<'a>(view: &'a InventoryOverlayView) -> Vec<BackpackEntry<'a>> {
     let mut entries: Vec<BackpackEntry<'a>> = Vec::with_capacity(
         view.backpack_rows.len()
@@ -5265,7 +5770,6 @@ fn build_backpack_key(view: &InventoryOverlayView) -> AppliedBackpackKey {
                     (
                         r.id,
                         linear_rgb_to_hex_u32(r.rarity_color),
-                        item_mark_code(r.mark),
                         r.category_header.clone(),
                     )
                 })
@@ -5278,6 +5782,11 @@ fn build_backpack_key(view: &InventoryOverlayView) -> AppliedBackpackKey {
             backpack_capacity: view.backpack_capacity,
             peek_height_tenths: (list_peek_height(view) * 10.0).round() as i32,
         },
+        row_marks: view
+            .backpack_rows
+            .iter()
+            .map(|r| (r.id, item_mark_code(r.mark)))
+            .collect(),
         selected_id: view.selected_card.as_ref().map(|c| c.id),
         selected_empty_index: selected_empty,
     }
@@ -7492,5 +8001,240 @@ mod tests {
         assert_eq!(deltas[7].formatted_delta, "");
         assert_eq!(format_signed_fixed(f64::NAN, 1), None);
         assert_eq!(format_signed_fixed(f64::INFINITY, 2), None);
+    }
+
+    #[test]
+    fn inventory_sort_modes_filter_tie_breaking_quick_equip_and_mark_badge_sync() {
+        // 1. PgUp/PgDn cycling across all 5 deterministic sort modes.
+        let mut mode = InventorySortMode::Type;
+        assert_eq!(mode.label(), "TYPE");
+        mode = mode.next();
+        assert_eq!(mode, InventorySortMode::Rarity);
+        mode = mode.next();
+        assert_eq!(mode, InventorySortMode::Value);
+        mode = mode.next();
+        assert_eq!(mode, InventorySortMode::Level);
+        mode = mode.next();
+        assert_eq!(mode, InventorySortMode::Manufacturer);
+        mode = mode.next();
+        assert_eq!(mode, InventorySortMode::Type);
+        assert_eq!(InventorySortMode::Type.prev(), InventorySortMode::Manufacturer);
+        assert_eq!(InventorySortMode::Type.step(-2), InventorySortMode::Level);
+        assert_eq!(InventorySortMode::Value.step(7), InventorySortMode::Manufacturer);
+
+        // Build synthetic card fixtures exercising every sort axis & exact ties.
+        let base = sample_inventory_view(true, false)
+            .backpack_rows
+            .into_iter()
+            .next()
+            .expect("sample inventory view must include backpack row");
+        let make_card = |id: u64,
+                         title: &str,
+                         manufacturer: &str,
+                         rarity: &str,
+                         level: u32,
+                         value: i32,
+                         weapon_family: Option<WeaponFamily>,
+                         gear_slot: Option<GearSlotKind>,
+                         mark: ItemMark| {
+            let mut c = base.clone();
+            c.id = id;
+            c.title = title.to_string();
+            c.manufacturer = manufacturer.to_string();
+            c.rarity_name = rarity.to_string();
+            c.level = level;
+            c.monetary_value = value;
+            c.is_weapon = weapon_family.is_some();
+            c.weapon_family = weapon_family;
+            c.gear_slot = gear_slot;
+            c.mark = mark;
+            c.equipped = false;
+            c
+        };
+
+        let cards = vec![
+            // id 50: Shield, Legendary, Lv 10, $900, Pangolin, Favorite
+            make_card(50, "Aegis Guard", "Pangolin", "Legendary", 10, 900, None, Some(GearSlotKind::Shield), ItemMark::Favorite),
+            // id 40: Shotgun, Rare, Lv 12, $600, Jakobs, Trash
+            make_card(40, "Coach Carbine", "Jakobs", "Rare", 12, 600, Some(WeaponFamily::Shotgun), None, ItemMark::Junk),
+            // id 30: Pistol, Epic, Lv 8, $750, Dahl, None
+            make_card(30, "Twin Repeater", "Dahl", "Epic", 8, 750, Some(WeaponFamily::Pistol), None, ItemMark::None),
+            // id 20: Pistol, Epic, Lv 8, $750, Dahl, None (exact tie with id 30 except id -> id 20 wins!)
+            make_card(20, "Twin Repeater", "Dahl", "Epic", 8, 750, Some(WeaponFamily::Pistol), None, ItemMark::None),
+            // id 10: SMG, Common, Lv 14, $200, Maliwan, Trash
+            make_card(10, "Spark Sub", "Maliwan", "Common", 14, 200, Some(WeaponFamily::Smg), None, ItemMark::Junk),
+        ];
+
+        let sorted_ids = |m: InventorySortMode| -> Vec<u64> {
+            sort_backpack_card_indices(&cards, m)
+                .into_iter()
+                .map(|i| cards[i].id)
+                .collect()
+        };
+
+        // Type: Pistol (20 before 30 via id tie-break), SMG (10), Shotgun (40), Shield (50).
+        assert_eq!(sorted_ids(InventorySortMode::Type), vec![20, 30, 10, 40, 50]);
+        // Rarity: Legendary (50), Epic (20, 30), Rare (40), Common (10).
+        assert_eq!(sorted_ids(InventorySortMode::Rarity), vec![50, 20, 30, 40, 10]);
+        // Value: $900 (50), $750 (20, 30), $600 (40), $200 (10).
+        assert_eq!(sorted_ids(InventorySortMode::Value), vec![50, 20, 30, 40, 10]);
+        // Level: Lv 14 (10), Lv 12 (40), Lv 10 (50), Lv 8 (20, 30).
+        assert_eq!(sorted_ids(InventorySortMode::Level), vec![10, 40, 50, 20, 30]);
+        // Manufacturer: Dahl (20, 30), Jakobs (40), Maliwan (10), Pangolin (50).
+        assert_eq!(sorted_ids(InventorySortMode::Manufacturer), vec![20, 30, 40, 10, 50]);
+
+        // Permutation invariance: reversing input produces identical sorted ID order for every mode!
+        let rev_cards: Vec<InventoryItemCardView> = cards.iter().rev().cloned().collect();
+        for m in InventorySortMode::ALL {
+            let fwd: Vec<u64> = sort_backpack_card_indices(&cards, m)
+                .into_iter()
+                .map(|i| cards[i].id)
+                .collect();
+            let rev: Vec<u64> = sort_backpack_card_indices(&rev_cards, m)
+                .into_iter()
+                .map(|i| rev_cards[i].id)
+                .collect();
+            assert_eq!(fwd, rev, "sort mode {m:?} must be permutation-invariant");
+        }
+
+        // Filter + Sort presets.
+        let favs: Vec<u64> = filter_and_sort_backpack_indices(
+            &cards,
+            InventoryFilterMode::Favorites,
+            InventorySortMode::Value,
+        )
+        .into_iter()
+        .map(|i| cards[i].id)
+        .collect();
+        assert_eq!(favs, vec![50]);
+        let trash: Vec<u64> = filter_and_sort_backpack_indices(
+            &cards,
+            InventoryFilterMode::Trash,
+            InventorySortMode::Level,
+        )
+        .into_iter()
+        .map(|i| cards[i].id)
+        .collect();
+        assert_eq!(trash, vec![10, 40]);
+        let gear: Vec<u64> = filter_and_sort_backpack_indices(
+            &cards,
+            InventoryFilterMode::Gear,
+            InventorySortMode::Type,
+        )
+        .into_iter()
+        .map(|i| cards[i].id)
+        .collect();
+        assert_eq!(gear, vec![50]);
+
+        // 2. Quick-equip target resolution (empty slot preference, active replacement, gear, level gate).
+        let mut view = sample_inventory_view(true, false);
+        view.player_level = 10;
+        view.slots_unlocked = 3;
+        view.equipped_weapons[2] = None; // empty unlocked slot 2
+        assert_eq!(
+            resolve_quick_equip_target(&view, &cards[2]), // Lv 8 Pistol
+            QuickEquipTarget::WeaponSlot {
+                slot_index: 2,
+                replaces_item_id: None,
+            }
+        );
+        // Level > player_level refused cleanly.
+        assert_eq!(
+            resolve_quick_equip_target(&view, &cards[1]), // Lv 12 Shotgun vs Lv 10 player
+            QuickEquipTarget::LevelTooLow {
+                required_level: 12,
+                player_level: 10,
+            }
+        );
+        // Gear targets matching GearSlotKind.
+        assert!(matches!(
+            resolve_quick_equip_target(&view, &cards[0]), // Lv 10 Shield
+            QuickEquipTarget::GearSlot {
+                slot: GearSlotKind::Shield,
+                ..
+            }
+        ));
+        // Already equipped item refused cleanly.
+        let mut equipped_card = cards[2].clone();
+        equipped_card.equipped = true;
+        assert_eq!(
+            resolve_quick_equip_target(&view, &equipped_card),
+            QuickEquipTarget::AlreadyEquipped
+        );
+
+        // 3. Mark badge feedback + driver diff-skipping on identical marks & idle ECHO frames.
+        let fav_fb = format_item_mark_feedback(50, "Aegis Guard", ItemMark::Favorite);
+        assert_eq!(fav_fb.badge, ItemMarkBadge::FavoriteStar);
+        assert_eq!(fav_fb.scaleform_code, 2);
+        assert!(fav_fb.toast_text.contains("Favorite (*)"));
+        let trash_fb = format_item_mark_feedback(40, "Coach Carbine", ItemMark::Junk);
+        assert_eq!(trash_fb.badge, ItemMarkBadge::TrashCross);
+        assert_eq!(trash_fb.scaleform_code, 1);
+        assert!(trash_fb.toast_text.contains("Trash (X)"));
+
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new(
+                "UI_StatusMenu/MarkSync.swf",
+                build_synthetic_mock_status_menu_swf(),
+            ))
+            .unwrap();
+        let mut driver: Bl2InventoryMovieDriver = Bl2InventoryDriver::new(handle);
+        assert!(driver.tick(&mut player, &view, 1.0 / 30.0).unwrap());
+
+        assert!(
+            driver
+                .sync_equipped_mark_badge(&mut player, 0, ItemMark::Favorite)
+                .unwrap()
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "inventory.equippedPanel.cell1.mark")
+                .unwrap(),
+            AsValue::Number(2.0)
+        );
+        let calls_after_fav = driver.avm_calls_total();
+        assert!(
+            !driver
+                .sync_equipped_mark_badge(&mut player, 0, ItemMark::Favorite)
+                .unwrap(),
+            "repeating the same mark badge must diff-skip with 0 AVM1 calls"
+        );
+        assert_eq!(driver.avm_calls_total(), calls_after_fav);
+
+        assert!(
+            driver
+                .sync_equipped_mark_badge(&mut player, 0, ItemMark::Junk)
+                .unwrap()
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "inventory.equippedPanel.cell1.mark")
+                .unwrap(),
+            AsValue::Number(1.0)
+        );
+
+        // Static settled ECHO menu frames perform 0 AVM1 calls across repeated syncs.
+        let mut tabs = StatusMenuTabState::default();
+        assert!(tabs.apply_tab_switch(StatusMenuTabSwitch::NextTab)); // Inventory -> Skills
+        assert_eq!(tabs.active_tab(), StatusMenuTab::Skills);
+        assert!(
+            driver
+                .sync_after_advance_with_tabs(&mut player, &view, &tabs)
+                .unwrap()
+        );
+        let calls_after_tab = driver.avm_calls_total();
+        for _ in 0..6 {
+            assert!(
+                driver
+                    .sync_after_advance_with_tabs(&mut player, &view, &tabs)
+                    .unwrap()
+            );
+        }
+        assert_eq!(
+            driver.avm_calls_total(),
+            calls_after_tab,
+            "static ECHO menu frames must perform 0 AVM1 mutations"
+        );
     }
 }
