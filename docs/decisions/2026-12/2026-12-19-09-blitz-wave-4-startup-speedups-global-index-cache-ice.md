@@ -1,4 +1,4 @@
-# Blitz Wave 4: Startup Speedups, Global Index Cache, Ice/Sanctuary E2E, and Visual P0 Fixes
+## 2026-12-19: Blitz Wave 4 — Startup Speedups, Global Index Cache, Ice/Sanctuary E2E, and Visual P0 Fixes
 
 AI-assisted (Antigravity / Gemini 4 Neon; adversarial review by Gemini Helium).
 
