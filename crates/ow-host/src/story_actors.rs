@@ -68,10 +68,16 @@ pub const STORY_ACTOR_SPECULAR_INTENSITY: f32 = 0.25;
 /// Stylized Blinn-Phong specular power for world story actors (**UNVERIFIED** host shading).
 pub const STORY_ACTOR_SPECULAR_POWER: f32 = 16.0;
 
-/// HDR linear cyan emissive glow for Claptrap's eye lens (`Mati_ClapTrapLensScripted` / lens slot;
-/// kept tight and saturated so only the central jewel crosses bloom without flooding his dark bezel;
-/// **UNVERIFIED** host visual approximation matching live `Borderlands2.exe` `Glacial_P`).
-pub const CLAPTRAP_EYE_EMISSIVE: [f32; 3] = [0.06, 0.90, 1.25];
+/// Subtle dark recessed sapphire-charcoal glass emissive for Claptrap's eye lens bezel
+/// (`Mati_ClapTrapLensScripted` / lens slot) so the outer lens housing stays dark (`Y ~ 45-85`)
+/// while the centered optical flare renders the pinpoint cyan iris; **UNVERIFIED** host
+/// calibration approximating live `Borderlands2.exe` `Glacial_P`.
+pub const CLAPTRAP_EYE_EMISSIVE: [f32; 3] = [0.008, 0.095, 0.155];
+
+/// Deepened linear sapphire-charcoal fallback diffuse for Claptrap's eye lens slot when no diffuse
+/// texture is bound so the recessed bezel frames the pinpoint iris instead of glowing edge-to-edge
+/// (**UNVERIFIED** host calibration).
+const CLAPTRAP_EYE_FALLBACK_DIFFUSE: [f32; 3] = [0.015, 0.14, 0.22];
 
 /// HDR linear cyan-mint emissive glow for Claptrap's antenna tip beacon (well above `Bloom_Threshold = 1.0`
 /// so Gaussian HDR bloom wraps it in a soft radial cyan-mint halo against bright arctic sky/fog;
@@ -87,15 +93,17 @@ pub const CLAPTRAP_ANTENNA_BEACON_EMISSIVE: [f32; 3] = CLAPTRAP_ANTENNA_EMISSIVE
 /// at spawn framing distance (`~200-350 uu`; **UNVERIFIED** host presentation).
 pub const CLAPTRAP_ANTENNA_BEACON_RADIUS_UU: f32 = 1.8;
 
-/// Tight optical flare radius (uu) for Claptrap's eye lens so it reads as a crisp jewel inside
-/// his dark circular housing without blooming into an oversized white disc (**UNVERIFIED**).
-const CLAPTRAP_EYE_FLARE_RADIUS_UU: f32 = 2.2;
+/// Tight optical flare radius (uu) for Claptrap's eye lens so it renders a compact pinpoint cyan
+/// iris inside his dark recessed sapphire-charcoal bezel (**UNVERIFIED** host calibration).
+const CLAPTRAP_EYE_FLARE_RADIUS_UU: f32 = 3.5;
 
-/// Saturated linear cyan RGB tint for Claptrap's eye lens additive optical flare (**UNVERIFIED**).
-const CLAPTRAP_EYE_FLARE_COLOR_RGB: [f32; 3] = [0.04, 1.15, 1.55];
+/// Crisp saturated linear cyan RGB tint for Claptrap's central eye iris optical flare
+/// (**UNVERIFIED** host calibration).
+const CLAPTRAP_EYE_FLARE_COLOR_RGB: [f32; 3] = [0.0, 2.35, 3.15];
 
-/// Additive opacity for Claptrap's eye lens optical flare (**UNVERIFIED**).
-const CLAPTRAP_EYE_FLARE_ALPHA: f32 = 0.28;
+/// Additive opacity for Claptrap's central eye iris optical flare (**UNVERIFIED** host
+/// calibration).
+const CLAPTRAP_EYE_FLARE_ALPHA: f32 = 0.68;
 
 /// Synthetic material name appended when Claptrap's cooked mesh has an antenna bone without a
 /// dedicated antenna-beacon material slot (**UNVERIFIED** host presentation).
@@ -911,12 +919,16 @@ fn locate_claptrap_beacon_anchor(mesh: &SkeletalMesh) -> Option<(usize, [f32; 3]
     Some((tip_bone, [pos[0], pos[1], pos[2] + 1.5]))
 }
 
-/// Locates Claptrap's eye lens `(bone_index, bind_xyz)` from eye/lens section vertices for subtle
-/// cyan lens bloom (**UNVERIFIED** host presentation).
+/// Locates Claptrap's eye lens `(bone_index, bind_xyz)` from eye/lens section vertices and nudges
+/// it just clear of the front lens surface along the lens outward normal so the centered pinpoint
+/// iris flare is never occluded by a flat or convex lens mesh under reverse-Z `Greater` depth
+/// testing (**UNVERIFIED** host presentation).
 fn locate_claptrap_eye_anchor(mesh: &SkeletalMesh) -> Option<(usize, [f32; 3])> {
     let mut sum = [0.0f64; 3];
-    let mut count = 0usize;
+    let mut normal_acc = [0.0f64; 3];
+    let mut lens_positions: Vec<[f64; 3]> = Vec::new();
     let mut best_bone = 0usize;
+    let mut best_weight = -1.0f32;
     for sec in &mesh.sections {
         let Some(mat_name) = mesh.materials.get(sec.material) else {
             continue;
@@ -929,27 +941,73 @@ fn locate_claptrap_eye_anchor(mesh: &SkeletalMesh) -> Option<(usize, [f32; 3])> 
         let end = start
             .saturating_add(sec.triangle_count.saturating_mul(3))
             .min(mesh.indices.len());
-        for &vi in &mesh.indices[start..end] {
-            if let Some(v) = mesh.vertices.get(vi as usize)
-                && v.position.iter().all(|c| c.is_finite())
+        for tri in mesh.indices[start..end].chunks_exact(3) {
+            let v = |k: usize| mesh.vertices.get(tri[k] as usize);
+            let (Some(a), Some(b), Some(c)) = (v(0), v(1), v(2)) else {
+                continue;
+            };
+            if !a.position.iter().all(|x| x.is_finite())
+                || !b.position.iter().all(|x| x.is_finite())
+                || !c.position.iter().all(|x| x.is_finite())
             {
-                sum[0] += f64::from(v.position[0]);
-                sum[1] += f64::from(v.position[1]);
-                sum[2] += f64::from(v.position[2]);
-                if let Some(inf) = v.influences.first() {
-                    best_bone = inf.bone;
+                continue;
+            }
+            let pa = a.position.map(f64::from);
+            let pb = b.position.map(f64::from);
+            let pc = c.position.map(f64::from);
+            let e1 = [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]];
+            let e2 = [pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]];
+            // Match UE3's outward normal convention from `anim::gpu::bind_normals` (negated cross product).
+            normal_acc[0] += -(e1[1] * e2[2] - e1[2] * e2[1]);
+            normal_acc[1] += -(e1[2] * e2[0] - e1[0] * e2[2]);
+            normal_acc[2] += -(e1[0] * e2[1] - e1[1] * e2[0]);
+            for (vert, pos) in [(a, pa), (b, pb), (c, pc)] {
+                sum[0] += pos[0];
+                sum[1] += pos[1];
+                sum[2] += pos[2];
+                lens_positions.push(pos);
+                for inf in &vert.influences {
+                    if inf.weight > best_weight {
+                        best_weight = inf.weight;
+                        best_bone = inf.bone;
+                    }
                 }
-                count += 1;
             }
         }
     }
-    if count == 0 {
+    if lens_positions.is_empty() {
         return None;
     }
-    let inv = 1.0 / (count as f64);
+    let inv = 1.0 / (lens_positions.len() as f64);
+    let mut center = [sum[0] * inv, sum[1] * inv, sum[2] * inv];
+    let n_len = ow_core::num::sqrt_f64(
+        normal_acc[0] * normal_acc[0]
+            + normal_acc[1] * normal_acc[1]
+            + normal_acc[2] * normal_acc[2],
+    );
+    if n_len > 1e-6 && n_len.is_finite() {
+        let n = [
+            normal_acc[0] / n_len,
+            normal_acc[1] / n_len,
+            normal_acc[2] / n_len,
+        ];
+        let mut max_fwd = 0.0f64;
+        for pos in &lens_positions {
+            let fwd = (pos[0] - center[0]) * n[0]
+                + (pos[1] - center[1]) * n[1]
+                + (pos[2] - center[2]) * n[2];
+            if fwd > max_fwd {
+                max_fwd = fwd;
+            }
+        }
+        let offset = max_fwd.clamp(0.0, 4.0) + 0.75;
+        center[0] += n[0] * offset;
+        center[1] += n[1] * offset;
+        center[2] += n[2] * offset;
+    }
     Some((
         best_bone,
-        [(sum[0] * inv) as f32, (sum[1] * inv) as f32, (sum[2] * inv) as f32],
+        [center[0] as f32, center[1] as f32, center[2] as f32],
     ))
 }
 
@@ -1200,7 +1258,7 @@ impl StoryActorTemplate {
                     let fallback = if is_beacon {
                         [0.22, 0.95, 1.0]
                     } else {
-                        [0.04, 0.55, 0.75]
+                        CLAPTRAP_EYE_FALLBACK_DIFFUSE
                     };
                     return SkinnedMaterialSpec {
                         base: SkinnedMaterialInput {
@@ -1977,26 +2035,31 @@ mod tests {
         let beacon_y = luma(beacon_px);
         let beacon_hot_px = count_above(&beacon_frame, 200.0);
 
-        // 2. Also render a synthetic eye-lens quad with CLAPTRAP_EYE_EMISSIVE + eye flare
-        // vs the old [0.40, 3.0, 3.2] + oversized flare to verify compact Y > 200 jewel core.
+        // 2. Render a synthetic eye-lens mesh with the Loop 9 dark sapphire-charcoal bezel
+        // (`CLAPTRAP_EYE_EMISSIVE` + `CLAPTRAP_EYE_FALLBACK_DIFFUSE`) + centered `claptrap_eye_anchor`
+        // pinpoint iris flare vs the Loop 8 uniform glowing disc (`[0.06, 0.90, 1.25]` +
+        // `[0.04, 0.55, 0.75]`).
         let bones = vec![Bone::new("Root", None, BoneTransform::IDENTITY)];
         let inf = vec![Influence::new(0, 1.0)];
         let lens_mesh = SkeletalMesh::new(
             bones,
             vec![
-                SkinVertex::new([0.0, -3.5, -3.5], [0.0, 1.0], 0, inf.clone()),
-                SkinVertex::new([0.0, 3.5, -3.5], [1.0, 1.0], 1, inf.clone()),
-                SkinVertex::new([0.0, 3.5, 3.5], [1.0, 0.0], 2, inf.clone()),
-                SkinVertex::new([0.0, -3.5, 3.5], [0.0, 0.0], 3, inf),
+                SkinVertex::new([0.0, -5.0, -5.0], [0.0, 1.0], 0, inf.clone()),
+                SkinVertex::new([0.0, 5.0, -5.0], [1.0, 1.0], 1, inf.clone()),
+                SkinVertex::new([0.0, 5.0, 5.0], [1.0, 0.0], 2, inf.clone()),
+                SkinVertex::new([0.0, -5.0, 5.0], [0.0, 0.0], 3, inf),
             ],
             vec![0, 1, 2, 0, 2, 3],
             vec![SkinSection::new(0, 0, 2)],
             vec!["Mati_ClapTrapLensScripted".into()],
         );
-        let lens_place = crate::frame::Placement::new([120.0, 0.0, 0.0], Rotator::default(), 1.0, [1.0; 3])
-            .affine()
-            .unwrap()
-            .to_engine();
+        let (eye_bone, eye_local) =
+            locate_claptrap_eye_anchor(&lens_mesh).expect("lens section eye anchor");
+        assert_eq!(eye_bone, 0);
+        assert!(
+            eye_local[0] < -0.5,
+            "eye anchor must sit cleanly in front of the -X facing lens mesh, got {eye_local:?}"
+        );
         let twilight = Lighting {
             sun_direction: [-0.6, -0.38, 0.7],
             sun: [0.2, 0.7, 2.2],
@@ -2005,8 +2068,17 @@ mod tests {
             exposure: 1.0 / 3.05,
             fog: crate::render::FogParams::disabled(),
         };
-        let mut render_eye_combo = |emissive: [f32; 3], flare: crate::vfx::GlowFlareVisual| -> (usize, [u8; 3]) {
-            let spec = SkinnedMaterialSpec::flat([0.04, 0.55, 0.75])
+        let mut render_eye_combo = |dist_uu: f32,
+                                    fallback_diffuse: [f32; 3],
+                                    emissive: [f32; 3],
+                                    flare: crate::vfx::GlowFlareVisual|
+         -> Vec<u8> {
+            let lens_place =
+                crate::frame::Placement::new([dist_uu, 0.0, 0.0], Rotator::default(), 1.0, [1.0; 3])
+                    .affine()
+                    .unwrap()
+                    .to_engine();
+            let spec = SkinnedMaterialSpec::flat(fallback_diffuse)
                 .with_emissive_color(emissive)
                 .with_ink_strength(0.12)
                 .with_specular_intensity(0.45)
@@ -2024,6 +2096,8 @@ mod tests {
             gpu.skin(&queue, &mut enc, &[Mat4::IDENTITY], &lens_place).unwrap();
             queue.submit([enc.finish()]);
             gpu.set_story_actor_view(&queue, &vp, &twilight);
+            let world_eye = transform_skinned_point(&lens_place, &[Mat4::IDENTITY], eye_bone, eye_local)
+                .expect("transformed eye anchor");
             let _ = vfx
                 .update_with_ambient_and_actor_fx(
                     &queue,
@@ -2033,30 +2107,81 @@ mod tests {
                     [0.0, 0.0, 1.0],
                     &VfxState::new(),
                     None,
-                    &[flare],
+                    &[crate::vfx::GlowFlareVisual {
+                        position: world_eye,
+                        ..flare
+                    }],
                     &[],
                 )
                 .unwrap();
-            let frame = resolved_frame_sized(&device, &queue, size, &vp, 0.8, bg, 0.0, |pass| {
+            resolved_frame_sized(&device, &queue, size, &vp, 0.8, bg, 0.0, |pass| {
                 gpu.draw_in(pass);
                 vfx.draw(pass);
-            });
-            (count_above(&frame, 200.0), center_px(&frame))
+            })
         };
-        let (tight_y200_px, tight_center) = render_eye_combo(
+
+        let loop8_eye_flare = crate::vfx::GlowFlareVisual {
+            position: [120.0, 0.0, 0.0],
+            radius_uu: 2.2,
+            color_rgb: [0.04, 1.15, 1.55],
+            alpha: 0.28,
+        };
+        let tight_frame = render_eye_combo(
+            120.0,
+            CLAPTRAP_EYE_FALLBACK_DIFFUSE,
             CLAPTRAP_EYE_EMISSIVE,
-            crate::vfx::GlowFlareVisual {
-                position: [119.5, 0.0, 0.0],
-                ..eye_flare
-            },
+            eye_flare,
         );
-        let (old_y200_px, old_center) = render_eye_combo(
-            [0.40, 3.0, 3.2],
-            crate::vfx::GlowFlareVisual {
-                position: [119.5, 0.0, 0.0],
-                ..old_oversized_eye_flare
-            },
+        let loop8_frame = render_eye_combo(
+            120.0,
+            [0.04, 0.55, 0.75],
+            [0.06, 0.90, 1.25],
+            loop8_eye_flare,
         );
+        // At 75 uu in 256x256, px/uu (~2.44) matches 1280x720 Glacial_P framing where Claptrap's
+        // eye bezel spans ~28-30 px across (~678 px disc).
+        let hd_scale_frame = render_eye_combo(
+            75.0,
+            CLAPTRAP_EYE_FALLBACK_DIFFUSE,
+            CLAPTRAP_EYE_EMISSIVE,
+            eye_flare,
+        );
+
+        let px_at = |frame: &[u8], x: usize, y: usize| -> [u8; 3] {
+            let i = (y * w + x) * 4;
+            [frame[i], frame[i + 1], frame[i + 2]]
+        };
+        // Outer lens bezel corners at (±5 px, ±5 px) from center inside the ~15x15 px lens quad at 120 uu.
+        let bezel_offsets: [(isize, isize); 4] = [(-5, -5), (5, -5), (-5, 5), (5, 5)];
+        let bezel_max_y = |frame: &[u8]| -> f32 {
+            bezel_offsets
+                .iter()
+                .map(|&(dx, dy)| {
+                    let x = (w as isize / 2 + dx) as usize;
+                    let y = (w as isize / 2 + dy) as usize;
+                    luma(px_at(frame, x, y))
+                })
+                .fold(0.0f32, f32::max)
+        };
+        let tight_bezel_y = bezel_max_y(&tight_frame);
+        let tight_bezel_px = px_at(&tight_frame, w / 2 + 5, w / 2 + 5);
+        let loop8_bezel_y = bezel_max_y(&loop8_frame);
+
+        let tight_center = center_px(&tight_frame);
+        let tight_center_y = luma(tight_center);
+        let tight_y180_px = count_above(&tight_frame, 180.0);
+        let tight_y200_px = count_above(&tight_frame, 200.0);
+        let tight_y220_px = count_above(&tight_frame, 220.0);
+        let loop8_y180_px = count_above(&loop8_frame, 180.0);
+
+        let hd_center = center_px(&hd_scale_frame);
+        let hd_center_y = luma(hd_center);
+        let hd_y180_px = count_above(&hd_scale_frame, 180.0);
+        let hd_y200_px = count_above(&hd_scale_frame, 200.0);
+        let hd_y220_px = count_above(&hd_scale_frame, 220.0);
+        let hd_bezel_px = px_at(&hd_scale_frame, w / 2 + 9, w / 2 + 9);
+        let hd_bezel_y = luma(hd_bezel_px);
+
         let tight_mx = f32::from(tight_center[0].max(tight_center[1]).max(tight_center[2]));
         let tight_mn = f32::from(tight_center[0].min(tight_center[1]).min(tight_center[2]));
         let tight_sat = if tight_mx > 0.0 {
@@ -2065,10 +2190,29 @@ mod tests {
             0.0
         };
 
+        let hd_mx = f32::from(hd_center[0].max(hd_center[1]).max(hd_center[2]));
+        let hd_mn = f32::from(hd_center[0].min(hd_center[1]).min(hd_center[2]));
+        let hd_sat = if hd_mx > 0.0 {
+            (hd_mx - hd_mn) / hd_mx
+        } else {
+            0.0
+        };
+
         eprintln!(
-            "Claptrap eye flare center RGB={px:?} S={} hot130(tight={eye_hot_px}, old={old_hot_px}); combo center RGB={tight_center:?} S={} px(Y>200)(tight={tight_y200_px}, old={old_y200_px} center={old_center:?}); beacon RGB={beacon_px:?} Y={} px(Y>200)={beacon_hot_px}",
+            "Claptrap eye flare center RGB={px:?} S={} hot130(tight={eye_hot_px}, old={old_hot_px}); \
+             combo@120uu center RGB={tight_center:?} Y={} S={} bezel RGB={tight_bezel_px:?} Y={} (loop8 bezel Y={}) \
+             px(Y>180/200/220)=({tight_y180_px}/{tight_y200_px}/{tight_y220_px}, loop8 Y>180={loop8_y180_px}); \
+             combo@75uu(1280x720-scale) center RGB={hd_center:?} Y={} S={} bezel RGB={hd_bezel_px:?} Y={} \
+             px(Y>180/200/220)=({hd_y180_px}/{hd_y200_px}/{hd_y220_px}); \
+             beacon RGB={beacon_px:?} Y={} px(Y>200)={beacon_hot_px}",
             ow_core::fmt::fmt_f(f64::from(sat), 3),
+            ow_core::fmt::fmt_f(f64::from(tight_center_y), 1),
             ow_core::fmt::fmt_f(f64::from(tight_sat), 3),
+            ow_core::fmt::fmt_f(f64::from(tight_bezel_y), 1),
+            ow_core::fmt::fmt_f(f64::from(loop8_bezel_y), 1),
+            ow_core::fmt::fmt_f(f64::from(hd_center_y), 1),
+            ow_core::fmt::fmt_f(f64::from(hd_sat), 3),
+            ow_core::fmt::fmt_f(f64::from(hd_bezel_y), 1),
             ow_core::fmt::fmt_f(f64::from(beacon_y), 1),
         );
         assert!(
@@ -2076,12 +2220,23 @@ mod tests {
             "Claptrap eye flare must keep rich cyan saturation (S >= 0.55), got RGB={px:?} S={sat}"
         );
         assert!(
-            tight_sat >= 0.55 && tight_center[2] > tight_center[0] + 80,
-            "Claptrap eye lens + flare must remain jewel-like saturated cyan (S >= 0.55), got RGB={tight_center:?} S={tight_sat}"
+            tight_bezel_y < 110.0 && hd_bezel_y < 110.0 && tight_bezel_y + 60.0 < loop8_bezel_y,
+            "outer eye lens bezel must stay dark (Y < 110) vs Loop 8 uniform bright disc: tight={tight_bezel_y} hd={hd_bezel_y} loop8={loop8_bezel_y}"
         );
         assert!(
-            eye_hot_px < old_hot_px && tight_y200_px > 0 && tight_y200_px * 3 <= old_y200_px,
-            "tightened Claptrap eye must keep a compact hot jewel core instead of an oversized disc: flare130({eye_hot_px} vs {old_hot_px}), comboY200({tight_y200_px} vs {old_y200_px})"
+            tight_sat >= 0.55
+                && hd_sat >= 0.55
+                && tight_center[2] > tight_center[0] + 80
+                && tight_center_y >= 180.0,
+            "centered Claptrap iris core must glow crisp saturated cyan (S >= 0.55, Y >= 180), got 120uu RGB={tight_center:?} Y={tight_center_y} S={tight_sat}, 75uu RGB={hd_center:?} S={hd_sat}"
+        );
+        assert!(
+            tight_y180_px > 0 && tight_y180_px * 4 <= loop8_y180_px && tight_y220_px <= 4,
+            "pinpoint iris must occupy a tiny central fraction of Loop 8's uniform bright disc without Y>220 blowout: tight(180/200/220)=({tight_y180_px}/{tight_y200_px}/{tight_y220_px}) vs loop8_180={loop8_y180_px}"
+        );
+        assert!(
+            (12..=45).contains(&hd_y200_px) && hd_y220_px <= 4,
+            "at 1280x720-equivalent scale, pinpoint iris Y>200 must stay ~12-45 px with Y>220 near 0: got 180/200/220=({hd_y180_px}/{hd_y200_px}/{hd_y220_px})"
         );
         assert!(
             beacon_y >= 200.0 && beacon_hot_px >= 60,
@@ -3352,14 +3507,18 @@ mod tests {
         // Slot 0: body (no emissive, keeps yellow body diffuse).
         assert_eq!(specs[0].base.emissive_color, [0.0, 0.0, 0.0]);
         assert!(specs[0].gpu_diffuse.is_some());
-        // Slot 1: eye lens (tight saturated cyan emissive; blue crosses bloom lightly while red/green
-        // stay restrained so the optical core stays crisp inside the dark bezel, never inheriting body yellow).
+        // Slot 1: eye lens (dark recessed sapphire-charcoal glass bezel; well below bloom so the
+        // outer lens stays dark while the centered optical flare provides the pinpoint cyan iris,
+        // never inheriting body yellow).
         assert_eq!(specs[1].base.emissive_color, CLAPTRAP_EYE_EMISSIVE);
-        assert_eq!(CLAPTRAP_EYE_EMISSIVE, [0.06, 0.90, 1.25]);
+        assert_eq!(CLAPTRAP_EYE_EMISSIVE, [0.008, 0.095, 0.155]);
+        assert_eq!(specs[1].base.color_fallback, CLAPTRAP_EYE_FALLBACK_DIFFUSE);
+        assert_eq!(CLAPTRAP_EYE_FALLBACK_DIFFUSE, [0.015, 0.14, 0.22]);
         assert!(
-            CLAPTRAP_EYE_EMISSIVE[2] > 1.0
-                && CLAPTRAP_EYE_EMISSIVE[1] < 1.0
-                && CLAPTRAP_EYE_EMISSIVE[0] <= 0.10
+            CLAPTRAP_EYE_EMISSIVE[2] < 0.25
+                && CLAPTRAP_EYE_EMISSIVE[2] > CLAPTRAP_EYE_EMISSIVE[1]
+                && CLAPTRAP_EYE_EMISSIVE[1] > CLAPTRAP_EYE_EMISSIVE[0]
+                && CLAPTRAP_EYE_EMISSIVE[0] <= 0.02
         );
         assert!(specs[1].gpu_diffuse.is_none());
         // Slot 2: antenna beacon (radiant HDR cyan-mint emissive well above bloom threshold, zero comic ink).
@@ -3390,6 +3549,31 @@ mod tests {
             ((max_z + min_z) * 0.5 - 96.5).abs() < 1e-4,
             "fallback tip center must be at bone_position(tip_bone).z + 1.5 = 96.5, got {}",
             (max_z + min_z) * 0.5
+        );
+
+        // Verify eye anchor clears a synthetic convex dome lens apex along its outward -X normal
+        // so reverse-Z Greater depth testing never occludes the pinpoint iris flare.
+        let inf0 = vec![Influence::new(0, 1.0)];
+        let dome_lens = SkeletalMesh::new(
+            vec![Bone::new("Bone_Root", None, BoneTransform::IDENTITY)],
+            vec![
+                SkinVertex::new([0.0, -4.0, -4.0], [0.0, 1.0], 0, inf0.clone()),
+                SkinVertex::new([0.0, 4.0, -4.0], [1.0, 1.0], 1, inf0.clone()),
+                SkinVertex::new([0.0, 4.0, 4.0], [1.0, 0.0], 2, inf0.clone()),
+                SkinVertex::new([0.0, -4.0, 4.0], [0.0, 0.0], 3, inf0.clone()),
+                // Convex apex protruding 1.5 uu toward -X in front of the perimeter ring.
+                SkinVertex::new([-1.5, 0.0, 0.0], [0.5, 0.5], 4, inf0),
+            ],
+            vec![0, 1, 4, 1, 2, 4, 2, 3, 4, 3, 0, 4],
+            vec![SkinSection::new(0, 0, 4)],
+            vec!["Mati_ClapTrapLensScripted".into()],
+        );
+        let (dome_bone, dome_anchor) =
+            locate_claptrap_eye_anchor(&dome_lens).expect("convex dome eye anchor");
+        assert_eq!(dome_bone, 0);
+        assert!(
+            dome_anchor[0] < -2.0 && dome_anchor[1].abs() < 1e-4 && dome_anchor[2].abs() < 1e-4,
+            "convex dome eye anchor must clear the -1.5 uu apex along outward -X normal, got {dome_anchor:?}"
         );
 
         // Sectionless mesh guard must stay intact and return false cleanly.
