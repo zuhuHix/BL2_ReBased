@@ -18,13 +18,13 @@
 //!     Maya at scale `135.0`) matched live `MapPlaceholderClip = (-138.95, +117.90)` within `0.05 px`
 //!     (confirming `docs/verification/HUD_MINIMAP.md` on the StatusMenu Map tab as well).
 //!   - `map.header.mapName.text = "Sanctuary"` (Title Case in `Compacta Bd BT` / `$WillowCompact`),
-//!     `map._xscale = 100.0, map._yscale = 100.0`, `map._yrotation ~ 5.75 deg`, `map.crosshairs` hidden
-//!     so the bright yellow directional player arrow renders unobstructed above map landmarks, and
-//!     footer `tooltips.tooltips.htmlText` uses `COLOR="#A4E8F3"` at `SIZE="15"` (`FACE="$WillowBody"`,
-//!     `LEADING="-2"`).
-//! - **Remaining `UNVERIFIED`**: player arrow rotation sign/offset, per-step zoom (`1.2x`),
-//!   `mapRect` pan clamping, fog-blob toggle value, landmark icon frame mapping, fallback 3D tilt (`7.24 deg`),
-//!   and stage centering offsets remain **UNVERIFIED** host choices.
+//!     `map._xscale = 100.0, map._yscale = 100.0`, `map._yrotation = 5.7485 deg`, `map.crosshairs`
+//!     hidden so the bright yellow directional player arrow + facing cone render unobstructed above
+//!     map landmarks, and footer `tooltips.tooltips.htmlText` uses `COLOR="#A4E8F3"` at `SIZE="15"`
+//!     (`FACE="$WillowBody"`, `LEADING="-2"`).
+//! - **Remaining `UNVERIFIED`**: player arrow rotation sign/offset, facing cone FOV/radius/alpha,
+//!   custom waypoint clear radius, per-step zoom (`1.2x`), `mapRect` pan clamping, fog-blob toggle
+//!   value, landmark icon frame mapping, and stage centering offsets remain **UNVERIFIED** host choices.
 //! - Per `AGENTS.md` rule 1, no game-derived map geometry, coordinates, or strings are embedded
 //!   in this module; all map SWFs, landmarks, and fog blob names come at runtime from the player's
 //!   installed Borderlands 2 packages via `ow_assets::tactical_map`.
@@ -52,8 +52,31 @@ pub const MAP_PREWARM_FRAMES: u32 = 32;
 /// idle caching (`UNVERIFIED` host choice).
 pub const MAP_SETTLE_FRAMES: u8 = 4;
 
-/// Default Y-axis 3D tilt in degrees when a synthetic mock omits `map._yrotation` (`UNVERIFIED`).
-pub const DEFAULT_MAP_Y_ROTATION_DEG: f64 = 7.24;
+/// Default Y-axis 3D tilt in degrees confirmed on live `Borderlands2.exe` `StatusMenuExGFxMovie`
+/// `"map"` frame (`map._yrotation = 5.7485` in `tabs_live.json`, 2026-12-12).
+pub const DEFAULT_MAP_Y_ROTATION_DEG: f64 = 5.7485;
+
+/// `StatusMenuMap` landmark frame for the user-placed Custom Waypoint pin (`docs/verification/MAP_SCREEN.md`;
+/// `[Enter] Waypoint` footer hint confirmed in `07_real_status_map.png`, 2026-12-12).
+pub const CUSTOM_WAYPOINT_LANDMARK_FRAME: &str = "CustomObjective";
+
+/// Default field-of-view angle (degrees) for the translucent directional facing cone behind the
+/// yellow player arrow (`07_real_status_map.png`; exact angle `UNVERIFIED`).
+pub const DEFAULT_FACING_CONE_FOV_DEG: f64 = 70.0;
+
+/// Default radius in `map.landmarkContainer` pixels for the player facing cone (`UNVERIFIED`).
+pub const DEFAULT_FACING_CONE_RADIUS_PX: f64 = 24.0;
+
+/// Default world-space proximity radius (Unreal units) within which toggling a custom waypoint
+/// clears the existing pin instead of relocating it (`UNVERIFIED`).
+pub const DEFAULT_WAYPOINT_CLEAR_RADIUS_UU: f64 = 512.0;
+
+/// MovieClip name, depth, fill colour, and alpha for the translucent directional facing cone
+/// drawn behind the yellow player arrow (`UNVERIFIED` host vector overlay).
+const FACING_CONE_CLIP_NAME: &str = "owPlayerCone";
+const FACING_CONE_DEPTH: f64 = 9000.0;
+const FACING_CONE_FILL_HEX: u32 = 0x88E8FF;
+const FACING_CONE_FILL_ALPHA: f64 = 22.0;
 
 /// Unreal units per tactical map movie unit (`docs/verification/HUD_MINIMAP.md`).
 pub const UU_PER_MOVIE_UNIT: f64 = 128.0;
@@ -135,6 +158,67 @@ pub fn sanitize_world_xy(x: f64, y: f64) -> [f64; 2] {
     [clamp_one(x), clamp_one(y)]
 }
 
+/// Normalizes a raw map package or zone label into clean Title Case for `map.header.mapName`
+/// (`"Sanctuary"` confirmed in `tabs_live.json` & `07_real_status_map.png`, 2026-12-12):
+/// strips a trailing `_P`/`_p` persistent-map suffix, turns underscores and interior CamelCase
+/// boundaries into spaces, and preserves already clean Title Case names verbatim.
+pub fn normalize_zone_title(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let stripped = if trimmed.len() > 2
+        && (trimmed.ends_with("_P") || trimmed.ends_with("_p"))
+    {
+        &trimmed[..trimmed.len() - 2]
+    } else {
+        trimmed
+    };
+    let mut spaced = String::with_capacity(stripped.len() + 4);
+    let mut prev: Option<char> = None;
+    for ch in stripped.chars() {
+        if ch == '_' {
+            if !spaced.ends_with(' ') && !spaced.is_empty() {
+                spaced.push(' ');
+            }
+            prev = Some(' ');
+            continue;
+        }
+        if ch.is_ascii_uppercase()
+            && let Some(p) = prev
+            && p.is_ascii_lowercase()
+            && !spaced.ends_with(' ')
+        {
+            spaced.push(' ');
+        }
+        if ch.is_whitespace() {
+            if !spaced.ends_with(' ') && !spaced.is_empty() {
+                spaced.push(' ');
+            }
+            prev = Some(' ');
+        } else {
+            spaced.push(ch);
+            prev = Some(ch);
+        }
+    }
+    let mut out = String::with_capacity(spaced.len());
+    for (idx, word) in spaced.split_whitespace().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        if word.chars().any(|c| c.is_ascii_uppercase()) {
+            out.push_str(word);
+        } else {
+            let mut chars = word.chars();
+            if let Some(first) = chars.next() {
+                out.push(first.to_ascii_uppercase());
+                out.push_str(chars.as_str());
+            }
+        }
+    }
+    out
+}
+
 /// Projects world XY `(x, y)` relative to the tactical map volume `centre` into unscaled map
 /// movie units (`movie_x = (y - cy) / 128`, `movie_y = -(x - cx) / 128`). Non-finite inputs
 /// sanitize cleanly to `0.0`.
@@ -142,6 +226,96 @@ pub fn movie_point(x: f64, y: f64, centre: [f64; 2]) -> [f64; 2] {
     let [sx, sy] = sanitize_world_xy(x, y);
     let [cx, cy] = sanitize_world_xy(centre[0], centre[1]);
     [(sy - cy) / UU_PER_MOVIE_UNIT, -(sx - cx) / UU_PER_MOVIE_UNIT]
+}
+
+/// Exact inverse of [`movie_point`]: converts unscaled tactical map movie units `[u, v]` back
+/// into sanitized world XY `[x, y]` relative to `centre` (`x = cx - v * 128`, `y = cy + u * 128`).
+/// Used to place/toggle custom waypoints at `map.crosshairs` (`[Enter] Waypoint`).
+pub fn world_point_from_movie(movie_xy: [f64; 2], centre: [f64; 2]) -> [f64; 2] {
+    let u = if movie_xy[0].is_finite() { movie_xy[0] } else { 0.0 };
+    let v = if movie_xy[1].is_finite() { movie_xy[1] } else { 0.0 };
+    let [cx, cy] = sanitize_world_xy(centre[0], centre[1]);
+    sanitize_world_xy(cx - v * UU_PER_MOVIE_UNIT, cy + u * UU_PER_MOVIE_UNIT)
+}
+
+/// Normalizes a compass heading in degrees into `[0.0, 360.0)` (mapping non-finite inputs to `0.0`).
+pub fn normalize_heading_deg(heading_deg: f64) -> f64 {
+    if heading_deg.is_finite() {
+        heading_deg.rem_euclid(360.0)
+    } else {
+        0.0
+    }
+}
+
+/// Screen-space directional facing cone wedge rendered behind the yellow player arrow on the
+/// Tactical Map (`07_real_status_map.png`; exact FOV/radius are `UNVERIFIED` host choices).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlayerFacingCone {
+    pub origin: [f64; 2],
+    pub heading_deg: f64,
+    pub fov_deg: f64,
+    pub radius_px: f64,
+    pub left_tip: [f64; 2],
+    pub center_tip: [f64; 2],
+    pub right_tip: [f64; 2],
+    pub arc_points: [[f64; 2]; 5],
+}
+
+/// Computes a deterministic 5-point circular sector wedge for the directional facing cone behind
+/// the player arrow (`0 deg` = north / `-Y`, `90 deg` = east / `+X` matching Flash `_rotation`
+/// and [`movie_point`]), routing trigonometry through `ow_core::num::{sin_f64, cos_f64}` (N3 clean;
+/// `UNVERIFIED`).
+pub fn compute_player_facing_cone(
+    origin: [f64; 2],
+    heading_deg: f64,
+    fov_deg: f64,
+    radius_px: f64,
+) -> PlayerFacingCone {
+    let ox = if origin[0].is_finite() { origin[0] } else { 0.0 };
+    let oy = if origin[1].is_finite() { origin[1] } else { 0.0 };
+    let heading = normalize_heading_deg(heading_deg);
+    let fov = if fov_deg.is_finite() {
+        fov_deg.clamp(5.0, 170.0)
+    } else {
+        DEFAULT_FACING_CONE_FOV_DEG
+    };
+    let radius = if radius_px.is_finite() {
+        radius_px.clamp(4.0, 160.0)
+    } else {
+        DEFAULT_FACING_CONE_RADIUS_PX
+    };
+    let half = fov * 0.5;
+    let deg_to_rad = std::f64::consts::PI / 180.0;
+    let mut arc_points = [[ox, oy]; 5];
+    for (idx, slot) in arc_points.iter_mut().enumerate() {
+        let t = (idx as f64) / 4.0;
+        let angle_rad = (heading - half + fov * t) * deg_to_rad;
+        let dx = ow_core::num::sin_f64(angle_rad) * radius;
+        let dy = -ow_core::num::cos_f64(angle_rad) * radius;
+        *slot = [ox + dx, oy + dy];
+    }
+    PlayerFacingCone {
+        origin: [ox, oy],
+        heading_deg: heading,
+        fov_deg: fov,
+        radius_px: radius,
+        left_tip: arc_points[0],
+        center_tip: arc_points[2],
+        right_tip: arc_points[4],
+        arc_points,
+    }
+}
+
+/// User-placed Tactical Map custom waypoint pin (`[Enter] Waypoint` confirmed in
+/// `07_real_status_map.png`; `StatusMenuMap` `"CustomObjective"` frame from
+/// `docs/verification/MAP_SCREEN.md`; clear radius & clamping `UNVERIFIED`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CustomWaypointPin {
+    pub world_position: [f32; 3],
+    pub movie_pos: [f64; 2],
+    pub clip_pos: [f64; 2],
+    pub clamped_to_bounds: bool,
+    pub label: String,
 }
 
 /// Clamps an unscaled map-movie point `[u, v]` inside `rect` when `rect` has valid finite bounds,
@@ -230,7 +404,21 @@ pub fn clamp_pan_bounded(
 pub fn is_mission_landmark_kind(kind: &str) -> bool {
     matches!(
         kind.trim().to_ascii_lowercase().as_str(),
-        "eligible" | "turnin" | "objective" | "missionnew" | "missioncomplete"
+        "eligible"
+            | "turnin"
+            | "objective"
+            | "missionnew"
+            | "mission_new"
+            | "missionavailable"
+            | "mission_available"
+            | "missioncomplete"
+            | "mission_complete"
+            | "missionwaypoint"
+            | "mission_waypoint"
+            | "missionturnin"
+            | "mission_turn_in"
+            | "areawaypoint"
+            | "area_waypoint"
     )
 }
 
@@ -312,17 +500,35 @@ pub fn clamp_pan(
 }
 
 /// Maps a lowercase minimap/map landmark kind string to its `StatusMenuMap` landmark sprite frame
-/// (`tools/hud_overlay/map.js::LANDMARK_FRAMES`; `UNVERIFIED`).
+/// (`docs/verification/MAP_SCREEN.md` & `tools/hud_overlay/map.js::LANDMARK_FRAMES`; `UNVERIFIED`).
 pub fn landmark_frame_for_kind(kind: &str) -> Option<&'static str> {
     match kind.trim().to_ascii_lowercase().as_str() {
-        "shop" => Some("shop"),
-        "health" => Some("health"),
-        "fasttravel" => Some("rstation"),
-        "customize" => Some("customization"),
-        "leveltravel" => Some("transition"),
-        "eligible" => Some("missionNew"),
-        "turnin" => Some("missionComplete"),
-        "objective" => Some("objective"),
+        "shop" | "vendor" | "gunvendor" | "gun_vendor" | "guns" | "ammovendor" | "ammo_vendor"
+        | "ammo" | "blackmarket" | "black_market" => Some("shop"),
+        "health" | "medvendor" | "med_vendor" => Some("health"),
+        "fasttravel" | "fast_travel" | "rstation" => Some("rstation"),
+        "customize" | "customization" | "quickchange" | "quick_change" => Some("customization"),
+        "leveltravel" | "level_travel" | "leveltransition" | "level_transition" | "transition" => {
+            Some("transition")
+        }
+        "vss" | "catcharide" | "catch_a_ride" | "vehicle_station" | "vehiclestation" => Some("vss"),
+        "vehicle" => Some("Vehicle"),
+        "bb" | "bountyboard" | "bounty_board" => Some("bb"),
+        "newu" | "new_u" => Some("newu"),
+        "customwaypoint" | "custom_waypoint" | "customobjective" | "waypoint" => {
+            Some(CUSTOM_WAYPOINT_LANDMARK_FRAME)
+        }
+        "areawaypoint" | "area_waypoint" => Some("areaWaypoint"),
+        "poi" => Some("poi"),
+        "questionmark" => Some("questionmark"),
+        "eligible" | "missionnew" | "mission_new" | "missionavailable" | "mission_available" => {
+            Some("missionNew")
+        }
+        "turnin" | "missionturnin" | "mission_turn_in" | "missioncomplete"
+        | "mission_complete" => Some("missionComplete"),
+        "objective" | "missionwaypoint" | "mission_waypoint" | "bossarena" | "boss_arena" => {
+            Some("objective")
+        }
         _ => None,
     }
 }
@@ -354,32 +560,45 @@ pub fn format_map_tooltip_html(existing_html: &str, hint_text: &str) -> String {
 
 /// Rich typed point-of-interest marker categories supported by [`Bl2MapDriver`] across Sanctuary,
 /// Southern Shelf, Windshear Waste (`Glacial_P`), and any other runtime-loaded zone (`UNVERIFIED`
-/// host taxonomy; positions and labels are always runtime-supplied, never hardcoded).
+/// host taxonomy aligned with `docs/verification/MAP_SCREEN.md` landmark frames; positions and
+/// labels are always runtime-supplied, never hardcoded).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum MapPoiKind {
     FastTravel,
     QuickChange,
+    NewU,
+    CatchARide,
     GunVendor,
     MedVendor,
     AmmoVendor,
     BlackMarket,
+    BountyBoard,
+    LevelTransition,
+    MissionAvailable,
     MissionWaypoint,
     MissionTurnIn,
+    CustomWaypoint,
     Player,
     BossArena,
 }
 
 impl MapPoiKind {
-    /// All 10 supported typed POI kinds in deterministic order.
-    pub const ALL: [MapPoiKind; 10] = [
+    /// All 16 supported typed POI kinds in deterministic legend order.
+    pub const ALL: [MapPoiKind; 16] = [
         MapPoiKind::FastTravel,
         MapPoiKind::QuickChange,
+        MapPoiKind::NewU,
+        MapPoiKind::CatchARide,
         MapPoiKind::GunVendor,
         MapPoiKind::MedVendor,
         MapPoiKind::AmmoVendor,
         MapPoiKind::BlackMarket,
+        MapPoiKind::BountyBoard,
+        MapPoiKind::LevelTransition,
+        MapPoiKind::MissionAvailable,
         MapPoiKind::MissionWaypoint,
         MapPoiKind::MissionTurnIn,
+        MapPoiKind::CustomWaypoint,
         MapPoiKind::Player,
         MapPoiKind::BossArena,
     ];
@@ -389,10 +608,16 @@ impl MapPoiKind {
         match self {
             MapPoiKind::FastTravel => "rstation",
             MapPoiKind::QuickChange => "customization",
+            MapPoiKind::NewU => "newu",
+            MapPoiKind::CatchARide => "vss",
             MapPoiKind::GunVendor | MapPoiKind::AmmoVendor | MapPoiKind::BlackMarket => "shop",
             MapPoiKind::MedVendor => "health",
+            MapPoiKind::BountyBoard => "bb",
+            MapPoiKind::LevelTransition => "transition",
+            MapPoiKind::MissionAvailable => "missionNew",
             MapPoiKind::MissionWaypoint | MapPoiKind::BossArena => "objective",
             MapPoiKind::MissionTurnIn => "missionComplete",
+            MapPoiKind::CustomWaypoint => CUSTOM_WAYPOINT_LANDMARK_FRAME,
             MapPoiKind::Player => "player",
         }
     }
@@ -411,12 +636,18 @@ impl MapPoiKind {
         match self {
             MapPoiKind::FastTravel => "Fast Travel",
             MapPoiKind::QuickChange => "Quick Change",
+            MapPoiKind::NewU => "New-U Station",
+            MapPoiKind::CatchARide => "Catch-A-Ride",
             MapPoiKind::GunVendor => "Weapons Vendor",
             MapPoiKind::MedVendor => "Medical Vendor",
             MapPoiKind::AmmoVendor => "Ammo Vendor",
             MapPoiKind::BlackMarket => "Black Market",
+            MapPoiKind::BountyBoard => "Bounty Board",
+            MapPoiKind::LevelTransition => "Area Transition",
+            MapPoiKind::MissionAvailable => "Mission Available",
             MapPoiKind::MissionWaypoint => "Mission Waypoint",
             MapPoiKind::MissionTurnIn => "Mission Turn-In",
+            MapPoiKind::CustomWaypoint => "Custom Waypoint",
             MapPoiKind::Player => "Player",
             MapPoiKind::BossArena => "Boss Arena",
         }
@@ -425,13 +656,19 @@ impl MapPoiKind {
     /// Short own-words category prefix for hover/selection tooltip readouts (`UNVERIFIED`).
     pub const fn category_tag(self) -> &'static str {
         match self {
-            MapPoiKind::FastTravel => "Travel",
+            MapPoiKind::FastTravel | MapPoiKind::LevelTransition => "Travel",
             MapPoiKind::QuickChange => "Customize",
+            MapPoiKind::NewU => "Respawn",
+            MapPoiKind::CatchARide => "Vehicle",
             MapPoiKind::GunVendor
             | MapPoiKind::MedVendor
             | MapPoiKind::AmmoVendor
             | MapPoiKind::BlackMarket => "Vendor",
-            MapPoiKind::MissionWaypoint | MapPoiKind::MissionTurnIn => "Mission",
+            MapPoiKind::BountyBoard
+            | MapPoiKind::MissionAvailable
+            | MapPoiKind::MissionWaypoint
+            | MapPoiKind::MissionTurnIn => "Mission",
+            MapPoiKind::CustomWaypoint => "Waypoint",
             MapPoiKind::Player => "Self",
             MapPoiKind::BossArena => "Encounter",
         }
@@ -442,12 +679,18 @@ impl MapPoiKind {
         match self {
             MapPoiKind::FastTravel => "fasttravel",
             MapPoiKind::QuickChange => "quickchange",
+            MapPoiKind::NewU => "newu",
+            MapPoiKind::CatchARide => "catcharide",
             MapPoiKind::GunVendor => "gunvendor",
             MapPoiKind::MedVendor => "medvendor",
             MapPoiKind::AmmoVendor => "ammovendor",
             MapPoiKind::BlackMarket => "blackmarket",
+            MapPoiKind::BountyBoard => "bountyboard",
+            MapPoiKind::LevelTransition => "leveltransition",
+            MapPoiKind::MissionAvailable => "missionavailable",
             MapPoiKind::MissionWaypoint => "missionwaypoint",
             MapPoiKind::MissionTurnIn => "missionturnin",
+            MapPoiKind::CustomWaypoint => "customwaypoint",
             MapPoiKind::Player => "player",
             MapPoiKind::BossArena => "bossarena",
         }
@@ -460,15 +703,25 @@ impl MapPoiKind {
             "quickchange" | "quick_change" | "customize" | "customization" => {
                 Some(MapPoiKind::QuickChange)
             }
-            "gunvendor" | "gun_vendor" | "guns" | "shop" => Some(MapPoiKind::GunVendor),
+            "newu" | "new_u" => Some(MapPoiKind::NewU),
+            "catcharide" | "catch_a_ride" | "vss" | "vehicle_station" | "vehiclestation" => {
+                Some(MapPoiKind::CatchARide)
+            }
+            "gunvendor" | "gun_vendor" | "guns" | "shop" | "vendor" => Some(MapPoiKind::GunVendor),
             "medvendor" | "med_vendor" | "health" => Some(MapPoiKind::MedVendor),
             "ammovendor" | "ammo_vendor" | "ammo" => Some(MapPoiKind::AmmoVendor),
             "blackmarket" | "black_market" => Some(MapPoiKind::BlackMarket),
-            "missionwaypoint" | "mission_waypoint" | "objective" | "eligible" => {
-                Some(MapPoiKind::MissionWaypoint)
-            }
-            "missionturnin" | "mission_turn_in" | "turnin" | "missioncomplete" => {
-                Some(MapPoiKind::MissionTurnIn)
+            "bountyboard" | "bounty_board" | "bb" => Some(MapPoiKind::BountyBoard),
+            "leveltransition" | "level_transition" | "leveltravel" | "level_travel"
+            | "transition" => Some(MapPoiKind::LevelTransition),
+            "missionavailable" | "mission_available" | "missionnew" | "mission_new"
+            | "eligible" => Some(MapPoiKind::MissionAvailable),
+            "missionwaypoint" | "mission_waypoint" | "objective" | "areawaypoint"
+            | "area_waypoint" => Some(MapPoiKind::MissionWaypoint),
+            "missionturnin" | "mission_turn_in" | "turnin" | "missioncomplete"
+            | "mission_complete" => Some(MapPoiKind::MissionTurnIn),
+            "customwaypoint" | "custom_waypoint" | "customobjective" | "waypoint" => {
+                Some(MapPoiKind::CustomWaypoint)
             }
             "player" => Some(MapPoiKind::Player),
             "bossarena" | "boss_arena" | "boss" => Some(MapPoiKind::BossArena),
@@ -476,9 +729,26 @@ impl MapPoiKind {
         }
     }
 
-    /// True when this POI kind represents a mission objective or turn-in marker (`UNVERIFIED`).
+    /// True when this POI kind represents a mission available, objective, or turn-in marker
+    /// (`UNVERIFIED`).
     pub const fn is_mission_marker(self) -> bool {
-        matches!(self, MapPoiKind::MissionWaypoint | MapPoiKind::MissionTurnIn)
+        matches!(
+            self,
+            MapPoiKind::MissionAvailable
+                | MapPoiKind::MissionWaypoint
+                | MapPoiKind::MissionTurnIn
+        )
+    }
+
+    /// True when this POI kind represents a vending machine or Black Market counter (`UNVERIFIED`).
+    pub const fn is_vendor_marker(self) -> bool {
+        matches!(
+            self,
+            MapPoiKind::GunVendor
+                | MapPoiKind::MedVendor
+                | MapPoiKind::AmmoVendor
+                | MapPoiKind::BlackMarket
+        )
     }
 }
 
@@ -850,6 +1120,7 @@ struct MapSyncKey {
     name_hash: u64,
     driver_view_serial: u64,
     marker_visibility_mask: u8,
+    custom_waypoint_tenths: Option<(i64, i64)>,
 }
 
 fn hash_typed_pois(pois: &[MapPoiMarker]) -> u64 {
@@ -935,6 +1206,13 @@ pub struct Bl2MapDriver {
     driver_view_serial: u64,
     show_mission_markers: bool,
     show_player_arrow: bool,
+    show_facing_cone: bool,
+    facing_cone_fov_deg: f64,
+    facing_cone_radius_px: f64,
+    last_player_cone: Option<PlayerFacingCone>,
+    cone_drawn: bool,
+    custom_waypoint: Option<CustomWaypointPin>,
+    last_dynamic_landmark_kinds: Vec<MapPoiKind>,
     last_pan_steps: [i32; 2],
     displayed_legend: bool,
     displayed_name: Option<String>,
@@ -964,7 +1242,7 @@ impl Bl2MapDriver {
 
     /// Creates a new driver from explicit [`MapMovieMetadata`] (useful for synthetic tests).
     pub fn from_metadata(movie: MovieHandle, meta: MapMovieMetadata) -> Self {
-        let initial_map_key = meta.display_name.trim().to_string();
+        let initial_map_key = normalize_zone_title(&meta.display_name);
         Self {
             movie,
             meta,
@@ -983,6 +1261,13 @@ impl Bl2MapDriver {
             driver_view_serial: 0,
             show_mission_markers: true,
             show_player_arrow: true,
+            show_facing_cone: true,
+            facing_cone_fov_deg: DEFAULT_FACING_CONE_FOV_DEG,
+            facing_cone_radius_px: DEFAULT_FACING_CONE_RADIUS_PX,
+            last_player_cone: None,
+            cone_drawn: false,
+            custom_waypoint: None,
+            last_dynamic_landmark_kinds: Vec::new(),
             last_pan_steps: [0, 0],
             displayed_legend: false,
             displayed_name: None,
@@ -1378,6 +1663,123 @@ impl Bl2MapDriver {
         true
     }
 
+    /// True when the directional facing cone behind the yellow player arrow is enabled (`UNVERIFIED`).
+    pub const fn facing_cone_visible(&self) -> bool {
+        self.show_facing_cone
+    }
+
+    /// Shows or hides the translucent directional facing cone behind the player arrow with zero
+    /// idle churn (`UNVERIFIED`).
+    pub fn set_facing_cone_visible(&mut self, visible: bool) -> bool {
+        if self.show_facing_cone == visible {
+            return false;
+        }
+        self.show_facing_cone = visible;
+        self.settle_frames_remaining = self.settle_frames_remaining.max(2);
+        true
+    }
+
+    /// Most recently synced screen-space directional facing cone behind the player arrow, if
+    /// visible (`UNVERIFIED`).
+    pub const fn player_facing_cone(&self) -> Option<PlayerFacingCone> {
+        self.last_player_cone
+    }
+
+    /// Currently placed user Custom Waypoint pin (`[Enter] Waypoint`), if any (`UNVERIFIED`).
+    pub fn custom_waypoint(&self) -> Option<&CustomWaypointPin> {
+        self.custom_waypoint.as_ref()
+    }
+
+    /// World XY `[x, y]` currently centered under `map.crosshairs` (`view_centre`) given the
+    /// live player projection, current pan offset, and zoom scale (`UNVERIFIED`).
+    pub fn crosshairs_world_xy(&self) -> [f64; 2] {
+        let scale_factor = (clamp_map_scale(self.view_scale) / 100.0).max(0.01);
+        let u = self.last_player_movie[0] - self.view_pan[0] / scale_factor;
+        let v = self.last_player_movie[1] - self.view_pan[1] / scale_factor;
+        let centre = [f64::from(self.meta.centre[0]), f64::from(self.meta.centre[1])];
+        world_point_from_movie([u, v], centre)
+    }
+
+    /// Places or moves the user Custom Waypoint pin at `world_position`, returning `true` only
+    /// when the quantized coordinate changed (zero idle churn; `UNVERIFIED`).
+    pub fn set_custom_waypoint(&mut self, world_position: [f32; 3]) -> bool {
+        let [wx, wy] = sanitize_world_xy(f64::from(world_position[0]), f64::from(world_position[1]));
+        let wz = if world_position[2].is_finite() {
+            f64::from(world_position[2]).clamp(-MAX_MAP_WORLD_COORD, MAX_MAP_WORLD_COORD) as f32
+        } else {
+            0.0
+        };
+        let sanitized = [wx as f32, wy as f32, wz];
+        let next_q = (quantize_tenths(sanitized[0]), quantize_tenths(sanitized[1]));
+        if let Some(existing) = &self.custom_waypoint
+            && (
+                quantize_tenths(existing.world_position[0]),
+                quantize_tenths(existing.world_position[1]),
+            ) == next_q
+        {
+            return false;
+        }
+        let centre = [f64::from(self.meta.centre[0]), f64::from(self.meta.centre[1])];
+        let raw_mv = movie_point(wx, wy, centre);
+        let (mv, clamped_to_bounds) = clamp_movie_point_to_bounds(raw_mv, self.map_rect);
+        self.custom_waypoint = Some(CustomWaypointPin {
+            world_position: sanitized,
+            movie_pos: mv,
+            clip_pos: [0.0, 0.0],
+            clamped_to_bounds,
+            label: MapPoiKind::CustomWaypoint.fallback_label().to_string(),
+        });
+        self.settle_frames_remaining = self.settle_frames_remaining.max(2);
+        true
+    }
+
+    /// Clears the user Custom Waypoint pin if present, returning `true` only when a pin was
+    /// removed (zero idle churn; `UNVERIFIED`).
+    pub fn clear_custom_waypoint(&mut self) -> bool {
+        if self.custom_waypoint.take().is_none() {
+            return false;
+        }
+        self.settle_frames_remaining = self.settle_frames_remaining.max(2);
+        true
+    }
+
+    /// Toggles the user Custom Waypoint pin at `world_position`: clears an existing pin when it
+    /// lies within `clear_radius_uu` (N3-clean squared distance), otherwise places/moves it and
+    /// returns `Some(sanitized_world_pos)` (`UNVERIFIED`).
+    pub fn toggle_custom_waypoint_at_world(
+        &mut self,
+        world_position: [f32; 3],
+        clear_radius_uu: f64,
+    ) -> Option<[f32; 3]> {
+        let [wx, wy] = sanitize_world_xy(f64::from(world_position[0]), f64::from(world_position[1]));
+        let radius = if clear_radius_uu.is_finite() && clear_radius_uu > 0.0 {
+            clear_radius_uu
+        } else {
+            DEFAULT_WAYPOINT_CLEAR_RADIUS_UU
+        };
+        if let Some(existing) = &self.custom_waypoint {
+            let dx = f64::from(existing.world_position[0]) - wx;
+            let dy = f64::from(existing.world_position[1]) - wy;
+            let d2 = dx * dx + dy * dy;
+            if d2.is_finite() && d2 <= radius * radius {
+                let _ = self.clear_custom_waypoint();
+                return None;
+            }
+        }
+        let _ = self.set_custom_waypoint(world_position);
+        self.custom_waypoint.as_ref().map(|wp| wp.world_position)
+    }
+
+    /// Toggles the user Custom Waypoint pin at the map point currently under `map.crosshairs`
+    /// (`[Enter] Waypoint` in `07_real_status_map.png`; `UNVERIFIED`).
+    pub fn toggle_custom_waypoint_at_crosshairs(&mut self) -> Option<[f32; 3]> {
+        let [wx, wy] = self.crosshairs_world_xy();
+        self.toggle_custom_waypoint_at_world(
+            [wx as f32, wy as f32, 0.0],
+            DEFAULT_WAYPOINT_CLEAR_RADIUS_UU,
+        )
+    }
+
     /// Returns all currently projected Fast-Travel station POIs on this map (`UNVERIFIED`).
     pub fn fast_travel_pois(&self) -> Vec<&ProjectedPoiMarker> {
         self.projected_pois
@@ -1386,12 +1788,40 @@ impl Bl2MapDriver {
             .collect()
     }
 
-    /// Builds deterministic Tactical Map legend summary rows across active static landmarks, typed
-    /// POIs, and the directional player arrow (`UNVERIFIED`).
+    /// Returns all currently projected Catch-A-Ride (`vss`) station POIs on this map (`UNVERIFIED`).
+    pub fn catch_a_ride_pois(&self) -> Vec<&ProjectedPoiMarker> {
+        self.projected_pois
+            .iter()
+            .filter(|poi| poi.kind == MapPoiKind::CatchARide)
+            .collect()
+    }
+
+    /// Returns all currently projected Vending / Black Market POIs on this map (`UNVERIFIED`).
+    pub fn vendor_pois(&self) -> Vec<&ProjectedPoiMarker> {
+        self.projected_pois
+            .iter()
+            .filter(|poi| poi.kind.is_vendor_marker())
+            .collect()
+    }
+
+    /// Returns all currently projected mission available / waypoint / turn-in POIs (`UNVERIFIED`).
+    pub fn mission_pois(&self) -> Vec<&ProjectedPoiMarker> {
+        self.projected_pois
+            .iter()
+            .filter(|poi| poi.kind.is_mission_marker())
+            .collect()
+    }
+
+    /// Builds deterministic Tactical Map legend summary rows across active static landmarks,
+    /// dynamic `MapTabView` landmarks, typed POIs, custom waypoint pin, and the directional
+    /// player arrow (`UNVERIFIED`).
     pub fn legend_entries(&self) -> Vec<MapLegendEntry> {
         let mut counts: BTreeMap<MapPoiKind, usize> = BTreeMap::new();
         if self.show_player_arrow {
             *counts.entry(MapPoiKind::Player).or_insert(0) += 1;
+        }
+        if self.custom_waypoint.is_some() {
+            *counts.entry(MapPoiKind::CustomWaypoint).or_insert(0) += 1;
         }
         for lm in &self.meta.landmarks {
             if let Some(kind) = MapPoiKind::from_kind_str(lm.kind.as_str()) {
@@ -1400,6 +1830,15 @@ impl Bl2MapDriver {
                 }
                 *counts.entry(kind).or_insert(0) += 1;
             }
+        }
+        for &kind in &self.last_dynamic_landmark_kinds {
+            if kind.is_mission_marker() && !self.show_mission_markers {
+                continue;
+            }
+            if kind == MapPoiKind::Player && !self.show_player_arrow {
+                continue;
+            }
+            *counts.entry(kind).or_insert(0) += 1;
         }
         for poi in &self.typed_pois {
             if poi.kind.is_mission_marker() && !self.show_mission_markers {
@@ -1424,15 +1863,18 @@ impl Bl2MapDriver {
             .collect()
     }
 
-    /// Resets per-map exploration fog, POI projections, hover/selection, and zoom/pan state cleanly
-    /// when transitioning to a new map (`UNVERIFIED`).
+    /// Resets per-map exploration fog, POI projections, custom waypoint, facing cone, hover/selection,
+    /// and zoom/pan state cleanly when transitioning to a new map (`UNVERIFIED`).
     pub fn reset_for_map_change(&mut self, new_meta: MapMovieMetadata) {
-        let next_key = new_meta.display_name.trim().to_string();
+        let next_key = normalize_zone_title(&new_meta.display_name);
         self.meta = new_meta;
         self.active_map_key = next_key.clone();
         self.fog_grid = FogOfWarGrid::new(&next_key, self.fog_grid.cell_size());
         self.typed_pois.clear();
         self.projected_pois.clear();
+        self.last_dynamic_landmark_kinds.clear();
+        self.custom_waypoint = None;
+        self.last_player_cone = None;
         self.hovered_poi_id = None;
         self.selected_poi_id = None;
         self.view_scale = MAP_MIN_SCALE;
@@ -1533,8 +1975,15 @@ impl Bl2MapDriver {
             .active_poi_tooltip_text()
             .as_deref()
             .map_or(0, fnv1a_str);
-        let marker_visibility_mask =
-            u8::from(self.show_mission_markers) | (u8::from(self.show_player_arrow) << 1);
+        let marker_visibility_mask = u8::from(self.show_mission_markers)
+            | (u8::from(self.show_player_arrow) << 1)
+            | (u8::from(self.show_facing_cone) << 2);
+        let custom_waypoint_tenths = self.custom_waypoint.as_ref().map(|wp| {
+            (
+                quantize_tenths(wp.world_position[0]),
+                quantize_tenths(wp.world_position[1]),
+            )
+        });
         let sync_key = MapSyncKey {
             player_x_tenths: quantize_tenths(map_view.player_position[0]),
             player_y_tenths: quantize_tenths(map_view.player_position[1]),
@@ -1552,6 +2001,7 @@ impl Bl2MapDriver {
             name_hash: fnv1a_str(&display_name),
             driver_view_serial: self.driver_view_serial,
             marker_visibility_mask,
+            custom_waypoint_tenths,
         };
 
         let state_changed = self.last_sync_key != Some(sync_key);
@@ -1779,9 +2229,11 @@ impl Bl2MapDriver {
 
         // Sync Title-Case header map name (`Sanctuary`, matching `tabs_live.json` & `07_real_status_map.png`).
         if !self.meta.display_name.is_empty() {
-            let title = self.meta.display_name.trim().to_string();
-            self.set_map_header_name(player, &title)?;
-            self.displayed_name = Some(title);
+            let title = normalize_zone_title(&self.meta.display_name);
+            if !title.is_empty() {
+                self.set_map_header_name(player, &title)?;
+                self.displayed_name = Some(title);
+            }
         }
         Ok(())
     }
@@ -1812,7 +2264,7 @@ impl Bl2MapDriver {
         } else {
             view.map_name.as_str()
         };
-        raw.trim().to_string()
+        normalize_zone_title(raw)
     }
 
     fn update_3d_tilt(&mut self, player: &mut RuffleMoviePlayer) -> Result<(), MovieError> {
@@ -1975,13 +2427,17 @@ impl Bl2MapDriver {
             }
         }
 
-        // Dynamic landmarks from `MapTabView` (e.g. quest objective / turn-in markers)
+        // Dynamic landmarks from `MapTabView` (e.g. quest objective / turn-in / Catch-A-Ride / vending markers)
+        self.last_dynamic_landmark_kinds.clear();
         let mut dyn_counts: BTreeMap<String, usize> = BTreeMap::new();
         for lm in &map_view.landmarks {
             let Some(frame) = landmark_frame_for_kind(&lm.kind) else {
                 continue;
             };
             let is_mission = is_mission_landmark_kind(&lm.kind);
+            if let Some(poi_kind) = MapPoiKind::from_kind_str(&lm.kind) {
+                self.last_dynamic_landmark_kinds.push(poi_kind);
+            }
             if is_mission && !self.show_mission_markers {
                 continue;
             }
@@ -2066,10 +2522,51 @@ impl Bl2MapDriver {
             seen.insert(key);
         }
 
-        // Player arrow placed last so it renders on top of map icons and rotates with Maya's yaw.
-        // If any new non-player landmark was inserted above, re-add the player arrow so it gets
-        // `getNextHighestDepth()` above the newly added clips too.
+        // User-placed Custom Waypoint pin (`[Enter] Waypoint` -> `"CustomObjective"` landmark frame).
+        if let Some(wp) = self.custom_waypoint.as_mut() {
+            let raw_mv = movie_point(
+                f64::from(wp.world_position[0]),
+                f64::from(wp.world_position[1]),
+                centre,
+            );
+            let (mv, clamped_to_bounds) = clamp_movie_point_to_bounds(raw_mv, self.map_rect);
+            let lx = map_x + mv[0] * scale_factor - offset_x;
+            let ly = map_y + mv[1] * scale_factor - offset_y;
+            wp.movie_pos = mv;
+            wp.clip_pos = [lx, ly];
+            wp.clamped_to_bounds = clamped_to_bounds;
+            inserted_non_player |= self.upsert_landmark(
+                player,
+                "custom_waypoint",
+                "landmarks",
+                lx,
+                ly,
+                0.0,
+                CUSTOM_WAYPOINT_LANDMARK_FRAME,
+            )?;
+            seen.insert("custom_waypoint".to_string());
+        }
+
+        // Player directional facing cone + arrow placed last so the yellow arrow stays on top of
+        // every landmark and the translucent facing cone (`07_real_status_map.png`).
         if self.show_player_arrow {
+            let yaw_deg = normalize_heading_deg(f64::from(map_view.compass_heading_deg));
+            let p_screen_x = map_x + player_mv[0] * scale_factor - offset_x;
+            let p_screen_y = map_y + player_mv[1] * scale_factor - offset_y;
+            if self.show_facing_cone {
+                let cone = compute_player_facing_cone(
+                    [p_screen_x, p_screen_y],
+                    yaw_deg,
+                    self.facing_cone_fov_deg,
+                    self.facing_cone_radius_px,
+                );
+                self.last_player_cone = Some(cone);
+                inserted_non_player |= self.sync_player_facing_cone(player, &cone);
+            } else {
+                self.last_player_cone = None;
+                self.clear_player_facing_cone(player);
+            }
+
             if inserted_non_player
                 && let Some(prev_player) = self.placed_landmarks.remove("player")
             {
@@ -2079,13 +2576,6 @@ impl Bl2MapDriver {
                     &[AsValue::String(prev_player)],
                 );
             }
-            let yaw_deg = if map_view.compass_heading_deg.is_finite() {
-                f64::from(map_view.compass_heading_deg)
-            } else {
-                0.0
-            };
-            let p_screen_x = map_x + player_mv[0] * scale_factor - offset_x;
-            let p_screen_y = map_y + player_mv[1] * scale_factor - offset_y;
             let _ = self.upsert_landmark(
                 player,
                 "player",
@@ -2096,6 +2586,9 @@ impl Bl2MapDriver {
                 "player",
             )?;
             seen.insert("player".to_string());
+        } else {
+            self.last_player_cone = None;
+            self.clear_player_facing_cone(player);
         }
 
         // Remove stale landmark clips no longer present.
@@ -2187,6 +2680,72 @@ impl Bl2MapDriver {
             self.placed_landmarks.insert(key.to_string(), clip_name);
             Ok(true)
         }
+    }
+
+    fn sync_player_facing_cone(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        cone: &PlayerFacingCone,
+    ) -> bool {
+        let created = if !self.cone_drawn {
+            let _ = self.invoke_raw(
+                player,
+                "map.landmarkContainer.createEmptyMovieClip",
+                &[
+                    AsValue::String(FACING_CONE_CLIP_NAME.to_string()),
+                    AsValue::Number(FACING_CONE_DEPTH),
+                ],
+            );
+            self.cone_drawn = true;
+            true
+        } else {
+            false
+        };
+        let clip = format!("map.landmarkContainer.{FACING_CONE_CLIP_NAME}");
+        let _ = self.invoke_raw(player, &format!("{clip}.clear"), &[]);
+        let _ = self.invoke_raw(
+            player,
+            &format!("{clip}.beginFill"),
+            &[
+                AsValue::Number(f64::from(FACING_CONE_FILL_HEX)),
+                AsValue::Number(FACING_CONE_FILL_ALPHA),
+            ],
+        );
+        let _ = self.invoke_raw(
+            player,
+            &format!("{clip}.moveTo"),
+            &[
+                AsValue::Number(cone.origin[0]),
+                AsValue::Number(cone.origin[1]),
+            ],
+        );
+        for pt in cone.arc_points {
+            let _ = self.invoke_raw(
+                player,
+                &format!("{clip}.lineTo"),
+                &[AsValue::Number(pt[0]), AsValue::Number(pt[1])],
+            );
+        }
+        let _ = self.invoke_raw(
+            player,
+            &format!("{clip}.lineTo"),
+            &[
+                AsValue::Number(cone.origin[0]),
+                AsValue::Number(cone.origin[1]),
+            ],
+        );
+        let _ = self.invoke_raw(player, &format!("{clip}.endFill"), &[]);
+        created
+    }
+
+    fn clear_player_facing_cone(&mut self, player: &mut RuffleMoviePlayer) {
+        if !self.cone_drawn {
+            return;
+        }
+        let clip = format!("map.landmarkContainer.{FACING_CONE_CLIP_NAME}");
+        let _ = self.invoke_raw(player, &format!("{clip}.clear"), &[]);
+        let _ = self.invoke_raw(player, &format!("{clip}.removeMovieClip"), &[]);
+        self.cone_drawn = false;
     }
 
     // -------------------------------------------------------------------------------------------- getBounds hit-testing
@@ -3022,6 +3581,183 @@ mod tests {
             driver.avm_calls_total(),
             settled_calls,
             "idle map frame must issue 0 AVM1 calls after interactive polish"
+        );
+    }
+
+    #[test]
+    fn real_game_map_parity_zone_title_facing_cone_custom_waypoint_and_legend_markers() {
+        // 1. Live Y-rotation constant and zone title normalization (`Sanctuary_P` -> `Sanctuary`).
+        assert!((DEFAULT_MAP_Y_ROTATION_DEG - 5.7485).abs() < 1e-6);
+        assert_eq!(normalize_zone_title("SynthOutpost_P"), "Synth Outpost");
+        assert_eq!(normalize_zone_title("synth_basin_p"), "Synth Basin");
+        assert_eq!(normalize_zone_title("Synth Town"), "Synth Town");
+        assert_eq!(normalize_zone_title("  "), "");
+
+        // 2. Inverse projection round-trip + NaN safety.
+        let centre = [512.0, -256.0];
+        let mv = movie_point(1024.0, 256.0, centre);
+        let back = world_point_from_movie(mv, centre);
+        assert!((back[0] - 1024.0).abs() < 1e-6);
+        assert!((back[1] - 256.0).abs() < 1e-6);
+        assert_eq!(world_point_from_movie([f64::NAN, f64::INFINITY], centre), centre);
+
+        // 3. Directional facing cone geometry (`0 deg` = north / `-Y`, `90 deg` = east / `+X`).
+        let north = compute_player_facing_cone([100.0, 50.0], 0.0, 60.0, 20.0);
+        assert!((north.center_tip[0] - 100.0).abs() < 1e-6);
+        assert!((north.center_tip[1] - 30.0).abs() < 1e-6);
+        assert!(north.left_tip[0] < 100.0 && north.right_tip[0] > 100.0);
+
+        let east = compute_player_facing_cone([100.0, 50.0], 90.0, 60.0, 20.0);
+        assert!((east.center_tip[0] - 120.0).abs() < 1e-6);
+        assert!((east.center_tip[1] - 50.0).abs() < 1e-6);
+
+        let bad_cone = compute_player_facing_cone([f64::NAN, f64::INFINITY], f64::NAN, f64::NAN, f64::NAN);
+        assert_eq!(bad_cone.origin, [0.0, 0.0]);
+        assert_eq!(bad_cone.heading_deg, 0.0);
+        assert_eq!(bad_cone.fov_deg, DEFAULT_FACING_CONE_FOV_DEG);
+        assert_eq!(bad_cone.radius_px, DEFAULT_FACING_CONE_RADIUS_PX);
+
+        // 4. Expanded BL2 `StatusMenuMap` landmark frame mapping (Fast Travel / Vending /
+        //    Catch-A-Ride / Bounty Board / New-U / Mission diamonds / Custom Waypoint).
+        assert_eq!(landmark_frame_for_kind("fasttravel"), Some("rstation"));
+        assert_eq!(landmark_frame_for_kind("vss"), Some("vss"));
+        assert_eq!(landmark_frame_for_kind("catch_a_ride"), Some("vss"));
+        assert_eq!(landmark_frame_for_kind("shop"), Some("shop"));
+        assert_eq!(landmark_frame_for_kind("medvendor"), Some("health"));
+        assert_eq!(landmark_frame_for_kind("bounty_board"), Some("bb"));
+        assert_eq!(landmark_frame_for_kind("new_u"), Some("newu"));
+        assert_eq!(landmark_frame_for_kind("eligible"), Some("missionNew"));
+        assert_eq!(landmark_frame_for_kind("objective"), Some("objective"));
+        assert_eq!(landmark_frame_for_kind("turnin"), Some("missionComplete"));
+        assert_eq!(
+            landmark_frame_for_kind("custom_waypoint"),
+            Some(CUSTOM_WAYPOINT_LANDMARK_FRAME)
+        );
+        assert_eq!(MapPoiKind::CatchARide.landmark_frame(), "vss");
+        assert_eq!(MapPoiKind::CustomWaypoint.landmark_frame(), "CustomObjective");
+        assert_eq!(MapPoiKind::MissionAvailable.landmark_frame(), "missionNew");
+
+        // 5. Full synthetic driver integration: normalized zone title, facing cone, Catch-A-Ride /
+        //    Fast Travel / Vending / Mission diamond legend + markers, custom waypoint toggle,
+        //    and 0-AVM-churn idle cache.
+        let swf = build_synthetic_map_status_menu_swf();
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new("UI_StatusMenu/MapParity.swf", swf))
+            .expect("load synthetic map SWF");
+
+        let meta = MapMovieMetadata {
+            display_name: "SynthOutpost_P".to_string(),
+            movie_url: "/ package/UI_TacticalMap_Synth/Outpost_P".to_string(),
+            centre: [0.0, 0.0],
+            fog_blobs: Vec::new(),
+            landmarks: vec![
+                MapLandmark {
+                    kind: MapLandmarkKind::Shop,
+                    location: [128.0, 128.0, 0.0],
+                    definition: "Synth.Vendor".to_string(),
+                    source: "Outpost_P:Shop0".to_string(),
+                },
+                MapLandmark {
+                    kind: MapLandmarkKind::FastTravel,
+                    location: [256.0, 0.0, 0.0],
+                    definition: "Synth.FastTravel".to_string(),
+                    source: "Outpost_P:FT0".to_string(),
+                },
+            ],
+        };
+        let mut driver = Bl2MapDriver::from_metadata(handle, meta);
+        driver.set_map_rect(Some(ClipBounds {
+            x_min: -80.0,
+            y_min: -80.0,
+            x_max: 80.0,
+            y_max: 80.0,
+        }));
+        driver.set_typed_pois(vec![
+            MapPoiMarker::new("car_0", MapPoiKind::CatchARide, "Vehicle Station", [384.0, 128.0, 0.0]),
+            MapPoiMarker::new("new_0", MapPoiKind::MissionAvailable, "New Contract", [128.0, -256.0, 0.0]),
+            MapPoiMarker::new("obj_0", MapPoiKind::MissionWaypoint, "Beacon Target", [-256.0, 256.0, 0.0]),
+            MapPoiMarker::new("med_0", MapPoiKind::MedVendor, "Med Station", [0.0, 384.0, 0.0]),
+        ]);
+
+        let mut tabs = StatusMenuTabState::default();
+        tabs.set_active_tab(StatusMenuTab::Map);
+        tabs.set_map_live_pose("SynthOutpost_P".to_string(), [0.0, 0.0, 0.0], 90.0);
+
+        for _ in 0..8 {
+            if driver.tick(&mut player, &tabs, 1.0 / 30.0).unwrap() {
+                break;
+            }
+        }
+        assert!(driver.is_booted());
+        assert_eq!(
+            player.get_variable(handle, "map.header.mapName.text").unwrap(),
+            AsValue::String("Synth Outpost".to_string()),
+            "header title must normalize trailing _P and CamelCase"
+        );
+        assert_eq!(driver.catch_a_ride_pois().len(), 1);
+        assert_eq!(driver.vendor_pois().len(), 1);
+        assert_eq!(driver.mission_pois().len(), 2);
+
+        // Facing cone synced behind player arrow pointing east (`90 deg`).
+        let cone = driver.player_facing_cone().expect("facing cone should be computed");
+        assert!((cone.heading_deg - 90.0).abs() < 1e-6);
+        assert!(cone.center_tip[0] > cone.origin[0]);
+
+        // Place a custom waypoint via `[Enter] Waypoint` crosshairs toggle after panning off player.
+        assert!(driver.pan_by(-27.0, 13.5));
+        let placed = driver
+            .toggle_custom_waypoint_at_crosshairs()
+            .expect("first toggle must place custom waypoint");
+        assert!(placed[0].abs() > 1.0 || placed[1].abs() > 1.0);
+        assert!(driver.tick(&mut player, &tabs, 1.0 / 30.0).unwrap());
+        let wp = driver.custom_waypoint().expect("custom waypoint must be active");
+        assert_eq!(wp.label, "Custom Waypoint");
+        assert_eq!(
+            driver.placed_landmark_count(),
+            8,
+            "2 static + 4 typed + 1 custom waypoint + 1 player arrow"
+        );
+
+        // Legend reflects Fast Travel, Vending, Catch-A-Ride, Mission diamonds, Custom Waypoint, and Player.
+        let legend = driver.legend_entries();
+        assert!(legend.iter().any(|e| e.kind == MapPoiKind::FastTravel && e.frame == "rstation" && e.count == 1));
+        assert!(legend.iter().any(|e| e.kind == MapPoiKind::GunVendor && e.frame == "shop" && e.count == 1));
+        assert!(legend.iter().any(|e| e.kind == MapPoiKind::MedVendor && e.frame == "health" && e.count == 1));
+        assert!(legend.iter().any(|e| e.kind == MapPoiKind::CatchARide && e.frame == "vss" && e.count == 1));
+        assert!(legend.iter().any(|e| e.kind == MapPoiKind::MissionAvailable && e.frame == "missionNew" && e.count == 1));
+        assert!(legend.iter().any(|e| e.kind == MapPoiKind::MissionWaypoint && e.frame == "objective" && e.count == 1));
+        assert!(legend.iter().any(|e| e.kind == MapPoiKind::CustomWaypoint && e.frame == "CustomObjective" && e.count == 1));
+        assert!(legend.iter().any(|e| e.kind == MapPoiKind::Player && e.frame == "player" && e.count == 1));
+
+        // Toggling again at the same crosshairs position clears the custom waypoint pin cleanly.
+        assert!(driver.toggle_custom_waypoint_at_crosshairs().is_none());
+        assert!(driver.tick(&mut player, &tabs, 1.0 / 30.0).unwrap());
+        assert!(driver.custom_waypoint().is_none());
+        assert_eq!(driver.placed_landmark_count(), 7);
+
+        // Toggle facing cone visibility cleanly off and back on.
+        assert!(driver.set_facing_cone_visible(false));
+        assert!(!driver.set_facing_cone_visible(false));
+        assert!(driver.tick(&mut player, &tabs, 1.0 / 30.0).unwrap());
+        assert!(driver.player_facing_cone().is_none());
+        assert!(driver.set_facing_cone_visible(true));
+        assert!(driver.tick(&mut player, &tabs, 1.0 / 30.0).unwrap());
+        assert!(driver.player_facing_cone().is_some());
+
+        // Settle and verify 0 AVM1 calls on idle ticks!
+        for _ in 0..usize::from(MAP_SETTLE_FRAMES) + 3 {
+            let _ = driver.tick(&mut player, &tabs, 1.0 / 30.0).unwrap();
+        }
+        assert!(!driver.needs_settle_frames());
+        let settled_calls = driver.avm_calls_total();
+        for _ in 0..5 {
+            assert!(driver.sync_after_advance(&mut player, &tabs).unwrap());
+        }
+        assert_eq!(
+            driver.avm_calls_total(),
+            settled_calls,
+            "idle settled map frame must issue 0 AVM1 calls"
         );
     }
 
