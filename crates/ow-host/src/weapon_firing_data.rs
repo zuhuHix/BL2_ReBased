@@ -32,13 +32,22 @@
 //!     `WEAPON_PROJECTILES.md:78`), ricochet/bounce budgets, split-projectile primitives, and manufacturer fallback
 //!     quirks (Dahl ADS burst, Hyperion reverse recoil, Jakobs semi-auto, Tediore fallback defaults).
 
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
+use std::sync::{Arc, OnceLock, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use ow_combat::firing::{Falloff, Pattern, PatternLine, explosion_radius};
 use ow_core::ObjectPath;
 use ow_defs::DefStore;
 use ow_object::heap::ObjectSpace;
 use ow_object::ids::{ObjRef, PropAddr};
 use ow_object::value::Value;
-use ow_package::package::Package;
+use ow_package::package::{MAX_OUTER_DEPTH, Package, PackageError};
 use ow_package::props::{self, PropEntry, PropValue};
 use ow_package::schema::SchemaTyper;
 
@@ -70,6 +79,28 @@ pub const DEFAULT_TEDIORE_SPLASH_RADIUS_UU: f64 = 120.0;
 
 /// Default Dahl ADS burst round count when a Dahl weapon omits `AutomaticBurstCount` (host fallback, UNVERIFIED).
 pub const DEFAULT_DAHL_ADS_BURST_COUNT: i32 = 3;
+
+/// Small files at or below 256 KiB include a full FNV-1a content fingerprint in cache keys so rapid in-place
+/// same-size synthetic rewrites within one filesystem `mtime` clock tick never collide (host cache tuning
+/// constant, UNVERIFIED).
+const SMALL_FILE_FINGERPRINT_LIMIT: u64 = 256 * 1024;
+
+/// Maximum number of per-package export/property indices retained in the process-wide bounded cache
+/// (host cache tuning constant, UNVERIFIED).
+const MAX_CACHED_PACKAGE_INDICES: usize = 8;
+
+/// Maximum number of extracted [`WeaponFiringCatalog`] entries retained in the process-wide bounded cache
+/// (host cache tuning constant, UNVERIFIED).
+const MAX_CACHED_FIRING_CATALOGS: usize = 8;
+
+/// Minimum `WeaponTypeDefinition` count before catalog extraction fans out across worker threads via
+/// `std::thread::scope` (below this threshold sequential decoding avoids thread-spawn overhead; host tuning
+/// constant, UNVERIFIED).
+const PARALLEL_CATALOG_MIN_DEFINITIONS: usize = 8;
+
+/// Maximum worker threads spawned during parallel catalog extraction (clamped to `available_parallelism`;
+/// host tuning constant, UNVERIFIED).
+const MAX_CATALOG_DECODE_WORKERS: usize = 8;
 
 /// Array schema lines matching `tools/weapon_firing.py::SCHEMA_LINES` and `tools/weapon_stats.py::SCHEMA_LINES`
 /// for firing-mode, pattern, explosion, attribute-effect, and attribute-slot decoding.
@@ -461,85 +492,1072 @@ impl<'a> WeaponPackageQuery<'a> {
 // Package-level extraction (`ow_package::props`)
 // ---------------------------------------------------------------------------------------------------------------
 
-fn firing_typer() -> SchemaTyper {
-    let mut typer = SchemaTyper::new_empty();
-    let _ = typer.add_text(FIRING_ARRAY_SCHEMA);
-    typer
+fn firing_typer() -> &'static SchemaTyper {
+    static TYPER: OnceLock<SchemaTyper> = OnceLock::new();
+    TYPER.get_or_init(|| {
+        let mut typer = SchemaTyper::new_empty();
+        let _ = typer.add_text(FIRING_ARRAY_SCHEMA);
+        typer
+    })
 }
 
-fn find_export_in_package(pkg: &Package, object_path: &str) -> Option<i32> {
-    if object_path.is_empty() {
-        return None;
+fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3_u64);
     }
-    for idx in 1..=pkg.exports.len() {
-        let Ok(export_i32) = i32::try_from(idx) else {
-            break;
-        };
-        if let Ok(p) = pkg.path_of(export_i32)
-            && p.eq_ignore_ascii_case(object_path)
-        {
-            return Some(export_i32);
+    hash
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    fnv1a_update(0xcbf2_9ce4_8422_2325_u64, bytes)
+}
+
+fn system_time_to_nanos(time: SystemTime) -> i128 {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(dur) => i128::try_from(dur.as_nanos()).unwrap_or(i128::MAX),
+        Err(err) => {
+            let neg = i128::try_from(err.duration().as_nanos()).unwrap_or(i128::MAX);
+            -neg
         }
     }
-    pkg.find_export(object_path).ok().flatten()
+}
+
+fn normalize_package_path(path: &Path) -> PathBuf {
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut parts: Vec<Component<'_>> = Vec::new();
+    let mut has_root = false;
+    for comp in abs.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir => {
+                if matches!(comp, Component::RootDir) {
+                    has_root = true;
+                }
+                parts.push(comp);
+            }
+            Component::CurDir => {}
+            Component::ParentDir => match parts.last() {
+                Some(Component::Normal(_)) => {
+                    parts.pop();
+                }
+                _ if has_root => {}
+                _ => parts.push(Component::ParentDir),
+            },
+            Component::Normal(_) => parts.push(comp),
+        }
+    }
+    let mut out = PathBuf::new();
+    for part in parts {
+        out.push(part.as_os_str());
+    }
+    if out.as_os_str().is_empty() {
+        abs
+    } else {
+        out
+    }
+}
+
+fn cache_path_key(path: &Path) -> String {
+    let norm = normalize_package_path(path);
+    let text = norm.to_string_lossy();
+    if cfg!(windows) {
+        text.to_ascii_lowercase()
+    } else {
+        text.into_owned()
+    }
+}
+
+fn cmp_ascii_case_insensitive(a: &str, b: &str) -> std::cmp::Ordering {
+    a.bytes()
+        .map(|c| c.to_ascii_lowercase())
+        .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
+}
+
+fn starts_with_ascii_case_insensitive(text: &str, prefix: &str) -> bool {
+    text.len() >= prefix.len()
+        && text.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+}
+
+fn is_default_archetype_path(path: &str) -> bool {
+    let short = path.rsplit('.').next().unwrap_or(path);
+    starts_with_ascii_case_insensitive(short, "Default__")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct FileCacheKey {
+    normalized_path: String,
+    file_len: u64,
+    modified_nanos: i128,
+    small_file_hash: u64,
+}
+
+impl FileCacheKey {
+    fn for_path(path: &Path) -> Option<Self> {
+        let meta = std::fs::metadata(path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        let file_len = meta.len();
+        let modified_nanos = system_time_to_nanos(meta.modified().ok()?);
+        let small_file_hash = if file_len <= SMALL_FILE_FINGERPRINT_LIMIT {
+            let raw = std::fs::read(path).ok()?;
+            if raw.len() as u64 != file_len {
+                return None;
+            }
+            fnv1a_64(&raw)
+        } else {
+            0
+        };
+        Some(Self {
+            normalized_path: cache_path_key(path),
+            file_len,
+            modified_nanos,
+            small_file_hash,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct CatalogFileKey {
+    primary: FileCacheKey,
+    defaults: Option<FileCacheKey>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct PackageIndexKey {
+    source_key: String,
+    pkg_name: String,
+    decoded_len: u64,
+    export_count: u64,
+    import_count: u64,
+    name_count: u64,
+    content_hash: u64,
+    disk_len: u64,
+    disk_mtime_nanos: i128,
+}
+
+impl PackageIndexKey {
+    fn for_package(pkg: &Package) -> Self {
+        let decoded_len = pkg.data.len() as u64;
+        let source_key = if pkg.source.as_os_str().is_empty() {
+            String::new()
+        } else {
+            cache_path_key(&pkg.source)
+        };
+        if decoded_len <= SMALL_FILE_FINGERPRINT_LIMIT {
+            // Small / synthetic packages are already resident in memory: hash the full decoded byte buffer
+            // directly so rapid same-size rewrites or distinct in-memory fixtures never collide.
+            let mut hash = fnv1a_64(&pkg.data);
+            hash = fnv1a_update(hash, &pkg.version.to_le_bytes());
+            hash = fnv1a_update(hash, &pkg.licensee.to_le_bytes());
+            Self {
+                source_key,
+                pkg_name: pkg.name.clone(),
+                decoded_len,
+                export_count: pkg.exports.len() as u64,
+                import_count: pkg.imports.len() as u64,
+                name_count: pkg.names.len() as u64,
+                content_hash: hash,
+                disk_len: 0,
+                disk_mtime_nanos: 0,
+            }
+        } else {
+            // Large cooked packages (e.g. Startup.upk): combine metadata with a bounded sampled fingerprint
+            // (head, middle, tail + boundary export descriptors) so key lookup stays O(1).
+            const SAMPLE_BYTES: usize = 4096;
+            let len = pkg.data.len();
+            let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+            hash = fnv1a_update(hash, &pkg.version.to_le_bytes());
+            hash = fnv1a_update(hash, &pkg.licensee.to_le_bytes());
+            hash = fnv1a_update(hash, &pkg.data[..len.min(SAMPLE_BYTES)]);
+            if len > SAMPLE_BYTES {
+                let mid = (len / 2).saturating_sub(SAMPLE_BYTES / 2);
+                let mid_end = (mid + SAMPLE_BYTES).min(len);
+                hash = fnv1a_update(hash, &pkg.data[mid..mid_end]);
+                let tail_start = len.saturating_sub(SAMPLE_BYTES);
+                hash = fnv1a_update(hash, &pkg.data[tail_start..]);
+            }
+            for ex in pkg.exports.iter().take(8).chain(pkg.exports.iter().rev().take(8)) {
+                hash = fnv1a_update(hash, &ex.class.to_le_bytes());
+                hash = fnv1a_update(hash, &ex.outer.to_le_bytes());
+                hash = fnv1a_update(hash, &ex.offset.to_le_bytes());
+                hash = fnv1a_update(hash, &ex.size.to_le_bytes());
+                hash = fnv1a_update(hash, ex.name.as_bytes());
+            }
+            let (disk_len, disk_mtime_nanos) = if !pkg.source.as_os_str().is_empty()
+                && let Ok(meta) = std::fs::metadata(&pkg.source)
+                && meta.is_file()
+                && let Ok(mtime) = meta.modified()
+            {
+                (meta.len(), system_time_to_nanos(mtime))
+            } else {
+                (0, 0)
+            };
+            Self {
+                source_key,
+                pkg_name: pkg.name.clone(),
+                decoded_len,
+                export_count: pkg.exports.len() as u64,
+                import_count: pkg.imports.len() as u64,
+                name_count: pkg.names.len() as u64,
+                content_hash: hash,
+                disk_len,
+                disk_mtime_nanos,
+            }
+        }
+    }
+}
+
+struct CachedEntry<T> {
+    value: Arc<T>,
+    last_used: AtomicU64,
+}
+
+static CACHE_STAMP: AtomicU64 = AtomicU64::new(1);
+
+fn next_cache_stamp() -> u64 {
+    CACHE_STAMP.fetch_add(1, Ordering::Relaxed)
+}
+
+static PACKAGE_INDEX_CACHE: OnceLock<RwLock<BTreeMap<PackageIndexKey, CachedEntry<WeaponPackageIndex>>>> =
+    OnceLock::new();
+static FIRING_CATALOG_CACHE: OnceLock<RwLock<BTreeMap<CatalogFileKey, CachedEntry<WeaponFiringCatalog>>>> =
+    OnceLock::new();
+
+#[cfg(test)]
+static TEST_INDEX_BUILD_COUNT: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+static TEST_CATALOG_PARSE_COUNT: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+static TEST_PROP_DECODE_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+fn package_index_cache() -> &'static RwLock<BTreeMap<PackageIndexKey, CachedEntry<WeaponPackageIndex>>> {
+    PACKAGE_INDEX_CACHE.get_or_init(|| RwLock::new(BTreeMap::new()))
+}
+
+fn firing_catalog_cache() -> &'static RwLock<BTreeMap<CatalogFileKey, CachedEntry<WeaponFiringCatalog>>> {
+    FIRING_CATALOG_CACHE.get_or_init(|| RwLock::new(BTreeMap::new()))
+}
+
+fn evict_lru_if_full<K: Ord + Clone, V>(map: &mut BTreeMap<K, CachedEntry<V>>, max_entries: usize) {
+    while map.len() >= max_entries && !map.is_empty() {
+        let oldest_key = map
+            .iter()
+            .min_by_key(|(_, entry)| entry.last_used.load(Ordering::Relaxed))
+            .map(|(k, _)| k.clone());
+        match oldest_key {
+            Some(k) => {
+                map.remove(&k);
+            }
+            None => break,
+        }
+    }
+}
+
+/// Clears all process-wide weapon firing extraction caches (both the per-package export/property index
+/// cache and the extracted [`WeaponFiringCatalog`] cache).
+///
+/// Existing `Arc<WeaponPackageIndex>` and `Arc<WeaponFiringCatalog>` handles already handed to callers remain
+/// valid.
+pub fn clear_weapon_firing_cache() {
+    if let Some(cache) = PACKAGE_INDEX_CACHE.get() {
+        cache.write().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+    if let Some(cache) = FIRING_CATALOG_CACHE.get() {
+        cache.write().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
+
+struct IndexedExport {
+    path: String,
+    path_ok: bool,
+    outer: i32,
+    class_idx: i32,
+}
+
+/// Single-pass per-package export lookup index replacing repeated O(N) export scans with O(log N) `BTreeMap`
+/// path, class, and outer lookups plus a thread-safe per-export decoded property cache.
+pub struct WeaponPackageIndex {
+    pkg_prefix_lower: String,
+    first_path_err_idx: Option<i32>,
+    exports: Vec<IndexedExport>,
+    by_path_lower: BTreeMap<String, i32>,
+    by_class_lower: BTreeMap<String, Vec<i32>>,
+    by_class_by_path: BTreeMap<String, Vec<i32>>,
+    by_outer: BTreeMap<i32, Vec<i32>>,
+    decoded_props: RwLock<BTreeMap<i32, Option<Arc<Vec<PropEntry>>>>>,
+}
+
+impl std::fmt::Debug for WeaponPackageIndex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let decoded_count = self
+            .decoded_props
+            .read()
+            .map(|g| g.len())
+            .unwrap_or(0);
+        f.debug_struct("WeaponPackageIndex")
+            .field("exports", &self.exports.len())
+            .field("unique_paths", &self.by_path_lower.len())
+            .field("classes", &self.by_class_lower.len())
+            .field("decoded_props", &decoded_count)
+            .finish()
+    }
+}
+
+impl WeaponPackageIndex {
+    /// Builds a single-pass export index over all exports in `pkg`.
+    pub fn build(pkg: &Package) -> Self {
+        #[cfg(test)]
+        TEST_INDEX_BUILD_COUNT.fetch_add(1, Ordering::Relaxed);
+
+        let n = pkg.exports.len();
+        let mut exports: Vec<IndexedExport> = Vec::with_capacity(n);
+        // Tracks per-export whether its path was composed strictly from ancestors < idx (guaranteeing
+        // acyclicity without allocating `seen`/`parts` Vecs) together with its outer-chain depth.
+        let mut strict_depth: Vec<u16> = Vec::with_capacity(n);
+        let mut by_path_lower: BTreeMap<String, i32> = BTreeMap::new();
+        let mut by_outer: BTreeMap<i32, Vec<i32>> = BTreeMap::new();
+        let mut class_idx_to_bucket: BTreeMap<i32, usize> = BTreeMap::new();
+        let mut class_buckets: Vec<(String, Vec<i32>)> = Vec::new();
+        let mut first_path_err_idx: Option<i32> = None;
+
+        for idx in 1..=n {
+            let Ok(export_i32) = i32::try_from(idx) else {
+                break;
+            };
+            let entry = &pkg.exports[idx - 1];
+            let outer = entry.outer;
+            let class_idx = entry.class;
+
+            let (path, path_ok, depth_tag): (String, bool, u16) = if outer == 0 {
+                (entry.name.clone(), true, 1)
+            } else if outer > 0 && outer < export_i32 {
+                let parent_pos = (outer - 1) as usize;
+                let parent_depth = strict_depth[parent_pos];
+                if parent_depth > 0 && usize::from(parent_depth) < MAX_OUTER_DEPTH {
+                    let parent_path = &exports[parent_pos].path;
+                    let mut p = String::with_capacity(
+                        parent_path.len() + usize::from(!parent_path.is_empty()) + entry.name.len(),
+                    );
+                    p.push_str(parent_path);
+                    if !p.is_empty() {
+                        p.push('.');
+                    }
+                    p.push_str(&entry.name);
+                    (p, true, parent_depth + 1)
+                } else {
+                    match pkg.path_of(export_i32) {
+                        Ok(p) => (p, true, 0),
+                        Err(_) => (String::new(), false, 0),
+                    }
+                }
+            } else {
+                match pkg.path_of(export_i32) {
+                    Ok(p) => (p, true, 0),
+                    Err(_) => (String::new(), false, 0),
+                }
+            };
+
+            if !path_ok && first_path_err_idx.is_none() {
+                first_path_err_idx = Some(export_i32);
+            }
+            if path_ok {
+                by_path_lower.entry(path.to_ascii_lowercase()).or_insert(export_i32);
+            }
+
+            let bucket_idx = match class_idx_to_bucket.get(&class_idx) {
+                Some(&bi) => bi,
+                None => {
+                    let cls_lower = if class_idx == 0 {
+                        String::new()
+                    } else {
+                        pkg.object(class_idx)
+                            .map(|c| c.name.to_ascii_lowercase())
+                            .unwrap_or_default()
+                    };
+                    let bi = class_buckets.len();
+                    class_buckets.push((cls_lower, Vec::new()));
+                    class_idx_to_bucket.insert(class_idx, bi);
+                    bi
+                }
+            };
+            class_buckets[bucket_idx].1.push(export_i32);
+
+            by_outer.entry(outer).or_default().push(export_i32);
+            exports.push(IndexedExport {
+                path,
+                path_ok,
+                outer,
+                class_idx,
+            });
+            strict_depth.push(depth_tag);
+        }
+
+        let mut by_class_lower: BTreeMap<String, Vec<i32>> = BTreeMap::new();
+        for (cls_lower, indices) in class_buckets {
+            match by_class_lower.get_mut(&cls_lower) {
+                Some(existing) => {
+                    existing.extend(indices);
+                    existing.sort_unstable();
+                }
+                None => {
+                    by_class_lower.insert(cls_lower, indices);
+                }
+            }
+        }
+
+        let mut by_class_by_path: BTreeMap<String, Vec<i32>> = BTreeMap::new();
+        for (cls_lower, indices) in &by_class_lower {
+            let mut sorted: Vec<i32> = indices
+                .iter()
+                .copied()
+                .filter(|&export_idx| exports[(export_idx - 1) as usize].path_ok)
+                .collect();
+            sorted.sort_unstable_by(|&a, &b| {
+                let pa = exports[(a - 1) as usize].path.as_str();
+                let pb = exports[(b - 1) as usize].path.as_str();
+                cmp_ascii_case_insensitive(pa, pb)
+                    .then_with(|| pa.cmp(pb))
+                    .then_with(|| a.cmp(&b))
+            });
+            by_class_by_path.insert(cls_lower.clone(), sorted);
+        }
+
+        Self {
+            pkg_prefix_lower: format!("{}.", pkg.name.to_ascii_lowercase()),
+            first_path_err_idx,
+            exports,
+            by_path_lower,
+            by_class_lower,
+            by_class_by_path,
+            by_outer,
+            decoded_props: RwLock::new(BTreeMap::new()),
+        }
+    }
+
+    /// Returns a process-wide cached [`WeaponPackageIndex`] for `pkg`, building it once on cache miss.
+    pub fn cached_for_package(pkg: &Package) -> Arc<Self> {
+        let key = PackageIndexKey::for_package(pkg);
+        let cache = package_index_cache();
+        {
+            let guard = cache.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.get(&key) {
+                entry.last_used.store(next_cache_stamp(), Ordering::Relaxed);
+                return Arc::clone(&entry.value);
+            }
+        }
+
+        let built = Arc::new(Self::build(pkg));
+        let mut guard = cache.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.get(&key) {
+            existing.last_used.store(next_cache_stamp(), Ordering::Relaxed);
+            return Arc::clone(&existing.value);
+        }
+        evict_lru_if_full(&mut guard, MAX_CACHED_PACKAGE_INDICES);
+        guard.insert(
+            key,
+            CachedEntry {
+                value: Arc::clone(&built),
+                last_used: AtomicU64::new(next_cache_stamp()),
+            },
+        );
+        built
+    }
+
+    /// Total number of indexed exports.
+    pub fn export_count(&self) -> usize {
+        self.exports.len()
+    }
+
+    /// O(log N) ASCII-case-insensitive export lookup matching `Package::find_export` (checking exact full path
+    /// first, then falling back to stripping a leading `<pkg.name>.` prefix).
+    pub fn find_export(&self, object_path: &str) -> Option<i32> {
+        if object_path.is_empty() {
+            return None;
+        }
+        let lower = object_path.to_ascii_lowercase();
+        if let Some(&idx) = self.by_path_lower.get(&lower) {
+            return Some(idx);
+        }
+        if let Some(stripped) = lower.strip_prefix(&self.pkg_prefix_lower)
+            && let Some(&idx) = self.by_path_lower.get(stripped)
+            && self.first_path_err_idx.is_none_or(|err_idx| idx < err_idx)
+        {
+            return Some(idx);
+        }
+        None
+    }
+
+    /// Returns the precomputed full object path for 1-based `export_idx`, or `None` if out of range or invalid.
+    pub fn export_path(&self, export_idx: i32) -> Option<&str> {
+        let pos = usize::try_from(export_idx.checked_sub(1)?).ok()?;
+        let rec = self.exports.get(pos)?;
+        rec.path_ok.then_some(rec.path.as_str())
+    }
+
+    /// Returns the `outer` reference for 1-based `export_idx`, or `None` if out of range.
+    pub fn export_outer(&self, export_idx: i32) -> Option<i32> {
+        let pos = usize::try_from(export_idx.checked_sub(1)?).ok()?;
+        self.exports.get(pos).map(|rec| rec.outer)
+    }
+
+    /// Returns all 1-based export indices whose short class name matches `class_name` (ASCII case-insensitive),
+    /// in deterministic ascending export order.
+    pub fn exports_of_class(&self, class_name: &str) -> &[i32] {
+        let key = class_name.to_ascii_lowercase();
+        self.by_class_lower.get(&key).map_or(&[], Vec::as_slice)
+    }
+
+    /// Returns all direct child 1-based export indices whose `outer == outer_ref`, in ascending export order.
+    pub fn child_exports_of_outer(&self, outer_ref: i32) -> &[i32] {
+        self.by_outer.get(&outer_ref).map_or(&[], Vec::as_slice)
+    }
+
+    /// O(log N + M) lookup of all nested exports whose full path starts with `<owner_path>.` (ASCII
+    /// case-insensitive) and whose short class name matches `class_name`, sorted lexicographically.
+    pub fn find_child_exports_by_class(&self, owner_path: &str, class_name: &str) -> Vec<String> {
+        if owner_path.is_empty() {
+            return Vec::new();
+        }
+        let class_lower = class_name.to_ascii_lowercase();
+        let Some(sorted) = self.by_class_by_path.get(&class_lower) else {
+            return Vec::new();
+        };
+        let prefix = format!("{}.", owner_path.to_ascii_lowercase());
+        let start = sorted.partition_point(|&idx| {
+            let p = self.exports[(idx - 1) as usize].path.as_str();
+            cmp_ascii_case_insensitive(p, &prefix).is_lt()
+        });
+        let mut found = Vec::new();
+        for &idx in &sorted[start..] {
+            let p = self.exports[(idx - 1) as usize].path.as_str();
+            if starts_with_ascii_case_insensitive(p, &prefix) {
+                found.push(p.to_string());
+            } else {
+                break;
+            }
+        }
+        found.sort();
+        found
+    }
+
+    /// Counts nested exports under `<owner_path>.` matching `class_name` without allocating path `String`s.
+    fn count_child_exports_by_class(&self, owner_path: &str, class_name: &str) -> usize {
+        if owner_path.is_empty() {
+            return 0;
+        }
+        let class_lower = class_name.to_ascii_lowercase();
+        let Some(sorted) = self.by_class_by_path.get(&class_lower) else {
+            return 0;
+        };
+        let prefix = format!("{}.", owner_path.to_ascii_lowercase());
+        let start = sorted.partition_point(|&idx| {
+            let p = self.exports[(idx - 1) as usize].path.as_str();
+            cmp_ascii_case_insensitive(p, &prefix).is_lt()
+        });
+        let mut count = 0usize;
+        for &idx in &sorted[start..] {
+            let p = self.exports[(idx - 1) as usize].path.as_str();
+            if starts_with_ascii_case_insensitive(p, &prefix) {
+                count += 1;
+            } else {
+                break;
+            }
+        }
+        count
+    }
+
+    fn class_short_name<'a>(&self, pkg: &'a Package, export_idx: i32) -> &'a str {
+        let Some(pos) = export_idx.checked_sub(1).and_then(|v| usize::try_from(v).ok()) else {
+            return "";
+        };
+        let Some(rec) = self.exports.get(pos) else {
+            return "";
+        };
+        if rec.class_idx == 0 {
+            return "";
+        }
+        pkg.object(rec.class_idx).map(|c| c.name.as_str()).unwrap_or("")
+    }
+
+    fn object_path_cow<'a>(&'a self, pkg: &Package, reference: i32) -> Option<Cow<'a, str>> {
+        if reference == 0 {
+            return None;
+        }
+        if reference > 0 {
+            let p = self.export_path(reference)?;
+            return (!p.is_empty()).then_some(Cow::Borrowed(p));
+        }
+        pkg.path_of(reference)
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(Cow::Owned)
+    }
+
+    fn read_export_entries_cached(
+        &self,
+        pkg: &Package,
+        export_idx: i32,
+        typer: &SchemaTyper,
+    ) -> Option<Arc<Vec<PropEntry>>> {
+        {
+            let guard = self.decoded_props.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = guard.get(&export_idx) {
+                return cached.clone();
+            }
+        }
+        let decoded = read_export_entries(pkg, export_idx, typer).map(Arc::new);
+        let mut guard = self.decoded_props.write().unwrap_or_else(|e| e.into_inner());
+        guard
+            .entry(export_idx)
+            .or_insert_with(|| decoded.clone())
+            .clone()
+    }
+
+    /// Extracts a [`WeaponFiringProfile`] using this prebuilt index and its cached decoded property tables.
+    pub fn extract_firing_profile(
+        &self,
+        pkg: &Package,
+        defaults_pkg: Option<&Package>,
+        defaults_index: Option<&WeaponPackageIndex>,
+        query: &WeaponPackageQuery<'_>,
+    ) -> WeaponFiringProfile {
+        let owned_defaults_index: Option<Arc<WeaponPackageIndex>> = match (defaults_pkg, defaults_index) {
+            (Some(dp), None) if !std::ptr::eq(pkg, dp) => Some(WeaponPackageIndex::cached_for_package(dp)),
+            _ => None,
+        };
+        let resolved_defaults_index = match (defaults_pkg, defaults_index) {
+            (Some(_), Some(di)) => Some(di),
+            (Some(dp), None) if std::ptr::eq(pkg, dp) => Some(self),
+            (Some(_), None) => owned_defaults_index.as_deref(),
+            (None, _) => None,
+        };
+        extract_firing_profile_indexed(
+            pkg,
+            self,
+            defaults_pkg,
+            resolved_defaults_index,
+            query,
+            firing_typer(),
+        )
+    }
+}
+
+/// One `WeaponTypeDefinition` entry in a [`WeaponFiringCatalog`], ordered by ascending 1-based export index.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WeaponTypeCatalogEntry {
+    /// 1-based export index of the `WeaponTypeDefinition` inside the source package.
+    pub export_idx: i32,
+    /// Canonical UE3 object path of the `WeaponTypeDefinition`.
+    pub weapon_type_path: String,
+    /// Extracted base [`WeaponFiringProfile`] for this weapon type (no part overrides).
+    pub profile: WeaponFiringProfile,
+}
+
+/// Extracted, deterministic catalog of all `WeaponTypeDefinition` base firing profiles in a cooked package,
+/// folded in ascending export order (`export_idx`) with O(log N) lookup by case-folded object path.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WeaponFiringCatalog {
+    /// Source package path (normalized when loaded from disk, or `pkg.source` when built from a `&Package`).
+    pub source_path: PathBuf,
+    /// Package stem name.
+    pub package_name: String,
+    /// All extracted `WeaponTypeDefinition` profiles in deterministic ascending `export_idx` order.
+    pub entries: Vec<WeaponTypeCatalogEntry>,
+    pkg_prefix_lower: String,
+    by_path_lower: BTreeMap<String, usize>,
+}
+
+impl WeaponFiringCatalog {
+    fn from_sorted_entries(source_path: PathBuf, package_name: String, entries: Vec<WeaponTypeCatalogEntry>) -> Self {
+        let pkg_prefix_lower = format!("{}.", package_name.to_ascii_lowercase());
+        let mut by_path_lower = BTreeMap::new();
+        for (pos, entry) in entries.iter().enumerate() {
+            by_path_lower
+                .entry(entry.weapon_type_path.to_ascii_lowercase())
+                .or_insert(pos);
+        }
+        Self {
+            source_path,
+            package_name,
+            entries,
+            pkg_prefix_lower,
+            by_path_lower,
+        }
+    }
+
+    /// Number of extracted `WeaponTypeDefinition` entries.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// True if the package contained no non-archetype `WeaponTypeDefinition` exports.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Looks up a base [`WeaponFiringProfile`] by UE3 object path (ASCII case-insensitive, with or without a
+    /// leading `<package_name>.` prefix).
+    pub fn get(&self, weapon_type_path: &str) -> Option<&WeaponFiringProfile> {
+        self.get_entry(weapon_type_path).map(|e| &e.profile)
+    }
+
+    /// Looks up a [`WeaponTypeCatalogEntry`] by UE3 object path (ASCII case-insensitive, with or without a
+    /// leading `<package_name>.` prefix).
+    pub fn get_entry(&self, weapon_type_path: &str) -> Option<&WeaponTypeCatalogEntry> {
+        if weapon_type_path.is_empty() {
+            return None;
+        }
+        let lower = weapon_type_path.to_ascii_lowercase();
+        let pos = self.by_path_lower.get(&lower).copied().or_else(|| {
+            lower
+                .strip_prefix(&self.pkg_prefix_lower)
+                .and_then(|stripped| self.by_path_lower.get(stripped).copied())
+        })?;
+        self.entries.get(pos)
+    }
+
+    /// Iterates over all extracted [`WeaponTypeCatalogEntry`] records in ascending `export_idx` order.
+    pub fn iter(&self) -> std::slice::Iter<'_, WeaponTypeCatalogEntry> {
+        self.entries.iter()
+    }
+}
+
+fn decode_catalog_weapon_type_entry(
+    pkg: &Package,
+    pkg_index: &WeaponPackageIndex,
+    defaults_pkg: Option<&Package>,
+    defaults_index: Option<&WeaponPackageIndex>,
+    export_idx: i32,
+    typer: &SchemaTyper,
+) -> Option<WeaponTypeCatalogEntry> {
+    let wt_path = pkg_index.export_path(export_idx)?;
+    if wt_path.is_empty() || is_default_archetype_path(wt_path) {
+        return None;
+    }
+    let query = WeaponPackageQuery::new(wt_path);
+    let profile = extract_firing_profile_indexed(
+        pkg,
+        pkg_index,
+        defaults_pkg,
+        defaults_index,
+        &query,
+        typer,
+    );
+    Some(WeaponTypeCatalogEntry {
+        export_idx,
+        weapon_type_path: wt_path.to_string(),
+        profile,
+    })
+}
+
+fn extract_weapon_firing_catalog_sequential(
+    pkg: &Package,
+    pkg_index: &WeaponPackageIndex,
+    defaults_pkg: Option<&Package>,
+    defaults_index: Option<&WeaponPackageIndex>,
+    typer: &SchemaTyper,
+) -> WeaponFiringCatalog {
+    let wt_indices = pkg_index.exports_of_class("WeaponTypeDefinition");
+    let mut entries = Vec::with_capacity(wt_indices.len());
+    for &export_idx in wt_indices {
+        if let Some(entry) =
+            decode_catalog_weapon_type_entry(pkg, pkg_index, defaults_pkg, defaults_index, export_idx, typer)
+        {
+            entries.push(entry);
+        }
+    }
+    WeaponFiringCatalog::from_sorted_entries(pkg.source.clone(), pkg.name.clone(), entries)
+}
+
+fn extract_weapon_firing_catalog_parallel(
+    pkg: &Package,
+    pkg_index: &WeaponPackageIndex,
+    defaults_pkg: Option<&Package>,
+    defaults_index: Option<&WeaponPackageIndex>,
+    typer: &SchemaTyper,
+    max_workers: usize,
+) -> WeaponFiringCatalog {
+    let wt_indices = pkg_index.exports_of_class("WeaponTypeDefinition");
+    let worker_count = max_workers
+        .min(wt_indices.len())
+        .min(MAX_CATALOG_DECODE_WORKERS);
+    if worker_count <= 1 || wt_indices.len() < PARALLEL_CATALOG_MIN_DEFINITIONS {
+        return extract_weapon_firing_catalog_sequential(pkg, pkg_index, defaults_pkg, defaults_index, typer);
+    }
+
+    // Pre-warm shared class default templates before spawning workers so all threads hit the read lock only.
+    if let (Some(dp), Some(di)) = (defaults_pkg, defaults_index) {
+        for def_name in [
+            "Default__WeaponTypeDefinition",
+            "Default__WeaponPartDefinition",
+            "Default__FiringModeDefinition",
+            "Default__ProjectileDefinition",
+            "Default__WillowDamageTypeDefinition",
+            "Default__Behavior_Explode",
+            "Default__Behavior_SpawnProjectile",
+        ] {
+            if let Some(def_idx) = di.find_export(def_name) {
+                let _ = di.read_export_entries_cached(dp, def_idx, typer);
+            }
+        }
+    }
+
+    let chunk_size = wt_indices.len().div_ceil(worker_count);
+    let chunk_results: Vec<Vec<WeaponTypeCatalogEntry>> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(worker_count);
+        for chunk in wt_indices.chunks(chunk_size) {
+            handles.push(scope.spawn(move || {
+                let mut local = Vec::with_capacity(chunk.len());
+                for &export_idx in chunk {
+                    if let Some(entry) = decode_catalog_weapon_type_entry(
+                        pkg,
+                        pkg_index,
+                        defaults_pkg,
+                        defaults_index,
+                        export_idx,
+                        typer,
+                    ) {
+                        local.push(entry);
+                    }
+                }
+                local
+            }));
+        }
+        let mut out = Vec::with_capacity(handles.len());
+        for handle in handles {
+            out.push(handle.join().expect("weapon firing catalog worker panicked"));
+        }
+        out
+    });
+
+    // Fold chunks in deterministic ascending `export_idx` order.
+    let mut entries = Vec::with_capacity(wt_indices.len());
+    for chunk in chunk_results {
+        entries.extend(chunk);
+    }
+    WeaponFiringCatalog::from_sorted_entries(pkg.source.clone(), pkg.name.clone(), entries)
+}
+
+/// Extracts all non-archetype `WeaponTypeDefinition` base [`WeaponFiringProfile`] entries from `pkg`,
+/// parallelizing independent definitions via `std::thread::scope` when at least
+/// [`PARALLEL_CATALOG_MIN_DEFINITIONS`] definitions are present and folding results in deterministic ascending
+/// export order.
+pub fn extract_weapon_firing_catalog_from_package(
+    pkg: &Package,
+    defaults_pkg: Option<&Package>,
+) -> WeaponFiringCatalog {
+    let pkg_index = WeaponPackageIndex::cached_for_package(pkg);
+    let defaults_index: Option<Arc<WeaponPackageIndex>> = defaults_pkg.map(|dp| {
+        if std::ptr::eq(pkg, dp) {
+            Arc::clone(&pkg_index)
+        } else {
+            WeaponPackageIndex::cached_for_package(dp)
+        }
+    });
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, MAX_CATALOG_DECODE_WORKERS);
+    extract_weapon_firing_catalog_parallel(
+        pkg,
+        &pkg_index,
+        defaults_pkg,
+        defaults_index.as_deref(),
+        firing_typer(),
+        workers,
+    )
+}
+
+/// Loads and extracts a cached [`WeaponFiringCatalog`] from a self-contained cooked package on disk (such as
+/// `Startup.upk`, using the package itself for `Default__<Class>` defaults).
+///
+/// Backed by a thread-safe bounded cache keyed on `(normalized_path, file_len, mtime, small_file_fnv1a_hash)`
+/// so unchanged repeat queries return the shared `Arc<WeaponFiringCatalog>` with zero re-parse while rapid
+/// in-place rewrites of small files (`<= 256 KiB`) invalidate cleanly.
+pub fn load_weapon_firing_catalog(path: &Path) -> Result<Arc<WeaponFiringCatalog>, PackageError> {
+    load_weapon_firing_catalog_with_defaults(path, Some(path))
+}
+
+/// Loads and extracts a cached [`WeaponFiringCatalog`] from `path` with an optional `defaults_path` package
+/// providing `Default__<Class>` templates (e.g. a DLC weapon package paired with `Startup.upk`).
+pub fn load_weapon_firing_catalog_with_defaults(
+    path: &Path,
+    defaults_path: Option<&Path>,
+) -> Result<Arc<WeaponFiringCatalog>, PackageError> {
+    let primary_key = FileCacheKey::for_path(path);
+    let primary_norm_owned: Option<String> = if primary_key.is_none() && defaults_path.is_some() {
+        Some(cache_path_key(path))
+    } else {
+        None
+    };
+    let primary_norm_str = primary_key
+        .as_ref()
+        .map(|pk| pk.normalized_path.as_str())
+        .or(primary_norm_owned.as_deref());
+    let same_defaults = defaults_path
+        .is_some_and(|dp| primary_norm_str.is_some_and(|pn| cache_path_key(dp) == pn));
+    let cache_key: Option<CatalogFileKey> = match (&primary_key, defaults_path) {
+        (Some(pk), None) => Some(CatalogFileKey {
+            primary: pk.clone(),
+            defaults: None,
+        }),
+        (Some(pk), Some(_)) if same_defaults => Some(CatalogFileKey {
+            primary: pk.clone(),
+            defaults: Some(pk.clone()),
+        }),
+        (Some(pk), Some(dp)) => FileCacheKey::for_path(dp).map(|dk| CatalogFileKey {
+            primary: pk.clone(),
+            defaults: Some(dk),
+        }),
+        (None, _) => None,
+    };
+
+    if let Some(ref key) = cache_key {
+        let guard = firing_catalog_cache().read().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get(key) {
+            entry.last_used.store(next_cache_stamp(), Ordering::Relaxed);
+            return Ok(Arc::clone(&entry.value));
+        }
+    }
+
+    #[cfg(test)]
+    TEST_CATALOG_PARSE_COUNT.fetch_add(1, Ordering::Relaxed);
+
+    let pkg = Package::load(path)?;
+    let defaults_pkg: Option<Arc<Package>> = match defaults_path {
+        None => None,
+        Some(_) if same_defaults => Some(Arc::clone(&pkg)),
+        Some(dp) => Some(Package::load(dp)?),
+    };
+    let catalog = Arc::new(extract_weapon_firing_catalog_from_package(
+        &pkg,
+        defaults_pkg.as_deref(),
+    ));
+
+    if let Some(key) = cache_key {
+        let mut guard = firing_catalog_cache().write().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.get(&key) {
+            existing.last_used.store(next_cache_stamp(), Ordering::Relaxed);
+            return Ok(Arc::clone(&existing.value));
+        }
+        // Evict stale entries for the exact same normalized path pair so in-place rewrites never leak slots.
+        let primary_norm = key.primary.normalized_path.clone();
+        let defaults_norm = key.defaults.as_ref().map(|d| d.normalized_path.clone());
+        guard.retain(|k, _| {
+            !(k.primary.normalized_path == primary_norm
+                && k.defaults.as_ref().map(|d| &d.normalized_path) == defaults_norm.as_ref())
+        });
+        evict_lru_if_full(&mut guard, MAX_CACHED_FIRING_CATALOGS);
+        guard.insert(
+            key,
+            CachedEntry {
+                value: Arc::clone(&catalog),
+                last_used: AtomicU64::new(next_cache_stamp()),
+            },
+        );
+    }
+
+    Ok(catalog)
 }
 
 fn read_export_entries(pkg: &Package, export_idx: i32, typer: &SchemaTyper) -> Option<Vec<PropEntry>> {
+    #[cfg(test)]
+    TEST_PROP_DECODE_COUNT.fetch_add(1, Ordering::Relaxed);
+
     props::read_tagged(pkg, export_idx, 4, typer)
         .or_else(|_| props::read_tagged(pkg, export_idx, 4, &props::NoArrayTypes))
         .ok()
         .map(|t| t.entries)
 }
 
-fn class_short_name(pkg: &Package, export_idx: i32) -> String {
-    let Ok(obj) = pkg.object(export_idx) else {
-        return String::new();
-    };
-    if obj.class == 0 {
-        return String::new();
-    }
-    pkg.object(obj.class)
-        .map(|c| c.name.clone())
-        .unwrap_or_default()
+/// Zero-copy view over an export's own decoded properties overlaid on its `Default__<Class>` template.
+#[derive(Debug, Clone, Default)]
+struct MergedProps {
+    own: Option<Arc<Vec<PropEntry>>>,
+    defaults: Option<Arc<Vec<PropEntry>>>,
 }
 
-/// Reads an export's properties from `pkg` and fills any missing keys from `Default__<Class>` in `defaults_pkg`.
-fn read_fields_with_defaults(
+trait PropLookup {
+    fn lookup(&self, name: &str) -> Option<&PropValue>;
+}
+
+impl PropLookup for [PropEntry] {
+    fn lookup(&self, name: &str) -> Option<&PropValue> {
+        self.iter()
+            .find(|e| e.name.eq_ignore_ascii_case(name))
+            .map(|e| &e.value)
+    }
+}
+
+impl PropLookup for Vec<PropEntry> {
+    fn lookup(&self, name: &str) -> Option<&PropValue> {
+        self.as_slice().lookup(name)
+    }
+}
+
+impl PropLookup for MergedProps {
+    fn lookup(&self, name: &str) -> Option<&PropValue> {
+        if let Some(ref own) = self.own
+            && let Some(val) = own.as_slice().lookup(name)
+        {
+            return Some(val);
+        }
+        if let Some(ref defs) = self.defaults
+            && let Some(val) = defs.as_slice().lookup(name)
+        {
+            return Some(val);
+        }
+        None
+    }
+}
+
+fn read_fields_for_export_idx(
     pkg: &Package,
+    pkg_index: &WeaponPackageIndex,
     defaults_pkg: Option<&Package>,
-    object_path: &str,
+    defaults_index: Option<&WeaponPackageIndex>,
+    export_idx: i32,
     typer: &SchemaTyper,
-) -> Vec<PropEntry> {
-    let Some(export_idx) = find_export_in_package(pkg, object_path) else {
-        return Vec::new();
-    };
-    let mut entries = read_export_entries(pkg, export_idx, typer).unwrap_or_default();
-    if let Some(def_pkg) = defaults_pkg {
-        let cls = class_short_name(pkg, export_idx);
+) -> MergedProps {
+    let own = pkg_index.read_export_entries_cached(pkg, export_idx, typer);
+    let defaults = if let (Some(def_pkg), Some(def_index)) = (defaults_pkg, defaults_index) {
+        let cls = pkg_index.class_short_name(pkg, export_idx);
         if !cls.is_empty() {
             let def_name = format!("Default__{cls}");
-            if let Some(def_idx) = find_export_in_package(def_pkg, &def_name)
-                && let Some(def_entries) = read_export_entries(def_pkg, def_idx, typer)
-            {
-                for de in def_entries {
-                    if !entries.iter().any(|e| e.name.eq_ignore_ascii_case(&de.name) && e.index == de.index) {
-                        entries.push(de);
-                    }
-                }
-            }
+            def_index
+                .find_export(&def_name)
+                .and_then(|def_idx| def_index.read_export_entries_cached(def_pkg, def_idx, typer))
+        } else {
+            None
         }
-    }
-    entries
+    } else {
+        None
+    };
+    MergedProps { own, defaults }
 }
 
-fn find_prop<'a>(entries: &'a [PropEntry], name: &str) -> Option<&'a PropValue> {
-    entries
-        .iter()
-        .find(|e| e.name.eq_ignore_ascii_case(name))
-        .map(|e| &e.value)
+/// Reads an export's properties from `pkg` using `pkg_index` and overlays any missing keys from
+/// `Default__<Class>` in `defaults_pkg` without cloning property tables.
+fn read_fields_with_defaults_indexed(
+    pkg: &Package,
+    pkg_index: &WeaponPackageIndex,
+    defaults_pkg: Option<&Package>,
+    defaults_index: Option<&WeaponPackageIndex>,
+    object_path: &str,
+    typer: &SchemaTyper,
+) -> MergedProps {
+    let Some(export_idx) = pkg_index.find_export(object_path) else {
+        return MergedProps::default();
+    };
+    read_fields_for_export_idx(pkg, pkg_index, defaults_pkg, defaults_index, export_idx, typer)
 }
 
-fn prop_f64(entries: &[PropEntry], name: &str) -> Option<f64> {
+fn find_prop<'a, P: PropLookup + ?Sized>(entries: &'a P, name: &str) -> Option<&'a PropValue> {
+    entries.lookup(name)
+}
+
+fn prop_f64<P: PropLookup + ?Sized>(entries: &P, name: &str) -> Option<f64> {
     match find_prop(entries, name)? {
         PropValue::Float(v) if v.is_finite() => Some(f64::from(*v)),
         PropValue::Int(i) => Some(f64::from(*i)),
@@ -547,7 +1565,7 @@ fn prop_f64(entries: &[PropEntry], name: &str) -> Option<f64> {
     }
 }
 
-fn prop_i32(entries: &[PropEntry], name: &str) -> Option<i32> {
+fn prop_i32<P: PropLookup + ?Sized>(entries: &P, name: &str) -> Option<i32> {
     match find_prop(entries, name)? {
         PropValue::Int(i) => Some(*i),
         PropValue::Byte(b) => Some(i32::from(*b)),
@@ -555,25 +1573,39 @@ fn prop_i32(entries: &[PropEntry], name: &str) -> Option<i32> {
     }
 }
 
-fn prop_bool(entries: &[PropEntry], name: &str) -> Option<bool> {
+fn prop_bool<P: PropLookup + ?Sized>(entries: &P, name: &str) -> Option<bool> {
     match find_prop(entries, name)? {
         PropValue::Bool(b) => Some(*b),
         _ => None,
     }
 }
 
-fn prop_text<'a>(entries: &'a [PropEntry], name: &str) -> Option<&'a str> {
+fn prop_text<'a, P: PropLookup + ?Sized>(entries: &'a P, name: &str) -> Option<&'a str> {
     match find_prop(entries, name)? {
         PropValue::Enum(s) | PropValue::Name(s) | PropValue::Str(s) => Some(s.as_str()),
         _ => None,
     }
 }
 
-fn prop_object_path(pkg: &Package, entries: &[PropEntry], name: &str) -> Option<String> {
+fn prop_object_path_cow<'a, P: PropLookup + ?Sized>(
+    pkg: &Package,
+    index: &'a WeaponPackageIndex,
+    entries: &P,
+    name: &str,
+) -> Option<Cow<'a, str>> {
     match find_prop(entries, name)? {
-        PropValue::Object(r) if *r != 0 => pkg.path_of(*r).ok().filter(|s| !s.is_empty()),
+        PropValue::Object(r) if *r != 0 => index.object_path_cow(pkg, *r),
         _ => None,
     }
+}
+
+fn prop_object_path<P: PropLookup + ?Sized>(
+    pkg: &Package,
+    index: &WeaponPackageIndex,
+    entries: &P,
+    name: &str,
+) -> Option<String> {
+    prop_object_path_cow(pkg, index, entries, name).map(Cow::into_owned)
 }
 
 /// Evaluates a cooked `AttributeInitializationData` struct's constant portion (`BaseValueConstant * BaseValueScaleConstant`,
@@ -592,7 +1624,7 @@ fn eval_init_struct_constant(value: &PropValue) -> Option<(f64, f64, bool)> {
     Some((product, scale_const, has_attr))
 }
 
-fn prop_init_constant(entries: &[PropEntry], name: &str) -> Option<f64> {
+fn prop_init_constant<P: PropLookup + ?Sized>(entries: &P, name: &str) -> Option<f64> {
     let v = find_prop(entries, name)?;
     if let Some((val, _, _)) = eval_init_struct_constant(v) {
         return Some(val);
@@ -721,7 +1753,12 @@ fn infer_manufacturer_token(query: &WeaponPackageQuery<'_>) -> Option<&'static s
 
 /// Evaluates an `AttributeInitializationData` value with support for `D_Attributes.WeaponManufacturer.Weapon_Is_<Mfr>`
 /// conditional scales (used on Dahl barrels/stocks for ADS burst count and Vladof alien barrels for bullet speed).
-fn eval_init_value_with_mfr(pkg: &Package, value: &PropValue, weapon_mfr: Option<&str>) -> Option<f64> {
+fn eval_init_value_with_mfr(
+    pkg: &Package,
+    index: &WeaponPackageIndex,
+    value: &PropValue,
+    weapon_mfr: Option<&str>,
+) -> Option<f64> {
     let PropValue::Struct { fields, .. } = value else {
         return match value {
             PropValue::Float(f) if f.is_finite() => Some(f64::from(*f)),
@@ -729,9 +1766,10 @@ fn eval_init_value_with_mfr(pkg: &Package, value: &PropValue, weapon_mfr: Option
             _ => None,
         };
     };
+    let fields = fields.as_slice();
     let base_const = prop_f64(fields, "BaseValueConstant").unwrap_or(0.0);
     let scale_const = prop_f64(fields, "BaseValueScaleConstant").unwrap_or(1.0);
-    if let Some(attr_path) = prop_object_path(pkg, fields, "BaseValueAttribute") {
+    if let Some(attr_path) = prop_object_path_cow(pkg, index, fields, "BaseValueAttribute") {
         let lower = attr_path.to_ascii_lowercase();
         if let Some((_, mfr_suffix)) = lower.rsplit_once("weapon_is_") {
             let matches_mfr = weapon_mfr.is_some_and(|m| mfr_suffix.starts_with(m));
@@ -752,9 +1790,10 @@ fn attr_path_matches(path: &str, short_name: &str) -> bool {
     tail.eq_ignore_ascii_case(short_name)
 }
 
-fn fold_attribute_effects(
+fn fold_attribute_effects<P: PropLookup + ?Sized>(
     pkg: &Package,
-    entries: &[PropEntry],
+    index: &WeaponPackageIndex,
+    entries: &P,
     array_prop: &str,
     target_attr: &str,
     weapon_mfr: Option<&str>,
@@ -767,7 +1806,8 @@ fn fold_attribute_effects(
         let PropValue::Struct { fields, .. } = item else {
             continue;
         };
-        let Some(attr_path) = prop_object_path(pkg, fields, "AttributeToModify") else {
+        let fields = fields.as_slice();
+        let Some(attr_path) = prop_object_path_cow(pkg, index, fields, "AttributeToModify") else {
             continue;
         };
         if !attr_path_matches(&attr_path, target_attr) {
@@ -775,7 +1815,7 @@ fn fold_attribute_effects(
         }
         let mod_type = prop_text(fields, "ModifierType");
         let Some(amount) = find_prop(fields, "BaseModifierValue")
-            .and_then(|v| eval_init_value_with_mfr(pkg, v, weapon_mfr))
+            .and_then(|v| eval_init_value_with_mfr(pkg, index, v, weapon_mfr))
         else {
             continue;
         };
@@ -783,10 +1823,10 @@ fn fold_attribute_effects(
     }
 }
 
-fn collect_slot_upgrades(
-    entries: &[PropEntry],
-    grades: &mut std::collections::BTreeMap<String, i32>,
-    activated: &mut std::collections::BTreeSet<String>,
+fn collect_slot_upgrades<P: PropLookup + ?Sized>(
+    entries: &P,
+    grades: &mut BTreeMap<String, i32>,
+    activated: &mut BTreeSet<String>,
 ) {
     let Some(PropValue::Array(items)) = find_prop(entries, "AttributeSlotUpgrades") else {
         return;
@@ -795,6 +1835,7 @@ fn collect_slot_upgrades(
         let PropValue::Struct { fields, .. } = item else {
             continue;
         };
+        let fields = fields.as_slice();
         let Some(slot_name) = prop_text(fields, "SlotName") else {
             continue;
         };
@@ -807,11 +1848,12 @@ fn collect_slot_upgrades(
     }
 }
 
-fn fold_attribute_slot_effects(
+fn fold_attribute_slot_effects<P: PropLookup + ?Sized>(
     pkg: &Package,
-    wt_fields: &[PropEntry],
-    grades: &std::collections::BTreeMap<String, i32>,
-    activated: &std::collections::BTreeSet<String>,
+    index: &WeaponPackageIndex,
+    wt_fields: &P,
+    grades: &BTreeMap<String, i32>,
+    activated: &BTreeSet<String>,
     target_attr: &str,
     weapon_mfr: Option<&str>,
     bucket: &mut AttrModBucket,
@@ -824,6 +1866,7 @@ fn fold_attribute_slot_effects(
         let PropValue::Struct { fields, .. } = item else {
             continue;
         };
+        let fields = fields.as_slice();
         if prop_bool(fields, "bExternalSlot").unwrap_or(false) {
             continue;
         }
@@ -834,7 +1877,7 @@ fn fold_attribute_slot_effects(
         if !activated.contains(&key) {
             continue;
         }
-        let Some(attr_path) = prop_object_path(pkg, fields, "AttributeToModify") else {
+        let Some(attr_path) = prop_object_path_cow(pkg, index, fields, "AttributeToModify") else {
             continue;
         };
         if !attr_path_matches(&attr_path, target_attr) {
@@ -855,10 +1898,10 @@ fn fold_attribute_slot_effects(
             }
         }
         let base_mod = find_prop(fields, "BaseModifierValue")
-            .and_then(|v| eval_init_value_with_mfr(pkg, v, weapon_mfr))
+            .and_then(|v| eval_init_value_with_mfr(pkg, index, v, weapon_mfr))
             .unwrap_or(0.0);
         let per_grade = find_prop(fields, "PerGradeUpgrade")
-            .and_then(|v| eval_init_value_with_mfr(pkg, v, weapon_mfr))
+            .and_then(|v| eval_init_value_with_mfr(pkg, index, v, weapon_mfr))
             .unwrap_or(0.0);
         let amount = ((((grade - 1.0) as f32) * (per_grade as f32)) + (base_mod as f32)) as f64;
         let mod_type = prop_text(fields, "ModifierType");
@@ -875,15 +1918,43 @@ pub fn evaluate_projectile_speed_multiplier_from_package(
     query: &WeaponPackageQuery<'_>,
 ) -> f64 {
     let typer = firing_typer();
-    let wt_fields = read_fields_with_defaults(pkg, defaults_pkg, query.weapon_type, &typer);
+    let pkg_index = WeaponPackageIndex::cached_for_package(pkg);
+    let defaults_index: Option<Arc<WeaponPackageIndex>> = defaults_pkg.map(|dp| {
+        if std::ptr::eq(pkg, dp) {
+            Arc::clone(&pkg_index)
+        } else {
+            WeaponPackageIndex::cached_for_package(dp)
+        }
+    });
+    let wt_fields = read_fields_with_defaults_indexed(
+        pkg,
+        &pkg_index,
+        defaults_pkg,
+        defaults_index.as_deref(),
+        query.weapon_type,
+        typer,
+    );
     let mfr = infer_manufacturer_token(query);
     let part_paths = deduplicated_part_paths(query);
-    let part_entries: Vec<(&str, Vec<PropEntry>)> = part_paths
+    let part_entries: Vec<(&str, MergedProps)> = part_paths
         .iter()
-        .map(|&p| (p, read_fields_with_defaults(pkg, defaults_pkg, p, &typer)))
+        .map(|&p| {
+            (
+                p,
+                read_fields_with_defaults_indexed(
+                    pkg,
+                    &pkg_index,
+                    defaults_pkg,
+                    defaults_index.as_deref(),
+                    p,
+                    typer,
+                ),
+            )
+        })
         .collect();
     evaluate_projectile_speed_multiplier_entries(
         pkg,
+        &pkg_index,
         &wt_fields,
         &part_entries,
         mfr,
@@ -908,17 +1979,19 @@ fn deduplicated_part_paths<'a>(query: &WeaponPackageQuery<'a>) -> Vec<&'a str> {
 
 fn evaluate_projectile_speed_multiplier_entries(
     pkg: &Package,
-    wt_fields: &[PropEntry],
-    part_entries: &[(&str, Vec<PropEntry>)],
+    pkg_index: &WeaponPackageIndex,
+    wt_fields: &MergedProps,
+    part_entries: &[(&str, MergedProps)],
     weapon_mfr: Option<&str>,
     rocket_speed_grade_override: Option<i32>,
 ) -> f64 {
     let mut bucket = AttrModBucket::default();
-    let mut grades = std::collections::BTreeMap::new();
-    let mut activated = std::collections::BTreeSet::new();
+    let mut grades = BTreeMap::new();
+    let mut activated = BTreeSet::new();
 
     fold_attribute_effects(
         pkg,
+        pkg_index,
         wt_fields,
         "WeaponAttributeEffects",
         "WeaponProjectileSpeedMultiplier",
@@ -930,6 +2003,7 @@ fn evaluate_projectile_speed_multiplier_entries(
     for (_, fields) in part_entries {
         fold_attribute_effects(
             pkg,
+            pkg_index,
             fields,
             "WeaponAttributeEffects",
             "WeaponProjectileSpeedMultiplier",
@@ -947,6 +2021,7 @@ fn evaluate_projectile_speed_multiplier_entries(
 
     fold_attribute_slot_effects(
         pkg,
+        pkg_index,
         wt_fields,
         &grades,
         &activated,
@@ -964,9 +2039,11 @@ fn evaluate_projectile_speed_multiplier_entries(
 /// prefers the standard base `Projectile_TedioreReload{Pistol,SMG,Shotgun,Launcher}` over unique/legendary suffixes.
 fn select_tediore_spawn_projectile(
     pkg: &Package,
+    pkg_index: &WeaponPackageIndex,
     defaults_pkg: Option<&Package>,
+    defaults_index: Option<&WeaponPackageIndex>,
     wt_provider_path: &str,
-    part_entries: &[(&str, Vec<PropEntry>)],
+    part_entries: &[(&str, MergedProps)],
     typer: &SchemaTyper,
 ) -> Option<String> {
     const UNIQUE_SUFFIXES: [&str; 6] = [
@@ -980,11 +2057,11 @@ fn select_tediore_spawn_projectile(
 
     // 1. Check if an equipped part defines its own BehaviorProviderDefinition -> Behavior_SpawnProjectile.
     for (_, p_fields) in part_entries {
-        if let Some(part_bp) = prop_object_path(pkg, p_fields, "BehaviorProviderDefinition") {
-            let part_spawns = find_child_exports_by_class(pkg, &part_bp, "Behavior_SpawnProjectile");
+        if let Some(part_bp) = prop_object_path_cow(pkg, pkg_index, p_fields, "BehaviorProviderDefinition") {
+            let part_spawns = pkg_index.find_child_exports_by_class(&part_bp, "Behavior_SpawnProjectile");
             for sp in part_spawns {
-                let sf = read_fields_with_defaults(pkg, defaults_pkg, &sp, typer);
-                if let Some(proj) = prop_object_path(pkg, &sf, "ProjectileDefinition") {
+                let sf = read_fields_with_defaults_indexed(pkg, pkg_index, defaults_pkg, defaults_index, &sp, typer);
+                if let Some(proj) = prop_object_path(pkg, pkg_index, &sf, "ProjectileDefinition") {
                     return Some(proj);
                 }
             }
@@ -992,11 +2069,11 @@ fn select_tediore_spawn_projectile(
     }
 
     // 2. Collect all candidate (spawn_path, proj_path) pairs under the weapon type's BehaviorProviderDefinition.
-    let spawns = find_child_exports_by_class(pkg, wt_provider_path, "Behavior_SpawnProjectile");
+    let spawns = pkg_index.find_child_exports_by_class(wt_provider_path, "Behavior_SpawnProjectile");
     let mut candidates: Vec<String> = Vec::new();
     for sp in spawns {
-        let sf = read_fields_with_defaults(pkg, defaults_pkg, &sp, typer);
-        if let Some(proj) = prop_object_path(pkg, &sf, "ProjectileDefinition") {
+        let sf = read_fields_with_defaults_indexed(pkg, pkg_index, defaults_pkg, defaults_index, &sp, typer);
+        if let Some(proj) = prop_object_path(pkg, pkg_index, &sf, "ProjectileDefinition") {
             candidates.push(proj);
         }
     }
@@ -1044,7 +2121,7 @@ fn select_tediore_spawn_projectile(
     candidates.into_iter().next()
 }
 
-fn projectile_physics_gravity_scale(pd_fields: &[PropEntry]) -> f64 {
+fn projectile_physics_gravity_scale<P: PropLookup + ?Sized>(pd_fields: &P) -> f64 {
     let phys = prop_text(pd_fields, "PhysicsMode").or_else(|| prop_text(pd_fields, "Physics"));
     if phys.is_some_and(|p| p.eq_ignore_ascii_case("PHYS_Falling")) {
         // Default__ProjectileDefinition.GravityScaling = 1.0 when PHYS_Falling omits GravityScaling.
@@ -1061,12 +2138,13 @@ fn read_rotator_pitch_yaw(value: &PropValue) -> (i32, i32) {
     let PropValue::Struct { fields, .. } = value else {
         return (0, 0);
     };
+    let fields = fields.as_slice();
     let pitch = prop_i32(fields, "Pitch").unwrap_or(0);
     let yaw = prop_i32(fields, "Yaw").unwrap_or(0);
     (pitch, yaw)
 }
 
-fn read_pattern_from_entries(entries: &[PropEntry]) -> Pattern {
+fn read_pattern_from_entries<P: PropLookup + ?Sized>(entries: &P) -> Pattern {
     let mut pattern = Pattern::default();
     if let Some(b) = prop_bool(entries, "bFireRandomlyFromPattern") {
         pattern.fire_randomly = b;
@@ -1089,6 +2167,7 @@ fn read_pattern_from_entries(entries: &[PropEntry]) -> Pattern {
             let PropValue::Struct { fields, .. } = item else {
                 continue;
             };
+            let fields = fields.as_slice();
             let (start_pitch, start_yaw) = find_prop(fields, "StartPoint")
                 .map(read_rotator_pitch_yaw)
                 .unwrap_or((0, 0));
@@ -1108,33 +2187,11 @@ fn read_pattern_from_entries(entries: &[PropEntry]) -> Pattern {
     pattern
 }
 
-/// Finds all nested exports whose full path starts with `<owner_path>.` and matches `class_name` (short name).
-fn find_child_exports_by_class(pkg: &Package, owner_path: &str, class_name: &str) -> Vec<String> {
-    if owner_path.is_empty() {
-        return Vec::new();
-    }
-    let prefix = format!("{}.", owner_path.to_ascii_lowercase());
-    let mut found = Vec::new();
-    for idx in 1..=pkg.exports.len() {
-        let Ok(export_i32) = i32::try_from(idx) else {
-            break;
-        };
-        let Ok(path) = pkg.path_of(export_i32) else {
-            continue;
-        };
-        if path.to_ascii_lowercase().starts_with(&prefix)
-            && class_short_name(pkg, export_i32).eq_ignore_ascii_case(class_name)
-        {
-            found.push(path);
-        }
-    }
-    found.sort();
-    found
-}
-
 fn read_falloff_and_element(
     pkg: &Package,
+    pkg_index: &WeaponPackageIndex,
     defaults_pkg: Option<&Package>,
+    defaults_index: Option<&WeaponPackageIndex>,
     damage_type_path: Option<&str>,
     fallback_element: DamageElement,
     typer: &SchemaTyper,
@@ -1144,7 +2201,7 @@ fn read_falloff_and_element(
     let Some(dt_path) = damage_type_path else {
         return (falloff, element);
     };
-    let dt_fields = read_fields_with_defaults(pkg, defaults_pkg, dt_path, typer);
+    let dt_fields = read_fields_with_defaults_indexed(pkg, pkg_index, defaults_pkg, defaults_index, dt_path, typer);
     if let Some(v) = prop_f64(&dt_fields, "MaxDamageRadius") {
         falloff.max_damage_radius = v;
     }
@@ -1168,7 +2225,9 @@ fn read_falloff_and_element(
 
 fn resolve_override_explosion_damage_type(
     pkg: &Package,
+    pkg_index: &WeaponPackageIndex,
     defaults_pkg: Option<&Package>,
+    defaults_index: Option<&WeaponPackageIndex>,
     collection_path: &str,
     element: DamageElement,
     typer: &SchemaTyper,
@@ -1176,7 +2235,8 @@ fn resolve_override_explosion_damage_type(
     if element == DamageElement::Normal {
         return None;
     }
-    let coll_fields = read_fields_with_defaults(pkg, defaults_pkg, collection_path, typer);
+    let coll_fields =
+        read_fields_with_defaults_indexed(pkg, pkg_index, defaults_pkg, defaults_index, collection_path, typer);
     let PropValue::Array(entries) = find_prop(&coll_fields, "Explosions")? else {
         return None;
     };
@@ -1184,15 +2244,19 @@ fn resolve_override_explosion_damage_type(
         let PropValue::Struct { fields, .. } = entry else {
             continue;
         };
-        let expr_path = prop_object_path(pkg, fields, "Expression");
-        let exp_path = prop_object_path(pkg, fields, "Explosion");
+        let fields = fields.as_slice();
+        let expr_path = prop_object_path_cow(pkg, pkg_index, fields, "Expression");
+        let exp_path = prop_object_path_cow(pkg, pkg_index, fields, "Explosion");
         let (Some(expr_path), Some(exp_path)) = (expr_path, exp_path) else {
             continue;
         };
-        let expr_fields = read_fields_with_defaults(pkg, defaults_pkg, &expr_path, typer);
+        let expr_fields =
+            read_fields_with_defaults_indexed(pkg, pkg_index, defaults_pkg, defaults_index, &expr_path, typer);
         let attr_path = match find_prop(&expr_fields, "Expression") {
-            Some(PropValue::Struct { fields: inner, .. }) => prop_object_path(pkg, inner, "AttributeOperand1"),
-            _ => prop_object_path(pkg, &expr_fields, "AttributeOperand1"),
+            Some(PropValue::Struct { fields: inner, .. }) => {
+                prop_object_path_cow(pkg, pkg_index, inner.as_slice(), "AttributeOperand1")
+            }
+            _ => prop_object_path_cow(pkg, pkg_index, &expr_fields, "AttributeOperand1"),
         };
         let Some(attr_path) = attr_path else {
             continue;
@@ -1202,8 +2266,9 @@ fn resolve_override_explosion_damage_type(
         };
         let cond_elem = DamageElement::from_str_lossy(suffix);
         if cond_elem == element {
-            let exp_fields = read_fields_with_defaults(pkg, defaults_pkg, &exp_path, typer);
-            if let Some(dt) = prop_object_path(pkg, &exp_fields, "DamageTypeDef") {
+            let exp_fields =
+                read_fields_with_defaults_indexed(pkg, pkg_index, defaults_pkg, defaults_index, &exp_path, typer);
+            if let Some(dt) = prop_object_path(pkg, pkg_index, &exp_fields, "DamageTypeDef") {
                 return Some(dt);
             }
         }
@@ -1213,14 +2278,17 @@ fn resolve_override_explosion_damage_type(
 
 fn extract_splash_from_explode_behavior(
     pkg: &Package,
+    pkg_index: &WeaponPackageIndex,
     defaults_pkg: Option<&Package>,
+    defaults_index: Option<&WeaponPackageIndex>,
     behavior_path: &str,
     damage_type_path: Option<&str>,
     fallback_element: DamageElement,
     card_damage: f64,
     typer: &SchemaTyper,
 ) -> SplashSpec {
-    let fields = read_fields_with_defaults(pkg, defaults_pkg, behavior_path, typer);
+    let fields =
+        read_fields_with_defaults_indexed(pkg, pkg_index, defaults_pkg, defaults_index, behavior_path, typer);
     let raw_radius = prop_init_constant(&fields, "DamageRadiusFormula")
         .filter(|&r| r.is_finite() && r >= 0.0)
         .unwrap_or(0.0);
@@ -1248,7 +2316,15 @@ fn extract_splash_from_explode_behavior(
         None => 1.0,
     };
 
-    let (falloff, element) = read_falloff_and_element(pkg, defaults_pkg, damage_type_path, fallback_element, typer);
+    let (falloff, element) = read_falloff_and_element(
+        pkg,
+        pkg_index,
+        defaults_pkg,
+        defaults_index,
+        damage_type_path,
+        fallback_element,
+        typer,
+    );
     SplashSpec {
         radius,
         damage_scale,
@@ -1281,6 +2357,9 @@ fn parse_fire_kind(fire_type: Option<&str>, has_projectile_def: bool) -> WeaponF
 /// `Barrel.CustomFiringModeDefinition` -> `Elemental.CustomFiringModeDefinition` ->
 /// `WeaponTypeDefinition.DefaultFiringModeDefinition` (or `FiringModeDefinition`).
 ///
+/// Backed by the process-wide [`WeaponPackageIndex`] export lookup index and per-export decoded property cache
+/// so repeat weapon rolls, equips, and map transitions avoid repeated export scans and property re-decoding.
+///
 /// Missing objects or optional fields fall back cleanly to [`WeaponFiringProfile::default_hitscan()`] plus any
 /// manufacturer/query hints supplied in `query`.
 pub fn extract_firing_profile_from_package_objects(
@@ -1288,7 +2367,32 @@ pub fn extract_firing_profile_from_package_objects(
     defaults_pkg: Option<&Package>,
     query: &WeaponPackageQuery<'_>,
 ) -> WeaponFiringProfile {
-    let typer = firing_typer();
+    let pkg_index = WeaponPackageIndex::cached_for_package(pkg);
+    let defaults_index: Option<Arc<WeaponPackageIndex>> = defaults_pkg.map(|dp| {
+        if std::ptr::eq(pkg, dp) {
+            Arc::clone(&pkg_index)
+        } else {
+            WeaponPackageIndex::cached_for_package(dp)
+        }
+    });
+    extract_firing_profile_indexed(
+        pkg,
+        &pkg_index,
+        defaults_pkg,
+        defaults_index.as_deref(),
+        query,
+        firing_typer(),
+    )
+}
+
+fn extract_firing_profile_indexed(
+    pkg: &Package,
+    pkg_index: &WeaponPackageIndex,
+    defaults_pkg: Option<&Package>,
+    defaults_index: Option<&WeaponPackageIndex>,
+    query: &WeaponPackageQuery<'_>,
+    typer: &SchemaTyper,
+) -> WeaponFiringProfile {
     let mut profile = WeaponFiringProfile::default_hitscan();
 
     // 1. Manufacturer quirks baseline (overridden/refined by explicit cooked properties below).
@@ -1301,20 +2405,30 @@ pub fn extract_firing_profile_from_package_objects(
         profile.element = elem;
     }
 
-    let wt_fields = read_fields_with_defaults(pkg, defaults_pkg, query.weapon_type, &typer);
+    let wt_fields =
+        read_fields_with_defaults_indexed(pkg, pkg_index, defaults_pkg, defaults_index, query.weapon_type, typer);
     let barrel_fields = query
         .barrel_part
-        .map(|p| read_fields_with_defaults(pkg, defaults_pkg, p, &typer))
+        .map(|p| read_fields_with_defaults_indexed(pkg, pkg_index, defaults_pkg, defaults_index, p, typer))
         .unwrap_or_default();
     let elem_fields = query
         .elemental_part
-        .map(|p| read_fields_with_defaults(pkg, defaults_pkg, p, &typer))
+        .map(|p| read_fields_with_defaults_indexed(pkg, pkg_index, defaults_pkg, defaults_index, p, typer))
         .unwrap_or_default();
 
     let all_part_paths = deduplicated_part_paths(query);
-    let part_entries: Vec<(&str, Vec<PropEntry>)> = all_part_paths
+    let part_entries: Vec<(&str, MergedProps)> = all_part_paths
         .iter()
-        .map(|&p| (p, read_fields_with_defaults(pkg, defaults_pkg, p, &typer)))
+        .map(|&p| {
+            let props = if query.barrel_part.is_some_and(|b| b.eq_ignore_ascii_case(p)) {
+                barrel_fields.clone()
+            } else if query.elemental_part.is_some_and(|e| e.eq_ignore_ascii_case(p)) {
+                elem_fields.clone()
+            } else {
+                read_fields_with_defaults_indexed(pkg, pkg_index, defaults_pkg, defaults_index, p, typer)
+            };
+            (p, props)
+        })
         .collect();
 
     // WeaponType-level range, reload completion, zoomed recoil scale & quirks.
@@ -1352,6 +2466,7 @@ pub fn extract_firing_profile_from_package_objects(
 
     fold_attribute_effects(
         pkg,
+        pkg_index,
         &wt_fields,
         "WeaponAttributeEffects",
         "WeaponAutomaticBurstCount",
@@ -1360,6 +2475,7 @@ pub fn extract_firing_profile_from_package_objects(
     );
     fold_attribute_effects(
         pkg,
+        pkg_index,
         &wt_fields,
         "ZoomWeaponAttributeEffects",
         "WeaponAutomaticBurstCount",
@@ -1368,6 +2484,7 @@ pub fn extract_firing_profile_from_package_objects(
     );
     fold_attribute_effects(
         pkg,
+        pkg_index,
         &wt_fields,
         "ZoomWeaponAttributeEffects",
         "WeaponFireInterval",
@@ -1376,6 +2493,7 @@ pub fn extract_firing_profile_from_package_objects(
     );
     fold_attribute_effects(
         pkg,
+        pkg_index,
         &wt_fields,
         "ZoomWeaponAttributeEffects",
         "WeaponSpread",
@@ -1385,6 +2503,7 @@ pub fn extract_firing_profile_from_package_objects(
     for (_, p_fields) in &part_entries {
         fold_attribute_effects(
             pkg,
+            pkg_index,
             p_fields,
             "WeaponAttributeEffects",
             "WeaponAutomaticBurstCount",
@@ -1393,6 +2512,7 @@ pub fn extract_firing_profile_from_package_objects(
         );
         fold_attribute_effects(
             pkg,
+            pkg_index,
             p_fields,
             "ZoomWeaponAttributeEffects",
             "WeaponAutomaticBurstCount",
@@ -1401,6 +2521,7 @@ pub fn extract_firing_profile_from_package_objects(
         );
         fold_attribute_effects(
             pkg,
+            pkg_index,
             p_fields,
             "ZoomWeaponAttributeEffects",
             "WeaponFireInterval",
@@ -1409,6 +2530,7 @@ pub fn extract_firing_profile_from_package_objects(
         );
         fold_attribute_effects(
             pkg,
+            pkg_index,
             p_fields,
             "ZoomWeaponAttributeEffects",
             "WeaponSpread",
@@ -1445,13 +2567,13 @@ pub fn extract_firing_profile_from_package_objects(
     // Barrel spin-up (`NATIVE_WEAPON_FIRING.md` section 1.5; `WEAPON_PROJECTILES.md:71`, UNVERIFIED).
     // Only BSM_SpinUpToFullFireRate ramps the fire interval; omitted BarrelSpinMode (e.g. WT_SMG_Maliwan with
     // SMG_Body_Maliwan_VarB/VarC) and BSM_SpinBarrelWithEachShot do not ramp fire rate.
-    let spin_part_fields: Option<&[PropEntry]> = if prop_bool(&barrel_fields, "bIsSpinningEnabled").unwrap_or(false) {
-        Some(barrel_fields.as_slice())
+    let spin_part_fields: Option<&MergedProps> = if prop_bool(&barrel_fields, "bIsSpinningEnabled").unwrap_or(false) {
+        Some(&barrel_fields)
     } else {
         part_entries
             .iter()
             .find(|(_, f)| prop_bool(f, "bIsSpinningEnabled").unwrap_or(false))
-            .map(|(_, f)| f.as_slice())
+            .map(|(_, f)| f)
     };
     let spin_mode = prop_text(&wt_fields, "BarrelSpinMode").unwrap_or("");
     if let Some(spin_fields) = spin_part_fields
@@ -1478,12 +2600,20 @@ pub fn extract_firing_profile_from_package_objects(
     }
 
     // Tediore reload throw via weapon type's BehaviorProviderDefinition -> Behavior_SpawnProjectile.
-    if let Some(provider_path) = prop_object_path(pkg, &wt_fields, "BehaviorProviderDefinition")
-        && let Some(proj_path) =
-            select_tediore_spawn_projectile(pkg, defaults_pkg, &provider_path, &part_entries, &typer)
+    if let Some(provider_path) = prop_object_path_cow(pkg, pkg_index, &wt_fields, "BehaviorProviderDefinition")
+        && let Some(proj_path) = select_tediore_spawn_projectile(
+            pkg,
+            pkg_index,
+            defaults_pkg,
+            defaults_index,
+            &provider_path,
+            &part_entries,
+            typer,
+        )
     {
         let mut tediore = TedioreThrowSpec::default_enabled();
-        let pd_fields = read_fields_with_defaults(pkg, defaults_pkg, &proj_path, &typer);
+        let pd_fields =
+            read_fields_with_defaults_indexed(pkg, pkg_index, defaults_pkg, defaults_index, &proj_path, typer);
         if let Some(spd) = prop_init_constant(&pd_fields, "SpeedFormula")
             && spd > 0.0
         {
@@ -1502,11 +2632,12 @@ pub fn extract_firing_profile_from_package_objects(
         {
             tediore.upward_velocity_bonus = upv;
         }
-        let proj_owner = prop_object_path(pkg, &pd_fields, "BehaviorProviderDefinition")
-            .unwrap_or_else(|| proj_path.clone());
-        let explodes = find_child_exports_by_class(pkg, &proj_owner, "Behavior_Explode");
+        let proj_owner = prop_object_path_cow(pkg, pkg_index, &pd_fields, "BehaviorProviderDefinition")
+            .unwrap_or(Cow::Borrowed(proj_path.as_str()));
+        let explodes = pkg_index.find_child_exports_by_class(&proj_owner, "Behavior_Explode");
         if let Some(exp_path) = explodes.first() {
-            let exp_fields = read_fields_with_defaults(pkg, defaults_pkg, exp_path, &typer);
+            let exp_fields =
+                read_fields_with_defaults_indexed(pkg, pkg_index, defaults_pkg, defaults_index, exp_path, typer);
             if let Some(r) = prop_init_constant(&exp_fields, "DamageRadiusFormula")
                 && r > 0.0
             {
@@ -1520,13 +2651,14 @@ pub fn extract_firing_profile_from_package_objects(
     }
 
     // 2. Firing mode resolution: Barrel -> Elemental -> WeaponType.
-    let fm_path = prop_object_path(pkg, &barrel_fields, "CustomFiringModeDefinition")
-        .or_else(|| prop_object_path(pkg, &elem_fields, "CustomFiringModeDefinition"))
-        .or_else(|| prop_object_path(pkg, &wt_fields, "DefaultFiringModeDefinition"))
-        .or_else(|| prop_object_path(pkg, &wt_fields, "FiringModeDefinition"));
+    let fm_path = prop_object_path(pkg, pkg_index, &barrel_fields, "CustomFiringModeDefinition")
+        .or_else(|| prop_object_path(pkg, pkg_index, &elem_fields, "CustomFiringModeDefinition"))
+        .or_else(|| prop_object_path(pkg, pkg_index, &wt_fields, "DefaultFiringModeDefinition"))
+        .or_else(|| prop_object_path(pkg, pkg_index, &wt_fields, "FiringModeDefinition"));
 
     let cooked_speed_mult = evaluate_projectile_speed_multiplier_entries(
         pkg,
+        pkg_index,
         &wt_fields,
         &part_entries,
         mfr_token,
@@ -1535,17 +2667,25 @@ pub fn extract_firing_profile_from_package_objects(
     let speed_mult = cooked_speed_mult * query.effective_speed_multiplier();
 
     if let Some(fm_path) = fm_path
-        && let Some((fm_pkg, fm_fields)) = if find_export_in_package(pkg, &fm_path).is_some() {
-            Some((pkg, read_fields_with_defaults(pkg, defaults_pkg, &fm_path, &typer)))
-        } else if let Some(dp) = defaults_pkg
-            && find_export_in_package(dp, &fm_path).is_some()
+        && let Some((fm_pkg, fm_index, fm_fields)) = if let Some(fm_idx) = pkg_index.find_export(&fm_path) {
+            Some((
+                pkg,
+                pkg_index,
+                read_fields_for_export_idx(pkg, pkg_index, defaults_pkg, defaults_index, fm_idx, typer),
+            ))
+        } else if let (Some(dp), Some(di)) = (defaults_pkg, defaults_index)
+            && let Some(fm_idx) = di.find_export(&fm_path)
         {
-            Some((dp, read_fields_with_defaults(dp, Some(dp), &fm_path, &typer)))
+            Some((
+                dp,
+                di,
+                read_fields_for_export_idx(dp, di, Some(dp), Some(di), fm_idx, typer),
+            ))
         } else {
             None
         }
     {
-        let proj_def_path = prop_object_path(fm_pkg, &fm_fields, "ProjectileDefinition");
+        let proj_def_path = prop_object_path(fm_pkg, fm_index, &fm_fields, "ProjectileDefinition");
         let fire_type = prop_text(&fm_fields, "FireType");
         profile.fire_kind = parse_fire_kind(fire_type, proj_def_path.is_some());
 
@@ -1559,12 +2699,19 @@ pub fn extract_firing_profile_from_package_objects(
         }
 
         // Element from firing mode's DamageTypeDefinition if not already hinted.
-        let fm_damage_type = prop_object_path(fm_pkg, &fm_fields, "DamageTypeDefinition");
+        let fm_damage_type = prop_object_path(fm_pkg, fm_index, &fm_fields, "DamageTypeDefinition");
         if profile.element == DamageElement::Normal
             && let Some(ref dt) = fm_damage_type
         {
-            let (_, elem) =
-                read_falloff_and_element(fm_pkg, defaults_pkg, Some(dt.as_str()), DamageElement::Normal, &typer);
+            let (_, elem) = read_falloff_and_element(
+                fm_pkg,
+                fm_index,
+                defaults_pkg,
+                defaults_index,
+                Some(dt.as_str()),
+                DamageElement::Normal,
+                typer,
+            );
             profile.element = elem;
         }
 
@@ -1585,7 +2732,8 @@ pub fn extract_firing_profile_from_package_objects(
 
         if let Some(proj_path) = proj_def_path {
             // Rocket / projectile actor definition (`WEAPON_PROJECTILES.md:60-61`, confirmed live).
-            let pd_fields = read_fields_with_defaults(fm_pkg, defaults_pkg, &proj_path, &typer);
+            let pd_fields =
+                read_fields_with_defaults_indexed(fm_pkg, fm_index, defaults_pkg, defaults_index, &proj_path, typer);
             let raw_speed = prop_init_constant(&pd_fields, "SpeedFormula")
                 .filter(|&s| s > 0.0)
                 .unwrap_or(DEFAULT_ROCKET_SPEED_UU_S);
@@ -1598,24 +2746,31 @@ pub fn extract_firing_profile_from_package_objects(
             {
                 profile.max_lifetime_s = life;
             }
-            let pd_dt = prop_object_path(fm_pkg, &pd_fields, "DefaultDamageTypeDefinition")
+            let pd_dt = prop_object_path(fm_pkg, fm_index, &pd_fields, "DefaultDamageTypeDefinition")
                 .or_else(|| fm_damage_type.clone());
             if profile.element == DamageElement::Normal
                 && let Some(ref dt) = pd_dt
             {
-                let (_, elem) =
-                    read_falloff_and_element(fm_pkg, defaults_pkg, Some(dt.as_str()), DamageElement::Explosive, &typer);
+                let (_, elem) = read_falloff_and_element(
+                    fm_pkg,
+                    fm_index,
+                    defaults_pkg,
+                    defaults_index,
+                    Some(dt.as_str()),
+                    DamageElement::Explosive,
+                    typer,
+                );
                 profile.element = elem;
             }
 
-            let beh_owner = prop_object_path(fm_pkg, &pd_fields, "BehaviorProviderDefinition")
-                .unwrap_or_else(|| proj_path.clone());
-            let bounce_count = find_child_exports_by_class(fm_pkg, &beh_owner, "ProjectileBehavior_Bounce").len();
+            let beh_owner = prop_object_path_cow(fm_pkg, fm_index, &pd_fields, "BehaviorProviderDefinition")
+                .unwrap_or(Cow::Borrowed(proj_path.as_str()));
+            let bounce_count = fm_index.count_child_exports_by_class(&beh_owner, "ProjectileBehavior_Bounce");
             if bounce_count > 0 {
                 let b = u8::try_from(bounce_count).unwrap_or(u8::MAX);
                 profile.max_bounces = profile.max_bounces.saturating_add(b);
             }
-            let explodes = find_child_exports_by_class(fm_pkg, &beh_owner, "Behavior_Explode");
+            let explodes = fm_index.find_child_exports_by_class(&beh_owner, "Behavior_Explode");
             if let Some(exp_path) = explodes.first() {
                 let fallback_elem = if profile.element == DamageElement::Normal {
                     DamageElement::Explosive
@@ -1624,12 +2779,14 @@ pub fn extract_firing_profile_from_package_objects(
                 };
                 profile.impact_splash = Some(extract_splash_from_explode_behavior(
                     fm_pkg,
+                    fm_index,
                     defaults_pkg,
+                    defaults_index,
                     exp_path,
                     pd_dt.as_deref(),
                     fallback_elem,
                     query.card_damage,
-                    &typer,
+                    typer,
                 ));
             }
         } else {
@@ -1654,11 +2811,20 @@ pub fn extract_firing_profile_from_package_objects(
             profile.gravity_scale = 0.0;
 
             // Firing-mode own Behavior_Explode (Torgue gyrojets, Maliwan elemental pistols; `WEAPON_PROJECTILES.md:78`).
-            let explodes = find_child_exports_by_class(fm_pkg, &fm_path, "Behavior_Explode");
+            let explodes = fm_index.find_child_exports_by_class(&fm_path, "Behavior_Explode");
             if let Some(exp_path) = explodes.first() {
-                let override_dt = prop_object_path(fm_pkg, &fm_fields, "ExplosionOverrideDefinition").and_then(|coll| {
-                    resolve_override_explosion_damage_type(fm_pkg, defaults_pkg, &coll, profile.element, &typer)
-                });
+                let override_dt = prop_object_path_cow(fm_pkg, fm_index, &fm_fields, "ExplosionOverrideDefinition")
+                    .and_then(|coll| {
+                        resolve_override_explosion_damage_type(
+                            fm_pkg,
+                            fm_index,
+                            defaults_pkg,
+                            defaults_index,
+                            &coll,
+                            profile.element,
+                            typer,
+                        )
+                    });
                 let dt_path = override_dt.or_else(|| fm_damage_type.clone());
                 let fallback_elem = if profile.element == DamageElement::Normal {
                     DamageElement::Explosive
@@ -1667,12 +2833,14 @@ pub fn extract_firing_profile_from_package_objects(
                 };
                 profile.impact_splash = Some(extract_splash_from_explode_behavior(
                     fm_pkg,
+                    fm_index,
                     defaults_pkg,
+                    defaults_index,
                     exp_path,
                     dt_path.as_deref(),
                     fallback_elem,
                     query.card_damage,
-                    &typer,
+                    typer,
                 ));
             }
         }
@@ -2947,8 +4115,483 @@ mod tests {
         let expected_arc_drop = 0.5 * 1300.0 * t * t;
         assert!(
             ((origin[2] - p_arc.pos[2]) - expected_arc_drop).abs() < 1.0,
-            "Acceleration.Z = -1300 bullet drop expected ~{expected_arc_drop}, got {}",
+            "Acceleration.Z = -1300 bullet drop expected ~{expected_arc_drop:?}, got {:?}",
             origin[2] - p_arc.pos[2]
         );
+    }
+
+    struct TempDirGuard {
+        dir: PathBuf,
+    }
+
+    impl TempDirGuard {
+        fn new(tag: &str) -> Self {
+            static COUNTER: AtomicUsize = AtomicUsize::new(0);
+            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "ow-wfd-{tag}-{}-{seq}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).expect("create synthetic temp dir");
+            Self { dir }
+        }
+
+        fn path(&self) -> &Path {
+            &self.dir
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// Builds a deterministic synthetic `.upk` buffer containing a `Default__WeaponTypeDefinition` archetype,
+    /// `count` diverse `WeaponTypeDefinition` exports (LightBullet, Gyrojet+Splash, Rocket+Bounce+Explode,
+    /// Dahl ADS burst, Tediore throw, Arcing bullet) in non-alphabetical order, plus non-weapon noise exports.
+    /// Varying only `speed_offset` keeps the serialized byte length 100% identical for same-size rewrite tests.
+    fn build_synthetic_multi_weapon_bytes(speed_offset: f32, count: usize) -> Vec<u8> {
+        let mut b = PackageBuilder::new_empty();
+        let cls_wt = b.add_import("Core", "Class", 0, "WeaponTypeDefinition");
+        let cls_fm = b.add_import("Core", "Class", 0, "FiringModeDefinition");
+        let cls_pd = b.add_import("Core", "Class", 0, "ProjectileDefinition");
+        let cls_bp = b.add_import("Core", "Class", 0, "BehaviorProviderDefinition");
+        let cls_exp = b.add_import("Core", "Class", 0, "Behavior_Explode");
+        let cls_spawn = b.add_import("Core", "Class", 0, "Behavior_SpawnProjectile");
+        let cls_bounce = b.add_import("Core", "Class", 0, "ProjectileBehavior_Bounce");
+        let cls_dt = b.add_import("Core", "Class", 0, "WillowDamageTypeDefinition");
+        let cls_noise = b.add_import("Core", "Class", 0, "StaticMesh");
+        let attr_dmg = b.add_import("Engine", "AttributeDefinition", 0, "WeaponDamage");
+        let attr_burst = b.add_import("Engine", "AttributeDefinition", 0, "WeaponAutomaticBurstCount");
+
+        // Class default archetype: exercises Default__WeaponTypeDefinition overlay AND proves catalog skips it.
+        let mut def_wt_tags = Vec::new();
+        def_wt_tags.extend_from_slice(&b.float_tag("Range", 18_500.0));
+        def_wt_tags.extend_from_slice(&b.float_tag("ReloadCompletePercent", 0.72));
+        let def_wt_payload = export_payload(&mut b, &def_wt_tags);
+        b.add_export_with(Export::new(cls_wt, "Default__WeaponTypeDefinition", def_wt_payload));
+
+        // Shared explosive damage type.
+        let mut dt_tags = Vec::new();
+        dt_tags.extend_from_slice(&b.float_tag("MaxDamageRadius", 0.25));
+        dt_tags.extend_from_slice(&b.float_tag("MinDamageRadius", 0.90));
+        dt_tags.extend_from_slice(&b.float_tag("MinDamagePercent", 0.50));
+        dt_tags.extend_from_slice(&b.enum_tag("DamageType", "EDamageType", "DAMAGE_TYPE_Explosive"));
+        let dt_payload = export_payload(&mut b, &dt_tags);
+        let dt_ref = b.add_export_with(Export::new(cls_dt, "SynthSharedExplosiveDmg", dt_payload));
+
+        // Interleave non-weapon noise exports so indexing must filter by class cleanly.
+        for n in 0..12usize {
+            let p = export_payload(&mut b, &[]);
+            b.add_export_with(Export::new(cls_noise, &format!("NoiseMesh_{n:02}"), p));
+        }
+
+        // Non-alphabetical prefixes so ascending export_idx order differs from alphabetical order.
+        const PREFIXES: [&str; 6] = ["WT_Zeta", "WT_Alpha", "WT_Omega", "WT_Beta", "WT_Sigma", "WT_Delta"];
+
+        for i in 0..count {
+            let kind = i % 5;
+            let prefix = PREFIXES[i % PREFIXES.len()];
+            match kind {
+                0 => {
+                    // Omitted FireType -> LightBullet with custom speed and negative AirFriction + nested splash.
+                    let mut fm_tags = Vec::new();
+                    fm_tags.extend_from_slice(&b.float_tag("Speed", 1200.0 + (i as f32) * 50.0 + speed_offset));
+                    fm_tags.extend_from_slice(&b.float_tag("AirFriction", -6.0 - (i % 4) as f32));
+                    fm_tags.extend_from_slice(&b.float_tag("Lifetime", 4.5));
+                    fm_tags.extend_from_slice(&b.object_tag("DamageTypeDefinition", dt_ref));
+                    let fm_payload = export_payload(&mut b, &fm_tags);
+                    let fm_ref = b.add_export_with(Export::new(cls_fm, &format!("FM_Gyro_{i:02}"), fm_payload));
+
+                    let mut exp_tags = Vec::new();
+                    exp_tags.extend_from_slice(&init_data_tag(&mut b, "DamageRadiusFormula", 110.0 + i as f32, 1.0, 0));
+                    exp_tags.extend_from_slice(&init_data_tag(&mut b, "DamageFormula", 0.0, 0.85, attr_dmg));
+                    exp_tags.extend_from_slice(&b.bool_tag("bDisableRadiusDamageFalloff", true));
+                    let exp_payload = export_payload(&mut b, &exp_tags);
+                    let mut exp_ex = Export::new(cls_exp, &format!("GyroExplode_{i:02}"), exp_payload);
+                    exp_ex.outer = fm_ref;
+                    b.add_export_with(exp_ex);
+
+                    let wt_tags = b.object_tag("DefaultFiringModeDefinition", fm_ref);
+                    let wt_payload = export_payload(&mut b, &wt_tags);
+                    b.add_export_with(Export::new(cls_wt, &format!("{prefix}_Torgue_Gun_{i:02}"), wt_payload));
+                }
+                1 => {
+                    // RocketProjectile with BehaviorProviderDefinition -> Behavior_Explode + ProjectileBehavior_Bounce.
+                    let bp_payload = export_payload(&mut b, &[]);
+                    let bp_ref = b.add_export_with(Export::new(cls_bp, &format!("RocketBP_{i:02}"), bp_payload));
+
+                    let mut exp_tags = Vec::new();
+                    exp_tags.extend_from_slice(&init_data_tag(&mut b, "DamageRadiusFormula", 260.0 + i as f32, 1.0, 0));
+                    exp_tags.extend_from_slice(&init_data_tag(&mut b, "MomentumFormula", 8000.0, 1.0, 0));
+                    let exp_payload = export_payload(&mut b, &exp_tags);
+                    let mut exp_ex = Export::new(cls_exp, &format!("RocketExplode_{i:02}"), exp_payload);
+                    exp_ex.outer = bp_ref;
+                    b.add_export_with(exp_ex);
+
+                    let bnc_payload = export_payload(&mut b, &[]);
+                    let mut bnc_ex = Export::new(cls_bounce, &format!("RocketBounce_{i:02}"), bnc_payload);
+                    bnc_ex.outer = bp_ref;
+                    b.add_export_with(bnc_ex);
+
+                    let mut pd_tags = Vec::new();
+                    pd_tags.extend_from_slice(&init_data_tag(
+                        &mut b,
+                        "SpeedFormula",
+                        3000.0 + (i as f32) * 25.0 + speed_offset,
+                        1.0,
+                        0,
+                    ));
+                    pd_tags.extend_from_slice(&b.enum_tag(
+                        "PhysicsMode",
+                        "EPhysics",
+                        if i % 2 == 0 { "PHYS_Projectile" } else { "PHYS_Falling" },
+                    ));
+                    pd_tags.extend_from_slice(&b.float_tag("GravityScaling", 0.75));
+                    pd_tags.extend_from_slice(&b.float_tag("MaxLifespan", 7.0));
+                    pd_tags.extend_from_slice(&b.object_tag("BehaviorProviderDefinition", bp_ref));
+                    let pd_payload = export_payload(&mut b, &pd_tags);
+                    let pd_ref = b.add_export_with(Export::new(cls_pd, &format!("RocketPD_{i:02}"), pd_payload));
+
+                    let mut fm_tags = Vec::new();
+                    fm_tags.extend_from_slice(&b.enum_tag("FireType", "EWillowWeaponFireType", "EWWFT_Rocket"));
+                    fm_tags.extend_from_slice(&b.object_tag("ProjectileDefinition", pd_ref));
+                    let fm_payload = export_payload(&mut b, &fm_tags);
+                    let fm_ref = b.add_export_with(Export::new(cls_fm, &format!("FM_Rocket_{i:02}"), fm_payload));
+
+                    let wt_tags = b.object_tag("DefaultFiringModeDefinition", fm_ref);
+                    let wt_payload = export_payload(&mut b, &wt_tags);
+                    b.add_export_with(Export::new(cls_wt, &format!("{prefix}_Bandit_Launcher_{i:02}"), wt_payload));
+                }
+                2 => {
+                    // Dahl ADS burst via ZoomWeaponAttributeEffects + LightBullet with TraceExtent & PatternLines.
+                    let mut line_fields = Vec::new();
+                    let sp = rotator_bytes(0, -300, 0);
+                    let ep = rotator_bytes(0, 300, 0);
+                    line_fields.extend_from_slice(&b.struct_tag("StartPoint", "Rotator", &sp));
+                    line_fields.extend_from_slice(&b.struct_tag("EndPoint", "Rotator", &ep));
+                    let line_body = tagged_struct(&mut b, &line_fields);
+
+                    let mut fm_tags = Vec::new();
+                    fm_tags.extend_from_slice(&b.float_tag("Speed", 18_000.0 + (i as f32) * 40.0 + speed_offset));
+                    let ext = vector_bytes(16.0, 8.0, 4.0);
+                    fm_tags.extend_from_slice(&b.struct_tag("TraceExtent", "Vector", &ext));
+                    fm_tags.extend_from_slice(&b.array_tag("FiringPatternLines", 1, &line_body));
+                    let fm_payload = export_payload(&mut b, &fm_tags);
+                    let fm_ref = b.add_export_with(Export::new(cls_fm, &format!("FM_Dahl_{i:02}"), fm_payload));
+
+                    let z_eff = attr_effect_body(&mut b, attr_burst, Some("MT_PreAdd"), 3.0, 1.0, 0);
+                    let mut wt_tags = Vec::new();
+                    wt_tags.extend_from_slice(&b.int_tag("AutomaticBurstCount", 1));
+                    wt_tags.extend_from_slice(&b.array_tag("ZoomWeaponAttributeEffects", 1, &z_eff));
+                    wt_tags.extend_from_slice(&b.object_tag("DefaultFiringModeDefinition", fm_ref));
+                    let wt_payload = export_payload(&mut b, &wt_tags);
+                    b.add_export_with(Export::new(cls_wt, &format!("{prefix}_Dahl_Rifle_{i:02}"), wt_payload));
+                }
+                3 => {
+                    // Tediore throw projectile nested under BehaviorProviderDefinition.
+                    let t_bp_payload = export_payload(&mut b, &[]);
+                    let t_bp_ref = b.add_export_with(Export::new(cls_bp, &format!("ThrowBP_{i:02}"), t_bp_payload));
+                    let mut t_exp_tags = Vec::new();
+                    t_exp_tags.extend_from_slice(&init_data_tag(&mut b, "DamageRadiusFormula", 160.0, 1.0, 0));
+                    t_exp_tags.extend_from_slice(&b.bool_tag("bDisableRadiusDamageFalloff", true));
+                    let t_exp_payload = export_payload(&mut b, &t_exp_tags);
+                    let mut t_exp_ex = Export::new(cls_exp, &format!("ThrowExplode_{i:02}"), t_exp_payload);
+                    t_exp_ex.outer = t_bp_ref;
+                    b.add_export_with(t_exp_ex);
+
+                    let mut t_pd_tags = Vec::new();
+                    t_pd_tags.extend_from_slice(&init_data_tag(
+                        &mut b,
+                        "SpeedFormula",
+                        2400.0 + (i as f32) * 10.0 + speed_offset,
+                        1.0,
+                        0,
+                    ));
+                    t_pd_tags.extend_from_slice(&b.enum_tag("PhysicsMode", "EPhysics", "PHYS_Falling"));
+                    t_pd_tags.extend_from_slice(&b.float_tag("GravityScaling", 0.9));
+                    t_pd_tags.extend_from_slice(&b.float_tag("UpwardVelocityBonus", 180.0));
+                    t_pd_tags.extend_from_slice(&b.object_tag("BehaviorProviderDefinition", t_bp_ref));
+                    let t_pd_payload = export_payload(&mut b, &t_pd_tags);
+                    let t_pd_ref = b.add_export_with(Export::new(cls_pd, &format!("Proj_Tediore_{i:02}"), t_pd_payload));
+
+                    let wt_bp_payload = export_payload(&mut b, &[]);
+                    let wt_bp_ref = b.add_export_with(Export::new(cls_bp, &format!("WtTedioreBP_{i:02}"), wt_bp_payload));
+                    let sp_tags = b.object_tag("ProjectileDefinition", t_pd_ref);
+                    let sp_payload = export_payload(&mut b, &sp_tags);
+                    let mut sp_ex = Export::new(cls_spawn, &format!("SpawnThrow_{i:02}"), sp_payload);
+                    sp_ex.outer = wt_bp_ref;
+                    b.add_export_with(sp_ex);
+
+                    let fm_tags = b.float_tag("Speed", 20_000.0 + speed_offset);
+                    let fm_payload = export_payload(&mut b, &fm_tags);
+                    let fm_ref = b.add_export_with(Export::new(cls_fm, &format!("FM_Tediore_{i:02}"), fm_payload));
+
+                    let mut wt_tags = Vec::new();
+                    wt_tags.extend_from_slice(&b.object_tag("DefaultFiringModeDefinition", fm_ref));
+                    wt_tags.extend_from_slice(&b.object_tag("BehaviorProviderDefinition", wt_bp_ref));
+                    let wt_payload = export_payload(&mut b, &wt_tags);
+                    b.add_export_with(Export::new(cls_wt, &format!("{prefix}_Tediore_SMG_{i:02}"), wt_payload));
+                }
+                _ => {
+                    // Arcing LightBullet with constant Acceleration.Z.
+                    let mut fm_tags = Vec::new();
+                    fm_tags.extend_from_slice(&b.float_tag("Speed", 2600.0 + (i as f32) * 30.0 + speed_offset));
+                    let acc = vector_bytes(0.0, 0.0, -900.0);
+                    fm_tags.extend_from_slice(&b.struct_tag("Acceleration", "Vector", &acc));
+                    let fm_payload = export_payload(&mut b, &fm_tags);
+                    let fm_ref = b.add_export_with(Export::new(cls_fm, &format!("FM_Arc_{i:02}"), fm_payload));
+
+                    let wt_tags = b.object_tag("DefaultFiringModeDefinition", fm_ref);
+                    let wt_payload = export_payload(&mut b, &wt_tags);
+                    b.add_export_with(Export::new(cls_wt, &format!("{prefix}_Vladof_Arc_{i:02}"), wt_payload));
+                }
+            }
+        }
+
+        b.build()
+    }
+
+    #[test]
+    fn cached_repeat_extraction_returns_identical_profiles_with_zero_reparse() {
+        let tmp = TempDirGuard::new("cache-hit");
+        let sub = tmp.path().join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let pkg_path = tmp.path().join("SynthCachedWeapons.upk");
+        let raw = build_synthetic_multi_weapon_bytes(0.0, 10);
+        std::fs::write(&pkg_path, &raw).unwrap();
+
+        clear_weapon_firing_cache();
+        Package::clear_load_cache();
+
+        let parse_before = TEST_CATALOG_PARSE_COUNT.load(Ordering::Relaxed);
+        let index_before = TEST_INDEX_BUILD_COUNT.load(Ordering::Relaxed);
+        let prop_before = TEST_PROP_DECODE_COUNT.load(Ordering::Relaxed);
+
+        let cat1 = load_weapon_firing_catalog(&pkg_path).expect("cold catalog load");
+        assert_eq!(cat1.len(), 10, "Default__WeaponTypeDefinition archetype must be skipped");
+        assert_eq!(TEST_CATALOG_PARSE_COUNT.load(Ordering::Relaxed), parse_before + 1);
+        assert_eq!(TEST_INDEX_BUILD_COUNT.load(Ordering::Relaxed), index_before + 1);
+        assert!(TEST_PROP_DECODE_COUNT.load(Ordering::Relaxed) > prop_before);
+
+        let parse_after_cold = TEST_CATALOG_PARSE_COUNT.load(Ordering::Relaxed);
+        let index_after_cold = TEST_INDEX_BUILD_COUNT.load(Ordering::Relaxed);
+        let prop_after_cold = TEST_PROP_DECODE_COUNT.load(Ordering::Relaxed);
+
+        // Repeat call on the exact same path hits the cache with zero re-parse and zero prop re-decoding.
+        let cat2 = load_weapon_firing_catalog(&pkg_path).expect("cached catalog load");
+        assert!(Arc::ptr_eq(&cat1, &cat2), "cached repeat load must share Arc<WeaponFiringCatalog>");
+        assert_eq!(*cat1, *cat2);
+        assert_eq!(TEST_CATALOG_PARSE_COUNT.load(Ordering::Relaxed), parse_after_cold);
+        assert_eq!(TEST_INDEX_BUILD_COUNT.load(Ordering::Relaxed), index_after_cold);
+        assert_eq!(TEST_PROP_DECODE_COUNT.load(Ordering::Relaxed), prop_after_cold);
+
+        // Equivalent unnormalized path (`sub/../SynthCachedWeapons.upk`) normalizes to the same cache key.
+        let alias_path = sub.join("..").join("SynthCachedWeapons.upk");
+        let cat3 = load_weapon_firing_catalog(&alias_path).expect("normalized alias cache hit");
+        assert!(Arc::ptr_eq(&cat1, &cat3), "normalized alias path must hit the same cache entry");
+        assert_eq!(TEST_CATALOG_PARSE_COUNT.load(Ordering::Relaxed), parse_after_cold);
+
+        // Repeat `extract_firing_profile_from_package_objects` on the loaded Package reuses cached index & props.
+        let pkg = Package::load(&pkg_path).unwrap();
+        let wt_path = cat1.entries[0].weapon_type_path.as_str();
+        let q = WeaponPackageQuery::new(wt_path);
+        let prof1 = extract_firing_profile_from_package_objects(&pkg, Some(&pkg), &q);
+        let idx_mid = TEST_INDEX_BUILD_COUNT.load(Ordering::Relaxed);
+        let prop_mid = TEST_PROP_DECODE_COUNT.load(Ordering::Relaxed);
+        let prof2 = extract_firing_profile_from_package_objects(&pkg, Some(&pkg), &q);
+        assert_eq!(prof1, prof2);
+        assert_eq!(prof1, cat1.entries[0].profile);
+        assert_eq!(TEST_INDEX_BUILD_COUNT.load(Ordering::Relaxed), idx_mid, "no index rebuild on repeat");
+        assert_eq!(TEST_PROP_DECODE_COUNT.load(Ordering::Relaxed), prop_mid, "no prop re-decode on repeat");
+
+        // `clear_weapon_firing_cache()` drops cached entries so the next load re-parses cleanly.
+        clear_weapon_firing_cache();
+        let cat4 = load_weapon_firing_catalog(&pkg_path).expect("reload after cache clear");
+        assert!(!Arc::ptr_eq(&cat1, &cat4));
+        assert_eq!(*cat1, *cat4);
+        assert_eq!(TEST_CATALOG_PARSE_COUNT.load(Ordering::Relaxed), parse_after_cold + 1);
+    }
+
+    #[test]
+    fn small_file_same_size_rewrite_invalidates_cache_cleanly() {
+        let tmp = TempDirGuard::new("rewrite");
+        let pkg_path = tmp.path().join("SynthSameSize.upk");
+
+        let bytes_v1 = build_synthetic_multi_weapon_bytes(0.0, 4);
+        let bytes_v2 = build_synthetic_multi_weapon_bytes(3500.0, 4);
+        assert_eq!(
+            bytes_v1.len(),
+            bytes_v2.len(),
+            "synthetic v1 and v2 packages must have identical byte length for same-size rewrite test"
+        );
+        assert_ne!(bytes_v1, bytes_v2, "synthetic v1 and v2 payloads must differ");
+        assert!(
+            (bytes_v1.len() as u64) <= SMALL_FILE_FINGERPRINT_LIMIT,
+            "synthetic fixture must stay within small-file FNV-1a fingerprint limit"
+        );
+
+        clear_weapon_firing_cache();
+        Package::clear_load_cache();
+
+        std::fs::write(&pkg_path, &bytes_v1).unwrap();
+        let parse_before = TEST_CATALOG_PARSE_COUNT.load(Ordering::Relaxed);
+        let cat_v1 = load_weapon_firing_catalog(&pkg_path).expect("load v1");
+        assert_eq!(TEST_CATALOG_PARSE_COUNT.load(Ordering::Relaxed), parse_before + 1);
+        let wt0 = cat_v1.entries[0].weapon_type_path.clone();
+        let speed_v1 = cat_v1.get(&wt0).expect("wt0 in v1").speed_uu_s;
+        assert!((speed_v1 - 1200.0).abs() < 1e-3, "expected v1 speed 1200, got {speed_v1:?}");
+
+        // Immediately overwrite in place with identical size (same NTFS mtime tick, different FNV-1a hash).
+        std::fs::write(&pkg_path, &bytes_v2).unwrap();
+        let cat_v2 = load_weapon_firing_catalog(&pkg_path).expect("load v2 after same-size rewrite");
+        assert!(!Arc::ptr_eq(&cat_v1, &cat_v2), "same-size rewrite must invalidate cached catalog");
+        assert_eq!(TEST_CATALOG_PARSE_COUNT.load(Ordering::Relaxed), parse_before + 2);
+        let speed_v2 = cat_v2.get(&wt0).expect("wt0 in v2").speed_uu_s;
+        assert!(
+            (speed_v2 - 4700.0).abs() < 1e-3,
+            "expected updated v2 speed 4700 after same-size rewrite, got {speed_v2:?}"
+        );
+
+        // Repeat call on v2 hits the cache cleanly with zero re-parse.
+        let cat_v2_repeat = load_weapon_firing_catalog(&pkg_path).expect("cached v2 load");
+        assert!(Arc::ptr_eq(&cat_v2, &cat_v2_repeat));
+        assert_eq!(TEST_CATALOG_PARSE_COUNT.load(Ordering::Relaxed), parse_before + 2);
+
+        // Direct package extraction on freshly loaded v2 also sees the new value without stale index reuse.
+        let pkg_v2 = Package::load(&pkg_path).unwrap();
+        let direct_v2 = extract_firing_profile_from_package_objects(&pkg_v2, Some(&pkg_v2), &WeaponPackageQuery::new(&wt0));
+        assert!((direct_v2.speed_uu_s - 4700.0).abs() < 1e-3);
+        assert_eq!(direct_v2, *cat_v2.get(&wt0).unwrap());
+    }
+
+    #[test]
+    fn parallel_catalog_extraction_matches_sequential_identically() {
+        let raw = build_synthetic_multi_weapon_bytes(0.0, 36);
+        let pkg = Package::from_bytes(PathBuf::from("SynthParallel36.upk"), "SynthParallel36".to_string(), &raw)
+            .expect("parse synthetic 36-weapon package");
+
+        clear_weapon_firing_cache();
+
+        let seq_index = WeaponPackageIndex::build(&pkg);
+        let cat_seq = extract_weapon_firing_catalog_sequential(
+            &pkg,
+            &seq_index,
+            Some(&pkg),
+            Some(&seq_index),
+            firing_typer(),
+        );
+
+        let par_index = WeaponPackageIndex::build(&pkg);
+        let cat_par = extract_weapon_firing_catalog_parallel(
+            &pkg,
+            &par_index,
+            Some(&pkg),
+            Some(&par_index),
+            firing_typer(),
+            4,
+        );
+
+        let cat_pub = extract_weapon_firing_catalog_from_package(&pkg, Some(&pkg));
+
+        assert_eq!(cat_seq.len(), 36, "expected 36 weapon types (archetype excluded)");
+        assert_eq!(cat_par, cat_seq, "parallel catalog extraction must match sequential bit-for-bit");
+        assert_eq!(cat_pub, cat_seq, "public catalog extractor must match sequential bit-for-bit");
+
+        // Entries must be strictly folded in ascending export_idx order (not alphabetical).
+        assert!(
+            cat_par.entries.windows(2).all(|w| w[0].export_idx < w[1].export_idx),
+            "catalog entries must be in strictly ascending export_idx order"
+        );
+        let is_alphabetical = cat_par
+            .entries
+            .windows(2)
+            .all(|w| w[0].weapon_type_path <= w[1].weapon_type_path);
+        assert!(!is_alphabetical, "test fixture should have non-alphabetical export order");
+
+        // Every catalog entry must match direct `extract_firing_profile_from_package_objects` and lookup helpers.
+        for entry in cat_par.iter() {
+            let direct = extract_firing_profile_from_package_objects(
+                &pkg,
+                Some(&pkg),
+                &WeaponPackageQuery::new(&entry.weapon_type_path),
+            );
+            assert_eq!(entry.profile, direct, "profile mismatch for {}", entry.weapon_type_path);
+            assert_eq!(cat_par.get(&entry.weapon_type_path), Some(&entry.profile));
+            let prefixed = format!("{}.{}", pkg.name, entry.weapon_type_path);
+            assert_eq!(cat_par.get(&prefixed), Some(&entry.profile));
+            // Default__WeaponTypeDefinition.Range (18500) and ReloadCompletePercent (0.72) must be inherited.
+            assert!((entry.profile.max_range_uu - 18_500.0).abs() < 1e-6);
+            assert!((entry.profile.reload_complete_percent - 0.72).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn index_queries_bounded_eviction_and_concurrent_access_stay_consistent() {
+        let tmp = TempDirGuard::new("concurrent-bound");
+        clear_weapon_firing_cache();
+        Package::clear_load_cache();
+
+        // Populate more than MAX_CACHED_FIRING_CATALOGS distinct files to verify bounded eviction.
+        let mut paths = Vec::new();
+        for k in 0..(MAX_CACHED_FIRING_CATALOGS + 3) {
+            let p = tmp.path().join(format!("SynthBound_{k:02}.upk"));
+            let raw = build_synthetic_multi_weapon_bytes((k as f32) * 100.0, 2);
+            std::fs::write(&p, &raw).unwrap();
+            let cat = load_weapon_firing_catalog(&p).expect("load bounded catalog");
+            assert_eq!(cat.len(), 2);
+            paths.push(p);
+        }
+        {
+            let guard = firing_catalog_cache().read().unwrap_or_else(|e| e.into_inner());
+            assert!(
+                guard.len() <= MAX_CACHED_FIRING_CATALOGS,
+                "catalog cache exceeded bound: {} > {MAX_CACHED_FIRING_CATALOGS}",
+                guard.len()
+            );
+        }
+
+        // Concurrent readers hitting the same package and index via std::thread::scope return identical results.
+        let shared_path = &paths[paths.len() - 1];
+        let shared_pkg = Package::load(shared_path).unwrap();
+        let expected_cat = load_weapon_firing_catalog(shared_path).unwrap();
+        let expected_wt = expected_cat.entries[0].weapon_type_path.as_str();
+        let expected_prof = &expected_cat.entries[0].profile;
+
+        // Verify direct index queries (path with prefix, class listing, outer children).
+        let idx = WeaponPackageIndex::cached_for_package(&shared_pkg);
+        assert_eq!(idx.export_count(), shared_pkg.exports.len());
+        let wt_idx = idx
+            .find_export(&format!("{}.{expected_wt}", shared_pkg.name))
+            .expect("prefixed find_export");
+        assert_eq!(idx.export_path(wt_idx), Some(expected_wt));
+        assert_eq!(idx.export_outer(wt_idx), Some(0));
+        assert!(idx.child_exports_of_outer(0).contains(&wt_idx));
+        assert_eq!(
+            idx.extract_firing_profile(&shared_pkg, Some(&shared_pkg), Some(&idx), &WeaponPackageQuery::new(expected_wt)),
+            *expected_prof
+        );
+
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _ in 0..4 {
+                handles.push(scope.spawn(|| {
+                    for _ in 0..8 {
+                        let cat = load_weapon_firing_catalog(shared_path).unwrap();
+                        assert_eq!(cat.entries, expected_cat.entries);
+                        let prof = extract_firing_profile_from_package_objects(
+                            &shared_pkg,
+                            Some(&shared_pkg),
+                            &WeaponPackageQuery::new(expected_wt),
+                        );
+                        assert_eq!(&prof, expected_prof);
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().expect("concurrent cache reader panicked");
+            }
+        });
     }
 }
