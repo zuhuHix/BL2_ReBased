@@ -34,7 +34,7 @@ use crate::hud_movie::{
 use crate::inventory::{InventoryDragTarget, InventoryOverlayView};
 use crate::inventory_movie::{BadassRankTabView, MissionLogTabView, StatusMenuTab};
 use crate::loadout::{LoadoutSlot, WeaponFamily};
-use crate::loot::{LootBeamVisual, LootTransformUpdate};
+use crate::loot::{LootBeamVisual, LootPickup3dVisual, LootTransformUpdate};
 use crate::overlay::{
     BossIntroCardView, DialogSubtitleView, DirectionalDamageArc, FloatingDamageView,
     HitmarkerOverlayState, LevelUpBannerState, MinimapOverlayState, OverheadEnemyBarView,
@@ -570,6 +570,27 @@ pub struct Snapshot {
     /// `spawn_helios_flare`, `spawn_cloud_kill`, `spawn_ruin_burst`, `spawn_sweet_release_orbs`;
     /// lane W3-INTEGRATION-HOST, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
     pub maya_vfx_events: Vec<MayaVfxEvent>,
+    /// Visible 3D world dropped & perched container loot pickups for `WorldPickupMeshLayer`
+    /// (lane W5-INT / W5-5; **UNVERIFIED** host presentation).
+    pub loot_pickups_3d: Vec<LootPickup3dVisual>,
+    /// Opening Chapter 1 `Glacial_P` fade-from-white overlay opacity in `0.0..=1.0` (`SeqAct_CameraFade_2`,
+    /// `5.0 s`; lane W5-INT / W5-4; **UNVERIFIED**).
+    pub opening_fade_from_white_alpha: f32,
+    /// True while Claptrap's eye is missing during Chapter 1's `BLINDSIDED` beat (`ToggleEyeOff` -> eye return;
+    /// lane W5-INT / W5-4; **UNVERIFIED**).
+    pub claptrap_blinded: bool,
+    /// Active equipped weapon manufacturer name (e.g. `"Dahl"`, `"Maliwan"`) for per-manufacturer native
+    /// reload clips and `PlayerViewOffset` lookup (lane W5-INT / W5-2; **UNVERIFIED**).
+    pub active_weapon_manufacturer: Option<String>,
+    /// Active equipped weapon's effective reload duration in seconds for native reload clip time-scaling
+    /// (lane W5-INT / W5-2; **UNVERIFIED**).
+    pub active_reload_duration_secs: Option<f32>,
+    /// Smoothed Aim Down Sights blend weight in `0.0..=1.0` driving native `Sight_Idle` / `Sight_Walk_F`
+    /// blending (lane W5-INT / W5-2; **UNVERIFIED**).
+    pub active_ads_blend: f32,
+    /// Grounded horizontal walk speed blend in `0.0..=1.0` driving native `Sight_Idle` -> `Sight_Walk_F`
+    /// blending while aiming (lane W5-INT / W5-2; **UNVERIFIED**).
+    pub active_walk_blend: f32,
 }
 
 /// One-shot Maya Siren Phaselock & 3-tree capstone 3D VFX dispatch event forwarded across the
@@ -721,6 +742,13 @@ impl Default for Snapshot {
             player_sprinting: false,
             hud_booted: true,
             maya_vfx_events: Vec::new(),
+            loot_pickups_3d: Vec::new(),
+            opening_fade_from_white_alpha: 0.0,
+            claptrap_blinded: false,
+            active_weapon_manufacturer: None,
+            active_reload_duration_secs: None,
+            active_ads_blend: 0.0,
+            active_walk_blend: 0.0,
         }
     }
 }
@@ -989,6 +1017,13 @@ impl Simulation for StubWorld {
             player_sprinting: false,
             hud_booted: true,
             maya_vfx_events: Vec::new(),
+            loot_pickups_3d: Vec::new(),
+            opening_fade_from_white_alpha: 0.0,
+            claptrap_blinded: false,
+            active_weapon_manufacturer: None,
+            active_reload_duration_secs: None,
+            active_ads_blend: 0.0,
+            active_walk_blend: 0.0,
         })
     }
 }
@@ -1008,6 +1043,7 @@ const _: fn() = || {
     is_send::<DoorAudioCue>();
     is_send::<WorldAudioCue>();
     is_send::<LootBeamVisual>();
+    is_send::<LootPickup3dVisual>();
     is_send::<LootTransformUpdate>();
     is_send::<MayaVfxEvent>();
     is_send::<VendorOverlayView>();
