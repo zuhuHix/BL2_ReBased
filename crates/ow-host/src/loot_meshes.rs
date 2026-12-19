@@ -29,26 +29,30 @@ use ow_assets::texture::{GpuTexture, read_texture};
 use ow_core::num::{atan2_f64, cos_f64, sin_f64, sqrt_f64};
 use ow_core::{DetMap, DetSet};
 use ow_package::package::Package;
-use ow_package::props::NoArrayTypes;
+use ow_package::props::{self, ArrayScope, ArrayTyper, ElementType, NoArrayTypes, PropValue};
 
 use crate::anim::gpu::{
     DEFAULT_WEAPON_INK_STRENGTH, DEFAULT_WEAPON_RIM_STRENGTH, MAX_BONES, SkinnedMaterialInput,
     SkinnedMaterialSpec, SkinnedMesh, SkinnedSharedPipelines, bind_normals, socket_world_affine,
 };
-use crate::anim::pose::{Skeleton, Wrap};
-use crate::anim::skin::skin_matrices;
+use crate::anim::math as anim_math;
+use crate::anim::pose::{Local, Pose, Skeleton, Wrap};
+use crate::anim::skin::{skin as cpu_skin, skin_matrices};
 use crate::frame::{Affine, Mat4, Placement, ToEngine};
 use crate::gear_visuals::{
     AMMO_PICKUP_DIFFUSE_TEXTURE, CASH_PICKUP_FALLBACK_MESH, CASH_PICKUP_MESH,
     ERIDIUM_PICKUP_DIFFUSE_TEXTURE, GearVisualSpec, HEALTH_VIAL_DIFFUSE_TEXTURE,
     native_skeletal_to_assembled, static_mesh_to_assembled,
 };
-use crate::interact::{LootContainerMeshHint, LootContainerTransformUpdate};
+use crate::interact::{LootContainerKind, LootContainerMeshHint, LootContainerTransformUpdate};
 use crate::loadout::{LoadoutSlot, WeaponFamily};
 use crate::loot::{LootPickup3dKind, LootPickup3dVisual};
-use crate::material::cap_texture_asset_mips;
+use crate::material::{
+    SWITCH_DOME_GREEN_EMISSIVE, SWITCH_DOME_RED_EMISSIVE, cap_texture_asset_mips,
+    decode_mic_static_parameters,
+};
 use crate::play::{GearSlotBuilder, WeaponSlotBuilder};
-use crate::render::Lighting;
+use crate::render::{DEPTH_FORMAT, FRONT_FACE, Lighting};
 use crate::story_actors::{
     STORY_ACTOR_INK_STRENGTH, STORY_ACTOR_RIM_STRENGTH, STORY_ACTOR_SPECULAR_INTENSITY,
     STORY_ACTOR_SPECULAR_POWER, rgba_to_gpu_texture, story_actor_world_matrix,
@@ -78,8 +82,315 @@ pub const MAX_WORLD_PICKUP_DRAW_DIST_UU: f32 = 3_500.0;
 /// Maximum texture dimension uploaded for 3D world pickup meshes (**UNVERIFIED**).
 pub const WORLD_PICKUP_MIP_CAP: u32 = 256;
 
-/// CPU-decoded loot container mesh + cooked normals + diffuse/normal slot textures + cooked
-/// `SkeletalMeshSocket` table + optional opening animation clip.
+/// Opening-progress threshold at which a mechanical loot container's status indicator flips from
+/// closed/lootable green (`< 0.05`) to opened red (`>= 0.05`; **UNVERIFIED** host calibration).
+pub const LOOT_CONTAINER_LED_OPEN_THRESHOLD: f32 = 0.05;
+/// HDR linear BL2 emerald-green emissive drive for closed/lootable mechanical container LEDs
+/// (reuses [`SWITCH_DOME_GREEN_EMISSIVE`]; **UNVERIFIED** host calibration).
+pub const LOOT_CONTAINER_LED_GREEN_EMISSIVE: [f32; 3] = SWITCH_DOME_GREEN_EMISSIVE;
+/// HDR linear BL2 crimson-red emissive drive for opened mechanical container LEDs
+/// (reuses [`SWITCH_DOME_RED_EMISSIVE`]; **UNVERIFIED** host calibration).
+pub const LOOT_CONTAINER_LED_RED_EMISSIVE: [f32; 3] = SWITCH_DOME_RED_EMISSIVE;
+/// Dark anodized gunmetal bezel colour framing bounds-fallback LED indicators (**UNVERIFIED**).
+const LOOT_LED_BEZEL_COLOR: [f32; 3] = [0.045, 0.050, 0.058];
+/// Dark matte mechanical interior cavity liner colour drawn inside opened chests/ammo crates so
+/// looking into the tub never exposes underside gaps or floor bleed (**UNVERIFIED**).
+const LOOT_CAVITY_BACKING_COLOR: [f32; 3] = [0.020, 0.022, 0.026];
+/// Maximum distinct bone-tracked LED indicator quads emitted per mechanical container.
+const MAX_LED_INDICATORS_PER_CONTAINER: usize = 2;
+/// Normal outward standoff (uu) preventing LED indicator quads from z-fighting with container faces.
+const LOOT_LED_SURFACE_OFFSET_UU: f32 = 0.40;
+/// Lowest bind/animated Z dip (uu) treated as an unintended flat-bottom floor clip rather than an
+/// intentional buried skirt/post (such as `BullymongPile`, `Mailbox`, or `HyperionSmallBox`;
+/// **UNVERIFIED** host grounding heuristic).
+const CONTAINER_GROUND_DIP_MIN_Z_UU: f32 = -1.5;
+/// Small upward floor clearance (uu) applied to flat-bottomed containers resting at `z <= 0.05`
+/// to prevent coplanar floor z-fighting (**UNVERIFIED** host grounding heuristic).
+const CONTAINER_FLOOR_CLEARANCE_UU: f32 = 0.15;
+/// Hard ceiling on per-container floor-clearance lift (uu; **UNVERIFIED**).
+const CONTAINER_MAX_GROUND_LIFT_UU: f32 = 2.0;
+
+/// Interactive status-LED colour state for a mechanical loot container (**UNVERIFIED** host
+/// visual stand-in calibrated to BL2's closed-green / opened-red latch indicators).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LootContainerLedState {
+    /// Container is closed / lootable (`open_progress < 0.05`).
+    ClosedGreen,
+    /// Container is opening or opened (`open_progress >= 0.05`).
+    OpenedRed,
+}
+
+impl LootContainerLedState {
+    /// Linear HDR RGB emissive glow for this status-LED state (**UNVERIFIED** calibration).
+    pub const fn emissive_rgb(self) -> [f32; 3] {
+        match self {
+            Self::ClosedGreen => LOOT_CONTAINER_LED_GREEN_EMISSIVE,
+            Self::OpenedRed => LOOT_CONTAINER_LED_RED_EMISSIVE,
+        }
+    }
+
+    /// Returns `true` once the container has entered the opened/red state.
+    pub const fn is_opened(self) -> bool {
+        matches!(self, Self::OpenedRed)
+    }
+}
+
+/// Sanitizes an opening progress value into `[0.0, 1.0]`, treating non-finite inputs as closed
+/// (`0.0`).
+pub fn sanitize_open_fraction(open_progress: f32) -> f32 {
+    if open_progress.is_finite() {
+        open_progress.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Evaluates the green/red status-LED state from container opening progress (`0.0..=1.0`).
+pub fn loot_container_led_state(open_progress: f32) -> LootContainerLedState {
+    if sanitize_open_fraction(open_progress) >= LOOT_CONTAINER_LED_OPEN_THRESHOLD {
+        LootContainerLedState::OpenedRed
+    } else {
+        LootContainerLedState::ClosedGreen
+    }
+}
+
+/// Returns `true` when `hint` represents an interactive mechanical loot container that carries a
+/// green/red status indicator light in Borderlands 2 (excluding organic/trash/non-powered props
+/// such as `BullymongPile`, `Toilet`, `CardboardBox`, and `Dumpster`; **UNVERIFIED**).
+pub const fn loot_container_hint_supports_status_led(hint: LootContainerMeshHint) -> bool {
+    match hint {
+        LootContainerMeshHint::HyperionChest
+        | LootContainerMeshHint::TreasureChest
+        | LootContainerMeshHint::DahlAmmo
+        | LootContainerMeshHint::HyperionAmmo
+        | LootContainerMeshHint::HyperionMinibox
+        | LootContainerMeshHint::HyperionSmallBox
+        | LootContainerMeshHint::StorageLocker
+        | LootContainerMeshHint::StrongBox
+        | LootContainerMeshHint::CashBox
+        | LootContainerMeshHint::Mailbox => true,
+        LootContainerMeshHint::BullymongPile
+        | LootContainerMeshHint::Toilet
+        | LootContainerMeshHint::CardboardBox
+        | LootContainerMeshHint::Dumpster => false,
+    }
+}
+
+/// Returns `true` when a container identified by `(hint, kind)` should display a green/red
+/// mechanical status LED (excludes all `TrashPile` / organic / non-powered containers;
+/// **UNVERIFIED**).
+pub const fn loot_container_supports_status_led(
+    hint: LootContainerMeshHint,
+    kind: LootContainerKind,
+) -> bool {
+    !matches!(kind, LootContainerKind::TrashPile) && loot_container_hint_supports_status_led(hint)
+}
+
+/// Classifies an arbitrary container mesh/actor name as mechanical (gets green/red status LED) vs
+/// organic/non-powered (no LED: piles, skag/bullymong/ice/trash piles, toilets, cardboard,
+/// dumpsters; **UNVERIFIED** host classifier).
+pub fn loot_container_name_supports_status_led(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    const NON_MECHANICAL: [&str; 12] = [
+        "pile",
+        "skag",
+        "bullymong",
+        "stalker",
+        "ice",
+        "bone",
+        "trash",
+        "scrap",
+        "junk",
+        "toilet",
+        "cardboard",
+        "dumpster",
+    ];
+    if NON_MECHANICAL.iter().any(|kw| lower.contains(kw)) {
+        return false;
+    }
+    const MECHANICAL: [&str; 17] = [
+        "chest",
+        "ammo",
+        "locker",
+        "strongbox",
+        "cashbox",
+        "moneybox",
+        "safe",
+        "minibox",
+        "smallbox",
+        "hyperion_misc",
+        "cooler",
+        "fridge",
+        "washing",
+        "laundry",
+        "mailbox",
+        "dahlchest",
+        "lockbox",
+    ];
+    MECHANICAL.iter().any(|kw| lower.contains(kw))
+}
+
+/// Returns `true` for hollow top-opening weapon chests, ammo crates, and lockboxes that benefit
+/// from a dark matte interior cavity backing plate when opened so underside floor gaps never
+/// bleed through (**UNVERIFIED** host polish).
+pub const fn loot_container_supports_cavity_backing(hint: LootContainerMeshHint) -> bool {
+    matches!(
+        hint,
+        LootContainerMeshHint::HyperionChest
+            | LootContainerMeshHint::TreasureChest
+            | LootContainerMeshHint::DahlAmmo
+            | LootContainerMeshHint::HyperionAmmo
+            | LootContainerMeshHint::HyperionMinibox
+            | LootContainerMeshHint::CashBox
+            | LootContainerMeshHint::StrongBox
+    )
+}
+
+/// Axis-aligned local bind-pose bounding box (uu) for a loot container skeletal mesh.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LootLocalAabb {
+    pub min: [f32; 3],
+    pub max: [f32; 3],
+}
+
+impl LootLocalAabb {
+    pub fn center(&self) -> [f32; 3] {
+        [
+            0.5 * (self.min[0] + self.max[0]),
+            0.5 * (self.min[1] + self.max[1]),
+            0.5 * (self.min[2] + self.max[2]),
+        ]
+    }
+
+    pub fn extents(&self) -> [f32; 3] {
+        [
+            (self.max[0] - self.min[0]).max(0.0),
+            (self.max[1] - self.min[1]).max(0.0),
+            (self.max[2] - self.min[2]).max(0.0),
+        ]
+    }
+
+    pub fn is_finite(&self) -> bool {
+        self.min.iter().all(|c| c.is_finite())
+            && self.max.iter().all(|c| c.is_finite())
+            && self.min[0] <= self.max[0]
+            && self.min[1] <= self.max[1]
+            && self.min[2] <= self.max[2]
+    }
+
+    pub fn contains_with_margin(&self, p: [f32; 3], margin: f32) -> bool {
+        if !p.iter().all(|c| c.is_finite()) || !margin.is_finite() || margin < 0.0 {
+            return false;
+        }
+        p[0] >= self.min[0] - margin
+            && p[0] <= self.max[0] + margin
+            && p[1] >= self.min[1] - margin
+            && p[1] <= self.max[1] + margin
+            && p[2] >= self.min[2] - margin
+            && p[2] <= self.max[2] + margin
+    }
+}
+
+/// Computes the finite bind-pose local AABB for `mesh`.
+pub fn mesh_local_aabb(mesh: &SkeletalMesh) -> Option<LootLocalAabb> {
+    let mut min = [f32::INFINITY; 3];
+    let mut max = [f32::NEG_INFINITY; 3];
+    let mut any = false;
+    for v in &mesh.vertices {
+        if v.position.iter().all(|c| c.is_finite()) {
+            any = true;
+            for k in 0..3 {
+                min[k] = min[k].min(v.position[k]);
+                max[k] = max[k].max(v.position[k]);
+            }
+        }
+    }
+    if !any {
+        return None;
+    }
+    let aabb = LootLocalAabb { min, max };
+    aabb.is_finite().then_some(aabb)
+}
+
+/// Bone-tracked local placement for one mechanical loot container status-LED indicator quad
+/// (derived from cooked `p_emissive` / `chan_EmissiveMask` triangles when available, else tightly
+/// fitted to the container's local front-latch AABB face; **UNVERIFIED** host presentation).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LootLedIndicatorSpec {
+    pub bone_idx: usize,
+    pub local_center: [f32; 3],
+    pub local_normal: [f32; 3],
+    pub local_tangent_u: [f32; 3],
+    pub local_tangent_v: [f32; 3],
+    pub half_u: f32,
+    pub half_v: f32,
+    /// When `true`, renders a dark gunmetal bezel slightly behind the glowing lens (used for
+    /// bounds-derived fallback LEDs where no cooked diffuse housing surrounds the indicator).
+    pub draw_bezel: bool,
+}
+
+impl LootLedIndicatorSpec {
+    /// Checks that the indicator frame, extents, and position are finite and tightly bounded to
+    /// `aabb` (within the outward surface standoff margin).
+    pub fn is_finite_and_bounded(&self, aabb: &LootLocalAabb) -> bool {
+        let vec_ok = |v: [f32; 3]| {
+            v.iter().all(|c| c.is_finite()) && {
+                let len = sqrt_f64(
+                    f64::from(v[0]) * f64::from(v[0])
+                        + f64::from(v[1]) * f64::from(v[1])
+                        + f64::from(v[2]) * f64::from(v[2]),
+                );
+                (len - 1.0).abs() < 1e-3
+            }
+        };
+        self.local_center.iter().all(|c| c.is_finite())
+            && vec_ok(self.local_normal)
+            && vec_ok(self.local_tangent_u)
+            && vec_ok(self.local_tangent_v)
+            && self.half_u.is_finite()
+            && self.half_u > 0.0
+            && self.half_v.is_finite()
+            && self.half_v > 0.0
+            && aabb.contains_with_margin(self.local_center, 3.5)
+    }
+}
+
+/// Dark matte interior cavity backing plate inset strictly inside the root tub of a weapon chest
+/// or hollow crate, rendered once `open_fraction >= 0.05` to eliminate underside floor gaps and
+/// sky/terrain bleed (**UNVERIFIED** host polish).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LootCavityBackingSpec {
+    pub bone_idx: usize,
+    pub center: [f32; 3],
+    pub half_x: f32,
+    pub half_y: f32,
+}
+
+impl LootCavityBackingSpec {
+    /// Checks that all four corners of the cavity plate are finite and lie strictly inside `aabb`.
+    pub fn is_finite_and_inside(&self, aabb: &LootLocalAabb) -> bool {
+        if !self.center.iter().all(|c| c.is_finite())
+            || !(self.half_x.is_finite() && self.half_x > 0.0)
+            || !(self.half_y.is_finite() && self.half_y > 0.0)
+        {
+            return false;
+        }
+        let x0 = self.center[0] - self.half_x;
+        let x1 = self.center[0] + self.half_x;
+        let y0 = self.center[1] - self.half_y;
+        let y1 = self.center[1] + self.half_y;
+        let z = self.center[2];
+        x0 >= aabb.min[0]
+            && x1 <= aabb.max[0]
+            && y0 >= aabb.min[1]
+            && y1 <= aabb.max[1]
+            && z >= aabb.min[2]
+            && z <= aabb.max[2]
+    }
+}
+
+/// CPU-decoded loot container mesh + cooked normals + diffuse/normal/emissive slot textures +
+/// cooked `SkeletalMeshSocket` table + optional opening animation clip.
 #[derive(Debug, Clone)]
 pub struct LoadedLootContainerTemplate {
     pub hint: LootContainerMeshHint,
@@ -89,6 +400,10 @@ pub struct LoadedLootContainerTemplate {
     pub normals: Vec<[f32; 3]>,
     pub material_diffuses: Vec<Option<(u32, u32, Vec<u8>)>>,
     pub material_normals: Vec<Option<(u32, u32, Vec<u8>)>>,
+    /// Cooked per-material-slot single-channel emissive mask RGBA buffers decoded from
+    /// `MaterialInstanceConstant` `p_emissive` + `chan_EmissiveMask` when `sw_Emissive` is enabled
+    /// (empty or `None` slots fall back cleanly to bounds-fitted LED indicators; **UNVERIFIED**).
+    pub material_emissives: Vec<Option<(u32, u32, Vec<u8>)>>,
     /// Cooked `SkeletalMeshSocket` attachments decoded from the container `SkeletalMesh` export
     /// (`Ammo1`, `Gun1`, `Shield`, `Grenade`, etc.).
     pub sockets: Vec<SkeletalSocket>,
@@ -217,6 +532,11 @@ pub fn load_loot_container_templates_from_packages(
             &[],
             tfc_dir,
         );
+        let material_emissives = if loot_container_hint_supports_status_led(hint) {
+            extract_material_emissives_for_skeletal_mesh_from_packages(pkgs, &native_mesh, tfc_dir)
+        } else {
+            vec![None; native_mesh.material_paths.len()]
+        };
         let open_clip = find_open_clip(pkgs, &native_mesh.mesh, hint.anim_set_leaves());
         out.insert(
             hint,
@@ -226,6 +546,7 @@ pub fn load_loot_container_templates_from_packages(
                 normals: native_mesh.normals,
                 material_diffuses,
                 material_normals,
+                material_emissives,
                 sockets: native_mesh.sockets,
                 open_clip,
             },
@@ -325,6 +646,797 @@ fn find_open_clip(
         }
     }
     None
+}
+
+struct MicParamArrayTyper;
+
+impl ArrayTyper for MicParamArrayTyper {
+    fn element(&self, _scope: &ArrayScope<'_>, property: &str) -> Option<ElementType> {
+        if property.eq_ignore_ascii_case("TextureParameterValues") {
+            Some(ElementType::Struct("TextureParameterValue".into()))
+        } else if property.eq_ignore_ascii_case("VectorParameterValues") {
+            Some(ElementType::Struct("VectorParameterValue".into()))
+        } else if property.eq_ignore_ascii_case("ScalarParameterValues") {
+            Some(ElementType::Struct("ScalarParameterValue".into()))
+        } else {
+            None
+        }
+    }
+}
+
+/// Extracts per-material-slot single-channel emissive mask RGBA buffers (`[v, v, v, 255]`) from
+/// cooked `MaterialInstanceConstant` `TextureParameterValues["p_emissive"]` +
+/// `StaticComponentMaskParameter["chan_EmissiveMask"]` when `sw_Emissive` is enabled
+/// (**UNVERIFIED** host material extraction).
+fn extract_material_emissives_for_skeletal_mesh_from_packages(
+    pkgs: &[&Package],
+    native_mesh: &NativeSkeletalMesh,
+    tfc_dir: Option<&Path>,
+) -> Vec<Option<(u32, u32, Vec<u8>)>> {
+    let tfc_root = tfc_dir.unwrap_or_else(|| Path::new(""));
+    let mut out = Vec::with_capacity(native_mesh.material_paths.len());
+    for mat_path in &native_mesh.material_paths {
+        let leaf = mat_path.rsplit('.').next().unwrap_or(mat_path);
+        let mut emis_tex_path: Option<String> = None;
+        let mut sw_emissive_disabled = false;
+        let mut chan_mask: Option<[bool; 3]> = None;
+
+        'pkg_search: for &pkg in pkgs {
+            for idx in 1..=pkg.exports.len() {
+                let Ok(exp) = i32::try_from(idx) else { break };
+                if export_class_leaf(pkg, exp).as_deref() != Some("MaterialInstanceConstant") {
+                    continue;
+                }
+                let Ok(path) = pkg.path_of(exp) else { continue };
+                let matched = path.eq_ignore_ascii_case(mat_path)
+                    || path
+                        .rsplit('.')
+                        .next()
+                        .is_some_and(|l| l.eq_ignore_ascii_case(leaf));
+                if !matched {
+                    continue;
+                }
+                let Ok(walked) = props::read_tagged(pkg, exp, 4, &MicParamArrayTyper) else {
+                    continue;
+                };
+                for ent in &walked.entries {
+                    if ent.name.eq_ignore_ascii_case("TextureParameterValues")
+                        && let PropValue::Array(items) = &ent.value
+                    {
+                        for it in items {
+                            if let PropValue::Struct { fields, .. } = it {
+                                let mut param_name = String::new();
+                                let mut obj_ref = 0i32;
+                                for f in fields {
+                                    if f.name.eq_ignore_ascii_case("ParameterName")
+                                        && let PropValue::Name(n) = &f.value
+                                    {
+                                        param_name = n.clone();
+                                    } else if f.name.eq_ignore_ascii_case("ParameterValue")
+                                        && let PropValue::Object(r) = f.value
+                                    {
+                                        obj_ref = r;
+                                    }
+                                }
+                                if param_name.eq_ignore_ascii_case("p_emissive") && obj_ref != 0 {
+                                    emis_tex_path = pkg.path_of(obj_ref).ok();
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Ok(obj) = pkg.object(exp) {
+                    let tail_start = (obj.offset as usize).saturating_add(walked.end);
+                    let end = (obj.offset as usize).saturating_add(obj.size as usize);
+                    if tail_start < end
+                        && end <= pkg.data.len()
+                        && let Ok(sp) =
+                            decode_mic_static_parameters(&pkg.data[tail_start..end], &pkg.names)
+                    {
+                        for (sw_name, val, _) in &sp.switches {
+                            if sw_name.eq_ignore_ascii_case("sw_Emissive") && !*val {
+                                sw_emissive_disabled = true;
+                            }
+                        }
+                        for (mask_name, mask, _) in &sp.component_masks {
+                            if mask_name.eq_ignore_ascii_case("chan_EmissiveMask")
+                                && (mask.r || mask.g || mask.b)
+                            {
+                                chan_mask = Some([mask.r, mask.g, mask.b]);
+                            }
+                        }
+                    }
+                }
+                break 'pkg_search;
+            }
+        }
+
+        if sw_emissive_disabled {
+            out.push(None);
+            continue;
+        }
+        let Some(tex_path) = emis_tex_path else {
+            out.push(None);
+            continue;
+        };
+        let mask_rgb = chan_mask.unwrap_or([true, true, true]);
+        let Some((t_pkg_idx, t_exp)) = find_texture2d_export_in_packages(pkgs, &tex_path) else {
+            out.push(None);
+            continue;
+        };
+        let Ok(tex) = read_texture(pkgs[t_pkg_idx], t_exp, 4, &NoArrayTypes, tfc_root) else {
+            out.push(None);
+            continue;
+        };
+        let Some(mip) = tex.mips.first() else {
+            out.push(None);
+            continue;
+        };
+        if mip.width == 0
+            || mip.height == 0
+            || mip.rgba.len() != (mip.width as usize) * (mip.height as usize) * 4
+        {
+            out.push(None);
+            continue;
+        }
+        let mut mask_rgba = Vec::with_capacity(mip.rgba.len());
+        let mut has_bright = false;
+        for px in mip.rgba.chunks_exact(4) {
+            let mut v = 0u8;
+            if mask_rgb[0] {
+                v = v.max(px[0]);
+            }
+            if mask_rgb[1] {
+                v = v.max(px[1]);
+            }
+            if mask_rgb[2] {
+                v = v.max(px[2]);
+            }
+            // Suppress low-level DXT compression noise outside the painted LED region.
+            let clean = if v < 16 { 0 } else { v };
+            if clean >= 48 {
+                has_bright = true;
+            }
+            mask_rgba.extend_from_slice(&[clean, clean, clean, 255]);
+        }
+        if has_bright {
+            out.push(Some((mip.width, mip.height, mask_rgba)));
+        } else {
+            out.push(None);
+        }
+    }
+    out
+}
+
+fn dot_vec3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross_vec3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn normalize_vec3(v: [f32; 3]) -> Option<[f32; 3]> {
+    if !v.iter().all(|c| c.is_finite()) {
+        return None;
+    }
+    let len = sqrt_f64(
+        f64::from(v[0]) * f64::from(v[0])
+            + f64::from(v[1]) * f64::from(v[1])
+            + f64::from(v[2]) * f64::from(v[2]),
+    );
+    if !(len.is_finite() && len > 1e-6) {
+        return None;
+    }
+    Some([
+        (f64::from(v[0]) / len) as f32,
+        (f64::from(v[1]) / len) as f32,
+        (f64::from(v[2]) / len) as f32,
+    ])
+}
+
+/// Builds a right-handed orthonormal `(tangent_u, tangent_v)` pair perpendicular to unit `normal`.
+fn orthonormal_tangent_basis(normal: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+    let ref_up = if normal[2].abs() < 0.90 {
+        [0.0, 0.0, 1.0]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    let u = normalize_vec3(cross_vec3(ref_up, normal)).unwrap_or([1.0, 0.0, 0.0]);
+    let v = normalize_vec3(cross_vec3(normal, u)).unwrap_or([0.0, 0.0, 1.0]);
+    (u, v)
+}
+
+/// Nominal local front-facing unit normal for a mechanical container's latch/door indicator
+/// (observed across cooked BL2 `Skel_*` loot container meshes; **UNVERIFIED** fallback orientation).
+fn default_front_axis_for_hint(hint: LootContainerMeshHint, extents: [f32; 3]) -> [f32; 3] {
+    let nominal = match hint {
+        LootContainerMeshHint::DahlAmmo
+        | LootContainerMeshHint::HyperionAmmo
+        | LootContainerMeshHint::HyperionMinibox
+        | LootContainerMeshHint::HyperionSmallBox
+        | LootContainerMeshHint::HyperionChest => [1.0, 0.0, 0.0],
+        LootContainerMeshHint::TreasureChest
+        | LootContainerMeshHint::StorageLocker
+        | LootContainerMeshHint::StrongBox
+        | LootContainerMeshHint::CashBox
+        | LootContainerMeshHint::Mailbox => [0.0, 1.0, 0.0],
+        _ => [1.0, 0.0, 0.0],
+    };
+    if nominal[0] > 0.5 && extents[0] < 1e-3 && extents[1] >= 1e-3 {
+        [0.0, 1.0, 0.0]
+    } else if nominal[1] > 0.5 && extents[1] < 1e-3 && extents[0] >= 1e-3 {
+        [1.0, 0.0, 0.0]
+    } else {
+        nominal
+    }
+}
+
+/// Derives up to [`MAX_LED_INDICATORS_PER_CONTAINER`] bone-tracked local status-LED placements for
+/// `mesh`. Prefers exact 3D UV-projected clusters from cooked `material_emissives` when present,
+/// falling back cleanly to a tightly bounded front-latch placement derived from container local
+/// AABB & facing axis (**UNVERIFIED** host calibration).
+pub fn derive_led_indicators(
+    hint: LootContainerMeshHint,
+    mesh: &SkeletalMesh,
+    material_emissives: &[Option<(u32, u32, Vec<u8>)>],
+) -> Vec<LootLedIndicatorSpec> {
+    if !loot_container_hint_supports_status_led(hint) || mesh.bones.is_empty() {
+        return Vec::new();
+    }
+    let Some(aabb) = mesh_local_aabb(mesh) else {
+        return Vec::new();
+    };
+    let ext = aabb.extents();
+    let min_dim = ext[0].min(ext[1]).min(ext[2]).max(4.0);
+
+    // Stage 1: Project bright cooked `p_emissive` / `chan_EmissiveMask` pixels onto mesh triangles
+    // in UV space to find the exact artist-authored LED bone(s), centroid(s), and outward normal(s).
+    let mut hits_by_bone: DetMap<usize, Vec<([f32; 3], [f32; 3])>> = DetMap::new();
+    for (slot_idx, opt) in material_emissives.iter().enumerate() {
+        let Some((w, h, rgba)) = opt.as_ref() else {
+            continue;
+        };
+        let (wu, hu) = (*w as usize, *h as usize);
+        if wu == 0 || hu == 0 || rgba.len() != wu * hu * 4 {
+            continue;
+        }
+        let mut bright_uvs: Vec<(f32, f32)> = Vec::new();
+        for y in 0..hu {
+            for x in 0..wu {
+                let val = rgba[(y * wu + x) * 4];
+                if val >= 64 {
+                    let u = (x as f32 + 0.5) / (wu as f32);
+                    let v = (y as f32 + 0.5) / (hu as f32);
+                    bright_uvs.push((u, v));
+                }
+            }
+        }
+        if bright_uvs.is_empty() {
+            continue;
+        }
+        let step = (bright_uvs.len() / 220).max(1);
+        for sec in &mesh.sections {
+            if sec.material != slot_idx {
+                continue;
+            }
+            let start = sec.first_index;
+            let end = start.saturating_add(sec.triangle_count.saturating_mul(3));
+            let Some(sec_indices) = mesh.indices.get(start..end) else {
+                continue;
+            };
+            for &(pu, pv) in bright_uvs.iter().step_by(step) {
+                for tri in sec_indices.chunks_exact(3) {
+                    let (Some(v0), Some(v1), Some(v2)) = (
+                        mesh.vertices.get(tri[0] as usize),
+                        mesh.vertices.get(tri[1] as usize),
+                        mesh.vertices.get(tri[2] as usize),
+                    ) else {
+                        continue;
+                    };
+                    if !v0.uv[0].is_finite()
+                        || !v0.uv[1].is_finite()
+                        || !v1.uv[0].is_finite()
+                        || !v1.uv[1].is_finite()
+                        || !v2.uv[0].is_finite()
+                        || !v2.uv[1].is_finite()
+                    {
+                        continue;
+                    }
+                    let a = [v0.uv[0].rem_euclid(1.0), v0.uv[1].rem_euclid(1.0)];
+                    let b = [v1.uv[0].rem_euclid(1.0), v1.uv[1].rem_euclid(1.0)];
+                    let c = [v2.uv[0].rem_euclid(1.0), v2.uv[1].rem_euclid(1.0)];
+                    let d1 = (pu - b[0]) * (a[1] - b[1]) - (a[0] - b[0]) * (pv - b[1]);
+                    let d2 = (pu - c[0]) * (b[1] - c[1]) - (b[0] - c[0]) * (pv - c[1]);
+                    let d3 = (pu - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (pv - a[1]);
+                    let has_neg = d1 < 0.0 || d2 < 0.0 || d3 < 0.0;
+                    let has_pos = d1 > 0.0 || d2 > 0.0 || d3 > 0.0;
+                    if has_neg && has_pos {
+                        continue;
+                    }
+                    let area = (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]);
+                    if !area.is_finite() || area.abs() <= 1e-8 {
+                        continue;
+                    }
+                    let bu = ((b[0] - pu) * (c[1] - pv) - (c[0] - pu) * (b[1] - pv)) / area;
+                    let bv = ((c[0] - pu) * (a[1] - pv) - (a[0] - pu) * (c[1] - pv)) / area;
+                    let bw = 1.0 - bu - bv;
+                    let p = [
+                        bu * v0.position[0] + bv * v1.position[0] + bw * v2.position[0],
+                        bu * v0.position[1] + bv * v1.position[1] + bw * v2.position[1],
+                        bu * v0.position[2] + bv * v1.position[2] + bw * v2.position[2],
+                    ];
+                    if !p.iter().all(|c| c.is_finite()) {
+                        continue;
+                    }
+                    let e1 = [
+                        v1.position[0] - v0.position[0],
+                        v1.position[1] - v0.position[1],
+                        v1.position[2] - v0.position[2],
+                    ];
+                    let e2 = [
+                        v2.position[0] - v0.position[0],
+                        v2.position[1] - v0.position[1],
+                        v2.position[2] - v0.position[2],
+                    ];
+                    // UE3 triangle winding reverses the cross product for outward normals.
+                    let raw_n = cross_vec3(e2, e1);
+                    let Some(nrm) = normalize_vec3(raw_n) else {
+                        continue;
+                    };
+                    if nrm[2] < -0.65 {
+                        continue;
+                    }
+                    let dom_bone = v0
+                        .influences
+                        .iter()
+                        .max_by(|ia, ib| ia.weight.total_cmp(&ib.weight))
+                        .map(|inf| inf.bone)
+                        .filter(|&bi| bi < mesh.bones.len())
+                        .unwrap_or(0);
+                    hits_by_bone.entry(dom_bone).or_default().push((p, nrm));
+                }
+            }
+        }
+    }
+
+    if !hits_by_bone.is_empty() {
+        let mut ranked_bones: Vec<(usize, Vec<([f32; 3], [f32; 3])>)> =
+            hits_by_bone.into_iter().collect();
+        ranked_bones.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
+
+        let top_hits = ranked_bones[0].1.len();
+        let mut cooked_specs: Vec<LootLedIndicatorSpec> = Vec::new();
+        for (bone_idx, hits) in ranked_bones {
+            if cooked_specs.len() >= MAX_LED_INDICATORS_PER_CONTAINER {
+                break;
+            }
+            if !cooked_specs.is_empty() && hits.len() * 4 < top_hits {
+                continue;
+            }
+            let mut sum_n = [0.0f32; 3];
+            for &(_, n) in &hits {
+                sum_n[0] += n[0];
+                sum_n[1] += n[1];
+                sum_n[2] += n[2];
+            }
+            let avg_n = normalize_vec3(sum_n).unwrap_or_else(|| {
+                let c = aabb.center();
+                let p0 = hits[0].0;
+                normalize_vec3([p0[0] - c[0], p0[1] - c[1], p0[2] - c[2]])
+                    .unwrap_or_else(|| default_front_axis_for_hint(hint, ext))
+            });
+            let aligned: Vec<[f32; 3]> = hits
+                .iter()
+                .filter(|&&(_, n)| dot_vec3(n, avg_n) >= 0.30)
+                .map(|&(p, _)| p)
+                .collect();
+            let pts: Vec<[f32; 3]> = if aligned.is_empty() {
+                hits.iter().map(|&(p, _)| p).collect()
+            } else {
+                aligned
+            };
+            let inv_n = 1.0 / (pts.len() as f32);
+            let mut centroid = [0.0f32; 3];
+            for &p in &pts {
+                centroid[0] += p[0] * inv_n;
+                centroid[1] += p[1] * inv_n;
+                centroid[2] += p[2] * inv_n;
+            }
+            let (tu, tv) = orthonormal_tangent_basis(avg_n);
+            let (mut min_u, mut max_u) = (f32::INFINITY, f32::NEG_INFINITY);
+            let (mut min_v, mut max_v) = (f32::INFINITY, f32::NEG_INFINITY);
+            let mut max_dn = 0.0f32;
+            for &p in &pts {
+                let d = [p[0] - centroid[0], p[1] - centroid[1], p[2] - centroid[2]];
+                let pu = dot_vec3(d, tu);
+                let pv = dot_vec3(d, tv);
+                let pn = dot_vec3(d, avg_n);
+                min_u = min_u.min(pu);
+                max_u = max_u.max(pu);
+                min_v = min_v.min(pv);
+                max_v = max_v.max(pv);
+                if pn.is_finite() {
+                    max_dn = max_dn.max(pn);
+                }
+            }
+            let outward_push = max_dn.clamp(0.0, 1.8) + LOOT_LED_SURFACE_OFFSET_UU;
+            let local_center = [
+                centroid[0] + avg_n[0] * outward_push,
+                centroid[1] + avg_n[1] * outward_push,
+                centroid[2] + avg_n[2] * outward_push,
+            ];
+            let span_u = (max_u - min_u).max(0.0);
+            let span_v = (max_v - min_v).max(0.0);
+            let min_hu = (min_dim * 0.030).clamp(0.75, 1.6);
+            let max_hu = (min_dim * 0.14).clamp(2.0, 4.5);
+            let min_hv = (min_dim * 0.020).clamp(0.50, 1.1);
+            let max_hv = (min_dim * 0.08).clamp(1.3, 2.5);
+            let half_u = (0.5 * span_u).clamp(min_hu, max_hu);
+            let half_v = (0.5 * span_v).clamp(min_hv, max_hv);
+            let spec = LootLedIndicatorSpec {
+                bone_idx,
+                local_center,
+                local_normal: avg_n,
+                local_tangent_u: tu,
+                local_tangent_v: tv,
+                half_u,
+                half_v,
+                draw_bezel: false,
+            };
+            if !spec.is_finite_and_bounded(&aabb) {
+                continue;
+            }
+            let too_close = cooked_specs.iter().any(|prev| {
+                let dx = prev.local_center[0] - spec.local_center[0];
+                let dy = prev.local_center[1] - spec.local_center[1];
+                let dz = prev.local_center[2] - spec.local_center[2];
+                dx * dx + dy * dy + dz * dz < 36.0
+            });
+            if !too_close {
+                cooked_specs.push(spec);
+            }
+        }
+        if !cooked_specs.is_empty() {
+            return cooked_specs;
+        }
+    }
+
+    // Stage 2: Deterministic front-latch fallback tightly fitted to local AABB & facing axis.
+    let front_axis = default_front_axis_for_hint(hint, ext);
+    let (tu, tv) = orthonormal_tangent_basis(front_axis);
+    let latch_z_frac = match hint {
+        LootContainerMeshHint::StorageLocker | LootContainerMeshHint::StrongBox => 0.58,
+        _ => 0.62,
+    };
+    let center = aabb.center();
+    let latch_z = aabb.min[2] + ext[2] * latch_z_frac;
+    let local_center = if front_axis[0] > 0.5 {
+        [aabb.max[0] + LOOT_LED_SURFACE_OFFSET_UU, center[1], latch_z]
+    } else {
+        [center[0], aabb.max[1] + LOOT_LED_SURFACE_OFFSET_UU, latch_z]
+    };
+    let horiz_face = if front_axis[0] > 0.5 { ext[1] } else { ext[0] };
+    let half_u = (horiz_face * 0.055)
+        .clamp(0.6, 3.0)
+        .min((horiz_face * 0.35).max(0.25));
+    let half_v = (ext[2] * 0.040)
+        .clamp(0.4, 1.5)
+        .min((ext[2] * 0.25).max(0.20));
+    let bone_idx = if matches!(
+        hint,
+        LootContainerMeshHint::StorageLocker | LootContainerMeshHint::StrongBox
+    ) {
+        mesh.bones
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find(|(_, b)| b.name.to_ascii_lowercase().contains("door"))
+            .map(|(i, _)| i)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let spec = LootLedIndicatorSpec {
+        bone_idx,
+        local_center,
+        local_normal: front_axis,
+        local_tangent_u: tu,
+        local_tangent_v: tv,
+        half_u,
+        half_v,
+        draw_bezel: true,
+    };
+    if spec.is_finite_and_bounded(&aabb) {
+        vec![spec]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Derives a dark matte interior cavity backing plate inset inside the root/base tub of weapon
+/// chests, ammo crates, and hollow lockboxes so opening never reveals underside floor gaps or
+/// bright sky/terrain bleed (**UNVERIFIED** host polish).
+pub fn derive_cavity_backing(
+    hint: LootContainerMeshHint,
+    mesh: &SkeletalMesh,
+    skeleton: &Skeleton,
+    sockets: &[SkeletalSocket],
+) -> Option<LootCavityBackingSpec> {
+    if !loot_container_supports_cavity_backing(hint) || mesh.bones.is_empty() {
+        return None;
+    }
+    let aabb = mesh_local_aabb(mesh)?;
+    let mut root_pts: Vec<[f32; 3]> = mesh
+        .vertices
+        .iter()
+        .filter(|v| {
+            v.position.iter().all(|c| c.is_finite())
+                && v.influences.iter().any(|inf| inf.bone == 0 && inf.weight >= 0.5)
+        })
+        .map(|v| v.position)
+        .collect();
+    if root_pts.len() < 3 {
+        root_pts = mesh
+            .vertices
+            .iter()
+            .filter(|v| v.position.iter().all(|c| c.is_finite()))
+            .map(|v| v.position)
+            .collect();
+    }
+    if root_pts.len() < 3 {
+        return None;
+    }
+    let (mut bmin, mut bmax) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+    for &p in &root_pts {
+        for k in 0..3 {
+            bmin[k] = bmin[k].min(p[k]);
+            bmax[k] = bmax[k].max(p[k]);
+        }
+    }
+    let span_x = bmax[0] - bmin[0];
+    let span_y = bmax[1] - bmin[1];
+    let span_z = bmax[2] - bmin[2];
+    if !(span_x >= 4.0 && span_y >= 4.0 && span_z >= 4.0) {
+        return None;
+    }
+    // Use lower-body vertices (`z <= bmin[2] + 0.65 * span_z`) for the horizontal inset so flared
+    // upper rims never widen the interior backing outside tapered chest side walls.
+    let low_cutoff = bmin[2] + span_z * 0.65;
+    let (mut lmin_x, mut lmax_x) = (f32::INFINITY, f32::NEG_INFINITY);
+    let (mut lmin_y, mut lmax_y) = (f32::INFINITY, f32::NEG_INFINITY);
+    let mut low_count = 0usize;
+    for &p in &root_pts {
+        if p[2] <= low_cutoff {
+            lmin_x = lmin_x.min(p[0]);
+            lmax_x = lmax_x.max(p[0]);
+            lmin_y = lmin_y.min(p[1]);
+            lmax_y = lmax_y.max(p[1]);
+            low_count += 1;
+        }
+    }
+    let (fx_min, fx_max, fy_min, fy_max) = if low_count >= 3 && (lmax_x - lmin_x) >= 3.0 && (lmax_y - lmin_y) >= 3.0 {
+        (lmin_x, lmax_x, lmin_y, lmax_y)
+    } else {
+        (bmin[0], bmax[0], bmin[1], bmax[1])
+    };
+    let cx = 0.5 * (fx_min + fx_max);
+    let cy = 0.5 * (fy_min + fy_max);
+    // 18% inset on each side (`64%` span) avoids bevel/wall poke-through while sealing the tub floor.
+    let half_x = ((fx_max - fx_min) * 0.32).max(1.0);
+    let half_y = ((fy_max - fy_min) * 0.32).max(1.0);
+    let floor_base = bmin[2].max(0.0);
+    let mut z = floor_base + (span_z * 0.14).clamp(1.0, 5.5);
+
+    // Keep the dark backing strictly beneath any bind-pose loot sockets so perched items never clip.
+    let bind_pose = skeleton.bind_pose();
+    let mut min_socket_z = f32::INFINITY;
+    for sock in sockets {
+        let rel = Placement::new(
+            sock.relative_location,
+            sock.relative_rotation,
+            1.0,
+            sock.relative_scale,
+        );
+        let identity = Affine {
+            rows: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            translation: [0.0, 0.0, 0.0],
+        };
+        if let Some(local_sock) =
+            socket_world_affine(skeleton, &bind_pose, &identity, &sock.bone_name, &rel)
+        {
+            let sz = local_sock.translation[2] as f32;
+            if sz.is_finite() && sz > bmin[2] + 2.0 {
+                min_socket_z = min_socket_z.min(sz);
+            }
+        }
+    }
+    if min_socket_z.is_finite() {
+        z = z.min(min_socket_z - 2.0);
+    }
+    z = z.clamp(bmin[2] + 0.4, bmin[2] + span_z * 0.55);
+    let spec = LootCavityBackingSpec {
+        bone_idx: 0,
+        center: [cx, cy, z],
+        half_x,
+        half_y,
+    };
+    spec.is_finite_and_inside(&aabb).then_some(spec)
+}
+
+fn axis_angle_quat(axis: [f64; 3], angle_rad: f64) -> Option<anim_math::Quat> {
+    if !angle_rad.is_finite() || !axis.iter().all(|c| c.is_finite()) {
+        return None;
+    }
+    let half = 0.5 * angle_rad;
+    let s = sin_f64(half);
+    let c = cos_f64(half);
+    anim_math::normalize([axis[0] * s, axis[1] * s, axis[2] * s, c])
+}
+
+/// Evaluates a container's pose and model-space bone skin matrices at `open_fraction` in
+/// `0.0..=1.0`.
+///
+/// Uses cooked `open_clip` bone animations faithfully whenever available (with finite-matrix
+/// validation), and falls back cleanly to a bounded procedural hinge rotation on lid/door/flap/
+/// shell bones when `open_clip` is absent so clip-less containers never stay frozen or emit NaNs
+/// (**UNVERIFIED** fallback lid-hinge kinematics).
+pub fn evaluate_container_pose(
+    skeleton: &Skeleton,
+    open_clip: Option<&(BoundClip, f32)>,
+    hint: LootContainerMeshHint,
+    open_fraction: f32,
+    lid_pitch_rad: f32,
+) -> (Pose, Vec<Affine>) {
+    let frac = sanitize_open_fraction(open_fraction);
+    if let Some((clip, dur)) = open_clip
+        && dur.is_finite()
+        && *dur >= 0.0
+    {
+        let t = f64::from(frac) * f64::from(*dur);
+        if let Ok(pose) = skeleton.sample(clip, t, Wrap::Clamp) {
+            let mats = skin_matrices(skeleton, &pose);
+            if mats.iter().all(Affine::is_finite) {
+                return (pose, mats);
+            }
+        }
+    }
+
+    let bind = skeleton.bind_pose();
+    if open_clip.is_some() || frac <= 1e-4 || skeleton.bone_count() <= 1 {
+        let mats = skin_matrices(skeleton, &bind);
+        return (bind, mats);
+    }
+
+    let angle_rad = if lid_pitch_rad.is_finite() && lid_pitch_rad > 0.0 {
+        f64::from(lid_pitch_rad.clamp(0.0, 2.35))
+    } else {
+        f64::from(frac) * 1.65
+    };
+    let mut locals: Vec<Local> = skeleton.bind.clone();
+    let mut rotated_any = false;
+    for (bone_idx, name) in skeleton.names.iter().enumerate().skip(1) {
+        let lower = name.to_ascii_lowercase();
+        let is_door = lower.contains("door");
+        let is_lid_or_shell = lower.contains("lid")
+            || lower.contains("top")
+            || lower.contains("cover")
+            || lower.contains("flap")
+            || lower.contains("shell");
+        if !is_door && !is_lid_or_shell {
+            continue;
+        }
+        let (axis, sign) = if is_door {
+            ([0.0, 0.0, 1.0], 1.0)
+        } else {
+            let x_facing = matches!(
+                hint,
+                LootContainerMeshHint::DahlAmmo
+                    | LootContainerMeshHint::HyperionAmmo
+                    | LootContainerMeshHint::HyperionMinibox
+                    | LootContainerMeshHint::HyperionSmallBox
+                    | LootContainerMeshHint::HyperionChest
+            );
+            let axis = if x_facing {
+                // (-Y) x (+X) = +Z so a positive angle lifts a +X-facing lid upward.
+                [0.0, -1.0, 0.0]
+            } else {
+                // (+X) x (+Y) = +Z so a positive angle lifts a +Y-facing lid upward.
+                [1.0, 0.0, 0.0]
+            };
+            let is_left_split = lower.contains("left")
+                || lower.starts_with("l_")
+                || lower.ends_with("_l");
+            let sign = if is_left_split { -1.0 } else { 1.0 };
+            (axis, sign)
+        };
+        if let Some(delta_q) = axis_angle_quat(axis, sign * angle_rad)
+            && let Some(next_q) = anim_math::normalize(anim_math::mul(locals[bone_idx].rotation, delta_q))
+        {
+            locals[bone_idx].rotation = next_q;
+            rotated_any = true;
+        }
+    }
+    if rotated_any
+        && let Ok(pose) = skeleton.pose_from_locals(locals)
+    {
+        let mats = skin_matrices(skeleton, &pose);
+        if mats.iter().all(Affine::is_finite) {
+            return (pose, mats);
+        }
+    }
+    let mats = skin_matrices(skeleton, &bind);
+    (bind, mats)
+}
+
+/// Computes a small bounded upward floor-clearance lift (uu) for flat-bottomed loot containers
+/// whose base or opening shells dip slightly below `z = 0` (`[-1.5, 0.05] uu`) to eliminate
+/// underside clipping and floor z-fighting, while leaving containers with intentionally buried
+/// posts/skirts (`min_z < -1.5 uu`, e.g. `BullymongPile`, `Mailbox`, `HyperionSmallBox`)
+/// completely untouched (**UNVERIFIED** host grounding polish).
+pub fn container_ground_lift_z_uu(
+    mesh: &SkeletalMesh,
+    skeleton: &Skeleton,
+    open_clip: Option<&(BoundClip, f32)>,
+    hint: LootContainerMeshHint,
+) -> f32 {
+    let mut min_z = f32::INFINITY;
+    for sample_frac in [0.0_f32, 0.5_f32, 1.0_f32] {
+        let (_, mats) = evaluate_container_pose(skeleton, open_clip, hint, sample_frac, 0.0);
+        if let Ok(pts) = cpu_skin(mesh, &mats) {
+            for p in pts {
+                if p[2].is_finite() {
+                    min_z = min_z.min(p[2]);
+                }
+            }
+        }
+    }
+    if !min_z.is_finite() {
+        for v in &mesh.vertices {
+            if v.position[2].is_finite() {
+                min_z = min_z.min(v.position[2]);
+            }
+        }
+    }
+    if !min_z.is_finite() || min_z < CONTAINER_GROUND_DIP_MIN_Z_UU || min_z > 0.05 {
+        return 0.0;
+    }
+    ((-min_z).max(0.0) + CONTAINER_FLOOR_CLEARANCE_UU).clamp(0.0, CONTAINER_MAX_GROUND_LIFT_UU)
+}
+
+/// Transforms a bind-space point `local_p` through bone skin matrix `skin_mat` and actor
+/// `world_mat`, returning `None` if any resulting coordinate is non-finite.
+pub fn transform_local_point_with_skin(
+    world_mat: &Mat4,
+    skin_mat: &Mat4,
+    local_p: [f32; 3],
+) -> Option<[f32; 3]> {
+    if !local_p.iter().all(|c| c.is_finite()) {
+        return None;
+    }
+    let skinned = skin_mat.apply([local_p[0], local_p[1], local_p[2], 1.0]);
+    let world = world_mat.apply([skinned[0], skinned[1], skinned[2], 1.0]);
+    let out = [world[0], world[1], world[2]];
+    out.iter().all(|c| c.is_finite()).then_some(out)
+}
+
+/// Transforms a bind-space direction vector `local_d` through `skin_mat` and `world_mat` and
+/// unit-normalizes it, returning `None` if degenerate or non-finite.
+pub fn transform_local_dir_with_skin(
+    world_mat: &Mat4,
+    skin_mat: &Mat4,
+    local_d: [f32; 3],
+) -> Option<[f32; 3]> {
+    if !local_d.iter().all(|c| c.is_finite()) {
+        return None;
+    }
+    let skinned = skin_mat.apply([local_d[0], local_d[1], local_d[2], 0.0]);
+    let world = world_mat.apply([skinned[0], skinned[1], skinned[2], 0.0]);
+    normalize_vec3([world[0], world[1], world[2]])
 }
 
 fn fallback_color_for_hint(hint: LootContainerMeshHint) -> [f32; 3] {
@@ -800,6 +1912,383 @@ fn prepare_cached_material_specs(
         .collect()
 }
 
+const LOOT_OVERLAY_VERTEX_BYTES: usize = 40;
+const LOOT_OVERLAY_UNIFORM_BYTES: usize = 192;
+/// Worst-case vertices per visible loot container: up to 2 LEDs (bezel + lens = 12 verts each) +
+/// 1 dark interior cavity backing quad (6 verts) = 30 vertices.
+const MAX_OVERLAY_VERTS_PER_CONTAINER: usize = MAX_LED_INDICATORS_PER_CONTAINER * 12 + 6;
+/// Pre-allocated GPU overlay vertex capacity across all [`MAX_VISIBLE_LOOT_CONTAINERS`] containers
+/// (allocated ONCE per target format so per-frame updates perform zero GPU allocations).
+const MAX_LOOT_OVERLAY_VERTICES: usize = MAX_VISIBLE_LOOT_CONTAINERS * MAX_OVERLAY_VERTS_PER_CONTAINER;
+
+const LOOT_OVERLAY_SHADER: &str = r#"
+struct OverlayGlobals {
+    view_proj: mat4x4<f32>,
+    // xyz = sun dir, w = fog_start
+    sun_dir: vec4<f32>,
+    // xyz = sun linear rgb, w = fog_end
+    sun: vec4<f32>,
+    // xyz = sky upper rgb, w = fog_max_opacity
+    sky_upper: vec4<f32>,
+    // xyz = sky lower rgb, w = fog_height
+    sky_lower: vec4<f32>,
+    // x = exposure, y = fog_density, z = fog_height_falloff, w = fog_inscatter_strength
+    params: vec4<f32>,
+    // xyz = camera world eye (uu), w = 1.0
+    camera_pos: vec4<f32>,
+    // xyz = fog linear rgb, w = fog_extinction_distance
+    fog_color: vec4<f32>,
+    // x = is_slab (0/1), y/z/w = reserved
+    fog_flags: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> globals: OverlayGlobals;
+
+struct VsOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) color_mode: vec4<f32>,
+};
+
+@vertex
+fn vs_main(
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) color_mode: vec4<f32>,
+) -> VsOut {
+    var out: VsOut;
+    out.clip = globals.view_proj * vec4<f32>(position, 1.0);
+    out.world_pos = position;
+    out.normal = normal;
+    out.color_mode = color_mode;
+    return out;
+}
+
+@fragment
+fn fs_main(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    var rgb: vec3<f32>;
+    if (in.color_mode.a >= 0.5) {
+        // HDR unlit mechanical status LED (BL2 closed green / opened red; UNVERIFIED).
+        rgb = max(in.color_mode.rgb, vec3<f32>(0.0));
+    } else {
+        // Lit dark matte bezel or opened-chest dark interior cavity liner.
+        let n_len = length(in.normal);
+        var n = select(vec3<f32>(0.0, 0.0, 1.0), in.normal / n_len, n_len > 1e-6);
+        if (!front) {
+            n = -n;
+        }
+        let sun_len = length(globals.sun_dir.xyz);
+        var sun_term = vec3<f32>(0.0);
+        if (sun_len > 1e-6) {
+            let sun_u = globals.sun_dir.xyz / sun_len;
+            sun_term = globals.sun.rgb * max(dot(n, sun_u), 0.0);
+        }
+        let up_t = 0.5 * n.z + 0.5;
+        let down_t = 0.5 - 0.5 * n.z;
+        let sky = (up_t * up_t) * globals.sky_upper.rgb + (down_t * down_t) * globals.sky_lower.rgb;
+        rgb = max(in.color_mode.rgb, vec3<f32>(0.0)) * (sky + sun_term) * globals.params.x;
+    }
+
+    let fog_max = clamp(globals.sky_upper.w, 0.0, 1.0);
+    let to_pt = in.world_pos - globals.camera_pos.xyz;
+    let eye_dist = length(to_pt);
+    if (fog_max > 0.0 && eye_dist > 140.0) {
+        let fog_start = max(globals.sun_dir.w, 0.0);
+        let d_eff = max(eye_dist - fog_start, 0.0);
+        var factor = 0.0;
+        let density = max(globals.params.y, 0.0);
+        if (density > 0.0 && d_eff > 0.0) {
+            let falloff = max(globals.params.z, 0.0);
+            let h0 = globals.camera_pos.z - globals.sky_lower.w;
+            let dz = to_pt.z;
+            let c0 = clamp(h0 * falloff, -40.0, 40.0);
+            let d_term = density * exp(-c0) * d_eff;
+            let k = dz * falloff;
+            var integral = d_term;
+            if (abs(k) > 1e-4) {
+                integral = d_term * ((1.0 - exp(-clamp(k, -40.0, 40.0))) / k);
+            }
+            factor = clamp(1.0 - exp(-max(integral, 0.0)), 0.0, fog_max);
+        } else {
+            let fog_end = max(globals.sun.w, fog_start + 1.0);
+            factor = clamp((eye_dist - fog_start) / (fog_end - fog_start), 0.0, 1.0) * fog_max;
+        }
+        rgb = mix(rgb, globals.fog_color.rgb, factor);
+    }
+    return vec4<f32>(rgb, 1.0);
+}
+"#;
+
+#[derive(Debug, Clone, Copy)]
+struct LootOverlayVertex {
+    position: [f32; 3],
+    normal: [f32; 3],
+    color_mode: [f32; 4],
+}
+
+fn push_overlay_quad(
+    out: &mut Vec<LootOverlayVertex>,
+    center: [f32; 3],
+    normal: [f32; 3],
+    tu: [f32; 3],
+    tv: [f32; 3],
+    half_u: f32,
+    half_v: f32,
+    color_rgb: [f32; 3],
+    is_emissive: bool,
+) {
+    if out.len() + 6 > MAX_LOOT_OVERLAY_VERTICES {
+        return;
+    }
+    if !center.iter().all(|c| c.is_finite())
+        || !normal.iter().all(|c| c.is_finite())
+        || !tu.iter().all(|c| c.is_finite())
+        || !tv.iter().all(|c| c.is_finite())
+        || !(half_u.is_finite() && half_u > 0.0)
+        || !(half_v.is_finite() && half_v > 0.0)
+    {
+        return;
+    }
+    let corner = |su: f32, sv: f32| -> [f32; 3] {
+        [
+            center[0] + tu[0] * (su * half_u) + tv[0] * (sv * half_v),
+            center[1] + tu[1] * (su * half_u) + tv[1] * (sv * half_v),
+            center[2] + tu[2] * (su * half_u) + tv[2] * (sv * half_v),
+        ]
+    };
+    let p00 = corner(-1.0, -1.0);
+    let p10 = corner(1.0, -1.0);
+    let p11 = corner(1.0, 1.0);
+    let p01 = corner(-1.0, 1.0);
+    let color_mode = [
+        color_rgb[0],
+        color_rgb[1],
+        color_rgb[2],
+        if is_emissive { 1.0 } else { 0.0 },
+    ];
+    let v = |position: [f32; 3]| LootOverlayVertex {
+        position,
+        normal,
+        color_mode,
+    };
+    out.extend_from_slice(&[v(p00), v(p10), v(p11), v(p00), v(p11), v(p01)]);
+}
+
+fn pack_overlay_vertices_into(verts: &[LootOverlayVertex], bytes: &mut Vec<u8>) {
+    bytes.clear();
+    bytes.reserve(verts.len() * LOOT_OVERLAY_VERTEX_BYTES);
+    for v in verts {
+        for f in v.position {
+            bytes.extend_from_slice(&f.to_le_bytes());
+        }
+        for f in v.normal {
+            bytes.extend_from_slice(&f.to_le_bytes());
+        }
+        for f in v.color_mode {
+            bytes.extend_from_slice(&f.to_le_bytes());
+        }
+    }
+}
+
+fn pack_overlay_uniforms_into(
+    view_proj: &Mat4,
+    camera_eye_uu: [f32; 3],
+    lighting: &Lighting,
+    bytes: &mut Vec<u8>,
+) {
+    bytes.clear();
+    bytes.reserve(LOOT_OVERLAY_UNIFORM_BYTES);
+    for col in &view_proj.cols {
+        for f in col {
+            bytes.extend_from_slice(&f.to_le_bytes());
+        }
+    }
+    let fog = lighting.fog.sanitized();
+    let floats: [f32; 32] = [
+        lighting.sun_direction[0],
+        lighting.sun_direction[1],
+        lighting.sun_direction[2],
+        fog.start,
+        lighting.sun[0],
+        lighting.sun[1],
+        lighting.sun[2],
+        fog.end,
+        lighting.sky_upper[0],
+        lighting.sky_upper[1],
+        lighting.sky_upper[2],
+        fog.max_opacity,
+        lighting.sky_lower[0],
+        lighting.sky_lower[1],
+        lighting.sky_lower[2],
+        fog.height,
+        lighting.exposure,
+        fog.density,
+        fog.height_falloff,
+        fog.inscatter_strength,
+        camera_eye_uu[0],
+        camera_eye_uu[1],
+        camera_eye_uu[2],
+        1.0,
+        fog.color[0],
+        fog.color[1],
+        fog.color[2],
+        fog.extinction_distance,
+        if fog.is_slab { 1.0 } else { 0.0 },
+        0.0,
+        0.0,
+        0.0,
+    ];
+    for f in floats {
+        bytes.extend_from_slice(&f.to_le_bytes());
+    }
+    debug_assert_eq!(bytes.len(), LOOT_OVERLAY_UNIFORM_BYTES);
+}
+
+/// Zero-allocation per-frame GPU overlay renderer for loot container green/red status LEDs and
+/// opened weapon-chest / ammo-crate dark interior cavity backing plates.
+///
+/// Allocates its pipeline, bind group, uniform buffer, and bounded dynamic vertex buffer ONCE per
+/// `target_format`, then streams updates in place via `queue.write_buffer` (**UNVERIFIED**).
+struct LootOverlayRenderer {
+    target_format: wgpu::TextureFormat,
+    pipeline: wgpu::RenderPipeline,
+    bind_group: wgpu::BindGroup,
+    uniform_buf: wgpu::Buffer,
+    vertex_buf: wgpu::Buffer,
+    vertex_count: u32,
+}
+
+impl LootOverlayRenderer {
+    fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("loot container overlay shader"),
+            source: wgpu::ShaderSource::Wgsl(LOOT_OVERLAY_SHADER.into()),
+        });
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("loot container overlay globals layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("loot container overlay uniforms"),
+            size: LOOT_OVERLAY_UNIFORM_BYTES as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let vertex_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("loot container overlay vertices"),
+            size: (MAX_LOOT_OVERLAY_VERTICES * LOOT_OVERLAY_VERTEX_BYTES) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("loot container overlay globals"),
+            layout: &bind_group_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buf.as_entire_binding(),
+            }],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("loot container overlay pipeline layout"),
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("loot container overlay pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: LOOT_OVERLAY_VERTEX_BYTES as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![
+                        0 => Float32x3,
+                        1 => Float32x3,
+                        2 => Float32x4
+                    ],
+                })],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: FRONT_FACE,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        Self {
+            target_format,
+            pipeline,
+            bind_group,
+            uniform_buf,
+            vertex_buf,
+            vertex_count: 0,
+        }
+    }
+
+    fn upload(
+        &mut self,
+        queue: &wgpu::Queue,
+        view_proj: &Mat4,
+        camera_eye_uu: [f32; 3],
+        lighting: &Lighting,
+        verts: &[LootOverlayVertex],
+        vert_bytes: &mut Vec<u8>,
+        uniform_bytes: &mut Vec<u8>,
+    ) {
+        let count = verts.len().min(MAX_LOOT_OVERLAY_VERTICES);
+        self.vertex_count = count as u32;
+        if count == 0 {
+            return;
+        }
+        pack_overlay_uniforms_into(view_proj, camera_eye_uu, lighting, uniform_bytes);
+        pack_overlay_vertices_into(&verts[..count], vert_bytes);
+        queue.write_buffer(&self.uniform_buf, 0, uniform_bytes);
+        queue.write_buffer(&self.vertex_buf, 0, vert_bytes);
+    }
+
+    fn draw_in(&self, pass: &mut wgpu::RenderPass<'_>) {
+        if self.vertex_count == 0 {
+            return;
+        }
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.set_vertex_buffer(0, self.vertex_buf.slice(..));
+        pass.draw(0..self.vertex_count, 0..1);
+    }
+}
+
 struct GpuLootTemplate {
     mesh: SkeletalMesh,
     skeleton: Skeleton,
@@ -809,6 +2298,12 @@ struct GpuLootTemplate {
     prepared_materials: Vec<SkinnedMaterialSpec>,
     sockets: Vec<SkeletalSocket>,
     open_clip: Option<(BoundClip, f32)>,
+    /// Bone-tracked status-LED indicator quad specs (empty for organic/non-mechanical containers).
+    led_indicators: Vec<LootLedIndicatorSpec>,
+    /// Dark matte interior cavity backing plate drawn when opened (weapon chests & hollow crates).
+    cavity_backing: Option<LootCavityBackingSpec>,
+    /// Bounded anti-z-fighting floor clearance lift (uu) for flat-bottomed containers.
+    ground_lift_z_uu: f32,
 }
 
 impl GpuLootTemplate {
@@ -824,6 +2319,20 @@ impl GpuLootTemplate {
         } else {
             bind_normals(&loaded.mesh)
         };
+        let supports_led = loot_container_hint_supports_status_led(loaded.hint);
+        let led_indicators = if supports_led {
+            derive_led_indicators(loaded.hint, &loaded.mesh, &loaded.material_emissives)
+        } else {
+            Vec::new()
+        };
+        let cavity_backing =
+            derive_cavity_backing(loaded.hint, &loaded.mesh, &skeleton, &loaded.sockets);
+        let ground_lift_z_uu = container_ground_lift_z_uu(
+            &loaded.mesh,
+            &skeleton,
+            loaded.open_clip.as_ref(),
+            loaded.hint,
+        );
         let fallback = fallback_color_for_hint(loaded.hint);
         let (ink_strength, rim_strength, specular_intensity) =
             if loaded.hint == LootContainerMeshHint::BullymongPile {
@@ -851,6 +2360,7 @@ impl GpuLootTemplate {
         for slot_idx in 0..slot_count {
             let dif_label = format!("loot_{:?}_{slot_idx}_dif", loaded.hint);
             let nrm_label = format!("loot_{:?}_{slot_idx}_nrm", loaded.hint);
+            let emi_label = format!("loot_{:?}_{slot_idx}_emi", loaded.hint);
             let gpu_diffuse = loaded
                 .material_diffuses
                 .get(slot_idx)
@@ -865,14 +2375,32 @@ impl GpuLootTemplate {
                 .and_then(|(w, h, rgba)| {
                     rgba_to_gpu_texture(&nrm_label, *w, *h, rgba, LOOT_CONTAINER_MIP_CAP)
                 });
+            let gpu_emissive = if supports_led {
+                loaded
+                    .material_emissives
+                    .get(slot_idx)
+                    .and_then(|opt| opt.as_ref())
+                    .and_then(|(w, h, rgba)| {
+                        rgba_to_gpu_texture(&emi_label, *w, *h, rgba, LOOT_CONTAINER_MIP_CAP)
+                    })
+            } else {
+                None
+            };
+            let emissive_color = if gpu_emissive.is_some() {
+                LOOT_CONTAINER_LED_GREEN_EMISSIVE
+            } else {
+                [0.0, 0.0, 0.0]
+            };
             prepared_materials.push(SkinnedMaterialSpec {
                 base: SkinnedMaterialInput {
                     color_fallback: fallback,
+                    emissive_color,
                     alpha_clip: None,
                     ..SkinnedMaterialInput::default()
                 },
                 gpu_diffuse,
                 gpu_normal,
+                gpu_emissive,
                 ink_strength,
                 rim_strength,
                 specular_intensity,
@@ -887,6 +2415,9 @@ impl GpuLootTemplate {
             prepared_materials,
             sockets: loaded.sockets,
             open_clip: loaded.open_clip,
+            led_indicators,
+            cavity_backing,
+            ground_lift_z_uu,
         })
     }
 
@@ -915,7 +2446,11 @@ struct ContainerPoolSlot {
     mesh: SkinnedMesh,
     skinned_once: bool,
     last_skinned_open_fraction: f32,
+    last_skinned_lid_pitch_rad: f32,
     last_world_mat: Option<Mat4>,
+    /// Cached bone skin palette from the most recent skin pass so stationary frames transform
+    /// bone-tracked status LEDs and cavity backing with zero re-skinning and zero allocations.
+    last_palette: Vec<Mat4>,
     owner_container_id: Option<u32>,
 }
 
@@ -925,6 +2460,11 @@ pub struct LootContainerMeshLayer {
     pools: DetMap<LootContainerMeshHint, Vec<ContainerPoolSlot>>,
     active_draws: Vec<(LootContainerMeshHint, usize)>,
     shared: Option<Arc<SkinnedSharedPipelines>>,
+    overlay: Option<LootOverlayRenderer>,
+    overlay_verts: Vec<LootOverlayVertex>,
+    overlay_bytes: Vec<u8>,
+    overlay_uniform_bytes: Vec<u8>,
+    overlay_gpu_allocations: u64,
     /// Registered world placements keyed by container key (`object_path` or `id.to_string()`),
     /// backing [`Self::container_socket_world_pose`].
     container_poses: DetMap<String, (LootContainerMeshHint, [f32; 3], f32)>,
@@ -939,6 +2479,11 @@ impl LootContainerMeshLayer {
             pools: DetMap::new(),
             active_draws: Vec::new(),
             shared: None,
+            overlay: None,
+            overlay_verts: Vec::with_capacity(MAX_LOOT_OVERLAY_VERTICES),
+            overlay_bytes: Vec::with_capacity(MAX_LOOT_OVERLAY_VERTICES * LOOT_OVERLAY_VERTEX_BYTES),
+            overlay_uniform_bytes: Vec::with_capacity(LOOT_OVERLAY_UNIFORM_BYTES),
+            overlay_gpu_allocations: 0,
             container_poses: DetMap::new(),
             last_skin_dispatches: 0,
             total_skin_dispatches: 0,
@@ -953,6 +2498,39 @@ impl LootContainerMeshLayer {
     /// Cumulative compute skinning dispatches recorded across all [`Self::prepare`] calls.
     pub fn total_skin_dispatches(&self) -> u64 {
         self.total_skin_dispatches
+    }
+
+    /// Cumulative GPU overlay pipeline/buffer allocations (should stay `1` for steady target format).
+    pub fn overlay_gpu_allocations(&self) -> u64 {
+        self.overlay_gpu_allocations
+    }
+
+    /// Number of overlay vertices uploaded for the most recent [`Self::prepare`] call.
+    pub fn last_overlay_vertex_count(&self) -> u32 {
+        self.overlay.as_ref().map_or(0, |o| o.vertex_count)
+    }
+
+    /// Returns the derived local LED indicator specs for container archetype `hint`, if loaded.
+    pub fn template_led_indicators(&self, hint: LootContainerMeshHint) -> &[LootLedIndicatorSpec] {
+        self.templates
+            .get(&hint)
+            .map(|t| t.led_indicators.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Returns the derived dark interior cavity backing spec for container archetype `hint`, if any.
+    pub fn template_cavity_backing(
+        &self,
+        hint: LootContainerMeshHint,
+    ) -> Option<LootCavityBackingSpec> {
+        self.templates.get(&hint).and_then(|t| t.cavity_backing)
+    }
+
+    /// Returns the anti-z-fighting floor clearance lift (uu) computed for archetype `hint`.
+    pub fn template_ground_lift_z_uu(&self, hint: LootContainerMeshHint) -> f32 {
+        self.templates
+            .get(&hint)
+            .map_or(0.0, |t| t.ground_lift_z_uu)
     }
 
     /// Registers a container's archetype and world placement `(pos_uu, yaw_rad)` under
@@ -1085,6 +2663,10 @@ impl LootContainerMeshLayer {
     ) {
         self.active_draws.clear();
         self.last_skin_dispatches = 0;
+        self.overlay_verts.clear();
+        if let Some(ov) = &mut self.overlay {
+            ov.vertex_count = 0;
+        }
         if self.templates.is_empty() || containers.is_empty() {
             return;
         }
@@ -1112,6 +2694,15 @@ impl LootContainerMeshLayer {
                 s
             }
         };
+
+        let need_overlay = self
+            .overlay
+            .as_ref()
+            .is_none_or(|ov| ov.target_format != target_format);
+        if need_overlay {
+            self.overlay = Some(LootOverlayRenderer::new(device, target_format));
+            self.overlay_gpu_allocations = self.overlay_gpu_allocations.saturating_add(1);
+        }
 
         // Keep registered container poses fresh for `container_socket_world_pose` queries.
         for c in containers {
@@ -1177,7 +2768,11 @@ impl LootContainerMeshLayer {
             // Pass 2: reuse any unclaimed slot or allocate a fresh slot on demand.
             for (pos, &c_idx) in indices.iter().enumerate() {
                 let c = &containers[c_idx];
-                let Some(world_mat) = story_actor_world_matrix(c.pos, c.yaw_rad, 1.0, 0.0) else {
+                // Apply bounded anti-z-fighting floor lift for flat-bottomed containers (`0.0` for
+                // intentionally buried skirts/posts such as BullymongPile / Mailbox).
+                let Some(world_mat) =
+                    story_actor_world_matrix(c.pos, c.yaw_rad, 1.0, -tmpl.ground_lift_z_uu)
+                else {
                     continue;
                 };
                 let slot_idx = if let Some(si) = assignments[pos] {
@@ -1193,7 +2788,9 @@ impl LootContainerMeshLayer {
                                 mesh,
                                 skinned_once: false,
                                 last_skinned_open_fraction: f32::NAN,
+                                last_skinned_lid_pitch_rad: f32::NAN,
                                 last_world_mat: None,
+                                last_palette: vec![Mat4::IDENTITY; tmpl.skeleton.bone_count()],
                                 owner_container_id: None,
                             });
                             claimed.push(true);
@@ -1203,8 +2800,9 @@ impl LootContainerMeshLayer {
                     }
                 };
 
-                let open_fraction = if c.lid_open_fraction.is_finite() {
-                    c.lid_open_fraction.clamp(0.0, 1.0)
+                let open_fraction = sanitize_open_fraction(c.lid_open_fraction);
+                let lid_pitch = if c.lid_pitch_rad.is_finite() {
+                    c.lid_pitch_rad.clamp(0.0, 2.35)
                 } else {
                     0.0
                 };
@@ -1212,44 +2810,160 @@ impl LootContainerMeshLayer {
                 let Some(slot) = pool.get_mut(slot_idx) else {
                     continue;
                 };
+                let pitch_unchanged = tmpl.open_clip.is_some()
+                    || (lid_pitch - slot.last_skinned_lid_pitch_rad).abs() < 1e-4;
                 let open_unchanged = slot.skinned_once
-                    && (open_fraction - slot.last_skinned_open_fraction).abs() < 1e-4;
+                    && (open_fraction - slot.last_skinned_open_fraction).abs() < 1e-4
+                    && pitch_unchanged;
                 let world_unchanged = slot
                     .last_world_mat
                     .is_some_and(|prev| mat4_approx_eq(&prev, &world_mat, 1e-5));
                 if !open_unchanged || !world_unchanged {
-                    let affines = if let Some((clip, dur)) = &tmpl.open_clip {
-                        let t = f64::from(open_fraction) * f64::from(*dur);
-                        match tmpl.skeleton.sample(clip, t, Wrap::Clamp) {
-                            Ok(pose) => skin_matrices(&tmpl.skeleton, &pose),
-                            Err(_) => skin_matrices(&tmpl.skeleton, &tmpl.skeleton.bind_pose()),
-                        }
-                    } else {
-                        skin_matrices(&tmpl.skeleton, &tmpl.skeleton.bind_pose())
-                    };
-                    let palette: Vec<Mat4> = affines.iter().map(ToEngine::to_engine).collect();
-                    if slot.mesh.skin(queue, encoder, &palette, &world_mat).is_err() {
+                    let (_, affines) = evaluate_container_pose(
+                        &tmpl.skeleton,
+                        tmpl.open_clip.as_ref(),
+                        hint,
+                        open_fraction,
+                        lid_pitch,
+                    );
+                    slot.last_palette.clear();
+                    slot.last_palette
+                        .extend(affines.iter().map(ToEngine::to_engine));
+                    if slot
+                        .mesh
+                        .skin(queue, encoder, &slot.last_palette, &world_mat)
+                        .is_err()
+                    {
                         continue;
                     }
                     slot.skinned_once = true;
                     slot.last_skinned_open_fraction = open_fraction;
+                    slot.last_skinned_lid_pitch_rad = lid_pitch;
                     slot.last_world_mat = Some(world_mat);
                     self.last_skin_dispatches += 1;
                     self.total_skin_dispatches = self.total_skin_dispatches.saturating_add(1);
                 }
+
+                // Drive green/red mechanical status indicators (zero per-frame GPU allocations):
+                // closed mechanical containers illuminate cooked green `p_emissive` (`scale = 1.0`)
+                // plus green bone-tracked LED lens; opening/opened containers extinguish cooked green
+                // (`scale = 0.0`) and switch the LED lens cleanly to BL2 red. Organic/trash piles
+                // keep emissive disabled and emit zero LED geometry.
+                let supports_led = loot_container_supports_status_led(c.mesh_hint, c.kind);
+                let led_state = loot_container_led_state(open_fraction);
+                slot.mesh.set_emissive_scale(if supports_led && !led_state.is_opened() {
+                    1.0
+                } else {
+                    0.0
+                });
+
+                if supports_led {
+                    let led_rgb = led_state.emissive_rgb();
+                    for led in &tmpl.led_indicators {
+                        let skin_mat = slot
+                            .last_palette
+                            .get(led.bone_idx)
+                            .copied()
+                            .unwrap_or(Mat4::IDENTITY);
+                        let (Some(center), Some(normal), Some(tu), Some(tv)) = (
+                            transform_local_point_with_skin(&world_mat, &skin_mat, led.local_center),
+                            transform_local_dir_with_skin(&world_mat, &skin_mat, led.local_normal),
+                            transform_local_dir_with_skin(&world_mat, &skin_mat, led.local_tangent_u),
+                            transform_local_dir_with_skin(&world_mat, &skin_mat, led.local_tangent_v),
+                        ) else {
+                            continue;
+                        };
+                        if led.draw_bezel {
+                            let bezel_center = [
+                                center[0] - normal[0] * 0.14,
+                                center[1] - normal[1] * 0.14,
+                                center[2] - normal[2] * 0.14,
+                            ];
+                            push_overlay_quad(
+                                &mut self.overlay_verts,
+                                bezel_center,
+                                normal,
+                                tu,
+                                tv,
+                                led.half_u * 1.38,
+                                led.half_v * 1.45,
+                                LOOT_LED_BEZEL_COLOR,
+                                false,
+                            );
+                        }
+                        push_overlay_quad(
+                            &mut self.overlay_verts,
+                            center,
+                            normal,
+                            tu,
+                            tv,
+                            led.half_u,
+                            led.half_v,
+                            led_rgb,
+                            true,
+                        );
+                    }
+                }
+
+                // Seal opened weapon-chest & hollow-crate cavities with a dark matte interior
+                // backing liner so looking into an opened chest never exposes underside gaps.
+                if led_state.is_opened()
+                    && let Some(cavity) = tmpl.cavity_backing
+                {
+                    let skin_mat = slot
+                        .last_palette
+                        .get(cavity.bone_idx)
+                        .copied()
+                        .unwrap_or(Mat4::IDENTITY);
+                    if let (Some(center), Some(normal), Some(tu), Some(tv)) = (
+                        transform_local_point_with_skin(&world_mat, &skin_mat, cavity.center),
+                        transform_local_dir_with_skin(&world_mat, &skin_mat, [0.0, 0.0, 1.0]),
+                        transform_local_dir_with_skin(&world_mat, &skin_mat, [1.0, 0.0, 0.0]),
+                        transform_local_dir_with_skin(&world_mat, &skin_mat, [0.0, 1.0, 0.0]),
+                    ) {
+                        push_overlay_quad(
+                            &mut self.overlay_verts,
+                            center,
+                            normal,
+                            tu,
+                            tv,
+                            cavity.half_x,
+                            cavity.half_y,
+                            LOOT_CAVITY_BACKING_COLOR,
+                            false,
+                        );
+                    }
+                }
+
                 slot.owner_container_id = Some(c.id);
                 slot.mesh.set_view(queue, view_projection, lighting);
                 self.active_draws.push((hint, slot_idx));
             }
         }
+
+        if let Some(overlay) = &mut self.overlay {
+            overlay.upload(
+                queue,
+                view_projection,
+                camera_eye_uu,
+                lighting,
+                &self.overlay_verts,
+                &mut self.overlay_bytes,
+                &mut self.overlay_uniform_bytes,
+            );
+        }
     }
 
-    /// Issues draw calls for all prepared loot containers in the active opaque render pass.
+    /// Issues draw calls for all prepared loot containers (plus their zero-allocation status LEDs
+    /// and opened-chest interior cavity backing plates) in the active opaque render pass.
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
         for &(hint, slot_idx) in &self.active_draws {
             if let Some(slot) = self.pools.get(&hint).and_then(|p| p.get(slot_idx)) {
                 slot.mesh.draw_in(pass);
             }
+        }
+        if let Some(overlay) = &self.overlay {
+            overlay.draw_in(pass);
         }
     }
 }
@@ -2645,6 +4359,7 @@ mod tests {
             normals: cooked_normals.clone(),
             material_diffuses: vec![None],
             material_normals: vec![None],
+            material_emissives: vec![None],
             sockets: Vec::new(),
             open_clip: None,
         };
@@ -2658,6 +4373,7 @@ mod tests {
             normals: Vec::new(),
             material_diffuses: vec![None],
             material_normals: vec![None],
+            material_emissives: vec![None],
             sockets: Vec::new(),
             open_clip: None,
         };
@@ -2722,6 +4438,7 @@ mod tests {
             normals: Vec::new(),
             material_diffuses: vec![None],
             material_normals: vec![None],
+            material_emissives: vec![None],
             sockets,
             open_clip: Some((open_clip, 1.0)),
         };
@@ -3021,6 +4738,7 @@ mod tests {
             normals: Vec::new(),
             material_diffuses: vec![None],
             material_normals: vec![None],
+            material_emissives: vec![None],
             sockets,
             open_clip: Some((open_clip, 1.6333)),
         };
@@ -3218,6 +4936,7 @@ mod tests {
             normals: Vec::new(),
             material_diffuses: vec![Some((16, 16, synth_rgba.clone()))],
             material_normals: vec![Some((16, 16, synth_rgba))],
+            material_emissives: vec![None],
             sockets: Vec::new(),
             open_clip: Some((open_clip, 1.0)),
         };
@@ -3670,5 +5389,675 @@ mod tests {
             let lift = mesh_ground_lift_z_uu(&slot.assembled.mesh);
             assert!(lift.is_finite() && lift >= 0.0 && lift < 10.0, "{label} unexpected lift {lift:?}");
         }
+    }
+
+    /// Synthetic 2-bone mechanical chest (`Root` base tub + `Lid` hinged top) for WC-4 unit tests
+    /// (synthetic fixture only per AGENTS.md rule 9).
+    fn synthetic_two_bone_chest_mesh(
+        half_x: f32,
+        half_y: f32,
+        min_z: f32,
+        base_h: f32,
+        lid_h: f32,
+        child_bone_name: &str,
+    ) -> SkeletalMesh {
+        let mut vertices = Vec::new();
+        let mut indices = Vec::new();
+        let push_quad = |verts: &mut Vec<SkinVertex>,
+                         idxs: &mut Vec<u32>,
+                         corners: [[f32; 3]; 4],
+                         uvs: [[f32; 2]; 4],
+                         bone: usize| {
+            let base = verts.len() as u32;
+            for (ci, pos) in corners.into_iter().enumerate() {
+                verts.push(SkinVertex::new(
+                    pos,
+                    uvs[ci],
+                    verts.len(),
+                    vec![Influence::new(bone, 1.0)],
+                ));
+            }
+            // UE3 triangle winding (reversed cross product = outward normal).
+            idxs.extend_from_slice(&[base, base + 2, base + 1, base, base + 3, base + 2]);
+        };
+        let base_uv = [[0.0, 0.0], [0.4, 0.0], [0.4, 0.4], [0.0, 0.4]];
+        let front_led_uv = [[0.6, 0.6], [0.9, 0.6], [0.9, 0.9], [0.6, 0.9]];
+        // Base tub: bottom (-Z), front (+X), back (-X), right (+Y), left (-Y) on bone 0.
+        push_quad(
+            &mut vertices,
+            &mut indices,
+            [
+                [-half_x, half_y, min_z],
+                [half_x, half_y, min_z],
+                [half_x, -half_y, min_z],
+                [-half_x, -half_y, min_z],
+            ],
+            base_uv,
+            0,
+        );
+        push_quad(
+            &mut vertices,
+            &mut indices,
+            [
+                [half_x, -half_y, min_z],
+                [half_x, half_y, min_z],
+                [half_x, half_y, base_h],
+                [half_x, -half_y, base_h],
+            ],
+            base_uv,
+            0,
+        );
+        push_quad(
+            &mut vertices,
+            &mut indices,
+            [
+                [-half_x, half_y, min_z],
+                [-half_x, -half_y, min_z],
+                [-half_x, -half_y, base_h],
+                [-half_x, half_y, base_h],
+            ],
+            base_uv,
+            0,
+        );
+        push_quad(
+            &mut vertices,
+            &mut indices,
+            [
+                [half_x, half_y, min_z],
+                [-half_x, half_y, min_z],
+                [-half_x, half_y, base_h],
+                [half_x, half_y, base_h],
+            ],
+            base_uv,
+            0,
+        );
+        push_quad(
+            &mut vertices,
+            &mut indices,
+            [
+                [-half_x, -half_y, min_z],
+                [half_x, -half_y, min_z],
+                [half_x, -half_y, base_h],
+                [-half_x, -half_y, base_h],
+            ],
+            base_uv,
+            0,
+        );
+        // Hinged lid / door panel on bone 1 with dedicated front-latch UV region `[0.6..0.9]^2`.
+        let top_z = base_h + lid_h;
+        push_quad(
+            &mut vertices,
+            &mut indices,
+            [
+                [half_x, -half_y * 0.5, base_h],
+                [half_x, half_y * 0.5, base_h],
+                [half_x, half_y * 0.5, top_z],
+                [half_x, -half_y * 0.5, top_z],
+            ],
+            front_led_uv,
+            1,
+        );
+        push_quad(
+            &mut vertices,
+            &mut indices,
+            [
+                [-half_x, -half_y, top_z],
+                [half_x, -half_y, top_z],
+                [half_x, half_y, top_z],
+                [-half_x, half_y, top_z],
+            ],
+            base_uv,
+            1,
+        );
+        let tri_count = indices.len() / 3;
+        SkeletalMesh::new(
+            vec![
+                Bone::new(
+                    "Root",
+                    None,
+                    BoneTransform::new([0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0]),
+                ),
+                Bone::new(
+                    child_bone_name,
+                    Some(0),
+                    BoneTransform::new([0.0, 0.0, 0.0, 1.0], [-half_x, 0.0, base_h]),
+                ),
+            ],
+            vertices,
+            indices,
+            vec![SkinSection::new(0, 0, tri_count)],
+            vec!["SynthContainerMat".to_string()],
+        )
+    }
+
+    #[test]
+    fn wc4_status_led_classification_mechanical_vs_organic_and_trash_piles() {
+        // Mechanical containers receive green/red status LEDs.
+        let mechanical_cases = [
+            (LootContainerMeshHint::HyperionChest, LootContainerKind::RedWeaponChest),
+            (LootContainerMeshHint::TreasureChest, LootContainerKind::WhiteWeaponChest),
+            (LootContainerMeshHint::TreasureChest, LootContainerKind::GoldenChest),
+            (LootContainerMeshHint::DahlAmmo, LootContainerKind::AmmoCrate),
+            (LootContainerMeshHint::HyperionAmmo, LootContainerKind::AmmoCrate),
+            (LootContainerMeshHint::HyperionMinibox, LootContainerKind::MoneyBox),
+            (LootContainerMeshHint::HyperionSmallBox, LootContainerKind::Locker),
+            (LootContainerMeshHint::StorageLocker, LootContainerKind::Locker),
+            (LootContainerMeshHint::StrongBox, LootContainerKind::MoneyBox),
+            (LootContainerMeshHint::CashBox, LootContainerKind::MoneyBox),
+            (LootContainerMeshHint::Mailbox, LootContainerKind::CardboardBox),
+        ];
+        for (hint, kind) in mechanical_cases {
+            assert!(
+                loot_container_supports_status_led(hint, kind),
+                "expected mechanical ({hint:?}, {kind:?}) to support status LED"
+            );
+        }
+
+        // Organic / trash / non-powered containers NEVER receive mechanical status LEDs.
+        let non_mechanical_cases = [
+            (LootContainerMeshHint::BullymongPile, LootContainerKind::TrashPile),
+            (LootContainerMeshHint::Toilet, LootContainerKind::TrashPile),
+            (LootContainerMeshHint::CardboardBox, LootContainerKind::CardboardBox),
+            (LootContainerMeshHint::Dumpster, LootContainerKind::TrashPile),
+            // Any TrashPile kind is excluded even if paired with another hint.
+            (LootContainerMeshHint::DahlAmmo, LootContainerKind::TrashPile),
+            (LootContainerMeshHint::StorageLocker, LootContainerKind::TrashPile),
+        ];
+        for (hint, kind) in non_mechanical_cases {
+            assert!(
+                !loot_container_supports_status_led(hint, kind),
+                "expected organic/non-mechanical ({hint:?}, {kind:?}) to suppress status LED"
+            );
+        }
+
+        // Name-based classification separates mechanical containers from organic piles & toilets.
+        for name in [
+            "Skel_DahlChest_Ammo",
+            "Skel_HyperionChest",
+            "Skel_TreasureChest",
+            "Skel_StorageLocker",
+            "Skel_StrongBox",
+            "Skel_CashBox",
+            "WashingMachine_Loot",
+        ] {
+            assert!(
+                loot_container_name_supports_status_led(name),
+                "expected {name:?} to classify as mechanical"
+            );
+        }
+        for name in [
+            "Skel_BullymongPile",
+            "SkagPile_01",
+            "IcePile_Glacial",
+            "TrashPile_Small",
+            "BonePile_03",
+            "Skel_Toilet",
+            "Skel_CardboardBox",
+            "Skel_Dumpster",
+        ] {
+            assert!(
+                !loot_container_name_supports_status_led(name),
+                "expected {name:?} to classify as non-mechanical"
+            );
+        }
+    }
+
+    #[test]
+    fn wc4_status_led_green_to_red_transition_and_bounded_placement() {
+        // Closed (< 0.05 or non-finite) -> bright BL2 green; opened (>= 0.05) -> distinct red.
+        for closed in [0.0_f32, 0.01, 0.049, -0.5, f32::NAN, f32::NEG_INFINITY] {
+            let st = loot_container_led_state(closed);
+            assert_eq!(st, LootContainerLedState::ClosedGreen, "progress={closed:?}");
+            assert!(!st.is_opened());
+            let rgb = st.emissive_rgb();
+            assert!(rgb.iter().all(|c| c.is_finite() && *c >= 0.0));
+            assert!(rgb[1] > rgb[0] * 10.0 && rgb[1] > rgb[2] * 10.0, "expected green, got {rgb:?}");
+        }
+        for opened in [0.05_f32, 0.051, 0.5, 1.0, 2.5, f32::INFINITY] {
+            let st = loot_container_led_state(opened);
+            let expected = if opened.is_finite() {
+                LootContainerLedState::OpenedRed
+            } else {
+                LootContainerLedState::ClosedGreen
+            };
+            assert_eq!(st, expected, "progress={opened:?}");
+            if expected == LootContainerLedState::OpenedRed {
+                let rgb = st.emissive_rgb();
+                assert!(rgb.iter().all(|c| c.is_finite() && *c >= 0.0));
+                assert!(rgb[0] > rgb[1] * 10.0 && rgb[0] > rgb[2] * 10.0, "expected red, got {rgb:?}");
+            }
+        }
+
+        // Bounds-fallback LED placement for mechanical containers is finite and bounded to AABB.
+        let chest_mesh = synthetic_two_bone_chest_mesh(40.0, 25.0, 0.0, 28.0, 12.0, "Lid");
+        let aabb = mesh_local_aabb(&chest_mesh).expect("chest aabb");
+        let chest_leds = derive_led_indicators(LootContainerMeshHint::TreasureChest, &chest_mesh, &[]);
+        assert_eq!(chest_leds.len(), 1);
+        assert!(chest_leds[0].draw_bezel);
+        assert!(chest_leds[0].is_finite_and_bounded(&aabb));
+        assert!(chest_leds[0].local_normal[1] > 0.9, "TreasureChest faces +Y");
+
+        let ammo_leds = derive_led_indicators(LootContainerMeshHint::DahlAmmo, &chest_mesh, &[]);
+        assert_eq!(ammo_leds.len(), 1);
+        assert!(ammo_leds[0].is_finite_and_bounded(&aabb));
+        assert!(ammo_leds[0].local_normal[0] > 0.9, "DahlAmmo faces +X");
+
+        // Organic / excluded hints produce zero LED indicators.
+        for excluded in [
+            LootContainerMeshHint::BullymongPile,
+            LootContainerMeshHint::Toilet,
+            LootContainerMeshHint::CardboardBox,
+            LootContainerMeshHint::Dumpster,
+        ] {
+            assert!(
+                derive_led_indicators(excluded, &chest_mesh, &[]).is_empty(),
+                "excluded hint {excluded:?} must derive zero LEDs"
+            );
+        }
+
+        // Cooked emissive mask UV projection locates the exact child door/lid bone (`bone_idx == 1`)
+        // and tracks cleanly across `open_progress` in `[0.0, 1.0]` with finite transforms.
+        let (w, h) = (16u32, 16u32);
+        let mut emis_rgba = vec![0u8; (w * h * 4) as usize];
+        for y in 10..14 {
+            for x in 10..14 {
+                let off = ((y * w + x) * 4) as usize;
+                emis_rgba[off..off + 4].copy_from_slice(&[255, 255, 255, 255]);
+            }
+        }
+        let door_mesh = synthetic_two_bone_chest_mesh(30.0, 24.0, 0.0, 24.0, 16.0, "Locker_Door");
+        let door_aabb = mesh_local_aabb(&door_mesh).expect("door aabb");
+        let door_leds = derive_led_indicators(
+            LootContainerMeshHint::StorageLocker,
+            &door_mesh,
+            &[Some((w, h, emis_rgba))],
+        );
+        assert_eq!(door_leds.len(), 1);
+        assert_eq!(door_leds[0].bone_idx, 1, "cooked emissive quad lives on Locker_Door bone");
+        assert!(!door_leds[0].draw_bezel, "cooked emissive uses painted texture bezel");
+        assert!(door_leds[0].is_finite_and_bounded(&door_aabb));
+
+        let skel = Skeleton::new(&door_mesh).expect("skel");
+        let world_mat = story_actor_world_matrix([120.0, -45.0, 10.0], 0.6, 1.0, 0.0).expect("world");
+        let mut prev_pos: Option<[f32; 3]> = None;
+        for frac in [0.0_f32, 0.04, 0.05, 0.25, 0.5, 0.75, 1.0] {
+            let (_, mats) = evaluate_container_pose(
+                &skel,
+                None,
+                LootContainerMeshHint::StorageLocker,
+                frac,
+                frac * 1.5,
+            );
+            let skin_mat = mats[door_leds[0].bone_idx].to_engine();
+            let wp = transform_local_point_with_skin(&world_mat, &skin_mat, door_leds[0].local_center)
+                .expect("finite world LED point");
+            let wn = transform_local_dir_with_skin(&world_mat, &skin_mat, door_leds[0].local_normal)
+                .expect("finite world LED normal");
+            assert!(wp.iter().all(|c| c.is_finite()));
+            assert!(wn.iter().all(|c| c.is_finite()));
+            if frac >= 0.5 {
+                let p0 = prev_pos.expect("closed pos");
+                let moved = (wp[0] - p0[0]).abs() + (wp[1] - p0[1]).abs() + (wp[2] - p0[2]).abs();
+                assert!(moved > 1.0, "door-mounted LED should move as Locker_Door swings open");
+            }
+            if frac == 0.0 {
+                prev_pos = Some(wp);
+            }
+        }
+    }
+
+    #[test]
+    fn wc4_chest_cavity_backing_ground_lift_and_non_nan_lid_transforms() {
+        use ow_core::units::Rotator;
+
+        // Flat-bottomed weapon chest dipping `-0.35 uu` below `z = 0` with a tray socket at `z = 18`.
+        let chest_mesh = synthetic_two_bone_chest_mesh(60.0, 32.0, -0.35, 30.0, 14.0, "Chest_Lid");
+        let skel = Skeleton::new(&chest_mesh).expect("skel");
+        let aabb = mesh_local_aabb(&chest_mesh).expect("aabb");
+        let sockets = vec![SkeletalSocket::new(
+            "Gun1",
+            "Root",
+            [0.0, 0.0, 18.0],
+            Rotator::default(),
+            [1.0, 1.0, 1.0],
+        )];
+
+        // Cavity backing sits strictly inside the chest tub and below the tray socket.
+        let cavity = derive_cavity_backing(
+            LootContainerMeshHint::HyperionChest,
+            &chest_mesh,
+            &skel,
+            &sockets,
+        )
+        .expect("weapon chest cavity backing");
+        assert!(cavity.is_finite_and_inside(&aabb));
+        assert!(cavity.center[2] > aabb.min[2] && cavity.center[2] < 18.0);
+        assert!(cavity.half_x > 10.0 && cavity.half_x < 50.0);
+        assert!(cavity.half_y > 6.0 && cavity.half_y < 28.0);
+
+        // Non-hollow / organic archetypes do not emit a cavity backing plate.
+        for no_cavity in [
+            LootContainerMeshHint::BullymongPile,
+            LootContainerMeshHint::Toilet,
+            LootContainerMeshHint::CardboardBox,
+            LootContainerMeshHint::StorageLocker,
+        ] {
+            assert!(
+                derive_cavity_backing(no_cavity, &chest_mesh, &skel, &sockets).is_none(),
+                "expected no cavity backing for {no_cavity:?}"
+            );
+        }
+
+        // Grounding lift: small floor dip `-0.35` lifts by `0.35 + 0.15 = 0.50 uu`; flush `0.0`
+        // lifts by `0.15 uu`; deep buried skirt `-24.0` stays at `0.0`; elevated `4.0` stays `0.0`.
+        let dip_lift = container_ground_lift_z_uu(
+            &chest_mesh,
+            &skel,
+            None,
+            LootContainerMeshHint::HyperionChest,
+        );
+        assert!((dip_lift - 0.50).abs() < 1e-4, "expected 0.50 uu lift, got {dip_lift:?}");
+
+        let flush_mesh = synthetic_two_bone_chest_mesh(40.0, 24.0, 0.0, 26.0, 10.0, "Lid");
+        let flush_skel = Skeleton::new(&flush_mesh).expect("flush skel");
+        let flush_lift = container_ground_lift_z_uu(
+            &flush_mesh,
+            &flush_skel,
+            None,
+            LootContainerMeshHint::DahlAmmo,
+        );
+        assert!(
+            (flush_lift - CONTAINER_FLOOR_CLEARANCE_UU).abs() < 1e-4,
+            "expected floor clearance lift, got {flush_lift:?}"
+        );
+
+        let skirt_mesh = synthetic_two_bone_chest_mesh(40.0, 40.0, -24.0, 20.0, 10.0, "Top");
+        let skirt_skel = Skeleton::new(&skirt_mesh).expect("skirt skel");
+        assert_eq!(
+            container_ground_lift_z_uu(&skirt_mesh, &skirt_skel, None, LootContainerMeshHint::BullymongPile),
+            0.0,
+            "buried skirt must never be lifted"
+        );
+
+        let elevated_mesh = synthetic_two_bone_chest_mesh(40.0, 24.0, 4.0, 26.0, 10.0, "Lid");
+        let elevated_skel = Skeleton::new(&elevated_mesh).expect("elevated skel");
+        assert_eq!(
+            container_ground_lift_z_uu(&elevated_mesh, &elevated_skel, None, LootContainerMeshHint::DahlAmmo),
+            0.0
+        );
+
+        // Non-NaN lid & cavity transforms across `open_progress` in `[0.0, 1.0]` plus invalid inputs
+        // (both with a cooked `BoundClip` and with clip-less procedural lid-hinge fallback).
+        let s45 = std::f32::consts::FRAC_1_SQRT_2;
+        let open_clip = BoundClip::new(
+            "Open",
+            1.0,
+            2,
+            vec![
+                None,
+                Some(vec![
+                    BoneTransform::new([0.0, 0.0, 0.0, 1.0], [-60.0, 0.0, 30.0]),
+                    BoneTransform::new([0.0, -s45, 0.0, s45], [-60.0, 0.0, 30.0]),
+                ]),
+            ],
+        );
+        let world_mat = story_actor_world_matrix([50.0, -20.0, 0.0], 0.4, 1.0, -dip_lift).expect("world");
+        for clip_opt in [Some((open_clip, 1.0_f32)), None] {
+            let mut lid_max_z_closed = 0.0_f32;
+            let mut lid_max_z_open = 0.0_f32;
+            for frac in [0.0_f32, 0.04, 0.05, 0.25, 0.5, 0.75, 1.0, f32::NAN, -1.0, 2.0] {
+                let (_, mats) = evaluate_container_pose(
+                    &skel,
+                    clip_opt.as_ref(),
+                    LootContainerMeshHint::HyperionChest,
+                    frac,
+                    frac * 1.5,
+                );
+                assert_eq!(mats.len(), 2);
+                assert!(mats.iter().all(Affine::is_finite), "non-finite bone matrix at {frac:?}");
+                let skinned_pts = cpu_skin(&chest_mesh, &mats).expect("cpu skin");
+                assert!(
+                    skinned_pts.iter().all(|p| p.iter().all(|c| c.is_finite())),
+                    "non-finite skinned vertex at {frac:?}"
+                );
+                let cav_center = transform_local_point_with_skin(
+                    &world_mat,
+                    &mats[cavity.bone_idx].to_engine(),
+                    cavity.center,
+                )
+                .expect("finite cavity center");
+                assert!(cav_center.iter().all(|c| c.is_finite()));
+                let max_z = skinned_pts.iter().map(|p| p[2]).fold(f32::NEG_INFINITY, f32::max);
+                if frac == 0.0 {
+                    lid_max_z_closed = max_z;
+                } else if frac == 1.0 {
+                    lid_max_z_open = max_z;
+                }
+            }
+            assert!(
+                lid_max_z_open > lid_max_z_closed + 5.0,
+                "lid geometry must swing UPWARD when opening (closed={lid_max_z_closed:?}, open={lid_max_z_open:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn wc4_gpu_status_leds_cavity_backing_and_zero_per_frame_allocations() {
+        let Some((device, queue, errors)) = headless_gpu_for_loot_tests() else {
+            return;
+        };
+
+        let chest_mesh = synthetic_two_bone_chest_mesh(50.0, 30.0, -0.2, 28.0, 12.0, "Lid");
+        let ammo_mesh = synthetic_two_bone_chest_mesh(28.0, 42.0, 0.0, 22.0, 8.0, "Ammo_Lid");
+        let pile_mesh = synthetic_two_bone_chest_mesh(35.0, 35.0, -18.0, 16.0, 6.0, "Pile_Top");
+
+        // Synthetic 16x16 emissive mask on DahlAmmo so both cooked-mask and bounds-fallback paths run.
+        let mut emis_rgba = vec![0u8; 16 * 16 * 4];
+        for y in 10..14 {
+            for x in 10..14 {
+                let off = ((y * 16 + x) * 4) as usize;
+                emis_rgba[off..off + 4].copy_from_slice(&[240, 240, 240, 255]);
+            }
+        }
+
+        let mut loaded = LoadedLootContainerTemplates::new();
+        loaded.insert(
+            LootContainerMeshHint::HyperionChest,
+            LoadedLootContainerTemplate {
+                hint: LootContainerMeshHint::HyperionChest,
+                mesh: chest_mesh,
+                normals: Vec::new(),
+                material_diffuses: vec![None],
+                material_normals: vec![None],
+                material_emissives: vec![None],
+                sockets: Vec::new(),
+                open_clip: None,
+            },
+        );
+        loaded.insert(
+            LootContainerMeshHint::DahlAmmo,
+            LoadedLootContainerTemplate {
+                hint: LootContainerMeshHint::DahlAmmo,
+                mesh: ammo_mesh,
+                normals: Vec::new(),
+                material_diffuses: vec![None],
+                material_normals: vec![None],
+                material_emissives: vec![Some((16, 16, emis_rgba))],
+                sockets: Vec::new(),
+                open_clip: None,
+            },
+        );
+        loaded.insert(
+            LootContainerMeshHint::BullymongPile,
+            LoadedLootContainerTemplate {
+                hint: LootContainerMeshHint::BullymongPile,
+                mesh: pile_mesh,
+                normals: Vec::new(),
+                material_diffuses: vec![None],
+                material_normals: vec![None],
+                material_emissives: vec![None],
+                sockets: Vec::new(),
+                open_clip: None,
+            },
+        );
+
+        let mut layer = LootContainerMeshLayer::new();
+        layer.ingest_loaded(loaded);
+        assert_eq!(layer.template_led_indicators(LootContainerMeshHint::HyperionChest).len(), 1);
+        assert!(layer.template_cavity_backing(LootContainerMeshHint::HyperionChest).is_some());
+        assert_eq!(layer.template_led_indicators(LootContainerMeshHint::DahlAmmo).len(), 1);
+        assert!(layer.template_cavity_backing(LootContainerMeshHint::DahlAmmo).is_some());
+        assert!(layer.template_led_indicators(LootContainerMeshHint::BullymongPile).is_empty());
+        assert!(layer.template_cavity_backing(LootContainerMeshHint::BullymongPile).is_none());
+        assert_eq!(layer.template_ground_lift_z_uu(LootContainerMeshHint::BullymongPile), 0.0);
+        assert!(layer.template_ground_lift_z_uu(LootContainerMeshHint::HyperionChest) > 0.2);
+
+        let fmt = wgpu::TextureFormat::Rgba16Float;
+        let vp = Mat4::IDENTITY;
+        let lighting = Lighting::viewer();
+
+        // Headless color + reverse-Z depth targets so `layer.draw(pass)` executes the real overlay pipeline.
+        let color_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("wc4 test color"),
+            size: wgpu::Extent3d {
+                width: 64,
+                height: 64,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: fmt,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let color_view = color_tex.create_view(&Default::default());
+        let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("wc4 test depth"),
+            size: wgpu::Extent3d {
+                width: 64,
+                height: 64,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let depth_view = depth_tex.create_view(&Default::default());
+
+        let run_and_draw = |layer: &mut LootContainerMeshLayer, updates: &[LootContainerTransformUpdate]| {
+            let mut enc = device.create_command_encoder(&Default::default());
+            layer.prepare(&device, &queue, &mut enc, fmt, None, &vp, [0.0, 0.0, 0.0], &lighting, updates);
+            {
+                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("wc4 loot overlay pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &color_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(0.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                layer.draw(&mut pass);
+            }
+            queue.submit([enc.finish()]);
+        };
+
+        // Frame 1: Organic BullymongPile alone -> 0 LEDs, 0 cavity backing -> 0 overlay vertices.
+        let pile_only = [LootContainerTransformUpdate {
+            id: 1,
+            kind: LootContainerKind::TrashPile,
+            mesh_hint: LootContainerMeshHint::BullymongPile,
+            pos: [100.0, 0.0, 0.0],
+            yaw_rad: 0.0,
+            lid_open_fraction: 0.0,
+            lid_pitch_rad: 0.0,
+            glow_intensity: 0.0,
+        }];
+        run_and_draw(&mut layer, &pile_only);
+        assert_eq!(layer.overlay_gpu_allocations(), 1);
+        assert_eq!(layer.last_overlay_vertex_count(), 0);
+
+        // Frame 2: Closed HyperionChest (12 verts: bezel+lens) + closed DahlAmmo (6 verts: lens) + BullymongPile (0) = 18 verts.
+        let closed_mix = [
+            LootContainerTransformUpdate {
+                id: 10,
+                kind: LootContainerKind::RedWeaponChest,
+                mesh_hint: LootContainerMeshHint::HyperionChest,
+                pos: [150.0, 0.0, 0.0],
+                yaw_rad: 0.0,
+                lid_open_fraction: 0.0,
+                lid_pitch_rad: 0.0,
+                glow_intensity: 0.2,
+            },
+            LootContainerTransformUpdate {
+                id: 20,
+                kind: LootContainerKind::AmmoCrate,
+                mesh_hint: LootContainerMeshHint::DahlAmmo,
+                pos: [250.0, 40.0, 0.0],
+                yaw_rad: 0.5,
+                lid_open_fraction: 0.02,
+                lid_pitch_rad: 0.03,
+                glow_intensity: 0.0,
+            },
+            pile_only[0],
+        ];
+        run_and_draw(&mut layer, &closed_mix);
+        assert_eq!(layer.overlay_gpu_allocations(), 1, "zero per-frame GPU overlay reallocations");
+        assert_eq!(layer.last_overlay_vertex_count(), 18);
+
+        // Frame 3: Both mechanical containers cross open threshold (`>= 0.05`) -> LEDs flip to red
+        // AND both emit dark interior cavity backing (+6 verts each -> 30 verts), with zero reallocs!
+        let opened_mix = [
+            LootContainerTransformUpdate {
+                lid_open_fraction: 1.0,
+                lid_pitch_rad: 1.5,
+                ..closed_mix[0]
+            },
+            LootContainerTransformUpdate {
+                lid_open_fraction: 0.6,
+                lid_pitch_rad: 0.9,
+                ..closed_mix[1]
+            },
+            LootContainerTransformUpdate {
+                lid_open_fraction: 1.0,
+                lid_pitch_rad: 0.5,
+                ..closed_mix[2]
+            },
+        ];
+        run_and_draw(&mut layer, &opened_mix);
+        assert_eq!(layer.overlay_gpu_allocations(), 1, "still exactly one GPU allocation");
+        assert_eq!(layer.last_overlay_vertex_count(), 30);
+
+        // Frame 4: Stationary settled frame -> 0 skin dispatches, same 30 overlay verts, 1 allocation!
+        run_and_draw(&mut layer, &opened_mix);
+        assert_eq!(layer.last_skin_dispatches(), 0);
+        assert_eq!(layer.overlay_gpu_allocations(), 1);
+        assert_eq!(layer.last_overlay_vertex_count(), 30);
+
+        // Frame 5: Empty container slice clears overlay vertex count cleanly.
+        run_and_draw(&mut layer, &[]);
+        assert_eq!(layer.last_overlay_vertex_count(), 0);
+        assert_eq!(layer.overlay_gpu_allocations(), 1);
+
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
     }
 }
