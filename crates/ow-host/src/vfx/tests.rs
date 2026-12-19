@@ -1138,3 +1138,537 @@ fn offscreen_wgpu_vfx_renders_elemental_burst_casings_and_status_ticks() {
     assert!(lit_pixels > 40, "expected visible elemental VFX pixels, found {lit_pixels}");
     assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
 }
+
+#[test]
+fn surface_impact_spawns_distinct_surface_typed_particles_without_nan() {
+    let read_f32 = |bytes: &[u8], off: usize| -> f32 {
+        f32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+    };
+    let assert_all_finite = |bytes: &[u8], label: &str| {
+        for chunk in bytes.chunks_exact(4) {
+            let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            assert!(v.is_finite(), "{label}: non-finite vertex float {v}");
+        }
+    };
+
+    // Invalid inputs rejected cleanly; zero-length normal falls back cleanly to +Z.
+    let mut guard = VfxState::new();
+    assert!(!guard.spawn_surface_impact([f32::NAN, 0.0, 0.0], [0.0, 0.0, 1.0], ImpactSurfaceKind::Flesh, None));
+    assert!(!guard.spawn_surface_impact([0.0; 3], [0.0, f32::INFINITY, 0.0], ImpactSurfaceKind::Metal, None));
+    assert!(!guard.spawn_surface_impact(
+        [0.0; 3],
+        [0.0, 0.0, 1.0],
+        ImpactSurfaceKind::Armor,
+        Some([-0.2, 1.0, 0.5]),
+    ));
+    assert!(!guard.spawn_surface_impact(
+        [0.0; 3],
+        [0.0, 0.0, 1.0],
+        ImpactSurfaceKind::Shield,
+        Some([f32::NAN, 1.0, 1.0]),
+    ));
+    assert!(guard.is_empty());
+    assert!(guard.spawn_surface_impact([10.0, 0.0, 20.0], [0.0, 0.0, 0.0], ImpactSurfaceKind::Snow, None));
+    assert!(guard.combat_alpha_particle_count() > 0);
+    guard.clear();
+    assert!(guard.is_empty());
+
+    // Verify default_decal_kind surface mapping.
+    assert_eq!(ImpactSurfaceKind::Flesh.default_decal_kind(), Some(ImpactDecalKind::BloodSplat));
+    assert_eq!(ImpactSurfaceKind::Snow.default_decal_kind(), Some(ImpactDecalKind::IceCrack));
+    assert_eq!(ImpactSurfaceKind::Ice.default_decal_kind(), Some(ImpactDecalKind::IceCrack));
+    assert_eq!(ImpactSurfaceKind::Metal.default_decal_kind(), Some(ImpactDecalKind::BulletHole));
+    assert_eq!(ImpactSurfaceKind::Stone.default_decal_kind(), Some(ImpactDecalKind::BulletHole));
+    assert_eq!(ImpactSurfaceKind::Wood.default_decal_kind(), Some(ImpactDecalKind::BulletHole));
+    assert_eq!(ImpactSurfaceKind::Armor.default_decal_kind(), Some(ImpactDecalKind::BulletHole));
+    assert_eq!(ImpactSurfaceKind::Shield.default_decal_kind(), None);
+
+    let cam = ([0.0, 0.0, 50.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+
+    // 1. Flesh: crimson/dark-red SHAPE_BLOOD_SPLATTER droplets & mist arcing with gravity, 0 yellow sparks.
+    let mut flesh = VfxState::new();
+    assert!(flesh.spawn_surface_impact([100.0, 0.0, 40.0], [-1.0, 0.0, 0.2], ImpactSurfaceKind::Flesh, None));
+    assert_eq!(flesh.spark_count(), 0, "kinetic Flesh hit must not emit yellow metallic sparks");
+    assert_eq!(flesh.combat_alpha_particle_count(), 10);
+    let vz_before = flesh.combat_alpha_particles[0].velocity[2];
+    flesh.step(0.08);
+    let vz_after = flesh.combat_alpha_particles[0].velocity[2];
+    assert!(vz_after < vz_before - 20.0, "Flesh blood droplets must arc downward under gravity");
+    let (flesh_bytes, flesh_quads) =
+        build_combat_alpha_vfx_vertices(cam.0, cam.1, cam.2, &flesh).unwrap();
+    assert_eq!(flesh_quads, 10);
+    assert_all_finite(&flesh_bytes, "flesh");
+    for q in 0..flesh_quads {
+        let base = q * 4 * VFX_VERTEX_BYTES;
+        let r = read_f32(&flesh_bytes, base + 20);
+        let g = read_f32(&flesh_bytes, base + 24);
+        let b = read_f32(&flesh_bytes, base + 28);
+        let shape = read_f32(&flesh_bytes, base + 36);
+        assert!(
+            (shape - SHAPE_BLOOD_SPLATTER).abs() < 1e-5,
+            "Flesh must emit SHAPE_BLOOD_SPLATTER, got {shape}"
+        );
+        assert!(r > 0.35 && r > g * 5.0 && r > b * 5.0, "Flesh blood must be crimson: [{r},{g},{b}]");
+    }
+    // Optional elemental hit on Flesh adds elemental sparks while preserving blood splatter.
+    assert!(flesh.spawn_surface_impact(
+        [100.0, 0.0, 40.0],
+        [-1.0, 0.0, 0.0],
+        ImpactSurfaceKind::Flesh,
+        Some(VfxElement::Shock.element_color_rgb()),
+    ));
+    assert_eq!(flesh.spark_count(), 3);
+
+    // 2. Snow: powdery white-cyan snow puffs + crystalline snowflake chips, zero yellow metallic sparks.
+    let mut snow = VfxState::new();
+    assert!(snow.spawn_surface_impact([120.0, 0.0, 10.0], [0.0, 0.0, 1.0], ImpactSurfaceKind::Snow, None));
+    assert_eq!(snow.spark_count(), 0, "Snow hit without element must not emit yellow metallic sparks");
+    assert_eq!(snow.combat_alpha_particle_count(), 10);
+    snow.step(0.05);
+    let (snow_bytes, snow_quads) =
+        build_combat_alpha_vfx_vertices(cam.0, cam.1, cam.2, &snow).unwrap();
+    assert_eq!(snow_quads, 10);
+    assert_all_finite(&snow_bytes, "snow");
+    let mut saw_snow_wisp = false;
+    let mut saw_snow_chip = false;
+    for q in 0..snow_quads {
+        let base = q * 4 * VFX_VERTEX_BYTES;
+        let r = read_f32(&snow_bytes, base + 20);
+        let g = read_f32(&snow_bytes, base + 24);
+        let b = read_f32(&snow_bytes, base + 28);
+        let shape = read_f32(&snow_bytes, base + 36);
+        assert!(b >= g && g >= r && b > 0.90, "Snow puffs/chips must be cool white-cyan: [{r},{g},{b}]");
+        if (shape - SHAPE_SMOKE_WISP).abs() < 1e-5 {
+            saw_snow_wisp = true;
+        } else if (shape - SHAPE_SNOWFLAKE).abs() < 1e-5 {
+            saw_snow_chip = true;
+        }
+    }
+    assert!(saw_snow_wisp && saw_snow_chip, "Snow must emit both snow puff plumes and crystalline chips");
+
+    // 3. Ice: crystalline chips + frosted puffs + glacial cyan glint sparks (not yellow).
+    let mut ice = VfxState::new();
+    assert!(ice.spawn_surface_impact([120.0, 15.0, 10.0], [0.0, 0.0, 1.0], ImpactSurfaceKind::Ice, None));
+    assert_eq!(ice.combat_alpha_particle_count(), 10);
+    assert_eq!(ice.spark_count(), 3);
+    ice.step(0.04);
+    let (ice_alpha, ice_alpha_q) = build_combat_alpha_vfx_vertices(cam.0, cam.1, cam.2, &ice).unwrap();
+    let (ice_add, ice_add_q) = build_vfx_vertices(cam.0, cam.1, cam.2, &ice).unwrap();
+    assert_eq!(ice_alpha_q, 10);
+    assert_eq!(ice_add_q, 3);
+    assert_all_finite(&ice_alpha, "ice alpha");
+    assert_all_finite(&ice_add, "ice add");
+    let glint_r = read_f32(&ice_add, 20);
+    let glint_b = read_f32(&ice_add, 28);
+    assert!(glint_b > glint_r * 2.0, "Ice glints must be cyan, not yellow: r={glint_r} b={glint_b}");
+
+    // 4. Shield: crackling electric-cyan hexagonal ring (SHAPE_SHIELD_RING) + cyan sparks.
+    let mut shield = VfxState::new();
+    assert!(shield.spawn_surface_impact([130.0, 0.0, 50.0], [-1.0, 0.0, 0.0], ImpactSurfaceKind::Shield, None));
+    assert_eq!(shield.burst_ring_count(), 1);
+    assert_eq!(shield.spark_count(), 8);
+    shield.step(0.03);
+    let (shield_bytes, shield_quads) = build_vfx_vertices(cam.0, cam.1, cam.2, &shield).unwrap();
+    assert_eq!(shield_quads, 10, "1 surface-aligned + 1 billboard shield ring + 8 sparks");
+    assert_all_finite(&shield_bytes, "shield");
+    let ring_shape = read_f32(&shield_bytes, 36);
+    let ring_r = read_f32(&shield_bytes, 20);
+    let ring_b = read_f32(&shield_bytes, 28);
+    assert!((ring_shape - SHAPE_SHIELD_RING).abs() < 1e-5, "expected SHAPE_SHIELD_RING, got {ring_shape}");
+    assert!(ring_b > ring_r * 4.0, "Shield ring must be electric cyan: r={ring_r} b={ring_b}");
+
+    // 5. Armor: bright orange-white high-energy ricochet sparks + dark scorch wisps.
+    let mut armor = VfxState::new();
+    assert!(armor.spawn_surface_impact([140.0, 0.0, 50.0], [-1.0, 0.0, 0.0], ImpactSurfaceKind::Armor, None));
+    assert_eq!(armor.spark_count(), 10);
+    assert_eq!(armor.combat_alpha_particle_count(), 2);
+    armor.step(0.03);
+    let (armor_add, armor_add_q) = build_vfx_vertices(cam.0, cam.1, cam.2, &armor).unwrap();
+    let (armor_alpha, armor_alpha_q) = build_combat_alpha_vfx_vertices(cam.0, cam.1, cam.2, &armor).unwrap();
+    assert_eq!(armor_add_q, 10);
+    assert_eq!(armor_alpha_q, 2);
+    assert_all_finite(&armor_add, "armor add");
+    assert_all_finite(&armor_alpha, "armor alpha");
+    let armor_r = read_f32(&armor_add, 20);
+    let armor_g = read_f32(&armor_add, 24);
+    assert!(armor_r > 3.5 && armor_g > 1.5, "Armor ricochets must be hot orange-white HDR: r={armor_r} g={armor_g}");
+
+    // 6. Metal, Stone, Wood: distinct surface-appropriate dust & spark bursts + full expiry.
+    for (surface, expected_sparks, expected_alpha) in [
+        (ImpactSurfaceKind::Metal, 8usize, 2usize),
+        (ImpactSurfaceKind::Stone, 4usize, 5usize),
+        (ImpactSurfaceKind::Wood, 3usize, 5usize),
+    ] {
+        let mut s_a = VfxState::new();
+        let mut s_b = VfxState::new();
+        for s in [&mut s_a, &mut s_b] {
+            assert!(s.spawn_surface_impact([150.0, 0.0, 40.0], [0.0, 0.0, 1.0], surface, None));
+        }
+        assert_eq!(s_a.spark_count(), expected_sparks, "unexpected spark count for {surface:?}");
+        assert_eq!(
+            s_a.combat_alpha_particle_count(),
+            expected_alpha,
+            "unexpected dust/smoke count for {surface:?}"
+        );
+        s_a.step(0.04);
+        s_b.step(0.04);
+        let va = build_vfx_vertices(cam.0, cam.1, cam.2, &s_a).unwrap();
+        let vb = build_vfx_vertices(cam.0, cam.1, cam.2, &s_b).unwrap();
+        let aa = build_combat_alpha_vfx_vertices(cam.0, cam.1, cam.2, &s_a).unwrap();
+        let ab = build_combat_alpha_vfx_vertices(cam.0, cam.1, cam.2, &s_b).unwrap();
+        assert_eq!(va, vb, "deterministic additive vertices for {surface:?}");
+        assert_eq!(aa, ab, "deterministic alpha vertices for {surface:?}");
+        assert_all_finite(&va.0, "surface add");
+        assert_all_finite(&aa.0, "surface alpha");
+        s_a.step(1.0);
+        assert!(s_a.is_empty(), "{surface:?} impact particles must expire cleanly after 1.0 s");
+    }
+}
+
+#[test]
+fn impact_decal_ring_buffer_caps_at_64_handles_vertical_and_horizontal_normals_and_expires() {
+    assert_eq!(MAX_IMPACT_DECALS, 64);
+    assert_eq!(DECAY_LIFETIME_SEC, 18.0);
+    assert_eq!(IMPACT_DECAL_FADE_OUT_SEC, 3.0);
+    assert_eq!(IMPACT_DECAL_NORMAL_BIAS_UU, 1.5);
+
+    let read_f32 = |bytes: &[u8], off: usize| -> f32 {
+        f32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+    };
+
+    // 1. Reject non-finite and non-positive inputs cleanly.
+    let mut bad = VfxState::new();
+    assert!(!bad.spawn_impact_decal([f32::NAN, 0.0, 0.0], [0.0, 0.0, 1.0], 8.0, ImpactDecalKind::BulletHole));
+    assert!(!bad.spawn_impact_decal([0.0; 3], [0.0, f32::NEG_INFINITY, 0.0], 8.0, ImpactDecalKind::ScorchRing));
+    assert!(!bad.spawn_impact_decal([0.0; 3], [0.0, 0.0, 1.0], 0.0, ImpactDecalKind::BloodSplat));
+    assert!(!bad.spawn_impact_decal([0.0; 3], [0.0, 0.0, 1.0], -5.0, ImpactDecalKind::IceCrack));
+    assert!(!bad.spawn_impact_decal([0.0; 3], [0.0, 0.0, 1.0], f32::NAN, ImpactDecalKind::BulletHole));
+    assert!(bad.is_empty());
+
+    // 2. Vertical (+Z, -Z), horizontal (+X, -X, +Y, -Y), diagonal, and zero-fallback normals produce finite
+    //    surface-aligned quads biased exactly +1.5 uu along the unit surface normal.
+    let cases: [([f32; 3], [f32; 3], [f64; 3], ImpactDecalKind, f32); 8] = [
+        ([10.0, 20.0, 30.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0], ImpactDecalKind::BulletHole, SHAPE_DECAL_BULLET_HOLE),
+        ([15.0, 25.0, 35.0], [0.0, 0.0, -1.0], [0.0, 0.0, -1.0], ImpactDecalKind::ScorchRing, SHAPE_DECAL_SCORCH_RING),
+        ([20.0, 30.0, 40.0], [1.0, 0.0, 0.0], [1.0, 0.0, 0.0], ImpactDecalKind::BloodSplat, SHAPE_DECAL_BLOOD_SPLAT),
+        ([25.0, 35.0, 45.0], [-1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], ImpactDecalKind::IceCrack, SHAPE_DECAL_ICE_CRACK),
+        ([30.0, 40.0, 50.0], [0.0, 1.0, 0.0], [0.0, 1.0, 0.0], ImpactDecalKind::BulletHole, SHAPE_DECAL_BULLET_HOLE),
+        ([35.0, 45.0, 55.0], [0.0, -1.0, 0.0], [0.0, -1.0, 0.0], ImpactDecalKind::ScorchRing, SHAPE_DECAL_SCORCH_RING),
+        (
+            [40.0, 50.0, 60.0],
+            [1.0, 1.0, 1.0],
+            [1.0 / sqrt_f64(3.0), 1.0 / sqrt_f64(3.0), 1.0 / sqrt_f64(3.0)],
+            ImpactDecalKind::BloodSplat,
+            SHAPE_DECAL_BLOOD_SPLAT,
+        ),
+        ([45.0, 55.0, 65.0], [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], ImpactDecalKind::IceCrack, SHAPE_DECAL_ICE_CRACK),
+    ];
+
+    let mut orient = VfxState::new();
+    for &(pos, normal, _, kind, _) in &cases {
+        assert!(orient.spawn_impact_decal(pos, normal, 12.0, kind));
+    }
+    assert_eq!(orient.impact_decal_count(), cases.len());
+    let (bytes, quads) = build_impact_decal_vertices(&orient);
+    assert_eq!(quads, cases.len());
+    assert_eq!(bytes.len(), cases.len() * 4 * VFX_VERTEX_BYTES);
+
+    for (i, &(pos, _, unit_n, _, expected_shape)) in cases.iter().enumerate() {
+        let quad_base = i * 4 * VFX_VERTEX_BYTES;
+        for v in 0..4usize {
+            let vbase = quad_base + v * VFX_VERTEX_BYTES;
+            for f_i in 0..(VFX_VERTEX_BYTES / 4) {
+                assert!(read_f32(&bytes, vbase + f_i * 4).is_finite(), "non-finite decal vertex float");
+            }
+            let vx = f64::from(read_f32(&bytes, vbase));
+            let vy = f64::from(read_f32(&bytes, vbase + 4));
+            let vz = f64::from(read_f32(&bytes, vbase + 8));
+            let shape = read_f32(&bytes, vbase + 36);
+            assert!((shape - expected_shape).abs() < 1e-5, "expected shape {expected_shape}, got {shape}");
+            // Every corner must sit on the plane dot(corner - pos, unit_n) == +1.5 uu.
+            let signed_dist = (vx - f64::from(pos[0])) * unit_n[0]
+                + (vy - f64::from(pos[1])) * unit_n[1]
+                + (vz - f64::from(pos[2])) * unit_n[2];
+            assert!(
+                (signed_dist - f64::from(IMPACT_DECAL_NORMAL_BIAS_UU)).abs() < 1e-3,
+                "decal {i} corner {v} plane offset {signed_dist} != 1.5 uu"
+            );
+        }
+    }
+
+    // 3. Smooth fade-out over final 3.0 s and full expiration at 18.0 s.
+    let alpha_t0 = read_f32(&bytes, 32);
+    orient.step(15.0);
+    assert_eq!(orient.impact_decal_count(), cases.len());
+    let (bytes_15, _) = build_impact_decal_vertices(&orient);
+    let alpha_t15 = read_f32(&bytes_15, 32);
+    assert!((alpha_t15 - alpha_t0).abs() < 1e-5, "decal should stay full alpha until final 3.0 s");
+
+    orient.step(1.5); // age = 16.5 s -> remaining = 1.5 s (halfway through 3.0 s smoothstep tail)
+    assert_eq!(orient.impact_decal_count(), cases.len());
+    let (bytes_16_5, _) = build_impact_decal_vertices(&orient);
+    let alpha_t16_5 = read_f32(&bytes_16_5, 32);
+    assert!(
+        (alpha_t16_5 - alpha_t0 * 0.5).abs() < 1e-4,
+        "decal alpha at remaining=1.5s should be 50% ({alpha_t16_5} vs {})",
+        alpha_t0 * 0.5
+    );
+
+    orient.step(1.2); // age = 17.7 s -> remaining = 0.3 s
+    let (bytes_17_7, _) = build_impact_decal_vertices(&orient);
+    let alpha_t17_7 = read_f32(&bytes_17_7, 32);
+    assert!(alpha_t17_7 > 0.0 && alpha_t17_7 < alpha_t16_5 * 0.25);
+
+    orient.step(0.35); // age = 18.05 s >= 18.0 s
+    assert_eq!(orient.impact_decal_count(), 0);
+    assert!(orient.is_empty());
+
+    // 4. Ring buffer wraps cleanly at MAX_IMPACT_DECALS (64), evicting oldest entries FIFO.
+    let mut ring = VfxState::new();
+    for i in 0..100usize {
+        let kind = match i % 4 {
+            0 => ImpactDecalKind::BulletHole,
+            1 => ImpactDecalKind::ScorchRing,
+            2 => ImpactDecalKind::BloodSplat,
+            _ => ImpactDecalKind::IceCrack,
+        };
+        assert!(ring.spawn_impact_decal([i as f32 * 10.0, 0.0, 0.0], [0.0, 0.0, 1.0], 6.0, kind));
+    }
+    assert_eq!(ring.impact_decal_count(), MAX_IMPACT_DECALS);
+    let (ring_bytes, ring_quads) = build_impact_decal_vertices(&ring);
+    assert_eq!(ring_quads, MAX_IMPACT_DECALS);
+    assert_eq!(ring_bytes.len(), MAX_IMPACT_DECALS * 4 * VFX_VERTEX_BYTES);
+
+    // Oldest retained decal is index 36 (x ~ 360.0), newest is index 99 (x ~ 990.0).
+    let quad_center_x = |q: usize| -> f32 {
+        let base = q * 4 * VFX_VERTEX_BYTES;
+        (0..4).map(|v| read_f32(&ring_bytes, base + v * VFX_VERTEX_BYTES)).sum::<f32>() * 0.25
+    };
+    assert!(
+        (quad_center_x(0) - 360.0).abs() < 1e-2,
+        "oldest retained ring decal should be #36 (x=360), got {}",
+        quad_center_x(0)
+    );
+    assert!(
+        (quad_center_x(MAX_IMPACT_DECALS - 1) - 990.0).abs() < 1e-2,
+        "newest retained ring decal should be #99 (x=990), got {}",
+        quad_center_x(MAX_IMPACT_DECALS - 1)
+    );
+}
+
+#[test]
+fn rocket_smoke_puff_emits_exhaust_core_and_expanding_buoyant_smoke_and_expires() {
+    let read_f32 = |bytes: &[u8], off: usize| -> f32 {
+        f32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+    };
+
+    let mut bad = VfxState::new();
+    assert!(!bad.spawn_rocket_smoke_puff([f32::NAN, 0.0, 0.0], [1.0, 0.0, 0.0], [3.4, 1.8, 0.3]));
+    assert!(!bad.spawn_rocket_smoke_puff([0.0; 3], [0.0, f32::INFINITY, 0.0], [3.4, 1.8, 0.3]));
+    assert!(!bad.spawn_rocket_smoke_puff([0.0; 3], [1.0, 0.0, 0.0], [-0.5, 1.0, 0.2]));
+    assert!(bad.is_empty());
+
+    // Valid Torgue gyrojet trail sample + zero vel_dir / zero flame_rgb safe fallback.
+    let mut state = VfxState::new();
+    let flame = [3.60, 1.85, 0.32];
+    assert!(state.spawn_rocket_smoke_puff([200.0, 0.0, 60.0], [1.0, 0.0, 0.0], flame));
+    assert_eq!(state.spark_count(), 2, "expected glowing exhaust core + trailing ember spark");
+    assert_eq!(state.combat_alpha_particle_count(), 2, "expected 2 expanding smoky-grey drift puffs");
+
+    let cam = ([0.0, 0.0, 60.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+    let (add_t0, add_q0) = build_vfx_vertices(cam.0, cam.1, cam.2, &state).unwrap();
+    let (alpha_t0, alpha_q0) = build_combat_alpha_vfx_vertices(cam.0, cam.1, cam.2, &state).unwrap();
+    assert_eq!(add_q0, 2);
+    assert_eq!(alpha_q0, 2);
+    assert_eq!(
+        [read_f32(&add_t0, 20), read_f32(&add_t0, 24), read_f32(&add_t0, 28)],
+        flame
+    );
+    assert!((read_f32(&alpha_t0, 36) - SHAPE_SMOKE_WISP).abs() < 1e-5);
+
+    let quad_half_height = |bytes: &[u8]| -> f32 {
+        let mut min_z = f32::INFINITY;
+        let mut max_z = f32::NEG_INFINITY;
+        for v in 0..4usize {
+            let z = read_f32(bytes, v * VFX_VERTEX_BYTES + 8);
+            min_z = min_z.min(z);
+            max_z = max_z.max(z);
+        }
+        0.5 * (max_z - min_z)
+    };
+    let z0 = state.combat_alpha_particles[0].position[2];
+    let size0 = quad_half_height(&alpha_t0);
+
+    // Stepping advances exhaust expiry while smoke puffs expand and drift gently upward.
+    state.step(0.28);
+    assert_eq!(state.spark_count(), 0, "short-lived exhaust core & ember should expire by 0.28 s");
+    assert_eq!(state.combat_alpha_particle_count(), 2, "smoke puffs should linger past 0.28 s");
+    let (alpha_t1, _) = build_combat_alpha_vfx_vertices(cam.0, cam.1, cam.2, &state).unwrap();
+    let z1 = state.combat_alpha_particles[0].position[2];
+    let size1 = quad_half_height(&alpha_t1);
+    assert!(z1 > z0, "rocket smoke puff should rise gently: z0={z0} z1={z1}");
+    assert!(size1 > size0 * 1.25, "rocket smoke puff should expand cleanly: size0={size0} size1={size1}");
+
+    // Zero velocity direction & zero flame color fall back cleanly without NaN.
+    assert!(state.spawn_rocket_smoke_puff([150.0, 10.0, 50.0], [0.0; 3], [0.0; 3]));
+    let (fallback_add, fallback_q) = build_vfx_vertices(cam.0, cam.1, cam.2, &state).unwrap();
+    assert_eq!(fallback_q, 2);
+    assert!(read_f32(&fallback_add, 20) > 1.0, "zero flame_rgb must default to warm HDR amber");
+
+    // Everything expires cleanly after 1.5 s.
+    state.step(1.5);
+    assert!(state.is_empty());
+}
+
+#[test]
+fn surface_impacts_decals_and_rocket_smoke_wgsl_compiles_and_smoke_renders_without_wgpu_errors() {
+    use crate::render::SCENE_HDR_FORMAT;
+
+    let Some((device, queue, errors)) = headless() else {
+        return;
+    };
+    let mut hdr_renderer = VfxRenderer::new(&device, SCENE_HDR_FORMAT).unwrap();
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let mut srgb_renderer = VfxRenderer::new(&device, format).unwrap();
+
+    let camera = FlyCamera::at([0.0, 0.0, 50.0], Rotator::default());
+    let vp = camera.view_projection(64, 64).unwrap();
+    let cam_pos = [0.0, 0.0, 50.0];
+    let cam_right = [0.0, 1.0, 0.0];
+    let cam_up = [0.0, 0.0, 1.0];
+
+    let make_depth = || {
+        device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("wb8 surface vfx depth"),
+                size: wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: DEPTH_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            })
+            .create_view(&Default::default())
+    };
+
+    // 1. Render all surface impacts + rocket smoke + all 4 persistent decal kinds together.
+    let mut state = VfxState::new();
+    state.spawn_surface_impact([95.0, -18.0, 52.0], [-1.0, 0.0, 0.0], ImpactSurfaceKind::Flesh, None);
+    state.spawn_surface_impact([95.0, 0.0, 52.0], [-1.0, 0.0, 0.0], ImpactSurfaceKind::Snow, None);
+    state.spawn_surface_impact([95.0, 18.0, 52.0], [-1.0, 0.0, 0.0], ImpactSurfaceKind::Ice, None);
+    state.spawn_surface_impact([95.0, -12.0, 38.0], [-1.0, 0.0, 0.0], ImpactSurfaceKind::Shield, None);
+    state.spawn_surface_impact([95.0, 12.0, 38.0], [-1.0, 0.0, 0.0], ImpactSurfaceKind::Armor, None);
+    state.spawn_surface_impact([95.0, 0.0, 62.0], [-1.0, 0.0, 0.0], ImpactSurfaceKind::Metal, None);
+    state.spawn_rocket_smoke_puff([85.0, 4.0, 48.0], [1.0, 0.0, 0.0], [3.5, 1.8, 0.35]);
+    state.spawn_impact_decal([110.0, -24.0, 50.0], [-1.0, 0.0, 0.0], 14.0, ImpactDecalKind::BulletHole);
+    state.spawn_impact_decal([110.0, -8.0, 50.0], [-1.0, 0.0, 0.0], 16.0, ImpactDecalKind::ScorchRing);
+    state.spawn_impact_decal([110.0, 8.0, 50.0], [-1.0, 0.0, 0.0], 16.0, ImpactDecalKind::BloodSplat);
+    state.spawn_impact_decal([110.0, 24.0, 50.0], [-1.0, 0.0, 0.0], 16.0, ImpactDecalKind::IceCrack);
+    state.step(0.05);
+
+    let hdr_staged = hdr_renderer
+        .update(&queue, &vp, cam_pos, cam_right, cam_up, &state)
+        .unwrap();
+    let srgb_staged = srgb_renderer
+        .update(&queue, &vp, cam_pos, cam_right, cam_up, &state)
+        .unwrap();
+    assert_eq!(hdr_staged, srgb_staged);
+    assert!(srgb_renderer.active_quad_count() > 20);
+    assert!(srgb_renderer.active_combat_alpha_quad_count() > 20);
+    assert_eq!(srgb_renderer.active_impact_decal_count(), 4);
+    assert_eq!(
+        srgb_staged,
+        srgb_renderer.active_quad_count()
+            + srgb_renderer.active_combat_alpha_quad_count()
+            + srgb_renderer.active_impact_decal_count()
+    );
+
+    let depth_view = make_depth();
+    let rgba = capture_with(&device, &queue, format, (64, 64), &mut |encoder, view| {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("wb8 combined smoke pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(0.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+        srgb_renderer.draw(&mut pass);
+        Ok(())
+    })
+    .unwrap();
+    let lit_pixels = rgba.chunks_exact(4).filter(|p| p[0] > 20 || p[1] > 20 || p[2] > 20).count();
+    assert!(lit_pixels > 100, "expected visible WB-8 surface VFX pixels, found {lit_pixels}");
+
+    // 2. Render decals-only over a bright grey wall clear to confirm alpha-blended dark BulletHole/ScorchRing
+    //    and crimson BloodSplat decals visibly darken/tint surfaces (and IceCrack brightens with frost).
+    let mut decals_only = VfxState::new();
+    decals_only.spawn_impact_decal([80.0, -18.0, 50.0], [-1.0, 0.0, 0.0], 16.0, ImpactDecalKind::BulletHole);
+    decals_only.spawn_impact_decal([80.0, 0.0, 50.0], [-1.0, 0.0, 0.0], 18.0, ImpactDecalKind::ScorchRing);
+    decals_only.spawn_impact_decal([80.0, 18.0, 50.0], [-1.0, 0.0, 0.0], 18.0, ImpactDecalKind::BloodSplat);
+    decals_only.spawn_impact_decal([80.0, 0.0, 68.0], [-1.0, 0.0, 0.0], 16.0, ImpactDecalKind::IceCrack);
+    let decal_staged = srgb_renderer
+        .update(&queue, &vp, cam_pos, cam_right, cam_up, &decals_only)
+        .unwrap();
+    assert_eq!(decal_staged, 4);
+    assert_eq!(srgb_renderer.active_impact_decal_count(), 4);
+
+    let depth_view2 = make_depth();
+    let wall_rgba = capture_with(&device, &queue, format, (64, 64), &mut |encoder, view| {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("wb8 decals wall pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.5, g: 0.5, b: 0.5, a: 1.0 }),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &depth_view2,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(0.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+        srgb_renderer.draw(&mut pass);
+        Ok(())
+    })
+    .unwrap();
+    // Linear 0.5 in Rgba8UnormSrgb encodes to ~188; BulletHole & ScorchRing must visibly darken pixels below 140.
+    let darkened = wall_rgba
+        .chunks_exact(4)
+        .filter(|p| p[0] < 140 && p[1] < 140 && p[2] < 140)
+        .count();
+    let reddened = wall_rgba
+        .chunks_exact(4)
+        .filter(|p| p[0] > p[1].saturating_add(30) && p[0] > p[2].saturating_add(30))
+        .count();
+    let frosted = wall_rgba
+        .chunks_exact(4)
+        .filter(|p| p[2] > 205 && p[2] > p[0].saturating_add(5))
+        .count();
+    assert!(darkened > 40, "BulletHole/ScorchRing decals must visibly darken bright surface, got {darkened}");
+    assert!(reddened > 20, "BloodSplat decal must visibly paint crimson onto surface, got {reddened}");
+    assert!(frosted > 15, "IceCrack decal must visibly frost bright surface, got {frosted}");
+    assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
+}
