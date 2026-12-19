@@ -82,6 +82,69 @@ pub const FAST_TRAVEL_VISIBLE_ROWS: usize = 13;
 /// Maximum mission lines (`line1..line4`) in `LocationMissions`.
 pub const FAST_TRAVEL_MAX_MISSION_LINES: usize = 4;
 
+/// Exact Borderlands 2 `Default__FastTravelStationGFxMovie.LocationsHeader` HTML (`GameOrder`;
+/// confirmed from `WillowGame.upk` / `WillowGame.int` and `02_real_fast_travel_menu.png`).
+pub const FAST_TRAVEL_LIST_HEADER_GAME_HTML: &str = "<font size=\"26\">LOCATIONS</font>";
+
+/// Exact Borderlands 2 `Default__FastTravelStationGFxMovie.LocationsHeaderAlphabetical` HTML
+/// (`Alphabetical`; confirmed from `WillowGame.upk` / `WillowGame.int`).
+pub const FAST_TRAVEL_LIST_HEADER_ALPHA_HTML: &str =
+    "<font size=\"26\">LOCATIONS</font> <font size=\"16\">(Alphabetical)</font>";
+
+/// Exact Borderlands 2 section-header text color (`5352150 = 0x51AAD6`, light cyan `"Borderlands 2"`
+/// / DLC headers; confirmed from `FastTravelStationGFxMovie.UpdateListPanelItemRenderers` and
+/// `02_real_fast_travel_menu.png`).
+pub const FAST_TRAVEL_SECTION_HEADER_COLOR: u32 = 0x51AAD6;
+
+/// Exact Borderlands 2 destination row text color (`14679039 = 0xDFFBFF`, pale ice-white rows;
+/// confirmed from `FastTravelStationGFxMovie.UpdateListPanelItemRenderers` and
+/// `02_real_fast_travel_menu.png`).
+pub const FAST_TRAVEL_LOCATION_ROW_COLOR: u32 = 0xDFFBFF;
+
+/// Exact Borderlands 2 4th-slot overflow mission teaser (`Default__FastTravelStationGFxMovie.LocationMissionTeaser`).
+pub const FAST_TRAVEL_MISSION_TEASER_MORE: &str = "And Much More!";
+
+/// Base campaign section header label observed in `02_real_fast_travel_menu.png`.
+pub const FAST_TRAVEL_BASE_GAME_SECTION: &str = "Borderlands 2";
+
+/// Two-space visual indent applied to destination rows beneath campaign/DLC section headers
+/// (matching `02_real_fast_travel_menu.png`).
+pub const FAST_TRAVEL_LOCATION_INDENT: &str = "  ";
+
+/// All 29 base Pandora `MapLocationBlob` child clip names observed on `teleport.maps` (`Sprite 82`)
+/// inside `UI_FastTravelStation.FastTravelStation` (`AGENTS.md` rule 1: game object names allowed).
+pub const BASE_PANDORA_MAP_BLOBS: &[&str] = &[
+    "Volcano_Boss_A",
+    "FinalBossAscent",
+    "Interlude",
+    "Ash",
+    "Caverns",
+    "Sanctuary",
+    "TundraTrain",
+    "TundraExpressSecret",
+    "Lynchwood",
+    "TundraExpress",
+    "CraterLake",
+    "IceEast",
+    "IceWest",
+    "GoshDam",
+    "Cliffs",
+    "IceCanyon",
+    "Cliffs_Boss",
+    "SouthpawFactory",
+    "HyperionCity",
+    "SouthernShelfTown",
+    "GlacialIgloo",
+    "FyrestoneOneWay",
+    "OnFireStone",
+    "Grass_A",
+    "TheFridge",
+    "Outwash",
+    "PandoraPark",
+    "Grass_B",
+    "Grass_C",
+];
+
 /// Opacity (`_alpha`) applied to the decorative background `ring` (`UNVERIFIED` host calibration).
 const FAST_TRAVEL_RING_ALPHA: f64 = 32.0;
 
@@ -1655,7 +1718,507 @@ pub struct FastTravelBootReport {
     pub has_sort_button: bool,
 }
 
+/// One rendered row in `teleport.listPanel` (`sel1..sel13`), matching real BL2's interleaved
+/// non-selectable cyan campaign/DLC section headers (`"Borderlands 2"`, DLC packs) and indented
+/// selectable destination rows (`02_real_fast_travel_menu.png`,
+/// `FastTravelStationGFxMovie.UpdateListPanelItemRenderers`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FastTravelDisplayRow {
+    /// Non-selectable cyan (`0x51AAD6`, `disabled = true`) campaign/DLC section header.
+    SectionHeader { label: String },
+    /// Selectable destination row referencing `state.locations[location_index]`.
+    Location {
+        location_index: usize,
+        formatted_label: String,
+        outpost_blob: String,
+        is_current: bool,
+        is_waypoint: bool,
+    },
+}
+
+impl FastTravelDisplayRow {
+    /// Returns the index into `FastTravelMenuState::locations` for a destination row, or `None`
+    /// for a non-selectable section header.
+    pub const fn location_index(&self) -> Option<usize> {
+        match self {
+            FastTravelDisplayRow::SectionHeader { .. } => None,
+            FastTravelDisplayRow::Location { location_index, .. } => Some(*location_index),
+        }
+    }
+
+    /// True when this display row is a non-selectable campaign/DLC section header.
+    pub const fn is_section_header(&self) -> bool {
+        matches!(self, FastTravelDisplayRow::SectionHeader { .. })
+    }
+
+    /// Displayed row text pushed to Scaleform (`label` or indented `formatted_label`).
+    pub fn text(&self) -> &str {
+        match self {
+            FastTravelDisplayRow::SectionHeader { label } => label.as_str(),
+            FastTravelDisplayRow::Location {
+                formatted_label, ..
+            } => formatted_label.as_str(),
+        }
+    }
+
+    /// Observed BL2 `textField.textColor` (`0x51AAD6` for section headers, `0xDFFBFF` for rows).
+    pub const fn text_color(&self) -> u32 {
+        match self {
+            FastTravelDisplayRow::SectionHeader { .. } => FAST_TRAVEL_SECTION_HEADER_COLOR,
+            FastTravelDisplayRow::Location { .. } => FAST_TRAVEL_LOCATION_ROW_COLOR,
+        }
+    }
+
+    /// Resolved `teleport.maps` `MapLocationBlob` clip name (`""` for section headers).
+    pub fn outpost_blob(&self) -> &str {
+        match self {
+            FastTravelDisplayRow::SectionHeader { .. } => "",
+            FastTravelDisplayRow::Location { outpost_blob, .. } => outpost_blob.as_str(),
+        }
+    }
+}
+
+/// Deterministic viewport slicing and scrollbar thumb metrics for `teleport.listPanel`
+/// (`sel1..sel13`, `moreUp`, `moreDown`; `UNVERIFIED` scrollbar thumb math).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FastTravelViewportSlice {
+    pub scroll_top: usize,
+    pub total_rows: usize,
+    pub visible_rows: usize,
+    pub has_more_up: bool,
+    pub has_more_down: bool,
+    pub selected_display_row: Option<usize>,
+    /// Normalized scrollbar thumb top offset in `[0.0, 1.0]` (strictly finite).
+    pub thumb_start_frac: f32,
+    /// Normalized scrollbar thumb height fraction in `(0.0, 1.0]` (strictly finite).
+    pub thumb_size_frac: f32,
+}
+
+/// Active travel confirmation prompt awaiting `[Enter]` confirm or `[Escape]` cancel
+/// (`UNVERIFIED` host confirm prompt state).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FastTravelConfirmPrompt {
+    pub location_index: usize,
+    pub location_id: String,
+    pub display_name: String,
+    pub outpost_name: String,
+}
+
 // ------------------------------------------------------------------------------------------------ pure formatting helpers
+
+/// Returns the authentic Borderlands 2 `teleport.listPanel.header.htmlText` for `sort_mode`
+/// (`<font size="26">LOCATIONS</font>` in game order,
+/// `<font size="26">LOCATIONS</font> <font size="16">(Alphabetical)</font>` in A-Z order;
+/// confirmed from `Default__FastTravelStationGFxMovie` and `02_real_fast_travel_menu.png`).
+pub const fn format_fast_travel_list_header_html(sort_mode: FastTravelSortMode) -> &'static str {
+    match sort_mode {
+        FastTravelSortMode::GameOrder => FAST_TRAVEL_LIST_HEADER_GAME_HTML,
+        FastTravelSortMode::Alphabetical => FAST_TRAVEL_LIST_HEADER_ALPHA_HTML,
+    }
+}
+
+/// Resolves a destination's `(outpost_name, location_id)` to the exact `MapLocationBlob` child
+/// clip name inside `teleport.maps` (`Sprite 82` of `UI_FastTravelStation.FastTravelStation`).
+///
+/// Maps cooked `.upk` map stems and station aliases (`"Glacial_P"`/`"GlacialIntro"` ->
+/// `"GlacialIgloo"`, `"SouthernShelf_P"`/`"SouthernShelf"` -> `"SouthernShelfTown"`,
+/// `"Ice_P"`/`"ThreeHornsDivide"` -> `"IceEast"`, `"Sanctuary_P"` -> `"Sanctuary"`, etc.) while
+/// preserving synthetic mock pin names (e.g. `"SynthAlpha"`) verbatim.
+pub fn resolve_map_blob_name(outpost_name: &str, location_id: &str) -> String {
+    let candidates = [outpost_name.trim(), location_id.trim()];
+    for raw in candidates {
+        if raw.is_empty() {
+            continue;
+        }
+        let leaf = raw.rsplit('.').next().unwrap_or(raw).trim();
+        let no_upk = leaf
+            .strip_suffix(".upk")
+            .or_else(|| leaf.strip_suffix(".UPK"))
+            .unwrap_or(leaf);
+        // 1. Exact case-insensitive match against the 29 real `teleport.maps` blob clips.
+        if let Some(&exact) = BASE_PANDORA_MAP_BLOBS
+            .iter()
+            .find(|&&b| b.eq_ignore_ascii_case(no_upk))
+        {
+            return exact.to_string();
+        }
+        let key = normalize_map_key(no_upk);
+        let mapped = match key.as_str() {
+            "sanctuary" | "sanctuaryair" => Some("Sanctuary"),
+            "glacial" | "glacialintro" | "glacialigloo" | "windshearwaste" | "claptrapsplace" => {
+                Some("GlacialIgloo")
+            }
+            "southernshelf" | "southernshelftown" | "liarsberg" => Some("SouthernShelfTown"),
+            "ice" | "iceeast" | "threehornsdivide" => Some("IceEast"),
+            "frost" | "icewest" | "threehornsvalley" => Some("IceWest"),
+            "icecanyon" | "frostburncanyon" => Some("IceCanyon"),
+            "dam" | "goshdam" | "bloodshotstronghold" => Some("GoshDam"),
+            "interlude" | "thedust" => Some("Interlude"),
+            "tundraexpress" => Some("TundraExpress"),
+            "tundraexpresssecret" => Some("TundraExpressSecret"),
+            "tundratrain" | "wilhelm" => Some("TundraTrain"),
+            "fridge" | "thefridge" => Some("TheFridge"),
+            "outwash" => Some("Outwash"),
+            "caverns" | "causticcaverns" => Some("Caverns"),
+            "pandorapark" | "wildlifepreserve" => Some("PandoraPark"),
+            "grass" | "grass_a" | "highlands" => Some("Grass_A"),
+            "grass_b" => Some("Grass_B"),
+            "grass_c" => Some("Grass_C"),
+            "grass_cliffs" | "cliffs" | "thousandcuts" => Some("Cliffs"),
+            "boss_cliffs" | "cliffs_boss" => Some("Cliffs_Boss"),
+            "grass_lynchwood" | "lynchwood" => Some("Lynchwood"),
+            "hyperioncity" | "opportunity" => Some("HyperionCity"),
+            "ash" | "eridiumblight" => Some("Ash"),
+            "craterlake" | "sawtoothcauldron" => Some("CraterLake"),
+            "fyrestone" | "onfirestone" => Some("OnFireStone"),
+            "stockade" | "fyrestoneoneway" => Some("FyrestoneOneWay"),
+            "finalbossascent" | "herospass" => Some("FinalBossAscent"),
+            "southpawfactory" => Some("SouthpawFactory"),
+            "boss_volcano" | "volcano_boss_a" => Some("Volcano_Boss_A"),
+            _ => None,
+        };
+        if let Some(blob) = mapped {
+            return blob.to_string();
+        }
+    }
+    let fallback = outpost_name.trim();
+    if !fallback.is_empty() {
+        fallback.to_string()
+    } else {
+        location_id.trim().to_string()
+    }
+}
+
+/// Classifies a destination's campaign / DLC section header label (`"Borderlands 2"` for base
+/// campaign maps, canonical DLC titles for known BL2 DLC map prefixes, or caller-supplied category
+/// labels verbatim for synthetic/custom sections; `UNVERIFIED` DLC prefix mapping).
+pub fn canonical_dlc_section_label(raw_category: &str, outpost_name: &str) -> String {
+    let cat = raw_category.trim();
+    let lower_outpost = outpost_name.trim().to_ascii_lowercase();
+    let dlc_from_prefix = if lower_outpost.starts_with("orchid_") {
+        Some("Captain Scarlett and her Pirate's Booty")
+    } else if lower_outpost.starts_with("iris_") {
+        Some("Mr. Torgue's Campaign of Carnage")
+    } else if lower_outpost.starts_with("sage_") {
+        Some("Sir Hammerlock's Big Game Hunt")
+    } else if lower_outpost.starts_with("aster_") {
+        Some("Tiny Tina's Assault on Dragon Keep")
+    } else if lower_outpost.starts_with("anemone_") {
+        Some("Commander Lilith & the Fight for Sanctuary")
+    } else if lower_outpost.starts_with("testingzone_") {
+        Some("The Raid on Digistruct Peak")
+    } else if lower_outpost.starts_with("hunger_")
+        || lower_outpost.starts_with("allium_")
+        || lower_outpost.starts_with("nast_")
+        || lower_outpost.starts_with("easter_")
+        || lower_outpost.starts_with("xmas_")
+        || lower_outpost.starts_with("vday_")
+    {
+        Some("Headhunter")
+    } else {
+        None
+    };
+
+    let is_generic_biome = matches!(
+        cat,
+        "" | "Sanctuary Hub"
+            | "Glacial Snow"
+            | "Tundra"
+            | "Arid Badlands"
+            | "Industrial"
+            | "Cave Facility"
+            | "Front End"
+    );
+
+    if let Some(dlc) = dlc_from_prefix {
+        if is_generic_biome || cat.eq_ignore_ascii_case(FAST_TRAVEL_BASE_GAME_SECTION) {
+            return dlc.to_string();
+        }
+    }
+    if is_generic_biome {
+        FAST_TRAVEL_BASE_GAME_SECTION.to_string()
+    } else if cat.eq_ignore_ascii_case(FAST_TRAVEL_BASE_GAME_SECTION) {
+        FAST_TRAVEL_BASE_GAME_SECTION.to_string()
+    } else {
+        cat.to_string()
+    }
+}
+
+fn is_recognized_bl2_section_label(label: &str) -> bool {
+    label.eq_ignore_ascii_case(FAST_TRAVEL_BASE_GAME_SECTION)
+        || label.eq_ignore_ascii_case("Captain Scarlett and her Pirate's Booty")
+        || label.eq_ignore_ascii_case("Mr. Torgue's Campaign of Carnage")
+        || label.eq_ignore_ascii_case("Sir Hammerlock's Big Game Hunt")
+        || label.eq_ignore_ascii_case("Tiny Tina's Assault on Dragon Keep")
+        || label.eq_ignore_ascii_case("Commander Lilith & the Fight for Sanctuary")
+        || label.eq_ignore_ascii_case("The Raid on Digistruct Peak")
+        || label.eq_ignore_ascii_case("Headhunter")
+}
+
+/// Decides whether `GameOrder` list rendering should insert non-selectable cyan campaign/DLC
+/// section header rows (`"Borderlands 2"`, DLC packs), preserving 100% backwards compatibility
+/// with single-synthetic-category legacy fixtures while matching `02_real_fast_travel_menu.png`
+/// automatically whenever `"Borderlands 2"`, BL2 DLCs, or 2+ distinct categories are present.
+pub fn should_emit_dlc_section_headers(
+    state: &FastTravelMenuState,
+    override_mode: Option<bool>,
+) -> bool {
+    if state.sort_mode != FastTravelSortMode::GameOrder || state.locations.is_empty() {
+        return false;
+    }
+    if let Some(explicit) = override_mode {
+        return explicit;
+    }
+    if state
+        .category_header
+        .trim()
+        .eq_ignore_ascii_case(FAST_TRAVEL_BASE_GAME_SECTION)
+    {
+        return true;
+    }
+    let mut distinct_sections: Vec<String> = Vec::new();
+    for loc in &state.locations {
+        let sec = canonical_dlc_section_label(&loc.category, &loc.outpost_name);
+        if is_recognized_bl2_section_label(&sec) {
+            return true;
+        }
+        if !distinct_sections
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&sec))
+        {
+            distinct_sections.push(sec);
+        }
+    }
+    distinct_sections.len() >= 2
+}
+
+/// Builds the exact ordered [`FastTravelDisplayRow`] sequence pushed to `teleport.listPanel`.
+///
+/// - In `GameOrder` with `include_section_headers == true`: groups locations by campaign/DLC
+///   section (`"Borderlands 2"` first, then DLC/expansion sections in deterministic order of first
+///   appearance), placing a cyan (`0x51AAD6`, `disabled = true`) `SectionHeader` before each
+///   group and indenting location labels with [`FAST_TRAVEL_LOCATION_INDENT`] (`"  "`), matching
+///   `02_real_fast_travel_menu.png`.
+/// - In `GameOrder` with `include_section_headers == false`: emits unindented `Location` rows in
+///   `state.locations` order.
+/// - In `Alphabetical`: omits all section headers and sorts destination rows case-insensitively
+///   by `display_name` (matching `FastTravelStationGFxMovie.UpdateLocationDisplayNamesAlphabetical`).
+pub fn build_fast_travel_display_rows(
+    state: &FastTravelMenuState,
+    include_section_headers: bool,
+) -> Vec<FastTravelDisplayRow> {
+    if state.locations.is_empty() {
+        return Vec::new();
+    }
+    if state.sort_mode == FastTravelSortMode::Alphabetical {
+        let indent = if include_section_headers {
+            FAST_TRAVEL_LOCATION_INDENT
+        } else {
+            ""
+        };
+        return state
+            .display_order_indices()
+            .into_iter()
+            .map(|loc_idx| {
+                let loc = &state.locations[loc_idx];
+                FastTravelDisplayRow::Location {
+                    location_index: loc_idx,
+                    formatted_label: format!("{indent}{}", loc.display_name),
+                    outpost_blob: resolve_map_blob_name(&loc.outpost_name, &loc.id),
+                    is_current: loc.is_current,
+                    is_waypoint: loc.is_waypoint,
+                }
+            })
+            .collect();
+    }
+
+    if !include_section_headers {
+        return state
+            .locations
+            .iter()
+            .enumerate()
+            .map(|(loc_idx, loc)| FastTravelDisplayRow::Location {
+                location_index: loc_idx,
+                formatted_label: loc.display_name.clone(),
+                outpost_blob: resolve_map_blob_name(&loc.outpost_name, &loc.id),
+                is_current: loc.is_current,
+                is_waypoint: loc.is_waypoint,
+            })
+            .collect();
+    }
+
+    // Group locations by canonical section while keeping `"Borderlands 2"` first and preserving
+    // deterministic order of first appearance for all subsequent DLC / expansion sections.
+    let mut section_order: Vec<String> = Vec::new();
+    let mut section_buckets: Vec<Vec<usize>> = Vec::new();
+    for (loc_idx, loc) in state.locations.iter().enumerate() {
+        let sec = canonical_dlc_section_label(&loc.category, &loc.outpost_name);
+        if let Some(pos) = section_order
+            .iter()
+            .position(|existing| existing.eq_ignore_ascii_case(&sec))
+        {
+            section_buckets[pos].push(loc_idx);
+        } else {
+            section_order.push(sec);
+            section_buckets.push(vec![loc_idx]);
+        }
+    }
+
+    // Move `"Borderlands 2"` to the front if present after a DLC entry.
+    if let Some(base_pos) = section_order
+        .iter()
+        .position(|s| s.eq_ignore_ascii_case(FAST_TRAVEL_BASE_GAME_SECTION))
+        && base_pos > 0
+    {
+        let label = section_order.remove(base_pos);
+        let bucket = section_buckets.remove(base_pos);
+        section_order.insert(0, label);
+        section_buckets.insert(0, bucket);
+    }
+
+    let mut rows = Vec::with_capacity(state.locations.len() + section_order.len());
+    for (label, indices) in section_order.into_iter().zip(section_buckets) {
+        rows.push(FastTravelDisplayRow::SectionHeader { label });
+        for loc_idx in indices {
+            let loc = &state.locations[loc_idx];
+            rows.push(FastTravelDisplayRow::Location {
+                location_index: loc_idx,
+                formatted_label: format!("{FAST_TRAVEL_LOCATION_INDENT}{}", loc.display_name),
+                outpost_blob: resolve_map_blob_name(&loc.outpost_name, &loc.id),
+                is_current: loc.is_current,
+                is_waypoint: loc.is_waypoint,
+            });
+        }
+    }
+    rows
+}
+
+/// Formats a location's missions for the 4-line `WHILE YOU'RE THERE...` panel
+/// (`teleport.locationMissions`), ordering turn-in and active plot missions ahead of undiscovered
+/// (`New`) missions (`02_real_fast_travel_menu.png`) and appending `"And Much More!"` with
+/// [`FastTravelMissionIcon::More`] in slot 4 whenever more than 4 missions exist
+/// (`Default__FastTravelStationGFxMovie.LocationMissionTeaser`).
+pub fn format_location_missions_for_panel(
+    missions: &[FastTravelMissionEntry],
+) -> Vec<FastTravelMissionEntry> {
+    if missions.is_empty() {
+        return Vec::new();
+    }
+    let priority = |icon: FastTravelMissionIcon| -> u8 {
+        match icon {
+            FastTravelMissionIcon::TurnIn => 0,
+            FastTravelMissionIcon::InProgressPlot => 1,
+            FastTravelMissionIcon::InProgress => 2,
+            FastTravelMissionIcon::New => 3,
+            FastTravelMissionIcon::More => 4,
+            FastTravelMissionIcon::None => 5,
+        }
+    };
+    let mut ordered: Vec<(usize, &FastTravelMissionEntry)> =
+        missions.iter().enumerate().collect();
+    ordered.sort_by_key(|&(orig_idx, m)| (priority(m.icon), orig_idx));
+
+    if ordered.len() <= FAST_TRAVEL_MAX_MISSION_LINES {
+        return ordered.into_iter().map(|(_, m)| m.clone()).collect();
+    }
+
+    let mut out: Vec<FastTravelMissionEntry> = ordered
+        .into_iter()
+        .take(FAST_TRAVEL_MAX_MISSION_LINES - 1)
+        .map(|(_, m)| m.clone())
+        .collect();
+    out.push(FastTravelMissionEntry {
+        title: FAST_TRAVEL_MISSION_TEASER_MORE.to_string(),
+        icon: FastTravelMissionIcon::More,
+    });
+    out
+}
+
+/// Computes the exact viewport slice and scrollbar thumb fractions for `rows` keeping
+/// `selected_location_index` visible AND anchoring any immediately preceding campaign/DLC
+/// `SectionHeader` into view when selecting the first destination of a group (matching
+/// `FastTravelStationGFxMovie.ScrollLocationListUp` and `02_real_fast_travel_menu.png`).
+pub fn fast_travel_viewport_slice(
+    rows: &[FastTravelDisplayRow],
+    selected_location_index: usize,
+    previous_top: usize,
+    visible_rows: usize,
+) -> FastTravelViewportSlice {
+    let total_rows = rows.len();
+    if visible_rows == 0 || total_rows == 0 {
+        return FastTravelViewportSlice {
+            scroll_top: 0,
+            total_rows,
+            visible_rows,
+            has_more_up: false,
+            has_more_down: false,
+            selected_display_row: None,
+            thumb_start_frac: 0.0,
+            thumb_size_frac: 1.0,
+        };
+    }
+
+    let selected_display_row = rows
+        .iter()
+        .position(|r| r.location_index() == Some(selected_location_index))
+        .or_else(|| rows.iter().position(|r| !r.is_section_header()));
+
+    let max_top = total_rows.saturating_sub(visible_rows);
+    let mut top = previous_top.min(max_top);
+
+    if let Some(sel_row) = selected_display_row {
+        // Anchor a section header immediately above `sel_row` when scrolling upward (or at top of
+        // the list, e.g. `"Borderlands 2"` at row 0 above row 1).
+        let header_above = sel_row > 0 && rows[sel_row - 1].is_section_header();
+        if sel_row == 1 && header_above {
+            top = 0;
+        } else if sel_row < top {
+            top = if header_above { sel_row - 1 } else { sel_row };
+        } else if header_above && sel_row - 1 < top {
+            top = sel_row - 1;
+        } else if sel_row >= top.saturating_add(visible_rows) {
+            top = sel_row.saturating_add(1).saturating_sub(visible_rows);
+        }
+        top = top.min(max_top);
+    }
+
+    let has_more_up = top > 0;
+    let has_more_down = top.saturating_add(visible_rows) < total_rows;
+    let thumb_size_frac = if total_rows <= visible_rows {
+        1.0
+    } else {
+        (visible_rows as f32 / total_rows as f32).clamp(0.08, 1.0)
+    };
+    let thumb_start_frac = if max_top == 0 {
+        0.0
+    } else {
+        ((top as f32 / max_top as f32) * (1.0 - thumb_size_frac)).clamp(0.0, 1.0)
+    };
+
+    FastTravelViewportSlice {
+        scroll_top: top,
+        total_rows,
+        visible_rows,
+        has_more_up,
+        has_more_down,
+        selected_display_row,
+        thumb_start_frac,
+        thumb_size_frac,
+    }
+}
+
+/// Formats the Flash-escaped `$WillowBody` confirm prompt bar shown when awaiting explicit travel
+/// confirmation (`UNVERIFIED` host wording).
+pub fn format_fast_travel_confirm_prompt_html(prompt: &FastTravelConfirmPrompt) -> String {
+    let text = format!(
+        "TRAVEL TO {}?   [Enter] Confirm   [Escape] Cancel",
+        prompt.display_name
+    );
+    format!(
+        "<p align=\"center\"><font face=\"$WillowBody\" size=\"{TOOLTIP_SIZE}\" color=\"#FFD100\">{}</font></p>",
+        escape_flash_html(&text)
+    )
+}
 
 /// Formats the universal `#A4E8F3` `SIZE="15"` footer tooltip HTML bar for `teleport.tooltips.tooltips`
 /// (`UNVERIFIED` host wording).
@@ -1875,7 +2438,7 @@ fn hash_fast_travel_state(state: &FastTravelMenuState) -> u64 {
     h
 }
 
-fn hash_location_catalog(state: &FastTravelMenuState) -> u64 {
+fn hash_location_catalog(state: &FastTravelMenuState, include_headers: bool) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mix = |h: &mut u64, bytes: &[u8]| {
         for &b in bytes {
@@ -1883,6 +2446,9 @@ fn hash_location_catalog(state: &FastTravelMenuState) -> u64 {
             *h = h.wrapping_mul(0x0000_0100_0000_01b3);
         }
     };
+    mix(&mut h, &[u8::from(include_headers)]);
+    mix(&mut h, state.category_header.as_bytes());
+    mix(&mut h, &[0xfc]);
     mix(&mut h, &(state.locations.len() as u64).to_le_bytes());
     for loc in &state.locations {
         mix(&mut h, loc.id.as_bytes());
@@ -1890,6 +2456,8 @@ fn hash_location_catalog(state: &FastTravelMenuState) -> u64 {
         mix(&mut h, loc.display_name.as_bytes());
         mix(&mut h, &[0xfe]);
         mix(&mut h, loc.outpost_name.as_bytes());
+        mix(&mut h, &[0xfe]);
+        mix(&mut h, loc.category.as_bytes());
         mix(&mut h, &[u8::from(loc.is_current), u8::from(loc.is_waypoint)]);
         mix(&mut h, &(loc.missions.len() as u64).to_le_bytes());
         for m in &loc.missions {
@@ -1898,6 +2466,26 @@ fn hash_location_catalog(state: &FastTravelMenuState) -> u64 {
         }
     }
     h
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CachedRowState {
+    visible: bool,
+    is_header: bool,
+    alpha_pct_hundredths: u16,
+    disabled: bool,
+    text_color: u32,
+    is_current: bool,
+    is_waypoint: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CachedPinState {
+    visible: bool,
+    disabled: bool,
+    selected: bool,
+    is_current: bool,
+    is_waypoint: bool,
 }
 
 // ------------------------------------------------------------------------------------------------ Bl2FastTravelMovieDriver
@@ -1913,9 +2501,11 @@ pub struct Bl2FastTravelMovieDriver {
     hovered: Option<FastTravelClickTarget>,
     hit_rects: Vec<FastTravelHitRect>,
     /// Visible row slot (`0..FAST_TRAVEL_VISIBLE_ROWS`) for each `LocationRow` entry in
-    /// [`Self::hit_rects`], so `hit_test` always resolves live `state.display_order_indices()`
-    /// even after a sort toggle or list shrink before the next `sync_state`.
+    /// [`Self::hit_rects`], so `hit_test` always resolves live display rows even after a sort
+    /// toggle or list shrink before the next `sync_state`.
     hit_row_slots: Vec<Option<usize>>,
+    dlc_section_headers_override: Option<bool>,
+    confirm_prompt: Option<FastTravelConfirmPrompt>,
     last_catalog_hash: Option<u64>,
     last_sort_mode: Option<FastTravelSortMode>,
     last_state_hash: Option<u64>,
@@ -1926,6 +2516,15 @@ pub struct Bl2FastTravelMovieDriver {
     last_tooltip_html: Option<String>,
     last_selected_map_outpost: Option<String>,
     last_waypoint_map_outpost: Option<String>,
+    last_pushed_scroll_pos: Option<usize>,
+    last_pushed_selected_display: Option<usize>,
+    last_pushed_more_up: Option<bool>,
+    last_pushed_more_down: Option<bool>,
+    last_pushed_training_visible: Option<bool>,
+    last_pushed_rows: Vec<Option<CachedRowState>>,
+    last_pushed_missions_visible: Option<bool>,
+    last_pushed_missions_key: Option<Vec<(String, u8)>>,
+    last_pushed_pins: BTreeMap<String, CachedPinState>,
     locked_location_ids: BTreeSet<String>,
     warp_banner: FastTravelWarpBannerState,
     slice_sort_mode: Option<FastTravelSliceSortMode>,
@@ -1951,6 +2550,8 @@ impl Bl2FastTravelMovieDriver {
             hovered: None,
             hit_rects: Vec::new(),
             hit_row_slots: Vec::new(),
+            dlc_section_headers_override: None,
+            confirm_prompt: None,
             last_catalog_hash: None,
             last_sort_mode: None,
             last_state_hash: None,
@@ -1961,6 +2562,15 @@ impl Bl2FastTravelMovieDriver {
             last_tooltip_html: None,
             last_selected_map_outpost: None,
             last_waypoint_map_outpost: None,
+            last_pushed_scroll_pos: None,
+            last_pushed_selected_display: None,
+            last_pushed_more_up: None,
+            last_pushed_more_down: None,
+            last_pushed_training_visible: None,
+            last_pushed_rows: vec![None; FAST_TRAVEL_VISIBLE_ROWS],
+            last_pushed_missions_visible: None,
+            last_pushed_missions_key: None,
+            last_pushed_pins: BTreeMap::new(),
             locked_location_ids: BTreeSet::new(),
             warp_banner: FastTravelWarpBannerState::idle(),
             slice_sort_mode: None,
@@ -2093,6 +2703,153 @@ impl Bl2FastTravelMovieDriver {
     pub fn destination_status_for(&self, loc: &FastTravelLocationEntry) -> FastTravelDestinationStatus {
         let locked = self.is_location_locked(&loc.id);
         loc.destination_status(!locked, false)
+    }
+
+    /// Overrides whether `GameOrder` list rendering interleaves non-selectable cyan campaign/DLC
+    /// section headers (`Some(true)` always on, `Some(false)` always off, `None` automatic).
+    /// Invalidates the diff cache only when changed (0 idle churn).
+    pub fn set_dlc_section_headers(&mut self, enabled: Option<bool>) {
+        if self.dlc_section_headers_override != enabled {
+            self.dlc_section_headers_override = enabled;
+            self.last_state_hash = None;
+        }
+    }
+
+    /// Current DLC section-header override (`None` = automatic BL2 detection).
+    pub const fn dlc_section_headers(&self) -> Option<bool> {
+        self.dlc_section_headers_override
+    }
+
+    /// Currently active travel confirmation prompt awaiting `[Enter]` confirm or `[Escape]` cancel.
+    pub fn confirm_prompt(&self) -> Option<&FastTravelConfirmPrompt> {
+        self.confirm_prompt.as_ref()
+    }
+
+    /// Arms a travel confirmation prompt for `state.selected`, refusing `CurrentLocation` and
+    /// `Locked` destinations cleanly. Invalidates the diff cache only when the prompt changes.
+    pub fn request_confirm_selected(
+        &mut self,
+        state: &FastTravelMenuState,
+    ) -> Result<&FastTravelConfirmPrompt, FastTravelTravelRefusal> {
+        let idx = if state.locations.is_empty() {
+            return Err(FastTravelTravelRefusal::Locked);
+        } else {
+            state.selected.min(state.locations.len() - 1)
+        };
+        let loc = &state.locations[idx];
+        match self.destination_status_for(loc) {
+            FastTravelDestinationStatus::CurrentLocation => {
+                Err(FastTravelTravelRefusal::CurrentLocation)
+            }
+            FastTravelDestinationStatus::Locked => Err(FastTravelTravelRefusal::Locked),
+            FastTravelDestinationStatus::Discovered => {
+                let next = FastTravelConfirmPrompt {
+                    location_index: idx,
+                    location_id: loc.id.clone(),
+                    display_name: loc.display_name.clone(),
+                    outpost_name: loc.outpost_name.clone(),
+                };
+                if self.confirm_prompt.as_ref() != Some(&next) {
+                    self.confirm_prompt = Some(next);
+                    self.last_state_hash = None;
+                }
+                Ok(self
+                    .confirm_prompt
+                    .as_ref()
+                    .expect("confirm_prompt just populated"))
+            }
+        }
+    }
+
+    /// Confirms the armed travel prompt (re-validating against current lock and current-location
+    /// state) and returns [`FastTravelAction::Travel`], clearing the prompt cleanly.
+    pub fn confirm_pending_travel(
+        &mut self,
+        state: &FastTravelMenuState,
+    ) -> Option<FastTravelAction> {
+        let pending = self.confirm_prompt.take()?;
+        self.last_state_hash = None;
+        let loc = state.locations.get(pending.location_index)?;
+        if loc.id != pending.location_id
+            || self.destination_status_for(loc) != FastTravelDestinationStatus::Discovered
+        {
+            return None;
+        }
+        Some(FastTravelAction::Travel {
+            location_index: pending.location_index,
+            location_id: loc.id.clone(),
+            outpost_name: loc.outpost_name.clone(),
+            display_name: loc.display_name.clone(),
+        })
+    }
+
+    /// Cancels any active travel confirmation prompt, returning `true` if one was cleared.
+    pub fn cancel_confirm_prompt(&mut self) -> bool {
+        if self.confirm_prompt.take().is_some() {
+            self.last_state_hash = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Computes the live viewport slice (`scroll_top`, `moreUp`/`moreDown`, scrollbar thumb) for
+    /// `state` using this driver's active DLC section-header mode and current `scroll_top`.
+    pub fn scroll_viewport_slice(&self, state: &FastTravelMenuState) -> FastTravelViewportSlice {
+        let include_headers =
+            should_emit_dlc_section_headers(state, self.dlc_section_headers_override);
+        let rows = build_fast_travel_display_rows(state, include_headers);
+        let sel_idx = if state.locations.is_empty() {
+            0
+        } else {
+            state.selected.min(state.locations.len() - 1)
+        };
+        fast_travel_viewport_slice(&rows, sel_idx, self.scroll_top, FAST_TRAVEL_VISIBLE_ROWS)
+    }
+
+    /// Advances selection by `delta_rows` (`+1` down, `-1` up) through visible display rows,
+    /// skipping non-selectable campaign/DLC section headers and locked stations while keeping
+    /// `scroll_top` anchored (matching `FastTravelStationGFxMovie.ScrollLocationListUp` / `Down`).
+    /// Returns `true` if `state.selected` or `scroll_top` changed.
+    pub fn scroll_by(&mut self, delta_rows: i32, state: &mut FastTravelMenuState) -> bool {
+        if !state.open || state.locations.is_empty() || delta_rows == 0 {
+            return false;
+        }
+        let include_headers =
+            should_emit_dlc_section_headers(state, self.dlc_section_headers_override);
+        let rows = build_fast_travel_display_rows(state, include_headers);
+        let selectable: Vec<usize> = rows
+            .iter()
+            .filter_map(|r| {
+                let loc_idx = r.location_index()?;
+                let loc = state.locations.get(loc_idx)?;
+                (!self.is_location_locked(&loc.id)).then_some(loc_idx)
+            })
+            .collect();
+        if selectable.is_empty() {
+            return false;
+        }
+        let prev_selected = state.selected;
+        let prev_scroll = self.scroll_top;
+        let cur_pos = selectable
+            .iter()
+            .position(|&i| i == state.selected)
+            .unwrap_or(0) as i64;
+        // Clamp (not wrap) on wheel scroll, matching real BL2 `ScrollLocationListUp`/`Down`.
+        let next_pos = (cur_pos + i64::from(delta_rows))
+            .clamp(0, (selectable.len() as i64) - 1) as usize;
+        state.selected = selectable[next_pos];
+        let slice = fast_travel_viewport_slice(
+            &rows,
+            state.selected,
+            self.scroll_top,
+            FAST_TRAVEL_VISIBLE_ROWS,
+        );
+        self.scroll_top = slice.scroll_top;
+        if state.selected != prev_selected {
+            self.confirm_prompt = None;
+        }
+        state.selected != prev_selected || self.scroll_top != prev_scroll
     }
 
     /// Boots `FastTravelStation.swf` safely within [`FAST_TRAVEL_PREWARM_FRAMES`], jumps to the
@@ -2250,6 +3007,25 @@ impl Bl2FastTravelMovieDriver {
             state_hash ^= 0xfdu64;
             state_hash = state_hash.wrapping_mul(0x0000_0100_0000_01b3);
         }
+        let header_override_tag = match self.dlc_section_headers_override {
+            None => 0u8,
+            Some(false) => 1u8,
+            Some(true) => 2u8,
+        };
+        state_hash ^= u64::from(header_override_tag);
+        state_hash = state_hash.wrapping_mul(0x0000_0100_0000_01b3);
+        if let Some(ref confirm) = self.confirm_prompt {
+            state_hash ^= 0x55u64;
+            state_hash = state_hash.wrapping_mul(0x0000_0100_0000_01b3);
+            for &b in confirm.location_id.as_bytes() {
+                state_hash ^= u64::from(b);
+                state_hash = state_hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            for &b in confirm.display_name.as_bytes() {
+                state_hash ^= u64::from(b);
+                state_hash = state_hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
         let state_changed = self.last_state_hash != Some(state_hash);
         if !state_changed && self.settle_frames_remaining == 0 {
             return Ok(false);
@@ -2303,7 +3079,9 @@ impl Bl2FastTravelMovieDriver {
         let stage_y = norm_y * (FAST_TRAVEL_STAGE_HEIGHT as f32);
 
         if !self.hit_rects.is_empty() {
-            let order = state.display_order_indices();
+            let include_headers =
+                should_emit_dlc_section_headers(state, self.dlc_section_headers_override);
+            let display_rows = build_fast_travel_display_rows(state, include_headers);
             for (i, hit) in self.hit_rects.iter().enumerate().rev() {
                 if !point_in_rect(stage_x, stage_y, hit.screen_rect) {
                     continue;
@@ -2315,7 +3093,9 @@ impl Bl2FastTravelMovieDriver {
                             .get(i)
                             .and_then(|s| *s)
                             .map_or(Some(cached_idx), |slot| {
-                                order.get(self.scroll_top.saturating_add(slot)).copied()
+                                display_rows
+                                    .get(self.scroll_top.saturating_add(slot))
+                                    .and_then(FastTravelDisplayRow::location_index)
                             });
                         if let Some(loc_idx) = resolved
                             && loc_idx < state.locations.len()
@@ -2341,9 +3121,14 @@ impl Bl2FastTravelMovieDriver {
         if point_in_rect(stage_x, stage_y, FALLBACK_SORT_RECT) {
             return Some(FastTravelClickTarget::SortButton);
         }
-        let order = state.display_order_indices();
-        let visible = order.len().min(FAST_TRAVEL_VISIBLE_ROWS);
-        for (slot, &loc_idx) in order.iter().take(visible).enumerate() {
+        let include_headers =
+            should_emit_dlc_section_headers(state, self.dlc_section_headers_override);
+        let display_rows = build_fast_travel_display_rows(state, include_headers);
+        let visible = display_rows.len().min(FAST_TRAVEL_VISIBLE_ROWS);
+        for (slot, row) in display_rows.iter().take(visible).enumerate() {
+            let Some(loc_idx) = row.location_index() else {
+                continue;
+            };
             let y0 = FALLBACK_LIST_Y0 + (slot as f32) * FALLBACK_LIST_ROW_PITCH;
             let rect = [
                 FALLBACK_LIST_X0,
@@ -2374,7 +3159,13 @@ impl Bl2FastTravelMovieDriver {
             | Some(FastTravelClickTarget::MapPin(idx))
                 if idx < state.locations.len() =>
             {
-                state.selected = idx;
+                if state.selected != idx {
+                    state.selected = idx;
+                    if self.confirm_prompt.is_some() {
+                        self.confirm_prompt = None;
+                        self.last_state_hash = None;
+                    }
+                }
             }
             _ => {}
         }
@@ -2398,14 +3189,17 @@ impl Bl2FastTravelMovieDriver {
                 if self.is_location_locked(&state.locations[idx].id) {
                     return None;
                 }
+                self.confirm_prompt = None;
                 state.selected = idx;
                 state.activate_selected()
             }
             FastTravelClickTarget::SortButton => {
+                self.confirm_prompt = None;
                 let next = state.toggle_sort();
                 Some(FastTravelAction::ToggleSort(next))
             }
             FastTravelClickTarget::CloseButton => {
+                self.confirm_prompt = None;
                 state.open = false;
                 Some(FastTravelAction::Close)
             }
@@ -2413,6 +3207,22 @@ impl Bl2FastTravelMovieDriver {
     }
 
     // -------------------------------------------------------------------------------------------- internal sync
+
+    fn reset_granular_push_caches(&mut self) {
+        self.last_header_label = None;
+        self.last_tooltip_html = None;
+        self.last_selected_map_outpost = None;
+        self.last_waypoint_map_outpost = None;
+        self.last_pushed_scroll_pos = None;
+        self.last_pushed_selected_display = None;
+        self.last_pushed_more_up = None;
+        self.last_pushed_more_down = None;
+        self.last_pushed_training_visible = None;
+        self.last_pushed_rows.fill(None);
+        self.last_pushed_missions_visible = None;
+        self.last_pushed_missions_key = None;
+        self.last_pushed_pins.clear();
+    }
 
     fn sync_state_inner(
         &mut self,
@@ -2430,6 +3240,9 @@ impl Bl2FastTravelMovieDriver {
             self.last_open = Some(state.open);
             if state.open {
                 self.intro_tweens_settled = false;
+                self.reset_granular_push_caches();
+            } else {
+                self.confirm_prompt = None;
             }
         }
         if !state.open {
@@ -2442,39 +3255,54 @@ impl Bl2FastTravelMovieDriver {
             self.intro_tweens_settled = true;
         }
 
-        let order = state.display_order_indices();
         let selected_idx = if state.locations.is_empty() {
             0
         } else {
             state.selected.min(state.locations.len() - 1)
         };
-        let display_selected = order
+        // Clear stale confirm prompt if selection moved elsewhere.
+        if self
+            .confirm_prompt
+            .as_ref()
+            .is_some_and(|p| p.location_index != selected_idx)
+        {
+            self.confirm_prompt = None;
+        }
+
+        // Determine whether GameOrder uses real BL2 campaign/DLC section headers (`"Borderlands 2"`,
+        // DLC packs) and build both the GameOrder catalog rows and the active display rows.
+        let mut game_state_view = state.clone();
+        game_state_view.sort_mode = FastTravelSortMode::GameOrder;
+        let game_include_headers =
+            should_emit_dlc_section_headers(&game_state_view, self.dlc_section_headers_override);
+        let game_rows = build_fast_travel_display_rows(&game_state_view, game_include_headers);
+        let active_rows = if state.sort_mode == FastTravelSortMode::GameOrder {
+            game_rows.clone()
+        } else {
+            build_fast_travel_display_rows(state, game_include_headers)
+        };
+
+        let current_game_row = game_rows
             .iter()
-            .position(|&i| i == selected_idx)
-            .unwrap_or(0);
-        let current_idx = state
-            .locations
-            .iter()
-            .position(|l| l.is_current)
+            .position(|r| matches!(r, FastTravelDisplayRow::Location { is_current: true, .. }))
             .map_or(-1.0, |i| i as f64);
-        let waypoint_idx = state
-            .locations
+        let waypoint_game_row = game_rows
             .iter()
-            .position(|l| l.is_waypoint)
+            .position(|r| matches!(r, FastTravelDisplayRow::Location { is_waypoint: true, .. }))
             .map_or(-1.0, |i| i as f64);
 
-        // 1. Push full location catalog + cached missions when the catalog changed.
-        let catalog_hash = hash_location_catalog(state);
+        // 1. Push full location catalog + alphabetical index arrays + cached missions when the
+        //    catalog changed (mirrors `FastTravelStationGFxMovie.HandleOpen` +
+        //    `UpdateLocationDisplayNamesAlphabetical`).
+        let catalog_hash = hash_location_catalog(state, game_include_headers);
         if self.last_catalog_hash != Some(catalog_hash) && self.boot_report.has_teleport {
-            let display_names: Vec<AsValue> = state
-                .locations
+            let display_names: Vec<AsValue> = game_rows
                 .iter()
-                .map(|l| AsValue::String(l.display_name.clone()))
+                .map(|r| AsValue::String(r.text().to_string()))
                 .collect();
-            let outpost_names: Vec<AsValue> = state
-                .locations
+            let outpost_names: Vec<AsValue> = game_rows
                 .iter()
-                .map(|l| AsValue::String(l.outpost_name.clone()))
+                .map(|r| AsValue::String(r.outpost_blob().to_string()))
                 .collect();
             let _ = self.invoke_raw(
                 player,
@@ -2482,151 +3310,296 @@ impl Bl2FastTravelMovieDriver {
                 &[
                     AsValue::Array(display_names),
                     AsValue::Array(outpost_names),
-                    AsValue::Number(current_idx),
-                    AsValue::Number(waypoint_idx),
+                    AsValue::Number(current_game_row),
+                    AsValue::Number(waypoint_game_row),
                 ],
             );
 
-            for (loc_idx, loc) in state.locations.iter().enumerate() {
-                let mission_names: Vec<AsValue> = loc
-                    .missions
+            // Push header-free alphabetical array matching exact non-header strings in
+            // `locationDisplayNames` so `FastTravelClip.getSortModeCorrectLocationIndex` resolves
+            // `locationDisplayNames.indexOf(locationDisplayNamesAlphabetical[idx])` accurately.
+            let mut alpha_state_view = state.clone();
+            alpha_state_view.sort_mode = FastTravelSortMode::Alphabetical;
+            let alpha_rows =
+                build_fast_travel_display_rows(&alpha_state_view, game_include_headers);
+            let alpha_names: Vec<AsValue> = alpha_rows
+                .iter()
+                .map(|r| AsValue::String(r.text().to_string()))
+                .collect();
+            let alpha_cur = alpha_rows
+                .iter()
+                .position(|r| matches!(r, FastTravelDisplayRow::Location { is_current: true, .. }))
+                .map_or(-1.0, |i| i as f64);
+            let alpha_wp = alpha_rows
+                .iter()
+                .position(|r| matches!(r, FastTravelDisplayRow::Location { is_waypoint: true, .. }))
+                .map_or(-1.0, |i| i as f64);
+            let _ = self.set_array(player, "teleport.locationDisplayNamesAlphabetical", alpha_names);
+            let _ = self.set_number(player, "teleport.currentLocationIndexAlphabetical", alpha_cur);
+            let _ = self.set_number(
+                player,
+                "teleport.currentWaypointLocationIndexAlphabetical",
+                alpha_wp,
+            );
+
+            for (row_idx, row) in game_rows.iter().enumerate() {
+                let Some(loc_idx) = row.location_index() else {
+                    continue;
+                };
+                let loc = &state.locations[loc_idx];
+                let formatted = format_location_missions_for_panel(&loc.missions);
+                let mission_names: Vec<AsValue> = formatted
                     .iter()
-                    .take(FAST_TRAVEL_MAX_MISSION_LINES)
                     .map(|m| AsValue::String(m.title.clone()))
                     .collect();
-                let mission_types: Vec<AsValue> = loc
-                    .missions
+                let mission_types: Vec<AsValue> = formatted
                     .iter()
-                    .take(FAST_TRAVEL_MAX_MISSION_LINES)
                     .map(|m| AsValue::Number(m.icon.swf_index()))
                     .collect();
                 let _ = self.invoke_raw(
                     player,
                     "teleport.cacheLocationMissionData",
                     &[
-                        AsValue::Number(loc_idx as f64),
+                        AsValue::Number(row_idx as f64),
                         AsValue::Array(mission_names),
                         AsValue::Array(mission_types),
                     ],
                 );
             }
+
             self.last_catalog_hash = Some(catalog_hash);
             self.last_sort_mode = None;
-            self.last_selected_map_outpost = None;
-            self.last_waypoint_map_outpost = None;
+            self.reset_granular_push_caches();
+
+            // Hide undiscovered base Pandora map blobs not present in the active catalog so only
+            // discovered destinations appear on the world map (`02_real_fast_travel_menu.png`).
+            if self.boot_report.has_maps {
+                let active_blobs: BTreeSet<String> = state
+                    .locations
+                    .iter()
+                    .map(|l| resolve_map_blob_name(&l.outpost_name, &l.id).to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                for &blob in BASE_PANDORA_MAP_BLOBS {
+                    if active_blobs.contains(&blob.to_ascii_lowercase()) {
+                        continue;
+                    }
+                    let pin_path = format!("teleport.maps.{blob}");
+                    if self.clip_exists_cached(player, &pin_path)? {
+                        let hidden_state = CachedPinState {
+                            visible: false,
+                            disabled: true,
+                            selected: false,
+                            is_current: false,
+                            is_waypoint: false,
+                        };
+                        let _ = self.set_bool(player, &format!("{pin_path}._visible"), false);
+                        let _ = self.set_bool(player, &format!("{pin_path}.disabled"), true);
+                        let _ = self.set_bool(player, &format!("{pin_path}.selected"), false);
+                        self.last_pushed_pins.insert(pin_path, hidden_state);
+                    }
+                }
+            }
         }
 
-        // 2. Sync sort mode & `LOCATIONS` header.
-        let header_label =
-            format_fast_travel_list_header(&state.category_header, state.sort_mode);
+        // 2. Sync sort mode & authentic BL2 `LOCATIONS` header (`<font size="26">LOCATIONS</font>`
+        //    or `<font size="26">LOCATIONS</font> <font size="16">(Alphabetical)</font>`).
+        let header_html = format_fast_travel_list_header_html(state.sort_mode);
         if self.last_sort_mode != Some(state.sort_mode) && self.boot_report.has_teleport {
             let _ = self.invoke_raw(
                 player,
                 "teleport.setSortMode",
                 &[
                     AsValue::Number(state.sort_mode.swf_code()),
-                    AsValue::String(header_label.clone()),
+                    AsValue::String(header_html.to_string()),
                 ],
             );
             self.last_sort_mode = Some(state.sort_mode);
             self.last_header_label = None;
+            self.last_pushed_rows.fill(None);
+            self.last_pushed_scroll_pos = None;
+            self.last_pushed_selected_display = None;
+            self.last_pushed_more_up = None;
+            self.last_pushed_more_down = None;
         }
         if self.boot_report.has_list_panel
-            && self.last_header_label.as_deref() != Some(header_label.as_str())
+            && self.last_header_label.as_deref() != Some(header_html)
             && self.clip_exists_cached(player, "teleport.listPanel.header")?
         {
-            let _ = self.set_html_text(
-                player,
-                "teleport.listPanel.header",
-                &format!(
-                    "<font face=\"$WillowCompact\" size=\"18\" color=\"#E6F2FA\">{}</font>",
-                    escape_flash_html(&header_label)
-                ),
-            );
-            self.last_header_label = Some(header_label);
+            let _ = self.set_html_text(player, "teleport.listPanel.header", header_html);
+            self.last_header_label = Some(header_html.to_string());
         }
 
-        // 3. Sync `LocationListPanel` selection, scroll window, and current-location / locked markers.
+        // 3. Sync `LocationListPanel` selection, header-anchored viewport slice, scroll arrows,
+        //    and per-row `sel1..sel13` states with granular diff skipping.
         if self.boot_report.has_list_panel {
-            self.scroll_top = fast_travel_scroll_top(
-                order.len(),
-                display_selected,
+            let slice = fast_travel_viewport_slice(
+                &active_rows,
+                selected_idx,
                 self.scroll_top,
                 FAST_TRAVEL_VISIBLE_ROWS,
             );
-            let _ = self.set_number(
-                player,
-                "teleport.listPanel.scrollPosition",
-                self.scroll_top as f64,
-            );
-            if !order.is_empty() {
+            self.scroll_top = slice.scroll_top;
+            if self.last_pushed_scroll_pos != Some(self.scroll_top) {
+                let _ = self.set_number(
+                    player,
+                    "teleport.listPanel.scrollPosition",
+                    self.scroll_top as f64,
+                );
+                self.last_pushed_scroll_pos = Some(self.scroll_top);
+            }
+            if let Some(disp_sel) = slice.selected_display_row
+                && self.last_pushed_selected_display != Some(disp_sel)
+            {
                 let _ = self.set_number(
                     player,
                     "teleport.listPanel.selectedIndex",
-                    display_selected as f64,
+                    disp_sel as f64,
                 );
+                self.last_pushed_selected_display = Some(disp_sel);
             }
-            if self.clip_exists_cached(player, "teleport.listPanel.training")? {
+            if self.last_pushed_training_visible != Some(false)
+                && self.clip_exists_cached(player, "teleport.listPanel.training")?
+            {
                 let _ = self.set_bool(player, "teleport.listPanel.training._visible", false);
+                self.last_pushed_training_visible = Some(false);
             }
-            let has_up = self.scroll_top > 0;
-            let has_down = self.scroll_top.saturating_add(FAST_TRAVEL_VISIBLE_ROWS) < order.len();
-            if self.clip_exists_cached(player, "teleport.listPanel.moreUp")? {
-                let _ = self.set_bool(player, "teleport.listPanel.moreUp._visible", has_up);
+            if self.last_pushed_more_up != Some(slice.has_more_up)
+                && self.clip_exists_cached(player, "teleport.listPanel.moreUp")?
+            {
+                let _ = self.set_bool(
+                    player,
+                    "teleport.listPanel.moreUp._visible",
+                    slice.has_more_up,
+                );
+                self.last_pushed_more_up = Some(slice.has_more_up);
             }
-            if self.clip_exists_cached(player, "teleport.listPanel.moreDown")? {
-                let _ = self.set_bool(player, "teleport.listPanel.moreDown._visible", has_down);
+            if self.last_pushed_more_down != Some(slice.has_more_down)
+                && self.clip_exists_cached(player, "teleport.listPanel.moreDown")?
+            {
+                let _ = self.set_bool(
+                    player,
+                    "teleport.listPanel.moreDown._visible",
+                    slice.has_more_down,
+                );
+                self.last_pushed_more_down = Some(slice.has_more_down);
             }
 
-            // Directly reinforce `sel1..sel13` current-location, waypoint, and locked alpha states
-            // for both real Scaleform clips and synthetic mocks.
+            // Reinforce `sel1..sel13` disabled headers (`0x51AAD6`), ice-white destinations
+            // (`0xDFFBFF`), current-location diamonds, active-mission badges, and locked alpha,
+            // pushing AVM1 calls ONLY for slots whose cached state actually changed.
             for slot in 0..FAST_TRAVEL_VISIBLE_ROWS {
                 let sel_clip = format!("teleport.listPanel.sel{}", slot + 1);
                 if !self.clip_exists_cached(player, &sel_clip)? {
                     continue;
                 }
                 let disp_idx = self.scroll_top + slot;
-                if let Some(&loc_idx) = order.get(disp_idx)
-                    && let Some(loc) = state.locations.get(loc_idx)
-                {
-                    let status = self.destination_status_for(loc);
-                    let _ = self.set_bool(player, &format!("{sel_clip}._visible"), true);
-                    let _ = self.set_number(player, &format!("{sel_clip}._alpha"), status.row_alpha());
-                    let _ = self.invoke_raw(
+                let desired = match active_rows.get(disp_idx) {
+                    Some(FastTravelDisplayRow::SectionHeader { .. }) => CachedRowState {
+                        visible: true,
+                        is_header: true,
+                        alpha_pct_hundredths: 10000,
+                        disabled: true,
+                        text_color: FAST_TRAVEL_SECTION_HEADER_COLOR,
+                        is_current: false,
+                        is_waypoint: false,
+                    },
+                    Some(FastTravelDisplayRow::Location {
+                        location_index,
+                        is_waypoint,
+                        ..
+                    }) => {
+                        if let Some(loc) = state.locations.get(*location_index) {
+                            let status = self.destination_status_for(loc);
+                            let alpha_h = (status.row_alpha() * 100.0).round() as u16;
+                            CachedRowState {
+                                visible: true,
+                                is_header: false,
+                                alpha_pct_hundredths: alpha_h,
+                                disabled: status == FastTravelDestinationStatus::Locked,
+                                text_color: FAST_TRAVEL_LOCATION_ROW_COLOR,
+                                is_current: status == FastTravelDestinationStatus::CurrentLocation,
+                                is_waypoint: status != FastTravelDestinationStatus::Locked
+                                    && *is_waypoint,
+                            }
+                        } else {
+                            CachedRowState {
+                                visible: false,
+                                is_header: false,
+                                alpha_pct_hundredths: 10000,
+                                disabled: false,
+                                text_color: FAST_TRAVEL_LOCATION_ROW_COLOR,
+                                is_current: false,
+                                is_waypoint: false,
+                            }
+                        }
+                    }
+                    None => CachedRowState {
+                        visible: false,
+                        is_header: false,
+                        alpha_pct_hundredths: 10000,
+                        disabled: false,
+                        text_color: FAST_TRAVEL_LOCATION_ROW_COLOR,
+                        is_current: false,
+                        is_waypoint: false,
+                    },
+                };
+
+                if self.last_pushed_rows.get(slot).and_then(Option::as_ref) == Some(&desired) {
+                    continue;
+                }
+
+                let _ = self.set_bool(player, &format!("{sel_clip}._visible"), desired.visible);
+                if desired.visible {
+                    let _ = self.set_number(
                         player,
-                        &format!("{sel_clip}.markAsCurrentLocation"),
-                        &[AsValue::Bool(status == FastTravelDestinationStatus::CurrentLocation)],
+                        &format!("{sel_clip}._alpha"),
+                        f64::from(desired.alpha_pct_hundredths) / 100.0,
                     );
-                    let _ = self.invoke_raw(
-                        player,
-                        &format!("{sel_clip}.markAsCurrentWaypoint"),
-                        &[AsValue::Bool(
-                            status != FastTravelDestinationStatus::Locked && loc.is_waypoint,
-                        )],
-                    );
-                } else {
-                    let _ = self.set_bool(player, &format!("{sel_clip}._visible"), false);
-                    let _ = self.invoke_raw(
-                        player,
-                        &format!("{sel_clip}.markAsCurrentLocation"),
-                        &[AsValue::Bool(false)],
-                    );
-                    let _ = self.invoke_raw(
-                        player,
-                        &format!("{sel_clip}.markAsCurrentWaypoint"),
-                        &[AsValue::Bool(false)],
-                    );
+                    let _ = self.set_bool(player, &format!("{sel_clip}.disabled"), desired.disabled);
+                    let tf_path = format!("{sel_clip}.textField");
+                    if self.clip_exists_cached(player, &tf_path)? {
+                        let _ = self.set_number(
+                            player,
+                            &format!("{tf_path}.textColor"),
+                            f64::from(desired.text_color),
+                        );
+                    }
+                }
+                let _ = self.invoke_raw(
+                    player,
+                    &format!("{sel_clip}.markAsCurrentLocation"),
+                    &[AsValue::Bool(desired.is_current)],
+                );
+                let _ = self.invoke_raw(
+                    player,
+                    &format!("{sel_clip}.markAsCurrentWaypoint"),
+                    &[AsValue::Bool(desired.is_waypoint)],
+                );
+                if let Some(slot_cache) = self.last_pushed_rows.get_mut(slot) {
+                    *slot_cache = Some(desired);
                 }
             }
         }
 
-        // 4. Sync bottom-left `WHILE YOU'RE THERE...` panel (`teleport.locationMissions`).
+        // 4. Sync bottom-left `WHILE YOU'RE THERE...` panel (`teleport.locationMissions`) with
+        //    real BL2 mission priority ordering, 4th-slot `"And Much More!"` overflow teaser, and
+        //    diff-skipping when the formatted mission panel is unchanged.
         if self.boot_report.has_location_missions {
             let selected_loc = state.locations.get(selected_idx);
-            let missions = selected_loc.map_or(&[][..], |l| l.missions.as_slice());
-            let has_missions = !missions.is_empty();
-            let _ = self.set_bool(player, "teleport.locationMissions._visible", has_missions);
-            if has_missions {
+            let raw_missions = selected_loc.map_or(&[][..], |l| l.missions.as_slice());
+            let formatted_missions = format_location_missions_for_panel(raw_missions);
+            let has_missions = !formatted_missions.is_empty();
+            let missions_key: Vec<(String, u8)> = formatted_missions
+                .iter()
+                .map(|m| (m.title.clone(), m.icon.swf_index() as u8))
+                .collect();
+
+            if self.last_pushed_missions_visible != Some(has_missions) {
+                let _ = self.set_bool(player, "teleport.locationMissions._visible", has_missions);
+                self.last_pushed_missions_visible = Some(has_missions);
+            }
+            if has_missions && self.last_pushed_missions_key.as_ref() != Some(&missions_key) {
                 if self.clip_exists_cached(player, "teleport.locationMissions.headerText")?
                     && self.needs_placeholder_fallback(
                         player,
@@ -2642,7 +3615,7 @@ impl Bl2FastTravelMovieDriver {
                 for slot in 0..FAST_TRAVEL_MAX_MISSION_LINES {
                     let line_clip = format!("teleport.locationMissions.line{}", slot + 1);
                     let icon_clip = format!("teleport.locationMissions.missionIcon{}", slot + 1);
-                    if let Some(m) = missions.get(slot) {
+                    if let Some(m) = formatted_missions.get(slot) {
                         if self.clip_exists_cached(player, &line_clip)? {
                             let _ = self.set_bool(player, &format!("{line_clip}._visible"), true);
                             let _ = self.set_string(player, &format!("{line_clip}.text"), &m.title);
@@ -2679,70 +3652,92 @@ impl Bl2FastTravelMovieDriver {
                     "teleport.locationMissions.bkgd.tweenEnd",
                     &[AsValue::Bool(true)],
                 );
+                self.last_pushed_missions_key = Some(missions_key);
+            } else if !has_missions {
+                self.last_pushed_missions_key = Some(Vec::new());
             }
         }
 
-        // 5. Sync right-hand Pandora world map (`teleport.maps`) pins & selected highlight.
+        // 5. Sync right-hand Pandora world map (`teleport.maps`) pins & selected highlight using
+        //    resolved `MapLocationBlob` names and per-pin dirty caching.
         if self.boot_report.has_maps {
             for (loc_idx, loc) in state.locations.iter().enumerate() {
-                if loc.outpost_name.is_empty() {
+                let blob = resolve_map_blob_name(&loc.outpost_name, &loc.id);
+                if blob.is_empty() {
                     continue;
                 }
-                let pin_path = format!("teleport.maps.{}", loc.outpost_name);
+                let pin_path = format!("teleport.maps.{blob}");
                 if self.clip_exists_cached(player, &pin_path)? {
                     let status = self.destination_status_for(loc);
                     let is_locked = status == FastTravelDestinationStatus::Locked;
-                    let is_sel = loc_idx == selected_idx && !is_locked;
-                    let _ = self.set_bool(player, &format!("{pin_path}.disabled"), is_locked);
-                    let _ = self.set_bool(player, &format!("{pin_path}.selected"), is_sel);
-                    let _ = self.invoke_raw(
-                        player,
-                        &format!("{pin_path}.markAsCurrentLocation"),
-                        &[AsValue::Bool(status == FastTravelDestinationStatus::CurrentLocation)],
-                    );
-                    let _ = self.invoke_raw(
-                        player,
-                        &format!("{pin_path}.markAsCurrentWaypoint"),
-                        &[AsValue::Bool(!is_locked && loc.is_waypoint)],
-                    );
+                    let desired = CachedPinState {
+                        visible: true,
+                        disabled: is_locked,
+                        selected: loc_idx == selected_idx && !is_locked,
+                        is_current: status == FastTravelDestinationStatus::CurrentLocation,
+                        is_waypoint: !is_locked && loc.is_waypoint,
+                    };
+                    if self.last_pushed_pins.get(&pin_path) != Some(&desired) {
+                        let _ = self.set_bool(player, &format!("{pin_path}._visible"), desired.visible);
+                        let _ = self.set_bool(player, &format!("{pin_path}.disabled"), desired.disabled);
+                        let _ = self.set_bool(player, &format!("{pin_path}.selected"), desired.selected);
+                        let _ = self.invoke_raw(
+                            player,
+                            &format!("{pin_path}.markAsCurrentLocation"),
+                            &[AsValue::Bool(desired.is_current)],
+                        );
+                        let _ = self.invoke_raw(
+                            player,
+                            &format!("{pin_path}.markAsCurrentWaypoint"),
+                            &[AsValue::Bool(desired.is_waypoint)],
+                        );
+                        self.last_pushed_pins.insert(pin_path, desired);
+                    }
                 }
             }
-            if let Some(sel_loc) = state.locations.get(selected_idx)
-                && !sel_loc.outpost_name.is_empty()
-                && self.last_selected_map_outpost.as_deref() != Some(sel_loc.outpost_name.as_str())
-            {
-                let _ = self.invoke_raw(
-                    player,
-                    "teleport.maps.setSelectedMapLocation",
-                    &[AsValue::String(sel_loc.outpost_name.clone())],
-                );
-                self.last_selected_map_outpost = Some(sel_loc.outpost_name.clone());
+            if let Some(sel_loc) = state.locations.get(selected_idx) {
+                let sel_blob = resolve_map_blob_name(&sel_loc.outpost_name, &sel_loc.id);
+                if !sel_blob.is_empty()
+                    && self.last_selected_map_outpost.as_deref() != Some(sel_blob.as_str())
+                {
+                    let _ = self.invoke_raw(
+                        player,
+                        "teleport.maps.setSelectedMapLocation",
+                        &[AsValue::String(sel_blob.clone())],
+                    );
+                    self.last_selected_map_outpost = Some(sel_blob);
+                }
             }
-            if let Some(wp_loc) = state.locations.iter().find(|l| l.is_waypoint)
-                && !wp_loc.outpost_name.is_empty()
-                && self.last_waypoint_map_outpost.as_deref() != Some(wp_loc.outpost_name.as_str())
-            {
-                let _ = self.invoke_raw(
-                    player,
-                    "teleport.maps.setCurrentWaypointLocation",
-                    &[AsValue::String(wp_loc.outpost_name.clone())],
-                );
-                self.last_waypoint_map_outpost = Some(wp_loc.outpost_name.clone());
+            if let Some(wp_loc) = state.locations.iter().find(|l| l.is_waypoint) {
+                let wp_blob = resolve_map_blob_name(&wp_loc.outpost_name, &wp_loc.id);
+                if !wp_blob.is_empty()
+                    && self.last_waypoint_map_outpost.as_deref() != Some(wp_blob.as_str())
+                {
+                    let _ = self.invoke_raw(
+                        player,
+                        "teleport.maps.setCurrentWaypointLocation",
+                        &[AsValue::String(wp_blob.clone())],
+                    );
+                    self.last_waypoint_map_outpost = Some(wp_blob);
+                }
             }
         }
 
         // 6. Universal `#A4E8F3` `SIZE="15"` footer tooltip bar (`teleport.tooltips.tooltips`),
-        // prioritizing any active warp-countdown / cancel banner, then status_note, then
-        // CurrentLocation / Locked / tracked-mission badge context.
+        //    prioritizing active warp-countdown / cancel banner, then status_note, then active
+        //    confirm prompt, then CurrentLocation / Locked / tracked-mission badge context.
         if self.boot_report.has_tooltips {
             let banner_text = self.warp_banner.banner_text();
-            let effective_note = banner_text
-                .as_deref()
-                .or(state.status_note.as_deref());
+            let effective_note = banner_text.as_deref().or(state.status_note.as_deref());
             let selected_loc = state.locations.get(selected_idx);
             let selected_status = selected_loc.map(|l| self.destination_status_for(l));
-            let tip_html =
-                format_fast_travel_status_tooltip_html(selected_loc, selected_status, effective_note);
+            let tip_html = if effective_note.is_some() {
+                format_fast_travel_status_tooltip_html(selected_loc, selected_status, effective_note)
+            } else if let Some(ref confirm) = self.confirm_prompt {
+                format_fast_travel_confirm_prompt_html(confirm)
+            } else {
+                format_fast_travel_status_tooltip_html(selected_loc, selected_status, None)
+            };
             if self.last_tooltip_html.as_deref() != Some(tip_html.as_str()) {
                 if self.clip_exists_cached(player, "teleport.tooltips.tooltips")? {
                     let _ = self.set_html_text(player, "teleport.tooltips.tooltips", &tip_html);
@@ -2829,16 +3824,20 @@ impl Bl2FastTravelMovieDriver {
             return Ok(());
         }
 
-        // 1. Visible location rows (`sel1..sel13`).
-        let order = state.display_order_indices();
+        // 1. Visible location rows (`sel1..sel13`), skipping non-selectable section headers.
+        let include_headers =
+            should_emit_dlc_section_headers(state, self.dlc_section_headers_override);
+        let display_rows = build_fast_travel_display_rows(state, include_headers);
         let end = self
             .scroll_top
             .saturating_add(FAST_TRAVEL_VISIBLE_ROWS)
-            .min(order.len());
+            .min(display_rows.len());
         let mut pushed_live_rows = false;
         if self.boot_report.has_list_panel {
             for (slot, disp_idx) in (self.scroll_top..end).enumerate() {
-                let loc_idx = order[disp_idx];
+                let Some(loc_idx) = display_rows[disp_idx].location_index() else {
+                    continue;
+                };
                 let sel_clip = format!("teleport.listPanel.sel{}", slot + 1);
                 if let Some(b) = self.read_bounds_root(player, &sel_clip)?
                     && b.width() > 12.0
@@ -2856,7 +3855,9 @@ impl Bl2FastTravelMovieDriver {
         }
         if !pushed_live_rows {
             for (slot, disp_idx) in (self.scroll_top..end).enumerate() {
-                let loc_idx = order[disp_idx];
+                let Some(loc_idx) = display_rows[disp_idx].location_index() else {
+                    continue;
+                };
                 let y0 = FALLBACK_LIST_Y0 + (slot as f32) * FALLBACK_LIST_ROW_PITCH;
                 self.hit_rects.push(FastTravelHitRect {
                     target: FastTravelClickTarget::LocationRow(loc_idx),
@@ -2871,13 +3872,14 @@ impl Bl2FastTravelMovieDriver {
             }
         }
 
-        // 2. Pandora world-map pins (`teleport.maps.<outpost>`).
+        // 2. Pandora world-map pins (`teleport.maps.<resolved_blob>`).
         if self.boot_report.has_maps {
             for (loc_idx, loc) in state.locations.iter().enumerate() {
-                if loc.outpost_name.is_empty() {
+                let blob = resolve_map_blob_name(&loc.outpost_name, &loc.id);
+                if blob.is_empty() {
                     continue;
                 }
-                let pin_path = format!("teleport.maps.{}", loc.outpost_name);
+                let pin_path = format!("teleport.maps.{blob}");
                 if let Some(b) = self.read_bounds_root(player, &pin_path)?
                     && b.width() > 4.0
                     && b.height() > 4.0
@@ -3039,6 +4041,17 @@ impl Bl2FastTravelMovieDriver {
         value: f64,
     ) -> Result<(), MovieError> {
         player.set_variable(self.movie, path, AsValue::Number(value))?;
+        self.avm_calls_total += 1;
+        Ok(())
+    }
+
+    fn set_array(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        path: &str,
+        values: Vec<AsValue>,
+    ) -> Result<(), MovieError> {
+        player.set_variable(self.movie, path, AsValue::Array(values))?;
         self.avm_calls_total += 1;
         Ok(())
     }
@@ -4258,5 +5271,291 @@ mod tests {
         assert!(locked_set.contains("ThreeHornsDivide"));
         assert!(locked_set.contains("SynthOneWay"));
         assert_eq!(menu_with_locked.group_indices_by_chapter().len(), 3);
+    }
+
+    #[test]
+    fn p5_05_real_game_dlc_grouping_header_html_mission_teaser_scroll_confirm_and_zero_churn() {
+        // 1. Authentic BL2 header HTML (`02_real_fast_travel_menu.png` + `Default__FastTravelStationGFxMovie`).
+        assert_eq!(
+            format_fast_travel_list_header_html(FastTravelSortMode::GameOrder),
+            "<font size=\"26\">LOCATIONS</font>"
+        );
+        assert_eq!(
+            format_fast_travel_list_header_html(FastTravelSortMode::Alphabetical),
+            "<font size=\"26\">LOCATIONS</font> <font size=\"16\">(Alphabetical)</font>"
+        );
+
+        // 2. MapLocationBlob clip name resolution maps cooked stems/aliases while keeping synthetic pins verbatim.
+        assert_eq!(resolve_map_blob_name("Glacial_P", "GlacialIntro"), "GlacialIgloo");
+        assert_eq!(
+            resolve_map_blob_name("SouthernShelf_P", "SouthernShelf"),
+            "SouthernShelfTown"
+        );
+        assert_eq!(resolve_map_blob_name("Ice_P", "ThreeHornsDivide"), "IceEast");
+        assert_eq!(resolve_map_blob_name("Sanctuary_P", "Sanctuary"), "Sanctuary");
+        assert_eq!(resolve_map_blob_name("SynthAlpha", "loc_alpha"), "SynthAlpha");
+
+        // 3. DLC section classification & grouping (`Borderlands 2` first, then DLC / synthetic expansion).
+        assert_eq!(
+            canonical_dlc_section_label("Borderlands 2", "Orchid_OasisTown_P"),
+            "Captain Scarlett and her Pirate's Booty"
+        );
+        assert_eq!(
+            canonical_dlc_section_label("Glacial Snow", "SouthernShelf_P"),
+            "Borderlands 2"
+        );
+        assert_eq!(
+            canonical_dlc_section_label("Synth Expansion", "SynthDelta"),
+            "Synth Expansion"
+        );
+
+        // Build multi-section synthetic menu (base + expansion + 5 missions to test overflow teaser).
+        let mut state = FastTravelMenuState {
+            open: true,
+            selected: 1,
+            sort_mode: FastTravelSortMode::GameOrder,
+            category_header: "Borderlands 2".to_string(),
+            locations: vec![
+                FastTravelLocationEntry {
+                    id: "dlc_zone".to_string(),
+                    display_name: "Synth Cove".to_string(),
+                    outpost_name: "Orchid_Synth_P".to_string(),
+                    category: "Borderlands 2".to_string(),
+                    is_current: false,
+                    is_waypoint: false,
+                    missions: Vec::new(),
+                },
+                FastTravelLocationEntry {
+                    id: "base_one".to_string(),
+                    display_name: "Zone Alpha".to_string(),
+                    outpost_name: "SynthAlpha".to_string(),
+                    category: "Borderlands 2".to_string(),
+                    is_current: false,
+                    is_waypoint: true,
+                    missions: vec![
+                        FastTravelMissionEntry {
+                            title: "(undiscovered)".to_string(),
+                            icon: FastTravelMissionIcon::New,
+                        },
+                        FastTravelMissionEntry {
+                            title: "Plot Objective".to_string(),
+                            icon: FastTravelMissionIcon::InProgressPlot,
+                        },
+                        FastTravelMissionEntry {
+                            title: "Ready Report".to_string(),
+                            icon: FastTravelMissionIcon::TurnIn,
+                        },
+                        FastTravelMissionEntry {
+                            title: "Side Bounty".to_string(),
+                            icon: FastTravelMissionIcon::InProgress,
+                        },
+                        FastTravelMissionEntry {
+                            title: "Extra Job".to_string(),
+                            icon: FastTravelMissionIcon::New,
+                        },
+                    ],
+                },
+                FastTravelLocationEntry {
+                    id: "base_hub".to_string(),
+                    display_name: "Zone Hub".to_string(),
+                    outpost_name: "SynthHub".to_string(),
+                    category: "Borderlands 2".to_string(),
+                    is_current: true,
+                    is_waypoint: false,
+                    missions: Vec::new(),
+                },
+            ],
+            status_note: None,
+        };
+
+        assert!(should_emit_dlc_section_headers(&state, None));
+        let rows = build_fast_travel_display_rows(&state, true);
+        // Expected order: Header("Borderlands 2"), "  Zone Alpha", "  Zone Hub", Header("Captain Scarlett..."), "  Synth Cove".
+        assert_eq!(rows.len(), 5);
+        assert!(rows[0].is_section_header());
+        assert_eq!(rows[0].text(), "Borderlands 2");
+        assert_eq!(rows[0].text_color(), FAST_TRAVEL_SECTION_HEADER_COLOR);
+        assert_eq!(rows[1].text(), "  Zone Alpha");
+        assert_eq!(rows[1].location_index(), Some(1));
+        assert_eq!(rows[1].text_color(), FAST_TRAVEL_LOCATION_ROW_COLOR);
+        assert_eq!(rows[2].text(), "  Zone Hub");
+        assert_eq!(rows[2].location_index(), Some(2));
+        assert!(rows[3].is_section_header());
+        assert_eq!(rows[3].text(), "Captain Scarlett and her Pirate's Booty");
+        assert_eq!(rows[4].text(), "  Synth Cove");
+        assert_eq!(rows[4].location_index(), Some(0));
+
+        // 4. Mission panel ordering & 4th-slot `"And Much More!"` overflow teaser.
+        let panel_missions = format_location_missions_for_panel(&state.locations[1].missions);
+        assert_eq!(panel_missions.len(), 4);
+        assert_eq!(panel_missions[0].icon, FastTravelMissionIcon::TurnIn);
+        assert_eq!(panel_missions[1].icon, FastTravelMissionIcon::InProgressPlot);
+        assert_eq!(panel_missions[2].icon, FastTravelMissionIcon::InProgress);
+        assert_eq!(panel_missions[3].icon, FastTravelMissionIcon::More);
+        assert_eq!(panel_missions[3].title, FAST_TRAVEL_MISSION_TEASER_MORE);
+
+        // 5. Viewport slicing anchors section headers & computes finite scrollbar thumb metrics.
+        let slice_top = fast_travel_viewport_slice(&rows, 1, 2, 3);
+        assert_eq!(
+            slice_top.scroll_top, 0,
+            "selecting first item below top header must anchor scroll_top = 0 so header stays visible"
+        );
+        assert!(!slice_top.has_more_up);
+        assert!(slice_top.has_more_down);
+        assert!(slice_top.thumb_size_frac > 0.0 && slice_top.thumb_size_frac < 1.0);
+        assert!(slice_top.thumb_start_frac.is_finite());
+
+        let slice_bottom = fast_travel_viewport_slice(&rows, 0, 0, 3);
+        assert_eq!(slice_bottom.scroll_top, 2);
+        assert!(slice_bottom.has_more_up);
+        assert!(!slice_bottom.has_more_down);
+
+        // 6. Headless Ruffle sync verifies headers, disabled flags, alphabetical arrays, confirm
+        //    prompt, non-clickable headers, wheel scrolling, and 0 idle AVM1 churn!
+        let swf = build_synthetic_fast_travel_swf(true);
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new(
+                "UI_FastTravelStation/P5Parity.swf",
+                swf,
+            ))
+            .expect("load synthetic fast travel SWF");
+        let mut driver = Bl2FastTravelMovieDriver::new(handle);
+        assert!(driver.sync_state(&mut player, &state).unwrap());
+
+        // `sel1` is the disabled `"Borderlands 2"` section header; `sel2` is `"  Zone Alpha"` (waypoint);
+        // `sel3` is `"  Zone Hub"` (current location).
+        assert_eq!(
+            player
+                .get_variable(handle, "teleport.listPanel.sel1.disabled")
+                .unwrap(),
+            AsValue::Bool(true)
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "teleport.listPanel.sel2.disabled")
+                .unwrap(),
+            AsValue::Bool(false)
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_cur_idx").unwrap(),
+            AsValue::Number(2.0)
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_wp_idx").unwrap(),
+            AsValue::Number(1.0)
+        );
+        // Alphabetical indices exclude section headers: ["  Synth Cove" (0), "  Zone Alpha" (1, wp), "  Zone Hub" (2, cur)].
+        assert_eq!(
+            player
+                .get_variable(handle, "teleport.currentLocationIndexAlphabetical")
+                .unwrap(),
+            AsValue::Number(2.0)
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "teleport.currentWaypointLocationIndexAlphabetical")
+                .unwrap(),
+            AsValue::Number(1.0)
+        );
+        // Header HTML uses authentic `<font size="26">LOCATIONS</font>`.
+        assert_eq!(
+            player
+                .get_variable(handle, "teleport.listPanel.header.htmlText")
+                .unwrap(),
+            AsValue::String(FAST_TRAVEL_LIST_HEADER_GAME_HTML.to_string())
+        );
+        // Mission line 4 shows `"And Much More!"`.
+        assert_eq!(
+            player
+                .get_variable(handle, "teleport.locationMissions.line4.text")
+                .unwrap(),
+            AsValue::String(FAST_TRAVEL_MISSION_TEASER_MORE.to_string())
+        );
+
+        // Clicking section header slot 0 returns None (non-clickable!).
+        let hdr_x = (0.5 * (FALLBACK_LIST_X0 + FALLBACK_LIST_X1)) / (FAST_TRAVEL_STAGE_WIDTH as f32);
+        let hdr_y = (FALLBACK_LIST_Y0 + 0.5 * FALLBACK_LIST_ROW_HEIGHT) / (FAST_TRAVEL_STAGE_HEIGHT as f32);
+        assert_eq!(driver.hit_test(hdr_x, hdr_y, &state), None);
+        // Clicking slot 1 hits `base_one` (`LocationRow(1)`).
+        let row1_y = (FALLBACK_LIST_Y0 + FALLBACK_LIST_ROW_PITCH + 0.5 * FALLBACK_LIST_ROW_HEIGHT)
+            / (FAST_TRAVEL_STAGE_HEIGHT as f32);
+        assert_eq!(
+            driver.hit_test(hdr_x, row1_y, &state),
+            Some(FastTravelClickTarget::LocationRow(1))
+        );
+
+        // Confirm prompt workflow: refuses CurrentLocation, arms for Discovered, renders gold prompt, confirms cleanly.
+        state.selected = 2;
+        assert_eq!(
+            driver.request_confirm_selected(&state),
+            Err(FastTravelTravelRefusal::CurrentLocation)
+        );
+        state.selected = 1;
+        let armed = driver
+            .request_confirm_selected(&state)
+            .expect("discovered remote destination must arm confirm prompt");
+        assert_eq!(armed.display_name, "Zone Alpha");
+        assert!(driver.sync_state(&mut player, &state).unwrap());
+        match player
+            .get_variable(handle, "teleport.tooltips.tooltips.htmlText")
+            .unwrap()
+        {
+            AsValue::String(s) => {
+                assert!(s.contains("TRAVEL TO Zone Alpha?"), "expected confirm prompt: {s}");
+                assert!(s.contains("[Enter] Confirm"), "expected confirm key: {s}");
+            }
+            other => panic!("expected confirm prompt htmlText, got {other:?}"),
+        }
+        assert_eq!(
+            driver.confirm_pending_travel(&state),
+            Some(FastTravelAction::Travel {
+                location_index: 1,
+                location_id: "base_one".to_string(),
+                outpost_name: "SynthAlpha".to_string(),
+                display_name: "Zone Alpha".to_string(),
+            })
+        );
+        assert!(driver.confirm_prompt().is_none());
+
+        // Wheel scroll skips headers cleanly.
+        assert!(driver.scroll_by(1, &mut state));
+        assert_eq!(state.selected, 2);
+        assert!(driver.scroll_by(1, &mut state));
+        assert_eq!(state.selected, 0);
+        assert!(!driver.scroll_by(1, &mut state), "wheel scroll clamps at list end");
+
+        // Switch to Alphabetical -> header updates to `(Alphabetical)` and section headers flatten out.
+        state.toggle_sort();
+        assert!(driver.sync_state(&mut player, &state).unwrap());
+        assert_eq!(
+            player
+                .get_variable(handle, "teleport.listPanel.header.htmlText")
+                .unwrap(),
+            AsValue::String(FAST_TRAVEL_LIST_HEADER_ALPHA_HTML.to_string())
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "teleport.listPanel.sel1.disabled")
+                .unwrap(),
+            AsValue::Bool(false)
+        );
+
+        // Settle and verify strictly 0 AVM1 calls while idle!
+        for _ in 0..usize::from(FAST_TRAVEL_SETTLE_FRAMES) + 2 {
+            let _ = player.advance(handle, 1.0 / 24.0).unwrap();
+            let _ = driver.sync_state(&mut player, &state).unwrap();
+        }
+        assert!(!driver.needs_settle_frames());
+        let settled_calls = driver.avm_calls_total();
+        for _ in 0..10 {
+            let _ = player.advance(handle, 1.0 / 24.0).unwrap();
+            assert!(!driver.sync_state(&mut player, &state).unwrap());
+        }
+        assert_eq!(
+            driver.avm_calls_total(),
+            settled_calls,
+            "idle settled Fast Travel driver must issue strictly 0 AVM1 calls"
+        );
     }
 }
