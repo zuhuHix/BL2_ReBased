@@ -1666,6 +1666,78 @@ pub const ENEMY_SHIELD_RECHARGE_DELAY_SEC: f32 = 4.0;
 /// Fraction of max shield recharged per second once recharge starts (HOST STAND-IN, UNVERIFIED).
 pub const ENEMY_SHIELD_RECHARGE_RATE_FRAC: f32 = 0.20;
 
+/// Minimum floor normal Z treated as walkable by world encounter AI (HOST STAND-IN, UNVERIFIED in game).
+pub const AI_WALKABLE_FLOOR_Z: f64 = 0.65;
+
+/// Maximum single-step stair/curb climb height (uu) for world encounter AI (HOST STAND-IN, UNVERIFIED in game).
+pub const AI_MAX_STEP_HEIGHT_UU: f64 = 36.0;
+
+/// Downward floor snap probe distance (uu) while grounded on slopes/stairs (HOST STAND-IN, UNVERIFIED in game).
+pub const AI_FLOOR_SNAP_DOWN_UU: f64 = 64.0;
+
+/// Downward floor search distance (uu) when grounding perched spawns or checking ledges (HOST STAND-IN, UNVERIFIED).
+pub const AI_GROUND_RECOVERY_DOWN_UU: f64 = 480.0;
+
+/// Downward gravity magnitude (uu/s^2) for falling AI enemies after Phaselock/knockback (HOST STAND-IN, UNVERIFIED).
+pub const AI_GRAVITY_UU_S2: f64 = 500.0;
+
+/// Maximum falling speed (uu/s) for AI vertical integration (HOST STAND-IN, UNVERIFIED in game).
+pub const AI_TERMINAL_FALL_SPEED_UU_S: f64 = 2000.0;
+
+/// Close-quarters hearing/proximity radius (uu) within which an idle enemy can aggro without direct eye LOS
+/// (HOST STAND-IN, UNVERIFIED in game).
+pub const AI_CLOSE_HEAR_RANGE_UU: f64 = 350.0;
+
+/// Line-of-sight trace hit fraction threshold below which world geometry occludes a shot (HOST STAND-IN, UNVERIFIED).
+pub const AI_LOS_OCCLUDED_FRACTION: f64 = 0.98;
+
+/// Downward gravity magnitude (uu/s^2) for parabolic Bullymong / Knuckle Dragger boulder throws (HOST STAND-IN, UNVERIFIED).
+pub const BOULDER_GRAVITY_UU_S2: f32 = 980.0;
+
+/// Nominal launch speed (uu/s) used to compute boulder flight time `T = clamp(dist / speed, 0.35, 1.8)` (HOST STAND-IN, UNVERIFIED).
+pub const BOULDER_NOMINAL_SPEED_UU_S: f32 = 900.0;
+
+/// Minimum ballistic flight time (seconds) for thrown boulders (HOST STAND-IN, UNVERIFIED in game).
+pub const BOULDER_MIN_FLIGHT_TIME_SEC: f32 = 0.35;
+
+/// Maximum ballistic flight time (seconds) for thrown boulders (HOST STAND-IN, UNVERIFIED in game).
+pub const BOULDER_MAX_FLIGHT_TIME_SEC: f32 = 1.8;
+
+/// Minimum horizontal engagement distance (uu) for Bullymong / Knuckle Dragger boulder throws (HOST STAND-IN, UNVERIFIED).
+pub const BOULDER_MIN_RANGE_UU: f64 = 320.0;
+
+/// Maximum horizontal engagement distance (uu) for Bullymong / Knuckle Dragger boulder throws (HOST STAND-IN, UNVERIFIED).
+pub const BOULDER_MAX_RANGE_UU: f64 = 1500.0;
+
+/// Default vertical hover lift height (uu) when Phaselock lifts an enemy (HOST STAND-IN, UNVERIFIED in game).
+pub const DEFAULT_PHASELOCK_HOVER_LIFT_UU: f64 = 140.0;
+
+/// Duration (seconds) over which Phaselock smoothly lifts a locked enemy to hover height (HOST STAND-IN, UNVERIFIED).
+pub const PHASELOCK_LIFT_RISE_DURATION_SEC: f32 = 0.40;
+
+/// Minimum horizontal standoff (uu) from the Converge singularity center so pulled enemies cluster cleanly
+/// without overlapping the exact center (HOST STAND-IN, UNVERIFIED in game).
+pub const CONVERGE_MIN_STANDOFF_UU: f64 = 64.0;
+
+/// Horizontal knockback exponential-style damping rate (1/s) applied in bounded sub-steps (HOST STAND-IN, UNVERIFIED).
+pub const KNOCKBACK_HORIZONTAL_DECAY_RATE: f64 = 6.0;
+
+/// Horizontal knockback speed threshold (uu/s) below which knockback velocity snaps to zero (HOST STAND-IN, UNVERIFIED).
+pub const KNOCKBACK_STOP_SPEED_UU_S: f64 = 8.0;
+
+/// Maximum horizontal knockback speed clamp (uu/s) (HOST STAND-IN guardrail, UNVERIFIED in game).
+pub const MAX_KNOCKBACK_SPEED_UU_S: f64 = 2400.0;
+
+/// Maximum upward knockback speed clamp (uu/s) (HOST STAND-IN guardrail, UNVERIFIED in game).
+pub const MAX_KNOCKBACK_UP_SPEED_UU_S: f64 = 1200.0;
+
+/// Small 1 uu capsule probe used for world AI line-of-sight traces so both convex hulls and zero-thickness
+/// `Brush::from_triangle` walls/cliffs occlude sightlines cleanly (HOST STAND-IN, UNVERIFIED in game).
+const AI_LOS_PROBE_SHAPE: Shape = Shape::Capsule {
+    radius: 1.0,
+    half_height: 1.0,
+};
+
 /// Elemental damage-over-time category for world combat encounters (HOST STAND-IN, UNVERIFIED in game).
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1909,6 +1981,54 @@ impl WorldEnemyKind {
         match self {
             WorldEnemyKind::BossCaptainFlynt => Some(ElementalDotKind::Fire),
             _ => None,
+        }
+    }
+
+    /// Host stand-in collision cylinder `(radius_uu, half_height_uu)` for swept movement and grounding
+    /// (UNVERIFIED in game).
+    pub fn collision_cylinder_uu(self) -> (f64, f64) {
+        match self {
+            WorldEnemyKind::BullymongMonglet | WorldEnemyKind::SkagPup => (28.0, 48.0),
+            WorldEnemyKind::BullymongAdult => (44.0, 76.0),
+            WorldEnemyKind::PsychoMelee | WorldEnemyKind::MarauderRanged => (34.0, 80.0),
+            WorldEnemyKind::LoaderBot => (40.0, 84.0),
+            WorldEnemyKind::BossKnuckleDragger => (56.0, 100.0),
+            WorldEnemyKind::BossBoomBewm | WorldEnemyKind::BossCaptainFlynt => (44.0, 88.0),
+        }
+    }
+
+    /// Collision cylinder [`Shape`] used when sweeping this archetype against [`CollisionWorld`]
+    /// (HOST STAND-IN, UNVERIFIED in game).
+    pub fn collision_shape(self) -> Shape {
+        let (radius, half_height) = self.collision_cylinder_uu();
+        Shape::Cylinder { radius, half_height }
+    }
+
+    /// Eye height offset above cylinder centre `location[2]` (uu) for LOS queries and projectile origins
+    /// (HOST STAND-IN, UNVERIFIED in game).
+    pub fn eye_height_offset_uu(self) -> f64 {
+        let (_, half_h) = self.collision_cylinder_uu();
+        (half_h * 0.80).max(32.0)
+    }
+
+    /// True for Bullymong / Knuckle Dragger archetypes capable of mid-range parabolic boulder throws
+    /// (HOST STAND-IN, UNVERIFIED in game).
+    pub fn can_throw_boulder(self) -> bool {
+        matches!(
+            self,
+            WorldEnemyKind::BullymongMonglet
+                | WorldEnemyKind::BullymongAdult
+                | WorldEnemyKind::BossKnuckleDragger
+        )
+    }
+
+    /// Cooldown (seconds) between mid-range parabolic boulder throws (HOST STAND-IN, UNVERIFIED in game).
+    pub fn boulder_cooldown_sec(self) -> f32 {
+        match self {
+            WorldEnemyKind::BossKnuckleDragger => 4.0,
+            WorldEnemyKind::BullymongAdult => 4.6,
+            WorldEnemyKind::BullymongMonglet => 5.2,
+            _ => 0.0,
         }
     }
 }
@@ -2701,12 +2821,23 @@ pub struct EnemyLootExplosion {
     pub xp_awarded: u32,
 }
 
-/// Ranged projectile fired by an enemy toward the player (HOST STAND-IN, UNVERIFIED in game).
+/// Ranged projectile or parabolic boulder fired by an enemy toward the player (HOST STAND-IN, UNVERIFIED in game).
 #[derive(Debug, Clone, PartialEq)]
 pub struct EnemyProjectileShot {
+    pub attacker_id: u64,
     pub origin: [f32; 3],
     pub direction: [f32; 3],
     pub speed_uu: f32,
+    /// Exact launch velocity vector `(vx, vy, vz)` in uu/s (`direction * speed_uu`; for parabolic boulders this
+    /// includes the ballistic upward lift `vz = (dz + 0.5 * g * T * T) / T`, UNVERIFIED in game).
+    pub initial_velocity: [f32; 3],
+    /// Downward gravity magnitude in uu/s^2 (`0.0` for straight ranged projectiles, [`BOULDER_GRAVITY_UU_S2`]
+    /// for parabolic Bullymong / Knuckle Dragger boulders; UNVERIFIED in game).
+    pub gravity_uu_s2: f32,
+    /// Estimated ballistic flight duration `T` in seconds (`clamp(dist / speed, 0.35, 1.8)` for boulders; UNVERIFIED).
+    pub flight_time_sec: f32,
+    /// True when this shot is a parabolic ballistic boulder throw subject to `gravity_uu_s2`.
+    pub is_ballistic: bool,
     pub damage: f32,
     pub element: Option<ElementalDotKind>,
 }
@@ -2761,15 +2892,52 @@ pub struct WorldEnemyInstance {
     pub shield_recharge_delay_sec: f32,
     pub state: WorldEnemyAiState,
     pub attack_cooldown_sec: f32,
+    pub boulder_cooldown_sec: f32,
     pub strafe_dir: f32,
     pub strafe_timer_sec: f32,
     pub active_dots: Vec<ActiveElementalDot>,
     pub loot_emitted: bool,
+    /// Remaining Phaselock duration (seconds); `> 0.0` freezes attacks & horizontal locomotion and lifts enemy (UNVERIFIED).
+    pub phaselock_remaining_sec: f32,
+    /// Elapsed seconds since Phaselock began, driving the smooth vertical lift curve (UNVERIFIED).
+    pub phaselock_elapsed_sec: f32,
+    /// Target vertical hover lift above [`Self::phaselock_base_z`] while Phaselock is active (uu, UNVERIFIED).
+    pub phaselock_hover_lift_uu: f64,
+    /// Enemy Z coordinate recorded when Phaselock began, used as lift origin and fallback landing height (UNVERIFIED).
+    pub phaselock_base_z: f64,
+    /// Active decaying knockback velocity `(vx, vy, vz)` in uu/s (UNVERIFIED).
+    pub knockback_velocity_uu_s: [f64; 3],
+    /// Active vertical velocity (uu/s) during post-Phaselock fall, knockback lift, or ledge drop (UNVERIFIED).
+    pub vertical_velocity_uu_s: f64,
+    /// Last known grounded centre Z coordinate (uu), used as fallback landing plane when no floor brush is present.
+    pub grounded_z: f64,
+    /// True while falling under gravity back to a walkable floor (UNVERIFIED).
+    pub airborne: bool,
+    /// Last unobstructed player position observed by this enemy, used to advance/flank when LOS is occluded (UNVERIFIED).
+    pub last_known_player_pos: Option<[f64; 3]>,
+    /// True when the latest step had unobstructed eye-to-eye line of sight to the player (UNVERIFIED).
+    pub has_los_to_player: bool,
+    /// True once damaged or displaced, allowing idle enemies to engage even if initially occluded (UNVERIFIED).
+    pub provoked: bool,
 }
 
 impl WorldEnemyInstance {
     pub fn is_alive(&self) -> bool {
         self.state != WorldEnemyAiState::Dead && self.hp > 0.0
+    }
+
+    /// True while this enemy is alive and held frozen/lifted by Phaselock (UNVERIFIED in game).
+    pub fn is_phaselocked(&self) -> bool {
+        self.is_alive() && self.phaselock_remaining_sec > 0.0
+    }
+
+    /// World-space eye position used for LOS traces and projectile launch origins (HOST STAND-IN, UNVERIFIED).
+    pub fn eye_location(&self) -> [f64; 3] {
+        [
+            self.location[0],
+            self.location[1],
+            self.location[2] + self.archetype.eye_height_offset_uu(),
+        ]
     }
 
     pub fn is_slagged(&self) -> bool {
@@ -3016,7 +3184,7 @@ impl WorldEncounterDirector {
         (bits as f32) / ((1u32 << 24) as f32)
     }
 
-    fn spawn_from_den(&mut self, den_idx: usize) -> Vec<u64> {
+    fn spawn_from_den(&mut self, den_idx: usize, collision: Option<&CollisionWorld>) -> Vec<u64> {
         let sp = self.spawns[den_idx].clone();
         let count = sp.max_active.clamp(1, MAX_ACTIVE_ENEMIES_PER_DEN);
         let spread = f64::from(sp.den_radius_uu) * 0.35;
@@ -3024,6 +3192,14 @@ impl WorldEncounterDirector {
         let level_scale = 1.0 + 0.12 * ((level - 1) as f32);
         let max_hp = sp.archetype.base_hp() * level_scale;
         let max_shield = sp.archetype.shield_hp() * level_scale;
+        let shape = sp.archetype.collision_shape();
+
+        // Ground den origin once when world collision is present so spread offsets sweep along the real floor.
+        let den_center = if let Some(world) = collision {
+            ground_spawn_point(world, &shape, sp.location)
+        } else {
+            sp.location
+        };
 
         let mut spawned = Vec::with_capacity(count);
         for slot in 0..count {
@@ -3031,14 +3207,17 @@ impl WorldEncounterDirector {
             self.next_entity_id = self.next_entity_id.wrapping_add(1).max(1);
 
             let loc = if count == 1 || sp.is_boss {
-                sp.location
+                den_center
             } else {
                 let angle = (slot as f64) * (std::f64::consts::TAU / (count as f64));
-                [
-                    sp.location[0] + cos_f64(angle) * spread,
-                    sp.location[1] + sin_f64(angle) * spread,
-                    sp.location[2],
-                ]
+                let dx = cos_f64(angle) * spread;
+                let dy = sin_f64(angle) * spread;
+                if let Some(world) = collision {
+                    let (slid, _) = move_enemy_horizontal_with_slide(world, &shape, den_center, [dx, dy]);
+                    ground_spawn_point(world, &shape, slid)
+                } else {
+                    [den_center[0] + dx, den_center[1] + dy, den_center[2]]
+                }
             };
 
             let strafe_dir = if (self.next_u64() & 1) == 0 { 1.0 } else { -1.0 };
@@ -3061,10 +3240,22 @@ impl WorldEncounterDirector {
                 shield_recharge_delay_sec: 0.0,
                 state: WorldEnemyAiState::Idle,
                 attack_cooldown_sec: 0.0,
+                boulder_cooldown_sec: 0.0,
                 strafe_dir,
                 strafe_timer_sec: strafe_timer,
                 active_dots: Vec::new(),
                 loot_emitted: false,
+                phaselock_remaining_sec: 0.0,
+                phaselock_elapsed_sec: 0.0,
+                phaselock_hover_lift_uu: 0.0,
+                phaselock_base_z: loc[2],
+                knockback_velocity_uu_s: [0.0; 3],
+                vertical_velocity_uu_s: 0.0,
+                grounded_z: loc[2],
+                airborne: false,
+                last_known_player_pos: None,
+                has_los_to_player: collision.is_none(),
+                provoked: false,
             };
             self.enemies.insert(entity_id, inst);
             spawned.push(entity_id);
@@ -3142,6 +3333,7 @@ impl WorldEncounterDirector {
         };
 
         enemy.shield_recharge_delay_sec = ENEMY_SHIELD_RECHARGE_DELAY_SEC;
+        enemy.provoked = true;
 
         let mut remaining_raw = raw_damage;
         let mut shield_damage = 0.0f32;
@@ -3184,6 +3376,12 @@ impl WorldEncounterDirector {
         if killed {
             enemy.state = WorldEnemyAiState::Dead;
             enemy.active_dots.clear();
+            enemy.phaselock_remaining_sec = 0.0;
+            enemy.phaselock_elapsed_sec = 0.0;
+            enemy.phaselock_hover_lift_uu = 0.0;
+            enemy.knockback_velocity_uu_s = [0.0; 3];
+            enemy.vertical_velocity_uu_s = 0.0;
+            enemy.airborne = false;
             if !enemy.loot_emitted {
                 enemy.loot_emitted = true;
                 let origin = [enemy.location[0] as f32, enemy.location[1] as f32, enemy.location[2] as f32];
@@ -3228,13 +3426,284 @@ impl WorldEncounterDirector {
         })
     }
 
+    /// Applies Phaselock to an alive enemy: freezes AI attacks & horizontal locomotion, smoothly lifts the enemy
+    /// upward by `hover_lift_uu` (clamped to `[0.0, 512.0]`, e.g. [`DEFAULT_PHASELOCK_HOVER_LIFT_UU`] `~140 uu`)
+    /// while active, and restores gravity/grounding when expired or cancelled (HOST STAND-IN, UNVERIFIED in game).
+    ///
+    /// Releases any other previously Phaselocked enemy so at most one target is actively lifted at a time.
+    /// Rejects non-finite/non-positive durations, non-finite/negative lifts, or unknown/dead targets.
+    pub fn apply_phaselock(&mut self, target_id: u64, duration_sec: f32, hover_lift_uu: f64) -> bool {
+        if !duration_sec.is_finite()
+            || duration_sec <= 0.0
+            || !hover_lift_uu.is_finite()
+            || hover_lift_uu < 0.0
+        {
+            return false;
+        }
+        if !self.enemies.get(&target_id).is_some_and(WorldEnemyInstance::is_alive) {
+            return false;
+        }
+        let clamped_lift = hover_lift_uu.clamp(0.0, 512.0);
+        // Release any other currently phaselocked enemy cleanly back to gravity.
+        for (&id, other) in &mut self.enemies {
+            if id != target_id && other.phaselock_remaining_sec > 0.0 {
+                other.phaselock_remaining_sec = 0.0;
+                other.phaselock_elapsed_sec = 0.0;
+                other.phaselock_hover_lift_uu = 0.0;
+                other.grounded_z = other.phaselock_base_z;
+                if other.location[2] > other.phaselock_base_z + 1e-3 {
+                    other.airborne = true;
+                }
+            }
+        }
+        if let Some(enemy) = self.enemies.get_mut(&target_id) {
+            if enemy.phaselock_remaining_sec <= 0.0 {
+                enemy.phaselock_base_z = enemy.location[2];
+                enemy.grounded_z = enemy.location[2];
+                enemy.phaselock_elapsed_sec = 0.0;
+            }
+            enemy.phaselock_remaining_sec = duration_sec;
+            enemy.phaselock_hover_lift_uu = clamped_lift;
+            enemy.knockback_velocity_uu_s = [0.0; 3];
+            enemy.vertical_velocity_uu_s = 0.0;
+            enemy.airborne = false;
+            enemy.provoked = true;
+            return true;
+        }
+        false
+    }
+
+    /// Cancels an active Phaselock on `target_id`, restoring gravity/grounding on subsequent ticks
+    /// (HOST STAND-IN, UNVERIFIED in game). Returns `true` if `target_id` was actively Phaselocked.
+    pub fn cancel_phaselock(&mut self, target_id: u64) -> bool {
+        let Some(enemy) = self.enemies.get_mut(&target_id) else {
+            return false;
+        };
+        if !enemy.is_phaselocked() {
+            return false;
+        }
+        enemy.phaselock_remaining_sec = 0.0;
+        enemy.phaselock_elapsed_sec = 0.0;
+        enemy.phaselock_hover_lift_uu = 0.0;
+        enemy.grounded_z = enemy.phaselock_base_z;
+        if enemy.location[2] > enemy.phaselock_base_z + 1e-3 {
+            enemy.airborne = true;
+        }
+        true
+    }
+
+    /// Cancels whichever enemy is currently Phaselocked, returning its entity ID if one was released
+    /// (HOST STAND-IN, UNVERIFIED in game).
+    pub fn clear_phaselock(&mut self) -> Option<u64> {
+        let target = self.active_phaselock_target()?;
+        self.cancel_phaselock(target).then_some(target)
+    }
+
+    /// Returns `true` when `target_id` is an alive enemy currently held in Phaselock (HOST STAND-IN, UNVERIFIED).
+    pub fn is_phaselocked(&self, target_id: u64) -> bool {
+        self.enemies
+            .get(&target_id)
+            .is_some_and(WorldEnemyInstance::is_phaselocked)
+    }
+
+    /// Returns the entity ID of the currently Phaselocked alive enemy, if any (HOST STAND-IN, UNVERIFIED).
+    pub fn active_phaselock_target(&self) -> Option<u64> {
+        self.enemies
+            .iter()
+            .find_map(|(&id, enemy)| enemy.is_phaselocked().then_some(id))
+    }
+
+    /// Pulls nearby alive, non-phaselocked enemies within `radius_uu` radially toward `center`, respecting
+    /// `collision` wall geometry when supplied so enemies are never yanked inside solid walls
+    /// (HOST STAND-IN, UNVERIFIED in game).
+    ///
+    /// - When `pull_strength` is in `(0.0, 1.0]`, each eligible enemy is pulled inward by that fraction of its
+    ///   pullable horizontal distance `(dist_xy - CONVERGE_MIN_STANDOFF_UU)`.
+    /// - When `pull_strength > 1.0`, it is treated as a maximum horizontal pull distance in uu (clamped to never
+    ///   overshoot [`CONVERGE_MIN_STANDOFF_UU`]).
+    /// - Returns the deterministic ascending list of entity IDs that were displaced.
+    pub fn apply_converge_pull(
+        &mut self,
+        center: [f64; 3],
+        radius_uu: f64,
+        pull_strength: f64,
+        collision: Option<&CollisionWorld>,
+    ) -> Vec<u64> {
+        if !center.iter().all(|c| c.is_finite())
+            || !radius_uu.is_finite()
+            || radius_uu <= 0.0
+            || !pull_strength.is_finite()
+            || pull_strength <= 0.0
+        {
+            return Vec::new();
+        }
+        let mut pulled = Vec::new();
+        for (&entity_id, enemy) in &mut self.enemies {
+            if !enemy.is_alive() || enemy.is_phaselocked() {
+                continue;
+            }
+            if !enemy.location.iter().all(|c| c.is_finite()) {
+                continue;
+            }
+            let dist = dist_3d(enemy.location, center);
+            if !dist.is_finite() || dist > radius_uu {
+                continue;
+            }
+            let dx = center[0] - enemy.location[0];
+            let dy = center[1] - enemy.location[1];
+            let dist_xy = sqrt_f64(dx * dx + dy * dy);
+            if !dist_xy.is_finite() || dist_xy <= CONVERGE_MIN_STANDOFF_UU {
+                continue;
+            }
+            let pullable = (dist_xy - CONVERGE_MIN_STANDOFF_UU).max(0.0);
+            let pull_dist = if pull_strength <= 1.0 {
+                pullable * pull_strength
+            } else {
+                pullable.min(pull_strength)
+            };
+            if pull_dist <= 1e-3 {
+                continue;
+            }
+            let delta_xy = [(dx / dist_xy) * pull_dist, (dy / dist_xy) * pull_dist];
+            let prev = enemy.location;
+            if let Some(world) = collision {
+                let shape = enemy.archetype.collision_shape();
+                let start = ensure_enemy_floor_clearance(world, &shape, prev);
+                let (mut moved, _) = move_enemy_horizontal_with_slide(world, &shape, start, delta_xy);
+                if let Some(snapped) = snap_grounded_enemy_to_floor(world, &shape, moved) {
+                    moved = snapped;
+                }
+                if moved.iter().all(|c| c.is_finite()) {
+                    enemy.location = moved;
+                    enemy.grounded_z = moved[2];
+                }
+            } else {
+                enemy.location[0] += delta_xy[0];
+                enemy.location[1] += delta_xy[1];
+            }
+            let moved_xy = dist_2d(prev, enemy.location);
+            if moved_xy > 1e-3 {
+                enemy.provoked = true;
+                pulled.push(entity_id);
+            }
+        }
+        pulled
+    }
+
+    /// Imparts a decaying horizontal/upward knockback velocity impulse `(vx, vy, vz)` (uu/s) onto an alive,
+    /// non-phaselocked enemy for melee hits, shotgun blasts, or explosions (HOST STAND-IN, UNVERIFIED in game).
+    /// Knockback displacement respects `CollisionWorld` wall slides and decays cleanly during [`Self::step_with_collision`].
+    pub fn apply_knockback_impulse(&mut self, target_id: u64, impulse_vel_uu_s: [f64; 3]) -> bool {
+        if !impulse_vel_uu_s.iter().all(|c| c.is_finite()) {
+            return false;
+        }
+        let mag_sq = impulse_vel_uu_s[0] * impulse_vel_uu_s[0]
+            + impulse_vel_uu_s[1] * impulse_vel_uu_s[1]
+            + impulse_vel_uu_s[2] * impulse_vel_uu_s[2];
+        if !mag_sq.is_finite() || mag_sq <= 1e-6 {
+            return false;
+        }
+        let Some(enemy) = self.enemies.get_mut(&target_id) else {
+            return false;
+        };
+        if !enemy.is_alive() || enemy.is_phaselocked() {
+            return false;
+        }
+        let mut vx = enemy.knockback_velocity_uu_s[0] + impulse_vel_uu_s[0];
+        let mut vy = enemy.knockback_velocity_uu_s[1] + impulse_vel_uu_s[1];
+        let h_speed = sqrt_f64(vx * vx + vy * vy);
+        if h_speed > MAX_KNOCKBACK_SPEED_UU_S {
+            let scale = MAX_KNOCKBACK_SPEED_UU_S / h_speed;
+            vx *= scale;
+            vy *= scale;
+        }
+        enemy.knockback_velocity_uu_s[0] = vx;
+        enemy.knockback_velocity_uu_s[1] = vy;
+        if impulse_vel_uu_s[2] > 0.0 {
+            if !enemy.airborne {
+                enemy.grounded_z = enemy.location[2];
+            }
+            let vz = (enemy.vertical_velocity_uu_s + impulse_vel_uu_s[2]).min(MAX_KNOCKBACK_UP_SPEED_UU_S);
+            enemy.vertical_velocity_uu_s = vz;
+            enemy.knockback_velocity_uu_s[2] = vz;
+            enemy.airborne = true;
+        }
+        enemy.provoked = true;
+        true
+    }
+
+    /// Imparts a radial outward knockback velocity impulse with linear distance falloff to all alive,
+    /// non-phaselocked enemies within `radius_uu` of `origin` (HOST STAND-IN, UNVERIFIED in game).
+    /// Returns the deterministic ascending list of affected entity IDs.
+    pub fn apply_radial_knockback(
+        &mut self,
+        origin: [f64; 3],
+        radius_uu: f64,
+        max_speed_uu_s: f64,
+    ) -> Vec<u64> {
+        if !origin.iter().all(|c| c.is_finite())
+            || !radius_uu.is_finite()
+            || radius_uu <= 0.0
+            || !max_speed_uu_s.is_finite()
+            || max_speed_uu_s <= 0.0
+        {
+            return Vec::new();
+        }
+        let targets: Vec<(u64, [f64; 3])> = self
+            .enemies
+            .iter()
+            .filter_map(|(&id, enemy)| {
+                if !enemy.is_alive() || enemy.is_phaselocked() || !enemy.location.iter().all(|c| c.is_finite()) {
+                    return None;
+                }
+                let dist = dist_3d(enemy.location, origin);
+                if !dist.is_finite() || dist >= radius_uu {
+                    return None;
+                }
+                let falloff = (1.0 - dist / radius_uu).clamp(0.0, 1.0);
+                if falloff <= 1e-4 {
+                    return None;
+                }
+                let dx = enemy.location[0] - origin[0];
+                let dy = enemy.location[1] - origin[1];
+                let dxy = sqrt_f64(dx * dx + dy * dy);
+                let (ux, uy) = if dxy > 1e-6 { (dx / dxy, dy / dxy) } else { (1.0, 0.0) };
+                let horiz = max_speed_uu_s * falloff;
+                let up = (horiz * 0.30).min(360.0);
+                Some((id, [ux * horiz, uy * horiz, up]))
+            })
+            .collect();
+
+        let mut affected = Vec::with_capacity(targets.len());
+        for (id, impulse) in targets {
+            if self.apply_knockback_impulse(id, impulse) {
+                affected.push(id);
+            }
+        }
+        affected
+    }
+
     /// Advances den proximity activation/respawn, elemental DoT ticks, shield recharge, and enemy combat AI by
-    /// `dt_sec` seconds for the player at `player_location`.
+    /// `dt_sec` seconds for the player at `player_location` without world collision geometry.
+    ///
+    /// Forwards to [`Self::step_with_collision`] with `collision = None` so existing callers remain unchanged.
+    pub fn step(&mut self, player_location: [f64; 3], dt_sec: f32) -> WorldEncounterStepReport {
+        self.step_with_collision(player_location, dt_sec, None)
+    }
+
+    /// Advances den proximity activation/respawn, elemental DoT ticks, shield recharge, Phaselock lift/freeze,
+    /// decaying knockback, LOS-gated combat AI, parabolic Bullymong boulders, and swept wall-sliding / floor-snapping
+    /// locomotion by `dt_sec` seconds for the player at `player_location` (HOST STAND-IN, UNVERIFIED in game).
     ///
     /// Ignores non-finite coordinates or non-positive/non-finite `dt_sec` without mutating state, and clamps
     /// finite `dt_sec` to `5.0` seconds (`UNVERIFIED` host guardrail) to prevent teleportation or overflow on
     /// frame hitches.
-    pub fn step(&mut self, player_location: [f64; 3], dt_sec: f32) -> WorldEncounterStepReport {
+    pub fn step_with_collision(
+        &mut self,
+        player_location: [f64; 3],
+        dt_sec: f32,
+        collision: Option<&CollisionWorld>,
+    ) -> WorldEncounterStepReport {
         const MAX_ENCOUNTER_STEP_DT_SEC: f32 = 5.0;
         let mut report = WorldEncounterStepReport::default();
         if !dt_sec.is_finite() || dt_sec <= 0.0 || !player_location.iter().all(|c| c.is_finite()) {
@@ -3283,7 +3752,7 @@ impl WorldEncounterDirector {
 
             let should_spawn = dist_to_den <= self.activation_range_uu && (!activated_once || ready_to_respawn);
             if should_spawn {
-                let spawned = self.spawn_from_den(den_idx);
+                let spawned = self.spawn_from_den(den_idx, collision);
                 report.spawned_ids.extend(spawned);
             }
         }
@@ -3353,8 +3822,13 @@ impl WorldEncounterDirector {
             }
         }
 
-        // 3. AI state transitions, locomotion, melee attacks, ranged shots & leash return.
+        // 3. Phaselock freeze/lift, knockback integration, LOS-gated AI state machine, locomotion & grounding.
         let dt_f64 = f64::from(dt_sec);
+        let player_eye = [
+            player_location[0],
+            player_location[1],
+            player_location[2] + DEFAULT_EYE_HEIGHT,
+        ];
         for &id in &ids {
             let Some(snapshot) = self.enemies.get(&id).cloned() else {
                 continue;
@@ -3363,146 +3837,527 @@ impl WorldEncounterDirector {
                 continue;
             }
 
-            let dist_player = dist_3d(snapshot.location, player_location);
-            let dist_home = dist_3d(snapshot.location, snapshot.home_location);
+            let shape = snapshot.archetype.collision_shape();
             let mut next = snapshot;
             next.attack_cooldown_sec = (next.attack_cooldown_sec - dt_sec).max(0.0);
+            next.boulder_cooldown_sec = (next.boulder_cooldown_sec - dt_sec).max(0.0);
 
-            if dist_home > self.leash_range_uu || (next.state != WorldEnemyAiState::Idle && dist_player > self.leash_range_uu)
+            // 3a. Active Phaselock: freeze attacks & horizontal locomotion, smoothly lift enemy, skip floor snap.
+            if next.phaselock_remaining_sec > 0.0 {
+                next.phaselock_remaining_sec -= dt_sec;
+                next.phaselock_elapsed_sec += dt_sec;
+                if next.phaselock_remaining_sec > 0.0 {
+                    let u = (f64::from(next.phaselock_elapsed_sec) / f64::from(PHASELOCK_LIFT_RISE_DURATION_SEC))
+                        .clamp(0.0, 1.0);
+                    let ease = 1.0 - (1.0 - u) * (1.0 - u);
+                    let desired_z = next.phaselock_base_z + next.phaselock_hover_lift_uu * ease;
+                    if let Some(world) = collision {
+                        let start = ensure_enemy_floor_clearance(world, &shape, next.location);
+                        let lift_target = [start[0], start[1], desired_z];
+                        let up_hit = world.trace(&shape, start, lift_target);
+                        if !up_hit.start_solid && up_hit.end[2].is_finite() {
+                            next.location = up_hit.end;
+                        }
+                    } else {
+                        next.location[2] = desired_z;
+                    }
+                    next.knockback_velocity_uu_s = [0.0; 3];
+                    next.vertical_velocity_uu_s = 0.0;
+                    next.airborne = false;
+                    if next.location.iter().all(|c| c.is_finite()) && next.yaw_deg.is_finite() {
+                        self.enemies.insert(id, next);
+                    }
+                    continue;
+                }
+                // Phaselock expired on this tick: release to gravity & floor grounding.
+                next.phaselock_remaining_sec = 0.0;
+                next.phaselock_elapsed_sec = 0.0;
+                next.phaselock_hover_lift_uu = 0.0;
+                next.grounded_z = next.phaselock_base_z;
+                if next.location[2] > next.phaselock_base_z + 1e-3 {
+                    next.airborne = true;
+                }
+            }
+
+            // Ensure non-embedded start on floor brushes before horizontal traces when collision is supplied.
+            if let Some(world) = collision
+                && !next.airborne
+            {
+                next.location = ensure_enemy_floor_clearance(world, &shape, next.location);
+            }
+
+            // 3b. Decaying horizontal knockback integration (respects wall collision).
+            let kb_horiz_speed = sqrt_f64(
+                next.knockback_velocity_uu_s[0] * next.knockback_velocity_uu_s[0]
+                    + next.knockback_velocity_uu_s[1] * next.knockback_velocity_uu_s[1],
+            );
+            let knockback_staggered = kb_horiz_speed > 60.0;
+            if kb_horiz_speed > 1e-6 {
+                let mut kb_vx = next.knockback_velocity_uu_s[0];
+                let mut kb_vy = next.knockback_velocity_uu_s[1];
+                let mut rem = dt_f64;
+                let mut disp = [0.0f64; 2];
+                while rem > 1e-9 {
+                    let sub = rem.min(0.05);
+                    rem -= sub;
+                    disp[0] += kb_vx * sub;
+                    disp[1] += kb_vy * sub;
+                    let damp = (1.0 - KNOCKBACK_HORIZONTAL_DECAY_RATE * sub).max(0.0);
+                    kb_vx *= damp;
+                    kb_vy *= damp;
+                }
+                let post_speed = sqrt_f64(kb_vx * kb_vx + kb_vy * kb_vy);
+                if post_speed < KNOCKBACK_STOP_SPEED_UU_S {
+                    kb_vx = 0.0;
+                    kb_vy = 0.0;
+                }
+                if let Some(world) = collision {
+                    let (moved, hit_wall) = move_enemy_horizontal_with_slide(world, &shape, next.location, disp);
+                    next.location = moved;
+                    if hit_wall {
+                        kb_vx *= 0.25;
+                        kb_vy *= 0.25;
+                    }
+                } else {
+                    next.location[0] += disp[0];
+                    next.location[1] += disp[1];
+                }
+                next.knockback_velocity_uu_s[0] = kb_vx;
+                next.knockback_velocity_uu_s[1] = kb_vy;
+            }
+
+            // 3c. Evaluate eye-to-eye LOS against CollisionWorld (when provided).
+            let has_los = match collision {
+                Some(world) => has_line_of_sight_world(world, next.eye_location(), player_eye),
+                None => true,
+            };
+            next.has_los_to_player = has_los;
+            if has_los {
+                next.last_known_player_pos = Some(player_location);
+            }
+
+            let dist_player = dist_3d(next.location, player_location);
+            let dist_home = dist_3d(next.location, next.home_location);
+
+            if dist_home > self.leash_range_uu
+                || (next.state != WorldEnemyAiState::Idle && dist_player > self.leash_range_uu)
             {
                 next.state = WorldEnemyAiState::LeashReturn;
             }
 
-            match next.state {
-                WorldEnemyAiState::Dead => {}
-                WorldEnemyAiState::LeashReturn => {
-                    let speed = f64::from(next.archetype.move_speed_uu()) * 1.15;
-                    let step_dist = (speed * dt_f64).min(dist_home);
-                    if dist_home <= 48.0 || step_dist >= dist_home - 1e-3 {
-                        next.location = next.home_location;
-                        next.state = WorldEnemyAiState::Idle;
-                        next.hp = next.max_hp;
-                        next.shield = next.max_shield;
-                        next.shield_recharge_delay_sec = 0.0;
-                        next.active_dots.clear();
-                    } else if let Some(dir) = unit_dir_3d(next.location, next.home_location) {
-                        next.location = [
-                            next.location[0] + dir[0] * step_dist,
-                            next.location[1] + dir[1] * step_dist,
-                            next.location[2] + dir[2] * step_dist,
-                        ];
-                        next.yaw_deg = yaw_deg_from_xy(dir[0], dir[1]);
-                    }
-                }
-                WorldEnemyAiState::Idle => {
-                    if dist_player <= self.aggro_range_uu {
-                        next.state = if next.archetype.is_ranged() {
-                            WorldEnemyAiState::StrafeCover
+            // 3d. AI state transitions, swept locomotion, LOS-gated ranged/boulder/melee combat.
+            if !knockback_staggered {
+                match next.state {
+                    WorldEnemyAiState::Dead => {}
+                    WorldEnemyAiState::LeashReturn => {
+                        let speed = f64::from(next.archetype.move_speed_uu()) * 1.15;
+                        let horiz_home = dist_2d(next.location, next.home_location);
+                        let reached = if collision.is_some() {
+                            horiz_home <= 48.0 && (next.location[2] - next.home_location[2]).abs() <= 180.0
                         } else {
-                            WorldEnemyAiState::RushMelee
+                            let step_dist = (speed * dt_f64).min(dist_home);
+                            dist_home <= 48.0 || step_dist >= dist_home - 1e-3
                         };
-                    }
-                }
-                WorldEnemyAiState::RushMelee => {
-                    let attack_range = f64::from(next.archetype.attack_range_uu());
-                    let mut cur_dist = dist_player;
-                    if let Some(dir) = unit_dir_3d(next.location, player_location) {
-                        next.yaw_deg = yaw_deg_from_xy(dir[0], dir[1]);
-                        if cur_dist > attack_range {
-                            let is_leaper = matches!(
-                                next.archetype,
-                                WorldEnemyKind::BullymongMonglet
-                                    | WorldEnemyKind::BullymongAdult
-                                    | WorldEnemyKind::BossKnuckleDragger
-                            );
-                            let speed_mult = if is_leaper && cur_dist <= attack_range * 2.5 {
-                                1.25
-                            } else {
-                                1.0
-                            };
-                            let desired_gap = attack_range * 0.85;
-                            let max_move = (cur_dist - desired_gap).max(0.0);
-                            let step_dist = (f64::from(next.archetype.move_speed_uu()) * speed_mult * dt_f64).min(max_move);
+                        if reached {
+                            next.location = next.home_location;
+                            next.state = WorldEnemyAiState::Idle;
+                            next.hp = next.max_hp;
+                            next.shield = next.max_shield;
+                            next.shield_recharge_delay_sec = 0.0;
+                            next.active_dots.clear();
+                            next.provoked = false;
+                            next.last_known_player_pos = None;
+                        } else if let Some(world) = collision {
+                            let step_dist = (speed * dt_f64).min(horiz_home);
+                            if let Some((ux, uy)) = unit_dir_2d(next.location, next.home_location) {
+                                let (moved, _) = move_enemy_horizontal_with_slide(
+                                    world,
+                                    &shape,
+                                    next.location,
+                                    [ux * step_dist, uy * step_dist],
+                                );
+                                next.location = moved;
+                                next.yaw_deg = yaw_deg_from_xy(ux, uy);
+                            }
+                        } else if let Some(dir) = unit_dir_3d(next.location, next.home_location) {
+                            let step_dist = (speed * dt_f64).min(dist_home);
                             next.location = [
                                 next.location[0] + dir[0] * step_dist,
                                 next.location[1] + dir[1] * step_dist,
                                 next.location[2] + dir[2] * step_dist,
                             ];
-                            cur_dist = dist_3d(next.location, player_location);
+                            next.yaw_deg = yaw_deg_from_xy(dir[0], dir[1]);
                         }
                     }
-                    if cur_dist <= attack_range && next.attack_cooldown_sec <= 0.0 {
-                        let dmg = next.archetype.damage();
-                        let elem = next.archetype.attack_element();
-                        report.player_melee_damage += dmg;
-                        report.melee_hits.push(EnemyMeleeHit {
-                            attacker_id: next.entity_id,
-                            archetype: next.archetype,
-                            origin: [next.location[0] as f32, next.location[1] as f32, next.location[2] as f32],
-                            damage: dmg,
-                            element: elem,
-                        });
-                        next.attack_cooldown_sec = next.archetype.attack_cooldown_sec();
+                    WorldEnemyAiState::Idle => {
+                        let can_acquire = dist_player <= self.aggro_range_uu
+                            && (has_los || next.provoked || dist_player <= AI_CLOSE_HEAR_RANGE_UU);
+                        if can_acquire {
+                            next.state = if next.archetype.is_ranged() {
+                                WorldEnemyAiState::StrafeCover
+                            } else {
+                                WorldEnemyAiState::RushMelee
+                            };
+                        }
                     }
-                }
-                WorldEnemyAiState::StrafeCover => {
-                    next.strafe_timer_sec -= dt_sec;
-                    if next.strafe_timer_sec <= 0.0 {
-                        next.strafe_dir = -next.strafe_dir;
-                        next.strafe_timer_sec = 1.4 + self.next_unit_f32() * 1.1;
-                    }
-                    let attack_range = f64::from(next.archetype.attack_range_uu());
-                    if let Some(dir) = unit_dir_3d(next.location, player_location) {
-                        next.yaw_deg = yaw_deg_from_xy(dir[0], dir[1]);
-                        let min_pref = attack_range * 0.35;
-                        let max_pref = attack_range * 0.85;
-                        let speed = f64::from(next.archetype.move_speed_uu());
-
-                        if dist_player > max_pref {
-                            let step_dist = (speed * dt_f64).min(dist_player - max_pref);
-                            next.location = [
-                                next.location[0] + dir[0] * step_dist,
-                                next.location[1] + dir[1] * step_dist,
-                                next.location[2] + dir[2] * step_dist,
-                            ];
-                        } else if dist_player < min_pref {
-                            let step_dist = (speed * 0.75 * dt_f64).min(min_pref - dist_player);
-                            next.location = [
-                                next.location[0] - dir[0] * step_dist,
-                                next.location[1] - dir[1] * step_dist,
-                                next.location[2],
-                            ];
+                    WorldEnemyAiState::RushMelee => {
+                        let attack_range = f64::from(next.archetype.attack_range_uu());
+                        let pursue_target = if has_los {
+                            player_location
                         } else {
-                            // Lateral strafe perpendicular to player horizontal vector.
-                            let horiz = sqrt_f64(dir[0] * dir[0] + dir[1] * dir[1]);
-                            if horiz > 1e-6 {
-                                let perp_x = -dir[1] / horiz;
-                                let perp_y = dir[0] / horiz;
-                                let step_dist = speed * 0.65 * dt_f64 * f64::from(next.strafe_dir);
+                            next.last_known_player_pos.unwrap_or(player_location)
+                        };
+                        let mut cur_dist = dist_player;
+                        if let Some(world) = collision {
+                            let horiz_target = dist_2d(next.location, pursue_target);
+                            if let Some((ux, uy)) = unit_dir_2d(next.location, pursue_target) {
+                                next.yaw_deg = yaw_deg_from_xy(ux, uy);
+                                let desired_gap = if has_los { attack_range * 0.85 } else { 24.0 };
+                                if horiz_target > desired_gap {
+                                    let speed_mult = if next.archetype.can_throw_boulder()
+                                        && has_los
+                                        && cur_dist <= attack_range * 2.5
+                                    {
+                                        1.25
+                                    } else {
+                                        1.0
+                                    };
+                                    let max_move = (horiz_target - desired_gap).max(0.0);
+                                    let step_dist =
+                                        (f64::from(next.archetype.move_speed_uu()) * speed_mult * dt_f64).min(max_move);
+                                    let pre_move_loc = next.location;
+                                    let (moved, hit_wall) = move_enemy_horizontal_with_slide(
+                                        world,
+                                        &shape,
+                                        next.location,
+                                        [ux * step_dist, uy * step_dist],
+                                    );
+                                    next.location = moved;
+                                    // When occluded and blocked head-on by a wall, attempt a lateral flank around it.
+                                    if !has_los && hit_wall && dist_2d(pre_move_loc, moved) < step_dist * 0.25 {
+                                        let flank_step = f64::from(next.archetype.move_speed_uu())
+                                            * 0.75
+                                            * dt_f64
+                                            * f64::from(next.strafe_dir);
+                                        let (flanked, flank_wall) = move_enemy_horizontal_with_slide(
+                                            world,
+                                            &shape,
+                                            next.location,
+                                            [-uy * flank_step, ux * flank_step],
+                                        );
+                                        next.location = flanked;
+                                        if flank_wall {
+                                            next.strafe_dir = -next.strafe_dir;
+                                        }
+                                    }
+                                    cur_dist = dist_3d(next.location, player_location);
+                                }
+                            }
+                        } else if let Some(dir) = unit_dir_3d(next.location, player_location) {
+                            next.yaw_deg = yaw_deg_from_xy(dir[0], dir[1]);
+                            if cur_dist > attack_range {
+                                let speed_mult =
+                                    if next.archetype.can_throw_boulder() && cur_dist <= attack_range * 2.5 {
+                                        1.25
+                                    } else {
+                                        1.0
+                                    };
+                                let desired_gap = attack_range * 0.85;
+                                let max_move = (cur_dist - desired_gap).max(0.0);
+                                let step_dist =
+                                    (f64::from(next.archetype.move_speed_uu()) * speed_mult * dt_f64).min(max_move);
                                 next.location = [
-                                    next.location[0] + perp_x * step_dist,
-                                    next.location[1] + perp_y * step_dist,
-                                    next.location[2],
+                                    next.location[0] + dir[0] * step_dist,
+                                    next.location[1] + dir[1] * step_dist,
+                                    next.location[2] + dir[2] * step_dist,
                                 ];
+                                cur_dist = dist_3d(next.location, player_location);
+                            }
+                        }
+
+                        // Re-check LOS from post-move eye position before landing melee or throwing a boulder.
+                        let post_los = match collision {
+                            Some(world) => has_line_of_sight_world(world, next.eye_location(), player_eye),
+                            None => true,
+                        };
+                        next.has_los_to_player = post_los;
+                        if post_los {
+                            next.last_known_player_pos = Some(player_location);
+                        }
+
+                        if post_los && cur_dist <= attack_range && next.attack_cooldown_sec <= 0.0 {
+                            let dmg = next.archetype.damage();
+                            let elem = next.archetype.attack_element();
+                            report.player_melee_damage += dmg;
+                            report.melee_hits.push(EnemyMeleeHit {
+                                attacker_id: next.entity_id,
+                                archetype: next.archetype,
+                                origin: [next.location[0] as f32, next.location[1] as f32, next.location[2] as f32],
+                                damage: dmg,
+                                element: elem,
+                            });
+                            next.attack_cooldown_sec = next.archetype.attack_cooldown_sec();
+                        } else if post_los
+                            && next.archetype.can_throw_boulder()
+                            && cur_dist >= BOULDER_MIN_RANGE_UU
+                            && cur_dist <= BOULDER_MAX_RANGE_UU
+                            && next.boulder_cooldown_sec <= 0.0
+                        {
+                            // Parabolic Bullymong / Knuckle Dragger boulder throw (UNVERIFIED).
+                            let origin = next.eye_location();
+                            let aim_target = [player_location[0], player_location[1], player_location[2] + 48.0];
+                            if let Some((vel, flight_t)) = solve_ballistic_velocity(
+                                origin,
+                                aim_target,
+                                f64::from(BOULDER_NOMINAL_SPEED_UU_S),
+                                f64::from(BOULDER_GRAVITY_UU_S2),
+                            ) {
+                                let launch_speed =
+                                    sqrt_f64(vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2]);
+                                if launch_speed.is_finite() && launch_speed > 1e-3 {
+                                    report.projectiles.push(EnemyProjectileShot {
+                                        attacker_id: next.entity_id,
+                                        origin: [origin[0] as f32, origin[1] as f32, origin[2] as f32],
+                                        direction: [
+                                            (vel[0] / launch_speed) as f32,
+                                            (vel[1] / launch_speed) as f32,
+                                            (vel[2] / launch_speed) as f32,
+                                        ],
+                                        speed_uu: launch_speed as f32,
+                                        initial_velocity: [vel[0] as f32, vel[1] as f32, vel[2] as f32],
+                                        gravity_uu_s2: BOULDER_GRAVITY_UU_S2,
+                                        flight_time_sec: flight_t as f32,
+                                        is_ballistic: true,
+                                        damage: (next.archetype.damage() * 0.85).max(4.0),
+                                        element: next.archetype.attack_element(),
+                                    });
+                                    next.boulder_cooldown_sec = next.archetype.boulder_cooldown_sec();
+                                }
                             }
                         }
                     }
+                    WorldEnemyAiState::StrafeCover => {
+                        next.strafe_timer_sec -= dt_sec;
+                        if next.strafe_timer_sec <= 0.0 {
+                            next.strafe_dir = -next.strafe_dir;
+                            next.strafe_timer_sec = 1.4 + self.next_unit_f32() * 1.1;
+                        }
+                        let attack_range = f64::from(next.archetype.attack_range_uu());
+                        let speed = f64::from(next.archetype.move_speed_uu());
 
-                    let post_dist = dist_3d(next.location, player_location);
-                    if post_dist <= attack_range && next.attack_cooldown_sec <= 0.0 {
-                        let muzzle = [next.location[0], next.location[1], next.location[2] + 64.0];
-                        let aim_target = [player_location[0], player_location[1], player_location[2] + 48.0];
-                        if let Some(shot_dir) = unit_dir_3d(muzzle, aim_target) {
-                            report.projectiles.push(EnemyProjectileShot {
-                                origin: [muzzle[0] as f32, muzzle[1] as f32, muzzle[2] as f32],
-                                direction: [shot_dir[0] as f32, shot_dir[1] as f32, shot_dir[2] as f32],
-                                speed_uu: next.archetype.projectile_speed_uu(),
-                                damage: next.archetype.damage(),
-                                element: next.archetype.attack_element(),
-                            });
-                            next.attack_cooldown_sec = next.archetype.attack_cooldown_sec();
+                        if let Some(world) = collision {
+                            if !has_los {
+                                // Occluded by world geometry: suppress ranged fire and advance/flank toward last known player position.
+                                let goal = next.last_known_player_pos.unwrap_or(player_location);
+                                let horiz_goal = dist_2d(next.location, goal);
+                                if let Some((ux, uy)) = unit_dir_2d(next.location, goal) {
+                                    next.yaw_deg = yaw_deg_from_xy(ux, uy);
+                                    let step_dist = (speed * dt_f64).min(horiz_goal);
+                                    if horiz_goal > 64.0 {
+                                        let (moved, hit_wall) = move_enemy_horizontal_with_slide(
+                                            world,
+                                            &shape,
+                                            next.location,
+                                            [ux * step_dist, uy * step_dist],
+                                        );
+                                        next.location = moved;
+                                        if hit_wall {
+                                            let flank_dist = speed * 0.75 * dt_f64 * f64::from(next.strafe_dir);
+                                            let (flanked, flank_wall) = move_enemy_horizontal_with_slide(
+                                                world,
+                                                &shape,
+                                                next.location,
+                                                [-uy * flank_dist, ux * flank_dist],
+                                            );
+                                            next.location = flanked;
+                                            if flank_wall {
+                                                next.strafe_dir = -next.strafe_dir;
+                                            }
+                                        }
+                                    } else {
+                                        let flank_dist = speed * 0.75 * dt_f64 * f64::from(next.strafe_dir);
+                                        let (flanked, flank_wall) = move_enemy_horizontal_with_slide(
+                                            world,
+                                            &shape,
+                                            next.location,
+                                            [-uy * flank_dist, ux * flank_dist],
+                                        );
+                                        next.location = flanked;
+                                        if flank_wall {
+                                            next.strafe_dir = -next.strafe_dir;
+                                        }
+                                    }
+                                }
+                            } else if let Some((ux, uy)) = unit_dir_2d(next.location, player_location) {
+                                next.yaw_deg = yaw_deg_from_xy(ux, uy);
+                                let min_pref = attack_range * 0.35;
+                                let max_pref = attack_range * 0.85;
+                                let delta_xy = if dist_player > max_pref {
+                                    let step_dist = (speed * dt_f64).min(dist_player - max_pref);
+                                    [ux * step_dist, uy * step_dist]
+                                } else if dist_player < min_pref {
+                                    let step_dist = (speed * 0.75 * dt_f64).min(min_pref - dist_player);
+                                    [-ux * step_dist, -uy * step_dist]
+                                } else {
+                                    let step_dist = speed * 0.65 * dt_f64 * f64::from(next.strafe_dir);
+                                    [-uy * step_dist, ux * step_dist]
+                                };
+                                let (moved, hit_wall) =
+                                    move_enemy_horizontal_with_slide(world, &shape, next.location, delta_xy);
+                                next.location = moved;
+                                if hit_wall && dist_player >= min_pref && dist_player <= max_pref {
+                                    next.strafe_dir = -next.strafe_dir;
+                                }
+                            }
+                        } else if let Some(dir) = unit_dir_3d(next.location, player_location) {
+                            next.yaw_deg = yaw_deg_from_xy(dir[0], dir[1]);
+                            let min_pref = attack_range * 0.35;
+                            let max_pref = attack_range * 0.85;
+
+                            if dist_player > max_pref {
+                                let step_dist = (speed * dt_f64).min(dist_player - max_pref);
+                                next.location = [
+                                    next.location[0] + dir[0] * step_dist,
+                                    next.location[1] + dir[1] * step_dist,
+                                    next.location[2] + dir[2] * step_dist,
+                                ];
+                            } else if dist_player < min_pref {
+                                let step_dist = (speed * 0.75 * dt_f64).min(min_pref - dist_player);
+                                next.location = [
+                                    next.location[0] - dir[0] * step_dist,
+                                    next.location[1] - dir[1] * step_dist,
+                                    next.location[2],
+                                ];
+                            } else {
+                                // Lateral strafe perpendicular to player horizontal vector.
+                                let horiz = sqrt_f64(dir[0] * dir[0] + dir[1] * dir[1]);
+                                if horiz > 1e-6 {
+                                    let perp_x = -dir[1] / horiz;
+                                    let perp_y = dir[0] / horiz;
+                                    let step_dist = speed * 0.65 * dt_f64 * f64::from(next.strafe_dir);
+                                    next.location = [
+                                        next.location[0] + perp_x * step_dist,
+                                        next.location[1] + perp_y * step_dist,
+                                        next.location[2],
+                                    ];
+                                }
+                            }
+                        }
+
+                        // Re-check LOS from post-move eye position before emitting ranged projectile.
+                        let post_los = match collision {
+                            Some(world) => has_line_of_sight_world(world, next.eye_location(), player_eye),
+                            None => true,
+                        };
+                        next.has_los_to_player = post_los;
+                        if post_los {
+                            next.last_known_player_pos = Some(player_location);
+                        }
+
+                        let post_dist = dist_3d(next.location, player_location);
+                        if post_los && post_dist <= attack_range && next.attack_cooldown_sec <= 0.0 {
+                            let muzzle = [next.location[0], next.location[1], next.location[2] + 64.0];
+                            let aim_target = [player_location[0], player_location[1], player_location[2] + 48.0];
+                            if let Some(shot_dir) = unit_dir_3d(muzzle, aim_target) {
+                                let proj_speed = next.archetype.projectile_speed_uu();
+                                let init_vel = [
+                                    (shot_dir[0] * f64::from(proj_speed)) as f32,
+                                    (shot_dir[1] * f64::from(proj_speed)) as f32,
+                                    (shot_dir[2] * f64::from(proj_speed)) as f32,
+                                ];
+                                let flight_t = if proj_speed > 0.0 {
+                                    (dist_3d(muzzle, aim_target) / f64::from(proj_speed)) as f32
+                                } else {
+                                    0.0
+                                };
+                                report.projectiles.push(EnemyProjectileShot {
+                                    attacker_id: next.entity_id,
+                                    origin: [muzzle[0] as f32, muzzle[1] as f32, muzzle[2] as f32],
+                                    direction: [shot_dir[0] as f32, shot_dir[1] as f32, shot_dir[2] as f32],
+                                    speed_uu: proj_speed,
+                                    initial_velocity: init_vel,
+                                    gravity_uu_s2: 0.0,
+                                    flight_time_sec: flight_t,
+                                    is_ballistic: false,
+                                    damage: next.archetype.damage(),
+                                    element: next.archetype.attack_element(),
+                                });
+                                next.attack_cooldown_sec = next.archetype.attack_cooldown_sec();
+                            }
                         }
                     }
+                }
+            }
+
+            // 3e. Vertical gravity integration (falling after Phaselock/knockback/ledge) & walkable floor snapping.
+            if next.airborne || next.vertical_velocity_uu_s.abs() > 1e-6 {
+                let mut vz = next.vertical_velocity_uu_s;
+                let mut rem = dt_f64;
+                while rem > 1e-9 {
+                    let sub = rem.min(0.05);
+                    rem -= sub;
+                    vz = (vz - AI_GRAVITY_UU_S2 * sub).max(-AI_TERMINAL_FALL_SPEED_UU_S);
+                    let dz = vz * sub;
+                    if let Some(world) = collision {
+                        let target = [next.location[0], next.location[1], next.location[2] + dz];
+                        let hit = world.trace(&shape, next.location, target);
+                        if !hit.start_solid && hit.blocked() {
+                            next.location = hit.end;
+                            if dz < 0.0 && hit.normal[2] >= AI_WALKABLE_FLOOR_Z {
+                                vz = 0.0;
+                                next.airborne = false;
+                                next.grounded_z = next.location[2];
+                                break;
+                            } else if dz > 0.0 {
+                                vz = 0.0;
+                            }
+                        } else if !hit.start_solid {
+                            next.location = hit.end;
+                            // In a floorless synthetic world (no walkable brush below), settle cleanly at grounded_z.
+                            if vz <= 0.0
+                                && next.location[2] <= next.grounded_z
+                                && probe_walkable_floor_z(
+                                    world,
+                                    next.location,
+                                    shape.half_height(),
+                                    16.0,
+                                    AI_GROUND_RECOVERY_DOWN_UU,
+                                )
+                                .is_none()
+                            {
+                                next.location[2] = next.grounded_z;
+                                vz = 0.0;
+                                next.airborne = false;
+                                break;
+                            }
+                        }
+                    } else {
+                        next.location[2] += dz;
+                        if vz <= 0.0 && next.location[2] <= next.grounded_z {
+                            next.location[2] = next.grounded_z;
+                            vz = 0.0;
+                            next.airborne = false;
+                            break;
+                        }
+                    }
+                }
+                next.vertical_velocity_uu_s = vz;
+                next.knockback_velocity_uu_s[2] = vz;
+            } else if let Some(world) = collision {
+                if let Some(snapped) = snap_grounded_enemy_to_floor(world, &shape, next.location) {
+                    next.location = snapped;
+                    next.grounded_z = snapped[2];
+                } else if probe_walkable_floor_z(
+                    world,
+                    next.location,
+                    shape.half_height(),
+                    16.0,
+                    AI_GROUND_RECOVERY_DOWN_UU,
+                )
+                .is_some()
+                {
+                    // Stepped off a drop onto a lower walkable surface: transition to gravity fall.
+                    next.airborne = true;
                 }
             }
 
@@ -3512,6 +4367,371 @@ impl WorldEncounterDirector {
         }
 
         report
+    }
+}
+
+/// Traces a world line-of-sight segment from `from` to `to` against `world` using a small 1 uu capsule probe
+/// (so both convex hull brushes and zero-thickness `Brush::from_triangle` walls/cliffs block sightlines cleanly).
+/// Returns `false` if non-finite, starting inside solid geometry, or occluded at `fraction < AI_LOS_OCCLUDED_FRACTION`
+/// (`0.98`; HOST STAND-IN, UNVERIFIED in game).
+pub fn has_line_of_sight_world(world: &CollisionWorld, from: V3, to: V3) -> bool {
+    if !from.iter().chain(to.iter()).all(|c| c.is_finite()) {
+        return false;
+    }
+    let hit = world.trace(&AI_LOS_PROBE_SHAPE, from, to);
+    if hit.start_solid {
+        return false;
+    }
+    !(hit.blocked() && hit.fraction < AI_LOS_OCCLUDED_FRACTION)
+}
+
+/// Computes ballistic launch velocity `(vx, vy, vz)` and flight duration `T` solving parabolic flight under
+/// downward gravity `gravity_uu_s2` from `origin` to `target` over
+/// `T = clamp(dist / nominal_speed_uu_s, 0.35, 1.8)` with `vz = (dz + 0.5 * g * T * T) / T`
+/// (HOST STAND-IN, UNVERIFIED in game).
+///
+/// Returns `None` for non-finite inputs, `nominal_speed_uu_s <= 0.0`, `gravity_uu_s2 < 0.0`, or coincident
+/// endpoints (`dist < 1e-3`).
+pub fn solve_ballistic_velocity(
+    origin: [f64; 3],
+    target: [f64; 3],
+    nominal_speed_uu_s: f64,
+    gravity_uu_s2: f64,
+) -> Option<([f64; 3], f64)> {
+    if !origin.iter().chain(target.iter()).all(|c| c.is_finite())
+        || !nominal_speed_uu_s.is_finite()
+        || nominal_speed_uu_s <= 0.0
+        || !gravity_uu_s2.is_finite()
+        || gravity_uu_s2 < 0.0
+    {
+        return None;
+    }
+    let dx = target[0] - origin[0];
+    let dy = target[1] - origin[1];
+    let dz = target[2] - origin[2];
+    let dist = sqrt_f64(dx * dx + dy * dy + dz * dz);
+    if !dist.is_finite() || dist < 1e-3 {
+        return None;
+    }
+    let t_flight = (dist / nominal_speed_uu_s).clamp(
+        f64::from(BOULDER_MIN_FLIGHT_TIME_SEC),
+        f64::from(BOULDER_MAX_FLIGHT_TIME_SEC),
+    );
+    let vx = dx / t_flight;
+    let vy = dy / t_flight;
+    let vz = (dz + 0.5 * gravity_uu_s2 * t_flight * t_flight) / t_flight;
+    let vel = [vx, vy, vz];
+    if vel.iter().all(|c| c.is_finite()) && t_flight.is_finite() {
+        Some((vel, t_flight))
+    } else {
+        None
+    }
+}
+
+/// Probes downward for a walkable floor surface Z beneath `(pos[0], pos[1])` using a thin center-line probe
+/// (`radius = 0, half_height = 8`) followed by a character-footprint probe (`radius = 24, half_height = 8`)
+/// so both box brushes and zero-thickness `Brush::from_triangle` terrain meshes register cleanly (HOST STAND-IN, UNVERIFIED).
+fn probe_walkable_floor_z(
+    world: &CollisionWorld,
+    pos: V3,
+    half_height: f64,
+    probe_up: f64,
+    probe_down: f64,
+) -> Option<(f64, V3)> {
+    if !pos.iter().all(|c| c.is_finite()) || world.brushes().is_empty() {
+        return None;
+    }
+    const PROBE_HH: f64 = 8.0;
+    const PROBES: [Shape; 2] = [
+        Shape::Cylinder { radius: 0.0, half_height: PROBE_HH },
+        Shape::Cylinder { radius: 24.0, half_height: PROBE_HH },
+    ];
+    let x = pos[0];
+    let y = pos[1];
+    let z = pos[2];
+    for probe in &PROBES {
+        // Choose a ceiling-safe start Z: trace upward from current Z if clear, else lift above floor surface.
+        let start_z = if !world.trace(probe, [x, y, z], [x, y, z]).start_solid {
+            let up = world.trace(probe, [x, y, z], [x, y, z + probe_up]);
+            up.end[2]
+        } else {
+            let mut found = None;
+            for lift in [half_height + PROBE_HH, 2.0 * half_height + PROBE_HH] {
+                let cand = [x, y, z + lift];
+                if !world.trace(probe, cand, cand).start_solid {
+                    found = Some(cand[2]);
+                    break;
+                }
+            }
+            match found {
+                Some(sz) => sz,
+                None => continue,
+            }
+        };
+        let end_z = z - half_height - probe_down;
+        if end_z >= start_z {
+            continue;
+        }
+        let tr = world.trace(probe, [x, y, start_z], [x, y, end_z]);
+        if !tr.start_solid
+            && tr.blocked()
+            && tr.end[2].is_finite()
+            && tr.normal[2].is_finite()
+            && tr.normal[2] >= AI_WALKABLE_FLOOR_Z
+        {
+            let floor_surface_z = tr.end[2] - PROBE_HH;
+            if floor_surface_z.is_finite() {
+                return Some((floor_surface_z, tr.normal));
+            }
+        }
+    }
+    None
+}
+
+/// Computes a non-penetrating standing centre Z on a walkable floor surface for `shape` (exact on both flat
+/// floors and sloped ramps; HOST STAND-IN, UNVERIFIED in game).
+fn resting_center_on_floor(world: &CollisionWorld, shape: &Shape, x: f64, y: f64, floor_surface_z: f64) -> Option<V3> {
+    let hh = shape.half_height();
+    let flat_cand = [x, y, floor_surface_z + hh + SKIN];
+    if !world.trace(shape, flat_cand, flat_cand).start_solid {
+        return Some(flat_cand);
+    }
+    // On a tilted ramp, the cylinder rim reaches lower than its centre; sweep shape downward from above the ramp.
+    let radius = shape.extent()[0];
+    let lift_z = floor_surface_z + hh + radius + 16.0;
+    let start = [x, y, lift_z];
+    if !world.trace(shape, start, start).start_solid {
+        let down = world.trace(shape, start, [x, y, floor_surface_z]);
+        if !down.start_solid && down.blocked() && down.normal[2] >= AI_WALKABLE_FLOOR_Z {
+            return Some(down.end);
+        }
+    }
+    None
+}
+
+/// Grounds a newly spawned enemy location onto walkable collision geometry if present (HOST STAND-IN, UNVERIFIED).
+fn ground_spawn_point(world: &CollisionWorld, shape: &Shape, loc: V3) -> V3 {
+    let hh = shape.half_height();
+    if let Some((floor_z, _)) = probe_walkable_floor_z(world, loc, hh, 110.0, AI_GROUND_RECOVERY_DOWN_UU)
+        && let Some(grounded) = resting_center_on_floor(world, shape, loc[0], loc[1], floor_z)
+    {
+        return grounded;
+    }
+    ensure_enemy_floor_clearance(world, shape, loc)
+}
+
+/// Lifts a pawn sitting flush on or embedded in a floor brush onto the standing skin margin without teleporting
+/// through walls or ceilings (HOST STAND-IN, UNVERIFIED in game).
+fn ensure_enemy_floor_clearance(world: &CollisionWorld, shape: &Shape, pos: V3) -> V3 {
+    if !world.trace(shape, pos, pos).start_solid {
+        return pos;
+    }
+    let skin_lift = [pos[0], pos[1], pos[2] + 2.0 * SKIN];
+    if !world.trace(shape, skin_lift, skin_lift).start_solid {
+        return skin_lift;
+    }
+    let hh = shape.half_height();
+    if let Some((floor_z, _)) = probe_walkable_floor_z(world, pos, hh, 48.0, AI_GROUND_RECOVERY_DOWN_UU)
+        && let Some(grounded) = resting_center_on_floor(world, shape, pos[0], pos[1], floor_z)
+    {
+        return grounded;
+    }
+    pos
+}
+
+/// Traces downward from a grounded enemy's position by [`AI_FLOOR_SNAP_DOWN_UU`] to keep it seated on terrain,
+/// slopes, and descending stairs (HOST STAND-IN, UNVERIFIED in game).
+fn snap_grounded_enemy_to_floor(world: &CollisionWorld, shape: &Shape, pos: V3) -> Option<V3> {
+    if world.brushes().is_empty() {
+        return None;
+    }
+    let down = world.trace(shape, pos, [pos[0], pos[1], pos[2] - AI_FLOOR_SNAP_DOWN_UU]);
+    if !down.start_solid && down.blocked() && down.normal[2] >= AI_WALKABLE_FLOOR_Z {
+        return Some(down.end);
+    }
+    if down.start_solid {
+        let hh = shape.half_height();
+        if let Some((floor_z, _)) = probe_walkable_floor_z(world, pos, hh, 48.0, AI_FLOOR_SNAP_DOWN_UU)
+            && let Some(grounded) = resting_center_on_floor(world, shape, pos[0], pos[1], floor_z)
+        {
+            return Some(grounded);
+        }
+    }
+    None
+}
+
+/// Attempts a bounded stair/curb step-up (`AI_MAX_STEP_HEIGHT_UU`) over a blocking riser onto a walkable floor
+/// (HOST STAND-IN, UNVERIFIED in game). Returns `Some((new_pos, remaining_after_over))` on success.
+fn try_enemy_step_up(world: &CollisionWorld, shape: &Shape, pos: V3, across_xy: [f64; 2]) -> Option<(V3, V3)> {
+    let across_len = sqrt_f64(across_xy[0] * across_xy[0] + across_xy[1] * across_xy[1]);
+    if across_len <= 1e-6 {
+        return None;
+    }
+    let up = world.trace(shape, pos, [pos[0], pos[1], pos[2] + AI_MAX_STEP_HEIGHT_UU]);
+    if up.start_solid {
+        return None;
+    }
+    let lifted = up.end[2] - pos[2];
+    if lifted <= SKIN {
+        return None;
+    }
+    let over = world.trace(
+        shape,
+        up.end,
+        [up.end[0] + across_xy[0], up.end[1] + across_xy[1], up.end[2]],
+    );
+    if over.start_solid {
+        return None;
+    }
+    let moved_xy = dist_2d(up.end, over.end);
+    if moved_xy < 0.25 * across_len.min(1.0) {
+        return None;
+    }
+    let down = world.trace(
+        shape,
+        over.end,
+        [over.end[0], over.end[1], over.end[2] - lifted - 2.0 * SKIN],
+    );
+    if down.start_solid || !down.blocked() || down.normal[2] < AI_WALKABLE_FLOOR_Z {
+        return None;
+    }
+    let rem_frac = (1.0 - over.fraction).max(0.0);
+    let rem = if over.blocked() && rem_frac > 1e-6 {
+        // Project remaining move along the upper wall normal hit during `over`.
+        let n_len = sqrt_f64(over.normal[0] * over.normal[0] + over.normal[1] * over.normal[1]);
+        if n_len > 1e-6 {
+            let nx = over.normal[0] / n_len;
+            let ny = over.normal[1] / n_len;
+            let lx = across_xy[0] * rem_frac;
+            let ly = across_xy[1] * rem_frac;
+            let into = lx * nx + ly * ny;
+            if into < 0.0 {
+                [lx - nx * into, ly - ny * into, 0.0]
+            } else {
+                [lx, ly, 0.0]
+            }
+        } else {
+            [0.0; 3]
+        }
+    } else {
+        [0.0; 3]
+    };
+    Some((down.end, rem))
+}
+
+/// Sweeps an enemy collision cylinder horizontally through `world` with ramp deflection, stair step-up, and up
+/// to 2 wall-slide iterations along hit normals (HOST STAND-IN, UNVERIFIED in game).
+/// Returns `(final_pos, hit_wall)`.
+fn move_enemy_horizontal_with_slide(
+    world: &CollisionWorld,
+    shape: &Shape,
+    start: V3,
+    delta_xy: [f64; 2],
+) -> (V3, bool) {
+    if !start.iter().all(|c| c.is_finite())
+        || !delta_xy[0].is_finite()
+        || !delta_xy[1].is_finite()
+    {
+        return (start, false);
+    }
+    let mut pos = start;
+    let mut remaining = [delta_xy[0], delta_xy[1], 0.0];
+    let mut wall_normals: [[f64; 2]; 2] = [[0.0; 2]; 2];
+    let mut wall_count = 0usize;
+    let mut hit_wall = false;
+    let mut stepped = false;
+
+    // 1 initial sweep + up to 2 slide iterations.
+    for _ in 0..3 {
+        let rem_len = sqrt_f64(
+            remaining[0] * remaining[0] + remaining[1] * remaining[1] + remaining[2] * remaining[2],
+        );
+        if rem_len <= 1e-6 {
+            break;
+        }
+        let target = [
+            pos[0] + remaining[0],
+            pos[1] + remaining[1],
+            pos[2] + remaining[2],
+        ];
+        let hit = world.trace(shape, pos, target);
+        if hit.start_solid {
+            if !hit.blocked() {
+                pos = hit.end;
+            } else {
+                hit_wall = true;
+            }
+            break;
+        }
+        pos = hit.end;
+        if !hit.blocked() {
+            break;
+        }
+
+        let rem_frac = (1.0 - hit.fraction).max(0.0);
+        let left = [
+            remaining[0] * rem_frac,
+            remaining[1] * rem_frac,
+            remaining[2] * rem_frac,
+        ];
+
+        // Walkable ramp: redirect horizontal remainder up along the ramp plane.
+        if hit.normal[2] >= AI_WALKABLE_FLOOR_Z {
+            let rise = -(hit.normal[0] * left[0] + hit.normal[1] * left[1]) / hit.normal[2];
+            if rise.is_finite() {
+                remaining = [left[0], left[1], rise];
+                continue;
+            }
+        }
+
+        // Low riser / stair step: attempt one bounded step-up before sliding as a wall.
+        if !stepped {
+            stepped = true;
+            if let Some((stepped_pos, after_step_rem)) = try_enemy_step_up(world, shape, pos, [left[0], left[1]]) {
+                pos = stepped_pos;
+                remaining = after_step_rem;
+                continue;
+            }
+        }
+
+        // Solid wall: slide horizontally along the wall tangent plane.
+        hit_wall = true;
+        let n_len = sqrt_f64(hit.normal[0] * hit.normal[0] + hit.normal[1] * hit.normal[1]);
+        if n_len <= 1e-6 {
+            break;
+        }
+        let nx = hit.normal[0] / n_len;
+        let ny = hit.normal[1] / n_len;
+        let into = left[0] * nx + left[1] * ny;
+        let mut sx = if into < 0.0 { left[0] - nx * into } else { left[0] };
+        let mut sy = if into < 0.0 { left[1] - ny * into } else { left[1] };
+
+        // Corner crease guard: if the slide pushes back into a previously hit wall, stop cleanly.
+        for prev in &wall_normals[..wall_count] {
+            if sx * prev[0] + sy * prev[1] < -1e-9 {
+                sx = 0.0;
+                sy = 0.0;
+                break;
+            }
+        }
+        if wall_count < wall_normals.len() {
+            wall_normals[wall_count] = [nx, ny];
+            wall_count += 1;
+        }
+        remaining = [sx, sy, 0.0];
+    }
+
+    (pos, hit_wall)
+}
+
+fn unit_dir_2d(from: [f64; 3], to: [f64; 3]) -> Option<(f64, f64)> {
+    let dx = to[0] - from[0];
+    let dy = to[1] - from[1];
+    let len = sqrt_f64(dx * dx + dy * dy);
+    if !len.is_finite() || len <= 1e-6 {
+        None
+    } else {
+        Some((dx / len, dy / len))
     }
 }
 

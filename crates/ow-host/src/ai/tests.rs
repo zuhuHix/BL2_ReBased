@@ -940,3 +940,612 @@ fn strict_validation_refuses_non_finite_and_partial_writes_are_tagged() {
     assert!(rt.follower().registered_pawns().is_empty());
     assert!(rt.locomotion().borrow().path_of(w.ai_pawn).is_none());
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Wave B Lane WB-1: WorldEncounterDirector Wall Collision, Floor Snapping, LOS Gating,
+// Parabolic Bullymong Boulders, Phaselock Freeze/Lift, Converge Pull & Knockback Impulses
+// (Synthetic fixtures only, AGENTS.md rule 9; host physics/AI tuning is UNVERIFIED in game.)
+// ---------------------------------------------------------------------------------------------------------------
+
+fn synth_spawn(id: &str, location: [f64; 3], archetype: WorldEnemyKind) -> WorldEnemySpawnPoint {
+    WorldEnemySpawnPoint {
+        id: id.to_string(),
+        level_name: "SynthArena_P".to_string(),
+        location,
+        yaw_deg: 0.0,
+        archetype,
+        is_boss: archetype.is_boss(),
+        den_radius_uu: 120.0,
+        max_active: 1,
+        respawn_delay_sec: 120.0,
+    }
+}
+
+#[test]
+fn world_enemy_wall_collision_stops_slides_and_snaps_to_floor_and_stairs() {
+    let floor = box_brush([-1000.0, -1000.0, -100.0], [1000.0, 1000.0, 0.0]);
+    let (psycho_r, psycho_hh) = WorldEnemyKind::PsychoMelee.collision_cylinder_uu();
+
+    // 1. Head-on solid waist-high wall (`z = 0..100` so eye at `z = 144` still sees player over it):
+    //    enemy spawns at `z = 0.0` (floor surface), snaps to grounded centre `~80`, walks toward wall at `x = 240`,
+    //    and stops cleanly outside `240 - radius` without phasing through.
+    let low_wall = box_brush([240.0, -250.0, 0.0], [300.0, 250.0, 100.0]);
+    let head_on_world = CollisionWorld::new(vec![floor.clone(), low_wall]);
+    let mut dir = WorldEncounterDirector::new(
+        vec![synth_spawn("synth.wall_stop", [100.0, 0.0, 0.0], WorldEnemyKind::PsychoMelee)],
+        101,
+    );
+    let r0 = dir.step_with_collision([600.0, 0.0, 80.0], 0.05, Some(&head_on_world));
+    let eid = r0.spawned_ids[0];
+    let spawned = dir.enemy(eid).unwrap();
+    assert!(
+        (spawned.location[2] - psycho_hh).abs() < 1.0,
+        "spawned enemy must snap onto floor surface + half_height, got {:?}",
+        spawned.location
+    );
+    for _ in 0..40 {
+        dir.step_with_collision([600.0, 0.0, 80.0], 0.05, Some(&head_on_world));
+    }
+    let stopped = dir.enemy(eid).unwrap();
+    assert!(
+        stopped.location[0] > 150.0,
+        "enemy should advance toward wall before stopping, got {:?}",
+        stopped.location
+    );
+    assert!(
+        stopped.location[0] <= 240.0 - psycho_r + 0.5,
+        "enemy must never phase through solid wall at x=240 (radius {:?}), got {:?}",
+        psycho_r,
+        stopped.location
+    );
+    assert!(
+        (stopped.location[2] - psycho_hh).abs() < 1.0,
+        "grounded enemy must stay seated on floor z=0, got {:?}",
+        stopped.location
+    );
+
+    // 2. Diagonal approach against a solid wall slides smoothly along the wall normal (+Y) without penetration.
+    let slide_wall = box_brush([260.0, -400.0, 0.0], [320.0, 500.0, 100.0]);
+    let slide_world = CollisionWorld::new(vec![floor.clone(), slide_wall]);
+    let mut slide_dir = WorldEncounterDirector::new(
+        vec![synth_spawn("synth.wall_slide", [160.0, 0.0, psycho_hh], WorldEnemyKind::PsychoMelee)],
+        102,
+    );
+    let r_slide = slide_dir.step_with_collision([520.0, 420.0, 80.0], 0.05, Some(&slide_world));
+    let sid = r_slide.spawned_ids[0];
+    for _ in 0..35 {
+        slide_dir.step_with_collision([520.0, 420.0, 80.0], 0.05, Some(&slide_world));
+    }
+    let slid = slide_dir.enemy(sid).unwrap();
+    assert!(
+        slid.location[0] <= 260.0 - psycho_r + 0.5,
+        "sliding enemy must stay outside wall x=260, got {:?}",
+        slid.location
+    );
+    assert!(
+        slid.location[1] > 140.0,
+        "enemy moving diagonally into wall must slide along +Y, got {:?}",
+        slid.location
+    );
+
+    // 3. Walkable stair step (24 uu <= AI_MAX_STEP_HEIGHT_UU) lifts enemy smoothly onto upper platform.
+    let step_brush = box_brush([200.0, -250.0, 0.0], [500.0, 250.0, 24.0]);
+    let stair_world = CollisionWorld::new(vec![floor.clone(), step_brush]);
+    let mut stair_dir = WorldEncounterDirector::new(
+        vec![synth_spawn("synth.stair", [100.0, 0.0, psycho_hh], WorldEnemyKind::PsychoMelee)],
+        103,
+    );
+    let r_st = stair_dir.step_with_collision([420.0, 0.0, 104.0], 0.05, Some(&stair_world));
+    let st_id = r_st.spawned_ids[0];
+    for _ in 0..30 {
+        stair_dir.step_with_collision([420.0, 0.0, 104.0], 0.05, Some(&stair_world));
+    }
+    let climbed = stair_dir.enemy(st_id).unwrap();
+    assert!(
+        climbed.location[0] > 240.0,
+        "enemy should climb over 24 uu step onto platform, got {:?}",
+        climbed.location
+    );
+    assert!(
+        (climbed.location[2] - (24.0 + psycho_hh)).abs() < 1.5,
+        "enemy on 24 uu step should ground at z ~ {:?}, got {:?}",
+        24.0 + psycho_hh,
+        climbed.location
+    );
+
+    // 4. Walkable sloped ramp built from triangle brushes keeps enemy grounded as it climbs.
+    let ramp_a = Brush::from_triangle([150.0, -200.0, 0.0], [380.0, -200.0, 60.0], [380.0, 200.0, 60.0], 10).unwrap();
+    let ramp_b = Brush::from_triangle([150.0, -200.0, 0.0], [380.0, 200.0, 60.0], [150.0, 200.0, 0.0], 11).unwrap();
+    let upper = box_brush([380.0, -200.0, 0.0], [700.0, 200.0, 60.0]);
+    let ramp_world = CollisionWorld::new(vec![floor, ramp_a, ramp_b, upper]);
+    let mut ramp_dir = WorldEncounterDirector::new(
+        vec![synth_spawn("synth.ramp", [100.0, 0.0, psycho_hh], WorldEnemyKind::PsychoMelee)],
+        104,
+    );
+    let r_rmp = ramp_dir.step_with_collision([520.0, 0.0, 140.0], 0.05, Some(&ramp_world));
+    let rid = r_rmp.spawned_ids[0];
+    for _ in 0..45 {
+        ramp_dir.step_with_collision([520.0, 0.0, 140.0], 0.05, Some(&ramp_world));
+    }
+    let on_ramp = ramp_dir.enemy(rid).unwrap();
+    assert!(
+        on_ramp.location[0] > 300.0 && on_ramp.location[2] > psycho_hh + 35.0,
+        "enemy walking up sloped ramp must climb and stay grounded, got {:?}",
+        on_ramp.location
+    );
+}
+
+#[test]
+fn world_enemy_los_gating_suppresses_ranged_and_boulder_shots_behind_solid_walls() {
+    let floor = box_brush([-1000.0, -1000.0, -100.0], [1200.0, 1000.0, 0.0]);
+    let tall_wall = box_brush([350.0, -350.0, 0.0], [400.0, 350.0, 320.0]);
+    let walled_world = CollisionWorld::new(vec![floor.clone(), tall_wall]);
+    let open_world = CollisionWorld::new(vec![floor.clone()]);
+    let (marauder_r, _) = WorldEnemyKind::MarauderRanged.collision_cylinder_uu();
+
+    // 1. Solid wall between Marauder and player suppresses ranged firing completely.
+    let mut dir = WorldEncounterDirector::new(
+        vec![synth_spawn("synth.los_marauder", [100.0, 0.0, 80.0], WorldEnemyKind::MarauderRanged)],
+        201,
+    );
+    let r_init = dir.step_with_collision([750.0, 0.0, 80.0], 0.1, Some(&walled_world));
+    let mid = r_init.spawned_ids[0];
+    let mut blocked_shots = 0usize;
+    for _ in 0..20 {
+        let rep = dir.step_with_collision([750.0, 0.0, 80.0], 0.1, Some(&walled_world));
+        blocked_shots += rep.projectiles.len();
+    }
+    assert_eq!(blocked_shots, 0, "solid wall must suppress all ranged shots");
+    assert!(!dir.enemy(mid).unwrap().has_los_to_player);
+
+    // 2. Removing wall restores LOS and allows Marauder to acquire and fire ranged projectiles.
+    let mut open_shots = 0usize;
+    for _ in 0..15 {
+        let rep = dir.step_with_collision([750.0, 0.0, 80.0], 0.1, Some(&open_world));
+        open_shots += rep.projectiles.len();
+    }
+    assert!(open_shots > 0, "removing blocking wall must allow Marauder to fire");
+    assert!(dir.enemy(mid).unwrap().has_los_to_player);
+    assert_eq!(dir.enemy(mid).unwrap().state, WorldEnemyAiState::StrafeCover);
+
+    // 3. Re-inserting solid wall mid-fight suppresses firing while Marauder advances/flanks toward
+    //    last known player position without phasing through the wall.
+    let pos_before_occlude = dir.enemy(mid).unwrap().location;
+    let mut reblocked_shots = 0usize;
+    for _ in 0..15 {
+        let rep = dir.step_with_collision([750.0, 0.0, 80.0], 0.1, Some(&walled_world));
+        reblocked_shots += rep.projectiles.len();
+    }
+    let pos_after_occlude = dir.enemy(mid).unwrap().location;
+    assert_eq!(reblocked_shots, 0, "re-occluded active Marauder must suppress ranged fire");
+    assert!(
+        dist_2d(pos_before_occlude, pos_after_occlude) > 20.0,
+        "occluded Marauder should advance/flank toward last known player position"
+    );
+    assert!(
+        pos_after_occlude[0] <= 350.0 - marauder_r + 0.5,
+        "flanking Marauder must stay outside solid wall x=350, got {:?}",
+        pos_after_occlude
+    );
+
+    // 4. Zero-thickness triangle wall (`Brush::from_triangle`) also blocks LOS cleanly.
+    let tri_a = Brush::from_triangle([360.0, -300.0, 0.0], [360.0, 300.0, 0.0], [360.0, 300.0, 300.0], 20).unwrap();
+    let tri_b = Brush::from_triangle([360.0, -300.0, 0.0], [360.0, 300.0, 300.0], [360.0, -300.0, 300.0], 21).unwrap();
+    let tri_wall_world = CollisionWorld::new(vec![floor, tri_a, tri_b]);
+    assert!(
+        !has_line_of_sight_world(&tri_wall_world, [100.0, 0.0, 144.0], [750.0, 0.0, 150.0]),
+        "zero-thickness triangle wall must occlude AI LOS"
+    );
+    assert!(
+        has_line_of_sight_world(&open_world, [100.0, 0.0, 144.0], [750.0, 0.0, 150.0]),
+        "unobstructed segment must report clear AI LOS"
+    );
+
+    // 5. Bullymong / Knuckle Dragger boulder throws are also suppressed behind solid walls and fire once clear.
+    let mut kd_dir = WorldEncounterDirector::new(
+        vec![synth_spawn(
+            "synth.los_kd",
+            [100.0, 0.0, 100.0],
+            WorldEnemyKind::BossKnuckleDragger,
+        )],
+        202,
+    );
+    let kd_init = kd_dir.step_with_collision([850.0, 0.0, 80.0], 0.1, Some(&walled_world));
+    let kd_id = kd_init.spawned_ids[0];
+    let _ = kd_dir.apply_damage(kd_id, 10.0, None); // provoke even behind wall
+    let mut kd_blocked_boulders = 0usize;
+    for _ in 0..10 {
+        let rep = kd_dir.step_with_collision([850.0, 0.0, 80.0], 0.1, Some(&walled_world));
+        kd_blocked_boulders += rep.projectiles.len();
+    }
+    assert_eq!(kd_blocked_boulders, 0, "solid wall must suppress Knuckle Dragger boulder throws");
+
+    let mut kd_open_boulders = 0usize;
+    for _ in 0..10 {
+        let rep = kd_dir.step_with_collision([850.0, 0.0, 80.0], 0.1, Some(&open_world));
+        kd_open_boulders += rep.projectiles.iter().filter(|p| p.is_ballistic).count();
+    }
+    assert!(kd_open_boulders > 0, "removing wall must allow Knuckle Dragger to throw parabolic boulders");
+}
+
+#[test]
+fn parabolic_boulder_trajectory_solves_exact_landing_target_under_gravity() {
+    // 1. Direct mathematical verification across short, medium, long (clamped), uphill, and downhill throws.
+    let g = f64::from(BOULDER_GRAVITY_UU_S2);
+    let speed = f64::from(BOULDER_NOMINAL_SPEED_UU_S);
+    let cases = [
+        ([0.0, 0.0, 140.0], [200.0, 0.0, 128.0], 0.35),        // short -> clamped to min T = 0.35
+        ([100.0, -50.0, 160.0], [1000.0, 150.0, 128.0], 1.02), // medium -> unclamped T
+        ([0.0, 0.0, 140.0], [2400.0, 0.0, 140.0], 1.80),       // long -> clamped to max T = 1.8
+        ([0.0, 0.0, 100.0], [700.0, 300.0, 280.0], 0.87),      // uphill throw
+        ([0.0, 0.0, 320.0], [800.0, -200.0, 120.0], 0.94),     // downhill throw
+    ];
+    for (origin, target, approx_t) in cases {
+        let (vel, t) = solve_ballistic_velocity(origin, target, speed, g).expect("valid ballistic solution");
+        assert!(
+            t >= f64::from(BOULDER_MIN_FLIGHT_TIME_SEC) - 1e-9
+                && t <= f64::from(BOULDER_MAX_FLIGHT_TIME_SEC) + 1e-9,
+            "flight time {:?} out of [0.35, 1.8]",
+            t
+        );
+        assert!((t - approx_t).abs() < 0.05, "unexpected flight time {:?} vs {:?}", t, approx_t);
+
+        // Exact parabolic landing check: p(T) = origin + v * T - [0, 0, 0.5 * g * T^2] == target.
+        let land_x = origin[0] + vel[0] * t;
+        let land_y = origin[1] + vel[1] * t;
+        let land_z = origin[2] + vel[2] * t - 0.5 * g * t * t;
+        assert!((land_x - target[0]).abs() < 1e-6, "land_x {:?} != {:?}", land_x, target[0]);
+        assert!((land_y - target[1]).abs() < 1e-6, "land_y {:?} != {:?}", land_y, target[1]);
+        assert!((land_z - target[2]).abs() < 1e-6, "land_z {:?} != {:?}", land_z, target[2]);
+
+        // Midpoint apex lift above straight chord equals (1/8) * g * T^2 > 0.
+        let t_mid = 0.5 * t;
+        let z_mid = origin[2] + vel[2] * t_mid - 0.5 * g * t_mid * t_mid;
+        let chord_mid = 0.5 * (origin[2] + target[2]);
+        let expected_lift = 0.125 * g * t * t;
+        assert!(
+            ((z_mid - chord_mid) - expected_lift).abs() < 1e-6,
+            "parabolic arc midpoint lift mismatch: {:?} vs {:?}",
+            z_mid - chord_mid,
+            expected_lift
+        );
+    }
+
+    // Invalid inputs rejected cleanly.
+    assert!(solve_ballistic_velocity([f64::NAN, 0.0, 0.0], [500.0, 0.0, 0.0], speed, g).is_none());
+    assert!(solve_ballistic_velocity([0.0; 3], [500.0, 0.0, 0.0], 0.0, g).is_none());
+    assert!(solve_ballistic_velocity([0.0; 3], [500.0, 0.0, 0.0], speed, -10.0).is_none());
+    assert!(solve_ballistic_velocity([10.0, 20.0, 30.0], [10.0, 20.0, 30.0], speed, g).is_none());
+
+    // 2. Live WorldEncounterDirector BullymongAdult emits a parabolic EnemyProjectileShot that lands on target.
+    let floor = box_brush([-1000.0, -1000.0, -100.0], [1600.0, 1000.0, 0.0]);
+    let open_world = CollisionWorld::new(vec![floor]);
+    let player_loc = [950.0, 0.0, 80.0];
+    let mut dir = WorldEncounterDirector::new(
+        vec![synth_spawn("synth.boulder_bm", [100.0, 0.0, 76.0], WorldEnemyKind::BullymongAdult)],
+        301,
+    );
+    let mut boulder: Option<EnemyProjectileShot> = None;
+    for _ in 0..10 {
+        let rep = dir.step_with_collision(player_loc, 0.1, Some(&open_world));
+        if let Some(shot) = rep.projectiles.into_iter().find(|p| p.is_ballistic) {
+            boulder = Some(shot);
+            break;
+        }
+    }
+    let shot = boulder.expect("BullymongAdult at mid-range must emit parabolic boulder shot");
+    assert!(shot.is_ballistic);
+    assert_eq!(shot.gravity_uu_s2, BOULDER_GRAVITY_UU_S2);
+    assert!(shot.flight_time_sec >= BOULDER_MIN_FLIGHT_TIME_SEC && shot.flight_time_sec <= BOULDER_MAX_FLIGHT_TIME_SEC);
+    assert!(shot.initial_velocity[2] > 0.0, "boulder must launch upward with apex lift: {:?}", shot.initial_velocity);
+
+    // Direction is unit length and direction * speed_uu matches initial_velocity.
+    let dir_len = sqrt_f64(
+        f64::from(shot.direction[0]) * f64::from(shot.direction[0])
+            + f64::from(shot.direction[1]) * f64::from(shot.direction[1])
+            + f64::from(shot.direction[2]) * f64::from(shot.direction[2]),
+    );
+    assert!((dir_len - 1.0).abs() < 1e-4, "direction must be normalized, got {:?}", dir_len);
+    for axis in 0..3 {
+        let rebuilt = shot.direction[axis] * shot.speed_uu;
+        assert!(
+            (rebuilt - shot.initial_velocity[axis]).abs() < 0.25,
+            "direction * speed_uu {:?} must match initial_velocity {:?}",
+            rebuilt,
+            shot.initial_velocity[axis]
+        );
+    }
+
+    // Integrating emitted initial_velocity under emitted gravity_uu_s2 lands at player aim target.
+    let t = f64::from(shot.flight_time_sec);
+    let g_shot = f64::from(shot.gravity_uu_s2);
+    let land = [
+        f64::from(shot.origin[0]) + f64::from(shot.initial_velocity[0]) * t,
+        f64::from(shot.origin[1]) + f64::from(shot.initial_velocity[1]) * t,
+        f64::from(shot.origin[2]) + f64::from(shot.initial_velocity[2]) * t - 0.5 * g_shot * t * t,
+    ];
+    let expected_aim = [player_loc[0], player_loc[1], player_loc[2] + 48.0];
+    assert!(
+        dist_3d(land, expected_aim) < 0.5,
+        "emitted boulder trajectory must land on player aim target {:?}, landed at {:?}",
+        expected_aim,
+        land
+    );
+}
+
+#[test]
+fn phaselock_freezes_attacks_lifts_enemy_and_returns_to_ground_on_expiry() {
+    let floor = box_brush([-1000.0, -1000.0, -100.0], [1000.0, 1000.0, 0.0]);
+    let open_world = CollisionWorld::new(vec![floor.clone()]);
+    let player_loc = [0.0, 0.0, 80.0];
+
+    let mut dir = WorldEncounterDirector::new(
+        vec![
+            synth_spawn("synth.pl_marauder", [500.0, 0.0, 80.0], WorldEnemyKind::MarauderRanged),
+            synth_spawn("synth.pl_psycho", [220.0, 0.0, 80.0], WorldEnemyKind::PsychoMelee),
+        ],
+        401,
+    );
+    let init = dir.step_with_collision(player_loc, 0.05, Some(&open_world));
+    let marauder_id = init.spawned_ids[0];
+    let psycho_id = init.spawned_ids[1];
+    assert_eq!(dir.active_phaselock_target(), None);
+    assert!(!dir.is_phaselocked(marauder_id));
+
+    // Invalid Phaselock calls are rejected cleanly.
+    assert!(!dir.apply_phaselock(marauder_id, 0.0, DEFAULT_PHASELOCK_HOVER_LIFT_UU));
+    assert!(!dir.apply_phaselock(marauder_id, -1.0, DEFAULT_PHASELOCK_HOVER_LIFT_UU));
+    assert!(!dir.apply_phaselock(marauder_id, 2.0, -10.0));
+    assert!(!dir.apply_phaselock(marauder_id, f32::NAN, 140.0));
+    assert!(!dir.apply_phaselock(999_999, 2.0, 140.0));
+
+    let pre_loc = dir.enemy(marauder_id).unwrap().location;
+    assert!(dir.apply_phaselock(marauder_id, 1.0, DEFAULT_PHASELOCK_HOVER_LIFT_UU));
+    assert!(dir.is_phaselocked(marauder_id));
+    assert!(!dir.is_phaselocked(psycho_id));
+    assert_eq!(dir.active_phaselock_target(), Some(marauder_id));
+
+    // Step 0.8 s while Phaselock is active: Marauder emits zero shots, zero XY drift, and smoothly lifts +140 uu.
+    let mut prev_z = pre_loc[2];
+    for step_idx in 0..8 {
+        let rep = dir.step_with_collision(player_loc, 0.1, Some(&open_world));
+        assert!(
+            rep.projectiles.iter().all(|p| p.attacker_id != marauder_id),
+            "Phaselocked Marauder must not fire projectiles"
+        );
+        let m = dir.enemy(marauder_id).unwrap();
+        assert!(
+            (m.location[0] - pre_loc[0]).abs() < 1e-6 && (m.location[1] - pre_loc[1]).abs() < 1e-6,
+            "Phaselocked enemy must freeze horizontal locomotion: {:?} vs {:?}",
+            m.location,
+            pre_loc
+        );
+        assert!(
+            m.location[2] >= prev_z - 1e-6,
+            "Phaselock lift Z must monotonically rise/hold (step {:?}): {:?} -> {:?}",
+            step_idx,
+            prev_z,
+            m.location[2]
+        );
+        prev_z = m.location[2];
+    }
+    let lifted = dir.enemy(marauder_id).unwrap();
+    assert!(
+        (lifted.location[2] - (pre_loc[2] + DEFAULT_PHASELOCK_HOVER_LIFT_UU)).abs() < 1.0,
+        "Phaselock must lift enemy to base_z + 140 uu (expected {:?}), got {:?}",
+        pre_loc[2] + DEFAULT_PHASELOCK_HOVER_LIFT_UU,
+        lifted.location[2]
+    );
+
+    // Step past 1.0 s duration and allow gravity descent back onto floor.
+    let mut resumed_shots = 0usize;
+    for _ in 0..25 {
+        let rep = dir.step_with_collision(player_loc, 0.1, Some(&open_world));
+        resumed_shots += rep.projectiles.iter().filter(|p| p.attacker_id == marauder_id).count();
+    }
+    assert!(!dir.is_phaselocked(marauder_id));
+    assert_eq!(dir.active_phaselock_target(), None);
+    let landed = dir.enemy(marauder_id).unwrap();
+    assert!(
+        (landed.location[2] - pre_loc[2]).abs() < 1.0 && !landed.airborne,
+        "expired Phaselock must drop enemy cleanly back to ground {:?}, got {:?} (airborne={:?})",
+        pre_loc[2],
+        landed.location[2],
+        landed.airborne
+    );
+    assert!(resumed_shots > 0, "enemy must resume attacks after Phaselock expires");
+
+    // Ceiling clamp & early cancel_phaselock check.
+    let low_ceiling = box_brush([-1000.0, -1000.0, 220.0], [1000.0, 1000.0, 260.0]);
+    let roofed_world = CollisionWorld::new(vec![floor, low_ceiling]);
+    let (_, marauder_hh) = WorldEnemyKind::MarauderRanged.collision_cylinder_uu();
+    assert!(dir.apply_phaselock(marauder_id, 3.0, 200.0));
+    for _ in 0..6 {
+        dir.step_with_collision(player_loc, 0.1, Some(&roofed_world));
+    }
+    let capped = dir.enemy(marauder_id).unwrap();
+    assert!(
+        capped.location[2] <= 220.0 - marauder_hh + 0.5,
+        "Phaselock lift must not shove enemy through ceiling at z=220, got {:?}",
+        capped.location
+    );
+    assert!(dir.cancel_phaselock(marauder_id));
+    assert!(!dir.is_phaselocked(marauder_id));
+    assert_eq!(dir.active_phaselock_target(), None);
+}
+
+#[test]
+fn converge_pulls_nearby_non_phaselocked_enemies_inward_without_wall_penetration() {
+    let floor = box_brush([-1200.0, -1000.0, -100.0], [1200.0, 1000.0, 0.0]);
+    let wall = box_brush([180.0, -350.0, 0.0], [220.0, 350.0, 300.0]);
+    let world = CollisionWorld::new(vec![floor, wall]);
+    let (psycho_r, _) = WorldEnemyKind::PsychoMelee.collision_cylinder_uu();
+
+    let mut dir = WorldEncounterDirector::new(
+        vec![
+            synth_spawn("synth.conv_locked", [0.0, 0.0, 80.0], WorldEnemyKind::PsychoMelee),
+            synth_spawn("synth.conv_clear", [-400.0, 0.0, 80.0], WorldEnemyKind::PsychoMelee),
+            synth_spawn("synth.conv_behind_wall", [380.0, 0.0, 80.0], WorldEnemyKind::PsychoMelee),
+            synth_spawn("synth.conv_far", [-950.0, 0.0, 80.0], WorldEnemyKind::PsychoMelee),
+        ],
+        501,
+    );
+    let init = dir.step_with_collision([0.0, 600.0, 80.0], 0.01, Some(&world));
+    let locked_id = init.spawned_ids[0];
+    let clear_id = init.spawned_ids[1];
+    let behind_wall_id = init.spawned_ids[2];
+    let far_id = init.spawned_ids[3];
+
+    assert!(dir.apply_phaselock(locked_id, 4.0, DEFAULT_PHASELOCK_HOVER_LIFT_UU));
+    let locked_before = dir.enemy(locked_id).unwrap().location;
+    let clear_before = dir.enemy(clear_id).unwrap().location;
+    let behind_before = dir.enemy(behind_wall_id).unwrap().location;
+    let far_before = dir.enemy(far_id).unwrap().location;
+
+    let pulled = dir.apply_converge_pull([0.0, 0.0, 80.0], 650.0, 0.75, Some(&world));
+    assert!(!pulled.contains(&locked_id), "Phaselocked target itself must not be displaced by Converge");
+    assert!(pulled.contains(&clear_id), "clear nearby enemy must be pulled by Converge");
+    assert!(pulled.contains(&behind_wall_id), "enemy on far side of wall should pull up to wall surface");
+    assert!(!pulled.contains(&far_id), "enemy beyond radius must not be pulled by Converge");
+
+    let locked_after = dir.enemy(locked_id).unwrap().location;
+    let clear_after = dir.enemy(clear_id).unwrap().location;
+    let behind_after = dir.enemy(behind_wall_id).unwrap().location;
+    let far_after = dir.enemy(far_id).unwrap().location;
+
+    assert_eq!(locked_after, locked_before);
+    assert_eq!(far_after, far_before);
+    assert!(
+        clear_after[0] > clear_before[0] + 200.0 && clear_after[0] <= -CONVERGE_MIN_STANDOFF_UU + 1.0,
+        "clear enemy should pull cleanly inward toward center without overshooting standoff: {:?} -> {:?}",
+        clear_before,
+        clear_after
+    );
+    assert!(
+        behind_after[0] < behind_before[0] && behind_after[0] >= 220.0 + psycho_r - 0.5,
+        "enemy behind solid wall x=180..220 must stop cleanly on wall face (radius {:?}), got {:?}",
+        psycho_r,
+        behind_after
+    );
+}
+
+#[test]
+fn knockback_impulse_and_radial_blast_displace_respect_walls_and_decay_cleanly() {
+    let floor = box_brush([-1200.0, -1000.0, -100.0], [1200.0, 1000.0, 0.0]);
+    let wall = box_brush([500.0, -350.0, 0.0], [550.0, 350.0, 300.0]);
+    let world = CollisionWorld::new(vec![floor, wall]);
+    let (psycho_r, psycho_hh) = WorldEnemyKind::PsychoMelee.collision_cylinder_uu();
+
+    // 1. Directional knockback impulse with upward pop displaces enemy, respects gravity landing, and decays cleanly to 0.
+    //    Keep player within activation range (2400) but outside aggro range (200) so pure knockback kinematics are isolated.
+    let mut dir = WorldEncounterDirector::new(
+        vec![synth_spawn("synth.kb_open", [100.0, 0.0, 80.0], WorldEnemyKind::PsychoMelee)],
+        601,
+    )
+    .with_ranges(2400.0, 200.0, 3600.0);
+    let far_player = [-1500.0, 0.0, 80.0];
+    let init = dir.step_with_collision(far_player, 0.01, Some(&world));
+    let eid = init.spawned_ids[0];
+    let start_loc = dir.enemy(eid).unwrap().location;
+
+    assert!(dir.apply_knockback_impulse(eid, [720.0, 0.0, 220.0]));
+    assert!(!dir.apply_knockback_impulse(eid, [f64::NAN, 0.0, 0.0]));
+    assert!(!dir.apply_knockback_impulse(eid, [0.0, 0.0, 0.0]));
+
+    let mut max_z = start_loc[2];
+    let mut prev_vx = dir.enemy(eid).unwrap().knockback_velocity_uu_s[0];
+    for _ in 0..30 {
+        dir.step_with_collision(far_player, 0.05, Some(&world));
+        let cur = dir.enemy(eid).unwrap();
+        if cur.location[2] > max_z {
+            max_z = cur.location[2];
+        }
+        assert!(
+            cur.knockback_velocity_uu_s[0] <= prev_vx + 1e-9,
+            "horizontal knockback velocity must decay monotonically: {:?} -> {:?}",
+            prev_vx,
+            cur.knockback_velocity_uu_s[0]
+        );
+        prev_vx = cur.knockback_velocity_uu_s[0];
+    }
+    let after = dir.enemy(eid).unwrap();
+    assert!(
+        after.location[0] > start_loc[0] + 80.0,
+        "knockback impulse must displace enemy along +X: {:?} -> {:?}",
+        start_loc,
+        after.location
+    );
+    assert!(
+        max_z > start_loc[2] + 15.0,
+        "upward knockback impulse must lift enemy briefly before landing (max_z={:?})",
+        max_z
+    );
+    assert!(
+        (after.location[2] - psycho_hh).abs() < 1.0 && !after.airborne,
+        "knocked enemy must land back on floor, got {:?} (airborne={:?})",
+        after.location,
+        after.airborne
+    );
+    assert_eq!(
+        after.knockback_velocity_uu_s,
+        [0.0, 0.0, 0.0],
+        "knockback velocity must decay cleanly to zero"
+    );
+
+    // 2. Massive knockback toward wall at x=500 never pushes enemy inside or through wall.
+    let mut wall_dir = WorldEncounterDirector::new(
+        vec![synth_spawn("synth.kb_wall", [410.0, 0.0, 80.0], WorldEnemyKind::PsychoMelee)],
+        602,
+    )
+    .with_ranges(2400.0, 200.0, 3600.0);
+    let winit = wall_dir.step_with_collision(far_player, 0.01, Some(&world));
+    let wid = winit.spawned_ids[0];
+    assert!(wall_dir.apply_knockback_impulse(wid, [2200.0, 0.0, 0.0]));
+    for _ in 0..20 {
+        wall_dir.step_with_collision(far_player, 0.05, Some(&world));
+    }
+    let wall_after = wall_dir.enemy(wid).unwrap();
+    assert!(
+        wall_after.location[0] > 410.0,
+        "knockback should move enemy toward wall face before clamping: {:?}",
+        wall_after.location
+    );
+    assert!(
+        wall_after.location[0] <= 500.0 - psycho_r + 0.5,
+        "wall-clamped knockback must never penetrate x=500 (radius {:?}), got {:?}",
+        psycho_r,
+        wall_after.location
+    );
+
+    // 3. Radial knockback pushes nearby enemies outward with distance falloff and skips phaselocked/out-of-range targets.
+    let mut rad_dir = WorldEncounterDirector::new(
+        vec![
+            synth_spawn("synth.rad_near", [120.0, 0.0, 80.0], WorldEnemyKind::PsychoMelee),
+            synth_spawn("synth.rad_mid", [-320.0, 0.0, 80.0], WorldEnemyKind::PsychoMelee),
+            synth_spawn("synth.rad_locked", [0.0, 120.0, 80.0], WorldEnemyKind::PsychoMelee),
+            synth_spawn("synth.rad_far", [-750.0, 0.0, 80.0], WorldEnemyKind::PsychoMelee),
+        ],
+        603,
+    );
+    let rinit = rad_dir.step_with_collision([-1800.0, 0.0, 80.0], 0.01, Some(&world));
+    let near_id = rinit.spawned_ids[0];
+    let mid_id = rinit.spawned_ids[1];
+    let locked_id = rinit.spawned_ids[2];
+    let far_id = rinit.spawned_ids[3];
+    assert!(rad_dir.apply_phaselock(locked_id, 3.0, DEFAULT_PHASELOCK_HOVER_LIFT_UU));
+
+    let affected = rad_dir.apply_radial_knockback([0.0, 0.0, 80.0], 500.0, 900.0);
+    assert_eq!(affected, vec![near_id, mid_id]);
+    let near_vx = rad_dir.enemy(near_id).unwrap().knockback_velocity_uu_s[0];
+    let mid_vx = rad_dir.enemy(mid_id).unwrap().knockback_velocity_uu_s[0];
+    assert!(near_vx > 0.0, "near enemy on +X must be knocked along +X: {:?}", near_vx);
+    assert!(mid_vx < 0.0, "mid enemy on -X must be knocked along -X: {:?}", mid_vx);
+    assert!(
+        near_vx.abs() > mid_vx.abs(),
+        "closer enemy must receive stronger radial knockback ({:?} vs {:?})",
+        near_vx,
+        mid_vx
+    );
+    assert_eq!(rad_dir.enemy(locked_id).unwrap().knockback_velocity_uu_s, [0.0, 0.0, 0.0]);
+    assert_eq!(rad_dir.enemy(far_id).unwrap().knockback_velocity_uu_s, [0.0, 0.0, 0.0]);
+}
