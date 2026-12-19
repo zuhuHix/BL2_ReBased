@@ -678,6 +678,8 @@ pub enum ShadowMode {
     Factor,
     /// The texel is a distance field, thresholded at one half (UNVERIFIED reading).
     DistanceField,
+    /// Dominant directional sun/moon light is fully occluded (`visible = 0.0`, from `IrrelevantLights`).
+    Occluded,
 }
 
 /// An instance's baked lighting (module documentation).
@@ -817,6 +819,8 @@ pub struct PlanStats {
     /// Drawn placements whose shadow map was not applied because the mesh lacks the light-map UV set (review r1 of
     /// PR #365).
     pub shadow_no_uvs: usize,
+    /// Drawn placements whose dominant directional sun/moon light is fully occluded via `IrrelevantLights`.
+    pub sun_occluded: usize,
 }
 
 impl PlanStats {
@@ -1281,6 +1285,12 @@ impl DrawPlan {
                 }
                 None => None,
             };
+            if matches!(instance.light.shadow, ShadowMode::None)
+                && lighting.is_some_and(|l| l.is_sun_occluded(key))
+            {
+                instance.light.shadow = ShadowMode::Occluded;
+                stats.sun_occluded += 1;
+            }
             for (slot, range) in mesh.sections.iter().enumerate() {
                 if range.index_count == 0 {
                     stats.empty_sections += 1;
@@ -1594,5 +1604,72 @@ mod l6_7_tests {
         assert_eq!(inst.world.cols[0], [0.0; 4]);
         assert_eq!(inst.world.cols[1], [0.0; 4]);
         assert_eq!(inst.world.cols[2], [0.0; 4]);
+    }
+
+    #[test]
+    fn sun_occluded_sets_shadow_mode_occluded_without_overriding_shadow_map() {
+        let (s, k1, k2, k3) = synth_scene_with_three_placements();
+        let mut l = SceneLighting::default();
+        l.uv_sets.insert("Meshes.IcePlate".into(), 1);
+        // k1: FLightMap1D indoor wall, no shadow map, sun_occluded -> ShadowMode::Occluded.
+        l.components.insert(
+            k1,
+            ComponentLight {
+                light_map: Some(LightMap::Vertex {
+                    samples: vec![[20, 90, 220, 0, 0, 0, 0, 0]; 3],
+                    scales: [[1.0; 3], [0.0; 3], [0.0; 3]],
+                }),
+                shadow: None,
+                override_colors: None,
+            },
+        );
+        l.sun_occluded.insert(k1);
+        // k2: has an explicit sun ShadowMap2D -> ShadowMode::DistanceField wins even if marked.
+        l.components.insert(
+            k2,
+            ComponentLight {
+                light_map: None,
+                shadow: Some(ShadowMap {
+                    texture: "lightmap:Synth_P.Shadow".into(),
+                    uv_scale: [1.0, 1.0],
+                    uv_bias: [0.0, 0.0],
+                    shadow_factor: false,
+                }),
+                override_colors: None,
+            },
+        );
+        l.sun_occluded.insert(k2);
+        // k3: outdoor placement, no shadow map, NOT sun_occluded -> ShadowMode::None.
+        l.components.insert(
+            k3,
+            ComponentLight {
+                light_map: None,
+                shadow: None,
+                override_colors: None,
+            },
+        );
+
+        let plan = DrawPlan::build_lit(&s, None, Some(&l));
+        assert_eq!(plan.stats.sun_occluded, 1);
+        assert_eq!(plan.stats.shadowed, 1);
+        assert_eq!(plan.stats.lit_vertex, 1);
+
+        let mut occluded_count = 0usize;
+        let mut df_count = 0usize;
+        let mut none_count = 0usize;
+        for b in &plan.batches {
+            for inst in &b.instances {
+                match inst.light.shadow {
+                    ShadowMode::Occluded => {
+                        assert_eq!(inst.light.mode, LightMode::Vertex);
+                        occluded_count += 1;
+                    }
+                    ShadowMode::DistanceField => df_count += 1,
+                    ShadowMode::None => none_count += 1,
+                    other => panic!("unexpected shadow mode {other:?}"),
+                }
+            }
+        }
+        assert_eq!((occluded_count, df_count, none_count), (1, 1, 1));
     }
 }
