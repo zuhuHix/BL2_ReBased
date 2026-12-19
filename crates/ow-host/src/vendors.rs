@@ -103,6 +103,30 @@ pub const DEFAULT_RESET_MINUTES: f32 = 20.0;
 /// Default item level used when stocking Sanctuary machines (player arrival level 8; **UNVERIFIED** host choice).
 pub const DEFAULT_VENDOR_LEVEL: i32 = 8;
 
+/// Live-confirmed Borderlands 2 economy per-level price scaler
+/// (`GD_Economy.Universal.Att_UniversalPriceIncreasePerLevelScaler = 1.12`, confirmed on 63/63 rows in
+/// `docs/verification/VENDORS.md` §6 and 69/69 weapon cards in `NATIVE_WEAPON_RULES.md` §6).
+pub const BL2_ECONOMY_LEVEL_SCALER: f64 = 1.12;
+
+/// Live-confirmed Borderlands 2 Sanctuary vending markup base offset
+/// (`GD_Economy.VendingMachine.Att_BaseVendingMarkupIncrease = 4.1`, confirmed on 79/79 rows in `VENDORS.md` §3).
+pub const BL2_VENDOR_MARKUP_BASE: f32 = 4.1;
+
+/// Live-confirmed Borderlands 2 Sanctuary vending markup per-level slope
+/// (`GD_Economy.VendingMachine.Att_SellExponentializer = 0.14`, confirmed on 79/79 rows in `VENDORS.md` §3).
+pub const BL2_VENDOR_MARKUP_PER_LEVEL: f32 = 0.14;
+
+/// Maximum Credits wallet cap (`WillowInventory.GetCappedCurrencyAmount(0, ...) = 99_999_999`;
+/// `NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md` §3.2).
+pub const MAX_VENDOR_CREDITS_CAP: u32 = 99_999_999;
+
+/// Maximum Eridium wallet cap (`WillowInventory.GetCappedCurrencyAmount(1, ...) = 500`;
+/// `NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md` §3.2).
+pub const MAX_VENDOR_ERIDIUM_CAP: u32 = 500;
+
+/// Maximum shop countdown value in seconds (`99:59`) clamped for UI display (`UNVERIFIED`).
+const MAX_VENDOR_COUNTDOWN_SECONDS: i32 = 5999;
+
 /// Maximum number of sold items retained in the buy-back ring
 /// (`WillowInventoryManager.BuybackInventory` caps at 20, dropping oldest;
 /// `NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md` §3.2, **UNVERIFIED** in game).
@@ -644,6 +668,68 @@ impl VendorMachine {
             _ => "VENDING MACHINE",
         }
     }
+
+    /// Canonical uppercase Borderlands 2 vendor machine banner (`MARCUS MUNITIONS`, `AMMO DUMP`,
+    /// `ZED'S MEDS`, `BLACK MARKET`).
+    pub fn banner_title(&self) -> &'static str {
+        vendor_banner_title(self.kind)
+    }
+}
+
+/// Real-game BL2 `WillowVendingMachineBase.GetItemStatus` purchase availability result
+/// (`ow_mission/src/vendors.rs`: SoldOut -> BackpackFull -> InsufficientCurrency -> Ammo/HealthFull -> Purchasable;
+/// host projection **UNVERIFIED** against running game except ammo/backpack disablement observed on
+/// `04_real_vendor_ammo_buy.png` and `05_real_vendor_weapons_buy.png`).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VendorItemStatus {
+    Purchasable,
+    SoldOut,
+    BackpackFull,
+    InsufficientFunds,
+    InsufficientEridium,
+    AmmoFull,
+    HealthFull,
+    SduMaxed,
+    PreviewOnly,
+}
+
+impl VendorItemStatus {
+    /// True only when the item can be purchased right now.
+    pub const fn is_purchasable(self) -> bool {
+        matches!(self, VendorItemStatus::Purchasable)
+    }
+
+    /// Authentic short refusal banner label matching BL2's `vendingMachine.feedback` clip.
+    pub const fn denial_label(self) -> Option<&'static str> {
+        match self {
+            VendorItemStatus::Purchasable => None,
+            VendorItemStatus::SoldOut => Some("SOLD OUT"),
+            VendorItemStatus::BackpackFull => Some("BACKPACK FULL"),
+            VendorItemStatus::InsufficientFunds => Some("INSUFFICIENT FUNDS"),
+            VendorItemStatus::InsufficientEridium => Some("INSUFFICIENT ERIDIUM"),
+            VendorItemStatus::AmmoFull => Some("AMMO FULL"),
+            VendorItemStatus::HealthFull => Some("HEALTH FULL"),
+            VendorItemStatus::SduMaxed => Some("MAX BACKPACK CAPACITY"),
+            VendorItemStatus::PreviewOnly => Some("NEED ERIDIUM (SDU PREVIEW)"),
+        }
+    }
+}
+
+/// Exact ammo-pack refill calculation for one ammo row (`04_real_vendor_ammo_buy.png`, `VENDORS.md` §6).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VendorAmmoRefillAvailability {
+    pub current: i32,
+    pub max: i32,
+    pub pack_amount: i32,
+    pub pack_price: u32,
+    pub missing: i32,
+    pub packs_needed: u32,
+    pub full_refill_cost: u32,
+    pub is_full: bool,
+    pub can_buy_one_pack: bool,
+    pub can_afford_full_refill: bool,
 }
 
 /// Plain-data row rendered in the vendor overlay (`Snapshot::vendor_ui`, strictly `Send`).
@@ -1580,40 +1666,12 @@ impl VendorsState {
             });
         }
 
-        // Pre-validate item-specific constraints (ammo full, health full, backpack full) before taking funds.
+        // Validate in BL2's `WillowVendingMachineBase.GetItemStatus` order (`ow-mission/src/vendors.rs`):
+        //   1. Backpack capacity for equippable weapons/gear
+        //   2. Currency on hand (`price > GetCurrencyOnHand`)
+        //   3. Immediate-use pool constraints (`AmmoFull` / `HealthFull`)
         let is_grenade_ammo_row = item.title.to_ascii_lowercase().contains("grenade");
         match &item.kind {
-            VendorItemKind::Ammo { family, .. } => {
-                if !is_grenade_ammo_row {
-                    let fi = family_index(*family);
-                    if ctx.ammo_reserves[fi] >= ctx.ammo_caps[fi] {
-                        let msg = "AMMO FULL".to_string();
-                        self.set_toast(&msg, true);
-                        return Some(VendorConfirmOutcome {
-                            audio_cue: WorldAudioCue::VendorDenied,
-                            toast: msg,
-                            succeeded: false,
-                            loadout_changed: false,
-                            ammo_family_refilled: None,
-                            health_changed: false,
-                        });
-                    }
-                }
-            }
-            VendorItemKind::Health { .. } => {
-                if *ctx.player_health >= ctx.player_max_health - 0.5 {
-                    let msg = "HEALTH FULL".to_string();
-                    self.set_toast(&msg, true);
-                    return Some(VendorConfirmOutcome {
-                        audio_cue: WorldAudioCue::VendorDenied,
-                        toast: msg,
-                        succeeded: false,
-                        loadout_changed: false,
-                        ammo_family_refilled: None,
-                        health_changed: false,
-                    });
-                }
-            }
             VendorItemKind::Weapon { .. } => {
                 if let Some(inv) = ctx.inventory.as_ref() {
                     let has_open_equipped_slot = ctx
@@ -1666,6 +1724,41 @@ impl VendorsState {
                 ammo_family_refilled: None,
                 health_changed: false,
             });
+        }
+
+        match &item.kind {
+            VendorItemKind::Ammo { family, .. } => {
+                if !is_grenade_ammo_row {
+                    let fi = family_index(*family);
+                    if ctx.ammo_reserves[fi] >= ctx.ammo_caps[fi] {
+                        let msg = "AMMO FULL".to_string();
+                        self.set_toast(&msg, true);
+                        return Some(VendorConfirmOutcome {
+                            audio_cue: WorldAudioCue::VendorDenied,
+                            toast: msg,
+                            succeeded: false,
+                            loadout_changed: false,
+                            ammo_family_refilled: None,
+                            health_changed: false,
+                        });
+                    }
+                }
+            }
+            VendorItemKind::Health { .. } => {
+                if *ctx.player_health >= ctx.player_max_health - 0.5 {
+                    let msg = "HEALTH FULL".to_string();
+                    self.set_toast(&msg, true);
+                    return Some(VendorConfirmOutcome {
+                        audio_cue: WorldAudioCue::VendorDenied,
+                        toast: msg,
+                        succeeded: false,
+                        loadout_changed: false,
+                        ammo_family_refilled: None,
+                        health_changed: false,
+                    });
+                }
+            }
+            _ => {}
         }
 
         // Deduct funds and deliver the item!
@@ -1804,7 +1897,8 @@ impl VendorsState {
                 let inv = ctx.inventory.as_mut()?;
                 let removed = inv.remove_backpack_at(bp_idx)?;
                 let payout = sell_price(removed.monetary_value().max(1), removed.level() as i32).unwrap_or(1);
-                let new_money = capped_currency_amount(0, (*ctx.player_money as i32).saturating_add(payout));
+                let cur_money_i32 = (*ctx.player_money).min(i32::MAX as u32) as i32;
+                let new_money = capped_currency_amount(0, cur_money_i32.saturating_add(payout));
                 *ctx.player_money = u32::try_from(new_money.max(0)).unwrap_or(*ctx.player_money);
                 let remaining = inv.backpack.len() + lo_len;
                 if self.selected_index >= remaining {
@@ -1862,7 +1956,8 @@ impl VendorsState {
                     loadout.active = loadout.slots.len().saturating_sub(1);
                 }
                 let payout = sell_price(removed.monetary_value.max(1), removed.level as i32).unwrap_or(1);
-                let new_money = capped_currency_amount(0, (*ctx.player_money as i32).saturating_add(payout));
+                let cur_money_i32 = (*ctx.player_money).min(i32::MAX as u32) as i32;
+                let new_money = capped_currency_amount(0, cur_money_i32.saturating_add(payout));
                 *ctx.player_money = u32::try_from(new_money.max(0)).unwrap_or(*ctx.player_money);
                 let remaining = bp_len + loadout.slots.len();
                 if self.selected_index >= remaining {
@@ -2189,6 +2284,291 @@ impl VendorsState {
         loadout: Option<&crate::loadout::PlayLoadout>,
         inventory: Option<&InventoryState>,
     ) -> Option<VendorOverlayView> {
+        self.overlay_view_inner(
+            player_money,
+            player_eridium,
+            None,
+            None,
+            None,
+            None,
+            loadout,
+            inventory,
+            false,
+        )
+    }
+
+    /// Evaluates [`VendorItemStatus`] for `item` in BL2's exact `WillowVendingMachineBase.GetItemStatus`
+    /// precedence order (`SoldOut` -> `BackpackFull` -> `InsufficientFunds`/`Eridium` -> `AmmoFull`/`HealthFull` ->
+    /// `Purchasable`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn item_purchase_status(
+        &self,
+        item: &VendorStockItem,
+        has_rolled_gear: bool,
+        player_money: u32,
+        player_eridium: u32,
+        ammo_reserves: Option<&[i32; 6]>,
+        ammo_caps: Option<&[i32; 6]>,
+        grenade_counts: Option<(u32, u32)>,
+        health: Option<(f32, f32)>,
+        loadout: Option<&PlayLoadout>,
+        inventory: Option<&InventoryState>,
+    ) -> VendorItemStatus {
+        if item.sold_out {
+            return VendorItemStatus::SoldOut;
+        }
+        match &item.kind {
+            VendorItemKind::EridiumPreview { .. } => return VendorItemStatus::PreviewOnly,
+            VendorItemKind::BackpackSdu { .. } => {
+                if inventory.is_some_and(|inv| inv.capacity() >= MAX_BACKPACK_CAPACITY) {
+                    return VendorItemStatus::SduMaxed;
+                }
+                let cost = u32::try_from(item.price.max(0)).unwrap_or(u32::MAX);
+                return if player_eridium >= cost {
+                    VendorItemStatus::Purchasable
+                } else {
+                    VendorItemStatus::InsufficientEridium
+                };
+            }
+            VendorItemKind::Weapon { .. } => {
+                if let Some(inv) = inventory {
+                    let has_open_slot = loadout.is_some_and(|lo| lo.slots.len() < MAX_LOADOUT_SLOTS);
+                    if !has_open_slot && inv.is_full() {
+                        return VendorItemStatus::BackpackFull;
+                    }
+                }
+            }
+            VendorItemKind::Gear { category, .. } => {
+                if let Some(inv) = inventory
+                    && (has_rolled_gear || GearSlotKind::from_category_hint(category).is_some())
+                    && inv.is_full()
+                {
+                    return VendorItemStatus::BackpackFull;
+                }
+            }
+            _ => {}
+        }
+
+        let cost = u32::try_from(item.price.max(0)).unwrap_or(u32::MAX);
+        match item.currency {
+            VendorCurrency::Credits => {
+                if player_money < cost {
+                    return VendorItemStatus::InsufficientFunds;
+                }
+            }
+            VendorCurrency::Eridium => {
+                if player_eridium < cost {
+                    return VendorItemStatus::InsufficientEridium;
+                }
+            }
+        }
+
+        match &item.kind {
+            VendorItemKind::Ammo { family, .. } => {
+                let is_grenade = item.title.to_ascii_lowercase().contains("grenade");
+                if is_grenade {
+                    if let Some((cur, max)) = grenade_counts
+                        && max > 0
+                        && cur >= max
+                    {
+                        return VendorItemStatus::AmmoFull;
+                    }
+                } else if let (Some(reserves), Some(caps)) = (ammo_reserves, ammo_caps) {
+                    let fi = family_index(*family);
+                    if caps[fi] > 0 && reserves[fi] >= caps[fi] {
+                        return VendorItemStatus::AmmoFull;
+                    }
+                }
+            }
+            VendorItemKind::Health { .. } => {
+                if let Some((cur, max)) = health
+                    && cur.is_finite()
+                    && max.is_finite()
+                    && max > 0.0
+                    && cur >= max - 0.5
+                {
+                    return VendorItemStatus::HealthFull;
+                }
+            }
+            _ => {}
+        }
+        VendorItemStatus::Purchasable
+    }
+
+    /// Computes exact ammo-pack full-refill availability and cost for `item` (`04_real_vendor_ammo_buy.png`,
+    /// `VENDORS.md` §6), returning `None` for non-ammo rows.
+    pub fn ammo_refill_availability(
+        item: &VendorStockItem,
+        player_money: u32,
+        ammo_reserves: &[i32; 6],
+        ammo_caps: &[i32; 6],
+        grenade_counts: Option<(u32, u32)>,
+    ) -> Option<VendorAmmoRefillAvailability> {
+        let VendorItemKind::Ammo { family, amount } = &item.kind else {
+            return None;
+        };
+        let pack_amount = (*amount).max(1);
+        let pack_price = u32::try_from(item.price.max(0)).unwrap_or(u32::MAX);
+        let is_grenade = item.title.to_ascii_lowercase().contains("grenade");
+        let (current, max) = if is_grenade {
+            let (g_cur, g_max) = grenade_counts?;
+            (i32::try_from(g_cur).unwrap_or(i32::MAX), i32::try_from(g_max).unwrap_or(i32::MAX))
+        } else {
+            let fi = family_index(*family);
+            (ammo_reserves[fi].max(0), ammo_caps[fi].max(0))
+        };
+        let missing = (max - current).max(0);
+        let is_full = max <= 0 || missing == 0;
+        let packs_needed = if is_full {
+            0
+        } else {
+            u32::try_from(missing).unwrap_or(u32::MAX).div_ceil(pack_amount as u32)
+        };
+        let full_refill_cost = packs_needed.saturating_mul(pack_price);
+        let can_buy_one_pack = !item.sold_out && !is_full && player_money >= pack_price;
+        let can_afford_full_refill = !item.sold_out && !is_full && player_money >= full_refill_cost;
+        Some(VendorAmmoRefillAvailability {
+            current,
+            max,
+            pack_amount,
+            pack_price,
+            missing,
+            packs_needed,
+            full_refill_cost,
+            is_full,
+            can_buy_one_pack,
+            can_afford_full_refill,
+        })
+    }
+
+    /// Buys as many packs of the currently selected Ammo row as needed to top off its reserve pool
+    /// (clamped by available `player_money` and pool cap), returning `None` when closed or not on an Ammo row
+    /// (**UNVERIFIED** host convenience refill helper).
+    pub fn confirm_buy_full_ammo_refill(
+        &mut self,
+        ctx: &mut VendorTransactionContext<'_>,
+    ) -> Option<VendorConfirmOutcome> {
+        let m_idx = self.open_machine?;
+        if self.page != VendorPage::Buy {
+            return None;
+        }
+        let order = self.sorted_buy_indices(m_idx);
+        if order.is_empty() {
+            return None;
+        }
+        let raw_idx = order[self.selected_index.min(order.len() - 1)];
+        let item = self.machines.get(m_idx)?.stock.get(raw_idx)?.clone();
+        let VendorItemKind::Ammo { family, amount } = item.kind else {
+            return None;
+        };
+        if item.title.to_ascii_lowercase().contains("grenade") {
+            return self.confirm_buy(m_idx, ctx);
+        }
+        let avail = Self::ammo_refill_availability(
+            &item,
+            *ctx.player_money,
+            ctx.ammo_reserves,
+            ctx.ammo_caps,
+            None,
+        )?;
+        if item.sold_out {
+            let msg = "SOLD OUT".to_string();
+            self.set_toast(&msg, true);
+            return Some(VendorConfirmOutcome {
+                audio_cue: WorldAudioCue::VendorDenied,
+                toast: msg,
+                succeeded: false,
+                loadout_changed: false,
+                ammo_family_refilled: None,
+                health_changed: false,
+            });
+        }
+        if !avail.can_buy_one_pack {
+            let msg = if *ctx.player_money < avail.pack_price {
+                "INSUFFICIENT FUNDS".to_string()
+            } else {
+                "AMMO FULL".to_string()
+            };
+            self.set_toast(&msg, true);
+            return Some(VendorConfirmOutcome {
+                audio_cue: WorldAudioCue::VendorDenied,
+                toast: msg,
+                succeeded: false,
+                loadout_changed: false,
+                ammo_family_refilled: None,
+                health_changed: false,
+            });
+        }
+        let affordable_packs = if avail.pack_price == 0 {
+            avail.packs_needed
+        } else {
+            (*ctx.player_money / avail.pack_price).min(avail.packs_needed)
+        };
+        let packs_bought = affordable_packs.max(1);
+        let total_cost = packs_bought.saturating_mul(avail.pack_price);
+        *ctx.player_money = ctx.player_money.saturating_sub(total_cost);
+        let fi = family_index(family);
+        let added = i32::try_from(packs_bought)
+            .unwrap_or(i32::MAX)
+            .saturating_mul(amount.max(1));
+        ctx.ammo_reserves[fi] = ctx.ammo_reserves[fi].saturating_add(added).min(ctx.ammo_caps[fi]);
+        let msg = if packs_bought == 1 {
+            format!("BOUGHT {}", item.title)
+        } else {
+            format!("REFILLED {} (x{packs_bought}, -${total_cost})", item.title)
+        };
+        self.set_toast(&msg, false);
+        Some(VendorConfirmOutcome {
+            audio_cue: WorldAudioCue::VendorBuy,
+            toast: msg,
+            succeeded: true,
+            loadout_changed: false,
+            ammo_family_refilled: Some(family),
+            health_changed: false,
+        })
+    }
+
+    /// Builds [`VendorOverlayView`] with full BL2 `WillowVendingMachineBase.GetItemStatus` availability
+    /// (disabling ammo packs on full pools, Health Now! at full health, and equippables when backpack is full,
+    /// matching `04_real_vendor_ammo_buy.png` and `05_real_vendor_weapons_buy.png`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn overlay_view_with_player_state(
+        &self,
+        player_money: u32,
+        player_eridium: u32,
+        ammo_reserves: &[i32; 6],
+        ammo_caps: &[i32; 6],
+        grenade_counts: Option<(u32, u32)>,
+        health: (f32, f32),
+        loadout: Option<&crate::loadout::PlayLoadout>,
+        inventory: Option<&InventoryState>,
+    ) -> Option<VendorOverlayView> {
+        self.overlay_view_inner(
+            player_money,
+            player_eridium,
+            Some(ammo_reserves),
+            Some(ammo_caps),
+            grenade_counts,
+            Some(health),
+            loadout,
+            inventory,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn overlay_view_inner(
+        &self,
+        player_money: u32,
+        player_eridium: u32,
+        ammo_reserves: Option<&[i32; 6]>,
+        ammo_caps: Option<&[i32; 6]>,
+        grenade_counts: Option<(u32, u32)>,
+        health: Option<(f32, f32)>,
+        loadout: Option<&crate::loadout::PlayLoadout>,
+        inventory: Option<&InventoryState>,
+        enforce_full_item_status: bool,
+    ) -> Option<VendorOverlayView> {
         let m_idx = self.open_machine?;
         let machine = self.machines.get(m_idx)?;
         let countdown_text = format_countdown_mm_ss(self.reset_state.seconds_until_reset);
@@ -2199,16 +2579,33 @@ impl VendorsState {
                 let mut list = Vec::with_capacity(order.len());
                 for raw_idx in order {
                     let item = &machine.stock[raw_idx];
-                    let affordable = match (&item.kind, item.currency) {
-                        (VendorItemKind::BackpackSdu { .. }, VendorCurrency::Eridium) => {
-                            !item.sold_out
-                                && inventory.is_some_and(|inv| inv.capacity() < MAX_BACKPACK_CAPACITY)
-                                && i64::from(player_eridium) >= i64::from(item.price.max(0))
+                    let affordable = if enforce_full_item_status {
+                        let has_rolled_gear = self.rolled_gear_for(m_idx, raw_idx).is_some();
+                        self.item_purchase_status(
+                            item,
+                            has_rolled_gear,
+                            player_money,
+                            player_eridium,
+                            ammo_reserves,
+                            ammo_caps,
+                            grenade_counts,
+                            health,
+                            loadout,
+                            inventory,
+                        )
+                        .is_purchasable()
+                    } else {
+                        match (&item.kind, item.currency) {
+                            (VendorItemKind::BackpackSdu { .. }, VendorCurrency::Eridium) => {
+                                !item.sold_out
+                                    && inventory.is_some_and(|inv| inv.capacity() < MAX_BACKPACK_CAPACITY)
+                                    && i64::from(player_eridium) >= i64::from(item.price.max(0))
+                            }
+                            (_, VendorCurrency::Credits) => {
+                                !item.sold_out && i64::from(player_money) >= i64::from(item.price.max(0))
+                            }
+                            (_, VendorCurrency::Eridium) => false,
                         }
-                        (_, VendorCurrency::Credits) => {
-                            i64::from(player_money) >= i64::from(item.price.max(0))
-                        }
-                        (_, VendorCurrency::Eridium) => false,
                     };
                     let row = VendorRowView {
                         title: item.title.clone(),
@@ -2252,6 +2649,18 @@ impl VendorsState {
                     .into_iter()
                     .map(|raw_idx| {
                         let entry = &self.buy_back[raw_idx];
+                        let has_room = if enforce_full_item_status {
+                            match &entry.kind {
+                                BuyBackItemKind::Weapon(_) => {
+                                    let open_slot = loadout
+                                        .is_some_and(|lo| lo.slots.len() < MAX_LOADOUT_SLOTS);
+                                    open_slot || inventory.is_none_or(|inv| !inv.is_full())
+                                }
+                                BuyBackItemKind::Gear(_) => inventory.is_none_or(|inv| !inv.is_full()),
+                            }
+                        } else {
+                            true
+                        };
                         VendorRowView {
                             title: entry.title.clone(),
                             subtitle: entry.subtitle.clone(),
@@ -2261,7 +2670,8 @@ impl VendorsState {
                             currency_symbol: "$".to_string(),
                             featured: false,
                             sold_out: false,
-                            affordable: i64::from(player_money) >= i64::from(entry.monetary_value.max(0)),
+                            affordable: has_room
+                                && i64::from(player_money) >= i64::from(entry.monetary_value.max(0)),
                         }
                     })
                     .collect();
@@ -2399,6 +2809,24 @@ impl VendorsState {
 
     // -------------------------------------------------------------------------------------------- Batch Sell All Trash ([Del])
 
+    /// Counts eligible backpack `ItemMark::Junk` (`Trash`) items and computes their exact total
+    /// sell payout (strictly excluding equipped weapons/gear, Favorite items, and unmarked items).
+    pub fn trash_summary(inventory: &InventoryState) -> (usize, u32) {
+        let mut count = 0usize;
+        let mut payout_total = 0u32;
+        for item in &inventory.backpack {
+            if item.mark() != ItemMark::Junk {
+                continue;
+            }
+            let payout = sell_price(item.monetary_value().max(1), item.level() as i32)
+                .unwrap_or(1)
+                .max(1);
+            count += 1;
+            payout_total = payout_total.saturating_add(u32::try_from(payout).unwrap_or(0));
+        }
+        (count, payout_total)
+    }
+
     /// Sells EVERY backpack weapon & gear item marked as `ItemMark::Junk` (`Trash`) in one batch,
     /// strictly skipping equipped items, `Favorite`-marked items, and unmarked (`None`) items.
     ///
@@ -2428,7 +2856,8 @@ impl VendorsState {
                 .unwrap_or(1)
                 .max(1);
             let before = *player_money;
-            let next_money = capped_currency_amount(0, (*player_money as i32).saturating_add(payout));
+            let cur_money_i32 = (*player_money).min(i32::MAX as u32) as i32;
+            let next_money = capped_currency_amount(0, cur_money_i32.saturating_add(payout));
             *player_money = u32::try_from(next_money.max(0)).unwrap_or(*player_money);
             let gained = (*player_money).saturating_sub(before);
             total_cash_gained = total_cash_gained.saturating_add(gained);
@@ -2446,6 +2875,15 @@ impl VendorsState {
         if sold_count == 0 {
             self.set_toast("NO TRASH TO SELL", true);
             return (0, 0);
+        }
+
+        if self.page == VendorPage::Sell {
+            self.compare_active = false;
+            self.inspect_active = false;
+            self.inspect_target = None;
+            if self.selected_index >= inventory.backpack.len() && inventory.backpack.is_empty() {
+                self.selected_index = 0;
+            }
         }
 
         let item_word = if sold_count == 1 { "ITEM" } else { "ITEMS" };
@@ -3923,7 +4361,7 @@ fn build_weapon_compare_card_rows(slot: &LoadoutSlot) -> Vec<VendorCompareCardSt
         Some(n) => format!("{}x{n}", fmt_f(dmg, 0)),
         None => fmt_f(dmg, 0),
     };
-    vec![
+    let mut rows = vec![
         VendorCompareCardStatRow {
             label: "Damage".to_string(),
             display: dmg_display,
@@ -3954,7 +4392,40 @@ fn build_weapon_compare_card_rows(slot: &LoadoutSlot) -> Vec<VendorCompareCardSt
             icon: "weaponClipSize".to_string(),
             pellets: None,
         },
-    ]
+    ];
+    let elem = slot
+        .card_element
+        .as_deref()
+        .and_then(normalize_card_element);
+    let status_meta: Option<(Option<&'static str>, &'static str, &'static str)> = match elem.as_deref() {
+        Some("fire") => Some((Some("Burn Damage / sec."), "Ignite Chance", "elementFire")),
+        Some("shock") => Some((Some("Shock Damage / sec."), "Electrocute Chance", "elementShock")),
+        Some("corrosive") => Some((Some("Corrode Damage / sec."), "Corrode Chance", "elementCorrosive")),
+        Some("slag") => Some((None, "Chance to Slag", "elementSlag")),
+        _ => None,
+    };
+    if let Some((dps_label, chance_label, icon)) = status_meta {
+        if let (Some(label), Some(raw_dps)) = (
+            dps_label,
+            slot.card_status_dps.filter(|v| v.is_finite() && *v > 0.0),
+        ) {
+            rows.push(VendorCompareCardStatRow {
+                label: label.to_string(),
+                display: fmt_f(f64::from(raw_dps), 1),
+                icon: icon.to_string(),
+                pellets: None,
+            });
+        }
+        if let Some(raw_chance) = slot.card_status_chance.filter(|v| v.is_finite() && *v > 0.0) {
+            rows.push(VendorCompareCardStatRow {
+                label: chance_label.to_string(),
+                display: format!("{}%", fmt_f(f64::from(raw_chance), 1)),
+                icon: icon.to_string(),
+                pellets: None,
+            });
+        }
+    }
+    rows
 }
 
 /// Computes exact side-by-side stat deltas between `candidate` and `equipped` weapons across
@@ -4114,10 +4585,10 @@ pub const fn family_index(family: WeaponFamily) -> usize {
     }
 }
 
-/// Formats seconds remaining until shop restock as `MM:SS`.
+/// Formats seconds remaining until shop restock as `MM:SS`, clamped to `00:00..=99:59`.
 pub fn format_countdown_mm_ss(seconds: f32) -> String {
     let total = if seconds.is_finite() && seconds > 0.0 {
-        trunc_i32_f64(f64::from(seconds))
+        trunc_i32_f64(f64::from(seconds)).clamp(0, MAX_VENDOR_COUNTDOWN_SECONDS)
     } else {
         0
     };
@@ -4129,7 +4600,7 @@ pub fn format_countdown_mm_ss(seconds: f32) -> String {
 /// Computes the exact BL2 non-weapon item `MonetaryValue` (`VENDORS.md` §6: `trunc(part_total * 1.12^level * base_cost)`).
 pub fn bl2_non_weapon_monetary_value(level: i32, base_cost: f64, part_total: f64) -> i32 {
     let lvl = f64::from(level.clamp(1, 80));
-    let val = trunc_i32_f64(part_total * pow_f64(1.12, lvl) * base_cost);
+    let val = trunc_i32_f64(part_total * pow_f64(BL2_ECONOMY_LEVEL_SCALER, lvl) * base_cost);
     val.max(1)
 }
 
@@ -4141,6 +4612,18 @@ pub fn bl2_sanctuary_buy_price(monetary_value: i32, item_level: i32) -> i32 {
     capped_currency_amount(0, raw).max(1)
 }
 
+/// Exact BL2 Sanctuary shop buy-to-sell markup ratio at `item_level` (`level * 0.14 + 4.1`, confirmed 79/79 live in
+/// `VENDORS.md` §3; e.g. `5.22x` at Level 8 Sanctuary).
+pub fn bl2_buy_to_sell_ratio(item_level: i32) -> f32 {
+    Markup::SANCTUARY_LIVE.at(item_level.clamp(1, 80))
+}
+
+/// Exact BL2 player sell / buy-back value (`1.0x` of `MonetaryValue`, zero vendor discount or markup;
+/// `NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md` §3.2).
+pub fn bl2_sell_price_for_value(monetary_value: i32) -> i32 {
+    sell_price(monetary_value.max(1), 1).unwrap_or(monetary_value.max(1)).max(1)
+}
+
 /// Human-readable Sanctuary vending machine name for each [`ShopKind`].
 pub const fn vendor_display_name(kind: ShopKind) -> &'static str {
     match kind {
@@ -4149,6 +4632,33 @@ pub const fn vendor_display_name(kind: ShopKind) -> &'static str {
         ShopKind::Health => "Dr. Zed's Meds",
         ShopKind::BlackMarket => "Crazy Earl's Black Market",
         _ => "Vending Machine",
+    }
+}
+
+/// Canonical uppercase Borderlands 2 vendor machine header banner for each [`ShopKind`]
+/// (`MARCUS MUNITIONS`, `AMMO DUMP`, `ZED'S MEDS`, `BLACK MARKET`).
+pub const fn vendor_banner_title(kind: ShopKind) -> &'static str {
+    match kind {
+        ShopKind::Weapons => "MARCUS MUNITIONS",
+        ShopKind::Items => "AMMO DUMP",
+        ShopKind::Health => "ZED'S MEDS",
+        ShopKind::BlackMarket => "BLACK MARKET",
+        _ => "VENDING MACHINE",
+    }
+}
+
+/// Live-confirmed BL2 Ammo Dump card body line (`04_real_vendor_ammo_buy.png`, `VENDORS.md` §6).
+fn bl2_ammo_pack_description(family: WeaponFamily, amount: i32, is_grenade: bool) -> String {
+    if is_grenade {
+        return format!("Contains {amount} Grenades.");
+    }
+    match family {
+        WeaponFamily::Pistol => format!("Contains {amount} Pistol bullets."),
+        WeaponFamily::Smg => format!("Contains {amount} SMG bullets."),
+        WeaponFamily::AssaultRifle => format!("Contains {amount} Assault Rifle bullets."),
+        WeaponFamily::Shotgun => format!("Contains {amount} Shotgun shells."),
+        WeaponFamily::SniperRifle => format!("Contains {amount} Sniper Rifle bullets."),
+        WeaponFamily::Launcher => format!("Contains {amount} Rockets."),
     }
 }
 
@@ -4262,9 +4772,9 @@ pub fn roll_stock_for_kind(
                 let mv = bl2_non_weapon_monetary_value(lvl, base_cost, 1.0);
                 stock.push(VendorStockItem {
                     title: format!("{name} (+{amount})"),
-                    subtitle: format!("REFILLS {amount} {} ROUNDS", family.label().to_ascii_uppercase()),
+                    subtitle: bl2_ammo_pack_description(family, amount, false),
                     rarity_name: "Common".to_string(),
-                    rarity_color: [0.20, 0.96, 0.35],
+                    rarity_color: rarity_color_for_band("Common"),
                     item_level: lvl,
                     monetary_value: mv,
                     price: bl2_sanctuary_buy_price(mv, lvl),
@@ -4818,16 +5328,12 @@ pub fn stock_item_from_rolled_gear(gear: &GearItem, featured: bool) -> VendorSto
 pub fn stock_item_from_ammo_spec(spec: AmmoShopSpec, item_level: i32, featured: bool) -> VendorStockItem {
     let lvl = item_level.clamp(1, 80);
     let mv = bl2_non_weapon_monetary_value(lvl, spec.base_cost, 1.0);
-    let subtitle = if spec.is_grenade {
-        format!("REFILLS {} GRENADES", spec.amount)
-    } else {
-        format!("REFILLS {} {} ROUNDS", spec.amount, spec.family.label().to_ascii_uppercase())
-    };
+    let subtitle = bl2_ammo_pack_description(spec.family, spec.amount, spec.is_grenade);
     VendorStockItem {
         title: format!("{} (+{})", spec.name, spec.amount),
         subtitle,
         rarity_name: "Common".to_string(),
-        rarity_color: [0.20, 0.96, 0.35],
+        rarity_color: rarity_color_for_band("Common"),
         item_level: lvl,
         monetary_value: mv,
         price: bl2_sanctuary_buy_price(mv, lvl),
@@ -6001,13 +6507,20 @@ fn build_vendor_gear_item(kind: GearSlotKind, rolled: Rolled, data: &RollData) -
         }
     }
     let monetary_value = monetary_value.unwrap_or_else(|| {
+        // Package-confirmed `VENDORS.md` §6 rarity part totals (Shields/ClassMods: 0.96/1.6/2.6/3.6/5.6;
+        // Grenade Mods: 0.9216/1.536/2.496/3.456/5.376 = 0.96x two-part modifier).
         let mult = part_total.filter(|v| v.is_finite() && *v > 0.0).unwrap_or_else(|| {
-            match rarity_name.to_ascii_lowercase().as_str() {
+            let base_rarity = match rarity_name.to_ascii_lowercase().as_str() {
                 "uncommon" | "green" => 1.6,
-                "rare" | "blue" => 2.4,
-                "epic" | "veryrare" | "very_rare" | "purple" => 3.4,
-                "legendary" | "orange" | "seraph" | "pearlescent" => 5.0,
-                _ => 1.0,
+                "rare" | "blue" => 2.6,
+                "epic" | "veryrare" | "very_rare" | "purple" => 3.6,
+                "legendary" | "orange" | "seraph" | "pearlescent" => 5.6,
+                _ => 0.96,
+            };
+            if kind == GearSlotKind::GrenadeMod {
+                base_rarity * 0.96
+            } else {
+                base_rarity
             }
         });
         bl2_non_weapon_monetary_value(level as i32, base_cost, mult)
@@ -6020,6 +6533,7 @@ fn build_vendor_gear_item(kind: GearSlotKind, rolled: Rolled, data: &RollData) -
         "legendary" | "orange" | "seraph" | "pearlescent" => 1.55,
         _ => 1.0,
     };
+    let combat_level_scale = pow_f64(1.13, f64::from(level));
 
     let stats_rows: Vec<GearStatRow> = match kind {
         GearSlotKind::Shield => {
@@ -6035,10 +6549,11 @@ fn build_vendor_gear_item(kind: GearSlotKind, rolled: Rolled, data: &RollData) -
                     (0.0, 0.0, 0.0)
                 };
             if !cap.is_finite() || cap <= 0.0 {
-                cap = (120.0 + f64::from(level) * 24.0) * rarity_mult;
+                // Exponential `1.13^level` fallback matching Sanctuary live shield scaling (`UNVERIFIED`).
+                cap = 95.0 * combat_level_scale * rarity_mult;
             }
             if !rate.is_finite() || rate <= 0.0 {
-                rate = (20.0 + f64::from(level) * 3.8) * rarity_mult;
+                rate = 14.0 * combat_level_scale * rarity_mult;
             }
             if !delay.is_finite() || delay <= 0.0 {
                 delay = (3.4 - (rarity_mult - 1.0) * 1.2).max(1.2);
@@ -6067,9 +6582,11 @@ fn build_vendor_gear_item(kind: GearSlotKind, rolled: Rolled, data: &RollData) -
             ]
         }
         GearSlotKind::GrenadeMod => {
-            let dmg = card_round_ceil(((48.0 + f64::from(level) * 18.0) * rarity_mult) as f32);
-            let radius = card_round_ceil((420.0 + (rarity_mult - 1.0) * 120.0) as f32);
-            let fuse = card_round_half_up((1.9 - (rarity_mult - 1.0) * 0.6).max(0.5) as f32, 1);
+            // `100.0 * 1.13^level` matches live Sanctuary GameStage 8 `WillowGrenadeMod` base damage
+            // (`265.84442`, `sanctuary_wave_de_ground_truth.json`; fallback rarity/radius/fuse `UNVERIFIED`).
+            let dmg = card_round_ceil((100.0 * combat_level_scale * rarity_mult) as f32);
+            let radius = card_round_ceil((506.0 + (rarity_mult - 1.0) * 132.0) as f32);
+            let fuse = card_round_half_up((2.2 - (rarity_mult - 1.0) * 0.6).max(0.5) as f32, 1);
             vec![
                 GearStatRow::new("damage", "Grenade Damage", dmg, fmt_f(f64::from(dmg), 0), 0, Some(true)),
                 GearStatRow::new(
@@ -6893,5 +7410,538 @@ mod vending_visuals_tests {
         assert!(px[10] > px[8] && px[10] > px[9], "Zone C should be blue-dominant: {:?}", &px[8..12]);
         // x=3 -> unmasked stays white (255, 255, 255)
         assert_eq!(&px[12..15], &[255, 255, 255]);
+    }
+}
+
+#[cfg(test)]
+mod p5_06_vendor_ground_truth_parity_tests {
+    use super::*;
+
+    fn synthetic_machine_with_stock(kind: ShopKind, level: i32) -> VendorMachine {
+        let lv = u32::try_from(level.max(1)).unwrap_or(1);
+        let weapon_pool = vec![
+            LoadoutSlot::new(
+                "Synth Rifle",
+                "Dahl",
+                WeaponFamily::AssaultRifle,
+                "Common",
+                lv,
+                WeaponStats::new(45.0, 0.2, Some(1.0), Some(5000.0)),
+                crate::loadout::GestaltParts::default(),
+            ),
+            LoadoutSlot::new(
+                "Synth Sniper",
+                "Dahl",
+                WeaponFamily::SniperRifle,
+                "Uncommon",
+                lv,
+                WeaponStats::new(88.0, 0.192, Some(1.0), Some(9000.0)),
+                crate::loadout::GestaltParts::default(),
+            ),
+        ];
+        let loc = [100.0, 0.0, 0.0];
+        let rotation = Rotator { pitch: 0, yaw: 0, roll: 0 };
+        let affine = FramePlacement::new(loc, rotation, 1.0, [1.0; 3])
+            .affine()
+            .unwrap_or(crate::frame::Affine::IDENTITY);
+        let (world_min, world_max) = transform_aabb(VENDOR_LOCAL_MIN, VENDOR_LOCAL_MAX, &affine);
+        VendorMachine {
+            id: format!("SynthVendor_{kind:?}"),
+            point: format!("TheWorld.PersistentLevel.SynthVendor_{kind:?}"),
+            kind,
+            display_name: vendor_display_name(kind).to_string(),
+            location: loc,
+            rotation,
+            world_min,
+            world_max,
+            stock: roll_stock_for_kind(kind, level, 0, &weapon_pool),
+            restock_count: 0,
+        }
+    }
+
+    #[test]
+    fn vendor_banner_titles_match_all_four_real_bl2_machine_banners() {
+        assert_eq!(vendor_banner_title(ShopKind::Weapons), "MARCUS MUNITIONS");
+        assert_eq!(vendor_banner_title(ShopKind::Items), "AMMO DUMP");
+        assert_eq!(vendor_banner_title(ShopKind::Health), "ZED'S MEDS");
+        assert_eq!(vendor_banner_title(ShopKind::BlackMarket), "BLACK MARKET");
+
+        for (kind, expected) in [
+            (ShopKind::Weapons, "MARCUS MUNITIONS"),
+            (ShopKind::Items, "AMMO DUMP"),
+            (ShopKind::Health, "ZED'S MEDS"),
+            (ShopKind::BlackMarket, "BLACK MARKET"),
+        ] {
+            let m = synthetic_machine_with_stock(kind, 8);
+            assert_eq!(m.banner_title(), expected);
+        }
+    }
+
+    #[test]
+    fn sanctuary_buy_sell_ratios_level_scaling_and_fallback_gear_parity() {
+        // Confirmed BL2 Sanctuary economy constants & level scaling (`VENDORS.md` §3 & §6).
+        assert!((BL2_ECONOMY_LEVEL_SCALER - 1.12).abs() < 1e-12);
+        assert!((BL2_VENDOR_MARKUP_BASE - 4.1).abs() < 1e-6);
+        assert!((BL2_VENDOR_MARKUP_PER_LEVEL - 0.14).abs() < 1e-6);
+        assert_eq!(MAX_VENDOR_CREDITS_CAP, 99_999_999);
+        assert_eq!(MAX_VENDOR_ERIDIUM_CAP, 500);
+
+        assert!((bl2_buy_to_sell_ratio(1) - 4.24).abs() < 1e-5);
+        assert!((bl2_buy_to_sell_ratio(8) - 5.22).abs() < 1e-5);
+        assert!((bl2_buy_to_sell_ratio(50) - 11.10).abs() < 1e-4);
+        assert!((bl2_buy_to_sell_ratio(80) - 15.30).abs() < 1e-4);
+
+        // Live Sanctuary Level 8 price checks (`04` AR ammo mv=2 -> $10; `05` sniper mv=161 -> $840).
+        assert_eq!(shop_price(2, Markup::SANCTUARY_LIVE.at(8)).unwrap(), 10);
+        assert_eq!(shop_price(161, Markup::SANCTUARY_LIVE.at(8)).unwrap(), 840);
+        assert_eq!(bl2_sanctuary_buy_price(2, 8), 10);
+        assert_eq!(bl2_sanctuary_buy_price(161, 8), 840);
+        assert_eq!(bl2_sell_price_for_value(2), 2);
+        assert_eq!(bl2_sell_price_for_value(161), 161);
+        assert_eq!(sell_price(161, 8).unwrap(), 161);
+        assert_eq!(bl2_sell_price_for_value(0), 1);
+
+        // Non-weapon economy formula (`VENDORS.md` §6: `trunc(part_total * 1.12^level * base_cost)`)
+        // across rarity tiers & Grenade Mod 0.96x two-part modifier, plus lv 8 Ammo Dump pricing.
+        assert_eq!(bl2_non_weapon_monetary_value(8, 0.9, 1.0), 2);
+        let mv_shield_common = bl2_non_weapon_monetary_value(8, 28.0, 0.96);
+        let mv_shield_uncommon = bl2_non_weapon_monetary_value(8, 28.0, 1.6);
+        let mv_shield_rare = bl2_non_weapon_monetary_value(8, 28.0, 2.6);
+        let mv_gmod_common = bl2_non_weapon_monetary_value(8, 25.0, 0.96 * 0.96);
+        assert!(mv_shield_common < mv_shield_uncommon && mv_shield_uncommon < mv_shield_rare);
+        assert!(mv_gmod_common < mv_shield_common);
+        assert!(bl2_sanctuary_buy_price(mv_shield_common, 8) < bl2_sanctuary_buy_price(mv_shield_uncommon, 8));
+        // Confirm exponential 1.13^8 combat scaling constant matches Sanctuary live lv 8 baseline (`265.84442` -> 266).
+        let expected_gmod_dmg = card_round_ceil((100.0_f64 * ow_core::num::pow_f64(1.13, 8.0)) as f32);
+        assert_eq!(expected_gmod_dmg as i32, 266);
+    }
+
+    #[test]
+    fn ammo_dump_common_white_rarity_descriptions_and_full_refill_availability() {
+        let ammo_machine = synthetic_machine_with_stock(ShopKind::Items, 8);
+        let white = rarity_color_for_band("Common");
+        let ammo_rows: Vec<&VendorStockItem> = ammo_machine
+            .stock
+            .iter()
+            .filter(|item| matches!(item.kind, VendorItemKind::Ammo { .. }))
+            .collect();
+        assert_eq!(ammo_rows.len(), 6, "fallback Ammo Dump stocks all 6 bullet families");
+        let grenade_item = stock_item_from_ammo_spec(GRENADE_AMMO_SPEC, 8, false);
+        for row in ammo_rows.iter().copied().chain(std::iter::once(&grenade_item)) {
+            assert_eq!(row.rarity_name, "Common");
+            assert_eq!(
+                row.rarity_color, white,
+                "ammo row '{}' must use white Common rarity color, not green",
+                row.title
+            );
+            assert!(
+                row.subtitle.starts_with("Contains "),
+                "ammo row '{}' subtitle should match BL2 wording, got '{}'",
+                row.title,
+                row.subtitle
+            );
+        }
+
+        // Exact Sanctuary Level 8 ammo pools (`family_index`: 0=Pistol, 1=SMG, 2=AR, 3=Shotgun,
+        // 4=Sniper, 5=Launcher; Pistol 178/200, SMG 360/360, AR 280/280, Shotgun 80/80,
+        // Sniper 48/48, Rocket 0/12, Grenade 3/3).
+        let caps = [200, 360, 280, 80, 48, 12];
+        let reserves = [178, 360, 280, 80, 48, 0];
+        let pistol_item = (*ammo_rows
+            .iter()
+            .find(|r| r.title.starts_with("Pistol Ammo"))
+            .expect("Pistol Ammo row"))
+        .clone();
+        let ar_item = (*ammo_rows
+            .iter()
+            .find(|r| r.title.starts_with("Assault Rifle Ammo"))
+            .expect("AR Ammo row"))
+        .clone();
+        assert_eq!(ar_item.subtitle, "Contains 54 Assault Rifle bullets.");
+        assert_eq!(grenade_item.subtitle, "Contains 3 Grenades.");
+        assert_eq!(ar_item.price, 10);
+
+        let ar_avail =
+            VendorsState::ammo_refill_availability(&ar_item, 2715, &reserves, &caps, Some((3, 3)))
+                .expect("AR availability");
+        assert!(ar_avail.is_full);
+        assert_eq!(ar_avail.missing, 0);
+        assert_eq!(ar_avail.packs_needed, 0);
+        assert!(!ar_avail.can_buy_one_pack);
+        assert!(!ar_avail.can_afford_full_refill);
+
+        let pistol_avail = VendorsState::ammo_refill_availability(
+            &pistol_item,
+            2715,
+            &reserves,
+            &caps,
+            Some((3, 3)),
+        )
+        .expect("Pistol availability");
+        assert!(!pistol_avail.is_full);
+        assert_eq!(pistol_avail.missing, 22);
+        assert_eq!(pistol_avail.packs_needed, 1);
+        assert!(pistol_avail.can_buy_one_pack);
+        assert!(pistol_avail.can_afford_full_refill);
+
+        let gren_avail = VendorsState::ammo_refill_availability(
+            &grenade_item,
+            2715,
+            &reserves,
+            &caps,
+            Some((3, 3)),
+        )
+        .expect("Grenade availability");
+        assert!(gren_avail.is_full);
+        assert!(!gren_avail.can_buy_one_pack);
+
+        // Multi-pack full refill helper: Pistol `0/200` with pack size 54 -> 4 packs needed!
+        let pistol_price = pistol_item.price as u32;
+        let pistol_idx = ammo_machine
+            .stock
+            .iter()
+            .position(|r| r.title.starts_with("Pistol Ammo"))
+            .unwrap();
+        drop(ammo_rows);
+        let mut state = VendorsState::from_machines(vec![ammo_machine], 20.0, 8, Vec::new());
+        assert_eq!(state.open_index(0), Some(WorldAudioCue::VendorOpen));
+        state.selected_index = pistol_idx;
+        let mut money = 2715u32;
+        let mut eridium = 0u32;
+        let mut health = 210.0f32;
+        let mut live_reserves = [0, 360, 280, 80, 48, 0];
+        let mut ctx = VendorTransactionContext {
+            player_money: &mut money,
+            player_eridium: &mut eridium,
+            player_health: &mut health,
+            player_max_health: 210.0,
+            ammo_reserves: &mut live_reserves,
+            ammo_caps: &caps,
+            loadout: None,
+            inventory: None,
+        };
+        let out = state
+            .confirm_buy_full_ammo_refill(&mut ctx)
+            .expect("full refill outcome");
+        assert!(out.succeeded);
+        assert_eq!(live_reserves[0], 200);
+        assert_eq!(money, 2715 - 4 * pistol_price);
+
+        // Second full-refill attempt when already capped is denied cleanly with "AMMO FULL".
+        let mut ctx2 = VendorTransactionContext {
+            player_money: &mut money,
+            player_eridium: &mut eridium,
+            player_health: &mut health,
+            player_max_health: 210.0,
+            ammo_reserves: &mut live_reserves,
+            ammo_caps: &caps,
+            loadout: None,
+            inventory: None,
+        };
+        let denied = state
+            .confirm_buy_full_ammo_refill(&mut ctx2)
+            .expect("denied refill outcome");
+        assert!(!denied.succeeded);
+        assert_eq!(denied.toast, "AMMO FULL");
+    }
+
+    #[test]
+    fn item_purchase_status_precedence_and_overlay_view_with_player_state() {
+        let wpn_machine = synthetic_machine_with_stock(ShopKind::Weapons, 8);
+        let ammo_machine = synthetic_machine_with_stock(ShopKind::Items, 8);
+        let zed_machine = synthetic_machine_with_stock(ShopKind::Health, 8);
+        let mut state = VendorsState::from_machines(
+            vec![wpn_machine, ammo_machine, zed_machine],
+            20.0,
+            8,
+            Vec::new(),
+        );
+
+        let mk_slot = |name: &str| {
+            LoadoutSlot::new(
+                name,
+                "Dahl",
+                WeaponFamily::Pistol,
+                "Common",
+                8,
+                WeaponStats::new(35.0, 0.25, Some(1.0), Some(4000.0)),
+                crate::loadout::GestaltParts::default(),
+            )
+        };
+        let mut loadout = PlayLoadout::new(vec![
+            mk_slot("Slot 1"),
+            mk_slot("Slot 2"),
+            mk_slot("Slot 3"),
+            mk_slot("Slot 4"),
+        ]);
+        let mut inv = InventoryState::new();
+        inv.capacity = 2;
+        assert!(inv.add_weapon_to_backpack(mk_slot("Pack 1")).is_ok());
+        assert!(inv.add_weapon_to_backpack(mk_slot("Pack 2")).is_ok());
+        assert!(inv.is_full());
+
+        let caps = [200, 360, 280, 80, 48, 12];
+        let reserves = [178, 360, 280, 80, 48, 0];
+
+        // 1. Precedence: `SoldOut` > `BackpackFull` > `InsufficientFunds` > `AmmoFull`/`HealthFull`.
+        let mut wpn_item = state.machines[0].stock[0].clone();
+        wpn_item.price = 500;
+        assert_eq!(
+            state.item_purchase_status(
+                &wpn_item,
+                false,
+                0,
+                0,
+                Some(&reserves),
+                Some(&caps),
+                Some((3, 3)),
+                Some((210.0, 210.0)),
+                Some(&loadout),
+                Some(&inv),
+            ),
+            VendorItemStatus::BackpackFull,
+            "BackpackFull must take precedence over InsufficientFunds (matching BL2 GetItemStatus)"
+        );
+        wpn_item.sold_out = true;
+        assert_eq!(
+            state.item_purchase_status(
+                &wpn_item,
+                false,
+                0,
+                0,
+                Some(&reserves),
+                Some(&caps),
+                Some((3, 3)),
+                Some((210.0, 210.0)),
+                Some(&loadout),
+                Some(&inv),
+            ),
+            VendorItemStatus::SoldOut
+        );
+
+        let ar_item = state.machines[1]
+            .stock
+            .iter()
+            .find(|r| r.title.starts_with("Assault Rifle Ammo"))
+            .unwrap()
+            .clone();
+        assert_eq!(
+            state.item_purchase_status(
+                &ar_item,
+                false,
+                0,
+                0,
+                Some(&reserves),
+                Some(&caps),
+                Some((3, 3)),
+                Some((210.0, 210.0)),
+                Some(&loadout),
+                Some(&inv),
+            ),
+            VendorItemStatus::InsufficientFunds,
+            "InsufficientFunds must take precedence over AmmoFull"
+        );
+        assert_eq!(
+            state.item_purchase_status(
+                &ar_item,
+                false,
+                2715,
+                0,
+                Some(&reserves),
+                Some(&caps),
+                Some((3, 3)),
+                Some((210.0, 210.0)),
+                Some(&loadout),
+                Some(&inv),
+            ),
+            VendorItemStatus::AmmoFull
+        );
+
+        let health_item = state.machines[2]
+            .stock
+            .iter()
+            .find(|r| matches!(r.kind, VendorItemKind::Health { .. }))
+            .unwrap()
+            .clone();
+        assert_eq!(
+            state.item_purchase_status(
+                &health_item,
+                false,
+                2715,
+                0,
+                Some(&reserves),
+                Some(&caps),
+                Some((3, 3)),
+                Some((210.0, 210.0)),
+                Some(&loadout),
+                Some(&inv),
+            ),
+            VendorItemStatus::HealthFull
+        );
+        assert_eq!(
+            state.item_purchase_status(
+                &health_item,
+                false,
+                2715,
+                0,
+                Some(&reserves),
+                Some(&caps),
+                Some((3, 3)),
+                Some((145.0, 210.0)),
+                Some(&loadout),
+                Some(&inv),
+            ),
+            VendorItemStatus::Purchasable
+        );
+
+        // 2. `overlay_view_with_player_state` projects exact availability onto `VendorRowView::affordable`.
+        assert_eq!(state.open_index(1), Some(WorldAudioCue::VendorOpen));
+        let ammo_view = state
+            .overlay_view_with_player_state(
+                2715,
+                0,
+                &reserves,
+                &caps,
+                Some((3, 3)),
+                (210.0, 210.0),
+                Some(&loadout),
+                Some(&inv),
+            )
+            .expect("ammo overlay view");
+        let ar_row = ammo_view
+            .rows
+            .iter()
+            .find(|r| r.title.starts_with("Assault Rifle Ammo"))
+            .unwrap();
+        let pistol_row = ammo_view
+            .rows
+            .iter()
+            .find(|r| r.title.starts_with("Pistol Ammo"))
+            .unwrap();
+        assert!(!ar_row.affordable, "full AR ammo must be marked unavailable");
+        assert!(pistol_row.affordable, "partial Pistol ammo must stay purchasable");
+
+        // 3. `confirm_buy` on Weapons with full loadout + full backpack + $0 reports "BACKPACK FULL".
+        assert_eq!(state.open_index(0), Some(WorldAudioCue::VendorOpen));
+        let mut money = 0u32;
+        let mut eridium = 0u32;
+        let mut hp = 210.0f32;
+        let mut live_res = reserves;
+        let mut ctx = VendorTransactionContext {
+            player_money: &mut money,
+            player_eridium: &mut eridium,
+            player_health: &mut hp,
+            player_max_health: 210.0,
+            ammo_reserves: &mut live_res,
+            ammo_caps: &caps,
+            loadout: Some(&mut loadout),
+            inventory: Some(&mut inv),
+        };
+        let buy_out = state.confirm(&mut ctx).expect("weapon confirm outcome");
+        assert!(!buy_out.succeeded);
+        assert_eq!(buy_out.toast, "BACKPACK FULL");
+    }
+
+    #[test]
+    fn weapon_compare_arrows_elemental_rows_sell_all_trash_and_countdown_clamp() {
+        // 1. 5-stat weapon comparison arrows (high-damage fast-firing shotgun vs fire sniper).
+        let mut eq_stats = WeaponStats::new(42.0, 0.02808, Some(7.0), Some(4000.0));
+        eq_stats.spread_degrees = 5.69231;
+        eq_stats.reload_time = Some(1.11119);
+        eq_stats.clip_size = Some(2);
+        let equipped = LoadoutSlot::new(
+            "Synth Shotgun",
+            "Jakobs",
+            WeaponFamily::Shotgun,
+            "Uncommon",
+            8,
+            eq_stats,
+            crate::loadout::GestaltParts::default(),
+        );
+
+        let mut cand_stats = WeaponStats::new(88.0, 1.0 / 5.2, Some(1.0), Some(9000.0));
+        cand_stats.spread_degrees = 0.5;
+        cand_stats.reload_time = Some(4.2);
+        cand_stats.clip_size = Some(6);
+        let mut candidate = LoadoutSlot::new(
+            "Synth Fire Sniper",
+            "Dahl",
+            WeaponFamily::SniperRifle,
+            "Uncommon",
+            8,
+            cand_stats,
+            crate::loadout::GestaltParts::default(),
+        );
+        candidate.card_element = Some("Fire".to_string());
+        candidate.card_status_dps = Some(21.3);
+        candidate.card_status_chance = Some(30.0);
+
+        let deltas = compare_weapon_slots(&candidate, &equipped);
+        let kind_for = |k: &str| {
+            deltas
+                .iter()
+                .find(|d| d.key == k)
+                .map(|d| d.delta_kind)
+                .unwrap_or(VendorStatDeltaKind::None)
+        };
+        assert_eq!(kind_for("damage"), VendorStatDeltaKind::Worse);
+        assert_eq!(kind_for("accuracy"), VendorStatDeltaKind::Better);
+        assert_eq!(kind_for("fire_rate"), VendorStatDeltaKind::Worse);
+        assert_eq!(kind_for("reload_speed"), VendorStatDeltaKind::Worse);
+        assert_eq!(kind_for("magazine_size"), VendorStatDeltaKind::Better);
+
+        let rows = build_weapon_compare_card_rows(&candidate);
+        assert!(rows.iter().any(|r| {
+            r.label == "Burn Damage / sec." && r.display == "21.3" && r.icon == "elementFire"
+        }));
+        assert!(rows.iter().any(|r| {
+            r.label == "Ignite Chance" && r.display == "30.0%" && r.icon == "elementFire"
+        }));
+
+        // 2. `trash_summary` + `sell_all_trash` clears stale Sell-tab Compare/Inspect state.
+        let mut junk_wpn = candidate.clone();
+        junk_wpn.monetary_value = 120;
+        let mut fav_wpn = equipped.clone();
+        fav_wpn.monetary_value = 250;
+        let mut inv = InventoryState::new();
+        inv.capacity = 12;
+        assert!(inv.add_weapon_to_backpack(junk_wpn).is_ok());
+        assert!(inv.add_weapon_to_backpack(fav_wpn).is_ok());
+        inv.backpack[0].set_mark(ItemMark::Junk);
+        inv.backpack[1].set_mark(ItemMark::Favorite);
+
+        let (trash_count, trash_payout) = VendorsState::trash_summary(&inv);
+        assert_eq!(trash_count, 1);
+        assert_eq!(trash_payout, 120);
+
+        let loadout = PlayLoadout::new(vec![equipped]);
+        let mut state = VendorsState::from_machines(
+            vec![synthetic_machine_with_stock(ShopKind::Weapons, 8)],
+            20.0,
+            8,
+            Vec::new(),
+        );
+        assert_eq!(state.open_index(0), Some(WorldAudioCue::VendorOpen));
+        state.set_page(VendorPage::Sell);
+        assert!(state.toggle_compare(Some(&loadout), Some(&inv)));
+        assert!(state.is_compare_active());
+
+        let mut money = 500u32;
+        let (sold, gained) = state.sell_all_trash(&mut money, &mut inv);
+        assert_eq!((sold, gained), (1, 120));
+        assert_eq!(money, 620);
+        assert_eq!(inv.backpack.len(), 1);
+        assert_eq!(inv.backpack[0].mark(), ItemMark::Favorite);
+        assert!(
+            !state.is_compare_active(),
+            "Sell-tab Compare mode must reset when Sell All Trash removes items"
+        );
+        assert_eq!(state.buy_back_entries().len(), 1);
+
+        // 3. Countdown clamping (`00:00`..=`99:59`).
+        assert_eq!(format_countdown_mm_ss(-5.0), "00:00");
+        assert_eq!(format_countdown_mm_ss(1184.0), "19:44");
+        assert_eq!(format_countdown_mm_ss(1180.0), "19:40");
+        assert_eq!(format_countdown_mm_ss(12_000.0), "99:59");
     }
 }

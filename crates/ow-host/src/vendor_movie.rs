@@ -125,8 +125,14 @@ const VENDOR_CARD_SHIFT_X: f64 = -170.0;
 /// equipped Compare Card sits cleanly side-by-side without overlapping `mainCard` (`UNVERIFIED`).
 const VENDOR_COMPARE_CARD_OFFSET_X: f64 = -335.0;
 
-/// Maximum Credits value pushed into `vendingMachine.credits` (`digit1..digit8`; `UNVERIFIED`).
+/// Maximum Credits value pushed into `vendingMachine.credits` (`digit1..digit8`;
+/// `WillowInventory.GetCappedCurrencyAmount(0, ...) = 99_999_999`).
 pub const MAX_VENDOR_DISPLAY_CREDITS: u32 = 99_999_999;
+
+/// Maximum Eridium value pushed into `vendingMachine.eridium`
+/// (`WillowInventory.GetCappedCurrencyAmount(1, ...) = 500`,
+/// `NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md` §3.2).
+pub const MAX_VENDOR_DISPLAY_ERIDIUM: u32 = 500;
 
 /// Opacity (`_alpha`) applied to `ring` and `scanlines` (`UNVERIFIED` host calibration).
 const VENDOR_RING_ALPHA: f64 = 32.0;
@@ -136,8 +142,10 @@ const VENDOR_SCANLINES_ALPHA: f64 = 9.0;
 const UNAFFORDABLE_ROW_ALPHA: f64 = 45.0;
 
 /// Universal footer tooltip text colour and size (`#A4E8F3` at `SIZE="15"`, matching StatusMenu;
-/// layout inside VendingMachineInterface remains `UNVERIFIED`).
+/// dimmed action colour `#707C84` for unpurchasable `[Enter] Purchase` as observed on
+/// `04_real_vendor_ammo_buy.png` & `05_real_vendor_weapons_buy.png`; hex values `UNVERIFIED`).
 const TOOLTIP_COLOR: &str = "#A4E8F3";
+const TOOLTIP_DISABLED_COLOR: &str = "#707C84";
 const TOOLTIP_SIZE: u32 = 15;
 
 /// `ItemCard` stat & fun-stats calibration matching `inventory_movie.rs` / `item_card.js`
@@ -192,7 +200,29 @@ impl VendorShopTheme {
         }
     }
 
-    /// Infers the shop theme from `VendorOverlayView::shop_kind_label` (`UNVERIFIED` host mapping).
+    /// Canonical uppercase Borderlands 2 vendor machine banner (`MARCUS MUNITIONS`, `AMMO DUMP`,
+    /// `ZED'S MEDS`, `BLACK MARKET`).
+    pub const fn banner_title(self) -> &'static str {
+        match self {
+            VendorShopTheme::Weapons => "MARCUS MUNITIONS",
+            VendorShopTheme::Ammo => "AMMO DUMP",
+            VendorShopTheme::Health => "ZED'S MEDS",
+            VendorShopTheme::BlackMarket => "BLACK MARKET",
+        }
+    }
+
+    /// Representative panel accent colour (`0xRRGGBB`) matching BL2's four machine palettes
+    /// (Marcus crimson-red `05`, Ammo green `04`, Zed slate-cyan, Black Market purple; `UNVERIFIED`).
+    pub const fn accent_color_hex(self) -> u32 {
+        match self {
+            VendorShopTheme::Weapons => 0xC83C32,
+            VendorShopTheme::Ammo => 0x6AA824,
+            VendorShopTheme::Health => 0x7A98A8,
+            VendorShopTheme::BlackMarket => 0x9C44D8,
+        }
+    }
+
+    /// Infers the shop theme from `VendorOverlayView::shop_kind_label` or machine name (`UNVERIFIED`).
     pub fn from_shop_kind_label(label: &str) -> Self {
         let upper = label.to_ascii_uppercase();
         if upper.contains("BLACK MARKET")
@@ -203,11 +233,33 @@ impl VendorShopTheme {
             VendorShopTheme::BlackMarket
         } else if upper.contains("AMMO") || upper.contains("GRENADE") {
             VendorShopTheme::Ammo
-        } else if upper.contains("HEALTH") || upper.contains("MED") || upper.contains("SHIELD") {
+        } else if upper.contains("HEALTH")
+            || upper.contains("MED")
+            || upper.contains("SHIELD")
+            || upper.contains("ZED")
+        {
             VendorShopTheme::Health
         } else {
             VendorShopTheme::Weapons
         }
+    }
+
+    /// Infers the shop theme from `view.shop_kind_label`, falling back to `view.vendor_name` when
+    /// `shop_kind_label` is generic (e.g. `"VENDING MACHINE"` or empty; `UNVERIFIED`).
+    pub fn from_vendor_view(view: &VendorOverlayView) -> Self {
+        let label_upper = view.shop_kind_label.trim().to_ascii_uppercase();
+        let is_generic = label_upper.is_empty() || label_upper == "VENDING MACHINE";
+        if !is_generic {
+            let from_label = Self::from_shop_kind_label(&view.shop_kind_label);
+            if from_label != VendorShopTheme::Weapons
+                || label_upper.contains("WEAPON")
+                || label_upper.contains("MARCUS")
+                || label_upper.contains("GUN")
+            {
+                return from_label;
+            }
+        }
+        Self::from_shop_kind_label(&view.vendor_name)
     }
 
     /// Currency mode used by this vendor theme (`Eridium` for Crazy Earl's Black Market,
@@ -218,6 +270,41 @@ impl VendorShopTheme {
             VendorShopTheme::Weapons | VendorShopTheme::Ammo | VendorShopTheme::Health => {
                 VendorCurrencyKind::Cash
             }
+        }
+    }
+}
+
+/// Effective purchase status for a vendor row evaluated against live wallet, ammo pools, health,
+/// and backpack capacity in BL2's `WillowVendingMachineBase.GetItemStatus` order (`04` & `05`
+/// captures; host projection `UNVERIFIED`).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VendorRowPurchaseStatus {
+    Purchasable,
+    SoldOut,
+    BackpackFull,
+    InsufficientFunds,
+    InsufficientEridium,
+    AmmoFull,
+    HealthFull,
+}
+
+impl VendorRowPurchaseStatus {
+    /// True only when the player can buy this row right now.
+    pub const fn is_purchasable(self) -> bool {
+        matches!(self, VendorRowPurchaseStatus::Purchasable)
+    }
+
+    /// Short uppercase status badge displayed on fallback cards / diagnostics when unpurchasable.
+    pub const fn status_label(self) -> Option<&'static str> {
+        match self {
+            VendorRowPurchaseStatus::Purchasable => None,
+            VendorRowPurchaseStatus::SoldOut => Some("SOLD OUT"),
+            VendorRowPurchaseStatus::BackpackFull => Some("BACKPACK FULL"),
+            VendorRowPurchaseStatus::InsufficientFunds => Some("INSUFFICIENT FUNDS"),
+            VendorRowPurchaseStatus::InsufficientEridium => Some("INSUFFICIENT ERIDIUM"),
+            VendorRowPurchaseStatus::AmmoFull => Some("AMMO FULL"),
+            VendorRowPurchaseStatus::HealthFull => Some("HEALTH FULL"),
         }
     }
 }
@@ -793,10 +880,12 @@ impl VendorStockTier {
         }
     }
 
-    /// Monotonic finite price scaling multiplier (`1.13^(level - 1)`, clamped `1..=80`; `UNVERIFIED`).
+    /// Monotonic finite BL2 economy level-scaling multiplier (`1.12^(level - 1)`, clamped `1..=80`;
+    /// `GD_Economy.Universal.Att_UniversalPriceIncreasePerLevelScaler = 1.12`, confirmed live on
+    /// 63/63 rows in `docs/verification/VENDORS.md` §6).
     pub fn level_price_scale(level: u32) -> f32 {
         let lv = level.clamp(1, 80);
-        let scale = ow_core::num::pow_f32(1.13_f32, (lv - 1) as f32);
+        let scale = ow_core::num::pow_f32(1.12_f32, (lv - 1) as f32);
         if scale.is_finite() && scale > 0.0 {
             scale
         } else {
@@ -804,7 +893,36 @@ impl VendorStockTier {
         }
     }
 
-    /// Scales a base vendor price cleanly across Liar's Berg and Sanctuary item levels (`UNVERIFIED`).
+    /// Live-confirmed BL2 Sanctuary vending markup factor (`level * 0.14 + 4.1`, confirmed on
+    /// 79/79 live rows in `VENDORS.md` §3; e.g. `5.22x` at Level 8 Sanctuary).
+    pub fn sanctuary_buy_markup(item_level: u32) -> f32 {
+        let lv = item_level.clamp(1, 80) as f32;
+        lv * 0.14_f32 + 4.1_f32
+    }
+
+    /// Exact BL2 Sanctuary shop buy price (`trunc(monetary_value * (level * 0.14 + 4.1))`, capped
+    /// at [`MAX_VENDOR_DISPLAY_CREDITS`]; confirmed on 79/79 rows in `VENDORS.md` §3 and verified on
+    /// `04_real_vendor_ammo_buy.png` `$10` & `05_real_vendor_weapons_buy.png` `$840`).
+    pub fn buy_price_from_monetary_value(monetary_value: i32, item_level: u32) -> i32 {
+        if monetary_value <= 0 {
+            return 0;
+        }
+        let product = (monetary_value as f32) * Self::sanctuary_buy_markup(item_level);
+        if !product.is_finite() || product <= 0.0 {
+            return monetary_value.max(1);
+        }
+        let trunc = ow_core::num::trunc_i32(product);
+        trunc.clamp(1, MAX_VENDOR_DISPLAY_CREDITS as i32)
+    }
+
+    /// Exact BL2 player sell-to-buy payout ratio (`1.0 / (level * 0.14 + 4.1)` since selling pays
+    /// exact `MonetaryValue` while buying applies `level * 0.14 + 4.1`).
+    pub fn sell_to_buy_ratio(item_level: u32) -> f32 {
+        1.0_f32 / Self::sanctuary_buy_markup(item_level)
+    }
+
+    /// Scales a base vendor price cleanly across Liar's Berg and Sanctuary item levels using BL2's
+    /// confirmed `1.12` economy level scaler (`VENDORS.md` §6).
     pub fn scale_stock_price(base_price: i32, item_level: u32) -> i32 {
         if base_price <= 0 {
             return 0;
@@ -1120,6 +1238,37 @@ pub struct VendorAmmoPanelSnapshot {
     pub grenade: VendorAmmoPoolEntry,
     /// Optional explicit yellow highlight override; when `None`, inferred from the selected row.
     pub highlighted: Option<VendorAmmoKind>,
+}
+
+impl VendorAmmoPanelSnapshot {
+    /// Returns the `(current, max)` pool entry for `kind`.
+    pub const fn pool(self, kind: VendorAmmoKind) -> VendorAmmoPoolEntry {
+        match kind {
+            VendorAmmoKind::Pistol => self.pistol,
+            VendorAmmoKind::Ar => self.ar,
+            VendorAmmoKind::Shotgun => self.shotgun,
+            VendorAmmoKind::Smg => self.smg,
+            VendorAmmoKind::Sniper => self.sniper,
+            VendorAmmoKind::Launcher => self.launcher,
+            VendorAmmoKind::Grenade => self.grenade,
+        }
+    }
+
+    /// True when the pool for `kind` has a positive cap and is completely full (`current >= max`).
+    pub const fn is_full(self, kind: VendorAmmoKind) -> bool {
+        let entry = self.pool(kind);
+        entry.max > 0 && entry.current >= entry.max
+    }
+
+    /// Rounds or grenades missing before the pool for `kind` reaches its cap (`>= 0`).
+    pub const fn missing(self, kind: VendorAmmoKind) -> i32 {
+        let entry = self.pool(kind);
+        if entry.max > entry.current {
+            entry.max - entry.current
+        } else {
+            0
+        }
+    }
 }
 
 /// Live player health & shield values displayed in `vendingMachine.healthBar` / `shieldBar` on
@@ -1612,6 +1761,23 @@ pub fn hex_u32_to_css(hex: u32) -> String {
     format!("#{:06X}", hex & 0x00FF_FFFF)
 }
 
+/// Formats a Credits wallet amount with BL2's thousands separator (`2715` -> `"$2,715"`,
+/// matching `04_real_vendor_ammo_buy.png` and `05_real_vendor_weapons_buy.png`).
+pub fn format_cash_with_commas(amount: u32) -> String {
+    let digits = amount.min(MAX_VENDOR_DISPLAY_CREDITS).to_string();
+    let bytes = digits.as_bytes();
+    let mut out = String::with_capacity(digits.len() + 4);
+    out.push('$');
+    for (i, &b) in bytes.iter().enumerate() {
+        let rem = bytes.len() - i;
+        if i > 0 && rem % 3 == 0 {
+            out.push(',');
+        }
+        out.push(char::from(b));
+    }
+    out
+}
+
 /// Formats a row price string with its currency symbol (e.g. `"$140"`, `"ERID 4"`, or `"SOLD OUT"`).
 pub fn format_vendor_price(row: &VendorRowView) -> String {
     if row.sold_out {
@@ -1639,6 +1805,67 @@ pub fn format_vendor_price_for_theme(row: &VendorRowView, theme: VendorShopTheme
     }
 }
 
+/// Evaluates [`VendorRowPurchaseStatus`] for `row` in BL2's `WillowVendingMachineBase.GetItemStatus`
+/// precedence order (`SoldOut` -> `BackpackFull` -> `InsufficientFunds`/`Eridium` ->
+/// `AmmoFull`/`HealthFull` -> `Purchasable`), matching the real-game dimming observed on
+/// `04_real_vendor_ammo_buy.png` (full AR/Shotgun/SMG/Sniper/Grenade ammo) and
+/// `05_real_vendor_weapons_buy.png` (`BACKPACK 13/12` full).
+pub fn evaluate_vendor_row_purchase_status(
+    row: &VendorRowView,
+    theme: VendorShopTheme,
+    tab: VendorMovieTab,
+    details: &VendorMovieDetails,
+) -> VendorRowPurchaseStatus {
+    if tab == VendorMovieTab::Sell {
+        return VendorRowPurchaseStatus::Purchasable;
+    }
+    if row.sold_out {
+        return VendorRowPurchaseStatus::SoldOut;
+    }
+    let consumable = is_consumable_row(row, theme);
+    let is_black_market = theme == VendorShopTheme::BlackMarket;
+    let is_eridium =
+        VendorCurrencyKind::infer_from_row(row, theme) == VendorCurrencyKind::Eridium;
+
+    // 1. Equippable items require free backpack room (consumables & Black Market SDUs do not).
+    if consumable.is_none()
+        && !is_black_market
+        && let (Some(used), Some(cap)) = (details.backpack_used, details.backpack_capacity)
+        && cap > 0
+        && used >= cap
+    {
+        return VendorRowPurchaseStatus::BackpackFull;
+    }
+
+    // 2. Currency affordability check.
+    if !row.affordable {
+        return if is_eridium {
+            VendorRowPurchaseStatus::InsufficientEridium
+        } else {
+            VendorRowPurchaseStatus::InsufficientFunds
+        };
+    }
+
+    // 3. Immediate-use consumable full-pool check (Ammo Dump & Dr. Zed's Meds).
+    if consumable == Some("Ammunition")
+        && let (Some(ammo), Some(kind)) = (details.ammo_panel, infer_vendor_ammo_kind(row))
+        && ammo.is_full(kind)
+    {
+        return VendorRowPurchaseStatus::AmmoFull;
+    }
+    if consumable == Some("Health")
+        && let Some(hs) = details.health_shield
+        && hs.health_current.is_finite()
+        && hs.health_max.is_finite()
+        && hs.health_max > 0.0
+        && hs.health_current >= hs.health_max - 0.5
+    {
+        return VendorRowPurchaseStatus::HealthFull;
+    }
+
+    VendorRowPurchaseStatus::Purchasable
+}
+
 /// Formats a finite clamped Item of the Day countdown timer (`"MM:SS"`), safely guarding against
 /// `NaN`, `±Inf`, negative durations, and durations exceeding `99:59` (`UNVERIFIED` host helper).
 pub fn format_iotd_countdown_mm_ss(remaining_seconds: f32) -> String {
@@ -1650,6 +1877,28 @@ pub fn format_iotd_countdown_mm_ss(remaining_seconds: f32) -> String {
     let mins = (total_secs / 60).min(99);
     let secs = total_secs % 60;
     format!("{mins:02}:{secs:02}")
+}
+
+/// Parses a sanitized or raw `"MM:SS"` / numeric countdown string into finite remaining seconds
+/// clamped to `0.0..=MAX_IOTD_COUNTDOWN_SECONDS` (`UNVERIFIED` host helper).
+pub fn parse_iotd_countdown_seconds(raw: &str) -> f32 {
+    let trimmed = raw.trim();
+    if let Some((m_str, s_str)) = trimmed.split_once(':')
+        && let (Ok(m), Ok(s)) = (m_str.trim().parse::<u32>(), s_str.trim().parse::<u32>())
+    {
+        let total = m
+            .saturating_mul(60)
+            .saturating_add(s)
+            .min(MAX_IOTD_COUNTDOWN_SECONDS as u32);
+        return total as f32;
+    }
+    if let Ok(secs) = trimmed.parse::<f32>()
+        && secs.is_finite()
+        && secs > 0.0
+    {
+        return secs.clamp(0.0, MAX_IOTD_COUNTDOWN_SECONDS);
+    }
+    0.0
 }
 
 /// Sanitizes an arbitrary countdown string into a finite clamped `"MM:SS"` display string
@@ -1669,7 +1918,7 @@ pub fn sanitize_iotd_countdown_text(raw: &str) -> String {
     "00:00".to_string()
 }
 
-/// Computes the Item of the Day highlight framing and countdown urgency tint (`UNVERIFIED`).
+/// Computes the Item of the Day spotlight framing and countdown urgency tint (`UNVERIFIED`).
 pub fn iotd_frame_style(remaining_seconds: f32, featured_selected: bool) -> VendorIotdFrameStyle {
     let finite_secs = if remaining_seconds.is_finite() {
         remaining_seconds.clamp(0.0, MAX_IOTD_COUNTDOWN_SECONDS)
@@ -1684,7 +1933,7 @@ pub fn iotd_frame_style(remaining_seconds: f32, featured_selected: bool) -> Vend
         "#A4E8F3"
     };
     VendorIotdFrameStyle {
-        background_style: if featured_selected { "highlight" } else { "highlight" },
+        background_style: if featured_selected { "highlight" } else { "normal" },
         show_featured_badge: true,
         urgency_color_hex,
     }
@@ -2162,30 +2411,72 @@ pub fn format_vendor_tooltip_html_for_state(
     compare_active: bool,
     inspect_active: bool,
 ) -> String {
+    format_vendor_tooltip_html_with_availability(
+        tab,
+        sort_mode,
+        compare_active,
+        inspect_active,
+        true,
+    )
+}
+
+/// Formats the single-line bottom tooltip bar with live-confirmed action dimming when the
+/// currently selected item cannot be purchased (full ammo pool on `04_real_vendor_ammo_buy.png`,
+/// full backpack `13/12` on `05_real_vendor_weapons_buy.png`, sold out, or insufficient funds).
+pub fn format_vendor_tooltip_html_with_availability(
+    tab: VendorMovieTab,
+    sort_mode: Option<VendorSortMode>,
+    compare_active: bool,
+    inspect_active: bool,
+    action_enabled: bool,
+) -> String {
     let action_label = match tab {
         VendorMovieTab::Buy => "[Enter] Purchase",
         VendorMovieTab::BuyBack => "[Enter] Buy Back",
         VendorMovieTab::Sell => "[Enter] Sell",
     };
-    let bar = if inspect_active {
-        "[Drag/Arrows] Rotate   [Wheel/+/-] Zoom   [F] Exit Inspect   [Escape] Back".to_string()
-    } else if compare_active {
-        format!(
-            "{action_label}   [E] End Compare   [Left]/[Right] Cycle Slot   [F] Inspect   [Escape] Back"
-        )
+    if inspect_active {
+        let bar = "[Drag/Arrows] Rotate   [Wheel/+/-] Zoom   [F] Exit Inspect   [Escape] Back";
+        return format!(
+            "<p align=\"center\"><font face=\"$WillowBody\" size=\"{TOOLTIP_SIZE}\" color=\"{TOOLTIP_COLOR}\">{}</font></p>",
+            escape_flash_html(bar)
+        );
+    }
+    let tail = if compare_active {
+        "   [E] End Compare   [Left]/[Right] Cycle Slot   [F] Inspect   [Escape] Back".to_string()
     } else {
         let sort_segment = match sort_mode {
             Some(mode) => format!("[Page Up]/[Page Down] Sort: {}", mode.label()),
             None => "[Page Up]/[Page Down] Sort".to_string(),
         };
         format!(
-            "{action_label}   [Delete] Sell Trash   [E] Compare   {sort_segment}   [F] Inspect   [Escape] Cancel"
+            "   [Delete] Sell Trash   [E] Compare   {sort_segment}   [F] Inspect   [Escape] Cancel"
         )
     };
-    format!(
-        "<p align=\"center\"><font face=\"$WillowBody\" size=\"{TOOLTIP_SIZE}\" color=\"{TOOLTIP_COLOR}\">{}</font></p>",
-        escape_flash_html(&bar)
-    )
+    if action_enabled {
+        let bar = format!("{action_label}{tail}");
+        format!(
+            "<p align=\"center\"><font face=\"$WillowBody\" size=\"{TOOLTIP_SIZE}\" color=\"{TOOLTIP_COLOR}\">{}</font></p>",
+            escape_flash_html(&bar)
+        )
+    } else {
+        format!(
+            "<p align=\"center\"><font face=\"$WillowBody\" size=\"{TOOLTIP_SIZE}\" color=\"{TOOLTIP_DISABLED_COLOR}\">{}</font><font face=\"$WillowBody\" size=\"{TOOLTIP_SIZE}\" color=\"{TOOLTIP_COLOR}\">{}</font></p>",
+            escape_flash_html(action_label),
+            escape_flash_html(&tail)
+        )
+    }
+}
+
+/// Returns `true` when `toast` represents an actual buy/sell/refusal transaction that should play
+/// BL2's `vendingMachine.feedback.Trigger` animation (suppressing informational `"SORT: ..."`
+/// toasts so cycling sort order never flashes a bogus `"PURCHASED"` stamp).
+fn is_feedback_transaction_toast(msg: &str, is_error: bool) -> bool {
+    if is_error {
+        return true;
+    }
+    let upper = msg.trim().to_ascii_uppercase();
+    !upper.is_empty() && !upper.starts_with("SORT:")
 }
 
 /// Maps a host vendor toast message, error flag, and active tab to BL2's native
@@ -2300,13 +2591,24 @@ fn format_vendor_stat_main_html(stat: &VendorCardStat) -> String {
     escape_flash_html(&stat.display)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct VendorSyncKey {
-    view_hash: u64,
+    view_hash_no_countdown: u64,
+    sanitized_countdown: String,
     details_hash: u64,
     movie_state_hash: u64,
     player_eridium: u32,
     tab: VendorMovieTab,
+}
+
+impl VendorSyncKey {
+    fn same_except_countdown(&self, other: &Self) -> bool {
+        self.view_hash_no_countdown == other.view_hash_no_countdown
+            && self.details_hash == other.details_hash
+            && self.movie_state_hash == other.movie_state_hash
+            && self.player_eridium == other.player_eridium
+            && self.tab == other.tab
+    }
 }
 
 fn mix_bytes(h: &mut u64, bytes: &[u8]) {
@@ -2338,7 +2640,7 @@ fn hash_vendor_row(h: &mut u64, row: &VendorRowView) {
     );
 }
 
-fn hash_vendor_view(view: &VendorOverlayView) -> u64 {
+fn hash_vendor_view_without_countdown(view: &VendorOverlayView) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     mix_bytes(&mut h, view.vendor_name.as_bytes());
     mix_bytes(&mut h, &[0xff]);
@@ -2353,8 +2655,6 @@ fn hash_vendor_view(view: &VendorOverlayView) -> u64 {
     );
     mix_bytes(&mut h, &(view.selected_index as u64).to_le_bytes());
     mix_bytes(&mut h, &view.player_money.to_le_bytes());
-    mix_bytes(&mut h, view.countdown_text.as_bytes());
-    mix_bytes(&mut h, &[0xff]);
     if let Some(ref feat) = view.featured {
         mix_bytes(&mut h, &[1]);
         hash_vendor_row(&mut h, feat);
@@ -2527,8 +2827,19 @@ fn hash_vendor_details(details: &VendorMovieDetails) -> u64 {
         mix_bytes(&mut h, &(cmp.stat_deltas.len() as u64).to_le_bytes());
         for d in &cmp.stat_deltas {
             mix_bytes(&mut h, d.key.as_bytes());
+            mix_bytes(&mut h, &[0xff]);
+            mix_bytes(&mut h, d.label.as_bytes());
+            mix_bytes(&mut h, &[0xff]);
+            mix_bytes(&mut h, d.candidate_display.as_bytes());
+            mix_bytes(&mut h, &[0xff]);
             mix_bytes(&mut h, d.formatted_delta.as_bytes());
-            mix_bytes(&mut h, &[d.delta_kind.arrow_label().len() as u8]);
+            let kind_tag = match d.delta_kind {
+                VendorStatDeltaKind::None => 0u8,
+                VendorStatDeltaKind::Better => 1,
+                VendorStatDeltaKind::Worse => 2,
+                VendorStatDeltaKind::Equal => 3,
+            };
+            mix_bytes(&mut h, &[kind_tag]);
             mix_bytes(&mut h, &d.color_hex.to_le_bytes());
         }
     } else {
@@ -2596,6 +2907,8 @@ pub struct Bl2VendorMovieDriver {
     list_top: usize,
     last_active_tab: Option<VendorMovieTab>,
     last_vendor_name: Option<String>,
+    last_theme: Option<VendorShopTheme>,
+    last_iotd_frame_style: Option<VendorIotdFrameStyle>,
     using_dynamic_rows: bool,
     row_serial: u64,
     drawn_row_clips: Vec<(usize, String)>,
@@ -2636,6 +2949,8 @@ impl Bl2VendorMovieDriver {
             list_top: 0,
             last_active_tab: None,
             last_vendor_name: None,
+            last_theme: None,
+            last_iotd_frame_style: None,
             using_dynamic_rows: false,
             row_serial: 0,
             drawn_row_clips: Vec::new(),
@@ -2698,6 +3013,22 @@ impl Bl2VendorMovieDriver {
     /// Current top index of the visible scrollable item list window.
     pub const fn list_top(&self) -> usize {
         self.list_top
+    }
+
+    /// Most recently synced [`VendorShopTheme`].
+    pub const fn active_theme(&self) -> Option<VendorShopTheme> {
+        self.last_theme
+    }
+
+    /// Canonical uppercase BL2 machine banner (`MARCUS MUNITIONS`, `ZED'S MEDS`, `AMMO DUMP`,
+    /// `BLACK MARKET`) for the most recently synced vending machine.
+    pub fn active_banner_title(&self) -> Option<&'static str> {
+        self.last_theme.map(VendorShopTheme::banner_title)
+    }
+
+    /// Most recently computed Item of the Day spotlight framing & countdown urgency style.
+    pub const fn iotd_frame_style(&self) -> Option<VendorIotdFrameStyle> {
+        self.last_iotd_frame_style
     }
 
     /// Currently projected `1280x720` stage-space hitboxes.
@@ -3129,10 +3460,27 @@ impl Bl2VendorMovieDriver {
         self.sync_view_with_details(player, &view, &details)
     }
 
+    fn iotd_should_be_visible(
+        &self,
+        view: &VendorOverlayView,
+        active_tab: VendorMovieTab,
+        theme: VendorShopTheme,
+    ) -> bool {
+        if self.is_inspect_active() {
+            return false;
+        }
+        if view.featured.is_some() {
+            return true;
+        }
+        active_tab == VendorMovieTab::Buy && theme != VendorShopTheme::BlackMarket
+    }
+
     /// Diff-pushes `view` into the booted Vending Machine Scaleform movie.
     ///
     /// Returns `Ok(true)` when state changed and was pushed into AVM1, or `Ok(false)` when
-    /// skipped via diff-caching (issuing **0 AVM1 calls** once settled).
+    /// skipped via diff-caching (issuing **0 AVM1 calls** once settled). When only the Item of the
+    /// Day `MM:SS` countdown ticked, takes the 1-call timer fast path (`SetTimeRemaining`) — or
+    /// 0 AVM calls when IOTD is hidden — with zero list/icon/card teardown.
     pub fn sync_view(
         &mut self,
         player: &mut RuffleMoviePlayer,
@@ -3145,15 +3493,17 @@ impl Bl2VendorMovieDriver {
         let active_tab = self
             .tab_override
             .unwrap_or_else(|| VendorMovieTab::from(view.tab));
+        let sanitized_countdown = sanitize_iotd_countdown_text(&view.countdown_text);
         let sync_key = VendorSyncKey {
-            view_hash: hash_vendor_view(view),
+            view_hash_no_countdown: hash_vendor_view_without_countdown(view),
+            sanitized_countdown,
             details_hash: hash_vendor_details(&self.details),
             movie_state_hash: hash_movie_state(&self.movie_state),
-            player_eridium: self.player_eridium,
+            player_eridium: self.player_eridium.min(MAX_VENDOR_DISPLAY_ERIDIUM),
             tab: active_tab,
         };
 
-        let state_changed = self.last_sync_key != Some(sync_key);
+        let state_changed = self.last_sync_key.as_ref() != Some(&sync_key);
         if !state_changed && self.settle_frames_remaining == 0 {
             return Ok(false);
         }
@@ -3173,6 +3523,39 @@ impl Bl2VendorMovieDriver {
                     self.refresh_hit_targets(player, view, active_tab)?;
                 }
             }
+            return Ok(false);
+        }
+
+        // Timer-only fast path: if ONLY the `MM:SS` countdown changed, never tear down or rebuild
+        // `storagePanel`, `owRows`, `owIcons`, `mainCard`, or `hit_rects`!
+        if let Some(prev) = self.last_sync_key.as_ref()
+            && prev.same_except_countdown(&sync_key)
+        {
+            let theme = VendorShopTheme::from_vendor_view(view);
+            let show_iotd = self.iotd_should_be_visible(view, active_tab, theme);
+            let featured_selected = active_tab == VendorMovieTab::Buy
+                && view.featured.is_some()
+                && (view.rows.is_empty()
+                    || view
+                        .rows
+                        .get(view.selected_index)
+                        .is_some_and(|r| r.featured));
+            if show_iotd && self.boot_report.has_iotd {
+                let secs = parse_iotd_countdown_seconds(&sync_key.sanitized_countdown);
+                self.last_iotd_frame_style = Some(iotd_frame_style(secs, featured_selected));
+                let _ = self.invoke_raw(
+                    player,
+                    "vendingMachine.iotd.SetTimeRemaining",
+                    &[AsValue::String(sync_key.sanitized_countdown.clone())],
+                );
+                self.last_sync_key = Some(sync_key);
+                // Returning `Ok(true)` already causes `play/ui_layer.rs` to advance and re-render
+                // the stage once for the new timer digits without triggering layout/hit-rect
+                // re-probes on the following frame.
+                return Ok(true);
+            }
+            self.last_iotd_frame_style = None;
+            self.last_sync_key = Some(sync_key);
             return Ok(false);
         }
 
@@ -3212,7 +3595,8 @@ impl Bl2VendorMovieDriver {
         view: &VendorOverlayView,
         active_tab: VendorMovieTab,
     ) -> Result<(), MovieError> {
-        let theme = VendorShopTheme::from_shop_kind_label(&view.shop_kind_label);
+        let theme = VendorShopTheme::from_vendor_view(view);
+        self.last_theme = Some(theme);
         let frame = theme.frame_label();
         let header_title = active_tab.header_title().to_string();
         let effective_sort_mode = self.sort_mode();
@@ -3331,19 +3715,24 @@ impl Bl2VendorMovieDriver {
         self.pending_thumb_fits.clear();
 
         // 2. Currency counters, Ammo Dump `ammo` panel, and Dr. Zed `healthBar`/`shieldBar`.
-        let selected_row = view
-            .rows
-            .get(view.selected_index)
-            .or(view.featured.as_ref());
+        let selected_row = view.rows.get(view.selected_index).or_else(|| {
+            (active_tab == VendorMovieTab::Buy)
+                .then_some(view.featured.as_ref())
+                .flatten()
+        });
+        let selected_status = selected_row
+            .map(|r| evaluate_vendor_row_purchase_status(r, theme, active_tab, &self.details))
+            .unwrap_or(VendorRowPurchaseStatus::SoldOut);
         self.sync_machine_status_panels(player, view, theme, selected_row)?;
 
         // 3. Scrollable item list rows & centered white uppercase section headers (`storagePanel`).
         let featured_selected = active_tab == VendorMovieTab::Buy
             && view.featured.is_some()
-            && view
-                .rows
-                .get(view.selected_index)
-                .is_some_and(|r| r.featured);
+            && (view.rows.is_empty()
+                || view
+                    .rows
+                    .get(view.selected_index)
+                    .is_some_and(|r| r.featured));
         self.sync_list_rows(
             player,
             view,
@@ -3353,13 +3742,14 @@ impl Bl2VendorMovieDriver {
             effective_sort_mode,
         )?;
 
-        // 4. Item of the Day (`vendingMachine.iotd`) — hidden during 3D Inspect so the turntable has clean clearance.
+        // 4. Item of the Day (`vendingMachine.iotd`) — hidden during 3D Inspect or on empty Sell/BuyBack.
         if effective_inspect_active {
+            self.last_iotd_frame_style = None;
             if self.boot_report.has_iotd {
                 let _ = self.set_bool(player, "vendingMachine.iotd._visible", false);
             }
         } else {
-            self.sync_item_of_the_day(player, view, theme, featured_selected)?;
+            self.sync_item_of_the_day(player, view, active_tab, theme, featured_selected)?;
         }
 
         // 5. Selected item card (`{tpi}.mainCard`) + optional side-by-side `{tpi}.compareCard`.
@@ -3385,13 +3775,12 @@ impl Bl2VendorMovieDriver {
             match selected_detail.as_mut() {
                 Some(det) => {
                     for stat in &mut det.stats {
-                        if let Some(delta) = cmp
+                        stat.compare = cmp
                             .stat_deltas
                             .iter()
                             .find(|d| d.label.eq_ignore_ascii_case(&stat.label))
-                        {
-                            stat.compare = VendorCompareArrow::from(delta.delta_kind);
-                        }
+                            .map(|d| VendorCompareArrow::from(d.delta_kind))
+                            .unwrap_or(VendorCompareArrow::None);
                     }
                 }
                 None => {
@@ -3422,6 +3811,7 @@ impl Bl2VendorMovieDriver {
             selected_detail.as_ref(),
             active_tab,
             theme,
+            Some(selected_status),
         )?;
         self.sync_compare_card(player, compare_card.as_ref(), theme)?;
 
@@ -3433,6 +3823,7 @@ impl Bl2VendorMovieDriver {
         if self.last_toast != next_toast {
             self.last_toast = next_toast;
             if let Some(ref msg) = view.toast
+                && is_feedback_transaction_toast(msg, view.toast_is_error)
                 && self.boot_report.has_vending_machine
                 && self.clip_exists(player, "vendingMachine.feedback")?
             {
@@ -3449,12 +3840,15 @@ impl Bl2VendorMovieDriver {
             }
         }
 
-        // 7. Live-confirmed `#A4E8F3` `SIZE="15"` footer tooltips matching active bindings/mode.
-        let tooltip_html = format_vendor_tooltip_html_for_state(
+        // 7. Live-confirmed `#A4E8F3` `SIZE="15"` footer tooltips matching active bindings/mode,
+        //    dimming `[Enter] Purchase` when the selected item is unpurchasable (`04` & `05`).
+        let action_enabled = selected_row.is_some() && selected_status.is_purchasable();
+        let tooltip_html = format_vendor_tooltip_html_with_availability(
             active_tab,
             effective_sort_mode,
             effective_compare_active,
             effective_inspect_active,
+            action_enabled,
         );
         if let Some(ref tpi) = self.tpi_prefix.clone() {
             let _ = self.invoke_raw(
@@ -3486,6 +3880,7 @@ impl Bl2VendorMovieDriver {
         }
         let is_black_market = theme == VendorShopTheme::BlackMarket;
         let clamped_cash = view.player_money.min(MAX_VENDOR_DISPLAY_CREDITS);
+        let clamped_eridium = self.player_eridium.min(MAX_VENDOR_DISPLAY_ERIDIUM);
         if self.clip_exists(player, "vendingMachine.credits")? {
             let _ = self.set_bool(player, "vendingMachine.credits._visible", !is_black_market);
             let _ = self.invoke_raw(
@@ -3501,7 +3896,7 @@ impl Bl2VendorMovieDriver {
             let _ = self.set_string(
                 player,
                 "vendingMachine.credits.cashText",
-                &format!("${clamped_cash}"),
+                &format_cash_with_commas(clamped_cash),
             );
         }
         if self.clip_exists(player, "vendingMachine.eridium")? {
@@ -3509,12 +3904,12 @@ impl Bl2VendorMovieDriver {
             let _ = self.invoke_raw(
                 player,
                 "vendingMachine.eridium.SetValue",
-                &[AsValue::Number(f64::from(self.player_eridium))],
+                &[AsValue::Number(f64::from(clamped_eridium))],
             );
             let _ = self.set_string(
                 player,
                 "vendingMachine.eridium.eridiumText",
-                &VendorCurrencyKind::Eridium.format_amount(self.player_eridium.min(i32::MAX as u32) as i32),
+                &VendorCurrencyKind::Eridium.format_amount(clamped_eridium as i32),
             );
         }
 
@@ -3613,15 +4008,18 @@ impl Bl2VendorMovieDriver {
         &mut self,
         player: &mut RuffleMoviePlayer,
         view: &VendorOverlayView,
+        active_tab: VendorMovieTab,
         theme: VendorShopTheme,
         featured_selected: bool,
     ) -> Result<(), MovieError> {
         if !self.boot_report.has_iotd {
+            self.last_iotd_frame_style = None;
             return Ok(());
         }
-        let show_iotd = theme != VendorShopTheme::BlackMarket || view.featured.is_some();
+        let show_iotd = self.iotd_should_be_visible(view, active_tab, theme);
         let _ = self.set_bool(player, "vendingMachine.iotd._visible", show_iotd);
         if !show_iotd {
+            self.last_iotd_frame_style = None;
             return Ok(());
         }
         let frame = theme.frame_label();
@@ -3641,6 +4039,8 @@ impl Bl2VendorMovieDriver {
             ],
         );
         let safe_countdown = sanitize_iotd_countdown_text(&view.countdown_text);
+        let remaining_secs = parse_iotd_countdown_seconds(&safe_countdown);
+        self.last_iotd_frame_style = Some(iotd_frame_style(remaining_secs, featured_selected));
         let _ = self.invoke_raw(
             player,
             "vendingMachine.iotd.SetTimeRemaining",
@@ -3649,6 +4049,14 @@ impl Bl2VendorMovieDriver {
 
         if let Some(ref feat) = view.featured {
             let color_hex = rgb_f32_to_hex_u32(feat.rarity_color);
+            let status =
+                evaluate_vendor_row_purchase_status(feat, theme, active_tab, &self.details);
+            let iotd_purchasable = status.is_purchasable();
+            let iotd_alpha = if feat.sold_out || (!featured_selected && !iotd_purchasable) {
+                UNAFFORDABLE_ROW_ALPHA
+            } else {
+                100.0
+            };
             let _ = self.invoke_raw(
                 player,
                 "vendingMachine.iotd.SetCellStatus",
@@ -3669,6 +4077,7 @@ impl Bl2VendorMovieDriver {
                 "vendingMachine.iotd.cell.SetRarityColor",
                 &[AsValue::Number(f64::from(color_hex))],
             );
+            let _ = self.set_number(player, "vendingMachine.iotd.cell._alpha", iotd_alpha);
             let _ = self.invoke_raw(
                 player,
                 "vendingMachine.iotd.SetSelected",
@@ -3691,7 +4100,7 @@ impl Bl2VendorMovieDriver {
                     "vendingMachine.iotd.priceText",
                     &format!(
                         "<font face=\"$WillowBody\" size=\"14\">{}</font>",
-                        escape_flash_html(&format_vendor_price(feat))
+                        escape_flash_html(&format_vendor_price_for_theme(feat, theme))
                     ),
                 );
             }
@@ -3702,6 +4111,7 @@ impl Bl2VendorMovieDriver {
                 feat,
                 feat_detail.as_ref(),
                 theme,
+                iotd_purchasable,
             )?;
         } else {
             let _ = self.invoke_raw(
@@ -3719,6 +4129,7 @@ impl Bl2VendorMovieDriver {
                 "vendingMachine.iotd.cell.SetSoldOut",
                 &[AsValue::Bool(false)],
             );
+            let _ = self.set_number(player, "vendingMachine.iotd.cell._alpha", 100.0);
             let _ = self.invoke_raw(
                 player,
                 "vendingMachine.iotd.SetSelected",
@@ -3937,7 +4348,19 @@ impl Bl2VendorMovieDriver {
                         let row = &view.rows[row_index];
                         let cell_selected = !featured_selected && row_index == view.selected_index;
                         let color_hex = rgb_f32_to_hex_u32(row.rarity_color);
-                        let alpha = if row.sold_out || !row.affordable {
+                        let status = evaluate_vendor_row_purchase_status(
+                            row,
+                            theme,
+                            active_tab,
+                            &self.details,
+                        );
+                        let purchasable = status.is_purchasable();
+                        // Keep selected cursor frame bright when only pool/backpack-full (`04` & `05`),
+                        // while dimming unselected unpurchasable rows and sold-out/unaffordable cells.
+                        let alpha = if row.sold_out
+                            || (!cell_selected && !purchasable)
+                            || !row.affordable
+                        {
                             UNAFFORDABLE_ROW_ALPHA
                         } else {
                             100.0
@@ -4009,6 +4432,7 @@ impl Bl2VendorMovieDriver {
                                 row,
                                 row_detail.as_ref(),
                                 theme,
+                                purchasable,
                             )?;
                             self.drawn_row_clips.push((row_index, clip_name));
                         }
@@ -4055,7 +4479,10 @@ impl Bl2VendorMovieDriver {
             let row = &view.rows[row_idx];
             let selected = !featured_selected && row_idx == view.selected_index;
             let color_hex = rgb_f32_to_hex_u32(row.rarity_color);
-            let alpha = if row.sold_out || !row.affordable {
+            let status =
+                evaluate_vendor_row_purchase_status(row, theme, active_tab, &self.details);
+            let purchasable = status.is_purchasable();
+            let alpha = if row.sold_out || (!selected && !purchasable) || !row.affordable {
                 UNAFFORDABLE_ROW_ALPHA
             } else {
                 100.0
@@ -4065,11 +4492,7 @@ impl Bl2VendorMovieDriver {
                 let _ = self.set_bool(player, &format!("{fixed_row}._visible"), true);
                 let _ = self.set_number(player, &format!("{fixed_row}._alpha"), alpha);
                 let _ = self.set_bool(player, &format!("{fixed_row}.selected"), selected);
-                let _ = self.set_bool(
-                    player,
-                    &format!("{fixed_row}.affordable"),
-                    row.affordable && !row.sold_out,
-                );
+                let _ = self.set_bool(player, &format!("{fixed_row}.affordable"), purchasable);
                 let _ = self.set_number(
                     player,
                     &format!("{fixed_row}.rarityColor"),
@@ -4083,7 +4506,7 @@ impl Bl2VendorMovieDriver {
                 let _ = self.set_string(
                     player,
                     &format!("{fixed_row}.priceText"),
-                    &format_vendor_price(row),
+                    &format_vendor_price_for_theme(row, theme),
                 );
             }
         }
@@ -4104,6 +4527,7 @@ impl Bl2VendorMovieDriver {
         row: &VendorRowView,
         detail: Option<&VendorCardDetail>,
         theme: VendorShopTheme,
+        purchasable: bool,
     ) -> Result<(), MovieError> {
         if row.sold_out {
             return Ok(());
@@ -4121,12 +4545,12 @@ impl Bl2VendorMovieDriver {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            if self.draw_cell_virtual_thumbnail(player, cell_path, url, row.affordable)? {
+            if self.draw_cell_virtual_thumbnail(player, cell_path, url, purchasable)? {
                 return Ok(());
             }
         }
         // Otherwise draw the clean rarity-tinted `item card - weapon type` silhouette fallback.
-        self.draw_cell_icon(player, cell_path, row, detail, theme)
+        self.draw_cell_icon(player, cell_path, row, detail, theme, purchasable)
     }
 
     fn draw_cell_virtual_thumbnail(
@@ -4247,6 +4671,7 @@ impl Bl2VendorMovieDriver {
         row: &VendorRowView,
         detail: Option<&VendorCardDetail>,
         theme: VendorShopTheme,
+        purchasable: bool,
     ) -> Result<(), MovieError> {
         if !self.icons_ready || row.sold_out {
             return Ok(());
@@ -4307,7 +4732,7 @@ impl Bl2VendorMovieDriver {
             0.5 * (box_bounds.y_min + box_bounds.y_max) - 0.5 * (own.y_min + own.y_max) * scale;
         let _ = self.set_number(player, &format!("{icon_path}._x"), cx);
         let _ = self.set_number(player, &format!("{icon_path}._y"), cy);
-        let alpha = if row.affordable {
+        let alpha = if purchasable {
             100.0
         } else {
             UNAFFORDABLE_ROW_ALPHA
@@ -4324,6 +4749,7 @@ impl Bl2VendorMovieDriver {
         detail: Option<&VendorCardDetail>,
         _active_tab: VendorMovieTab,
         theme: VendorShopTheme,
+        purchase_status: Option<VendorRowPurchaseStatus>,
     ) -> Result<(), MovieError> {
         let Some(tpi) = self.tpi_prefix.clone() else {
             return Ok(());
@@ -4348,7 +4774,7 @@ impl Bl2VendorMovieDriver {
                 home_x + VENDOR_CARD_SHIFT_X,
             );
         }
-        self.sync_card_clip(player, &card, item, detail, theme)
+        self.sync_card_clip(player, &card, item, detail, theme, purchase_status)
     }
 
     fn sync_compare_card(
@@ -4388,6 +4814,7 @@ impl Bl2VendorMovieDriver {
             Some(&cmp.equipped_row),
             Some(&cmp.equipped_detail),
             theme,
+            None,
         )
     }
 
@@ -4398,6 +4825,7 @@ impl Bl2VendorMovieDriver {
         item: Option<&VendorRowView>,
         detail: Option<&VendorCardDetail>,
         theme: VendorShopTheme,
+        purchase_status: Option<VendorRowPurchaseStatus>,
     ) -> Result<(), MovieError> {
         let _ = self.set_bool(player, &format!("{card}._visible"), item.is_some());
         let _ = self.invoke_raw(
@@ -4669,7 +5097,9 @@ impl Bl2VendorMovieDriver {
             }
             let is_eridium_row =
                 VendorCurrencyKind::infer_from_row(item, theme) == VendorCurrencyKind::Eridium;
-            let status_note = if item.sold_out {
+            let status_note = if let Some(label) = purchase_status.and_then(VendorRowPurchaseStatus::status_label) {
+                Some((label, ROW_PRICE_ERROR_COLOR))
+            } else if item.sold_out {
                 Some(("SOLD OUT", ROW_PRICE_ERROR_COLOR))
             } else if !item.affordable {
                 Some((
@@ -4728,8 +5158,12 @@ impl Bl2VendorMovieDriver {
         // Rolling bottom-center `$<price>` / Eridium value plate (`04` & `05`).
         let is_eridium =
             VendorCurrencyKind::infer_from_row(item, theme) == VendorCurrencyKind::Eridium;
-        let price_val = f64::from(item.price.max(0));
         let has_price = !item.sold_out && item.price > 0;
+        let price_val = if has_price {
+            f64::from(item.price.max(0))
+        } else {
+            0.0
+        };
         if is_eridium {
             let _ = self.invoke_raw(player, &format!("{card}.SetValue"), &[AsValue::Number(0.0)]);
             let _ = self.invoke_raw(
@@ -4884,12 +5318,14 @@ impl Bl2VendorMovieDriver {
             });
         }
 
+        let theme = VendorShopTheme::from_vendor_view(view);
         let featured_selected = active_tab == VendorMovieTab::Buy
             && view.featured.is_some()
-            && view
-                .rows
-                .get(view.selected_index)
-                .is_some_and(|r| r.featured);
+            && (view.rows.is_empty()
+                || view
+                    .rows
+                    .get(view.selected_index)
+                    .is_some_and(|r| r.featured));
 
         // 2. Item of the Day panel + exported `iotd_cell` slot for 3D thumbnails.
         if let Some(ref feat) = view.featured {
@@ -4909,12 +5345,15 @@ impl Bl2VendorMovieDriver {
                 screen_rect: rect,
             });
             let feat_idx = view.rows.iter().position(|r| r.featured);
+            let iotd_purchasable =
+                evaluate_vendor_row_purchase_status(feat, theme, active_tab, &self.details)
+                    .is_purchasable();
             self.visual_layout.iotd_cell = Some(VendorCellVisualSlot {
                 row_index: feat_idx,
                 screen_rect: rect,
                 rarity_color: feat.rarity_color,
                 selected: featured_selected,
-                affordable: feat.affordable,
+                affordable: iotd_purchasable,
                 sold_out: feat.sold_out,
                 featured: true,
             });
@@ -4974,12 +5413,19 @@ impl Bl2VendorMovieDriver {
                     screen_rect: rect,
                 });
                 if let Some(row) = view.rows.get(*row_idx) {
+                    let purchasable = evaluate_vendor_row_purchase_status(
+                        row,
+                        theme,
+                        active_tab,
+                        &self.details,
+                    )
+                    .is_purchasable();
                     self.visual_layout.stock_cells.push(VendorCellVisualSlot {
                         row_index: Some(*row_idx),
                         screen_rect: rect,
                         rarity_color: row.rarity_color,
                         selected: !featured_selected && *row_idx == view.selected_index,
-                        affordable: row.affordable,
+                        affordable: purchasable,
                         sold_out: row.sold_out,
                         featured: row.featured,
                     });
@@ -5000,12 +5446,19 @@ impl Bl2VendorMovieDriver {
                     screen_rect: rect,
                 });
                 if let Some(row) = view.rows.get(row_idx) {
+                    let purchasable = evaluate_vendor_row_purchase_status(
+                        row,
+                        theme,
+                        active_tab,
+                        &self.details,
+                    )
+                    .is_purchasable();
                     self.visual_layout.stock_cells.push(VendorCellVisualSlot {
                         row_index: Some(row_idx),
                         screen_rect: rect,
                         rarity_color: row.rarity_color,
                         selected: !featured_selected && row_idx == view.selected_index,
-                        affordable: row.affordable,
+                        affordable: purchasable,
                         sold_out: row.sold_out,
                         featured: row.featured,
                     });
@@ -6997,5 +7450,490 @@ mod tests {
             AsValue::Bool(true)
         );
         assert_eq!(driver.handle_escape(), VendorMovieEscapeOutcome::CloseVendor);
+    }
+
+    #[test]
+    fn p5_06_banner_titles_pricing_ratios_currency_formatting_and_eridium_cap() {
+        // 1. Canonical BL2 vendor banner titles & theme matching across all 4 Sanctuary machines.
+        assert_eq!(VendorShopTheme::Weapons.banner_title(), "MARCUS MUNITIONS");
+        assert_eq!(VendorShopTheme::Ammo.banner_title(), "AMMO DUMP");
+        assert_eq!(VendorShopTheme::Health.banner_title(), "ZED'S MEDS");
+        assert_eq!(VendorShopTheme::BlackMarket.banner_title(), "BLACK MARKET");
+        assert_eq!(
+            VendorShopTheme::from_shop_kind_label("Dr. Zed's Meds"),
+            VendorShopTheme::Health
+        );
+        assert_eq!(
+            VendorShopTheme::from_shop_kind_label("Marcus Munitions"),
+            VendorShopTheme::Weapons
+        );
+
+        let mut generic_zed = make_synthetic_view(VendorTab::Buy, 0);
+        generic_zed.vendor_name = "Dr. Zed's Meds".to_string();
+        generic_zed.shop_kind_label = "SHOP".to_string();
+        assert_eq!(
+            VendorShopTheme::from_vendor_view(&generic_zed),
+            VendorShopTheme::Health
+        );
+
+        let mut generic_earl = make_synthetic_view(VendorTab::Buy, 0);
+        generic_earl.vendor_name = "Crazy Earl".to_string();
+        generic_earl.shop_kind_label = "SHOP".to_string();
+        assert_eq!(
+            VendorShopTheme::from_vendor_view(&generic_earl),
+            VendorShopTheme::BlackMarket
+        );
+
+        // 2. Live-confirmed BL2 1.12 level scaler & Sanctuary markup (`level * 0.14 + 4.1`).
+        assert!((VendorStockTier::level_price_scale(1) - 1.0).abs() < 1e-6);
+        assert!((VendorStockTier::level_price_scale(2) - 1.12).abs() < 1e-5);
+        assert!(
+            (VendorStockTier::level_price_scale(8) - ow_core::num::pow_f32(1.12_f32, 7.0)).abs()
+                < 1e-5
+        );
+        assert!((VendorStockTier::sanctuary_buy_markup(8) - 5.22).abs() < 1e-5);
+        assert_eq!(VendorStockTier::buy_price_from_monetary_value(2, 8), 10);
+        assert_eq!(VendorStockTier::buy_price_from_monetary_value(161, 8), 840);
+        assert!((VendorStockTier::sell_to_buy_ratio(8) - (1.0 / 5.22)).abs() < 1e-5);
+
+        // 3. Cash thousands formatting & IOTD countdown/spotlight helpers.
+        assert_eq!(format_cash_with_commas(0), "$0");
+        assert_eq!(format_cash_with_commas(840), "$840");
+        assert_eq!(format_cash_with_commas(2715), "$2,715");
+        assert_eq!(format_cash_with_commas(1_234_567), "$1,234,567");
+        assert_eq!(format_cash_with_commas(u32::MAX), "$99,999,999");
+
+        assert_eq!(parse_iotd_countdown_seconds("19:44"), 1184.0);
+        assert_eq!(parse_iotd_countdown_seconds("00:25"), 25.0);
+        assert_eq!(parse_iotd_countdown_seconds("invalid"), 0.0);
+        assert_eq!(iotd_frame_style(1184.0, true).background_style, "highlight");
+        assert_eq!(iotd_frame_style(1184.0, false).background_style, "normal");
+        assert_eq!(iotd_frame_style(1184.0, false).urgency_color_hex, "#A4E8F3");
+        assert_eq!(iotd_frame_style(90.0, false).urgency_color_hex, "#FFD100");
+        assert_eq!(iotd_frame_style(25.0, true).urgency_color_hex, "#FF5555");
+
+        // 4. Eridium readout clamps at BL2's 500 cap (`GetCappedCurrencyAmount(1, ...)`).
+        let swf = build_synthetic_vendor_swf(true);
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new(
+                "UI_VendingMachine/EridiumCap.swf",
+                swf,
+            ))
+            .expect("load synthetic vendor SWF");
+        let mut driver = Bl2VendorMovieDriver::new(handle);
+        let catalog = BlackMarketCatalog::default_sanctuary();
+        assert!(
+            driver
+                .sync_black_market(&mut player, &catalog, 999, 0, None)
+                .unwrap()
+        );
+        assert_eq!(driver.active_banner_title(), Some("BLACK MARKET"));
+        assert_eq!(
+            player.get_variable(handle, "rec_eridium").unwrap(),
+            AsValue::Number(f64::from(MAX_VENDOR_DISPLAY_ERIDIUM))
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "vendingMachine.eridium.eridiumText")
+                .unwrap(),
+            AsValue::String("ER 500".to_string())
+        );
+    }
+
+    #[test]
+    fn p5_06_ammo_full_backpack_full_dimming_tooltip_and_sort_toast_guard() {
+        let ammo_panel = VendorAmmoPanelSnapshot {
+            pistol: VendorAmmoPoolEntry { current: 178, max: 200 },
+            ar: VendorAmmoPoolEntry { current: 280, max: 280 },
+            shotgun: VendorAmmoPoolEntry { current: 80, max: 80 },
+            smg: VendorAmmoPoolEntry { current: 360, max: 360 },
+            sniper: VendorAmmoPoolEntry { current: 48, max: 48 },
+            launcher: VendorAmmoPoolEntry { current: 0, max: 12 },
+            grenade: VendorAmmoPoolEntry { current: 3, max: 3 },
+            highlighted: None,
+        };
+        assert!(!ammo_panel.is_full(VendorAmmoKind::Pistol));
+        assert_eq!(ammo_panel.missing(VendorAmmoKind::Pistol), 22);
+        assert!(ammo_panel.is_full(VendorAmmoKind::Ar));
+        assert_eq!(ammo_panel.missing(VendorAmmoKind::Ar), 0);
+        assert!(ammo_panel.is_full(VendorAmmoKind::Grenade));
+        assert_eq!(ammo_panel.missing(VendorAmmoKind::Launcher), 12);
+
+        // Tooltip purchase dimming matches real BL2 (`#707C84` disabled `[Enter] Purchase`).
+        let tip_enabled = format_vendor_tooltip_html_with_availability(
+            VendorMovieTab::Buy,
+            None,
+            false,
+            false,
+            true,
+        );
+        let tip_disabled = format_vendor_tooltip_html_with_availability(
+            VendorMovieTab::Buy,
+            None,
+            false,
+            false,
+            false,
+        );
+        assert!(!tip_enabled.contains("#707C84"));
+        assert!(tip_disabled.contains("color=\"#707C84\">[Enter] Purchase</font>"));
+        assert!(tip_disabled.contains("[Delete] Sell Trash"));
+
+        // Verify `evaluate_vendor_row_purchase_status` precedence (`SoldOut` -> `BackpackFull` ->
+        // `InsufficientFunds`/`Eridium` -> `AmmoFull`/`HealthFull` -> `Purchasable`).
+        let ammo_view = make_synthetic_ammo_view(1);
+        let ammo_details = VendorMovieDetails::default()
+            .with_backpack(13, 12)
+            .with_ammo_panel(ammo_panel);
+        assert_eq!(
+            evaluate_vendor_row_purchase_status(
+                &ammo_view.rows[1], // Assault Rifle Ammo (280/280 full)
+                VendorShopTheme::Ammo,
+                VendorMovieTab::Buy,
+                &ammo_details,
+            ),
+            VendorRowPurchaseStatus::AmmoFull
+        );
+        assert_eq!(
+            evaluate_vendor_row_purchase_status(
+                &ammo_view.rows[2], // Pistol Ammo (178/200)
+                VendorShopTheme::Ammo,
+                VendorMovieTab::Buy,
+                &ammo_details,
+            ),
+            VendorRowPurchaseStatus::Purchasable
+        );
+        assert_eq!(
+            evaluate_vendor_row_purchase_status(
+                &ammo_view.rows[3], // Grenades (3/3 full)
+                VendorShopTheme::Ammo,
+                VendorMovieTab::Buy,
+                &ammo_details,
+            ),
+            VendorRowPurchaseStatus::AmmoFull
+        );
+        assert_eq!(
+            evaluate_vendor_row_purchase_status(
+                &ammo_view.rows[4], // Equippable Grenade Mod while backpack is 13/12
+                VendorShopTheme::Ammo,
+                VendorMovieTab::Buy,
+                &ammo_details,
+            ),
+            VendorRowPurchaseStatus::BackpackFull
+        );
+        let mut sold_out_gmod = ammo_view.rows[4].clone();
+        sold_out_gmod.sold_out = true;
+        assert_eq!(
+            evaluate_vendor_row_purchase_status(
+                &sold_out_gmod,
+                VendorShopTheme::Ammo,
+                VendorMovieTab::Buy,
+                &ammo_details,
+            ),
+            VendorRowPurchaseStatus::SoldOut
+        );
+
+        // Headless Ruffle synthetic SWF verification for Ammo Dump (`04`-style) & Weapons (`05`-style).
+        let swf = build_synthetic_vendor_swf(true);
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new(
+                "UI_VendingMachine/ParityCheck.swf",
+                swf,
+            ))
+            .expect("load synthetic vendor SWF");
+        let mut driver = Bl2VendorMovieDriver::new(handle);
+
+        // 1. Ammo Dump with selected full AR ammo (`row1`), available Pistol (`row2`), full Grenades
+        //    (`row3`), and full-backpack Grenade Mod (`row4`) + cash `$2,715`.
+        assert!(
+            driver
+                .sync_view_with_details(&mut player, &ammo_view, &ammo_details)
+                .unwrap()
+        );
+        assert_eq!(driver.active_banner_title(), Some("AMMO DUMP"));
+        assert_eq!(
+            player
+                .get_variable(handle, "vendingMachine.credits.cashText")
+                .unwrap(),
+            AsValue::String("$2,715".to_string())
+        );
+        // Selected AR row keeps full 100.0 frame alpha while unselected full/blocked rows dim to 45.0.
+        assert_eq!(
+            player
+                .get_variable(handle, "twoPanelInterface.storagePanel.row1._alpha")
+                .unwrap(),
+            AsValue::Number(100.0)
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "twoPanelInterface.storagePanel.row2._alpha")
+                .unwrap(),
+            AsValue::Number(100.0)
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "twoPanelInterface.storagePanel.row3._alpha")
+                .unwrap(),
+            AsValue::Number(UNAFFORDABLE_ROW_ALPHA)
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "twoPanelInterface.storagePanel.row4._alpha")
+                .unwrap(),
+            AsValue::Number(UNAFFORDABLE_ROW_ALPHA)
+        );
+        // Footer `[Enter] Purchase` is dimmed because selected AR ammo is full (`280/280`).
+        match player.get_variable(handle, "rec_tooltip").unwrap() {
+            AsValue::String(s) => assert!(
+                s.contains("color=\"#707C84\">[Enter] Purchase</font>"),
+                "expected dimmed [Enter] Purchase for full AR ammo, got {s}"
+            ),
+            other => panic!("expected tooltip string, got {other:?}"),
+        }
+        // `visual_layout` reflects live availability per slot (`Pistol` available; `AR`/`Grenade`/`GMod` blocked).
+        let cell_aff = |idx: usize| -> bool {
+            driver
+                .visual_layout()
+                .stock_cells
+                .iter()
+                .find(|c| c.row_index == Some(idx))
+                .expect("stock cell")
+                .affordable
+        };
+        assert!(!cell_aff(1));
+        assert!(cell_aff(2));
+        assert!(!cell_aff(3));
+        assert!(!cell_aff(4));
+
+        // 2. Weapons machine with `BACKPACK 13/12` full + `"SORT: RARITY"` informational toast must
+        //    NOT fire `"purchased"` feedback stamp, and IOTD spotlight highlight tracks selection.
+        let mut wpn_view = make_synthetic_view(VendorTab::Buy, 0);
+        wpn_view.toast = Some("SORT: RARITY".to_string());
+        let wpn_details = VendorMovieDetails::default()
+            .with_player_level(8)
+            .with_backpack(13, 12);
+        assert!(
+            driver
+                .sync_view_with_details(&mut player, &wpn_view, &wpn_details)
+                .unwrap()
+        );
+        assert_eq!(driver.active_banner_title(), Some("MARCUS MUNITIONS"));
+        assert_eq!(
+            driver.iotd_frame_style().map(|s| s.background_style),
+            Some("highlight")
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_fb_frame").unwrap(),
+            AsValue::Undefined,
+            "informational SORT toast must not trigger feedback stamp"
+        );
+        match player.get_variable(handle, "rec_tooltip").unwrap() {
+            AsValue::String(s) => assert!(
+                s.contains("color=\"#707C84\">[Enter] Purchase</font>"),
+                "expected dimmed [Enter] Purchase when backpack is 13/12 full, got {s}"
+            ),
+            other => panic!("expected tooltip string, got {other:?}"),
+        }
+
+        // 3. Compare arrow clearing: switching from a compare snapshot with 2 stat arrows to one
+        //    with only 1 stat arrow must clear the stale arrow on stat2 (`arrow._visible == false`).
+        let mk_detail = || VendorCardDetail {
+            manufacturer: "dahl".to_string(),
+            type_icon: Some("Sniper".to_string()),
+            element: None,
+            level_requirement: Some(8),
+            stats: vec![
+                VendorCardStat::new("Damage", "88", "weaponDamage"),
+                VendorCardStat::new("Accuracy", "95.8", "weaponAccuracy"),
+            ],
+            ..VendorCardDetail::default()
+        };
+        let mk_cmp = |slot_idx: usize, include_acc: bool| {
+            let mut deltas = vec![crate::vendors::compute_vendor_stat_delta(
+                "damage",
+                "Damage",
+                88.0,
+                294.0,
+                true,
+                0,
+                "88".to_string(),
+                "42x7".to_string(),
+            )];
+            if include_acc {
+                deltas.push(crate::vendors::compute_vendor_stat_delta(
+                    "accuracy",
+                    "Accuracy",
+                    95.8,
+                    52.0,
+                    true,
+                    1,
+                    "95.8".to_string(),
+                    "52.0".to_string(),
+                ));
+            }
+            VendorCompareCardData {
+                equipped_slot_index: slot_idx,
+                equipped_slot_label: format!("EQUIPPED SLOT {}/2", slot_idx + 1),
+                equipped_row: wpn_view.rows[0].clone(),
+                equipped_detail: mk_detail(),
+                stat_deltas: deltas,
+                cyclable_slot_count: 2,
+            }
+        };
+        let cmp_two_arrows = VendorMovieDetails::default()
+            .with_featured_detail(mk_detail())
+            .with_compare(mk_cmp(0, true));
+        assert!(driver.toggle_compare());
+        assert!(
+            driver
+                .sync_view_with_details(&mut player, &wpn_view, &cmp_two_arrows)
+                .unwrap()
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "twoPanelInterface.mainCard.stat2.arrow._visible")
+                .unwrap(),
+            AsValue::Bool(true)
+        );
+        let cmp_one_arrow = VendorMovieDetails::default()
+            .with_featured_detail(mk_detail())
+            .with_compare(mk_cmp(1, false));
+        assert!(
+            driver
+                .sync_view_with_details(&mut player, &wpn_view, &cmp_one_arrow)
+                .unwrap()
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "twoPanelInterface.mainCard.stat2.arrow._visible")
+                .unwrap(),
+            AsValue::Bool(false),
+            "stale stat2 compare arrow must clear when newly compared slot lacks that delta"
+        );
+        assert!(!driver.toggle_compare());
+
+        // 4. Sell tab with `featured == None` hides `vendingMachine.iotd` and clears empty `mainCard`.
+        let mut empty_sell = make_synthetic_view(VendorTab::Sell, 0);
+        empty_sell.rows.clear();
+        empty_sell.featured = None;
+        empty_sell.toast = Some("SOLD 2 TRASH ITEMS (+$320)".to_string());
+        assert!(
+            driver
+                .sync_view_with_details(&mut player, &empty_sell, &VendorMovieDetails::default())
+                .unwrap()
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "vendingMachine.iotd._visible")
+                .unwrap(),
+            AsValue::Bool(false)
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "twoPanelInterface.mainCard._visible")
+                .unwrap(),
+            AsValue::Bool(false)
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_fb_frame").unwrap(),
+            AsValue::String("sold".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_fb_label").unwrap(),
+            AsValue::String("SOLD".to_string())
+        );
+    }
+
+    #[test]
+    fn p5_06_zero_avm_churn_idle_and_timer_only_fast_path() {
+        let swf = build_synthetic_vendor_swf(true);
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new(
+                "UI_VendingMachine/TimerFastPath.swf",
+                swf,
+            ))
+            .expect("load synthetic vendor SWF");
+        let mut driver = Bl2VendorMovieDriver::new(handle);
+
+        let mut view = make_synthetic_view(VendorTab::Buy, 0);
+        view.countdown_text = "19:44".to_string();
+        assert!(driver.sync_view(&mut player, &view).unwrap());
+
+        // Settle completely.
+        for _ in 0..usize::from(VENDOR_SETTLE_FRAMES) + 2 {
+            let _ = player.advance(handle, 1.0 / 24.0).unwrap();
+            assert!(!driver.sync_view(&mut player, &view).unwrap());
+        }
+        assert!(!driver.needs_settle_frames());
+
+        // 1. Idle syncs (and whitespace-only equivalent countdowns) issue strictly 0 AVM1 calls.
+        let calls_idle = driver.avm_calls_total();
+        for _ in 0..5 {
+            assert!(!driver.sync_view(&mut player, &view).unwrap());
+        }
+        view.countdown_text = " 19:44 ".to_string();
+        assert!(!driver.sync_view(&mut player, &view).unwrap());
+        assert_eq!(
+            driver.avm_calls_total(),
+            calls_idle,
+            "idle settled driver must issue strictly 0 AVM1 calls"
+        );
+
+        // 2. Ticking only the MM:SS countdown ("19:44" -> "19:43") uses the 1-AVM-call fast path
+        //    (`SetTimeRemaining`) with zero list/header/card teardown and zero follow-up churn.
+        view.countdown_text = "19:43".to_string();
+        assert!(driver.sync_view(&mut player, &view).unwrap());
+        assert_eq!(
+            driver.avm_calls_total(),
+            calls_idle + 1,
+            "timer-only tick must issue strictly 1 AVM1 call (`SetTimeRemaining`)"
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_iotd_timer").unwrap(),
+            AsValue::String("19:43".to_string())
+        );
+        assert_eq!(
+            driver.iotd_frame_style().map(|s| s.urgency_color_hex),
+            Some("#A4E8F3")
+        );
+        let _ = player.advance(handle, 1.0 / 24.0).unwrap();
+        assert!(!driver.sync_view(&mut player, &view).unwrap());
+        assert_eq!(
+            driver.avm_calls_total(),
+            calls_idle + 1,
+            "post-timer frame must not trigger extra settle AVM calls"
+        );
+
+        // 3. Ticking into urgent countdown ("00:25") updates urgency tint in strictly 1 AVM call.
+        view.countdown_text = "00:25".to_string();
+        assert!(driver.sync_view(&mut player, &view).unwrap());
+        assert_eq!(driver.avm_calls_total(), calls_idle + 2);
+        assert_eq!(
+            player.get_variable(handle, "rec_iotd_timer").unwrap(),
+            AsValue::String("00:25".to_string())
+        );
+        assert_eq!(
+            driver.iotd_frame_style().map(|s| s.urgency_color_hex),
+            Some("#FF5555")
+        );
+
+        // 4. On Sell tab (IOTD hidden), countdown ticks issue strictly 0 AVM1 calls and return false.
+        let mut sell_view = make_synthetic_view(VendorTab::Sell, 0);
+        sell_view.countdown_text = "00:25".to_string();
+        assert!(driver.sync_view(&mut player, &sell_view).unwrap());
+        for _ in 0..usize::from(VENDOR_SETTLE_FRAMES) + 2 {
+            let _ = player.advance(handle, 1.0 / 24.0).unwrap();
+            assert!(!driver.sync_view(&mut player, &sell_view).unwrap());
+        }
+        let calls_sell_idle = driver.avm_calls_total();
+        sell_view.countdown_text = "00:24".to_string();
+        assert!(!driver.sync_view(&mut player, &sell_view).unwrap());
+        assert_eq!(
+            driver.avm_calls_total(),
+            calls_sell_idle,
+            "countdown tick while IOTD is hidden must issue strictly 0 AVM1 calls"
+        );
     }
 }
