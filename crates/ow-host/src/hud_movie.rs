@@ -2244,10 +2244,15 @@ fn expand_reload_tooltip_string(raw: &str, key_hint: Option<&str>, fallback: &st
         out.push_str(&rest[..start]);
         let after = &rest[start + prefix_len..];
         if let Some(end) = after.find('>') {
+            let tail = &after[end + 1..];
             if let Some(hint) = key_hint {
-                out.push_str(hint);
+                if out.ends_with('[') && tail.starts_with(']') {
+                    out.push_str(hint.trim_start_matches('[').trim_end_matches(']'));
+                } else {
+                    out.push_str(hint);
+                }
             }
-            rest = &after[end + 1..];
+            rest = tail;
             replaced_token = true;
         } else {
             out.push_str(&rest[start..]);
