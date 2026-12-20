@@ -8875,6 +8875,105 @@ impl SceneRenderer {
 
     /// Computes `(effective_lighting, shadow_strength, shadow_bias, sky_tint_rgb)` by layering
     /// [`LiveRenderOverrides`] over `self.lighting` on the stack (zero heap allocations).
+    /// Returns the effective HDR world lighting for unlightmapped world props (loot containers and
+    /// 3D world pickups) so they share the exact cooked `raw_sky`, HDR `exposure = 1.0`,
+    /// `--live-tune` overrides, and unfogged opaque pass (when fullscreen `HeightFog` Pass 4 runs)
+    /// used by static world geometry, terrain, and BSP (**UNVERIFIED**).
+    pub fn world_prop_lighting(&self) -> Lighting {
+        let (mut eff_lighting, _, _, _) = self.effective_frame_lighting();
+        if self.hdr_post_process()
+            && let Some((raw_u, raw_l)) = eff_lighting.fog.raw_sky
+        {
+            eff_lighting.exposure = 1.0;
+            eff_lighting.sky_upper = raw_u;
+            eff_lighting.sky_lower = raw_l;
+        }
+        let pass_mode = self.debug_pass_mode;
+        let run_fog = matches!(
+            pass_mode,
+            DebugPassMode::Final | DebugPassMode::NoOutline | DebugPassMode::NoPost
+        );
+        let has_active_fog = run_fog
+            && (eff_lighting.fog.max_opacity > 0.0
+                || eff_lighting
+                    .fog
+                    .secondary
+                    .is_some_and(|l2| l2.max_opacity > 0.0));
+        if self.hdr_post_process() && has_active_fog {
+            let mut unfogged = eff_lighting.with_fog(FogParams::disabled());
+            if let Some((raw_u, raw_l)) = eff_lighting.fog.raw_sky {
+                unfogged.sky_upper = raw_u;
+                unfogged.sky_lower = raw_l;
+            }
+            unfogged
+        } else {
+            eff_lighting
+        }
+    }
+
+    /// Computes the exact directional sun shadow matrix and `[strength, bias, inv_dim, active]`
+    /// parameters for this frame so external world layers (loot containers, world pickups) sample
+    /// the identical shadow projection rendered by [`Self::encode_with_backdrop_and_viewmodel_depth`].
+    pub fn frame_directional_shadow(
+        &self,
+        view_proj: &Mat4,
+        eye: [f32; 3],
+        size: (u32, u32),
+    ) -> (Mat4, [f32; 4]) {
+        let (mut eff_lighting, raw_shadow_strength, shadow_bias, _) =
+            self.effective_frame_lighting();
+        if self.hdr_post_process()
+            && let Some((raw_u, raw_l)) = eff_lighting.fog.raw_sky
+        {
+            eff_lighting.exposure = 1.0;
+            eff_lighting.sky_upper = raw_u;
+            eff_lighting.sky_lower = raw_l;
+        }
+        let run_dshadow = self.debug_pass_mode != DebugPassMode::NoDShadowNoFogNoPost;
+        let shadow_strength = if run_dshadow { raw_shadow_strength } else { 0.0 };
+        let cam_orient = extract_camera_orientation(view_proj, eye);
+        let cam_fwd = cam_orient.map_or([1.0, 0.0, 0.0], |c| c.forward);
+        let sun_peak = eff_lighting
+            .sun[0]
+            .max(eff_lighting.sun[1])
+            .max(eff_lighting.sun[2]);
+        let shadow_vp_opt = if shadow_strength > 0.0
+            && sun_peak.is_finite()
+            && sun_peak > 1e-4
+            && self.instances.is_some()
+            && size.0 > 0
+            && size.1 > 0
+        {
+            compute_directional_shadow_vp(
+                eff_lighting.sun_direction,
+                eye,
+                cam_fwd,
+                self.shadow_map_dim,
+            )
+        } else {
+            None
+        };
+        let shadow_active = shadow_vp_opt.is_some();
+        let shadow_vp = shadow_vp_opt.unwrap_or(Mat4::IDENTITY);
+        let shadow_params = [
+            shadow_strength,
+            shadow_bias,
+            1.0 / (self.shadow_map_dim as f32),
+            if shadow_active { 1.0 } else { 0.0 },
+        ];
+        (shadow_vp, shadow_params)
+    }
+
+    /// Borrowed view of the directional sun shadow depth map rendered each frame.
+    pub fn directional_shadow_view(&self) -> &wgpu::TextureView {
+        &self.shadow_depth_view
+    }
+
+    /// Borrowed comparison sampler paired with [`Self::directional_shadow_view`].
+    pub fn directional_shadow_sampler(&self) -> &wgpu::Sampler {
+        &self.shared_resources.shadow_sampler
+    }
+
     fn effective_frame_lighting(&self) -> (Lighting, f32, f32, Option<[f32; 3]>) {
         let mut lit = self.lighting;
         let ov = &self.live_overrides;

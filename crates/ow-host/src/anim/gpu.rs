@@ -64,7 +64,7 @@ const UV_VERTEX_BYTES: u64 = 16;
 /// Bytes of the compute uniform: the placement (mat4) and the vertex count (vec4<u32>).
 const PARAMS_BYTES: u64 = 80;
 /// Bytes of the draw uniform: view-projection (64) + 13 vec4 rows (208) = 272 bytes.
-const GLOBALS_BYTES: u64 = 272;
+const GLOBALS_BYTES: u64 = 352;
 /// Default neutral cool sky rim colour `[r, g, b, blend_weight]` retained for public API compatibility.
 /// `RE-Shader-1` confirmed zero compiled BL2 `FGPUSkinVertexFactory` shaders bind `PostProcessSettings.RimShader_Color`,
 /// so the skinned fragment shader no longer reads `RimShader_Color`.
@@ -179,6 +179,10 @@ struct Globals {
     fog2_extra: vec4<f32>,
     // Reserved uniform slot (unused: RE-Shader-1 confirmed zero compiled BL2 shaders bind RimShader_Color).
     rim_color: vec4<f32>,
+    // World -> directional shadow clip matrix (identity when unbound; UNVERIFIED).
+    shadow_view_proj: mat4x4<f32>,
+    // x = shadow_strength (0..1), y = depth bias, z = 1.0 / shadow_map_size, w = shadow_active (0/1; UNVERIFIED).
+    shadow_params: vec4<f32>,
 };
 
 struct GpuLight {
@@ -248,6 +252,8 @@ struct SkinMaterial {
 
 @group(0) @binding(0) var<uniform> globals: Globals;
 @group(0) @binding(1) var<uniform> dynamic_lights: LightBuffer;
+@group(0) @binding(2) var dir_shadow_map: texture_depth_2d;
+@group(0) @binding(3) var dir_shadow_sampler: sampler_comparison;
 @group(1) @binding(0) var diffuse_tex: texture_2d<f32>;
 @group(1) @binding(1) var normal_tex: texture_2d<f32>;
 @group(1) @binding(2) var emissive_tex: texture_2d<f32>;
@@ -557,6 +563,35 @@ fn eval_combined_height_fog(eye_z: f32, frag_z: f32, dist: f32, ray_dir: vec3<f3
     return CombinedFog(factor, fog_rgb);
 }
 
+// 3x3 PCF directional sun shadow map lookup matching `crate::render::sample_directional_shadow`
+// so world loot containers and pickups receive real-time shadows under arches/cliffs (UNVERIFIED).
+fn sample_directional_shadow(world_pos: vec3<f32>, geom_n: vec3<f32>, sun_dir: vec3<f32>) -> f32 {
+    if (globals.shadow_params.w < 0.5 || globals.shadow_params.x <= 0.0) {
+        return 1.0;
+    }
+    let n_dot_l = clamp(dot(geom_n, sun_dir), 0.0, 1.0);
+    let normal_offset = geom_n * (3.5 + 9.0 * (1.0 - n_dot_l));
+    let sc = globals.shadow_view_proj * vec4<f32>(world_pos + normal_offset, 1.0);
+    let uv = vec2<f32>(sc.x * 0.5 + 0.5, 0.5 - sc.y * 0.5);
+    if (uv.x <= 0.002 || uv.x >= 0.998 || uv.y <= 0.002 || uv.y >= 0.998 || sc.z <= 0.0005 || sc.z >= 0.9995) {
+        return 1.0;
+    }
+    let depth_bias = globals.shadow_params.y * (1.0 + 2.0 * (1.0 - n_dot_l));
+    let cmp_z = clamp(sc.z - depth_bias, 0.0, 1.0);
+    let texel = globals.shadow_params.z;
+    var sum = 0.0;
+    for (var oy = -1; oy <= 1; oy = oy + 1) {
+        for (var ox = -1; ox <= 1; ox = ox + 1) {
+            let offset = vec2<f32>(f32(ox), f32(oy)) * texel;
+            sum = sum + textureSampleCompareLevel(dir_shadow_map, dir_shadow_sampler, uv + offset, cmp_z);
+        }
+    }
+    let pcf = sum * (1.0 / 9.0);
+    let edge_d = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+    let edge_fade = smoothstep(0.002, 0.06, edge_d);
+    return mix(1.0, pcf, edge_fade);
+}
+
 @fragment
 fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     // Sample every texture and screen-space derivative in uniform control flow before branching or discarding.
@@ -744,6 +779,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         discard;
     }
 
+    let is_story_actor_lit = globals.fog2_extra.z > 0.5;
     let twilight = globals.fog_flags.w;
     var sun_rgb = globals.sun.rgb;
     if (twilight > 0.0) {
@@ -759,11 +795,17 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     var sun_u = vec3<f32>(0.0, 0.0, 1.0);
     var has_sun = false;
     var sun = vec3<f32>(0.0, 0.0, 0.0);
+    var sun_shadow_vis = 1.0;
     let sun_len = length(globals.sun_dir.xyz);
     if (len > 1e-6 && sun_len > 1e-6) {
         sun_u = globals.sun_dir.xyz / sun_len;
         has_sun = true;
-        sun = sun_rgb * max(dot(shaded_n, sun_u), 0.0);
+        let shadow_strength = clamp(globals.shadow_params.x, 0.0, 1.0);
+        if (shadow_strength > 0.0 && globals.shadow_params.w > 0.5) {
+            let rt_shadow = sample_directional_shadow(in.world_pos, unit, sun_u);
+            sun_shadow_vis = mix(1.0, rt_shadow * rt_shadow, shadow_strength);
+        }
+        sun = sun_rgb * (max(dot(shaded_n, sun_u), 0.0) * sun_shadow_vis);
     }
     // Exact compiled BL2 `FGPUSkinVertexFactory` quadratic SkyLight hemisphere (`RE-Shader-1`):
     // horizon normals (N.z = 0) receive 0.25 * sky_upper + 0.25 * sky_lower instead of 0.50 linear mix,
@@ -773,11 +815,12 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let w_up = sky_up_t * sky_up_t;
     let w_down = sky_down_t * sky_down_t;
     let sky = w_up * globals.sky_upper.rgb + w_down * globals.sky_lower.rgb;
-    // Floor red/green relative to blue on heavily saturated twilight sky lights so skinned
-    // characters and creatures keep natural colour balance instead of crushing to cobalt/violet
-    // (fitted to real BL2 Claptrap body hue 218 deg / R:B ~0.45, G:B ~0.65; UNVERIFIED).
+    // Floor red/green relative to blue on heavily saturated twilight sky lights ONLY for story
+    // actors (`is_story_actor_lit`) so Claptrap/creatures keep natural colour balance without
+    // turning world loot containers/pickups pale lavender-grey under deep arctic skies (UNVERIFIED).
     let sky_b = max(sky.b, 1e-4);
-    let sky_bal = vec3<f32>(max(sky.r, 0.42 * sky_b), max(sky.g, 0.62 * sky_b), sky.b);
+    let sky_bal_story = vec3<f32>(max(sky.r, 0.42 * sky_b), max(sky.g, 0.62 * sky_b), sky.b);
+    let sky_bal = select(sky, sky_bal_story, is_story_actor_lit);
     let light = (sky_bal + sun) * globals.params.x;
     // Under strongly blue twilight (`twilight > 0`), lift twilight ambient fill for world story
     // actors after quadratic SkyLight weighting so dark fur and faces read crisply while keeping
@@ -818,7 +861,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         var rdotl = 0.0;
         if (has_sun && material.flags.w <= 0.5) {
             let sun_ndotl = max(dot(shaded_n, sun_u), 0.0);
-            sun_vis = smoothstep(0.0, 0.12, sun_ndotl);
+            sun_vis = smoothstep(0.0, 0.12, sun_ndotl) * sun_shadow_vis;
             let r_spec = reflect(-v_dir, shaded_n);
             rdotl = max(dot(r_spec, sun_u), 0.0);
         }
@@ -2372,6 +2415,9 @@ pub struct SkinnedSharedPipelines {
     dummy_identity_pattern: wgpu::TextureView,
     dummy_transparent_decal_tex: wgpu::Texture,
     dummy_transparent_decal: wgpu::TextureView,
+    _dummy_shadow_tex: wgpu::Texture,
+    dummy_shadow_view: wgpu::TextureView,
+    dummy_shadow_sampler: wgpu::Sampler,
     default_material_group: wgpu::BindGroup,
     dynamic_lights_buf: wgpu::Buffer,
     dynamic_lights_scratch: Mutex<Vec<u8>>,
@@ -2453,6 +2499,22 @@ impl SkinnedSharedPipelines {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    count: None,
+                },
             ],
         });
         let tex_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
@@ -2507,6 +2569,31 @@ impl SkinnedSharedPipelines {
             create_dummy_texture(device, "skin dummy identity pattern", true);
         let (dummy_transparent_decal_tex, dummy_transparent_decal) =
             create_dummy_texture(device, "skin dummy transparent decal", true);
+        let dummy_shadow_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("skin dummy shadow map"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let dummy_shadow_view = dummy_shadow_tex.create_view(&Default::default());
+        let dummy_shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("skin dummy shadow sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            compare: Some(wgpu::CompareFunction::LessEqual),
+            ..Default::default()
+        });
         let default_material_group = SkinnedMesh::make_material_group(
             device,
             &material_layout,
@@ -2616,6 +2703,9 @@ impl SkinnedSharedPipelines {
             dummy_identity_pattern,
             dummy_transparent_decal_tex,
             dummy_transparent_decal,
+            _dummy_shadow_tex: dummy_shadow_tex,
+            dummy_shadow_view,
+            dummy_shadow_sampler,
             default_material_group,
             dynamic_lights_buf,
             dynamic_lights_scratch: Mutex::new(Vec::new()),
@@ -3331,6 +3421,9 @@ pub struct SkinnedMesh {
     rim_color: Option<[f32; 4]>,
     emissive_scale: f32,
     foot_ground_z: Option<f32>,
+    shadow_view_proj: Mat4,
+    shadow_params: [f32; 4],
+    shadow_bound_ptr: usize,
 }
 
 impl SkinnedMesh {
@@ -3434,6 +3527,14 @@ impl SkinnedMesh {
                     binding: 1,
                     resource: shared_pipelines.dynamic_lights_buf.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&shared_pipelines.dummy_shadow_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&shared_pipelines.dummy_shadow_sampler),
+                },
             ],
         });
 
@@ -3452,7 +3553,55 @@ impl SkinnedMesh {
             rim_color: None,
             emissive_scale: 1.0,
             foot_ground_z: None,
+            shadow_view_proj: Mat4::IDENTITY,
+            shadow_params: [0.0; 4],
+            shadow_bound_ptr: 0,
         }
+    }
+
+    /// Binds a live directional sun shadow map and comparison sampler to this mesh's globals bind
+    /// group, rebuilding the bind group only when the texture view pointer changes (zero per-frame
+    /// GPU allocations after the first bind; **UNVERIFIED**).
+    pub fn set_directional_shadow_map(
+        &mut self,
+        device: &wgpu::Device,
+        view: &wgpu::TextureView,
+        sampler: &wgpu::Sampler,
+    ) {
+        let ptr = view as *const wgpu::TextureView as usize;
+        if self.shadow_bound_ptr == ptr {
+            return;
+        }
+        self.globals_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("skin globals shadow"),
+            layout: &self.shared.globals_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.globals.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.shared.dynamic_lights_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+            ],
+        });
+        self.shadow_bound_ptr = ptr;
+    }
+
+    /// Updates the directional shadow matrix and parameters `[strength, bias, inv_dim, active]`
+    /// written into `Globals` by [`Self::set_view`] / [`Self::set_story_actor_view`].
+    pub fn set_directional_shadow(&mut self, shadow_vp: Mat4, shadow_params: [f32; 4]) {
+        self.shadow_view_proj = shadow_vp;
+        self.shadow_params = shadow_params;
     }
 
     /// Clones the shared [`Arc<SkinnedTemplateGpu>`] handle backing this mesh so additional
@@ -4088,6 +4237,8 @@ impl SkinnedMesh {
             rim_color[2],
             rim_color[3],
         ]));
+        globals.extend(palette_bytes(std::slice::from_ref(&self.shadow_view_proj)));
+        globals.extend(floats(&self.shadow_params));
         debug_assert_eq!(globals.len(), GLOBALS_BYTES as usize);
         queue.write_buffer(&self.globals, 0, &globals);
     }
@@ -4213,7 +4364,7 @@ mod sampler_tests {
     fn skinned_address_samplers_enable_16x_anisotropic_filtering_with_linear_mips() {
         assert_eq!(SKINNED_SAMPLER_ANISOTROPY_CLAMP, 16);
         assert!(SKINNED_SAMPLER_ANISOTROPY_CLAMP > 1);
-        assert_eq!(GLOBALS_BYTES, 272);
+        assert_eq!(GLOBALS_BYTES, 352);
         assert_eq!(GLOBALS_BYTES % 16, 0);
         assert_eq!(DEFAULT_SKINNED_RIM_COLOR, [0.55, 0.72, 0.96, 1.0]);
         assert!((SKINNED_HEIGHT_FOG_MIN_DIST_UU - 140.0).abs() < 1e-6);
@@ -5179,8 +5330,9 @@ pub(crate) mod sky_balance_tests {
             "skinned fragment shader must clamp sky_b"
         );
         assert!(
-            SHADER.contains("let sky_bal = vec3<f32>(max(sky.r, 0.42 * sky_b), max(sky.g, 0.62 * sky_b), sky.b);"),
-            "skinned fragment shader must floor red/green ambient channels relative to blue"
+            SHADER.contains("let sky_bal_story = vec3<f32>(max(sky.r, 0.42 * sky_b), max(sky.g, 0.62 * sky_b), sky.b);")
+                && SHADER.contains("let sky_bal = select(sky, sky_bal_story, is_story_actor_lit);"),
+            "skinned fragment shader must floor red/green ambient channels for story actors while keeping world props on physical sky"
         );
         assert!(
             SHADER.contains("let light = (sky_bal + sun) * globals.params.x;"),
@@ -5898,7 +6050,9 @@ mod dynamic_lights_tests {
         // 2. WGSL declares the exact `LightBuffer` uniform binding and compiled D3D9 quadratic falloff + Phong loop.
         assert!(SHADER.contains("struct GpuLight {"));
         assert!(SHADER.contains("struct LightBuffer {"));
-        assert!(SHADER.contains("@group(0) @binding(1) var<uniform> dynamic_lights: LightBuffer;"));
+        assert!(SHADER.contains("@group(0) @binding(1) var<uniform> dynamic_lights: LightBuffer;
+@group(0) @binding(2) var dir_shadow_map: texture_depth_2d;
+@group(0) @binding(3) var dir_shadow_sampler: sampler_comparison;"));
         assert!(SHADER.contains("let light_count = min(dynamic_lights.count.x, 128u);"));
         assert!(SHADER.contains("let norm_d_sq = dist_sq * (inv_r * inv_r);"));
         assert!(SHADER.contains("let base_atten = 1.0 - clamp(norm_d_sq, 0.0, 1.0);"));

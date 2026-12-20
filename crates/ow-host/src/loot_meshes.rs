@@ -2243,11 +2243,11 @@ fn container_world_affine(pos_uu: [f32; 3], yaw_rad: f32) -> Option<Affine> {
     affine.is_finite().then_some(affine)
 }
 
-fn fallback_interior_shelf_pose_affine(
+fn fallback_interior_shelf_affine(
     hint: LootContainerMeshHint,
     world_affine: &Affine,
     socket_name: &str,
-) -> Option<([f32; 3], f32, f32)> {
+) -> Option<Affine> {
     if !world_affine.is_finite() {
         return None;
     }
@@ -2270,6 +2270,15 @@ fn fallback_interior_shelf_pose_affine(
         ],
     };
     let composed = local_aff.then(world_affine);
+    composed.is_finite().then_some(composed)
+}
+
+fn fallback_interior_shelf_pose_affine(
+    hint: LootContainerMeshHint,
+    world_affine: &Affine,
+    socket_name: &str,
+) -> Option<([f32; 3], f32, f32)> {
+    let composed = fallback_interior_shelf_affine(hint, world_affine, socket_name)?;
     affine_to_world_pose_deg(&composed)
 }
 
@@ -2326,7 +2335,47 @@ fn affine_to_world_pose_deg(world: &Affine) -> Option<([f32; 3], f32, f32)> {
     Some((pos, yaw_deg, pitch_deg))
 }
 
-fn eval_socket_pose_on_skeleton_affine(
+fn affine_unit_basis(world: &Affine) -> Option<[[f32; 3]; 3]> {
+    if !world.is_finite() {
+        return None;
+    }
+    let norm_row = |r: [f64; 3]| -> Option<[f32; 3]> {
+        let len = sqrt_f64(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]);
+        if !(len.is_finite() && len > 1e-6) {
+            return None;
+        }
+        let out = [(r[0] / len) as f32, (r[1] / len) as f32, (r[2] / len) as f32];
+        out.iter().all(|c| c.is_finite()).then_some(out)
+    };
+    let x = norm_row(world.rows[0])?;
+    let y_raw = norm_row(world.rows[1])?;
+    let z_raw = norm_row(world.rows[2])?;
+    // Gram-Schmidt orthonormalize while preserving handedness from the cooked socket basis.
+    let dot_xy = x[0] * y_raw[0] + x[1] * y_raw[1] + x[2] * y_raw[2];
+    let y_orth = [
+        y_raw[0] - x[0] * dot_xy,
+        y_raw[1] - x[1] * dot_xy,
+        y_raw[2] - x[2] * dot_xy,
+    ];
+    let y = normalize_vec3(y_orth).unwrap_or(y_raw);
+    let z_cross = cross_vec3(x, y);
+    let z_sign = if dot_vec3(z_cross, z_raw) < 0.0 { -1.0 } else { 1.0 };
+    let z = normalize_vec3([
+        z_cross[0] * z_sign,
+        z_cross[1] * z_sign,
+        z_cross[2] * z_sign,
+    ])
+    .unwrap_or(z_raw);
+    Some([x, y, z])
+}
+
+fn affine_to_world_pose_and_basis(world: &Affine) -> Option<([f32; 3], f32, f32, [[f32; 3]; 3])> {
+    let (pos, yaw_deg, pitch_deg) = affine_to_world_pose_deg(world)?;
+    let basis = affine_unit_basis(world)?;
+    Some((pos, yaw_deg, pitch_deg, basis))
+}
+
+fn eval_socket_affine_on_skeleton_affine(
     hint: LootContainerMeshHint,
     skeleton: &Skeleton,
     sockets: &[SkeletalSocket],
@@ -2334,7 +2383,7 @@ fn eval_socket_pose_on_skeleton_affine(
     world_affine: &Affine,
     socket_name: &str,
     open_fraction: f32,
-) -> Option<([f32; 3], f32, f32)> {
+) -> Option<Affine> {
     if !world_affine.is_finite() {
         return None;
     }
@@ -2343,7 +2392,7 @@ fn eval_socket_pose_on_skeleton_affine(
         .find(|s| s.socket_name.eq_ignore_ascii_case(socket_name))
         .or_else(|| sockets.first());
     let Some(sock) = sock else {
-        return fallback_interior_shelf_pose_affine(hint, world_affine, socket_name);
+        return fallback_interior_shelf_affine(hint, world_affine, socket_name);
     };
     let pose = if let Some((clip, dur)) = open_clip {
         let frac = if open_fraction.is_finite() {
@@ -2366,11 +2415,31 @@ fn eval_socket_pose_on_skeleton_affine(
     );
     if let Some(world) =
         socket_world_affine(skeleton, &pose, world_affine, &sock.bone_name, &relative)
-        && let Some(out) = affine_to_world_pose_deg(&world)
     {
-        return Some(out);
+        return Some(world);
     }
-    fallback_interior_shelf_pose_affine(hint, world_affine, socket_name)
+    fallback_interior_shelf_affine(hint, world_affine, socket_name)
+}
+
+fn eval_socket_pose_on_skeleton_affine(
+    hint: LootContainerMeshHint,
+    skeleton: &Skeleton,
+    sockets: &[SkeletalSocket],
+    open_clip: Option<&(BoundClip, f32)>,
+    world_affine: &Affine,
+    socket_name: &str,
+    open_fraction: f32,
+) -> Option<([f32; 3], f32, f32)> {
+    let world = eval_socket_affine_on_skeleton_affine(
+        hint,
+        skeleton,
+        sockets,
+        open_clip,
+        world_affine,
+        socket_name,
+        open_fraction,
+    )?;
+    affine_to_world_pose_deg(&world)
 }
 
 fn eval_socket_pose_on_skeleton(
@@ -2557,6 +2626,39 @@ impl ContainerSocketPoseTable {
     }
 
     /// Evaluates `actor_world * bone_open_pose(open_fraction) * socket_local` for `socket_name`,
+    /// returning `(world_pos_uu, yaw_deg, pitch_deg, orthonormal_basis)` so tilted containers and
+    /// rolled/vertical sockets preserve full 3D orientation without gimbal lock (**UNVERIFIED**).
+    pub fn evaluate_socket_world_pose_with_basis(
+        &self,
+        hint: LootContainerMeshHint,
+        actor_pos_uu: [f32; 3],
+        actor_yaw_rad: f32,
+        socket_name: &str,
+        open_fraction: f32,
+    ) -> Option<([f32; 3], f32, f32, [[f32; 3]; 3])> {
+        let world_affine = if self.cooked_transforms.is_empty() {
+            container_world_affine(actor_pos_uu, actor_yaw_rad)?
+        } else {
+            self.cooked_transforms
+                .resolve_world_affine(hint, actor_pos_uu, actor_yaw_rad, 0.0)?
+        };
+        let sock_affine = if let Some(entry) = self.entries.get(&hint) {
+            eval_socket_affine_on_skeleton_affine(
+                hint,
+                &entry.skeleton,
+                &entry.sockets,
+                entry.open_clip.as_ref(),
+                &world_affine,
+                socket_name,
+                open_fraction,
+            )?
+        } else {
+            fallback_interior_shelf_affine(hint, &world_affine, socket_name)?
+        };
+        affine_to_world_pose_and_basis(&sock_affine)
+    }
+
+    /// Evaluates `actor_world * bone_open_pose(open_fraction) * socket_local` for `socket_name`,
     /// composing full cooked 3D actor rotation/scale and `SkeletalMeshComponent` transforms when
     /// present in [`Self::cooked_transforms`], returning `(world_pos_uu, yaw_deg, pitch_deg)`.
     pub fn evaluate_socket_world_pose(
@@ -2567,37 +2669,14 @@ impl ContainerSocketPoseTable {
         socket_name: &str,
         open_fraction: f32,
     ) -> Option<([f32; 3], f32, f32)> {
-        if self.cooked_transforms.is_empty() {
-            if let Some(entry) = self.entries.get(&hint) {
-                return eval_socket_pose_on_skeleton(
-                    hint,
-                    &entry.skeleton,
-                    &entry.sockets,
-                    entry.open_clip.as_ref(),
-                    actor_pos_uu,
-                    actor_yaw_rad,
-                    socket_name,
-                    open_fraction,
-                );
-            }
-            return fallback_interior_shelf_pose(hint, actor_pos_uu, actor_yaw_rad, socket_name);
-        }
-        let world_affine =
-            self.cooked_transforms
-                .resolve_world_affine(hint, actor_pos_uu, actor_yaw_rad, 0.0)?;
-        if let Some(entry) = self.entries.get(&hint) {
-            eval_socket_pose_on_skeleton_affine(
-                hint,
-                &entry.skeleton,
-                &entry.sockets,
-                entry.open_clip.as_ref(),
-                &world_affine,
-                socket_name,
-                open_fraction,
-            )
-        } else {
-            fallback_interior_shelf_pose_affine(hint, &world_affine, socket_name)
-        }
+        self.evaluate_socket_world_pose_with_basis(
+            hint,
+            actor_pos_uu,
+            actor_yaw_rad,
+            socket_name,
+            open_fraction,
+        )
+        .map(|(pos, yaw, pitch, _)| (pos, yaw, pitch))
     }
 
     /// Evaluates the fully-open (`open_fraction = 1.0`) cooked world pose for `socket_name`.
@@ -3599,6 +3678,37 @@ impl LootContainerMeshLayer {
         lighting: &Lighting,
         containers: &[LootContainerTransformUpdate],
     ) {
+        self.prepare_with_shadow(
+            device,
+            queue,
+            encoder,
+            target_format,
+            shared_pipelines,
+            view_projection,
+            camera_eye_uu,
+            lighting,
+            None,
+            containers,
+        );
+    }
+
+    /// Updates poses & transforms for visible loot containers with optional live directional sun
+    /// shadow map binding (`(view, sampler, shadow_vp, shadow_params)`) so containers under
+    /// overhangs and arches receive real-time shadows matching static world geometry (**UNVERIFIED**).
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_with_shadow(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target_format: wgpu::TextureFormat,
+        shared_pipelines: Option<Arc<SkinnedSharedPipelines>>,
+        view_projection: &Mat4,
+        camera_eye_uu: [f32; 3],
+        lighting: &Lighting,
+        shadow_binding: Option<(&wgpu::TextureView, &wgpu::Sampler, Mat4, [f32; 4])>,
+        containers: &[LootContainerTransformUpdate],
+    ) {
         self.active_draws.clear();
         self.last_skin_dispatches = 0;
         self.overlay_verts.clear();
@@ -3893,6 +4003,15 @@ impl LootContainerMeshLayer {
                 }
 
                 slot.owner_container_id = Some(c.id);
+                if let Some((shadow_view, shadow_sampler, shadow_vp, shadow_params)) =
+                    shadow_binding
+                {
+                    slot.mesh
+                        .set_directional_shadow_map(device, shadow_view, shadow_sampler);
+                    slot.mesh.set_directional_shadow(shadow_vp, shadow_params);
+                } else {
+                    slot.mesh.set_directional_shadow(Mat4::IDENTITY, [0.0; 4]);
+                }
                 slot.mesh.set_view(queue, view_projection, lighting);
                 self.active_draws.push((hint, slot_idx));
             }
@@ -3934,6 +4053,53 @@ impl Default for LootContainerMeshLayer {
 // ---------------------------------------------------------------------------------------------------------------
 // 3D World Pickup Mesh Renderer (`WorldPickupMeshLayer`)
 // ---------------------------------------------------------------------------------------------------------------
+
+/// Computes the engine-space world placement matrix for a 3D world loot pickup at `position_uu`
+/// oriented by an explicit orthonormal 3D basis `[fwd, right, up]` and uniformly scaled by `scale`
+/// (preserves full cooked UE3 socket `Pitch`/`Yaw`/`Roll` and tilted container orientation with
+/// zero gimbal lock; **UNVERIFIED**).
+pub fn world_pickup_matrix_from_basis(
+    position_uu: [f32; 3],
+    basis: [[f32; 3]; 3],
+    scale: f32,
+) -> Option<Mat4> {
+    if !position_uu.iter().all(|c| c.is_finite())
+        || !basis.iter().all(|r| r.iter().all(|c| c.is_finite()))
+        || !(scale.is_finite() && scale > 0.0)
+    {
+        return None;
+    }
+    let s = f64::from(scale);
+    let affine = Affine {
+        rows: [
+            [
+                f64::from(basis[0][0]) * s,
+                f64::from(basis[0][1]) * s,
+                f64::from(basis[0][2]) * s,
+            ],
+            [
+                f64::from(basis[1][0]) * s,
+                f64::from(basis[1][1]) * s,
+                f64::from(basis[1][2]) * s,
+            ],
+            [
+                f64::from(basis[2][0]) * s,
+                f64::from(basis[2][1]) * s,
+                f64::from(basis[2][2]) * s,
+            ],
+        ],
+        translation: [
+            f64::from(position_uu[0]),
+            f64::from(position_uu[1]),
+            f64::from(position_uu[2]),
+        ],
+    };
+    if !affine.is_finite() {
+        return None;
+    }
+    let mat = affine.to_engine();
+    mat.is_finite().then_some(mat)
+}
 
 /// Computes the engine-space world placement matrix for a 3D world loot pickup at `position_uu`,
 /// oriented by `(yaw_deg, pitch_deg)` and uniformly scaled by `scale` (**UNVERIFIED**).
@@ -5684,6 +5850,7 @@ impl WorldPickupMeshLayer {
             view_projection,
             camera_eye_uu,
             lighting,
+            None,
             pickups,
             None,
             None,
@@ -5721,6 +5888,44 @@ impl WorldPickupMeshLayer {
             view_projection,
             camera_eye_uu,
             lighting,
+            None,
+            pickups,
+            gear_builder,
+            weapon_builder,
+            prewarmed_startup,
+            false,
+        );
+    }
+
+    /// Like [`Self::prepare`], with optional live directional sun shadow map binding so world
+    /// pickups inside shadowed lockers/arches receive real-time shadows (**UNVERIFIED**).
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_with_shadow(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target_format: wgpu::TextureFormat,
+        shared_pipelines: Option<Arc<SkinnedSharedPipelines>>,
+        view_projection: &Mat4,
+        camera_eye_uu: [f32; 3],
+        lighting: &Lighting,
+        shadow_binding: Option<(&wgpu::TextureView, &wgpu::Sampler, Mat4, [f32; 4])>,
+        pickups: &[LootPickup3dVisual],
+        gear_builder: Option<&mut GearSlotBuilder>,
+        weapon_builder: Option<&mut WeaponSlotBuilder>,
+        prewarmed_startup: Option<&Package>,
+    ) {
+        self.prepare_inner(
+            device,
+            queue,
+            encoder,
+            target_format,
+            shared_pipelines,
+            view_projection,
+            camera_eye_uu,
+            lighting,
+            shadow_binding,
             pickups,
             gear_builder,
             weapon_builder,
@@ -5740,6 +5945,7 @@ impl WorldPickupMeshLayer {
         view_projection: &Mat4,
         camera_eye_uu: [f32; 3],
         lighting: &Lighting,
+        shadow_binding: Option<(&wgpu::TextureView, &wgpu::Sampler, Mat4, [f32; 4])>,
         pickups: &[LootPickup3dVisual],
         mut gear_builder: Option<&mut GearSlotBuilder>,
         mut weapon_builder: Option<&mut WeaponSlotBuilder>,
@@ -5825,16 +6031,34 @@ impl WorldPickupMeshLayer {
                 continue;
             };
             let mut render_pos = p.position;
-            // Lift flat/sloped-tray pickups whose cooked origin sits above their bottom face
-            // (`min_z < 0`) so they sit flush ON TOP of open container trays (including tilted
-            // ramps/barges up to ~35 deg) and floor surfaces without clipping, while leaving
-            // vertical weapon-rack slots (`|pitch| >= 40 deg`) untouched (**UNVERIFIED**).
-            if p.pitch_deg.abs() < 40.0 && tmpl.ground_lift_z_uu > 0.0 {
-                render_pos[2] += tmpl.ground_lift_z_uu * p.scale;
-            }
-            let Some(world_mat) = world_pickup_matrix(render_pos, p.yaw_deg, p.pitch_deg, p.scale)
-            else {
-                continue;
+            let world_mat = if let Some(basis) = p.orientation {
+                // Socket-mounted pickup: lift along the socket's own local `+Z` normal ONLY for
+                // flat/tilted shelves (`basis[2][2].abs() > 0.65`) so items on tilted lockers sit
+                // flush on the shelf without drifting sideways into the walls, while leaving
+                // vertical/sideways weapon & shield racks untouched (**UNVERIFIED**).
+                if basis[2][2].abs() > 0.65 && tmpl.ground_lift_z_uu > 0.0 {
+                    let lift = tmpl.ground_lift_z_uu * p.scale;
+                    render_pos[0] += basis[2][0] * lift;
+                    render_pos[1] += basis[2][1] * lift;
+                    render_pos[2] += basis[2][2] * lift;
+                }
+                let Some(m) = world_pickup_matrix_from_basis(render_pos, basis, p.scale) else {
+                    continue;
+                };
+                m
+            } else {
+                // Lift flat/sloped-tray pickups whose cooked origin sits above their bottom face
+                // (`min_z < 0`) so they sit flush ON TOP of open container trays (including tilted
+                // ramps/barges up to ~35 deg) and floor surfaces without clipping, while leaving
+                // vertical weapon-rack slots (`|pitch| >= 40 deg`) untouched (**UNVERIFIED**).
+                if p.pitch_deg.abs() < 40.0 && tmpl.ground_lift_z_uu > 0.0 {
+                    render_pos[2] += tmpl.ground_lift_z_uu * p.scale;
+                }
+                let Some(m) = world_pickup_matrix(render_pos, p.yaw_deg, p.pitch_deg, p.scale)
+                else {
+                    continue;
+                };
+                m
             };
             if let Some(beam) = p.beam.as_ref() {
                 let world_aabb = transformed_aabb_world(&tmpl.local_aabb, &world_mat);
@@ -5927,6 +6151,15 @@ impl WorldPickupMeshLayer {
                     self.total_skin_dispatches = self.total_skin_dispatches.saturating_add(1);
                 }
                 slot.owner_pickup_id = Some(pid);
+                if let Some((shadow_view, shadow_sampler, shadow_vp, shadow_params)) =
+                    shadow_binding
+                {
+                    slot.mesh
+                        .set_directional_shadow_map(device, shadow_view, shadow_sampler);
+                    slot.mesh.set_directional_shadow(shadow_vp, shadow_params);
+                } else {
+                    slot.mesh.set_directional_shadow(Mat4::IDENTITY, [0.0; 4]);
+                }
                 slot.mesh.set_view(queue, view_projection, lighting);
                 self.active_draws.push((key.clone(), slot_idx));
             }
@@ -6754,6 +6987,7 @@ mod tests {
                 position: [120.0, 0.0, 10.0],
                 yaw_deg: 0.0,
                 pitch_deg: 0.0,
+                orientation: None,
                 scale: 1.0,
                 kind: LootPickup3dKind::StaticPickup {
                     spec: cash_spec.clone(),
@@ -6766,6 +7000,7 @@ mod tests {
                 position: [260.0, 0.0, 10.0],
                 yaw_deg: 45.0,
                 pitch_deg: 0.0,
+                orientation: None,
                 scale: 1.0,
                 kind: LootPickup3dKind::StaticPickup {
                     spec: health_spec.clone(),
@@ -6868,6 +7103,7 @@ mod tests {
             position: [150.0, 20.0, 10.0],
             yaw_deg: 0.0,
             pitch_deg: 0.0,
+            orientation: None,
             scale: 1.0,
             kind: LootPickup3dKind::Weapon {
                 slot: Box::new(synth_weapon),
@@ -7979,6 +8215,7 @@ mod tests {
             position: [120.0, 0.0, 30.0],
             yaw_deg: 270.0,
             pitch_deg: 90.0,
+            orientation: None,
             scale: 1.0,
             kind: LootPickup3dKind::Weapon {
                 slot: Box::new(synth_rifle.clone()),
@@ -8007,6 +8244,7 @@ mod tests {
                 position: [150.0, 15.0, 20.0],
                 yaw_deg: 45.0,
                 pitch_deg: 0.0,
+                orientation: None,
                 scale: 0.85,
                 kind: LootPickup3dKind::StaticPickup {
                     spec: GearVisualSpec::cash_pickup(),

@@ -3681,7 +3681,15 @@ pub(super) fn draw_world(
         lighting,
         story_actor_instances,
     );
-    loot_container_meshes.prepare(
+    let prop_lighting = renderer.world_prop_lighting();
+    let (shadow_vp, shadow_params) = renderer.frame_directional_shadow(vp, view.eye, size);
+    let prop_shadow = Some((
+        renderer.directional_shadow_view(),
+        renderer.directional_shadow_sampler(),
+        shadow_vp,
+        shadow_params,
+    ));
+    loot_container_meshes.prepare_with_shadow(
         device,
         queue,
         encoder,
@@ -3689,10 +3697,11 @@ pub(super) fn draw_world(
         story_actors.shared_pipelines(),
         vp,
         view.eye,
-        lighting,
+        &prop_lighting,
+        prop_shadow,
         loot_container_updates,
     );
-    world_pickups.prepare(
+    world_pickups.prepare_with_shadow(
         device,
         queue,
         encoder,
@@ -3700,7 +3709,8 @@ pub(super) fn draw_world(
         story_actors.shared_pipelines(),
         vp,
         view.eye,
-        lighting,
+        &prop_lighting,
+        prop_shadow,
         loot_pickups_3d,
         gear_builder,
         weapon_builder,

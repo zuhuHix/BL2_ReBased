@@ -1229,3 +1229,51 @@ fn thin_per_poly_carpet_lip_steps_up_smoothly_without_stalling() {
         blocked.location[0]
     );
 }
+
+/// Regression: a tilted floor board/ramp (`Prop_Panels.HullPanel` tilted ~4.4 deg) has a thin front
+/// leading edge whose outward normal points slightly downward (`n.z ≈ -0.077`). Walking straight
+/// into that overhanging lip must step cleanly onto the board without jumping, while a tall
+/// overhanging wall (> max_step_height) remains blocked.
+#[test]
+fn tilted_floor_board_with_overhanging_front_lip_steps_up_smoothly() {
+    let floor = cuboid([-400.0, -200.0, -20.0], [400.0, 200.0, 0.0], 0);
+    // Synthetic tilted floor board (4.4 deg upward slope along +X, 4 uu thick) whose front face
+    // leans slightly toward -X with downward normal n ≈ [-0.997, 0.0, -0.077].
+    let tilt = (4.4_f64).to_radians();
+    let (s, c) = (ow_core::num::sin_f64(tilt), ow_core::num::cos_f64(tilt));
+    let board_pt = |lx: f64, ly: f64, lz: f64| -> [f64; 3] {
+        [60.0 + lx * c - lz * s, ly, 0.0 + lx * s + lz * c]
+    };
+    let pts = [
+        board_pt(0.0, -100.0, 0.0),
+        board_pt(160.0, -100.0, 0.0),
+        board_pt(160.0, 100.0, 0.0),
+        board_pt(0.0, 100.0, 0.0),
+        board_pt(0.0, -100.0, 4.2),
+        board_pt(160.0, -100.0, 4.2),
+        board_pt(160.0, 100.0, 4.2),
+        board_pt(0.0, 100.0, 4.2),
+    ];
+    let tris = [
+        [0, 2, 1], [0, 3, 2], // bottom
+        [4, 5, 6], [4, 6, 7], // top
+        [0, 1, 5], [0, 5, 4], // -Y
+        [3, 7, 6], [3, 6, 2], // +Y
+        [0, 4, 7], [0, 7, 3], // front overhanging lip (-X, slightly -Z)
+        [1, 2, 6], [1, 6, 5], // back (+X)
+    ];
+    let board = Brush::from_hull(&pts, &tris, 1).expect("tilted board hull");
+    let world = CollisionWorld::new(vec![floor, board]);
+
+    let mut mover = standing(&world, [0.0, 0.0], 0);
+    let mut input = MoveInput::default();
+    input.forward = 1.0;
+    for _ in 0..60 {
+        mover.tick(&world, &input, 1.0 / 60.0);
+    }
+    assert!(
+        mover.location[0] > 180.0,
+        "pawn must walk smoothly over tilted floor board's overhanging front lip without jumping, stalled at x={}",
+        mover.location[0]
+    );
+}
