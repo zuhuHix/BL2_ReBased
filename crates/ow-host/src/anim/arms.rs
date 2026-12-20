@@ -111,6 +111,37 @@ pub const UNARMED_PLAYER_VIEW_OFFSET_UU: [f32; 3] = [0.0, 0.0, 0.0];
 /// Cooked `BlendOutTime` in seconds for `Glacial_Dynamic.upk`'s `SpecialMove_ClaptrapIntroHands_First`
 /// (`Anim_Glacial.Anim_UnarmedHands.ClaptrapIntro`, `902` frames / `30.0667 s`; `RE-Matinee-2`).
 pub const UNARMED_INTRO_BLEND_OUT_SECS: f64 = 1.0;
+/// Soft downward-pitch floor in degrees for the `ClaptrapIntro` opening wake camera (**UNVERIFIED**
+/// host framing calibration).
+///
+/// In `Glacial_Dynamic.upk`'s `Anim_UnarmedHands.ClaptrapIntro`, the raw `Camera` bone dips to
+/// `-29°..-36°` downward during `t = 0..8 s` (and `-24°..-32°` at `t = 24..28 s`). Without BL2's
+/// Matinee wake whiteout and widened wake FOV, applying that unattenuated downward pitch at `58.7°`
+/// VFOV pushes the snow horizon to the top edge of the viewport and cuts Claptrap off above his
+/// wheel. Smoothly compressing downward pitch toward this `-5.5°` floor preserves gentle horizon
+/// framing (`~-5°..+2°`, framing Claptrap, his shovel, green antenna, and aurora sky cleanly per
+/// `ref_claptrap_shovel.png`) while converging smoothly to exact zero at clip end.
+pub const INTRO_CAMERA_MAX_DOWNWARD_PITCH_DEG: f64 = 5.5;
+
+/// Smoothly limits downward intro camera pitch (`pitch < 0`) toward `-INTRO_CAMERA_MAX_DOWNWARD_PITCH_DEG`
+/// via a C-infinity rational curve (`-limit * d / (d + limit)`), passing upward and zero pitch
+/// through unchanged (**UNVERIFIED** host framing calibration).
+fn horizon_limit_intro_camera_pitch(raw_pitch_units: i32) -> i32 {
+    if raw_pitch_units >= 0 {
+        return raw_pitch_units;
+    }
+    let d_deg = -(f64::from(raw_pitch_units) / ow_core::units::ROTATOR_UNITS_PER_DEGREE);
+    if !(d_deg.is_finite() && d_deg > 0.0) {
+        return 0;
+    }
+    let limit = INTRO_CAMERA_MAX_DOWNWARD_PITCH_DEG;
+    let compressed_deg = (limit * d_deg) / (d_deg + limit);
+    let units = -(compressed_deg * ow_core::units::ROTATOR_UNITS_PER_DEGREE);
+    if !units.is_finite() {
+        return 0;
+    }
+    units.round() as i32
+}
 /// Stock `Anim_Siren.Siren_1st.Phase_Lock_Lift` duration (`26` frames at `30 fps` = `0.8667 s`;
 /// `docs/verification/NATIVE_PHASELOCK_PRESENTATION.md` section 3, **UNVERIFIED** live).
 pub const PHASELOCK_CAST_CLIP_DURATION_SECS: f64 = 26.0 / 30.0;
@@ -3003,7 +3034,12 @@ impl Arms {
         if !delta_pos.iter().all(|c| c.is_finite()) {
             return None;
         }
-        let delta_rot = crate::frame::rotator_from_engine(&delta_rot_affine.to_engine())?;
+        let raw_rot = crate::frame::rotator_from_engine(&delta_rot_affine.to_engine())?;
+        let delta_rot = Rotator::new(
+            horizon_limit_intro_camera_pitch(raw_rot.pitch),
+            raw_rot.yaw,
+            raw_rot.roll,
+        );
         Some((delta_pos, delta_rot))
     }
 
@@ -5868,5 +5904,134 @@ mod phaselock_arms_tests {
         layer.set_sprinting(false);
         let back_idle = layer.arms_mut().advance_steps(15, 1.0 / 60.0).unwrap();
         assert!((back_idle.model[1].translation[2] - (-14.0)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn claptrap_intro_wake_camera_pitch_stays_horizon_aligned_and_converges_to_zero() {
+        let id = [0.0f32, 0.0, 0.0, 1.0];
+        let standing_pos = [0.0f32, 0.0, 144.0];
+        let snow_pos = [24.0f32, -2.0, 13.0];
+        let q_axis = |axis: [f64; 3], deg: f64| -> [f64; 4] {
+            let h = (deg * 0.5).to_radians();
+            let s = ow_core::num::sin_f64(h);
+            [axis[0] * s, axis[1] * s, axis[2] * s, ow_core::num::cos_f64(h)]
+        };
+        // Synthetic ClaptrapIntro-like wake clip: dips sharply downward (-35 deg at t = 0..7 s),
+        // levels across the snow horizon (-3 deg at t = 12..20 s), dips briefly while rising,
+        // and reaches standing neutral (0 deg, z = 144) at clip end (t = 30.0 s).
+        let frames = 301usize; // 10 fps -> 30.0 s
+        let pitch_at = |t: f64| -> f64 {
+            if t <= 7.0 {
+                -35.0 + 5.0 * (t / 7.0)
+            } else if t <= 12.0 {
+                let u = (t - 7.0) / 5.0;
+                -30.0 * (1.0 - u) + (-3.0) * u
+            } else if t <= 22.0 {
+                -3.0 + 3.0 * ((t - 12.0) / 10.0)
+            } else if t <= 26.0 {
+                let u = (t - 22.0) / 4.0;
+                -28.0 * u
+            } else {
+                let u = ((t - 26.0) / 4.0).clamp(0.0, 1.0);
+                -28.0 * (1.0 - u)
+            }
+        };
+        let cam_track: Vec<BoneTransform> = (0..frames)
+            .map(|i| {
+                let t = i as f64 / 10.0;
+                let u_rise = ((t - 22.0) / 8.0).clamp(0.0, 1.0) as f32;
+                let pos = [
+                    snow_pos[0] + (standing_pos[0] - snow_pos[0]) * u_rise,
+                    snow_pos[1] + (standing_pos[1] - snow_pos[1]) * u_rise,
+                    snow_pos[2] + (standing_pos[2] - snow_pos[2]) * u_rise,
+                ];
+                let q = quat_mul(q_axis([0.0, -1.0, 0.0], pitch_at(t)), q_axis([-1.0, 0.0, 0.0], 4.0 * f64::from(1.0 - u_rise)));
+                BoneTransform::new([q[0] as f32, q[1] as f32, q[2] as f32, q[3] as f32], pos)
+            })
+            .collect();
+        let hand_track = vec![BoneTransform::new(id, [18.0, 6.0, -10.0]); frames];
+
+        let mesh = SkeletalMesh::new(
+            vec![
+                Bone::new("Camera", None, BoneTransform::new(id, standing_pos)),
+                Bone::new("R_Hand", Some(0), BoneTransform::new(id, [18.0, 6.0, -10.0])),
+            ],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let skeleton = Skeleton::new(&mesh).expect("skeleton");
+        let intro_clip = BoundClip::new(
+            "ClaptrapIntro",
+            10.0,
+            frames,
+            vec![Some(cam_track), Some(hand_track)],
+        );
+        let idle_clip = BoundClip::new(
+            "1st_Person_Unarmed_Idle",
+            10.0,
+            4,
+            vec![
+                Some(vec![BoneTransform::new(id, standing_pos); 4]),
+                Some(vec![BoneTransform::new(id, [18.0, 6.0, -10.0]); 4]),
+            ],
+        );
+        let arms = Arms::from_native_clips(
+            mesh,
+            skeleton,
+            TreeDef::empty("Syn.WakeHorizon"),
+            ClipLibrary::new(),
+            Vec::new(),
+            0,
+            NativeHandsClips {
+                unarmed_idle: Some(idle_clip),
+                anim_set_count: 1,
+                sequence_count: 1,
+                ..NativeHandsClips::default()
+            },
+        )
+        .expect("arms");
+        let mut layer = ArmsLayer::new(arms).with_unarmed_intro_clip(Some(intro_clip));
+        layer.set_unarmed(true);
+
+        // Across t = 0..10 s (including t = 6.0 s where raw bone dips ~-30 deg), camera stays low
+        // on the snow while pitch remains gently horizon-aligned (strictly above -5.5 deg, never
+        // a -30 deg downward stare into the snow!).
+        for t in [0.0f32, 4.0, 6.0, 8.0, 10.0] {
+            layer.sync_unarmed_intro_time(t);
+            let (dpos, drot) = layer
+                .active_intro_camera_delta_6dof()
+                .expect("active intro camera delta");
+            let pitch_deg = f64::from(drot.pitch) / ow_core::units::ROTATOR_UNITS_PER_DEGREE;
+            assert!(
+                (-INTRO_CAMERA_MAX_DOWNWARD_PITCH_DEG..=2.0).contains(&pitch_deg),
+                "wake camera pitch at t={t:?}s must stay horizon-aligned in [-{INTRO_CAMERA_MAX_DOWNWARD_PITCH_DEG:?}, +2.0] deg, got {pitch_deg:?} deg"
+            );
+            assert!(
+                dpos[2] < -100.0,
+                "wake camera eye must remain low on the snow at t={t:?}s, got dZ={:?}",
+                dpos[2]
+            );
+        }
+
+        // Converges cleanly to zero near clip end and clears to None after duration.
+        layer.sync_unarmed_intro_time(29.95);
+        let (dend, rend) = layer
+            .active_intro_camera_delta_6dof()
+            .expect("blend-out delta");
+        let end_pitch_deg = f64::from(rend.pitch) / ow_core::units::ROTATOR_UNITS_PER_DEGREE;
+        assert!(
+            dend[0].abs() < 1.0 && dend[1].abs() < 1.0 && dend[2].abs() < 2.0,
+            "translation must converge to 0 at clip end, got {dend:?}"
+        );
+        assert!(
+            end_pitch_deg.abs() < 0.5 && rend.yaw.abs() < 60 && rend.roll.abs() < 60,
+            "rotation must converge to 0 at clip end, got pitch={end_pitch_deg:?} deg, {rend:?}"
+        );
+
+        layer.sync_unarmed_intro_time(30.2);
+        assert_eq!(layer.active_intro_camera_delta(), None);
+        assert_eq!(layer.active_intro_camera_delta_6dof(), None);
     }
 }
