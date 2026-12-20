@@ -4117,7 +4117,13 @@ impl SharedDeviceResources {
     }
 
     fn create(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+        #[cfg(test)]
+        let mut shader_compiles = 0usize;
         SHADER_MODULE_COMPILES.fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        {
+            shader_compiles += 1;
+        }
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("scene shader"),
             source: wgpu::ShaderSource::Wgsl(SHADER.into()),
@@ -4277,7 +4283,7 @@ impl SharedDeviceResources {
             pipelines: Mutex::new(DetMap::new()),
             depth_prepass_pipelines: Mutex::new(DetMap::new()),
             #[cfg(test)]
-            shader_module_compiles: AtomicUsize::new(1),
+            shader_module_compiles: AtomicUsize::new(shader_compiles),
             #[cfg(test)]
             render_pipeline_compiles: AtomicUsize::new(0),
         }
@@ -5109,6 +5115,8 @@ struct DynamicInstanceSlot {
 /// The uploaded scene and the pipelines that draw it.
 pub struct SceneRenderer {
     format: wgpu::TextureFormat,
+    #[cfg(test)]
+    shared_resources: Arc<SharedDeviceResources>,
     pipelines: DetMap<(Pass, bool, bool), wgpu::RenderPipeline>,
     depth_prepass_pipelines: DetMap<(bool, bool), wgpu::RenderPipeline>,
     globals: wgpu::Buffer,
@@ -6473,6 +6481,8 @@ impl SceneRenderer {
             last_culled_blended: 0,
             last_state_binds: StateBindStats::default(),
             upload,
+            #[cfg(test)]
+            shared_resources: shared,
         })
     }
 
@@ -12134,7 +12144,6 @@ mod perf_gpu_tests {
             }
         }));
 
-        clear_device_resource_cache();
         let mesh = unit_tri_mesh(20.0);
         let affine = Placement::new([200.0, 0.0, 0.0], Rotator::default(), 1.0, [1.0; 3])
             .affine()
@@ -12267,8 +12276,18 @@ mod perf_gpu_tests {
         .expect("warm renderer");
         assert_eq!(warm_decodes, 0, "warm disk cache must skip texture decoding completely");
         assert!(
+            Arc::ptr_eq(&r1.shared_resources, &device_cache.0)
+                && Arc::ptr_eq(&r2.shared_resources, &device_cache.0),
+            "both SceneRenderers must bind the exact same DeviceRenderCache instance"
+        );
+        assert!(
             !r2.pipelines.is_empty() && r1.pipelines.len() == r2.pipelines.len(),
-            "second SceneRenderer must populate all pipelines from DeviceRenderCache"
+            "second SceneRenderer must populate all scene pipelines from DeviceRenderCache"
+        );
+        assert!(
+            !r2.depth_prepass_pipelines.is_empty()
+                && r1.depth_prepass_pipelines.len() == r2.depth_prepass_pipelines.len(),
+            "second SceneRenderer must populate all depth-prepass pipelines from DeviceRenderCache"
         );
         assert_eq!(device_cache.shader_module_compiles(), 1, "second SceneRenderer reuses compiled ShaderModule");
         assert_eq!(device_cache.render_pipeline_compiles(), pipes_after_cold, "second SceneRenderer reuses compiled RenderPipelines");
