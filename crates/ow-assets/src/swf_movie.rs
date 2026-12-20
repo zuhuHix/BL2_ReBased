@@ -17,7 +17,9 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::fmt;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
@@ -78,6 +80,45 @@ const MAX_FONT_LIBRARY_CACHE_ENTRIES: usize = 16;
 const MAX_FONT_LIBRARY_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_LOCALIZATION_CACHE_ENTRIES: usize = 8;
 const MAX_LOCALIZATION_CACHE_BYTES: usize = 16 * 1024 * 1024;
+
+/// On-disk binary SWF bundle/movie cache format version (`OWSWFC01`).
+/// Bump whenever the serialized cache layout or GFX->FWS conversion output format changes.
+pub const SWF_DISK_CACHE_FORMAT_VERSION: u32 = 1;
+
+/// Environment variable overriding the root directory for OpenWillow's on-disk caches
+/// (SWF entries live under `<OPENWILLOW_CACHE_DIR>/swf_v1/`).
+pub const SWF_DISK_CACHE_ENV_DIR: &str = "OPENWILLOW_CACHE_DIR";
+
+/// Environment variable disabling the on-disk SWF cache when set to a truthy value (`1`, `true`, `yes`, `on`).
+pub const SWF_DISK_CACHE_ENV_DISABLE: &str = "OPENWILLOW_DISABLE_DISK_CACHE";
+
+const SWF_DISK_CACHE_MAGIC: [u8; 8] = *b"OWSWFC01";
+const SWF_DISK_CACHE_SUBDIR: &str = "swf_v1";
+const SWF_DISK_CACHE_HEADER_BYTES: usize = 40;
+const MAX_SWF_DISK_CACHE_FILE_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_SWF_DISK_CACHE_SOURCES: usize = 4096;
+const MAX_SWF_DISK_CACHE_BLOBS: usize = 4096;
+const MAX_SWF_DISK_CACHE_VIRTUAL_ASSETS: usize = 4096;
+const MAX_SWF_DISK_CACHE_REPORTS: usize = 512;
+const MAX_SWF_DISK_CACHE_ITEMS_PER_REPORT: usize = 16_384;
+const MAX_SWF_DISK_CACHE_STRING_BYTES: usize = 16 * 1024;
+
+const CACHE_KIND_HUD_BUNDLE: u8 = 1;
+const CACHE_KIND_STATUS_MENU_BUNDLE: u8 = 2;
+const CACHE_KIND_VENDING_BUNDLE: u8 = 3;
+const CACHE_KIND_PAUSE_BUNDLE: u8 = 4;
+const CACHE_KIND_FAST_TRAVEL_BUNDLE: u8 = 5;
+const CACHE_KIND_SCOPE_BUNDLE: u8 = 6;
+const CACHE_KIND_SINGLE_MOVIE: u8 = 7;
+
+const KNOWN_TFC_NAMES: [&str; 4] = [
+    "Textures.tfc",
+    "CharTextures.tfc",
+    "Lighting.tfc",
+    "Lighting_physx.tfc",
+];
+
+static DISK_CACHE_TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
 
 // ------------------------------------------------------------------------------------------------ Errors
 
@@ -635,6 +676,19 @@ pub struct HudSwfBundle {
 }
 
 impl HudSwfBundle {
+    /// Constructs a [`HudSwfBundle`] from pre-built SWF bytes, virtual asset table, and reports.
+    pub fn from_parts(
+        hud_swf: Vec<u8>,
+        virtual_assets: BTreeMap<String, Vec<u8>>,
+        reports: Vec<MovieConvertSummary>,
+    ) -> Self {
+        Self {
+            hud_swf,
+            virtual_assets,
+            reports,
+        }
+    }
+
     /// Resolves a virtual URL or relative path (normalizing `\` -> `/` and stripping leading `./`
     /// or `../` prefixes when matching a bundled asset).
     pub fn resolve_asset(&self, url: &str) -> Option<&[u8]> {
@@ -679,6 +733,22 @@ pub struct StatusMenuSwfBundle {
 }
 
 impl StatusMenuSwfBundle {
+    /// Constructs a [`StatusMenuSwfBundle`] from pre-built SWF bytes, virtual asset table,
+    /// metadata, and deferred import count.
+    pub fn from_parts(
+        status_menu_swf: Vec<u8>,
+        virtual_assets: BTreeMap<String, Vec<u8>>,
+        movies: Vec<ConvertedMovieMeta>,
+        deferred_inventory_imports: usize,
+    ) -> Self {
+        Self {
+            status_menu_swf,
+            virtual_assets,
+            movies,
+            deferred_inventory_imports,
+        }
+    }
+
     /// Resolves a virtual URL or relative path (normalizing `\` -> `/` and stripping leading `./`
     /// or `../` prefixes when matching a bundled asset).
     pub fn resolve_asset(&self, url: &str) -> Option<&[u8]> {
@@ -712,6 +782,19 @@ pub struct VendingMachineSwfBundle {
 }
 
 impl VendingMachineSwfBundle {
+    /// Constructs a [`VendingMachineSwfBundle`] from pre-built SWF bytes, virtual asset table, and metadata.
+    pub fn from_parts(
+        vending_swf: Vec<u8>,
+        virtual_assets: BTreeMap<String, Vec<u8>>,
+        movies: Vec<ConvertedMovieMeta>,
+    ) -> Self {
+        Self {
+            vending_swf,
+            virtual_assets,
+            movies,
+        }
+    }
+
     /// Resolves a virtual URL or relative path (normalizing `\` -> `/` and stripping leading `./`
     /// or `../` prefixes when matching a bundled asset).
     pub fn resolve_asset(&self, url: &str) -> Option<&[u8]> {
@@ -749,6 +832,19 @@ pub struct PauseMenuSwfBundle {
 }
 
 impl PauseMenuSwfBundle {
+    /// Constructs a [`PauseMenuSwfBundle`] from pre-built SWF bytes, virtual asset table, and metadata.
+    pub fn from_parts(
+        pause_swf: Vec<u8>,
+        virtual_assets: BTreeMap<String, Vec<u8>>,
+        movies: Vec<ConvertedMovieMeta>,
+    ) -> Self {
+        Self {
+            pause_swf,
+            virtual_assets,
+            movies,
+        }
+    }
+
     /// Resolves a virtual URL or relative path (normalizing `\` -> `/` and stripping leading `./`
     /// or `../` prefixes when matching a bundled asset).
     pub fn resolve_asset(&self, url: &str) -> Option<&[u8]> {
@@ -780,6 +876,19 @@ pub struct FastTravelSwfBundle {
 }
 
 impl FastTravelSwfBundle {
+    /// Constructs a [`FastTravelSwfBundle`] from pre-built SWF bytes, virtual asset table, and metadata.
+    pub fn from_parts(
+        fast_travel_swf: Vec<u8>,
+        virtual_assets: BTreeMap<String, Vec<u8>>,
+        movies: Vec<ConvertedMovieMeta>,
+    ) -> Self {
+        Self {
+            fast_travel_swf,
+            virtual_assets,
+            movies,
+        }
+    }
+
     /// Resolves a virtual URL or relative path (normalizing `\` -> `/` and stripping leading `./`
     /// or `../` prefixes when matching a bundled asset).
     pub fn resolve_asset(&self, url: &str) -> Option<&[u8]> {
@@ -818,6 +927,19 @@ pub struct ScopeSwfBundle {
 }
 
 impl ScopeSwfBundle {
+    /// Constructs a [`ScopeSwfBundle`] from pre-built SWF bytes, virtual asset table, and metadata.
+    pub fn from_parts(
+        scope_swf: Vec<u8>,
+        virtual_assets: BTreeMap<String, Vec<u8>>,
+        movies: Vec<ConvertedMovieMeta>,
+    ) -> Self {
+        Self {
+            scope_swf,
+            virtual_assets,
+            movies,
+        }
+    }
+
     /// Resolves a virtual URL or relative path (normalizing `\` -> `/` and stripping leading `./`
     /// or `../` prefixes when matching a bundled asset).
     pub fn resolve_asset(&self, url: &str) -> Option<&[u8]> {
@@ -1031,6 +1153,1063 @@ fn font_libraries_digest(
     }
     let (hi, lo) = h.finish();
     (libs.len(), hi, lo)
+}
+
+// ------------------------------------------------------------------------------------------------ 0b. Versioned checksummed on-disk binary SWF cache
+
+/// On-disk source file identity stamp recorded inside every [`SwfDiskCacheKey`].
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct DiskSourceStamp {
+    normalized_path: String,
+    present: bool,
+    file_len: u64,
+    modified_nanos: Option<u128>,
+}
+
+/// Complete invalidation key stored inside each versioned `.owswf` cache entry and verified
+/// for exact equality before returning cached SWF payloads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SwfDiskCacheKey {
+    format_version: u32,
+    movie_export_path: String,
+    sources: Vec<DiskSourceStamp>,
+    extra_digest: (u64, u64),
+}
+
+struct CachedBundleData {
+    main_swf: Vec<u8>,
+    virtual_assets: BTreeMap<String, Vec<u8>>,
+    reports: Vec<MovieConvertSummary>,
+    deferred_inventory_imports: usize,
+}
+
+fn is_env_truthy(val: Option<&OsStr>) -> bool {
+    let Some(s) = val.and_then(OsStr::to_str) else {
+        return false;
+    };
+    let trimmed = s.trim();
+    trimmed == "1"
+        || trimmed.eq_ignore_ascii_case("true")
+        || trimmed.eq_ignore_ascii_case("yes")
+        || trimmed.eq_ignore_ascii_case("on")
+}
+
+fn is_disk_cache_disabled_by_env() -> bool {
+    let val = std::env::var_os(SWF_DISK_CACHE_ENV_DISABLE);
+    is_env_truthy(val.as_deref())
+}
+
+fn find_repo_root_from(start: &Path) -> Option<PathBuf> {
+    let mut cur = if start.is_file() {
+        start.parent()
+    } else {
+        Some(start)
+    };
+    while let Some(dir) = cur {
+        if dir.join("Cargo.toml").is_file() && dir.join("crates").is_dir() {
+            return Some(dir.to_path_buf());
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+fn resolve_swf_disk_cache_dir_from_env(
+    env_cache_dir: Option<&OsStr>,
+    env_disable: Option<&OsStr>,
+    is_test: bool,
+) -> Option<PathBuf> {
+    if is_env_truthy(env_disable) {
+        return None;
+    }
+    if is_test {
+        return None;
+    }
+    if let Some(raw) = env_cache_dir {
+        let trimmed = raw.to_string_lossy();
+        if !trimmed.trim().is_empty() {
+            let base = PathBuf::from(raw);
+            if base
+                .file_name()
+                .and_then(OsStr::to_str)
+                .is_some_and(|n| n.eq_ignore_ascii_case(SWF_DISK_CACHE_SUBDIR))
+            {
+                return Some(base);
+            }
+            return Some(base.join(SWF_DISK_CACHE_SUBDIR));
+        }
+    }
+    let repo_root = std::env::current_dir()
+        .ok()
+        .and_then(|d| find_repo_root_from(&d))
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|exe| find_repo_root_from(&exe))
+        });
+    if let Some(root) = repo_root {
+        return Some(root.join("local").join("cache").join(SWF_DISK_CACHE_SUBDIR));
+    }
+    std::env::current_dir()
+        .ok()
+        .map(|d| d.join("local").join("cache").join(SWF_DISK_CACHE_SUBDIR))
+}
+
+/// Resolves the default on-disk SWF cache directory (`OPENWILLOW_CACHE_DIR/swf_v1` or
+/// `<repo_root>/local/cache/swf_v1`).
+///
+/// Returns `None` under `#[cfg(test)]` (so unit tests stay isolated unless given an explicit
+/// `cache_dir`) or whenever `OPENWILLOW_DISABLE_DISK_CACHE=1`.
+pub fn default_swf_disk_cache_dir() -> Option<PathBuf> {
+    let env_cache_dir = std::env::var_os(SWF_DISK_CACHE_ENV_DIR);
+    let env_disable = std::env::var_os(SWF_DISK_CACHE_ENV_DISABLE);
+    resolve_swf_disk_cache_dir_from_env(
+        env_cache_dir.as_deref(),
+        env_disable.as_deref(),
+        cfg!(test),
+    )
+}
+
+fn normalized_path_string(path: &Path) -> String {
+    normalize_path_key(path).to_string_lossy().into_owned()
+}
+
+fn stamp_required_file(path: &Path) -> Option<DiskSourceStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let modified_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos());
+    Some(DiskSourceStamp {
+        normalized_path: normalized_path_string(path),
+        present: true,
+        file_len: meta.len(),
+        modified_nanos,
+    })
+}
+
+fn stamp_optional_file(slot_label: &str, found_path: Option<&Path>) -> DiskSourceStamp {
+    if let Some(path) = found_path
+        && let Some(stamp) = stamp_required_file(path)
+    {
+        return stamp;
+    }
+    DiskSourceStamp {
+        normalized_path: format!("absent:{slot_label}"),
+        present: false,
+        file_len: 0,
+        modified_nanos: None,
+    }
+}
+
+fn probe_optional_dlc_package_fast(cooked: &Path, hints: &[&str]) -> Option<PathBuf> {
+    for hint in hints {
+        let direct = cooked.join(hint);
+        if direct.is_file() {
+            return Some(direct);
+        }
+        #[cfg(not(windows))]
+        {
+            let lower = cooked.join(hint.to_ascii_lowercase());
+            if lower.is_file() {
+                return Some(lower);
+            }
+        }
+    }
+    let mut ancestor = cooked.parent();
+    for _ in 0..3 {
+        let Some(dir) = ancestor else {
+            break;
+        };
+        for hint in hints {
+            if hint.contains('/') {
+                let candidate = dir.join(hint);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+                #[cfg(not(windows))]
+                {
+                    let lower = dir.join(hint.to_ascii_lowercase());
+                    if lower.is_file() {
+                        return Some(lower);
+                    }
+                }
+            }
+        }
+        ancestor = dir.parent();
+    }
+    let dlc_roots = install::dlc_content_roots(cooked);
+    for dlc_root in &dlc_roots {
+        for hint in hints {
+            let file_name = hint.rsplit('/').next().unwrap_or(hint);
+            let direct = dlc_root.join(file_name);
+            if direct.is_file() {
+                return Some(direct);
+            }
+            if let Ok(Some(found)) = install::resolve_child(dlc_root, file_name)
+                && found.is_file()
+            {
+                return Some(found);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        return resolve_optional_dlc_package(cooked, hints);
+    }
+    #[cfg(windows)]
+    None
+}
+
+fn append_known_tfc_stamps(cooked: &Path, out: &mut Vec<DiskSourceStamp>) {
+    for name in KNOWN_TFC_NAMES {
+        let direct = cooked.join(name);
+        if direct.is_file() {
+            if let Some(st) = stamp_required_file(&direct) {
+                out.push(st);
+                continue;
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let lower = cooked.join(name.to_ascii_lowercase());
+            if lower.is_file()
+                && let Some(st) = stamp_required_file(&lower)
+            {
+                out.push(st);
+                continue;
+            }
+        }
+        out.push(stamp_optional_file(name, None));
+    }
+}
+
+fn append_localization_stamps(
+    cooked: &Path,
+    loc_dir: Option<&Path>,
+    out: &mut Vec<DiskSourceStamp>,
+) -> Option<String> {
+    let resolved_dir: Option<PathBuf> = match loc_dir {
+        Some(dir) => {
+            if !dir.is_dir() {
+                return None;
+            }
+            Some(dir.to_path_buf())
+        }
+        None => cooked
+            .parent()
+            .and_then(|parent| install::resolve(parent, "Localization/INT").ok().flatten())
+            .filter(|dir| dir.is_dir()),
+    };
+
+    let Some(dir) = resolved_dir else {
+        out.push(stamp_optional_file("loc_dir", None));
+        return Some("none".to_string());
+    };
+    let dir_norm = normalized_path_string(&dir);
+    let entries = std::fs::read_dir(&dir).ok()?;
+    let mut loc_files: Vec<(String, DiskSourceStamp)> = Vec::new();
+    for entry in entries {
+        let entry = entry.ok()?;
+        let name_os = entry.file_name();
+        let Some(name_str) = name_os.to_str() else {
+            continue;
+        };
+        if !name_str
+            .rsplit('.')
+            .next()
+            .is_some_and(|e| e.eq_ignore_ascii_case("int"))
+        {
+            continue;
+        }
+        let meta = entry.metadata().ok()?;
+        if !meta.is_file() {
+            continue;
+        }
+        let modified_nanos = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos());
+        let lower_name = name_str.to_ascii_lowercase();
+        let norm_path = format!("{dir_norm}/{lower_name}");
+        loc_files.push((
+            lower_name,
+            DiskSourceStamp {
+                normalized_path: norm_path,
+                present: true,
+                file_len: meta.len(),
+                modified_nanos,
+            },
+        ));
+    }
+    loc_files.sort_by(|(an, _), (bn, _)| {
+        let ap = an.starts_with("patched");
+        let bp = bn.starts_with("patched");
+        ap.cmp(&bp).then_with(|| an.cmp(bn))
+    });
+    if out.len().saturating_add(loc_files.len()) > MAX_SWF_DISK_CACHE_SOURCES {
+        return None;
+    }
+    for (_, stamp) in loc_files {
+        out.push(stamp);
+    }
+    Some(dir_norm)
+}
+
+fn cache_file_path(
+    cache_dir: &Path,
+    entry_kind: u8,
+    slot_tag: &str,
+    movie_export_path: &str,
+    stable_paths: &[&str],
+) -> PathBuf {
+    let mut h = Hash128::new();
+    h.write_u64(u64::from(entry_kind));
+    h.write_u64(u64::from(SWF_DISK_CACHE_FORMAT_VERSION));
+    h.write_bytes(movie_export_path.as_bytes());
+    h.write_usize(stable_paths.len());
+    for p in stable_paths {
+        h.write_bytes(p.as_bytes());
+    }
+    let (hi, lo) = h.finish();
+    cache_dir.join(format!("{slot_tag}_{hi:016x}{lo:016x}.owswf"))
+}
+
+struct CacheBinWriter {
+    buf: Vec<u8>,
+}
+
+impl CacheBinWriter {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(cap),
+        }
+    }
+
+    fn write_u8(&mut self, v: u8) {
+        self.buf.push(v);
+    }
+
+    fn write_bool(&mut self, v: bool) {
+        self.buf.push(u8::from(v));
+    }
+
+    fn write_u16(&mut self, v: u16) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn write_u32(&mut self, v: u32) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn write_u64(&mut self, v: u64) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn write_u128(&mut self, v: u128) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn write_str(&mut self, s: &str) -> bool {
+        let Ok(len) = u32::try_from(s.len()) else {
+            return false;
+        };
+        if s.len() > MAX_SWF_DISK_CACHE_STRING_BYTES {
+            return false;
+        }
+        self.write_u32(len);
+        self.buf.extend_from_slice(s.as_bytes());
+        true
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) -> bool {
+        let Ok(len) = u32::try_from(bytes.len()) else {
+            return false;
+        };
+        if bytes.len() > MAX_DECOMPRESSED_SWF_BYTES {
+            return false;
+        }
+        self.write_u32(len);
+        self.buf.extend_from_slice(bytes);
+        true
+    }
+}
+
+struct CacheBinReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> CacheBinReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
+    }
+
+    fn read_exact(&mut self, n: usize) -> Option<&'a [u8]> {
+        let end = self.pos.checked_add(n)?;
+        if end > self.data.len() {
+            return None;
+        }
+        let slice = &self.data[self.pos..end];
+        self.pos = end;
+        Some(slice)
+    }
+
+    fn read_u8(&mut self) -> Option<u8> {
+        Some(self.read_exact(1)?[0])
+    }
+
+    fn read_bool(&mut self) -> Option<bool> {
+        match self.read_u8()? {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
+    }
+
+    fn read_u16(&mut self) -> Option<u16> {
+        let b = self.read_exact(2)?;
+        Some(u16::from_le_bytes([b[0], b[1]]))
+    }
+
+    fn read_u32(&mut self) -> Option<u32> {
+        let b = self.read_exact(4)?;
+        Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn read_u64(&mut self) -> Option<u64> {
+        let b = self.read_exact(8)?;
+        Some(u64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
+
+    fn read_u128(&mut self) -> Option<u128> {
+        let b = self.read_exact(16)?;
+        let mut arr = [0u8; 16];
+        arr.copy_from_slice(b);
+        Some(u128::from_le_bytes(arr))
+    }
+
+    fn read_usize_u32_capped(&mut self, max_count: usize, min_elem_bytes: usize) -> Option<usize> {
+        let count = usize::try_from(self.read_u32()?).ok()?;
+        if count > max_count {
+            return None;
+        }
+        let needed = count.checked_mul(min_elem_bytes)?;
+        if needed > self.remaining() {
+            return None;
+        }
+        Some(count)
+    }
+
+    fn read_str(&mut self) -> Option<String> {
+        let len = self.read_usize_u32_capped(MAX_SWF_DISK_CACHE_STRING_BYTES, 1)?;
+        let bytes = self.read_exact(len)?;
+        std::str::from_utf8(bytes).ok().map(str::to_string)
+    }
+
+    fn read_bytes(&mut self, max_bytes: usize) -> Option<Vec<u8>> {
+        let len = self.read_usize_u32_capped(max_bytes, 1)?;
+        Some(self.read_exact(len)?.to_vec())
+    }
+}
+
+fn write_cache_key(w: &mut CacheBinWriter, key: &SwfDiskCacheKey) -> bool {
+    if key.sources.len() > MAX_SWF_DISK_CACHE_SOURCES {
+        return false;
+    }
+    w.write_u32(key.format_version);
+    if !w.write_str(&key.movie_export_path) {
+        return false;
+    }
+    w.write_u64(key.extra_digest.0);
+    w.write_u64(key.extra_digest.1);
+    let Ok(src_count) = u32::try_from(key.sources.len()) else {
+        return false;
+    };
+    w.write_u32(src_count);
+    for s in &key.sources {
+        if !w.write_str(&s.normalized_path) {
+            return false;
+        }
+        w.write_bool(s.present);
+        w.write_u64(s.file_len);
+        match s.modified_nanos {
+            Some(ns) => {
+                w.write_bool(true);
+                w.write_u128(ns);
+            }
+            None => {
+                w.write_bool(false);
+                w.write_u128(0);
+            }
+        }
+    }
+    true
+}
+
+fn read_cache_key(r: &mut CacheBinReader<'_>) -> Option<SwfDiskCacheKey> {
+    let format_version = r.read_u32()?;
+    let movie_export_path = r.read_str()?;
+    let extra_hi = r.read_u64()?;
+    let extra_lo = r.read_u64()?;
+    let src_count = r.read_usize_u32_capped(MAX_SWF_DISK_CACHE_SOURCES, 30)?;
+    let mut sources = Vec::with_capacity(src_count);
+    for _ in 0..src_count {
+        let normalized_path = r.read_str()?;
+        let present = r.read_bool()?;
+        let file_len = r.read_u64()?;
+        let has_mtime = r.read_bool()?;
+        let raw_mtime = r.read_u128()?;
+        let modified_nanos = if has_mtime { Some(raw_mtime) } else { None };
+        sources.push(DiskSourceStamp {
+            normalized_path,
+            present,
+            file_len,
+            modified_nanos,
+        });
+    }
+    Some(SwfDiskCacheKey {
+        format_version,
+        movie_export_path,
+        sources,
+        extra_digest: (extra_hi, extra_lo),
+    })
+}
+
+fn write_convert_report(w: &mut CacheBinWriter, report: &ConvertReport) -> bool {
+    if report.external_images.len() > MAX_SWF_DISK_CACHE_ITEMS_PER_REPORT
+        || report.fonts.len() > MAX_SWF_DISK_CACHE_ITEMS_PER_REPORT
+        || report.inlined_fonts.len() > MAX_SWF_DISK_CACHE_ITEMS_PER_REPORT
+        || report.dropped_scaleform_tags.len() > MAX_SWF_DISK_CACHE_ITEMS_PER_REPORT
+    {
+        return false;
+    }
+    w.write_u8(report.swf_version);
+    w.write_u64(report.output_bytes as u64);
+    w.write_u32(report.external_images.len() as u32);
+    for img in &report.external_images {
+        w.write_u32(img.character_id);
+        w.write_bool(img.is_atlas);
+        match img.atlas_index {
+            Some(idx) => {
+                w.write_bool(true);
+                w.write_u16(idx);
+            }
+            None => {
+                w.write_bool(false);
+                w.write_u16(0);
+            }
+        }
+        w.write_u16(img.width);
+        w.write_u16(img.height);
+        if !w.write_str(&img.export_name) || !w.write_str(&img.file_name) {
+            return false;
+        }
+        w.write_bool(img.found);
+    }
+    w.write_u64(report.sub_images as u64);
+    w.write_u32(report.fonts.len() as u32);
+    for font in &report.fonts {
+        if font.skipped_glyphs.len() > MAX_SWF_DISK_CACHE_ITEMS_PER_REPORT
+            || font.exported_aliases.len() > MAX_SWF_DISK_CACHE_ITEMS_PER_REPORT
+        {
+            return false;
+        }
+        w.write_u16(font.font_id);
+        if !w.write_str(&font.name) {
+            return false;
+        }
+        w.write_u64(font.glyph_count as u64);
+        w.write_u32(font.skipped_glyphs.len() as u32);
+        for &cp in &font.skipped_glyphs {
+            w.write_u16(cp);
+        }
+        w.write_u32(font.exported_aliases.len() as u32);
+        for alias in &font.exported_aliases {
+            if !w.write_str(alias) {
+                return false;
+            }
+        }
+    }
+    w.write_u32(report.inlined_fonts.len() as u32);
+    for inl in &report.inlined_fonts {
+        w.write_u16(inl.character_id);
+        if !w.write_str(&inl.name) || !w.write_str(&inl.from_url) {
+            return false;
+        }
+    }
+    w.write_u64(report.localization.translated as u64);
+    w.write_u64(report.localization.untranslated as u64);
+    w.write_u64(report.localization.script_skipped as u64);
+    w.write_u32(report.dropped_scaleform_tags.len() as u32);
+    for (&tag_code, &count) in &report.dropped_scaleform_tags {
+        w.write_u16(tag_code);
+        w.write_u64(count as u64);
+    }
+    true
+}
+
+fn read_convert_report(r: &mut CacheBinReader<'_>) -> Option<ConvertReport> {
+    let swf_version = r.read_u8()?;
+    let output_bytes = usize::try_from(r.read_u64()?).ok()?;
+    let ext_count = r.read_usize_u32_capped(MAX_SWF_DISK_CACHE_ITEMS_PER_REPORT, 21)?;
+    let mut external_images = Vec::with_capacity(ext_count);
+    for _ in 0..ext_count {
+        let character_id = r.read_u32()?;
+        let is_atlas = r.read_bool()?;
+        let has_atlas = r.read_bool()?;
+        let raw_atlas = r.read_u16()?;
+        let atlas_index = if has_atlas { Some(raw_atlas) } else { None };
+        let width = r.read_u16()?;
+        let height = r.read_u16()?;
+        let export_name = r.read_str()?;
+        let file_name = r.read_str()?;
+        let found = r.read_bool()?;
+        external_images.push(ExternalImageReport {
+            character_id,
+            is_atlas,
+            atlas_index,
+            width,
+            height,
+            export_name,
+            file_name,
+            found,
+        });
+    }
+    let sub_images = usize::try_from(r.read_u64()?).ok()?;
+    let font_count = r.read_usize_u32_capped(MAX_SWF_DISK_CACHE_ITEMS_PER_REPORT, 22)?;
+    let mut fonts = Vec::with_capacity(font_count);
+    for _ in 0..font_count {
+        let font_id = r.read_u16()?;
+        let name = r.read_str()?;
+        let glyph_count = usize::try_from(r.read_u64()?).ok()?;
+        let skip_count = r.read_usize_u32_capped(MAX_SWF_DISK_CACHE_ITEMS_PER_REPORT, 2)?;
+        let mut skipped_glyphs = Vec::with_capacity(skip_count);
+        for _ in 0..skip_count {
+            skipped_glyphs.push(r.read_u16()?);
+        }
+        let alias_count = r.read_usize_u32_capped(MAX_SWF_DISK_CACHE_ITEMS_PER_REPORT, 4)?;
+        let mut exported_aliases = Vec::with_capacity(alias_count);
+        for _ in 0..alias_count {
+            exported_aliases.push(r.read_str()?);
+        }
+        fonts.push(ConvertedFontReport {
+            font_id,
+            name,
+            glyph_count,
+            skipped_glyphs,
+            exported_aliases,
+        });
+    }
+    let inlined_count = r.read_usize_u32_capped(MAX_SWF_DISK_CACHE_ITEMS_PER_REPORT, 10)?;
+    let mut inlined_fonts = Vec::with_capacity(inlined_count);
+    for _ in 0..inlined_count {
+        let character_id = r.read_u16()?;
+        let name = r.read_str()?;
+        let from_url = r.read_str()?;
+        inlined_fonts.push(InlinedFontReport {
+            character_id,
+            name,
+            from_url,
+        });
+    }
+    let localization = LocalizationCounts {
+        translated: usize::try_from(r.read_u64()?).ok()?,
+        untranslated: usize::try_from(r.read_u64()?).ok()?,
+        script_skipped: usize::try_from(r.read_u64()?).ok()?,
+    };
+    let dropped_count = r.read_usize_u32_capped(MAX_SWF_DISK_CACHE_ITEMS_PER_REPORT, 10)?;
+    let mut dropped_scaleform_tags = BTreeMap::new();
+    for _ in 0..dropped_count {
+        let tag_code = r.read_u16()?;
+        let count = usize::try_from(r.read_u64()?).ok()?;
+        dropped_scaleform_tags.insert(tag_code, count);
+    }
+    Some(ConvertReport {
+        swf_version,
+        output_bytes,
+        external_images,
+        sub_images,
+        fonts,
+        inlined_fonts,
+        localization,
+        dropped_scaleform_tags,
+    })
+}
+
+fn frame_and_write_cache_atomic(
+    cache_dir: &Path,
+    final_path: &Path,
+    entry_kind: u8,
+    payload: &[u8],
+) -> bool {
+    let total_len = SWF_DISK_CACHE_HEADER_BYTES as u64 + payload.len() as u64;
+    if total_len > MAX_SWF_DISK_CACHE_FILE_BYTES {
+        return false;
+    }
+    if std::fs::create_dir_all(cache_dir).is_err() {
+        return false;
+    }
+    let mut header = [0u8; SWF_DISK_CACHE_HEADER_BYTES];
+    header[0..8].copy_from_slice(&SWF_DISK_CACHE_MAGIC);
+    header[8..12].copy_from_slice(&SWF_DISK_CACHE_FORMAT_VERSION.to_le_bytes());
+    header[12] = entry_kind;
+    header[13] = 0; // flags
+    header[14..16].copy_from_slice(&0u16.to_le_bytes());
+    header[16..24].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+
+    let mut hasher = Hash128::new();
+    hasher.write_bytes(&header[0..24]);
+    hasher.write_bytes(payload);
+    let (chk_hi, chk_lo) = hasher.finish();
+    header[24..32].copy_from_slice(&chk_hi.to_le_bytes());
+    header[32..40].copy_from_slice(&chk_lo.to_le_bytes());
+
+    let seq = DISK_CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let stem = final_path
+        .file_name()
+        .and_then(OsStr::to_str)
+        .unwrap_or("entry.owswf");
+    let tmp_path = cache_dir.join(format!("{stem}.{pid}.{seq}.tmp"));
+
+    let write_ok = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp_path)?;
+        f.write_all(&header)?;
+        f.write_all(payload)?;
+        f.flush()?;
+        Ok(())
+    })()
+    .is_ok();
+    if !write_ok {
+        let _ = std::fs::remove_file(&tmp_path);
+        return false;
+    }
+    if std::fs::rename(&tmp_path, final_path).is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return false;
+    }
+    true
+}
+
+fn read_and_verify_cache_file(path: &Path, expected_kind: u8) -> Option<Vec<u8>> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let file_len = meta.len();
+    if file_len < SWF_DISK_CACHE_HEADER_BYTES as u64 || file_len > MAX_SWF_DISK_CACHE_FILE_BYTES {
+        return None;
+    }
+    let raw = std::fs::read(path).ok()?;
+    if raw.len() != file_len as usize || raw.len() < SWF_DISK_CACHE_HEADER_BYTES {
+        return None;
+    }
+    if raw[0..8] != SWF_DISK_CACHE_MAGIC {
+        return None;
+    }
+    let version = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
+    if version != SWF_DISK_CACHE_FORMAT_VERSION {
+        return None;
+    }
+    if raw[12] != expected_kind || raw[13] != 0 || raw[14] != 0 || raw[15] != 0 {
+        return None;
+    }
+    let payload_len = u64::from_le_bytes([
+        raw[16], raw[17], raw[18], raw[19], raw[20], raw[21], raw[22], raw[23],
+    ]);
+    let expected_total = (SWF_DISK_CACHE_HEADER_BYTES as u64).checked_add(payload_len)?;
+    if expected_total != raw.len() as u64 {
+        return None;
+    }
+    let stored_hi = u64::from_le_bytes([
+        raw[24], raw[25], raw[26], raw[27], raw[28], raw[29], raw[30], raw[31],
+    ]);
+    let stored_lo = u64::from_le_bytes([
+        raw[32], raw[33], raw[34], raw[35], raw[36], raw[37], raw[38], raw[39],
+    ]);
+    let payload = &raw[SWF_DISK_CACHE_HEADER_BYTES..];
+    let mut hasher = Hash128::new();
+    hasher.write_bytes(&raw[0..24]);
+    hasher.write_bytes(payload);
+    let (actual_hi, actual_lo) = hasher.finish();
+    if actual_hi != stored_hi || actual_lo != stored_lo {
+        return None;
+    }
+    Some(payload.to_vec())
+}
+
+fn write_cached_bundle(
+    cache_dir: &Path,
+    entry_kind: u8,
+    slot_tag: &str,
+    stable_paths: &[&str],
+    key: &SwfDiskCacheKey,
+    main_swf: &[u8],
+    virtual_assets: &BTreeMap<String, Vec<u8>>,
+    reports: &[MovieConvertSummary],
+    deferred_inventory_imports: usize,
+) -> bool {
+    if virtual_assets.len() > MAX_SWF_DISK_CACHE_VIRTUAL_ASSETS
+        || reports.len() > MAX_SWF_DISK_CACHE_REPORTS
+    {
+        return false;
+    }
+    fn intern_blob<'a>(
+        blobs: &mut Vec<&'a [u8]>,
+        blob_lookup: &mut BTreeMap<(usize, u64, u64), Vec<u32>>,
+        slice: &'a [u8],
+    ) -> Option<u32> {
+        let (hi, lo) = hash128_bytes(slice);
+        let bucket = blob_lookup.entry((slice.len(), hi, lo)).or_default();
+        for &idx in bucket.iter() {
+            if blobs[idx as usize] == slice {
+                return Some(idx);
+            }
+        }
+        if blobs.len() >= MAX_SWF_DISK_CACHE_BLOBS {
+            return None;
+        }
+        let idx = u32::try_from(blobs.len()).ok()?;
+        blobs.push(slice);
+        bucket.push(idx);
+        Some(idx)
+    }
+
+    // Deduplicate identical SWF byte slices (main_swf, per-folder gfxfontlib aliases,
+    // `/ package/...` icon and ECHO portrait aliases) so disk cache files stay compact and fast.
+    let mut blobs: Vec<&[u8]> = Vec::new();
+    let mut blob_lookup: BTreeMap<(usize, u64, u64), Vec<u32>> = BTreeMap::new();
+
+    let Some(main_idx) = intern_blob(&mut blobs, &mut blob_lookup, main_swf) else {
+        return false;
+    };
+    let mut asset_refs: Vec<(&str, u32)> = Vec::with_capacity(virtual_assets.len());
+    for (k, v) in virtual_assets {
+        let Some(idx) = intern_blob(&mut blobs, &mut blob_lookup, v.as_slice()) else {
+            return false;
+        };
+        asset_refs.push((k.as_str(), idx));
+    }
+
+    let est_blob_bytes: usize = blobs.iter().map(|b| 4 + b.len()).sum();
+    let mut w = CacheBinWriter::with_capacity(est_blob_bytes + 4096);
+    if !write_cache_key(&mut w, key) {
+        return false;
+    }
+    w.write_u32(blobs.len() as u32);
+    for blob in &blobs {
+        if !w.write_bytes(blob) {
+            return false;
+        }
+    }
+    w.write_u32(main_idx);
+    w.write_u32(asset_refs.len() as u32);
+    for (k, idx) in asset_refs {
+        if !w.write_str(k) {
+            return false;
+        }
+        w.write_u32(idx);
+    }
+    w.write_u64(deferred_inventory_imports as u64);
+    w.write_u32(reports.len() as u32);
+    for summary in reports {
+        if !w.write_str(&summary.virtual_path)
+            || !w.write_str(&summary.export_path)
+            || !w.write_str(&summary.source_package)
+            || !write_convert_report(&mut w, &summary.report)
+        {
+            return false;
+        }
+    }
+
+    let final_path = cache_file_path(
+        cache_dir,
+        entry_kind,
+        slot_tag,
+        &key.movie_export_path,
+        stable_paths,
+    );
+    frame_and_write_cache_atomic(cache_dir, &final_path, entry_kind, &w.buf)
+}
+
+fn read_cached_bundle(
+    cache_dir: &Path,
+    entry_kind: u8,
+    slot_tag: &str,
+    stable_paths: &[&str],
+    expected_key: &SwfDiskCacheKey,
+) -> Option<CachedBundleData> {
+    let final_path = cache_file_path(
+        cache_dir,
+        entry_kind,
+        slot_tag,
+        &expected_key.movie_export_path,
+        stable_paths,
+    );
+    let payload = read_and_verify_cache_file(&final_path, entry_kind)?;
+    let mut r = CacheBinReader::new(&payload);
+    let stored_key = read_cache_key(&mut r)?;
+    if stored_key != *expected_key {
+        return None;
+    }
+    let blob_count = r.read_usize_u32_capped(MAX_SWF_DISK_CACHE_BLOBS, 4)?;
+    let mut blobs = Vec::with_capacity(blob_count);
+    for _ in 0..blob_count {
+        blobs.push(r.read_bytes(MAX_DECOMPRESSED_SWF_BYTES)?);
+    }
+    let main_idx = usize::try_from(r.read_u32()?).ok()?;
+    let main_swf = blobs.get(main_idx)?.clone();
+
+    let asset_count = r.read_usize_u32_capped(MAX_SWF_DISK_CACHE_VIRTUAL_ASSETS, 8)?;
+    let mut virtual_assets = BTreeMap::new();
+    for _ in 0..asset_count {
+        let key = r.read_str()?;
+        let idx = usize::try_from(r.read_u32()?).ok()?;
+        let bytes = blobs.get(idx)?.clone();
+        virtual_assets.insert(key, bytes);
+    }
+    let deferred_inventory_imports = usize::try_from(r.read_u64()?).ok()?;
+    let report_count = r.read_usize_u32_capped(MAX_SWF_DISK_CACHE_REPORTS, 16)?;
+    let mut reports = Vec::with_capacity(report_count);
+    for _ in 0..report_count {
+        let virtual_path = r.read_str()?;
+        let export_path = r.read_str()?;
+        let source_package = r.read_str()?;
+        let report = read_convert_report(&mut r)?;
+        reports.push(MovieConvertSummary {
+            virtual_path,
+            export_path,
+            source_package,
+            report,
+        });
+    }
+    if r.remaining() != 0 {
+        return None;
+    }
+    Some(CachedBundleData {
+        main_swf,
+        virtual_assets,
+        reports,
+        deferred_inventory_imports,
+    })
+}
+
+fn write_cached_single_movie(
+    cache_dir: &Path,
+    stable_paths: &[&str],
+    key: &SwfDiskCacheKey,
+    converted: &ConvertedSwf,
+) -> bool {
+    let mut w = CacheBinWriter::with_capacity(converted.bytes.len() + 1024);
+    if !write_cache_key(&mut w, key) {
+        return false;
+    }
+    if !w.write_bytes(&converted.bytes) {
+        return false;
+    }
+    if !write_convert_report(&mut w, &converted.report) {
+        return false;
+    }
+    let final_path = cache_file_path(
+        cache_dir,
+        CACHE_KIND_SINGLE_MOVIE,
+        "movie",
+        &key.movie_export_path,
+        stable_paths,
+    );
+    frame_and_write_cache_atomic(cache_dir, &final_path, CACHE_KIND_SINGLE_MOVIE, &w.buf)
+}
+
+fn read_cached_single_movie(
+    cache_dir: &Path,
+    stable_paths: &[&str],
+    expected_key: &SwfDiskCacheKey,
+) -> Option<ConvertedSwf> {
+    let final_path = cache_file_path(
+        cache_dir,
+        CACHE_KIND_SINGLE_MOVIE,
+        "movie",
+        &expected_key.movie_export_path,
+        stable_paths,
+    );
+    let payload = read_and_verify_cache_file(&final_path, CACHE_KIND_SINGLE_MOVIE)?;
+    let mut r = CacheBinReader::new(&payload);
+    let stored_key = read_cache_key(&mut r)?;
+    if stored_key != *expected_key {
+        return None;
+    }
+    let bytes = r.read_bytes(MAX_DECOMPRESSED_SWF_BYTES)?;
+    let report = read_convert_report(&mut r)?;
+    if r.remaining() != 0 {
+        return None;
+    }
+    Some(ConvertedSwf { bytes, report })
+}
+
+fn build_single_movie_disk_key(
+    package: &Package,
+    export_path: &str,
+    tfc_root: &Path,
+    loc_digest: Option<(usize, u64, u64)>,
+    font_libs_digest: Option<(usize, u64, u64)>,
+) -> Option<(SwfDiskCacheKey, Vec<String>)> {
+    if package.source.as_os_str().is_empty() {
+        return None;
+    }
+    let pkg_stamp = stamp_required_file(&package.source)?;
+    let pkg_norm = pkg_stamp.normalized_path.clone();
+    let tfc_norm = normalized_path_string(tfc_root);
+    let mut sources = Vec::with_capacity(8);
+    sources.push(pkg_stamp);
+    append_known_tfc_stamps(tfc_root, &mut sources);
+
+    let mut extra = Hash128::new();
+    extra.write_bytes(tfc_norm.as_bytes());
+    if let Some((n, hi, lo)) = loc_digest {
+        extra.write_u64(1);
+        extra.write_usize(n);
+        extra.write_u64(hi);
+        extra.write_u64(lo);
+    } else {
+        extra.write_u64(0);
+    }
+    if let Some((n, hi, lo)) = font_libs_digest {
+        extra.write_u64(1);
+        extra.write_usize(n);
+        extra.write_u64(hi);
+        extra.write_u64(lo);
+    } else {
+        extra.write_u64(0);
+    }
+
+    Some((
+        SwfDiskCacheKey {
+            format_version: SWF_DISK_CACHE_FORMAT_VERSION,
+            movie_export_path: export_path.to_string(),
+            sources,
+            extra_digest: extra.finish(),
+        },
+        vec![pkg_norm, tfc_norm],
+    ))
+}
+
+fn effective_disk_cache_dir(explicit: Option<&Path>) -> Option<&Path> {
+    if is_disk_cache_disabled_by_env() {
+        return None;
+    }
+    explicit
 }
 
 enum InFlightState<V> {
@@ -4648,22 +5827,91 @@ pub fn convert_package_movie(
     localization: Option<&BTreeMap<String, String>>,
     font_libraries: Option<&BTreeMap<String, BTreeMap<String, Vec<u8>>>>,
 ) -> Result<ConvertedSwf, SwfMovieError> {
-    let fp = package_fingerprint(package);
+    let default_dir = default_swf_disk_cache_dir();
+    convert_package_movie_with_cache_dir(
+        package,
+        export_path,
+        tfc_root,
+        localization,
+        font_libraries,
+        default_dir.as_deref(),
+    )
+}
+
+/// Like [`convert_package_movie`], with an explicit on-disk cache directory (`None` disables
+/// disk caching; `OPENWILLOW_DISABLE_DISK_CACHE=1` also bypasses disk caching).
+pub fn convert_package_movie_with_cache_dir(
+    package: &Package,
+    export_path: &str,
+    tfc_root: &Path,
+    localization: Option<&BTreeMap<String, String>>,
+    font_libraries: Option<&BTreeMap<String, BTreeMap<String, Vec<u8>>>>,
+    cache_dir: Option<&Path>,
+) -> Result<ConvertedSwf, SwfMovieError> {
     let loc_with_digest = localization
         .filter(|t| !t.is_empty())
         .map(|t| (t, localization_digest(t)));
     let fonts_with_digest = font_libraries
         .filter(|f| !f.is_empty())
         .map(|f| (f, font_libraries_digest(f)));
-    convert_package_movie_cached_arc(
+
+    let fp = package_fingerprint(package);
+    if let Ok(Some(idx)) = find_swf_movie_with_fp(package, &fp, export_path)
+        && let Ok(movie) =
+            extract_swf_movie_with_offset_fp(package, &fp, idx, SWF_MOVIE_PROPERTY_OFFSET)
+        && let Some((textures_hi, textures_lo)) =
+            textures_payload_digest(package, &movie.texture_exports)
+    {
+        let (raw_hi, raw_lo) = hash128_bytes(&movie.raw_data);
+        let mem_key = ConvertedSwfCacheKey {
+            package: fp.clone(),
+            export_index: movie.export_index,
+            raw_hi,
+            raw_lo,
+            textures_hi,
+            textures_lo,
+            tfc_root: normalize_path_key(tfc_root),
+            loc_digest: loc_with_digest.map(|(_, d)| d),
+            font_libs_digest: fonts_with_digest.map(|(_, d)| d),
+        };
+        if let Some(hit) = converted_swf_cache().get(&mem_key) {
+            return Ok((*hit).clone());
+        }
+    }
+
+    let disk_dir = effective_disk_cache_dir(cache_dir);
+    let disk_key = disk_dir.and_then(|_| {
+        build_single_movie_disk_key(
+            package,
+            export_path,
+            tfc_root,
+            loc_with_digest.map(|(_, d)| d),
+            fonts_with_digest.map(|(_, d)| d),
+        )
+    });
+
+    if let (Some(dir), Some((key, stable_owned))) = (disk_dir, disk_key.as_ref()) {
+        let stable_refs: Vec<&str> = stable_owned.iter().map(String::as_str).collect();
+        if let Some(hit) = read_cached_single_movie(dir, &stable_refs, key) {
+            return Ok(hit);
+        }
+    }
+
+    let converted = convert_package_movie_cached_arc(
         package,
         &fp,
         export_path,
         tfc_root,
         loc_with_digest,
         fonts_with_digest,
-    )
-    .map(|arc| (*arc).clone())
+    )?;
+
+    if let (Some(dir), Some((key, stable_owned))) = (disk_dir, disk_key.as_ref()) {
+        let stable_refs: Vec<&str> = stable_owned.iter().map(String::as_str).collect();
+        let _ = write_cached_single_movie(dir, &stable_refs, key, &converted);
+    }
+
+    Ok((*converted).clone())
 }
 
 // ------------------------------------------------------------------------------------------------ 8. High-level HUD bundle loader
@@ -5195,8 +6443,59 @@ pub fn convert_hud_bundle(
     cooked: &Path,
     loc_dir: Option<&Path>,
 ) -> Result<HudSwfBundle, SwfMovieError> {
+    let default_dir = default_swf_disk_cache_dir();
+    convert_hud_bundle_with_cache_dir(cooked, loc_dir, default_dir.as_deref())
+}
+
+/// Like [`convert_hud_bundle`], with an explicit on-disk binary cache directory (`None` disables
+/// disk caching; `OPENWILLOW_DISABLE_DISK_CACHE=1` also bypasses disk caching).
+pub fn convert_hud_bundle_with_cache_dir(
+    cooked: &Path,
+    loc_dir: Option<&Path>,
+    cache_dir: Option<&Path>,
+) -> Result<HudSwfBundle, SwfMovieError> {
     let startup_path = install::resolve_or_join(cooked, "Startup.upk")?;
     let willow_path = install::resolve_or_join(cooked, "WillowGame.upk")?;
+
+    let disk_dir = effective_disk_cache_dir(cache_dir);
+    let disk_key = disk_dir.and_then(|_| {
+        let mut sources = Vec::new();
+        let startup_st = stamp_required_file(&startup_path)?;
+        let willow_st = stamp_required_file(&willow_path)?;
+        let startup_norm = startup_st.normalized_path.clone();
+        let willow_norm = willow_st.normalized_path.clone();
+        sources.push(startup_st);
+        sources.push(willow_st);
+        for spec in OPTIONAL_DLC_AA_ICONS {
+            let found = probe_optional_dlc_package_fast(cooked, spec.package_hints);
+            sources.push(stamp_optional_file(spec.export_path, found.as_deref()));
+        }
+        append_known_tfc_stamps(cooked, &mut sources);
+        let loc_norm = append_localization_stamps(cooked, loc_dir, &mut sources)?;
+        Some((
+            SwfDiskCacheKey {
+                format_version: SWF_DISK_CACHE_FORMAT_VERSION,
+                movie_export_path: "bundle:UI_HUD.HUD".to_string(),
+                sources,
+                extra_digest: (0, 0),
+            },
+            vec![startup_norm, willow_norm, loc_norm],
+        ))
+    });
+
+    if let (Some(dir), Some((key, stable_owned))) = (disk_dir, disk_key.as_ref()) {
+        let stable_refs: Vec<&str> = stable_owned.iter().map(String::as_str).collect();
+        if let Some(cached) =
+            read_cached_bundle(dir, CACHE_KIND_HUD_BUNDLE, "hud", &stable_refs, key)
+        {
+            return Ok(HudSwfBundle {
+                hud_swf: cached.main_swf,
+                virtual_assets: cached.virtual_assets,
+                reports: cached.reports,
+            });
+        }
+    }
+
     let startup = Package::load(&startup_path)?;
     let willow = Package::load(&willow_path)?;
     let startup_fp = package_fingerprint(&startup);
@@ -5359,11 +6658,26 @@ pub fn convert_hud_bundle(
         },
     ];
 
-    Ok(HudSwfBundle {
+    let bundle = HudSwfBundle {
         hud_swf: hud.bytes.clone(),
         virtual_assets,
         reports,
-    })
+    };
+    if let (Some(dir), Some((key, stable_owned))) = (disk_dir, disk_key.as_ref()) {
+        let stable_refs: Vec<&str> = stable_owned.iter().map(String::as_str).collect();
+        let _ = write_cached_bundle(
+            dir,
+            CACHE_KIND_HUD_BUNDLE,
+            "hud",
+            &stable_refs,
+            key,
+            &bundle.hud_swf,
+            &bundle.virtual_assets,
+            &bundle.reports,
+            0,
+        );
+    }
+    Ok(bundle)
 }
 
 // ------------------------------------------------------------------------------------------------ 9. Library import deferral & StatusMenu bundle loader
@@ -5554,8 +6868,60 @@ pub fn convert_status_menu_bundle_with_loc(
     cooked: &Path,
     loc_dir: Option<&Path>,
 ) -> Result<StatusMenuSwfBundle, SwfMovieError> {
+    let default_dir = default_swf_disk_cache_dir();
+    convert_status_menu_bundle_with_cache_dir(cooked, loc_dir, default_dir.as_deref())
+}
+
+/// Like [`convert_status_menu_bundle_with_loc`], with an explicit on-disk binary cache directory
+/// (`None` disables disk caching; `OPENWILLOW_DISABLE_DISK_CACHE=1` also bypasses disk caching).
+pub fn convert_status_menu_bundle_with_cache_dir(
+    cooked: &Path,
+    loc_dir: Option<&Path>,
+    cache_dir: Option<&Path>,
+) -> Result<StatusMenuSwfBundle, SwfMovieError> {
     let startup_path = install::resolve_or_join(cooked, "Startup.upk")?;
     let willow_path = install::resolve_or_join(cooked, "WillowGame.upk")?;
+
+    let disk_dir = effective_disk_cache_dir(cache_dir);
+    let disk_key = disk_dir.and_then(|_| {
+        let mut sources = Vec::new();
+        let startup_st = stamp_required_file(&startup_path)?;
+        let willow_st = stamp_required_file(&willow_path)?;
+        let startup_norm = startup_st.normalized_path.clone();
+        let willow_norm = willow_st.normalized_path.clone();
+        sources.push(startup_st);
+        sources.push(willow_st);
+        append_known_tfc_stamps(cooked, &mut sources);
+        let loc_norm = append_localization_stamps(cooked, loc_dir, &mut sources)?;
+        Some((
+            SwfDiskCacheKey {
+                format_version: SWF_DISK_CACHE_FORMAT_VERSION,
+                movie_export_path: "bundle:UI_StatusMenu.StatusMenu".to_string(),
+                sources,
+                extra_digest: (0, 0),
+            },
+            vec![startup_norm, willow_norm, loc_norm],
+        ))
+    });
+
+    if let (Some(dir), Some((key, stable_owned))) = (disk_dir, disk_key.as_ref()) {
+        let stable_refs: Vec<&str> = stable_owned.iter().map(String::as_str).collect();
+        if let Some(cached) = read_cached_bundle(
+            dir,
+            CACHE_KIND_STATUS_MENU_BUNDLE,
+            "status_menu",
+            &stable_refs,
+            key,
+        ) {
+            return Ok(StatusMenuSwfBundle {
+                status_menu_swf: cached.main_swf,
+                virtual_assets: cached.virtual_assets,
+                movies: cached.reports,
+                deferred_inventory_imports: cached.deferred_inventory_imports,
+            });
+        }
+    }
+
     let startup = Package::load(&startup_path)?;
     let willow = Package::load(&willow_path)?;
     let startup_fp = package_fingerprint(&startup);
@@ -5681,12 +7047,27 @@ pub fn convert_status_menu_bundle_with_loc(
         },
     ];
 
-    Ok(StatusMenuSwfBundle {
+    let bundle = StatusMenuSwfBundle {
         status_menu_swf: status_menu.bytes.clone(),
         virtual_assets,
         movies,
         deferred_inventory_imports,
-    })
+    };
+    if let (Some(dir), Some((key, stable_owned))) = (disk_dir, disk_key.as_ref()) {
+        let stable_refs: Vec<&str> = stable_owned.iter().map(String::as_str).collect();
+        let _ = write_cached_bundle(
+            dir,
+            CACHE_KIND_STATUS_MENU_BUNDLE,
+            "status_menu",
+            &stable_refs,
+            key,
+            &bundle.status_menu_swf,
+            &bundle.virtual_assets,
+            &bundle.movies,
+            bundle.deferred_inventory_imports,
+        );
+    }
+    Ok(bundle)
 }
 
 // ------------------------------------------------------------------------------------------------ 10. Vending Machine & Pause Menu bundle loaders (Lane MENU-VP1)
@@ -5732,6 +7113,16 @@ pub fn prepare_vending_machine_swf_bundle(
     game_root: &Path,
     map_upk_path: Option<&Path>,
 ) -> Result<VendingMachineSwfBundle, SwfMovieError> {
+    let default_dir = default_swf_disk_cache_dir();
+    prepare_vending_machine_swf_bundle_with_cache_dir(game_root, map_upk_path, default_dir.as_deref())
+}
+
+/// Like [`prepare_vending_machine_swf_bundle`], with an explicit on-disk binary cache directory.
+pub fn prepare_vending_machine_swf_bundle_with_cache_dir(
+    game_root: &Path,
+    map_upk_path: Option<&Path>,
+    cache_dir: Option<&Path>,
+) -> Result<VendingMachineSwfBundle, SwfMovieError> {
     let cooked = resolve_cooked_from_game_root(game_root)?;
     let startup_path = install::resolve_or_join(&cooked, "Startup.upk")?;
     let willow_path = install::resolve_or_join(&cooked, "WillowGame.upk")?;
@@ -5744,6 +7135,44 @@ pub fn prepare_vending_machine_swf_bundle(
         .and_then(|n| n.to_str())
         .unwrap_or("Sanctuary_P.upk")
         .to_string();
+
+    let disk_dir = effective_disk_cache_dir(cache_dir);
+    let disk_key = disk_dir.and_then(|_| {
+        let mut sources = Vec::new();
+        let startup_st = stamp_required_file(&startup_path)?;
+        let willow_st = stamp_required_file(&willow_path)?;
+        let map_st = stamp_required_file(&map_path)?;
+        let startup_norm = startup_st.normalized_path.clone();
+        let willow_norm = willow_st.normalized_path.clone();
+        let map_norm = map_st.normalized_path.clone();
+        sources.push(startup_st);
+        sources.push(willow_st);
+        sources.push(map_st);
+        append_known_tfc_stamps(&cooked, &mut sources);
+        let loc_norm = append_localization_stamps(&cooked, None, &mut sources)?;
+        Some((
+            SwfDiskCacheKey {
+                format_version: SWF_DISK_CACHE_FORMAT_VERSION,
+                movie_export_path: "bundle:UI_VendingMachine.VendingMachineInterface".to_string(),
+                sources,
+                extra_digest: (0, 0),
+            },
+            vec![startup_norm, willow_norm, map_norm, loc_norm],
+        ))
+    });
+
+    if let (Some(dir), Some((key, stable_owned))) = (disk_dir, disk_key.as_ref()) {
+        let stable_refs: Vec<&str> = stable_owned.iter().map(String::as_str).collect();
+        if let Some(cached) =
+            read_cached_bundle(dir, CACHE_KIND_VENDING_BUNDLE, "vending", &stable_refs, key)
+        {
+            return Ok(VendingMachineSwfBundle {
+                vending_swf: cached.main_swf,
+                virtual_assets: cached.virtual_assets,
+                movies: cached.reports,
+            });
+        }
+    }
 
     let startup = Package::load(&startup_path)?;
     let willow = Package::load(&willow_path)?;
@@ -5894,11 +7323,26 @@ pub fn prepare_vending_machine_swf_bundle(
         },
     ];
 
-    Ok(VendingMachineSwfBundle {
+    let bundle = VendingMachineSwfBundle {
         vending_swf: vending.bytes.clone(),
         virtual_assets,
         movies,
-    })
+    };
+    if let (Some(dir), Some((key, stable_owned))) = (disk_dir, disk_key.as_ref()) {
+        let stable_refs: Vec<&str> = stable_owned.iter().map(String::as_str).collect();
+        let _ = write_cached_bundle(
+            dir,
+            CACHE_KIND_VENDING_BUNDLE,
+            "vending",
+            &stable_refs,
+            key,
+            &bundle.vending_swf,
+            &bundle.virtual_assets,
+            &bundle.movies,
+            0,
+        );
+    }
+    Ok(bundle)
 }
 
 /// Loads and converts Borderlands 2's native Pause / Front-End Menu Flash movie bundle directly
@@ -5922,9 +7366,57 @@ pub fn prepare_vending_machine_swf_bundle(
 /// **Status (AGENTS.md rule 7):** All Scaleform conversion rules are **UNVERIFIED** in the running
 /// game.
 pub fn prepare_pause_menu_swf_bundle(game_root: &Path) -> Result<PauseMenuSwfBundle, SwfMovieError> {
+    let default_dir = default_swf_disk_cache_dir();
+    prepare_pause_menu_swf_bundle_with_cache_dir(game_root, default_dir.as_deref())
+}
+
+/// Like [`prepare_pause_menu_swf_bundle`], with an explicit on-disk binary cache directory.
+pub fn prepare_pause_menu_swf_bundle_with_cache_dir(
+    game_root: &Path,
+    cache_dir: Option<&Path>,
+) -> Result<PauseMenuSwfBundle, SwfMovieError> {
     let cooked = resolve_cooked_from_game_root(game_root)?;
     let startup_path = install::resolve_or_join(&cooked, "Startup.upk")?;
     let willow_path = install::resolve_or_join(&cooked, "WillowGame.upk")?;
+
+    let disk_dir = effective_disk_cache_dir(cache_dir);
+    let disk_key = disk_dir.and_then(|_| {
+        let mut sources = Vec::new();
+        let startup_st = stamp_required_file(&startup_path)?;
+        let willow_st = stamp_required_file(&willow_path)?;
+        let startup_norm = startup_st.normalized_path.clone();
+        let willow_norm = willow_st.normalized_path.clone();
+        sources.push(startup_st);
+        sources.push(willow_st);
+        for spec in OPTIONAL_DLC_CHARACTER_ICONS {
+            let found = probe_optional_dlc_package_fast(&cooked, spec.package_hints);
+            sources.push(stamp_optional_file(spec.export_path, found.as_deref()));
+        }
+        append_known_tfc_stamps(&cooked, &mut sources);
+        let loc_norm = append_localization_stamps(&cooked, None, &mut sources)?;
+        Some((
+            SwfDiskCacheKey {
+                format_version: SWF_DISK_CACHE_FORMAT_VERSION,
+                movie_export_path: "bundle:UI_FrontEnd_TitleMenusClik.TitleMenusClik".to_string(),
+                sources,
+                extra_digest: (0, 0),
+            },
+            vec![startup_norm, willow_norm, loc_norm],
+        ))
+    });
+
+    if let (Some(dir), Some((key, stable_owned))) = (disk_dir, disk_key.as_ref()) {
+        let stable_refs: Vec<&str> = stable_owned.iter().map(String::as_str).collect();
+        if let Some(cached) =
+            read_cached_bundle(dir, CACHE_KIND_PAUSE_BUNDLE, "pause", &stable_refs, key)
+        {
+            return Ok(PauseMenuSwfBundle {
+                pause_swf: cached.main_swf,
+                virtual_assets: cached.virtual_assets,
+                movies: cached.reports,
+            });
+        }
+    }
 
     let startup = Package::load(&startup_path)?;
     let willow = Package::load(&willow_path)?;
@@ -6083,11 +7575,26 @@ pub fn prepare_pause_menu_swf_bundle(game_root: &Path) -> Result<PauseMenuSwfBun
         },
     ];
 
-    Ok(PauseMenuSwfBundle {
+    let bundle = PauseMenuSwfBundle {
         pause_swf: pause_menu.bytes.clone(),
         virtual_assets,
         movies,
-    })
+    };
+    if let (Some(dir), Some((key, stable_owned))) = (disk_dir, disk_key.as_ref()) {
+        let stable_refs: Vec<&str> = stable_owned.iter().map(String::as_str).collect();
+        let _ = write_cached_bundle(
+            dir,
+            CACHE_KIND_PAUSE_BUNDLE,
+            "pause",
+            &stable_refs,
+            key,
+            &bundle.pause_swf,
+            &bundle.virtual_assets,
+            &bundle.movies,
+            0,
+        );
+    }
+    Ok(bundle)
 }
 
 /// Loads and converts Borderlands 2's native Fast Travel Station Flash movie bundle directly from
@@ -6120,6 +7627,16 @@ pub fn prepare_fast_travel_swf_bundle(
     game_root: &Path,
     map_upk_path: &Path,
 ) -> Result<FastTravelSwfBundle, SwfMovieError> {
+    let default_dir = default_swf_disk_cache_dir();
+    prepare_fast_travel_swf_bundle_with_cache_dir(game_root, map_upk_path, default_dir.as_deref())
+}
+
+/// Like [`prepare_fast_travel_swf_bundle`], with an explicit on-disk binary cache directory.
+pub fn prepare_fast_travel_swf_bundle_with_cache_dir(
+    game_root: &Path,
+    map_upk_path: &Path,
+    cache_dir: Option<&Path>,
+) -> Result<FastTravelSwfBundle, SwfMovieError> {
     let cooked = resolve_cooked_from_game_root(game_root)?;
     let startup_path = install::resolve_or_join(&cooked, "Startup.upk")?;
     let willow_path = install::resolve_or_join(&cooked, "WillowGame.upk")?;
@@ -6136,6 +7653,48 @@ pub fn prepare_fast_travel_swf_bundle(
         .and_then(|n| n.to_str())
         .unwrap_or("Sanctuary_P.upk")
         .to_string();
+
+    let disk_dir = effective_disk_cache_dir(cache_dir);
+    let disk_key = disk_dir.and_then(|_| {
+        let mut sources = Vec::new();
+        let startup_st = stamp_required_file(&startup_path)?;
+        let willow_st = stamp_required_file(&willow_path)?;
+        let map_st = stamp_required_file(&resolved_map_path)?;
+        let startup_norm = startup_st.normalized_path.clone();
+        let willow_norm = willow_st.normalized_path.clone();
+        let map_norm = map_st.normalized_path.clone();
+        sources.push(startup_st);
+        sources.push(willow_st);
+        sources.push(map_st);
+        append_known_tfc_stamps(&cooked, &mut sources);
+        let loc_norm = append_localization_stamps(&cooked, None, &mut sources)?;
+        Some((
+            SwfDiskCacheKey {
+                format_version: SWF_DISK_CACHE_FORMAT_VERSION,
+                movie_export_path: "bundle:UI_FastTravelStation.FastTravelStation".to_string(),
+                sources,
+                extra_digest: (0, 0),
+            },
+            vec![startup_norm, willow_norm, map_norm, loc_norm],
+        ))
+    });
+
+    if let (Some(dir), Some((key, stable_owned))) = (disk_dir, disk_key.as_ref()) {
+        let stable_refs: Vec<&str> = stable_owned.iter().map(String::as_str).collect();
+        if let Some(cached) = read_cached_bundle(
+            dir,
+            CACHE_KIND_FAST_TRAVEL_BUNDLE,
+            "fast_travel",
+            &stable_refs,
+            key,
+        ) {
+            return Ok(FastTravelSwfBundle {
+                fast_travel_swf: cached.main_swf,
+                virtual_assets: cached.virtual_assets,
+                movies: cached.reports,
+            });
+        }
+    }
 
     let startup = Package::load(&startup_path)?;
     let willow = Package::load(&willow_path)?;
@@ -6266,11 +7825,26 @@ pub fn prepare_fast_travel_swf_bundle(
         },
     ];
 
-    Ok(FastTravelSwfBundle {
+    let bundle = FastTravelSwfBundle {
         fast_travel_swf: fast_travel.bytes.clone(),
         virtual_assets,
         movies,
-    })
+    };
+    if let (Some(dir), Some((key, stable_owned))) = (disk_dir, disk_key.as_ref()) {
+        let stable_refs: Vec<&str> = stable_owned.iter().map(String::as_str).collect();
+        let _ = write_cached_bundle(
+            dir,
+            CACHE_KIND_FAST_TRAVEL_BUNDLE,
+            "fast_travel",
+            &stable_refs,
+            key,
+            &bundle.fast_travel_swf,
+            &bundle.virtual_assets,
+            &bundle.movies,
+            0,
+        );
+    }
+    Ok(bundle)
 }
 
 /// Loads and converts Borderlands 2's native Weapon Scope Flash movie bundle (`UI_Scopes.Scopes`,
@@ -6290,8 +7864,50 @@ pub fn prepare_fast_travel_swf_bundle(
 /// **Status (AGENTS.md rule 7):** Scaleform GFX->FWS conversion rules and single-frame library
 /// import deferral are **UNVERIFIED** in the running game.
 pub fn prepare_scope_swf_bundle(game_root: &Path) -> Result<ScopeSwfBundle, SwfMovieError> {
+    let default_dir = default_swf_disk_cache_dir();
+    prepare_scope_swf_bundle_with_cache_dir(game_root, default_dir.as_deref())
+}
+
+/// Like [`prepare_scope_swf_bundle`], with an explicit on-disk binary cache directory.
+pub fn prepare_scope_swf_bundle_with_cache_dir(
+    game_root: &Path,
+    cache_dir: Option<&Path>,
+) -> Result<ScopeSwfBundle, SwfMovieError> {
     let cooked = resolve_cooked_from_game_root(game_root)?;
     let startup_path = install::resolve_or_join(&cooked, "Startup.upk")?;
+
+    let disk_dir = effective_disk_cache_dir(cache_dir);
+    let disk_key = disk_dir.and_then(|_| {
+        let mut sources = Vec::new();
+        let startup_st = stamp_required_file(&startup_path)?;
+        let startup_norm = startup_st.normalized_path.clone();
+        sources.push(startup_st);
+        append_known_tfc_stamps(&cooked, &mut sources);
+        let loc_norm = append_localization_stamps(&cooked, None, &mut sources)?;
+        Some((
+            SwfDiskCacheKey {
+                format_version: SWF_DISK_CACHE_FORMAT_VERSION,
+                movie_export_path: "bundle:UI_Scopes.Scopes".to_string(),
+                sources,
+                extra_digest: (0, 0),
+            },
+            vec![startup_norm, loc_norm],
+        ))
+    });
+
+    if let (Some(dir), Some((key, stable_owned))) = (disk_dir, disk_key.as_ref()) {
+        let stable_refs: Vec<&str> = stable_owned.iter().map(String::as_str).collect();
+        if let Some(cached) =
+            read_cached_bundle(dir, CACHE_KIND_SCOPE_BUNDLE, "scope", &stable_refs, key)
+        {
+            return Ok(ScopeSwfBundle {
+                scope_swf: cached.main_swf,
+                virtual_assets: cached.virtual_assets,
+                movies: cached.reports,
+            });
+        }
+    }
+
     let startup = Package::load(&startup_path)?;
     let startup_fp = package_fingerprint(&startup);
 
@@ -6345,11 +7961,26 @@ pub fn prepare_scope_swf_bundle(game_root: &Path) -> Result<ScopeSwfBundle, SwfM
         },
     ];
 
-    Ok(ScopeSwfBundle {
+    let bundle = ScopeSwfBundle {
         scope_swf: scope_bytes,
         virtual_assets,
         movies,
-    })
+    };
+    if let (Some(dir), Some((key, stable_owned))) = (disk_dir, disk_key.as_ref()) {
+        let stable_refs: Vec<&str> = stable_owned.iter().map(String::as_str).collect();
+        let _ = write_cached_bundle(
+            dir,
+            CACHE_KIND_SCOPE_BUNDLE,
+            "scope",
+            &stable_refs,
+            key,
+            &bundle.scope_swf,
+            &bundle.virtual_assets,
+            &bundle.movies,
+            0,
+        );
+    }
+    Ok(bundle)
 }
 
 #[cfg(test)]
@@ -7611,5 +9242,549 @@ mod story_a1_echo_portrait_tests {
             bundle.resolve_echo_portrait_url("Angel"),
             ECHO_GENERIC_PORTRAIT_REL_URL
         );
+    }
+}
+
+#[cfg(test)]
+mod disk_cache_tests {
+    use super::*;
+    use ow_package::testkit::{Export, PackageBuilder};
+    use std::time::{Duration, Instant, SystemTime};
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        let seq = DISK_CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "ow-swf-disk-cache-{label}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        dir
+    }
+
+    fn build_synthetic_cfx_with_text(initial_text: &str) -> Vec<u8> {
+        let mut edit_body = Vec::new();
+        edit_body.extend_from_slice(&1u16.to_le_bytes()); // CharacterID = 1
+        edit_body.push(0x00); // empty RECT
+        edit_body.push(0x80); // HasText
+        edit_body.push(0x00);
+        edit_body.push(0x00); // empty VariableName NUL
+        edit_body.extend_from_slice(initial_text.as_bytes());
+        edit_body.push(0x00);
+
+        let mut swf_body = Vec::new();
+        swf_body.push(0x00); // empty RECT
+        swf_body.extend_from_slice(&0x1800u16.to_le_bytes()); // 24 fps
+        swf_body.extend_from_slice(&1u16.to_le_bytes()); // 1 frame
+        write_tag(&mut swf_body, TAG_EDIT_TEXT, &edit_body);
+        write_tag(&mut swf_body, TAG_END, &[]);
+
+        let total_len = (8 + swf_body.len()) as u32;
+        let mut out = Vec::new();
+        out.extend_from_slice(b"CFX");
+        out.push(9);
+        out.extend_from_slice(&total_len.to_le_bytes());
+        out.extend_from_slice(&zlib_compress_stored(&swf_body));
+        out
+    }
+
+    fn build_synthetic_swf_package_bytes(movies: &[(&str, &str, Vec<u8>)]) -> Vec<u8> {
+        let mut pb = PackageBuilder::new_empty();
+        let core = pb.add_import("Core", "Package", 0, "Core");
+        let cls_pkg = pb.add_import("Core", "Class", core, "Package");
+        let gfxui = pb.add_import("Core", "Package", 0, "GFxUI");
+        let cls_swf = pb.add_import("Core", "Class", gfxui, "SwfMovie");
+
+        let mut groups: BTreeMap<String, i32> = BTreeMap::new();
+        for (group, leaf, raw_swf) in movies {
+            let group_idx = *groups
+                .entry((*group).to_string())
+                .or_insert_with(|| pb.add_export(cls_pkg, group, Vec::new()));
+            let mut raw_body = Vec::with_capacity(4 + raw_swf.len());
+            raw_body.extend_from_slice(&(raw_swf.len() as u32).to_le_bytes());
+            raw_body.extend_from_slice(raw_swf);
+            let mut payload = vec![0u8; SWF_MOVIE_PROPERTY_OFFSET];
+            payload.extend_from_slice(&pb.tag("RawData", "ArrayProperty", &raw_body));
+            payload.extend_from_slice(&pb.none());
+            let mut exp = Export::new(cls_swf, leaf, payload);
+            exp.outer = group_idx;
+            pb.add_export_with(exp);
+        }
+        pb.build()
+    }
+
+    fn list_owswf_files(dir: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .expect("read cache dir")
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().and_then(OsStr::to_str) == Some("owswf"))
+            .collect()
+    }
+
+    fn list_tmp_files(dir: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .expect("read cache dir")
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().and_then(OsStr::to_str) == Some("tmp"))
+            .collect()
+    }
+
+    fn bump_mtime(path: &Path, extra_secs: u64) {
+        let cur = std::fs::metadata(path)
+            .expect("stat file")
+            .modified()
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        let next = cur
+            .checked_add(Duration::from_secs(extra_secs))
+            .unwrap_or_else(SystemTime::now);
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .expect("open file for set_modified");
+        file.set_modified(next).expect("set_modified");
+    }
+
+    fn find_real_game_root_for_bench() -> Option<PathBuf> {
+        std::env::var_os("OPENWILLOW_BL2")
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .or_else(|| {
+                [
+                    PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2"),
+                    PathBuf::from(r"D:\SteamLibrary\steamapps\common\Borderlands 2"),
+                ]
+                .into_iter()
+                .find(|p| p.is_dir())
+            })
+    }
+
+    #[test]
+    fn disk_cache_env_dir_and_disable_resolution() {
+        // Default under #[cfg(test)] is disabled.
+        assert_eq!(default_swf_disk_cache_dir(), None);
+
+        // Explicitly disabled via OPENWILLOW_DISABLE_DISK_CACHE truthy values.
+        for val in ["1", "true", "TRUE", "yes", "on"] {
+            assert_eq!(
+                resolve_swf_disk_cache_dir_from_env(
+                    Some(OsStr::new("/tmp/custom_cache")),
+                    Some(OsStr::new(val)),
+                    false
+                ),
+                None
+            );
+        }
+
+        // Disabled under test mode even if env dir is set.
+        assert_eq!(
+            resolve_swf_disk_cache_dir_from_env(
+                Some(OsStr::new("/tmp/custom_cache")),
+                None,
+                true
+            ),
+            None
+        );
+
+        // OPENWILLOW_CACHE_DIR appends swf_v1 once (never swf_v1/swf_v1).
+        let custom = resolve_swf_disk_cache_dir_from_env(
+            Some(OsStr::new("/tmp/custom_cache")),
+            Some(OsStr::new("0")),
+            false,
+        )
+        .expect("custom cache dir");
+        assert_eq!(custom, PathBuf::from("/tmp/custom_cache").join("swf_v1"));
+
+        let already_versioned = resolve_swf_disk_cache_dir_from_env(
+            Some(OsStr::new("/tmp/custom_cache/swf_v1")),
+            None,
+            false,
+        )
+        .expect("already versioned cache dir");
+        assert_eq!(already_versioned, PathBuf::from("/tmp/custom_cache/swf_v1"));
+
+        // Fallback resolves to <repo_root>/local/cache/swf_v1.
+        let fallback = resolve_swf_disk_cache_dir_from_env(None, None, false)
+            .expect("default fallback cache dir");
+        assert!(fallback.ends_with(Path::new("local").join("cache").join("swf_v1")));
+    }
+
+    #[test]
+    fn disk_cache_single_movie_round_trip_stale_mtime_and_corruption_recovery() {
+        let root = unique_temp_dir("single");
+        let cooked = root.join("cooked");
+        let cache_dir = root.join("cache");
+        std::fs::create_dir_all(&cooked).unwrap();
+
+        let upk_path = cooked.join("SynthMovie.upk");
+        let raw_pkg = build_synthetic_swf_package_bytes(&[(
+            "UI_Synth",
+            "Widget",
+            build_synthetic_cfx_with_text("$Synth.UI.Title"),
+        )]);
+        std::fs::write(&upk_path, &raw_pkg).unwrap();
+
+        let mut loc = BTreeMap::new();
+        loc.insert("synth.ui.title".to_string(), "SYNTHETIC HEADER".to_string());
+
+        let pkg = Package::load(&upk_path).expect("load synthetic package");
+        clear_swf_extraction_cache();
+
+        // 1. Cold convert populates disk cache atomically with zero lingering .tmp files.
+        let cold = convert_package_movie_with_cache_dir(
+            &pkg,
+            "UI_Synth.Widget",
+            &cooked,
+            Some(&loc),
+            None,
+            Some(&cache_dir),
+        )
+        .expect("cold convert");
+        assert_eq!(&cold.bytes[0..3], b"FWS");
+        assert_eq!(cold.report.localization.translated, 1);
+
+        let files = list_owswf_files(&cache_dir);
+        assert_eq!(files.len(), 1, "expected exactly 1 cached movie file");
+        assert!(list_tmp_files(&cache_dir).is_empty(), "atomic rename must leave no .tmp files");
+
+        // 2. Warm read after clearing all in-memory caches hits disk and is bit-for-bit identical.
+        clear_swf_extraction_cache();
+        let (key_before, stable_before) = build_single_movie_disk_key(
+            &pkg,
+            "UI_Synth.Widget",
+            &cooked,
+            Some(localization_digest(&loc)),
+            None,
+        )
+        .expect("disk key");
+        let stable_refs: Vec<&str> = stable_before.iter().map(String::as_str).collect();
+        let direct_hit =
+            read_cached_single_movie(&cache_dir, &stable_refs, &key_before).expect("warm disk hit");
+        assert_eq!(direct_hit, cold);
+
+        let warm = convert_package_movie_with_cache_dir(
+            &pkg,
+            "UI_Synth.Widget",
+            &cooked,
+            Some(&loc),
+            None,
+            Some(&cache_dir),
+        )
+        .expect("warm convert");
+        assert_eq!(warm, cold);
+
+        // 3. Stale mtime invalidation: modifying mtime forces cache miss, then recomputes & heals.
+        bump_mtime(&upk_path, 120);
+        clear_swf_extraction_cache();
+        let (key_after_mtime, stable_after) = build_single_movie_disk_key(
+            &pkg,
+            "UI_Synth.Widget",
+            &cooked,
+            Some(localization_digest(&loc)),
+            None,
+        )
+        .expect("disk key after mtime");
+        assert_ne!(key_after_mtime, key_before);
+        let stable_after_refs: Vec<&str> = stable_after.iter().map(String::as_str).collect();
+        assert_eq!(
+            read_cached_single_movie(&cache_dir, &stable_after_refs, &key_after_mtime),
+            None,
+            "stale mtime must invalidate on-disk cache"
+        );
+        let refreshed = convert_package_movie_with_cache_dir(
+            &pkg,
+            "UI_Synth.Widget",
+            &cooked,
+            Some(&loc),
+            None,
+            Some(&cache_dir),
+        )
+        .expect("refresh after mtime bump");
+        assert_eq!(refreshed, cold);
+        assert_eq!(
+            read_cached_single_movie(&cache_dir, &stable_after_refs, &key_after_mtime),
+            Some(cold.clone()),
+            "refreshed entry must overwrite the same slot cleanly"
+        );
+        assert_eq!(list_owswf_files(&cache_dir).len(), 1);
+
+        // 4. Corruption recovery: payload bit-flip, bad magic, version mismatch, truncation.
+        let cache_file = files[0].clone();
+        let valid_bytes = std::fs::read(&cache_file).unwrap();
+
+        // 4a. Payload bit-flip -> checksum failure -> graceful recompute & self-heal.
+        let mut flipped = valid_bytes.clone();
+        let mid = SWF_DISK_CACHE_HEADER_BYTES + 4;
+        flipped[mid] ^= 0x5A;
+        std::fs::write(&cache_file, &flipped).unwrap();
+        assert_eq!(
+            read_cached_single_movie(&cache_dir, &stable_after_refs, &key_after_mtime),
+            None
+        );
+        clear_swf_extraction_cache();
+        let healed = convert_package_movie_with_cache_dir(
+            &pkg,
+            "UI_Synth.Widget",
+            &cooked,
+            Some(&loc),
+            None,
+            Some(&cache_dir),
+        )
+        .expect("recover from payload corruption");
+        assert_eq!(healed, cold);
+        assert_eq!(
+            read_cached_single_movie(&cache_dir, &stable_after_refs, &key_after_mtime),
+            Some(cold.clone())
+        );
+
+        // 4b. Bad magic -> rejected & healed.
+        let mut bad_magic = valid_bytes.clone();
+        bad_magic[0..8].copy_from_slice(b"BADMAGIC");
+        std::fs::write(&cache_file, &bad_magic).unwrap();
+        assert_eq!(
+            read_cached_single_movie(&cache_dir, &stable_after_refs, &key_after_mtime),
+            None
+        );
+
+        // 4c. Version mismatch -> rejected & healed.
+        let mut bad_ver = valid_bytes.clone();
+        bad_ver[8..12].copy_from_slice(&99u32.to_le_bytes());
+        std::fs::write(&cache_file, &bad_ver).unwrap();
+        assert_eq!(
+            read_cached_single_movie(&cache_dir, &stable_after_refs, &key_after_mtime),
+            None
+        );
+
+        // 4d. Truncated file -> rejected & healed.
+        std::fs::write(&cache_file, &valid_bytes[..12]).unwrap();
+        assert_eq!(
+            read_cached_single_movie(&cache_dir, &stable_after_refs, &key_after_mtime),
+            None
+        );
+        clear_swf_extraction_cache();
+        let healed_trunc = convert_package_movie_with_cache_dir(
+            &pkg,
+            "UI_Synth.Widget",
+            &cooked,
+            Some(&loc),
+            None,
+            Some(&cache_dir),
+        )
+        .expect("recover from truncated cache file");
+        assert_eq!(healed_trunc, cold);
+        assert!(list_tmp_files(&cache_dir).is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn disk_cache_bundle_round_trip_dedup_stale_mtime_and_corruption_recovery() {
+        let root = unique_temp_dir("bundle");
+        let cooked = root.join("WillowGame").join("CookedPCConsole");
+        let loc_dir = root.join("WillowGame").join("Localization").join("INT");
+        let cache_dir = root.join("cache");
+        std::fs::create_dir_all(&cooked).unwrap();
+        std::fs::create_dir_all(&loc_dir).unwrap();
+
+        let int_path = loc_dir.join("SynthHud.int");
+        std::fs::write(&int_path, "[HUD]\nTitle=SYNTHETIC TITLE V1\n").unwrap();
+
+        let startup_bytes = build_synthetic_swf_package_bytes(&[
+            ("UI_FontsEn", "FontsEn", build_synthetic_cfx_with_text("FONT")),
+            ("UI_HUD", "HUD", build_synthetic_cfx_with_text("$SynthHud.HUD.Title")),
+            ("UI_HUD_AAIcons", "AA-Siren", build_synthetic_cfx_with_text("SIREN")),
+            (
+                "SharedWillowInventory",
+                "SharedWillowInventory",
+                build_synthetic_cfx_with_text("INVLIB"),
+            ),
+            (
+                "UI_StatusMenu",
+                "StatusMenu",
+                build_synthetic_cfx_with_text("$SynthHud.HUD.Title"),
+            ),
+        ]);
+        let willow_bytes = build_synthetic_swf_package_bytes(&[
+            (
+                "SharedWillowComponents",
+                "SharedWillowComponents",
+                build_synthetic_cfx_with_text("COMP"),
+            ),
+            (
+                "SharedComponents",
+                "ConsoleComponents",
+                build_synthetic_cfx_with_text("CONSOLE"),
+            ),
+        ]);
+        let startup_path = cooked.join("Startup.upk");
+        let willow_path = cooked.join("WillowGame.upk");
+        std::fs::write(&startup_path, &startup_bytes).unwrap();
+        std::fs::write(&willow_path, &willow_bytes).unwrap();
+
+        clear_swf_extraction_cache();
+        let cold_hud = convert_hud_bundle_with_cache_dir(&cooked, None, Some(&cache_dir))
+            .expect("cold hud bundle");
+        let cold_status =
+            convert_status_menu_bundle_with_cache_dir(&cooked, None, Some(&cache_dir))
+                .expect("cold status bundle");
+
+        assert_eq!(cold_hud.reports.len(), 5);
+        assert_eq!(cold_status.movies.len(), 5);
+        assert_eq!(list_owswf_files(&cache_dir).len(), 2);
+        assert!(list_tmp_files(&cache_dir).is_empty());
+
+        // Warm round-trip after clearing all in-memory caches returns bit-for-bit equal bundles.
+        clear_swf_extraction_cache();
+        let warm_hud = convert_hud_bundle_with_cache_dir(&cooked, None, Some(&cache_dir))
+            .expect("warm hud bundle");
+        let warm_status =
+            convert_status_menu_bundle_with_cache_dir(&cooked, None, Some(&cache_dir))
+                .expect("warm status bundle");
+        assert_eq!(warm_hud, cold_hud);
+        assert_eq!(warm_status, cold_status);
+
+        // Updating .int localization file invalidates the bundle cache cleanly.
+        std::fs::write(&int_path, "[HUD]\nTitle=SYNTHETIC TITLE V2 LONGER\n").unwrap();
+        bump_mtime(&int_path, 60);
+        clear_swf_extraction_cache();
+        let updated_hud = convert_hud_bundle_with_cache_dir(&cooked, None, Some(&cache_dir))
+            .expect("updated hud bundle after loc change");
+        assert_ne!(updated_hud.hud_swf, cold_hud.hud_swf);
+        assert!(
+            updated_hud
+                .hud_swf
+                .windows(b"SYNTHETIC TITLE V2 LONGER".len())
+                .any(|w| w == b"SYNTHETIC TITLE V2 LONGER")
+        );
+
+        // Corrupting every cache file in cache_dir recovers without error and rewrites cleanly.
+        for path in list_owswf_files(&cache_dir) {
+            std::fs::write(&path, b"CORRUPTED_SWF_CACHE_PAYLOAD").unwrap();
+        }
+        clear_swf_extraction_cache();
+        let recovered_hud = convert_hud_bundle_with_cache_dir(&cooked, None, Some(&cache_dir))
+            .expect("recovered hud bundle");
+        let recovered_status =
+            convert_status_menu_bundle_with_cache_dir(&cooked, None, Some(&cache_dir))
+                .expect("recovered status bundle");
+        assert_eq!(recovered_hud, updated_hud);
+        assert!(
+            recovered_status
+                .status_menu_swf
+                .windows(b"SYNTHETIC TITLE V2 LONGER".len())
+                .any(|w| w == b"SYNTHETIC TITLE V2 LONGER")
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[ignore = "reads installed Borderlands 2 packages; run with --release -- --ignored --nocapture"]
+    fn real_install_swf_disk_cache_cold_vs_warm_benchmark() {
+        let Some(game_root) = find_real_game_root_for_bench() else {
+            panic!("Borderlands 2 install not found (set OPENWILLOW_BL2)");
+        };
+        let cooked = install::cooked_or_join(&game_root).expect("resolve CookedPCConsole");
+        assert!(cooked.is_dir(), "CookedPCConsole missing: {}", cooked.display());
+
+        let cache_dir = unique_temp_dir("real-bench");
+
+        // --- Cold pass (empty disk cache + empty in-memory cache) ---
+        clear_swf_extraction_cache();
+        let t_cold_hud = Instant::now();
+        let cold_hud = convert_hud_bundle_with_cache_dir(&cooked, None, Some(&cache_dir))
+            .expect("cold convert_hud_bundle");
+        let cold_hud_ms = t_cold_hud.elapsed().as_millis();
+
+        clear_swf_extraction_cache();
+        let t_cold_status = Instant::now();
+        let cold_status =
+            convert_status_menu_bundle_with_cache_dir(&cooked, None, Some(&cache_dir))
+                .expect("cold convert_status_menu_bundle");
+        let cold_status_ms = t_cold_status.elapsed().as_millis();
+
+        clear_swf_extraction_cache();
+        let t_cold_pause = Instant::now();
+        let cold_pause =
+            prepare_pause_menu_swf_bundle_with_cache_dir(&game_root, Some(&cache_dir))
+                .expect("cold prepare_pause_menu_swf_bundle");
+        let cold_pause_ms = t_cold_pause.elapsed().as_millis();
+
+        clear_swf_extraction_cache();
+        let t_cold_scope = Instant::now();
+        let cold_scope = prepare_scope_swf_bundle_with_cache_dir(&game_root, Some(&cache_dir))
+            .expect("cold prepare_scope_swf_bundle");
+        let cold_scope_ms = t_cold_scope.elapsed().as_millis();
+
+        // --- Warm pass (fresh-process equivalent: in-memory cache cleared, disk cache warm) ---
+        clear_swf_extraction_cache();
+        let t_warm_hud = Instant::now();
+        let warm_hud = convert_hud_bundle_with_cache_dir(&cooked, None, Some(&cache_dir))
+            .expect("warm convert_hud_bundle");
+        let warm_hud_ms = t_warm_hud.elapsed().as_millis();
+
+        clear_swf_extraction_cache();
+        let t_warm_status = Instant::now();
+        let warm_status =
+            convert_status_menu_bundle_with_cache_dir(&cooked, None, Some(&cache_dir))
+                .expect("warm convert_status_menu_bundle");
+        let warm_status_ms = t_warm_status.elapsed().as_millis();
+
+        clear_swf_extraction_cache();
+        let t_warm_pause = Instant::now();
+        let warm_pause =
+            prepare_pause_menu_swf_bundle_with_cache_dir(&game_root, Some(&cache_dir))
+                .expect("warm prepare_pause_menu_swf_bundle");
+        let warm_pause_ms = t_warm_pause.elapsed().as_millis();
+
+        clear_swf_extraction_cache();
+        let t_warm_scope = Instant::now();
+        let warm_scope = prepare_scope_swf_bundle_with_cache_dir(&game_root, Some(&cache_dir))
+            .expect("warm prepare_scope_swf_bundle");
+        let warm_scope_ms = t_warm_scope.elapsed().as_millis();
+
+        println!(
+            "[SWF_DISK_CACHE_BENCH] UI_HUD.HUD ({} KiB, {} assets): cold={} ms -> warm={} ms",
+            cold_hud.hud_swf.len() / 1024,
+            cold_hud.virtual_assets.len(),
+            cold_hud_ms,
+            warm_hud_ms,
+        );
+        println!(
+            "[SWF_DISK_CACHE_BENCH] UI_StatusMenu.StatusMenu ({} KiB, {} assets): cold={} ms -> warm={} ms",
+            cold_status.status_menu_swf.len() / 1024,
+            cold_status.virtual_assets.len(),
+            cold_status_ms,
+            warm_status_ms,
+        );
+        println!(
+            "[SWF_DISK_CACHE_BENCH] TitleMenusClik ({} KiB, {} assets): cold={} ms -> warm={} ms",
+            cold_pause.pause_swf.len() / 1024,
+            cold_pause.virtual_assets.len(),
+            cold_pause_ms,
+            warm_pause_ms,
+        );
+        println!(
+            "[SWF_DISK_CACHE_BENCH] UI_Scopes.Scopes ({} KiB, {} assets): cold={} ms -> warm={} ms",
+            cold_scope.scope_swf.len() / 1024,
+            cold_scope.virtual_assets.len(),
+            cold_scope_ms,
+            warm_scope_ms,
+        );
+
+        assert_eq!(warm_hud, cold_hud, "warm HUD bundle must be bit-for-bit identical");
+        assert_eq!(
+            warm_status, cold_status,
+            "warm StatusMenu bundle must be bit-for-bit identical"
+        );
+        assert_eq!(
+            warm_pause, cold_pause,
+            "warm Pause bundle must be bit-for-bit identical"
+        );
+        assert_eq!(
+            warm_scope, cold_scope,
+            "warm Scope bundle must be bit-for-bit identical"
+        );
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
     }
 }
