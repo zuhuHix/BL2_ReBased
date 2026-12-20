@@ -13,7 +13,11 @@
 //! running game. Ammo pickup amounts (`Pistol 18`, `SMG 24`, `AR 18`, `Shotgun 8`) and the Sanctuary
 //! `GD_Population_Treasure.*` opportunity point layout come from package data (`docs/verification/VENDORS.md` §7).
 
+use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use ow_assets::movement::collide::{CollisionWorld, SKIN, Shape};
 use ow_assets::movement::geom::V3;
@@ -26,7 +30,9 @@ use ow_core::{DetMap, DetSet};
 use ow_defs::identity::{Census, CensusEntry, Owner};
 use ow_mission::interactive::PLAYER_INTERACTION_DISTANCE;
 use ow_mission::vendors::MapView;
+use ow_object::prefix::PropertyPrefix;
 use ow_package::package::Package;
+use ow_package::props::{self, NoArrayTypes, PropValue};
 
 use crate::doors::{mesh_local_bounds, smoothstep, transform_aabb};
 use crate::draw::world_affine;
@@ -1177,9 +1183,62 @@ impl CollectedPickup {
     }
 }
 
+/// Observed `Startup.upk` `GD_Itempools.ShieldPools.Pool_Shields_Standard_01_Common` and
+/// `Pool_Shields_Standard_02_Uncommon` `MinGameStageRequirement` (`GD_Itempools.Scheduling.Gamestage_03`;
+/// verified in package data, runtime host gating **UNVERIFIED** in live `Borderlands2.exe`).
+pub const MIN_SHIELD_DROP_GAME_STAGE: u32 = 3;
+
+/// Observed `Startup.upk` `GD_Itempools.GrenadeModPools.Pool_GrenadeMods_01_Common`
+/// `MinGameStageRequirement` (`GD_Itempools.Scheduling.Gamestage_07`; package data).
+pub const COOKED_MIN_GRENADE_MOD_GAME_STAGE: u32 = 7;
+
+/// Observed `Startup.upk` `GD_Itempools.ArtifactPools.Pool_ArtifactsAll`
+/// `MinGameStageRequirement` (`GD_Itempools.Scheduling.GameStage_14`; package data).
+pub const COOKED_MIN_ARTIFACT_GAME_STAGE: u32 = 14;
+
+/// Returns `true` when `map_name` identifies the Chapter 1 opening Windshear Waste map
+/// (`Glacial_P` / `Glacial` / `GlacialIntro_P` / `WindshearWaste`), where Shields, Grenade Mods,
+/// Class Mods, and Relics are not yet unlocked and must not drop from containers or enemies.
+pub fn is_opening_glacial_map_name(map_name: &str) -> bool {
+    let lower = map_name.trim().to_ascii_lowercase();
+    let leaf = lower.rsplit(['/', '\\']).next().unwrap_or(&lower);
+    let stem = leaf.strip_suffix(".upk").unwrap_or(leaf);
+    matches!(
+        stem,
+        "glacial_p" | "glacial" | "glacialintro_p" | "glacialintro" | "windshearwaste"
+    )
+}
+
+/// Returns `true` when `slot` (`Shield`, `GrenadeMod`, `ClassMod`, `Relic`) is allowed to drop
+/// on `map_name` at `game_stage`.
+///
+/// - Chapter 1 `Glacial_P` (Windshear Waste) and `game_stage <= 1` forbid all four non-weapon gear
+///   slots (shields unlock in Chapter 2 `SouthernShelf_P` Liar's Berg, and cooked `Startup.upk`
+///   `GD_Itempools` gate Shields at `Gamestage_03`, Grenade Mods at `Gamestage_07`, Class Mods at
+///   `LootSchedule_ClassMod_01_Common`, and Relics at `GameStage_14`/`GameStage_15`).
+/// - Shields also require `game_stage >= MIN_SHIELD_DROP_GAME_STAGE` (`3`), keeping
+///   `SouthernShelf_P` (level 3+), `Ice_P`, and `Sanctuary_P` shield & gear drops intact.
+pub fn gear_slot_allowed_for_map_and_stage(
+    map_name: Option<&str>,
+    slot: GearSlotKind,
+    game_stage: u32,
+) -> bool {
+    if map_name.is_some_and(is_opening_glacial_map_name) {
+        return false;
+    }
+    if game_stage <= 1 {
+        return false;
+    }
+    if slot == GearSlotKind::Shield && game_stage < MIN_SHIELD_DROP_GAME_STAGE {
+        return false;
+    }
+    true
+}
+
 /// Interactive Sanctuary loot container & 3D ground pickup controller owned by [`crate::play::PlayWorld`].
 #[derive(Debug, Clone)]
 pub struct LootWorldState {
+    map_name: Option<String>,
     containers: Vec<LootContainer>,
     pickups: Vec<LootPickup>,
     weapon_pool: Vec<LoadoutSlot>,
@@ -1198,6 +1257,7 @@ impl Default for LootWorldState {
 impl LootWorldState {
     pub fn empty() -> Self {
         Self {
+            map_name: None,
             containers: Vec::new(),
             pickups: Vec::new(),
             weapon_pool: Vec::new(),
@@ -1206,6 +1266,64 @@ impl LootWorldState {
             aimed: None,
             active_prompt: None,
         }
+    }
+
+    /// Associates a canonical map stem with this loot state (e.g. `"Glacial_P"`, `"SouthernShelf_P"`,
+    /// `"Sanctuary_P"`) so opening-map early-gear gating (`Glacial_P` no-shield/no-mod rule) applies
+    /// consistently across container and enemy drops.
+    pub fn with_map_name(mut self, map_name: impl Into<String>) -> Self {
+        let name = map_name.into();
+        let trimmed = name.trim();
+        self.map_name = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        self
+    }
+
+    /// Returns the map name associated with this loot state, if any.
+    pub fn map_name(&self) -> Option<&str> {
+        self.map_name.as_deref()
+    }
+
+    /// Returns `true` when this loot state belongs to the Chapter 1 `Glacial_P` opening zone.
+    pub fn is_opening_glacial_map(&self) -> bool {
+        self.map_name
+            .as_deref()
+            .is_some_and(is_opening_glacial_map_name)
+    }
+
+    /// Filters disallowed early-game non-weapon gear drops (`Shield`, `GrenadeMod`, `ClassMod`,
+    /// `Relic`) on `Glacial_P` (Windshear Waste), replacing them cleanly with a deterministic
+    /// early-game Pistol ammo or Cash consumable so containers/enemies on `Glacial_P` never emit
+    /// shields or locked gear slots.
+    fn sanitize_world_drop(
+        &self,
+        kind: LootPickupKind,
+        flavor: Option<StaticPickupFlavor>,
+    ) -> (LootPickupKind, Option<StaticPickupFlavor>) {
+        if let LootPickupKind::Gear { ref item } = kind
+            && self.is_opening_glacial_map()
+            && !gear_slot_allowed_for_map_and_stage(
+                self.map_name.as_deref(),
+                item.slot,
+                item.level,
+            )
+        {
+            let r = mix_u64(self.seed ^ self.next_pickup_id ^ item.id);
+            if (r & 1) == 0 {
+                return (
+                    LootPickupKind::Ammo {
+                        family: WeaponFamily::Pistol,
+                        amount: 18,
+                    },
+                    Some(StaticPickupFlavor::AmmoBox(WeaponFamily::Pistol)),
+                );
+            }
+            let cash = 8 + (r % 13) as u32;
+            return (
+                LootPickupKind::Cash { amount: cash },
+                Some(StaticPickupFlavor::CashStack),
+            );
+        }
+        (kind, flavor)
     }
 
     /// Discovers placed `WillowGame.WillowInteractiveObject` loot containers from `scene`, strictly excluding
@@ -1217,7 +1335,7 @@ impl LootWorldState {
 
     /// Same as [`Self::from_scene`], additionally linking each placed container to its collision source when present.
     pub fn from_scene_with_collision(scene: &Scene, collision: Option<&LevelCollision>) -> Self {
-        let mut state = Self::empty();
+        let mut state = Self::empty().with_map_name(scene.map.clone());
         for (&key, placement) in scene.placements.iter() {
             if let Some(container) = build_placed_container(scene, collision, key, placement) {
                 state.containers.push(container);
@@ -1321,6 +1439,7 @@ impl LootWorldState {
         kind: LootPickupKind,
         source_container: Option<usize>,
     ) -> u64 {
+        let (kind, flavor) = self.sanitize_world_drop(kind, None);
         let arc = PickupBounceArc::new(
             spawn_pos,
             rest_pos,
@@ -1334,7 +1453,7 @@ impl LootWorldState {
         } else {
             [0.0; 3]
         };
-        self.spawn_pickup_internal(init_pos, arc, kind, None, source_container)
+        self.spawn_pickup_internal(init_pos, arc, kind, flavor, source_container)
     }
 
     /// Spawns a 3D Eridium bar pickup at `position` (uu, immediately settled) with a purple
@@ -1373,6 +1492,7 @@ impl LootWorldState {
         flavor: Option<StaticPickupFlavor>,
         source_container: Option<usize>,
     ) -> u64 {
+        let (kind, flavor) = self.sanitize_world_drop(kind, flavor);
         let origin = sanitize_finite_vec3(spawn_pos, [0.0; 3]);
         let vel = sanitize_scatter_velocity(scatter_velocity_uu_s);
         let dur = sanitize_arc_duration(duration_sec);
@@ -1425,6 +1545,7 @@ impl LootWorldState {
         flavor: Option<StaticPickupFlavor>,
         source_container: Option<usize>,
     ) -> u64 {
+        let (kind, flavor) = self.sanitize_world_drop(kind, flavor);
         let origin = sanitize_finite_vec3(spawn_pos, [0.0; 3]);
         let flight = PickupBallisticFlight::new(velocity_uu_s, floor_z_fallback);
         let id = self.next_pickup_id;
@@ -1649,6 +1770,7 @@ impl LootWorldState {
         flavor: Option<StaticPickupFlavor>,
         source_container: Option<usize>,
     ) -> u64 {
+        let (kind, flavor) = self.sanitize_world_drop(kind, flavor);
         let id = self.next_pickup_id;
         self.next_pickup_id = self.next_pickup_id.saturating_add(1);
         let safe_pos = if position.iter().all(|c| c.is_finite()) {
@@ -2118,7 +2240,8 @@ impl LootWorldState {
                 ^ (idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
                 ^ hash_str_fnv1a(&container.id),
         );
-        let drops = roll_container_drops(kind, &mut rng_state, &mut self.weapon_pool);
+        let allow_early_gear = !self.is_opening_glacial_map();
+        let drops = roll_container_drops(kind, allow_early_gear, &mut rng_state, &mut self.weapon_pool);
         let drop_count = drops.len();
         let mut spawned_pickup_ids = Vec::with_capacity(drop_count);
         let lateral_span = (extent_xy * 0.85).min(36.0);
@@ -2554,124 +2677,785 @@ pub fn extract_treasure_points(map_view: &MapView) -> Vec<LootContainer> {
     containers
 }
 
-/// Scans one package into `(file, has_interactive_points, rows)` and drops the `Package` buffer immediately.
-///
-/// When `skip_if_non_interactive` is true (streaming sublevels in [`build_scoped_interactive_map_census`]), checks the
-/// package's UE3 name table in O(|names|) before scanning exports: any sublevel lacking `GD_Population_Shopping`,
-/// `GD_Population_Treasure`, `PopulationFactoryVendingMachine`, and `PopulationFactoryBlackMarket` cannot hold any
-/// vending machine (`ow_mission::vendors::read_machine`) or treasure point (`extract_treasure_points`) and is skipped
-/// without allocating export rows or opening redundant `MapView` `TagLookup`/`PoolData` copies.
-fn scan_scoped_census_file(file: &Path, skip_if_non_interactive: bool) -> (PathBuf, bool, Vec<(String, bool, Owner)>) {
-    let Ok(pkg) = Package::load(file) else {
-        return (file.to_path_buf(), false, Vec::new());
-    };
-    let has_interactive = pkg.names.iter().any(|n| {
-        n.eq_ignore_ascii_case("GD_Population_Shopping")
-            || n.eq_ignore_ascii_case("GD_Population_Treasure")
-            || n.eq_ignore_ascii_case("PopulationFactoryVendingMachine")
-            || n.eq_ignore_ascii_case("PopulationFactoryBlackMarket")
-    });
-    if skip_if_non_interactive && !has_interactive {
-        return (file.to_path_buf(), false, Vec::new());
+/// Prefix for cooked Borderlands 2 vending-machine `PopulationDef` paths (`ow_mission::vendors::POPULATION`).
+const SHOPPING_POPULATION_PREFIX: &str = "GD_Population_Shopping.";
+
+/// Versioned binary disk cache framing for [`build_scoped_interactive_map_census`] (lane W6-4,
+/// AI-assisted (Antigravity / Gemini 4 Neon); `UNVERIFIED` host cache format).
+const LOOT_DISK_CACHE_MAGIC: &[u8; 8] = b"OWLOOT01";
+const LOOT_DISK_CACHE_VERSION: u32 = 1;
+const LOOT_DISK_CACHE_HEADER_LEN: usize = 8 + 4 + 8;
+const LOOT_DISK_CACHE_MAX_BYTES: u64 = 64 * 1024 * 1024;
+const LOOT_DISK_CACHE_MAX_SOURCES: usize = 512;
+const LOOT_DISK_CACHE_MAX_FILES: usize = 512;
+const LOOT_DISK_CACHE_MAX_CLASSES: usize = 65_536;
+const LOOT_DISK_CACHE_MAX_ENTRIES: usize = 524_288;
+const LOOT_DISK_CACHE_MAX_HOLDERS: usize = 256;
+const LOOT_DISK_CACHE_MAX_STR_BYTES: usize = 16 * 1024;
+
+static LOOT_DISK_CACHE_SEQ: AtomicU64 = AtomicU64::new(1);
+#[cfg(test)]
+static LOOT_DISK_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+
+fn loot_fnv1a_64(bytes: &[u8]) -> u64 {
+    const PRIME_128: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b_u128;
+    const PRIME_64: u64 = 0x0000_0100_0000_01b3_u64;
+    let mut h0 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d_u128;
+    let mut h1 = 0x9e37_79b9_7f4a_7c15_bf58_476d_1ce4_e5b9_u128;
+    let mut h2 = 0x94d0_49bb_1331_11eb_cbf2_9ce4_8422_2325_u128;
+    let mut h3 = 0xff51_afd7_ed55_8ccd_c4ce_b9fe_1a85_ec53_u128;
+    let (blocks, rem_bytes) = bytes.as_chunks::<16>();
+    let (quads, rem_blocks) = blocks.as_chunks::<4>();
+    for &[b0, b1, b2, b3] in quads {
+        h0 = (h0 ^ u128::from_le_bytes(b0)).wrapping_mul(PRIME_128);
+        h1 = (h1 ^ u128::from_le_bytes(b1)).wrapping_mul(PRIME_128);
+        h2 = (h2 ^ u128::from_le_bytes(b2)).wrapping_mul(PRIME_128);
+        h3 = (h3 ^ u128::from_le_bytes(b3)).wrapping_mul(PRIME_128);
     }
+    let mut acc = h0 ^ h1.rotate_left(29) ^ h2.rotate_left(61) ^ h3.rotate_left(97);
+    for &b in rem_blocks {
+        acc = (acc ^ u128::from_le_bytes(b)).wrapping_mul(PRIME_128);
+    }
+    let mut hash = (acc as u64) ^ ((acc >> 64) as u64) ^ (bytes.len() as u64);
+    for &b in rem_bytes {
+        hash = (hash ^ u64::from(b)).wrapping_mul(PRIME_64);
+    }
+    hash ^= hash >> 33;
+    hash = hash.wrapping_mul(0xff51_afd7_ed55_8ccd_u64);
+    hash ^= hash >> 33;
+    hash
+}
+
+fn loot_system_time_to_nanos(time: SystemTime) -> i128 {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(dur) => i128::try_from(dur.as_nanos()).unwrap_or(i128::MAX),
+        Err(err) => {
+            let neg = i128::try_from(err.duration().as_nanos()).unwrap_or(i128::MAX);
+            -neg
+        }
+    }
+}
+
+fn loot_parse_disable_disk_cache_flag(val: Option<&std::ffi::OsStr>) -> bool {
+    val.and_then(|s| s.to_str())
+        .map(str::trim)
+        .is_some_and(|s| matches!(s, "1" | "true" | "TRUE" | "yes" | "YES"))
+}
+
+fn loot_disk_cache_disabled_by_env() -> bool {
+    loot_parse_disable_disk_cache_flag(std::env::var_os("OPENWILLOW_DISABLE_DISK_CACHE").as_deref())
+}
+
+fn loot_find_repo_root_from(start: &Path) -> Option<PathBuf> {
+    let mut cur = Some(start);
+    for _ in 0..16 {
+        let dir = cur?;
+        if dir.join("Cargo.toml").is_file() && dir.join("crates").is_dir() {
+            return Some(dir.to_path_buf());
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+fn loot_resolve_default_disk_cache_dir_from(
+    disable_env: Option<&std::ffi::OsStr>,
+    cache_dir_env: Option<&std::ffi::OsStr>,
+    cwd: Option<&Path>,
+    exe_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    if loot_parse_disable_disk_cache_flag(disable_env) {
+        return None;
+    }
+    if let Some(dir) = cache_dir_env.filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    let repo_root = cwd
+        .and_then(loot_find_repo_root_from)
+        .or_else(|| exe_dir.and_then(loot_find_repo_root_from))?;
+    Some(repo_root.join("local").join("cache").join("meta_v1"))
+}
+
+fn loot_default_disk_cache_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        None
+    }
+    #[cfg(not(test))]
+    {
+        let disable = std::env::var_os("OPENWILLOW_DISABLE_DISK_CACHE");
+        let explicit_env = std::env::var_os("OPENWILLOW_CACHE_DIR");
+        let cwd = std::env::current_dir().ok();
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        loot_resolve_default_disk_cache_dir_from(
+            disable.as_deref(),
+            explicit_env.as_deref(),
+            cwd.as_deref(),
+            exe_dir.as_deref(),
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct LootDiskSourceEntry {
+    path: String,
+    file_len: u64,
+    modified_nanos: i128,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LootCensusDiskManifest {
+    cache_key_hash: u64,
+    level_order_hash: u64,
+    sources: Vec<LootDiskSourceEntry>,
+}
+
+fn loot_normalize_path_string(path: &Path) -> String {
+    let norm = fs::canonicalize(path)
+        .or_else(|_| std::path::absolute(path))
+        .unwrap_or_else(|_| path.to_path_buf());
+    norm.to_string_lossy().into_owned()
+}
+
+fn loot_stat_source(path: &Path) -> LootDiskSourceEntry {
+    let norm_str = loot_normalize_path_string(path);
+    match fs::metadata(path) {
+        Ok(meta) if meta.is_file() => LootDiskSourceEntry {
+            path: norm_str,
+            file_len: meta.len(),
+            modified_nanos: meta
+                .modified()
+                .ok()
+                .map(loot_system_time_to_nanos)
+                .unwrap_or(0),
+        },
+        _ => LootDiskSourceEntry {
+            path: norm_str,
+            file_len: u64::MAX,
+            modified_nanos: 0,
+        },
+    }
+}
+
+fn build_loot_census_disk_manifest(
+    cooked: &Path,
+    level_files: &[PathBuf],
+    startup_file: Option<&Path>,
+    willow_game_file: Option<&Path>,
+) -> LootCensusDiskManifest {
+    let cooked_norm = loot_normalize_path_string(cooked);
+    let mut key_buf = Vec::with_capacity(cooked_norm.len() + 64);
+    key_buf.extend_from_slice(cooked_norm.as_bytes());
+    key_buf.push(0);
+
+    let mut order_buf = Vec::new();
+    let mut sources = Vec::with_capacity(level_files.len() + 2);
+    for p in level_files {
+        let entry = loot_stat_source(p);
+        key_buf.extend_from_slice(entry.path.as_bytes());
+        key_buf.push(0);
+        order_buf.extend_from_slice(entry.path.as_bytes());
+        order_buf.push(0);
+        sources.push(entry);
+    }
+    if let Some(p) = startup_file {
+        sources.push(loot_stat_source(p));
+    }
+    if let Some(p) = willow_game_file {
+        sources.push(loot_stat_source(p));
+    }
+    sources.sort();
+    sources.dedup();
+
+    LootCensusDiskManifest {
+        cache_key_hash: loot_fnv1a_64(&key_buf),
+        level_order_hash: loot_fnv1a_64(&order_buf),
+        sources,
+    }
+}
+
+struct LootBinWriter {
+    buf: Vec<u8>,
+}
+
+impl LootBinWriter {
+    fn new() -> Self {
+        Self { buf: Vec::new() }
+    }
+
+    fn write_i32(&mut self, v: i32) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn write_u32(&mut self, v: u32) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn write_u64(&mut self, v: u64) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn write_i128(&mut self, v: i128) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn write_str(&mut self, s: &str) -> Option<()> {
+        if s.len() > LOOT_DISK_CACHE_MAX_STR_BYTES {
+            return None;
+        }
+        self.write_u32(u32::try_from(s.len()).ok()?);
+        self.buf.extend_from_slice(s.as_bytes());
+        Some(())
+    }
+}
+
+struct LootBinReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> LootBinReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
+    }
+
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        if self.remaining() < n {
+            return None;
+        }
+        let slice = &self.data[self.pos..self.pos + n];
+        self.pos += n;
+        Some(slice)
+    }
+
+    fn read_i32(&mut self) -> Option<i32> {
+        let b: [u8; 4] = self.take(4)?.try_into().ok()?;
+        Some(i32::from_le_bytes(b))
+    }
+
+    fn read_u32(&mut self) -> Option<u32> {
+        let b: [u8; 4] = self.take(4)?.try_into().ok()?;
+        Some(u32::from_le_bytes(b))
+    }
+
+    fn read_u64(&mut self) -> Option<u64> {
+        let b: [u8; 8] = self.take(8)?.try_into().ok()?;
+        Some(u64::from_le_bytes(b))
+    }
+
+    fn read_i128(&mut self) -> Option<i128> {
+        let b: [u8; 16] = self.take(16)?.try_into().ok()?;
+        Some(i128::from_le_bytes(b))
+    }
+
+    fn read_str(&mut self) -> Option<String> {
+        let len = usize::try_from(self.read_u32()?).ok()?;
+        if len > LOOT_DISK_CACHE_MAX_STR_BYTES {
+            return None;
+        }
+        let bytes = self.take(len)?;
+        std::str::from_utf8(bytes).ok().map(str::to_string)
+    }
+}
+
+fn loot_disk_cache_path(cache_dir: &Path, manifest: &LootCensusDiskManifest) -> PathBuf {
+    cache_dir.join(format!("loot_census_{:016x}.bin", manifest.cache_key_hash))
+}
+
+fn encode_loot_census_disk_cache(
+    manifest: &LootCensusDiskManifest,
+    census: &Census,
+) -> Option<Vec<u8>> {
+    if manifest.sources.len() > LOOT_DISK_CACHE_MAX_SOURCES
+        || census.files.len() > LOOT_DISK_CACHE_MAX_FILES
+        || census.entries.len() > LOOT_DISK_CACHE_MAX_ENTRIES
+        || census.class_defaults.len() > LOOT_DISK_CACHE_MAX_ENTRIES
+    {
+        return None;
+    }
+
+    // Build compact string tables for file paths and class names so populated censuses stay small.
+    let mut file_index: DetMap<PathBuf, u32> = DetMap::new();
+    let mut file_table: Vec<(String, String)> = Vec::with_capacity(census.files.len());
+    for f in &census.files {
+        let idx = u32::try_from(file_table.len()).ok()?;
+        file_index.insert(f.clone(), idx);
+        let stem = f
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        file_table.push((f.to_string_lossy().into_owned(), stem));
+    }
+
+    let mut class_index: DetMap<String, u32> = DetMap::new();
+    let mut class_table: Vec<String> = Vec::new();
+    let mut intern_class = |cls: &str| -> Option<u32> {
+        if let Some(&idx) = class_index.get(cls) {
+            return Some(idx);
+        }
+        if class_table.len() >= LOOT_DISK_CACHE_MAX_CLASSES {
+            return None;
+        }
+        let idx = u32::try_from(class_table.len()).ok()?;
+        class_index.insert(cls.to_string(), idx);
+        class_table.push(cls.to_string());
+        Some(idx)
+    };
+
+    for entry in census.entries.iter().chain(census.class_defaults.iter()) {
+        if entry.holders.len() > LOOT_DISK_CACHE_MAX_HOLDERS {
+            return None;
+        }
+        for holder in &entry.holders {
+            if !file_index.contains_key(&holder.file) {
+                return None;
+            }
+            intern_class(&holder.class)?;
+        }
+    }
+
+    let mut body = LootBinWriter::new();
+    body.write_u64(manifest.level_order_hash);
+    body.write_u32(u32::try_from(manifest.sources.len()).ok()?);
+    for src in &manifest.sources {
+        body.write_str(&src.path)?;
+        body.write_u64(src.file_len);
+        body.write_i128(src.modified_nanos);
+    }
+
+    body.write_u32(u32::try_from(file_table.len()).ok()?);
+    for (file_str, stem) in &file_table {
+        body.write_str(file_str)?;
+        body.write_str(stem)?;
+    }
+
+    body.write_u32(u32::try_from(class_table.len()).ok()?);
+    for cls in &class_table {
+        body.write_str(cls)?;
+    }
+
+    let write_entries = |body: &mut LootBinWriter, entries: &[CensusEntry]| -> Option<()> {
+        body.write_u32(u32::try_from(entries.len()).ok()?);
+        for entry in entries {
+            body.write_str(&entry.path)?;
+            body.write_u32(u32::try_from(entry.holders.len()).ok()?);
+            for holder in &entry.holders {
+                let f_idx = *file_index.get(&holder.file)?;
+                let c_idx = *class_index.get(&holder.class)?;
+                body.write_u32(f_idx);
+                body.write_i32(holder.export);
+                body.write_u32(c_idx);
+            }
+        }
+        Some(())
+    };
+    write_entries(&mut body, &census.entries)?;
+    write_entries(&mut body, &census.class_defaults)?;
+
+    let total_len = LOOT_DISK_CACHE_HEADER_LEN.checked_add(body.buf.len())?;
+    if total_len as u64 > LOOT_DISK_CACHE_MAX_BYTES {
+        return None;
+    }
+    let checksum = loot_fnv1a_64(&body.buf);
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(LOOT_DISK_CACHE_MAGIC);
+    out.extend_from_slice(&LOOT_DISK_CACHE_VERSION.to_le_bytes());
+    out.extend_from_slice(&checksum.to_le_bytes());
+    out.extend_from_slice(&body.buf);
+    Some(out)
+}
+
+fn decode_loot_census_disk_cache(
+    raw: &[u8],
+    expected: &LootCensusDiskManifest,
+) -> Option<Census> {
+    if raw.len() < LOOT_DISK_CACHE_HEADER_LEN || raw.len() as u64 > LOOT_DISK_CACHE_MAX_BYTES {
+        return None;
+    }
+    if &raw[0..8] != LOOT_DISK_CACHE_MAGIC {
+        return None;
+    }
+    let version = u32::from_le_bytes(raw[8..12].try_into().ok()?);
+    if version != LOOT_DISK_CACHE_VERSION {
+        return None;
+    }
+    let stored_checksum = u64::from_le_bytes(raw[12..20].try_into().ok()?);
+    let body = &raw[LOOT_DISK_CACHE_HEADER_LEN..];
+    if loot_fnv1a_64(body) != stored_checksum {
+        return None;
+    }
+
+    let mut r = LootBinReader::new(body);
+    if r.read_u64()? != expected.level_order_hash {
+        return None;
+    }
+    let source_count = usize::try_from(r.read_u32()?).ok()?;
+    if source_count != expected.sources.len() || source_count > LOOT_DISK_CACHE_MAX_SOURCES {
+        return None;
+    }
+    for exp_src in &expected.sources {
+        let path = r.read_str()?;
+        let file_len = r.read_u64()?;
+        let modified_nanos = r.read_i128()?;
+        if path != exp_src.path
+            || file_len != exp_src.file_len
+            || modified_nanos != exp_src.modified_nanos
+        {
+            return None;
+        }
+    }
+
+    let file_count = usize::try_from(r.read_u32()?).ok()?;
+    if file_count > LOOT_DISK_CACHE_MAX_FILES || r.remaining() < file_count.saturating_mul(8) {
+        return None;
+    }
+    let mut files = Vec::with_capacity(file_count);
+    let mut stems = Vec::with_capacity(file_count);
+    for _ in 0..file_count {
+        let file_str = r.read_str()?;
+        let stem = r.read_str()?;
+        files.push(PathBuf::from(file_str));
+        stems.push(stem);
+    }
+
+    let class_count = usize::try_from(r.read_u32()?).ok()?;
+    if class_count > LOOT_DISK_CACHE_MAX_CLASSES || r.remaining() < class_count.saturating_mul(4) {
+        return None;
+    }
+    let mut classes = Vec::with_capacity(class_count);
+    for _ in 0..class_count {
+        classes.push(r.read_str()?);
+    }
+
+    let read_entries = |r: &mut LootBinReader<'_>| -> Option<Vec<CensusEntry>> {
+        let count = usize::try_from(r.read_u32()?).ok()?;
+        if count > LOOT_DISK_CACHE_MAX_ENTRIES || r.remaining() < count.saturating_mul(8) {
+            return None;
+        }
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            let path = r.read_str()?;
+            let holder_count = usize::try_from(r.read_u32()?).ok()?;
+            if holder_count > LOOT_DISK_CACHE_MAX_HOLDERS
+                || r.remaining() < holder_count.saturating_mul(12)
+            {
+                return None;
+            }
+            let mut holders = Vec::with_capacity(holder_count);
+            for _ in 0..holder_count {
+                let f_idx = usize::try_from(r.read_u32()?).ok()?;
+                let export = r.read_i32()?;
+                let c_idx = usize::try_from(r.read_u32()?).ok()?;
+                let file = files.get(f_idx)?.clone();
+                let stem = stems.get(f_idx)?.clone();
+                let class = classes.get(c_idx)?.clone();
+                holders.push(Owner::new(stem, file, export, class, None));
+            }
+            out.push(CensusEntry::new(path, holders));
+        }
+        Some(out)
+    };
+
+    let entries = read_entries(&mut r)?;
+    let class_defaults = read_entries(&mut r)?;
+    if r.remaining() != 0 {
+        return None;
+    }
+    let mut census = Census::default();
+    census.files = files;
+    census.entries = entries;
+    census.class_defaults = class_defaults;
+    Some(census)
+}
+
+fn loot_write_atomic_cache_file(path: &Path, bytes: &[u8]) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("loot_census.bin");
+    let seq = LOOT_DISK_CACHE_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+    let tmp_path = parent.join(format!("{file_name}.{}.{seq}.tmp", std::process::id()));
+    if fs::write(&tmp_path, bytes).is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        return;
+    }
+    if fs::rename(&tmp_path, path).is_err() {
+        let _ = fs::remove_file(path);
+        if fs::rename(&tmp_path, path).is_err() {
+            let _ = fs::remove_file(&tmp_path);
+        }
+    }
+}
+
+fn load_loot_census_disk_cache(
+    cache_dir: &Path,
+    manifest: &LootCensusDiskManifest,
+) -> Option<Census> {
+    let path = loot_disk_cache_path(cache_dir, manifest);
+    let meta = fs::metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > LOOT_DISK_CACHE_MAX_BYTES {
+        return None;
+    }
+    let raw = fs::read(&path).ok()?;
+    let census = decode_loot_census_disk_cache(&raw, manifest)?;
+    #[cfg(test)]
+    LOOT_DISK_CACHE_HITS.fetch_add(1, AtomicOrdering::Relaxed);
+    Some(census)
+}
+
+fn save_loot_census_disk_cache(
+    cache_dir: &Path,
+    manifest: &LootCensusDiskManifest,
+    census: &Census,
+) {
+    if let Some(bytes) = encode_loot_census_disk_cache(manifest, census) {
+        let path = loot_disk_cache_path(cache_dir, manifest);
+        loot_write_atomic_cache_file(&path, &bytes);
+    }
+}
+
+/// Checks whether `pkg` actually exports at least one placed `TheWorld.PersistentLevel.*`
+/// `WillowPopulationOpportunityPoint` targeting `GD_Population_Treasure.*` or
+/// `GD_Population_Shopping.*` (lane W6-4, AI-assisted (Antigravity / Gemini 4 Neon)).
+///
+/// 1. O(|names|) name-table prefilter requires `WillowPopulationOpportunityPoint` AND at least one
+///    shopping/treasure population name (immediately rejects maps like `Glacial_P` that mention
+///    `GD_Population_Treasure` in their name table but export zero opportunity points).
+/// 2. Zero-allocation export class/outer scan confirms an actual placed opportunity point under
+///    `TheWorld.PersistentLevel` and inspects its `PopulationDef` property; unreadable property
+///    streams conservatively return `true` so nothing is silently skipped.
+fn package_has_interactive_opportunity_points(pkg: &Package) -> bool {
+    let mut has_point_class = false;
+    let mut has_pop_token = false;
+    for name in &pkg.names {
+        if !has_point_class && name.eq_ignore_ascii_case("WillowPopulationOpportunityPoint") {
+            has_point_class = true;
+        }
+        if !has_pop_token
+            && (name.eq_ignore_ascii_case("GD_Population_Shopping")
+                || name.eq_ignore_ascii_case("GD_Population_Treasure")
+                || name.eq_ignore_ascii_case("PopulationFactoryVendingMachine")
+                || name.eq_ignore_ascii_case("PopulationFactoryBlackMarket"))
+        {
+            has_pop_token = true;
+        }
+        if has_point_class && has_pop_token {
+            break;
+        }
+    }
+    if !has_point_class || !has_pop_token {
+        return false;
+    }
+
+    let prefixes: [usize; 3] = [
+        PropertyPrefix::Ordinary.bytes(),
+        PropertyPrefix::Component.bytes(),
+        PropertyPrefix::PlacedActor.bytes(),
+    ];
+
+    for (zero_idx, obj) in pkg.exports.iter().enumerate() {
+        if obj.class == 0 {
+            continue;
+        }
+        let Ok(cls_obj) = pkg.object(obj.class) else {
+            continue;
+        };
+        if !cls_obj.name.eq_ignore_ascii_case("WillowPopulationOpportunityPoint") {
+            continue;
+        }
+        let Ok(outer1) = pkg.object(obj.outer) else {
+            continue;
+        };
+        if !outer1.name.eq_ignore_ascii_case("PersistentLevel") {
+            continue;
+        }
+        let Ok(outer2) = pkg.object(outer1.outer) else {
+            continue;
+        };
+        if !outer2.name.eq_ignore_ascii_case("TheWorld") || outer2.outer != 0 {
+            continue;
+        }
+        let Ok(exp_i32) = i32::try_from(zero_idx + 1) else {
+            break;
+        };
+
+        let mut decoded_any = false;
+        for prefix in prefixes {
+            let Ok(walked) = props::read_tagged(pkg, exp_i32, prefix, &NoArrayTypes) else {
+                continue;
+            };
+            let exact_end = props::property_range(pkg, exp_i32, prefix).ok().is_some_and(
+                |(from, to)| {
+                    let size = to.saturating_sub(from).saturating_add(prefix);
+                    walked.end == size
+                },
+            );
+            if exact_end {
+                decoded_any = true;
+            }
+            for prop in &walked.entries {
+                if prop.name.eq_ignore_ascii_case("PopulationDef")
+                    && let PropValue::Object(pop_ref) = prop.value
+                    && pop_ref != 0
+                    && let Ok(pop_path) = pkg.path_of(pop_ref)
+                {
+                    if pop_path
+                        .as_bytes()
+                        .get(..TREASURE_POPULATION_PREFIX.len())
+                        .is_some_and(|head| {
+                            head.eq_ignore_ascii_case(TREASURE_POPULATION_PREFIX.as_bytes())
+                        })
+                        || pop_path
+                            .as_bytes()
+                            .get(..SHOPPING_POPULATION_PREFIX.len())
+                            .is_some_and(|head| {
+                                head.eq_ignore_ascii_case(SHOPPING_POPULATION_PREFIX.as_bytes())
+                            })
+                    {
+                        return true;
+                    }
+                }
+            }
+            if exact_end {
+                break;
+            }
+        }
+        if !decoded_any {
+            // Conservatively keep the level if a placed opportunity point did not decode cleanly.
+            return true;
+        }
+    }
+    false
+}
+
+fn export_is_default_chain(pkg: &Package, export_1based: i32) -> bool {
+    let mut cur = export_1based;
+    for _ in 0..64 {
+        if cur == 0 {
+            return false;
+        }
+        let Ok(obj) = pkg.object(cur) else {
+            return false;
+        };
+        if obj.name.starts_with("Default__") {
+            return true;
+        }
+        cur = obj.outer;
+    }
+    false
+}
+
+fn memoized_export_path(
+    pkg: &Package,
+    export_1based: i32,
+    memo: &mut [Option<String>],
+    depth: u8,
+) -> Option<String> {
+    if depth > 64 {
+        return None;
+    }
+    let idx = usize::try_from(export_1based - 1).ok()?;
+    if let Some(existing) = memo.get(idx).and_then(|s| s.as_ref()) {
+        return Some(existing.clone());
+    }
+    let obj = pkg.exports.get(idx)?;
+    let full = if obj.outer == 0 {
+        obj.name.clone()
+    } else if obj.outer > 0 && (obj.outer as usize) <= memo.len() && obj.outer != export_1based {
+        if let Some(parent) = memoized_export_path(pkg, obj.outer, memo, depth.saturating_add(1)) {
+            let mut s = String::with_capacity(parent.len() + 1 + obj.name.len());
+            s.push_str(&parent);
+            s.push('.');
+            s.push_str(&obj.name);
+            s
+        } else {
+            pkg.path_of(export_1based).ok()?
+        }
+    } else {
+        pkg.path_of(export_1based).ok()?
+    };
+    if let Some(slot) = memo.get_mut(idx) {
+        *slot = Some(full.clone());
+    }
+    Some(full)
+}
+
+/// Extracts `(path, is_class_default, Owner)` rows from an already-loaded `Package` using a
+/// per-package `class_ref -> String` cache and export-path memoization.
+///
+/// When `defaults_only` is true (used for `WillowGame.upk` in [`build_scoped_interactive_map_census`]),
+/// skips all non-`Default__` script exports with zero heap allocations while retaining every class
+/// default (`Default__GlobalsDefinition`, pool `DEFAULT_CHAIN` CDOs, etc.).
+fn scan_loaded_package_exports(
+    pkg: &Package,
+    file: &Path,
+    defaults_only: bool,
+) -> Vec<(String, bool, Owner)> {
     let stem = file
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let mut rows = Vec::with_capacity(pkg.exports.len());
+    let mut class_cache: DetMap<i32, String> = DetMap::new();
+    let mut path_memo: Vec<Option<String>> = if defaults_only {
+        Vec::new()
+    } else {
+        vec![None; pkg.exports.len()]
+    };
+    let initial_cap = if defaults_only { 64 } else { pkg.exports.len() };
+    let mut rows = Vec::with_capacity(initial_cap);
     for idx in 1..=pkg.exports.len() {
         let Ok(export_i32) = i32::try_from(idx) else {
             break;
         };
-        let Ok(path) = pkg.path_of(export_i32) else {
+        let is_def = export_is_default_chain(pkg, export_i32);
+        if defaults_only && !is_def {
             continue;
+        }
+        let path = if defaults_only {
+            let Ok(p) = pkg.path_of(export_i32) else {
+                continue;
+            };
+            p
+        } else {
+            let Some(p) = memoized_export_path(pkg, export_i32, &mut path_memo, 0) else {
+                continue;
+            };
+            p
         };
         let class_ref = pkg.exports[idx - 1].class;
         let class = if class_ref == 0 {
             "Class".to_string()
+        } else if let Some(cached) = class_cache.get(&class_ref) {
+            cached.clone()
         } else {
-            pkg.path_of(class_ref).unwrap_or_default()
+            let resolved = pkg.path_of(class_ref).unwrap_or_default();
+            class_cache.insert(class_ref, resolved.clone());
+            resolved
         };
         let owner = Owner::new(stem.clone(), file.to_path_buf(), export_i32, class, None);
-        let is_def = path.split('.').any(|seg| seg.starts_with("Default__"));
         rows.push((path, is_def, owner));
     }
-    (file.to_path_buf(), has_interactive, rows)
+    rows
 }
 
-fn build_scoped_map_census_impl(cooked: &Path, level_names: &[&str], filter_empty_sublevels: bool) -> Census {
-    let mut files: Vec<(PathBuf, bool)> = Vec::new();
-    let mut seen_files: DetSet<PathBuf> = DetSet::new();
-    let mut push_pkg = |name: &str, always_keep: bool| {
-        let file_name = if name.ends_with(".upk") {
-            name.to_string()
-        } else {
-            format!("{name}.upk")
-        };
-        if let Ok(path) = ow_core::install::resolve_or_join(cooked, &file_name)
-            && path.is_file()
-            && seen_files.insert(path.clone())
-        {
-            files.push((path, always_keep));
-        }
-    };
-    for (idx, &name) in level_names.iter().enumerate() {
-        // Always retain the persistent map (index 0); streaming sublevels can be pruned when they hold zero
-        // vending machines / treasure opportunity points.
-        push_pkg(name, idx == 0);
-    }
-    push_pkg("Startup.upk", true);
-    push_pkg("WillowGame.upk", true);
-
-    let scanned: Vec<(bool, PathBuf, bool, Vec<(String, bool, Owner)>)> = if files.len() <= 2 {
-        files
-            .iter()
-            .map(|(f, always_keep)| {
-                let (p, has_i, rows) = scan_scoped_census_file(f, filter_empty_sublevels && !*always_keep);
-                (*always_keep, p, has_i, rows)
-            })
-            .collect()
-    } else {
-        let workers = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(2)
-            .clamp(1, 4)
-            .min(files.len());
-        let chunk_size = files.len().div_ceil(workers);
-        std::thread::scope(|s| {
-            let handles: Vec<_> = files
-                .chunks(chunk_size)
-                .map(|chunk| {
-                    s.spawn(move || {
-                        chunk
-                            .iter()
-                            .map(|(f, always_keep)| {
-                                let (p, has_i, rows) =
-                                    scan_scoped_census_file(f, filter_empty_sublevels && !*always_keep);
-                                (*always_keep, p, has_i, rows)
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                })
-                .collect();
-            let mut merged = Vec::with_capacity(files.len());
-            for handle in handles {
-                if let Ok(chunk_rows) = handle.join() {
-                    merged.extend(chunk_rows);
-                }
-            }
-            merged
-        })
-    };
-
+fn merge_scanned_rows_into_census(scanned: Vec<(PathBuf, Vec<(String, bool, Owner)>)>) -> Census {
     let mut census = Census::default();
     let mut entry_idx: DetMap<String, usize> = DetMap::new();
     let mut default_idx: DetMap<String, usize> = DetMap::new();
 
-    for (always_keep, file, has_interactive, rows) in scanned {
-        if filter_empty_sublevels && !always_keep && !has_interactive {
-            continue;
-        }
+    for (file, rows) in scanned {
         census.files.push(file);
         for (path, is_def, owner) in rows {
             if is_def {
@@ -2694,21 +3478,269 @@ fn build_scoped_map_census_impl(cooked: &Path, level_names: &[&str], filter_empt
     census
 }
 
+fn resolve_level_files(cooked: &Path, level_names: &[&str]) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = Vec::with_capacity(level_names.len());
+    let mut seen: DetSet<PathBuf> = DetSet::new();
+    for &name in level_names {
+        let file_name = if name.ends_with(".upk") {
+            name.to_string()
+        } else {
+            format!("{name}.upk")
+        };
+        if let Ok(path) = ow_core::install::resolve_or_join(cooked, &file_name)
+            && path.is_file()
+            && seen.insert(path.clone())
+        {
+            files.push(path);
+        }
+    }
+    files
+}
+
+fn resolve_optional_core_upk(cooked: &Path, name: &str, seen: &DetSet<PathBuf>) -> Option<PathBuf> {
+    let path = ow_core::install::resolve_or_join(cooked, name).ok()?;
+    if path.is_file() && !seen.contains(&path) {
+        Some(path)
+    } else {
+        None
+    }
+}
+
+/// Returns `true` if any package in `level_names` under `cooked` contains at least one placed
+/// `WillowPopulationOpportunityPoint` targeting `GD_Population_Treasure.*` or
+/// `GD_Population_Shopping.*`, WITHOUT loading `Startup.upk` or `WillowGame.upk`.
+pub fn map_has_interactive_loot_or_vendors(cooked: &Path, level_names: &[&str]) -> bool {
+    let level_files = resolve_level_files(cooked, level_names);
+    for file in &level_files {
+        if let Ok(pkg) = Package::load(file)
+            && package_has_interactive_opportunity_points(&pkg)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Builds a fast, scoped [`Census`] over only the active map's level packages plus `Startup.upk` and `WillowGame.upk`
 /// so [`MapView::open_for_mode`] opens in under a second instead of scanning all 600+ install packages.
 ///
 /// Packages are decoded in bounded parallel chunks (at most 4 workers, dropping each `Package` buffer immediately)
 /// and merged in strict deterministic `files` order.
 pub fn build_scoped_map_census(cooked: &Path, level_names: &[&str]) -> Census {
-    build_scoped_map_census_impl(cooked, level_names, false)
+    let mut files = resolve_level_files(cooked, level_names);
+    let seen: DetSet<PathBuf> = files.iter().cloned().collect();
+    if let Some(startup) = resolve_optional_core_upk(cooked, "Startup.upk", &seen) {
+        files.push(startup);
+    }
+    let seen2: DetSet<PathBuf> = files.iter().cloned().collect();
+    if let Some(wg) = resolve_optional_core_upk(cooked, "WillowGame.upk", &seen2) {
+        files.push(wg);
+    }
+    if files.is_empty() {
+        return Census::default();
+    }
+
+    let scan_one = |file: &Path| -> (PathBuf, Vec<(String, bool, Owner)>) {
+        match Package::load(file) {
+            Ok(pkg) => (file.to_path_buf(), scan_loaded_package_exports(&pkg, file, false)),
+            Err(_) => (file.to_path_buf(), Vec::new()),
+        }
+    };
+
+    let scanned: Vec<(PathBuf, Vec<(String, bool, Owner)>)> = if files.len() <= 2 {
+        files.iter().map(|f| scan_one(f)).collect()
+    } else {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .clamp(1, 4)
+            .min(files.len());
+        let chunk_size = files.len().div_ceil(workers);
+        std::thread::scope(|s| {
+            let handles: Vec<_> = files
+                .chunks(chunk_size)
+                .map(|chunk| s.spawn(move || chunk.iter().map(|f| scan_one(f)).collect::<Vec<_>>()))
+                .collect();
+            let mut merged = Vec::with_capacity(files.len());
+            for handle in handles {
+                if let Ok(chunk_rows) = handle.join() {
+                    merged.extend(chunk_rows);
+                }
+            }
+            merged
+        })
+    };
+    merge_scanned_rows_into_census(scanned)
 }
 
-/// Like [`build_scoped_map_census`], but prunes streaming sublevel packages (`level_names[1..]`) that export zero
-/// `WillowPopulationOpportunityPoint` or vending-machine objects so `MapView::open_for_mode` does not duplicate
-/// `Startup.upk` `TagLookup` and `PoolData` tables for pure geometry/lighting/FX/audio sublevels (lane
-/// PERF-FAST-LOAD-RAM, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
+/// Like [`build_scoped_map_census`], but:
+/// 1. Checks ONLY the active map's level packages FIRST for real placed
+///    `WillowPopulationOpportunityPoint` exports targeting `GD_Population_Treasure.*` or
+///    `GD_Population_Shopping.*`. When ZERO levels contain any (e.g. `Glacial_P`), short-circuits
+///    immediately and returns an empty [`Census`] WITHOUT loading `Startup.upk`, `WillowGame.upk`,
+///    or heavy `MapView` / `ItemPool` / `VendorPoolRollSession` tables!
+/// 2. When interactive opportunity points ARE present (e.g. `Sanctuary_P`, `SouthernShelf_P`,
+///    `Ice_P`), prunes non-interactive streaming sublevels (`level_names[1..]`), indexes
+///    `WillowGame.upk` for `Default__*` class defaults only, and scans retained packages in bounded
+///    parallel chunks.
+/// 3. Outside `#[cfg(test)]` (and unless `OPENWILLOW_DISABLE_DISK_CACHE=1`), persists and reuses a
+///    versioned binary disk cache under `OPENWILLOW_CACHE_DIR` or `<repo_root>/local/cache/meta_v1/`
+///    validated against the sorted `(path, len, mtime)` source manifest and FNV-1a 64-bit checksum
+///    (lane W6-4, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
 pub fn build_scoped_interactive_map_census(cooked: &Path, level_names: &[&str]) -> Census {
-    build_scoped_map_census_impl(cooked, level_names, true)
+    let disk_dir = loot_default_disk_cache_dir();
+    build_scoped_interactive_map_census_with_cache_dir(cooked, level_names, disk_dir.as_deref())
+}
+
+/// Same as [`build_scoped_interactive_map_census`], using an explicit on-disk cache directory when
+/// `cache_dir` is `Some` (bypassed when `OPENWILLOW_DISABLE_DISK_CACHE=1`).
+pub fn build_scoped_interactive_map_census_with_cache_dir(
+    cooked: &Path,
+    level_names: &[&str],
+    cache_dir: Option<&Path>,
+) -> Census {
+    let level_files = resolve_level_files(cooked, level_names);
+    if level_files.is_empty() {
+        return Census::default();
+    }
+    let seen_levels: DetSet<PathBuf> = level_files.iter().cloned().collect();
+    let startup_file = resolve_optional_core_upk(cooked, "Startup.upk", &seen_levels);
+    let mut seen_plus_startup = seen_levels;
+    if let Some(ref s) = startup_file {
+        seen_plus_startup.insert(s.clone());
+    }
+    let willow_game_file = resolve_optional_core_upk(cooked, "WillowGame.upk", &seen_plus_startup);
+
+    let effective_disk_dir = if loot_disk_cache_disabled_by_env() {
+        None
+    } else {
+        cache_dir
+    };
+    let manifest = effective_disk_dir.map(|_| {
+        build_loot_census_disk_manifest(
+            cooked,
+            &level_files,
+            startup_file.as_deref(),
+            willow_game_file.as_deref(),
+        )
+    });
+    if let (Some(dir), Some(m)) = (effective_disk_dir, manifest.as_ref())
+        && let Some(cached) = load_loot_census_disk_cache(dir, m)
+    {
+        return cached;
+    }
+
+    // Phase 1: Inspect ONLY the map's level packages in bounded parallel chunks before touching
+    // `Startup.upk` or `WillowGame.upk`.
+    let probe_level = |file: &Path| -> (PathBuf, Option<Arc<Package>>, bool) {
+        match Package::load(file) {
+            Ok(pkg) => {
+                let interactive = package_has_interactive_opportunity_points(&pkg);
+                (file.to_path_buf(), Some(pkg), interactive)
+            }
+            Err(_) => (file.to_path_buf(), None, false),
+        }
+    };
+    let probed_levels: Vec<(PathBuf, Option<Arc<Package>>, bool)> = if level_files.len() <= 2 {
+        level_files.iter().map(|f| probe_level(f)).collect()
+    } else {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .clamp(1, 4)
+            .min(level_files.len());
+        let chunk_size = level_files.len().div_ceil(workers);
+        std::thread::scope(|s| {
+            let handles: Vec<_> = level_files
+                .chunks(chunk_size)
+                .map(|chunk| s.spawn(move || chunk.iter().map(|f| probe_level(f)).collect::<Vec<_>>()))
+                .collect();
+            let mut merged = Vec::with_capacity(level_files.len());
+            for handle in handles {
+                if let Ok(chunk_rows) = handle.join() {
+                    merged.extend(chunk_rows);
+                }
+            }
+            merged
+        })
+    };
+
+    // Fast path: if NO level in this map has any placed interactive treasure/vendor opportunity
+    // points (e.g. `Glacial_P`), skip `Startup.upk` and `WillowGame.upk` completely and return an
+    // empty Census immediately!
+    if !probed_levels.iter().any(|(_, _, interactive)| *interactive) {
+        let empty = Census::default();
+        if let (Some(dir), Some(m)) = (effective_disk_dir, manifest.as_ref()) {
+            save_loot_census_disk_cache(dir, m, &empty);
+        }
+        return empty;
+    }
+
+    // Phase 2 (populated maps): retain persistent level (idx 0) + interactive streaming sublevels
+    // + `Startup.upk` (full) + `WillowGame.upk` (`Default__*` class defaults only).
+    enum ScanJob {
+        Loaded(PathBuf, Arc<Package>),
+        PathOnDisk(PathBuf, bool),
+    }
+
+    let mut jobs: Vec<ScanJob> = Vec::with_capacity(probed_levels.len() + 2);
+    for (idx, (path, pkg_opt, interactive)) in probed_levels.into_iter().enumerate() {
+        if idx == 0 || interactive {
+            if let Some(pkg) = pkg_opt {
+                jobs.push(ScanJob::Loaded(path, pkg));
+            } else {
+                jobs.push(ScanJob::PathOnDisk(path, false));
+            }
+        }
+    }
+    if let Some(startup) = startup_file {
+        jobs.push(ScanJob::PathOnDisk(startup, false));
+    }
+    if let Some(wg) = willow_game_file {
+        jobs.push(ScanJob::PathOnDisk(wg, true));
+    }
+
+    let run_job = |job: &ScanJob| -> (PathBuf, Vec<(String, bool, Owner)>) {
+        match job {
+            ScanJob::Loaded(path, pkg) => {
+                (path.clone(), scan_loaded_package_exports(pkg, path, false))
+            }
+            ScanJob::PathOnDisk(path, defaults_only) => match Package::load(path) {
+                Ok(pkg) => (path.clone(), scan_loaded_package_exports(&pkg, path, *defaults_only)),
+                Err(_) => (path.clone(), Vec::new()),
+            },
+        }
+    };
+
+    let scanned: Vec<(PathBuf, Vec<(String, bool, Owner)>)> = if jobs.len() <= 2 {
+        jobs.iter().map(run_job).collect()
+    } else {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .clamp(1, 4)
+            .min(jobs.len());
+        let chunk_size = jobs.len().div_ceil(workers);
+        std::thread::scope(|s| {
+            let handles: Vec<_> = jobs
+                .chunks(chunk_size)
+                .map(|chunk| s.spawn(move || chunk.iter().map(run_job).collect::<Vec<_>>()))
+                .collect();
+            let mut merged = Vec::with_capacity(jobs.len());
+            for handle in handles {
+                if let Ok(chunk_rows) = handle.join() {
+                    merged.extend(chunk_rows);
+                }
+            }
+            merged
+        })
+    };
+
+    let census = merge_scanned_rows_into_census(scanned);
+    if let (Some(dir), Some(m)) = (effective_disk_dir, manifest.as_ref()) {
+        save_loot_census_disk_cache(dir, m, &census);
+    }
+    census
 }
 
 /// Deterministic BL2 container loot roll aligned with cooked `Startup.upk` / `Glacial_P.upk`
@@ -2718,6 +3750,7 @@ pub fn build_scoped_interactive_map_census(cooked: &Path, level_names: &[&str]) 
 /// (**UNVERIFIED** runtime parity).
 fn roll_container_drops(
     kind: ContainerKind,
+    allow_early_gear: bool,
     rng: &mut u64,
     weapon_pool: &mut Vec<LoadoutSlot>,
 ) -> Vec<(LootPickupKind, Option<StaticPickupFlavor>)> {
@@ -2831,18 +3864,20 @@ fn roll_container_drops(
                     out.push(cash_pick(next_u64()));
                 }
             } else if roll < 87 {
-                let shield = make_scaled_standin_shield(
-                    next_u64(),
-                    "Patrol Shield",
-                    "Anshin",
-                    "Uncommon",
-                    4,
-                    58.0,
-                    None,
-                );
-                out.push((LootPickupKind::Gear { item: Box::new(shield) }, None));
+                if allow_early_gear {
+                    let shield = make_scaled_standin_shield(
+                        next_u64(), "Patrol Shield", "Anshin", "Uncommon", 4, 58.0, None,
+                    );
+                    out.push((LootPickupKind::Gear { item: Box::new(shield) }, None));
+                } else {
+                    out.push(ammo_pick(next_u64()));
+                }
             } else if roll < 94 {
-                out.push(locker_grenade_mod(next_u64()));
+                if allow_early_gear {
+                    out.push(locker_grenade_mod(next_u64()));
+                } else {
+                    out.push(cash_pick(next_u64()));
+                }
             } else if roll < 98 {
                 out.push(eridium_pick(if roll == 97 { 4 } else { 1 }));
             } else {
@@ -2851,7 +3886,11 @@ fn roll_container_drops(
                 } else {
                     out.push(cash_pick(next_u64()));
                 }
-                out.push(locker_grenade_mod(next_u64()));
+                if allow_early_gear {
+                    out.push(locker_grenade_mod(next_u64()));
+                } else {
+                    out.push(ammo_pick(next_u64()));
+                }
             }
         }
         ContainerKind::CardboardBox => {
@@ -3894,13 +4933,20 @@ pub fn roll_southern_shelf_boss_drops(
         StaticPickupFlavor::EridiumBar
     };
 
-    let raw: Vec<(LootPickupKind, Option<StaticPickupFlavor>)> = vec![
+    let mut raw: Vec<(LootPickupKind, Option<StaticPickupFlavor>)> = vec![
         (LootPickupKind::Weapon { slot: Box::new(weapon) }, None),
-        (LootPickupKind::Gear { item: Box::new(shield) }, None),
-        (LootPickupKind::Ammo { family: ammo_family, amount: ammo_amount }, None),
-        (LootPickupKind::Cash { amount: cash_amount }, None),
-        (LootPickupKind::Cash { amount: eridium_bars }, Some(eridium_flavor)),
     ];
+    if gear_slot_allowed_for_map_and_stage(None, GearSlotKind::Shield, lvl) {
+        raw.push((LootPickupKind::Gear { item: Box::new(shield) }, None));
+    } else {
+        raw.push((
+            LootPickupKind::Ammo { family: ammo_family, amount: ammo_amount },
+            Some(StaticPickupFlavor::AmmoBox(ammo_family)),
+        ));
+    }
+    raw.push((LootPickupKind::Ammo { family: ammo_family, amount: ammo_amount }, None));
+    raw.push((LootPickupKind::Cash { amount: cash_amount }, None));
+    raw.push((LootPickupKind::Cash { amount: eridium_bars }, Some(eridium_flavor)));
 
     let total = raw.len();
     raw.into_iter()
@@ -4660,6 +5706,8 @@ pub fn roll_boss_pool_drops(
     };
 
     let mut raw: Vec<(LootPickupKind, Option<StaticPickupFlavor>)> = Vec::new();
+    let allow_shield = gear_slot_allowed_for_map_and_stage(None, GearSlotKind::Shield, lvl);
+    let allow_grenade = gear_slot_allowed_for_map_and_stage(None, GearSlotKind::GrenadeMod, lvl);
 
     match pool {
         BossLootPoolKind::StandardEnemy => {
@@ -4684,7 +5732,7 @@ pub fn roll_boss_pool_drops(
             if (next_rng_u64(&mut rng) % 100) < 25 {
                 let rarity = roll_rarity_for_pool(pool, &mut rng);
                 let item_lvl = roll_scaled_item_level(lvl, &mut rng);
-                if (next_rng_u64(&mut rng) % 100) < 70 {
+                if (next_rng_u64(&mut rng) % 100) < 70 || !allow_shield {
                     let wep = roll_procedural_weapon(item_lvl, rarity, None, None, &mut rng);
                     raw.push((LootPickupKind::Weapon { slot: Box::new(wep) }, None));
                 } else {
@@ -4718,17 +5766,21 @@ pub fn roll_boss_pool_drops(
                 let rarity_b = roll_rarity_for_pool(pool, &mut rng);
                 let item_lvl = roll_scaled_item_level(lvl, &mut rng);
                 if (next_rng_u64(&mut rng) & 1) == 0 {
-                    let shield = make_scaled_standin_shield(
-                        next_rng_u64(&mut rng),
-                        "Badass Vanguard Shield",
-                        "Pangolin",
-                        rarity_b.name(),
-                        item_lvl,
-                        68.0 * rarity_b.stat_multiplier(),
-                        None,
-                    );
-                    raw.push((LootPickupKind::Gear { item: Box::new(shield) }, None));
-                } else {
+                    if allow_shield {
+                        let shield = make_scaled_standin_shield(
+                            next_rng_u64(&mut rng),
+                            "Badass Vanguard Shield",
+                            "Pangolin",
+                            rarity_b.name(),
+                            item_lvl,
+                            68.0 * rarity_b.stat_multiplier(),
+                            None,
+                        );
+                        raw.push((LootPickupKind::Gear { item: Box::new(shield) }, None));
+                    } else {
+                        raw.push(ammo_drop(&mut rng));
+                    }
+                } else if allow_grenade {
                     let gren = make_scaled_grenade_mod(
                         next_rng_u64(&mut rng),
                         "Lobbed Shrapnel Grenade",
@@ -4742,6 +5794,8 @@ pub fn roll_boss_pool_drops(
                         None,
                     );
                     raw.push((LootPickupKind::Gear { item: Box::new(gren) }, None));
+                } else {
+                    raw.push(ammo_drop(&mut rng));
                 }
             }
         }
@@ -4753,7 +5807,7 @@ pub fn roll_boss_pool_drops(
             let rarity_b = roll_rarity_for_pool(pool, &mut rng);
             let item_lvl_b = roll_scaled_item_level(lvl, &mut rng);
             let second_kind = next_rng_u64(&mut rng) % 3;
-            if second_kind == 0 {
+            if second_kind == 0 || (second_kind == 1 && !allow_shield) || (second_kind == 2 && !allow_grenade) {
                 let wep_b = roll_procedural_weapon(item_lvl_b, rarity_b, None, None, &mut rng);
                 raw.push((LootPickupKind::Weapon { slot: Box::new(wep_b) }, None));
             } else if second_kind == 1 {
@@ -4798,17 +5852,25 @@ pub fn roll_boss_pool_drops(
             );
             let gear_rarity = roll_rarity_for_pool(pool, &mut rng);
             let gear_lvl = roll_scaled_item_level(lvl, &mut rng);
-            let shield = make_scaled_standin_shield(
-                next_rng_u64(&mut rng),
-                "Frostbite Bulwark Shield",
-                "Anshin",
-                gear_rarity.name(),
-                gear_lvl,
-                64.0 * gear_rarity.stat_multiplier(),
-                None,
-            );
+            let shield_seed = next_rng_u64(&mut rng);
             raw.push((LootPickupKind::Weapon { slot: Box::new(primary_wep) }, None));
-            raw.push((LootPickupKind::Gear { item: Box::new(shield) }, None));
+            if allow_shield {
+                let shield = make_scaled_standin_shield(
+                    shield_seed,
+                    "Frostbite Bulwark Shield",
+                    "Anshin",
+                    gear_rarity.name(),
+                    gear_lvl,
+                    64.0 * gear_rarity.stat_multiplier(),
+                    None,
+                );
+                raw.push((LootPickupKind::Gear { item: Box::new(shield) }, None));
+            } else {
+                raw.push((
+                    LootPickupKind::Ammo { family: WeaponFamily::Pistol, amount: 18 },
+                    Some(StaticPickupFlavor::AmmoBox(WeaponFamily::Pistol)),
+                ));
+            }
             raw.push(cash_drop(&mut rng, 22.0, 20));
             raw.push(cash_drop(&mut rng, 14.0, 16));
             raw.push((
@@ -4839,21 +5901,21 @@ pub fn roll_boss_pool_drops(
             );
             let gear_rarity = roll_rarity_for_pool(pool, &mut rng);
             let gear_lvl = roll_scaled_item_level(lvl, &mut rng);
-            let gren = make_scaled_grenade_mod(
-                next_rng_u64(&mut rng),
-                "Artillery Frag Grenade",
-                "Torgue",
-                gear_rarity,
-                gear_lvl,
-                58.0,
-                450.0,
-                1.4,
-                Some("explosive"),
-                Some(4),
-            );
+            let gren_seed = next_rng_u64(&mut rng);
             let eridium_bars = 1 + (next_rng_u64(&mut rng) % 2) as u32;
             raw.push((LootPickupKind::Weapon { slot: Box::new(primary_wep) }, None));
-            raw.push((LootPickupKind::Gear { item: Box::new(gren) }, None));
+            if allow_grenade {
+                let gren = make_scaled_grenade_mod(
+                    gren_seed, "Artillery Frag Grenade", "Torgue", gear_rarity, gear_lvl,
+                    58.0, 450.0, 1.4, Some("explosive"), Some(4),
+                );
+                raw.push((LootPickupKind::Gear { item: Box::new(gren) }, None));
+            } else {
+                raw.push((
+                    LootPickupKind::Ammo { family: WeaponFamily::Shotgun, amount: 8 },
+                    Some(StaticPickupFlavor::AmmoBox(WeaponFamily::Shotgun)),
+                ));
+            }
             raw.push(cash_drop(&mut rng, 26.0, 24));
             raw.push(cash_drop(&mut rng, 18.0, 16));
             raw.push((
@@ -4866,6 +5928,7 @@ pub fn roll_boss_pool_drops(
             ));
             raw.push(eridium_drop(eridium_bars));
             if (next_rng_u64(&mut rng) % 100) < BOSS_SIGNATURE_DROP_CHANCE_PCT
+                && allow_grenade
                 && let Some(sig) = roll_boss_signature_drop(pool, lvl, next_rng_u64(&mut rng))
             {
                 raw.push(sig);
@@ -4882,18 +5945,26 @@ pub fn roll_boss_pool_drops(
             );
             let gear_rarity = roll_rarity_for_pool(pool, &mut rng);
             let gear_lvl = roll_scaled_item_level(lvl, &mut rng);
-            let shield = make_scaled_standin_shield(
-                next_rng_u64(&mut rng),
-                "Flameproof Deck Shield",
-                "Maliwan",
-                gear_rarity.name(),
-                gear_lvl,
-                76.0 * gear_rarity.stat_multiplier(),
-                Some("fire"),
-            );
+            let shield_seed = next_rng_u64(&mut rng);
             let eridium_bars = 2 + (next_rng_u64(&mut rng) % 3) as u32;
             raw.push((LootPickupKind::Weapon { slot: Box::new(primary_wep) }, None));
-            raw.push((LootPickupKind::Gear { item: Box::new(shield) }, None));
+            if allow_shield {
+                let shield = make_scaled_standin_shield(
+                    shield_seed,
+                    "Flameproof Deck Shield",
+                    "Maliwan",
+                    gear_rarity.name(),
+                    gear_lvl,
+                    76.0 * gear_rarity.stat_multiplier(),
+                    Some("fire"),
+                );
+                raw.push((LootPickupKind::Gear { item: Box::new(shield) }, None));
+            } else {
+                raw.push((
+                    LootPickupKind::Ammo { family: WeaponFamily::Pistol, amount: 18 },
+                    Some(StaticPickupFlavor::AmmoBox(WeaponFamily::Pistol)),
+                ));
+            }
             raw.push(cash_drop(&mut rng, 30.0, 28));
             raw.push(cash_drop(&mut rng, 20.0, 20));
             raw.push((
@@ -5012,21 +6083,803 @@ pub fn validate_rolled_weapon_slot(slot: &LoadoutSlot) -> Result<(), &'static st
 #[cfg(test)]
 mod perf_fast_load_tests {
     use super::*;
+    use ow_package::testkit::{Export, PackageBuilder};
+
+    fn loot_disk_test_guard() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+        LOCK.get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    struct LootScratchDir(PathBuf);
+
+    impl LootScratchDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let n = COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "ow_loot_w64_{label}_{}_{n}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for LootScratchDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn build_empty_map_with_treasure_name_mention() -> Vec<u8> {
+        // Mirrors Glacial_P / Glacial_Dynamic: name table mentions `GD_Population_Treasure`, but
+        // exports zero `WillowPopulationOpportunityPoint` actors.
+        let mut b = PackageBuilder::new_empty();
+        let cls_pkg = b.add_import("Core", "Class", 0, "Package");
+        let _unused = b.add_export(cls_pkg, "GD_Population_Treasure", Vec::new());
+        let world = b.add_export(cls_pkg, "TheWorld", Vec::new());
+        b.add_export_with(Export {
+            outer: world,
+            ..Export::new(cls_pkg, "PersistentLevel", Vec::new())
+        });
+        b.build()
+    }
+
+    fn build_map_with_enemy_only_opportunity_point() -> Vec<u8> {
+        // Has a placed `WillowPopulationOpportunityPoint` AND `GD_Population_Treasure` in names,
+        // but the point targets `GD_Population_Marauder.PopDef_Bandit` (not treasure or shopping).
+        let mut b = PackageBuilder::new_empty();
+        let cls_pkg = b.add_import("Core", "Class", 0, "Package");
+        let cls_pop_def = b.add_import("WillowGame", "Class", 0, "PopulationDefinition");
+        let cls_point = b.add_import("WillowGame", "Class", 0, "WillowPopulationOpportunityPoint");
+        let _mention = b.add_export(cls_pkg, "GD_Population_Treasure", Vec::new());
+        let enemy_grp = b.add_export(cls_pkg, "GD_Population_Marauder", Vec::new());
+        let pop_ref = b.add_export_with(Export {
+            outer: enemy_grp,
+            ..Export::new(cls_pop_def, "PopDef_Bandit", vec![0u8; 4])
+        });
+        let world = b.add_export(cls_pkg, "TheWorld", Vec::new());
+        let level = b.add_export_with(Export {
+            outer: world,
+            ..Export::new(cls_pkg, "PersistentLevel", Vec::new())
+        });
+        let mut pt_payload = vec![0u8; 4];
+        pt_payload.extend_from_slice(&b.object_tag("PopulationDef", pop_ref));
+        pt_payload.extend_from_slice(&b.none());
+        b.add_export_with(Export {
+            outer: level,
+            ..Export::new(cls_point, "WillowPopulationOpportunityPoint_0", pt_payload)
+        });
+        b.build()
+    }
+
+    fn build_map_with_treasure_opportunity_point() -> Vec<u8> {
+        let mut b = PackageBuilder::new_empty();
+        let cls_pkg = b.add_import("Core", "Class", 0, "Package");
+        let cls_pop_def = b.add_import("WillowGame", "Class", 0, "PopulationDefinition");
+        let cls_point = b.add_import("WillowGame", "Class", 0, "WillowPopulationOpportunityPoint");
+        let treasure_grp = b.add_export(cls_pkg, "GD_Population_Treasure", Vec::new());
+        let pop_ref = b.add_export_with(Export {
+            outer: treasure_grp,
+            ..Export::new(cls_pop_def, "PopDef_SynthChest", vec![0u8; 4])
+        });
+        let world = b.add_export(cls_pkg, "TheWorld", Vec::new());
+        let level = b.add_export_with(Export {
+            outer: world,
+            ..Export::new(cls_pkg, "PersistentLevel", Vec::new())
+        });
+        let mut loc_bytes = Vec::with_capacity(12);
+        for c in [100.0f32, 200.0, 50.0] {
+            loc_bytes.extend_from_slice(&c.to_le_bytes());
+        }
+        let mut pt_payload = vec![0u8; 4];
+        pt_payload.extend_from_slice(&b.object_tag("PopulationDef", pop_ref));
+        pt_payload.extend_from_slice(&b.struct_tag("Location", "Vector", &loc_bytes));
+        pt_payload.extend_from_slice(&b.none());
+        b.add_export_with(Export {
+            outer: level,
+            ..Export::new(cls_point, "WillowPopulationOpportunityPoint_0", pt_payload)
+        });
+        b.build()
+    }
+
+    fn build_synthetic_willow_game_with_globals_and_noise() -> Vec<u8> {
+        let mut b = PackageBuilder::new_empty();
+        let cls_globals = b.add_import("Core", "Class", 0, "GlobalsDefinition");
+        let cls_fn = b.add_import("Core", "Class", 0, "Function");
+        let mut g_payload = vec![0u8; 4];
+        g_payload.extend_from_slice(&b.float_tag("MinutesBetweenShopResets", 20.0));
+        g_payload.extend_from_slice(&b.none());
+        b.add_export(cls_globals, "Default__GlobalsDefinition", g_payload);
+        // Non-default script export should be excluded by interactive WillowGame defaults-only scan.
+        b.add_export(cls_fn, "UnusedScriptFunction", vec![0u8; 4]);
+        b.build()
+    }
 
     #[test]
     fn build_scoped_interactive_map_census_handles_empty_and_missing_dirs_cleanly() {
-        let dir = std::env::temp_dir().join(format!(
-            "ow-loot-interactive-census-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let census = build_scoped_interactive_map_census(&dir, &["Sanctuary_P", "Sanctuary_Lighting"]);
+        let dir = LootScratchDir::new("missing");
+        let census = build_scoped_interactive_map_census(&dir.0, &["Sanctuary_P", "Sanctuary_Lighting"]);
         assert!(census.files.is_empty());
         assert!(census.entries.is_empty());
+    }
 
-        let _ = std::fs::remove_dir_all(&dir);
+    #[test]
+    fn empty_map_fast_path_skips_startup_and_returns_empty_census_immediately() {
+        let _guard = loot_disk_test_guard();
+        LOOT_DISK_CACHE_HITS.store(0, AtomicOrdering::Relaxed);
+
+        let cooked = LootScratchDir::new("empty_fast_path");
+        let cache_dir = LootScratchDir::new("empty_fast_cache");
+
+        // Glacial-like map: persistent + sublevel mention GD_Population_Treasure and enemy-only
+        // opportunity points, with ZERO treasure or shopping opportunity points.
+        fs::write(cooked.0.join("SynthGlacial_P.upk"), build_empty_map_with_treasure_name_mention())
+            .unwrap();
+        fs::write(
+            cooked.0.join("SynthGlacial_Dynamic.upk"),
+            build_map_with_enemy_only_opportunity_point(),
+        )
+        .unwrap();
+        // Deliberately write corrupt Startup.upk + WillowGame.upk bytes: fast path must NOT load them!
+        fs::write(cooked.0.join("Startup.upk"), b"NOT_A_VALID_UPK_MUST_NOT_LOAD").unwrap();
+        fs::write(cooked.0.join("WillowGame.upk"), b"NOT_A_VALID_UPK_MUST_NOT_LOAD").unwrap();
+
+        assert!(!map_has_interactive_loot_or_vendors(
+            &cooked.0,
+            &["SynthGlacial_P", "SynthGlacial_Dynamic"],
+        ));
+
+        let cold = build_scoped_interactive_map_census_with_cache_dir(
+            &cooked.0,
+            &["SynthGlacial_P", "SynthGlacial_Dynamic"],
+            Some(&cache_dir.0),
+        );
+        assert!(cold.files.is_empty(), "empty map fast path must return empty Census");
+        assert!(cold.entries.is_empty());
+        assert!(cold.class_defaults.is_empty());
+        assert_eq!(LOOT_DISK_CACHE_HITS.load(AtomicOrdering::Relaxed), 0);
+
+        // Warm disk-cache hit returns bit-identical empty Census without opening packages.
+        Package::clear_load_cache();
+        let warm = build_scoped_interactive_map_census_with_cache_dir(
+            &cooked.0,
+            &["SynthGlacial_P", "SynthGlacial_Dynamic"],
+            Some(&cache_dir.0),
+        );
+        assert_eq!(LOOT_DISK_CACHE_HITS.load(AtomicOrdering::Relaxed), 1);
+        assert_eq!(cold, warm);
+    }
+
+    #[test]
+    fn populated_interactive_census_prunes_empty_sublevels_and_disk_cache_recovers_from_corruption() {
+        let _guard = loot_disk_test_guard();
+        LOOT_DISK_CACHE_HITS.store(0, AtomicOrdering::Relaxed);
+
+        let cooked = LootScratchDir::new("populated_disk");
+        let cache_dir = LootScratchDir::new("populated_cache");
+
+        // Persistent level has no points itself, sublevel A has a real treasure point, sublevel B has none.
+        fs::write(cooked.0.join("SynthTown_P.upk"), build_empty_map_with_treasure_name_mention())
+            .unwrap();
+        fs::write(
+            cooked.0.join("SynthTown_Treasure.upk"),
+            build_map_with_treasure_opportunity_point(),
+        )
+        .unwrap();
+        fs::write(
+            cooked.0.join("SynthTown_Lighting.upk"),
+            build_map_with_enemy_only_opportunity_point(),
+        )
+        .unwrap();
+        let mut startup_b = PackageBuilder::new_empty();
+        let cls_pool = startup_b.add_import("WillowGame", "Class", 0, "ItemPoolDefinition");
+        startup_b.add_export(cls_pool, "Pool_SynthTest", vec![0u8; 4]);
+        fs::write(cooked.0.join("Startup.upk"), startup_b.build()).unwrap();
+        fs::write(
+            cooked.0.join("WillowGame.upk"),
+            build_synthetic_willow_game_with_globals_and_noise(),
+        )
+        .unwrap();
+
+        let levels = ["SynthTown_P", "SynthTown_Treasure", "SynthTown_Lighting"];
+        assert!(map_has_interactive_loot_or_vendors(&cooked.0, &levels));
+
+        let cold = build_scoped_interactive_map_census_with_cache_dir(
+            &cooked.0,
+            &levels,
+            Some(&cache_dir.0),
+        );
+        assert_eq!(LOOT_DISK_CACHE_HITS.load(AtomicOrdering::Relaxed), 0);
+        // Retained: SynthTown_P (persistent), SynthTown_Treasure (interactive), Startup.upk, WillowGame.upk.
+        // Pruned: SynthTown_Lighting (enemy-only).
+        let file_stems: Vec<String> = cold
+            .files
+            .iter()
+            .filter_map(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
+            .collect();
+        assert_eq!(
+            file_stems,
+            vec!["SynthTown_P", "SynthTown_Treasure", "Startup", "WillowGame"]
+        );
+        assert!(
+            cold.class_defaults
+                .iter()
+                .any(|e| e.path == "Default__GlobalsDefinition"),
+            "WillowGame.upk Default__GlobalsDefinition must be retained"
+        );
+        assert!(
+            !cold.entries.iter().any(|e| e.path == "UnusedScriptFunction"),
+            "WillowGame.upk non-default script exports must be omitted in interactive census"
+        );
+        assert!(
+            cold.entries.iter().any(|e| e.path == "Pool_SynthTest"),
+            "Startup.upk pool exports must be retained"
+        );
+
+        // Warm disk-cache hit matches cold Census bit-for-bit.
+        Package::clear_load_cache();
+        let warm = build_scoped_interactive_map_census_with_cache_dir(
+            &cooked.0,
+            &levels,
+            Some(&cache_dir.0),
+        );
+        assert_eq!(LOOT_DISK_CACHE_HITS.load(AtomicOrdering::Relaxed), 1);
+        assert_eq!(cold, warm);
+
+        // Stale mtime invalidation on a source file forces clean rebuild.
+        LOOT_DISK_CACHE_HITS.store(0, AtomicOrdering::Relaxed);
+        let bumped = SystemTime::now() + std::time::Duration::from_secs(10);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(cooked.0.join("SynthTown_Treasure.upk"))
+            .unwrap()
+            .set_modified(bumped)
+            .unwrap();
+        let after_mtime = build_scoped_interactive_map_census_with_cache_dir(
+            &cooked.0,
+            &levels,
+            Some(&cache_dir.0),
+        );
+        assert_eq!(LOOT_DISK_CACHE_HITS.load(AtomicOrdering::Relaxed), 0);
+        assert_eq!(cold, after_mtime);
+
+        // Corruption recovery across magic, version, checksum flip, truncation, and trailing byte.
+        let level_files = resolve_level_files(&cooked.0, &levels);
+        let manifest = build_loot_census_disk_manifest(
+            &cooked.0,
+            &level_files,
+            Some(&cooked.0.join("Startup.upk")),
+            Some(&cooked.0.join("WillowGame.upk")),
+        );
+        let cache_file = loot_disk_cache_path(&cache_dir.0, &manifest);
+        let valid_blob = fs::read(&cache_file).expect("cache blob must exist");
+
+        let mut bad_magic = valid_blob.clone();
+        bad_magic[0] ^= 0xFF;
+        let mut bad_ver = valid_blob.clone();
+        bad_ver[8..12].copy_from_slice(&99u32.to_le_bytes());
+        let mut flipped = valid_blob.clone();
+        let last = flipped.len() - 1;
+        flipped[last] ^= 0x01;
+        let truncated = valid_blob[..valid_blob.len() / 2].to_vec();
+        let mut trailing = valid_blob.clone();
+        trailing.push(0xCC);
+
+        for (label, bad) in [
+            ("bad_magic", bad_magic),
+            ("bad_ver", bad_ver),
+            ("checksum_flip", flipped),
+            ("truncated", truncated),
+            ("trailing", trailing),
+        ] {
+            LOOT_DISK_CACHE_HITS.store(0, AtomicOrdering::Relaxed);
+            fs::write(&cache_file, &bad).unwrap();
+            let recovered = build_scoped_interactive_map_census_with_cache_dir(
+                &cooked.0,
+                &levels,
+                Some(&cache_dir.0),
+            );
+            assert_eq!(LOOT_DISK_CACHE_HITS.load(AtomicOrdering::Relaxed), 0, "corrupt loot cache case {label} must miss");
+            assert_eq!(recovered, cold, "corrupt loot cache case {label} must recover exact census");
+
+            // Self-healed cache hits cleanly next time.
+            let healed = build_scoped_interactive_map_census_with_cache_dir(
+                &cooked.0,
+                &levels,
+                Some(&cache_dir.0),
+            );
+            assert_eq!(LOOT_DISK_CACHE_HITS.load(AtomicOrdering::Relaxed), 1, "loot cache must self-heal after {label}");
+            assert_eq!(healed, cold);
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmarks Glacial_P empty loot/vendor fast path and Sanctuary_P parity + disk cache on installed BL2"]
+    fn real_install_glacial_and_sanctuary_loot_vendor_benchmark() {
+        let _guard = loot_disk_test_guard();
+        let root = std::env::var_os("OPENWILLOW_BL2")
+            .or_else(|| std::env::var_os("OW_BL2_ROOT"))
+            .map(PathBuf::from)
+            .expect("set OPENWILLOW_BL2 or OW_BL2_ROOT");
+        let install = crate::find_install(&root).expect("installed Borderlands 2");
+        let cache_dir = LootScratchDir::new("real_bench");
+
+        // 1. Glacial_P: verify the 1,943 ms empty loot/vendor scan drops to < 50 ms cold and < 5 ms warm!
+        let glacial_levels = [
+            "Glacial_P",
+            "Glacial_Audio",
+            "Glacial_Dynamic",
+            "Glacial_FX",
+            "Glacial_Light",
+            "Glacial_Px",
+            "Glacial_Skybox",
+            "Glacial_Tundra",
+        ];
+        LOOT_DISK_CACHE_HITS.store(0, AtomicOrdering::Relaxed);
+        Package::clear_load_cache();
+        let t_g_cold = std::time::Instant::now();
+        let g_census_cold = build_scoped_interactive_map_census_with_cache_dir(
+            &install.cooked,
+            &glacial_levels,
+            Some(&cache_dir.0),
+        );
+        let g_mv_cold = MapView::open_for_mode(
+            &g_census_cold,
+            &install.root,
+            "Glacial_P",
+            ow_core::ParityMode::Off,
+        );
+        let g_cold_us = t_g_cold.elapsed().as_micros();
+        assert!(g_census_cold.files.is_empty(), "Glacial_P must short-circuit to empty Census");
+        assert!(g_mv_cold.is_err(), "empty Census skips heavy MapView/VendorPoolRollSession on Glacial_P");
+
+        LOOT_DISK_CACHE_HITS.store(0, AtomicOrdering::Relaxed);
+        Package::clear_load_cache();
+        let t_g_warm = std::time::Instant::now();
+        let g_census_warm = build_scoped_interactive_map_census_with_cache_dir(
+            &install.cooked,
+            &glacial_levels,
+            Some(&cache_dir.0),
+        );
+        let g_mv_warm = MapView::open_for_mode(
+            &g_census_warm,
+            &install.root,
+            "Glacial_P",
+            ow_core::ParityMode::Off,
+        );
+        let g_warm_us = t_g_warm.elapsed().as_micros();
+        assert_eq!(LOOT_DISK_CACHE_HITS.load(AtomicOrdering::Relaxed), 1);
+        assert_eq!(g_census_cold, g_census_warm);
+        assert!(g_mv_warm.is_err());
+
+        // 2. Sanctuary_P: verify populated map produces 100% identical treasure containers & vendors
+        //    vs unfiltered build_scoped_map_census, AND warm disk-cache Census matches cold bit-for-bit!
+        let sanctuary_levels = [
+            "Sanctuary_P",
+            "Sanctuary_Audio",
+            "Sanctuary_Combat",
+            "Sanctuary_Dynamic",
+            "Sanctuary_FX",
+            "Sanctuary_Land",
+            "Sanctuary_Light",
+            "Sanctuary_Outer",
+            "Sanctuary_Px",
+            "Sanctuary_Side",
+        ];
+        LOOT_DISK_CACHE_HITS.store(0, AtomicOrdering::Relaxed);
+        Package::clear_load_cache();
+        let t_s_cold = std::time::Instant::now();
+        let s_census_cold = build_scoped_interactive_map_census_with_cache_dir(
+            &install.cooked,
+            &sanctuary_levels,
+            Some(&cache_dir.0),
+        );
+        let s_cold_us = t_s_cold.elapsed().as_micros();
+
+        LOOT_DISK_CACHE_HITS.store(0, AtomicOrdering::Relaxed);
+        Package::clear_load_cache();
+        let t_s_warm = std::time::Instant::now();
+        let s_census_warm = build_scoped_interactive_map_census_with_cache_dir(
+            &install.cooked,
+            &sanctuary_levels,
+            Some(&cache_dir.0),
+        );
+        let s_warm_us = t_s_warm.elapsed().as_micros();
+        assert_eq!(LOOT_DISK_CACHE_HITS.load(AtomicOrdering::Relaxed), 1);
+        assert_eq!(s_census_cold, s_census_warm, "Sanctuary_P warm Census must match cold bit-for-bit");
+
+        // Compare extracted treasure points and vendor machines against unfiltered reference census!
+        let ref_census = build_scoped_map_census(&install.cooked, &sanctuary_levels);
+        let mv_ref = MapView::open_for_mode(&ref_census, &install.root, "Sanctuary_P", ow_core::ParityMode::Off)
+            .expect("reference MapView Sanctuary_P");
+        let mv_opt = MapView::open_for_mode(&s_census_warm, &install.root, "Sanctuary_P", ow_core::ParityMode::Off)
+            .expect("optimized MapView Sanctuary_P");
+
+        let ref_treasure = extract_treasure_points(&mv_ref);
+        let opt_treasure = extract_treasure_points(&mv_opt);
+        assert_eq!(ref_treasure.len(), opt_treasure.len(), "Sanctuary_P treasure count must match exactly");
+        for (a, b) in ref_treasure.iter().zip(opt_treasure.iter()) {
+            assert_eq!(a.id, b.id);
+            assert_eq!(a.path, b.path);
+            assert_eq!(a.kind, b.kind);
+            assert_eq!(a.world_min.map(f32::to_bits), b.world_min.map(f32::to_bits));
+            assert_eq!(a.world_max.map(f32::to_bits), b.world_max.map(f32::to_bits));
+        }
+        let ref_machines: Vec<_> = mv_ref
+            .machines()
+            .into_iter()
+            .filter_map(|(_, r)| match r {
+                ow_mission::vendors::MachineRead::Machine(m) => Some((m.id, m.point, m.kind, m.inventory.len(), m.featured.len())),
+                _ => None,
+            })
+            .collect();
+        let opt_machines: Vec<_> = mv_opt
+            .machines()
+            .into_iter()
+            .filter_map(|(_, r)| match r {
+                ow_mission::vendors::MachineRead::Machine(m) => Some((m.id, m.point, m.kind, m.inventory.len(), m.featured.len())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ref_machines, opt_machines, "Sanctuary_P vendor machines must match exactly");
+        assert_eq!(
+            mv_ref.minutes_between_resets().ok().map(f64::to_bits),
+            mv_opt.minutes_between_resets().ok().map(f64::to_bits),
+            "MinutesBetweenShopResets must match exactly"
+        );
+
+        println!(
+            "loot benchmark: Glacial_P empty fast-path cold={}.{:03} ms, warm={}.{:03} ms | Sanctuary_P census files={} (ref={}), treasure={}, vendors={}, cold={}.{:03} ms, warm={}.{:03} ms",
+            g_cold_us / 1000,
+            g_cold_us % 1000,
+            g_warm_us / 1000,
+            g_warm_us % 1000,
+            s_census_warm.files.len(),
+            ref_census.files.len(),
+            opt_treasure.len(),
+            opt_machines.len(),
+            s_cold_us / 1000,
+            s_cold_us % 1000,
+            s_warm_us / 1000,
+            s_warm_us % 1000,
+        );
+        assert!(g_warm_us < 50_000, "Glacial_P warm loot fast-path must be < 50 ms, got {g_warm_us} us");
+    }
+
+    #[test]
+    fn glacial_p_containers_and_stage1_drops_never_emit_shields_or_locked_gear() {
+        // 1. Direct stage/map helper checks (aligned with Startup.upk GD_Itempools MinGameStage).
+        assert!(is_opening_glacial_map_name("Glacial_P"));
+        assert!(is_opening_glacial_map_name("glacial_p.upk"));
+        assert!(!is_opening_glacial_map_name("SouthernShelf_P"));
+        assert!(!is_opening_glacial_map_name("Ice_P"));
+        assert!(!is_opening_glacial_map_name("Sanctuary_P"));
+
+        for slot in [
+            GearSlotKind::Shield,
+            GearSlotKind::GrenadeMod,
+            GearSlotKind::ClassMod,
+            GearSlotKind::Relic,
+        ] {
+            assert!(!gear_slot_allowed_for_map_and_stage(Some("Glacial_P"), slot, 1));
+            assert!(!gear_slot_allowed_for_map_and_stage(Some("Glacial_P"), slot, 8));
+            assert!(!gear_slot_allowed_for_map_and_stage(None, slot, 1));
+            assert!(gear_slot_allowed_for_map_and_stage(Some("SouthernShelf_P"), slot, 3));
+            assert!(gear_slot_allowed_for_map_and_stage(Some("Ice_P"), slot, 5));
+            assert!(gear_slot_allowed_for_map_and_stage(Some("Sanctuary_P"), slot, 8));
+        }
+        // Shields require MinGameStage >= 3 (GD_Itempools.Scheduling.Gamestage_03).
+        assert!(!gear_slot_allowed_for_map_and_stage(None, GearSlotKind::Shield, 2));
+        assert!(gear_slot_allowed_for_map_and_stage(None, GearSlotKind::Shield, 3));
+
+        // 2. Glacial_P lockers across 200 seeds must NEVER emit shields or grenade/class/relic mods,
+        //    whereas SouthernShelf_P lockers DO still emit shields/grenade mods.
+        let make_locker = |i: usize| LootContainer {
+            id: format!("Glacial_Dynamic:Locker_{i}"),
+            path: format!("TheWorld.PersistentLevel.Locker_{i}"),
+            mesh: "Prop_Locker".to_string(),
+            display_name: "Locker".to_string(),
+            kind: ContainerKind::Locker,
+            placement_key: None,
+            collision_source: None,
+            rest_affine: Affine::IDENTITY,
+            local_min: [-20.0, -20.0, 0.0],
+            local_max: [20.0, 20.0, 80.0],
+            world_min: [-20.0, -20.0, 0.0],
+            world_max: [20.0, 20.0, 80.0],
+            forward: [1.0, 0.0, 0.0],
+            phase: ContainerPhase::Closed,
+            progress: 0.0,
+        };
+
+        let mut glacial_state = LootWorldState::from_containers((0..200).map(make_locker).collect())
+            .with_map_name("Glacial_P");
+        for i in 0..200 {
+            glacial_state.open_container(i).expect("open Glacial_P locker");
+        }
+        assert!(
+            !glacial_state.pickups().is_empty(),
+            "Glacial_P lockers must still emit early-game cash/ammo/health"
+        );
+        for pickup in glacial_state.pickups() {
+            assert!(
+                !matches!(pickup.kind, LootPickupKind::Gear { .. }),
+                "Glacial_P container must NEVER emit shield/grenade/classmod/relic gear: {:?}",
+                pickup.kind
+            );
+        }
+
+        let mut shelf_state = LootWorldState::from_containers((0..200).map(make_locker).collect())
+            .with_map_name("SouthernShelf_P");
+        for i in 0..200 {
+            shelf_state.open_container(i).expect("open SouthernShelf_P locker");
+        }
+        assert!(
+            shelf_state.pickups().iter().any(|p| matches!(
+                &p.kind,
+                LootPickupKind::Gear { item } if item.slot == GearSlotKind::Shield
+            )),
+            "SouthernShelf_P lockers must still emit shields"
+        );
+
+        // 3. WD2 perched/arc/ballistic spawn entry points on Glacial_P intercept any shield/mod drop.
+        let mut wd2_glacial = LootWorldState::empty().with_map_name("Glacial_P");
+        let drop_origin = [0.0, 0.0, 40.0];
+        let drop_rest = [50.0, 0.0, 0.0];
+        let drop_vel = [60.0, 0.0, 120.0];
+        let container_idx = 1u32;
+        for slot in [
+            GearSlotKind::Shield,
+            GearSlotKind::GrenadeMod,
+            GearSlotKind::ClassMod,
+            GearSlotKind::Relic,
+        ] {
+            let item = GearItem::new(99, slot, "Synth Early Gear", "Pangolin", "Uncommon", 1, 45, Vec::new(), None);
+            wd2_glacial.spawn_perched_container_pickup(
+                drop_origin, 0.0, 0.0,
+                LootPickupKind::Gear { item: Box::new(item.clone()) },
+                None, container_idx, "LootSocket_0", 0.0,
+            );
+            wd2_glacial.spawn_pickup_with_arc(
+                drop_origin, drop_rest,
+                LootPickupKind::Gear { item: Box::new(item.clone()) },
+                None,
+            );
+            wd2_glacial.spawn_pickup_ballistic(
+                drop_origin, drop_vel, 0.0,
+                LootPickupKind::Gear { item: Box::new(item) },
+                None, None,
+            );
+        }
+        assert_eq!(wd2_glacial.pickups().len(), 12);
+        for pickup in wd2_glacial.pickups() {
+            assert!(
+                !matches!(pickup.kind, LootPickupKind::Gear { .. }),
+                "Glacial_P WD2/world drop entry must substitute shield/mod with early consumable, got {:?}",
+                pickup.kind
+            );
+        }
+
+        // 4. Boss & enemy pool rolls at GameStage <= 1 emit ZERO shields/grenade/class/relic drops,
+        //    while level 3+ keeps SouthernShelf_P / Sanctuary_P shields intact.
+        for pool in [
+            BossLootPoolKind::StandardEnemy,
+            BossLootPoolKind::BadassEnemy,
+            BossLootPoolKind::WeaponChest,
+            BossLootPoolKind::KnuckleDragger,
+            BossLootPoolKind::BoomBewm,
+            BossLootPoolKind::CaptainFlynt,
+        ] {
+            for seed in 0..50u64 {
+                let drops = roll_boss_pool_drops(pool, 1, 0x1000 + seed);
+                for d in &drops {
+                    assert!(
+                        !matches!(d.kind, LootPickupKind::Gear { .. }),
+                        "pool {:?} at GameStage 1 must never emit shields/mods: {:?}",
+                        pool,
+                        d.kind
+                    );
+                }
+            }
+        }
+        // KnuckleDragger at level 2 (still < MIN_SHIELD_DROP_GAME_STAGE 3) also drops no shield.
+        for seed in 0..20u64 {
+            let drops = roll_boss_pool_drops(BossLootPoolKind::KnuckleDragger, 2, 0x2000 + seed);
+            for d in &drops {
+                assert!(
+                    !matches!(
+                        &d.kind,
+                        LootPickupKind::Gear { item } if item.slot == GearSlotKind::Shield
+                    ),
+                    "KnuckleDragger at level 2 must not emit shields"
+                );
+            }
+        }
+        // SouthernShelf_P level 3+ bosses still drop shields cleanly.
+        let shelf_drops = roll_southern_shelf_boss_drops(SouthernShelfBossKind::Boom, 3, 42);
+        assert!(shelf_drops.iter().any(|d| matches!(
+            &d.kind,
+            LootPickupKind::Gear { item } if item.slot == GearSlotKind::Shield
+        )));
+        let flynt_drops = roll_boss_pool_drops(BossLootPoolKind::CaptainFlynt, 5, 42);
+        assert!(flynt_drops.iter().any(|d| matches!(
+            &d.kind,
+            LootPickupKind::Gear { item } if item.slot == GearSlotKind::Shield
+        )));
+    }
+
+    #[test]
+    fn loot_disk_cache_env_and_default_dir_resolution_rules() {
+        use std::ffi::OsStr;
+
+        assert!(loot_default_disk_cache_dir().is_none());
+        let repo = LootScratchDir::new("loot_repo_root");
+        fs::write(repo.0.join("Cargo.toml"), "[workspace]\n").unwrap();
+        fs::create_dir_all(repo.0.join("crates").join("sub")).unwrap();
+        let nested = repo.0.join("crates").join("sub");
+
+        assert_eq!(
+            loot_resolve_default_disk_cache_dir_from(None, None, Some(&nested), None),
+            Some(repo.0.join("local").join("cache").join("meta_v1")),
+        );
+        assert_eq!(
+            loot_resolve_default_disk_cache_dir_from(
+                Some(OsStr::new("1")),
+                Some(OsStr::new("/tmp/ignored")),
+                Some(&nested),
+                None,
+            ),
+            None,
+        );
+        assert_eq!(
+            loot_resolve_default_disk_cache_dir_from(
+                Some(OsStr::new("0")),
+                Some(OsStr::new("/tmp/custom_meta_cache")),
+                Some(&nested),
+                None,
+            ),
+            Some(PathBuf::from("/tmp/custom_meta_cache")),
+        );
+    }
+
+    #[test]
+    #[ignore = "W6-4 combined real-install Glacial_P benchmark: loot < 50 ms and localization+challenges+fast_travel warm < 30 ms"]
+    fn real_install_glacial_w6_4_combined_startup_benchmark() {
+        use crate::fast_travel_station::{
+            FastTravelStationsState, discover_installed_travel_destinations_sorted_with_cache_dir,
+        };
+        use ow_assets::challenges::{clear_challenges_cache, extract_challenges_from_cooked_with_cache_dir};
+        use ow_assets::localization::{GameTextCatalog, clear_localization_cache};
+
+        let _guard = loot_disk_test_guard();
+        let root = std::env::var_os("OPENWILLOW_BL2")
+            .or_else(|| std::env::var_os("OW_BL2_ROOT"))
+            .map(PathBuf::from)
+            .expect("set OPENWILLOW_BL2 or OW_BL2_ROOT");
+        let install = crate::find_install(&root).expect("installed Borderlands 2");
+        let cache_dir = LootScratchDir::new("w6_4_combined_bench");
+
+        let glacial_levels = [
+            "Glacial_P",
+            "Glacial_Audio",
+            "Glacial_Dynamic",
+            "Glacial_FX",
+            "Glacial_Light",
+            "Glacial_Px",
+            "Glacial_Skybox",
+            "Glacial_Tundra",
+        ];
+        let map_pkgs: Vec<PathBuf> = glacial_levels
+            .iter()
+            .filter_map(|lvl| ow_core::install::resolve(&install.cooked, &format!("{lvl}.upk")).ok().flatten())
+            .collect();
+
+        // Load Glacial_P scene once for FastTravelStationsState::load_from_scene_with_cache_dir.
+        let loaded = ow_assets::movement::sanctuary::load(&install.cooked, "Glacial_P")
+            .expect("load Glacial_P scene");
+        let mut defs = loaded.defs;
+        let mut space = ow_object::heap::ObjectSpace::new();
+
+        // --- COLD PASS ---
+        Package::clear_load_cache();
+        clear_localization_cache();
+        clear_challenges_cache();
+
+        let t_loot_c = std::time::Instant::now();
+        let loot_cold = build_scoped_interactive_map_census_with_cache_dir(
+            &install.cooked,
+            &glacial_levels,
+            Some(&cache_dir.0),
+        );
+        let mv_cold = MapView::open_for_mode(&loot_cold, &install.root, "Glacial_P", ow_core::ParityMode::Off);
+        let loot_cold_us = t_loot_c.elapsed().as_micros();
+        assert!(loot_cold.files.is_empty());
+        assert!(mv_cold.is_err());
+
+        let t_loc_c = std::time::Instant::now();
+        let loc_cold = GameTextCatalog::load_for_map_with_cache_dir(&install.cooked, &map_pkgs, Some(&cache_dir.0));
+        let loc_cold_us = t_loc_c.elapsed().as_micros();
+
+        let t_ch_c = std::time::Instant::now();
+        let ch_cold = extract_challenges_from_cooked_with_cache_dir(&install.cooked, Some(&cache_dir.0))
+            .expect("cold challenges");
+        let ch_cold_us = t_ch_c.elapsed().as_micros();
+
+        let t_ftd_c = std::time::Instant::now();
+        let ftd_cold = discover_installed_travel_destinations_sorted_with_cache_dir(&install.cooked, Some(&cache_dir.0));
+        let ftd_cold_us = t_ftd_c.elapsed().as_micros();
+
+        let t_fts_c = std::time::Instant::now();
+        let fts_cold = FastTravelStationsState::load_from_scene_with_cache_dir(
+            &loaded.scene,
+            &mut defs,
+            &mut space,
+            Some(&cache_dir.0),
+        )
+        .expect("cold ft scene");
+        let fts_cold_us = t_fts_c.elapsed().as_micros();
+
+        // --- WARM PASS (all in-memory caches cleared -> pure on-disk meta cache load!) ---
+        Package::clear_load_cache();
+        clear_localization_cache();
+        clear_challenges_cache();
+
+        let t_loot_w = std::time::Instant::now();
+        let loot_warm = build_scoped_interactive_map_census_with_cache_dir(
+            &install.cooked,
+            &glacial_levels,
+            Some(&cache_dir.0),
+        );
+        let mv_warm = MapView::open_for_mode(&loot_warm, &install.root, "Glacial_P", ow_core::ParityMode::Off);
+        let loot_warm_us = t_loot_w.elapsed().as_micros();
+        assert_eq!(loot_cold, loot_warm);
+        assert!(mv_warm.is_err());
+
+        let t_loc_w = std::time::Instant::now();
+        let loc_warm = GameTextCatalog::load_for_map_with_cache_dir(&install.cooked, &map_pkgs, Some(&cache_dir.0));
+        let loc_warm_us = t_loc_w.elapsed().as_micros();
+        assert_eq!(loc_cold, loc_warm);
+
+        let t_ch_w = std::time::Instant::now();
+        let ch_warm = extract_challenges_from_cooked_with_cache_dir(&install.cooked, Some(&cache_dir.0))
+            .expect("warm challenges");
+        let ch_warm_us = t_ch_w.elapsed().as_micros();
+        assert_eq!(ch_cold, ch_warm);
+
+        let t_ftd_w = std::time::Instant::now();
+        let ftd_warm = discover_installed_travel_destinations_sorted_with_cache_dir(&install.cooked, Some(&cache_dir.0));
+        let ftd_warm_us = t_ftd_w.elapsed().as_micros();
+        assert_eq!(ftd_cold, ftd_warm);
+
+        let t_fts_w = std::time::Instant::now();
+        let fts_warm = FastTravelStationsState::load_from_scene_with_cache_dir(
+            &loaded.scene,
+            &mut defs,
+            &mut space,
+            Some(&cache_dir.0),
+        )
+        .expect("warm ft scene");
+        let fts_warm_us = t_fts_w.elapsed().as_micros();
+        assert_eq!(fts_cold.counts(), fts_warm.counts());
+        assert_eq!(fts_cold.stations().len(), fts_warm.stations().len());
+
+        let meta_warm_combined_us = loc_warm_us + ch_warm_us + ftd_warm_us + fts_warm_us;
+        println!(
+            "W6-4 Glacial_P combined benchmark:\n  loot & vendors : cold={}.{:03} ms, warm={}.{:03} ms (was 1943.068 ms)\n  localization   : cold={}.{:03} ms, warm={}.{:03} ms ({} subs, {} missions, {} prompts, {} areas)\n  challenges     : cold={}.{:03} ms, warm={}.{:03} ms ({} defs)\n  ft destinations: cold={}.{:03} ms, warm={}.{:03} ms ({} dests)\n  ft scene state : cold={}.{:03} ms, warm={}.{:03} ms (counts={:?})\n  COMBINED meta warm (loc+ch+ftd+fts): {}.{:03} ms",
+            loot_cold_us / 1000, loot_cold_us % 1000, loot_warm_us / 1000, loot_warm_us % 1000,
+            loc_cold_us / 1000, loc_cold_us % 1000, loc_warm_us / 1000, loc_warm_us % 1000,
+            loc_warm.subtitles.len(), loc_warm.missions.len(), loc_warm.map_text.interaction_prompts.len(), loc_warm.map_text.discovery_areas.len(),
+            ch_cold_us / 1000, ch_cold_us % 1000, ch_warm_us / 1000, ch_warm_us % 1000, ch_warm.len(),
+            ftd_cold_us / 1000, ftd_cold_us % 1000, ftd_warm_us / 1000, ftd_warm_us % 1000, ftd_warm.len(),
+            fts_cold_us / 1000, fts_cold_us % 1000, fts_warm_us / 1000, fts_warm_us % 1000, fts_warm.counts(),
+            meta_warm_combined_us / 1000, meta_warm_combined_us % 1000,
+        );
+        assert!(loot_warm_us < 50_000, "Glacial_P loot & vendors warm must be < 50 ms, got {loot_warm_us} us");
+        assert!(meta_warm_combined_us < 30_000, "combined meta warm must be < 30 ms, got {meta_warm_combined_us} us");
     }
 }
 
