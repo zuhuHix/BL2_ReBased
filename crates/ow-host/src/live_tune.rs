@@ -408,15 +408,30 @@ impl<'a> JsonParser<'a> {
                     "unescaped control character in JSON string at byte {}",
                     self.pos
                 ));
+            } else if b < 0x80 {
+                out.push(b as char);
+                self.pos += 1;
             } else {
-                let rest = std::str::from_utf8(&self.bytes[self.pos..])
-                    .map_err(|_| "invalid UTF-8 in JSON string".to_string())?;
-                let ch = rest
+                let char_len = if (b & 0xE0) == 0xC0 {
+                    2
+                } else if (b & 0xF0) == 0xE0 {
+                    3
+                } else if (b & 0xF8) == 0xF0 {
+                    4
+                } else {
+                    return Err("invalid UTF-8 leading byte in JSON string".into());
+                };
+                let slice = self
+                    .bytes
+                    .get(self.pos..self.pos + char_len)
+                    .ok_or_else(|| "truncated UTF-8 sequence in JSON string".to_string())?;
+                let ch = std::str::from_utf8(slice)
+                    .map_err(|_| "invalid UTF-8 in JSON string".to_string())?
                     .chars()
                     .next()
                     .ok_or_else(|| "unexpected EOF in JSON string".to_string())?;
                 out.push(ch);
-                self.pos += ch.len_utf8();
+                self.pos += char_len;
             }
         }
         Err("unterminated JSON string".into())

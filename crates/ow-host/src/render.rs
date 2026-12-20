@@ -7294,15 +7294,19 @@ impl SceneRenderer {
         if wgsl_source.trim().is_empty() {
             return Err("scene WGSL shader source is empty".into());
         }
+        let shader_internal_scope = device.push_error_scope(wgpu::ErrorFilter::Internal);
         let shader_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("scene shader hot-reload"),
             source: wgpu::ShaderSource::Wgsl(wgsl_source.into()),
         });
-        if let Some(err) = crate::executor::block_on(shader_scope.pop()) {
+        let val_err = crate::executor::block_on(shader_scope.pop());
+        let int_err = crate::executor::block_on(shader_internal_scope.pop());
+        if let Some(err) = val_err.or(int_err) {
             return Err(format!("WGSL validation error: {err}"));
         }
 
+        let pipe_internal_scope = device.push_error_scope(wgpu::ErrorFilter::Internal);
         let pipe_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let mut new_pipelines: DetMap<(Pass, bool, bool), wgpu::RenderPipeline> = DetMap::new();
         for &(pass, two_sided, mirrored) in self.pipelines.keys() {
@@ -7322,7 +7326,9 @@ impl SceneRenderer {
                 .build_depth_prepass_pipeline_with_module(device, &module, two_sided, mirrored);
             new_depth_pipelines.insert((two_sided, mirrored), p);
         }
-        if let Some(err) = crate::executor::block_on(pipe_scope.pop()) {
+        let pipe_val_err = crate::executor::block_on(pipe_scope.pop());
+        let pipe_int_err = crate::executor::block_on(pipe_internal_scope.pop());
+        if let Some(err) = pipe_val_err.or(pipe_int_err) {
             return Err(format!("pipeline validation error: {err}"));
         }
 
