@@ -29,8 +29,14 @@
 //!   player's installed Borderlands 2 packages via `ow_assets::mission_log`.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use ow_assets::mission_log::{MissionDifficultyThresholds, MissionLogBundle, MissionPresentation};
+use ow_assets::swf_movie::{
+    FONT_LIBRARY_NAME, SwfMovieError, convert_package_movie, defer_library_imports,
+    extract_exported_fonts, find_swf_movie, list_swf_import_urls, load_localization,
+};
+use ow_package::package::Package;
 use ow_ui::movie::{AsValue, MovieError, MovieHandle, MoviePlayer};
 
 use crate::inventory_movie::escape_flash_html;
@@ -3482,6 +3488,1178 @@ impl Bl2MissionsDriver {
     }
 }
 
+// ------------------------------------------------------------------------------------------------ real BL2 mission turn-in / accept modal (`UI_Mission.MissionInterface`)
+
+/// Cooked `GFxUI.SwfMovie` export path of Borderlands 2's Quest Accept / Turn-In modal screen
+/// (`Startup.upk` / `Glacial_P.upk`; confirmed live in `ORACLE-LIVE-2` `mission_turnin_truth.json`).
+pub const MISSION_INTERFACE_MOVIE_PATH: &str = "UI_Mission.MissionInterface";
+
+/// Virtual SWF path inside [`MissionTurnInSwfBundle::virtual_assets`] for `UI_Mission.MissionInterface`.
+pub const MISSION_INTERFACE_VIRTUAL_PATH: &str = "UI_Mission/MissionInterface.swf";
+
+/// Cooked `GFxUI.SwfMovie` library imported by `UI_Mission.MissionInterface` for the `reward` clip
+/// (`Startup.upk`, `docs/verification/MISSION_SCREEN.md`).
+pub const SHARED_WILLOW_MISSION_PATH: &str = "SharedWillowMission.SharedWillowMission";
+
+/// Virtual SWF path inside [`MissionTurnInSwfBundle::virtual_assets`] for `SharedWillowMission`.
+pub const SHARED_WILLOW_MISSION_VIRTUAL_PATH: &str =
+    "SharedWillowMission/SharedWillowMission.swf";
+
+/// Live `missions._y` single-mission vertical placement observed on `QuestAcceptGFxMovie`
+/// (`ORACLE-LIVE-2` `mission_turnin_truth.json`: `280.79998779296875`).
+pub const MISSION_TURNIN_SINGLE_MISSION_Y: f64 = 280.8;
+
+/// Live `missions.pcCloseButton._y` vertical offset observed on `QuestAcceptGFxMovie`
+/// (`ORACLE-LIVE-2` `mission_turnin_truth.json`: `-136.10000610351562`).
+pub const MISSION_TURNIN_CLOSE_BUTTON_Y: f64 = -136.1;
+
+/// Live PC tooltip bar on the Turn-In review page (`ORACLE-LIVE-2` `mission_turnin_truth.json`
+/// `turnin_movie.texts["missions.tooltips.text"]`).
+pub const MISSION_TURNIN_TOOLTIPS_TURNIN: &str =
+    "[Enter] Collect Reward     [Escape] Exit     [Page Up] / [Page Down] Scroll";
+
+/// PC tooltip bar on the Mission Accept / Offer review page (`UNVERIFIED` stand-in matching
+/// `tools/hud_overlay/mission_screen_model.js`).
+pub const MISSION_TURNIN_TOOLTIPS_ACCEPT: &str =
+    "[Enter] Accept     [Escape] Decline     [Page Up] / [Page Down] Scroll";
+
+/// Live PC tooltip bar on the Rewards Confirmation page when a gear reward is present
+/// (`ORACLE-LIVE-2` `mission_turnin_truth.json` `reward_movie.texts["reward.tooltips.text"]`).
+pub const MISSION_TURNIN_TOOLTIPS_REWARD_GEAR: &str = "[Enter] Accept    [F] Inspect";
+
+/// PC tooltip bar on the Rewards Confirmation page when only XP/cash rewards are granted
+/// (`docs/verification/MISSION_SCREEN.md`).
+pub const MISSION_TURNIN_TOOLTIPS_REWARD_ONLY: &str = "[Enter] Accept";
+
+/// Maximum pre-warm / frame-settle ticks stepped at 30 fps when transitioning `_root` into `"intro"`
+/// or `"reward"` on `UI_Mission.MissionInterface` (`UNVERIFIED` host bound).
+pub const MISSION_TURNIN_PREWARM_FRAMES: u32 = 32;
+
+/// Default settle frames after boot or state change before entering 0-AVM-churn idle caching
+/// (`UNVERIFIED` host choice).
+pub const MISSION_TURNIN_SETTLE_FRAMES: u8 = 4;
+
+/// Active page phase of the real BL2 Mission Turn-In / Accept modal (`QuestAcceptGFxMovie`,
+/// `UI_Mission.MissionInterface`; confirmed two-page turn-in flow in `ORACLE-LIVE-2`
+/// `mission_turnin_truth.json` and `docs/verification/MISSION_SCREEN.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum MissionTurnInPhase {
+    #[default]
+    Closed,
+    /// Page 1 (`ref_mission_turnin.png`): briefing/turn-in summary, level/difficulty bar,
+    /// XP/cash/gear preview, and `[Enter] Collect Reward` / `[Enter] Accept` prompt.
+    ReviewTurnIn,
+    /// Page 2 (`ref_mission_turnin_reward.png`, `DisplayRewardsPage`): `"MISSION COMPLETE!"`
+    /// banner, XP, cash, optional gear item card, and `[Enter] Accept` / `[F] Inspect` prompt.
+    RewardsConfirm,
+}
+
+/// Optional gear/weapon reward card displayed on the `RewardsConfirm` page
+/// (`ref_mission_turnin_reward.png`; host struct formatting is `UNVERIFIED`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MissionTurnInGearReward {
+    pub name: String,
+    pub rarity_label: String,
+    pub rarity_color_hex: String,
+    pub item_type: String,
+    pub manufacturer: String,
+    pub level: u32,
+    /// Ordered stat label/value pairs (e.g. `("Damage", "11")`, `("Accuracy", "89.3")`).
+    pub stats: Vec<(String, String)>,
+    pub special_text: Option<String>,
+    pub sell_value: u32,
+}
+
+impl MissionTurnInGearReward {
+    /// Compact one-line summary for fallback overlays and logs.
+    pub fn summary_line(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.rarity_label.trim().is_empty() {
+            parts.push(self.rarity_label.trim().to_string());
+        }
+        if !self.name.trim().is_empty() {
+            parts.push(self.name.trim().to_string());
+        }
+        let mut head = parts.join(" ");
+        if !self.manufacturer.trim().is_empty() {
+            if !head.is_empty() {
+                head.push_str(" - ");
+            }
+            head.push_str(self.manufacturer.trim());
+        }
+        if self.level > 0 {
+            head.push_str(&format!(" (Lv {})", self.level));
+        }
+        head
+    }
+}
+
+/// Snapshot of the mission currently shown in the BL2 Turn-In / Accept modal screen
+/// (`QuestAcceptGFxMovie` / `UI_Mission.MissionInterface`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissionTurnInView {
+    pub title: String,
+    pub is_story: bool,
+    pub level: u32,
+    /// Difficulty token (`"trivial"`, `"normal"`, `"tough"`, `"hard"`, `"impossible"`).
+    pub difficulty: String,
+    /// Short top objective summary line (shown in white at top of `missions.description`).
+    pub summary: String,
+    /// Body briefing or turn-in prose (shown in muted `#8B8B8B` per `ORACLE-LIVE-2`).
+    pub description: String,
+    /// Turn-in giver display label (e.g. `"Cabinet"` or NPC name; omitted when empty).
+    pub turn_in_giver: String,
+    pub xp_reward: u32,
+    pub cash_reward: u32,
+    pub gear_reward: Option<MissionTurnInGearReward>,
+    /// `true` when offering a new mission to accept (`header = "new"`, single-step confirm);
+    /// `false` when turning in a completed mission (`header = "turnin"`, two-page confirm -> rewards).
+    pub is_accept_vs_turnin: bool,
+}
+
+impl Default for MissionTurnInView {
+    fn default() -> Self {
+        Self {
+            title: String::new(),
+            is_story: false,
+            level: 1,
+            difficulty: "normal".to_string(),
+            summary: String::new(),
+            description: String::new(),
+            turn_in_giver: String::new(),
+            xp_reward: 0,
+            cash_reward: 0,
+            gear_reward: None,
+            is_accept_vs_turnin: false,
+        }
+    }
+}
+
+impl MissionTurnInView {
+    /// Normalized Scaleform difficulty frame label passed to `_root.SetLevelAndDifficulty`
+    /// (`"trivial"`, `"normal"`, `"tough"`, `"hard"`, `"impossible"`).
+    pub fn difficulty_frame(&self) -> &'static str {
+        match self.difficulty.trim().to_ascii_lowercase().as_str() {
+            "trivial" => "trivial",
+            "tough" => "tough",
+            "hard" => "hard",
+            "impossible" => "impossible",
+            _ => "normal",
+        }
+    }
+
+    /// Header frame label for `missions.header.gotoAndStop(...)` (`"new"` vs `"turnin"`).
+    pub const fn header_frame(&self) -> &'static str {
+        if self.is_accept_vs_turnin {
+            "new"
+        } else {
+            "turnin"
+        }
+    }
+
+    /// Frame label for `OptionalRequired.gotoAndStop(...)` (`"required"` vs `"optional"`).
+    pub const fn optional_required_frame(&self) -> &'static str {
+        if self.is_story {
+            "required"
+        } else {
+            "optional"
+        }
+    }
+
+    /// Text written to `missions.OptionalRequired.textField.htmlText` (confirmed live in
+    /// `ORACLE-LIVE-2` `mission_turnin_truth.json`: `"STORY MISSION"` / `"OPTIONAL MISSION"`).
+    pub const fn optional_required_label(&self) -> &'static str {
+        if self.is_story {
+            "STORY MISSION"
+        } else {
+            "OPTIONAL MISSION"
+        }
+    }
+
+    /// Level text passed to `_root.SetLevelAndDifficulty` (`"LEVEL: N"`, confirmed live in
+    /// `ORACLE-LIVE-2` `mission_turnin_truth.json`).
+    pub fn level_text(&self) -> String {
+        format!("LEVEL: {}", self.level.max(1))
+    }
+
+    /// XP reward readout passed to `_root.SetRewardsXP` and `reward.xpReward.text` (`"N XP"`,
+    /// confirmed live in `ORACLE-LIVE-2` `mission_turnin_truth.json`).
+    pub fn xp_text(&self) -> String {
+        format!("{} XP", self.xp_reward)
+    }
+
+    /// Cash reward readout (`"$N"`, confirmed live in `ref_mission_turnin_reward.png`).
+    pub fn cash_text(&self) -> String {
+        format!("${}", self.cash_reward)
+    }
+
+    /// Tooltip prompt line for `phase` (`ORACLE-LIVE-2` `mission_turnin_truth.json`).
+    pub fn tooltips_for_phase(&self, phase: MissionTurnInPhase) -> &'static str {
+        match phase {
+            MissionTurnInPhase::Closed => "",
+            MissionTurnInPhase::ReviewTurnIn => {
+                if self.is_accept_vs_turnin {
+                    MISSION_TURNIN_TOOLTIPS_ACCEPT
+                } else {
+                    MISSION_TURNIN_TOOLTIPS_TURNIN
+                }
+            }
+            MissionTurnInPhase::RewardsConfirm => {
+                if self.gear_reward.is_some() {
+                    MISSION_TURNIN_TOOLTIPS_REWARD_GEAR
+                } else {
+                    MISSION_TURNIN_TOOLTIPS_REWARD_ONLY
+                }
+            }
+        }
+    }
+
+    /// Builds the Scaleform `$WillowBody` HTML written to `missions.description.htmlText`,
+    /// matching the live `ORACLE-LIVE-2` structure: white summary, muted `#8B8B8B` body, and
+    /// white `Turn In: <giver>` footer when non-empty.
+    pub fn description_html(&self) -> String {
+        let mut blocks = Vec::new();
+        let summary = self.summary.trim();
+        if !summary.is_empty() {
+            blocks.push(escape_flash_html(summary));
+        }
+        let body = self.description.trim();
+        if !body.is_empty() {
+            blocks.push(format!(
+                "<font color=\"#8B8B8B\">{}</font>",
+                escape_flash_html(body)
+            ));
+        }
+        let giver = self.turn_in_giver.trim();
+        if !giver.is_empty() {
+            blocks.push(format!("Turn In: {}", escape_flash_html(giver)));
+        }
+        blocks.join("\n\n")
+    }
+}
+
+/// High-level action emitted by [`MissionTurnInState`] key/input handlers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum MissionTurnInAction {
+    #[default]
+    None,
+    /// Player confirmed on `ReviewTurnIn` (turn-in mode): advanced to `RewardsConfirm` page.
+    AdvanceToRewards,
+    /// Player accepted the offered mission (accept mode) or accepted the rewards on `RewardsConfirm`:
+    /// modal is now `Closed` and host should commit mission accept/completion + grant rewards.
+    AcceptAndComplete,
+    /// Player cancelled out of `ReviewTurnIn` via `[Escape]`: modal is now `Closed` with no state commit.
+    Cancel,
+    /// Player pressed `[F] Inspect` on `RewardsConfirm` when a gear reward is present.
+    InspectReward,
+}
+
+/// Clean non-Ruffle fallback overlay snapshot describing the active Mission Turn-In / Accept page
+/// when the cooked SWF movie is unavailable (`UNVERIFIED` host fallback layout).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissionTurnInFallbackOverlay {
+    pub phase: MissionTurnInPhase,
+    pub header: String,
+    pub title: String,
+    pub badge: String,
+    pub level_line: String,
+    pub difficulty_line: String,
+    pub body_lines: Vec<String>,
+    pub turn_in_line: Option<String>,
+    pub xp_text: Option<String>,
+    pub cash_text: Option<String>,
+    pub gear_summary: Option<String>,
+    pub gear_stats: Vec<String>,
+    pub tooltips: String,
+}
+
+/// Deterministic state machine for Borderlands 2's Mission Turn-In / Accept modal screen
+/// (`QuestAcceptGFxMovie`, `UI_Mission.MissionInterface`).
+///
+/// Key semantics confirmed live in `ORACLE-LIVE-2` (`mission_turnin_truth.json`) and
+/// `docs/verification/MISSION_SCREEN.md`:
+/// - `open_turn_in` enters `ReviewTurnIn`; `on_confirm` advances to `RewardsConfirm`
+///   (`MissionTurnInAction::AdvanceToRewards`); a second `on_confirm` closes the modal with
+///   `MissionTurnInAction::AcceptAndComplete`.
+/// - `on_cancel` closes `ReviewTurnIn` with `MissionTurnInAction::Cancel`, and is a **no-op**
+///   (`MissionTurnInAction::None`) on `RewardsConfirm` (Escape never skips an awarded reward).
+/// - `open_accept` enters `ReviewTurnIn` with `is_accept_vs_turnin = true`; `on_confirm` closes
+///   immediately with `MissionTurnInAction::AcceptAndComplete`.
+#[derive(Debug, Clone, Default)]
+pub struct MissionTurnInState {
+    phase: MissionTurnInPhase,
+    view: Option<MissionTurnInView>,
+    scroll_line: i32,
+    inspecting_reward: bool,
+    revision: u64,
+}
+
+impl MissionTurnInState {
+    pub const fn new() -> Self {
+        Self {
+            phase: MissionTurnInPhase::Closed,
+            view: None,
+            scroll_line: 0,
+            inspecting_reward: false,
+            revision: 0,
+        }
+    }
+
+    pub const fn phase(&self) -> MissionTurnInPhase {
+        self.phase
+    }
+
+    pub fn view(&self) -> Option<&MissionTurnInView> {
+        self.view.as_ref()
+    }
+
+    pub const fn is_open(&self) -> bool {
+        !matches!(self.phase, MissionTurnInPhase::Closed)
+    }
+
+    pub const fn scroll_line(&self) -> i32 {
+        self.scroll_line
+    }
+
+    pub const fn is_inspecting_reward(&self) -> bool {
+        self.inspecting_reward
+    }
+
+    /// Monotonically incremented whenever visible modal state changes (used by
+    /// [`Bl2MissionTurnInDriver`] for 0-AVM-churn dirty caching).
+    pub const fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn bump_revision(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Opens the modal on Page 1 (`ReviewTurnIn`) in mission turn-in mode (`[Enter] Collect Reward`).
+    pub fn open_turn_in(&mut self, mut view: MissionTurnInView) {
+        view.is_accept_vs_turnin = false;
+        self.phase = MissionTurnInPhase::ReviewTurnIn;
+        self.view = Some(view);
+        self.scroll_line = 0;
+        self.inspecting_reward = false;
+        self.bump_revision();
+    }
+
+    /// Opens the modal on Page 1 (`ReviewTurnIn`) in mission offer/accept mode (`[Enter] Accept`).
+    pub fn open_accept(&mut self, mut view: MissionTurnInView) {
+        view.is_accept_vs_turnin = true;
+        self.phase = MissionTurnInPhase::ReviewTurnIn;
+        self.view = Some(view);
+        self.scroll_line = 0;
+        self.inspecting_reward = false;
+        self.bump_revision();
+    }
+
+    /// Forces the modal closed immediately (e.g. player death or map transition).
+    pub fn close(&mut self) {
+        if self.phase != MissionTurnInPhase::Closed || self.view.is_some() {
+            self.phase = MissionTurnInPhase::Closed;
+            self.view = None;
+            self.scroll_line = 0;
+            self.inspecting_reward = false;
+            self.bump_revision();
+        }
+    }
+
+    /// Handles `[Enter]` confirmation according to the current [`MissionTurnInPhase`].
+    pub fn on_confirm(&mut self) -> MissionTurnInAction {
+        match self.phase {
+            MissionTurnInPhase::Closed => MissionTurnInAction::None,
+            MissionTurnInPhase::ReviewTurnIn => {
+                let is_accept = self
+                    .view
+                    .as_ref()
+                    .is_some_and(|v| v.is_accept_vs_turnin);
+                if is_accept {
+                    self.phase = MissionTurnInPhase::Closed;
+                    self.view = None;
+                    self.scroll_line = 0;
+                    self.inspecting_reward = false;
+                    self.bump_revision();
+                    MissionTurnInAction::AcceptAndComplete
+                } else {
+                    self.phase = MissionTurnInPhase::RewardsConfirm;
+                    self.scroll_line = 0;
+                    self.inspecting_reward = false;
+                    self.bump_revision();
+                    MissionTurnInAction::AdvanceToRewards
+                }
+            }
+            MissionTurnInPhase::RewardsConfirm => {
+                self.phase = MissionTurnInPhase::Closed;
+                self.view = None;
+                self.scroll_line = 0;
+                self.inspecting_reward = false;
+                self.bump_revision();
+                MissionTurnInAction::AcceptAndComplete
+            }
+        }
+    }
+
+    /// Handles `[Escape]` cancellation. Closes `ReviewTurnIn` with [`MissionTurnInAction::Cancel`];
+    /// strictly ignored (`MissionTurnInAction::None`) on `RewardsConfirm` (confirmed live in
+    /// `docs/verification/MISSION_SCREEN.md`).
+    pub fn on_cancel(&mut self) -> MissionTurnInAction {
+        match self.phase {
+            MissionTurnInPhase::Closed => MissionTurnInAction::None,
+            MissionTurnInPhase::ReviewTurnIn => {
+                self.phase = MissionTurnInPhase::Closed;
+                self.view = None;
+                self.scroll_line = 0;
+                self.inspecting_reward = false;
+                self.bump_revision();
+                MissionTurnInAction::Cancel
+            }
+            MissionTurnInPhase::RewardsConfirm => MissionTurnInAction::None,
+        }
+    }
+
+    /// Handles `[F] Inspect` on `RewardsConfirm` when a gear reward is present.
+    pub fn on_inspect(&mut self) -> MissionTurnInAction {
+        if self.phase == MissionTurnInPhase::RewardsConfirm
+            && self
+                .view
+                .as_ref()
+                .is_some_and(|v| v.gear_reward.is_some())
+        {
+            self.inspecting_reward = !self.inspecting_reward;
+            self.bump_revision();
+            MissionTurnInAction::InspectReward
+        } else {
+            MissionTurnInAction::None
+        }
+    }
+
+    /// Handles `[Page Up]` / `[Page Down]` description scrolling on `ReviewTurnIn`. Returns `true`
+    /// only when the clamped scroll offset actually changed.
+    pub fn on_scroll(&mut self, delta: i32) -> bool {
+        if self.phase != MissionTurnInPhase::ReviewTurnIn || delta == 0 {
+            return false;
+        }
+        let next = self.scroll_line.saturating_add(delta).max(0);
+        if next == self.scroll_line {
+            return false;
+        }
+        self.scroll_line = next;
+        self.bump_revision();
+        true
+    }
+
+    /// Produces a clean structured fallback overlay description for hosts running without Ruffle.
+    pub fn fallback_overlay(&self) -> Option<MissionTurnInFallbackOverlay> {
+        if self.phase == MissionTurnInPhase::Closed {
+            return None;
+        }
+        let view = self.view.as_ref()?;
+        let bounds = MissionTextBounds::default();
+        let mut body_lines = Vec::new();
+        if !view.summary.trim().is_empty() {
+            body_lines.extend(wrap_mission_text_words(&view.summary, bounds.max_chars_per_line()));
+        }
+        if !view.description.trim().is_empty() {
+            body_lines.extend(wrap_mission_text_words(
+                &view.description,
+                bounds.max_chars_per_line(),
+            ));
+        }
+        let turn_in_line = (!view.turn_in_giver.trim().is_empty())
+            .then(|| format!("Turn In: {}", view.turn_in_giver.trim()));
+        let (gear_summary, gear_stats) = match view.gear_reward.as_ref() {
+            Some(gear) => (
+                Some(gear.summary_line()),
+                gear.stats
+                    .iter()
+                    .map(|(k, v)| format!("{k}: {v}"))
+                    .collect(),
+            ),
+            None => (None, Vec::new()),
+        };
+        let header = match self.phase {
+            MissionTurnInPhase::Closed => String::new(),
+            MissionTurnInPhase::ReviewTurnIn => {
+                if view.is_accept_vs_turnin {
+                    "MISSION OFFER".to_string()
+                } else {
+                    "MISSION TURN IN".to_string()
+                }
+            }
+            MissionTurnInPhase::RewardsConfirm => "MISSION COMPLETE!".to_string(),
+        };
+        Some(MissionTurnInFallbackOverlay {
+            phase: self.phase,
+            header,
+            title: view.title.clone(),
+            badge: view.optional_required_label().to_string(),
+            level_line: view.level_text(),
+            difficulty_line: format!("DIFFICULTY: {}", view.difficulty_frame().to_ascii_uppercase()),
+            body_lines,
+            turn_in_line,
+            xp_text: (view.xp_reward > 0).then(|| view.xp_text()),
+            cash_text: (view.cash_reward > 0).then(|| view.cash_text()),
+            gear_summary,
+            gear_stats,
+            tooltips: view.tooltips_for_phase(self.phase).to_string(),
+        })
+    }
+}
+
+/// Converted in-memory SWF bundle for Borderlands 2's real `UI_Mission.MissionInterface` modal
+/// screen and its imported `SharedWillowMission` / shared component / font libraries.
+#[derive(Debug, Clone)]
+pub struct MissionTurnInSwfBundle {
+    pub mission_swf: Vec<u8>,
+    pub virtual_assets: BTreeMap<String, Vec<u8>>,
+    pub imported_movies: Vec<String>,
+}
+
+/// Resolves `CookedPCConsole` from either a Borderlands 2 game root or a `CookedPCConsole` path.
+fn resolve_cooked_dir_for_mission_interface(game_root_or_cooked: &Path) -> Result<std::path::PathBuf, SwfMovieError> {
+    if ow_core::install::resolve(game_root_or_cooked, "Startup.upk")
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        return Ok(game_root_or_cooked.to_path_buf());
+    }
+    let cooked = ow_core::install::cooked_or_join(game_root_or_cooked)?;
+    Ok(cooked)
+}
+
+/// Loads and converts Borderlands 2's real cooked `UI_Mission.MissionInterface` modal movie and its
+/// imported `SharedWillowMission.SharedWillowMission` reward library (plus `UI_FontsEn.FontsEn` and
+/// optional shared UI component libraries) directly from the player's installed packages.
+///
+/// Applies [`defer_library_imports`] to single-frame imported libraries (notably
+/// `SharedWillowMission/SharedWillowMission.swf`) so Ruffle 0.7.1 instantiates `reward` reliably
+/// (`docs/verification/MISSION_SCREEN.md`).
+///
+/// **Status (`AGENTS.md` rule 7):** Scaleform-to-SWF conversion rules remain **UNVERIFIED** in the
+/// running game.
+pub fn prepare_mission_turnin_swf_bundle(
+    game_root_or_cooked: &Path,
+) -> Result<MissionTurnInSwfBundle, SwfMovieError> {
+    let cooked = resolve_cooked_dir_for_mission_interface(game_root_or_cooked)?;
+    let startup_path = ow_core::install::resolve_or_join(&cooked, "Startup.upk")?;
+    let startup = Package::load(&startup_path)?;
+
+    let loc_dir = cooked
+        .parent()
+        .and_then(|parent| {
+            ow_core::install::resolve(parent, "Localization/INT")
+                .ok()
+                .flatten()
+        })
+        .filter(|dir| dir.is_dir());
+    let localization = match loc_dir.as_deref() {
+        Some(dir) => load_localization(dir).ok(),
+        None => None,
+    };
+
+    // 1. Shared font library (`UI_FontsEn.FontsEn` in `Startup.upk`).
+    let fonts_swf = convert_package_movie(&startup, "UI_FontsEn.FontsEn", &cooked, None, None)?;
+    let exported_fonts = extract_exported_fonts(&fonts_swf.bytes)?;
+    let mut font_libs: BTreeMap<String, BTreeMap<String, Vec<u8>>> = BTreeMap::new();
+    font_libs.insert(FONT_LIBRARY_NAME.to_string(), exported_fonts);
+
+    let mut virtual_assets: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut imported_movies: Vec<String> = Vec::new();
+    virtual_assets.insert(FONT_LIBRARY_NAME.to_string(), fonts_swf.bytes.clone());
+    for folder in [
+        "UI_Mission",
+        "SharedWillowMission",
+        "SharedWillowComponents",
+        "SharedComponents",
+        "SharedWillowInventory",
+    ] {
+        virtual_assets.insert(
+            format!("{folder}/{FONT_LIBRARY_NAME}"),
+            fonts_swf.bytes.clone(),
+        );
+    }
+
+    let defer_if_single_frame = |bytes: Vec<u8>| -> Vec<u8> {
+        match defer_library_imports(&bytes) {
+            Ok((deferred, _)) => deferred,
+            Err(_) => bytes,
+        }
+    };
+
+    // 2. Optional shared component libraries from `WillowGame.upk` (when installed).
+    if let Ok(Some(willow_path)) = ow_core::install::resolve(&cooked, "WillowGame.upk")
+        && let Ok(willow) = Package::load(&willow_path)
+    {
+        for &(export_path, vpath) in &[
+            (
+                "SharedWillowComponents.SharedWillowComponents",
+                "SharedWillowComponents/SharedWillowComponents.swf",
+            ),
+            (
+                "SharedComponents.ConsoleComponents",
+                "SharedComponents/ConsoleComponents.swf",
+            ),
+        ] {
+            if let Ok(converted) = convert_package_movie(
+                &willow,
+                export_path,
+                &cooked,
+                localization.as_ref(),
+                Some(&font_libs),
+            ) {
+                virtual_assets.insert(vpath.to_string(), defer_if_single_frame(converted.bytes));
+                imported_movies.push(vpath.to_string());
+            }
+        }
+    }
+
+    // 3. Optional `SharedWillowInventory` from `Startup.upk` (imported by `SharedWillowMission` for item cards).
+    if find_swf_movie(&startup, "SharedWillowInventory.SharedWillowInventory")
+        .ok()
+        .flatten()
+        .is_some()
+        && let Ok(converted) = convert_package_movie(
+            &startup,
+            "SharedWillowInventory.SharedWillowInventory",
+            &cooked,
+            localization.as_ref(),
+            Some(&font_libs),
+        )
+    {
+        virtual_assets.insert(
+            "SharedWillowInventory/SharedWillowInventory.swf".to_string(),
+            defer_if_single_frame(converted.bytes),
+        );
+        imported_movies.push("SharedWillowInventory/SharedWillowInventory.swf".to_string());
+    }
+
+    // 4. Required `SharedWillowMission.SharedWillowMission` reward library (deferred for Ruffle 0.7.1).
+    let shared_mission = convert_package_movie(
+        &startup,
+        SHARED_WILLOW_MISSION_PATH,
+        &cooked,
+        localization.as_ref(),
+        Some(&font_libs),
+    )?;
+    virtual_assets.insert(
+        SHARED_WILLOW_MISSION_VIRTUAL_PATH.to_string(),
+        defer_if_single_frame(shared_mission.bytes),
+    );
+    imported_movies.push(SHARED_WILLOW_MISSION_VIRTUAL_PATH.to_string());
+
+    // 5. Required `UI_Mission.MissionInterface` (from `Startup.upk`, fallback `Glacial_P.upk`).
+    let mission_swf = if find_swf_movie(&startup, MISSION_INTERFACE_MOVIE_PATH)?
+        .is_some()
+    {
+        convert_package_movie(
+            &startup,
+            MISSION_INTERFACE_MOVIE_PATH,
+            &cooked,
+            localization.as_ref(),
+            Some(&font_libs),
+        )?
+    } else {
+        let glacial_path = ow_core::install::resolve_or_join(&cooked, "Glacial_P.upk")?;
+        let glacial = Package::load(&glacial_path)?;
+        convert_package_movie(
+            &glacial,
+            MISSION_INTERFACE_MOVIE_PATH,
+            &cooked,
+            localization.as_ref(),
+            Some(&font_libs),
+        )?
+    };
+
+    if let Ok(urls) = list_swf_import_urls(&mission_swf.bytes) {
+        for url in urls {
+            if !imported_movies.contains(&url) {
+                imported_movies.push(url);
+            }
+        }
+    }
+
+    virtual_assets.insert(
+        MISSION_INTERFACE_VIRTUAL_PATH.to_string(),
+        mission_swf.bytes.clone(),
+    );
+
+    Ok(MissionTurnInSwfBundle {
+        mission_swf: mission_swf.bytes,
+        virtual_assets,
+        imported_movies,
+    })
+}
+
+/// Diagnostic boot snapshot returned by [`Bl2MissionTurnInDriver::boot`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MissionTurnInBootReport {
+    pub root_frame: i32,
+    pub has_missions: bool,
+    pub has_header: bool,
+    pub has_description: bool,
+    pub has_tooltips: bool,
+    pub has_reward: bool,
+}
+
+/// Real BL2 `UI_Mission.MissionInterface` (`QuestAcceptGFxMovie`) Ruffle driver with 0-AVM-churn
+/// dirty caching and automatic [`MissionTurnInFallbackOverlay`] caching.
+///
+/// Mirrors the live `ORACLE-LIVE-2` (`mission_turnin_truth.json`) write sequence for both pages:
+/// - **Page 1 (`ReviewTurnIn` / `"intro"`):** `missions.header` (`"turnin"` / `"new"`),
+///   `missions.header.description.text`, `missions.OptionalRequired` + `textField.htmlText`,
+///   `SetLevelAndDifficulty`, `SetRewardsTotalCredits`, `SetRewardsXP`, `missions.description.htmlText`,
+///   `missions.reward_weap._visible`, `missions.selections._visible = false`, `missions._y = 280.8`,
+///   `missions.pcCloseButton._visible = true`, `missions.pcCloseButton._y = -136.1`, and `missions.tooltips`.
+/// - **Page 2 (`RewardsConfirm` / `"reward"`):** `reward.SetNumItemChoices`,
+///   `reward.rewardsHeader.text = "MISSION COMPLETE!"`, `reward.missionTitle.text`,
+///   `reward.rewards.text = "REWARDS"`, `reward.xpReward.text`, `reward.credits._visible`,
+///   `reward.cashHeader._visible`, `SetRewardsTotalCredits`, `reward.OptionalRequired`,
+///   `reward.norewardtext._visible = false`, and `reward.tooltips`.
+pub struct Bl2MissionTurnInDriver {
+    movie: MovieHandle,
+    booted: bool,
+    synced_revision: Option<u64>,
+    synced_phase: MissionTurnInPhase,
+    applied_scroll: i32,
+    settle_frames_remaining: u8,
+    avm_calls_total: u64,
+    last_fallback: Option<MissionTurnInFallbackOverlay>,
+}
+
+impl Bl2MissionTurnInDriver {
+    pub const fn new(movie: MovieHandle) -> Self {
+        Self {
+            movie,
+            booted: false,
+            synced_revision: None,
+            synced_phase: MissionTurnInPhase::Closed,
+            applied_scroll: 0,
+            settle_frames_remaining: 0,
+            avm_calls_total: 0,
+            last_fallback: None,
+        }
+    }
+
+    pub const fn movie(&self) -> MovieHandle {
+        self.movie
+    }
+
+    pub const fn is_booted(&self) -> bool {
+        self.booted
+    }
+
+    pub const fn synced_phase(&self) -> MissionTurnInPhase {
+        self.synced_phase
+    }
+
+    pub const fn avm_calls_total(&self) -> u64 {
+        self.avm_calls_total
+    }
+
+    pub const fn needs_settle_frames(&self) -> bool {
+        !self.booted || self.settle_frames_remaining > 0
+    }
+
+    /// Most recent structured fallback overlay description (for non-Ruffle renderers or HUD fallback).
+    pub fn fallback_overlay(&self) -> Option<&MissionTurnInFallbackOverlay> {
+        self.last_fallback.as_ref()
+    }
+
+    /// Pre-warms `UI_Mission.MissionInterface` until `_root` settles on a frame and probes the
+    /// core `missions` / `reward` display clips.
+    pub fn boot<P: MoviePlayer>(
+        &mut self,
+        player: &mut P,
+    ) -> Result<MissionTurnInBootReport, MovieError> {
+        let mut last_frame = -1i32;
+        let mut stable = 0u32;
+        for _ in 0..MISSION_TURNIN_PREWARM_FRAMES {
+            let _ = player.advance(self.movie, 1.0 / 30.0)?;
+            let frame = self.read_root_frame(player)?;
+            if frame > 0 && frame == last_frame {
+                stable += 1;
+                if stable >= 2 {
+                    break;
+                }
+            } else {
+                stable = 0;
+                last_frame = frame;
+            }
+        }
+        let report = self.probe_clips(player)?;
+        self.booted = true;
+        self.settle_frames_remaining = MISSION_TURNIN_SETTLE_FRAMES;
+        Ok(report)
+    }
+
+    /// Advances the movie by `delta_seconds` and diff-syncs `state` (0 AVM1 calls when settled and
+    /// `state.revision()` is unchanged).
+    pub fn tick<P: MoviePlayer>(
+        &mut self,
+        player: &mut P,
+        state: &MissionTurnInState,
+        delta_seconds: f32,
+    ) -> Result<bool, MovieError> {
+        let state_changed =
+            self.synced_revision != Some(state.revision()) || self.synced_phase != state.phase();
+        if self.booted && !state_changed && self.settle_frames_remaining == 0 {
+            return Ok(true);
+        }
+        let _ = player.advance(self.movie, delta_seconds)?;
+        self.sync(player, state)
+    }
+
+    /// Diff-syncs `state` into the loaded `UI_Mission.MissionInterface` movie.
+    ///
+    /// Issues **0 AVM1 calls** once booted, settled (`settle_frames_remaining == 0`), and neither
+    /// `state.revision()` nor `state.phase()` has changed since the last sync.
+    pub fn sync<P: MoviePlayer>(
+        &mut self,
+        player: &mut P,
+        state: &MissionTurnInState,
+    ) -> Result<bool, MovieError> {
+        if !self.booted {
+            let _ = self.boot(player)?;
+        }
+        let state_changed =
+            self.synced_revision != Some(state.revision()) || self.synced_phase != state.phase();
+        if !state_changed {
+            if self.settle_frames_remaining > 0 {
+                self.settle_frames_remaining -= 1;
+            }
+            return Ok(true);
+        }
+
+        self.last_fallback = state.fallback_overlay();
+
+        match state.phase() {
+            MissionTurnInPhase::Closed => {
+                let _ = self.set_var(player, "_root._visible", AsValue::Bool(false));
+                let _ = self.set_var(player, "missions._visible", AsValue::Bool(false));
+                let _ = self.set_var(player, "reward._visible", AsValue::Bool(false));
+                self.applied_scroll = 0;
+            }
+            MissionTurnInPhase::ReviewTurnIn => {
+                let Some(view) = state.view() else {
+                    return Ok(false);
+                };
+                let phase_changed = self.synced_phase != MissionTurnInPhase::ReviewTurnIn;
+                if phase_changed || !self.clip_exists(player, "missions.header")? {
+                    self.goto_and_play_settled(player, "intro", "missions.header")?;
+                }
+                self.apply_review_page(player, view, state.scroll_line())?;
+                self.applied_scroll = state.scroll_line();
+            }
+            MissionTurnInPhase::RewardsConfirm => {
+                let Some(view) = state.view() else {
+                    return Ok(false);
+                };
+                let phase_changed = self.synced_phase != MissionTurnInPhase::RewardsConfirm;
+                if phase_changed || !self.clip_exists(player, "reward")? {
+                    self.goto_and_play_settled(player, "reward", "reward")?;
+                }
+                self.apply_rewards_page(player, view)?;
+                self.applied_scroll = 0;
+            }
+        }
+
+        self.synced_revision = Some(state.revision());
+        self.synced_phase = state.phase();
+        self.settle_frames_remaining = MISSION_TURNIN_SETTLE_FRAMES;
+        Ok(true)
+    }
+
+    fn goto_and_play_settled<P: MoviePlayer>(
+        &mut self,
+        player: &mut P,
+        label: &str,
+        wait_clip: &str,
+    ) -> Result<(), MovieError> {
+        let _ = self.invoke_method(
+            player,
+            None,
+            "gotoAndPlay",
+            &[AsValue::String(label.to_string())],
+        );
+        let mut last_frame = -1i32;
+        let mut stable = 0u32;
+        for _ in 0..MISSION_TURNIN_PREWARM_FRAMES {
+            let _ = player.advance(self.movie, 1.0 / 30.0)?;
+            if self.clip_exists(player, wait_clip)? {
+                let frame = self.read_root_frame(player)?;
+                if frame > 0 && frame == last_frame {
+                    stable += 1;
+                    if stable >= 2 {
+                        break;
+                    }
+                } else {
+                    stable = 0;
+                    last_frame = frame;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_review_page<P: MoviePlayer>(
+        &mut self,
+        player: &mut P,
+        view: &MissionTurnInView,
+        scroll_line: i32,
+    ) -> Result<(), MovieError> {
+        let _ = self.set_var(player, "_root._visible", AsValue::Bool(true));
+        let _ = self.set_var(player, "missions._visible", AsValue::Bool(true));
+        let _ = self.set_var(player, "missions.pcCloseButton._visible", AsValue::Bool(true));
+        let _ = self.set_var(player, "missions.selections._visible", AsValue::Bool(false));
+        let _ = self.set_var(
+            player,
+            "missions._y",
+            AsValue::Number(MISSION_TURNIN_SINGLE_MISSION_Y),
+        );
+        let _ = self.set_var(
+            player,
+            "missions.pcCloseButton._y",
+            AsValue::Number(MISSION_TURNIN_CLOSE_BUTTON_Y),
+        );
+        let _ = self.invoke_method(
+            player,
+            Some("missions.header"),
+            "gotoAndStop",
+            &[AsValue::String(view.header_frame().to_string())],
+        );
+        let _ = self.set_var(
+            player,
+            "missions.header.description.text",
+            AsValue::String(view.title.clone()),
+        );
+        let _ = self.invoke_method(
+            player,
+            Some("missions.OptionalRequired"),
+            "gotoAndStop",
+            &[AsValue::String(view.optional_required_frame().to_string())],
+        );
+        let _ = self.set_var(
+            player,
+            "missions.OptionalRequired.textField.html",
+            AsValue::Bool(true),
+        );
+        let _ = self.set_var(
+            player,
+            "missions.OptionalRequired.textField.htmlText",
+            AsValue::String(view.optional_required_label().to_string()),
+        );
+        let _ = self.invoke_method(
+            player,
+            None,
+            "SetLevelAndDifficulty",
+            &[
+                AsValue::String(view.level_text()),
+                AsValue::String(view.difficulty_frame().to_string()),
+            ],
+        );
+        let _ = self.invoke_method(
+            player,
+            None,
+            "SetRewardsTotalCredits",
+            &[AsValue::Number(f64::from(view.cash_reward))],
+        );
+        let _ = self.invoke_method(
+            player,
+            None,
+            "SetRewardsXP",
+            &[AsValue::String(view.xp_text())],
+        );
+        let _ = self.set_var(
+            player,
+            "missions.reward_weap._visible",
+            AsValue::Bool(view.gear_reward.is_some()),
+        );
+        let _ = self.set_var(player, "missions.reward_other._visible", AsValue::Bool(false));
+
+        let _ = self.set_var(player, "missions.description.html", AsValue::Bool(true));
+        let _ = self.set_var(
+            player,
+            "missions.description.htmlText",
+            AsValue::String(view.description_html()),
+        );
+        if scroll_line > 0 || self.applied_scroll > 0 {
+            let _ = self.set_var(
+                player,
+                "missions.description.scroll",
+                AsValue::Number(f64::from(scroll_line.saturating_add(1))),
+            );
+        }
+
+        let tips = view.tooltips_for_phase(MissionTurnInPhase::ReviewTurnIn);
+        let _ = self.set_var(player, "missions.tooltips.html", AsValue::Bool(true));
+        let _ = self.set_var(
+            player,
+            "missions.tooltips.text",
+            AsValue::String(tips.to_string()),
+        );
+        let _ = self.set_var(
+            player,
+            "missions.tooltips.htmlText",
+            AsValue::String(format!(
+                "<font face=\"$WillowBody\" size=\"15\" color=\"#A4E8F3\">{}</font>",
+                escape_flash_html(tips)
+            )),
+        );
+        Ok(())
+    }
+
+    fn apply_rewards_page<P: MoviePlayer>(
+        &mut self,
+        player: &mut P,
+        view: &MissionTurnInView,
+    ) -> Result<(), MovieError> {
+        let _ = self.set_var(player, "_root._visible", AsValue::Bool(true));
+        let _ = self.set_var(player, "reward._visible", AsValue::Bool(true));
+        let item_choices = if view.gear_reward.is_some() { 1.0 } else { 0.0 };
+        let _ = self.invoke_method(
+            player,
+            Some("reward"),
+            "SetNumItemChoices",
+            &[AsValue::Number(item_choices)],
+        );
+        let _ = self.set_var(
+            player,
+            "reward.rewardsHeader.text",
+            AsValue::String("MISSION COMPLETE!".to_string()),
+        );
+        let _ = self.set_var(
+            player,
+            "reward.missionTitle.text",
+            AsValue::String(view.title.clone()),
+        );
+        let _ = self.set_var(
+            player,
+            "reward.rewards.text",
+            AsValue::String("REWARDS".to_string()),
+        );
+        let _ = self.set_var(
+            player,
+            "reward.xpReward.text",
+            AsValue::String(view.xp_text()),
+        );
+        let _ = self.invoke_method(
+            player,
+            None,
+            "SetRewardsTotalCredits",
+            &[AsValue::Number(f64::from(view.cash_reward))],
+        );
+        let has_cash = view.cash_reward > 0;
+        let _ = self.set_var(player, "reward.credits._visible", AsValue::Bool(has_cash));
+        let _ = self.set_var(
+            player,
+            "reward.cashHeader._visible",
+            AsValue::Bool(has_cash),
+        );
+        let _ = self.invoke_method(
+            player,
+            Some("reward.OptionalRequired"),
+            "gotoAndStop",
+            &[AsValue::String(view.optional_required_frame().to_string())],
+        );
+        let _ = self.set_var(
+            player,
+            "reward.OptionalRequired.textField.html",
+            AsValue::Bool(true),
+        );
+        let _ = self.set_var(
+            player,
+            "reward.OptionalRequired.textField.htmlText",
+            AsValue::String(view.optional_required_label().to_string()),
+        );
+        let _ = self.set_var(
+            player,
+            "reward.norewardtext._visible",
+            AsValue::Bool(false),
+        );
+        let _ = self.set_var(player, "reward.reward_other._visible", AsValue::Bool(false));
+
+        let tips = view.tooltips_for_phase(MissionTurnInPhase::RewardsConfirm);
+        let _ = self.set_var(player, "reward.tooltips.html", AsValue::Bool(true));
+        let _ = self.set_var(
+            player,
+            "reward.tooltips.text",
+            AsValue::String(tips.to_string()),
+        );
+        let _ = self.set_var(
+            player,
+            "reward.tooltips.htmlText",
+            AsValue::String(format!(
+                "<font face=\"$WillowBody\" size=\"16\" color=\"#ECAC02\">{}</font>",
+                escape_flash_html(tips)
+            )),
+        );
+        Ok(())
+    }
+
+    fn probe_clips<P: MoviePlayer>(
+        &mut self,
+        player: &mut P,
+    ) -> Result<MissionTurnInBootReport, MovieError> {
+        Ok(MissionTurnInBootReport {
+            root_frame: self.read_root_frame(player)?,
+            has_missions: self.clip_exists(player, "missions")?,
+            has_header: self.clip_exists(player, "missions.header")?,
+            has_description: self.clip_exists(player, "missions.description")?,
+            has_tooltips: self.clip_exists(player, "missions.tooltips")?,
+            has_reward: self.clip_exists(player, "reward")?,
+        })
+    }
+
+    fn read_root_frame<P: MoviePlayer>(&mut self, player: &mut P) -> Result<i32, MovieError> {
+        let val = player.get_variable(self.movie, "_root._currentframe")?;
+        self.avm_calls_total += 1;
+        Ok(match val {
+            AsValue::Number(n) if n.is_finite() => ow_core::num::trunc_i32_f64(n),
+            _ => -1,
+        })
+    }
+
+    fn clip_exists<P: MoviePlayer>(
+        &mut self,
+        player: &mut P,
+        path: &str,
+    ) -> Result<bool, MovieError> {
+        let val = player.get_variable(self.movie, &format!("{path}._name"))?;
+        self.avm_calls_total += 1;
+        Ok(!matches!(val, AsValue::Undefined | AsValue::Null))
+    }
+
+    fn set_var<P: MoviePlayer>(
+        &mut self,
+        player: &mut P,
+        path: &str,
+        value: AsValue,
+    ) -> Result<(), MovieError> {
+        player.set_variable(self.movie, path, value)?;
+        self.avm_calls_total += 1;
+        Ok(())
+    }
+
+    fn invoke_method<P: MoviePlayer>(
+        &mut self,
+        player: &mut P,
+        target: Option<&str>,
+        method: &str,
+        args: &[AsValue],
+    ) -> Result<AsValue, MovieError> {
+        let full = match target {
+            Some(prefix) => format!("{prefix}.{method}"),
+            None => method.to_string(),
+        };
+        let res = player.invoke(self.movie, &full, args)?;
+        self.avm_calls_total += 1;
+        Ok(res)
+    }
+}
+
 // ------------------------------------------------------------------------------------------------ unit tests
 
 #[cfg(test)]
@@ -5202,6 +6380,434 @@ mod tests {
             driver.avm_calls_total(),
             settled_calls,
             "identical reward item + idle ticks must issue 0 AVM1 calls"
+        );
+    }
+
+    /// Minimal synthetic `MoviePlayer` stub recording all variable writes and method invocations so
+    /// [`Bl2MissionTurnInDriver`] can be tested deterministically without external game packages.
+    struct StubTurnInPlayer {
+        root_frame: i32,
+        on_reward_page: bool,
+        vars: BTreeMap<String, AsValue>,
+        calls: Vec<(String, Vec<AsValue>)>,
+    }
+
+    impl StubTurnInPlayer {
+        fn new() -> Self {
+            Self {
+                root_frame: 6,
+                on_reward_page: false,
+                vars: BTreeMap::new(),
+                calls: Vec::new(),
+            }
+        }
+    }
+
+    impl MoviePlayer for StubTurnInPlayer {
+        fn load(&mut self, _movie: &MovieDescriptor) -> Result<MovieHandle, MovieError> {
+            Ok(MovieHandle::new(1))
+        }
+
+        fn close(&mut self, _handle: MovieHandle, _unload: bool) -> Result<(), MovieError> {
+            Ok(())
+        }
+
+        fn set_paused(&mut self, _handle: MovieHandle, _paused: bool) -> Result<(), MovieError> {
+            Ok(())
+        }
+
+        fn is_loaded(&self, _handle: MovieHandle) -> bool {
+            true
+        }
+
+        fn advance(
+            &mut self,
+            _handle: MovieHandle,
+            _delta_seconds: f32,
+        ) -> Result<ow_ui::movie::AdvanceReport, MovieError> {
+            Ok(ow_ui::movie::AdvanceReport::default())
+        }
+
+        fn invoke(
+            &mut self,
+            _handle: MovieHandle,
+            method: &str,
+            args: &[AsValue],
+        ) -> Result<AsValue, MovieError> {
+            self.calls.push((method.to_string(), args.to_vec()));
+            if method == "gotoAndPlay"
+                && let Some(AsValue::String(label)) = args.first()
+            {
+                if label == "reward" {
+                    self.on_reward_page = true;
+                    self.root_frame = 14;
+                } else {
+                    self.on_reward_page = false;
+                    self.root_frame = 6;
+                }
+            }
+            Ok(AsValue::Undefined)
+        }
+
+        fn get_variable(
+            &mut self,
+            _handle: MovieHandle,
+            path: &str,
+        ) -> Result<AsValue, MovieError> {
+            if path == "_root._currentframe" {
+                return Ok(AsValue::Number(f64::from(self.root_frame)));
+            }
+            if path == "reward._name" {
+                return Ok(if self.on_reward_page {
+                    AsValue::String("reward".to_string())
+                } else {
+                    AsValue::Undefined
+                });
+            }
+            if matches!(
+                path,
+                "missions._name"
+                    | "missions.header._name"
+                    | "missions.description._name"
+                    | "missions.tooltips._name"
+            ) {
+                return Ok(if !self.on_reward_page {
+                    AsValue::String(path.split('.').next().unwrap_or("missions").to_string())
+                } else {
+                    AsValue::Undefined
+                });
+            }
+            Ok(self.vars.get(path).cloned().unwrap_or(AsValue::Undefined))
+        }
+
+        fn set_variable(
+            &mut self,
+            _handle: MovieHandle,
+            path: &str,
+            value: AsValue,
+        ) -> Result<(), MovieError> {
+            self.vars.insert(path.to_string(), value);
+            Ok(())
+        }
+    }
+
+    fn synthetic_turnin_view() -> MissionTurnInView {
+        MissionTurnInView {
+            title: "Synth Locker Calibration".to_string(),
+            is_story: true,
+            level: 1,
+            difficulty: "normal".to_string(),
+            summary: "Retrieve the starter tool.".to_string(),
+            description: "Synthetic test briefing verifying two-page turn-in flow.".to_string(),
+            turn_in_giver: "Storage Locker".to_string(),
+            xp_reward: 75,
+            cash_reward: 15,
+            gear_reward: Some(MissionTurnInGearReward {
+                name: "Synth Sidearm".to_string(),
+                rarity_label: "Common".to_string(),
+                rarity_color_hex: "#FFFFFF".to_string(),
+                item_type: "Pistol".to_string(),
+                manufacturer: "SynthCo".to_string(),
+                level: 1,
+                stats: vec![
+                    ("Damage".to_string(), "12".to_string()),
+                    ("Accuracy".to_string(), "88.5".to_string()),
+                ],
+                special_text: Some("Synthetic test perk.".to_string()),
+                sell_value: 20,
+            }),
+            is_accept_vs_turnin: false,
+        }
+    }
+
+    #[test]
+    fn mission_turnin_state_machine_covers_turnin_rewards_cancel_accept_and_scroll_lifecycle() {
+        let mut state = MissionTurnInState::new();
+        assert_eq!(state.phase(), MissionTurnInPhase::Closed);
+        assert!(!state.is_open());
+        assert_eq!(state.on_confirm(), MissionTurnInAction::None);
+        assert_eq!(state.on_cancel(), MissionTurnInAction::None);
+        assert_eq!(state.on_inspect(), MissionTurnInAction::None);
+        assert!(!state.on_scroll(2));
+        assert!(state.fallback_overlay().is_none());
+
+        // 1. Full turn-in lifecycle: Closed -> ReviewTurnIn -> RewardsConfirm -> AcceptAndComplete -> Closed.
+        state.open_turn_in(synthetic_turnin_view());
+        assert_eq!(state.phase(), MissionTurnInPhase::ReviewTurnIn);
+        assert!(state.is_open());
+        assert!(state.on_scroll(3));
+        assert_eq!(state.scroll_line(), 3);
+        assert!(state.on_scroll(-10));
+        assert_eq!(state.scroll_line(), 0);
+        assert!(!state.on_scroll(-2));
+        let rev_overlay = state.fallback_overlay().expect("review fallback overlay");
+        assert_eq!(rev_overlay.phase, MissionTurnInPhase::ReviewTurnIn);
+        assert_eq!(rev_overlay.badge, "STORY MISSION");
+        assert_eq!(rev_overlay.tooltips, MISSION_TURNIN_TOOLTIPS_TURNIN);
+        assert_eq!(rev_overlay.turn_in_line.as_deref(), Some("Turn In: Storage Locker"));
+
+        assert_eq!(state.on_confirm(), MissionTurnInAction::AdvanceToRewards);
+        assert_eq!(state.phase(), MissionTurnInPhase::RewardsConfirm);
+        assert!(state.is_open());
+        // Escape on RewardsConfirm is strictly a no-op (confirmed live in MISSION_SCREEN.md).
+        assert_eq!(state.on_cancel(), MissionTurnInAction::None);
+        assert_eq!(state.phase(), MissionTurnInPhase::RewardsConfirm);
+        // [F] Inspect toggles inspect state when a gear reward exists.
+        assert_eq!(state.on_inspect(), MissionTurnInAction::InspectReward);
+        assert!(state.is_inspecting_reward());
+        assert_eq!(state.on_inspect(), MissionTurnInAction::InspectReward);
+        assert!(!state.is_inspecting_reward());
+        let rew_overlay = state.fallback_overlay().expect("rewards fallback overlay");
+        assert_eq!(rew_overlay.header, "MISSION COMPLETE!");
+        assert_eq!(rew_overlay.xp_text.as_deref(), Some("75 XP"));
+        assert_eq!(rew_overlay.cash_text.as_deref(), Some("$15"));
+        assert_eq!(rew_overlay.tooltips, MISSION_TURNIN_TOOLTIPS_REWARD_GEAR);
+        assert!(rew_overlay.gear_summary.as_deref().unwrap().contains("Synth Sidearm"));
+
+        assert_eq!(state.on_confirm(), MissionTurnInAction::AcceptAndComplete);
+        assert_eq!(state.phase(), MissionTurnInPhase::Closed);
+        assert!(!state.is_open());
+
+        // 2. Cancel from ReviewTurnIn closes without committing.
+        state.open_turn_in(synthetic_turnin_view());
+        assert_eq!(state.on_cancel(), MissionTurnInAction::Cancel);
+        assert_eq!(state.phase(), MissionTurnInPhase::Closed);
+
+        // 3. Accept/offer mode closes directly on confirm with AcceptAndComplete.
+        let mut offer = synthetic_turnin_view();
+        offer.is_story = false;
+        offer.gear_reward = None;
+        state.open_accept(offer);
+        assert_eq!(state.phase(), MissionTurnInPhase::ReviewTurnIn);
+        assert!(state.view().unwrap().is_accept_vs_turnin);
+        let offer_overlay = state.fallback_overlay().expect("offer overlay");
+        assert_eq!(offer_overlay.badge, "OPTIONAL MISSION");
+        assert_eq!(offer_overlay.tooltips, MISSION_TURNIN_TOOLTIPS_ACCEPT);
+        assert_eq!(state.on_confirm(), MissionTurnInAction::AcceptAndComplete);
+        assert_eq!(state.phase(), MissionTurnInPhase::Closed);
+    }
+
+    #[test]
+    fn bl2_mission_turnin_driver_drives_both_pages_and_has_zero_idle_avm_churn() {
+        let mut player = StubTurnInPlayer::new();
+        let mut driver = Bl2MissionTurnInDriver::new(MovieHandle::new(1));
+        let boot = driver.boot(&mut player).expect("stub boot");
+        assert!(driver.is_booted());
+        assert!(boot.has_missions && boot.has_header && boot.has_description && boot.has_tooltips);
+
+        let mut state = MissionTurnInState::new();
+        state.open_turn_in(synthetic_turnin_view());
+        assert!(driver.sync(&mut player, &state).expect("sync review"));
+        assert_eq!(driver.synced_phase(), MissionTurnInPhase::ReviewTurnIn);
+        assert_eq!(
+            player.vars.get("missions.header.description.text"),
+            Some(&AsValue::String("Synth Locker Calibration".to_string()))
+        );
+        assert_eq!(
+            player.vars.get("missions.OptionalRequired.textField.htmlText"),
+            Some(&AsValue::String("STORY MISSION".to_string()))
+        );
+        assert_eq!(
+            player.vars.get("missions.tooltips.text"),
+            Some(&AsValue::String(MISSION_TURNIN_TOOLTIPS_TURNIN.to_string()))
+        );
+        assert_eq!(
+            player.vars.get("missions.reward_weap._visible"),
+            Some(&AsValue::Bool(true))
+        );
+        assert!(player.calls.iter().any(|(m, a)| {
+            m == "SetLevelAndDifficulty"
+                && a == &[
+                    AsValue::String("LEVEL: 1".to_string()),
+                    AsValue::String("normal".to_string()),
+                ]
+        }));
+        assert!(player.calls.iter().any(|(m, a)| {
+            m == "SetRewardsTotalCredits" && a == &[AsValue::Number(15.0)]
+        }));
+        assert!(player.calls.iter().any(|(m, a)| {
+            m == "SetRewardsXP" && a == &[AsValue::String("75 XP".to_string())]
+        }));
+
+        // Settle, then confirm 0 AVM1 churn on idle ticks.
+        for _ in 0..usize::from(MISSION_TURNIN_SETTLE_FRAMES) + 2 {
+            assert!(driver.tick(&mut player, &state, 1.0 / 30.0).unwrap());
+        }
+        assert!(!driver.needs_settle_frames());
+        let settled_calls = driver.avm_calls_total();
+        for _ in 0..5 {
+            assert!(driver.tick(&mut player, &state, 1.0 / 30.0).unwrap());
+            assert!(driver.sync(&mut player, &state).unwrap());
+        }
+        assert_eq!(
+            driver.avm_calls_total(),
+            settled_calls,
+            "idle review ticks must issue 0 AVM1 calls"
+        );
+
+        // Advance to RewardsConfirm page and verify live ORACLE-LIVE-2 reward page writes.
+        assert_eq!(state.on_confirm(), MissionTurnInAction::AdvanceToRewards);
+        assert!(driver.sync(&mut player, &state).expect("sync rewards"));
+        assert_eq!(driver.synced_phase(), MissionTurnInPhase::RewardsConfirm);
+        assert_eq!(
+            player.vars.get("reward.rewardsHeader.text"),
+            Some(&AsValue::String("MISSION COMPLETE!".to_string()))
+        );
+        assert_eq!(
+            player.vars.get("reward.missionTitle.text"),
+            Some(&AsValue::String("Synth Locker Calibration".to_string()))
+        );
+        assert_eq!(
+            player.vars.get("reward.rewards.text"),
+            Some(&AsValue::String("REWARDS".to_string()))
+        );
+        assert_eq!(
+            player.vars.get("reward.xpReward.text"),
+            Some(&AsValue::String("75 XP".to_string()))
+        );
+        assert_eq!(
+            player.vars.get("reward.tooltips.text"),
+            Some(&AsValue::String(
+                MISSION_TURNIN_TOOLTIPS_REWARD_GEAR.to_string()
+            ))
+        );
+        assert!(player.calls.iter().any(|(m, a)| {
+            m == "reward.SetNumItemChoices" && a == &[AsValue::Number(1.0)]
+        }));
+
+        // Complete and close.
+        assert_eq!(state.on_confirm(), MissionTurnInAction::AcceptAndComplete);
+        assert!(driver.sync(&mut player, &state).expect("sync closed"));
+        assert_eq!(driver.synced_phase(), MissionTurnInPhase::Closed);
+        assert_eq!(player.vars.get("_root._visible"), Some(&AsValue::Bool(false)));
+    }
+
+    #[test]
+    #[ignore = "reads installed Borderlands 2 packages and boots UI_Mission.MissionInterface in Ruffle"]
+    fn real_install_mission_turnin_interface_extracts_and_boots_in_ruffle() {
+        use std::path::PathBuf;
+
+        let game_root = std::env::var_os("OPENWILLOW_BL2")
+            .or_else(|| std::env::var_os("OW_BL2_ROOT"))
+            .or_else(|| std::env::var_os("OW_GAME_DIR"))
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .or_else(|| {
+                [
+                    PathBuf::from(
+                        r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2",
+                    ),
+                    PathBuf::from(
+                        r"D:\SteamLibrary\steamapps\common\Borderlands 2",
+                    ),
+                ]
+                .into_iter()
+                .find(|p| p.is_dir())
+            })
+            .expect("Borderlands 2 install directory not found");
+
+        let bundle = prepare_mission_turnin_swf_bundle(&game_root)
+            .expect("prepare_mission_turnin_swf_bundle must extract UI_Mission.MissionInterface");
+        assert!(
+            bundle.mission_swf.starts_with(b"FWS"),
+            "converted UI_Mission.MissionInterface must be uncompressed FWS"
+        );
+        assert!(
+            bundle
+                .virtual_assets
+                .contains_key(SHARED_WILLOW_MISSION_VIRTUAL_PATH),
+            "bundle must stage deferred SharedWillowMission library"
+        );
+        println!(
+            "EXTRACTED UI_Mission.MissionInterface: swf_bytes={} virtual_assets={} imports={:?}",
+            bundle.mission_swf.len(),
+            bundle.virtual_assets.len(),
+            bundle.imported_movies
+        );
+
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load_with_virtual_assets(
+                &MovieDescriptor::new(MISSION_INTERFACE_VIRTUAL_PATH, bundle.mission_swf),
+                bundle.virtual_assets,
+            )
+            .expect("load real UI_Mission.MissionInterface in Ruffle");
+
+        let mut driver = Bl2MissionTurnInDriver::new(handle);
+        let boot = driver
+            .boot(&mut player)
+            .expect("boot UI_Mission.MissionInterface");
+        println!("BOOT REPORT: {boot:?}");
+        assert!(driver.is_booted());
+
+        // Page 1: ReviewTurnIn (`missions` clip on frame 6).
+        let mut state = MissionTurnInState::new();
+        state.open_turn_in(synthetic_turnin_view());
+        assert!(driver.sync(&mut player, &state).expect("sync review page"));
+        let review_frame = player
+            .get_variable(handle, "_root._currentframe")
+            .expect("review frame");
+        let title_val = player
+            .get_variable(handle, "missions.header.description.text")
+            .expect("title text");
+        let tip_val = player
+            .get_variable(handle, "missions.tooltips.text")
+            .expect("tooltips text");
+        println!(
+            "PAGE 1 (ReviewTurnIn): frame={review_frame:?} title={title_val:?} tips={tip_val:?}"
+        );
+        assert_eq!(
+            title_val,
+            AsValue::String("Synth Locker Calibration".to_string())
+        );
+
+        // Page 2: RewardsConfirm (`reward` clip imported from SharedWillowMission).
+        assert_eq!(state.on_confirm(), MissionTurnInAction::AdvanceToRewards);
+        assert!(driver.sync(&mut player, &state).expect("sync rewards page"));
+        let reward_frame = player
+            .get_variable(handle, "_root._currentframe")
+            .expect("reward frame");
+        let reward_name = player
+            .get_variable(handle, "reward._name")
+            .expect("reward._name");
+        let reward_hdr = player
+            .get_variable(handle, "reward.rewardsHeader.text")
+            .expect("reward header");
+        let reward_title = player
+            .get_variable(handle, "reward.missionTitle.text")
+            .expect("reward missionTitle");
+        let reward_xp = player
+            .get_variable(handle, "reward.xpReward.text")
+            .expect("reward xpReward");
+        println!(
+            "PAGE 2 (RewardsConfirm): frame={reward_frame:?} reward._name={reward_name:?} hdr={reward_hdr:?} title={reward_title:?} xp={reward_xp:?}"
+        );
+        assert!(
+            !matches!(reward_name, AsValue::Undefined | AsValue::Null),
+            "SharedWillowMission reward clip must instantiate in Ruffle, got {reward_name:?}"
+        );
+        assert_eq!(
+            reward_hdr,
+            AsValue::String("MISSION COMPLETE!".to_string())
+        );
+        assert_eq!(
+            reward_title,
+            AsValue::String("Synth Locker Calibration".to_string())
+        );
+        assert_eq!(reward_xp, AsValue::String("75 XP".to_string()));
+
+        // Settle and verify 0 AVM1 churn on idle ticks.
+        for _ in 0..usize::from(MISSION_TURNIN_SETTLE_FRAMES) + 2 {
+            assert!(driver.tick(&mut player, &state, 1.0 / 30.0).unwrap());
+        }
+        let settled = driver.avm_calls_total();
+        for _ in 0..4 {
+            assert!(driver.tick(&mut player, &state, 1.0 / 30.0).unwrap());
+        }
+        assert_eq!(
+            driver.avm_calls_total(),
+            settled,
+            "real UI_Mission.MissionInterface idle ticks must issue 0 AVM1 calls"
         );
     }
 }
