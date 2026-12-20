@@ -47,12 +47,10 @@ pub const SM3_SHADERS_ENV: &str = "OPENWILLOW_SM3_SHADERS";
 /// + `Menumap` parity validation; set `OPENWILLOW_SM3_SHADERS=0` to opt out to Wave 8 WGSL).
 pub const SM3_SHADERS_DEFAULT_ENABLED: bool = true;
 
-/// Returns whether runtime SM3->WGSL shaders are enabled according to [`SM3_SHADERS_ENV`].
-pub fn sm3_shaders_enabled_from_env() -> bool {
-    let Some(raw) = std::env::var_os(SM3_SHADERS_ENV) else {
-        return SM3_SHADERS_DEFAULT_ENABLED;
-    };
-    let Some(text) = raw.to_str() else {
+/// Parses an optional [`SM3_SHADERS_ENV`] string value, defaulting to
+/// [`SM3_SHADERS_DEFAULT_ENABLED`] when unset or unrecognized.
+pub fn parse_sm3_shaders_env_value(raw: Option<&str>) -> bool {
+    let Some(text) = raw else {
         return SM3_SHADERS_DEFAULT_ENABLED;
     };
     match text.trim().to_ascii_lowercase().as_str() {
@@ -60,6 +58,12 @@ pub fn sm3_shaders_enabled_from_env() -> bool {
         "0" | "off" | "false" | "no" => false,
         _ => SM3_SHADERS_DEFAULT_ENABLED,
     }
+}
+
+/// Returns whether runtime SM3->WGSL shaders are enabled according to [`SM3_SHADERS_ENV`].
+pub fn sm3_shaders_enabled_from_env() -> bool {
+    let raw = std::env::var_os(SM3_SHADERS_ENV);
+    parse_sm3_shaders_env_value(raw.as_deref().and_then(|s| s.to_str()))
 }
 
 /// Render pass classification for SM3 runtime pipeline state selection (mirrors `render::Pass`
@@ -1881,7 +1885,6 @@ impl Sm3RuntimeScene {
             ) else {
                 continue;
             };
-            total_arena_bytes = next_arena_bytes;
             let use_raw_sky = matches!(
                 eff_policy,
                 Sm3LightPolicy::DirectionalTextureLm | Sm3LightPolicy::DirectionalVertexLm
@@ -1894,7 +1897,7 @@ impl Sm3RuntimeScene {
                 is_sky: input.pass == Sm3PassKind::Sky,
                 two_sided_sign: 1.0,
             };
-            pending.push(PendingDraw {
+            let base_draw = PendingDraw {
                 batch_index: input.batch_index,
                 is_additive_sun: false,
                 pipeline: compiled_pipe,
@@ -1906,12 +1909,9 @@ impl Sm3RuntimeScene {
                 batch_uniforms,
                 arena_offset,
                 uniform_bytes,
-            });
-            bound_batches += 1;
-            if let Some(m) = input.material_index {
-                bound_mat_indices.insert(m);
-            }
+            };
 
+            let mut sun_draw: Option<(PendingDraw, usize)> = None;
             if (use_raw_sky || unlit_plus_sun)
                 && matches!(input.pass, Sm3PassKind::Opaque | Sm3PassKind::Masked)
                 && let Some(sun_ref) = select_additive_sun_ps_ref(
@@ -1948,14 +1948,14 @@ impl Sm3RuntimeScene {
                 if let Some((_, _, _, sun_ub)) = sm3_constants_layout(&sun_ps)
                     && (sun_ub as u64) <= max_uniform_binding_size
                     && let Some((sun_off, next_sun_arena)) = (if sun_ub > 0 {
-                        align_up(total_arena_bytes, min_align).and_then(|off| {
+                        align_up(next_arena_bytes, min_align).and_then(|off| {
                             align_up(sun_ub, min_align)
                                 .and_then(|span| off.checked_add(span))
                                 .filter(|&next| (next as u64) <= max_buffer_size)
                                 .map(|next| (off, next))
                         })
                     } else {
-                        Some((0, total_arena_bytes))
+                        Some((0, next_arena_bytes))
                     })
                     && let Some(sun_pipe) = pipeline_cache.get_or_build(
                         device,
@@ -1984,22 +1984,43 @@ impl Sm3RuntimeScene {
                         &mut resolve_cached_view,
                     )
                 {
-                    total_arena_bytes = next_sun_arena;
-                    pending.push(PendingDraw {
-                        batch_index: input.batch_index,
-                        is_additive_sun: true,
-                        pipeline: sun_pipe,
-                        sampler_group: sun_smp,
-                        light_attenuation_rebind: sun_la_rebind,
-                        compiled_ps: sun_ps,
-                        uniform_expressions: shader_map.uniform_expressions.clone(),
-                        material_data: sm3_data.clone(),
-                        batch_uniforms,
-                        arena_offset: sun_off,
-                        uniform_bytes: sun_ub,
-                    });
-                    additive_sun_batches += 1;
+                    sun_draw = Some((
+                        PendingDraw {
+                            batch_index: input.batch_index,
+                            is_additive_sun: true,
+                            pipeline: sun_pipe,
+                            sampler_group: sun_smp,
+                            light_attenuation_rebind: sun_la_rebind,
+                            compiled_ps: sun_ps,
+                            uniform_expressions: shader_map.uniform_expressions.clone(),
+                            material_data: sm3_data.clone(),
+                            batch_uniforms,
+                            arena_offset: sun_off,
+                            uniform_bytes: sun_ub,
+                        },
+                        next_sun_arena,
+                    ));
                 }
+            }
+
+            // Atomic commit for `unlit_plus_sun`: never emit a `NoLightMap` basepass without its
+            // paired `AdditiveSun` pass (otherwise the batch would drop all directional sunlight;
+            // skip and fall back cleanly to Wave 8 instead).
+            if unlit_plus_sun && sun_draw.is_none() {
+                continue;
+            }
+
+            total_arena_bytes = sun_draw
+                .as_ref()
+                .map_or(next_arena_bytes, |(_, next_sun)| *next_sun);
+            pending.push(base_draw);
+            bound_batches += 1;
+            if let Some(m) = input.material_index {
+                bound_mat_indices.insert(m);
+            }
+            if let Some((sun_item, _)) = sun_draw {
+                pending.push(sun_item);
+                additive_sun_batches += 1;
             }
         }
 
@@ -3223,5 +3244,23 @@ mod tests {
         frame.receive_dynamic_shadows = false;
         pack_sm3_constants(&sun_ps, &exprs, &mat, &frame, &Sm3BatchUniforms::default(), &mut buf);
         assert_eq!(u32::from_le_bytes(buf[32..36].try_into().unwrap()), 0);
+    }
+
+    #[test]
+    fn sm3_env_flag_defaults_enabled_and_honors_opt_out_values() {
+        assert!(SM3_SHADERS_DEFAULT_ENABLED);
+        assert!(parse_sm3_shaders_env_value(None));
+        for on_val in ["1", "on", "ON", "true", " True ", "yes", "unknown_value"] {
+            assert!(
+                parse_sm3_shaders_env_value(Some(on_val)),
+                "expected {on_val:?} to evaluate true"
+            );
+        }
+        for off_val in ["0", "off", "OFF", "false", " False ", "no", "NO"] {
+            assert!(
+                !parse_sm3_shaders_env_value(Some(off_val)),
+                "expected {off_val:?} to evaluate false"
+            );
+        }
     }
 }

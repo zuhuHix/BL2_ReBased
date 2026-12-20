@@ -4924,6 +4924,8 @@ mod tests {
         assert!(should_apply_initial_on_load("Glacial_P"));
         assert!(should_apply_initial_on_load("Menumap"));
         assert!(should_apply_initial_on_load("menumap.upk"));
+        assert_eq!(initial_cycle_fraction_for_map("Menumap"), 0.0);
+        assert_eq!(initial_cycle_fraction_for_map("menumap.upk"), 0.0);
         assert!((cycle.initial_time_for_map("Glacial_P") - 200.0 * GLACIAL_INITIAL_CYCLE_FRACTION).abs() < 1e-4);
 
         // Daytime sample at t = 0.0: bright sun, BuildingLights OFF, aurora OFF, moon_time 0.0.

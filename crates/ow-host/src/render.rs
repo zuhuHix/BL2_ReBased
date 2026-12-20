@@ -727,7 +727,8 @@ fn la_reconstruct_world(coord: vec2<i32>, depth: f32, size: vec2<f32>) -> vec3<f
     let ndc_x = uv.x * 2.0 - 1.0;
     let ndc_y = 1.0 - uv.y * 2.0;
     let hw = la_u.inv_view_proj * vec4<f32>(ndc_x, ndc_y, depth, 1.0);
-    return hw.xyz / max(abs(hw.w), 1e-6) * sign(hw.w);
+    let w_sign = select(-1.0, 1.0, hw.w >= 0.0);
+    return hw.xyz / max(abs(hw.w), 1e-6) * w_sign;
 }
 
 @fragment
@@ -2788,15 +2789,19 @@ fn light_attenuation_uniform_bytes(
     size: (u32, u32),
     shadow_params: [f32; 4],
 ) -> Vec<u8> {
+    let safe_mat = |m: &Mat4| {
+        if m.cols.iter().flatten().all(|v| v.is_finite()) { *m } else { Mat4::IDENTITY }
+    };
     let eye = if eye.iter().all(|c| c.is_finite()) { eye } else { [0.0; 3] };
     let sun = if sun_dir.iter().all(|c| c.is_finite()) { sun_dir } else { [0.0, 0.0, 1.0] };
+    let sp = shadow_params.map(|v| if v.is_finite() { v } else { 0.0 });
     let mut out = Vec::with_capacity(LIGHT_ATTENUATION_UNIFORM_BYTES as usize);
-    matrix_bytes(inv_view_proj, &mut out);
-    matrix_bytes(shadow_view_proj, &mut out);
+    matrix_bytes(&safe_mat(inv_view_proj), &mut out);
+    matrix_bytes(&safe_mat(shadow_view_proj), &mut out);
     let rows: [[f32; 4]; 3] = [
         [eye[0], eye[1], eye[2], size.0 as f32],
         [sun[0], sun[1], sun[2], size.1 as f32],
-        shadow_params,
+        sp,
     ];
     for row in rows {
         for v in row {
@@ -10720,6 +10725,7 @@ impl SceneRenderer {
             }
 
             if let Some(target) = self.light_attenuation_target.as_ref() {
+                let mut resolved = false;
                 if ran_depth_prepass
                     && shadow_active
                     && let Some(inv_vp) = inv_vp_opt
@@ -10781,8 +10787,10 @@ impl SceneRenderer {
                         lapass.set_pipeline(&self.shared_resources.light_attenuation_pipeline);
                         lapass.set_bind_group(0, &la_bg, &[]);
                         lapass.draw(0..3, 0..1);
+                        resolved = true;
                     }
-                } else {
+                }
+                if !resolved {
                     let _clear_la = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("light_attenuation_clear"),
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -17022,13 +17030,16 @@ mod perf_gpu_tests {
         assert_eq!(bytes.len(), LIGHT_ATTENUATION_UNIFORM_BYTES as usize);
         let bad_eye = [f32::NAN, 0.0, 0.0];
         let bad_sun = [f32::INFINITY, 0.0, 0.0];
+        let bad_params = [f32::NAN, f32::NEG_INFINITY, 0.0, 1.0];
+        let mut bad_mat = Mat4::IDENTITY;
+        bad_mat.cols[0][0] = f32::NAN;
         let nonfinite = light_attenuation_uniform_bytes(
-            &Mat4::IDENTITY,
-            &Mat4::IDENTITY,
+            &bad_mat,
+            &bad_mat,
             bad_eye,
             bad_sun,
             small_size,
-            shadow_params,
+            bad_params,
         );
         assert_eq!(nonfinite.len(), LIGHT_ATTENUATION_UNIFORM_BYTES as usize);
         for chunk in nonfinite.chunks_exact(4) {
