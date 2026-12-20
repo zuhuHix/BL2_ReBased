@@ -586,6 +586,28 @@ pub struct PlayDrawer {
     pub(super) fov_deg: f64,
     /// The target format, for screenshots that draw the arms too.
     pub(super) format: Option<wgpu::TextureFormat>,
+    /// Live screen-space `Part_VoG_Echo` Angel/Lilith hologram state synced from active dialog /
+    /// ECHO calls (Wave 5 P5-01 / P5-19).
+    pub(super) angel_vog_state: crate::angel_vog::AngelVogState,
+    /// Optional cooked `Part_VoG_Echo` textures & material params extracted from BL2 packages.
+    pub(super) angel_vog_assets: Option<ow_assets::vog_assets::VogEchoAssets>,
+    /// Translucent WGSL screen-space `Part_VoG_Echo` hologram render pass encoded right after
+    /// postprocess/3D scene and right before HUD/UI overlays (Wave 5 P5-01 / P5-19).
+    pub(super) angel_vog_pass: Option<crate::angel_vog::AngelVogPass>,
+    /// Most recent live [`HostUserOptions`] applied to `audio` (4-bus volumes) and `fov_deg`.
+    pub(super) user_options: crate::pause_movie::HostUserOptions,
+    /// Monotonic revision of the last [`HostUserOptions`] applied from the Wave 5 bridge channel.
+    pub(super) last_applied_options_rev: u64,
+    /// Live Aim Down Sights blend (`0.0..=1.0`) from `Snapshot::active_ads_blend`.
+    pub(super) active_ads_blend: f32,
+    /// Live player sprint state from `Snapshot::player_sprinting`.
+    pub(super) player_sprinting: bool,
+    /// Previous frame's `PhaselockOrb::remaining` (s) used to detect early target kills when no
+    /// explicit bridge kill event arrived (**UNVERIFIED**).
+    pub(super) last_phaselock_orb_remaining: f32,
+    /// Opened loot container IDs already emitted through `VfxState::spawn_loot_open_fx` so each
+    /// container open triggers dust/shimmer exactly once (**UNVERIFIED**).
+    pub(super) opened_container_vfx_ids: std::collections::BTreeSet<u32>,
 }
 
 impl PlayDrawer {
@@ -754,6 +776,15 @@ impl PlayDrawer {
             status_vfx_accum: 0.0,
             fov_deg: PLAY_DEFAULT_FOV_DEG,
             format: None,
+            angel_vog_state: crate::angel_vog::AngelVogState::new(),
+            angel_vog_assets: None,
+            angel_vog_pass: None,
+            user_options: crate::pause_movie::HostUserOptions::default(),
+            last_applied_options_rev: 0,
+            active_ads_blend: 0.0,
+            player_sprinting: false,
+            last_phaselock_orb_remaining: 0.0,
+            opened_container_vfx_ids: std::collections::BTreeSet::new(),
         }
     }
 
@@ -1285,10 +1316,117 @@ impl PlayDrawer {
     }
 
     /// Attaches a live-play [`PlayAudioBridge`] driven from [`PlayDrawer::snapshot`] (lane A3).
-    pub fn with_audio(mut self, audio: PlayAudioBridge) -> PlayDrawer {
+    pub fn with_audio(mut self, mut audio: PlayAudioBridge) -> PlayDrawer {
+        if self.last_applied_options_rev > 0 {
+            audio.apply_user_options(&self.user_options);
+        }
         self.report.borrow_mut().audio = Some(audio.stats());
         self.audio = Some(audio);
         self
+    }
+
+    /// Attaches pre-extracted cooked `Part_VoG_Echo` assets for [`AngelVogPass`] (Wave 5 P5-01 / P5-19).
+    pub fn with_angel_vog_assets(
+        mut self,
+        assets: Option<ow_assets::vog_assets::VogEchoAssets>,
+    ) -> PlayDrawer {
+        if let Some(ref a) = assets {
+            self.angel_vog_state.apply_assets(a);
+        }
+        self.angel_vog_assets = assets;
+        self
+    }
+
+    /// Read-only view of the live screen-space `Part_VoG_Echo` Angel/Lilith hologram state.
+    pub fn angel_vog_state(&self) -> &crate::angel_vog::AngelVogState {
+        &self.angel_vog_state
+    }
+
+    /// Read-only view of the attached `AngelVogPass` GPU renderer, if attached.
+    pub fn angel_vog_pass(&self) -> Option<&crate::angel_vog::AngelVogPass> {
+        self.angel_vog_pass.as_ref()
+    }
+
+    /// Attaches initial [`HostUserOptions`] and applies them live to FOV and 4-bus audio volumes
+    /// (Wave 5 P5-04 / P5-13 / P5-19).
+    pub fn with_user_options(mut self, options: crate::pause_movie::HostUserOptions) -> PlayDrawer {
+        self.apply_user_options(&options);
+        self
+    }
+
+    /// Applies sanitized [`HostUserOptions`] live onto 4-bus audio volumes (`audio.apply_user_options`),
+    /// horizontal FOV (`self.fov_deg`), and `ActionBridge::set_user_options` (Wave 5 P5-04 / P5-13 / P5-19).
+    pub fn apply_user_options(&mut self, options: &crate::pause_movie::HostUserOptions) {
+        let sanitized = options.sanitized();
+        self.user_options = sanitized;
+        self.fov_deg = f64::from(sanitized.fov_deg).clamp(MIN_FOV_DEG, MAX_FOV_DEG);
+        if let Some(audio) = self.audio.as_mut() {
+            audio.apply_user_options(&sanitized);
+        }
+        if let Some(bridge) = self.action_bridge.as_ref() {
+            bridge.set_user_options(&sanitized);
+        }
+        if self.last_applied_options_rev == 0 {
+            self.last_applied_options_rev = 1;
+        }
+    }
+
+    /// Resolves authoritative scoped-vs-reflex ADS handoff using
+    /// [`LoadoutVisuals::active_scoped_ads_handoff`] when 3D weapon slots are assembled so reflex
+    /// optics (`bScoped = false`, e.g. `Pistol_Scope_Dahl`, `SG_Scope_Torgue`) keep the 3D weapon
+    /// viewmodel visible at full ADS with no sniper scope overlay, while magnifying scopes
+    /// (`bScoped = true`) fade across `0.72..=0.92` and hide the viewmodel at `0.827`
+    /// (Wave 5A P5-03 / P5-19).
+    pub(super) fn resolve_scoped_ads_handoff(&self) -> (Option<ScopeOverlayState>, bool) {
+        let modal_open = self.front_end_menu.is_some()
+            || self.inventory_ui.is_some()
+            || self.vendor_ui.is_some()
+            || self.pause_menu.is_some()
+            || self.fast_travel_menu.is_some()
+            || self.boss_intro_card.is_some()
+            || self.matinee_director_camera.is_some()
+            || self.driving_vehicle_hud.is_some();
+        if modal_open {
+            return (None, self.hide_viewmodel_for_scope);
+        }
+        let Some(weapons) = self.weapons.as_ref().filter(|w| w.slot_count() > 0) else {
+            return (self.scope_overlay, self.hide_viewmodel_for_scope);
+        };
+        let handoff = weapons.active_scoped_ads_handoff();
+        if !handoff.is_scoped {
+            // Iron sights or reflex optics (`bScoped = false`): never trigger magnifying sniper
+            // scope overlay and never hide the 3D weapon viewmodel for scope zoom!
+            return (None, false);
+        }
+        let blend = if self.active_ads_blend.is_finite() {
+            self.active_ads_blend.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let alpha = handoff.scope_overlay_alpha(blend);
+        let hide_vm = handoff.should_hide_viewmodel(blend);
+        let scope_overlay = (alpha > 0.01).then(|| {
+            if let Some(mut existing) = self.scope_overlay {
+                existing.alpha = alpha;
+                existing
+            } else {
+                let mfr = self
+                    .loadout_hud
+                    .as_ref()
+                    .map(|h| h.manufacturer.as_str())
+                    .unwrap_or("");
+                let base_fov = self.fov_deg.clamp(MIN_FOV_DEG, MAX_FOV_DEG) as f32;
+                let end_fov = handoff.zoomed_end_fov_deg.clamp(5.0, base_fov);
+                ScopeOverlayState {
+                    alpha,
+                    zoom_magnification: (base_fov / end_fov).clamp(1.0, 16.0),
+                    style: crate::overlay::ScopeReticleStyle::from_manufacturer(mfr),
+                    element_rgb: None,
+                    ammo_ratio: 1.0,
+                }
+            }
+        });
+        (scope_overlay, hide_vm)
     }
 
     /// Attaches a pre-spawned background [`crate::story_actors::StoryCastLoadHandle`] so cooked 3D
@@ -1794,52 +1932,54 @@ impl PlayDrawer {
         let _ = self.sync_frame_dynamic_lights(queue, view.eye);
         let _ = self.sync_camera_post_process(view.eye);
         let active_world_discovery = self.active_world_discovery();
-        let renderer = self.renderer.as_mut().ok_or("the scene is not attached")?;
-        if !self.pending_door_updates.is_empty() {
-            for u in self.pending_door_updates.drain(..) {
-                renderer.update_placement_transform(queue, &u.key, u.world_matrix);
+        {
+            let renderer = self.renderer.as_mut().ok_or("the scene is not attached")?;
+            if !self.pending_door_updates.is_empty() {
+                for u in self.pending_door_updates.drain(..) {
+                    renderer.update_placement_transform(queue, &u.key, u.world_matrix);
+                }
             }
-        }
-        if !self.pending_loot_updates.is_empty() {
-            for u in self.pending_loot_updates.drain(..) {
-                renderer.update_placement_transform(queue, &u.key, u.world_matrix);
+            if !self.pending_loot_updates.is_empty() {
+                for u in self.pending_loot_updates.drain(..) {
+                    renderer.update_placement_transform(queue, &u.key, u.world_matrix);
+                }
             }
-        }
-        if let Some(updated_slots) = self.pending_loadout_sync.take() {
-            let scene_fmt = renderer.scene_color_format();
-            if self.weapons.is_none() && !updated_slots.is_empty() {
-                self.weapons = Some(LoadoutVisuals::new(Vec::new()));
-            }
-            if let Some(weapons) = &mut self.weapons
-                && (self.weapon_builder.is_some() || !self.prewarmed_weapon_slots.is_empty())
-            {
-                let prewarmed = &mut self.prewarmed_weapon_slots;
-                let builder = &mut self.weapon_builder;
-                weapons.sync_slots(&updated_slots, device, queue, scene_fmt, &mut |idx, slot| {
-                    let wanted = crate::viewmodel::WeaponVisualKey::from_slot(slot);
-                    if let Some(pos) = prewarmed
-                        .iter()
-                        .position(|v| v.key.as_ref() == Some(&wanted))
-                    {
-                        return Ok(prewarmed.remove(pos));
-                    }
-                    if let Some(b) = builder.as_mut() {
-                        b(idx, slot)
+            if let Some(updated_slots) = self.pending_loadout_sync.take() {
+                let scene_fmt = renderer.scene_color_format();
+                if self.weapons.is_none() && !updated_slots.is_empty() {
+                    self.weapons = Some(LoadoutVisuals::new(Vec::new()));
+                }
+                if let Some(weapons) = &mut self.weapons
+                    && (self.weapon_builder.is_some() || !self.prewarmed_weapon_slots.is_empty())
+                {
+                    let prewarmed = &mut self.prewarmed_weapon_slots;
+                    let builder = &mut self.weapon_builder;
+                    weapons.sync_slots(&updated_slots, device, queue, scene_fmt, &mut |idx, slot| {
+                        let wanted = crate::viewmodel::WeaponVisualKey::from_slot(slot);
+                        if let Some(pos) = prewarmed
+                            .iter()
+                            .position(|v| v.key.as_ref() == Some(&wanted))
+                        {
+                            return Ok(prewarmed.remove(pos));
+                        }
+                        if let Some(b) = builder.as_mut() {
+                            b(idx, slot)
+                        } else {
+                            Err("no dynamic weapon builder configured".to_string())
+                        }
+                    });
+                    if weapons.slot_count() == 0 {
+                        if let Some(arms) = &mut self.arms {
+                            arms.set_unarmed(true);
+                        }
                     } else {
-                        Err("no dynamic weapon builder configured".to_string())
-                    }
-                });
-                if weapons.slot_count() == 0 {
-                    if let Some(arms) = &mut self.arms {
-                        arms.set_unarmed(true);
-                    }
-                } else {
-                    if let Some(slot_idx) = self.pending_active_slot {
-                        weapons.set_active(slot_idx);
-                    }
-                    if let Some(arms) = &mut self.arms {
-                        arms.set_unarmed(false);
-                        arms.set_weapon_family(weapons.active_family());
+                        if let Some(slot_idx) = self.pending_active_slot {
+                            weapons.set_active(slot_idx);
+                        }
+                        if let Some(arms) = &mut self.arms {
+                            arms.set_unarmed(false);
+                            arms.set_weapon_family(weapons.active_family());
+                        }
                     }
                 }
             }
@@ -1849,6 +1989,9 @@ impl PlayDrawer {
         let combat_viewmodel_pose = self.combat_viewmodel_pose;
         let has_3d_viewmodel =
             self.arms.is_some() || self.weapons.as_ref().is_some_and(|w| w.slot_count() > 0);
+        let (resolved_scope_overlay, resolved_scope_hide_vm) = self.resolve_scoped_ads_handoff();
+        let boss_intro_active_for_shot = self.boss_intro_card.is_some();
+        let renderer = self.renderer.as_mut().ok_or("the scene is not attached")?;
         let maya_elapsed_secs = self.vfx_sim_time.as_secs_f32();
         let maya_stage_config = self.maya_stage_config;
         let (
@@ -1868,6 +2011,8 @@ impl PlayDrawer {
             weapon_builder,
             thumb_weapon_builder,
             gear_builder,
+            angel_vog_pass,
+            angel_vog_state,
         ) = (
             &mut self.arms,
             &mut self.weapons,
@@ -1885,6 +2030,8 @@ impl PlayDrawer {
             &mut self.weapon_builder,
             &mut self.thumb_weapon_builder,
             &mut self.gear_builder,
+            &mut self.angel_vog_pass,
+            &self.angel_vog_state,
         );
         let has_ui = ui.as_ref().is_some_and(WindowedUiLayer::has_active_movies);
         let has_hud_ui = ui.as_ref().is_some_and(WindowedUiLayer::has_active_hud_movies);
@@ -1976,7 +2123,7 @@ impl PlayDrawer {
         let rerez_visual = self.rerez_visual;
         let menu_podium_avatar = self.menu_podium_avatar;
         let active_podium_class = self.active_podium_class;
-        let scope_overlay = self.scope_overlay;
+        let scope_overlay = resolved_scope_overlay;
         let scope_family = self
             .loadout_hud
             .as_ref()
@@ -2055,7 +2202,7 @@ impl PlayDrawer {
         } else {
             self.inv_presentation.backdrop_for_tab(None, true)
         };
-        let hide_viewmodel = self.hide_viewmodel_for_scope
+        let hide_viewmodel = resolved_scope_hide_vm
             || self.boss_intro_card.is_some()
             || self.matinee_director_camera.is_some()
             || front_end_menu.is_some()
@@ -2087,6 +2234,7 @@ impl PlayDrawer {
                     || !pending_story_actors.is_empty()
                     || !pending_loot_container_updates.is_empty()
                     || !pending_loot_pickups_3d.is_empty()
+                    || angel_vog_state.is_visible()
                     || bsp_renderer.is_some() =>
             {
                 let prewarmed_startup = inventory_thumbs
@@ -2130,6 +2278,22 @@ impl PlayDrawer {
                         active_podium_class,
                         cooked.as_deref(),
                     )?;
+                    // Real BL2 `Part_VoG_Echo` screen-space Angel/Lilith hologram pass right after
+                    // postprocess/3D scene and right before HUD/UI overlays (Wave 5 P5-01 / P5-19).
+                    if front_end_menu.is_none()
+                        && !in_respawn_cinematic
+                        && !boss_intro_active_for_shot
+                        && let Some(vog_pass) = angel_vog_pass.as_mut()
+                    {
+                        let _ = vog_pass.encode(
+                            device,
+                            queue,
+                            encoder,
+                            target,
+                            size,
+                            angel_vog_state,
+                        );
+                    }
                     if wants_inv_3d && let Some(inv_view) = inventory_ui {
                         if inv_view.inspect_open {
                             render_inspect_weapon_layer(
@@ -2428,7 +2592,7 @@ impl PlayDrawer {
             }
             let mut wd3 = OverlayRenderer::new();
             if !bl2_scope_ready
-                && let Some(ref scope) = self.scope_overlay
+                && let Some(ref scope) = resolved_scope_overlay
             {
                 wd3.push_scope_overlay(size, scope);
             }
@@ -2704,6 +2868,8 @@ pub fn render_projectile_visual_frame(vfx: &mut VfxState, frame: &ProjectileVisu
         let _ = vfx.spawn_impact_decal(origin, normal, scorch_r, crate::vfx::ImpactDecalKind::ScorchRing);
     }
     for &(pos, normal, elem) in &frame.impacts {
+        let vfx_elem = damage_element_to_vfx(elem);
+        let _ = vfx.spawn_elemental_impact(pos, normal, vfx_elem);
         let elem_rgb = if matches!(elem, DamageElement::Normal) {
             None
         } else {
@@ -2719,6 +2885,21 @@ pub fn render_projectile_visual_frame(vfx: &mut VfxState, frame: &ProjectileVisu
     }
     for &(start, end, elem) in &frame.elemental_tracers {
         vfx.spawn_tracer(start, end, element_vfx_color(elem));
+    }
+    for &(pos, normal, elem) in &frame.shield_hits {
+        let _ = vfx.spawn_shield_hit_ripple(pos, normal, damage_element_to_vfx(elem));
+    }
+    for &(center, radius, elem) in &frame.shield_breaks {
+        let _ = vfx.spawn_shield_break_burst(center, radius, elem.map(damage_element_to_vfx));
+    }
+    for &(pos, normal, elem) in &frame.crit_sparks {
+        let _ = vfx.spawn_crit_spark(pos, normal, damage_element_to_vfx(elem));
+    }
+    for &(pos, rarity_rgb) in &frame.loot_opens {
+        let _ = vfx.spawn_loot_open_fx(pos, rarity_rgb);
+    }
+    for &next_target in &frame.phaselock_kills {
+        let _ = vfx.interrupt_phaselock_timeline_for_kill(next_target);
     }
 }
 
@@ -3130,7 +3311,8 @@ pub(super) fn draw_world(
     let draw_podium = podium_maya.ready_to_draw;
     let draw_story_actors = story_actors.has_ready_draws();
     let draw_loot_containers = loot_container_meshes.has_ready_draws();
-    let draw_world_pickups = world_pickups.has_ready_draws();
+    let draw_world_pickups =
+        world_pickups.has_ready_draws() || world_pickups.last_beam_fx_vertex_count() > 0;
     let has_world_extras = draw_bsp
         || pawns.is_some()
         || draw_vfx
@@ -3636,6 +3818,22 @@ impl Drawer for PlayDrawer {
         report.draw.dynamic_lights = renderer.dynamic_light_count();
         self.renderer = Some(renderer);
         self.overlay = Some(crate::overlay::Overlay::new(device, format));
+        // Initialize translucent screen-space `Part_VoG_Echo` Angel/Lilith hologram pass with
+        // cooked `Echo_Masks`, `electric_light`, and `Tex_StaticAngelMonitor` when BL2 packages
+        // are available, falling back cleanly to procedural stand-ins (Wave 5 P5-01 / P5-19).
+        if self.angel_vog_assets.is_none()
+            && let Some(cooked_dir) = self.cooked.as_deref()
+            && let Ok(assets) = ow_assets::vog_assets::extract_vog_echo_assets(cooked_dir)
+        {
+            self.angel_vog_state.apply_assets(&assets);
+            self.angel_vog_assets = Some(assets);
+        }
+        self.angel_vog_pass = Some(crate::angel_vog::AngelVogPass::new(
+            device,
+            queue,
+            format,
+            self.angel_vog_assets.as_ref(),
+        ));
         // Auto-start background cooked 3D story actor cast loading if not already spawned in `main.rs`
         // (lane STORY-C3, AI-assisted (Antigravity / Gemini 4 Neon); UNVERIFIED).
         if self.story_cast_handle.is_none()
@@ -3937,6 +4135,19 @@ impl Drawer for PlayDrawer {
                 self.report.borrow_mut().arms_action_errors.push(err.to_string());
             }
         }
+        self.active_ads_blend = if snapshot.active_ads_blend.is_finite() {
+            snapshot.active_ads_blend.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.player_sprinting = snapshot.player_sprinting;
+        if let Some(bridge) = self.action_bridge.as_ref()
+            && let Some((rev, opts)) = read_wave5_user_options(bridge)
+            && rev > self.last_applied_options_rev
+        {
+            self.last_applied_options_rev = rev;
+            self.apply_user_options(&opts);
+        }
         let vfx_dt = snapshot.sim_time.saturating_sub(self.vfx_sim_time).as_secs_f32();
         self.vfx_sim_time = snapshot.sim_time;
         let clamped_vfx_dt = if vfx_dt.is_finite() && vfx_dt > 0.0 {
@@ -3944,11 +4155,16 @@ impl Drawer for PlayDrawer {
         } else {
             0.0
         };
-        if clamped_vfx_dt > 0.0 {
-            self.vfx_state.step(clamped_vfx_dt);
-            if let Some(ambient) = &mut self.ambient_vfx {
+        if let Some(ambient) = &mut self.ambient_vfx {
+            // Propagate live `ads_blend` so `VfxRenderer`'s `CameraViewFilter` keeps blizzard snow
+            // clear of the crosshair and ADS sights (`220/420 uu` clear cone; Wave 5B P5-14 / P5-19).
+            ambient.set_ads_blend(self.active_ads_blend);
+            if clamped_vfx_dt > 0.0 {
                 ambient.step(clamped_vfx_dt);
             }
+        }
+        if clamped_vfx_dt > 0.0 {
+            self.vfx_state.step(clamped_vfx_dt);
         }
         let audio_dt = match self.audio_sim_time.replace(snapshot.sim_time) {
             Some(prev) => {
@@ -3996,6 +4212,8 @@ impl Drawer for PlayDrawer {
                     )
                 {
                     played_container_open_sfx = true;
+                } else if !played {
+                    let _ = audio.trigger_eye_rip_token(sfx.event_name);
                 }
             }
             audio.sync_snapshot_with_options(snapshot, audio_dt, played_container_open_sfx);
@@ -4004,9 +4222,17 @@ impl Drawer for PlayDrawer {
             let world_has_chest_open = snapshot.world_audio_cues.contains(&WorldAudioCue::ChestOpen);
             let hud_tracks_level_up = snapshot.hud.as_ref().and_then(|h| h.exp_level).is_some();
             for &cue in &snapshot.extra_audio_cues {
-                if cue == PlayAudioCue::ChestOpen
-                    && (world_has_chest_open || played_container_open_sfx)
+                if matches!(
+                    cue,
+                    PlayAudioCue::ChestOpen
+                        | PlayAudioCue::LootCrateOpen
+                        | PlayAudioCue::LootLockerOpen
+                        | PlayAudioCue::LootIcePileBreak
+                ) && played_container_open_sfx
                 {
+                    continue;
+                }
+                if cue == PlayAudioCue::ChestOpen && world_has_chest_open {
                     continue;
                 }
                 if cue == PlayAudioCue::LevelUp && hud_tracks_level_up {
@@ -4068,8 +4294,96 @@ impl Drawer for PlayDrawer {
                 .map(|sub| sub.speaker.trim().to_string())
                 .filter(|s| !s.is_empty());
         }
-        self.vfx_state.set_phaselock_orb(snapshot.phaselock_orb);
-        self.vfx_state.set_loot_beams(&snapshot.loot_beams);
+        // Synchronize screen-space Angel / Lilith `Part_VoG_Echo` hologram state from live Wwise
+        // dialog / ECHO caller / subtitle and advance its `0.5 s` fade opacity & shader phase
+        // (Wave 5 P5-01 / P5-19).
+        {
+            let paused_or_menu =
+                snapshot.pause_menu.is_some() || snapshot.front_end_menu.is_some();
+            let boss_card_active = snapshot.boss_intro_card.is_some();
+            let (live_echo, live_sub, _) = if boss_card_active || snapshot.front_end_menu.is_some()
+            {
+                (None, None, None)
+            } else {
+                resolve_live_echo_and_subtitle(
+                    self.audio.is_some(),
+                    self.audio_saw_story_dialog,
+                    self.audio.as_ref().and_then(|a| a.engine().active_dialog()),
+                    self.audio
+                        .as_ref()
+                        .is_some_and(|a| a.engine().dialog_queue().pending_count() > 0),
+                    snapshot.echo_caller.as_ref(),
+                    snapshot
+                        .dialog_subtitle
+                        .as_ref()
+                        .map(|sub| (sub.speaker.clone(), sub.line.clone())),
+                )
+            };
+            let vog_speaker = live_echo
+                .as_ref()
+                .filter(|e| e.active)
+                .map(|e| e.caller_name.as_str())
+                .or_else(|| live_sub.as_ref().map(|(sp, _)| sp.as_str()));
+            match vog_speaker.and_then(crate::angel_vog::VogCaller::from_speaker_name) {
+                Some(caller) => {
+                    if self.angel_vog_state.active_caller() != Some(caller)
+                        || !self.angel_vog_state.desired_visible()
+                    {
+                        self.angel_vog_state.begin_call(caller, None);
+                    }
+                }
+                None => {
+                    if self.angel_vog_state.desired_visible() {
+                        self.angel_vog_state.end_call();
+                    }
+                }
+            }
+            if !paused_or_menu {
+                self.angel_vog_state.tick(clamped_vfx_dt);
+            }
+        }
+        let phaselock_hand_world = self.view.map(|view| {
+            let [fwd, right, up] = rotator_axes(view.rotation);
+            [
+                view.eye[0] + (fwd[0] * 28.0 - right[0] * 10.0 - up[0] * 8.0) as f32,
+                view.eye[1] + (fwd[1] * 28.0 - right[1] * 10.0 - up[1] * 8.0) as f32,
+                view.eye[2] + (fwd[2] * 28.0 - right[2] * 10.0 - up[2] * 8.0) as f32,
+            ]
+        });
+        if let Some(orb) = snapshot.phaselock_orb {
+            if self.vfx_state.phaselock_timeline_eval().is_some() {
+                let _ = self
+                    .vfx_state
+                    .update_phaselock_timeline_target(orb.position, phaselock_hand_world);
+            } else {
+                self.vfx_state.set_phaselock_orb(Some(orb));
+            }
+            self.last_phaselock_orb_remaining = orb.remaining;
+        } else {
+            if self.last_phaselock_orb_remaining > 0.35
+                && self.vfx_state.phaselock_timeline_eval().is_some()
+            {
+                let next_target = snapshot.enemy_health_bars.first().map(|bar| {
+                    [
+                        bar.world_head_pos[0],
+                        bar.world_head_pos[1],
+                        bar.world_head_pos[2] - 72.0,
+                    ]
+                });
+                let _ = self
+                    .vfx_state
+                    .interrupt_phaselock_timeline_for_kill(next_target);
+            } else if self.vfx_state.phaselock_timeline_eval().is_none() {
+                self.vfx_state.set_phaselock_orb(None);
+            }
+            self.last_phaselock_orb_remaining = 0.0;
+        }
+        // Filter out ground/container pickup beams already drawn by `WorldPickupMeshLayer`'s lifted
+        // cooked `Part_ItemLocatorStick` `LootBeamFxRenderer` so opened crate weapons never
+        // double-draw a duplicate legacy spire through the weapon receiver (Wave 5A P5-08 / P5-19).
+        let unmatched_legacy_beams =
+            filter_unmatched_legacy_loot_beams(&snapshot.loot_beams, &snapshot.loot_pickups_3d);
+        self.vfx_state.set_loot_beams(&unmatched_legacy_beams);
         let active_muzzle = self.view.map(|view| {
             self.weapons.as_ref().map_or_else(
                 || {
@@ -4146,11 +4460,18 @@ impl Drawer for PlayDrawer {
                         };
                         let _ = self
                             .vfx_state
+                            .spawn_elemental_impact(ev.end_point, normal, vfx_elem);
+                        let _ = self
+                            .vfx_state
                             .spawn_surface_impact(ev.end_point, normal, surface, None);
                         let _ = self
                             .vfx_state
                             .spawn_impact_decal(ev.end_point, normal, 8.5, decal_kind);
                     }
+                } else if let Some(normal) = ev.hit_normal {
+                    let _ = self
+                        .vfx_state
+                        .spawn_elemental_impact(ev.end_point, normal, vfx_elem);
                 }
             }
         }
@@ -4168,10 +4489,24 @@ impl Drawer for PlayDrawer {
                 crate::vfx::ImpactDecalKind::ScorchRing,
             );
         }
+        let pl_modifiers = phaselock_modifiers_from_ui(self.ui.as_ref());
         for maya_ev in &snapshot.maya_vfx_events {
             match maya_ev {
                 crate::sim::MayaVfxEvent::PhaselockCast { center, radius_uu } => {
-                    let _ = self.vfx_state.spawn_phaselock_cast_fx(*center, *radius_uu);
+                    let hand = phaselock_hand_world.unwrap_or([
+                        center[0],
+                        center[1],
+                        center[2] - 24.0,
+                    ]);
+                    let started = self.vfx_state.begin_phaselock_timeline(
+                        hand,
+                        *center,
+                        *radius_uu,
+                        pl_modifiers,
+                    );
+                    if !started {
+                        let _ = self.vfx_state.spawn_phaselock_cast_fx(*center, *radius_uu);
+                    }
                 }
                 crate::sim::MayaVfxEvent::PhaselockMiss { position, forward } => {
                     let _ = self.vfx_state.spawn_phaselock_miss_fizzle(*position, *forward);
@@ -4205,6 +4540,18 @@ impl Drawer for PlayDrawer {
                     target,
                     orb_count,
                 } => {
+                    if self.vfx_state.phaselock_timeline_eval().is_some() {
+                        let next_target = snapshot.enemy_health_bars.first().map(|bar| {
+                            [
+                                bar.world_head_pos[0],
+                                bar.world_head_pos[1],
+                                bar.world_head_pos[2] - 72.0,
+                            ]
+                        });
+                        let _ = self
+                            .vfx_state
+                            .interrupt_phaselock_timeline_for_kill(next_target);
+                    }
                     let _ = self
                         .vfx_state
                         .spawn_sweet_release_orbs(*origin, *target, *orb_count);
@@ -4249,6 +4596,64 @@ impl Drawer for PlayDrawer {
         }
         if let Some(pvf) = self.action_bridge.as_ref().and_then(ActionBridge::take_projectile_visuals) {
             render_projectile_visual_frame_with_muzzle(&mut self.vfx_state, &pvf, active_muzzle);
+        }
+        let mut had_bridged_loot_open = false;
+        if let Some(w5_vfx) = self.action_bridge.as_ref().and_then(take_wave5_vfx_queues) {
+            had_bridged_loot_open = !w5_vfx.loot_opens.is_empty();
+            for (pos, normal, elem) in w5_vfx.shield_hits {
+                let _ = self
+                    .vfx_state
+                    .spawn_shield_hit_ripple(pos, normal, damage_element_to_vfx(elem));
+            }
+            for (center, radius, elem) in w5_vfx.shield_breaks {
+                let _ = self.vfx_state.spawn_shield_break_burst(
+                    center,
+                    radius,
+                    elem.map(damage_element_to_vfx),
+                );
+            }
+            for (pos, normal, elem) in w5_vfx.crit_sparks {
+                let _ = self
+                    .vfx_state
+                    .spawn_crit_spark(pos, normal, damage_element_to_vfx(elem));
+            }
+            for (pos, rarity_rgb) in w5_vfx.loot_opens {
+                let _ = self.vfx_state.spawn_loot_open_fx(pos, rarity_rgb);
+            }
+            for next_target in w5_vfx.phaselock_kills {
+                let _ = self
+                    .vfx_state
+                    .interrupt_phaselock_timeline_for_kill(next_target);
+            }
+        }
+        for u in &snapshot.loot_container_updates {
+            if u.lid_open_fraction > 0.01 && self.opened_container_vfx_ids.insert(u.id) && !had_bridged_loot_open {
+                let rarity_rgb = match u.kind {
+                    crate::interact::LootContainerKind::GoldenChest => {
+                        crate::loot::LOOT_BEAM_COLOR_VERY_RARE
+                    }
+                    crate::interact::LootContainerKind::RedWeaponChest => {
+                        crate::loot::LOOT_BEAM_COLOR_RARE
+                    }
+                    crate::interact::LootContainerKind::WhiteWeaponChest => {
+                        crate::loot::LOOT_BEAM_COLOR_UNCOMMON
+                    }
+                    crate::interact::LootContainerKind::AmmoCrate => {
+                        crate::loot::LOOT_BEAM_COLOR_AMMO
+                    }
+                    crate::interact::LootContainerKind::MoneyBox => {
+                        crate::loot::LOOT_BEAM_COLOR_CASH
+                    }
+                    crate::interact::LootContainerKind::Locker
+                    | crate::interact::LootContainerKind::CardboardBox
+                    | crate::interact::LootContainerKind::TrashPile => {
+                        crate::loot::LOOT_BEAM_COLOR_COMMON
+                    }
+                };
+                let _ = self
+                    .vfx_state
+                    .spawn_loot_open_fx([u.pos[0], u.pos[1], u.pos[2] + 14.0], rarity_rgb);
+            }
         }
         self.loadout_hud = snapshot.loadout_hud.clone();
         if let Some(snaps) = &snapshot.pawn_snapshots {
@@ -4357,11 +4762,17 @@ impl Drawer for PlayDrawer {
         self.hud_bootup = snapshot.hud_bootup;
         self.hud_booted = snapshot.hud_booted;
         self.world_waypoint = super::ui_layer::project_snapshot_waypoint_to_hud(snapshot, None);
+        let (resolved_scope_for_hud, _) = self.resolve_scoped_ads_handoff();
         if let Some(ui) = self.ui.as_mut() {
             ui.set_hud_skill_class_overlay(self.hud_skill_class.clone());
             ui.set_hud_ground_loot_card(snapshot.ground_loot_card.clone());
             ui.set_front_end_open(self.front_end_menu.is_some());
             ui.set_hide_hip_crosshair(self.hide_hip_crosshair);
+            ui.set_ads_crosshair_state(
+                self.active_ads_blend,
+                resolved_scope_for_hud.is_some(),
+                self.player_sprinting,
+            );
             ui.set_boss_intro_active(self.boss_intro_card.is_some());
             ui.set_world_waypoint(self.world_waypoint);
         }
@@ -4664,7 +5075,8 @@ impl Drawer for PlayDrawer {
         } else {
             self.inv_presentation.backdrop_for_tab(None, wants_inv_3d)
         };
-        let hide_viewmodel = self.hide_viewmodel_for_scope
+        let (effective_scope_overlay, scoped_hide_viewmodel) = self.resolve_scoped_ads_handoff();
+        let hide_viewmodel = scoped_hide_viewmodel
             || self.boss_intro_card.is_some()
             || self.matinee_director_camera.is_some()
             || self.front_end_menu.is_some()
@@ -4746,6 +5158,23 @@ impl Drawer for PlayDrawer {
             self.active_podium_class,
             self.cooked.as_deref(),
         )?;
+        // Real BL2 `Part_VoG_Echo` screen-space Angel/Lilith hologram pass right after
+        // postprocess/3D scene and right before HUD/UI overlays so Angel floats top-center cleanly
+        // behind subtitles and menus (`ref_angel_live.png`; Wave 5 P5-01 / P5-19).
+        if self.front_end_menu.is_none()
+            && !in_respawn_cinematic
+            && self.boss_intro_card.is_none()
+            && let Some(vog_pass) = self.angel_vog_pass.as_mut()
+        {
+            let _ = vog_pass.encode(
+                device,
+                queue,
+                encoder,
+                target,
+                size,
+                &self.angel_vog_state,
+            );
+        }
         let scene_encode_ms = perf_scene_start.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
         let (vis_draws, culled_draws) = if perf_log {
             (renderer.last_visible_draws(), renderer.last_culled_draws())
@@ -4875,7 +5304,7 @@ impl Drawer for PlayDrawer {
                     ui.encode_vendor(device, queue, encoder, target, size, vendor_view)?;
             } else if !in_respawn_cinematic {
                 if self.inventory_ui.is_none()
-                    && let Some(ref scope) = self.scope_overlay
+                    && let Some(ref scope) = effective_scope_overlay
                     && scope.alpha > 0.01
                 {
                     let scope_family = self
@@ -5169,7 +5598,7 @@ impl Drawer for PlayDrawer {
                     .ui
                     .as_ref()
                     .is_some_and(WindowedUiLayer::is_bl2_minimap_ready);
-                let has_wd3_scope = !bl2_scope_ready && self.scope_overlay.is_some();
+                let has_wd3_scope = !bl2_scope_ready && effective_scope_overlay.is_some();
                 if has_wd3_scope
                     || (!bl2_minimap_ready && self.minimap.is_some())
                     || self.hitmarker.is_some()
@@ -5180,7 +5609,7 @@ impl Drawer for PlayDrawer {
                 {
                     let mut wd3 = OverlayRenderer::new();
                     if !bl2_scope_ready
-                        && let Some(ref scope) = self.scope_overlay
+                        && let Some(ref scope) = effective_scope_overlay
                     {
                         wd3.push_scope_overlay(size, scope);
                     }
@@ -6996,5 +7425,68 @@ fn xp_banner_clearance_top_y(
         subtitle_top_y
     }
 }
+
+/// Filters `snapshot.loot_beams` to retain only legacy / story objective beacons that are NOT
+/// already rendered by [`crate::loot_meshes::WorldPickupMeshLayer`]'s lifted cooked-rarity
+/// `Part_ItemLocatorStick` `LootBeamFxRenderer` so opened crate weapons never double-draw a
+/// duplicate un-lifted legacy spire through the weapon receiver (Wave 5A P5-08 / P5-19; **UNVERIFIED**).
+pub(super) fn filter_unmatched_legacy_loot_beams(
+    beams: &[crate::loot::LootBeamVisual],
+    pickups_3d: &[crate::loot::LootPickup3dVisual],
+) -> Vec<crate::loot::LootBeamVisual> {
+    if beams.is_empty() || pickups_3d.is_empty() {
+        return beams.to_vec();
+    }
+    beams
+        .iter()
+        .filter(|beam| {
+            !pickups_3d.iter().any(|p| {
+                let Some(ref pb) = p.beam else {
+                    return false;
+                };
+                if !beam.position.iter().all(|c| c.is_finite())
+                    || !pb.position.iter().all(|c| c.is_finite())
+                {
+                    return false;
+                }
+                let dx = beam.position[0] - pb.position[0];
+                let dy = beam.position[1] - pb.position[1];
+                let dz = beam.position[2] - pb.position[2];
+                (dx * dx + dy * dy + dz * dz) <= 4.0 && beam.rarity_label == pb.rarity_label
+            })
+        })
+        .cloned()
+        .collect()
+}
+
+/// Builds [`crate::vfx::PhaselockModifiers`] from Maya's live skill tree attached to
+/// [`WindowedUiLayer`] so `VfxState::begin_phaselock_timeline` fires Converge / Helios / Ruin /
+/// Sub-Sequence / Suspension visual stages accurately (Wave 5B P5-14 / P5-19; **UNVERIFIED**).
+pub(super) fn phaselock_modifiers_from_ui(
+    ui: Option<&WindowedUiLayer>,
+) -> crate::vfx::PhaselockModifiers {
+    let Some(layer) = ui else {
+        return crate::vfx::PhaselockModifiers::default();
+    };
+    let mods = crate::skill_effects::LiveMayaSkillModifiers::from_skill_tree(layer.skill_tree());
+    let suspension_grade = if mods.phaselock_duration_add_sec.is_finite()
+        && mods.phaselock_duration_add_sec > 0.0
+    {
+        (mods.phaselock_duration_add_sec / crate::vfx::PHASELOCK_SUSPENSION_BONUS_PER_GRADE_SEC)
+            .round()
+            .clamp(0.0, 5.0) as u8
+    } else {
+        0
+    };
+    crate::vfx::PhaselockModifiers {
+        converge: mods.converge_rank > 0,
+        helios: mods.helios_rank > 0,
+        ruin: mods.ruin_rank > 0,
+        sub_sequence: mods.sub_sequence_rank > 0,
+        suspension_grade,
+        diminishing_returns: false,
+    }
+}
+
 
 

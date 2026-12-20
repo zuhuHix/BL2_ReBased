@@ -1882,6 +1882,11 @@ pub struct WindowedUiLayer {
     last_front_end_state: Option<FrontEndMenuState>,
     front_end_open: bool,
     hide_hip_crosshair: bool,
+    /// Live ADS blend (`0.0..=1.0`), scoped-optic flag, and sprint flag synced into
+    /// [`Bl2HudDriver::set_ads_crosshair_state`] (`ORACLE-LIVE-1` `weapon_ads_rig.json`).
+    ads_blend: f32,
+    ads_scoped: bool,
+    player_sprinting: bool,
     pending_bl2_fast_travel: Option<PendingBl2FastTravel>,
     bl2_fast_travel: Option<Bl2FastTravelMovieDriver>,
     fast_travel_movie: Option<MovieHandle>,
@@ -1992,6 +1997,9 @@ impl WindowedUiLayer {
             last_front_end_state: None,
             front_end_open: false,
             hide_hip_crosshair: false,
+            ads_blend: 0.0,
+            ads_scoped: false,
+            player_sprinting: false,
             pending_bl2_fast_travel: None,
             bl2_fast_travel: None,
             fast_travel_movie: None,
@@ -2115,6 +2123,11 @@ impl WindowedUiLayer {
         self.set_hud_ground_loot_card(snapshot.ground_loot_card.clone());
         self.set_front_end_open(snapshot.front_end_menu.is_some());
         self.set_hide_hip_crosshair(snapshot.hide_hip_crosshair);
+        self.set_ads_crosshair_state(
+            snapshot.active_ads_blend,
+            snapshot.scope_overlay.is_some(),
+            snapshot.player_sprinting,
+        );
     }
 
     /// Replaces the GPU 3D perspective [`Hud3dWarp`] applied when compositing `UI_HUD/HUD.swf`
@@ -2327,6 +2340,38 @@ impl WindowedUiLayer {
             self.hide_hip_crosshair = hide;
             self.hud_cache.cadence.invalidate();
         }
+    }
+
+    /// Synchronizes live ADS blend (`0.0..=1.0`), scoped-optic flag, and sprint flag for
+    /// [`Bl2HudDriver::set_ads_crosshair_state`] so `p1.crosshairs.outer._visible` hides cleanly
+    /// during full ADS (`>= 0.85`), scoped zoom, or sprint and restores on hipfire
+    /// (`ORACLE-LIVE-1` `weapon_ads_rig.json`).
+    pub fn set_ads_crosshair_state(&mut self, ads_blend: f32, scoped: bool, sprinting: bool) {
+        let clean_blend = if ads_blend.is_finite() {
+            ads_blend.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let prev_suppressed = self.is_outer_crosshair_suppressed();
+        self.ads_blend = clean_blend;
+        self.ads_scoped = scoped;
+        self.player_sprinting = sprinting;
+        if let Some(driver) = self.bl2_hud.as_mut() {
+            driver.set_ads_crosshair_state(clean_blend, scoped, sprinting);
+        }
+        if prev_suppressed != self.is_outer_crosshair_suppressed() {
+            self.hud_cache.cadence.invalidate();
+        }
+    }
+
+    /// True when `p1.crosshairs.outer._visible` should be suppressed due to explicit hip-crosshair
+    /// hide, full ADS (`>= HUD_ADS_CROSSHAIR_HIDE_THRESHOLD`), scoped zoom, or sprinting.
+    pub fn is_outer_crosshair_suppressed(&self) -> bool {
+        self.hide_hip_crosshair
+            || self.ads_scoped
+            || self.player_sprinting
+            || (self.ads_blend.is_finite()
+                && self.ads_blend >= crate::hud_movie::HUD_ADS_CROSSHAIR_HIDE_THRESHOLD)
     }
 
     /// Current active Vault Hunter class ID tracked for Skills tab extraction (lane WD-INT; **UNVERIFIED**).
@@ -3937,6 +3982,10 @@ impl WindowedUiLayer {
                 // `UiCompositor::encode_hud_warp_bind_group` performs the true 3x3 GPU perspective
                 // warp without double-transforming the HUD (lane UI-PARITY-WIRE).
                 driver.set_gpu_hud_warp(true);
+                // Screen-space `Part_VoG_Echo` (`AngelVogPass`) handles Angel/Lilith hologram calls,
+                // keeping `p1.minimapEcho.echo` idle at Frame 1 with zero procedural portrait
+                // (live-confirmed `ORACLE-LIVE-1` `angel_vog.json` & `ref_angel_live.png`).
+                driver.set_use_screen_space_vog_overlay(true);
                 if let Some(ref cooked) = self.cooked_dir {
                     driver.set_reload_prompt_strings(HudReloadPromptStrings::load_from_game(cooked));
                 }
@@ -4581,6 +4630,7 @@ impl WindowedUiLayer {
             self.ensure_inventory_loaded(inv_view, render_size);
         }
 
+        let outer_crosshair_suppressed = self.is_outer_crosshair_suppressed();
         let (Some(compositor), Some(player)) = (self.compositor.as_mut(), self.player.as_mut()) else {
             return Ok(None);
         };
@@ -4797,7 +4847,7 @@ impl WindowedUiLayer {
             DiscreteKeyInput::Unchanged
         } else {
             let skill_ov = self.hud_skill_class_overlay.as_ref();
-            let hide_xhair = self.hide_hip_crosshair;
+            let hide_xhair = outer_crosshair_suppressed;
             let loot_card = self.hud_ground_loot_card.as_ref();
             DiscreteKeyInput::Key(DiscreteUiKey::Hud(bl2_state.map(|state| {
                 DiscreteHudKey::from_state_with_overlay(state, hud, skill_ov, hide_xhair, loot_card)
@@ -4959,18 +5009,15 @@ impl WindowedUiLayer {
                     driver.apply_skill_class_state(ov);
                 }
                 driver.sync_ground_loot_card(self.hud_ground_loot_card.as_ref());
+                driver.set_use_screen_space_vog_overlay(true);
+                driver.set_ads_crosshair_state(
+                    self.ads_blend,
+                    self.ads_scoped,
+                    self.player_sprinting,
+                );
+                driver.set_hip_crosshair_hidden(self.hide_hip_crosshair);
                 if let Err(e) = driver.sync_after_advance(player, state, advance_dt) {
                     self.last_error.get_or_insert_with(|| e.to_string());
-                }
-                let suppress_crosshair =
-                    self.hide_hip_crosshair || driver.is_health_bootup_playing();
-                let hud_booted = driver.is_booted();
-                if hud_booted {
-                    let _ = player.set_variable(
-                        handle,
-                        "p1.crosshairs.outer._visible",
-                        AsValue::Bool(!suppress_crosshair),
-                    );
                 }
                 if let Ok(post_cbs) = player.drain_callbacks(handle) {
                     step_callbacks = step_callbacks.saturating_add(post_cbs.len() as u64);

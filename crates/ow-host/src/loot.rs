@@ -35,7 +35,7 @@ use crate::gear_visuals::GearVisualSpec;
 use crate::inventory::{GearItem, GearSlotKind, GearStatRow};
 use crate::loadout::{
     CookedGlobalsData, GestaltParts, LoadoutSlot, WeaponFamily, installed_cooked_globals,
-    rarity_color_for_band, rarity_linear_color_for_band_with,
+    rarity_color_for_band,
 };
 use crate::play::{attach_firing_profile_to_slot, fallback_firing_profile_for_slot};
 use crate::sim::WorldAudioCue;
@@ -143,17 +143,108 @@ pub const BOSS_SIGNATURE_DROP_CHANCE_PCT: u64 = 25;
 /// Maximum player Eridium wallet cap (**UNVERIFIED** host stand-in).
 pub const MAX_PLAYER_ERIDIUM: u32 = 500;
 
-/// Borderlands Eridium beam linear RGB colour (**UNVERIFIED** host palette).
-pub const LOOT_BEAM_COLOR_ERIDIUM: [f32; 3] = [0.72, 0.26, 0.98];
+/// Cooked `Startup.upk` `fx_shared_items.Particles.Part_ItemLocatorStick` (`ItemStick` emitter)
+/// vertical beam sprite height in uu (`StartSize = [3.0, 120.0, 0.0]`, `StartLocation.Z = 60.0`;
+/// read from cooked `Startup.upk`, **UNVERIFIED** live in game).
+pub const LOOT_BEAM_PARTICLE_BASE_HEIGHT_UU: f32 = 120.0;
 
-/// Borderlands Ammo / Grenade beam linear RGB colour (**UNVERIFIED** host palette).
-pub const LOOT_BEAM_COLOR_AMMO: [f32; 3] = [0.42, 0.92, 0.68];
+/// Cooked `Startup.upk` `fx_shared_items.Particles.Part_ItemLocatorStick` (`ItemStick` emitter)
+/// beam sprite width in uu (`StartSize.X = 3.0`; read from cooked `Startup.upk`, **UNVERIFIED**
+/// live in game).
+pub const LOOT_BEAM_PARTICLE_BASE_WIDTH_UU: f32 = 3.0;
 
-/// Borderlands Health Vial beam linear RGB colour (**UNVERIFIED** host palette).
-pub const LOOT_BEAM_COLOR_HEALTH: [f32; 3] = [0.98, 0.18, 0.22];
+/// Cooked `Startup.upk` `UsableItemDefinition.PickupFlagScale` applied to ammo, currency, and
+/// Eridium pickups (`0.6`; read from cooked `Startup.upk`, **UNVERIFIED** live in game).
+pub const LOOT_BEAM_CONSUMABLE_FLAG_SCALE: f32 = 0.6;
 
-/// Borderlands Cash beam linear RGB colour (**UNVERIFIED** host palette).
-pub const LOOT_BEAM_COLOR_CASH: [f32; 3] = [0.32, 0.94, 0.40];
+/// Cooked `Startup.upk` `GD_Globals.General.Globals.RarityLevelColors` level for Ammo / Grenade
+/// pickups (`GD_Ammodrops.Pickups.*` default `BaseRarity = 0`).
+pub const COOKED_RARITY_LEVEL_AMMO: i32 = 0;
+/// Cooked `Startup.upk` `RarityLevelColors` level for Common (`RARITY_Common`).
+pub const COOKED_RARITY_LEVEL_COMMON: i32 = 1;
+/// Cooked `Startup.upk` `RarityLevelColors` level for Uncommon (`RARITY_Uncommon`).
+pub const COOKED_RARITY_LEVEL_UNCOMMON: i32 = 2;
+/// Cooked `Startup.upk` `RarityLevelColors` level for Rare (`RARITY_Rare`).
+pub const COOKED_RARITY_LEVEL_RARE: i32 = 3;
+/// Cooked `Startup.upk` `RarityLevelColors` level for Very Rare / Epic (`RARITY_VeryRare`).
+pub const COOKED_RARITY_LEVEL_VERY_RARE: i32 = 4;
+/// Cooked `Startup.upk` `RarityLevelColors` level for Legendary (`RARITY_Legendary`, also `7..=10`).
+pub const COOKED_RARITY_LEVEL_LEGENDARY: i32 = 5;
+/// Cooked `Startup.upk` `RarityLevelColors` level for E-Tech Magenta (`RARITY_VeryRare` level 6).
+pub const COOKED_RARITY_LEVEL_ETECH: i32 = 6;
+/// Cooked `Startup.upk` `RarityLevelColors` level for Health Vials
+/// (`GD_BuffDrinks.A_Item.BuffDrink_HealingInstant` & `HealingRegen` `BaseRarity = 171`, band `171..=175`).
+pub const COOKED_RARITY_LEVEL_HEALTH: i32 = 171;
+/// Cooked `Startup.upk` `RarityLevelColors` level for Cash / Money
+/// (`GD_Currency.A_Item.Currency` / `Currency_Big` / `Currency_Crystal` `BaseRarity = 181`, band `181..=499`).
+pub const COOKED_RARITY_LEVEL_CASH: i32 = 181;
+/// Cooked `Startup.upk` `RarityLevelColors` level for Mission items (`500`).
+pub const COOKED_RARITY_LEVEL_MISSION: i32 = 500;
+/// Cooked `Startup.upk` `RarityLevelColors` level for Seraph (`RARITY_Seraph`, `501`).
+pub const COOKED_RARITY_LEVEL_SERAPH: i32 = 501;
+/// Cooked `Startup.upk` `RarityLevelColors` level for Eridium
+/// (`GD_Currency.A_Item.EridiumBar` & `EridiumStick` `BaseRarity = 503`).
+pub const COOKED_RARITY_LEVEL_ERIDIUM: i32 = 503;
+/// Cooked `Startup.upk` `RarityLevelColors` level for Pearlescent / Shield Boosters (`504`).
+pub const COOKED_RARITY_LEVEL_PEARLESCENT: i32 = 504;
+/// Cooked `Startup.upk` `RarityLevelColors` level for Effervescent / Rainbow (`RARITY_Rainbow`, `506`).
+pub const COOKED_RARITY_LEVEL_RAINBOW: i32 = 506;
+
+/// Exact cooked `Startup.upk` `GD_Globals.General.Globals.RarityLevelColors` linear RGB for
+/// Common White (level `1`, sRGB `(255, 255, 255)`; **UNVERIFIED** live in running game).
+pub const LOOT_BEAM_COLOR_COMMON: [f32; 3] = [1.0, 1.0, 1.0];
+
+/// Exact cooked `Startup.upk` `RarityLevelColors` linear RGB for Uncommon Green (level `2`,
+/// sRGB `(61, 210, 11)`; **UNVERIFIED** live in running game).
+pub const LOOT_BEAM_COLOR_UNCOMMON: [f32; 3] = [0.046_665, 0.644_480, 0.003_347];
+
+/// Exact cooked `Startup.upk` `RarityLevelColors` linear RGB for Rare Blue (level `3`,
+/// sRGB `(60, 142, 255)`; **UNVERIFIED** live in running game).
+pub const LOOT_BEAM_COLOR_RARE: [f32; 3] = [0.045_186, 0.270_498, 1.0];
+
+/// Exact cooked `Startup.upk` `RarityLevelColors` linear RGB for Very Rare / Epic Purple
+/// (level `4`, sRGB `(168, 63, 229)`; **UNVERIFIED** live in running game).
+pub const LOOT_BEAM_COLOR_VERY_RARE: [f32; 3] = [0.391_572, 0.049_707, 0.783_538];
+
+/// Exact cooked `Startup.upk` `RarityLevelColors` linear RGB for Legendary Orange
+/// (levels `5` and `7..=10`, sRGB `(255, 180, 0)`; **UNVERIFIED** live in running game).
+pub const LOOT_BEAM_COLOR_LEGENDARY: [f32; 3] = [1.0, 0.456_411, 0.0];
+
+/// Exact cooked `Startup.upk` `RarityLevelColors` linear RGB for E-Tech Magenta (level `6`,
+/// sRGB `(202, 0, 168)`; **UNVERIFIED** live in running game).
+pub const LOOT_BEAM_COLOR_ETECH: [f32; 3] = [0.590_619, 0.0, 0.391_572];
+
+/// Exact cooked `Startup.upk` `RarityLevelColors` linear RGB for Mission Cyan (level `500`,
+/// sRGB `(0, 255, 255)`; **UNVERIFIED** live in running game).
+pub const LOOT_BEAM_COLOR_MISSION: [f32; 3] = [0.0, 1.0, 1.0];
+
+/// Exact cooked `Startup.upk` `RarityLevelColors` linear RGB for Seraph Pink (level `501`,
+/// sRGB `(255, 154, 184)`; **UNVERIFIED** live in running game).
+pub const LOOT_BEAM_COLOR_SERAPH: [f32; 3] = [1.0, 0.323_143, 0.479_320];
+
+/// Exact cooked `Startup.upk` `RarityLevelColors` linear RGB for Pearlescent Cyan (level `504`,
+/// sRGB `(0, 255, 255)`; **UNVERIFIED** live in running game).
+pub const LOOT_BEAM_COLOR_PEARLESCENT: [f32; 3] = [0.0, 1.0, 1.0];
+
+/// Exact cooked `Startup.upk` `RarityLevelColors` linear RGB for Effervescent / Rainbow
+/// (level `506`, sRGB `(242, 255, 161)`; **UNVERIFIED** live in running game).
+pub const LOOT_BEAM_COLOR_RAINBOW: [f32; 3] = [0.887_923, 1.0, 0.356_400];
+
+/// Exact cooked `Startup.upk` `RarityLevelColors` linear RGB for Eridium (`BaseRarity = 503`,
+/// sRGB `(145, 50, 200)` vivid crystal purple; **UNVERIFIED** live in running game).
+pub const LOOT_BEAM_COLOR_ERIDIUM: [f32; 3] = [0.283_149, 0.031_896, 0.577_580];
+
+/// Exact cooked `Startup.upk` `RarityLevelColors` linear RGB for Ammo / Grenade pickups
+/// (default `BaseRarity = 0`, sRGB `(205, 193, 175)` warm pale amber-cream; **UNVERIFIED** live in game).
+pub const LOOT_BEAM_COLOR_AMMO: [f32; 3] = [0.610_496, 0.533_276, 0.428_690];
+
+/// Exact cooked `Startup.upk` `RarityLevelColors` linear RGB for Health Vials
+/// (`BaseRarity = 171`, band `171..=175`, sRGB `(207, 71, 71)` bright crimson red; **UNVERIFIED** live in game).
+pub const LOOT_BEAM_COLOR_HEALTH: [f32; 3] = [0.623_960, 0.063_010, 0.063_010];
+
+/// Exact cooked `Startup.upk` `RarityLevelColors` linear RGB for Cash / Money
+/// (`BaseRarity = 181`, band `181..=499`, sRGB `(255, 255, 13)` warm bright gold-yellow; **UNVERIFIED** live in game).
+pub const LOOT_BEAM_COLOR_CASH: [f32; 3] = [1.0, 1.0, 0.004_025];
 
 /// Starting wallet balance in Credits so the player can immediately test Sanctuary vendors (**UNVERIFIED** host choice).
 pub const DEFAULT_STARTING_MONEY: u32 = 250;
@@ -352,16 +443,32 @@ impl LootPickupKind {
     }
 
     /// Borderlands rarity beam visual style `(color_rgb, height_uu, radius_uu, rarity_label)` evaluated against an
-    /// explicit optional [`CookedGlobalsData`] table (falls back to the `UNVERIFIED` stand-in palette when `None` or
-    /// unmatched; Lane PERF-2, **UNVERIFIED**).
+    /// explicit optional [`CookedGlobalsData`] table (queries `GD_Globals.General.Globals.RarityLevelColors` for
+    /// both weapon/gear rarity bands and consumable/currency levels `0`, `171`, `181`, falling back to exact cooked
+    /// `Startup.upk` linear RGB constants when `None` or unmatched; **UNVERIFIED** live in game).
     pub fn beam_style_with(
         &self,
         globals: Option<&CookedGlobalsData>,
     ) -> ([f32; 3], f32, f32, String) {
         match self {
-            LootPickupKind::Cash { .. } => (LOOT_BEAM_COLOR_CASH, 38.0, 1.8, "Cash".to_string()),
-            LootPickupKind::Ammo { .. } => (LOOT_BEAM_COLOR_AMMO, 24.0, 1.6, "Ammo".to_string()),
-            LootPickupKind::Health { .. } => (LOOT_BEAM_COLOR_HEALTH, 42.0, 1.8, "Health".to_string()),
+            LootPickupKind::Cash { .. } => (
+                resolve_cooked_level_color(globals, COOKED_RARITY_LEVEL_CASH, LOOT_BEAM_COLOR_CASH),
+                58.0,
+                1.85,
+                "Cash".to_string(),
+            ),
+            LootPickupKind::Ammo { .. } => (
+                resolve_cooked_level_color(globals, COOKED_RARITY_LEVEL_AMMO, LOOT_BEAM_COLOR_AMMO),
+                46.0,
+                1.65,
+                "Ammo".to_string(),
+            ),
+            LootPickupKind::Health { .. } => (
+                resolve_cooked_level_color(globals, COOKED_RARITY_LEVEL_HEALTH, LOOT_BEAM_COLOR_HEALTH),
+                68.0,
+                2.00,
+                "Health".to_string(),
+            ),
             LootPickupKind::Weapon { slot } => {
                 let (color, height, radius) = beam_style_for_rarity_with(globals, &slot.rarity_name);
                 (color, height, radius, slot.rarity_name.clone())
@@ -374,8 +481,8 @@ impl LootPickupKind {
     }
 
     /// Borderlands rarity beam visual style `(color_rgb, height_uu, radius_uu, rarity_label)`, querying the
-    /// runtime-installed [`CookedGlobalsData`] when present and falling back cleanly to the `UNVERIFIED` stand-in
-    /// palette when absent.
+    /// runtime-installed [`CookedGlobalsData`] when present and falling back cleanly to the exact cooked
+    /// `Startup.upk` linear RGB constants when absent.
     pub fn beam_style(&self) -> ([f32; 3], f32, f32, String) {
         let installed = installed_cooked_globals();
         self.beam_style_with(installed.as_deref())
@@ -392,27 +499,71 @@ impl LootPickupKind {
     }
 }
 
+fn resolve_cooked_level_color(
+    globals: Option<&CookedGlobalsData>,
+    rarity_level: i32,
+    fallback: [f32; 3],
+) -> [f32; 3] {
+    globals
+        .and_then(|g| g.rarity_color_for_level(rarity_level))
+        .unwrap_or(fallback)
+}
+
+/// Returns the exact cooked `Startup.upk` `GD_Globals.General.Globals.RarityLevelColors` linear RGB
+/// fallback colour for `rarity_name` (used when `CookedGlobalsData` is absent or omits the tier;
+/// IEC 61966-2-1 sRGB-to-linear, **UNVERIFIED** live in game).
+pub fn cooked_fallback_rarity_linear_color(rarity_name: &str) -> [f32; 3] {
+    let norm = rarity_name
+        .trim()
+        .strip_prefix("RARITY_")
+        .unwrap_or(rarity_name.trim());
+    match norm.to_ascii_lowercase().as_str() {
+        "common" | "white" => LOOT_BEAM_COLOR_COMMON,
+        "uncommon" | "green" => LOOT_BEAM_COLOR_UNCOMMON,
+        "rare" | "blue" => LOOT_BEAM_COLOR_RARE,
+        "epic" | "veryrare" | "very_rare" | "purple" => LOOT_BEAM_COLOR_VERY_RARE,
+        "legendary" | "orange" | "legendaryplus" => LOOT_BEAM_COLOR_LEGENDARY,
+        "e-tech" | "etech" | "e_tech" | "magenta" => LOOT_BEAM_COLOR_ETECH,
+        "mission" => LOOT_BEAM_COLOR_MISSION,
+        "seraph" | "pink" => LOOT_BEAM_COLOR_SERAPH,
+        "pearlescent" | "pearl" | "cyan" => LOOT_BEAM_COLOR_PEARLESCENT,
+        "rainbow" | "effervescent" => LOOT_BEAM_COLOR_RAINBOW,
+        "cash" | "money" | "credits" => LOOT_BEAM_COLOR_CASH,
+        "ammo" | "grenade" => LOOT_BEAM_COLOR_AMMO,
+        "health" => LOOT_BEAM_COLOR_HEALTH,
+        "eridium" => LOOT_BEAM_COLOR_ERIDIUM,
+        _ => LOOT_BEAM_COLOR_COMMON,
+    }
+}
+
 fn beam_style_for_rarity_with(
     globals: Option<&CookedGlobalsData>,
     rarity_name: &str,
 ) -> ([f32; 3], f32, f32) {
-    let base = rarity_linear_color_for_band_with(globals, rarity_name);
+    let base = globals
+        .and_then(|g| g.rarity_color_for_band(rarity_name))
+        .unwrap_or_else(|| cooked_fallback_rarity_linear_color(rarity_name));
     let norm = rarity_name.trim().strip_prefix("RARITY_").unwrap_or(rarity_name.trim());
+    // Centered around cooked `Part_ItemLocatorStick` (`ItemStick.StartSize = [3.0, 120.0, 0.0]`),
+    // scaling height, radius, and HDR core boost monotonically from Common to Legendary.
     let (height, radius, boost) = match norm.to_ascii_lowercase().as_str() {
-        "uncommon" | "green" => (96.0, 2.5, 1.04),
-        "rare" | "blue" => (115.0, 2.8, 1.10),
-        "epic" | "veryrare" | "very_rare" | "purple" => (135.0, 3.1, 1.18),
-        "e-tech" | "etech" | "e_tech" | "magenta" | "seraph" | "pink" | "pearlescent" | "pearl" | "cyan" => {
-            (148.0, 3.35, 1.24)
+        "uncommon" | "green" => (110.0, 2.25, 1.08),
+        "rare" | "blue" => (124.0, 2.50, 1.10),
+        "mission" => (132.0, 2.65, 1.15),
+        "epic" | "veryrare" | "very_rare" | "purple" => (138.0, 2.80, 1.18),
+        "e-tech" | "etech" | "e_tech" | "magenta" => (150.0, 3.05, 1.24),
+        "seraph" | "pink" | "pearlescent" | "pearl" | "cyan" | "rainbow" | "effervescent" => {
+            (158.0, 3.25, 1.28)
         }
-        "legendary" | "orange" | "legendaryplus" => (165.0, 3.6, 1.38),
-        _ => (78.0, 2.2, 1.00),
+        "legendary" | "orange" | "legendaryplus" => (168.0, 3.50, 1.38),
+        _ => (96.0, 2.00, 1.00),
     };
     ([base[0] * boost, base[1] * boost, base[2] * boost], height, radius)
 }
 
 /// Computes the HDR linear RGB loot beam pillar colour for `rarity_name` using an explicit optional
-/// [`CookedGlobalsData`] table (falls back to the `UNVERIFIED` stand-in palette when `None` or unmatched; Lane PERF-2).
+/// [`CookedGlobalsData`] table (falls back to the exact cooked `Startup.upk` linear RGB constants
+/// when `None` or unmatched; Lane PERF-2 / P5-08).
 pub fn beam_color_for_rarity_with(
     globals: Option<&CookedGlobalsData>,
     rarity_name: &str,
@@ -421,7 +572,7 @@ pub fn beam_color_for_rarity_with(
 }
 
 /// Computes the HDR linear RGB loot beam pillar colour for `rarity_name`, preferring the runtime-installed
-/// [`CookedGlobalsData`] rarity table and falling back cleanly when absent (Lane PERF-2).
+/// [`CookedGlobalsData`] rarity table and falling back cleanly to cooked `Startup.upk` constants when absent.
 pub fn beam_color_for_rarity(rarity_name: &str) -> [f32; 3] {
     let installed = installed_cooked_globals();
     beam_color_for_rarity_with(installed.as_deref(), rarity_name)
@@ -454,15 +605,57 @@ impl StaticPickupFlavor {
         }
     }
 
-    /// Returns `(color_rgb, height_uu, radius_uu, rarity_label)` for this static pickup's light beam (**UNVERIFIED**).
+    /// Cooked `Startup.upk` `GD_Globals.General.Globals.RarityLevelColors` numeric rarity level for
+    /// this pickup flavor (`Ammo/Grenade = 0`, `Health = 171`, `Cash = 181`, `Eridium = 503`).
+    pub const fn cooked_rarity_level(self) -> i32 {
+        match self {
+            StaticPickupFlavor::AmmoBox(_) | StaticPickupFlavor::GrenadePickup => COOKED_RARITY_LEVEL_AMMO,
+            StaticPickupFlavor::HealthVial => COOKED_RARITY_LEVEL_HEALTH,
+            StaticPickupFlavor::EridiumBar | StaticPickupFlavor::EridiumContainer => COOKED_RARITY_LEVEL_ERIDIUM,
+            StaticPickupFlavor::CashStack => COOKED_RARITY_LEVEL_CASH,
+        }
+    }
+
+    /// Returns `(color_rgb, height_uu, radius_uu, rarity_label)` using the exact cooked `Startup.upk`
+    /// linear RGB constants and `Part_ItemLocatorStick` / `PickupFlagScale` proportions (**UNVERIFIED** live).
     pub const fn beam_style(self) -> ([f32; 3], f32, f32, &'static str) {
         match self {
-            StaticPickupFlavor::AmmoBox(_) => (LOOT_BEAM_COLOR_AMMO, 24.0, 1.6, "Ammo"),
-            StaticPickupFlavor::GrenadePickup => (LOOT_BEAM_COLOR_AMMO, 28.0, 1.7, "Grenade"),
-            StaticPickupFlavor::HealthVial => (LOOT_BEAM_COLOR_HEALTH, 42.0, 1.8, "Health"),
-            StaticPickupFlavor::EridiumBar => (LOOT_BEAM_COLOR_ERIDIUM, 96.0, 2.6, "Eridium"),
-            StaticPickupFlavor::EridiumContainer => (LOOT_BEAM_COLOR_ERIDIUM, 106.0, 2.8, "Eridium"),
-            StaticPickupFlavor::CashStack => (LOOT_BEAM_COLOR_CASH, 38.0, 1.8, "Cash"),
+            StaticPickupFlavor::AmmoBox(_) => (LOOT_BEAM_COLOR_AMMO, 46.0, 1.65, "Ammo"),
+            StaticPickupFlavor::GrenadePickup => (LOOT_BEAM_COLOR_AMMO, 50.0, 1.70, "Grenade"),
+            StaticPickupFlavor::HealthVial => (LOOT_BEAM_COLOR_HEALTH, 68.0, 2.00, "Health"),
+            StaticPickupFlavor::EridiumBar => (LOOT_BEAM_COLOR_ERIDIUM, 96.0, 2.55, "Eridium"),
+            StaticPickupFlavor::EridiumContainer => (LOOT_BEAM_COLOR_ERIDIUM, 108.0, 2.75, "Eridium"),
+            StaticPickupFlavor::CashStack => (LOOT_BEAM_COLOR_CASH, 58.0, 1.85, "Cash"),
+        }
+    }
+
+    /// Returns `(color_rgb, height_uu, radius_uu, rarity_label)` querying `globals` for this flavor's
+    /// cooked `Startup.upk` rarity level first and falling back to [`Self::beam_style`] when absent.
+    pub fn beam_style_with(
+        self,
+        globals: Option<&CookedGlobalsData>,
+    ) -> ([f32; 3], f32, f32, &'static str) {
+        let (fallback_rgb, height, radius, label) = self.beam_style();
+        let color = resolve_cooked_level_color(globals, self.cooked_rarity_level(), fallback_rgb);
+        (color, height, radius, label)
+    }
+
+    /// Upward beam base Z clearance (uu) placing the loot beam origin cleanly above this static
+    /// pickup's cooked `Startup.upk` mesh silhouette (`top_after_lift + ~0.5..1.2 uu`; AR ammo
+    /// mesh top `19.65 uu`, cooked `PickupFlagOffset.Z = 12.0 uu`; **UNVERIFIED** live).
+    pub const fn beam_origin_z_offset_uu(self) -> f32 {
+        match self {
+            StaticPickupFlavor::CashStack => 4.5,
+            StaticPickupFlavor::AmmoBox(WeaponFamily::Pistol) => 9.0,
+            StaticPickupFlavor::AmmoBox(WeaponFamily::Smg)
+            | StaticPickupFlavor::AmmoBox(WeaponFamily::SniperRifle) => 7.5,
+            StaticPickupFlavor::AmmoBox(WeaponFamily::AssaultRifle) => 20.0,
+            StaticPickupFlavor::AmmoBox(WeaponFamily::Shotgun) => 17.0,
+            StaticPickupFlavor::AmmoBox(WeaponFamily::Launcher) => 15.5,
+            StaticPickupFlavor::GrenadePickup => 11.0,
+            StaticPickupFlavor::HealthVial => 17.5,
+            StaticPickupFlavor::EridiumBar => 18.0,
+            StaticPickupFlavor::EridiumContainer => 9.0,
         }
     }
 
@@ -509,6 +702,11 @@ pub struct LootPickup3dVisual {
     pub pitch_deg: f32,
     pub scale: f32,
     pub kind: LootPickup3dKind,
+    /// Active vertical rarity beam descriptor (`None` while suppressed behind a closed container
+    /// lid/door), shared with [`crate::loot_meshes::WorldPickupMeshLayer`] so its additive base
+    /// pool, outer aura, core, and top diamond sparkle match `loot_beams()` and clear the exact
+    /// 3D mesh top silhouette.
+    pub beam: Option<LootBeamVisual>,
 }
 
 /// Parabolic pop-out bounce-arc state animating a newly popped ground pickup from `spawn_pos` to `rest_pos`
@@ -747,17 +945,70 @@ impl LootPickup {
         }
     }
 
+    /// Vertical Z clearance (uu) above [`Self::position`] where this pickup's loot beam starts so
+    /// vertical spires rise cleanly from the pickup's top/halo center above the weapon or prop
+    /// silhouette instead of piercing straight through a chest-tray receiver or mesh body
+    /// (**UNVERIFIED** host calibration; static heights measured from cooked `Startup.upk` meshes).
+    pub fn beam_origin_z_offset_uu(&self) -> f32 {
+        if let Some(flavor) = self.flavor {
+            return flavor.beam_origin_z_offset_uu();
+        }
+        match &self.kind {
+            LootPickupKind::Weapon { slot } => {
+                // Chest-tray weapons attached to cooked `Gun1`/`Gun2` sockets (`Pitch = +/-90 deg`)
+                // lie flat on their side (`+X` receiver width points up); upright ground weapons
+                // are lifted by `ground_lift_z_uu` so their top rail rises higher above `position.z`.
+                let side_resting = self.pitch_deg.is_finite() && self.pitch_deg.abs() >= 15.0;
+                match (slot.weapon_type, side_resting) {
+                    (WeaponFamily::Pistol | WeaponFamily::Smg, true) => 8.5,
+                    (
+                        WeaponFamily::AssaultRifle | WeaponFamily::Shotgun | WeaponFamily::SniperRifle,
+                        true,
+                    ) => 10.5,
+                    (WeaponFamily::Launcher, true) => 13.5,
+                    (WeaponFamily::Pistol, false) => 13.0,
+                    (WeaponFamily::Smg, false) => 15.0,
+                    (
+                        WeaponFamily::AssaultRifle | WeaponFamily::Shotgun | WeaponFamily::SniperRifle,
+                        false,
+                    ) => 18.0,
+                    (WeaponFamily::Launcher, false) => 21.0,
+                }
+            }
+            LootPickupKind::Gear { item } => match item.slot {
+                GearSlotKind::Shield => 13.0,
+                GearSlotKind::ClassMod => 10.0,
+                GearSlotKind::GrenadeMod | GearSlotKind::Relic => 11.0,
+            },
+            LootPickupKind::Cash { .. } => StaticPickupFlavor::CashStack.beam_origin_z_offset_uu(),
+            LootPickupKind::Ammo { family, .. } => {
+                StaticPickupFlavor::AmmoBox(*family).beam_origin_z_offset_uu()
+            }
+            LootPickupKind::Health { .. } => {
+                if self.perched {
+                    StaticPickupFlavor::HealthVial.beam_origin_z_offset_uu()
+                } else {
+                    // Preserves legacy unflavored ground-arc Health position identity while
+                    // `WorldPickupMeshLayer` clears the exact decoded mesh top in 3D space.
+                    0.0
+                }
+            }
+        }
+    }
+
     /// Builds the vertical rarity light pillar descriptor evaluated against an explicit optional
-    /// [`CookedGlobalsData`] table (falls back cleanly to `UNVERIFIED` stand-in colours when absent; Lane PERF-2).
+    /// [`CookedGlobalsData`] table (uses cooked `Startup.upk` `RarityLevelColors` and falls back
+    /// cleanly to the exact cooked linear RGB constants when absent; Lane PERF-2 / P5-08).
     pub fn beam_visual_with(&self, globals: Option<&CookedGlobalsData>) -> LootBeamVisual {
         let (color_rgb, height, radius, rarity_label) = if let Some(flavor) = self.flavor {
-            let (c, h, r, lbl) = flavor.beam_style();
+            let (c, h, r, lbl) = flavor.beam_style_with(globals);
             (c, h, r, lbl.to_string())
         } else {
             self.kind.beam_style_with(globals)
         };
+        let z_offset = self.beam_origin_z_offset_uu();
         LootBeamVisual {
-            position: self.position,
+            position: [self.position[0], self.position[1], self.position[2] + z_offset],
             color_rgb,
             height,
             radius,
@@ -830,6 +1081,8 @@ impl LootPickup {
             }
         };
 
+        let beam = (!self.suppress_beam).then(|| self.beam_visual());
+
         Some(LootPickup3dVisual {
             id: self.id,
             position: self.position,
@@ -837,6 +1090,7 @@ impl LootPickup {
             pitch_deg: self.pitch_deg,
             scale,
             kind,
+            beam,
         })
     }
 }
@@ -5371,45 +5625,252 @@ mod w2_boss_chest_and_eridium_tests {
 
     #[test]
     fn w7_3_consumable_and_weapon_loot_beam_colors_heights_and_radii_match_bl2_spires() {
-        // Consumables use subtle short spires with BL2-accurate colors (no gold Cash, no tall Uncommon-like Ammo).
+        // Consumables use cooked Startup.upk RarityLevelColors linear RGBs & PickupFlagScale-derived heights.
         let (ammo_rgb, ammo_h, ammo_r, _) = LootPickupKind::Ammo {
             family: WeaponFamily::Pistol,
             amount: 18,
         }
         .beam_style_with(None);
-        assert_eq!(ammo_rgb, [0.42, 0.92, 0.68]);
-        assert!((ammo_h - 24.0).abs() < 1e-5 && (ammo_r - 1.6).abs() < 1e-5);
+        assert_eq!(ammo_rgb, LOOT_BEAM_COLOR_AMMO);
+        assert!((ammo_h - 46.0).abs() < 1e-5 && (ammo_r - 1.65).abs() < 1e-5);
 
         let (cash_rgb, cash_h, cash_r, _) = LootPickupKind::Cash { amount: 25 }.beam_style_with(None);
-        assert_eq!(cash_rgb, [0.32, 0.94, 0.40]);
-        assert!(cash_rgb[1] > cash_rgb[0] * 2.0, "Cash beam must be money-green, not gold: {cash_rgb:?}");
-        assert!((cash_h - 38.0).abs() < 1e-5 && (cash_r - 1.8).abs() < 1e-5);
+        assert_eq!(cash_rgb, LOOT_BEAM_COLOR_CASH);
+        assert!(
+            cash_rgb[0] > 0.95 && cash_rgb[1] > 0.95 && cash_rgb[2] < 0.02,
+            "Cash beam must match cooked Startup.upk warm gold-yellow (lvl 181 #FFFF0D): {cash_rgb:?}"
+        );
+        assert!((cash_h - 58.0).abs() < 1e-5 && (cash_r - 1.85).abs() < 1e-5);
 
         let (hp_rgb, hp_h, hp_r, _) = LootPickupKind::Health { amount: 25.0 }.beam_style_with(None);
-        assert_eq!(hp_rgb, [0.98, 0.18, 0.22]);
-        assert!((hp_h - 42.0).abs() < 1e-5 && (hp_r - 1.8).abs() < 1e-5);
+        assert_eq!(hp_rgb, LOOT_BEAM_COLOR_HEALTH);
+        assert!(hp_rgb[0] > hp_rgb[1] * 8.0 && hp_rgb[0] > hp_rgb[2] * 8.0);
+        assert!((hp_h - 68.0).abs() < 1e-5 && (hp_r - 2.00).abs() < 1e-5);
 
         let (erid_rgb, erid_h, erid_r, _) = StaticPickupFlavor::EridiumBar.beam_style();
-        assert_eq!(erid_rgb, [0.72, 0.26, 0.98]);
-        assert!((erid_h - 96.0).abs() < 1e-5 && (erid_r - 2.6).abs() < 1e-5);
+        assert_eq!(erid_rgb, LOOT_BEAM_COLOR_ERIDIUM);
+        assert!(erid_rgb[2] > erid_rgb[0] && erid_rgb[0] > erid_rgb[1] * 6.0);
+        assert!((erid_h - 96.0).abs() < 1e-5 && (erid_r - 2.55).abs() < 1e-5);
 
         // StaticPickupFlavor agrees with LootPickupKind for consumables.
-        assert_eq!(StaticPickupFlavor::AmmoBox(WeaponFamily::Smg).beam_style().1, 24.0);
-        assert_eq!(StaticPickupFlavor::CashStack.beam_style().1, 38.0);
-        assert_eq!(StaticPickupFlavor::HealthVial.beam_style().1, 42.0);
+        assert_eq!(StaticPickupFlavor::AmmoBox(WeaponFamily::Smg).beam_style().1, 46.0);
+        assert_eq!(StaticPickupFlavor::CashStack.beam_style().1, 58.0);
+        assert_eq!(StaticPickupFlavor::HealthVial.beam_style().1, 68.0);
 
-        // Weapon rarity spires scale cleanly from Common (78/2.2) to Legendary (165/3.6).
+        // Weapon rarity spires center around cooked Part_ItemLocatorStick (120 uu) and scale monotonically
+        // from Common (96/2.00) to Legendary (168/3.50).
         let expected = [
-            ("Common", 78.0f32, 2.2f32),
-            ("Uncommon", 96.0, 2.5),
-            ("Rare", 115.0, 2.8),
-            ("Epic", 135.0, 3.1),
-            ("Legendary", 165.0, 3.6),
+            ("Common", 96.0f32, 2.00f32),
+            ("Uncommon", 110.0, 2.25),
+            ("Rare", 124.0, 2.50),
+            ("Epic", 138.0, 2.80),
+            ("E-Tech", 150.0, 3.05),
+            ("Seraph", 158.0, 3.25),
+            ("Pearlescent", 158.0, 3.25),
+            ("Legendary", 168.0, 3.50),
         ];
         for (band, want_h, want_r) in expected {
             let (_, h, r) = beam_style_for_rarity_with(None, band);
             assert!((h - want_h).abs() < 1e-5, "{band}: expected h={want_h:?}, got {h:?}");
             assert!((r - want_r).abs() < 1e-5, "{band}: expected r={want_r:?}, got {r:?}");
+        }
+    }
+
+    #[test]
+    fn p5_08_cooked_globals_override_consumables_and_beam_origin_clears_weapon_and_chest_silhouettes() {
+        use crate::loadout::{CookedRarityColorEntry, GestaltParts};
+        use crate::weapon::WeaponStats;
+
+        // Synthetic custom CookedGlobalsData covering consumable & rarity levels verifies live lookup priority.
+        let custom_globals = CookedGlobalsData {
+            rarity_colors: vec![
+                CookedRarityColorEntry {
+                    min_level: COOKED_RARITY_LEVEL_AMMO,
+                    max_level: COOKED_RARITY_LEVEL_AMMO,
+                    linear_rgb: [0.50, 0.45, 0.35],
+                    srgb_rgba: [188, 179, 160, 0],
+                },
+                CookedRarityColorEntry {
+                    min_level: COOKED_RARITY_LEVEL_HEALTH,
+                    max_level: 175,
+                    linear_rgb: [0.70, 0.05, 0.05],
+                    srgb_rgba: [218, 63, 63, 255],
+                },
+                CookedRarityColorEntry {
+                    min_level: COOKED_RARITY_LEVEL_CASH,
+                    max_level: 499,
+                    linear_rgb: [0.95, 0.90, 0.01],
+                    srgb_rgba: [249, 243, 25, 0],
+                },
+                CookedRarityColorEntry {
+                    min_level: COOKED_RARITY_LEVEL_ERIDIUM,
+                    max_level: COOKED_RARITY_LEVEL_ERIDIUM,
+                    linear_rgb: [0.30, 0.04, 0.62],
+                    srgb_rgba: [149, 56, 206, 255],
+                },
+                CookedRarityColorEntry {
+                    min_level: COOKED_RARITY_LEVEL_MISSION,
+                    max_level: COOKED_RARITY_LEVEL_MISSION,
+                    linear_rgb: [0.0, 0.92, 0.96],
+                    srgb_rgba: [0, 246, 250, 0],
+                },
+            ],
+            player_damage_by_level_diff: Vec::new(),
+            ai_damage_by_level_diff: Vec::new(),
+        };
+
+        assert_eq!(
+            LootPickupKind::Cash { amount: 12 }.beam_style_with(Some(&custom_globals)).0,
+            [0.95, 0.90, 0.01]
+        );
+        assert_eq!(
+            LootPickupKind::Ammo {
+                family: WeaponFamily::Pistol,
+                amount: 18
+            }
+            .beam_style_with(Some(&custom_globals))
+            .0,
+            [0.50, 0.45, 0.35]
+        );
+        assert_eq!(
+            LootPickupKind::Health { amount: 25.0 }
+                .beam_style_with(Some(&custom_globals))
+                .0,
+            [0.70, 0.05, 0.05]
+        );
+        assert_eq!(
+            StaticPickupFlavor::EridiumBar
+                .beam_style_with(Some(&custom_globals))
+                .0,
+            [0.30, 0.04, 0.62]
+        );
+        assert_eq!(
+            beam_color_for_rarity_with(Some(&custom_globals), "Mission"),
+            [0.0, 0.92 * 1.15, 0.96 * 1.15]
+        );
+
+        // Chest-tray side-resting rifle (pitch = +90 deg) and upright ground rifle MUST offset
+        // beam base Z cleanly above the weapon receiver silhouette rather than piercing through it.
+        let mut world = LootWorldState::empty();
+        let make_rifle = |rarity: &str| {
+            LoadoutSlot::new(
+                "Synth Dahl Rifle",
+                "SynthDahl",
+                WeaponFamily::AssaultRifle,
+                rarity,
+                2,
+                WeaponStats::new(22.0, 0.14, Some(1.0), Some(5000.0)),
+                GestaltParts::default(),
+            )
+        };
+        let tray_pos = [100.0_f32, 200.0, 80.0];
+        let chest_pid = world.spawn_perched_container_pickup(
+            tray_pos,
+            270.0,
+            90.0,
+            LootPickupKind::Weapon {
+                slot: Box::new(make_rifle("Legendary")),
+            },
+            None,
+            1,
+            "Gun2",
+            1.0,
+        );
+        let ground_pos = [140.0_f32, 200.0, 6.0];
+        let ground_pid = world.spawn_pickup(
+            ground_pos,
+            LootPickupKind::Weapon {
+                slot: Box::new(make_rifle("Rare")),
+            },
+            None,
+        );
+
+        let chest_p = world.pickups().iter().find(|p| p.id == chest_pid).unwrap();
+        let ground_p = world.pickups().iter().find(|p| p.id == ground_pid).unwrap();
+        let chest_beam = chest_p.beam_visual_with(None);
+        let ground_beam = ground_p.beam_visual_with(None);
+
+        assert!(
+            chest_beam.position[2] >= tray_pos[2] + 10.0,
+            "chest rifle beam must rise cleanly above side-resting receiver: {chest_beam:?}"
+        );
+        assert!(
+            ground_beam.position[2] >= ground_pos[2] + 17.0,
+            "ground rifle beam must rise cleanly above upright rail: {ground_beam:?}"
+        );
+        assert_eq!(chest_beam.position[0], tray_pos[0]);
+        assert_eq!(chest_beam.position[1], tray_pos[1]);
+
+        // Suppressed closed-chest pickup sets `visual_3d().beam = None`; revealed sets `Some(...)`.
+        let vis_open = chest_p.visual_3d().expect("3D visual");
+        assert_eq!(vis_open.beam, Some(chest_beam));
+        assert!(world.set_pickup_display_gate(chest_pid, true, true));
+        let vis_closed = world
+            .pickups()
+            .iter()
+            .find(|p| p.id == chest_pid)
+            .unwrap()
+            .visual_3d()
+            .expect("3D visual while closed");
+        assert!(
+            vis_closed.beam.is_none(),
+            "closed chest pickup must not expose beam visual to WorldPickupMeshLayer"
+        );
+    }
+
+    #[test]
+    #[ignore = "reads the installed game (OPENWILLOW_BL2 / OW_BL2_ROOT or default Steam path)"]
+    fn real_install_startup_upk_rarity_colors_match_cooked_loot_beam_constants() {
+        let root = std::env::var_os("OPENWILLOW_BL2")
+            .or_else(|| std::env::var_os("OW_BL2_ROOT"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2")
+            });
+        let cooked_globals =
+            crate::loadout::load_cooked_globals_data(&root).expect("load Startup.upk Globals");
+        assert!(
+            cooked_globals.rarity_colors.len() >= 15,
+            "expected full Startup.upk RarityLevelColors table, got {}",
+            cooked_globals.rarity_colors.len()
+        );
+
+        let checks: [(&str, i32, [f32; 3], [u8; 3]); 14] = [
+            ("Ammo", COOKED_RARITY_LEVEL_AMMO, LOOT_BEAM_COLOR_AMMO, [205, 193, 175]),
+            ("Common", COOKED_RARITY_LEVEL_COMMON, LOOT_BEAM_COLOR_COMMON, [255, 255, 255]),
+            ("Uncommon", COOKED_RARITY_LEVEL_UNCOMMON, LOOT_BEAM_COLOR_UNCOMMON, [61, 210, 11]),
+            ("Rare", COOKED_RARITY_LEVEL_RARE, LOOT_BEAM_COLOR_RARE, [60, 142, 255]),
+            ("VeryRare", COOKED_RARITY_LEVEL_VERY_RARE, LOOT_BEAM_COLOR_VERY_RARE, [168, 63, 229]),
+            ("Legendary", COOKED_RARITY_LEVEL_LEGENDARY, LOOT_BEAM_COLOR_LEGENDARY, [255, 180, 0]),
+            ("E-Tech", COOKED_RARITY_LEVEL_ETECH, LOOT_BEAM_COLOR_ETECH, [202, 0, 168]),
+            ("Health", COOKED_RARITY_LEVEL_HEALTH, LOOT_BEAM_COLOR_HEALTH, [207, 71, 71]),
+            ("Cash", COOKED_RARITY_LEVEL_CASH, LOOT_BEAM_COLOR_CASH, [255, 255, 13]),
+            ("Mission", COOKED_RARITY_LEVEL_MISSION, LOOT_BEAM_COLOR_MISSION, [0, 255, 255]),
+            ("Seraph", COOKED_RARITY_LEVEL_SERAPH, LOOT_BEAM_COLOR_SERAPH, [255, 154, 184]),
+            ("Eridium", COOKED_RARITY_LEVEL_ERIDIUM, LOOT_BEAM_COLOR_ERIDIUM, [145, 50, 200]),
+            ("Pearlescent", COOKED_RARITY_LEVEL_PEARLESCENT, LOOT_BEAM_COLOR_PEARLESCENT, [0, 255, 255]),
+            ("Rainbow", COOKED_RARITY_LEVEL_RAINBOW, LOOT_BEAM_COLOR_RAINBOW, [242, 255, 161]),
+        ];
+        for (label, level, want_lin, want_srgb) in checks {
+            let got_srgb = cooked_globals
+                .rarity_srgb_for_level(level)
+                .unwrap_or_else(|| panic!("{label} (level {level}) missing from Startup.upk RarityLevelColors"));
+            assert_eq!(
+                [got_srgb[0], got_srgb[1], got_srgb[2]],
+                want_srgb,
+                "{label} (level {level}) sRGB mismatch against Startup.upk"
+            );
+            let got_lin = cooked_globals
+                .rarity_color_for_level(level)
+                .expect("cooked linear color");
+            for ch in 0..3 {
+                assert!(
+                    (got_lin[ch] - want_lin[ch]).abs() < 1e-4,
+                    "{label} (level {level}) channel {ch} linear mismatch: Startup.upk {:?} vs const {:?}",
+                    got_lin,
+                    want_lin
+                );
+            }
         }
     }
 }

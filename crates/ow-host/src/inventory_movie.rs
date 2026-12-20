@@ -12,10 +12,22 @@
 //!   cards with projectile counts & fun-stats height fit, and card occlusion bounds)
 //!
 //! **Verification status (AGENTS.md rule 7):**
-//! - All Scaleform clip paths, alphas, layout coordinates, font sizes, palette tints, 3D tilt focal
-//!   length (`1229.0`), and Ruffle 0.7.1 presentation rules in this module are **UNVERIFIED** in the
-//!   running game (derived from static captures, converted movie probes, and our clean-room JS
-//!   prototype).
+//! - **Observed in live `Borderlands2.exe`** (`bl-sdk`, Maya Level 8 `Save0008.sav` in `Sanctuary_P`,
+//!   2026-12-11 / 2026-12-12 `tabs_live.json` & `08_real_status_inventory.png`):
+//!   - `inventory` clip rests on frame `9` at `_xscale = 100.0, _yscale = 100.0, _yrotation = 5.8222 deg`.
+//!   - Equipped panel carries 4 vertical weapon slots (`1..4`, `cell1..cell4`) above a 2x2 gear grid
+//!     (top-left Shield `cell5`, top-right Class Mod `cell7`, bottom-left Grenade Mod `cell6`,
+//!     bottom-right Relic `cell8`).
+//!   - Backpack header displays square-bracketed sort tag (`BACKPACK [ALL]`).
+//!   - Standard non-unique weapon trait bullets on `ItemCard` render in white (not red), equipped
+//!     items display the green top-left checkmark, `LEVEL REQUIREMENT: N` sits in the top bar, and
+//!     the active weapon's ammo pool highlights in gold inside `AMMO`.
+//!   - Footer `tooltips.tooltips.htmlText` renders `[E] Select/Compare   [Q] Drop   [Escape] Close   [F] Inspect`
+//!     in `$WillowBody` `SIZE="15"` `COLOR="#A4E8F3"` `LEADING="-2"`.
+//! - All remaining Scaleform clip paths, alphas, layout coordinates, font sizes, palette tints, 3D
+//!   tilt focal length (`1229.0`), `N / MAX` full-capacity tinting, and Ruffle 0.7.1 presentation
+//!   rules in this module are **UNVERIFIED** in the running game (derived from static captures,
+//!   converted movie probes, and our clean-room JS prototype).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -177,6 +189,15 @@ const FUN_STATS_OVERLAP: f64 = 6.0;
 const ARROW_VALUE_GAP: f64 = 2.0;
 const FRAME_INSET: f64 = 0.896;
 
+/// Live `inventory._yrotation` observed on `Borderlands2.exe` `StatusMenuExGFxMovie` Frame 8
+/// (`tabs_live.json`, 2026-12-11: `5.8222 deg`).
+pub const DEFAULT_INVENTORY_Y_ROTATION_DEG: f64 = 5.8222;
+
+/// Live footer tooltip colour (`#A4E8F3`) and leading (`-2`) observed on `Borderlands2.exe`
+/// `StatusMenuExGFxMovie` (`08_real_status_inventory.png` & `tabs_live.json`, 2026-12-11 / 2026-12-12).
+pub const TOOLTIP_TEXT_COLOUR: u32 = 0xA4E8F3;
+const TOOLTIP_LEADING: i32 = -2;
+
 /// Host presentation colors for Scaleform Flash markup & vector fills (UNVERIFIED host palette).
 const BAND_COLOUR: u32 = 0xD8A828;
 const TILE_FILL_LIME: u32 = 0xB8E030;
@@ -188,6 +209,255 @@ const CARD_PROJECTILE_COLOUR: u32 = 0xF0C040;
 const CARD_RED_TEXT_COLOUR: u32 = 0xE84848;
 const HINT_DISABLED_COLOUR: u32 = 0x788896;
 const LIST_HEADER_TEXT_COLOUR: u32 = 0xF0F6FC;
+
+/// Slot category inside Borderlands 2's 8-cell `EQUIPPED` panel (`08_real_status_inventory.png`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EquippedCellKind {
+    /// Weapon slots `1..=4` (`cell1..cell4`, 0-based slot index `0..4`).
+    Weapon(usize),
+    /// Non-weapon gear slots (`cell5` = Shield, `cell6` = Grenade Mod, `cell7` = Class Mod, `cell8` = Relic).
+    Gear(GearSlotKind),
+}
+
+/// Exact `inventory.equippedPanel.cell1..cell8` layout descriptor matching live `Borderlands2.exe`
+/// (`08_real_status_inventory.png`: 4 vertical weapon slots above a 2x2 Shield/Class Mod +
+/// Grenade Mod/Relic grid).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EquippedCellSpec {
+    pub cell_index: usize,
+    pub clip_name: &'static str,
+    pub kind: EquippedCellKind,
+    pub row: u8,
+    pub col: u8,
+    pub label: &'static str,
+}
+
+/// Canonical 8-cell `EQUIPPED` panel layout matching `08_real_status_inventory.png`:
+/// - `cell1..cell4` (`0..4`): Weapon 1..4 stacked vertically (rows `0..4`, col `0`)
+/// - `cell5` (`4`): Shield (top-left of 2x2 gear grid, row `4`, col `0`)
+/// - `cell6` (`5`): Grenade Mod (bottom-left of 2x2 gear grid, row `5`, col `0`)
+/// - `cell7` (`6`): Class Mod (top-right of 2x2 gear grid, row `4`, col `1`)
+/// - `cell8` (`7`): Relic (bottom-right of 2x2 gear grid, row `5`, col `1`)
+pub const EQUIPPED_CELL_LAYOUT: [EquippedCellSpec; 8] = [
+    EquippedCellSpec {
+        cell_index: 0,
+        clip_name: "cell1",
+        kind: EquippedCellKind::Weapon(0),
+        row: 0,
+        col: 0,
+        label: "Weapon Slot 1",
+    },
+    EquippedCellSpec {
+        cell_index: 1,
+        clip_name: "cell2",
+        kind: EquippedCellKind::Weapon(1),
+        row: 1,
+        col: 0,
+        label: "Weapon Slot 2",
+    },
+    EquippedCellSpec {
+        cell_index: 2,
+        clip_name: "cell3",
+        kind: EquippedCellKind::Weapon(2),
+        row: 2,
+        col: 0,
+        label: "Weapon Slot 3",
+    },
+    EquippedCellSpec {
+        cell_index: 3,
+        clip_name: "cell4",
+        kind: EquippedCellKind::Weapon(3),
+        row: 3,
+        col: 0,
+        label: "Weapon Slot 4",
+    },
+    EquippedCellSpec {
+        cell_index: 4,
+        clip_name: "cell5",
+        kind: EquippedCellKind::Gear(GearSlotKind::Shield),
+        row: 4,
+        col: 0,
+        label: "Shield",
+    },
+    EquippedCellSpec {
+        cell_index: 5,
+        clip_name: "cell6",
+        kind: EquippedCellKind::Gear(GearSlotKind::GrenadeMod),
+        row: 5,
+        col: 0,
+        label: "Grenade Mod",
+    },
+    EquippedCellSpec {
+        cell_index: 6,
+        clip_name: "cell7",
+        kind: EquippedCellKind::Gear(GearSlotKind::ClassMod),
+        row: 4,
+        col: 1,
+        label: "Class Mod",
+    },
+    EquippedCellSpec {
+        cell_index: 7,
+        clip_name: "cell8",
+        kind: EquippedCellKind::Gear(GearSlotKind::Relic),
+        row: 5,
+        col: 1,
+        label: "Relic",
+    },
+];
+
+/// Returns the [`EquippedCellSpec`] for equipped slot index `0..8`.
+pub const fn equipped_cell_spec(slot_index: usize) -> Option<EquippedCellSpec> {
+    if slot_index < EQUIPPED_CELL_LAYOUT.len() {
+        Some(EQUIPPED_CELL_LAYOUT[slot_index])
+    } else {
+        None
+    }
+}
+
+/// Returns the [`GearSlotKind`] assigned to equipped cell `slot_index` (`4..8`), or `None` for
+/// weapon cells (`0..4`) and out-of-range indices.
+pub const fn gear_slot_for_equipped_cell(slot_index: usize) -> Option<GearSlotKind> {
+    match equipped_cell_spec(slot_index) {
+        Some(EquippedCellSpec {
+            kind: EquippedCellKind::Gear(kind),
+            ..
+        }) => Some(kind),
+        _ => None,
+    }
+}
+
+/// Formats `inventory.storagePanel.SetSortLabel` matching live `Borderlands2.exe`
+/// (`08_real_status_inventory.png`: square-bracketed `BACKPACK [ALL]`, `[TYPES]`, `[BRANDS]`,
+/// `[ITEMS]`, `[VALUE]`, or `[COMPARE]` during Compare/Transfer mode).
+pub fn format_backpack_sort_label(sort_mode: StockInventorySortMode, compare_mode: bool) -> String {
+    let tag = if compare_mode {
+        "COMPARE"
+    } else {
+        sort_mode.label()
+    };
+    format!("BACKPACK <font size=\"16\">[{}]</font>", escape_flash_html(tag))
+}
+
+/// Formats backpack slot occupancy as `"{used} / {capacity}"` (or `"{used}"` when `capacity == 0`;
+/// `UNVERIFIED` host spacing).
+pub fn format_backpack_count_spaced(used: usize, capacity: usize) -> String {
+    if capacity > 0 {
+        format!("{used} / {capacity}")
+    } else {
+        used.to_string()
+    }
+}
+
+/// Maps a [`WeaponFamily`] to its `inventory.ammo.highlight` frame label.
+pub const fn ammo_highlight_frame_for_weapon_family(family: WeaponFamily) -> &'static str {
+    match family {
+        WeaponFamily::Pistol => "pistol",
+        WeaponFamily::Smg => "smg",
+        WeaponFamily::AssaultRifle => "ar",
+        WeaponFamily::Shotgun => "shotgun",
+        WeaponFamily::SniperRifle => "sniper",
+        WeaponFamily::Launcher => "rocket",
+    }
+}
+
+/// Resolves the `inventory.ammo.highlight` frame matching `view.selected_card` (weapon -> its ammo
+/// family, Grenade Mod -> `"grenade"`, Shield/Class Mod/Relic -> `"none"`, empty selection ->
+/// active ammo pool or `"none"`), matching `08_real_status_inventory.png` and
+/// `AmmoPanelGFxObject.SetHighlight`.
+pub fn ammo_highlight_frame_for_view(view: &InventoryOverlayView) -> &'static str {
+    if let Some(card) = view.selected_card.as_ref() {
+        if let Some(family) = card.weapon_family {
+            return ammo_highlight_frame_for_weapon_family(family);
+        }
+        return match card.gear_slot {
+            Some(GearSlotKind::GrenadeMod) => "grenade",
+            Some(_) => "none",
+            None => "none",
+        };
+    }
+    for pool in &view.ammo_pools {
+        if pool.active
+            && let Some((_, frame)) = ammo_clip_and_frame(&pool.key)
+        {
+            return frame;
+        }
+    }
+    "none"
+}
+
+/// True when a plain-text weapon trait line is a standard white modifier bullet (rather than a
+/// red-text unique/legendary quote), matching `08_real_status_inventory.png` where standard
+/// manufacturer/part traits render in white.
+fn is_standard_white_trait_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let first = trimmed.as_bytes()[0];
+    if matches!(first, b'+' | b'-' | b'0'..=b'9') {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("fires ")
+        || lower.starts_with("consumes ")
+        || lower.starts_with("deals ")
+        || lower.starts_with("highly effective")
+        || lower.starts_with("weapon ")
+        || lower.starts_with("burst ")
+        || lower.starts_with("improved ")
+        || lower.starts_with("increased ")
+        || lower.starts_with("reduced ")
+        || lower.starts_with("grants ")
+        || lower.starts_with("absorbs ")
+        || lower.starts_with("chance ")
+        || lower.starts_with("when ")
+}
+
+/// Formats `ItemCard.SetFunStats` Flash HTML for `item`, preserving explicit `extras_markup`
+/// verbatim when supplied, rendering ordinary weapon traits in crisp white matching live
+/// `Borderlands2.exe` (`08_real_status_inventory.png`), and coloring explicit `[RED]` tags or
+/// high-rarity unique quote lines in red (`CARD_RED_TEXT_COLOUR`).
+pub fn format_card_fun_stats_html(
+    item: &InventoryItemCardView,
+    extras_markup: Option<&str>,
+) -> (String, bool) {
+    if let Some(markup) = extras_markup.filter(|m| !m.is_empty()) {
+        return (markup.to_string(), true);
+    }
+    let fun_lines: Vec<&str> = item
+        .flavor
+        .as_deref()
+        .map(|raw| raw.split(';').map(str::trim).filter(|s| !s.is_empty()).collect())
+        .unwrap_or_default();
+    if fun_lines.is_empty() {
+        return (String::new(), false);
+    }
+    let unique_rarity = rarity_sort_rank(&item.rarity_name) >= 5;
+    let mut out_html = String::new();
+    for (i, raw_line) in fun_lines.iter().enumerate() {
+        let (explicit_red, line) = if let Some(stripped) = raw_line.strip_prefix("[RED]") {
+            (true, stripped.trim())
+        } else {
+            (false, *raw_line)
+        };
+        if line.is_empty() {
+            continue;
+        }
+        let is_red = explicit_red
+            || (item.is_weapon && unique_rarity && i == 0 && !is_standard_white_trait_line(line));
+        let col = if is_red {
+            CARD_RED_TEXT_COLOUR
+        } else {
+            CARD_PLAIN_TEXT_COLOUR
+        };
+        out_html.push_str(&format!(
+            "• <font color=\"#{col:06x}\">{}</font>\n",
+            escape_flash_html(line)
+        ));
+    }
+    let has = !out_html.is_empty();
+    (out_html, has)
+}
 
 /// Recorded stock compare card tween arguments (`tools/hud_overlay/inventory.js` `compareTween`; UNVERIFIED).
 const COMPARE_TWEEN: [f64; 17] = [
@@ -962,6 +1232,8 @@ pub struct CurrencyAndSduReadout {
     pub cash_display: String,
     pub eridium_display: String,
     pub capacity_display: String,
+    /// Spaced capacity string (`"N / MAX"`, e.g. `"15 / 21"`).
+    pub spaced_capacity_display: String,
 }
 
 impl CurrencyAndSduReadout {
@@ -980,6 +1252,7 @@ impl CurrencyAndSduReadout {
         let cash_display = format_credits_with_commas(cash);
         let eridium_display = format!("E {eridium}");
         let capacity_display = format!("{used}/{effective_max}");
+        let spaced_capacity_display = format_backpack_count_spaced(used, effective_max);
         Self {
             cash,
             eridium,
@@ -990,6 +1263,7 @@ impl CurrencyAndSduReadout {
             cash_display,
             eridium_display,
             capacity_display,
+            spaced_capacity_display,
         }
     }
 
@@ -1561,6 +1835,7 @@ struct AppliedInventoryCache {
     money: Option<u32>,
     eridium: Option<u32>,
     ammo: Option<Vec<InventoryAmmoView>>,
+    ammo_highlight: Option<&'static str>,
     slots: Option<[AppliedSlotKey; 8]>,
     backpack: Option<AppliedBackpackKey>,
     selected_card: Option<Option<InventoryItemCardView>>,
@@ -1568,6 +1843,8 @@ struct AppliedInventoryCache {
     compare_active: Option<bool>,
     pending_swap_label: Option<Option<String>>,
     player_level: Option<u32>,
+    tooltip_html: Option<String>,
+    visibility_key: Option<(bool, bool, bool)>,
 }
 
 /// Clips inside `inventory` hidden in [`StatusMenuPresentation::EchoChromeWithOverlay`].
@@ -1965,7 +2242,14 @@ impl Bl2InventoryDriver {
         let Some(cell_path) = Self::equipped_cell_path(slot) else {
             return Ok(false);
         };
-        self.sync_cell_mark_badge(player, &cell_path, mark)
+        let changed = self.sync_cell_mark_badge(player, &cell_path, mark)?;
+        if changed
+            && let Some(ref mut cached_slots) = self.last.slots
+            && let Some(entry) = cached_slots.get_mut(slot)
+        {
+            entry.mark_code = item_mark_code(mark);
+        }
+        Ok(changed)
     }
 
     /// Diff-pushes a Favorite (`star`) / Trash (`X`) visual mark badge in-place onto the currently
@@ -1985,7 +2269,18 @@ impl Bl2InventoryDriver {
         else {
             return Ok(false);
         };
-        self.sync_cell_mark_badge(player, &cell_path, mark)
+        let changed = self.sync_cell_mark_badge(player, &cell_path, mark)?;
+        if changed
+            && let Some(ref mut cached_bp) = self.last.backpack
+        {
+            let code = item_mark_code(mark);
+            for (id, cached_code) in &mut cached_bp.row_marks {
+                if *id == item_id {
+                    *cached_code = code;
+                }
+            }
+        }
+        Ok(changed)
     }
 
     /// Drives Flash `onRollOver` / `onRollOut` hover transitions on equipped or backpack cells so
@@ -2277,6 +2572,9 @@ impl Bl2InventoryDriver {
             // Force the next Inventory sync to restore `inventory.*` visibility, cards, and tooltips cleanly.
             self.last.presentation = None;
             self.last.selected_card = None;
+            self.last.tooltip_html = None;
+            self.last.visibility_key = None;
+            self.last.ammo_highlight = None;
             self.applied_tab = Some(StatusMenuTab::Inventory);
             self.applied_tab_revision = Some(rev);
             return Ok(true);
@@ -2499,15 +2797,16 @@ impl Bl2InventoryDriver {
                 markup.push_str("   ");
             }
             markup.push_str(&format!(
-                "<font color=\"#{CARD_TEXT_COLOUR:06x}\">{}</font>",
+                "<font color=\"#{TOOLTIP_TEXT_COLOUR:06x}\">{}</font>",
                 escape_flash_html(label)
             ));
         }
         let html = format!(
-            "<p align=\"center\"><font face=\"$WillowBody\" size=\"15\">{markup}</font></p>"
+            "<textformat leading=\"{TOOLTIP_LEADING}\"><p align=\"center\"><font face=\"$WillowBody\" size=\"15\">{markup}</font></p></textformat>"
         );
         self.set_bool(player, "tooltips._visible", true)?;
         self.set_string(player, "tooltips.tooltips.htmlText", &html)?;
+        self.last.tooltip_html = Some(html);
         Ok(())
     }
 
@@ -3367,14 +3666,9 @@ impl Bl2InventoryDriver {
             any_change = true;
         }
 
-        // 2. Backpack sort header & capacity counter.
+        // 2. Backpack sort header & capacity counter (`BACKPACK [ALL]` & `N / MAX`).
         if self.last.sort_mode != Some(view.sort_mode) || mode_changed {
-            let tag = if compare_mode {
-                "COMPARE"
-            } else {
-                view.sort_mode.label()
-            };
-            let label = format!("BACKPACK <font size=\"16\">({})</font>", escape_flash_html(tag));
+            let label = format_backpack_sort_label(view.sort_mode, compare_mode);
             self.invoke_raw(
                 player,
                 "inventory.storagePanel.SetSortLabel",
@@ -3388,11 +3682,9 @@ impl Bl2InventoryDriver {
             || self.last.backpack_capacity != Some(view.backpack_capacity)
             || mode_changed
         {
-            let cap_text = if view.backpack_capacity > 0 {
-                format!("{}/{}", view.backpack_used, view.backpack_capacity)
-            } else {
-                view.backpack_used.to_string()
-            };
+            let cap_text = format_backpack_count_spaced(view.backpack_used, view.backpack_capacity);
+            let backpack_full =
+                view.backpack_capacity > 0 && view.backpack_used >= view.backpack_capacity;
             self.invoke_raw(
                 player,
                 "inventory.SetStorageInfoCardTitle",
@@ -3405,11 +3697,15 @@ impl Bl2InventoryDriver {
             )?;
             // The plate's built-in digits font lacks `/`, so re-write via `$WillowBody` (`inventory.js:1929-1933`).
             let plate = "inventory.storageCount.capacity";
-            let plate_col = self.get_number(player, &format!("{plate}.textColor"))?;
-            let tint = if plate_col.is_finite() && plate_col > 0.0 {
-                plate_col as u32
+            let tint = if backpack_full {
+                COMPARE_WORSE_HEX
             } else {
-                LIST_HEADER_TEXT_COLOUR
+                let plate_col = self.get_number(player, &format!("{plate}.textColor"))?;
+                if plate_col.is_finite() && plate_col > 0.0 {
+                    plate_col as u32
+                } else {
+                    LIST_HEADER_TEXT_COLOUR
+                }
             };
             self.set_bool(player, &format!("{plate}.html"), true)?;
             self.set_string(
@@ -3449,13 +3745,12 @@ impl Bl2InventoryDriver {
             any_change = true;
         }
 
-        // 4. Ammo pools & highlight frame.
+        // 4. Ammo pools & selected-item highlight frame (diff-cached independently for 0 idle churn).
         if self.last.ammo.as_ref() != Some(&view.ammo_pools) {
             let has_ammo = !view.ammo_pools.is_empty();
             self.set_bool(player, "inventory.ammo._visible", has_ammo)?;
-            let mut active_frame = "none";
             for pool in &view.ammo_pools {
-                if let Some((clip_stem, frame)) = ammo_clip_and_frame(&pool.key) {
+                if let Some((clip_stem, _)) = ammo_clip_and_frame(&pool.key) {
                     self.set_bool(player, &format!("inventory.ammo.{clip_stem}._visible"), true)?;
                     self.set_string(
                         player,
@@ -3472,13 +3767,15 @@ impl Bl2InventoryDriver {
                         &format!("inventory.ammo.{clip_stem}_max.text"),
                         &pool.max.to_string(),
                     )?;
-                    if pool.active {
-                        active_frame = frame;
-                    }
                 }
             }
-            self.goto_and_stop_label(player, Some("inventory.ammo.highlight"), active_frame)?;
             self.last.ammo = Some(view.ammo_pools.clone());
+            any_change = true;
+        }
+        let want_ammo_highlight = ammo_highlight_frame_for_view(view);
+        if self.last.ammo_highlight != Some(want_ammo_highlight) {
+            self.goto_and_stop_label(player, Some("inventory.ammo.highlight"), want_ammo_highlight)?;
+            self.last.ammo_highlight = Some(want_ammo_highlight);
             any_change = true;
         }
 
@@ -3700,7 +3997,7 @@ impl Bl2InventoryDriver {
 
         if any_change || inspect_changed {
             self.visual_layout.is_compare_or_inspect = compare_mode || inspect_active;
-            self.apply_movie_visibility(player, view)?;
+            self.apply_movie_visibility(player, view, false)?;
             if self.has_real_layout {
                 self.refresh_visual_layout(player, view)?;
             }
@@ -3719,7 +4016,7 @@ impl Bl2InventoryDriver {
         view: &InventoryOverlayView,
     ) -> Result<(), MovieError> {
         self.finish_all_panel_tweens(player);
-        self.apply_movie_visibility(player, view)?;
+        self.apply_movie_visibility(player, view, true)?;
         self.update_3d_tilt(player)?;
         if !(self.inspect_mode && view.selected_card.is_some()) {
             self.place_storage_and_equipped_panels(player, view)?;
@@ -3736,7 +4033,15 @@ impl Bl2InventoryDriver {
         &mut self,
         player: &mut RuffleMoviePlayer,
         view: &InventoryOverlayView,
+        force: bool,
     ) -> Result<(), MovieError> {
+        let inspect_active = self.inspect_mode && view.selected_card.is_some();
+        let has_ammo = !view.ammo_pools.is_empty();
+        let bp_focus = is_backpack_focused(view);
+        let vis_key = (inspect_active, has_ammo, bp_focus);
+        if !force && !self.inspect_applied && self.last.visibility_key == Some(vis_key) {
+            return Ok(());
+        }
         let stat_entries: Vec<(String, bool)> = self
             .stat_visibility
             .iter()
@@ -3749,7 +4054,6 @@ impl Bl2InventoryDriver {
                 self.set_bool(player, &format!("{path}._visible"), visible)?;
             }
         }
-        let inspect_active = self.inspect_mode && view.selected_card.is_some();
         if inspect_active {
             for clip in [
                 "inventory.equippedPanel",
@@ -3796,6 +4100,7 @@ impl Bl2InventoryDriver {
                     }
                 }
             }
+            self.last.visibility_key = Some(vis_key);
             return Ok(());
         }
         if self.inspect_applied {
@@ -3819,8 +4124,6 @@ impl Bl2InventoryDriver {
                 self.set_number(player, "tooltips.tooltips._width", fw)?;
             }
         }
-        let has_ammo = !view.ammo_pools.is_empty();
-        let bp_focus = is_backpack_focused(view);
         self.set_bool(player, "inventory.ammo._visible", has_ammo)?;
         self.set_bool(player, "inventory.currencyPanel._visible", !bp_focus)?;
         self.set_bool(player, "inventory.currencyPanel.credits._visible", true)?;
@@ -3830,6 +4133,7 @@ impl Bl2InventoryDriver {
         self.set_bool(player, "inventory.arrowRight._visible", !bp_focus)?;
         self.set_bool(player, "inventory.equippedPanel.gunzerker1._visible", false)?;
         self.set_bool(player, "inventory.equippedPanel.gunzerker2._visible", false)?;
+        self.last.visibility_key = Some(vis_key);
         Ok(())
     }
 
@@ -3838,7 +4142,7 @@ impl Bl2InventoryDriver {
         player: &mut RuffleMoviePlayer,
         view: &InventoryOverlayView,
     ) -> Result<(), MovieError> {
-        if self.inspect_mode && view.selected_card.is_some() {
+        let html = if self.inspect_mode && view.selected_card.is_some() {
             let inspect_hints = [
                 ("[Mouse-1 / WASD] Rotate", true),
                 ("[Wheel / +/-] Zoom", true),
@@ -3850,7 +4154,7 @@ impl Bl2InventoryDriver {
                     markup.push_str("   ");
                 }
                 let colour = if enabled {
-                    CARD_TEXT_COLOUR
+                    TOOLTIP_TEXT_COLOUR
                 } else {
                     HINT_DISABLED_COLOUR
                 };
@@ -3859,68 +4163,70 @@ impl Bl2InventoryDriver {
                     escape_flash_html(label)
                 ));
             }
-            let html = format!(
-                "<p align=\"center\"><font face=\"$WillowBody\" size=\"14\">{markup}</font></p>"
-            );
-            self.set_bool(player, "tooltips._visible", true)?;
-            self.set_string(player, "tooltips.tooltips.htmlText", &html)?;
+            format!(
+                "<textformat leading=\"{TOOLTIP_LEADING}\"><p align=\"center\"><font face=\"$WillowBody\" size=\"14\">{markup}</font></p></textformat>"
+            )
+        } else {
+            // Live BL2 Inventory tooltip bar matching `08_real_status_inventory.png` and `tabs_live.json`
+            // (`[E] Select/Compare   [Q] Drop   [Escape] Close   [F] Inspect`, `#A4E8F3`, size 15, leading -2).
+            let has_item = view.selected_card.is_some();
+            let in_transfer = view.pending_swap_label.is_some();
+            let from_left = is_equipped_origin_transfer(view);
+            let empty_selected = selected_empty_backpack_index(view).is_some();
+            let should_show_sort = (!in_transfer
+                && (view.focus == InventoryPanelFocus::Backpack || empty_selected))
+                || (in_transfer && from_left);
+
+            let mut hints: Vec<(&str, bool)> = Vec::with_capacity(5);
+            let confirm_label = if in_transfer {
+                if view.compare_card.is_some() {
+                    "[E] Swap"
+                } else {
+                    "[E] Equip"
+                }
+            } else {
+                "[E] Select/Compare"
+            };
+            hints.push((confirm_label, has_item));
+            hints.push(("[Q] Drop", has_item && !in_transfer));
+            if should_show_sort {
+                hints.push(("[PgUp/PgDn] Sort", !in_transfer));
+            }
+            hints.push((
+                if in_transfer || (view.compare_active && view.compare_card.is_some()) {
+                    "[Escape] Cancel"
+                } else {
+                    "[Escape] Close"
+                },
+                true,
+            ));
+            hints.push(("[F] Inspect", has_item));
+
+            let mut markup = String::new();
+            for (idx, (label, enabled)) in hints.into_iter().enumerate() {
+                if idx > 0 {
+                    markup.push_str("   ");
+                }
+                let colour = if enabled {
+                    TOOLTIP_TEXT_COLOUR
+                } else {
+                    HINT_DISABLED_COLOUR
+                };
+                markup.push_str(&format!(
+                    "<font color=\"#{colour:06x}\">{}</font>",
+                    escape_flash_html(label)
+                ));
+            }
+            format!(
+                "<textformat leading=\"{TOOLTIP_LEADING}\"><p align=\"center\"><font face=\"$WillowBody\" size=\"15\">{markup}</font></p></textformat>"
+            )
+        };
+        if self.last.tooltip_html.as_deref() == Some(html.as_str()) {
             return Ok(());
         }
-        // Live BL2 Inventory tooltip bar matching `08_real_status_inventory.png` and `tabs_live.json`
-        // (`[E] Select/Compare   [Q] Drop   [Escape] Close   [F] Inspect`, 2026-12-12).
-        let has_item = view.selected_card.is_some();
-        let in_transfer = view.pending_swap_label.is_some();
-        let from_left = is_equipped_origin_transfer(view);
-        let empty_selected = selected_empty_backpack_index(view).is_some();
-        let should_show_sort = (!in_transfer
-            && (view.focus == InventoryPanelFocus::Backpack || empty_selected))
-            || (in_transfer && from_left);
-
-        let mut hints: Vec<(&str, bool)> = Vec::with_capacity(5);
-        let confirm_label = if in_transfer {
-            if view.compare_card.is_some() {
-                "[E] Swap"
-            } else {
-                "[E] Equip"
-            }
-        } else {
-            "[E] Select/Compare"
-        };
-        hints.push((confirm_label, has_item));
-        hints.push(("[Q] Drop", has_item && !in_transfer));
-        if should_show_sort {
-            hints.push(("[PgUp/PgDn] Sort", !in_transfer));
-        }
-        hints.push((
-            if in_transfer || (view.compare_active && view.compare_card.is_some()) {
-                "[Escape] Cancel"
-            } else {
-                "[Escape] Close"
-            },
-            true,
-        ));
-        hints.push(("[F] Inspect", has_item));
-
-        let mut markup = String::new();
-        for (idx, (label, enabled)) in hints.into_iter().enumerate() {
-            if idx > 0 {
-                markup.push_str("   ");
-            }
-            let colour = if enabled {
-                CARD_TEXT_COLOUR
-            } else {
-                HINT_DISABLED_COLOUR
-            };
-            markup.push_str(&format!(
-                "<font color=\"#{colour:06x}\">{}</font>",
-                escape_flash_html(label)
-            ));
-        }
-        let html = format!(
-            "<p align=\"center\"><font face=\"$WillowBody\" size=\"15\">{markup}</font></p>"
-        );
         self.set_bool(player, "tooltips._visible", true)?;
         self.set_string(player, "tooltips.tooltips.htmlText", &html)?;
+        self.last.tooltip_html = Some(html);
         Ok(())
     }
 
@@ -5094,33 +5400,9 @@ impl Bl2InventoryDriver {
         }
 
         // Format fun stats (preserving optional Flash `funStatsMarkup` passthrough when supplied;
-        // otherwise plain-text `;`-joined lines with red first line for weapons; `item_card.js:212-218`).
-        let (fun_html, has_fun_stats) = if let Some(markup) =
-            extras.fun_stats_markup.filter(|m| !m.is_empty())
-        {
-            (markup.to_string(), true)
-        } else {
-            let fun_lines: Vec<&str> = item
-                .flavor
-                .as_deref()
-                .map(|raw| raw.split(';').map(str::trim).filter(|s| !s.is_empty()).collect())
-                .unwrap_or_default();
-            let red_first = item.is_weapon;
-            let mut out_html = String::new();
-            for (i, line) in fun_lines.iter().enumerate() {
-                let col = if red_first && i == 0 {
-                    CARD_RED_TEXT_COLOUR
-                } else {
-                    CARD_PLAIN_TEXT_COLOUR
-                };
-                out_html.push_str(&format!(
-                    "• <font color=\"#{col:06x}\">{}</font>\n",
-                    escape_flash_html(line)
-                ));
-            }
-            let has = !fun_lines.is_empty();
-            (out_html, has)
-        };
+        // standard weapon trait bullets render in white matching `08_real_status_inventory.png`,
+        // while explicit `[RED]` tags or high-rarity unique quote lines render in red).
+        let (fun_html, has_fun_stats) = format_card_fun_stats_html(item, extras.fun_stats_markup);
         self.invoke_raw(
             player,
             &format!("{card}.SetFunStats"),
@@ -8235,6 +8517,155 @@ mod tests {
             driver.avm_calls_total(),
             calls_after_tab,
             "static ECHO menu frames must perform 0 AVM1 mutations"
+        );
+    }
+
+    #[test]
+    fn real_game_inventory_parity_layout_brackets_spaced_count_ammo_highlight_card_and_dirty_cache() {
+        // 1. Exact 4-weapon + 2x2 Shield/ClassMod/GrenadeMod/Relic layout (`08_real_status_inventory.png`).
+        assert_eq!(EQUIPPED_CELL_LAYOUT.len(), 8);
+        for slot in 0..4 {
+            let spec = equipped_cell_spec(slot).unwrap();
+            assert_eq!(spec.kind, EquippedCellKind::Weapon(slot));
+            assert_eq!(spec.col, 0);
+            assert_eq!(spec.row, slot as u8);
+            assert_eq!(gear_slot_for_equipped_cell(slot), None);
+        }
+        let shield = equipped_cell_spec(4).unwrap();
+        let grenade = equipped_cell_spec(5).unwrap();
+        let class_mod = equipped_cell_spec(6).unwrap();
+        let relic = equipped_cell_spec(7).unwrap();
+        assert_eq!(shield.kind, EquippedCellKind::Gear(GearSlotKind::Shield));
+        assert_eq!((shield.row, shield.col), (4, 0));
+        assert_eq!(class_mod.kind, EquippedCellKind::Gear(GearSlotKind::ClassMod));
+        assert_eq!((class_mod.row, class_mod.col), (4, 1));
+        assert_eq!(grenade.kind, EquippedCellKind::Gear(GearSlotKind::GrenadeMod));
+        assert_eq!((grenade.row, grenade.col), (5, 0));
+        assert_eq!(relic.kind, EquippedCellKind::Gear(GearSlotKind::Relic));
+        assert_eq!((relic.row, relic.col), (5, 1));
+        assert_eq!(equipped_cell_spec(8), None);
+
+        // 2. Square-bracketed backpack sort indicator (`BACKPACK [ALL]`, `BACKPACK [COMPARE]`).
+        assert_eq!(
+            format_backpack_sort_label(StockInventorySortMode::All, false),
+            "BACKPACK <font size=\"16\">[ALL]</font>"
+        );
+        assert_eq!(
+            format_backpack_sort_label(StockInventorySortMode::Brands, false),
+            "BACKPACK <font size=\"16\">[BRANDS]</font>"
+        );
+        assert_eq!(
+            format_backpack_sort_label(StockInventorySortMode::All, true),
+            "BACKPACK <font size=\"16\">[COMPARE]</font>"
+        );
+
+        // 3. Spaced backpack count `N / MAX` & `CurrencyAndSduReadout::spaced_capacity_display`.
+        assert_eq!(format_backpack_count_spaced(3, 12), "3 / 12");
+        assert_eq!(format_backpack_count_spaced(0, 0), "0");
+        let readout = CurrencyAndSduReadout::from_counts(2715, 7, 5, 12);
+        assert_eq!(readout.spaced_capacity_display, "5 / 12");
+        assert_eq!(readout.capacity_display, "5/12");
+
+        // 4. Fun-stats card formatting: standard weapon trait lines render white, explicit `[RED]`
+        //    or legendary quote renders red, and `fun_stats_markup` passes through verbatim.
+        let mut view = sample_inventory_view(false, false);
+        let mut weapon_card = view.selected_card.clone().unwrap();
+        weapon_card.rarity_name = "Uncommon".to_string();
+        weapon_card.flavor = Some("Fires quickly; +25% Critical Hit Damage".to_string());
+        let (white_html, has_white) = format_card_fun_stats_html(&weapon_card, None);
+        assert!(has_white);
+        assert!(white_html.contains("#f0f4f8"), "standard trait must be white: {white_html}");
+        assert!(!white_html.contains("#e84848"), "standard trait must not be red: {white_html}");
+
+        weapon_card.rarity_name = "Legendary".to_string();
+        weapon_card.flavor = Some("Synthetic legendary quote.; +50% Weapon Damage".to_string());
+        let (leg_html, has_leg) = format_card_fun_stats_html(&weapon_card, None);
+        assert!(has_leg);
+        assert!(leg_html.contains("#e84848"), "legendary quote line must be red: {leg_html}");
+        assert!(leg_html.contains("#f0f4f8"), "trailing stat trait must stay white: {leg_html}");
+
+        // 5. Driver pushes `[ALL]`, `N / MAX`, live `#a4e8f3` + `leading="-2"` tooltips, dynamic
+        //    ammo highlight across weapon / grenade mod / shield selection, and maintains 0 AVM1
+        //    churn when syncing unchanged state or matching a direct mark update!
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new(
+                "UI_StatusMenu/ParityInv.swf",
+                build_synthetic_mock_status_menu_swf(),
+            ))
+            .unwrap();
+        let mut driver = Bl2InventoryDriver::new(handle);
+        view.backpack_used = 4;
+        view.backpack_capacity = 12;
+        assert!(driver.tick(&mut player, &view, 1.0 / 30.0).unwrap());
+
+        assert_eq!(
+            player
+                .get_variable(handle, "inventory.storagePanel.sortLabel")
+                .unwrap(),
+            AsValue::String("BACKPACK <font size=\"16\">[ALL]</font>".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "inventory.storageData").unwrap(),
+            AsValue::String("4 / 12".to_string())
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "inventory.ammo.highlight.frame")
+                .unwrap(),
+            AsValue::String("pistol".to_string())
+        );
+        match player.get_variable(handle, "tooltips.tooltips.htmlText").unwrap() {
+            AsValue::String(s) => {
+                assert!(s.contains("leading=\"-2\""), "expected leading=-2: {s}");
+                assert!(s.contains("#a4e8f3"), "expected live #a4e8f3 cyan: {s}");
+                assert!(s.contains("[E] Select/Compare"), "expected Select/Compare: {s}");
+                assert!(s.contains("[F] Inspect"), "expected Inspect: {s}");
+            }
+            other => panic!("expected tooltip html string, got {other:?}"),
+        }
+
+        // Selecting a Grenade Mod switches ammo highlight to `"grenade"`, Shield switches to `"none"`.
+        let mut grenade_view = view.clone();
+        grenade_view.equipped_cursor = 5;
+        grenade_view.selected_card = grenade_view.equipped_gear[1].clone();
+        driver.sync_view(&mut player, &grenade_view).unwrap();
+        assert_eq!(
+            player
+                .get_variable(handle, "inventory.ammo.highlight.frame")
+                .unwrap(),
+            AsValue::String("grenade".to_string())
+        );
+        let mut shield_view = view.clone();
+        shield_view.equipped_cursor = 4;
+        shield_view.selected_card = shield_view.equipped_gear[0].clone();
+        driver.sync_view(&mut player, &shield_view).unwrap();
+        assert_eq!(
+            player
+                .get_variable(handle, "inventory.ammo.highlight.frame")
+                .unwrap(),
+            AsValue::String("none".to_string())
+        );
+
+        // Direct equipped mark badge update updates cache so subsequent matching `sync_view` does 0 calls!
+        driver.sync_view(&mut player, &view).unwrap();
+        assert!(driver.sync_equipped_mark_badge(&mut player, 0, ItemMark::Favorite).unwrap());
+        let mut fav_view = view.clone();
+        if let Some(w0) = fav_view.equipped_weapons[0].as_mut() {
+            w0.mark = ItemMark::Favorite;
+        }
+        if let Some(sel) = fav_view.selected_card.as_mut() {
+            sel.mark = ItemMark::Favorite;
+        }
+        driver.sync_view(&mut player, &fav_view).unwrap();
+        let calls_after_fav_sync = driver.avm_calls_total();
+        for _ in 0..5 {
+            driver.sync_view(&mut player, &fav_view).unwrap();
+        }
+        assert_eq!(
+            driver.avm_calls_total(),
+            calls_after_fav_sync,
+            "unchanged view after mark update must issue 0 AVM1 calls"
         );
     }
 }

@@ -211,6 +211,33 @@ impl PauseMenuEntry {
         PauseMenuEntry::QuitToDesktop,
     ];
 
+    /// Stock Borderlands 2 Pause Menu caption as observed live in `03_real_pause_menu.png`
+    /// (`RESUME`, `NETWORK MODE`, `OPTIONS`, `ACHIEVEMENTS`, `QUIT`; host `label()` renders
+    /// `QuitToDesktop` as `"SAVE & QUIT"` to reflect save-and-return-to-Main-Menu semantics).
+    pub const fn stock_bl2_label(self) -> &'static str {
+        match self {
+            PauseMenuEntry::Resume => "RESUME",
+            PauseMenuEntry::NetworkMode => "NETWORK MODE",
+            PauseMenuEntry::Options => "OPTIONS",
+            PauseMenuEntry::Achievements => "ACHIEVEMENTS",
+            PauseMenuEntry::ReturnToSanctuary => "RETURN TO SANCTUARY",
+            PauseMenuEntry::QuitToDesktop => "QUIT",
+        }
+    }
+
+    /// Own-words contextual subtitle describing what this Pause Menu entry does (**UNVERIFIED**;
+    /// zero verbatim game prose per `AGENTS.md` rule 1).
+    pub const fn subtitle(self) -> &'static str {
+        match self {
+            PauseMenuEntry::Resume => "Return to active gameplay",
+            PauseMenuEntry::NetworkMode => "Cycle party privacy (Offline, Friends, Invite, LAN, Public)",
+            PauseMenuEntry::Options => "Adjust Gameplay, Video, Audio, and Keyboard / Mouse settings",
+            PauseMenuEntry::Achievements => "View challenges and progression milestones",
+            PauseMenuEntry::ReturnToSanctuary => "Warp back to the Sanctuary spawn point",
+            PauseMenuEntry::QuitToDesktop => "Save progress and return to the Main Menu",
+        }
+    }
+
     /// Display caption pushed to `WillowScrollingList.AddListItem`.
     ///
     /// Pause mode renders `QuitToDesktop` as `"SAVE & QUIT"` (matching save-and-return-to-Main-Menu
@@ -385,6 +412,11 @@ impl PauseMenuState {
         }
         let idx = self.selected.min(self.entries.len() - 1);
         self.entries.get(idx).copied()
+    }
+
+    /// Returns the own-words contextual subtitle for [`Self::selected_entry`] (**UNVERIFIED**).
+    pub fn selected_subtitle(&self) -> Option<&'static str> {
+        self.selected_entry().map(PauseMenuEntry::subtitle)
     }
 
     /// Returns the [`PauseMenuAction`] for [`Self::selected_entry`].
@@ -1230,8 +1262,8 @@ fn format_volume_percent_value(vol: f32, default: f32) -> String {
 }
 
 /// Live-adjustable host user options persisted as plain `key=value` lines in
-/// `local/config/options.cfg` (**UNVERIFIED** defaults, ranges, and INI schema;
-/// AI-assisted (Antigravity / Gemini 4 Neon), Lane WD-2).
+/// `local/config/options.cfg` (**UNVERIFIED** defaults, ranges, and persistence schema;
+/// AI-assisted (Antigravity / Gemini 4 Neon), Lanes WD-2 & P5-04).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HostUserOptions {
     /// Horizontal field of view in degrees (`70.0..=110.0`, step `2.0`, default `90.0`, `UNVERIFIED`).
@@ -1240,9 +1272,10 @@ pub struct HostUserOptions {
     pub mouse_sensitivity: f32,
     /// Invert vertical mouse look axis (default `false`, `UNVERIFIED`).
     pub invert_y: bool,
-    /// Default crouch behaviour (`false` = hold Ctrl; `true` = toggle default; both Ctrl hold and
-    /// C toggle remain available in gameplay; `UNVERIFIED`).
+    /// Default crouch behaviour (`false` = hold Ctrl; `true` = toggle Ctrl/C; `UNVERIFIED`).
     pub toggle_crouch: bool,
+    /// Aim Down Sights / Zoom behaviour (`false` = hold RMB; `true` = toggle RMB; `UNVERIFIED`).
+    pub toggle_ads: bool,
     /// Vertical sync presentation mode (default `true`, `UNVERIFIED`).
     pub vsync: bool,
     /// Master audio mixer gain (`0.0..=1.0`, step `0.05`, default `0.85`, `UNVERIFIED`).
@@ -1267,6 +1300,7 @@ impl Default for HostUserOptions {
             mouse_sensitivity: HOST_OPTION_SENSITIVITY_DEFAULT,
             invert_y: false,
             toggle_crouch: false,
+            toggle_ads: false,
             vsync: true,
             master_volume: HOST_OPTION_MASTER_VOLUME_DEFAULT,
             sfx_volume: HOST_OPTION_SFX_VOLUME_DEFAULT,
@@ -1304,6 +1338,7 @@ impl HostUserOptions {
             ),
             invert_y: self.invert_y,
             toggle_crouch: self.toggle_crouch,
+            toggle_ads: self.toggle_ads,
             vsync: self.vsync,
             master_volume: sanitize_host_option_f32(
                 self.master_volume,
@@ -1334,7 +1369,7 @@ impl HostUserOptions {
         }
     }
 
-    /// Serializes sanitized options into clean plain `key=value` INI lines with zero external
+    /// Serializes sanitized options into clean plain `key=value` lines with zero external
     /// crate dependencies (uses `{val:?}` float formatting to satisfy lint rule N6).
     pub fn to_ini_string(&self) -> String {
         let s = self.sanitized();
@@ -1350,6 +1385,7 @@ impl HostUserOptions {
              mouse_sensitivity={sens:?}\n\
              invert_y={}\n\
              toggle_crouch={}\n\
+             toggle_ads={}\n\
              vsync={}\n\
              master_volume={master:?}\n\
              sfx_volume={sfx:?}\n\
@@ -1359,13 +1395,14 @@ impl HostUserOptions {
              fast_warp_respawn={}\n",
             s.invert_y,
             s.toggle_crouch,
+            s.toggle_ads,
             s.vsync,
             s.subtitles_enabled,
             s.fast_warp_respawn,
         )
     }
 
-    /// Parses plain `key=value` INI text into sanitized [`HostUserOptions`].
+    /// Parses plain `key=value` config text into sanitized [`HostUserOptions`].
     ///
     /// Missing keys, unknown keys, comments (`#` or `;`), optional single-word `[section]` lines,
     /// malformed values, `NaN`, and `±Inf` never panic: invalid/non-finite fields fall back to
@@ -1424,6 +1461,11 @@ impl HostUserOptions {
                         out.toggle_crouch = b;
                     }
                 }
+                "toggle_ads" | "toggle_zoom" => {
+                    if let Some(b) = parse_ini_bool(val_no_comment) {
+                        out.toggle_ads = b;
+                    }
+                }
                 "vsync" => {
                     if let Some(b) = parse_ini_bool(val_no_comment) {
                         out.vsync = b;
@@ -1456,7 +1498,7 @@ impl HostUserOptions {
                         out.music_volume = v;
                     }
                 }
-                "voice_volume" => {
+                "voice_volume" | "dialogue_volume" | "dialog_volume" => {
                     if let Some(v) = parse_ini_finite_f32(
                         val_no_comment,
                         HOST_OPTION_VOLUME_MIN,
@@ -1613,6 +1655,12 @@ impl HostUserOptions {
         true
     }
 
+    /// Toggles [`Self::toggle_ads`] (hold vs toggle Aim Down Sights / Zoom) and returns `true`.
+    pub fn toggle_ads_mode(&mut self) -> bool {
+        self.toggle_ads = !self.toggle_ads;
+        true
+    }
+
     /// Toggles [`Self::vsync`] and returns `true`.
     pub fn toggle_vsync(&mut self) -> bool {
         self.vsync = !self.vsync;
@@ -1764,6 +1812,8 @@ pub enum PauseMenuKey {
     PageUp,
     PageDown,
     Tab,
+    /// `[N]` Network Mode shortcut shown in live BL2 Pause Menu (`03_real_pause_menu.png`).
+    NetworkMode,
 }
 
 impl PauseMenuKey {
@@ -1778,39 +1828,51 @@ impl PauseMenuKey {
             Self::Escape | Self::Backspace => PauseNavInput::Back,
             Self::PageUp => PauseNavInput::PageUp,
             Self::PageDown | Self::Tab => PauseNavInput::PageDown,
+            Self::NetworkMode => PauseNavInput::Confirm,
         }
     }
 }
 
-/// Category tab inside the interactive Pause & Front-End Options submenu
-/// (`UNVERIFIED` host stand-in; AI-assisted (Antigravity / Gemini 4 Neon)).
+/// Category tab inside the interactive Pause & Front-End Options submenu matching real PC
+/// Borderlands 2 (`Gameplay`, `Video`, `Audio`, `Keyboard / Mouse`; `UNVERIFIED` host layout;
+/// AI-assisted (Antigravity / Gemini 4 Neon), Lane P5-04).
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum OptionsCategory {
     #[default]
-    GameplayVideo,
+    Gameplay,
+    Video,
     Audio,
-    Controls,
+    KeyboardMouse,
 }
 
 impl OptionsCategory {
-    /// Ordered Options tabs (`Gameplay / Video`, `Audio`, `Controls`; **UNVERIFIED**).
-    pub const ALL: [Self; 3] = [Self::GameplayVideo, Self::Audio, Self::Controls];
+    /// Ordered Options tabs matching real PC BL2 (`Gameplay`, `Video`, `Audio`, `Keyboard / Mouse`;
+    /// **UNVERIFIED**).
+    pub const ALL: [Self; 4] = [
+        Self::Gameplay,
+        Self::Video,
+        Self::Audio,
+        Self::KeyboardMouse,
+    ];
 
     /// Short uppercase tab label (**UNVERIFIED**).
     pub const fn label(self) -> &'static str {
         match self {
-            Self::GameplayVideo => "GAMEPLAY / VIDEO",
+            Self::Gameplay => "GAMEPLAY",
+            Self::Video => "VIDEO",
             Self::Audio => "AUDIO",
-            Self::Controls => "CONTROLS",
+            Self::KeyboardMouse => "KEYBOARD / MOUSE",
         }
     }
 
     /// Header text rendered into `menu.inner.menuHeader.menuHeaderText` (**UNVERIFIED**).
     pub const fn header_title(self) -> &'static str {
         match self {
-            Self::GameplayVideo => "OPTIONS - GAMEPLAY / VIDEO",
+            Self::Gameplay => "OPTIONS - GAMEPLAY",
+            Self::Video => "OPTIONS - VIDEO",
             Self::Audio => "OPTIONS - AUDIO",
-            Self::Controls => "OPTIONS - CONTROLS",
+            Self::KeyboardMouse => "OPTIONS - KEYBOARD / MOUSE",
         }
     }
 
@@ -1822,7 +1884,7 @@ impl OptionsCategory {
     }
 }
 
-/// Single read-only keybind entry displayed in the Options `Controls` reference view
+/// Single read-only keybind entry displayed in the Options `Keyboard / Mouse` reference view
 /// (**UNVERIFIED** host keybindings; AI-assisted (Antigravity / Gemini 4 Neon)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct KeybindEntry {
@@ -1830,24 +1892,24 @@ pub struct KeybindEntry {
     pub binding: &'static str,
 }
 
-/// Read-only default OpenWillow host keybind reference table shown in Options -> Controls
-/// (**UNVERIFIED** host bindings).
-pub const DEFAULT_KEYBIND_TABLE: [KeybindEntry; 13] = [
+/// Read-only default PC Borderlands 2 / OpenWillow keybind reference table shown in
+/// `Options -> Keyboard / Mouse` (**UNVERIFIED** host bindings aligned with `play/input.rs`).
+pub const DEFAULT_KEYBIND_TABLE: [KeybindEntry; 15] = [
     KeybindEntry {
         action: "Move",
         binding: "WASD",
     },
     KeybindEntry {
-        action: "Sprint",
-        binding: "Shift",
+        action: "Jump",
+        binding: "Space",
     },
     KeybindEntry {
         action: "Crouch",
         binding: "Ctrl / C",
     },
     KeybindEntry {
-        action: "Jump",
-        binding: "Space",
+        action: "Sprint",
+        binding: "Shift",
     },
     KeybindEntry {
         action: "Fire / ADS",
@@ -1858,31 +1920,39 @@ pub const DEFAULT_KEYBIND_TABLE: [KeybindEntry; 13] = [
         binding: "R",
     },
     KeybindEntry {
-        action: "Melee",
-        binding: "V",
-    },
-    KeybindEntry {
-        action: "Grenade",
-        binding: "G",
+        action: "Use / Vacuum",
+        binding: "E (Hold: Vacuum)",
     },
     KeybindEntry {
         action: "Action Skill",
         binding: "F",
     },
     KeybindEntry {
-        action: "Interact",
-        binding: "E",
+        action: "Grenade",
+        binding: "G",
     },
     KeybindEntry {
-        action: "Weapons",
+        action: "Melee",
+        binding: "V",
+    },
+    KeybindEntry {
+        action: "Weapon Slots",
         binding: "1-4",
     },
     KeybindEntry {
-        action: "ECHO Tabs",
-        binding: "Tab / I / M / K / L",
+        action: "Cycle Weapon",
+        binding: "Q / Wheel",
     },
     KeybindEntry {
-        action: "Pause",
+        action: "Weapon Inspect",
+        binding: "T",
+    },
+    KeybindEntry {
+        action: "ECHO Tabs",
+        binding: "Tab / I / K / M / L / J",
+    },
+    KeybindEntry {
+        action: "Pause / Back",
         binding: "Esc",
     },
 ];
@@ -1896,6 +1966,7 @@ pub enum OptionsRow {
     MouseSensitivity,
     InvertY,
     ToggleCrouch,
+    ToggleAds,
     Vsync,
     FastWarpRespawn,
     ResetDefaults,
@@ -1925,6 +1996,28 @@ impl OptionsRow {
     /// True when this row is a read-only informational keybind entry.
     pub const fn is_read_only(self) -> bool {
         matches!(self, Self::Keybind(_))
+    }
+
+    /// Own-words contextual subtitle describing this option row (**UNVERIFIED**).
+    pub const fn subtitle(self) -> &'static str {
+        match self {
+            Self::CategoryTab => "Switch between Gameplay, Video, Audio, and Keyboard / Mouse",
+            Self::Fov => "Horizontal world Field of View (70 to 110 degrees)",
+            Self::MouseSensitivity => "Mouse look turn sensitivity multiplier (0.2x to 3.0x)",
+            Self::InvertY => "Invert vertical mouse look pitch axis",
+            Self::ToggleCrouch => "Toggle crouch on press instead of holding Ctrl",
+            Self::ToggleAds => "Toggle Aim Down Sights on click instead of holding RMB",
+            Self::Vsync => "Synchronize presentation with monitor refresh rate",
+            Self::FastWarpRespawn => "Shorten respawn and Fast Travel tunnel timing (host QOL)",
+            Self::ResetDefaults => "Restore all Gameplay, Video, Audio, and Input defaults",
+            Self::MasterVolume => "Overall master audio volume (0% to 100%)",
+            Self::SfxVolume => "Weapons, combat, UI, and world sound effects volume",
+            Self::MusicVolume => "Zone exploration and combat music volume",
+            Self::VoiceVolume => "NPC and ECHO dialogue voice volume",
+            Self::SubtitlesEnabled => "Display spoken dialogue captions on screen",
+            Self::Keybind(_) => "Default PC keyboard and mouse binding (read-only)",
+            Self::Back => "Save options and return to the Pause Menu",
+        }
     }
 }
 
@@ -1959,7 +2052,7 @@ impl OptionsMenuState {
     /// Constructs an Options submenu seeded with sanitized `options` and no disk path attached.
     pub fn new(options: HostUserOptions) -> Self {
         Self {
-            category: OptionsCategory::GameplayVideo,
+            category: OptionsCategory::Gameplay,
             selected: 0,
             options: options.sanitized(),
             config_path: None,
@@ -1995,14 +2088,19 @@ impl OptionsMenuState {
     /// Returns the ordered [`OptionsRow`] list for [`Self::category`].
     pub fn rows(&self) -> Vec<OptionsRow> {
         match self.category {
-            OptionsCategory::GameplayVideo => vec![
+            OptionsCategory::Gameplay => vec![
+                OptionsRow::CategoryTab,
+                OptionsRow::SubtitlesEnabled,
+                OptionsRow::ToggleCrouch,
+                OptionsRow::ToggleAds,
+                OptionsRow::FastWarpRespawn,
+                OptionsRow::ResetDefaults,
+                OptionsRow::Back,
+            ],
+            OptionsCategory::Video => vec![
                 OptionsRow::CategoryTab,
                 OptionsRow::Fov,
-                OptionsRow::MouseSensitivity,
-                OptionsRow::InvertY,
-                OptionsRow::ToggleCrouch,
                 OptionsRow::Vsync,
-                OptionsRow::FastWarpRespawn,
                 OptionsRow::ResetDefaults,
                 OptionsRow::Back,
             ],
@@ -2015,9 +2113,13 @@ impl OptionsMenuState {
                 OptionsRow::SubtitlesEnabled,
                 OptionsRow::Back,
             ],
-            OptionsCategory::Controls => {
-                let mut rows = Vec::with_capacity(DEFAULT_KEYBIND_TABLE.len() + 2);
+            OptionsCategory::KeyboardMouse => {
+                let mut rows = Vec::with_capacity(DEFAULT_KEYBIND_TABLE.len() + 6);
                 rows.push(OptionsRow::CategoryTab);
+                rows.push(OptionsRow::MouseSensitivity);
+                rows.push(OptionsRow::InvertY);
+                rows.push(OptionsRow::ToggleCrouch);
+                rows.push(OptionsRow::ToggleAds);
                 for idx in 0..DEFAULT_KEYBIND_TABLE.len() {
                     rows.push(OptionsRow::Keybind(idx));
                 }
@@ -2030,9 +2132,10 @@ impl OptionsMenuState {
     /// Number of rows currently displayed in [`Self::category`].
     pub const fn row_count(&self) -> usize {
         match self.category {
-            OptionsCategory::GameplayVideo => 9,
+            OptionsCategory::Gameplay => 7,
+            OptionsCategory::Video => 5,
             OptionsCategory::Audio => 7,
-            OptionsCategory::Controls => DEFAULT_KEYBIND_TABLE.len() + 2,
+            OptionsCategory::KeyboardMouse => DEFAULT_KEYBIND_TABLE.len() + 6,
         }
     }
 
@@ -2077,10 +2180,14 @@ impl OptionsMenuState {
             OptionsRow::CategoryTab => format!("TAB: < {} >", self.category.label()),
             OptionsRow::Fov => format!("FOV: < {} >", format_fov_value(o.fov_deg)),
             OptionsRow::MouseSensitivity => {
-                format!("SENSITIVITY: < {} >", format_sensitivity_value(o.mouse_sensitivity))
+                format!(
+                    "MOUSE SENSITIVITY: < {} >",
+                    format_sensitivity_value(o.mouse_sensitivity)
+                )
             }
             OptionsRow::InvertY => format!("INVERT Y: {}", on_off(o.invert_y)),
             OptionsRow::ToggleCrouch => format!("TOGGLE CROUCH: {}", on_off(o.toggle_crouch)),
+            OptionsRow::ToggleAds => format!("TOGGLE ADS: {}", on_off(o.toggle_ads)),
             OptionsRow::Vsync => format!("VSYNC: {}", on_off(o.vsync)),
             OptionsRow::FastWarpRespawn => {
                 format!("FAST WARP RESPAWN: {}", on_off(o.fast_warp_respawn))
@@ -2099,7 +2206,7 @@ impl OptionsMenuState {
                 format_volume_percent_value(o.music_volume, HOST_OPTION_MUSIC_VOLUME_DEFAULT)
             ),
             OptionsRow::VoiceVolume => format!(
-                "VOICE VOLUME: < {} >",
+                "DIALOGUE VOLUME: < {} >",
                 format_volume_percent_value(o.voice_volume, HOST_OPTION_VOICE_VOLUME_DEFAULT)
             ),
             OptionsRow::SubtitlesEnabled => {
@@ -2120,6 +2227,11 @@ impl OptionsMenuState {
         }
     }
 
+    /// Own-words contextual subtitle for [`Self::selected_row`] (**UNVERIFIED**).
+    pub fn selected_subtitle(&self) -> &'static str {
+        self.selected_row().subtitle()
+    }
+
     /// Ordered display captions for the active [`Self::category`].
     pub fn row_labels(&self) -> Vec<String> {
         self.rows()
@@ -2136,12 +2248,12 @@ impl OptionsMenuState {
     /// Context-aware bottom-right 2-line `$WillowBody` tooltip HTML for `menu.inner.tooltips`
     /// (**UNVERIFIED**).
     pub fn tooltip_html(&self) -> String {
-        let (line1, line2) = match self.category {
-            OptionsCategory::Controls => (
+        let (line1, line2) = match self.selected_row() {
+            OptionsRow::Keybind(_) => (
                 "[Up/Down] Browse   [PgUp/PgDn] Tab",
                 "[Escape / Backspace] Back",
             ),
-            OptionsCategory::GameplayVideo | OptionsCategory::Audio => (
+            _ => (
                 "[Left/Right] Adjust   [Enter/Space] Toggle   [PgUp/PgDn] Tab",
                 "[Escape / Backspace] Back",
             ),
@@ -2158,19 +2270,28 @@ impl OptionsMenuState {
     pub fn format_summary_lines(&self) -> (String, String, String) {
         let o = self.options.sanitized();
         let header = format!("OPTIONS: {}", self.category.label());
-        let line1 = format!(
-            "FOV {}  |  SENS {}  |  VSYNC {}",
-            format_fov_value(o.fov_deg),
-            format_sensitivity_value(o.mouse_sensitivity),
-            if o.vsync { "ON" } else { "OFF" }
-        );
-        let line2 = format!(
-            "VOL M:{} S:{} MU:{} V:{}",
-            format_volume_percent_value(o.master_volume, HOST_OPTION_MASTER_VOLUME_DEFAULT),
-            format_volume_percent_value(o.sfx_volume, HOST_OPTION_SFX_VOLUME_DEFAULT),
-            format_volume_percent_value(o.music_volume, HOST_OPTION_MUSIC_VOLUME_DEFAULT),
-            format_volume_percent_value(o.voice_volume, HOST_OPTION_VOICE_VOLUME_DEFAULT),
-        );
+        let line1 = match self.category {
+            OptionsCategory::Audio => format!(
+                "VOL M:{} S:{} MU:{} D:{}",
+                format_volume_percent_value(o.master_volume, HOST_OPTION_MASTER_VOLUME_DEFAULT),
+                format_volume_percent_value(o.sfx_volume, HOST_OPTION_SFX_VOLUME_DEFAULT),
+                format_volume_percent_value(o.music_volume, HOST_OPTION_MUSIC_VOLUME_DEFAULT),
+                format_volume_percent_value(o.voice_volume, HOST_OPTION_VOICE_VOLUME_DEFAULT),
+            ),
+            OptionsCategory::KeyboardMouse => format!(
+                "SENS {}  |  INV-Y {}  |  ADS {}",
+                format_sensitivity_value(o.mouse_sensitivity),
+                if o.invert_y { "ON" } else { "OFF" },
+                if o.toggle_ads { "TOGGLE" } else { "HOLD" },
+            ),
+            OptionsCategory::Gameplay | OptionsCategory::Video => format!(
+                "FOV {}  |  VSYNC {}  |  CROUCH {}",
+                format_fov_value(o.fov_deg),
+                if o.vsync { "ON" } else { "OFF" },
+                if o.toggle_crouch { "TOGGLE" } else { "HOLD" },
+            ),
+        };
+        let line2 = self.selected_subtitle().to_string();
         (header, line1, line2)
     }
 
@@ -2245,6 +2366,10 @@ impl OptionsMenuState {
                 let changed = self.options.toggle_crouch_mode();
                 self.record_option_mutation(changed)
             }
+            OptionsRow::ToggleAds => {
+                let changed = self.options.toggle_ads_mode();
+                self.record_option_mutation(changed)
+            }
             OptionsRow::Vsync => {
                 let changed = self.options.toggle_vsync();
                 self.record_option_mutation(changed)
@@ -2287,6 +2412,7 @@ impl OptionsMenuState {
             | OptionsRow::MouseSensitivity
             | OptionsRow::InvertY
             | OptionsRow::ToggleCrouch
+            | OptionsRow::ToggleAds
             | OptionsRow::Vsync
             | OptionsRow::FastWarpRespawn
             | OptionsRow::MasterVolume
@@ -2814,8 +2940,30 @@ impl PauseMovieState {
         }
     }
 
+    /// Own-words contextual subtitle for the active [`Self::page`] and focused row (**UNVERIFIED**).
+    pub fn selected_subtitle(&self) -> &'static str {
+        match self.page {
+            PauseMoviePage::Root => self
+                .pause
+                .selected_subtitle()
+                .unwrap_or("Pause menu"),
+            PauseMoviePage::Options => self.options_menu.selected_subtitle(),
+            PauseMoviePage::QuitConfirm => self.quit_confirm.save_status.label(),
+        }
+    }
+
     /// Handles an explicit keyboard [`PauseMenuKey`] across `Root`, `Options`, and `QuitConfirm`.
     pub fn handle_key_input(&mut self, key: PauseMenuKey) -> Option<PauseMovieAction> {
+        if !self.pause.open {
+            return None;
+        }
+        if matches!(key, PauseMenuKey::NetworkMode) {
+            return if matches!(self.page, PauseMoviePage::Root) {
+                self.activate_root_entry(PauseMenuEntry::NetworkMode)
+            } else {
+                None
+            };
+        }
         self.handle_nav_input(key.to_nav_input())
     }
 
@@ -4313,6 +4461,7 @@ fn hash_front_end_state(state: &FrontEndMenuState) -> u64 {
     mix(&mut h, &[0xff]);
     mix(&mut h, &[u8::from(state.fast_warp_respawn)]);
     mix_opt(&mut h, state.status_hint.as_deref());
+    mix(&mut h, &[u8::from(state.new_game_select)]);
     h
 }
 
@@ -4332,6 +4481,7 @@ fn hash_host_user_options(h: &mut u64, opts: &HostUserOptions) {
         &[
             u8::from(s.invert_y),
             u8::from(s.toggle_crouch),
+            u8::from(s.toggle_ads),
             u8::from(s.vsync),
             u8::from(s.subtitles_enabled),
             u8::from(s.fast_warp_respawn),
@@ -4347,9 +4497,10 @@ fn hash_options_menu_state(h: &mut u64, menu: &OptionsMenuState) {
     fnv_mix(
         h,
         &[match menu.category {
-            OptionsCategory::GameplayVideo => 1,
-            OptionsCategory::Audio => 2,
-            OptionsCategory::Controls => 3,
+            OptionsCategory::Gameplay => 1,
+            OptionsCategory::Video => 2,
+            OptionsCategory::Audio => 3,
+            OptionsCategory::KeyboardMouse => 4,
         }],
     );
     fnv_mix(h, &(menu.selected as u64).to_le_bytes());
@@ -4398,8 +4549,38 @@ fn hash_pause_movie_state(state: &PauseMovieState) -> u64 {
             PauseQuitTarget::QuitToDesktop => 3,
         }],
     );
+    fnv_mix(
+        &mut h,
+        &[match state.network_mode {
+            PauseNetworkMode::Offline => 1,
+            PauseNetworkMode::FriendsOnly => 2,
+            PauseNetworkMode::InviteOnly => 3,
+            PauseNetworkMode::Lan => 4,
+            PauseNetworkMode::Public => 5,
+        }],
+    );
+    fnv_mix(
+        &mut h,
+        &[match state.save_status {
+            PauseSaveStatus::SavedAtCheckpoint => 1,
+            PauseSaveStatus::UnsavedProgress => 2,
+            PauseSaveStatus::SavingDisabled => 3,
+        }],
+    );
     hash_options_menu_state(&mut h, &state.options_menu);
     hash_quit_confirm(&mut h, &state.quit_confirm);
+    h
+}
+
+fn hash_str_slice(parts: &[&str], nums: &[u64]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for s in parts {
+        fnv_mix(&mut h, s.as_bytes());
+        fnv_mix(&mut h, &[0xff]);
+    }
+    for n in nums {
+        fnv_mix(&mut h, &n.to_le_bytes());
+    }
     h
 }
 
@@ -4438,6 +4619,15 @@ pub type Bl2PauseDriver = Bl2PauseMovieDriver;
 /// Backwards-compatible Front-End Title Menu driver alias for [`Bl2PauseMovieDriver`].
 pub type Bl2FrontEndMovieDriver = Bl2PauseMovieDriver;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct OptionalClipFlags {
+    has_lobby_deco: bool,
+    has_pause_deco: bool,
+    has_lobby_logo: bool,
+    has_pl_more_up: bool,
+    has_pl_more_down: bool,
+}
+
 /// Stateful diff-pushing Scaleform driver for Borderlands 2's native
 /// `UI_FrontEnd_TitleMenusClik.TitleMenusClik` Pause Menu and Front-End Title Menu running inside
 /// [`RuffleMoviePlayer`].
@@ -4445,6 +4635,7 @@ pub struct Bl2PauseMovieDriver {
     movie: MovieHandle,
     booted: bool,
     boot_report: PauseBootReport,
+    optional_clips: OptionalClipFlags,
     tilt: Menu3dTilt,
     active_mode: Option<TitleMenuMode>,
     last_entries: Vec<PauseMenuEntry>,
@@ -4454,6 +4645,14 @@ pub struct Bl2PauseMovieDriver {
     last_state_hash: Option<u64>,
     last_front_end_hash: Option<u64>,
     last_interactive_hash: Option<u64>,
+    cached_menu_visible: Option<bool>,
+    cached_deco_visible: Option<(bool, bool)>,
+    cached_lobby_transparent: bool,
+    cached_motd_hidden: bool,
+    cached_header_html: Option<String>,
+    cached_tooltip_html: Option<String>,
+    cached_player_list_hash: Option<u64>,
+    cached_selected_index: Option<usize>,
     settle_frames_remaining: u8,
     last_frames_stepped: u64,
     avm_calls_total: u64,
@@ -4467,6 +4666,7 @@ impl Bl2PauseMovieDriver {
             movie,
             booted: false,
             boot_report: PauseBootReport::default(),
+            optional_clips: OptionalClipFlags::default(),
             tilt: Menu3dTilt::from_movie_pose(
                 DEFAULT_PAUSE_Y_ROTATION_DEG,
                 PAUSE_STAGE_WIDTH * 0.5,
@@ -4480,6 +4680,14 @@ impl Bl2PauseMovieDriver {
             last_state_hash: None,
             last_front_end_hash: None,
             last_interactive_hash: None,
+            cached_menu_visible: None,
+            cached_deco_visible: None,
+            cached_lobby_transparent: false,
+            cached_motd_hidden: false,
+            cached_header_html: None,
+            cached_tooltip_html: None,
+            cached_player_list_hash: None,
+            cached_selected_index: None,
             settle_frames_remaining: 0,
             last_frames_stepped: 0,
             avm_calls_total: 0,
@@ -4564,6 +4772,14 @@ impl Bl2PauseMovieDriver {
         let has_tooltips = has_inner && self.clip_exists(player, "menu.inner.tooltips")?;
         let has_motd = has_inner && self.clip_exists(player, "menu.inner.messageOfTheDay")?;
         let has_player_list = has_inner && self.clip_exists(player, "menu.inner.playerList")?;
+        let has_lobby_deco = has_menu && self.clip_exists(player, "menu.lobbyMenuDeco")?;
+        let has_pause_deco = has_menu && self.clip_exists(player, "menu.pauseMenuDeco")?;
+        let has_lobby_logo =
+            has_lobby_deco && self.clip_exists(player, "menu.lobbyMenuDeco.logo")?;
+        let has_pl_more_up =
+            has_player_list && self.clip_exists(player, "menu.inner.playerList.moreUp")?;
+        let has_pl_more_down =
+            has_player_list && self.clip_exists(player, "menu.inner.playerList.moreDown")?;
 
         if has_menu {
             let _ = self.invoke_raw(
@@ -4571,10 +4787,10 @@ impl Bl2PauseMovieDriver {
                 "menu.SetDecoVisible",
                 &[AsValue::Bool(false), AsValue::Bool(true)],
             );
-            if self.clip_exists(player, "menu.lobbyMenuDeco")? {
+            if has_lobby_deco {
                 let _ = self.set_bool(player, "menu.lobbyMenuDeco._visible", false);
             }
-            if self.clip_exists(player, "menu.pauseMenuDeco")? {
+            if has_pause_deco {
                 let _ = self.set_bool(player, "menu.pauseMenuDeco._visible", true);
             }
         }
@@ -4599,6 +4815,15 @@ impl Bl2PauseMovieDriver {
             has_motd,
             has_player_list,
         };
+        self.optional_clips = OptionalClipFlags {
+            has_lobby_deco,
+            has_pause_deco,
+            has_lobby_logo,
+            has_pl_more_up,
+            has_pl_more_down,
+        };
+        self.cached_deco_visible = has_menu.then_some((false, true));
+        self.cached_motd_hidden = has_motd;
         self.finish_intro_tweens(player);
         self.update_3d_tilt(player)?;
         self.booted = true;
@@ -4610,7 +4835,7 @@ impl Bl2PauseMovieDriver {
     /// Diff-pushes `state` into the booted `TitleMenusClik` Pause Menu movie.
     ///
     /// Returns `Ok(true)` when state changed and was pushed into AVM1, or `Ok(false)` when
-    /// skipped via diff-caching (issuing **0 AVM1 calls** once settled).
+    /// skipped via diff-caching (issuing **0 AVM1 calls** once settled or closed).
     pub fn sync_state(
         &mut self,
         player: &mut RuffleMoviePlayer,
@@ -4655,18 +4880,25 @@ impl Bl2PauseMovieDriver {
             return Ok(false);
         }
 
-        self.sync_state_inner(player, state)?;
+        let layout_changed = self.sync_state_inner(player, state)?;
         self.active_mode = Some(TitleMenuMode::Pause);
         self.last_state_hash = Some(state_hash);
+        if !state.open {
+            self.entry_hit_rects.clear();
+            self.settle_frames_remaining = 0;
+            return Ok(true);
+        }
         self.settle_frames_remaining = PAUSE_SETTLE_FRAMES;
-        self.finish_intro_tweens(player);
-        self.update_3d_tilt(player)?;
-        self.refresh_hit_targets(player, state)?;
+        if layout_changed || self.entry_hit_rects.len() != state.entries.len() {
+            self.finish_intro_tweens(player);
+            self.update_3d_tilt(player)?;
+            self.refresh_hit_targets(player, state)?;
+        }
         Ok(true)
     }
 
     /// Diff-pushes `state` into the booted `TitleMenusClik` movie in Lobby / Front-End Title Menu
-    /// mode (`SetDecoVisible(true, false)`; `UNVERIFIED` host stand-in).
+    /// mode (`SetDecoVisible(false, false)`; `UNVERIFIED` host stand-in).
     ///
     /// Switching between [`Self::sync_front_end`] and [`Self::sync_state`] cleanly invalidates
     /// cached state hashes, list items, and deco flags so neither mode leaves stale state.
@@ -4716,13 +4948,20 @@ impl Bl2PauseMovieDriver {
             return Ok(());
         }
 
-        self.sync_front_end_inner(player, state)?;
+        let layout_changed = self.sync_front_end_inner(player, state)?;
         self.active_mode = Some(TitleMenuMode::FrontEnd);
         self.last_front_end_hash = Some(state_hash);
+        if !state.open {
+            self.entry_hit_rects.clear();
+            self.settle_frames_remaining = 0;
+            return Ok(());
+        }
         self.settle_frames_remaining = PAUSE_SETTLE_FRAMES;
-        self.finish_intro_tweens(player);
-        self.update_3d_tilt(player)?;
-        self.refresh_hit_targets_for_count(player, state.open, state.entry_count())?;
+        if layout_changed || self.entry_hit_rects.len() != state.entry_count() {
+            self.finish_intro_tweens(player);
+            self.update_3d_tilt(player)?;
+            self.refresh_hit_targets_for_count(player, state.open, state.entry_count())?;
+        }
         Ok(())
     }
 
@@ -4733,14 +4972,23 @@ impl Bl2PauseMovieDriver {
         self.last_entries.clear();
         self.last_front_end_items.clear();
         self.last_interactive_items.clear();
+        self.cached_menu_visible = None;
+        self.cached_deco_visible = None;
+        self.cached_lobby_transparent = false;
+        self.cached_motd_hidden = false;
+        self.cached_header_html = None;
+        self.cached_tooltip_html = None;
+        self.cached_player_list_hash = None;
+        self.cached_selected_index = None;
     }
 
-    /// Diff-pushes an interactive [`PauseMovieState`] (`Root`, `Options` across `Gameplay / Video` /
-    /// `Audio` / `Controls`, or two-choice `QuitConfirm` modal) into the booted `TitleMenusClik`
-    /// movie (`UNVERIFIED` host stand-in; AI-assisted (Antigravity / Gemini 4 Neon), Lane WD-2).
+    /// Diff-pushes an interactive [`PauseMovieState`] (`Root`, `Options` across `Gameplay` /
+    /// `Video` / `Audio` / `Keyboard / Mouse`, or two-choice `QuitConfirm` modal) into the booted
+    /// `TitleMenusClik` movie (`UNVERIFIED` host stand-in; AI-assisted (Antigravity / Gemini 4 Neon),
+    /// Lanes WD-2 & P5-04).
     ///
     /// Returns `Ok(true)` when state changed and was pushed into AVM1, or `Ok(false)` when skipped
-    /// via diff-caching (**0 AVM1 calls** once settled).
+    /// via diff-caching (**0 AVM1 calls** once settled or closed).
     pub fn sync_pause_movie(
         &mut self,
         player: &mut RuffleMoviePlayer,
@@ -4785,13 +5033,20 @@ impl Bl2PauseMovieDriver {
             return Ok(false);
         }
 
-        self.sync_pause_movie_inner(player, state)?;
+        let layout_changed = self.sync_pause_movie_inner(player, state)?;
         self.active_mode = Some(TitleMenuMode::PauseInteractive);
         self.last_interactive_hash = Some(state_hash);
+        if !state.pause.open {
+            self.entry_hit_rects.clear();
+            self.settle_frames_remaining = 0;
+            return Ok(true);
+        }
         self.settle_frames_remaining = PAUSE_SETTLE_FRAMES;
-        self.finish_intro_tweens(player);
-        self.update_3d_tilt(player)?;
-        self.refresh_hit_targets_for_count(player, state.pause.open, count)?;
+        if layout_changed || self.entry_hit_rects.len() != count {
+            self.finish_intro_tweens(player);
+            self.update_3d_tilt(player)?;
+            self.refresh_hit_targets_for_count(player, state.pause.open, count)?;
+        }
         Ok(true)
     }
 
@@ -4872,13 +5127,21 @@ impl Bl2PauseMovieDriver {
             return Ok(false);
         }
 
-        self.sync_front_end_interactive_inner(player, fe, options_menu, quit_confirm)?;
+        let layout_changed =
+            self.sync_front_end_interactive_inner(player, fe, options_menu, quit_confirm)?;
         self.active_mode = Some(TitleMenuMode::FrontEndInteractive);
         self.last_interactive_hash = Some(h);
+        if !fe.open {
+            self.entry_hit_rects.clear();
+            self.settle_frames_remaining = 0;
+            return Ok(true);
+        }
         self.settle_frames_remaining = PAUSE_SETTLE_FRAMES;
-        self.finish_intro_tweens(player);
-        self.update_3d_tilt(player)?;
-        self.refresh_hit_targets_for_count(player, fe.open, count)?;
+        if layout_changed || self.entry_hit_rects.len() != count {
+            self.finish_intro_tweens(player);
+            self.update_3d_tilt(player)?;
+            self.refresh_hit_targets_for_count(player, fe.open, count)?;
+        }
         Ok(true)
     }
 
@@ -5074,11 +5337,115 @@ impl Bl2PauseMovieDriver {
         None
     }
 
+    /// Pushes `menu._visible` and deco visibility only when changed from cached AVM1 state,
+    /// returning `Ok(Some(layout_changed))` when open, or `Ok(None)` when the menu is closed.
+    fn sync_menu_visibility_and_deco(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        open: bool,
+        lobby_deco: bool,
+        pause_deco: bool,
+        transparent_front_end: bool,
+    ) -> Result<Option<bool>, MovieError> {
+        let mut layout_changed = false;
+        if self.boot_report.has_menu {
+            if self.cached_menu_visible != Some(open) {
+                let _ = self.set_bool(player, "menu._visible", open);
+                self.cached_menu_visible = Some(open);
+                layout_changed = true;
+            }
+            if !open {
+                return Ok(None);
+            }
+            let target_deco = (lobby_deco, pause_deco);
+            if self.cached_deco_visible != Some(target_deco) {
+                let _ = self.invoke_raw(
+                    player,
+                    "menu.SetDecoVisible",
+                    &[AsValue::Bool(lobby_deco), AsValue::Bool(pause_deco)],
+                );
+                if self.optional_clips.has_lobby_deco {
+                    if transparent_front_end && !self.cached_lobby_transparent {
+                        self.configure_transparent_front_end_backdrop(player)?;
+                        self.cached_lobby_transparent = true;
+                    }
+                    let _ = self.set_bool(player, "menu.lobbyMenuDeco._visible", lobby_deco);
+                }
+                if self.optional_clips.has_pause_deco {
+                    let _ = self.set_bool(player, "menu.pauseMenuDeco._visible", pause_deco);
+                }
+                self.cached_deco_visible = Some(target_deco);
+                layout_changed = true;
+            } else if transparent_front_end
+                && self.optional_clips.has_lobby_deco
+                && !self.cached_lobby_transparent
+            {
+                self.configure_transparent_front_end_backdrop(player)?;
+                let _ = self.set_bool(player, "menu.lobbyMenuDeco._visible", lobby_deco);
+                self.cached_lobby_transparent = true;
+                layout_changed = true;
+            }
+        } else if !open {
+            self.cached_menu_visible = Some(false);
+            return Ok(None);
+        }
+        Ok(Some(layout_changed))
+    }
+
+    fn sync_header_if_changed(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        header_html: String,
+    ) -> bool {
+        if !self.boot_report.has_header {
+            return false;
+        }
+        if self.cached_header_html.as_deref() == Some(header_html.as_str()) {
+            return false;
+        }
+        let _ = self.set_bool(player, "menu.inner.menuHeader.menuHeaderText.embedFonts", true);
+        let _ = self.set_html_text(player, "menu.inner.menuHeader.menuHeaderText", &header_html);
+        self.cached_header_html = Some(header_html);
+        true
+    }
+
+    fn sync_motd_hidden_if_needed(&mut self, player: &mut RuffleMoviePlayer) {
+        if self.boot_report.has_motd && !self.cached_motd_hidden {
+            let _ = self.set_bool(player, "menu.inner.messageOfTheDay._visible", false);
+            self.cached_motd_hidden = true;
+        }
+    }
+
+    fn sync_tooltips_if_changed(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        tip_html: String,
+    ) {
+        if !self.boot_report.has_tooltips {
+            return;
+        }
+        if self.cached_tooltip_html.as_deref() == Some(tip_html.as_str()) {
+            return;
+        }
+        let _ = self.set_bool(player, "menu.inner.tooltips.embedFonts", true);
+        let _ = self.set_html_text(player, "menu.inner.tooltips", &tip_html);
+        self.cached_tooltip_html = Some(tip_html);
+    }
+
+    fn hide_player_list_scroll_arrows(&mut self, player: &mut RuffleMoviePlayer) {
+        if self.optional_clips.has_pl_more_up {
+            let _ = self.set_bool(player, "menu.inner.playerList.moreUp._visible", false);
+        }
+        if self.optional_clips.has_pl_more_down {
+            let _ = self.set_bool(player, "menu.inner.playerList.moreDown._visible", false);
+        }
+    }
+
     fn sync_pause_movie_inner(
         &mut self,
         player: &mut RuffleMoviePlayer,
         state: &PauseMovieState,
-    ) -> Result<(), MovieError> {
+    ) -> Result<bool, MovieError> {
         if matches!(state.page, PauseMoviePage::Root) {
             self.last_interactive_items.clear();
             return self.sync_state_inner(player, &state.pause);
@@ -5087,30 +5454,14 @@ impl Bl2PauseMovieDriver {
         // `menu.inner.list` cleanly.
         self.last_entries.clear();
 
-        if self.boot_report.has_menu {
-            let _ = self.set_bool(player, "menu._visible", state.pause.open);
-            if !state.pause.open {
-                return Ok(());
-            }
-            let _ = self.invoke_raw(
-                player,
-                "menu.SetDecoVisible",
-                &[AsValue::Bool(false), AsValue::Bool(true)],
-            );
-            if self.clip_exists(player, "menu.lobbyMenuDeco")? {
-                let _ = self.set_bool(player, "menu.lobbyMenuDeco._visible", false);
-            }
-            if self.clip_exists(player, "menu.pauseMenuDeco")? {
-                let _ = self.set_bool(player, "menu.pauseMenuDeco._visible", true);
-            }
-        } else if !state.pause.open {
-            return Ok(());
-        }
+        let Some(mut layout_changed) =
+            self.sync_menu_visibility_and_deco(player, state.pause.open, false, true, false)?
+        else {
+            return Ok(false);
+        };
 
-        if self.boot_report.has_header {
-            let header_html = state.format_header_html();
-            let _ = self.set_bool(player, "menu.inner.menuHeader.menuHeaderText.embedFonts", true);
-            let _ = self.set_html_text(player, "menu.inner.menuHeader.menuHeaderText", &header_html);
+        if self.sync_header_if_changed(player, state.format_header_html()) {
+            layout_changed = true;
         }
 
         if self.boot_report.has_list {
@@ -5135,18 +5486,21 @@ impl Bl2PauseMovieDriver {
                 }
                 let _ = self.invoke_raw(player, "menu.inner.list.CommitListItems", &[]);
                 self.last_interactive_items = items;
+                self.cached_selected_index = None;
+                layout_changed = true;
             }
             if !self.last_interactive_items.is_empty() {
                 let clamped = state
                     .selected_row_index()
                     .min(self.last_interactive_items.len() - 1);
-                self.focus_and_select_list_item(player, clamped, items_rebuilt);
+                if items_rebuilt || self.cached_selected_index != Some(clamped) {
+                    self.focus_and_select_list_item(player, clamped, items_rebuilt);
+                    self.cached_selected_index = Some(clamped);
+                }
             }
         }
 
-        if self.boot_report.has_motd {
-            let _ = self.set_bool(player, "menu.inner.messageOfTheDay._visible", false);
-        }
+        self.sync_motd_hidden_if_needed(player);
 
         if self.boot_report.has_player_list {
             match state.page {
@@ -5178,13 +5532,9 @@ impl Bl2PauseMovieDriver {
             }
         }
 
-        if self.boot_report.has_tooltips {
-            let tip_html = state.tooltip_html();
-            let _ = self.set_bool(player, "menu.inner.tooltips.embedFonts", true);
-            let _ = self.set_html_text(player, "menu.inner.tooltips", &tip_html);
-        }
+        self.sync_tooltips_if_changed(player, state.tooltip_html());
 
-        Ok(())
+        Ok(layout_changed)
     }
 
     fn sync_front_end_interactive_inner(
@@ -5193,27 +5543,12 @@ impl Bl2PauseMovieDriver {
         fe: &FrontEndMenuState,
         options_menu: &OptionsMenuState,
         quit_confirm: Option<&PauseSaveQuitConfirm>,
-    ) -> Result<(), MovieError> {
-        if self.boot_report.has_menu {
-            let _ = self.set_bool(player, "menu._visible", fe.open);
-            if !fe.open {
-                return Ok(());
-            }
-            let _ = self.invoke_raw(
-                player,
-                "menu.SetDecoVisible",
-                &[AsValue::Bool(false), AsValue::Bool(false)],
-            );
-            if self.clip_exists(player, "menu.lobbyMenuDeco")? {
-                self.configure_transparent_front_end_backdrop(player)?;
-                let _ = self.set_bool(player, "menu.lobbyMenuDeco._visible", false);
-            }
-            if self.clip_exists(player, "menu.pauseMenuDeco")? {
-                let _ = self.set_bool(player, "menu.pauseMenuDeco._visible", false);
-            }
-        } else if !fe.open {
-            return Ok(());
-        }
+    ) -> Result<bool, MovieError> {
+        let Some(mut layout_changed) =
+            self.sync_menu_visibility_and_deco(player, fe.open, false, false, true)?
+        else {
+            return Ok(false);
+        };
 
         let active_confirm = quit_confirm.filter(|c| c.open);
         let (header_title, items, selected_idx, tip_html) = if let Some(confirm) = active_confirm {
@@ -5246,13 +5581,12 @@ impl Bl2PauseMovieDriver {
             )
         };
 
-        if self.boot_report.has_header {
-            let header_html = format!(
-                "<p align=\"left\"><font face=\"{MENU_HEADER_FONT}\" size=\"{MENU_HEADER_SIZE}\" color=\"{MENU_HEADER_COLOR}\">{}</font></p>",
-                escape_flash_html(header_title),
-            );
-            let _ = self.set_bool(player, "menu.inner.menuHeader.menuHeaderText.embedFonts", true);
-            let _ = self.set_html_text(player, "menu.inner.menuHeader.menuHeaderText", &header_html);
+        let header_html = format!(
+            "<p align=\"left\"><font face=\"{MENU_HEADER_FONT}\" size=\"{MENU_HEADER_SIZE}\" color=\"{MENU_HEADER_COLOR}\">{}</font></p>",
+            escape_flash_html(header_title),
+        );
+        if self.sync_header_if_changed(player, header_html) {
+            layout_changed = true;
         }
 
         if self.boot_report.has_list {
@@ -5272,27 +5606,27 @@ impl Bl2PauseMovieDriver {
                 }
                 let _ = self.invoke_raw(player, "menu.inner.list.CommitListItems", &[]);
                 self.last_interactive_items = items;
+                self.cached_selected_index = None;
+                layout_changed = true;
             }
             if !self.last_interactive_items.is_empty() {
                 let clamped = selected_idx.min(self.last_interactive_items.len() - 1);
-                self.focus_and_select_list_item(player, clamped, items_rebuilt);
+                if items_rebuilt || self.cached_selected_index != Some(clamped) {
+                    self.focus_and_select_list_item(player, clamped, items_rebuilt);
+                    self.cached_selected_index = Some(clamped);
+                }
             }
         }
 
-        if self.boot_report.has_motd {
-            let _ = self.set_bool(player, "menu.inner.messageOfTheDay._visible", false);
-        }
+        self.sync_motd_hidden_if_needed(player);
 
         if self.boot_report.has_player_list {
             self.sync_front_end_player_list(player, fe)?;
         }
 
-        if self.boot_report.has_tooltips {
-            let _ = self.set_bool(player, "menu.inner.tooltips.embedFonts", true);
-            let _ = self.set_html_text(player, "menu.inner.tooltips", &tip_html);
-        }
+        self.sync_tooltips_if_changed(player, tip_html);
 
-        Ok(())
+        Ok(layout_changed)
     }
 
     fn sync_info_card_player_list(
@@ -5305,6 +5639,21 @@ impl Bl2PauseMovieDriver {
     ) -> Result<(), MovieError> {
         let (_, slot_info, _, player_level, _, network_icon, class_icon) =
             resolve_player_list_values(pause);
+        let pl_hash = hash_str_slice(
+            &[
+                "info",
+                header_title,
+                primary_line,
+                secondary_line,
+                &slot_info,
+                &network_icon,
+                &class_icon,
+            ],
+            &[u64::from(player_level), u64::from(pause.is_host)],
+        );
+        if self.cached_player_list_hash == Some(pl_hash) {
+            return Ok(());
+        }
         let pl = "menu.inner.playerList";
         let _ = self.set_bool(player, &format!("{pl}._visible"), true);
         let _ = self.invoke_raw(player, &format!("{pl}.show"), &[]);
@@ -5360,12 +5709,8 @@ impl Bl2PauseMovieDriver {
         );
         let _ = self.invoke_raw(player, &format!("{pl}.endConfigureRows"), &[]);
         self.apply_player_list_row_fonts(player, primary_line, &[(2, secondary_line)])?;
-        for arrow in ["moreUp", "moreDown"] {
-            let arrow_path = format!("{pl}.{arrow}");
-            if self.clip_exists(player, &arrow_path)? {
-                let _ = self.set_bool(player, &format!("{arrow_path}._visible"), false);
-            }
-        }
+        self.hide_player_list_scroll_arrows(player);
+        self.cached_player_list_hash = Some(pl_hash);
         Ok(())
     }
 
@@ -5441,33 +5786,17 @@ impl Bl2PauseMovieDriver {
         &mut self,
         player: &mut RuffleMoviePlayer,
         state: &PauseMenuState,
-    ) -> Result<(), MovieError> {
-        if self.boot_report.has_menu {
-            let _ = self.set_bool(player, "menu._visible", state.open);
-            if !state.open {
-                return Ok(());
-            }
-            let _ = self.invoke_raw(
-                player,
-                "menu.SetDecoVisible",
-                &[AsValue::Bool(false), AsValue::Bool(true)],
-            );
-            if self.clip_exists(player, "menu.lobbyMenuDeco")? {
-                let _ = self.set_bool(player, "menu.lobbyMenuDeco._visible", false);
-            }
-            if self.clip_exists(player, "menu.pauseMenuDeco")? {
-                let _ = self.set_bool(player, "menu.pauseMenuDeco._visible", true);
-            }
-        } else if !state.open {
-            return Ok(());
-        }
+    ) -> Result<bool, MovieError> {
+        let Some(mut layout_changed) =
+            self.sync_menu_visibility_and_deco(player, state.open, false, true, false)?
+        else {
+            return Ok(false);
+        };
 
         // 1. Header (`menu.inner.menuHeader.menuHeaderText`): clean "PAUSE" in `$WillowBody`
         //    (`size="18"`, `#A4E8F3`, matching `DefineEditText` id 168 & `03_real_pause_menu.png`).
-        if self.boot_report.has_header {
-            let header_html = format_pause_header_html(&state.map_label);
-            let _ = self.set_bool(player, "menu.inner.menuHeader.menuHeaderText.embedFonts", true);
-            let _ = self.set_html_text(player, "menu.inner.menuHeader.menuHeaderText", &header_html);
+        if self.sync_header_if_changed(player, format_pause_header_html(&state.map_label)) {
+            layout_changed = true;
         }
 
         // 2. Scrolling list (`menu.inner.list` — `WillowScrollingList`).
@@ -5488,18 +5817,21 @@ impl Bl2PauseMovieDriver {
                 }
                 let _ = self.invoke_raw(player, "menu.inner.list.CommitListItems", &[]);
                 self.last_entries = state.entries.clone();
+                self.cached_selected_index = None;
+                layout_changed = true;
             }
             if !state.entries.is_empty() {
                 let clamped = state.selected.min(state.entries.len() - 1);
-                self.focus_and_select_list_item(player, clamped, items_rebuilt);
+                if items_rebuilt || self.cached_selected_index != Some(clamped) {
+                    self.focus_and_select_list_item(player, clamped, items_rebuilt);
+                    self.cached_selected_index = Some(clamped);
+                }
             }
         }
 
         // 3. Message of the Day (`menu.inner.messageOfTheDay`): ALWAYS hidden in Pause Menu
         //    (Main Menu only; live-confirmed 2026-12-12 `03_real_pause_menu.png`).
-        if self.boot_report.has_motd {
-            let _ = self.set_bool(player, "menu.inner.messageOfTheDay._visible", false);
-        }
+        self.sync_motd_hidden_if_needed(player);
 
         // 4. Top-right session roster (`menu.inner.playerList` — `PlayerListClip`):
         //    active mission + `[1/4]` header, host player plate with level & crown, and up to
@@ -5509,55 +5841,35 @@ impl Bl2PauseMovieDriver {
         }
 
         // 5. Right-aligned 2-line `#A4E8F3` `SIZE="15"` footer tooltips (`menu.inner.tooltips`).
-        if self.boot_report.has_tooltips {
-            let tip_html = format_pause_tooltip_html(state.status_note.as_deref());
-            let _ = self.set_bool(player, "menu.inner.tooltips.embedFonts", true);
-            let _ = self.set_html_text(player, "menu.inner.tooltips", &tip_html);
-        }
+        self.sync_tooltips_if_changed(player, format_pause_tooltip_html(state.status_note.as_deref()));
 
-        Ok(())
+        Ok(layout_changed)
     }
 
     fn sync_front_end_inner(
         &mut self,
         player: &mut RuffleMoviePlayer,
         state: &FrontEndMenuState,
-    ) -> Result<(), MovieError> {
-        if self.boot_report.has_menu {
-            let _ = self.set_bool(player, "menu._visible", state.open);
-            if !state.open {
-                return Ok(());
-            }
-            // Match live `FrontendGFxMovie` on `Menumap` (confirmed in running `Borderlands2.exe`
-            // 2026-12-13 `bl-sdk` probe): `menu.lobbyMenuDeco._visible = false` and
-            // `menu.pauseMenuDeco._visible = false`, leaving the full live 3D `Menumap` cliffside
-            // and center-stage Vault Hunter stand-in completely unobstructed with zero opaque
-            // `Shape 77` backing plates or floating splash logo.
-            let _ = self.invoke_raw(
-                player,
-                "menu.SetDecoVisible",
-                &[AsValue::Bool(false), AsValue::Bool(false)],
-            );
-            if self.clip_exists(player, "menu.lobbyMenuDeco")? {
-                self.configure_transparent_front_end_backdrop(player)?;
-                let _ = self.set_bool(player, "menu.lobbyMenuDeco._visible", false);
-            }
-            if self.clip_exists(player, "menu.pauseMenuDeco")? {
-                let _ = self.set_bool(player, "menu.pauseMenuDeco._visible", false);
-            }
-        } else if !state.open {
-            return Ok(());
-        }
+    ) -> Result<bool, MovieError> {
+        // Match live `FrontendGFxMovie` on `Menumap` (confirmed in running `Borderlands2.exe`
+        // 2026-12-13 `bl-sdk` probe): `menu.lobbyMenuDeco._visible = false` and
+        // `menu.pauseMenuDeco._visible = false`, leaving the full live 3D `Menumap` cliffside
+        // and center-stage Vault Hunter stand-in completely unobstructed with zero opaque
+        // `Shape 77` backing plates or floating splash logo.
+        let Some(mut layout_changed) =
+            self.sync_menu_visibility_and_deco(player, state.open, false, false, true)?
+        else {
+            return Ok(false);
+        };
 
         // 1. Header (`menu.inner.menuHeader.menuHeaderText`): page heading in `$WillowBody`
         //    (`size="18"`, `#A4E8F3`, matching `DefineEditText` id 168 & `00b_menu.png`).
-        if self.boot_report.has_header {
-            let header_html = format!(
-                "<p align=\"left\"><font face=\"{MENU_HEADER_FONT}\" size=\"{MENU_HEADER_SIZE}\" color=\"{MENU_HEADER_COLOR}\">{}</font></p>",
-                escape_flash_html(state.header_title()),
-            );
-            let _ = self.set_bool(player, "menu.inner.menuHeader.menuHeaderText.embedFonts", true);
-            let _ = self.set_html_text(player, "menu.inner.menuHeader.menuHeaderText", &header_html);
+        let header_html = format!(
+            "<p align=\"left\"><font face=\"{MENU_HEADER_FONT}\" size=\"{MENU_HEADER_SIZE}\" color=\"{MENU_HEADER_COLOR}\">{}</font></p>",
+            escape_flash_html(state.header_title()),
+        );
+        if self.sync_header_if_changed(player, header_html) {
+            layout_changed = true;
         }
 
         // 2. Scrolling list (`menu.inner.list` — `WillowScrollingList`).
@@ -5584,19 +5896,22 @@ impl Bl2PauseMovieDriver {
                 }
                 let _ = self.invoke_raw(player, "menu.inner.list.CommitListItems", &[]);
                 self.last_front_end_items = items;
+                self.cached_selected_index = None;
+                layout_changed = true;
             }
             if !self.last_front_end_items.is_empty() {
                 let clamped = state
                     .selected_index
                     .min(self.last_front_end_items.len() - 1);
-                self.focus_and_select_list_item(player, clamped, items_rebuilt);
+                if items_rebuilt || self.cached_selected_index != Some(clamped) {
+                    self.focus_and_select_list_item(player, clamped, items_rebuilt);
+                    self.cached_selected_index = Some(clamped);
+                }
             }
         }
 
         // 3. Message of the Day (`menu.inner.messageOfTheDay`): kept hidden in clean-room host.
-        if self.boot_report.has_motd {
-            let _ = self.set_bool(player, "menu.inner.messageOfTheDay._visible", false);
-        }
+        self.sync_motd_hidden_if_needed(player);
 
         // 4. Top-right active character summary + Vault Hunter class & action skill (`playerList`).
         if self.boot_report.has_player_list {
@@ -5607,18 +5922,14 @@ impl Bl2PauseMovieDriver {
         //    Keep the authentic 2-line BL2 Main Menu tooltips intact on `FrontEndPage::Main`
         //    (live-confirmed 2026-12-13 `bl-sdk` probe on `FrontendGFxMovie`) rather than
         //    overwriting line 2 with a transient class-select `status_hint`.
-        if self.boot_report.has_tooltips {
-            let tip_hint = if matches!(state.page, FrontEndPage::Main) {
-                None
-            } else {
-                state.status_hint.as_deref()
-            };
-            let tip_html = format_front_end_tooltip_html(tip_hint);
-            let _ = self.set_bool(player, "menu.inner.tooltips.embedFonts", true);
-            let _ = self.set_html_text(player, "menu.inner.tooltips", &tip_html);
-        }
+        let tip_hint = if matches!(state.page, FrontEndPage::Main) {
+            None
+        } else {
+            state.status_hint.as_deref()
+        };
+        self.sync_tooltips_if_changed(player, format_front_end_tooltip_html(tip_hint));
 
-        Ok(())
+        Ok(layout_changed)
     }
 
     /// Strips the opaque black `Shape 77` backing plates from `menu.lobbyMenuDeco` (Sprite 159)
@@ -5638,7 +5949,7 @@ impl Bl2PauseMovieDriver {
         );
         // 2. Hide `menu.lobbyMenuDeco.logo` (Sprite 157), which also places opaque black
         //    `Shape 77` at depth 1 behind `bl2logo`.
-        if self.clip_exists(player, "menu.lobbyMenuDeco.logo")? {
+        if self.optional_clips.has_lobby_logo {
             let _ = self.set_bool(player, "menu.lobbyMenuDeco.logo._visible", false);
         }
         // 3. If a prior standalone `owLogo` instance was attached, hide it too so the live 3D
@@ -5672,6 +5983,19 @@ impl Bl2PauseMovieDriver {
         } else {
             format!("Action Skill: {} (Preview)", preview.action_skill_name)
         };
+        let pl_hash = hash_str_slice(
+            &[
+                "front_end",
+                &header_summary,
+                &player_tag,
+                class_icon,
+                if is_char_select { &skill_line } else { "" },
+            ],
+            &[u64::from(level), u64::from(is_char_select)],
+        );
+        if self.cached_player_list_hash == Some(pl_hash) {
+            return Ok(());
+        }
 
         let pl = "menu.inner.playerList";
         let _ = self.set_bool(player, &format!("{pl}._visible"), true);
@@ -5756,12 +6080,8 @@ impl Bl2PauseMovieDriver {
         }
         let _ = self.invoke_raw(player, &format!("{pl}.endConfigureRows"), &[]);
         self.apply_player_list_row_fonts(player, &player_tag, &prompt_rows)?;
-        for arrow in ["moreUp", "moreDown"] {
-            let arrow_path = format!("{pl}.{arrow}");
-            if self.clip_exists(player, &arrow_path)? {
-                let _ = self.set_bool(player, &format!("{arrow_path}._visible"), false);
-            }
-        }
+        self.hide_player_list_scroll_arrows(player);
+        self.cached_player_list_hash = Some(pl_hash);
         Ok(())
     }
 
@@ -5772,6 +6092,24 @@ impl Bl2PauseMovieDriver {
     ) -> Result<(), MovieError> {
         let (mission, slot_info, player_name, player_level, invite_rows, network_icon, class_icon) =
             resolve_player_list_values(state);
+        let pl_hash = hash_str_slice(
+            &[
+                "pause",
+                &mission,
+                &slot_info,
+                &player_name,
+                &network_icon,
+                &class_icon,
+            ],
+            &[
+                u64::from(player_level),
+                u64::from(invite_rows),
+                u64::from(state.is_host),
+            ],
+        );
+        if self.cached_player_list_hash == Some(pl_hash) {
+            return Ok(());
+        }
 
         let pl = "menu.inner.playerList";
         let _ = self.set_bool(player, &format!("{pl}._visible"), true);
@@ -5839,12 +6177,8 @@ impl Bl2PauseMovieDriver {
         }
         let _ = self.invoke_raw(player, &format!("{pl}.endConfigureRows"), &[]);
         self.apply_player_list_row_fonts(player, &player_name, &prompt_rows)?;
-        for arrow in ["moreUp", "moreDown"] {
-            let arrow_path = format!("{pl}.{arrow}");
-            if self.clip_exists(player, &arrow_path)? {
-                let _ = self.set_bool(player, &format!("{arrow_path}._visible"), false);
-            }
-        }
+        self.hide_player_list_scroll_arrows(player);
+        self.cached_player_list_hash = Some(pl_hash);
         Ok(())
     }
 
@@ -9694,8 +10028,8 @@ mod tests {
             Some(PauseMovieAction::OpenedOptions)
         );
         assert_eq!(pm.page, PauseMoviePage::Options);
-        assert_eq!(pm.options_category(), OptionsCategory::GameplayVideo);
-        assert_eq!(pm.header_title(), "OPTIONS - GAMEPLAY / VIDEO");
+        assert_eq!(pm.options_category(), OptionsCategory::Gameplay);
+        assert_eq!(pm.header_title(), "OPTIONS - GAMEPLAY");
         assert_eq!(pm.selected_options_row(), Some(OptionsRow::CategoryTab));
 
         // Verify defaults before adjusting.
@@ -9704,6 +10038,7 @@ mod tests {
         assert_eq!(def.mouse_sensitivity, 1.0);
         assert!(!def.invert_y);
         assert!(!def.toggle_crouch);
+        assert!(!def.toggle_ads);
         assert!(def.vsync);
         assert!((def.master_volume - 0.85).abs() < 1e-6);
         assert!((def.sfx_volume - 0.85).abs() < 1e-6);
@@ -9712,7 +10047,46 @@ mod tests {
         assert!(def.subtitles_enabled);
         assert!(!def.fast_warp_respawn);
 
-        // Down -> FOV (step 2.0, clamped 70.0..=110.0).
+        // Gameplay tab: Subtitles, Toggle Crouch, Toggle ADS, Fast Warp Respawn.
+        assert_eq!(pm.handle_key_input(PauseMenuKey::Down), None);
+        assert_eq!(pm.selected_options_row(), Some(OptionsRow::SubtitlesEnabled));
+        assert!(matches!(
+            pm.handle_key_input(PauseMenuKey::Enter),
+            Some(PauseMovieAction::OptionsChanged(o)) if !o.subtitles_enabled
+        ));
+        assert!(!pm.options().subtitles_enabled);
+
+        assert_eq!(pm.handle_key_input(PauseMenuKey::Down), None);
+        assert_eq!(pm.selected_options_row(), Some(OptionsRow::ToggleCrouch));
+        assert!(matches!(
+            pm.handle_key_input(PauseMenuKey::Right),
+            Some(PauseMovieAction::OptionsChanged(o)) if o.toggle_crouch
+        ));
+        assert!(pm.options().toggle_crouch);
+
+        assert_eq!(pm.handle_key_input(PauseMenuKey::Down), None);
+        assert_eq!(pm.selected_options_row(), Some(OptionsRow::ToggleAds));
+        assert!(matches!(
+            pm.handle_key_input(PauseMenuKey::Space),
+            Some(PauseMovieAction::OptionsChanged(o)) if o.toggle_ads
+        ));
+        assert!(pm.options().toggle_ads);
+
+        assert_eq!(pm.handle_key_input(PauseMenuKey::Down), None);
+        assert_eq!(pm.selected_options_row(), Some(OptionsRow::FastWarpRespawn));
+        assert!(matches!(
+            pm.handle_key_input(PauseMenuKey::Enter),
+            Some(PauseMovieAction::OptionsChanged(o)) if o.fast_warp_respawn
+        ));
+        assert!(pm.pause.fast_warp_respawn);
+
+        // Switch to Video tab via PageDown -> FOV (70..=110) and VSync.
+        assert_eq!(
+            pm.handle_key_input(PauseMenuKey::PageDown),
+            Some(PauseMovieAction::SwitchedOptionsCategory(OptionsCategory::Video))
+        );
+        assert_eq!(pm.header_title(), "OPTIONS - VIDEO");
+
         assert_eq!(pm.handle_key_input(PauseMenuKey::Down), None);
         assert_eq!(pm.selected_options_row(), Some(OptionsRow::Fov));
         assert!(matches!(
@@ -9731,41 +10105,6 @@ mod tests {
         assert_eq!(pm.options().fov_deg, HOST_OPTION_FOV_MIN_DEG);
         assert_eq!(pm.handle_key_input(PauseMenuKey::Left), None);
 
-        // Down -> Mouse Sensitivity (step 0.1, clamped 0.2..=3.0).
-        assert_eq!(pm.handle_key_input(PauseMenuKey::Down), None);
-        assert_eq!(pm.selected_options_row(), Some(OptionsRow::MouseSensitivity));
-        assert!(matches!(
-            pm.handle_key_input(PauseMenuKey::Right),
-            Some(PauseMovieAction::OptionsChanged(o)) if (o.mouse_sensitivity - 1.1).abs() < 1e-6
-        ));
-        for _ in 0..30 {
-            let _ = pm.handle_key_input(PauseMenuKey::Right);
-        }
-        assert!((pm.options().mouse_sensitivity - HOST_OPTION_SENSITIVITY_MAX).abs() < 1e-6);
-        assert_eq!(pm.handle_key_input(PauseMenuKey::Right), None);
-        for _ in 0..40 {
-            let _ = pm.handle_key_input(PauseMenuKey::Left);
-        }
-        assert!((pm.options().mouse_sensitivity - HOST_OPTION_SENSITIVITY_MIN).abs() < 1e-6);
-        assert_eq!(pm.handle_key_input(PauseMenuKey::Left), None);
-
-        // Down -> Invert Y, Toggle Crouch, VSync, Fast Warp Respawn.
-        assert_eq!(pm.handle_key_input(PauseMenuKey::Down), None);
-        assert_eq!(pm.selected_options_row(), Some(OptionsRow::InvertY));
-        assert!(matches!(
-            pm.handle_key_input(PauseMenuKey::Space),
-            Some(PauseMovieAction::OptionsChanged(o)) if o.invert_y
-        ));
-        assert!(pm.options().invert_y);
-
-        assert_eq!(pm.handle_key_input(PauseMenuKey::Down), None);
-        assert_eq!(pm.selected_options_row(), Some(OptionsRow::ToggleCrouch));
-        assert!(matches!(
-            pm.handle_key_input(PauseMenuKey::Right),
-            Some(PauseMovieAction::OptionsChanged(o)) if o.toggle_crouch
-        ));
-        assert!(pm.options().toggle_crouch);
-
         assert_eq!(pm.handle_key_input(PauseMenuKey::Down), None);
         assert_eq!(pm.selected_options_row(), Some(OptionsRow::Vsync));
         assert!(matches!(
@@ -9773,14 +10112,6 @@ mod tests {
             Some(PauseMovieAction::OptionsChanged(o)) if !o.vsync
         ));
         assert!(!pm.options().vsync);
-
-        assert_eq!(pm.handle_key_input(PauseMenuKey::Down), None);
-        assert_eq!(pm.selected_options_row(), Some(OptionsRow::FastWarpRespawn));
-        assert!(matches!(
-            pm.handle_key_input(PauseMenuKey::Enter),
-            Some(PauseMovieAction::OptionsChanged(o)) if o.fast_warp_respawn
-        ));
-        assert!(pm.pause.fast_warp_respawn);
 
         // Switch to Audio tab via PageDown.
         assert_eq!(
@@ -9807,7 +10138,7 @@ mod tests {
         assert_eq!(pm.options().master_volume, 0.0);
         assert_eq!(pm.handle_key_input(PauseMenuKey::Left), None);
 
-        // SFX, Music, Voice volumes + Subtitles toggle.
+        // SFX, Music, Dialogue volumes + Subtitles toggle.
         assert_eq!(pm.handle_key_input(PauseMenuKey::Down), None);
         assert_eq!(pm.selected_options_row(), Some(OptionsRow::SfxVolume));
         let _ = pm.handle_key_input(PauseMenuKey::Left);
@@ -9820,47 +10151,76 @@ mod tests {
 
         assert_eq!(pm.handle_key_input(PauseMenuKey::Down), None);
         assert_eq!(pm.selected_options_row(), Some(OptionsRow::VoiceVolume));
+        assert!(pm.options_menu.format_row_label(OptionsRow::VoiceVolume).contains("DIALOGUE VOLUME"));
         let _ = pm.handle_key_input(PauseMenuKey::Right);
         assert!((pm.options().voice_volume - 0.95).abs() < 1e-6);
 
         assert_eq!(pm.handle_key_input(PauseMenuKey::Down), None);
         assert_eq!(pm.selected_options_row(), Some(OptionsRow::SubtitlesEnabled));
         let _ = pm.handle_key_input(PauseMenuKey::Enter);
-        assert!(!pm.options().subtitles_enabled);
+        assert!(pm.options().subtitles_enabled);
 
-        // Switch to Controls tab via Tab -> verify all 13 read-only keybinds & non-mutation.
+        // Switch to Keyboard / Mouse tab via Tab -> mouse sensitivity, invert Y, toggle crouch/ADS + 15 keybinds.
         assert_eq!(
             pm.handle_key_input(PauseMenuKey::Tab),
             Some(PauseMovieAction::SwitchedOptionsCategory(
-                OptionsCategory::Controls
+                OptionsCategory::KeyboardMouse
             ))
         );
-        assert_eq!(pm.header_title(), "OPTIONS - CONTROLS");
+        assert_eq!(pm.header_title(), "OPTIONS - KEYBOARD / MOUSE");
+
+        assert_eq!(pm.handle_key_input(PauseMenuKey::Down), None);
+        assert_eq!(pm.selected_options_row(), Some(OptionsRow::MouseSensitivity));
+        assert!(matches!(
+            pm.handle_key_input(PauseMenuKey::Right),
+            Some(PauseMovieAction::OptionsChanged(o)) if (o.mouse_sensitivity - 1.1).abs() < 1e-6
+        ));
+        for _ in 0..30 {
+            let _ = pm.handle_key_input(PauseMenuKey::Right);
+        }
+        assert!((pm.options().mouse_sensitivity - HOST_OPTION_SENSITIVITY_MAX).abs() < 1e-6);
+        assert_eq!(pm.handle_key_input(PauseMenuKey::Right), None);
+        for _ in 0..40 {
+            let _ = pm.handle_key_input(PauseMenuKey::Left);
+        }
+        assert!((pm.options().mouse_sensitivity - HOST_OPTION_SENSITIVITY_MIN).abs() < 1e-6);
+        assert_eq!(pm.handle_key_input(PauseMenuKey::Left), None);
+
+        assert_eq!(pm.handle_key_input(PauseMenuKey::Down), None);
+        assert_eq!(pm.selected_options_row(), Some(OptionsRow::InvertY));
+        assert!(matches!(
+            pm.handle_key_input(PauseMenuKey::Space),
+            Some(PauseMovieAction::OptionsChanged(o)) if o.invert_y
+        ));
+        assert!(pm.options().invert_y);
+
         let table = pm.keybind_table();
-        assert_eq!(table.len(), 13);
+        assert_eq!(table.len(), 15);
         let joined_labels = pm.visible_row_labels().join(" | ");
         for expected in [
             "WASD",
-            "SHIFT",
-            "CTRL / C",
             "SPACE",
+            "CTRL / C",
+            "SHIFT",
             "LMB / RMB",
             "RELOAD: R",
-            "MELEE: V",
-            "GRENADE: G",
+            "USE / VACUUM: E (HOLD: VACUUM)",
             "ACTION SKILL: F",
-            "INTERACT: E",
+            "GRENADE: G",
+            "MELEE: V",
             "1-4",
-            "TAB / I / M / K / L",
-            "PAUSE: ESC",
+            "CYCLE WEAPON: Q / WHEEL",
+            "WEAPON INSPECT: T",
+            "TAB / I / K / M / L / J",
+            "PAUSE / BACK: ESC",
         ] {
             assert!(
                 joined_labels.contains(expected),
-                "Controls table must contain {expected:?}, got {joined_labels}"
+                "Keyboard / Mouse table must contain {expected:?}, got {joined_labels}"
             );
         }
         let _ = pm.take_options_changed();
-        assert_eq!(pm.handle_key_input(PauseMenuKey::Down), None);
+        assert!(pm.select_options_row(OptionsRow::Keybind(0)));
         assert_eq!(pm.selected_options_row(), Some(OptionsRow::Keybind(0)));
         assert_eq!(pm.handle_key_input(PauseMenuKey::Left), None);
         assert_eq!(pm.handle_key_input(PauseMenuKey::Right), None);
@@ -9881,7 +10241,7 @@ mod tests {
             pm.handle_key_input(PauseMenuKey::Enter),
             Some(PauseMovieAction::OpenedOptions)
         );
-        pm.set_options_category(OptionsCategory::GameplayVideo);
+        pm.set_options_category(OptionsCategory::Gameplay);
         assert!(pm.select_options_row(OptionsRow::ResetDefaults));
         assert!(matches!(
             pm.handle_key_input(PauseMenuKey::Enter),
@@ -10020,6 +10380,7 @@ mod tests {
             mouse_sensitivity: 1.7,
             invert_y: true,
             toggle_crouch: true,
+            toggle_ads: true,
             vsync: false,
             master_volume: 0.65,
             sfx_volume: 0.55,
@@ -10036,6 +10397,7 @@ mod tests {
         assert!(raw_ini.contains("mouse_sensitivity=1.7"), "got {raw_ini}");
         assert!(raw_ini.contains("invert_y=true"), "got {raw_ini}");
         assert!(raw_ini.contains("toggle_crouch=true"), "got {raw_ini}");
+        assert!(raw_ini.contains("toggle_ads=true"), "got {raw_ini}");
         assert!(raw_ini.contains("vsync=false"), "got {raw_ini}");
         assert!(raw_ini.contains("master_volume=0.65"), "got {raw_ini}");
         assert!(raw_ini.contains("subtitles_enabled=false"), "got {raw_ini}");
@@ -10146,6 +10508,7 @@ mod tests {
         assert_eq!(pm.take_options_changed(), None);
 
         pm.open_options();
+        pm.set_options_category(OptionsCategory::Video);
         assert!(pm.select_options_row(OptionsRow::Fov));
         assert!(matches!(
             pm.handle_nav_input(PauseNavInput::Right),
@@ -10240,11 +10603,19 @@ mod tests {
             .get_variable(handle, "menu.inner.menuHeader.menuHeaderText.htmlText")
             .unwrap()
         {
-            AsValue::String(s) => assert!(s.contains("OPTIONS - GAMEPLAY / VIDEO"), "got {s}"),
+            AsValue::String(s) => assert!(s.contains("OPTIONS - GAMEPLAY"), "got {s}"),
             other => panic!("expected Options header htmlText, got {other:?}"),
         }
 
-        // Click right side of FOV slider (row 1, x_frac=0.8) -> +2.0 (92.0); left side (0.15) -> -2.0 (90.0).
+        // Click right side of CategoryTab (row 0, x_frac=0.8) -> switches Gameplay -> Video.
+        let (tx, ty) = row_point(&driver, 0, 0.8);
+        assert_eq!(
+            driver.pause_movie_click_at(tx, ty, &mut pm),
+            Some(PauseMovieAction::SwitchedOptionsCategory(OptionsCategory::Video))
+        );
+        assert!(driver.sync_pause_movie(&mut player, &pm).unwrap());
+
+        // Click right side of FOV slider (row 1 in Video, x_frac=0.8) -> +2.0 (92.0); left side (0.15) -> -2.0 (90.0).
         let (fx_r, fy) = row_point(&driver, 1, 0.8);
         assert!(matches!(
             driver.pause_movie_click_at(fx_r, fy, &mut pm),
@@ -10256,25 +10627,26 @@ mod tests {
             Some(PauseMovieAction::OptionsChanged(o)) if (o.fov_deg - 90.0).abs() < 1e-6
         ));
 
-        // Click right side of CategoryTab (row 0, x_frac=0.8) -> switches to Audio; click again -> Controls.
-        let (tx, ty) = row_point(&driver, 0, 0.8);
+        // Cycle Video -> Audio -> Keyboard / Mouse via CategoryTab click.
+        let (tx2, ty2) = row_point(&driver, 0, 0.8);
         assert_eq!(
-            driver.pause_movie_click_at(tx, ty, &mut pm),
+            driver.pause_movie_click_at(tx2, ty2, &mut pm),
             Some(PauseMovieAction::SwitchedOptionsCategory(OptionsCategory::Audio))
         );
         assert!(driver.sync_pause_movie(&mut player, &pm).unwrap());
+        let (tx3, ty3) = row_point(&driver, 0, 0.8);
         assert_eq!(
-            driver.pause_movie_click_at(tx, ty, &mut pm),
+            driver.pause_movie_click_at(tx3, ty3, &mut pm),
             Some(PauseMovieAction::SwitchedOptionsCategory(
-                OptionsCategory::Controls
+                OptionsCategory::KeyboardMouse
             ))
         );
         assert!(driver.sync_pause_movie(&mut player, &pm).unwrap());
-        // All 15 Controls rows fit cleanly inside 1280x720 stage bounds and hit-test back accurately.
-        assert_eq!(driver.entry_hit_rects().len(), DEFAULT_KEYBIND_TABLE.len() + 2);
+        // All 21 Keyboard / Mouse rows fit cleanly inside 1280x720 stage bounds and hit-test BACK accurately.
+        assert_eq!(driver.entry_hit_rects().len(), DEFAULT_KEYBIND_TABLE.len() + 6);
         let back_idx = driver.entry_hit_rects().len() - 1;
         let (bx, by) = row_point(&driver, back_idx, 0.5);
-        assert!(by > 0.0 && by < 1.0, "Controls BACK row must stay on-screen, got y={by}");
+        assert!(by > 0.0 && by < 1.0, "Keyboard / Mouse BACK row must stay on-screen, got y={by}");
         assert_eq!(
             driver.pause_movie_click_at(bx, by, &mut pm),
             Some(PauseMovieAction::ClosedOptions)
@@ -10324,6 +10696,7 @@ mod tests {
         let mut fe = FrontEndMenuState::new(true);
         fe.page = FrontEndPage::Options;
         let mut fe_opts = OptionsMenuState::default();
+        fe_opts.set_category(OptionsCategory::Video);
         assert!(
             driver
                 .sync_front_end_with_options(&mut player, &fe, &fe_opts, None)
@@ -10355,5 +10728,131 @@ mod tests {
             driver.quit_confirm_click_at(fc_x, fc_y, &mut fe_confirm),
             Some(PauseConfirmOutcome::ConfirmedQuit)
         );
+    }
+
+    #[test]
+    fn p5_04_pause_real_game_parity_subtitles_network_shortcut_and_zero_avm_churn() {
+        // 1. Stock BL2 labels vs host Pause labels & non-empty contextual subtitles.
+        assert_eq!(PauseMenuEntry::QuitToDesktop.stock_bl2_label(), "QUIT");
+        assert_eq!(PauseMenuEntry::QuitToDesktop.label(), "SAVE & QUIT");
+        for entry in PauseMenuEntry::BL2_PAUSE_ENTRIES {
+            assert!(!entry.subtitle().is_empty());
+        }
+
+        // 2. `[N]` NetworkMode shortcut cycles network mode directly on Pause Root, ignored in Options.
+        let mut pm = PauseMovieState::bl2_default();
+        pm.open_pause();
+        assert_eq!(pm.network_mode, PauseNetworkMode::FriendsOnly);
+        assert_eq!(
+            pm.handle_key_input(PauseMenuKey::NetworkMode),
+            Some(PauseMovieAction::NetworkModeChanged(
+                PauseNetworkMode::InviteOnly
+            ))
+        );
+        assert_eq!(pm.pause.network_icon.as_deref(), Some("inviteOnly"));
+        assert!(!pm.selected_subtitle().is_empty());
+        pm.open_options();
+        assert_eq!(pm.handle_key_input(PauseMenuKey::NetworkMode), None);
+
+        // 3. Config parser supports `toggle_zoom` and `dialogue_volume` aliases cleanly.
+        let aliased = HostUserOptions::parse_ini_str("toggle_zoom=true\ndialogue_volume=0.45\n");
+        assert!(aliased.toggle_ads);
+        assert!((aliased.voice_volume - 0.45).abs() < 1e-6);
+
+        // 4. Ruffle AVM state caching:
+        //    - Selection-only move issues minimal AVM calls (does NOT rebuild playerList / header / tooltips).
+        //    - Settled unchanged frames issue strictly 0 AVM calls.
+        //    - Closed Pause menu (`open = false`) settles immediately (0 settle frames, 0 idle AVM calls).
+        //    - `new_game_select` flip on FrontEnd invalidates diff hash and updates header cleanly.
+        let swf = build_synthetic_pause_swf(true);
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new(
+                "UI_FrontEnd_TitleMenusClik/TitleMenusClik.swf",
+                swf,
+            ))
+            .expect("load synthetic pause SWF");
+        let mut driver = Bl2PauseMovieDriver::new(handle);
+
+        let mut pause = PauseMenuState::bl2_default();
+        pause.open = true;
+        assert!(driver.sync_state(&mut player, &pause).unwrap());
+        for _ in 0..usize::from(PAUSE_SETTLE_FRAMES) + 2 {
+            let _ = player.advance(handle, 1.0 / 24.0).unwrap();
+            assert!(!driver.sync_state(&mut player, &pause).unwrap());
+        }
+        assert!(!driver.needs_settle_frames());
+
+        // Zero idle churn when selection hasn't changed.
+        let settled_calls = driver.avm_calls_total();
+        for _ in 0..8 {
+            let _ = player.advance(handle, 1.0 / 24.0).unwrap();
+            assert!(!driver.sync_state(&mut player, &pause).unwrap());
+        }
+        assert_eq!(
+            driver.avm_calls_total(),
+            settled_calls,
+            "idle Pause frame must issue 0 AVM1 calls"
+        );
+
+        // Move selection from 0 -> 1: only selection focus calls should execute (<= 8 calls, NOT ~80!).
+        let before_move = driver.avm_calls_total();
+        pause.move_selection(1);
+        assert!(driver.sync_state(&mut player, &pause).unwrap());
+        let move_delta = driver.avm_calls_total() - before_move;
+        assert!(
+            move_delta <= 8,
+            "selection-only sync must skip playerList/header/deco rebuilds, took {move_delta} AVM calls"
+        );
+        assert_eq!(
+            player.get_variable(handle, "menu.inner.list.selectedIndex").unwrap(),
+            AsValue::Number(1.0)
+        );
+
+        // Closing Pause menu clears settle frames immediately and hits 0 idle AVM churn on next frames.
+        pause.open = false;
+        assert!(driver.sync_state(&mut player, &pause).unwrap());
+        assert!(!driver.needs_settle_frames(), "closed menu must need 0 settle frames");
+        assert!(driver.entry_hit_rects().is_empty());
+        let closed_calls = driver.avm_calls_total();
+        for _ in 0..5 {
+            let _ = player.advance(handle, 1.0 / 24.0).unwrap();
+            assert!(!driver.sync_state(&mut player, &pause).unwrap());
+        }
+        assert_eq!(
+            driver.avm_calls_total(),
+            closed_calls,
+            "closed Pause menu must issue 0 idle AVM1 calls"
+        );
+
+        // Front-End `new_game_select` toggle updates header from SELECT CHARACTER -> NEW GAME cleanly.
+        let mut fe = FrontEndMenuState::new(true);
+        fe.page = FrontEndPage::SelectCharacter;
+        fe.new_game_select = false;
+        driver.sync_front_end(&mut player, &fe).unwrap();
+        match player
+            .get_variable(handle, "menu.inner.menuHeader.menuHeaderText.htmlText")
+            .unwrap()
+        {
+            AsValue::String(s) => assert!(s.contains(">SELECT CHARACTER<"), "got {s}"),
+            other => panic!("expected SELECT CHARACTER header, got {other:?}"),
+        }
+        for _ in 0..usize::from(PAUSE_SETTLE_FRAMES) + 2 {
+            let _ = player.advance(handle, 1.0 / 24.0).unwrap();
+            driver.sync_front_end(&mut player, &fe).unwrap();
+        }
+        let fe_idle = driver.avm_calls_total();
+        driver.sync_front_end(&mut player, &fe).unwrap();
+        assert_eq!(driver.avm_calls_total(), fe_idle);
+
+        fe.new_game_select = true;
+        driver.sync_front_end(&mut player, &fe).unwrap();
+        match player
+            .get_variable(handle, "menu.inner.menuHeader.menuHeaderText.htmlText")
+            .unwrap()
+        {
+            AsValue::String(s) => assert!(s.contains(">NEW GAME<"), "got {s}"),
+            other => panic!("expected NEW GAME header after new_game_select flip, got {other:?}"),
+        }
     }
 }

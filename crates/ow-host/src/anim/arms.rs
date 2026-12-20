@@ -812,12 +812,12 @@ const NATIVE_RELOAD_MIN_RATE: f64 = 0.25;
 const NATIVE_RELOAD_MAX_RATE: f64 = 4.0;
 
 /// Fraction of cooked resting `R_Weapon_Bone` yaw/pitch cant removed in hipfire before roll leveling
-/// (**UNVERIFIED** host calibration).
-const HIP_WEAPON_STRAIGHTEN_WEIGHT: f64 = 0.85;
-/// Fraction blended from `q_hip_aim` toward full yaw+pitch+roll leveling `q_full` in hipfire (`0.70` removes 70%
-/// of static weapon roll cant while standing/running; full ADS `ads_blend == 1.0` removes 100% of yaw, pitch, and
-/// roll; **UNVERIFIED** host calibration).
-const HIP_WEAPON_ROLL_LEVEL_WEIGHT: f64 = 0.70;
+/// (`0.95` keeps hipfire/running barrels aimed cleanly forward without leftward cant; **UNVERIFIED** host calibration).
+const HIP_WEAPON_STRAIGHTEN_WEIGHT: f64 = 0.95;
+/// Fraction blended from `q_hip_aim` toward full yaw+pitch+roll leveling `q_full` in hipfire (`0.90` removes 90%
+/// of static weapon roll cant so guns sit level while standing and running; full ADS `ads_blend == 1.0` removes
+/// 100% of yaw, pitch, and roll; **UNVERIFIED** host calibration).
+const HIP_WEAPON_ROLL_LEVEL_WEIGHT: f64 = 0.90;
 /// Fallback camera-space weapon grip pivot `[x_fwd, y_right, z_up]` uu when `weapon_socket_in_camera_space` is
 /// unavailable (e.g., socketless synthetic rigs; **UNVERIFIED** host calibration).
 const FALLBACK_FEEL_PIVOT_CAM_UU: [f64; 3] = [24.0, 0.0, -8.0];
@@ -1634,7 +1634,10 @@ impl Arms {
         let idle = native.idle_for(self.weapon_family)?;
         let sight = self.native_extended_clips.sight_idle_for(self.weapon_family)?;
         let idle_pose = self.skeleton.sample(idle, 0.0, Wrap::Clamp).ok()?;
-        let sight_pose = self.skeleton.sample(sight, 0.0, Wrap::Clamp).ok()?;
+        let sight_pose = self
+            .skeleton
+            .sample(sight, self.native_idle_time, Wrap::Loop)
+            .ok()?;
         let (idle_w, sight_w) = match (
             self.weapon_socket_in_camera_space(&idle_pose),
             self.weapon_socket_in_camera_space(&sight_pose),
@@ -1767,14 +1770,9 @@ impl Arms {
         let ref_locals = if ads > 1e-4
             && let Some(sight_idle) = self.native_extended_clips.sight_idle_for(self.weapon_family)
         {
-            let (sight_t, sight_wrap) = if walk_w > 1e-4 {
-                (self.native_idle_time, Wrap::Loop)
-            } else {
-                (0.0, Wrap::Clamp)
-            };
             let mut sight_locals = self
                 .skeleton
-                .sample(sight_idle, sight_t, sight_wrap)
+                .sample(sight_idle, self.native_idle_time, Wrap::Loop)
                 .ok()?
                 .locals;
             if walk_w > 1e-4
@@ -3217,7 +3215,14 @@ impl ArmsLayer {
             .native_clips
             .as_ref()?
             .idle_for(self.arms.weapon_family())?;
-        let idle_pose = self.arms.skeleton.sample(idle, 0.0, Wrap::Clamp).ok()?;
+        let (idle_t, idle_wrap) = if self.arms.has_native_sight_idle() {
+            // Keep `Idle(0)` anchor so `ads_reference + native_sight_idle_weapon_delta()` cancels
+            // `w_idle(0)` identically to `w_sight(native_idle_time) + origin_offset`.
+            (0.0, Wrap::Clamp)
+        } else {
+            (self.arms.native_idle_time, Wrap::Loop)
+        };
+        let idle_pose = self.arms.skeleton.sample(idle, idle_t, idle_wrap).ok()?;
         let w_raw = self.arms.weapon_socket_in_camera_space(&idle_pose)?;
         let origin_offset = if self.player_view_offset_override.is_some() {
             self.effective_arms_origin_offset()

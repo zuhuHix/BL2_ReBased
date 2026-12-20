@@ -46,7 +46,7 @@ use crate::gear_visuals::{
 };
 use crate::interact::{LootContainerKind, LootContainerMeshHint, LootContainerTransformUpdate};
 use crate::loadout::{LoadoutSlot, WeaponFamily};
-use crate::loot::{LootPickup3dKind, LootPickup3dVisual};
+use crate::loot::{LootBeamVisual, LootPickup3dKind, LootPickup3dVisual};
 use crate::material::{
     SWITCH_DOME_GREEN_EMISSIVE, SWITCH_DOME_RED_EMISSIVE, cap_texture_asset_mips,
     decode_mic_static_parameters,
@@ -3097,6 +3097,137 @@ pub fn mesh_ground_lift_z_uu(mesh: &SkeletalMesh) -> f32 {
     }
 }
 
+/// Vertical clearance (uu) added above a 3D world pickup's exact transformed mesh top
+/// (`world_aabb.max[2]`) when anchoring its additive beam base halo, core spire, and outer aura
+/// so beams rise cleanly from above the weapon/prop silhouette rather than piercing the mesh
+/// (**UNVERIFIED** host visual calibration).
+pub const PICKUP_BEAM_TOP_CLEARANCE_UU: f32 = 1.0;
+
+/// Transforms a local-space [`LootLocalAabb`] through `world_mat`, returning the tight finite
+/// world-space axis-aligned bounding box of all 8 transformed corners.
+pub fn transformed_aabb_world(aabb: &LootLocalAabb, world_mat: &Mat4) -> Option<LootLocalAabb> {
+    if !aabb.is_finite() || !world_mat.is_finite() {
+        return None;
+    }
+    let mut min = [f32::INFINITY; 3];
+    let mut max = [f32::NEG_INFINITY; 3];
+    for mask in 0..8u8 {
+        let cx = if mask & 1 == 0 { aabb.min[0] } else { aabb.max[0] };
+        let cy = if mask & 2 == 0 { aabb.min[1] } else { aabb.max[1] };
+        let cz = if mask & 4 == 0 { aabb.min[2] } else { aabb.max[2] };
+        let p = world_mat.apply([cx, cy, cz, 1.0]);
+        if !(p[0].is_finite() && p[1].is_finite() && p[2].is_finite()) {
+            return None;
+        }
+        for k in 0..3 {
+            min[k] = min[k].min(p[k]);
+            max[k] = max[k].max(p[k]);
+        }
+    }
+    let out = LootLocalAabb { min, max };
+    out.is_finite().then_some(out)
+}
+
+/// Computes the world-space base anchor `(x, y, z)` for a pickup's additive loot beam FX, keeping
+/// `(x, y)` coaxial with `beam_pos` and ensuring `z` always clears both `beam_pos[2]` and the
+/// pickup mesh's exact transformed world-space top (`world_aabb.max[2] + PICKUP_BEAM_TOP_CLEARANCE_UU`).
+pub fn compute_pickup_beam_anchor(
+    pickup_pos: [f32; 3],
+    beam_pos: [f32; 3],
+    world_aabb: Option<&LootLocalAabb>,
+) -> [f32; 3] {
+    let mesh_top_z = world_aabb
+        .filter(|b| b.is_finite())
+        .map_or(pickup_pos[2], |b| b.max[2] + PICKUP_BEAM_TOP_CLEARANCE_UU);
+    let base_z = if beam_pos[2].is_finite() {
+        beam_pos[2].max(mesh_top_z)
+    } else {
+        mesh_top_z
+    };
+    [beam_pos[0], beam_pos[1], base_z]
+}
+
+/// Category-specific additive loot beam visual profile (base halo pool, outer aura / white-hot
+/// core spire, and optional top diamond sparkle) matching real Borderlands 2 pickup tiers
+/// (**UNVERIFIED** host visual calibration).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LootBeamFxProfile {
+    pub base_pool_radius_uu: f32,
+    pub spire_half_width_uu: f32,
+    pub base_pool_alpha: f32,
+    pub spire_alpha: f32,
+    pub emit_top_sparkle: bool,
+    pub sparkle_height_frac: f32,
+    pub sparkle_radius_uu: f32,
+}
+
+/// Classifies the additive beam halo/aura/sparkle style for a 3D world pickup (`Weapon`/`Gear`,
+/// `Eridium`, `Health`, `Cash`, `Ammo`/`Grenade`; **UNVERIFIED** host calibration).
+pub fn classify_pickup_beam_fx_profile(
+    kind: &LootPickup3dKind,
+    beam: &LootBeamVisual,
+) -> LootBeamFxProfile {
+    let label = beam.rarity_label.trim().to_ascii_lowercase();
+    if matches!(kind, LootPickup3dKind::Weapon { .. } | LootPickup3dKind::Gear { .. }) {
+        return LootBeamFxProfile {
+            base_pool_radius_uu: (beam.radius * 3.8).clamp(7.5, 13.5),
+            spire_half_width_uu: (beam.radius * 1.65).clamp(2.8, 6.2),
+            base_pool_alpha: 0.72,
+            spire_alpha: 0.56,
+            emit_top_sparkle: true,
+            sparkle_height_frac: 0.78,
+            sparkle_radius_uu: (beam.radius * 2.0).clamp(4.0, 7.2),
+        };
+    }
+    match label.as_str() {
+        "eridium" => LootBeamFxProfile {
+            base_pool_radius_uu: (beam.radius * 3.5).clamp(7.5, 11.0),
+            spire_half_width_uu: (beam.radius * 1.55).clamp(3.2, 5.2),
+            base_pool_alpha: 0.70,
+            spire_alpha: 0.54,
+            emit_top_sparkle: true,
+            sparkle_height_frac: 0.76,
+            sparkle_radius_uu: (beam.radius * 1.85).clamp(4.0, 6.0),
+        },
+        "health" => LootBeamFxProfile {
+            base_pool_radius_uu: 6.8,
+            spire_half_width_uu: 3.0,
+            base_pool_alpha: 0.64,
+            spire_alpha: 0.48,
+            emit_top_sparkle: false,
+            sparkle_height_frac: 0.0,
+            sparkle_radius_uu: 0.0,
+        },
+        "cash" => LootBeamFxProfile {
+            base_pool_radius_uu: 6.2,
+            spire_half_width_uu: 2.7,
+            base_pool_alpha: 0.58,
+            spire_alpha: 0.44,
+            emit_top_sparkle: false,
+            sparkle_height_frac: 0.0,
+            sparkle_radius_uu: 0.0,
+        },
+        "ammo" | "grenade" => LootBeamFxProfile {
+            base_pool_radius_uu: 5.4,
+            spire_half_width_uu: 2.4,
+            base_pool_alpha: 0.46,
+            spire_alpha: 0.36,
+            emit_top_sparkle: false,
+            sparkle_height_frac: 0.0,
+            sparkle_radius_uu: 0.0,
+        },
+        _ => LootBeamFxProfile {
+            base_pool_radius_uu: (beam.radius * 3.4).clamp(6.0, 12.0),
+            spire_half_width_uu: (beam.radius * 1.5).clamp(2.5, 5.6),
+            base_pool_alpha: 0.62,
+            spire_alpha: 0.48,
+            emit_top_sparkle: beam.height >= 85.0,
+            sparkle_height_frac: 0.78,
+            sparkle_radius_uu: (beam.radius * 1.8).clamp(3.5, 6.2),
+        },
+    }
+}
+
 #[derive(Debug, Clone)]
 struct WorldPickupTemplate {
     mesh: SkeletalMesh,
@@ -3104,6 +3235,7 @@ struct WorldPickupTemplate {
     materials: Vec<SkinnedMaterialSpec>,
     bind_palette: Vec<Mat4>,
     ground_lift_z_uu: f32,
+    local_aabb: LootLocalAabb,
 }
 
 impl WorldPickupTemplate {
@@ -3121,6 +3253,10 @@ impl WorldPickupTemplate {
             return None;
         }
         let ground_lift_z_uu = mesh_ground_lift_z_uu(&mesh);
+        let local_aabb = mesh_local_aabb(&mesh).unwrap_or(LootLocalAabb {
+            min: [-8.0, -5.0, 0.0],
+            max: [8.0, 5.0, 10.0],
+        });
         let normals = if assembled.normals.len() == mesh.vertices.len()
             && assembled
                 .normals
@@ -3147,6 +3283,7 @@ impl WorldPickupTemplate {
             materials,
             bind_palette,
             ground_lift_z_uu,
+            local_aabb,
         })
     }
 
@@ -3243,6 +3380,10 @@ impl WorldPickupTemplate {
             materials: vec![mat],
             bind_palette: vec![Mat4::IDENTITY],
             ground_lift_z_uu: 0.0,
+            local_aabb: LootLocalAabb {
+                min: [-hx, -hy, 0.0],
+                max: [hx, hy, hz],
+            },
         }
     }
 
@@ -3746,14 +3887,463 @@ struct PickupPoolSlot {
     owner_pickup_id: Option<u64>,
 }
 
+const LOOT_BEAM_FX_VERTEX_BYTES: usize = 44;
+const LOOT_BEAM_FX_UNIFORM_BYTES: usize = 64;
+/// Worst-case additive beam FX vertices per visible world pickup: base halo pool (6 verts) +
+/// tapered core/outer-aura spire (6 verts) + optional top diamond sparkle (6 verts) = 18 vertices.
+const MAX_BEAM_FX_VERTS_PER_PICKUP: usize = 18;
+/// Pre-allocated GPU vertex capacity across all [`MAX_VISIBLE_WORLD_PICKUPS`] pickups (allocated
+/// ONCE per target format so per-frame updates perform zero GPU allocations).
+const MAX_LOOT_BEAM_FX_VERTICES: usize = MAX_VISIBLE_WORLD_PICKUPS * MAX_BEAM_FX_VERTS_PER_PICKUP;
+
+const LOOT_BEAM_FX_SHADER: &str = r#"
+struct BeamFxGlobals {
+    view_proj: mat4x4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> globals: BeamFxGlobals;
+
+struct VsOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) color_alpha: vec4<f32>,
+    // x = mode (0 = base halo pool / lens flare, 1 = tapered core + outer aura spire, 2 = top diamond sparkle)
+    // y = deterministic phase offset
+    @location(2) style: vec2<f32>,
+};
+
+@vertex
+fn vs_main(
+    @location(0) position: vec3<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) color_alpha: vec4<f32>,
+    @location(3) style: vec2<f32>,
+) -> VsOut {
+    var out: VsOut;
+    out.clip = globals.view_proj * vec4<f32>(position, 1.0);
+    out.uv = uv;
+    out.color_alpha = color_alpha;
+    out.style = style;
+    return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let mode = in.style.x;
+    let phase = in.style.y;
+    let uv = in.uv;
+    let r = length(uv);
+    let base_rgb = max(in.color_alpha.rgb, vec3<f32>(0.0));
+    var rgb = base_rgb;
+    var mask = 0.0;
+
+    if (mode < 0.5) {
+        // Soft glowing base halo pool + crisp BL2 lens-flare glint cleanly above pickup silhouette
+        // (mirrors cooked `Part_ItemLocatorStick` Emitter 3 `Mat_LensFlare`; UNVERIFIED).
+        if (r >= 1.0) {
+            discard;
+        }
+        let outer_cut = 1.0 - smoothstep(0.32, 1.0, r);
+        let pool = exp(-r * r * 5.0) * 0.50;
+        let core = exp(-r * r * 26.0) * 0.88;
+        let cross_h = exp(-abs(uv.y) * 15.0) * exp(-abs(uv.x) * 3.0) * 0.36;
+        let cross_v = exp(-abs(uv.x) * 15.0) * exp(-abs(uv.y) * 3.4) * 0.22;
+        mask = clamp((pool + core + cross_h + cross_v) * outer_cut, 0.0, 1.0);
+        rgb = mix(base_rgb * 1.15, vec3<f32>(1.0, 0.99, 0.96) * 1.65, clamp(core * 0.72, 0.0, 1.0));
+    } else if (mode < 1.5) {
+        // Crisp narrow bright white-hot core + rarity-colored tapered vertical spire + soft outer aura
+        // (mirrors cooked `Part_ItemLocatorStick` `ItemStick` `Mat_ItemStick`; UNVERIFIED).
+        let t_h = clamp((uv.y + 1.0) * 0.5, 0.0, 1.0);
+        let width_scale = mix(1.0, 0.12, t_h);
+        let x_n = uv.x / max(width_scale, 0.12);
+        let core = exp(-x_n * x_n * 54.0);
+        let inner = exp(-x_n * x_n * 14.0) * 0.52;
+        let aura = exp(-x_n * x_n * 3.4) * 0.24;
+        let base_bloom = 1.0 + exp(-t_h * 7.5) * 0.45;
+        let bottom_fade = smoothstep(0.0, 0.05, t_h);
+        let top_fade = pow(max(clamp(1.0 - t_h, 0.0, 1.0), 1e-6), 1.65);
+        let side_fade = 1.0 - smoothstep(0.75, 1.0, abs(uv.x));
+        let shimmer = 0.93 + 0.07 * sin(t_h * 16.0 - phase * 3.5);
+        mask = clamp((core + inner + aura) * base_bloom * bottom_fade * top_fade * side_fade * shimmer, 0.0, 1.0);
+        rgb = mix(base_rgb * 1.18, vec3<f32>(1.0, 0.99, 0.96) * 1.60, clamp(core * 0.62, 0.0, 1.0));
+    } else {
+        // Subtle 4-point top diamond sparkle near tapering spire tip (`Material_StickFlareFade`; UNVERIFIED).
+        if (r >= 1.0) {
+            discard;
+        }
+        let d_star = pow(max(abs(uv.x), 1e-6), 0.72) + pow(max(abs(uv.y), 1e-6), 0.72);
+        let star = exp(-d_star * 5.2);
+        let center = exp(-r * r * 20.0) * 0.75;
+        let outer_cut = 1.0 - smoothstep(0.50, 1.0, r);
+        mask = clamp((star + center) * outer_cut, 0.0, 1.0);
+        rgb = mix(base_rgb * 1.25, vec3<f32>(1.0, 0.99, 0.96) * 1.75, clamp(center * 0.80, 0.0, 1.0));
+    }
+
+    let alpha = clamp(mask * in.color_alpha.a, 0.0, 1.0);
+    if (alpha <= 0.002) {
+        discard;
+    }
+    return vec4<f32>(rgb, alpha);
+}
+"#;
+
+#[derive(Debug, Clone, Copy)]
+struct LootBeamFxVertex {
+    position: [f32; 3],
+    uv: [f32; 2],
+    color_alpha: [f32; 4],
+    style: [f32; 2],
+}
+
+fn push_beam_fx_quad(
+    out: &mut Vec<LootBeamFxVertex>,
+    corners: [([f32; 3], [f32; 2]); 4],
+    color_alpha: [f32; 4],
+    style: [f32; 2],
+) {
+    if out.len() + 6 > MAX_LOOT_BEAM_FX_VERTICES {
+        return;
+    }
+    if !color_alpha.iter().all(|c| c.is_finite())
+        || !style.iter().all(|c| c.is_finite())
+        || corners
+            .iter()
+            .any(|(p, uv)| !p.iter().all(|c| c.is_finite()) || !uv.iter().all(|c| c.is_finite()))
+    {
+        return;
+    }
+    let v = |(position, uv): ([f32; 3], [f32; 2])| LootBeamFxVertex {
+        position,
+        uv,
+        color_alpha,
+        style,
+    };
+    out.extend_from_slice(&[
+        v(corners[0]),
+        v(corners[1]),
+        v(corners[2]),
+        v(corners[0]),
+        v(corners[2]),
+        v(corners[3]),
+    ]);
+}
+
+fn camera_facing_billboard_basis(camera_eye_uu: [f32; 3], center: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+    let to_cam = normalize_vec3([
+        camera_eye_uu[0] - center[0],
+        camera_eye_uu[1] - center[1],
+        camera_eye_uu[2] - center[2],
+    ])
+    .unwrap_or([1.0, 0.0, 0.0]);
+    let right = normalize_vec3(cross_vec3([0.0, 0.0, 1.0], to_cam)).unwrap_or([0.0, 1.0, 0.0]);
+    let up = normalize_vec3(cross_vec3(to_cam, right)).unwrap_or([0.0, 0.0, 1.0]);
+    (right, up)
+}
+
+fn emit_pickup_beam_fx_vertices(
+    out: &mut Vec<LootBeamFxVertex>,
+    pickup_id: u64,
+    pickup_pos: [f32; 3],
+    kind: &LootPickup3dKind,
+    beam: &LootBeamVisual,
+    world_aabb: Option<&LootLocalAabb>,
+    camera_eye_uu: [f32; 3],
+) {
+    if !beam.is_valid() || !camera_eye_uu.iter().all(|c| c.is_finite()) {
+        return;
+    }
+    let anchor = compute_pickup_beam_anchor(pickup_pos, beam.position, world_aabb);
+    if !anchor.iter().all(|c| c.is_finite()) {
+        return;
+    }
+    let profile = classify_pickup_beam_fx_profile(kind, beam);
+    let phase = ((pickup_id % 64) as f32) * 0.37;
+    let rgb = [
+        beam.color_rgb[0].max(0.0),
+        beam.color_rgb[1].max(0.0),
+        beam.color_rgb[2].max(0.0),
+    ];
+
+    // 1. Soft glowing base halo pool right above the pickup silhouette (Mat_LensFlare).
+    let (pool_right, pool_up) = camera_facing_billboard_basis(camera_eye_uu, anchor);
+    let pr = profile.base_pool_radius_uu;
+    let pool_corner = |sx: f32, sy: f32| -> [f32; 3] {
+        [
+            anchor[0] + pool_right[0] * (sx * pr) + pool_up[0] * (sy * pr),
+            anchor[1] + pool_right[1] * (sx * pr) + pool_up[1] * (sy * pr),
+            anchor[2] + pool_right[2] * (sx * pr) + pool_up[2] * (sy * pr),
+        ]
+    };
+    push_beam_fx_quad(
+        out,
+        [
+            (pool_corner(-1.0, -1.0), [-1.0, -1.0]),
+            (pool_corner(1.0, -1.0), [1.0, -1.0]),
+            (pool_corner(1.0, 1.0), [1.0, 1.0]),
+            (pool_corner(-1.0, 1.0), [-1.0, 1.0]),
+        ],
+        [rgb[0], rgb[1], rgb[2], profile.base_pool_alpha],
+        [0.0, phase],
+    );
+
+    // 2. Vertical Z-locked tapered outer aura + crisp white-hot inner core (`EPAL_ROTATE_Z`).
+    let horiz_to_cam = normalize_vec3([
+        camera_eye_uu[0] - anchor[0],
+        camera_eye_uu[1] - anchor[1],
+        0.0,
+    ])
+    .unwrap_or([1.0, 0.0, 0.0]);
+    let side = [-horiz_to_cam[1], horiz_to_cam[0], 0.0];
+    let hw = profile.spire_half_width_uu;
+    let top = [anchor[0], anchor[1], anchor[2] + beam.height];
+    let b0 = [
+        anchor[0] - side[0] * hw,
+        anchor[1] - side[1] * hw,
+        anchor[2],
+    ];
+    let b1 = [
+        anchor[0] + side[0] * hw,
+        anchor[1] + side[1] * hw,
+        anchor[2],
+    ];
+    let t1 = [top[0] + side[0] * hw, top[1] + side[1] * hw, top[2]];
+    let t0 = [top[0] - side[0] * hw, top[1] - side[1] * hw, top[2]];
+    push_beam_fx_quad(
+        out,
+        [
+            (b0, [-1.0, -1.0]),
+            (b1, [1.0, -1.0]),
+            (t1, [1.0, 1.0]),
+            (t0, [-1.0, 1.0]),
+        ],
+        [rgb[0], rgb[1], rgb[2], profile.spire_alpha],
+        [1.0, phase],
+    );
+
+    // 3. Subtle 4-point top diamond sparkle for high-value Weapon / Gear / Eridium spires.
+    if profile.emit_top_sparkle && profile.sparkle_radius_uu > 0.0 {
+        let sp_center = [
+            anchor[0],
+            anchor[1],
+            anchor[2] + beam.height * profile.sparkle_height_frac,
+        ];
+        let (sp_right, sp_up) = camera_facing_billboard_basis(camera_eye_uu, sp_center);
+        let sr = profile.sparkle_radius_uu;
+        let sp_corner = |sx: f32, sy: f32| -> [f32; 3] {
+            [
+                sp_center[0] + sp_right[0] * (sx * sr) + sp_up[0] * (sy * sr),
+                sp_center[1] + sp_right[1] * (sx * sr) + sp_up[1] * (sy * sr),
+                sp_center[2] + sp_right[2] * (sx * sr) + sp_up[2] * (sy * sr),
+            ]
+        };
+        push_beam_fx_quad(
+            out,
+            [
+                (sp_corner(-1.0, -1.0), [-1.0, -1.0]),
+                (sp_corner(1.0, -1.0), [1.0, -1.0]),
+                (sp_corner(1.0, 1.0), [1.0, 1.0]),
+                (sp_corner(-1.0, 1.0), [-1.0, 1.0]),
+            ],
+            [rgb[0], rgb[1], rgb[2], 0.62],
+            [2.0, phase],
+        );
+    }
+}
+
+fn pack_beam_fx_vertices_into(verts: &[LootBeamFxVertex], bytes: &mut Vec<u8>) {
+    bytes.clear();
+    bytes.reserve(verts.len() * LOOT_BEAM_FX_VERTEX_BYTES);
+    for v in verts {
+        for f in v.position {
+            bytes.extend_from_slice(&f.to_le_bytes());
+        }
+        for f in v.uv {
+            bytes.extend_from_slice(&f.to_le_bytes());
+        }
+        for f in v.color_alpha {
+            bytes.extend_from_slice(&f.to_le_bytes());
+        }
+        for f in v.style {
+            bytes.extend_from_slice(&f.to_le_bytes());
+        }
+    }
+}
+
+fn pack_beam_fx_uniforms_into(view_proj: &Mat4, bytes: &mut Vec<u8>) {
+    bytes.clear();
+    bytes.reserve(LOOT_BEAM_FX_UNIFORM_BYTES);
+    for col in &view_proj.cols {
+        for f in col {
+            bytes.extend_from_slice(&f.to_le_bytes());
+        }
+    }
+    debug_assert_eq!(bytes.len(), LOOT_BEAM_FX_UNIFORM_BYTES);
+}
+
+/// Zero-allocation per-frame additive GPU renderer for Borderlands 2 pickup loot beam base halo
+/// pools, tapered rarity outer auras / white-hot inner cores, and top diamond sparkles.
+///
+/// Allocates its pipeline, bind group, uniform buffer, and bounded dynamic vertex buffer ONCE per
+/// `target_format`, streaming updates in place via `queue.write_buffer` (**UNVERIFIED**).
+struct LootBeamFxRenderer {
+    target_format: wgpu::TextureFormat,
+    pipeline: wgpu::RenderPipeline,
+    bind_group: wgpu::BindGroup,
+    uniform_buf: wgpu::Buffer,
+    vertex_buf: wgpu::Buffer,
+    vertex_count: u32,
+}
+
+impl LootBeamFxRenderer {
+    fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("loot pickup beam fx shader"),
+            source: wgpu::ShaderSource::Wgsl(LOOT_BEAM_FX_SHADER.into()),
+        });
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("loot pickup beam fx globals layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("loot pickup beam fx uniforms"),
+            size: LOOT_BEAM_FX_UNIFORM_BYTES as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let vertex_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("loot pickup beam fx vertices"),
+            size: (MAX_LOOT_BEAM_FX_VERTICES * LOOT_BEAM_FX_VERTEX_BYTES) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("loot pickup beam fx globals"),
+            layout: &bind_group_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buf.as_entire_binding(),
+            }],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("loot pickup beam fx pipeline layout"),
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
+        });
+        let additive_blend = wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::SrcAlpha,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Zero,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+        };
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("loot pickup beam fx pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: LOOT_BEAM_FX_VERTEX_BYTES as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![
+                        0 => Float32x3,
+                        1 => Float32x2,
+                        2 => Float32x4,
+                        3 => Float32x2
+                    ],
+                })],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: FRONT_FACE,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: Some(additive_blend),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        Self {
+            target_format,
+            pipeline,
+            bind_group,
+            uniform_buf,
+            vertex_buf,
+            vertex_count: 0,
+        }
+    }
+
+    fn upload(
+        &mut self,
+        queue: &wgpu::Queue,
+        view_proj: &Mat4,
+        verts: &[LootBeamFxVertex],
+        vert_bytes: &mut Vec<u8>,
+        uniform_bytes: &mut Vec<u8>,
+    ) {
+        let count = verts.len().min(MAX_LOOT_BEAM_FX_VERTICES);
+        self.vertex_count = count as u32;
+        if count == 0 {
+            return;
+        }
+        pack_beam_fx_uniforms_into(view_proj, uniform_bytes);
+        pack_beam_fx_vertices_into(&verts[..count], vert_bytes);
+        queue.write_buffer(&self.uniform_buf, 0, uniform_bytes);
+        queue.write_buffer(&self.vertex_buf, 0, vert_bytes);
+    }
+
+    fn draw_in(&self, pass: &mut wgpu::RenderPass<'_>) {
+        if self.vertex_count == 0 {
+            return;
+        }
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.set_vertex_buffer(0, self.vertex_buf.slice(..));
+        pass.draw(0..self.vertex_count, 0..1);
+    }
+}
+
 /// Pooled 3D GPU mesh renderer for world-space loot pickups (`CashPickup`, `AmmoPickup`,
 /// `HealthVial`, `EridiumBar`, `EridiumContainer`, shields, grenade mods, class mods, relics, and
 /// rolled weapons) rendered alongside [`LootContainerMeshLayer`] in `PlayDrawer` (**UNVERIFIED**).
 ///
-/// Supports prewarmed static pickup catalogs ([`Self::ingest_prewarmed_catalog`]) and an optional
-/// non-blocking background decode worker ([`Self::attach_async_decoder`] / [`Self::attach_async_channel`])
-/// so dynamically rolled pickups render a tinted 3D fallback box at `0.0 ms` while decoding off the
-/// render thread without ever stalling the main loop.
+/// Supports prewarmed static pickup catalogs ([`Self::ingest_prewarmed_catalog`]), an optional
+/// non-blocking background decode worker ([`Self::attach_async_decoder`] / [`Self::attach_async_channel`]),
+/// and a zero-allocation additive Borderlands 2 loot beam FX layer (glowing base halo pool, crisp
+/// white-hot core + rarity-colored tapered outer aura, and top diamond sparkle anchored cleanly
+/// above each pickup's exact transformed 3D mesh top silhouette).
 pub struct WorldPickupMeshLayer {
     templates: DetMap<WorldPickupMeshKey, WorldPickupTemplate>,
     failed_keys: DetSet<WorldPickupMeshKey>,
@@ -3761,6 +4351,11 @@ pub struct WorldPickupMeshLayer {
     pools: DetMap<WorldPickupMeshKey, Vec<PickupPoolSlot>>,
     active_draws: Vec<(WorldPickupMeshKey, usize)>,
     shared: Option<Arc<SkinnedSharedPipelines>>,
+    beam_fx: Option<LootBeamFxRenderer>,
+    beam_fx_verts: Vec<LootBeamFxVertex>,
+    beam_fx_bytes: Vec<u8>,
+    beam_fx_uniform_bytes: Vec<u8>,
+    beam_fx_gpu_allocations: u64,
     gear_base_cache: DetMap<String, NativeSkeletalMesh>,
     async_req_tx: Option<mpsc::Sender<PickupDecodeRequest>>,
     async_res_rx: Option<mpsc::Receiver<PickupDecodeResponse>>,
@@ -3778,6 +4373,11 @@ impl WorldPickupMeshLayer {
             pools: DetMap::new(),
             active_draws: Vec::new(),
             shared: None,
+            beam_fx: None,
+            beam_fx_verts: Vec::with_capacity(MAX_LOOT_BEAM_FX_VERTICES),
+            beam_fx_bytes: Vec::with_capacity(MAX_LOOT_BEAM_FX_VERTICES * LOOT_BEAM_FX_VERTEX_BYTES),
+            beam_fx_uniform_bytes: Vec::with_capacity(LOOT_BEAM_FX_UNIFORM_BYTES),
+            beam_fx_gpu_allocations: 0,
             gear_base_cache: DetMap::new(),
             async_req_tx: None,
             async_res_rx: None,
@@ -3793,6 +4393,17 @@ impl WorldPickupMeshLayer {
 
     pub fn has_ready_draws(&self) -> bool {
         !self.active_draws.is_empty()
+    }
+
+    /// Cumulative GPU allocations for the additive loot beam FX pipeline/buffers (stays `1` for
+    /// a steady target format; zero per-frame allocations).
+    pub fn beam_fx_gpu_allocations(&self) -> u64 {
+        self.beam_fx_gpu_allocations
+    }
+
+    /// Number of additive loot beam FX vertices uploaded during the most recent `prepare` call.
+    pub fn last_beam_fx_vertex_count(&self) -> u32 {
+        self.beam_fx.as_ref().map_or(0, |b| b.vertex_count)
     }
 
     /// Compute skinning dispatches recorded during the most recent `prepare` / `prepare_nonblocking` call.
@@ -4124,9 +4735,22 @@ impl WorldPickupMeshLayer {
     ) {
         self.active_draws.clear();
         self.last_skin_dispatches = 0;
+        self.beam_fx_verts.clear();
+        if let Some(bfx) = &mut self.beam_fx {
+            bfx.vertex_count = 0;
+        }
         let _ = self.drain_async_results();
         if pickups.is_empty() || !camera_eye_uu.iter().all(|c| c.is_finite()) {
             return;
+        }
+
+        let need_beam_fx = self
+            .beam_fx
+            .as_ref()
+            .is_none_or(|bfx| bfx.target_format != target_format);
+        if need_beam_fx {
+            self.beam_fx = Some(LootBeamFxRenderer::new(device, target_format));
+            self.beam_fx_gpu_allocations = self.beam_fx_gpu_allocations.saturating_add(1);
         }
 
         let need_new = self
@@ -4197,7 +4821,29 @@ impl WorldPickupMeshLayer {
             else {
                 continue;
             };
+            if let Some(beam) = p.beam.as_ref() {
+                let world_aabb = transformed_aabb_world(&tmpl.local_aabb, &world_mat);
+                emit_pickup_beam_fx_vertices(
+                    &mut self.beam_fx_verts,
+                    p.id,
+                    render_pos,
+                    &p.kind,
+                    beam,
+                    world_aabb.as_ref(),
+                    camera_eye_uu,
+                );
+            }
             by_key.entry(key).or_default().push((p_idx, world_mat));
+        }
+
+        if let Some(bfx) = &mut self.beam_fx {
+            bfx.upload(
+                queue,
+                view_projection,
+                &self.beam_fx_verts,
+                &mut self.beam_fx_bytes,
+                &mut self.beam_fx_uniform_bytes,
+            );
         }
 
         for (key, items) in by_key {
@@ -4272,12 +4918,16 @@ impl WorldPickupMeshLayer {
         }
     }
 
-    /// Issues draw calls for all prepared 3D world pickups in the active opaque world pass.
+    /// Issues draw calls for all prepared 3D world pickups and their additive loot beam halo/core/
+    /// aura/sparkle FX in the active world pass.
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
         for (key, slot_idx) in &self.active_draws {
             if let Some(slot) = self.pools.get(key).and_then(|p| p.get(*slot_idx)) {
                 slot.mesh.draw_in(pass);
             }
+        }
+        if let Some(bfx) = &self.beam_fx {
+            bfx.draw_in(pass);
         }
     }
 }
@@ -5093,6 +5743,7 @@ mod tests {
                     spec: cash_spec.clone(),
                     rarity_color: [0.95, 0.85, 0.2],
                 },
+                beam: None,
             },
             LootPickup3dVisual {
                 id: 2,
@@ -5104,6 +5755,7 @@ mod tests {
                     spec: health_spec.clone(),
                     rarity_color: [0.9, 0.2, 0.2],
                 },
+                beam: None,
             },
         ];
 
@@ -5204,6 +5856,7 @@ mod tests {
             kind: LootPickup3dKind::Weapon {
                 slot: Box::new(synth_weapon),
             },
+            beam: None,
         }];
 
         // Frame 4: uncached weapon queues async decode and draws tinted FallbackBox immediately.
@@ -6056,6 +6709,297 @@ mod tests {
         run_and_draw(&mut layer, &[]);
         assert_eq!(layer.last_overlay_vertex_count(), 0);
         assert_eq!(layer.overlay_gpu_allocations(), 1);
+
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
+    }
+
+    #[test]
+    fn p5_08_transformed_aabb_and_pickup_beam_anchor_clear_side_resting_chest_weapons_and_consumables() {
+        use crate::loadout::{GestaltParts, LoadoutSlot, WeaponFamily};
+        use crate::loot::{
+            LOOT_BEAM_COLOR_AMMO, LOOT_BEAM_COLOR_CASH, LOOT_BEAM_COLOR_ERIDIUM,
+            LOOT_BEAM_COLOR_HEALTH, LOOT_BEAM_COLOR_LEGENDARY, LootBeamVisual,
+        };
+        use crate::weapon::WeaponStats;
+
+        // Synthetic rifle local AABB: receiver width X=[-4, +5], barrel Y=[-24, +32], grip/rail Z=[-12, +14].
+        let rifle_local = LootLocalAabb {
+            min: [-4.0, -24.0, -12.0],
+            max: [5.0, 32.0, 14.0],
+        };
+        // Side-resting on HyperionChest Gun2 socket (`pitch = +90 deg`, `yaw = 270 deg`):
+        // local +X maps to world +Z, so the rifle's top receiver sits at `tray_z + 5.0 uu`.
+        let tray_pos = [120.0_f32, -40.0, 82.0];
+        let mat_side = world_pickup_matrix(tray_pos, 270.0, 90.0, 1.0).expect("side weapon mat");
+        let aabb_side = transformed_aabb_world(&rifle_local, &mat_side).expect("side world aabb");
+        assert!((aabb_side.min[2] - (tray_pos[2] - 4.0)).abs() < 1e-3);
+        assert!((aabb_side.max[2] - (tray_pos[2] + 5.0)).abs() < 1e-3);
+
+        // Even if a caller passed an un-offset beam_pos at `tray_pos`, `compute_pickup_beam_anchor`
+        // lifts the beam FX base cleanly above `aabb_side.max[2] + PICKUP_BEAM_TOP_CLEARANCE_UU`!
+        let anchor_from_raw = compute_pickup_beam_anchor(tray_pos, tray_pos, Some(&aabb_side));
+        assert_eq!(anchor_from_raw[0], tray_pos[0]);
+        assert_eq!(anchor_from_raw[1], tray_pos[1]);
+        assert!(
+            anchor_from_raw[2] >= aabb_side.max[2] + PICKUP_BEAM_TOP_CLEARANCE_UU - 1e-4,
+            "beam anchor must clear top of side-resting rifle: anchor={anchor_from_raw:?}, aabb={aabb_side:?}"
+        );
+
+        // When beam_pos already carries a higher Z offset (e.g. `tray_pos.z + 10.5`), anchor keeps it.
+        let lifted_beam_pos = [tray_pos[0], tray_pos[1], tray_pos[2] + 10.5];
+        let anchor_from_lifted =
+            compute_pickup_beam_anchor(tray_pos, lifted_beam_pos, Some(&aabb_side));
+        assert!((anchor_from_lifted[2] - (tray_pos[2] + 10.5)).abs() < 1e-4);
+
+        // Upright weapon (`pitch = 0 deg`) lifted by `ground_lift_z_uu = 12.0`: top sits at `z + 26.0`.
+        let upright_pos = [tray_pos[0], tray_pos[1], tray_pos[2] + 12.0];
+        let mat_up = world_pickup_matrix(upright_pos, 0.0, 0.0, 1.0).expect("upright mat");
+        let aabb_up = transformed_aabb_world(&rifle_local, &mat_up).expect("upright aabb");
+        assert!((aabb_up.max[2] - (tray_pos[2] + 26.0)).abs() < 1e-3);
+        let anchor_up = compute_pickup_beam_anchor(
+            upright_pos,
+            [tray_pos[0], tray_pos[1], tray_pos[2] + 18.0],
+            Some(&aabb_up),
+        );
+        assert!(
+            anchor_up[2] >= aabb_up.max[2] + PICKUP_BEAM_TOP_CLEARANCE_UU - 1e-4,
+            "upright rifle anchor must clear tall optic/rail top: {anchor_up:?} vs {aabb_up:?}"
+        );
+
+        // Verify distinct BL2 category profiles: Weapons & Eridium emit top diamond sparkle;
+        // Cash, Ammo, and Health emit distinct restrained pools/auras without floating top stars.
+        let weapon_kind = LootPickup3dKind::Weapon {
+            slot: Box::new(LoadoutSlot::new(
+                "Synth Orange Rifle",
+                "SynthDahl",
+                WeaponFamily::AssaultRifle,
+                "Legendary",
+                5,
+                WeaponStats::new(30.0, 0.15, Some(1.0), Some(4000.0)),
+                GestaltParts::default(),
+            )),
+        };
+        let leg_beam = LootBeamVisual {
+            position: lifted_beam_pos,
+            color_rgb: LOOT_BEAM_COLOR_LEGENDARY,
+            height: 168.0,
+            radius: 3.5,
+            rarity_label: "Legendary".into(),
+        };
+        let wep_prof = classify_pickup_beam_fx_profile(&weapon_kind, &leg_beam);
+        assert!(wep_prof.emit_top_sparkle);
+        assert!(wep_prof.base_pool_radius_uu >= 10.0);
+
+        let static_kind = |col: [f32; 3]| LootPickup3dKind::StaticPickup {
+            spec: GearVisualSpec::cash_pickup(),
+            rarity_color: col,
+        };
+        let erid_prof = classify_pickup_beam_fx_profile(
+            &static_kind(LOOT_BEAM_COLOR_ERIDIUM),
+            &LootBeamVisual {
+                position: tray_pos,
+                color_rgb: LOOT_BEAM_COLOR_ERIDIUM,
+                height: 96.0,
+                radius: 2.55,
+                rarity_label: "Eridium".into(),
+            },
+        );
+        let cash_prof = classify_pickup_beam_fx_profile(
+            &static_kind(LOOT_BEAM_COLOR_CASH),
+            &LootBeamVisual {
+                position: tray_pos,
+                color_rgb: LOOT_BEAM_COLOR_CASH,
+                height: 58.0,
+                radius: 1.85,
+                rarity_label: "Cash".into(),
+            },
+        );
+        let ammo_prof = classify_pickup_beam_fx_profile(
+            &static_kind(LOOT_BEAM_COLOR_AMMO),
+            &LootBeamVisual {
+                position: tray_pos,
+                color_rgb: LOOT_BEAM_COLOR_AMMO,
+                height: 46.0,
+                radius: 1.65,
+                rarity_label: "Ammo".into(),
+            },
+        );
+        let health_prof = classify_pickup_beam_fx_profile(
+            &static_kind(LOOT_BEAM_COLOR_HEALTH),
+            &LootBeamVisual {
+                position: tray_pos,
+                color_rgb: LOOT_BEAM_COLOR_HEALTH,
+                height: 68.0,
+                radius: 2.0,
+                rarity_label: "Health".into(),
+            },
+        );
+        assert!(erid_prof.emit_top_sparkle);
+        assert!(!cash_prof.emit_top_sparkle);
+        assert!(!ammo_prof.emit_top_sparkle);
+        assert!(!health_prof.emit_top_sparkle);
+        assert!(wep_prof.spire_half_width_uu > health_prof.spire_half_width_uu);
+        assert!(health_prof.spire_half_width_uu > cash_prof.spire_half_width_uu);
+        assert!(cash_prof.spire_half_width_uu > ammo_prof.spire_half_width_uu);
+    }
+
+    #[test]
+    fn p5_08_gpu_pickup_beam_fx_draws_base_halo_core_aura_sparkle_with_zero_per_frame_allocations() {
+        use crate::loadout::{GestaltParts, LoadoutSlot, WeaponFamily};
+        use crate::loot::{
+            LOOT_BEAM_COLOR_CASH, LOOT_BEAM_COLOR_LEGENDARY, LootBeamVisual,
+        };
+        use crate::weapon::WeaponStats;
+
+        let Some((device, queue, errors)) = headless_gpu_for_loot_tests() else {
+            return;
+        };
+
+        let mut layer = WorldPickupMeshLayer::new();
+        let fmt = wgpu::TextureFormat::Rgba16Float;
+        let vp = Mat4::IDENTITY;
+        let lighting = Lighting::viewer();
+
+        let color_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("p5-08 beam fx color"),
+            size: wgpu::Extent3d {
+                width: 64,
+                height: 64,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: fmt,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let color_view = color_tex.create_view(&Default::default());
+        let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("p5-08 beam fx depth"),
+            size: wgpu::Extent3d {
+                width: 64,
+                height: 64,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let depth_view = depth_tex.create_view(&Default::default());
+
+        let run_and_draw = |layer: &mut WorldPickupMeshLayer, pickups: &[LootPickup3dVisual]| {
+            let mut enc = device.create_command_encoder(&Default::default());
+            layer.prepare_nonblocking(
+                &device,
+                &queue,
+                &mut enc,
+                fmt,
+                None,
+                &vp,
+                [0.0, 0.0, 40.0],
+                &lighting,
+                pickups,
+            );
+            {
+                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("p5-08 pickup + beam fx pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &color_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(0.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                layer.draw(&mut pass);
+            }
+            queue.submit([enc.finish()]);
+        };
+
+        let synth_rifle = LoadoutSlot::new(
+            "Synth Chest Rifle",
+            "SynthDahl",
+            WeaponFamily::AssaultRifle,
+            "Legendary",
+            5,
+            WeaponStats::new(35.0, 0.14, Some(1.0), Some(4500.0)),
+            GestaltParts::default(),
+        );
+
+        // Frame 1: Closed-chest weapon (`beam: None`) emits 0 beam FX vertices (never pokes through lid).
+        let closed_pickups = [LootPickup3dVisual {
+            id: 101,
+            position: [120.0, 0.0, 30.0],
+            yaw_deg: 270.0,
+            pitch_deg: 90.0,
+            scale: 1.0,
+            kind: LootPickup3dKind::Weapon {
+                slot: Box::new(synth_rifle.clone()),
+            },
+            beam: None,
+        }];
+        run_and_draw(&mut layer, &closed_pickups);
+        assert_eq!(layer.beam_fx_gpu_allocations(), 1);
+        assert_eq!(layer.last_beam_fx_vertex_count(), 0);
+
+        // Frame 2: Opened Legendary weapon (base pool + spire + top sparkle = 18 verts) +
+        // Cash stack (base pool + spire = 12 verts) -> 30 verts total, still 1 GPU allocation!
+        let open_pickups = [
+            LootPickup3dVisual {
+                beam: Some(LootBeamVisual {
+                    position: [120.0, 0.0, 40.5],
+                    color_rgb: LOOT_BEAM_COLOR_LEGENDARY,
+                    height: 168.0,
+                    radius: 3.5,
+                    rarity_label: "Legendary".into(),
+                }),
+                ..closed_pickups[0].clone()
+            },
+            LootPickup3dVisual {
+                id: 102,
+                position: [150.0, 15.0, 20.0],
+                yaw_deg: 45.0,
+                pitch_deg: 0.0,
+                scale: 0.85,
+                kind: LootPickup3dKind::StaticPickup {
+                    spec: GearVisualSpec::cash_pickup(),
+                    rarity_color: LOOT_BEAM_COLOR_CASH,
+                },
+                beam: Some(LootBeamVisual {
+                    position: [150.0, 15.0, 24.5],
+                    color_rgb: LOOT_BEAM_COLOR_CASH,
+                    height: 58.0,
+                    radius: 1.85,
+                    rarity_label: "Cash".into(),
+                }),
+            },
+        ];
+        run_and_draw(&mut layer, &open_pickups);
+        assert_eq!(layer.beam_fx_gpu_allocations(), 1, "zero per-frame GPU beam FX reallocations");
+        assert_eq!(layer.last_beam_fx_vertex_count(), 30);
+
+        // Frame 3: Empty pickup list clears beam FX vertices with zero reallocations.
+        run_and_draw(&mut layer, &[]);
+        assert_eq!(layer.last_beam_fx_vertex_count(), 0);
+        assert_eq!(layer.beam_fx_gpu_allocations(), 1);
 
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
         assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);

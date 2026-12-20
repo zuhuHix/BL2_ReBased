@@ -1,31 +1,58 @@
-//! Owner: lane PHASE-C3 (Catch-A-Ride Vehicle Driving Physics, Mounted Turret & Station Kiosk).
+//! Owner: lane PHASE-C3 (Catch-A-Ride Vehicle Driving Physics, Mounted Turret & Station Kiosk)
+//! and lane P5-18 (Wave 5B Catch-A-Ride Cooked `WillowVehicle` Ground-Truth Parity).
 //!
 //! AI-assisted (Antigravity / Gemini 4 Neon).
 //!
-//! Clean-room host stand-in simulation for Borderlands 2 Catch-A-Ride vehicles:
+//! Clean-room host simulation for Borderlands 2 Catch-A-Ride vehicles:
 //! - Vehicle archetypes ([`VehicleChassisKind`]: `LightRunner` Outrunner and `BanditTechnical`),
-//!   mounted turrets ([`VehicleTurretKind`]: `MachineGun`, `RocketLauncher`, `SawbladeLauncher`),
-//!   and 4 clean-room paint presets ([`VehicleSkinTint`], [`VEHICLE_SKIN_PRESETS`]).
+//!   mounted turrets ([`VehicleTurretKind`]: `MachineGun`, `RocketLauncher`, `SawbladeLauncher`,
+//!   `BarrelCatapult`), and 4 clean-room paint presets ([`VehicleSkinTint`], [`VEHICLE_SKIN_PRESETS`]).
 //! - Deterministic arcade driving physics ([`VehicleInstance`], [`VehicleControlInput`],
 //!   [`VehicleStepReport`]) in UE3's left-handed Z-up coordinate frame (`+X` forward at yaw 0,
 //!   `+Y` right, `+Z` up), including acceleration, braking, reverse, speed-scaled steering,
 //!   handbrake powerslide drift, boost fuel drain/recharge, ground height snapping, smooth
-//!   slope pitch/roll alignment, mounted turret cadence & normalized aim shots, roadkill ram
-//!   damage scaling, safe side dismount offsets, 3rd-person trailing chase camera pose, damage,
-//!   and destruction.
+//!   slope pitch/roll alignment, mounted turret cadence & normalized aim shots, seat switching
+//!   ([`VehicleSeatRole`]), weapon clip/reload/overheat cadence ([`VehicleWeaponState`]),
+//!   damage/burning/eject warning ([`VehicleDamageStage`], [`VehicleDeathOccupantPenalty`]),
+//!   roadkill ram damage scaling, collision-validated safe dismount offsets
+//!   ([`VehicleSafeExitResult`]), 3rd-person trailing chase camera pose, damage, and destruction.
 //! - Catch-A-Ride station kiosk state & world manager ([`CatchARideStation`],
 //!   [`CatchARideMenuState`], [`VehicleWorldManager`]) supporting up to 2 deployed vehicles per
 //!   map ([`MAX_DEPLOYED_VEHICLES`]), oldest-vehicle eviction, vehicle-enabled vs vehicle-free
 //!   map gating, enter/exit seat transitions, and procedural 3D draw proxies
 //!   ([`VehicleRenderProxy`]).
 //!
-//! **Status: UNVERIFIED in the running game** (`AGENTS.md` rules 4 & 7).
-//! All speeds, accelerations, grip curves, boost drain/recharge rates, turret fire intervals,
-//! projectile speeds, damages, spread angles, roadkill ram thresholds, dismount offsets, chase
-//! camera distances, station placement coordinates, paint tints, and the 2-vehicle map cap are
-//! clean-room host stand-in tunings awaiting live `bl-sdk` calibration against the running game.
-//! No game-derived assets, coordinates, or payloads are embedded (`AGENTS.md` rule 1), and all
-//! unit tests use synthetic fixtures only (`AGENTS.md` rule 9).
+//! **Verification status (`AGENTS.md` rules 4 & 7):**
+//! - **Cooked/script-read from installed `GD_Runner_Streaming_SF.upk`, `GD_BTech_Streaming_SF.upk`,
+//!   and `WillowGame.upk` (still `UNVERIFIED` in the running game until confirmed by live `bl-sdk`):**
+//!   - [`CookedVehicleProfile`] / [`VehicleChassisKind::cooked_profile`]: `HandlingDef_LightRunner`
+//!     and `HandlingDef_BanditTechnical` (`TorqueVSpeedCurve` `0..2950 uu/s`, `MaxSteerAngleCurve`
+//!     `45°..10°`, `SteerSpeed = 110`, `StopThreshold = 50`, `FrontalCollisionGripFactor = 0.18`),
+//!     `Class_LightRunnerMG` / `Class_RocketRunner` (`AfterburnerSpeed = 3500`, `BoostTime = 4 s`,
+//!     `ActivationSpeed = 1700`, `MinSpeed = 800`, `MaxFOV = 100°`, `PlayerHealthDamagePercentOnVehicleDeath = 0.4`,
+//!     `PlayerShieldDamagePercentOnVehicleDeath = 1.0`, `ExplosionRadius = 512`),
+//!     `Class_CatapultTechnical` / `Class_SawBladeTechnical` (`AfterburnerSpeed = 4400`,
+//!     `BoostTime = 10 s`, `ActivationSpeed = 2000`, `MinSpeed = 1000`, `MaxFOV = 90°`,
+//!     `SpeedVDamageCurve` `[(0,0),(200,0.3),(500,1.0),(1000,1.8)]`),
+//!     `AfterburnerPool_*` (`BaseMaxValue = 100`, `BaseOnIdleRegenerationRate = 20`,
+//!     `BaseOnIdleRegenerationDelay = 5 s`), `HealthPool_PlayerLightRunners` (`scale = 5`,
+//!     `regen = 0.25`, `delay = 10 s`, `PercPulseResourceLow = 0.20`), `HealthPool_PlayerTechnical`
+//!     (`scale = 6`, `regen = 0.10`, `delay = 16 s`, `PercPulseResourceLow = 0.20`),
+//!     `Vehicle_LightRunnerMG` / `Vehicle_CatapultTechnical` (`CustomGravityZ = -2400`,
+//!     `DamageSmokeThreshhold = 0.70`, `HeavyDamageSmokeThreshhold = 0.33`, `MaxSpeed = 4500 / 5000`),
+//!     `WheelDef_*` (`WheelRadius = 52.5 / 60`, `LatSlipFactor = 3.5 / 2.3..2.7`,
+//!     `SuspensionTravel = 45 / 120..150`), `WillowSkelControl_TurretConstrained` (`coax_mg` `±45°`,
+//!     `LightVehicle_turret_pitch` `-10°..+30°`, `LagDegreesPerSecond = 1440`),
+//!     `WeaponType_{FrontMachineGun,MachineGun,RocketLauncher,SawBlade,Catapult}`,
+//!     `Init_VehicleDamage` (`8 * 1.13^level`, min `5`, impact `2.4x`, run-over `1.2x`, high-speed
+//!     `DmgType_VehicleCollision` at `2500 uu/s`), and UnrealScript `WillowVehicle.SwitchSeats` /
+//!     `GetAdjacentSeatIndex`, `WillowVehicle.ProcessOneEjectedPassenger`, and
+//!     `WillowVehicleBase.FindAutoExitGearbox` / `ExitLocationIsSafeToUse` (`PerAttemptZAdjustment = 30`,
+//!     up to 9 vertical attempts across 2 radial clearance rings).
+//! - **Host stand-ins (`UNVERIFIED`):** Legacy default `VehicleInstance::new` arcade speeds/boost
+//!   rates, paint tints, solid proxy proportions, station stand-in placement, and turret overheat
+//!   cooling rates. No game-derived assets, coordinates, or payloads are embedded (`AGENTS.md`
+//!   rule 1), and all unit tests use synthetic fixtures only (`AGENTS.md` rule 9).
 
 use std::collections::BTreeMap;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
@@ -176,6 +203,316 @@ const MAX_CUMULATIVE_WHEEL_SPIN_RAD: f64 = 1_000_000.0;
 const DEFAULT_STANDIN_STATION_POS: [f64; 3] = [320.0, 0.0, 0.0];
 /// Stand-in Catch-A-Ride digistruct spawn pad position for vehicle-enabled maps (`UNVERIFIED`).
 const DEFAULT_STANDIN_SPAWN_PAD: [f64; 3] = [760.0, 0.0, 0.0];
+
+// ------------------------------------------------------------------------------------------------
+// Wave 5B (lane P5-18): Cooked `WillowVehicle` Ground-Truth Calibration Constants
+// Read from installed `GD_Runner_Streaming_SF.upk`, `GD_BTech_Streaming_SF.upk`, and
+// `WillowGame.upk` (still `UNVERIFIED` in the running game per `AGENTS.md` rule 7).
+// ------------------------------------------------------------------------------------------------
+
+/// Cooked `AfterburnerPool_{LightRunner,BanditTechnical}.BaseMaxValue` (`100.0`; `UNVERIFIED` live).
+pub const COOKED_AFTERBURNER_POOL_MAX: f32 = 100.0;
+/// Cooked `AfterburnerPool_{LightRunner,BanditTechnical}.BaseOnIdleRegenerationRate` (`20.0/s`,
+/// i.e. `0.20/s` normalized; `UNVERIFIED` live).
+pub const COOKED_AFTERBURNER_REGEN_RATE_PER_SEC: f32 = 20.0;
+/// Cooked `AfterburnerPool_{LightRunner,BanditTechnical}.BaseOnIdleRegenerationDelay` (`5.0 s`;
+/// `UNVERIFIED` live).
+pub const COOKED_AFTERBURNER_REGEN_DELAY_SEC: f32 = 5.0;
+/// Cooked `Class_LightRunnerMG.AfterburnerBoostTime` (`4.0 s`; `UNVERIFIED` live).
+pub const COOKED_RUNNER_BOOST_TIME_SEC: f32 = 4.0;
+/// Cooked `Class_CatapultTechnical.AfterburnerBoostTime` (`10.0 s`; `UNVERIFIED` live).
+pub const COOKED_TECHNICAL_BOOST_TIME_SEC: f32 = 10.0;
+/// Cooked `Vehicle_LightRunnerMG` / `Vehicle_CatapultTechnical.DamageSmokeThreshhold` (`0.70`;
+/// `UNVERIFIED` live).
+pub const COOKED_DAMAGE_SMOKE_THRESHOLD: f32 = 0.70;
+/// Cooked `Vehicle_LightRunnerMG` / `Vehicle_CatapultTechnical.HeavyDamageSmokeThreshhold` (`0.33`;
+/// `UNVERIFIED` live).
+pub const COOKED_HEAVY_DAMAGE_SMOKE_THRESHOLD: f32 = 0.33;
+/// Cooked `HealthPool_Player{LightRunners,Technical}.PercPulseResourceLow` (`0.20` — critical
+/// burning / eject warning threshold; `UNVERIFIED` live).
+pub const COOKED_LOW_HEALTH_PULSE_THRESHOLD: f32 = 0.20;
+/// Cooked `VehicleClassDefinition.PlayerHealthDamagePercentOnVehicleDeath` (`0.40` — strips 40%
+/// of occupant HP on vehicle destruction in `WillowVehicle.ProcessOneEjectedPassenger`; `UNVERIFIED` live).
+pub const COOKED_PLAYER_HEALTH_DAMAGE_PCT_ON_VEHICLE_DEATH: f32 = 0.40;
+/// Cooked `VehicleClassDefinition.PlayerShieldDamagePercentOnVehicleDeath` (`1.00` — strips 100%
+/// of occupant shield on vehicle destruction in `WillowVehicle.ProcessOneEjectedPassenger`; `UNVERIFIED` live).
+pub const COOKED_PLAYER_SHIELD_DAMAGE_PCT_ON_VEHICLE_DEATH: f32 = 1.00;
+/// Cooked `Vehicle_LightRunnerMG.ExplosionRadius` (`512.0 uu`; `UNVERIFIED` live).
+pub const COOKED_VEHICLE_EXPLOSION_RADIUS_UU: f32 = 512.0;
+/// Cooked `Vehicle_LightRunnerMG` / `Vehicle_CatapultTechnical.CustomGravityZ` (`-2400.0 uu/s^2`;
+/// `UNVERIFIED` live).
+pub const COOKED_VEHICLE_GRAVITY_Z_UU: f64 = -2400.0;
+/// Cooked `Init_VehicleDamage` base multiplier (`8.0 * 1.13^level`, min `5.0`; `UNVERIFIED` live).
+pub const COOKED_VEHICLE_COLLISION_DAMAGE_BASE: f32 = 8.0;
+/// Cooked `Init_VehicleDamage` range-restriction minimum (`5.0`; `UNVERIFIED` live).
+pub const COOKED_VEHICLE_COLLISION_DAMAGE_MIN: f32 = 5.0;
+/// Cooked `Class_LightRunnerMG.VehicleImpactDamage.Formula.BaseValueScaleConstant` (`2.4`;
+/// `UNVERIFIED` live).
+pub const COOKED_VEHICLE_IMPACT_DAMAGE_SCALE: f32 = 2.4;
+/// Cooked `Class_LightRunnerMG.VehicleRunOverDamage.Formula.BaseValueScaleConstant` (`1.2`;
+/// `UNVERIFIED` live).
+pub const COOKED_VEHICLE_RUNOVER_DAMAGE_SCALE: f32 = 1.2;
+/// Cooked high-speed `DmgType_VehicleCollision` cutover (`VehicleImpactDamage.DamageTypes[1].Speed = 2500.0`;
+/// `UNVERIFIED` live).
+pub const COOKED_VEHICLE_COLLISION_HIGH_SPEED_THRESHOLD_UU: f32 = 2500.0;
+/// Cooked `WillowVehicleBase.ExitLocationIsSafeToUse.PerAttemptZAdjustment.Z` (`30.0 uu`;
+/// `UNVERIFIED` live).
+pub const COOKED_EXIT_Z_STEP_UU: f64 = 30.0;
+/// Cooked `WillowVehicleBase.ExitLocationIsSafeToUse` recursion ceiling (`9` vertical probes;
+/// `UNVERIFIED` live).
+pub const COOKED_EXIT_MAX_Z_ATTEMPTS: usize = 9;
+/// Cooked `coax_mg` driver turret yaw & pitch half-cone (`45 deg = PI/4` on both Runner & Technical
+/// `WillowSkelControl_TurretConstrained`; `UNVERIFIED` live).
+pub const COOKED_COAX_AIM_LIMIT_RAD: f64 = PI / 4.0;
+/// Cooked `LightVehicle_turret_pitch` minimum elevation (`-10 deg`; `UNVERIFIED` live).
+pub const COOKED_RUNNER_TURRET_MIN_PITCH_RAD: f64 = -10.0 * PI / 180.0;
+/// Cooked `LightVehicle_turret_pitch` maximum elevation (`+30 deg`; `UNVERIFIED` live).
+pub const COOKED_RUNNER_TURRET_MAX_PITCH_RAD: f64 = 30.0 * PI / 180.0;
+/// Cooked `WillowSkelControl_TurretConstrained.LagDegreesPerSecond*` (`1440 deg/s`; `UNVERIFIED` live).
+pub const COOKED_TURRET_SLEW_RATE_DEG_PER_SEC: f64 = 1440.0;
+/// Player standing capsule radius used by safe vehicle exit collision validation (`UNVERIFIED`).
+const PLAYER_EXIT_CAPSULE_RADIUS_UU: f64 = 34.0;
+/// Player standing capsule half-height used by safe vehicle exit collision validation (`UNVERIFIED`).
+const PLAYER_EXIT_CAPSULE_HALF_HEIGHT_UU: f64 = 82.0;
+
+/// Cooked `WillowVehicle` chassis, handling, boost, health, and ramming calibration snapshot read
+/// from `GD_Runner_Streaming_SF.upk` / `GD_BTech_Streaming_SF.upk` (`UNVERIFIED` in live game).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CookedVehicleProfile {
+    pub class_def_path: &'static str,
+    pub handling_def_path: &'static str,
+    pub afterburner_pool_path: &'static str,
+    pub health_pool_path: &'static str,
+    pub max_speed_cap_uu: f32,
+    pub torque_top_speed_uu: f32,
+    pub reverse_torque_cutoff_uu: f32,
+    pub afterburner_speed_uu: f32,
+    pub afterburner_boost_time_sec: f32,
+    pub afterburner_activation_speed_uu: f32,
+    pub afterburner_min_speed_uu: f32,
+    pub afterburner_max_fov_deg: f32,
+    pub afterburner_pool_max: f32,
+    pub afterburner_regen_rate: f32,
+    pub afterburner_regen_delay_sec: f32,
+    pub steer_speed_deg_per_sec: f32,
+    pub wheel_radius_uu: f32,
+    pub wheel_lat_slip_factor: f32,
+    pub suspension_travel_uu: f32,
+    pub suspension_stiffness: f32,
+    pub suspension_damping: f32,
+    pub health_pool_scale_constant: f32,
+    pub health_idle_regen_rate: f32,
+    pub health_idle_regen_delay_sec: f32,
+    pub damage_smoke_threshold: f32,
+    pub heavy_damage_smoke_threshold: f32,
+    pub low_health_pulse_threshold: f32,
+    pub seat_count: usize,
+}
+
+/// Cooked vehicle weapon parameters read from `WeaponType_{FrontMachineGun,MachineGun,RocketLauncher,SawBlade,Catapult}`
+/// and their `ProjectileDefinition` / `FiringModeDefinition` exports (`UNVERIFIED` in live game).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CookedTurretWeaponSpec {
+    pub weapon_type_path: &'static str,
+    pub fire_rate_sec: f32,
+    pub clip_size: u32,
+    pub reload_time_sec: f32,
+    pub ammo_regen_rate_per_sec: f32,
+    pub spread_deg: f32,
+    pub projectile_speed_uu: f32,
+    pub damage_radius_uu: f32,
+    pub projectiles_per_shot: u8,
+    pub zoomed_end_fov_deg: f32,
+    pub heat_per_shot: f32,
+}
+
+/// Vehicle seat role modeled from `WillowVehicle.Seats` / `WillowVehicleSeatDefinition`
+/// (`GD_Runner_Streaming_SF.upk` 2 seats; `GD_BTech_Streaming_SF.upk` 4 seats; `UNVERIFIED` live).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum VehicleSeatRole {
+    /// Seat 0: Driver steering, throttle, afterburner, and coax nose MG (`coax_mg`, `±45°`).
+    #[default]
+    Driver,
+    /// Seat 1: Roof turret gunner (`360°` yaw, primary turret weapon).
+    Gunner,
+    /// Seat 2 (`BanditTechnical` only): Left truck-bed attached rider (`PreferredExitSide = 3`).
+    RearPassengerLeft,
+    /// Seat 3 (`BanditTechnical` only): Right truck-bed attached rider (`PreferredExitSide = 3`).
+    RearPassengerRight,
+}
+
+impl VehicleSeatRole {
+    /// Zero-based UE3 seat index inside `VehicleClassDefinition.Seats`.
+    pub const fn seat_index(self) -> usize {
+        match self {
+            Self::Driver => 0,
+            Self::Gunner => 1,
+            Self::RearPassengerLeft => 2,
+            Self::RearPassengerRight => 3,
+        }
+    }
+
+    /// Cooked `WillowVehicleSeatDefinition.PreferredExitSide` (`0` = Left, `1` = Right, `3` = Rear;
+    /// `UNVERIFIED` live).
+    pub const fn preferred_exit_side(self) -> u8 {
+        match self {
+            Self::Driver => 0,
+            Self::Gunner => 1,
+            Self::RearPassengerLeft | Self::RearPassengerRight => 3,
+        }
+    }
+}
+
+/// Visual/audio damage & critical burning state derived from cooked `DamageSmokeThreshhold` (`0.70`),
+/// `HeavyDamageSmokeThreshhold` (`0.33`), and `PercPulseResourceLow` (`0.20`) (`UNVERIFIED` live).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VehicleDamageStage {
+    Healthy,
+    LightSmoke,
+    HeavySmokeBurning,
+    CriticalEjectWarning,
+    Destroyed,
+}
+
+/// Occupant health & shield penalty applied when a vehicle explodes around seated players,
+/// mirroring `WillowVehicle.ProcessOneEjectedPassenger` (`PlayerShieldDamagePercentOnVehicleDeath = 1.0`,
+/// `PlayerHealthDamagePercentOnVehicleDeath = 0.4`; `UNVERIFIED` live).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VehicleDeathOccupantPenalty {
+    pub remaining_health: f32,
+    pub remaining_shield: f32,
+    pub health_damage_taken: f32,
+    pub shield_damage_taken: f32,
+}
+
+/// Deterministic clip, reload, and overheat cadence state for one mounted vehicle weapon
+/// (`WeaponType_*` `ClipSize`, `ReloadTime`, `AmmoRegenerationRate` cooked; overheat curve
+/// `UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VehicleWeaponState {
+    pub clip_size: u32,
+    pub ammo_in_clip: u32,
+    pub reload_time_sec: f32,
+    pub reload_remaining_sec: f32,
+    pub ammo_regen_rate_per_sec: f32,
+    pub ammo_regen_accum: f32,
+    /// Normalized weapon barrel heat in `0.0..=1.0` (`UNVERIFIED` host stand-in).
+    pub heat: f32,
+    pub heat_per_shot: f32,
+    pub cool_rate_per_sec: f32,
+    pub overheated: bool,
+}
+
+impl VehicleWeaponState {
+    /// Constructs weapon cadence state from a [`CookedTurretWeaponSpec`].
+    pub const fn from_cooked_spec(spec: CookedTurretWeaponSpec) -> Self {
+        let clip = if spec.clip_size == 0 { 1 } else { spec.clip_size };
+        Self {
+            clip_size: clip,
+            ammo_in_clip: clip,
+            reload_time_sec: spec.reload_time_sec,
+            reload_remaining_sec: 0.0,
+            ammo_regen_rate_per_sec: spec.ammo_regen_rate_per_sec,
+            ammo_regen_accum: 0.0,
+            heat: 0.0,
+            heat_per_shot: spec.heat_per_shot,
+            cool_rate_per_sec: 0.26,
+            overheated: false,
+        }
+    }
+
+    /// True while reloading or cooling down from an overheat lockout.
+    pub const fn is_reloading(&self) -> bool {
+        self.reload_remaining_sec > 0.0
+    }
+
+    /// True when the weapon can emit a shot right now (not reloading, not overheated, ammo > 0).
+    pub const fn can_fire(&self) -> bool {
+        !self.overheated && self.reload_remaining_sec <= 0.0 && self.ammo_in_clip > 0
+    }
+
+    /// Consumes one shot from the magazine, triggers automatic reload on empty clip, and adds
+    /// barrel heat (locking out at `heat >= 1.0` until cooled below `0.25`; `UNVERIFIED`).
+    pub fn consume_shot(&mut self) -> bool {
+        if !self.can_fire() {
+            return false;
+        }
+        self.ammo_in_clip = self.ammo_in_clip.saturating_sub(1);
+        if self.heat_per_shot.is_finite() && self.heat_per_shot > 0.0 {
+            self.heat = (self.heat + self.heat_per_shot).min(1.0);
+            if self.heat >= 1.0 {
+                self.overheated = true;
+            }
+        }
+        if self.ammo_in_clip == 0 && self.ammo_regen_rate_per_sec <= 0.0 && self.reload_time_sec > 0.0 {
+            self.reload_remaining_sec = self.reload_time_sec;
+        }
+        true
+    }
+
+    /// Manually initiates a reload if the clip is below capacity and not already reloading.
+    pub fn trigger_reload(&mut self) -> bool {
+        if self.is_reloading() || self.ammo_in_clip >= self.clip_size || self.reload_time_sec <= 0.0 {
+            return false;
+        }
+        self.reload_remaining_sec = self.reload_time_sec;
+        true
+    }
+
+    /// Advances reload timer, passive rocket-pod ammo regen, and barrel cooling by `dt_sec`.
+    pub fn step(&mut self, dt_sec: f32) {
+        let dt = sanitize_dt(dt_sec) as f32;
+        if dt <= 0.0 {
+            return;
+        }
+        if self.reload_remaining_sec > 0.0 {
+            self.reload_remaining_sec = (self.reload_remaining_sec - dt).max(0.0);
+            if self.reload_remaining_sec <= 0.0 {
+                self.ammo_in_clip = self.clip_size;
+            }
+        } else if self.ammo_regen_rate_per_sec > 0.0 && self.ammo_in_clip < self.clip_size {
+            self.ammo_regen_accum += self.ammo_regen_rate_per_sec * dt;
+            if self.ammo_regen_accum >= 1.0 {
+                let gained = self.ammo_regen_accum as u32;
+                self.ammo_regen_accum -= gained as f32;
+                self.ammo_in_clip = (self.ammo_in_clip.saturating_add(gained)).min(self.clip_size);
+            }
+        }
+        if self.heat > 0.0 {
+            let cool = if self.cool_rate_per_sec.is_finite() && self.cool_rate_per_sec > 0.0 {
+                self.cool_rate_per_sec
+            } else { 0.26 };
+            self.heat = (self.heat - cool * dt).max(0.0);
+            if self.overheated && self.heat <= 0.25 {
+                self.overheated = false;
+            }
+        }
+    }
+}
+
+/// Which exit candidate direction succeeded in [`VehicleInstance::exit_driver_with_collision`]
+/// (`WillowVehicleBase.FindAutoExitGearbox` + `GetDefaultExitLocation`; `UNVERIFIED` live).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VehicleExitSide {
+    Left,
+    Right,
+    Rear,
+    Front,
+    RoofFallback,
+}
+
+/// Collision-validated safe dismount result returned by [`VehicleInstance::exit_driver_with_collision`]
+/// (`WillowVehicleBase.FindAutoExitGearbox` + `ExitLocationIsSafeToUse`; `UNVERIFIED` live).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VehicleSafeExitResult {
+    pub position: [f64; 3],
+    pub side: VehicleExitSide,
+    pub radial_ring: u8,
+    pub z_adjust_steps: u8,
+    pub used_roof_fallback: bool,
+}
 
 /// Catch-A-Ride vehicle chassis archetype (`UNVERIFIED` host stand-in physics tuning).
 #[non_exhaustive]
@@ -343,24 +680,146 @@ impl VehicleChassisKind {
         [[fx, -ty, az], [fx, ty, az], [rx, -ty, az], [rx, ty, az]]
     }
 
-    /// Optional cooked UE3 skeletal/static mesh lookup hints for this chassis (`UNVERIFIED`
-    /// object-name hints; no game assets or export indices are embedded).
+    /// Optional cooked UE3 skeletal/static mesh lookup hints for this chassis (cooked streaming
+    /// package names `GD_Runner_Streaming_SF` / `GD_BTech_Streaming_SF`; `UNVERIFIED` in live game;
+    /// no game assets or export indices are embedded).
     pub const fn cooked_asset_hint(self) -> VehicleCookedAssetHint {
         match self {
             Self::LightRunner => VehicleCookedAssetHint {
                 archetype_key: "Veh_LightRunner",
-                candidate_packages: &["GD_Runner_SF", "Vehicle_Runner_SF", "Startup"],
+                candidate_packages: &["GD_Runner_Streaming_SF", "GD_Runner_SF", "Startup"],
                 mesh_name_hints: &["Veh_LightRunner", "Runner_Body", "LightRunner"],
-                wheel_bone_hints: &["Wheel_FL", "Wheel_FR", "Wheel_RL", "Wheel_RR"],
-                turret_bone_hint: "Turret_Yaw",
+                wheel_bone_hints: &["B_Wheel_L_F", "B_Wheel_R_F", "B_Wheel_L_R", "B_Wheel_R_R"],
+                turret_bone_hint: "B_Turret",
             },
             Self::BanditTechnical => VehicleCookedAssetHint {
                 archetype_key: "BanditTechnical",
-                candidate_packages: &["GD_BanditTechnical_SF", "Vehicle_BanditTechnical_SF", "Startup"],
+                candidate_packages: &["GD_BTech_Streaming_SF", "GD_BanditTechnical_SF", "Startup"],
                 mesh_name_hints: &["BanditTechnical", "Veh_BanditTechnical", "Technical_Body"],
-                wheel_bone_hints: &["Wheel_FL", "Wheel_FR", "Wheel_RL", "Wheel_RR"],
-                turret_bone_hint: "Turret_Yaw",
+                wheel_bone_hints: &["F_L_Wheel", "F_R_Wheel", "R_L_Wheel", "R_R_Wheel"],
+                turret_bone_hint: "Turret",
             },
+        }
+    }
+
+    /// Cooked `WillowVehicle` parameters decoded from `GD_Runner_Streaming_SF.upk` and
+    /// `GD_BTech_Streaming_SF.upk` (`UNVERIFIED` in live game per `AGENTS.md` rule 7).
+    pub const fn cooked_profile(self) -> CookedVehicleProfile {
+        match self {
+            Self::LightRunner => CookedVehicleProfile {
+                class_def_path: "GD_Runner_Streaming.Archetype.Class_LightRunnerMG",
+                handling_def_path: "GD_Runner_Streaming.Handling.HandlingDef_LightRunner",
+                afterburner_pool_path: "GD_Runner_Streaming.ResourcePools.AfterburnerPool_LightRunner",
+                health_pool_path: "GD_Runner_Streaming.ResourcePools.HealthPool_PlayerLightRunners",
+                max_speed_cap_uu: 4500.0,
+                torque_top_speed_uu: 2950.0,
+                reverse_torque_cutoff_uu: 1800.0,
+                afterburner_speed_uu: 3500.0,
+                afterburner_boost_time_sec: COOKED_RUNNER_BOOST_TIME_SEC,
+                afterburner_activation_speed_uu: 1700.0,
+                afterburner_min_speed_uu: 800.0,
+                afterburner_max_fov_deg: 100.0,
+                afterburner_pool_max: COOKED_AFTERBURNER_POOL_MAX,
+                afterburner_regen_rate: COOKED_AFTERBURNER_REGEN_RATE_PER_SEC,
+                afterburner_regen_delay_sec: COOKED_AFTERBURNER_REGEN_DELAY_SEC,
+                steer_speed_deg_per_sec: 110.0,
+                wheel_radius_uu: 52.5,
+                wheel_lat_slip_factor: 3.5,
+                suspension_travel_uu: 45.0,
+                suspension_stiffness: 125.0,
+                suspension_damping: 1.75,
+                health_pool_scale_constant: 5.0,
+                health_idle_regen_rate: 0.25,
+                health_idle_regen_delay_sec: 10.0,
+                damage_smoke_threshold: COOKED_DAMAGE_SMOKE_THRESHOLD,
+                heavy_damage_smoke_threshold: COOKED_HEAVY_DAMAGE_SMOKE_THRESHOLD,
+                low_health_pulse_threshold: COOKED_LOW_HEALTH_PULSE_THRESHOLD,
+                seat_count: 2,
+            },
+            Self::BanditTechnical => CookedVehicleProfile {
+                class_def_path: "GD_BTech_Streaming.ClassDefinition.Class_SawBladeTechnical",
+                handling_def_path: "GD_BanditTechnical.Handling.HandlingDef_BanditTechnical",
+                afterburner_pool_path: "GD_BanditTechnical.ResourcePools.AfterburnerPool_BanditTechnical",
+                health_pool_path: "GD_BanditTechnical.ResourcePools.HealthPool_PlayerTechnical",
+                max_speed_cap_uu: 5000.0,
+                torque_top_speed_uu: 2950.0,
+                reverse_torque_cutoff_uu: 1800.0,
+                afterburner_speed_uu: 4400.0,
+                afterburner_boost_time_sec: COOKED_TECHNICAL_BOOST_TIME_SEC,
+                afterburner_activation_speed_uu: 2000.0,
+                afterburner_min_speed_uu: 1000.0,
+                afterburner_max_fov_deg: 90.0,
+                afterburner_pool_max: COOKED_AFTERBURNER_POOL_MAX,
+                afterburner_regen_rate: COOKED_AFTERBURNER_REGEN_RATE_PER_SEC,
+                afterburner_regen_delay_sec: COOKED_AFTERBURNER_REGEN_DELAY_SEC,
+                steer_speed_deg_per_sec: 110.0,
+                wheel_radius_uu: 60.0,
+                wheel_lat_slip_factor: 2.5,
+                suspension_travel_uu: 120.0,
+                suspension_stiffness: 260.0,
+                suspension_damping: 7.0,
+                health_pool_scale_constant: 6.0,
+                health_idle_regen_rate: 0.10,
+                health_idle_regen_delay_sec: 16.0,
+                damage_smoke_threshold: COOKED_DAMAGE_SMOKE_THRESHOLD,
+                heavy_damage_smoke_threshold: COOKED_HEAVY_DAMAGE_SMOKE_THRESHOLD,
+                low_health_pulse_threshold: COOKED_LOW_HEALTH_PULSE_THRESHOLD,
+                seat_count: 4,
+            },
+        }
+    }
+
+    /// Evaluates the cooked `HandlingDef_{LightRunner,BanditTechnical}.MaxSteerAngleCurve`
+    /// piecewise-linear curve (`[(0, 45°), (1500, 40°), (2000, 35°), (2900, 25°), (4400, 10°)]`)
+    /// returning maximum wheel steering angle in radians (`UNVERIFIED` in live game).
+    pub fn cooked_max_steer_angle_rad(self, planar_speed_uu: f64) -> f64 {
+        let s = if planar_speed_uu.is_finite() { planar_speed_uu.abs() } else { 0.0 };
+        const KNOTS: [(f64, f64); 5] =
+            [(0.0, 45.0), (1500.0, 40.0), (2000.0, 35.0), (2900.0, 25.0), (4400.0, 10.0)];
+        let deg = eval_piecewise_linear(&KNOTS, s);
+        deg * PI / 180.0
+    }
+
+    /// Evaluates the cooked `Class_{Catapult,SawBlade}Technical.SpeedVDamageCurve`
+    /// (`[(0, 0.0), (200, 0.3), (500, 1.0), (1000, 1.8)]`, clamped above `1000 uu/s`; `UNVERIFIED`
+    /// in live game).
+    pub fn cooked_speed_damage_multiplier(planar_speed_uu: f64) -> f32 {
+        let s = if planar_speed_uu.is_finite() && planar_speed_uu > 0.0 { planar_speed_uu } else { 0.0 };
+        const KNOTS: [(f64, f64); 4] = [(0.0, 0.0), (200.0, 0.3), (500.0, 1.0), (1000.0, 1.8)];
+        eval_piecewise_linear(&KNOTS, s) as f32
+    }
+
+    /// Evaluates cooked vehicle collision/run-over damage from `Init_VehicleDamage`
+    /// (`max(5.0, 8.0 * 1.13^level)`), `VehicleImpactDamage` (`2.4x`) / `VehicleRunOverDamage`
+    /// (`1.2x`), and `SpeedVDamageCurve` (`UNVERIFIED` in live game).
+    pub fn cooked_ram_damage(self, vehicle_level: u8, planar_speed_uu: f64, is_run_over: bool) -> f32 {
+        let speed_mult = Self::cooked_speed_damage_multiplier(planar_speed_uu);
+        if speed_mult <= 0.0 {
+            return 0.0;
+        }
+        let clamped_lvl = vehicle_level.clamp(MIN_VEHICLE_LEVEL, MAX_VEHICLE_LEVEL);
+        let init_val = (COOKED_VEHICLE_COLLISION_DAMAGE_BASE
+            * (pow_f64(VEHICLE_LEVEL_SCALE_BASE, f64::from(clamped_lvl)) as f32))
+            .max(COOKED_VEHICLE_COLLISION_DAMAGE_MIN);
+        let formula_scale = if is_run_over {
+            COOKED_VEHICLE_RUNOVER_DAMAGE_SCALE
+        } else {
+            COOKED_VEHICLE_IMPACT_DAMAGE_SCALE
+        };
+        init_val * formula_scale * speed_mult * self.ram_damage_mult()
+    }
+
+    /// Available seats on this chassis in deterministic order (`LightRunner`: 2 seats;
+    /// `BanditTechnical`: 4 seats; cooked `VehicleClassDefinition.Seats`, `UNVERIFIED` live).
+    pub const fn seats(self) -> &'static [VehicleSeatRole] {
+        match self {
+            Self::LightRunner => &[VehicleSeatRole::Driver, VehicleSeatRole::Gunner],
+            Self::BanditTechnical => &[
+                VehicleSeatRole::Driver,
+                VehicleSeatRole::Gunner,
+                VehicleSeatRole::RearPassengerLeft,
+                VehicleSeatRole::RearPassengerRight,
+            ],
         }
     }
 
@@ -390,6 +849,7 @@ impl VehicleChassisKind {
             Self::BanditTechnical => &[
                 VehicleTurretKind::SawbladeLauncher,
                 VehicleTurretKind::MachineGun,
+                VehicleTurretKind::BarrelCatapult,
             ],
         }
     }
@@ -403,17 +863,20 @@ impl VehicleChassisKind {
     }
 }
 
-/// Mounted vehicle weapon archetype (`UNVERIFIED` host stand-in combat tuning).
+/// Mounted vehicle weapon archetype (`UNVERIFIED` host stand-in combat tuning; cooked specs
+/// exposed via [`VehicleTurretKind::cooked_weapon_spec`]).
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum VehicleTurretKind {
-    /// Rapid-fire ballistic turret (`UNVERIFIED`).
+    /// Rapid-fire ballistic turret (`WeaponType_MachineGun` / `WeaponType_FrontMachineGun`).
     #[default]
     MachineGun,
-    /// Slow-cadence high-explosive rocket pod (`UNVERIFIED`).
+    /// High-explosive rocket pod (`WeaponType_RocketLauncher`).
     RocketLauncher,
-    /// Heavy bandit sawblade/catapult launcher with splash radius (`UNVERIFIED`).
+    /// Heavy bandit sawblade launcher (`WeaponType_SawBlade`, 3-blade fan pattern).
     SawbladeLauncher,
+    /// Bandit Technical explosive barrel catapult (`WeaponType_Catapult`, `GD_BTech_Streaming_SF.upk`).
+    BarrelCatapult,
 }
 
 impl VehicleTurretKind {
@@ -423,6 +886,7 @@ impl VehicleTurretKind {
             VehicleTurretKind::MachineGun,
             VehicleTurretKind::RocketLauncher,
             VehicleTurretKind::SawbladeLauncher,
+            VehicleTurretKind::BarrelCatapult,
         ]
     }
 
@@ -432,15 +896,18 @@ impl VehicleTurretKind {
             Self::MachineGun => "Machine Gun",
             Self::RocketLauncher => "Rocket Launcher",
             Self::SawbladeLauncher => "Sawblade Launcher",
+            Self::BarrelCatapult => "Barrel Catapult",
         }
     }
 
-    /// Seconds between consecutive shots (`UNVERIFIED` host stand-in).
+    /// Seconds between consecutive shots (`UNVERIFIED` host stand-in; see
+    /// [`Self::cooked_weapon_spec`] for cooked `WeaponType_*.FireRate`).
     pub const fn fire_interval_sec(self) -> f32 {
         match self {
             Self::MachineGun => 0.11,
             Self::RocketLauncher => 1.15,
             Self::SawbladeLauncher => 0.85,
+            Self::BarrelCatapult => 1.25,
         }
     }
 
@@ -450,6 +917,7 @@ impl VehicleTurretKind {
             Self::MachineGun => 28.0,
             Self::RocketLauncher => 165.0,
             Self::SawbladeLauncher => 140.0,
+            Self::BarrelCatapult => 210.0,
         }
     }
 
@@ -458,12 +926,14 @@ impl VehicleTurretKind {
         self.base_damage() * level_scale(player_level)
     }
 
-    /// Projectile muzzle velocity in uu/s (`UNVERIFIED` host stand-in).
+    /// Projectile muzzle velocity in uu/s (`UNVERIFIED` host stand-in; see
+    /// [`Self::cooked_weapon_spec`] for cooked `Projectile_*.SpeedFormula`).
     pub const fn projectile_speed_uu(self) -> f32 {
         match self {
             Self::MachineGun => 5200.0,
             Self::RocketLauncher => 2400.0,
             Self::SawbladeLauncher => 2900.0,
+            Self::BarrelCatapult => 5200.0,
         }
     }
 
@@ -473,15 +943,18 @@ impl VehicleTurretKind {
             Self::MachineGun => 0.022,
             Self::RocketLauncher => 0.008,
             Self::SawbladeLauncher => 0.012,
+            Self::BarrelCatapult => 0.015,
         }
     }
 
-    /// Splash explosion radius in uu (`0.0` for ballistic rounds; `UNVERIFIED` host stand-in).
+    /// Splash explosion radius in uu (`0.0` for ballistic rounds; `1024.0` for `BarrelCatapult`
+    /// from cooked `Projectile_Catapult_ExplosiveBarrel.DamageRadius`; `UNVERIFIED` live).
     pub const fn explosive_radius_uu(self) -> f32 {
         match self {
             Self::MachineGun => 0.0,
             Self::RocketLauncher => 260.0,
             Self::SawbladeLauncher => 180.0,
+            Self::BarrelCatapult => 1024.0,
         }
     }
 
@@ -491,6 +964,85 @@ impl VehicleTurretKind {
             Self::MachineGun => 58.0,
             Self::RocketLauncher => 44.0,
             Self::SawbladeLauncher => 50.0,
+            Self::BarrelCatapult => 46.0,
+        }
+    }
+
+    /// Cooked driver coax nose machine gun weapon specification (`WeaponType_FrontMachineGun` in
+    /// `GD_Runner_Streaming_SF.upk` and `GD_BTech_Streaming_SF.upk`; `UNVERIFIED` in live game).
+    pub const fn cooked_driver_coax_spec() -> CookedTurretWeaponSpec {
+        CookedTurretWeaponSpec {
+            weapon_type_path: "GD_Runner_Streaming.Weapon.WeaponTypes.WeaponType_FrontMachineGun",
+            fire_rate_sec: 0.075,
+            clip_size: 100,
+            reload_time_sec: 3.0,
+            ammo_regen_rate_per_sec: 0.0,
+            spread_deg: 8.0,
+            projectile_speed_uu: 5200.0,
+            damage_radius_uu: 0.0,
+            projectiles_per_shot: 1,
+            zoomed_end_fov_deg: 60.0,
+            heat_per_shot: 0.042,
+        }
+    }
+
+    /// Cooked weapon parameters decoded from `GD_Runner_Streaming_SF.upk` and
+    /// `GD_BTech_Streaming_SF.upk` (`UNVERIFIED` in live game).
+    pub const fn cooked_weapon_spec(self) -> CookedTurretWeaponSpec {
+        match self {
+            Self::MachineGun => CookedTurretWeaponSpec {
+                weapon_type_path: "GD_Runner_Streaming.Weapon.WeaponTypes.WeaponType_MachineGun",
+                fire_rate_sec: 0.15,
+                clip_size: 100,
+                reload_time_sec: 3.0,
+                ammo_regen_rate_per_sec: 0.0,
+                spread_deg: 4.0,
+                projectile_speed_uu: 5200.0,
+                damage_radius_uu: 0.0,
+                projectiles_per_shot: 1,
+                zoomed_end_fov_deg: 30.0,
+                heat_per_shot: 0.075,
+            },
+            Self::RocketLauncher => CookedTurretWeaponSpec {
+                weapon_type_path:
+                    "GD_Runner_Streaming.Weapon.WeaponTypes.WeaponType_RocketLauncher",
+                fire_rate_sec: 1.0,
+                clip_size: 3,
+                reload_time_sec: 1.0,
+                ammo_regen_rate_per_sec: 1.0,
+                spread_deg: 0.0,
+                projectile_speed_uu: 8000.0,
+                damage_radius_uu: 250.0,
+                projectiles_per_shot: 1,
+                zoomed_end_fov_deg: 40.0,
+                heat_per_shot: 0.0,
+            },
+            Self::SawbladeLauncher => CookedTurretWeaponSpec {
+                weapon_type_path: "GD_BTech_Streaming.Weapon.WeaponTypes.WeaponType_SawBlade",
+                fire_rate_sec: 0.23,
+                clip_size: 1,
+                reload_time_sec: 2.0,
+                ammo_regen_rate_per_sec: 0.0,
+                spread_deg: 5.0,
+                projectile_speed_uu: 13000.0,
+                damage_radius_uu: 0.0,
+                projectiles_per_shot: 3,
+                zoomed_end_fov_deg: 60.0,
+                heat_per_shot: 0.0,
+            },
+            Self::BarrelCatapult => CookedTurretWeaponSpec {
+                weapon_type_path: "GD_BTech_Streaming.Weapon.WeaponTypes.WeaponType_Catapult",
+                fire_rate_sec: 1.25,
+                clip_size: 3,
+                reload_time_sec: 1.0,
+                ammo_regen_rate_per_sec: 0.0,
+                spread_deg: 2.0,
+                projectile_speed_uu: 5200.0,
+                damage_radius_uu: 1024.0,
+                projectiles_per_shot: 1,
+                zoomed_end_fov_deg: 60.0,
+                heat_per_shot: 0.0,
+            },
         }
     }
 }
@@ -646,6 +1198,24 @@ pub struct VehicleInstance {
     pending_turret_shots: Vec<VehicleTurretShot>,
     /// Deterministic per-target remaining ramming cooldowns (seconds) keyed by enemy entity ID.
     ram_target_cooldowns: BTreeMap<u64, f32>,
+    /// Active seat occupied when `driver_seated == true` (`WillowVehicle.Seats`; `UNVERIFIED` live).
+    active_seat: Option<VehicleSeatRole>,
+    /// Mirrors `WillowVehicle.bDisableSeatSwap` (`UNVERIFIED` live).
+    seat_swap_disabled: bool,
+    /// Seat 0 driver coax nose machine-gun clip/reload/overheat cadence state (`UNVERIFIED`).
+    driver_coax_weapon: VehicleWeaponState,
+    /// Seat 1 mounted turret clip/reload/overheat cadence state (`UNVERIFIED`).
+    gunner_turret_weapon: VehicleWeaponState,
+    /// Optional vehicle shield pool (`0.0` on stock Runner/Technical; `WillowVehicle.GetShieldStrength`).
+    shield: f32,
+    max_shield: f32,
+    shield_recharge_delay_sec: f32,
+    shield_recharge_rate_per_sec: f32,
+    /// Seconds elapsed since last damage received (gates cooked idle health/shield regen).
+    time_since_last_damage_sec: f32,
+    /// When `true` (constructed via [`Self::new_cooked_calibrated`]), applies cooked `AfterburnerPool_*`,
+    /// `HandlingDef_*`, `CustomGravityZ = -2400`, seat turret aim limits, and weapon clip/reload cadence.
+    use_cooked_handling_profile: bool,
 }
 
 impl VehicleInstance {
@@ -696,7 +1266,285 @@ impl VehicleInstance {
             pending_destroyed_report: false,
             pending_turret_shots: Vec::new(),
             ram_target_cooldowns: BTreeMap::new(),
+            active_seat: None,
+            seat_swap_disabled: false,
+            driver_coax_weapon: VehicleWeaponState::from_cooked_spec(
+                VehicleTurretKind::cooked_driver_coax_spec(),
+            ),
+            gunner_turret_weapon: VehicleWeaponState::from_cooked_spec(turret.cooked_weapon_spec()),
+            shield: 0.0,
+            max_shield: 0.0,
+            shield_recharge_delay_sec: 5.0,
+            shield_recharge_rate_per_sec: 0.0,
+            time_since_last_damage_sec: 0.0,
+            use_cooked_handling_profile: false,
         }
+    }
+
+    /// Creates a vehicle instance calibrated directly to cooked `GD_Runner_Streaming_SF.upk` /
+    /// `GD_BTech_Streaming_SF.upk` `HandlingDef_*`, `AfterburnerPool_*`, `CustomGravityZ = -2400`,
+    /// `WillowSkelControl_TurretConstrained` aim limits, and `WeaponType_*` clip/reload/cadence
+    /// (`UNVERIFIED` in live game per `AGENTS.md` rule 7).
+    pub fn new_cooked_calibrated(
+        chassis: VehicleChassisKind,
+        turret: VehicleTurretKind,
+        skin_index: usize,
+        player_level: u8,
+        position: [f64; 3],
+        yaw_rad: f64,
+    ) -> Self {
+        let mut inst = Self::new(chassis, turret, skin_index, player_level, position, yaw_rad);
+        inst.use_cooked_handling_profile = true;
+        inst
+    }
+
+    /// True when this vehicle steps with cooked `WillowVehicle` handling/boost/turret calibration.
+    pub const fn uses_cooked_handling_profile(&self) -> bool {
+        self.use_cooked_handling_profile
+    }
+
+    /// Returns the cooked `WillowVehicle` calibration profile for this vehicle's chassis.
+    pub const fn cooked_profile(&self) -> CookedVehicleProfile {
+        self.chassis.cooked_profile()
+    }
+
+    /// Currently occupied seat role (`Driver`, `Gunner`, or `RearPassenger*`), or `None` if empty.
+    pub const fn active_seat(&self) -> Option<VehicleSeatRole> {
+        if self.driver_seated && !self.destroyed {
+            match self.active_seat {
+                Some(seat) => Some(seat),
+                None => Some(VehicleSeatRole::Driver),
+            }
+        } else {
+            None
+        }
+    }
+
+    /// Sets `WillowVehicle.bDisableSeatSwap` (`UNVERIFIED` live).
+    pub fn set_seat_swap_disabled(&mut self, disabled: bool) {
+        self.seat_swap_disabled = disabled;
+    }
+
+    /// Cycles to the next available seat on this chassis (`C` key swap; `LightRunner`:
+    /// `Driver <-> Gunner`; `BanditTechnical`: `Driver -> Gunner -> RearPassengerLeft ->
+    /// RearPassengerRight -> Driver`; mirrors `WillowVehicle.SwitchSeats` / `GetAdjacentSeatIndex`;
+    /// `UNVERIFIED` live).
+    pub fn swap_seat(&mut self) -> Option<VehicleSeatRole> {
+        if self.destroyed || !self.driver_seated || self.seat_swap_disabled {
+            return None;
+        }
+        let seats = self.chassis.seats();
+        if seats.len() < 2 {
+            return None;
+        }
+        let current = self.active_seat.unwrap_or(VehicleSeatRole::Driver);
+        let cur_idx = seats.iter().position(|&s| s == current).unwrap_or(0);
+        let next_seat = seats[(cur_idx + 1) % seats.len()];
+        self.active_seat = Some(next_seat);
+        if next_seat != VehicleSeatRole::Driver {
+            self.boost_active = false;
+        }
+        Some(next_seat)
+    }
+
+    /// Swaps directly between `Driver` (Seat 0) and `Gunner` (Seat 1), matching cooked
+    /// `SeatDef_Driver.NextSeatIndex = 1` / `SeatDef_Gunner.NextSeatIndex = 0` (`UNVERIFIED` live).
+    pub fn swap_driver_gunner(&mut self) -> Option<VehicleSeatRole> {
+        if self.destroyed || !self.driver_seated || self.seat_swap_disabled {
+            return None;
+        }
+        let next = match self.active_seat.unwrap_or(VehicleSeatRole::Driver) {
+            VehicleSeatRole::Driver => VehicleSeatRole::Gunner,
+            _ => VehicleSeatRole::Driver,
+        };
+        self.active_seat = Some(next);
+        if next != VehicleSeatRole::Driver {
+            self.boost_active = false;
+        }
+        Some(next)
+    }
+
+    /// Switches directly to `target_seat` if supported by this chassis (`UNVERIFIED` live).
+    pub fn swap_seat_to(&mut self, target_seat: VehicleSeatRole) -> bool {
+        if self.destroyed || !self.driver_seated || self.seat_swap_disabled {
+            return false;
+        }
+        if !self.chassis.seats().contains(&target_seat) {
+            return false;
+        }
+        self.active_seat = Some(target_seat);
+        if target_seat != VehicleSeatRole::Driver {
+            self.boost_active = false;
+        }
+        true
+    }
+
+    /// Clamps `(desired_yaw_rad, desired_pitch_rad)` according to the cooked
+    /// `WillowSkelControl_TurretConstrained` limits for `seat`:
+    /// - `Driver` (`coax_mg` on Runner & Technical): `±45°` yaw relative to chassis heading,
+    ///   `±45°` pitch.
+    /// - `Gunner` on `LightRunner` (`LightVehicle_turret_yaw`/`pitch`): full `360°` yaw,
+    ///   `-10°..=+30°` pitch.
+    /// - `Gunner` on `BanditTechnical` (`TurretController`/`turretPitch`): full `360°` yaw,
+    ///   clamped to `TURRET_MIN_PITCH_RAD..=TURRET_MAX_PITCH_RAD`.
+    /// (`UNVERIFIED` in live game).
+    pub fn clamp_turret_aim_for_seat(
+        &self,
+        seat: VehicleSeatRole,
+        desired_yaw_rad: f64,
+        desired_pitch_rad: f64,
+    ) -> (f64, f64) {
+        let base_yaw = sanitize_angle_rad(self.yaw_rad, 0.0);
+        let raw_yaw = sanitize_angle_rad(desired_yaw_rad, base_yaw);
+        let raw_pitch = if desired_pitch_rad.is_finite() { desired_pitch_rad } else { 0.0 };
+        match seat {
+            VehicleSeatRole::Driver => {
+                let rel_yaw = wrap_angle_rad(raw_yaw - base_yaw)
+                    .clamp(-COOKED_COAX_AIM_LIMIT_RAD, COOKED_COAX_AIM_LIMIT_RAD);
+                let pitch = raw_pitch.clamp(-COOKED_COAX_AIM_LIMIT_RAD, COOKED_COAX_AIM_LIMIT_RAD);
+                (wrap_angle_rad(base_yaw + rel_yaw), pitch)
+            }
+            VehicleSeatRole::Gunner => match self.chassis {
+                VehicleChassisKind::LightRunner => (
+                    raw_yaw,
+                    raw_pitch.clamp(
+                        COOKED_RUNNER_TURRET_MIN_PITCH_RAD,
+                        COOKED_RUNNER_TURRET_MAX_PITCH_RAD,
+                    ),
+                ),
+                VehicleChassisKind::BanditTechnical => (
+                    raw_yaw,
+                    raw_pitch.clamp(TURRET_MIN_PITCH_RAD, TURRET_MAX_PITCH_RAD),
+                ),
+            },
+            VehicleSeatRole::RearPassengerLeft | VehicleSeatRole::RearPassengerRight => (
+                raw_yaw,
+                raw_pitch.clamp(TURRET_MIN_PITCH_RAD, TURRET_MAX_PITCH_RAD),
+            ),
+        }
+    }
+
+    /// Configures an optional vehicle shield pool (stock Runner/Technical default to `0.0` shield;
+    /// mirrors `WillowVehicle.GetShieldStrength` / `SetShieldStrength`; `UNVERIFIED` live).
+    pub fn configure_shield(
+        &mut self,
+        max_shield: f32,
+        recharge_delay_sec: f32,
+        recharge_rate_per_sec: f32,
+    ) {
+        let cap = if max_shield.is_finite() && max_shield > 0.0 { max_shield } else { 0.0 };
+        self.max_shield = cap;
+        self.shield = cap;
+        self.shield_recharge_delay_sec =
+            if recharge_delay_sec.is_finite() && recharge_delay_sec >= 0.0 { recharge_delay_sec } else { 5.0 };
+        self.shield_recharge_rate_per_sec =
+            if recharge_rate_per_sec.is_finite() && recharge_rate_per_sec >= 0.0 { recharge_rate_per_sec } else { 0.0 };
+    }
+
+    /// Current vehicle shield pool value (`0.0` when unshielded).
+    pub const fn shield(&self) -> f32 {
+        self.shield
+    }
+
+    /// Maximum vehicle shield pool capacity (`0.0` when unshielded).
+    pub const fn max_shield(&self) -> f32 {
+        self.max_shield
+    }
+
+    /// Current damage / burning / eject-warning stage from cooked thresholds (`0.70`, `0.33`,
+    /// `0.20`; `UNVERIFIED` live).
+    pub fn damage_stage(&self) -> VehicleDamageStage {
+        if self.destroyed || !self.health.is_finite() || self.health <= 0.0 {
+            return VehicleDamageStage::Destroyed;
+        }
+        let max_hp = if self.max_health.is_finite() && self.max_health > 0.0 { self.max_health } else { 1.0 };
+        let frac = (self.health / max_hp).clamp(0.0, 1.0);
+        if frac <= COOKED_LOW_HEALTH_PULSE_THRESHOLD {
+            VehicleDamageStage::CriticalEjectWarning
+        } else if frac <= COOKED_HEAVY_DAMAGE_SMOKE_THRESHOLD {
+            VehicleDamageStage::HeavySmokeBurning
+        } else if frac <= COOKED_DAMAGE_SMOKE_THRESHOLD {
+            VehicleDamageStage::LightSmoke
+        } else {
+            VehicleDamageStage::Healthy
+        }
+    }
+
+    /// True once vehicle health falls to or below `HeavyDamageSmokeThreshhold` (`33%`; `UNVERIFIED`).
+    pub fn is_burning(&self) -> bool {
+        matches!(
+            self.damage_stage(),
+            VehicleDamageStage::HeavySmokeBurning | VehicleDamageStage::CriticalEjectWarning
+        )
+    }
+
+    /// True once vehicle health falls into the critical eject-warning band (`<= 20%`, cooked
+    /// `PercPulseResourceLow = 0.20`; `UNVERIFIED` live).
+    pub fn eject_warning_active(&self) -> bool {
+        self.damage_stage() == VehicleDamageStage::CriticalEjectWarning
+    }
+
+    /// Computes occupant health & shield damage taken on vehicle explosion from cooked
+    /// `PlayerHealthDamagePercentOnVehicleDeath = 0.40` and
+    /// `PlayerShieldDamagePercentOnVehicleDeath = 1.00` (`WillowVehicle.ProcessOneEjectedPassenger`;
+    /// `UNVERIFIED` live).
+    pub fn death_occupant_penalty(
+        &self,
+        current_health: f32,
+        current_shield: f32,
+    ) -> VehicleDeathOccupantPenalty {
+        let hp = if current_health.is_finite() && current_health > 0.0 { current_health } else { 0.0 };
+        let sh = if current_shield.is_finite() && current_shield > 0.0 { current_shield } else { 0.0 };
+        let remaining_health =
+            (hp * (1.0 - COOKED_PLAYER_HEALTH_DAMAGE_PCT_ON_VEHICLE_DEATH)).max(0.0);
+        let remaining_shield =
+            (sh * (1.0 - COOKED_PLAYER_SHIELD_DAMAGE_PCT_ON_VEHICLE_DEATH)).max(0.0);
+        VehicleDeathOccupantPenalty {
+            remaining_health,
+            remaining_shield,
+            health_damage_taken: (hp - remaining_health).max(0.0),
+            shield_damage_taken: (sh - remaining_shield).max(0.0),
+        }
+    }
+
+    /// Read-only access to Seat 0 driver coax machine-gun clip/reload/overheat state.
+    pub const fn driver_coax_weapon(&self) -> &VehicleWeaponState {
+        &self.driver_coax_weapon
+    }
+
+    /// Read-only access to Seat 1 gunner roof turret clip/reload/overheat state.
+    pub const fn gunner_turret_weapon(&self) -> &VehicleWeaponState {
+        &self.gunner_turret_weapon
+    }
+
+    /// Read-only access to the weapon cadence state for the currently active seat.
+    pub const fn active_weapon_state(&self) -> &VehicleWeaponState {
+        match self.active_seat {
+            Some(VehicleSeatRole::Gunner) => &self.gunner_turret_weapon,
+            _ => &self.driver_coax_weapon,
+        }
+    }
+
+    /// Triggers a manual reload on the currently occupied seat's weapon (`UNVERIFIED`).
+    pub fn trigger_weapon_reload(&mut self) -> bool {
+        if self.destroyed || !self.driver_seated {
+            return false;
+        }
+        match self.active_seat.unwrap_or(VehicleSeatRole::Driver) {
+            VehicleSeatRole::Driver => self.driver_coax_weapon.trigger_reload(),
+            VehicleSeatRole::Gunner => self.gunner_turret_weapon.trigger_reload(),
+            VehicleSeatRole::RearPassengerLeft | VehicleSeatRole::RearPassengerRight => false,
+        }
+    }
+
+    /// Evaluates cooked roadkill/ramming damage (`Init_VehicleDamage` + `SpeedVDamageCurve`) at
+    /// this vehicle's current planar speed (`UNVERIFIED` in live game).
+    pub fn cooked_ram_damage_at_current_speed(&self, is_run_over: bool) -> f32 {
+        if self.destroyed || !self.speed_uu.is_finite() || self.speed_uu <= 0.0 {
+            return 0.0;
+        }
+        self.chassis
+            .cooked_ram_damage(self.level, f64::from(self.speed_uu), is_run_over)
     }
 
     /// Seats the driver in this vehicle. Returns `false` if already occupied or destroyed.
@@ -705,6 +1553,7 @@ impl VehicleInstance {
             return false;
         }
         self.driver_seated = true;
+        self.active_seat = Some(VehicleSeatRole::Driver);
         true
     }
 
@@ -712,6 +1561,7 @@ impl VehicleInstance {
     /// vehicle's current yaw (driver-side left, strictly outside the chassis hull; `UNVERIFIED`).
     pub fn exit_driver(&mut self) -> [f64; 3] {
         self.driver_seated = false;
+        self.active_seat = None;
         self.boost_active = false;
         let safe_pos = sanitize_vec3_f64(self.position, [0.0, 0.0, 0.0]);
         let safe_yaw = sanitize_angle_rad(self.yaw_rad, 0.0);
@@ -727,16 +1577,138 @@ impl VehicleInstance {
         ]
     }
 
-    /// Applies positive finite damage to the vehicle. Returns `true` on the hit that transitions
-    /// the vehicle into the destroyed state.
+    /// Exits the vehicle and resolves a collision-validated safe dismount position against
+    /// `collision`, mirroring UnrealScript `WillowVehicleBase.FindAutoExitGearbox` and
+    /// `ExitLocationIsSafeToUse` (`PreferredExitSide` order, 2 radial clearance rings `1x`/`2x`,
+    /// `+30 uu` vertical Z adjustments up to 9 probes, and roof-top `GetDefaultExitLocation`
+    /// fallback; `UNVERIFIED` in live game).
+    pub fn exit_driver_with_collision(
+        &mut self,
+        collision: Option<&CollisionWorld>,
+    ) -> VehicleSafeExitResult {
+        let exiting_seat = self.active_seat.unwrap_or(VehicleSeatRole::Driver);
+        let fallback_left = self.exit_driver();
+        let Some(world) = collision.filter(|w| !w.brushes().is_empty()) else {
+            return VehicleSafeExitResult {
+                position: fallback_left,
+                side: VehicleExitSide::Left,
+                radial_ring: 0,
+                z_adjust_steps: 0,
+                used_roof_fallback: false,
+            };
+        };
+
+        let safe_pos = sanitize_vec3_f64(self.position, [0.0, 0.0, 0.0]);
+        let safe_yaw = sanitize_angle_rad(self.yaw_rad, 0.0);
+        let fwd = [cos_f64(safe_yaw), sin_f64(safe_yaw)];
+        let right = [-sin_f64(safe_yaw), cos_f64(safe_yaw)];
+        let left = [-right[0], -right[1]];
+        let rear = [-fwd[0], -fwd[1]];
+
+        let [hx_f, hy_f, hz_f] = self.chassis.half_extents_uu();
+        let side_base = f64::from(hy_f) + DISMOUNT_SIDE_CLEARANCE_UU;
+        let end_base = f64::from(hx_f) + DISMOUNT_SIDE_CLEARANCE_UU;
+        let hz = f64::from(hz_f);
+
+        // Mirrors `FindAutoExitGearbox` `switch (TheSeatDef.PreferredExitSide)`:
+        // 0 (Driver) -> Left, Right, Rear, Front
+        // 1 (Gunner) -> Right, Left, Rear, Front
+        // 3 (AttachedRider) -> Rear, Left, Right, Front
+        let order: [(VehicleExitSide, [f64; 2], f64); 4] = match exiting_seat.preferred_exit_side() {
+            1 => [
+                (VehicleExitSide::Right, right, side_base),
+                (VehicleExitSide::Left, left, side_base),
+                (VehicleExitSide::Rear, rear, end_base),
+                (VehicleExitSide::Front, fwd, end_base),
+            ],
+            3 => [
+                (VehicleExitSide::Rear, rear, end_base),
+                (VehicleExitSide::Left, left, side_base),
+                (VehicleExitSide::Right, right, side_base),
+                (VehicleExitSide::Front, fwd, end_base),
+            ],
+            _ => [
+                (VehicleExitSide::Left, left, side_base),
+                (VehicleExitSide::Right, right, side_base),
+                (VehicleExitSide::Rear, rear, end_base),
+                (VehicleExitSide::Front, fwd, end_base),
+            ],
+        };
+
+        let player_shape = Shape::Capsule {
+            radius: PLAYER_EXIT_CAPSULE_RADIUS_UU,
+            half_height: PLAYER_EXIT_CAPSULE_HALF_HEIGHT_UU,
+        };
+        let trace_origin = [
+            safe_pos[0],
+            safe_pos[1],
+            safe_pos[2] + hz + PLAYER_EXIT_CAPSULE_HALF_HEIGHT_UU + 8.0,
+        ];
+
+        for ring in 0u8..2u8 {
+            let ring_scale = if ring == 0 { 1.0 } else { 2.0 };
+            for &(side, dir, base_dist) in &order {
+                let cx = safe_pos[0] + dir[0] * (base_dist * ring_scale);
+                let cy = safe_pos[1] + dir[1] * (base_dist * ring_scale);
+                for z_step in 0..COOKED_EXIT_MAX_Z_ATTEMPTS {
+                    let feet_z = safe_pos[2] + DISMOUNT_Z_LIFT_UU + (z_step as f64) * COOKED_EXIT_Z_STEP_UU;
+                    let center = [cx, cy, feet_z + PLAYER_EXIT_CAPSULE_HALF_HEIGHT_UU];
+                    // 1. Check destination volume is not embedded inside solid geometry.
+                    let occ = world.trace(&player_shape, center, [center[0], center[1], center[2] + 0.5]);
+                    if occ.start_solid {
+                        continue;
+                    }
+                    // 2. Verify line of egress from vehicle roof to candidate isn't blocked by a wall.
+                    let egress = world.trace(&player_shape, trace_origin, center);
+                    if egress.blocked() && !egress.start_solid {
+                        continue;
+                    }
+                    return VehicleSafeExitResult {
+                        position: [cx, cy, feet_z],
+                        side,
+                        radial_ring: ring,
+                        z_adjust_steps: z_step as u8,
+                        used_roof_fallback: false,
+                    };
+                }
+            }
+        }
+
+        // Mirrors `WillowVehicleBase.GetDefaultExitLocation`: roof-top placement above chassis.
+        VehicleSafeExitResult {
+            position: [
+                safe_pos[0],
+                safe_pos[1],
+                safe_pos[2] + hz * 2.0 + DISMOUNT_Z_LIFT_UU,
+            ],
+            side: VehicleExitSide::RoofFallback,
+            radial_ring: 2,
+            z_adjust_steps: 0,
+            used_roof_fallback: true,
+        }
+    }
+
+    /// Applies positive finite damage to the vehicle (absorbing into any active vehicle shield
+    /// first, then into hull HP). Returns `true` on the hit that transitions the vehicle into the
+    /// destroyed state.
     pub fn apply_damage(&mut self, amount: f32) -> bool {
         if self.destroyed || !amount.is_finite() || amount <= 0.0 {
+            return false;
+        }
+        self.time_since_last_damage_sec = 0.0;
+        let mut remaining = amount;
+        if self.shield.is_finite() && self.shield > 0.0 {
+            let absorbed = self.shield.min(remaining);
+            self.shield = (self.shield - absorbed).max(0.0);
+            remaining -= absorbed;
+        }
+        if remaining <= 0.0 {
             return false;
         }
         if !self.health.is_finite() {
             self.health = self.max_health;
         }
-        self.health = (self.health - amount).max(0.0);
+        self.health = (self.health - remaining).max(0.0);
         if self.health <= 0.0 {
             self.mark_destroyed();
             return true;
@@ -945,15 +1917,41 @@ impl VehicleInstance {
         }
         let dt_f32 = dt as f32;
 
-        // Tick destruction wreck timer, turret cooldown, and per-target ramming cooldowns.
+        // Tick destruction wreck timer, turret cooldown, weapon reload/cooling, idle regen, and ram cooldowns.
         if self.destroyed {
             self.respawn_timer_sec = (self.respawn_timer_sec - dt_f32).max(0.0);
+        } else {
+            self.time_since_last_damage_sec =
+                (self.time_since_last_damage_sec + dt_f32).min(3600.0);
+            if self.max_shield > 0.0
+                && self.shield < self.max_shield
+                && self.shield_recharge_rate_per_sec > 0.0
+                && self.time_since_last_damage_sec >= self.shield_recharge_delay_sec
+            {
+                self.shield = (self.shield + self.shield_recharge_rate_per_sec * dt_f32)
+                    .min(self.max_shield);
+            }
+            let cooked = self.chassis.cooked_profile();
+            if self.use_cooked_handling_profile
+                && self.health < self.max_health
+                && !self.eject_warning_active()
+                && self.time_since_last_damage_sec >= cooked.health_idle_regen_delay_sec
+            {
+                self.health = (self.health + cooked.health_idle_regen_rate * dt_f32)
+                    .min(self.max_health);
+            }
         }
         self.turret_cooldown_sec = (self.turret_cooldown_sec - dt_f32).max(0.0);
+        self.driver_coax_weapon.step(dt_f32);
+        self.gunner_turret_weapon.step(dt_f32);
         self.tick_ram_cooldowns(dt_f32);
 
-        // Sanitize control inputs.
-        let active_driver = self.driver_seated && !self.destroyed;
+        // Sanitize control inputs (only Seat 0 Driver steers/throttles/boosts; Gunner aims/fires turret).
+        let occupied = self.driver_seated && !self.destroyed;
+        let current_seat = self.active_seat.unwrap_or(VehicleSeatRole::Driver);
+        let active_driver = occupied && current_seat == VehicleSeatRole::Driver;
+        let can_fire_turret =
+            occupied && matches!(current_seat, VehicleSeatRole::Driver | VehicleSeatRole::Gunner);
         let raw_throttle = if active_driver {
             sanitize_unit_f32(input.throttle)
         } else {
@@ -967,27 +1965,43 @@ impl VehicleInstance {
         let handbrake = active_driver && input.handbrake;
 
         // Smooth front-wheel visual steering deflection regardless of ground speed.
-        let target_steer_rad = steer * MAX_FRONT_WHEEL_STEER_RAD;
+        let cooked_prof = self.chassis.cooked_profile();
+        let max_steer_visual = if self.use_cooked_handling_profile {
+            self.chassis.cooked_max_steer_angle_rad(f64::from(self.speed_uu))
+        } else {
+            MAX_FRONT_WHEEL_STEER_RAD
+        };
+        let target_steer_rad = steer * max_steer_visual;
         let steer_alpha = 1.0 - exp_f64(-STEER_VISUAL_RATE_PER_SEC * dt);
         self.steer_angle_rad = (f64::from(self.steer_angle_rad)
             + (target_steer_rad - f64::from(self.steer_angle_rad)) * steer_alpha)
-            .clamp(-MAX_FRONT_WHEEL_STEER_RAD, MAX_FRONT_WHEEL_STEER_RAD)
+            .clamp(-max_steer_visual, max_steer_visual)
             as f32;
 
         // Boost fuel drain & delayed smooth recharge.
+        let (boost_drain, boost_delay, boost_recharge) = if self.use_cooked_handling_profile {
+            let drain = (1.0 / cooked_prof.afterburner_boost_time_sec.max(0.1)).min(1.0);
+            let regen = cooked_prof.afterburner_regen_rate / cooked_prof.afterburner_pool_max.max(1.0);
+            (drain, cooked_prof.afterburner_regen_delay_sec, regen)
+        } else {
+            (
+                BOOST_DRAIN_RATE_PER_SEC,
+                BOOST_RECHARGE_DELAY_SEC,
+                BOOST_RECHARGE_RATE_PER_SEC,
+            )
+        };
         let wants_boost = active_driver && input.boost && self.boost_fuel > 0.0;
         if wants_boost {
             self.boost_active = true;
-            self.boost_fuel = (self.boost_fuel - BOOST_DRAIN_RATE_PER_SEC * dt_f32).max(0.0);
-            self.boost_recharge_delay_sec = BOOST_RECHARGE_DELAY_SEC;
+            self.boost_fuel = (self.boost_fuel - boost_drain * dt_f32).max(0.0);
+            self.boost_recharge_delay_sec = boost_delay;
         } else {
             self.boost_active = false;
             if self.boost_recharge_delay_sec > 0.0 {
                 self.boost_recharge_delay_sec =
                     (self.boost_recharge_delay_sec - dt_f32).max(0.0);
             } else if !self.destroyed {
-                self.boost_fuel =
-                    (self.boost_fuel + BOOST_RECHARGE_RATE_PER_SEC * dt_f32).min(1.0);
+                self.boost_fuel = (self.boost_fuel + boost_recharge * dt_f32).min(1.0);
             }
         }
 
@@ -1039,17 +2053,33 @@ impl VehicleInstance {
         } else {
             raw_throttle
         };
-        let top_speed = f64::from(if self.boost_active {
+        let top_speed = f64::from(if self.use_cooked_handling_profile {
+            if self.boost_active {
+                cooked_prof.afterburner_speed_uu
+            } else {
+                cooked_prof.torque_top_speed_uu
+            }
+        } else if self.boost_active {
             self.chassis.boost_speed_uu()
         } else {
             self.chassis.top_speed_uu()
         });
-        let accel = f64::from(if self.boost_active {
+        let accel = f64::from(if self.use_cooked_handling_profile {
+            if self.boost_active {
+                self.chassis.boost_accel_uu() * 1.45
+            } else {
+                self.chassis.accel_uu() * 1.35
+            }
+        } else if self.boost_active {
             self.chassis.boost_accel_uu()
         } else {
             self.chassis.accel_uu()
         });
-        let reverse_speed = f64::from(self.chassis.reverse_speed_uu());
+        let reverse_speed = f64::from(if self.use_cooked_handling_profile {
+            cooked_prof.reverse_torque_cutoff_uu
+        } else {
+            self.chassis.reverse_speed_uu()
+        });
         let brake_decel = f64::from(self.chassis.brake_decel_uu());
         let coast_drag = f64::from(self.chassis.coast_drag_uu());
 
@@ -1138,8 +2168,13 @@ impl VehicleInstance {
                     self.velocity[2] = 0.0;
                     self.grounded = true;
                 } else {
+                    let gravity = if self.use_cooked_handling_profile {
+                        -COOKED_VEHICLE_GRAVITY_Z_UU
+                    } else {
+                        VEHICLE_GRAVITY_UU
+                    };
                     self.velocity[2] =
-                        (self.velocity[2] - VEHICLE_GRAVITY_UU * dt).max(-VEHICLE_MAX_FALL_SPEED_UU);
+                        (self.velocity[2] - gravity * dt).max(-VEHICLE_MAX_FALL_SPEED_UU);
                     self.position[2] += self.velocity[2] * dt;
                     if self.position[2] <= capped_gz {
                         self.position[2] = capped_gz;
@@ -1189,23 +2224,63 @@ impl VehicleInstance {
         };
 
         // Mounted turret aim tracking & firing cadence.
-        if active_driver {
-            if input.turret_yaw_rad.is_finite() {
-                self.turret_yaw_rad = wrap_angle_rad(f64::from(input.turret_yaw_rad));
-            }
-            if input.turret_pitch_rad.is_finite() {
-                self.turret_pitch_rad =
-                    f64::from(input.turret_pitch_rad).clamp(TURRET_MIN_PITCH_RAD, TURRET_MAX_PITCH_RAD);
-            }
-            if input.fire_turret && self.turret_cooldown_sec <= 0.0 {
-                let shot = self.emit_turret_shot();
-                report.shots_fired.push(shot);
-                if self.pending_turret_shots.len() >= MAX_PENDING_TURRET_SHOTS {
-                    self.pending_turret_shots.remove(0);
+        if can_fire_turret {
+            if self.use_cooked_handling_profile {
+                let desired_yaw = if input.turret_yaw_rad.is_finite() {
+                    f64::from(input.turret_yaw_rad)
+                } else {
+                    self.turret_yaw_rad
+                };
+                let desired_pitch = if input.turret_pitch_rad.is_finite() {
+                    f64::from(input.turret_pitch_rad)
+                } else {
+                    self.turret_pitch_rad
+                };
+                let (clamped_yaw, clamped_pitch) =
+                    self.clamp_turret_aim_for_seat(current_seat, desired_yaw, desired_pitch);
+                self.turret_yaw_rad = clamped_yaw;
+                self.turret_pitch_rad = clamped_pitch;
+
+                if input.fire_turret && self.turret_cooldown_sec <= 0.0 {
+                    let can_consume = match current_seat {
+                        VehicleSeatRole::Driver => self.driver_coax_weapon.consume_shot(),
+                        VehicleSeatRole::Gunner => self.gunner_turret_weapon.consume_shot(),
+                        _ => false,
+                    };
+                    if can_consume {
+                        let shot = self.emit_turret_shot();
+                        report.shots_fired.push(shot);
+                        if self.pending_turret_shots.len() >= MAX_PENDING_TURRET_SHOTS {
+                            self.pending_turret_shots.remove(0);
+                        }
+                        self.pending_turret_shots.push(shot);
+                        self.turret_cooldown_sec = match current_seat {
+                            VehicleSeatRole::Driver => {
+                                VehicleTurretKind::cooked_driver_coax_spec().fire_rate_sec
+                            }
+                            _ => self.turret.cooked_weapon_spec().fire_rate_sec,
+                        };
+                        self.shot_sequence = self.shot_sequence.wrapping_add(1);
+                    }
                 }
-                self.pending_turret_shots.push(shot);
-                self.turret_cooldown_sec = self.turret.fire_interval_sec();
-                self.shot_sequence = self.shot_sequence.wrapping_add(1);
+            } else {
+                if input.turret_yaw_rad.is_finite() {
+                    self.turret_yaw_rad = wrap_angle_rad(f64::from(input.turret_yaw_rad));
+                }
+                if input.turret_pitch_rad.is_finite() {
+                    self.turret_pitch_rad = f64::from(input.turret_pitch_rad)
+                        .clamp(TURRET_MIN_PITCH_RAD, TURRET_MAX_PITCH_RAD);
+                }
+                if input.fire_turret && self.turret_cooldown_sec <= 0.0 {
+                    let shot = self.emit_turret_shot();
+                    report.shots_fired.push(shot);
+                    if self.pending_turret_shots.len() >= MAX_PENDING_TURRET_SHOTS {
+                        self.pending_turret_shots.remove(0);
+                    }
+                    self.pending_turret_shots.push(shot);
+                    self.turret_cooldown_sec = self.turret.fire_interval_sec();
+                    self.shot_sequence = self.shot_sequence.wrapping_add(1);
+                }
             }
         }
 
@@ -1919,6 +2994,7 @@ impl VehicleInstance {
             VehicleTurretKind::MachineGun => 5.5,
             VehicleTurretKind::RocketLauncher => 13.5,
             VehicleTurretKind::SawbladeLauncher => 15.0,
+            VehicleTurretKind::BarrelCatapult => 18.0,
         };
         let barrel_center = [
             muzzle.pivot_pos[0] + aim_dir[0] * (muzzle.barrel_length_uu * 0.5),
@@ -2035,7 +3111,9 @@ impl VehicleInstance {
     fn mark_destroyed(&mut self) {
         self.destroyed = true;
         self.health = 0.0;
+        self.shield = 0.0;
         self.driver_seated = false;
+        self.active_seat = None;
         self.boost_active = false;
         self.boost_glow = 0.0;
         self.respawn_timer_sec = VEHICLE_DESTROYED_LINGER_SEC;
@@ -2136,11 +3214,20 @@ impl VehicleInstance {
             0.0
         };
         self.steer_angle_rad = if self.steer_angle_rad.is_finite() {
-            self.steer_angle_rad.clamp(
-                -(MAX_FRONT_WHEEL_STEER_RAD as f32),
-                MAX_FRONT_WHEEL_STEER_RAD as f32,
-            )
+            let max_steer = if self.use_cooked_handling_profile {
+                (45.0 * PI / 180.0) as f32
+            } else {
+                MAX_FRONT_WHEEL_STEER_RAD as f32
+            };
+            self.steer_angle_rad.clamp(-max_steer, max_steer)
         } else { 0.0 };
+        if !self.max_shield.is_finite() || self.max_shield < 0.0 {
+            self.max_shield = 0.0;
+        }
+        self.shield = if self.shield.is_finite() { self.shield.clamp(0.0, self.max_shield) } else { 0.0 };
+        if !self.time_since_last_damage_sec.is_finite() || self.time_since_last_damage_sec < 0.0 {
+            self.time_since_last_damage_sec = 0.0;
+        }
         if !self.last_wall_impact_speed_uu.is_finite() || self.last_wall_impact_speed_uu < 0.0 {
             self.last_wall_impact_speed_uu = 0.0;
         }
@@ -2593,6 +3680,43 @@ impl VehicleWorldManager {
         vehicle.evaluate_ramming_impacts(targets)
     }
 
+    /// Toggles driving state using [`VehicleInstance::exit_driver_with_collision`] when exiting
+    /// so players never dismount inside walls or cliffs (`WillowVehicleBase.FindAutoExitGearbox`;
+    /// `UNVERIFIED` live).
+    pub fn toggle_enter_exit_with_collision(
+        &mut self,
+        player_pos: [f64; 3],
+        collision: Option<&CollisionWorld>,
+    ) -> Option<VehicleSeatTransition> {
+        if let Some(idx) = self.active_vehicle_idx {
+            self.active_vehicle_idx = None;
+            if let Some(vehicle) = self.vehicles.get_mut(idx) {
+                let dismount = vehicle.exit_driver_with_collision(collision);
+                return Some(VehicleSeatTransition::Exited(dismount.position));
+            }
+        }
+        let nearest = self.nearest_enterable_vehicle(player_pos, DEFAULT_VEHICLE_ENTER_RADIUS_UU)?;
+        self.enter_vehicle_index(nearest)
+    }
+
+    /// Swaps seats (`C` key) in the actively occupied vehicle (`Driver <-> Gunner` on Runner,
+    /// cycling all 4 seats on Bandit Technical; `UNVERIFIED` live).
+    pub fn swap_active_vehicle_seat(&mut self) -> Option<VehicleSeatRole> {
+        self.active_vehicle_mut()?.swap_seat()
+    }
+
+    /// True if the actively occupied vehicle is in the critical burning / eject-warning band
+    /// (`<= 20%` HP; `UNVERIFIED` live).
+    pub fn active_vehicle_eject_warning(&self) -> bool {
+        self.active_vehicle()
+            .is_some_and(VehicleInstance::eject_warning_active)
+    }
+
+    /// Current damage / burning stage of the actively occupied vehicle, if any.
+    pub fn active_vehicle_damage_stage(&self) -> Option<VehicleDamageStage> {
+        self.active_vehicle().map(VehicleInstance::damage_stage)
+    }
+
     /// Drains all queued mounted-turret projectile shots across deployed vehicles (`UNVERIFIED`).
     pub fn take_turret_shots(&mut self) -> Vec<VehicleTurretShot> {
         let mut out = Vec::new();
@@ -2647,6 +3771,14 @@ const _: fn() = || {
     assert_send::<BoostCurveState>();
     assert_send::<VehicleSuspensionState>();
     assert_send::<VehiclePhysicsClampReport>();
+    assert_send::<CookedVehicleProfile>();
+    assert_send::<CookedTurretWeaponSpec>();
+    assert_send::<VehicleSeatRole>();
+    assert_send::<VehicleDamageStage>();
+    assert_send::<VehicleDeathOccupantPenalty>();
+    assert_send::<VehicleWeaponState>();
+    assert_send::<VehicleExitSide>();
+    assert_send::<VehicleSafeExitResult>();
 };
 
 // =================================================================================================
@@ -3044,6 +4176,24 @@ impl Default for BoostCurveConfig {
             base_recharge_rate_per_sec: BOOST_RECHARGE_RATE_PER_SEC,
             full_ramp_multiplier: 1.45,
             min_reengage_fuel: 0.15,
+        }
+    }
+}
+
+impl BoostCurveConfig {
+    /// Builds a [`BoostCurveConfig`] calibrated directly to cooked `AfterburnerPool_*` and
+    /// `Class_*.AfterburnerBoostTime` (`Runner`: `4.0 s` burn = `0.25/s` drain; `Technical`:
+    /// `10.0 s` burn = `0.10/s` drain; both: `5.0 s` idle delay, `20/100 = 0.20/s` linear regen;
+    /// `UNVERIFIED` in live game).
+    pub const fn for_cooked_chassis(chassis: VehicleChassisKind) -> Self {
+        let prof = chassis.cooked_profile();
+        Self {
+            drain_rate_per_sec: 1.0 / prof.afterburner_boost_time_sec,
+            recharge_delay_sec: prof.afterburner_regen_delay_sec,
+            burnout_penalty_delay_sec: 0.0,
+            base_recharge_rate_per_sec: prof.afterburner_regen_rate / prof.afterburner_pool_max,
+            full_ramp_multiplier: 1.0,
+            min_reengage_fuel: 0.10,
         }
     }
 }
@@ -3614,6 +4764,31 @@ fn average_pair(a: Option<f64>, b: Option<f64>) -> Option<f64> {
         (Some(x), None) | (None, Some(x)) => Some(x),
         (None, None) => None,
     }
+}
+
+/// Evaluates a sorted `(in_val, out_val)` piecewise-linear UE3 `InterpCurveFloat` table with
+/// endpoint clamping (`UNVERIFIED` live).
+fn eval_piecewise_linear(knots: &[(f64, f64)], x: f64) -> f64 {
+    if knots.is_empty() || !x.is_finite() {
+        return 0.0;
+    }
+    if x <= knots[0].0 {
+        return knots[0].1;
+    }
+    let last = knots[knots.len() - 1];
+    if x >= last.0 {
+        return last.1;
+    }
+    for win in knots.windows(2) {
+        let (x0, y0) = win[0];
+        let (x1, y1) = win[1];
+        if x <= x1 {
+            let span = (x1 - x0).max(1e-9);
+            let t = ((x - x0) / span).clamp(0.0, 1.0);
+            return y0 + (y1 - y0) * t;
+        }
+    }
+    last.1
 }
 
 /// Traces a single downward vertical probe at `(x, y)` from above `base_z` against `world`,
@@ -4930,5 +6105,252 @@ mod tests {
         );
         assert_eq!(shot.turret, VehicleTurretKind::RocketLauncher);
         assert!(shot.explosive_radius_uu > 0.0);
+    }
+
+    // =============================================================================================
+    // Wave 5B (lane P5-18) Synthetic Unit Tests: Cooked WillowVehicle Parity Calibration
+    // =============================================================================================
+
+    #[test]
+    fn p5_18_cooked_runner_and_technical_profiles_boost_pool_and_steering_curve() {
+        let runner_prof = VehicleChassisKind::LightRunner.cooked_profile();
+        let tech_prof = VehicleChassisKind::BanditTechnical.cooked_profile();
+
+        // Cooked AfterburnerPool & Class_* defaults (`GD_Runner_Streaming_SF` / `GD_BTech_Streaming_SF`).
+        assert_eq!(runner_prof.afterburner_speed_uu, 3500.0);
+        assert_eq!(runner_prof.afterburner_boost_time_sec, 4.0);
+        assert_eq!(runner_prof.afterburner_regen_delay_sec, 5.0);
+        assert_eq!(runner_prof.afterburner_regen_rate, 20.0);
+        assert_eq!(runner_prof.health_pool_scale_constant, 5.0);
+        assert_eq!(runner_prof.seat_count, 2);
+
+        assert_eq!(tech_prof.afterburner_speed_uu, 4400.0);
+        assert_eq!(tech_prof.afterburner_boost_time_sec, 10.0);
+        assert_eq!(tech_prof.afterburner_regen_delay_sec, 5.0);
+        assert_eq!(tech_prof.afterburner_regen_rate, 20.0);
+        assert_eq!(tech_prof.health_pool_scale_constant, 6.0);
+        assert_eq!(tech_prof.seat_count, 4);
+
+        // Cooked MaxSteerAngleCurve decreases smoothly from 45 deg at rest to 10 deg at 4400 uu/s.
+        let s0 = VehicleChassisKind::LightRunner.cooked_max_steer_angle_rad(0.0);
+        let s2000 = VehicleChassisKind::LightRunner.cooked_max_steer_angle_rad(2000.0);
+        let s4400 = VehicleChassisKind::LightRunner.cooked_max_steer_angle_rad(4400.0);
+        assert!((s0 - 45.0 * PI / 180.0).abs() < 1e-5);
+        assert!((s2000 - 35.0 * PI / 180.0).abs() < 1e-5);
+        assert!((s4400 - 10.0 * PI / 180.0).abs() < 1e-5);
+
+        // Cooked BoostCurveConfig drains Runner in 4 s vs Technical in 10 s and delays 5 s before 20%/s regen.
+        let runner_boost_cfg = BoostCurveConfig::for_cooked_chassis(VehicleChassisKind::LightRunner);
+        let tech_boost_cfg = BoostCurveConfig::for_cooked_chassis(VehicleChassisKind::BanditTechnical);
+        assert!((runner_boost_cfg.drain_rate_per_sec - 0.25).abs() < 1e-5);
+        assert!((tech_boost_cfg.drain_rate_per_sec - 0.10).abs() < 1e-5);
+        assert_eq!(runner_boost_cfg.recharge_delay_sec, 5.0);
+        assert!((runner_boost_cfg.base_recharge_rate_per_sec - 0.20).abs() < 1e-5);
+
+        // Cooked-calibrated Runner accelerates past 2950 uu/s under boost toward 3500 uu/s and drains in ~4 s.
+        let origin = [0.0, 0.0, 0.0];
+        let mut runner = VehicleInstance::new_cooked_calibrated(
+            VehicleChassisKind::LightRunner,
+            VehicleTurretKind::RocketLauncher,
+            0, 8, origin, 0.0,
+        );
+        assert!(runner.uses_cooked_handling_profile());
+        assert!(runner.enter_driver());
+        let boost_in = VehicleControlInput {
+            throttle: 1.0,
+            boost: true,
+            ..VehicleControlInput::default()
+        };
+        for _ in 0..120 {
+            let _ = runner.step(boost_in, Some(0.0), Some([0.0, 0.0, 1.0]), 1.0 / 60.0);
+        }
+        // After 2.0 s of 4.0 s boost, ~50% fuel remains and speed exceeds normal top speed.
+        assert!((runner.boost_fuel - 0.50).abs() < 0.03, "fuel={:?}", runner.boost_fuel);
+        assert!(runner.speed_uu > 2950.0, "cooked boost speed={:?}", runner.speed_uu);
+    }
+
+    #[test]
+    fn p5_18_seat_swap_turret_aim_clamping_and_weapon_reload_overheat_cadence() {
+        let origin = [0.0, 0.0, 0.0];
+        let mut runner = VehicleInstance::new_cooked_calibrated(
+            VehicleChassisKind::LightRunner,
+            VehicleTurretKind::RocketLauncher,
+            0, 10, origin, 0.0,
+        );
+        assert!(runner.enter_driver());
+        assert_eq!(runner.active_seat(), Some(VehicleSeatRole::Driver));
+
+        // 1. Driver seat coax MG clamps yaw & pitch to cooked +-45 deg (`coax_mg`).
+        let (cy, cp) = runner.clamp_turret_aim_for_seat(VehicleSeatRole::Driver, 1.4, 1.2);
+        assert!((cy - COOKED_COAX_AIM_LIMIT_RAD).abs() < 1e-5);
+        assert!((cp - COOKED_COAX_AIM_LIMIT_RAD).abs() < 1e-5);
+
+        // 2. Seat swap (`C` key) switches Driver -> Gunner on Runner; Gunner allows 360 deg yaw
+        //    and clamps pitch to cooked [-10 deg, +30 deg] (`LightVehicle_turret_pitch`).
+        assert_eq!(runner.swap_seat(), Some(VehicleSeatRole::Gunner));
+        assert_eq!(runner.active_seat(), Some(VehicleSeatRole::Gunner));
+        let (gy, gp_hi) = runner.clamp_turret_aim_for_seat(VehicleSeatRole::Gunner, 2.5, 1.0);
+        let (_, gp_lo) = runner.clamp_turret_aim_for_seat(VehicleSeatRole::Gunner, 2.5, -0.8);
+        assert!((gy - 2.5).abs() < 1e-5, "gunner yaw must rotate full 360 deg");
+        assert!((gp_hi - COOKED_RUNNER_TURRET_MAX_PITCH_RAD).abs() < 1e-5);
+        assert!((gp_lo - COOKED_RUNNER_TURRET_MIN_PITCH_RAD).abs() < 1e-5);
+
+        // While seated in Gunner, throttle does NOT drive the vehicle forward, while rocket turret fires
+        // 3-rocket clip (`WeaponType_RocketLauncher.ClipSize = 3`, `FireRate = 1.0`, `AmmoRegen = 1/s`).
+        let gunner_in = VehicleControlInput {
+            throttle: 1.0,
+            fire_turret: true,
+            turret_yaw_rad: 2.2,
+            turret_pitch_rad: 0.9,
+            ..VehicleControlInput::default()
+        };
+        let mut rockets_fired = 0usize;
+        for _ in 0..180 {
+            let rep = runner.step(gunner_in, Some(0.0), Some([0.0, 0.0, 1.0]), 1.0 / 60.0);
+            rockets_fired += rep.shots_fired.len();
+        }
+        assert!(runner.speed_uu < 1.0, "gunner seat must not engage throttle: {:?}", runner.speed_uu);
+        assert!(rockets_fired >= 3, "rocket turret should fire across 3 s: {rockets_fired:?}");
+        assert!(
+            (runner.turret_pitch_rad - COOKED_RUNNER_TURRET_MAX_PITCH_RAD).abs() < 1e-5,
+            "runner gunner pitch must clamp at +30 deg"
+        );
+
+        // 3. Swapping back to Driver restores throttle and tests coax MG overheat lockout & cooling.
+        assert_eq!(runner.swap_seat(), Some(VehicleSeatRole::Driver));
+        let coax_fire = VehicleControlInput {
+            fire_turret: true,
+            ..VehicleControlInput::default()
+        };
+        let mut saw_overheat = false;
+        for _ in 0..420 {
+            let _ = runner.step(coax_fire, Some(0.0), Some([0.0, 0.0, 1.0]), 1.0 / 60.0);
+            if runner.driver_coax_weapon().overheated {
+                saw_overheat = true;
+                break;
+            }
+        }
+        assert!(saw_overheat, "sustained coax MG fire should trigger overheat lockout");
+        assert!(!runner.driver_coax_weapon().can_fire());
+        // Release trigger and cool below 0.25 -> overheat clears cleanly.
+        for _ in 0..240 {
+            let _ = runner.step(VehicleControlInput::default(), Some(0.0), Some([0.0, 0.0, 1.0]), 1.0 / 60.0);
+        }
+        assert!(!runner.driver_coax_weapon().overheated);
+
+        // 4. Bandit Technical cycles all 4 seats (Driver -> Gunner -> RearLeft -> RearRight -> Driver)
+        //    and exposes BarrelCatapult cooked spec (`FireRate = 1.25`, `DamageRadius = 1024`).
+        let mut tech = VehicleInstance::new_cooked_calibrated(
+            VehicleChassisKind::BanditTechnical,
+            VehicleTurretKind::BarrelCatapult,
+            0, 10, origin, 0.0,
+        );
+        let cat_spec = VehicleTurretKind::BarrelCatapult.cooked_weapon_spec();
+        assert_eq!(cat_spec.fire_rate_sec, 1.25);
+        assert_eq!(cat_spec.clip_size, 3);
+        assert_eq!(cat_spec.damage_radius_uu, 1024.0);
+        assert_eq!(VehicleTurretKind::SawbladeLauncher.cooked_weapon_spec().projectiles_per_shot, 3);
+
+        assert!(tech.enter_driver());
+        assert_eq!(tech.swap_seat(), Some(VehicleSeatRole::Gunner));
+        assert_eq!(tech.swap_seat(), Some(VehicleSeatRole::RearPassengerLeft));
+        assert_eq!(tech.swap_seat(), Some(VehicleSeatRole::RearPassengerRight));
+        assert_eq!(tech.swap_seat(), Some(VehicleSeatRole::Driver));
+    }
+
+    #[test]
+    fn p5_18_damage_burning_eject_warning_shield_regen_and_death_occupant_penalty() {
+        let origin = [0.0, 0.0, 0.0];
+        let mut runner = VehicleInstance::new_cooked_calibrated(
+            VehicleChassisKind::LightRunner,
+            VehicleTurretKind::MachineGun,
+            0, 1, origin, 0.0,
+        );
+        runner.configure_shield(100.0, 2.0, 40.0);
+        assert_eq!(runner.damage_stage(), VehicleDamageStage::Healthy);
+        assert!(!runner.is_burning() && !runner.eject_warning_active());
+
+        // Shield absorbs first 100 damage without reducing hull HP, then recharges after delay.
+        assert!(!runner.apply_damage(60.0));
+        assert_eq!(runner.shield(), 40.0);
+        assert_eq!(runner.health, runner.max_health);
+        for _ in 0..180 {
+            let _ = runner.step(VehicleControlInput::default(), Some(0.0), None, 1.0 / 60.0);
+        }
+        assert!(runner.shield() > 75.0, "shield should recharge after 2s delay: {:?}", runner.shield());
+
+        // Drain shield + take hull down through LightSmoke (<= 70%), HeavySmokeBurning (<= 33%),
+        // CriticalEjectWarning (<= 20%), and Destroyed (0%).
+        let max_hp = runner.max_health;
+        assert!(!runner.apply_damage(runner.shield() + max_hp * 0.35));
+        assert_eq!(runner.damage_stage(), VehicleDamageStage::LightSmoke);
+        assert!(!runner.is_burning());
+
+        assert!(!runner.apply_damage(max_hp * 0.35));
+        assert_eq!(runner.damage_stage(), VehicleDamageStage::HeavySmokeBurning);
+        assert!(runner.is_burning());
+        assert!(!runner.eject_warning_active());
+
+        assert!(!runner.apply_damage(max_hp * 0.15));
+        assert_eq!(runner.damage_stage(), VehicleDamageStage::CriticalEjectWarning);
+        assert!(runner.is_burning());
+        assert!(runner.eject_warning_active());
+
+        // Cooked vehicle-death occupant penalty: strips 100% shield & 40% HP (`ProcessOneEjectedPassenger`).
+        let penalty = runner.death_occupant_penalty(200.0, 150.0);
+        assert!((penalty.remaining_shield - 0.0).abs() < 1e-4);
+        assert!((penalty.shield_damage_taken - 150.0).abs() < 1e-4);
+        assert!((penalty.remaining_health - 120.0).abs() < 1e-4);
+        assert!((penalty.health_damage_taken - 80.0).abs() < 1e-4);
+
+        assert!(runner.apply_damage(max_hp));
+        assert_eq!(runner.damage_stage(), VehicleDamageStage::Destroyed);
+    }
+
+    #[test]
+    fn p5_18_safe_exit_avoids_walls_and_cooked_ram_damage_curve_scales() {
+        // Wall blocking driver-side left (-Y at yaw = 0), while right (+Y) is completely open!
+        let left_wall = synthetic_box_brush([-400.0, -350.0, -50.0], [400.0, -90.0, 500.0], 41);
+        let world_left_blocked = CollisionWorld::new(vec![left_wall]);
+
+        let origin = [0.0, 0.0, 0.0];
+        let mut runner = VehicleInstance::new(
+            VehicleChassisKind::LightRunner,
+            VehicleTurretKind::MachineGun,
+            0, 8, origin, 0.0,
+        );
+        assert!(runner.enter_driver());
+        let exit = runner.exit_driver_with_collision(Some(&world_left_blocked));
+        assert_eq!(exit.side, VehicleExitSide::Right, "blocked left side must fall over to right: {exit:?}");
+        assert!(exit.position[1] > 90.0, "right-side exit must clear chassis +Y: {:?}", exit.position);
+        assert!(!exit.used_roof_fallback);
+
+        // Box enclosing all 4 horizontal sides around the vehicle -> falls back cleanly to RoofFallback!
+        let w_l = synthetic_box_brush([-500.0, -500.0, -50.0], [500.0, -90.0, 500.0], 51);
+        let w_r = synthetic_box_brush([-500.0, 90.0, -50.0], [500.0, 500.0, 500.0], 52);
+        let w_f = synthetic_box_brush([140.0, -500.0, -50.0], [600.0, 500.0, 500.0], 53);
+        let w_b = synthetic_box_brush([-600.0, -500.0, -50.0], [-140.0, 500.0, 500.0], 54);
+        let enclosed_world = CollisionWorld::new(vec![w_l, w_r, w_f, w_b]);
+        assert!(runner.enter_driver());
+        let roof_exit = runner.exit_driver_with_collision(Some(&enclosed_world));
+        assert!(roof_exit.used_roof_fallback);
+        assert_eq!(roof_exit.side, VehicleExitSide::RoofFallback);
+        assert!(
+            roof_exit.position[2] > f64::from(runner.chassis.half_extents_uu()[2]) * 2.0,
+            "roof fallback must clear vehicle roof: {:?}",
+            roof_exit.position
+        );
+
+        // Cooked SpeedVDamageCurve (`[(0,0),(200,0.3),(500,1.0),(1000,1.8)]`) & Init_VehicleDamage scaling.
+        assert_eq!(VehicleChassisKind::cooked_speed_damage_multiplier(0.0), 0.0);
+        assert!((VehicleChassisKind::cooked_speed_damage_multiplier(200.0) - 0.3).abs() < 1e-5);
+        assert!((VehicleChassisKind::cooked_speed_damage_multiplier(500.0) - 1.0).abs() < 1e-5);
+        assert!((VehicleChassisKind::cooked_speed_damage_multiplier(1000.0) - 1.8).abs() < 1e-5);
+        let impact_dmg = VehicleChassisKind::LightRunner.cooked_ram_damage(8, 1000.0, false);
+        let runover_dmg = VehicleChassisKind::LightRunner.cooked_ram_damage(8, 1000.0, true);
+        assert!((impact_dmg - runover_dmg * 2.0).abs() < 1e-3, "impact (2.4x) == 2 * runover (1.2x)");
+        assert!(
+            VehicleChassisKind::BanditTechnical.cooked_ram_damage(8, 1000.0, false) > impact_dmg
+        );
     }
 }

@@ -428,11 +428,19 @@ const CLAPTRAP_DOOR_CLEARANCE_OPEN_FRAC: f32 = 0.85;
 const CLAPTRAP_DOOR_CLEARANCE_RADIUS_UU: f64 = (CLAPTRAP_CYLINDER_RADIUS_UU as f64) + 90.0;
 /// Maximum number of `PreviousNodes` links retained per cooked AI move node.
 pub const MAX_MOVE_NODE_PREV_LINKS: usize = 4;
-/// Claptrap locomotion speed (`STANCE_Run`, uu/s; **UNVERIFIED** host heuristic).
+/// Claptrap locomotion & follow-along pacing (uu/s, uu, s; `oracle_v1/glacial_story_truth.json`
+/// confirms Act 1 `30.03 s` -> Act 2 `27.17 s` -> `Run_Start_V2`/`Run_End_V2` -> stop at `v=0`
+/// waiting for player at rendezvous gates; host speed/leash/checkin values are **UNVERIFIED**).
 const CLAPTRAP_MOVE_SPEED_UU_PER_SEC: f64 = 240.0;
-/// Distance (uu) beyond which Claptrap pauses mid-route and waves for a lagging player
-/// (**UNVERIFIED** host heuristic).
-const CLAPTRAP_WAIT_PLAYER_DIST_UU: f64 = 900.0;
+const CLAPTRAP_ESCORT_CLOSE_SPEED_UU_PER_SEC: f64 = 215.0;
+const CLAPTRAP_ESCORT_TRAILING_SPEED_UU_PER_SEC: f64 = 185.0;
+const CLAPTRAP_ESCORT_ADVANCE_SPEED_UU_PER_SEC: f64 = 240.0;
+const CLAPTRAP_ESCORT_SLOWDOWN_DIST_UU: f64 = 450.0;
+const CLAPTRAP_WAIT_PLAYER_DIST_UU: f64 = 750.0;
+const CLAPTRAP_RESUME_PLAYER_DIST_UU: f64 = 520.0;
+const CLAPTRAP_COOKED_MIDLEG_CHECKIN_DIST_UU: f64 = 850.0;
+const CLAPTRAP_MIDLEG_CHECKIN_SEC: f32 = 2.5;
+const CLAPTRAP_WAITING_BECKON_INTERVAL_SEC: f32 = 6.0;
 /// Cadence (seconds) for Claptrap's `Run_Short_*` rolling bursts while moving (**UNVERIFIED**).
 const CLAPTRAP_MOVE_AUDIO_INTERVAL_SEC: f32 = 1.6;
 /// Minimum cooldown (seconds) between Claptrap servo/foley gesture cues so cues never stack
@@ -5387,9 +5395,11 @@ struct ManagedStoryActor {
     servo_audio_cooldown_sec: f32,
     /// Step cursor cycling through `CLAPTRAP_SERVO_POOL`.
     servo_audio_step: u8,
-    /// `true` while Claptrap has paused mid-route and waves because the player fell `> 900 uu`
-    /// behind (**UNVERIFIED**).
+    /// Waiting/beckon state for Claptrap escort pacing (**UNVERIFIED**).
     waiting_for_player: bool,
+    beckon_cooldown_sec: f32,
+    midleg_checkin_remaining_sec: f32,
+    midleg_checkin_done_this_stretch: bool,
     /// Home anchor position used to leash hostile chasing enemies cleanly around their arena
     /// (**UNVERIFIED** host combat stand-in).
     home_pos_uu: [f32; 3],
@@ -5474,6 +5484,9 @@ impl ManagedStoryActor {
             servo_audio_cooldown_sec: 0.0,
             servo_audio_step: 0,
             waiting_for_player: false,
+            beckon_cooldown_sec: 0.0,
+            midleg_checkin_remaining_sec: 0.0,
+            midleg_checkin_done_this_stretch: false,
             home_pos_uu: feet_pos_uu,
             attack_cooldown_sec: 0.0,
             pain_sfx_cooldown_sec: 0.0,
@@ -5546,6 +5559,9 @@ impl ManagedStoryActor {
             servo_audio_cooldown_sec: 0.0,
             servo_audio_step: 0,
             waiting_for_player: false,
+            beckon_cooldown_sec: 0.0,
+            midleg_checkin_remaining_sec: 0.0,
+            midleg_checkin_done_this_stretch: false,
             home_pos_uu: feet_pos_uu,
             // Opening combat windup (`UNVERIFIED` host tuning so Level 1 players are not
             // instantly burst-downed on first contact or immediately after boss titlecards).
@@ -6018,6 +6034,9 @@ impl EarlyCampaignController {
             }
             _ => false,
         };
+        if claptrap_blinded {
+            stamp_claptrap_blind_idle(&mut actors);
+        }
         let pistol_cabinet_unlocked = mode != MapMode::Chapter1Glacial || eye_rip_done;
 
         let followed_ch1 = save
@@ -8586,6 +8605,9 @@ impl EarlyCampaignController {
         if let Some(ct) = self.actors.iter_mut().find(|a| a.id == "claptrap") {
             ct.set_move_path(route);
             ct.wave_timer_sec = 0.0;
+            ct.midleg_checkin_remaining_sec = 0.0;
+            ct.midleg_checkin_done_this_stretch = false;
+            ct.beckon_cooldown_sec = 0.0;
         }
         self.glacial_waiting_at_rendezvous = false;
     }
@@ -9406,6 +9428,7 @@ impl EarlyCampaignController {
                 self.eye_rip_cue_flags |= 1 << 2;
                 cs.eye_toggled_off = true;
                 self.claptrap_blinded = true;
+                stamp_claptrap_blind_idle(&mut self.actors);
             }
             if (self.eye_rip_cue_flags & (1 << 3)) == 0 && cs.elapsed_sec >= blind_vo_t {
                 self.eye_rip_cue_flags |= 1 << 3;
@@ -9426,6 +9449,7 @@ impl EarlyCampaignController {
                 self.pistol_cabinet_unlocked = true;
                 self.glacial_escort_stage = GlacialEscortStage::Completed;
                 self.glacial_waiting_at_rendezvous = false;
+                stamp_claptrap_blind_idle(&mut self.actors);
                 self.save.mark_story_flag(FLAG_EYE_RIP_COMPLETED);
                 self.save
                     .advance_mission_objective(MISSION_MY_FIRST_GUN, "follow_claptrap", 1, 1);
@@ -11044,8 +11068,8 @@ impl EarlyCampaignController {
                     let base_attack_damage =
                         hostile_attack_damage(actor.archetype, actor.level, profile);
 
-                    // Knuckle Dragger signature roar telegraph -> leap slam / parabolic boulder
-                    // hurl state machine (`UNVERIFIED` host combat stand-in).
+                    // KD combat cycle (`oracle_v1/glacial_story_truth.json` 76 samples confirm
+                    // ThrowRock/Rock_Impact, Leap, Punch, Roar; host tuning is **UNVERIFIED**).
                     let mut handled_signature_action = false;
                     if actor.archetype == StoryActorArchetype::BossKnuckleDragger && dt > 0.0 {
                         match actor.boss_signature_phase {
@@ -11397,7 +11421,13 @@ impl EarlyCampaignController {
                     let loop_pts = actor.patrol_loop_uu.clone();
                     actor.set_move_path(loop_pts);
                 }
-                let wait_sq = CLAPTRAP_WAIT_PLAYER_DIST_UU * CLAPTRAP_WAIT_PLAYER_DIST_UU;
+                let claptrap_is_blind = is_claptrap
+                    && self.claptrap_blinded
+                    && (self.mode != MapMode::Chapter1Glacial
+                        || !self.save.has_story_flag(FLAG_CLAPTRAP_EYE_RETURNED));
+                let player_dist_uu = player_pos_valid
+                    .then(|| dist_sq_f64(actor.feet_pos_uu, player_pos_uu).map(sqrt_f64))
+                    .flatten();
                 let on_cooked_escort_leg = self.mode == MapMode::Chapter1Glacial
                     && self.cooked_ch1_anchors.has_rendezvous_gates()
                     && (matches!(
@@ -11408,12 +11438,42 @@ impl EarlyCampaignController {
                             | GlacialEscortStage::FrontDoor
                             | GlacialEscortStage::ShelterStage
                     ) || self.claptrap_exit_route_started);
+                let open_leash = if prev_waiting {
+                    CLAPTRAP_RESUME_PLAYER_DIST_UU
+                } else {
+                    CLAPTRAP_WAIT_PLAYER_DIST_UU
+                };
                 let player_too_far = is_claptrap
                     && !is_ambient_patrol
                     && !on_cooked_escort_leg
+                    && !claptrap_is_blind
                     && !actor.move_waypoints_uu.is_empty()
-                    && player_pos_valid
-                    && dist_sq_f64(actor.feet_pos_uu, player_pos_uu).is_some_and(|d2| d2 > wait_sq);
+                    && player_dist_uu.is_some_and(|d| d > open_leash);
+                let mut cooked_midleg_waiting = false;
+                if is_claptrap
+                    && !is_ambient_patrol
+                    && on_cooked_escort_leg
+                    && !claptrap_is_blind
+                    && !actor.move_waypoints_uu.is_empty()
+                {
+                    if player_dist_uu.is_some_and(|d| d <= CLAPTRAP_RESUME_PLAYER_DIST_UU) {
+                        actor.midleg_checkin_remaining_sec = 0.0;
+                        actor.midleg_checkin_done_this_stretch = false;
+                    } else if actor.midleg_checkin_remaining_sec > 0.0 {
+                        actor.midleg_checkin_remaining_sec =
+                            (actor.midleg_checkin_remaining_sec - dt).max(0.0);
+                        cooked_midleg_waiting = actor.midleg_checkin_remaining_sec > 0.0;
+                    } else if !actor.midleg_checkin_done_this_stretch
+                        && player_dist_uu
+                            .is_some_and(|d| d > CLAPTRAP_COOKED_MIDLEG_CHECKIN_DIST_UU)
+                    {
+                        actor.midleg_checkin_done_this_stretch = true;
+                        actor.midleg_checkin_remaining_sec = CLAPTRAP_MIDLEG_CHECKIN_SEC;
+                        cooked_midleg_waiting = true;
+                    }
+                } else if !is_claptrap || actor.move_waypoints_uu.is_empty() || claptrap_is_blind {
+                    actor.midleg_checkin_remaining_sec = 0.0;
+                }
                 let waiting_at_rendezvous = is_claptrap
                     && self.mode == MapMode::Chapter1Glacial
                     && self.glacial_waiting_at_rendezvous
@@ -11435,7 +11495,7 @@ impl EarlyCampaignController {
                     });
                 if claptrap_front_door_scanning || claptrap_in_opening || waiting_for_eye_return {
                     actor.waiting_for_player = false;
-                } else if player_too_far || waiting_at_rendezvous {
+                } else if player_too_far || cooked_midleg_waiting || waiting_at_rendezvous {
                     actor.waiting_for_player = true;
                     if player_pos_valid {
                         actor.yaw_rad =
@@ -11449,7 +11509,17 @@ impl EarlyCampaignController {
                     let move_speed = if let Some(patrol_speed) = actor.patrol_speed_uu_per_sec {
                         patrol_speed
                     } else if is_claptrap {
-                        CLAPTRAP_MOVE_SPEED_UU_PER_SEC
+                        if claptrap_is_blind {
+                            CLAPTRAP_MOVE_SPEED_UU_PER_SEC
+                        } else if on_cooked_escort_leg && actor.midleg_checkin_done_this_stretch {
+                            CLAPTRAP_ESCORT_ADVANCE_SPEED_UU_PER_SEC
+                        } else if player_dist_uu
+                            .is_some_and(|d| d > CLAPTRAP_ESCORT_SLOWDOWN_DIST_UU)
+                        {
+                            CLAPTRAP_ESCORT_TRAILING_SPEED_UU_PER_SEC
+                        } else {
+                            CLAPTRAP_ESCORT_CLOSE_SPEED_UU_PER_SEC
+                        }
                     } else {
                         210.0
                     };
@@ -11543,10 +11613,6 @@ impl EarlyCampaignController {
 
                 let is_rummaging_claptrap =
                     claptrap_ch1_rummaging && is_claptrap && !moving;
-                let claptrap_is_blind = is_claptrap
-                    && self.claptrap_blinded
-                    && (self.mode != MapMode::Chapter1Glacial
-                        || !self.save.has_story_flag(FLAG_CLAPTRAP_EYE_RETURNED));
                 if !moving
                     && !waiting_at_closed_door
                     && !claptrap_front_door_scanning
@@ -11653,7 +11719,24 @@ impl EarlyCampaignController {
                         StoryAnimRole::Wave | StoryAnimRole::Talk | StoryAnimRole::IntroSpeech
                     ) && prev_role != actor.anim_role;
                     let started_waiting = !prev_waiting && actor.waiting_for_player;
-                    if entered_gesture || started_waiting {
+                    if actor.waiting_for_player && !claptrap_is_blind {
+                        actor.beckon_cooldown_sec = if started_waiting {
+                            CLAPTRAP_WAITING_BECKON_INTERVAL_SEC
+                        } else {
+                            (actor.beckon_cooldown_sec - dt.max(0.0)).max(0.0)
+                        };
+                    } else {
+                        actor.beckon_cooldown_sec = 0.0;
+                    }
+                    let periodic_beckon = prev_waiting
+                        && actor.waiting_for_player
+                        && !claptrap_is_blind
+                        && dt > 0.0
+                        && actor.beckon_cooldown_sec <= 0.0;
+                    if periodic_beckon {
+                        actor.beckon_cooldown_sec = CLAPTRAP_WAITING_BECKON_INTERVAL_SEC;
+                    }
+                    if entered_gesture || started_waiting || periodic_beckon {
                         try_emit_claptrap_servo(actor, None, &mut attack_sfx);
                     }
                 }
@@ -12760,7 +12843,16 @@ impl EarlyCampaignController {
             }
             if self.mode == MapMode::Chapter1Glacial
                 && !self.pistol_cabinet_unlocked
-                && item.id.eq_ignore_ascii_case(INTERACTABLE_PISTOL_CABINET)
+                && (item.id.eq_ignore_ascii_case(INTERACTABLE_PISTOL_CABINET)
+                    || item.id.eq_ignore_ascii_case(INTERACTABLE_CLAPTRAP_POWER_SWITCH))
+            {
+                continue;
+            }
+            if self.mode == MapMode::Chapter1Glacial
+                && self.cooked_ch1_anchors.has_rendezvous_gates()
+                && !(self.save.has_story_flag(FLAG_GOT_FIRST_GUN)
+                    || self.save.has_story_flag(FLAG_FIRST_GUN_LOOTED))
+                && item.id.eq_ignore_ascii_case(INTERACTABLE_CLAPTRAP_POWER_SWITCH)
             {
                 continue;
             }
@@ -14842,6 +14934,17 @@ fn bind_matching_story_door(
 
 /// Emits one verified Claptrap servo/foley Wwise cue while respecting the `>= 1.6 s` anti-stacking
 /// cooldown (**UNVERIFIED** cadence).
+fn stamp_claptrap_blind_idle(actors: &mut [ManagedStoryActor]) {
+    if let Some(ct) = actors.iter_mut().find(|a| a.id == "claptrap") {
+        ct.anim_role = StoryAnimRole::BlindIdle;
+        ct.wave_timer_sec = 0.0;
+        ct.talk_timer_sec = 0.0;
+        ct.waiting_for_player = false;
+        ct.midleg_checkin_remaining_sec = 0.0;
+        ct.beckon_cooldown_sec = 0.0;
+    }
+}
+
 fn try_emit_claptrap_servo(
     actor: &mut ManagedStoryActor,
     preferred_event: Option<&'static str>,
@@ -15502,7 +15605,8 @@ mod tests {
             LevelTravelPortalSet::empty(),
         );
 
-        // Progress through pre-ECHO Frame 1 -> Claptrap handover -> pistol -> power switch -> Knuckle Dragger intro & defeat.
+        // Progress through pre-ECHO Frame 1 -> Claptrap handover -> shelter Eye-Rip -> pistol ->
+        // power switch -> Knuckle Dragger intro & defeat.
         let f1 = ctrl.step(0.05, origin, 0.0, &mut doors);
         assert!(f1.hud_bootup.is_none());
         assert!(!ctrl.is_hud_booted());
@@ -15511,19 +15615,16 @@ mod tests {
         assert!(f_handover.hud_bootup.is_some());
         assert!(ctrl.is_hud_booted());
 
-        let cab_pos = ctrl
-            .interactables()
-            .get_by_id(INTERACTABLE_PISTOL_CABINET)
-            .unwrap()
-            .position_uu;
-        let _ = ctrl.interact(cab_pos, [1.0, 0.0, 0.0], &mut doors);
-
-        let sw_pos = ctrl
-            .interactables()
-            .get_by_id(INTERACTABLE_CLAPTRAP_POWER_SWITCH)
-            .unwrap()
-            .position_uu;
-        let _ = ctrl.interact(sw_pos, [1.0, 0.0, 0.0], &mut doors);
+        for _ in 0..220 {
+            let p = ctrl.actor_position("claptrap").unwrap();
+            let _ = ctrl.step(0.1, p, 0.0, &mut doors);
+            if ctrl.is_pistol_cabinet_unlocked() { break; }
+        }
+        assert!(ctrl.is_pistol_cabinet_unlocked());
+        let cab_pos = ctrl.interactables().get_by_id(INTERACTABLE_PISTOL_CABINET).unwrap().position_uu;
+        let _ = ctrl.interact(cab_pos, [1.0, 0.0, 0.0], &mut doors).expect("loot pistol");
+        let sw_pos = ctrl.interactables().get_by_id(INTERACTABLE_CLAPTRAP_POWER_SWITCH).unwrap().position_uu;
+        let _ = ctrl.interact(sw_pos, [1.0, 0.0, 0.0], &mut doors).expect("flip switch");
 
         let f_kd = ctrl.step(0.05, sw_pos, 0.0, &mut doors);
         let kd_pos = f_kd
@@ -20219,13 +20320,18 @@ mod tests {
         )
         .with_cooked_chapter1_anchors(anchors);
 
-        // 1. Cabinet MUST start disabled/unusable BEFORE Eye-Rip completes!
+        // 1. Cabinet & power switch MUST start disabled/unusable BEFORE Eye-Rip completes!
         let _ = ctrl.step(0.05, origin, 0.0, &mut doors);
         assert!(!ctrl.is_pistol_cabinet_unlocked());
         assert!(
             ctrl.interact([cab_pos[0] - 40.0, 0.0, 0.0], [1.0, 0.0, 0.0], &mut doors)
                 .is_none(),
             "Ep1_WeaponLocker must be disabled before Eye-Rip ambush completes"
+        );
+        assert!(
+            ctrl.interact([sw_pos[0] - 40.0, sw_pos[1], 0.0], [1.0, 0.0, 0.0], &mut doors)
+                .is_none(),
+            "Power switch must be disabled before Eye-Rip ambush completes"
         );
 
         // 2. Skip opening, escort Claptrap through Front Door into shelter stage -> Eye-Rip starts!
@@ -20295,6 +20401,21 @@ mod tests {
         assert!(blinded_after_8_2, "ToggleEyeOff at 8.20 s must blind Claptrap");
         assert!(ctrl.active_eye_rip_cutscene().is_none(), "Eye-Rip finishes at 12.0 s");
         assert!(ctrl.is_pistol_cabinet_unlocked(), "cabinet must unlock once Eye-Rip finishes");
+        // Immediately after Eye-Rip (and on blinded save reload), Claptrap stays in BlindIdle.
+        assert_eq!(
+            ctrl.actors.iter().find(|a| a.id == "claptrap").unwrap().anim_role,
+            StoryAnimRole::BlindIdle
+        );
+        let rel = EarlyCampaignController::for_map(
+            "Glacial_P",
+            origin,
+            ctrl.save_state().clone(),
+            LevelTravelPortalSet::empty(),
+        );
+        assert_eq!(
+            rel.actors.iter().find(|a| a.id == "claptrap").unwrap().anim_role,
+            StoryAnimRole::BlindIdle
+        );
 
         // 4. Open cabinet -> completes `MY FIRST GUN` with MissionFanfareKind::Completed + XP + Cash
         //    + Starter Pistol, and starts `BLINDSIDED`!
@@ -23351,5 +23472,52 @@ mod tests {
                 .any(|d| d.event_name.as_deref() == Some(VO_SANCTUARY_FIRST_ARRIVAL)),
             "Sanctuary first-arrival bark must NOT replay after save/reload"
         );
+    }
+
+    #[test]
+    fn p5_12_pacing_hysteresis_cooked_checkin_and_switch_gating() {
+        let (o, mut d) = ([0.0; 3], DoorsState::empty());
+        let ct_of = |f: &EarlyCampaignFrameOutput| f.actors.iter().find(|a| a.id == "claptrap").unwrap().clone();
+        // 1. Open escort hysteresis (>750 pause, 600 deadband + periodic beckon, <=520 smooth resume).
+        let mut oc = EarlyCampaignController::for_map("Glacial_P", o, CampaignSaveState::new_game_opening(), LevelTravelPortalSet::empty())
+            .with_cooked_chapter1_anchors(CookedChapter1Anchors { claptrap_hub: Some([2_400.0, 0.0, 0.0]), ..Default::default() });
+        let ct0 = oc.actor_position("claptrap").unwrap();
+        let _ = oc.step(0.05, ct0, 0.0, &mut d);
+        let p = (0..120).find_map(|_| { let c = ct_of(&oc.step(0.1, ct0, 0.0, &mut d)); (c.anim_role == StoryAnimRole::Wave).then_some(c.feet_pos_uu) }).unwrap();
+        assert!(p[0] - ct0[0] > 740.0 && p[0] - ct0[0] < 830.0);
+        let mut bk = 0usize;
+        for _ in 0..70 {
+            let f = oc.step(0.1, [p[0] - 600.0, 0.0, 0.0], 0.0, &mut d);
+            let c = ct_of(&f);
+            assert!(c.anim_role == StoryAnimRole::Wave && c.feet_pos_uu == p);
+            bk += f.world_sfx_events.iter().filter(|s| CLAPTRAP_SERVO_POOL.contains(&s.event_name)).count();
+        }
+        assert!(bk >= 1);
+        let r = ct_of(&oc.step(0.1, [p[0] - 480.0, 0.0, 0.0], 0.0, &mut d));
+        assert!(r.anim_role == StoryAnimRole::Move && r.feet_pos_uu[0] > p[0] && r.feet_pos_uu[0] < p[0] + 40.0);
+        // 2. Cooked escort mid-leg beckon (>850), catch-up cancel/re-arm (<=520), rendezvous wait,
+        //    and power switch stays gated on cooked escort until starter pistol is looted.
+        let r1 = [3_200.0, 0.0, 0.0];
+        let mut g = [None; Chapter1RendezvousRole::COUNT];
+        g[Chapter1RendezvousRole::SnowfieldRidge1.index()] = Some(CookedRendezvousGate {
+            role: Chapter1RendezvousRole::SnowfieldRidge1,
+            trigger: CookedTriggerShape::Aabb { min_uu: [r1[0] - 200.0, -200.0, -100.0], max_uu: [r1[0] + 200.0, 200.0, 200.0] },
+            secondary_trigger: None, claptrap_wait_node_uu: r1, claptrap_action_node_uu: None,
+        });
+        let mut cc = EarlyCampaignController::for_map("Glacial_P", o, CampaignSaveState::new_game_opening(), LevelTravelPortalSet::empty())
+            .with_cooked_chapter1_anchors(CookedChapter1Anchors { rendezvous_gates: g, ..Default::default() });
+        let _ = cc.step(0.05, o, 0.0, &mut d);
+        let sw = cc.interactables().get_by_id(INTERACTABLE_CLAPTRAP_POWER_SWITCH).unwrap().position_uu;
+        assert!(cc.interact(sw, [1.0, 0.0, 0.0], &mut d).is_none());
+        cc.skip_opening_cinematic();
+        let cp = (0..80).find_map(|_| { let c = ct_of(&cc.step(0.1, o, 0.0, &mut d)); (c.anim_role == StoryAnimRole::Wave && c.feet_pos_uu[0] < 1_200.0).then_some(c.feet_pos_uu) }).unwrap();
+        let pu = [cp[0] - 300.0, 0.0, 0.0];
+        assert_eq!(ct_of(&cc.step(0.1, pu, 0.0, &mut d)).anim_role, StoryAnimRole::Move);
+        assert!((0..80).any(|_| { let c = ct_of(&cc.step(0.1, pu, 0.0, &mut d)); c.anim_role == StoryAnimRole::Wave && c.feet_pos_uu[0] < 2_400.0 }));
+        for _ in 0..160 { let _ = cc.step(0.1, pu, 0.0, &mut d); }
+        let ce = ct_of(&cc.step(0.1, pu, 0.0, &mut d));
+        assert!(xy_dist_sq(ce.feet_pos_uu, r1).is_some_and(|x| x <= 625.0) && ce.anim_role == StoryAnimRole::Wave);
+        cc.pistol_cabinet_unlocked = true;
+        assert!(cc.interact(sw, [1.0, 0.0, 0.0], &mut d).is_none(), "cooked switch requires pistol");
     }
 }

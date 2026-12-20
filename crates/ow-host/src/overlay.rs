@@ -190,8 +190,12 @@ const DAMAGE_ARC_SHIELD_CORE_RGB: [u8; 3] = [168, 236, 255];
 const MAX_XP_POPUPS: usize = 12;
 #[cfg(test)]
 const XP_POPUP_BG_RGB: [u8; 3] = [10, 18, 28];
-const XP_POPUP_CYAN_RGB: [u8; 3] = [76, 218, 248];
-const XP_POPUP_GOLD_RGB: [u8; 3] = [252, 214, 68];
+/// Pure white XP gain glyph color confirmed live in `ORACLE-LIVE-1`
+/// (`ref_xp_popup.png` & `ref_xp_popup_t2.png`: `"250xp"` in white `#FFFFFF` with crisp dark outline).
+const XP_POPUP_WHITE_RGB: [u8; 3] = [255, 255, 255];
+/// Cyan XP-bar pulse accent color aligned with `ref_xp_popup.png` / `ref_xp_popup_t3.png` XP bar
+/// absorption glow.
+const XP_POPUP_CYAN_RGB: [u8; 3] = [102, 236, 255];
 const LEVEL_UP_BG_RGB: [u8; 3] = [28, 18, 6];
 const LEVEL_UP_GOLD_RGB: [u8; 3] = [255, 204, 48];
 const LEVEL_UP_ORANGE_RGB: [u8; 3] = [248, 128, 24];
@@ -4131,27 +4135,32 @@ fn push_xp_and_level_up_above_into(
     let start_len = out.len();
     out.reserve(popups.len().min(MAX_XP_POPUPS) * 40 + if level_up.is_some() { 160 } else { 0 });
 
-    // 1. Floating `+XP` popups rising gently near bottom-center XP bar (lifted above active
-    //    subtitle banner when present so `+XP` never collides with dialogue text). Renders clean
-    //    shadowed floating text with zero dark pill background box (**UNVERIFIED** host layout).
-    let xp_scale = (1.75 * vp_scale).clamp(1.0, 2.6);
+    // 1. Live-matched `<N>xp` callout (fallback when Scaleform `UI_HUD.HUD` is absent):
+    //    Confirmed live in `ORACLE-LIVE-1` (`ref_xp_popup.png`, `ref_xp_popup_t2.png`,
+    //    `ref_xp_popup_t3.png`, `glacial_world_truth.json` `xp_trace`):
+    //    - Text format is `"<N>xp"` (no `+` prefix, no space; digits + shorter lowercase-height `xp`).
+    //    - Color is pure white `#FFFFFF` with crisp dark outline (zero dark pill background box),
+    //      picking up a cyan XP-bar pulse tint as it enters the bottom-center XP bar (`t >= 0.84`).
+    //    - Motion: elastic pop just below crosshair (`y ≈ 53.5%`), holds across `t = 0.0..=0.50`,
+    //      swoops downward into the XP bar (`y ≈ 85.5%`) across `t = 0.50..=0.86`, and fades out
+    //      across `t = 0.86..=1.0`. Clamps cleanly above `subtitle_top_y` when a subtitle is shown.
+    let xp_scale = (2.0 * vp_scale).clamp(1.0, 2.8);
     let xp_glyph_h = 7.0 * xp_scale;
     let xp_pad_y = 4.0 * vp_scale;
     let xp_row_h = xp_glyph_h + xp_pad_y * 2.0;
-    let xp_rise_max = 38.0 * vp_scale;
-    let mut xp_base_y = (h * 0.875).min(h - xp_row_h - 6.0).max(0.0);
+    let mut y_end = (h * 0.855).min(h - xp_row_h - 6.0).max(4.0);
     if let Some(sub_y0) = subtitle_top_y
         && sub_y0.is_finite()
     {
-        let cleared = (sub_y0 - xp_row_h - 10.0 * vp_scale).max(4.0);
-        xp_base_y = xp_base_y.min(cleared);
+        let cleared = (sub_y0 - xp_row_h - 8.0 * vp_scale).max(4.0);
+        y_end = y_end.min(cleared);
     }
+    let y_start = (h * 0.535).clamp(4.0, y_end);
 
-    // Collect valid visible popups and order bottom-to-top (smallest rise / newest first) so
-    // older popups always stack strictly above newer ones with zero vertical overlap regardless
-    // of staggered `(age_a, age_b)` combinations or input slice order (lane L6-4; AI-assisted
-    // (Antigravity / Gemini 4 Neon); UNVERIFIED host layout).
-    let mut visible: Vec<(usize, u32, f32, u8)> = Vec::with_capacity(popups.len().min(MAX_XP_POPUPS));
+    // Collect valid visible popups and order bottom-to-top (largest `raw_y` / oldest first) so
+    // older popups closer to the XP bar claim lower slots and newer popups stack strictly above
+    // with zero vertical overlap regardless of staggered ages or input slice order.
+    let mut visible: Vec<(usize, u32, f32, f32, u8)> = Vec::with_capacity(popups.len().min(MAX_XP_POPUPS));
     for (idx, popup) in popups.iter().enumerate() {
         if visible.len() >= MAX_XP_POPUPS {
             break;
@@ -4166,24 +4175,34 @@ fn push_xp_and_level_up_above_into(
             continue;
         }
         let t = (popup.age_s / popup.max_age_s).clamp(0.0, 1.0);
-        let fade = if t <= 0.65 {
+        let fade = if t <= 0.86 {
             1.0
         } else {
-            ((1.0 - t) / 0.35).clamp(0.0, 1.0)
+            ((1.0 - t) / 0.14).clamp(0.0, 1.0)
         };
         let text_a = scale_alpha(255, fade);
         if text_a == 0 {
             continue;
         }
-        let rise = xp_rise_max * (t * (2.0 - t));
-        visible.push((idx, popup.xp_amount, rise, text_a));
+        let raw_y = if t <= 0.50 {
+            y_start
+        } else if t <= 0.86 {
+            let u = ((t - 0.50) / 0.36).clamp(0.0, 1.0);
+            y_start + (y_end - y_start) * (u * u)
+        } else {
+            y_end
+        };
+        visible.push((idx, popup.xp_amount, t, raw_y, text_a));
     }
-    visible.sort_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
+    visible.sort_by(|a, b| {
+        b.3.total_cmp(&a.3)
+            .then_with(|| b.2.total_cmp(&a.2))
+            .then_with(|| a.0.cmp(&b.0))
+    });
 
-    let xp_gap = 4.0 * vp_scale;
+    let xp_gap = 6.0 * vp_scale;
     let mut last_top_y: Option<f32> = None;
-    for (_idx, xp_amount, rise, text_a) in visible {
-        let raw_py0 = xp_base_y - rise;
+    for (_idx, xp_amount, t, raw_py0, text_a) in visible {
         let py0 = match last_top_y {
             None => raw_py0.max(4.0),
             Some(prev_top) => {
@@ -4197,20 +4216,57 @@ fn push_xp_and_level_up_above_into(
         let py1 = (py0 + xp_row_h).min(h - 2.0);
         last_top_y = Some(py0);
 
-        let num_part = format!("+{xp_amount}");
-        let suffix_part = " XP";
-        let num_chars = num_part.chars().count();
-        let total_chars = num_chars + suffix_part.len();
-        let total_w = (total_chars as f32) * 6.0 * xp_scale - xp_scale;
+        // Live `xp_trace` elastic pop across F2..F9 (`t < 0.14`: scales smoothly up then settles).
+        let pop_scale = if t < 0.14 {
+            let phase = (t / 0.14).clamp(0.0, 1.0);
+            let bump = 4.0 * phase * (1.0 - phase);
+            1.0 + 0.18 * bump
+        } else if t > 0.50 {
+            let shrink = ((t - 0.50) / 0.36).clamp(0.0, 1.0);
+            1.0 - 0.15 * shrink
+        } else {
+            1.0
+        };
+        let num_scale = (xp_scale * pop_scale).clamp(1.0, 3.2);
+        let suffix_scale = (num_scale * 0.78).max(1.0);
+        let num_part = format!("{xp_amount}");
+        let suffix_part = "XP";
+        let num_w = text_width_5x7(&num_part, num_scale);
+        let suffix_w = text_width_5x7(suffix_part, suffix_scale);
+        let kerning_gap = (num_scale * 0.7).clamp(1.0, 2.5);
+        let total_w = num_w + kerning_gap + suffix_w;
+        let num_h = 7.0 * num_scale;
+        let suffix_h = 7.0 * suffix_scale;
 
-        let cyan_col = [XP_POPUP_CYAN_RGB[0], XP_POPUP_CYAN_RGB[1], XP_POPUP_CYAN_RGB[2], text_a];
-        let gold_col = [XP_POPUP_GOLD_RGB[0], XP_POPUP_GOLD_RGB[1], XP_POPUP_GOLD_RGB[2], text_a];
+        let fg_rgb = if t >= 0.84 {
+            XP_POPUP_CYAN_RGB
+        } else {
+            XP_POPUP_WHITE_RGB
+        };
+        let fg_col = [fg_rgb[0], fg_rgb[1], fg_rgb[2], text_a];
+        let outline_col = [
+            DAMAGE_SHADOW_RGB[0],
+            DAMAGE_SHADOW_RGB[1],
+            DAMAGE_SHADOW_RGB[2],
+            scale_alpha(235, f32::from(text_a) / 255.0),
+        ];
 
         let tx = ((w - total_w) * 0.5).clamp(4.0, (w - total_w - 4.0).max(4.0));
-        let ty = py0 + ((py1 - py0) - xp_glyph_h) * 0.5;
-        push_shadowed_bitmap_text(out, tx, ty, xp_scale, &num_part, gold_col);
-        let suffix_x = tx + (num_chars as f32) * 6.0 * xp_scale;
-        push_shadowed_bitmap_text(out, suffix_x, ty, xp_scale, suffix_part, cyan_col);
+        let ty = py0 + ((py1 - py0) - num_h) * 0.5;
+        let sx = tx + num_w + kerning_gap;
+        let sy = ty + (num_h - suffix_h);
+        let outline_off = (num_scale * 0.55).clamp(1.0, 2.0);
+        for (ox, oy) in [
+            (-outline_off, 0.0),
+            (outline_off, 0.0),
+            (0.0, -outline_off),
+            (0.0, outline_off),
+        ] {
+            push_bitmap_text(out, tx + ox, ty + oy, num_scale, &num_part, outline_col);
+            push_bitmap_text(out, sx + ox, sy + oy, suffix_scale, suffix_part, outline_col);
+        }
+        push_bitmap_text(out, tx, ty, num_scale, &num_part, fg_col);
+        push_bitmap_text(out, sx, sy, suffix_scale, suffix_part, fg_col);
     }
 
     // 2. Celebratory golden-orange "LEVEL UP! — LEVEL {N}" banner across upper-center screen.
@@ -5966,11 +6022,16 @@ fn push_boss_intro_card_into(out: &mut Vec<Rect>, width: u32, height: u32, view:
         ));
     }
 
-    // 2. Iconic widescreen cinematic letterbox bars (100% opaque solid matte black) with theme accent rules.
+    // 2. Iconic widescreen cinematic letterbox bars (100% opaque solid matte black) with theme
+    //    accent rules and crisp white inner tick (aligned with `hud_movie.rs` & cooked
+    //    `Prop_TitleCard_02`; `ORACLE-LIVE-1` `ref_kd_intro.png` captured live revisit combat
+    //    showing `01 Knuckle Dragger` overhead nameplate rather than the one-shot Chapter 1
+    //    Matinee splash, so title-card framing remains **UNVERIFIED** live).
     let bar_h_max = h * 0.18;
     let bar_h_full = (h * BOSS_BAR_FRACTION).clamp(14.0_f32.min(bar_h_max), bar_h_max);
     let bar_h = (bar_h_full * choreo.bar_slide).clamp(0.0, h * 0.22);
-    let rule_h = (2.5 * vp_scale).clamp(1.0, 4.5);
+    let rule_h = (3.0 * vp_scale).clamp(1.0, 4.5);
+    let tick_h = (1.5 * vp_scale).clamp(0.8, 2.5);
     if bar_h >= 1.0 {
         out.push(Rect::new(0.0, 0.0, w, bar_h, bar_ink_col));
         out.push(Rect::new(0.0, h - bar_h, w, h, bar_ink_col));
@@ -5978,6 +6039,12 @@ fn push_boss_intro_card_into(out: &mut Vec<Rect>, width: u32, height: u32, view:
             let eff_rule = rule_h.min(bar_h);
             out.push(Rect::new(0.0, bar_h - eff_rule, w, bar_h, bar_rule_col));
             out.push(Rect::new(0.0, h - bar_h, w, h - bar_h + eff_rule, bar_rule_col));
+            let tick_a = scale_alpha(216, choreo.bg_alpha);
+            if bar_h > eff_rule + tick_h && tick_a > 0 {
+                let tick_col = [255, 255, 255, tick_a];
+                out.push(Rect::new(0.0, bar_h - eff_rule - tick_h, w, bar_h - eff_rule, tick_col));
+                out.push(Rect::new(0.0, h - bar_h + eff_rule, w, h - bar_h + eff_rule + tick_h, tick_col));
+            }
         }
     }
 
@@ -8402,10 +8469,12 @@ mod tests {
         assert!(rects_xp_and_level_up(1280, 720, &bad_popups, Some(&hidden_lu)).is_empty());
         assert!(rects_xp_and_level_up(0, 720, &[XpPopupEntry { xp_amount: 50, age_s: 0.1, max_age_s: 1.5 }], None).is_empty());
 
-        // `+XP` popup sits near bottom-center, rises gently as age_s increases, and fades near max_age_s.
-        let fresh = XpPopupEntry { xp_amount: 240, age_s: 0.05, max_age_s: 1.5 };
-        let mid = XpPopupEntry { xp_amount: 240, age_s: 0.75, max_age_s: 1.5 };
-        let late = XpPopupEntry { xp_amount: 240, age_s: 1.35, max_age_s: 1.5 };
+        // Live-matched `<N>xp` callout (`ORACLE-LIVE-1` `ref_xp_popup.png`/`t2`/`t3` & `xp_trace`):
+        // starts below screen center (`y ≈ 385`), holds white with crisp outline, swoops downward
+        // toward bottom-center XP bar (`y ≈ 616`), and fades with cyan bar-absorption tint after 0.86.
+        let fresh = XpPopupEntry { xp_amount: 250, age_s: 0.05, max_age_s: 1.5 };
+        let mid = XpPopupEntry { xp_amount: 250, age_s: 1.08, max_age_s: 1.5 }; // t = 0.72 (mid-swoop)
+        let late = XpPopupEntry { xp_amount: 250, age_s: 1.38, max_age_s: 1.5 }; // t = 0.92 (bar absorb + fade)
 
         let r_fresh = rects_xp_and_level_up(1280, 720, &[fresh], None);
         let r_mid = rects_xp_and_level_up(1280, 720, &[mid], None);
@@ -8413,27 +8482,36 @@ mod tests {
         for rs in [&r_fresh, &r_mid, &r_late] {
             assert!(rs.len() > 15);
             assert_valid_overlay_bounds(rs, 1280, 720);
-            assert!(rs.iter().any(|r| [r.srgb[0], r.srgb[1], r.srgb[2]] == XP_POPUP_GOLD_RGB));
-            assert!(rs.iter().any(|r| [r.srgb[0], r.srgb[1], r.srgb[2]] == XP_POPUP_CYAN_RGB));
+            assert!(rs.iter().any(|r| [r.srgb[0], r.srgb[1], r.srgb[2]] == DAMAGE_SHADOW_RGB));
         }
+        assert!(r_fresh.iter().any(|r| [r.srgb[0], r.srgb[1], r.srgb[2]] == XP_POPUP_WHITE_RGB));
+        assert!(r_mid.iter().any(|r| [r.srgb[0], r.srgb[1], r.srgb[2]] == XP_POPUP_WHITE_RGB));
+        assert!(r_late.iter().any(|r| [r.srgb[0], r.srgb[1], r.srgb[2]] == XP_POPUP_CYAN_RGB));
         let (fx, fy) = centroid_of(&r_fresh, |_| true);
         let (_, my) = centroid_of(&r_mid, |_| true);
         let (_, ly) = centroid_of(&r_late, |_| true);
-        assert!((fx - 640.0).abs() < 4.0 && fy > 560.0, "expected bottom-center XP popup, got ({fx}, {fy})");
-        assert!(my < fy - 8.0 && ly < my - 2.0, "XP popup must rise gently over lifetime");
+        assert!(
+            (fx - 640.0).abs() < 6.0 && (370.0..430.0).contains(&fy),
+            "expected fresh XP popup just below screen center, got ({fx:?}, {fy:?})"
+        );
+        assert!(
+            my > fy + 40.0 && ly > my + 40.0,
+            "XP popup must swoop downward toward the bottom XP bar (fy={fy:?}, my={my:?}, ly={ly:?})"
+        );
         let max_a = |rs: &[Rect]| rs.iter().map(|r| r.srgb[3]).max().unwrap_or(0);
         assert_eq!(max_a(&r_fresh), 255);
+        assert_eq!(max_a(&r_mid), 255);
         assert!(max_a(&r_late) > 0 && max_a(&r_late) < 255, "late XP popup must fade smoothly");
 
-        // When a bottom subtitle is active, `+XP` popups shift cleanly above `subtitle_top_y`.
-        let sub_top = 580.0_f32;
-        let r_cleared = rects_xp_and_level_up_above(1280, 720, &[fresh], None, Some(sub_top));
+        // When a bottom subtitle is active, XP popups stay cleanly above `subtitle_top_y`.
+        let sub_top = 560.0_f32;
+        let r_cleared = rects_xp_and_level_up_above(1280, 720, &[late], None, Some(sub_top));
         assert!(!r_cleared.is_empty());
         assert_valid_overlay_bounds(&r_cleared, 1280, 720);
         let max_y1 = r_cleared.iter().map(|r| r.y1).fold(0.0_f32, f32::max);
         assert!(
             max_y1 < sub_top,
-            "XP popup bottom ({max_y1}) must clear active subtitle top ({sub_top})"
+            "XP popup bottom ({max_y1:?}) must clear active subtitle top ({sub_top:?})"
         );
 
         // Golden-orange "LEVEL UP!" banner across upper-center; skill_point_awarded adds "+1 SKILL POINT".

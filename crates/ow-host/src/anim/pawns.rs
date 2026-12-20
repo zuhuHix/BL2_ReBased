@@ -1333,7 +1333,7 @@ impl ElementalAuraState {
             let flicker =
                 0.78 + 0.22 * (0.65 * sin_f64(t * 23.0) + 0.35 * sin_f64(t * 41.0));
             let s = 1.15 * flicker * fade;
-            let rgb = [1.35 * flicker, 0.42 * flicker, 0.06 * flicker];
+            let rgb = [1.35 * flicker * fade, 0.42 * flicker * fade, 0.06 * flicker * fade];
             for k in 0..3 {
                 dot_rgb[k] += rgb[k] * s;
             }
@@ -1354,9 +1354,9 @@ impl ElementalAuraState {
             };
             let s = 1.20 * amp * fade;
             let rgb = if crackle_spike {
-                [0.95, 1.18, 1.68]
+                [0.95 * fade, 1.18 * fade, 1.68 * fade]
             } else {
-                [0.42 * amp, 0.84 * amp, 1.55 * amp]
+                [0.42 * amp * fade, 0.84 * amp * fade, 1.55 * amp * fade]
             };
             for k in 0..3 {
                 dot_rgb[k] += rgb[k] * s;
@@ -1372,7 +1372,7 @@ impl ElementalAuraState {
             let fade = tail(self.corrosive_remaining_s);
             let bubble = 0.76 + 0.24 * (0.60 * sin_f64(t * 11.5) + 0.40 * cos_f64(t * 19.0));
             let s = 1.10 * bubble * fade;
-            let rgb = [0.32 * bubble, 1.38 * bubble, 0.14 * bubble];
+            let rgb = [0.32 * bubble * fade, 1.38 * bubble * fade, 0.14 * bubble * fade];
             for k in 0..3 {
                 dot_rgb[k] += rgb[k] * s;
             }
@@ -1394,23 +1394,28 @@ impl ElementalAuraState {
         };
 
         // Slag coating carries BL2's iconic saturated glowing purple intensity and remains clearly
-        // purple even when paired with Burn/Shock/Corrosive DoTs (**UNVERIFIED**).
+        // purple even when paired with Burn/Shock/Corrosive DoTs, ramping smoothly down across its
+        // final fade tail (or handing off smoothly to any still-active DoT; **UNVERIFIED**).
         let (final_rgb, final_strength, dominant) = if self.slag_remaining_s > 0.0 {
             let fade = tail(self.slag_remaining_s);
             let shimmer = 0.90 + 0.10 * sin_f64(t * 7.5);
             let slag_strength = 1.55 * shimmer * fade;
             let slag_rgb = [0.98 * shimmer, 0.14 * shimmer, 1.72 * shimmer];
             if let Some(d_rgb) = dot_norm {
-                // Keep Slag purple unmistakably dominant (70%) while letting DoT color show (30%).
+                // Keep Slag purple unmistakably dominant (70% at full strength) while handing off
+                // smoothly to the active DoT during Slag's final fade tail.
+                let w_slag = 0.70 * fade;
+                let w_dot = 1.0 - w_slag;
                 let blended = [
-                    0.70 * slag_rgb[0] + 0.30 * d_rgb[0],
-                    0.70 * slag_rgb[1] + 0.30 * d_rgb[1],
-                    0.70 * slag_rgb[2] + 0.30 * d_rgb[2],
+                    w_slag * slag_rgb[0] + w_dot * d_rgb[0],
+                    w_slag * slag_rgb[1] + w_dot * d_rgb[1],
+                    w_slag * slag_rgb[2] + w_dot * d_rgb[2],
                 ];
-                let strength = slag_strength.max(dot_max_strength) * 1.12;
+                let strength = slag_strength.max(dot_max_strength) * (1.0 + 0.12 * fade);
                 (blended, strength, Some(ElementalAuraKind::Slag))
             } else {
-                (slag_rgb, slag_strength, Some(ElementalAuraKind::Slag))
+                let faded_rgb = [slag_rgb[0] * fade, slag_rgb[1] * fade, slag_rgb[2] * fade];
+                (faded_rgb, slag_strength, Some(ElementalAuraKind::Slag))
             }
         } else if let Some(d_rgb) = dot_norm {
             (d_rgb, dot_max_strength, best_dot.map(|(k, _)| k))
@@ -1601,7 +1606,6 @@ pub fn apply_hit_stagger_to_pose(
     };
 
     let mut locals = pose.locals.clone();
-    let parent_rots = parent_model_rotations(skeleton, &locals);
     let dir_xy = [f64::from(sample.dir_xy[0]), f64::from(sample.dir_xy[1])];
     let angle = f64::from(sample.angle_rad);
     let recoil_mesh = [
@@ -1613,6 +1617,9 @@ pub fn apply_hit_stagger_to_pose(
     let mut applied_recoil = false;
     for (bone_opt, frac) in targets {
         let Some(bone_idx) = bone_opt else { continue };
+        // Recompute parent rotations after each earlier target mutates so descendant bones (e.g.
+        // `Head` under a tilted `Spine`) apply their mesh-space tilt around the exact live axis.
+        let parent_rots = parent_model_rotations(skeleton, &locals);
         let Some(local) = locals.get_mut(bone_idx) else {
             continue;
         };
@@ -1639,8 +1646,8 @@ pub fn apply_hit_stagger_to_pose(
 }
 
 /// Applies a procedural fall-to-ground death collapse transform onto `pose` (`0 -> ~85 deg` tip
-/// around the pawn's root with ground-radius clearance and zero floor sinking below `z = 0`;
-/// **UNVERIFIED** host procedural pose layer).
+/// around the ground contact point directly underneath the pawn's root, with ground-radius
+/// clearance and zero floor sinking below `z = 0`; **UNVERIFIED** host procedural pose layer).
 pub fn apply_death_collapse_to_pose(
     skeleton: &Skeleton,
     pose: &Pose,
@@ -1655,12 +1662,16 @@ pub fn apply_death_collapse_to_pose(
 
     let mut locals = pose.locals.clone();
     let root_rot = normalize(mul(sample.fall_quat, locals[0].rotation)).unwrap_or(locals[0].rotation);
-    let root_trans_rot = rotate(sample.fall_quat, locals[0].translation);
+    // Pivot around the floor contact point `[tx, ty, 0]` beneath the root rather than `[0, 0, 0]`,
+    // so a creature or bandit killed mid-run/lunge with non-zero root XY collapses smoothly onto
+    // the ground right where it died instead of launching upward or sinking underground.
+    let pivot_xy = [locals[0].translation[0], locals[0].translation[1]];
+    let rel_rot = rotate(sample.fall_quat, [0.0, 0.0, locals[0].translation[2]]);
     locals[0].rotation = root_rot;
     locals[0].translation = [
-        root_trans_rot[0],
-        root_trans_rot[1],
-        root_trans_rot[2] + f64::from(sample.root_lift_uu),
+        pivot_xy[0] + rel_rot[0],
+        pivot_xy[1] + rel_rot[1],
+        rel_rot[2] + f64::from(sample.root_lift_uu),
     ];
 
     let collapsed = skeleton.pose_from_locals(locals.clone())?;
@@ -2403,6 +2414,8 @@ impl Pawn {
                 .unwrap_or_else(|| self.skeleton.bind_pose());
             self.death_base_pose = Some(base);
             self.set_enemy_clip(None, 0.0);
+            self.crossfade_from_pose = None;
+            self.crossfade_elapsed_s = 0.0;
             self.pose_state = PawnPoseState::Dead;
             self.visible = true;
         }
@@ -2414,9 +2427,25 @@ impl Pawn {
         self.reaction.apply_elemental_aura(kind, duration_s);
     }
 
-    /// Evaluates this pawn's current elemental / Slag visual aura sample.
+    /// Evaluates this pawn's current elemental / Slag visual aura sample, attenuating cleanly with
+    /// corpse dissolve alpha once dead so dissolving corpses never leave full-brightness glow
+    /// artifacts (**UNVERIFIED** host presentation).
     pub fn elemental_aura_sample(&self) -> ElementalAuraSample {
-        self.reaction.sample_aura()
+        let mut sample = self.reaction.sample_aura();
+        if self.reaction.is_dead() {
+            let alpha = self.corpse_dissolve_alpha().clamp(0.0, 1.0);
+            if alpha <= 0.0 {
+                return ElementalAuraSample::default();
+            }
+            if alpha < 1.0 {
+                for c in &mut sample.emissive_tint_rgb {
+                    *c *= alpha;
+                }
+                sample.emissive_strength *= alpha;
+                sample.particle_burst_due = false;
+            }
+        }
+        sample
     }
 
     /// Current corpse visibility / dissolve alpha in `0.0..=1.0`.
@@ -2425,7 +2454,8 @@ impl Pawn {
     }
 
     /// Sets or clears the active enemy combat clip and playback time, starting a smooth pose crossfade
-    /// whenever the clip kind changes (**UNVERIFIED** host mapping).
+    /// whenever the clip kind changes (including returning from a cooked combat/stagger clip back to
+    /// the AnimTree while alive; **UNVERIFIED** host mapping).
     pub fn set_enemy_clip(&mut self, clip: Option<EnemyAnimClipKind>, clip_time_s: f32) {
         let clean_time = sanitize_clip_time_s(clip_time_s);
         if self.enemy_clip != clip {
@@ -2433,6 +2463,10 @@ impl Pawn {
                 self.crossfade_from_pose = self.last_pose.clone();
                 self.crossfade_elapsed_s = 0.0;
                 self.crossfade_duration_s = next_kind.default_crossfade_s();
+            } else if !self.pose_state.is_dead() && !self.reaction.is_dead() {
+                self.crossfade_from_pose = self.last_pose.clone();
+                self.crossfade_elapsed_s = 0.0;
+                self.crossfade_duration_s = DEFAULT_ENEMY_CLIP_CROSSFADE_S;
             } else {
                 self.crossfade_from_pose = None;
                 self.crossfade_elapsed_s = 0.0;
@@ -2613,12 +2647,30 @@ impl Pawn {
             .skeleton
             .pose_from_locals(locals)
             .map_err(|e| e.to_string())?;
-        let pose = if !self.stagger_driving_clip && self.reaction.stagger.is_active() {
-            let st = self.reaction.sample_stagger();
-            apply_hit_stagger_to_pose(&self.skeleton, &base_pose, &st)
-                .map_err(|e| e.to_string())?
+        if dt_total.is_finite() && dt_total > 0.0 && self.crossfade_from_pose.is_some() {
+            self.crossfade_elapsed_s += dt_total;
+            if self.crossfade_elapsed_s >= self.crossfade_duration_s {
+                self.crossfade_from_pose = None;
+                self.crossfade_elapsed_s = self.crossfade_duration_s;
+            }
+        }
+        let blended_base = if let Some(prev) = &self.crossfade_from_pose {
+            let w = self.crossfade_weight();
+            if w < 1.0 && prev.locals.len() == base_pose.locals.len() {
+                blend_poses(&self.skeleton, prev, &base_pose, f64::from(w))
+                    .map_err(|e| e.to_string())?
+            } else {
+                base_pose
+            }
         } else {
             base_pose
+        };
+        let pose = if !self.stagger_driving_clip && self.reaction.stagger.is_active() {
+            let st = self.reaction.sample_stagger();
+            apply_hit_stagger_to_pose(&self.skeleton, &blended_base, &st)
+                .map_err(|e| e.to_string())?
+        } else {
+            blended_base
         };
         self.last_pose = Some(pose.clone());
         Ok(pose)
@@ -3426,5 +3478,152 @@ mod enemy_clip_tests {
             Some("Attack_ThrowRock_var1")
         );
         assert!(!layer.set_enemy_clip("Map.Missing", Some(EnemyAnimClipKind::Idle), 0.0));
+    }
+
+    #[test]
+    fn hit_stagger_crossfades_smoothly_back_to_anim_tree_without_popping() {
+        let mut pawn = synthetic_combat_pawn(true);
+        // Start in AnimTree mode (`enemy_clip == None`), where Idle_Unarmed places Spine at x ~ 1..4.
+        let before = pawn.advance_steps(1, 0.1).unwrap();
+        let before_x = before.model[1].translation[0];
+        assert!(before_x < 10.0, "AnimTree Idle_Unarmed x={before_x:?}");
+
+        // Trigger cooked Hit_React (`x = 100..105`).
+        assert!(pawn.trigger_hit_stagger([-1.0, 0.0, 0.0], 1.0, false));
+        assert_eq!(pawn.enemy_clip(), Some(EnemyAnimClipKind::HitStagger));
+        let during = pawn.advance_steps(2, 0.1).unwrap();
+        assert!(
+            during.model[1].translation[0] > 90.0,
+            "Hit_React pose must reach ~100 uu, got {:?}",
+            during.model[1].translation[0]
+        );
+
+        // Advance just past 0.24 s (0.20 + 0.06 = 0.26 s): restores AnimTree (`enemy_clip == None`)
+        // AND crossfades smoothly instead of snap-popping straight to x ~ 2 on one frame!
+        let restoring = pawn.advance_steps(1, 0.06).unwrap();
+        assert_eq!(pawn.enemy_clip(), None);
+        assert!(
+            pawn.crossfade_weight() < 0.9,
+            "return from HitStagger to AnimTree must crossfade smoothly, weight={:?}",
+            pawn.crossfade_weight()
+        );
+        let mid_x = restoring.model[1].translation[0];
+        assert!(
+            mid_x > 20.0 && mid_x < 95.0,
+            "crossfade-out midpoint must lie smoothly between Hit_React (~100) and Idle (~2), got {mid_x:?}"
+        );
+
+        // Finish crossfade -> settles cleanly onto AnimTree pose.
+        let settled = pawn.advance_steps(3, 0.1).unwrap();
+        assert!((pawn.crossfade_weight() - 1.0).abs() < 1e-6);
+        assert!(
+            settled.model[1].translation[0] < 10.0,
+            "settled AnimTree pose must return to Idle range, got {:?}",
+            settled.model[1].translation[0]
+        );
+    }
+
+    #[test]
+    fn death_collapse_pivots_under_offset_root_without_floating_or_sinking_corpse() {
+        let id = [0.0, 0.0, 0.0, 1.0];
+        let bones = vec![
+            Bone::new("Root", None, BoneTransform::new(id, [0.0; 3])),
+            Bone::new("Hips", Some(0), BoneTransform::new(id, [0.0, 0.0, 85.0])),
+            Bone::new("Head", Some(1), BoneTransform::new(id, [0.0, 0.0, 80.0])),
+        ];
+        let v = |p: [f32; 3], i: usize| {
+            SkinVertex::new(p, [0.0, 0.0], i, vec![Influence::new(1, 1.0)])
+        };
+        let mesh = SkeletalMesh::new(
+            bones,
+            vec![v([0.0, 0.0, 0.0], 0), v([10.0, 0.0, 80.0], 1), v([0.0, 10.0, 165.0], 2)],
+            vec![0, 1, 2],
+            vec![SkinSection::new(0, 0, 1)],
+            vec!["SynthMat".into()],
+        );
+        let skel = Skeleton::new(&mesh).unwrap();
+        // Simulate a pawn mid-lunge whose root shifted +60 uu horizontally in X before dying.
+        let offset_locals = vec![
+            Local { rotation: [0.0, 0.0, 0.0, 1.0], translation: [60.0, -25.0, 0.0] },
+            Local { rotation: [0.0, 0.0, 0.0, 1.0], translation: [0.0, 0.0, 85.0] },
+            Local { rotation: [0.0, 0.0, 0.0, 1.0], translation: [0.0, 0.0, 80.0] },
+        ];
+        let lunge_pose = skel.pose_from_locals(offset_locals).unwrap();
+
+        let mut death = DeathCollapseState::with_timings(0.55, 2.0, 1.0);
+        assert!(death.trigger_death_collapse([-1.0, 0.0, 0.0]));
+        let settled = death.tick(1.0);
+        let collapsed = apply_death_collapse_to_pose(&skel, &lunge_pose, &settled).unwrap();
+
+        // Root must stay at death XY [60, -25] and rest at ground radius (~12.8 uu), NEVER launched
+        // +60 uu into the air or sunk below z = 0!
+        assert!((collapsed.model[0].translation[0] - 60.0).abs() < 1e-3);
+        assert!((collapsed.model[0].translation[1] - (-25.0)).abs() < 1e-3);
+        assert!(
+            collapsed.model[0].translation[2] >= 0.0 && collapsed.model[0].translation[2] <= 20.0,
+            "offset-root collapsed corpse must rest on ground without floating or sinking, rootZ={:?}",
+            collapsed.model[0].translation[2]
+        );
+        for (idx, m) in collapsed.model.iter().enumerate() {
+            assert!(
+                m.translation[2] >= -1e-6 && m.translation[2] < 40.0,
+                "collapsed bone {idx} must rest near ground plane, got z={:?}",
+                m.translation[2]
+            );
+        }
+    }
+
+    #[test]
+    fn elemental_aura_fades_rgb_smoothly_in_tail_and_attenuates_on_corpse_dissolve() {
+        // 1. Solo Slag RGB fades monotonically toward zero across the final 0.35 s tail.
+        let mut slag = ElementalAuraState::new();
+        slag.apply(ElementalAuraKind::Slag, 1.0);
+        let full = slag.tick(0.5); // 0.5 s remaining -> fade = 1.0
+        let tail_hi = slag.tick(0.325); // 0.175 s remaining -> fade = 0.5
+        let tail_lo = slag.tick(0.14); // 0.035 s remaining -> fade = 0.1
+        assert!(
+            full.emissive_tint_rgb[2] > tail_hi.emissive_tint_rgb[2] * 1.5
+                && tail_hi.emissive_tint_rgb[2] > tail_lo.emissive_tint_rgb[2] * 3.0
+                && tail_lo.emissive_tint_rgb[2] > 0.0,
+            "Slag RGB must ramp down smoothly in final tail: full={:?} hi={:?} lo={:?}",
+            full.emissive_tint_rgb,
+            tail_hi.emissive_tint_rgb,
+            tail_lo.emissive_tint_rgb
+        );
+
+        // 2. Slag + Burn smoothly hands off to Burn as Slag expires.
+        let mut combo = ElementalAuraState::new();
+        combo.apply(ElementalAuraKind::Slag, 0.5);
+        combo.apply(ElementalAuraKind::Burn, 2.0);
+        let early = combo.tick(0.05);
+        assert!(early.emissive_tint_rgb[2] > early.emissive_tint_rgb[0]);
+        let late_tail = combo.tick(0.415); // Slag rem = 0.035 s (fade=0.1), Burn rem = 1.535 s (fade=1.0)
+        assert!(
+            late_tail.emissive_tint_rgb[0] > late_tail.emissive_tint_rgb[2],
+            "expiring Slag alongside active Burn must smoothly hand off to fiery orange, got {:?}",
+            late_tail.emissive_tint_rgb
+        );
+
+        // 3. Corpse dissolve attenuates Pawn::elemental_aura_sample cleanly to exact zero.
+        let mut pawn = synthetic_combat_pawn(false);
+        pawn.reaction_mut().death = DeathCollapseState::with_timings(0.5, 1.0, 1.0);
+        pawn.apply_elemental_aura(ElementalAuraKind::Slag, 10.0);
+        assert!(pawn.trigger_death_collapse([-1.0, 0.0, 0.0]));
+        let _ = pawn.advance_steps(10, 0.1).unwrap(); // t = 1.0 s (linger, alpha = 1.0)
+        let linger_aura = pawn.elemental_aura_sample();
+        assert!(linger_aura.emissive_strength > 0.5);
+
+        let _ = pawn.advance_steps(10, 0.1).unwrap(); // t = 2.0 s (mid-dissolve, alpha = 0.5)
+        let mid_aura = pawn.elemental_aura_sample();
+        assert!(
+            mid_aura.emissive_strength < linger_aura.emissive_strength * 0.65
+                && mid_aura.emissive_tint_rgb[2] < linger_aura.emissive_tint_rgb[2] * 0.65,
+            "mid-dissolve aura must attenuate cleanly: linger={linger_aura:?} mid={mid_aura:?}"
+        );
+        assert!(!mid_aura.particle_burst_due);
+
+        let _ = pawn.advance_steps(10, 0.1).unwrap(); // t = 3.0 s (fully dissolved, alpha = 0.0)
+        let gone_aura = pawn.elemental_aura_sample();
+        assert_eq!(gone_aura, ElementalAuraSample::default());
     }
 }

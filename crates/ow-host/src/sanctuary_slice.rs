@@ -61,8 +61,35 @@
 //!     hit registration, fallback XP/credit rewards, save persistence records, and live slice-link
 //!     telemetry snapshots (`PlaySliceTelemetrySnapshot`, `PlaySliceMilestoneEvent`; all `UNVERIFIED`
 //!     host stand-ins; extended in lane WD-8).
+//!   - **Wave 5B (lane P5-18) Sanctuary Hub Parity & Firing-Range Calibration:**
+//!     - **CONFIRMED LIVE** via `bl-sdk`:
+//!       - `MARCUS_LIVE_WALK_SPEED_UU_PER_SEC = 150.0` (`SLICE_WORLD_PLACEMENT.md` 1b, 2026-11-12
+//!         session 1, two runs on Level 8 Maya).
+//!       - `LIVE_PLAYER_INTERACT_DISTANCE_UU = 512.0` (`WAVE_DE_REALGAME_PARITY.md` §3, 2026-12-13
+//!         `bl-sdk` session on `Sanctuary_P`).
+//!       - Sanctuary live interactive counts (`162` `WillowInteractiveObject`s, `1` Golden Chest,
+//!         `2` Slot Machines, `1` Quick Change, `1` Bank, `1` Bounty Board, `1` Moxxi Tip Jar;
+//!         `WAVE_DE_REALGAME_PARITY.md` §3).
+//!     - **Cooked-read from installed `Startup.upk` / `Sanctuary_P.upk` / `Sanctuary_Dynamic.upk`
+//!       (still `UNVERIFIED` in the running game per `AGENTS.md` rule 7):**
+//!       - All four `GD_Z1_RockPaperGenocideData.MW_RockPaper_{Fire,Shock,Corrosive,Slag}` mission
+//!         weapon balance paths and `Pawn_TargetDummy` / `Pawn_TargetDummy_Shield` / `Pawn_TargetDummyBot`
+//!         archetypes with `Behavior_CompareObject` elemental damage type checks.
+//!       - `WillowWaypoint_9` firing-range cylinder (`357.81` radius, `145.31` half-height;
+//!         `SLICE_WORLD_PLACEMENT.md` 1a).
+//!       - Named Sanctuary hub NPC `AIClassDefinition` display names & `GroundSpeed` values
+//!         (`Roland`, `Lilith`, `Scooter`, `Marcus Kincaid`, `Moxxi`, `Dr. Zed`, `Dr. Patricia Tannis`,
+//!         `Claptrap`, `Sir Hammerlock`) and `InteractiveObj_CrazyEarl_BlackMarket`.
+//!       - Hub station usability costs & milestone thresholds: `MO_Ep5_MoxxiTipJar` (`$100` primary /
+//!         `$1000` secondary, `$10,000` and `$12,000` tip milestones), `InteractiveObj_TreasureChest_Golden`
+//!         (`1` Golden Key, `CURRENCY_Reserved_A`), `gd_slotmachine.SlotMachine` (`$463` base cost),
+//!         `SanctuaryGate` (`Closed`/`Open`/`Hidden`), and `MO_Ep3_PowerSupply` (`Invisible`/`Ghost`/
+//!         `Installed`/`Ep8_ReplacePowerCore`/`Ep8_Installed`).
+//!     - **Host stand-ins (`UNVERIFIED`):** `SanctuaryHubDirector` greeting/routing prose,
+//!       deterministic slot-machine reel table, automatic low-ammo top-up threshold, and
+//!       `elemental_immunity_mode` damage zeroing.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::Path;
 
@@ -118,9 +145,72 @@ pub const SANCTUARY_SLAG_MISSION_AMP_ALIAS: &str =
     "GD_Z1_RockPaperGenocide.M_RockPaperGenocide_Amp";
 
 /// Confirmed `MissionWeaponBalanceDefinition` object path for Marcus's lent Fire training pistol
-/// (`SANCTUARY_RPG_MISSION.md`, `WEAPON_BALANCE_DECODE.md`; object name only, `AGENTS.md` rule 1).
+/// (`SANCTUARY_RPG_MISSION.md`, `Startup.upk`; object name only, `AGENTS.md` rule 1).
 pub const SANCTUARY_FIRE_MISSION_WEAPON_PATH: &str =
     "GD_Z1_RockPaperGenocideData.MW_RockPaper_Fire";
+
+/// Cooked `MissionWeaponBalanceDefinition` object path for Marcus's lent Shock training pistol
+/// (read from `Startup.upk` `GD_Z1_RockPaperGenocide.M_RockPaperGenocide_Shock.MissionWeapon`;
+/// `UNVERIFIED` in live game, object name only, `AGENTS.md` rules 1 & 7).
+pub const SANCTUARY_SHOCK_MISSION_WEAPON_PATH: &str =
+    "GD_Z1_RockPaperGenocideData.MW_RockPaper_Shock";
+
+/// Cooked `MissionWeaponBalanceDefinition` object path for Marcus's lent Corrosive training pistol
+/// (read from `Startup.upk` `GD_Z1_RockPaperGenocide.M_RockPaperGenocide_Corrosive.MissionWeapon`;
+/// `UNVERIFIED` in live game, object name only, `AGENTS.md` rules 1 & 7).
+pub const SANCTUARY_CORROSIVE_MISSION_WEAPON_PATH: &str =
+    "GD_Z1_RockPaperGenocideData.MW_RockPaper_Corrosive";
+
+/// Cooked `MissionWeaponBalanceDefinition` object path for Marcus's lent Slag training pistol
+/// (read from `Startup.upk` `GD_Z1_RockPaperGenocide.M_RockPaperGenocide_Amp.MissionWeapon`;
+/// `UNVERIFIED` in live game, object name only, `AGENTS.md` rules 1 & 7).
+pub const SANCTUARY_SLAG_MISSION_WEAPON_PATH: &str =
+    "GD_Z1_RockPaperGenocideData.MW_RockPaper_Slag";
+
+/// Cooked firing-range trigger cylinder radius (`Sanctuary_Dynamic.upk` `WillowWaypoint_9`,
+/// `CylinderComponent_3166`, `SLICE_WORLD_PLACEMENT.md` 1a; `UNVERIFIED` in live game).
+pub const COOKED_RANGE_TRIGGER_RADIUS_UU: f64 = 357.81;
+
+/// Cooked firing-range trigger cylinder half-height (`Sanctuary_Dynamic.upk` `WillowWaypoint_9`,
+/// `CylinderComponent_3166`, `SLICE_WORLD_PLACEMENT.md` 1a; `UNVERIFIED` in live game).
+pub const COOKED_RANGE_TRIGGER_HALF_HEIGHT_UU: f64 = 145.31;
+
+/// Live-observed Sanctuary walk plateau for Marcus (`SLICE_WORLD_PLACEMENT.md` 1b, **CONFIRMED LIVE**
+/// 2026-11-12 `bl-sdk` session 1, two runs on Level 8 Maya; `CharClass_Marcus.GroundSpeed = 294`).
+pub const MARCUS_LIVE_WALK_SPEED_UU_PER_SEC: f64 = 150.0;
+
+/// Live-observed `WillowPlayerController.InteractDistance` on `Sanctuary_P`
+/// (`WAVE_DE_REALGAME_PARITY.md` §3, **CONFIRMED LIVE** 2026-12-13 `bl-sdk` session).
+pub const LIVE_PLAYER_INTERACT_DISTANCE_UU: f64 = 512.0;
+
+/// Cooked primary tip cost on Moxxi's Sanctuary tip jar (`Sanctuary_Dynamic.upk`
+/// `MO_Ep5_MoxxiTipJar.Behavior_SetUsabilityCost_20`, `CostAmount = 100`; `UNVERIFIED` in live game).
+pub const MOXXI_TIP_PRIMARY_AMOUNT: u32 = 100;
+
+/// Cooked secondary tip cost on Moxxi's Sanctuary tip jar (`Sanctuary_Dynamic.upk`
+/// `MO_Ep5_MoxxiTipJar.Behavior_SetUsabilityCost_21`, `UT_Secondary`, `CostAmount = 1000`;
+/// `UNVERIFIED` in live game).
+pub const MOXXI_TIP_SECONDARY_AMOUNT: u32 = 1000;
+
+/// Cooked first cumulative tip milestone checked on `STAT_PLAYER_AMOUNT_TIPPED_MOXXI`
+/// (`Sanctuary_Dynamic.upk` `MO_Ep5_MoxxiTipJar.Behavior_CompareInt_40`, `B = 10000`;
+/// `UNVERIFIED` in live game).
+pub const MOXXI_TIP_MILESTONE_PRIMARY: u32 = 10_000;
+
+/// Cooked second cumulative tip milestone checked on `STAT_PLAYER_AMOUNT_TIPPED_MOXXI`
+/// (`Sanctuary_Dynamic.upk` `MO_Ep5_MoxxiTipJar.Behavior_CompareInt_41`, `B = 12000`;
+/// `UNVERIFIED` in live game).
+pub const MOXXI_TIP_MILESTONE_SECONDARY: u32 = 12_000;
+
+/// Cooked Golden Chest usability key cost (`Sanctuary_P.upk`
+/// `InteractiveObj_TreasureChest_Golden.Behavior_SetUsabilityCost_10`,
+/// `CostCurrencyType = CURRENCY_Reserved_A`, `CostAmount = 1`; `UNVERIFIED` in live game).
+pub const GOLDEN_CHEST_KEY_COST: u32 = 1;
+
+/// Cooked base spin cost on Sanctuary's Slot Machines (`Sanctuary_Dynamic.upk`
+/// `gd_slotmachine.SlotMachine.Behavior_SetUsabilityCost_0`, `CostAmount = 463`;
+/// `UNVERIFIED` in live game).
+pub const SLOT_MACHINE_BASE_COST: u32 = 463;
 
 /// Stable host item ID for Marcus's borrowed Stage 1 Fire training pistol (`UNVERIFIED`).
 pub const BORROWED_WEAPON_FIRE_ID: &str = "SanctuarySlice.BorrowedWeapon_FirePistol";
@@ -4141,8 +4231,9 @@ impl RockPaperGenocideElement {
         }
     }
 
-    /// Borrowed elemental pistol descriptor lent by Marcus for this stage (`UNVERIFIED` host
-    /// stand-in; uses neutral own-words display names and instructions, `AGENTS.md` rule 1).
+    /// Borrowed elemental pistol descriptor lent by Marcus for this stage (cooked `Startup.upk`
+    /// `MW_RockPaper_{Fire,Shock,Corrosive,Slag}` balance paths; damage/cadence/text stand-ins
+    /// `UNVERIFIED` in live game; neutral own-words display names, `AGENTS.md` rules 1 & 7).
     pub const fn borrowed_weapon_spec(self) -> BorrowedMissionWeaponSpec {
         match self {
             Self::Fire => BorrowedMissionWeaponSpec {
@@ -4170,7 +4261,7 @@ impl RockPaperGenocideElement {
                 card_element_tag: "shock",
                 display_name: "Borrowed Shock Pistol",
                 manufacturer: "Maliwan",
-                balance_path: None,
+                balance_path: Some(SANCTUARY_SHOCK_MISSION_WEAPON_PATH),
                 base_damage: 42.0,
                 status_dps: 18.0,
                 status_duration_sec: DEFAULT_ELECTROCUTE_DURATION_SEC,
@@ -4188,7 +4279,7 @@ impl RockPaperGenocideElement {
                 card_element_tag: "corrosive",
                 display_name: "Borrowed Corrosive Pistol",
                 manufacturer: "Maliwan",
-                balance_path: None,
+                balance_path: Some(SANCTUARY_CORROSIVE_MISSION_WEAPON_PATH),
                 base_damage: 42.0,
                 status_dps: 16.0,
                 status_duration_sec: DEFAULT_CORRODE_DURATION_SEC,
@@ -4206,7 +4297,7 @@ impl RockPaperGenocideElement {
                 card_element_tag: "slag",
                 display_name: "Borrowed Slag Pistol",
                 manufacturer: "Maliwan",
-                balance_path: None,
+                balance_path: Some(SANCTUARY_SLAG_MISSION_WEAPON_PATH),
                 base_damage: 24.0,
                 status_dps: 0.0,
                 status_duration_sec: DEFAULT_SLAG_DURATION_SEC,
@@ -4217,6 +4308,28 @@ impl RockPaperGenocideElement {
                 usage_instruction: "Coat the target with Slag, then swap to a non-Slag weapon for 2x amplified follow-up damage.",
                 requires_non_slag_swap: true,
             },
+        }
+    }
+
+    /// Cooked `Sanctuary_Dynamic.upk` `WillowAIPawn` archetype object path for this stage's
+    /// firing-range target dummy (object names only, `AGENTS.md` rule 1; `UNVERIFIED` in live game).
+    pub const fn dummy_archetype_path(self) -> &'static str {
+        match self {
+            Self::Fire | Self::Slag => "GD_TargetDummy.Character.Pawn_TargetDummy",
+            Self::Shock => "GD_TargetDummy_Shield.Character.Pawn_TargetDummy_Shield",
+            Self::Corrosive => "GD_TargetDummyBot.Character.Pawn_TargetDummyBot",
+        }
+    }
+
+    /// Cooked `DamageTypeDefinition` object path compared by `Behavior_CompareObject` inside the
+    /// target dummy's `OnTakeDamage` behavior sequence (`Sanctuary_Dynamic.upk`; object names only,
+    /// `UNVERIFIED` in live game).
+    pub const fn required_damage_type_path(self) -> &'static str {
+        match self {
+            Self::Fire => "GD_Incendiary.DamageType.DmgType_Incendiary_Impact",
+            Self::Shock => "GD_Shock.DamageType.DmgType_Shock_Impact",
+            Self::Corrosive => "GD_Corrosive.DamageType.DmgType_Corrosive_Impact",
+            Self::Slag => "GD_Amp.DamageType.DmgType_Amp_Impact",
         }
     }
 
@@ -4350,6 +4463,126 @@ impl SanctuaryMissionAnchors {
             && self.range_zone_radius.is_finite()
             && self.range_zone_radius > 0.0
     }
+
+    /// Dynamically resolves Marcus's shop counter, firing-range target dummy, and range waypoint
+    /// anchors from runtime-loaded world actors without embedding any hardcoded map coordinates in
+    /// tracked source (`AGENTS.md` rule 1; cooked object-name hints from `Sanctuary_Dynamic.upk`,
+    /// `SLICE_WORLD_PLACEMENT.md` 1a–1c; `UNVERIFIED` in live game).
+    ///
+    /// Returns `None` unless at least Marcus and either a target-dummy or range-waypoint actor are
+    /// present with finite coordinates.
+    pub fn resolve_from_world_actors(candidates: &[SanctuaryAnchorCandidate]) -> Option<Self> {
+        let mut marcus_pos: Option<[f64; 3]> = None;
+        let mut dummy_pos: Option<[f64; 3]> = None;
+        let mut range_pos: Option<[f64; 3]> = None;
+        let mut range_radius: Option<f64> = None;
+
+        for cand in candidates {
+            if !all_finite_v3(cand.location_uu) {
+                continue;
+            }
+            let key = cand.object_or_archetype.to_ascii_lowercase();
+            if marcus_pos.is_none()
+                && (key.contains("pawn_marcus")
+                    || key.contains("charclass_marcus")
+                    || key == "marcus")
+            {
+                marcus_pos = Some(cand.location_uu);
+            } else if dummy_pos.is_none()
+                && (key.contains("targetholder")
+                    || key.contains("pawn_targetdummy")
+                    || key.contains("targetdummy")
+                    || key.contains("rockpapergenocide_target"))
+            {
+                dummy_pos = Some(cand.location_uu);
+            } else if range_pos.is_none()
+                && (key.contains("rockpaper_gotorange")
+                    || key.contains("willowwaypoint_9")
+                    || key.contains("firing_range")
+                    || key.contains("range_trigger"))
+            {
+                range_pos = Some(cand.location_uu);
+                if let Some(r) = cand.trigger_radius_uu
+                    && r.is_finite()
+                    && r > 0.0
+                {
+                    range_radius = Some(r);
+                }
+            }
+        }
+
+        let marcus = marcus_pos?;
+        let dummy = dummy_pos.or(range_pos)?;
+        let zone_center = range_pos.unwrap_or(dummy);
+        let radius = range_radius.unwrap_or(COOKED_RANGE_TRIGGER_RADIUS_UU);
+        Self::discovered(marcus, dummy, zone_center, radius)
+    }
+}
+
+/// Runtime-discovered world actor candidate fed into [`SanctuaryMissionAnchors::resolve_from_world_actors`]
+/// so no real Sanctuary coordinates are ever hardcoded in tracked source (`AGENTS.md` rule 1).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SanctuaryAnchorCandidate {
+    /// Object path, archetype path, or canonical short name (e.g. `"GD_Marcus.Character.Pawn_Marcus"`).
+    pub object_or_archetype: String,
+    /// Runtime-decoded UE3 world location `[X, Y, Z]` (uu).
+    pub location_uu: [f64; 3],
+    /// Optional cylinder/sphere trigger radius (uu) decoded from a waypoint component.
+    pub trigger_radius_uu: Option<f64>,
+}
+
+/// Outcome of evaluating firing-range dummy elemental immunity rules against an incoming hit
+/// (mirrors `Sanctuary_Dynamic.upk` `CharClass_TargetDummy*` `Behavior_CompareObject` checks;
+/// `UNVERIFIED` in live game).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DummyElementalImmunityResult {
+    /// Hit matches the active stage's required element and deals full elemental damage.
+    MatchingElement,
+    /// Stage 4 (`Slag`): Slag hit coats/primes the target without prematurely killing it.
+    SlagCoatingPrime,
+    /// Stage 4 (`Slag`): Non-Slag follow-up against an already-slagged dummy deals amplified damage.
+    SlagAmplifiedFollowUp,
+    /// Wrong element (or unslagged non-Slag hit in Stage 4): target resists / is immune (`0` damage).
+    ImmuneWrongElement,
+}
+
+/// Automatic ammo refill top-up queued by Marcus during active Rock, Paper, Genocide firing-range
+/// trials so Maya never softlocks out of pistol ammo (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BorrowedWeaponAmmoRefill {
+    pub item_id: &'static str,
+    pub trial: RockPaperGenocideElement,
+    pub magazine_rounds: u32,
+    pub reserve_rounds: u32,
+    pub reason: &'static str,
+}
+
+/// Explicit turn-in precondition verdict returned by [`RockPaperGenocideState::evaluate_turn_in_gate`]
+/// (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, PartialEq)]
+pub enum RockPaperGenocideTurnInGate {
+    /// Objective complete, unclaimed, and Maya is within interact distance aiming at Marcus.
+    Ready {
+        element: RockPaperGenocideElement,
+        pending_xp: u32,
+        pending_credits: u32,
+    },
+    /// All four trials are already completed and persisted.
+    AllTrialsComplete,
+    /// Active trial was already turned in.
+    AlreadyTurnedIn(RockPaperGenocideElement),
+    /// Active trial's firing-range objective is not yet complete.
+    ObjectiveIncomplete {
+        element: RockPaperGenocideElement,
+        stage: SanctuaryFireMissionStage,
+    },
+    /// Maya is outside Marcus's interaction distance.
+    NotInRange {
+        distance_uu: f64,
+        max_distance_uu: f64,
+    },
+    /// Maya is within distance but not aiming within [`GIVER_AIM_CONE_COS`] of Marcus.
+    NotAimingAtGiver,
 }
 
 /// Progression pacing mode for [`RockPaperGenocideState`] (`UNVERIFIED` host stand-in).
@@ -4625,12 +4858,14 @@ pub struct RockPaperGenocideState {
     anchors_discovered: bool,
     tracked: bool,
     strict_elemental_match: bool,
+    elemental_immunity_mode: bool,
     require_kill: bool,
     auto_reset_on_wrong_kill: bool,
     progression_mode: RockPaperGenocideProgressionMode,
     default_respawn_delay_sec: Option<f32>,
     borrowed_weapon: Option<RockPaperGenocideElement>,
     pending_weapon_actions: Vec<BorrowedWeaponAction>,
+    pending_ammo_refills: Vec<BorrowedWeaponAmmoRefill>,
     last_hint: Option<String>,
     player_level: u32,
     player_xp_percent: u8,
@@ -4675,12 +4910,14 @@ impl RockPaperGenocideState {
             anchors_discovered: false,
             tracked: true,
             strict_elemental_match: true,
+            elemental_immunity_mode: false,
             require_kill: false,
             auto_reset_on_wrong_kill: true,
             progression_mode: RockPaperGenocideProgressionMode::PerTrialTurnIn,
             default_respawn_delay_sec: Some(DEFAULT_RANGE_DUMMY_RESPAWN_SEC),
             borrowed_weapon: None,
             pending_weapon_actions: Vec::new(),
+            pending_ammo_refills: Vec::new(),
             last_hint: None,
             player_level: 8,
             player_xp_percent: 0,
@@ -4913,6 +5150,183 @@ impl RockPaperGenocideState {
     /// Whether elemental trials strictly reject wrong-element damage/kills.
     pub const fn strict_elemental_match(&self) -> bool {
         self.strict_elemental_match
+    }
+
+    /// Configures whether wrong-element hits on the firing-range dummy are treated as **IMMUNE**
+    /// (`0.0` effective damage applied to HP/shield, keeping the target alive for the matching
+    /// element while emitting immunity feedback; mirrors `Sanctuary_Dynamic.upk` `CharClass_TargetDummy*`
+    /// `Behavior_CompareObject` gating; `UNVERIFIED` in live game). Defaults to `false` to preserve
+    /// existing host behavior for callers expecting kill-and-reset retries.
+    pub fn set_elemental_immunity_mode(&mut self, enabled: bool) -> &mut Self {
+        if self.elemental_immunity_mode != enabled {
+            self.elemental_immunity_mode = enabled;
+            self.bump_revision();
+        }
+        self
+    }
+
+    /// Builder variant of [`Self::set_elemental_immunity_mode`].
+    pub fn with_elemental_immunity_mode(mut self, enabled: bool) -> Self {
+        self.set_elemental_immunity_mode(enabled);
+        self
+    }
+
+    /// True when wrong-element hits against the active range dummy are resisted as immune (`0` dmg).
+    pub const fn elemental_immunity_mode(&self) -> bool {
+        self.elemental_immunity_mode
+    }
+
+    /// Evaluates whether `hit_element` bypasses or triggers elemental immunity on `trial`'s
+    /// firing-range target dummy (`UNVERIFIED` in live game; mirrors `CharClass_TargetDummy*`
+    /// `Behavior_CompareObject` checks in `Sanctuary_Dynamic.upk`).
+    pub const fn evaluate_dummy_element_immunity(
+        trial: RockPaperGenocideElement,
+        hit_element: DamageElement,
+        was_slagged_before: bool,
+    ) -> DummyElementalImmunityResult {
+        match trial {
+            RockPaperGenocideElement::Fire => {
+                if matches!(hit_element, DamageElement::Fire) {
+                    DummyElementalImmunityResult::MatchingElement
+                } else {
+                    DummyElementalImmunityResult::ImmuneWrongElement
+                }
+            }
+            RockPaperGenocideElement::Shock => {
+                if matches!(hit_element, DamageElement::Shock) {
+                    DummyElementalImmunityResult::MatchingElement
+                } else {
+                    DummyElementalImmunityResult::ImmuneWrongElement
+                }
+            }
+            RockPaperGenocideElement::Corrosive => {
+                if matches!(hit_element, DamageElement::Corrosive) {
+                    DummyElementalImmunityResult::MatchingElement
+                } else {
+                    DummyElementalImmunityResult::ImmuneWrongElement
+                }
+            }
+            RockPaperGenocideElement::Slag => match hit_element {
+                DamageElement::Slag => DummyElementalImmunityResult::SlagCoatingPrime,
+                _ if was_slagged_before => DummyElementalImmunityResult::SlagAmplifiedFollowUp,
+                _ => DummyElementalImmunityResult::ImmuneWrongElement,
+            },
+        }
+    }
+
+    /// Peeks pending Marcus borrowed-weapon ammo refills without draining them.
+    pub fn pending_ammo_refills(&self) -> &[BorrowedWeaponAmmoRefill] {
+        &self.pending_ammo_refills
+    }
+
+    /// Drains queued [`BorrowedWeaponAmmoRefill`]s emitted by Marcus during active elemental trials.
+    pub fn drain_ammo_refills(&mut self) -> Vec<BorrowedWeaponAmmoRefill> {
+        std::mem::take(&mut self.pending_ammo_refills)
+    }
+
+    /// Queues an immediate free ammo refill (and ensures the active stage's borrowed pistol is
+    /// lent) when a Rock, Paper, Genocide stage is in progress (`GoToRange` or `KillTargetWithFire`).
+    /// Returns `None` outside active stages (`UNVERIFIED` host stand-in).
+    pub fn request_marcus_ammo_refill(&mut self) -> Option<BorrowedWeaponAmmoRefill> {
+        if self.all_trials_complete() {
+            return None;
+        }
+        if !matches!(
+            self.active_stage(),
+            SanctuaryFireMissionStage::GoToRange | SanctuaryFireMissionStage::KillTargetWithFire
+        ) {
+            return None;
+        }
+        let elem = self.active_element;
+        if self.borrowed_weapon != Some(elem) {
+            self.grant_borrowed_weapon_for(elem);
+        }
+        let spec = elem.borrowed_weapon_spec();
+        let refill = BorrowedWeaponAmmoRefill {
+            item_id: spec.item_id,
+            trial: elem,
+            magazine_rounds: spec.clip_size,
+            reserve_rounds: spec.clip_size.saturating_mul(10),
+            reason: "marcus_range_ammo_refill",
+        };
+        self.pending_ammo_refills.push(refill.clone());
+        self.bump_revision();
+        Some(refill)
+    }
+
+    /// Automatic low-ammo safeguard during active firing-range stages: when Maya's borrowed pistol
+    /// has `clip_remaining == 0` and `reserve_remaining < spec.clip_size`, automatically tops up
+    /// magazine + reserve ammo so the firing-range trial can never softlock (`UNVERIFIED`).
+    pub fn on_borrowed_weapon_ammo_state(
+        &mut self,
+        clip_remaining: u32,
+        reserve_remaining: u32,
+    ) -> Option<BorrowedWeaponAmmoRefill> {
+        if self.all_trials_complete()
+            || self.active_stage() != SanctuaryFireMissionStage::KillTargetWithFire
+        {
+            return None;
+        }
+        let elem = self.active_element;
+        let spec = elem.borrowed_weapon_spec();
+        if clip_remaining == 0 && reserve_remaining < spec.clip_size {
+            let refill = BorrowedWeaponAmmoRefill {
+                item_id: spec.item_id,
+                trial: elem,
+                magazine_rounds: spec.clip_size,
+                reserve_rounds: spec.clip_size.saturating_mul(10),
+                reason: "auto_low_ammo_top_up",
+            };
+            self.pending_ammo_refills.push(refill.clone());
+            self.bump_revision();
+            Some(refill)
+        } else {
+            None
+        }
+    }
+
+    /// Evaluates all turn-in gate preconditions against Marcus's counter without mutating state
+    /// (`UNVERIFIED` host stand-in).
+    pub fn evaluate_turn_in_gate(
+        &self,
+        eye: [f64; 3],
+        rot: Rotator,
+    ) -> RockPaperGenocideTurnInGate {
+        if self.all_trials_complete() {
+            return RockPaperGenocideTurnInGate::AllTrialsComplete;
+        }
+        let elem = self.active_element;
+        let rec = &self.records[elem.index()];
+        if rec.turned_in {
+            return RockPaperGenocideTurnInGate::AlreadyTurnedIn(elem);
+        }
+        if rec.stage != SanctuaryFireMissionStage::ReadyToTurnIn {
+            return RockPaperGenocideTurnInGate::ObjectiveIncomplete {
+                element: elem,
+                stage: rec.stage,
+            };
+        }
+        let Some(dist) = distance_v3(eye, self.giver_location) else {
+            return RockPaperGenocideTurnInGate::NotInRange {
+                distance_uu: f64::INFINITY,
+                max_distance_uu: GIVER_INTERACTION_DISTANCE_UU,
+            };
+        };
+        if dist > GIVER_INTERACTION_DISTANCE_UU {
+            return RockPaperGenocideTurnInGate::NotInRange {
+                distance_uu: dist,
+                max_distance_uu: GIVER_INTERACTION_DISTANCE_UU,
+            };
+        }
+        if !self.is_aiming_at_giver(eye, rot) {
+            return RockPaperGenocideTurnInGate::NotAimingAtGiver;
+        }
+        let (pending_xp, pending_credits) = self.pending_turn_in_rewards();
+        RockPaperGenocideTurnInGate::Ready {
+            element: elem,
+            pending_xp,
+            pending_credits,
+        }
     }
 
     /// Configures whether each elemental stage requires defeating (killing) the target dummy with
@@ -5623,6 +6037,100 @@ impl RockPaperGenocideState {
             self.dummy_state = RangeDummyTrialState::ElementalActive(trial);
         }
 
+        let idx = trial.index();
+        let active_for_objective =
+            self.records[idx].stage == SanctuaryFireMissionStage::KillTargetWithFire;
+
+        // Opt-in elemental immunity gate (`CharClass_TargetDummy*` `Behavior_CompareObject` parity;
+        // `UNVERIFIED` in live game): wrong-element shots (or unslagged non-Slag shots on Stage 4)
+        // deal 0 damage and emit crisp IMMUNE feedback without ever killing or stalling the dummy.
+        if self.elemental_immunity_mode && active_for_objective && self.strict_elemental_match {
+            match Self::evaluate_dummy_element_immunity(trial, element, was_slagged_before) {
+                DummyElementalImmunityResult::ImmuneWrongElement => {
+                    self.records[idx].wrong_element_hits =
+                        self.records[idx].wrong_element_hits.saturating_add(1);
+                    let hint = if trial == RockPaperGenocideElement::Slag {
+                        "IMMUNE: Target is not slagged — coat with Marcus's Slag pistol first, then swap to a non-Slag weapon!"
+                            .to_string()
+                    } else {
+                        format!(
+                            "IMMUNE ({element:?}): Only {:?} damages this range target.",
+                            trial.required_element()
+                        )
+                    };
+                    self.last_hint = Some(hint.clone());
+                    self.bump_revision();
+                    return Some(ElementalRangeHitFeedback {
+                        trial,
+                        hit_element: element,
+                        damage_dealt: 0.0,
+                        effectiveness_multiplier: 0.0,
+                        is_effective_match: false,
+                        dot_or_slag_applied: false,
+                        slag_amp_triggered: false,
+                        objective_completed: false,
+                        dummy_killed: false,
+                        dummy_state: self.dummy_state,
+                        feedback_toast: hint.clone(),
+                        wrong_element_hint: Some(hint),
+                        advanced_to_next_element: None,
+                        dummy_reset_for_retry: false,
+                        shield_broken: false,
+                    });
+                }
+                DummyElementalImmunityResult::SlagCoatingPrime => {
+                    // Prevent a high-damage Slag shot from prematurely killing the Stage 4 dummy
+                    // before the player swaps to a non-Slag weapon.
+                    let hp_headroom = range.combatant_by_id(dummy_id).map_or(1.0, |d| {
+                        let gap = d.hp - 1.0;
+                        if gap > 0.05 {
+                            gap
+                        } else {
+                            (d.hp * 0.25).max(0.01)
+                        }
+                    });
+                    let safe_slag_dmg = raw_damage.min(hp_headroom).max(0.01);
+                    let dmg_ev = range.apply_elemental_damage(
+                        dummy_id,
+                        safe_slag_dmg,
+                        DamageElement::Slag,
+                        is_critical,
+                        0.0,
+                        status_chance.max(1.0),
+                        hit_world_pos,
+                    )?;
+                    self.records[idx].elemental_hits =
+                        self.records[idx].elemental_hits.saturating_add(1);
+                    self.records[idx].dot_or_slag_procs =
+                        self.records[idx].dot_or_slag_procs.saturating_add(1);
+                    self.dummy_state = RangeDummyTrialState::SlagPrimed;
+                    let toast =
+                        "Target slagged — switch to a non-Slag weapon for 2x damage".to_string();
+                    self.last_hint = Some(toast.clone());
+                    self.bump_revision();
+                    return Some(ElementalRangeHitFeedback {
+                        trial,
+                        hit_element: DamageElement::Slag,
+                        damage_dealt: f64::from(dmg_ev.amount),
+                        effectiveness_multiplier: 1.0,
+                        is_effective_match: true,
+                        dot_or_slag_applied: true,
+                        slag_amp_triggered: false,
+                        objective_completed: false,
+                        dummy_killed: false,
+                        dummy_state: self.dummy_state,
+                        feedback_toast: toast,
+                        wrong_element_hint: None,
+                        advanced_to_next_element: None,
+                        dummy_reset_for_retry: false,
+                        shield_broken: dmg_ev.shield_broken,
+                    });
+                }
+                DummyElementalImmunityResult::MatchingElement
+                | DummyElementalImmunityResult::SlagAmplifiedFollowUp => {}
+            }
+        }
+
         let effectiveness_multiplier = if was_slagged_before && element != DamageElement::Slag {
             let surface_mult = if had_shield_before {
                 element.multiplier_vs_shield()
@@ -5667,9 +6175,6 @@ impl RockPaperGenocideState {
             }
         };
 
-        let idx = trial.index();
-        let active_for_objective =
-            self.records[idx].stage == SanctuaryFireMissionStage::KillTargetWithFire;
         let mut objective_completed = false;
 
         if is_effective_match {
@@ -6161,22 +6666,31 @@ impl RockPaperGenocideState {
                     status_toast: format!("Mission Accepted: {}", self.title_for(elem)),
                 })
             }
-            SanctuaryFireMissionStage::GoToRange => Some(SanctuaryMissionInteraction {
-                accepted: false,
-                completed: false,
-                reward_xp: 0,
-                reward_credits: 0,
-                reward_drop_pos: None,
-                status_toast: format!("Objective: {FALLBACK_GO_TO_RANGE_LABEL}"),
-            }),
-            SanctuaryFireMissionStage::KillTargetWithFire => Some(SanctuaryMissionInteraction {
-                accepted: false,
-                completed: false,
-                reward_xp: 0,
-                reward_credits: 0,
-                reward_drop_pos: None,
-                status_toast: format!("Objective: {}", self.objective_label_for(elem)),
-            }),
+            SanctuaryFireMissionStage::GoToRange => {
+                let _ = self.request_marcus_ammo_refill();
+                Some(SanctuaryMissionInteraction {
+                    accepted: false,
+                    completed: false,
+                    reward_xp: 0,
+                    reward_credits: 0,
+                    reward_drop_pos: None,
+                    status_toast: format!("Objective: {FALLBACK_GO_TO_RANGE_LABEL}"),
+                })
+            }
+            SanctuaryFireMissionStage::KillTargetWithFire => {
+                let _ = self.request_marcus_ammo_refill();
+                Some(SanctuaryMissionInteraction {
+                    accepted: false,
+                    completed: false,
+                    reward_xp: 0,
+                    reward_credits: 0,
+                    reward_drop_pos: None,
+                    status_toast: format!(
+                        "Objective: {} (Ammo Refilled)",
+                        self.objective_label_for(elem)
+                    ),
+                })
+            }
             SanctuaryFireMissionStage::ReadyToTurnIn => {
                 let payout = self.try_turn_in(eye, rot)?;
                 Some(SanctuaryMissionInteraction {
@@ -10024,6 +10538,1180 @@ impl CampaignMissionRunner {
     }
 }
 
+// ------------------------------------------------------------------------------------------------ Part 7: Sanctuary Hub Interaction Director (lane P5-18)
+
+/// Canonical named NPCs placed in Sanctuary (`Sanctuary_Dynamic.upk` `WillowAIPawn` &
+/// `AIClassDefinition` exports plus `InteractiveObj_CrazyEarl_BlackMarket`; object names only,
+/// `AGENTS.md` rule 1; runtime hub interaction routing `UNVERIFIED` in live game).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum SanctuaryHubNpcKind {
+    Roland,
+    Lilith,
+    Scooter,
+    Marcus,
+    Moxxi,
+    DrZed,
+    Tannis,
+    Claptrap,
+    CrazyEarl,
+    SirHammerlock,
+}
+
+impl SanctuaryHubNpcKind {
+    /// All canonical Sanctuary hub NPCs in deterministic order.
+    pub const ALL: [SanctuaryHubNpcKind; 10] = [
+        Self::Roland,
+        Self::Lilith,
+        Self::Scooter,
+        Self::Marcus,
+        Self::Moxxi,
+        Self::DrZed,
+        Self::Tannis,
+        Self::Claptrap,
+        Self::CrazyEarl,
+        Self::SirHammerlock,
+    ];
+
+    /// Cooked `Sanctuary_Dynamic.upk` archetype or interactive-object path (object names only,
+    /// `AGENTS.md` rule 1; `UNVERIFIED` in live game).
+    pub const fn cooked_archetype_path(self) -> &'static str {
+        match self {
+            Self::Roland => "GD_RolandNPC.Character.Pawn_RolandNPC",
+            Self::Lilith => "GD_LilithNPC.Character.Pawn_LilithNPC",
+            Self::Scooter => "GD_Scooter.Character.Pawn_Scooter",
+            Self::Marcus => "GD_Marcus.Character.Pawn_Marcus",
+            Self::Moxxi => "GD_Moxxi.Character.Pawn_Moxxi",
+            Self::DrZed => "GD_Zed.Character.Pawn_Zed",
+            Self::Tannis => "GD_TannisNPC.Character.Pawn_TannisNPC",
+            Self::Claptrap => "GD_ClapTrap.Character.Pawn_ClapTrap",
+            Self::CrazyEarl => {
+                "GD_Balance_Shopping.VendingMachines.InteractiveObj_CrazyEarl_BlackMarket"
+            }
+            Self::SirHammerlock => "GD_Hammerlock.Character.Pawn_Hammerlock",
+        }
+    }
+
+    /// Cooked `AIClassDefinition.DefaultDisplayName` from `Sanctuary_Dynamic.upk` (NPC name only,
+    /// `AGENTS.md` rule 1; `UNVERIFIED` in live game).
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Roland => "Roland",
+            Self::Lilith => "Lilith",
+            Self::Scooter => "Scooter",
+            Self::Marcus => "Marcus Kincaid",
+            Self::Moxxi => "Moxxi",
+            Self::DrZed => "Dr. Zed",
+            Self::Tannis => "Dr. Patricia Tannis",
+            Self::Claptrap => "Claptrap",
+            Self::CrazyEarl => "Crazy Earl",
+            Self::SirHammerlock => "Sir Hammerlock",
+        }
+    }
+
+    /// Short mission-giver key matching `CampaignMissionDef::giver_npc` / `MissionDefinition.MissionGiver`.
+    pub const fn mission_giver_key(self) -> &'static str {
+        match self {
+            Self::Roland => "Roland",
+            Self::Lilith => "Lilith",
+            Self::Scooter => "Scooter",
+            Self::Marcus => "Marcus",
+            Self::Moxxi => "Moxxi",
+            Self::DrZed => "Dr. Zed",
+            Self::Tannis => "Tannis",
+            Self::Claptrap => "Claptrap",
+            Self::CrazyEarl => "Crazy Earl",
+            Self::SirHammerlock => "Sir Hammerlock",
+        }
+    }
+
+    /// Cooked `AIClassDefinition.GroundSpeed` (uu/s) decoded from `Sanctuary_Dynamic.upk`
+    /// (`0.0` for Crazy Earl's stationary blast-door market; `UNVERIFIED` in live game).
+    pub const fn cooked_ground_speed_uu(self) -> f64 {
+        match self {
+            Self::Roland | Self::Scooter | Self::Marcus | Self::DrZed | Self::SirHammerlock => {
+                294.0
+            }
+            Self::Lilith | Self::Tannis => 190.0,
+            Self::Moxxi => 234.0,
+            Self::Claptrap => 450.0,
+            Self::CrazyEarl => 0.0,
+        }
+    }
+
+    /// Neutral own-words hub role summary (`UNVERIFIED` host stand-in; zero verbatim game dialogue,
+    /// `AGENTS.md` rule 1).
+    pub const fn hub_role_summary(self) -> &'static str {
+        match self {
+            Self::Roland => "Crimson Raiders HQ commander and plot mission giver.",
+            Self::Lilith => "Crimson Raiders Siren advisor and story mission giver.",
+            Self::Scooter => "Sanctuary garage mechanic and Catch-A-Ride mission giver.",
+            Self::Marcus => "Munitions dealer and elemental firing-range instructor.",
+            Self::Moxxi => "Bar proprietor hosting the tip jar and slot machines.",
+            Self::DrZed => "Sanctuary medical clinic operator and side mission giver.",
+            Self::Tannis => "Eridian researcher stationed in Crimson Raiders HQ.",
+            Self::Claptrap => "Caretaker of the cross-character transfer stash and town errands.",
+            Self::CrazyEarl => "Black Market vendor trading SDU upgrades for Eridium.",
+            Self::SirHammerlock => "Pandora naturalist and hunting side mission giver.",
+        }
+    }
+
+    /// Neutral own-words ambient hub greeting emitted when no mission accept/turn-in is active
+    /// (`UNVERIFIED` host stand-in; zero verbatim game dialogue, `AGENTS.md` rule 1).
+    pub const fn neutral_greeting_toast(self) -> &'static str {
+        match self {
+            Self::Roland => "Roland: Sanctuary defenses are holding. Check the HQ board for orders.",
+            Self::Lilith => "Lilith: Stay sharp out there, Vault Hunter.",
+            Self::Scooter => "Scooter: Garage is open whenever you need vehicle work.",
+            Self::Marcus => "Marcus: Browse munitions or step downstairs to test elemental weapons.",
+            Self::Moxxi => "Moxxi: Welcome to the bar. Try the slot machines or leave a tip.",
+            Self::DrZed => "Dr. Zed: Patch yourself up at the med vendor before heading out.",
+            Self::Tannis => "Tannis: Bring back any Eridian readings you uncover outside town.",
+            Self::Claptrap => "Claptrap: My transfer stash is ready whenever you want to trade gear.",
+            Self::CrazyEarl => "Crazy Earl: Bring Eridium if you want SDU upgrades.",
+            Self::SirHammerlock => "Sir Hammerlock: Let me know if you are up for a field expedition.",
+        }
+    }
+
+    /// Matches a runtime actor object path, archetype path, or short display name to a
+    /// [`SanctuaryHubNpcKind`] (case-insensitive).
+    pub fn from_actor_hint(hint: &str) -> Option<Self> {
+        let low = hint.trim().to_ascii_lowercase();
+        if low.is_empty() {
+            return None;
+        }
+        if low.contains("roland") {
+            Some(Self::Roland)
+        } else if low.contains("lilith") {
+            Some(Self::Lilith)
+        } else if low.contains("scooter") {
+            Some(Self::Scooter)
+        } else if low.contains("marcus") {
+            Some(Self::Marcus)
+        } else if low.contains("moxxi") && !low.contains("tipjar") && !low.contains("radio") {
+            Some(Self::Moxxi)
+        } else if low.contains("zed") && !low.contains("surgerypatient") {
+            Some(Self::DrZed)
+        } else if low.contains("tannis") {
+            Some(Self::Tannis)
+        } else if low.contains("claptrap") && !low.contains("secretstash") {
+            Some(Self::Claptrap)
+        } else if low.contains("crazyearl") || low.contains("crazy earl") || low == "earl" {
+            Some(Self::CrazyEarl)
+        } else if low.contains("hammerlock") {
+            Some(Self::SirHammerlock)
+        } else {
+            None
+        }
+    }
+}
+
+/// Canonical interactive hub stations placed in Sanctuary (`Sanctuary_P.upk` and
+/// `Sanctuary_Dynamic.upk` `InteractiveObjectDefinition` / travel station exports; object names
+/// only, `AGENTS.md` rule 1; live counts from `WAVE_DE_REALGAME_PARITY.md` §3).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum SanctuaryHubStationKind {
+    GoldenChest,
+    VaultBank,
+    ClaptrapsSecretStash,
+    SlotMachine,
+    MoxxiTipJar,
+    QuickChange,
+    FastTravel,
+    BountyBoard,
+    CrazyEarlBlackMarket,
+    SanctuaryGate,
+    PowerCoreSlot,
+}
+
+impl SanctuaryHubStationKind {
+    /// All canonical Sanctuary hub stations in deterministic order.
+    pub const ALL: [SanctuaryHubStationKind; 11] = [
+        Self::GoldenChest,
+        Self::VaultBank,
+        Self::ClaptrapsSecretStash,
+        Self::SlotMachine,
+        Self::MoxxiTipJar,
+        Self::QuickChange,
+        Self::FastTravel,
+        Self::BountyBoard,
+        Self::CrazyEarlBlackMarket,
+        Self::SanctuaryGate,
+        Self::PowerCoreSlot,
+    ];
+
+    /// Cooked `Sanctuary_P.upk` / `Sanctuary_Dynamic.upk` definition object path (object names
+    /// only, `AGENTS.md` rule 1; `UNVERIFIED` in live game).
+    pub const fn cooked_definition_path(self) -> &'static str {
+        match self {
+            Self::GoldenChest => {
+                "GD_Balance_Treasure.InteractiveObjects.InteractiveObj_TreasureChest_Golden"
+            }
+            Self::VaultBank => "GD_GameSystemMachines.InteractiveObjects.Bank",
+            Self::ClaptrapsSecretStash => {
+                "GD_GameSystemMachines.InteractiveObjects.ClaptrapsSecretStash"
+            }
+            Self::SlotMachine => "gd_slotmachine.SlotMachine",
+            Self::MoxxiTipJar => "GD_Episode05Data.BalanceDefs.MO_Ep5_MoxxiTipJar",
+            Self::QuickChange => {
+                "GD_GameSystemMachines.InteractiveObjects.CharacterCustomizationMachine"
+            }
+            Self::FastTravel => "GD_GameSystemMachines.InteractiveObjects.FastTravelMachine",
+            Self::BountyBoard => "GD_GameSystemMachines.InteractiveObjects.BountyBoard",
+            Self::CrazyEarlBlackMarket => {
+                "GD_Balance_Shopping.VendingMachines.InteractiveObj_CrazyEarl_BlackMarket"
+            }
+            Self::SanctuaryGate => "GD_SanctuaryObjects.InteractiveObjects.SanctuaryGate",
+            Self::PowerCoreSlot => "GD_Episode03Data.InteractiveObjects.MO_Ep3_PowerSupply",
+        }
+    }
+
+    /// Human-readable neutral station display label (`UNVERIFIED`).
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::GoldenChest => "Golden Chest",
+            Self::VaultBank => "Crimson Raiders Bank",
+            Self::ClaptrapsSecretStash => "Claptrap's Secret Stash",
+            Self::SlotMachine => "Slot Machine",
+            Self::MoxxiTipJar => "Moxxi's Tip Jar",
+            Self::QuickChange => "Quick Change Station",
+            Self::FastTravel => "Fast Travel Station",
+            Self::BountyBoard => "Sanctuary Bounty Board",
+            Self::CrazyEarlBlackMarket => "Crazy Earl's Black Market",
+            Self::SanctuaryGate => "Sanctuary Gate",
+            Self::PowerCoreSlot => "Sanctuary Power Core",
+        }
+    }
+
+    /// Tactical map landmark frame kind for this station (`UNVERIFIED` host stand-in).
+    pub const fn map_landmark_kind(self) -> &'static str {
+        match self {
+            Self::FastTravel => "fast_travel",
+            Self::BountyBoard => "eligible",
+            Self::QuickChange => "quick_change",
+            Self::VaultBank | Self::ClaptrapsSecretStash => "storage",
+            Self::GoldenChest | Self::SlotMachine | Self::MoxxiTipJar => "station",
+            Self::CrazyEarlBlackMarket => "vendor",
+            Self::SanctuaryGate | Self::PowerCoreSlot => "objective",
+        }
+    }
+
+    /// Matches a runtime `InteractiveObjectDefinition` path or actor name to a
+    /// [`SanctuaryHubStationKind`] (case-insensitive).
+    pub fn from_actor_hint(hint: &str) -> Option<Self> {
+        let low = hint.trim().to_ascii_lowercase();
+        if low.is_empty() {
+            return None;
+        }
+        if low.contains("treasurechest_golden") || low.contains("golden_chest") {
+            Some(Self::GoldenChest)
+        } else if low.contains("claptrapssecretstash") || low.contains("secret_stash") {
+            Some(Self::ClaptrapsSecretStash)
+        } else if low.ends_with(".bank") || low.contains("vault_bank") || low == "bank" {
+            Some(Self::VaultBank)
+        } else if low.contains("slotmachine") || low.contains("slot_machine") {
+            Some(Self::SlotMachine)
+        } else if low.contains("moxxitipjar") || low.contains("tip_jar") {
+            Some(Self::MoxxiTipJar)
+        } else if low.contains("charactercustomizationmachine") || low.contains("quick_change") {
+            Some(Self::QuickChange)
+        } else if low.contains("fasttravelmachine") || low.contains("fasttravelstation") {
+            Some(Self::FastTravel)
+        } else if low.contains("bountyboard") || low.contains("bounty_board") {
+            Some(Self::BountyBoard)
+        } else if low.contains("crazyearl_blackmarket") || low.contains("black_market") {
+            Some(Self::CrazyEarlBlackMarket)
+        } else if low.contains("sanctuarygate") || low.contains("sanctuary_gate") {
+            Some(Self::SanctuaryGate)
+        } else if low.contains("mo_ep3_powersupply")
+            || low.contains("sanctuaryshieldpylon")
+            || low.contains("power_core")
+        {
+            Some(Self::PowerCoreSlot)
+        } else {
+            None
+        }
+    }
+}
+
+/// Sanctuary gate and power-core progression phase mirroring cooked `SanctuaryGate`
+/// (`Closed`/`Open`/`Hidden`) and `MO_Ep3_PowerSupply` (`Invisible`/`Ghost`/`Installed`/
+/// `Ep8_ReplacePowerCore`/`Ep8_Installed`) sequences in `Sanctuary_Dynamic.upk` (`UNVERIFIED` in
+/// live game).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SanctuaryPowerCorePhase {
+    /// Before Episode 3 gate clearance (`SanctuaryGate = Closed`, `PowerSupply = Invisible`).
+    GateLocked,
+    /// Episode 4 power-core replacement active (`SanctuaryGate = Open`, `PowerSupply = Ghost`).
+    PowerCoreNeeded,
+    /// Standard Sanctuary hub state (`PowerSupply = Installed`, shield online, stations active).
+    #[default]
+    ShieldOnline,
+    /// Episode 8 sabotage state (`Ep8_ReplacePowerCore` prompt active).
+    ReplaceCoreSabotage,
+    /// Post-liftoff airborne Sanctuary (`Ep8_Installed`).
+    SanctuaryAirborne,
+}
+
+impl SanctuaryPowerCorePhase {
+    /// Cooked `SanctuaryGate` behavior sequence name corresponding to this phase (`UNVERIFIED`).
+    pub const fn gate_sequence_name(self) -> &'static str {
+        match self {
+            Self::GateLocked => "Closed",
+            Self::PowerCoreNeeded | Self::ShieldOnline | Self::ReplaceCoreSabotage => "Open",
+            Self::SanctuaryAirborne => "Hidden",
+        }
+    }
+
+    /// Cooked `MO_Ep3_PowerSupply` behavior sequence name corresponding to this phase (`UNVERIFIED`).
+    pub const fn power_supply_sequence_name(self) -> &'static str {
+        match self {
+            Self::GateLocked => "Invisible",
+            Self::PowerCoreNeeded => "Ghost",
+            Self::ShieldOnline => "Installed",
+            Self::ReplaceCoreSabotage => "Ep8_ReplacePowerCore",
+            Self::SanctuaryAirborne => "Ep8_Installed",
+        }
+    }
+
+    /// True while Sanctuary's main entry gate is open to pass through.
+    pub const fn gate_open(self) -> bool {
+        !matches!(self, Self::GateLocked)
+    }
+
+    /// True while Sanctuary's protective shield pylons are powered online.
+    pub const fn shield_powered(self) -> bool {
+        matches!(self, Self::ShieldOnline | Self::SanctuaryAirborne)
+    }
+}
+
+/// Runtime-discovered actor binding for registering Sanctuary NPCs and stations dynamically
+/// without hardcoding any real Sanctuary coordinates in tracked code (`AGENTS.md` rule 1).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SanctuaryHubActorBinding {
+    /// Runtime actor identifier (e.g. `"WillowInteractiveObject_3"`).
+    pub actor_id: String,
+    /// Cooked class/archetype/definition path hint used to classify the actor.
+    pub definition_hint: String,
+    /// Runtime-decoded UE3 world location `[X, Y, Z]` (uu).
+    pub location_uu: [f64; 3],
+}
+
+/// Registered world-space anchor for one Sanctuary hub NPC (`UNVERIFIED`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SanctuaryHubNpcAnchor {
+    pub kind: SanctuaryHubNpcKind,
+    pub actor_id: String,
+    pub location_uu: [f64; 3],
+}
+
+/// Registered world-space anchor for one Sanctuary hub interactive station (`UNVERIFIED`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SanctuaryHubStationAnchor {
+    pub kind: SanctuaryHubStationKind,
+    pub actor_id: String,
+    pub location_uu: [f64; 3],
+}
+
+/// Target identity returned by [`SanctuaryHubDirector::nearest_prompt`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SanctuaryHubTarget {
+    Npc(SanctuaryHubNpcKind),
+    Station {
+        kind: SanctuaryHubStationKind,
+        actor_id: String,
+    },
+}
+
+/// Contextual ambient interaction prompt for the nearest aimed-at Sanctuary hub NPC or station
+/// (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SanctuaryHubPrompt {
+    pub target: SanctuaryHubTarget,
+    pub display_name: String,
+    pub primary_prompt: String,
+    pub secondary_prompt: Option<String>,
+    pub usable: bool,
+    pub distance_uu: f64,
+}
+
+/// Result of tipping Moxxi's Sanctuary tip jar (`MO_Ep5_MoxxiTipJar`; `UNVERIFIED` in live game).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MoxxiTipOutcome {
+    pub accepted: bool,
+    pub amount_paid: u32,
+    pub cumulative_tipped: u32,
+    /// True on the tip that first reaches [`MOXXI_TIP_MILESTONE_PRIMARY`] (`$10,000`).
+    pub reached_primary_milestone: bool,
+    /// True on the tip that first reaches [`MOXXI_TIP_MILESTONE_SECONDARY`] (`$12,000`).
+    pub reached_secondary_milestone: bool,
+    pub toast: String,
+}
+
+/// Deterministic Sanctuary slot-machine reel outcome (`UNVERIFIED` host stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotMachineReward {
+    Miss,
+    CashPayout(u32),
+    EridiumBars(u32),
+    WeaponDrop { rarity_tier: u8 },
+    LiveGrenade,
+}
+
+/// Result of pulling a Sanctuary slot machine (`gd_slotmachine.SlotMachine`; `UNVERIFIED`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlotMachineSpinOutcome {
+    pub accepted: bool,
+    pub cost_paid: u32,
+    pub reward: SlotMachineReward,
+    pub spin_count: u32,
+    pub toast: String,
+}
+
+/// Unified outcome returned by [`SanctuaryHubDirector`] NPC and station interaction handlers
+/// (`UNVERIFIED` host stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub enum SanctuaryHubInteractionOutcome {
+    NpcMissionAccepted {
+        npc: SanctuaryHubNpcKind,
+        mission_id: String,
+        toast: String,
+    },
+    NpcMissionTurnedIn {
+        npc: SanctuaryHubNpcKind,
+        payout: MissionRewardPayout,
+    },
+    NpcGreeting {
+        npc: SanctuaryHubNpcKind,
+        toast: String,
+        ammo_refill: Option<BorrowedWeaponAmmoRefill>,
+    },
+    GoldenChestOpened {
+        keys_spent: u32,
+        toast: String,
+    },
+    GoldenChestDenied {
+        toast: String,
+    },
+    StationMenuRequested {
+        station: SanctuaryHubStationKind,
+        toast: String,
+    },
+    StationLocked {
+        station: SanctuaryHubStationKind,
+        toast: String,
+    },
+    PowerCoreUpdated {
+        previous: SanctuaryPowerCorePhase,
+        current: SanctuaryPowerCorePhase,
+        toast: String,
+    },
+    MoxxiTipped(MoxxiTipOutcome),
+    SlotMachineSpun(SlotMachineSpinOutcome),
+}
+
+/// Deterministic Sanctuary hub interaction director managing dynamically bound NPCs, hub stations,
+/// gate/power-core state, Golden Chest key spending, Moxxi tip-jar milestones, slot-machine spins,
+/// and NPC greeting / mission-giver routing (`UNVERIFIED` host stand-in; zero hardcoded real
+/// Sanctuary coordinates or verbatim dialogue, `AGENTS.md` rules 1 & 7).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SanctuaryHubDirector {
+    npcs: BTreeMap<SanctuaryHubNpcKind, SanctuaryHubNpcAnchor>,
+    stations: Vec<SanctuaryHubStationAnchor>,
+    power_core_phase: SanctuaryPowerCorePhase,
+    secret_stash_unlocked: bool,
+    interact_distance_uu: f64,
+    total_tipped_moxxi: u32,
+    moxxi_primary_milestone_claimed: bool,
+    moxxi_secondary_milestone_claimed: bool,
+    golden_chest_opens: u32,
+    slot_machine_spins: u32,
+    slot_rng_state: u64,
+    revision: u64,
+}
+
+impl Default for SanctuaryHubDirector {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SanctuaryHubDirector {
+    /// Creates an empty Sanctuary hub director in [`SanctuaryPowerCorePhase::ShieldOnline`] using
+    /// [`GIVER_INTERACTION_DISTANCE_UU`] (`350 uu`; call [`Self::with_live_interact_distance`] to
+    /// use the live-confirmed `512 uu` `WillowPlayerController.InteractDistance`).
+    pub fn new() -> Self {
+        Self {
+            npcs: BTreeMap::new(),
+            stations: Vec::new(),
+            power_core_phase: SanctuaryPowerCorePhase::ShieldOnline,
+            secret_stash_unlocked: false,
+            interact_distance_uu: GIVER_INTERACTION_DISTANCE_UU,
+            total_tipped_moxxi: 0,
+            moxxi_primary_milestone_claimed: false,
+            moxxi_secondary_milestone_claimed: false,
+            golden_chest_opens: 0,
+            slot_machine_spins: 0,
+            slot_rng_state: 0x5A1C_70A1_5107_2026,
+            revision: 1,
+        }
+    }
+
+    /// Configures the interaction reach to the live-confirmed `512 uu`
+    /// (`LIVE_PLAYER_INTERACT_DISTANCE_UU`, `WAVE_DE_REALGAME_PARITY.md` §3).
+    pub fn with_live_interact_distance(mut self) -> Self {
+        self.interact_distance_uu = LIVE_PLAYER_INTERACT_DISTANCE_UU;
+        self
+    }
+
+    /// Sets custom positive finite interaction distance (uu).
+    pub fn set_interact_distance_uu(&mut self, dist_uu: f64) -> &mut Self {
+        if dist_uu.is_finite() && dist_uu > 0.0 && self.interact_distance_uu != dist_uu {
+            self.interact_distance_uu = dist_uu;
+            self.bump_revision();
+        }
+        self
+    }
+
+    /// Current interaction distance (uu).
+    pub const fn interact_distance_uu(&self) -> f64 {
+        self.interact_distance_uu
+    }
+
+    /// Current Sanctuary gate / power-core progression phase.
+    pub const fn power_core_phase(&self) -> SanctuaryPowerCorePhase {
+        self.power_core_phase
+    }
+
+    /// Sets Sanctuary's gate and power-core progression phase (`UNVERIFIED`).
+    pub fn set_power_core_phase(&mut self, phase: SanctuaryPowerCorePhase) -> &mut Self {
+        if self.power_core_phase != phase {
+            self.power_core_phase = phase;
+            self.bump_revision();
+        }
+        self
+    }
+
+    /// Whether Claptrap's Secret Stash (`ClaptrapsSecretStash`) is unlocked.
+    pub const fn secret_stash_unlocked(&self) -> bool {
+        self.secret_stash_unlocked
+    }
+
+    /// Sets whether Claptrap's Secret Stash is unlocked (`Closed -> Unlocked`).
+    pub fn set_secret_stash_unlocked(&mut self, unlocked: bool) -> &mut Self {
+        if self.secret_stash_unlocked != unlocked {
+            self.secret_stash_unlocked = unlocked;
+            self.bump_revision();
+        }
+        self
+    }
+
+    /// Cumulative cash tipped into Moxxi's Sanctuary tip jar (`STAT_PLAYER_AMOUNT_TIPPED_MOXXI`).
+    pub const fn total_tipped_moxxi(&self) -> u32 {
+        self.total_tipped_moxxi
+    }
+
+    /// Number of times the Sanctuary Golden Chest has been opened in this session.
+    pub const fn golden_chest_opens(&self) -> u32 {
+        self.golden_chest_opens
+    }
+
+    /// Number of Sanctuary slot-machine pulls completed in this session.
+    pub const fn slot_machine_spins(&self) -> u32 {
+        self.slot_machine_spins
+    }
+
+    /// Monotonic revision bumped on every state mutation.
+    pub const fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn bump_revision(&mut self) {
+        self.revision = self.revision.saturating_add(1);
+    }
+
+    /// Registers or updates one named Sanctuary NPC anchor at runtime. Ignores non-finite locations.
+    pub fn register_npc_anchor(
+        &mut self,
+        kind: SanctuaryHubNpcKind,
+        actor_id: impl Into<String>,
+        location_uu: [f64; 3],
+    ) -> bool {
+        if !all_finite_v3(location_uu) {
+            return false;
+        }
+        self.npcs.insert(
+            kind,
+            SanctuaryHubNpcAnchor {
+                kind,
+                actor_id: actor_id.into(),
+                location_uu,
+            },
+        );
+        self.bump_revision();
+        true
+    }
+
+    /// Registers one interactive Sanctuary hub station anchor at runtime (supports multiple
+    /// instances of the same station kind, such as the 2 Sanctuary Slot Machines).
+    pub fn register_station_anchor(
+        &mut self,
+        kind: SanctuaryHubStationKind,
+        actor_id: impl Into<String>,
+        location_uu: [f64; 3],
+    ) -> bool {
+        if !all_finite_v3(location_uu) {
+            return false;
+        }
+        let id = actor_id.into();
+        if let Some(existing) = self
+            .stations
+            .iter_mut()
+            .find(|s| s.kind == kind && s.actor_id == id)
+        {
+            existing.location_uu = location_uu;
+        } else {
+            self.stations.push(SanctuaryHubStationAnchor {
+                kind,
+                actor_id: id,
+                location_uu,
+            });
+        }
+        self.bump_revision();
+        true
+    }
+
+    /// Dynamically classifies and binds runtime-loaded Sanctuary actors into NPC and station
+    /// anchors, returning `(npcs_bound, stations_bound)`. Zero real coordinates are hardcoded
+    /// (`AGENTS.md` rule 1).
+    pub fn resolve_from_actors(&mut self, bindings: &[SanctuaryHubActorBinding]) -> (usize, usize) {
+        let mut npc_count = 0usize;
+        let mut station_count = 0usize;
+        for b in bindings {
+            if !all_finite_v3(b.location_uu) {
+                continue;
+            }
+            if let Some(station) = SanctuaryHubStationKind::from_actor_hint(&b.definition_hint)
+                .or_else(|| SanctuaryHubStationKind::from_actor_hint(&b.actor_id))
+            {
+                if self.register_station_anchor(station, b.actor_id.clone(), b.location_uu) {
+                    station_count += 1;
+                }
+                // Crazy Earl's Black Market doubles as Earl's NPC anchor.
+                if station == SanctuaryHubStationKind::CrazyEarlBlackMarket
+                    && self.register_npc_anchor(
+                        SanctuaryHubNpcKind::CrazyEarl,
+                        b.actor_id.clone(),
+                        b.location_uu,
+                    )
+                {
+                    npc_count += 1;
+                }
+                continue;
+            }
+            if let Some(npc) = SanctuaryHubNpcKind::from_actor_hint(&b.definition_hint)
+                .or_else(|| SanctuaryHubNpcKind::from_actor_hint(&b.actor_id))
+                && self.register_npc_anchor(npc, b.actor_id.clone(), b.location_uu)
+            {
+                npc_count += 1;
+            }
+        }
+        (npc_count, station_count)
+    }
+
+    /// Lookup for a dynamically registered Sanctuary NPC anchor.
+    pub fn npc_anchor(&self, kind: SanctuaryHubNpcKind) -> Option<&SanctuaryHubNpcAnchor> {
+        self.npcs.get(&kind)
+    }
+
+    /// All registered Sanctuary hub stations in deterministic registration order.
+    pub fn stations(&self) -> &[SanctuaryHubStationAnchor] {
+        &self.stations
+    }
+
+    /// True when `station` is currently usable under the active [`SanctuaryPowerCorePhase`] and
+    /// unlock flags (`UNVERIFIED` host stand-in mirroring cooked `Sanctuary_Dynamic.upk` sequences).
+    pub fn is_station_usable(&self, station: SanctuaryHubStationKind) -> bool {
+        match station {
+            SanctuaryHubStationKind::GoldenChest
+            | SanctuaryHubStationKind::SlotMachine
+            | SanctuaryHubStationKind::MoxxiTipJar
+            | SanctuaryHubStationKind::QuickChange
+            | SanctuaryHubStationKind::FastTravel
+            | SanctuaryHubStationKind::BountyBoard => true,
+            SanctuaryHubStationKind::VaultBank
+            | SanctuaryHubStationKind::CrazyEarlBlackMarket => matches!(
+                self.power_core_phase,
+                SanctuaryPowerCorePhase::ShieldOnline
+                    | SanctuaryPowerCorePhase::ReplaceCoreSabotage
+                    | SanctuaryPowerCorePhase::SanctuaryAirborne
+            ),
+            SanctuaryHubStationKind::ClaptrapsSecretStash => self.secret_stash_unlocked,
+            SanctuaryHubStationKind::SanctuaryGate => {
+                self.power_core_phase == SanctuaryPowerCorePhase::GateLocked
+            }
+            SanctuaryHubStationKind::PowerCoreSlot => matches!(
+                self.power_core_phase,
+                SanctuaryPowerCorePhase::PowerCoreNeeded
+                    | SanctuaryPowerCorePhase::ReplaceCoreSabotage
+            ),
+        }
+    }
+
+    /// Computes slot-machine pull cost for `region_level` anchored at cooked
+    /// [`SLOT_MACHINE_BASE_COST`] (`$463` at level 8 Sanctuary stage; `1.13^(level - 8)` scaling is
+    /// an `UNVERIFIED` host stand-in).
+    pub fn slot_machine_cost_for_level(region_level: u32) -> u32 {
+        let lvl = region_level.clamp(1, 80);
+        if lvl == 8 {
+            return SLOT_MACHINE_BASE_COST;
+        }
+        let exp = (lvl as f64) - 8.0;
+        let scaled = (f64::from(SLOT_MACHINE_BASE_COST) * pow_f64(ENCOUNTER_LEVEL_SCALE_BASE, exp))
+            .max(10.0);
+        round_half_even(scaled).clamp(10.0, f64::from(u32::MAX)) as u32
+    }
+
+    fn is_aimed_at(&self, eye: [f64; 3], rot: Rotator, target: [f64; 3]) -> Option<f64> {
+        let dist = distance_v3(eye, target)?;
+        if dist > self.interact_distance_uu {
+            return None;
+        }
+        if dist <= 1.0e-6 {
+            return Some(0.0);
+        }
+        let fwd = rotator_axes(rot)[0];
+        if !all_finite_v3(fwd) {
+            return None;
+        }
+        let cos_angle = ((target[0] - eye[0]) * fwd[0]
+            + (target[1] - eye[1]) * fwd[1]
+            + (target[2] - eye[2]) * fwd[2])
+            / dist;
+        (cos_angle.is_finite() && cos_angle >= GIVER_AIM_CONE_COS).then_some(dist)
+    }
+
+    /// Returns the contextual prompt for the nearest aimed-at Sanctuary hub NPC or interactive
+    /// station within [`Self::interact_distance_uu`] (`UNVERIFIED` host stand-in).
+    pub fn nearest_prompt(
+        &self,
+        eye: [f64; 3],
+        rot: Rotator,
+        missions: Option<&CampaignMissionRunner>,
+        rpg: Option<&RockPaperGenocideState>,
+    ) -> Option<SanctuaryHubPrompt> {
+        let mut best: Option<SanctuaryHubPrompt> = None;
+
+        for anchor in self.npcs.values() {
+            let Some(dist) = self.is_aimed_at(eye, rot, anchor.location_uu) else {
+                continue;
+            };
+            let primary_prompt = self.npc_prompt_label(anchor.kind, missions, rpg);
+            let candidate = SanctuaryHubPrompt {
+                target: SanctuaryHubTarget::Npc(anchor.kind),
+                display_name: anchor.kind.display_name().to_string(),
+                primary_prompt,
+                secondary_prompt: None,
+                usable: true,
+                distance_uu: dist,
+            };
+            if best.as_ref().is_none_or(|b| dist < b.distance_uu) {
+                best = Some(candidate);
+            }
+        }
+
+        for station in &self.stations {
+            let Some(dist) = self.is_aimed_at(eye, rot, station.location_uu) else {
+                continue;
+            };
+            let usable = self.is_station_usable(station.kind);
+            let (primary_prompt, secondary_prompt) = self.station_prompt_labels(station.kind, usable);
+            let candidate = SanctuaryHubPrompt {
+                target: SanctuaryHubTarget::Station {
+                    kind: station.kind,
+                    actor_id: station.actor_id.clone(),
+                },
+                display_name: station.kind.display_name().to_string(),
+                primary_prompt,
+                secondary_prompt,
+                usable,
+                distance_uu: dist,
+            };
+            if best.as_ref().is_none_or(|b| dist < b.distance_uu) {
+                best = Some(candidate);
+            }
+        }
+
+        best
+    }
+
+    fn npc_prompt_label(
+        &self,
+        npc: SanctuaryHubNpcKind,
+        missions: Option<&CampaignMissionRunner>,
+        rpg: Option<&RockPaperGenocideState>,
+    ) -> String {
+        if npc == SanctuaryHubNpcKind::Marcus
+            && let Some(rpg_state) = rpg
+            && !rpg_state.all_trials_complete()
+        {
+            return match rpg_state.active_stage() {
+                SanctuaryFireMissionStage::NotStarted => "Accept Mission".to_string(),
+                SanctuaryFireMissionStage::ReadyToTurnIn => "Turn In Mission".to_string(),
+                SanctuaryFireMissionStage::GoToRange
+                | SanctuaryFireMissionStage::KillTargetWithFire => {
+                    format!("Talk to {} (Refill Range Ammo)", npc.display_name())
+                }
+                SanctuaryFireMissionStage::Complete => {
+                    format!("Talk to {}", npc.display_name())
+                }
+            };
+        }
+        if let Some(runner) = missions {
+            let key = npc.mission_giver_key();
+            if runner.missions().iter().any(|m| {
+                m.status == CampaignMissionStatus::ReadyToTurnIn
+                    && campaign_map_matches(&m.turn_in_map, "Sanctuary_P")
+                    && campaign_tag_matches(&m.turn_in_npc, key)
+            }) {
+                return format!("Turn In Mission ({})", npc.display_name());
+            }
+            if runner.missions().iter().any(|m| {
+                m.status == CampaignMissionStatus::Available
+                    && campaign_map_matches(&m.giver_map, "Sanctuary_P")
+                    && campaign_tag_matches(&m.giver_npc, key)
+            }) {
+                return format!("Accept Mission ({})", npc.display_name());
+            }
+        }
+        format!("Talk to {}", npc.display_name())
+    }
+
+    fn station_prompt_labels(
+        &self,
+        station: SanctuaryHubStationKind,
+        usable: bool,
+    ) -> (String, Option<String>) {
+        if !usable {
+            return (format!("{} (Locked)", station.display_name()), None);
+        }
+        match station {
+            SanctuaryHubStationKind::GoldenChest => (
+                format!("Open {} ({GOLDEN_CHEST_KEY_COST} Golden Key)", station.display_name()),
+                None,
+            ),
+            SanctuaryHubStationKind::MoxxiTipJar => (
+                format!("Tip ${MOXXI_TIP_PRIMARY_AMOUNT}"),
+                Some(format!("Tip ${MOXXI_TIP_SECONDARY_AMOUNT}")),
+            ),
+            SanctuaryHubStationKind::SlotMachine => (
+                format!("Play {} (${SLOT_MACHINE_BASE_COST})", station.display_name()),
+                None,
+            ),
+            SanctuaryHubStationKind::PowerCoreSlot => (
+                match self.power_core_phase {
+                    SanctuaryPowerCorePhase::ReplaceCoreSabotage => {
+                        "Replace Sanctuary Power Core".to_string()
+                    }
+                    _ => "Install Sanctuary Power Core".to_string(),
+                },
+                None,
+            ),
+            SanctuaryHubStationKind::SanctuaryGate => ("Request Gate Clearance".to_string(), None),
+            _ => (format!("Use {}", station.display_name()), None),
+        }
+    }
+
+    /// Routes interaction with a named Sanctuary NPC:
+    /// 1. Turns in any `ReadyToTurnIn` Sanctuary mission on `missions` matching `npc`.
+    /// 2. Accepts any `Available` Sanctuary mission on `missions` matching `npc`.
+    /// 3. For Marcus during active `RockPaperGenocideState`, tops up borrowed range pistol ammo.
+    /// 4. Falls back to neutral own-words hub greeting (`UNVERIFIED`; zero verbatim game dialogue).
+    pub fn interact_npc(
+        &mut self,
+        npc: SanctuaryHubNpcKind,
+        missions: Option<&mut CampaignMissionRunner>,
+        rpg: Option<&mut RockPaperGenocideState>,
+    ) -> SanctuaryHubInteractionOutcome {
+        if let Some(runner) = missions {
+            let key = npc.mission_giver_key();
+            if let Some(turn_in_id) = runner
+                .missions()
+                .iter()
+                .find(|m| {
+                    m.status == CampaignMissionStatus::ReadyToTurnIn
+                        && campaign_map_matches(&m.turn_in_map, "Sanctuary_P")
+                        && campaign_tag_matches(&m.turn_in_npc, key)
+                })
+                .map(|m| m.id.clone())
+                && let Some(payout) = runner.turn_in_mission(&turn_in_id)
+            {
+                self.bump_revision();
+                return SanctuaryHubInteractionOutcome::NpcMissionTurnedIn { npc, payout };
+            }
+            if let Some(accept_id) = runner
+                .missions()
+                .iter()
+                .find(|m| {
+                    m.status == CampaignMissionStatus::Available
+                        && campaign_map_matches(&m.giver_map, "Sanctuary_P")
+                        && campaign_tag_matches(&m.giver_npc, key)
+                })
+                .map(|m| m.id.clone())
+                && let Some(toast) = runner.accept_mission(&accept_id)
+            {
+                self.bump_revision();
+                return SanctuaryHubInteractionOutcome::NpcMissionAccepted {
+                    npc,
+                    mission_id: accept_id,
+                    toast,
+                };
+            }
+        }
+
+        let ammo_refill = if npc == SanctuaryHubNpcKind::Marcus {
+            rpg.and_then(RockPaperGenocideState::request_marcus_ammo_refill)
+        } else {
+            None
+        };
+        let toast = if ammo_refill.is_some() {
+            "Marcus: Magazine topped off for the firing range.".to_string()
+        } else {
+            npc.neutral_greeting_toast().to_string()
+        };
+        SanctuaryHubInteractionOutcome::NpcGreeting {
+            npc,
+            toast,
+            ammo_refill,
+        }
+    }
+
+    /// Handles tipping Moxxi's Sanctuary tip jar (`$100` primary or `$1000` secondary from cooked
+    /// `MO_Ep5_MoxxiTipJar`), updating `STAT_PLAYER_AMOUNT_TIPPED_MOXXI` and firing idempotent
+    /// milestones at `$10,000` and `$12,000` (`UNVERIFIED` in live game).
+    pub fn tip_moxxi(&mut self, secondary_large_tip: bool, player_cash: &mut u32) -> MoxxiTipOutcome {
+        let cost = if secondary_large_tip {
+            MOXXI_TIP_SECONDARY_AMOUNT
+        } else {
+            MOXXI_TIP_PRIMARY_AMOUNT
+        };
+        if *player_cash < cost {
+            return MoxxiTipOutcome {
+                accepted: false,
+                amount_paid: 0,
+                cumulative_tipped: self.total_tipped_moxxi,
+                reached_primary_milestone: false,
+                reached_secondary_milestone: false,
+                toast: format!("Not enough cash to tip ${cost}."),
+            };
+        }
+        *player_cash -= cost;
+        self.total_tipped_moxxi = self.total_tipped_moxxi.saturating_add(cost);
+        let reached_primary =
+            !self.moxxi_primary_milestone_claimed && self.total_tipped_moxxi >= MOXXI_TIP_MILESTONE_PRIMARY;
+        if reached_primary {
+            self.moxxi_primary_milestone_claimed = true;
+        }
+        let reached_secondary = !self.moxxi_secondary_milestone_claimed
+            && self.total_tipped_moxxi >= MOXXI_TIP_MILESTONE_SECONDARY;
+        if reached_secondary {
+            self.moxxi_secondary_milestone_claimed = true;
+        }
+        self.bump_revision();
+        let toast = if reached_secondary {
+            format!(
+                "Tipped ${cost} (Total ${}) — Moxxi secondary reward milestone reached!",
+                self.total_tipped_moxxi
+            )
+        } else if reached_primary {
+            format!(
+                "Tipped ${cost} (Total ${}) — Moxxi primary reward milestone reached!",
+                self.total_tipped_moxxi
+            )
+        } else {
+            format!("Tipped ${cost} to Moxxi (Total ${}).", self.total_tipped_moxxi)
+        };
+        MoxxiTipOutcome {
+            accepted: true,
+            amount_paid: cost,
+            cumulative_tipped: self.total_tipped_moxxi,
+            reached_primary_milestone: reached_primary,
+            reached_secondary_milestone: reached_secondary,
+            toast,
+        }
+    }
+
+    /// Attempts to open the Sanctuary Golden Chest (`GOLDEN_CHEST_KEY_COST = 1` Golden Key from
+    /// cooked `InteractiveObj_TreasureChest_Golden`; `UNVERIFIED` in live game).
+    pub fn open_golden_chest(&mut self, player_golden_keys: &mut u32) -> SanctuaryHubInteractionOutcome {
+        if *player_golden_keys < GOLDEN_CHEST_KEY_COST {
+            return SanctuaryHubInteractionOutcome::GoldenChestDenied {
+                toast: "Golden Chest requires 1 Golden Key.".to_string(),
+            };
+        }
+        *player_golden_keys -= GOLDEN_CHEST_KEY_COST;
+        self.golden_chest_opens = self.golden_chest_opens.saturating_add(1);
+        self.bump_revision();
+        SanctuaryHubInteractionOutcome::GoldenChestOpened {
+            keys_spent: GOLDEN_CHEST_KEY_COST,
+            toast: format!(
+                "Opened Golden Chest (-{GOLDEN_CHEST_KEY_COST} Golden Key; {} remaining).",
+                *player_golden_keys
+            ),
+        }
+    }
+
+    /// Spins a Sanctuary slot machine (`gd_slotmachine.SlotMachine`, cooked base cost `$463`),
+    /// deducting cash and rolling a deterministic reward via xorshift64* (`UNVERIFIED` stand-in).
+    pub fn spin_slot_machine(
+        &mut self,
+        player_cash: &mut u32,
+        region_level: u32,
+    ) -> SlotMachineSpinOutcome {
+        let cost = Self::slot_machine_cost_for_level(region_level);
+        if *player_cash < cost {
+            return SlotMachineSpinOutcome {
+                accepted: false,
+                cost_paid: 0,
+                reward: SlotMachineReward::Miss,
+                spin_count: self.slot_machine_spins,
+                toast: format!("Slot Machine requires ${cost}."),
+            };
+        }
+        *player_cash -= cost;
+        self.slot_machine_spins = self.slot_machine_spins.saturating_add(1);
+        let roll = next_unit_f32(&mut self.slot_rng_state);
+        let reward = if roll < 0.38 {
+            SlotMachineReward::Miss
+        } else if roll < 0.66 {
+            let payout = cost.saturating_mul(2);
+            *player_cash = player_cash.saturating_add(payout);
+            SlotMachineReward::CashPayout(payout)
+        } else if roll < 0.80 {
+            SlotMachineReward::EridiumBars(4)
+        } else if roll < 0.92 {
+            let tier = if roll > 0.89 { 3 } else { 2 };
+            SlotMachineReward::WeaponDrop { rarity_tier: tier }
+        } else {
+            SlotMachineReward::LiveGrenade
+        };
+        self.bump_revision();
+        let toast = match reward {
+            SlotMachineReward::Miss => "Slot Machine: No prize this pull.".to_string(),
+            SlotMachineReward::CashPayout(amt) => format!("Slot Machine: Cash payout +${amt}!"),
+            SlotMachineReward::EridiumBars(bars) => format!("Slot Machine: Won {bars} Eridium!"),
+            SlotMachineReward::WeaponDrop { rarity_tier } => {
+                format!("Slot Machine: Weapon dispensed (tier {rarity_tier})!")
+            }
+            SlotMachineReward::LiveGrenade => "Slot Machine: Watch out — live grenade!".to_string(),
+        };
+        SlotMachineSpinOutcome {
+            accepted: true,
+            cost_paid: cost,
+            reward,
+            spin_count: self.slot_machine_spins,
+            toast,
+        }
+    }
+
+    /// Advances Sanctuary's gate or power-core state when interacting with `SanctuaryGate` or
+    /// `PowerCoreSlot` (`UNVERIFIED` host stand-in).
+    pub fn interact_power_core_or_gate(
+        &mut self,
+        station: SanctuaryHubStationKind,
+    ) -> SanctuaryHubInteractionOutcome {
+        let prev = self.power_core_phase;
+        let next = match (station, prev) {
+            (SanctuaryHubStationKind::SanctuaryGate, SanctuaryPowerCorePhase::GateLocked) => {
+                Some(SanctuaryPowerCorePhase::PowerCoreNeeded)
+            }
+            (SanctuaryHubStationKind::PowerCoreSlot, SanctuaryPowerCorePhase::PowerCoreNeeded) => {
+                Some(SanctuaryPowerCorePhase::ShieldOnline)
+            }
+            (
+                SanctuaryHubStationKind::PowerCoreSlot,
+                SanctuaryPowerCorePhase::ReplaceCoreSabotage,
+            ) => Some(SanctuaryPowerCorePhase::SanctuaryAirborne),
+            _ => None,
+        };
+        if let Some(current) = next {
+            self.power_core_phase = current;
+            self.bump_revision();
+            SanctuaryHubInteractionOutcome::PowerCoreUpdated {
+                previous: prev,
+                current,
+                toast: format!(
+                    "Sanctuary state updated: gate={}, power_core={}",
+                    current.gate_sequence_name(),
+                    current.power_supply_sequence_name()
+                ),
+            }
+        } else {
+            SanctuaryHubInteractionOutcome::StationLocked {
+                station,
+                toast: format!("{} cannot be operated right now.", station.display_name()),
+            }
+        }
+    }
+
+    /// Routes interaction with any Sanctuary hub station (`UNVERIFIED` host stand-in).
+    pub fn interact_station(
+        &mut self,
+        station: SanctuaryHubStationKind,
+        secondary_action: bool,
+        player_cash: &mut u32,
+        player_golden_keys: &mut u32,
+        region_level: u32,
+    ) -> SanctuaryHubInteractionOutcome {
+        if !self.is_station_usable(station) {
+            return SanctuaryHubInteractionOutcome::StationLocked {
+                station,
+                toast: format!("{} is currently locked.", station.display_name()),
+            };
+        }
+        match station {
+            SanctuaryHubStationKind::GoldenChest => self.open_golden_chest(player_golden_keys),
+            SanctuaryHubStationKind::MoxxiTipJar => {
+                SanctuaryHubInteractionOutcome::MoxxiTipped(self.tip_moxxi(secondary_action, player_cash))
+            }
+            SanctuaryHubStationKind::SlotMachine => SanctuaryHubInteractionOutcome::SlotMachineSpun(
+                self.spin_slot_machine(player_cash, region_level),
+            ),
+            SanctuaryHubStationKind::SanctuaryGate | SanctuaryHubStationKind::PowerCoreSlot => {
+                self.interact_power_core_or_gate(station)
+            }
+            SanctuaryHubStationKind::VaultBank
+            | SanctuaryHubStationKind::ClaptrapsSecretStash
+            | SanctuaryHubStationKind::QuickChange
+            | SanctuaryHubStationKind::FastTravel
+            | SanctuaryHubStationKind::BountyBoard
+            | SanctuaryHubStationKind::CrazyEarlBlackMarket => {
+                SanctuaryHubInteractionOutcome::StationMenuRequested {
+                    station,
+                    toast: format!("Opened {}.", station.display_name()),
+                }
+            }
+        }
+    }
+
+    /// Emits tactical map landmarks for every dynamically registered, usable Sanctuary station.
+    pub fn map_landmarks(&self) -> Vec<MapLandmark> {
+        self.stations
+            .iter()
+            .filter(|s| self.is_station_usable(s.kind))
+            .map(|s| MapLandmarkView {
+                label: s.kind.display_name().to_string(),
+                kind: s.kind.map_landmark_kind().to_string(),
+                position: v3_to_f32(s.location_uu),
+            })
+            .collect()
+    }
+}
+
 // ------------------------------------------------------------------------------------------------ Unit tests
 
 #[cfg(test)]
@@ -13295,5 +14983,424 @@ mod tests {
         assert!(rpg.try_turn_in_with_range(eye_facing_marcus, face_plus_x, &mut range).is_some());
         assert!(rpg.active_waypoint().is_none());
         assert!(rpg.active_waypoint_world_uu().is_none());
+    }
+
+    // --------------------------------------------------------------------------------------------
+    // Wave 5B (lane P5-18) Synthetic Unit Tests: Sanctuary Hub Director & RPG Ground-Truth Polish
+    // --------------------------------------------------------------------------------------------
+
+    #[test]
+    fn p5_18_rpg_cooked_weapon_paths_dynamic_anchors_and_turn_in_gate() {
+        // Every stage exposes its cooked Startup.upk MissionWeaponBalanceDefinition path and
+        // Sanctuary_Dynamic.upk dummy archetype + damage type comparison path.
+        assert_eq!(
+            RockPaperGenocideElement::Fire.borrowed_weapon_spec().balance_path,
+            Some(SANCTUARY_FIRE_MISSION_WEAPON_PATH)
+        );
+        assert_eq!(
+            RockPaperGenocideElement::Shock.borrowed_weapon_spec().balance_path,
+            Some(SANCTUARY_SHOCK_MISSION_WEAPON_PATH)
+        );
+        assert_eq!(
+            RockPaperGenocideElement::Corrosive.borrowed_weapon_spec().balance_path,
+            Some(SANCTUARY_CORROSIVE_MISSION_WEAPON_PATH)
+        );
+        assert_eq!(
+            RockPaperGenocideElement::Slag.borrowed_weapon_spec().balance_path,
+            Some(SANCTUARY_SLAG_MISSION_WEAPON_PATH)
+        );
+        assert_eq!(
+            RockPaperGenocideElement::Shock.dummy_archetype_path(),
+            "GD_TargetDummy_Shield.Character.Pawn_TargetDummy_Shield"
+        );
+        assert_eq!(
+            RockPaperGenocideElement::Corrosive.dummy_archetype_path(),
+            "GD_TargetDummyBot.Character.Pawn_TargetDummyBot"
+        );
+        assert_eq!(
+            RockPaperGenocideElement::Slag.required_damage_type_path(),
+            "GD_Amp.DamageType.DmgType_Amp_Impact"
+        );
+
+        // Dynamic anchor discovery from synthetic runtime actor candidates (zero hardcoded map coords).
+        let synthetic_actors = vec![
+            SanctuaryAnchorCandidate {
+                object_or_archetype: "GD_Marcus.Character.Pawn_Marcus".to_string(),
+                location_uu: [200.0, 100.0, 50.0],
+                trigger_radius_uu: None,
+            },
+            SanctuaryAnchorCandidate {
+                object_or_archetype: "GD_Z1_RockPaperGenocideData.IO_RockPaperGenocide_TargetHolder"
+                    .to_string(),
+                location_uu: [900.0, 100.0, 50.0],
+                trigger_radius_uu: None,
+            },
+            SanctuaryAnchorCandidate {
+                object_or_archetype: "WillowWaypoint_9.RockPaper_GoToRange".to_string(),
+                location_uu: [560.0, 100.0, 50.0],
+                trigger_radius_uu: None,
+            },
+        ];
+        let resolved = SanctuaryMissionAnchors::resolve_from_world_actors(&synthetic_actors)
+            .expect("dynamic anchors resolved");
+        assert!(resolved.discovered);
+        assert_eq!(resolved.marcus_counter, [200.0, 100.0, 50.0]);
+        assert_eq!(resolved.target_dummy, [900.0, 100.0, 50.0]);
+        assert_eq!(resolved.range_zone_center, [560.0, 100.0, 50.0]);
+        assert!(
+            (resolved.range_zone_radius - COOKED_RANGE_TRIGGER_RADIUS_UU).abs() < 1e-6,
+            "default range radius should match cooked WillowWaypoint_9 cylinder"
+        );
+
+        // Explicit turn-in gate checks every precondition cleanly.
+        let mut rpg = RockPaperGenocideState::from_anchors(resolved);
+        let eye_near_facing = [50.0, 100.0, 50.0];
+        let eye_far = [-500.0, 100.0, 50.0];
+        let face_plus_x = Rotator::default();
+        let face_minus_x = Rotator::new(0, 32768, 0);
+
+        assert!(matches!(
+            rpg.evaluate_turn_in_gate(eye_near_facing, face_plus_x),
+            RockPaperGenocideTurnInGate::ObjectiveIncomplete {
+                element: RockPaperGenocideElement::Fire,
+                stage: SanctuaryFireMissionStage::NotStarted
+            }
+        ));
+        rpg.force_stage(
+            RockPaperGenocideElement::Fire,
+            SanctuaryFireMissionStage::ReadyToTurnIn,
+        );
+        assert!(matches!(
+            rpg.evaluate_turn_in_gate(eye_far, face_plus_x),
+            RockPaperGenocideTurnInGate::NotInRange { .. }
+        ));
+        assert_eq!(
+            rpg.evaluate_turn_in_gate(eye_near_facing, face_minus_x),
+            RockPaperGenocideTurnInGate::NotAimingAtGiver
+        );
+        assert!(matches!(
+            rpg.evaluate_turn_in_gate(eye_near_facing, face_plus_x),
+            RockPaperGenocideTurnInGate::Ready {
+                element: RockPaperGenocideElement::Fire,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn p5_18_rpg_elemental_immunity_and_automatic_marcus_ammo_refill() {
+        let marcus = [100.0, 0.0, 0.0];
+        let booth = [420.0, 0.0, 0.0];
+        let dummy_pos = [760.0, 0.0, 0.0];
+        let eye_facing_marcus = [-50.0, 0.0, 0.0];
+        let face_plus_x = Rotator::default();
+
+        let anchors =
+            SanctuaryMissionAnchors::discovered(marcus, dummy_pos, booth, COOKED_RANGE_TRIGGER_RADIUS_UU)
+                .expect("anchors");
+        let mut rpg = RockPaperGenocideState::new_chained_four_stage(anchors)
+            .with_elemental_immunity_mode(true);
+        let mut range = SanctuaryRangeCombatState::empty();
+
+        assert!(rpg.elemental_immunity_mode());
+        assert!(rpg.try_interact_marcus_with_range(eye_facing_marcus, face_plus_x, &mut range).is_some());
+        assert!(rpg.on_player_position_with_range(booth, &mut range));
+
+        // 1. In immunity mode, massive wrong-element damage deals 0 damage and keeps Fire dummy intact.
+        let initial_hp = range.combatant_by_id(RANGE_DUMMY_FIRE_ID).unwrap().hp;
+        let immune_hit = rpg
+            .register_dummy_hit(&mut range, 9999.0, DamageElement::Shock, true, 50.0, 1.0, None)
+            .expect("immune feedback");
+        assert!(!immune_hit.is_effective_match);
+        assert_eq!(immune_hit.damage_dealt, 0.0);
+        assert_eq!(immune_hit.effectiveness_multiplier, 0.0);
+        assert!(!immune_hit.dummy_killed);
+        assert!(immune_hit.feedback_toast.contains("IMMUNE"));
+        assert_eq!(
+            range.combatant_by_id(RANGE_DUMMY_FIRE_ID).unwrap().hp,
+            initial_hp
+        );
+        assert_eq!(rpg.record(RockPaperGenocideElement::Fire).wrong_element_hits, 1);
+
+        // 2. Low-ammo safeguard automatically queues Marcus ammo top-up during active stages.
+        assert!(rpg.on_borrowed_weapon_ammo_state(4, 24).is_none());
+        let auto_refill = rpg
+            .on_borrowed_weapon_ammo_state(0, 0)
+            .expect("low ammo triggers automatic refill");
+        assert_eq!(auto_refill.item_id, BORROWED_WEAPON_FIRE_ID);
+        assert_eq!(auto_refill.trial, RockPaperGenocideElement::Fire);
+        assert_eq!(auto_refill.magazine_rounds, 12);
+        assert_eq!(auto_refill.reserve_rounds, 120);
+        assert_eq!(rpg.drain_ammo_refills().len(), 1);
+
+        // Re-interacting with Marcus during an active range stage also queues a free ammo refill.
+        let talk = rpg
+            .try_interact_marcus(eye_facing_marcus, face_plus_x)
+            .expect("in-progress Marcus interaction");
+        assert!(talk.status_toast.contains("Ammo Refilled"));
+        assert_eq!(rpg.drain_ammo_refills().len(), 1);
+
+        // 3. Matching Fire kill advances to Shock; test Stage 4 Slag immunity + non-lethal priming.
+        assert!(
+            rpg.register_dummy_hit(&mut range, 400.0, DamageElement::Fire, false, 18.0, 1.0, None)
+                .unwrap()
+                .objective_completed
+        );
+        assert!(
+            rpg.register_dummy_hit(&mut range, 600.0, DamageElement::Shock, false, 18.0, 1.0, None)
+                .unwrap()
+                .objective_completed
+        );
+        assert!(
+            rpg.register_dummy_hit(&mut range, 600.0, DamageElement::Corrosive, false, 16.0, 1.0, None)
+                .unwrap()
+                .objective_completed
+        );
+        assert_eq!(rpg.active_element(), RockPaperGenocideElement::Slag);
+
+        // Unslagged Kinetic shot is IMMUNE (0 dmg).
+        let unslagged_immune = rpg
+            .register_dummy_hit(&mut range, 9999.0, DamageElement::Kinetic, false, 0.0, 0.0, None)
+            .expect("unslagged immune");
+        assert_eq!(unslagged_immune.damage_dealt, 0.0);
+        assert!(!unslagged_immune.dummy_killed);
+        assert!(unslagged_immune.feedback_toast.contains("IMMUNE"));
+
+        // Overpowered Slag shot coats the dummy (`SlagPrimed`) WITHOUT prematurely killing it!
+        let slag_prime = rpg
+            .register_dummy_hit(&mut range, 9999.0, DamageElement::Slag, false, 0.0, 1.0, None)
+            .expect("slag coating");
+        assert!(!slag_prime.dummy_killed);
+        assert_eq!(slag_prime.dummy_state, RangeDummyTrialState::SlagPrimed);
+        assert!(range.combatant_by_id(RANGE_DUMMY_SLAG_ID).unwrap().alive);
+
+        // Non-Slag follow-up now kills and completes Stage 4 cleanly!
+        let slag_finish = rpg
+            .register_dummy_hit(&mut range, 200.0, DamageElement::Kinetic, false, 0.0, 0.0, None)
+            .expect("amplified finish");
+        assert!(slag_finish.slag_amp_triggered);
+        assert!(slag_finish.dummy_killed);
+        assert!(slag_finish.objective_completed);
+        assert_eq!(rpg.active_stage(), SanctuaryFireMissionStage::ReadyToTurnIn);
+    }
+
+    #[test]
+    fn p5_18_sanctuary_hub_director_npcs_stations_power_core_golden_chest_moxxi_and_slots() {
+        let mut hub = SanctuaryHubDirector::new().with_live_interact_distance();
+        assert_eq!(hub.interact_distance_uu(), LIVE_PLAYER_INTERACT_DISTANCE_UU);
+
+        // Dynamically bind synthetic Sanctuary hub actors (all 10 NPCs + core hub stations).
+        let bindings = vec![
+            SanctuaryHubActorBinding {
+                actor_id: "WillowAIPawn_Roland".to_string(),
+                definition_hint: "GD_RolandNPC.Character.Pawn_RolandNPC".to_string(),
+                location_uu: [200.0, 0.0, 0.0],
+            },
+            SanctuaryHubActorBinding {
+                actor_id: "WillowAIPawn_Lilith".to_string(),
+                definition_hint: "GD_LilithNPC.Character.Pawn_LilithNPC".to_string(),
+                location_uu: [240.0, 80.0, 0.0],
+            },
+            SanctuaryHubActorBinding {
+                actor_id: "WillowAIPawn_Marcus".to_string(),
+                definition_hint: "GD_Marcus.Character.Pawn_Marcus".to_string(),
+                location_uu: [150.0, 400.0, 0.0],
+            },
+            SanctuaryHubActorBinding {
+                actor_id: "WillowInteractiveObject_Golden".to_string(),
+                definition_hint:
+                    "GD_Balance_Treasure.InteractiveObjects.InteractiveObj_TreasureChest_Golden"
+                        .to_string(),
+                location_uu: [500.0, 0.0, 0.0],
+            },
+            SanctuaryHubActorBinding {
+                actor_id: "WillowInteractiveObject_TipJar".to_string(),
+                definition_hint: "GD_Episode05Data.BalanceDefs.MO_Ep5_MoxxiTipJar".to_string(),
+                location_uu: [800.0, 0.0, 0.0],
+            },
+            SanctuaryHubActorBinding {
+                actor_id: "WillowInteractiveObject_Slot0".to_string(),
+                definition_hint: "gd_slotmachine.SlotMachine".to_string(),
+                location_uu: [850.0, 60.0, 0.0],
+            },
+            SanctuaryHubActorBinding {
+                actor_id: "WillowInteractiveObject_Slot1".to_string(),
+                definition_hint: "gd_slotmachine.SlotMachine".to_string(),
+                location_uu: [850.0, -60.0, 0.0],
+            },
+            SanctuaryHubActorBinding {
+                actor_id: "WillowInteractiveObject_Bank".to_string(),
+                definition_hint: "GD_GameSystemMachines.InteractiveObjects.Bank".to_string(),
+                location_uu: [1100.0, 0.0, 0.0],
+            },
+            SanctuaryHubActorBinding {
+                actor_id: "WillowInteractiveObject_Stash".to_string(),
+                definition_hint:
+                    "GD_GameSystemMachines.InteractiveObjects.ClaptrapsSecretStash".to_string(),
+                location_uu: [1200.0, 0.0, 0.0],
+            },
+            SanctuaryHubActorBinding {
+                actor_id: "WillowInteractiveObject_Earl".to_string(),
+                definition_hint:
+                    "GD_Balance_Shopping.VendingMachines.InteractiveObj_CrazyEarl_BlackMarket"
+                        .to_string(),
+                location_uu: [1400.0, 0.0, 0.0],
+            },
+            SanctuaryHubActorBinding {
+                actor_id: "WillowInteractiveObject_Gate".to_string(),
+                definition_hint: "GD_SanctuaryObjects.InteractiveObjects.SanctuaryGate".to_string(),
+                location_uu: [1600.0, 0.0, 0.0],
+            },
+            SanctuaryHubActorBinding {
+                actor_id: "WillowInteractiveObject_PowerCore".to_string(),
+                definition_hint: "GD_Episode03Data.InteractiveObjects.MO_Ep3_PowerSupply"
+                    .to_string(),
+                location_uu: [1700.0, 0.0, 0.0],
+            },
+            SanctuaryHubActorBinding {
+                actor_id: "FastTravelStation_0".to_string(),
+                definition_hint: "GD_GameSystemMachines.InteractiveObjects.FastTravelMachine"
+                    .to_string(),
+                location_uu: [1900.0, 0.0, 0.0],
+            },
+            SanctuaryHubActorBinding {
+                actor_id: "QuickChange_0".to_string(),
+                definition_hint:
+                    "GD_GameSystemMachines.InteractiveObjects.CharacterCustomizationMachine"
+                        .to_string(),
+                location_uu: [2000.0, 0.0, 0.0],
+            },
+        ];
+        let (npcs_bound, stations_bound) = hub.resolve_from_actors(&bindings);
+        assert_eq!(npcs_bound, 4); // Roland, Lilith, Marcus, + CrazyEarl via Black Market
+        assert_eq!(stations_bound, 11);
+        assert!(hub.npc_anchor(SanctuaryHubNpcKind::CrazyEarl).is_some());
+
+        // 1. Sanctuary Gate & Power-Core state machine governs Bank/Earl/Gate/PowerCore usability.
+        hub.set_power_core_phase(SanctuaryPowerCorePhase::GateLocked);
+        assert!(!hub.power_core_phase().gate_open());
+        assert!(!hub.is_station_usable(SanctuaryHubStationKind::VaultBank));
+        assert!(!hub.is_station_usable(SanctuaryHubStationKind::CrazyEarlBlackMarket));
+        assert!(hub.is_station_usable(SanctuaryHubStationKind::SanctuaryGate));
+        let mut cash = 20_000u32;
+        let mut keys = 2u32;
+        assert!(matches!(
+            hub.interact_station(SanctuaryHubStationKind::VaultBank, false, &mut cash, &mut keys, 8),
+            SanctuaryHubInteractionOutcome::StationLocked {
+                station: SanctuaryHubStationKind::VaultBank,
+                ..
+            }
+        ));
+        assert!(matches!(
+            hub.interact_station(SanctuaryHubStationKind::SanctuaryGate, false, &mut cash, &mut keys, 8),
+            SanctuaryHubInteractionOutcome::PowerCoreUpdated {
+                previous: SanctuaryPowerCorePhase::GateLocked,
+                current: SanctuaryPowerCorePhase::PowerCoreNeeded,
+                ..
+            }
+        ));
+        assert!(hub.is_station_usable(SanctuaryHubStationKind::PowerCoreSlot));
+        assert!(matches!(
+            hub.interact_station(SanctuaryHubStationKind::PowerCoreSlot, false, &mut cash, &mut keys, 8),
+            SanctuaryHubInteractionOutcome::PowerCoreUpdated {
+                previous: SanctuaryPowerCorePhase::PowerCoreNeeded,
+                current: SanctuaryPowerCorePhase::ShieldOnline,
+                ..
+            }
+        ));
+        assert!(hub.power_core_phase().shield_powered());
+        assert!(hub.is_station_usable(SanctuaryHubStationKind::VaultBank));
+        assert!(hub.is_station_usable(SanctuaryHubStationKind::CrazyEarlBlackMarket));
+
+        // Claptrap's Secret Stash starts locked (`Closed`) and unlocks cleanly (`Unlocked`).
+        assert!(!hub.is_station_usable(SanctuaryHubStationKind::ClaptrapsSecretStash));
+        hub.set_secret_stash_unlocked(true);
+        assert!(matches!(
+            hub.interact_station(
+                SanctuaryHubStationKind::ClaptrapsSecretStash,
+                false,
+                &mut cash,
+                &mut keys,
+                8
+            ),
+            SanctuaryHubInteractionOutcome::StationMenuRequested {
+                station: SanctuaryHubStationKind::ClaptrapsSecretStash,
+                ..
+            }
+        ));
+
+        // 2. Golden Chest consumes exactly 1 Golden Key per open and denies at 0 keys.
+        assert!(matches!(
+            hub.interact_station(SanctuaryHubStationKind::GoldenChest, false, &mut cash, &mut keys, 8),
+            SanctuaryHubInteractionOutcome::GoldenChestOpened { keys_spent: 1, .. }
+        ));
+        assert_eq!(keys, 1);
+        assert!(matches!(
+            hub.interact_station(SanctuaryHubStationKind::GoldenChest, false, &mut cash, &mut keys, 8),
+            SanctuaryHubInteractionOutcome::GoldenChestOpened { keys_spent: 1, .. }
+        ));
+        assert_eq!(keys, 0);
+        assert!(matches!(
+            hub.interact_station(SanctuaryHubStationKind::GoldenChest, false, &mut cash, &mut keys, 8),
+            SanctuaryHubInteractionOutcome::GoldenChestDenied { .. }
+        ));
+        assert_eq!(hub.golden_chest_opens(), 2);
+
+        // 3. Moxxi Tip Jar uses cooked $100/$1000 costs and fires cooked $10,000/$12,000 milestones once.
+        let t1 = hub.tip_moxxi(false, &mut cash);
+        assert!(t1.accepted && t1.amount_paid == MOXXI_TIP_PRIMARY_AMOUNT);
+        assert!(!t1.reached_primary_milestone);
+        for _ in 0..9 {
+            let t = hub.tip_moxxi(true, &mut cash);
+            assert!(t.accepted && !t.reached_primary_milestone);
+        }
+        // Cumulative = 9100 -> next $1000 reaches 10100 (primary milestone!).
+        let t_primary = hub.tip_moxxi(true, &mut cash);
+        assert!(t_primary.reached_primary_milestone);
+        assert!(!t_primary.reached_secondary_milestone);
+        // Next $1000 -> 11100, then $1000 -> 12100 (secondary milestone!).
+        assert!(!hub.tip_moxxi(true, &mut cash).reached_secondary_milestone);
+        let t_secondary = hub.tip_moxxi(true, &mut cash);
+        assert!(!t_secondary.reached_primary_milestone);
+        assert!(t_secondary.reached_secondary_milestone);
+
+        // 4. Slot Machine uses cooked $463 base cost at Sanctuary L8 and produces deterministic rolls.
+        assert_eq!(
+            SanctuaryHubDirector::slot_machine_cost_for_level(8),
+            SLOT_MACHINE_BASE_COST
+        );
+        let spin = hub.spin_slot_machine(&mut cash, 8);
+        assert!(spin.accepted && spin.cost_paid == SLOT_MACHINE_BASE_COST);
+        assert_eq!(hub.slot_machine_spins(), 1);
+
+        // 5. Ambient prompt & NPC mission-giver routing for Marcus vs Roland.
+        let mut runner = CampaignMissionRunner::new();
+        let prompt_marcus = hub
+            .nearest_prompt([0.0, 400.0, 0.0], Rotator::default(), Some(&runner), None)
+            .expect("Marcus prompt in range");
+        assert_eq!(
+            prompt_marcus.target,
+            SanctuaryHubTarget::Npc(SanctuaryHubNpcKind::Marcus)
+        );
+        assert!(prompt_marcus.primary_prompt.contains("Accept Mission"));
+        // Interacting with Marcus accepts `rock_paper_genocide_fire` via CampaignMissionRunner.
+        assert!(matches!(
+            hub.interact_npc(SanctuaryHubNpcKind::Marcus, Some(&mut runner), None),
+            SanctuaryHubInteractionOutcome::NpcMissionAccepted {
+                npc: SanctuaryHubNpcKind::Marcus,
+                ..
+            }
+        ));
+        // Interacting with Roland (no available Sanctuary mission in default runner) emits neutral greeting.
+        assert!(matches!(
+            hub.interact_npc(SanctuaryHubNpcKind::Roland, Some(&mut runner), None),
+            SanctuaryHubInteractionOutcome::NpcGreeting {
+                npc: SanctuaryHubNpcKind::Roland,
+                ammo_refill: None,
+                ..
+            }
+        ));
+        // Landmarks emitted for usable hub stations.
+        assert!(!hub.map_landmarks().is_empty());
     }
 }

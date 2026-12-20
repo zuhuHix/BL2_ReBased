@@ -23,7 +23,9 @@
 use ow_core::num::{cos_f64, sin_f64, sqrt_f64};
 use wgpu::util::DeviceExt;
 
-use crate::ambient_vfx::{AmbientQuad, AmbientQuadShape, AmbientVfxState, MAX_AMBIENT_QUADS};
+use crate::ambient_vfx::{
+    AmbientQuad, AmbientQuadShape, AmbientVfxState, CameraViewFilter, MAX_AMBIENT_QUADS,
+};
 use crate::frame::Mat4;
 use crate::loot::LootBeamVisual;
 use crate::render::{DEPTH_FORMAT, FRONT_FACE, supports_scene_target};
@@ -34,6 +36,18 @@ pub const MAX_VFX_QUADS: usize = 1024;
 pub const MAX_VFX_VERTICES: usize = MAX_VFX_QUADS * 4;
 /// Maximum `u32` indices corresponding to [`MAX_VFX_QUADS`].
 pub const MAX_VFX_INDICES: usize = MAX_VFX_QUADS * 6;
+/// Explicit per-category CPU particle budgets enforced on [`VfxState`] to guarantee bounded memory and
+/// zero unbounded growth during sustained firefights (**UNVERIFIED** host budgets).
+pub const MAX_TRACERS: usize = MAX_VFX_QUADS / 2;
+pub const MAX_MUZZLE_FLASHES: usize = 64;
+pub const MAX_SPARKS: usize = MAX_VFX_QUADS;
+pub const MAX_CASINGS: usize = 128;
+pub const MAX_BURST_RINGS: usize = MAX_VFX_QUADS / 4;
+pub const MAX_TENDRILS: usize = MAX_VFX_QUADS / 2;
+pub const MAX_ACID_CLOUDS: usize = 16;
+pub const MAX_HEALING_ORBS: usize = MAX_SWEET_RELEASE_ORBS * 4;
+pub const MAX_STATUS_PARTICLES: usize = 256;
+pub const MAX_COMBAT_ALPHA_PARTICLES: usize = MAX_VFX_QUADS;
 /// Bytes per quad VFX vertex: `position: vec3<f32>` (12) + `uv: vec2<f32>` (8) + `color: vec4<f32>` (16) +
 /// `style: vec2<f32>` (8).
 pub const VFX_VERTEX_BYTES: usize = 44;
@@ -134,6 +148,77 @@ pub const CONVERGE_PULL_RGB: [f32; 3] = [1.45, 0.65, 3.20];
 pub const CLOUD_KILL_ACID_RGB: [f32; 3] = [0.85, 3.15, 0.24];
 /// Linear RGB palette for Sweet Release homing magenta-pink healing orbs (**UNVERIFIED** host approximation).
 pub const SWEET_RELEASE_ORB_RGB: [f32; 3] = [2.85, 0.52, 2.15];
+/// First-person Phaselock hand-FX notify offset in seconds (`Phase_Lock_Lift` `AnimNotify_UseBehavior` ->
+/// `PlayPhaselockHandFXFirstPerson`; confirmed live `0.25-0.49 s` hand flash/orb in
+/// `docs/verification/REALGAME_GROUND_TRUTH.md` & `docs/verification/PHASELOCK_STOCK_DATA.md`).
+pub const PHASELOCK_HAND_FX_NOTIFY_SEC: f32 = 0.25;
+/// First-person Phaselock miss-fizzle hand notify offset in seconds (`Phase_Lock_Fail`;
+/// `docs/verification/PHASELOCK_STOCK_DATA.md`, **UNVERIFIED** live).
+pub const PHASELOCK_MISS_HAND_FX_NOTIFY_SEC: f32 = 0.05;
+/// Elapsed time in seconds where Maya's Phaselock target burst and lift reach peak (`0.75-1.00 s` target
+/// burst & lift peak confirmed live in `docs/verification/REALGAME_GROUND_TRUTH.md`).
+pub const PHASELOCK_LIFT_PEAK_SEC: f32 = 1.0;
+/// Base `LiftActionSkill.LockDuration` attribute value in seconds before Suspension (`5.0 s`; confirmed live
+/// 2026-10-02 in `docs/verification/PHASELOCK_STOCK_DATA.md`).
+pub const PHASELOCK_BASE_LOCK_ATTRIBUTE_SEC: f32 = 5.0;
+/// Live-confirmed visible Phaselock hold window in seconds from `0.25 s` cast flash through `~5.5 s`
+/// pre-release halo (`docs/verification/REALGAME_GROUND_TRUTH.md` & `docs/verification/ACTION_SKILL_HUD.md`).
+pub const PHASELOCK_BASE_VISIBLE_LOCK_SEC: f32 = 5.5;
+/// Base Phaselock total active skill duration (`LiftDuration 0.7 s + LockDuration 5.0 s = 5.7 s`; live-confirmed
+/// `ReleaseTarget` at `5.730-5.743 s` in `docs/verification/PHASELOCK_STOCK_DATA.md` &
+/// `docs/verification/ACTION_SKILL_HUD.md`).
+pub const PHASELOCK_BASE_SKILL_DURATION_SEC: f32 =
+    PHASELOCK_LIFT_DURATION_SEC + PHASELOCK_BASE_LOCK_ATTRIBUTE_SEC;
+/// Base Maya Phaselock cooldown in seconds (`13.0 s` pool draining at `1.0/s` after `ReleaseTarget`, ready at
+/// `~18.73 s`; confirmed live in `docs/verification/ACTION_SKILL_HUD.md` &
+/// `docs/verification/PHASELOCK_STOCK_DATA.md`).
+pub const PHASELOCK_COOLDOWN_SEC: f32 = 13.0;
+/// Per-grade Suspension duration bonus in seconds (`+0.5 s` per grade `0..=5`; cooked `GD_Siren_Streaming_SF.upk`,
+/// `docs/verification/PHASELOCK_STOCK_DATA.md`, **UNVERIFIED** live).
+pub const PHASELOCK_SUSPENSION_BONUS_PER_GRADE_SEC: f32 = 0.5;
+/// Phaselock diminishing-returns duration multiplier (`0.6x`; `docs/verification/PHASELOCK_STOCK_DATA.md`,
+/// **UNVERIFIED** live).
+pub const PHASELOCK_DIMINISHING_RETURNS_SCALE: f32 = 0.6;
+/// Cooked `PhaseLockIntroLifetime` target burst intro duration in seconds (`0.25 s`;
+/// `docs/verification/PHASELOCK_STOCK_DATA.md`, **UNVERIFIED** live).
+pub const PHASELOCK_INTRO_LIFETIME_SEC: f32 = 0.25;
+/// Cooked Converge behavior provider delay in seconds (`1.25 s`; `docs/verification/PHASELOCK_STOCK_DATA.md`,
+/// **UNVERIFIED** live).
+pub const PHASELOCK_CONVERGE_DELAY_SEC: f32 = 1.25;
+/// Cooked Helios behavior provider delay in seconds (`0.75 s`; `docs/verification/PHASELOCK_STOCK_DATA.md`,
+/// **UNVERIFIED** live).
+pub const PHASELOCK_HELIOS_DELAY_SEC: f32 = 0.75;
+/// Staggered interval in seconds between cooked `Part_Ruin_Pulses` Slag (`+0.0 s`), Shock (`+1.0 s`), and
+/// Corrosive (`+2.0 s`) emitters (`GD_Siren_Streaming_SF.upk`, **UNVERIFIED** live).
+pub const PHASELOCK_RUIN_PULSE_INTERVAL_SEC: f32 = 1.0;
+/// Cooked `Phaselock_TatooGlow` first-person tattoo glow duration in seconds (`1.0 s`;
+/// `docs/verification/NATIVE_PHASELOCK_PRESENTATION.md`, **UNVERIFIED** live).
+pub const PHASELOCK_TATTOO_GLOW_DURATION_SEC: f32 = 1.0;
+/// Stock `PhaselockLight` point-light radius (uu) and peak brightness (`500.0 uu`, `4.0`;
+/// `docs/verification/NATIVE_PHASELOCK_PRESENTATION.md` section 4, **UNVERIFIED** live).
+pub const PHASELOCK_LIGHT_RADIUS_UU: f32 = 500.0;
+pub const PHASELOCK_LIGHT_BRIGHTNESS: f32 = 4.0;
+/// Linear HDR RGB palette for Sub-Sequence seeking violet-cobalt orb (informed by cooked `Part_Subsequence`,
+/// **UNVERIFIED** host HDR fit).
+pub const SUB_SEQUENCE_ORB_RGB: [f32; 3] = [1.55, 0.72, 3.65];
+/// Linear HDR RGB palette for the live-confirmed `4.7-5.2 s` bright cyan-white Phaselock shrinking release ring
+/// (`docs/verification/REALGAME_GROUND_TRUTH.md` & cooked `Part_SirenASEnemyOrbEnd`, **UNVERIFIED** HDR fit).
+pub const PHASELOCK_RELEASE_CYAN_RGB: [f32; 3] = [0.48, 2.95, 3.85];
+/// Linear HDR RGB palette for the live-confirmed `5.3-5.5 s` faint wider violet pre-drop halo
+/// (`docs/verification/REALGAME_GROUND_TRUTH.md`, **UNVERIFIED** HDR fit).
+pub const PHASELOCK_RELEASE_HALO_VIOLET_RGB: [f32; 3] = [1.28, 0.44, 2.55];
+
+/// Status-effect DoT tick interval in seconds (`0.33 s`; `docs/verification/NATIVE_STATUS_EFFECTS_APPLY_AND_PHASELOCK.md`
+/// section 2.4, **UNVERIFIED** live).
+pub const STATUS_DOT_TICK_CADENCE_SEC: f32 = 0.33;
+/// Cooked `Status_Incendiary` base duration in seconds (`5.0 s`; `Startup.upk`, **UNVERIFIED** live).
+pub const STATUS_INCENDIARY_DURATION_SEC: f32 = 5.0;
+/// Cooked `Status_Corrosive` base duration in seconds (`8.0 s`; `Startup.upk`, **UNVERIFIED** live).
+pub const STATUS_CORROSIVE_DURATION_SEC: f32 = 8.0;
+/// Cooked `Status_Shock` base duration in seconds (`2.0 s`; `Startup.upk`, **UNVERIFIED** live).
+pub const STATUS_SHOCK_DURATION_SEC: f32 = 2.0;
+/// Host base visual duration in seconds for Slag coat (`Status_Amp`, scaled by player count in game; **UNVERIFIED**).
+pub const STATUS_SLAG_BASE_DURATION_SEC: f32 = 8.0;
 
 /// Ballistic brass shell casing lifetime in seconds (from cooked `Assault_Shells` in
 /// `docs/verification/WEAPON_VISUALS.md`; host visual presentation remains **UNVERIFIED**).
@@ -301,6 +386,10 @@ const SHAPE_DECAL_BULLET_HOLE: f32 = 22.0;
 const SHAPE_DECAL_SCORCH_RING: f32 = 23.0;
 const SHAPE_DECAL_BLOOD_SPLAT: f32 = 24.0;
 const SHAPE_DECAL_ICE_CRACK: f32 = 25.0;
+const SHAPE_SLAG_CRYSTAL: f32 = 26.0;
+const SHAPE_SHOCK_ARC: f32 = 27.0;
+const SHAPE_CRIT_STAR: f32 = 28.0;
+const SHAPE_PHASELOCK_RELEASE_RING: f32 = 29.0;
 
 const _: () = assert!(MAX_AMBIENT_QUADS <= MAX_VFX_QUADS);
 const _: () = assert!(MAX_IMPACT_DECALS <= MAX_VFX_QUADS);
@@ -326,7 +415,8 @@ struct VertexIn {
     // 11 snowflake crystal, 12 snow gust wisp, 13 flame plume, 14 drip droplet, 15 beacon flare,
     // 16 ground shadow, 17 Siren tendril arc, 18 Cloud Kill acid mist, 19 Sweet Release healing orb,
     // 20 blood splatter, 21 hexagonal shield ring, 22 bullet-hole decal, 23 scorch-ring decal,
-    // 24 blood-splat decal, 25 ice-crack decal),
+    // 24 blood-splat decal, 25 ice-crack decal, 26 slag crystal facet, 27 jagged shock arc,
+    // 28 critical hit 8-point starburst, 29 phaselock release cyan ring + violet halo),
     // y = animation phase / rotation angle
     @location(3) style: vec2<f32>,
 };
@@ -348,7 +438,7 @@ fn vs_main(v: VertexIn) -> VertexOut {
     // to clear slight terrain undulations without bleeding through vertical occluders).
     if (v.style.x > 15.5 && v.style.x < 16.5 && out.clip.w > 2.0) {
         out.clip.z *= 1.0 + min(0.025, 12.0 / out.clip.w);
-    } else if (v.style.x > 21.5 && out.clip.w > 2.0) {
+    } else if (v.style.x > 21.5 && v.style.x < 25.5 && out.clip.w > 2.0) {
         // Persistent surface impact decals (shapes 22..=25) already sit +1.5 uu along surface normal;
         // add a small distance-scaled reverse-Z pull to stay Z-fighting-free at long range (UNVERIFIED).
         out.clip.z *= 1.0 + min(0.008, 3.0 / out.clip.w);
@@ -723,7 +813,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let center_pool = 1.0 - smoothstep(0.10, 0.62, lr);
         let dark_crimson = in.color.rgb * 0.42;
         rgb = mix(in.color.rgb, dark_crimson, clamp(center_pool * 0.75, 0.0, 1.0));
-    } else {
+    } else if (shape < 25.5) {
         // Persistent IceCrack decal: frosted crystalline radial fracture lines + pale icy impact core (UNVERIFIED).
         if (r >= 0.98) {
             discard;
@@ -740,6 +830,77 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let frost_white = vec3<f32>(0.88, 0.96, 1.00);
         let crack_highlight = clamp(radial_lines * 0.75 + ring_fracture * 0.55 + frost_core * 0.35, 0.0, 1.0);
         rgb = mix(in.color.rgb, frost_white, crack_highlight);
+    } else if (shape < 26.5) {
+        // Faceted purple-violet crystalline Slag coat / shard gleam with sharp angular planes (UNVERIFIED).
+        if (r >= 0.98) {
+            discard;
+        }
+        let ang = select(0.0, atan2(uv.y, uv.x), r > 1e-5) + phase * 0.5;
+        let facet_poly = max(abs(uv.x) * 1.25 + abs(uv.y) * 0.68, abs(uv.y) * 1.05 + abs(uv.x) * 0.42);
+        let crystal = 1.0 - smoothstep(0.54, 0.86, facet_poly);
+        let ridge = exp(-((facet_poly - 0.60) * (facet_poly - 0.60)) * 90.0);
+        let glint_base = max(0.5 + 0.5 * cos(ang * 4.0 + phase * 3.2), 0.0);
+        let glint_sq = glint_base * glint_base;
+        let glint = (glint_sq * glint_sq) * 0.55;
+        let outer_cut = 1.0 - smoothstep(0.76, 0.98, r);
+        mask = clamp((crystal * 0.82 + ridge * 0.75 + glint * crystal) * outer_cut, 0.0, 1.0);
+        let deep_slag = in.color.rgb * vec3<f32>(0.55, 0.32, 0.85);
+        let bright_edge = vec3<f32>(2.45, 0.92, 3.85);
+        rgb = mix(deep_slag, in.color.rgb, clamp(crystal * 0.65, 0.0, 1.0));
+        rgb = mix(rgb, bright_edge, clamp(ridge * 0.75 + glint * 0.45, 0.0, 1.0));
+    } else if (shape < 27.5) {
+        // High-frequency jagged electric cyan-blue Shock lightning arc ribbon with forked secondary crackle (UNVERIFIED).
+        let jag_a = sin(uv.y * 17.0 + phase * 19.0) * 0.16 + sin(uv.y * 37.0 - phase * 29.0) * 0.07;
+        let jag_b = cos(uv.y * 23.0 - phase * 24.0) * 0.22;
+        let d_main = abs(uv.x - jag_a);
+        let d_fork = abs(uv.x - jag_b);
+        let bolt = exp(-d_main * d_main * 95.0);
+        let fork = exp(-d_fork * d_fork * 55.0) * 0.48 * smoothstep(-0.35, 0.45, uv.y);
+        let aura = exp(-d_main * d_main * 11.0) * 0.44;
+        let end_taper = (1.0 - smoothstep(0.66, 1.0, abs(uv.y))) * (1.0 - smoothstep(0.75, 1.0, abs(uv.x)));
+        let strobe = 0.74 + 0.26 * abs(sin(phase * 22.0 + uv.y * 9.0));
+        mask = clamp((bolt + fork + aura) * end_taper * strobe, 0.0, 1.0);
+        let arc_white = vec3<f32>(1.45, 3.15, 4.00);
+        rgb = mix(in.color.rgb, arc_white, clamp(bolt * 0.78 + fork * 0.42, 0.0, 1.0));
+    } else if (shape < 28.5) {
+        // Razor-sharp 8-point golden-white critical hit starburst flare with pinpoint core (UNVERIFIED).
+        if (r >= 0.98) {
+            discard;
+        }
+        let ang = select(0.0, atan2(uv.y, uv.x), r > 1e-5) + phase;
+        let c_maj = abs(cos(ang * 2.0));
+        let c_maj2 = c_maj * c_maj;
+        let c_maj4 = c_maj2 * c_maj2;
+        let c_maj8 = c_maj4 * c_maj4;
+        let major_spikes = c_maj8 * c_maj4 * c_maj2;
+        let c_min = abs(cos(ang * 2.0 + 0.78539816));
+        let c_min2 = c_min * c_min;
+        let c_min4 = c_min2 * c_min2;
+        let c_min8 = c_min4 * c_min4;
+        let minor_spikes = (c_min8 * c_min8 * c_min2) * 0.68;
+        let star = (major_spikes + minor_spikes) * exp(-r * 2.35);
+        let pinpoint = exp(-r * r * 28.0);
+        let ring_hint = exp(-((r - 0.46) * (r - 0.46)) * 64.0) * 0.34;
+        let outer_cut = 1.0 - smoothstep(0.76, 0.98, r);
+        mask = clamp((pinpoint + star + ring_hint) * outer_cut, 0.0, 1.0);
+        let crit_core = vec3<f32>(4.0, 3.65, 2.25);
+        rgb = mix(in.color.rgb, crit_core, clamp(pinpoint * 0.85 + major_spikes * 0.35, 0.0, 1.0));
+    } else {
+        // Phaselock release shrinking bright cyan-white ring + faint wider violet outer halo
+        // (informed by REALGAME_GROUND_TRUTH.md 4.7-5.5 s captures & Part_SirenASEnemyOrbEnd; UNVERIFIED).
+        if (r >= 0.98) {
+            discard;
+        }
+        let ang = select(0.0, atan2(uv.y, uv.x), r > 1e-5);
+        let inner_ring = exp(-((r - 0.62) * (r - 0.62)) * 96.0);
+        let outer_halo = exp(-((r - 0.84) * (r - 0.84)) * 28.0) * 0.48;
+        let wisp = 0.84 + 0.16 * sin(ang * 10.0 - phase * 7.5);
+        let outer_cut = 1.0 - smoothstep(0.86, 0.98, r);
+        mask = clamp((inner_ring * 1.15 + outer_halo) * wisp * outer_cut, 0.0, 1.0);
+        let cyan_white = vec3<f32>(1.15, 3.45, 4.00);
+        let violet_halo = vec3<f32>(1.20, 0.42, 2.45);
+        rgb = mix(violet_halo, in.color.rgb, clamp(inner_ring * 0.85 + 0.25, 0.0, 1.0));
+        rgb = mix(rgb, cyan_white, clamp(inner_ring * 0.68, 0.0, 1.0));
     }
 
     rgb = max(rgb, vec3<f32>(0.0));
@@ -867,20 +1028,24 @@ fn fs_phaselock(in: VertexOut) -> @location(0) vec4<f32> {
     var layer_alpha = 0.0;
 
     if (in.part < 0.5) {
-        // Inner 3D energy core: deep-violet interior contrast + iridescent Fresnel + scrolling helical Siren
-        // plasma filaments (UNVERIFIED host approximation informed by PHASELOCK_STOCK_DATA.md Round 5/14).
-        let fresnel_soft = pow(rim, 1.65);
-        let fresnel_edge = pow(rim, 3.1);
+        // Inner 3D energy core: live-confirmed dark-violet sphere with near-black center and blue-violet
+        // helical wisps (REALGAME_GROUND_TRUTH.md 1.5-4.5 s hold capture; shader curves UNVERIFIED).
+        let rim_safe = max(rim, 1e-6);
+        let fresnel_soft = pow(rim_safe, 1.55);
+        let fresnel_edge = pow(rim_safe, 2.95);
+        let center_void = smoothstep(0.20, 0.88, ndotv);
         let helix_a = max(0.5 + 0.5 * sin(in.uv.x * TAU * 4.0 + in.uv.y * TAU * 3.0 - t * 4.8), 0.0);
         let helix_b = max(0.5 + 0.5 * sin(in.uv.x * TAU * 3.0 - in.uv.y * TAU * 5.0 + t * 3.6), 0.0);
-        let plasma = pow(max(helix_a * 0.62 + helix_b * 0.38, 0.0), 1.75);
-        let cyan_vein = pow(clamp(helix_a * helix_b, 0.0, 1.0), 2.8);
+        let plasma = pow(max(helix_a * 0.62 + helix_b * 0.38, 1e-6), 1.75);
+        let cyan_vein = pow(max(clamp(helix_a * helix_b, 0.0, 1.0), 1e-6), 2.8);
 
-        rgb = mix(deep_violet, siren_magenta, clamp(0.32 + plasma * 0.68, 0.0, 1.0));
-        rgb = mix(rgb, arcane_cyan, clamp(cyan_vein * 0.68 + fresnel_edge * (0.20 + 0.16 * iridescence), 0.0, 0.74));
+        let near_black_violet = deep_violet * 0.14;
+        rgb = mix(deep_violet, siren_magenta, clamp(0.28 + plasma * 0.64, 0.0, 1.0));
+        rgb = mix(rgb, near_black_violet, center_void * 0.78);
+        rgb = mix(rgb, arcane_cyan, clamp(cyan_vein * 0.58 + fresnel_edge * (0.24 + 0.18 * iridescence), 0.0, 0.72));
         // Keep per-layer intensity controlled so overlapping shells never clip to flat white.
-        rgb = rgb * (0.54 + 0.46 * fresnel_soft + 0.10 * collapse);
-        layer_alpha = (0.20 + 0.28 * plasma + 0.30 * fresnel_soft) * (0.85 + 0.15 * u.anim_params.w);
+        rgb = rgb * (0.42 + 0.62 * fresnel_soft + 0.14 * collapse);
+        layer_alpha = (0.14 + 0.24 * plasma * (1.0 - center_void * 0.55) + 0.38 * fresnel_soft) * (0.85 + 0.15 * u.anim_params.w);
     } else if (in.part < 2.5) {
         // Counter-rotating 3D toroidal energy tendril rings with crackling plasma knots (UNVERIFIED).
         let is_ring_b = step(1.5, in.part);
@@ -897,23 +1062,27 @@ fn fs_phaselock(in: VertexOut) -> @location(0) vec4<f32> {
         rgb = mix(base_ring, arcane_cyan, cyan_mix) * (0.64 + 0.36 * energy);
         layer_alpha = (0.28 + 0.34 * energy + 0.12 * filament) * (0.72 + 0.28 * (1.0 - rim * 0.4));
     } else {
-        // Outer translucent containment bubble sphere: iridescent violet-magenta-cyan Fresnel rim +
-        // swirling arcane tendril wisps + late-hold SphereCollapse edge frill shimmer (UNVERIFIED).
+        // Outer translucent containment bubble sphere: blue-violet hold wisps that brighten into a
+        // shrinking cyan-white release ring during late SphereCollapse outro
+        // (REALGAME_GROUND_TRUTH.md 4.7-5.5 s captures & Part_SirenASEnemyOrbEnd; shader curves UNVERIFIED).
         let crisp_rim = pow(rim, 2.75);
         let soft_shell = pow(rim, 1.35) * 0.22;
+        let release_flash = smoothstep(0.28, 0.62, collapse);
         let frill = 1.0 + collapse * 0.32 * sin(in.uv.x * TAU * 11.0 + in.uv.y * TAU * 7.0 - t * 6.0);
         let band_a = max(0.5 + 0.5 * sin(in.uv.y * TAU * 5.0 + in.uv.x * TAU * 2.0 - t * 2.9), 0.0);
         let band_b = max(0.5 + 0.5 * cos(in.uv.y * TAU * 8.0 - in.uv.x * TAU * 3.0 + t * 2.1), 0.0);
         let arcane_band = pow(band_a, 3.8) * 0.65 + pow(band_b, 4.8) * 0.35;
 
-        rgb = mix(deep_violet, siren_magenta, clamp(crisp_rim * 0.72 + arcane_band * 0.42, 0.0, 1.0));
+        rgb = mix(deep_violet, siren_magenta, clamp(crisp_rim * 0.68 + arcane_band * 0.42, 0.0, 1.0));
         rgb = mix(
             rgb,
             arcane_cyan,
-            clamp(arcane_band * crisp_rim * 0.58 + crisp_rim * iridescence * 0.24 + collapse * 0.28, 0.0, 0.62),
+            clamp(arcane_band * crisp_rim * 0.58 + crisp_rim * iridescence * 0.24 + collapse * 0.30, 0.0, 0.68),
         );
-        rgb = rgb * (0.50 + 0.50 * crisp_rim * frill + 0.18 * collapse);
-        layer_alpha = soft_shell * 0.45 + crisp_rim * (0.44 + 0.16 * collapse) + arcane_band * (0.11 + 0.18 * crisp_rim);
+        let release_cyan = vec3<f32>(0.55, 1.08, 1.15);
+        rgb = mix(rgb, release_cyan, clamp(release_flash * (0.52 + 0.44 * crisp_rim), 0.0, 0.88));
+        rgb = rgb * (0.50 + 0.50 * crisp_rim * frill + 0.24 * collapse);
+        layer_alpha = soft_shell * 0.45 + crisp_rim * (0.44 + 0.24 * collapse) + arcane_band * (0.11 + 0.18 * crisp_rim);
     }
 
     rgb = max(rgb, vec3<f32>(0.0));
@@ -1267,6 +1436,231 @@ pub fn evaluate_phaselock_anim(orb: &PhaselockOrb, sim_time: f32) -> PhaselockAn
     }
 }
 
+/// Multi-stage Maya Phaselock VFX timeline stage calibrated to the live-confirmed real-game timeline
+/// (`docs/verification/REALGAME_GROUND_TRUTH.md`, `docs/verification/PHASELOCK_STOCK_DATA.md`,
+/// `docs/verification/ACTION_SKILL_HUD.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PhaselockStage {
+    /// `0.00..0.70 s`: `0.25 s` first-person hand notify (`Phase_Lock_Lift`), dark blue-black vignette
+    /// (`0.30-0.40 s`), saturated blue palm orb + cyan tattoo glow (`~0.45-0.49 s`).
+    CastFlash,
+    /// `0.70..1.00 s`: `LockTarget` (`LiftDuration = 0.70 s`), large blue-white target burst + vertical
+    /// streaks + brief blue screen tint peaking at `1.00 s`.
+    LiftOrb,
+    /// `1.00..outro_start`: sustained dark violet sphere with near-black core and orbiting blue-violet
+    /// wisps (`1.5-4.5 s` live capture) with `VInterpTo`-smoothed hover bob.
+    HoldTether,
+    /// Active skill-modifier burst windows during lock (`Helios` at `0.75 s`, `Converge` at `1.25 s`,
+    /// `Ruin` staggered Slag/Shock/Corrosive pulses at `+0.0 / +1.0 / +2.0 s`, or `Sub-Sequence` seek).
+    SkillModifierBursts,
+    /// `outro_start..skill_duration_sec` (`4.60..5.70 s` base; `LockFadeOutTime = 1.1 s`): bright
+    /// cyan-white shrinking release ring (`4.7-5.2 s`) followed by faint wider violet halo (`5.3-5.5 s`)
+    /// before `ReleaseTarget` (`5.70 s`).
+    ReleaseBurst,
+}
+
+/// Skill modifiers shaping Maya's Phaselock VFX timeline duration and burst triggers
+/// (cooked `GD_Siren_Streaming_SF.upk` & `docs/verification/PHASELOCK_STOCK_DATA.md`; modifier burst
+/// timings remain **UNVERIFIED** live).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PhaselockModifiers {
+    pub converge: bool,
+    pub helios: bool,
+    pub ruin: bool,
+    pub sub_sequence: bool,
+    /// Suspension rank (`0..=5`, `+0.5 s` lock duration per grade; clamped to `5`).
+    pub suspension_grade: u8,
+    /// Diminishing returns flag (`0.6x` lock duration scale on repeat locks within `25 s`).
+    pub diminishing_returns: bool,
+}
+
+/// Pure deterministic evaluation of Maya's multi-stage Phaselock VFX timeline at `elapsed_sec` since cast.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PhaselockTimelineEval {
+    pub stage: PhaselockStage,
+    pub elapsed_sec: f32,
+    pub skill_duration_sec: f32,
+    pub outro_start_sec: f32,
+    pub total_end_sec: f32,
+    /// True while first-person hand cast orb / swirls are active (`0.25..1.00 s`; live-confirmed onset).
+    pub hand_orb_active: bool,
+    /// Screen-edge dark blue-black vignette weight in `[0.0, 1.0]` (`0.30-0.45 s` peak; **UNVERIFIED** curve).
+    pub vignette_strength: f32,
+    /// Brief blue screen tint weight in `[0.0, 1.0]` during `0.70-1.05 s` target burst (**UNVERIFIED** curve).
+    pub screen_tint_strength: f32,
+    /// First-person Siren tattoo glow intensity in `[0.0, 0.8]` (`Phaselock_TatooGlow`, `1.0 s`; **UNVERIFIED**).
+    pub tattoo_glow: f32,
+    /// Normalized `PhaselockLight` brightness multiplier in `[0.0, 1.0]` (`0->1` lift, `1` hold, `1->0` outro;
+    /// `docs/verification/NATIVE_PHASELOCK_PRESENTATION.md` section 4, **UNVERIFIED**).
+    pub light_intensity_factor: f32,
+    /// True while the 3D Phaselock target bubble is active (`0.70 s..skill_duration_sec`).
+    pub bubble_visible: bool,
+    /// `SphereCollapse` contraction parameter in `[0.0, 0.75]` over final `2.0 s` (**UNVERIFIED**).
+    pub sphere_collapse: f32,
+    /// Bright cyan-white shrinking release ring weight in `[0.0, 1.0]` (`~4.7-5.2 s` live capture; **UNVERIFIED**).
+    pub release_cyan_ring_weight: f32,
+    /// Faint wider violet pre-drop halo weight in `[0.0, 1.0]` (`~5.3-5.5 s` live capture; **UNVERIFIED**).
+    pub release_violet_halo_weight: f32,
+    /// True while a Converge / Helios / Ruin modifier burst window is currently executing.
+    pub modifier_burst_active: bool,
+    /// True while `elapsed_sec < skill_duration_sec` (before `ReleaseTarget`).
+    pub active: bool,
+}
+
+/// Computes Maya's active Phaselock duration from cast to `ReleaseTarget` (`LiftDuration 0.7 s +
+/// LockDuration`), factoring in Suspension (`+0.5 s` per grade `0..=5`) and diminishing returns (`0.6x`).
+///
+/// Base un-modified duration is `5.7 s` (`0.7 + 5.0`), matching live-confirmed `ReleaseTarget` at
+/// `5.730-5.743 s` (`docs/verification/PHASELOCK_STOCK_DATA.md`, `docs/verification/ACTION_SKILL_HUD.md`).
+pub fn phaselock_skill_duration_sec(modifiers: PhaselockModifiers) -> f32 {
+    let base_lock = PHASELOCK_BASE_LOCK_ATTRIBUTE_SEC
+        + f32::from(modifiers.suspension_grade.min(5)) * PHASELOCK_SUSPENSION_BONUS_PER_GRADE_SEC;
+    let scaled_lock = if modifiers.diminishing_returns {
+        base_lock * PHASELOCK_DIMINISHING_RETURNS_SCALE
+    } else {
+        base_lock
+    };
+    PHASELOCK_LIFT_DURATION_SEC + scaled_lock
+}
+
+/// Evaluates Maya's multi-stage Phaselock VFX timeline (`CastFlash` -> `LiftOrb` -> `HoldTether` /
+/// `SkillModifierBursts` -> `ReleaseBurst`) at `elapsed_sec` since cast.
+///
+/// Live-confirmed anchors (`docs/verification/REALGAME_GROUND_TRUTH.md`,
+/// `docs/verification/PHASELOCK_STOCK_DATA.md`): `0.25 s` hand FX notify, `0.70 s` `LockTarget`,
+/// `1.00 s` lift/burst peak, `4.60 s` outro (`LockFadeOutTime = 1.1 s`), `5.70 s` `ReleaseTarget`,
+/// `6.70 s` `EndSkill` (`ReleaseBufferTime = 1.0 s`). Modifier burst windows and curve shapes are **UNVERIFIED**.
+pub fn evaluate_phaselock_timeline(
+    elapsed_sec: f32,
+    modifiers: PhaselockModifiers,
+) -> PhaselockTimelineEval {
+    let t = if elapsed_sec.is_finite() {
+        elapsed_sec.max(0.0)
+    } else {
+        0.0
+    };
+    let skill_duration_sec = phaselock_skill_duration_sec(modifiers);
+    let outro_start_sec = (skill_duration_sec - PHASELOCK_LOCK_FADE_OUT_SEC).max(PHASELOCK_LIFT_PEAK_SEC);
+    let total_end_sec = skill_duration_sec + PHASELOCK_RELEASE_BUFFER_SEC;
+    let active = t < skill_duration_sec;
+
+    let hand_orb_active = t >= PHASELOCK_HAND_FX_NOTIFY_SEC && t <= PHASELOCK_LIFT_PEAK_SEC;
+    let vignette_strength = if (0.25..0.65).contains(&t) {
+        let u = ((t - 0.25) / 0.40).clamp(0.0, 1.0);
+        (sin_f64(f64::from(u) * std::f64::consts::PI) as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let screen_tint_strength = if (PHASELOCK_LIFT_DURATION_SEC..1.10).contains(&t) {
+        let u = ((t - PHASELOCK_LIFT_DURATION_SEC) / 0.40).clamp(0.0, 1.0);
+        (sin_f64(f64::from(u) * std::f64::consts::PI) as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let tattoo_glow = if t >= PHASELOCK_HAND_FX_NOTIFY_SEC
+        && t < PHASELOCK_HAND_FX_NOTIFY_SEC + PHASELOCK_TATTOO_GLOW_DURATION_SEC
+    {
+        let u = ((t - PHASELOCK_HAND_FX_NOTIFY_SEC) / PHASELOCK_TATTOO_GLOW_DURATION_SEC)
+            .clamp(0.0, 1.0);
+        (0.8 * sin_f64(f64::from(u) * std::f64::consts::PI) as f32).clamp(0.0, 0.8)
+    } else {
+        0.0
+    };
+
+    let light_intensity_factor = if !active {
+        0.0
+    } else if t < PHASELOCK_LIFT_DURATION_SEC {
+        (t / PHASELOCK_LIFT_DURATION_SEC).clamp(0.0, 1.0)
+    } else if t < outro_start_sec {
+        1.0
+    } else {
+        ((skill_duration_sec - t) / PHASELOCK_LOCK_FADE_OUT_SEC).clamp(0.0, 1.0)
+    };
+
+    let bubble_visible = t >= PHASELOCK_LIFT_DURATION_SEC && active;
+    let lock_duration = (skill_duration_sec - PHASELOCK_LIFT_DURATION_SEC).max(0.01);
+    let remaining_lock = (skill_duration_sec - t).max(0.0);
+    let sphere_collapse = if bubble_visible {
+        evaluate_phaselock_sphere_collapse(remaining_lock, lock_duration)
+    } else {
+        0.0
+    };
+
+    let outro_elapsed = (t - outro_start_sec).max(0.0);
+    let release_cyan_ring_weight = if active && t >= outro_start_sec && outro_elapsed <= 0.70 {
+        let u = (outro_elapsed / 0.70).clamp(0.0, 1.0);
+        (sin_f64(f64::from(u) * std::f64::consts::PI) as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let release_violet_halo_weight = if active && t >= outro_start_sec + 0.55 {
+        let halo_span = (skill_duration_sec - (outro_start_sec + 0.55)).max(0.10);
+        let u = ((t - (outro_start_sec + 0.55)) / halo_span).clamp(0.0, 1.0);
+        (sin_f64(f64::from(u) * std::f64::consts::PI) as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    let helios_window = modifiers.helios
+        && t >= PHASELOCK_HELIOS_DELAY_SEC
+        && t <= PHASELOCK_HELIOS_DELAY_SEC + 0.65;
+    let converge_window = modifiers.converge
+        && t >= PHASELOCK_CONVERGE_DELAY_SEC
+        && t <= PHASELOCK_CONVERGE_DELAY_SEC + 0.55;
+    let ruin_window = modifiers.ruin
+        && t >= PHASELOCK_LIFT_DURATION_SEC
+        && t <= PHASELOCK_LIFT_DURATION_SEC + PHASELOCK_RUIN_PULSE_INTERVAL_SEC * 2.0 + 0.65;
+    let modifier_burst_active = active && (helios_window || converge_window || ruin_window);
+
+    let stage = if t < PHASELOCK_LIFT_DURATION_SEC {
+        PhaselockStage::CastFlash
+    } else if t < PHASELOCK_LIFT_PEAK_SEC {
+        PhaselockStage::LiftOrb
+    } else if t >= outro_start_sec {
+        PhaselockStage::ReleaseBurst
+    } else if modifier_burst_active {
+        PhaselockStage::SkillModifierBursts
+    } else {
+        PhaselockStage::HoldTether
+    };
+
+    PhaselockTimelineEval {
+        stage,
+        elapsed_sec: t,
+        skill_duration_sec,
+        outro_start_sec,
+        total_end_sec,
+        hand_orb_active,
+        vignette_strength,
+        screen_tint_strength,
+        tattoo_glow,
+        light_intensity_factor,
+        bubble_visible,
+        sphere_collapse,
+        release_cyan_ring_weight,
+        release_violet_halo_weight,
+        modifier_burst_active,
+        active,
+    }
+}
+
+/// Active pool counts and configured hard capacities for [`VfxState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VfxBudgetSnapshot {
+    pub tracers: usize,
+    pub muzzle_flashes: usize,
+    pub sparks: usize,
+    pub casings: usize,
+    pub burst_rings: usize,
+    pub tendrils: usize,
+    pub acid_clouds: usize,
+    pub healing_orbs: usize,
+    pub status_particles: usize,
+    pub combat_alpha_particles: usize,
+    pub impact_decals: usize,
+    pub max_vfx_quads: usize,
+}
+
 /// Procedural 3D mesh buffers for Maya's Phaselock vortex (inner sphere, 2 tilted torus tether rings, outer bubble).
 #[derive(Debug, Clone, PartialEq)]
 pub struct PhaselockMeshData {
@@ -1471,6 +1865,7 @@ struct SparkEffect {
     velocity: [f32; 3],
     half_size: f32,
     color: [f32; 3],
+    shape: f32,
     age: f32,
     duration: f32,
 }
@@ -1602,7 +1997,7 @@ enum TendrilMode {
     StaticArc,
 }
 
-/// Swirling or arcing Siren energy ribbon emitted by Phaselock, Converge, Helios, Ruin, and miss fizzles
+/// Swirling or arcing Siren energy ribbon emitted by Phaselock, Converge, Helios, Ruin, Shock, and miss fizzles
 /// (**UNVERIFIED** host approximation).
 #[derive(Debug, Clone, Copy)]
 struct TendrilArcEffect {
@@ -1615,6 +2010,7 @@ struct TendrilArcEffect {
     orbit_tilt: f32,
     half_width: f32,
     color: [f32; 3],
+    shape: f32,
     phase_seed: f32,
     age: f32,
     duration: f32,
@@ -1654,9 +2050,27 @@ struct StatusParticleEffect {
     accel_z: f32,
     half_size: f32,
     color: [f32; 3],
+    shape: f32,
     phase_seed: f32,
     age: f32,
     duration: f32,
+}
+
+/// Stateful per-cast Maya Phaselock multi-stage VFX timeline driver (zero heap allocations).
+#[derive(Debug, Clone, Copy)]
+struct PhaselockTimelineState {
+    hand_world: [f32; 3],
+    target_world: [f32; 3],
+    target_bounds_radius_uu: f32,
+    modifiers: PhaselockModifiers,
+    elapsed_sec: f32,
+    cast_flash_fired: bool,
+    lift_burst_fired: bool,
+    helios_fired: bool,
+    converge_fired: bool,
+    ruin_pulse_stage: u8,
+    release_burst_fired: bool,
+    next_hold_tether_sec: f32,
 }
 
 /// Per-frame world-space un-inked additive optical glow flare billboard (e.g. Claptrap's
@@ -1712,6 +2126,32 @@ impl GroundShadowVisual {
     }
 }
 
+/// Named parameter bundle for deterministic alpha-blended impact/fume cones (**UNVERIFIED**).
+struct AlphaConeSpec {
+    count: usize,
+    shape: f32,
+    colors: [[f32; 3]; 2],
+    elev_range: (f64, f64),
+    speed_range: (f64, f64),
+    gravity_z: f32,
+    drag: f32,
+    start_sz_range: (f32, f32),
+    end_sz_range: (f32, f32),
+    base_alpha: f32,
+    spin_range: f32,
+    dur_range: (f32, f32),
+}
+
+/// Named parameter bundle for deterministic additive spark cones (**UNVERIFIED**).
+struct SparkConeSpec {
+    count: usize,
+    colors: [[f32; 3]; 2],
+    elev_range: (f64, f64),
+    speed_range: (f64, f64),
+    half_size_range: (f32, f32),
+    dur_range: (f32, f32),
+}
+
 /// Deterministic CPU-side simulation state for active 3D gameplay VFX.
 ///
 /// Enforces strict finite-float validation on every spawn/update call and bounds stored effects so neither memory nor
@@ -1732,12 +2172,36 @@ pub struct VfxState {
     combat_alpha_particles: Vec<CombatAlphaParticle>,
     impact_decals: ImpactDecalRing,
     phaselock: Option<PhaselockOrb>,
+    phaselock_timeline: Option<PhaselockTimelineState>,
     loot_beams: Vec<LootBeamVisual>,
 }
 
 impl VfxState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates a [`VfxState`] with pre-reserved per-category pool capacities so steady-state combat
+    /// VFX spawning performs zero per-frame heap reallocations.
+    pub fn with_preallocated_budgets() -> Self {
+        Self {
+            elapsed: 0.0,
+            seed: 0,
+            tracers: Vec::with_capacity(MAX_TRACERS),
+            muzzle_flashes: Vec::with_capacity(MAX_MUZZLE_FLASHES),
+            sparks: Vec::with_capacity(MAX_SPARKS),
+            casings: Vec::with_capacity(MAX_CASINGS),
+            burst_rings: Vec::with_capacity(MAX_BURST_RINGS),
+            tendrils: Vec::with_capacity(MAX_TENDRILS),
+            acid_clouds: Vec::with_capacity(MAX_ACID_CLOUDS),
+            healing_orbs: Vec::with_capacity(MAX_HEALING_ORBS),
+            status_particles: Vec::with_capacity(MAX_STATUS_PARTICLES),
+            combat_alpha_particles: Vec::with_capacity(MAX_COMBAT_ALPHA_PARTICLES),
+            impact_decals: ImpactDecalRing::default(),
+            phaselock: None,
+            phaselock_timeline: None,
+            loot_beams: Vec::with_capacity(MAX_VFX_QUADS / 4),
+        }
     }
 
     /// Removes all active effects and resets elapsed time (preserving deterministic seed).
@@ -1754,6 +2218,7 @@ impl VfxState {
         self.combat_alpha_particles.clear();
         self.impact_decals.clear();
         self.phaselock = None;
+        self.phaselock_timeline = None;
         self.loot_beams.clear();
         self.elapsed = 0.0;
     }
@@ -1777,7 +2242,32 @@ impl VfxState {
             && self.combat_alpha_particles.is_empty()
             && self.impact_decals.is_empty()
             && self.phaselock.is_none()
+            && self.phaselock_timeline.is_none()
             && self.loot_beams.is_empty()
+    }
+
+    /// Returns a snapshot of current per-category active counts and the hard quad cap.
+    pub fn budget_snapshot(&self) -> VfxBudgetSnapshot {
+        VfxBudgetSnapshot {
+            tracers: self.tracers.len(),
+            muzzle_flashes: self.muzzle_flashes.len(),
+            sparks: self.sparks.len(),
+            casings: self.casings.len(),
+            burst_rings: self.burst_rings.len(),
+            tendrils: self.tendrils.len(),
+            acid_clouds: self.acid_clouds.len(),
+            healing_orbs: self.healing_orbs.len(),
+            status_particles: self.status_particles.len(),
+            combat_alpha_particles: self.combat_alpha_particles.len(),
+            impact_decals: self.impact_decals.len(),
+            max_vfx_quads: MAX_VFX_QUADS,
+        }
+    }
+
+    /// Current multi-stage Phaselock VFX timeline evaluation when a cast timeline is running.
+    pub fn phaselock_timeline_eval(&self) -> Option<PhaselockTimelineEval> {
+        let tl = self.phaselock_timeline.as_ref()?;
+        Some(evaluate_phaselock_timeline(tl.elapsed_sec, tl.modifiers))
     }
 
     pub fn tracer_count(&self) -> usize {
@@ -1958,6 +2448,224 @@ impl VfxState {
                 self.phaselock = None;
             }
         }
+        self.step_phaselock_timeline(dt);
+    }
+
+    fn step_phaselock_timeline(&mut self, dt: f32) {
+        let Some(mut tl) = self.phaselock_timeline else {
+            return;
+        };
+        tl.elapsed_sec += dt;
+        if !tl.elapsed_sec.is_finite() {
+            self.phaselock_timeline = None;
+            return;
+        }
+        let eval = evaluate_phaselock_timeline(tl.elapsed_sec, tl.modifiers);
+        let rim_radius = phaselock_visible_rim_radius_uu(tl.target_bounds_radius_uu)
+            .unwrap_or(48.6)
+            .clamp(22.0, 260.0);
+
+        // Stage 1 (`CastFlash`, live-confirmed 0.25 s hand notify -> palm orb & swirls).
+        if !tl.cast_flash_fired && tl.elapsed_sec >= PHASELOCK_HAND_FX_NOTIFY_SEC {
+            tl.cast_flash_fired = true;
+            let dir = [
+                tl.target_world[0] - tl.hand_world[0],
+                tl.target_world[1] - tl.hand_world[1],
+                tl.target_world[2] - tl.hand_world[2],
+            ];
+            let _ = self.spawn_phaselock_hand_cast_flash(tl.hand_world, dir);
+        }
+
+        // Stage 2 (`LiftOrb`, live-confirmed 0.70 s LockTarget -> target burst + 3D vortex bubble).
+        if !tl.lift_burst_fired && tl.elapsed_sec >= PHASELOCK_LIFT_DURATION_SEC {
+            tl.lift_burst_fired = true;
+            let lock_rem = (eval.skill_duration_sec - tl.elapsed_sec).max(0.1);
+            self.set_phaselock_orb(PhaselockOrb::from_bounds_sphere(
+                tl.target_world,
+                tl.target_bounds_radius_uu,
+                lock_rem,
+            ));
+            let _ = self.spawn_phaselock_target_burst(tl.target_world, rim_radius);
+        }
+
+        // Stage 4 (`SkillModifierBursts`): cooked delays Helios 0.75 s, Converge 1.25 s, Ruin staggered 0/1/2 s.
+        if tl.modifiers.helios && !tl.helios_fired && tl.elapsed_sec >= PHASELOCK_HELIOS_DELAY_SEC {
+            tl.helios_fired = true;
+            let _ = self.spawn_helios_flare(tl.target_world, (rim_radius * 3.0).clamp(110.0, 280.0));
+        }
+        if tl.modifiers.converge
+            && !tl.converge_fired
+            && tl.elapsed_sec >= PHASELOCK_CONVERGE_DELAY_SEC
+        {
+            tl.converge_fired = true;
+            let _ = self.spawn_converge_pull(
+                tl.target_world,
+                (rim_radius * 4.5).clamp(160.0, 420.0),
+                &[],
+            );
+        }
+        if tl.modifiers.ruin {
+            if tl.ruin_pulse_stage == 0 && tl.elapsed_sec >= PHASELOCK_LIFT_DURATION_SEC {
+                tl.ruin_pulse_stage = 1;
+                let _ = self.spawn_ruin_burst(tl.target_world, (rim_radius * 2.8).clamp(110.0, 260.0));
+                let _ = self.spawn_elemental_dot_aura(tl.target_world, rim_radius, VfxElement::Slag);
+            }
+            if tl.ruin_pulse_stage == 1
+                && tl.elapsed_sec >= PHASELOCK_LIFT_DURATION_SEC + PHASELOCK_RUIN_PULSE_INTERVAL_SEC
+            {
+                tl.ruin_pulse_stage = 2;
+                let _ = self.spawn_elemental_dot_aura(tl.target_world, rim_radius, VfxElement::Shock);
+            }
+            if tl.ruin_pulse_stage == 2
+                && tl.elapsed_sec
+                    >= PHASELOCK_LIFT_DURATION_SEC + PHASELOCK_RUIN_PULSE_INTERVAL_SEC * 2.0
+            {
+                tl.ruin_pulse_stage = 3;
+                let _ = self.spawn_elemental_dot_aura(tl.target_world, rim_radius, VfxElement::Corrosive);
+            }
+        }
+
+        // Stage 3 (`HoldTether`, 1.00 s..outro_start): bounded periodic blue-violet orbiting wisps.
+        if tl.elapsed_sec >= PHASELOCK_LIFT_PEAK_SEC
+            && tl.elapsed_sec < eval.outro_start_sec
+            && tl.elapsed_sec >= tl.next_hold_tether_sec
+        {
+            tl.next_hold_tether_sec = tl.elapsed_sec + 0.48;
+            for i in 0..2usize {
+                let angle = self.next_unit() * std::f32::consts::TAU;
+                let dir = if i == 0 { 1.0 } else { -1.0 };
+                let color = if i == 0 {
+                    PHASELOCK_TENDRIL_MAGENTA_RGB
+                } else {
+                    PHASELOCK_TENDRIL_CYAN_RGB
+                };
+                let phase_seed = self.next_unit() * std::f32::consts::TAU;
+                let orbit_speed = dir * (3.2 + self.next_unit() * 1.4);
+                self.push_tendril(TendrilArcEffect {
+                    mode: TendrilMode::Orbiting,
+                    start: tl.target_world,
+                    end: tl.target_world,
+                    orbit_radius: rim_radius * (0.88 + 0.18 * (i as f32)),
+                    orbit_angle: angle,
+                    orbit_speed,
+                    orbit_tilt: 0.45 + 0.55 * (i as f32),
+                    half_width: (rim_radius * 0.065).clamp(2.0, 8.5),
+                    color,
+                    shape: SHAPE_TENDRIL_ARC,
+                    phase_seed,
+                    age: 0.0,
+                    duration: 0.56,
+                });
+            }
+        }
+
+        // Stage 5 (`ReleaseBurst`, outro_start..skill_duration_sec): bright cyan-white shrinking ring + violet halo.
+        if !tl.release_burst_fired && tl.elapsed_sec >= eval.outro_start_sec {
+            tl.release_burst_fired = true;
+            let _ = self.spawn_phaselock_release_burst(tl.target_world, rim_radius);
+        }
+
+        // Sync active 3D Phaselock orb position & SphereCollapse with timeline state.
+        if let Some(orb) = self.phaselock.as_mut() {
+            orb.position = tl.target_world;
+            orb.sphere_collapse = Some(eval.sphere_collapse);
+        }
+
+        if !eval.active {
+            self.phaselock = None;
+            self.phaselock_timeline = None;
+        } else {
+            self.phaselock_timeline = Some(tl);
+        }
+    }
+
+    /// Starts a multi-stage Maya Phaselock VFX timeline (`CastFlash` -> `LiftOrb` -> `HoldTether` /
+    /// `SkillModifierBursts` -> `ReleaseBurst`) calibrated to live-confirmed `0.25 s / 0.70 s / 1.00 s /
+    /// 4.60 s / 5.70 s` anchors (`docs/verification/REALGAME_GROUND_TRUTH.md`,
+    /// `docs/verification/PHASELOCK_STOCK_DATA.md`).
+    ///
+    /// Rejects non-finite coordinates or non-positive `target_bounds_radius_uu` (`false`).
+    pub fn begin_phaselock_timeline(
+        &mut self,
+        hand_world: [f32; 3],
+        target_world: [f32; 3],
+        target_bounds_radius_uu: f32,
+        modifiers: PhaselockModifiers,
+    ) -> bool {
+        if !is_finite_3(hand_world)
+            || !is_finite_3(target_world)
+            || !target_bounds_radius_uu.is_finite()
+            || target_bounds_radius_uu <= 0.0
+        {
+            return false;
+        }
+        self.phaselock_timeline = Some(PhaselockTimelineState {
+            hand_world,
+            target_world,
+            target_bounds_radius_uu: target_bounds_radius_uu.clamp(12.0, 500.0),
+            modifiers,
+            elapsed_sec: 0.0,
+            cast_flash_fired: false,
+            lift_burst_fired: false,
+            helios_fired: false,
+            converge_fired: false,
+            ruin_pulse_stage: 0,
+            release_burst_fired: false,
+            next_hold_tether_sec: PHASELOCK_LIFT_PEAK_SEC,
+        });
+        true
+    }
+
+    /// Updates the lifted target position (and optionally Maya's hand position) for an active Phaselock
+    /// VFX timeline, keeping the 3D vortex bubble anchored as the enemy lifts and bobs.
+    pub fn update_phaselock_timeline_target(
+        &mut self,
+        target_world: [f32; 3],
+        hand_world: Option<[f32; 3]>,
+    ) -> bool {
+        if !is_finite_3(target_world) {
+            return false;
+        }
+        if let Some(hand) = hand_world
+            && !is_finite_3(hand)
+        {
+            return false;
+        }
+        let Some(tl) = self.phaselock_timeline.as_mut() else {
+            return false;
+        };
+        tl.target_world = target_world;
+        if let Some(hand) = hand_world {
+            tl.hand_world = hand;
+        }
+        if let Some(orb) = self.phaselock.as_mut() {
+            orb.position = target_world;
+        }
+        true
+    }
+
+    /// Ends an active Phaselock timeline early (e.g. target killed inside bubble), firing the release burst
+    /// and—when `modifiers.sub_sequence` is enabled and `next_target_world` is provided—launching a
+    /// Sub-Sequence seeking orb toward the next enemy (**UNVERIFIED** host approximation).
+    pub fn interrupt_phaselock_timeline_for_kill(
+        &mut self,
+        next_target_world: Option<[f32; 3]>,
+    ) -> bool {
+        let Some(tl) = self.phaselock_timeline.take() else {
+            return false;
+        };
+        let rim_radius = phaselock_visible_rim_radius_uu(tl.target_bounds_radius_uu)
+            .unwrap_or(48.6)
+            .clamp(22.0, 260.0);
+        self.phaselock = None;
+        let _ = self.spawn_phaselock_release_burst(tl.target_world, rim_radius);
+        if tl.modifiers.sub_sequence
+            && let Some(next_pos) = next_target_world
+            && is_finite_3(next_pos)
+        {
+            let _ = self.spawn_sub_sequence_seek(tl.target_world, next_pos);
+        }
+        true
     }
 
     /// Spawns a short warm-amber muzzle flash starburst at `position` (uu) with half-size `scale` (uu).
@@ -1967,7 +2675,7 @@ impl VfxState {
             return false;
         }
         let roll_rad = self.next_unit() * std::f32::consts::TAU;
-        if self.muzzle_flashes.len() >= MAX_VFX_QUADS {
+        if self.muzzle_flashes.len() >= MAX_MUZZLE_FLASHES {
             self.muzzle_flashes.remove(0);
         }
         self.muzzle_flashes.push(MuzzleFlashEffect {
@@ -1994,7 +2702,7 @@ impl VfxState {
         if !dist_sq.is_finite() || dist_sq <= 1e-4 {
             return false;
         }
-        if self.tracers.len() >= MAX_VFX_QUADS {
+        if self.tracers.len() >= MAX_TRACERS {
             self.tracers.remove(0);
         }
         self.tracers.push(TracerEffect {
@@ -2050,7 +2758,7 @@ impl VfxState {
             ];
             let dur = DEFAULT_SPARK_DURATION * (0.78 + self.next_unit() * 0.44);
             let half_size = 1.6 + self.next_unit() * 1.4;
-            if self.sparks.len() >= MAX_VFX_QUADS {
+            if self.sparks.len() >= MAX_SPARKS {
                 self.sparks.remove(0);
             }
             self.sparks.push(SparkEffect {
@@ -2058,6 +2766,7 @@ impl VfxState {
                 velocity: vel,
                 half_size,
                 color,
+                shape: SHAPE_SPARK,
                 age: 0.0,
                 duration: dur,
             });
@@ -2096,7 +2805,7 @@ impl VfxState {
 
         // 1. Tinted muzzle flash starburst.
         let roll_rad = self.next_unit() * std::f32::consts::TAU;
-        if self.muzzle_flashes.len() >= MAX_VFX_QUADS {
+        if self.muzzle_flashes.len() >= MAX_MUZZLE_FLASHES {
             self.muzzle_flashes.remove(0);
         }
         self.muzzle_flashes.push(MuzzleFlashEffect {
@@ -2109,7 +2818,7 @@ impl VfxState {
         });
 
         // 2. Tinted tracer beam.
-        if self.tracers.len() >= MAX_VFX_QUADS {
+        if self.tracers.len() >= MAX_TRACERS {
             self.tracers.remove(0);
         }
         self.tracers.push(TracerEffect {
@@ -2166,7 +2875,7 @@ impl VfxState {
             let angular_vel = spin_sign * (18.0 + self.next_unit() * 16.0);
             let half_size = 1.9 + self.next_unit() * 0.4;
             if is_finite_3(eject_pos) && is_finite_3(vel) {
-                if self.casings.len() >= MAX_VFX_QUADS {
+                if self.casings.len() >= MAX_CASINGS {
                     self.casings.remove(0);
                 }
                 self.casings.push(ShellCasing {
@@ -2201,7 +2910,7 @@ impl VfxState {
         let color = element.element_color_rgb();
         let phase_seed = self.next_unit() * std::f32::consts::TAU;
 
-        if self.burst_rings.len() >= MAX_VFX_QUADS / 4 {
+        if self.burst_rings.len() >= MAX_BURST_RINGS {
             self.burst_rings.remove(0);
         }
         self.burst_rings.push(BurstRingEffect {
@@ -2231,7 +2940,7 @@ impl VfxState {
             ];
             let dur = DEFAULT_BURST_RING_DURATION * (0.72 + self.next_unit() * 0.50);
             let half_size = (2.2 + self.next_unit() * 2.4) * (radius / 120.0).clamp(0.75, 2.2);
-            if self.sparks.len() >= MAX_VFX_QUADS {
+            if self.sparks.len() >= MAX_SPARKS {
                 self.sparks.remove(0);
             }
             self.sparks.push(SparkEffect {
@@ -2239,6 +2948,7 @@ impl VfxState {
                 velocity: vel,
                 half_size,
                 color,
+                shape: SHAPE_SPARK,
                 age: 0.0,
                 duration: dur,
             });
@@ -2302,10 +3012,16 @@ impl VfxState {
             };
             let phase_seed = self.next_unit() * std::f32::consts::TAU;
             let duration = DEFAULT_STATUS_PARTICLE_DURATION * dur_scale * (0.82 + self.next_unit() * 0.36);
+            let shape = match element {
+                VfxElement::Fire => SHAPE_FLAME_WISP,
+                VfxElement::Corrosive => SHAPE_DRIP,
+                VfxElement::Slag => SHAPE_SLAG_CRYSTAL,
+                VfxElement::Shock | VfxElement::Explosive | VfxElement::Kinetic => SHAPE_STATUS,
+            };
             if !is_finite_3(pos) || !is_finite_3(vel) {
                 continue;
             }
-            if self.status_particles.len() >= MAX_VFX_QUADS {
+            if self.status_particles.len() >= MAX_STATUS_PARTICLES {
                 self.status_particles.remove(0);
             }
             self.status_particles.push(StatusParticleEffect {
@@ -2314,6 +3030,7 @@ impl VfxState {
                 accel_z,
                 half_size,
                 color,
+                shape,
                 phase_seed,
                 age: 0.0,
                 duration,
@@ -2331,13 +3048,15 @@ impl VfxState {
         }
     }
 
-    fn push_burst_ring(
+    fn push_burst_ring_shaped(
         &mut self,
         center: [f32; 3],
         max_radius: f32,
         color: [f32; 3],
         duration: f32,
         inward: bool,
+        shape: f32,
+        surface_normal: Option<[f32; 3]>,
     ) {
         if !is_finite_3(center)
             || !max_radius.is_finite()
@@ -2345,11 +3064,12 @@ impl VfxState {
             || !is_non_negative_3(color)
             || !duration.is_finite()
             || duration <= 0.0
+            || !shape.is_finite()
         {
             return;
         }
         let phase_seed = self.next_unit() * std::f32::consts::TAU;
-        if self.burst_rings.len() >= MAX_VFX_QUADS / 4 {
+        if self.burst_rings.len() >= MAX_BURST_RINGS {
             self.burst_rings.remove(0);
         }
         self.burst_rings.push(BurstRingEffect {
@@ -2360,9 +3080,20 @@ impl VfxState {
             age: 0.0,
             duration,
             inward,
-            shape: SHAPE_NOVA_RING,
-            surface_normal: None,
+            shape,
+            surface_normal,
         });
+    }
+
+    fn push_burst_ring(
+        &mut self,
+        center: [f32; 3],
+        max_radius: f32,
+        color: [f32; 3],
+        duration: f32,
+        inward: bool,
+    ) {
+        self.push_burst_ring_shaped(center, max_radius, color, duration, inward, SHAPE_NOVA_RING, None);
     }
 
     fn push_combat_alpha_particle(&mut self, particle: CombatAlphaParticle) {
@@ -2386,7 +3117,7 @@ impl VfxState {
         {
             return;
         }
-        if self.combat_alpha_particles.len() >= MAX_VFX_QUADS {
+        if self.combat_alpha_particles.len() >= MAX_COMBAT_ALPHA_PARTICLES {
             self.combat_alpha_particles.remove(0);
         }
         self.combat_alpha_particles.push(particle);
@@ -2398,12 +3129,13 @@ impl VfxState {
             || !is_non_negative_3(spark.color)
             || !spark.half_size.is_finite()
             || spark.half_size <= 0.0
+            || !spark.shape.is_finite()
             || !spark.duration.is_finite()
             || spark.duration <= 0.0
         {
             return;
         }
-        if self.sparks.len() >= MAX_VFX_QUADS {
+        if self.sparks.len() >= MAX_SPARKS {
             self.sparks.remove(0);
         }
         self.sparks.push(spark);
@@ -2474,6 +3206,56 @@ impl VfxState {
         }
     }
 
+    fn emit_alpha_cone_spec(
+        &mut self,
+        pos: [f32; 3],
+        n: [f64; 3],
+        t1: [f64; 3],
+        t2: [f64; 3],
+        spec: AlphaConeSpec,
+    ) {
+        self.emit_alpha_cone(
+            pos,
+            n,
+            t1,
+            t2,
+            spec.count,
+            spec.shape,
+            spec.colors,
+            spec.elev_range,
+            spec.speed_range,
+            spec.gravity_z,
+            spec.drag,
+            spec.start_sz_range,
+            spec.end_sz_range,
+            spec.base_alpha,
+            spec.spin_range,
+            spec.dur_range,
+        );
+    }
+
+    fn emit_spark_cone_spec(
+        &mut self,
+        pos: [f32; 3],
+        n: [f64; 3],
+        t1: [f64; 3],
+        t2: [f64; 3],
+        spec: SparkConeSpec,
+    ) {
+        self.emit_spark_cone(
+            pos,
+            n,
+            t1,
+            t2,
+            spec.count,
+            spec.colors,
+            spec.elev_range,
+            spec.speed_range,
+            spec.half_size_range,
+            spec.dur_range,
+        );
+    }
+
     /// Emits a deterministic cone of additive impact sparks (`[colors[0], colors[1]]` alternating).
     #[allow(clippy::too_many_arguments)]
     fn emit_spark_cone(
@@ -2516,6 +3298,7 @@ impl VfxState {
                 ],
                 half_size,
                 color: colors[i % 2],
+                shape: SHAPE_SPARK,
                 age: 0.0,
                 duration: dur,
             });
@@ -2795,6 +3578,7 @@ impl VfxState {
             ],
             half_size: core_size,
             color: core_rgb,
+            shape: SHAPE_SPARK,
             age: 0.0,
             duration: core_dur,
         });
@@ -2815,6 +3599,7 @@ impl VfxState {
             ],
             half_size: ember_size,
             color: core_rgb,
+            shape: SHAPE_SPARK,
             age: 0.0,
             duration: ember_dur,
         });
@@ -2872,12 +3657,13 @@ impl VfxState {
             || !is_non_negative_3(tendril.color)
             || !tendril.half_width.is_finite()
             || tendril.half_width <= 0.0
+            || !tendril.shape.is_finite()
             || !tendril.duration.is_finite()
             || tendril.duration <= 0.0
         {
             return;
         }
-        if self.tendrils.len() >= MAX_VFX_QUADS / 2 {
+        if self.tendrils.len() >= MAX_TENDRILS {
             self.tendrils.remove(0);
         }
         self.tendrils.push(tendril);
@@ -2912,6 +3698,7 @@ impl VfxState {
                 orbit_tilt: 0.38 + (i as f32) * 0.24,
                 half_width: (radius * 0.085).clamp(2.2, 11.0),
                 color,
+                shape: SHAPE_TENDRIL_ARC,
                 phase_seed,
                 age: 0.0,
                 duration: 0.65,
@@ -2919,6 +3706,1003 @@ impl VfxState {
         }
 
         let _ = self.spawn_impact_colored(center_world, [0.0, 0.0, 1.0], PHASELOCK_TENDRIL_CYAN_RGB);
+        true
+    }
+
+    /// Spawns Maya's first-person Phaselock hand cast flash (`CastFlash` stage at live-confirmed
+    /// `0.25-0.49 s`: saturated blue palm orb + white/blue hand energy swirls;
+    /// `docs/verification/REALGAME_GROUND_TRUTH.md`, shader/palette tuning **UNVERIFIED**).
+    pub fn spawn_phaselock_hand_cast_flash(
+        &mut self,
+        hand_world: [f32; 3],
+        forward_dir: [f32; 3],
+    ) -> bool {
+        if !is_finite_3(hand_world) || !is_finite_3(forward_dir) {
+            return false;
+        }
+        let fwd = normalize_or_default(forward_dir, [1.0, 0.0, 0.0]);
+        let (t1, t2) = orthonormal_basis(fwd);
+        let palm_blue = [0.38, 1.88, 3.85];
+        let swirl_white_blue = [1.45, 2.35, 3.85];
+
+        // 1. Saturated blue palm orb glow (`~0.35 s` lifetime spanning `0.25-0.60 s`).
+        self.push_spark(SparkEffect {
+            position: hand_world,
+            velocity: [(fwd[0] * 12.0) as f32, (fwd[1] * 12.0) as f32, (fwd[2] * 12.0) as f32],
+            half_size: 11.5,
+            color: palm_blue,
+            shape: SHAPE_BEACON_FLARE,
+            age: 0.0,
+            duration: 0.36,
+        });
+
+        // 2. Four swirling white-blue hand cast energy ribbons (`0.25 s`).
+        for i in 0..4usize {
+            let az = (i as f64 / 4.0) * std::f64::consts::TAU + f64::from(self.next_unit()) * 0.35;
+            let (sa, ca) = (sin_f64(az), cos_f64(az));
+            let spread = 14.0 + f64::from(self.next_unit()) * 10.0;
+            let reach = 18.0 + f64::from(self.next_unit()) * 16.0;
+            let end = [
+                (f64::from(hand_world[0]) + fwd[0] * reach + (t1[0] * ca + t2[0] * sa) * spread) as f32,
+                (f64::from(hand_world[1]) + fwd[1] * reach + (t1[1] * ca + t2[1] * sa) * spread) as f32,
+                (f64::from(hand_world[2]) + fwd[2] * reach + (t1[2] * ca + t2[2] * sa) * spread) as f32,
+            ];
+            let phase_seed = self.next_unit() * std::f32::consts::TAU;
+            self.push_tendril(TendrilArcEffect {
+                mode: TendrilMode::StaticArc,
+                start: hand_world,
+                end,
+                orbit_radius: 0.0,
+                orbit_angle: 0.0,
+                orbit_speed: 0.0,
+                orbit_tilt: 0.0,
+                half_width: 2.8,
+                color: if i % 2 == 0 { swirl_white_blue } else { palm_blue },
+                shape: SHAPE_TENDRIL_ARC,
+                phase_seed,
+                age: 0.0,
+                duration: PHASELOCK_INTRO_LIFETIME_SEC,
+            });
+        }
+
+        self.emit_spark_cone_spec(
+            hand_world,
+            fwd,
+            t1,
+            t2,
+            SparkConeSpec {
+                count: 4,
+                colors: [palm_blue, swirl_white_blue],
+                elev_range: (0.25, 0.85),
+                speed_range: (45.0, 110.0),
+                half_size_range: (1.6, 2.8),
+                dur_range: (0.18, 0.28),
+            },
+        );
+        true
+    }
+
+    /// Spawns Maya's Phaselock target lock-on burst (`LiftOrb` stage at live-confirmed `0.70-1.00 s`:
+    /// large blue-white target burst + vertical energy streaks + orbiting lock wisps;
+    /// `docs/verification/REALGAME_GROUND_TRUTH.md` & cooked `Part_SirenASEnemyOrbBegin` `0.30 s`;
+    /// visual parameters **UNVERIFIED**).
+    pub fn spawn_phaselock_target_burst(&mut self, center_world: [f32; 3], radius_uu: f32) -> bool {
+        if !is_finite_3(center_world) || !radius_uu.is_finite() || radius_uu <= 0.0 {
+            return false;
+        }
+        let radius = radius_uu.clamp(20.0, 500.0);
+        let burst_blue_white = [1.35, 2.65, 3.95];
+
+        // 1. Expanding blue-white target activation shockwave (`0.30 s` matching Part_SirenASEnemyOrbBegin).
+        self.push_burst_ring(center_world, radius * 1.55, burst_blue_white, 0.30, false);
+
+        // 2. Four vertical blue-white energy streaks framing the lifted enemy.
+        for i in 0..4usize {
+            let az = (i as f64 / 4.0) * std::f64::consts::TAU + f64::from(self.next_unit()) * 0.25;
+            let (sa, ca) = (sin_f64(az), cos_f64(az));
+            let offset_r = f64::from(radius) * (0.45 + 0.25 * f64::from(self.next_unit()));
+            let half_h = f64::from(radius) * 1.45;
+            let x = (f64::from(center_world[0]) + ca * offset_r) as f32;
+            let y = (f64::from(center_world[1]) + sa * offset_r) as f32;
+            let start = [x, y, (f64::from(center_world[2]) - half_h * 0.65) as f32];
+            let end = [x, y, (f64::from(center_world[2]) + half_h) as f32];
+            let phase_seed = self.next_unit() * std::f32::consts::TAU;
+            self.push_tendril(TendrilArcEffect {
+                mode: TendrilMode::StaticArc,
+                start,
+                end,
+                orbit_radius: 0.0,
+                orbit_angle: 0.0,
+                orbit_speed: 0.0,
+                orbit_tilt: 0.0,
+                half_width: (radius * 0.07).clamp(2.4, 9.0),
+                color: if i % 2 == 0 {
+                    burst_blue_white
+                } else {
+                    PHASELOCK_TENDRIL_CYAN_RGB
+                },
+                shape: SHAPE_TENDRIL_ARC,
+                phase_seed,
+                age: 0.0,
+                duration: 0.34,
+            });
+        }
+
+        // 3. Orbiting violet-cyan hold wisps seeded immediately into the lift transition.
+        let _ = self.spawn_phaselock_cast_fx(center_world, radius);
+        true
+    }
+
+    /// Spawns Maya's Phaselock outro & release burst (`ReleaseBurst` stage at live-confirmed `4.60-5.70 s`:
+    /// bright cyan-white shrinking ring at `4.7-5.2 s` followed by faint wider violet halo at `5.3-5.5 s`;
+    /// `docs/verification/REALGAME_GROUND_TRUTH.md` & cooked `Part_SirenASEnemyOrbEnd`; tuning **UNVERIFIED**).
+    pub fn spawn_phaselock_release_burst(&mut self, center_world: [f32; 3], radius_uu: f32) -> bool {
+        if !is_finite_3(center_world) || !radius_uu.is_finite() || radius_uu <= 0.0 {
+            return false;
+        }
+        let radius = radius_uu.clamp(20.0, 500.0);
+        // 1. Bright cyan-white shrinking ring (`inward = true`, `0.65 s`).
+        let cyan_dur = 0.65;
+        let halo_dur = 0.95;
+        self.push_burst_ring_shaped(
+            center_world,
+            radius * 1.25,
+            PHASELOCK_RELEASE_CYAN_RGB,
+            cyan_dur,
+            true,
+            SHAPE_PHASELOCK_RELEASE_RING,
+            None,
+        );
+        // 2. Faint wider violet outer halo (`inward = false`, `0.95 s`).
+        self.push_burst_ring_shaped(
+            center_world,
+            radius * 1.65,
+            PHASELOCK_RELEASE_HALO_VIOLET_RGB,
+            halo_dur,
+            false,
+            SHAPE_PHASELOCK_RELEASE_RING,
+            None,
+        );
+        // 3. Dispersing violet-cyan release sparks.
+        let n = [0.0, 0.0, 1.0];
+        let (t1, t2) = orthonormal_basis(n);
+        self.emit_spark_cone_spec(
+            center_world,
+            n,
+            t1,
+            t2,
+            SparkConeSpec {
+                count: 8,
+                colors: [PHASELOCK_RELEASE_CYAN_RGB, PHASELOCK_RELEASE_HALO_VIOLET_RGB],
+                elev_range: (-0.35, 0.85),
+                speed_range: (65.0, 175.0),
+                half_size_range: (2.0, 3.6),
+                dur_range: (0.28, 0.48),
+            },
+        );
+        true
+    }
+
+    /// Spawns Maya's **Sub-Sequence** seeking violet-cobalt orb flying from a killed Phaselock target to
+    /// `next_target_world` (informed by cooked `Part_Subsequence` in `GD_Siren_Streaming_SF.upk`,
+    /// **UNVERIFIED** host approximation).
+    pub fn spawn_sub_sequence_seek(
+        &mut self,
+        origin_world: [f32; 3],
+        next_target_world: [f32; 3],
+    ) -> bool {
+        if !is_finite_3(origin_world) || !is_finite_3(next_target_world) {
+            return false;
+        }
+        let dir = [
+            f64::from(next_target_world[0] - origin_world[0]),
+            f64::from(next_target_world[1] - origin_world[1]),
+            f64::from(next_target_world[2] - origin_world[2]),
+        ];
+        let fwd = normalize_f64(dir).unwrap_or([1.0, 0.0, 0.0]);
+        let (t1, t2) = orthonormal_basis(fwd);
+        let mid = [
+            (f64::from(origin_world[0]) + f64::from(next_target_world[0])) * 0.5,
+            (f64::from(origin_world[1]) + f64::from(next_target_world[1])) * 0.5,
+            (f64::from(origin_world[2]) + f64::from(next_target_world[2])) * 0.5,
+        ];
+        let control = [
+            (mid[0] + t1[0] * 38.0 + t2[0] * 24.0) as f32,
+            (mid[1] + t1[1] * 38.0 + t2[1] * 24.0) as f32,
+            (mid[2] + t1[2] * 38.0 + t2[2] * 24.0 + 58.0) as f32,
+        ];
+        if !is_finite_3(control) {
+            return false;
+        }
+        // Launch cobalt-cyan flash ring at origin.
+        self.push_burst_ring(origin_world, 56.0, SUB_SEQUENCE_ORB_RGB, 0.28, false);
+        if self.healing_orbs.len() >= MAX_HEALING_ORBS {
+            self.healing_orbs.remove(0);
+        }
+        let phase_seed = self.next_unit() * std::f32::consts::TAU;
+        self.healing_orbs.push(SweetReleaseOrbEffect {
+            origin: origin_world,
+            control,
+            target: next_target_world,
+            position: origin_world,
+            prev_position: origin_world,
+            half_size: 13.5,
+            color: SUB_SEQUENCE_ORB_RGB,
+            phase_seed,
+            age: 0.0,
+            duration: 0.62,
+        });
+        // Two cobalt swirl ribbons leaping toward the next target.
+        for i in 0..2usize {
+            let phase = self.next_unit() * std::f32::consts::TAU;
+            let reach = 64.0 + f64::from(self.next_unit()) * 32.0;
+            let sign = if i == 0 { 1.0 } else { -1.0 };
+            let end = [
+                (f64::from(origin_world[0]) + fwd[0] * reach + t1[0] * sign * 22.0) as f32,
+                (f64::from(origin_world[1]) + fwd[1] * reach + t1[1] * sign * 22.0) as f32,
+                (f64::from(origin_world[2]) + fwd[2] * reach + t1[2] * sign * 22.0 + 18.0) as f32,
+            ];
+            self.push_tendril(TendrilArcEffect {
+                mode: TendrilMode::StaticArc,
+                start: origin_world,
+                end,
+                orbit_radius: 0.0,
+                orbit_angle: 0.0,
+                orbit_speed: 0.0,
+                orbit_tilt: 0.0,
+                half_width: 4.2,
+                color: if i == 0 {
+                    SUB_SEQUENCE_ORB_RGB
+                } else {
+                    PHASELOCK_TENDRIL_CYAN_RGB
+                },
+                shape: SHAPE_TENDRIL_ARC,
+                phase_seed: phase,
+                age: 0.0,
+                duration: 0.38,
+            });
+        }
+        true
+    }
+
+    /// Spawns a distinct element-typed combat impact effect at `pos` oriented around `normal`:
+    /// - [`VfxElement::Slag`]: faceted purple-violet crystalline shards (`SHAPE_SLAG_CRYSTAL`) +
+    ///   deep purple plumes (informed by cooked `Part_WEP_SlagExplosionSmall`, **UNVERIFIED**);
+    /// - [`VfxElement::Shock`]: high-frequency jagged cyan-blue arcs (`SHAPE_SHOCK_ARC`) + crisp
+    ///   electric flash sparks (`0.10-0.16 s`, informed by `Part_WEP_ShockExplosionSmall`, **UNVERIFIED**);
+    /// - [`VfxElement::Fire`]: rising incendiary flames (`SHAPE_FLAME_WISP`), embers, and warm soot;
+    /// - [`VfxElement::Corrosive`]: dripping acid droplets (`SHAPE_DRIP`) + toxic green fumes;
+    /// - [`VfxElement::Explosive`]: expanding concussive shockwave ring (`SHAPE_NOVA_RING`) + hot
+    ///   blast flash + billowing charred smoke;
+    /// - [`VfxElement::Kinetic`]: golden sparks + crisp dust puffs.
+    pub fn spawn_elemental_impact(
+        &mut self,
+        pos: [f32; 3],
+        normal: [f32; 3],
+        element: VfxElement,
+    ) -> bool {
+        if !is_finite_3(pos) || !is_finite_3(normal) {
+            return false;
+        }
+        let n = normalize_or_default(normal, [0.0, 0.0, 1.0]);
+        let (t1, t2) = orthonormal_basis(n);
+        let n_f32 = [n[0] as f32, n[1] as f32, n[2] as f32];
+        let elem_rgb = element.element_color_rgb();
+
+        match element {
+            VfxElement::Slag => {
+                // Purple-violet crystalline shards + deep purple plumes + violet splash ring.
+                self.push_burst_ring_shaped(pos, 32.0, elem_rgb, 0.28, false, SHAPE_NOVA_RING, Some(n_f32));
+                for i in 0..6usize {
+                    let az = (i as f64 / 6.0) * std::f64::consts::TAU + f64::from(self.next_unit()) * 0.4;
+                    let elev = 0.20 + f64::from(self.next_unit()) * 0.65;
+                    let speed = 70.0 + f64::from(self.next_unit()) * 115.0;
+                    let (sa, ca) = (sin_f64(az), cos_f64(az));
+                    let rad = sqrt_f64((1.0 - elev * elev).max(0.0));
+                    let d = [
+                        n[0] * elev + (t1[0] * ca + t2[0] * sa) * rad,
+                        n[1] * elev + (t1[1] * ca + t2[1] * sa) * rad,
+                        n[2] * elev + (t1[2] * ca + t2[2] * sa) * rad,
+                    ];
+                    let dur = 0.28 + self.next_unit() * 0.16;
+                    let half_size = 3.0 + self.next_unit() * 1.8;
+                    self.push_spark(SparkEffect {
+                        position: pos,
+                        velocity: [(d[0] * speed) as f32, (d[1] * speed) as f32, (d[2] * speed) as f32],
+                        half_size,
+                        color: elem_rgb,
+                        shape: SHAPE_SLAG_CRYSTAL,
+                        age: 0.0,
+                        duration: dur,
+                    });
+                }
+                self.emit_alpha_cone_spec(
+                    pos,
+                    n,
+                    t1,
+                    t2,
+                    AlphaConeSpec {
+                        count: 4,
+                        shape: SHAPE_SMOKE_WISP,
+                        colors: [[0.46, 0.06, 0.72], [0.28, 0.03, 0.48]],
+                        elev_range: (0.30, 0.85),
+                        speed_range: (30.0, 82.0),
+                        gravity_z: -60.0,
+                        drag: 2.6,
+                        start_sz_range: (4.5, 6.5),
+                        end_sz_range: (14.5, 20.0),
+                        base_alpha: 0.64,
+                        spin_range: 3.0,
+                        dur_range: (0.38, 0.56),
+                    },
+                );
+            }
+            VfxElement::Shock => {
+                // Jagged electric arcs + short brilliant electric cyan sparks + tight shock ring.
+                self.push_burst_ring_shaped(pos, 26.0, elem_rgb, 0.18, false, SHAPE_NOVA_RING, Some(n_f32));
+                for i in 0..4usize {
+                    let az = (i as f64 / 4.0) * std::f64::consts::TAU + f64::from(self.next_unit()) * 0.45;
+                    let (sa, ca) = (sin_f64(az), cos_f64(az));
+                    let reach = 20.0 + f64::from(self.next_unit()) * 22.0;
+                    let lift = 8.0 + f64::from(self.next_unit()) * 14.0;
+                    let end = [
+                        (f64::from(pos[0]) + n[0] * lift + (t1[0] * ca + t2[0] * sa) * reach) as f32,
+                        (f64::from(pos[1]) + n[1] * lift + (t1[1] * ca + t2[1] * sa) * reach) as f32,
+                        (f64::from(pos[2]) + n[2] * lift + (t1[2] * ca + t2[2] * sa) * reach) as f32,
+                    ];
+                    let phase_seed = self.next_unit() * std::f32::consts::TAU;
+                    self.push_tendril(TendrilArcEffect {
+                        mode: TendrilMode::StaticArc,
+                        start: pos,
+                        end,
+                        orbit_radius: 0.0,
+                        orbit_angle: 0.0,
+                        orbit_speed: 0.0,
+                        orbit_tilt: 0.0,
+                        half_width: 2.6,
+                        color: elem_rgb,
+                        shape: SHAPE_SHOCK_ARC,
+                        phase_seed,
+                        age: 0.0,
+                        duration: 0.16,
+                    });
+                }
+                self.emit_spark_cone_spec(
+                    pos,
+                    n,
+                    t1,
+                    t2,
+                    SparkConeSpec {
+                        count: 8,
+                        colors: [elem_rgb, [0.85, 2.95, 4.00]],
+                        elev_range: (0.15, 0.85),
+                        speed_range: (120.0, 260.0),
+                        half_size_range: (1.7, 3.0),
+                        dur_range: (0.10, 0.18),
+                    },
+                );
+            }
+            VfxElement::Fire => {
+                // Rising incendiary flame wisps + glowing embers + warm soot smoke.
+                for i in 0..4usize {
+                    let az = (i as f64 / 4.0) * std::f64::consts::TAU + f64::from(self.next_unit()) * 0.5;
+                    let (sa, ca) = (sin_f64(az), cos_f64(az));
+                    let vel = [
+                        (n[0] * 35.0 + (t1[0] * ca + t2[0] * sa) * 28.0) as f32,
+                        (n[1] * 35.0 + (t1[1] * ca + t2[1] * sa) * 28.0) as f32,
+                        (n[2] * 35.0 + 75.0 + f64::from(self.next_unit()) * 45.0) as f32,
+                    ];
+                    let half_size = 4.2 + self.next_unit() * 2.2;
+                    let dur = 0.24 + self.next_unit() * 0.14;
+                    self.push_spark(SparkEffect {
+                        position: pos,
+                        velocity: vel,
+                        half_size,
+                        color: elem_rgb,
+                        shape: SHAPE_FLAME_WISP,
+                        age: 0.0,
+                        duration: dur,
+                    });
+                }
+                self.emit_spark_cone_spec(
+                    pos,
+                    n,
+                    t1,
+                    t2,
+                    SparkConeSpec {
+                        count: 8,
+                        colors: [elem_rgb, [3.85, 2.20, 0.45]],
+                        elev_range: (0.25, 0.88),
+                        speed_range: (80.0, 195.0),
+                        half_size_range: (1.6, 2.8),
+                        dur_range: (0.20, 0.34),
+                    },
+                );
+                self.emit_alpha_cone_spec(
+                    pos,
+                    n,
+                    t1,
+                    t2,
+                    AlphaConeSpec {
+                        count: 3,
+                        shape: SHAPE_SMOKE_WISP,
+                        colors: [[0.22, 0.18, 0.16], [0.30, 0.24, 0.20]],
+                        elev_range: (0.35, 0.90),
+                        speed_range: (28.0, 72.0),
+                        gravity_z: 42.0,
+                        drag: 2.4,
+                        start_sz_range: (4.5, 6.2),
+                        end_sz_range: (14.0, 19.0),
+                        base_alpha: 0.52,
+                        spin_range: 2.6,
+                        dur_range: (0.38, 0.58),
+                    },
+                );
+            }
+            VfxElement::Corrosive => {
+                // Dripping acid droplets + lingering toxic mist + fizzle sparks.
+                self.emit_alpha_cone_spec(
+                    pos,
+                    n,
+                    t1,
+                    t2,
+                    AlphaConeSpec {
+                        count: 6,
+                        shape: SHAPE_DRIP,
+                        colors: [[0.62, 2.20, 0.18], [0.44, 1.65, 0.14]],
+                        elev_range: (0.20, 0.82),
+                        speed_range: (75.0, 185.0),
+                        gravity_z: -540.0,
+                        drag: 0.55,
+                        start_sz_range: (2.4, 4.0),
+                        end_sz_range: (2.2, 3.6),
+                        base_alpha: 0.92,
+                        spin_range: 4.0,
+                        dur_range: (0.30, 0.48),
+                    },
+                );
+                self.emit_alpha_cone_spec(
+                    pos,
+                    n,
+                    t1,
+                    t2,
+                    AlphaConeSpec {
+                        count: 4,
+                        shape: SHAPE_ACID_CLOUD,
+                        colors: [[0.55, 1.85, 0.18], [0.38, 1.35, 0.14]],
+                        elev_range: (0.30, 0.85),
+                        speed_range: (25.0, 68.0),
+                        gravity_z: 22.0,
+                        drag: 2.8,
+                        start_sz_range: (5.0, 7.2),
+                        end_sz_range: (14.5, 20.0),
+                        base_alpha: 0.56,
+                        spin_range: 2.4,
+                        dur_range: (0.42, 0.64),
+                    },
+                );
+                self.emit_spark_cone_spec(
+                    pos,
+                    n,
+                    t1,
+                    t2,
+                    SparkConeSpec {
+                        count: 4,
+                        colors: [elem_rgb, [1.40, 3.45, 0.42]],
+                        elev_range: (0.25, 0.85),
+                        speed_range: (65.0, 150.0),
+                        half_size_range: (1.5, 2.6),
+                        dur_range: (0.16, 0.26),
+                    },
+                );
+            }
+            VfxElement::Explosive => {
+                // Concussive shockwave ring + hot amber blast sparks + charred explosion smoke.
+                self.push_burst_ring_shaped(pos, 58.0, elem_rgb, 0.30, false, SHAPE_NOVA_RING, None);
+                self.emit_spark_cone_spec(
+                    pos,
+                    n,
+                    t1,
+                    t2,
+                    SparkConeSpec {
+                        count: 10,
+                        colors: [elem_rgb, [3.95, 2.85, 0.72]],
+                        elev_range: (0.15, 0.90),
+                        speed_range: (125.0, 295.0),
+                        half_size_range: (2.2, 4.0),
+                        dur_range: (0.18, 0.30),
+                    },
+                );
+                self.emit_alpha_cone_spec(
+                    pos,
+                    n,
+                    t1,
+                    t2,
+                    AlphaConeSpec {
+                        count: 5,
+                        shape: SHAPE_SMOKE_WISP,
+                        colors: [[0.26, 0.22, 0.18], [0.18, 0.16, 0.15]],
+                        elev_range: (0.25, 0.90),
+                        speed_range: (45.0, 120.0),
+                        gravity_z: 48.0,
+                        drag: 2.6,
+                        start_sz_range: (6.5, 9.5),
+                        end_sz_range: (22.0, 30.0),
+                        base_alpha: 0.68,
+                        spin_range: 3.2,
+                        dur_range: (0.45, 0.72),
+                    },
+                );
+            }
+            VfxElement::Kinetic => {
+                self.emit_spark_cone_spec(
+                    pos,
+                    n,
+                    t1,
+                    t2,
+                    SparkConeSpec {
+                        count: 6,
+                        colors: [elem_rgb, [3.45, 2.55, 1.15]],
+                        elev_range: (0.20, 0.80),
+                        speed_range: (90.0, 220.0),
+                        half_size_range: (1.5, 2.8),
+                        dur_range: (0.15, 0.24),
+                    },
+                );
+                self.emit_alpha_cone_spec(
+                    pos,
+                    n,
+                    t1,
+                    t2,
+                    AlphaConeSpec {
+                        count: 3,
+                        shape: SHAPE_SMOKE_WISP,
+                        colors: [[0.46, 0.44, 0.40], [0.36, 0.34, 0.32]],
+                        elev_range: (0.35, 0.85),
+                        speed_range: (25.0, 68.0),
+                        gravity_z: -60.0,
+                        drag: 2.8,
+                        start_sz_range: (3.5, 5.2),
+                        end_sz_range: (11.0, 15.0),
+                        base_alpha: 0.48,
+                        spin_range: 2.4,
+                        dur_range: (0.28, 0.42),
+                    },
+                );
+            }
+        }
+        true
+    }
+
+    /// Spawns a sustained element-distinct DoT / status visual aura around an afflicted target
+    /// (Slag purple-crystalline coat, Shock surface arcs, Incendiary rising flames/embers, Corrosive
+    /// acid drips & fumes, Explosive concussive embers; **UNVERIFIED** host approximation).
+    pub fn spawn_elemental_dot_aura(
+        &mut self,
+        target_center_world: [f32; 3],
+        target_radius_uu: f32,
+        element: VfxElement,
+    ) -> bool {
+        if !is_finite_3(target_center_world)
+            || !target_radius_uu.is_finite()
+            || target_radius_uu <= 0.0
+        {
+            return false;
+        }
+        let rad = target_radius_uu.clamp(12.0, 240.0);
+        let elem_rgb = element.element_color_rgb();
+
+        // Always feed the bounded status particle channel with element-specific shapes.
+        let _ = self.spawn_status_tick_fx(target_center_world, element);
+
+        match element {
+            VfxElement::Slag => {
+                // Crystalline purple-violet coat shards orbiting close to the target body.
+                for i in 0..4usize {
+                    let az = (i as f64 / 4.0) * std::f64::consts::TAU + f64::from(self.next_unit()) * 0.6;
+                    let (sa, ca) = (sin_f64(az), cos_f64(az));
+                    let r = f64::from(rad) * (0.65 + 0.35 * f64::from(self.next_unit()));
+                    let z = (-0.5 + f64::from(self.next_unit())) * f64::from(rad);
+                    let p = [
+                        (f64::from(target_center_world[0]) + ca * r) as f32,
+                        (f64::from(target_center_world[1]) + sa * r) as f32,
+                        (f64::from(target_center_world[2]) + z) as f32,
+                    ];
+                    let phase_seed = self.next_unit() * std::f32::consts::TAU;
+                    let vz = 12.0 + self.next_unit() * 14.0;
+                    let half_size = 4.0 + self.next_unit() * 2.0;
+                    if self.status_particles.len() >= MAX_STATUS_PARTICLES {
+                        self.status_particles.remove(0);
+                    }
+                    self.status_particles.push(StatusParticleEffect {
+                        position: p,
+                        velocity: [(-sa * 16.0) as f32, (ca * 16.0) as f32, vz],
+                        accel_z: 10.0,
+                        half_size,
+                        color: elem_rgb,
+                        shape: SHAPE_SLAG_CRYSTAL,
+                        phase_seed,
+                        age: 0.0,
+                        duration: 0.56,
+                    });
+                }
+            }
+            VfxElement::Shock => {
+                // Three jagged electric cyan arcs crawling across the target silhouette.
+                for i in 0..3usize {
+                    let a0 = (i as f64 / 3.0) * std::f64::consts::TAU + f64::from(self.next_unit()) * 0.5;
+                    let a1 = a0 + 1.1 + f64::from(self.next_unit()) * 0.5;
+                    let r = f64::from(rad) * 0.92;
+                    let (s0, c0) = (sin_f64(a0), cos_f64(a0));
+                    let (s1, c1) = (sin_f64(a1), cos_f64(a1));
+                    let z0 = (-0.45 + f64::from(self.next_unit()) * 0.9) * f64::from(rad);
+                    let z1 = (-0.45 + f64::from(self.next_unit()) * 0.9) * f64::from(rad);
+                    let start = [
+                        (f64::from(target_center_world[0]) + c0 * r) as f32,
+                        (f64::from(target_center_world[1]) + s0 * r) as f32,
+                        (f64::from(target_center_world[2]) + z0) as f32,
+                    ];
+                    let end = [
+                        (f64::from(target_center_world[0]) + c1 * r) as f32,
+                        (f64::from(target_center_world[1]) + s1 * r) as f32,
+                        (f64::from(target_center_world[2]) + z1) as f32,
+                    ];
+                    let phase_seed = self.next_unit() * std::f32::consts::TAU;
+                    self.push_tendril(TendrilArcEffect {
+                        mode: TendrilMode::StaticArc,
+                        start,
+                        end,
+                        orbit_radius: 0.0,
+                        orbit_angle: 0.0,
+                        orbit_speed: 0.0,
+                        orbit_tilt: 0.0,
+                        half_width: (rad * 0.065).clamp(2.2, 6.5),
+                        color: elem_rgb,
+                        shape: SHAPE_SHOCK_ARC,
+                        phase_seed,
+                        age: 0.0,
+                        duration: 0.24,
+                    });
+                }
+            }
+            VfxElement::Fire => {
+                // Rising incandescent flame wisps + glowing embers.
+                let n = [0.0, 0.0, 1.0];
+                let (t1, t2) = orthonormal_basis(n);
+                self.emit_spark_cone_spec(
+                    target_center_world,
+                    n,
+                    t1,
+                    t2,
+                    SparkConeSpec {
+                        count: 4,
+                        colors: [elem_rgb, [3.85, 2.25, 0.45]],
+                        elev_range: (0.45, 0.95),
+                        speed_range: (50.0, 115.0),
+                        half_size_range: (1.8, 3.0),
+                        dur_range: (0.28, 0.42),
+                    },
+                );
+            }
+            VfxElement::Corrosive => {
+                // Heavy corrosive acid drips + toxic lime-green fume puffs.
+                let n = [0.0, 0.0, 1.0];
+                let (t1, t2) = orthonormal_basis(n);
+                self.emit_alpha_cone_spec(
+                    target_center_world,
+                    n,
+                    t1,
+                    t2,
+                    AlphaConeSpec {
+                        count: 3,
+                        shape: SHAPE_ACID_CLOUD,
+                        colors: [[0.52, 1.80, 0.16], [0.38, 1.40, 0.14]],
+                        elev_range: (0.15, 0.75),
+                        speed_range: (18.0, 48.0),
+                        gravity_z: 16.0,
+                        drag: 2.4,
+                        start_sz_range: (5.5, 8.0),
+                        end_sz_range: (14.0, 20.0),
+                        base_alpha: 0.50,
+                        spin_range: 2.0,
+                        dur_range: (0.42, 0.62),
+                    },
+                );
+            }
+            VfxElement::Explosive | VfxElement::Kinetic => {
+                self.push_burst_ring(target_center_world, rad * 1.15, elem_rgb, 0.22, false);
+            }
+        }
+        true
+    }
+
+    /// Spawns a shield-hit hexagonal ripple, cyan optical lens flare, and crackling shield arcs
+    /// (informed by cooked `Part_Impact_Shield_Impact` in `Startup.upk`: cyan flares + `0.15-0.20 s`
+    /// lens flash + digi-pane sparks; visual tuning **UNVERIFIED**).
+    pub fn spawn_shield_hit_ripple(
+        &mut self,
+        pos: [f32; 3],
+        normal: [f32; 3],
+        element: VfxElement,
+    ) -> bool {
+        if !is_finite_3(pos) || !is_finite_3(normal) {
+            return false;
+        }
+        let n = normalize_or_default(normal, [0.0, 0.0, 1.0]);
+        let (t1, t2) = orthonormal_basis(n);
+        let n_f32 = [n[0] as f32, n[1] as f32, n[2] as f32];
+        let shield_cyan = [0.32, 2.35, 3.75];
+        let ring_rgb = if element == VfxElement::Kinetic {
+            shield_cyan
+        } else {
+            blend_rgb(shield_cyan, element.element_color_rgb(), 0.30)
+        };
+
+        // 1. Surface-aligned hexagonal shield ripple (`0.24 s`).
+        self.push_burst_ring_shaped(pos, 30.0, ring_rgb, 0.24, false, SHAPE_SHIELD_RING, Some(n_f32));
+        // 2. Brief optical cyan lens flash (`0.16 s`, matching cooked `0.15-0.20 s` flare).
+        self.push_spark(SparkEffect {
+            position: pos,
+            velocity: [(n[0] * 10.0) as f32, (n[1] * 10.0) as f32, (n[2] * 10.0) as f32],
+            half_size: 9.5,
+            color: [0.40, 3.25, 3.85],
+            shape: SHAPE_BEACON_FLARE,
+            age: 0.0,
+            duration: 0.16,
+        });
+        // 3. Two crackling surface-tangent shield arcs.
+        for i in 0..2usize {
+            let az = (i as f64) * std::f64::consts::PI + f64::from(self.next_unit()) * 0.9;
+            let (sa, ca) = (sin_f64(az), cos_f64(az));
+            let reach = 18.0 + f64::from(self.next_unit()) * 14.0;
+            let end = [
+                (f64::from(pos[0]) + (t1[0] * ca + t2[0] * sa) * reach + n[0] * 3.0) as f32,
+                (f64::from(pos[1]) + (t1[1] * ca + t2[1] * sa) * reach + n[1] * 3.0) as f32,
+                (f64::from(pos[2]) + (t1[2] * ca + t2[2] * sa) * reach + n[2] * 3.0) as f32,
+            ];
+            let phase_seed = self.next_unit() * std::f32::consts::TAU;
+            self.push_tendril(TendrilArcEffect {
+                mode: TendrilMode::StaticArc,
+                start: pos,
+                end,
+                orbit_radius: 0.0,
+                orbit_angle: 0.0,
+                orbit_speed: 0.0,
+                orbit_tilt: 0.0,
+                half_width: 2.2,
+                color: ring_rgb,
+                shape: SHAPE_SHOCK_ARC,
+                phase_seed,
+                age: 0.0,
+                duration: 0.18,
+            });
+        }
+        // 4. Six crisp cyan digi-pane sparks.
+        self.emit_spark_cone_spec(
+            pos,
+            n,
+            t1,
+            t2,
+            SparkConeSpec {
+                count: 6,
+                colors: [ring_rgb, [0.75, 2.95, 3.95]],
+                elev_range: (0.15, 0.78),
+                speed_range: (95.0, 225.0),
+                half_size_range: (1.6, 2.8),
+                dur_range: (0.14, 0.24),
+            },
+        );
+        true
+    }
+
+    /// Spawns a full-body shield-depletion shatter burst (dual expanding hexagonal shield rings +
+    /// radial electric discharge arcs + shattering shards; optional `nova_element` tints the outer
+    /// Nova wave per `docs/verification/NATIVE_RESET_AI_AND_SHIELD_DEPLETED.md` & cooked
+    /// `Part_Explosive_Nova_Shield_Explosion`, visual tuning **UNVERIFIED**).
+    pub fn spawn_shield_break_burst(
+        &mut self,
+        center_world: [f32; 3],
+        radius_uu: f32,
+        nova_element: Option<VfxElement>,
+    ) -> bool {
+        if !is_finite_3(center_world) || !radius_uu.is_finite() || radius_uu <= 0.0 {
+            return false;
+        }
+        let radius = radius_uu.clamp(24.0, 600.0);
+        let shield_cyan = [0.35, 2.45, 3.85];
+        let outer_rgb = nova_element
+            .map(VfxElement::element_color_rgb)
+            .unwrap_or([0.65, 2.95, 4.00]);
+
+        // 1. Inner hexagonal shield shatter ring + outer nova discharge ring.
+        let inner_dur = 0.30;
+        let outer_dur = 0.36;
+        self.push_burst_ring_shaped(
+            center_world,
+            radius * 1.15,
+            shield_cyan,
+            inner_dur,
+            false,
+            SHAPE_SHIELD_RING,
+            None,
+        );
+        self.push_burst_ring_shaped(
+            center_world,
+            radius * 1.65,
+            outer_rgb,
+            outer_dur,
+            false,
+            SHAPE_NOVA_RING,
+            None,
+        );
+
+        // 2. Six radial jagged electric shatter arcs.
+        for i in 0..6usize {
+            let az = (i as f64 / 6.0) * std::f64::consts::TAU + f64::from(self.next_unit()) * 0.3;
+            let (sa, ca) = (sin_f64(az), cos_f64(az));
+            let elev = -0.25 + f64::from(self.next_unit()) * 0.70;
+            let horiz = sqrt_f64((1.0 - elev * elev).max(0.0));
+            let reach = f64::from(radius) * (0.80 + f64::from(self.next_unit()) * 0.35);
+            let end = [
+                (f64::from(center_world[0]) + ca * horiz * reach) as f32,
+                (f64::from(center_world[1]) + sa * horiz * reach) as f32,
+                (f64::from(center_world[2]) + elev * reach) as f32,
+            ];
+            let phase_seed = self.next_unit() * std::f32::consts::TAU;
+            self.push_tendril(TendrilArcEffect {
+                mode: TendrilMode::StaticArc,
+                start: center_world,
+                end,
+                orbit_radius: 0.0,
+                orbit_angle: 0.0,
+                orbit_speed: 0.0,
+                orbit_tilt: 0.0,
+                half_width: (radius * 0.055).clamp(2.4, 8.5),
+                color: if i % 2 == 0 { shield_cyan } else { outer_rgb },
+                shape: SHAPE_SHOCK_ARC,
+                phase_seed,
+                age: 0.0,
+                duration: 0.28,
+            });
+        }
+
+        // 3. Twelve shattering shield shards radiating outward.
+        let n = [0.0, 0.0, 1.0];
+        let (t1, t2) = orthonormal_basis(n);
+        self.emit_spark_cone_spec(
+            center_world,
+            n,
+            t1,
+            t2,
+            SparkConeSpec {
+                count: 12,
+                colors: [shield_cyan, outer_rgb],
+                elev_range: (-0.30, 0.85),
+                speed_range: (110.0, 260.0),
+                half_size_range: (2.0, 3.6),
+                dur_range: (0.22, 0.36),
+            },
+        );
+        true
+    }
+
+    /// Spawns a razor-sharp golden-white critical-hit starburst flare (`SHAPE_CRIT_STAR`), crisp gold ring,
+    /// and radial critical sparks at `pos` oriented around `normal` (**UNVERIFIED** host approximation).
+    pub fn spawn_crit_spark(
+        &mut self,
+        pos: [f32; 3],
+        normal: [f32; 3],
+        element: VfxElement,
+    ) -> bool {
+        if !is_finite_3(pos) || !is_finite_3(normal) {
+            return false;
+        }
+        let n = normalize_or_default(normal, [0.0, 0.0, 1.0]);
+        let (t1, t2) = orthonormal_basis(n);
+        let crit_gold = [3.95, 3.25, 1.10];
+        let kinetic_accent = [3.85, 2.35, 0.55];
+        let accent = if element == VfxElement::Kinetic {
+            kinetic_accent
+        } else {
+            blend_rgb(crit_gold, element.element_color_rgb(), 0.40)
+        };
+
+        // 1. Central 8-point critical starburst flare.
+        self.push_spark(SparkEffect {
+            position: pos,
+            velocity: [(n[0] * 18.0) as f32, (n[1] * 18.0) as f32, (n[2] * 18.0) as f32],
+            half_size: 13.0,
+            color: crit_gold,
+            shape: SHAPE_CRIT_STAR,
+            age: 0.0,
+            duration: 0.18,
+        });
+        // 2. Tight crisp golden shock ring.
+        self.push_burst_ring(pos, 24.0, crit_gold, 0.16, false);
+        // 3. Eight high-velocity critical sparks.
+        self.emit_spark_cone_spec(
+            pos,
+            n,
+            t1,
+            t2,
+            SparkConeSpec {
+                count: 8,
+                colors: [crit_gold, accent],
+                elev_range: (0.18, 0.85),
+                speed_range: (130.0, 290.0),
+                half_size_range: (1.8, 3.4),
+                dur_range: (0.16, 0.28),
+            },
+        );
+        true
+    }
+
+    /// Spawns a loot-container open dust & rarity shimmer burst at `pos` (6 rising dust puffs matching
+    /// cooked `Part_ChestDust` count in `Sanctuary_P.upk` + upward rarity shimmer sparks & reveal flash;
+    /// visual parameters **UNVERIFIED**).
+    pub fn spawn_loot_open_fx(&mut self, pos: [f32; 3], rarity_color_rgb: [f32; 3]) -> bool {
+        if !is_finite_3(pos) || !is_non_negative_3(rarity_color_rgb) {
+            return false;
+        }
+        let default_shimmer = [2.4, 2.2, 1.8];
+        let shimmer_rgb = if rarity_color_rgb[0].max(rarity_color_rgb[1]).max(rarity_color_rgb[2]) > 0.005 {
+            [
+                (rarity_color_rgb[0] * 2.4).clamp(0.05, 4.0),
+                (rarity_color_rgb[1] * 2.4).clamp(0.05, 4.0),
+                (rarity_color_rgb[2] * 2.4).clamp(0.05, 4.0),
+            ]
+        } else {
+            default_shimmer
+        };
+        let n = [0.0, 0.0, 1.0];
+        let (t1, t2) = orthonormal_basis(n);
+
+        // 1. Six warm rising chest-opening dust puffs (6-particle burst matching Part_ChestDust).
+        self.emit_alpha_cone_spec(
+            pos,
+            n,
+            t1,
+            t2,
+            AlphaConeSpec {
+                count: 6,
+                shape: SHAPE_SMOKE_WISP,
+                colors: [[0.58, 0.48, 0.36], [0.46, 0.38, 0.28]],
+                elev_range: (0.35, 0.90),
+                speed_range: (24.0, 68.0),
+                gravity_z: 26.0,
+                drag: 2.2,
+                start_sz_range: (5.5, 8.5),
+                end_sz_range: (16.0, 24.0),
+                base_alpha: 0.52,
+                spin_range: 2.2,
+                dur_range: (0.95, 1.45),
+            },
+        );
+        // 2. Soft rarity reveal beacon flare rising out of the chest.
+        self.push_spark(SparkEffect {
+            position: [pos[0], pos[1], pos[2] + 6.0],
+            velocity: [0.0, 0.0, 48.0],
+            half_size: 14.0,
+            color: shimmer_rgb,
+            shape: SHAPE_BEACON_FLARE,
+            age: 0.0,
+            duration: 0.42,
+        });
+        // 3. Six upward rarity shimmer sparks.
+        self.emit_spark_cone_spec(
+            pos,
+            n,
+            t1,
+            t2,
+            SparkConeSpec {
+                count: 6,
+                colors: [shimmer_rgb, [3.20, 3.00, 2.40]],
+                elev_range: (0.45, 0.95),
+                speed_range: (55.0, 135.0),
+                half_size_range: (1.6, 3.0),
+                dur_range: (0.34, 0.56),
+            },
+        );
         true
     }
 
@@ -2963,6 +4747,7 @@ impl VfxState {
                 orbit_tilt: 0.0,
                 half_width: 3.4,
                 color,
+                shape: SHAPE_TENDRIL_ARC,
                 phase_seed,
                 age: 0.0,
                 duration: 0.32,
@@ -3021,6 +4806,7 @@ impl VfxState {
                 orbit_tilt: 0.0,
                 half_width: 5.5,
                 color,
+                shape: SHAPE_TENDRIL_ARC,
                 phase_seed,
                 age: 0.0,
                 duration: 0.40,
@@ -3053,6 +4839,7 @@ impl VfxState {
                 orbit_tilt: 0.0,
                 half_width: 4.2,
                 color,
+                shape: SHAPE_TENDRIL_ARC,
                 phase_seed,
                 age: 0.0,
                 duration: 0.38,
@@ -3079,7 +4866,7 @@ impl VfxState {
             ];
             if is_finite_3(pos) && is_finite_3(vel) {
                 let half_size = 2.6 + self.next_unit() * 1.4;
-                if self.sparks.len() >= MAX_VFX_QUADS {
+                if self.sparks.len() >= MAX_SPARKS {
                     self.sparks.remove(0);
                 }
                 self.sparks.push(SparkEffect {
@@ -3091,6 +4878,7 @@ impl VfxState {
                     } else {
                         PHASELOCK_TENDRIL_CYAN_RGB
                     },
+                    shape: SHAPE_SPARK,
                     age: 0.0,
                     duration: dur,
                 });
@@ -3132,6 +4920,7 @@ impl VfxState {
                 orbit_tilt: 0.0,
                 half_width: (radius * 0.065).clamp(3.0, 12.0),
                 color: if i % 2 == 0 { fire_rgb } else { solar_core_rgb },
+                shape: SHAPE_TENDRIL_ARC,
                 phase_seed,
                 age: 0.0,
                 duration: 0.42,
@@ -3162,7 +4951,7 @@ impl VfxState {
         let radius = radius_uu.clamp(24.0, 480.0);
         let duration = duration_sec.clamp(0.25, 12.0);
         let phase_seed = self.next_unit() * std::f32::consts::TAU;
-        if self.acid_clouds.len() >= 16 {
+        if self.acid_clouds.len() >= MAX_ACID_CLOUDS {
             self.acid_clouds.remove(0);
         }
         self.acid_clouds.push(AcidCloudEffect {
@@ -3197,6 +4986,11 @@ impl VfxState {
             self.push_burst_ring(center_world, radius * r_mul, color, dur, false);
 
             // 2 crackling elemental arcs per Ruin element (8 total).
+            let arc_shape = if elem == VfxElement::Shock {
+                SHAPE_SHOCK_ARC
+            } else {
+                SHAPE_TENDRIL_ARC
+            };
             for arc in 0..2usize {
                 let az = ((layer_idx * 2 + arc) as f64 / 8.0) * std::f64::consts::TAU
                     + f64::from(self.next_unit()) * 0.3;
@@ -3220,6 +5014,7 @@ impl VfxState {
                     orbit_tilt: 0.0,
                     half_width: (radius * 0.055).clamp(2.8, 10.5),
                     color,
+                    shape: arc_shape,
                     phase_seed,
                     age: 0.0,
                     duration: dur,
@@ -3227,6 +5022,12 @@ impl VfxState {
             }
 
             // 4 radial sparks per Ruin element (16 total).
+            let spark_shape = match elem {
+                VfxElement::Slag => SHAPE_SLAG_CRYSTAL,
+                VfxElement::Corrosive => SHAPE_DRIP,
+                VfxElement::Fire => SHAPE_FLAME_WISP,
+                _ => SHAPE_SPARK,
+            };
             for s in 0..4usize {
                 let az = ((layer_idx * 4 + s) as f64 / 16.0) * std::f64::consts::TAU
                     + f64::from(self.next_unit()) * 0.3;
@@ -3242,7 +5043,7 @@ impl VfxState {
                 ];
                 let half_size = 2.6 + self.next_unit() * 2.0;
                 let spark_dur = dur * (0.85 + self.next_unit() * 0.35);
-                if self.sparks.len() >= MAX_VFX_QUADS {
+                if self.sparks.len() >= MAX_SPARKS {
                     self.sparks.remove(0);
                 }
                 self.sparks.push(SparkEffect {
@@ -3250,6 +5051,7 @@ impl VfxState {
                     velocity: vel,
                     half_size,
                     color,
+                    shape: spark_shape,
                     age: 0.0,
                     duration: spark_dur,
                 });
@@ -3301,7 +5103,7 @@ impl VfxState {
             if !is_finite_3(control) {
                 continue;
             }
-            if self.healing_orbs.len() >= MAX_SWEET_RELEASE_ORBS * 4 {
+            if self.healing_orbs.len() >= MAX_HEALING_ORBS {
                 self.healing_orbs.remove(0);
             }
             let phase_seed = self.next_unit() * std::f32::consts::TAU;
@@ -3684,18 +5486,16 @@ fn push_surface_quad(
     *quads += 1;
 }
 
-/// Deterministically builds little-endian GPU vertex bytes and quad count for active quad VFX in `state`
-/// (muzzle flashes, bullet tracers, elemental nova rings, brass shell casings, status particles, impact sparks,
-/// and Borderlands rarity loot beams), strictly capped at [`MAX_VFX_QUADS`].
-///
-/// Maya's Phaselock effect is rendered via the dedicated 3D procedural mesh pipeline in [`VfxRenderer`],
-/// not as flat 2D billboard quads.
-pub fn build_vfx_vertices(
+/// Zero-allocation variant of [`build_vfx_vertices`] writing packed vertex bytes into `out` (cleared
+/// without shrinking capacity) and returning the packed quad count, strictly capped at [`MAX_VFX_QUADS`].
+pub fn build_vfx_vertices_into(
     camera_pos: [f32; 3],
     camera_right: [f32; 3],
     camera_up: [f32; 3],
     state: &VfxState,
-) -> Result<(Vec<u8>, usize), String> {
+    out: &mut Vec<u8>,
+) -> Result<usize, String> {
+    out.clear();
     if !is_finite_3(camera_pos) || !is_finite_3(camera_right) || !is_finite_3(camera_up) {
         return Err("VFX camera vectors must be finite".into());
     }
@@ -3730,11 +5530,13 @@ pub fn build_vfx_vertices(
         .saturating_add(state.sparks.len())
         .saturating_add(state.loot_beams.len());
     if quad_effects_total == 0 {
-        return Ok((Vec::new(), 0));
+        return Ok(0);
     }
 
-    let est_quads = quad_effects_total.min(MAX_VFX_QUADS);
-    let mut bytes = Vec::with_capacity(est_quads * 4 * VFX_VERTEX_BYTES);
+    let est_bytes = quad_effects_total.min(MAX_VFX_QUADS) * 4 * VFX_VERTEX_BYTES;
+    if out.capacity() < est_bytes {
+        out.reserve(est_bytes - out.len());
+    }
     let mut quads = 0usize;
 
     // 1. Muzzle flashes (highest quad priority).
@@ -3746,7 +5548,7 @@ pub fn build_vfx_vertices(
         let alpha = (1.0 - t) * (1.0 - t);
         let grow = 0.85 + 0.35 * t;
         push_billboard(
-            &mut bytes,
+            out,
             &mut quads,
             m.position,
             m.half_size * grow,
@@ -3767,7 +5569,7 @@ pub fn build_vfx_vertices(
         let alpha = 1.0 - t;
         let width = tr.half_width * (1.0 - 0.35 * t);
         push_beam(
-            &mut bytes,
+            out,
             &mut quads,
             tr.start,
             tr.end,
@@ -3801,7 +5603,7 @@ pub fn build_vfx_vertices(
         let phase = ring.phase_seed + state.elapsed * 3.0;
         if let Some(surface_n) = ring.surface_normal {
             push_surface_quad(
-                &mut bytes,
+                out,
                 &mut quads,
                 MAX_VFX_QUADS,
                 ring.center,
@@ -3814,7 +5616,7 @@ pub fn build_vfx_vertices(
             );
         } else {
             push_horizontal_quad(
-                &mut bytes,
+                out,
                 &mut quads,
                 ring.center,
                 radius,
@@ -3826,7 +5628,7 @@ pub fn build_vfx_vertices(
             break;
         }
         push_billboard(
-            &mut bytes,
+            out,
             &mut quads,
             ring.center,
             radius * 0.85,
@@ -3838,7 +5640,7 @@ pub fn build_vfx_vertices(
         );
     }
 
-    // 3b. Swirling Phaselock energy tendrils, Converge singularity pull arcs, and Ruin/Helios arcs.
+    // 3b. Swirling Phaselock energy tendrils, Converge singularity pull arcs, Shock lightning & Ruin/Helios arcs.
     for tr in &state.tendrils {
         if quads >= MAX_VFX_QUADS {
             break;
@@ -3874,7 +5676,7 @@ pub fn build_vfx_vertices(
             TendrilMode::StaticArc => (tr.start, tr.end),
         };
         push_beam(
-            &mut bytes,
+            out,
             &mut quads,
             seg_start,
             seg_end,
@@ -3883,11 +5685,11 @@ pub fn build_vfx_vertices(
             right,
             up,
             [tr.color[0], tr.color[1], tr.color[2], alpha],
-            [SHAPE_TENDRIL_ARC, phase],
+            [tr.shape, phase],
         );
     }
 
-    // 3c. Sweet Release homing magenta-pink healing orbs + trailing energy streaks.
+    // 3c. Sweet Release homing magenta-pink healing orbs & Sub-Sequence seeking comet orbs + trailing ribbons.
     for orb in &state.healing_orbs {
         if quads >= MAX_VFX_QUADS {
             break;
@@ -3898,7 +5700,7 @@ pub fn build_vfx_vertices(
         let alpha = (fade_in * fade_out * 0.96).clamp(0.0, 1.0);
         let phase = orb.phase_seed + state.elapsed * 3.5;
         push_billboard(
-            &mut bytes,
+            out,
             &mut quads,
             orb.position,
             orb.half_size * (0.85 + 0.25 * (1.0 - t)),
@@ -3930,7 +5732,7 @@ pub fn build_vfx_vertices(
                 (f64::from(orb.position[2]) - td[2] * trail_len) as f32,
             ];
             push_beam(
-                &mut bytes,
+                out,
                 &mut quads,
                 tail,
                 orb.position,
@@ -3973,7 +5775,7 @@ pub fn build_vfx_vertices(
             let half_sz = (cloud.radius * (0.46 + 0.12 * (b % 2) as f32) * (0.85 + 0.20 * t))
                 .clamp(16.0, 220.0);
             push_billboard(
-                &mut bytes,
+                out,
                 &mut quads,
                 pos,
                 half_sz,
@@ -3998,7 +5800,7 @@ pub fn build_vfx_vertices(
             ((1.0 - t) / 0.25 * 0.95).clamp(0.0, 0.95)
         };
         push_billboard(
-            &mut bytes,
+            out,
             &mut quads,
             c.position,
             c.half_size,
@@ -4010,7 +5812,7 @@ pub fn build_vfx_vertices(
         );
     }
 
-    // 5. Elemental status-tick particles drifting around afflicted enemies.
+    // 5. Elemental status-tick particles drifting around afflicted enemies (per-element distinct shapes).
     for p in &state.status_particles {
         if quads >= MAX_VFX_QUADS {
             break;
@@ -4021,7 +5823,7 @@ pub fn build_vfx_vertices(
         let alpha = (fade_in * fade_out).clamp(0.0, 1.0);
         let size = p.half_size * (0.75 + 0.45 * (1.0 - t));
         push_billboard(
-            &mut bytes,
+            out,
             &mut quads,
             p.position,
             size,
@@ -4029,11 +5831,11 @@ pub fn build_vfx_vertices(
             up,
             p.phase_seed + state.elapsed * 2.5,
             [p.color[0], p.color[1], p.color[2], alpha],
-            [SHAPE_STATUS, p.phase_seed + state.elapsed],
+            [p.shape, p.phase_seed + state.elapsed],
         );
     }
 
-    // 6. Impact sparks.
+    // 6. Impact sparks, crit flares, slag crystals, flame licks, and optical flashes.
     for s in &state.sparks {
         if quads >= MAX_VFX_QUADS {
             break;
@@ -4042,7 +5844,7 @@ pub fn build_vfx_vertices(
         let alpha = (1.0 - t) * (1.0 - t * 0.4);
         let size = s.half_size * (1.0 - 0.45 * t);
         push_billboard(
-            &mut bytes,
+            out,
             &mut quads,
             s.position,
             size,
@@ -4050,7 +5852,7 @@ pub fn build_vfx_vertices(
             up,
             0.0,
             [s.color[0], s.color[1], s.color[2], alpha],
-            [SHAPE_SPARK, t],
+            [s.shape, t + state.elapsed * 2.0],
         );
     }
 
@@ -4063,7 +5865,7 @@ pub fn build_vfx_vertices(
         let top = [beam.position[0], beam.position[1], beam.position[2] + beam.height];
         let pillar_half_width = (beam.radius * 0.72).clamp(1.2, 4.2);
         push_beam(
-            &mut bytes,
+            out,
             &mut quads,
             beam.position,
             top,
@@ -4076,18 +5878,35 @@ pub fn build_vfx_vertices(
         );
     }
 
-    Ok((bytes, quads))
+    Ok(quads)
 }
 
-/// Deterministically builds little-endian GPU vertex bytes and quad count for active alpha-blended surface
-/// combat VFX in `state` (blood splatter droplets & mist, snow/ice puffs & chips, stone/wood/metal dust,
-/// and Torgue rocket smoke puffs), strictly capped at [`MAX_VFX_QUADS`].
-pub fn build_combat_alpha_vfx_vertices(
+/// Deterministically builds little-endian GPU vertex bytes and quad count for active quad VFX in `state`
+/// (muzzle flashes, bullet tracers, elemental nova rings, brass shell casings, status particles, impact sparks,
+/// and Borderlands rarity loot beams), strictly capped at [`MAX_VFX_QUADS`].
+///
+/// Maya's Phaselock effect is rendered via the dedicated 3D procedural mesh pipeline in [`VfxRenderer`],
+/// not as flat 2D billboard quads.
+pub fn build_vfx_vertices(
     camera_pos: [f32; 3],
     camera_right: [f32; 3],
     camera_up: [f32; 3],
     state: &VfxState,
 ) -> Result<(Vec<u8>, usize), String> {
+    let mut bytes = Vec::new();
+    let quads = build_vfx_vertices_into(camera_pos, camera_right, camera_up, state, &mut bytes)?;
+    Ok((bytes, quads))
+}
+
+/// Zero-allocation variant of [`build_combat_alpha_vfx_vertices`] writing packed vertex bytes into `out`.
+pub fn build_combat_alpha_vfx_vertices_into(
+    camera_pos: [f32; 3],
+    camera_right: [f32; 3],
+    camera_up: [f32; 3],
+    state: &VfxState,
+    out: &mut Vec<u8>,
+) -> Result<usize, String> {
+    out.clear();
     if !is_finite_3(camera_pos) || !is_finite_3(camera_right) || !is_finite_3(camera_up) {
         return Err("combat alpha VFX camera vectors must be finite".into());
     }
@@ -4105,11 +5924,13 @@ pub fn build_combat_alpha_vfx_vertices(
     .ok_or_else(|| "combat alpha VFX camera_up must be non-zero".to_string())?;
 
     if state.combat_alpha_particles.is_empty() {
-        return Ok((Vec::new(), 0));
+        return Ok(0);
     }
 
-    let est_quads = state.combat_alpha_particles.len().min(MAX_VFX_QUADS);
-    let mut bytes = Vec::with_capacity(est_quads * 4 * VFX_VERTEX_BYTES);
+    let est_bytes = state.combat_alpha_particles.len().min(MAX_VFX_QUADS) * 4 * VFX_VERTEX_BYTES;
+    if out.capacity() < est_bytes {
+        out.reserve(est_bytes - out.len());
+    }
     let mut quads = 0usize;
 
     for p in &state.combat_alpha_particles {
@@ -4124,7 +5945,7 @@ pub fn build_combat_alpha_vfx_vertices(
         let half_size = p.start_half_size + (p.end_half_size - p.start_half_size) * t;
         let phase = p.phase_seed + state.elapsed * 1.8;
         push_billboard(
-            &mut bytes,
+            out,
             &mut quads,
             p.position,
             half_size,
@@ -4136,17 +5957,34 @@ pub fn build_combat_alpha_vfx_vertices(
         );
     }
 
+    Ok(quads)
+}
+
+/// Deterministically builds little-endian GPU vertex bytes and quad count for active alpha-blended surface
+/// combat VFX in `state` (blood splatter droplets & mist, snow/ice puffs & chips, stone/wood/metal dust,
+/// and Torgue rocket smoke puffs), strictly capped at [`MAX_VFX_QUADS`].
+pub fn build_combat_alpha_vfx_vertices(
+    camera_pos: [f32; 3],
+    camera_right: [f32; 3],
+    camera_up: [f32; 3],
+    state: &VfxState,
+) -> Result<(Vec<u8>, usize), String> {
+    let mut bytes = Vec::new();
+    let quads =
+        build_combat_alpha_vfx_vertices_into(camera_pos, camera_right, camera_up, state, &mut bytes)?;
     Ok((bytes, quads))
 }
 
-/// Deterministically builds little-endian GPU vertex bytes and quad count for active persistent surface
-/// impact decals in `state`'s 64-slot ring buffer, oriented onto each hit surface normal at
-/// `pos + normal * 1.5` uu with smooth fade-out over the final `3.0 s` (**UNVERIFIED** host polish).
-pub fn build_impact_decal_vertices(state: &VfxState) -> (Vec<u8>, usize) {
+/// Zero-allocation variant of [`build_impact_decal_vertices`] writing packed vertex bytes into `out`.
+pub fn build_impact_decal_vertices_into(state: &VfxState, out: &mut Vec<u8>) -> usize {
+    out.clear();
     if state.impact_decals.is_empty() {
-        return (Vec::new(), 0);
+        return 0;
     }
-    let mut bytes = Vec::with_capacity(state.impact_decals.len() * 4 * VFX_VERTEX_BYTES);
+    let est_bytes = state.impact_decals.len() * 4 * VFX_VERTEX_BYTES;
+    if out.capacity() < est_bytes {
+        out.reserve(est_bytes - out.len());
+    }
     let mut quads = 0usize;
 
     for d in state.impact_decals.iter_oldest_first() {
@@ -4164,7 +6002,7 @@ pub fn build_impact_decal_vertices(state: &VfxState) -> (Vec<u8>, usize) {
         };
         let alpha = (base_alpha * fade).clamp(0.0, 1.0);
         push_surface_quad(
-            &mut bytes,
+            out,
             &mut quads,
             MAX_IMPACT_DECALS,
             d.position,
@@ -4177,18 +6015,32 @@ pub fn build_impact_decal_vertices(state: &VfxState) -> (Vec<u8>, usize) {
         );
     }
 
+    quads
+}
+
+/// Deterministically builds little-endian GPU vertex bytes and quad count for active persistent surface
+/// impact decals in `state`'s 64-slot ring buffer, oriented onto each hit surface normal at
+/// `pos + normal * 1.5` uu with smooth fade-out over the final `3.0 s` (**UNVERIFIED** host polish).
+pub fn build_impact_decal_vertices(state: &VfxState) -> (Vec<u8>, usize) {
+    let mut bytes = Vec::new();
+    let quads = build_impact_decal_vertices_into(state, &mut bytes);
     (bytes, quads)
 }
 
-/// Deterministically builds little-endian GPU vertex bytes and quad counts for active ambient particles in
-/// `ambient` split into `(alpha_bytes, alpha_quads, additive_bytes, additive_quads)`, strictly bounded by
-/// [`MAX_AMBIENT_QUADS`].
-pub fn build_ambient_vfx_vertices(
+/// Zero-allocation, view-frustum & crosshair-clear-zone filtered variant of [`build_ambient_vfx_vertices`].
+#[allow(clippy::too_many_arguments)]
+pub fn build_ambient_vfx_vertices_into(
     camera_pos: [f32; 3],
     camera_right: [f32; 3],
     camera_up: [f32; 3],
     ambient: &AmbientVfxState,
-) -> Result<(Vec<u8>, usize, Vec<u8>, usize), String> {
+    alpha_quads_scratch: &mut Vec<AmbientQuad>,
+    add_quads_scratch: &mut Vec<AmbientQuad>,
+    alpha_out: &mut Vec<u8>,
+    add_out: &mut Vec<u8>,
+) -> Result<(usize, usize), String> {
+    alpha_out.clear();
+    add_out.clear();
     if !is_finite_3(camera_pos) || !is_finite_3(camera_right) || !is_finite_3(camera_up) {
         return Err("ambient VFX camera vectors must be finite".into());
     }
@@ -4206,10 +6058,13 @@ pub fn build_ambient_vfx_vertices(
     .ok_or_else(|| "ambient VFX camera_up must be non-zero".to_string())?;
 
     if ambient.is_empty() {
-        return Ok((Vec::new(), 0, Vec::new(), 0));
+        return Ok((0, 0));
     }
 
-    let (alpha_list, add_list) = ambient.collect_quads(camera_pos);
+    let view = CameraViewFilter::from_camera_basis(camera_pos, camera_right, camera_up)
+        .with_ads_blend(ambient.ads_blend());
+    ambient.collect_quads_for_view_into(&view, alpha_quads_scratch, add_quads_scratch);
+
     let shape_id = |s: AmbientQuadShape| -> f32 {
         match s {
             AmbientQuadShape::SmokeWisp => SHAPE_SMOKE_WISP,
@@ -4223,9 +6078,12 @@ pub fn build_ambient_vfx_vertices(
         }
     };
 
-    let pack_list = |list: &[AmbientQuad], cap: usize| -> (Vec<u8>, usize) {
+    let pack_list_into = |list: &[AmbientQuad], cap: usize, out: &mut Vec<u8>| -> usize {
         let take_n = list.len().min(cap);
-        let mut bytes = Vec::with_capacity(take_n * 4 * VFX_VERTEX_BYTES);
+        let need = take_n * 4 * VFX_VERTEX_BYTES;
+        if out.capacity() < need {
+            out.reserve(need - out.len());
+        }
         let mut count = 0usize;
         for q in list.iter().take(take_n) {
             if !q.color.iter().all(|v| v.is_finite())
@@ -4238,7 +6096,7 @@ pub fn build_ambient_vfx_vertices(
                 continue;
             }
             push_billboard(
-                &mut bytes,
+                out,
                 &mut count,
                 q.position,
                 q.half_size,
@@ -4249,25 +6107,61 @@ pub fn build_ambient_vfx_vertices(
                 [shape_id(q.shape), q.phase],
             );
         }
-        (bytes, count)
+        count
     };
 
-    let (alpha_bytes, alpha_quads) = pack_list(&alpha_list, MAX_AMBIENT_QUADS);
+    let alpha_quads = pack_list_into(alpha_quads_scratch, MAX_AMBIENT_QUADS, alpha_out);
     let add_cap = MAX_AMBIENT_QUADS.saturating_sub(alpha_quads);
-    let (add_bytes, add_quads) = pack_list(&add_list, add_cap);
+    let add_quads = pack_list_into(add_quads_scratch, add_cap, add_out);
 
+    Ok((alpha_quads, add_quads))
+}
+
+/// Deterministically builds little-endian GPU vertex bytes and quad counts for active ambient particles in
+/// `ambient` split into `(alpha_bytes, alpha_quads, additive_bytes, additive_quads)`, strictly bounded by
+/// [`MAX_AMBIENT_QUADS`], applying view-frustum culling and the near-camera crosshair clear-zone.
+pub fn build_ambient_vfx_vertices(
+    camera_pos: [f32; 3],
+    camera_right: [f32; 3],
+    camera_up: [f32; 3],
+    ambient: &AmbientVfxState,
+) -> Result<(Vec<u8>, usize, Vec<u8>, usize), String> {
+    let mut alpha_quads_scratch = Vec::new();
+    let mut add_quads_scratch = Vec::new();
+    let mut alpha_bytes = Vec::new();
+    let mut add_bytes = Vec::new();
+    let (alpha_quads, add_quads) = build_ambient_vfx_vertices_into(
+        camera_pos,
+        camera_right,
+        camera_up,
+        ambient,
+        &mut alpha_quads_scratch,
+        &mut add_quads_scratch,
+        &mut alpha_bytes,
+        &mut add_bytes,
+    )?;
     Ok((alpha_bytes, alpha_quads, add_bytes, add_quads))
 }
 
-fn encode_phaselock_uniform(
+fn encode_quad_globals_bytes(view_proj: &Mat4) -> [u8; GLOBALS_BYTES as usize] {
+    let mut out = [0u8; GLOBALS_BYTES as usize];
+    for (i, v) in view_proj.cols.iter().flatten().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+fn encode_phaselock_uniform_bytes(
     view_proj: &Mat4,
     camera_pos: [f32; 3],
     orb: &PhaselockOrb,
     anim: &PhaselockAnimState,
-) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(PHASELOCK_UNIFORM_BYTES as usize);
+) -> [u8; PHASELOCK_UNIFORM_BYTES as usize] {
+    let mut out = [0u8; PHASELOCK_UNIFORM_BYTES as usize];
+    let mut idx = 0usize;
     for v in view_proj.cols.iter().flatten() {
-        bytes.extend_from_slice(&v.to_le_bytes());
+        out[idx * 4..idx * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        idx += 1;
     }
     for v in [
         orb.position[0],
@@ -4287,9 +6181,10 @@ fn encode_phaselock_uniform(
         anim.sphere_collapse,
         anim.pulse,
     ] {
-        bytes.extend_from_slice(&v.to_le_bytes());
+        out[idx * 4..idx * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        idx += 1;
     }
-    bytes
+    out
 }
 
 /// Appends horizontal ground-plane directional contact shadow ellipses into an alpha-blended VFX
@@ -4435,6 +6330,15 @@ pub struct VfxRenderer {
     phaselock_index_count: u32,
     phaselock_vertex_count: usize,
     phaselock_active: bool,
+
+    // Pre-allocated CPU staging scratch buffers reused across frames (zero per-frame heap churn).
+    quad_scratch: Vec<u8>,
+    combat_alpha_scratch: Vec<u8>,
+    decal_scratch: Vec<u8>,
+    ambient_alpha_scratch: Vec<u8>,
+    ambient_add_scratch: Vec<u8>,
+    ambient_alpha_quads: Vec<AmbientQuad>,
+    ambient_add_quads: Vec<AmbientQuad>,
 }
 
 impl VfxRenderer {
@@ -4785,6 +6689,13 @@ impl VfxRenderer {
             phaselock_index_count: u32::try_from(mesh.index_count).unwrap_or(0),
             phaselock_vertex_count: mesh.vertex_count,
             phaselock_active: false,
+            quad_scratch: Vec::with_capacity(MAX_VFX_VERTICES * VFX_VERTEX_BYTES),
+            combat_alpha_scratch: Vec::with_capacity(MAX_VFX_VERTICES * VFX_VERTEX_BYTES),
+            decal_scratch: Vec::with_capacity(MAX_IMPACT_DECALS * 4 * VFX_VERTEX_BYTES),
+            ambient_alpha_scratch: Vec::with_capacity(MAX_AMBIENT_QUADS * 4 * VFX_VERTEX_BYTES),
+            ambient_add_scratch: Vec::with_capacity(MAX_AMBIENT_QUADS * 4 * VFX_VERTEX_BYTES),
+            ambient_alpha_quads: Vec::with_capacity(MAX_AMBIENT_QUADS),
+            ambient_add_quads: Vec::with_capacity(MAX_AMBIENT_QUADS),
         })
     }
 
@@ -4884,48 +6795,80 @@ impl VfxRenderer {
         if !view_proj.is_finite() {
             return Err("VFX view_proj matrix is not finite".into());
         }
-        let (vertex_bytes, quad_count) =
-            build_vfx_vertices(camera_pos, camera_right, camera_up, state)?;
-        let (combat_alpha_bytes, combat_alpha_quads) =
-            build_combat_alpha_vfx_vertices(camera_pos, camera_right, camera_up, state)?;
-        let (decal_bytes, decal_quads) = build_impact_decal_vertices(state);
+        let quad_count = build_vfx_vertices_into(
+            camera_pos,
+            camera_right,
+            camera_up,
+            state,
+            &mut self.quad_scratch,
+        )?;
+        let combat_alpha_quads = build_combat_alpha_vfx_vertices_into(
+            camera_pos,
+            camera_right,
+            camera_up,
+            state,
+            &mut self.combat_alpha_scratch,
+        )?;
+        let decal_quads = build_impact_decal_vertices_into(state, &mut self.decal_scratch);
 
-        let mut mat_bytes = Vec::with_capacity(GLOBALS_BYTES as usize);
-        for v in view_proj.cols.iter().flatten() {
-            mat_bytes.extend_from_slice(&v.to_le_bytes());
-        }
+        let mat_bytes = encode_quad_globals_bytes(view_proj);
         queue.write_buffer(&self.quad_globals, 0, &mat_bytes);
-        if !vertex_bytes.is_empty() {
-            queue.write_buffer(&self.quad_vertex_buffer, 0, &vertex_bytes);
+        if !self.quad_scratch.is_empty() {
+            queue.write_buffer(&self.quad_vertex_buffer, 0, &self.quad_scratch);
         }
         self.active_quad_index_count = u32::try_from(quad_count * 6).unwrap_or(0);
-        if !combat_alpha_bytes.is_empty() {
-            queue.write_buffer(&self.combat_alpha_vertex_buffer, 0, &combat_alpha_bytes);
+        if !self.combat_alpha_scratch.is_empty() {
+            queue.write_buffer(&self.combat_alpha_vertex_buffer, 0, &self.combat_alpha_scratch);
         }
         self.active_combat_alpha_index_count = u32::try_from(combat_alpha_quads * 6).unwrap_or(0);
-        if !decal_bytes.is_empty() {
-            queue.write_buffer(&self.decal_vertex_buffer, 0, &decal_bytes);
+        if !self.decal_scratch.is_empty() {
+            queue.write_buffer(&self.decal_vertex_buffer, 0, &self.decal_scratch);
         }
         self.active_decal_index_count = u32::try_from(decal_quads * 6).unwrap_or(0);
 
-        let (mut alpha_bytes, mut alpha_n, mut add_bytes, mut add_n) = if let Some(amb) = ambient
+        self.ambient_alpha_scratch.clear();
+        self.ambient_add_scratch.clear();
+        let (mut alpha_n, mut add_n) = if let Some(amb) = ambient
             && !amb.is_empty()
         {
-            build_ambient_vfx_vertices(camera_pos, camera_right, camera_up, amb)?
+            build_ambient_vfx_vertices_into(
+                camera_pos,
+                camera_right,
+                camera_up,
+                amb,
+                &mut self.ambient_alpha_quads,
+                &mut self.ambient_add_quads,
+                &mut self.ambient_alpha_scratch,
+                &mut self.ambient_add_scratch,
+            )?
         } else {
-            (Vec::new(), 0usize, Vec::new(), 0usize)
+            (0usize, 0usize)
         };
         if !ground_shadows.is_empty() {
-            append_ground_shadow_vertices(&mut alpha_bytes, &mut alpha_n, ground_shadows);
+            append_ground_shadow_vertices(&mut self.ambient_alpha_scratch, &mut alpha_n, ground_shadows);
         }
         if !glow_flares.is_empty() {
-            append_glow_flare_vertices(&mut add_bytes, &mut add_n, camera_right, camera_up, glow_flares)?;
+            append_glow_flare_vertices(
+                &mut self.ambient_add_scratch,
+                &mut add_n,
+                camera_right,
+                camera_up,
+                glow_flares,
+            )?;
         }
-        if !alpha_bytes.is_empty() {
-            queue.write_buffer(&self.ambient_alpha_vertex_buffer, 0, &alpha_bytes);
+        if !self.ambient_alpha_scratch.is_empty() {
+            queue.write_buffer(
+                &self.ambient_alpha_vertex_buffer,
+                0,
+                &self.ambient_alpha_scratch,
+            );
         }
-        if !add_bytes.is_empty() {
-            queue.write_buffer(&self.ambient_add_vertex_buffer, 0, &add_bytes);
+        if !self.ambient_add_scratch.is_empty() {
+            queue.write_buffer(
+                &self.ambient_add_vertex_buffer,
+                0,
+                &self.ambient_add_scratch,
+            );
         }
         self.active_ambient_alpha_index_count = u32::try_from(alpha_n * 6).unwrap_or(0);
         self.active_ambient_add_index_count = u32::try_from(add_n * 6).unwrap_or(0);
@@ -4941,7 +6884,7 @@ impl VfxRenderer {
                 && anim.effective_radius.is_finite()
                 && anim.effective_radius > 0.0
             {
-                let uniform_bytes = encode_phaselock_uniform(view_proj, camera_pos, orb, &anim);
+                let uniform_bytes = encode_phaselock_uniform_bytes(view_proj, camera_pos, orb, &anim);
                 queue.write_buffer(&self.phaselock_uniform, 0, &uniform_bytes);
                 self.phaselock_active = true;
             } else {
@@ -5591,5 +7534,343 @@ mod phaselock_vfx_tests {
         assert!(QUAD_SHADER.contains("exp(-x_n * x_n * 9.5) * 0.26"));
         assert!(QUAD_SHADER.contains("pow(clamp(1.0 - t_h, 0.0, 1.0), 1.85)"));
         assert!(QUAD_SHADER.contains("in.color.rgb * 1.25"));
+    }
+
+    #[test]
+    fn phaselock_multistage_timeline_matches_ground_truth_anchors_and_modifiers() {
+        // 1. Live-confirmed timing constants & Suspension / diminishing returns duration scaling.
+        assert!((PHASELOCK_HAND_FX_NOTIFY_SEC - 0.25).abs() < 1e-6);
+        assert!((PHASELOCK_LIFT_DURATION_SEC - 0.70).abs() < 1e-6);
+        assert!((PHASELOCK_LIFT_PEAK_SEC - 1.00).abs() < 1e-6);
+        assert!((PHASELOCK_BASE_VISIBLE_LOCK_SEC - 5.50).abs() < 1e-6);
+        assert!((PHASELOCK_BASE_SKILL_DURATION_SEC - 5.70).abs() < 1e-6);
+        assert!((PHASELOCK_COOLDOWN_SEC - 13.0).abs() < 1e-6);
+
+        let base_mods = PhaselockModifiers::default();
+        assert!((phaselock_skill_duration_sec(base_mods) - 5.70).abs() < 1e-5);
+
+        let susp5 = PhaselockModifiers {
+            suspension_grade: 5,
+            ..Default::default()
+        };
+        assert!((phaselock_skill_duration_sec(susp5) - 8.20).abs() < 1e-5);
+
+        let dr_mods = PhaselockModifiers {
+            diminishing_returns: true,
+            ..Default::default()
+        };
+        assert!((phaselock_skill_duration_sec(dr_mods) - 3.70).abs() < 1e-5);
+
+        // 2. Pure timeline stage transitions for base Maya: CastFlash -> LiftOrb -> HoldTether -> ReleaseBurst.
+        let s_cast_pre = evaluate_phaselock_timeline(0.10, base_mods);
+        assert_eq!(s_cast_pre.stage, PhaselockStage::CastFlash);
+        assert!(!s_cast_pre.hand_orb_active);
+        assert!(!s_cast_pre.bubble_visible);
+
+        let s_cast_flash = evaluate_phaselock_timeline(0.35, base_mods);
+        assert_eq!(s_cast_flash.stage, PhaselockStage::CastFlash);
+        assert!(s_cast_flash.hand_orb_active);
+        assert!(s_cast_flash.vignette_strength > 0.5);
+        assert!(s_cast_flash.tattoo_glow > 0.1);
+        assert!(s_cast_flash.light_intensity_factor > 0.4 && s_cast_flash.light_intensity_factor < 0.6);
+
+        let s_lift = evaluate_phaselock_timeline(0.85, base_mods);
+        assert_eq!(s_lift.stage, PhaselockStage::LiftOrb);
+        assert!(s_lift.bubble_visible);
+        assert!(s_lift.screen_tint_strength > 0.5);
+        assert!((s_lift.light_intensity_factor - 1.0).abs() < 1e-5);
+
+        let s_hold = evaluate_phaselock_timeline(2.50, base_mods);
+        assert_eq!(s_hold.stage, PhaselockStage::HoldTether);
+        assert!(s_hold.bubble_visible);
+        assert!(!s_hold.hand_orb_active);
+        assert_eq!(s_hold.sphere_collapse, 0.0);
+
+        let s_release_cyan = evaluate_phaselock_timeline(4.90, base_mods);
+        assert_eq!(s_release_cyan.stage, PhaselockStage::ReleaseBurst);
+        assert!(s_release_cyan.bubble_visible);
+        assert!(s_release_cyan.sphere_collapse > 0.35);
+        assert!(s_release_cyan.release_cyan_ring_weight > 0.7);
+        assert!(s_release_cyan.light_intensity_factor < 0.8);
+
+        let s_release_violet = evaluate_phaselock_timeline(5.40, base_mods);
+        assert_eq!(s_release_violet.stage, PhaselockStage::ReleaseBurst);
+        assert!(s_release_violet.release_violet_halo_weight > 0.5);
+
+        let s_done = evaluate_phaselock_timeline(5.75, base_mods);
+        assert!(!s_done.active);
+        assert!(!s_done.bubble_visible);
+        assert_eq!(s_done.light_intensity_factor, 0.0);
+
+        // 3. Stateful VfxState timeline execution with Helios + Converge + Ruin + Sub-Sequence.
+        let full_mods = PhaselockModifiers {
+            converge: true,
+            helios: true,
+            ruin: true,
+            sub_sequence: true,
+            suspension_grade: 0,
+            diminishing_returns: false,
+        };
+        let mut st = VfxState::with_preallocated_budgets();
+        assert!(!st.begin_phaselock_timeline([f32::NAN, 0.0, 0.0], [120.0, 0.0, 50.0], 66.7, full_mods));
+        assert!(!st.begin_phaselock_timeline([20.0, 0.0, 50.0], [120.0, 0.0, 50.0], 0.0, full_mods));
+        assert!(st.begin_phaselock_timeline([20.0, 0.0, 55.0], [150.0, 0.0, 65.0], 80.0, full_mods));
+
+        // At 0.30 s: CastFlash fires palm orb + hand swirls.
+        st.step(0.30);
+        assert_eq!(st.phaselock_timeline_eval().unwrap().stage, PhaselockStage::CastFlash);
+        assert!(st.spark_count() >= 5, "expected CastFlash palm orb + sparks");
+        assert!(st.tendril_count() >= 4, "expected CastFlash hand energy ribbons");
+        assert!(st.phaselock_orb().is_none());
+
+        // Advance to 0.78 s: LiftOrb activates 3D bubble + target burst + Ruin Slag + Helios flare.
+        st.step(0.48);
+        assert_eq!(st.phaselock_timeline_eval().unwrap().stage, PhaselockStage::LiftOrb);
+        assert!(st.phaselock_orb().is_some(), "3D Phaselock bubble must appear at 0.70 s");
+        assert!(st.burst_ring_count() >= 4, "expected target burst + Helios + Ruin rings");
+
+        // Advance to 1.30 s: Converge triggers at 1.25 s inside SkillModifierBursts stage.
+        assert!(st.update_phaselock_timeline_target([150.0, 0.0, 180.0], None));
+        st.step(0.52);
+        assert_eq!(
+            st.phaselock_timeline_eval().unwrap().stage,
+            PhaselockStage::SkillModifierBursts
+        );
+        assert!((st.phaselock_orb().unwrap().position[2] - 180.0).abs() < 1e-4);
+
+        // Advance past Ruin Shock (+1.0 s -> 1.70 s) and Ruin Corrosive (+2.0 s -> 2.70 s) into HoldTether (3.80 s).
+        for _ in 0..10 {
+            st.step(0.25);
+        }
+        let hold_eval = st.phaselock_timeline_eval().unwrap();
+        assert_eq!(hold_eval.stage, PhaselockStage::HoldTether);
+        assert!(st.tendril_count() > 0, "HoldTether must sustain orbiting wisps");
+
+        // Advance to 4.70 s: ReleaseBurst fires bright cyan shrinking ring + violet halo.
+        st.step(0.90);
+        assert_eq!(st.phaselock_timeline_eval().unwrap().stage, PhaselockStage::ReleaseBurst);
+        let (rel_bytes, rel_quads) =
+            build_vfx_vertices([0.0, 0.0, 60.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], &st).unwrap();
+        assert!(rel_quads > 0);
+        let mut saw_release_ring = false;
+        for q in 0..rel_quads {
+            let shape = read_f32_le(&rel_bytes, q * 4 * VFX_VERTEX_BYTES + 36);
+            if (shape - SHAPE_PHASELOCK_RELEASE_RING).abs() < 1e-4 {
+                saw_release_ring = true;
+            }
+        }
+        assert!(saw_release_ring, "ReleaseBurst must emit SHAPE_PHASELOCK_RELEASE_RING");
+
+        // Advance past 5.70 s: bubble & timeline expire cleanly.
+        st.step(1.10);
+        assert!(st.phaselock_orb().is_none());
+        assert!(st.phaselock_timeline_eval().is_none());
+
+        // 4. Early kill interruption with Sub-Sequence launches seeking orb toward next enemy.
+        let mut sub = VfxState::with_preallocated_budgets();
+        assert!(sub.begin_phaselock_timeline([20.0, 0.0, 55.0], [160.0, 0.0, 70.0], 70.0, full_mods));
+        sub.step(0.85);
+        assert!(sub.phaselock_orb().is_some());
+        assert!(sub.interrupt_phaselock_timeline_for_kill(Some([280.0, 45.0, 65.0])));
+        assert!(sub.phaselock_orb().is_none());
+        assert!(sub.phaselock_timeline_eval().is_none());
+        assert_eq!(sub.healing_orb_count(), 1, "Sub-Sequence must launch 1 seeking orb");
+        let orb_color = sub.healing_orbs[0].color;
+        assert_eq!(orb_color, SUB_SEQUENCE_ORB_RGB);
+    }
+
+    #[test]
+    fn elemental_impacts_dot_auras_shields_crit_and_loot_open_emit_distinct_shapes_within_budgets() {
+        // 1. Non-finite guards reject invalid inputs cleanly.
+        let mut guard = VfxState::new();
+        assert!(!guard.spawn_phaselock_hand_cast_flash([f32::NAN, 0.0, 0.0], [1.0, 0.0, 0.0]));
+        assert!(!guard.spawn_phaselock_target_burst([0.0; 3], -5.0));
+        assert!(!guard.spawn_phaselock_release_burst([0.0; 3], 0.0));
+        assert!(!guard.spawn_sub_sequence_seek([f32::INFINITY, 0.0, 0.0], [10.0, 0.0, 0.0]));
+        assert!(!guard.spawn_elemental_impact([f32::NAN, 0.0, 0.0], [0.0, 0.0, 1.0], VfxElement::Slag));
+        assert!(!guard.spawn_elemental_dot_aura([0.0; 3], 0.0, VfxElement::Shock));
+        assert!(!guard.spawn_shield_hit_ripple([0.0; 3], [0.0, f32::NAN, 1.0], VfxElement::Shock));
+        assert!(!guard.spawn_shield_break_burst([0.0; 3], -10.0, None));
+        assert!(!guard.spawn_crit_spark([f32::NAN, 0.0, 0.0], [0.0, 0.0, 1.0], VfxElement::Fire));
+        assert!(!guard.spawn_loot_open_fx([0.0; 3], [-0.5, 1.0, 0.5]));
+        assert!(guard.is_empty());
+
+        // 2. Spawn all elemental impacts, DoT auras, shield hit/break, crit spark, and loot open deterministically.
+        let mut a = VfxState::with_preallocated_budgets();
+        let mut b = VfxState::with_preallocated_budgets();
+        for s in [&mut a, &mut b] {
+            for elem in [
+                VfxElement::Slag,
+                VfxElement::Shock,
+                VfxElement::Fire,
+                VfxElement::Corrosive,
+                VfxElement::Explosive,
+                VfxElement::Kinetic,
+            ] {
+                assert!(s.spawn_elemental_impact([120.0, 0.0, 50.0], [-1.0, 0.0, 0.2], elem));
+                assert!(s.spawn_elemental_dot_aura([150.0, 15.0, 60.0], 35.0, elem));
+            }
+            assert!(s.spawn_shield_hit_ripple([130.0, -10.0, 55.0], [-1.0, 0.0, 0.0], VfxElement::Shock));
+            assert!(s.spawn_shield_break_burst([140.0, -15.0, 55.0], 55.0, Some(VfxElement::Fire)));
+            assert!(s.spawn_crit_spark([135.0, 5.0, 72.0], [-1.0, 0.0, 0.1], VfxElement::Fire));
+            assert!(s.spawn_loot_open_fx([110.0, 20.0, 25.0], [0.95, 0.65, 0.12]));
+        }
+
+        a.step(0.03);
+        b.step(0.03);
+        let cam = ([0.0, 0.0, 55.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+        let (va, qa) = build_vfx_vertices(cam.0, cam.1, cam.2, &a).unwrap();
+        let (vb, qb) = build_vfx_vertices(cam.0, cam.1, cam.2, &b).unwrap();
+        assert_eq!((qa, va.as_slice()), (qb, vb.as_slice()));
+        assert!(qa > 60 && qa <= MAX_VFX_QUADS);
+
+        let (aa, aqa) = build_combat_alpha_vfx_vertices(cam.0, cam.1, cam.2, &a).unwrap();
+        assert!(aqa >= 20, "expected slag/fire/corrosive/explosive/loot alpha particles, got {aqa:?}");
+
+        let mut saw_slag_crystal = false;
+        let mut saw_shock_arc = false;
+        let mut saw_crit_star = false;
+        let mut saw_shield_ring = false;
+        let mut saw_flame = false;
+        let mut saw_drip = false;
+        let mut saw_beacon = false;
+        for q in 0..qa {
+            let shape = read_f32_le(&va, q * 4 * VFX_VERTEX_BYTES + 36);
+            if (shape - SHAPE_SLAG_CRYSTAL).abs() < 1e-4 {
+                saw_slag_crystal = true;
+            } else if (shape - SHAPE_SHOCK_ARC).abs() < 1e-4 {
+                saw_shock_arc = true;
+            } else if (shape - SHAPE_CRIT_STAR).abs() < 1e-4 {
+                saw_crit_star = true;
+            } else if (shape - SHAPE_SHIELD_RING).abs() < 1e-4 {
+                saw_shield_ring = true;
+            } else if (shape - SHAPE_FLAME_WISP).abs() < 1e-4 {
+                saw_flame = true;
+            } else if (shape - SHAPE_DRIP).abs() < 1e-4 {
+                saw_drip = true;
+            } else if (shape - SHAPE_BEACON_FLARE).abs() < 1e-4 {
+                saw_beacon = true;
+            }
+        }
+        for q in 0..aqa {
+            let shape = read_f32_le(&aa, q * 4 * VFX_VERTEX_BYTES + 36);
+            if (shape - SHAPE_DRIP).abs() < 1e-4 {
+                saw_drip = true;
+            }
+        }
+        assert!(saw_slag_crystal, "expected SHAPE_SLAG_CRYSTAL");
+        assert!(saw_shock_arc, "expected SHAPE_SHOCK_ARC");
+        assert!(saw_crit_star, "expected SHAPE_CRIT_STAR");
+        assert!(saw_shield_ring, "expected SHAPE_SHIELD_RING");
+        assert!(saw_flame, "expected SHAPE_FLAME_WISP");
+        assert!(saw_drip, "expected SHAPE_DRIP");
+        assert!(saw_beacon, "expected SHAPE_BEACON_FLARE");
+
+        // 3. Hard per-category budgets hold under heavy sustained stress, and `_into` scratch reuse never reallocates.
+        let mut stress = VfxState::with_preallocated_budgets();
+        for i in 0..200usize {
+            let x = 100.0 + (i as f32) * 2.0;
+            let _ = stress.spawn_muzzle_flash([x, 0.0, 40.0], 6.0);
+            let _ = stress.spawn_tracer_default([x, 0.0, 40.0], [x + 90.0, 5.0, 40.0]);
+            let _ = stress.spawn_elemental_impact([x, 0.0, 40.0], [-1.0, 0.0, 0.0], VfxElement::Shock);
+            let _ = stress.spawn_elemental_dot_aura([x, 10.0, 40.0], 30.0, VfxElement::Slag);
+            let _ = stress.spawn_elemental_shot_fx([x, 0.0, 40.0], [x + 80.0, 0.0, 40.0], VfxElement::Fire, true);
+        }
+        let snap = stress.budget_snapshot();
+        assert!(snap.muzzle_flashes <= MAX_MUZZLE_FLASHES);
+        assert!(snap.tracers <= MAX_TRACERS);
+        assert!(snap.sparks <= MAX_SPARKS);
+        assert!(snap.casings <= MAX_CASINGS);
+        assert!(snap.burst_rings <= MAX_BURST_RINGS);
+        assert!(snap.tendrils <= MAX_TENDRILS);
+        assert!(snap.status_particles <= MAX_STATUS_PARTICLES);
+        assert!(snap.combat_alpha_particles <= MAX_COMBAT_ALPHA_PARTICLES);
+        assert_eq!(snap.max_vfx_quads, MAX_VFX_QUADS);
+
+        let mut quad_buf = Vec::with_capacity(MAX_VFX_VERTICES * VFX_VERTEX_BYTES);
+        let mut alpha_buf = Vec::with_capacity(MAX_VFX_VERTICES * VFX_VERTEX_BYTES);
+        let q_cap_before = quad_buf.capacity();
+        let a_cap_before = alpha_buf.capacity();
+        let q_n = build_vfx_vertices_into(cam.0, cam.1, cam.2, &stress, &mut quad_buf).unwrap();
+        let a_n = build_combat_alpha_vfx_vertices_into(cam.0, cam.1, cam.2, &stress, &mut alpha_buf).unwrap();
+        assert!(q_n <= MAX_VFX_QUADS && a_n <= MAX_VFX_QUADS);
+        assert_eq!(quad_buf.capacity(), q_cap_before, "quad scratch must not reallocate");
+        assert_eq!(alpha_buf.capacity(), a_cap_before, "combat alpha scratch must not reallocate");
+
+        // All transient effects expire cleanly after 2.0 s.
+        a.step(2.0);
+        assert!(a.is_empty());
+    }
+
+    #[test]
+    fn p5_14_new_wgsl_shapes_and_dark_core_phaselock_smoke_render_cleanly() {
+        let Some((device, queue, errors)) = headless() else {
+            return;
+        };
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let mut renderer = VfxRenderer::new(&device, format).unwrap();
+        let camera = FlyCamera::at([0.0, 0.0, 55.0], Rotator::default());
+        let vp = camera.view_projection(64, 64).unwrap();
+        let cam_pos = [0.0, 0.0, 55.0];
+        let cam_right = [0.0, 1.0, 0.0];
+        let cam_up = [0.0, 0.0, 1.0];
+
+        let mut state = VfxState::with_preallocated_budgets();
+        state.set_phaselock_orb(PhaselockOrb::from_bounds_sphere([105.0, 0.0, 58.0], 55.0, 5.0));
+        state.spawn_elemental_impact([95.0, -14.0, 56.0], [-1.0, 0.0, 0.0], VfxElement::Slag);
+        state.spawn_elemental_impact([95.0, 14.0, 56.0], [-1.0, 0.0, 0.0], VfxElement::Shock);
+        state.spawn_crit_spark([95.0, 0.0, 68.0], [-1.0, 0.0, 0.0], VfxElement::Fire);
+        state.spawn_phaselock_release_burst([105.0, 0.0, 58.0], 42.0);
+        state.step(0.10);
+
+        let staged = renderer
+            .update(&queue, &vp, cam_pos, cam_right, cam_up, &state)
+            .unwrap();
+        assert!(staged > 20);
+        assert!(renderer.has_active_phaselock());
+
+        let depth_view = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("p5_14 vfx smoke depth"),
+                size: wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: DEPTH_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+
+        let rgba = capture_with(&device, &queue, format, (64, 64), &mut |encoder, view| {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("p5_14 vfx smoke pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            renderer.draw(&mut pass);
+            Ok(())
+        })
+        .unwrap();
+
+        let lit = rgba.chunks_exact(4).filter(|p| p[0] > 20 || p[1] > 20 || p[2] > 20).count();
+        assert!(lit > 80, "expected visible P5-14 VFX pixels, got {lit:?}");
+        assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
     }
 }

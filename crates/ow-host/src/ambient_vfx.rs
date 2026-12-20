@@ -40,6 +40,39 @@ pub const MAX_ACTIVE_EMITTERS_PER_FRAME: usize = 64;
 pub const MAX_AMBIENT_QUADS: usize = 768;
 /// Bounded count of camera-local sunlit Pandora dust motes floating in `[150..900]` uu around the player eye.
 pub const AMBIENT_DUST_MOTE_COUNT: usize = 48;
+/// Bounded count of camera-local volcanic / industrial ash & ember motes when [`AmbientWeatherPreset::AshEmber`]
+/// is active (36 drifting ash flakes + 28 rising glowing embers; **UNVERIFIED** host approximation).
+pub const AMBIENT_ASH_EMBER_COUNT: usize = 64;
+/// Fixed inline ring-buffer slot capacity for transient ambient gusts/sparks/ash bursts stepped in-place
+/// with zero heap allocations (**UNVERIFIED** host calibration).
+pub const AMBIENT_TRANSIENT_RING_CAP: usize = 64;
+
+/// Cooked `Mati_Snow_Flakes` start colour observed in `Glacial_P.upk` (`WeatherSystem_Blizzard_GlacialP` &
+/// `WeatherSystem_Snow_IceP`) and `Glacial_FX.upk` (`Part_Snow_Slow_Large`); host shader mapping remains
+/// **UNVERIFIED**.
+pub const COOKED_GLACIAL_SNOW_FLAKE_RGB: [f32; 3] = [0.75, 0.90, 1.00];
+/// Cooked `Part_AmbientDust` `Color` parameter default observed in `Sanctuary_FX.upk`; host HDR shimmer
+/// scaling remains **UNVERIFIED**.
+pub const COOKED_SANCTUARY_DUST_RGB: [f32; 3] = [0.50, 0.40, 0.30];
+
+/// Near-camera forward clear-zone depth (uu) in hip-fire inside which camera-local weather particles fade
+/// away from the crosshair ray so snowfall never obscures the aiming reticle (**UNVERIFIED** host comfort).
+pub const CROSSHAIR_CLEAR_DIST_HIP_UU: f32 = 220.0;
+/// Expanded near-camera forward clear-zone depth (uu) at full Aim Down Sights (`ads_blend == 1.0`) so snow
+/// crystals and gusts never white-out ADS iron sights or scopes (**UNVERIFIED** host comfort).
+pub const CROSSHAIR_CLEAR_DIST_ADS_UU: f32 = 420.0;
+/// Inner hard-clear cone cosine (~10 deg half-angle) around the camera forward ray in hip-fire (**UNVERIFIED**).
+pub const CROSSHAIR_CLEAR_INNER_COS_HIP: f32 = 0.985;
+/// Outer smooth-feather cone cosine (~20 deg half-angle) around the camera forward ray in hip-fire (**UNVERIFIED**).
+pub const CROSSHAIR_CLEAR_OUTER_COS_HIP: f32 = 0.940;
+/// Inner hard-clear cone cosine (~20 deg half-angle) around the camera forward ray in full ADS (**UNVERIFIED**).
+pub const CROSSHAIR_CLEAR_INNER_COS_ADS: f32 = 0.940;
+/// Outer smooth-feather cone cosine (~33 deg half-angle) around the camera forward ray in full ADS (**UNVERIFIED**).
+pub const CROSSHAIR_CLEAR_OUTER_COS_ADS: f32 = 0.840;
+/// Default view-frustum half-cone cosine (~80 deg half-angle / 160 deg full cone) providing generous
+/// mouse-turn margin for 16:9 FOV (~110 deg horizontal) while culling behind-camera ambient particles
+/// (**UNVERIFIED** host budget tuning).
+pub const DEFAULT_VIEW_FRUSTUM_COS_HALF_FOV: f32 = 0.17;
 
 /// Default camera-local snowfall intensity auto-enabled when a scene contains cooked snow emitters
 /// or matches an arctic map preset (`Glacial_P`, `SouthernShelf_P`, `Ice_P`; **UNVERIFIED** host approximation).
@@ -185,6 +218,9 @@ pub enum AmbientWeatherMode {
     /// Arctic falling snowflakes + wind-slanted snow streaks + blowing snow spindrift gusts
     /// (`Glacial_P` / `SouthernShelf_P` / `Ice_P`).
     SnowBlizzard,
+    /// Volcanic / industrial ash flakes + rising warm ember motes (`Ash_P`, `Boss_Volcano_P`,
+    /// `CraterLake_P`, `EridiumBlight_P`, `Sanctuary_Hole_P`; **UNVERIFIED** host approximation).
+    AshEmber,
 }
 
 /// High-level weather preset selector for biome-distinct camera-local ambient VFX (**UNVERIFIED**).
@@ -196,6 +232,9 @@ pub enum AmbientWeatherPreset {
     /// Visible arctic blizzard: wind-slanted falling snow streaks, fluttering foreground/mid crystals,
     /// and sweeping icy wind gusts (`Glacial_P`, `SouthernShelf_P`, `Ice_P`, `TundraExpress_P`).
     ArcticBlizzard,
+    /// Volcanic / industrial ash flakes and rising embers (`Ash_P`, `Boss_Volcano_P`, `CraterLake_P`,
+    /// `Fyrestone_P`, `EridiumBlight_P`, `Sanctuary_Hole_P`; **UNVERIFIED**).
+    AshEmber,
 }
 
 impl AmbientWeatherPreset {
@@ -221,9 +260,411 @@ impl AmbientWeatherPreset {
             || stem.starts_with("frost_")
         {
             Self::ArcticBlizzard
+        } else if stem == "ash_p"
+            || stem.starts_with("ash_")
+            || stem == "boss_volcano_p"
+            || stem.starts_with("boss_volcano")
+            || stem == "craterlake_p"
+            || stem.starts_with("craterlake_")
+            || stem == "fyrestone_p"
+            || stem.starts_with("fyrestone_")
+            || stem == "eridiumblight_p"
+            || stem.starts_with("eridiumblight_")
+            || stem == "sanctuary_hole_p"
+            || stem.starts_with("sanctuary_hole")
+        {
+            Self::AshEmber
         } else {
             Self::SunlitDust
         }
+    }
+}
+
+/// Map-matched ambient palette & wind tuning derived from cooked level emitter colors
+/// (`Glacial_P.upk` `[0.75, 0.90, 1.00]`, `Sanctuary_FX.upk` `[0.50, 0.40, 0.30]`) with **UNVERIFIED**
+/// host visual presentation scaling.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AmbientBiomePalette {
+    /// Weather preset paired with this biome.
+    pub preset: AmbientWeatherPreset,
+    /// Snow crystal base linear RGB (`<= 1.0`, sub-bloom; cooked `Glacial_P` reference `[0.75, 0.90, 1.00]`).
+    pub snow_rgb: [f32; 3],
+    /// Low-altitude spindrift wind-gust linear RGB (`<= 1.0`; **UNVERIFIED**).
+    pub wind_gust_rgb: [f32; 3],
+    /// Prevailing wind velocity multiplier (`1.0` for `Glacial_P` blizzard vs `0.62` for calmer `Ice_P`;
+    /// reflects cooked `WeatherSystem_Blizzard_GlacialP` vs `WeatherSystem_Snow_IceP`, **UNVERIFIED**).
+    pub wind_speed_scale: f32,
+    /// Warm sunlit Pandora dust mote linear HDR tint (**UNVERIFIED**).
+    pub dust_rgb: [f32; 3],
+    /// Drifting ash flake linear RGB (`>= 0.14` non-black floor; **UNVERIFIED**).
+    pub ash_rgb: [f32; 3],
+    /// Rising ember spark linear HDR tint (**UNVERIFIED**).
+    pub ember_rgb: [f32; 3],
+}
+
+impl Default for AmbientBiomePalette {
+    fn default() -> Self {
+        Self::sanctuary_sunlit()
+    }
+}
+
+impl AmbientBiomePalette {
+    /// Warm sunlit Sanctuary dust & industrial smoke palette (informed by cooked `Sanctuary_FX.upk`
+    /// `Part_AmbientDust` `[0.50, 0.40, 0.30]`; HDR shimmer scaling **UNVERIFIED**).
+    pub const fn sanctuary_sunlit() -> Self {
+        Self {
+            preset: AmbientWeatherPreset::SunlitDust,
+            snow_rgb: COOKED_GLACIAL_SNOW_FLAKE_RGB,
+            wind_gust_rgb: [0.46, 0.63, 0.87],
+            wind_speed_scale: 1.0,
+            dust_rgb: [1.48, 1.14, 0.68],
+            ash_rgb: [0.28, 0.25, 0.23],
+            ember_rgb: [3.10, 1.25, 0.26],
+        }
+    }
+
+    /// High-wind Windshear Waste / Southern Shelf arctic blizzard palette (cooked `Glacial_P.upk`
+    /// `Mati_Snow_Flakes` `[0.75, 0.90, 1.00]` + twilight spindrift; **UNVERIFIED** host calibration).
+    pub const fn glacial_blizzard() -> Self {
+        Self {
+            preset: AmbientWeatherPreset::ArcticBlizzard,
+            snow_rgb: COOKED_GLACIAL_SNOW_FLAKE_RGB,
+            wind_gust_rgb: [0.46, 0.63, 0.87],
+            wind_speed_scale: 1.0,
+            dust_rgb: [1.48, 1.14, 0.68],
+            ash_rgb: [0.30, 0.32, 0.36],
+            ember_rgb: [3.15, 1.35, 0.28],
+        }
+    }
+
+    /// Calmer Three Horns / Tundra snowfall palette (cooked `WeatherSystem_Snow_IceP` vertical fall with
+    /// lower horizontal wind vs `WeatherSystem_Blizzard_GlacialP`; **UNVERIFIED** host calibration).
+    pub const fn alpine_snowfall() -> Self {
+        Self {
+            preset: AmbientWeatherPreset::ArcticBlizzard,
+            snow_rgb: COOKED_GLACIAL_SNOW_FLAKE_RGB,
+            wind_gust_rgb: [0.48, 0.64, 0.88],
+            wind_speed_scale: 0.62,
+            dust_rgb: [1.48, 1.14, 0.68],
+            ash_rgb: [0.30, 0.32, 0.36],
+            ember_rgb: [3.10, 1.30, 0.28],
+        }
+    }
+
+    /// Volcanic / industrial ash and rising glowing ember palette (**UNVERIFIED** host approximation).
+    pub const fn volcanic_ash_ember() -> Self {
+        Self {
+            preset: AmbientWeatherPreset::AshEmber,
+            snow_rgb: COOKED_GLACIAL_SNOW_FLAKE_RGB,
+            wind_gust_rgb: [0.44, 0.40, 0.38],
+            wind_speed_scale: 0.85,
+            dust_rgb: [1.65, 1.05, 0.52],
+            ash_rgb: [0.28, 0.24, 0.22],
+            ember_rgb: [3.35, 1.18, 0.22],
+        }
+    }
+
+    /// Resolves the map-matched [`AmbientBiomePalette`] for a persistent map name (**UNVERIFIED**).
+    pub fn for_map(map_name: &str) -> Self {
+        let stem = map_name
+            .trim()
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(map_name)
+            .strip_suffix(".upk")
+            .unwrap_or(map_name)
+            .to_ascii_lowercase();
+        match AmbientWeatherPreset::for_map(map_name) {
+            AmbientWeatherPreset::ArcticBlizzard => {
+                if stem == "ice_p"
+                    || stem.starts_with("ice_")
+                    || stem == "tundraexpress_p"
+                    || stem.starts_with("tundraexpress_")
+                {
+                    Self::alpine_snowfall()
+                } else {
+                    Self::glacial_blizzard()
+                }
+            }
+            AmbientWeatherPreset::AshEmber => Self::volcanic_ash_ember(),
+            AmbientWeatherPreset::SunlitDust => Self::sanctuary_sunlit(),
+        }
+    }
+}
+
+/// Camera pose, view-frustum cone, and ADS state used to budget ambient particles around the active view
+/// and clear the near-camera crosshair cone so snow never white-outs hip or ADS sights (**UNVERIFIED**).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CameraViewFilter {
+    /// Camera eye position in world space (uu).
+    pub position: [f32; 3],
+    /// Unit camera look direction in world space (`+X` forward at yaw 0, pitch 0).
+    pub forward: [f32; 3],
+    /// Cosine of the view-frustum half-cone angle (default [`DEFAULT_VIEW_FRUSTUM_COS_HALF_FOV`]).
+    pub cos_half_fov: f32,
+    /// Aim Down Sights blend in `[0.0, 1.0]` (`0.0` = hip-fire, `1.0` = full ADS sight/scope).
+    pub ads_blend: f32,
+}
+
+impl CameraViewFilter {
+    /// Creates a validated view filter from `position` and `forward` (normalized; falls back to `[1, 0, 0]`).
+    pub fn new(position: [f32; 3], forward: [f32; 3]) -> Self {
+        let fwd = normalize_vec3_or(forward, [1.0, 0.0, 0.0]);
+        Self {
+            position,
+            forward: fwd,
+            cos_half_fov: DEFAULT_VIEW_FRUSTUM_COS_HALF_FOV,
+            ads_blend: 0.0,
+        }
+    }
+
+    /// Derives a view filter from UE3 left-handed camera `right` and `up` basis vectors (`forward = right x up`).
+    pub fn from_camera_basis(position: [f32; 3], right: [f32; 3], up: [f32; 3]) -> Self {
+        let r = [f64::from(right[0]), f64::from(right[1]), f64::from(right[2])];
+        let u = [f64::from(up[0]), f64::from(up[1]), f64::from(up[2])];
+        let fwd = [
+            (r[1] * u[2] - r[2] * u[1]) as f32,
+            (r[2] * u[0] - r[0] * u[2]) as f32,
+            (r[0] * u[1] - r[1] * u[0]) as f32,
+        ];
+        Self::new(position, fwd)
+    }
+
+    /// Sets Aim Down Sights blend in `[0.0, 1.0]` (widening & deepening the crosshair clear-zone during ADS).
+    pub fn with_ads_blend(mut self, ads_blend: f32) -> Self {
+        self.ads_blend = if ads_blend.is_finite() {
+            ads_blend.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self
+    }
+
+    /// Overrides the frustum half-cone cosine (clamped to `[-1.0, 0.98]`; `-1.0` disables frustum culling).
+    pub fn with_cos_half_fov(mut self, cos_half_fov: f32) -> Self {
+        if cos_half_fov.is_finite() {
+            self.cos_half_fov = cos_half_fov.clamp(-1.0, 0.98);
+        }
+        self
+    }
+}
+
+fn normalize_vec3_or(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    if !v.iter().all(|c| c.is_finite()) {
+        return fallback;
+    }
+    let x = f64::from(v[0]);
+    let y = f64::from(v[1]);
+    let z = f64::from(v[2]);
+    let len_sq = x * x + y * y + z * z;
+    if !len_sq.is_finite() || len_sq <= 1e-12 {
+        return fallback;
+    }
+    let inv = 1.0 / sqrt_f64(len_sq);
+    [(x * inv) as f32, (y * inv) as f32, (z * inv) as f32]
+}
+
+/// Evaluates whether a world-space sphere `(pos, bound_radius_uu)` intersects the camera's forward
+/// view-frustum cone (`view.cos_half_fov` with radius slack so large wisps never pop on camera turns;
+/// **UNVERIFIED** host culling budget).
+pub fn is_in_view_frustum(pos: [f32; 3], bound_radius_uu: f32, view: &CameraViewFilter) -> bool {
+    if !pos.iter().all(|c| c.is_finite()) || !view.position.iter().all(|c| c.is_finite()) {
+        return false;
+    }
+    let dx = f64::from(pos[0]) - f64::from(view.position[0]);
+    let dy = f64::from(pos[1]) - f64::from(view.position[1]);
+    let dz = f64::from(pos[2]) - f64::from(view.position[2]);
+    let dist_sq = dx * dx + dy * dy + dz * dz;
+    if !dist_sq.is_finite() {
+        return false;
+    }
+    let r = if bound_radius_uu.is_finite() && bound_radius_uu > 0.0 {
+        f64::from(bound_radius_uu)
+    } else {
+        0.0
+    };
+    let dist = sqrt_f64(dist_sq);
+    if dist <= r + 1e-3 {
+        return true;
+    }
+    let fwd = [
+        f64::from(view.forward[0]),
+        f64::from(view.forward[1]),
+        f64::from(view.forward[2]),
+    ];
+    let along = dx * fwd[0] + dy * fwd[1] + dz * fwd[2];
+    along + r >= f64::from(view.cos_half_fov) * dist
+}
+
+/// Computes the smooth opacity multiplier in `[0.0, 1.0]` for a camera-local weather particle at `pos`
+/// relative to the near-camera crosshair clear-zone cone.
+///
+/// Returns `0.0` directly in front of the crosshair/ADS optic inside the clear cone (so falling snow and
+/// gusts never white-out hip reticles or ADS iron sights/scopes), smoothly feathering to `1.0` toward the
+/// cone edge and beyond `clear_dist` (**UNVERIFIED** host comfort calibration).
+pub fn evaluate_crosshair_clear_factor(pos: [f32; 3], view: &CameraViewFilter) -> f32 {
+    if !pos.iter().all(|c| c.is_finite()) || !view.position.iter().all(|c| c.is_finite()) {
+        return 0.0;
+    }
+    let ads = f64::from(view.ads_blend.clamp(0.0, 1.0));
+    let clear_dist = f64::from(CROSSHAIR_CLEAR_DIST_HIP_UU)
+        + (f64::from(CROSSHAIR_CLEAR_DIST_ADS_UU) - f64::from(CROSSHAIR_CLEAR_DIST_HIP_UU)) * ads;
+    let dx = f64::from(pos[0]) - f64::from(view.position[0]);
+    let dy = f64::from(pos[1]) - f64::from(view.position[1]);
+    let dz = f64::from(pos[2]) - f64::from(view.position[2]);
+    let dist_sq = dx * dx + dy * dy + dz * dz;
+    if !dist_sq.is_finite() || dist_sq <= 1e-6 {
+        return 0.0;
+    }
+    let dist = sqrt_f64(dist_sq);
+    if dist >= clear_dist {
+        return 1.0;
+    }
+    let fwd = [
+        f64::from(view.forward[0]),
+        f64::from(view.forward[1]),
+        f64::from(view.forward[2]),
+    ];
+    let cos_ang = ((dx * fwd[0] + dy * fwd[1] + dz * fwd[2]) / dist).clamp(-1.0, 1.0);
+    let inner_cos = f64::from(CROSSHAIR_CLEAR_INNER_COS_HIP)
+        + (f64::from(CROSSHAIR_CLEAR_INNER_COS_ADS) - f64::from(CROSSHAIR_CLEAR_INNER_COS_HIP))
+            * ads;
+    let outer_cos = f64::from(CROSSHAIR_CLEAR_OUTER_COS_HIP)
+        + (f64::from(CROSSHAIR_CLEAR_OUTER_COS_ADS) - f64::from(CROSSHAIR_CLEAR_OUTER_COS_HIP))
+            * ads;
+    if cos_ang <= outer_cos {
+        return 1.0;
+    }
+    // Smoothly clear inside the cone and depth envelope (strict 0.0 inside inner cone & inner 72% depth).
+    let ang_clear = smoothstep_f64(outer_cos, inner_cos, cos_ang);
+    let depth_clear = 1.0 - smoothstep_f64(clear_dist * 0.72, clear_dist, dist);
+    (1.0 - ang_clear * depth_clear).clamp(0.0, 1.0) as f32
+}
+
+/// Pre-allocated camera-local sunlit dust mote particle stepped in-place with zero heap allocations
+/// (**UNVERIFIED** host approximation).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct DustMoteParticle {
+    seed: u32,
+    offset: [f64; 3],
+    base_vel: [f64; 3],
+    sway_amp: [f64; 3],
+    sway_freq: [f64; 3],
+    phase_offset: f64,
+    twinkle_freq: f64,
+    half_size: f32,
+    warmth: f32,
+}
+
+/// Pre-allocated camera-local ash flake or rising ember mote stepped in-place with zero heap allocations
+/// (**UNVERIFIED** host approximation).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct AshEmberParticle {
+    is_ember: bool,
+    seed: u32,
+    offset: [f64; 3],
+    base_vel: [f64; 3],
+    sway_amp: f64,
+    sway_freq: f64,
+    phase_offset: f64,
+    half_size: f32,
+    tint_var: f32,
+}
+
+/// Transient ambient particle stored inline in [`AmbientTransientRing`] with zero per-frame allocations
+/// (**UNVERIFIED** host approximation).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AmbientRingParticle {
+    pub position: [f32; 3],
+    pub velocity: [f32; 3],
+    pub half_size: f32,
+    pub roll_rad: f32,
+    pub angular_vel: f32,
+    pub color: [f32; 4],
+    pub shape: AmbientQuadShape,
+    pub blend: AmbientBlend,
+    pub age: f32,
+    pub duration: f32,
+}
+
+impl AmbientRingParticle {
+    fn is_valid(&self) -> bool {
+        self.position.iter().all(|v| v.is_finite())
+            && self.velocity.iter().all(|v| v.is_finite())
+            && self.half_size.is_finite()
+            && self.half_size > 0.0
+            && self.roll_rad.is_finite()
+            && self.angular_vel.is_finite()
+            && self.color.iter().all(|v| v.is_finite())
+            && self.color[0] >= 0.0
+            && self.color[1] >= 0.0
+            && self.color[2] >= 0.0
+            && self.color[3] > 0.0
+            && self.age.is_finite()
+            && self.age >= 0.0
+            && self.duration.is_finite()
+            && self.duration > 0.0
+    }
+}
+
+/// Inline fixed-capacity ring buffer (`AMBIENT_TRANSIENT_RING_CAP` slots) stepped and pushed in-place
+/// with zero heap allocations (**UNVERIFIED**).
+#[derive(Debug, Clone)]
+struct AmbientTransientRing {
+    slots: [Option<AmbientRingParticle>; AMBIENT_TRANSIENT_RING_CAP],
+    cursor: usize,
+}
+
+impl Default for AmbientTransientRing {
+    fn default() -> Self {
+        Self {
+            slots: [None; AMBIENT_TRANSIENT_RING_CAP],
+            cursor: 0,
+        }
+    }
+}
+
+impl AmbientTransientRing {
+    fn len(&self) -> usize {
+        self.slots.iter().filter(|s| s.is_some()).count()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.slots.iter().all(Option::is_none)
+    }
+
+    fn push(&mut self, p: AmbientRingParticle) -> bool {
+        if !p.is_valid() {
+            return false;
+        }
+        self.slots[self.cursor] = Some(p);
+        self.cursor = (self.cursor + 1) % AMBIENT_TRANSIENT_RING_CAP;
+        true
+    }
+
+    fn step(&mut self, dt: f32) {
+        for slot in &mut self.slots {
+            if let Some(p) = slot.as_mut() {
+                p.age += dt;
+                if !p.age.is_finite() || p.age >= p.duration {
+                    *slot = None;
+                    continue;
+                }
+                p.position[0] += p.velocity[0] * dt;
+                p.position[1] += p.velocity[1] * dt;
+                p.position[2] += p.velocity[2] * dt;
+                p.roll_rad += p.angular_vel * dt;
+                if !p.position.iter().all(|v| v.is_finite()) || !p.roll_rad.is_finite() {
+                    *slot = None;
+                }
+            }
+        }
+    }
+
+    fn iter_oldest_first(&self) -> impl Iterator<Item = &AmbientRingParticle> {
+        let start = self.cursor;
+        (0..AMBIENT_TRANSIENT_RING_CAP)
+            .filter_map(move |off| self.slots[(start + off) % AMBIENT_TRANSIENT_RING_CAP].as_ref())
     }
 }
 
@@ -446,10 +887,12 @@ impl AmbientEmitterCounts {
 }
 
 /// Deterministic CPU simulation state for ambient world emitters + biome-aware camera-local weather
-/// (sunlit Pandora dust motes or arctic blizzard wind-slanted snow streaks, crystals, and spindrift gusts).
+/// (sunlit Pandora dust motes, arctic blizzard wind-slanted snow streaks/crystals/spindrift gusts, or
+/// volcanic/industrial ash & rising embers).
 ///
-/// Pre-allocates fixed-capacity blizzard particle buffers once on configuration so per-frame [`Self::step`]
-/// performs zero heap allocations.
+/// Pre-allocates fixed-capacity weather particle pools and an inline fixed-capacity transient ring buffer
+/// once on configuration so per-frame [`Self::step`], [`Self::collect_quads_into`], and
+/// [`Self::collect_quads_for_view_into`] perform zero heap allocations.
 ///
 /// Stepped strictly outside `PlayWorld` simulation ticks so `--walk` and `--slice-gate` stay bit-identical.
 #[derive(Debug, Clone)]
@@ -461,12 +904,24 @@ pub struct AmbientVfxState {
     elapsed: f32,
     dust_motes_enabled: bool,
     snowfall_intensity: f32,
+    /// Camera-local volcanic / industrial ash & ember intensity in `[0.0, 1.0]` (active when `snowfall_intensity == 0.0`).
+    ash_ember_intensity: f32,
     /// Indoor/outdoor camera-local weather density scalar in `[0.0, 1.0]` (`1.0` = full outdoor exposure).
     outdoor_density: f32,
+    /// Aim Down Sights blend in `[0.0, 1.0]` widening the near-camera crosshair clear-zone during ADS (**UNVERIFIED**).
+    ads_blend: f32,
+    /// Map-matched biome palette & wind tuning (**UNVERIFIED** host calibration informed by cooked UPK colors).
+    biome_palette: AmbientBiomePalette,
     /// Smoothly time-modulated arctic wind gust & streak-slant state updated in-place during [`Self::step`].
     wind_state: BlizzardWindState,
     /// Pre-allocated fixed-capacity camera-local blizzard particles reused in-place with zero allocs in `step`.
     blizzard_pool: Vec<BlizzardParticle>,
+    /// Pre-allocated fixed-capacity camera-local sunlit dust motes stepped in-place with zero allocs in `step`.
+    dust_pool: Vec<DustMoteParticle>,
+    /// Pre-allocated fixed-capacity camera-local ash & ember particles stepped in-place with zero allocs in `step`.
+    ash_ember_pool: Vec<AshEmberParticle>,
+    /// Inline fixed-capacity ring buffer for transient ambient bursts stepped in-place with zero heap allocations.
+    transient_ring: AmbientTransientRing,
 }
 
 impl Default for AmbientVfxState {
@@ -496,7 +951,7 @@ fn auto_snowfall_intensity_for_scene(map_name: &str, counts: &AmbientEmitterCoun
 
 /// Evaluates the smooth time-varying arctic blizzard wind gust surge and diagonal streak slant angle
 /// using `ow_core::num::{sin_f64, cos_f64, atan2_f64, sqrt_f64}` (**UNVERIFIED** host approximation).
-fn evaluate_blizzard_wind(elapsed: f32, snowfall_intensity: f32) -> BlizzardWindState {
+fn evaluate_blizzard_wind(elapsed: f32, snowfall_intensity: f32, speed_scale: f32) -> BlizzardWindState {
     let intensity = if snowfall_intensity.is_finite() {
         f64::from(snowfall_intensity.clamp(0.0, 1.0))
     } else {
@@ -510,12 +965,17 @@ fn evaluate_blizzard_wind(elapsed: f32, snowfall_intensity: f32) -> BlizzardWind
     } else {
         0.0
     };
+    let s_mul = if speed_scale.is_finite() && speed_scale > 0.0 {
+        f64::from(speed_scale.clamp(0.25, 2.0))
+    } else {
+        1.0
+    };
     let wave_a = 0.5 + 0.5 * sin_f64(t * 0.43 + 0.40);
     let wave_b = 0.5 + 0.5 * sin_f64(t * 0.97 + 1.85);
     let wave_c = 0.5 + 0.5 * cos_f64(t * 0.21 - 0.70);
     let gust_surge = (0.52 * wave_a + 0.28 * wave_b + 0.20 * wave_c).clamp(0.0, 1.0);
 
-    let wind_scale = (0.72 + 0.58 * intensity) * (0.78 + 0.52 * gust_surge);
+    let wind_scale = (0.72 + 0.58 * intensity) * (0.78 + 0.52 * gust_surge) * s_mul;
     let vx = 190.0 * wind_scale;
     let vy = 92.0 * wind_scale;
     let horiz_speed = sqrt_f64(vx * vx + vy * vy);
@@ -526,6 +986,74 @@ fn evaluate_blizzard_wind(elapsed: f32, snowfall_intensity: f32) -> BlizzardWind
         wind_velocity_xy: [vx as f32, vy as f32],
         streak_roll_rad,
     }
+}
+
+/// Builds the fixed-capacity pre-allocated camera-local sunlit dust mote pool once on configuration
+/// so per-frame [`AmbientVfxState::step`] updates all motes in-place with zero heap allocations.
+fn build_dust_pool() -> Vec<DustMoteParticle> {
+    let mut pool = Vec::with_capacity(AMBIENT_DUST_MOTE_COUNT);
+    for i in 0..AMBIENT_DUST_MOTE_COUNT {
+        let seed = 0x5A4C_7001_u32.wrapping_add((i as u32).wrapping_mul(0x9E37_79B9));
+        pool.push(DustMoteParticle {
+            seed,
+            offset: [
+                hash_unit(seed, 1) * DUST_BOX_XY,
+                hash_unit(seed, 2) * DUST_BOX_XY,
+                hash_unit(seed, 3) * DUST_BOX_Z,
+            ],
+            base_vel: [
+                8.0 + hash_unit(seed, 4) * 10.0,
+                3.5 + (hash_unit(seed, 7) - 0.5) * 9.0,
+                4.0 + hash_unit(seed, 10) * 6.0,
+            ],
+            sway_amp: [18.0, 16.0, 12.0],
+            sway_freq: [
+                0.45 + hash_unit(seed, 5) * 0.35,
+                0.40 + hash_unit(seed, 8) * 0.35,
+                0.55,
+            ],
+            phase_offset: hash_unit(seed, 6) * std::f64::consts::TAU,
+            twinkle_freq: 1.2 + hash_unit(seed, 12) * 1.6,
+            half_size: (1.35 + hash_unit(seed, 14) * 1.45) as f32,
+            warmth: hash_unit(seed, 15) as f32,
+        });
+    }
+    pool
+}
+
+/// Builds the fixed-capacity pre-allocated camera-local ash & ember particle pool once on configuration
+/// (36 drifting volcanic ash flakes + 28 rising glowing ember sparks; **UNVERIFIED** host approximation).
+fn build_ash_ember_pool() -> Vec<AshEmberParticle> {
+    let mut pool = Vec::with_capacity(AMBIENT_ASH_EMBER_COUNT);
+    for i in 0..AMBIENT_ASH_EMBER_COUNT {
+        let is_ember = i >= 36;
+        let seed = 0xA54E_0001_u32.wrapping_add((i as u32).wrapping_mul(0x85EB_CA6B));
+        let (vz, half_size) = if is_ember {
+            (28.0 + hash_unit(seed, 6) * 44.0, (1.45 + hash_unit(seed, 10) * 1.35) as f32)
+        } else {
+            (-(18.0 + hash_unit(seed, 6) * 26.0), (2.4 + hash_unit(seed, 10) * 2.2) as f32)
+        };
+        pool.push(AshEmberParticle {
+            is_ember,
+            seed,
+            offset: [
+                hash_unit(seed, 1) * DUST_BOX_XY,
+                hash_unit(seed, 2) * DUST_BOX_XY,
+                hash_unit(seed, 3) * DUST_BOX_Z,
+            ],
+            base_vel: [
+                26.0 + hash_unit(seed, 4) * 34.0,
+                10.0 + (hash_unit(seed, 5) - 0.5) * 26.0,
+                vz,
+            ],
+            sway_amp: 14.0 + hash_unit(seed, 7) * 16.0,
+            sway_freq: 0.7 + hash_unit(seed, 8) * 0.85,
+            phase_offset: hash_unit(seed, 9) * std::f64::consts::TAU,
+            half_size,
+            tint_var: (hash_unit(seed, 11) - 0.5) as f32,
+        });
+    }
+    pool
 }
 
 /// Builds the fixed-capacity pre-allocated camera-local arctic blizzard particle pool once on configuration
@@ -679,27 +1207,53 @@ impl AmbientVfxState {
             elapsed: 0.0,
             dust_motes_enabled: true,
             snowfall_intensity: 0.0,
+            ash_ember_intensity: 0.0,
             outdoor_density: 1.0,
+            ads_blend: 0.0,
+            biome_palette: AmbientBiomePalette::sanctuary_sunlit(),
             wind_state: BlizzardWindState::default(),
             blizzard_pool: Vec::new(),
+            dust_pool: build_dust_pool(),
+            ash_ember_pool: Vec::new(),
+            transient_ring: AmbientTransientRing::default(),
         }
     }
 
     /// Convenience constructor for the `ArcticBlizzard` camera-local weather preset (`Glacial_P`,
     /// `SouthernShelf_P`, `Ice_P`; **UNVERIFIED** host approximation).
     pub fn arctic_blizzard(intensity: f32) -> Self {
-        Self::empty().with_snowfall_intensity(intensity)
+        Self::empty()
+            .with_biome_palette(AmbientBiomePalette::glacial_blizzard())
+            .with_snowfall_intensity(intensity)
     }
 
-    /// Ensures the pre-allocated fixed-capacity blizzard pool is initialized whenever snow weather is active.
+    /// Convenience constructor for the `AshEmber` volcanic/industrial weather preset (`Ash_P`,
+    /// `Boss_Volcano_P`, `CraterLake_P`, `Sanctuary_Hole_P`; **UNVERIFIED** host approximation).
+    pub fn ash_ember(intensity: f32) -> Self {
+        Self::empty()
+            .with_biome_palette(AmbientBiomePalette::volcanic_ash_ember())
+            .with_ash_ember_intensity(intensity)
+    }
+
+    /// Ensures the pre-allocated fixed-capacity weather pools are initialized whenever their mode is active.
     fn sync_blizzard_pool(&mut self) {
         if self.snowfall_intensity > 0.0 {
             if self.blizzard_pool.is_empty() {
                 self.blizzard_pool = build_blizzard_pool();
             }
-            self.wind_state = evaluate_blizzard_wind(self.elapsed, self.snowfall_intensity);
+            self.wind_state = evaluate_blizzard_wind(
+                self.elapsed,
+                self.snowfall_intensity,
+                self.biome_palette.wind_speed_scale,
+            );
         } else {
             self.wind_state = BlizzardWindState::default();
+        }
+        if self.ash_ember_intensity > 0.0 && self.ash_ember_pool.is_empty() {
+            self.ash_ember_pool = build_ash_ember_pool();
+        }
+        if self.dust_motes_enabled && self.dust_pool.is_empty() {
+            self.dust_pool = build_dust_pool();
         }
     }
 
@@ -737,6 +1291,11 @@ impl AmbientVfxState {
         } else {
             0.0
         };
+        let biome_palette = if snowfall_intensity > 0.0 {
+            AmbientBiomePalette::glacial_blizzard()
+        } else {
+            AmbientBiomePalette::sanctuary_sunlit()
+        };
         let mut state = Self {
             emitters: bounded,
             cascade_profiles: DetMap::new(),
@@ -744,9 +1303,19 @@ impl AmbientVfxState {
             elapsed: 0.0,
             dust_motes_enabled,
             snowfall_intensity,
+            ash_ember_intensity: 0.0,
             outdoor_density: 1.0,
+            ads_blend: 0.0,
+            biome_palette,
             wind_state: BlizzardWindState::default(),
             blizzard_pool: Vec::new(),
+            dust_pool: if dust_motes_enabled {
+                build_dust_pool()
+            } else {
+                Vec::new()
+            },
+            ash_ember_pool: Vec::new(),
+            transient_ring: AmbientTransientRing::default(),
         };
         state.sync_blizzard_pool();
         state
@@ -763,8 +1332,9 @@ impl AmbientVfxState {
     ///
     /// Automatically enables arctic snow weather ([`DEFAULT_SNOWFALL_INTENSITY`]) when the scene
     /// contains any cooked [`AmbientEmitterKind::Snowfall`] or [`AmbientEmitterKind::BlowingSnow`] emitter
-    /// or matches an arctic blizzard map preset (`Glacial_P`, `SouthernShelf_P`, `Ice_P`);
-    /// callers may still override via [`Self::with_snowfall_intensity`].
+    /// or matches an arctic blizzard map preset (`Glacial_P`, `SouthernShelf_P`, `Ice_P`), and volcanic
+    /// ash/ember weather for ash biome maps; callers may still override via [`Self::with_snowfall_intensity`]
+    /// or [`Self::with_weather_preset`].
     pub fn from_scene_excluding(defs: &DefStore, scene: &Scene, excluded_levels: &[String]) -> Self {
         let mut counts = AmbientEmitterCounts::default();
         let mut emitters = Vec::new();
@@ -840,6 +1410,14 @@ impl AmbientVfxState {
         let cascade_profiles =
             extract_cooked_cascade_profiles(defs, scene, excluded_levels, &emitters);
         let snowfall_intensity = auto_snowfall_intensity_for_scene(&scene.map, &counts);
+        let biome_palette = AmbientBiomePalette::for_map(&scene.map);
+        let ash_ember_intensity = if snowfall_intensity <= 0.0
+            && biome_palette.preset == AmbientWeatherPreset::AshEmber
+        {
+            0.85
+        } else {
+            0.0
+        };
 
         let mut state = Self {
             emitters,
@@ -848,9 +1426,15 @@ impl AmbientVfxState {
             elapsed: 0.0,
             dust_motes_enabled: true,
             snowfall_intensity,
+            ash_ember_intensity,
             outdoor_density: 1.0,
+            ads_blend: 0.0,
+            biome_palette,
             wind_state: BlizzardWindState::default(),
             blizzard_pool: Vec::new(),
+            dust_pool: build_dust_pool(),
+            ash_ember_pool: Vec::new(),
+            transient_ring: AmbientTransientRing::default(),
         };
         state.sync_blizzard_pool();
         state
@@ -896,15 +1480,38 @@ impl AmbientVfxState {
     /// Enables or disables the camera-local sunlit Pandora dust mote field (when `snowfall_intensity == 0.0`).
     pub fn with_dust_motes(mut self, enabled: bool) -> Self {
         self.dust_motes_enabled = enabled;
+        self.sync_blizzard_pool();
         self
     }
 
-    /// Applies an [`AmbientWeatherPreset`] (`SunlitDust` or `ArcticBlizzard`; **UNVERIFIED**).
-    pub fn with_weather_preset(self, preset: AmbientWeatherPreset) -> Self {
+    /// Sets the map-matched [`AmbientBiomePalette`] (**UNVERIFIED** host calibration).
+    pub fn with_biome_palette(mut self, palette: AmbientBiomePalette) -> Self {
+        self.biome_palette = palette;
+        self.sync_blizzard_pool();
+        self
+    }
+
+    pub fn biome_palette(&self) -> AmbientBiomePalette {
+        self.biome_palette
+    }
+
+    /// Applies an [`AmbientWeatherPreset`] (`SunlitDust`, `ArcticBlizzard`, or `AshEmber`; **UNVERIFIED**).
+    pub fn with_weather_preset(mut self, preset: AmbientWeatherPreset) -> Self {
         match preset {
-            AmbientWeatherPreset::SunlitDust => self.with_snowfall_intensity(0.0),
+            AmbientWeatherPreset::SunlitDust => {
+                self.ash_ember_intensity = 0.0;
+                self.biome_palette = AmbientBiomePalette::sanctuary_sunlit();
+                self.with_snowfall_intensity(0.0)
+            }
             AmbientWeatherPreset::ArcticBlizzard => {
+                self.ash_ember_intensity = 0.0;
+                self.biome_palette = AmbientBiomePalette::glacial_blizzard();
                 self.with_snowfall_intensity(DEFAULT_SNOWFALL_INTENSITY)
+            }
+            AmbientWeatherPreset::AshEmber => {
+                self.snowfall_intensity = 0.0;
+                self.biome_palette = AmbientBiomePalette::volcanic_ash_ember();
+                self.with_ash_ember_intensity(0.85)
             }
         }
     }
@@ -920,8 +1527,30 @@ impl AmbientVfxState {
         } else {
             0.0
         };
+        if self.snowfall_intensity > 0.0 {
+            self.ash_ember_intensity = 0.0;
+        }
         self.sync_blizzard_pool();
         self
+    }
+
+    /// Sets camera-local volcanic / industrial ash & ember intensity in `0.0..=1.0` (active when
+    /// `snowfall_intensity == 0.0`; non-finite inputs clamp to `0.0`; **UNVERIFIED**).
+    pub fn with_ash_ember_intensity(mut self, intensity: f32) -> Self {
+        self.ash_ember_intensity = if intensity.is_finite() {
+            intensity.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if self.ash_ember_intensity > 0.0 {
+            self.snowfall_intensity = 0.0;
+        }
+        self.sync_blizzard_pool();
+        self
+    }
+
+    pub fn ash_ember_intensity(&self) -> f32 {
+        self.ash_ember_intensity
     }
 
     /// Sets indoor/outdoor camera-local weather density modulation in `0.0..=1.0` (`1.0` = full outdoor,
@@ -942,6 +1571,24 @@ impl AmbientVfxState {
         self.outdoor_density
     }
 
+    /// Sets Aim Down Sights blend in `[0.0, 1.0]` so view-filtered ambient collection widens and deepens
+    /// the near-camera crosshair clear-zone during ADS (**UNVERIFIED** host comfort calibration).
+    pub fn with_ads_blend(mut self, ads_blend: f32) -> Self {
+        self.set_ads_blend(ads_blend);
+        self
+    }
+
+    /// Updates Aim Down Sights blend in-place with zero heap allocations.
+    pub fn set_ads_blend(&mut self, ads_blend: f32) {
+        if ads_blend.is_finite() {
+            self.ads_blend = ads_blend.clamp(0.0, 1.0);
+        }
+    }
+
+    pub fn ads_blend(&self) -> f32 {
+        self.ads_blend
+    }
+
     pub fn snowfall_intensity(&self) -> f32 {
         self.snowfall_intensity
     }
@@ -949,6 +1596,8 @@ impl AmbientVfxState {
     pub fn weather_mode(&self) -> AmbientWeatherMode {
         if self.snowfall_intensity > 0.0 {
             AmbientWeatherMode::SnowBlizzard
+        } else if self.ash_ember_intensity > 0.0 {
+            AmbientWeatherMode::AshEmber
         } else {
             AmbientWeatherMode::SunlitDust
         }
@@ -957,6 +1606,8 @@ impl AmbientVfxState {
     pub fn weather_preset(&self) -> AmbientWeatherPreset {
         if self.snowfall_intensity > 0.0 {
             AmbientWeatherPreset::ArcticBlizzard
+        } else if self.ash_ember_intensity > 0.0 {
+            AmbientWeatherPreset::AshEmber
         } else {
             AmbientWeatherPreset::SunlitDust
         }
@@ -977,6 +1628,32 @@ impl AmbientVfxState {
         self.blizzard_pool.len()
     }
 
+    /// Allocated fixed capacity of the pre-allocated sunlit dust mote buffer.
+    pub fn dust_pool_capacity(&self) -> usize {
+        self.dust_pool.capacity()
+    }
+
+    /// Allocated fixed capacity of the pre-allocated volcanic ash/ember buffer.
+    pub fn ash_ember_pool_capacity(&self) -> usize {
+        self.ash_ember_pool.capacity()
+    }
+
+    /// Pushes a transient ambient particle into the inline fixed-capacity ring buffer with zero heap
+    /// allocations (overwrites the oldest slot on wrap; rejects invalid/non-finite entries cleanly).
+    pub fn push_transient_particle(&mut self, particle: AmbientRingParticle) -> bool {
+        self.transient_ring.push(particle)
+    }
+
+    /// Number of live transient particles currently in the inline zero-allocation ring buffer.
+    pub fn transient_ring_len(&self) -> usize {
+        self.transient_ring.len()
+    }
+
+    /// Fixed inline slot capacity of the transient ambient ring buffer (`AMBIENT_TRANSIENT_RING_CAP`).
+    pub const fn transient_ring_capacity(&self) -> usize {
+        AMBIENT_TRANSIENT_RING_CAP
+    }
+
     pub fn emitters(&self) -> &[AmbientEmitter] {
         &self.emitters
     }
@@ -994,7 +1671,11 @@ impl AmbientVfxState {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.emitters.is_empty() && !self.dust_motes_enabled && self.snowfall_intensity <= 0.0
+        self.emitters.is_empty()
+            && !self.dust_motes_enabled
+            && self.snowfall_intensity <= 0.0
+            && self.ash_ember_intensity <= 0.0
+            && self.transient_ring.is_empty()
     }
 
     /// Concise one-line startup log summary for `--play`.
@@ -1037,6 +1718,11 @@ impl AmbientVfxState {
             format!(
                 "ambient vfx: {active} emitters ({detail}) + snow weather ({pct}%: {flakes} flakes, {streaks} streaks, {gusts} gusts)",
             )
+        } else if self.ash_ember_intensity > 0.0 {
+            let pct = (self.ash_ember_intensity * 100.0).round() as u32;
+            format!(
+                "ambient vfx: {active} emitters ({detail}) + ash/ember weather ({pct}%: {AMBIENT_ASH_EMBER_COUNT} motes)",
+            )
         } else {
             format!(
                 "ambient vfx: {active} emitters ({detail}) + {} dust motes",
@@ -1045,8 +1731,9 @@ impl AmbientVfxState {
         }
     }
 
-    /// Deterministically advances ambient animation time and pre-allocated blizzard particle buffers
-    /// in-place by `dt` seconds with **zero heap allocations** (clamped to `0.25 s` and finite-guarded).
+    /// Deterministically advances ambient animation time, pre-allocated weather pools, and inline
+    /// transient ring buffer in-place by `dt` seconds with **zero heap allocations** (clamped to
+    /// `0.25 s` and finite-guarded).
     pub fn step(&mut self, dt: f32) {
         if !dt.is_finite() || dt <= 0.0 {
             return;
@@ -1058,40 +1745,122 @@ impl AmbientVfxState {
         } else {
             0.0
         };
-        if self.snowfall_intensity <= 0.0 || self.blizzard_pool.is_empty() {
-            self.wind_state = BlizzardWindState::default();
-            return;
-        }
-        self.wind_state = evaluate_blizzard_wind(self.elapsed, self.snowfall_intensity);
         let dt_f64 = f64::from(clamped_dt);
-        let intensity = f64::from(self.snowfall_intensity.clamp(0.0, 1.0));
-        let gust_mult = 0.78 + 0.52 * f64::from(self.wind_state.gust_surge);
-        let wind_scale = (0.72 + 0.58 * intensity) * gust_mult;
-        let fall_scale = 0.88 + 0.30 * intensity;
 
-        for p in &mut self.blizzard_pool {
-            let (span_xy, span_z) = p.layer.wrap_spans();
-            let next_x = p.offset[0] + p.base_vel[0] * wind_scale * dt_f64;
-            let next_y = p.offset[1] + p.base_vel[1] * wind_scale * dt_f64;
-            p.offset[0] = if next_x.is_finite() {
-                next_x.rem_euclid(span_xy)
-            } else {
-                0.0
-            };
-            p.offset[1] = if next_y.is_finite() {
-                next_y.rem_euclid(span_xy)
-            } else {
-                0.0
-            };
-            if span_z > 0.0 {
-                let next_z = p.offset[2] + p.base_vel[2] * fall_scale * dt_f64;
-                p.offset[2] = if next_z.is_finite() {
-                    next_z.rem_euclid(span_z)
+        self.transient_ring.step(clamped_dt);
+
+        if self.snowfall_intensity > 0.0 && !self.blizzard_pool.is_empty() {
+            self.wind_state = evaluate_blizzard_wind(
+                self.elapsed,
+                self.snowfall_intensity,
+                self.biome_palette.wind_speed_scale,
+            );
+            let intensity = f64::from(self.snowfall_intensity.clamp(0.0, 1.0));
+            let gust_mult = 0.78 + 0.52 * f64::from(self.wind_state.gust_surge);
+            let speed_scale = f64::from(self.biome_palette.wind_speed_scale.clamp(0.25, 2.0));
+            let wind_scale = (0.72 + 0.58 * intensity) * gust_mult * speed_scale;
+            let fall_scale = 0.88 + 0.30 * intensity;
+
+            for p in &mut self.blizzard_pool {
+                let (span_xy, span_z) = p.layer.wrap_spans();
+                let next_x = p.offset[0] + p.base_vel[0] * wind_scale * dt_f64;
+                let next_y = p.offset[1] + p.base_vel[1] * wind_scale * dt_f64;
+                p.offset[0] = if next_x.is_finite() {
+                    next_x.rem_euclid(span_xy)
                 } else {
                     0.0
                 };
+                p.offset[1] = if next_y.is_finite() {
+                    next_y.rem_euclid(span_xy)
+                } else {
+                    0.0
+                };
+                if span_z > 0.0 {
+                    let next_z = p.offset[2] + p.base_vel[2] * fall_scale * dt_f64;
+                    p.offset[2] = if next_z.is_finite() {
+                        next_z.rem_euclid(span_z)
+                    } else {
+                        0.0
+                    };
+                }
+            }
+        } else {
+            self.wind_state = BlizzardWindState::default();
+            if self.ash_ember_intensity > 0.0 && !self.ash_ember_pool.is_empty() {
+                let ash_scale = 0.65 + 0.55 * f64::from(self.ash_ember_intensity.clamp(0.0, 1.0));
+                for p in &mut self.ash_ember_pool {
+                    let nx = p.offset[0] + p.base_vel[0] * ash_scale * dt_f64;
+                    let ny = p.offset[1] + p.base_vel[1] * ash_scale * dt_f64;
+                    let nz = p.offset[2] + p.base_vel[2] * ash_scale * dt_f64;
+                    p.offset[0] = if nx.is_finite() { nx.rem_euclid(DUST_BOX_XY) } else { 0.0 };
+                    p.offset[1] = if ny.is_finite() { ny.rem_euclid(DUST_BOX_XY) } else { 0.0 };
+                    p.offset[2] = if nz.is_finite() { nz.rem_euclid(DUST_BOX_Z) } else { 0.0 };
+                }
+            } else if self.dust_motes_enabled && !self.dust_pool.is_empty() {
+                for p in &mut self.dust_pool {
+                    let nx = p.offset[0] + p.base_vel[0] * dt_f64;
+                    let ny = p.offset[1] + p.base_vel[1] * dt_f64;
+                    let nz = p.offset[2] + p.base_vel[2] * dt_f64;
+                    p.offset[0] = if nx.is_finite() { nx.rem_euclid(DUST_BOX_XY) } else { 0.0 };
+                    p.offset[1] = if ny.is_finite() { ny.rem_euclid(DUST_BOX_XY) } else { 0.0 };
+                    p.offset[2] = if nz.is_finite() { nz.rem_euclid(DUST_BOX_Z) } else { 0.0 };
+                }
             }
         }
+    }
+
+    /// Zero-allocation stack-buffered emitter distance & optional frustum prioritization.
+    fn prioritize_emitters_stack(
+        &self,
+        cam: [f64; 3],
+        view: Option<&CameraViewFilter>,
+        limit: usize,
+        out_indices: &mut [usize; MAX_AMBIENT_EMITTERS],
+    ) -> usize {
+        if self.emitters.is_empty() || limit == 0 {
+            return 0;
+        }
+        let mut pairs = [(0.0_f64, 0_usize); MAX_AMBIENT_EMITTERS];
+        let mut count = 0usize;
+        for (idx, em) in self.emitters.iter().enumerate() {
+            if count >= MAX_AMBIENT_EMITTERS {
+                break;
+            }
+            let dx = f64::from(em.location[0]) - cam[0];
+            let dy = f64::from(em.location[1]) - cam[1];
+            let dz = f64::from(em.location[2]) - cam[2];
+            let d2 = dx * dx + dy * dy + dz * dz;
+            if !d2.is_finite() {
+                continue;
+            }
+            let (max_d, bound_r) = match em.kind {
+                AmbientEmitterKind::ChimneySmoke
+                | AmbientEmitterKind::HologramBeam
+                | AmbientEmitterKind::Snowfall
+                | AmbientEmitterKind::BlowingSnow => (SKYLINE_EMITTER_MAX_DIST, 380.0_f32),
+                AmbientEmitterKind::FireFlame => (FIRE_EMITTER_MAX_DIST, 240.0_f32),
+                AmbientEmitterKind::SteamVent
+                | AmbientEmitterKind::ElectricSpark
+                | AmbientEmitterKind::AmbientDust
+                | AmbientEmitterKind::Drip => (LOCAL_EMITTER_MAX_DIST, 220.0_f32),
+            };
+            if d2 > max_d * max_d {
+                continue;
+            }
+            if let Some(vf) = view
+                && !is_in_view_frustum(em.location, bound_r * em.scale.max(1.0), vf)
+            {
+                continue;
+            }
+            pairs[count] = (d2, idx);
+            count += 1;
+        }
+        pairs[..count].sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let take_n = count.min(limit);
+        for i in 0..take_n {
+            out_indices[i] = pairs[i].1;
+        }
+        take_n
     }
 
     /// Returns indices of up to `limit` in-range active world emitters sorted closest-first to `camera_pos`
@@ -1106,46 +1875,15 @@ impl AmbientVfxState {
             f64::from(camera_pos[1]),
             f64::from(camera_pos[2]),
         ];
-        let mut near: Vec<(f64, usize)> = self
-            .emitters
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, em)| {
-                let dx = f64::from(em.location[0]) - cam[0];
-                let dy = f64::from(em.location[1]) - cam[1];
-                let dz = f64::from(em.location[2]) - cam[2];
-                let d2 = dx * dx + dy * dy + dz * dz;
-                if !d2.is_finite() {
-                    return None;
-                }
-                let max_d = match em.kind {
-                    AmbientEmitterKind::ChimneySmoke
-                    | AmbientEmitterKind::HologramBeam
-                    | AmbientEmitterKind::Snowfall
-                    | AmbientEmitterKind::BlowingSnow => SKYLINE_EMITTER_MAX_DIST,
-                    AmbientEmitterKind::FireFlame => FIRE_EMITTER_MAX_DIST,
-                    AmbientEmitterKind::SteamVent
-                    | AmbientEmitterKind::ElectricSpark
-                    | AmbientEmitterKind::AmbientDust
-                    | AmbientEmitterKind::Drip => LOCAL_EMITTER_MAX_DIST,
-                };
-                (d2 <= max_d * max_d).then_some((d2, idx))
-            })
-            .collect();
-
-        near.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        near.truncate(limit);
-        near.into_iter().map(|(_, idx)| idx).collect()
+        let mut stack_buf = [0usize; MAX_AMBIENT_EMITTERS];
+        let n = self.prioritize_emitters_stack(cam, None, limit, &mut stack_buf);
+        stack_buf[..n].to_vec()
     }
 
-    /// Evaluates active ambient particles around `camera_pos` (uu) into caller-supplied reusable buffers
-    /// `alpha_quads` and `additive_quads`, strictly bounded by `MAX_AMBIENT_QUADS`.
-    ///
-    /// Clears both destination vectors without shrinking their capacity, and sorts `alpha_quads`
-    /// deterministically back-to-front by distance from `camera_pos`.
-    pub fn collect_quads_into(
+    fn collect_quads_internal(
         &self,
         camera_pos: [f32; 3],
+        view: Option<&CameraViewFilter>,
         alpha_quads: &mut Vec<AmbientQuad>,
         additive_quads: &mut Vec<AmbientQuad>,
     ) {
@@ -1160,31 +1898,61 @@ impl AmbientVfxState {
             f64::from(camera_pos[2]),
         ];
 
-        // Reserve space for biome-aware camera-local weather first (arctic snowfall streaks + crystals +
-        // wind gusts when snowfall_intensity > 0.0, or warm sunlit Pandora dust motes when 0.0),
-        // then split remaining budget cleanly across nearest active world emitters.
+        // 1. Biome-aware camera-local weather (strictly obeying crosshair clear-zone + view frustum
+        //    when `view` is supplied so snow never white-outs hip or ADS sights).
         if self.snowfall_intensity > 0.0 {
             let rem = MAX_AMBIENT_QUADS.saturating_sub(alpha_quads.len() + additive_quads.len());
             emit_camera_blizzard(
                 &self.blizzard_pool,
                 &self.wind_state,
+                &self.biome_palette,
                 cam,
+                view,
                 self.elapsed,
                 self.snowfall_intensity,
                 self.outdoor_density,
                 rem,
                 alpha_quads,
             );
+        } else if self.ash_ember_intensity > 0.0 {
+            let rem = MAX_AMBIENT_QUADS.saturating_sub(alpha_quads.len() + additive_quads.len());
+            emit_camera_ash_embers(
+                &self.ash_ember_pool,
+                &self.biome_palette,
+                cam,
+                view,
+                self.elapsed,
+                self.ash_ember_intensity,
+                self.outdoor_density,
+                rem,
+                alpha_quads,
+                additive_quads,
+            );
         } else if self.dust_motes_enabled {
-            emit_sunlit_dust_motes(cam, self.elapsed, self.outdoor_density, additive_quads);
+            emit_sunlit_dust_motes(
+                &self.dust_pool,
+                &self.biome_palette,
+                cam,
+                view,
+                self.elapsed,
+                self.outdoor_density,
+                additive_quads,
+            );
         }
 
-        // Order all retained emitters by camera distance (deterministic tie-break on index) and evaluate
-        // the closest MAX_ACTIVE_EMITTERS_PER_FRAME so nearby vents/sparks/projectors always take priority
-        // under the strict MAX_AMBIENT_QUADS budget.
-        let near_emitters = self.prioritized_emitters_near(camera_pos, MAX_ACTIVE_EMITTERS_PER_FRAME);
+        // 2. Inline fixed-capacity transient ambient ring buffer (zero heap allocations).
+        if !self.transient_ring.is_empty() {
+            let rem = MAX_AMBIENT_QUADS.saturating_sub(alpha_quads.len() + additive_quads.len());
+            emit_transient_ring(&self.transient_ring, cam, view, rem, alpha_quads, additive_quads);
+        }
 
-        for idx in near_emitters {
+        // 3. Zero-allocation stack-sorted world emitters prioritized closest-first (and frustum-filtered
+        //    when `view` is provided) so camera turns never allocate or stutter.
+        let mut near_stack = [0usize; MAX_AMBIENT_EMITTERS];
+        let near_count =
+            self.prioritize_emitters_stack(cam, view, MAX_ACTIVE_EMITTERS_PER_FRAME, &mut near_stack);
+
+        for &idx in &near_stack[..near_count] {
             let total_now = alpha_quads.len() + additive_quads.len();
             if total_now >= MAX_AMBIENT_QUADS {
                 break;
@@ -1237,6 +2005,50 @@ impl AmbientVfxState {
                 .total_cmp(&a.dist_sq)
                 .then_with(|| a.phase.total_cmp(&b.phase))
         });
+    }
+
+    /// Evaluates active ambient particles around `camera_pos` (uu) into caller-supplied reusable buffers
+    /// `alpha_quads` and `additive_quads`, strictly bounded by `MAX_AMBIENT_QUADS`, with **zero heap
+    /// allocations** when caller buffers hold sufficient capacity.
+    ///
+    /// Clears both destination vectors without shrinking their capacity, and sorts `alpha_quads`
+    /// deterministically back-to-front by distance from `camera_pos`.
+    pub fn collect_quads_into(
+        &self,
+        camera_pos: [f32; 3],
+        alpha_quads: &mut Vec<AmbientQuad>,
+        additive_quads: &mut Vec<AmbientQuad>,
+    ) {
+        self.collect_quads_internal(camera_pos, None, alpha_quads, additive_quads);
+    }
+
+    /// View-frustum & crosshair-clear-zone filtered variant of [`Self::collect_quads_into`] with **zero
+    /// heap allocations** when caller buffers hold sufficient capacity.
+    ///
+    /// Culls behind-camera ambient particles and smoothly clears camera-local snow/dust/ash away from the
+    /// near-camera crosshair cone (widened & deepened when `view.ads_blend > 0.0`) so snow never white-outs
+    /// hip reticles or ADS sights (**UNVERIFIED** host comfort & budget calibration).
+    pub fn collect_quads_for_view_into(
+        &self,
+        view: &CameraViewFilter,
+        alpha_quads: &mut Vec<AmbientQuad>,
+        additive_quads: &mut Vec<AmbientQuad>,
+    ) {
+        self.collect_quads_internal(view.position, Some(view), alpha_quads, additive_quads);
+    }
+
+    /// View-frustum & crosshair-clear-zone filtered variant of [`Self::collect_quads`].
+    pub fn collect_quads_for_view(
+        &self,
+        view: &CameraViewFilter,
+    ) -> (Vec<AmbientQuad>, Vec<AmbientQuad>) {
+        if !view.position.iter().all(|v| v.is_finite()) || self.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let mut alpha_quads: Vec<AmbientQuad> = Vec::with_capacity(320);
+        let mut additive_quads: Vec<AmbientQuad> = Vec::with_capacity(192);
+        self.collect_quads_for_view_into(view, &mut alpha_quads, &mut additive_quads);
+        (alpha_quads, additive_quads)
     }
 
     /// Evaluates active ambient particles around `camera_pos` (uu) into strictly bounded
@@ -2707,10 +3519,13 @@ fn wrap_toroidal(coord: f64, center: f64, span: f64) -> f64 {
 }
 
 /// Emits a strictly bounded camera-local field of [`AMBIENT_DUST_MOTE_COUNT`] warm sunlit Pandora dust motes
-/// wrapped toroidally in world space so moving through Sanctuary exhibits natural 3D parallax while fading
-/// smoothly inside `150..260 uu` and beyond `720..900 uu`, modulated by `outdoor_density` (**UNVERIFIED**).
+/// from the pre-allocated `pool`, wrapped toroidally in world space so moving through Sanctuary exhibits
+/// natural 3D parallax while honoring near/far shells, view frustum, and crosshair clear-zone (**UNVERIFIED**).
 fn emit_sunlit_dust_motes(
+    pool: &[DustMoteParticle],
+    palette: &AmbientBiomePalette,
     cam: [f64; 3],
+    view: Option<&CameraViewFilter>,
     elapsed: f32,
     outdoor_density: f32,
     out: &mut Vec<AmbientQuad>,
@@ -2720,32 +3535,33 @@ fn emit_sunlit_dust_motes(
     } else {
         1.0
     };
-    if density <= 0.001 {
+    if density <= 0.001 || pool.is_empty() {
         return;
     }
     let t = f64::from(elapsed);
+    let base_rgb = palette.dust_rgb;
 
-    for i in 0..AMBIENT_DUST_MOTE_COUNT {
-        let seed = 0x5A4C_7001_u32.wrapping_add((i as u32).wrapping_mul(0x9E37_79B9));
-        let base_x = hash_unit(seed, 1) * DUST_BOX_XY;
-        let base_y = hash_unit(seed, 2) * DUST_BOX_XY;
-        let base_z = hash_unit(seed, 3) * DUST_BOX_Z;
+    for p in pool {
+        let sway_x = sin_f64(t * p.sway_freq[0] + p.phase_offset) * p.sway_amp[0];
+        let sway_y = cos_f64(t * p.sway_freq[1] + p.phase_offset * 1.13) * p.sway_amp[1];
+        let sway_z = sin_f64(t * p.sway_freq[2] + p.phase_offset * 0.87) * p.sway_amp[2];
 
-        // Gentle sunlit thermal drift in world space.
-        let drift_x = t * (8.0 + hash_unit(seed, 4) * 10.0)
-            + sin_f64(t * (0.45 + hash_unit(seed, 5) * 0.35) + hash_unit(seed, 6) * 6.28) * 18.0;
-        let drift_y = t * (3.5 + (hash_unit(seed, 7) - 0.5) * 9.0)
-            + cos_f64(t * (0.40 + hash_unit(seed, 8) * 0.35) + hash_unit(seed, 9) * 6.28) * 16.0;
-        let drift_z = t * (4.0 + hash_unit(seed, 10) * 6.0)
-            + sin_f64(t * 0.55 + hash_unit(seed, 11) * 6.28) * 12.0;
-
-        let wx = wrap_toroidal(base_x + drift_x, cam[0], DUST_BOX_XY);
-        let wy = wrap_toroidal(base_y + drift_y, cam[1], DUST_BOX_XY);
-        let wz = wrap_toroidal(base_z + drift_z, cam[2], DUST_BOX_Z);
+        let wx = wrap_toroidal(p.offset[0] + sway_x, cam[0], DUST_BOX_XY);
+        let wy = wrap_toroidal(p.offset[1] + sway_y, cam[1], DUST_BOX_XY);
+        let wz = wrap_toroidal(p.offset[2] + sway_z, cam[2], DUST_BOX_Z);
 
         let pos = [wx as f32, wy as f32, wz as f32];
+        if let Some(vf) = view
+            && !is_in_view_frustum(pos, p.half_size * 2.0, vf)
+        {
+            continue;
+        }
         let dist = sqrt_f64(dist_sq_3(pos, cam));
         if dist <= f64::from(DUST_MOTE_MIN_DIST) || dist >= f64::from(DUST_MOTE_MAX_DIST) {
+            continue;
+        }
+        let crosshair_fade = view.map_or(1.0_f64, |vf| f64::from(evaluate_crosshair_clear_factor(pos, vf)));
+        if crosshair_fade <= 0.005 {
             continue;
         }
         let near_fade = smoothstep_f64(
@@ -2759,29 +3575,194 @@ fn emit_sunlit_dust_motes(
                 f64::from(DUST_MOTE_MAX_DIST),
                 dist,
             );
-        let twinkle = 0.62 + 0.38 * sin_f64(t * (1.2 + hash_unit(seed, 12) * 1.6) + hash_unit(seed, 13) * 6.28);
-        let alpha = (0.32 * near_fade * far_fade * twinkle * density) as f32;
+        let twinkle = 0.62 + 0.38 * sin_f64(t * p.twinkle_freq + p.phase_offset);
+        let alpha = (0.32 * near_fade * far_fade * twinkle * density * crosshair_fade) as f32;
         if alpha <= 0.005 {
             continue;
         }
-        let half_size = (1.35 + hash_unit(seed, 14) * 1.45) as f32;
-        // Warm Pandora sunlight gold; slightly > 1.0 so sparkling motes catch soft HDR bloom.
-        let warmth = hash_unit(seed, 15) as f32;
+        // Warm Pandora sunlight gold modulated by biome dust tint; strictly R > G > B.
+        let warmth = p.warmth;
         let color = [
-            1.38 + 0.25 * warmth,
-            1.06 + 0.16 * warmth,
-            0.62 + 0.14 * (1.0 - warmth),
+            base_rgb[0] * (0.93 + 0.17 * warmth),
+            base_rgb[1] * (0.93 + 0.14 * warmth),
+            base_rgb[2] * (0.91 + 0.21 * (1.0 - warmth)),
             alpha,
         ];
         push_ambient_quad(
             out,
             pos,
-            half_size,
+            p.half_size,
             0.0,
             color,
             AmbientQuadShape::DustMote,
             AmbientBlend::Additive,
-            (t * 0.9 + hash_unit(seed, 16) * 6.28) as f32,
+            (t * 0.9 + p.phase_offset) as f32,
+            cam,
+        );
+    }
+}
+
+/// Emits volcanic / industrial ash flakes (alpha-blended, strictly above non-black safety floor) and
+/// rising glowing ember sparks (additive HDR) from the pre-allocated fixed-capacity `pool`, honoring
+/// the view frustum and near-camera crosshair clear-zone (**UNVERIFIED** host approximation).
+#[allow(clippy::too_many_arguments)]
+fn emit_camera_ash_embers(
+    pool: &[AshEmberParticle],
+    palette: &AmbientBiomePalette,
+    cam: [f64; 3],
+    view: Option<&CameraViewFilter>,
+    elapsed: f32,
+    ash_ember_intensity: f32,
+    outdoor_density: f32,
+    max_quads: usize,
+    alpha_out: &mut Vec<AmbientQuad>,
+    additive_out: &mut Vec<AmbientQuad>,
+) {
+    let density = if outdoor_density.is_finite() {
+        f64::from(outdoor_density.clamp(0.0, 1.0))
+    } else {
+        1.0
+    };
+    let intensity = if ash_ember_intensity.is_finite() {
+        f64::from(ash_ember_intensity.clamp(0.0, 1.0))
+    } else {
+        0.0
+    };
+    if density <= 0.001 || intensity <= 0.0 || pool.is_empty() || max_quads == 0 {
+        return;
+    }
+    let t = f64::from(elapsed);
+    let start_total = alpha_out.len() + additive_out.len();
+    let keepout_xy = f64::from(SNOW_NEAR_KEEPOUT_XY);
+
+    for p in pool {
+        if (alpha_out.len() + additive_out.len()).saturating_sub(start_total) >= max_quads {
+            return;
+        }
+        let osc = t * p.sway_freq + p.phase_offset;
+        let wx = wrap_toroidal(p.offset[0] + sin_f64(osc) * p.sway_amp, cam[0], DUST_BOX_XY);
+        let wy = wrap_toroidal(p.offset[1] + cos_f64(osc * 0.9) * p.sway_amp, cam[1], DUST_BOX_XY);
+        let wz = wrap_toroidal(p.offset[2] + sin_f64(osc * 0.65) * 10.0, cam[2], DUST_BOX_Z);
+        let pos = [wx as f32, wy as f32, wz as f32];
+        if let Some(vf) = view
+            && !is_in_view_frustum(pos, p.half_size * 2.0, vf)
+        {
+            continue;
+        }
+        let dx = f64::from(pos[0]) - cam[0];
+        let dy = f64::from(pos[1]) - cam[1];
+        let dz = f64::from(pos[2]) - cam[2];
+        let dist_xy = sqrt_f64(dx * dx + dy * dy);
+        let dist = sqrt_f64(dx * dx + dy * dy + dz * dz);
+        if !dist_xy.is_finite()
+            || !dist.is_finite()
+            || dist_xy <= keepout_xy
+            || dist <= f64::from(DUST_MOTE_MIN_DIST)
+            || dist >= f64::from(DUST_MOTE_MAX_DIST)
+        {
+            continue;
+        }
+        let crosshair_fade = view.map_or(1.0_f64, |vf| f64::from(evaluate_crosshair_clear_factor(pos, vf)));
+        if crosshair_fade <= 0.005 {
+            continue;
+        }
+        let near_fade = smoothstep_f64(f64::from(DUST_MOTE_MIN_DIST), f64::from(DUST_MOTE_FADE_IN_DIST), dist);
+        let far_fade = 1.0
+            - smoothstep_f64(f64::from(DUST_MOTE_FADE_OUT_DIST), f64::from(DUST_MOTE_MAX_DIST), dist);
+        if p.is_ember {
+            let glow = 0.70 + 0.30 * sin_f64(t * 3.1 + p.phase_offset);
+            let alpha = ((0.55 + 0.35 * intensity) * near_fade * far_fade * glow * density * crosshair_fade) as f32;
+            if alpha <= 0.008 {
+                continue;
+            }
+            let e_rgb = palette.ember_rgb;
+            let shift = 1.0 + p.tint_var * 0.16;
+            push_ambient_quad(
+                additive_out,
+                pos,
+                p.half_size,
+                0.0,
+                [
+                    (e_rgb[0] * shift).clamp(0.5, 4.0),
+                    (e_rgb[1] * shift).clamp(0.2, 4.0),
+                    (e_rgb[2] * shift).clamp(0.05, 4.0),
+                    alpha.clamp(0.0, 1.0),
+                ],
+                AmbientQuadShape::Spark,
+                AmbientBlend::Additive,
+                (t * 1.4 + p.phase_offset) as f32,
+                cam,
+            );
+        } else {
+            let alpha = ((0.30 + 0.24 * intensity) * near_fade * far_fade * density * crosshair_fade) as f32;
+            if alpha <= 0.006 {
+                continue;
+            }
+            let a_rgb = palette.ash_rgb;
+            let v = 1.0 + p.tint_var * 0.20;
+            push_ambient_quad(
+                alpha_out,
+                pos,
+                p.half_size,
+                (p.phase_offset + t * (p.tint_var as f64) * 2.2) as f32,
+                [
+                    (a_rgb[0] * v).clamp(0.14, 0.55),
+                    (a_rgb[1] * v).clamp(0.14, 0.55),
+                    (a_rgb[2] * v).clamp(0.14, 0.55),
+                    alpha.clamp(0.0, 0.55),
+                ],
+                AmbientQuadShape::SmokeWisp,
+                AmbientBlend::Alpha,
+                (t * 0.85 + p.phase_offset) as f32,
+                cam,
+            );
+        }
+    }
+}
+
+/// Emits live particles from the inline fixed-capacity [`AmbientTransientRing`] with zero heap allocations.
+fn emit_transient_ring(
+    ring: &AmbientTransientRing,
+    cam: [f64; 3],
+    view: Option<&CameraViewFilter>,
+    max_quads: usize,
+    alpha_out: &mut Vec<AmbientQuad>,
+    additive_out: &mut Vec<AmbientQuad>,
+) {
+    if max_quads == 0 {
+        return;
+    }
+    let start_total = alpha_out.len() + additive_out.len();
+    for p in ring.iter_oldest_first() {
+        if (alpha_out.len() + additive_out.len()).saturating_sub(start_total) >= max_quads {
+            break;
+        }
+        if let Some(vf) = view
+            && !is_in_view_frustum(p.position, p.half_size * 2.0, vf)
+        {
+            continue;
+        }
+        let u = (p.age / p.duration).clamp(0.0, 1.0);
+        let fade_in = (u / 0.14).clamp(0.0, 1.0);
+        let fade_out = (1.0 - u) * (1.0 - u * 0.35);
+        let crosshair_fade = view.map_or(1.0_f32, |vf| evaluate_crosshair_clear_factor(p.position, vf));
+        let alpha = (p.color[3] * fade_in * fade_out * crosshair_fade).clamp(0.0, 1.0);
+        if alpha <= 0.004 {
+            continue;
+        }
+        let dst = match p.blend {
+            AmbientBlend::Alpha => &mut *alpha_out,
+            AmbientBlend::Additive => &mut *additive_out,
+        };
+        push_ambient_quad(
+            dst,
+            p.position,
+            p.half_size,
+            p.roll_rad,
+            [p.color[0], p.color[1], p.color[2], alpha],
+            p.shape,
+            p.blend,
+            u,
             cam,
         );
     }
@@ -2794,13 +3775,16 @@ fn emit_sunlit_dust_motes(
 /// 4. Sweeping low-altitude icy spindrift wind gusts (`WindGust`)
 ///
 /// Every emitted quad strictly honors the horizontal camera near-keepout cylinder
-/// (`dist_xy > SNOW_NEAR_KEEPOUT_XY`) so snowfall never clips the crosshair or weapon viewmodel
+/// (`dist_xy > SNOW_NEAR_KEEPOUT_XY`), plus the view-frustum cone and near-camera crosshair / ADS
+/// clear-zone when `view` is supplied so snowfall never white-outs hip reticles or ADS sights
 /// (**UNVERIFIED** host approximation).
 #[allow(clippy::too_many_arguments)]
 fn emit_camera_blizzard(
     pool: &[BlizzardParticle],
     wind: &BlizzardWindState,
+    palette: &AmbientBiomePalette,
     cam: [f64; 3],
+    view: Option<&CameraViewFilter>,
     elapsed: f32,
     snowfall_intensity: f32,
     outdoor_density: f32,
@@ -2870,6 +3854,11 @@ fn emit_camera_blizzard(
             if !pos.iter().all(|v| v.is_finite()) {
                 continue;
             }
+            if let Some(vf) = view
+                && !is_in_view_frustum(pos, p.base_half_size * 1.5, vf)
+            {
+                continue;
+            }
             let dx = f64::from(pos[0]) - cam[0];
             let dy = f64::from(pos[1]) - cam[1];
             let dz = f64::from(pos[2]) - cam[2];
@@ -2880,6 +3869,11 @@ fn emit_camera_blizzard(
             let dist_sq = dx * dx + dy * dy + dz * dz;
             let dist = sqrt_f64(dist_sq);
             if !dist.is_finite() {
+                continue;
+            }
+            let crosshair_fade =
+                view.map_or(1.0_f64, |vf| f64::from(evaluate_crosshair_clear_factor(pos, vf)));
+            if crosshair_fade <= 0.005 {
                 continue;
             }
             let cyl_fade = smoothstep_f64(keepout_xy, keepout_fade_end, dist_xy);
@@ -2908,7 +3902,8 @@ fn emit_camera_blizzard(
                         * cyl_fade
                         * far_fade
                         * glint
-                        * density) as f32;
+                        * density
+                        * crosshair_fade) as f32;
                     if alpha <= 0.005 {
                         continue;
                     }
@@ -2955,15 +3950,17 @@ fn emit_camera_blizzard(
                         * cyl_fade
                         * far_fade
                         * glint
-                        * density) as f32;
+                        * density
+                        * crosshair_fade) as f32;
                     if alpha <= 0.005 {
                         continue;
                     }
                     let ice = p.tint_var * 0.08;
+                    let snow_base = palette.snow_rgb;
                     let color = [
-                        (0.74 + ice).clamp(0.66, 0.82),
-                        (0.84 + ice * 0.8).clamp(0.78, 0.90),
-                        (0.96 - ice * 0.4).clamp(0.92, 0.98),
+                        (snow_base[0] * 0.985 + ice).clamp(0.66, 0.82),
+                        (snow_base[1] * 0.935 + ice * 0.8).clamp(0.78, 0.90),
+                        (snow_base[2] * 0.960 - ice * 0.4).clamp(0.92, 0.98),
                         alpha.clamp(0.0, 1.0),
                     ];
                     let roll = (p.phase_offset + t * (p.tint_var as f64) * 2.0) as f32;
@@ -3004,7 +4001,8 @@ fn emit_camera_blizzard(
                         * far_fade
                         * gust_boost
                         * shimmer
-                        * density) as f32;
+                        * density
+                        * crosshair_fade) as f32;
                     if alpha <= 0.005 {
                         continue;
                     }
@@ -3056,7 +4054,8 @@ fn emit_camera_blizzard(
                         * cyl_fade
                         * far_fade
                         * surge
-                        * density) as f32;
+                        * density
+                        * crosshair_fade) as f32;
                     if alpha <= 0.004 {
                         continue;
                     }
@@ -3064,10 +4063,11 @@ fn emit_camera_blizzard(
                         (p.base_half_size * (0.88 + 0.18 * (intensity as f32))).clamp(42.0, 98.0);
                     let roll = (-0.12 - 0.14 * wind.gust_surge + p.tint_var * 0.22) as f32;
                     let shade = p.tint_var * 0.08;
+                    let gust_base = palette.wind_gust_rgb;
                     let color = [
-                        (0.46 + shade * 0.7).clamp(0.38, 0.54),
-                        (0.63 + shade * 0.8).clamp(0.56, 0.70),
-                        (0.87 + shade * 0.6).clamp(0.82, 0.92),
+                        (gust_base[0] + shade * 0.7).clamp(0.38, 0.54),
+                        (gust_base[1] + shade * 0.8).clamp(0.56, 0.70),
+                        (gust_base[2] + shade * 0.6).clamp(0.82, 0.92),
                         alpha.clamp(0.0, 0.28),
                     ];
                     push_ambient_quad(
@@ -5047,5 +6047,173 @@ mod tests {
         assert!(!alpha.is_empty(), "expected visible steam/smoke wisps near Sanctuary plaza");
         assert!(!add.is_empty(), "expected visible dust motes / sparks near Sanctuary plaza");
         assert!(alpha.len() + add.len() <= MAX_AMBIENT_QUADS);
+    }
+
+    #[test]
+    fn biome_palettes_and_ash_ember_preset_match_cooked_biomes_with_zero_alloc_step() {
+        let glacial = AmbientBiomePalette::for_map("Glacial_P");
+        let ice = AmbientBiomePalette::for_map("Ice_P");
+        let sanctuary = AmbientBiomePalette::for_map("Sanctuary_P");
+        let volcano = AmbientBiomePalette::for_map("Boss_Volcano_P");
+        let ash = AmbientBiomePalette::for_map("Ash_P.upk");
+
+        assert_eq!(glacial.preset, AmbientWeatherPreset::ArcticBlizzard);
+        assert_eq!(ice.preset, AmbientWeatherPreset::ArcticBlizzard);
+        assert_eq!(sanctuary.preset, AmbientWeatherPreset::SunlitDust);
+        assert_eq!(volcano.preset, AmbientWeatherPreset::AshEmber);
+        assert_eq!(ash.preset, AmbientWeatherPreset::AshEmber);
+
+        // Glacial_P carries cooked [0.75, 0.90, 1.00] snow tint and stronger wind than calmer Ice_P.
+        assert_eq!(glacial.snow_rgb, COOKED_GLACIAL_SNOW_FLAKE_RGB);
+        assert!(glacial.wind_speed_scale > ice.wind_speed_scale);
+
+        // AshEmber weather preset allocates fixed pool once and steps in-place with zero reallocation.
+        let mut ash_state = AmbientVfxState::ash_ember(0.90);
+        assert_eq!(ash_state.weather_mode(), AmbientWeatherMode::AshEmber);
+        assert_eq!(ash_state.weather_preset(), AmbientWeatherPreset::AshEmber);
+        let init_cap = ash_state.ash_ember_pool_capacity();
+        let init_ptr = ash_state.ash_ember_pool.as_ptr();
+        assert!(init_cap >= AMBIENT_ASH_EMBER_COUNT);
+        for _ in 0..80 {
+            ash_state.step(0.05);
+            assert_eq!(ash_state.ash_ember_pool_capacity(), init_cap);
+            assert_eq!(ash_state.ash_ember_pool.as_ptr(), init_ptr);
+        }
+        let (alpha, add) = ash_state.collect_quads([0.0, 0.0, 65.0]);
+        assert!(!alpha.is_empty(), "expected drifting volcanic ash flakes in alpha stream");
+        assert!(!add.is_empty(), "expected rising glowing embers in additive stream");
+        for q in &alpha {
+            let peak = q.color[0].max(q.color[1]).max(q.color[2]);
+            assert!(peak >= 0.14, "ash flake must honor non-black floor, got {:?}", q.color);
+        }
+        for q in &add {
+            assert_eq!(q.shape, AmbientQuadShape::Spark);
+            assert!(q.color[0] > q.color[1] && q.color[1] > q.color[2], "ember must be warm orange: {:?}", q.color);
+        }
+    }
+
+    #[test]
+    fn crosshair_clear_zone_clears_hip_and_ads_sightlines_and_frustum_culls_behind_camera() {
+        let cam = [0.0_f32, 0.0, 65.0];
+        let hip_view = CameraViewFilter::from_camera_basis(cam, [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+        let ads_view = hip_view.with_ads_blend(1.0);
+        assert!((hip_view.forward[0] - 1.0).abs() < 1e-5);
+
+        // Directly on the crosshair inside hip clear depth -> strictly 0.0 opacity.
+        assert_eq!(evaluate_crosshair_clear_factor([120.0, 0.0, 65.0], &hip_view), 0.0);
+        // Beyond hip clear depth (260 uu) -> hip stays 1.0, while ADS (420 uu clear depth) still clears it to 0.0!
+        assert_eq!(evaluate_crosshair_clear_factor([260.0, 0.0, 65.0], &hip_view), 1.0);
+        assert_eq!(evaluate_crosshair_clear_factor([260.0, 0.0, 65.0], &ads_view), 0.0);
+        // Far peripheral snow (60 deg off-axis) stays completely visible even during ADS.
+        let peripheral_hip = evaluate_crosshair_clear_factor([140.0, 240.0, 65.0], &hip_view);
+        let peripheral_ads = evaluate_crosshair_clear_factor([140.0, 240.0, 65.0], &ads_view);
+        assert!((peripheral_hip - 1.0).abs() < 1e-5, "peripheral hip={peripheral_hip:?}");
+        assert!((peripheral_ads - 1.0).abs() < 1e-5, "peripheral ads={peripheral_ads:?}");
+
+        // View frustum keeps forward targets and culls behind-camera targets.
+        assert!(is_in_view_frustum([200.0, 0.0, 65.0], 8.0, &hip_view));
+        assert!(!is_in_view_frustum([-200.0, 0.0, 65.0], 8.0, &hip_view));
+
+        // Collect blizzard quads across hip and ADS views: zero quads inside the ADS inner clear cone,
+        // zero quads behind the camera, and peripheral snow still renders cleanly.
+        let mut blizzard = AmbientVfxState::arctic_blizzard(1.0);
+        blizzard.step(0.45);
+        let (omni_alpha, _) = blizzard.collect_quads(cam);
+        let (hip_alpha, _) = blizzard.collect_quads_for_view(&hip_view);
+        let (ads_alpha, _) = blizzard.collect_quads_for_view(&ads_view);
+
+        assert!(!hip_alpha.is_empty(), "hip blizzard must still show peripheral snowfall");
+        assert!(!ads_alpha.is_empty(), "ADS blizzard must still show outer peripheral snowfall");
+        assert!(
+            hip_alpha.len() < omni_alpha.len(),
+            "view frustum culling must reduce behind-camera blizzard load: hip={:?} omni={:?}",
+            hip_alpha.len(),
+            omni_alpha.len()
+        );
+        for q in &ads_alpha {
+            let dx = f64::from(q.position[0]) - f64::from(cam[0]);
+            let dy = f64::from(q.position[1]) - f64::from(cam[1]);
+            let dz = f64::from(q.position[2]) - f64::from(cam[2]);
+            let dist = sqrt_f64(dx * dx + dy * dy + dz * dz);
+            let cos_ang = dx / dist.max(1e-6);
+            assert!(
+                !(dist < f64::from(CROSSHAIR_CLEAR_DIST_ADS_UU) * 0.72
+                    && cos_ang >= f64::from(CROSSHAIR_CLEAR_INNER_COS_ADS)),
+                "ADS crosshair inner clear-zone breached at dist={dist:?} cos_ang={cos_ang:?}"
+            );
+            assert!(
+                is_in_view_frustum(q.position, q.half_size * 2.5, &ads_view),
+                "behind-camera particle leaked past view frustum: pos={:?}",
+                q.position
+            );
+        }
+
+        // Rapid camera turns with pre-sized buffers perform zero reallocations on caller buffers
+        // and never leave NaNs or exceed MAX_AMBIENT_QUADS.
+        let mut alpha_buf = Vec::with_capacity(MAX_AMBIENT_QUADS);
+        let mut add_buf = Vec::with_capacity(MAX_AMBIENT_QUADS);
+        let alpha_ptr = alpha_buf.as_ptr();
+        let add_ptr = add_buf.as_ptr();
+        for step_i in 0..36usize {
+            let yaw = (step_i as f64 / 36.0) * std::f64::consts::TAU;
+            let fwd = [cos_f64(yaw) as f32, sin_f64(yaw) as f32, 0.0];
+            let vf = CameraViewFilter::new(cam, fwd).with_ads_blend(0.5);
+            blizzard.step(0.016);
+            blizzard.collect_quads_for_view_into(&vf, &mut alpha_buf, &mut add_buf);
+            assert_eq!(alpha_buf.as_ptr(), alpha_ptr);
+            assert_eq!(add_buf.as_ptr(), add_ptr);
+            assert!(alpha_buf.len() + add_buf.len() <= MAX_AMBIENT_QUADS);
+        }
+    }
+
+    #[test]
+    fn transient_ring_buffer_and_dust_pool_update_zero_alloc_and_wrap_cleanly() {
+        let mut state = AmbientVfxState::empty();
+        assert_eq!(state.transient_ring_capacity(), AMBIENT_TRANSIENT_RING_CAP);
+        assert_eq!(state.transient_ring_len(), 0);
+        let dust_cap = state.dust_pool_capacity();
+        let dust_ptr = state.dust_pool.as_ptr();
+        assert!(dust_cap >= AMBIENT_DUST_MOTE_COUNT);
+
+        // Reject invalid/non-finite ring particles cleanly.
+        assert!(!state.push_transient_particle(AmbientRingParticle {
+            position: [f32::NAN, 0.0, 0.0],
+            velocity: [0.0; 3],
+            half_size: 4.0,
+            roll_rad: 0.0,
+            angular_vel: 0.0,
+            color: [1.0, 1.0, 1.0, 0.8],
+            shape: AmbientQuadShape::DustMote,
+            blend: AmbientBlend::Additive,
+            age: 0.0,
+            duration: 1.0,
+        }));
+        assert_eq!(state.transient_ring_len(), 0);
+
+        // Saturate past AMBIENT_TRANSIENT_RING_CAP -> wraps in-place without growing beyond 64.
+        for i in 0..(AMBIENT_TRANSIENT_RING_CAP + 24) {
+            assert!(state.push_transient_particle(AmbientRingParticle {
+                position: [260.0 + i as f32, 35.0, 65.0],
+                velocity: [0.0, 0.0, 12.0],
+                half_size: 3.5,
+                roll_rad: 0.0,
+                angular_vel: 1.2,
+                color: [1.5, 1.1, 0.6, 0.75],
+                shape: AmbientQuadShape::DustMote,
+                blend: AmbientBlend::Additive,
+                age: 0.0,
+                duration: 0.50,
+            }));
+        }
+        assert_eq!(state.transient_ring_len(), AMBIENT_TRANSIENT_RING_CAP);
+
+        for _ in 0..20 {
+            state.step(0.02);
+            assert_eq!(state.dust_pool_capacity(), dust_cap);
+            assert_eq!(state.dust_pool.as_ptr(), dust_ptr);
+        }
+        assert_eq!(state.transient_ring_len(), AMBIENT_TRANSIENT_RING_CAP);
+        state.step(0.20);
+        assert_eq!(state.transient_ring_len(), 0);
     }
 }

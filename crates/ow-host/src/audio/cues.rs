@@ -6,7 +6,7 @@
 //! (`lane/wd8-combat-surface-and-ambient-audio`), `WF3`
 //! (`lane/wf3-wwise-zone-music-and-npc-voice`), `P3-AUDIO`
 //! (`lane/p3-audio-glacial-snow-menumap-mix`), `W2-AUDIO-LOC` (`lane/w2-shelf-audio-and-localization`),
-//! and `WD-6` (`lane/wd-6-audio-spatial-music-v3`).
+//! `WD-6` (`lane/wd-6-audio-spatial-music-v3`), and `P5-13` (`lane/p5-13-wwise-eyerip-loot-combat-audio`).
 //! Decisions:
 //! - `docs/decisions/2026-12/2026-12-08-14-live-play-audio-cues.md`
 //! - `docs/decisions/2026-12/2026-12-08-19-accurate-wwise-switch-and-weapon-audio-attribution.md`
@@ -66,9 +66,10 @@ pub use crate::audio::{
     classify_footstep_surface, is_cinematic_2d_event_name, try_classify_footstep_surface,
 };
 use crate::audio::{
-    AsyncDecodeResult, AudioEngine, DEFAULT_SPATIAL_INNER_RADIUS_UU, DEFAULT_SPATIAL_REF_DISTANCE_UU,
-    FootstepSurface, SpatialAudioListener, compute_spatial_3d, compute_spatial_gain_pan,
-    decode_clip_from_sources, footstep_cue_for_surface, footstep_surface_for_map,
+    AsyncDecodeResult, AudioBus, AudioBusVolumes, AudioEngine, DEFAULT_SPATIAL_INNER_RADIUS_UU,
+    DEFAULT_SPATIAL_REF_DISTANCE_UU, FootstepSurface, SpatialAudioListener, compute_spatial_3d,
+    compute_spatial_gain_pan, decode_clip_from_sources, footstep_cue_for_surface,
+    footstep_surface_for_map,
 };
 use crate::doors::DoorAudioCue;
 use crate::down::DownPhase;
@@ -153,6 +154,25 @@ pub const RELOAD_NOTIFY_FAST_THRESHOLD_SEC: f32 = 1.25;
 
 /// Verified sprint footstep Wwise event (`SFX=True`, `WillowGame_SFX` in `Audio_Banks.pck`).
 pub const SPRINT_FOOTSTEP_EVENT: &str = "Ak_Play_Fs_Run";
+
+/// Verified BL2 Wwise bullet-impact physical material switch IDs under `Ground_Textures` (`0x2114eb9f`),
+/// observed directly in `WillowGame_SFX` (`Play_Imp_Bullets` `SwitchCntr` `145912706`; checked via `fnv1_32`).
+pub const SWITCH_PM_FLESH: u32 = 0xaaba_ff37;
+pub const SWITCH_PM_ARMOR: u32 = 0x49a5_add4;
+pub const SWITCH_PM_SHIELD: u32 = 0xeace_1d48;
+
+/// Verified Glacial Eye-Rip ambush & Knuckle Dragger Wwise events confirmed in `Glacial_Dynamic.upk`
+/// (`InterpData_11`, `InterpData_1`, `Anim_Glacial`, `Anim_Claptrap`), `Glacial_P_SFX` (`Audio_Banks.pck` /
+/// `Audio_Streaming.pck`), `English(US)/Audio_Banks.pck` (`Glacial_P_Voice` / `Startup_Voice`), and live
+/// `glacial_story_truth.json` (`kd_audio_events`: `Ake_Mon_Bullymong.Ak_Play_Mon_BMong_Rock_Impact`).
+/// Exact live-game mixing/ducking balances remain **UNVERIFIED**.
+pub const EYE_RIP_STOLEN_SFX: &str = "Ak_Play_Cin_Claptrap_Eye_Stolen";
+pub const EYE_RIP_VO_CLAPTRAP_PANIC: &str = "Ak_Play_VO_Ep17_Pt1_09g_EchoX_Claptrap_01";
+pub const EYE_RIP_VO_CLAPTRAP_BLIND: &str = "Ak_Play_VO_Ep2_Pt1_16_live_Claptrap";
+pub const BULLYMONG_ICE_BREAK_SFX: &str = "Ak_Play_Seq_Ep01_Bullymong_Ice_Break";
+pub const BULLYMONG_ROAR_SFX: &str = "Ak_Play_Mon_BMong_Vox_Roar";
+pub const BULLYMONG_GROUND_POUND_SFX: &str = "Ak_Play_Mon_BMong_Ground_Pound";
+pub const BULLYMONG_ROCK_IMPACT_SFX: &str = "Ak_Play_Mon_BMong_Rock_Impact";
 
 /// Bank-verified Wwise boss/character intro titlecard stings (`Glacial_P_SFX` / `SouthernShelf_P_SFX`
 /// in `Audio_Banks.pck`, streaming from `Audio_Streaming.pck`; `SouthernShelf_Dynamic.upk`).
@@ -275,6 +295,27 @@ pub enum PlayAudioCue {
     FootstepWood,
     FootstepIce,
     FootstepWater,
+    EyeRipCinematic,
+    BullymongRoar,
+    BullymongIceSmash,
+    BullymongGrabTear,
+    ClaptrapPanicSparks,
+    BossIntroFreezeStinger,
+    LootCrateOpen,
+    LootLockerOpen,
+    LootIcePileBreak,
+    PickupEridium,
+    XpGain,
+    EchoOpen,
+    EchoClose,
+    EchoChirp,
+    FastTravelWarp,
+    ShieldHit,
+    BulletImpactFlesh,
+    BulletImpactMetal,
+    BulletImpactSnow,
+    BulletImpactIce,
+    FfylHeartbeat,
 }
 
 impl PlayAudioCue {
@@ -380,8 +421,36 @@ impl PlayAudioCue {
         PlayAudioCue::FootstepWater,
     ];
 
+    /// Wave 5B Lane P5-13 [`PlayAudioCue`] variants covering Glacial Eye-Rip / Bullymong / Knuckle Dragger
+    /// cinematic & combat SFX, loot containers/ice-piles/Eridium/XP/ECHO/Fast-Travel UI cues, and per-surface
+    /// bullet impacts, shield impact, and FFYL heartbeat added beyond [`Self::ALL`], [`Self::ALL_CH2`], and
+    /// [`Self::ALL_WD6`].
+    pub const ALL_P5_13: &'static [PlayAudioCue] = &[
+        PlayAudioCue::EyeRipCinematic,
+        PlayAudioCue::BullymongRoar,
+        PlayAudioCue::BullymongIceSmash,
+        PlayAudioCue::BullymongGrabTear,
+        PlayAudioCue::ClaptrapPanicSparks,
+        PlayAudioCue::BossIntroFreezeStinger,
+        PlayAudioCue::LootCrateOpen,
+        PlayAudioCue::LootLockerOpen,
+        PlayAudioCue::LootIcePileBreak,
+        PlayAudioCue::PickupEridium,
+        PlayAudioCue::XpGain,
+        PlayAudioCue::EchoOpen,
+        PlayAudioCue::EchoClose,
+        PlayAudioCue::EchoChirp,
+        PlayAudioCue::FastTravelWarp,
+        PlayAudioCue::ShieldHit,
+        PlayAudioCue::BulletImpactFlesh,
+        PlayAudioCue::BulletImpactMetal,
+        PlayAudioCue::BulletImpactSnow,
+        PlayAudioCue::BulletImpactIce,
+        PlayAudioCue::FfylHeartbeat,
+    ];
+
     /// Returns `true` if this cue is a menu / UI feedback cue (`MenuHover`, `MenuSelect`, `MenuBack`, `MenuError`,
-    /// `UiClick`, `PauseOpen`, `PauseClose`, `Vendor*`, `Inventory*`, `FastTravelOpen`).
+    /// `UiClick`, `PauseOpen`, `PauseClose`, `Vendor*`, `Inventory*`, `Echo*`, `FastTravelOpen`).
     pub const fn is_ui_menu(self) -> bool {
         matches!(
             self,
@@ -401,8 +470,46 @@ impl PlayAudioCue {
                 | PlayAudioCue::InventoryClose
                 | PlayAudioCue::InventoryEquip
                 | PlayAudioCue::InventoryDrop
+                | PlayAudioCue::EchoOpen
+                | PlayAudioCue::EchoClose
+                | PlayAudioCue::EchoChirp
                 | PlayAudioCue::FastTravelOpen
         )
+    }
+
+    /// Returns `true` if this cue belongs to the Glacial Bullymong Eye-Rip / Knuckle Dragger sequence.
+    pub const fn is_eye_rip(self) -> bool {
+        matches!(
+            self,
+            PlayAudioCue::EyeRipCinematic
+                | PlayAudioCue::BullymongRoar
+                | PlayAudioCue::BullymongIceSmash
+                | PlayAudioCue::BullymongGrabTear
+                | PlayAudioCue::ClaptrapPanicSparks
+                | PlayAudioCue::BossIntroFreezeStinger
+        )
+    }
+
+    /// Returns `true` if this cue is a surface-switched bullet impact cue (`BulletImpact*`).
+    pub const fn is_bullet_impact(self) -> bool {
+        matches!(
+            self,
+            PlayAudioCue::BulletImpactFlesh
+                | PlayAudioCue::BulletImpactMetal
+                | PlayAudioCue::BulletImpactSnow
+                | PlayAudioCue::BulletImpactIce
+        )
+    }
+
+    /// Maps this cue to its independent [`AudioBus`] (`Music`, `Dialogue`, or `Sfx`; **UNVERIFIED** host routing).
+    pub const fn audio_bus(self) -> AudioBus {
+        if self.is_zone_music() {
+            AudioBus::Music
+        } else if self.is_npc_voice() {
+            AudioBus::Dialogue
+        } else {
+            AudioBus::Sfx
+        }
     }
 
     /// Returns `true` if this cue is a surface footstep cue (`Footstep*`).
@@ -547,6 +654,27 @@ impl PlayAudioCue {
             PlayAudioCue::FootstepWood => "footstep_wood",
             PlayAudioCue::FootstepIce => "footstep_ice",
             PlayAudioCue::FootstepWater => "footstep_water",
+            PlayAudioCue::EyeRipCinematic => "eye_rip_cinematic",
+            PlayAudioCue::BullymongRoar => "bullymong_roar",
+            PlayAudioCue::BullymongIceSmash => "bullymong_ice_smash",
+            PlayAudioCue::BullymongGrabTear => "bullymong_grab_tear",
+            PlayAudioCue::ClaptrapPanicSparks => "claptrap_panic_sparks",
+            PlayAudioCue::BossIntroFreezeStinger => "boss_intro_freeze_stinger",
+            PlayAudioCue::LootCrateOpen => "loot_crate_open",
+            PlayAudioCue::LootLockerOpen => "loot_locker_open",
+            PlayAudioCue::LootIcePileBreak => "loot_ice_pile_break",
+            PlayAudioCue::PickupEridium => "pickup_eridium",
+            PlayAudioCue::XpGain => "xp_gain",
+            PlayAudioCue::EchoOpen => "echo_open",
+            PlayAudioCue::EchoClose => "echo_close",
+            PlayAudioCue::EchoChirp => "echo_chirp",
+            PlayAudioCue::FastTravelWarp => "fast_travel_warp",
+            PlayAudioCue::ShieldHit => "shield_hit",
+            PlayAudioCue::BulletImpactFlesh => "bullet_impact_flesh",
+            PlayAudioCue::BulletImpactMetal => "bullet_impact_metal",
+            PlayAudioCue::BulletImpactSnow => "bullet_impact_snow",
+            PlayAudioCue::BulletImpactIce => "bullet_impact_ice",
+            PlayAudioCue::FfylHeartbeat => "ffyl_heartbeat",
         }
     }
 }
@@ -703,10 +831,12 @@ pub const fn cue_candidates(cue: PlayAudioCue) -> &'static [&'static str] {
             "Ak_Play_UI_Generic_Back",
         ],
         PlayAudioCue::InventoryEquip => &[
+            "Ak_Play_UI_Inventory_Equip",
             "Ak_Play_Obj_Pickup_Equip_Pistol",
             "Ak_Play_Fol_Player_Weapon_Up",
         ],
         PlayAudioCue::InventoryDrop => &[
+            "Ak_Play_UI_Inventory_Drop_Item",
             "Ak_Play_Obj_Drop_Ammo",
             "Ak_Play_Obj_Pickup_Pistol",
             "Ak_Play_UI_Generic_Back",
@@ -941,6 +1071,7 @@ pub const fn cue_candidates(cue: PlayAudioCue) -> &'static [&'static str] {
         PlayAudioCue::ScopeZoomOut => &[
             "Ak_Play_Wep_Scope_Zoom_Out",
             "Ak_Play_Fol_Player_Zoom_Out",
+            "Ak_Play_Fol_Player_Weapon_Down",
             "Ak_Play_UI_Generic_InGame_Movement",
         ],
         // WD-6 UX/menu, weapon feel, reload-phase, and surface footstep cues (primary Wwise UI/weapon patterns +
@@ -972,6 +1103,8 @@ pub const fn cue_candidates(cue: PlayAudioCue) -> &'static [&'static str] {
             "Ak_Play_Wep_Generic_Dry_Fire",
             "Ak_Play_Wep_Pistol_Dry_Fire",
             "Ak_Play_Wep_DryFire",
+            "Ak_Play_Wep_Pistol_Dahl_Action",
+            "Ak_Play_Wep_Pistol_Vladof_Action",
             "Ak_Play_Obj_Button_Fail",
             "Ak_Play_UI_Generic_InGame_Movement",
         ],
@@ -1002,6 +1135,118 @@ pub const fn cue_candidates(cue: PlayAudioCue) -> &'static [&'static str] {
         PlayAudioCue::FootstepWater => &[
             "Ak_Play_Fs_Walk",
             "Ak_Play_Fs_Run",
+        ],
+        // P5-13 Glacial Eye-Rip / Bullymong / KD boss intro events verified in `Glacial_Dynamic.upk`
+        // (`InterpData_11`, `InterpData_1`, `Anim_Glacial`, `Anim_Claptrap`), `Glacial_P_SFX`, and
+        // `glacial_story_truth.json` (`kd_audio_events`: `Ak_Play_Mon_BMong_Rock_Impact`).
+        PlayAudioCue::EyeRipCinematic => &[
+            EYE_RIP_STOLEN_SFX,
+            BULLYMONG_ICE_BREAK_SFX,
+        ],
+        PlayAudioCue::BullymongRoar => &[
+            BULLYMONG_ROAR_SFX,
+            "Ak_Play_Mon_BMong_Roar_Pound",
+            "Ak_Play_Mon_BMong_Vox_Aggro_01",
+        ],
+        PlayAudioCue::BullymongIceSmash => &[
+            BULLYMONG_ICE_BREAK_SFX,
+            BULLYMONG_GROUND_POUND_SFX,
+            "Ak_Play_Mon_BMong_Double_Pound_01",
+            BULLYMONG_ROCK_IMPACT_SFX,
+        ],
+        PlayAudioCue::BullymongGrabTear => &[
+            "Ak_Play_Mon_BMong_Grab_IcePick",
+            "Ak_Play_Mon_BMong_Rock_Grab",
+            "Ak_Play_Mon_BMong_Charge_Arms",
+            "Ak_Play_Claptrap_Hit",
+        ],
+        PlayAudioCue::ClaptrapPanicSparks => &[
+            "Ak_Play_CT_ServoShort_HighPerc",
+            "Ak_Play_Claptrap_Hit",
+            "Ak_Play_Claptrap_pneumatic",
+            "Ak_Play_CT_ServoHeavy_Single_01",
+            "Ak_Play_Fol_Claptrap_Impact_Ground",
+        ],
+        PlayAudioCue::BossIntroFreezeStinger => &[
+            TITLECARD_SFX_KNUCKLE_DRAGGER,
+            TITLECARD_FLAVORTEXT_SFX_KNUCKLE_DRAGGER,
+            "Ak_Play_UI_HUD_Chapter_Stinger",
+        ],
+        // P5-13 Loot containers, ice piles, Eridium, XP, ECHO UI, and Fast Travel warp events verified in
+        // `Glacial_P_SFX` / `Startup_SFX` (`Audio_Banks.pck`); exact UI/XP pairing stays UNVERIFIED in live game.
+        PlayAudioCue::LootCrateOpen => &[
+            "Ak_Play_Metal_Crate_Open",
+            "Ak_Play_Cardboard_Open",
+            "Ak_Play_Chest_Open_01",
+            "Ak_Play_obj_Chest_Ammo_Open",
+        ],
+        PlayAudioCue::LootLockerOpen => &[
+            "Ak_Play_Locker_Open",
+            "Ak_Play_Hyperion_WeaponsLocker_open",
+            "Ak_Play_Hyperion_AmmoLocker_open",
+            "Ak_Play_Hyperion_Misc_Locker_Open",
+        ],
+        PlayAudioCue::LootIcePileBreak => &[
+            "Ak_Play_Obj_BullyMong_Pile_Open",
+            BULLYMONG_ICE_BREAK_SFX,
+            "Ak_Play_Imp_Debris_Light",
+        ],
+        PlayAudioCue::PickupEridium => &[
+            "Ak_Play_Obj_Pickup_Eridium",
+            "Ak_Play_Obj_Pickup_Crystal",
+            "Ak_Play_Obj_Pickup_Cash",
+        ],
+        PlayAudioCue::XpGain => &[
+            "Ak_Play_UI_HUD_Token_Unlocked",
+            "Ak_Play_UI_HUD_Challenge_Completed",
+            "Ak_Play_UI_HUD_Objective_Increment",
+            "Ak_Play_UI_Alert_CoOp_Ding",
+        ],
+        PlayAudioCue::EchoOpen => &[
+            "Ak_Play_UI_BackMenu_Open_Main",
+            "Ak_Play_UI_HUD_Initialize_Sequence",
+            "Ak_Play_UI_Generic_InGame_SubMenu_Open",
+        ],
+        PlayAudioCue::EchoClose => &[
+            "Ak_Play_UI_BackMenu_Close_Main",
+            "Ak_Play_UI_Generic_InGame_Close",
+            "Ak_Play_UI_Generic_Back",
+        ],
+        PlayAudioCue::EchoChirp => &[
+            "Ak_Play_UI_Alert_CoOp_Ding",
+            "Ak_Play_UI_BackMenu_Tab_Movement",
+            "Ak_Play_UI_Generic_InGame_Select",
+        ],
+        PlayAudioCue::FastTravelWarp => &[
+            "Ak_Play_Portal_Enter",
+            "Ak_Play_UI_HUD_FastTravel_Request",
+            "Ak_Play_UI_FastTravel_Open",
+        ],
+        // P5-13 Combat: shield impact (`Startup_SFX`), surface-switched `Play_Imp_Bullets` (`WillowGame_SFX`
+        // `Ground_Textures` `SwitchCntr`: `PM_Flesh`, `PM_Metal_Solid`, `PM_Snow`, `PM_Ice`), and FFYL heartbeat
+        // (`Startup_SFX` `Play_FX_Player_Down_State`).
+        PlayAudioCue::ShieldHit => &[
+            "Ak_Play_UI_Shield_Impact",
+            "Ak_Play_UI_Player_Shield_Absorption",
+            "Ak_Play_UI_Shield_Power_Down",
+        ],
+        PlayAudioCue::BulletImpactFlesh => &[
+            "Ak_Play_Imp_Bullets",
+            "Ak_Play_Imp_Axe_Flesh",
+        ],
+        PlayAudioCue::BulletImpactMetal => &[
+            "Ak_Play_Imp_Bullets",
+            "Ak_Play_Imp_Debris_Metal_Med",
+        ],
+        PlayAudioCue::BulletImpactSnow => &[
+            "Ak_Play_Imp_Bullets",
+        ],
+        PlayAudioCue::BulletImpactIce => &[
+            "Ak_Play_Imp_Bullets",
+        ],
+        PlayAudioCue::FfylHeartbeat => &[
+            "Ak_Play_FX_Player_Down_State",
+            "Ak_Play_UI_Alert_CoOp_Buddy_Down",
         ],
     }
 }
@@ -1101,6 +1346,28 @@ pub const fn cue_default_gain(cue: PlayAudioCue) -> f32 {
         PlayAudioCue::FootstepWood => 0.24,
         PlayAudioCue::FootstepIce => 0.24,
         PlayAudioCue::FootstepWater => 0.26,
+        // P5-13 Eye-Rip / loot / UI / bullet impact / shield / FFYL host stand-in gains (UNVERIFIED).
+        PlayAudioCue::EyeRipCinematic => 0.78,
+        PlayAudioCue::BullymongRoar => 0.66,
+        PlayAudioCue::BullymongIceSmash => 0.68,
+        PlayAudioCue::BullymongGrabTear => 0.62,
+        PlayAudioCue::ClaptrapPanicSparks => 0.58,
+        PlayAudioCue::BossIntroFreezeStinger => 0.74,
+        PlayAudioCue::LootCrateOpen => 0.50,
+        PlayAudioCue::LootLockerOpen => 0.50,
+        PlayAudioCue::LootIcePileBreak => 0.54,
+        PlayAudioCue::PickupEridium => 0.50,
+        PlayAudioCue::XpGain => 0.42,
+        PlayAudioCue::EchoOpen => 0.44,
+        PlayAudioCue::EchoClose => 0.42,
+        PlayAudioCue::EchoChirp => 0.40,
+        PlayAudioCue::FastTravelWarp => 0.58,
+        PlayAudioCue::ShieldHit => 0.50,
+        PlayAudioCue::BulletImpactFlesh => 0.46,
+        PlayAudioCue::BulletImpactMetal => 0.46,
+        PlayAudioCue::BulletImpactSnow => 0.44,
+        PlayAudioCue::BulletImpactIce => 0.46,
+        PlayAudioCue::FfylHeartbeat => 0.56,
     }
 }
 
@@ -1121,6 +1388,18 @@ pub const fn cue_switches(cue: PlayAudioCue) -> &'static [u32] {
         PlayAudioCue::FootstepDirt => &[SWITCH_FIRST_PERSON, SWITCH_PM_DIRT],
         PlayAudioCue::FootstepWood => &[SWITCH_FIRST_PERSON, SWITCH_PM_WOOD],
         PlayAudioCue::FootstepWater => &[SWITCH_FIRST_PERSON, SWITCH_PM_WATER],
+        // Verified `WillowGame_SFX` `Play_Imp_Bullets` `Ground_Textures` `SwitchCntr` material branches.
+        PlayAudioCue::EnemyHit | PlayAudioCue::BulletImpactFlesh => &[SWITCH_FIRST_PERSON, SWITCH_PM_FLESH],
+        PlayAudioCue::BulletImpactMetal => &[SWITCH_FIRST_PERSON, SWITCH_PM_METAL_SOLID],
+        PlayAudioCue::BulletImpactSnow => &[SWITCH_FIRST_PERSON, SWITCH_PM_SNOW],
+        PlayAudioCue::BulletImpactIce => &[SWITCH_FIRST_PERSON, SWITCH_PM_ICE],
+        // Cinematic, monster, and Claptrap world/cutscene cues are not FirstPerson player foley.
+        PlayAudioCue::EyeRipCinematic
+        | PlayAudioCue::BullymongRoar
+        | PlayAudioCue::BullymongIceSmash
+        | PlayAudioCue::BullymongGrabTear
+        | PlayAudioCue::ClaptrapPanicSparks
+        | PlayAudioCue::BossIntroFreezeStinger => &[],
         // Zone music, map ambience, and NPC voice lines are not FirstPerson player foley (UNVERIFIED until confirmed in Wwise banks).
         PlayAudioCue::MenumapMusic
         | PlayAudioCue::SanctuaryMusic
@@ -1946,39 +2225,156 @@ pub const fn weapon_reload_phase_candidates(
 }
 
 /// Ordered dry-fire (empty magazine click) Wwise `AkEvent` candidates for `family` (**UNVERIFIED** primary names
-/// with bank-verified crisp mechanical fallbacks).
+/// with bank-verified `Startup_SFX` mechanical action/hammer/cock fallbacks ahead of `Ak_Play_Obj_Button_Fail`).
 pub const fn weapon_dry_fire_candidates(family: WeaponFamily) -> &'static [&'static str] {
     match family {
         WeaponFamily::Pistol => &[
             "Ak_Play_Wep_Pistol_Dry_Fire",
             "Ak_Play_Wep_Dry_Fire",
+            "Ak_Play_Wep_Pistol_Dahl_Action",
+            "Ak_Play_Wep_Pistol_Vladof_Action",
             "Ak_Play_Obj_Button_Fail",
         ],
         WeaponFamily::Smg => &[
             "Ak_Play_Wep_SMG_Dry_Fire",
             "Ak_Play_Wep_Dry_Fire",
+            "Ak_Play_Wep_SMG_Dahl_Reload_Cock",
             "Ak_Play_Obj_Button_Fail",
         ],
         WeaponFamily::AssaultRifle => &[
             "Ak_Play_Wep_Rifle_Dry_Fire",
             "Ak_Play_Wep_Dry_Fire",
+            "Ak_Play_Wep_Rifle_Dahl_Reload_Hammerback",
             "Ak_Play_Obj_Button_Fail",
         ],
         WeaponFamily::Shotgun => &[
             "Ak_Play_Wep_Shotgun_Dry_Fire",
             "Ak_Play_Wep_Dry_Fire",
+            "Ak_Play_Wep_Shotgun_Hyperion_Reload_Cock_Back",
             "Ak_Play_Obj_Button_Fail",
         ],
         WeaponFamily::SniperRifle => &[
             "Ak_Play_Wep_Sniper_Dry_Fire",
             "Ak_Play_Wep_Dry_Fire",
+            "Ak_Play_Wep_Sniper_Jakobs_Reload_Hammer",
             "Ak_Play_Obj_Button_Fail",
         ],
         WeaponFamily::Launcher => &[
             "Ak_Play_Wep_Rocket_Launcher_Dry_Fire",
             "Ak_Play_Wep_Dry_Fire",
+            "Ak_Play_Wep_Pistol_Torgue_Action",
             "Ak_Play_Obj_Button_Fail",
         ],
+    }
+}
+
+/// Dynamically routes a Bullymong / Knuckle Dragger Eye-Rip animation or Matinee token to its [`PlayAudioCue`]
+/// (zero hardcoded export indices; **UNVERIFIED** host token heuristic backed by cooked `Glacial_Dynamic.upk` /
+/// `Glacial_P_SFX` Wwise events).
+pub fn eye_rip_cue_for_token(token: &str) -> Option<PlayAudioCue> {
+    let lower = token.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    if lower.contains("titlecard") || lower.contains("boss_intro") || lower.contains("freeze_stinger") {
+        Some(PlayAudioCue::BossIntroFreezeStinger)
+    } else if lower.contains("eye_stolen") || lower.contains("eye_rip") || lower.contains("eyerip") {
+        Some(PlayAudioCue::EyeRipCinematic)
+    } else if lower.contains("claptrap")
+        || lower.contains("scream")
+        || lower.contains("panic")
+        || lower.contains("spark")
+        || lower.contains("servo")
+    {
+        Some(PlayAudioCue::ClaptrapPanicSparks)
+    } else if lower.contains("grab")
+        || lower.contains("tear")
+        || lower.contains("eye_pop")
+        || lower.contains("eyepop")
+        || lower.contains("rip")
+    {
+        Some(PlayAudioCue::BullymongGrabTear)
+    } else if lower.contains("ice_break")
+        || lower.contains("ice_smash")
+        || lower.contains("slam")
+        || lower.contains("pound")
+        || lower.contains("rock_impact")
+    {
+        Some(PlayAudioCue::BullymongIceSmash)
+    } else if lower.contains("roar") || lower.contains("aggro") || lower.contains("howl") {
+        Some(PlayAudioCue::BullymongRoar)
+    } else {
+        None
+    }
+}
+
+/// Dynamically routes a loot container / prop token (mesh, archetype, or interactive definition name) to its
+/// corresponding loot-open [`PlayAudioCue`] (zero hardcoded export indices; **UNVERIFIED** host token heuristic).
+pub fn loot_container_cue_for_token(token: &str) -> PlayAudioCue {
+    let lower = token.trim().to_ascii_lowercase();
+    if lower.contains("bullymongpile")
+        || lower.contains("bullymong_pile")
+        || lower.contains("ice_pile")
+        || lower.contains("icepile")
+        || lower.contains("skagpile")
+        || lower.contains("pile")
+    {
+        PlayAudioCue::LootIcePileBreak
+    } else if lower.contains("locker") || lower.contains("cabinet") || lower.contains("safe") {
+        PlayAudioCue::LootLockerOpen
+    } else if lower.contains("crate")
+        || lower.contains("cardboard")
+        || lower.contains("cashbox")
+        || lower.contains("strongbox")
+        || lower.contains("mailbox")
+        || lower.contains("dumpster")
+        || lower.contains("box")
+    {
+        PlayAudioCue::LootCrateOpen
+    } else {
+        PlayAudioCue::ChestOpen
+    }
+}
+
+/// Dynamically routes an impact target surface, physical material, or enemy body token to its surface-switched
+/// bullet-impact [`PlayAudioCue`] (`WillowGame_SFX` `Play_Imp_Bullets` `Ground_Textures` switch branches;
+/// **UNVERIFIED** host token heuristic).
+pub fn bullet_impact_cue_for_surface(surface_or_material: &str) -> PlayAudioCue {
+    let lower = surface_or_material.trim().to_ascii_lowercase();
+    if lower.contains("flesh")
+        || lower.contains("bandit")
+        || lower.contains("psycho")
+        || lower.contains("marauder")
+        || lower.contains("bullymong")
+        || lower.contains("primalbeast")
+        || lower.contains("skag")
+        || lower.contains("creature")
+    {
+        PlayAudioCue::BulletImpactFlesh
+    } else if lower.contains("metal")
+        || lower.contains("loader")
+        || lower.contains("robot")
+        || lower.contains("hyperion")
+        || lower.contains("armor")
+        || lower.contains("steel")
+        || lower.contains("iron")
+        || lower.contains("turret")
+    {
+        PlayAudioCue::BulletImpactMetal
+    } else if lower.contains("pm_ice")
+        || lower.contains("physmat_ice")
+        || lower.contains("frozen")
+        || lower.contains("glacier")
+        || lower.contains("icicle")
+        || lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|t| t == "ice" || t == "icy")
+    {
+        PlayAudioCue::BulletImpactIce
+    } else if lower.contains("snow") || lower.contains("glacial") || lower.contains("tundra") {
+        PlayAudioCue::BulletImpactSnow
+    } else {
+        PlayAudioCue::EnemyHit
     }
 }
 
@@ -2038,11 +2434,68 @@ pub const STARTER_WEAPON_PREWARM_EVENTS: &[(&str, usize)] = &[
     ("Ak_Play_Obj_Pickup_Equip_Shotgun", 1),
 ];
 
+/// Glacial Eye-Rip ambush, Knuckle Dragger intro, Bullymong combat foley, and Claptrap panic servo/impact
+/// Wwise events prioritized on the background prewarm thread during Glacial / opening-zone load so the Eye-Rip
+/// animation and boss intro never drop audio or hitch the main thread (`Glacial_Dynamic.upk` `InterpData_11` /
+/// `InterpData_1` / `Anim_Glacial`, `Glacial_P_SFX`; **UNVERIFIED** host budget).
+pub const GLACIAL_EYE_RIP_PREWARM_EVENTS: &[(&str, usize)] = &[
+    (EYE_RIP_STOLEN_SFX, 1),
+    (TITLECARD_SFX_KNUCKLE_DRAGGER, 1),
+    (TITLECARD_FLAVORTEXT_SFX_KNUCKLE_DRAGGER, 1),
+    (BULLYMONG_ICE_BREAK_SFX, 1),
+    (BULLYMONG_ROAR_SFX, 1),
+    ("Ak_Play_Mon_BMong_Roar_Pound", 1),
+    (BULLYMONG_GROUND_POUND_SFX, 2),
+    ("Ak_Play_Mon_BMong_Double_Pound_01", 1),
+    ("Ak_Play_Mon_BMong_Grab_IcePick", 1),
+    ("Ak_Play_Mon_BMong_Rock_Grab", 1),
+    (BULLYMONG_ROCK_IMPACT_SFX, 2),
+    ("Ak_Play_Claptrap_Hit", 2),
+    ("Ak_Play_Fol_Claptrap_Impact_Ground", 1),
+    ("Ak_Play_CT_ServoShort_HighPerc", 2),
+    ("Ak_Play_CT_ServoHeavy_Single_01", 1),
+    ("Ak_Play_Claptrap_pneumatic", 2),
+];
+
+/// Glacial Eye-Rip localized Claptrap VO events (`Glacial_Dynamic.upk` `InterpData_11`, `English(US)/Audio_Banks.pck`)
+/// prewarmed on the background thread as `(event_name, is_echo)` so Eye-Rip panic & blinded lines start instantly
+/// (**UNVERIFIED** host budget).
+pub const GLACIAL_EYE_RIP_VO_PREWARM_EVENTS: &[(&str, bool)] = &[
+    (EYE_RIP_VO_CLAPTRAP_PANIC, false),
+    (EYE_RIP_VO_CLAPTRAP_BLIND, false),
+];
+
+/// Extended loot, UI, ECHO, Fast-Travel, shield, FFYL, Phaselock, and surface bullet-impact cues warmed on the
+/// background `"ow-audio-prewarm"` thread after hot startup cues (**UNVERIFIED** host budget).
+pub const EXTENDED_BG_PREWARM_CUES: &[(PlayAudioCue, usize)] = &[
+    (PlayAudioCue::LootCrateOpen, 1),
+    (PlayAudioCue::LootLockerOpen, 1),
+    (PlayAudioCue::LootIcePileBreak, 3),
+    (PlayAudioCue::PickupEridium, 1),
+    (PlayAudioCue::XpGain, 1),
+    (PlayAudioCue::EchoOpen, 1),
+    (PlayAudioCue::EchoClose, 1),
+    (PlayAudioCue::EchoChirp, 1),
+    (PlayAudioCue::FastTravelWarp, 1),
+    (PlayAudioCue::ShieldHit, 1),
+    (PlayAudioCue::ShieldDepleted, 1),
+    (PlayAudioCue::ShieldRechargeStart, 1),
+    (PlayAudioCue::BulletImpactFlesh, 2),
+    (PlayAudioCue::BulletImpactMetal, 2),
+    (PlayAudioCue::BulletImpactSnow, 2),
+    (PlayAudioCue::BulletImpactIce, 2),
+    // Note: `FfylHeartbeat` (`Ak_Play_FX_Player_Down_State`, 37.9 s / ~14.5 MiB stereo PCM) is intentionally
+    // decoded asynchronously on FFYL entry rather than consuming ~15% of the startup clip cache budget.
+    (PlayAudioCue::SecondWind, 1),
+    (PlayAudioCue::PhaselockCast, 1),
+    (PlayAudioCue::PhaselockEnd, 1),
+];
+
 /// Container open/smash Wwise events (matching [`crate::interact::LootContainerMeshHint::open_wwise_event`])
 /// plus opening story/cinematic/HUD events prewarmed on the background prewarm thread so Bullymong pile smashes,
 /// chest opens, HUD boot, and the Eye-Rip sequence never hitch the main thread (**UNVERIFIED** host budget).
 pub const CONTAINER_AND_STORY_PREWARM_EVENTS: &[(&str, usize)] = &[
-    ("Ak_Play_Obj_BullyMong_Pile_Open", 2),
+    ("Ak_Play_Obj_BullyMong_Pile_Open", 3),
     ("Ak_Play_Cardboard_Open", 1),
     ("Ak_Play_Metal_Crate_Open", 1),
     ("Ak_Play_obj_Chest_Ammo_Open", 1),
@@ -2054,7 +2507,7 @@ pub const CONTAINER_AND_STORY_PREWARM_EVENTS: &[(&str, usize)] = &[
     ("Ak_Play_Locker_Open", 1),
     ("Ak_Play_Toilet_Open", 1),
     ("Ak_Play_Chest_Open_01", 1),
-    ("Ak_Play_Cin_Claptrap_Eye_Stolen", 1),
+    (EYE_RIP_STOLEN_SFX, 1),
     ("Ak_Play_UI_HUD_Initialize_Sequence", 1),
     (TITLECARD_SFX_KNUCKLE_DRAGGER, 1),
     (TITLECARD_FLAVORTEXT_SFX_KNUCKLE_DRAGGER, 1),
@@ -2605,6 +3058,21 @@ fn bob_step_index(bob_time: f64) -> i32 {
     }
 }
 
+/// Returns `true` when `map_name` refers to Windshear Waste (`Glacial_P`) or an adjacent Chapter 1/2
+/// snow/ice opening zone whose background prewarm prioritizes Eye-Rip & Bullymong audio (**UNVERIFIED**).
+fn is_glacial_opening_map(map_name: &str) -> bool {
+    let trimmed = map_name.trim();
+    let stem = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    let lower = stem.to_ascii_lowercase();
+    let lower = lower.strip_suffix(".upk").unwrap_or(&lower);
+    lower.contains("glacial")
+        || lower == "ice_p"
+        || lower == "ice"
+        || lower.starts_with("ice_")
+        || lower.contains("southernshelf")
+        || lower.contains("southern_shelf")
+}
+
 struct BackgroundPrewarmHandle {
     resolved_rx: mpsc::Receiver<(PlayAudioCue, &'static str)>,
     done: Arc<AtomicBool>,
@@ -2650,6 +3118,7 @@ pub struct PlayAudioBridge {
     last_exp_level: Option<i32>,
     footstep_surface: FootstepSurface,
     map_default_footstep_surface: FootstepSurface,
+    map_is_glacial: bool,
     zone_music: ZoneMusicController,
     zone_music_loop_track: ZoneMusicTrack,
     npc_voice: NpcVoiceDirector,
@@ -2674,6 +3143,14 @@ impl PlayAudioBridge {
     pub fn new_headless(cooked_dir: Option<&Path>, sample_rate: u32, map_name: &str) -> Self {
         let engine = AudioEngine::new_headless(cooked_dir, sample_rate);
         Self::from_engine_internal(engine, map_name, true)
+    }
+
+    /// Creates a headless bridge with async decode enabled and no synchronous prewarm so tests can exercise
+    /// [`Self::start_background_prewarm`] and [`Self::drain_background_prewarm`] without touching hardware audio.
+    #[cfg(test)]
+    pub(crate) fn new_headless_async(cooked_dir: Option<&Path>, sample_rate: u32, map_name: &str) -> Self {
+        let engine = AudioEngine::new_headless(cooked_dir, sample_rate).with_async_decode(true);
+        Self::from_engine_internal(engine, map_name, false)
     }
 
     fn from_engine_internal(engine: AudioEngine, map_name: &str, sync_prewarm: bool) -> Self {
@@ -2705,6 +3182,7 @@ impl PlayAudioBridge {
             last_exp_level: None,
             footstep_surface: footstep_surface_for_map(map_name),
             map_default_footstep_surface: footstep_surface_for_map(map_name),
+            map_is_glacial: is_glacial_opening_map(map_name),
             zone_music: ZoneMusicController::new(),
             zone_music_loop_track: ZoneMusicTrack::None,
             npc_voice: NpcVoiceDirector::new(),
@@ -2736,6 +3214,7 @@ impl PlayAudioBridge {
         let clip_tx = self.engine.async_result_sender();
         let sample_rate = self.engine.output_sample_rate();
         let surface = self.footstep_surface;
+        let map_is_glacial = self.map_is_glacial;
         let (resolved_tx, resolved_rx) = mpsc::channel::<(PlayAudioCue, &'static str)>();
         let done = Arc::new(AtomicBool::new(false));
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -2783,6 +3262,44 @@ impl PlayAudioBridge {
                     resolved_any
                 };
 
+                // On Glacial / opening maps, prioritize the Eye-Rip cinematic stem, Knuckle Dragger titlecard,
+                // Bullymong/Claptrap Eye-Rip foley, and Eye-Rip VO lines FIRST so entering Claptrap's Place never
+                // stalls or misses Eye-Rip audio while slower background items warm.
+                if map_is_glacial {
+                    for &(event_name, max_clips) in GLACIAL_EYE_RIP_PREWARM_EVENTS {
+                        if shutdown_worker.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let _ = warm_event(event_name, &[], max_clips);
+                    }
+                    if !vo_catalog.is_empty() {
+                        let mut seen_vo: BTreeSet<(u32, bool)> = BTreeSet::new();
+                        for &(vo_event, is_echo) in GLACIAL_EYE_RIP_VO_PREWARM_EVENTS {
+                            if shutdown_worker.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let vo_sources = vo_catalog.resolve_event_sources(vo_event);
+                            if let Some(&src) = vo_sources.first()
+                                && seen_vo.insert((src.source_id, is_echo))
+                            {
+                                let clip = decode_clip_from_sources(
+                                    Some(&store),
+                                    &vo_catalog,
+                                    src,
+                                    sample_rate,
+                                    is_echo,
+                                );
+                                if clip_tx
+                                    .send(AsyncDecodeResult::prewarm_vo_clip(src.source_id, is_echo, clip))
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+
                 let mut resolved_cues_local: BTreeSet<PlayAudioCue> = BTreeSet::new();
                 for &(cue, max_clips) in CORE_PREWARM_CUES {
                     if shutdown_worker.load(Ordering::Acquire) {
@@ -2826,6 +3343,20 @@ impl PlayAudioBridge {
                         break;
                     }
                     let _ = warm_event(event_name, &[SWITCH_FIRST_PERSON], max_clips);
+                }
+
+                for &(cue, max_clips) in EXTENDED_BG_PREWARM_CUES {
+                    if shutdown_worker.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let switches = cue_switches_for_surface(cue, surface);
+                    for &candidate in cue_candidates(cue) {
+                        if warm_event(candidate, switches, max_clips) {
+                            resolved_cues_local.insert(cue);
+                            let _ = resolved_tx.send((cue, candidate));
+                            break;
+                        }
+                    }
                 }
 
                 done_worker.store(true, Ordering::Release);
@@ -3076,7 +3607,9 @@ impl PlayAudioBridge {
             return;
         };
 
-        let scaled_gain = cue_default_gain(cue) * self.zone_music.crossfade_gain() * self.engine.music_volume();
+        // `AudioMixer`'s `AudioBus::Music` carries `music_volume` linearly so we pass only the
+        // cue gain * crossfade envelope here (never squared).
+        let scaled_gain = cue_default_gain(cue) * self.zone_music.crossfade_gain();
         if self.zone_music_loop_track != active {
             let _ = self.engine.stop_loop(ZONE_MUSIC_LOOP_TAG);
             self.zone_music_loop_track = active;
@@ -3136,6 +3669,24 @@ impl PlayAudioBridge {
     /// Explicit helper alias for [`Self::trigger`] (used by combat/mission/UI callers firing one-shot cues directly).
     pub fn trigger_cue(&mut self, cue: PlayAudioCue) -> bool {
         self.trigger(cue)
+    }
+
+    /// Dynamically resolves and triggers an Eye-Rip / Bullymong / KD boss intro token via [`eye_rip_cue_for_token`].
+    pub fn trigger_eye_rip_token(&mut self, token: &str) -> bool {
+        match eye_rip_cue_for_token(token) {
+            Some(cue) => self.trigger(cue),
+            None => false,
+        }
+    }
+
+    /// Dynamically resolves and triggers a loot container / ice-pile token via [`loot_container_cue_for_token`].
+    pub fn trigger_loot_container_token(&mut self, token: &str) -> bool {
+        self.trigger(loot_container_cue_for_token(token))
+    }
+
+    /// Dynamically resolves and triggers a surface-switched bullet impact via [`bullet_impact_cue_for_surface`].
+    pub fn trigger_bullet_impact_surface(&mut self, surface_or_material: &str) -> bool {
+        self.trigger(bullet_impact_cue_for_surface(surface_or_material))
     }
 
     /// Plays a world or cinematic Wwise event: routes events matching [`is_cinematic_2d_event_name`]
@@ -3262,8 +3813,11 @@ impl PlayAudioBridge {
             return false;
         }
 
+        let bus = cue.audio_bus();
         if let Some(&cached) = self.resolved_cues.get(&cue)
-            && self.engine.play_event_with_switches(cached, switches, gain)
+            && self
+                .engine
+                .play_event_panned_on_bus_with_switches(cached, switches, gain, 0.0, bus)
         {
             self.last_triggered_event = Some(cached);
             self.total_triggered = self.total_triggered.saturating_add(1);
@@ -3271,7 +3825,10 @@ impl PlayAudioBridge {
         }
 
         for &candidate in cue_candidates(cue) {
-            if self.engine.play_event_with_switches(candidate, switches, gain) {
+            if self
+                .engine
+                .play_event_panned_on_bus_with_switches(candidate, switches, gain, 0.0, bus)
+            {
                 self.resolved_cues.insert(cue, candidate);
                 self.last_triggered_event = Some(candidate);
                 self.total_triggered = self.total_triggered.saturating_add(1);
@@ -3403,20 +3960,28 @@ impl PlayAudioBridge {
             return false;
         }
         let switches = cue_switches_for_surface(cue, self.footstep_surface);
+        let bus = cue.audio_bus();
         if let Some(&cached) = self.resolved_cues.get(&cue)
-            && self
-                .engine
-                .play_event_stereo_gains_with_switches(cached, switches, mix.left_gain, mix.right_gain)
+            && self.engine.play_event_stereo_gains_on_bus_with_switches(
+                cached,
+                switches,
+                mix.left_gain,
+                mix.right_gain,
+                bus,
+            )
         {
             self.last_triggered_event = Some(cached);
             self.total_triggered = self.total_triggered.saturating_add(1);
             return true;
         }
         for &candidate in cue_candidates(cue) {
-            if self
-                .engine
-                .play_event_stereo_gains_with_switches(candidate, switches, mix.left_gain, mix.right_gain)
-            {
+            if self.engine.play_event_stereo_gains_on_bus_with_switches(
+                candidate,
+                switches,
+                mix.left_gain,
+                mix.right_gain,
+                bus,
+            ) {
                 self.resolved_cues.insert(cue, candidate);
                 self.last_triggered_event = Some(candidate);
                 self.total_triggered = self.total_triggered.saturating_add(1);
@@ -3455,6 +4020,40 @@ impl PlayAudioBridge {
     /// Sets the user music volume multiplier (`0.0..=1.0`) for both dual-slot music layers and [`ZoneMusicController`].
     pub fn set_music_volume(&mut self, volume: f32) {
         self.engine.set_music_volume(volume);
+        self.sync_zone_music_mixer();
+    }
+
+    /// Sets the normalized Master volume (`0.0..=1.0`, matching `HostUserOptions::master_volume`; **UNVERIFIED**).
+    pub fn set_master_volume(&mut self, volume: f32) {
+        self.engine.set_master_volume(volume);
+    }
+
+    /// Sets the independent SFX bus volume (`0.0..=1.0`, matching `HostUserOptions::sfx_volume`; **UNVERIFIED**).
+    pub fn set_sfx_volume(&mut self, volume: f32) {
+        self.engine.set_sfx_volume(volume);
+    }
+
+    /// Sets the independent Dialogue / Voice bus volume (`0.0..=1.0`, matching `HostUserOptions::voice_volume`;
+    /// **UNVERIFIED**).
+    pub fn set_dialogue_volume(&mut self, volume: f32) {
+        self.engine.set_dialogue_volume(volume);
+    }
+
+    /// Returns the 4 independent bus volumes (`Master`, `SFX`, `Music`, `Dialogue`).
+    pub fn bus_volumes(&self) -> AudioBusVolumes {
+        self.engine.bus_volumes()
+    }
+
+    /// Atomically applies all 4 independent bus volumes (`Master`, `SFX`, `Music`, `Dialogue`; **UNVERIFIED**).
+    pub fn set_bus_volumes(&mut self, volumes: AudioBusVolumes) {
+        self.engine.set_bus_volumes(volumes);
+        self.sync_zone_music_mixer();
+    }
+
+    /// Applies [`crate::pause_movie::HostUserOptions`] (`master_volume`, `sfx_volume`, `music_volume`,
+    /// `voice_volume`, `0..=100%`) directly to all 4 independent volume buses (**UNVERIFIED**).
+    pub fn apply_user_options(&mut self, options: &crate::pause_movie::HostUserOptions) {
+        self.engine.apply_user_options(options);
         self.sync_zone_music_mixer();
     }
 
@@ -4196,6 +4795,328 @@ mod southern_shelf_tests {
         assert!(bridge.engine_mut().play_event("Ak_Play_Cin_Claptrap_Eye_Stolen", 0.9));
         assert_eq!(bridge.engine().pending_async_decode_count(), 0);
         assert_eq!(bridge.engine().active_voice_count(), 2);
+
+        drop(bridge);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod p5_13_cues_tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn synth_pcm16_wav_mono(samples_i16: &[i16]) -> Vec<u8> {
+        let rate = 48_000u32;
+        let mut fmt_body = Vec::new();
+        fmt_body.extend_from_slice(&1u16.to_le_bytes());
+        fmt_body.extend_from_slice(&1u16.to_le_bytes());
+        fmt_body.extend_from_slice(&rate.to_le_bytes());
+        fmt_body.extend_from_slice(&(rate * 2).to_le_bytes());
+        fmt_body.extend_from_slice(&2u16.to_le_bytes());
+        fmt_body.extend_from_slice(&16u16.to_le_bytes());
+        let mut data_body = Vec::with_capacity(samples_i16.len() * 2);
+        for &s in samples_i16 {
+            data_body.extend_from_slice(&s.to_le_bytes());
+        }
+        let mut wave = Vec::new();
+        wave.extend_from_slice(b"WAVE");
+        wave.extend_from_slice(b"fmt ");
+        wave.extend_from_slice(&(fmt_body.len() as u32).to_le_bytes());
+        wave.extend_from_slice(&fmt_body);
+        wave.extend_from_slice(b"data");
+        wave.extend_from_slice(&(data_body.len() as u32).to_le_bytes());
+        wave.extend_from_slice(&data_body);
+        let mut riff = Vec::new();
+        riff.extend_from_slice(b"RIFF");
+        riff.extend_from_slice(&(wave.len() as u32).to_le_bytes());
+        riff.extend_from_slice(&wave);
+        riff
+    }
+
+    fn build_flat_pck(entries: &[(&str, &[i16])]) -> Vec<u8> {
+        let bank_id = ow_assets::wwise::fnv1_32("Synth_P5_13_Bank");
+        let chunk = |tag: &[u8; 4], payload: &[u8]| {
+            let mut c = Vec::with_capacity(8 + payload.len());
+            c.extend_from_slice(tag);
+            c.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            c.extend_from_slice(payload);
+            c
+        };
+        let mut bkhd = Vec::new();
+        bkhd.extend_from_slice(&62u32.to_le_bytes());
+        bkhd.extend_from_slice(&bank_id.to_le_bytes());
+        let mut didx = Vec::new();
+        let mut data = Vec::new();
+        let mut hirc_bodies = Vec::new();
+        let mut hirc_count = 0u32;
+        for (idx, &(ev_name, pcm)) in entries.iter().enumerate() {
+            let source_id = 31_000u32 + idx as u32;
+            let sound_id = 131_000u32 + idx as u32;
+            let action_id = 231_000u32 + idx as u32;
+            let wav = synth_pcm16_wav_mono(pcm);
+            let offset = data.len() as u32;
+            data.extend_from_slice(&wav);
+            didx.extend_from_slice(&source_id.to_le_bytes());
+            didx.extend_from_slice(&offset.to_le_bytes());
+            didx.extend_from_slice(&(wav.len() as u32).to_le_bytes());
+
+            hirc_bodies.push(ow_assets::wwise::HIRC_SOUND);
+            hirc_bodies.extend_from_slice(&16u32.to_le_bytes());
+            hirc_bodies.extend_from_slice(&sound_id.to_le_bytes());
+            hirc_bodies.extend_from_slice(&0x0001_0001u32.to_le_bytes());
+            hirc_bodies.extend_from_slice(&0u32.to_le_bytes());
+            hirc_bodies.extend_from_slice(&source_id.to_le_bytes());
+
+            hirc_bodies.push(ow_assets::wwise::HIRC_ACTION);
+            hirc_bodies.extend_from_slice(&17u32.to_le_bytes());
+            hirc_bodies.extend_from_slice(&action_id.to_le_bytes());
+            hirc_bodies.extend_from_slice(&ow_assets::wwise::HIRC_ACTION_PLAY.to_le_bytes());
+            hirc_bodies.extend_from_slice(&sound_id.to_le_bytes());
+            hirc_bodies.extend_from_slice(&[0, 0, 4]);
+            hirc_bodies.extend_from_slice(&bank_id.to_le_bytes());
+
+            hirc_bodies.push(ow_assets::wwise::HIRC_EVENT);
+            hirc_bodies.extend_from_slice(&12u32.to_le_bytes());
+            hirc_bodies.extend_from_slice(&ow_assets::wwise::fnv1_32(ev_name).to_le_bytes());
+            hirc_bodies.extend_from_slice(&1u32.to_le_bytes());
+            hirc_bodies.extend_from_slice(&action_id.to_le_bytes());
+            hirc_count += 3;
+        }
+        let mut hirc = Vec::with_capacity(4 + hirc_bodies.len());
+        hirc.extend_from_slice(&hirc_count.to_le_bytes());
+        hirc.extend_from_slice(&hirc_bodies);
+        let mut bnk = Vec::new();
+        bnk.extend_from_slice(&chunk(b"BKHD", &bkhd));
+        bnk.extend_from_slice(&chunk(b"DIDX", &didx));
+        bnk.extend_from_slice(&chunk(b"DATA", &data));
+        bnk.extend_from_slice(&chunk(b"HIRC", &hirc));
+
+        let header_size = 20 + 4 + 24 + 4 + 4u32;
+        let data_offset = 8 + header_size;
+        let mut pck = Vec::new();
+        pck.extend_from_slice(b"AKPK");
+        pck.extend_from_slice(&header_size.to_le_bytes());
+        pck.extend_from_slice(&1u32.to_le_bytes());
+        pck.extend_from_slice(&4u32.to_le_bytes());
+        pck.extend_from_slice(&24u32.to_le_bytes());
+        pck.extend_from_slice(&4u32.to_le_bytes());
+        pck.extend_from_slice(&4u32.to_le_bytes());
+        pck.extend_from_slice(&0u32.to_le_bytes());
+        pck.extend_from_slice(&1u32.to_le_bytes());
+        pck.extend_from_slice(&bank_id.to_le_bytes());
+        pck.extend_from_slice(&1u32.to_le_bytes());
+        pck.extend_from_slice(&(bnk.len() as u32).to_le_bytes());
+        pck.extend_from_slice(&data_offset.to_le_bytes());
+        pck.extend_from_slice(&0u32.to_le_bytes());
+        pck.extend_from_slice(&0u32.to_le_bytes());
+        pck.extend_from_slice(&0u32.to_le_bytes());
+        pck.extend_from_slice(&bnk);
+        pck
+    }
+
+    #[test]
+    fn p5_13_eye_rip_loot_ui_combat_cues_have_unique_labels_gains_buses_and_switches() {
+        assert_eq!(SWITCH_PM_FLESH, ow_assets::wwise::fnv1_32("PM_Flesh"));
+        assert_eq!(SWITCH_PM_ARMOR, ow_assets::wwise::fnv1_32("PM_Armor"));
+        assert_eq!(SWITCH_PM_SHIELD, ow_assets::wwise::fnv1_32("PM_Shield"));
+
+        let mut labels = BTreeSet::new();
+        for &cue in PlayAudioCue::ALL
+            .iter()
+            .chain(PlayAudioCue::ALL_CH2.iter())
+            .chain(PlayAudioCue::ALL_WD6.iter())
+            .chain(PlayAudioCue::ALL_P5_13.iter())
+        {
+            assert!(labels.insert(cue.label()), "duplicate cue label {:?}", cue.label());
+            assert!(!cue_candidates(cue).is_empty(), "missing candidates for {cue:?}");
+            let g = cue_default_gain(cue);
+            assert!(g.is_finite() && g > 0.0 && g <= 1.0, "bad default gain {g:?} for {cue:?}");
+        }
+
+        assert_eq!(PlayAudioCue::ALL_P5_13.len(), 21);
+        for cue in [
+            PlayAudioCue::EyeRipCinematic,
+            PlayAudioCue::BullymongRoar,
+            PlayAudioCue::BullymongIceSmash,
+            PlayAudioCue::BullymongGrabTear,
+            PlayAudioCue::ClaptrapPanicSparks,
+            PlayAudioCue::BossIntroFreezeStinger,
+        ] {
+            assert!(cue.is_eye_rip());
+            assert_eq!(cue.audio_bus(), AudioBus::Sfx);
+            assert!(cue_switches(cue).is_empty());
+        }
+
+        assert_eq!(cue_switches(PlayAudioCue::EnemyHit), &[SWITCH_FIRST_PERSON, SWITCH_PM_FLESH]);
+        assert_eq!(cue_switches(PlayAudioCue::BulletImpactFlesh), &[SWITCH_FIRST_PERSON, SWITCH_PM_FLESH]);
+        assert_eq!(cue_switches(PlayAudioCue::BulletImpactMetal), &[SWITCH_FIRST_PERSON, SWITCH_PM_METAL_SOLID]);
+        assert_eq!(cue_switches(PlayAudioCue::BulletImpactSnow), &[SWITCH_FIRST_PERSON, SWITCH_PM_SNOW]);
+        assert_eq!(cue_switches(PlayAudioCue::BulletImpactIce), &[SWITCH_FIRST_PERSON, SWITCH_PM_ICE]);
+        assert!(PlayAudioCue::BulletImpactFlesh.is_bullet_impact());
+        assert!(PlayAudioCue::BulletImpactIce.is_bullet_impact());
+
+        assert_eq!(PlayAudioCue::MenumapMusic.audio_bus(), AudioBus::Music);
+        assert_eq!(PlayAudioCue::CombatMusic.audio_bus(), AudioBus::Music);
+        assert_eq!(PlayAudioCue::NpcVoiceClaptrap.audio_bus(), AudioBus::Dialogue);
+        assert_eq!(PlayAudioCue::LootIcePileBreak.audio_bus(), AudioBus::Sfx);
+        assert!(PlayAudioCue::EchoOpen.is_ui_menu());
+        assert!(PlayAudioCue::EchoClose.is_ui_menu());
+        assert!(PlayAudioCue::EchoChirp.is_ui_menu());
+    }
+
+    #[test]
+    fn p5_13_dynamic_token_routers_for_eye_rip_loot_containers_and_bullet_impacts() {
+        assert_eq!(eye_rip_cue_for_token("Ak_Play_Cin_Claptrap_Eye_Stolen"), Some(PlayAudioCue::EyeRipCinematic));
+        assert_eq!(eye_rip_cue_for_token("kd_roar"), Some(PlayAudioCue::BullymongRoar));
+        assert_eq!(eye_rip_cue_for_token("bullymong_ice_break_slam"), Some(PlayAudioCue::BullymongIceSmash));
+        assert_eq!(eye_rip_cue_for_token("bullymong_grab_tear_eye_pop"), Some(PlayAudioCue::BullymongGrabTear));
+        assert_eq!(eye_rip_cue_for_token("claptrap_panic_servo_sparks"), Some(PlayAudioCue::ClaptrapPanicSparks));
+        assert_eq!(eye_rip_cue_for_token("boss_intro_freeze_stinger"), Some(PlayAudioCue::BossIntroFreezeStinger));
+        assert_eq!(eye_rip_cue_for_token("Titlecard_Knuckledragger"), Some(PlayAudioCue::BossIntroFreezeStinger));
+        assert_eq!(eye_rip_cue_for_token("unrelated_prop"), None);
+
+        assert_eq!(loot_container_cue_for_token("Skel_BullymongPile"), PlayAudioCue::LootIcePileBreak);
+        assert_eq!(loot_container_cue_for_token("Ice_Pile_03"), PlayAudioCue::LootIcePileBreak);
+        assert_eq!(loot_container_cue_for_token("Ep1_WeaponLocker"), PlayAudioCue::LootLockerOpen);
+        assert_eq!(loot_container_cue_for_token("InteractiveObj_Cashbox"), PlayAudioCue::LootCrateOpen);
+        assert_eq!(loot_container_cue_for_token("Cardboard_Box_01"), PlayAudioCue::LootCrateOpen);
+        assert_eq!(loot_container_cue_for_token("Red_Weapon_Chest"), PlayAudioCue::ChestOpen);
+
+        assert_eq!(bullet_impact_cue_for_surface("PM_Flesh"), PlayAudioCue::BulletImpactFlesh);
+        assert_eq!(bullet_impact_cue_for_surface("WillowAIPawn_Bullymong"), PlayAudioCue::BulletImpactFlesh);
+        assert_eq!(bullet_impact_cue_for_surface("Hyperion_Loader_Metal"), PlayAudioCue::BulletImpactMetal);
+        assert_eq!(bullet_impact_cue_for_surface("Glacial_Snow_Bank"), PlayAudioCue::BulletImpactSnow);
+        assert_eq!(bullet_impact_cue_for_surface("Frozen_Ice_Sheet"), PlayAudioCue::BulletImpactIce);
+        assert_eq!(bullet_impact_cue_for_surface("Generic_Wall"), PlayAudioCue::EnemyHit);
+
+        // End-to-end synthetic bank trigger verification across Eye-Rip, loot, UI, and combat cues.
+        let dir = std::env::temp_dir().join(format!("ow-host-p5-13-tokens-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pck = build_flat_pck(&[
+            ("Play_Cin_Claptrap_Eye_Stolen", &[20_000, -20_000]),
+            ("Play_Mon_BMong_Vox_Roar", &[18_000, -18_000]),
+            ("Play_Seq_Ep01_Bullymong_Ice_Break", &[19_000, -19_000]),
+            ("Play_Mon_BMong_Grab_IcePick", &[16_000, -16_000]),
+            ("Play_CT_ServoShort_HighPerc", &[15_000, -15_000]),
+            ("Play_Cin_Titlecard_Knuckledragger", &[22_000, -22_000]),
+            ("Play_Obj_BullyMong_Pile_Open", &[17_000, -17_000]),
+            ("Play_Locker_Open", &[14_000, -14_000]),
+            ("Play_Metal_Crate_Open", &[13_000, -13_000]),
+            ("Play_Obj_Pickup_Eridium", &[16_000, -16_000]),
+            ("Play_UI_HUD_Token_Unlocked", &[12_000, -12_000]),
+            ("Play_UI_Alert_Level_Up", &[21_000, -21_000]),
+            ("Play_UI_BackMenu_Open_Main", &[11_000, -11_000]),
+            ("Play_UI_BackMenu_Close_Main", &[10_000, -10_000]),
+            ("Play_UI_Alert_CoOp_Ding", &[12_000, -12_000]),
+            ("Play_Portal_Enter", &[19_000, -19_000]),
+            ("Play_UI_Shield_Impact", &[18_000, -18_000]),
+            ("Play_Imp_Bullets", &[16_000, -16_000]),
+            ("Play_FX_Player_Down_State", &[15_000, -15_000]),
+        ]);
+        std::fs::write(dir.join("Audio_Banks.pck"), &pck).unwrap();
+
+        let mut bridge = PlayAudioBridge::new_headless(Some(&dir), 48_000, "Glacial_P");
+        assert!(bridge.trigger_eye_rip_token("eye_stolen"));
+        assert_eq!(bridge.last_triggered_event(), Some(EYE_RIP_STOLEN_SFX));
+        assert!(bridge.trigger_eye_rip_token("kd_roar"));
+        assert_eq!(bridge.last_triggered_event(), Some(BULLYMONG_ROAR_SFX));
+        assert!(bridge.trigger_eye_rip_token("ice_smash"));
+        assert_eq!(bridge.last_triggered_event(), Some(BULLYMONG_ICE_BREAK_SFX));
+        assert!(bridge.trigger_eye_rip_token("grab_tear"));
+        assert_eq!(bridge.last_triggered_event(), Some("Ak_Play_Mon_BMong_Grab_IcePick"));
+        assert!(bridge.trigger_eye_rip_token("claptrap_panic_sparks"));
+        assert_eq!(bridge.last_triggered_event(), Some("Ak_Play_CT_ServoShort_HighPerc"));
+        assert!(bridge.trigger_eye_rip_token("boss_intro_freeze_stinger"));
+        assert_eq!(bridge.last_triggered_event(), Some(TITLECARD_SFX_KNUCKLE_DRAGGER));
+
+        assert!(bridge.trigger_loot_container_token("BullymongPile"));
+        assert_eq!(bridge.last_triggered_event(), Some("Ak_Play_Obj_BullyMong_Pile_Open"));
+        assert!(bridge.trigger_loot_container_token("WeaponLocker"));
+        assert_eq!(bridge.last_triggered_event(), Some("Ak_Play_Locker_Open"));
+        assert!(bridge.trigger_loot_container_token("Cashbox"));
+        assert_eq!(bridge.last_triggered_event(), Some("Ak_Play_Metal_Crate_Open"));
+
+        assert!(bridge.trigger_bullet_impact_surface("PM_Flesh"));
+        assert!(bridge.trigger_bullet_impact_surface("PM_Metal_Solid"));
+        assert!(bridge.trigger_bullet_impact_surface("PM_Snow"));
+        assert!(bridge.trigger_bullet_impact_surface("PM_Ice"));
+        assert!(bridge.trigger(PlayAudioCue::PickupEridium));
+        assert!(bridge.trigger(PlayAudioCue::XpGain));
+        assert!(bridge.trigger(PlayAudioCue::LevelUp));
+        assert!(bridge.trigger(PlayAudioCue::EchoOpen));
+        assert!(bridge.trigger(PlayAudioCue::EchoClose));
+        assert!(bridge.trigger(PlayAudioCue::EchoChirp));
+        assert!(bridge.trigger(PlayAudioCue::FastTravelWarp));
+        assert!(bridge.trigger(PlayAudioCue::ShieldHit));
+        assert!(bridge.trigger(PlayAudioCue::FfylHeartbeat));
+
+        drop(bridge);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p5_13_glacial_background_prewarm_warms_eye_rip_loot_and_vo_without_blocking() {
+        let dir = std::env::temp_dir().join(format!("ow-host-p5-13-glacial-prewarm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let en_dir = dir.join("English(US)");
+        std::fs::create_dir_all(&en_dir).unwrap();
+
+        let pck = build_flat_pck(&[
+            ("Play_Cin_Claptrap_Eye_Stolen", &[22_000, -22_000, 22_000, -22_000]),
+            ("Play_Mon_BMong_Vox_Roar", &[19_000, -19_000]),
+            ("Play_Seq_Ep01_Bullymong_Ice_Break", &[18_000, -18_000]),
+            ("Play_Cin_Titlecard_Knuckledragger", &[21_000, -21_000]),
+            ("Play_Obj_BullyMong_Pile_Open", &[17_000, -17_000]),
+            ("Play_UI_Alert_Level_Up", &[20_000, -20_000]),
+        ]);
+        std::fs::write(dir.join("Audio_Banks.pck"), &pck).unwrap();
+
+        let vo_pck = build_flat_pck(&[
+            ("Play_VO_Ep17_Pt1_09g_EchoX_Claptrap_01", &[16_000, -16_000, 16_000, -16_000]),
+        ]);
+        std::fs::write(en_dir.join("Audio_Banks.pck"), &vo_pck).unwrap();
+
+        let engine = AudioEngine::new_headless(Some(&dir), 48_000).with_async_decode(true);
+        let mut bridge = PlayAudioBridge::from_engine_internal(engine, "Glacial_P", false);
+        let t0 = Instant::now();
+        assert!(bridge.start_background_prewarm());
+        let spawn_ms = t0.elapsed().as_millis();
+        assert!(spawn_ms < 50, "start_background_prewarm blocked main thread for {spawn_ms:?} ms");
+
+        let drained = bridge.drain_background_prewarm();
+        assert!(drained >= 6, "expected >= 6 prewarmed Glacial clips, got {drained:?}");
+        assert!(bridge.is_background_prewarm_finished());
+
+        // Prewarmed Eye-Rip, loot, and level-up cues hit cache immediately with zero async decode submissions.
+        assert!(bridge.trigger(PlayAudioCue::EyeRipCinematic));
+        assert!(bridge.trigger(PlayAudioCue::BullymongRoar));
+        assert!(bridge.trigger(PlayAudioCue::BullymongIceSmash));
+        assert!(bridge.trigger(PlayAudioCue::BossIntroFreezeStinger));
+        assert!(bridge.trigger(PlayAudioCue::LootIcePileBreak));
+        assert!(bridge.trigger(PlayAudioCue::LevelUp));
+        assert_eq!(bridge.engine().pending_async_decode_count(), 0);
+        assert_eq!(bridge.engine().deferred_decode_count(), 0);
+
+        // Prewarmed Eye-Rip Claptrap VO hits cache immediately on enqueue_dialog!
+        let outcome = bridge.engine_mut().enqueue_dialog(crate::audio::DialogLineRequest {
+            line_id: 701,
+            speaker: "Claptrap".to_string(),
+            subtitle_text: "Synthetic panic line".to_string(),
+            portrait_hint: Some("Claptrap".to_string()),
+            wem_source_id: None,
+            event_name: Some(EYE_RIP_VO_CLAPTRAP_PANIC.to_string()),
+            is_echo: false,
+            priority: 96,
+            fallback_duration_sec: 2.0,
+        });
+        assert_eq!(outcome, crate::audio::DialogEnqueueOutcome::StartedImmediately);
+        assert!(
+            bridge.engine().active_dialog().is_some_and(|d| d.has_audio),
+            "prewarmed Eye-Rip VO must attach immediately from vo_clip_cache"
+        );
+        assert!(!bridge.engine().has_pending_dialog_audio());
 
         drop(bridge);
         let _ = std::fs::remove_dir_all(&dir);

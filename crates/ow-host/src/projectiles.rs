@@ -38,8 +38,8 @@
 //!     lane WB-3 host stand-in, UNVERIFIED in the running game).
 
 use ow_combat::firing::{
-    DOT_PERIOD, Falloff, Offset, dot_advance, dot_finish, pattern_offset, radius_damage_scale, radius_status_scale,
-    spread_offset,
+    DOT_PERIOD, Falloff, Offset, Vec3 as CombatVec3, dot_advance, dot_finish, momentum_velocity, pattern_offset,
+    radius_damage_scale, radius_status_scale, spread_offset,
 };
 use ow_core::DetMap;
 use ow_core::num::{atan2_f64, cos_f64, sin_f64, sqrt_f64};
@@ -86,6 +86,198 @@ pub const EXPLOSIVE_FALLOFF: Falloff = Falloff {
     min_damage_percent: 0.6,
 };
 
+/// Cooked `Default__WillowProjectile` / `Default__Behavior_Explode` `InstigatorSelfDamageScale` for weapon rockets
+/// (`1.0`; script-read `WillowPawn.AdjustDamage`, UNVERIFIED live).
+pub const DEFAULT_ROCKET_SELF_DAMAGE_SCALE: f64 = 1.0;
+
+/// Cooked `Startup.upk` `Grenade_DefaultFrag` `InstigatorSelfDamageScale` (`1.0`; UNVERIFIED live).
+pub const DEFAULT_GRENADE_SELF_DAMAGE_SCALE: f64 = 1.0;
+
+/// Cooked `Startup.upk` Tediore reload-throw `InstigatorSelfDamageScale` (`0.5`; Gunerang `0.2`; UNVERIFIED live).
+pub const DEFAULT_TEDIORE_SELF_DAMAGE_SCALE: f64 = 0.5;
+
+/// Cooked `Startup.upk` standard weapon rocket explosion `Behavior_Explode` momentum (`10,000.0`; UNVERIFIED live).
+pub const COOKED_ROCKET_SPLASH_MOMENTUM: f64 = 10_000.0;
+
+/// Cooked `Startup.upk` manufacturer rocket `MaxSpeed` defaults in uu/s (`WEAPON_PROJECTILES.md:60` speed formula
+/// confirmed live; per-brand values cooked, UNVERIFIED live).
+pub const COOKED_BANDIT_MALIWAN_ROCKET_SPEED_UU_S: f64 = 3_000.0;
+pub const COOKED_TEDIORE_ROCKET_SPEED_UU_S: f64 = 3_300.0;
+pub const COOKED_TORGUE_ROCKET_SPEED_UU_S: f64 = 2_600.0;
+pub const COOKED_VLADOF_ROCKET_SPEED_UU_S: f64 = 5_200.0;
+
+/// Torgue gyrojet launch speeds (uu/s) and negative `AirFriction` (`1/s`): AR (`1000`, `-10.0`) and Shotgun
+/// (`600`, `-6.0`) confirmed live at `WEAPON_PROJECTILES.md:59`; Pistol (`800`, `-8.0`) cooked in `Startup.upk`
+/// (UNVERIFIED live).
+pub const COOKED_TORGUE_AR_GYROJET_SPEED_UU_S: f64 = 1_000.0;
+pub const COOKED_TORGUE_AR_AIR_FRICTION: f64 = -10.0;
+pub const COOKED_TORGUE_PISTOL_GYROJET_SPEED_UU_S: f64 = 800.0;
+pub const COOKED_TORGUE_PISTOL_AIR_FRICTION: f64 = -8.0;
+pub const COOKED_TORGUE_SHOTGUN_GYROJET_SPEED_UU_S: f64 = 600.0;
+pub const COOKED_TORGUE_SHOTGUN_AIR_FRICTION: f64 = -6.0;
+
+/// Live-confirmed grenade release delay from pressing throw to projectile spawn, seconds (`0.52-0.53 s`, 4/4 throws;
+/// `WEAPON_PROJECTILES.md:455`).
+pub const GRENADE_THROW_RELEASE_DELAY_S: f32 = 0.52;
+
+/// Live-confirmed total grenade throw lockout duration from press to next throw ready, seconds (`1.04-1.19 s`, 4/4
+/// throws; `WEAPON_PROJECTILES.md:456`).
+pub const GRENADE_THROW_LOCKOUT_S: f32 = 1.05;
+
+/// Script-read `WillowProjectile.DoHitWall` resting speed threshold below which a bouncing projectile comes to rest,
+/// uu/s (UNVERIFIED live).
+pub const GRENADE_AT_REST_SPEED_THRESHOLD_UU_S: f32 = 20.0;
+
+/// Deterministic grenade throw animation/release timer matching live measurements in `WEAPON_PROJECTILES.md:455-456`
+/// (release projectile at `0.52 s`, next throw unlocked at `1.05 s`, 4/4 live throws).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GrenadeThrowTimer {
+    elapsed_s: f32,
+    active: bool,
+    released: bool,
+    release_delay_s: f32,
+    lockout_s: f32,
+}
+
+impl Default for GrenadeThrowTimer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GrenadeThrowTimer {
+    pub const fn new() -> Self {
+        Self {
+            elapsed_s: 0.0,
+            active: false,
+            released: false,
+            release_delay_s: GRENADE_THROW_RELEASE_DELAY_S,
+            lockout_s: GRENADE_THROW_LOCKOUT_S,
+        }
+    }
+
+    /// True while a throw is in progress (locked out from starting another throw).
+    pub const fn is_active(&self) -> bool {
+        self.active
+    }
+
+    /// True after the projectile has been released during the current throw lockout.
+    pub const fn has_released(&self) -> bool {
+        self.released
+    }
+
+    /// Starts a new grenade throw if not currently locked out. Returns `true` when accepted.
+    pub fn begin_throw(&mut self) -> bool {
+        if self.active {
+            return false;
+        }
+        self.elapsed_s = 0.0;
+        self.active = true;
+        self.released = false;
+        true
+    }
+
+    /// Advances the throw timer by `dt` seconds. Returns `true` on the exact step the grenade projectile releases
+    /// (`elapsed >= 0.52 s`), and clears lockout once `elapsed >= 1.05 s`.
+    pub fn tick(&mut self, dt: f32) -> bool {
+        if !self.active || !(dt.is_finite() && dt > 0.0) {
+            return false;
+        }
+        self.elapsed_s += dt;
+        let mut release_now = false;
+        if !self.released && self.elapsed_s + 1e-4 >= self.release_delay_s {
+            self.released = true;
+            release_now = true;
+        }
+        if self.elapsed_s + 1e-4 >= self.lockout_s {
+            self.active = false;
+            self.released = false;
+            self.elapsed_s = 0.0;
+        }
+        release_now
+    }
+}
+
+/// Evaluates `Engine.Actor.TakeRadiusDamage` cylinder-adjusted splash scale: reduces center-to-center distance by the
+/// target's collision cylinder radius (`(center_dist - target_cylinder_radius).max(0.0)`) before applying
+/// `ow_combat::firing::radius_damage_scale` (consistent with live observation at `WEAPON_PROJECTILES.md:526` where a
+/// `500 uu` blast struck a pawn at `523 uu` center distance; exact cylinder-edge formula script-read, UNVERIFIED live).
+pub fn radius_damage_scale_to_cylinder(
+    center_dist: f64,
+    target_cylinder_radius: f64,
+    blast_radius: f64,
+    falloff: &Falloff,
+    full_damage: bool,
+) -> f64 {
+    if !(center_dist.is_finite() && blast_radius.is_finite() && blast_radius > 0.0) {
+        return 0.0;
+    }
+    let cyl_r = if target_cylinder_radius.is_finite() && target_cylinder_radius > 0.0 {
+        target_cylinder_radius
+    } else {
+        0.0
+    };
+    let adj_dist = (center_dist - cyl_r).max(0.0);
+    radius_damage_scale(adj_dist, blast_radius, falloff, full_damage)
+}
+
+/// Computes `WillowProjectile.SetVelocityAndAcceleration` initial `(velocity, acceleration)` in world space:
+/// `Velocity = MaxSpeed * Normal(direction); Velocity.Z += UpwardVelocityBonus; Acceleration = AccelRate * Normal(Velocity)`
+/// (script-read, UNVERIFIED live).
+pub fn rocket_launch_velocity_and_accel(
+    direction: V3,
+    max_speed: f64,
+    upward_velocity_bonus: f64,
+    accel_rate: f64,
+) -> Option<(V3, V3)> {
+    if !(max_speed.is_finite() && max_speed > 0.0) {
+        return None;
+    }
+    let dir = normalize(direction)?;
+    let mut vel = scale(dir, max_speed.min(MAX_PROJECTILE_SPEED_UU_S));
+    if upward_velocity_bonus.is_finite() {
+        vel[2] += upward_velocity_bonus;
+    }
+    let accel = if accel_rate.is_finite() && accel_rate != 0.0 {
+        let v_dir = normalize(vel).unwrap_or(dir);
+        scale(v_dir, accel_rate)
+    } else {
+        [0.0; 3]
+    };
+    Some((vel, accel))
+}
+
+/// Computes radial rocket-jump / splash knockback velocity change `[vx, vy, vz]` in uu/s for a pawn of `pawn_mass`
+/// at `pawn_location` relative to an explosion at `explosion_origin` (`Pawn.TakeDamage`: `momentum / mass`, NOT scaled
+/// down by `InstigatorSelfDamageScale`; script-read, UNVERIFIED live).
+pub fn rocket_jump_velocity_impulse(
+    explosion_origin: V3,
+    pawn_location: V3,
+    splash: &SplashSpec,
+    pawn_mass: f64,
+) -> V3 {
+    if !(is_finite(explosion_origin)
+        && is_finite(pawn_location)
+        && splash.radius.is_finite()
+        && splash.radius > 0.0
+        && splash.momentum.is_finite()
+        && pawn_mass.is_finite()
+        && pawn_mass >= 0.0)
+    {
+        return [0.0; 3];
+    }
+    let delta = sub(pawn_location, explosion_origin);
+    let dist = length(delta);
+    let scale_dmg = radius_damage_scale(dist, splash.radius, &splash.falloff, splash.full_damage);
+    if scale_dmg <= 0.0 {
+        return [0.0; 3];
+    }
+    let dir = normalize(delta).unwrap_or([0.0, 0.0, 1.0]);
+    let mom = scale(dir, splash.momentum * scale_dmg);
+    let dv = momentum_velocity(&CombatVec3 { x: mom[0], y: mom[1], z: mom[2] }, pawn_mass);
+    [dv.x, dv.y, dv.z]
+}
+
 /// Point-ray collision shape (zero extent).
 const POINT_RAY: Shape = Shape::Cylinder { radius: 0.0, half_height: 0.0 };
 
@@ -127,6 +319,12 @@ pub struct ActiveProjectile {
     splash_damage_override: Option<f64>,
     /// True when impact delivers damage solely via explosion splash (rockets and rocket split children).
     splash_only: bool,
+    /// `WillowProjectile.bCauseRadiusDamageToInstigator` (default `true` on rockets & thrown weapons; evaluated only
+    /// when `ProjectileWorld::allow_instigator_self_damage` is enabled to preserve legacy test defaults).
+    cause_radius_damage_to_instigator: bool,
+    /// `Behavior_Explode.InstigatorSelfDamageScale` (`1.0` rockets/grenades, `0.5` Tediore throws; applied in
+    /// `WillowPawn.AdjustDamage` when `owner_pawn == Some(target.pawn)`).
+    instigator_self_damage_scale: f64,
 }
 
 /// A direct impact from a projectile or instant-hit pellet against a pawn or world brush.
@@ -482,7 +680,14 @@ fn target_cylinder_radius(shape: Shape) -> f64 {
 }
 
 /// Evaluates `Behavior_Explode` splash damage (`ow_combat::firing::radius_damage_scale`) across all `targets` within
-/// `spec.radius` (excluding `owner_pawn`).
+/// `spec.radius`.
+///
+/// - When `allow_self_damage` is `false`, `owner_pawn` is skipped (legacy host default).
+/// - When `allow_self_damage` is `true` (`WillowProjectile.bCauseRadiusDamageToInstigator`), `owner_pawn` receives
+///   self-damage scaled by `instigator_self_damage_scale` (`WillowPawn.AdjustDamage`: `1.0` rockets/grenades, `0.5`
+///   Tediore throws) and FULL radial knockback `momentum` (enabling rocket-jumping).
+/// - Honors `Status_Amp.bNoStatusEffectChanceFalloff = true` (`Startup.upk` / `WillowPawn.TakeRadiusDamage`): Slag
+///   splash keeps `status_radius_scale = 1.0` across the entire blast radius.
 #[allow(clippy::too_many_arguments)]
 fn evaluate_splash_impl<T, F>(
     projectile_id: u64,
@@ -492,6 +697,8 @@ fn evaluate_splash_impl<T, F>(
     base_splash_damage: f64,
     status: Option<StatusEffectSpec>,
     owner_pawn: Option<ObjRef>,
+    allow_self_damage: bool,
+    instigator_self_damage_scale: f64,
     targets: &[T],
     as_target: F,
     out_hits: &mut Vec<SplashHitEvent>,
@@ -501,9 +708,18 @@ fn evaluate_splash_impl<T, F>(
     if !(spec.radius.is_finite() && spec.radius > 0.0 && base_splash_damage.is_finite() && base_splash_damage >= 0.0) {
         return;
     }
+    let self_scale = if instigator_self_damage_scale.is_finite() && instigator_self_damage_scale >= 0.0 {
+        instigator_self_damage_scale
+    } else {
+        1.0
+    };
     for entry in targets {
         let (target, _) = as_target(entry);
-        if owner_pawn == Some(target.pawn) || !is_finite(target.location) {
+        if !is_finite(target.location) {
+            continue;
+        }
+        let is_self = owner_pawn == Some(target.pawn);
+        if is_self && !allow_self_damage {
             continue;
         }
         let delta = sub(target.location, origin);
@@ -512,11 +728,20 @@ fn evaluate_splash_impl<T, F>(
         if scale_dmg <= 0.0 {
             continue;
         }
-        let damage = base_splash_damage * scale_dmg;
+        let damage = if is_self {
+            base_splash_damage * scale_dmg * self_scale
+        } else {
+            base_splash_damage * scale_dmg
+        };
         let dir = normalize(delta).unwrap_or([0.0, 0.0, 1.0]);
         let mom_mag = if spec.momentum.is_finite() { spec.momentum * scale_dmg } else { 0.0 };
         let momentum = scale(dir, mom_mag);
-        let status_r_scale = radius_status_scale(dist, target_cylinder_radius(target.shape), spec.radius);
+        // `Startup.upk` `Status_Amp` (Slag) sets `bNoStatusEffectChanceFalloff = True` (`WillowPawn.TakeRadiusDamage`).
+        let status_r_scale = if status.is_some_and(|s| s.element == DamageElement::Slag) {
+            1.0
+        } else {
+            radius_status_scale(dist, target_cylinder_radius(target.shape), spec.radius)
+        };
         out_hits.push(SplashHitEvent {
             projectile_id,
             kind,
@@ -543,6 +768,8 @@ fn evaluate_splash(
     base_splash_damage: f64,
     status: Option<StatusEffectSpec>,
     owner_pawn: Option<ObjRef>,
+    allow_self_damage: bool,
+    instigator_self_damage_scale: f64,
     targets: &[PawnTarget],
     out_hits: &mut Vec<SplashHitEvent>,
 ) {
@@ -554,6 +781,8 @@ fn evaluate_splash(
         base_splash_damage,
         status,
         owner_pawn,
+        allow_self_damage,
+        instigator_self_damage_scale,
         targets,
         target_pair_plain,
         out_hits,
@@ -611,6 +840,10 @@ fn basis_from_forward(forward: V3) -> (V3, V3, V3) {
 pub struct ProjectileWorld {
     next_id: u64,
     projectiles: Vec<ActiveProjectile>,
+    /// When `true`, explosions with `cause_radius_damage_to_instigator` hit `owner_pawn` using
+    /// `instigator_self_damage_scale` (`WillowProjectile.bCauseRadiusDamageToInstigator` + `WillowPawn.AdjustDamage`)
+    /// plus full radial knockback (default `false` for backwards compatibility with existing host tests).
+    allow_instigator_self_damage: bool,
 }
 
 impl ProjectileWorld {
@@ -618,6 +851,59 @@ impl ProjectileWorld {
         Self {
             next_id: 1,
             projectiles: Vec::new(),
+            allow_instigator_self_damage: false,
+        }
+    }
+
+    /// Enables or disables instigator splash self-damage & knockback (`WillowProjectile.bCauseRadiusDamageToInstigator`,
+    /// script-read, UNVERIFIED live).
+    pub fn with_instigator_self_damage(mut self, allow: bool) -> Self {
+        self.allow_instigator_self_damage = allow;
+        self
+    }
+
+    /// Sets whether explosions may damage and knock back their own `owner_pawn`.
+    pub fn set_allow_instigator_self_damage(&mut self, allow: bool) {
+        self.allow_instigator_self_damage = allow;
+    }
+
+    /// True when instigator splash self-damage & knockback is enabled on this world.
+    pub const fn allow_instigator_self_damage(&self) -> bool {
+        self.allow_instigator_self_damage
+    }
+
+    /// Overrides `bCauseRadiusDamageToInstigator` and `InstigatorSelfDamageScale` on one active projectile by `id`
+    /// (e.g. Gunerang `0.2`, custom rocket launcher `1.0`). Returns `true` if found.
+    pub fn set_projectile_self_damage(
+        &mut self,
+        projectile_id: u64,
+        cause_self_damage: bool,
+        self_damage_scale: f64,
+    ) -> bool {
+        let Some(p) = self.projectiles.iter_mut().find(|p| p.id == projectile_id) else {
+            return false;
+        };
+        p.cause_radius_damage_to_instigator = cause_self_damage;
+        if self_damage_scale.is_finite() && self_damage_scale >= 0.0 {
+            p.instigator_self_damage_scale = self_damage_scale;
+        }
+        true
+    }
+
+    /// Applies `WillowProjectile.SetVelocityAndAcceleration` (`AccelRate * Normal(Velocity)`) onto one active
+    /// projectile by `id`. Returns `true` if found.
+    pub fn set_projectile_forward_accel_rate(&mut self, projectile_id: u64, accel_rate_uu_s2: f64) -> bool {
+        let Some(p) = self.projectiles.iter_mut().find(|p| p.id == projectile_id) else {
+            return false;
+        };
+        if !accel_rate_uu_s2.is_finite() {
+            return false;
+        }
+        if let Some(dir) = normalize(p.vel) {
+            p.acceleration_uu_s2 = scale(dir, accel_rate_uu_s2);
+            true
+        } else {
+            false
         }
     }
 
@@ -792,6 +1078,8 @@ impl ProjectileWorld {
                                     damage * spec.damage_scale,
                                     profile.status,
                                     owner_pawn,
+                                    self.allow_instigator_self_damage,
+                                    DEFAULT_ROCKET_SELF_DAMAGE_SCALE,
                                     pawn_targets,
                                     &as_target,
                                     &mut splash_hits,
@@ -832,6 +1120,8 @@ impl ProjectileWorld {
                                     damage * spec.damage_scale,
                                     profile.status,
                                     owner_pawn,
+                                    self.allow_instigator_self_damage,
+                                    DEFAULT_ROCKET_SELF_DAMAGE_SCALE,
                                     pawn_targets,
                                     &as_target,
                                     &mut splash_hits,
@@ -921,6 +1211,8 @@ impl ProjectileWorld {
                         owner_pawn,
                         splash_damage_override: None,
                         splash_only: kind == ProjectileKind::Rocket && profile.impact_splash.is_some(),
+                        cause_radius_damage_to_instigator: profile.impact_splash.is_some(),
+                        instigator_self_damage_scale: DEFAULT_ROCKET_SELF_DAMAGE_SCALE,
                     };
                     report.spawned_ids.push(self.push_bounded(proj));
                 }
@@ -1014,6 +1306,8 @@ impl ProjectileWorld {
             owner_pawn,
             splash_damage_override: Some(splash_damage),
             splash_only: false,
+            cause_radius_damage_to_instigator: true,
+            instigator_self_damage_scale: DEFAULT_TEDIORE_SELF_DAMAGE_SCALE,
         };
         Some(self.push_bounded(proj))
     }
@@ -1162,6 +1456,8 @@ impl ProjectileWorld {
                                 splash_dmg,
                                 p.status,
                                 p.owner_pawn,
+                                self.allow_instigator_self_damage && p.cause_radius_damage_to_instigator,
+                                p.instigator_self_damage_scale,
                                 pawn_targets,
                                 &as_target,
                                 &mut report.splash_hits,
@@ -1205,6 +1501,8 @@ impl ProjectileWorld {
                                 splash_dmg,
                                 p.status,
                                 p.owner_pawn,
+                                self.allow_instigator_self_damage && p.cause_radius_damage_to_instigator,
+                                p.instigator_self_damage_scale,
                                 pawn_targets,
                                 &as_target,
                                 &mut report.splash_hits,
@@ -1272,6 +1570,8 @@ impl ProjectileWorld {
                         owner_pawn: p.owner_pawn,
                         splash_damage_override: p.splash_damage_override,
                         splash_only: p.splash_only,
+                        cause_radius_damage_to_instigator: p.cause_radius_damage_to_instigator,
+                        instigator_self_damage_scale: p.instigator_self_damage_scale,
                     });
                 }
                 report.split_parent_ids.push(p.id);
@@ -2694,6 +2994,10 @@ pub struct GrenadePool {
     next_id: u64,
     grenades: Vec<ActiveGrenade>,
     floor_z: f32,
+    /// When `true`, grenade detonations and Bouncing Betty pulses also damage `owner_pawn` at
+    /// [`DEFAULT_GRENADE_SELF_DAMAGE_SCALE`] (`1.0`, `WillowProjectile.bCauseRadiusDamageToInstigator`; default
+    /// `false` for backwards compatibility with existing host tests).
+    allow_instigator_self_damage: bool,
 }
 
 impl Default for GrenadePool {
@@ -2708,7 +3012,24 @@ impl GrenadePool {
             next_id: 1,
             grenades: Vec::new(),
             floor_z: 0.0,
+            allow_instigator_self_damage: false,
         }
+    }
+
+    /// Enables or disables grenade splash self-damage against `owner_pawn` (`DEFAULT_GRENADE_SELF_DAMAGE_SCALE = 1.0`).
+    pub fn with_instigator_self_damage(mut self, allow: bool) -> Self {
+        self.allow_instigator_self_damage = allow;
+        self
+    }
+
+    /// Sets whether grenades in this pool may damage their own `owner_pawn`.
+    pub fn set_allow_instigator_self_damage(&mut self, allow: bool) {
+        self.allow_instigator_self_damage = allow;
+    }
+
+    /// True when grenade splash self-damage against `owner_pawn` is enabled on this pool.
+    pub const fn allow_instigator_self_damage(&self) -> bool {
+        self.allow_instigator_self_damage
     }
 
     /// Configures the fallback floor plane Z coordinate used when no world trace hits (host stand-in, UNVERIFIED).
@@ -3217,6 +3538,8 @@ impl GrenadePool {
                             f64::from(g.spec.damage),
                             grenade_element_status_spec(pulse_elem, g.spec.damage),
                             owner,
+                            self.allow_instigator_self_damage,
+                            DEFAULT_GRENADE_SELF_DAMAGE_SCALE,
                             pawns,
                             &mut report.splash_hits,
                         );
@@ -3383,7 +3706,7 @@ impl GrenadePool {
                         if g.vel[2] < GRENADE_RUBBERIZED_MIN_HOP_Z_UU_S {
                             g.vel[2] = GRENADE_RUBBERIZED_MIN_HOP_Z_UU_S;
                         }
-                    } else if len_f3(g.vel) < 20.0 && n[2] > 0.5 {
+                    } else if len_f3(g.vel) < GRENADE_AT_REST_SPEED_THRESHOLD_UU_S && n[2] > 0.5 {
                         g.vel = [0.0, 0.0, 0.0];
                         g.landed = true;
                     }
@@ -3401,7 +3724,8 @@ impl GrenadePool {
                         }
                     } else {
                         let horiz_sq = g.vel[0] * g.vel[0] + g.vel[1] * g.vel[1];
-                        if g.vel[2] < 20.0 && horiz_sq < 400.0 {
+                        let rest_sq = GRENADE_AT_REST_SPEED_THRESHOLD_UU_S * GRENADE_AT_REST_SPEED_THRESHOLD_UU_S;
+                        if g.vel[2] < GRENADE_AT_REST_SPEED_THRESHOLD_UU_S && horiz_sq < rest_sq {
                             g.vel = [0.0, 0.0, 0.0];
                             g.landed = true;
                         }
@@ -3550,6 +3874,8 @@ impl GrenadePool {
                         f64::from(g.spec.damage),
                         splash_status,
                         owner,
+                        self.allow_instigator_self_damage,
+                        DEFAULT_GRENADE_SELF_DAMAGE_SCALE,
                         pawns,
                         &mut report.splash_hits,
                     );
@@ -5381,5 +5707,307 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn p5_10_rocket_splash_self_damage_knockback_and_tediore_half_self_scale() {
+        let refs = synth_obj_refs(2);
+        let (owner, enemy) = (refs[0], refs[1]);
+        let wall = CollisionWorld::new(vec![wall_brush_at_x(100.0, 1)]);
+        // Owner stands 50 uu from wall (at x=50), enemy also 50 uu from wall impact along +Y (at x=100, y=50).
+        let targets = [
+            PawnTarget::cylinder(owner, [50.0, 0.0, 60.0], 30.0, 60.0),
+            PawnTarget::cylinder(enemy, [100.0, 50.0, 60.0], 30.0, 60.0),
+        ];
+
+        let mut rocket_prof = WeaponFiringProfile::default_hitscan();
+        rocket_prof.fire_kind = WeaponFireKind::RocketProjectile;
+        rocket_prof.speed_uu_s = COOKED_BANDIT_MALIWAN_ROCKET_SPEED_UU_S;
+        rocket_prof.gravity_scale = 0.0;
+        rocket_prof.element = DamageElement::Explosive;
+        rocket_prof.impact_splash = Some(SplashSpec {
+            radius: 300.0,
+            damage_scale: 1.0,
+            full_damage: false,
+            falloff: EXPLOSIVE_FALLOFF,
+            momentum: COOKED_ROCKET_SPLASH_MOMENTUM,
+            element: DamageElement::Explosive,
+        });
+
+        // 1. Default `ProjectileWorld::new()` preserves legacy owner exclusion.
+        let mut pw_legacy = ProjectileWorld::new();
+        assert!(!pw_legacy.allow_instigator_self_damage());
+        let mut rng = GameRng::from_world_seed(51010, ParityMode::Off);
+        let mut pat = 0;
+        pw_legacy.spawn_shot(
+            &rocket_prof,
+            [60.0, 0.0, 60.0],
+            Rotator::default(),
+            1,
+            0.0,
+            500.0,
+            Some(owner),
+            &mut pat,
+            &mut rng,
+            &wall,
+            &targets,
+        );
+        let rep_legacy = pw_legacy.step(0.05, &wall, &targets, &mut rng);
+        assert!(
+            rep_legacy.splash_hits.iter().all(|h| h.target != owner),
+            "default ProjectileWorld must keep owner excluded"
+        );
+
+        // 2. With `allow_instigator_self_damage(true)` (`WillowProjectile.bCauseRadiusDamageToInstigator`),
+        // rocket damages owner at `DEFAULT_ROCKET_SELF_DAMAGE_SCALE = 1.0` and imparts full radial knockback.
+        let mut pw_self = ProjectileWorld::new().with_instigator_self_damage(true);
+        pw_self.spawn_shot(
+            &rocket_prof,
+            [60.0, 0.0, 60.0],
+            Rotator::default(),
+            1,
+            0.0,
+            500.0,
+            Some(owner),
+            &mut pat,
+            &mut rng,
+            &wall,
+            &targets,
+        );
+        let rep_self = pw_self.step(0.05, &wall, &targets, &mut rng);
+        let owner_hit = rep_self
+            .splash_hits
+            .iter()
+            .find(|h| h.target == owner)
+            .expect("rocket must self-damage owner when enabled");
+        let enemy_hit = rep_self
+            .splash_hits
+            .iter()
+            .find(|h| h.target == enemy)
+            .expect("rocket must also damage enemy");
+        // Both are 50 uu from impact (inside 0.3 * 300 = 90 uu max-damage core) -> scale = 1.0.
+        assert!((owner_hit.damage - 500.0).abs() < 1e-6);
+        assert!((enemy_hit.damage - 500.0).abs() < 1e-6);
+        // Owner knockback points away from wall along -X with full COOKED_ROCKET_SPLASH_MOMENTUM (10,000).
+        assert!(owner_hit.momentum[0] < -9_999.0, "expected -X knockback, got {:?}", owner_hit.momentum);
+
+        // Rocket-jump impulse helper (`Pawn.TakeDamage`: momentum / mass = 10,000 / 100 = 100 uu/s upward).
+        let rj = rocket_jump_velocity_impulse(
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 60.0],
+            &rocket_prof.impact_splash.unwrap(),
+            100.0,
+        );
+        assert!((rj[2] - 100.0).abs() < 1e-6 && rj[0].abs() < 1e-9 && rj[1].abs() < 1e-9);
+
+        // 3. Tediore reload throw self-damage uses `DEFAULT_TEDIORE_SELF_DAMAGE_SCALE = 0.5` (`Startup.upk`),
+        // so owner takes 50% of enemy splash damage at identical distance!
+        let tediore_spec = TedioreThrowSpec {
+            enabled: true,
+            speed: 2_700.0,
+            gravity_scale: 0.0,
+            splash_radius: 160.0,
+            direct_fraction: 0.5,
+            splash_fraction: 0.5,
+            upward_velocity_bonus: 0.0,
+            full_damage: true,
+        };
+        let tid = pw_self
+            .spawn_tediore_throw(
+                &tediore_spec,
+                [60.0, 0.0, 60.0],
+                [1.0, 0.0, 0.0],
+                100.0,
+                4,
+                DamageElement::Explosive,
+                None,
+                Some(owner),
+            )
+            .expect("tediore throw spawns");
+        let rep_ted = pw_self.step(0.05, &wall, &targets, &mut rng);
+        let ted_owner = rep_ted.splash_hits.iter().find(|h| h.target == owner).expect("tediore self-splash");
+        let ted_enemy = rep_ted.splash_hits.iter().find(|h| h.target == enemy).expect("tediore enemy splash");
+        // Total = 400 -> 50% splash = 200 -> enemy takes 200, owner takes 200 * 0.5 = 100.
+        assert!((ted_enemy.damage - 200.0).abs() < 1e-6, "enemy expected 200, got {}", ted_enemy.damage);
+        assert!((ted_owner.damage - 100.0).abs() < 1e-6, "owner expected 100 (0.5x), got {}", ted_owner.damage);
+        assert_eq!(ted_owner.projectile_id, tid);
+
+        // Per-projectile override: Gunerang `0.2` self-damage scale & `cause_self_damage = false`.
+        let tid2 = pw_self
+            .spawn_tediore_throw(
+                &tediore_spec,
+                [60.0, 0.0, 60.0],
+                [1.0, 0.0, 0.0],
+                100.0,
+                4,
+                DamageElement::Explosive,
+                None,
+                Some(owner),
+            )
+            .unwrap();
+        assert!(pw_self.set_projectile_self_damage(tid2, true, 0.2));
+        let rep_gunerang = pw_self.step(0.05, &wall, &targets, &mut rng);
+        let gunerang_owner = rep_gunerang.splash_hits.iter().find(|h| h.target == owner).unwrap();
+        assert!((gunerang_owner.damage - 40.0).abs() < 1e-6, "Gunerang 0.2x self-damage expected 40");
+    }
+
+    #[test]
+    fn p5_10_torgue_gyrojets_rocket_accel_and_cylinder_adjusted_splash() {
+        let empty = CollisionWorld::new(Vec::new());
+        let mut rng = GameRng::from_world_seed(51011, ParityMode::Off);
+        let mut pat = 0;
+
+        // 1. All 3 Torgue gyrojet families (`WEAPON_PROJECTILES.md:59` live AR/SG + cooked `Startup.upk` Pistol):
+        // vel *= (1 - AirFriction * dt), zero gravity drop.
+        let cases = [
+            ("AR", COOKED_TORGUE_AR_GYROJET_SPEED_UU_S, COOKED_TORGUE_AR_AIR_FRICTION),
+            ("Pistol", COOKED_TORGUE_PISTOL_GYROJET_SPEED_UU_S, COOKED_TORGUE_PISTOL_AIR_FRICTION),
+            ("Shotgun", COOKED_TORGUE_SHOTGUN_GYROJET_SPEED_UU_S, COOKED_TORGUE_SHOTGUN_AIR_FRICTION),
+        ];
+        for (label, speed, air_friction) in cases {
+            let mut prof = WeaponFiringProfile::default_hitscan();
+            prof.fire_kind = WeaponFireKind::LightBullet;
+            prof.speed_uu_s = speed;
+            prof.air_friction = air_friction;
+            prof.gravity_scale = 0.0;
+            let mut pw = ProjectileWorld::new();
+            let id = pw
+                .spawn_shot(&prof, [0.0, 0.0, 100.0], Rotator::default(), 1, 0.0, 50.0, None, &mut pat, &mut rng, &empty, &[])
+                .spawned_ids[0];
+            let dt = 0.02;
+            pw.step(dt, &empty, &[], &mut rng);
+            let p = pw.active().iter().find(|p| p.id == id).unwrap();
+            let expected_vx = speed * (1.0 - air_friction * dt);
+            assert!(
+                (p.vel[0] - expected_vx).abs() < 1e-6 && (p.pos[2] - 100.0).abs() < 1e-9,
+                "Torgue {label} expected vx={expected_vx}, got {:?} at z={}",
+                p.vel,
+                p.pos[2]
+            );
+        }
+
+        // 2. `WillowProjectile.SetVelocityAndAcceleration` (`AccelRate` along launch velocity, flat `PHYS_Projectile`).
+        let (vel, accel) = rocket_launch_velocity_and_accel([1.0, 0.0, 0.0], 2_000.0, 0.0, 4_000.0).unwrap();
+        assert!((vel[0] - 2_000.0).abs() < 1e-9 && (accel[0] - 4_000.0).abs() < 1e-9);
+        let mut r_prof = WeaponFiringProfile::default_hitscan();
+        r_prof.fire_kind = WeaponFireKind::RocketProjectile;
+        r_prof.speed_uu_s = COOKED_TORGUE_ROCKET_SPEED_UU_S;
+        r_prof.gravity_scale = 0.0;
+        let mut pw = ProjectileWorld::new();
+        let rid = pw
+            .spawn_shot(&r_prof, [0.0, 0.0, 100.0], Rotator::default(), 1, 0.0, 100.0, None, &mut pat, &mut rng, &empty, &[])
+            .spawned_ids[0];
+        assert!(pw.set_projectile_forward_accel_rate(rid, 2_000.0));
+        pw.step(0.1, &empty, &[], &mut rng);
+        let r = pw.active().iter().find(|p| p.id == rid).unwrap();
+        assert!((r.vel[0] - (COOKED_TORGUE_ROCKET_SPEED_UU_S + 200.0)).abs() < 1e-6);
+        assert!((r.pos[2] - 100.0).abs() < 1e-9, "PHYS_Projectile rocket must not fall");
+
+        // 3. `Engine.Actor.TakeRadiusDamage` cylinder-adjusted splash (`WEAPON_PROJECTILES.md:526`:
+        // 500 uu blast reaches pawn with 42 uu cylinder at 523 uu center distance -> adj = 481 <= 500).
+        let center_only = radius_damage_scale(523.0, 500.0, &EXPLOSIVE_FALLOFF, true);
+        let cyl_adj = radius_damage_scale_to_cylinder(523.0, 42.0, 500.0, &EXPLOSIVE_FALLOFF, true);
+        assert_eq!(center_only, 0.0);
+        assert!((cyl_adj - 1.0).abs() < 1e-9, "cylinder-edge hit at 523 - 42 = 481 <= 500 must register");
+    }
+
+    #[test]
+    fn p5_10_slag_splash_has_no_status_chance_falloff_while_fire_falls_off() {
+        let wall = CollisionWorld::new(vec![wall_brush_at_x(100.0, 1)]);
+        let enemy = synth_obj_refs(1)[0];
+        // Enemy is 180 uu from wall impact along +Y with 20 uu cylinder radius; blast radius = 200 uu.
+        // Fire status_radius_scale = 1 - (180 - 20) / 200 = 0.20; Slag (`bNoStatusEffectChanceFalloff = True`) = 1.0.
+        let targets = [PawnTarget::cylinder(enemy, [100.0, 180.0, 60.0], 20.0, 60.0)];
+
+        let run_elem = |elem: DamageElement| {
+            let mut prof = WeaponFiringProfile::default_hitscan();
+            prof.fire_kind = WeaponFireKind::RocketProjectile;
+            prof.speed_uu_s = 3_000.0;
+            prof.element = elem;
+            prof.status = Some(StatusEffectSpec {
+                element: elem,
+                dps: if elem == DamageElement::Slag { 0.0 } else { 20.0 },
+                duration_s: if elem == DamageElement::Slag { 8.0 } else { 5.0 },
+                base_chance: 0.40,
+            });
+            prof.impact_splash = Some(SplashSpec {
+                radius: 200.0,
+                damage_scale: 1.0,
+                full_damage: true,
+                falloff: EXPLOSIVE_FALLOFF,
+                momentum: 0.0,
+                element: elem,
+            });
+            let mut pw = ProjectileWorld::new();
+            let mut rng = GameRng::from_world_seed(51012, ParityMode::Off);
+            let mut pat = 0;
+            pw.spawn_shot(&prof, [60.0, 0.0, 60.0], Rotator::default(), 1, 0.0, 100.0, None, &mut pat, &mut rng, &wall, &targets);
+            let rep = pw.step(0.05, &wall, &targets, &mut rng);
+            assert_eq!(rep.splash_hits.len(), 1);
+            rep.splash_hits[0].status_radius_scale
+        };
+
+        let fire_scale = run_elem(DamageElement::Fire);
+        let slag_scale = run_elem(DamageElement::Slag);
+        assert!((fire_scale - 0.20).abs() < 1e-6, "Fire splash status scale expected 0.20, got {fire_scale}");
+        assert!((slag_scale - 1.0).abs() < 1e-9, "Slag splash must ignore status chance falloff, got {slag_scale}");
+    }
+
+    #[test]
+    fn p5_10_grenade_throw_timer_contact_vs_spawn_fuse_and_self_damage() {
+        // 1. Live-confirmed grenade release delay (`0.52 s`) & total lockout (`1.05 s`, `WEAPON_PROJECTILES.md:455-456`).
+        let mut timer = GrenadeThrowTimer::new();
+        assert!(!timer.is_active());
+        assert!(timer.begin_throw());
+        assert!(!timer.begin_throw(), "lockout must reject overlapping throw");
+
+        let mut released_at_ms = None;
+        let mut unlocked_at_ms = None;
+        for step in 1..=120u32 {
+            let released = timer.tick(0.01);
+            if released {
+                assert!(released_at_ms.is_none(), "release must fire once per throw");
+                released_at_ms = Some(step * 10);
+            }
+            if !timer.is_active() && unlocked_at_ms.is_none() {
+                unlocked_at_ms = Some(step * 10);
+            }
+        }
+        assert_eq!(released_at_ms, Some(520), "grenade release expected at 0.52 s");
+        assert_eq!(unlocked_at_ms, Some(1050), "grenade lockout expected to clear at 1.05 s");
+        assert!(timer.begin_throw(), "new throw accepted after 1.05 s lockout");
+
+        // 2. Contact fuse (`1.8 s` once-only) vs max spawn fuse (`6.0 s`):
+        // A grenade falling through open air does not detonate at 1.8 s, but waits for 6.0 s max spawn fuse.
+        let mut air_pool = GrenadePool::new().with_floor_z(-1_000_000.0);
+        let frag_spec = GrenadeSpec::default();
+        air_pool.throw_grenade([0.0, 0.0, 5000.0], [1.0, 0.0, 0.0], frag_spec);
+        let det_early = air_pool.step(2.0, &[], |_, _| None);
+        assert!(det_early.is_empty(), "uncontacted Lobbed frag must not detonate at 2.0 s");
+        assert!(!air_pool.active()[0].contact_fuse_armed());
+        let det_spawn = air_pool.step(4.1, &[], |_, _| None);
+        assert_eq!(det_spawn.len(), 1, "uncontacted Lobbed frag must detonate by 6.0 s max spawn fuse");
+
+        // 3. Grenade splash self-damage opt-in (`DEFAULT_GRENADE_SELF_DAMAGE_SCALE = 1.0`, script-read).
+        let owner = synth_obj_refs(1)[0];
+        let pawns = [PawnTarget::cylinder(owner, [0.0, 0.0, 60.0], 30.0, 60.0)];
+        let mut self_pool = GrenadePool::new().with_instigator_self_damage(true).with_floor_z(0.0);
+        let short_frag = GrenadeSpec {
+            damage: 250.0,
+            blast_radius_uu: 380.0,
+            fuse_time_s: 0.1,
+            element: VfxElement::Explosive,
+            delivery: GrenadeDelivery::Longbow,
+            child_count: 0,
+        };
+        self_pool.throw_grenade([0.0, 0.0, 60.0], [1.0, 0.0, 0.0], short_frag);
+        let rep = self_pool.step_with_signals_for_pawns(0.2, &pawns, Some(owner), |o, _| Some((o, [0.0, 0.0, 1.0])));
+        assert_eq!(rep.detonations.len(), 1);
+        let self_hit = rep
+            .splash_hits
+            .iter()
+            .find(|h| h.target == owner)
+            .expect("grenade must damage owner when allow_instigator_self_damage is enabled");
+        assert!((self_hit.damage - 250.0).abs() < 1e-4);
     }
 }
