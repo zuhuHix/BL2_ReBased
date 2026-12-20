@@ -265,6 +265,131 @@ pub(super) fn format_perf_log_line(
     )
 }
 
+/// Default sun elevation (degrees) used when `--live-tune` sets `sun_azimuth_deg` without
+/// `sun_elevation_deg` (Wave 7 W7-6; **UNVERIFIED** host dev tooling).
+const LIVE_TUNE_DEFAULT_SUN_ELEVATION_DEG: f32 = 35.0;
+
+/// Default sun azimuth (degrees) used when `--live-tune` sets `sun_elevation_deg` without
+/// `sun_azimuth_deg` (Wave 7 W7-6; **UNVERIFIED** host dev tooling).
+const LIVE_TUNE_DEFAULT_SUN_AZIMUTH_DEG: f32 = 0.0;
+
+/// Maps [`crate::live_tune::LiveTuneParams`] into [`crate::render::LiveRenderOverrides`] for
+/// [`SceneRenderer::set_live_render_overrides`] (Wave 7 W7-1 / W7-6; **UNVERIFIED** host dev
+/// tooling). Clearing all fields back to `None` returns [`crate::render::LiveRenderOverrides::default`].
+pub fn live_render_overrides_from_params(
+    params: &crate::live_tune::LiveTuneParams,
+) -> crate::render::LiveRenderOverrides {
+    let clean = params.sanitized();
+    let sun_direction = match (clean.sun_elevation_deg, clean.sun_azimuth_deg) {
+        (Some(elev), Some(azim)) => Some(crate::live_tune::sun_direction_from_angles_deg(elev, azim)),
+        (Some(elev), None) => Some(crate::live_tune::sun_direction_from_angles_deg(
+            elev,
+            LIVE_TUNE_DEFAULT_SUN_AZIMUTH_DEG,
+        )),
+        (None, Some(azim)) => Some(crate::live_tune::sun_direction_from_angles_deg(
+            LIVE_TUNE_DEFAULT_SUN_ELEVATION_DEG,
+            azim,
+        )),
+        (None, None) => None,
+    };
+    crate::render::LiveRenderOverrides {
+        sun_direction,
+        sun_intensity_scale: clean.sun_intensity_scale,
+        sun_color_rgb: clean.sun_color_rgb,
+        shadow_strength: clean.shadow_strength,
+        shadow_bias: clean.shadow_bias,
+        fog_density_scale: clean.fog_density_scale,
+        fog_color_rgb: clean.fog_color_rgb,
+        sky_tint_rgb: clean.sky_tint_rgb,
+        aurora_intensity: clean.aurora_intensity,
+        star_visibility: clean.star_visibility,
+        cloud_brightness: clean.cloud_brightness,
+    }
+}
+
+/// Maps [`crate::live_tune::LiveTuneParams`] into [`crate::postprocess::PostProcessLiveOverrides`]
+/// (including nested [`crate::ink::InkLiveOverrides`]) for [`crate::postprocess::PostProcessPass::set_live_overrides`]
+/// (Wave 7 W7-2 / W7-6; **UNVERIFIED** host dev tooling).
+pub fn post_process_live_overrides_from_params(
+    params: &crate::live_tune::LiveTuneParams,
+) -> crate::postprocess::PostProcessLiveOverrides {
+    let clean = params.sanitized();
+    let ink = crate::ink::InkLiveOverrides {
+        ink_strength: clean.ink_strength,
+        depth_threshold_scale: clean.ink_depth_threshold_scale,
+        normal_threshold_scale: clean.ink_normal_threshold_scale,
+        far_fade_start_uu: clean.ink_far_fade_start_uu,
+        far_fade_end_uu: clean.ink_far_fade_end_uu,
+    }
+    .sanitized();
+    crate::postprocess::PostProcessLiveOverrides {
+        exposure_scale: clean.exposure_scale,
+        bloom_intensity: clean.bloom_intensity,
+        bloom_threshold: clean.bloom_threshold,
+        ssao_strength: clean.ssao_strength,
+        contrast: clean.contrast,
+        saturation: clean.saturation,
+        ink_overrides: (!ink.is_empty()).then_some(ink),
+    }
+    .sanitized()
+}
+
+/// Maps [`crate::live_tune::LiveTuneParams`] into [`crate::angel_vog::AngelVogLiveOverrides`] for
+/// [`crate::angel_vog::AngelVogPass::set_live_overrides`] (Wave 7 W7-4 / W7-6; **UNVERIFIED**
+/// host dev tooling).
+pub fn angel_vog_live_overrides_from_params(
+    params: &crate::live_tune::LiveTuneParams,
+) -> crate::angel_vog::AngelVogLiveOverrides {
+    let clean = params.sanitized();
+    crate::angel_vog::AngelVogLiveOverrides {
+        brightness: clean.angel_brightness,
+        dot_grid_cols: clean.angel_dot_grid_cols,
+        square_cell_fill: clean.angel_square_cell_fill,
+        core_white_boost: clean.angel_core_white_boost,
+        alpha_scale: None,
+    }
+}
+
+/// Resolves the companion camera telemetry JSON path written alongside a live-tune `F9` /
+/// `capture_now` PNG snapshot (`local/live_tune_snapshot.png` -> `local/live_tune_camera.json`,
+/// otherwise `<parent>/<stem>_camera.json`; Wave 7 W7-6; **UNVERIFIED** host dev tooling).
+pub fn companion_camera_telemetry_path(snapshot_path: &Path) -> PathBuf {
+    let file_name = snapshot_path.file_name().and_then(|n| n.to_str());
+    if file_name.is_some_and(|n| n.eq_ignore_ascii_case("live_tune_snapshot.png")) {
+        return snapshot_path.with_file_name("live_tune_camera.json");
+    }
+    let stem = snapshot_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("live_tune");
+    snapshot_path.with_file_name(format!("{stem}_camera.json"))
+}
+
+/// Computes whether the top-right mission tracker (`p1.MissionNotifications`) is unlocked for
+/// display in [`crate::hud_movie::Bl2HudDriver`] from `PlayWorld`'s ECHO boot state and active
+/// `p1.init` bootup module (Wave 7 W7-4 / W7-6; **UNVERIFIED** live).
+///
+/// - Pre-ECHO opening (`!hud_booted`, e.g. `Glacial_P` before Claptrap's ECHO handover): `false`
+/// - Active `Health` / `Objective` bootup reveal: `false`
+/// - Post-ECHO gameplay and non-opening maps (`SouthernShelf_P`, `Ice_P`, `Sanctuary_P`): `true`
+pub fn mission_tracker_unlocked_for_hud(
+    hud_booted: bool,
+    hud_bootup: Option<crate::hud_movie::HudBootupHudState>,
+) -> bool {
+    if !hud_booted {
+        return false;
+    }
+    !hud_bootup.is_some_and(|b| {
+        b.active
+            && matches!(
+                b.module,
+                crate::hud_movie::HudBootupModule::Health
+                    | crate::hud_movie::HudBootupModule::Objective
+            )
+    })
+}
+
 /// H2's scene renderer seen from the snapshot's view.
 /// Live presentation-only Pandora Day/Night Matinee runtime stepped inside [`PlayDrawer::encode`]
 /// (never mutates `PlayWorld` simulation so `--walk` and `--slice-gate` stay bit-identical;
@@ -623,6 +748,20 @@ pub struct PlayDrawer {
     pub(super) startup_wall_t0: Option<Instant>,
     /// Ensures Frame 1 `TOTAL_WALL_MS` logs at most once per session.
     pub(super) startup_profile_logged_frame1: bool,
+    /// Optional real-time `--live-tune` hot-reload watcher (Wave 7 W7-5 / W7-6; **UNVERIFIED**).
+    pub(super) live_tune: Option<crate::live_tune::LiveTuneSession>,
+    /// Live-tune override for first-person viewmodel FOV in degrees (`None` = engine stance default).
+    pub(super) live_viewmodel_hfov_deg: Option<f32>,
+    /// Live-tune override for first-person `PlayerViewOffset` `[forward, right, up]` uu (`None` = default).
+    pub(super) live_viewmodel_offset_xyz: Option<[f32; 3]>,
+    /// Live-tune override pinning `DayNightCycle` / sky strip time-of-day (`None` = normal progression).
+    pub(super) live_time_of_day: Option<f32>,
+    /// Configured `capture_path` from the most recent `LiveTuneParams` (used by `F9` hotkey).
+    pub(super) live_tune_capture_path: Option<PathBuf>,
+    /// One-shot `F9` / `capture_now` snapshot path drained after the next frame presents.
+    pub(super) pending_live_tune_snapshot: Option<PathBuf>,
+    /// Most recent live-tune overrides for [`crate::angel_vog::AngelVogPass`].
+    pub(super) live_angel_overrides: crate::angel_vog::AngelVogLiveOverrides,
 }
 
 impl PlayDrawer {
@@ -807,6 +946,145 @@ impl PlayDrawer {
             mission_turn_in_compositor: None,
             startup_wall_t0: None,
             startup_profile_logged_frame1: false,
+            live_tune: None,
+            live_viewmodel_hfov_deg: None,
+            live_viewmodel_offset_xyz: None,
+            live_time_of_day: None,
+            live_tune_capture_path: None,
+            pending_live_tune_snapshot: None,
+            live_angel_overrides: crate::angel_vog::AngelVogLiveOverrides::default(),
+        }
+    }
+
+    /// Enables real-time `--live-tune` hot-reload watching `path` (default `local/live_tune.json`)
+    /// and prints a startup banner showing the watched path and `F9` snapshot hotkey (Wave 7 W7-6;
+    /// **UNVERIFIED** host dev tooling).
+    pub fn with_live_tune(mut self, path: Option<PathBuf>) -> PlayDrawer {
+        if let Some(p) = path {
+            let session = crate::live_tune::LiveTuneSession::open(p);
+            eprintln!(
+                "[live-tune] watching {} (hot-reload active; press F9 or set capture_now=true for PNG + camera telemetry)",
+                session.path().display()
+            );
+            if let Some(err) = session.last_error() {
+                eprintln!("[live-tune] startup note: {err}");
+            }
+            self.live_tune = Some(session);
+        }
+        self
+    }
+
+    /// Queues a one-shot `F9` / `capture_now` PNG + camera telemetry snapshot to run right after
+    /// the next presented frame (Wave 7 W7-6; **UNVERIFIED** host dev tooling).
+    pub(super) fn request_live_tune_snapshot(&mut self, explicit_path: Option<PathBuf>) {
+        let target = explicit_path
+            .or_else(|| self.live_tune_capture_path.clone())
+            .unwrap_or_else(|| PathBuf::from(crate::live_tune::DEFAULT_LIVE_TUNE_SNAPSHOT_PATH));
+        self.pending_live_tune_snapshot = Some(target);
+    }
+
+    /// Polls the attached [`crate::live_tune::LiveTuneSession`] (internally `>= 100 ms` `stat()`
+    /// throttled — zero overhead when idle) and applies any changed visual overrides, viewmodel
+    /// tweaks, time-of-day pins, one-shot camera teleports, WGSL shader hot-reloads, or capture
+    /// triggers live (Wave 7 W7-6; **UNVERIFIED** host dev tooling).
+    pub(super) fn poll_live_tune(&mut self, device: &wgpu::Device) {
+        let Some(update) = self
+            .live_tune
+            .as_mut()
+            .and_then(crate::live_tune::LiveTuneSession::poll)
+        else {
+            return;
+        };
+
+        // 1. Lighting, Directional Shadows, Sky & Fog (W7-1)
+        let render_overrides = live_render_overrides_from_params(&update.params);
+        // 2. Ink & PostProcess (W7-2)
+        let pp_overrides = post_process_live_overrides_from_params(&update.params);
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.set_live_render_overrides(render_overrides);
+            renderer.post_process_mut().set_live_overrides(pp_overrides);
+        }
+
+        // 3. Angel VoG (W7-4)
+        let angel_overrides = angel_vog_live_overrides_from_params(&update.params);
+        self.live_angel_overrides = angel_overrides;
+        if let Some(vog_pass) = self.angel_vog_pass.as_mut() {
+            vog_pass.set_live_overrides(angel_overrides);
+        }
+
+        // 4. Viewmodel FOV & offset (W6-11; restores defaults cleanly when set back to null)
+        self.live_viewmodel_hfov_deg = update
+            .params
+            .viewmodel_hfov_deg
+            .map(|v| v.clamp(10.0, 120.0));
+        self.live_viewmodel_offset_xyz = update.params.viewmodel_offset_xyz;
+        if let Some(arms) = self.arms.as_mut() {
+            arms.set_player_view_offset(self.live_viewmodel_offset_xyz);
+            arms.set_viewmodel_fov_deg(self.live_viewmodel_hfov_deg);
+        }
+        if let Some(weapons) = self.weapons.as_mut() {
+            weapons.set_viewmodel_fov_deg(self.live_viewmodel_hfov_deg);
+        }
+
+        // 5. Time of Day override / clear
+        let prev_tod = self.live_time_of_day;
+        self.live_time_of_day = update.params.time_of_day;
+        if prev_tod.is_some()
+            && self.live_time_of_day.is_none()
+            && self.day_night.is_none()
+            && let Some(renderer) = self.renderer.as_mut()
+        {
+            renderer.set_sky_time_of_day(None);
+        }
+
+        // 6. Edge-triggered one-shot camera teleport
+        if let Some(pose_deg) = update.teleport_triggered {
+            if let Some(bridge) = self.action_bridge.as_ref() {
+                super::push_live_tune_camera_teleport(bridge, pose_deg);
+            }
+            eprintln!(
+                "[live-tune] teleport camera -> xyz=({}, {}, {}) rot_deg=({}, {}, {})",
+                fmt_f(f64::from(pose_deg[0]), 2),
+                fmt_f(f64::from(pose_deg[1]), 2),
+                fmt_f(f64::from(pose_deg[2]), 2),
+                fmt_f(f64::from(pose_deg[3]), 2),
+                fmt_f(f64::from(pose_deg[4]), 2),
+                fmt_f(f64::from(pose_deg[5]), 2),
+            );
+        }
+
+        // 7. Live WGSL shader hot-reload (validation-scoped; never panics or disrupts pipeline)
+        if let Some(wgsl) = update.scene_wgsl_changed.as_deref()
+            && let Some(renderer) = self.renderer.as_mut()
+        {
+            match renderer.reload_scene_shader_wgsl(device, wgsl) {
+                Ok(()) => eprintln!("[live-tune] reloaded scene WGSL ({} bytes)", wgsl.len()),
+                Err(err) => eprintln!(
+                    "[live-tune] scene WGSL reload failed (kept previous pipeline): {err}"
+                ),
+            }
+        }
+        if let Some(wgsl) = update.postprocess_wgsl_changed.as_deref()
+            && let Some(renderer) = self.renderer.as_mut()
+        {
+            match renderer
+                .post_process_mut()
+                .reload_composite_shader_wgsl(device, wgsl)
+            {
+                Ok(()) => eprintln!(
+                    "[live-tune] reloaded postprocess composite WGSL ({} bytes)",
+                    wgsl.len()
+                ),
+                Err(err) => eprintln!(
+                    "[live-tune] postprocess WGSL reload failed (kept previous pipeline): {err}"
+                ),
+            }
+        }
+
+        // 8. Remember capture_path & queue one-shot snapshot if capture_now triggered
+        self.live_tune_capture_path = update.params.capture_path.as_deref().map(PathBuf::from);
+        if let Some(cap_path) = update.capture_triggered {
+            self.request_live_tune_snapshot(Some(cap_path));
         }
     }
 
@@ -1179,18 +1457,43 @@ impl PlayDrawer {
     /// `sample_day_night_extended` + `apply_daynight_extended_sample` while keeping `Glacial_P`'s
     /// `0.36` twilight anchor path 100% invariant (**UNVERIFIED** live pacing).
     pub(super) fn advance_day_night(&mut self, dt_sec: f32) -> bool {
+        let live_tod = self.live_time_of_day.filter(|v| v.is_finite());
         let Some(dn) = self.day_night.as_mut() else {
+            if let Some(tod) = live_tod {
+                let sky_strip = if tod <= 1.0 {
+                    tod.clamp(0.0, 1.0) * crate::daynight::SKY_STRIP_TIME_AXIS
+                } else {
+                    tod.rem_euclid(crate::daynight::SKY_STRIP_TIME_AXIS)
+                };
+                if let Some(renderer) = self.renderer.as_mut() {
+                    renderer.set_sky_time_of_day(Some(sky_strip));
+                }
+                return true;
+            }
             return false;
         };
-        if !dt_sec.is_finite() || dt_sec <= 0.0 {
-            return false;
-        }
         let dur = dn.cycle.sanitized_duration();
         if dur <= 0.0 {
             return false;
         }
-        let next_t = (dn.elapsed_sec + dt_sec.min(0.25) * dn.time_scale).rem_euclid(dur);
-        dn.elapsed_sec = if next_t == 0.0 { 0.0 } else { next_t };
+        let forced_sky_strip = if let Some(tod) = live_tod {
+            let (phase_01, sky_strip) = if tod <= 1.0 {
+                let p = tod.clamp(0.0, 1.0);
+                (p, p * crate::daynight::SKY_STRIP_TIME_AXIS)
+            } else {
+                let wrapped = tod.rem_euclid(crate::daynight::SKY_STRIP_TIME_AXIS);
+                (wrapped / crate::daynight::SKY_STRIP_TIME_AXIS, wrapped)
+            };
+            dn.elapsed_sec = (phase_01 * dur).rem_euclid(dur);
+            Some(sky_strip)
+        } else {
+            if !dt_sec.is_finite() || dt_sec <= 0.0 {
+                return false;
+            }
+            let next_t = (dn.elapsed_sec + dt_sec.min(0.25) * dn.time_scale).rem_euclid(dur);
+            dn.elapsed_sec = if next_t == 0.0 { 0.0 } else { next_t };
+            None
+        };
         let preset = crate::daynight::PandoraSkyPreset::for_map(&self.map_name);
         let sim_elapsed = self.vfx_sim_time.as_secs_f64();
         let has_extended = dn
@@ -1217,12 +1520,12 @@ impl PlayDrawer {
             self.lighting = next_lighting;
             if let Some(renderer) = self.renderer.as_mut() {
                 renderer.set_lighting(next_lighting);
-                renderer.set_sky_time_of_day(ext_sample.base.sky_time_of_day);
+                renderer.set_sky_time_of_day(forced_sky_strip.or(ext_sample.base.sky_time_of_day));
             }
             return true;
         }
         let sample = dn.cycle.sample_at(dn.elapsed_sec);
-        let next_lighting = self.lighting.with_daynight_sample(&dn.base_lights, &sample);
+        let mut next_lighting = self.lighting.with_daynight_sample(&dn.base_lights, &sample);
         if has_extended
             && let Some(ext) = dn.base_lights.day_night_extended.as_ref()
         {
@@ -1232,8 +1535,8 @@ impl PlayDrawer {
                 dn.elapsed_sec,
                 sim_elapsed,
             );
-            let _ = (&ext_sample, celestial.aurora_intensity, celestial.star_visibility, celestial.cloud_brightness, celestial.sunlit_horizon_glow);
-            if let Some(sky_tod) = ext_sample.base.sky_time_of_day {
+            next_lighting = next_lighting.with_celestial_sky(&celestial);
+            if let Some(sky_tod) = forced_sky_strip.or(ext_sample.base.sky_time_of_day) {
                 if let Some(renderer) = self.renderer.as_mut() {
                     renderer.set_sky_time_of_day(Some(sky_tod));
                 }
@@ -1242,7 +1545,7 @@ impl PlayDrawer {
         self.lighting = next_lighting;
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.set_lighting(next_lighting);
-            renderer.set_sky_time_of_day(sample.sky_time_of_day);
+            renderer.set_sky_time_of_day(forced_sky_strip.or(sample.sky_time_of_day));
         }
         true
     }
@@ -2163,6 +2466,9 @@ impl PlayDrawer {
         let renderer = self.renderer.as_mut().ok_or("the scene is not attached")?;
         let maya_elapsed_secs = self.vfx_sim_time.as_secs_f32();
         let maya_stage_config = self.maya_stage_config;
+        let live_viewmodel_hfov_deg = self.live_viewmodel_hfov_deg;
+        let mission_tracker_unlocked =
+            mission_tracker_unlocked_for_hud(self.hud_booted, self.hud_bootup);
         let (
             arms,
             weapons,
@@ -2423,6 +2729,7 @@ impl PlayDrawer {
                         combat_viewmodel_pose,
                         backdrop,
                         hide_viewmodel,
+                        live_viewmodel_hfov_deg,
                         renderer,
                         bsp_renderer,
                         arms,
@@ -2529,6 +2836,7 @@ impl PlayDrawer {
                         );
                     }
                     if let Some(ui_layer) = ui.as_mut() {
+                        ui_layer.set_mission_tracker_unlocked(mission_tracker_unlocked);
                         if let Some(effective) = self.adapter_device_type {
                             ui_layer.set_integrated_gpu(is_integrated_or_cpu_device(effective));
                         }
@@ -2842,7 +3150,9 @@ impl PlayDrawer {
             crate::overlay::paint(&mut rgba, size.0, size.1, &rects);
         }
         let png = ow_assets::png::encode(size.0, size.1, &rgba).map_err(|e| e.to_string())?;
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         std::fs::write(path, png).map_err(|e| e.to_string())?;
@@ -3191,6 +3501,7 @@ fn encode_viewmodel_pass<'a>(
     feel_offset: ([f32; 3], [f32; 3]),
     combat_viewmodel_pose: CombatViewmodelPose,
     hide_viewmodel: bool,
+    live_viewmodel_hfov_deg: Option<f32>,
     arms: &'a mut Option<crate::anim::arms::ArmsLayer>,
     weapons: &mut Option<LoadoutVisuals>,
 ) -> Result<Option<&'a wgpu::TextureView>, String> {
@@ -3207,13 +3518,19 @@ fn encode_viewmodel_pass<'a>(
     let pose = combat_viewmodel_pose.sanitized();
     // Lock foreground FirstPersonMeshFOV strictly to 45.0 deg VFOV for Pistol/Shotgun/AR/Sniper/Launcher
     // (50.0 deg SMG, 60.0 deg Unarmed) across BOTH hipfire and sprint so world sprint FOV kick never
-    // exposes Maya's shoulder stump (`ORACLE-LIVE-2` `sprint_viewmodel_truth.json`, Wave 6 W6-11 / W6-9).
-    let locked_vm_vfov = crate::anim::arms::foreground_viewmodel_vfov_deg_for_stance(
-        weapon_family,
-        arms_unarmed_pre,
-        pose.ads_blend,
-        None,
-    );
+    // exposes Maya's shoulder stump (`ORACLE-LIVE-2` `sprint_viewmodel_truth.json`, Wave 6 W6-11 / W6-9),
+    // unless `--live-tune` explicitly overrides `viewmodel_hfov_deg` (Wave 7 W7-6).
+    let locked_vm_vfov = live_viewmodel_hfov_deg
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(10.0, 120.0))
+        .unwrap_or_else(|| {
+            crate::anim::arms::foreground_viewmodel_vfov_deg_for_stance(
+                weapon_family,
+                arms_unarmed_pre,
+                pose.ads_blend,
+                None,
+            )
+        });
     if let Some(arms) = arms.as_mut() {
         arms.set_viewmodel_fov_deg(Some(locked_vm_vfov));
         let locked_arms_feel = if pose.is_neutral() {
@@ -3317,6 +3634,7 @@ pub(super) fn draw_world(
     combat_viewmodel_pose: CombatViewmodelPose,
     backdrop: InventoryBackdropParams,
     hide_viewmodel: bool,
+    live_viewmodel_hfov_deg: Option<f32>,
     renderer: &mut SceneRenderer,
     bsp_renderer: &mut Option<BspRenderer>,
     arms: &mut Option<crate::anim::arms::ArmsLayer>,
@@ -3476,6 +3794,7 @@ pub(super) fn draw_world(
             feel_offset,
             combat_viewmodel_pose,
             hide_viewmodel,
+            live_viewmodel_hfov_deg,
             arms,
             weapons,
         ) {
@@ -4024,12 +4343,17 @@ impl Drawer for PlayDrawer {
             self.angel_vog_state.apply_assets(&assets);
             self.angel_vog_assets = Some(assets);
         }
-        self.angel_vog_pass = Some(crate::angel_vog::AngelVogPass::new(
+        let mut vog_pass = crate::angel_vog::AngelVogPass::new(
             device,
             queue,
             format,
             self.angel_vog_assets.as_ref(),
-        ));
+        );
+        vog_pass.set_live_overrides(self.live_angel_overrides);
+        self.angel_vog_pass = Some(vog_pass);
+        if let Some(arms) = self.arms.as_mut() {
+            arms.set_player_view_offset(self.live_viewmodel_offset_xyz);
+        }
         // Auto-start background cooked 3D story actor cast loading if not already spawned in `main.rs`
         // (lane STORY-C3, AI-assisted (Antigravity / Gemini 4 Neon); UNVERIFIED).
         if self.story_cast_handle.is_none()
@@ -4071,6 +4395,17 @@ impl Drawer for PlayDrawer {
     /// while open (zero cost during closed gameplay; Wave 2 / WAB-INT, AI-assisted (Antigravity / Gemini 4 Neon)).
     fn window_event(&mut self, event: &winit::event::WindowEvent) {
         use winit::event::{ElementState, MouseButton, WindowEvent};
+        if let WindowEvent::KeyboardInput { event: key_ev, .. } = event
+            && key_ev.state == ElementState::Pressed
+            && !key_ev.repeat
+            && matches!(
+                key_ev.physical_key,
+                winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::F9)
+            )
+        {
+            self.request_live_tune_snapshot(None);
+            return;
+        }
         if self.front_end_menu.is_some()
             || self.pause_menu.is_some()
             || self.fast_travel_menu.is_some()
@@ -4971,6 +5306,10 @@ impl Drawer for PlayDrawer {
             );
             ui.set_boss_intro_active(self.boss_intro_card.is_some());
             ui.set_world_waypoint(self.world_waypoint);
+            ui.set_mission_tracker_unlocked(mission_tracker_unlocked_for_hud(
+                self.hud_booted,
+                self.hud_bootup,
+            ));
         }
         if let Some(bridge) = self.action_bridge.as_ref() {
             if let Some(hunter) = bridge.take_selected_vault_hunter()
@@ -5151,6 +5490,9 @@ impl Drawer for PlayDrawer {
             });
         let vp = view_projection_fov_render(&view, size.0, size.1, NEAR, active_fov_deg)
             .ok_or("the view's matrices are not finite")?;
+        // Poll `--live-tune` hot-reload watcher (internally >= 100 ms stat()-throttled — zero
+        // overhead when idle) before advancing Day/Night and drawing the frame (Wave 7 W7-6).
+        self.poll_live_tune(device);
         // Advance presentation-only Pandora Day/Night Matinee lighting (zero heap allocation,
         // outside PlayWorld simulation so --walk and --slice-gate stay bit-identical; PERF-WIRE).
         self.advance_day_night(dt.as_secs_f32());
@@ -5335,6 +5677,7 @@ impl Drawer for PlayDrawer {
             combat_viewmodel_pose,
             backdrop,
             hide_viewmodel,
+            self.live_viewmodel_hfov_deg,
             renderer,
             &mut self.bsp_renderer,
             &mut self.arms,
@@ -6021,6 +6364,61 @@ impl Drawer for PlayDrawer {
         {
             let shot = self.shoot(device, queue, &path);
             self.report.borrow_mut().end_shot = Some(shot);
+        }
+        if let Some(snap_path) = self.pending_live_tune_snapshot.take() {
+            let png_res = self.shoot(device, queue, &snap_path);
+            let cam_path = companion_camera_telemetry_path(&snap_path);
+            let cam_res = if let Some(view) = self.view {
+                let rot_u16 = [
+                    (view.rotation.pitch.rem_euclid(65536)) as u16,
+                    (view.rotation.yaw.rem_euclid(65536)) as u16,
+                    (view.rotation.roll.rem_euclid(65536)) as u16,
+                ];
+                let active_fov = self
+                    .effective_fov_deg
+                    .filter(|f| f.is_finite())
+                    .unwrap_or(self.fov_deg as f32);
+                let active_tod = self
+                    .renderer
+                    .as_ref()
+                    .and_then(|r| r.sky_time_of_day())
+                    .or(self.live_time_of_day);
+                let map_label = if self.map_name.is_empty() {
+                    "unknown"
+                } else {
+                    self.map_name.as_str()
+                };
+                crate::live_tune::write_camera_telemetry_json(
+                    &cam_path,
+                    map_label,
+                    view.eye,
+                    rot_u16,
+                    active_fov,
+                    active_tod,
+                )
+            } else {
+                Err("no active camera view yet".to_string())
+            };
+            match (&png_res, &cam_res) {
+                (Ok(saved_png), Ok(())) => eprintln!(
+                    "[live-tune] saved snapshot -> {} | camera telemetry -> {}",
+                    saved_png.display(),
+                    cam_path.display()
+                ),
+                (Ok(saved_png), Err(err)) => eprintln!(
+                    "[live-tune] saved snapshot -> {} | camera telemetry failed: {err}",
+                    saved_png.display()
+                ),
+                (Err(err), Ok(())) => eprintln!(
+                    "[live-tune] snapshot failed ({}): {err} | camera telemetry -> {}",
+                    snap_path.display(),
+                    cam_path.display()
+                ),
+                (Err(png_err), Err(cam_err)) => eprintln!(
+                    "[live-tune] snapshot failed ({}): {png_err} | camera telemetry failed: {cam_err}",
+                    snap_path.display()
+                ),
+            }
         }
         Ok(())
     }
