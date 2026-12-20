@@ -639,7 +639,11 @@ fn real_install_menumap_sm3_vs_wave8_capture() {
     renderer.set_post_process(&device, &queue, pp, post_process_lut.as_ref());
 
     if let Some(stats) = renderer.sm3_runtime_stats() {
-        println!("Menumap {}", stats.log_line());
+        println!(
+            "Menumap {} (additive_sun_batches={})",
+            stats.log_line(),
+            stats.additive_sun_batches
+        );
     } else {
         println!("Menumap sm3 runtime: NOT LOADED (set OPENWILLOW_SM3_SHADERS=1)");
     }
@@ -669,6 +673,17 @@ fn real_install_menumap_sm3_vs_wave8_capture() {
     let rgba_sm3 = renderer
         .capture(&device, &queue, (width, height), &view_proj, eye)
         .expect("capture Menumap SM3");
+    if let Some((lw, lh, lrgba)) = renderer.readback_light_attenuation_rgba(&device, &queue) {
+        let shadowed = lrgba.chunks_exact(4).filter(|p| p[0] < 200).count();
+        let total = (lrgba.len() / 4).max(1);
+        println!(
+            "Menumap LightAttenuation ({lw}x{lh}): shadowed(<200)={shadowed}/{total}"
+        );
+        assert!(
+            shadowed > 0,
+            "Menumap screen-space LightAttenuationTexture must resolve real directional CSM shadows"
+        );
+    }
     let png_sm3 = ow_assets::png::encode(width, height, &rgba_sm3).expect("encode menumap_sm3.png");
     let path_sm3 = out_dir.join("menumap_sm3.png");
     std::fs::write(&path_sm3, png_sm3).expect("write menumap_sm3.png");

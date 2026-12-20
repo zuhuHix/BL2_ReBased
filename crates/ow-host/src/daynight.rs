@@ -86,10 +86,11 @@ pub fn sky_time_of_day_to_strip_axis(raw_tod: f32) -> f32 {
 /// on `SouthernShelf_Light`'s 200 s Day/Night Matinee cycle (**UNVERIFIED**).
 pub const SOUTHERN_SHELF_INITIAL_CYCLE_FRACTION: f32 = 0.0;
 
-/// Normalized cycle position (`t / duration`) for `Menumap`'s sunlit Pandora daytime peak
-/// (`130.0 s / 200.0 s = 0.65`, where `Sun` is `[1.0, 1.0, 1.0]` and `SkyLight` green/cyan fill
-/// peaks on `Menumap`'s 200 s `DayNightCycle`; **UNVERIFIED**).
-pub const MENUMAP_INITIAL_CYCLE_FRACTION: f32 = 0.65;
+/// Normalized cycle position (`t / duration`) for `Menumap`'s sunlit Pandora daytime anchor
+/// (`0.0 s / 200.0 s = 0.0`, where `Sun` is `[1.0, 1.0, 1.0]`, `SkyLight` upper brightness is
+/// `1.0`, `GBXDominantLightmapDiffuseColor` brightness is `0.10`, `cloud_brightness` is `1.0`,
+/// and `SkyColor.Time_of_Day` is `192.0` on `Menumap`'s 200 s `DayNightCycle`; **UNVERIFIED**).
+pub const MENUMAP_INITIAL_CYCLE_FRACTION: f32 = 0.0;
 
 /// Default normalized cycle position (`t / duration`) for `Sanctuary_P` and other sunlit maps
 /// (`0.0` preserves Sanctuary's crisp daytime lighting at frame 0 while allowing live progression;
@@ -1359,7 +1360,7 @@ impl DayNightCycle {
 ///   arctic twilight at `41.90 s / 200 s`).
 /// - `SouthernShelf_P`: [`SOUTHERN_SHELF_INITIAL_CYCLE_FRACTION`] (`0.0`, sunlit daytime anchor
 ///   for `SouthernShelf_Light`'s 200 s cycle; **UNVERIFIED**).
-/// - `Menumap`: [`MENUMAP_INITIAL_CYCLE_FRACTION`] (`0.65`, sunlit Pandora daytime peak on
+/// - `Menumap`: [`MENUMAP_INITIAL_CYCLE_FRACTION`] (`0.0`, sunlit Pandora daytime anchor on
 ///   `Menumap`'s 200 s cycle; **UNVERIFIED**).
 /// - `Sanctuary_P` and all other maps: [`DEFAULT_DAYTIME_CYCLE_FRACTION`] (`0.0`; **UNVERIFIED**).
 pub fn initial_cycle_fraction_for_map(map_name: &str) -> f32 {
@@ -1379,9 +1380,14 @@ pub fn initial_cycle_fraction_for_map(map_name: &str) -> f32 {
 /// - `Glacial_P`: `true` (applies live-confirmed twilight `0.2095` = `41.90 s / 200 s`).
 /// - `SouthernShelf_P`: `true` (applies `SouthernShelf_Light`'s crisp sunlit daytime anchor `0.0`,
 ///   matching live `Borderlands2.exe` map start).
+/// - `Menumap`: `true` (applies [`MENUMAP_INITIAL_CYCLE_FRACTION`] so the front-end menu map
+///   receives its cooked Pandora Day/Night sun, sky, and fog instead of raw CDO defaults;
+///   **UNVERIFIED**).
 /// - `Sanctuary_P` and other maps: `false` (leaves `Sanctuary_P` static daytime lighting untouched).
 pub fn should_apply_initial_on_load(map_name: &str) -> bool {
-    is_glacial_map(map_name) || is_southern_shelf_map(map_name)
+    is_glacial_map(map_name)
+        || is_southern_shelf_map(map_name)
+        || crate::pause_movie::is_front_end_menu_map(map_name)
 }
 
 /// Finds the index of the streaming `*_Light` (non-Kismet, non-exponential) [`HeightFog`] layer
@@ -4916,6 +4922,8 @@ mod tests {
         assert_eq!(cycle.initial_time_for_map("Sanctuary_P"), 0.0);
         assert!(!should_apply_initial_on_load("Sanctuary_P"));
         assert!(should_apply_initial_on_load("Glacial_P"));
+        assert!(should_apply_initial_on_load("Menumap"));
+        assert!(should_apply_initial_on_load("menumap.upk"));
         assert!((cycle.initial_time_for_map("Glacial_P") - 200.0 * GLACIAL_INITIAL_CYCLE_FRACTION).abs() < 1e-4);
 
         // Daytime sample at t = 0.0: bright sun, BuildingLights OFF, aurora OFF, moon_time 0.0.
