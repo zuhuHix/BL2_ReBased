@@ -493,10 +493,17 @@ pub fn load_loot_container_templates(
 ) -> LoadedLootContainerTemplates {
     let mut pkgs: Vec<Arc<Package>> = Vec::with_capacity(map_pkg_paths.len());
     for p in map_pkg_paths {
-        if p.is_file()
-            && let Ok(pkg) = Package::load(p)
-        {
-            pkgs.push(pkg);
+        if !p.is_file() {
+            continue;
+        }
+        match Package::load(p) {
+            Ok(pkg) => pkgs.push(pkg),
+            Err(err) => {
+                eprintln!(
+                    "ow-host(loot_meshes): failed to load map package {}: {err}",
+                    p.display()
+                );
+            }
         }
     }
     if pkgs.is_empty() {
@@ -919,6 +926,11 @@ fn read_tagged_with_fallback(pkg: &Package, exp: i32, primary_off: usize) -> Opt
     if let Ok(stream) = props::read_tagged(pkg, exp, primary_off, &NoArrayTypes) {
         return Some(stream.entries);
     }
+    if primary_off == 8
+        && let Ok(stream) = props::read_tagged(pkg, exp, 16, &NoArrayTypes)
+    {
+        return Some(stream.entries);
+    }
     if primary_off != 4
         && let Ok(stream) = props::read_tagged(pkg, exp, 4, &NoArrayTypes)
     {
@@ -1157,6 +1169,7 @@ pub fn extract_cooked_container_transforms_from_packages(
 
             let component_override = if is_wio {
                 read_prop_object_opt(&entries, "SkeletalMeshComponent")
+                    .or_else(|| read_prop_object_opt(&entries, "Mesh"))
                     .filter(|&r| r > 0 && r != exp)
                     .and_then(|comp_exp| read_tagged_with_fallback(pkg, comp_exp, 8))
                     .and_then(|comp_entries| read_component_transform_from_entries(&comp_entries))
@@ -1242,8 +1255,15 @@ pub fn load_loot_container_templates_from_packages(
         let Some((pkg_idx, exp)) = find_skeletal_mesh_by_leaves(pkgs, hint.skeletal_mesh_leaves()) else {
             continue;
         };
-        let Ok(native_mesh) = lod0_to_skeletal_mesh(pkgs[pkg_idx], exp) else {
-            continue;
+        let native_mesh = match lod0_to_skeletal_mesh(pkgs[pkg_idx], exp) {
+            Ok(m) => m,
+            Err(err) => {
+                eprintln!(
+                    "ow-host(loot_meshes): failed to decode {:?} SkeletalMesh export {}: {err}",
+                    hint, exp
+                );
+                continue;
+            }
         };
         if native_mesh.mesh.bones.is_empty()
             || native_mesh.mesh.bones.len() > MAX_BONES
@@ -1371,7 +1391,7 @@ fn find_open_clip(
                 let Some(mut bound) = bind_sequence_by_bone_name(&anim_set, seq_idx, mesh) else {
                     continue;
                 };
-                let _ = align_root_track_to_bind_convention(mesh, &mut bound);
+                let _aligned = align_root_track_to_bind_convention(mesh, &mut bound);
                 let seq = &anim_set.sequences[seq_idx];
                 let dur = if seq.frame_rate.is_finite() && seq.frame_rate > 0.0 && seq.frame_count > 1 {
                     let d = (((seq.frame_count - 1) as f64) / f64::from(seq.frame_rate)) as f32;
@@ -2056,6 +2076,20 @@ pub fn evaluate_container_pose(
         f64::from(frac) * 1.65
     };
     let mut locals: Vec<Local> = skeleton.bind.clone();
+    // Accumulate bind-pose model-space rotation for each bone so hinge rotations apply around true
+    // model-space axes (`+Z` for doors, horizontal hinge for lids) even when 3ds Max / UE3 rigs
+    // carry non-identity `-90/+90 deg` bone bind rotations (such as `Skel_StorageLocker`).
+    let mut bind_model_rot: Vec<anim_math::Quat> = Vec::with_capacity(skeleton.bone_count());
+    for (bone_idx, local) in skeleton.bind.iter().enumerate() {
+        let q_model = match skeleton.parents.get(bone_idx).copied().flatten() {
+            Some(p) if p < bind_model_rot.len() => {
+                anim_math::normalize(anim_math::mul(bind_model_rot[p], local.rotation))
+                    .unwrap_or(local.rotation)
+            }
+            _ => local.rotation,
+        };
+        bind_model_rot.push(q_model);
+    }
     let mut rotated_any = false;
     for (bone_idx, name) in skeleton.names.iter().enumerate().skip(1) {
         let lower = name.to_ascii_lowercase();
@@ -2068,8 +2102,11 @@ pub fn evaluate_container_pose(
         if !is_door && !is_lid_or_shell {
             continue;
         }
-        let (axis, sign) = if is_door {
-            ([0.0, 0.0, 1.0], 1.0)
+        let (axis_model, sign) = if is_door {
+            let is_right_door = lower.contains("right")
+                || lower.starts_with("r_")
+                || lower.ends_with("_r");
+            ([0.0, 0.0, 1.0], if is_right_door { -1.0 } else { 1.0 })
         } else {
             let x_facing = matches!(
                 hint,
@@ -2092,8 +2129,17 @@ pub fn evaluate_container_pose(
             let sign = if is_left_split { -1.0 } else { 1.0 };
             (axis, sign)
         };
-        if let Some(delta_q) = axis_angle_quat(axis, sign * angle_rad)
-            && let Some(next_q) = anim_math::normalize(anim_math::mul(locals[bone_idx].rotation, delta_q))
+        let parent_model_rot = skeleton
+            .parents
+            .get(bone_idx)
+            .copied()
+            .flatten()
+            .and_then(|p| bind_model_rot.get(p).copied())
+            .unwrap_or([0.0, 0.0, 0.0, 1.0]);
+        let axis_parent = anim_math::rotate(anim_math::conjugate(parent_model_rot), axis_model);
+        if let Some(delta_q) = axis_angle_quat(axis_parent, sign * angle_rad)
+            && let Some(next_q) =
+                anim_math::normalize(anim_math::mul(delta_q, locals[bone_idx].rotation))
         {
             locals[bone_idx].rotation = next_q;
             rotated_any = true;
@@ -2571,8 +2617,12 @@ impl ContainerSocketPoseTable {
     /// Builds a lightweight CPU pose table from already-decoded [`LoadedLootContainerTemplates`].
     pub fn from_templates(templates: &LoadedLootContainerTemplates) -> Self {
         let mut table = Self::new();
-        for tmpl in templates.values() {
-            let _ = table.insert_template(tmpl);
+        for (&hint, tmpl) in templates {
+            if !table.insert_template(tmpl) {
+                eprintln!(
+                    "ow-host(loot_meshes): skipped invalid container skeleton for {hint:?} when building socket pose table"
+                );
+            }
         }
         if let Some(cached) = take_cached_cooked_transforms(templates_content_fingerprint(templates)) {
             table.cooked_transforms = cached;
@@ -2719,8 +2769,15 @@ pub fn load_container_socket_poses_from_packages(pkgs: &[&Package]) -> Container
         let Some((pkg_idx, exp)) = find_skeletal_mesh_by_leaves(pkgs, hint.skeletal_mesh_leaves()) else {
             continue;
         };
-        let Ok(native_mesh) = lod0_to_skeletal_mesh(pkgs[pkg_idx], exp) else {
-            continue;
+        let native_mesh = match lod0_to_skeletal_mesh(pkgs[pkg_idx], exp) {
+            Ok(m) => m,
+            Err(err) => {
+                eprintln!(
+                    "ow-host(loot_meshes): failed to decode {:?} SkeletalMesh export {}: {err}",
+                    hint, exp
+                );
+                continue;
+            }
         };
         if native_mesh.mesh.bones.is_empty() || native_mesh.mesh.bones.len() > MAX_BONES {
             continue;
@@ -2761,10 +2818,16 @@ pub fn load_container_socket_poses_for_cooked_dir(
             ow_core::install::resolve_or_join(cooked_dir, &rel)
                 .unwrap_or_else(|_| cooked_dir.join(raw_path))
         };
-        if resolved.is_file()
-            && let Ok(pkg) = Package::load(&resolved)
-        {
-            pkgs.push(pkg);
+        if resolved.is_file() {
+            match Package::load(&resolved) {
+                Ok(pkg) => pkgs.push(pkg),
+                Err(err) => {
+                    eprintln!(
+                        "ow-host(loot_meshes): failed to load socket-pose package {}: {err}",
+                        resolved.display()
+                    );
+                }
+            }
         }
     }
     if pkgs.is_empty() {
@@ -4976,7 +5039,12 @@ pub fn load_static_pickup_catalog_from_packages(
             });
         }
 
-        let _ = catalog.insert_assembled(spec, assembled, materials);
+        if !catalog.insert_assembled(spec.clone(), assembled, materials) {
+            eprintln!(
+                "ow-host(loot_meshes): failed to register prewarmed static pickup mesh {:?}",
+                spec.skeletal_mesh_path
+            );
+        }
     }
 
     catalog
@@ -9075,5 +9143,207 @@ mod tests {
             socket_checks >= 12,
             "expected at least 12 tilted barge tray/shelf socket checks, got {socket_checks}"
         );
+    }
+
+    #[test]
+    fn locker_hinge_fallback_and_non_uniform_draw_scale3d_stay_grounded() {
+        // Synthetic UE3-style locker rig (AGENTS.md rule 9): root bone rotated -90 deg around X
+        // (matching 3ds Max -> UE3 Z-up rigs like Skel_StorageLocker), child `Locker_Door` bone
+        // with non-identity bind rotation and offset hinge pivot, plus a non-uniform DrawScale3D.
+        let s45 = std::f32::consts::FRAC_1_SQRT_2;
+        let mesh = SkeletalMesh::new(
+            vec![
+                Bone::new(
+                    "Locker",
+                    None,
+                    BoneTransform::new([s45, 0.0, 0.0, -s45], [0.0, 0.0, 0.0]),
+                ),
+                Bone::new(
+                    "Locker_Door",
+                    Some(0),
+                    BoneTransform::new([0.0, 0.0, 0.0, 1.0], [-20.0, -60.0, 22.0]),
+                ),
+            ],
+            vec![
+                // Body base corners on root bone (z = 0)
+                SkinVertex::new([-20.0, -22.0, 0.0], [0.0, 0.0], 0, vec![Influence::new(0, 1.0)]),
+                SkinVertex::new([20.0, -22.0, 0.0], [1.0, 0.0], 1, vec![Influence::new(0, 1.0)]),
+                SkinVertex::new([20.0, 22.0, 0.0], [1.0, 1.0], 2, vec![Influence::new(0, 1.0)]),
+                SkinVertex::new([-20.0, 22.0, 0.0], [0.0, 1.0], 3, vec![Influence::new(0, 1.0)]),
+                // Door panel vertices attached to Locker_Door (hinge at x=-20, y=22, z in [2..120])
+                SkinVertex::new([-20.0, 22.0, 2.0], [0.0, 0.0], 4, vec![Influence::new(1, 1.0)]),
+                SkinVertex::new([20.0, 22.0, 2.0], [1.0, 0.0], 5, vec![Influence::new(1, 1.0)]),
+                SkinVertex::new([20.0, 22.0, 120.0], [1.0, 1.0], 6, vec![Influence::new(1, 1.0)]),
+                SkinVertex::new([-20.0, 22.0, 120.0], [0.0, 1.0], 7, vec![Influence::new(1, 1.0)]),
+            ],
+            vec![0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7],
+            vec![SkinSection::new(0, 0, 4)],
+            vec!["SynthLockerMat".to_string()],
+        );
+        let skel = Skeleton::new(&mesh).expect("locker skeleton");
+        let (_, mats0) =
+            evaluate_container_pose(&skel, None, LootContainerMeshHint::StorageLocker, 0.0, 0.0);
+        let pts0 = cpu_skin(&mesh, &mats0).expect("closed skin");
+        let door_edge_closed = pts0[5];
+
+        for frac in [0.25_f32, 0.5, 0.75, 1.0] {
+            let (_, mats) = evaluate_container_pose(
+                &skel,
+                None,
+                LootContainerMeshHint::StorageLocker,
+                frac,
+                frac * 1.5,
+            );
+            assert!(mats.iter().all(Affine::is_finite));
+            let pts = cpu_skin(&mesh, &mats).expect("open skin");
+            let min_z = pts.iter().map(|p| p[2]).fold(f32::INFINITY, f32::min);
+            assert!(
+                min_z >= -1e-3,
+                "opened locker door must pivot around vertical +Z without sinking below floor (frac={frac}, min_z={min_z:?})"
+            );
+            // Door bottom vertex z must remain constant (~2.0 uu), never pitching downward!
+            assert!(
+                (pts[5][2] - door_edge_closed[2]).abs() < 1e-2,
+                "locker door bottom edge Z drifted during swing: {} vs {}",
+                pts[5][2],
+                door_edge_closed[2]
+            );
+            if frac >= 0.5 {
+                let dx = f64::from(pts[5][0] - door_edge_closed[0]);
+                let dy = f64::from(pts[5][1] - door_edge_closed[1]);
+                let horiz_move = ow_core::num::sqrt_f64(dx * dx + dy * dy);
+                assert!(
+                    horiz_move > 10.0,
+                    "locker door must visibly swing horizontally from its hinge, got {horiz_move:?}"
+                );
+            }
+        }
+
+        // Non-uniform DrawScale3D on a tilted deck must keep all base corners flush on the deck plane.
+        let deck_rot = Rotator::new(900, 4096, -1200);
+        let deck_axes = ow_assets::placement::rotator_axes(deck_rot);
+        let deck_normal = deck_axes[2];
+        let deck_origin = [250.0_f32, -120.0, 600.0];
+        let actor = ContainerActorTransform {
+            location: deck_origin,
+            rotation: deck_rot,
+            draw_scale: 1.1,
+            draw_scale3d: [1.25, 0.9, 1.15],
+        };
+        let aff = compose_container_world_affine(&actor, &ContainerComponentTransform::default(), 0.0)
+            .expect("scaled tilted affine");
+        for v in &mesh.vertices[..4] {
+            let wp = aff.point([
+                f64::from(v.position[0]),
+                f64::from(v.position[1]),
+                f64::from(v.position[2]),
+            ]);
+            let signed_h = (wp[0] - f64::from(deck_origin[0])) * deck_normal[0]
+                + (wp[1] - f64::from(deck_origin[1])) * deck_normal[1]
+                + (wp[2] - f64::from(deck_origin[2])) * deck_normal[2];
+            assert!(
+                signed_h.abs() < 1e-3,
+                "DrawScale3D tilted base corner must stay flush on sloped deck, got {signed_h:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "reads the installed game (OW_BL2_ROOT / OPENWILLOW_BL2)"]
+    fn real_install_glacial_all_containers_hinges_and_cabinet_audit() {
+        use crate::interact::extract_map_loot_container_registry_from_packages;
+        use ow_assets::scene::{Scene, SceneAssets};
+        use ow_core::PackageName;
+        use ow_defs::DefStore;
+        use ow_object::heap::ObjectSpace;
+
+        let root = std::env::var_os("OW_BL2_ROOT")
+            .or_else(|| std::env::var_os("OPENWILLOW_BL2"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2")
+            });
+        let cooked = ow_core::install::cooked_or_join(&root).expect("BL2 CookedPCConsole");
+        let pkgs: Vec<PathBuf> = ["Glacial_P.upk", "Glacial_Dynamic.upk", "Glacial_Tundra.upk"]
+            .into_iter()
+            .filter_map(|f| ow_core::install::resolve(&cooked, f).ok().flatten())
+            .collect();
+        assert!(!pkgs.is_empty(), "expected Glacial_P packages");
+
+        let loaded = load_loot_container_templates(&cooked, &pkgs);
+        let mut layer = LootContainerMeshLayer::new();
+        layer.ingest_loaded(loaded);
+        let reg = extract_map_loot_container_registry_from_packages(&cooked, &pkgs);
+
+        // 1. Every placed Glacial_P container must resolve a cooked full-3D actor transform (0 unmatched).
+        assert!(reg.len() >= 60, "expected >= 60 Glacial_P containers, got {}", reg.len());
+        let mut unmatched = 0usize;
+        for c in reg.containers() {
+            if layer.cooked_transforms().find_actor_record(c.pos, c.yaw_rad).is_none() {
+                unmatched += 1;
+            }
+            let aff = layer.resolve_container_world_affine(c.mesh_hint, c.pos, c.yaw_rad);
+            assert!(aff.is_some_and(|a| a.is_finite()), "container {} non-finite affine", c.id);
+        }
+        assert_eq!(unmatched, 0, "every Glacial_P container must match cooked 3D actor transform");
+
+        // 2. Skel_StorageLocker door must pivot cleanly without dipping below z = 0 across 0.0..=1.0.
+        let locker = layer
+            .templates
+            .get(&LootContainerMeshHint::StorageLocker)
+            .expect("StorageLocker template");
+        let mut closed_max_y = f32::NEG_INFINITY;
+        let mut open_max_y = f32::NEG_INFINITY;
+        for frac in [0.0_f32, 0.25, 0.5, 0.75, 1.0] {
+            let (_, mats) = evaluate_container_pose(
+                &locker.skeleton,
+                locker.open_clip.as_ref(),
+                LootContainerMeshHint::StorageLocker,
+                frac,
+                0.0,
+            );
+            assert!(mats.iter().all(Affine::is_finite));
+            let pts = cpu_skin(&locker.mesh, &mats).expect("skin StorageLocker");
+            let min_z = pts.iter().map(|p| p[2]).fold(f32::INFINITY, f32::min);
+            let max_y = pts.iter().map(|p| p[1]).fold(f32::NEG_INFINITY, f32::max);
+            assert!(
+                min_z >= -0.05,
+                "Skel_StorageLocker dipped below floor at frac={frac}: min_z={min_z:?}"
+            );
+            if frac == 0.0 {
+                closed_max_y = max_y;
+            } else if frac == 1.0 {
+                open_max_y = max_y;
+            }
+        }
+        assert!(
+            open_max_y > closed_max_y + 20.0,
+            "Skel_StorageLocker door must swing open cleanly: closed_max_y={closed_max_y:?}, open_max_y={open_max_y:?}"
+        );
+
+        // 3. Glacial_P Ep1_WeaponLocker pistol cabinet synthesizes both swinging door panels and
+        //    its finite Item1 pistol perch socket cleanly.
+        let mut defs = DefStore::open(
+            cooked.clone(),
+            ow_defs::identity::IdentityPolicy::FirstInScanOrder,
+            ow_core::ParityMode::Off,
+        )
+        .expect("DefStore");
+        let mut space = ObjectSpace::new();
+        let assets = SceneAssets::new(cooked.clone());
+        let map_name = PackageName::parse("Glacial_P").expect("Glacial_P");
+        let mut scene = Scene::load(&mut defs, &mut space, &assets, &map_name).expect("Scene");
+        scene
+            .synthesize_interactive_object_definition_placements(&mut defs, &mut space)
+            .expect("synthesize interactive objects");
+        let (item_pos, item_rot) = crate::play::extract_cabinet_item1_socket(&scene)
+            .expect("Ep1_WeaponLocker Item1 socket");
+        assert!(item_pos.iter().all(|c| c.is_finite()));
+        let cab_doors = crate::play::extract_cabinet_door_slots(&scene, None);
+        assert_eq!(cab_doors.len(), 2, "expected both cabinet door slots (L and R)");
+        assert!(cab_doors.iter().all(|d| d.open_yaw_rad.abs() > 1.5 && d.rest_affine.is_finite()));
+        let item_yaw = (f64::from(normalize_axis(item_rot.yaw)) * (360.0 / 65536.0)) as f32;
+        let item_pitch = (f64::from(normalize_axis(item_rot.pitch)) * (360.0 / 65536.0)) as f32;
+        assert!(world_pickup_matrix(item_pos, item_yaw, item_pitch, 1.0).is_some());
     }
 }

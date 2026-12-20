@@ -3867,14 +3867,16 @@ impl MissionTurnInState {
     }
 
     /// Handles `[Enter]` confirmation according to the current [`MissionTurnInPhase`].
+    /// Defensively closes the modal if `view` is unexpectedly absent so it can never deadlock.
     pub fn on_confirm(&mut self) -> MissionTurnInAction {
         match self.phase {
             MissionTurnInPhase::Closed => MissionTurnInAction::None,
             MissionTurnInPhase::ReviewTurnIn => {
-                let is_accept = self
-                    .view
-                    .as_ref()
-                    .is_some_and(|v| v.is_accept_vs_turnin);
+                let Some(view) = self.view.as_ref() else {
+                    self.close();
+                    return MissionTurnInAction::Cancel;
+                };
+                let is_accept = view.is_accept_vs_turnin;
                 if is_accept {
                     self.phase = MissionTurnInPhase::Closed;
                     self.view = None;
@@ -3901,9 +3903,59 @@ impl MissionTurnInState {
         }
     }
 
+    /// Handles `[E]` / use-key confirmation on the mission modal (delegating cleanly to
+    /// [`Self::on_confirm`] so cabinet/NPC turn-in modals confirm reliably via `E` or `Enter`;
+    /// **UNVERIFIED** live without Better UI Controls).
+    pub fn on_use_key(&mut self) -> MissionTurnInAction {
+        self.on_confirm()
+    }
+
+    /// Handles a mouse click in `1280x720` stage coordinates on the mission turn-in / accept modal
+    /// (`pcCloseButton` `[X]` cancels on Page 1; clicking the confirm/collect footer or card
+    /// advances/accepts; clicking `[F] Inspect` on Page 2 toggles gear inspection; non-finite
+    /// coordinates are ignored cleanly; **UNVERIFIED** host hit rectangles).
+    pub fn on_click_stage(&mut self, stage_x: f64, stage_y: f64) -> MissionTurnInAction {
+        if !stage_x.is_finite() || !stage_y.is_finite() || self.phase == MissionTurnInPhase::Closed
+        {
+            return MissionTurnInAction::None;
+        }
+        match self.phase {
+            MissionTurnInPhase::Closed => MissionTurnInAction::None,
+            MissionTurnInPhase::ReviewTurnIn => {
+                // `missions.pcCloseButton` `[X]` sits at the top-right corner of the single-mission
+                // panel (`ref_mission_turnin.png`: x ~ 655..695, y ~ 125..165 on 1280x720 stage).
+                if (648.0..=704.0).contains(&stage_x) && (120.0..=172.0).contains(&stage_y) {
+                    return self.on_cancel();
+                }
+                // `[Escape] Exit` footer prompt band (`ref_mission_turnin.png`: x ~ 365..475, y ~ 600..640).
+                if (365.0..=478.0).contains(&stage_x) && (596.0..=644.0).contains(&stage_y) {
+                    return self.on_cancel();
+                }
+                // `[Enter] Collect Reward` / `[Enter] Accept` footer prompt or panel confirm region.
+                if (175.0..=364.0).contains(&stage_x) && (596.0..=644.0).contains(&stage_y) {
+                    return self.on_confirm();
+                }
+                MissionTurnInAction::None
+            }
+            MissionTurnInPhase::RewardsConfirm => {
+                // `[F] Inspect` footer prompt (`ref_mission_turnin_reward.png`: x ~ 410..520, y ~ 544..584).
+                if (410.0..=524.0).contains(&stage_x) && (540.0..=588.0).contains(&stage_y) {
+                    return self.on_inspect();
+                }
+                // `[Enter] Accept` footer prompt or reward panel confirmation click.
+                if (270.0..=409.0).contains(&stage_x) && (540.0..=588.0).contains(&stage_y)
+                    || (240.0..=780.0).contains(&stage_x) && (220.0..=525.0).contains(&stage_y)
+                {
+                    return self.on_confirm();
+                }
+                MissionTurnInAction::None
+            }
+        }
+    }
+
     /// Handles `[Escape]` cancellation. Closes `ReviewTurnIn` with [`MissionTurnInAction::Cancel`];
     /// strictly ignored (`MissionTurnInAction::None`) on `RewardsConfirm` (confirmed live in
-    /// `docs/verification/MISSION_SCREEN.md`).
+    /// `docs/verification/MISSION_SCREEN.md`), unless `view` is missing (defensive anti-deadlock).
     pub fn on_cancel(&mut self) -> MissionTurnInAction {
         match self.phase {
             MissionTurnInPhase::Closed => MissionTurnInAction::None,
@@ -3915,7 +3967,14 @@ impl MissionTurnInState {
                 self.bump_revision();
                 MissionTurnInAction::Cancel
             }
-            MissionTurnInPhase::RewardsConfirm => MissionTurnInAction::None,
+            MissionTurnInPhase::RewardsConfirm => {
+                if self.view.is_none() {
+                    self.close();
+                    MissionTurnInAction::Cancel
+                } else {
+                    MissionTurnInAction::None
+                }
+            }
         }
     }
 
@@ -4338,12 +4397,16 @@ impl Bl2MissionTurnInDriver {
         match state.phase() {
             MissionTurnInPhase::Closed => {
                 let _ = self.set_var(player, "_root._visible", AsValue::Bool(false));
-                let _ = self.set_var(player, "missions._visible", AsValue::Bool(false));
-                let _ = self.set_var(player, "reward._visible", AsValue::Bool(false));
+                self.hide_clip_if_exists(player, "missions");
+                self.hide_clip_if_exists(player, "reward");
                 self.applied_scroll = 0;
             }
             MissionTurnInPhase::ReviewTurnIn => {
                 let Some(view) = state.view() else {
+                    let _ = self.set_var(player, "_root._visible", AsValue::Bool(false));
+                    self.hide_clip_if_exists(player, "missions");
+                    self.hide_clip_if_exists(player, "reward");
+                    self.applied_scroll = 0;
                     return Ok(false);
                 };
                 let phase_changed = self.synced_phase != MissionTurnInPhase::ReviewTurnIn;
@@ -4355,6 +4418,10 @@ impl Bl2MissionTurnInDriver {
             }
             MissionTurnInPhase::RewardsConfirm => {
                 let Some(view) = state.view() else {
+                    let _ = self.set_var(player, "_root._visible", AsValue::Bool(false));
+                    self.hide_clip_if_exists(player, "missions");
+                    self.hide_clip_if_exists(player, "reward");
+                    self.applied_scroll = 0;
                     return Ok(false);
                 };
                 let phase_changed = self.synced_phase != MissionTurnInPhase::RewardsConfirm;
@@ -4404,6 +4471,17 @@ impl Bl2MissionTurnInDriver {
         Ok(())
     }
 
+    /// Hides a root child clip ONLY if it is currently instantiated as a live `MovieClip`
+    /// (`<clip>._name` is defined). Setting `<clip>._visible` on an uninstantiated timeline clip
+    /// causes AVM1/Ruffle to auto-create a plain `{ _visible: false }` object on `_root`, which
+    /// permanently shadows the real imported `MovieClip` (`reward` on Frame 14 or `missions` on
+    /// Frame 6) on subsequent frame transitions.
+    fn hide_clip_if_exists<P: MoviePlayer>(&mut self, player: &mut P, clip: &str) {
+        if self.clip_exists(player, clip).unwrap_or(false) {
+            let _ = self.set_var(player, &format!("{clip}._visible"), AsValue::Bool(false));
+        }
+    }
+
     fn apply_review_page<P: MoviePlayer>(
         &mut self,
         player: &mut P,
@@ -4411,6 +4489,7 @@ impl Bl2MissionTurnInDriver {
         scroll_line: i32,
     ) -> Result<(), MovieError> {
         let _ = self.set_var(player, "_root._visible", AsValue::Bool(true));
+        self.hide_clip_if_exists(player, "reward");
         let _ = self.set_var(player, "missions._visible", AsValue::Bool(true));
         let _ = self.set_var(player, "missions.pcCloseButton._visible", AsValue::Bool(true));
         let _ = self.set_var(player, "missions.selections._visible", AsValue::Bool(false));
@@ -4474,11 +4553,28 @@ impl Bl2MissionTurnInDriver {
         );
         let _ = self.set_var(
             player,
+            "missions.rewards_xp._visible",
+            AsValue::Bool(view.xp_reward > 0),
+        );
+        let _ = self.set_var(
+            player,
+            "missions.rewards_credits._visible",
+            AsValue::Bool(view.cash_reward > 0),
+        );
+        let _ = self.set_var(
+            player,
             "missions.reward_weap._visible",
             AsValue::Bool(view.gear_reward.is_some()),
         );
         let _ = self.set_var(player, "missions.reward_other._visible", AsValue::Bool(false));
 
+        let _ = self.set_var(player, "missions.description.multiline", AsValue::Bool(true));
+        let _ = self.set_var(player, "missions.description.wordWrap", AsValue::Bool(true));
+        let _ = self.set_var(
+            player,
+            "missions.description.autoSize",
+            AsValue::String("none".to_string()),
+        );
         let _ = self.set_var(player, "missions.description.html", AsValue::Bool(true));
         let _ = self.set_var(
             player,
@@ -4494,6 +4590,12 @@ impl Bl2MissionTurnInDriver {
         }
 
         let tips = view.tooltips_for_phase(MissionTurnInPhase::ReviewTurnIn);
+        let _ = self.set_var(player, "missions.tooltips.wordWrap", AsValue::Bool(false));
+        let _ = self.set_var(
+            player,
+            "missions.tooltips.autoSize",
+            AsValue::String("left".to_string()),
+        );
         let _ = self.set_var(player, "missions.tooltips.html", AsValue::Bool(true));
         let _ = self.set_var(
             player,
@@ -4517,8 +4619,12 @@ impl Bl2MissionTurnInDriver {
         view: &MissionTurnInView,
     ) -> Result<(), MovieError> {
         let _ = self.set_var(player, "_root._visible", AsValue::Bool(true));
+        self.hide_clip_if_exists(player, "missions");
         let _ = self.set_var(player, "reward._visible", AsValue::Bool(true));
-        let item_choices = if view.gear_reward.is_some() { 1.0 } else { 0.0 };
+        let has_xp = view.xp_reward > 0;
+        let has_cash = view.cash_reward > 0;
+        let has_gear = view.gear_reward.is_some();
+        let item_choices = if has_gear { 1.0 } else { 0.0 };
         let _ = self.invoke_method(
             player,
             Some("reward"),
@@ -4542,8 +4648,24 @@ impl Bl2MissionTurnInDriver {
         );
         let _ = self.set_var(
             player,
+            "reward.expHeader.text",
+            AsValue::String("EXPERIENCE".to_string()),
+        );
+        let _ = self.set_var(player, "reward.expHeader._visible", AsValue::Bool(has_xp));
+        let _ = self.set_var(player, "reward.xpReward._visible", AsValue::Bool(has_xp));
+        let _ = self.set_var(
+            player,
             "reward.xpReward.text",
             AsValue::String(view.xp_text()),
+        );
+        // Frame 14 of `UI_Mission.MissionInterface` binds cash on the reward page through
+        // `_root.SetRewardsPageCash(CashAmount)` (calling `reward.credits.SetValue`), while
+        // `_root.SetRewardsTotalCredits` is kept for Page 1 / stub parity.
+        let _ = self.invoke_method(
+            player,
+            None,
+            "SetRewardsPageCash",
+            &[AsValue::Number(f64::from(view.cash_reward))],
         );
         let _ = self.invoke_method(
             player,
@@ -4551,13 +4673,84 @@ impl Bl2MissionTurnInDriver {
             "SetRewardsTotalCredits",
             &[AsValue::Number(f64::from(view.cash_reward))],
         );
-        let has_cash = view.cash_reward > 0;
+        let _ = self.set_var(
+            player,
+            "reward.cashHeader.text",
+            AsValue::String("MONEY".to_string()),
+        );
         let _ = self.set_var(player, "reward.credits._visible", AsValue::Bool(has_cash));
         let _ = self.set_var(
             player,
             "reward.cashHeader._visible",
             AsValue::Bool(has_cash),
         );
+        let _ = self.set_var(
+            player,
+            "reward.gearHeader.text",
+            AsValue::String("GEAR".to_string()),
+        );
+        let _ = self.set_var(player, "reward.gearHeader._visible", AsValue::Bool(has_gear));
+
+        if let Some(gear) = view.gear_reward.as_ref() {
+            let _ = self.set_var(player, "reward.card1._visible", AsValue::Bool(true));
+            let rarity_frame = match gear.rarity_label.trim().to_ascii_lowercase().as_str() {
+                "uncommon" | "green" => "green",
+                "rare" | "blue" => "blue",
+                "epic" | "very rare" | "purple" => "purple",
+                "legendary" | "orange" => "orange",
+                "e-tech" | "etech" | "magenta" => "magenta",
+                "pearlescent" | "cyan" => "cyan",
+                _ => "white",
+            };
+            let _ = self.invoke_method(
+                player,
+                None,
+                "SetCardFrame",
+                &[
+                    AsValue::Number(1.0),
+                    AsValue::String(rarity_frame.to_string()),
+                ],
+            );
+            let zippy_frame = mission_reward_icon_frame(&gear.item_type);
+            let fun_stats = gear.special_text.clone().unwrap_or_default();
+            let _ = self.invoke_method(
+                player,
+                None,
+                "SetGenericInfo",
+                &[
+                    AsValue::Number(1.0),
+                    AsValue::String(String::new()),
+                    AsValue::String(gear.name.clone()),
+                    AsValue::String(gear.manufacturer.clone()),
+                    AsValue::Number(f64::from(gear.level.max(1))),
+                    AsValue::String(zippy_frame.to_string()),
+                    AsValue::String(fun_stats),
+                    AsValue::Number(f64::from(gear.sell_value)),
+                ],
+            );
+            for (stat_idx, (label, value)) in gear.stats.iter().take(5).enumerate() {
+                let _ = self.invoke_method(
+                    player,
+                    None,
+                    "SetCardUIStat",
+                    &[
+                        AsValue::Number(1.0),
+                        AsValue::Number((stat_idx + 1) as f64),
+                        AsValue::String(label.clone()),
+                        AsValue::String(value.clone()),
+                    ],
+                );
+            }
+            let _ = self.invoke_method(
+                player,
+                None,
+                "ToggleCreditsSpinnerForCard",
+                &[AsValue::Number(1.0), AsValue::Bool(gear.sell_value > 0)],
+            );
+        } else {
+            let _ = self.set_var(player, "reward.card1._visible", AsValue::Bool(false));
+        }
+
         let _ = self.invoke_method(
             player,
             Some("reward.OptionalRequired"),
@@ -4577,11 +4770,17 @@ impl Bl2MissionTurnInDriver {
         let _ = self.set_var(
             player,
             "reward.norewardtext._visible",
-            AsValue::Bool(false),
+            AsValue::Bool(!has_xp && !has_cash && !has_gear),
         );
         let _ = self.set_var(player, "reward.reward_other._visible", AsValue::Bool(false));
 
         let tips = view.tooltips_for_phase(MissionTurnInPhase::RewardsConfirm);
+        let _ = self.set_var(player, "reward.tooltips.wordWrap", AsValue::Bool(false));
+        let _ = self.set_var(
+            player,
+            "reward.tooltips.autoSize",
+            AsValue::String("left".to_string()),
+        );
         let _ = self.set_var(player, "reward.tooltips.html", AsValue::Bool(true));
         let _ = self.set_var(
             player,
@@ -6740,8 +6939,12 @@ mod tests {
         println!("BOOT REPORT: {boot:?}");
         assert!(driver.is_booted());
 
-        // Page 1: ReviewTurnIn (`missions` clip on frame 6).
+        // Sync Closed first (matching real play startup on Frame 6 before any cabinet turn-in):
+        // must NOT auto-vivify `_root.reward = {}` shadowing Frame 14's SharedWillowMission clip!
         let mut state = MissionTurnInState::new();
+        assert!(driver.sync(&mut player, &state).expect("sync initial closed"));
+
+        // Page 1: ReviewTurnIn (`missions` clip on frame 6).
         state.open_turn_in(synthetic_turnin_view());
         assert!(driver.sync(&mut player, &state).expect("sync review page"));
         let review_frame = player
@@ -6809,5 +7012,109 @@ mod tests {
             settled,
             "real UI_Mission.MissionInterface idle ticks must issue 0 AVM1 calls"
         );
+
+        // Complete & dismiss, then re-open Page 1 -> Page 2 to verify neither `missions` nor
+        // `reward` is ever shadowed across repeated modal open/close cycles.
+        assert_eq!(state.on_confirm(), MissionTurnInAction::AcceptAndComplete);
+        assert!(driver.sync(&mut player, &state).expect("sync closed after reward"));
+        state.open_turn_in(synthetic_turnin_view());
+        assert!(driver.sync(&mut player, &state).expect("sync reopened review"));
+        let reopened_missions = player
+            .get_variable(handle, "missions._name")
+            .expect("reopened missions._name");
+        assert!(
+            !matches!(reopened_missions, AsValue::Undefined | AsValue::Null),
+            "missions clip must remain a real MovieClip on reopen, got {reopened_missions:?}"
+        );
+        assert_eq!(state.on_confirm(), MissionTurnInAction::AdvanceToRewards);
+        assert!(driver.sync(&mut player, &state).expect("sync reopened rewards"));
+        let reopened_reward = player
+            .get_variable(handle, "reward._name")
+            .expect("reopened reward._name");
+        assert!(
+            !matches!(reopened_reward, AsValue::Undefined | AsValue::Null),
+            "reward clip must remain a real MovieClip on reopen, got {reopened_reward:?}"
+        );
+    }
+
+    #[test]
+    fn cabinet_turnin_rewards_card_use_key_click_dismissal_and_reopen_without_deadlock() {
+        let mut player = StubTurnInPlayer::new();
+        let mut driver = Bl2MissionTurnInDriver::new(MovieHandle::new(1));
+        driver.boot(&mut player).expect("stub boot");
+
+        // 0. Syncing Closed on Frame 6 must NOT write `reward._visible` (which would auto-vivify
+        //    a plain `_root.reward = {}` shadowing Frame 14's SharedWillowMission MovieClip).
+        let mut state = MissionTurnInState::new();
+        assert!(driver.sync(&mut player, &state).expect("sync initial closed"));
+        assert_eq!(
+            player.vars.get("reward._visible"),
+            None,
+            "closed sync on Frame 6 must not auto-vivify uninstantiated reward clip"
+        );
+
+        // 1. Open cabinet turn-in (`My First Gun`-style view with XP, cash, and gear pistol reward).
+        state.open_turn_in(synthetic_turnin_view());
+        assert!(driver.sync(&mut player, &state).expect("sync review"));
+        assert_eq!(player.vars.get("missions._visible"), Some(&AsValue::Bool(true)));
+        assert_eq!(
+            player.vars.get("reward._visible"),
+            None,
+            "review sync on Frame 6 must not auto-vivify uninstantiated reward clip"
+        );
+        assert_eq!(player.vars.get("missions.description.wordWrap"), Some(&AsValue::Bool(true)));
+        assert_eq!(player.vars.get("missions.tooltips.wordWrap"), Some(&AsValue::Bool(false)));
+        assert_eq!(
+            player.vars.get("missions.tooltips.autoSize"),
+            Some(&AsValue::String("left".to_string()))
+        );
+
+        // Clicking top-right `[X]` close button on Page 1 cancels cleanly without committing.
+        assert_eq!(state.on_click_stage(672.0, 146.0), MissionTurnInAction::Cancel);
+        assert!(!state.is_open());
+        assert!(driver.sync(&mut player, &state).expect("sync closed after X click"));
+        assert_eq!(player.vars.get("_root._visible"), Some(&AsValue::Bool(false)));
+        assert_eq!(player.vars.get("missions._visible"), Some(&AsValue::Bool(false)));
+
+        // Re-open, confirm via `[E]` (`on_use_key`) -> advances to Page 2 (`RewardsConfirm`) and
+        // populates `SetRewardsPageCash`, `SetCardFrame`, `SetGenericInfo`, `SetCardUIStat`,
+        // `ToggleCreditsSpinnerForCard`, and unclipped tooltips.
+        state.open_turn_in(synthetic_turnin_view());
+        assert!(driver.sync(&mut player, &state).expect("sync reopened review"));
+        assert_eq!(state.on_use_key(), MissionTurnInAction::AdvanceToRewards);
+        assert!(driver.sync(&mut player, &state).expect("sync rewards"));
+        assert_eq!(player.vars.get("reward._visible"), Some(&AsValue::Bool(true)));
+        assert_eq!(player.vars.get("reward.card1._visible"), Some(&AsValue::Bool(true)));
+        assert_eq!(player.vars.get("reward.gearHeader._visible"), Some(&AsValue::Bool(true)));
+        assert_eq!(player.vars.get("reward.tooltips.wordWrap"), Some(&AsValue::Bool(false)));
+        assert!(player.calls.iter().any(|(m, a)| {
+            m == "SetRewardsPageCash" && a == &[AsValue::Number(15.0)]
+        }));
+        assert!(player.calls.iter().any(|(m, a)| {
+            m == "SetCardFrame"
+                && a == &[AsValue::Number(1.0), AsValue::String("white".to_string())]
+        }));
+        assert!(player.calls.iter().any(|(m, a)| {
+            m == "SetGenericInfo" && a.get(2) == Some(&AsValue::String("Synth Sidearm".to_string()))
+        }));
+        assert!(player.calls.iter().any(|(m, a)| {
+            m == "SetCardUIStat"
+                && a == &[
+                    AsValue::Number(1.0),
+                    AsValue::Number(1.0),
+                    AsValue::String("Damage".to_string()),
+                    AsValue::String("12".to_string()),
+                ]
+        }));
+
+        // Click `[F] Inspect` band toggles inspect, NaN click is ignored, click `[Enter] Accept` completes & closes.
+        assert_eq!(state.on_click_stage(f64::NAN, 560.0), MissionTurnInAction::None);
+        assert_eq!(state.on_click_stage(460.0, 562.0), MissionTurnInAction::InspectReward);
+        assert!(state.is_inspecting_reward());
+        assert_eq!(state.on_click_stage(330.0, 562.0), MissionTurnInAction::AcceptAndComplete);
+        assert!(!state.is_open());
+        assert!(driver.sync(&mut player, &state).expect("sync final dismiss"));
+        assert_eq!(player.vars.get("_root._visible"), Some(&AsValue::Bool(false)));
+        assert_eq!(player.vars.get("reward._visible"), Some(&AsValue::Bool(false)));
     }
 }

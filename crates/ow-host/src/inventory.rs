@@ -969,6 +969,42 @@ impl InventoryState {
         Self::with_starter_items(level, extra_weapons)
     }
 
+    /// Creates an empty, closed inventory for the `Menumap` front-end title screen with zero starter
+    /// sandbox items, zero currencies, zero grenades, and 2 weapon slots unlocked so `Menumap` never
+    /// leaks Sanctuary sandbox gear into a `NEW GAME` or `slot_1.owsv` save.
+    pub fn empty_front_end() -> Self {
+        let mut state = Self::new();
+        state.slots_unlocked = 2;
+        state.starting_money = 0;
+        state.starting_eridium = 0;
+        state.grenade_count = 0;
+        state.grenade_cap = 0;
+        state
+    }
+
+    /// Creates a campaign-accurate inventory for `map_name` and `profile`, returning an empty
+    /// front-end inventory on `Menumap` (`is_front_end_menu_map`) so `Menumap` never equips
+    /// Sanctuary sandbox gear.
+    pub fn for_map_and_profile(
+        map_name: &str,
+        profile: &CampaignStartProfile,
+        backpack_weapons: Vec<LoadoutSlot>,
+    ) -> Self {
+        if crate::pause_movie::is_front_end_menu_map(map_name) {
+            return Self::empty_front_end();
+        }
+        Self::with_campaign_profile(profile, backpack_weapons)
+    }
+
+    /// Resets the inventory cleanly for `StartNewGame` using `profile`, discarding any prior equipped
+    /// gear, backpack items, pending transfers, and marks before bumping `revision`.
+    pub fn clear_for_new_game(&mut self, profile: &CampaignStartProfile) {
+        let next_rev = self.revision.saturating_add(1).max(1);
+        let mut fresh = Self::with_campaign_profile(profile, Vec::new());
+        fresh.revision = next_rev;
+        *self = fresh;
+    }
+
     /// Creates a campaign-accurate inventory for `profile`, honoring `unlocked_weapon_slots`, `starting_money`,
     /// `starting_eridium`, `starting_grenades`, `include_starter_backpack_weapons`, and equipping only the
     /// non-weapon gear slots enabled by `profile` (**UNVERIFIED** host progression stand-in).

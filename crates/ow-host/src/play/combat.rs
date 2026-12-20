@@ -21,6 +21,9 @@ pub struct ProjectileVisualFrame {
     pub loot_opens: Vec<([f32; 3], [f32; 3])>,
     /// Early Phaselock target-kill timeline interrupts (`Option<next_sub_sequence_target_world>`; **UNVERIFIED**).
     pub phaselock_kills: Vec<Option<[f32; 3]>>,
+    /// Live tumbling enemy-thrown boulder samples from [`ProjectileWorld::active_thrown_rock_visuals`]
+    /// (**UNVERIFIED** host visual stand-in).
+    pub thrown_rocks: Vec<crate::projectiles::ThrownRockVisualSample>,
 }
 
 impl ProjectileVisualFrame {
@@ -34,6 +37,7 @@ impl ProjectileVisualFrame {
             && self.crit_sparks.is_empty()
             && self.loot_opens.is_empty()
             && self.phaselock_kills.is_empty()
+            && self.thrown_rocks.is_empty()
     }
 }
 
@@ -303,6 +307,7 @@ pub(super) struct HostCombatTarget {
 pub(super) struct HostTargetRegistry {
     pub(super) space: ObjectSpace,
     pub(super) dummy_cls: ClassId,
+    pub(super) player_obj: ObjRef,
     pub(super) targets: Vec<HostCombatTarget>,
 }
 
@@ -313,7 +318,10 @@ impl HostTargetRegistry {
             .classes
             .define("OpenWillow.HostCombatTarget", None, Vec::new())
             .expect("synthetic HostCombatTarget class");
-        Self { space, dummy_cls, targets: Vec::new() }
+        let player_obj = space
+            .alloc(dummy_cls, "HostPlayerTarget", None, Origin::Runtime)
+            .expect("allocate HostPlayerTarget");
+        Self { space, dummy_cls, player_obj, targets: Vec::new() }
     }
 
     pub(super) fn register(
@@ -2096,8 +2104,12 @@ impl PlayWorld {
             );
         }
 
-        // Spawn in-flight projectiles fired by ranged enemies.
-        for shot in report.projectiles {
+        // Spawn in-flight projectiles fired by ranged enemies:
+        // - Ballistic Bullymong boulders go EXCLUSIVELY into `self.enemy_projectile_world` (single
+        //   authoritative simulation stepped strictly against `CollisionWorld` + player cylinder so
+        //   they never self-hit enemies, never credit player weapons, and never double-render).
+        // - Straight ranged shots continue on `self.enemy_projectiles`.
+        for mut shot in report.projectiles {
             if !shot.origin.iter().all(|c| c.is_finite())
                 || !shot.direction.iter().all(|c| c.is_finite())
                 || !shot.speed_uu.is_finite()
@@ -2105,14 +2117,28 @@ impl PlayWorld {
             {
                 continue;
             }
+            if shot.is_ballistic {
+                let v_len_sq = shot.initial_velocity[0] * shot.initial_velocity[0]
+                    + shot.initial_velocity[1] * shot.initial_velocity[1]
+                    + shot.initial_velocity[2] * shot.initial_velocity[2];
+                if !shot.initial_velocity.iter().all(|c| c.is_finite()) || v_len_sq <= 1.0 {
+                    shot.initial_velocity = [
+                        shot.direction[0] * shot.speed_uu,
+                        shot.direction[1] * shot.speed_uu,
+                        shot.direction[2] * shot.speed_uu,
+                    ];
+                }
+                if self.enemy_projectile_world.spawn_from_enemy_shot(&shot, None).is_none() {
+                    eprintln!(
+                        "combat: failed to spawn ballistic enemy projectile at {:?} (speed={})",
+                        shot.origin, shot.speed_uu
+                    );
+                }
+                continue;
+            }
             if self.enemy_projectiles.len() >= MAX_ACTIVE_ENEMY_PROJECTILES {
                 self.enemy_projectiles.remove(0);
             }
-            let end = [
-                shot.origin[0] + shot.direction[0] * 240.0,
-                shot.origin[1] + shot.direction[1] * 240.0,
-                shot.origin[2] + shot.direction[2] * 240.0,
-            ];
             let tracer_elem = match shot.element {
                 Some(crate::ai::ElementalDotKind::Fire) => DamageElement::Fire,
                 Some(crate::ai::ElementalDotKind::Shock) => DamageElement::Shock,
@@ -2120,6 +2146,11 @@ impl PlayWorld {
                 Some(crate::ai::ElementalDotKind::Slag) => DamageElement::Slag,
                 None => DamageElement::Normal,
             };
+            let end = [
+                shot.origin[0] + shot.direction[0] * 240.0,
+                shot.origin[1] + shot.direction[1] * 240.0,
+                shot.origin[2] + shot.direction[2] * 240.0,
+            ];
             frame_visuals
                 .elemental_tracers
                 .push((shot.origin, end, tracer_elem));
@@ -2141,10 +2172,50 @@ impl PlayWorld {
             });
         }
 
-        // Advance active enemy projectiles and check player collision.
+        // Advance enemy ballistic boulders (`self.enemy_projectile_world`) strictly against
+        // `CollisionWorld` + the player cylinder (never enemy targets!).
         let mut hits_to_apply: Vec<(f32, [f64; 3])> = Vec::new();
         let dt_f64 = f64::from(dt_sec);
         let player_center = [player_loc[0], player_loc[1], player_loc[2] + 40.0];
+        if !self.enemy_projectile_world.is_empty() {
+            let player_target = [PawnTarget::cylinder(
+                self.target_registry.player_obj,
+                player_center,
+                PLAYER_ENEMY_PROJ_HIT_RADIUS_UU,
+                80.0,
+            )];
+            let rock_rep = self.enemy_projectile_world.step(
+                dt_f64,
+                &self.world,
+                &player_target,
+                &mut self.loadout_rng,
+            );
+            let mut direct_hit_ids: Vec<u64> = Vec::new();
+            for dh in &rock_rep.direct_hits {
+                if dh.target == Some(self.target_registry.player_obj)
+                    && dh.damage.is_finite()
+                    && dh.damage > 0.0
+                {
+                    direct_hit_ids.push(dh.projectile_id);
+                    hits_to_apply.push((dh.damage as f32, dh.point));
+                }
+            }
+            for sh in &rock_rep.splash_hits {
+                if sh.target == self.target_registry.player_obj
+                    && !direct_hit_ids.contains(&sh.projectile_id)
+                    && sh.damage.is_finite()
+                    && sh.damage > 0.0
+                {
+                    hits_to_apply.push((sh.damage as f32, sh.origin));
+                }
+            }
+            frame_visuals.explosions.extend(rock_rep.explosions);
+            frame_visuals.thrown_rocks = self.enemy_projectile_world.active_thrown_rock_visuals();
+        } else {
+            frame_visuals.thrown_rocks.clear();
+        }
+
+        // Advance active non-ballistic enemy projectiles and check player collision.
         let hit_r2 = PLAYER_ENEMY_PROJ_HIT_RADIUS_UU * PLAYER_ENEMY_PROJ_HIT_RADIUS_UU;
         self.enemy_projectiles.retain_mut(|proj| {
             proj.remaining_sec -= dt_sec;
@@ -2244,7 +2315,8 @@ impl PlayWorld {
                 rotation: Rotator::new(0, frame::normalize_axis(yaw_ru), 0),
             };
             let pose_state = if enemy.is_alive() {
-                PawnPoseState::Alive
+                let (clip_kind, clip_time) = enemy.recommended_anim_clip();
+                PawnPoseState::from_enemy_clip(Some(clip_kind), clip_time)
             } else {
                 PawnPoseState::Dead
             };

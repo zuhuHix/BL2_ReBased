@@ -406,8 +406,8 @@ const BARGE_GATE_HACK_DURATION_SEC: f32 = 5.5;
 /// Scripted Frostbite Crevasse `HyperionContainerDoor` stop-and-open beat duration (**UNVERIFIED**).
 const CREVASSE_CONTAINER_GATE_OPEN_SEC: f32 = 2.2;
 /// Maximum angular yaw slew rate (rad/s) for Claptrap's smooth curved wheel turning
-/// (live `oracle_v2` `RotationRate.Yaw = 40000` -> ~370 deg/s; exact host damping curve **UNVERIFIED**).
-pub const CLAPTRAP_TURN_RATE_RAD_PER_SEC: f32 = 6.5;
+/// (live `oracle_v2` `RotationRate.Yaw = 40000` -> `219.73 deg/s = 3.835 rad/s`; exact host damping curve **UNVERIFIED**).
+pub const CLAPTRAP_TURN_RATE_RAD_PER_SEC: f32 = 4.2;
 /// Maximum angular yaw slew rate (rad/s) for non-Claptrap NPC turning (**UNVERIFIED**).
 const NPC_TURN_RATE_RAD_PER_SEC: f32 = 6.0;
 /// Cooked Front Door scanner/open Matinee duration (`InterpData_2 = 3.51 s`; **UNVERIFIED**).
@@ -460,10 +460,10 @@ const CLAPTRAP_ESCORT_CLOSE_SPEED_UU_PER_SEC: f64 = 260.0;
 const CLAPTRAP_ESCORT_TRAILING_SPEED_UU_PER_SEC: f64 = 225.0;
 const CLAPTRAP_ESCORT_ADVANCE_SPEED_UU_PER_SEC: f64 = 300.0;
 const CLAPTRAP_ESCORT_SLOWDOWN_DIST_UU: f64 = 900.0;
-/// Generous open-field leash (uu) used ONLY on synthetic/uncooked fallback legs lacking cooked
-/// Kismet rendezvous gates (matches live `oracle_v2` 2,760 uu uninterrupted roll; **UNVERIFIED**).
-const CLAPTRAP_WAIT_PLAYER_DIST_UU: f64 = 2_800.0;
-const CLAPTRAP_RESUME_PLAYER_DIST_UU: f64 = 2_200.0;
+/// Wait-for-player leash (uu) used on fallback escort legs and Blind Claptrap's shack-exit escort
+/// so Claptrap pauses and waits when the player falls behind (**UNVERIFIED** host pacing).
+const CLAPTRAP_WAIT_PLAYER_DIST_UU: f64 = 1_200.0;
+const CLAPTRAP_RESUME_PLAYER_DIST_UU: f64 = 850.0;
 /// Minimum cooldown (seconds) between Claptrap servo/foley gesture cues so cues never stack
 /// (**UNVERIFIED**).
 const CLAPTRAP_SERVO_AUDIO_COOLDOWN_SEC: f32 = 1.6;
@@ -741,9 +741,7 @@ impl EarlyCampaignActorPose {
                 StoryAnimRole::EyeRip if t >= crate::story_actors::KD_EYE_RIP_HOLD_START_SEC => {
                     StoryHeldPropKind::ClaptrapEye
                 }
-                StoryAnimRole::Death | StoryAnimRole::TitleCard | StoryAnimRole::EyeRip => {
-                    StoryHeldPropKind::None
-                }
+                StoryAnimRole::Death | StoryAnimRole::EyeRip => StoryHeldPropKind::None,
                 _ if self.alive && self.id == "knuckle_dragger" => StoryHeldPropKind::ClaptrapEye,
                 _ => StoryHeldPropKind::None,
             },
@@ -9310,8 +9308,13 @@ impl EarlyCampaignController {
         if let Some(elapsed) = self.front_door_anim_elapsed_sec {
             let next_t = elapsed + dt;
             let ct_pos = self.actors[ct_idx].feet_pos_uu;
-            self.actors[ct_idx].yaw_rad =
-                yaw_toward_f32(ct_pos, door_pos, self.actors[ct_idx].yaw_rad);
+            let target_yaw = yaw_toward_f32(ct_pos, door_pos, self.actors[ct_idx].yaw_rad);
+            self.actors[ct_idx].yaw_rad = slew_yaw_rad(
+                self.actors[ct_idx].yaw_rad,
+                target_yaw,
+                CLAPTRAP_TURN_RATE_RAD_PER_SEC,
+                dt.max(1.0 / 60.0),
+            );
             if (self.front_door_cue_flags & (1 << 0)) == 0 {
                 self.front_door_cue_flags |= 1 << 0;
                 self.pending_world_sfx.push(StoryWorldSfxEvent {
@@ -9451,8 +9454,13 @@ impl EarlyCampaignController {
         }
 
         self.actors[ct_idx].move_waypoints_uu.clear();
-        self.actors[ct_idx].yaw_rad =
-            yaw_toward_f32(ct_pos, door_pos, self.actors[ct_idx].yaw_rad);
+        let target_yaw = yaw_toward_f32(ct_pos, door_pos, self.actors[ct_idx].yaw_rad);
+        self.actors[ct_idx].yaw_rad = slew_yaw_rad(
+            self.actors[ct_idx].yaw_rad,
+            target_yaw,
+            CLAPTRAP_TURN_RATE_RAD_PER_SEC,
+            dt.max(1.0 / 60.0),
+        );
         self.actors[ct_idx].servo_audio_cooldown_sec = CLAPTRAP_SERVO_AUDIO_COOLDOWN_SEC;
         self.front_door_anim_elapsed_sec = Some(0.0);
         self.front_door_cue_flags = 1 << 0;
@@ -9858,12 +9866,22 @@ impl EarlyCampaignController {
                     || near_tag(doors, DOOR_TAG_GLACIAL_COURTYARD_GATE)
                     || wp_empty;
                 if near_gate {
+                    self.actors[ct_idx].move_waypoints_uu.clear();
                     self.unlock_and_open_blind_exit_door(doors, DOOR_TAG_GLACIAL_DOGGY_DOOR);
                     self.unlock_and_open_blind_exit_door(doors, DOOR_TAG_GLACIAL_COURTYARD_GATE);
                     self.blind_exit_stage = BlindExitStage::WaitingCourtyardGateOpen;
                 }
             }
             BlindExitStage::WaitingCourtyardGateOpen => {
+                if let Some(gp) = doors
+                    .door_by_tag(DOOR_TAG_GLACIAL_COURTYARD_GATE)
+                    .or_else(|| doors.door_by_tag(DOOR_TAG_GLACIAL_DOGGY_DOOR))
+                    .map(door_rest_center)
+                {
+                    let ty = yaw_toward_f32(ct_pos, gp, self.actors[ct_idx].yaw_rad);
+                    self.actors[ct_idx].yaw_rad =
+                        slew_yaw_rad(self.actors[ct_idx].yaw_rad, ty, CLAPTRAP_TURN_RATE_RAD_PER_SEC, dt.max(1.0 / 60.0));
+                }
                 self.unlock_and_open_blind_exit_door(doors, DOOR_TAG_GLACIAL_DOGGY_DOOR);
                 self.unlock_and_open_blind_exit_door(doors, DOOR_TAG_GLACIAL_COURTYARD_GATE);
                 if door_clear(doors, DOOR_TAG_GLACIAL_DOGGY_DOOR)
@@ -9905,12 +9923,18 @@ impl EarlyCampaignController {
             BlindExitStage::ToBackExit => {
                 let near_back = near_tag(doors, DOOR_TAG_GLACIAL_BACK_EXIT) || wp_empty;
                 if near_back {
+                    self.actors[ct_idx].move_waypoints_uu.clear();
                     self.unlock_and_open_blind_exit_door(doors, DOOR_TAG_GLACIAL_BACK_EXIT);
                     self.unlock_and_open_blind_exit_door(doors, DOOR_TAG_GLACIAL_CREVASSE_BOULDER);
                     self.blind_exit_stage = BlindExitStage::WaitingBackExitOpen;
                 }
             }
             BlindExitStage::WaitingBackExitOpen => {
+                if let Some(bp) = doors.door_by_tag(DOOR_TAG_GLACIAL_BACK_EXIT).map(door_rest_center) {
+                    let ty = yaw_toward_f32(ct_pos, bp, self.actors[ct_idx].yaw_rad);
+                    self.actors[ct_idx].yaw_rad =
+                        slew_yaw_rad(self.actors[ct_idx].yaw_rad, ty, CLAPTRAP_TURN_RATE_RAD_PER_SEC, dt.max(1.0 / 60.0));
+                }
                 self.unlock_and_open_blind_exit_door(doors, DOOR_TAG_GLACIAL_BACK_EXIT);
                 self.unlock_and_open_blind_exit_door(doors, DOOR_TAG_GLACIAL_CREVASSE_BOULDER);
                 if door_clear(doors, DOOR_TAG_GLACIAL_BACK_EXIT) {
@@ -9966,7 +9990,13 @@ impl EarlyCampaignController {
                     return;
                 }
                 let near_container = near_tag(doors, DOOR_TAG_GLACIAL_CREVASSE_CONTAINER) || wp_empty;
-                if near_container {
+                let player_near_gate = self.last_player_pos_uu.is_none_or(|p| {
+                    dist_sq_f64(p, ct_pos)
+                        .is_some_and(|d2| d2 <= CLAPTRAP_WAIT_PLAYER_DIST_UU * CLAPTRAP_WAIT_PLAYER_DIST_UU)
+                        || dist_sq_f64(p, gate_pos)
+                            .is_some_and(|d2| d2 <= CLAPTRAP_WAIT_PLAYER_DIST_UU * CLAPTRAP_WAIT_PLAYER_DIST_UU)
+                });
+                if near_container && (self.crevasse_container_hack_elapsed_sec.is_some() || player_near_gate) {
                     // Stop cleanly in front of the closed `HyperionContainerDoor`, play Claptrap's
                     // door-opening dialogue & typing cue, and ONLY unlock/open once the beat finishes!
                     self.actors[ct_idx].move_waypoints_uu.clear();
@@ -11758,12 +11788,20 @@ impl EarlyCampaignController {
                 // Claptrap rolls uninterrupted straight to the next cooked Kismet wait gate
                 // (~2,760 uu) with ZERO mid-snowfield stops; only synthetic/uncooked fallback
                 // paths apply the generous `CLAPTRAP_WAIT_PLAYER_DIST_UU` leash.
+                let blind_exit_escort_active = is_claptrap
+                    && claptrap_is_blind
+                    && matches!(
+                        self.blind_exit_stage,
+                        BlindExitStage::ToCourtyardGate
+                            | BlindExitStage::ToBackExit
+                            | BlindExitStage::ThroughBackExit
+                            | BlindExitStage::ToCrevasseContainer
+                    );
                 let player_too_far = is_claptrap
                     && !is_ambient_patrol
-                    && !on_cooked_escort_leg
-                    && !claptrap_is_blind
                     && !actor.move_waypoints_uu.is_empty()
-                    && player_dist_uu.is_some_and(|d| d > open_leash);
+                    && player_dist_uu.is_some_and(|d| d > open_leash)
+                    && (blind_exit_escort_active || (!on_cooked_escort_leg && !claptrap_is_blind));
                 actor.midleg_checkin_remaining_sec = 0.0;
                 actor.midleg_checkin_done_this_stretch = false;
                 let waiting_at_rendezvous = is_claptrap
@@ -11801,7 +11839,7 @@ impl EarlyCampaignController {
                     actor.waiting_for_player = false;
                 } else if player_too_far || waiting_at_rendezvous {
                     actor.waiting_for_player = true;
-                    if player_pos_valid {
+                    if player_pos_valid && !claptrap_is_blind {
                         let target_yaw =
                             yaw_toward_f32(actor.feet_pos_uu, player_pos_uu, actor.yaw_rad);
                         actor.yaw_rad = slew_yaw_rad(actor.yaw_rad, target_yaw, turn_rate, dt);
@@ -11816,12 +11854,12 @@ impl EarlyCampaignController {
                     } else if is_claptrap {
                         if claptrap_is_blind {
                             CLAPTRAP_MOVE_SPEED_UU_PER_SEC
-                        } else if on_cooked_escort_leg {
-                            CLAPTRAP_ESCORT_ADVANCE_SPEED_UU_PER_SEC
                         } else if player_dist_uu
                             .is_some_and(|d| d > CLAPTRAP_ESCORT_SLOWDOWN_DIST_UU)
                         {
                             CLAPTRAP_ESCORT_TRAILING_SPEED_UU_PER_SEC
+                        } else if on_cooked_escort_leg {
+                            CLAPTRAP_ESCORT_ADVANCE_SPEED_UU_PER_SEC
                         } else {
                             CLAPTRAP_ESCORT_CLOSE_SPEED_UU_PER_SEC
                         }
@@ -11915,9 +11953,6 @@ impl EarlyCampaignController {
                             break;
                         }
                         actor.feet_pos_uu = next_pos;
-                        desired_move_yaw =
-                            Some(yaw_toward_f32(actor.feet_pos_uu, target, actor.yaw_rad));
-                        remaining_step = (remaining_step - step).max(0.0);
                         let rem_xy = (xy_dist - xy_dist * frac).max(0.0);
                         let rem_3d = (dist - dist * frac).max(0.0);
                         if rem_3d <= NPC_ARRIVE_DIST_UU
@@ -11929,8 +11964,20 @@ impl EarlyCampaignController {
                                 [target[0], target[1], start_z]
                             };
                             actor.move_waypoints_uu.pop_front();
+                            if let Some(&next_wp) = actor.move_waypoints_uu.front() {
+                                desired_move_yaw =
+                                    Some(yaw_toward_f32(actor.feet_pos_uu, next_wp, actor.yaw_rad));
+                            }
+                            remaining_step = (remaining_step - step).max(0.0);
                             moving = !actor.move_waypoints_uu.is_empty();
                         } else {
+                            let aim_pt = if is_claptrap && rem_xy <= 65.0 {
+                                actor.move_waypoints_uu.get(1).copied().unwrap_or(target)
+                            } else {
+                                target
+                            };
+                            desired_move_yaw =
+                                Some(yaw_toward_f32(actor.feet_pos_uu, aim_pt, actor.yaw_rad));
                             moving = true;
                             break;
                         }
@@ -12019,22 +12066,29 @@ impl EarlyCampaignController {
                 let _ = (prev_role, prev_waiting);
                 if is_claptrap {
                     if !actor.was_moving && moving {
-                        attack_sfx.push(StoryWorldSfxEvent {
-                            event_name: CLAPTRAP_RUN_START_SFX,
-                            position_uu: actor.feet_pos_uu,
-                            gain: 0.78,
-                            max_distance_uu: 1_500.0,
-                        });
+                        if dt > 0.0 && actor.move_audio_cooldown_sec <= 0.0 {
+                            attack_sfx.push(StoryWorldSfxEvent {
+                                event_name: CLAPTRAP_RUN_START_SFX,
+                                position_uu: actor.feet_pos_uu,
+                                gain: 0.78,
+                                max_distance_uu: 1_500.0,
+                            });
+                            actor.move_audio_cooldown_sec = CLAPTRAP_SERVO_AUDIO_COOLDOWN_SEC;
+                        }
                     } else if actor.was_moving && !moving {
-                        attack_sfx.push(StoryWorldSfxEvent {
-                            event_name: CLAPTRAP_RUN_END_SFX,
-                            position_uu: actor.feet_pos_uu,
-                            gain: 0.76,
-                            max_distance_uu: 1_500.0,
-                        });
+                        if dt > 0.0 && actor.servo_audio_cooldown_sec <= 0.0 {
+                            attack_sfx.push(StoryWorldSfxEvent {
+                                event_name: CLAPTRAP_RUN_END_SFX,
+                                position_uu: actor.feet_pos_uu,
+                                gain: 0.76,
+                                max_distance_uu: 1_500.0,
+                            });
+                            actor.servo_audio_cooldown_sec = CLAPTRAP_SERVO_AUDIO_COOLDOWN_SEC;
+                        }
                     }
-                    actor.was_moving = moving;
-                    actor.move_audio_cooldown_sec = 0.0;
+                    if dt > 0.0 {
+                        actor.was_moving = moving;
+                    }
                     actor.beckon_cooldown_sec = 0.0;
                 }
             }
@@ -15104,9 +15158,13 @@ fn find_blocking_door_for_step(
     next_pos: [f32; 3],
 ) -> Option<[f32; 3]> {
     let r_sq = CLAPTRAP_DOOR_CLEARANCE_RADIUS_UU * CLAPTRAP_DOOR_CLEARANCE_RADIUS_UU;
+    let aabb_pad = f64::from(CLAPTRAP_CYLINDER_RADIUS_UU) + 45.0;
     for door in doors.doors() {
         if !door_blocks_claptrap(door)
-            || door_matches_mesh_hint(door, &["HyperionContainerDoor", "InterpActor_34"])
+            || door_matches_mesh_hint(door, &["InterpActor_34"])
+            || (door.story_tag.is_none()
+                && door.collision_source.is_none()
+                && door_matches_mesh_hint(door, &["HyperionContainerDoor"]))
         {
             continue;
         }
@@ -15114,13 +15172,26 @@ fn find_blocking_door_for_step(
         if !is_finite_vec3(door_pos) || (cur_pos[2] - door_pos[2]).abs() > 400.0 {
             continue;
         }
-        let Some(seg_d2) = seg_point_dist_sq_xy(cur_pos, next_pos, door_pos) else {
-            continue;
+        let min_x = f64::from(door.rest_world_min[0].min(door.rest_world_max[0])) - aabb_pad;
+        let max_x = f64::from(door.rest_world_min[0].max(door.rest_world_max[0])) + aabb_pad;
+        let min_y = f64::from(door.rest_world_min[1].min(door.rest_world_max[1])) - aabb_pad;
+        let max_y = f64::from(door.rest_world_min[1].max(door.rest_world_max[1])) + aabb_pad;
+        let hit_aabb = |p: [f32; 3]| {
+            let x = f64::from(p[0]);
+            let y = f64::from(p[1]);
+            x >= min_x && x <= max_x && y >= min_y && y <= max_y
         };
-        if seg_d2 < r_sq {
+        let mid_pos = [
+            0.5 * (cur_pos[0] + next_pos[0]),
+            0.5 * (cur_pos[1] + next_pos[1]),
+            0.5 * (cur_pos[2] + next_pos[2]),
+        ];
+        let seg_hits_center = seg_point_dist_sq_xy(cur_pos, next_pos, door_pos).is_some_and(|d2| d2 < r_sq);
+        let seg_hits_aabb = hit_aabb(next_pos) || hit_aabb(mid_pos);
+        if seg_hits_center || seg_hits_aabb {
             let cur_d2 = xy_dist_sq(cur_pos, door_pos).unwrap_or(f64::INFINITY);
             let next_d2 = xy_dist_sq(next_pos, door_pos).unwrap_or(f64::INFINITY);
-            if cur_d2 >= r_sq - 1.0 || next_d2 < cur_d2 {
+            if (!hit_aabb(cur_pos) && cur_d2 >= r_sq - 1.0) || next_d2 < cur_d2 {
                 return Some(door_pos);
             }
         }
@@ -21076,5 +21147,54 @@ mod tests {
         let hl_pos = ss.actor_position("sir_hammerlock").unwrap();
         let _ = ss.interact([hl_pos[0] - 40.0, hl_pos[1], hl_pos[2]], [1.0, 0.0, 0.0], &mut doors).expect("Hammerlock eye repair");
         assert!(!ss.is_claptrap_blinded(), "Sir Hammerlock repair beat must restore Claptrap's sight");
+    }
+
+    #[test]
+    fn claptrap_wait_leash_wide_container_door_clearance_and_servo_cooldown() {
+        let origin = [0.0f32; 3];
+        // 1. Wide HyperionContainerDoor (`InterpActor_2`) blocks Claptrap across its full leaf width.
+        let mut wide_gate = make_synthetic_locked_door("HyperionContainerDoor", DoorLockState::LockedByStory { reason: "Follow Claptrap".into() });
+        wide_gate.path = "Glacial_Dynamic.InterpActor_2".into();
+        wide_gate.story_tag = Some(DOOR_TAG_GLACIAL_CREVASSE_CONTAINER.into());
+        wide_gate.collision_source = Some(1732);
+        wide_gate.rest_world_min = [580.0, -240.0, 0.0];
+        wide_gate.rest_world_max = [620.0, 240.0, 350.0];
+        wide_gate.world_min = wide_gate.rest_world_min;
+        wide_gate.world_max = wide_gate.rest_world_max;
+        let mut doors = DoorsState::from_doors(vec![wide_gate]);
+        let mut ctrl = EarlyCampaignController::for_map("Glacial_P", origin, CampaignSaveState::new_game_opening(), LevelTravelPortalSet::empty());
+        ctrl.skip_opening_cinematic();
+        if let Some(ct) = ctrl.actors.iter_mut().find(|a| a.id == "claptrap") {
+            ct.feet_pos_uu = [300.0, 180.0, 0.0]; // offset 180 uu laterally from gate center!
+            ct.set_move_target([900.0, 180.0, 0.0]);
+        }
+        for _ in 0..30 {
+            let ct = ctrl.actor_position("claptrap").unwrap();
+            let _ = ctrl.step(0.1, ct, 0.0, &mut doors);
+        }
+        assert!(ctrl.actor_position("claptrap").unwrap()[0] < 540.0, "Claptrap must not clip wing of closed HyperionContainerDoor");
+
+        // 2. Fallback escort pauses when player falls > 1200 uu behind, resumes within 850 uu,
+        //    and throttles Run_Start/Run_End cues cleanly under rapid stop/start + dt=0 refreshes.
+        let mut empty_doors = DoorsState::empty();
+        let mut pace = EarlyCampaignController::for_map("Glacial_P", origin, CampaignSaveState::new_game_opening(), LevelTravelPortalSet::empty());
+        pace.skip_opening_cinematic();
+        if let Some(ct) = pace.actors.iter_mut().find(|a| a.id == "claptrap") {
+            ct.feet_pos_uu = [1_300.0, 0.0, 0.0];
+            ct.set_move_target([2_500.0, 0.0, 0.0]);
+        }
+        let f_wait = pace.step(0.1, origin, 0.0, &mut empty_doors);
+        assert_eq!(f_wait.actors.iter().find(|a| a.id == "claptrap").unwrap().anim_role, StoryAnimRole::Wave);
+        let mut start_count = 0usize;
+        let mut end_count = 0usize;
+        for i in 0..8 {
+            let p = if i % 2 == 0 { [1_200.0, 0.0, 0.0] } else { origin };
+            let f0 = pace.step(0.0, p, 0.0, &mut empty_doors);
+            assert!(f0.world_sfx_events.is_empty(), "dt=0 refresh must never emit servo/run cues");
+            let f = pace.step(0.1, p, 0.0, &mut empty_doors);
+            start_count += f.world_sfx_events.iter().filter(|s| s.event_name == CLAPTRAP_RUN_START_SFX).count();
+            end_count += f.world_sfx_events.iter().filter(|s| s.event_name == CLAPTRAP_RUN_END_SFX).count();
+        }
+        assert!(start_count <= 1 && end_count <= 1, "cooldown must throttle rapid start/stop spam (start={start_count}, end={end_count})");
     }
 }

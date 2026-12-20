@@ -76,6 +76,30 @@ use crate::down::DownPhase;
 use crate::loadout::WeaponFamily;
 use crate::sim::{LoadoutHudView, Snapshot, WorldAudioCue};
 
+/// Tail padding (seconds) appended to a decoded Wwise dialogue clip duration so subtitles remain
+/// legible for a brief beat after speech concludes (**UNVERIFIED** host calibration).
+pub const SUBTITLE_CLIP_TAIL_PAD_SEC: f32 = 0.35;
+
+/// Minimum and maximum clamped subtitle durations (seconds) when driven by a real decoded Wwise
+/// dialogue clip (**UNVERIFIED** host calibration).
+pub const SUBTITLE_CLIP_MIN_SEC: f32 = 1.2;
+pub const SUBTITLE_CLIP_MAX_SEC: f32 = 22.0;
+
+/// Computes the display duration (seconds) for a dialogue subtitle line:
+/// - When `clip_duration_sec` is `Some(d)` (`d.is_finite() && d > 0.0`, computed directly from a
+///   decoded Wwise PCM clip's sample count / sample rate), returns `(d + 0.35).clamp(1.2, 22.0)`.
+/// - When `clip_duration_sec` is unavailable (headless or missing audio), computes reading-rate
+///   duration `(1.4 + line.trim().len() as f32 / 15.0).clamp(2.2, 12.0)` instead of a flat `4.0 s`.
+pub fn subtitle_duration_for_dialog_line(line: &str, clip_duration_sec: Option<f32>) -> f32 {
+    if let Some(d) = clip_duration_sec
+        && d.is_finite()
+        && d > 0.0
+    {
+        return (d + SUBTITLE_CLIP_TAIL_PAD_SEC).clamp(SUBTITLE_CLIP_MIN_SEC, SUBTITLE_CLIP_MAX_SEC);
+    }
+    (1.4 + line.trim().len() as f32 / 15.0).clamp(2.2, 12.0)
+}
+
 /// Named looping voice tag used for Sanctuary's ambient bed inside [`crate::audio::AudioMixer`].
 pub const SANCTUARY_AMBIENCE_LOOP_TAG: &str = "sanctuary_ambience";
 
@@ -4478,6 +4502,60 @@ impl PlayAudioBridge {
     /// Shared access to the underlying [`AudioEngine`] (for diagnostics and headless PCM inspection).
     pub fn engine(&self) -> &AudioEngine {
         &self.engine
+    }
+
+    /// Returns the decoded PCM duration (seconds, computed directly from `samples.len() / (channels * sample_rate)`)
+    /// of the currently active Wwise dialogue clip when available, or `None` when no decoded dialogue clip is playing.
+    pub fn active_dialog_clip_duration_sec(&self) -> Option<f32> {
+        if let Some(clip) = self.engine.dialog_queue().active_clip() {
+            let secs = clip.duration_seconds() as f32;
+            if secs.is_finite() && secs > 0.0 {
+                return Some(secs);
+            }
+        }
+        self.engine
+            .active_dialog()
+            .filter(|line| line.has_audio && line.total_duration_sec.is_finite() && line.total_duration_sec > 0.0)
+            .map(|line| line.total_duration_sec)
+    }
+
+    /// Resolves and decodes `event_name` through the attached Wwise store (if present) and returns its
+    /// decoded PCM clip duration in seconds (`sample_frames / sample_rate`), or `None` when unavailable.
+    pub fn clip_duration_sec(&mut self, event_name: &str) -> Option<f32> {
+        let trimmed = event_name.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(active) = self.engine.active_dialog()
+            && active
+                .event_name
+                .as_deref()
+                .is_some_and(|ev| ev.eq_ignore_ascii_case(trimmed))
+            && let Some(secs) = self.active_dialog_clip_duration_sec()
+        {
+            return Some(secs);
+        }
+        let store_arc = self.engine.store_arc();
+        let vo_catalog = self.engine.vo_catalog_arc();
+        let sample_rate = self.engine.output_sample_rate();
+        let src = if let Some(ref store) = store_arc {
+            store
+                .resolve_event_sources_with_switches(trimmed, &[])
+                .into_iter()
+                .next()
+        } else {
+            None
+        }
+        .or_else(|| vo_catalog.resolve_event_sources(trimmed).into_iter().next())?;
+        let clip = decode_clip_from_sources(store_arc.as_deref(), &vo_catalog, src, sample_rate, false)?;
+        let secs = clip.duration_seconds() as f32;
+        (secs.is_finite() && secs > 0.0).then_some(secs)
+    }
+
+    /// Computes the audio-synced subtitle display duration (seconds) for the currently active
+    /// dialogue line, falling back to reading-rate scaling when no decoded clip duration is present.
+    pub fn subtitle_duration_for_active_dialog(&self, line: &str) -> f32 {
+        subtitle_duration_for_dialog_line(line, self.active_dialog_clip_duration_sec())
     }
 
     /// Active footstep surface (initialized from map name, dynamically overridable per floor material; **UNVERIFIED**).

@@ -10,8 +10,9 @@ long document disagree, the long document wins; say so in your report.
 - **Process safety (rule 10).** Never kill a process by image name (`taskkill /IM`, `Stop-Process -Name`, `pkill`,
   `killall`), or any process you did not start. Stop only a PID your own run started, after checking its command
   line. Never delete a lock you do not hold.
-- **Tools, in this order:** bl-sdk live reads and hooks of the running game (the RTSE way), then REA (the `rea` MCP
-  server) for decoding, then Ghidra for `Borderlands2.exe`.
+- **Tools, in this order:** bl-sdk live reads and hooks of the running game (the RTSE way), RenderDoc (external local
+  tool, `.rdc` strictly under ignored `local/analysis/`) for exact per-draw-call / FP16 rendering truth, then REA (the
+  `rea` MCP server) for decoding, then Ghidra for `Borderlands2.exe`.
 
 ## Clean room (native code)
 - An analyst reads disassembly or decompiler output locally and writes an own-words note in
@@ -27,6 +28,26 @@ long document disagree, the long document wins; say so in your report.
   (rule 7). A confirmed rule says how it was confirmed: which capture, which matching number.
 - "Reproduces a live row" is not "verified in the native".
 - A real-game run only when your brief says so (`AGENTS.md`, "Finding out what the game does").
+
+## Real-data-first, live call-sites & visual proof (anti-regression rules)
+To stop shipping unverified stand-ins, bloat in `ow-host`, and obvious regressions that only surface during manual
+playtesting, every `ow-host` implementation lane must follow these five rules:
+1. **Use real BL2 assets/data first — never add fake procedural stand-ins when real data exists.** Render real cooked
+   SWFs, `$WillowBody`/`$WillowCompact` fonts, `LT_<Map>_SF.upk` backdrops, Bink 1 `.bik` videos (via external
+   `ffmpeg`), cooked `AnimSequence` clips, cooked meshes/projectiles, and runtime SM3 → WGSL shaders. Delete old
+   stand-in code when replacing it instead of layering another workaround on top.
+2. **No silent error swallowing on asset loads.** Never discard `Result` / `Option` failures with `let _ =` on textures,
+   backdrops, movies, shaders, or animations; log the failure explicitly and surface it in tests.
+3. **Prove the live call-site, not just a unit test.** A new API or helper is not done until an integration test proves
+   `PlayWorld`, `PlayDrawer`, `SceneRenderer`, or `main.rs` actually calls and exercises it on a real player boot path
+   (`Menumap` → `NEW GAME` → `Glacial_P` → `SAVE` → `CONTINUE`), not only in an isolated struct test.
+4. **Data-driven asset timing and collision grounding.** Never hardcode flat magic timers (e.g. `4.0 s` subtitles) when
+   the decoded asset provides the real duration (Wwise clip samples / `AnimSequence` length), and never move pawns or
+   fire enemy attacks on ungrounded timers detached from `CollisionWorld` sweeps and `AnimSequence` playback.
+5. **Visual & journey proof before handing a build to the maintainer.** Any rendering, UI, menu, loading, animation, or
+   combat change must capture and visually inspect (`read_file`) real-install PNGs for the affected scenes (`Menumap`,
+   loading screen, `Glacial_P` opening + subtitles + 2-timestamp Angel motion, grounded enemy combat, and `ORACLE-LIVE-3`
+   when lighting/shaders change) and keep `tests/real_player_journey_e2e.rs` green.
 
 ## Gates
 Run the commands in `docs/verification/GATES.md` for the parts you touched, paste the output with numbers, and compare

@@ -1345,7 +1345,12 @@ impl PlayDrawer {
             if lights.bounded_post_process_volumes.is_empty() {
                 return false;
             }
-            lights.post_process_for_camera(eye)
+            let mut pp = lights.post_process_for_camera(eye);
+            if is_front_end_menu_map(&self.map_name) {
+                pp.tonemapper_scale = pp.tonemapper_scale.max(1.55);
+                pp.desaturation = pp.desaturation.min(0.06);
+            }
+            pp
         };
         if self.last_camera_post_process.as_ref() == Some(&next_pp) {
             return false;
@@ -1806,6 +1811,14 @@ impl PlayDrawer {
             self.angel_vog_state.apply_assets(a);
         }
         self.angel_vog_assets = assets;
+        self
+    }
+
+    /// Configures the Borderlands 2 install root (or `WillowGame/Movies` folder) on
+    /// [`AngelVogState`] so VoG calls automatically stream Bink 1 `.bik` videos when present
+    /// (falling back cleanly to the 6-frame animated `Tex_StaticAngelMonitor` flipbook on Bink 2).
+    pub fn with_angel_vog_movies_root(mut self, install_root: &Path) -> PlayDrawer {
+        self.angel_vog_state.set_movies_root(install_root);
         self
     }
 
@@ -2668,8 +2681,13 @@ impl PlayDrawer {
         let backdrop = if let Some(inv_view) = inventory_ui {
             inventory_backdrop_for_tab(Some(inv_view), wants_inv_3d).with_transition(shot_transition_t)
         } else if front_end_menu.is_some() {
-            // Moody overcast vignette behind transparent TitleMenusClik on the live 3D Menumap stage.
-            front_end_menu_backdrop()
+            if is_front_end_menu_map(&self.map_name) {
+                // Live 3D Menumap home screen renders at natural Pandora daylight without the
+                // 0.58x world_gain / 0.28 desaturation / 0.44 vignette dimming backdrop.
+                InventoryBackdropParams::disabled()
+            } else {
+                front_end_menu_backdrop()
+            }
         } else if pause_menu.is_some() {
             pause_menu_backdrop()
         } else if vendor_ui.is_some() || fast_travel_menu.is_some() {
@@ -3051,8 +3069,27 @@ impl PlayDrawer {
             }
             let boss_card_active = self.boss_intro_card.is_some();
             let mut subtitle_top_y: Option<f32> = None;
+            let live_overlay_sub = self
+                .audio
+                .as_ref()
+                .and_then(|a| a.engine().active_dialog())
+                .filter(|line| !line.subtitle_text.trim().is_empty())
+                .map(|line| {
+                    let rem = if line.has_audio {
+                        (line.remaining_sec + crate::audio::cues::SUBTITLE_CLIP_TAIL_PAD_SEC)
+                            .clamp(0.1, crate::audio::cues::SUBTITLE_CLIP_MAX_SEC)
+                    } else {
+                        line.remaining_sec.max(0.1)
+                    };
+                    crate::overlay::DialogSubtitleView::new(
+                        line.speaker.clone(),
+                        line.subtitle_text.clone(),
+                        rem,
+                    )
+                });
+            let active_overlay_sub = live_overlay_sub.as_ref().or(self.dialog_subtitle.as_ref());
             if !boss_card_active
-                && let Some(ref sub) = self.dialog_subtitle
+                && let Some(sub) = active_overlay_sub
             {
                 if bl2_hud_ready {
                     // Rendered natively in `$WillowBody` inside `HUD.swf`; reserve its top band
@@ -3061,8 +3098,8 @@ impl PlayDrawer {
                     subtitle_top_y = Some(size.1 as f32 * (466.0 / 720.0));
                 } else {
                     let sub_rects = crate::overlay::rects_dialog_subtitle(size.0, size.1, sub);
-                    if let Some(bg) = sub_rects.first() {
-                        subtitle_top_y = Some(bg.y0);
+                    if let Some(min_y0) = sub_rects.iter().map(|rc| rc.y0).reduce(f32::min) {
+                        subtitle_top_y = Some(min_y0);
                     }
                     r.extend(sub_rects);
                 }
@@ -3237,6 +3274,9 @@ pub fn render_projectile_visual_frame(vfx: &mut VfxState, frame: &ProjectileVisu
         return;
     }
     for sample in &frame.samples {
+        if sample.kind == crate::projectiles::ProjectileKind::ThrownRock {
+            continue;
+        }
         let pos = [sample.pos[0] as f32, sample.pos[1] as f32, sample.pos[2] as f32];
         let prev_pos = [
             sample.prev_pos[0] as f32,
@@ -3250,6 +3290,43 @@ pub fn render_projectile_visual_frame(vfx: &mut VfxState, frame: &ProjectileVisu
         let vfx_kind = projectile_visual_style_to_vfx_kind(sample.visual_style());
         let vfx_elem = damage_element_to_vfx(sample.element);
         let _ = vfx.spawn_projectile_trail_fx(pos, prev_pos, vel_dir, vfx_kind, vfx_elem);
+    }
+    for rock in &frame.thrown_rocks {
+        let pos = [rock.pos[0] as f32, rock.pos[1] as f32, rock.pos[2] as f32];
+        let prev_pos = [
+            rock.prev_pos[0] as f32,
+            rock.prev_pos[1] as f32,
+            rock.prev_pos[2] as f32,
+        ];
+        let vel_dir = [rock.vel[0] as f32, rock.vel[1] as f32, rock.vel[2] as f32];
+        if !pos.iter().all(|c| c.is_finite())
+            || !prev_pos.iter().all(|c| c.is_finite())
+            || !vel_dir.iter().all(|c| c.is_finite())
+        {
+            continue;
+        }
+        let elem = if rock.is_ice_rock {
+            VfxElement::Shock
+        } else {
+            VfxElement::Kinetic
+        };
+        let _ = vfx.spawn_projectile_trail_fx(
+            pos,
+            prev_pos,
+            vel_dir,
+            crate::vfx::ProjectileVfxKind::TedioreThrow,
+            elem,
+        );
+        let dust_rgb = if rock.is_ice_rock {
+            [0.72, 0.88, 1.0]
+        } else {
+            [0.64, 0.58, 0.50]
+        };
+        for &dust in &rock.dust_trail_points {
+            if dust.iter().all(|c| c.is_finite()) {
+                let _ = vfx.spawn_rocket_smoke_puff(dust, vel_dir, dust_rgb);
+            }
+        }
     }
     for exp in &frame.explosions {
         let origin = [exp.origin[0] as f32, exp.origin[1] as f32, exp.origin[2] as f32];
@@ -3744,13 +3821,24 @@ pub(super) fn draw_world(
     } else if let Some((feet_pos, podium_rot)) = menu_podium_avatar {
         rerez_maya.ready_to_draw = false;
         podium_maya.set_active_vault_hunter(active_podium_class);
+        // Match `SceneRenderer`'s Wave 8 HDR BasePass scale (`exposure = 1.0`) when drawing into
+        // `Rgba16Float` HDR scene color so Maya's podium mesh is never triple-darkened by legacy
+        // SDR `1 / peak` exposure (`~0.327` on `Menumap`).
+        let mut podium_lighting = *lighting;
+        if scene_fmt == wgpu::TextureFormat::Rgba16Float
+            && let Some((raw_u, raw_l)) = podium_lighting.fog.raw_sky
+        {
+            podium_lighting.exposure = 1.0;
+            podium_lighting.sky_upper = raw_u;
+            podium_lighting.sky_lower = raw_l;
+        }
         podium_maya.prepare_at_feet(
             device,
             queue,
             encoder,
             scene_fmt,
             vp,
-            lighting,
+            &podium_lighting,
             cooked,
             feet_pos,
             podium_rot,
@@ -4156,6 +4244,29 @@ impl Drawer for PlayDrawer {
             (!stamps.is_empty()).then(|| (crate::render::GpuTextureDiskCache::at_dir(dir), stamps))
         });
         let used_owtx_cache = owtx_cache.is_some();
+        // Calibrate `Menumap`'s shadowed canyon indirect bounce and daylight tonemapping so the
+        // home screen opens in bright, crisp Pandora daylight (lifting Menumap's near-black
+        // `lower_brightness = 0.1` ground bounce and `tonemap_scale = 1.0 / desat = 0.20`
+        // bounded volume without clipping the sky; **UNVERIFIED** host calibration).
+        if is_front_end_menu_map(&self.map_name) {
+            if let Some((raw_u, raw_l)) = self.lighting.fog.raw_sky {
+                let lifted_u = [
+                    raw_u[0].max(0.55),
+                    raw_u[1].max(0.62),
+                    raw_u[2].max(0.76),
+                ];
+                let lifted_l = [
+                    raw_l[0].max(0.62),
+                    raw_l[1].max(0.54),
+                    raw_l[2].max(0.46),
+                ];
+                self.lighting.fog.raw_sky = Some((lifted_u, lifted_l));
+            }
+            if let Some(pp) = self.post_process.as_mut() {
+                pp.tonemapper_scale = pp.tonemapper_scale.max(1.55);
+                pp.desaturation = pp.desaturation.min(0.06);
+            }
+        }
         let mut renderer = if let Some(gpu_textures) = &mut gpu_textures {
             if let Some((ref cache, ref stamps)) = owtx_cache {
                 SceneRenderer::new_with_gpu_textures_with_cache(
@@ -4346,6 +4457,11 @@ impl Drawer for PlayDrawer {
         // Initialize translucent screen-space `Part_VoG_Echo` Angel/Lilith hologram pass with
         // cooked `Echo_Masks`, `electric_light`, and `Tex_StaticAngelMonitor` when BL2 packages
         // are available, falling back cleanly to procedural stand-ins (Wave 5 P5-01 / P5-19).
+        if let Some(cooked_dir) = self.cooked.as_deref()
+            && let Some(install_root) = cooked_dir.parent().and_then(Path::parent)
+        {
+            self.angel_vog_state.set_movies_root(install_root);
+        }
         if self.angel_vog_assets.is_none()
             && let Some(cooked_dir) = self.cooked.as_deref()
             && let Ok(assets) = ow_assets::vog_assets::extract_vog_echo_assets(cooked_dir)
@@ -5615,8 +5731,11 @@ impl Drawer for PlayDrawer {
             self.inv_presentation
                 .backdrop_for_tab(self.inventory_ui.as_deref(), wants_inv_3d)
         } else if self.front_end_menu.is_some() {
-            // Moody overcast vignette behind transparent TitleMenusClik on the live 3D Menumap stage.
-            front_end_menu_backdrop()
+            if is_front_end_menu_map(&self.map_name) {
+                InventoryBackdropParams::disabled()
+            } else {
+                front_end_menu_backdrop()
+            }
         } else if self.pause_menu.is_some() {
             pause_menu_backdrop()
         } else if self.vendor_ui.is_some()
@@ -6184,15 +6303,34 @@ impl Drawer for PlayDrawer {
                 }
                 let boss_card_active = self.boss_intro_card.is_some();
                 let mut subtitle_top_y: Option<f32> = None;
+                let live_overlay_sub = self
+                    .audio
+                    .as_ref()
+                    .and_then(|a| a.engine().active_dialog())
+                    .filter(|line| !line.subtitle_text.trim().is_empty())
+                    .map(|line| {
+                        let rem = if line.has_audio {
+                            (line.remaining_sec + crate::audio::cues::SUBTITLE_CLIP_TAIL_PAD_SEC)
+                                .clamp(0.1, crate::audio::cues::SUBTITLE_CLIP_MAX_SEC)
+                        } else {
+                            line.remaining_sec.max(0.1)
+                        };
+                        crate::overlay::DialogSubtitleView::new(
+                            line.speaker.clone(),
+                            line.subtitle_text.clone(),
+                            rem,
+                        )
+                    });
+                let active_overlay_sub = live_overlay_sub.as_ref().or(self.dialog_subtitle.as_ref());
                 if !boss_card_active
-                    && let Some(ref sub) = self.dialog_subtitle
+                    && let Some(sub) = active_overlay_sub
                 {
                     if bl2_hud_ready {
                         subtitle_top_y = Some(size.1 as f32 * (466.0 / 720.0));
                     } else {
                         let sub_rects = crate::overlay::rects_dialog_subtitle(size.0, size.1, sub);
-                        if let Some(bg) = sub_rects.first() {
-                            subtitle_top_y = Some(bg.y0);
+                        if let Some(min_y0) = sub_rects.iter().map(|rc| rc.y0).reduce(f32::min) {
+                            subtitle_top_y = Some(min_y0);
                         }
                         r.extend(sub_rects);
                     }
@@ -8104,8 +8242,22 @@ fn resolve_live_echo_and_subtitle(
             });
             let subtitle = (!line.subtitle_text.trim().is_empty())
                 .then(|| (line.speaker.clone(), line.subtitle_text.clone()));
-            let duration = (line.total_duration_sec.is_finite() && line.total_duration_sec > 0.0)
-                .then_some(line.total_duration_sec);
+            let duration = if line.has_audio
+                && line.total_duration_sec.is_finite()
+                && line.total_duration_sec > 0.0
+            {
+                Some(crate::audio::cues::subtitle_duration_for_dialog_line(
+                    &line.subtitle_text,
+                    Some(line.total_duration_sec),
+                ))
+            } else if line.total_duration_sec.is_finite() && line.total_duration_sec > 0.0 {
+                Some(line.total_duration_sec)
+            } else {
+                Some(crate::audio::cues::subtitle_duration_for_dialog_line(
+                    &line.subtitle_text,
+                    None,
+                ))
+            };
             return (echo, subtitle, duration);
         }
         if live_pending || audio_saw_story_dialog {

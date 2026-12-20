@@ -287,7 +287,139 @@ pub enum ProjectileKind {
     LightBullet,
     Rocket,
     ThrownWeapon,
+    /// Parabolic enemy-thrown ice/rock boulder (e.g. Bullymong / Knuckle Dragger `Projectile_IceRock`;
+    /// HOST STAND-IN, UNVERIFIED in game).
+    ThrownRock,
     SplitChild,
+}
+
+/// Default collision and visual radius (uu) of a Bullymong-thrown ice/rock boulder (`56 uu` diameter,
+/// clearly readable at `300..1500 uu`; HOST STAND-IN, UNVERIFIED in game).
+pub const THROWN_ROCK_DEFAULT_RADIUS_UU: f64 = 28.0;
+
+/// Default impact shatter VFX / splash radius (uu) when a thrown rock collides with terrain or a pawn
+/// (HOST STAND-IN, UNVERIFIED in game).
+pub const THROWN_ROCK_SHATTER_RADIUS_UU: f64 = 110.0;
+
+/// Default tumble angular rate (rad/s) for a spinning 3D thrown rock in flight (HOST STAND-IN, UNVERIFIED).
+pub const THROWN_ROCK_DEFAULT_TUMBLE_RAD_S: f64 = 7.5;
+
+/// Default max lifetime (seconds) for an enemy thrown rock projectile (HOST STAND-IN, UNVERIFIED).
+pub const THROWN_ROCK_MAX_LIFETIME_S: f64 = 5.0;
+
+/// Per-frame 3D visual sample for an active [`ProjectileKind::ThrownRock`] in flight, driving
+/// tumbled boulder mesh rendering + trailing snow/ice dust puffs (HOST STAND-IN, UNVERIFIED).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ThrownRockVisualSample {
+    pub id: u64,
+    pub pos: V3,
+    pub prev_pos: V3,
+    pub vel: V3,
+    pub radius_uu: f32,
+    pub tumble_angles_rad: [f32; 3],
+    pub dust_trail_points: [[f32; 3]; 3],
+    pub age_s: f64,
+    pub is_ice_rock: bool,
+}
+
+/// Clean-room faceted 3D boulder mesh geometry (`vertices`, flat per-triangle outward `normals`,
+/// triangle `indices`) used to render visible thrown ice/rock boulders in flight when no cooked
+/// static mesh is bound yet (HOST STAND-IN, UNVERIFIED).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoulderMeshGeometry {
+    pub vertices: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    pub indices: Vec<u32>,
+}
+
+/// Generates a crisp, watertight faceted 3D rock/ice boulder mesh derived from a perturbed regular
+/// icosahedron (`20` jagged rock facets, `60` flat-shaded vertices with unit outward normals) scaled
+/// to `radius_uu` (clamped to `[4.0, 256.0]`; clean-room HOST STAND-IN, UNVERIFIED).
+pub fn generate_faceted_boulder_mesh(radius_uu: f32, seed: u64) -> BoulderMeshGeometry {
+    let base_r = if radius_uu.is_finite() && radius_uu > 0.0 {
+        f64::from(radius_uu.clamp(4.0, 256.0))
+    } else {
+        THROWN_ROCK_DEFAULT_RADIUS_UU
+    };
+    let phi = 0.5 * (1.0 + sqrt_f64(5.0));
+    let mut raw_verts = Vec::with_capacity(12);
+    for sa in [-1.0_f64, 1.0] {
+        for sb in [-1.0_f64, 1.0] {
+            raw_verts.push([sa, sb * phi, 0.0]);
+            raw_verts.push([0.0, sa, sb * phi]);
+            raw_verts.push([sb * phi, 0.0, sa]);
+        }
+    }
+    let mut perturbed = [[0.0_f64; 3]; 12];
+    for (i, v) in raw_verts.iter().enumerate() {
+        let mut h = seed
+            .wrapping_add((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+            .wrapping_add(0xBF58_476D_1CE4_E5B9);
+        h = (h ^ (h >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        h = (h ^ (h >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        h ^= h >> 31;
+        let u = ((h >> 40) as f64) / ((1u64 << 24) as f64);
+        // Jagged rock silhouette: radial factor in [0.78, 1.18] with slight Z flattening.
+        let r = base_r * (0.78 + 0.40 * u);
+        let unit = normalize(*v).unwrap_or([0.0, 0.0, 1.0]);
+        perturbed[i] = [unit[0] * r, unit[1] * r, unit[2] * r * 0.88];
+    }
+    // Every triangle of a regular icosahedron consists of three mutually adjacent vertices at edge^2 == 4.0.
+    let edge_sq = |a: [f64; 3], b: [f64; 3]| {
+        let d = sub(a, b);
+        dot(d, d)
+    };
+    let mut vertices = Vec::with_capacity(60);
+    let mut normals = Vec::with_capacity(60);
+    let mut indices = Vec::with_capacity(60);
+    for i in 0..12 {
+        for j in (i + 1)..12 {
+            if (edge_sq(raw_verts[i], raw_verts[j]) - 4.0).abs() > 1e-3 {
+                continue;
+            }
+            for k in (j + 1)..12 {
+                if (edge_sq(raw_verts[i], raw_verts[k]) - 4.0).abs() > 1e-3
+                    || (edge_sq(raw_verts[j], raw_verts[k]) - 4.0).abs() > 1e-3
+                {
+                    continue;
+                }
+                let (a, b, c) = (perturbed[i], perturbed[j], perturbed[k]);
+                let ab = sub(b, a);
+                let ac = sub(c, a);
+                let cross = [
+                    ab[1] * ac[2] - ab[2] * ac[1],
+                    ab[2] * ac[0] - ab[0] * ac[2],
+                    ab[0] * ac[1] - ab[1] * ac[0],
+                ];
+                let centroid = [
+                    (a[0] + b[0] + c[0]) / 3.0,
+                    (a[1] + b[1] + c[1]) / 3.0,
+                    (a[2] + b[2] + c[2]) / 3.0,
+                ];
+                let mut n = normalize(cross).unwrap_or([0.0, 0.0, 1.0]);
+                let (v0, v1, v2) = if dot(n, centroid) < 0.0 {
+                    n = scale(n, -1.0);
+                    (a, c, b)
+                } else {
+                    (a, b, c)
+                };
+                let n_f32 = [n[0] as f32, n[1] as f32, n[2] as f32];
+                let base_idx = vertices.len() as u32;
+                for pt in [v0, v1, v2] {
+                    vertices.push([pt[0] as f32, pt[1] as f32, pt[2] as f32]);
+                    normals.push(n_f32);
+                }
+                indices.push(base_idx);
+                indices.push(base_idx + 1);
+                indices.push(base_idx + 2);
+            }
+        }
+    }
+    BoulderMeshGeometry {
+        vertices,
+        normals,
+        indices,
+    }
 }
 
 /// Visual rendering archetype derived from a live [`ActiveProjectile`] so `vfx.rs` / `play/drawer.rs`
@@ -367,7 +499,7 @@ impl ActiveProjectile {
     pub fn visual_style(&self) -> ProjectileVisualStyle {
         match self.kind {
             ProjectileKind::Rocket => ProjectileVisualStyle::Rocket,
-            ProjectileKind::ThrownWeapon => ProjectileVisualStyle::TedioreThrow,
+            ProjectileKind::ThrownWeapon | ProjectileKind::ThrownRock => ProjectileVisualStyle::TedioreThrow,
             ProjectileKind::LightBullet | ProjectileKind::SplitChild => {
                 if self.is_torgue_gyrojet() {
                     ProjectileVisualStyle::TorgueGyrojet
@@ -442,7 +574,7 @@ impl ProjectileRenderSample {
                     ProjectileVisualStyle::Rocket
                 }
             }
-            ProjectileKind::ThrownWeapon => ProjectileVisualStyle::TedioreThrow,
+            ProjectileKind::ThrownWeapon | ProjectileKind::ThrownRock => ProjectileVisualStyle::TedioreThrow,
             ProjectileKind::LightBullet | ProjectileKind::SplitChild => {
                 if matches!(self.element, DamageElement::Explosive) {
                     ProjectileVisualStyle::TorgueGyrojet
@@ -995,6 +1127,162 @@ impl ProjectileWorld {
     /// projectiles (promoting Torgue gyrojets to rocket-orb + smoke-trail visuals; `UNVERIFIED`).
     pub fn active_visuals(&self) -> Vec<ProjectileRenderSample> {
         self.projectiles.iter().map(render_sample_of).collect()
+    }
+
+    /// Returns per-frame 3D boulder visual samples (tumble Euler angles + snow/ice dust trail)
+    /// for every active [`ProjectileKind::ThrownRock`] currently in flight (`UNVERIFIED`).
+    pub fn active_thrown_rock_visuals(&self) -> Vec<ThrownRockVisualSample> {
+        self.projectiles
+            .iter()
+            .filter(|p| p.kind == ProjectileKind::ThrownRock)
+            .map(thrown_rock_visual_of)
+            .collect()
+    }
+
+    /// Spawns a visible 3D enemy-thrown parabolic ice/rock boulder (`ProjectileKind::ThrownRock`)
+    /// flying along an exact ballistic gravity arc with wide sphere/cylinder [`CollisionWorld`]
+    /// hit detection and an impact shatter burst (`ExplosionVfxEvent`; HOST STAND-IN, UNVERIFIED).
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_enemy_thrown_rock(
+        &mut self,
+        origin: V3,
+        initial_velocity: V3,
+        gravity_uu_s2: f64,
+        damage: f64,
+        radius_uu: f64,
+        element: DamageElement,
+        owner_pawn: Option<ObjRef>,
+    ) -> Option<u64> {
+        if !is_finite(origin)
+            || !is_finite(initial_velocity)
+            || !gravity_uu_s2.is_finite()
+            || gravity_uu_s2 < 0.0
+            || !damage.is_finite()
+            || damage < 0.0
+        {
+            return None;
+        }
+        let speed = length(initial_velocity);
+        if !speed.is_finite() || speed <= 1e-3 {
+            return None;
+        }
+        let clamped_vel = if speed > MAX_PROJECTILE_SPEED_UU_S {
+            scale(initial_velocity, MAX_PROJECTILE_SPEED_UU_S / speed)
+        } else {
+            initial_velocity
+        };
+        let rock_radius = if radius_uu.is_finite() && radius_uu > 0.0 {
+            radius_uu.clamp(6.0, 96.0)
+        } else {
+            THROWN_ROCK_DEFAULT_RADIUS_UU
+        };
+        let id = self.alloc_id();
+        let proj = ActiveProjectile {
+            id,
+            kind: ProjectileKind::ThrownRock,
+            pos: origin,
+            prev_pos: origin,
+            vel: clamped_vel,
+            air_friction: 0.0,
+            gravity_uu_s2,
+            acceleration_uu_s2: [0.0; 3],
+            trace_extent_uu: rock_radius,
+            damage,
+            element,
+            splash: Some(SplashSpec {
+                radius: THROWN_ROCK_SHATTER_RADIUS_UU,
+                damage_scale: 0.35,
+                full_damage: false,
+                falloff: EXPLOSIVE_FALLOFF,
+                momentum: 50_000.0,
+                element,
+            }),
+            status: None,
+            max_bounces: 0,
+            bounces_done: 0,
+            age_s: 0.0,
+            max_lifetime_s: THROWN_ROCK_MAX_LIFETIME_S,
+            split_after_s: None,
+            owner_pawn,
+            splash_damage_override: None,
+            splash_only: false,
+            cause_radius_damage_to_instigator: false,
+            instigator_self_damage_scale: 0.0,
+        };
+        Some(self.push_bounded(proj))
+    }
+
+    /// Bridges an [`crate::ai::EnemyProjectileShot`] directly into [`ProjectileWorld`]:
+    /// ballistic Bullymong boulder shots spawn as visible [`ProjectileKind::ThrownRock`] boulders,
+    /// while straight ranged shots spawn as [`ProjectileKind::LightBullet`] (HOST STAND-IN, UNVERIFIED).
+    pub fn spawn_from_enemy_shot(
+        &mut self,
+        shot: &crate::ai::EnemyProjectileShot,
+        owner_pawn: Option<ObjRef>,
+    ) -> Option<u64> {
+        let origin = [
+            f64::from(shot.origin[0]),
+            f64::from(shot.origin[1]),
+            f64::from(shot.origin[2]),
+        ];
+        let vel = [
+            f64::from(shot.initial_velocity[0]),
+            f64::from(shot.initial_velocity[1]),
+            f64::from(shot.initial_velocity[2]),
+        ];
+        let elem = match shot.element {
+            Some(crate::ai::ElementalDotKind::Fire) => DamageElement::Fire,
+            Some(crate::ai::ElementalDotKind::Shock) => DamageElement::Shock,
+            Some(crate::ai::ElementalDotKind::Corrosive) => DamageElement::Corrosive,
+            Some(crate::ai::ElementalDotKind::Slag) => DamageElement::Slag,
+            None => DamageElement::Normal,
+        };
+        if shot.is_ballistic {
+            let g = if shot.gravity_uu_s2.is_finite() && shot.gravity_uu_s2 > 0.0 {
+                f64::from(shot.gravity_uu_s2)
+            } else {
+                f64::from(crate::ai::BOULDER_GRAVITY_UU_S2)
+            };
+            return self.spawn_enemy_thrown_rock(
+                origin,
+                vel,
+                g,
+                f64::from(shot.damage.max(0.0)),
+                THROWN_ROCK_DEFAULT_RADIUS_UU,
+                elem,
+                owner_pawn,
+            );
+        }
+        if !is_finite(origin) || !is_finite(vel) || !(length(vel) > 1e-3) {
+            return None;
+        }
+        let id = self.alloc_id();
+        let proj = ActiveProjectile {
+            id,
+            kind: ProjectileKind::LightBullet,
+            pos: origin,
+            prev_pos: origin,
+            vel,
+            air_friction: 0.0,
+            gravity_uu_s2: 0.0,
+            acceleration_uu_s2: [0.0; 3],
+            trace_extent_uu: 0.0,
+            damage: f64::from(shot.damage.max(0.0)),
+            element: elem,
+            splash: None,
+            status: None,
+            max_bounces: 0,
+            bounces_done: 0,
+            age_s: 0.0,
+            max_lifetime_s: 4.0,
+            split_after_s: None,
+            owner_pawn,
+            splash_damage_override: None,
+            splash_only: false,
+            cause_radius_damage_to_instigator: false,
+            instigator_self_damage_scale: 0.0,
+        };
+        Some(self.push_bounded(proj))
     }
 
     pub fn len(&self) -> usize {
@@ -1683,6 +1971,41 @@ impl ProjectileWorld {
             report.render_samples.push(render_sample_of(p));
         }
         report
+    }
+}
+
+fn thrown_rock_visual_of(p: &ActiveProjectile) -> ThrownRockVisualSample {
+    let radius_uu = if p.trace_extent_uu.is_finite() && p.trace_extent_uu > 0.0 {
+        p.trace_extent_uu as f32
+    } else {
+        THROWN_ROCK_DEFAULT_RADIUS_UU as f32
+    };
+    let phase = ((p.id.wrapping_mul(2654435761)) & 0xFFFF) as f64 * 0.001;
+    let spin = p.age_s * THROWN_ROCK_DEFAULT_TUMBLE_RAD_S;
+    let tumble_angles_rad = [
+        (spin + phase) as f32,
+        (spin * 0.73 + phase * 1.7) as f32,
+        (spin * 0.41 - phase * 0.9) as f32,
+    ];
+    let back = normalize(p.vel).map_or([-1.0, 0.0, 0.0], |d| scale(d, -1.0));
+    let trail_step = f64::from(radius_uu) * 1.35;
+    let pt = |k: f64| -> [f32; 3] {
+        [
+            (p.pos[0] + back[0] * trail_step * k) as f32,
+            (p.pos[1] + back[1] * trail_step * k) as f32,
+            (p.pos[2] + back[2] * trail_step * k) as f32,
+        ]
+    };
+    ThrownRockVisualSample {
+        id: p.id,
+        pos: p.pos,
+        prev_pos: p.prev_pos,
+        vel: p.vel,
+        radius_uu,
+        tumble_angles_rad,
+        dust_trail_points: [pt(1.0), pt(2.2), pt(3.6)],
+        age_s: p.age_s,
+        is_ice_rock: p.element == DamageElement::Normal,
     }
 }
 

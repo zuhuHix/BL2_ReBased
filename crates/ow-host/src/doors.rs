@@ -371,6 +371,10 @@ pub fn classify_door_interactivity(door: &Door) -> DoorInteractivityClass {
         return DoorInteractivityClass::Elevator;
     }
 
+    if mesh_lower.contains("doggydoor") {
+        return DoorInteractivityClass::KismetScripted;
+    }
+
     if mesh_lower.contains("hyperioncontainerdoor")
         || mesh_lower.contains("dropshipdoor")
         || mesh_lower.contains("flyntmaingate")
@@ -5419,6 +5423,33 @@ mod p3_door_parity_tests {
         assert!(is_door_candidate(&make_placement("Prop_Ship.Meshes.DropshipDoorFront")));
         assert!(!is_door_candidate(&make_placement("Prop_Ship.Meshes.DropshipDoorBottom")));
         assert!(!is_door_candidate(&make_placement("Prop_Metal.Meshes.CorrugatePanel_03")));
+
+        // Claptrap's scripted `DoggyDoor` defaults to `KismetScripted` (non-player-interactive
+        // even without cooked Kismet packages) and opens solely via scripted tag commands.
+        let mut doggy = super::story_tests::synthetic_story_door(
+            204,
+            "Door",
+            200.0,
+            "glacial_doggy_door",
+            DoorLockState::LockedByStory {
+                reason: "Follow Claptrap".to_string(),
+            },
+        );
+        doggy.mesh = "Prop_Doors.Meshes.DoggyDoor".to_string();
+        assert_eq!(
+            classify_door_interactivity(&doggy),
+            DoorInteractivityClass::KismetScripted
+        );
+        let mut doggy_state = DoorsState::from_doors(vec![doggy]);
+        assert!(!doggy_state.is_player_interactive(0));
+        assert_eq!(doggy_state.try_toggle_index(0), None);
+        assert_eq!(doggy_state.unlock_by_tag("glacial_doggy_door"), 1);
+        assert_eq!(doggy_state.try_toggle_index(0), None);
+        assert_eq!(
+            doggy_state.set_open_by_tag("glacial_doggy_door", true),
+            vec![DoorAudioCue::Open]
+        );
+        assert!(doggy_state.doors()[0].phase.is_open_or_opening());
     }
 
     #[test]

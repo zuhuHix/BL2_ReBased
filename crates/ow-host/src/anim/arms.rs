@@ -3221,13 +3221,22 @@ impl ArmsLayer {
     }
 
     /// Smooth camera-space framing lift `[dx_fwd, dy_right, dz_up]` uu applied ONLY while armed and actively
-    /// playing [`ArmsAction::Reload`] (`[0.0; 3]` otherwise; **UNVERIFIED** host framing calibration).
+    /// playing [`ArmsAction::Reload`] (`[0.0; 3]` otherwise; attenuated smoothly by `1.0 - ads_blend` so
+    /// mid-reload upward lift never double-stacks with residual ADS lift to expose shoulder caps;
+    /// **UNVERIFIED** host framing calibration).
     pub fn active_reload_framing_lift(&self) -> [f32; 3] {
         if self.arms.is_unarmed() {
             return [0.0; 3];
         }
+        let ads_damp = (1.0 - self.arms.ads_blend()).clamp(0.0, 1.0);
+        if ads_damp <= 1e-6 {
+            return [0.0; 3];
+        }
         match self.arms.active_reload_progress() {
-            Some(frac) => reload_framing_lift_offset(frac),
+            Some(frac) => {
+                let raw = reload_framing_lift_offset(frac);
+                [raw[0] * ads_damp, raw[1] * ads_damp, raw[2] * ads_damp]
+            }
             None => [0.0; 3],
         }
     }
@@ -6033,5 +6042,114 @@ mod phaselock_arms_tests {
         layer.sync_unarmed_intro_time(30.2);
         assert_eq!(layer.active_intro_camera_delta(), None);
         assert_eq!(layer.active_intro_camera_delta_6dof(), None);
+    }
+
+    #[test]
+    fn reload_framing_lift_attenuates_during_ads_and_all_families_keep_shoulders_offscreen() {
+        use crate::anim::tree::{Kind, Node};
+        use ow_core::OrderedMap;
+
+        let id = [0.0f32, 0.0, 0.0, 1.0];
+        let mesh = SkeletalMesh::new(
+            vec![
+                Bone::new("Camera", None, BoneTransform::new(id, [0.0; 3])),
+                Bone::new("R_Weapon_Bone", Some(0), BoneTransform::new(id, [35.0, 10.0, -10.0])),
+            ],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let skeleton = Skeleton::new(&mesh).expect("skeleton");
+        let mut nodes: OrderedMap<i32, Node> = OrderedMap::new();
+        nodes.insert(1, Node::new("Syn.Root", "Engine.AnimTree", Kind::Root, Vec::new()));
+        let tree = TreeDef::new("Syn.Tree", 1, nodes);
+        let clip = BoundClip::new(
+            "Reload_Dahl",
+            30.0,
+            30,
+            vec![
+                Some(vec![BoneTransform::new(id, [0.0; 3]); 30]),
+                Some(vec![BoneTransform::new(id, [35.0, 10.0, -10.0]); 30]),
+            ],
+        );
+        let mut by_family = DetMap::new();
+        by_family.insert(
+            WeaponFamily::Pistol,
+            NativeWeaponClips {
+                idle: Some(clip.clone()),
+                fire: None,
+                reload: Some(clip),
+                equip: None,
+            },
+        );
+        let arms = Arms::from_native_clips(
+            mesh,
+            skeleton,
+            tree,
+            ClipLibrary::new(),
+            Vec::new(),
+            0,
+            NativeHandsClips {
+                by_family,
+                anim_set_count: 1,
+                sequence_count: 1,
+                ..NativeHandsClips::default()
+            },
+        )
+        .expect("arms");
+        let mut layer = ArmsLayer::new(arms);
+        layer.trigger_reload_with_duration(1.0).expect("trigger reload");
+        let _ = layer.arms_mut().advance_steps(30, 1.0 / 60.0).unwrap();
+
+        layer.set_ads_blend(0.0);
+        let hip_lift = layer.active_reload_framing_lift();
+        assert!((hip_lift[2] - RELOAD_FRAMING_LIFT_UP_UU).abs() < 0.1);
+
+        layer.set_ads_blend(0.5);
+        let half_lift = layer.active_reload_framing_lift();
+        assert!((half_lift[2] - RELOAD_FRAMING_LIFT_UP_UU * 0.5).abs() < 0.1);
+
+        layer.set_ads_blend(1.0);
+        assert_eq!(layer.active_reload_framing_lift(), [0.0; 3]);
+
+        // Verify all 6 weapon families keep typical clavicle/upper-arm joints strictly below y = 720
+        // under their locked stance foreground FOV in hipfire, sprint, and mid-reload.
+        let view = ViewPose {
+            eye: [0.0; 3],
+            rotation: Rotator::default(),
+            fly: false,
+        };
+        let shoulder_joints: [(&str, [f32; 3]); 4] = [
+            ("L_Clav", [55.35, -2.16, -25.03]),
+            ("R_Clav", [49.12, 6.12, -24.99]),
+            ("R_Upperarm", [37.16, 16.54, -23.32]),
+            ("L_Upperarm", [43.24, -12.01, -28.33]),
+        ];
+        for fam in [
+            WeaponFamily::Pistol,
+            WeaponFamily::Smg,
+            WeaponFamily::Shotgun,
+            WeaponFamily::AssaultRifle,
+            WeaponFamily::SniperRifle,
+            WeaponFamily::Launcher,
+        ] {
+            let hfov = foreground_fov_for_stance(fam, false);
+            let vp = ArmsLayer::view_projection_with_fov(&view, (1280, 720), f64::from(hfov))
+                .expect("stance vp");
+            let reload_peak = reload_framing_lift_offset(0.5);
+            for (name, base) in shoulder_joints {
+                for (stance, dz) in [("hip", 0.0f32), ("reload_peak", reload_peak[2])] {
+                    let pt = [base[0] + if dz > 0.0 { reload_peak[0] } else { 0.0 }, base[1], base[2] + dz];
+                    let c = vp.apply([pt[0], pt[1], pt[2], 1.0]);
+                    let ndc_y = f64::from(c[1]) / f64::from(c[3]);
+                    let py = (0.5 - ndc_y * 0.5) * 720.0;
+                    assert!(
+                        py > 720.0,
+                        "{fam:?} {stance} {name} must stay strictly offscreen (>720), got y={py:?}"
+                    );
+                }
+            }
+        }
     }
 }
