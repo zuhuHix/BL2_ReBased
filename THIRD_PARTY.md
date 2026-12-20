@@ -280,6 +280,35 @@ decision before implementation.
 - tu-testbed gameswf by Thatcher Ulrich and contributors, public domain.
   Approved for the same benchmark; not yet downloaded or built.
 
+### FFmpeg (external CLI subprocess for Bink 1 `.bik` playback; maintainer approval 2026-12-20)
+
+- **Source:** https://ffmpeg.org/ (upstream repository https://git.ffmpeg.org/ffmpeg.git).
+- **Licence:** LGPL-2.1-or-later or GPL-2.0-or-later / GPL-3.0-or-later depending on the user's local build
+  configuration (`Gyan.FFmpeg` Windows `full_build` observed locally is built with `--enable-gpl --enable-version3`).
+- **Local install (user-managed, outside repository):** WinGet `Gyan.FFmpeg` `9.1-full_build`
+  (`ffmpeg.exe` SHA-256 `3AB4A9C404504EBFF6662D6A48661DB952F88EE7FB7D5949A711CAD7A763B2CF`), discovered via
+  `OPENWILLOW_FFMPEG` or `PATH`.
+- **Use:** Option B (external subprocess only, approved by the maintainer on 2026-12-20). `crates/ow-host/src/bink_video.rs`
+  spawns the user's installed `ffmpeg` executable as an external child process to stream raw RGBA8 frames (and optional
+  48 kHz stereo `f32le` PCM audio) from the player's own installed Borderlands 2 Bink 1 (`BIK*`) `.bik` movies
+  (`2K_logo.bik`, `Gearbox_logo.bik`, `NVidia.bik`, `Loading.bik`, `Attract.bik`, `MegaIntro.bik`, `TC_*.bik`, and any
+  Bink 1 `VO_*` / `Ep10_AngelEvent.bik` movies). Not linked, not vendored, zero Cargo dependencies added, never
+  downloaded by the project, and no decoded video frames or game media enter the repository. When `ffmpeg` is absent
+  or encounters an unsupported Bink 2 (`KB2*`) stream, `ow-host` degrades cleanly without crashing.
+
+### RenderDoc (external local graphics frame analysis tool; maintainer approval 2026-12-20)
+
+- **Source:** https://renderdoc.org/ (upstream repository https://github.com/baldurk/renderdoc).
+- **Licence:** MIT License (upstream `LICENSE.md`).
+- **Local install (user-managed, outside repository):** RenderDoc `1.47` (64-bit) unpacked under
+  `%USERPROFILE%\Tools\RenderDoc\RenderDoc_1.47_64\` (`qrenderdoc.exe` SHA-256
+  `787E3C60C4777AE46CD6C9847BE49599BA5C083C554D102502B080C03D5C2F14`, `renderdoccmd.exe` SHA-256
+  `25EA19261594486FC5ECE4322B4E923DF36842F059854A4279A01DB2BC1734AD`).
+- **Use:** external local graphics debugger and frame-capture analysis tool (approved by the maintainer on 2026-12-20)
+  for inspecting real Borderlands 2 and `ow-host` GPU render passes locally. Kept strictly outside the repository, not
+  linked or vendored, and all `.rdc` capture files and extracted GPU inspection data stay under ignored
+  `local/analysis/` (never committed or redistributed).
+
 ## Rust toolchain (maintainer decision 2026-11-14)
 
 - **Rust** 1.96.0 (`rustc` and `cargo` 1.96.0, released 2026-05-25), https://github.com/rust-lang/rust, licence MIT OR
