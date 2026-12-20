@@ -6919,7 +6919,7 @@ mod tests {
             }
             assert!(
                 min_dist_to_bone <= 15.0,
-                "{label} must sit gripped at parent bone {} (min_dist_to_bone={min_dist_to_bone:.2} uu)",
+                "{label} must sit gripped at parent bone {} (min_dist_to_bone={min_dist_to_bone:?} uu)",
                 tpl.skeleton.names[prop.bone_index]
             );
         };

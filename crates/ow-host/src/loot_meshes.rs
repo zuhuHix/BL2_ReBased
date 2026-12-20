@@ -9209,9 +9209,9 @@ mod tests {
                 door_edge_closed[2]
             );
             if frac >= 0.5 {
-                let horiz_move = ((pts[5][0] - door_edge_closed[0]).powi(2)
-                    + (pts[5][1] - door_edge_closed[1]).powi(2))
-                .sqrt();
+                let dx = f64::from(pts[5][0] - door_edge_closed[0]);
+                let dy = f64::from(pts[5][1] - door_edge_closed[1]);
+                let horiz_move = ow_core::num::sqrt_f64(dx * dx + dy * dy);
                 assert!(
                     horiz_move > 10.0,
                     "locker door must visibly swing horizontally from its hinge, got {horiz_move:?}"
