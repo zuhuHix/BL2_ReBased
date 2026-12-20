@@ -322,13 +322,14 @@ const BOOT_HIDDEN_CLIPS: &[&str] = &[
 ];
 
 /// Horizontal origin (`1280x720` stage px) of the native `$WillowBody` dialogue subtitle box
-/// (`x = 230..1050`, centered at `640`; **UNVERIFIED** fitted host calibration).
-pub const SUBTITLE_BOX_X: f64 = 230.0;
+/// (`x = 120..1160`, centered at `640`, matching live `ref_angel_live.png`'s `x = 138..1135`
+/// single-line subtitle span; **UNVERIFIED** fitted host calibration).
+pub const SUBTITLE_BOX_X: f64 = 120.0;
 /// Top-down anchor Y (`1280x720` stage px) of the native `$WillowBody` dialogue subtitle box,
 /// sitting cleanly below `p1.init`'s horizontal cyan progress bar (`y <= 508.0`; **UNVERIFIED**).
 pub const SUBTITLE_BOX_TOP_Y: f64 = 532.0;
-/// Width (`1280x720` stage px) of the native `$WillowBody` dialogue subtitle box (`x = 230..1050`).
-pub const SUBTITLE_BOX_W: f64 = 820.0;
+/// Width (`1280x720` stage px) of the native `$WillowBody` dialogue subtitle box (`x = 120..1160`).
+pub const SUBTITLE_BOX_W: f64 = 1040.0;
 /// TextField height (`1280x720` stage px; band `y = 532..644`) providing headroom for up to
 /// 3 lines of `$WillowBody` size-22 glyphs without vertical clipping (**UNVERIFIED**).
 pub const SUBTITLE_BOX_H: f64 = 112.0;
@@ -4033,6 +4034,9 @@ pub struct Bl2HudDriver {
     /// bootup so low-FPS frames that have not yet stepped past Frame 1 never falsely trigger
     /// `returned_to_none` (**UNVERIFIED** host guard).
     bootup_saw_frame_gt_1: bool,
+    /// Ensures at most one anti-stall retry re-triggers `p1.init.gotoAndPlay(label)` if a queued
+    /// Frame 1 `Stop()` raced with the initial bootup jump (**UNVERIFIED** host guard).
+    bootup_frame1_retried: bool,
     bootup_auto_dismissed: Option<AppliedHudBootup>,
     inspected_init_instances: BTreeSet<String>,
     bootup_subclip_scan_due: bool,
@@ -4060,6 +4064,13 @@ pub struct Bl2HudDriver {
     /// `p1.levelup`, `p1.hit*`, `p1.secondwind`, `p1.shielddown`) so event-driven idle HUD caching
     /// keeps 30 Hz cadence until they finish (**UNVERIFIED** host calibration).
     oneshot_anim_remaining_sec: f32,
+    /// Remaining duration (seconds) for an active native `p1.xp` popup animation (Sprite 640,
+    /// 38 frames @ 24 fps) so `sync_xp_popups` explicitly hides `p1.xp` upon completion and never
+    /// leaves `"<N>xp"` frozen on screen.
+    native_xp_remaining_sec: f32,
+    /// Latched to `true` once `p1.xp._currentframe >= 2.0` has been observed during the current
+    /// popup so returning to Frame 1 (`"stop"`) immediately hides `p1.xp` cleanly.
+    native_xp_saw_playing: bool,
     /// Per-`sequence_id` elapsed display timer for `p1.WorldDiscovery` so discovery banners
     /// auto-expire cleanly after [`HUD_WORLD_DISCOVERY_AUTO_EXPIRE_SEC`] (**UNVERIFIED** live).
     world_discovery_elapsed: Option<(u64, f32)>,
@@ -4119,6 +4130,7 @@ impl Bl2HudDriver {
             active_bootup_playing: None,
             active_bootup_elapsed_sec: 0.0,
             bootup_saw_frame_gt_1: false,
+            bootup_frame1_retried: false,
             bootup_auto_dismissed: None,
             inspected_init_instances: BTreeSet::new(),
             bootup_subclip_scan_due: false,
@@ -4135,6 +4147,8 @@ impl Bl2HudDriver {
             echo_closing_remaining_sec: 0.0,
             angel_static_remaining_sec: 0.0,
             oneshot_anim_remaining_sec: 0.0,
+            native_xp_remaining_sec: 0.0,
+            native_xp_saw_playing: false,
             world_discovery_elapsed: None,
             pending_mission_bkgd_widths: Vec::new(),
             mission_notifications_touched: false,
@@ -4252,6 +4266,7 @@ impl Bl2HudDriver {
         self.active_bootup_playing = None;
         self.active_bootup_elapsed_sec = 0.0;
         self.bootup_saw_frame_gt_1 = false;
+        self.bootup_frame1_retried = false;
         self.bootup_auto_dismissed = None;
         self.inspected_init_instances.clear();
         self.bootup_subclip_scan_due = false;
@@ -4286,6 +4301,7 @@ impl Bl2HudDriver {
     pub fn has_active_transient_animation(&self) -> bool {
         self.angel_static_remaining_sec > 0.0
             || self.oneshot_anim_remaining_sec > 0.0
+            || self.native_xp_remaining_sec > 0.0
             || (self.ring_fading_out && self.ring_fade_remaining_sec > 0.0)
             || self.training_closing
             || self.cash_closing
@@ -4577,6 +4593,10 @@ impl Bl2HudDriver {
                 self.oneshot_anim_remaining_sec =
                     (self.oneshot_anim_remaining_sec - delta_seconds).max(0.0);
             }
+            if self.native_xp_remaining_sec > 0.0 {
+                self.native_xp_remaining_sec =
+                    (self.native_xp_remaining_sec - delta_seconds).max(0.0);
+            }
             if let Some(tr) = self.active_training.as_mut()
                 && tr.opened
             {
@@ -4692,6 +4712,7 @@ impl Bl2HudDriver {
         if self.p1_keys.contains("xp") {
             self.goto_and_stop_label(player, Some("p1.xp"), "stop")?;
             self.set_bool(player, "p1.xp.xp._visible", false)?;
+            self.set_bool(player, "p1.xp._visible", false)?;
         }
         // Capture unshifted `p1.MissionNotifications._y` baseline on boot so ECHO caller overlap
         // clearance can shift down and restore cleanly (lane W4-ECHO-TRACKER-OVERLAP; UNVERIFIED live).
@@ -7184,19 +7205,46 @@ impl Bl2HudDriver {
                 self.last.xp_popups_visible = Some(false);
                 self.last.xp_popups.clear();
             }
+            let hide_native_xp = |this: &mut Self, p: &mut RuffleMoviePlayer| {
+                let _ = this.goto_and_stop_label(p, Some("p1.xp"), "stop");
+                let _ = this.set_bool(p, "p1.xp.xp._visible", false);
+                let _ = this.set_bool(p, "p1.xp._visible", false);
+                this.last.native_xp_active = false;
+                this.native_xp_remaining_sec = 0.0;
+                this.native_xp_saw_playing = false;
+            };
             if !allow_visible {
                 if self.last.native_xp_active {
-                    let _ = self.goto_and_stop_label(player, Some("p1.xp"), "stop");
-                    let _ = self.set_bool(player, "p1.xp.xp._visible", false);
-                    self.last.native_xp_active = false;
+                    hide_native_xp(self, player);
                 }
                 self.last.native_xp_trigger = None;
                 return Ok(());
             }
+
+            // Only poll/hide once the animation ceiling expires (or nears completion), keeping
+            // zero per-tick AVM1 overhead while `p1.xp` animates natively across F9..F38 and
+            // guaranteeing `p1.xp` / `p1.xp.xp` ALWAYS hide cleanly on expiry (never sticking!).
+            if self.last.native_xp_active {
+                if self.native_xp_remaining_sec <= 0.0 {
+                    hide_native_xp(self, player);
+                } else if self.native_xp_remaining_sec <= 0.30 {
+                    let cur_f = self
+                        .get_number(player, "p1.xp._currentframe")
+                        .ok()
+                        .filter(|f| f.is_finite() && *f >= 1.0);
+                    if cur_f.is_some_and(|f| f >= 2.0) {
+                        self.native_xp_saw_playing = true;
+                    }
+                    if self.native_xp_saw_playing && cur_f.is_some_and(|f| f <= 1.5) {
+                        hide_native_xp(self, player);
+                    }
+                }
+            }
+
             let Some(&(_, newest_amount, newest_age)) = valid.first() else {
                 self.last.native_xp_trigger = None;
-                if self.oneshot_anim_remaining_sec <= 0.0 {
-                    self.last.native_xp_active = false;
+                if self.last.native_xp_active && self.native_xp_remaining_sec <= 0.0 {
+                    hide_native_xp(self, player);
                 }
                 return Ok(());
             };
@@ -7212,18 +7260,38 @@ impl Bl2HudDriver {
                 return Ok(());
             }
 
+            // Real `UI_HUD/HUD.swf` Sprite 640 (`38` frames):
+            // - F1 (`"stop"`) queues `Stop(); xp._visible = false;`. Calling `gotoAndStop("stop")`
+            //   followed by `gotoAndPlay("go")` in the same tick caused F1's queued `Stop()` to
+            //   freeze `p1.xp` on F2 (where PlaceObject2 has `cx = add(255,204,0)` bright yellow
+            //   `#FFCC00` shifted left of crosshair!).
+            // - F9 (`mat = (1, 1, -4, +30)`, `cx = identity`) is centered directly below the
+            //   crosshair in crisp pure white (`#FFFFFF`), holds F9..F20, drops smoothly into
+            //   `p1.xpbar` across F21..F32, flashes `p1.xpbar.xpbkgd` on F35, and loops to F1.
+            // Jump directly to F9 on the real 38-frame clip (keeping `"go"` on synthetic SWFs).
             let xp_text = format_xp_gain_text(newest_amount);
             let xp_html = format_willow_body_html(&xp_text, FONT_SIZE_PX, "#FFFFFF", "center");
-            // Rewind to `"stop"` first so Frame 2 (`"go"`) always fires cleanly on consecutive kills.
-            self.goto_and_stop_label(player, Some("p1.xp"), "stop")?;
+            let total_frames = self.get_number(player, "p1.xp._totalframes").unwrap_or(0.0);
             self.set_bool(player, "p1.xp._visible", true)?;
-            self.set_bool(player, "p1.xp.xp.xp.html", true)?;
-            self.set_string(player, "p1.xp.xp.xp.htmlText", &xp_html)?;
+            if total_frames.is_finite() && total_frames >= 38.0 {
+                self.goto_and_play_frame(player, Some("p1.xp"), 9)?;
+            } else {
+                self.goto_and_play_label(player, Some("p1.xp"), "go")?;
+            }
             self.set_bool(player, "p1.xp.xp._visible", true)?;
-            self.goto_and_play_label(player, Some("p1.xp"), "go")?;
+            self.set_bool(player, "p1.xp.xp.xp.html", true)?;
+            let _ = self.set_number(player, "p1.xp.xp.xp.textColor", f64::from(0xFFFFFFu32));
+            self.set_string(player, "p1.xp.xp.xp.htmlText", &xp_html)?;
             self.last.native_xp_active = true;
-            self.oneshot_anim_remaining_sec =
-                self.oneshot_anim_remaining_sec.max(HUD_NATIVE_XP_POPUP_DURATION_SEC);
+            self.native_xp_saw_playing = false;
+            // F9..F38 = 30 frames @ 24 fps = 1.25 s (+0.25 s safety margin = 1.50 s).
+            let dur = if total_frames.is_finite() && total_frames >= 38.0 {
+                1.50
+            } else {
+                HUD_NATIVE_XP_POPUP_DURATION_SEC
+            };
+            self.native_xp_remaining_sec = dur;
+            self.oneshot_anim_remaining_sec = self.oneshot_anim_remaining_sec.max(dur);
             return Ok(());
         }
 
@@ -8511,9 +8579,25 @@ impl Bl2HudDriver {
             self.active_bootup_playing = None;
             self.active_bootup_elapsed_sec = 0.0;
             self.bootup_saw_frame_gt_1 = false;
+            self.bootup_frame1_retried = false;
             self.bootup_auto_dismissed = Some(playing);
             self.inspected_init_instances.clear();
             self.bootup_subclip_scan_due = false;
+        } else if clip_path == "p1.init"
+            && !self.bootup_saw_frame_gt_1
+            && !self.bootup_frame1_retried
+            && self.active_bootup_elapsed_sec >= 0.25
+            && current_init_frame.is_some_and(|f| (f - 1.0).abs() < 0.5)
+        {
+            // Anti-stall recovery: if an earlier queued Frame 1 `Stop()` raced with
+            // `gotoAndPlay(label)` on the start tick, re-issue the jump once so `p1.init`
+            // visibly plays through its full timeline (**UNVERIFIED** host guard).
+            self.bootup_frame1_retried = true;
+            let _ = self.set_bool(player, "p1._visible", true);
+            self.last.p1_visible = Some(true);
+            let _ = self.set_bool(player, "p1.init._visible", true);
+            let _ = self.set_number(player, "p1.init._alpha", 100.0);
+            let _ = self.goto_and_play_label(player, Some("p1.init"), playing.module.frame_label());
         } else if clip_path == "p1.init" && self.bootup_subclip_scan_due {
             self.suppress_p1_init_bracket_subclips(player, playing.module);
         }
@@ -8625,9 +8709,15 @@ impl Bl2HudDriver {
                     self.active_bootup_playing = Some(desired);
                     self.active_bootup_elapsed_sec = 0.0;
                     self.bootup_saw_frame_gt_1 = false;
+                    self.bootup_frame1_retried = false;
                     self.bootup_auto_dismissed = None;
                     self.inspected_init_instances.clear();
+                    if self.last.p1_visible != Some(true) {
+                        self.set_bool(player, "p1._visible", true)?;
+                        self.last.p1_visible = Some(true);
+                    }
                     self.set_bool(player, &format!("{clip_path}._visible"), true)?;
+                    let _ = self.set_number(player, &format!("{clip_path}._alpha"), 100.0);
                     self.goto_and_play_label(player, Some(clip_path), play_label)?;
                     if clip_path == "p1.init" {
                         if desired.module == HudBootupModule::Health {
@@ -8658,6 +8748,7 @@ impl Bl2HudDriver {
                 self.active_bootup_playing = None;
                 self.active_bootup_elapsed_sec = 0.0;
                 self.bootup_saw_frame_gt_1 = false;
+                self.bootup_frame1_retried = false;
                 self.bootup_auto_dismissed = None;
                 self.inspected_init_instances.clear();
                 self.bootup_subclip_scan_due = false;
@@ -14799,9 +14890,9 @@ mod story_a1_hud_tests {
             AsValue::Number(v) => v,
             other => panic!("expected Number for __ow_sub_shadow._y, got {other:?}"),
         };
-        assert!((fg_x - SUBTITLE_BOX_X).abs() < 0.5, "SUB_X must be 230.0, got {fg_x}");
+        assert!((fg_x - SUBTITLE_BOX_X).abs() < 0.5, "SUB_X must be 120.0, got {fg_x}");
         assert!((sh_x - (SUBTITLE_BOX_X + 2.0)).abs() < 0.5, "shadow X offset must be +2.0, got {sh_x}");
-        assert!((fg_w - SUBTITLE_BOX_W).abs() < 0.5, "SUB_W must be 820.0, got {fg_w}");
+        assert!((fg_w - SUBTITLE_BOX_W).abs() < 0.5, "SUB_W must be 1040.0, got {fg_w}");
         assert!((fg_h - SUBTITLE_BOX_H).abs() < 0.5, "SUB_H must be 112.0, got {fg_h}");
         assert!((fg_y - SUBTITLE_BOX_TOP_Y).abs() < 0.5, "SUB_TOP_Y must be 532.0, got {fg_y}");
         assert!((sh_y - (SUBTITLE_BOX_TOP_Y + 2.0)).abs() < 0.5, "shadow Y offset must be +2.0, got {sh_y} vs {fg_y}");
@@ -15826,8 +15917,8 @@ mod story_a1_hud_tests {
             AsValue::Number(v) => v,
             other => panic!("expected Number for __ow_sub_fg._height, got {other:?}"),
         };
-        assert!((fg_x - 230.0).abs() < 0.5);
-        assert!((fg_w - 820.0).abs() < 0.5);
+        assert!((fg_x - 120.0).abs() < 0.5);
+        assert!((fg_w - 1040.0).abs() < 0.5);
         assert!(((fg_x + fg_w * 0.5) - 640.0).abs() < 0.5, "subtitle box must be centered at x=640");
         assert!((fg_y - 532.0).abs() < 0.5, "SUB_TOP_Y must be 532.0, got {fg_y}");
         assert!((fg_h - 112.0).abs() < 0.5, "SUB_H must be 112.0, got {fg_h}");
@@ -19415,6 +19506,512 @@ mod w2_killskill_badges_toasts_tests {
                 .get_variable(handle, "p1.crosshairs.outer._visible")
                 .unwrap(),
             AsValue::Bool(true)
+        );
+    }
+
+    #[test]
+    fn w6_10_native_xp_popup_explicitly_hides_and_rewinds_on_expiry() {
+        let xp_swf = {
+            const OP_END: u8 = 0x00;
+            const OP_POP: u8 = 0x17;
+            const OP_GET_VAR: u8 = 0x1C;
+            const OP_RETURN: u8 = 0x3E;
+            const OP_INIT_OBJECT: u8 = 0x43;
+            const OP_GET_MEMBER: u8 = 0x4E;
+            const OP_SET_MEMBER: u8 = 0x4F;
+            const OP_CALL_METHOD: u8 = 0x52;
+            const OP_PUSH: u8 = 0x96;
+            const OP_DEFINE_FUNCTION: u8 = 0x9B;
+
+            struct A(Vec<u8>);
+            impl A {
+                fn op(&mut self, c: u8) {
+                    self.0.push(c);
+                }
+                fn push_str(&mut self, s: &str) {
+                    let mut p = Vec::with_capacity(s.len() + 2);
+                    p.push(0);
+                    p.extend_from_slice(s.as_bytes());
+                    p.push(0);
+                    self.0.push(OP_PUSH);
+                    self.0.extend_from_slice(&(p.len() as u16).to_le_bytes());
+                    self.0.extend_from_slice(&p);
+                }
+                fn push_i32(&mut self, v: i32) {
+                    let mut p = [0u8; 5];
+                    p[0] = 7;
+                    p[1..5].copy_from_slice(&v.to_le_bytes());
+                    self.0.push(OP_PUSH);
+                    self.0.extend_from_slice(&5u16.to_le_bytes());
+                    self.0.extend_from_slice(&p);
+                }
+                fn init_obj(&mut self, parent: &[&str], name: &str) {
+                    self.push_str("_root");
+                    self.op(OP_GET_VAR);
+                    for seg in parent {
+                        self.push_str(seg);
+                        self.op(OP_GET_MEMBER);
+                    }
+                    self.push_str(name);
+                    self.push_i32(0);
+                    self.op(OP_INIT_OBJECT);
+                    self.op(OP_SET_MEMBER);
+                }
+                fn attach_recorder(&mut self, path: &[&str], method: &str, field: &str) {
+                    let mut b = A(Vec::new());
+                    b.push_str("this");
+                    b.op(OP_GET_VAR);
+                    b.push_str(field);
+                    b.push_str("arg");
+                    b.op(OP_GET_VAR);
+                    b.op(OP_SET_MEMBER);
+                    b.op(OP_RETURN);
+
+                    self.push_str("_root");
+                    self.op(OP_GET_VAR);
+                    for seg in path {
+                        self.push_str(seg);
+                        self.op(OP_GET_MEMBER);
+                    }
+                    self.push_str(method);
+                    let mut p = Vec::new();
+                    p.push(0);
+                    p.extend_from_slice(&1u16.to_le_bytes());
+                    p.extend_from_slice(b"arg\0");
+                    p.extend_from_slice(&(b.0.len() as u16).to_le_bytes());
+                    self.0.push(OP_DEFINE_FUNCTION);
+                    self.0.extend_from_slice(&(p.len() as u16).to_le_bytes());
+                    self.0.extend_from_slice(&p);
+                    self.0.extend_from_slice(&b.0);
+                    self.op(OP_SET_MEMBER);
+                }
+            }
+
+            let mut a = A(Vec::new());
+            a.push_i32(1);
+            a.push_str("p1");
+            a.push_i32(2);
+            a.push_str("_root");
+            a.op(OP_GET_VAR);
+            a.push_str("createEmptyMovieClip");
+            a.op(OP_CALL_METHOD);
+            a.op(OP_POP);
+
+            a.init_obj(&["p1"], "xp");
+            a.attach_recorder(&["p1", "xp"], "gotoAndPlay", "playFrame");
+            a.attach_recorder(&["p1", "xp"], "gotoAndStop", "stopFrame");
+            a.init_obj(&["p1", "xp"], "xp");
+            a.init_obj(&["p1", "xp", "xp"], "xp");
+            a.op(OP_END);
+
+            let mut tags = Vec::new();
+            tags.extend_from_slice(&((9u16 << 6) | 3).to_le_bytes());
+            tags.extend_from_slice(&[0u8, 0, 0]);
+            tags.extend_from_slice(&((12u16 << 6) | 0x3F).to_le_bytes());
+            tags.extend_from_slice(&(a.0.len() as u32).to_le_bytes());
+            tags.extend_from_slice(&a.0);
+            tags.extend_from_slice(&(1u16 << 6).to_le_bytes());
+            tags.extend_from_slice(&0u16.to_le_bytes());
+
+            let mut body = Vec::new();
+            body.push(0x00);
+            body.extend_from_slice(&(24u16 << 8).to_le_bytes());
+            body.extend_from_slice(&1u16.to_le_bytes());
+            body.extend_from_slice(&tags);
+
+            let total_len = (8 + body.len()) as u32;
+            let mut out = Vec::with_capacity(total_len as usize);
+            out.extend_from_slice(b"FWS");
+            out.push(8);
+            out.extend_from_slice(&total_len.to_le_bytes());
+            out.extend_from_slice(&body);
+            out
+        };
+
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&ow_ui::movie::MovieDescriptor::new(
+                "UI_HUD/HUD_w6_10_xp.swf",
+                xp_swf,
+            ))
+            .unwrap();
+        let mut driver = Bl2HudDriver::new(handle);
+        driver.set_apply_3d_turn(false);
+        let mut state = Bl2HudState::default();
+        assert!(driver.tick(&mut player, &state, 1.0 / 24.0).unwrap());
+        assert!(
+            driver.p1_keys.contains("xp"),
+            "synthetic HUD SWF provides mock p1.xp clip"
+        );
+
+        // Trigger a 200 XP gain: must show `p1.xp` + `p1.xp.xp` without queuing F1 `"stop"` first.
+        state.xp_popups = vec![(200, 0.0)];
+        assert!(driver.sync_after_advance(&mut player, &state, 1.0 / 24.0).unwrap());
+        assert_eq!(
+            player.get_variable(handle, "p1.xp._visible").unwrap(),
+            AsValue::Bool(true)
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.xp.xp._visible").unwrap(),
+            AsValue::Bool(true)
+        );
+        assert!(driver.has_active_transient_animation());
+
+        // Clear popup and step past the animation ceiling (`HUD_NATIVE_XP_POPUP_DURATION_SEC = 2.35 s`):
+        // both `p1.xp` and `p1.xp.xp` MUST hide and rewind cleanly to `"stop"` so XP popups can
+        // never stick permanently on screen!
+        state.xp_popups.clear();
+        assert!(driver.sync_after_advance(&mut player, &state, 1.0).unwrap());
+        assert_eq!(
+            player.get_variable(handle, "p1.xp._visible").unwrap(),
+            AsValue::Bool(true),
+            "p1.xp stays visible mid-flight while dropping"
+        );
+        assert!(
+            driver
+                .sync_after_advance(&mut player, &state, HUD_NATIVE_XP_POPUP_DURATION_SEC)
+                .unwrap()
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.xp._visible").unwrap(),
+            AsValue::Bool(false),
+            "p1.xp must explicitly hide after expiry so XP popups never stick on screen"
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.xp.xp._visible").unwrap(),
+            AsValue::Bool(false),
+            "p1.xp.xp must explicitly hide after expiry"
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.xp.stopFrame").unwrap(),
+            AsValue::String("stop".to_string()),
+            "p1.xp must explicitly rewind to 'stop' after expiry"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires local BL2 UI_HUD/HUD.swf + wgpu adapter; verifies real visible p1.init HUD bootup pixels and pure-white dropping + auto-hiding p1.xp pixels"]
+    fn w6_10_real_bl2_hud_bootup_and_xp_popup_wgpu_pixels() {
+        use crate::executor::block_on;
+
+        let run_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .map(|r| r.join("local").join("ui").join("run"))
+            .expect("workspace root");
+        let swf_path = run_dir.join("UI_HUD").join("HUD.swf");
+        let swf = std::fs::read(&swf_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", swf_path.display()));
+        let mut virtual_assets = std::collections::BTreeMap::new();
+        for rel in [
+            "SharedWillowComponents/SharedWillowComponents.swf",
+            "SharedComponents/ConsoleComponents.swf",
+            "gfxfontlib.swf",
+            "UI_HUD/gfxfontlib.swf",
+            "UI_HUD_AAIcons/AA-Siren.swf",
+        ] {
+            let full = run_dir.join(rel);
+            if full.is_file() {
+                virtual_assets.insert(rel.to_string(), std::fs::read(&full).unwrap());
+            }
+        }
+
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .ok()
+        .or_else(|| {
+            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+            .ok()
+        })
+        .expect("GPU or fallback adapter required");
+        let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("ow-host w6-10 hud bootup & xp pixel test"),
+            required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+            ..Default::default()
+        }))
+        .expect("request_device must succeed");
+
+        let (w, h) = (1280u32, 720u32);
+        let readback = |tex: &wgpu::Texture| -> Vec<u8> {
+            let unpadded = w * 4;
+            let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+            let padded = unpadded.div_ceil(align) * align;
+            let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("w6-10 readback"),
+                size: u64::from(padded) * u64::from(h),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("w6-10 copy"),
+            });
+            enc.copy_texture_to_buffer(
+                tex.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &buf,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(padded),
+                        rows_per_image: Some(h),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+            );
+            queue.submit([enc.finish()]);
+            let slice = buf.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |r| {
+                let _ = tx.send(r);
+            });
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            rx.recv().unwrap().unwrap();
+            let mapped = slice.get_mapped_range().unwrap();
+            let mut rgba = Vec::with_capacity((unpadded * h) as usize);
+            for row in 0..h {
+                let start = (row * padded) as usize;
+                rgba.extend_from_slice(&mapped[start..start + unpadded as usize]);
+            }
+            drop(mapped);
+            buf.unmap();
+            rgba
+        };
+        let region_diff = |a: &[u8], b: &[u8], x0: u32, y0: u32, x1: u32, y1: u32| -> usize {
+            let mut n = 0usize;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let i = ((y * w + x) * 4) as usize;
+                    if a[i..i + 4] != b[i..i + 4] {
+                        n += 1;
+                    }
+                }
+            }
+            n
+        };
+
+        let mut player = RuffleMoviePlayer::new_wgpu(
+            instance,
+            adapter,
+            device.clone(),
+            queue.clone(),
+            (w, h),
+        )
+        .expect("new_wgpu");
+        player.register_virtual_assets(virtual_assets).unwrap();
+        let handle = player
+            .load(&ow_ui::movie::MovieDescriptor::new("UI_HUD/HUD.swf", swf))
+            .unwrap();
+        let mut driver = Bl2HudDriver::new(handle);
+        driver.set_apply_3d_turn(true);
+        driver.set_gpu_hud_warp(true);
+
+        // 1. Prewarm matching live `WindowedUiLayer` (`Bl2HudState::from_play_snapshots(None, None)`
+        //    with `hud_booted = true`), then enter fresh Glacial pre-ECHO (`hud_booted = false`) so
+        //    we verify the exact live `true -> false -> true + Health` transition!
+        let prewarm_state = Bl2HudState::from_play_snapshots(None, None);
+        for _ in 0..HUD_PREWARM_FRAMES {
+            driver.tick(&mut player, &prewarm_state, 1.0 / 30.0).unwrap();
+        }
+        assert!(driver.is_booted(), "real HUD.swf must boot");
+        assert!(driver.is_3d_turn_applied(), "3D turn must settle pre-ECHO");
+
+        let mut state = Bl2HudState::default().with_hud_booted(false);
+        state.weapon_out = true;
+        state.show_minimap = true;
+        state.mission_tracker = Some(MissionTrackerState::new(
+            "Synth Mission",
+            vec![MissionTrackerLine::new("Reach checkpoint", false, false)],
+        ));
+        for _ in 0..10 {
+            let _ = player.advance(handle, 1.0 / 30.0).unwrap();
+            let _ = driver
+                .sync_after_advance(&mut player, &state, 1.0 / 30.0)
+                .unwrap();
+        }
+        let pre_echo_rgba = readback(&player.render_to_texture(handle).unwrap());
+        let pre_echo_nonzero = pre_echo_rgba.chunks_exact(4).filter(|p| p[3] > 8).count();
+        eprintln!("[W6-10 WGPU] pre_echo_nonzero_px={pre_echo_nonzero}");
+
+        // 2. ECHO handover: flip `hud_booted = true` + `hud_bootup = Some(Health)` matching live
+        //    `WindowedUiLayer` (first frame `advance_dt = 0.25 s` after idle cache, then 30 Hz!).
+        state.hud_booted = true;
+        state.hud_bootup = Some(HudBootupHudState::for_module(HudBootupModule::Health, 1));
+        let dump_dir = std::env::var_os("OW_DUMP_W6_10_PNG_DIR").map(std::path::PathBuf::from);
+        let save_png = |name: &str, rgba: &[u8]| {
+            if let Some(ref dir) = dump_dir {
+                let _ = std::fs::create_dir_all(dir);
+                if let Ok(png) = ow_assets::png::encode(w, h, rgba) {
+                    let _ = std::fs::write(dir.join(name), png);
+                }
+            }
+        };
+        let mut boot_snapshots: Vec<(usize, f64, Vec<u8>)> = Vec::new();
+        for step in 0..560usize {
+            let dt = if step == 0 { 0.25 } else { 1.0 / 30.0 };
+            let _ = player.advance(handle, dt).unwrap();
+            let _ = driver.sync_after_advance(&mut player, &state, dt).unwrap();
+            if matches!(step, 1 | 25 | 90 | 190 | 310 | 420) {
+                let f = match player.get_variable(handle, "p1.init._currentframe").unwrap() {
+                    AsValue::Number(v) => v,
+                    _ => 0.0,
+                };
+                let title = player.get_variable(handle, "p1.init.titleText.text.text").ok();
+                let rgba = readback(&player.render_to_texture(handle).unwrap());
+                let diff_vs_pre = region_diff(&pre_echo_rgba, &rgba, 0, 0, w, h);
+                let init_band_diff = region_diff(&pre_echo_rgba, &rgba, 120, 340, 1160, 560);
+                eprintln!(
+                    "[W6-10 WGPU] boot step={step} p1.init.f={f:?} title={title:?} total_diff={diff_vs_pre} init_band_diff={init_band_diff}"
+                );
+                if step == 90 {
+                    save_png("w6_10_boot_health.png", &rgba);
+                } else if step == 310 {
+                    save_png("w6_10_boot_xp.png", &rgba);
+                }
+                boot_snapshots.push((step, f, rgba));
+            }
+            if step > 5 && !driver.is_health_bootup_playing() {
+                eprintln!("[W6-10 WGPU] p1.init completed cleanly at step={step}");
+                break;
+            }
+        }
+        assert!(
+            !driver.is_health_bootup_playing(),
+            "p1.init health bootup must finish cleanly"
+        );
+        // Verify animated visible pixel changes in the `p1.init` bootup band across frames!
+        assert!(boot_snapshots.len() >= 4, "must capture >= 4 bootup snapshots");
+        let band_diffs_vs_pre: Vec<usize> = boot_snapshots
+            .iter()
+            .map(|(_, _, img)| region_diff(&pre_echo_rgba, img, 120, 340, 1160, 560))
+            .collect();
+        let max_band_px = band_diffs_vs_pre.iter().copied().max().unwrap_or(0);
+        assert!(
+            max_band_px >= 500,
+            "p1.init must visibly render >= 500 animated pixels in center bootup band, got {band_diffs_vs_pre:?}"
+        );
+        let inter_frame_diff = region_diff(
+            &boot_snapshots[0].2,
+            &boot_snapshots[2].2,
+            120,
+            340,
+            1160,
+            560,
+        );
+        assert!(
+            inter_frame_diff >= 200,
+            "p1.init must visibly animate across frames (step {} vs step {} diff={inter_frame_diff})",
+            boot_snapshots[0].0,
+            boot_snapshots[2].0
+        );
+
+        // Settle 2 ticks post-bootup and capture steady active HUD baseline.
+        state.hud_bootup = None;
+        for _ in 0..3 {
+            let _ = player.advance(handle, 1.0 / 24.0).unwrap();
+            let _ = driver
+                .sync_after_advance(&mut player, &state, 1.0 / 24.0)
+                .unwrap();
+        }
+        let steady_rgba = readback(&player.render_to_texture(handle).unwrap());
+        let steady_diff_vs_pre = region_diff(&pre_echo_rgba, &steady_rgba, 0, 0, w, h);
+        eprintln!("[W6-10 WGPU] post_boot_active_hud_diff_vs_pre={steady_diff_vs_pre}");
+        assert!(
+            steady_diff_vs_pre >= 2_000,
+            "completed bootup must reveal active HUD chrome, got {steady_diff_vs_pre}"
+        );
+
+        // 3. Trigger `"200xp"` popup and verify:
+        //    (a) pure crisp WHITE pixels (R>=220, G>=220, B>=220) with ZERO bright yellow pixels!
+        //    (b) downward drop motion toward `p1.xpbar` (`max_y > start_y + 80 px`)!
+        //    (c) clean auto-hide to 0 diff pixels in the XP popup band after completion!
+        state.xp_popups = vec![(200, 0.0)];
+        let mut start_cy: Option<f64> = None;
+        let mut max_cy = 0.0_f64;
+        let mut total_white_px = 0usize;
+        let mut total_yellow_px = 0usize;
+        for step in 0..48usize {
+            if step == 10 {
+                state.xp_popups.clear();
+            }
+            let _ = player.advance(handle, 1.0 / 24.0).unwrap();
+            let _ = driver
+                .sync_after_advance(&mut player, &state, 1.0 / 24.0)
+                .unwrap();
+            if matches!(step, 0 | 2 | 6 | 14 | 18 | 21 | 44) {
+                let rgba = readback(&player.render_to_texture(handle).unwrap());
+                let mut white_px = 0usize;
+                let mut yellow_px = 0usize;
+                let mut sum_y = 0.0_f64;
+                let mut sum_n = 0usize;
+                for y in 300..650u32 {
+                    for x in 360..920u32 {
+                        let i = ((y * w + x) * 4) as usize;
+                        if rgba[i..i + 4] != steady_rgba[i..i + 4] && rgba[i + 3] > 32 {
+                            let (r, g, b) = (rgba[i], rgba[i + 1], rgba[i + 2]);
+                            if r >= 220 && g >= 220 && b >= 220 {
+                                white_px += 1;
+                                sum_y += f64::from(y);
+                                sum_n += 1;
+                            } else if r > 200 && g > 170 && b < 90 {
+                                yellow_px += 1;
+                            }
+                        }
+                    }
+                }
+                let cy = if sum_n > 0 { sum_y / sum_n as f64 } else { 0.0 };
+                let xp_f = player.get_variable(handle, "p1.xp._currentframe").ok();
+                let xp_vis = player.get_variable(handle, "p1.xp._visible").ok();
+                eprintln!(
+                    "[W6-10 WGPU] xp step={step} f={xp_f:?} vis={xp_vis:?} white_px={white_px} yellow_px={yellow_px} centroid_y={cy:?}"
+                );
+                if step == 2 {
+                    save_png("w6_10_xp_white.png", &rgba);
+                } else if step == 18 {
+                    save_png("w6_10_xp_drop.png", &rgba);
+                }
+                if step < 30 {
+                    total_white_px += white_px;
+                    total_yellow_px += yellow_px;
+                    if sum_n >= 10 {
+                        if start_cy.is_none() {
+                            start_cy = Some(cy);
+                        }
+                        if cy > max_cy {
+                            max_cy = cy;
+                        }
+                    }
+                } else if step == 44 {
+                    let residual = region_diff(&steady_rgba, &rgba, 360, 300, 920, 620);
+                    eprintln!("[W6-10 WGPU] xp post-completion residual_px={residual}");
+                    assert_eq!(
+                        residual, 0,
+                        "XP popup must cleanly disappear after completion (residual={residual})"
+                    );
+                }
+            }
+        }
+        assert!(
+            total_white_px >= 40,
+            "200xp popup must render crisp pure-white pixels, got {total_white_px}"
+        );
+        assert_eq!(
+            total_yellow_px, 0,
+            "200xp popup must NEVER render bright yellow pixels, got {total_yellow_px}"
+        );
+        let scy = start_cy.expect("must detect white 200xp glyph centroid");
+        assert!(
+            max_cy > scy + 80.0,
+            "200xp popup must drop smoothly downward toward p1.xpbar (start_y={scy:?}, max_y={max_cy:?})"
         );
     }
 }
